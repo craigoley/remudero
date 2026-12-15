@@ -1029,6 +1029,16 @@ export function selectAffectedSuites(changed: readonly string[], input: Affected
   if (input.files.has(mergeTimeVerdict) && mergeTimeVerdictEdges.some((edge) => changedSet.has(edge))) {
     pathReaders.push(mergeTimeVerdict);
   }
+  const issueGarden = suitePath("test/a-managed-repo-runs-the-issue-garden-in-shadow.test.ts");
+  const issueGardenEdges = [
+    "src/lib/flow-gardener.ts",
+    "src/lib/garden-registry.ts",
+    "src/run-task.ts",
+    suitePath("test/gardeners/the-flow-garden-runs-on-every-managed-repo-in-shadow.test.ts"),
+  ];
+  if (input.files.has(issueGarden) && issueGardenEdges.some((edge) => changedSet.has(edge))) {
+    pathReaders.push(issueGarden);
+  }
   const codexSolSuite = suitePath("test/routing/the-codex-sol-seats-lead-with-gpt-6-2-sol.test.ts");
   const codexSolEdges = [
     `${STATE_DIR}/mounts.yaml`,

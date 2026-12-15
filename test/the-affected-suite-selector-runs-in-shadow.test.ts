@@ -52,6 +52,57 @@ function input(changed: string[], over: Partial<AffectedSuitesInput> = {}): Affe
 }
 const select = (changed: string[], over: Partial<AffectedSuitesInput> = {}) => selectAffectedSuites(changed, input(changed, over));
 
+const issueGardenSuite = "test/a-managed-repo-runs-the-issue-garden-in-shadow.test.ts";
+const flowGardenSuite = "test/gardeners/the-flow-garden-runs-on-every-managed-repo-in-shadow.test.ts";
+const issueGardenEdges = [
+  "src/lib/flow-gardener.ts",
+  "src/lib/garden-registry.ts",
+  "src/run-task.ts",
+  flowGardenSuite,
+] as const;
+
+function issueGardenInput(): AffectedSuitesInput {
+  const files = new Map([issueGardenSuite, ...issueGardenEdges].map((path) => [
+    path, readFileSync(join(REPO_ROOT, path), "utf8"),
+  ]));
+  return { files, pathReaders: [], symbolSuites: [], packageRoot: REPO_ROOT };
+}
+
+test("W1-T15948: the selector covers the recorded suite for every recorded edge", async (t) => {
+  const input = issueGardenInput();
+  for (const edge of issueGardenEdges) {
+    await t.test(edge, () => {
+      const selection = selectAffectedSuites([edge], input);
+      assert.equal(selection.fullRun, false);
+      assert.ok(selection.narrow?.includes(issueGardenSuite));
+    });
+  }
+});
+
+test("W1-T15948: the shadow record reads the recorded suite as selected for every recorded edge", async (t) => {
+  const input = issueGardenInput();
+  for (const edge of issueGardenEdges) {
+    await t.test(edge, () => {
+      const selection = selectAffectedSuites([edge], input);
+      const { failures } = shadowRecord(selection, [issueGardenSuite], { [issueGardenSuite]: "failed" });
+      assert.deepEqual(failures, [
+        { file: issueGardenSuite, floor: "selected", narrow: "selected", retry: "failed" },
+      ]);
+    });
+  }
+});
+
+test("W1-T15948: the selector still selects every suite it selected before the repair", () => {
+  const input = issueGardenInput();
+  // The prior floor selected both suites for the two library edges, the changed suite for
+  // its own edge and nothing for run-task. The prior narrow arm selected only the changed test.
+  for (const edge of issueGardenEdges) {
+    const selection = selectAffectedSuites([edge], input);
+    assert.deepEqual(selection.suites, edge === "src/run-task.ts" ? [issueGardenSuite] : [issueGardenSuite, flowGardenSuite], edge);
+    assert.deepEqual(selection.narrow, edge === flowGardenSuite ? [issueGardenSuite, flowGardenSuite] : [issueGardenSuite], edge);
+  }
+});
+
 const ledgerRotationSuite = "test/ledger-rotation.test.ts";
 const ledgerRotationEdges = [
   "src/lib/sweep.ts",
