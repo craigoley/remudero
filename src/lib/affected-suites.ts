@@ -589,6 +589,16 @@ export function selectAffectedSuites(changed: readonly string[], input: Affected
   if (input.files.has(verdictReuse) && files.some((f) => verdictReuseSeams.includes(f))) {
     pathReaders.push(verdictReuse);
   }
+  const ledgerRotation = suitePath("test/ledger-rotation.test.ts");
+  const ledgerRotationEdges = [
+    "src/lib/sweep.ts",
+    suitePath("test/sweep/a-fix-that-stood-down-without-a-pr-answer-releases-its-head.test.ts"),
+    suitePath("test/sweep/a-stood-down-repair-is-not-re-dispatched-on-the-same-head.test.ts"),
+    suitePath("test/sweep/a-taskless-fix-seed-releases-its-deferred-requeue.test.ts"),
+  ];
+  if (input.files.has(ledgerRotation) && files.some((f) => ledgerRotationEdges.includes(f))) {
+    pathReaders.push(ledgerRotation);
+  }
   const claimsCheck = suitePath("test/claims-check.test.ts");
   const claimsCheckEdges = ["src/lib/plan.ts", "src/run-task.ts", suitePath("test/one-bad-plan-shard-never-takes-the-daemon-down.test.ts")];
   if (input.files.has(claimsCheck) && files.some((f) => claimsCheckEdges.includes(f))) {
