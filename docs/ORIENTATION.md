@@ -31,6 +31,25 @@ not by re-deriving state from the full plan and ledger.
 - W1-T16764 → https://github.com/craigoley/remudero/pull/22147 (ledger-credited gate-side merge (verdictSource=ledger-credit, matched by pr_url); run observed handed_off)
 - W1-T16777 → https://github.com/craigoley/remudero/pull/22151 (ledger-credited gate-side merge (verdictSource=ledger-credit, matched by pr_url); run observed handed_off)
 
+## W1-T15817 recovered record
+
+Source PR #21921
+
+[Pull request](https://github.com/craigoley/remudero/pull/21921) · [Stored PR body (`body` field)](https://api.github.com/repos/craigoley/remudero/pulls/21921)
+
+### PR #21921 Acceptance block
+
+```text
+Acceptance:
+- From a run's per-turn usage, the pass tags large tool results that stay in context, cache-creation spikes after a gap longer than the cache TTL, preload tokens before the first tool call, and identical file reads, each with estimated tokens and cost at the ledger's price table | unit test: W1-T15817: each named waste pattern is tagged with its tokens and cost
+- The weekly digest reports waste per task class and nothing dispatches, refuses or reroutes on it | unit test: W1-T15817: the waste digest reports per class and never acts
+- invariant:no-usage-is-unmeasured — a run whose transcript carries no per-turn usage is reported as unmeasured, never as zero waste | unit test: W1-T15817: a run with no per-turn usage is unmeasured
+```
+
+- recovered-criterion evidence: W1-T15817: each named waste pattern is tagged with its tokens and cost
+- recovered-criterion evidence: W1-T15817: the waste digest reports per class and never acts
+- recovered-criterion evidence: W1-T15817: a run with no per-turn usage is unmeasured
+
 ## Next runnable task
 
 **W1-T11608** — Console Wreckterra plan recovery aborts with no receipt: 8000 ms browser budget vs 5000 ms upstream write timeout leaves the frozen plan command unreconciled and Resume enabled

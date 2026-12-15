@@ -2179,6 +2179,16 @@ A durable third path — a launchd wrapper that sources the key from a `600` fil
 keychain and execs `rmd daemon` with it exported (KeepAlive supervision *and* no plist secret) —
 is the intended follow-up; until it lands, prefer the env-only session above.
 
+### Expedited work
+
+A task moves to the front of the dispatch order when its `expedite` field is a non-blank string (that text is the reason), or when its origin starts with `operator-ruling#` (reason: `operator ruling`). A blank or non-string `expedite` declares none.
+
+Expedited tasks in flight are capped at `max(1, lanes - 1)`, a share rule stated as lanes - 1 with a one-lane floor, so the ordinary queue always keeps a lane. Expedited tasks past the cap sit out that pass and stay eligible for a later one.
+
+Each expedited start writes one `dispatch.expedited` ledger row carrying its reason and lane share. Nothing decides on that row. The dispatch lane is a count share of lanes, not a weight: there is no numeric expedite weight in the code. The lane was set by the operator ruling of 2026-11-24 ("Expedite lane"), which `src/lib/drain.ts` cites by its ruling date and name.
+
+**W1-T14360 is the deploy freshness fast path, not the dispatch lane.** When a pending commit's task declares an `expedite`, the freshness restart's minimum-lifetime hold is passed only if the pressure is already over its limit; at or under the limit the hold stands. The fast path never changes which task dispatches next.
+
 ### Foundry Opus cash emergency
 
 The cash ladder normally keeps economy work on OSS-120b, nano, and Luna. GPT-6 Luna needs its

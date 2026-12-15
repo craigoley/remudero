@@ -1910,6 +1910,63 @@ test("W1-T15719: the selector still selects every suite it selected before the r
   }
 });
 
+const mutationImporterMapSuite = "test/ci/gates/the-mutation-importer-map-sees-package-import-aliases.test.ts";
+const mutationImporterMapEdges = [
+  "scripts/write-only-ledger-step-baseline.json",
+  "src/cli/commands/review.ts",
+  "src/cli/commands/sweep.ts",
+  "src/lib/ledger-steps.ts",
+  "src/lib/review-shadow-pairs.ts",
+  "src/lib/sweep.ts",
+  "src/run-task.ts",
+  "test/an-explicit-plan-lint-retry-request-drives-one-bounded-review.test.ts",
+  "test/every-priced-ledger-step-is-in-the-config-garden-read.test.ts",
+] as const;
+
+function mutationImporterMapInput(): AffectedSuitesInput {
+  const files = new Map(Object.entries(TREE));
+  for (const path of [mutationImporterMapSuite, ...mutationImporterMapEdges]) {
+    files.set(path, readFileSync(join(REPO_ROOT, path), "utf8"));
+  }
+  return { files, pathReaders: [], symbolSuites: [], packageRoot: REPO_ROOT };
+}
+
+test("W1-T15753: the selector covers the recorded suite for every recorded edge", () => {
+  const input = mutationImporterMapInput();
+  for (const edge of mutationImporterMapEdges) {
+    const selection = selectAffectedSuites([edge], input);
+    assert.equal(selection.fullRun, false, edge);
+    assert.ok(selection.suites.includes(mutationImporterMapSuite), `${edge}: floor`);
+  }
+});
+
+test("W1-T15753: the shadow record reads the recorded suite as selected for every recorded edge", () => {
+  const input = mutationImporterMapInput();
+  for (const edge of mutationImporterMapEdges) {
+    const selection = selectAffectedSuites([edge], input);
+    const { failures } = shadowRecord(selection, [mutationImporterMapSuite], { [mutationImporterMapSuite]: "failed" });
+    assert.deepEqual(failures, [{
+      file: mutationImporterMapSuite, floor: "selected", narrow: "selected", retry: "failed",
+    }], edge);
+  }
+});
+
+test("W1-T15753: the selector still selects every suite it selected before the repair", () => {
+  const input = mutationImporterMapInput();
+  const priorFiles = new Map(input.files);
+  priorFiles.delete(mutationImporterMapSuite);
+  const priorInput = { ...input, files: priorFiles };
+  const withRecordedSuite = (suites: readonly string[]) => [...new Set([...suites, mutationImporterMapSuite])].sort();
+  for (const edge of mutationImporterMapEdges) {
+    const prior = selectAffectedSuites([edge], priorInput);
+    const after = selectAffectedSuites([edge], input);
+    assert.equal(after.fullRun, false, edge);
+    assert.deepEqual(after.suites, withRecordedSuite(prior.suites), `${edge}: floor preserved`);
+    assert.ok(prior.narrow, edge);
+    assert.deepEqual(after.narrow, withRecordedSuite(prior.narrow), `${edge}: narrow preserved`);
+  }
+});
+
 test("W1-T15319: the selector still selects every suite it selected before the repair", () => {
   const input = daemonClosureInput();
   // Removing the target disables only its edge rule; all other selection arms still run.

@@ -872,6 +872,12 @@
       "grepHint": "W1-T10191 lifetime-pressure automate finding"
     },
     {
+      "path": "docs/forensics/w1-t15495-record-custody.md",
+      "title": "W1-T15495 record custody",
+      "summary": "W1-T15495 is a task reference in the retained retro evidence; its original record and its alleged worktree-only artifact could not be recovered.",
+      "grepHint": "W1-T15495 record custody"
+    },
+    {
       "path": "docs/forensics/w1-t9930-blocked-inflight-attribution.md",
       "title": "W1-T9930: blocked_inflight verdicts versus the lifetime attribution counter",
       "summary": "Evidence: every ledger row with `task_id` W1-T9930, taken from the live `ledger.ndjson` plus all",
@@ -1118,6 +1124,12 @@
       "grepHint": "CLAUDE.md headlines sorted by the stage that needs them"
     },
     {
+      "path": "docs/research/codex-history-cross-instance-holds.md",
+      "title": "Another instance can hold the Codex history prune",
+      "summary": "YES: a running container from another instance holds the history prune when it",
+      "grepHint": "Another instance can hold the Codex history prune"
+    },
+    {
       "path": "docs/research/core-container-recycles.md",
       "title": "What recycled the core container in October 2026",
       "summary": "The core daemon booted 107 times in the October window and changed containers 35 times.",
@@ -1188,6 +1200,12 @@
       "title": "Review status writers",
       "summary": "Who can post the `remudero-review` status on a pull request head, and what happened when two of them disagreed on #19922.",
       "grepHint": "Review status writers"
+    },
+    {
+      "path": "docs/ripgrep-invocation.md",
+      "title": "Ripgrep invocation inside task workers",
+      "summary": "Worker shells can reach bundled ripgrep, but ambient RIPGREP_CONFIG_PATH is not inherited by default; the empty root .ripgreprc has no effect.",
+      "grepHint": "Ripgrep invocation inside task workers"
     },
     {
       "path": "docs/security-merge-policy.md",
