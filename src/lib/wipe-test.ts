@@ -663,6 +663,8 @@ export interface WipeTestRunTaskOptions {
   maskRecon?: boolean;
   maskRules?: boolean;
   noMerge?: boolean;
+  /** W1-T17007: the generated subject's record text, which exists only in this clone. */
+  sealedSubjectRecord?: string;
 }
 
 export type WipeTestRunTask = (taskId: string, opts: WipeTestRunTaskOptions) => Promise<RunResult>;
@@ -778,6 +780,43 @@ async function prepareWipeTestSandbox(
   }
 }
 
+// ── ARM PR CLOSE ─────────────────────────────────────────────────────────────
+
+/** The ledger step one closed (or unclosable) arm PR writes. */
+export const WIPE_TEST_ARM_PR_CLOSED_STEP = "wipetest.arm_pr_closed";
+
+/** The comment a pair leaves on the arm PR it closes. It names the run ids so the pair row can be found. */
+export function wipeTestArmPrCloseComment(subjectId: string, pairRunId: string, armRunId: string): string {
+  return `Closed by wipe-test pair ${pairRunId} (subject ${subjectId}, arm run ${armRunId}). ` +
+    "Neither arm merges its own PR (W1-T1256): the pair is measured at the verdict. The branch is kept.";
+}
+
+/** Close every PR the pair's arms opened, keeping their branches. No instance manages the sandbox, so a PR
+ *  left open stays open for ever. A merged arm is skipped. One ledger row per PR; a failed close is
+ *  recorded as `failed` with its error and never stops the next close or changes the pair. */
+async function closeWipeTestArmPrs(
+  ledgerPath: string, pairRunId: string, subjectId: string,
+  results: readonly (RunResult | undefined)[], deps: Pick<WipeTestPairRunDeps, "execFileSyncFn">,
+): Promise<void> {
+  for (const result of results) {
+    if (result === undefined || !result.prUrl || result.verdict === "merged") continue;
+    const args = ["pr", "close", result.prUrl, "--comment", wipeTestArmPrCloseComment(subjectId, pairRunId, result.runId)];
+    let error: string | undefined;
+    try {
+      if (deps.execFileSyncFn) deps.execFileSyncFn("gh", args, { stdio: "pipe" });
+      else await execFileRouted("gh", args, { encoding: "utf8" });
+    } catch (err) {
+      // Recorded on the row below as outcome failed; the pair and the next close go on.
+      error = String((err as Error)?.message ?? err);
+    }
+    appendLedger(ledgerPath, {
+      run_id: pairRunId, task_id: subjectId, step: WIPE_TEST_ARM_PR_CLOSED_STEP,
+      arm_run_id: result.runId, pr_url: result.prUrl, outcome: error === undefined ? "closed" : "failed",
+      ...(error === undefined ? {} : { error }),
+    });
+  }
+}
+
 /** Run one wipe-test pair. This is the shared core behind the operator CLI verb and the cadence
  *  rung: both paths resolve the target, prepare the sandbox checkout, preflight the subject, run
  *  the two isolated arms, and ledger through {@link ledgerWipeTestPair}. */
@@ -801,6 +840,8 @@ export async function runWipeTestPair(
     if (reason) return { status: "refused", reason, target: resolved.target, planPath };
   }
   materializeGeneratedSubject(planPath, subject, repo);
+  // W1-T17007: the record is never committed, so each arm's review reads this text, not the base's missing copy.
+  const sealedSubjectRecord = subject.files ? renderGeneratedSubjectTask(subject, repo) : undefined;
 
   const preflight = resolveWipeTestPreflight(subject.id, deps.resolveMergedState(subject.id, planPath, deps.config));
   if ("error" in preflight) {
@@ -817,18 +858,24 @@ export async function runWipeTestPair(
   const runId = deps.runId ?? `WIPETEST-${deps.now?.().getTime() ?? Date.now()}`;
 
   const rawResults: Partial<Record<WipeTestArm, RunResult>> = {};
-  for (const arm of dispatchOrder) {
-    const label = `${factor}${arm === "A" ? " ON" : " MASKED"}`;
-    console.log(`### rmd wipe-test — ${subject.id} on ${deps.owner}/${repo}: arm ${arm} (${label})`);
-    rawResults[arm] = await deps.runTaskFn(subject.id, {
-      planPath,
-      config: deps.config,
-      skipGitSync: true,
-      ...(wipeTestFactorMasksLearnings(factor, arm) ? { maskLearnings: true } : {}),
-      ...(wipeTestFactorMasksRecon(factor, arm) ? { maskRecon: true } : {}),
-      ...(wipeTestFactorMasksRules(factor, arm) ? { maskRules: true } : {}),
-      noMerge: true,
-    });
+  try {
+    for (const arm of dispatchOrder) {
+      const label = `${factor}${arm === "A" ? " ON" : " MASKED"}`;
+      console.log(`### rmd wipe-test — ${subject.id} on ${deps.owner}/${repo}: arm ${arm} (${label})`);
+      rawResults[arm] = await deps.runTaskFn(subject.id, {
+        planPath,
+        config: deps.config,
+        skipGitSync: true,
+        ...(wipeTestFactorMasksLearnings(factor, arm) ? { maskLearnings: true } : {}),
+        ...(wipeTestFactorMasksRecon(factor, arm) ? { maskRecon: true } : {}),
+        ...(wipeTestFactorMasksRules(factor, arm) ? { maskRules: true } : {}),
+        ...(sealedSubjectRecord === undefined ? {} : { sealedSubjectRecord }),
+        noMerge: true,
+      });
+    }
+  } finally {
+    // An arm that threw still has its sibling's PR closed.
+    await closeWipeTestArmPrs(ledgerPath, runId, subject.id, dispatchOrder.map((arm) => rawResults[arm]), deps);
   }
 
   // ledger-read-intent: live — derive arm metrics from the same live ledger rows the original
