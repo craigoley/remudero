@@ -805,3 +805,65 @@ test("W1-T11390: without a request the terminal still replays", async (t) => {
   assert.equal(noCheckout.kind, "replay");
   assert.deepEqual(f.retryRows(), []);
 });
+
+test("W1-T11225 criterion 1", async () => {
+  const { repo, diff } = consumerWithFiling(CLEAN_FILING);
+  const secret = `ghp_${"a1B2".repeat(9)}`;
+  const lint = async (stdout: string, stderr: string) => {
+    const rows: Array<{ step: string; extra?: Record<string, unknown> }> = [];
+    const outcome = await lintPlanForReview(repo.dir, undefined,
+      async () => ({ status: 1, signal: null, stdout, stderr }),
+      { log: (step, extra) => { rows.push({ step, extra }); } });
+    return { outcome, unreadable: rows.filter((row) => row.step === "review.plan_lint_unreadable") };
+  };
+
+  // A child that dies before its summary: one row with its exit and its redacted tail, and the reason names its last line.
+  const died = await lint("loading plan\n", `node:internal/modules\nError: GitHub refused token ${secret}\n\n`);
+  assert.equal(died.outcome.ran, false);
+  const reason = died.outcome.ran ? "" : died.outcome.reason;
+  assert.equal(reason, "lint-plan exited 1 with no summary; it printed: Error: GitHub refused token <redacted>");
+  assert.equal(died.unreadable.length, 1);
+  assert.equal(died.unreadable[0].extra?.exit_status, 1);
+  assert.equal(died.unreadable[0].extra?.signal, null);
+  assert.equal(died.unreadable[0].extra?.tail, "loading plan\nnode:internal/modules\nError: GitHub refused token <redacted>");
+  assert.ok(!JSON.stringify(died.unreadable).includes(secret), "the secret never reaches the row");
+  assert.ok(!reason.includes(secret), "the secret never reaches the reason");
+  // The verdict still withholds the pass and stays inside the status cap.
+  const v = judgeReview(FILING_CRITERIA, { diff, report: FILING_REPORT, planLint: died.outcome });
+  assert.equal(v.state, "failure");
+  assert.match(v.summary, /^remudero-review: FAIL — plan-only PASS withheld, lint-plan could not run: lint-plan exited 1 with no summary; it printed: /);
+  assert.ok(v.summary.length <= 140, `status cap: ${v.summary.length}`);
+
+  // A long last line is cut to 160 characters.
+  const long = await lint("", `${"x".repeat(400)}\n`);
+  const longReason = long.outcome.ran ? "" : long.outcome.reason;
+  assert.equal(longReason, `lint-plan exited 1 with no summary; it printed: ${"x".repeat(159)}…`);
+
+  // A child that printed nothing keeps today's reason, and still leaves its row.
+  const silent = await lint("", "");
+  assert.deepEqual(silent.outcome, { ran: false, reason: "lint-plan exited 1 with no summary" });
+  assert.equal(silent.unreadable.length, 1);
+  assert.equal(silent.unreadable[0].extra?.tail, "");
+
+  // A child whose "### rmd lint-plan:" line is the reason still ends the reason with the line it printed last.
+  const named = await lint("### rmd lint-plan: plan did not load\n", "");
+  assert.deepEqual(named.outcome, { ran: false, reason: "plan did not load; it printed: ### rmd lint-plan: plan did not load" });
+  assert.equal(named.unreadable.length, 1);
+
+  // The real lint child over a filing with a mistyped risk names its own last line, from its real output.
+  const mistyped = consumerWithFiling(CLEAN_FILING.replace("risk: low", "risk: lo"));
+  const realRows: Array<{ step: string; extra?: Record<string, unknown> }> = [];
+  const real = await lintPlanForReview(mistyped.repo.dir, undefined, undefined,
+    { log: (step, extra) => { realRows.push({ step, extra }); } });
+  const realRow = realRows.find((row) => row.step === "review.plan_lint_unreadable");
+  assert.equal(real.ran, false, "a mistyped risk stops the lint before its summary");
+  const realLast = String(realRow?.extra?.tail ?? "").split("\n").filter((line) => line.trim() !== "").at(-1) ?? "";
+  assert.ok(realLast !== "", `the real child printed something: ${JSON.stringify(realRows)}`);
+  const realReason = real.ran ? "" : real.reason;
+  assert.ok(realReason.endsWith(`; it printed: ${realLast.length > 160 ? `${realLast.slice(0, 159)}…` : realLast}`), realReason);
+
+  // A lint that ran to its summary ledgers nothing under this step.
+  const clean = await lint("rmd lint-plan: 1 task(s) checked (1 new/changed vs abc) — 0 failing, 0 warning(s)\n", "");
+  assert.equal(clean.outcome.ran, true);
+  assert.equal(clean.unreadable.length, 0);
+});
