@@ -409,7 +409,7 @@ import {
   CODEQL_CHECK_NAME,
   SECURITY_MERGE_POLICY_CONTEXT,
   compareRestArgs,
-  fetchReviewReuseReachFacts,
+  reviewReuseReachFactsSteps,
   type ReviewReuseReachFacts,
   prFilesRestArgs,
   rollupFromRest,
@@ -6564,13 +6564,14 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
     readRedBaseRefreshFacts: (pr) => redBaseRefreshFactsFromRest(owner, repo, pr.prNumber),
     reproduceFailingTestsOnMain: deps.reproduceFailingTestsOnMainImpl,
     readTestImportClosure: deps.readTestImportClosureImpl,
-    // W1-T9047 — two paced compares plus the proof tests' import closure.
+    // W1-T9047 — two paced compares plus the proof tests' import closure. The compares are awaited: a
+    // synchronous read here held the daemon loop for every refreshed PR's two GitHub round trips.
     readReviewReuseReach: reviewReuseReachReader({
       plan,
       repoRoot,
       readFacts: (reviewedMergeBaseSha, currentMergeBaseSha, headSha) =>
-        paceGhEntry(pacer, isGhRateLimitError, () =>
-          fetchReviewReuseReachFacts(owner, repo, reviewedMergeBaseSha, currentMergeBaseSha, headSha, ghJsonForBuild)),
+        paceGhEntryAsync(pacer, isGhRateLimitError, () => runStepsAsync(reviewReuseReachFactsSteps(
+          owner, repo, reviewedMergeBaseSha, currentMergeBaseSha, headSha, (args) => readJsonImpl(args)))),
       readTestImportClosure: deps.readTestImportClosureImpl,
     }),
     reproduceFailingTestsOnMerge: deps.reproduceFailingTestsOnMergeImpl,
@@ -14982,11 +14983,11 @@ export function reviewProofTestFiles(proofTargets: readonly string[], prFiles: r
 export function reviewReuseReachReader(input: {
   plan: Plan;
   repoRoot: string;
-  readFacts: (reviewedMergeBaseSha: string, currentMergeBaseSha: string, headSha: string) => ReviewReuseReachFacts;
+  readFacts: (reviewedMergeBaseSha: string, currentMergeBaseSha: string, headSha: string) => ReviewReuseReachFacts | Promise<ReviewReuseReachFacts>;
   readTestImportClosure: ImportClosureRead | undefined;
 }): NonNullable<SweepDeps["readReviewReuseReach"]> {
   return async (pr, reviewedMergeBaseSha, currentMergeBaseSha) => {
-    const facts = input.readFacts(reviewedMergeBaseSha, currentMergeBaseSha, pr.headSha);
+    const facts = await input.readFacts(reviewedMergeBaseSha, currentMergeBaseSha, pr.headSha);
     const { task } = fixRungTaskFor(input.plan, pr, pr.body);
     // W1-T15392: every proof is read through the review's own parser, so a code-span-wrapped proof, a whole-file
     // `unit test:` path, a name-filtered title and a `grep:` target resolve exactly as the review executes them.

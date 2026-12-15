@@ -259,7 +259,7 @@ test("W1-T9047: a main change inside the PR's proof import closure forces a full
   assert.deepEqual(mainDeltaReachingReview(built!).counted, ["src/lib/review.ts"],
     "plain, uppercase, and code-spanned title proofs contribute their resolved suites' import closure");
 
-  // (g) The effect builder wires that reader to two paced compares over its own `ghJsonImpl`.
+  // (g) The effect builder wires that reader to two paced compares over its own awaited `readJsonImpl`.
   const root = mkdtempSync(join(tmpdir(), "rmd-w1-t9047-"));
   try {
     const asked: string[] = [];
@@ -272,12 +272,13 @@ test("W1-T9047: a main change inside the PR's proof import closure forces a full
       plan,
       log: () => {},
       policy: DEFAULT_SWEEP_POLICY,
-      ghJsonImpl: ((args: string[]) => {
+      ghJsonImpl: ((args: string[]) => assert.fail(`a compare is read synchronously: ${args.join(" ")}`)) as never,
+      readJsonImpl: async (args: string[]) => {
         asked.push(args[1]);
         return args[1].endsWith(`${REVIEWED_BASE}...${CURRENT_BASE}`)
           ? { files: [{ filename: "docs/unrelated.md" }] }
           : { files: [{ filename: "src/lib/feature.ts", patch: "@@ -1 +1 @@\n-a\n+b" }, { filename: "bin.png", sha: "b1" }] };
-      }) as never,
+      },
       readTestImportClosureImpl: async () => assert.fail("this PR changes no test suite, so no closure is read"),
     } as unknown as BuildSweepEffectsDeps);
     const wired = await effects.readReviewReuseReach!(refreshedPr({ taskId: undefined, body: "" }), REVIEWED_BASE, CURRENT_BASE);
