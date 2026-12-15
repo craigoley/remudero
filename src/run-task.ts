@@ -19051,12 +19051,15 @@ export async function lintPlanForReview(
   }
   try {
     if (options.signal?.aborted) return { ran: false, reason: "lint-plan aborted", aborted: true };
-    const launch = childEntryArgv(repoRoot, "run-task", "src/run-task.ts", ["lint-plan", "--plan",
+    // W1-T16975: the child is THIS harness's run-task, never the invoking checkout's. repoRoot is the git toplevel of
+    // the cwd, so from a product checkout (W1-T12517) it named a missing <product>/src/run-task.ts: exit 1, no summary.
+    const harnessRoot = dirname(dirname(fileURLToPath(import.meta.url)));
+    const launch = childEntryArgv(harnessRoot, "run-task", "src/run-task.ts", ["lint-plan", "--plan",
       join(headCheckoutDir, "plan", "tasks.yaml"), "--base", mergeBase, "--offline", "--repo-root", headCheckoutDir,
       ...(options.codeRoot === undefined ? [] : ["--code-root", options.codeRoot])],
       undefined, { log: options.log });
     options.log?.(CHILD_ENTRY_SPAWNED_STEP, childEntrySpawnedRow("run-task", "lint-plan", launch));
-    const result = await run(launch.argv, { cwd: repoRoot, signal: options.signal });
+    const result = await run(launch.argv, { cwd: harnessRoot, signal: options.signal });
     if (options.signal?.aborted) return { ran: false, reason: "lint-plan aborted", aborted: true };
     if (result.error) return { ran: false, reason: `lint-plan could not start: ${result.error.message}` };
     if (result.signal) return { ran: false, reason: `lint-plan killed by ${result.signal}` };
