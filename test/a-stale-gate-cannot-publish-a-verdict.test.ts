@@ -471,7 +471,9 @@ test("W1-T3337 wiring: every production terminal-review path supplies a just-in-
     .join("\n");
   const runTaskBody = readFileSync(new URL("../src/cli/commands/run-task-verb.ts", import.meta.url), "utf8");
   // E36: the awaited reader — the sync one's git fetch held the daemon loop 49 s.
-  const readers = [source, runTaskBody].flatMap((text) => text.match(/reviewerCodeFreshness: \(\) => checkReviewerCodeFreshnessAsync\(repoRoot, process\.env\)/g) ?? []);
+  // W1-T16993: the reader names the harness checkout, never repoRoot, which a --repo-root can point at a product.
+  const readers = [source, runTaskBody].flatMap((text) =>
+    text.match(/reviewerCodeFreshness: \(\) => (?:checkHarnessReviewerCodeFreshnessAsync\(process\.env\)|reviewerCodeFreshnessAtHarness\(\))/g) ?? []);
   assert.equal(readers.length, 3, "run-task, its fix-rung re-reviews, and rmd review must all use the same freshness reader");
   assert.match(runTaskBody, /if \(review\.verdictWithheld\)/, "a withheld result must stand down before the primary fix rung");
   assert.match(source, /site: "rung\.reviewer_code_freshness"/, "a re-review inside the fix rung must also stand down");

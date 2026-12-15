@@ -20,7 +20,7 @@ import { grepProofHeldAt, grepProofHolds, planCheapFingerprint, planInventory, t
 import { escapeGrepLiteral, planPrPreflightAtCommitAsync } from "./plan-pr-emitter.js";
 import { PR_OPEN_SATISFIED_BY_MAIN_STEP } from "./pr-open.js";
 import { ACCEPTANCE_PROOF_GRAMMAR } from "./proof-grammar.js";
-import { refusalHoldRecordChanged, refusalPointerAsRefused } from "./refusal-amendment.js";
+import { liveRefusalClasses, refusalHoldRecordChanged, refusalPointerAsRefused } from "./refusal-amendment.js";
 import { materialiseBaseGrepTree } from "./proof-base-stale.js";
 import { INSTRUMENT_SURFACE, certainHeadRefusals, commentOnlyGrepProofRefusal, isDialectPrefixed, parseWhitelistedProof, resolveNameFilteredCandidates, resolveProofTestPath } from "./review.js";
 import { declaresDesignInvariant, designContractChanged, lintTask, promoteIntroducedPlanOnlyDiagnostics, sharedProofViolations, taskRulingPin } from "./task-linter.js";
@@ -414,6 +414,14 @@ const THREAT_MODEL_ASK = [
   "If the claims cannot hold under such a model, answer GRILL.",
 ];
 
+/** W1-T16983: a needs-operator-input pointer proposes recording the decision as a precondition, which decides nothing. */
+const OPERATOR_INPUT_ASK = [
+  "",
+  "OPERATOR INPUT MISSING: a worker refused a criterion as needs-operator-input. Writing the missing input down as a",
+  "precondition does not supply it, and an amendment of words alone is refused. Change a proof or add a file so the next",
+  "build can satisfy the same claim without that input, or answer GRILL and say in the reason what a person must decide.",
+];
+
 export function redesignPrompt(candidate: RedesignCandidate): string {
   return [
     "You are the plan Architect (MASTER-PLAN §5B). A fix worker could not build this task and stood down, so its PR waits on",
@@ -454,6 +462,7 @@ export function redesignPrompt(candidate: RedesignCandidate): string {
     "WHY IT IS HELD:",
     ...candidate.evidence.map((e) => `- ${e}`),
     ...(candidate.evidence.some((e) => e.includes(NEW_FINDINGS_MARKER)) ? THREAT_MODEL_ASK : []),
+    ...(awaitsOperatorInput(candidate.text) ? OPERATOR_INPUT_ASK : []),
   ].join("\n");
 }
 
@@ -531,6 +540,18 @@ export function redesignEditRefusal(
   }
   if (edit.filesAdd.length === 0 && edit.proofs.length === 0 && task.amendment?.includes(edit.amendment)) return "the edit changes nothing";
   return undefined;
+}
+
+const awaitsOperatorInput = (shardText: string): boolean => liveRefusalClasses(shardText).has("needs-operator-input");
+
+/** W1-T16983: any amendment changes the record, and a changed record releases its hold. When a worker refused for input
+ *  only a person can give, an edit of words alone supplies none of it, so the next build meets the same refusal. */
+export function statedPreconditionRefusal(shardText: string, task: Task, edit: RedesignEdit): string | undefined {
+  const changes = edit.filesAdd.some((path) => !(task.files ?? []).includes(path)) ||
+    edit.proofs.some(({ criterion, proof }) => task.acceptance?.[criterion - 1]?.proof !== proof);
+  if (changes || !awaitsOperatorInput(shardText)) return undefined;
+  return "a worker refused this task as needs-operator-input, and the amendment changes no file and no proof: stating the " +
+    "missing input does not supply it, so the next build would be refused again. Answer GRILL when a person must decide";
 }
 
 /** The edited shard text, or why the edit cannot be applied to this shard's text safely. */
@@ -843,7 +864,7 @@ export async function redesignInventory(sources: RedesignSources, deps: Gardener
           }
         }
         const dryRun = applyRedesignEdit(candidate.text, candidate.shard, edit, candidate.signature, "0000-00-00");
-        return redesignEditRefusal(task, edit, sources.pathKind, sources.readTarget,
+        return statedPreconditionRefusal(candidate.text, task, edit) ?? redesignEditRefusal(task, edit, sources.pathKind, sources.readTarget,
           { heads: candidate.heldHeads ?? [], resolves: (proof, head) => holds.get(JSON.stringify([proof, head])) }) ??
           ("refused" in dryRun ? dryRun.refused : sources.landingRefusal(candidate.shard, dryRun.text, pinnedBase));
       };
