@@ -644,6 +644,12 @@
       "grepHint": "mutation-ratchet.mjs forensics"
     },
     {
+      "path": "docs/forensics/npm-cpu-attribution.md",
+      "title": "Daily npm CPU attribution across core, console and ops",
+      "summary": "Measured on the host ledgers for 2026-12-14 UTC: zero npm installs recorded, 105 reused proof trees, no CPU field.",
+      "grepHint": "Daily npm CPU attribution across core, console and ops"
+    },
+    {
       "path": "docs/forensics/open-prs-rest.md",
       "title": "Forensics — `src/lib/open-prs-rest.ts`",
       "summary": "A verbatim archive of the comment blocks compacted out of `src/lib/open-prs-rest.ts`. Each",
