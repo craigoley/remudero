@@ -1129,6 +1129,15 @@ export function selectAffectedSuites(changed: readonly string[], input: Affected
   if (input.files.has(fixProgressFailure) && fixProgressFailureEdges.some((edge) => changedSet.has(edge))) {
     pathReaders.push(fixProgressFailure);
   }
+  // W1-T16062: the coverage shard missed the plan base-reader suite on both recorded proof edges.
+  const planBaseReader = suitePath("test/plan/plan-base-reader.test.ts");
+  const planBaseReaderEdges = [
+    "src/lib/task-linter.ts",
+    suitePath("test/plan/a-grep-proof-on-a-bare-identifier-must-name-its-call.test.ts"),
+  ];
+  if (input.files.has(planBaseReader) && planBaseReaderEdges.some((edge) => changedSet.has(edge))) {
+    pathReaders.push(planBaseReader);
+  }
   // W1-T15375: keep the scout's healed-tree regression with the recorded reviewer-health changes.
   const healedTreeUnavailable = suitePath("test/worker/run-task/scout-reviewer-healed-tree-unavailable.test.ts");
   const healedTreeUnavailableEdges = [
