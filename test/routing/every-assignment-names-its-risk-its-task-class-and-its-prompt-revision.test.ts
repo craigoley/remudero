@@ -458,7 +458,12 @@ const revisionOf = (args: SpawnWorkerArgs) => workerPromptRevision(args.promptTe
 
 for (const lane of lanes) {
   test(`W1-T12152 criterion 3: the ${lane} lane declares its prompt template and two workers with the same template and tools record the same revision`, { timeout: 600_000 }, async () => {
-    const calls = await laneCallsFor(lane);
+    const otherRuns = () => lanes.filter((other) => other !== lane).map((other) => laneCallsByLane[other]);
+    const previouslyRequested = otherRuns();
+    const run = laneCallsFor(lane);
+    const calls = await run;
+    assert.equal(laneCallsFor(lane), run, `${lane}: repeat requests reuse the same run`);
+    assert.deepEqual(otherRuns(), previouslyRequested, `${lane}: requesting this lane starts no other lane`);
     const [first, second] = LANE_MARKERS.map((marker) => calls.find((call) => call.marker === marker)!);
     assert.ok(first && second, `${lane}: both tasks reached the lane's spawn`);
     assert.equal(typeof first.args.promptTemplate, "string", `${lane}: the call site declares its template`);
