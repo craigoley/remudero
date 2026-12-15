@@ -198,7 +198,7 @@ export function mainChangedOwnFiles(
 }
 
 /**
- * Own-file refreshes a passed PR takes before main's later changes to its own files stop refreshing it.
+ * PRIMARY CONTROL: own-file refreshes a passed PR takes before main's later changes to its own files stop refreshing it.
  * Each refresh re-runs ci-gate (~45 min) and the review, and a busy file changes on main faster than
  * that: #22226 (src/lib/sweep.ts) took 6 main-merges, twice with main changing sweep.ts 7 min after
  * green, and every other PR on that file queued behind it. Past the bound the PR merges on the checks
