@@ -82,6 +82,7 @@ const EXEMPT: Readonly<Record<string, string>> = {
   "sweep.armed_body_guarded": A_LANE_RUN_ID, // a sweep-lane row: an armed PR's edited body re-guarded
   "sweep.armed_stalled": A_LANE_RUN_ID,
   "sweep.check_requeued": A_LANE_RUN_ID,
+  "sweep.coverage_ledger_cancel.claimed": A_LANE_RUN_ID, // W1-T17017: the once-per-head claim receipt, under the sweep pass's run_id
   "sweep.check_requeue.deferred": A_LANE_RUN_ID,
   "sweep.ci_gate_reaggregated": A_LANE_RUN_ID,
   "sweep.codeql_blocker.dispatch": A_LANE_RUN_ID,
