@@ -12,9 +12,21 @@ import { daemonCommand } from "#test/helpers/run-task-daemon.js";
 import { childGardenPassSpawn } from "#src/lib/garden-registry.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
+/** Only a real child pid: kill(0) and kill(-n) signal a whole process group, the test runner's own included. */
 const alive = (pid: number): boolean => {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
   try { process.kill(pid, 0); return true; } catch { return false; }
 };
+
+/** The pass creates its pid file before it writes it, so a read can see it empty; wait for a real pid. */
+async function passPid(pidFile: string): Promise<number> {
+  for (let waited = 0; waited < 15_000; waited += 20) {
+    const pid = existsSync(pidFile) ? Number((await readFile(pidFile, "utf8")).trim()) : 0;
+    if (Number.isInteger(pid) && pid > 0) return pid;
+    await sleep(20);
+  }
+  throw new Error(`no pid in ${pidFile}`);
+}
 
 /** Admission off: the probe spawns its pass at once. */
 const ADMISSION_OFF = { mode: "off" as const, hostReserveMib: 0, containerReserveMib: 0, swapInPagesPerSecMax: 0, psiSomeAvg10Max: 0,
@@ -75,7 +87,7 @@ process.exit(0);
     });
   });
   assert.ok(existsSync(pidFile), `the pass started before its daemon exited (stand-in exit ${parentExit})`);
-  const childPid = Number(await readFile(pidFile, "utf8"));
+  const childPid = await passPid(pidFile);
   pids.push(childPid);
   return { childPid, parentExit };
 }
@@ -95,9 +107,7 @@ test("W1-T16903 criterion 2: a garden pass running when a SIGTERM stops its daem
   const spawnPass = childGardenPassSpawn({ execArgv: [], entry: pass, cwd: root, root, reserve: () => undefined,
     admission: { policy: () => ADMISSION_OFF }, log: () => {} });
   const settled = spawnPass("ci-friction", [], { stopped: false, passId: "sigterm-probe" }).catch(() => null);
-  for (let waited = 0; !existsSync(pidFile) && waited < 15_000; waited += 20) await sleep(20);
-  assert.ok(existsSync(pidFile), "the pass started");
-  const childPid = Number(await readFile(pidFile, "utf8"));
+  const childPid = await passPid(pidFile);
   pids.push(childPid);
 
   // The daemon command's own SIGTERM path, with the re-raise captured: a death by that signal never fires "exit".
