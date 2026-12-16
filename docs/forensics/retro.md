@@ -3603,6 +3603,35 @@ Not done here, and filed separately: the writer-side half (a `verdict` row that 
 `model`, and `implement.done` in a retention set), and the OTel `api_request` route that would make
 `served_model` and cache tokens first-class per call.
 
+### P53 writer-side verdict-row model census (2026-12-16)
+
+At `b5976efb66f`, `architectLaneShare` replayed 5,417 rows from the live host ledger
+and its archives for `[2026-12-02T22:54:04.116Z, 2026-12-16T22:54:04.116Z)`.
+The extract covered one live file and 183 gzip archives, with zero unread archives.
+The newest row was `2026-12-16T22:53:01.519Z`. Counts are ledger rows.
+
+| Lane (ledger step) | Rows | Direct | Via run join | Unattributed after join |
+| --- | ---: | ---: | ---: | ---: |
+| Architect retro (`retro.synthesized`) | 17 | 17 | 0 | 0 |
+| Architect triage (`triage.synthesized`) | 419 | 419 | 0 | 0 |
+| Architect plan (`plan.synthesized`) | 0 | 0 | 0 | 0 |
+| Architect inbox draft (`inbox.draft_synthesized`) | 967 | 967 | 0 | 0 |
+| **Architect total** | **1,403** | **1,403** | **0** | **0** |
+| Implement (`verdict`) | 561 | 501 | 60 | 0 |
+
+Disabling the run join left 60 implement verdicts unattributed. `runModelAttribution`
+recovered nine through `implement.done.served_model` and 51 through `run.start.mount.model`.
+Those 51 labels identify the resolved mount, so the serving model remains unconfirmed for them.
+
+**Decision.** Retire the proposal for an additional writer-side verdict-row model key to close
+the attribution gap. W1-T3080 shipped terminal verdict model fields in #5076 and retained
+`implement.done` through rotation via `MODEL_ATTRIBUTION_LEDGER_STEPS`. The current writer and
+run join together left no unattributed implement verdicts in the measured window.
+
+**Lookup closed (harvested run id absence recorded).** The task's repository search found no
+plan, learning, decision, or documentation entry naming the harvested run id. That lookup is
+closed on the record.
+
 ## W1-T3088 — the ledger's own `verdict.merged` credit rows finalise the run they credit (2026-09-08)
 
 OBSERVED at `c53bcec0`: `runCreditBackfill` (`src/lib/sweep.ts`) appends
