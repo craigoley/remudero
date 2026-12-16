@@ -550,10 +550,11 @@ prune_tsx_cache() {
       # tsx creates <pid>.pipe Unix sockets beside its transpile cache. Keep
       # these IPC endpoints, but do not let one hide old cache files. The
       # process and working-directory checks below still hold a cache in use.
+      # From 4.23.16 the cache is tsx-cache-<uid> and holds one <number>-expiry marker.
       if [ -S "$entry" ] && [ ! -L "$entry" ] && [[ "${entry##*/}" =~ ^[0-9]+\.pipe$ ]] && [ "$(owner "$entry" 2>/dev/null)" = "$ME" ]; then
         continue
       fi
-      if [ ! -f "$entry" ] || [ -L "$entry" ] || [[ ! "${entry##*/}" =~ ^[0-9]+-[0-9a-f]{40}$ ]]; then
+      if [ ! -f "$entry" ] || [ -L "$entry" ] || [[ ! "${entry##*/}" =~ ^[0-9]+-([0-9a-f]{40}|expiry)$ ]]; then
         report_risk 'TSX discovery contains unrecognized or special data' "$dir"; return 0
       fi
     done <<< "$entries"
@@ -844,12 +845,12 @@ discover_tsx_caches() {
   # or interpret an incomplete discovery as an empty population.
   caches=$(find -P "$ROOT_REAL" -xdev -maxdepth 8 \
     \( -name .git -o -name node_modules -o -name .claude -o -name .codex -o -name .ssh -o -name state -o -name lanes \) -prune -o \
-    -type d -name 'tsx-[0-9]*' -print -prune 2>/dev/null)
+    -type d \( -name 'tsx-[0-9]*' -o -name 'tsx-cache-[0-9]*' \) -print -prune 2>/dev/null)
   discovery_status=$?
   if [ "$discovery_status" -ne 0 ]; then report_risk 'TSX discovery incomplete' "$ROOT_REAL"; fi
   while IFS= read -r cache; do
     [ -n "$cache" ] || continue
-    cache_uid=${cache##*/}; cache_uid=${cache_uid#tsx-}
+    cache_uid=${cache##*/}; cache_uid=${cache_uid#tsx-}; cache_uid=${cache_uid#cache-}
     case "$cache_uid" in ''|*[!0-9]*) continue ;; esac
     prune_tsx_cache "$cache" 1
   done <<< "$caches"
@@ -876,7 +877,7 @@ TMP_REAL=$(cd "$TSX_TMP_ROOT" 2>/dev/null && pwd -P)
 if [ -n "$TMP_REAL" ] && [ "$TMP_REAL" != "$ROOT_REAL" ]; then
   for p in "$TMP_REAL"/tsx-*; do
     [ -d "$p" ] && [ ! -L "$p" ] || continue
-    cache_uid=${p##*/}; cache_uid=${cache_uid#tsx-}
+    cache_uid=${p##*/}; cache_uid=${cache_uid#tsx-}; cache_uid=${cache_uid#cache-}
     case "$cache_uid" in ''|*[!0-9]*) continue ;; esac
     prune_tsx_cache "$p" 1
   done

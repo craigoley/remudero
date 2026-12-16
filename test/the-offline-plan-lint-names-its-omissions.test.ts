@@ -5,7 +5,7 @@
  */
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir, userInfo } from "node:os";
 import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -28,7 +28,14 @@ const OFFLINE_CHILD_TIMEOUT_MS = 20_000;
 const FIXTURE_IDENTITY = { name: "remudero offline lint fixture", email: "fixture@remudero.invalid" };
 
 function tsxCachePath(tempRoot: string): string {
-  return join(tempRoot, `tsx-${process.geteuid?.() ?? userInfo().username}`);
+  return join(tempRoot, `tsx-cache-${process.geteuid?.() ?? userInfo().username}`);
+}
+
+/** tsx keys transformed code by source/options/version in TMPDIR/tsx-cache-<euid>, and from 4.23.16 trusts only a real
+ *  0700 directory there, not a link to one. So each child of one proof gets its own copy of the prepared cache. */
+function copyTransformCache(prepared: string, tempRoot: string): void {
+  mkdirSync(tsxCachePath(tempRoot), { mode: 0o700 });
+  cpSync(prepared, tsxCachePath(tempRoot), { recursive: true });
 }
 
 // Native-format PRIVATE cache/release fixtures confer no live credit or authority.
@@ -78,10 +85,8 @@ async function withDependencyCreditFixture(
     for (const path of [join(root, "plan/tasks.d"), join(root, "src"), join(root, "test"), home, join(dir, "tmp")]) {
       mkdirSync(path, { recursive: true });
     }
-    // tsx 4.23.15 keys transformed code by source/options/version in TMPDIR/tsx-<euid>.
-    // Share only that cache inside this one proof; every child keeps its own process and scratch.
     if (transformCache !== undefined) {
-      symlinkSync(transformCache, tsxCachePath(join(dir, "tmp")), "dir");
+      copyTransformCache(transformCache, join(dir, "tmp"));
     }
     const tripwires = [
       { command: "GitHub CLI", shim: ghShim([{ when: "", exit: 99 }], { kind: "lint-credit-tripwire" }) },
@@ -163,7 +168,7 @@ async function withPreparedOfflineTransformCache(
   await withTempDir("offline-lint-transform-cache-control", async scratch => {
     const cache = tsxCachePath(scratch);
     const home = join(scratch, "home");
-    mkdirSync(cache);
+    mkdirSync(cache, { mode: 0o700 });
     mkdirSync(home);
     await withDependencyCreditFixture(t, async first => {
       if (coverageDirectory !== undefined) first.env.NODE_V8_COVERAGE = coverageDirectory;
@@ -176,8 +181,9 @@ async function withPreparedOfflineTransformCache(
         env: { ...first.env, HOME: home, TMPDIR: scratch },
         timeout: 60_000,
       });
+      copyTransformCache(cache, first.env.TMPDIR!);
       await run(cache, first);
-    }, false, undefined, cache);
+    });
   });
 }
 
@@ -188,15 +194,15 @@ test("lint dependency credit: transform reuse keeps child runtime and scratch in
     const homes: string[] = [], temporaryRoots: string[] = [];
     const check = (f: DependencyCreditFixture, credit: boolean) => {
       homes.push(f.env.HOME!); temporaryRoots.push(f.env.TMPDIR!);
-      const link = tsxCachePath(f.env.TMPDIR!);
-      assert.equal(realpathSync(link), realpathSync(cache));
+      const own = tsxCachePath(f.env.TMPDIR!);
+      assert.deepEqual(readdirSync(own).sort(), prepared, "the child starts with the prepared transforms");
       if (credit) f.store(nativeFixtureCredit());
       const result = f.offline();
       assert.equal(result.code, credit ? 0 : 1, result.output);
       if (!credit) assert.match(result.output, /credit.*(?:unknown|unavailable|unobservable)/i);
+      assert.deepEqual(readdirSync(own).sort(), prepared, "the timed CLI child reused the prepared transforms");
     };
     check(first, true);
-    assert.deepEqual(readdirSync(cache).sort(), prepared, "the first timed CLI child reused the prepared transforms");
     await withDependencyCreditFixture(t, second => check(second, false), false, undefined, cache);
     assert.equal(new Set(homes).size, 2, "HOME/config authority is not reused");
     assert.equal(new Set(temporaryRoots).size, 2, "runtime temp roots are not reused");
@@ -218,7 +224,7 @@ test("W1-T14792 pins the cause of the intermittent failure", async t => {
       first.store(nativeFixtureCredit());
       const result = first.offline();
       assert.equal(result.code, 0, result.output);
-      assert.deepEqual(readdirSync(cache).sort(), prepared,
+      assert.deepEqual(readdirSync(tsxCachePath(first.env.TMPDIR!)).sort(), prepared,
         "coverage enabled before warmup must not make the timed child transform again");
       assert.ok(readdirSync(first.env.NODE_V8_COVERAGE!).some(name => name.endsWith(".json")),
         "the timed child still produces real coverage");

@@ -72,7 +72,7 @@ export function privateTmpBytes(...args: Parameters<typeof privateTmpSample>): n
 
 /** Enumerate only this uid's tsx cache. A partial or symlinked tree is unknown, never a smaller total. */
 export function compileCacheSize(
-  root = join(tmpdir(), `tsx-${process.geteuid?.() ?? 0}`), maxEntries = 10_000, now = () => performance.now(),
+  root = join(tmpdir(), `tsx-cache-${process.geteuid?.() ?? 0}`), maxEntries = 10_000, now = () => performance.now(),
   platform: NodeJS.Platform = process.platform,
 ): CacheSize {
   if (platform !== "linux") throw Error("cache measurement requires Linux descriptor-backed directories");

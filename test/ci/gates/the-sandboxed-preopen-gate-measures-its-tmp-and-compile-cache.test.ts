@@ -147,6 +147,23 @@ test("W1-T9739: the real cache walker is bounded and never follows a cache symli
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
+test("W1-T17112 criterion 4: the default cache root is the folder the installed tsx writes", (t) => {
+  if (process.platform !== "linux") return t.skip("cache measurement is Linux-only");
+  const dir = mkdtempSync(join(tmpdir(), "rmd-t17112-default-"));
+  const before = process.env.TMPDIR;
+  try {
+    const entry = join(dir, "entry.ts");
+    writeFileSync(entry, "export const entry: number = 1;\n");
+    execFileSync(process.execPath, ["--import", import.meta.resolve("tsx"), entry],
+      { env: { ...process.env, TMPDIR: dir, NODE_V8_COVERAGE: "", TSX_DISABLE_CACHE: "" } });
+    process.env.TMPDIR = dir;
+    assert.ok(compileCacheSize().files > 0);
+  } finally {
+    if (before === undefined) delete process.env.TMPDIR; else process.env.TMPDIR = before;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("W1-T9739: cache metadata and traversal stay on the same opened directory during replacement", (t) => {
   if (process.platform !== "linux") return;
   const dir = mkdtempSync(join(tmpdir(), "rmd-w9739-replace-"));

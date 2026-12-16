@@ -232,7 +232,8 @@ mode for its configured temporary roots, `~/Remudero` and `~/rmd-work`.
 Discovery reaches historical job TMPDIRs up to eight levels deep, without
 following symlinks or entering Git metadata, dependencies or runtime/state
 directories. Both the regular temporary cleaner and this delegated mode
-discover nested numeric `tsx-<uid>` caches. Only recognized generated cache
+discover nested numeric `tsx-cache-<uid>` caches, and the `tsx-<uid>` ones that tsx wrote
+before 4.23.16. Only recognized generated cache
 files are eligible in discovered caches; Git-owned, retained, seed or
 unrecognized contents stay protected. Each file needs six hours of both mtime
 and ctime inactivity. The pass reads the processes, the working directories and

@@ -218,6 +218,12 @@ test("docker mount ordering uses the fixture mountinfo and re-creates scratch di
   assert.equal(readFileSync(join(fixture, "rmd-scratch-mounts"), "utf8"), readFileSync(LIB, "utf8"), "the restore it runs is this repo's library");
 });
 
+test("W1-T17112 criterion 3: a container's fresh /tmp is never group-writable, whatever umask the launch shell has", (t) => {
+  const h = host(t);
+  const r = spawnSync("bash", ["-c", `umask 002; . "${LIB}"; scratch_plan "$1" remudero-serve && scratch_prepare && scratch_fresh_tmp && stat -c %a "$SCRATCH_CONTAINER_TMP" 2>/dev/null || stat -f %Lp "$SCRATCH_CONTAINER_TMP"`, "prep", h.state], { encoding: "utf8", env: { ...process.env, ...h.env } });
+  assert.equal(r.stdout.trim(), "755", r.stderr);
+});
+
 test("scratch prepare makes each state side mount point first so a rollback leaves it writable", (t) => {
   const h = host(t);
   const r = spawnSync("bash", ["-c", `. "${LIB}"; scratch_plan "$1" remudero-daemon && scratch_prepare && echo prepared`, "prep", h.state], { encoding: "utf8", env: { ...process.env, ...h.env } });

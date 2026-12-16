@@ -959,7 +959,7 @@ hold_revive_on_verdict() {
 PROGRESS_WATCHDOG_LADDER
 }
 
-# tsx caches every transpile under os.tmpdir()/tsx-<uid> and has no cache-dir setting. This
+# tsx caches every transpile under os.tmpdir()/tsx-cache-<uid> and has no cache-dir setting. This
 # launcher's ticks run bin/rmd (tsx) on the HOST: under systemd TMPDIR is unset, so the cache sat
 # in /tmp on the 29 GB root disk -- 2.7 GB on 2026-10-06, ~2 GB/day of fresh entries. Move it to
 # the local scratch disk only when that is a mounted filesystem (a bare /mnt/scratch directory IS

@@ -188,8 +188,8 @@ test("W1-T5625: a clean run of the healthy-path worktree suite leaves its TMPDIR
   );
   assert.equal(run.status, 0, `the suite must pass for its leftovers to mean anything:\n${run.stdout}\n${run.stderr}`);
   assert.match(run.stdout, /# pass 3\b/, "control: all three tests ran");
-  // tsx keeps its transform cache at `<TMPDIR>/tsx-<uid>`: the loader's, not anything the suite made.
-  const left = readdirSync(root).filter((name) => !/^tsx-\d+$/.test(name));
+  // tsx keeps its transform cache at `<TMPDIR>/tsx-cache-<uid>` and its socket folder at `<TMPDIR>/tsx-<uid>`: the loader's, not anything the suite made.
+  const left = readdirSync(root).filter((name) => !/^tsx-(?:cache-)?\d+$/.test(name));
   assert.deepEqual(left.sort(), [], "a clean exit removes every worktree, sidecar and fixture it made");
 });
 
@@ -234,6 +234,6 @@ test("W1-T15930 criterion 2: the copy-on-write suite leaves nothing beside its f
   );
   assert.equal(run.status, 0, `the suite must pass for its leftovers to mean anything:\n${run.stdout}\n${run.stderr}`);
   assert.match(run.stdout, /# pass 7\b/, "control: all seven tests ran");
-  const left = readdirSync(root).filter((name) => !/^tsx-\d+$/.test(name));
+  const left = readdirSync(root).filter((name) => !/^tsx-(?:cache-)?\d+$/.test(name));
   assert.deepEqual(left.sort(), [], "a clean exit removes every copy-on-write worktree with its fixture");
 });

@@ -7,9 +7,9 @@
  * It never reads or changes the real temp folder of the account.
  */
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import {
-  closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync,
+  closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, rmSync,
   symlinkSync, utimesSync, writeFileSync,
 } from "node:fs";
 import { tmpdir, userInfo } from "node:os";
@@ -291,6 +291,32 @@ exit "$status"
     ].sort(), r.out);
     assert.match(r.out, /^tsx files pruned: 4, skipped caches=0;/m, r.out);
     assert.doesNotMatch(r.out, /KEEP RISKY \(TSX cache/, r.out);
+  } finally { rmSync(fx.base, { recursive: true, force: true }); }
+});
+
+test("W1-T17112 criterion 1: the cache the installed tsx writes is recognized and trimmed, in the user temp folder and in a job folder", () => {
+  const fx = fixture();
+  try {
+    const job = join(fx.root, "historical-ci");
+    mkdirSync(job, { recursive: true });
+    const entry = join(fx.outside, "entry.ts");
+    writeFileSync(entry, "export const entry: number = 1;\n");
+    for (const temp of [fx.user, job]) {
+      // The real tsx writes the cache, so a later release that moves it or adds a file kind goes red here.
+      execFileSync(process.execPath, ["--import", import.meta.resolve("tsx"), entry],
+        { env: { ...process.env, TMPDIR: temp, NODE_V8_COVERAGE: "", TSX_DISABLE_CACHE: "" } });
+      const cache = join(temp, `tsx-cache-${userInfo().uid}`);
+      const written = readdirSync(cache);
+      assert.ok(written.some(name => /^\d+-[0-9a-f]{40}$/.test(name)), written.join(" "));
+      assert.ok(written.some(name => /^\d+-expiry$/.test(name)), written.join(" "));
+      for (const name of written) age(join(cache, name), 8);
+      writeFileSync(join(cache, hash("f")), "compiled just now");
+    }
+    const r = pass(fx, "--apply");
+    assert.equal(r.status, 0, r.err);
+    assert.doesNotMatch(r.out, /KEEP RISKY \(TSX/, r.out);
+    for (const temp of [fx.user, job])
+      assert.deepEqual(readdirSync(join(temp, `tsx-cache-${userInfo().uid}`)), [hash("f")], r.out);
   } finally { rmSync(fx.base, { recursive: true, force: true }); }
 });
 
