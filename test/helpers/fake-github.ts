@@ -239,3 +239,37 @@ export function fakeGitDataGitHub(o: FakeGitDataOptions) {
   };
   return { api, calls, refs, file, failOn };
 }
+
+/** One row of the REST pull request list, as far as a list reader looks. */
+export interface FakeListedPull {
+  number: number;
+  state: "open" | "closed";
+  merged_at: string | null;
+  updated_at?: string;
+  head: { ref: string };
+}
+
+/**
+ * W1-T17125: the REST pull request list of one repository, newest update first and paged as `page` and `per_page` ask.
+ * `put` adds or moves a pull request, updated `second` seconds after `startMs`. `asked()` returns and clears the
+ * `state:page` of each call since the last one. `answers.before` may answer or throw in the list's place.
+ */
+export function fakePullRequestList(o: { startMs: number; branch: (number: number) => string }) {
+  const at = (second: number) => new Date(o.startMs + second * 1_000).toISOString().replace(".000Z", "Z");
+  const pulls = new Map<number, FakeListedPull>();
+  const asked: string[] = [];
+  const answers: { before?: (call: string) => unknown } = {};
+  const put = (number: number, second: number, state: FakeListedPull["state"], merged: boolean) =>
+    pulls.set(number, { number, state, merged_at: merged ? at(second) : null, updated_at: at(second), head: { ref: o.branch(number) } });
+  const fetch = async (args: string[]): Promise<unknown> => {
+    const query = new URL(`https://api.github.com/${args[1]}`).searchParams;
+    const [state, page, size] = [query.get("state"), Number(query.get("page")), Number(query.get("per_page"))];
+    asked.push(`${state}:${page}`);
+    const answer = answers.before?.(`${state}:${page}`);
+    if (answer !== undefined) return answer;
+    return [...pulls.values()].filter((pull) => pull.state === state)
+      .sort((a, b) => (b.updated_at ?? "").localeCompare(a.updated_at ?? "") || a.number - b.number)
+      .slice((page - 1) * size, page * size).map((pull) => structuredClone(pull));
+  };
+  return { pulls, put, answers, fetch, asked: () => asked.splice(0) };
+}

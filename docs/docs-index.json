@@ -650,6 +650,12 @@
       "grepHint": "Shifted heartbeat control: failure not reproduced"
     },
     {
+      "path": "docs/forensics/held-unpublished-retirement-conflict.md",
+      "title": "Held worktrees with unpublished commits",
+      "summary": "The Azure janitor can retire an unpublished worktree despite its keep-in-place rule.",
+      "grepHint": "Held worktrees with unpublished commits"
+    },
+    {
       "path": "docs/forensics/held-worktree-retirement-record.md",
       "title": "Held-worktree retirement: recovered task evidence",
       "summary": "Inspected on 2026-12-14 at `origin/main`",
@@ -1580,6 +1586,12 @@
       "grepHint": "W1-T16172 authoritative task record"
     },
     {
+      "path": "docs/research/w1-t9071-sandbox-recycle-action-failure.md",
+      "title": "W1-T9071 sessions-action test failure in the sandbox",
+      "summary": "CAUSE: `rsync` was missing from the sandbox's `PATH`. The action printed `codex-sessions-to-data-disk: FAILED: copy into <fixture>/data-disk/codex-sessions` an…",
+      "grepHint": "W1-T9071 sessions-action test failure in the sandbox"
+    },
+    {
       "path": "docs/research/what-core-holds-for-one-operator.md",
       "title": "What public core holds for one operator, who reads it, and where it moves",
       "summary": "Recon for W1-T13729. Read at core `origin/main` eb79fd765. Nothing was changed, filed or pushed.",
@@ -1674,6 +1686,12 @@
       "title": "W1-T14048 acceptance proof and test title comparison",
       "summary": "The repository-native ops-catalog lookup is unreadable in this worker environment;",
       "grepHint": "W1-T14048 acceptance proof and test title comparison"
+    },
+    {
+      "path": "docs/w1-t14215-vs-w1-t14617.md",
+      "title": "Ops task shard reads in W1-T14215 and W1-T14617",
+      "summary": "W1-T14215 was filed first and merged second. Its snapshot binding still matters when ops main advances between lookup and shard read.",
+      "grepHint": "Ops task shard reads in W1-T14215 and W1-T14617"
     },
     {
       "path": "docs/worker-mcp-isolation.md",
