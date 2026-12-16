@@ -8,6 +8,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { runReview, type ReviewCommandHost } from "#src/cli/commands/review.js";
 import { readHeadShaRestAsync } from "#src/lib/arm-auto-merge.js";
+import type { WorkerResult } from "#src/lib/worker.js";
 import type { Config } from "#src/lib/config.js";
 
 const HEAD = "1eadf5a0000000000000000000000000000000ab";
@@ -70,7 +71,7 @@ test("a review awaits the head its host reads, so an awaited host read names the
     config: { claudeBin: "/bin/true", root: "/nonexistent" } as Config,
     log: (step: string, extra: Record<string, unknown> = {}) => { rows.push({ step, extra }); },
     say: () => {},
-    account: (r) => r,
+    account: (r: WorkerResult) => r,
     ledgerPath: "/nonexistent/ledger.ndjson",
     runId: "head-check-awaited",
     shadow: true,
