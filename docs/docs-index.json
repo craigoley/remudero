@@ -596,6 +596,12 @@
       "grepHint": "fleet-heartbeat-watch.yml forensics"
     },
     {
+      "path": "docs/forensics/followup-w1-t13590-task-record.md",
+      "title": "Follow-up: location of W1-T13590's task record",
+      "summary": "Task: Record where W1-T13590's task record lives on origin/main, or that it is absent from every ref.",
+      "grepHint": "Follow-up: location of W1-T13590's task record"
+    },
+    {
       "path": "docs/forensics/followup-w1-t7898-pr-repairs.md",
       "title": "W1-T7898 follow-up: actual repairs for PRs 10578, 10628 and 10671",
       "summary": "The three PRs had different repairs; the inspected `Analyze (actions)` reds were cancelled jobs,",
@@ -1470,6 +1476,12 @@
       "title": "Another instance can hold the Codex history prune",
       "summary": "YES: a running container from another instance holds the history prune when it",
       "grepHint": "Another instance can hold the Codex history prune"
+    },
+    {
+      "path": "docs/research/codex-history-holder-remedy.md",
+      "title": "Options for a second instance holding the Codex history prune",
+      "summary": "Separate Codex homes remove the sibling mount hold when mounts are disjoint, but the nightly rollout sweep must cover each home to reclaim old history.",
+      "grepHint": "Options for a second instance holding the Codex history prune"
     },
     {
       "path": "docs/research/core-container-recycles.md",

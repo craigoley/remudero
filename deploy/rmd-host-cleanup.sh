@@ -2792,13 +2792,23 @@ writer_lock_stable() {
   attrs="$(lsattr -d -- "$1" 2>/dev/null)" || return 1
   [[ "${attrs%% *}" == *i* ]]
 }
+# GNU stat first; BSD stat refuses -c. An unreadable identity prints nothing, and nothing never matches a pin.
+store_identity() { stat -Lc '%d:%i' -- "$1" 2>/dev/null || stat -Lf '%d:%i' -- "$1" 2>/dev/null; }
+# True when fd 6 still holds the lock in place. macOS reports another device number for /dev/fd/6, so -ef never
+# holds there; BSD stat reads the open file from standard input instead. GNU stat reads -f as a filesystem query.
+claim_holds_lock() {
+  local named held
+  [ "$1" -ef /dev/fd/6 ] && return 0
+  [ "$(uname -s)" = Darwin ] || return 1
+  named="$(store_identity "$1")" && held="$(stat -f '%d:%i' <&6 2>/dev/null)" && [ -n "$named" ] && [ "$named" = "$held" ]
+}
 store_enrollment_intact() {
   local store="$1" lock="$1/$TRANSCRIPT_WRITER_LOCK" pin="$1/$TRANSCRIPT_WRITER_LOCK-id" ids
   writer_lock_stable "$pin" && writer_lock_stable "$lock" || return 1
   ids="$(cat -- "$pin" 2>/dev/null)" || return 1
   [[ "$ids" =~ ^[0-9]+:[0-9]+\ [0-9]+:[0-9]+$ ]] || return 1
-  [ "$(stat -Lc '%d:%i' -- "$store" 2>/dev/null)" = "${ids%% *}" ] &&
-    [ "$(stat -Lc '%d:%i' -- "$lock" 2>/dev/null)" = "${ids#* }" ]
+  [ "$(store_identity "$store")" = "${ids%% *}" ] &&
+    [ "$(store_identity "$lock")" = "${ids#* }" ]
 }
 claim_transcript_store() {
   local store="$1" lock="$1/$TRANSCRIPT_WRITER_LOCK" rc=0
@@ -2813,7 +2823,7 @@ claim_transcript_store() {
     return 1
   fi
   # The claim proves exclusion only for the provisioned inode: recheck it is still the lock in place.
-  if ! store_enrollment_intact "$store" || [ ! "$lock" -ef /dev/fd/6 ]; then exec 6<&-; return 1; fi
+  if ! store_enrollment_intact "$store" || ! claim_holds_lock "$lock"; then exec 6<&-; return 1; fi
 }
 archive_transcript() {
   local summary_class=transcripts summary_path="$1"
@@ -3720,7 +3730,7 @@ fleet_archive_file() {
   fi
   post="$(fleet_file_sig "$f")" || post=""
   if [ "$post" != "$pre" ] || [ -n "$($FIND_CMD "$f" \( -mmin "-$window" -o -cmin "-$window" \) -print -quit 2>/dev/null)" ] ||
-     ! cmp -s -- "$f" "$dest" || ! store_enrollment_intact "$store" || [ ! "$store/$TRANSCRIPT_WRITER_LOCK" -ef /dev/fd/6 ] ||
+     ! cmp -s -- "$f" "$dest" || ! store_enrollment_intact "$store" || ! claim_holds_lock "$store/$TRANSCRIPT_WRITER_LOCK" ||
      ! fleet_writer_cgroups_empty; then
     ( umask 077; printf 'RETAINED\t%s\t%s\t%s\t%s\n' "$stamp" "$rel" "$dest" "$label" >> "$manifest" ); fleet_sync "$manifest"
     rm -f -- "$dest"; log "KEEP $f: changed or writer-held after its $label archive copy was listed"; return
