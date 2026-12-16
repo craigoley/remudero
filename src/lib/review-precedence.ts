@@ -9,6 +9,9 @@
  * - no-starvation: the hold lasts only while such a head waits; the first pass with none starts the held work.
  * - in-flight-untouched: this module only answers "start or wait". It never stops or pauses a running worker.
  * - The budget value does not change. This orders who starts next; it adds no limit.
+ * - W1-T17142 (operator 2026-12-16 18:47Z, "Reviews first, same bound"): a CPU shed (`cpu-pressure`) holds a new
+ *   fix or build the same way, because the lanes already running fill the host's measured CPU and a new build would take
+ *   what a waiting review needs. The CPU bound does not change.
  *
  * W1-T15291: the next free worker goes to the oldest waiter, by wait alone. A green head outranks build demand only if it
  * began waiting no later than the build did (a tie goes to the review); a NEW fix round yields to build demand that began
@@ -34,6 +37,15 @@ export interface WaitingGreenHead { prNumber: number; sinceMs: number }
 /** The width reason under which a waiting review takes the next free worker. */
 export const PRECEDENCE_WIDTH_REASON = "host-worker-budget";
 
+/** Every width reason under which a waiting review takes the next free worker. A CPU shed holds review width because
+ *  the lanes already running, builds among them, fill the host's measured CPU (the learned lane bound or the
+ *  weight-relative PSI tier), so a new build would take the CPU a waiting review needs: operator 2026-12-16 18:47Z
+ *  ("Reviews first, same bound"). The bound itself is unchanged; this only orders who starts next. */
+const PRECEDENCE_WIDTH_REASONS: ReadonlySet<string> = new Set([PRECEDENCE_WIDTH_REASON, "cpu-pressure"]);
+
+/** Whether a width decision's reason lets a waiting review take the next free worker. */
+const precedenceReason = (reason: string | undefined): reason is string => reason !== undefined && PRECEDENCE_WIDTH_REASONS.has(reason);
+
 /** W1-T15291: build demand that began strictly before `waiterSinceMs` has waited longer than that waiter. */
 const buildWaitedLonger = (waiterSinceMs: number, buildWaitingSinceMs: number | undefined): boolean =>
   buildWaitingSinceMs !== undefined && Number.isFinite(buildWaitingSinceMs) && buildWaitingSinceMs < waiterSinceMs;
@@ -42,14 +54,14 @@ const buildWaitedLonger = (waiterSinceMs: number, buildWaitingSinceMs: number | 
 const outrankingHeads = (heads: readonly WaitingGreenHead[], nowMs: number, cadenceMs: number): WaitingGreenHead[] =>
   heads.filter((head) => nowMs - head.sinceMs > cadenceMs);
 
-/** Pure. `yield` when the width decision's reason is host-worker-budget and a green head has waited for review longer
+/** Pure. `yield` when the width decision's reason is one of {@link PRECEDENCE_WIDTH_REASONS} and a green head has waited for review longer
  *  than one cadence, however long build demand (`buildWaitingSinceMs`) has waited (W1-T15456); `proceed` otherwise (and
  *  for a cadence that is not positive). */
 export function reviewPrecedence(input: {
   waitingGreenHeads: readonly WaitingGreenHead[]; cadenceMs: number; nowMs: number; widthReason: string | undefined;
   buildWaitingSinceMs?: number;
 }): ReviewPrecedence {
-  if (input.widthReason !== PRECEDENCE_WIDTH_REASON || !(input.cadenceMs > 0)) return "proceed";
+  if (!precedenceReason(input.widthReason) || !(input.cadenceMs > 0)) return "proceed";
   return outrankingHeads(input.waitingGreenHeads, input.nowMs, input.cadenceMs).length > 0 ? "yield" : "proceed";
 }
 
@@ -124,9 +136,9 @@ function decideReviewPrecedence(lane: PrecedenceLane, surface: string, reading: 
   return { decision, waiting };
 }
 
-const waitingText = (waiting: readonly WaitingGreenHead[]): string =>
+const waitingText = (waiting: readonly WaitingGreenHead[], widthReason: string | undefined): string =>
   `${waiting.length} green head(s) wait for review longer than one cadence (${waiting.map((head) => `#${head.prNumber}`).join(", ")})` +
-  ` and the review width is held by ${PRECEDENCE_WIDTH_REASON}`;
+  ` and the review width is held by ${widthReason}`;
 
 const buildWaitText = (sinceMs: number, nowMs: number): string =>
   `build demand has waited ${Math.max(0, Math.floor((nowMs - sinceMs) / 60_000))} min (since ${fixedClock(sinceMs).iso()})`;
@@ -144,7 +156,7 @@ export function fixChildPrecedenceHold(prNumber: number, nowMs: number, cadenceM
   }
   const precedence = decideReviewPrecedence("fix", "child-admission", reading, nowMs, cadenceMs, log, prNumber);
   if (precedence.decision === "proceed") return undefined;
-  return `review precedence: ${waitingText(precedence.waiting)} — the fix round stays queued and will be re-derived next pass`;
+  return `review precedence: ${waitingText(precedence.waiting, reading.widthReason)} — the fix round stays queued and will be re-derived next pass`;
 }
 
 /** W1-T15455: the review width decision the pass itself made. Its `reason` is undefined when the pass's width selector
@@ -193,18 +205,18 @@ export function yieldingFixClaim<P extends { prNumber: number }>(surface: string
   return (pr) => {
     const precedence = decideReviewPrecedence("fix", surface, reading, nowMs, DEFAULT_POLL_INTERVAL_MS, log, pr.prNumber);
     if (precedence.decision !== "proceed") {
-      return { admitted: false, reason: `review precedence: ${waitingText(precedence.waiting)} — repair remains queued and will be re-derived next pass` };
+      return { admitted: false, reason: `review precedence: ${waitingText(precedence.waiting, reading.widthReason)} — repair remains queued and will be re-derived next pass` };
     }
     // W1-T15291: the fix-side mirror. Under the same width reason, build demand older than this round's wait goes first.
     // Read when the round is decided, not when the claim was built: a pass awaits between, and demand may have ended.
     const buildSinceMs = buildDemandSinceMs;
-    if (buildSinceMs !== undefined && reading.widthReason === PRECEDENCE_WIDTH_REASON) {
+    if (buildSinceMs !== undefined && precedenceReason(reading.widthReason)) {
       prior ??= priorBlockersFromLedger(lines);
       const since = prior.get(pr.prNumber)?.since;
       const sinceMs = since === undefined ? Number.NaN : Date.parse(since);
       if (Number.isFinite(sinceMs) && buildWaitedLonger(sinceMs, buildSinceMs)) {
         return { admitted: false, reason: `review precedence: ${buildWaitText(buildSinceMs, nowMs)}, longer than #${pr.prNumber} has waited` +
-          ` (since ${since}) and the review width is held by ${PRECEDENCE_WIDTH_REASON} — repair remains queued and will be re-derived next pass` };
+          ` (since ${since}) and the review width is held by ${reading.widthReason} — repair remains queued and will be re-derived next pass` };
       }
     }
     return claim(pr);
@@ -226,6 +238,6 @@ export function reviewPrecedenceHold(surface: string, now: number | (() => numbe
   const reading = fresh ? latestReading! : { atMs: nowMs, heads: [], widthReason: undefined };
   const precedence = decideReviewPrecedence("build", surface, reading, nowMs, cadenceMs, log, undefined, buildWaitingSinceMs);
   if (precedence.decision === "proceed") return undefined;
-  const detail = waitingText(precedence.waiting);
+  const detail = waitingText(precedence.waiting, reading.widthReason);
   return { control: "REVIEW", detail, reason: `review precedence hold: ${detail}` };
 }

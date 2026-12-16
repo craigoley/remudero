@@ -94,7 +94,7 @@ test("W1-T12712 criterion 1 reviewPrecedence yields only for a green head past o
   assert.equal(reviewPrecedence({ ...at, waitingGreenHeads: [{ prNumber: 7, sinceMs: T0 - CADENCE }] }), "proceed",
     "a wait of exactly one cadence is not longer than it");
   assert.equal(reviewPrecedence({ ...at, waitingGreenHeads: [] }), "proceed");
-  for (const widthReason of ["backlog-not-sustained", "cpu-pressure", "healthy-window", undefined]) {
+  for (const widthReason of ["backlog-not-sustained", "memory-reserve", "healthy-window", undefined]) {
     assert.equal(reviewPrecedence({ ...at, widthReason, waitingGreenHeads: [head] }), "proceed", String(widthReason));
   }
   assert.equal(reviewPrecedence({ ...at, cadenceMs: 0, waitingGreenHeads: [head] }), "proceed");
