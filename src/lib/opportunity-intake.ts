@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
 import { stringify } from "yaml";
 import { systemClock, type Clock } from "./clock.js";
-import { partitionCodeqlQualityAlerts, codeqlQualityProposalId } from "./codeql-quality-intake.js";
+import { partitionCodeqlQualityAlerts, codeqlQualityProposalId, codeqlSecurityRulePackages, CODEQL_SECURITY_OPPORTUNITY_PREFIX } from "./codeql-quality-intake.js";
 import { catalogOrigins } from "./catalog-origins.js";
 import { readEscalationOpsSnapshot } from "./escalation-referent.js";
 import { collectBenchmarkReadinessCandidates, readinessGapOutcome, readReadinessGapSidecar, type ReadinessGapOutcome, type ReadinessGapRead } from "./benchmark-readiness-intake.js";
@@ -29,7 +29,7 @@ import { loadCreditStore } from "./status.js";
 import { gateFireRatesPath } from "./gate-fire-rate.js";
 
 export interface OpportunityCandidate {
-  source: "standing-debt" | "codeql-quality" | "ci-friction" | "followup" | "benchmark-readiness";
+  source: "standing-debt" | "codeql-security" | "codeql-quality" | "ci-friction" | "followup" | "benchmark-readiness";
   repo: string;
   key: string;
   observedAt: string;
@@ -91,6 +91,18 @@ export function collectOpportunityCandidates(ports: OpportunityIntakePorts, work
   const add = (source: OpportunityCandidate["source"], key: string, anchor: string, affected: number, denominator: number, unit: string, value: number, impactUnit: string, remedy: string, related: OpportunityCandidate["related"] = {}, authority: OpportunityCandidate["authority"] = "machine") => {
     candidates.push({ source, key, repo: ports.repo, observedAt, anchor, availability: "available", freshness: "fresh", population: { affected, denominator, unit }, impact: { value, unit: impactUnit }, remedy, authority, related });
   };
+  // W1-T8820: security rule packages lead every other source, most severe first; one read serves both CodeQL sources.
+  let codeql: ReturnType<OpportunityIntakePorts["readCodeql"]> | undefined;
+  try {
+    codeql = ports.readCodeql();
+    if (!codeql.ok) throw new Error(codeql.error);
+    for (const pkg of codeqlSecurityRulePackages(codeql.alerts, work?.feedback ?? [])) {
+      if (!pkg.alerts[0]!.url) throw new Error(`security rule ${pkg.ruleId} has no source anchor`);
+      add("codeql-security", `${CODEQL_SECURITY_OPPORTUNITY_PREFIX}${pkg.ruleId}`, pkg.alerts[0]!.url, pkg.alerts.length, codeql.alerts.length, "scanned alerts", pkg.alerts.length, `open ${pkg.severity} security alerts`, `Repair CodeQL security rule ${pkg.ruleId} (${pkg.severity}) in one bounded fix; verify all ${pkg.alerts.length} alert(s) (${pkg.alerts.map((alert) => `#${alert.id}`).join(", ")}) without dismissing them.`);
+    }
+  } catch (error) {
+    unavailable.push(`codeql-security unavailable: ${String(error)}`);
+  }
   try {
     const debt = readStandingRetroDebt(ports.readStandingDebt());
     for (const entry of debt.entries) {
@@ -101,7 +113,7 @@ export function collectOpportunityCandidates(ports: OpportunityIntakePorts, work
     unavailable.push(reason);
   }
   try {
-    const source = ports.readCodeql();
+    const source = codeql ?? ports.readCodeql();
     if (!source.ok) throw new Error(source.error);
     const partition = partitionCodeqlQualityAlerts(source.alerts, work?.feedback ?? [], []);
     const rules = [...new Set(partition.unassigned.map((alert) => alert.ruleId))].sort();
