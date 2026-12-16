@@ -655,52 +655,70 @@ export function missingFixtureSourceMaps(output, cwd = process.cwd()) {
   return [...scripts];
 }
 
+const RAW_REPORT = /^coverage-\d+-\d{13}-\d+\.json$/;
+
 /** Every script in the raw reports whose source map names a deleted source, both outside `cwd` (W1-T17137). Node names
  *  one per failed report and each rebuild takes minutes, so the repair looks for all of them before its first rebuild.
- *  A report that cannot be read is left for the drop to refuse. */
-export function deletedFixtureSourceMaps(rawDir, cwd = process.cwd()) {
+ *  With `drop`, the same read also removes each one, and every script `drop.named` holds, from its report (W1-T17154):
+ *  a shard holds thousands of reports, too many to read once to search and again to drop. A report that cannot be
+ *  parsed is passed over, unless it holds a named script: then nothing can drop it, and the error stands. */
+export function deletedFixtureSourceMaps(rawDir, cwd = process.cwd(), drop = undefined) {
   const root = resolve(cwd) + sep;
-  const gone = (url) => outsideTree(url, root) && !existsSync(fileURLToPath(url));
-  const scripts = new Set();
+  const known = new Map();
+  const gone = (url) => {
+    let answer = known.get(url);
+    if (answer === undefined) known.set(url, answer = outsideTree(url, root) && !existsSync(fileURLToPath(url)));
+    return answer;
+  };
+  const named = drop?.named ?? [];
+  const scripts = new Set(named);
   for (const name of readdirSync(rawDir)) {
-    if (!/^coverage-\d+-\d{13}-\d+\.json$/.test(name)) continue;
-    const text = readFileSync(join(rawDir, name), "utf8");
+    if (!RAW_REPORT.test(name)) continue;
+    const path = join(rawDir, name);
+    const text = readFileSync(path, "utf8");
+    if (drop) {
+      drop.reports += 1;
+      drop.bytes += text.length;
+    }
+    const holdsNamed = named.some((script) => text.includes(JSON.stringify(script)));
     // Parsing every report is slow, and most name no deleted file at all.
-    if (![...new Set(text.match(/"file:\/\/[^"\\]+"/g))].some((quoted) => gone(quoted.slice(1, -1)))) continue;
-    let cache;
+    if (!holdsNamed && ![...new Set(text.match(/"file:\/\/[^"\\]+"/g))].some((quoted) => gone(quoted.slice(1, -1)))) continue;
+    let report;
     try {
-      cache = JSON.parse(text)["source-map-cache"];
-    } catch {
+      report = JSON.parse(text);
+    } catch (error) {
+      if (holdsNamed) throw error;
       continue;
     }
-    for (const [script, entry] of Object.entries(cache ?? {})) {
+    for (const [script, entry] of Object.entries(report["source-map-cache"] ?? {})) {
       if (outsideTree(script, root) && entry?.data?.sources?.some(gone)) scripts.add(script);
     }
+    if (drop && dropFromReport(rawDir, name, report, [...scripts])) drop.changed.push(path);
   }
   return [...scripts];
 }
 
-/** Removes the source-map-cache entries of `scripts` from the raw reports in `rawDir`. Each changed report's
- *  original moves beside rawDir as evidence. Returns the changed report paths. */
-export function dropFixtureSourceMaps(rawDir, scripts) {
-  const changed = [];
+/** Removes `scripts` from one parsed raw report's source maps. The original moves beside rawDir as evidence. False when
+ *  the report holds none of them. */
+function dropFromReport(rawDir, name, report, scripts) {
+  const cache = report["source-map-cache"];
+  const present = cache && typeof cache === "object" ? scripts.filter((script) => Object.hasOwn(cache, script)) : [];
+  if (present.length === 0) return false;
+  for (const script of present) delete cache[script];
   const aside = `${resolve(rawDir)}-missing-source`;
-  for (const entry of readdirSync(rawDir, { withFileTypes: true })) {
-    if (!entry.isFile() || !/^coverage-\d+-\d{13}-\d+\.json$/.test(entry.name)) continue;
-    const path = join(rawDir, entry.name);
-    const text = readFileSync(path, "utf8");
-    if (!scripts.some((script) => text.includes(JSON.stringify(script)))) continue;
-    const report = JSON.parse(text);
-    const cache = report["source-map-cache"];
-    const present = cache && typeof cache === "object" ? scripts.filter((script) => Object.hasOwn(cache, script)) : [];
-    if (present.length === 0) continue;
-    for (const script of present) delete cache[script];
-    mkdirSync(aside, { recursive: true });
-    renameSync(path, join(aside, entry.name));
-    writeFileSync(path, JSON.stringify(report));
-    changed.push(path);
-  }
-  return changed;
+  mkdirSync(aside, { recursive: true });
+  renameSync(join(rawDir, name), join(aside, name));
+  writeFileSync(join(rawDir, name), JSON.stringify(report));
+  return true;
+}
+
+/** Removes the source-map-cache entries of `scripts`, and of every deleted fixture found on the way, from the raw
+ *  reports in `rawDir`, reading each report once. Each changed report's original moves beside rawDir as evidence.
+ *  Returns the changed report paths; `drop` receives the dropped scripts and what was read. */
+export function dropFixtureSourceMaps(rawDir, scripts, drop = {}) {
+  Object.assign(drop, { named: [...scripts], changed: [], reports: 0, bytes: 0 });
+  drop.scripts = deletedFixtureSourceMaps(rawDir, process.cwd(), drop);
+  return drop.changed;
 }
 
 /** Drops deleted fixtures' source maps from the raw coverage and rebuilds the lcov. The first round drops every one it
@@ -711,16 +729,19 @@ async function repairFixtureSourceMaps(firstOutput, args, rawDir) {
   const dropped = new Set();
   let output = firstOutput;
   for (let round = 0; round < MISSING_SOURCE_ROUNDS; round += 1) {
-    const scripts = missingFixtureSourceMaps(output).filter((script) => !dropped.has(script));
-    if (scripts.length === 0) return false;
+    const named = missingFixtureSourceMaps(output).filter((script) => !dropped.has(script));
+    if (named.length === 0) return false;
+    const drop = {};
     try {
-      if (round === 0) scripts.push(...deletedFixtureSourceMaps(rawDir).filter((script) => !scripts.includes(script)));
-      dropFixtureSourceMaps(rawDir, scripts);
+      const startedAt = Date.now();
+      dropFixtureSourceMaps(rawDir, named, drop);
+      console.log(`test-with-retry: coverage repair read ${drop.reports} raw report(s), ${Math.round(drop.bytes / 1e6)} MB, ` +
+        `in ${((Date.now() - startedAt) / 1000).toFixed(1)} s and dropped ${drop.scripts.length} deleted fixture source map(s)`);
     } catch (error) {
       console.error(`test-with-retry: could not drop deleted fixtures' source maps: ${error.message}`);
       return false;
     }
-    for (const script of scripts) dropped.add(script);
+    for (const script of drop.scripts) dropped.add(script);
     const rebuilt = await runChild(process.execPath, rebuildCoverageChildArgs(rawDir, args), env);
     if (rebuilt.code === 0) {
       const line = `FLAKE-RETRY-RECOVERED: dropped the source maps of deleted fixture module(s) outside the tree and rebuilt lcov — ${[...dropped].join(", ")}`;
@@ -763,9 +784,13 @@ export async function main(argv) {
     return reportTrackedTreeDirt(treeBefore, 0);
   }
 
-  if (coverageFirstPass) reportUnparseableCoverage(first, rawCoverageDir);
+  // W1-T17154: naming the unparseable reports parses every one. When node's own reason is a deleted fixture's source
+  // map the repair below comes first, and only a repair that fails goes on to name them.
+  const repairable = coverageFirstPass && isNodeCommand(cmd) && missingFixtureSourceMaps(first.output).length > 0;
+  if (coverageFirstPass && !repairable) reportUnparseableCoverage(first, rawCoverageDir);
 
   if (process.env.TEST_RETRY === "0") {
+    if (repairable) reportUnparseableCoverage(first, rawCoverageDir);
     return reportTrackedTreeDirt(treeBefore, first.code);
   }
 
@@ -784,15 +809,17 @@ export async function main(argv) {
         `${budgetSeconds}s budget, not enough for another pass`,
       firstNames,
     );
+    if (repairable) reportUnparseableCoverage(first, rawCoverageDir);
     return reportTrackedTreeDirt(treeBefore, first.code);
   }
 
   // W1-T8585: a run that names a failing test or file is never recovered by dropping coverage.
   const namedFailure = firstNames.length > 0 || failedFiles.length > 0;
   // W1-T12415: the lcov is repaired first, so a failed-file retry that passes still leaves the gates a report.
-  if (coverageFirstPass && isNodeCommand(cmd) && /Could not report code coverage/.test(first.output) &&
-      await repairFixtureSourceMaps(first.output, args, rawCoverageDir) && !namedFailure && finalSummaryAllPass(first.output)) {
-    return reportTrackedTreeDirt(treeBefore, 0);
+  if (repairable) {
+    const repaired = await repairFixtureSourceMaps(first.output, args, rawCoverageDir);
+    if (!repaired) reportUnparseableCoverage(first, rawCoverageDir);
+    if (repaired && !namedFailure && finalSummaryAllPass(first.output)) return reportTrackedTreeDirt(treeBefore, 0);
   }
   if (coverageFirstPass && !namedFailure && emptyCoverageFailure(cmd, args, first.output)) return recoverEmptyCoverage(treeBefore, first, cmd, args, rawCoverageDir);
   if (coverageFirstPass) return coverageRetry(treeBefore, first.code, coverageRetryInvocation(cmd, args, failedFiles), failedFiles, firstNames);
