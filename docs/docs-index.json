@@ -1502,6 +1502,12 @@
       "grepHint": "What public core holds for one operator, who reads it, and where it moves"
     },
     {
+      "path": "docs/research/worker-preference-assignment-scope.md",
+      "title": "Worker-preference assignment scope",
+      "summary": "The preference-to-assignment path is built; the harvested scope item needs no further worker change.",
+      "grepHint": "Worker-preference assignment scope"
+    },
+    {
       "path": "docs/reservation-backed-skill-eval.md",
       "title": "Reservation-backed skill eval qualification",
       "summary": "The operator selected this policy on 2026-10-13: a separately approved, bounded",
