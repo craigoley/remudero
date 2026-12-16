@@ -1028,6 +1028,12 @@
       "grepHint": "Bounded heavy READY reservations, v2"
     },
     {
+      "path": "docs/inbox-draft-verify-trace.md",
+      "title": "Inbox draft verification trace",
+      "summary": "An approved proposal's new task gets its authored `verify` value from the Architect draft, with possible mechanical draft repair before filing.",
+      "grepHint": "Inbox draft verification trace"
+    },
+    {
       "path": "docs/inbox-recommendation-root-cause.md",
       "title": "Inbox recommendation dedup root cause",
       "summary": "An unrelated edit in the plan monolith can reset a refused recommendation's dedup key.",
