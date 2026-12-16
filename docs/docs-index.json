@@ -194,6 +194,12 @@
       "grepHint": "Census the scout's trailing-window failure rows and task-citation coverage through the authorized ledger reader"
     },
     {
+      "path": "docs/audits/stale-proof-refusal-recon.md",
+      "title": "W1-T13194 stale proof refusal",
+      "summary": "Refused proof: The reviewer's host ledger check found zero `pr.open_refused` or `fix.refused` rows for December run `W1-T13194-1796742015744`. The ledger recor…",
+      "grepHint": "W1-T13194 stale proof refusal"
+    },
+    {
       "path": "docs/audits/w1-t14642-ops-record-verdict.md",
       "title": "W1-T14642 ops-catalog verdict",
       "summary": "",
