@@ -188,6 +188,12 @@
       "grepHint": "Scout test-only rewrite gap: bounded diagnosis"
     },
     {
+      "path": "docs/audits/scout-trailing-window-census.md",
+      "title": "Census the scout's trailing-window failure rows and task-citation coverage through the authorized ledger reader",
+      "summary": "The daemon's authorized ledger export yielded 19,053 scout-eligible rows across 120 steps.",
+      "grepHint": "Census the scout's trailing-window failure rows and task-citation coverage through the authorized ledger reader"
+    },
+    {
       "path": "docs/audits/w1-t14642-ops-record-verdict.md",
       "title": "W1-T14642 ops-catalog verdict",
       "summary": "",
@@ -630,6 +636,12 @@
       "title": "Forensics: src/lib/github-event-wake.ts",
       "summary": "Every measured fact, incident and design argument the comments in `src/lib/github-event-wake.ts`",
       "grepHint": "Forensics: src/lib/github-event-wake.ts"
+    },
+    {
+      "path": "docs/forensics/heartbeat-shift-control.md",
+      "title": "Shifted heartbeat control: failure not reproduced",
+      "summary": "The heartbeat suite passes at every requested shift on the inspected HEAD; no failing assertion or defect class can be established from these runs.",
+      "grepHint": "Shifted heartbeat control: failure not reproduced"
     },
     {
       "path": "docs/forensics/held-worktree-retirement-record.md",
@@ -1370,6 +1382,12 @@
       "grepHint": "W1-T11038 record location"
     },
     {
+      "path": "docs/recon/w1-t14038-criterion-3-hang.md",
+      "title": "W1-T14038 criterion 3 hang comparison",
+      "summary": "The bounded local run and three inspected main-branch CI executions finished successfully; the reported hang did not reproduce in this checkout.",
+      "grepHint": "W1-T14038 criterion 3 hang comparison"
+    },
+    {
       "path": "docs/recon/w1-t14645-record-location.md",
       "title": "W1-T14645 task record location",
       "summary": "W1-T14645 has no task record in the inspected `origin/main` catalog or in base",
@@ -1508,6 +1526,12 @@
       "grepHint": "Run-child scope grounding for W1-T15005"
     },
     {
+      "path": "docs/research/sd-pam-census-undecidable.md",
+      "title": "Does systemd’s (sd-pam) member block the orphan-session census?",
+      "summary": "The availability check ran on 2026-12-16 from 16:07:36 to 16:08:16 UTC.",
+      "grepHint": "Does systemd’s (sd-pam) member block the orphan-session census?"
+    },
+    {
       "path": "docs/research/triage-relint-unavailable-census.md",
       "title": "Triage relint-unavailable census",
       "summary": "The seven-day replay contains 16 triage rows and one plan row, all caused by deterministic plan validation errors. Moving the seven-day window from the scout r…",
@@ -1524,6 +1548,12 @@
       "title": "Review-reuse follow-up (W1-T14745)",
       "summary": "The pinned catalog commit is `7fd4c0510a990f2781caf51ea05feae69a1e7327`. [Catalog record](https://github.com/craigoley/remudero-ops/blob/7fd4c0510a990f2781caf5…",
       "grepHint": "Review-reuse follow-up (W1-T14745)"
+    },
+    {
+      "path": "docs/research/w1-t16036-incomplete-precheck-and-suite-run.md",
+      "title": "Trace the incomplete census precheck and affected-suite run",
+      "summary": "The original run's cause remains unresolved: its command, verified suite list,",
+      "grepHint": "Trace the incomplete census precheck and affected-suite run"
     },
     {
       "path": "docs/research/w1-t16172-authoritative-task-record.md",

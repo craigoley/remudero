@@ -2,7 +2,7 @@
 
 The measured forensics, incident narratives and design arguments removed from `src/lib/config.ts`
 when its comments were compacted to the plain-language standard (docs/comment-standard.md). Every
-block below is the removed text verbatim, marker characters stripped and nothing else changed.
+archived block below is the removed text verbatim, marker characters stripped and nothing else changed.
 Headings name the symbol or field the text explained; the code keeps a one-line `// Why:` pointer
 where the history mattered. Base revision: origin/main at
 49e429e305c662712b2ee5d653613357a2e03c40; the line numbers below are that revision's.
@@ -262,3 +262,49 @@ create-or-read shape, both the `wx` attempt and the descriptor read now live in 
 `createOrReadExclusive` helper (also used by serve.ts's `resolveServiceTokens`), so a fifth
 round reuses tested code instead of a new copy.
 ```
+
+## Host config inputs to lint-plan
+
+`configPath()` ignores XDG_CONFIG_HOME and uses
+`os.homedir()/.config/remudero/config.json`. On Linux, setting `HOME` changes the home
+directory Node uses for this lookup. Both `loadConfig()` and the read-only
+`existingCliRootWithoutConfig()` use this path. The latter reads the explicit
+`root` and leaves the file alone. `loadConfig()` validates the config and can create
+it on first use.
+
+Host config reads in [`lintPlanCommand`](../../src/run-task.ts)
+
+| When | Config read | How it can affect the verdict |
+| --- | --- | --- |
+| Any mode without `--code-root` | `existingCliRootWithoutConfig()` reads `root` to locate `<root>/state/plan-destination.json`. | If the file names the checkout's origin, `planDestinationWorkingCheckout()` selects the public checkout for code facts and loads its plan alongside the destination plan. This can change dependency resolution, proof and path checks, and changed-task scope. With no usable root or matching destination, lint uses the plan checkout. An explicit `--code-root` skips this lookup. |
+| Online whole-plan run without `--all` and with status-open candidates | `creditedMergedIdsForWholePlan()` calls `loadConfig()` and passes `ledgerPathFor(config)` to `projectPlan()`. | Merge credit can exclude status-open tasks from lint. If the projection cannot resolve, the command scopes by the plan's `status:` fields. |
+| Online `--base` run with changed tasks in scope | `loadConfig()` supplies `<root>/state/ledger.ndjson` via `ledgerPathFor()` for `projectPlan()` over the changed tasks and their dependency closure. | Credit feeds post-merge amendment checks, duplicate-surface filtering, `created-path-undeclared`, `status-done-without-retirement`, and machine-filing dependency admission. If projection fails, the amendment check skips unavailable status and dependency admission can refuse unknown credit. |
+| Changed machine filing that needs dependency evidence in offline `--base` mode | The lazy `dependencyEvidence` callback calls `existingCliRootWithoutConfig()` and uses the explicit absolute `root` to read `<root>/state/merge-credit.json` and `<root>/plan/credit-overrides.yaml`. | Durable merge credit for the checkout's origin can satisfy the dependency. An unavailable config, unusable root or missing positive evidence can block admission. A caller-supplied evidence reader takes precedence. The Actions entry point can supply same-run evidence through `ciDependencyEvidenceForInvocation()`. |
+| Online `--base` run | A separate `loadConfig()` obtains `filingConfig`. Its ledger path feeds `releaseReadersFor()`, which reads ledger release events and `<root>/state/operator-releases.json`. | Resolved releases can satisfy the release requirement for a `verify: human` machine filing. If loading config or resolving releases throws, no releases are supplied. |
+| Online `--base` run with a loaded `filingConfig` | `newPathApprovalIssuerConfig(() => filingConfig)` reads `serve.newPathApprovalIssuer` from the same config object. With a usable issuer binding, the command reads the existing service token under `filingConfig.root` and resolves approval references on changed tasks. | Verified approval facts can satisfy the new-path portion of machine-filing admission. Missing or unverified facts leave that approval unavailable. |
+
+`--offline` skips the `loadConfig()` calls in this command. The destination and
+native dependency-credit lookups can still read the instance config.
+
+### Measured offline verdict
+
+On 2026-12-16, on the Linux worker at `e3471d9a35c03938bfbba3eb2e22e61d7ffb8917`
+with Node 24.24.0, a temporary home held a real instance config with an absolute
+`root`. The worker's permissions excluded the operator's live config and state,
+so the measurement used the private checkout and native credit fixture from
+[`the-offline-plan-lint-names-its-omissions.test.ts`](../../test/the-offline-plan-lint-names-its-omissions.test.ts).
+The probe called `lintPlanCommand` with `--repo-root <fixture> --offline --base <fixture-base>`
+and its default readers. Its one changed machine-authored task, `ZZ-T2`, depended on
+`ZZ-T1`, which had a repository-matched `MERGED` entry in the native credit store.
+
+| Config location | Tasks checked | Failing | Exit |
+| --- | ---: | ---: | ---: |
+| `$HOME/.config/remudero/config.json` and `$XDG_CONFIG_HOME/remudero/config.json` | 1 | 0 | 0 |
+| Only `$XDG_CONFIG_HOME/remudero/config.json` | 1 | 1 | 1 |
+| `$HOME/.config/remudero/config.json` restored | 1 | 0 | 0 |
+
+The plan, base, credit store and XDG copy stayed fixed across those three runs.
+The sole blocker was `[machine-filing-admission]` for `ZZ-T2`. It reported
+`ZZ-T1` dependency credit as `UNKNOWN` because the instance config was absent
+at the path the command reads. With only the XDG copy and the dependency removed,
+the control checked one task and exited 0.
