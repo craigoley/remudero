@@ -111,6 +111,32 @@ export function saveRefillReadGaps(stateDir: string, gapsMs: readonly number[]):
   writeAtomic(join(stateDir, REFILL_READ_GAPS_FILE), `${JSON.stringify({ gapsMs })}\n`);
 }
 
+/**
+ * W1-T17124: the daemon's {@link NextRunnableOpts.isLiveMergeCredited}. A live read can see a pull request merged that
+ * the merged list in use still calls open. Whether that merge credits the task is the list's rule, not this one's, so
+ * the task waits while the list was read no later than the first sighting, and the next list decides. `onSighted`
+ * asks for that list. With no published list the answer is false and selection behaves as it did.
+ */
+export function createLiveMergeHold(options: {
+  listReadAtMs: () => number | undefined;
+  clock: Clock;
+  onSighted: (prNumber: number) => void;
+}): (taskId: string, prNumber: number) => boolean {
+  const sightedAtMs = new Map<string, number>();
+  return (taskId, prNumber) => {
+    const listReadAtMs = options.listReadAtMs();
+    if (listReadAtMs === undefined) return false;
+    const key = `${taskId}#${prNumber}`;
+    const known = sightedAtMs.get(key);
+    const atMs = known ?? options.clock.now();
+    if (known === undefined) {
+      sightedAtMs.set(key, atMs);
+      options.onSighted(prNumber);
+    }
+    return listReadAtMs <= atMs;
+  };
+}
+
 /** A wake marker as serve writes it (lib/github-event-wake.ts SweepWakeMarker), or nothing. */
 type WakeMarkerLike = { deliveryId?: string; event: string; action?: string; receivedAtIso: string } | undefined;
 
