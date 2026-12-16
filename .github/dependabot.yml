@@ -24,7 +24,7 @@ updates:
     # IGNORE-FREE by design (MASTER-PLAN §5 FLEET FINDING): minor+patch
     # bumps are grouped so they don't flood one-PR-per-bump; MAJOR bumps
     # are excluded from AUTO-MERGE at the dep-review lane (W1-T54), never
-    # via an `ignore:` block here.
+    # via an `ignore:` block here. The one `ignore:` below skips a single broken release, not a level.
     # A dependency joins the FIRST group it matches, so the shared group comes first.
     groups:
       agent-sdk-and-image-cli:
@@ -48,6 +48,13 @@ updates:
         update-types:
           - minor
           - patch
+    # tsx 4.23.16 does not rewrite a cache record a killed start left empty, so later starts stay slow for up to
+    # 28 hours (W1-T17112, privatenumber/tsx#882).
+    # Only that release is skipped; test/infra/an-interrupted-start-never-leaves-tsx-slow-for-good.test.ts judges the next.
+    ignore:
+      - dependency-name: tsx
+        versions:
+          - "4.23.16"
 
   # Refreshes deploy/Dockerfile's immutable Node digest when the base image changes.
   - package-ecosystem: docker

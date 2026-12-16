@@ -6867,7 +6867,9 @@ export async function runDaemon(
   // W1-T14654: each expedited pick's lane share, written as one dispatch.expedited row when that task starts.
   const expeditedPicks = new Map<string, ExpeditedStart>();
   const machineShareStateDir = deps.fleetLane?.stateDir ?? deps.plainBackfill?.stateDir;
-  const machineShareRotations = createLedgerRotationMemo((rows) => rows.filter((row) => row.step === "run.start"), { pattern: /run\.start/ });
+  // The digest outlives this process: without it each restart's first pick waited 14 to 304 s (2026-12-16) for archives an earlier one had read.
+  const machineShareRotations = createLedgerRotationMemo((rows) => rows.filter((row) => row.step === "run.start"),
+    { pattern: /run\.start/, holder: "daemon.machine-share", durableDigest: { reducerVersion: "1" } });
   const machineShareRowsFor = async (lines: readonly string[] | undefined): Promise<readonly Record<string, unknown>[] | undefined> => {
     if (lines === undefined) return undefined;
     const rows = restartCycleLedgerRows(lines.filter((line) => line.includes("run.start") || line.includes("queue_judge."))).rows;

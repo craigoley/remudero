@@ -122,9 +122,8 @@ if (step === "second-move") wrap(fs, "renameSync", (_from, to) => cold(to) && ++
 syncBuiltinESMExports();
 await import(${JSON.stringify(pathToFileURL(join(REPO_ROOT, WORKER_MODULE)).href)});
 `;
-  const path = join(dir, "entry.mjs");
-  writeFileSync(path, source);
-  return { url: pathToFileURL(path), held, release: () => writeFileSync(released, "") };
+  // A data: URL, not a file: the coverage report cannot map a file this test has deleted, and repairing that takes minutes.
+  return { url: new URL(`data:text/javascript,${encodeURIComponent(source)}`), held, release: () => writeFileSync(released, "") };
 }
 
 /** Resolves when `done` holds, or when `stop` does: a pass that settled early never hangs a test. */
