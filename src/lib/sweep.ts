@@ -30573,11 +30573,18 @@ async function runSweepPinned(
         from_head: pr.headRefName, head_sha: pr.headSha };
       const otherReds = [...(pr.redRequiredChecks ?? []), ...(pr.ciFailures ?? []).map(f => f.name)]
         .filter(name => name !== "head-identity-gate" && name !== "ci-gate");
-      if (otherReds.length || pr.reviewState === "failure") {
+      const acceptanceGate = "acceptance-author-gate";
+      const pairedRed = otherReds.length > 0 && otherReds.every(name => name === acceptanceGate) &&
+        derived.blocker === "own-red" && disposition === "blocked-fixable" && deps.repairMetadata !== undefined &&
+        (pr.ciFailures ?? []).every(f => f.outsidePrRange !== true && (f.sha === undefined || f.sha === pr.headSha)) &&
+        metadataOnlyRed({ ...pr, redRequiredChecks: otherReds, ciFailures: pr.ciFailures?.filter(f => f.name === acceptanceGate) }) !== undefined;
+      if ((otherReds.length && !pairedRed) || pr.reviewState === "failure") {
         if (!deps.dryRun) appendLine(deps.ledgerPath, { ...row, step: "pr.identity_trailer.refused", reason: "other reds present" });
       } else {
         const key = `${pr.prUrl}@${pr.headSha}`;
         let trailered = false;
+        let bodyRepairJob: string | null | undefined;
+        let waitForGate = true;
         let failure: string | undefined;
         let trailerReason = "head-identity-only red needs a trailer commit";
         if (deps.dryRun) trailerReason = "would judge and trailer the head-identity-only red";
@@ -30595,13 +30602,49 @@ async function runSweepPinned(
               const ports = deps.headRehome;
               if (!ports) throw new Error("identity trailer effects not wired");
               const observed = await ports.observe(pr);
+              const priorEdit = pairedRed ? history.findLast(r => r.step === "sweep.disposed" && r.pr_number === pr.prNumber &&
+                r.head_sha === pr.headSha && r.identity_acceptance_repair_job !== undefined) : undefined;
+              const liveAcceptanceRed = pairedRed && [...(observed.redRequiredChecks ?? []), ...(observed.ciFailures ?? []).map(f => f.name)]
+                .includes(acceptanceGate);
+              const editChecksPending = priorEdit !== undefined && observed.pendingChecks?.some(name => name === acceptanceGate || name === "ci-gate");
+              // Validate the ordinary trailer preconditions before touching the body. Only a
+              // subsequent observation with the body gate green can authorize the actual trailer.
+              const planningView = {
+                ...observed,
+                ...(liveAcceptanceRed ? {
+                  redRequiredChecks: observed.redRequiredChecks?.filter(name => name !== acceptanceGate),
+                  ciFailures: observed.ciFailures?.filter(f => f.name !== acceptanceGate),
+                } : {}),
+                ...(editChecksPending ? { pendingChecks: observed.pendingChecks?.filter(name => name !== acceptanceGate && name !== "ci-gate") } : {}),
+              };
               const planOpts = { filedUnmerged: ports.filedUnmerged };
-              const preliminary = headRehomePlan(pr, observed, undefined, planOpts);
-              const quiet = preliminary.action !== "trailer" && preliminary.needsQuietJudgment ? await ports.judgeQuiet(observed) : undefined;
-              const plan = headRehomePlan(pr, observed, quiet, planOpts);
-              if (plan.action !== "trailer") {
+              const preliminary = headRehomePlan(pr, planningView, undefined, planOpts);
+              const quiet = !editChecksPending && preliminary.action !== "trailer" && preliminary.needsQuietJudgment
+                ? await ports.judgeQuiet(observed) : undefined;
+              const plan = quiet === undefined ? preliminary : headRehomePlan(pr, planningView, quiet, planOpts);
+              // The edit already owns this head while its checks run. Keep all independent
+              // preconditions, and defer the author-activity judgment until the trailer can run.
+              if (editChecksPending && plan.action !== "trailer" && plan.needsQuietJudgment) {
+                trailerReason = "awaiting the edited body gate verdict before repairing head identity";
+              } else if (plan.action !== "trailer") {
                 trailerReason = plan.reason;
+                waitForGate = !pairedRed;
                 appendLine(deps.ledgerPath, { ...row, step: "pr.identity_trailer.refused", reason: plan.reason });
+              } else if (liveAcceptanceRed) {
+                const job = pr.ciFailures?.find(f => f.name === acceptanceGate)?.jobId ?? null;
+                if (priorEdit) {
+                  waitForGate = job === null || job === priorEdit.identity_acceptance_repair_job;
+                  trailerReason = waitForGate ? "awaiting the edited body gate verdict before repairing head identity"
+                    : "the acceptance-author gate is still red after the body repair";
+                } else {
+                  if (await ports.readHead(pr) !== pr.headSha) throw new Error("head moved before acceptance body repair");
+                  const repair = await deps.repairMetadata!(pr, [acceptanceGate]);
+                  waitForGate = repair.repaired;
+                  if (repair.repaired) bodyRepairJob = job;
+                  trailerReason = repair.repaired ? `${repair.reason}; awaiting the edited body gate verdict before repairing head identity`
+                    : `acceptance body repair did not take: ${repair.reason}`;
+                }
+                if (!waitForGate) appendLine(deps.ledgerPath, { ...row, step: "pr.identity_trailer.refused", reason: trailerReason });
               } else {
                 if (await ports.readHead(pr) !== pr.headSha) throw new Error("head moved before identity commit");
                 const started = history.findLast(r => r.step === "pr.identity_trailer.started" && sameHead(r));
@@ -30614,16 +30657,21 @@ async function runSweepPinned(
             }
           } catch (error) {
             failure = String(error);
+            waitForGate = !pairedRed;
             trailerReason = `identity trailer commit refused: ${failure}`;
             appendLine(deps.ledgerPath, { ...row, step: "pr.identity_trailer.refused", reason: failure });
           } finally {
             rehomeFlights.delete(key);
           }
         }
-        byDisposition.wait++;
-        await finalizeDisposition(prIndex, pr, "wait", trailerReason, undefined, trailered, false, failure,
-          trailered ? undefined : trailerReason, undefined, undefined, false, undefined, { identity_trailer: trailered });
-        continue;
+        if (waitForGate) {
+          const acted = trailered || bodyRepairJob !== undefined;
+          byDisposition.wait++;
+          await finalizeDisposition(prIndex, pr, "wait", trailerReason, undefined, acted, false, failure,
+            acted ? undefined : trailerReason, undefined, undefined, false, undefined, { identity_trailer: trailered,
+              ...(bodyRepairJob === undefined ? {} : { identity_acceptance_repair_job: bodyRepairJob }) });
+          continue;
+        }
       }
     }
     const dependencyIdentity = pr.dependencyMainIdentity;
