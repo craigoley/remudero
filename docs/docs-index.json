@@ -1508,6 +1508,12 @@
       "grepHint": "Trace and document the existing escalation close path for sweep reuse"
     },
     {
+      "path": "docs/research/host-janitor-archive-locus.md",
+      "title": "Host janitor and transcript archive placement",
+      "summary": "Source inventory read in the W1-T16504 checkout on 2026-12-16. Citations below name",
+      "grepHint": "Host janitor and transcript archive placement"
+    },
+    {
       "path": "docs/research/model-evidence-program.md",
       "title": "Model evidence program: from fleet work to field trials",
       "summary": "Status: design, 2026-09-25. No trial result, public data transfer, new routing policy, paid call, or merge gate is authorized by this document. The site's `/fi…",
