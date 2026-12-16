@@ -1078,7 +1078,7 @@ function stampMsOf(entry: LedgerCorpusEntry): number {
   return stamp === undefined ? Number.NaN : Date.parse(stamp);
 }
 
-function withinRotationWindow(entries: LedgerCorpusEntry[], windowMs: number, minRotations: number): LedgerCorpusEntry[] {
+export function withinRotationWindow(entries: LedgerCorpusEntry[], windowMs: number, minRotations: number): LedgerCorpusEntry[] {
   const stamps = entries.map(stampMsOf).filter((ms) => !Number.isNaN(ms));
   if (stamps.length === 0) return entries;
   const start = stamps.reduce((a, b) => Math.max(a, b)) - windowMs;
@@ -2462,7 +2462,7 @@ export function createIncrementalLedgerUnion(
     }
   };
   const readOnce = (stateDir: string, readOpts: IncrementalUnionReadOptions): LedgerUnionRecordRead => {
-    const { step, refuseIncomplete, requireArchives, onKeptRotations, ...rest } = readOpts;
+    const { step, refuseIncomplete, requireArchives, onKeptRotations, rotationWindowMs, minRotations, ...rest } = readOpts;
     if (step === undefined || Object.values(rest).some((value) => value !== undefined)) {
       return readLedgerUnionRecordsSync(stateDir, readOpts, fsDeps);
     }
@@ -2470,7 +2470,7 @@ export function createIncrementalLedgerUnion(
     // W1-T9710: the live file parses only a line naming an asked step (JSON-quoted, anywhere in the line), and
     // `stepMatches` still decides. A line not framed as `{...}` is parsed too, so `torn` matches a whole read.
     const candidate = new RegExp([...steps.map((name) => JSON.stringify(name).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")), "^[^{]", "[^}]$"].join("|"));
-    const stateKey = JSON.stringify([stateDir, steps, refuseIncomplete === true, requireArchives === true]);
+    const stateKey = JSON.stringify([stateDir, steps, refuseIncomplete === true, requireArchives === true, rotationWindowMs ?? null, minRotations ?? null]);
     const state: IncrementalUnionState = states.get(stateKey) ?? { rotations: new Map() };
     const finish = (result: LedgerUnionRecordRead): LedgerUnionRecordRead => {
       if (result.ok && opts.verifyRotationContents) {
@@ -2512,7 +2512,10 @@ export function createIncrementalLedgerUnion(
     };
 
     let directoryUnread = false;
-    const { rotations, unclassified, auxiliary } = listedLedgerFiles(stateDir, fsDeps, () => { directoryUnread = true; });
+    const listed = listedLedgerFiles(stateDir, fsDeps, () => { directoryUnread = true; });
+    const { unclassified, auxiliary } = listed;
+    // The rotations the union's own read opens: a rotation before the window is neither read nor held.
+    const rotations = rotationWindowMs === undefined ? listed.rotations : withinRotationWindow(listed.rotations, rotationWindowMs, minRotations ?? 0);
     const keys = new Map<string, string>();
     for (const entry of rotations) {
       try {
@@ -2647,7 +2650,7 @@ export function createIncrementalLedgerUnion(
 
     const tornLines: string[] = [];
     const fingerprints = new Set<unknown>();
-    const result = readLedgerUnionRecordsSync(stateDir, { step, refuseIncomplete, requireArchives, rotationRecords, liveRecords: liveOnce,
+    const result = readLedgerUnionRecordsSync(stateDir, { step, refuseIncomplete, requireArchives, rotationWindowMs, minRotations, rotationRecords, liveRecords: liveOnce,
       pattern: opts.rawPattern, projectRotationLine: projectLine, onTorn: (line) => void tornLines.push(line),
       ...(projectLine === undefined ? {} : { dedupe: false, where: (row) => {
         const fingerprint = row[LEDGER_LINE_FINGERPRINT];

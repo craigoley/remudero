@@ -168,7 +168,7 @@ import { buildRiskJudgeSpawnArgs, JUDGE_SHADOW_COMPARED_KEY, resolveFixProgressJ
 import {
   createIncrementalLedgerUnion, createLedgerRotationMemo, createSizedMemo, incrementalLedgerDigestVersion, ledgerLivePath, ledgerRawLineProjection,
   ledgerRotationDigests, ledgerRotationEntries, ledgerRowsFor, ndjsonLines, readLedgerUnionRecordsMemoized, readLedgerUnionRecordsSync, realLedgerFs,
-  resolveLedgerUnion, rotationStatKey,
+  resolveLedgerUnion, rotationStatKey, withinRotationWindow,
   type IncrementalUnionPass, type LedgerCorpusEntry, type LedgerGrepFsDeps, type LedgerRotationMemo, type LedgerRotationRecords, type LedgerUnionRecordRead,
 } from "./ledger-union.js";
 import { isMergedLedgerRow, PR_TERMINAL_STEP, prUrlKey } from "./ledger-carry.js";
@@ -40722,6 +40722,8 @@ export interface EscalationTriageSlice {
   strictFileIdentity?: boolean;
   /** Verify cached rotation bytes during synchronous history reads. */
   verifyCurrentRotationContents?: boolean;
+  /** Read and hold only the rotations a `rotationWindowMs` union read opens, for a holder whose readers look back no further. */
+  rotationWindowMs?: number;
 }
 
 /** The rung's own slice (W1-T9390): its births and the state keys it already rejudged. */
@@ -40922,7 +40924,7 @@ export function createEscalationTriageHistoryReader(
       return { stateDir, archiveFiles, archiveCount: archiveFiles.length, liveFileRead: false,
         unread: [...strictUnread], unclassified: [], ok: false, rows: [], torn: 0, filesRead: 0 };
     }
-    return union(stateDir, { step: steps, refuseIncomplete: true,
+    return union(stateDir, { step: steps, refuseIncomplete: true, rotationWindowMs: slice.rotationWindowMs,
       onKeptRotations: opts.publishSnapshot && slice.sharedSnapshot ? (parts) => publishCurrentSnapshot(stateDir, parts) : undefined });
   };
   const load = async (stateDir: string): Promise<{ entries: LedgerCorpusEntry[]; stats: Map<string, string>; fresh: number }> => {
@@ -40936,7 +40938,8 @@ export function createEscalationTriageHistoryReader(
     }
     const stats = new Map<string, string>();
     const fresh: LedgerCorpusEntry[] = [];
-    const entries = ledgerRotationEntries(names, stateDir);
+    const listed = ledgerRotationEntries(names, stateDir);
+    const entries = slice.rotationWindowMs === undefined ? listed : withinRotationWindow(listed, slice.rotationWindowMs, 0);
     for (const entry of entries) {
       let key: string;
       try {

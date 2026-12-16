@@ -32,6 +32,8 @@ export interface FleetFlowDetector {
   id: string;
   inputs: readonly string[];
   policy: FleetFlowPolicy;
+  /** How far back its pass asks for rows, when that is further than `policy.longMs`. */
+  lookbackMs?: number;
   /** Return measurements even while healthy or warming up, so history can learn the population. */
   evaluate(rows: readonly FleetFlowRow[], nowMs: number, history: FleetFlowHistory): readonly FleetFlowFinding[];
 }
