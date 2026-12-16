@@ -122,6 +122,12 @@
       "grepHint": "Diagnose whole-file hang in the flow-gardener remedy test file (audit document)"
     },
     {
+      "path": "docs/audits/followup-w1-t9939-failed-check-rows.md",
+      "title": "W1-T9939 failed-check follow-up rows: evidence unavailable",
+      "summary": "The requested cohort could not be examined in this worker checkout. Its ledger row identities,",
+      "grepHint": "W1-T9939 failed-check follow-up rows: evidence unavailable"
+    },
+    {
       "path": "docs/audits/grep-proof-retirements.md",
       "title": "Grep-proof retirements — which commit closed each task",
       "summary": "A read-only report over origin/main at `3cc9c5a1c5` (W1-T15610). It covers every task that",
