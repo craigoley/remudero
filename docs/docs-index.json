@@ -638,6 +638,12 @@
       "grepHint": "Forensics: src/lib/github-event-wake.ts"
     },
     {
+      "path": "docs/forensics/heartbeat-shift-control.md",
+      "title": "Shifted heartbeat control: failure not reproduced",
+      "summary": "The heartbeat suite passes at every requested shift on the inspected HEAD; no failing assertion or defect class can be established from these runs.",
+      "grepHint": "Shifted heartbeat control: failure not reproduced"
+    },
+    {
       "path": "docs/forensics/held-worktree-retirement-record.md",
       "title": "Held-worktree retirement: recovered task evidence",
       "summary": "Inspected on 2026-12-14 at `origin/main`",
