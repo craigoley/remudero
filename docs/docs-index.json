@@ -284,6 +284,12 @@
       "grepHint": "Fix-lane abandonment failures at origin/main"
     },
     {
+      "path": "docs/fix-lane-path-not-changed-recurrence.md",
+      "title": "Fix-lane scope refusals after the partly-touched remedy",
+      "summary": "The host ledger recorded 14 confirmed fully-untouched `path-not-changed` refusals after the November remedy and before W1-T15484. The count fell to zero in the…",
+      "grepHint": "Fix-lane scope refusals after the partly-touched remedy"
+    },
+    {
       "path": "docs/fix-push-failure-causes.md",
       "title": "Causes of the two fix-round push failures",
       "summary": "Both rounds failed to land because Git rejected their force-with-lease pushes with",
