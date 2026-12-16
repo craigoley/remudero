@@ -108,6 +108,13 @@ specific-failure recurrence conclusion.
 
 ## Review recheck: missing grouped counts
 
+Finding class: a lexical proof can match report terminology while the required measured data is
+absent (semantic downgrade). The existing staging-path coverage is
+[`a-recon-task-that-names-ledger-steps-gets-their-rows.test.ts`](../../test/ledger/a-recon-task-that-names-ledger-steps-gets-their-rows.test.ts),
+which verifies extraction of selected live and rotated rows and their coverage summary; it does
+not supply this task's host rows or establish seven-day group counts. The corresponding input
+class remains uncovered in this report because no extract was staged.
+
 At **2026-12-16T08:58:23Z**, the current catalog read returned the same W1-T10232 record
 blob, `1f2e15925b0ce9f4541450de3352c878e5b93b26`. The production emitter and daemon
 callback cited above still exist at the cited checkout lines. The assignment record was
