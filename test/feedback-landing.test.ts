@@ -1415,11 +1415,16 @@ async function landingRequestOfDaemon(t: import("node:test").TestContext, behind
     }) as unknown as DaemonSeams["feedbackLandingSweepRungs"],
     runDaemon: async () => ({ attempted: [], merged: [], stopReason: "stopped", costUsd: 0, ticks: 0 }),
   };
-  const oldHome = process.env.HOME;
+  // The fleet host's environment: on CI the freshness read answers "unreadable" without looking at the checkout.
+  const old = { HOME: process.env.HOME, CI: process.env.CI, GITHUB_ACTIONS: process.env.GITHUB_ACTIONS };
   process.env.HOME = home;
+  delete process.env.CI;
+  delete process.env.GITHUB_ACTIONS;
   t.after(() => {
-    if (oldHome === undefined) delete process.env.HOME;
-    else process.env.HOME = oldHome;
+    for (const [name, value] of Object.entries(old)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
   });
   assert.equal(await daemonCommand(["--allow-self-target", "--plan", join(home, "tasks.yaml"), "--max", "0"], seams), 0);
   assert.ok(request, "the daemon hands its landing sweep a review request");
