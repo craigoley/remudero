@@ -1044,6 +1044,20 @@ export function selectAffectedSuites(changed: readonly string[], input: Affected
   if (input.files.has(crossProviderReview) && crossProviderReviewEdges.some((edge) => changedSet.has(edge))) {
     pathReaders.push(crossProviderReview);
   }
+  // W1-T16324: a coverage shard miss in the review wait path was not recovered by its retry.
+  // Keep that regression suite selected for each recorded producer and consumer edge.
+  const greenPullRequestReview = suitePath("test/review/a-green-pull-request-waiting-for-review-starts-before-a-new-worker.test.ts");
+  const greenPullRequestReviewEdges = [
+    "src/lib/review-sticky-provider.ts",
+    "src/lib/reviewer-model-incidents.ts",
+    "src/lib/sweep.ts",
+    "src/lib/worker-provider.ts",
+    "src/lib/worker.ts",
+    suitePath("test/review/a-diverged-reviewer-model-serves-no-code-pr-review.test.ts"),
+  ];
+  if (input.files.has(greenPullRequestReview) && greenPullRequestReviewEdges.some((edge) => changedSet.has(edge))) {
+    pathReaders.push(greenPullRequestReview);
+  }
   // W1-T16323: keep the review-admission flow suite on the edges missed by the coverage shadow.
   const reviewFlow = suitePath("test/flow-awaiting-review-checks-green-review-never-posted.test.ts");
   const reviewFlowEdges = [
