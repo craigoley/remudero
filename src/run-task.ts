@@ -45624,6 +45624,7 @@ function sweepCommandHost(ports: Pick<SweepCommandHost, "freshTreeGit" | "comman
     captureWorktreeSnapshotViaGit,
     writeFixCensusSnapshotAsync,
     runPlanScopedFixRound,
+    lintPlanForReview,
     materializePlanRoundWorktree: materializePlanRoundWorktreeAsync,
     pushSweepFixRound: (deps, wt, branch, sha, prior, guard) => {
       if (guard !== undefined) return pushFixRoundPrechecked(deps.log, wt, branch, sha, { repo: deps.repo }, pushFixRound, prior, {}, guard);
