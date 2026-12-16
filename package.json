@@ -136,7 +136,7 @@
     "@commitlint/cli": "^21.3.0",
     "@commitlint/config-conventional": "^21.2.0",
     "@stryker-mutator/core": "^9.6.1",
-    "@types/node": "^24.19.1",
+    "@types/node": "^26.6.12",
     "commit-and-tag-version": "^13.5.0",
     "dependency-cruiser": "18.9.0",
     "fast-check": "^4.11.0",
