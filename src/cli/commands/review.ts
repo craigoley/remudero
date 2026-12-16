@@ -4,8 +4,8 @@ import { findTaskInCatalogs, catalogTaskContract, type TaskLookupOptions } from 
 import type { WorkerStreamEvent } from "../../lib/worker.js";
 import type { GhApiFetcher } from "../../lib/open-prs-rest.js";
 import { type WorkerStateSensor, type ReviewRunResult, type MaterializationErrorClass, type MaterializationFailure, type CensusChildResult } from "./run-task-verb.js";
-import { buildBaseProofDirAsync, hostWorktreeGitAtTopLevel, type BaseProofDir } from "../../lib/check-proof.js";
-import { execFileSync, spawn } from "node:child_process";
+import { buildBaseProofDirAsync, hostWorktreeGitAtTopLevelAsync, type BaseProofDir } from "../../lib/check-proof.js";
+import { execFile, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { homedir } from "node:os";
 import { checksStateFromRollup, currentReviewSignal, reportReviewPhase, withheldReviewRefusalRow, readHostedFixProofResults, type HostedFixProofReader } from "../../lib/sweep.js";
@@ -81,7 +81,7 @@ import { ghJson, renderWorkerSettings, cashDivertSpawnFields, spawnWorker, worke
 import { codexManagedDenyReadPaths, underManagedDenyRead } from "../../lib/codex-prompt-only-cwd.js";
 import { engineModules, listEngines, workerWritableRoots } from "../../lib/engine-tree.js";
 import { hashInstallInputs } from "../../lib/install-hash.js";
-import { hostWorktreeGit, hostWorktreeGitAsync } from "../../lib/worktree-git.js";
+import { hostWorktreeGitAsync } from "../../lib/worktree-git.js";
 // @ts-expect-error a plain .mjs script with no declaration file, as src/lib/merged-ratchet-verdict.ts imports its siblings.
 import { PROOF_DISCRIMINATION_JOB, PROOF_DISCRIMINATION_WORKFLOW, RESULT_FORMAT, RESULT_MARKER, bodyDigest, discriminationProofs, proofDiscriminationDigests } from "../../../scripts/proof-discrimination-gate.mjs";
 import { releaseReviewWorktree } from "../../lib/review-worktree-reclaim.js";
@@ -504,12 +504,12 @@ export function reviewerSnapshotErrorRow(e: ReviewerSnapshotError): Record<strin
 }
 
 /** W1-T14938: record the failed git-read phase before runShadowJudge maps the error to shadow_judge.unavailable. */
-export function assertShadowSnapshotIntegrity(
+export async function assertShadowSnapshotIntegrity(
   host: Pick<ReviewCommandHost, "GIT_UNTRACKED_FILES_ALL">, cwd: string, expectedHeadSha: string,
   log: (step: string, fields: Record<string, unknown>) => void,
-): void {
+): Promise<void> {
   try {
-    assertReviewerSnapshotIntegrity(host, cwd, expectedHeadSha);
+    await assertReviewerSnapshotIntegrity(host, cwd, expectedHeadSha);
   } catch (e) {
     // The row is diagnostic: a failed append (a full disk) must never replace the checkout refusal, so the original
     // ReviewerSnapshotError is always the one rethrown.
@@ -569,14 +569,15 @@ export function reviewerDependencyFolder(
 }
 
 /** Clone the exact proof checkout with independent Git metadata and shared immutable objects.
- * The caller's withTempDir owns cleanup on every exit. */
-export function materializeReviewerSnapshot(
+ * The caller's withTempDir owns cleanup on every exit. Every git step is awaited: the daemon runs reviews in-process,
+ * and the synchronous clone, checkout and reads held its loop for each review (about 18 s an hour on 2026-12-15). */
+export async function materializeReviewerSnapshot(
   reviewRoot: string,
   sourceDir: string | undefined,
   expectedHeadSha: string,
   dependencies: { stateDir?: string; denies?: readonly string[]; installRoot?: string } = {},
-): { cwd: string; nodeModules: ReturnType<typeof linkWorktreeNodeModules>; dependencySource: ReviewerDependencySource;
-  dependencyReadRoots: string[]; originMain: string | null } {
+): Promise<{ cwd: string; nodeModules: ReturnType<typeof linkWorktreeNodeModules>; dependencySource: ReviewerDependencySource;
+  dependencyReadRoots: string[]; originMain: string | null }> {
   if (!sourceDir || !existsSync(sourceDir)) {
     throw new ReviewerSnapshotError(
       "materialization",
@@ -591,7 +592,7 @@ export function materializeReviewerSnapshot(
   let sourceHead: string;
   let sourceRepo: string;
   try {
-    [sourceRepo, sourceHead] = hostWorktreeGitAtTopLevel(sourceDir, ["rev-parse", "--show-toplevel", "HEAD"]).trim().split("\n");
+    [sourceRepo, sourceHead] = (await hostWorktreeGitAtTopLevelAsync(sourceDir, ["rev-parse", "--show-toplevel", "HEAD"])).trim().split("\n");
   } catch {
     throw new ReviewerSnapshotError(
       "materialization",
@@ -610,14 +611,15 @@ export function materializeReviewerSnapshot(
   const cwd = join(reviewRoot, "checkout");
   let originMain: string | null;
   try {
-    execFileSync("git", ["clone", "--quiet", "--shared", "--no-checkout", "--", sourceRepo, cwd], {
-      stdio: ["ignore", "pipe", "ignore"],
+    await new Promise<void>((resolveClone, rejectClone) => {
+      execFile("git", ["clone", "--quiet", "--shared", "--no-checkout", "--", sourceRepo, cwd], {},
+        (error) => (error ? rejectClone(error) : resolveClone()));
     });
     // W1-T11343: a clone maps the source's LOCAL main, which the daemon never moves, to origin/main.
     // Pin the source's own origin/main instead; with none keep none, not a stale base posing as main.
-    originMain = hostWorktreeGit(sourceRepo, ["for-each-ref", "--format=%(objectname)", "refs/remotes/origin/main"]).trim() || null;
-    hostWorktreeGit(cwd, originMain ? ["update-ref", "refs/remotes/origin/main", originMain] : ["update-ref", "-d", "refs/remotes/origin/main"]);
-    hostWorktreeGit(cwd, ["checkout", "--quiet", "--detach", "--force", expectedHeadSha]);
+    originMain = (await hostWorktreeGitAsync(sourceRepo, ["for-each-ref", "--format=%(objectname)", "refs/remotes/origin/main"])).trim() || null;
+    await hostWorktreeGitAsync(cwd, originMain ? ["update-ref", "refs/remotes/origin/main", originMain] : ["update-ref", "-d", "refs/remotes/origin/main"]);
+    await hostWorktreeGitAsync(cwd, ["checkout", "--quiet", "--detach", "--force", expectedHeadSha]);
   } catch {
     throw new ReviewerSnapshotError(
       "materialization",
@@ -628,7 +630,7 @@ export function materializeReviewerSnapshot(
 
   let materializedHead: string;
   try {
-    materializedHead = hostWorktreeGit(cwd, ["rev-parse", "HEAD"]).trim();
+    materializedHead = (await hostWorktreeGitAsync(cwd, ["rev-parse", "HEAD"])).trim();
   } catch {
     throw new ReviewerSnapshotError("materialization", "unreadable", "semantic reviewer checkout HEAD is unreadable");
   }
@@ -643,7 +645,11 @@ export function materializeReviewerSnapshot(
   // Only the clone's exclude changes, so a linked dependency tree stays invisible to the post-review
   // cleanliness proof even where .gitignore omits node_modules. Dependency roots outside the
   // checkout reach Codex read-only; the source checkout gets no broader writable sandbox grant.
-  excludeNodeModulesFromGit(cwd);
+  // The common dir is read here, awaited, so the exclude's own default (a synchronous leaf read) never runs on the loop.
+  // A failed read is handed back to the exclude, which reports "failed" exactly as its own read would have.
+  const commonDir = await hostWorktreeGitAsync(cwd, ["rev-parse", "--path-format=absolute", "--git-common-dir"])
+    .then((out) => ({ out: out.trim() }), (error: unknown) => ({ error }));
+  excludeNodeModulesFromGit(cwd, { commonDir: () => { if ("error" in commonDir) throw commonDir.error; return commonDir.out; } });
   const { root: dependencyRoot, source: dependencySource } = reviewerDependencyFolder(sourceDir, dependencies.stateDir,
     dependencies.denies ?? codexManagedDenyReadPaths(), dependencies.installRoot);
   const nodeModules = linkWorktreeNodeModules(sourceDir, cwd, dependencyRoot ? { resolveSource: () => dependencyRoot } : {});
@@ -653,7 +659,7 @@ export function materializeReviewerSnapshot(
 }
 
 /** A semantic result is usable only while the disposable checkout remains exact and clean. */
-export function assertReviewerSnapshotIntegrity(host: Pick<ReviewCommandHost, "GIT_UNTRACKED_FILES_ALL">, cwd: string, expectedHeadSha: string): void {
+export async function assertReviewerSnapshotIntegrity(host: Pick<ReviewCommandHost, "GIT_UNTRACKED_FILES_ALL">, cwd: string, expectedHeadSha: string): Promise<void> {
   const { GIT_UNTRACKED_FILES_ALL } = host;
   // W1-T14938: each read runs alone, so a refusal names the subcommand that failed, its error and whether the path exists.
   const unreadable = (gitCommand: string, e: unknown) => new ReviewerSnapshotError(
@@ -662,14 +668,14 @@ export function assertReviewerSnapshotIntegrity(host: Pick<ReviewCommandHost, "G
   );
   let actualHead: string;
   try {
-    actualHead = hostWorktreeGit(cwd, ["rev-parse", "HEAD"]).trim();
+    actualHead = (await hostWorktreeGitAsync(cwd, ["rev-parse", "HEAD"])).trim();
   } catch (e) {
     throw unreadable("rev-parse", e);
   }
   let status: string;
   try {
     // W1-T14939: no output bound — Node's 1 MiB default turned a large dirty tree into ENOBUFS, read as "unreadable".
-    status = hostWorktreeGit(cwd, ["status", "--porcelain=v1", GIT_UNTRACKED_FILES_ALL], { maxBuffer: Infinity });
+    status = await hostWorktreeGitAsync(cwd, ["status", "--porcelain=v1", GIT_UNTRACKED_FILES_ALL], { maxBuffer: Infinity });
   } catch (e) {
     throw unreadable("status", e);
   }
@@ -2417,7 +2423,7 @@ export async function runReview(host: ReviewCommandHost, args: {
       );
       // W1-T115: withTempDir cleans up after throws too. Leaked rmd-review-* dirs drove the ENOSPC incident.
       await withTempDir("review", async (reviewRoot) => {
-        const snapshot = materializeReviewerSnapshot(reviewRoot, args.headCheckoutDir, headSha, { stateDir: dirname(args.ledgerPath) });
+        const snapshot = await materializeReviewerSnapshot(reviewRoot, args.headCheckoutDir, headSha, { stateDir: dirname(args.ledgerPath) });
         log("review.reviewer.materialized", {
           head_sha: headSha,
           node_modules: snapshot.nodeModules,
@@ -2586,7 +2592,7 @@ export async function runReview(host: ReviewCommandHost, args: {
               promptTemplate,
               prompt, // NEVER resumeSessionId, NEVER forkSession — fresh by construction.
             });
-            assertReviewerSnapshotIntegrity(host, snapshot.cwd, headSha);
+            await assertReviewerSnapshotIntegrity(host, snapshot.cwd, headSha);
             if (priorSignal !== undefined && reviewer.exit?.kind === "signal") {
               log("review.reviewer.signal_ended_twice", {
                 first_signal: priorSignal, second_signal: reviewer.exit.signal,
@@ -2675,7 +2681,7 @@ export async function runReview(host: ReviewCommandHost, args: {
               promptTemplate,
               prompt,
             }));
-            assertShadowSnapshotIntegrity(host, snapshot.cwd, headSha, log);
+            await assertShadowSnapshotIntegrity(host, snapshot.cwd, headSha, log);
             return {
               decision: reviewerSemanticVerdicts(shadow, criteria.length),
               servedModel: shadow.servedModel ?? shadow.routedModel ?? null,
