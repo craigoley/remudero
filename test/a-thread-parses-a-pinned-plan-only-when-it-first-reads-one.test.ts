@@ -74,7 +74,7 @@ if (!isMainThread) {
     const path = join(root, "tasks.yaml");
     writeFileSync(path, record("DISK"));
     const rows: Row[] = [];
-    let onRow: (() => void) | undefined;
+    const rowWaiters = new Set<() => void>();
     return {
       root, path, rows,
       publish(ref: string, texts?: string[]) {
@@ -82,15 +82,18 @@ if (!isMainThread) {
         publishThreadPlan({ path, repoDir: root, ref }, {
           plan: { tasks: [], byId: new Map() }, quarantined: [],
           text: source && packPlanBlobs(source), gitMs: 7,
-        }, (step, extra = {}) => { rows.push({ step, extra }); onRow?.(); });
+        }, (step, extra = {}) => {
+          rows.push({ step, extra });
+          for (const check of rowWaiters) check();
+        });
       },
       logged(thread: Worker, ref: string, step = PLAN_PIN_ADOPTED_STEP): Promise<Row> {
         return new Promise((resolve) => {
           const check = () => {
             const row = rows.find((row) => row.step === step && row.extra.threadId === thread.threadId && row.extra.ref === ref);
-            if (row) { onRow = undefined; resolve(row); }
+            if (row) { rowWaiters.delete(check); resolve(row); }
           };
-          onRow = check;
+          rowWaiters.add(check);
           check();
         });
       },
@@ -171,11 +174,12 @@ if (!isMainThread) {
     assert.deepEqual(f.rows.map((row) => row.extra.ref), ["current", "next"]);
   });
 
-  test("startup asks defer parsing and every worker role is carried through the adoption log", { timeout: 15_000 }, async (t) => {
+  test("startup asks defer parsing and every worker role is carried through the adoption log", { timeout: 60_000, concurrency: 2 }, async (t) => {
     const f = fixture(t);
     const texts = [record("A")];
+    const expected = mergePlanBlobsQuarantiningDuplicates(blobs("published", texts));
     f.publish("published", texts);
-    for (const [data, role] of [
+    await Promise.all([
       [{ kind: "remudero-read-model" }, "projector"],
       [{ kind: "remudero-read-model-slow-lane" }, "slow-lane"],
       [{ kind: "remudero-console-projection" }, "console"],
@@ -183,14 +187,37 @@ if (!isMainThread) {
       [{ kind: "remudero-read-model-issue" }, "other"],
       [{ kind: "toString" }, "other"],
       [{}, "other"],
-    ] as const) {
-      const worker = spawn(t, f.path, data);
+    ].map(([data, role]) => t.test(JSON.stringify(data), { timeout: 10_000 }, async (roleTest) => {
+      const worker = spawn(roleTest, f.path, data as Record<string, unknown>);
       await worker.receive("ready");
       assert.equal((await worker.receive("received", "published")).decodes, 0);
-      assert.deepEqual((await worker.read()).load, mergePlanBlobsQuarantiningDuplicates(blobs("published", texts)));
+      assert.deepEqual((await worker.read()).load, expected);
       assert.equal((await f.logged(worker.thread, "published")).extra.threadRole, role);
-      await worker.thread.terminate();
+    })));
+  });
+
+  test("W1-T16449 pins the cause of the intermittent failure", { timeout: 10_000 }, async (t) => {
+    const f = fixture(t);
+    const first = spawn(t, f.path, { kind: "remudero-read-model" });
+    const second = spawn(t, f.path, { kind: "remudero-read-model-slow-lane" });
+    await Promise.all([first.receive("ready"), second.receive("ready")]);
+    const texts = [record("OVERLAP")];
+    f.publish("overlapping-adoptions", texts);
+    for (const worker of [first, second]) {
+      assert.equal((await worker.receive("received", "overlapping-adoptions")).decodes, 0);
     }
+
+    // Both waiters exist before either read emits its adoption row. A single mutable
+    // callback loses the first wait when the second worker registers its log check.
+    const firstLogged = f.logged(first.thread, "overlapping-adoptions");
+    const secondLogged = f.logged(second.thread, "overlapping-adoptions");
+    const [firstRead, secondRead] = await Promise.all([first.read(), second.read()]);
+    const expected = mergePlanBlobsQuarantiningDuplicates(blobs("overlapping-adoptions", texts));
+    assert.deepEqual(firstRead.load, expected);
+    assert.deepEqual(secondRead.load, expected);
+    const [firstRow, secondRow] = await Promise.all([firstLogged, secondLogged]);
+    assert.deepEqual([firstRow.extra.threadRole, secondRow.extra.threadRole], ["projector", "slow-lane"]);
+    assert.equal(f.rows.filter((row) => row.extra.ref === "overlapping-adoptions").length, 2);
   });
 
   test("missing or invalid pin text reports adoption failure only on read and a valid pin recovers", { timeout: 10_000 }, async (t) => {

@@ -45,20 +45,20 @@ function slotDaemon() {
   return { root, stateDir, installRoot, slotModules, source, snapshot, done: () => rmSync(root, { recursive: true, force: true }) };
 }
 
-test("W1-T17012 criterion 1: a denied slot install is replaced by a readable install of the same lockfile", () => {
+test("W1-T17012 criterion 1: a denied slot install is replaced by a readable install of the same lockfile", async () => {
   const f = slotDaemon();
   try {
     const pinned = install(join(f.root, "remudero"));
     const other = install(join(f.root, "older"), "0.9.0");
     engine(f.stateDir, "b".repeat(64), 2, other);
     engine(f.stateDir, "a".repeat(64), 1, pinned);
-    const fromEngine = f.snapshot();
+    const fromEngine = await f.snapshot();
     assert.equal(fromEngine.dependencySource, "engine");
     assert.deepEqual(fromEngine.dependencyReadRoots, [pinned], "the newest engine links another lockfile's install, so it is passed over");
     assert.equal(realpathSync(join(fromEngine.cwd, "node_modules")), pinned, "the checkout links what the reviewer may read");
 
     const tree = install(join(f.root, "deps", "fixture", hashInstallInputs(f.installRoot)));
-    const fromDeps = f.snapshot();
+    const fromDeps = await f.snapshot();
     assert.equal(fromDeps.dependencySource, "deps");
     assert.deepEqual(fromDeps.dependencyReadRoots, [tree]);
   } finally {
@@ -98,7 +98,7 @@ test("W1-T17012 criterion 2: with no readable install Codex is asked for no deni
   const f = slotDaemon();
   try {
     engine(f.stateDir, "b".repeat(64), 2, install(join(f.root, "older"), "0.9.0"));
-    const snapshot = f.snapshot();
+    const snapshot = await f.snapshot();
     assert.equal(snapshot.dependencySource, "denied");
     assert.equal(realpathSync(join(snapshot.cwd, "node_modules")), f.slotModules, "the link stays for a reviewer no managed rule stops");
 
@@ -119,13 +119,13 @@ test("W1-T17012 criterion 3: the managed denies stay, and a folder no rule cover
   const f = slotDaemon();
   try {
     engine(f.stateDir, "a".repeat(64), 1, install(join(f.root, "remudero")));
-    const undenied = f.snapshot([]);
+    const undenied = await f.snapshot([]);
     assert.equal(undenied.dependencySource, "install-root");
     assert.deepEqual(undenied.dependencyReadRoots, [f.slotModules], "no rule covers it, so a matching engine install changes nothing");
     assert.ok((await codexReviewArgs(undenied.cwd, undenied.dependencyReadRoots, [])).includes(`${JSON.stringify(f.slotModules)}="read"`));
 
     const own = install(f.source.dir);
-    const fromCheckout = f.snapshot();
+    const fromCheckout = await f.snapshot();
     assert.equal(fromCheckout.dependencySource, "checkout");
     assert.deepEqual(fromCheckout.dependencyReadRoots, [own]);
     assert.ok(existsSync(dirname(own)) && readFileSync(join(dirname(own), "package.json"), "utf8").includes("fixture"));

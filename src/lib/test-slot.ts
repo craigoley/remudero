@@ -756,7 +756,9 @@ export function verifyProcfsView(view: ProcfsView): string | undefined {
     const head = left?.split(" ") ?? [];
     const tail = right?.split(" ") ?? [];
     if (head.length < 6 || tail.length !== 3 || !/^[0-9]+$/.test(head[0]!) || !/^[0-9]+$/.test(head[1]!) ||
-        !/^[0-9]+:[0-9]+$/.test(head[2]!) || !head[3]!.startsWith("/") || !head[4]!.startsWith("/") || tail[0] === "") {
+        !/^[0-9]+:[0-9]+$/.test(head[2]!) || !head[4]!.startsWith("/") || tail[0] === "" ||
+        // W1-T17038: a bind-mounted namespace file (docker's /run/docker/netns/*) has the root "net:[4026532483]".
+        !(head[3]!.startsWith("/") || (tail[0] === "nsfs" && /^[a-z_]+:\[[0-9]+\]$/.test(head[3]!)))) {
       return `malformed mountinfo line ${index + 1}`;
     }
     mounts.push({ id: head[0]!, parent: head[1]!, device: head[2]!, root: unescapeMountPath(head[3]!),
@@ -804,6 +806,19 @@ const kernelStartOf = (raw: string): string | undefined => {
 /** Field 3 of a /proc/<pid>/stat line: the process state letter (R, S, D, Z, ...). */
 const kernelStateOf = (raw: string): string | undefined =>
   raw.includes(")") ? raw.slice(raw.lastIndexOf(")") + 1).trim().split(/\s+/)[0] : undefined;
+
+/**
+ * W1-T17038: true when a process whose namespace link this user may not read is still proven outside the recorded
+ * namespace by its world-readable NSpid and cgroup: it is in the initial namespace, or its cgroup names exactly one
+ * docker container and that is not the recorded owner's. A throw is the caller's, and proves nothing.
+ */
+function outsideRecordedNamespace(pid: string, held: TestSlotHolder, read: (path: string) => string): boolean {
+  const ids = nsPids(read(`/proc/${pid}/status`));
+  if (ids === undefined) return false;
+  if (ids.length === 1) return true;
+  const containers = [...read(`/proc/${pid}/cgroup`).matchAll(/docker[-/]([0-9a-f]{64})\b/g)].map(match => match[1]!);
+  return /^[0-9a-f]{12}$/.test(held.host) && containers.length === 1 && !containers[0]!.startsWith(held.host);
+}
 
 /** Namespace-id reuse or complete absence proves the old namespace's whole tree ended (W1-T12504). */
 export function probeRecordedPidNamespace(held: TestSlotHolder, host: ReservedTreeProbeHost = {}): ReservedTreeEvidence {
@@ -867,8 +882,10 @@ export function probeRecordedPidNamespace(held: TestSlotHolder, host: ReservedTr
         if (read(`/proc/${pid}/ns/pid`) !== held.pidNs) return unknown(`namespace init ${pid} changed during observation`);
         return result;
       } catch (error) {
-        const reason = `${pid}: ${String(error)}`;
-        unreadable.push(reason);
+        // W1-T17038: the sweep's non-root user cannot read another user's link, so decide from what it can read.
+        try { if (outsideRecordedNamespace(pid, held, read)) continue; }
+        catch { /* Reason: the fallback could not read this entry either, so the first error stands and keeps the hold. */ }
+        unreadable.push(`${pid}: ${String(error)}`);
       }
     }
     if (unreadable.length > 0) return unknown(`incomplete: unreadable process entries: ${unreadable.slice(0, 5).join("; ")}`);

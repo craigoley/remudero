@@ -162,7 +162,6 @@ const SYNC_SPAWN_LOOP_BASELINE: Readonly<Record<string, number>> = {
   mainRecords: 1,
   mainTrailerTaskIds: 1,
   manifestLastCommitMs: 1,
-  materializeReviewerSnapshot: 1,
   mergeBaseFor: 1,
   mergeDirectViaRest: 1,
   mergeShaNow: 1,
