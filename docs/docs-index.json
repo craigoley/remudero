@@ -176,6 +176,12 @@
       "grepHint": "Measure green CI exposure without treating PR existence as evidence"
     },
     {
+      "path": "docs/audits/recon-review-sticky-history-memo-version.md",
+      "title": "Sticky reviewer history: pattern and memo-version audit",
+      "summary": "Retain `sticky-reviewer-history-v5`: the two pattern expansions in W1-T15447 already advanced the cache version. Reusing an unchanged version across either exp…",
+      "grepHint": "Sticky reviewer history: pattern and memo-version audit"
+    },
+    {
       "path": "docs/audits/scout-test-only-rewrite-gap.md",
       "title": "Scout test-only rewrite gap: bounded diagnosis",
       "summary": "The historical rewrite refusal is identified as `design-invariant-proof`; the current live",
