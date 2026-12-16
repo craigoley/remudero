@@ -22548,7 +22548,7 @@ function projectFixReviewChronology(row: Record<string, unknown>): Record<string
   return { step, ts, task_id, head_sha, pr_number, pr_url, review_decision_digest, finding_verified_count, finding_unverified_count };
 }
 const SWEEP_REPAIR_HISTORY_SLICE: EscalationTriageSlice = { holder: "sweep.repair-history",
-  steps: [...SWEEP_REFRESH_STEPS, ...FIX_ROUND_ARCHIVE_STEPS, "fix.scope_amendment", PR_TERMINAL_STEP,
+  steps: [...SWEEP_REFRESH_STEPS, ...FIX_ROUND_ARCHIVE_STEPS, "fix.scope_amendment", PR_TERMINAL_STEP, PLAN_LINT_REPAIR_STEP,
     "fix.progress_judged", "fix.progress_reused", "panel.question_answered", FIX_CI_WAIT_HANDOFF_STEP, "fix.live_round_resumed",
     "review.finding", "review.posted"], project: projectFixReviewChronology };
 const sweepRepairHistoryReaders = new Map<string, EscalationTriageHistoryReader>();
@@ -30820,7 +30820,13 @@ async function runSweepPinned(
         pr.reviewState === "failure" && pr.unmetCriteria.length === 0 && !isBlockedCi(pr) && !deps.dryRun &&
         deps.repairPlanFilingLint !== undefined && isPlanFilingHead(pr.headRefName) &&
         reviewFailNamesPlanLint(pr.reviewSummary) && deps.repairAdmissionSurface !== "light" &&
-        (deps.actionable?.(disposition, pr) ?? true) && !planLintRepairTriedAtHead(ledgerLines, pr.prNumber, pr.headSha)) {
+        (deps.actionable?.(disposition, pr) ?? true) && !planLintRepairTriedAtHead(ledgerLines, pr.prNumber, pr.headSha) &&
+        // The live file rotates: the once-per-lineage bound also reads the archives, and an incomplete read repairs nothing.
+        await (async () => {
+          if (deps.readLedger !== undefined) return true;
+          const archived = await readRepairArchive();
+          return archived !== undefined && !planLintRepairTriedAtHead(archived, pr.prNumber, pr.headSha);
+        })()) {
       let repairOutcome: PlanFilingLintRepairOutcome;
       try {
         repairOutcome = await deps.repairPlanFilingLint(pr);

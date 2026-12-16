@@ -1,5 +1,9 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
+import { rotateLedger } from "#src/lib/ledger.js";
 import { DEFAULT_SWEEP_POLICY, runSweep, type OpenPrView, type SweepDeps } from "#test/helpers/sweep-test.js";
 import { PLAN_LINT_REPAIR_STEP, repairPlanFilingLint, type PlanFilingLintRepairIo, type PlanFilingLintRepairOutcome } from "#src/lib/plan-filing-lint-repair.js";
 import type { PlanLintOutcome } from "#src/lib/review.js";
@@ -138,4 +142,28 @@ test("W1-T17000 criterion 3: invariant:unrepairable-lint-still-escalates — a l
   assert.deepEqual(other.calls, []);
   assert.equal(other.disposed()?.disposition, "blocked-ambiguous");
   void escalations;
+});
+
+test("W1-T17000 criterion 2: a repair row rotated out of the live ledger still stands its pushed head down", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "rmd-plan-lint-repair-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const ledgerPath = join(dir, "ledger.ndjson");
+  const ts = new Date(Date.now() - 3_600_000).toISOString();
+  const prior = { ts, run_id: "SWEEP-old", task_id: "SWEEP", step: PLAN_LINT_REPAIR_STEP, pr_number: filing.prNumber,
+    head_sha: HEAD, outcome: "pushed", checks: [BARE], pushed_head_sha: REPAIRED, repaired: ["grep-word-bound:WRECK-T23"] };
+  const noise = Array.from({ length: 100 }, (_, n) => ({ ts, run_id: "x", step: "ci.polling", detail: "x".repeat(300), n }));
+  writeFileSync(ledgerPath, [prior, ...noise].map((row) => JSON.stringify(row)).join("\n") + "\n");
+  assert.equal(rotateLedger(ledgerPath, { ceilingBytes: 20_000, smoothingWindowMs: 0 }).rotated, true);
+  writeFileSync(ledgerPath, "");
+  const calls: number[] = [];
+  const deps = {
+    runId: "plan-lint-repair-rotated", ledgerPath, arm() {}, close() {}, postReview: async () => {}, escalate() {},
+    dispatchFix() { assert.fail("a plan filing never enters the code rung"); },
+    readPlanRepairFacts: () => ({ authorLogin: "remudero-fleet[bot]", title: "chore(plan): --mode=expand — add WRECK-T23" }),
+    repairPlanFilingLint: async (pr: OpenPrView) => { calls.push(pr.prNumber); return { outcome: "declined", reason: "x", checks: [] }; },
+  } as unknown as SweepDeps;
+  await runSweep([{ ...filing, headSha: REPAIRED }, peer], deps, DEFAULT_SWEEP_POLICY);
+  assert.deepEqual(calls, [], "the archived repair row bounds the lineage");
+  await runSweep([{ ...filing, headSha: "c".repeat(40) }, peer], deps, DEFAULT_SWEEP_POLICY);
+  assert.deepEqual(calls, [filing.prNumber], "a head outside that lineage is still repaired: the archive was read, not refused");
 });
