@@ -220,6 +220,16 @@ export function laneTarget(inputs: LaneTargetInputs): LaneTarget {
   };
 }
 
+/** W1-T17054 — whether the host's memory alone keeps the build past `occupied` from starting: the reading's host arm set
+ *  the target, and with that arm set aside (and the growth step, which only paces recovery from an earlier cut) the same
+ *  reading would admit one. The WIP, container, pressure or CPU bound refusing it too is another cause. */
+export function heldByHostMemoryAlone(inputs: LaneTargetInputs, result: LaneTarget, occupied: number): boolean {
+  if (result.binding !== "host" || result.target > occupied || "unread" in inputs.memory) return false;
+  return laneTarget({
+    ...inputs, previous: { ...inputs.previous, target: Infinity }, memory: { ...inputs.memory, hostBaseAvailableMib: null },
+  }).target > occupied;
+}
+
 /** `usage_usec` from a cgroup v2 `cpu.stat`, or null when the line is absent. */
 export function parseCpuUsageUsec(text: string): number | null {
   const raw = /^usage_usec (\d+)$/m.exec(text)?.[1];
@@ -673,6 +683,7 @@ export const SHARED_HOST_MEMORY_STALE_MS = STATIC_WORK_PROJECTION_STALE_MS;
 export function publishSharedHostMemory(reading: LaneMemoryReading | { unread: string }, atMs: number, dir?: string): void {
   if ("unread" in reading || reading.hostBaseAvailableMib === null || !Number.isFinite(reading.hostBaseAvailableMib)) {
     publishedSharedHostMemory = null;
+    clearBuildHeldForHostMemory();
     publishStaticWorkProjection(null, atMs, dir);
     return;
   }
@@ -718,6 +729,32 @@ export function refreshSharedHostMemory(nowMs: number, reader = sharedHostMemory
   return sharedHostMemory(nowMs);
 }
 
+/** W1-T17054 — the runnable build the host memory arm is holding: when that hold began, and when the reading that last
+ *  refused it was taken. Both are this process's clock, the one ledger rows are stamped with. */
+let buildHeldForHostMemory: { sinceMs: number; readAtMs: number } | undefined;
+
+/**
+ * W1-T17054 — the build lane records that the reading taken at `readAtMs` left no host memory for a runnable build. A
+ * hold still standing at `nowMs` keeps its start, so the wait ages; otherwise it begins now. The daemon calls this only
+ * for a build that host memory refused, never for one a drain, pause, WIP limit or another bound holds.
+ */
+export function noteBuildHeldForHostMemory(readAtMs: number, nowMs: number): void {
+  buildHeldForHostMemory = { sinceMs: buildHeldForHostMemorySince(nowMs) ?? nowMs, readAtMs };
+}
+
+/** W1-T17054 — a build started, the lane is held for something else, or the reading went unread: no build waits. */
+export function clearBuildHeldForHostMemory(): void {
+  buildHeldForHostMemory = undefined;
+}
+
+/** W1-T17054 — since when a runnable build has waited on host memory, or undefined when none does. The hold lives no
+ *  longer than the reading behind it ({@link SHARED_HOST_MEMORY_STALE_MS}), so a loop that stopped reading its lanes
+ *  has no waiting build, and neither has a daemon that has not read them yet. */
+export function buildHeldForHostMemorySince(nowMs: number): number | undefined {
+  const held = buildHeldForHostMemory;
+  return held === undefined || nowMs - held.readAtMs > SHARED_HOST_MEMORY_STALE_MS ? undefined : held.sinceMs;
+}
+
 type SharedRowLog = (step: string, extra?: Record<string, unknown>) => void;
 
 /**
@@ -735,6 +772,8 @@ export interface SharedHostMemoryPass {
   snapshot: SharedHostMemory | undefined;
   /** When the current segment was pinned: with no snapshot, a re-read is attempted once this is past the bound. */
   pinnedAtMs: number;
+  /** W1-T17054 — since when a build waited on host memory as the segment was pinned; absent, none did. */
+  buildHeldSinceMs?: number;
   width?: { ownMib: number | null; readMib: number | null; width: number; ownWidth: number; yieldedWidth: boolean };
   heldPrs: Set<number>;
   /** The current segment's row has been written, unchanged since. */
@@ -753,8 +792,11 @@ export interface SharedHostMemoryPass {
 
 /** W1-T14903 — pin this pass's snapshot: the fresh shared one, re-read when expired. */
 export function openSharedHostMemoryPass(nowMs: number, reader = sharedHostMemoryReader): SharedHostMemoryPass {
+  const snapshot = refreshSharedHostMemory(nowMs, reader);
+  const buildHeldSinceMs = buildHeldForHostMemorySince(nowMs);
   return {
-    snapshot: refreshSharedHostMemory(nowMs, reader), pinnedAtMs: nowMs, heldPrs: new Set(), written: false, pendingRows: [],
+    snapshot, pinnedAtMs: nowMs, heldPrs: new Set(), written: false, pendingRows: [],
+    ...(buildHeldSinceMs === undefined ? {} : { buildHeldSinceMs }),
     ...(reader === undefined ? {} : { reader }), late: false,
   };
 }
@@ -783,6 +825,7 @@ function sharedPassRow(pass: SharedHostMemoryPass): Record<string, unknown> | un
       yielded: held.length > 0 ? "re-review" : width?.yieldedWidth === true ? "review-width" : "none",
       ...(held.length > 0 ? { withheld: held.length } : {}),
     }),
+    ...(pass.buildHeldSinceMs === undefined ? {} : { build_held_since: fixedClock(pass.buildHeldSinceMs).iso() }),
     ...(held.length > 0 ? { withheld_prs: held } : {}),
   };
 }
@@ -795,6 +838,7 @@ function repinSharedHostMemoryPass(pass: SharedHostMemoryPass, nowMs: number): v
   }
   pass.snapshot = refreshSharedHostMemory(nowMs, pass.reader ?? sharedHostMemoryReader);
   pass.pinnedAtMs = nowMs;
+  pass.buildHeldSinceMs = buildHeldForHostMemorySince(nowMs);
   delete pass.width;
   pass.heldPrs.clear();
   pass.written = false;
