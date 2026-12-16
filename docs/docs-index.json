@@ -686,6 +686,12 @@
       "grepHint": "Classify stuck pending review holds by owner identity before choosing a remedy"
     },
     {
+      "path": "docs/forensics/plan-gardener-ops-fingerprint.md",
+      "title": "Plan gardener: detecting ops-only changes",
+      "summary": "The plan gardener reads both catalogs, but its cheap due check observes only public-plan and credit-store mtimes.",
+      "grepHint": "Plan gardener: detecting ops-only changes"
+    },
+    {
       "path": "docs/forensics/plan-pr-emitter.md",
       "title": "Forensics — `src/lib/plan-pr-emitter.ts`",
       "summary": "A verbatim archive of the comment blocks compacted out of `src/lib/plan-pr-emitter.ts` when its",
@@ -1064,6 +1070,12 @@
       "grepHint": "Plan-sync: the in-repo PR flow (W1-T15)"
     },
     {
+      "path": "docs/preopen-gate-branch-gap-recon.md",
+      "title": "Pre-open gate repair and PR-open branch-gap verdicts",
+      "summary": "The harness gives a measured pre-open gate failure one worker continuation. A later PR-open check can still refuse the pushed branch.",
+      "grepHint": "Pre-open gate repair and PR-open branch-gap verdicts"
+    },
+    {
       "path": "docs/probe.md",
       "title": "Mount Routing Probe — Deterministic Task-Class Routing (W1-T167)",
       "summary": "The mount routing probe is the decision structure that routes a task to a dynamically-selected model and effort based on what the task actually touches: determ…",
@@ -1308,6 +1320,12 @@
       "title": "Triage relint-unavailable census",
       "summary": "The seven-day replay contains 16 triage rows and one plan row, all caused by deterministic plan validation errors. Moving the seven-day window from the scout r…",
       "grepHint": "Triage relint-unavailable census"
+    },
+    {
+      "path": "docs/research/w1-t14745-record-locate.md",
+      "title": "Review-reuse follow-up (W1-T14745)",
+      "summary": "The pinned catalog commit is `7fd4c0510a990f2781caf51ea05feae69a1e7327`. [Catalog record](https://github.com/craigoley/remudero-ops/blob/7fd4c0510a990f2781caf5…",
+      "grepHint": "Review-reuse follow-up (W1-T14745)"
     },
     {
       "path": "docs/research/what-core-holds-for-one-operator.md",
