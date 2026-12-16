@@ -3222,6 +3222,11 @@ const OPENS_A_NOUN_PHRASE = new Set(("the a an its their it this that these no n
 
 /** True when a reason clause only states why: after every conjunction or stop, another subject begins. */
 function statesOnlyAReason(reason: string): boolean {
+  // A sentence after the reason, or an aside/action introduced by a dash or brackets, is
+  // additional report content. Do not try to classify its first word as a noun phrase.
+  if (/[.!?]\s+\S/.test(reason) || /\s[—–-]\s|[()[\]{}]/.test(reason)) return false;
+  // "While ..." introduces a further clause, even when its first token is an article.
+  if (/\bwhile\b/i.test(reason)) return false;
   return [...reason.matchAll(REASON_JOINS)].every((join) => OPENS_A_NOUN_PHRASE.has(join[1].toLowerCase()));
 }
 

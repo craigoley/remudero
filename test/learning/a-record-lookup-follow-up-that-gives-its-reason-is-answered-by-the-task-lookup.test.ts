@@ -62,6 +62,14 @@ test("W1-T17151 criterion 2: an ask with a second action in its request, its rea
     "Locate W1-T13590’s task record, since the path is absent, then correct the brief.",
     "Locate W1-T13590’s task record because the supplied path is absent so rebuild it from the claims.",
     "Locate W1-T13590’s task record because the supplied path is absent then correct the brief.",
+    // A complete sentence after the reason is additional work, whatever its grammatical opener.
+    "Locate W1-T13590’s task record, because the supplied path is absent from this checkout. The dispatcher needs fixing.",
+    "Locate W1-T13590’s task record, because the supplied path is absent from this checkout. This should be fixed in the dispatcher.",
+    "Locate W1-T13590’s task record, because the supplied path is absent from this checkout. It needs repairing.",
+    // Dash and bracket asides can carry a second action without a recognized conjunction.
+    "Locate W1-T13590’s task record, because the supplied path is absent from this checkout — fix the dispatcher that supplied it.",
+    "Locate W1-T13590’s task record, because the supplied path is absent from this checkout (also repair the dispatcher).",
+    "Locate W1-T13590’s task record, because the supplied path is absent from this checkout while the dispatcher still needs repairing.",
     // Review follow-up on PR #22074: the sentence end was dropped, so the second sentence read as nouns.
     "Locate the W1-T13459 task record. Test its acceptance proof.",
     // No record is asked for; the reason alone mentions one.
