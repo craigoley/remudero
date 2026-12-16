@@ -1070,6 +1070,12 @@
       "grepHint": "Core memory-shed incident replay, 2026-11-26–27 UTC"
     },
     {
+      "path": "docs/forensics/w1-t15414-record-absence.md",
+      "title": "W1-T15414 plan record provenance",
+      "summary": "Cause class — never reached origin/main of the public implementation repository.",
+      "grepHint": "W1-T15414 plan record provenance"
+    },
+    {
       "path": "docs/forensics/w1-t15495-record-custody.md",
       "title": "W1-T15495 record custody",
       "summary": "W1-T15495 is a task reference in the retained retro evidence; its original record and its alleged worktree-only artifact could not be recovered.",
