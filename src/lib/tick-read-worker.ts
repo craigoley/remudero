@@ -347,7 +347,7 @@ export function createTickReadProducer(options: TickReadOptions, io: {
     exec: (args) => JSON.stringify(fetch(args)),
     commitTrailerIndex: io.commitTrailerIndex ?? buildCommitTrailerIndex({ slug: `${owner}/${repo}`, cwd: checkoutRoot }),
   });
-  return async (request: { plan: Plan; previousProjection?: Array<[string, StatusProjection]>; purpose?: "catalog-reselection" }) => {
+  return async (request: { plan: Plan; previousProjection?: Array<[string, StatusProjection]>; purpose?: DispatchReadPurpose }) => {
     const { plan, purpose } = request;
     // W1-T14883: contiguous laps on one clock, so the stages sum to the read's own elapsed time.
     const readStageMs: Record<string, number> = {};
@@ -359,7 +359,7 @@ export function createTickReadProducer(options: TickReadOptions, io: {
     github.resetFailureFlags?.();
     let openPrRows: OpenPrRest[] | undefined;
     let openPrError: string | undefined;
-    if (purpose !== "catalog-reselection") {
+    if (purpose === undefined) {
       await headReadSweeper.begin(config.root, checkoutRoot, io.headReads);
       // W1-T15341: the list read starts where this stage ends; openPrListReadStart dates it from here.
       lap("before_open_pr_list");
@@ -409,10 +409,13 @@ export function createTickReadProducer(options: TickReadOptions, io: {
     credits = creditBefore;
     projection = derive();
     lap("projection_settled");
+    const changedCredits = () => Object.entries(credits)
+      .filter(([id, value]) => JSON.stringify(value) !== JSON.stringify(creditBefore[id]))
+      .map(([id, after]) => ({ id, before: creditBefore[id], after }));
     // The dispatch-only projection must not consume review cohorts, head reads or stage reuse.
-    if (purpose === "catalog-reselection") {
+    if (purpose !== undefined) {
       return { plan, projection: [...projection], openBranches, openPrRows, openPrError, projectionPhases, readStageMs,
-        openPrViews: [], creditUpdates: [], creditCandidates: [], escalationCandidates: [], boardItems: [],
+        openPrViews: [], creditUpdates: purpose === "lane-refill" ? changedCredits() : [], creditCandidates: [], escalationCandidates: [], boardItems: [],
         staleGateWorkflowsByPr: new Map<number, readonly string[]>(), behindMainByPr: new Map<number, number>(),
         baseChangedFilesByPr: new Map<number, BaseChangedFiles>(), mergedFixPrNumbers: [] as number[],
         postFixCiFailuresByPr: new Map<number, CiFailure[] | undefined>(), closedPrs: [], escalationIntake: undefined };
@@ -466,9 +469,7 @@ export function createTickReadProducer(options: TickReadOptions, io: {
         : pr.ciFailures);
     }
     lap("ci_failure_reads");
-    const creditUpdates = Object.entries(credits)
-      .filter(([id, value]) => JSON.stringify(value) !== JSON.stringify(creditBefore[id]))
-      .map(([id, after]) => ({ id, before: creditBefore[id], after }));
+    const creditUpdates = changedCredits();
     const closedPrs: ClosedPrFact[] = closedPrFacts(closedRows, closedAt, new Set(openPrRows?.map((pr) => pr.number)));
     lap("assembly");
     return { plan, projection: [...projection], openBranches, openPrRows, openPrViews, openPrError, creditUpdates,
@@ -4220,6 +4221,9 @@ export async function readOriginShardsAtRefAsync(
   return shardRelPaths.map((relPath, i) => ({ relPath, text: texts[i] }));
 }
 
+/** A read that stops once the merged list is derived: a speculative plan's, which writes nothing durable, or a lane
+ *  refill's (W1-T17123), which does. Neither carries the facts a sweep or a review is served. */
+export type DispatchReadPurpose = "catalog-reselection" | "lane-refill";
 export type TickReadFacts = Awaited<ReturnType<ReturnType<typeof createTickReadProducer>>>;
 export type TickReadInput = Parameters<ReturnType<typeof createTickReadProducer>>[0];
 export type TickReadRequest = TickReadInput | RevisionedRequest<TickReadInput, PlanRevision>;

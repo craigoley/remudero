@@ -9,6 +9,10 @@
  * INVARIANT unchanged-guards: reuse only chooses which merged set the refill selects against. The dispatch
  * claim, open-PR and pushed-run-branch checks still run on every candidate, so a merge the snapshot missed
  * is still refused before a run starts.
+ *
+ * W1-T17123: a refill that must read joins the read another refill has in flight, unless a pull request closed at
+ * or after the moment that read was asked for. The read plane runs one read at a time, so six lanes refilled by one
+ * merge used to wait for six reads in a row.
  */
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -156,6 +160,16 @@ export function createRefillReader<M>(options: {
   };
   // A read the refill itself starts publishes too; only the tick's own reads set the interval.
   let refillReadsInFlight = 0;
+  let flight: { askedAtMs: number; merged: Promise<(id: string) => boolean> } | undefined;
+  const joinable = () => flight !== undefined && !wakes.some((wake) => wake.atMs >= flight!.askedAtMs && isMergeWake(wake)) ? flight : undefined;
+  const readAfresh = (plan: M): Promise<(id: string) => boolean> => {
+    refillReadsInFlight++;
+    const mine = { askedAtMs: options.clock.now(), merged: (async () => options.read(plan))() };
+    flight = mine;
+    const settle = () => { refillReadsInFlight--; if (flight === mine) flight = undefined; };
+    mine.merged.then(settle, settle);
+    return mine.merged;
+  };
   return {
     observeRead: (settledAtMs) => {
       if (refillReadsInFlight > 0) return;
@@ -176,19 +190,20 @@ export function createRefillReader<M>(options: {
       const snapshot = options.published();
       const intervalMs = readIntervalMs();
       const decided = (options.decide ?? decideRefillRead)({ snapshotAtMs: snapshot?.atMs, nowMs: options.clock.now(), wakesSince: wakes, readIntervalMs: intervalMs });
-      options.log("dispatch.refill_read", { decision: decided.decision, reason: decided.reason,
+      const joined = decided.decision === "read" ? joinable() : undefined;
+      options.log("dispatch.refill_read", { decision: joined ? "join" : decided.decision, reason: decided.reason,
         snapshot_age_ms: decided.snapshotAgeMs ?? null, read_interval_ms: intervalMs ?? null,
         ...(history ? { read_interval_from: intervalFrom(), read_interval_history: history.source } : {}) });
       if (decided.decision === "reuse" && snapshot) {
         const merged = snapshot.merged;
         return (id) => merged.has(id);
       }
-      refillReadsInFlight++;
-      try {
-        return await options.read(plan);
-      } finally {
-        refillReadsInFlight--;
-      }
+      if (!joined) return readAfresh(plan);
+      return joined.merged.catch((error: unknown) => {
+        // The other refill's read failed; this one reads for itself, and that read's failure is its own.
+        options.log("dispatch.refill_read", { joined_read_failed: errorText(error) });
+        return readAfresh(plan);
+      });
     },
   };
 }
