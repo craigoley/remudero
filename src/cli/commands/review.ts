@@ -25,7 +25,7 @@ import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { isWorkerProviderId, loadConfig, type Config, type WorkerProviderId } from "../../lib/config.js";
 import { ledgerPathFor } from "../../lib/ledger-path.js";
-import { disarmOutcomeWithdrawn, disarmAutoMerge, disarmAutoMergeAsync, realArmDepsAsync, armIfVerdictPermitsAsync, type ArmOutcome, type DisarmOutcome, type DisarmRenewal } from "../../lib/arm-auto-merge.js";
+import { disarmOutcomeWithdrawn, disarmAutoMerge, disarmAutoMergeAsync, realArmDepsAsync, armIfVerdictPermitsAsync, refreshHeadBeforeReview, type ArmOutcome, type DisarmOutcome, type DisarmRenewal } from "../../lib/arm-auto-merge.js";
 import { reviewOwnRunIds } from "../../lib/branch-update.js";
 import { type ComposedRealGraph, type ReviewWorktreeDeps } from "../../lib/composition-root.js";
 import { writeReviewEvidenceRecord } from "../../lib/review-evidence-record.js";
@@ -66,7 +66,7 @@ import { reviewMounts, type ReviewTriagePullRequest } from "../../lib/review-tri
 import { CI_RISK_SCORED_STEP, ciRiskRowForHead, type CiRiskDiffReader } from "../../lib/ci-risk.js";
 import { ghUnauthorizedError, holdReviewRunLive, renewReviewPublisherToken, reviewClaimTakenOverBy, type ReviewIssueGateway,
   type ReviewTokenRenewal } from "../../lib/review.js";
-import { REVIEW_DECISION_STEP, REVIEWER_CHECKOUT_VANISHED_REASON, reviewHeartbeat, watchReviewerCheckout } from "../../lib/review.js";
+import { REVIEW_DECISION_STEP, REVIEWER_CHECKOUT_VANISHED_REASON, reviewHeartbeat, reviewOutboxEntryPath, watchReviewerCheckout } from "../../lib/review.js";
 import { isTestRunner } from "../../lib/live-write-guard.js";
 import { REVIEW_CONTEXT, REVIEW_ENGINE_REVISION, settleReviewOutboxEntry, applyVerdictStability, applyReviewStatusHistoryGuard, readReviewStatusHistory, type ReviewStatusHistoryReader, buildReviewPrompt, reviewVisualEvidence, reviewScopeContext, reviewPlacementAdmitted, cappedAnnotation, cappedOverrideFromLedger, UNCERTIFIED_PASS_HELD, cappedWordingApplies, decideAutoMergeArm, fetchPrLifecycle, fetchPrLifecycleAsync, floorDegradedAnnotation, judgeRubric, rubricAdvisorySection, scopeAdvisorySection, inverseScopeAdvisorySection, unwiredExportAdvisorySection, keywordOnlyAnnotation, markUnbackedBodyGuards, parseAcceptanceBlock, parseReviewerUnable, parseReviewerVerdictClauses, parseReviewerVerdicts, postReviewCommentGuarded, postReviewPending, postReviewStatus, postReviewStatusGuarded, postUnreadTaskHoldGuarded, reviewDescriptionWithCodeProvenance, reviewCodeShaFromDescription, semanticJudgementRefusal, reviewPendingDescriptionWithOwner, reviewStatusOwnerRun, reviewFollowUps, followUpFindingsSection, readReviewStatusEntry, reviewStatusEntryFromCombined, priorReviewVerdictFromLedger, priorHeadFindingsFromLedger, priorHeadReviewRows, reviewLedgerKeyFor, UNFILED_RUN_SENTINEL, planOnlyDiff, reviewerOutcome, reviewerRerunDecision, reviewerVerdictContract, reviewEvidenceStrength, claimReviewDecision, preparePromisedReviewDecision, reviewTaskIdEvidenceAsync, satelliteReservationRead, reviewContractDigest, reviewTaskNarrative, type ReviewTaskNarrativeInput, reviewInputDigest, reviewLedgerLegibilityFields, reviewLedgerReasons, unmetReviewCriteria, proofConcludedNothing, resolvePlanCriteriaAtHeadAsync, type PlanCriteriaAtHeadDivergence, type CriterionVerdict, type ReviewVerdict, type PlanLintOutcome, type ReviewEvaluatorProvenance, type ReviewStatusHistory, type PriorReproducedReviewFailure, type ReviewAdmission, type PostReviewStatusGuardedOpts } from "../../lib/review.js";
 import { resolveReviewProviderProvenance, reviewProviderProvenanceLedgerFields } from "../../lib/review-provider-provenance.js";
@@ -147,6 +147,19 @@ export function headWriteInFlight(opts: {
     return `fix round ${claim.run_id} (pid ${claim.pid}) holds ${opts.headRefName}`;
   }
   return undefined;
+}
+
+/** W1-T17021: the stand-down reason when main had already changed the PR's files, so the branch was refreshed, not reviewed. */
+export const REFRESHED_BEFORE_REVIEW = "refreshed-before-review";
+
+/** W1-T17021: why a head due a refresh is reviewed as it stands: a red check means a fix round is about to replace it, and
+ *  another reviewer's claim is settled by the claim step. One rollup read, made only for a head already due a refresh. */
+async function refreshHeldAtHead(owner: string, repo: string, sha: string, runId: string,
+  ledger: ReadonlyArray<Record<string, unknown>>, read: GhApiFetcher): Promise<string | undefined> {
+  const rollup = await rollupForAsync(owner, repo, sha, (args) => read(args));
+  if (checksStateFromRollup(rollup, undefined) === "red") return "a check is red at this head";
+  const claim = rollup.find((entry) => entry.context === REVIEW_CONTEXT && entry.state === "PENDING");
+  return claim === undefined ? undefined : pendingClaimHeldByAnotherRun({ posted: false, reason: claim.description }, runId, ledger, sha);
 }
 
 export const PLAN_LINT_RETRY_FLAG = "--plan-lint-retry";
@@ -3594,6 +3607,8 @@ export interface ReviewCommandDeps {
   /** W1-T14902: posts pending naming an unread task hold when the task catalog is unreadable. Under the test runner the
    *  default posts nothing, so a fixture that reaches this exit never shells out to the real `gh`; inject to observe it. */
   publishUnreadHold?: typeof publishUnreadTaskCatalogHold;
+  /** W1-T17021: the arm step's refresh, asked before the reviewer. Off under the test runner unless injected, as above. */
+  refreshBeforeReview?: typeof refreshHeadBeforeReview;
   reviewerCodeFreshness?: () => ReviewerCodeFreshness | Promise<ReviewerCodeFreshness>;
   /** W1-T913: injectable so a test can observe the pending post without a real `gh` spawn — see
    *  `postReviewPending`'s call site below. Defaults to the real {@link postReviewPending}. */
@@ -4559,15 +4574,41 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
     // W1-T15005: held from before the claim is posted, so no read of the ledger ever finds this claim unheld; released
     // in the outer command's finally, after materialization and the review.
     if (!shadow) deps.onReviewClaim?.(holdReviewOfHead({ headSha: view.headRefOid, prUrl: view.url }, { ledgerPath, runId }));
-    const headWrite = shadow || reviewPrNumber(String(view.number)) === undefined ? undefined : headWriteInFlight({
+    const readHeadWrite = () => headWriteInFlight({
       inflightDir: join(config.root, "state", "inflight"), owner, repo, headRefName: view.headRefName,
       claimKey: "fixBranchClaimKey" in host ? host.fixBranchClaimKey?.bind(host) : undefined });
+    const headWrite = shadow || reviewPrNumber(String(view.number)) === undefined ? undefined : readHeadWrite();
     if (headWrite !== undefined) {
       log("review.stood_down", { pr_url: view.url, head_sha: view.headRefOid, review_input_digest: inputDigest, reason: HEAD_WRITE_IN_FLIGHT,
         detail: headWrite });
       console.log(`rmd review: PR #${view.number} not reviewed — ${headWrite}`);
       exit.as("review-claim-held");
       return 2;
+    }
+    // W1-T17021: a PASS on a head whose files main already changed could only refresh the branch, so ask the arm step's rule
+    // before spending a reviewer. Only a review that would spawn one, with no verdict recorded for this input, asks.
+    const refreshBeforeReview = deps.refreshBeforeReview ?? (isTestRunner() ? undefined : refreshHeadBeforeReview);
+    const verdictRecorded = () => recordedDecision !== undefined || deps.planLintRetryHead !== undefined ||
+      existsSync(reviewOutboxEntryPath(ledgerPath, view.url, inputDigest)) ||
+      reviewLedger.some((row) => row.step === "review.posted" && row.head_sha === view.headRefOid &&
+        row.review_input_digest === inputDigest && reviewRowNamesPr(row, reviewKey, view.url));
+    if (refreshBeforeReview && spawnReviewer && !shadow && !reviewPlanOnlyFiling && !ownTaskRecordMissing && !verdictRecorded()) {
+      const refresh = await refreshBeforeReview({ prUrl: view.url, taskId: reviewKey, headSha: view.headRefOid, ledgerPath, log,
+        headRefName: view.headRefName, isDraft: (raw as RestPullRow).draft === true,
+        repoMode: instanceMode(`${owner}/${repo}`, readInstanceRegistryText(repoRoot)),
+        ownReviewRunIds: reviewOwnRunIds(runId, reviewAttemptId),
+        heldBecause: async () => await refreshHeldAtHead(owner, repo, view.headRefOid, runId, reviewLedger,
+          deps.fetchPendingStatus ?? ((args) => ghJsonAsync(args, undefined, undefined, { fresh: true }))) ?? readHeadWrite() });
+      signal?.throwIfAborted();
+      if (refresh.outcome === "refreshed") {
+        log("review.stood_down", { pr_url: view.url, head_sha: view.headRefOid, review_input_digest: inputDigest, reason: REFRESHED_BEFORE_REVIEW,
+          cause: refresh.cause, main_changed_files: refresh.files, branch_updated: refresh.updated });
+        console.log(`rmd review: PR #${view.number} not reviewed — main already changed ${refresh.files.join(", ")} (${refresh.cause}); ` +
+          `${refresh.updated ? "branch updated" : "this head was already refreshed"}, its new head is reviewed instead`);
+        exit.as("review-claim-held");
+        return 2;
+      }
+      if (refresh.outcome === "unread") console.log(`rmd review: PR #${view.number} reviewed as it stands — refresh rule unread: ${refresh.why}`);
     }
     if (!shadow) try {
       const claimLedger = await readLedgerUnionRecords(dirname(ledgerPath), {
