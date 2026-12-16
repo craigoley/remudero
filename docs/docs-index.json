@@ -284,6 +284,12 @@
       "grepHint": "Fix-lane abandonment failures at origin/main"
     },
     {
+      "path": "docs/fix-push-failure-causes.md",
+      "title": "Causes of the two fix-round push failures",
+      "summary": "Both rounds failed to land because Git rejected their force-with-lease pushes with",
+      "grepHint": "Causes of the two fix-round push failures"
+    },
+    {
       "path": "docs/forensics/README.md",
       "title": "Forensics",
       "summary": "This directory holds the measured forensic detail compacted out of source-file comments. Every",
