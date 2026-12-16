@@ -602,6 +602,12 @@
       "grepHint": "fs-race-safe.ts forensics"
     },
     {
+      "path": "docs/forensics/gardener-overseer-escalations.md",
+      "title": "Gardener overseer escalations",
+      "summary": "The scout's November 12, 2026 filing counted 22 escalation rows across seven days.",
+      "grepHint": "Gardener overseer escalations"
+    },
+    {
       "path": "docs/forensics/generate-docs-index.md",
       "title": "generate-docs-index.mjs comment forensics",
       "summary": "The measured incidents, design arguments and rejected alternatives that were removed from",
