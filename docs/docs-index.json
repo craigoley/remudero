@@ -1196,6 +1196,12 @@
       "grepHint": "Merged projection phase seams"
     },
     {
+      "path": "docs/recon/open-prs-rest-saved-producer-delta.md",
+      "title": "Recon the saved open-prs-rest producer and cache delta before any scope amendment is drafted",
+      "summary": "The sweep uses GitHub's changed-file list to decide whether a filing can enter the plan review lane.",
+      "grepHint": "Recon the saved open-prs-rest producer and cache delta before any scope amendment is drafted"
+    },
+    {
       "path": "docs/recon/openweight-inbox-draft-trial.md",
       "title": "The openweight inbox-draft trial, measured (W1-T3570)",
       "summary": "Measured 2026-09-30 from the fleet ledger union (`rmd ledger-grep inbox.dr`, deduplicated on",
