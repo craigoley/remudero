@@ -9,7 +9,7 @@ import { makeTempDir } from "../src/lib/tmp.js";
 
 type Reply = {
   type: string; ref?: string; decodes: number; pin: string; pinnedRef?: string;
-  load?: { plan: Plan; quarantined: unknown[] }; shared?: boolean;
+  load?: { plan: Plan; quarantined: unknown[] }; shared?: boolean; startupAsks?: number;
 };
 type Row = { step: string; extra: Record<string, unknown> };
 const record = (id: string, title = id) => `- id: ${id}\n  title: ${title}\n  repo: remudero\n  type: implement\n  depends_on: []\n`;
@@ -18,7 +18,8 @@ const blobs = (ref: string, texts: string[]) => texts.map((text, i) => ({
 }));
 
 if (!isMainThread) {
-  const input = workerData as { path: string };
+  const input = workerData as { path: string; waitToImport?: boolean };
+  if (input.waitToImport) await new Promise<void>((resolve) => parentPort!.once("message", resolve));
   let api: typeof import("../src/lib/thread-plan.js") | undefined;
   let decodes = 0;
   const from = Buffer.from;
@@ -49,7 +50,15 @@ if (!isMainThread) {
       });
     },
   });
+  // A pin broadcast can reach both cold workers. Observe each worker's own ask.
+  let startupAsks = 0;
+  const postMessage = BroadcastChannel.prototype.postMessage;
+  BroadcastChannel.prototype.postMessage = function (this: BroadcastChannel, message: { type?: string } | null | undefined) {
+    if (this.name === "remudero-thread-plan-pin" && message?.type === "ask") startupAsks++;
+    postMessage.call(this, message);
+  };
   api = await import("../src/lib/thread-plan.js");
+  BroadcastChannel.prototype.postMessage = postMessage;
   Object.defineProperty(BroadcastChannel.prototype, "onmessage", descriptor);
   const { threadPlan, threadPlanLoad, threadStrictPlan } = api;
   parentPort!.on("message", (method: "load" | "plan" | "strict") => {
@@ -60,7 +69,7 @@ if (!isMainThread) {
     reply("read", { load });
   });
   flushReceipts();
-  reply("ready");
+  reply("ready", { startupAsks });
 } else {
   const {
     adoptThreadPlan, PLAN_PIN_ADOPTED_STEP, PLAN_PIN_ADOPT_FAILED_STEP, publishThreadPlan, swapThreadPlanParser,
@@ -74,7 +83,7 @@ if (!isMainThread) {
     const path = join(root, "tasks.yaml");
     writeFileSync(path, record("DISK"));
     const rows: Row[] = [];
-    let onRow: (() => void) | undefined;
+    const rowWaiters = new Set<() => void>();
     return {
       root, path, rows,
       publish(ref: string, texts?: string[]) {
@@ -82,15 +91,18 @@ if (!isMainThread) {
         publishThreadPlan({ path, repoDir: root, ref }, {
           plan: { tasks: [], byId: new Map() }, quarantined: [],
           text: source && packPlanBlobs(source), gitMs: 7,
-        }, (step, extra = {}) => { rows.push({ step, extra }); onRow?.(); });
+        }, (step, extra = {}) => {
+          rows.push({ step, extra });
+          for (const check of rowWaiters) check();
+        });
       },
       logged(thread: Worker, ref: string, step = PLAN_PIN_ADOPTED_STEP): Promise<Row> {
         return new Promise((resolve) => {
           const check = () => {
             const row = rows.find((row) => row.step === step && row.extra.threadId === thread.threadId && row.extra.ref === ref);
-            if (row) { onRow = undefined; resolve(row); }
+            if (row) { rowWaiters.delete(check); resolve(row); }
           };
-          onRow = check;
+          rowWaiters.add(check);
           check();
         });
       },
@@ -171,26 +183,59 @@ if (!isMainThread) {
     assert.deepEqual(f.rows.map((row) => row.extra.ref), ["current", "next"]);
   });
 
-  test("startup asks defer parsing and every worker role is carried through the adoption log", { timeout: 15_000 }, async (t) => {
+  const startupRoles = [
+    ["remudero-read-model", "projector"],
+    ["remudero-read-model-slow-lane", "slow-lane"],
+    ["remudero-console-projection", "console"],
+    ["remudero-board-projection", "board"],
+    ["remudero-read-model-issue", "other"],
+    ["toString", "other"],
+    [undefined, "other"],
+  ] as const;
+  const startupOptions = { concurrency: 2 };
+
+  async function checkStartupRoles(
+    t: TestContext,
+    roles: ReadonlyArray<(typeof startupRoles)[number]>,
+    startupGate?: { hold: string; releaseOn: string },
+  ) {
     const f = fixture(t);
     const texts = [record("A")];
+    const expected = mergePlanBlobsQuarantiningDuplicates(blobs("published", texts));
     f.publish("published", texts);
-    for (const [data, role] of [
-      [{ kind: "remudero-read-model" }, "projector"],
-      [{ kind: "remudero-read-model-slow-lane" }, "slow-lane"],
-      [{ kind: "remudero-console-projection" }, "console"],
-      [{ kind: "remudero-board-projection" }, "board"],
-      [{ kind: "remudero-read-model-issue" }, "other"],
-      [{ kind: "toString" }, "other"],
-      [{}, "other"],
-    ] as const) {
-      const worker = spawn(t, f.path, data);
-      await worker.receive("ready");
+    let release!: () => void;
+    const startupReleased = new Promise<void>((resolve) => { release = resolve; });
+    const readyOrder: Array<string | undefined> = [];
+    // Charge each cold start to its own subtest and limit how many run together.
+    await Promise.all(roles.map(([kind, role]) => t.test(kind ?? "unspecified kind", { timeout: 10_000 }, async (roleTest) => {
+      const data = kind === undefined ? {} : { kind };
+      const deferred = startupGate && startupGate.hold === kind;
+      const worker = spawn(roleTest, f.path, deferred ? { ...data, waitToImport: true } : data);
+      if (deferred) {
+        await startupReleased;
+        worker.thread.postMessage("start");
+      }
+      const ready = await worker.receive("ready");
+      assert.equal(ready.startupAsks, 1);
+      readyOrder.push(kind);
+      if (startupGate && startupGate.releaseOn === kind) release();
       assert.equal((await worker.receive("received", "published")).decodes, 0);
-      assert.deepEqual((await worker.read()).load, mergePlanBlobsQuarantiningDuplicates(blobs("published", texts)));
+      assert.deepEqual((await worker.read()).load, expected);
       assert.equal((await f.logged(worker.thread, "published")).extra.threadRole, role);
-      await worker.thread.terminate();
-    }
+    })));
+    return readyOrder;
+  }
+
+  test("startup asks defer parsing and every worker role is carried through the adoption log", startupOptions, async (t) => {
+    await checkStartupRoles(t, startupRoles);
+  });
+
+  test("W1-T16449 pins the cause of the intermittent failure", startupOptions, async (t) => {
+    const readyOrder = await checkStartupRoles(t, startupRoles.slice(0, 2), {
+      hold: "remudero-read-model",
+      releaseOn: "remudero-read-model-slow-lane",
+    });
+    assert.deepEqual(readyOrder, ["remudero-read-model-slow-lane", "remudero-read-model"]);
   });
 
   test("missing or invalid pin text reports adoption failure only on read and a valid pin recovers", { timeout: 10_000 }, async (t) => {
