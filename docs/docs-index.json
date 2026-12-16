@@ -920,6 +920,12 @@
       "grepHint": "Root-helper codemod rule suite: measured timing (W1-T12080)"
     },
     {
+      "path": "docs/forensics/scope-judged-on-request-record.md",
+      "title": "W1-T15484 fix-round scope acceptance record",
+      "summary": "The W1-T15484 record is present at the locally tracked `remudero-ops`",
+      "grepHint": "W1-T15484 fix-round scope acceptance record"
+    },
+    {
       "path": "docs/forensics/self-sync.md",
       "title": "self-sync.ts forensics",
       "summary": "Measured forensics, incidents and design arguments removed from `src/lib/self-sync.ts` when its",
@@ -1596,6 +1602,12 @@
       "title": "Triage relint-unavailable census",
       "summary": "The seven-day replay contains 16 triage rows and one plan row, all caused by deterministic plan validation errors. Moving the seven-day window from the scout r…",
       "grepHint": "Triage relint-unavailable census"
+    },
+    {
+      "path": "docs/research/visual-evidence-inventory.md",
+      "title": "Visual evidence and Design Review inventory",
+      "summary": "Reuse map for the PR screenshot harness, the live Console audit, and the Design Review skill.",
+      "grepHint": "Visual evidence and Design Review inventory"
     },
     {
       "path": "docs/research/w1-t14656-record-location.md",
