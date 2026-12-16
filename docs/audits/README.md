@@ -79,3 +79,74 @@ The 2026-11-03 operator ruling set `cpuPsiLowPct` to 15 in [plan/policy.yaml](..
 The CPU shed uses that recovery watermark as the calm line above which it can reduce review capacity.
 W1-T11129 merged in
 [PR #16523](https://github.com/craigoley/remudero/pull/16523), so there is no open `depends_on` edge.
+
+## W1-T16248: five fix-dispatch refusals — evidence unavailable
+
+Assessment attempted on 2026-12-16 against checkout
+`0c6054132a0879b6696b38eec78e78da08c49933`. Source references below describe
+that checkout revision; the live README comparison is recorded separately below.
+
+### fix-dispatch-refusal-row-5 — inventory blocked
+
+The five refusal rows from the W1-T13123 fix run are not available in this checkout.
+The session's permission profile explicitly denies access to the host ledger under
+`/home/node/Remudero/state`. No ledger extraction identifying these five observations
+was supplied. Their steps, timestamps and verbatim reasons therefore remain unverified;
+this section is an incomplete assessment, not a five-row refusal inventory.
+
+The [existing dispatch-failure investigation](../forensics/sweep-fix-dispatch-failed.md)
+describes an extraction of 799 observations across 314 PRs. It does not identify the
+five W1-T13123 observations, so its aggregate families cannot substitute for their
+individual reasons. A search of `docs/`, `plan/`, `learnings/`, `src/` and `scripts/`
+for W1-T13123 found its source comment in `src/lib/fix-round-reapply.ts:16`. That
+comment concerns moved-tip merge conflicts and seven refusals on 2026-12-04/05;
+it does not supply the five requested dispatch rows.
+
+Current dispatch code also cannot reconstruct historical row values. At this revision,
+`runRecheckedFixDispatchChild` in `src/lib/sweep.ts:24916` can refuse a recheck, fleet
+hold, admission grant or dependency reconstruction, logging `sweep.fix.child_refused`
+with the corresponding reason. Those are possible production paths, not observations
+of the W1-T13123 run.
+
+### Evidence availability recheck
+
+The GitHub connector confirms that [PR #21739](https://github.com/craigoley/remudero/pull/21739)
+merged on 2026-12-06. Its body mentions five `fix.round_reapply_refused` rows,
+but supplies no individual timestamps or reasons. Its discussion records review
+outcomes and explicitly says that detailed evidence was retained on the host.
+Review comment timestamps are not refusal timestamps. The PR's merged source
+comment describes seven refusals on 2026-12-04/05; that is a different stated
+population from the five rows requested here. Neither count identifies this
+report's five observations. In particular, `fix.round_reapply_refused` and
+`sweep.fix.child_refused` must not be treated as interchangeable ledger steps.
+
+The current checkout has no `.rmd-evidence` directory. The installed
+[`prepareLedgerEvidenceBlock`](../../src/lib/ledger-evidence.ts) returns without
+extracting anything when a task supplies no `ledger_evidence` selector. When
+configured, it delegates to `stageLedgerEvidence`, which reads the ledger union
+and writes selected rows and a coverage summary into that directory. This is an
+existing route for supplying evidence without opening the state directory to a
+worker; running it here against the denied host state would still require access
+this session does not have. Absence of an extract is not a measurement of zero
+refusals.
+
+The live GitHub `main` version of this README was also read through the connector:
+it contains no W1-T16248 section or five-row inventory. Thus the three proof labels
+in this working copy do not establish that the task was already satisfied on main.
+
+### fix-dispatch-recurring-cause — assessment blocked
+
+**Cause assessment:** undetermined. Neither a recurring production cause nor the
+conclusion that the five reasons share none is established without the actual rows.
+
+### fix-dispatch-reason-scope — assessment blocked
+
+**Scope assessment:** undetermined for each of the five reasons. A refusal step or
+message family alone does not establish whether its remedy belongs inside this repo.
+Completing this assessment requires a permitted extraction of the five rows with
+their run/task/PR identities, step, timestamp and unmodified reason or error fields,
+plus a ledger-union coverage receipt. No dispatch behavior or guard is changed here.
+
+These labels locate the blocked assessments for the acceptance greps; their presence
+does not prove that the five rows, their recurring cause or their individual scope
+have been established.
