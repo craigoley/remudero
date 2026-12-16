@@ -9,7 +9,7 @@ import { readFileSync } from "node:fs";
 import { cpus, loadavg } from "node:os";
 import { join } from "node:path";
 import {
-  cpuWeightShare, HOST_MEMORY_SHARED_STEP, hostMemorySharedPayload, pinnedSharedHostMemory, publishedLaneCpuBound, readCpuWeightShare,
+  buildHeldForHostMemorySince, cpuWeightShare, HOST_MEMORY_SHARED_STEP, hostMemorySharedPayload, pinnedSharedHostMemory, publishedLaneCpuBound, readCpuWeightShare,
   reReviewYieldsToBuild, sharedHostMemory, type SharedHostMemory, type SharedHostMemoryPass,
 } from "./lane-governor.js";
 import {
@@ -968,6 +968,13 @@ export function sharedMemoryAvailableMib(ownMib: number | undefined, shared: Sha
  *  ({@link reReviewYieldsToBuild}). No fresh snapshot: nothing yields. */
 export function reviewYieldsReReviews(nowMs: number, reviewNeedMib = 0, pass?: SharedHostMemoryPass): boolean {
   return reReviewYieldsToBuild(pass === undefined ? sharedHostMemory(nowMs) : pinnedSharedHostMemory(pass, nowMs), reviewNeedMib);
+}
+
+/** W1-T17054 — since when the build that re-reviews may yield to has waited on host memory (the pass's pinned answer,
+ *  else the live one), or null when they yield to nothing: the snapshot has room for both, or no build waits on it. */
+export function reReviewsYieldToBuildSince(nowMs: number, reviewNeedMib = 0, pass?: SharedHostMemoryPass): number | null {
+  if (!reviewYieldsReReviews(nowMs, reviewNeedMib, pass)) return null;
+  return (pass === undefined ? buildHeldForHostMemorySince(nowMs) : pass.buildHeldSinceMs) ?? null;
 }
 
 /** W1-T14903 — re-exported for review admission (sweep.ts), which records the re-reviews it held back. */

@@ -597,7 +597,7 @@ export interface RunTaskCommandHost {
   readonly defaultRetroEditBody: (url: string, body: string) => void;
   readonly prUrlTarget: (prUrl: string) => { owner: string; repo: string; number: number } | undefined;
   readonly readHeadShaRest: (prUrl: string, fetch?: GhApiFetcher) => string;
-  readonly resolveFixRungTaskContractAtHeadAsync: (prUrl: string, taskId: string, repoDir: string, readHeadSha?: (prUrl: string) => string) => Promise<PlanCriteriaAtHeadResult | undefined>;
+  readonly resolveFixRungTaskContractAtHeadAsync: (prUrl: string, taskId: string, repoDir: string, readHeadSha?: (prUrl: string) => string | Promise<string>) => Promise<PlanCriteriaAtHeadResult | undefined>;
   readonly MERGE_BASE_DIFF_ARGS: readonly ["diff", "--name-only", "origin/main...HEAD"];
   readonly hostWorktreeGitResult: (worktreePath: string, args: string[]) => { status: number | null; stdout: string; stderr: string };
   readonly dispatchClaimReserverAsyncFor: (repoDir: string) => DispatchClaimReserverAsync;
