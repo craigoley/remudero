@@ -118,3 +118,88 @@ Acceptance proof for this document:
 ```sh
 grep -arn -- 'Root cause identified' docs/investigation.md
 ```
+
+## Shifted shard budget measurement (W1-T15969)
+
+slow-tier shard measurement: Clock Sweep run 49219909002, shard 6/10, has the longest observed sweep step: 29 min 07 s, against a 27-minute script budget; its manifest-based serial estimate is 26.5478 min (1,592,868 ms).
+
+27 min budget result: FAIL. Shard 6/10 was still running when cancelled, approximately 29 min 03.3 s into its run loop, already more than 2 min 03 s over budget. Its eventual completion duration is unknown.
+
+Measured on 2026-12-16 from the latest scheduled
+[Clock Sweep run](https://github.com/craigoley/remudero/actions/runs/49219909002),
+started 2026-12-14 at 05:30:28 UTC, attempt 1, source commit
+`9533f3a2fb6b3e9229989c1b9fc606e9614ef844`.
+
+### Population and measurement boundaries
+
+The installed workflow that shifts shard clocks is `.github/workflows/clock-sweep.yml`:
+ten name-sliced shards, each running suites serially at +400 days. Its list step reports
+2,346 candidates. This is a mixed-tier sweep containing slow-tier files, rather than
+the ordinary CI `test-slow-shard` matrix. Ordinary slow-tier CI has a 35-minute job
+ceiling and a manifest planning target of 21 minutes (60% of that ceiling), not 27.
+The comparison here uses the requested 27-minute Clock Sweep budget, defined by
+`SWEEP_BUDGET_MS` in `scripts/clock-sweep.mjs:47`; its separate workflow backstop is
+30 minutes (`.github/workflows/clock-sweep.yml:49-50`). These controls are unchanged.
+
+The [jobs API](https://api.github.com/repos/craigoley/remudero/actions/runs/49219909002/jobs?per_page=100)
+supplies every shard's step timestamps. The
+[aggregate job log](https://github.com/craigoley/remudero/actions/runs/49219909002/job/151430988832)
+supplies serialized `elapsedMs` values rounded to one decimal minute:
+
+| Shard | Sweep step duration | Recorded script elapsed | Sweep step conclusion |
+| --- | --- | --- | --- |
+| 1/10 | 27:06 | 27.0 min | failure |
+| 2/10 | 27:37 | 27.6 min | failure |
+| 3/10 | 22:08 | 22.1 min | success |
+| 4/10 | 17:57 | 17.9 min | success |
+| 5/10 | 28:56 | 28.9 min | cancelled |
+| 6/10 | 29:07 | absent; interrupted | cancelled |
+| 7/10 | 23:02 | 23.0 min | success |
+| 8/10 | 21:16 | 21.2 min | success |
+| 9/10 | 28:39 | 28.6 min | failure |
+| 10/10 | 27:15 | 27.2 min | failure |
+
+This census covers all ten shards, including the missing JSON result, rather than
+selecting only successful jobs. Shard 6 is the longest observed step; cancellation
+prevents ranking eventual completion times. Its
+[log](https://github.com/craigoley/remudero/actions/runs/49219909002/job/151418916745)
+places `order: newest-touched first` at 05:31:40.2948718 UTC and cancellation at
+06:00:43.6155856 UTC: 1,743.321 seconds apart. The loop starts immediately after
+that log line. The last finished suite was 211/235 at 05:58:40.5366554 UTC; the
+aggregate explicitly reports missing shard 6. This is an interrupted lower bound,
+not a complete passing run. The API step interval, 05:31:36–06:00:43, includes
+startup and candidate ordering, so it is reported separately from the loop bound.
+
+### Manifest estimate and comparison
+
+Use the [manifest at the run's source commit](https://github.com/craigoley/remudero/blob/9533f3a2fb6b3e9229989c1b9fc606e9614ef844/scripts/test-tier-manifest.json),
+not today's manifest. Read the 235 suite IDs from shard 6's `--list` log, map each
+to `test/<suite>.test.ts`, and sum recorded positive milliseconds. Exact paths cover
+233 files and total 1,589,868 ms. No unique-basename match supplies either missing row:
+`a-pr-held-only-by-a-superseded-failed-run-gets-a-branch-refresh` and
+`ledger/a-truncated-ledger-archive-read-names-its-lost-rows`. Use the manifest's
+1,500 ms positive-duration median for each, following `weightedDurationMs`, giving
+1,592,868 ms, or 26 min 32.868 s. Of the recorded files, 41 meet the manifest's
+5,000 ms slow threshold and contribute 1,306,900 ms. The clock-drift suite alone
+contributes 360,000 ms, confirming slow-tier coverage in this shard.
+
+The estimate leaves only 27.132 seconds below 1,620,000 ms. Observed execution
+instead exceeds that budget by at least 123.3 seconds and the estimate by at least
+150.4 seconds (about 9.4%). This sum estimates one serial pass from recorded durations;
+it does not predict shifted failures, fuse-bisection reruns, or runner contention.
+Clock Sweep does not consume the manifest to allocate shards or enforce its budget.
+Its loop checks the budget between suites, and drift diagnosis runs afterward, so
+the 27-minute constant is not a hard process deadline.
+
+As an independent recorded-duration control, shard 5's JSON reached the aggregate:
+28.9 minutes, the largest serialized duration, already 1.9 minutes over budget.
+Its log reports 153/235 suites run and 82 unreached. Thus excluding cancelled shard
+6 would still yield FAIL; neither measurement establishes full shard completion.
+The aggregate's separate drift failures do not change this timing verdict.
+
+Acceptance proofs:
+
+```sh
+grep -arn -- 'slow-tier shard measurement' docs/investigation.md
+grep -arn -- '27 min budget result' docs/investigation.md
+```
