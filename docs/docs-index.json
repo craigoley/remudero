@@ -650,6 +650,12 @@
       "grepHint": "install-container-runtime-mount-order.sh forensics"
     },
     {
+      "path": "docs/forensics/landing-review-failures.md",
+      "title": "Name the terminal cause of each feedback.landing_review.failed row (read-only diagnosis)",
+      "summary": "The available census accounts for 163 failed landing-review attempts. It identifies the immediate error for 14 and preserves only a return code for 149.",
+      "grepHint": "Name the terminal cause of each feedback.landing_review.failed row (read-only diagnosis)"
+    },
+    {
       "path": "docs/forensics/launchd.md",
       "title": "launchd.ts forensics",
       "summary": "The measured forensics, incident narratives and design arguments removed from `src/lib/launchd.ts`",
