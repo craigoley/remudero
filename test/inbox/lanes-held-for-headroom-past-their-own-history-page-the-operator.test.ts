@@ -6,7 +6,7 @@ import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 
 import { runDaemon } from "#src/lib/daemon.js";
-import { createHostHeadroomPage, readHeadroomCpuConsumers } from "#src/lib/escalation-catalogue.js";
+import { createHostHeadroomPage, readHeadroomCpuConsumers, type HostHeadroomPagePorts } from "#src/lib/escalation-catalogue.js";
 import type { IssueGateway } from "#src/lib/escalate.js";
 import { ledgerRowsFor } from "#src/lib/ledger-union.js";
 import type { Plan, Task } from "#src/lib/plan.js";
@@ -17,6 +17,17 @@ const MIN = 60_000;
 const now = Date.now();
 const task: Task = { id: "W1-T1", title: "waiting build", repo: "remudero", type: "implement",
   verify: "auto", status: "queued", risk: "low", attempts: 0, depends_on: [], files: ["src/one.ts"] };
+
+/** A tick no longer waits for the history read, and a tick's minute takes no real time here. So the minute itself waits
+ *  for a read in flight, as a real minute outlasts one. A read that outlasts ticks is W1-T17045's suite. */
+function readWithinOneTick(read: NonNullable<HostHeadroomPagePorts["readHistory"]> = ledgerRowsFor) {
+  let inFlight = 0;
+  const readHistory: typeof read = async (...args) => {
+    inFlight++;
+    try { return await read(...args); } finally { inFlight--; }
+  };
+  return { readHistory, inFlight: () => inFlight > 0 };
+}
 
 async function exercise(opts: {
   heldFor: number;
@@ -34,6 +45,7 @@ async function exercise(opts: {
   const faults: string[] = [];
   let processReads = 0;
   let tick = 0;
+  const history = readWithinOneTick();
   const rows: Record<string, unknown>[] = [];
   const iso = (at: number) => new Date(at).toISOString();
   for (let i = 0; opts.history !== false && i < 10; i++) {
@@ -60,7 +72,7 @@ async function exercise(opts: {
     await runDaemon(plan, {
       ...hostIndependentDaemonDeps(),
       now: () => new Date(now + tick * MIN),
-      sleep: async () => { tick++; },
+      sleep: async () => { while (history.inFlight()) await delay(1); tick++; },
       checkStop: () => tick > opts.heldFor + 2 ? "test complete" : undefined,
       refreshMerged: () => () => false,
       log: (step, fields) => {
@@ -81,6 +93,7 @@ async function exercise(opts: {
       inboxResponder: { scope: { repository: "test/remudero" }, threadStorePath: join(dir, "threads.json"),
         ledgerPath, readItems: () => [], reframe: () => {} },
       hostHeadroomPage: {
+        readHistory: history.readHistory,
         issues,
         readHost: () => ({ hostLoad1: 18.5, hostCpuCount: 8, cpuPsiSomeAvg10Pct: 71.2, memAvailableMib: 55 }),
         readProcesses: async () => {
@@ -273,6 +286,11 @@ async function inFlightPool(opts: {
   const settles = new Map<string, () => void>();
   const merged = new Set<string>();
   let tick = 0;
+  // A loaded host's history read outlasts many test ticks (the #21613 flake screen): every run takes the slow path.
+  const history = readWithinOneTick(async (...args) => {
+    await delay(20);
+    return ledgerRowsFor(...args);
+  });
   const iso = (at: number) => new Date(at).toISOString();
   const rows: Record<string, unknown>[] = Array.from({ length: 10 }, (_, i) => {
     const at = now - (10 - i) * 60 * MIN;
@@ -294,7 +312,7 @@ async function inFlightPool(opts: {
     await runDaemon(plan, {
       ...hostIndependentDaemonDeps(),
       now: () => new Date(now + tick * MIN),
-      sleep: async () => { tick++; settleDue(); },
+      sleep: async () => { while (history.inFlight()) await delay(1); tick++; settleDue(); },
       checkStop: () => tick > opts.stopAfter ? "test complete" : undefined,
       checkPause: () => opts.paused?.(tick) ? "operator pause" : undefined,
       checkFreshness: () => ({ stale: false }),
@@ -330,11 +348,7 @@ async function inFlightPool(opts: {
         },
         readHost: () => ({ hostLoad1: 18.5, hostCpuCount: 8 }),
         readProcesses: async () => [],
-        // A loaded host's history read outlasts many test ticks (the #21613 flake screen): every run takes the slow path.
-        readHistory: async (...args) => {
-          await delay(20);
-          return ledgerRowsFor(...args);
-        },
+        readHistory: history.readHistory,
       },
       readLedgerLines: () => rows.map(row => JSON.stringify(row)),
       runOne: (id) => {
