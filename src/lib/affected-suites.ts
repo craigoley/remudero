@@ -1044,6 +1044,20 @@ export function selectAffectedSuites(changed: readonly string[], input: Affected
   if (input.files.has(crossProviderReview) && crossProviderReviewEdges.some((edge) => changedSet.has(edge))) {
     pathReaders.push(crossProviderReview);
   }
+  // W1-T16324: a coverage shard miss in the review wait path was not recovered by its retry.
+  // Keep that regression suite selected for each recorded producer and consumer edge.
+  const greenPullRequestReview = suitePath("test/review/a-green-pull-request-waiting-for-review-starts-before-a-new-worker.test.ts");
+  const greenPullRequestReviewEdges = [
+    "src/lib/review-sticky-provider.ts",
+    "src/lib/reviewer-model-incidents.ts",
+    "src/lib/sweep.ts",
+    "src/lib/worker-provider.ts",
+    "src/lib/worker.ts",
+    suitePath("test/review/a-diverged-reviewer-model-serves-no-code-pr-review.test.ts"),
+  ];
+  if (input.files.has(greenPullRequestReview) && greenPullRequestReviewEdges.some((edge) => changedSet.has(edge))) {
+    pathReaders.push(greenPullRequestReview);
+  }
   // W1-T16323: keep the review-admission flow suite on the edges missed by the coverage shadow.
   const reviewFlow = suitePath("test/flow-awaiting-review-checks-green-review-never-posted.test.ts");
   const reviewFlowEdges = [
@@ -1085,14 +1099,54 @@ export function selectAffectedSuites(changed: readonly string[], input: Affected
   if (input.files.has(mutationImporterMap) && mutationImporterMapEdges.some((edge) => changedSet.has(edge))) {
     pathReaders.push(mutationImporterMap);
   }
-  // W1-T13341: coverage run 44027907042 (PR #19030) recorded a shard miss that its retry did not recover.
-  // Keep the daemon-loop synchronous-spawn audit selected for each source, docs, and test edge it exercises.
+  // W1-T16365: repeated shard misses showed that this audit follows several recorded dependency groups.
+  // Keep every exercised edge structural so source, docs, and test changes all select the audit.
   const daemonLoopSyncSpawn = suitePath("test/no-daemon-loop-path-reaches-a-synchronous-spawn.test.ts");
   const daemonLoopSyncSpawnEdges = [
     "docs/cli-reference.md",
     "docs/operator-guide.md",
     "src/lib/bakeoff-trigger.ts",
     "src/lib/cash-invoice-reconcile.ts",
+    "src/cli/commands/review.ts",
+    "src/cli/commands/run-task-verb.ts",
+    "src/lib/arm-auto-merge.ts",
+    "src/lib/gh-read-broker.ts",
+    "src/lib/review.ts",
+    "src/lib/status.ts",
+    "src/lib/task-dispatch-hold.ts",
+    "src/lib/tick-read-worker.ts",
+    "src/lib/untasked-review.ts",
+    "test/arm-outcome-five-sites.test.ts",
+    "test/github/a-held-tasks-pr-is-not-mergeable-until-the-operator-releases-it.test.ts",
+    "test/github/every-arm-lane-reads-the-task-hold-before-it-arms.test.ts",
+    "test/retro-prepublish-validation.test.ts",
+    "test/review.test.ts",
+    "test/verdict-calibration-join-fraction.test.ts",
+    "scripts/write-only-ledger-step-baseline.json",
+    "src/lib/redesign-gardener.ts",
+    "test/gardeners/the-redesign-architect-reads-ops-catalog-refusal-holds.test.ts",
+    "src/lib/drain.ts",
+    "src/lib/sweep.ts",
+    "test/dispatch/an-expedited-task-is-admitted-past-the-wip-hold.test.ts",
+    "src/cli/commands/fix.ts",
+    "src/lib/fix-round-rename-dodge.ts",
+    "src/lib/gate-gardener.ts",
+    "test/fix-lane/a-fix-round-that-renames-a-regex-matched-symbol-is-refused-before-push.test.ts",
+    "src/lib/refusal-amendment.ts",
+    "test/fix-lane/a-new-path-scope-refusal-becomes-a-plan-amendment.test.ts",
+    "src/lib/inbox-bakeoff.ts",
+    "src/lib/worker-provider.ts",
+    "test/routing/an-interrupted-bakeoff-that-spent-nothing-is-requeued.test.ts",
+    "test/routing/the-deployment-bake-off-runs-from-the-cadence.test.ts",
+    "src/lib/compaction.ts",
+    "src/lib/garden-registry.ts",
+    "src/lib/papercuts.ts",
+    "src/lib/plan.ts",
+    "src/lib/worker.ts",
+    "test/gardeners/a-gardener-that-files-a-new-task-reserves-its-id-for-the-sealed-landing.test.ts",
+    "test/gardeners/every-machine-shard-generator-passes-the-changed-task-plan-lint.test.ts",
+    "test/ledger/a-worker-reports-the-tool-friction-it-hit.test.ts",
+    "test/fix-lane/a-fix-round-refreshes-when-main-already-fixes-the-red.test.ts",
     "src/run-task.ts",
     suitePath("test/help-renders-a-summary-not-a-paragraph.test.ts"),
     suitePath("test/routing/an-open-weight-lead-waits-for-a-reconciled-invoice.test.ts"),
@@ -1112,10 +1166,29 @@ export function selectAffectedSuites(changed: readonly string[], input: Affected
   if (input.files.has(triagePlanDeps) && triagePlanDepsEdges.some((edge) => changedSet.has(edge))) {
     pathReaders.push(triagePlanDeps);
   }
-  // W1-T13796: coverage run 44475554512 (PR #19615) recorded a shard miss that its retry did not recover.
+  // The daemon-loop walk scans all tracked src TypeScript and follows function names across files.
+  // Even a file with no import connection to the daemon can change the census.
   const syncGitLeaf = suitePath("test/no-daemon-loop-path-calls-the-synchronous-worktree-git-leaf.test.ts");
-  const syncGitLeafEdges = ["src/run-task.ts", suitePath("test/deploy-run-freshness-exempt.test.ts")];
-  if (input.files.has(syncGitLeaf) && syncGitLeafEdges.some((edge) => changedSet.has(edge))) {
+  const walksDaemonSource = directImports.get(syncGitLeaf)?.has("test/helpers/daemon-loop-walk.ts");
+  // Retain the original edge and cover the non-source companions of the recorded misses.
+  const syncGitLeafCompanions = [
+    "src/run-task.ts",
+    "docs/proof-dialect.md",
+    "scripts/write-only-ledger-step-baseline.json",
+    suitePath("test/deploy-run-freshness-exempt.test.ts"),
+    suitePath("test/fix-lane/a-fix-round-never-edits-source-to-answer-a-base-inherited-red-step.test.ts"),
+    suitePath("test/learning/a-fix-round-records-the-learnings-its-failure-would-match.test.ts"),
+    suitePath("test/a-main-repair-pr-carries-a-dispatcher-written-acceptance-block.test.ts"),
+    suitePath("test/a-main-repair-proof-is-the-red-suite-never-a-comment-line.test.ts"),
+    suitePath("test/a-red-main-repairs-itself-fix-pr-then-revert-pr.test.ts"),
+    suitePath("test/check-proof-base.test.ts"),
+    suitePath("test/proof-grammar.test.ts"),
+    suitePath("test/review/a-repair-proof-that-passes-at-the-base-is-replaced.test.ts"),
+    suitePath("test/review/a-grep-proof-may-target-a-tracked-extensionless-file.test.ts"),
+    suitePath("test/worker/a-build-without-its-data-stops-instead-of-inventing-it.test.ts"),
+  ];
+  if (input.files.has(syncGitLeaf) &&
+      ((walksDaemonSource && changedSrcTypeScript) || syncGitLeafCompanions.some((edge) => changedSet.has(edge)))) {
     pathReaders.push(syncGitLeaf);
   }
   const daemonClosure = suitePath("test/the-daemon-is-stale-only-when-its-own-closure-changed.test.ts");
@@ -1274,6 +1347,17 @@ export function selectAffectedSuites(changed: readonly string[], input: Affected
   ];
   if (input.files.has(draftFinalMessage) && draftFinalMessageEdges.some((edge) => changedSet.has(edge))) {
     pathReaders.push(draftFinalMessage);
+  }
+  // W1-T16458: the hand-filing destination suite was missed by a coverage shard retry on these
+  // plan catalog edges; it exercises plan destinations through a child CLI, not an import edge.
+  const handFilingDestination = suitePath("test/worker/run-task/a-hand-filing-follows-the-plan-destination.test.ts");
+  const handFilingDestinationEdges = [
+    "scripts/plan-reader-catalog-baseline.json",
+    "src/lib/plan.ts",
+    suitePath("test/plan/a-satellite-plans-core-records-resolve-their-dependencies-in-the-core-catalog.test.ts"),
+  ];
+  if (input.files.has(handFilingDestination) && handFilingDestinationEdges.some((edge) => changedSet.has(edge))) {
+    pathReaders.push(handFilingDestination);
   }
   const shadowInstanceSafety = suitePath("test/shadow-instance-safety.test.ts");
   const shadowInstanceSafetyEdges = [
