@@ -188,6 +188,12 @@
       "grepHint": "Scout test-only rewrite gap: bounded diagnosis"
     },
     {
+      "path": "docs/audits/scout-trailing-window-census.md",
+      "title": "Census the scout's trailing-window failure rows and task-citation coverage through the authorized ledger reader",
+      "summary": "The daemon's authorized ledger export yielded 19,053 scout-eligible rows across 120 steps.",
+      "grepHint": "Census the scout's trailing-window failure rows and task-citation coverage through the authorized ledger reader"
+    },
+    {
       "path": "docs/audits/w1-t14642-ops-record-verdict.md",
       "title": "W1-T14642 ops-catalog verdict",
       "summary": "",
@@ -1524,6 +1530,12 @@
       "title": "Review-reuse follow-up (W1-T14745)",
       "summary": "The pinned catalog commit is `7fd4c0510a990f2781caf51ea05feae69a1e7327`. [Catalog record](https://github.com/craigoley/remudero-ops/blob/7fd4c0510a990f2781caf5…",
       "grepHint": "Review-reuse follow-up (W1-T14745)"
+    },
+    {
+      "path": "docs/research/w1-t16036-incomplete-precheck-and-suite-run.md",
+      "title": "Trace the incomplete census precheck and affected-suite run",
+      "summary": "The original run's cause remains unresolved: its command, verified suite list,",
+      "grepHint": "Trace the incomplete census precheck and affected-suite run"
     },
     {
       "path": "docs/research/w1-t16172-authoritative-task-record.md",
