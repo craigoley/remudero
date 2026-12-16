@@ -1228,7 +1228,7 @@
     {
       "path": "docs/recon/unclosed-helper-calls-compared-to-end-of-file.md",
       "title": "Unclosed helper calls compared to end of file",
-      "summary": "CHECK-SITE: `src/lib/fix-round-assertion-drop.ts` — `assertionStatements` (with `droppedAssertions` comparing the read statements)",
+      "summary": "CHECK-SITE: unavailable — the checked-out `src/lib/ci-remedy-execution.ts` does not contain the reported `closing` / `assertionsOf` reader or the `rewrittenTes…",
       "grepHint": "Unclosed helper calls compared to end of file"
     },
     {
