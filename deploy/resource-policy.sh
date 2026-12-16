@@ -513,15 +513,12 @@ resource_policy_probe_memory_high() {
 # serve's own page cache, then swaps up to RMD_SERVE_SWAP_MIB, and only then kills; the container
 # restarts itself. No CPU quota by default: the weight (equal to a daemon's, W1-T12532) shares contention, and a
 # quota would slow serve's cold reads on an idle host. RMD_SERVE_CPUS adds one without a code change.
-# Serve has no other NODE_OPTIONS, so its whole value is the ruled memory flags.
+# Serve's NODE_OPTIONS are the ruled memory flags plus its generations' heap ceiling (W1-T17097, below).
 resource_policy_serve_args() {
   local serve_node_options
-  serve_node_options="$(resource_policy_node_options "")"
   resource_policy_glibc_args
   RESOURCE_POLICY_SERVE_ARGS=("--cpu-shares=${RMD_SERVE_CPU_SHARES}")
-  [ -z "${serve_node_options}" ] || RESOURCE_POLICY_SERVE_ARGS+=(-e "NODE_OPTIONS=${serve_node_options}")
-  RESOURCE_POLICY_SERVE_ARGS+=("${RP_GLIBC_ARGS[@]+"${RP_GLIBC_ARGS[@]}"}")
-  RESOURCE_POLICY_NOTE="serve: cpu-shares ${RMD_SERVE_CPU_SHARES}, no memory.low, NODE_OPTIONS ${serve_node_options:-none}, GLIBC_TUNABLES ${RESOURCE_POLICY_GLIBC_TUNABLES:-none}"
+  RESOURCE_POLICY_NOTE=""
   # W1-T11130: serve's memory.max is its share of the shared budget, like every build daemon's. An
   # explicit RMD_SERVE_MEMORY_LIMIT_MIB is an operator override and the note names it. Only a host
   # whose MemTotal is unreadable keeps today's fixed ceiling (#8569, 10-02).
@@ -547,6 +544,23 @@ resource_policy_serve_args() {
   else
     RESOURCE_POLICY_NOTE="${RESOURCE_POLICY_NOTE}, NO memory ceiling — ${limit} MiB (${from}) is not above the ${floor} MiB reserve"
   fi
+  # W1-T17097: with no heap flag V8 sizes each generation's heap from the cgroup it boots in, about a quarter of
+  # memory.max (2,096 MiB under 7,680 MiB, measured in the container 2026-12-16). Nobody chose that number. Steady
+  # heap grew from 1.08 GiB (11-25) to 1.69 GiB (12-15), and from 12-09 every standby died of a V8 heap OOM about
+  # 20 s into boot, so no handoff completed after 12-09 07:45Z. From 09:36Z on 12-16 no cold start completed either.
+  # The heap is two fifths of serve's memory.max: an active and a booting standby may both reach it, and the last
+  # fifth holds both generations' off-heap memory (~0.55 GiB each, rss minus heap, serve.memory 12-16). With no
+  # memory ceiling V8 keeps its own sizing. RMD_SERVE_HEAP_MIB is the operator override; 0 sets no flag.
+  local serve_heap="${RMD_SERVE_HEAP_MIB:-}"
+  if [ -z "${serve_heap}" ] && [ -n "${serve_max}" ]; then serve_heap=$((serve_max * 2 / 5)); fi
+  if [[ "${serve_heap}" =~ ^[1-9][0-9]*$ ]]; then
+    serve_node_options="$(resource_policy_node_options "--max-old-space-size=${serve_heap}")"
+  else
+    serve_node_options="$(resource_policy_node_options "")"
+  fi
+  [ -z "${serve_node_options}" ] || RESOURCE_POLICY_SERVE_ARGS+=(-e "NODE_OPTIONS=${serve_node_options}")
+  RESOURCE_POLICY_SERVE_ARGS+=("${RP_GLIBC_ARGS[@]+"${RP_GLIBC_ARGS[@]}"}")
+  RESOURCE_POLICY_NOTE="serve: cpu-shares ${RMD_SERVE_CPU_SHARES}, no memory.low, NODE_OPTIONS ${serve_node_options:-none}, GLIBC_TUNABLES ${RESOURCE_POLICY_GLIBC_TUNABLES:-none}${RESOURCE_POLICY_NOTE}"
   resource_policy_memory_high "${serve_container}" "${serve_max}"
   RESOURCE_POLICY_SERVE_HIGH_MIB="${RP_HIGH}"
   [ -n "${RP_HIGH}" ] && RESOURCE_POLICY_SERVE_ARGS+=("$(resource_policy_memory_high_arg "${RP_HIGH}")")
