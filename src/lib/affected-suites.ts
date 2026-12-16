@@ -1480,6 +1480,17 @@ export function selectAffectedSuites(changed: readonly string[], input: Affected
   if (input.files.has(shadowInstanceSafety) && shadowInstanceSafetyEdges.some((edge) => changedSet.has(edge))) {
     pathReaders.push(shadowInstanceSafety);
   }
+  // The instance-pause suite drives the CLI in a child; these intervention edges escaped the graph.
+  const instancePause = suitePath("test/a-pause-holds-only-the-instance-it-targets.test.ts");
+  const instancePauseEdges = [
+    "src/lib/operator-interventions.ts",
+    "src/lib/sre-lane.ts",
+    "src/run-task.ts",
+    suitePath("test/inbox/a-cli-control-verb-counts-as-an-intervention-only-when-it-ran.test.ts"),
+  ];
+  if (input.files.has(instancePause) && instancePauseEdges.some((edge) => changedSet.has(edge))) {
+    pathReaders.push(instancePause);
+  }
   const recent = input.recentFailures ?? [];
   for (const s of pathReaders) pick(s, "reads a changed file by path");
   // W1-T6084: the OBSERVED readers and census readers, beside the source-text rules above (which still
