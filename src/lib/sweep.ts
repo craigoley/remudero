@@ -312,11 +312,12 @@ import { lightPassActionable as depReviewLightPassActionable, DEP_REVIEW_ENGINE_
 import { DEP_REVIEW_REFUSED_ASK_RETIRED_STEP, retireDepReviewRefusedAsk } from "./dep-review.js";
 import { parseLedger } from "./retro.js";
 import {
-  readDaemonCgroupMemory, readReviewHostObservation, reviewMemoryHighVerdict, reviewYieldsReReviews, selectRuntimeReviewWidth,
+  readDaemonCgroupMemory, readReviewHostObservation, reReviewsYieldToBuildSince, reviewMemoryHighVerdict, reviewYieldsReReviews,
+  selectRuntimeReviewWidth,
   type DaemonCgroupMemoryReading,
 } from "./review-capacity.js";
 import {
-  flushLateSharedHostMemoryPass, flushSharedHostMemoryPass, openSharedHostMemoryPass, type SharedHostMemoryPass,
+  buildHeldForHostMemorySince, flushLateSharedHostMemoryPass, flushSharedHostMemoryPass, openSharedHostMemoryPass, type SharedHostMemoryPass,
 } from "./lane-governor.js";
 import { fixChildPrecedenceHold, recordChildAdmissionReading, yieldingFixClaim, type PassWidthDecision } from "./review-precedence.js";
 import {
@@ -19547,7 +19548,8 @@ export function fleetWithheldStageMs(rows: ReadonlyArray<Record<string, unknown>
       row.stand_down_reason === FLOW_ALLOCATION_EXPIRED ||
       row.stand_down_reason === "not admitted this pass: restart latched, and the review would outlast its drain" ||
       row.stand_down_reason === "overtaken by a repair queued before it — this review keeps its place in the queue, re-derived next pass" ||
-      row.stand_down_reason === "review lanes taken by repairs queued before their reviews — re-derived next pass"
+      row.stand_down_reason === "review lanes taken by repairs queued before their reviews — re-derived next pass" ||
+      row.stand_down_reason === RE_REVIEW_HELD_FOR_BUILD_REASON
     );
     if (row.acted === true || !(FLEET_WITHHELD_STAND_DOWN.test(text) || admissionHeld ||
       (row.cause === "fleet-held" && row.probe_result === "present"))) return;
@@ -34711,10 +34713,10 @@ async function runSweepPinned(
     fullQueuedAt, reviewIsExpedited, now);
   type ReviewLane = { jobs: typeof orderedReviews; next: number; stop?: string; cls: ReviewLaneClass };
   // W1-T14903: while the pass's pinned snapshot has no room for a build and this review, a re-review of an
-  // already-judged head waits, so the build lane is admitted before it; first reviews are never held here.
-  const yieldReReviews = reviewYieldsReReviews(now, policy.reviewCapacity.workerMemoryReserveMib, memoryPass);
-  const heldReReviews = new Set(yieldReReviews
-    ? orderedReviews.filter((job) => !reviewsInPlanLane(job.pr) && reReviewYieldsForBuild(job.pr, ledgerLines)) : []);
+  // already-judged head waits behind a build that has waited on memory longer (W1-T17054); a first review never does.
+  const yieldsToBuild = reReviewYieldToBuild(
+    reReviewsYieldToBuildSince(now, policy.reviewCapacity.workerMemoryReserveMib, memoryPass), now, ledgerLines, fullQueuedAt);
+  const heldReReviews = new Set(orderedReviews.filter((job) => yieldsToBuild(job.pr)));
   for (const job of heldReReviews) memoryPass.heldPrs.add(job.pr.prNumber);
   const codeLane: ReviewLane = {
     jobs: orderedReviews.filter((job) => !reviewsInPlanLane(job.pr) && !heldReReviews.has(job)), next: 0, cls: "review",
@@ -37111,18 +37113,18 @@ async function runSweepLightPassCore(
   const expediteShare = reviewExpediteShare(policySemanticBound);
   let expeditedInFlight = expeditedReviewsInFlight();
   const unreserved = openPrs.filter((pr) => !lightPassReservedHeads.has(lightPassHeadKey(pr)));
-  // W1-T14903: every admission in this pass yields re-reviews by the pass's ONE pinned snapshot.
-  const yieldReReviews = reviewYieldsReReviews(now, policy.reviewCapacity.workerMemoryReserveMib, memoryPass);
-  if (yieldReReviews) {
-    for (const pr of reviewAdmissionCandidates(unreserved, policy, now, outcomes, selectionLedgerLines)) {
-      if (!reviewsInPlanLane(pr) && reReviewYieldsForBuild(pr, selectionLedgerLines)) memoryPass.heldPrs.add(pr.prNumber);
-    }
-  }
+  // W1-T14903: every admission in this pass yields re-reviews by the pass's ONE pinned snapshot, and (W1-T17054) by the
+  // one build hold pinned with it.
+  const yieldsToBuild = reReviewYieldToBuild(
+    reReviewsYieldToBuildSince(now, policy.reviewCapacity.workerMemoryReserveMib, memoryPass), now, selectionLedgerLines, queuedAt);
+  const heldForBuild = new Set(reviewAdmissionCandidates(unreserved, policy, now, outcomes, selectionLedgerLines)
+    .filter(yieldsToBuild).map((pr) => pr.prNumber));
+  for (const prNumber of heldForBuild) memoryPass.heldPrs.add(prNumber);
   const planBound = planLaneBoundForPass(deps, policy, selectReviewAdmissions(unreserved, policy, now, outcomes, 0, unreserved.length,
-    undefined, queuedAt, yieldReReviews, selectionLedgerLines).planFilings.length, "light");
+    undefined, queuedAt, yieldsToBuild, selectionLedgerLines).planFilings.length, "light");
   const needsPerson = needsPersonPredicate(selectionLedgerLines);
   const selected = selectReviewAdmissions(unreserved, policy, now, outcomes, semanticBound, planBound.available, needsPerson,
-    queuedAt, yieldReReviews, selectionLedgerLines, reviewIsExpedited, expediteShare - expeditedInFlight);
+    queuedAt, yieldsToBuild, selectionLedgerLines, reviewIsExpedited, expediteShare - expeditedInFlight);
   recordReviewOrderShadow(deps, selectionLedgerLines, reviewAdmissionCandidates(unreserved, policy, now, outcomes, selectionLedgerLines),
     selected.spawning, now, semanticBound);
   const latchHeld = new Set<number>();
@@ -37149,7 +37151,7 @@ async function runSweepLightPassCore(
   // admits the next of them at once (`refillFreedLanes` below) instead of idling until another pass.
   const refillTail = selectReviewAdmissions(
     openPrs.filter((pr) => !spawningHeads.has(pr.prNumber) && !lightPassReservedHeads.has(lightPassHeadKey(pr))),
-    policy, now, outcomes, openPrs.length, undefined, needsPerson, queuedAt, yieldReReviews, selectionLedgerLines,
+    policy, now, outcomes, openPrs.length, undefined, needsPerson, queuedAt, yieldsToBuild, selectionLedgerLines,
     reviewIsExpedited, Infinity,
   ).spawning;
   let refillArmed = false;
@@ -37352,7 +37354,7 @@ async function runSweepLightPassCore(
   // lane for (this one's admissions included) or one a hosted review child runs on. The claim gate still reads its batch.
   const precedenceWaiting = selectReviewAdmissions(
     queuePrs.filter((pr) => !lightPassReservedHeads.has(lightPassHeadKey(pr)) && !childReviewRunsForHead(pr.prNumber, pr.headSha)),
-    policy, now, outcomes, queuePrs.length, undefined, needsPerson, queuedAt, yieldReReviews, selectionLedgerLines,
+    policy, now, outcomes, queuePrs.length, undefined, needsPerson, queuedAt, yieldsToBuild, selectionLedgerLines,
     reviewIsExpedited, Infinity,
   ).spawning;
   recordChildAdmissionReading(now, selectionLedgerLines, precedenceWaiting, [], passWidth);
@@ -37426,6 +37428,9 @@ async function runSweepLightPassCore(
                       ? PLAN_LANE_EVIDENCE_WAIT
                       : reviewsInPlanLane(pr)
                       ? `not admitted this pass: plan-lane bound ${planBound.bound}, in-flight ${planBound.inFlight}`
+                      // W1-T17054: held for a waiting build, not by the bound, which may still have had room.
+                      : heldForBuild.has(pr.prNumber)
+                      ? RE_REVIEW_HELD_FOR_BUILD_REASON
                       : `not admitted this pass: semantic post-review admission bound ${semanticBound}` +
                         inFlightNote(reviewsInFlight) +
                         (admittedNumbers ? `; admitted ${admittedNumbers} ahead` : "") +
@@ -37629,13 +37634,13 @@ async function runSweepLightPassCore(
       return admittedHead !== key && !lightPassReservedHeads.has(admittedHead) &&
         pr.checksState === "green" && pr.reviewState === "none" && pr.reviewOrphanedByPush === true;
     });
-    // W1-T14903: the pass's pinned snapshot, re-pinned once it expired (a late refill), decides the yield; the held
-    // re-reviews are recorded on that snapshot's row, exactly as the pass's own admission records them.
-    const refillYields = reviewYieldsReReviews(refillViewReadAtMs, policy.reviewCapacity.workerMemoryReserveMib, memoryPass);
-    if (refillYields) {
-      for (const pr of reviewAdmissionCandidates(refillCandidates, policy, refillViewReadAtMs, outcomes, selectionLedgerLines)) {
-        if (!reviewsInPlanLane(pr) && reReviewYieldsForBuild(pr, selectionLedgerLines)) memoryPass.heldPrs.add(pr.prNumber);
-      }
+    // W1-T14903: the pass's pinned snapshot and build hold, re-pinned once expired (a late refill), decide the yield; the
+    // held re-reviews are recorded on that snapshot's row, exactly as the pass's own admission records them.
+    const refillYields = reReviewYieldToBuild(
+      reReviewsYieldToBuildSince(refillViewReadAtMs, policy.reviewCapacity.workerMemoryReserveMib, memoryPass),
+      refillViewReadAtMs, selectionLedgerLines, queuedAt);
+    for (const pr of reviewAdmissionCandidates(refillCandidates, policy, refillViewReadAtMs, outcomes, selectionLedgerLines)) {
+      if (refillYields(pr)) memoryPass.heldPrs.add(pr.prNumber);
     }
     refillTail.splice(0, refillTail.length, ...selectReviewAdmissions(
       refillCandidates, policy, refillViewReadAtMs, outcomes, freshViews.length, undefined, needsPerson, queuedAt,
@@ -38293,6 +38298,50 @@ export function reReviewYieldsForBuild(pr: OpenPrView, lines: ReadonlyArray<Reco
   return reReviewsJudgedHead(pr) && !("row" in restorableDeliveredVerdict(pr, lines, reviewOutcomeKeyForPr(pr)));
 }
 
+/**
+ * W1-T17054 — when the fresh review of a judged head became due, in ledger time, so it survives a restart. A requeue that
+ * withdrew the newest delivered verdict names that moment. Otherwise it is the head's place in the review queue; a PR's
+ * only head has none, since it would queue from its PR's creation, before the verdict it already has, so it is due from
+ * the first time its current input was seen eligible. With no such row yet it became due in this pass (`now`).
+ */
+function reReviewDueAtMs(pr: OpenPrView, lines: ReadonlyArray<Record<string, unknown>>, now: number, queuedAt?: ReviewQueuedAt): number {
+  const key = reviewOutcomeKeyForPr(pr);
+  const taskId = reviewOutcomeTaskIdFor(pr);
+  let delivered: Record<string, unknown> | undefined;
+  let requeuedAt: number | undefined;
+  let eligibleAt: number | undefined;
+  for (const row of lines) {
+    if (row.step !== "review.posted" && row.step !== REVIEW_REQUEUED_STEP && row.step !== "sweep.review_eligible") continue;
+    if (row.step === "review.posted") {
+      if (row.task_id === taskId && row.pr_url === pr.prUrl && row.head_sha === pr.headSha &&
+          row.review_input_digest === pr.reviewInputDigest && reviewPostOutcome(row) === "delivered") {
+        delivered = row;
+        requeuedAt = undefined;
+      }
+      continue;
+    }
+    const at = typeof row.ts === "string" ? Date.parse(row.ts) : Number.NaN;
+    if (row.review_key !== key || Number.isNaN(at)) continue;
+    if (row.step === "sweep.review_eligible") eligibleAt ??= at;
+    else if (row.reason !== REVIEWER_CODE_ADVANCED || delivered === undefined || reviewerCodeRequeueReleases(row, delivered)) requeuedAt ??= at;
+  }
+  const placed = Date.parse(queuedAt?.(pr) ?? "");
+  return requeuedAt ?? (Number.isNaN(placed) ? eligibleAt ?? now : placed);
+}
+
+/** W1-T17054 — whether a pass holds one head's review back for a waiting build. */
+export type ReReviewYield = (pr: OpenPrView) => boolean;
+
+/** W1-T17054 — THE ONE YIELD DECISION, shared by both passes, the refill and the audit row: a re-review that would run
+ *  ({@link reReviewYieldsForBuild}) is held only while a build has waited on host memory since before that review became
+ *  due ({@link reReviewDueAtMs}). `buildHeldSinceMs` null: no build waits, or memory holds both, so nothing yields. */
+function reReviewYieldToBuild(
+  buildHeldSinceMs: number | null, now: number, lines: ReadonlyArray<Record<string, unknown>>, queuedAt?: ReviewQueuedAt,
+): ReReviewYield {
+  if (buildHeldSinceMs === null) return () => false;
+  return (pr) => !reviewsInPlanLane(pr) && reReviewYieldsForBuild(pr, lines) && buildHeldSinceMs < reReviewDueAtMs(pr, lines, now, queuedAt);
+}
+
 /** W1-T14903 — the stand-down a held re-review is disposed with (`sweep.disposed`), so the pass accounts for it. */
 export const RE_REVIEW_HELD_FOR_BUILD_REASON =
   "re-review held for a build: the pass's shared host-memory snapshot has no room for a build and this review — re-derived next pass";
@@ -38308,9 +38357,9 @@ export function selectReviewAdmissions(
   planLaneWidth: number = derivePlanLaneBound(undefined, policy, 0).available,
   needsPerson?: (pr: OpenPrView) => boolean,
   queuedAt?: ReviewQueuedAt,
-  /** W1-T14903: true while the host memory snapshot has no room for one more build and a review; when absent, read
-   *  from the live snapshot (a pass passes the answer from its pinned one). */
-  yieldReReviews: boolean = reviewYieldsReReviews(now, policy.reviewCapacity.workerMemoryReserveMib),
+  /** W1-T14903: which re-reviews wait for a build. A pass passes the decision from its pinned snapshot; `true` says only
+   *  that the snapshot has no room for one more build and a review, and the live build hold decides; absent, both are live. */
+  yieldReReviews: boolean | ReReviewYield = reviewYieldsReReviews(now, policy.reviewCapacity.workerMemoryReserveMib),
   /** W1-T14903: the ledger a W1-T11729 status restore is read from ({@link reReviewYieldsForBuild}); none: no restore. */
   ledgerLines: ReadonlyArray<Record<string, unknown>> = [],
   expedited?: ReviewExpedited,
@@ -38323,10 +38372,11 @@ export function selectReviewAdmissions(
     reviewerCodeAdmissionDue(pr, policy, now, ledgerLines) &&
     !reviewAdmissionOutcomeKnown(pr, outcomes, policy, now));
   const filings = eligible.filter(reviewsInPlanLane);
-  // W1-T14903: when host memory is short, a re-review of a head that already has a verdict waits, so a build is
-  // admitted before it; a first review of a head never waits on memory here.
-  const rest = eligible.filter((pr) => !reviewsInPlanLane(pr) && !planLaneEvidencePending(pr) &&
-    !(yieldReReviews && reReviewYieldsForBuild(pr, ledgerLines)));
+  // W1-T14903: when host memory is short, a re-review of a head that already has a verdict waits for a build that has
+  // waited on memory longer (W1-T17054); a first review of a head never waits on memory here.
+  const yieldsToBuild = typeof yieldReReviews === "function" ? yieldReReviews
+    : reReviewYieldToBuild(yieldReReviews ? buildHeldForHostMemorySince(now) ?? null : null, now, ledgerLines, queuedAt);
+  const rest = eligible.filter((pr) => !reviewsInPlanLane(pr) && !planLaneEvidencePending(pr) && !yieldsToBuild(pr));
 
   // W1-T15565: within the needs-person split, an expedited head outranks by REVIEW_EXPEDITE_WEIGHT times its aged wait,
   // never absolutely, so a stream of fresher expedited heads cannot starve an older ordinary one.

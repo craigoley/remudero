@@ -267,7 +267,7 @@ import { closeSync, constants as fsConstants, copyFileSync, existsSync, fstatSyn
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { inboxVerbViaServe, proposalVerdictInProcess, proposalVerdictViaServe, publishLocalServePort, resolveLocalServePort, retractLocalServePort } from "./lib/inbox-cli-serve.js";
 import { cpus as osCpus, homedir, hostname, loadavg as osLoadavg, tmpdir } from "node:os";
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, normalize, relative, resolve, sep } from "node:path";
 import { ledgerDayRowsMemoSize, readLedgerDayRows } from "./lib/ledger-day-rows.js";
 import { fileURLToPath, pathToFileURL } from "node:url";
 const GIT_UNTRACKED_FILES_ALL = "--untracked-files=all";
@@ -412,7 +412,7 @@ import { GardenMintBudget, GardenMintTimedOutError, GARDEN_FILING_RETRY_BASE_MS,
 import { gardenChildCpuReporter } from "./lib/garden-child-cpu.js";
 import { childGardenPassSpawn, ciFrictionShadowPass, cpuShareGardenPassSpawn, flowGardenPass, issueRevalidationGardenPass, GARDEN_DUE_FAILED_STEP, gardenPacingDueAsync, lowYieldGardenPass, recordGardenPacing, GARDEN_HOURLY_FLAG, isRegisteredGardenName, REGISTERED_GARDEN_NAMES, selectorShadowGardenPass, selectorShadowMainFailures, type GardenPassSpawn, type RegisteredGardenName } from "./lib/garden-registry.js";
 import { flakeJudgeEvidencePort } from "./lib/flake-incident-gardener.js";
-import type { SelectorShadowMainFailures } from "./lib/selector-shadow-gardener.js";
+import type { SelectorEdgeLanding, SelectorShadowMainFailures } from "./lib/selector-shadow-gardener.js";
 import { issueRevalidationJudgeText, issueTaskId, loadIssueRevalidationPolicy, productionIssueRevalidationPorts, type IssueRevalidationPorts, type RevalidationVerdict } from "./lib/issue-revalidation-garden.js";
 import { reconcileManagedImprovementEffects } from "./lib/opportunity-outcomes.js";
 import { classifyGardenerStep, productionGardenerOverseerPorts, runGardenerOverseer } from "./lib/gardener-overseer.js";
@@ -936,6 +936,7 @@ import {
   selectAffectedSuites,
   type AffectedSelection,
   type AffectedSuitesInput,
+  SELECTOR_EDGES_DIR,
 } from "./lib/affected-suites.js";
 import { pinningTestsApply, pinningTestViolations, runPinningTests } from "./lib/pinning-tests.js";
 // W1-T4797 — the tier manifest's own measured durations bound the pre-push coverage precheck.
@@ -27793,6 +27794,8 @@ export interface GardenCheckoutOpts {
   /** W1-T12212: `resolvePlanDestination("task")` when the checkout opened; only `destination` and `unreadable` are
    *  passed. A land whose every path is a new task file goes to the destination; `unreadable` refuses such a land. */
   taskDestination?: Extract<PlanDestination, { outcome: "destination" | "unreadable" }>;
+  /** W1-T17023: the one directory this checkout lands, ending in "/"; a land that names any other path is refused. */
+  landsOnlyUnder?: string;
 }
 
 interface GardenLandIo {
@@ -27917,6 +27920,11 @@ function* gardenLandSteps(
   io: GardenLandIo,
 ): Steps<GardenLandResult> {
   const { paths, title, body } = landing;
+  const under = opts.landsOnlyUnder;
+  if (under !== undefined && !paths.every((p) => normalize(p).startsWith(under))) {
+    opts.log(`${opts.name}.garden_sealed_landing`, { outcome: "refused", paths, pr_url: null, error: `this checkout lands only files under ${under}` });
+    return undefined;
+  }
   const target = yield* gardenLandTarget(opts, root, paths, io.git);
   if (target === "refused") return undefined;
   // W1-T12221: an edit of task files rides the shared landing PR, unless the caller keeps its own PR.
@@ -28037,6 +28045,13 @@ export function daemonGardenWorkspace(ctx: Pick<GardenBuildContext, "config" | "
   return () => gardenCheckoutAsync({ name, repoDir: ctx.repoRoot, worktreesRoot: worktreesDir(ctx.config), owner: ctx.owner, repo: ctx.repo, log: ctx.log,
     taskFilesLanding: { stateRoot: ctx.config.root }, ...(TASK_FILES_ONLY_GARDENS.has(name) ? { taskFilesOnly: true } : {}),
     ...gardenTaskDestination(ctx.config.root, ctx.repoRoot, ctx.owner, ctx.repo) });
+}
+
+/** W1-T17023: the selector-shadow gardener's second checkout, which lands only recorded selector edges. They belong to
+ *  this repository wherever a new task file goes, so it has no task-file landing and no task destination. */
+export function selectorEdgeWorkspace(ctx: Pick<GardenBuildContext, "config" | "repoRoot" | "owner" | "repo" | "log">): () => Promise<GardenCheckoutAsync> {
+  return () => gardenCheckoutAsync({ name: "selector-shadow", repoDir: ctx.repoRoot, worktreesRoot: worktreesDir(ctx.config), owner: ctx.owner, repo: ctx.repo, log: ctx.log,
+    landsOnlyUnder: `${SELECTOR_EDGES_DIR}/` });
 }
 
 /** W1-T12212: the host switch for a new task file, read each time a checkout opens. Off or not listed: no field, so the
@@ -28516,13 +28531,17 @@ export function buildRegisteredGarden(name: RegisteredGardenName, ctx: GardenBui
       }, due);
     }
     // W1-T4439: aggregate complete coverage-shard shadow records before W1-T4406
-    // may narrow CI. A real miss opens a parked task naming the observed edge.
+    // may narrow CI. A real miss lands its observed edges as data, or files a parked task naming them.
     case "selector-shadow": {
-      const d: GardenerDeps = {
+      const d: GardenerDeps & { edgeLanding: SelectorEdgeLanding } = {
         stateDir,
         repoRoot,
         openWorkspace: daemonGardenWorkspace(ctx, "selector-shadow"),
         log,
+        edgeLanding: {
+          openWorkspace: selectorEdgeWorkspace(ctx),
+          prState: (prUrl) => gardenPrState(owner, repo, prUrl, ghJsonAsync),
+        },
       };
       return selectorShadowGardenPass(d, owner, repo, ciLearningTaskIdMinter(repoRoot, log, undefined, mintOptions));
     }

@@ -58,6 +58,30 @@ allowed case as a pin-only SHA refresh; the lane records it under its own
 `dep-review-action-sha-pin-v1` decision revision so this policy change re-arms
 the same PR head without invalidating unrelated task-review statuses.
 
+## Fitting action SHA pin titles
+
+The action-SHA pin fit in `fitDependabotTitle` shortens an overlong title to
+`bump <action> to <first 12 characters of the new SHA>`, preserving the
+Conventional Commits prefix. This branch returns before `keepsFacts`. The
+subject-case-only fit runs earlier and still calls `keepsFacts`.
+
+Applying the bump-facts check to the abbreviation could turn a `fitted` result
+into `unfittable`. For example, take an overlong `actions/checkout` title with
+two full SHAs that start with digits, and a body that lists an
+`actions/setup-node` bump from `4.0.0` to `5.0.0` before the exact checkout pin
+summary. `VERSION_TOKEN` admits both SHAs. The original title contributes the
+checkout fact first, and the body copy is deduplicated. The abbreviated title
+has no `from … to …` pair, so the body contributes setup-node first and checkout
+second. The serialized arrays differ in order even though both titles yield the
+same facts and the same overall `major` level. Putting the checkout summary
+first in the body makes the comparison pass.
+
+The body-retention check is the identity guard for the abbreviation. It requires
+an anchored body summary with the exact action and both full SHAs, and refuses
+the fit if that summary is missing. That summary preserves the evidence the
+pin-only proposal check matches against the workflow diff. The recommended
+ruling is to keep that guard and leave `keepsFacts` out of the SHA abbreviation.
+
 ## The call site
 
 `rmd dep-review <pr> [--repo <name>]` (`src/run-task.ts`): fetches the PR
