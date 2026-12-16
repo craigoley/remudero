@@ -1,5 +1,8 @@
 # Account dependency seeds
 
+After their separate preservation PR lands, the host-specific steps live in the home repository's [operator notes](https://github.com/craigoley/remudero-ops/blob/main/docs/home/operator.md). See [the operator guide](../docs/operator-guide.md) for the overlay home pointer.
+Existing procedures below are retained until their separate preservation PR lands in that repository.
+
 Install with Node 24.21 or newer: `bash deploy/install-dependency-seeds.sh`.
 Each account owns its configuration and generations. Mac defaults to
 `~/Library/Application Support/Remudero/dependencies`. On Azure choose a directory
