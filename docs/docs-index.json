@@ -650,6 +650,12 @@
       "grepHint": "Shifted heartbeat control: failure not reproduced"
     },
     {
+      "path": "docs/forensics/held-unpublished-retirement-conflict.md",
+      "title": "Held worktrees with unpublished commits",
+      "summary": "The Azure janitor can retire an unpublished worktree despite its keep-in-place rule.",
+      "grepHint": "Held worktrees with unpublished commits"
+    },
+    {
       "path": "docs/forensics/held-worktree-retirement-record.md",
       "title": "Held-worktree retirement: recovered task evidence",
       "summary": "Inspected on 2026-12-14 at `origin/main`",
@@ -1074,6 +1080,12 @@
       "title": "Core memory-shed incident replay, 2026-11-26–27 UTC",
       "summary": "The retained core ledger extract contains 1,261 loop-lag rows and no shed or shed-held rows in the incident window.",
       "grepHint": "Core memory-shed incident replay, 2026-11-26–27 UTC"
+    },
+    {
+      "path": "docs/forensics/w1-t15414-record-absence.md",
+      "title": "W1-T15414 plan record provenance",
+      "summary": "Cause class — never reached origin/main of the public implementation repository.",
+      "grepHint": "W1-T15414 plan record provenance"
     },
     {
       "path": "docs/forensics/w1-t15495-record-custody.md",

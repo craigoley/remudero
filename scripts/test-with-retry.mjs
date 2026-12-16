@@ -655,6 +655,31 @@ export function missingFixtureSourceMaps(output, cwd = process.cwd()) {
   return [...scripts];
 }
 
+/** Every script in the raw reports whose source map names a deleted source, both outside `cwd` (W1-T17137). Node names
+ *  one per failed report and each rebuild takes minutes, so the repair looks for all of them before its first rebuild.
+ *  A report that cannot be read is left for the drop to refuse. */
+export function deletedFixtureSourceMaps(rawDir, cwd = process.cwd()) {
+  const root = resolve(cwd) + sep;
+  const gone = (url) => outsideTree(url, root) && !existsSync(fileURLToPath(url));
+  const scripts = new Set();
+  for (const name of readdirSync(rawDir)) {
+    if (!/^coverage-\d+-\d{13}-\d+\.json$/.test(name)) continue;
+    const text = readFileSync(join(rawDir, name), "utf8");
+    // Parsing every report is slow, and most name no deleted file at all.
+    if (![...new Set(text.match(/"file:\/\/[^"\\]+"/g))].some((quoted) => gone(quoted.slice(1, -1)))) continue;
+    let cache;
+    try {
+      cache = JSON.parse(text)["source-map-cache"];
+    } catch {
+      continue;
+    }
+    for (const [script, entry] of Object.entries(cache ?? {})) {
+      if (outsideTree(script, root) && entry?.data?.sources?.some(gone)) scripts.add(script);
+    }
+  }
+  return [...scripts];
+}
+
 /** Removes the source-map-cache entries of `scripts` from the raw reports in `rawDir`. Each changed report's
  *  original moves beside rawDir as evidence. Returns the changed report paths. */
 export function dropFixtureSourceMaps(rawDir, scripts) {
@@ -678,8 +703,8 @@ export function dropFixtureSourceMaps(rawDir, scripts) {
   return changed;
 }
 
-/** Drops deleted fixtures' source maps from the raw coverage and rebuilds the lcov, round by round, because
- *  node names one missing source per failure. True when the lcov was rebuilt. */
+/** Drops deleted fixtures' source maps from the raw coverage and rebuilds the lcov. The first round drops every one it
+ *  can find; a later round only follows a source node still names. True when the lcov was rebuilt. */
 async function repairFixtureSourceMaps(firstOutput, args, rawDir) {
   if (!coverageOptions(args).output) return false;
   const env = coverageChildEnvironment({ ...process.env, NODE_V8_COVERAGE: "" });
@@ -689,6 +714,7 @@ async function repairFixtureSourceMaps(firstOutput, args, rawDir) {
     const scripts = missingFixtureSourceMaps(output).filter((script) => !dropped.has(script));
     if (scripts.length === 0) return false;
     try {
+      if (round === 0) scripts.push(...deletedFixtureSourceMaps(rawDir).filter((script) => !scripts.includes(script)));
       dropFixtureSourceMaps(rawDir, scripts);
     } catch (error) {
       console.error(`test-with-retry: could not drop deleted fixtures' source maps: ${error.message}`);
