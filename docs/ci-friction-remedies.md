@@ -4,6 +4,66 @@ The ci-friction gardener prices observed fix rounds and files governed implement
 
 Existing filing receipts and operator-rejected holds retain their existing semantics. A closed proposal does not authorize a repeat filing, and no receipt alone proves a completed repair. Costs and historical failures stay recorded.
 
+## Coverage verdict for PR #21041 at `49383c78900da5ec7833e4d4cef409a5204aa71c`
+
+[CI run 46119901174, attempt 1](https://github.com/craigoley/remudero/actions/runs/46119901174)
+tested integration commit `22a3cfc0b5d8515427deb8e76460bf2d6d64c267`, merging the specified
+head into the run's main base `68102e256d768f9a9af1c36c1816d743c2911a39`. The jobs report,
+read on 2026-12-16 at 08:46:35 UTC, showed 16 of 16 coverage shards successful.
+[Shard 9](https://github.com/craigoley/remudero/actions/runs/46119901174/job/140901957931)
+reported 2,824 tests and zero failures. The shard 9 and
+[coverage-ratchet](https://github.com/craigoley/remudero/actions/runs/46119901174/job/140909718966)
+logs were read at 08:46:51 UTC. Diff coverage passed, and the aggregate ratchet passed at
+93.56% branch coverage against its 90% healthy threshold. The separate
+[review verdict on this SHA](https://github.com/craigoley/remudero/pull/21041#issuecomment-7236366954),
+read at 08:46 UTC, was red on the deduplication and managed-repository routing criteria.
+
+### W1-T14998 instrumentation verdict
+
+The coverage-ratchet log's `RMD_COV_SF_V1_FILE`
+records show one `SF:` record each for all **17 of 17** source paths with added lines in
+the run's `HEAD^1...HEAD` diff. Those records were emitted from the merged
+`coverage/lcov.info`, uploaded as `coverage-merged/lcov.info` (artifact 15254258284).
+The merged result has 870 repo-source `SF:` records across 830 unique paths. The
+artifact listing read at 08:46:36 UTC retained only the dependency evidence. The
+merged artifact and shard 9's `coverage-shard-9/lcov.info` (artifact 15253289320) both
+had one-day retention and returned 404 at 08:47:22 UTC. The counts are from the
+retained merged report. Individual shard counts are unavailable, and this run
+has no failing shard to attribute them to.
+
+The [fix-round note](https://github.com/craigoley/remudero/pull/21041#issuecomment-7204660661),
+read at 08:46 UTC, lists shard 9 as red. The preceding head, `0ea9a888b938f00277343d749baee1336aa78a4d`,
+did fail [shard 9 in run 46110164504](https://github.com/craigoley/remudero/actions/runs/46110164504/job/140871994869).
+Its log, read at 08:47:50 UTC, recorded one failure in 2,856 tests and the same assertion
+failure on retry. The issue edit included a `Code-Repository` line that the fixture
+did not expect. Its [ratchet log](https://github.com/craigoley/remudero/actions/runs/46110164504/job/140879721592),
+read at 08:47:49 UTC, stopped at the shard failure before merging coverage or checking
+added lines. The earlier run's artifact listing, read at 08:48:24 UTC, contained no
+shard lcov, so the earlier failing shard's `SF:` count is unknown.
+
+### W1-T14998 main comparison
+
+The historical integration diff and the three-dot
+comparison of the specified head against `origin/main` at
+`91dc89d0f027e5ace799bc2822006265a9f96447` both had 526 added lines in the same 17
+source files when read at 08:47:21 UTC. The ratchet reported **zero uncovered added
+runtime lines**, so there are no lines to assign to inherited or new coverage debt.
+Its sole exemption, `src/lib/board-snapshot-cache.ts:1188`, changes the
+`SnapshotState.issues` key type from `number` to `string`. The PR diff adds that
+type-only line relative to the historical base, and the pinned main has the same
+declaration at line 1188. The earlier shard failure concerned
+`test/sweep/one-stalled-pr-keeps-one-stall-question-across-heads-and-blockers.test.ts`.
+The specified head changed its expected issue body to include `Code-Repository`.
+Pinned main has that expectation at line 168, and the suite passed there in a
+focused run on 2026-12-16 at 08:48 UTC (5 tests, zero failures).
+
+### W1-T14998 next action
+
+None is warranted for coverage. The specified head's
+shards and ratchet passed with merged instrumentation for every changed source
+path, and the earlier failing fixture passes on main. PR #21041 merged at
+`e77fb0ed4a95aa758806a006162843c30a92b291`.
+
 ## Remedies
 
 - `ci-friction:check:ci-log:ci` — a pull request's CI pipeline logged failures but the

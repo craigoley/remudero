@@ -176,6 +176,12 @@
       "grepHint": "Measure green CI exposure without treating PR existence as evidence"
     },
     {
+      "path": "docs/audits/recon-review-sticky-history-memo-version.md",
+      "title": "Sticky reviewer history: pattern and memo-version audit",
+      "summary": "Retain `sticky-reviewer-history-v5`: the two pattern expansions in W1-T15447 already advanced the cache version. Reusing an unchanged version across either exp…",
+      "grepHint": "Sticky reviewer history: pattern and memo-version audit"
+    },
+    {
       "path": "docs/audits/scout-test-only-rewrite-gap.md",
       "title": "Scout test-only rewrite gap: bounded diagnosis",
       "summary": "The historical rewrite refusal is identified as `design-invariant-proof`; the current live",
@@ -186,6 +192,12 @@
       "title": "W1-T14642 ops-catalog verdict",
       "summary": "",
       "grepHint": "W1-T14642 ops-catalog verdict"
+    },
+    {
+      "path": "docs/audits/w1-t16099-record-lookup.md",
+      "title": "W1-T16099 task record lookup",
+      "summary": "verdict: FOUND",
+      "grepHint": "W1-T16099 task record lookup"
     },
     {
       "path": "docs/audits/worktree-base-provisioning-2026-09.md",
@@ -284,6 +296,24 @@
       "grepHint": "Fix-lane abandonment failures at origin/main"
     },
     {
+      "path": "docs/fix-lane-gardener-failed-error-fields.md",
+      "title": "Fix-lane gardener failure errors",
+      "summary": "The host ledger extract contains 12 `fix-lane.gardener_failed` rows, each with a non-empty `error` field.",
+      "grepHint": "Fix-lane gardener failure errors"
+    },
+    {
+      "path": "docs/fix-lane-path-not-changed-recurrence.md",
+      "title": "Fix-lane scope refusals after the partly-touched remedy",
+      "summary": "The host ledger recorded 14 confirmed fully-untouched `path-not-changed` refusals after the November remedy and before W1-T15484. The count fell to zero in the…",
+      "grepHint": "Fix-lane scope refusals after the partly-touched remedy"
+    },
+    {
+      "path": "docs/fix-push-failure-causes.md",
+      "title": "Causes of the two fix-round push failures",
+      "summary": "Both rounds failed to land because Git rejected their force-with-lease pushes with",
+      "grepHint": "Causes of the two fix-round push failures"
+    },
+    {
       "path": "docs/forensics/README.md",
       "title": "Forensics",
       "summary": "This directory holds the measured forensic detail compacted out of source-file comments. Every",
@@ -336,6 +366,12 @@
       "title": "board.ts comment forensics",
       "summary": "The measured forensics, incidents and design arguments that were removed from `src/lib/board.ts`",
       "grepHint": "board.ts comment forensics"
+    },
+    {
+      "path": "docs/forensics/census-precheck-git-free-gap.md",
+      "title": "Census precheck: the git-free snapshot measurement gap",
+      "summary": "The operator ruling is whether snapshot mode should materialize a Git repository for",
+      "grepHint": "Census precheck: the git-free snapshot measurement gap"
     },
     {
       "path": "docs/forensics/ci-gate-yml.md",
@@ -432,6 +468,12 @@
       "title": "daemon.ts forensics",
       "summary": "Measured forensics, incidents and design arguments removed from `src/lib/daemon.ts` when its comments were compacted to the plain-language standard. The code k…",
       "grepHint": "daemon.ts forensics"
+    },
+    {
+      "path": "docs/forensics/darwin-guard-observer-failure.md",
+      "title": "Darwin guard-observer failure",
+      "summary": "CPU contention reproduced the same pending-receipt assertion on the saved revision and the merge base.",
+      "grepHint": "Darwin guard-observer failure"
     },
     {
       "path": "docs/forensics/deployer.md",
@@ -614,6 +656,12 @@
       "grepHint": "install-container-runtime-mount-order.sh forensics"
     },
     {
+      "path": "docs/forensics/landing-review-failures.md",
+      "title": "Name the terminal cause of each feedback.landing_review.failed row (read-only diagnosis)",
+      "summary": "The available census accounts for 163 failed landing-review attempts. It identifies the immediate error for 14 and preserves only a return code for 149.",
+      "grepHint": "Name the terminal cause of each feedback.landing_review.failed row (read-only diagnosis)"
+    },
+    {
       "path": "docs/forensics/launchd.md",
       "title": "launchd.ts forensics",
       "summary": "The measured forensics, incident narratives and design arguments removed from `src/lib/launchd.ts`",
@@ -636,6 +684,12 @@
       "title": "Live worktrees removed by a run's startup prune",
       "summary": "W1-T10299: pruning safeguards differ; the October 20 incident's cause and live-worktree loss frequency remain unmeasured.",
       "grepHint": "Live worktrees removed by a run's startup prune"
+    },
+    {
+      "path": "docs/forensics/managed-worktree-census-precheck-rerun.md",
+      "title": "Measure the managed-worktree census precheck after reader calibration",
+      "summary": "Three managed fixture pushes succeeded; the installed hook ran no census reader and delegated census suites to CI.",
+      "grepHint": "Measure the managed-worktree census precheck after reader calibration"
     },
     {
       "path": "docs/forensics/measurement-cadence.md",
@@ -666,6 +720,12 @@
       "title": "mutation-ratchet.mjs forensics",
       "summary": "The measured forensics, incident narratives and design arguments removed from",
       "grepHint": "mutation-ratchet.mjs forensics"
+    },
+    {
+      "path": "docs/forensics/now-view-failed-episodes.md",
+      "title": "Now-view failures against #20600",
+      "summary": "OBSERVED: The supplied window contains 33,448 `read_model.now_view_failed` rows,",
+      "grepHint": "Now-view failures against #20600"
     },
     {
       "path": "docs/forensics/npm-cpu-attribution.md",
@@ -956,16 +1016,34 @@
       "grepHint": "W1-T11043 record location"
     },
     {
+      "path": "docs/forensics/w1-t15181-core-shed-table.md",
+      "title": "Core memory-shed incident replay, 2026-11-26–27 UTC",
+      "summary": "The retained core ledger extract contains 1,261 loop-lag rows and no shed or shed-held rows in the incident window.",
+      "grepHint": "Core memory-shed incident replay, 2026-11-26–27 UTC"
+    },
+    {
       "path": "docs/forensics/w1-t15495-record-custody.md",
       "title": "W1-T15495 record custody",
       "summary": "W1-T15495 is a task reference in the retained retro evidence; its original record and its alleged worktree-only artifact could not be recovered.",
       "grepHint": "W1-T15495 record custody"
     },
     {
+      "path": "docs/forensics/w1-t16152-authoritative-record.md",
+      "title": "W1-T16152 follow-up: authoritative task record and resolution",
+      "summary": "This checkout holds no plan record for W1-T16152; its authoritative record is held in the configured ops catalog.",
+      "grepHint": "W1-T16152 follow-up: authoritative task record and resolution"
+    },
+    {
       "path": "docs/forensics/w1-t9930-blocked-inflight-attribution.md",
       "title": "W1-T9930: blocked_inflight verdicts versus the lifetime attribution counter",
       "summary": "Evidence: every ledger row with `task_id` W1-T9930, taken from the live `ledger.ndjson` plus all",
       "grepHint": "W1-T9930: blocked_inflight verdicts versus the lifetime attribution counter"
+    },
+    {
+      "path": "docs/forensics/w1-t9939-escalation-check-repair-correlation.md",
+      "title": "W1-T9939 escalation, check and repair correlation",
+      "summary": "The common-cause hypothesis is unproven: the original run's escalation list was not recovered, so no per-PR check or repair attribution is justified.",
+      "grepHint": "W1-T9939 escalation, check and repair correlation"
     },
     {
       "path": "docs/forensics/why-a-review-refuses-head-task-metadata-unavailable.md",
@@ -1158,6 +1236,12 @@
       "title": "Merged projection phase seams",
       "summary": "The merged projection turns plan tasks, ledger rows, and PR evidence into a task-keyed status map used for dispatch eligibility.",
       "grepHint": "Merged projection phase seams"
+    },
+    {
+      "path": "docs/recon/open-prs-rest-saved-producer-delta.md",
+      "title": "Recon the saved open-prs-rest producer and cache delta before any scope amendment is drafted",
+      "summary": "The sweep uses GitHub's changed-file list to decide whether a filing can enter the plan review lane.",
+      "grepHint": "Recon the saved open-prs-rest producer and cache delta before any scope amendment is drafted"
     },
     {
       "path": "docs/recon/openweight-inbox-draft-trial.md",

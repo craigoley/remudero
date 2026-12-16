@@ -2,10 +2,11 @@
 
 Measured forensics, incidents and design arguments removed from `src/lib/daemon.ts` when its comments were compacted to the plain-language standard. The code keeps a short pointer at each site — a `// Why:` line, a task id, or a PR number; the full record is here.
 
-Every block below is reproduced verbatim from the source at the base commit. Only the comment markers (`/**`, ` * `, `//`) were stripped; no wording was changed. Each heading names the symbol the block explained, and the line range is the range at the base commit.
+The archived comment blocks below are reproduced verbatim from the source at the base commit. Only the comment markers (`/**`, ` * `, `//`) were stripped; no wording was changed. Each archived heading names the symbol the block explained, and the line range is the range at the base commit. The host process visibility section is a separate design contract based on the current launch and observation sources.
 
 ## Contents
 
+- [Host process visibility contract](#host-process-visibility-contract)
 - [Module header](#module-header) — base lines 1-32
 - [DaemonStopReason](#daemonstopreason) — base lines 103-136
 - [DEFAULT_POLL_INTERVAL_MS](#defaultpollintervalms) — base lines 139-153
@@ -133,6 +134,117 @@ Every block below is reproduced verbatim from the source at the base commit. Onl
 - [crash recovery](#crash-recovery) — base lines 4502-4523
 - [parseOrphanedBranch](#parseorphanedbranch) — base lines 4545-4552
 - [reconstructOrphan](#reconstructorphan) — base lines 4565-4580
+
+## Host process visibility contract
+
+### host-process-visibility: pid-namespace-boundary
+
+The repository's Linux Docker launch contract gives the daemon a private PID namespace.
+The canonical launcher in [deploy/install-host-units.sh](../../deploy/install-host-units.sh)
+(`render_launcher`, the `docker run` invocation), the replacement launch in
+[deploy/recycle-container.sh](../../deploy/recycle-container.sh) (`DOCKER_RUN_ARGS`), and
+the printed launch in [deploy/host-update.sh](../../deploy/host-update.sh) omit `--pid=host`
+and do not bind the host's procfs. Unmasking system paths with
+`--security-opt systempaths=unconfined` does not join the host PID namespace.
+[Docker's PID namespace documentation](https://docs.docker.com/reference/cli/docker/container/run/#pid)
+defines private PID isolation as the default; the
+[Linux namespace rules](https://man7.org/linux/man-pages/man7/pid_namespaces.7.html)
+allow the host's ancestor namespace to observe descendant processes, not the reverse.
+Thus daemon-local `ps` and `/proc` cannot inventory host sessions or sibling containers.
+A host PID is not a daemon-local PID, even when their numeric values happen to match.
+
+This is evidence about the checked-in launch contract, not a live deployment inspection.
+Before commissioning, inspect the actual container's `HostConfig.PidMode` and mounts on
+the host, and compare `/proc/self/ns/pid` on the host and in the container. An unexpected
+host/shared namespace is launch drift, not a reason to silently change inventory scope.
+The host-update reclaim-only section also records the deliberate absence of a Docker
+binary/socket in the daemon. Keep collection on the host; neither a Docker socket nor
+host PID sharing is required for the recommendation below.
+
+### Host-side material sources
+
+| Value | Host source and interpretation | Evidence and limits |
+| --- | --- | --- |
+| PID, PPID, age, command arguments | Host-local `ps -eo pid=,ppid=,etimes=,args=`; BSD fallback uses `etime=` | [doctor.ts](../../src/lib/doctor.ts), `defaultPs` and `readWorkerProcesses`, already implement both dialects and preserve read failure. `WorkerProcess` has no cwd; `parseWorkerProcesses` filters worker patterns, so it is not a complete host inventory. |
+| Short process name | On Linux read `/proc/<host-pid>/comm`, or host `ps`'s `comm` field | [proc_pid_comm(5)](https://man7.org/linux/man-pages/man5/proc_pid_comm.5.html): mutable command name, limited to 15 bytes plus terminator; it is neither full argv nor authoritative executable identity. |
+| Working directory | On Linux use `readlink /proc/<host-pid>/cwd` from the host | [proc_pid_cwd(5)](https://man7.org/linux/man-pages/man5/proc_pid_cwd.5.html): ptrace permission checks apply; main-thread exit can make cwd unavailable. [recycle-container.sh](../../deploy/recycle-container.sh) already uses `docker exec ... readlink /proc/<pid>/cwd` for container-local workers, illustrating why the namespace of the lookup matters. |
+| PID lifetime | Host boot ID from `/proc/sys/kernel/random/boot_id`, plus `/proc/<pid>/stat` field 22 (start ticks) | [proc_pid_stat(5)](https://man7.org/linux/man-pages/man5/proc_pid_stat.5.html) defines start time. [rmd-host-cleanup.sh](../../deploy/rmd-host-cleanup.sh), `inflight_pid_start_epoch`, already combines start ticks and boot time to detect reused PIDs. |
+
+For non-Linux hosts, `ps` can provide names and age; a host-local `lsof` cwd query is an
+optional adapter, not a guaranteed fallback. `host-update.sh`'s agent-history open-file
+probe explicitly detects missing `lsof`, incompatible user visibility and permission
+failures. Such hosts must report unsupported/unreadable cwd rather than inventing it.
+Linux is the initial recommended producer scope. Procfs restrictions and different UIDs
+can also limit a Linux collector; running on the host does not promise complete access.
+Keep cwd as an observed string with its source namespace. Container paths can differ from
+host bind-source paths; do not infer a worktree association from an unverified prefix.
+Raw argv can contain credentials and is not needed for this name/cwd contract; do not
+publish it to GitHub heartbeat branches or general ledger rows.
+
+### Recommended transport and producer-to-consumer path
+
+Recommend a versioned JSON snapshot over the existing per-instance state directory bind.
+The host collector would write a dedicated inventory snapshot under the host instance's
+`state/`; the daemon would read the corresponding file under its mounted state root.
+Use the state root selected by that instance's launcher, not a globally assumed checkout.
+This follows the existing `scripts/fleet-heartbeat.sh` `RUNTIME_HEALTH_FILE` path: host
+measurement, temporary file in the destination directory, then atomic rename; the
+container-side [fleet-runtime-health.ts](../../src/lib/fleet-runtime-health.ts)
+(`readFleetRuntimeHealth`) demonstrates a read-only, versioned consumer with explicit
+unknown states. Bind the directory, not a single file inode that an atomic rename replaces.
+
+The inventory producer and reader are a recommendation, not implemented by this section.
+Their required runtime chain is: independently scheduled host collector -> kernel/host
+process sources -> bounded snapshot in each selected instance's mounted state directory
+-> daemon reader -> diagnostic inventory. The producer must continue while the daemon
+is paused or busy. A reader without that scheduled producer remains unavailable; tests
+injecting snapshots alone would not establish this chain.
+
+Use a separate host timer at 60-second cadence, with one collection in flight per host.
+Do not couple freshness to the five-minute GitHub heartbeat publication: that script is
+an atomic-file precedent, while `host-resource-gardener.ts`'s remote heartbeat fetch reads
+resource summaries and supplies no process rows. A socket/RPC would add a service lifecycle
+and request dependency; the existing state bind needs neither. Preserve PID isolation and
+the existing mount contract; treat the snapshot as untrusted input because the state bind
+is writable by the container. Inventory is diagnostic evidence, never kill/reclaim authority.
+
+### host-process-visibility: unavailable-data
+
+The following are proposed initial limits, not measured production settings:
+
+- Envelope: schema version, host identity, boot ID, namespace (`host`), collection start
+  and completion times, status (`ok`, `partial`, `unavailable`), reason codes, rows scanned,
+  rows emitted and truncation flag. Each row carries host PID, PPID, start ticks, short name
+  and nullable cwd with a per-field reason. Key identity by host + boot ID + PID + start
+  ticks; never use the PID alone across samples or pass it to container-local `kill`.
+- Freshness: collect every 60 seconds; allow at most 10 seconds per collection, including
+  subprocesses. A consumer accepts a sample only when its collection-start age is at most
+  180 seconds, its duration is within 10 seconds, and neither timestamp is more than
+  5 seconds in the future. Check age on every use, not only when the file changes. Retained
+  last-good rows remain labelled historical with their original times after expiry.
+- Bounds: examine at most 16,384 PID entries, emit at most 4,096 rows, cap a serialized
+  snapshot at 4 MiB and each cwd at 4 KiB of UTF-8. Enumerate deterministically by numeric
+  PID; reaching any limit produces `partial` with a reason, never an unmarked subset.
+  Overlong cwd becomes null with `too-long`, not a truncated path used for attribution.
+  Validate size before parsing and validate schema, identities and field bounds afterward;
+  keep one current snapshot, not an accumulating inventory log. Escape strings with a JSON
+  serializer and publish only to local instance state with deliberate reader permissions.
+- Races: re-read start ticks after gathering a row. An exited or reused PID yields a
+  skipped row and a race count; unreadable name/cwd yields null plus `permission-denied`,
+  `exited`, or `unsupported` as appropriate. Any incomplete field/row scan marks `partial`.
+  A missing cwd does not imply that the process is idle, outside a worktree, or dead.
+- Failure: missing file/producer, permission failure, malformed or oversized JSON, unsupported
+  version, wrong host/namespace, stale data, clock skew and collection timeout each produce
+  `unavailable` with a distinct reason. On collection failure publish an unavailable envelope
+  when possible; if writing fails, the retained snapshot ages out. Never refresh its timestamp
+  without a new collection. Only a successful complete enumeration may report an empty
+  inventory; unavailable and partial observations cannot prove absence or justify cleanup.
+
+Commissioning evidence must include a host process outside the daemon namespace with a
+known cwd, its host identity/start ticks and its appearance through the mounted snapshot;
+the daemon-local table should not see that host process. Also exercise producer loss,
+permission-denied cwd, PID exit/reuse and bounds so diagnostics distinguish partial and
+unavailable from an empty successful read. No live host result is claimed here.
 
 ## Module header
 
