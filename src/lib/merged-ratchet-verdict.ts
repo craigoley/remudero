@@ -15,9 +15,11 @@
  * no worktree, no npm and no CI run. W1-T12717: a gate CI runs as a signal is not counted, and
  * {@link ratchetUpdateWithheld} names a held verdict an update-branch cannot cure.
  */
+import { readFileSync } from "node:fs";
+import { RATCHET_SOURCE_RE, WRITE_ONLY_LEDGER_BASELINE } from "./baseline-self-serve.js";
 import { step, type Steps } from "./git-push.js";
 import { singlePrRestArgs } from "./open-prs-rest.js";
-import type { PlanSafetyGit, PlanSafetyGitResult } from "./plan-pr-merge-safety.js";
+import { onlyWriteOnlyBaselineRefreshes, WRITE_ONLY_LEDGER_GATE_SCRIPT, type PlanSafetyGit, type PlanSafetyGitResult } from "./plan-pr-merge-safety.js";
 // @ts-expect-error a plain .mjs script with no declaration file, as src/lib/plan-index.ts imports its sibling.
 import { MEASURED_ROOTS } from "../../scripts/comment-load-ratchet.mjs";
 // @ts-expect-error a plain .mjs script with no declaration file, as src/lib/plan-index.ts imports its sibling.
@@ -798,4 +800,151 @@ export function* readMergedRatchetInputsSteps(
     // the failure is the reading: the judge rules it unread, and the arm proceeds as before with it named.
     return { error: String((e as Error)?.message ?? e) };
   }
+}
+
+/** W1-T15505 — the write-only ledger step gate's answer for the merge of one exact head with one exact main tip. Only
+ *  `pass` lets a PR go on without a branch update; `cannot-run` names why there is no answer. */
+export interface WriteOnlyBaselineJudgement {
+  verdict: "pass" | "refused" | "cannot-run";
+  mainSha?: string;
+  headSha?: string;
+  /** refused: the gate's own lists that were not empty. */
+  refusedSteps?: Record<string, string[]>;
+  reason?: string;
+  elapsedMs?: number;
+}
+
+/** What the gate reads, as plain data for a worker thread: the merged tree's src/, its baseline and main's. */
+export interface WriteOnlyBaselineInputs {
+  mainSha: string;
+  headSha: string;
+  sources: Array<{ path: string; text: string }>;
+  gateScript: string;
+  mergedBaseline: string;
+  mainBaseline: string;
+}
+
+/** The gate's own functions over the merged tree, with main's baseline as the one the debt list may only shrink from.
+ *  Runs in the ratchet worker; a throw is the caller's `cannot-run`. A merged tree that carries another version of the
+ *  gate than this host runs is not judged by this one. */
+export async function judgeWriteOnlyBaseline(input: WriteOnlyBaselineInputs): Promise<WriteOnlyBaselineJudgement> {
+  const shas = { mainSha: input.mainSha, headSha: input.headSha };
+  if (readFileSync(new URL(`../../${WRITE_ONLY_LEDGER_GATE_SCRIPT}`, import.meta.url), "utf8") !== input.gateScript) {
+    return { verdict: "cannot-run", ...shas, reason: `this host runs another version of ${WRITE_ONLY_LEDGER_GATE_SCRIPT} than the merged tree carries` };
+  }
+  // @ts-expect-error a plain .mjs script with no declaration file; loaded here so only the worker pays for its parser.
+  const { scanLedgerSteps, parseBaseline, baselineOrderViolations, ratchetVerdict } = await import("../../scripts/write-only-ledger-step-ratchet.mjs");
+  const scan = scanLedgerSteps(input.sources) as { emitted: Map<string, string[]>; writeOnly: string[] };
+  if (scan.emitted.size === 0) return { verdict: "cannot-run", ...shas, reason: "the gate found no emitted ledger step in the merged src/" };
+  const baseline = parseBaseline(input.mergedBaseline, WRITE_ONLY_LEDGER_BASELINE);
+  const unsorted = (baselineOrderViolations(baseline) as Array<{ key: string }>).map((v) => v.key);
+  const { unrecorded, stale, grown, emptyReasons, ok } = ratchetVerdict({ writeOnly: scan.writeOnly, baseline,
+    baseBaseline: parseBaseline(input.mainBaseline, `main's ${WRITE_ONLY_LEDGER_BASELINE}`) }) as Record<"unrecorded" | "stale" | "grown" | "emptyReasons", string[]> & { ok: boolean };
+  if (ok && unsorted.length === 0) return { verdict: "pass", ...shas };
+  const refusedSteps = Object.fromEntries(Object.entries({ unrecorded, stale, grown, emptyReasons, unsorted }).filter(([, steps]) => steps.length > 0));
+  return { verdict: "refused", ...shas, refusedSteps };
+}
+
+type OriginTips = { mainSha: string; headSha: string } | { error: string };
+
+/** The base branch's tip and the PR's head as origin holds them now, each read by name: FETCH_HEAD is shared by every
+ *  fetch in the clone. */
+function* originTipsSteps(run: PlanSafetyGit, baseRef: string, prNumber: number): Steps<OriginTips> {
+  const refs = [`refs/heads/${baseRef}`, `refs/pull/${prNumber}/head`] as const;
+  const listed = yield* git(run, ["ls-remote", "origin", ...refs]);
+  if (listed.status !== 0) return { error: failed("git ls-remote", listed) };
+  const shas = new Map(listed.stdout.split("\n").map((line) => line.split("\t")).map(([sha, ref]) => [ref, sha]));
+  const [mainSha, headSha] = refs.map((ref) => shas.get(ref));
+  return mainSha && headSha ? { mainSha, headSha } : { error: `origin names no ${mainSha ? refs[1] : refs[0]}` };
+}
+
+function* readWriteOnlyBaselineInputsSteps(run: PlanSafetyGit, tips: { mainSha: string; headSha: string }, baseRef: string,
+  prNumber: number): Steps<WriteOnlyBaselineInputs | { error: string }> {
+  const { mainSha, headSha } = tips;
+  for (const [sha, ref] of [[mainSha, `refs/heads/${baseRef}`], [headSha, `refs/pull/${prNumber}/head`]] as const) {
+    if ((yield* git(run, ["cat-file", "-e", `${sha}^{commit}`])).status === 0) continue;
+    const fetched = yield* git(run, ["fetch", "--no-tags", "--quiet", "--no-write-fetch-head", "origin", ref]);
+    if (fetched.status !== 0) return { error: failed(`git fetch ${ref}`, fetched) };
+    if ((yield* git(run, ["cat-file", "-e", `${sha}^{commit}`])).status !== 0) return { error: `${sha} is not in the clone after fetching ${ref}` };
+  }
+  const base = yield* git(run, ["merge-base", mainSha, headSha]);
+  if (base.status !== 0) return { error: failed("git merge-base", base) };
+  // The causes again, at the tips judged here: main may have moved since the caller read its lists.
+  const lists: string[][] = [];
+  for (const sha of [headSha, mainSha]) {
+    const diff = yield* git(run, ["diff", "--name-only", "--no-renames", "-z", base.stdout.trim(), sha]);
+    if (diff.status !== 0) return { error: failed("git diff --name-only", diff) };
+    lists.push(diff.stdout.split("\0").filter((p) => p !== ""));
+  }
+  if (!onlyWriteOnlyBaselineRefreshes(lists[0], { files: lists[1]!, truncated: false })) {
+    return { error: `${WRITE_ONLY_LEDGER_BASELINE} is not the only refresh cause at main ${mainSha}` };
+  }
+  const merged = yield* git(run, ["merge-tree", "--write-tree", "--no-messages", mainSha, headSha]);
+  if (merged.status === 1) return { error: "the merge with main conflicts" };
+  const tree = merged.stdout.split("\n")[0]?.trim() ?? "";
+  if (merged.status !== 0 || !/^[0-9a-f]{40,64}$/.test(tree)) return { error: failed("git merge-tree", merged) };
+  const listing = yield* git(run, ["ls-tree", "-r", "-l", "-z", tree, "--", "src"]);
+  const parsed = listing.status === 0 ? parsePopulationListing(listing.stdout, (p) => RATCHET_SOURCE_RE.test(p)) : { error: failed("git ls-tree -l", listing) };
+  if ("error" in parsed) return parsed;
+  const parts = populationParts(parsed.paths, parsed.sizes);
+  if (!Array.isArray(parts)) return { error: parts.oversized };
+  const read = function* (rev: string, paths: readonly string[]): Steps<string[]> {
+    const res = yield* git(run, ["cat-file", "--batch"], paths.map((p) => `${rev}:${p}`).join("\n") + "\n");
+    if (res.status !== 0) throw new Error(failed("git cat-file --batch", res));
+    return [...parseBlobBatchAllowingMissing(res.stdout, paths)].map(([path, text]) => {
+      if (text === null) throw new Error(`${rev} has no ${path}`);
+      return text;
+    });
+  };
+  const sources: WriteOnlyBaselineInputs["sources"] = [];
+  for (const part of parts) for (const [i, text] of (yield* read(tree, part)).entries()) sources.push({ path: part[i]!, text });
+  const [gateScript, mergedBaseline] = yield* read(tree, [WRITE_ONLY_LEDGER_GATE_SCRIPT, WRITE_ONLY_LEDGER_BASELINE]);
+  const [mainBaseline] = yield* read(mainSha, [WRITE_ONLY_LEDGER_BASELINE]);
+  return { mainSha, headSha, sources, gateScript: gateScript!, mergedBaseline: mergedBaseline!, mainBaseline: mainBaseline! };
+}
+
+/**
+ * W1-T15505 — the gate on the merge of `headSha` with main's tip, read and judged by `judge` in the managed clone. The
+ * answer holds for those two commits only: origin is asked for both before the read and again after a pass, and a head or
+ * a main that moved is `cannot-run`. `last`, an earlier answer, is returned when both commits are still the same.
+ */
+export function* writeOnlyBaselineOnMergeSteps(
+  target: { owner: string; repo: string; prNumber: number },
+  headSha: string,
+  rest: (args: string[]) => unknown,
+  run: PlanSafetyGit,
+  judge: (input: WriteOnlyBaselineInputs) => WriteOnlyBaselineJudgement | Promise<WriteOnlyBaselineJudgement>,
+  last?: WriteOnlyBaselineJudgement,
+): Steps<WriteOnlyBaselineJudgement> {
+  let mainSha: string | undefined;
+  const cannotRun = (reason: string): WriteOnlyBaselineJudgement => ({ verdict: "cannot-run", ...(mainSha ? { mainSha } : {}), headSha, reason });
+  try {
+    const pr = (yield* step(() => rest(singlePrRestArgs(target.owner, target.repo, target.prNumber)))) as { base?: { ref?: unknown } } | undefined;
+    const baseRef = pr?.base?.ref;
+    if (typeof baseRef !== "string") return cannotRun("the pull read named no base ref");
+    const tips = yield* originTipsSteps(run, baseRef, target.prNumber);
+    if ("error" in tips) return cannotRun(tips.error);
+    mainSha = tips.mainSha;
+    if (tips.headSha !== headSha) return cannotRun(`the head moved from ${headSha} to ${tips.headSha}`);
+    if (last?.mainSha === mainSha && last.headSha === headSha) return last;
+    const input = yield* readWriteOnlyBaselineInputsSteps(run, tips, baseRef, target.prNumber);
+    if ("error" in input) return cannotRun(input.error);
+    const judged = yield* step(() => judge(input));
+    if (judged.verdict !== "pass") return judged;
+    const after = yield* originTipsSteps(run, baseRef, target.prNumber);
+    if ("error" in after) return cannotRun(after.error);
+    if (after.headSha !== headSha) return cannotRun(`the head moved from ${headSha} to ${after.headSha} during the gate`);
+    if (after.mainSha !== mainSha) return cannotRun(`main moved from ${mainSha} to ${after.mainSha} during the gate`);
+    return judged;
+  } catch (e) {
+    // Reason: a failed read is no answer, and the caller updates the branch on it.
+    return cannotRun(String((e as Error)?.message ?? e));
+  }
+}
+
+/** The evidence one judgement adds to the arm's own ledger row. */
+export function writeOnlyBaselineLedgerFields(j: WriteOnlyBaselineJudgement): Record<string, unknown> {
+  return { verdict: j.verdict, ...(j.mainSha ? { main_sha: j.mainSha } : {}), ...(j.headSha ? { head_sha: j.headSha } : {}),
+    ...(j.refusedSteps ? { refused_steps: j.refusedSteps } : {}), ...(j.reason ? { reason: j.reason } : {}),
+    ...(j.elapsedMs !== undefined ? { elapsed_ms: j.elapsedMs } : {}) };
 }
