@@ -1,11 +1,11 @@
 import { createHash } from "node:crypto";
 import { parse as parseYaml } from "yaml";
-import { findTaskInCatalogs, catalogTaskContract, type TaskLookupOptions } from "../../lib/task-lookup.js";
+import { findTaskInCatalogs, catalogTaskContract, type TaskLookupOptions, type TaskLookupResult } from "../../lib/task-lookup.js";
 import type { WorkerStreamEvent } from "../../lib/worker.js";
 import type { GhApiFetcher } from "../../lib/open-prs-rest.js";
 import { type WorkerStateSensor, type ReviewRunResult, type MaterializationErrorClass, type MaterializationFailure, type CensusChildResult } from "./run-task-verb.js";
-import { buildBaseProofDirAsync, hostWorktreeGitAtTopLevel, type BaseProofDir } from "../../lib/check-proof.js";
-import { execFileSync, spawn } from "node:child_process";
+import { buildBaseProofDirAsync, hostWorktreeGitAtTopLevelAsync, type BaseProofDir } from "../../lib/check-proof.js";
+import { execFile, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { homedir } from "node:os";
 import { checksStateFromRollup, currentReviewSignal, reportReviewPhase, withheldReviewRefusalRow, readHostedFixProofResults, type HostedFixProofReader } from "../../lib/sweep.js";
@@ -25,7 +25,7 @@ import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { isWorkerProviderId, loadConfig, type Config, type WorkerProviderId } from "../../lib/config.js";
 import { ledgerPathFor } from "../../lib/ledger-path.js";
-import { disarmOutcomeWithdrawn, disarmAutoMerge, disarmAutoMergeAsync, realArmDepsAsync, armIfVerdictPermitsAsync, refreshHeadBeforeReview, type ArmOutcome, type DisarmOutcome, type DisarmRenewal } from "../../lib/arm-auto-merge.js";
+import { disarmOutcomeWithdrawn, disarmAutoMerge, disarmAutoMergeAsync, realArmDepsAsync, armIfVerdictPermitsAsync, refreshHeadBeforeReview, type ArmOutcome, type DisarmOutcome, type DisarmRenewal, type RecordCorrection } from "../../lib/arm-auto-merge.js";
 import { reviewOwnRunIds } from "../../lib/branch-update.js";
 import { type ComposedRealGraph, type ReviewWorktreeDeps } from "../../lib/composition-root.js";
 import { writeReviewEvidenceRecord } from "../../lib/review-evidence-record.js";
@@ -53,7 +53,7 @@ import { type AdmissionObserver } from "../../lib/contributor-admission.js";
 import { observeContributorAdmission } from "../../lib/arm-auto-merge.js";
 import { observeAdmissionDisposition } from "../../lib/action-executor.js";
 import { listedLedgerFiles, readLedgerUnionRawLinesAsync, readLedgerUnionRecords } from "../../lib/ledger-union.js";
-import { defaultGitRunnerAsync, visibleCriteria, type AcceptanceCriterion, DEFAULT_RISK, type TaskRisk } from "../../lib/plan.js";
+import { defaultGitRunnerAsync, parseTasksFromYaml, visibleCriteria, type AcceptanceCriterion, DEFAULT_RISK, type TaskRisk } from "../../lib/plan.js";
 import { planDestinationRepository } from "../../lib/plan-destination.js";
 import {
   landReviewFindingsAsync, planDestinationCheckoutPresent, queuedRecordHome, reviewFindingsRelPath, type LandFeedbackResult,
@@ -81,7 +81,7 @@ import { ghJson, renderWorkerSettings, cashDivertSpawnFields, spawnWorker, worke
 import { codexManagedDenyReadPaths, underManagedDenyRead } from "../../lib/codex-prompt-only-cwd.js";
 import { engineModules, listEngines, workerWritableRoots } from "../../lib/engine-tree.js";
 import { hashInstallInputs } from "../../lib/install-hash.js";
-import { hostWorktreeGit, hostWorktreeGitAsync } from "../../lib/worktree-git.js";
+import { hostWorktreeGitAsync } from "../../lib/worktree-git.js";
 // @ts-expect-error a plain .mjs script with no declaration file, as src/lib/merged-ratchet-verdict.ts imports its siblings.
 import { PROOF_DISCRIMINATION_JOB, PROOF_DISCRIMINATION_WORKFLOW, RESULT_FORMAT, RESULT_MARKER, bodyDigest, discriminationProofs, proofDiscriminationDigests } from "../../../scripts/proof-discrimination-gate.mjs";
 import { releaseReviewWorktree } from "../../lib/review-worktree-reclaim.js";
@@ -154,6 +154,8 @@ export function headWriteInFlight(opts: {
 
 /** W1-T17021: the stand-down reason when main had already changed the PR's files, so the branch was refreshed, not reviewed. */
 export const REFRESHED_BEFORE_REVIEW = "refreshed-before-review";
+/** W1-T17037: the stand-down reason when the task's record was corrected after main's tip, so no refresh can bring it yet. */
+export const RECORD_CORRECTION_WAITS_FOR_MAIN = "record-correction-waits-for-main";
 
 /** W1-T17021: why a head due a refresh is reviewed as it stands: a red check means a fix round is about to replace it, and
  *  another reviewer's claim is settled by the claim step. One rollup read, made only for a head already due a refresh. */
@@ -504,12 +506,12 @@ export function reviewerSnapshotErrorRow(e: ReviewerSnapshotError): Record<strin
 }
 
 /** W1-T14938: record the failed git-read phase before runShadowJudge maps the error to shadow_judge.unavailable. */
-export function assertShadowSnapshotIntegrity(
+export async function assertShadowSnapshotIntegrity(
   host: Pick<ReviewCommandHost, "GIT_UNTRACKED_FILES_ALL">, cwd: string, expectedHeadSha: string,
   log: (step: string, fields: Record<string, unknown>) => void,
-): void {
+): Promise<void> {
   try {
-    assertReviewerSnapshotIntegrity(host, cwd, expectedHeadSha);
+    await assertReviewerSnapshotIntegrity(host, cwd, expectedHeadSha);
   } catch (e) {
     // The row is diagnostic: a failed append (a full disk) must never replace the checkout refusal, so the original
     // ReviewerSnapshotError is always the one rethrown.
@@ -569,14 +571,15 @@ export function reviewerDependencyFolder(
 }
 
 /** Clone the exact proof checkout with independent Git metadata and shared immutable objects.
- * The caller's withTempDir owns cleanup on every exit. */
-export function materializeReviewerSnapshot(
+ * The caller's withTempDir owns cleanup on every exit. Every git step is awaited: the daemon runs reviews in-process,
+ * and the synchronous clone, checkout and reads held its loop for each review (about 18 s an hour on 2026-12-15). */
+export async function materializeReviewerSnapshot(
   reviewRoot: string,
   sourceDir: string | undefined,
   expectedHeadSha: string,
   dependencies: { stateDir?: string; denies?: readonly string[]; installRoot?: string } = {},
-): { cwd: string; nodeModules: ReturnType<typeof linkWorktreeNodeModules>; dependencySource: ReviewerDependencySource;
-  dependencyReadRoots: string[]; originMain: string | null } {
+): Promise<{ cwd: string; nodeModules: ReturnType<typeof linkWorktreeNodeModules>; dependencySource: ReviewerDependencySource;
+  dependencyReadRoots: string[]; originMain: string | null }> {
   if (!sourceDir || !existsSync(sourceDir)) {
     throw new ReviewerSnapshotError(
       "materialization",
@@ -591,7 +594,7 @@ export function materializeReviewerSnapshot(
   let sourceHead: string;
   let sourceRepo: string;
   try {
-    [sourceRepo, sourceHead] = hostWorktreeGitAtTopLevel(sourceDir, ["rev-parse", "--show-toplevel", "HEAD"]).trim().split("\n");
+    [sourceRepo, sourceHead] = (await hostWorktreeGitAtTopLevelAsync(sourceDir, ["rev-parse", "--show-toplevel", "HEAD"])).trim().split("\n");
   } catch {
     throw new ReviewerSnapshotError(
       "materialization",
@@ -610,14 +613,15 @@ export function materializeReviewerSnapshot(
   const cwd = join(reviewRoot, "checkout");
   let originMain: string | null;
   try {
-    execFileSync("git", ["clone", "--quiet", "--shared", "--no-checkout", "--", sourceRepo, cwd], {
-      stdio: ["ignore", "pipe", "ignore"],
+    await new Promise<void>((resolveClone, rejectClone) => {
+      execFile("git", ["clone", "--quiet", "--shared", "--no-checkout", "--", sourceRepo, cwd], {},
+        (error) => (error ? rejectClone(error) : resolveClone()));
     });
     // W1-T11343: a clone maps the source's LOCAL main, which the daemon never moves, to origin/main.
     // Pin the source's own origin/main instead; with none keep none, not a stale base posing as main.
-    originMain = hostWorktreeGit(sourceRepo, ["for-each-ref", "--format=%(objectname)", "refs/remotes/origin/main"]).trim() || null;
-    hostWorktreeGit(cwd, originMain ? ["update-ref", "refs/remotes/origin/main", originMain] : ["update-ref", "-d", "refs/remotes/origin/main"]);
-    hostWorktreeGit(cwd, ["checkout", "--quiet", "--detach", "--force", expectedHeadSha]);
+    originMain = (await hostWorktreeGitAsync(sourceRepo, ["for-each-ref", "--format=%(objectname)", "refs/remotes/origin/main"])).trim() || null;
+    await hostWorktreeGitAsync(cwd, originMain ? ["update-ref", "refs/remotes/origin/main", originMain] : ["update-ref", "-d", "refs/remotes/origin/main"]);
+    await hostWorktreeGitAsync(cwd, ["checkout", "--quiet", "--detach", "--force", expectedHeadSha]);
   } catch {
     throw new ReviewerSnapshotError(
       "materialization",
@@ -628,7 +632,7 @@ export function materializeReviewerSnapshot(
 
   let materializedHead: string;
   try {
-    materializedHead = hostWorktreeGit(cwd, ["rev-parse", "HEAD"]).trim();
+    materializedHead = (await hostWorktreeGitAsync(cwd, ["rev-parse", "HEAD"])).trim();
   } catch {
     throw new ReviewerSnapshotError("materialization", "unreadable", "semantic reviewer checkout HEAD is unreadable");
   }
@@ -643,7 +647,11 @@ export function materializeReviewerSnapshot(
   // Only the clone's exclude changes, so a linked dependency tree stays invisible to the post-review
   // cleanliness proof even where .gitignore omits node_modules. Dependency roots outside the
   // checkout reach Codex read-only; the source checkout gets no broader writable sandbox grant.
-  excludeNodeModulesFromGit(cwd);
+  // The common dir is read here, awaited, so the exclude's own default (a synchronous leaf read) never runs on the loop.
+  // A failed read is handed back to the exclude, which reports "failed" exactly as its own read would have.
+  const commonDir = await hostWorktreeGitAsync(cwd, ["rev-parse", "--path-format=absolute", "--git-common-dir"])
+    .then((out) => ({ out: out.trim() }), (error: unknown) => ({ error }));
+  excludeNodeModulesFromGit(cwd, { commonDir: () => { if ("error" in commonDir) throw commonDir.error; return commonDir.out; } });
   const { root: dependencyRoot, source: dependencySource } = reviewerDependencyFolder(sourceDir, dependencies.stateDir,
     dependencies.denies ?? codexManagedDenyReadPaths(), dependencies.installRoot);
   const nodeModules = linkWorktreeNodeModules(sourceDir, cwd, dependencyRoot ? { resolveSource: () => dependencyRoot } : {});
@@ -653,7 +661,7 @@ export function materializeReviewerSnapshot(
 }
 
 /** A semantic result is usable only while the disposable checkout remains exact and clean. */
-export function assertReviewerSnapshotIntegrity(host: Pick<ReviewCommandHost, "GIT_UNTRACKED_FILES_ALL">, cwd: string, expectedHeadSha: string): void {
+export async function assertReviewerSnapshotIntegrity(host: Pick<ReviewCommandHost, "GIT_UNTRACKED_FILES_ALL">, cwd: string, expectedHeadSha: string): Promise<void> {
   const { GIT_UNTRACKED_FILES_ALL } = host;
   // W1-T14938: each read runs alone, so a refusal names the subcommand that failed, its error and whether the path exists.
   const unreadable = (gitCommand: string, e: unknown) => new ReviewerSnapshotError(
@@ -662,14 +670,14 @@ export function assertReviewerSnapshotIntegrity(host: Pick<ReviewCommandHost, "G
   );
   let actualHead: string;
   try {
-    actualHead = hostWorktreeGit(cwd, ["rev-parse", "HEAD"]).trim();
+    actualHead = (await hostWorktreeGitAsync(cwd, ["rev-parse", "HEAD"])).trim();
   } catch (e) {
     throw unreadable("rev-parse", e);
   }
   let status: string;
   try {
     // W1-T14939: no output bound — Node's 1 MiB default turned a large dirty tree into ENOBUFS, read as "unreadable".
-    status = hostWorktreeGit(cwd, ["status", "--porcelain=v1", GIT_UNTRACKED_FILES_ALL], { maxBuffer: Infinity });
+    status = await hostWorktreeGitAsync(cwd, ["status", "--porcelain=v1", GIT_UNTRACKED_FILES_ALL], { maxBuffer: Infinity });
   } catch (e) {
     throw unreadable("status", e);
   }
@@ -1748,6 +1756,68 @@ async function opsScopeAtPrMergeBase(taskId: string, headSha: string, headChecko
     .catch(() => /* git and catalog errors can carry private catalog details; unreadable is named by the caller */ ({ outcome: "unreadable" as const }));
 }
 
+/** W1-T14974: the gate's refusal of an ops task's diff against `scope`. Only a found record that declares files judges it. */
+function opsScopeRefusal(taskId: string, scope: OpsMergeBaseScope | undefined, diffPaths: readonly string[]): { defect: string; message: string } | undefined {
+  return scope?.outcome === "found" && (scope.files?.length ?? 0) > 0 ? gateCanonicalScopeRefusal(taskId, scope, diffPaths, false) : undefined;
+}
+
+/** W1-T17037: whether the merge-base read refuses this diff on paths the task's current record declares, and whether a
+ *  refresh would bring that record. The question is put to the judge's own reader with main's tip as the head, so its
+ *  clock and its boundary decide. Asked cheapest first: a record nobody changed since the merge base costs one read.
+ *  Any failed read is named by `unread` in fixed words (a catalog error can carry private details) and answers undefined. */
+async function readRecordCorrection(args: { record: Extract<TaskLookupResult, { outcome: "found" }>; prUrl: string; headSha: string;
+  repoDir: string; configRoot: string; api?: OpsCatalogApi; unread: (what: string) => void }): Promise<RecordCorrection | undefined> {
+  const { record: { task, lastGood }, prUrl, headSha, repoDir, configRoot, api = defaultOpsCatalogApi() } = args;
+  const git = async (...argv: string[]) => (await hostWorktreeGitAsync(repoDir, argv)).trim();
+  const refusal = (files: readonly string[] | undefined, paths: readonly string[]) => opsScopeRefusal(task.id, { outcome: "found", files }, paths);
+  let reading = "the current record";
+  try {
+    const path = `plan/${task.sourcePath}`;
+    const destination = planDestinationRepository(join(configRoot, "state"));
+    if (lastGood !== undefined || destination.outcome !== "named" || !/^plan\/tasks(?:\.yaml|\.d\/[\w.-]+\.ya?ml)$/.test(path)) throw new Error(reading);
+    const ops = `repos/${destination.owner}/${destination.repo}`;
+    reading = "the merge base";
+    const since = await git("show", "-s", "--format=%cI", await git("merge-base", "origin/main", headSha));
+    reading = "the record's history";
+    const versions = await api(`${ops}/commits?${new URLSearchParams({ path, since, per_page: "100" })}`) as
+      Array<{ sha: string; commit: { committer: { date: string } } }>;
+    if (!Array.isArray(versions)) throw new Error(reading);
+    if (versions.length === 0) return undefined;
+    reading = "the pull request's diff";
+    const diff = await fetchPrDiff(prUrl, headSha, prDiffSourceAsync(repoRoot));
+    if (diff.kind === "refused") throw new Error(reading);
+    const paths = changedFilesInDiff(diff.diff);
+    const declaresAll = (files: readonly string[] | undefined) => (files?.length ?? 0) > 0 && refusal(files, paths) === undefined;
+    if (paths.length === 0 || isPlanOnlyDiff(paths) || !declaresAll(task.files)) return undefined;
+    reading = "main";
+    await git("fetch", "--quiet", "--no-tags", "origin", "main");
+    const mainTip = await git("rev-parse", "origin/main");
+    const scopeAt = async (sha: string): Promise<readonly string[] | undefined> => {
+      const scope = await opsScopeAtPrMergeBase(task.id, sha, repoDir, configRoot, api);
+      if (scope.outcome === "unreadable") throw new Error(reading);
+      return scope.outcome === "found" ? scope.files : undefined;
+    };
+    reading = "the record at the merge base";
+    const declared = await scopeAt(headSha);
+    const files = paths.filter((changed) => refusal(declared, [changed]) !== undefined);
+    if (files.length === 0) return undefined;
+    reading = "the record at main's tip";
+    if (declaresAll(await scopeAt(mainTip))) return { state: "due", files };
+    reading = "the corrected version of the record";
+    for (const version of versions.toReversed()) {
+      const file = await api(`${ops}/contents/${path}?ref=${version.sha}`) as { content: string };
+      const then = parseTasksFromYaml(Buffer.from(file.content, "base64").toString("utf8"), path, undefined, { logLevel: "error" }, "preserve-external");
+      if (declaresAll(then.find((entry) => entry.id === task.id)?.files)) {
+        return { state: "waiting", files, commit: version.sha, committedAt: version.commit.committer.date, mainTip };
+      }
+    }
+    throw new Error(reading);
+  } catch {
+    args.unread(reading); // deliberate: the head is judged without the correction, as it is with none
+    return undefined;
+  }
+}
+
 export async function runReview(host: ReviewCommandHost, args: {
   owner: string;
   repo: string;
@@ -2129,9 +2199,7 @@ export async function runReview(host: ReviewCommandHost, args: {
   const opsScope = task.catalog !== "ops" || diffPaths.length === 0 || isPlanOnlyDiff(diffPaths) ? undefined
     : await decisionStep("ops-scope", () => opsScopeAtPrMergeBase(task.id, headSha, args.headCheckoutDir, args.config?.root, args.opsCatalogApi));
   if (opsScope !== undefined && opsScope.outcome !== "found") say(`rmd review: ${task.id} scope unenforced: ops record ${opsScope.outcome} at the merge base`);
-  const canonicalScopeRefusal: { defect: string; message: string } | undefined =
-    opsScope?.outcome === "found" && (opsScope.files?.length ?? 0) > 0
-      ? gateCanonicalScopeRefusal(task.id, opsScope, diffPaths, false) : undefined;
+  const canonicalScopeRefusal = opsScopeRefusal(task.id, opsScope, diffPaths);
   const criteria = task.acceptance ?? [];
   const taskIdEvidence = await decisionStep("task-id-evidence", () => reviewTaskIdEvidenceAsync(diff, args.headRefName, args.headCheckoutDir,
     args.reservationHomeDir && args.headCheckoutDir ? satelliteReservationRead(args.headCheckoutDir, args.reservationHomeDir) : undefined));
@@ -2417,7 +2485,7 @@ export async function runReview(host: ReviewCommandHost, args: {
       );
       // W1-T115: withTempDir cleans up after throws too. Leaked rmd-review-* dirs drove the ENOSPC incident.
       await withTempDir("review", async (reviewRoot) => {
-        const snapshot = materializeReviewerSnapshot(reviewRoot, args.headCheckoutDir, headSha, { stateDir: dirname(args.ledgerPath) });
+        const snapshot = await materializeReviewerSnapshot(reviewRoot, args.headCheckoutDir, headSha, { stateDir: dirname(args.ledgerPath) });
         log("review.reviewer.materialized", {
           head_sha: headSha,
           node_modules: snapshot.nodeModules,
@@ -2586,7 +2654,7 @@ export async function runReview(host: ReviewCommandHost, args: {
               promptTemplate,
               prompt, // NEVER resumeSessionId, NEVER forkSession — fresh by construction.
             });
-            assertReviewerSnapshotIntegrity(host, snapshot.cwd, headSha);
+            await assertReviewerSnapshotIntegrity(host, snapshot.cwd, headSha);
             if (priorSignal !== undefined && reviewer.exit?.kind === "signal") {
               log("review.reviewer.signal_ended_twice", {
                 first_signal: priorSignal, second_signal: reviewer.exit.signal,
@@ -2675,7 +2743,7 @@ export async function runReview(host: ReviewCommandHost, args: {
               promptTemplate,
               prompt,
             }));
-            assertShadowSnapshotIntegrity(host, snapshot.cwd, headSha, log);
+            await assertShadowSnapshotIntegrity(host, snapshot.cwd, headSha, log);
             return {
               decision: reviewerSemanticVerdicts(shadow, criteria.length),
               servedModel: shadow.servedModel ?? shadow.routedModel ?? null,
@@ -4354,6 +4422,7 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
   let mainPlanDivergence: PlanCriteriaAtHeadDivergence | undefined;
   let ownTaskRecordMissing = false, headTaskResolved = false;
   let publicTaskAbsent = false;
+  let opsRecord: Extract<TaskLookupResult, { outcome: "found" }> | undefined;
   // W1-T2846: a fleet PR can lose its trailer while retaining the task-bearing run branch.
   // Give the existing exact-trailer criteria resolver only the recovered identity it needs;
   // `reportBody` still carries the real PR body unchanged to the fallback and reviewer below.
@@ -4441,6 +4510,7 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
     if (found.outcome === "found") {
       const contract = catalogTaskContract(found);
       taskCatalog = found.catalog;
+      if (found.catalog === "ops") opsRecord = found;
       if (contract.criteria.length === 0) {
         console.error("rmd review: catalog task has no acceptance criteria; no body fallback or review effect");
         exit.as("task-metadata-unavailable");
@@ -4656,12 +4726,27 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
         repoMode: instanceMode(`${owner}/${repo}`, readInstanceRegistryText(repoRoot)),
         ownReviewRunIds: reviewOwnRunIds(runId, reviewAttemptId),
         heldBecause: async () => await refreshHeldAtHead(owner, repo, view.headRefOid, runId, reviewLedger,
-          deps.fetchPendingStatus ?? ((args) => ghJsonAsync(args, undefined, undefined, { fresh: true }))) ?? readHeadWrite() });
+          deps.fetchPendingStatus ?? ((args) => ghJsonAsync(args, undefined, undefined, { fresh: true }))) ?? readHeadWrite(),
+        recordCorrection: async () => opsRecord === undefined ? undefined : await readRecordCorrection({ record: opsRecord, prUrl: view.url,
+          headSha: view.headRefOid, repoDir: subjectRepoDir, configRoot: config.root, api: deps.taskLookup?.api,
+          unread: (what) => console.log(`rmd review: ${taskId} record correction unread (${what}); PR #${view.number} is judged without it`) }) });
       signal?.throwIfAborted();
+      // W1-T17037: the review would fail on paths the current record declares, and a refresh now would read the old record again.
+      if (refresh.outcome === "waits-for-main") {
+        const { commit, committedAt, mainTip, files } = refresh.correction;
+        log("review.stood_down", { pr_url: view.url, head_sha: view.headRefOid, review_input_digest: inputDigest, reason: RECORD_CORRECTION_WAITS_FOR_MAIN,
+          correction_commit: commit, correction_committed_at: committedAt, main_tip_sha: mainTip, corrected_files: files });
+        console.log(`rmd review: PR #${view.number} not reviewed — ${taskId}'s record was corrected at ${committedAt} (ops ${commit.slice(0, 12)}) to declare ` +
+          `${files.join(", ")}, and main's tip ${mainTip.slice(0, 12)} is older; the branch is updated once main moves past it`);
+        exit.as("review-claim-held");
+        return 2;
+      }
       if (refresh.outcome === "refreshed") {
         log("review.stood_down", { pr_url: view.url, head_sha: view.headRefOid, review_input_digest: inputDigest, reason: REFRESHED_BEFORE_REVIEW,
-          cause: refresh.cause, main_changed_files: refresh.files, branch_updated: refresh.updated });
-        console.log(`rmd review: PR #${view.number} not reviewed — main already changed ${refresh.files.join(", ")} (${refresh.cause}); ` +
+          cause: refresh.cause, main_changed_files: refresh.files, branch_updated: refresh.updated,
+          ...(refresh.correctedFiles === undefined ? {} : { corrected_files: refresh.correctedFiles }) });
+        console.log(`rmd review: PR #${view.number} not reviewed — ${refresh.files.length > 0 ? `main already changed ${refresh.files.join(", ")}`
+          : `main now holds ${taskId}'s corrected record for ${refresh.correctedFiles?.join(", ")}`} (${refresh.cause}); ` +
           `${refresh.updated ? "branch updated" : "this head was already refreshed"}, its new head is reviewed instead`);
         exit.as("review-claim-held");
         return 2;

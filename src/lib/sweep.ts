@@ -2737,6 +2737,7 @@ export const SWEEP_EFFECT_SURFACE = [
   "fixRoundHoldsBranch", // W1-T13991
   "conflictGardenRepository",
   "readCoverageLedgerChoice", // W1-T11164
+  "rerunCoverageShardRun", // W1-T17009
 ] as const;
 
 export function productionFixProgressJudge(opts: {
@@ -3171,6 +3172,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
   | "requeueCheck"
   | "rerunFailedChecks"
   | "readCoverageLedgerChoice"
+  | "rerunCoverageShardRun"
   | "readFailedRunBase"
   | "escalateCancelledCheck"
   | "escalateInfrastructureCheck"
@@ -4731,6 +4733,23 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
         { artifacts?: Array<{ name?: unknown; expired?: unknown }> } | undefined;
       if (!body || !Array.isArray(body.artifacts)) return { choice: "unreadable", runId, reason: `run ${runId}'s artifacts could not be read` };
       return { choice: body.artifacts.some(a => a.name === name && a.expired !== true) ? "present" : "absent", runId };
+    },
+    rerunCoverageShardRun: async (pr, ratchet) => {
+      const live = await readJsonImpl(["api", `repos/${owner}/${repo}/pulls/${pr.prNumber}`]) as
+        { state?: string; head?: { sha?: string } } | undefined;
+      if (live?.state !== "open" || live.head?.sha !== pr.headSha) {
+        return { outcome: "head-moved", reason: "the PR is no longer open at the attempted head" };
+      }
+      if (!ratchet.jobId) return { outcome: "unavailable", reason: "the coverage-ratchet failure names no job" };
+      const job = await readJsonImpl(["api", `repos/${owner}/${repo}/actions/jobs/${ratchet.jobId}`]) as { run_id?: unknown } | undefined;
+      const runId = job?.run_id;
+      if (typeof runId !== "number") return { outcome: "unavailable", reason: `job ${ratchet.jobId} names no run` };
+      const run = await readJsonImpl(["api", `repos/${owner}/${repo}/actions/runs/${runId}`]) as
+        { head_sha?: unknown; status?: unknown } | undefined;
+      if (run?.head_sha !== pr.headSha) return { outcome: "head-moved", runId, reason: `run ${runId} did not measure ${pr.headSha}` };
+      if (run.status !== "completed") return { outcome: "unavailable", runId, reason: `run ${runId} is ${String(run.status ?? "unreadable")}, not completed` };
+      ghRunImpl("gh", ["api", "-X", "POST", `repos/${owner}/${repo}/actions/runs/${runId}/rerun-failed-jobs`]);
+      return { outcome: "rerun", runId };
     },
     requeueCheck: (pr, check) => {
       if (!check.jobId) {
@@ -8893,6 +8912,55 @@ export function coverageLedgerCancellationOnly(
   }
   if (cancelledNames.some(n => n !== COVERAGE_LEDGER_CHECK)) return undefined;
   if (redNames.some(n => n !== CI_GATE_CHECK_NAME && !explained.has(n))) return undefined;
+  return ratchet;
+}
+
+/** W1-T17009: what coverage-ratchet-required prints when the shard matrix was cancelled at an unchanged PR head
+ *  (ci.yml, W1-T3345). Matched after the `::error::` prefix, so a log line and an annotation both match. */
+export const COVERAGE_SHARD_CANCELLED_TOKEN = /coverage-ratchet: SHARD HANG\W+the matrix was cancelled/;
+
+/** W1-T17009: the sweep.disposed field that reports a head's one cancelled-coverage-shard rerun. */
+export const SHARD_CANCEL_RERUN_FIELD = "shard_cancel_rerun_attempted";
+/** W1-T17009: the receipt that CLAIMS that rerun, a step of its own so rotation keeps it (DECISION_RELEVANT_LEDGER_STEPS):
+ *  a field on sweep.disposed is dropped once a later marker-free poll of the same head becomes its pr@head row. */
+export const SHARD_CANCEL_RERUN_STEP = "sweep.coverage_shard_rerun.claimed";
+
+/** A log or annotation line naming a test, type or coverage verdict: a real failure, never a cancellation. */
+const NAMED_FAILURE_LINE = /AssertionError|(?:^|\n)\s*not ok\s+\d+|# fail\s+[1-9]|\berror TS\d{4}\b|diff-coverage: FAIL/i;
+
+/** W1-T17009: the failing coverage-ratchet check when cancelled coverage shards are the ONLY red cause at this head.
+ *  coverage-ratchet names the cancelled matrix; every cancellation is a coverage shard; ci-gate (when its tail
+ *  holds a FAILED list) names only coverage-ratchet or a coverage shard; no other required check is red; and
+ *  no failure names a test, type or coverage verdict. ci-gate's ordinary FAILED verdict is accepted here, so
+ *  this shape never needs W1-T5921's wait-timeout marker. A shard that FAILED is never a cancellation. */
+export function coverageShardCancellationOnly(
+  failures: readonly CiFailure[],
+  redNames: readonly string[],
+  cancelledNames: readonly string[],
+): CiFailure | undefined {
+  const shard = CI_MATRIX_AGGREGATORS.find(a => a.aggregator === COVERAGE_RATCHET_CHECK)!.constituent;
+  const named = (f: CiFailure) => COVERAGE_SHARD_CANCELLED_TOKEN.test(f.logTail ?? "") ||
+    (f.annotations ?? []).some(a => COVERAGE_SHARD_CANCELLED_TOKEN.test(a.message));
+  const ratchet = failures.find(f => f.name === COVERAGE_RATCHET_CHECK && named(f));
+  if (!ratchet) return undefined;
+  if (cancelledNames.length === 0 || cancelledNames.some(n => !shard.test(n))) return undefined;
+  const cancelled = new Set(cancelledNames);
+  const explained = (name: string) => name === COVERAGE_RATCHET_CHECK || shard.test(name);
+  for (const f of failures) {
+    if (NAMED_FAILURE_LINE.test(f.logTail ?? "") || (f.annotations ?? []).some(a => NAMED_FAILURE_LINE.test(a.message))) return undefined;
+    if (f === ratchet) continue;
+    if (shard.test(f.name) && f.conclusion?.toUpperCase() === "CANCELLED" && cancelled.has(f.name)) continue;
+    if (f.name !== CI_GATE_CHECK_NAME) return undefined;
+    const lines = (f.logTail ?? "").split("\n").map(l => l.replace(/^\d{4}-\d\d-\d\dT\S+ ?/, ""));
+    const start = lines.findIndex(l => /required check\(s\) FAILED/.test(l));
+    if (start < 0) continue;
+    for (const line of lines.slice(start + 1)) {
+      const item = /^\s*- (\S.*?)\s*$/.exec(line);
+      if (!item) break;
+      if (!explained(item[1])) return undefined;
+    }
+  }
+  if (redNames.some(n => n !== CI_GATE_CHECK_NAME && !explained(n))) return undefined;
   return ratchet;
 }
 
@@ -20151,6 +20219,11 @@ export interface SweepDeps {
   /** W1-T11164: whether the workflow run holding `ratchet` (the failing coverage-ratchet job) published
    *  its unexpired coverage-ledger-choice-<run id> artifact, the one thing a rerun of that run can resolve. */
   readCoverageLedgerChoice?: (pr: OpenPrView, ratchet: CiFailure) => Promise<CoverageLedgerChoice>;
+  /** W1-T17009: re-runs the failed and cancelled jobs of the ONE workflow run holding `ratchet`, after re-reading that the PR is
+   *  open at `pr.headSha` and the run is completed at that head. A moved head or unreadable run is named, never re-run. */
+  rerunCoverageShardRun?: (pr: OpenPrView, ratchet: CiFailure) => Promise<{
+    outcome: "rerun" | "head-moved" | "unavailable"; runId?: number; reason?: string;
+  }>;
   /** W1-T5939 — githubstatus.com's summary JSON, cached; the sweep classifies it with `classifyActionsIncident`. */
   readActionsStatusSummary?: () => Promise<unknown>;
   /** W1-T1223 — a SECOND cancellation of the SAME check on the SAME head, after this lane already
@@ -33151,6 +33224,36 @@ async function runSweepPinned(
                   ` (${outcome}${reason ? `: ${reason}` : ""}) — no fix dispatched`;
                 break;
               }
+              // W1-T17009 — COVERAGE SHARDS CANCELLED AT AN UNCHANGED HEAD carry no defect in the diff: coverage-ratchet names
+              // the cancelled matrix and ci-gate names only coverage-ratchet, so neither W1-T5921 (which needs the gate's
+              // wait-timeout marker) nor W1-T1223 (whose per-job requeue cannot refill a cancelled matrix, and which leaves
+              // the two aggregate FAILUREs as genuine) may hand it to a fix worker. Once per head, before any fix worker,
+              // the run's failed and cancelled jobs are re-run together; coverage stays red until the shards pass. With
+              // this head's receipt present the rung changes nothing, and the ordinary path below decides.
+              const shardCancel = ledgerCancel === undefined ? coverageShardCancellationOnly(ciFailuresForFix,
+                stillRedRequiredNames(pr.redRequiredChecks ?? [], ciGateRollup), cancelledChecks.map((c) => c.name)) : undefined;
+              const shardCancelClaimed = (rows: ReadonlyArray<Record<string, unknown>>) => rows.some(row =>
+                row.step === SHARD_CANCEL_RERUN_STEP && row.pr_number === pr.prNumber && row.head_sha === pr.headSha);
+              if (shardCancel !== undefined && !shardCancelClaimed(ledgerLines) && deps.rerunCoverageShardRun && !deps.dryRun) {
+                const named = `${cancelledChecks.length} coverage shard(s) were cancelled at an unchanged head ${pr.headSha} and no test failed`;
+                acted = false;
+                if (shardCancelClaimed(readLedger(deps.ledgerPath))) {
+                  standDownReason = `${named}; its one rerun was already claimed by another pass — no fix dispatched`;
+                  break;
+                }
+                // Claimed before the write: a crash or a partial remedy never repeats this head.
+                appendLine(deps.ledgerPath, { run_id: deps.runId, task_id: pr.taskId ?? "SWEEP", step: SHARD_CANCEL_RERUN_STEP,
+                  pr_number: pr.prNumber, pr_url: pr.prUrl, head_sha: pr.headSha, ratchet_job_id: shardCancel.jobId ?? null });
+                spent = false;
+                const result = await deps.rerunCoverageShardRun(pr, shardCancel).catch((error: unknown) =>
+                  ({ outcome: "unavailable" as const, runId: undefined, reason: String((error as Error)?.message ?? error) }));
+                extraDisposedFields = { ...extraDisposedFields, [SHARD_CANCEL_RERUN_FIELD]: true, shard_cancel_outcome: result.outcome,
+                  ...(result.runId !== undefined ? { shard_cancel_run_id: result.runId } : {}),
+                  ...(result.reason !== undefined ? { shard_cancel_reason: result.reason } : {}) };
+                standDownReason = `${named}; the run's failed and cancelled jobs were re-run once (${result.outcome}` +
+                  `${result.reason ? `: ${result.reason}` : ""}) — coverage stays red until they pass; no fix dispatched`;
+                break;
+              }
               // W1-T3194 — A POSITIVELY IDENTIFIED CI-INFRASTRUCTURE FAILURE HAS NO DEFECT IN THE
               // DIFF. Use the SAME job-only effect and durable head/check bound as cancellations,
               // before any fix claim or worker strike. A generic 403 never reaches this branch.
@@ -33168,6 +33271,27 @@ async function runSweepPinned(
                   acted = false;
                   const reason = `failed CI infrastructure check(s): ${outcomes.join("; ")}`;
                   if (!standDownForPriorRound(roundHold, reason)) standDownReason = reason;
+                  break;
+                }
+              }
+              // W1-T16499 — flake-screen is the owner of its own red: when it is the sole failed
+              // required check, give its exact Actions job one bounded rerun before spending a
+              // fix-round strike. The ordinary check-requeue ledger/key is shared with the other
+              // owner-driven reruns, so a persistent failure falls through to the existing fix
+              // path on the next pass. Any additional red check keeps the ordinary handling.
+              const flakeScreenFailure = ciFailuresForFix.length === 1 && ciFailuresForFix[0]?.name === "flake-screen"
+                ? ciFailuresForFix[0] : undefined;
+              const soleFlakeScreenRed = flakeScreenFailure !== undefined &&
+                (pr.redRequiredChecks ?? []).length === 1 && pr.redRequiredChecks?.[0] === "flake-screen";
+              if (soleFlakeScreenRed) {
+                const key = `${pr.headSha}@flake-screen`;
+                if (!requeuedCheckKeys.has(key) && flakeScreenFailure.jobId) {
+                  const result = await requeueCheckJob(deps, pr, flakeScreenFailure, checkDeferrals.get(key), ciGateRollup,
+                    { surface: "pr", owner: "flake-screen", outcome: "attempting", worker_strike_avoided: true });
+                  if (result.kind === "dispatched" || result.kind === "failed") requeuedCheckKeys.add(key);
+                  acted = false;
+                  standDownReason = `flake-screen failed on ${pr.headSha}; its owner re-ran the failed job` +
+                    (result.note ? ` (${result.note})` : "") + " — no fix strike";
                   break;
                 }
               }

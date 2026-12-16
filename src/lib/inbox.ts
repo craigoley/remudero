@@ -2202,10 +2202,10 @@ export function describeDraftParseFailure(text: string): DraftParseFailure {
   return { fragments, stamps, outputChars, ...(reason === undefined ? {} : { reason }) };
 }
 
-export function draftContractMissShape(text: string, worker?: Pick<WorkerResult, "isError" | "subtype">): string {
+export function draftContractMissShape(text: string, worker?: Pick<WorkerResult, "isError" | "subtype" | "openWeightEmptyReply">): string {
   if (/^RELEASE:/m.test(text)) return "release";
   if (text.trim() === "") {
-    if (worker?.isError !== true) return "empty";
+    if (worker?.isError !== true) return worker?.openWeightEmptyReply ? `empty-${worker.openWeightEmptyReply.cause}` : "empty";
     const subtype = String(worker.subtype ?? "unknown").toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^error-?/, "").slice(0, 40);
     return `error-${subtype || "unknown"}`;
   }

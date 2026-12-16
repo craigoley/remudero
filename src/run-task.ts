@@ -7290,11 +7290,11 @@ async function waitForCiGreen(
 
 
 
-export function materializeReviewerSnapshot(
+export async function materializeReviewerSnapshot(
   reviewRoot: string,
   sourceDir: string | undefined,
   expectedHeadSha: string,
-): { cwd: string; nodeModules: ReturnType<typeof linkWorktreeNodeModules>; dependencyReadRoots: string[] } {
+): Promise<{ cwd: string; nodeModules: ReturnType<typeof linkWorktreeNodeModules>; dependencyReadRoots: string[] }> {
   return materializeReviewerSnapshotFromModule(reviewRoot, sourceDir, expectedHeadSha);
 }
 

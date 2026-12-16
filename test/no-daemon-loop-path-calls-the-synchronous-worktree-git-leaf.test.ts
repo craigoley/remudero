@@ -22,7 +22,6 @@ import { loopCensusFunctions, loopReachable, type Fn } from "#test/helpers/daemo
 /** Loop-reachable callers of the synchronous worktree git leaf, recorded at build time (2026-11-15). */
 const SYNC_GIT_LEAF_LOOP_BASELINE: Readonly<Record<string, number>> = {
   appendTaskTrailerToCommit: 4,
-  assertReviewerSnapshotIntegrity: 2,
   branchDeclaredTaskIds: 1,
   branchPrTitle: 1,
   buildBaseProofDir: 4,
@@ -72,7 +71,6 @@ const SYNC_GIT_LEAF_LOOP_BASELINE: Readonly<Record<string, number>> = {
   listBaseTests: 1,
   main: 1,
   mainOwnedPaths: 2,
-  materializeReviewerSnapshot: 4,
   missingCommitLinePrompt: 2,
   newMonolithIdsAgainstBase: 2,
   observeComputedPlacement: 1,

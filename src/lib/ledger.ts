@@ -880,6 +880,7 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   "sweep.disposed",
   "sweep.merge_probe", // W1-T9578: exact head/main conflict evidence selects the regeneration route.
   "sweep.conflict_regenerated", // W1-T9578: retain the once-per-(head, main) attempt receipt.
+  "sweep.coverage_shard_rerun.claimed", // W1-T17009: the sweep's once-per-head cancelled-coverage-shard rerun claim.
   // W1-T4351: sweep.ts's `decideBaseRed` reads main's latest run and each head's base-red record;
   // rotated away, a red main carries reads as the PR's own and a fix worker is spent on it again.
   "main.health.observed",

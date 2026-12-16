@@ -1305,7 +1305,7 @@ export interface DirectMergePreflightEvidence extends RatchetUpdateWithheldEvide
    *  the refresh bound. */
   reason?: "plan_pr_behind" | "plan_pr_refresh_bound" | "plan_pr_mergeability_unknown_bound" |
     "plan_pr_mergeability_unknown_already_escalated" | "main_changed_own_files" | "plan_merge_unread" |
-    "ratchet_collision" | "freshness_latch" | "direct_merge_in_flight" | "own_files_held";
+    "ratchet_collision" | "freshness_latch" | "direct_merge_in_flight" | "own_files_held" | "task_record_corrected";
   /** W1-T9962 — the merged-tree ratchet verdict this decision consulted. */
   ratchetJudge?: MergedRatchetJudgement;
   /** W1-T9536 — why main's changes since the merge base refreshed a behind PR, and the files. */
@@ -3209,28 +3209,47 @@ export function verdictArmDeps(ctx: Pick<VerdictArmCtx, "readChecksGreenReviewed
   } };
 }
 
+/** W1-T17037 — the task's record was corrected after the PR's merge base and now declares every path (`files`) the
+ *  merge-base version refuses. `due`: a merge base at main's tip reads the corrected record, so a refresh brings it.
+ *  `waiting`: main's tip is still older than the correction, so a refresh would read the old record again. */
+export type RecordCorrection =
+  | { state: "due"; files: string[] }
+  | { state: "waiting"; files: string[]; commit: string; committedAt: string; mainTip: string };
+
 /** W1-T17021 — what the arm step's own-files rule says of a head no reviewer has judged yet. `refreshed`: main changed
- *  the named files, and this call updated the branch (`updated`) or an earlier one already did. Any other answer is
- *  reviewed as it stands. */
+ *  the named files, and this call updated the branch (`updated`) or an earlier one already did; W1-T17037: or main holds
+ *  a correction of the task's record, which `correctedFiles` names. `waits-for-main`: main does not hold it yet. Any
+ *  other answer is reviewed as it stands. */
 export type BeforeReviewRefresh =
-  | { outcome: "refreshed"; updated: boolean; cause?: string; files: string[] }
+  | { outcome: "refreshed"; updated: boolean; cause?: string; files: string[]; correctedFiles?: string[] }
+  | { outcome: "waits-for-main"; correction: Extract<RecordCorrection, { state: "waiting" }> }
   | { outcome: "not-due" | "unread"; why: string };
 
 /** W1-T17021 — the arm context of a review that has not started, plus the caller's last word before the update: why this
- *  head must not be replaced now (a red check, another writer, another reviewer), or undefined. */
-type BeforeReviewCtx = Omit<VerdictArmCtx, "readChecksGreenReviewed"> & { heldBecause: () => Promise<string | undefined> };
+ *  head must not be replaced now (a red check, another writer, another reviewer), or undefined. `recordCorrection`
+ *  (W1-T17037) answers undefined when there is no correction to bring, or when it could not be read. */
+type BeforeReviewCtx = Omit<VerdictArmCtx, "readChecksGreenReviewed"> & { heldBecause: () => Promise<string | undefined>;
+  recordCorrection?: () => Promise<RecordCorrection | undefined> };
 
 function* refreshBeforeReviewSteps(ctx: BeforeReviewCtx, deps: ArmDeps<true>): Steps<{ ruling: BeforeReviewRefresh; result?: ArmAttemptResult }> {
   const { prUrl, headSha } = ctx;
   const reviewed = (outcome: "not-due" | "unread", why: string) => ({ ruling: { outcome, why } });
   const facts = (yield* step(() => deps.readMergeFacts?.(prUrl))) ?? {};
   if (!Number.isInteger(facts.behindBy) || Number(facts.behindBy) < 0) return reviewed("unread", `behind_by=${String(facts.behindBy)}`);
-  if (facts.behindBy === 0) return reviewed("not-due", "the head is not behind its base");
-  const readings = yield* readOwnFilesOrError(prUrl, deps);
-  const changed = mainChangedOwnFiles(readings);
-  if (changed === undefined) return reviewed("not-due", "main changed none of its own files and no refresh-relevant path");
-  // The arm refreshes on an unread list, because a PASS is at stake there; here the review simply runs.
-  if (changed.cause === "unread") return reviewed("unread", readings.error ?? "a file list was unread or cut short");
+  let correction = yield* step(() => ctx.recordCorrection?.());
+  // W1-T17037: a head already updated once, for whatever cause, is neither updated again nor held for its record.
+  if (correction !== undefined && (deps.ledgerLines?.() ?? []).some((l) => l.step === "automerge.direct_merge_updated" &&
+      l.pr_url === prUrl && l.prior_head_sha === headSha)) correction = undefined;
+  const waits = correction?.state === "waiting" ? correction : undefined;
+  if (facts.behindBy === 0 && !waits) return reviewed("not-due", "the head is not behind its base");
+  // A refresh while the correction waits for main would need a second one to bring it, so a wait reads no file list.
+  const readings = waits ? {} : yield* readOwnFilesOrError(prUrl, deps);
+  const changed = waits ? undefined : mainChangedOwnFiles(readings);
+  if (correction === undefined) {
+    if (changed === undefined) return reviewed("not-due", "main changed none of its own files and no refresh-relevant path");
+    // The arm refreshes on an unread list, because a PASS is at stake there; here the review simply runs.
+    if (changed.cause === "unread") return reviewed("unread", readings.error ?? "a file list was unread or cut short");
+  }
   // Only where the arm step reaches its own-files rule: each refusal below stops an arm before it.
   const refusal = (yield* shadowInstanceRefusalSteps(prUrl, deps)) ?? (yield* taskHoldRefusalSteps(prUrl, deps)) ??
     operatorHoldRefusal(prUrl, deps) ?? (yield* sharedCommitsRefusalSteps(prUrl, deps));
@@ -3242,15 +3261,22 @@ function* refreshBeforeReviewSteps(ctx: BeforeReviewCtx, deps: ArmDeps<true>): S
   if (planTouch !== "untouched") return reviewed("not-due", `plan files ${String(planTouch)}`);
   const held = yield* step(() => ctx.heldBecause());
   if (held !== undefined) return reviewed("not-due", held);
-  const ruled = yield* ownFilesRefreshSteps(prUrl, deps, { priorHeadSha: headSha, behindBy: facts.behindBy,
-    ...(facts.mergeable !== undefined ? { mergeable: facts.mergeable } : {}) }, {}, {}, readings);
+  if (waits) return { ruling: { outcome: "waits-for-main" as const, correction: waits } };
+  const baseEvidence = { priorHeadSha: headSha, behindBy: facts.behindBy, ...(facts.mergeable !== undefined ? { mergeable: facts.mergeable } : {}) };
+  // With both causes due, the own-files rule makes the one update and it counts toward that rule's bound.
+  let ruled: OwnFilesDecision = { proceed: true };
+  if (changed !== undefined && changed.cause !== "unread") ruled = yield* ownFilesRefreshSteps(prUrl, deps, baseEvidence, {}, {}, readings);
+  if (ruled.proceed && correction !== undefined) {
+    ruled = yield* updateBehindBranchSteps(prUrl, deps, baseEvidence, { reason: "task_record_corrected" }, {});
+  }
   if (ruled.proceed) return reviewed("not-due", ruled.writeOnlyBaseline ? `main changed only ${WRITE_ONLY_LEDGER_BASELINE}, and this head passes ` +
     `its gate merged with main ${ruled.writeOnlyBaseline.mainSha}` : "past the own-files refresh bound");
   const { outcome, directMergePreflight: evidence } = ruled.result;
   const updated = outcome === "direct-merge-updated";
   // The only other wait this rule answers: the same head was refreshed before and its new head is on the way.
   if (!updated && outcome !== "direct-merge-preflight-refused") return reviewed("unread", evidence?.error ?? outcome);
-  return { ruling: { outcome: "refreshed", updated, cause: evidence?.ownFilesCause, files: evidence?.mainChangedOwnFiles ?? [] }, result: ruled.result };
+  return { ruling: { outcome: "refreshed", updated, cause: evidence?.ownFilesCause ?? evidence?.reason, files: evidence?.mainChangedOwnFiles ?? [],
+    ...(correction === undefined ? {} : { correctedFiles: correction.files }) }, result: ruled.result };
 }
 
 /** W1-T17021 — the arm step's own-files refresh, asked BEFORE a reviewer is spent on a head whose PASS could only lead
@@ -3263,7 +3289,8 @@ export async function refreshHeadBeforeReview(ctx: BeforeReviewCtx, base: () => 
   }
   try {
     const { ruling, result } = await runStepsAsync(refreshBeforeReviewSteps(ctx, verdictArmDeps(ctx, base, exec, ctx.headSha)));
-    if (ruling.outcome === "refreshed" && ruling.updated && result) logVerdictArmResult(ctx, "no review ran: main changed this head's files first", result);
+    if (ruling.outcome === "refreshed" && ruling.updated && result) logVerdictArmResult(ctx, ruling.files.length > 0
+      ? "no review ran: main changed this head's files first" : "no review ran: main holds a correction of this task's record first", result);
     return ruling;
   } catch (e) {
     // Any failed read is its own answer, with its cause: never "refreshed", and the caller prints it and reviews the head.
