@@ -1256,6 +1256,12 @@
       "grepHint": "Retained automation inspirations: current overlap and dispositions"
     },
     {
+      "path": "docs/research/census-membership-calibration.md",
+      "title": "Census membership runner calibration",
+      "summary": "The worker reproduces tsx's IPC bind failure; outside-sandbox calibration remains blocked by runner approval.",
+      "grepHint": "Census membership runner calibration"
+    },
+    {
       "path": "docs/research/claude-md-headlines-by-stage.md",
       "title": "CLAUDE.md headlines sorted by the stage that needs them",
       "summary": "Task: W1-T13725 (recon). Read at `eb79fd765d0ad4505aa2ebf6a29c3b1c1afed49f` (origin/main). Nothing was changed, filed or pushed.",
