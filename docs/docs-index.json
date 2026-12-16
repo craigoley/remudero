@@ -1514,6 +1514,12 @@
       "grepHint": "Run-child scope grounding for W1-T15005"
     },
     {
+      "path": "docs/research/sd-pam-census-undecidable.md",
+      "title": "Does systemd’s (sd-pam) member block the orphan-session census?",
+      "summary": "The availability check ran on 2026-12-16 from 16:07:36 to 16:08:16 UTC.",
+      "grepHint": "Does systemd’s (sd-pam) member block the orphan-session census?"
+    },
+    {
       "path": "docs/research/triage-relint-unavailable-census.md",
       "title": "Triage relint-unavailable census",
       "summary": "The seven-day replay contains 16 triage rows and one plan row, all caused by deterministic plan validation errors. Moving the seven-day window from the scout r…",
