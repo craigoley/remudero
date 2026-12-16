@@ -194,6 +194,12 @@
       "grepHint": "W1-T14642 ops-catalog verdict"
     },
     {
+      "path": "docs/audits/w1-t16099-record-lookup.md",
+      "title": "W1-T16099 task record lookup",
+      "summary": "verdict: FOUND",
+      "grepHint": "W1-T16099 task record lookup"
+    },
+    {
       "path": "docs/audits/worktree-base-provisioning-2026-09.md",
       "title": "Worktree base provisioning — a read-only forensic pass (2026-09-02)",
       "summary": "Scope: W1-T2625. Read-only. No source changed. The trigger is the follow-up harvest from run",
