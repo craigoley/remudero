@@ -208,8 +208,11 @@ export type DependabotTitleFit =
   | { kind: "fitted"; title: string }
   | { kind: "unfittable"; reason: string };
 
-const VERSION_TEXT = String.raw`v?\d+(?:\.\d+){1,3}(?:[-+][\w.]*)?`;
+// W1-T17104: a Docker tag's suffix has several segments (`24.24.0-bookworm-slim`); the first branch is WHOLE_VERSION_TOKEN's.
+const VERSION_TEXT = String.raw`v?\d+(?:\.\d+){1,3}(?:[-+](?:[0-9A-Za-z][0-9A-Za-z._+-]*|[\w.]*))?`;
 export const SINGLE_BUMP_RE = new RegExp(String.raw`^(bump)\s+([^\s,]+)\s+from\s+(${VERSION_TEXT})\s+to\s+(${VERSION_TEXT})`, "i");
+/** W1-T17104: the docker lane's digest-only refresh, "Bump node from `dc26ae9` to `873f586`", with SINGLE_BUMP_RE's groups. */
+export const DIGEST_BUMP_RE = /^(bump)\s+([^\s,]+)\s+from\s+(`[0-9a-f]{7,64}`)\s+to\s+(`[0-9a-f]{7,64}`)/i;
 export const GROUP_BUMP_RE = /^(bump)\s+the\s+([\w./-]+)\s+group/i;
 export const TITLE_CLAUSE_RE = /\s+(in the [\w./-]+ group|across \d+ director(?:y|ies)|in \/\S*|with \d+ updates?)/y;
 
@@ -245,10 +248,10 @@ export function fitDependabotTitle(title: string, body: string): DependabotTitle
   };
   let normalizedTitle = title;
   if (needsLowerCase) {
-    // Every bump grammar this fitter accepts below — a single bump, a group bump, or an action
-    // SHA-pin bump — is lower-case-fittable; anything else keeps its own unfittable reason.
+    // Every bump grammar this fitter accepts below — a single bump, a digest bump, a group bump, or an
+    // action SHA-pin bump — is lower-case-fittable; anything else keeps its own unfittable reason.
     const subject = title.slice(prefix.length).trimStart();
-    if (!SINGLE_BUMP_RE.test(subject) && !GROUP_BUMP_RE.test(subject) && !actionShaPinSummary(subject)) {
+    if (!SINGLE_BUMP_RE.test(subject) && !DIGEST_BUMP_RE.test(subject) && !GROUP_BUMP_RE.test(subject) && !actionShaPinSummary(subject)) {
       return { kind: "unfittable", reason: "the sentence-case subject is not Dependabot's bump grammar" };
     }
     const verbAt = title.length - subject.length;
@@ -276,7 +279,7 @@ export function fitDependabotTitle(title: string, body: string): DependabotTitle
     return acceptFittedTitle(fitted);
   }
   const rest = normalizedTitle.slice(prefix.length).replace(/\s+/g, " ").trim();
-  const single = SINGLE_BUMP_RE.exec(rest), group = single ? null : GROUP_BUMP_RE.exec(rest);
+  const single = SINGLE_BUMP_RE.exec(rest) ?? DIGEST_BUMP_RE.exec(rest), group = single ? null : GROUP_BUMP_RE.exec(rest);
   const clauses = single ?? group ? titleClauses(rest.slice((single ?? group)![0].length)) : undefined;
   if (clauses === undefined) return { kind: "unfittable", reason: "the title is not Dependabot's bump grammar" };
   let dependency = single?.[2] ?? "";

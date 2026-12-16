@@ -139,6 +139,33 @@ test("a hold ends when the holder merges, is armed, is refreshed again or its re
   }
 });
 
+test("a merge ledgered only as verdict.merged settles the lap, and rotation keeps it", () => {
+  const started = NOW - 30 * MIN;
+  const base = [...laps(OWN_FILES_HOLD_MIN_LAPS), hold(HOLDER, started, HOLDER_FILES)];
+  assert.ok(ownFilesHoldFor(base, OTHER, OTHER_FILES, NOW).heldBy !== undefined, "setup: the hold is live");
+  for (const merged of [
+    { ts: iso(started + 20 * MIN), step: "verdict.merged", verdict: "merged", pr_url: HOLDER, pr_number: 22352 },
+    { ts: iso(started + 20 * MIN), step: "verdict", verdict: "merged", pr_url: HOLDER, pr_number: 22352 },
+  ]) {
+    const rows = [...base, merged];
+    assert.equal(ownFilesHoldFor(rows, OTHER, OTHER_FILES, NOW).heldBy, undefined, `${merged.step} ends the hold`);
+    assert.ok(measuredRefreshLapsMs(rows).includes(20 * MIN), `${merged.step} settles the lap`);
+    const dir = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}verdict-merged-lap-`));
+    try {
+      const path = join(dir, "ledger.ndjson");
+      const noise = Array.from({ length: 400 }, (_, n) => ({ step: "ci.polling", run_id: `noise-${n}`, detail: "x".repeat(120) }));
+      writeFileSync(path, [...rows, ...noise].map((r) => JSON.stringify(r)).join("\n") + "\n");
+      assert.equal(rotateLedger(path, { ceilingBytes: 40_000, now: () => new Date(NOW) }).rotated, true, "setup: the file rotated");
+      const kept = readLedgerLines(path) as Array<Record<string, unknown>>;
+      assert.equal(kept.some((r) => r.step === "automerge.direct_merge_updated" && r.pr_url === HOLDER), false,
+        "setup: rotation pruned the merged PR's refresh");
+      assert.ok(measuredRefreshLapsMs(kept).includes(20 * MIN), `${merged.step}: rotation carries the lap`);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
 test("a ledger row without a PR URL settles a lap by PR number", () => {
   const started = NOW - 2 * MIN;
   const matching = [

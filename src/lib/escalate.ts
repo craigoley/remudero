@@ -1520,12 +1520,15 @@ export function taskContractRevision(task: {
   return createHash("sha256").update(JSON.stringify({ id: task.id, files, acceptance })).digest("hex");
 }
 
+/** Revision of what a worker is told beyond the contract above. W1-T17081: the rows `ledger_evidence` names are part of
+ *  that, so adding or changing them is an amendment; a record without the field keeps the digest it always had. */
 export function taskSemanticRevision(task: {
-  design?: unknown; amendment?: unknown; narrativeUnavailable?: true;
+  design?: unknown; amendment?: unknown; narrativeUnavailable?: true; ledger_evidence?: unknown;
 }): string | undefined {
   if (task.narrativeUnavailable || [task.design, task.amendment].some(value => value !== undefined && typeof value !== "string")) return undefined;
   return `narrative-v1:${createHash("sha256").update(JSON.stringify({
     design: task.design ?? "", amendment: task.amendment ?? "",
+    ...(task.ledger_evidence === undefined ? {} : { ledger_evidence: task.ledger_evidence }),
   })).digest("hex")}`;
 }
 
