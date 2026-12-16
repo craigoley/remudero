@@ -477,6 +477,28 @@ test("W1-T14974 criterion 1: a retry after the merge-base ops record becomes rea
     JSON.stringify(judged.criteria));
 });
 
+test("W1-T17029 criterion 1: an ops record filed after the merge base bounds the diff by the record the review judges", async t => {
+  // Ops main at the merge base has no record for the task (a hand-built branch cut before its filing merged); ops main now does.
+  const run = await reviewOpsHead(t, ["src/a.ts", "src/b.ts"], reviewedRecord, "[]\n");
+  assert.equal(run.code, 1, run.lines.join("\n"));
+  assert.equal(run.record?.state, "failure", run.lines.join("\n"));
+  const scope = run.record!.criteria.filter(criterion => !criterion.met);
+  assert.equal(scope.length, 1, JSON.stringify(run.record!.criteria));
+  assert.match(scope[0]!.reason, new RegExp(`canonical-task-scope-exceeded.*${taskId} changes paths outside .*"src/b\\.ts"`));
+  assert.ok(run.lines.includes(`rmd review: ${taskId} ops record absent at the merge base: its diff is bounded by the record this review judges`),
+    run.lines.join("\n"));
+  assert.doesNotMatch(run.lines.join("\n"), /scope unenforced/);
+});
+
+test("W1-T17029 criterion 2: a later-filed record's diff inside its files passes; an unreadable merge-base read stays unenforced", async t => {
+  const inside = await reviewOpsHead(t, ["src/a.ts"], reviewedRecord, "[]\n");
+  assert.equal(inside.code, 0, inside.lines.join("\n"));
+  assert.equal(inside.record?.state, "success", inside.lines.join("\n"));
+  const unreadable = await reviewOpsHead(t, ["src/a.ts", "src/b.ts"], reviewedRecord, null);
+  assert.equal(unreadable.record?.state, "success", unreadable.lines.join("\n"));
+  assert.ok(unreadable.lines.includes(`rmd review: ${taskId} scope unenforced: ops record unreadable at the merge base`));
+});
+
 test("W1-T14974 criterion 2: the merge-base scope read is part of an ops review's decision digest; no read keeps it unchanged", () => {
   const base = "v2:fixture-decision";
   const digests = [

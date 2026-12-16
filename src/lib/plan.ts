@@ -2,7 +2,7 @@ import { operatorReleaseContractChanged, qualifyReleaseEvidence, releaseContract
 import { appendFileSync, closeSync, fstatSync, openSync, readdirSync, readFileSync, readSync, statSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { execFile, execFileSync, type ExecFileSyncOptionsWithStringEncoding } from "node:child_process";
-import { dirname, join, posix } from "node:path";
+import { basename, dirname, join, posix } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parse as parseYaml, type DocumentOptions } from "yaml";
 import { RmdError } from "./errors.js";
@@ -1179,7 +1179,40 @@ export function loadPlan(
 ): Plan {
   return verify === "keep-raw"
     ? readMergedPlan(path, io, shardDir, undefined, undefined, parseTasksFromYaml)
-    : readMergedPlan(path, io, shardDir);
+    : readMergedPlanReusingParses(path, io, shardDir);
+}
+
+/** {@link loadPlan}'s file parses since the process started: how many were parsed and how many reused. */
+const planFileParseCounts = { parsedBlobs: 0, reusedBlobs: 0 };
+
+/** Test seam: a copy of {@link loadPlan}'s running parse counts, read before and after a load to see what it parsed. */
+export function planFileParseCountsForTests(): { parsedBlobs: number; reusedBlobs: number } {
+  return { ...planFileParseCounts };
+}
+
+/**
+ * {@link loadPlan}'s refusing read, answering each file whose content an earlier load already parsed from that parse.
+ * Every file is still read whole and hashed on every load, so a changed shard is parsed again and a torn read still
+ * refuses; only the YAML parse of unchanged content is skipped. The parses live in the same per-plan-path store that
+ * {@link loadPlanAtRefAsync} keeps (`plan/tasks.yaml` for a house checkout), so a worktree, the operator checkout and
+ * the daemon's at-ref reload share one copy, and this read adds no second one. Each task handed out is a deep copy, so
+ * one caller's edit to a task or to one of its lists (a test pushing an acceptance row, say) never reaches the store or
+ * another caller; copying the whole plan takes about 85 ms.
+ * MEASURED 2026-12-16 (daemon loop stall profiles since the 20:56 UTC boot): loadPlan held the loop 161 s in 6.3 h, about
+ * 5-15 s per call, nearly all YAML parsing; triage's filed-files and citation reads were its main callers. Locally a
+ * read and hash of all 5,350 shards takes about 134 ms and a full parse about 3.4 s.
+ */
+function readMergedPlanReusingParses(path: string, io: FileIntegrityIO, shardDir: string): Plan {
+  const cache = planAtRefParseCache(posix.join(basename(dirname(path)), basename(path)));
+  const used = new Map<string, CachedPlanBlob>();
+  const reuse = cachedBlobParser(cache, used, planFileParseCounts, (label) => label, true);
+  try {
+    return readMergedPlan(path, io, shardDir, undefined, undefined,
+      (text, label, onDuplicate) => structuredClone(reuse(text, label, onDuplicate)));
+  } finally {
+    // As mergePlanBlobsReusingParses does: a refused plan's parses are as reusable as an accepted one's.
+    retainParsedBlobs(cache, used, used.size);
+  }
 }
 
 /**

@@ -2196,8 +2196,14 @@ export async function runReview(host: ReviewCommandHost, args: {
   // own (invariant public-scope-unchanged).
   const decisionStep = <T>(name: string, work: () => Promise<T>): Promise<T> => { markDecisionStep(name); return work(); };
   const diffPaths = changedFilesInDiff(diff);
-  const opsScope = task.catalog !== "ops" || diffPaths.length === 0 || isPlanOnlyDiff(diffPaths) ? undefined
+  const opsScopeAtMergeBase = task.catalog !== "ops" || diffPaths.length === 0 || isPlanOnlyDiff(diffPaths) ? undefined
     : await decisionStep("ops-scope", () => opsScopeAtPrMergeBase(task.id, headSha, args.headCheckoutDir, args.config?.root, args.opsCatalogApi));
+  // A record filed after the PR's merge base (a hand-built task, cut before its filing merged) has no merge-base scope to
+  // judge, yet this review already judges the record it read from ops main: that record's files: bound the diff. A record
+  // that existed at the merge base still wins, so a later amendment cannot widen the PR; an unreadable read stays unenforced.
+  const opsScope: OpsMergeBaseScope | undefined = opsScopeAtMergeBase?.outcome === "absent" && (task.files?.length ?? 0) > 0
+    ? { outcome: "found", files: task.files } : opsScopeAtMergeBase;
+  if (opsScope !== opsScopeAtMergeBase) say(`rmd review: ${task.id} ops record absent at the merge base: its diff is bounded by the record this review judges`);
   if (opsScope !== undefined && opsScope.outcome !== "found") say(`rmd review: ${task.id} scope unenforced: ops record ${opsScope.outcome} at the merge base`);
   const canonicalScopeRefusal = opsScopeRefusal(task.id, opsScope, diffPaths);
   const criteria = task.acceptance ?? [];

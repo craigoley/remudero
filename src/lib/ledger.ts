@@ -36,7 +36,8 @@ import { LEDGER_CARRIED_PREFIX_SUFFIX, LEDGER_FILENAME, LEDGER_RETAINED_STEPS_SU
 import { assertLedgerPathNotLive } from "./live-write-guard.js";
 import { isValidRetainedStepsMetadata, rotationStampIso } from "./ledger-union.js";
 import {
-  isMergedLedgerRow, isOpenPrReceiptRow, PLAN_ONLY_REVIEW_MARKER_STEP, planOnlyReviewMarkers, prUrlKey, PR_TERMINAL_STEP, pruneCarriedRows,
+  droppedSettledLaps, isMergedLedgerRow, isOpenPrReceiptRow, OWN_FILES_LAP_STEP, PLAN_ONLY_REVIEW_MARKER_STEP, planOnlyReviewMarkers,
+  prUrlKey, PR_TERMINAL_STEP, pruneCarriedRows, settledLapRow,
 } from "./ledger-carry.js";
 import { resolveProducerIdentity, type ProducerIdentity } from "./producer-identity.js";
 import { WORKER_SCOPE_ENV, readGardenerOrigin } from "./worker-containment.js";
@@ -1183,6 +1184,7 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   "automerge.armed",
   "automerge.direct_merge_updated", // W1-T17015: OWN_FILES_REFRESH_BOUND's count; see OPEN_PR_RECEIPT_STEPS (ledger-carry.ts).
   "automerge.clean_status_direct_merge", // W1-T17015: a merge that settles W1-T17010's own-file hold.
+  OWN_FILES_LAP_STEP, // W1-T17010: the settled-lap sample the own-file hold's expiry reads.
   "automerge.arm_skipped",
   "automerge.arm_failed",
   "automerge.shared_commits_refused",
@@ -2773,6 +2775,7 @@ function rotateLedgerLocked(
     return fields;
   });
 
+  const lapNotes = droppedSettledLaps(originalOrder.map((p) => p.json ?? {}), keptCandidates.map((p) => p.json ?? {})); // W1-T17010
   // The pointer sits AFTER the carried prefix: it is a new row, archived by the next rotation.
   const coreContent = keptLines.length > 0 ? keptLines.join("\n") + "\n" : "";
   let pointerContent = "";
@@ -2803,6 +2806,7 @@ function rotateLedgerLocked(
     reviewMarkers.map((marker) => rotationRow(PLAN_ONLY_REVIEW_MARKER_STEP, marker, nowIso)).join("") +
     blockerClearedNotes.map((fields) => rotationRow(BLOCKER_CLEARED_STEP, fields, nowIso)).join("") +
     blockerOpenNotes.map((fields) => rotationRow(BLOCKER_OPEN_STEP, fields, nowIso)).join("") +
+    lapNotes.map((lap) => rotationRow(OWN_FILES_LAP_STEP, settledLapRow(lap), nowIso)).join("") +
     (retention.unreadable ? rotationRow("ledger.retained_steps_unreadable", { path: ledgerRetainedStepsPath(path) }, nowIso) : "") +
     (rateBytesPerHour > 0
       ? rotationRow("ledger.rotation_headroom", { rate_bytes_per_hour: rateBytesPerHour, ceiling_bytes: ceilingBytes }, nowIso)
