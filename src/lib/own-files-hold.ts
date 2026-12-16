@@ -18,20 +18,15 @@
  * maximum, no hold applies. Rotation carries each settled lap whose rows it drops as one
  * {@link OWN_FILES_LAP_STEP} row, so the sample survives the live file's rotation.
  */
-import { PR_TERMINAL_STEP } from "./ledger-carry.js";
+import { OWN_FILE_REFRESH_STEP, refreshLapSettledAt, settledRefreshLaps } from "./ledger-carry.js";
 import { quantile } from "./model-canary-metrics.js";
 
-export const OWN_FILES_HOLD_STEP = "automerge.direct_merge_updated";
+export { droppedSettledLaps, OWN_FILES_LAP_STEP, settledLapRow, settledRefreshLaps, type SettledRefreshLap } from "./ledger-carry.js";
+export const OWN_FILES_HOLD_STEP = OWN_FILE_REFRESH_STEP;
 /** The quantile of measured laps past which a silent hold expires. */
 export const OWN_FILES_HOLD_QUANTILE = 0.95;
 /** The fewest settled laps whose nearest-rank quantile is not simply their maximum: derived, never chosen. */
 export const OWN_FILES_HOLD_MIN_LAPS = Math.ceil(1 / (1 - OWN_FILES_HOLD_QUANTILE));
-
-/** Blockers a refreshed head reports while it is still on its way to merge; any other blocker ends its hold. */
-const PROGRESS_BLOCKERS: ReadonlySet<string> = new Set(["awaiting-ci", "awaiting-review", "awaiting-arm", "armed-idle"]);
-const SETTLING_STEPS: ReadonlySet<string> = new Set([
-  PR_TERMINAL_STEP, "automerge.armed", "automerge.clean_status_direct_merge", OWN_FILES_HOLD_STEP,
-]);
 
 const MAIN_HEALTH_STEP = "main.health.observed";
 
@@ -66,91 +61,14 @@ export interface OwnFilesHoldVerdict {
   mainRed?: boolean;
 }
 
-const prNumberOf = (url: string): number | undefined => {
-  const n = Number(url.split("/").pop());
-  return Number.isSafeInteger(n) ? n : undefined;
-};
-
-function rowIsFor(row: Row, prUrl: string): boolean {
-  if (row.pr_url === prUrl) return true;
-  return row.pr_url === undefined && typeof row.pr_number === "number" && row.pr_number === prNumberOf(prUrl);
-}
-
 function isOwnFilesHoldRow(row: Row): boolean {
   return row.step === OWN_FILES_HOLD_STEP && row.reason === "main_changed_own_files" && row.own_files_cause === "overlap" &&
     typeof row.pr_url === "string" && Array.isArray(row.own_files) && typeof row.ts === "string";
 }
 
-/** The first later row that ends a refresh's lap, or undefined while it is still unsettled. */
-function settledAt(rows: readonly Row[], from: number, prUrl: string, priorHeadSha: unknown): string | undefined {
-  for (let i = from + 1; i < rows.length; i++) {
-    const row = rows[i]!;
-    if (!rowIsFor(row, prUrl) || typeof row.ts !== "string") continue;
-    if (SETTLING_STEPS.has(String(row.step))) return row.ts;
-    if (row.step === "sweep.disposed" && row.head_sha !== priorHeadSha && typeof row.blocker === "string" &&
-      !PROGRESS_BLOCKERS.has(row.blocker)) return row.ts;
-  }
-  return undefined;
-}
-
-/**
- * The row rotation writes for a settled lap whose refresh or settling row it drops (a merged PR's refresh rows
- * leave the live file, W1-T17015), so the measured sample the expiry reads survives rotation. Rotation's
- * per-step cap keeps the newest of them, as it does every decision-relevant step.
- */
-export const OWN_FILES_LAP_STEP = "automerge.refresh_lap_settled";
-
-/** A lap row names its PR as `lap_pr_url`, so no PR-keyed reader or prune takes a rotation row for PR activity. */
-export function settledLapRow(lap: SettledRefreshLap): Record<string, unknown> {
-  return { lap_pr_url: lap.pr_url, refreshed_at: lap.refreshed_at, lap_ms: lap.lap_ms };
-}
-
-export interface SettledRefreshLap {
-  pr_url: string;
-  refreshed_at: string;
-  lap_ms: number;
-}
-
-const lapKey = (lap: SettledRefreshLap): string => `${lap.pr_url}\u0000${lap.refreshed_at}`;
-
-/** Settled laps derived from the raw refresh rows the rows hold, any reason. */
-function rawSettledLaps(rows: readonly Row[]): SettledRefreshLap[] {
-  const laps: SettledRefreshLap[] = [];
-  rows.forEach((row, i) => {
-    if (row.step !== OWN_FILES_HOLD_STEP || typeof row.pr_url !== "string" || typeof row.ts !== "string") return;
-    const end = settledAt(rows, i, row.pr_url, row.prior_head_sha);
-    const ms = end === undefined ? NaN : Date.parse(end) - Date.parse(row.ts);
-    if (Number.isFinite(ms) && ms >= 0) laps.push({ pr_url: row.pr_url, refreshed_at: row.ts, lap_ms: ms });
-  });
-  return laps;
-}
-
-/** Every settled lap the rows hold: derived from raw refresh rows, or carried by a rotation's lap row. One per refresh. */
-export function settledRefreshLaps(rows: readonly Row[]): SettledRefreshLap[] {
-  const byKey = new Map<string, SettledRefreshLap>();
-  for (const row of rows) {
-    if (row.step !== OWN_FILES_LAP_STEP || typeof row.lap_pr_url !== "string" || typeof row.refreshed_at !== "string" ||
-      typeof row.lap_ms !== "number" || !Number.isFinite(row.lap_ms) || row.lap_ms < 0) continue;
-    const lap = { pr_url: row.lap_pr_url, refreshed_at: row.refreshed_at, lap_ms: row.lap_ms };
-    byKey.set(lapKey(lap), lap);
-  }
-  for (const lap of rawSettledLaps(rows)) byKey.set(lapKey(lap), lap);
-  return [...byKey.values()];
-}
-
 /** Settled lap times (ms) of every merge-preflight refresh the rows hold, any reason. */
 export function measuredRefreshLapsMs(rows: readonly Row[]): number[] {
   return settledRefreshLaps(rows).map((lap) => lap.lap_ms);
-}
-
-/**
- * The laps a rotation must write as {@link OWN_FILES_LAP_STEP} rows: each lap the raw rows `before` it settle
- * and the rows it keeps no longer hold. A lap only a carried lap row held is never written again, so the
- * step's cap ages those out.
- */
-export function droppedSettledLaps(before: readonly Row[], kept: readonly Row[]): SettledRefreshLap[] {
-  const still = new Set(settledRefreshLaps(kept).map(lapKey));
-  return rawSettledLaps(before).filter((lap) => !still.has(lapKey(lap)));
 }
 
 /** The silent-hold expiry the measured laps give, or undefined below {@link OWN_FILES_HOLD_MIN_LAPS}. */
@@ -171,7 +89,7 @@ export function liveOwnFilesHolds(rows: readonly Row[], nowMs: number, expiryMs:
     if (!isOwnFilesHoldRow(row)) continue;
     const since = Date.parse(String(row.ts));
     if (!Number.isFinite(since) || nowMs - since > expiryMs) continue;
-    if (settledAt(rows, i, prUrl, row.prior_head_sha) !== undefined) continue;
+    if (refreshLapSettledAt(rows, i, prUrl, row.prior_head_sha) !== undefined) continue;
     holds.push({ prUrl, ...(typeof row.prior_head_sha === "string" ? { priorHeadSha: row.prior_head_sha } : {}),
       since: String(row.ts), files: (row.own_files as unknown[]).filter((f): f is string => typeof f === "string") });
   }

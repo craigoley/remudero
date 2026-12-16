@@ -36,9 +36,9 @@ import { LEDGER_CARRIED_PREFIX_SUFFIX, LEDGER_FILENAME, LEDGER_RETAINED_STEPS_SU
 import { assertLedgerPathNotLive } from "./live-write-guard.js";
 import { isValidRetainedStepsMetadata, rotationStampIso } from "./ledger-union.js";
 import {
-  isMergedLedgerRow, isOpenPrReceiptRow, PLAN_ONLY_REVIEW_MARKER_STEP, planOnlyReviewMarkers, prUrlKey, PR_TERMINAL_STEP, pruneCarriedRows,
+  droppedSettledLaps, isMergedLedgerRow, isOpenPrReceiptRow, OWN_FILES_LAP_STEP, PLAN_ONLY_REVIEW_MARKER_STEP, planOnlyReviewMarkers,
+  prUrlKey, PR_TERMINAL_STEP, pruneCarriedRows, settledLapRow,
 } from "./ledger-carry.js";
-import { droppedSettledLaps, OWN_FILES_LAP_STEP, settledLapRow } from "./own-files-hold.js";
 import { resolveProducerIdentity, type ProducerIdentity } from "./producer-identity.js";
 import { WORKER_SCOPE_ENV, readGardenerOrigin } from "./worker-containment.js";
 import {
