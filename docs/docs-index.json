@@ -290,6 +290,12 @@
       "grepHint": "Fix-lane abandonment failures at origin/main"
     },
     {
+      "path": "docs/fix-lane-gardener-failed-error-fields.md",
+      "title": "Fix-lane gardener failure errors",
+      "summary": "The host ledger extract contains 12 `fix-lane.gardener_failed` rows, each with a non-empty `error` field.",
+      "grepHint": "Fix-lane gardener failure errors"
+    },
+    {
       "path": "docs/fix-lane-path-not-changed-recurrence.md",
       "title": "Fix-lane scope refusals after the partly-touched remedy",
       "summary": "The host ledger recorded 14 confirmed fully-untouched `path-not-changed` refusals after the November remedy and before W1-T15484. The count fell to zero in the…",
