@@ -177,7 +177,7 @@ function rowIsFor(row: LapRow, prUrl: string): boolean {
 }
 
 /** W1-T17010: the first later row that ends a merge-preflight refresh's lap (own-files-hold.ts), or undefined while unsettled. */
-export function refreshLapSettledAt(rows: readonly LapRow[], from: number, prUrl: string, priorHeadSha: unknown): string | undefined {
+function refreshLapSettledAt(rows: readonly LapRow[], from: number, prUrl: string, priorHeadSha: unknown): string | undefined {
   for (let i = from + 1; i < rows.length; i++) {
     const row = rows[i]!;
     if (!rowIsFor(row, prUrl) || typeof row.ts !== "string") continue;

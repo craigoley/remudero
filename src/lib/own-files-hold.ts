@@ -18,7 +18,7 @@
  * maximum, no hold applies. Rotation carries each settled lap whose rows it drops as one
  * {@link OWN_FILES_LAP_STEP} row, so the sample survives the live file's rotation.
  */
-import { OWN_FILE_REFRESH_STEP, refreshLapSettledAt, settledRefreshLaps } from "./ledger-carry.js";
+import { OWN_FILE_REFRESH_STEP, settledRefreshLaps } from "./ledger-carry.js";
 import { quantile } from "./model-canary-metrics.js";
 
 export { droppedSettledLaps, OWN_FILES_LAP_STEP, settledLapRow, settledRefreshLaps, type SettledRefreshLap } from "./ledger-carry.js";
@@ -83,13 +83,15 @@ export function liveOwnFilesHolds(rows: readonly Row[], nowMs: number, expiryMs:
   rows.forEach((row, i) => {
     if (row.step === OWN_FILES_HOLD_STEP && typeof row.pr_url === "string") newest.set(row.pr_url, i);
   });
+  // A lap a rotation carried as a lap row has settled even when rotation dropped the row that settled it.
+  const carried = new Set(settledRefreshLaps(rows).map((lap) => `${lap.pr_url}\u0000${lap.refreshed_at}`));
   const holds: OwnFilesHold[] = [];
   for (const [prUrl, i] of newest) {
     const row = rows[i]!;
     if (!isOwnFilesHoldRow(row)) continue;
     const since = Date.parse(String(row.ts));
     if (!Number.isFinite(since) || nowMs - since > expiryMs) continue;
-    if (refreshLapSettledAt(rows, i, prUrl, row.prior_head_sha) !== undefined) continue;
+    if (carried.has(`${prUrl}\u0000${String(row.ts)}`)) continue;
     holds.push({ prUrl, ...(typeof row.prior_head_sha === "string" ? { priorHeadSha: row.prior_head_sha } : {}),
       since: String(row.ts), files: (row.own_files as unknown[]).filter((f): f is string => typeof f === "string") });
   }

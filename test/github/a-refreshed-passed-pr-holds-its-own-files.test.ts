@@ -4,8 +4,14 @@
 // way. A passed PR refreshed for main's change to its own files now holds those files: another PR that
 // touches them waits until the holder's refreshed head settles, so the holder's next lap converges.
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import { attemptArm, type ArmDeps } from "#src/lib/arm-auto-merge.js";
+import { rotateLedger } from "#src/lib/ledger.js";
+import { readLedgerLines } from "#src/lib/status.js";
+import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import {
   measuredRefreshLapsMs, OWN_FILES_HOLD_MIN_LAPS, OWN_FILES_HOLD_QUANTILE, ownFilesHoldExpiryMs, ownFilesHoldFor,
 } from "#src/lib/own-files-hold.js";
@@ -110,6 +116,26 @@ test("a hold ends when the holder merges, is armed, is refreshed again or its re
     { ts: iso(after), step: "sweep.disposed", pr_url: HOLDER, pr_number: 22352, head_sha: "b05f809976", blocker: "own-red" },
   ]) {
     assert.equal(ownFilesHoldFor([...base, going], OTHER, OTHER_FILES, NOW).heldBy?.prUrl, HOLDER, JSON.stringify(going));
+  }
+  // An ended hold stays ended through rotation: a same-head CI rerun's poll replaces the unacted own-red poll that
+  // settled it, rotation keeps only the newer poll, and the lap row it carries still settles the hold.
+  const reran = [...base,
+    { ts: iso(after), run_id: "sweep", task_id: "SWEEP", step: "sweep.disposed", pr_url: HOLDER, pr_number: 22352, head_sha: HEAD,
+      blocker: "own-red", acted: false },
+    { ts: iso(after + MIN), run_id: "sweep", task_id: "SWEEP", step: "sweep.disposed", pr_url: HOLDER, pr_number: 22352,
+      head_sha: HEAD, blocker: "awaiting-ci", acted: false }];
+  assert.equal(ownFilesHoldFor(reran, OTHER, OTHER_FILES, NOW).heldBy, undefined, "setup: the own-red poll ended the hold");
+  const dir = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}w1t17010-rerun-`));
+  try {
+    const path = join(dir, "ledger.ndjson");
+    const noise = Array.from({ length: 400 }, (_, n) => ({ step: "ci.polling", run_id: `noise-${n}`, detail: "x".repeat(120) }));
+    writeFileSync(path, [...reran, ...noise].map((r) => JSON.stringify(r)).join("\n") + "\n");
+    assert.equal(rotateLedger(path, { ceilingBytes: 40_000, now: () => new Date(NOW) }).rotated, true, "setup: the file rotated");
+    const kept = readLedgerLines(path) as Array<Record<string, unknown>>;
+    assert.equal(kept.some((r) => r.step === "sweep.disposed" && r.blocker === "own-red"), false, "setup: rotation dropped the settling poll");
+    assert.equal(ownFilesHoldFor(kept, OTHER, OTHER_FILES, NOW).heldBy, undefined, "the rotated ledger keeps the hold ended");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });
 
