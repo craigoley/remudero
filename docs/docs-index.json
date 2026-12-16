@@ -1340,6 +1340,12 @@
       "grepHint": "Triage relint-unavailable census"
     },
     {
+      "path": "docs/research/w1-t14656-record-location.md",
+      "title": "Where the record lives",
+      "summary": "W1-T14656 is in the private ops catalog, in",
+      "grepHint": "Where the record lives"
+    },
+    {
       "path": "docs/research/w1-t14745-record-locate.md",
       "title": "Review-reuse follow-up (W1-T14745)",
       "summary": "The pinned catalog commit is `7fd4c0510a990f2781caf51ea05feae69a1e7327`. [Catalog record](https://github.com/craigoley/remudero-ops/blob/7fd4c0510a990f2781caf5…",
