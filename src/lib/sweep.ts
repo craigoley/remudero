@@ -2778,6 +2778,10 @@ export function productionFixProgressJudge(opts: {
       "scopeAmendmentsMerged > 0 means a round stopped for a scope amendment that has since MERGED: the paths it lacked " +
         "are now in scope, so that round is progress and the next round can act — prefer continue.",
       "scopeAmendmentsPending > 0 means an amendment PR is still open: that is a wait on it, not a failed round — never escalate for it.",
+      ...(input.signals.recordAmendedAfterRounds ? ["recordAmendedAfterRounds is how many rounds ran before this task's record was " +
+        "amended; the pull request's hold was released for that amendment and no round has been dispatched since. Those rounds " +
+        "worked on the old record, so the new findings they raised (newFindingRounds) are not evidence against the amended one, " +
+        "and the next round is the first to use it."] : []),
       "redClass names the red being judged and every round carries the class it was dispatched against. " +
         "signals.otherClassRounds counts rounds dispatched against a DIFFERENT class: they are context, not failed attempts " +
         "at this red. Rule whether they still apply to this red; do not carry an earlier class's approach over unexamined.",
@@ -23351,20 +23355,23 @@ export async function buildFixProgressInputWithHostedProofs(
   facts: Parameters<typeof buildFixProgressInput>[0], read?: HostedFixProofReader,
   readHistory?: () => Promise<LedgerUnionRecordRead>,
 ): Promise<ReturnType<typeof buildFixProgressInput>> {
-  const findingSignals: Pick<FixProgressInput["signals"], "newFindingRounds" | "repeatedFindingRounds"> = {};
+  const findingSignals: Pick<FixProgressInput["signals"], "newFindingRounds" | "repeatedFindingRounds" | "recordAmendedAfterRounds"> = {};
   if (readHistory) {
     const history = await readHistory();
     if (history.ok) {
       // The archive can deduplicate legacy round receipts. Use it for lineage only and keep the
       // live snapshot's original counts, ordering and proof evidence for every other signal.
       const lineageRows = (rows: readonly Record<string, unknown>[]) => rows.filter(row =>
-        (row.step === "review.finding" || row.step === "review.posted" || row.step === "fix.dispatch" || row.step === "fix.retrigger" || row.step === "fix.done") &&
+        (row.step === "review.finding" || row.step === "review.posted" || row.step === "fix.dispatch" || row.step === "fix.retrigger" || row.step === "fix.done" ||
+          row.step === CONTRACT_AMENDED_REFRESH_STEP) &&
         (facts.taskId !== undefined ? row.task_id === facts.taskId : rowPrNumber(row) === facts.prNumber)).map(projectFixReviewChronology);
-      const { newFindingRounds, repeatedFindingRounds } = buildFixProgressInput({
+      const { newFindingRounds, repeatedFindingRounds, recordAmendedAfterRounds } = buildFixProgressInput({
         ...facts, ledger: mergePriorRoundHistory(lineageRows(history.rows), lineageRows(facts.ledger)),
       }).signals;
       if (newFindingRounds !== undefined) findingSignals.newFindingRounds = newFindingRounds;
       if (repeatedFindingRounds !== undefined) findingSignals.repeatedFindingRounds = repeatedFindingRounds;
+      // W1-T17083: rotation sheds a held PR's old rounds from the live file before the release that came after them.
+      if (recordAmendedAfterRounds !== undefined) findingSignals.recordAmendedAfterRounds = recordAmendedAfterRounds;
     }
     facts = { ...facts, omitFindingSignals: true };
   }
