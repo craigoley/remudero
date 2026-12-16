@@ -308,6 +308,12 @@
       "grepHint": "Bounded, opt-in evidence storage"
     },
     {
+      "path": "docs/findings/pr-21881-ancestry.md",
+      "title": "PR #21881 merge commit ancestry",
+      "summary": "PR #21881's merge commit is an ancestor of the checkout HEAD measured below.",
+      "grepHint": "PR #21881 merge commit ancestry"
+    },
+    {
       "path": "docs/fix-lane-abandonment-at-main.md",
       "title": "Fix-lane abandonment failures at origin/main",
       "summary": "OBSERVED — Both files that failed with an abandonment message in PR #21229 passed on the December 15, 2026 `origin/main` snapshot.",
@@ -708,6 +714,12 @@
       "title": "install-container-runtime-mount-order.sh forensics",
       "summary": "The measured forensics, incident narrative and design arguments removed from",
       "grepHint": "install-container-runtime-mount-order.sh forensics"
+    },
+    {
+      "path": "docs/forensics/json-fixture-iso-map.md",
+      "title": "ISO-stamped JSON fixtures and their test consumers",
+      "summary": "Four tracked JSON fixtures contain 60 ISO timestamp occurrences; none exposes a test to a wall-clock expiry transition.",
+      "grepHint": "ISO-stamped JSON fixtures and their test consumers"
     },
     {
       "path": "docs/forensics/landing-review-failures.md",
@@ -1488,6 +1500,12 @@
       "title": "CLAUDE.md headlines sorted by the stage that needs them",
       "summary": "Task: W1-T13725 (recon). Read at `eb79fd765d0ad4505aa2ebf6a29c3b1c1afed49f` (origin/main). Nothing was changed, filed or pushed.",
       "grepHint": "CLAUDE.md headlines sorted by the stage that needs them"
+    },
+    {
+      "path": "docs/research/codex-0172-state-retention.md",
+      "title": "Codex 0.172.0 SQLite retention settings",
+      "summary": "Codex 0.172.0 and 0.171.0 expose no retention setting for the state or thread-history SQLite database.",
+      "grepHint": "Codex 0.172.0 SQLite retention settings"
     },
     {
       "path": "docs/research/codex-history-cross-instance-holds.md",
