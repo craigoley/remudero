@@ -710,6 +710,12 @@
       "grepHint": "install-container-runtime-mount-order.sh forensics"
     },
     {
+      "path": "docs/forensics/json-fixture-iso-map.md",
+      "title": "ISO-stamped JSON fixtures and their test consumers",
+      "summary": "Four tracked JSON fixtures contain 60 ISO timestamp occurrences; none exposes a test to a wall-clock expiry transition.",
+      "grepHint": "ISO-stamped JSON fixtures and their test consumers"
+    },
+    {
       "path": "docs/forensics/landing-review-failures.md",
       "title": "Name the terminal cause of each feedback.landing_review.failed row (read-only diagnosis)",
       "summary": "The available census accounts for 163 failed landing-review attempts. It identifies the immediate error for 14 and preserves only a return code for 149.",
