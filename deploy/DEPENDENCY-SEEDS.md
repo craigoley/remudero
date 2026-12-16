@@ -30,8 +30,9 @@ or the tool's `npm ci --ignore-scripts` stage). It is built beside the old one a
 Nothing else is replaced: a whole-directory symlink, a real install with no marker naming the
 checkout, other checkouts and every generation stay as they are.
 On Linux hosts `hooks/post-merge` re-primes a seed-linked or absent node_modules after a merge that
-changed package-lock.json. On the Mac the author preflight's dependency precheck re-primes its own
-materialization with the checkout's `scripts/dependency-seeds.mjs prime --proof`, then checks again.
+changed package-lock.json. On the Mac it re-primes only a node_modules whose marker names that checkout.
+There the author preflight's dependency precheck also re-primes its own materialization with the
+checkout's `scripts/dependency-seeds.mjs prime --proof`, then checks again.
 For a borrowed layout the hook and the precheck print the same remedy instead:
 - whole-directory symlink: `rm <checkout>/node_modules` (the link only), then `remudero-dependencies prime <checkout>`.
   Never `rm -rf <checkout>/node_modules/`: the trailing slash follows the link and deletes the donor's install.
