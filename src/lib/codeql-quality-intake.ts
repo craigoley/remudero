@@ -291,12 +291,28 @@ export function partitionCodeqlQualityAlerts(
   return { scannedTotal: alerts.length, eligible, excluded, rejected, covered, unassigned };
 }
 
+function alertLocation(alert: RawAlert): string | undefined {
+  if (!alert.location) return undefined;
+  return alert.location.startLine === undefined ? alert.location.path : `${alert.location.path}:${alert.location.startLine}`;
+}
+
+/** W1-T17163: the files the alerts sit in, so a drafted task can declare the source it must change. */
+function locationLines(alerts: CodeqlQualityAlert[]): string {
+  const sorted = [...alerts].sort(alertSort);
+  const located = sorted.flatMap((alert) => { const at = alertLocation(alert); return at ? [`#${alert.id} ${at}`] : []; });
+  if (located.length === 0) return "";
+  const files = [...new Set(sorted.flatMap((alert) => (alert.location ? [alert.location.path] : [])))].sort();
+  return `\nAlert locations: ${located.join(", ")}` +
+    `\nSource files: ${files.join(", ")}. The task's files: must list each source file it changes to close these alerts, not only a test.`;
+}
+
 function proposalSummary(ruleId: string, alerts: CodeqlQualityAlert[]): string {
   const numbers = [...alerts].sort(alertSort).map((alert) => `#${alert.id}`).join(", ");
   const count = alerts.length;
   return (
     `CodeQL quality debt for rule ${ruleId}: ${count} open alert${count === 1 ? "" : "s"} ` +
-    `tagged quality and maintainability (${numbers}). Propose one bounded cleanup task for this rule; do not auto-fix or dismiss alerts.`
+    `tagged quality and maintainability (${numbers}). Propose one bounded cleanup task for this rule; do not auto-fix or dismiss alerts.` +
+    locationLines(alerts)
   );
 }
 
