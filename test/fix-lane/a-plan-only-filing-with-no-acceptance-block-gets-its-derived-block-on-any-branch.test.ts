@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 
@@ -13,8 +13,16 @@ import {
 import { buildSweepEffects } from "#test/helpers/run-task-test.js";
 import { gitRepo, originWithClone } from "#test/helpers/git-repo.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
+import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
-const NOW = Date.parse("2026-12-03T12:00:00Z");
+// @ts-expect-error The JavaScript census is outside the TypeScript project.
+const { censusExpiringFixtures } = await import("#scripts/expiring-fixture-census.mjs") as {
+  censusExpiringFixtures: (options: {
+    files: string[]; readFile: (file: string) => string; now: number; thresholdDays: number;
+  }) => { reported: unknown[]; alreadyExpired: unknown[] };
+};
+
+const NOW = Date.now();
 const HEAD = "a".repeat(40);
 const BODY = "File two tasks.\n";
 const SHARD_DIR = "plan/tasks.d";
@@ -69,7 +77,7 @@ function fixture(filingDiff?: PlanFilingDiffAtHead, over: Partial<SweepDeps> = {
   };
 }
 
-test("W1-T15276 criterion 1: a filed shard supplies its own criterion on either filing branch", async () => {
+async function assertFilingBranches() {
   for (const headRefName of ["plan/file-two-tasks", "run-W1-T7001-1796321426617"]) {
     const pr = filing({ headRefName });
     assert.equal(missingTaskTrailerRepairDecision(pr).action, "stand-down");
@@ -91,6 +99,26 @@ test("W1-T15276 criterion 1: a filed shard supplies its own criterion on either 
       [pr_number, head_sha, filing_criteria, trailer]), [[1082, HEAD, criteria, undefined]]);
     assert.deepEqual(sweep.remedies(), []);
     assert.deepEqual(sweep.issues, []);
+  }
+}
+
+test("W1-T15276 criterion 1: a filed shard supplies its own criterion on either filing branch", assertFilingBranches);
+
+test("W1-T16569: test/fix-lane/a-plan-only-filing-with-no-acceptance-block-gets-its-derived-block-on-any-branch.test.ts stays defused across 2026-12-17T12:00:00.000Z", async (t) => {
+  const crossing = Date.parse("2026-12-17T12:00:00.000Z");
+  const file = "test/fix-lane/a-plan-only-filing-with-no-acceptance-block-gets-its-derived-block-on-any-branch.test.ts";
+  // @source-text-subject: the census judges date expressions in this fixture's actual source.
+  const source = readFileSync(join(REPO_ROOT, file), "utf8");
+  for (const now of [crossing - 1, crossing + 1, crossing + 400 * 86_400_000]) {
+    await t.test(new Date(now).toISOString(), async (st) => {
+      st.mock.timers.enable({ apis: ["Date"], now });
+      const census = censusExpiringFixtures({
+        files: [file], readFile: () => source, now, thresholdDays: DEFAULT_SWEEP_POLICY.staleDays,
+      });
+      assert.deepEqual(census.reported, [], "the fixture has no upcoming clock crossing");
+      assert.deepEqual(census.alreadyExpired, [], "the fixture has no expired clock crossing");
+      await assertFilingBranches();
+    });
   }
 });
 

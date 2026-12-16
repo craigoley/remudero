@@ -11,6 +11,10 @@ paid to discover, tagged with the run/PR that proved it. Rules:
 - Promptsmith injects the matching entries into a rendered prompt as cited
   CONTEXT (W1-T19), so a worker inherits what we already learned.
 
+## Fix-round assertion scope (W1-T15332)
+
+- Step 2 exception: a fix round may sharpen or remove a main-held assertion only in a test named by its own acceptance proofs in LEARNINGS.md; assertions outside those named tests remain refused. W1-T15206 and W1-T15553 clarify W1-T15332: W1-T15206 establishes the narrow exception, and W1-T15553 supplies the enforcing guard. [W1-T15964]
+
 ## Isolation & containment
 
 - Claude Code's Bash-tool snapshot sources `$HOME/.zshrc` via `os.homedir()`; `ZDOTDIR` is IGNORED — worker shell isolation must set `CLAUDE_CODE_SHELL` (the rc filename follows the shell), not ZDOTDIR. [PR #8]

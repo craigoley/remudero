@@ -13354,12 +13354,15 @@ function testFileChecks(failures: readonly CiFailure[]): string[] {
 export function baseRedHistoryFromLedger(lines: readonly Record<string, unknown>[]): {
   stoodDown: Map<string, string>;
   refreshed: Set<string>;
+  /** W1-T17068: the heads with a recorded value-test skip, which spends nothing and is written once per head. */
+  skipped: Set<string>;
   reproducedBeforeGreen: Set<string>;
   mainRepairPrUrls: Set<string>;
   heldSince: Map<string, number>;
 } {
   const stoodDown = new Map<string, string>();
   const refreshed = new Set<string>();
+  const skipped = new Set<string>();
   const reproduced = new Set<string>();
   const reproducedBeforeGreen = new Set<string>();
   const heldSince = new Map<string, number>();
@@ -13370,10 +13373,22 @@ export function baseRedHistoryFromLedger(lines: readonly Record<string, unknown>
     if (line.step === BASE_RED_STOOD_DOWN_STEP && typeof line.check_name === "string") stoodDown.set(key, line.check_name);
     const at = line.step === BASE_RED_STOOD_DOWN_STEP ? Date.parse(String(line.ts)) : NaN;
     if (Number.isFinite(at)) heldSince.set(key, Math.min(at, heldSince.get(key) ?? Infinity));
-    if ((line.step === BASE_RED_REFRESH_STEP || line.step === BASE_FIXED_REFRESH_STEP) && !refreshHeldByReview(line)) refreshed.add(key);
+    if (line.step === BASE_RED_REFRESH_STEP || line.step === BASE_FIXED_REFRESH_STEP) {
+      if (!refreshSpentNothing(line)) refreshed.add(key);
+      else if (line.outcome === REFRESH_VALUE_SKIP) skipped.add(key);
+    }
     if (line.step === "sweep.base_reproduction" && line.verdict === "reproduced") reproduced.add(key);
   }
-  return { stoodDown, refreshed, reproducedBeforeGreen, mainRepairPrUrls: mainRepairPrUrlsFromLedger(lines), heldSince };
+  return { stoodDown, refreshed, skipped, reproducedBeforeGreen, mainRepairPrUrls: mainRepairPrUrlsFromLedger(lines), heldSince };
+}
+
+/** W1-T17068: whether a press owes its ledger row. Every requested update does; a skip does once per head, not once per pass. */
+function refreshRowOwed(skipped: Set<string>, pr: Pick<OpenPrView, "prNumber" | "headSha">, outcome: string): boolean {
+  if (outcome !== REFRESH_VALUE_SKIP) return true;
+  const key = `${pr.prNumber}@${pr.headSha}`;
+  if (skipped.has(key)) return false;
+  skipped.add(key);
+  return true;
 }
 
 export const BASE_RED_REFRESH_ADMISSION_STEP = "sweep.base_red.refresh_admission";
@@ -13388,6 +13403,8 @@ export const BASE_FIXED_MAIN_CAUSE = "base-fixed-main";
 /** W1-T13156 — the hand-off cause of a no-commit CI fix whose failed run was cut from a main that has since moved. */
 export const NO_COMMIT_MOVED_MAIN_CAUSE = "no-commit-fix-moved-main";
 const LIGHT_REFRESH_HANDOFF_HOLD = "the branch refresh waits for the light pass's refresh admission";
+/** W1-T17068 — why a head whose press the value test skipped stands down. */
+const REFRESH_SKIP_HOLD = "the branch refresh waits for this head's CI to end";
 
 export interface RefreshAdmissionReading {
   signal: "clear" | "waiting" | "unreadable" | "slow-start";
@@ -13405,7 +13422,9 @@ export function refreshAdmissionReading(
   openPrs: readonly OpenPrView[], lines: readonly Record<string, unknown>[],
 ): RefreshAdmissionReading {
   let last: Record<string, unknown> | undefined;
-  for (const line of lines) if (line.step === BASE_RED_REFRESH_ADMISSION_STEP && Array.isArray(line.admitted) && line.admitted.length > 0) last = line;
+  // W1-T17068: an admission that requested nothing started no CI, so it replaces no earlier cohort.
+  for (const line of lines) if (line.step === BASE_RED_REFRESH_ADMISSION_STEP && Array.isArray(line.admitted) &&
+    line.admitted.some((e) => !refreshSpentNothing(e as Record<string, unknown>))) last = line;
   const rows = (field: string) => (Array.isArray(last?.[field]) ? last[field] as Array<Record<string, unknown>> : [])
     .filter((e) => typeof e?.pr_number === "number" && typeof e.head_sha === "string");
   const cohort = rows("admitted").filter((e) => e.outcome === "updated");
@@ -13463,6 +13482,9 @@ export function createRefreshAdmission(
 ) {
   const candidates = new Map<number, RefreshAdmissionCandidate>();
   const pressed = new Set<number>();
+  // W1-T17068: width paces the CI a refresh starts, so a press that requested nothing leaves its slot to the next head.
+  const unspent = new Set<number>();
+  const hasRoom = () => pressed.size - unspent.size < width;
   const held: Array<Record<string, unknown>> = [];
   const refused: Array<Record<string, unknown>> = [];
   const admitted: Array<Record<string, unknown>> = [];
@@ -13477,6 +13499,7 @@ export function createRefreshAdmission(
   const press = async (c: RefreshAdmissionCandidate) => {
     pressed.add(c.pr.prNumber);
     const outcome = await c.refresh();
+    if (refreshSpentNothing({ outcome })) unspent.add(c.pr.prNumber);
     // W1-T9949: the head the refresh produced, so a later pass tells it from a later push. An unread head, or one the
     // refresh has not yet moved, records nothing and the reading falls back to the head the row names.
     let postHead: string | undefined;
@@ -13502,7 +13525,7 @@ export function createRefreshAdmission(
     async enter(c: RefreshAdmissionCandidate): Promise<void> {
       if (candidates.has(c.pr.prNumber)) return;
       candidates.set(c.pr.prNumber, c);
-      if (passPrs !== undefined && pressed.size < width) await press(c);
+      if (passPrs !== undefined && hasRoom()) await press(c);
     },
     refuse: (c: AdmissionEntry, evidence: string): void => { refused.push(entry(c, { evidence })); },
     async run(append: (row: LedgerLine) => void, runId: string): Promise<number[]> {
@@ -13511,11 +13534,10 @@ export function createRefreshAdmission(
       if (passPrs === undefined) { signal = signalFor(order.map((c) => c.pr)); width = widthFor(signal); }
       const why = signal === "unreadable" ? `signal unreadable: CI uptake of #${reading.unreadable.join(", #")} is unread`
         : signal === "slow-start" ? "slow start: no earlier admission's CI uptake is read" : `this pass's width of ${width} is full`;
-      const take = passPrs === undefined ? order.slice(0, width) : [];
-      for (const c of take) await press(c);
-      const ahead = [...pressed];
+      while (passPrs === undefined && order.length > 0 && hasRoom()) await press(order.shift()!);
+      const ahead = [...pressed].filter((prNumber) => !unspent.has(prNumber));
       closed = ahead;
-      for (const c of order.slice(take.length)) {
+      for (const c of order) {
         held.push(entry(c, { behind: ahead, refresh_row: c.row }));
         c.settle({ hold: behindText(ahead, why) });
       }
@@ -13525,7 +13547,7 @@ export function createRefreshAdmission(
           admitted, waiting: held, refused, ci_not_started: reading.notStarted, ci_unreadable: reading.unreadable,
           ci_started: reading.started, ...(since.length > 0 ? { oldest_held_since: since[0] } : {}) });
       }
-      return ahead;
+      return [...pressed];
     },
   };
 }
@@ -16680,6 +16702,13 @@ export const UPDATE_BRANCH_HELD_BY_REVIEW = "held-by-review";
 /** W1-T15389: the `<pr>@<head>` refresh attempts a live review held, so they spent nothing (see {@link refreshSpentHeads}). */
 export function refreshHeldByReview(line: Record<string, unknown>): boolean {
   return line.outcome === UPDATE_BRANCH_HELD_BY_REVIEW || line.step === `sweep.update_branch.${UPDATE_BRANCH_HELD_BY_REVIEW}`;
+}
+/** The outcome of a base-red or base-fixed press the value test skipped, as it does while CI runs at the head. */
+export const REFRESH_VALUE_SKIP = "value-skip";
+/** W1-T17068: only a requested update spends a head's one refresh. A press a live review held, or the value test skipped,
+ *  asked GitHub for nothing, so the head is taken again once the review or the run ends. */
+export function refreshSpentNothing(line: Record<string, unknown>): boolean {
+  return refreshHeldByReview(line) || line.outcome === REFRESH_VALUE_SKIP;
 }
 /** The `<pr>@<head>` keys whose once-per-head refresh is spent: an attempt row, unless its outcome was held by a review. */
 export function refreshSpentHeads(lines: Iterable<Record<string, unknown>>): Set<string> {
@@ -27915,7 +27944,10 @@ async function runSweepPinned(
       await readRefreshHistory(pr);
       const refreshKey = `${pr.prNumber}@${pr.headSha}`;
       const prior = currentRows.findLast(row => (row.step === BASE_FIXED_REFRESH_STEP || row.step === BASE_RED_REFRESH_STEP) &&
-        row.pr_number === pr.prNumber && row.head_sha === pr.headSha);
+        row.pr_number === pr.prNumber && row.head_sha === pr.headSha && !refreshSpentNothing(row));
+      // W1-T17068: a surface that presses nothing leaves a skipped head to the pass that takes it, unless this main's trial merge refused it.
+      if (prior === undefined && !deps.updateBranch && baseRedHistory.skipped.has(refreshKey) && !baseRedHistory.refreshed.has(refreshKey) &&
+          !refusedClearances.has(refreshClearanceKey(pr.prNumber, pr.headSha, mainTipSha, fixedFiles))) return;
       let outcome = typeof prior?.outcome === "string" ? prior.outcome : undefined;
       const refreshed = (refreshOutcome: string) => {
         const row = { pr_number: pr.prNumber, ...fields,
@@ -27933,7 +27965,7 @@ async function runSweepPinned(
         if (clearance.refresh && refreshAdmission.hold(admit) !== undefined) return;
         if (clearance.refresh) {
           await refreshAdmission.enter({ ...admit, settle: (verdict) => { if ("outcome" in verdict && (verdict.outcome === "updated" || verdict.outcome === "head-moved")) refreshed(verdict.outcome); },
-            refresh: () => pressRefresh(pr, admit.row, (done) => { if (done !== UPDATE_BRANCH_HELD_BY_REVIEW) baseRedHistory.refreshed.add(refreshKey); recordRefresh(pr, checks, fixedFiles, done); }) });
+            refresh: () => pressRefresh(pr, admit.row, (done) => { if (!refreshSpentNothing({ outcome: done })) baseRedHistory.refreshed.add(refreshKey); recordRefresh(pr, checks, fixedFiles, done); }) });
           return;
         }
         refreshAdmission.refuse(admit, clearance.evidence);
@@ -28657,7 +28689,9 @@ async function runSweepPinned(
     for (const [key, evidence] of refusedRefreshClearancesFromLedger(rows)) {
       if (!refusedClearances.has(key)) refusedClearances.set(key, evidence);
     }
-    for (const key of baseRedHistoryFromLedger(rows).refreshed) baseRedHistory.refreshed.add(key);
+    const spent = baseRedHistoryFromLedger(rows);
+    for (const key of spent.refreshed) baseRedHistory.refreshed.add(key);
+    for (const key of spent.skipped) baseRedHistory.skipped.add(key);
     const unread = [...union.unread, ...(union.unclassified ?? [])];
     if ((!union.ok || union.archiveCount === 0) && unread.length === 0) unread.push(dirname(deps.ledgerPath));
     const history = { source: !union.ok || union.archiveCount === 0 || unread.length > 0 ? "unreadable" as const : "union" as const, unread };
@@ -28712,24 +28746,28 @@ async function runSweepPinned(
     postRefreshHeadReader(deps));
   const admissionReasons = new Map<number, string>();
   const clearedRefreshKeys = new Set(ledgerLines.flatMap((row) => row.step === REFRESH_CLEARANCE_STEP && row.refresh === true
-    ? [`${String(row.pr_number)}@${String(row.head_sha)}@${String(row.main_sha)}`] : []));
+    ? [refreshClearanceKey(Number(row.pr_number), String(row.head_sha), String(row.main_sha), Array.isArray(row.test_files) ? row.test_files as string[] : [])] : []));
   const refreshUnwired = `the branch refresh is unwired on this surface (${deps.dryRun ? "dry run" : deps.repairAdmissionSurface === "light" ? "light pass" : "no updateBranch"})`;
   // W1-T12945: a light pass's fan-out presses no refresh; it names the head for the pass's whole-snapshot admission.
   const handsRefreshToLightAdmission = !deps.dryRun && !deps.updateBranch && deps.repairAdmissionSurface === "light";
+  const handOffHold = (pr: OpenPrView) => baseRedHistory.skipped.has(`${pr.prNumber}@${pr.headSha}`)
+    ? `${LIGHT_REFRESH_HANDOFF_HOLD}, whose last value test skipped it for this head's CI` : LIGHT_REFRESH_HANDOFF_HOLD;
   const heldSinceMs = (pr: OpenPrView): number => {
     const since = baseRedHistory.heldSince.get(`${pr.prNumber}@${pr.headSha}`) ?? Date.parse(priorBlockerByPr.get(pr.prNumber)?.since ?? "");
     return Number.isFinite(since) ? since : Infinity;
   };
-  /** W1-T9595: a held head is assessed once per head and main; a candidate is assessed as before. */
+  /** W1-T9595: a held head is assessed once per head, main and red; a candidate is assessed as before.
+   *  W1-T17068: so is a skipped head, which is seen again on every pass until its CI ends. */
   const admissionClearance = async (pr: OpenPrView, arm: RefreshArm, checks: readonly string[], files: readonly string[], mainSha: string) =>
-    refreshAdmission.holding() && clearedRefreshKeys.has(`${pr.prNumber}@${pr.headSha}@${mainSha}`)
+    (refreshAdmission.holding() || baseRedHistory.skipped.has(`${pr.prNumber}@${pr.headSha}`)) &&
+      clearedRefreshKeys.has(refreshClearanceKey(pr.prNumber, pr.headSha, mainSha, files))
       ? { refresh: true as const } : assessRefresh(pr, arm, checks, files, mainSha);
   const pressRefresh = async (pr: OpenPrView, row: LedgerLine, after?: (outcome: string) => void): Promise<string> => {
     let outcome: string;
     // W1-T7735: an admitted repair still consults the value test per head; CI in flight holds it.
-    try { outcome = await repairRefreshAllowed(pr, "base-red", REFRESH_ADMISSION_FORCED_BY) ? await deps.updateBranch!(pr) : "value-skip"; }
+    try { outcome = await repairRefreshAllowed(pr, "base-red", REFRESH_ADMISSION_FORCED_BY) ? await deps.updateBranch!(pr) : REFRESH_VALUE_SKIP; }
     catch (error) { outcome = `error: ${String((error as Error)?.message ?? error)}`; }
-    appendLine(deps.ledgerPath, { ...row, outcome, forced_by: REFRESH_ADMISSION_FORCED_BY });
+    if (refreshRowOwed(baseRedHistory.skipped, pr, outcome)) appendLine(deps.ledgerPath, { ...row, outcome, forced_by: REFRESH_ADMISSION_FORCED_BY });
     after?.(outcome);
     return outcome;
   };
@@ -32922,6 +32960,10 @@ async function runSweepPinned(
                   : "escalated";
                 extraDisposedFields = { metadata_red_checks: metadataChecks, metadata_repair_outcome: outcome };
                 if (!result.notMetadata && !proofRepairRoute) {
+                  if (result.repaired && metadataChecks.length === 1 && metadataChecks[0] === "acceptance-author-gate") {
+                    disposition = "wait";
+                    reason = `plan repair (metadata): ${result.reason}; awaiting the gate's verdict on the repaired body`;
+                  }
                   if (!result.repaired) {
                     await deps.escalate(
                       pr,
@@ -33128,10 +33170,10 @@ async function runSweepPinned(
                   const check = baseRed.check;
                   const admit = { pr, arm: "base-red" as const, heldSinceMs: heldSinceMs(pr), row: { ...row, step: BASE_RED_REFRESH_STEP } };
                   if ((await readRefreshHistory(pr)).source === "unreadable") {
-                    // A handed head is assessed once per head and main, like a head the admission holds.
-                    const clearance = handOff && clearedRefreshKeys.has(`${pr.prNumber}@${pr.headSha}@${mainSha}`) ? { refresh: true as const }
-                      : await admissionClearance(pr, "base-red", (pr.ciFailures ?? []).map(failure => failure.name),
-                        baseReproductionFiles(pr.ciFailures ?? []), mainSha);
+                    // A handed head is assessed once per head, main and red, like a head the admission holds.
+                    const redFiles = baseReproductionFiles(pr.ciFailures ?? []);
+                    const clearance = handOff && clearedRefreshKeys.has(refreshClearanceKey(pr.prNumber, pr.headSha, mainSha, redFiles)) ? { refresh: true as const }
+                      : await admissionClearance(pr, "base-red", (pr.ciFailures ?? []).map(failure => failure.name), redFiles, mainSha);
                     if (!clearance.refresh) {
                       if (!handOff) refreshAdmission.refuse(admit, clearance.evidence);
                       standDownReason = `base red refresh refused: ${clearance.evidence} — ${clearance.reason}`;
@@ -33143,11 +33185,11 @@ async function runSweepPinned(
                       ...(Number.isFinite(admit.heldSinceMs) ? { held_since: clockFromMillisFn(() => admit.heldSinceMs).iso() } : {}),
                       refresh_row: { ...admit.row, cause: BASE_RED_MAIN_GREEN_CAUSE } } };
                   }
-                  const held = handOff ? LIGHT_REFRESH_HANDOFF_HOLD : refreshAdmission.hold(admit);
+                  const held = handOff ? handOffHold(pr) : refreshAdmission.hold(admit);
                   if (held === undefined) {
                     await refreshAdmission.enter({ ...admit, refresh: () => pressRefresh(pr, admit.row),
                       settle: (verdict) => admissionReasons.set(pr.prNumber, "outcome" in verdict
-                        ? `base red: ${check} was held while main was red; main is green at ${mainSha}, so the branch refresh was requested (${verdict.outcome}) — no fix dispatched`
+                        ? `base red: ${check} was held while main was red; main is green at ${mainSha}, ${verdict.outcome === REFRESH_VALUE_SKIP ? `but ${REFRESH_SKIP_HOLD}` : `so the branch refresh was requested (${verdict.outcome})`} — no fix dispatched`
                         : `base red: ${check} was held while main was red; main is green, but ${verdict.hold} — no fix dispatched`) });
                     standDownReason = `base red: ${check} was held while main was red; main is green at ${mainSha} — queued for refresh admission, no fix dispatched`;
                     break;
@@ -33543,7 +33585,7 @@ async function runSweepPinned(
                 // W1-T13156: a light pass assesses the head, presses nothing, and names it for the pass's one admission.
                 const handOff = handsRefreshToLightAdmission && refreshable && fixedOnMain;
                 const clearance = refreshable && (deps.updateBranch || handOff)
-                  ? (handOff && clearedRefreshKeys.has(`${pr.prNumber}@${pr.headSha}@${mainTipSha}`) ? { refresh: true as const }
+                  ? (handOff && clearedRefreshKeys.has(refreshClearanceKey(pr.prNumber, pr.headSha, mainTipSha, reproductionFiles)) ? { refresh: true as const }
                     : await admissionClearance(pr, arm, refreshChecks, reproductionFiles, mainTipSha)) : undefined;
                 if (clearance?.refresh === false && !handOff) refreshAdmission.refuse(admit, clearance.evidence);
                 if (refreshable && clearance?.refresh !== false) {
@@ -33555,12 +33597,12 @@ async function runSweepPinned(
                       ...(Number.isFinite(admit.heldSinceMs) ? { held_since: clockFromMillisFn(() => admit.heldSinceMs).iso() } : {}),
                       refresh_row: { ...admit.row, cause: BASE_FIXED_MAIN_CAUSE } } };
                   }
-                  const held = handOff ? LIGHT_REFRESH_HANDOFF_HOLD : clearance === undefined ? refreshUnwired : refreshAdmission.hold(admit);
+                  const held = handOff ? handOffHold(pr) : clearance === undefined ? refreshUnwired : refreshAdmission.hold(admit);
                   if (held === undefined) {
                     await refreshAdmission.enter({ ...admit,
-                      refresh: () => pressRefresh(pr, admit.row, (outcome) => { if (outcome !== UPDATE_BRANCH_HELD_BY_REVIEW) baseRedHistory.refreshed.add(key); recordRefresh(pr, refreshChecks, reproductionFiles, outcome); }),
+                      refresh: () => pressRefresh(pr, admit.row, (outcome) => { if (!refreshSpentNothing({ outcome })) baseRedHistory.refreshed.add(key); recordRefresh(pr, refreshChecks, reproductionFiles, outcome); }),
                       settle: (verdict) => admissionReasons.set(pr.prNumber, "outcome" in verdict
-                        ? `${clearText}; branch refresh requested (${verdict.outcome}) — no fix dispatched${fixedOnMain ? " or strike spent" : ""}`
+                        ? `${clearText}; ${verdict.outcome === REFRESH_VALUE_SKIP ? REFRESH_SKIP_HOLD : `branch refresh requested (${verdict.outcome})`} — no fix dispatched${fixedOnMain ? " or strike spent" : ""}`
                         : `${clearText}; ${verdict.hold} — no fix dispatched`) });
                   }
                   standDownReason = `${clearText}; ${held ?? "queued for refresh admission"} — no fix dispatched`;
@@ -36328,11 +36370,14 @@ export async function runLightPassRefreshAdmission(
     const waiting = (last !== undefined && Array.isArray(last.waiting) ? last.waiting as Array<Record<string, unknown>> : [])
       .filter((held) => typeof (held.refresh_row as { cause?: unknown } | null | undefined)?.cause !== "string");
     if ((waiting.length === 0 && handOffs.length === 0) || reading.signal === "waiting" || mainLatestRunFromLedger(ledgerLines)?.state === "red") return [];
-    const refreshed = baseRedHistoryFromLedger(ledgerLines).refreshed;
+    const { refreshed, skipped } = baseRedHistoryFromLedger(ledgerLines);
     const byNumber = new Map(openPrs.map((pr) => [pr.prNumber, pr]));
     const admission = createRefreshAdmission(reading, "light", undefined,
       postRefreshHeadReader(deps));
     let valueGate: Promise<RefreshValueGate> | undefined;
+    const valueAllows = async (pr: OpenPrView, path: RefreshPath, forcedBy: string): Promise<boolean> =>
+      (await (valueGate ??= buildRefreshValueGate(deps, openPrs, ledgerLines, clockFromMillisFn(deps.now).now(), appendLine))).settle(
+        { prNumber: pr.prNumber, prUrl: pr.prUrl, headSha: pr.headSha, ...(pr.taskId === undefined ? {} : { taskId: pr.taskId }) }, pr, path, undefined, forcedBy);
     // W1-T5939: an Actions incident holds every refresh, so a handed head waits it out.
     const incident = handOffs.length === 0 || deps.readActionsStatusSummary === undefined ? undefined : await Promise.resolve()
       .then(() => deps.readActionsStatusSummary!()).then((summary) => classifyActionsIncident(summary), (error) => unreadableActionsIncident(error));
@@ -36349,18 +36394,16 @@ export async function runLightPassRefreshAdmission(
         let outcome: string;
         try {
           // W1-T7735: the value test every repair refresh takes; CI in flight at this head holds the press.
-          const gate = await (valueGate ??= buildRefreshValueGate(deps, openPrs, ledgerLines, clockFromMillisFn(deps.now).now(), appendLine));
-          const allowed = await gate.settle({ prNumber: pr.prNumber, prUrl: pr.prUrl, headSha: pr.headSha, ...(pr.taskId === undefined ? {} : { taskId: pr.taskId }) },
-            pr, ownRecord ? "plan-repair" : "base-red", undefined, forcedBy);
+          const allowed = await valueAllows(pr, ownRecord ? "plan-repair" : "base-red", forcedBy);
           // Claim before the press, as the full surface does: a crash or a partial refresh never retries this head.
           if (allowed && noCommit) appendLine(deps.ledgerPath, row);
-          outcome = allowed ? await updateBranch(pr) : "value-skip";
+          outcome = allowed ? await updateBranch(pr) : REFRESH_VALUE_SKIP;
         } catch (error) { outcome = `error: ${String((error as Error)?.message ?? error)}`; }
         // The one record per head and cause. W1-T9232's refresh has no value test of its own, so a value-skip there
-        // pressed nothing and spends nothing; a base-red value-skip is recorded, as the full pass records it.
+        // pressed nothing and spends nothing; a base-red value-skip is recorded once per head, as the full pass records it.
         if (noCommit) {
-          if (outcome !== "value-skip") appendLine(deps.ledgerPath, { ...row, outcome, no_commit_refresh_outcome: outcome, forced_by: forcedBy });
-        } else if (!ownRecord || outcome !== "value-skip") appendLine(deps.ledgerPath, { ...row, outcome, forced_by: forcedBy });
+          if (outcome !== REFRESH_VALUE_SKIP) appendLine(deps.ledgerPath, { ...row, outcome, no_commit_refresh_outcome: outcome, forced_by: forcedBy });
+        } else if (ownRecord ? outcome !== REFRESH_VALUE_SKIP : refreshRowOwed(skipped, pr, outcome)) appendLine(deps.ledgerPath, { ...row, outcome, forced_by: forcedBy });
         return outcome;
       } });
     }
@@ -36373,10 +36416,13 @@ export async function runLightPassRefreshAdmission(
         row: { ...(row as LedgerLine), run_id: deps.runId, surface: "light" } };
       await admission.enter({ ...admit, settle: () => {}, refresh: async () => {
         let outcome: string;
-        recordForcedRefresh(deps, pr, REFRESH_ADMISSION_FORCED_BY); // W1-T7735: the repair still writes its decision row
-        try { outcome = await updateBranch(pr); }
-        catch (error) { outcome = `error: ${String((error as Error)?.message ?? error)}`; }
-        appendLine(deps.ledgerPath, { ...admit.row, outcome, forced_by: REFRESH_ADMISSION_FORCED_BY });
+        // W1-T17068: a head whose press was skipped goes back through the value test, which still sees a run at that head.
+        const wasSkipped = skipped.has(`${pr.prNumber}@${pr.headSha}`);
+        if (!wasSkipped) recordForcedRefresh(deps, pr, REFRESH_ADMISSION_FORCED_BY); // W1-T7735: the repair still writes its decision row
+        try {
+          outcome = !wasSkipped || await valueAllows(pr, "base-red", REFRESH_ADMISSION_FORCED_BY) ? await updateBranch(pr) : REFRESH_VALUE_SKIP;
+        } catch (error) { outcome = `error: ${String((error as Error)?.message ?? error)}`; }
+        if (refreshRowOwed(skipped, pr, outcome)) appendLine(deps.ledgerPath, { ...admit.row, outcome, forced_by: REFRESH_ADMISSION_FORCED_BY });
         return outcome;
       } });
     }
