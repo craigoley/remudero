@@ -1574,6 +1574,12 @@
       "grepHint": "W1-T16172 authoritative task record"
     },
     {
+      "path": "docs/research/w1-t9071-sandbox-recycle-action-failure.md",
+      "title": "W1-T9071 sessions-action test failure in the sandbox",
+      "summary": "CAUSE: `rsync` was missing from the sandbox's `PATH`. The action printed `codex-sessions-to-data-disk: FAILED: copy into <fixture>/data-disk/codex-sessions` an…",
+      "grepHint": "W1-T9071 sessions-action test failure in the sandbox"
+    },
+    {
       "path": "docs/research/what-core-holds-for-one-operator.md",
       "title": "What public core holds for one operator, who reads it, and where it moves",
       "summary": "Recon for W1-T13729. Read at core `origin/main` eb79fd765. Nothing was changed, filed or pushed.",
