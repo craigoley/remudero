@@ -120,6 +120,14 @@ const whole = shard("whole", REPORTS.map((report, index) => index !== 2 ? report
 }));
 writeFileSync(join(whole, "rmd-v8-children-9-1797400000000.json"),
   JSON.stringify({ format: "rmd-v8-child-suites-v1", suite: SPAWNER, reports: ["coverage-3-1797400000000-0.json"] }));
+
+/** tsx compiles two modules of one directory as CommonJS: both maps name one `<define:import.meta>`, with a text each. */
+const DEFINE = pathToFileURL(join(root, "<define:import.meta>")).href;
+function planting(report: Report, text: string | null): Report {
+  const copy = structuredClone(report);
+  Object.assign(probeMap(copy)!, { sources: [DEFINE], sourcesContent: [text] });
+  return copy;
+}
 const SINGLE_RUNS = ["0:1:4", "1:2:4", "2:3:4", "3:4:4"];
 
 test("W1-T17138 criterion 1: a shard's reports are translated side by side, one run each, and merge to the single pass's LCOV", () => {
@@ -164,6 +172,22 @@ test("W1-T17138 criterion 2: invariant one-corpus-per-shard, the folded parts ar
   assert.ok(nativeHits.hits.some(([line]) => probe.ignored.includes(line - 1)));
 });
 
+test("W1-T17138 criterion 2: a generated source that two reports give different text keeps the single pass's first text", () => {
+  const longer = PROBE_SOURCE.replace("{", "{ // the other module's text");
+  for (const [name, texts] of [["longer-second", [PROBE_SOURCE, longer]], ["longer-first", [longer, PROBE_SOURCE]]] as const) {
+    const raw = shard(name, [native, planting(mapped, texts[0]), planting(mappedAgain, texts[1]), idle]);
+    const single = pack(raw, 1);
+    const parted = pack(raw, 4);
+    assert.equal(parted.status, 0, parted.stderr);
+    assert.doesNotMatch(parted.stderr, /in one pass/);
+    assert.match(parted.stdout, / parts=4 /);
+    assert.deepEqual(corpus(parted.output), corpus(single.output));
+    assert.equal(lcov(parted.output), lcov(raw));
+    const define = corpus(parted.output).lines.find((line: { url: string }) => line.url === DEFINE);
+    assert.equal(define.source, texts[0]);
+  }
+});
+
 test("W1-T17138 criterion 3: invariant an-unfoldable-part-never-ships, the single pass answers and says why", () => {
   const answersAsOnePass = (raw: string, over: Parameters<typeof pack>[2], why: RegExp) => {
     const reference = corpus(pack(raw, 1).output);
@@ -186,6 +210,11 @@ test("W1-T17138 criterion 3: invariant an-unfoldable-part-never-ships, the singl
   } finally {
     writeFileSync(join(root, PROBE), PROBE_SOURCE);
   }
+
+  // The first report's map carries no text, so Node reads the file; the parts were told the second report's text.
+  writeFileSync(join(root, "<define:import.meta>"), PROBE_SOURCE);
+  answersAsOnePass(shard("text-on-disk", [planting(mapped, null), planting(mappedAgain, `// moved\n${PROBE_SOURCE}`), native, idle]), {},
+    /premapped in one pass: the parts were given the wrong first text for .*define:import\.meta/);
 
   const broken = shard("broken", REPORTS);
   writeFileSync(join(broken, "coverage-2-1797400000000-0.json"), "{");

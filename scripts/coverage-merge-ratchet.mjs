@@ -456,13 +456,15 @@ function addRecordedDrops(record, counts, file) {
  * the same pinned-Node lines with its own translation writes, and the merge raises a line to the
  * highest count any one process gave it. It never lowers one.
  */
-function recordLineState(coverage) {
+function recordLineState(coverage, firstTexts = new Map()) {
   const lineState = new Map();
+  const ownTexts = {};
   let reportWrites;
   const getLines = coverage.getLines.bind(coverage);
   coverage.getLines = (url, source) => {
-    const lines = getLines(url, source);
+    const lines = getLines(url, firstTexts.get(url) ?? source);
     if (lines && !lineState.has(url)) {
+      if (firstTexts.has(url)) ownTexts[url] = source;
       const written = new Map();
       const ignored = new Set();
       lineState.set(url, { source: lines.map(line => line.src).join(''), written, ignored, lines });
@@ -500,7 +502,7 @@ function recordLineState(coverage) {
       reportWrites = undefined;
     }
   };
-  return { lineState, mapReport };
+  return { lineState, ownTexts, mapReport };
 }
 
 /** The largest V8 offset a raw script's whole-script ranges reach: its generated extent. */
@@ -813,7 +815,7 @@ function finishPremappedCorpus(outputDirectory, stem, maxChunkBytes, counts, def
  * so folding a shard locally could reorder or drop ranges. The aggregator merges the translated
  * reports in exactly the order it would have produced them itself.
  */
-export function writePremappedCoverageDirectories(directories, outputDirectory, { maxChunkBytes = CHUNK_BYTES, chosen } = {}) {
+export function writePremappedCoverageDirectories(directories, outputDirectory, { maxChunkBytes = CHUNK_BYTES, chosen, firstTexts } = {}) {
   if (directories.length === 0) throw new Error('at least one raw coverage directory is required');
   assertPinnedNodeVersion();
   if (!Number.isSafeInteger(maxChunkBytes) || maxChunkBytes < 1024 || maxChunkBytes > CHUNK_BYTES) throw new Error('invalid coverage chunk byte bound');
@@ -825,7 +827,7 @@ export function writePremappedCoverageDirectories(directories, outputDirectory, 
     const stem = `${process.pid}-${Date.now()}`;
     const newCoverage = () => newTestCoverage(loadTestCoverage(), { cwd: process.cwd(), excludeGlobs: ['test/**'], includeGlobs: undefined, sourceMaps: true });
     const mapper = newCoverage();
-    const { lineState, mapReport } = recordLineState(mapper);
+    const { lineState, ownTexts, mapReport } = recordLineState(mapper, firstTexts);
     // A native script's lines come from disk at the merge, so a separate reader keeps them out of the line records.
     const reader = newCoverage();
     const processHits = processLineHitCollector((url) => lineState.get(url)?.lines ?? reader.getLines(url), (url) => mapper.shouldSkipFileCoverage(url));
@@ -847,7 +849,7 @@ export function writePremappedCoverageDirectories(directories, outputDirectory, 
     // One part of a shard may hold only reports the merge skips; the fold refuses a shard where every part does.
     if (reportCount === 0 && !chosen) throw new Error('raw coverage premapping produced no source records');
     mapped.flush();
-    const counts = { rawFileCount: bytes.rawFileCount, reportCount, droppedRepeatInstances: bytes.droppedRepeatInstances };
+    const counts = { rawFileCount: bytes.rawFileCount, reportCount, droppedRepeatInstances: bytes.droppedRepeatInstances, ...(chosen ? { ownTexts } : {}) };
     return finishPremappedCorpus(outputDirectory, stem, maxChunkBytes, counts, definePlanters, mapped.chunks, lineState, processHits.records());
   } finally { closeSync(fd); unlinkSync(lock); }
 }
@@ -886,15 +888,39 @@ function chosenRun(directories, spec) {
 }
 
 /**
+ * The text the single pass would read first for each `<define:...>` source. Two modules of one directory compiled as
+ * CommonJS plant one such URL with a text each, and Node places every later count on the first text it saw, so each
+ * part is told that text. {@link foldPremappedParts} checks it against what the earliest part really read.
+ */
+function firstDefineTexts(files) {
+  const texts = new Map();
+  const coverage = newTestCoverage(loadTestCoverage(), { cwd: process.cwd(), excludeGlobs: ['test/**'], includeGlobs: undefined, sourceMaps: true });
+  for (const file of files) {
+    const source = readCoverageSource(file);
+    if (!source.includes('%3Cdefine:') && !source.includes('<define:')) continue;
+    const report = JSON.parse(source);
+    for (const { url } of retainDescribedScripts(report.result ?? [], report['source-map-cache'], { droppedRepeatInstances: 0 })) {
+      const { sources = [], sourcesContent = [] } = report['source-map-cache']?.[url]?.data ?? {};
+      if (coverage.shouldSkipFileCoverage(url)) continue;
+      for (const [index, name] of sources.entries()) {
+        if (CACHED_DEFINE_SOURCE.test(name) && sourcesContent[index] != null && !texts.has(name)) texts.set(name, sourcesContent[index]);
+      }
+    }
+  }
+  return texts;
+}
+
+/**
  * Fold parts of one shard, in report order, into the line state and hit records the single pass keeps: the first text
  * seen for a file, the last count written to a line, and the most hits one process gave a line that is not ignored.
  * Counts and offsets mean one text only, so parts that read different text for a file throw. Pinned Node marks a
  * file's ignored lines once, from its first text, so parts that agree on the text agree on those too.
  */
-function foldPremappedParts(parts) {
+function foldPremappedParts(parts, firstTexts) {
   const lineState = new Map();
-  for (const { lines } of parts) for (const { url, source, written, ignored } of lines) {
+  for (const { lines, manifest } of parts) for (const { url, source, written, ignored } of lines) {
     const kept = lineState.get(url);
+    if (!kept && firstTexts.has(url) && manifest.ownTexts[url] !== source) throw new Error(`the parts were given the wrong first text for ${url}`);
     if (!kept) { lineState.set(url, { source, written: new Map(written), ignored: new Set(ignored) }); continue; }
     if (kept.source !== source) throw new Error(`two parts read different text for ${url}`);
     for (const [index, count] of written) kept.written.set(index, count);
@@ -945,13 +971,15 @@ export async function writePremappedCoverageInParts(directories, outputDirectory
   let reason;
   try {
     const partDirectories = runs.map((_, index) => join(work, String(index)));
+    const firstTexts = firstDefineTexts(files), textsFile = join(work, 'first-texts.json');
+    writeFileSync(textsFile, JSON.stringify([...firstTexts]));
     const settled = await Promise.allSettled(runs.map(([start, end], index) => promisify(execFile)(process.execPath, [
-      ...process.execArgv, fileURLToPath(import.meta.url), '--premap-output', partDirectories[index], '--premap-run', `${start}:${end}:${files.length}`, ...directories,
+      ...process.execArgv, fileURLToPath(import.meta.url), '--premap-output', partDirectories[index], '--premap-run', `${start}:${end}:${files.length}`, '--premap-texts', textsFile, ...directories,
     ])));
     const failed = settled.find(({ status }) => status === 'rejected');
     if (failed) throw new Error(`a part failed: ${String(failed.reason.stderr || failed.reason.message).trim().split('\n').at(-1)}`);
     const read = partDirectories.map(readPremappedPart);
-    const { lineState, hitRecords } = foldPremappedParts(read);
+    const { lineState, hitRecords } = foldPremappedParts(read, firstTexts);
     const sum = (key) => read.reduce((total, { manifest }) => total + manifest[key], 0);
     const counts = { rawFileCount: sum('rawFileCount'), reportCount: sum('reportCount'), droppedRepeatInstances: sum('droppedRepeatInstances') };
     if (counts.reportCount === 0) throw new Error('no part kept a report');
@@ -1147,6 +1175,7 @@ export async function main(argv) {
       'premap-output': { type: 'string' },
       'premap-parts': { type: 'string' },
       'premap-run': { type: 'string' },
+      'premap-texts': { type: 'string' },
       'impact-map': { type: 'string' },
       sha: { type: 'string' },
       'source-root': { type: 'string' },
@@ -1175,7 +1204,9 @@ export async function main(argv) {
     const { rawFileCount, reportCount, lineFileCount, hitFileCount, output, premappedBytes, droppedRepeatInstances, parts = 1, singlePassReason } =
       run === undefined
         ? await writePremappedCoverageInParts(positionals, values['premap-output'], values['premap-parts'] === undefined ? {} : { parts: Number(values['premap-parts']) })
-        : writePremappedCoverageDirectories(positionals, values['premap-output'], { chosen: chosenRun(positionals, run) });
+        : writePremappedCoverageDirectories(positionals, values['premap-output'], {
+            chosen: chosenRun(positionals, run), firstTexts: new Map(JSON.parse(readFileSync(values['premap-texts'], 'utf8'))),
+          });
     if (singlePassReason) console.error(`coverage-merge-ratchet: premapped in one pass: ${singlePassReason}`);
     console.log(
       `coverage-merge-ratchet: premapped ${positionals.length} raw shard(s), ${rawFileCount} V8 file(s), ` +
