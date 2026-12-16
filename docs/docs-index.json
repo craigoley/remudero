@@ -170,6 +170,12 @@
       "grepHint": "Remudero — Codebase Audit (fresh-eyes recon, bugs and technical debt)"
     },
     {
+      "path": "docs/audits/recon-green-ci-exposures.md",
+      "title": "Measure green CI exposure without treating PR existence as evidence",
+      "summary": "A PR is exposed only when a named required check is observed green at a specific head SHA.",
+      "grepHint": "Measure green CI exposure without treating PR existence as evidence"
+    },
+    {
       "path": "docs/audits/scout-test-only-rewrite-gap.md",
       "title": "Scout test-only rewrite gap: bounded diagnosis",
       "summary": "The historical rewrite refusal is identified as `design-invariant-proof`; the current live",
