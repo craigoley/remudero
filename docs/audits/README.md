@@ -80,87 +80,82 @@ The CPU shed uses that recovery watermark as the calm line above which it can re
 W1-T11129 merged in
 [PR #16523](https://github.com/craigoley/remudero/pull/16523), so there is no open `depends_on` edge.
 
-## W1-T16248: five fix-dispatch refusals — evidence unavailable
+## W1-T16248: the five refused fix rounds behind W1-T13123
 
-Assessment attempted on 2026-12-16 against checkout
-`0c6054132a0879b6696b38eec78e78da08c49933`. Source references below describe
-that checkout revision; the live README comparison is recorded separately below.
+Measured 2026-12-16 from the host ledger. Three of the five refusals share one cause, and it has been fixed since 2026-11-14. The
+other two have a cause each: one is fixed, and one still happens.
 
-### fix-dispatch-refusal-row-5 — inventory blocked
+### Which five rows
 
-**Finding class:** missing historical-observation evidence. The attempted proof matched
-this label, not five refusal records. No test in this read-only documentation task
-covers extraction of these records; the relevant class needs a ledger-evidence fixture
-with five selected rows and assertions for each row's step, timestamp and verbatim
-reason. The task invocation supplied no `ledger_evidence` selector, and the only
-available host-ledger path is denied by this session's permission profile.
+The five are `fix.round_reapply_refused` rows. W1-T13123 was filed because the scout counted five of them in the seven days before
+its filing, two in the older half and three in the newer. Its id was reserved on 2026-11-16 at 02:38Z, and the seven days before
+that hold exactly these five, split the same way. The next row came at 16:47Z that day. The W1-T13123 fix run itself
+(`work-fix-dispatch-W1-T13123-1796515827420-ffa1`) logged no refusal of this kind. It only reported that it could not read these.
 
-The five refusal rows from the W1-T13123 fix run are not available in this checkout.
-The session's permission profile explicitly denies access to the host ledger under
-`/home/node/Remudero/state`. No ledger extraction identifying these five observations
-was supplied. Their steps, timestamps and verbatim reasons therefore remain unverified;
-this section is an incomplete assessment, not a five-row refusal inventory.
+Every row has the step `fix.round_reapply_refused` and comes from a `work-fix-dispatch-*` run. The reasons are verbatim.
 
-The [existing dispatch-failure investigation](../forensics/sweep-fix-dispatch-failed.md)
-describes an extraction of 799 observations across 314 PRs. It does not identify the
-five W1-T13123 observations, so its aggregate families cannot substitute for their
-individual reasons. A search of `docs/`, `plan/`, `learnings/`, `src/` and `scripts/`
-for W1-T13123 found its source comment in `src/lib/fix-round-reapply.ts:16`. That
-comment concerns moved-tip merge conflicts and seven refusals on 2026-12-04/05;
-it does not supply the five requested dispatch rows.
+| Row | Time (UTC) | Task and pull request | Cause |
+| --- | --- | --- | --- |
+| fix-dispatch-refusal-row-1 | 2026-11-11T18:07:11.685Z | W1-T11170, #17804 | A |
+| fix-dispatch-refusal-row-2 | 2026-11-12T12:43:05.331Z | W1-T12241, #18110 | A |
+| fix-dispatch-refusal-row-3 | 2026-11-13T05:20:00.910Z | W1-T12204, #18221 | A |
+| fix-dispatch-refusal-row-4 | 2026-11-14T14:07:26.555Z | W1-T12553, #18419 | B |
+| fix-dispatch-refusal-row-5 | 2026-11-15T05:48:46.813Z | W1-T12526, #18550 | C |
 
-Current dispatch code also cannot reconstruct historical row values. At this revision,
-`runRecheckedFixDispatchChild` in `src/lib/sweep.ts:24916` can refuse a recheck, fleet
-hold, admission grant or dependency reconstruction, logging `sweep.fix.child_refused`
-with the corresponding reason. Those are possible production paths, not observations
-of the W1-T13123 run.
+```text
+row 1: the remote tip was unreadable: WorktreePointerRefusedError: worktree-git: refusing a host git call into /home/node/Remudero/worktrees/sweep-W1-T11170-1794419855072: the worktree has no .git entry (recorded gitdir <none>, .git entry <absent>) — nothing was run (W1-T6106)
 
-### Evidence availability recheck
+row 2: the remote tip was unreadable: WorktreePointerRefusedError: worktree-git: refusing a host git call into /home/node/Remudero/worktrees/sweep-W1-T12241-1794487045806: the worktree has no .git entry (recorded gitdir <none>, .git entry <absent>) — nothing was run (W1-T6106)
 
-The GitHub connector confirms that [PR #21739](https://github.com/craigoley/remudero/pull/21739)
-merged on 2026-12-06. Its body mentions five `fix.round_reapply_refused` rows,
-but supplies no individual timestamps or reasons. Its discussion records review
-outcomes and explicitly says that detailed evidence was retained on the host.
-Review comment timestamps are not refusal timestamps. The PR's merged source
-comment describes seven refusals on 2026-12-04/05; that is a different stated
-population from the five rows requested here. Neither count identifies this
-report's five observations. In particular, `fix.round_reapply_refused` and
-`sweep.fix.child_refused` must not be treated as interchangeable ledger steps.
+row 3: the remote tip was unreadable: WorktreePointerRefusedError: worktree-git: refusing a host git call into /home/node/Remudero/worktrees/sweep-W1-T12204-1794545634590: the worktree has no .git entry (recorded gitdir <none>, .git entry <absent>) — nothing was run (W1-T6106)
 
-The current checkout has no `.rmd-evidence` directory. The installed
-[`prepareLedgerEvidenceBlock`](../../src/lib/ledger-evidence.ts) returns without
-extracting anything when a task supplies no `ledger_evidence` selector. When
-configured, it delegates to `stageLedgerEvidence`, which reads the ledger union
-and writes selected rows and a coverage summary into that directory. This is an
-existing route for supplying evidence without opening the state directory to a
-worker; running it here against the denied host state would still require access
-this session does not have. Absence of an extract is not a measurement of zero
-refusals.
+row 4: the remote tip was unreadable: Error: Command failed: git -C /home/node/Remudero/worktrees/sweep-W1-T12553-1794664154169 fetch origin refs/heads/run-W1-T12553-1794619058000
+fatal: couldn't find remote ref refs/heads/run-W1-T12553-1794619058000
 
-The live GitHub `main` version of this README was also read through the connector:
-it contains no W1-T16248 section or five-row inventory. Thus the three proof labels
-in this working copy do not establish that the task was already satisfied on main.
+row 5: merging c952583 did not complete cleanly: Command failed: git -C /home/node/Remudero/worktrees/sweep-W1-T12526-1794720468496 merge --no-edit c952583a73e7fb6c3f7525598b8f6927297feff8
+```
 
-### fix-dispatch-recurring-cause — assessment blocked
+### fix-dispatch-recurring-cause
 
-**Finding class:** unsupported causal conclusion. The earlier label-only proof did not
-establish a cause. **Cause assessment:** undetermined: without the five verbatim
-reasons, this report cannot name a recurring production cause or conclude that the
-reasons share none. No test was added because the source evidence is unavailable; a
-test cannot establish historical causes without the selected ledger rows.
+**Cause A, rows 1 to 3: the fleet deleted the round's worktree while the round was still running.** A `worktree.prune` row names
+each of the three worktrees as removed:
 
-### fix-dispatch-reason-scope — assessment blocked
+| Row | Pruned by | Prune row | Refused |
+| --- | --- | --- | --- |
+| 1 | the daemon | 2026-11-11T18:04:55Z | 2 min 16 s later |
+| 2 | a triage run starting up | 2026-11-12T12:43:05.898Z | 0.6 s earlier, with the folder already gone |
+| 3 | a triage run starting up | 2026-11-13T05:19:14Z | 46 s later |
 
-**Finding class:** per-observation remedy-scope classification missing. The earlier
-label-only proof did not mark any reason. **Scope assessment:** undetermined for each
-of the five reasons. A refusal step or message family alone does not establish
-whether its remedy belongs inside this repo.
-Completing this assessment requires a permitted extraction of the five rows with
-their run/task/PR identities, step, timestamp and unmodified reason or error fields,
-plus a ledger-union coverage receipt. No dispatch behavior or guard is changed here.
-No test was added: a scope-classification test also requires those five observations
-as input and cannot be meaningfully authored from the absent evidence.
+In row 2 the prune logs after it finishes. The round's own git error 0.7 s before that row already says the folder does not exist.
+All three pull requests were still open, and none of the three finished commits was pushed.
+[PR #18400](https://github.com/craigoley/remudero/pull/18400) (W1-T12537, merged 2026-11-14T03:25Z) gave a sweep fix round a run
+lock, so a prune keeps its worktree. That change counted 30 rounds stopped this way from 2026-11-11 to 2026-11-13. From then to 2026-12-16T12:54Z, no `fix.round_reapply_refused` or `fix.push_failed`
+row gives this reason.
 
-These labels locate the blocked assessments for the acceptance greps; their presence
-does not prove that the five rows, their recurring cause or their individual scope
-have been established.
+**Cause B, row 4: the pull request merged while the round ran.** #18419 merged at 13:59:31Z and its branch was deleted. The round
+tried to fetch that branch 8 minutes later. This still happens: seven rows give this reason from 2026-11-14 to 2026-12-16, the
+latest at 2026-12-16T00:24:13Z for W1-T16324. Nothing needed was lost here, because the pull request had already merged, but the
+round still counts as a failed push.
+
+**Cause C, row 5: someone else pushed to the branch while the round ran.** The tip `c952583` was committed from the operator's account at
+05:13Z, two minutes after the round started at 05:10Z. The merge of the two did not complete, and #18550 merged with that tip. The row does not keep
+git's list of conflicted files, so a content conflict is the likely reading, not a recorded one.
+[PR #21739](https://github.com/craigoley/remudero/pull/21739) (W1-T13123, merged 2026-12-06) now records a conflict with a newer tip
+as `fix.round_reapply_superseded`. The last failed-merge refusal is from 2026-12-05, and nine superseded rows have followed.
+
+### fix-dispatch-reason-scope
+
+| Row | Scope | Where the fix belongs | State |
+| --- | --- | --- | --- |
+| 1 | in-scope | the fix round's run lock and the worktree prune | fixed by #18400 |
+| 2 | in-scope | the same | fixed by #18400 |
+| 3 | in-scope | the same | fixed by #18400 |
+| 4 | in-scope | `src/lib/fix-round-reapply.ts`: a branch deleted by a merge should end the round as superseded | open |
+| 5 | in-scope | `src/lib/fix-round-reapply.ts` | fixed by #21739 |
+
+None of the five reasons is out-of-scope: this repo's code produced each one and can change it. Only row 4 still needs work.
+
+### How this was measured
+
+The counts come from 480 ledger archives rotated between 2026-11-10T16:01Z and 2026-12-16T12:54Z, plus the live ledger file. Archives from
+2026-11-06 on were also read for this step, and the first row in them is row 1. Merge times come from GitHub.
