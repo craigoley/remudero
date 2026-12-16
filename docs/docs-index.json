@@ -1400,6 +1400,12 @@
       "grepHint": "Ripgrep invocation inside task workers"
     },
     {
+      "path": "docs/scout-garden-filing-failed-recon.md",
+      "title": "Scout filing failures in the symptom census",
+      "summary": "The scheduled scout’s own `scout.garden_filing_failed` rows are excluded from its symptom census.",
+      "grepHint": "Scout filing failures in the symptom census"
+    },
+    {
       "path": "docs/security-merge-policy.md",
       "title": "Exact-head high/critical merge protection",
       "summary": "This is a staged, trusted metadata producer, not a claim that repository protection",
