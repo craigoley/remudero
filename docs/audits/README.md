@@ -88,6 +88,13 @@ that checkout revision; the live README comparison is recorded separately below.
 
 ### fix-dispatch-refusal-row-5 — inventory blocked
 
+**Finding class:** missing historical-observation evidence. The attempted proof matched
+this label, not five refusal records. No test in this read-only documentation task
+covers extraction of these records; the relevant class needs a ledger-evidence fixture
+with five selected rows and assertions for each row's step, timestamp and verbatim
+reason. The task invocation supplied no `ledger_evidence` selector, and the only
+available host-ledger path is denied by this session's permission profile.
+
 The five refusal rows from the W1-T13123 fix run are not available in this checkout.
 The session's permission profile explicitly denies access to the host ledger under
 `/home/node/Remudero/state`. No ledger extraction identifying these five observations
@@ -136,16 +143,23 @@ in this working copy do not establish that the task was already satisfied on mai
 
 ### fix-dispatch-recurring-cause — assessment blocked
 
-**Cause assessment:** undetermined. Neither a recurring production cause nor the
-conclusion that the five reasons share none is established without the actual rows.
+**Finding class:** unsupported causal conclusion. The earlier label-only proof did not
+establish a cause. **Cause assessment:** undetermined: without the five verbatim
+reasons, this report cannot name a recurring production cause or conclude that the
+reasons share none. No test was added because the source evidence is unavailable; a
+test cannot establish historical causes without the selected ledger rows.
 
 ### fix-dispatch-reason-scope — assessment blocked
 
-**Scope assessment:** undetermined for each of the five reasons. A refusal step or
-message family alone does not establish whether its remedy belongs inside this repo.
+**Finding class:** per-observation remedy-scope classification missing. The earlier
+label-only proof did not mark any reason. **Scope assessment:** undetermined for each
+of the five reasons. A refusal step or message family alone does not establish
+whether its remedy belongs inside this repo.
 Completing this assessment requires a permitted extraction of the five rows with
 their run/task/PR identities, step, timestamp and unmodified reason or error fields,
 plus a ledger-union coverage receipt. No dispatch behavior or guard is changed here.
+No test was added: a scope-classification test also requires those five observations
+as input and cannot be meaningfully authored from the absent evidence.
 
 These labels locate the blocked assessments for the acceptance greps; their presence
 does not prove that the five rows, their recurring cause or their individual scope
