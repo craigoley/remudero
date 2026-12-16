@@ -2719,7 +2719,8 @@ function rotateLedgerLocked(
     // strictly enforced either way; this makes "converged" durable rather than a hair's-width pass.
     const opsHoldsByBoot = new Map(keptCandidates.filter(p => p.step === OPS_CATALOG_HOLD_STEP).map(p => [p.json?.run_id, p]));
     const sheddable = keptCandidates.filter((p) => p.step !== OPS_CATALOG_HOLD_STEP && p.step !== "correction.provenance" &&
-      !(p.step === "sweep.disposed" && p.json?.repeat_escalated === true));
+      !(p.step === "sweep.disposed" && p.json?.repeat_escalated === true) &&
+      !(p.json !== undefined && isOpenPrReceiptRow(p.json))); // W1-T17015: an open PR's receipts are never shed.
     const byAge = sheddable.sort((a, b) => (a.tsMs ?? 0) - (b.tsMs ?? 0));
     const stillKept = new Set(keptCandidates);
     for (const victim of byAge) {
