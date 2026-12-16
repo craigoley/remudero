@@ -1270,10 +1270,29 @@ export function selectAffectedSuites(changed: readonly string[], input: Affected
   if (input.files.has(triagePlanDeps) && triagePlanDepsEdges.some((edge) => changedSet.has(edge))) {
     pathReaders.push(triagePlanDeps);
   }
-  // W1-T13796: coverage run 44475554512 (PR #19615) recorded a shard miss that its retry did not recover.
+  // The daemon-loop walk scans all tracked src TypeScript and follows function names across files.
+  // Even a file with no import connection to the daemon can change the census.
   const syncGitLeaf = suitePath("test/no-daemon-loop-path-calls-the-synchronous-worktree-git-leaf.test.ts");
-  const syncGitLeafEdges = ["src/run-task.ts", suitePath("test/deploy-run-freshness-exempt.test.ts")];
-  if (input.files.has(syncGitLeaf) && syncGitLeafEdges.some((edge) => changedSet.has(edge))) {
+  const walksDaemonSource = directImports.get(syncGitLeaf)?.has("test/helpers/daemon-loop-walk.ts");
+  // Retain the original edge and cover the non-source companions of the recorded misses.
+  const syncGitLeafCompanions = [
+    "src/run-task.ts",
+    "docs/proof-dialect.md",
+    "scripts/write-only-ledger-step-baseline.json",
+    suitePath("test/deploy-run-freshness-exempt.test.ts"),
+    suitePath("test/fix-lane/a-fix-round-never-edits-source-to-answer-a-base-inherited-red-step.test.ts"),
+    suitePath("test/learning/a-fix-round-records-the-learnings-its-failure-would-match.test.ts"),
+    suitePath("test/a-main-repair-pr-carries-a-dispatcher-written-acceptance-block.test.ts"),
+    suitePath("test/a-main-repair-proof-is-the-red-suite-never-a-comment-line.test.ts"),
+    suitePath("test/a-red-main-repairs-itself-fix-pr-then-revert-pr.test.ts"),
+    suitePath("test/check-proof-base.test.ts"),
+    suitePath("test/proof-grammar.test.ts"),
+    suitePath("test/review/a-repair-proof-that-passes-at-the-base-is-replaced.test.ts"),
+    suitePath("test/review/a-grep-proof-may-target-a-tracked-extensionless-file.test.ts"),
+    suitePath("test/worker/a-build-without-its-data-stops-instead-of-inventing-it.test.ts"),
+  ];
+  if (input.files.has(syncGitLeaf) &&
+      ((walksDaemonSource && changedSrcTypeScript) || syncGitLeafCompanions.some((edge) => changedSet.has(edge)))) {
     pathReaders.push(syncGitLeaf);
   }
   const daemonClosure = suitePath("test/the-daemon-is-stale-only-when-its-own-closure-changed.test.ts");
