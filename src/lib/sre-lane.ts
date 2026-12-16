@@ -910,16 +910,26 @@ const INTERVENTION_WINDOW_MS = 7 * DAY_MS;
 export const SRE_LANE_FLOW_SLICE = {
   holder: "sre-lane.flow-history",
   steps: [...new Set([...SRE_LANE_DETECTORS.flatMap((d) => [...d.inputs]), ...INTERVENTION_INPUTS])],
+  // No asker looks back further (Idle-capacity, 12 days, the widest), so older rotations are neither read nor held.
+  // OBSERVED 2026-12-16 on the Azure host: the full-history slice held 263,508 rows (99 MB) and 187,349 of its 200,822
+  // cli.invoked rows were over 7 days old.
+  rotationWindowMs: Math.max(INTERVENTION_WINDOW_MS, ...SRE_LANE_DETECTORS.map(flowLookbackMs)),
 };
+
+function flowLookbackMs(detector: FleetFlowDetector): number {
+  return detector.lookbackMs ?? detector.policy.longMs;
+}
 
 /** W1-T13367: the row seam over {@link SreLaneInput.flowHistory}. One pass reads the slice once. Each asker gets the
  *  rows of its own steps and window, as its own union read returns them, and fails with its own text when the slice
- *  is not whole. Undefined with no reader, or for a detector input the slice does not name. */
+ *  is not whole. Undefined with no reader, or for a detector whose input or window the slice does not cover. */
 export function sliceFlowRows(deps: Pick<SreLaneInput, "flowHistory" | "stateDir">, detectors: readonly FleetFlowDetector[]): FleetFlowInput["readRows"] {
   const history = deps.flowHistory;
-  if (!history || !detectors.every((d) => d.inputs.every((input) => SRE_LANE_FLOW_SLICE.steps.includes(input)))) return undefined;
+  if (!history || !detectors.every((d) => flowLookbackMs(d) <= SRE_LANE_FLOW_SLICE.rotationWindowMs &&
+    d.inputs.every((input) => SRE_LANE_FLOW_SLICE.steps.includes(input)))) return undefined;
   let read: Promise<TimedFlowSlice> | undefined;
-  return async (sinceMs, _nowMs, asker) => {
+  return async (sinceMs, nowMs, asker) => {
+    if (nowMs - sinceMs > SRE_LANE_FLOW_SLICE.rotationWindowMs) throw new Error(`${asker.reader} asks further back than the flow history holds`);
     const { slice, times, latest } = await (read ??= history(deps.stateDir).then(timeFlowSlice));
     if (!slice.ok) throw new Error(`${asker.reader} ledger unreadable: ${slice.unread.join(", ")}`);
     // W1-T16869: every row before the first whose running latest time reaches the window is timed before it.

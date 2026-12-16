@@ -134,6 +134,12 @@
       "grepHint": "Open plan PR exposure to head-identity-gate (W1-T9376)"
     },
     {
+      "path": "docs/audits/merge-base-proof-pass-finding.md",
+      "title": "Flagged run 1795056386606: the filed proof and its refusal",
+      "summary": "The ledger identifies W1-T13212 criterion 2 as the refused filed proof. It records",
+      "grepHint": "Flagged run 1795056386606: the filed proof and its refusal"
+    },
+    {
       "path": "docs/audits/merged-without-semantic-review-2026-11-22.md",
       "title": "Code changes that merged without a semantic review, re-reviewed on 2026-11-22",
       "summary": "This audit re-reads the 23 code pull requests that merged on a mechanical-only review pass, and records a verdict for each one against current main.",
@@ -192,6 +198,12 @@
       "title": "Census the scout's trailing-window failure rows and task-citation coverage through the authorized ledger reader",
       "summary": "The daemon's authorized ledger export yielded 19,053 scout-eligible rows across 120 steps.",
       "grepHint": "Census the scout's trailing-window failure rows and task-citation coverage through the authorized ledger reader"
+    },
+    {
+      "path": "docs/audits/stale-proof-refusal-recon.md",
+      "title": "W1-T13194 stale proof refusal",
+      "summary": "Refused proof: The reviewer's host ledger check found zero `pr.open_refused` or `fix.refused` rows for December run `W1-T13194-1796742015744`. The ledger recor…",
+      "grepHint": "W1-T13194 stale proof refusal"
     },
     {
       "path": "docs/audits/w1-t14642-ops-record-verdict.md",
@@ -908,6 +920,12 @@
       "grepHint": "Root-helper codemod rule suite: measured timing (W1-T12080)"
     },
     {
+      "path": "docs/forensics/scope-judged-on-request-record.md",
+      "title": "W1-T15484 fix-round scope acceptance record",
+      "summary": "The W1-T15484 record is present at the locally tracked `remudero-ops`",
+      "grepHint": "W1-T15484 fix-round scope acceptance record"
+    },
+    {
       "path": "docs/forensics/self-sync.md",
       "title": "self-sync.ts forensics",
       "summary": "Measured forensics, incidents and design arguments removed from `src/lib/self-sync.ts` when its",
@@ -1496,6 +1514,12 @@
       "grepHint": "Trace and document the existing escalation close path for sweep reuse"
     },
     {
+      "path": "docs/research/host-janitor-archive-locus.md",
+      "title": "Host janitor and transcript archive placement",
+      "summary": "Source inventory read in the W1-T16504 checkout on 2026-12-16. Citations below name",
+      "grepHint": "Host janitor and transcript archive placement"
+    },
+    {
       "path": "docs/research/model-evidence-program.md",
       "title": "Model evidence program: from fleet work to field trials",
       "summary": "Status: design, 2026-09-25. No trial result, public data transfer, new routing policy, paid call, or merge gate is authorized by this document. The site's `/fi…",
@@ -1578,6 +1602,12 @@
       "title": "Triage relint-unavailable census",
       "summary": "The seven-day replay contains 16 triage rows and one plan row, all caused by deterministic plan validation errors. Moving the seven-day window from the scout r…",
       "grepHint": "Triage relint-unavailable census"
+    },
+    {
+      "path": "docs/research/visual-evidence-inventory.md",
+      "title": "Visual evidence and Design Review inventory",
+      "summary": "Reuse map for the PR screenshot harness, the live Console audit, and the Design Review skill.",
+      "grepHint": "Visual evidence and Design Review inventory"
     },
     {
       "path": "docs/research/w1-t14656-record-location.md",
