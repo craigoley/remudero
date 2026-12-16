@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # W1-T11468: a merge that moves package-lock.json re-primes a seed-linked host checkout. A borrowed
 # layout (a whole-directory symlink or a real install) is never changed: it gets the exact remedy.
+# On a Mac a seed materialization is a clone, not links, so only a marker naming this checkout counts as
+# its own, and an absent node_modules is left alone: a worktree there is primed by whoever cut it.
 # The author precheck prints the same remedy text. This hook never fails the merge.
 set -u
 
 kernel=$(uname -s 2>/dev/null) || exit 0
-[ "$kernel" != Darwin ] || exit 0
 [ -f package-lock.json ] || exit 0
 tool=$(command -v remudero-dependencies 2>/dev/null) || tool="${HOME:-}/.local/bin/remudero-dependencies"
 [ -x "$tool" ] || exit 0
@@ -13,11 +14,18 @@ changed=$(git diff --name-only ORIG_HEAD HEAD -- package-lock.json 2>/dev/null) 
 [ -n "$changed" ] || exit 0
 top=$(git rev-parse --show-toplevel 2>/dev/null) || exit 0
 modules="$top/node_modules"
+own=""
+if [ "$kernel" = Darwin ]; then
+  [ -e "$modules" ] || [ -L "$modules" ] || exit 0
+  grep -qF "\"checkout\":\"$top\"" "$modules/.rmd-dependency-seed.json" 2>/dev/null && own=1
+elif [ -L "$modules/typescript" ]; then
+  own=1
+fi
 
 if [ -L "$modules" ]; then
   echo "post-merge: package-lock.json changed and node_modules is a whole-directory symlink; nothing was changed." >&2
   echo "post-merge: Remedy: rm $modules (the link only: never -r and no trailing slash), then $tool prime $top" >&2
-elif [ -d "$modules" ] && [ ! -L "$modules/typescript" ]; then
+elif [ -d "$modules" ] && [ -z "$own" ]; then
   echo "post-merge: package-lock.json changed and node_modules is a real install; nothing was changed." >&2
   echo "post-merge: Remedy: mv $modules $modules.before-prime (other checkouts may borrow it), then $tool prime $top" >&2
 else
