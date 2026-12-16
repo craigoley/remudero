@@ -1726,6 +1726,7 @@ export function classifyProposal(
 /** The bounded Architect worker's prompt for ONE proposal — a fragment plus the stamp line, nothing else. The worker
  *  has Read/Grep/Glob only, enforced by {@link INBOX_DRAFT_DISALLOWED_TOOLS}. */
 const SCOPE_HINT = "files: — the repo-relative paths this task will touch";
+const LEDGER_EVIDENCE_FORM = "ledger_evidence: {steps: [<exact ledger step names it counts>], window_days: <whole days>}";
 
 /**
  * W1-T2591 — the tools the draft prompt already claims this rung does not have, now enforced.
@@ -2070,6 +2071,8 @@ export function inboxDraftPrompt(proposal: Proposal, currentPlanText: string, ru
     // W1-T11746's design-invariant-proof check (invariantSlugViolations) was stated only by the example below.
     "Every `type: implement` task's design: MUST hold one line `INVARIANT <slug>: <statement>` (slug: a-z, 0-9, -) per prior",
     "behavior it keeps, each mapped by ONE claim `invariant:<slug>` with its own proof, or else the line `NO-INVARIANTS: <reason>`.",
+    `A \`type: recon\` or \`type: diagnose\` task that reads host ledger rows MUST carry \`${LEDGER_EVIDENCE_FORM}\`: its worker cannot`,
+    "read the ledger, and gets only the rows named there. `run_ids: [<run or task id>]` selects the rows that name an id instead.",
     "Every files: path must exist in this checkout or origin/main: confirm with Glob before listing it.",
     "A new file is either test/<folder>/<task-title-slug>.test.ts, where <folder> is the folder placeTest computes from the src modules in files: (see `rmd test-place`; never directly under test/), or declared in design on its own CREATES: <path> line.",
     "A CREATES path is new-file scope only, never the call site of a call-site proof. Every proof must fail on main.",
@@ -2293,6 +2296,16 @@ export const INBOX_DRAFT_FRAGMENT_SCHEMA = {
       },
       origin: { type: "string", minLength: 1 },
       design: { type: "string", minLength: 1 },
+      ledger_evidence: {
+        type: "object",
+        required: ["window_days"],
+        properties: {
+          steps: { type: "array", items: { type: "string", minLength: 1 } },
+          step_pattern: { type: "string", minLength: 1 },
+          run_ids: { type: "array", minItems: 1, items: { type: "string", minLength: 1 } },
+          window_days: { type: "integer", minimum: 1 },
+        },
+      },
     },
     // An implement task without a design always fails invariantSlugViolations, so requiring it here refuses no draft the
     // lint would have passed; other types keep design optional, as the linter does.
@@ -2656,11 +2669,14 @@ function draftPlaceholderViolations(
 function draftLedgerEvidenceViolations(task: import("./plan.js").Task): DraftLintViolation[] {
   if (!["recon", "diagnose"].includes(task.type) || task.ledger_evidence !== undefined) return [];
   const text = [task.title, task.design ?? "", ...(task.acceptance ?? []).map((criterion) => criterion.claim)].join("\n");
-  const readsLedger = /\b(?:ledger\s+(?:rows?|union|window|archives?)|host\s+ledger|openLedgerUnion|ledgerRowsFor)\b/i;
+  const readsLedger = new RegExp([
+    String.raw`\b(?:ledger\s+(?:rows?|union|window|archives?)|(?:host|fleet|core)\s+ledger|live\s+ledger(?!\s+path)`,
+    String.raw`rows?\b[^.;]{0,120}?\bin\s+the\s+ledger|from\s+the\s+ledger|ledger-grep|openLedgerUnion|ledgerRowsFor)\b`,
+  ].join("|"), "i");
   if (!readsLedger.test(text)) return [];
   return [{ check: "draft-ledger-evidence-missing", severity: "block",
     message: `${task.id}: this ${task.type} task measures host ledger rows but names none. A worker cannot read the state directory, ` +
-      "so add `ledger_evidence: {steps: [<exact ledger step names it counts>], window_days: <whole days>}`; the dispatch " +
+      `so add \`${LEDGER_EVIDENCE_FORM}\`; the dispatch ` +
       "extracts those rows into the worker's checkout before it starts" }];
 }
 
