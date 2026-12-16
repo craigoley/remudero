@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { test, type TestContext } from "node:test";
@@ -40,7 +40,7 @@ function fixture(t: TestContext, records: Record<string, string> = {"W1-T1.yaml"
     save();
     const child=spawnSync(process.execPath,["--import",import.meta.resolve("tsx"),join(REPO_ROOT,"src/run-task.ts"),"migration-preview","--public-root",pub.clone.dir,"--public-commit",pubCommit,"--public-repo","fixture/remudero","--ops-root",ops.clone.dir,"--ops-commit",opsCommit,"--ops-repo","fixture/ops",...extra],{
       cwd:pub.clone.dir,encoding:"utf8",timeout:30_000,env:{PATH:`${gitTrap.dir}:${shim.dir}:${process.env.PATH}`,HOME:home,RMD_GH_CACHE_HOME:cache,TMPDIR:tmpdir(),NODE_TEST_CONTEXT:process.env.NODE_TEST_CONTEXT,LANG:"C",GIT_ALLOW_PROTOCOL:"file",GIT_CONFIG_GLOBAL:"/dev/null",GIT_CONFIG_SYSTEM:"/dev/null",RMD_SELF_SYNC_DONE:"1",GIT_CONFIG_COUNT:"2",GIT_CONFIG_KEY_0:`url.${pub.origin.dir}.insteadOf`,GIT_CONFIG_VALUE_0:"https://github.com/fixture/remudero.git",GIT_CONFIG_KEY_1:`url.${ops.origin.dir}.insteadOf`,GIT_CONFIG_VALUE_1:"https://github.com/fixture/ops.git",
-      ...(process.env.NODE_OPTIONS?{NODE_OPTIONS:process.env.NODE_OPTIONS}:{}),...(process.env.NODE_V8_COVERAGE?{NODE_V8_COVERAGE:process.env.NODE_V8_COVERAGE}:{})}});
+      ...(process.env.NODE_OPTIONS?{NODE_OPTIONS:process.env.NODE_OPTIONS}:{}),NODE_V8_COVERAGE:undefined}});
     assert.equal(child.error,undefined);
     let answer: any;try{answer=JSON.parse(child.stdout.trim());}catch{assert.fail(`actual CLI did not return a preview: ${child.status} ${child.stdout} ${child.stderr}`);}
     return {status:child.status,answer,stderr:child.stderr};
@@ -62,4 +62,18 @@ test("actual migration preview has no catalog Git claim PR config or scheduler e
   const help=spawnSync(process.execPath,["--import",import.meta.resolve("tsx"),join(REPO_ROOT,"src/run-task.ts"),"migration-preview","--help"],{encoding:"utf8",timeout:30_000,env:{PATH:`${f.shim.dir}:${process.env.PATH}`,HOME:join(f.root,"home"),RMD_SELF_SYNC_DONE:"1",...(process.env.NODE_OPTIONS?{NODE_OPTIONS:process.env.NODE_OPTIONS}:{})}});
   assert.equal(help.status,0); assert.equal(f.shim.calls().length,count,"help does not invoke the preview or a background read");
   assert.equal(existsSync(join(f.root,"home/.config/remudero")),false,"neither preview nor help creates operator configuration");
+});
+
+test("W1-T16473 pins the cause of the intermittent failure", t => {
+  const f=fixture(t);
+  const coverage=join(f.root,"nested-coverage");mkdirSync(coverage);
+  const previous=process.env.NODE_V8_COVERAGE;
+  process.env.NODE_V8_COVERAGE=coverage;
+  try {
+    assert.equal(f.run().answer.outcome,"candidate");
+    assert.deepEqual(readdirSync(coverage),[],"the nested preview must not write into the test runner's coverage directory");
+  } finally {
+    if(previous===undefined) process.env.NODE_V8_COVERAGE=undefined;
+    else process.env.NODE_V8_COVERAGE=previous;
+  }
 });

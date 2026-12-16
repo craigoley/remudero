@@ -42,13 +42,13 @@ const reviewRoot = (): string => mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}re
 const gitIn = (dir: string, ...args: string[]): string =>
   execFileSync("git", ["-C", dir, ...args], { encoding: "utf8" }).trim();
 
-test("the reviewer clone's origin/main and merge base equal the source's, not its stale local main", () => {
+test("the reviewer clone's origin/main and merge base equal the source's, not its stale local main", async () => {
   const { repo, staleMain, originMain, head } = laggingSource();
   assert.notEqual(staleMain, originMain, "the control: the source's local main lags its origin/main");
   const sourceBase = repo.git("merge-base", "origin/main", "HEAD");
   assert.equal(sourceBase, originMain);
 
-  const snapshot = materializeReviewerSnapshot(reviewRoot(), repo.dir, head);
+  const snapshot = await materializeReviewerSnapshot(reviewRoot(), repo.dir, head);
 
   assert.equal(gitIn(snapshot.cwd, "rev-parse", "HEAD"), head);
   assert.equal(gitIn(snapshot.cwd, "rev-parse", "refs/remotes/origin/main"), originMain);
@@ -56,11 +56,11 @@ test("the reviewer clone's origin/main and merge base equal the source's, not it
   assert.equal(snapshot.originMain, originMain);
 });
 
-test("a source with no origin/main leaves the clone with no origin/main ref", () => {
+test("a source with no origin/main leaves the clone with no origin/main ref", async () => {
   const { repo, head } = laggingSource();
   repo.git("update-ref", "-d", "refs/remotes/origin/main");
 
-  const snapshot = materializeReviewerSnapshot(reviewRoot(), repo.dir, head);
+  const snapshot = await materializeReviewerSnapshot(reviewRoot(), repo.dir, head);
 
   assert.equal(gitIn(snapshot.cwd, "rev-parse", "HEAD"), head);
   assert.equal(gitIn(snapshot.cwd, "for-each-ref", "--format=%(refname)", "refs/remotes/origin/main"), "");
