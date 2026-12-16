@@ -107,6 +107,7 @@ test("a replayed review checks the target head's live status and records a resto
       postReviewPending: async () => ({ posted: false }) as never,
       materialize: () => ({ worktreePath: undefined, failure: { errorClass: "test", message: "skip worktree" } }) as never,
       runReview: (async () => ({ ...verdict(target.head), decisionDisposition: "replayed", reviewDecisionDigest: "v2:prior" })) as never,
+      arm: () => "armed",
       reviewerCodeFreshness: () => ({ status: "fresh", codeSha: CONTROLLER_HEAD, originMainSha: CONTROLLER_HEAD, advance: "none" }),
       postStatus: (async (opts) => {
         posts++;

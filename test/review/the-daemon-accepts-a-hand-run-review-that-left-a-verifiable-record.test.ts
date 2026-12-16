@@ -154,6 +154,7 @@ test("W1-T12159 criterion 1: replay publishes evidence only when it actually res
           fetchView: () => ({ number: 42, html_url: PR, body: REPORT, head: { sha: HEAD, ref: "topic" } }),
           postReviewPending: async () => ({ posted: false }),
           materialize: () => ({ worktreePath: undefined, failure: { errorClass: "other", message: "fixture" } }),
+          arm: () => "armed",
           reviewerCodeFreshness: () => ({ status: "fresh", codeSha: REVIEWER_CODE, originMainSha: REVIEWER_CODE, advance: "none" }),
           runReview: async () => ({
             state: "success", criteria: [CRITERION], testTheater: false, summary: "fixture verdict",

@@ -433,6 +433,7 @@ test("W1-T11443 criterion 1: cached CLI restoration rechecks the current shared 
           withMaterialized: async (_path, _repo, run) => run(),
           buildBaseProof: () => ({ baseCheckoutDir: undefined, baseUnreadablePaths: new Set(), baseIsCheckout: false, addedTestFiles: new Set() }),
           postReviewPending: async () => ({ posted: true }),
+          arm: () => "armed",
           reviewerCodeFreshness: () => ({ status: "fresh", codeSha: head, originMainSha: head, advance: "none" }),
           readReviewStatusHistory: async () => {
             reads++;
