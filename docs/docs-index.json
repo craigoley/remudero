@@ -134,6 +134,12 @@
       "grepHint": "Open plan PR exposure to head-identity-gate (W1-T9376)"
     },
     {
+      "path": "docs/audits/merge-base-proof-pass-finding.md",
+      "title": "Flagged run 1795056386606: the filed proof and its refusal",
+      "summary": "The ledger identifies W1-T13212 criterion 2 as the refused filed proof. It records",
+      "grepHint": "Flagged run 1795056386606: the filed proof and its refusal"
+    },
+    {
       "path": "docs/audits/merged-without-semantic-review-2026-11-22.md",
       "title": "Code changes that merged without a semantic review, re-reviewed on 2026-11-22",
       "summary": "This audit re-reads the 23 code pull requests that merged on a mechanical-only review pass, and records a verdict for each one against current main.",
@@ -192,6 +198,12 @@
       "title": "Census the scout's trailing-window failure rows and task-citation coverage through the authorized ledger reader",
       "summary": "The daemon's authorized ledger export yielded 19,053 scout-eligible rows across 120 steps.",
       "grepHint": "Census the scout's trailing-window failure rows and task-citation coverage through the authorized ledger reader"
+    },
+    {
+      "path": "docs/audits/stale-proof-refusal-recon.md",
+      "title": "W1-T13194 stale proof refusal",
+      "summary": "Refused proof: The reviewer's host ledger check found zero `pr.open_refused` or `fix.refused` rows for December run `W1-T13194-1796742015744`. The ledger recor…",
+      "grepHint": "W1-T13194 stale proof refusal"
     },
     {
       "path": "docs/audits/w1-t14642-ops-record-verdict.md",
@@ -594,6 +606,12 @@
       "title": "fleet-heartbeat-watch.yml forensics",
       "summary": "The measured forensics, incident narratives and design arguments removed from",
       "grepHint": "fleet-heartbeat-watch.yml forensics"
+    },
+    {
+      "path": "docs/forensics/followup-w1-t13590-task-record.md",
+      "title": "Follow-up: location of W1-T13590's task record",
+      "summary": "Task: Record where W1-T13590's task record lives on origin/main, or that it is absent from every ref.",
+      "grepHint": "Follow-up: location of W1-T13590's task record"
     },
     {
       "path": "docs/forensics/followup-w1-t7898-pr-repairs.md",
@@ -1286,6 +1304,12 @@
       "grepHint": "What the fact history costs a now@core instance, and what each reader needs of it (W1-T6369)"
     },
     {
+      "path": "docs/recon/fix-hold-and-round-push.md",
+      "title": "Per-PR fix hold and fix-round push map",
+      "summary": "The per-PR fix hold stops sweep admission of a fix round; the shared push path checks and publishes a round's committed head.",
+      "grepHint": "Per-PR fix hold and fix-round push map"
+    },
+    {
       "path": "docs/recon/fix-lane-fixture-clock.md",
       "title": "Fix-lane fixture clocks and the 14-day abandonment rule",
       "summary": "Two November 14 literals supply PR activity on this snapshot. Both sweeps use an injected clock set to the same instant as the activity.",
@@ -1466,6 +1490,12 @@
       "grepHint": "Another instance can hold the Codex history prune"
     },
     {
+      "path": "docs/research/codex-history-holder-remedy.md",
+      "title": "Options for a second instance holding the Codex history prune",
+      "summary": "Separate Codex homes remove the sibling mount hold when mounts are disjoint, but the nightly rollout sweep must cover each home to reclaim old history.",
+      "grepHint": "Options for a second instance holding the Codex history prune"
+    },
+    {
       "path": "docs/research/core-container-recycles.md",
       "title": "What recycled the core container in October 2026",
       "summary": "The core daemon booted 107 times in the October window and changed containers 35 times.",
@@ -1476,6 +1506,12 @@
       "title": "Trace and document the existing escalation close path for sweep reuse",
       "summary": "The sweep closes resolved escalation issues through the async issue gateway.",
       "grepHint": "Trace and document the existing escalation close path for sweep reuse"
+    },
+    {
+      "path": "docs/research/host-janitor-archive-locus.md",
+      "title": "Host janitor and transcript archive placement",
+      "summary": "Source inventory read in the W1-T16504 checkout on 2026-12-16. Citations below name",
+      "grepHint": "Host janitor and transcript archive placement"
     },
     {
       "path": "docs/research/model-evidence-program.md",

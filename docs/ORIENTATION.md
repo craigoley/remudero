@@ -50,6 +50,92 @@ Acceptance:
 - recovered-criterion evidence: W1-T15817: the waste digest reports per class and never acts
 - recovered-criterion evidence: W1-T15817: a run with no per-turn usage is unmeasured
 
+## W1-T15817 history
+
+W1-T15817 history outcome: NEVER-MERGED — no commit in the available non-shallow history added a `plan/tasks.d/W1-T15817*` shard, including the history of `origin/main`.
+
+Checked on 2026-12-16 at checkout HEAD `3726426f8ab3371ff8683b03b4d185922ac54d62`.
+The local `origin/main` was `ee9db5bd43288696d360ba2ea632eb02f4f8bb06`, three commits
+ahead of HEAD; `git ls-remote origin refs/heads/main` returned that same SHA.
+`git rev-parse --is-shallow-repository` returned `false`. Here, `--all` covers the
+locally available refs; it cannot establish what an unpublished or deleted ref once held.
+
+The shard is absent because the available public history contains no addition of it,
+rather than an addition followed by removal. The implementation did reach main:
+[PR #21921](https://github.com/craigoley/remudero/pull/21921)'s API reports
+`merged: true`, `merged_at: 2026-12-09T02:07:38Z`, and merge commit
+`857476726a71f49bd4c17e835a508e6baa20851e`. Its body carries
+`Remudero-Task: W1-T15817`, but its changed-file list contains only the three files
+below. The later recovery commit `93d985e025db3a69f032197ea5a1caaf82a102c8`
+changed only `docs/ORIENTATION.md`, recovering the acceptance block above.
+Both commits are ancestors of `origin/main`; neither introduced a plan shard.
+The original filing location and the reason a shard was never published cannot be
+settled from these Git and PR records. Task credit is evidence of the implementation's
+merge, not of a public plan filing.
+
+### W1-T15817 git log output
+
+These completed commands produced empty stdout (exit 0):
+
+```sh
+git log --all -- 'plan/tasks.d/W1-T15817*'
+git log origin/main --format='%H %ad %s' --date=iso-strict --grep='W1-T15817' -- plan/
+git log origin/main --format='%H %ad %s' --date=iso-strict -G 'W1-T15817' -- plan/
+```
+
+The first searches shard paths across all available refs. The second filters main's
+plan history by commit message; the third also checks changed content anywhere under
+`plan/`, including the older monolithic plan. Filtering the full plan log separately
+also produced empty stdout (`grep` exit 1; no matching line):
+
+```sh
+git log origin/main --format='%H %ad %s' --date=iso-strict -- plan/ | grep -an -- 'W1-T15817'
+```
+
+Positive controls confirmed that both history queries can find known plan records.
+The all-ref path control returned:
+
+```text
+$ git log --all -3 --format='%H %ad %s' --date=iso-strict -- 'plan/tasks.d/W1-T6153*'
+b2351f1b73096835a513a1c03e0ffe7f5511792c 2026-12-13T02:33:43-05:00 chore(plan): retire W1-T6153, a closed machine record that held the only dispatch lane (#22136)
+33a91208279f30560247cf90dd44dd7381a2d175 2026-12-12T18:20:53-05:00 chore(plan): retire W1-T6153, a closed machine record that held the only dispatch lane
+b49bf32a5dcdeea8c00b85885a67881bb82d653b 2026-10-08T14:32:34+00:00 chore(plan): the plan gardener proposes to retire 1 queued task(s) (#10120)
+```
+
+The `git log origin/main --format='%H %ad %s' --date=iso-strict -G 'W1-T6153' -- plan/`
+content control returned 11 commits, including
+`dc6733383d4c5adeeed2d9783613c95244cb89e1` (2026-11-25, move 53 tasks to the ops catalog).
+These controls establish visibility of plan history, not W1-T15817's filing location.
+
+### PR #21921 file commits
+
+The PR API's complete changed-file list agrees with `git show --name-only` for its
+merge commit:
+
+- `src/lib/digest.ts`
+- `src/lib/token-waste.ts`
+- `test/inbox/a-runs-token-spend-is-attributed-to-named-waste-patterns.test.ts`
+
+`git log --all` over these three paths completed successfully. It shows the
+implementation in merge commit `857476726a71f49bd4c17e835a508e6baa20851e` and worker
+checkpoint `2832253309458a2e5e7db6ee7cdda4d04251e3b9`; the other entries predate this
+work and concern `digest.ts`. Restricting the same query to the implementation window
+returns exactly these two commits and their file changes:
+
+```text
+$ git log --all --since=2026-12-08T00:00:00Z --format='%H %ad %s' --date=iso-strict --name-status -- src/lib/digest.ts src/lib/token-waste.ts test/inbox/a-runs-token-spend-is-attributed-to-named-waste-patterns.test.ts
+857476726a71f49bd4c17e835a508e6baa20851e 2026-12-09T02:07:37+00:00 feat: a run's token spend is attributed to named waste patterns in a report that never… (W1-T15817) (#21921)
+
+M	src/lib/digest.ts
+A	src/lib/token-waste.ts
+A	test/inbox/a-runs-token-spend-is-attributed-to-named-waste-patterns.test.ts
+2832253309458a2e5e7db6ee7cdda4d04251e3b9 2026-12-08T22:12:13+00:00 chore(checkpoint): yield at container recycle
+
+M	src/lib/digest.ts
+A	src/lib/token-waste.ts
+A	test/inbox/a-runs-token-spend-is-attributed-to-named-waste-patterns.test.ts
+```
+
 ## Next runnable task
 
 **W1-T11608** — Console Wreckterra plan recovery aborts with no receipt: 8000 ms browser budget vs 5000 ms upstream write timeout leaves the frozen plan command unreconciled and Resume enabled

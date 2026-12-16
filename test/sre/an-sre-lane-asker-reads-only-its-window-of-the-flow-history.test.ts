@@ -117,16 +117,17 @@ interface Fixture {
 }
 
 /** HISTORY_DAYS rotations (gzip but for the newest two) and a live file of the last hours, with the odd rows the host
- *  holds: a row dated 2027-10-14 in an old rotation, a row whose ts does not parse, and a row with no ts. */
+ *  holds: a row dated 2027-10-14 in an old rotation, a row whose ts does not parse, and a row with no ts. Each odd row
+ *  sits in a rotation inside the slice's window, as only those are read. */
 function fixture(kind: string): Fixture {
   const stateDir = join(mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}w16869-${kind}-`)), "state");
   mkdirSync(stateDir, { recursive: true });
   const rotations = Array.from({ length: HISTORY_DAYS }, (_, day) => {
     const rows = rotationRows(day);
-    if (day === 2) rows.splice(30, 0, { ...idleChanged(FIRST + 2 * DAY), ts: "unknown" });
-    if (day === 3) rows.splice(40, 0, { ...pause(Date.parse("2027-10-14T03:12:00.000Z"), "fleet.pause") });
-    if (day === 4) {
-      const { ts: _ts, ...noTs } = runStart(FIRST + 4 * DAY, "W1-T9999");
+    if (day === 10) rows.splice(30, 0, { ...idleChanged(FIRST + 10 * DAY), ts: "unknown" });
+    if (day === 11) rows.splice(40, 0, { ...pause(Date.parse("2027-10-14T03:12:00.000Z"), "fleet.pause") });
+    if (day === 12) {
+      const { ts: _ts, ...noTs } = runStart(FIRST + 12 * DAY, "W1-T9999");
       rows.splice(10, 0, noTs);
     }
     return { at: iso(FIRST + (day + 1) * DAY), rows, gz: day < HISTORY_DAYS - 2 };
@@ -247,8 +248,10 @@ test("W1-T16869 criterion 2: each asker gets the same row objects in the same or
   const idleAsk = asks.find((a) => a.asker.inputs.includes(String(unparsed?.step)));
   assert.ok(idleAsk && (await readRows(idleAsk.sinceMs, NOW, idleAsk.asker)).includes(unparsed as Row), "the unparseable row is in every window");
 
-  // And at every window start the history can draw a line at: each row's own time, and the instant after it.
-  const starts = [...new Set(times.filter((ms) => Number.isFinite(ms)).flatMap((ms) => [ms, ms + 1]))];
+  // And at every window start the history can draw a line at, inside the slice's window: each row's own time, and the
+  // instant after it.
+  const starts = [...new Set(times.filter((ms) => Number.isFinite(ms) && NOW - ms <= SRE_LANE_FLOW_SLICE.rotationWindowMs)
+    .flatMap((ms) => [ms, ms + 1]))];
   for (const { asker } of asks) {
     for (const sinceMs of starts) {
       const got = await readRows(sinceMs, NOW, asker);
@@ -264,8 +267,8 @@ test("W1-T16869 criterion 3: a slice that is not whole still stops every asker w
   const asks = await realAsks();
   const fx = fixture("unread");
   // A rotation that is not gzip, as a torn copy leaves it: the reader cannot load it.
-  const torn = join(fx.stateDir, "ledger.2026-11-30T00-00-00-000Z.ndjson.gz");
-  writeFileSync(torn, Buffer.from('{"ts":"2026-11-29T23:59:00.000Z","step":"run.start"'));
+  const torn = join(fx.stateDir, "ledger.2026-12-08T00-00-00-000Z.ndjson.gz");
+  writeFileSync(torn, Buffer.from('{"ts":"2026-12-07T23:59:00.000Z","step":"run.start"'));
   const slice = await daemonReader()(fx.stateDir);
   assert.equal(slice.ok, false);
   assert.ok(slice.unread.length > 0 && slice.unread.some((path) => path.endsWith(".gz")), `unread: ${slice.unread.join(", ")}`);

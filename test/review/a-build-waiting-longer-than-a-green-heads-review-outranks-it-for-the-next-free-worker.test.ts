@@ -677,8 +677,8 @@ test("W1-T15291 criterion 5: invariant:order-by-wait-only — only who starts ne
   const held = reviewPrecedenceHold("dispatch", NOW, CADENCE, undefined, undefined);
   assert.equal(held?.control, "REVIEW", "with no build demand the heads hold the build as before");
 
-  // A width reason other than host-worker-budget: nothing yields, whatever the build has waited.
-  for (const width of ["backlog-not-sustained", "cpu-pressure", "healthy-window", null]) {
+  // A width reason outside the precedence set (host-worker-budget, cpu-pressure): nothing yields, whatever the build has waited.
+  for (const width of ["backlog-not-sustained", "memory-reserve", "healthy-window", null]) {
     reset();
     recordBuildDemandSince(BUILD_SINCE);
     for (const answer of [{ admitted: true as const }, { admitted: false as const, reason: "live host capacity exhausted" }]) {
