@@ -2762,6 +2762,7 @@ export async function daemonCommand(
       clock: tickReadClock,
       log,
       decide: (input) => decideRefillRead(input),
+      stateDir: join(config.root, "state"),
     }) : undefined;
     // 2026-12-12: the spool drain also runs on its own poll-cadence timer, so a paused or long tick no
     // longer holds a host-side alert undelivered (host-escalation-spool.ts singleFlightSpoolDrain).
