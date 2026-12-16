@@ -30,7 +30,7 @@ export const LEDGER_COMPACT_DEFAULT_OLDER_THAN_DAYS = 7;
  */
 export const LEDGER_COMPACT_MAX_ARCHIVE_BYTES = 64 * 1024 * 1024;
 
-/** W1-T17060: the archive count the compaction rung holds the corpus under (W1-T3368: 959 archives OOM-looped the
+/** PRIMARY CONTROL (W1-T17060): the archive count the compaction rung holds the corpus under (W1-T3368: 959 archives OOM-looped the
  *  daemon on 2026-09-10). Over it, a rewrite that retires archives is not priced against digest re-reads. */
 export const LEDGER_COMPACTION_ARCHIVE_BOUND = 400;
 const LEDGER_COMPACT_MAX_OLDER_THAN_DAYS = 36_500;
