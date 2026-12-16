@@ -10,8 +10,9 @@
  *
  * A hold ends on the holder's own state, never on a chosen clock: it merges or closes, is armed, is
  * refreshed again (a newer hold replaces it), or its refreshed head reports a blocker that is not
- * progress (red CI, a red main, a failed review, a conflict, a hold). A red main makes every holder's
- * head base-red, so a fix for main is never kept waiting by a hold. A holder that never reports
+ * progress (red CI, a red main, a failed review, a conflict, a hold). A red main ends every hold at once:
+ * the newest `main.health.observed` row reading red lifts them all, before any holder's head is swept,
+ * so a fix for main is never kept waiting by a hold. A holder that never reports
  * expires at the {@link OWN_FILES_HOLD_QUANTILE} quantile of the lap time the ledger has measured
  * (refresh to settle, any refresh reason); with fewer laps than that quantile can tell from their
  * maximum, no hold applies.
@@ -31,7 +32,18 @@ const SETTLING_STEPS: ReadonlySet<string> = new Set([
   PR_TERMINAL_STEP, "automerge.armed", "automerge.clean_status_direct_merge", OWN_FILES_HOLD_STEP,
 ]);
 
+const MAIN_HEALTH_STEP = "main.health.observed";
+
 type Row = Record<string, unknown>;
+
+/** Whether the newest main-health observation the rows hold reads red. */
+function mainIsRed(rows: readonly Row[]): boolean {
+  for (let i = rows.length - 1; i >= 0; i--) {
+    const row = rows[i]!;
+    if (row.step === MAIN_HEALTH_STEP && typeof row.state === "string") return row.state === "red";
+  }
+  return false;
+}
 
 export interface OwnFilesHold {
   prUrl: string;
@@ -49,6 +61,8 @@ export interface OwnFilesHoldVerdict {
   /** The expiry the measured laps give, or undefined when too few laps were measured (no hold applies). */
   expiryMs?: number;
   laps: number;
+  /** True when main reads red, which lifts every hold. */
+  mainRed?: boolean;
 }
 
 const prNumberOf = (url: string): number | undefined => {
@@ -126,6 +140,7 @@ export function ownFilesHoldFor(
   const laps = measuredRefreshLapsMs(rows);
   const expiryMs = ownFilesHoldExpiryMs(laps);
   if (expiryMs === undefined) return { files: [], laps: laps.length };
+  if (mainIsRed(rows)) return { files: [], expiryMs, laps: laps.length, mainRed: true };
   const holds = liveOwnFilesHolds(rows, nowMs, expiryMs);
   const own = holds.find((h) => h.prUrl === prUrl);
   const mine = prFiles === undefined ? undefined : new Set(prFiles);

@@ -99,6 +99,8 @@ test("a hold ends when the holder merges, is armed, is refreshed again or its re
     { ts: iso(after), step: "sweep.disposed", pr_url: HOLDER, pr_number: 22352, head_sha: HEAD, blocker: "base-red" },
     { ts: iso(after), step: "sweep.disposed", pr_url: HOLDER, pr_number: 22352, head_sha: HEAD, blocker: "own-red" },
     { ts: iso(after), step: "sweep.disposed", pr_url: HOLDER, pr_number: 22352, head_sha: HEAD, blocker: "review-failed" },
+    // A row that names the PR by number alone counts as the holder's.
+    { ts: iso(after), step: "sweep.disposed", pr_number: 22352, head_sha: HEAD, blocker: "conflict" },
   ]) {
     assert.equal(ownFilesHoldFor([...base, end], OTHER, OTHER_FILES, NOW).heldBy, undefined, `${JSON.stringify(end)} ends the hold`);
   }
@@ -134,6 +136,15 @@ test("a red main ends every hold, so a fix for main is never kept waiting", (t) 
     { ts: iso(NOW - 5 * MIN), step: "sweep.disposed", pr_url: HOLDER, pr_number: 22352, head_sha: HEAD, blocker: "base-red" }];
   const fix = arm(OTHER, ledger, OTHER_FILES);
   assert.ok(fix.calls.includes("mergeDirect"), JSON.stringify(fix.result));
+  // Main's own health reading red lifts every hold at once, before the holder's refreshed head is swept.
+  const red = { ts: iso(NOW - 5 * MIN), step: "main.health.observed", sha: "9a1b2c3d", state: "red" };
+  const going = { ts: iso(NOW - 4 * MIN), step: "sweep.disposed", pr_url: HOLDER, head_sha: HEAD, blocker: "awaiting-ci" };
+  const redMain = [...held, red, going];
+  assert.equal(ownFilesHoldFor(redMain, OTHER, OTHER_FILES, NOW).mainRed, true);
+  assert.ok(arm(OTHER, redMain, OTHER_FILES).calls.includes("mergeDirect"), "a red main lifts the hold");
+  // Main green again: the still-unsettled hold applies again.
+  const green = { ts: iso(NOW - 2 * MIN), step: "main.health.observed", sha: "9a1b2c3e", state: "green" };
+  assert.equal(ownFilesHoldFor([...redMain, green], OTHER, OTHER_FILES, NOW).heldBy?.prUrl, HOLDER);
 });
 
 test("holds queue first come first served: a later holder waits, an earlier one never does", () => {
