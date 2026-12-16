@@ -194,6 +194,12 @@
       "grepHint": "Census the scout's trailing-window failure rows and task-citation coverage through the authorized ledger reader"
     },
     {
+      "path": "docs/audits/stale-proof-refusal-recon.md",
+      "title": "W1-T13194 stale proof refusal",
+      "summary": "Refused proof: The opener escalation for November run `W1-T13194-1795269598459` at `50edd266f3` records `grep: W1-T13194 criterion 2 in test/containment.test.t…",
+      "grepHint": "W1-T13194 stale proof refusal"
+    },
+    {
       "path": "docs/audits/w1-t14642-ops-record-verdict.md",
       "title": "W1-T14642 ops-catalog verdict",
       "summary": "",
