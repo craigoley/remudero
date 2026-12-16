@@ -66,6 +66,7 @@ test("a replayed decision whose live status already matches writes review.posted
       postReviewPending: async () => ({ posted: false }) as never,
       materialize: () => ({ worktreePath: undefined, failure: { errorClass: "test", message: "skip worktree" } }) as never,
       runReview: (async () => ({ ...verdict(head), decisionDisposition: "replayed", reviewDecisionDigest: "v2:prior" })) as never,
+      arm: () => "armed",
       reviewerCodeFreshness: () => ({ status: "fresh", codeSha: CONTROLLER_HEAD, originMainSha: CONTROLLER_HEAD, advance: "none" }),
       postStatus: (async (opts) => {
         assert.equal(opts.fetchCurrentStatus?.(), "success");
