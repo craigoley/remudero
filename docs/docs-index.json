@@ -1076,6 +1076,12 @@
       "grepHint": "W1-T16152 follow-up: authoritative task record and resolution"
     },
     {
+      "path": "docs/forensics/w1-t16179-record-provenance.md",
+      "title": "W1-T16179 task record provenance",
+      "summary": "W1-T16179 was filed in the ops catalog, where it remains under its original ID.",
+      "grepHint": "W1-T16179 task record provenance"
+    },
+    {
       "path": "docs/forensics/w1-t9930-blocked-inflight-attribution.md",
       "title": "W1-T9930: blocked_inflight verdicts versus the lifetime attribution counter",
       "summary": "Evidence: every ledger row with `task_id` W1-T9930, taken from the live `ledger.ndjson` plus all",
