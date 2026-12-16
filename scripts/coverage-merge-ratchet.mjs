@@ -1,11 +1,13 @@
 #!/usr/bin/env node
 
-import { closeSync, constants, copyFileSync, fsyncSync, fstatSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { execFile } from 'node:child_process';
+import { closeSync, constants, copyFileSync, fsyncSync, fstatSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { availableParallelism, freemem } from 'node:os';
 import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
-import { parseArgs } from 'node:util';
+import { parseArgs, promisify } from 'node:util';
 import { isMainModule } from "./lib/argv.mjs";
 import { parseLcovRecords } from './lib/lcov.mjs';
 import { decodeCoverageChunk, encodeCoverageChunk, readCoverageChunkBytes, validCoverageChunkEncoding } from './lib/coverage-chunk-codec.mjs';
@@ -19,6 +21,8 @@ const LEGACY_CORPUS_FORMAT = 'rmd-v8-coverage-corpus-v2';
 const CORPUS_FORMAT = 'rmd-v8-coverage-corpus-v3';
 const CHUNK_BYTES = 64 * 1024 ** 2;
 const CORPUS_LOCK = '.coverage-corpus-write.lock';
+// Peak of one translating process on real reports (1.8 GB, 2026-12-16). Eight at once on a 16 GB host ran slower than one.
+const PART_PEAK_BYTES = 2 * 1024 ** 3;
 // W1-T5923: a shard's reports already translated through pinned Node's source mapper, plus the line
 // state that translation leaves behind, so the aggregator replays only the range merge.
 const PREMAPPED_FILE = /^coverage-premapped-(\d+)-(\d{13})\.json$/;
@@ -452,13 +456,15 @@ function addRecordedDrops(record, counts, file) {
  * the same pinned-Node lines with its own translation writes, and the merge raises a line to the
  * highest count any one process gave it. It never lowers one.
  */
-function recordLineState(coverage) {
+function recordLineState(coverage, firstTexts = new Map()) {
   const lineState = new Map();
+  const ownTexts = {};
   let reportWrites;
   const getLines = coverage.getLines.bind(coverage);
   coverage.getLines = (url, source) => {
-    const lines = getLines(url, source);
+    const lines = getLines(url, firstTexts.get(url) ?? source);
     if (lines && !lineState.has(url)) {
+      if (firstTexts.has(url)) ownTexts[url] = source;
       const written = new Map();
       const ignored = new Set();
       lineState.set(url, { source: lines.map(line => line.src).join(''), written, ignored, lines });
@@ -496,7 +502,7 @@ function recordLineState(coverage) {
       reportWrites = undefined;
     }
   };
-  return { lineState, mapReport };
+  return { lineState, ownTexts, mapReport };
 }
 
 /** The largest V8 offset a raw script's whole-script ranges reach: its generated extent. */
@@ -626,12 +632,13 @@ function raiseProcessLineHits(summary, processHits) {
   return { lines, files };
 }
 
-function* coverageReports(directories, bytes, onReport = () => {}) {
+function* coverageReports(directories, bytes, onReport = () => {}, chosen = undefined) {
   const childSuites = childSuiteCache();
   for (const directory of directories) {
     const files = coverageFilesUnder(directory, true);
     if (files.length === 0) throw new Error(`${directory} contains no V8 coverage files`);
     for (const file of files) {
+      if (chosen && !chosen.has(file)) continue;
       const source = readCoverageSource(file, CORPUS_FILE.test(basename(file)) ? CHUNK_BYTES : Infinity);
       bytes.inputBytes += Buffer.byteLength(source);
       const parsed = JSON.parse(source);
@@ -776,6 +783,26 @@ export function writeCompactCoverageDirectories(directories, outputDirectory, { 
   } finally { closeSync(fd); unlinkSync(lock); }
 }
 
+/** Write a premapped corpus's line and hit records beside its report chunks, then the manifest naming them all. */
+function finishPremappedCorpus(outputDirectory, stem, maxChunkBytes, counts, definePlanters, reportChunks, lineState, hitRecords) {
+  const lines = chunkWriter(outputDirectory, stem, PREMAPPED_FORMAT, 'lines', 'lines', maxChunkBytes);
+  for (const [url, { source, written, ignored }] of lineState) lines.add(JSON.stringify({ url, source, written: [...written], ignored: [...ignored] }));
+  lines.flush();
+  const hits = chunkWriter(outputDirectory, stem, PREMAPPED_FORMAT, 'hits', 'hits', maxChunkBytes);
+  for (const record of hitRecords) hits.add(JSON.stringify(record));
+  hits.flush();
+  const manifest = {
+    format: PREMAPPED_FORMAT, maxChunkBytes, ...counts, definePlanters: [...definePlanters].sort((a, b) => String(a).localeCompare(String(b))),
+    lineFileCount: lineState.size, hitFileCount: hitRecords.length, lineChunks: lines.chunks, reportChunks, hitChunks: hits.chunks,
+  };
+  const source = JSON.stringify(manifest);
+  if (Buffer.byteLength(source) > maxChunkBytes) throw new Error('coverage manifest exceeds its byte bound');
+  const output = join(outputDirectory, `coverage-premapped-${stem}.json`);
+  atomicCoverageFile(output, source);
+  const premappedBytes = Buffer.byteLength(source) + [...lines.chunks, ...reportChunks, ...hits.chunks].reduce((sum, chunk) => sum + chunk.bytes, 0);
+  return { ...counts, lineFileCount: lineState.size, hitFileCount: hitRecords.length, premappedBytes, output };
+}
+
 /**
  * W1-T5923 — PRE-REDUCE A SHARD WITHOUT CHANGING THE MERGE IT FEEDS. Translating each process
  * report through its source maps (`mapCoverageWithSourceMap`) was ~70% of the aggregator's serial
@@ -788,7 +815,7 @@ export function writeCompactCoverageDirectories(directories, outputDirectory, { 
  * so folding a shard locally could reorder or drop ranges. The aggregator merges the translated
  * reports in exactly the order it would have produced them itself.
  */
-export function writePremappedCoverageDirectories(directories, outputDirectory, { maxChunkBytes = CHUNK_BYTES } = {}) {
+export function writePremappedCoverageDirectories(directories, outputDirectory, { maxChunkBytes = CHUNK_BYTES, chosen, firstTexts } = {}) {
   if (directories.length === 0) throw new Error('at least one raw coverage directory is required');
   assertPinnedNodeVersion();
   if (!Number.isSafeInteger(maxChunkBytes) || maxChunkBytes < 1024 || maxChunkBytes > CHUNK_BYTES) throw new Error('invalid coverage chunk byte bound');
@@ -800,7 +827,7 @@ export function writePremappedCoverageDirectories(directories, outputDirectory, 
     const stem = `${process.pid}-${Date.now()}`;
     const newCoverage = () => newTestCoverage(loadTestCoverage(), { cwd: process.cwd(), excludeGlobs: ['test/**'], includeGlobs: undefined, sourceMaps: true });
     const mapper = newCoverage();
-    const { lineState, mapReport } = recordLineState(mapper);
+    const { lineState, ownTexts, mapReport } = recordLineState(mapper, firstTexts);
     // A native script's lines come from disk at the merge, so a separate reader keeps them out of the line records.
     const reader = newCoverage();
     const processHits = processLineHitCollector((url) => lineState.get(url)?.lines ?? reader.getLines(url), (url) => mapper.shouldSkipFileCoverage(url));
@@ -808,7 +835,7 @@ export function writePremappedCoverageDirectories(directories, outputDirectory, 
     const bytes = { rawFileCount: 0, inputBytes: 0, droppedRepeatInstances: 0 };
     let reportCount = 0;
     const definePlanters = new Set();
-    for (const report of coverageReports(directories, bytes, notingDefinePlanters(definePlanters))) {
+    for (const report of coverageReports(directories, bytes, notingDefinePlanters(definePlanters), chosen)) {
       processHits.addShapes(report.result ?? []);
       const { result: translated, writes } = mapReport(report);
       // A script the merge would skip (node:, test/**, node_modules) can never reach a summary, so
@@ -819,27 +846,160 @@ export function writePremappedCoverageDirectories(directories, outputDirectory, 
       processHits.addReport(result, writes);
       reportCount++;
     }
-    if (reportCount === 0) throw new Error('raw coverage premapping produced no source records');
+    // One part of a shard may hold only reports the merge skips; the fold refuses a shard where every part does.
+    if (reportCount === 0 && !chosen) throw new Error('raw coverage premapping produced no source records');
     mapped.flush();
-    const counts = { rawFileCount: bytes.rawFileCount, reportCount, droppedRepeatInstances: bytes.droppedRepeatInstances };
-    const lines = chunkWriter(outputDirectory, stem, PREMAPPED_FORMAT, 'lines', 'lines', maxChunkBytes);
-    for (const [url, { source, written, ignored }] of lineState) lines.add(JSON.stringify({ url, source, written: [...written], ignored: [...ignored] }));
-    lines.flush();
-    const hits = chunkWriter(outputDirectory, stem, PREMAPPED_FORMAT, 'hits', 'hits', maxChunkBytes);
-    const hitRecords = processHits.records();
-    for (const record of hitRecords) hits.add(JSON.stringify(record));
-    hits.flush();
-    const manifest = {
-      format: PREMAPPED_FORMAT, maxChunkBytes, ...counts, definePlanters: [...definePlanters].sort((a, b) => String(a).localeCompare(String(b))), lineFileCount: lineState.size, hitFileCount: hitRecords.length,
-      lineChunks: lines.chunks, reportChunks: mapped.chunks, hitChunks: hits.chunks,
-    };
-    const source = JSON.stringify(manifest);
-    if (Buffer.byteLength(source) > maxChunkBytes) throw new Error('coverage manifest exceeds its byte bound');
-    const output = join(outputDirectory, `coverage-premapped-${stem}.json`);
-    atomicCoverageFile(output, source);
-    const premappedBytes = Buffer.byteLength(source) + [...lines.chunks, ...mapped.chunks, ...hits.chunks].reduce((sum, chunk) => sum + chunk.bytes, 0);
-    return { ...counts, lineFileCount: lineState.size, hitFileCount: hitRecords.length, premappedBytes, output };
+    const counts = { rawFileCount: bytes.rawFileCount, reportCount, droppedRepeatInstances: bytes.droppedRepeatInstances, ...(chosen ? { ownTexts } : {}) };
+    return finishPremappedCorpus(outputDirectory, stem, maxChunkBytes, counts, definePlanters, mapped.chunks, lineState, processHits.records());
   } finally { closeSync(fd); unlinkSync(lock); }
+}
+
+/** The raw files of `directories` in report order, or undefined when one holds a bundle or corpus, which is not split. */
+function rawReportFiles(directories) {
+  const files = directories.flatMap((directory) => coverageFilesUnder(directory, true));
+  return files.every((file) => RAW_COVERAGE_FILE.test(basename(file))) ? files : undefined;
+}
+
+/** How many parts translate at once: one per core, and only as many as the free memory holds. */
+export function premapPartCount(cores = availableParallelism(), freeBytes = freemem()) {
+  return Math.max(1, Math.min(cores, Math.floor(freeBytes / PART_PEAK_BYTES)));
+}
+
+/** Cut `files` into at most `parts` runs, in order, of about equal bytes; no run is empty. */
+function contiguousRuns(files, parts) {
+  const sizes = files.map(fileBytes);
+  const share = sizes.reduce((sum, size) => sum + size, 0) / parts;
+  const runs = [];
+  let start = 0, passed = 0;
+  for (const [index, size] of sizes.entries()) {
+    passed += size;
+    if (index + 1 < files.length && passed < share * (runs.length + 1)) continue;
+    runs.push([start, index + 1]); start = index + 1;
+  }
+  return runs;
+}
+
+/** The files one part translates. The parent's listing must still be the directory's, or the parts would not add up. */
+function chosenRun(directories, spec) {
+  const [start, end, total] = spec.split(':').map(Number);
+  const files = rawReportFiles(directories);
+  if (files?.length !== total) throw new Error(`the raw coverage listing changed: ${total} file(s) expected, ${files?.length ?? 'a bundle'} found`);
+  return new Set(files.slice(start, end));
+}
+
+/**
+ * The text the single pass would read first for each `<define:...>` source. Two modules of one directory compiled as
+ * CommonJS plant one such URL with a text each, and Node places every later count on the first text it saw, so each
+ * part is told that text. {@link foldPremappedParts} checks it against what the earliest part really read.
+ */
+function firstDefineTexts(files) {
+  const texts = new Map();
+  const coverage = newTestCoverage(loadTestCoverage(), { cwd: process.cwd(), excludeGlobs: ['test/**'], includeGlobs: undefined, sourceMaps: true });
+  for (const file of files) {
+    const source = readCoverageSource(file);
+    if (!source.includes('%3Cdefine:') && !source.includes('<define:')) continue;
+    const report = JSON.parse(source);
+    for (const { url } of retainDescribedScripts(report.result ?? [], report['source-map-cache'], { droppedRepeatInstances: 0 })) {
+      const { sources = [], sourcesContent = [] } = report['source-map-cache']?.[url]?.data ?? {};
+      if (coverage.shouldSkipFileCoverage(url)) continue;
+      for (const [index, name] of sources.entries()) {
+        if (CACHED_DEFINE_SOURCE.test(name) && sourcesContent[index] != null && !texts.has(name)) texts.set(name, sourcesContent[index]);
+      }
+    }
+  }
+  return texts;
+}
+
+/**
+ * Fold parts of one shard, in report order, into the line state and hit records the single pass keeps: the first text
+ * seen for a file, the last count written to a line, and the most hits one process gave a line that is not ignored.
+ * Counts and offsets mean one text only, so parts that read different text for a file throw. Pinned Node marks a
+ * file's ignored lines once, from its first text, so parts that agree on the text agree on those too.
+ */
+function foldPremappedParts(parts, firstTexts) {
+  const lineState = new Map();
+  for (const { lines, manifest } of parts) for (const { url, source, written, ignored } of lines) {
+    const kept = lineState.get(url);
+    if (!kept && firstTexts.has(url) && manifest.ownTexts[url] !== source) throw new Error(`the parts were given the wrong first text for ${url}`);
+    if (!kept) { lineState.set(url, { source, written: new Map(written), ignored: new Set(ignored) }); continue; }
+    if (kept.source !== source) throw new Error(`two parts read different text for ${url}`);
+    for (const [index, count] of written) kept.written.set(index, count);
+  }
+  const records = new Map();
+  for (const { lines, hits } of parts) {
+    const mapped = new Set(lines.map(({ url }) => url));
+    for (const { url, hits: lineHits, extents } of hits) {
+      const state = lineState.get(url);
+      // No source map supplied this part's text, so it read the file itself.
+      if (state && !mapped.has(url) && readFileSync(fileURLToPath(url), 'utf8') !== state.source) throw new Error(`two parts read different text for ${url}`);
+      let record = records.get(url);
+      if (!record) { record = { best: new Map(), extents: new Set() }; records.set(url, record); }
+      for (const [line, count] of lineHits) if (!state?.ignored.has(line - 1) && count > (record.best.get(line) ?? 0)) record.best.set(line, count);
+      for (const extent of extents) record.extents.add(extent);
+    }
+  }
+  const ascending = (a, b) => a - b;
+  return { lineState, hitRecords: [...records].map(([url, { best, extents }]) =>
+    ({ url, hits: [...best].sort((a, b) => a[0] - b[0]), extents: [...extents].sort(ascending) })) };
+}
+
+/** One finished part: its manifest, and its verified line and hit records. */
+function readPremappedPart(directory) {
+  const file = premappedManifestIn(directory);
+  if (!file) throw new Error(`${directory} holds no premapped part`);
+  const manifest = JSON.parse(readCoverageSource(file, CHUNK_BYTES));
+  const readChunk = verifiedChunkReader(file, manifest, PREMAPPED_FORMAT, PREMAPPED_PIECE, PREMAPPED_FILE.exec(basename(file)),
+    [['lines', manifest.lineChunks], ['mapped', manifest.reportChunks], ['hits', manifest.hitChunks]], { inputBytes: 0 });
+  return { directory, manifest, lines: manifest.lineChunks.flatMap((chunk) => readChunk(chunk, 'lines')),
+    hits: manifest.hitChunks.flatMap((chunk) => readChunk(chunk, 'hits')) };
+}
+
+/**
+ * W1-T17138 — THE SAME CORPUS, TRANSLATED ON EVERY CORE. Translation is per report and took 4 to 8 minutes a shard in
+ * one process (2026-12-16), so each part translates one run of the reports in its own process and the parts are folded.
+ * INVARIANT: one corpus leaves here, as {@link writePremappedCoverageDirectories} writes it. Parts that fail or cannot
+ * be folded are discarded, and the single pass answers, or refuses, with `singlePassReason` saying why.
+ */
+export async function writePremappedCoverageInParts(directories, outputDirectory, { maxChunkBytes = CHUNK_BYTES, parts = premapPartCount() } = {}) {
+  const singlePass = (reason) => ({ ...writePremappedCoverageDirectories(directories, outputDirectory, { maxChunkBytes }), parts: 1, ...(reason ? { singlePassReason: reason } : {}) });
+  if (directories.length === 0) return singlePass();
+  const files = rawReportFiles(directories);
+  const runs = files && files.length > 0 ? contiguousRuns(files, Math.min(parts, files.length)) : [];
+  if (runs.length < 2) return singlePass();
+  mkdirSync(dirname(resolve(outputDirectory)), { recursive: true });
+  const work = mkdtempSync(`${resolve(outputDirectory)}-parts-`);
+  let reason;
+  try {
+    const partDirectories = runs.map((_, index) => join(work, String(index)));
+    const firstTexts = firstDefineTexts(files), textsFile = join(work, 'first-texts.json');
+    writeFileSync(textsFile, JSON.stringify([...firstTexts]));
+    const settled = await Promise.allSettled(runs.map(([start, end], index) => promisify(execFile)(process.execPath, [
+      ...process.execArgv, fileURLToPath(import.meta.url), '--premap-output', partDirectories[index], '--premap-run', `${start}:${end}:${files.length}`, '--premap-texts', textsFile, ...directories,
+    ])));
+    const failed = settled.find(({ status }) => status === 'rejected');
+    if (failed) throw new Error(`a part failed: ${String(failed.reason.stderr || failed.reason.message).trim().split('\n').at(-1)}`);
+    const read = partDirectories.map(readPremappedPart);
+    const { lineState, hitRecords } = foldPremappedParts(read, firstTexts);
+    const sum = (key) => read.reduce((total, { manifest }) => total + manifest[key], 0);
+    const counts = { rawFileCount: sum('rawFileCount'), reportCount: sum('reportCount'), droppedRepeatInstances: sum('droppedRepeatInstances') };
+    if (counts.reportCount === 0) throw new Error('no part kept a report');
+    mkdirSync(outputDirectory, { recursive: true });
+    if (readdirSync(outputDirectory).length > 0) throw new Error(`${outputDirectory} is not empty`);
+    const stem = `${process.pid}-${Date.now()}`;
+    const reportChunks = [];
+    for (const { directory, manifest } of read) for (const chunk of manifest.reportChunks) {
+      const file = `coverage-mapped-${stem}-${String(reportChunks.length).padStart(8, '0')}.json`;
+      renameSync(join(directory, chunk.file), join(outputDirectory, file));
+      reportChunks.push({ ...chunk, file });
+    }
+    const planters = new Set(read.flatMap(({ manifest }) => manifest.definePlanters));
+    return { ...finishPremappedCorpus(outputDirectory, stem, maxChunkBytes, counts, planters, reportChunks, lineState, hitRecords), parts: runs.length };
+  } catch (error) {
+    reason = error.message;
+  } finally {
+    rmSync(work, { recursive: true, force: true });
+  }
+  return singlePass(reason);
 }
 
 /** The one premapped manifest in `directory`, or undefined when the directory holds none of its
@@ -1013,6 +1173,9 @@ export async function main(argv) {
       output: { type: 'string', short: 'o' },
       'compact-output': { type: 'string' },
       'premap-output': { type: 'string' },
+      'premap-parts': { type: 'string' },
+      'premap-run': { type: 'string' },
+      'premap-texts': { type: 'string' },
       'impact-map': { type: 'string' },
       sha: { type: 'string' },
       'source-root': { type: 'string' },
@@ -1037,13 +1200,19 @@ export async function main(argv) {
         `${r.placed} function span(s) placed on ${r.maps} source map(s))`,
     );
   } else if (values['premap-output']) {
-    const { rawFileCount, reportCount, lineFileCount, hitFileCount, output, premappedBytes, droppedRepeatInstances } =
-      writePremappedCoverageDirectories(positionals, values['premap-output']);
+    const run = values['premap-run'];
+    const { rawFileCount, reportCount, lineFileCount, hitFileCount, output, premappedBytes, droppedRepeatInstances, parts = 1, singlePassReason } =
+      run === undefined
+        ? await writePremappedCoverageInParts(positionals, values['premap-output'], values['premap-parts'] === undefined ? {} : { parts: Number(values['premap-parts']) })
+        : writePremappedCoverageDirectories(positionals, values['premap-output'], {
+            chosen: chosenRun(positionals, run), firstTexts: new Map(JSON.parse(readFileSync(values['premap-texts'], 'utf8'))),
+          });
+    if (singlePassReason) console.error(`coverage-merge-ratchet: premapped in one pass: ${singlePassReason}`);
     console.log(
       `coverage-merge-ratchet: premapped ${positionals.length} raw shard(s), ${rawFileCount} V8 file(s), ` +
         `${reportCount} retained process report(s), ` +
         `${lineFileCount} source file line record(s), ${hitFileCount} process line-hit record(s), ` +
-        `premappedBytes=${premappedBytes} droppedRepeatInstances=${droppedRepeatInstances} -> ${output}`,
+        `premappedBytes=${premappedBytes} droppedRepeatInstances=${droppedRepeatInstances} parts=${parts} -> ${output}`,
     );
   } else if (values['compact-output']) {
     const outputDirectory = values['compact-output'];
