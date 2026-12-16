@@ -5314,7 +5314,7 @@ export async function runDaemon(
   const inbox = deps.inboxResponder;
   const repository = inbox?.scope?.repository;
   const hostHeadroom = inbox && repository && ledgerReader
-    ? createHostHeadroomPage({ repository, ledgerPath: inbox.ledgerPath }, deps.hostHeadroomPage)
+    ? createHostHeadroomPage({ repository, ledgerPath: inbox.ledgerPath, clock: clockFromDateFn(deps.now) }, deps.hostHeadroomPage)
     : undefined;
   const alertPoll = deps.alertPoll ?? installedAlertPoll;
   // One attempt holds the interval; the ledger is read once per process; no poll due means no promise and no yield.
@@ -5378,6 +5378,14 @@ export async function runDaemon(
     try { deps.log?.("daemon.escalation.failed", { reason: "host headroom", error: String(error) }); }
     catch (reason) { detachedReportingFaults.push({ phase: "report.host_headroom", reason: reason }); }
   };
+  const trackHeadroomRecovery = (work: Promise<void> | undefined): void => {
+    headroomRecovery = work?.catch(headroomFailure).finally(() => { headroomRecovery = undefined; });
+  };
+  // W1-T17045: no tick or exit waits on this read, which held a booted daemon's loop for up to half an hour. The close of
+  // a page left open by an earlier process is followed as any other recovery.
+  const loadHeadroomHistory = (at: number): void => {
+    void hostHeadroom?.load(at)?.then(({ closing }) => { if (closing) trackHeadroomRecovery(closing); }, headroomFailure);
+  };
   const scanHeadroomRecovery = (): void => {
     if (!hostHeadroom || !hostHeadroom.armed() || headroomObservation || headroomRecovery || !ledgerReader) return;
     try {
@@ -5385,7 +5393,7 @@ export async function runDaemon(
         const row = ledgerRow(line);
         return row ? [row] : [];
       });
-      headroomRecovery = hostHeadroom.recover(rows)?.catch(headroomFailure).finally(() => { headroomRecovery = undefined; });
+      trackHeadroomRecovery(hostHeadroom.recover(rows));
     } catch (error) {
       const reason = String(error);
       headroomFailure(reason);
@@ -5512,6 +5520,11 @@ export async function runDaemon(
     lastHeadroomTick = headroomTick;
     headroomObservation = (async () => {
       const dispatchable = await waiting();
+      if (dispatchable > 0 && !hostHeadroom.loaded()) {
+        hostHeadroom.hold(at);
+        loadHeadroomHistory(at);
+        return;
+      }
       await hostHeadroom.observe(at, { ...gate, freeLanes, dispatchable });
     })().catch(headroomFailure).finally(() => { headroomObservation = undefined; });
     return headroomObservation;
@@ -5993,7 +6006,7 @@ export async function runDaemon(
     log("daemon.restart_history_unreadable", { error: String((error as Error)?.message ?? error) });
   }
   if (hostHeadroom && [...bootLedgerLines, ...restartHistoryLines].some(line => line.includes('"dispatch.host_headroom.escalated"'))) {
-    headroomRecovery = hostHeadroom.restore(idleLaneClock.now()).catch(headroomFailure).finally(() => { headroomRecovery = undefined; });
+    loadHeadroomHistory(idleLaneClock.now());
   }
   const archivedStarts = restartHistoryLines === bootLedgerLines ? [] :
     restartCycleLedgerRows(restartHistoryLines.filter(raw =>
@@ -6482,6 +6495,8 @@ export async function runDaemon(
     if (headroomRecovery) await headroomRecovery;
     scanHeadroomRecovery();
     if (headroomRecovery) await headroomRecovery;
+    const headroomClose = hostHeadroom?.stop();
+    if (headroomClose) await headroomClose.catch(headroomFailure);
     const releaseReviewIntake = holdReviewIntake(`daemon exiting (${stopReason}); review intake is closed`);
     try { return await settleSummary(stopReason, stopDetail, reporting); }
     // W1-T15983: the pulse outlives the stop drain (an in-flight sweep, reviews, judging), so a held exit is named.
@@ -11754,8 +11769,8 @@ export async function runDaemon(
         if (!restartDecided && inFlightTasks.size > 0) actOnDispatchFreshness(freshness);
       }).then(reload);
     };
-    // W1-T13354: a previous tick's headroom observation settles before this tick decides again. Unsettled, a slow
-    // history read skipped every later observation of the hold, and the pass outran it (#21613 flake screen).
+    // W1-T13354: a previous tick's headroom observation settles before this tick decides again, so no observation of the
+    // hold is skipped. W1-T17045: it waits for a page being written, never for the history read.
     const onDispatchTick = tickReloads || growsOnTick ? (): void | Promise<void> =>
       headroomObservation ? headroomObservation.then(decideOnDispatchTick) : decideOnDispatchTick() : undefined;
     sweepRetrigger.onDispatchTick = onDispatchTick;

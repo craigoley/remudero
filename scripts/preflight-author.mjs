@@ -767,7 +767,8 @@ export function attributeFailures({ root, baseSha, headSha, failing, unnamed = 0
   let boundMs = Math.ceil(Math.min(ceilingMs, headKnown ? headMs : ceilingMs));
   let tmpRoot, dir, added = false, base = { mergeBase: mb, boundMs, files, headMs: headKnown ? Math.ceil(headMs) : null, startMs: null };
   try {
-    tmpRoot = mkdtempSync(join(tmp(), 'rmd-author-base-'));
+    // W1-T17041: macOS's temp folder is a link and the runner reports real paths, so a linked root matches no base failure.
+    tmpRoot = realpathSync(mkdtempSync(join(tmp(), 'rmd-author-base-')));
     dir = join(tmpRoot, 'base');
     const add = probe(['worktree', 'add', '--detach', dir, mb]);
     added = add?.status === 0;
