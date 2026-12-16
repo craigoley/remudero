@@ -4520,6 +4520,29 @@ export const OPENWEIGHT_MAX_COMPLETION_TOKENS = 8_000;
  */
 export const OPENWEIGHT_REQUEST_TIMEOUT_MS = 180_000;
 
+export interface OpenWeightEmptyReply {
+  cause: "tool-in-reasoning" | "reasoning-only" | "no-output";
+  finishReason: string | null;
+  turn: number;
+  completionTokens: number;
+  reasoningTokens: number | null;
+  reasoningChars: number;
+}
+
+export function openWeightEmptyReply(message: { content?: unknown; reasoning?: unknown; reasoning_content?: unknown },
+  finishReason: unknown, usage: unknown, turn: number, completionTokens: number): OpenWeightEmptyReply | undefined {
+  if (typeof message.content === "string" && message.content.trim() !== "") return undefined;
+  const reasoning = typeof message.reasoning_content === "string" ? message.reasoning_content
+    : typeof message.reasoning === "string" ? message.reasoning : "";
+  const detail = (usage as { completion_tokens_details?: { reasoning_tokens?: unknown } } | null | undefined)
+    ?.completion_tokens_details?.reasoning_tokens;
+  const reasoningTokens = typeof detail === "number" && Number.isFinite(detail) && detail >= 0 ? detail : null;
+  const cause = /\bto=functions\./.test(reasoning) ? "tool-in-reasoning"
+    : reasoning.trim() !== "" || (reasoningTokens ?? 0) > 0 ? "reasoning-only" : "no-output";
+  return { cause, finishReason: typeof finishReason === "string" ? finishReason : null, turn, completionTokens,
+    reasoningTokens, reasoningChars: reasoning.length };
+}
+
 /** Raised when a reply was cut off by the completion budget rather than finished. */
 export class OpenWeightTruncatedReplyError extends RmdError {
   readonly finishReason: string;
@@ -5997,6 +6020,7 @@ export interface OpenWeightWorkerResult {
   openWeightCapacityShortfall?: CapacityShortfall;
   /** W1-T10877: see WorkerResult.openWeightErrorClass. */
   openWeightErrorClass?: string;
+  openWeightEmptyReply?: OpenWeightEmptyReply;
   sessionId: string;
   costUsd: number;
   numTurns: number;
@@ -7429,10 +7453,14 @@ export async function spawnOpenWeightWorker(
       }
       if (calls.length === 0) {
         lineageEnd = "stream-ended";
-        return reconcileBoundedProviderAttempt(
-          openWeightResult({ model: selection.model, effort: selection.effort, requestEfforts, servedModels, startedAt, clock, text, sessionId, turns, promptTokens, completionTokens, cacheReadTokens, cacheCreationTokens, ...(usesResponses ? { actualCostUsd: budgetSettledUsd } : {}), budgetReservedUsd, budgetSettledUsd, budgetHeldUsd, webSearchAttempted, webSearchAccepted, webSearchRefused, webSearchUsd }),
-          args.externalEffect,
-        );
+        const finished = openWeightResult({ model: selection.model, effort: selection.effort, requestEfforts, servedModels, startedAt, clock, text, sessionId, turns, promptTokens, completionTokens, cacheReadTokens, cacheCreationTokens, ...(usesResponses ? { actualCostUsd: budgetSettledUsd } : {}), budgetReservedUsd, budgetSettledUsd, budgetHeldUsd, webSearchAttempted, webSearchAccepted, webSearchRefused, webSearchUsd });
+        const emptyReply = openWeightEmptyReply(message as Parameters<typeof openWeightEmptyReply>[0],
+          payload.choices?.[0]?.finish_reason, (envelope as { usage?: unknown } | null)?.usage, turns, turnCompletionTokens);
+        if (emptyReply) {
+          finished.openWeightEmptyReply = emptyReply;
+          console.error(JSON.stringify({ event: "worker.openweight.empty_reply", deployment: selection.model, ...emptyReply }));
+        }
+        return reconcileBoundedProviderAttempt(finished, args.externalEffect);
       }
       if (turns >= maxTurns) throw new Error(`openweight tool loop exceeded maxTurns=${maxTurns}`);
       messages.push({ role: "assistant", content: message.content ?? null, tool_calls: calls });

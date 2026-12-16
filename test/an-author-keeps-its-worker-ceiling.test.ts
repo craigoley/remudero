@@ -3,13 +3,43 @@ import { execFileSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { test } from "node:test";
-import { acquireTestSlot, TEST_SLOT_DIR_ENV } from "../src/lib/test-slot.js";
+import { test, type TestContext } from "node:test";
+import { acquireTestSlot, memoryTestConcurrency, TEST_FILE_PEAK_BYTES, TEST_SLOT_DIR_ENV, testRunConcurrency } from "../src/lib/test-slot.js";
 import { RMD_TMP_PREFIX } from "../src/lib/tmp.js";
 import { makeRuntimeFixture } from "./helpers/native-runtime-fixture.js";
 const { main } = await import(new URL("../scripts/preflight-author.mjs", import.meta.url).href) as {
-  main: (argv: string[], deps: { root: string; select: () => { fullRun: boolean; suites: string[]; reasons: string[] } }) => number;
+  main: (argv: string[], deps: { root: string; select: () => { fullRun: boolean; suites: string[]; reasons: string[] };
+    host?: () => HostInputs; testSlot?: object }) => number;
 };
+type HostInputs = { cores: number; load1: number; headroomBytes: number };
+
+/** The width a host asks for: the lesser of its CPU and memory measures, from the same exports hostBudget reads. */
+const measuredWidth = (host: HostInputs): number => Math.min(testRunConcurrency(host, 1), memoryTestConcurrency(host.headroomBytes, TEST_FILE_PEAK_BYTES)!);
+/** One usable core left after the load, so CPU bounds it. */
+const NARROW_HOST: HostInputs = { cores: 4, load1: 1, headroomBytes: 32 * 1024 ** 3 };
+const WIDE_HOST: HostInputs = { cores: 8, load1: 0, headroomBytes: 32 * 1024 ** 3 };
+
+/** The shipped author over two real suites that each record the width flag they were started with. */
+function runAuthor(t: TestContext, host?: HostInputs) {
+  const f=makeRuntimeFixture();t.after(()=>f.cleanup());
+  for(const name of ["a","b"])writeFileSync(join(f.dir,`test/${name}.test.ts`),
+    'import assert from "node:assert/strict";import{writeFileSync}from"node:fs";import{test}from"node:test";'+
+    'test("records its own width",()=>{const widths=process.execArgv.filter(a=>a.startsWith("--test-concurrency="));'+
+    `assert.equal(widths.length,1,JSON.stringify(process.execArgv));writeFileSync("coverage/width-${name}",widths[0].split("=")[1]);});\n`);
+  f.git("add","test");f.git("commit","-m","test: record the width each real author child runs at");
+  const dir=mkdtempSync(join(tmpdir(),`${RMD_TMP_PREFIX}author-width-`));
+  t.after(()=>rmSync(dir,{recursive:true,force:true}));
+  const saved=[TEST_SLOT_DIR_ENV,"RMD_TEST_SLOTS","RMD_TEST_SLOT_PARENT"].map(key=>[key,process.env[key]] as const);
+  for(const [key] of saved)delete process.env[key];
+  process.env[TEST_SLOT_DIR_ENV]=dir;
+  try{
+    const injected=host&&{host:()=>host,testSlot:{load:()=>host,memoryHeadroom:()=>host.headroomBytes,log:()=>{}}};
+    const code=main([],{root:f.dir,select:()=>({fullRun:false,suites:["test/a.test.ts","test/b.test.ts"],reasons:["real width fixture"]}),...injected});
+    const receipt=JSON.parse(readFileSync(join(f.dir,"coverage/preflight-author.json"),"utf8"));
+    assert.equal(code,0,JSON.stringify({error:receipt.error,testSlot:receipt.testSlot,capacity:receipt.capacity}));
+    return{receipt,widths:["a","b"].map(name=>Number(readFileSync(join(f.dir,`coverage/width-${name}`),"utf8")))};
+  }finally{for(const [key,value] of saved)if(value===undefined)delete process.env[key];else process.env[key]=value;}
+}
 
 test("an explicit test-worker ceiling lowers a real lease and native descendants without widening slots", t => {
   const dir=mkdtempSync(join(tmpdir(),`${RMD_TMP_PREFIX}serial-ceiling-`));
@@ -65,22 +95,27 @@ test("a worker ceiling cannot raise CPU or memory capacity and survives a real u
   assert.equal(fallback.outcome,"slot_unavailable");assert.equal(fallback.concurrency,1);fallback.release();
 });
 
-test("the shipped author acquires one real worker before static and native execution",t=>{
-  const f=makeRuntimeFixture();t.after(()=>f.cleanup());
-  for(const name of ["a","b"])writeFileSync(join(f.dir,`test/${name}.test.ts`),
-    'import assert from "node:assert/strict";import{test}from"node:test";'+
-    'test("actual serial child",()=>{assert.ok(process.execArgv.includes("--test-concurrency=1"),JSON.stringify(process.execArgv));});\n');
-  f.git("add","test");f.git("commit","-m","test: observe real serial author children");
-  const prior=process.env[TEST_SLOT_DIR_ENV];process.env[TEST_SLOT_DIR_ENV]=join(f.dir,"slots");
-  try{
-    assert.equal(main([],{root:f.dir,select:()=>({fullRun:false,suites:["test/a.test.ts","test/b.test.ts"],reasons:["real serial fixture"]})}),0);
-    const r=JSON.parse(readFileSync(join(f.dir,"coverage/preflight-author.json"),"utf8"));
-    assert.equal(r.verdict,"passed");assert.equal(r.testSlot.concurrency,1);
-    assert.equal(r.steps.at(-1).testSummary.fail,0);
-  }finally{if(prior===undefined)delete process.env[TEST_SLOT_DIR_ENV];else process.env[TEST_SLOT_DIR_ENV]=prior;}
+test("W1-T13820 criterion 1: the shipped author runs its real children at the width it measured and acquired",t=>{
+  // The real host, at whatever load it has now. The width is read again once the slot is held, so a host that got
+  // busier, or a Mac whose stage is priced by its measured row (W1-T16665), may run below its grant and never above it.
+  const{receipt:r,widths}=runAuthor(t);
+  assert.equal(r.verdict,"passed");assert.equal(r.testSlot.outcome,"acquired");assert.equal(r.steps.at(-1).testSummary.fail,0);
+  const{cpuWorkers,memoryWorkers,slotConcurrency}=r.capacity.inputs;
+  assert.equal(slotConcurrency,r.testSlot.concurrency,"the width was priced against the grant this run holds");
+  assert.equal(r.executionWorkers,Math.min(cpuWorkers,memoryWorkers??slotConcurrency,slotConcurrency),JSON.stringify(r.capacity.inputs));
+  assert.deepEqual(widths,[r.executionWorkers,r.executionWorkers]);
 });
 
-test("a serial author refuses a wider real ancestor before any static or native work",t=>{
+test("W1-T13820 criterion 2: an injected host's measured width reaches both real children",t=>{
+  assert.equal(measuredWidth(NARROW_HOST),1);assert.ok(measuredWidth(WIDE_HOST)>1);
+  for(const host of [NARROW_HOST,WIDE_HOST]){
+    const width=measuredWidth(host);const{receipt:r,widths}=runAuthor(t,host);
+    assert.deepEqual(widths,[width,width]);
+    assert.deepEqual([r.suiteQueue.requestedWorkers,r.testSlot.concurrency,r.executionWorkers],[width,width,width]);
+  }
+});
+
+test("W1-T13820 criterion 3: an author refuses a real ancestor wider than its own measured width before any static or native work",t=>{
   const f=makeRuntimeFixture();t.after(()=>f.cleanup());
   // A bad author can reach only this failing static marker. No negative control
   // ever starts a parallel native pool, regardless of the inherited width.
@@ -90,13 +125,14 @@ test("a serial author refuses a wider real ancestor before any static or native 
   const dir=mkdtempSync(join(tmpdir(),`${RMD_TMP_PREFIX}wide-author-parent-`));
   t.after(()=>rmSync(dir,{recursive:true,force:true}));
   const owner=acquireTestSlot("deterministic wider real ancestor",{dir,slots:1,
-    load:()=>({cores:32,load1:0}),log:()=>{}});
-  t.after(()=>owner.release());assert.ok(owner.concurrency>1);
+    load:()=>({cores:32,load1:0}),memoryHeadroom:()=>32*1024**3,log:()=>{}});
+  t.after(()=>owner.release());
+  assert.ok(owner.concurrency>measuredWidth(NARROW_HOST),"the ancestor is wider than the width the author will ask for");
   const claim=JSON.parse(owner.childEnvironment!.RMD_TEST_SLOT_PARENT!);const held=readFileSync(claim.path,"utf8");
   const module=new URL("../scripts/preflight-author.mjs",import.meta.url).href;
   const code=`import {main} from ${JSON.stringify(module)};import fs from "node:fs";
     const root=${JSON.stringify(f.dir)};
-    const code=main([],{root,select:()=>({fullRun:false,suites:["test/a.test.ts"],reasons:["real wider-parent refusal"]})});
+    const code=main([],{root,host:()=>(${JSON.stringify(NARROW_HOST)}),select:()=>({fullRun:false,suites:["test/a.test.ts"],reasons:["real wider-parent refusal"]})});
     const receipt=JSON.parse(fs.readFileSync(root+"/coverage/preflight-author.json","utf8"));
     console.log("SERIAL_WITNESS="+JSON.stringify({code,verdict:receipt.verdict,error:receipt.error,
       steps:receipt.steps.map(s=>s.name),staticStarted:fs.existsSync(root+"/coverage/static-started")}));`;

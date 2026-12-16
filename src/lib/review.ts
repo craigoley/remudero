@@ -91,8 +91,9 @@ export type ReviewState = "success" | "failure" | "pending";
 /** States the commit-status poster accepts. */
 export type PostableReviewState = ReviewState;
 
-/** W1-T15559: every state the raw poster writes. `error` is no verdict: it only retires a run's own superseded pending
- *  ({@link retireSupersededReview}), and no guarded caller can publish it as one. */
+/** W1-T15559: every state the raw poster writes. `error` is no verdict: it only replaces a run's own pending, superseded
+ *  ({@link retireSupersededReview}) or given back ({@link releaseWithheldReviewClaim}), and no guarded caller can publish
+ *  it as one. The sweep reads it as no review yet (tick-read-worker's reviewStateFromRollup). */
 export type ReviewStatusWriteState = PostableReviewState | "error";
 
 /** Identity binds head/diff and exact body/claims: only commit/body edits renew retries, never metadata churn.
@@ -15345,6 +15346,86 @@ export function supersededReviewDescription(newHeadSha: string | undefined): str
     .slice(0, STATUS_DESC_MAX);
 }
 
+/** Replaces this run's own pending `remudero-review` on `sha` with the non-verdict `error`: reads the live status, and posts
+ *  only when it is pending and its writer is this run. The caller holds the review-status lock. Returns why the status was
+ *  kept, or undefined when it was replaced; a failed read or post is a kept status, never a throw. */
+async function replaceOwnPending(opts: {
+  owner: string; repo: string; sha: string; runId: string; description: string;
+  read: (args: string[]) => unknown; post?: NonNullable<PostReviewStatusGuardedOpts["retireOnSubjectChange"]>["post"];
+  renewToken?: () => Promise<ReviewTokenRenewal>;
+}): Promise<string | undefined> {
+  try {
+    const raw = await opts.read(combinedStatusRestArgs(opts.owner, opts.repo, opts.sha)) as {
+      statuses?: Array<{ context?: string; state?: string; description?: string }>;
+    } | null;
+    if (!raw || !Array.isArray(raw.statuses)) throw new Error("combined commit status has no readable statuses array");
+    const live = raw.statuses.find((status) => status?.context === REVIEW_CONTEXT);
+    const writer = reviewLiveStatusWriterRun(live?.description);
+    if (live?.state !== "pending") return `the live remudero-review is ${live?.state ?? "absent"}, not this run's pending`;
+    if (writer !== opts.runId) return `the live pending is owned by run ${writer ?? "unreadable"}, not this run`;
+    const refused = await postRenewingOnce(opts.post ?? postReviewStatus, { owner: opts.owner, repo: opts.repo, sha: opts.sha,
+      state: "error" as const, description: opts.description }, opts.renewToken);
+    return refused === undefined ? undefined : `GitHub refused the renewed token: ${refused}`;
+  } catch (error) {
+    // Recorded, not erased: each caller writes this reason on its own ledger row.
+    return `the pending could not be replaced: ${String((error as Error)?.message ?? error)}`;
+  }
+}
+
+/** W1-T17032: the description of a given-back claim. `withheld` names the host and the cause; its first clause is kept. */
+function releasedReviewDescription(withheld: string): string {
+  return `remudero-review: no verdict — ${withheld.split("; ")[0]}`.slice(0, STATUS_DESC_MAX);
+}
+
+/** W1-T17032's test seam: the GitHub reads and the status post {@link releaseWithheldReviewClaim} makes. */
+export interface ReleaseReviewClaimIo {
+  read?: (args: string[], options: { fresh: true }) => unknown | Promise<unknown>;
+  post?: NonNullable<PostReviewStatusGuardedOpts["retireOnSubjectChange"]>["post"];
+}
+
+/** W1-T17032 — a review that withholds its verdict for another host to judge gives its claim back on GitHub. OBSERVED
+ *  2026-12-15 on #22402: a withheld macOS review left its pending claim standing, and the fleet, on a host that cannot read
+ *  this one's ledger, waited for it to age out. Under the review-status lock, the run's own live pending becomes `error`
+ *  ({@link replaceOwnPending}), which the sweep reads as no review yet. The claim stays when another run took it over, and
+ *  when this head's history holds a success or a failure (the fleet settles that input from its delivered verdict) or
+ *  cannot be read. Returns why the status was kept, or undefined when the claim was given back; never throws. */
+export async function releaseWithheldReviewClaim(opts: {
+  owner: string; repo: string; sha: string; taskId: string; runId: string; ledgerPath: string;
+  /** Why the verdict was withheld: it opens with the host and the cause. */
+  withheld: string;
+  claimLost: () => Promise<string | undefined>;
+  renewToken?: () => Promise<ReviewTokenRenewal>;
+  lockOpts?: AcquireReviewStatusLockOpts;
+  io?: ReleaseReviewClaimIo;
+}): Promise<string | undefined> {
+  const { owner, repo, sha, runId } = opts;
+  const read = opts.io?.read ?? ((args: string[], options: { fresh: true }) => ghJsonAsync(args, undefined, undefined, options));
+  let handle: ReviewStatusLockHandle | undefined;
+  try {
+    handle = await acquireReviewStatusLock(join(dirname(opts.ledgerPath), "review-status-locks", `${opts.taskId}.lock`), opts.lockOpts);
+    const taker = await opts.claimLost();
+    if (taker !== undefined) return `run ${taker} took this review over`;
+    const history = await readHistoryPages(read, `repos/${owner}/${repo}/commits/${sha}/statuses`) as Array<Record<string, unknown> | null>;
+    if (history.some((row) => typeof row?.context !== "string" || typeof row.state !== "string")) {
+      throw new Error("GitHub returned an incomplete commit status history");
+    }
+    const reviews = history.filter((row) => row!.context === REVIEW_CONTEXT);
+    const verdict = reviews.find((row) => row!.state === "success" || row!.state === "failure");
+    if (verdict !== undefined) return `this head already has a ${String(verdict!.state)} remudero-review in its history`;
+    // A history without this run's claim is not this head's whole history, so it cannot show that no verdict was posted.
+    if (!reviews.some((row) => typeof row!.description === "string" && reviewLiveStatusWriterRun(row!.description) === runId)) {
+      throw new Error("the head's status history does not show this run's claim");
+    }
+    return await replaceOwnPending({ owner, repo, sha, runId, read: (args) => read(args, { fresh: true }), post: opts.io?.post,
+      renewToken: opts.renewToken, description: releasedReviewDescription(opts.withheld) });
+  } catch (error) {
+    // Recorded, not erased: the caller writes this reason on its review.post_refused row.
+    return `the claim could not be given back: ${String((error as Error)?.message ?? error)}`;
+  } finally {
+    handle?.release();
+  }
+}
+
 /** W1-T15559 — a review whose post the subject-freshness rule refused (PR #21352, 2026-12-01: a 49-minute review of
  *  c0be5d2a9 refused at 16:25Z after the head moved at 16:08Z) left its own `review in progress` pending on the old head
  *  until it aged out, and queued nothing for the new one. Runs inside the review-status lock, after the refusal row.
@@ -15355,26 +15436,9 @@ export function supersededReviewDescription(newHeadSha: string | undefined): str
 async function retireSupersededReview(opts: PostReviewStatusGuardedOpts,
   lifecycle: PrLifecycleState): Promise<SupersededReviewRetirement> {
   const newHeadSha = lifecycle.reviewInputHeadSha;
-  let statusKept: string | undefined;
-  try {
-    const fetch: GhApiFetcher = opts.fetchPublisher ?? ((args) => ghJsonAsync(args));
-    const raw = await fetch(combinedStatusRestArgs(opts.owner, opts.repo, opts.sha)) as {
-      statuses?: Array<{ context?: string; state?: string; description?: string }>;
-    } | null;
-    if (!raw || !Array.isArray(raw.statuses)) throw new Error("combined commit status has no readable statuses array");
-    const live = raw.statuses.find((status) => status?.context === REVIEW_CONTEXT);
-    const writer = reviewLiveStatusWriterRun(live?.description);
-    if (live?.state !== "pending") statusKept = `the live remudero-review is ${live?.state ?? "absent"}, not this run's pending`;
-    else if (writer !== opts.runId) statusKept = `the live pending is owned by run ${writer ?? "unreadable"}, not this run`;
-    else {
-      const refused = await postRenewingOnce(opts.retireOnSubjectChange?.post ?? postReviewStatus, { owner: opts.owner,
-        repo: opts.repo, sha: opts.sha, state: "error" as const, description: supersededReviewDescription(newHeadSha) }, opts.renewToken);
-      if (refused !== undefined) statusKept = `GitHub refused the renewed token: ${refused}`;
-    }
-  } catch (error) {
-    // Recorded, not erased: the requeue row below carries status_replaced false and this reason.
-    statusKept = `the pending could not be replaced: ${String((error as Error)?.message ?? error)}`;
-  }
+  const statusKept = await replaceOwnPending({ owner: opts.owner, repo: opts.repo, sha: opts.sha, runId: opts.runId,
+    read: opts.fetchPublisher ?? ((args) => ghJsonAsync(args)), post: opts.retireOnSubjectChange?.post,
+    renewToken: opts.renewToken, description: supersededReviewDescription(newHeadSha) });
   const statusReplaced = statusKept === undefined;
   const requeuedInput = lifecycle.reviewInputDigest;
   appendLedger(opts.ledgerPath, {

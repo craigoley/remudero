@@ -2,12 +2,54 @@
 
 The measured forensics, incidents and design arguments that were removed from `src/lib/status.ts` when its comments were compacted to the plain-language standard.
 
-Each section below carries the removed block VERBATIM, under a heading naming the symbol it
-explained, and the code keeps a one-line `Why:` pointer wherever the history mattered. Nothing
-here was rewritten: this is the original text, so a reader chasing a bound or an incident reads
-what the author of that bound actually wrote.
+Each archived block appears VERBATIM under a heading naming the symbol it
+explained, and the code keeps a one-line `Why:` pointer wherever the history mattered.
 
 Line numbers are positions in `src/lib/status.ts` at the merge base of the compaction PR.
+
+## SBX-T1..T3 queued credit ruling
+
+GitHub confirms the three WS-1 commissioning merges into sandbox `main`. Each PR has an
+exact `Remudero-Task:` body trailer and a matching `run-SBX-Tn-*` head branch. The
+[historical ledger census](#credit_scan_max_rotations) found a merge-credit row for each
+task at rotation depth 21. Current ledger retention and the live daemon projection could
+not be verified from this checkout.
+
+| Task | Merged sandbox PR | Ledger credit in the historical census |
+| --- | --- | --- |
+| `SBX-T1` | [#6](https://github.com/craigoley/remudero-sandbox/pull/6) | Yes, depth 21 |
+| `SBX-T2` | [#7](https://github.com/craigoley/remudero-sandbox/pull/7) | Yes, depth 21 |
+| `SBX-T3` | [#8](https://github.com/craigoley/remudero-sandbox/pull/8) | Yes, depth 21 |
+
+**SBX-credit-cause:** All three inline records still store `status: queued` in the
+[sandbox plan on origin/main](https://github.com/craigoley/remudero-sandbox/blob/main/plan/tasks.yaml).
+`parseTasksFromYaml` preserves that field in [src/lib/plan.ts](../../src/lib/plan.ts).
+A replay with the merged PR metadata and changed paths returned `merged` for each task
+through the trailer rung of `deriveStatus`, and through its head-branch rung with
+trailer lookup disabled. That projection leaves the YAML alone.
+[src/lib/status.ts](../../src/lib/status.ts)
+
+The primary plan cites the three sandbox IDs in W1-T12d's commissioning evidence.
+Its status pass projects the task records in the loaded plan, so that citation
+doesn't put any of the three sandbox records into the primary projection.
+[Primary plan](../../plan/tasks.yaml) · [Credit candidate builder](../../src/lib/tick-read-worker.ts)
+
+**SBX-NOTES-check:** On remudero-sandbox `origin/main`, `README.md` contains both
+`Daemon drill line 1.` and `Daemon drill line 2.`, and `NOTES.md` contains
+`commissioned by the daemon`. `NOTES.md` is absent from this primary checkout.
+[Sandbox README](https://github.com/craigoley/remudero-sandbox/blob/main/README.md) ·
+[Sandbox NOTES](https://github.com/craigoley/remudero-sandbox/blob/main/NOTES.md)
+
+The remaining defect for the operator is missing status writeback for the sandbox's
+inline plan. It belongs to the plan reconciliation introduced by W1-T3043.
+`planReconcileCommand` writes shards and reports creditable inline records for a
+manual status edit, as documented by W1-T5035. The daemon wires the measurement
+cadence that runs plan reconciliation only for its self target.
+[Reconcile command](../../src/run-task.ts) · [Daemon wiring](../../src/cli/commands/daemon.ts)
+
+W1-T2963 was withdrawn after its dispatch-frontier claim was refuted. W1-T2387
+addresses credit for merges whose PR bodies omit the trailer. These three PRs all
+carry it, and the replay confirms the existing credit path accepts them.
 
 ## node:fs default import
 
