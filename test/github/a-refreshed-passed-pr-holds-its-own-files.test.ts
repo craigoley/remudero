@@ -113,6 +113,21 @@ test("a hold ends when the holder merges, is armed, is refreshed again or its re
   }
 });
 
+test("a ledger row without a PR URL settles a lap by PR number", () => {
+  const started = NOW - 2 * MIN;
+  const matching = [
+    hold(HOLDER, started, HOLDER_FILES),
+    { ts: iso(started + MIN), step: "automerge.armed", pr_number: 22352 },
+  ];
+  assert.deepEqual(measuredRefreshLapsMs(matching), [MIN]);
+
+  const malformed = [
+    hold("https://github.com/craigoley/remudero/pull/not-a-number", started, HOLDER_FILES),
+    { ts: iso(started + MIN), step: "automerge.armed", pr_number: 22352 },
+  ];
+  assert.deepEqual(measuredRefreshLapsMs(malformed), []);
+});
+
 test("a red main ends every hold, so a fix for main is never kept waiting", (t) => {
   t.mock.timers.enable({ apis: ["Date"], now: NOW });
   const held = [...laps(OWN_FILES_HOLD_MIN_LAPS), hold(HOLDER, NOW - 30 * MIN, HOLDER_FILES)];
