@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { repairMissingAcceptance } from "#src/lib/body-repair.js";
 import { createHeadRehomePorts } from "#src/lib/head-rehome.js";
+import { ensureJudgeableBody } from "#src/lib/plan-pr-emitter.js";
+import { acceptanceAuthorTimeCheck } from "#src/lib/review.js";
 import { DEFAULT_SWEEP_POLICY, runSweep, type OpenPrView, type SweepDeps } from "#src/lib/sweep.js";
-import { repairPrMetadata } from "#src/run-task.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 const HEAD = "a".repeat(40);
@@ -46,14 +48,17 @@ function fixture(otherReds: readonly string[] = [], liveOnlyReds: readonly strin
     readLedger: () => [...rows], appendLine: (_path, row) => { rows.push(row); },
     arm: () => { effects.push("arm"); }, close: () => { effects.push("close"); },
     escalate: () => { effects.push("escalate"); }, dispatchFix: () => { effects.push("fix"); },
-    repairMetadata: (pr, checks) => repairPrMetadata(pr, checks,
-      (_url, fields) => {
-        assert.equal(fields.title, undefined);
-        assert.ok(fields.body);
-        body = fields.body;
-        effects.push("edit body");
-      },
-      () => ({ body }), () => [], () => ({ kind: "read", files: addedTests })),
+    // The no-header cure repairPrMetadata selects, called from its leaf: test/ may gain no new importer of run-task.
+    // a-metadata-only-body-red-gets-its-proof-repaired-not-a-question.test.ts covers repairPrMetadata itself.
+    repairMetadata: async (_pr, checks) => {
+      assert.deepEqual(checks, [ACCEPTANCE]);
+      const cure = repairMissingAcceptance(body, { kind: "read", files: addedTests }, undefined, acceptanceAuthorTimeCheck, ensureJudgeableBody);
+      assert.ok(cure, "the fixture body has no Acceptance header");
+      if (cure.kind === "no-cure") return { repaired: false, noCure: true, reason: cure.reason };
+      body = cure.repairedBody;
+      effects.push("edit body");
+      return { repaired: true, reason: "edited body through the PR REST endpoint" };
+    },
     headRehome: createHeadRehomePorts({
       owner: "acme", repo: "repo", requiredChecks: [ACCEPTANCE, ...otherReds, ...liveOnlyReds],
       judgeQuiet: async () => ({ quiet: true, reason: "author handed off" }),
