@@ -980,6 +980,12 @@
       "grepHint": "W1-T9930: blocked_inflight verdicts versus the lifetime attribution counter"
     },
     {
+      "path": "docs/forensics/w1-t9939-escalation-check-repair-correlation.md",
+      "title": "W1-T9939 escalation, check and repair correlation",
+      "summary": "The common-cause hypothesis is unproven: the original run's escalation list was not recovered, so no per-PR check or repair attribution is justified.",
+      "grepHint": "W1-T9939 escalation, check and repair correlation"
+    },
+    {
       "path": "docs/forensics/why-a-review-refuses-head-task-metadata-unavailable.md",
       "title": "Why a review refuses head-task-metadata-unavailable",
       "summary": "Partial forensic record for W1-T10346: verified mechanisms and historical reports, with the missing cohort evidence identified explicitly.",
