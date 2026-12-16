@@ -1688,6 +1688,12 @@
       "grepHint": "Ripgrep invocation inside task workers"
     },
     {
+      "path": "docs/satellite-core-catalog-map.md",
+      "title": "Satellite plan reads and the core catalog",
+      "summary": "A strict ops-catalog read can resolve a core record's missing dependency in Remudero's own plan.",
+      "grepHint": "Satellite plan reads and the core catalog"
+    },
+    {
       "path": "docs/scout-garden-filing-failed-recon.md",
       "title": "Scout filing failures in the symptom census",
       "summary": "The scheduled scout’s own `scout.garden_filing_failed` rows are excluded from its symptom census.",
