@@ -263,6 +263,20 @@ function withGlobalFsmonitor<T>(name: string, body: () => T): T {
   }
 }
 
+/** {@link withGlobalFsmonitor} for an awaited `body`: the config stays set until it settles. Runs `body` with a global git config whose core.fsmonitor writes `name`'s marker. */
+async function withGlobalFsmonitorAsync<T>(name: string, body: () => Promise<T>): Promise<T> {
+  const config = join(root, `global-${name}.gitconfig`);
+  writeFileSync(config, `[core]\n\tfsmonitor = sh -c 'touch "${marker(`global-fsmonitor-${name}`)}"'\n`);
+  const prior = process.env.GIT_CONFIG_GLOBAL;
+  process.env.GIT_CONFIG_GLOBAL = config;
+  try {
+    return await body();
+  } finally {
+    if (prior === undefined) delete process.env.GIT_CONFIG_GLOBAL;
+    else process.env.GIT_CONFIG_GLOBAL = prior;
+  }
+}
+
 const BODY = `fixture body\n\nRemudero-Task: ${TASK}`;
 const ABSENT_SHA = "6135613561356135613561356135613561356135";
 
@@ -307,19 +321,19 @@ describe("W1-T6135: planCriteriaAtMergeForRepair reads a PR head through the lea
 });
 
 describe("W1-T6135: materializeReviewerSnapshot checks out the PR head through the leaf", () => {
-  it("refuses a PR-head tree whose .git pointer names a planted gitdir, never writing the marker", () => {
+  it("refuses a PR-head tree whose .git pointer names a planted gitdir, never writing the marker", async () => {
     const { wt, head } = cutLane();
     pointAt(wt, plantGitDir("snapshot"));
     const reviewRoot = mkdtempSync(join(root, "review-"));
-    assert.throws(() => runTask.materializeReviewerSnapshot(reviewRoot, wt, head),
+    await assert.rejects(runTask.materializeReviewerSnapshot(reviewRoot, wt, head),
       (e: unknown) => e instanceof Error && e.name === "ReviewerSnapshotError" && /not a readable Git repository/.test(e.message));
     assert.equal(existsSync(marker("planted-fsmonitor-snapshot")), false, "the planted fsmonitor never ran");
   });
 
-  it("materializes a legitimate PR head, its checkout running no code-executing config", () => {
+  it("materializes a legitimate PR head, its checkout running no code-executing config", async () => {
     const { wt, head } = cutLane();
     const reviewRoot = mkdtempSync(join(root, "review-"));
-    const snapshot = withGlobalFsmonitor("snapshot", () => runTask.materializeReviewerSnapshot(reviewRoot, wt, head));
+    const snapshot = await withGlobalFsmonitorAsync("snapshot", () => runTask.materializeReviewerSnapshot(reviewRoot, wt, head));
     assert.equal(snapshot.cwd, join(reviewRoot, "checkout"));
     assert.equal(raw(snapshot.cwd, "rev-parse", "HEAD").trim(), head);
     assert.equal(readFileSync(join(snapshot.cwd, "plan", "tasks.yaml"), "utf8").includes(TASK), true);

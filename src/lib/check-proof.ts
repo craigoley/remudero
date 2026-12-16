@@ -1200,3 +1200,17 @@ export function hostWorktreeGitAtTopLevel(dir: string, args: string[], opts: Hos
     }
   }
 }
+
+/** {@link hostWorktreeGitAtTopLevel} off the event loop: the same upward walk, each step awaiting the async leaf. */
+export async function hostWorktreeGitAtTopLevelAsync(dir: string, args: string[], opts: HostWorktreeGitOptions = {}): Promise<string> {
+  const log = opts.log ?? ((step: string, extra: Record<string, unknown>) => {
+    if (extra.observed !== "<absent>") console.error(JSON.stringify({ event: step, ...extra }));
+  });
+  for (let at = resolve(dir); ; at = dirname(at)) {
+    try {
+      return await hostWorktreeGitAsync(at, args, { ...opts, log });
+    } catch (error) {
+      if (!(error instanceof WorktreePointerRefusedError) || error.observed !== "<absent>" || dirname(at) === at) throw error;
+    }
+  }
+}

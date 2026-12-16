@@ -4,7 +4,9 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { join } from "node:path";
 
-import { affectedSelectionOrFull, changedSymbols, readAffectedSuitesInput, shadowRecord } from "./affected-suites.js";
+import {
+  affectedSelectionOrFull, changedSymbols, parseSelectorEdgeFile, readAffectedSuitesInput, selectorEdgeFilePath, shadowRecord,
+} from "./affected-suites.js";
 import { callerReachableSuites } from "./ci-parity.js";
 import { defaultPreflightSpawn, type PreflightSpawn } from "./commit-message.js";
 import { catalogOrigins } from "./catalog-origins.js";
@@ -1717,7 +1719,8 @@ async function withoutMassFailures<M extends SelectorShadowMiss>(
  *  nothing (W1-T5350; `mainFailures` reads main's CI at a run's base sha). The shared gardener seam carries
  *  state, checkout, workspace and log; the reads are this gardener's own inputs, passed beside it
  *  rather than declared as another seam shape. `isRepaired` overrides the default repair test (the
- *  home task's plan status is merged/done, or src/lib/affected-suites.ts already names the suite). */
+ *  home task's plan status is merged/done, or src/lib/affected-suites.ts or the suite's own file under
+ *  scripts/selector-edges/ already records it). */
 export async function runSelectorShadowGardener(
   deps: GardenerDeps,
   readRuns: () => SelectorShadowRun[],
@@ -1805,7 +1808,11 @@ export async function runSelectorShadowGardener(
     if (isRepaired) return isRepaired(home, file);
     const status = statusOf.get(home);
     if (status !== undefined && SELECTOR_SHADOW_REPAIRED_STATUSES.has(status)) return true;
-    return (readFileIfExists(join(deps.repoRoot, "src", "lib", "affected-suites.ts")) ?? "").includes(file);
+    if ((readFileIfExists(join(deps.repoRoot, "src", "lib", "affected-suites.ts")) ?? "").includes(file)) return true;
+    // A malformed file records no edge, so it repairs nothing: the selector runs in full until it is fixed.
+    const edgeFile = selectorEdgeFilePath(file);
+    const recorded = readFileIfExists(join(deps.repoRoot, edgeFile));
+    return recorded !== undefined && "edges" in parseSelectorEdgeFile(edgeFile, recorded);
   };
   const edgeOf = (miss: SelectorShadowMiss, paths: readonly string[]): string =>
     `${paths.length ? paths.join(", ") : SELECTOR_SHADOW_NO_PATH_EDGE} -> ${miss.file}`;

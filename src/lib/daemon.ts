@@ -8891,7 +8891,7 @@ export async function runDaemon(
     }
   });
   // W1-T15465: each posted review's verbatim reasons mirrored to the private plan repository's review-reasons branch.
-  // Started beside the tick's sweeps and never awaited by the tick: one pass at a time, and a pass that fails or throws
+  // Started beside the tick's sweeps and on the due-rungs timer, never awaited: one pass at a time, and a pass that fails or throws
   // changes nothing the daemon does. Omitted: the live mirror in a live process, none under test; `null` turns it off.
   const reviewReasonsStateDir = deps.fleetLane?.stateDir ?? deps.plainBackfill?.stateDir;
   const reviewReasonsPass = deps.mirrorReviewReasons === undefined
@@ -9175,6 +9175,9 @@ export async function runDaemon(
   };
   const dueRungsTick = (): void => {
     if (dueRungsStopped) return;
+    // An iteration awaits its whole lane pool, which refills in place, so its top can be an hour away; the mirror is
+    // single-flight and idempotent, so it starts here too and never waits for the next iteration top.
+    startReviewReasonsMirror();
     const looks: Promise<unknown>[] = [readOnlyRungs.start()];
     if (spendGatesOpen) looks.push(intakeRungs.start(), wipeTestRung.start());
     looks.push(...payOwedCadences(looks[0]!));
