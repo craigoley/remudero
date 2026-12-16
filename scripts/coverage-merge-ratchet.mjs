@@ -6,7 +6,7 @@ import { availableParallelism, freemem } from 'node:os';
 import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createHash } from 'node:crypto';
-import { createRequire } from 'node:module';
+import { createRequire, SourceMap } from 'node:module';
 import { parseArgs, promisify } from 'node:util';
 import { isMainModule } from "./lib/argv.mjs";
 import { parseLcovRecords } from './lib/lcov.mjs';
@@ -446,6 +446,49 @@ function addRecordedDrops(record, counts, file) {
   counts.droppedRepeatInstances += dropped;
 }
 
+// W1-T17156 — A LINE ABOVE A CLASS IS NOT COVERED UNLESS A PROCESS RAN IT. esbuild (tsx, keepNames) opens each class
+// with a static block that sets its name, and maps that block to line 1, column 0. V8 reports the class's static code
+// as one function that ran once, so Node wrote "ran once" on every line from 1 to the class, over the zero of each
+// uncalled function there: 85,206 of 606,511 lines in a replay of 2026-12-16.
+const STATIC_CODE = '<static_initializer>';
+
+/** `report` with each class's static code starting where the source's own static code does, past the compiler's
+ *  block. `starts` keeps the answer per generated script. */
+export function withoutCompilerStaticBlocks(report, starts) {
+  const cache = report['source-map-cache'];
+  if (!cache || !report.result?.some(({ url, functions }) => cache[url]?.data && functions.some((fn) => fn.functionName === STATIC_CODE))) return report;
+  const result = report.result.map((script) => {
+    const { data, lineLengths } = cache[script.url] ?? {};
+    if (!data || !script.functions.some((fn) => fn.functionName === STATIC_CODE)) return script;
+    let known = starts.get(data.mappings);
+    if (!known) { known = new Map(); starts.set(data.mappings, known); }
+    let map;
+    const functions = script.functions.map((fn) => {
+      if (fn.functionName !== STATIC_CODE || !fn.ranges?.length) return fn;
+      const [{ startOffset, endOffset, count }, ...nested] = fn.ranges;
+      const key = `${startOffset}:${endOffset}`;
+      if (!known.has(key)) known.set(key, ownStaticCodeStart(map ??= new SourceMap(data, { lineLengths }), lineLengths, startOffset, endOffset));
+      return { ...fn, ranges: [{ startOffset: known.get(key), endOffset, count }, ...nested] };
+    });
+    return { ...script, functions };
+  });
+  return { ...report, result };
+}
+
+/** The first offset in [start, end) that does not map to the very start of the source, or `end`. */
+function ownStaticCodeStart(map, lineLengths, start, end) {
+  let line = 0;
+  let lineStart = 0;
+  while (line < lineLengths.length && start > lineStart + lineLengths[line]) lineStart += lineLengths[line++] + 1;
+  let offset = start;
+  for (; offset < end; offset++) {
+    if (offset > lineStart + lineLengths[line]) lineStart += lineLengths[line++] + 1;
+    const { originalLine, originalColumn } = map.findEntry(line, offset - lineStart);
+    if (originalLine > 0 || originalColumn > 0) break;
+  }
+  return offset;
+}
+
 /**
  * W1-T9481 — A LINE ANY SINGLE PROCESS RAN IS NEVER MERGED DOWN TO ZERO. A file a tsx test loads
  * (CJS-transformed, source-mapped) and a plain-node child loads natively reaches the merge in two
@@ -459,6 +502,7 @@ function addRecordedDrops(record, counts, file) {
 function recordLineState(coverage, firstTexts = new Map()) {
   const lineState = new Map();
   const ownTexts = {};
+  const staticStarts = new Map();
   let reportWrites;
   const getLines = coverage.getLines.bind(coverage);
   coverage.getLines = (url, source) => {
@@ -497,7 +541,7 @@ function recordLineState(coverage, firstTexts = new Map()) {
   const mapReport = (report) => {
     reportWrites = new Map();
     try {
-      return { result: coverage.mapCoverageWithSourceMap(report), writes: reportWrites };
+      return { result: coverage.mapCoverageWithSourceMap(withoutCompilerStaticBlocks(report, staticStarts)), writes: reportWrites };
     } finally {
       reportWrites = undefined;
     }
