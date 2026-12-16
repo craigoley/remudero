@@ -3,7 +3,7 @@ import { createTargetWipMemory } from "../../lib/target-wip-ownership.js";
 import { pendingImprovementActions } from "../../lib/improvement-thread.js";
 import type { RatifyCliGateway } from "../../lib/panel-graph.js";
 /** The daemon CLI handler moved from src/run-task.ts (W1-T9333). The wrapper supplies DaemonCommandHost. */
-import type { tickReadProducer, TickReadFacts, TickReadInput, TickReadRequest } from "../../lib/tick-read-worker.js";
+import type { DispatchReadPurpose, tickReadProducer, TickReadFacts, TickReadInput, TickReadRequest } from "../../lib/tick-read-worker.js";
 import { endLiveGardenPasses, registeredGardenEnabled, registeredGardenTargetArgs } from "../../lib/garden-registry.js";
 import { startReadPlane, startReadPlaneTelemetry, onePassPerGeneration, freshReadGeneration, joinableRead, keepLastServe, type ReadGeneration } from "../../lib/read-plane.js";
 import { remeasureSettledGoals, withGoalRemeasurement } from "../../lib/goals.js";
@@ -1910,6 +1910,8 @@ export async function daemonCommand(
   // discarded knownBoardPrs and forced a cold closed-PR walk every tick. resetFailureFlags clears
   // each tick's failed verdicts and their empty rows while retaining the delta cache.
   let lastReviewProjection: Map<string, StatusProjection> | undefined;
+  // W1-T17123: the read lastReviewProjection came from; a lane refill's carries no sweep facts, so it is kept apart.
+  let lastReviewSnapshot: ReadGeneration<TickReadFacts> | undefined;
   const activePlanRef: { current: Plan } = { current: plan };
   const projectionGithub = githubFactory(target.owner, target.repo);
   const boardOpenPrCount = createOpenPrCountObservation();
@@ -2726,25 +2728,29 @@ export async function daemonCommand(
     };
     const restorePublicDispatchProjection = (): MergedSet | undefined => {
       const projection = lastReviewProjection;
-      if (!lastRepairSnapshotGeneration || !projection) return undefined;
-      if (lastProj !== projection) publishDispatchProjection(lastRepairSnapshotGeneration, projection);
+      if (!lastReviewSnapshot || !projection) return undefined;
+      if (lastProj !== projection) publishDispatchProjection(lastReviewSnapshot, projection);
       return id => projection.get(id)?.merged ?? false;
     };
     const wakeMarkerPath = sweepWakeMarkerPath(config.root);
     const tickRefresher = firstTickRead ? buildDaemonReadRefresher({
       read: firstTickRead,
-      readForCatalogReselection: readTickFacts && ((input: TickReadInput) => readTickFacts({ ...input, purpose: "catalog-reselection" })),
+      // Never the joinable tick read: a full pass that joined a dispatch-only one would be served empty views.
+      readForDispatch: readTickFacts,
       plan: () => activePlanRef.current, previous: () => lastProj,
       observePhases: (phases: ProjectPlanPhases) => { pendingRefreshMergedPhases = phases; },
       invalidate: () => { tickReadGeneration = undefined; tickReadStartedAtMs = tickReadClock.now(); },
-      publish: (snapshot: ReadGeneration<TickReadFacts>, purpose?: "catalog-reselection") => {
+      publish: (snapshot: ReadGeneration<TickReadFacts>, purpose?: DispatchReadPurpose) => {
         const projection = new Map(snapshot.facts.projection);
         publishDispatchProjection(snapshot, projection);
-        // The supplemental dispatch projection does not replace the generation served to review and repair.
         if (purpose !== "catalog-reselection") {
+          lastReviewSnapshot = snapshot;
+          lastReviewProjection = projection;
+        }
+        // No dispatch-only projection replaces the generation served to review and repair.
+        if (purpose === undefined) {
           tickReadGeneration = snapshot;
           lastRepairSnapshotGeneration = snapshot;
-          lastReviewProjection = projection;
           refillReader?.observeRead(snapshot.settledAtMs ?? tickReadClock.now());
         }
         pendingTickReadStages = snapshot.facts.readStageMs;
@@ -2752,7 +2758,7 @@ export async function daemonCommand(
       ledgerPath, statusPath, log,
     }) : undefined;
     const refillReader = tickRefresher ? createRefillReader<Plan | undefined>({
-      read: (plan) => tickRefresher(plan),
+      read: (plan) => tickRefresher(plan, "lane-refill"),
       published: () => {
         // W1-T14893: the coalesced marker and the newest pull_request closed wake, which no later delivery overwrites.
         refillReader?.observeWake(readSweepWakeMarker(wakeMarkerPath));
