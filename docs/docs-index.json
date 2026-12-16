@@ -1208,6 +1208,12 @@
       "grepHint": "Scout filing failure ledger emitter"
     },
     {
+      "path": "docs/recon/scout-garden-filing-failed.md",
+      "title": "Measure the scout gardener's own garden-filing failures and which refusal drives them",
+      "summary": "The seven-day UTC window ends at `2026-12-16T07:59:06.987Z`.",
+      "grepHint": "Measure the scout gardener's own garden-filing failures and which refusal drives them"
+    },
+    {
       "path": "docs/recon/scout-lane-task-structure.md",
       "title": "Scout-lane task structure",
       "summary": "The W1-T9269 and W1-T9271 shards in `plan/tasks.d/` use the same filing shape for two recurring ledger steps.",
