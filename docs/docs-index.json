@@ -1046,6 +1046,12 @@
       "grepHint": "W1-T11043 record location"
     },
     {
+      "path": "docs/forensics/w1-t12435-authoritative-task-record.md",
+      "title": "W1-T12435 authoritative task record",
+      "summary": "The ops catalog holds the authoritative record for W1-T12435.",
+      "grepHint": "W1-T12435 authoritative task record"
+    },
+    {
       "path": "docs/forensics/w1-t15181-core-shed-table.md",
       "title": "Core memory-shed incident replay, 2026-11-26–27 UTC",
       "summary": "The retained core ledger extract contains 1,261 loop-lag rows and no shed or shed-held rows in the incident window.",
