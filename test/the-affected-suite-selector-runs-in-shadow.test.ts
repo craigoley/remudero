@@ -2295,6 +2295,63 @@ const crossProviderReviewEdges = [
   "test/ledger/a-union-stream-answers-a-stored-rotation-unopened.test.ts",
 ];
 
+const greenPullRequestReviewSuite = "test/review/a-green-pull-request-waiting-for-review-starts-before-a-new-worker.test.ts";
+const greenPullRequestReviewEdges = [
+  "src/lib/review-sticky-provider.ts",
+  "src/lib/reviewer-model-incidents.ts",
+  "src/lib/sweep.ts",
+  "src/lib/worker-provider.ts",
+  "src/lib/worker.ts",
+  "test/review/a-diverged-reviewer-model-serves-no-code-pr-review.test.ts",
+];
+
+function greenPullRequestReviewInput(): AffectedSuitesInput {
+  const files = new Map(Object.entries(TREE));
+  for (const path of [greenPullRequestReviewSuite, ...greenPullRequestReviewEdges]) {
+    files.set(path, readFileSync(join(REPO_ROOT, path), "utf8"));
+  }
+  return { files, pathReaders: [], symbolSuites: [], packageRoot: REPO_ROOT };
+}
+
+test("W1-T16324: the selector covers the recorded suite for every recorded edge", () => {
+  const input = greenPullRequestReviewInput();
+  for (const edge of greenPullRequestReviewEdges) {
+    const selection = selectAffectedSuites([edge], input);
+    assert.equal(selection.fullRun, false, edge);
+    assert.ok(selection.suites.includes(greenPullRequestReviewSuite), `${edge}: floor`);
+    assert.ok(selection.narrow?.includes(greenPullRequestReviewSuite), `${edge}: narrow`);
+  }
+});
+
+test("W1-T16324: the shadow record reads the recorded suite as selected for every recorded edge", () => {
+  const input = greenPullRequestReviewInput();
+  for (const edge of greenPullRequestReviewEdges) {
+    const selection = selectAffectedSuites([edge], input);
+    const { failures } = shadowRecord(selection, [greenPullRequestReviewSuite], {
+      [greenPullRequestReviewSuite]: "failed",
+    });
+    assert.deepEqual(failures, [{
+      file: greenPullRequestReviewSuite, floor: "selected", narrow: "selected", retry: "failed",
+    }], edge);
+  }
+});
+
+test("W1-T16324: the selector still selects every suite it selected before the repair", () => {
+  const input = greenPullRequestReviewInput();
+  const priorFiles = new Map(input.files);
+  priorFiles.delete(greenPullRequestReviewSuite);
+  const priorInput = { ...input, files: priorFiles };
+  const withTarget = (suites: readonly string[]) => [...new Set([...suites, greenPullRequestReviewSuite])].sort();
+  for (const edge of greenPullRequestReviewEdges) {
+    const prior = selectAffectedSuites([edge], priorInput);
+    const after = selectAffectedSuites([edge], input);
+    assert.equal(after.fullRun, false, edge);
+    assert.ok(prior.narrow, edge);
+    assert.deepEqual(after.suites, withTarget(prior.suites), `${edge}: floor preserved`);
+    assert.deepEqual(after.narrow, withTarget(prior.narrow), `${edge}: narrow preserved`);
+  }
+});
+
 function crossProviderReviewInput(): AffectedSuitesInput {
   const files = new Map(Object.entries(TREE));
   for (const path of [crossProviderReviewSuite, ...crossProviderReviewEdges]) {
