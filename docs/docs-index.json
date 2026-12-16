@@ -134,6 +134,12 @@
       "grepHint": "Open plan PR exposure to head-identity-gate (W1-T9376)"
     },
     {
+      "path": "docs/audits/merge-base-proof-pass-finding.md",
+      "title": "Flagged run 1795056386606: the filed proof and its refusal",
+      "summary": "The ledger identifies W1-T13212 criterion 2 as the refused filed proof. It records",
+      "grepHint": "Flagged run 1795056386606: the filed proof and its refusal"
+    },
+    {
       "path": "docs/audits/merged-without-semantic-review-2026-11-22.md",
       "title": "Code changes that merged without a semantic review, re-reviewed on 2026-11-22",
       "summary": "This audit re-reads the 23 code pull requests that merged on a mechanical-only review pass, and records a verdict for each one against current main.",
