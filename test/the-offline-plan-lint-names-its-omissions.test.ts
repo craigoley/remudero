@@ -7,9 +7,9 @@ import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir, userInfo } from "node:os";
-import { dirname, join, relative } from "node:path";
+import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { test, type TestContext } from "node:test";
+import { after, test, type TestContext } from "node:test";
 
 import { lintPlanCommand } from "#src/run-task.js";
 import { parseTasksFromYaml, type Plan } from "#src/lib/plan.js";
@@ -29,6 +29,41 @@ const FIXTURE_IDENTITY = { name: "remudero offline lint fixture", email: "fixtur
 
 function tsxCachePath(tempRoot: string): string {
   return join(tempRoot, `tsx-${process.geteuid?.() ?? userInfo().username}`);
+}
+
+// W1-T17166: a child that compiles the whole program first needs about 20 seconds on a hosted runner, which is its
+// whole budget; with the compiled code ready it needs about 6. So the file compiles once, before the first timed child,
+// and every child links that cache. tsx keys its cache by coverage mode too, hence one cache per mode.
+const warmRoots: string[] = [];
+const warmCaches = new Map<boolean, string>();
+after(() => { for (const root of warmRoots) rmSync(root, { recursive: true, force: true }); });
+
+function warmTransformCache(coverage: boolean): string {
+  const ready = warmCaches.get(coverage);
+  if (ready !== undefined) return ready;
+  const root = mkdtempSync(join(tmpdir(), "rmd-offline-lint-warm-"));
+  warmRoots.push(root);
+  // The working directory holds no tsconfig, like a fixture's: tsx keys its cache by that as well.
+  execFileSync(process.execPath, [
+    "--import", import.meta.resolve("tsx"), "--import", join(REPO_ROOT, "src/run-task.ts"), "--eval", "",
+  ], {
+    cwd: root,
+    env: { HOME: root, TMPDIR: root, PATH: process.env.PATH ?? "", LANG: "C", TZ: "UTC",
+      ...(coverage ? { NODE_V8_COVERAGE: join(root, "coverage") } : {}) },
+    timeout: 60_000,
+  });
+  const cache = tsxCachePath(root);
+  assert.ok(readdirSync(cache).length > 0, "the shared transform cache holds the compiled program");
+  warmCaches.set(coverage, cache);
+  return cache;
+}
+
+/** Point a fixture's own TMPDIR at the warm cache. Everything else in that TMPDIR stays the fixture's. */
+function linkWarmCache(env: NodeJS.ProcessEnv): string {
+  const cache = warmTransformCache(Boolean(env.NODE_V8_COVERAGE));
+  const link = tsxCachePath(env.TMPDIR!);
+  if (!existsSync(link)) symlinkSync(cache, link, "dir");
+  return cache;
 }
 
 // Native-format PRIVATE cache/release fixtures confer no live credit or authority.
@@ -70,18 +105,12 @@ async function withDependencyCreditFixture(
   t: TestContext, run: (f: DependencyCreditFixture) => void | Promise<void>,
   sharedSurface = false,
   onSpawnFailure?: (failure: OfflineSpawnFailure) => void,
-  transformCache?: string,
 ): Promise<void> {
   await withTempDir("offline-dependency-credit", async dir => {
     const checkout = gitRepo({ scope: t, seedCommit: false, kind: "offline-dependency-credit" });
     const root = checkout.dir, home = join(dir, "home"), stateRoot = join(dir, "instance");
     for (const path of [join(root, "plan/tasks.d"), join(root, "src"), join(root, "test"), home, join(dir, "tmp")]) {
       mkdirSync(path, { recursive: true });
-    }
-    // tsx 4.23.15 keys transformed code by source/options/version in TMPDIR/tsx-<euid>.
-    // Share only that cache inside this one proof; every child keeps its own process and scratch.
-    if (transformCache !== undefined) {
-      symlinkSync(transformCache, tsxCachePath(join(dir, "tmp")), "dir");
     }
     const tripwires = [
       { command: "GitHub CLI", shim: ghShim([{ when: "", exit: 99 }], { kind: "lint-credit-tripwire" }) },
@@ -124,12 +153,13 @@ async function withDependencyCreditFixture(
     const maybe = (path: string) => existsSync(path) ? statSync(path).isFile() ? readFileSync(path, "utf8") : "<private non-file fixture>" : undefined;
     const offline = () => {
       const before = [maybe(configFile), maybe(cacheFile), maybe(overrideFile)];
+      linkWarmCache(env);
       const startedAt = performance.now();
       const r = spawnSync(process.execPath, ["--import", import.meta.resolve("tsx"),
         join(REPO_ROOT, "scripts/lint-plan-offline.mjs"), "--base", base], {
         cwd: root, env, encoding: "utf8", timeout: OFFLINE_CHILD_TIMEOUT_MS, maxBuffer: 2 * 1024 * 1024,
       });
-      t.diagnostic(JSON.stringify({ offlineChildElapsedMs: Math.round(performance.now() - startedAt), sharedTransformCache: transformCache !== undefined }));
+      t.diagnostic(JSON.stringify({ offlineChildElapsedMs: Math.round(performance.now() - startedAt) }));
       if (r.error !== undefined || r.signal !== null) {
         const code = (r.error as NodeJS.ErrnoException | undefined)?.code;
         const failure: OfflineSpawnFailure = { case: t.name.slice(0, 128),
@@ -160,24 +190,9 @@ async function withPreparedOfflineTransformCache(
   t: TestContext, run: (cache: string, first: DependencyCreditFixture) => void | Promise<void>,
   coverageDirectory?: string,
 ): Promise<void> {
-  await withTempDir("offline-lint-transform-cache-control", async scratch => {
-    const cache = tsxCachePath(scratch);
-    const home = join(scratch, "home");
-    mkdirSync(cache);
-    mkdirSync(home);
-    await withDependencyCreditFixture(t, async first => {
-      if (coverageDirectory !== undefined) first.env.NODE_V8_COVERAGE = coverageDirectory;
-      // A cold transform under coverage can consume the CLI deadline before lint starts.
-      // tsx includes coverage's sourcesContent option in its cache key; warm the child's mode.
-      execFileSync(process.execPath, [
-        "--import", import.meta.resolve("tsx"), "--import", join(REPO_ROOT, "src/run-task.ts"), "--eval", "",
-      ], {
-        cwd: first.root,
-        env: { ...first.env, HOME: home, TMPDIR: scratch },
-        timeout: 60_000,
-      });
-      await run(cache, first);
-    }, false, undefined, cache);
+  await withDependencyCreditFixture(t, async first => {
+    if (coverageDirectory !== undefined) first.env.NODE_V8_COVERAGE = coverageDirectory;
+    await run(linkWarmCache(first.env), first);
   });
 }
 
@@ -188,16 +203,15 @@ test("lint dependency credit: transform reuse keeps child runtime and scratch in
     const homes: string[] = [], temporaryRoots: string[] = [];
     const check = (f: DependencyCreditFixture, credit: boolean) => {
       homes.push(f.env.HOME!); temporaryRoots.push(f.env.TMPDIR!);
-      const link = tsxCachePath(f.env.TMPDIR!);
-      assert.equal(realpathSync(link), realpathSync(cache));
       if (credit) f.store(nativeFixtureCredit());
       const result = f.offline();
+      assert.equal(realpathSync(tsxCachePath(f.env.TMPDIR!)), realpathSync(cache));
       assert.equal(result.code, credit ? 0 : 1, result.output);
       if (!credit) assert.match(result.output, /credit.*(?:unknown|unavailable|unobservable)/i);
     };
     check(first, true);
     assert.deepEqual(readdirSync(cache).sort(), prepared, "the first timed CLI child reused the prepared transforms");
-    await withDependencyCreditFixture(t, second => check(second, false), false, undefined, cache);
+    await withDependencyCreditFixture(t, second => check(second, false));
     assert.equal(new Set(homes).size, 2, "HOME/config authority is not reused");
     assert.equal(new Set(temporaryRoots).size, 2, "runtime temp roots are not reused");
   });
@@ -224,6 +238,37 @@ test("W1-T14792 pins the cause of the intermittent failure", async t => {
         "the timed child still produces real coverage");
     }, join(scratch, "coverage"));
   });
+});
+
+test("W1-T17166 criterion 1: a child started through the ordinary fixture finds the program already compiled", async t => {
+  await withDependencyCreditFixture(t, f => {
+    f.child([]);
+    assert.equal(f.offline().code, 0);
+    const cache = tsxCachePath(f.env.TMPDIR!);
+    const compiled = warmCaches.get(Boolean(f.env.NODE_V8_COVERAGE));
+    assert.ok(compiled !== undefined, "the file compiled the program before its first timed child");
+    assert.equal(realpathSync(cache), realpathSync(compiled));
+  });
+  await withDependencyCreditFixture(t, f => {
+    const prepared = readdirSync(linkWarmCache(f.env)).sort();
+    f.child([]);
+    assert.equal(f.offline().code, 0);
+    assert.deepEqual(readdirSync(tsxCachePath(f.env.TMPDIR!)).sort(), prepared, "the timed child compiled nothing");
+  });
+});
+
+test("W1-T17166 criterion 2: children share compiled code only, and the time limit is unchanged", async t => {
+  assert.equal(OFFLINE_CHILD_TIMEOUT_MS, 20_000);
+  const seen: string[][] = [];
+  for (const credited of [true, false]) await withDependencyCreditFixture(t, f => {
+    if (credited) f.store(nativeFixtureCredit());
+    assert.equal(f.offline().code, credited ? 0 : 1, "one child's credit never reaches the next");
+    seen.push([f.env.HOME!, f.env.TMPDIR!, f.configFile, f.cacheFile].map(path => resolve(path)));
+    const linked = readdirSync(f.env.TMPDIR!, { withFileTypes: true }).filter(entry => entry.isSymbolicLink()).map(entry => entry.name);
+    assert.deepEqual(linked, [relative(f.env.TMPDIR!, tsxCachePath(f.env.TMPDIR!))], "the compiled code is the only shared entry");
+    assert.equal(realpathSync(f.env.TMPDIR!).startsWith(realpathSync(dirname(warmTransformCache(Boolean(f.env.NODE_V8_COVERAGE))))), false);
+  });
+  seen[0]!.forEach((path, i) => assert.notEqual(path, seen[1]![i]));
 });
 
 function nativeFixtureCredit(
@@ -418,23 +463,21 @@ async function assertClosedCreditCases(t: TestContext, names: readonly string[])
   const failures: OfflineSpawnFailure[] = [];
   // Emit a bounded parent capsule after all children, where the native failure tail retains it.
   t.after(() => { if (failures.length > 0) t.diagnostic(JSON.stringify({ offlineSpawnFailures: failures })); });
-  await withTempDir("offline-lint-transform-cache", async transformCache => {
-    for (const name of names) {
-      const c = closedCreditCases.find(value => value.name === name)!;
-      await t.test(c.name, async child => {
-        await withDependencyCreditFixture(child, f => {
-          c.seed(f);
-          const result = f.offline();
-          assert.equal(result.code, 1, result.output);
-          const admission = result.output.split("\n").find(line => line.includes("[machine-filing-admission]")) ?? "";
-          assert.match(admission, /ZZ-T1/);
-          // Current boolean refusal exists; unavailable evidence must not assert an observed unmerged PR.
-          assert.match(admission, /credit.*(?:unknown|unavailable|unobservable)|(?:unknown|unavailable|unobservable).*credit/i);
-          assert.match(admission, c.reason);
-        }, false, failure => { failures.push(failure); }, transformCache);
-      });
-    }
-  });
+  for (const name of names) {
+    const c = closedCreditCases.find(value => value.name === name)!;
+    await t.test(c.name, async child => {
+      await withDependencyCreditFixture(child, f => {
+        c.seed(f);
+        const result = f.offline();
+        assert.equal(result.code, 1, result.output);
+        const admission = result.output.split("\n").find(line => line.includes("[machine-filing-admission]")) ?? "";
+        assert.match(admission, /ZZ-T1/);
+        // Current boolean refusal exists; unavailable evidence must not assert an observed unmerged PR.
+        assert.match(admission, /credit.*(?:unknown|unavailable|unobservable)|(?:unknown|unavailable|unobservable).*credit/i);
+        assert.match(admission, c.reason);
+      }, false, failure => { failures.push(failure); });
+    });
+  }
 }
 
 test("lint dependency credit: absent or unusable evidence stays closed with honest UNKNOWN reasons part 1", async t => {
