@@ -197,9 +197,10 @@ test("W1-T14397 criterion 3: a window with a live holder deletes nothing and lea
   }
 
   // The stopped window is the one caller: every tracked file outside test/ that names the step is the library itself
-  // or the recycle, and the recycle calls it after `docker rm` and before `docker run`.
+  // or the recycle, and the recycle calls it after `docker rm` and before `docker run`. Markdown is left out because
+  // it only describes the step: the research note of PR #22566 turned main red here.
   const grep = (args: string[]) => spawnSync("git", ["grep", ...args], { cwd: REPO_ROOT, encoding: "utf8" }).stdout;
-  const callers = grep(["-l", "-e", "codex_history_bound", "-e", "codex-history-bound.sh", "--", ".", ":!test"]).split("\n").filter(Boolean).sort();
+  const callers = grep(["-l", "-e", "codex_history_bound", "-e", "codex-history-bound.sh", "--", ".", ":!test", ":!*.md"]).split("\n").filter(Boolean).sort();
   assert.deepEqual(callers, ["deploy/codex-history-bound.sh", "deploy/recycle-container.sh"]);
   const line = (pattern: string) => Number(grep(["-n", "-F", "-e", pattern, "--", "deploy/recycle-container.sh"]).split("\n").filter(Boolean).at(-1)?.split(":")[1]);
   const call = line('codex_history_bound "${CODEX_DIR}" "${STATE_DIR}"');
