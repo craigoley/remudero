@@ -1382,6 +1382,12 @@
       "grepHint": "W1-T11038 record location"
     },
     {
+      "path": "docs/recon/w1-t14038-criterion-3-hang.md",
+      "title": "W1-T14038 criterion 3 hang comparison",
+      "summary": "The bounded local run and three inspected main-branch CI executions finished successfully; the reported hang did not reproduce in this checkout.",
+      "grepHint": "W1-T14038 criterion 3 hang comparison"
+    },
+    {
       "path": "docs/recon/w1-t14645-record-location.md",
       "title": "W1-T14645 task record location",
       "summary": "W1-T14645 has no task record in the inspected `origin/main` catalog or in base",
