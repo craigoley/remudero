@@ -100,6 +100,8 @@ export interface SweepCommandHost {
   readonly captureWorktreeSnapshotViaGit: HostFn;
   readonly writeFixCensusSnapshotAsync: HostFn;
   readonly runPlanScopedFixRound: HostFn;
+  /** W1-T17000: the review's plan lint, which a fleet filing's lint repair re-runs before and after it repairs. */
+  readonly lintPlanForReview: HostFn;
   readonly materializePlanRoundWorktree: HostFn;
   pushSweepFixRound(deps: Pick<BuildSweepEffectsDeps, "log" | "repo">, wt: string, branch: string,
     expectedHeadSha?: string, priorHeadSha?: string,
@@ -277,7 +279,7 @@ export function buildSweepEffects(
     preserveStaleDirtyFixOwner, clearStaleDirtyFixOwner, resetTrackedDirtyFixOwner,
     depReviewCommand, dispatchFixPreflightStandDown, ghLiveStateAsync, resolveFixRungTaskContractAtHeadAsync, taskContractAdvanceAtHead,
     createFixRungWorktreeWithToolchain, captureWorktreeSnapshotViaGit, writeFixCensusSnapshotAsync,
-    runPlanScopedFixRound, materializePlanRoundWorktree, pushSweepFixRound,
+    runPlanScopedFixRound, lintPlanForReview, materializePlanRoundWorktree, pushSweepFixRound,
     buildFixRungDispatchArgs, openTaskIdsFromPlan, waitForCiGreen, restRollupFor,
     buildRequiredFixReviewRunner, fetchPrBodyViaGh, updatePrBodyViaGh, repairPrMetadata,
     ghLiveHead, fetchPrDiffFilesViaGh, redBaseRefreshFactsFromRest,
@@ -731,6 +733,7 @@ export function buildSweepEffects(
     captureWorktreeSnapshotImpl: captureWorktreeSnapshotViaGit,
     runFixRungImpl: (opts) => runFixRung({ ...opts, deps: sweepFixRungDeps({ ...opts.deps, writeFixCensusSnapshot: writeFixCensusSnapshotAsync }) }),
     runPlanScopedFixRoundImpl: runPlanScopedFixRound,
+    lintPlanForReviewImpl: (headCheckoutDir: string) => lintPlanForReview(headCheckoutDir, undefined, undefined, { log: deps.log }),
     materializePlanRoundWorktreeImpl: materializePlanRoundWorktree,
     pushFixRoundImpl: (wt: string, branch: string, sha?: string, prior?: string,
       guard?: { prHeadSha: string; verifyOwnership: () => Promise<string | undefined> }) => // W1-T8833: the sweep rung pushes as the run loop's does

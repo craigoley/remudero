@@ -39,6 +39,35 @@ function recordedMergeKey(row: Record<string, unknown>, step: string | undefined
   return undefined;
 }
 
+/**
+ * An OWN-FILE REFRESH of a PR, as plan-pr-merge-safety.ts's `ownFilesRefreshCounts` counts it: the merge or arm
+ * preflight's `automerge.direct_merge_updated` with `main_changed_own_files` and `own_files_cause` overlap, or the
+ * sweep's `sweep.update_branch.updated` that names its own-file overlap.
+ */
+export function isOwnFileRefreshRow(row: Record<string, unknown>): boolean {
+  if (row.step === "automerge.direct_merge_updated") return row.reason === "main_changed_own_files" && row.own_files_cause === "overlap";
+  return row.step === "sweep.update_branch.updated" && (row.own_files_overlap === true || row.update_reason === "distance-overlap");
+}
+
+/**
+ * W1-T17015 — OPEN-PR RECEIPTS: rows a reader counts or dedups over a PR's WHOLE open life. Rotation keeps every such
+ * row of an open PR (no per-step newest-N cap, which is a hidden age bound: about two days of a busy step) and drops it
+ * once the PR has a recorded merge, or when it precedes a closed `pr.terminal` (the facts that prune sweep.disposed).
+ * To join, a step names its predicate here, beside its entry in ledger.ts's DECISION_RELEVANT_LEDGER_STEPS, and its
+ * rows carry `pr_url` (a row without one keeps the step's cap). Each predicate names the reader it serves.
+ */
+export const OPEN_PR_RECEIPT_STEPS: ReadonlyMap<string, (row: Record<string, unknown>) => boolean> = new Map([
+  // ownFilesRefreshCounts (OWN_FILES_REFRESH_BOUND) and own-files-hold.ts: a PR's own-file refreshes.
+  ["automerge.direct_merge_updated", isOwnFileRefreshRow],
+  ["sweep.update_branch.updated", isOwnFileRefreshRow],
+]);
+
+/** A row {@link OPEN_PR_RECEIPT_STEPS} keeps for its PR's open life. */
+export function isOpenPrReceiptRow(row: Record<string, unknown>): boolean {
+  const matches = typeof row.step === "string" ? OPEN_PR_RECEIPT_STEPS.get(row.step) : undefined;
+  return matches !== undefined && prUrlKey(row.pr_url) !== undefined && matches(row);
+}
+
 /** A ledger row that records a PR MERGE: `verdict.merged`, a `verdict` row reading `merged`, or a sweep
  *  `pr.terminal` row reading `merged` — most merges are ledgered only as the last. */
 export function isMergedLedgerRow(row: Record<string, unknown>): boolean {
@@ -99,8 +128,10 @@ export function pruneCarriedRows<T extends CarriedRow>(rows: readonly T[]): T[] 
     if (!row.json || row.step === undefined) return true;
     const keyOf = LATEST_ROW_LEDGER_STEPS.get(row.step);
     if (keyOf) return latestByKey.get(`${row.step}\u0000${keyOf(row.json)}`) === row;
-    if (row.step !== "sweep.disposed" && row.step !== "review.posted") return true;
+    const receipt = isOpenPrReceiptRow(row.json);
+    if (row.step !== "sweep.disposed" && row.step !== "review.posted" && !receipt) return true;
     const key = sweepPrKey(row.json);
+    if (receipt) return key === undefined || !(merged.has(key) || index < (closedAt.get(key) ?? -1));
     if (key === undefined || !(merged.has(key) || index < (closedAt.get(key) ?? -1))) return true;
     return row.step === "sweep.disposed" && keptAfterMerge(row.json);
   });

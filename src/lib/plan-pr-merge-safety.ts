@@ -15,6 +15,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { closeSync, fstatSync, openSync, readSync, rmSync, writeFileSync } from "node:fs";
 import { boundChildByLoopTime } from "./loop-bounded-child.js";
 import { join, relative } from "node:path";
+import { isOwnFileRefreshRow } from "./ledger-carry.js";
 import { step, type Steps } from "./git-push.js";
 import { singlePrRestArgs } from "./open-prs-rest.js";
 import { mergePlanBlobsQuarantiningDuplicates, parseBlobBatch, PlanBlobCache } from "./plan.js";
@@ -213,11 +214,8 @@ export const OWN_FILES_REFRESH_BOUND = 3;
 export function ownFilesRefreshCounts(lines: Iterable<Record<string, unknown>>): Map<string, number> {
   const heads = new Map<string, Set<string>>();
   for (const l of lines) {
-    const preflight = l.step === "automerge.direct_merge_updated" && l.reason === "main_changed_own_files" &&
-      l.own_files_cause === "overlap";
-    const sweep = l.step === "sweep.update_branch.updated" &&
-      (l.own_files_overlap === true || l.update_reason === "distance-overlap");
-    if (!(preflight || sweep) || typeof l.pr_url !== "string") continue;
+    if (!isOwnFileRefreshRow(l) || typeof l.pr_url !== "string") continue;
+    const preflight = l.step === "automerge.direct_merge_updated";
     const head = preflight ? l.prior_head_sha : l.head_sha;
     const set = heads.get(l.pr_url) ?? new Set<string>();
     set.add(typeof head === "string" ? head : `unkeyed-${set.size}`);
