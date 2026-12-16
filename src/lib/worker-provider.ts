@@ -4517,16 +4517,6 @@ export const OPENWEIGHT_MAX_COMPLETION_TOKENS = 8_000;
  */
 export const OPENWEIGHT_REQUEST_TIMEOUT_MS = 180_000;
 
-/**
- * Why a finished cash reply came back with no text and no tool call (2026-12-16). Over the 100 drafts
- * the Dec 16 heartbeat read, gpt-oss-120b answered 26 drafts with nothing, and no record held why: the
- * ledger keeps neither the finish reason nor the reasoning. Azure users report the same shape from
- * gpt-oss with tools bound (finish_reason `stop`, a few hundred output tokens) when the model puts its
- * tool call in the reasoning channel, where it never becomes a `tool_calls` entry. `cause` names which
- * of three shapes this reply was, so the draft account and the beat can say it without a host read:
- * `tool-in-reasoning` (the reasoning holds a `to=functions.` call), `reasoning-only` (it reasoned and
- * stopped) or `no-output` (neither).
- */
 export interface OpenWeightEmptyReply {
   cause: "tool-in-reasoning" | "reasoning-only" | "no-output";
   finishReason: string | null;
@@ -4536,7 +4526,6 @@ export interface OpenWeightEmptyReply {
   reasoningChars: number;
 }
 
-/** The evidence for a finished reply with no text and no tool call, or undefined when it has text. */
 export function openWeightEmptyReply(message: { content?: unknown; reasoning?: unknown; reasoning_content?: unknown },
   finishReason: unknown, usage: unknown, turn: number, completionTokens: number): OpenWeightEmptyReply | undefined {
   if (typeof message.content === "string" && message.content.trim() !== "") return undefined;
@@ -6028,7 +6017,6 @@ export interface OpenWeightWorkerResult {
   openWeightCapacityShortfall?: CapacityShortfall;
   /** W1-T10877: see WorkerResult.openWeightErrorClass. */
   openWeightErrorClass?: string;
-  /** See WorkerResult.openWeightEmptyReply. */
   openWeightEmptyReply?: OpenWeightEmptyReply;
   sessionId: string;
   costUsd: number;
