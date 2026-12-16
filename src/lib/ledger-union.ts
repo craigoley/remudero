@@ -2514,7 +2514,6 @@ export function createIncrementalLedgerUnion(
     let directoryUnread = false;
     const listed = listedLedgerFiles(stateDir, fsDeps, () => { directoryUnread = true; });
     const { unclassified, auxiliary } = listed;
-    // The rotations the union's own read opens: a rotation before the window is neither read nor held.
     const rotations = rotationWindowMs === undefined ? listed.rotations : withinRotationWindow(listed.rotations, rotationWindowMs, minRotations ?? 0);
     const keys = new Map<string, string>();
     for (const entry of rotations) {
