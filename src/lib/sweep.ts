@@ -31320,9 +31320,14 @@ async function runSweepPinned(
       // coverage now picks a split of what it covers or a close and rebuild, never a fix round the fix lane stands down on.
       const designCoverage = designQuestion === undefined || terminalDesignHold?.mainAdoption === true ? undefined
         : designHoldCoverage(terminalDesignHold?.producer);
+      // W1-T16958: the post-review arm's own dedup rule, read here so the remedy never hands review a head it will not re-post.
+      const parkedReviewKey = reviewOutcomeKeyForPr(pr);
+      const reviewDelivered = deliveredKeyReviewDecision(pr, prior.reviewDelivered.has(parkedReviewKey), ledgerLines,
+        parkedReviewKey).dedups;
       const facts = await parkedPrFacts(pr, { redChecks: redCheckNames(pr).filter(r => !r.startsWith("review:")),
         ...(designQuestion === undefined ? {} : { designQuestion }), ...(designCoverage === undefined ? {} : { designCoverage }),
-        fixModelOrder: policy.fixModelOrder ?? DEFAULT_FIX_MODEL_ORDER, planLintRetryEligible: planLintRetryEligibleAtHead(pr, ledgerLines) },
+        fixModelOrder: policy.fixModelOrder ?? DEFAULT_FIX_MODEL_ORDER, planLintRetryEligible: planLintRetryEligibleAtHead(pr, ledgerLines),
+        ...(reviewDelivered ? { reviewDelivered } : {}) },
       ledgerLines, deps.parkedPr);
       const holdCause = standDownHold === undefined ? undefined : "open-escalation";
       const cause = designQuestion !== undefined ? "needs-design" : pr.isPlanFiling === true ? "plan-gate"
