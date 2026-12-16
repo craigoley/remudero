@@ -1058,6 +1058,12 @@
       "grepHint": "W1-T11043 record location"
     },
     {
+      "path": "docs/forensics/w1-t14038-runreview-hang.md",
+      "title": "W1-T14038 runReview hang in the worker sandbox",
+      "summary": "All four unmodified criteria passed. An injected HTTP 502 froze the terminal status retry after the fixture's last mock-clock tick.",
+      "grepHint": "W1-T14038 runReview hang in the worker sandbox"
+    },
+    {
       "path": "docs/forensics/w1-t15181-core-shed-table.md",
       "title": "Core memory-shed incident replay, 2026-11-26–27 UTC",
       "summary": "The retained core ledger extract contains 1,261 loop-lag rows and no shed or shed-held rows in the incident window.",
