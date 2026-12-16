@@ -136,7 +136,7 @@ import { withLiveEditLadders } from "../../lib/live-edit-ladder.js";
 import { checkSharedPause, checkSharedPauseFresh, disposeSharedPauseRefresh, prepareSharedPause, clearKick, consumeDrainNow, consumeRestartInPlace, clearPrAction, consumeStop, isQuietHours, isRecyclePauseDetail, kickFilePath, pauseDetail, pendingKicks, pendingPrActions, stopDetail } from "../../lib/fleet-control.js";
 import { lastClosedWakePath, readSweepWakeMarker, sweepWakeMarkerPath, wireSweepWakeToDaemon } from "../../lib/github-event-wake.js";
 import { publishOperatorGithubLogins } from "../../lib/operator-github-logins.js";
-import { createRefillReader, decideRefillRead } from "../../lib/refill-snapshot-reuse.js";
+import { createLiveMergeHold, createRefillReader, decideRefillRead } from "../../lib/refill-snapshot-reuse.js";
 import { startInstallationTokenRefresh } from "../../lib/github-app.js";
 import { LEDGER_REQUEST_STEP, realScopedMint, startDaemonGitCredentialSocket, type ScopedTokenMint } from "../../lib/secret-boundary.js";
 import { automaticBranchReapStateFileName, orphanRunBranchEvidenceReader } from "../../lib/branch-reaper.js";
@@ -2770,6 +2770,9 @@ export async function daemonCommand(
       decide: (input) => decideRefillRead(input),
       stateDir: join(config.root, "state"),
     }) : undefined;
+    // W1-T17124: a merge this daemon saw live is a closed wake too, so the next refill reads the list that decides it.
+    const isLiveMergeCredited = createLiveMergeHold({ listReadAtMs: () => lastPublishedRead?.atMs, clock: tickReadClock,
+      onSighted: (prNumber) => refillReader?.observeWake({ deliveryId: `live-merge-${prNumber}`, event: "pull_request", action: "closed", receivedAtIso: tickReadClock.iso() }) });
     // 2026-12-12: the spool drain also runs on its own poll-cadence timer, so a paused or long tick no
     // longer holds a host-side alert undelivered (host-escalation-spool.ts singleFlightSpoolDrain).
     const spoolDrain = testRunnerOnItsOwnCheckout(repoRoot) ? undefined : singleFlightSpoolDrain(escalationSpoolDrainWiring(config));
@@ -2889,6 +2892,7 @@ export async function daemonCommand(
         // W1-T177: a fresh `gh pr view` re-read, consulted only when isOpenPr
         // reports a task in-flight — see NextRunnableOpts.readLiveState's doc.
         readLiveState: daemonLiveStateReader(target.owner, target.repo),
+        isLiveMergeCredited,
         isIndeterminate,
         releaseLandedClaims: (isMerged) => {
           const claimDir = join(config.root, "repos", target.repo);
