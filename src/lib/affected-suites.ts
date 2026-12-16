@@ -1044,6 +1044,20 @@ export function selectAffectedSuites(changed: readonly string[], input: Affected
   if (input.files.has(crossProviderReview) && crossProviderReviewEdges.some((edge) => changedSet.has(edge))) {
     pathReaders.push(crossProviderReview);
   }
+  // W1-T16324: a coverage shard miss in the review wait path was not recovered by its retry.
+  // Keep that regression suite selected for each recorded producer and consumer edge.
+  const greenPullRequestReview = suitePath("test/review/a-green-pull-request-waiting-for-review-starts-before-a-new-worker.test.ts");
+  const greenPullRequestReviewEdges = [
+    "src/lib/review-sticky-provider.ts",
+    "src/lib/reviewer-model-incidents.ts",
+    "src/lib/sweep.ts",
+    "src/lib/worker-provider.ts",
+    "src/lib/worker.ts",
+    suitePath("test/review/a-diverged-reviewer-model-serves-no-code-pr-review.test.ts"),
+  ];
+  if (input.files.has(greenPullRequestReview) && greenPullRequestReviewEdges.some((edge) => changedSet.has(edge))) {
+    pathReaders.push(greenPullRequestReview);
+  }
   // W1-T16323: keep the review-admission flow suite on the edges missed by the coverage shadow.
   const reviewFlow = suitePath("test/flow-awaiting-review-checks-green-review-never-posted.test.ts");
   const reviewFlowEdges = [
@@ -1152,10 +1166,29 @@ export function selectAffectedSuites(changed: readonly string[], input: Affected
   if (input.files.has(triagePlanDeps) && triagePlanDepsEdges.some((edge) => changedSet.has(edge))) {
     pathReaders.push(triagePlanDeps);
   }
-  // W1-T13796: coverage run 44475554512 (PR #19615) recorded a shard miss that its retry did not recover.
+  // The daemon-loop walk scans all tracked src TypeScript and follows function names across files.
+  // Even a file with no import connection to the daemon can change the census.
   const syncGitLeaf = suitePath("test/no-daemon-loop-path-calls-the-synchronous-worktree-git-leaf.test.ts");
-  const syncGitLeafEdges = ["src/run-task.ts", suitePath("test/deploy-run-freshness-exempt.test.ts")];
-  if (input.files.has(syncGitLeaf) && syncGitLeafEdges.some((edge) => changedSet.has(edge))) {
+  const walksDaemonSource = directImports.get(syncGitLeaf)?.has("test/helpers/daemon-loop-walk.ts");
+  // Retain the original edge and cover the non-source companions of the recorded misses.
+  const syncGitLeafCompanions = [
+    "src/run-task.ts",
+    "docs/proof-dialect.md",
+    "scripts/write-only-ledger-step-baseline.json",
+    suitePath("test/deploy-run-freshness-exempt.test.ts"),
+    suitePath("test/fix-lane/a-fix-round-never-edits-source-to-answer-a-base-inherited-red-step.test.ts"),
+    suitePath("test/learning/a-fix-round-records-the-learnings-its-failure-would-match.test.ts"),
+    suitePath("test/a-main-repair-pr-carries-a-dispatcher-written-acceptance-block.test.ts"),
+    suitePath("test/a-main-repair-proof-is-the-red-suite-never-a-comment-line.test.ts"),
+    suitePath("test/a-red-main-repairs-itself-fix-pr-then-revert-pr.test.ts"),
+    suitePath("test/check-proof-base.test.ts"),
+    suitePath("test/proof-grammar.test.ts"),
+    suitePath("test/review/a-repair-proof-that-passes-at-the-base-is-replaced.test.ts"),
+    suitePath("test/review/a-grep-proof-may-target-a-tracked-extensionless-file.test.ts"),
+    suitePath("test/worker/a-build-without-its-data-stops-instead-of-inventing-it.test.ts"),
+  ];
+  if (input.files.has(syncGitLeaf) &&
+      ((walksDaemonSource && changedSrcTypeScript) || syncGitLeafCompanions.some((edge) => changedSet.has(edge)))) {
     pathReaders.push(syncGitLeaf);
   }
   const daemonClosure = suitePath("test/the-daemon-is-stale-only-when-its-own-closure-changed.test.ts");
@@ -1314,6 +1347,17 @@ export function selectAffectedSuites(changed: readonly string[], input: Affected
   ];
   if (input.files.has(draftFinalMessage) && draftFinalMessageEdges.some((edge) => changedSet.has(edge))) {
     pathReaders.push(draftFinalMessage);
+  }
+  // W1-T16458: the hand-filing destination suite was missed by a coverage shard retry on these
+  // plan catalog edges; it exercises plan destinations through a child CLI, not an import edge.
+  const handFilingDestination = suitePath("test/worker/run-task/a-hand-filing-follows-the-plan-destination.test.ts");
+  const handFilingDestinationEdges = [
+    "scripts/plan-reader-catalog-baseline.json",
+    "src/lib/plan.ts",
+    suitePath("test/plan/a-satellite-plans-core-records-resolve-their-dependencies-in-the-core-catalog.test.ts"),
+  ];
+  if (input.files.has(handFilingDestination) && handFilingDestinationEdges.some((edge) => changedSet.has(edge))) {
+    pathReaders.push(handFilingDestination);
   }
   const shadowInstanceSafety = suitePath("test/shadow-instance-safety.test.ts");
   const shadowInstanceSafetyEdges = [

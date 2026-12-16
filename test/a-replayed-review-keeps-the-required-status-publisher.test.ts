@@ -229,6 +229,7 @@ test("W1-T8959: default review CLI retains publisher evidence and refuses unread
       fetchHead: () => {}, postReviewPending: async () => ({ posted: false }),
       materialize: () => ({ worktreePath: undefined, failure: { errorClass: "test", message: "fixture" } }) as never,
       runReview: (async () => { reviewers++; return { ...verdict }; }) as never,
+      arm: () => "armed",
       reviewerCodeFreshness: () => ({ status: "fresh", codeSha: HEAD, originMainSha: HEAD, advance: "none" }),
     });
   };

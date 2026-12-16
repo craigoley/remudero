@@ -115,6 +115,62 @@ test("W1-T16279: the selector still selects every suite it selected before the r
   }
 });
 
+const handFilingDestinationSuite = "test/worker/run-task/a-hand-filing-follows-the-plan-destination.test.ts";
+const handFilingDestinationEdges = [
+  "scripts/plan-reader-catalog-baseline.json",
+  "src/lib/plan.ts",
+  "test/plan/a-satellite-plans-core-records-resolve-their-dependencies-in-the-core-catalog.test.ts",
+] as const;
+
+function handFilingDestinationInput(includeSuite = true): AffectedSuitesInput {
+  const files = new Map(Object.entries(TREE));
+  for (const path of ["src/lib/plan.ts", handFilingDestinationEdges[2], ...(includeSuite ? [handFilingDestinationSuite] : [])]) {
+    files.set(path, readFileSync(join(REPO_ROOT, path), "utf8"));
+  }
+  return {
+    files,
+    pathReaders: [],
+    symbolSuites: [],
+    packageRoot: REPO_ROOT,
+    readMap: {
+      map: { format: READ_MAP_FORMAT, sha: "main", suites: [], reads: {}, listed: {}, unknownDescriptorSuites: [] },
+      drift: { distance: 0, changedSinceMap: [] },
+    },
+  };
+}
+
+test("W1-T16458: the selector covers the recorded suite for every recorded edge", () => {
+  const input = handFilingDestinationInput();
+  for (const edge of handFilingDestinationEdges) {
+    const selection = selectAffectedSuites([edge], input);
+    assert.equal(selection.fullRun, false, edge);
+    assert.ok(selection.suites.includes(handFilingDestinationSuite), `${edge} must select ${handFilingDestinationSuite}`);
+  }
+});
+
+test("W1-T16458: the shadow record reads the recorded suite as selected for every recorded edge", () => {
+  const input = handFilingDestinationInput();
+  for (const edge of handFilingDestinationEdges) {
+    const selection = selectAffectedSuites([edge], input);
+    const { failures } = shadowRecord(selection, [handFilingDestinationSuite], { [handFilingDestinationSuite]: "failed" });
+    assert.deepEqual(failures, [
+      { file: handFilingDestinationSuite, floor: "selected", narrow: "selected", retry: "failed" },
+    ], edge);
+  }
+});
+
+test("W1-T16458: the selector still selects every suite it selected before the repair", () => {
+  const before = handFilingDestinationInput(false);
+  const after = handFilingDestinationInput();
+  for (const edge of handFilingDestinationEdges) {
+    const prior = selectAffectedSuites([edge], before);
+    const repaired = selectAffectedSuites([edge], after);
+    assert.equal(prior.fullRun, repaired.fullRun, edge);
+    assert.ok(prior.suites.every((suite) => repaired.suites.includes(suite)), `${edge} lost a prior selection`);
+    assert.ok(repaired.suites.includes(handFilingDestinationSuite), `${edge} must add the recorded suite`);
+  }
+});
+
 test("W1-T16214: the selector still selects every suite it selected before the repair", () => {
   const input = {
     ...shadowInstanceInput(),
@@ -2294,6 +2350,63 @@ const crossProviderReviewEdges = [
   "src/lib/ledger-union.ts",
   "test/ledger/a-union-stream-answers-a-stored-rotation-unopened.test.ts",
 ];
+
+const greenPullRequestReviewSuite = "test/review/a-green-pull-request-waiting-for-review-starts-before-a-new-worker.test.ts";
+const greenPullRequestReviewEdges = [
+  "src/lib/review-sticky-provider.ts",
+  "src/lib/reviewer-model-incidents.ts",
+  "src/lib/sweep.ts",
+  "src/lib/worker-provider.ts",
+  "src/lib/worker.ts",
+  "test/review/a-diverged-reviewer-model-serves-no-code-pr-review.test.ts",
+];
+
+function greenPullRequestReviewInput(): AffectedSuitesInput {
+  const files = new Map(Object.entries(TREE));
+  for (const path of [greenPullRequestReviewSuite, ...greenPullRequestReviewEdges]) {
+    files.set(path, readFileSync(join(REPO_ROOT, path), "utf8"));
+  }
+  return { files, pathReaders: [], symbolSuites: [], packageRoot: REPO_ROOT };
+}
+
+test("W1-T16324: the selector covers the recorded suite for every recorded edge", () => {
+  const input = greenPullRequestReviewInput();
+  for (const edge of greenPullRequestReviewEdges) {
+    const selection = selectAffectedSuites([edge], input);
+    assert.equal(selection.fullRun, false, edge);
+    assert.ok(selection.suites.includes(greenPullRequestReviewSuite), `${edge}: floor`);
+    assert.ok(selection.narrow?.includes(greenPullRequestReviewSuite), `${edge}: narrow`);
+  }
+});
+
+test("W1-T16324: the shadow record reads the recorded suite as selected for every recorded edge", () => {
+  const input = greenPullRequestReviewInput();
+  for (const edge of greenPullRequestReviewEdges) {
+    const selection = selectAffectedSuites([edge], input);
+    const { failures } = shadowRecord(selection, [greenPullRequestReviewSuite], {
+      [greenPullRequestReviewSuite]: "failed",
+    });
+    assert.deepEqual(failures, [{
+      file: greenPullRequestReviewSuite, floor: "selected", narrow: "selected", retry: "failed",
+    }], edge);
+  }
+});
+
+test("W1-T16324: the selector still selects every suite it selected before the repair", () => {
+  const input = greenPullRequestReviewInput();
+  const priorFiles = new Map(input.files);
+  priorFiles.delete(greenPullRequestReviewSuite);
+  const priorInput = { ...input, files: priorFiles };
+  const withTarget = (suites: readonly string[]) => [...new Set([...suites, greenPullRequestReviewSuite])].sort();
+  for (const edge of greenPullRequestReviewEdges) {
+    const prior = selectAffectedSuites([edge], priorInput);
+    const after = selectAffectedSuites([edge], input);
+    assert.equal(after.fullRun, false, edge);
+    assert.ok(prior.narrow, edge);
+    assert.deepEqual(after.suites, withTarget(prior.suites), `${edge}: floor preserved`);
+    assert.deepEqual(after.narrow, withTarget(prior.narrow), `${edge}: narrow preserved`);
+  }
+});
 
 function crossProviderReviewInput(): AffectedSuitesInput {
   const files = new Map(Object.entries(TREE));
