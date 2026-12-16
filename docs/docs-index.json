@@ -1280,6 +1280,12 @@
       "grepHint": "Operator macros for Codex sessions, not Codex workers"
     },
     {
+      "path": "docs/research/ops-landing-independence-while-public-redesign-pr-pending.md",
+      "title": "Ops landing independence while a public redesign PR is pending",
+      "summary": "Public redesign waits currently block new ops redesign submissions. Run ops submissions independently,",
+      "grepHint": "Ops landing independence while a public redesign PR is pending"
+    },
+    {
       "path": "docs/research/recon-guard-complements.md",
       "title": "Recon: the guard complements — what each gate structurally cannot see — 2026-08-11",
       "summary": "Run at origin/main `3b18d956a46e8fc6be05868146437a8e7cd6af58` (toplevel /home/user/remudero, branch",
