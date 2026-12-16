@@ -68,7 +68,7 @@ export function repairHunks(repairDiff: string, lineCode = codeOf): RepairHunk[]
 }
 
 /** Type erasure preserves offsets. A diff fragment or unsupported syntax falls back to the scanner. */
-function valueSyntax(source: string): string | undefined {
+export function valueSyntax(source: string): string | undefined {
   try {
     const stripped = stripTypeScriptTypes(source, { mode: "strip" });
     return stripped.length === source.length ? stripped : undefined;

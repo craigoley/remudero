@@ -1991,6 +1991,18 @@ export function createReadModelTicker(opts: ReadModelTickerOptions): ReadModelTi
     }
   }
 
+  /**
+   * W1-T17098: a whole build of an undeclared view names every key the unit has, so a key it held before (this run's,
+   * or one the home store carried from an earlier run) that the build no longer emits is retired, as the slow lane's
+   * accept() and a declared view already retire theirs. Only the unit's own keys: a per-instance unit leaves another
+   * instance's alone. A demand view keeps its own eviction (sweepDemand), and a failed, unready or empty build drops nothing.
+   */
+  function retireUnbuilt(unit: ViewUnit, builtKeys: readonly string[]): void {
+    const name = unit.view.name;
+    const built = new Set(builtKeys.map((id) => id.slice(name.length + 1)));
+    for (const key of knownKeys(name)) if (!built.has(key) && (!unit.slot || demandKeyBelongsTo(unit, key))) drop(name, key);
+  }
+
   function build(unit: ViewUnit, now: number, ctx: ReadModelViewContext, generation: number, allowanceMs: number): void {
     const { view } = unit;
     const started = clock.now();
@@ -2057,7 +2069,9 @@ export function createReadModelTicker(opts: ReadModelTickerOptions): ReadModelTi
             publish(view.name, live.version, key, data, stamped, generation, buildStartedMs, live.qualificationGeneration);
             builtKeys.push(`${view.name}\u0000${key}`);
           }
-          if (declared) for (const id of unit.builtKeys ?? []) if (!builtKeys.includes(id)) drop(view.name, id.slice(view.name.length + 1));
+          if (declared) {
+            for (const id of unit.builtKeys ?? []) if (!builtKeys.includes(id)) drop(view.name, id.slice(view.name.length + 1));
+          } else if (yielded > 0 && view.demand !== true) retireUnbuilt(unit, builtKeys);
         }
       }
       succeeded = ready && yielded > 0;
