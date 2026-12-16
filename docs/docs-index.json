@@ -596,6 +596,12 @@
       "grepHint": "W1-T7898 follow-up: actual repairs for PRs 10578, 10628 and 10671"
     },
     {
+      "path": "docs/forensics/foreign-task-quiet-admission.md",
+      "title": "Foreign-task quiet-admission hold",
+      "summary": "The live cause is indeterminate: the available source and public PR evidence do not identify",
+      "grepHint": "Foreign-task quiet-admission hold"
+    },
+    {
       "path": "docs/forensics/fs-race-safe.md",
       "title": "fs-race-safe.ts forensics",
       "summary": "The measured forensics, incident narratives and design arguments removed from",
@@ -1016,6 +1022,12 @@
       "grepHint": "Forensics: src/lib/triage.ts"
     },
     {
+      "path": "docs/forensics/unread-rollup-followup.md",
+      "title": "The same-pass unread-rollup reread audit",
+      "summary": "The one-shot sweep, full daemon sweep, and ordinary daemon light sweep all reread unread rollups before per-PR disposition.",
+      "grepHint": "The same-pass unread-rollup reread audit"
+    },
+    {
       "path": "docs/forensics/unwired-gate-check.md",
       "title": "unwired-gate-check.mjs comment forensics",
       "summary": "The measured incidents, design arguments and rejected alternatives that were removed from",
@@ -1218,6 +1230,12 @@
       "title": "W1-T16098 task record lookup",
       "summary": "No W1-T16098 task record exists in the plan history reachable from origin/main.",
       "grepHint": "W1-T16098 task record lookup"
+    },
+    {
+      "path": "docs/recon/W1-T13561-task-record.md",
+      "title": "W1-T13561 task record",
+      "summary": "Authoritative record: `craigoley/remudero-ops` at commit `a555c972d2ddab5d658862aba39a81c90f331542`, path `plan/tasks.d/W1-T13561-flow-awaiting-ci-checks-pendi…",
+      "grepHint": "W1-T13561 task record"
     },
     {
       "path": "docs/recon/cash-gpt-6-2-sol-bakeoff.md",
@@ -1500,6 +1518,12 @@
       "title": "Review-reuse follow-up (W1-T14745)",
       "summary": "The pinned catalog commit is `7fd4c0510a990f2781caf51ea05feae69a1e7327`. [Catalog record](https://github.com/craigoley/remudero-ops/blob/7fd4c0510a990f2781caf5…",
       "grepHint": "Review-reuse follow-up (W1-T14745)"
+    },
+    {
+      "path": "docs/research/w1-t16172-authoritative-task-record.md",
+      "title": "W1-T16172 authoritative task record",
+      "summary": "The authoritative W1-T16172 task record is in the `craigoley/remudero-ops` catalog.",
+      "grepHint": "W1-T16172 authoritative task record"
     },
     {
       "path": "docs/research/what-core-holds-for-one-operator.md",

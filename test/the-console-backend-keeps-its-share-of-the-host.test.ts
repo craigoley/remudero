@@ -199,12 +199,44 @@ test("operator ruling 2026-10-19: serve gets 2 GiB of swap and no memory reserva
   assert.match(out, new RegExp(`memory ceiling ${SERVE_SHARE_MIB} MiB \\(\\+2048 MiB swap\\)`));
 });
 
-test("operator ruling 2026-10-19: serve runs the semi-space flag and the glibc malloc tuning, with no other NODE_OPTIONS", () => {
+test("operator ruling 2026-10-19: serve runs the semi-space flag and the glibc malloc tuning, beside only its heap ceiling (W1-T17097)", () => {
   const { args, out } = serveRunArgs();
   const env = args.flatMap((a, i) => (args[i - 1] === "-e" ? [a] : []));
-  assert.deepEqual(env.filter((e) => e.startsWith("NODE_OPTIONS=")), ["NODE_OPTIONS=--max-semi-space-size=16"]);
+  // The dry-run line is split on whitespace, so the two-flag value arrives as two words.
+  const heap = Math.floor((SERVE_SHARE_MIB * 2) / 5);
+  assert.deepEqual(env.filter((e) => e.startsWith("NODE_OPTIONS=")), [`NODE_OPTIONS=--max-old-space-size=${heap}`]);
+  assert.equal(args[args.indexOf(`NODE_OPTIONS=--max-old-space-size=${heap}`) + 1], "--max-semi-space-size=16");
   assert.deepEqual(env.filter((e) => e.startsWith("GLIBC_TUNABLES=")), ["GLIBC_TUNABLES=glibc.malloc.arena_max=2:glibc.malloc.trim_threshold=131072"]);
-  assert.match(out, /resource policy — serve: cpu-shares 4096, no memory\.low, NODE_OPTIONS --max-semi-space-size=16, GLIBC_TUNABLES glibc\.malloc\.arena_max=2/);
+  assert.match(out, new RegExp(`resource policy — serve: cpu-shares 4096, no memory\\.low, NODE_OPTIONS --max-old-space-size=${heap} --max-semi-space-size=16, GLIBC_TUNABLES glibc\\.malloc\\.arena_max=2`));
+});
+
+// W1-T17097 — MEASURED 2026-12-16 on the Azure host: with no heap flag V8 gave each serve generation 2,096 MiB, about a
+// quarter of the 7,680 MiB memory.max (node -p "v8.getHeapStatistics().heap_size_limit" inside remudero-serve). Steady
+// heap had grown to 1.69 GiB, and every generation booted from 12-09 on died "Reached heap limit" about 20 s in: 255
+// handoffs aborted at "promote", and from 09:36Z no cold start completed, so serve answered nothing.
+function servePolicy(env: Record<string, string>): { args: string; note: string } {
+  const r = spawnSync(BASH, ["-c", 'set -u; source "$1"; resource_policy_serve_args; printf "args=%s\\n" "${RESOURCE_POLICY_SERVE_ARGS[*]}"; printf "note=%s\\n" "$RESOURCE_POLICY_NOTE"',
+    "p", join(REPO_ROOT, "deploy", "resource-policy.sh")], { encoding: "utf8", env: { ...process.env, RMD_MEMINFO_PATH: "/nonexistent", ...env } });
+  assert.equal(r.status, 0, r.stderr);
+  return { args: /^args=(.*)$/m.exec(r.stdout)?.[1] ?? "", note: /^note=(.*)$/m.exec(r.stdout)?.[1] ?? "" };
+}
+
+test("W1-T17097: serve's generations get an explicit heap of two fifths of serve's memory ceiling", () => {
+  // The unreadable-host ceiling is the live one (7680 MiB): 2/5 is 3072 MiB, so an active generation and a booting
+  // standby at their ceilings (6 GiB) plus ~0.55 GiB off-heap each still fit inside memory.max.
+  const fixed = servePolicy({});
+  assert.match(fixed.args, /--memory=7680m /);
+  assert.match(fixed.args, /-e NODE_OPTIONS=--max-old-space-size=3072 --max-semi-space-size=16 /, fixed.args);
+  assert.match(fixed.note, /NODE_OPTIONS --max-old-space-size=3072 --max-semi-space-size=16,/);
+  // The heap follows the ceiling it lives in, never a fixed number: an operator ceiling of 10000 MiB gives 4000.
+  assert.match(servePolicy({ RMD_SERVE_MEMORY_LIMIT_MIB: "10000" }).args, /-e NODE_OPTIONS=--max-old-space-size=4000 --max-semi-space-size=16 /);
+});
+
+test("W1-T17097: an operator RMD_SERVE_HEAP_MIB replaces the derived heap, and 0 leaves V8 its own sizing", () => {
+  assert.match(servePolicy({ RMD_SERVE_HEAP_MIB: "3584" }).args, /-e NODE_OPTIONS=--max-old-space-size=3584 --max-semi-space-size=16 /);
+  const none = servePolicy({ RMD_SERVE_HEAP_MIB: "0" });
+  assert.match(none.args, /-e NODE_OPTIONS=--max-semi-space-size=16 /);
+  assert.doesNotMatch(none.args, /max-old-space-size/);
 });
 
 test("operator ruling 2026-10-19: the policy merges its semi-space flag into any NODE_OPTIONS exactly once", () => {
@@ -228,8 +260,9 @@ test("operator ruling 2026-10-19: the rollback lever — emptied ruled values ad
   ].join("\n"), "p", join(REPO_ROOT, "deploy", "resource-policy.sh")], { encoding: "utf8", env: { ...process.env, RMD_MEMINFO_PATH: "/nonexistent" } });
   assert.equal(r.status, 0, r.stderr);
   assert.match(r.stdout, /^merge=\[--max-old-space-size=8192\]$/m, "the heap ceiling alone, no trailing space");
-  assert.match(r.stdout, /^serve=--cpu-shares=4096 --memory=7680m --memory-swap=9728m$/m, "no -e at all");
-  assert.match(r.stdout, /^note=serve: cpu-shares 4096, no memory\.low, NODE_OPTIONS none, GLIBC_TUNABLES none/m);
+  // W1-T17097: the heap ceiling is not a ruled flag, so the lever leaves it and nothing else.
+  assert.match(r.stdout, /^serve=--cpu-shares=4096 --memory=7680m --memory-swap=9728m -e NODE_OPTIONS=--max-old-space-size=3072$/m, "no ruled flag, no glibc -e");
+  assert.match(r.stdout, /^note=serve: cpu-shares 4096, no memory\.low, NODE_OPTIONS --max-old-space-size=3072, GLIBC_TUNABLES none/m);
   assert.match(r.stdout, /^build=--cpu-shares=512$/m);
 });
 
