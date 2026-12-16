@@ -374,6 +374,12 @@
       "grepHint": "Census precheck: the git-free snapshot measurement gap"
     },
     {
+      "path": "docs/forensics/check-proof-executor-parity-timeout.md",
+      "title": "Check-proof executor parity timeout",
+      "summary": "Measurements at `0c6054132a0879b6696b38eec78e78da08c49933` on Node v24.23.0, Linux.",
+      "grepHint": "Check-proof executor parity timeout"
+    },
+    {
       "path": "docs/forensics/ci-gate-yml.md",
       "title": "ci-gate.yml forensics",
       "summary": "The measured forensics, incident narratives and design arguments removed from",
@@ -596,6 +602,12 @@
       "grepHint": "fs-race-safe.ts forensics"
     },
     {
+      "path": "docs/forensics/gardener-overseer-escalations.md",
+      "title": "Gardener overseer escalations",
+      "summary": "The scout's November 12, 2026 filing counted 22 escalation rows across seven days.",
+      "grepHint": "Gardener overseer escalations"
+    },
+    {
       "path": "docs/forensics/generate-docs-index.md",
       "title": "generate-docs-index.mjs comment forensics",
       "summary": "The measured incidents, design arguments and rejected alternatives that were removed from",
@@ -738,6 +750,12 @@
       "title": "Forensics — `src/lib/open-prs-rest.ts`",
       "summary": "A verbatim archive of the comment blocks compacted out of `src/lib/open-prs-rest.ts`. Each",
       "grepHint": "Forensics — `src/lib/open-prs-rest.ts`"
+    },
+    {
+      "path": "docs/forensics/ops-catalog-recurrence.md",
+      "title": "Ops-catalog failure recurrence",
+      "summary": "One specific failure still recurs: 13 of the week's 23 failed landing reviews had finished, but could not publish because the daemon's reviewer code was behind…",
+      "grepHint": "Ops-catalog failure recurrence"
     },
     {
       "path": "docs/forensics/ops-catalog-w1-t13525-record.md",
@@ -1120,7 +1138,7 @@
     {
       "path": "docs/instance-registry-selection-contract.md",
       "title": "Instance registry selection contract",
-      "summary": "W1-T9435 supplies an additive public read/binding contract and an explicitly opted-in",
+      "summary": "After their separate preservation PR lands, the host-specific steps live in the home repository's [operator notes](https://github.com/craigoley/remudero-ops/bl…",
       "grepHint": "Instance registry selection contract"
     },
     {
@@ -1150,7 +1168,7 @@
     {
       "path": "docs/operator-guide.md",
       "title": "Operator guide",
-      "summary": "This is the day-to-day view: what you actually type, what to watch, and what",
+      "summary": "After their separate preservation PR lands, the host-specific steps live in the home repository's [operator notes](https://github.com/craigoley/remudero-ops/bl…",
       "grepHint": "Operator guide"
     },
     {
@@ -1308,6 +1326,12 @@
       "title": "The polled 404 — a real `gh` 404, silently caught, that leaks anyway (W1-T3679)",
       "summary": "METHOD, STATED UP FRONT. This repo (checked out here as a worktree) has no live shell into the",
       "grepHint": "The polled 404 — a real `gh` 404, silently caught, that leaks anyway (W1-T3679)"
+    },
+    {
+      "path": "docs/recon/unclosed-helper-calls-compared-to-end-of-file.md",
+      "title": "Unclosed helper calls compared to end of file",
+      "summary": "No real test file has one. The check's own reader closed every helper call in all 6,171 test files on main, and an added line was never charged.",
+      "grepHint": "Unclosed helper calls compared to end of file"
     },
     {
       "path": "docs/recon/w1-t11038-record-location.md",
