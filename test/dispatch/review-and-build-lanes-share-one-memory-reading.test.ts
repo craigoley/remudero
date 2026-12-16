@@ -8,7 +8,7 @@ import { afterEach, test } from "node:test";
 import { fixedClock } from "#src/lib/clock.js";
 import { loadHostMemoryBudgetPolicy } from "#src/lib/host-memory-shadow.js";
 import {
-  defaultLaneGovernorPorts, HOST_MEMORY_SHARED_STEP, laneTarget, openSharedHostMemoryPass, publishSharedHostMemory, readLaneMemory,
+  defaultLaneGovernorPorts, HOST_MEMORY_SHARED_STEP, laneTarget, noteBuildHeldForHostMemory, openSharedHostMemoryPass, publishSharedHostMemory, readLaneMemory,
   SHARED_HOST_MEMORY_STALE_MS, setSharedHostMemoryReader, sharedBuildNeedMib, sharedHostMemory, sharedHostMemoryShort,
   type LaneMemoryReading,
 } from "#src/lib/lane-governor.js";
@@ -101,6 +101,12 @@ function pr(over: Partial<OpenPrView>): OpenPrView {
   };
 }
 
+/** The build these cases weigh a re-review against: runnable, refused for host memory at `readAt`, and (W1-T17054) waiting
+ *  since an hour before any review here became due. */
+function buildWaiting(readAt: number = NOW): void {
+  noteBuildHeldForHostMemory(readAt, NOW - 3_600_000);
+}
+
 const tempRoots: string[] = [];
 function tempRoot(): string {
   const root = mkdtempSync(join(tmpdir(), "rmd-shared-width-"));
@@ -185,6 +191,7 @@ test("W1-T14903 both lanes read one memory snapshot — a dispatch re-read while
 });
 
 test("W1-T14903 a build outranks a re-review when memory is short", () => {
+  buildWaiting();
   const rejudge = pr({ prNumber: 7, prUrl: "https://github.com/o/r/pull/7", headSha: "bbbb222", reviewedHeadSha: "bbbb222" });
   const first = pr({ prNumber: 8, prUrl: "https://github.com/o/r/pull/8", headSha: "cccc333" });
   assert.equal(reReviewsJudgedHead(rejudge), true);
@@ -217,6 +224,7 @@ test("W1-T14903 a build outranks a re-review when memory is short", () => {
 });
 
 test("W1-T14903 a build outranks a re-review when memory is short — at the reserve boundary the build goes first", () => {
+  buildWaiting();
   // The reviewer's inputs: an 843 MiB build need (typical 843, tail already reserved) at 842 and 843 MiB above reserve.
   const boundary = (room: number): LaneMemoryReading => reading(2_048 + room, { hostTailMib: 1_470 });
   publishSharedHostMemory(boundary(0), NOW);
@@ -244,6 +252,7 @@ test("W1-T14903 a build outranks a re-review when memory is short — at the res
 });
 
 test("W1-T14903 a build outranks a re-review when memory is short — a status restore runs no review and is never held", async () => {
+  buildWaiting();
   // The reviewer's replay: a stale-claim takeover wrote pending over a delivered success on this exact head and input, so
   // admission re-posts that verdict (W1-T11729) and runs no review. Held while short, the required status stayed pending.
   const restorable = pr({
@@ -280,6 +289,7 @@ test("W1-T14903 a build outranks a re-review when memory is short — a status r
 });
 
 test("W1-T14903 a build outranks a re-review when memory is short — every held re-review is disposed, never dropped", async () => {
+  buildWaiting();
   // The reviewer's replay: a full sweep on a short snapshot held #7 out of the code lane, and the unstarted-tail loop
   // never finalized it — no sweep.disposed row, a hole in summary.actions, and actions.find threw a TypeError.
   const rejudges = [
@@ -335,6 +345,7 @@ test("W1-T14903 shared memory never raises a lane width", () => {
     };
     assert.ok(run(true) <= run(false), `the production width never rises on the shared snapshot ${projected}`);
   }
+  buildWaiting();
   const prs = [pr({ prNumber: 1, reviewedHeadSha: "aaaa111" }), pr({ prNumber: 2, prUrl: "https://github.com/o/r/pull/2", headSha: "dddd444" })];
   for (const width of [0, 1, 2, 4]) {
     const yielded = selectReviewAdmissions(prs, DEFAULT_SWEEP_POLICY, NOW, undefined, width, 0, undefined, undefined, true).spawning;
@@ -449,6 +460,7 @@ test("W1-T14903 the review width pass writes one host_memory.shared row per snap
 });
 
 test("W1-T14903 each pass writes one host_memory.shared row, and a paused pass re-reads an expired snapshot", async () => {
+  buildWaiting();
   // The reviewer's inputs: a full sweep holding a same-head re-review wrote one row from the width pass and a second
   // from re-review admission, for one snapshot.
   const rejudge = pr({ prNumber: 7, prUrl: "https://github.com/o/r/pull/7", headSha: "bbbb222", reviewedHeadSha: "bbbb222" });
@@ -481,6 +493,7 @@ test("W1-T14903 each pass writes one host_memory.shared row, and a paused pass r
 });
 
 test("W1-T14903 a light pass and its per-PR sweeps read one pinned snapshot and write one row", async () => {
+  buildWaiting();
   const rejudge = pr({ prNumber: 7, prUrl: "https://github.com/o/r/pull/7", headSha: "bbbb222", reviewedHeadSha: "bbbb222" });
   const first = pr({ prNumber: 8, prUrl: "https://github.com/o/r/pull/8", headSha: "cccc333" });
   const effects: string[] = [];
@@ -500,6 +513,7 @@ test("W1-T14903 a light pass and its per-PR sweeps read one pinned snapshot and 
 });
 
 test("W1-T14903 the full sweep's review lane holds a re-review back while memory is short", async () => {
+  buildWaiting();
   const rejudge = pr({ prNumber: 7, prUrl: "https://github.com/o/r/pull/7", headSha: "bbbb222", reviewedHeadSha: "bbbb222" });
   const first = pr({ prNumber: 8, prUrl: "https://github.com/o/r/pull/8", headSha: "cccc333" });
   const sweep = async (): Promise<{ effects: string[]; rows: Record<string, unknown>[] }> => {
@@ -668,6 +682,7 @@ test("W1-T14903 a build outranks a re-review when memory is short — a refill p
   ): Promise<{ started: number[]; rows: Record<string, unknown>[] }> => {
     const h = lightHarness(tempRoot(), { readOpenPrsForRefill: async () => [rejudge] });
     publishSharedHostMemory(reading(-110), NOW);
+    buildWaiting();
     try {
       await runSweepLightPass([rejudge, first], h.deps, REFILL_POLICY);
       await eventually(() => h.started.includes(8), "the first review did not start");
@@ -675,6 +690,7 @@ test("W1-T14903 a build outranks a re-review when memory is short — a refill p
       assert.equal(h.started.includes(7), false, "short of memory the pass holds the re-review");
       h.setClock(LATE);
       publishSharedHostMemory(reading(republished), LATE);
+      buildWaiting(LATE);
       h.release(8);
       await eventually(() => h.widths.some((w) => w.nowMs === LATE), "the late refill cut no width");
       await eventually(() => settled(h), `the late refill on ${republished} MiB did not settle`);

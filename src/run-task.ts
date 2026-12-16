@@ -1360,7 +1360,7 @@ import { classifyReviewOutcome, recordedReviewVerdictLines, reviewReplayLedgerFi
 import { refreshReviewReplaySample, reviewReplayGardenSpec } from "./lib/review-replay-sample.js";
 import { feedbackLineagePayload, feedbackLineageSnapshot, observeFeedbackInputs, observeFeedbackPublication, type AdmissionObserver, type FeedbackAdmissionContext } from "./lib/contributor-admission.js";
 import { envelope as feedbackLineageEnvelope } from "./lib/untrusted-envelope.js";
-import { observeContributorAdmission } from "./lib/arm-auto-merge.js";
+import { observeContributorAdmission, readHeadShaRestAsync } from "./lib/arm-auto-merge.js";
 import { observeAdmissionDisposition } from "./lib/action-executor.js";
 import {
   VERIFY_HUMAN_JUDGED_STEP,
@@ -11863,17 +11863,17 @@ export function resolveFixRungTaskContractAtHead(
 /**
  * W1-T7743: {@link resolveFixRungTaskContractAtHead} through AWAITED git — the form the daemon's fix rung and the
  * sweep's fix dispatch wire, because the sync one parks the daemon loop on `execFileSync` for every read. The head sha
- * read stays `readHeadSha` (injectable); only the plan read at that head is awaited.
+ * read (`readHeadSha`, injectable) is awaited too, through the REST transport's async form.
  */
 export async function resolveFixRungTaskContractAtHeadAsync(
   prUrl: string,
   taskId: string,
   repoDir: string,
-  readHeadSha: (prUrl: string) => string = readHeadShaRest,
+  readHeadSha: (prUrl: string) => string | Promise<string> = (url) => readHeadShaRestAsync(url),
 ): Promise<PlanCriteriaAtHeadResult | undefined> {
   let headSha: string;
   try {
-    headSha = readHeadSha(prUrl);
+    headSha = await readHeadSha(prUrl);
   } catch {
     return undefined; // an unreadable HEAD is unreadable regardless of which read failed first
   }
@@ -45582,7 +45582,8 @@ function reviewCommandHost(): ReviewCommandHost {
     liveWorkerRunIds,
     materializeReviewWorktree: materializeReviewWorktreeAsync,
     reviewWorktreeAsync: realReviewWorktreeAsync(),
-    readHeadShaRest,
+    // Awaited: the daemon runs reviews in-process, and the synchronous read held its loop on every review's head check.
+    readHeadShaRest: (prUrl) => readHeadShaRestAsync(prUrl),
     readMainPlanTreeSha: (repoDir) => {
       return execFileSync("git", ["-C", repoDir, "rev-parse", "origin/main:plan/tasks.d"], {
         encoding: "utf8",

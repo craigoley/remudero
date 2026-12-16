@@ -252,7 +252,7 @@ import { liveReviewReasonsMirrorPorts, mirrorReviewReasons, REVIEW_REASONS_MIRRO
 import { reportRetirableWorktrees, type WorktreeRetireOptions } from "./worktree-retire.js";
 import { createGateObservationState, observeGate } from "./gate-observations.js";
 import { getHeapStatistics } from "node:v8";
-import { defaultLaneGovernorPorts, DISPATCH_LANE_CPU_CLASS, initialLaneCpuLearner, LANE_TARGET_STEP, laneTarget, laneCpuHistoryChanged, laneCpuPayload, laneTargetPayload, publishLaneCpuBound, publishLaneCpuClasses, readLaneCpu, relabelLaneCpu, REVIEW_LANE_CPU_CLASS, type LaneGovernorPorts, type LaneCpuLearnerSource, type LaneMemoryReading, type LaneTarget, type RunningLane } from "./lane-governor.js";
+import { clearBuildHeldForHostMemory, defaultLaneGovernorPorts, DISPATCH_LANE_CPU_CLASS, heldByHostMemoryAlone, initialLaneCpuLearner, LANE_TARGET_STEP, laneTarget, laneCpuHistoryChanged, laneCpuPayload, laneTargetPayload, noteBuildHeldForHostMemory, publishLaneCpuBound, publishLaneCpuClasses, readLaneCpu, relabelLaneCpu, REVIEW_LANE_CPU_CLASS, type LaneGovernorPorts, type LaneCpuLearnerSource, type LaneMemoryReading, type LaneTarget, type LaneTargetInputs, type RunningLane } from "./lane-governor.js";
 import { loadLaneGovernorMode, type LaneGovernorMode } from "./policy.js";
 import {
   createDaemonMemoryGovernor, createHeapShadow, heapSamplePath, installedHeapShadow, installHeapShadow, reclaimBeforeMemoryRestart, reclaimLedgerFields, type DaemonMemoryGovernor, type HeapShadowOptions,
@@ -5264,18 +5264,26 @@ export function createDetachedLifetimePressure(
   return { judging, flush, settled, abandon };
 }
 
-type HostHeadroomGate = { reason: string; evidence: Record<string, unknown> };
+/** `hostMemoryReadAtMs` (W1-T17054): the host's own memory refused the build, on a reading taken then. Absent: the
+ *  container, the CPU or a reservation did. */
+type HostHeadroomGate = { reason: string; evidence: Record<string, unknown>; hostMemoryReadAtMs?: number };
 
-function hostHeadroomGate(verdict: DispatchGovernorVerdict | undefined): HostHeadroomGate | undefined {
+/** W1-T17054 — the idle causes that hold a lane for something other than memory: while one does, no build waits on it. */
+const NOT_WAITING_ON_MEMORY: ReadonlySet<IdleLaneCause> = new Set<IdleLaneCause>(["wip_limit", "pause", "operator_pause",
+  "recycle_drain", "freshness_drain", "phase_bound", "boot_gate", "restart", "selection_empty"]);
+
+function hostHeadroomGate(verdict: DispatchGovernorVerdict | undefined, nowMs: number): HostHeadroomGate | undefined {
   if (verdict?.kind === "memory" && verdict.result.tier !== "yield-to-repair" &&
     verdict.result.observedAvailableMib < verdict.result.floorMib) {
     const { observedAvailableMib, hostAvailableMib, floorMib, binding, tier } = verdict.result;
-    return { reason: "daemon.memory_governor", evidence: { observedAvailableMib, hostAvailableMib, floorMib, binding, tier } };
+    return { reason: "daemon.memory_governor", evidence: { observedAvailableMib, hostAvailableMib, floorMib, binding, tier },
+      ...(binding === "container" ? {} : { hostMemoryReadAtMs: nowMs }) };
   }
   const pressure = verdict?.kind === "queue" && verdict.result.measuredBound === 0 ? verdict.result.pressure : undefined;
   if (pressure) {
     const { tier, binding, availableMib, floorMib, hostAvailableMib } = pressure;
-    return { reason: "daemon.queue_governor (memory pressure)", evidence: { tier, binding, availableMib, floorMib, hostAvailableMib } };
+    return { reason: "daemon.queue_governor (memory pressure)", evidence: { tier, binding, availableMib, floorMib, hostAvailableMib },
+      ...(binding === "container" ? {} : { hostMemoryReadAtMs: nowMs }) };
   }
   return undefined;
 }
@@ -5513,13 +5521,41 @@ export async function runDaemon(
   // Use the same capacity for admission and idle accounting, including when the learned CPU bound grows the pool.
   let laneCount = Math.max(1, opts.laneCount ?? 1);
   let livenessPulse: ReturnType<typeof startLivenessPulse> | undefined;
+  // W1-T17054: what re-reviews yield to. A runnable build that host memory refused is recorded each time a decision
+  // refuses it; the same count of runnable builds feeds the headroom page, so the two never disagree about what waits.
+  let buildHeldTick = 0;
+  const countHeldBuilds = (gate: HostHeadroomGate, waiting: () => number | Promise<number>): number | Promise<number> => {
+    const note = (runnable: number): number => {
+      if (gate.hostMemoryReadAtMs === undefined || runnable <= 0) clearBuildHeldForHostMemory();
+      else {
+        buildHeldTick = headroomTick;
+        noteBuildHeldForHostMemory(gate.hostMemoryReadAtMs, daemonClock.now());
+      }
+      return runnable;
+    };
+    const counted = waiting();
+    return typeof counted === "number" ? note(counted) : counted.then(note);
+  };
   const observeHostHeadroom = (gate: HostHeadroomGate, occupied: number, waiting: () => number | Promise<number>): Promise<void> | undefined => {
-    if (!hostHeadroom || occupied >= laneCount || headroomObservation) return undefined;
+    if (gate.hostMemoryReadAtMs === undefined || occupied >= laneCount) clearBuildHeldForHostMemory();
+    if (occupied >= laneCount) return undefined;
+    if (!hostHeadroom || headroomObservation) {
+      // No page to feed now: the hold is recorded all the same, and only an asynchronous count is awaited.
+      if (gate.hostMemoryReadAtMs === undefined) return undefined;
+      try {
+        const counted = countHeldBuilds(gate, waiting);
+        return typeof counted === "number" ? undefined : counted.then(() => {}, headroomFailure);
+      } catch (error) {
+        const reason = String(error);
+        headroomFailure(reason);
+        return undefined;
+      }
+    }
     const at = idleLaneClock.now();
     const freeLanes = laneCount - occupied;
     lastHeadroomTick = headroomTick;
     headroomObservation = (async () => {
-      const dispatchable = await waiting();
+      const dispatchable = await countHeldBuilds(gate, waiting);
       if (dispatchable > 0 && !hostHeadroom.loaded()) {
         hostHeadroom.hold(at);
         loadHeadroomHistory(at);
@@ -5533,6 +5569,7 @@ export async function runDaemon(
   // another hold in one pool are two holds. A build start since the hold began is read first, as its recovery. The
   // scan skips while an observation or recovery is in flight, so the end waits for it: ending at once lost the start.
   const interruptHostHeadroom = (): void => {
+    clearBuildHeldForHostMemory();
     if (hostHeadroom === undefined) return;
     const at = idleLaneClock.now();
     const end = (): void => {
@@ -5554,6 +5591,7 @@ export async function runDaemon(
     if (noStart !== undefined && step !== "daemon.tick" && step !== "daemon.cycle_phases" && !step.startsWith("dispatch.no_start.")) noStart.lastStep = step;
     const cause = idleLaneCauseForStep(step, fields);
     if (cause !== undefined) {
+      if (NOT_WAITING_ON_MEMORY.has(cause)) clearBuildHeldForHostMemory();
       idleLaneTickCause = cause;
       idleLaneTickHold = cause === "pause" || cause === "operator_pause" || cause === "recycle_drain"
         ? pauseHoldRecord(fields) : cause === "memory" || fields?.reason === "lane target" ? {
@@ -6312,6 +6350,8 @@ export async function runDaemon(
   const logOpenPrBackoff = createOpenPrBuildBackoffLogger(log);
   /** The build-lane budget the one-lane bypasses keep: `laneCount`, lowered by the backoff. */
   const singleLaneBudget = (): number => Math.min(laneCount, laneBudgetBackoff({ laneCount, openPrBackoff: openPrBackoff() })?.laneCeiling ?? laneCount);
+  // W1-T17054: this run has not read its lanes yet, so no build of it waits on host memory.
+  clearBuildHeldForHostMemory();
   // W1-T9097 (ADR 0007 C): the lane target, re-read at most once per poll interval and ledgered on each reading.
   // Shadow changes nothing; enforce caps NEW admissions only, so a running lane is never stopped by a lower target.
   // Constructing the default ports installs a memory reader for reviews, so apply the single-lane shadow guard first.
@@ -6328,7 +6368,7 @@ export async function runDaemon(
   // W1-T15381: shadow keeps dispatchLanes as its width. Enforce starts with CPU-sized capacity.
   const poolLanes = laneGovernorPorts && laneGovernorMode === "enforce" ? Math.max(2, laneGovernorPorts.cpuCount()) : laneCount;
   laneCount = poolLanes;
-  let laneTargetReading: { atMs: number; result: LaneTarget } | undefined;
+  let laneTargetReading: { atMs: number; inputs: LaneTargetInputs; result: LaneTarget } | undefined;
   // W1-T11129: the CPU arm learns from the container's cgroup cpu.stat, crediting each interval to the lanes that ran
   // THROUGH it: each dispatch lane is an implement build (by task id), each review (in process or a run child) a review.
   // EVERY lane start or end samples first, so the interval it closes is credited to the lanes from before it (never the
@@ -6395,11 +6435,12 @@ export async function runDaemon(
         memory = { unread: reason };
       }
       const cpuReading = sampleLaneCpu(nowMs)!;
-      const result = laneTarget({
+      const inputs: LaneTargetInputs = {
         previous: laneTargetReading?.result.next, inFlight, memory, wipBound, cpuCount: laneGovernorPorts.cpuCount(), cpu: cpuReading.cpu,
         ...(laneGovernorMode === "enforce" ? {} : { maxLanes: laneCount }),
-      });
-      laneTargetReading = { atMs: nowMs, result };
+      };
+      const result = laneTarget(inputs);
+      laneTargetReading = { atMs: nowMs, inputs, result };
       // A learned CPU bound can fit more builds than the boot count. Keep slots stable and gate admissions by target.
       if (laneGovernorMode === "enforce") laneCount = Math.max(laneCount, result.target);
       log(LANE_TARGET_STEP, {
@@ -6413,6 +6454,18 @@ export async function runDaemon(
     return laneGovernorMode === "enforce" ? laneTargetReading.result.target : Infinity;
   };
 
+  /** W1-T17054: host memory is what holds the next build only when the WIP budget and the flow share would both admit it. */
+  const buildBudgetLeft = (occupied: number): boolean => {
+    try {
+      const budget = laneDispatchBudget({ laneCount, wipLimit: opts.wipLimit, openPrCount: deps.openPrCount?.(),
+        queueAdmission: deps.readQueueAdmission?.(), openPrBackoff: openPrBackoff() });
+      return budget > occupied && enforceBuildShare(budget - occupied, occupied).flowHold === undefined;
+    } catch {
+      // An unread board proves no room for a build, so none is recorded as waiting on memory. Admission reads the same
+      // board itself and reports the failure there.
+      return false;
+    }
+  };
   const laneTargetHeadroom = (target: number, occupied: number): HostHeadroomGate | undefined => {
     const reading = laneTargetReading?.result;
     if (laneGovernorMode !== "enforce" || target > occupied || !reading ||
@@ -6420,6 +6473,8 @@ export async function runDaemon(
     return {
       reason: `dispatch.lane_target (${reading.binding})`,
       evidence: laneTargetPayload(reading, { mode: laneGovernorMode, inFlight: occupied }),
+      ...(heldByHostMemoryAlone(laneTargetReading!.inputs, reading, occupied) && buildBudgetLeft(occupied)
+        ? { hostMemoryReadAtMs: laneTargetReading!.atMs } : {}),
     };
   };
 
@@ -8101,6 +8156,7 @@ export async function runDaemon(
   // W1-T14608: every task start ends the episode; every page the ledger holds open is cleared without holding the start up.
   const noteTaskStart = (taskId: string): void => {
     noteBuildDemandSince(undefined);
+    clearBuildHeldForHostMemory(); // W1-T17054: the memory went to a build, so none has waited since before now.
     if (noStart === undefined) return;
     const nowMs = daemonClock.now();
     const sinceLastStartMs = Math.max(0, nowMs - (noStart.lastStartMs ?? nowMs));
@@ -9228,7 +9284,10 @@ export async function runDaemon(
   };
   dispatchCycle: for (;;) {
     scanHeadroomRecovery();
-    if (hostHeadroom && ++headroomTick - lastHeadroomTick > 1) hostHeadroom.interrupt();
+    headroomTick++;
+    if (headroomTick - lastHeadroomTick > 1) hostHeadroom?.interrupt();
+    // W1-T17054: the tick that just ended refused no build for host memory, so none waits on it.
+    if (headroomTick - buildHeldTick > 1) clearBuildHeldForHostMemory();
     tickLedgerActive = restartCyclePending;
     tickLedger = undefined;
     // The liveness tick: the one row this loop writes unconditionally, every iteration, on every path below.
@@ -10126,10 +10185,10 @@ export async function runDaemon(
       logTickPhases();
       ticks++;
       logDispatchGovernorDefer(tickGovernor, ticks);
-      const gate = hostHeadroomGate(tickGovernor);
-      if (hostHeadroom && gate) {
+      const gate = hostHeadroomGate(tickGovernor, daemonClock.now());
+      if (gate) {
         const occupied = new Set(childTaskIds());
-        await held("host_headroom_observation", observeHostHeadroom(gate, occupied.size, async () => {
+        const observation = observeHostHeadroom(gate, occupied.size, async () => {
           const refusals = deps.readTerminalPreDispatchRefusalRevisions?.();
           const headroomCreditProbe = deps.isCreditIndeterminate;
           const options: NextRunnableOpts = {
@@ -10149,7 +10208,8 @@ export async function runDaemon(
           if (waiting === 0 || !deps.readPushedRunBranches) return waiting;
           const branches = runBranchStateFrom(await deps.readPushedRunBranches(), undefined, resumableHandoffs);
           return headroomWaiting(planForBatch, isMerged, { ...options, ...runBranchDispatchOpts(branches, [], () => {}) });
-        }));
+        });
+        if (observation) await held("host_headroom_observation", observation);
       }
       if (await held("stop_interphase_review_clock", stopInterphaseReviewClock())) continue;
       await held("sleep_until_sweep_wake", sleepUntilSweepWake(pollIntervalMs));
@@ -10662,9 +10722,9 @@ export async function runDaemon(
         ? [] : [forcedNext];
       tickEligible = [...dispatchSet];
       const gate = laneTargetHeadroom(forcedTarget, occupiedTasks.length);
-      if (hostHeadroom && gate && !flowHold && !hasChildTask(forcedNext.id)) {
-        await held("host_headroom_observation", observeHostHeadroom(gate, occupiedTasks.length, () => 1));
-      }
+      const observation = gate && !flowHold && !hasChildTask(forcedNext.id)
+        ? observeHostHeadroom(gate, occupiedTasks.length, () => 1) : undefined;
+      if (observation) await held("host_headroom_observation", observation);
     } else {
       const tickBackoff = tickTiming.probe("boardOpenPrCount", openPrBackoff);
       logOpenPrBackoff(laneBudgetBackoff({ laneCount, openPrBackoff: tickBackoff }), opts.buildBackoff);
@@ -10703,12 +10763,13 @@ export async function runDaemon(
         ...(tickExpedite ? { expeditesOnly: true } : {}),
       };
       const gate = laneTargetHeadroom(tickLaneTarget, occupiedTasks.length);
-      if (hostHeadroom && gate && !tickExpedite && !flowHold && !reservedForTargetJob && wipBudget > occupiedTasks.length) {
-        await held("host_headroom_observation", observeHostHeadroom(gate, occupiedTasks.length, () => headroomWaiting(planForBatch, tickMerged, {
+      if (gate && !tickExpedite && !flowHold && !reservedForTargetJob && wipBudget > occupiedTasks.length) {
+        const observation = observeHostHeadroom(gate, occupiedTasks.length, () => headroomWaiting(planForBatch, tickMerged, {
           ...frontierOpts,
           ...runBranchDispatchOpts(runBranchStateThisTick, planOnlyReceiptsThisTick, () => {}),
-        })));
-      }
+        }));
+        if (observation) await held("host_headroom_observation", observation);
+      } else if (room <= 0) clearBuildHeldForHostMemory(); // W1-T17054: something other than host memory holds the lane.
       const pass = tickTiming.selectionInputs(planForBatch, tickMerged, budget, frontierOpts);
       const selection = captureExpediteFrontier(planForBatch, pass.opts, budget);
       const { isMerged } = pass;
@@ -10805,6 +10866,7 @@ export async function runDaemon(
 
     // Clear an empty ordinary selection before auto-triage can exit the tick.
     if (!selectionOfferedBuildCandidate) noteBuildDemandSince(undefined);
+    if (!selectionOfferedBuildCandidate && laneBudget > 0) clearBuildHeldForHostMemory(); // W1-T17054: room, and nothing to run.
 
     // The auto-triage rung runs BEFORE the idle branch (operator ruling, reversing W1-T469). The starved
     // state is the idle state, and the gate W1-T469 served was circular: a deferral needs two eligible tasks
@@ -11165,9 +11227,9 @@ export async function runDaemon(
       flushLifetimePressure();
       ticks++;
       logDispatchGovernorDefer(deferredVerdict!, ticks);
-      const gate = hostHeadroomGate(deferredVerdict);
-      if (hostHeadroom && gate && !withheldByOps) await held("host_headroom_observation",
-        observeHostHeadroom(gate, 0, () => dispatchSet.length));
+      const gate = hostHeadroomGate(deferredVerdict, daemonClock.now());
+      const observation = gate && !withheldByOps ? observeHostHeadroom(gate, 0, () => dispatchSet.length) : undefined;
+      if (observation) await held("host_headroom_observation", observation);
       sampleIdleLane(0, true, dispatchSet.length);
       if (await held("stop_interphase_review_clock", stopInterphaseReviewClock())) continue dispatchCycle;
       await held("sleep_until_sweep_wake", sleepUntilSweepWake(pollIntervalMs));
@@ -11429,8 +11491,8 @@ export async function runDaemon(
         (enforcedLaneTarget(inFlightTasks.size, timing.probe("readQueueAdmission", () => deps.readQueueAdmission?.())?.wipLimit) <= inFlightTasks.size ? "lane target" : undefined);
       const reviewAfterSelection = held === undefined;
       reason ??= held === undefined ? undefined : holdReviewPrecedence("lane-refill")?.reason ?? held;
-      if (hostHeadroom && reason !== undefined) {
-        const gate = reason === governorReason ? hostHeadroomGate(governed)
+      if (reason !== undefined) {
+        const gate = reason === governorReason ? hostHeadroomGate(governed, daemonClock.now())
           : reason === "lane target" ? laneTargetHeadroom(inFlightTasks.size, inFlightTasks.size) : undefined;
         if (gate === undefined) interruptHostHeadroom();
         else if (inFlightTasks.size > 0 && [...laneParkedFor.entries()].every(([id, hold]) => id === lane || hold === reason)) {
@@ -11711,7 +11773,7 @@ export async function runDaemon(
       const idle = poolControl.unstarted?.(laneCount) ?? [];
       // W1-T13354: a lane the pool never started is offered nothing while the target admits none, so no refill decides it.
       // This tick observes the target's headroom hold for it, or ends the hold when the target binds on anything else.
-      if (hostHeadroom && idle.length > 0 && target <= inFlightTasks.size) {
+      if (idle.length > 0 && target <= inFlightTasks.size) {
         const gate = laneTargetHeadroom(target, inFlightTasks.size);
         // A pass that is paused, stopping or restarting holds the lane for that, not for the target.
         if (gate === undefined || refillClosed || restartDecided || signalHoldReason() || deps.checkStop?.() || deps.checkPause?.()) {
