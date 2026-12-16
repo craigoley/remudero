@@ -150,6 +150,9 @@ function findingsOf(
  * the short call reads the hold in force at its start from them, clipping the integration to its own window and
  * scaling it to the long window's length (a burn rate), because both windows are judged against the same bound.
  */
+/** Its pass reads a summary window for each history sample it keeps. */
+const IDLE_CAPACITY_LOOKBACK_MS = IDLE_CAPACITY_POLICY.longMs * IDLE_CAPACITY_POLICY.maxSamples;
+
 export function idleCapacityDetector(instance = "unknown"): FleetFlowDetector {
   const policy = IDLE_CAPACITY_POLICY;
   let lastLong: { nowMs: number; rows: readonly FleetFlowRow[] } | undefined;
@@ -157,6 +160,7 @@ export function idleCapacityDetector(instance = "unknown"): FleetFlowDetector {
     id: "idle-capacity",
     inputs: ["lane.idle_changed", "lane.idle_summary"],
     policy,
+    lookbackMs: IDLE_CAPACITY_LOOKBACK_MS,
     evaluate(rows, nowMs, history) {
       const isShort = lastLong !== undefined && lastLong.nowMs === nowMs;
       const windowMs = isShort ? policy.longMs / 12 : policy.longMs;
@@ -206,7 +210,7 @@ export async function evaluateIdleCapacityDetectors(input: FleetFlowInput) {
   const since = input.nowMs - policy.longMs;
   let rows: readonly FleetFlowRow[];
   const inputs = [...new Set(input.detectors.flatMap((d) => [...d.inputs]))];
-  if (input.readRows) rows = await input.readRows(input.nowMs - policy.longMs * policy.maxSamples, input.nowMs, { reader: "Idle-capacity", inputs });
+  if (input.readRows) rows = await input.readRows(input.nowMs - IDLE_CAPACITY_LOOKBACK_MS, input.nowMs, { reader: "Idle-capacity", inputs });
   else {
     const key = JSON.stringify([input.stateDir, inputs]);
     let memo = idleReaders.get(key);
