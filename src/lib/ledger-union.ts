@@ -2626,8 +2626,8 @@ export function createIncrementalLedgerUnion(
         rotations.every((entry) => state.rotations.get(entry.path)?.key === keys.get(entry.path))) {
       try {
         liveAhead = { read: liveRecords(livePath) };
-      } catch (error) {
-        liveAhead = { error };
+      } catch (thrown) {
+        liveAhead = { error: thrown };
       }
       if ("read" in liveAhead && liveDelta !== undefined && !liveDelta.rescanned && liveDelta.added === 0 && liveDelta.fragment === 0) {
         state.last = { ...prior, signature };
