@@ -308,6 +308,12 @@
       "grepHint": "Bounded, opt-in evidence storage"
     },
     {
+      "path": "docs/findings/pr-21881-ancestry.md",
+      "title": "PR #21881 merge commit ancestry",
+      "summary": "PR #21881's merge commit is an ancestor of the checkout HEAD measured below.",
+      "grepHint": "PR #21881 merge commit ancestry"
+    },
+    {
       "path": "docs/fix-lane-abandonment-at-main.md",
       "title": "Fix-lane abandonment failures at origin/main",
       "summary": "OBSERVED — Both files that failed with an abandonment message in PR #21229 passed on the December 15, 2026 `origin/main` snapshot.",
