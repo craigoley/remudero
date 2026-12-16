@@ -1484,6 +1484,12 @@
       "grepHint": "CLAUDE.md headlines sorted by the stage that needs them"
     },
     {
+      "path": "docs/research/codex-0172-state-retention.md",
+      "title": "Codex 0.172.0 SQLite retention settings",
+      "summary": "Codex 0.172.0 and 0.171.0 expose no retention setting for the state or thread-history SQLite database.",
+      "grepHint": "Codex 0.172.0 SQLite retention settings"
+    },
+    {
       "path": "docs/research/codex-history-cross-instance-holds.md",
       "title": "Another instance can hold the Codex history prune",
       "summary": "YES: a running container from another instance holds the history prune when it",
