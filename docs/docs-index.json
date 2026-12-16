@@ -506,6 +506,12 @@
       "grepHint": "Forensics: src/lib/feedback.ts"
     },
     {
+      "path": "docs/forensics/fix-lane-abandoned-14d.md",
+      "title": "Fix-lane fixtures that crossed the 14-day abandonment boundary",
+      "summary": "Two fix-lane fixtures failed on November 28, 2026 because their November 14 activity stamps aged against the wall clock. Both were subsequently repaired in [PR…",
+      "grepHint": "Fix-lane fixtures that crossed the 14-day abandonment boundary"
+    },
+    {
       "path": "docs/forensics/fix-peak-estimate-drivers.md",
       "title": "What drives the fix class's learned peak estimate (W1-T13842)",
       "summary": "Fix admission charges each fix at the fix class's learned p90 peak (`classEstimate(\"fix\")`). It also uses the",
@@ -1320,6 +1326,12 @@
       "title": "Triage relint-unavailable census",
       "summary": "The seven-day replay contains 16 triage rows and one plan row, all caused by deterministic plan validation errors. Moving the seven-day window from the scout r…",
       "grepHint": "Triage relint-unavailable census"
+    },
+    {
+      "path": "docs/research/w1-t14745-record-locate.md",
+      "title": "Review-reuse follow-up (W1-T14745)",
+      "summary": "The pinned catalog commit is `7fd4c0510a990f2781caf51ea05feae69a1e7327`. [Catalog record](https://github.com/craigoley/remudero-ops/blob/7fd4c0510a990f2781caf5…",
+      "grepHint": "Review-reuse follow-up (W1-T14745)"
     },
     {
       "path": "docs/research/what-core-holds-for-one-operator.md",

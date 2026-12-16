@@ -1416,6 +1416,15 @@ export function selectAffectedSuites(changed: readonly string[], input: Affected
   if (input.files.has(planBaseReader) && planBaseReaderEdges.some((edge) => changedSet.has(edge))) {
     pathReaders.push(planBaseReader);
   }
+  // W1-T16290: keep the inbox draft bake-off selected for both recorded plan-loader edges.
+  const inboxBakeoff = suitePath("test/the-inbox-draft-lead-is-chosen-by-a-bake-off.test.ts");
+  const inboxBakeoffEdges = [
+    "src/lib/plan.ts",
+    suitePath("test/plan/the-plan-loader-refuses-a-verify-that-is-not-auto-or-human.test.ts"),
+  ];
+  if (input.files.has(inboxBakeoff) && inboxBakeoffEdges.some((edge) => changedSet.has(edge))) {
+    pathReaders.push(inboxBakeoff);
+  }
   // W1-T15375: keep the scout's healed-tree regression with the recorded reviewer-health changes.
   const healedTreeUnavailable = suitePath("test/worker/run-task/scout-reviewer-healed-tree-unavailable.test.ts");
   const healedTreeUnavailableEdges = [
