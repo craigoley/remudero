@@ -73,7 +73,7 @@ test("W1-T16473 pins the cause of the intermittent failure", t => {
     assert.equal(f.run().answer.outcome,"candidate");
     assert.deepEqual(readdirSync(coverage),[],"the nested preview must not write into the test runner's coverage directory");
   } finally {
-    if(previous===undefined) delete process.env.NODE_V8_COVERAGE;
+    if(previous===undefined) process.env.NODE_V8_COVERAGE=undefined;
     else process.env.NODE_V8_COVERAGE=previous;
   }
 });
