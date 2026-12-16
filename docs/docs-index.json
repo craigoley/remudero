@@ -452,6 +452,12 @@
       "grepHint": "daemon.ts forensics"
     },
     {
+      "path": "docs/forensics/darwin-guard-observer-failure.md",
+      "title": "Darwin guard-observer failure",
+      "summary": "CPU contention reproduced the same pending-receipt assertion on the saved revision and the merge base.",
+      "grepHint": "Darwin guard-observer failure"
+    },
+    {
       "path": "docs/forensics/deployer.md",
       "title": "deployer.ts forensics",
       "summary": "Measured incidents, design arguments and rejected alternatives removed from `src/lib/deployer.ts`",
