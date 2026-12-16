@@ -529,6 +529,7 @@ export interface DaemonCommandHost {
   readonly loadDaemonPlan: HostFn;
   readonly logCloneReapSurvey: HostFn;
   readonly mainRepairLaneFor: HostFn;
+  readonly gatedDetachedReviewCommand: HostFn;
   readonly makeLandingReviewRequest: HostFn;
   readonly memoiseBoardSnapshotByRepo: HostFn;
   readonly memoiseGatewayByRepo: HostFn;
@@ -1445,6 +1446,8 @@ export async function daemonCommand(
      * established fix/review implementations; tests inject terminal fakes without touching GitHub. */
     fixCommand?: DaemonCommandHost["fixCommand"];
     reviewCommand?: DaemonCommandHost["reviewCommand"];
+    /** Lets a test read the options, and so the review request, the landing sweep is handed (W1-T17088). */
+    feedbackLandingSweepRungs?: typeof feedbackLandingSweepRungs;
     /** Lets tests observe immutable reviewer-code provenance in both sweep builders. */
     buildSweepHook?: DaemonSweepHookBuilder;
     buildSweepLightHook?: DaemonSweepLightHookBuilder;
@@ -1560,6 +1563,7 @@ export async function daemonCommand(
     loadDaemonPlan,
     logCloneReapSurvey,
     mainRepairLaneFor,
+    gatedDetachedReviewCommand,
     makeLandingReviewRequest,
     memoiseBoardSnapshotByRepo,
     memoiseGatewayByRepo,
@@ -2364,14 +2368,15 @@ export async function daemonCommand(
   // would otherwise open its PR in the wrong repo. The daemon ledger supplies standing holds (W1-T1000002).
   // Opening or reusing a landing PR hands it to review immediately (W1-T3990). Review owns exact-head
   // checks and idempotency. Failed requests leave the PR open for retry. See makeLandingReviewRequest (W1-T3995).
+  // W1-T17088: through the run child's start check, so code behind main reviews from a fresh tree, never in this process.
   const requestLandingReview: LandingReviewRequest = makeLandingReviewRequest(
     log,
-    reviewCommand,
+    gatedDetachedReviewCommand(effectiveRepoRoot, log, deps.reviewCommand),
     `${target.owner}/${target.repo}`,
   );
   // W1-T5620: the per-poll rung awaits its plan-PR preflight off the loop; W1-T9695: so does the boot pass.
   const feedbackLandingRungs = target.isSelf
-    ? feedbackLandingSweepRungs(repoRoot, {
+    ? (deps.feedbackLandingSweepRungs ?? feedbackLandingSweepRungs)(repoRoot, {
         log,
         ...(config.contributorAdmission === undefined ? {} : { publication: { mode: "shadow" as const, record: log } }),
         ledgerLines: () => readLedgerLines(ledgerPath),

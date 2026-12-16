@@ -29118,6 +29118,7 @@ export function daemonCommandHost(): DaemonCommandHost {
     loadDaemonPlan,
     logCloneReapSurvey,
     mainRepairLaneFor,
+    gatedDetachedReviewCommand,
     makeLandingReviewRequest,
     memoiseBoardSnapshotByRepo,
     memoiseGatewayByRepo,
@@ -45115,12 +45116,13 @@ export async function runDetachedWork(work: DetachedWorkSpec, ctx: { runId: stri
 
 /** W1-T12824: the run child's review through the sweep's start check. A fresh start reading goes to publication with the
  *  verdict; a stale one runs the review from a fresh tree at origin/main, or runs no reviewer. */
-export function gatedDetachedReviewCommand(root: string, log: (step: string, extra?: Record<string, unknown>) => void): DetachedReviewCommand {
+export function gatedDetachedReviewCommand(root: string, log: (step: string, extra?: Record<string, unknown>) => void,
+  next: typeof reviewCommand = reviewCommand): DetachedReviewCommand {
   const seams: FreshTreeReviewSeams = {
     git: reviewerGit(root), addWorktree: realDeps().reviewWorktree.addWorktree, worktreeRoot: reviewerTreeCutRoot(root), spawnReview: spawnRmdReviewForFreshTree,
     storeFill: { log },
   };
-  const gate = buildReviewerCodeFreshnessGate(() => checkReviewerCodeFreshnessAsync(root, process.env), log, reviewCommand,
+  const gate = buildReviewerCodeFreshnessGate(() => checkReviewerCodeFreshnessAsync(root, process.env), log, next,
     buildFreshTreeReviewRunner(root, seams));
   return (prArg, rest, opts) => gate.call(prArg, rest, opts);
 }
