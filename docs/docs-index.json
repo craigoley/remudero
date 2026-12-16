@@ -296,6 +296,12 @@
       "grepHint": "account-usage.ts comment forensics"
     },
     {
+      "path": "docs/forensics/affected-suite-view-owner-omission.md",
+      "title": "Find why the affected-suite selector omitted the view-owner shadow comparison suite",
+      "summary": "OBSERVED. PR #21260's floor selected the view-owner suite. The narrow and impact shadows omitted it.",
+      "grepHint": "Find why the affected-suite selector omitted the view-owner shadow comparison suite"
+    },
+    {
       "path": "docs/forensics/assertion-discrimination-check.md",
       "title": "assertion-discrimination-check.mjs forensics",
       "summary": "The measured forensics, incident narrative and design arguments removed from",
