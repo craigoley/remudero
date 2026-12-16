@@ -14,6 +14,9 @@
  * under tsx, so a diff that can matter spawns scripts/lib/instrument-surface-census.mjs as a child
  * (`node --import tsx`), and a diff that cannot never starts it.
  *
+ * W1-T17061: the counts-only pass has the same kind of child for the reach ratchet's importer count, started only for
+ * a diff whose suite names src/run-task.ts in a way its merge base did not (see runTaskImporterCount).
+ *
  * W1-T5617 PARTLY REVERSES W1-T3225 for the census-admitted suites: `CENSUS_ADMITTED_MEMBERS`
  * (src/lib/ci-parity.ts) names suites measured under the fast-gate census bound, and only `rmd
  * preflight` ran them, which no worker has run since W1-T464. A diff joining one's `walks` population
@@ -1682,7 +1685,7 @@ export const PRECHECK_TRIGGERED_SUITES = [
       (typeof input.readHead === "function" && typeof input.readBase === "function" &&
         input.changed.some((p) => /^(?:src|scripts|bin|test)\/.+\.(?:ts|mts|mjs|js|cjs)$/.test(p) &&
           input.readHead(p) === null && input.readBase(p) !== null)),
-    remedy: "import the module the suite tests rather than src/run-task.ts, or record the tighter ceiling in scripts/affected-reach-baseline.json" },
+    remedy: "import the module the suite tests rather than src/run-task.ts; a recorded reach count can only fall, so the ceiling is never the repair" },
   { testFile: "test/node-24-runtime-compatibility.test.ts",
     gateRegex: NODE24_RUNTIME_RE,
     recognizer: "scripts/census-precheck.mjs", ownFiles: ["test/node-24-runtime-compatibility.test.ts"], script: "census:node24-runtime", trigger: node24RuntimeTrigger,
@@ -2695,14 +2698,165 @@ function logCensusCounts(path, ok, ms) {
   }
 }
 
-function reportCensusCounts(violations, changed, base) {
+function reportCensusCounts(violations, changed, base, unmeasured) {
+  const reportUnmeasured = () => { if (unmeasured !== null) console.error(`census-precheck: affected-reach count NOT MEASURED - ${unmeasured}`); };
   if (violations.length > 0) {
     console.error(`census-precheck: this branch grows ${violations.length} census count(s) CI will refuse:`);
     for (const v of violations) console.error(`  ${v}`);
+    reportUnmeasured(); // after the rows, as in the full pass: censusPushRefusal stops at the first line that is not a row
     return 1;
+  }
+  if (unmeasured !== null) {
+    reportUnmeasured();
+    return 2;
   }
   console.log(`census-precheck: counts OK — ${changed.length} changed file(s) checked against ${base}; census suites not run (--counts-only)`);
   return 0;
+}
+
+const REACH_BASELINE = "scripts/affected-reach-baseline.json";
+const SUITE_PATH_RE = /^test\/.*\.test\.ts$/;
+// Built from two parts: the selector reads a whole quoted source path in a script as an edge.
+const RUN_TASK = "src/run-task" + ".ts";
+/** The end of any quoted specifier that can resolve to {@link RUN_TASK}: `#`-aliased or relative, with or without an extension. */
+const RUN_TASK_QUOTED_RE = /run-task(?:\.[cm]?[jt]s)?["']/g;
+
+/** Every place a text names the task runner in quotes: its line (and the one before, when the line starts with the
+ *  quote) and whether a block comment is open there. Equal places at head and base cannot move an import edge, so a
+ *  suite that gained none is settled without loading the selector. */
+function runTaskMentions(text) {
+  return new Set([...String(text ?? "").matchAll(RUN_TASK_QUOTED_RE)].map(({ index }) => {
+    const before = text.slice(0, index);
+    const start = before.lastIndexOf("\n") + 1;
+    const end = text.indexOf("\n", index);
+    const line = text.slice(start, end < 0 ? text.length : end).trim();
+    const previous = /^["']/.test(line) ? before.slice(0, start).trimEnd().split("\n").pop().trim() : "";
+    return `${before.lastIndexOf("/*") > before.lastIndexOf("*/")} ${previous} ${line}`;
+  }));
+}
+
+/**
+ * The reach ratchet's own counter (scripts/affected-reach-count.mjs) over each of `trees`, as a child under tsx: the
+ * counter loads the selector's TypeScript, which plain `node scripts/census-precheck.mjs` cannot. A tree is `paths`
+ * read from `root`, then `texts` laid over them (null removes a path). THROWS, naming why, on every way it can fail.
+ */
+function measureReachViaChild({ root, trees, run = spawnSync }) {
+  const code = `
+    const { readFileSync, existsSync } = await import("node:fs");
+    const { join } = await import("node:path");
+    const { counter, root, trees } = JSON.parse(readFileSync(0, "utf8"));
+    const { measureReach, REACH_CODE_RE } = await import(counter);
+    console.log(JSON.stringify(trees.map(({ paths, texts }) => {
+      const files = new Map(paths.filter((p) => REACH_CODE_RE.test(p) && existsSync(join(root, p)))
+        .map((p) => [p, readFileSync(join(root, p), "utf8")]));
+      for (const [path, text] of Object.entries(texts)) text === null ? files.delete(path) : files.set(path, text);
+      const { importerCount, importers } = measureReach(files, { root });
+      return { importerCount, importers };
+    })));
+  `;
+  const counter = new URL("./affected-reach-count.mjs", import.meta.url).href;
+  const res = run(process.execPath, ["--import", import.meta.resolve("tsx"), "--input-type=module", "-e", code],
+    { ...childOptions(SCRIPT_REPO), input: JSON.stringify({ counter, root, trees }) });
+  assertChildFinished(res, "reach count");
+  if (res.status !== 0) {
+    const stderr = String(res.stderr || "no diagnostic").trim();
+    throw new Error(`the reach count child exited ${res.status}: ${(/^\w*Error.*$/m.exec(stderr)?.[0] ?? stderr).slice(0, 300)}`);
+  }
+  const counts = JSON.parse(String(res.stdout).trim());
+  if (!Array.isArray(counts) || counts.length !== trees.length ||
+      !counts.every((c) => Number.isInteger(c?.importerCount) && Array.isArray(c.importers))) {
+    throw new Error("the reach count child printed JSON that is not one { importerCount, importers } per tree");
+  }
+  return counts;
+}
+
+function reachCeiling(text, where) {
+  if (text === null) throw new Error(`${REACH_BASELINE} is missing ${where}`);
+  const { importerCount } = JSON.parse(text);
+  if (!Number.isFinite(importerCount)) throw new Error(`${REACH_BASELINE} records no importerCount ${where}`);
+  return importerCount;
+}
+
+/** What main changed since the merge base that this branch did not: the suites' texts at `ref` (null: deleted) and
+ *  main's reach baseline. CI tests the merge, so a branch cut before main dropped an importer is counted with it dropped. */
+function mainSuitesSince({ root, changed, mergeBase, ref }) {
+  const own = new Set(changed);
+  const moved = gitOut(root, ["diff", "--name-only", "--no-renames", "-z", mergeBase, ref, "--", "test", REACH_BASELINE])
+    .split("\0").filter((p) => !own.has(p) && (SUITE_PATH_RE.test(p) || p === REACH_BASELINE));
+  if (moved.length === 0) return {};
+  // latin1 keeps one character per byte, which is the unit `--batch` gives each blob's size in.
+  const output = Buffer.from(gitOut(root, ["cat-file", "--batch"],
+    { input: moved.map((p) => `${ref}:${p}\n`).join(""), encoding: "latin1", maxBuffer: Infinity }), "latin1");
+  let at = 0;
+  return Object.fromEntries(moved.map((path) => {
+    const end = output.indexOf(10, at);
+    const size = /^[a-f0-9]+ blob (\d+)$/.exec(output.toString("latin1", at, end))?.[1];
+    at = end + 1;
+    if (size === undefined) return [path, null];
+    const text = output.toString("utf8", at, at + Number(size));
+    at += Number(size) + 1;
+    return [path, text];
+  }));
+}
+
+/**
+ * W1-T17061: test/the-affected-suite-reach-ratchet.test.ts's importerCount, asked by the counts-only pass, which
+ * starts no suite. It is asked only when a changed suite imports src/run-task.ts at the head and did not at the base,
+ * and only then is the tree read. A suite this branch moved is not a new importer.
+ *
+ * THE TREE IS THE ONE CI TESTS: this tree, with main's version of each suite only main changed, against the ceiling of
+ * that same tree. So neither a ceiling main tightened nor an importer main dropped since the merge base is charged to
+ * this branch. A snapshot run has no main tree, so it counts the round's own tree against that tree's ceiling.
+ *
+ * @param {{ root: string, changed: string[], readHead: (p: string) => string | null, readBase: (p: string) => string | null,
+ *   snapshot?: object, mainSince?: { mergeBase: string, ref: string }, run?: typeof spawnSync }} input
+ * @returns {{ violations: string[], unmeasured: string | null }} `unmeasured` is the reason no count was made.
+ */
+export function runTaskImporterCount({ root, changed, readHead, readBase, snapshot, mainSince, run }) {
+  const none = { violations: [], unmeasured: null };
+  try {
+    const suites = changed.filter((p) => SUITE_PATH_RE.test(p))
+      .map((path) => ({ path, head: readHead(path), mentions: runTaskMentions(readHead(path)) }));
+    const gains = suites.some(({ path, mentions }) => {
+      if (mentions.size === 0) return false;
+      const base = runTaskMentions(readBase(path));
+      return [...mentions].some((m) => !base.has(m));
+    });
+    // A tree that records no ceiling on either side has no such ratchet to ask.
+    if (!gains || (readHead(REACH_BASELINE) === null && readBase(REACH_BASELINE) === null)) return none;
+
+    // The changed suites alone, judged by the counter itself: what it calls an importer is what the ratchet counts.
+    const sides = [suites.map(({ path, head }) => [path, head]), suites.map(({ path }) => [path, readBase(path)])]
+      .map((side) => side.filter(([, text]) => text !== null));
+    const measured = sides.filter((side) => side.length > 0);
+    const importers = measureReachViaChild({ root, run,
+      trees: measured.map((side) => ({ paths: [], texts: { [RUN_TASK]: "", ...Object.fromEntries(side) } })) });
+    const [headSide, baseSide] = sides.map((side) => importers[measured.indexOf(side)]?.importers ?? []);
+    const gained = headSide.filter((p) => !baseSide.includes(p));
+    const dropped = baseSide.filter((p) => !headSide.includes(p));
+    const added = new Set(gained);
+    for (const from of dropped.filter((p) => readHead(p) === null)) {
+      const to = [...added].find((p) => readBase(p) === null && (basename(p) === basename(from) || readHead(p) === readBase(from)));
+      added.delete(to);
+    }
+    if (added.size === 0) return none;
+
+    const main = mainSince ? mainSuitesSince({ root, changed, ...mainSince }) : {};
+    const { [REACH_BASELINE]: movedBaseline, ...texts } = main;
+    const paths = snapshot ? censusSnapshotPaths(snapshot)
+      : gitOut(root, ["ls-files", "-z", "--", "src", "scripts", "bin", "test"]).split("\0").filter(Boolean);
+    const [{ importerCount }] = measureReachViaChild({ root, trees: [{ paths, texts }], run });
+    const ceiling = reachCeiling(movedBaseline ?? readHead(REACH_BASELINE), "on this branch");
+    const mainBaseline = movedBaseline ?? readBase(REACH_BASELINE);
+    // Without this branch the count is its own, less the suites it gained, plus the ones it dropped.
+    const without = importerCount - gained.length + dropped.length;
+    if (!caused(importerCount, ceiling, without, mainBaseline === null ? ceiling : reachCeiling(mainBaseline, "on main"))) return none;
+    return { unmeasured: null, violations: [`affected-reach: importerCount ${importerCount} > ceiling ${ceiling}: this branch makes ` +
+      `${[...added].sort().join(", ")} import src/run-task.ts directly — import the function from the module that defines it; ` +
+      "the ceiling can only fall, so raising it is never the repair"] };
+  } catch (e) {
+    return { violations: [], unmeasured: String(e?.message ?? e) };
+  }
 }
 
 /** W1-T11940: the line census-precheck prints when --skip-when-unread skips the full pass. */
@@ -2778,8 +2932,15 @@ export function main(argv, { measure = measureViaChild, admitted = listAdmittedC
       violations = [...violations, ...censusParityViolations({ changed, ...readers,
         population: (extras) => ciCensusPopulation(listCiRuleSuites(root), extras) })];
     }
-    logCensusCounts(process.env.RMD_CENSUS_COUNTS_LOG, violations.length === 0, performance.now() - countsStartedAt);
-    if (values["counts-only"]) return reportCensusCounts(violations, changed, values.base);
+    // The full pass runs the reach ratchet itself, so only the counts-only pass, which starts no suite, counts it here.
+    const reach = values["counts-only"] ? runTaskImporterCount({ root, changed, ...readers, ...(snapshot
+      ? { snapshot } : { mainSince: { mergeBase, ref: values.base } }) }) : { violations: [], unmeasured: null };
+    violations = [...violations, ...reach.violations];
+    // A count that was not made leaves no verdict to log, as a precheck that could not measure does.
+    if (violations.length > 0 || reach.unmeasured === null) {
+      logCensusCounts(process.env.RMD_CENSUS_COUNTS_LOG, violations.length === 0, performance.now() - countsStartedAt);
+    }
+    if (values["counts-only"]) return reportCensusCounts(violations, changed, values.base, reach.unmeasured);
     let listedMembers;
     const loadMembers = () => (listedMembers ??= withoutTriggerJoinedSuites(
       snapshot ? admitted(root, undefined, { snapshotPaths: censusSnapshotListedPaths(snapshot) }) : admitted(root)));
