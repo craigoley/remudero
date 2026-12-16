@@ -1286,6 +1286,12 @@
       "grepHint": "What the fact history costs a now@core instance, and what each reader needs of it (W1-T6369)"
     },
     {
+      "path": "docs/recon/fix-hold-and-round-push.md",
+      "title": "Per-PR fix hold and fix-round push map",
+      "summary": "The per-PR fix hold stops sweep admission of a fix round; the shared push path checks and publishes a round's committed head.",
+      "grepHint": "Per-PR fix hold and fix-round push map"
+    },
+    {
       "path": "docs/recon/fix-lane-fixture-clock.md",
       "title": "Fix-lane fixture clocks and the 14-day abandonment rule",
       "summary": "Two November 14 literals supply PR activity on this snapshot. Both sweeps use an injected clock set to the same instant as the activity.",
