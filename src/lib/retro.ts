@@ -3209,25 +3209,30 @@ const LOOKUP_GLUE = new Set(("the a an its their it this that where what whether
  *  boundary ("and file a follow-up", "then test it"), where they name a second action. */
 const VERB_SHAPED_NOUNS = new Set(
   "records task tasks file files shard catalog design test tests proof plan entry".split(" "));
-const CLAUSE_BOUNDARY = new Set(["", "and", "then", "to", "or", ",", ";", ":", "."]);
+const CLAUSE_BOUNDARY = new Set(["", "and", "then", "to", "or", ",", ";", ":", ".", "!", "?", "—", "–", "-", "("]);
 
 // W1-T17151: real asks end in a reason ("because the supplied path is absent from this checkout") and spell the
 // possessive with a typographic apostrophe, so the allowlist above caught none of the 71 filed between 2026-12-05
-// and 2026-12-15. A reason asks for nothing, so its words are free. A second action can still hide behind a
-// conjunction inside it ("..., so rebuild it"), so what follows one must open a noun phrase.
+// and 2026-12-15. A reason gets its own allowlist: words that say where a record was looked for and that it was not
+// there. Any other word may name work ("the dispatcher needs a fix"), so the ask routes.
 const REASON_OPENS = /,?\s+(?:because|since)\s/i;
-const REASON_JOINS = /(?:\b(?:and|or|then|so|but)\b|[,;:]|[.!?](?=\s+\S))\s*([a-z'-]*)/gi;
-const OPENS_A_NOUN_PHRASE = new Set(("the a an its their it this that these no neither nor which supplied matching " +
-  "alternate conventional searched tracked acceptance task").split(" "));
+const REASON_WORDS = new Set(("the a an it its their this that these no not neither nor of in on at from under by and or " +
+  "is are was were be been has have had could cannot may might does doesn't did didn't isn't aren't wasn't weren't " +
+  "absent unavailable missing unverified unconfirmed available exist exists contain contains remain remains " +
+  "supplied conventional alternate matching tracked searched advertised stated given named local authoritative " +
+  "path paths filename filenames checkout worktree brief catalog history requirements acceptance criteria").split(" "));
+/** Reason words that are also action verbs, so like {@link VERB_SHAPED_NOUNS} they may not open a clause. */
+const VERB_SHAPED_REASON_WORDS = new Set("record records task file files plan design index contract name read resolve".split(" "));
 
-/** True when a reason clause only states why: after every conjunction or stop, another subject begins. */
-function statesOnlyAReason(reason: string): boolean {
-  // A sentence after the reason, or an aside/action introduced by a dash or brackets, is
-  // additional report content. Do not try to classify its first word as a noun phrase.
-  if (/[.!?]\s+\S/.test(reason) || /\s[—–-]\s|[()[\]{}]/.test(reason)) return false;
-  // "While ..." introduces a further clause, even when its first token is an article.
-  if (/\bwhile\b/i.test(reason)) return false;
-  return [...reason.matchAll(REASON_JOINS)].every((join) => OPENS_A_NOUN_PHRASE.has(join[1].toLowerCase()));
+/** True when every word of a reason only says that something is absent. */
+function statesOnlyAnAbsence(reason: string): boolean {
+  let previous = "";
+  for (const token of reason.toLowerCase().match(/[a-z0-9]+(?:['-][a-z0-9]+)*|[^\sa-z0-9]+/g) ?? []) {
+    const word = /^[a-z0-9]/.test(token);
+    if (word && !REASON_WORDS.has(token) && (!VERB_SHAPED_REASON_WORDS.has(token) || CLAUSE_BOUNDARY.has(previous))) return false;
+    previous = word ? token : ",";
+  }
+  return true;
 }
 
 /** The one task id `text` only asks to locate the record of, or `undefined` for any other text. */
@@ -3237,9 +3242,9 @@ function recordLookupReferent(written: string): string | undefined {
   if (ids.size !== 1) return undefined;
   const reasonAt = text.search(REASON_OPENS);
   const ask = reasonAt === -1 ? text : text.slice(0, reasonAt);
-  if (reasonAt !== -1 && !statesOnlyAReason(text.slice(reasonAt).replace(REASON_OPENS, ""))) return undefined;
+  if (reasonAt !== -1 && !statesOnlyAnAbsence(text.slice(reasonAt).replace(REASON_OPENS, ""))) return undefined;
   if (!LOCATE_VERB.test(ask) || !RECORD_NOUN.test(ask)) return undefined;
-  const tokens = ask.replace(/\bW1-T\d+(?:'s)?/g, " ").toLowerCase().match(/[a-z]+(?:['-][a-z]+)*|[,;:]|\.(?=\s)/g) ?? [];
+  const tokens = ask.replace(/\bW1-T\d+(?:'s)?/g, " ").toLowerCase().match(/[a-z]+(?:['-][a-z]+)*|[,;:]|[.!?](?=\s)|[—–(]|-(?=\s)/g) ?? [];
   let previous = "";
   for (const token of tokens) {
     const known = LOOKUP_VERBS.has(token) || LOOKUP_GLUE.has(token) || CLAUSE_BOUNDARY.has(token) ||

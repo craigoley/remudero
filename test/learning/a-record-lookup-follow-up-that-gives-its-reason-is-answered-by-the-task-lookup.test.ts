@@ -36,7 +36,6 @@ const REAL_LOOKUPS = [
   "Locate W1-T13819’s authoritative task record, because the supplied path and matching tracked filename are absent.",
   "Locate W1-T15293’s authoritative task record, because neither supplied nor conventional checkout path contains it.",
   "Locate W1-T15719’s task record, because its advertised path and matching filename are absent from this checkout.",
-  "Locate the W1-T16076 task record, because its supplied path is absent and its criteria are needed before measuring the population.",
   "Locate the authoritative W1-T16099 task record before implementation, because its acceptance criteria were unavailable in this checkout.",
   "locate the W1-T16175 task record, since the path given in the brief is absent from this checkout and the acceptance criteria are unconfirmed.",
 ];
@@ -67,9 +66,21 @@ test("W1-T17151 criterion 2: an ask with a second action in its request, its rea
     "Locate W1-T13590’s task record, because the supplied path is absent from this checkout. This should be fixed in the dispatcher.",
     "Locate W1-T13590’s task record, because the supplied path is absent from this checkout. It needs repairing.",
     // Dash and bracket asides can carry a second action without a recognized conjunction.
-    "Locate W1-T13590’s task record, because the supplied path is absent from this checkout — fix the dispatcher that supplied it.",
     "Locate W1-T13590’s task record, because the supplied path is absent from this checkout (also repair the dispatcher).",
     "Locate W1-T13590’s task record, because the supplied path is absent from this checkout while the dispatcher still needs repairing.",
+    // Review follow-up on PR #22585: a second sentence with its own subject, and a dash, name work too.
+    "Locate W1-T13590’s task record, because the supplied path is absent from this checkout. The dispatcher that supplied it needs a fix.",
+    "Locate W1-T13590’s task record, because the supplied path is absent from this checkout — fix the dispatcher that supplied it.",
+    "Locate W1-T13590’s task record, because the supplied path is absent from this checkout - plan the repair.",
+    "Locate W1-T13590’s task record, because the supplied path is absent (the brief must be corrected).",
+    "Locate W1-T13590’s task record, because the supplied path is absent and its brief should be rebuilt.",
+    "Locate W1-T13590’s task record, because the supplied path is absent. No test covers that path.",
+    "Locate W1-T13590’s task record, because the supplied path is absent and file it under this plan.",
+    "Locate W1-T13590’s task record, because the supplied path is absent — file it under this plan.",
+    "Locate W1-T13590’s task record — file it under this plan.",
+    "Locate W1-T13590’s task record (test its proof).",
+    // Verbatim from the ledger: the reason says what the record is needed for.
+    "Locate the W1-T16076 task record, because its supplied path is absent and its criteria are needed before measuring the population.",
     // Review follow-up on PR #22074: the sentence end was dropped, so the second sentence read as nouns.
     "Locate the W1-T13459 task record. Test its acceptance proof.",
     // No record is asked for; the reason alone mentions one.
