@@ -1598,6 +1598,12 @@
       "grepHint": "Triage relint-unavailable census"
     },
     {
+      "path": "docs/research/visual-evidence-inventory.md",
+      "title": "Visual evidence and Design Review inventory",
+      "summary": "Reuse map for the PR screenshot harness, the live Console audit, and the Design Review skill.",
+      "grepHint": "Visual evidence and Design Review inventory"
+    },
+    {
       "path": "docs/research/w1-t14656-record-location.md",
       "title": "Where the record lives",
       "summary": "W1-T14656 is in the private ops catalog, in",
