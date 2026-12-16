@@ -220,7 +220,7 @@ test("W1-T12415: a deleted fixture module's source map outside the tree is dropp
  * passed: the failure the wrapper repairs. An enclosing coverage run's directory passes through to the
  * wrapper itself, so the lines it runs here are measured.
  */
-function runDeletedFixtureShard(t: Parameters<typeof ownedFixtureDir>[0], count: number, truncatedReport = false) {
+function runDeletedFixtureShard(t: Parameters<typeof ownedFixtureDir>[0], count: number, truncatedReport = false, missingInTree = false) {
   const dir = realpathSync(ownedFixtureDir(t, "deleted-fixture-shard").dir);
   const work = join(dir, "work");
   const gone = join(dir, "gone");
@@ -239,7 +239,7 @@ function runDeletedFixtureShard(t: Parameters<typeof ownedFixtureDir>[0], count:
     "  covered();",
     `  for (let i = 0; i < ${count}; i += 1) {`,
     "    const file = join(gone, `fixture-${i}.mjs`);",
-    '    const map = { version: 3, sources: [pathToFileURL(join(gone, `fixture-${i}.ts`)).href], names: [], mappings: "AAAA" };',
+    `    const map = { version: 3, sources: [pathToFileURL(join(${missingInTree ? JSON.stringify(work) : "gone"}, \`fixture-\${i}.ts\`)).href], names: [], mappings: "AAAA" };`,
     '    writeFileSync(file, `export const f = () => ${i};\\n//# sourceMappingURL=data:application/json;base64,${Buffer.from(JSON.stringify(map)).toString("base64")}\\n`);',
     "    (await import(pathToFileURL(file).href)).f();",
     "  }",
@@ -280,13 +280,39 @@ test("W1-T12415: a shard whose only failure is a deleted fixture module's source
   assert.equal(existsSync(join(run.work, "raw-missing-source")), true, "the original report is kept as evidence");
 });
 
-test("W1-T12415: a shard with more deleted fixture source maps than the repair has rounds keeps its failing verdict", (t) => {
+test("W1-T17137 criterion 1: a shard with many deleted fixture source maps is repaired by one rebuild", (t) => {
   const run = runDeletedFixtureShard(t, 45);
   assert.match(run.output, /Could not report code coverage[^\n]*Cannot find '[^']*fixture-\d+\.ts'/, `the first pass could not report\n${run.output}`);
-  assert.match(run.output, /test-with-retry: coverage rebuild failed: [^\n]*Cannot find '[^']*fixture-\d+\.ts'/, "a rebuild that still names a missing source is read for the next one");
-  assert.doesNotMatch(run.output, /FLAKE-RETRY-RECOVERED/, "a repair that never rebuilt the lcov is not announced");
+  assert.doesNotMatch(run.output, /test-with-retry: coverage rebuild failed/, "the first rebuild already misses no source");
+  const line = /^FLAKE-RETRY-RECOVERED: dropped the source maps of deleted fixture module\(s\) outside the tree and rebuilt lcov — (.*)$/m.exec(run.output);
+  assert.equal(new Set(line?.[1]?.match(/fixture-\d+\.mjs/g)).size, 45, `and every dropped module is named\n${run.output}`);
+  assert.equal(run.code, 0, run.output);
+  assert.match(readFileSync(join(run.work, "lcov.info"), "utf8"), /^SF:source\.mjs$/m);
+});
+
+test("W1-T17137 criterion 2: a shard whose source map names a source missing inside the tree keeps its failing verdict", (t) => {
+  const run = runDeletedFixtureShard(t, 2, false, true);
+  assert.match(run.output, /Could not report code coverage[^\n]*Cannot find '[^']*work\/fixture-\d\.ts'/, `the first pass could not report\n${run.output}`);
+  assert.doesNotMatch(run.output, /FLAKE-RETRY-RECOVERED/, "nothing is dropped, so no repair is announced");
+  assert.equal(existsSync(join(run.work, "raw-missing-source")), false, "and no raw report was changed");
   assert.notEqual(run.code, 0, "the run stays failed");
   assert.match(run.output, /FLAKE-RETRY-FILES: no failed test file could be named/, "and its verdict stands, unrepeated");
+});
+
+test("W1-T17137: the search for deleted sources outside the tree passes over kept, in-tree and unreadable reports", (t) => {
+  const dir = ownedFixtureDir(t, "deleted-source-search").dir;
+  const url = (path: string): string => pathToFileURL(path).href;
+  writeFileSync(join(dir, "kept.ts"), "");
+  const [a, b, kept] = ["a.mjs", "b.mjs", "kept.mjs"].map((name) => url(join(dir, name))) as [string, string, string];
+  const report = (n: number, cache: Record<string, string[]>): void => writeFileSync(join(dir, `coverage-${n}-1794859933719-${n}.json`),
+    JSON.stringify({ result: [], "source-map-cache": Object.fromEntries(Object.entries(cache).map(([script, sources]) => [script, { data: { sources } }])) }));
+  report(1, { [a]: [url(join(dir, "a.ts"))], [kept]: [url(join(dir, "kept.ts"))] });
+  report(2, { [b]: [url(join(dir, "kept.ts")), url(join(dir, "b.ts"))] });
+  report(3, { [url(join(REPO_ROOT, "src", "x.mjs"))]: [url(join(dir, "c.ts"))], [url(join(dir, "d.mjs"))]: [url(join(REPO_ROOT, "src", "no-such.ts"))] });
+  writeFileSync(join(dir, "coverage-4-1794859933719-4.json"), `{"source-map-cache":{${JSON.stringify(a)}:`);
+  writeFileSync(join(dir, "coverage-5-1794859933719-5.json"), JSON.stringify({ result: [{ url: a }] }));
+  const search = wrapper.deletedFixtureSourceMaps as (rawDir: string, cwd?: string) => string[];
+  assert.deepEqual(search(dir, REPO_ROOT).sort(), [a, b]);
 });
 
 test("W1-T12415: a deleted fixture's source map that the repair cannot drop from a truncated raw report keeps the shard failed", (t) => {
