@@ -251,6 +251,7 @@ import { appendLedger, deriveLedgerActor, DISPATCH_PICK_SCORED_STEP, isDispatchP
 import { liveReviewReasonsMirrorPorts, mirrorReviewReasons, REVIEW_REASONS_MIRROR_FAILED_STEP } from "./review-reasons-mirror.js";
 import { reportRetirableWorktrees, type WorktreeRetireOptions } from "./worktree-retire.js";
 import { createGateObservationState, observeGate } from "./gate-observations.js";
+import { isDeepStrictEqual } from "node:util";
 import { getHeapStatistics } from "node:v8";
 import { clearBuildHeldForHostMemory, defaultLaneGovernorPorts, DISPATCH_LANE_CPU_CLASS, heldByHostMemoryAlone, initialLaneCpuLearner, LANE_TARGET_STEP, laneTarget, laneCpuHistoryChanged, laneCpuPayload, laneTargetPayload, noteBuildHeldForHostMemory, publishLaneCpuBound, publishLaneCpuClasses, readLaneCpu, relabelLaneCpu, REVIEW_LANE_CPU_CLASS, type LaneGovernorPorts, type LaneCpuLearnerSource, type LaneMemoryReading, type LaneTarget, type LaneTargetInputs, type RunningLane } from "./lane-governor.js";
 import { loadLaneGovernorMode, type LaneGovernorMode } from "./policy.js";
@@ -7073,6 +7074,15 @@ export async function runDaemon(
     else holdOpsDispatch(latest.outcome === "unavailable" ? latest.reason : "selection_changed", latest);
     return latest;
   };
+  // W1-T17117: either main moves every few minutes, so a moved catalog refuses only a pick whose own record moved with it.
+  // Every field is compared (status, verify, priority and edges all bear on a start), never the contract digest alone.
+  const opsPickUnchanged = (taskId: string, captured: OpsDispatchContext, latest: OpsTaskDispatchRead): boolean => {
+    if (latest.outcome !== "selected") return false;
+    const judged = judgeOpsDispatch(captured.publicPlan, latest);
+    if (judged.held !== undefined || !judged.composition.secondaryIds.has(taskId)) return false;
+    const picked = captured.source.plan?.byId.get(taskId);
+    return picked !== undefined && isDeepStrictEqual(picked, latest.source.plan?.byId.get(taskId));
+  };
   const opsAdmissionStillCurrent = (task: Task, snapshot: Plan): boolean => {
     const captured = opsDispatchContexts.get(snapshot);
     // A plan without a captured ops context is the unchanged public-only selection.
@@ -7080,7 +7090,7 @@ export async function runDaemon(
     if (captured === undefined) return true;
     if (!captured.opsIds.has(task.id)) return true;
     const latest = readOpsDispatch(captured.publicPlan);
-    if (opsSelectionMatches(captured, latest)) return true;
+    if (opsSelectionMatches(captured, latest) || opsPickUnchanged(task.id, captured, latest)) return true;
     holdOpsDispatch(latest.outcome === "unavailable" ? latest.reason : "selection_changed", latest);
     return false;
   };

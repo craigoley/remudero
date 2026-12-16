@@ -7,6 +7,27 @@ explained, and the code keeps a one-line `Why:` pointer wherever the history mat
 
 Line numbers are positions in `src/lib/status.ts` at the merge base of the compaction PR.
 
+## protectInFlightCatalogMoves
+
+The operator's choice on 2026-12-04 (W1-T14857 over W1-T14827) is that an
+in-flight moved id is reconciled on neither copy until its public removal lands.
+It joins neither the public landing nor the ops landing, its drift is not counted,
+its lost-credit re-queue waits for the public removal, and nothing names it as held.
+
+W1-T14827's design wording, “appending the ops rows,” does not mean writing the
+moved id through the ops copy. The rows appended by
+`protectInFlightCatalogMoves` in [src/lib/status.ts](../../src/lib/status.ts) are
+comparison rows: their credit is forced to `undefined`, and no landing writes them.
+
+The mover's removal is bound to the public original's bytes. If the ops copy was
+edited, removal refuses as `ops_copy_differs`, so both copies stay byte-fixed while
+the move is in flight. Once the public removal lands, the ops copy flips like any
+ops record.
+
+The guards expecting this behavior are
+`test/measurement-cadence-production-wiring.test.ts` and
+`test/console-api/board/the-status-reconcile-never-edits-the-public-copy-of-an-in-flight-move.test.ts`.
+
 ## SBX-T1..T3 queued credit ruling
 
 GitHub confirms the three WS-1 commissioning merges into sandbox `main`. Each PR has an
