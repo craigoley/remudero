@@ -474,6 +474,13 @@ export function readHeadShaRest(prUrl: string, fetch: GhApiFetcher = ghJson): st
   return runStepsSync(headShaSteps(prUrl, fetch));
 }
 
+/** {@link readHeadShaRest} through the awaited transport: the same REST read and the same empty-sha refusal, for the
+ *  daemon's review and fix lanes, where the synchronous read held the loop on every PR head check (about 11 s an hour,
+ *  2026-12-15). */
+export function readHeadShaRestAsync(prUrl: string, fetch: (args: string[]) => Promise<unknown> = (args) => ghJsonAsync(args)): Promise<string> {
+  return runStepsAsync(headShaSteps(prUrl, fetch));
+}
+
 function* headShaSteps(prUrl: string, fetch: RestReader): Steps<string> {
   const row = yield* step(() => fetch(headShaRestArgs(prUrl)));
   const sha = mapRestPr(row as RestPullRow).headRefOid;

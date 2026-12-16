@@ -118,7 +118,8 @@ export interface ReviewCommandHost {
   readonly liveWorkerRunIds: Set<string>;
   materializeReviewWorktree(config: Config, repoDir: string, prNumber: number, headSha: string, deps?: ReviewWorktreeDeps<string | Promise<string>, void | Promise<void>>): MaterializeReviewWorktreeResult | Promise<MaterializeReviewWorktreeResult>;
   readonly reviewWorktreeAsync?: ReviewWorktreeDeps<string | Promise<string>, void | Promise<void>>;
-  readHeadShaRest(prUrl: string, fetch?: GhApiFetcher): string;
+  /** The PR's live head over REST. The daemon's host awaits it, so a review's head check leaves the loop free. */
+  readHeadShaRest(prUrl: string): string | Promise<string>;
   readMainPlanTreeSha(repoDir: string): string;
   realDeps(): ComposedRealGraph;
   reviewPostedDescription(verdict: Pick<ReviewVerdict, "summary" | "capped"> & Partial<Pick<ReviewVerdict, "criteria">>, materializationFailure?: MaterializationFailure): string;
@@ -1938,7 +1939,7 @@ export async function runReview(host: ReviewCommandHost, args: {
   const { owner, repo, prUrl, task, report, log: writeRow, say } = args;
   const laneSignal = currentReviewSignal();
   const signal = args.signal && laneSignal ? AbortSignal.any([args.signal, laneSignal]) : args.signal ?? laneSignal;
-  const headSha = readHeadShaRest(prUrl);
+  const headSha = await readHeadShaRest(prUrl);
   // W1-T15782: every review.reviewer row this review writes names its pull request and head, whichever site writes it;
   // the duration-tail stop's row was the one the per-site spreads missed (32 of 887 rows, 2026-12-03..05).
   const log: typeof writeRow = (step, extra) =>
