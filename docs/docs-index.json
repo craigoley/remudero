@@ -920,6 +920,12 @@
       "grepHint": "Root-helper codemod rule suite: measured timing (W1-T12080)"
     },
     {
+      "path": "docs/forensics/scope-judged-on-request-record.md",
+      "title": "W1-T15484 fix-round scope acceptance record",
+      "summary": "The W1-T15484 record is present at the locally tracked `remudero-ops`",
+      "grepHint": "W1-T15484 fix-round scope acceptance record"
+    },
+    {
       "path": "docs/forensics/self-sync.md",
       "title": "self-sync.ts forensics",
       "summary": "Measured forensics, incidents and design arguments removed from `src/lib/self-sync.ts` when its",
