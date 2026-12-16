@@ -1,12 +1,22 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
 import { test } from "node:test";
 import { createCapabilityGrant, InMemoryCapabilityGrantStore, useCapabilityGrant } from "#src/lib/capability-grant.js";
 import { authorityCommand, COMMANDS, HANDLERS, USAGE } from "#src/run-task.js";
 import { CAPABILITY_INSPECTION_MAX_FILE_BYTES } from "#src/lib/capability-inspection.js";
+import { sweepStaleTempDirs } from "#src/lib/tmp.js";
+
+function sourceFixture(parent = tmpdir()) {
+  const root = mkdtempSync(join(parent, "rmd-inspection-source-"));
+  // The boot sweep scans only direct children of the temp root. Keep the source
+  // directory below a fresh container, even when a test ages the source itself.
+  const dir = join(root, "rmd-source");
+  mkdirSync(dir);
+  return { root, dir };
+}
 
 test("test/capability-inspection-cli.test.ts: real local command reads canonical snapshot and receipts cannot execute", () => {
   const dir = mkdtempSync(join(tmpdir(), "rmd-inspection-"));
@@ -67,14 +77,16 @@ test("test/capability-inspection-cli.test.ts: real local command reads canonical
 });
 
 test("real command reports missing, malformed and oversized files without upstream error text", () => {
-  const dir = mkdtempSync(join(tmpdir(), "rmd-inspection-source-"));
+  const { root, dir } = sourceFixture();
   try {
     const source = join(dir, "source.json");
     const input = join(dir, "input.json");
     const request = { grantId: "g", operation: "read", target: "t", audience: "a", nonce: "n" };
     writeFileSync(input, JSON.stringify(request));
     const run = (...args: string[]) => spawnSync(resolve("bin/rmd"), ["--repo-root", dir, "authority", "inspect", "--store", source,
-      "--at", "2026-10-08Z", ...args], { cwd: dir, encoding: "utf8", timeout: 30_000 });
+      "--at", "2026-10-08Z", ...args], {
+      cwd: dir, encoding: "utf8", timeout: 30_000,
+    });
     for (const content of [undefined, "secret broken JSON", "{}", "x".repeat(CAPABILITY_INSPECTION_MAX_FILE_BYTES + 1)]) {
       if (content !== undefined) writeFileSync(source, content);
       const result = run("--request", input);
@@ -84,6 +96,7 @@ test("real command reports missing, malformed and oversized files without upstre
       assert.equal(outcome.code, content === undefined ? "missing-source" : "malformed-source");
       assert.equal(result.stdout.includes("secret"), false);
       assert.equal(result.stderr, "");
+      assert.equal(readFileSync(input, "utf8"), JSON.stringify(request));
     }
     writeFileSync(source, JSON.stringify({ schema: "capability-inspection-source-v1", grants: [] }));
     const denied = run("--request", input);
@@ -97,7 +110,52 @@ test("real command reports missing, malformed and oversized files without upstre
       { cwd: dir, encoding: "utf8", timeout: 30_000 });
     assert.equal(invalidClock.status, 2);
   } finally {
-    rmSync(dir, { recursive: true, force: true });
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("W1-T16540 pins the cause of the intermittent failure", () => {
+  const sweepRoot = mkdtempSync(join(tmpdir(), "rmd-inspection-fixture-"));
+  try {
+    const { dir } = sourceFixture(sweepRoot);
+    const source = join(dir, "source.json");
+    const input = join(dir, "input.json");
+    const request = { grantId: "g", operation: "read", target: "t", audience: "a", nonce: "n" };
+    writeFileSync(source, "secret broken JSON");
+    writeFileSync(input, JSON.stringify(request));
+    const stale = new Date(Date.now() - 25 * 60 * 60 * 1000);
+    const run = () => {
+      const output: string[] = [];
+      const errors: string[] = [];
+      const status = authorityCommand(["inspect", "--store", source, "--request", input, "--at", "2026-10-08Z"], {
+        out: (s: string) => output.push(s), err: (s: string) => errors.push(s),
+      });
+      assert.deepEqual(errors, []);
+      return { status, outcome: JSON.parse(output.join("\n")) };
+    };
+
+    const malformed = run();
+    assert.equal(malformed.status, 2);
+    assert.equal(malformed.outcome.code, "malformed-source");
+    assert.equal(readFileSync(source, "utf8"), "secret broken JSON");
+
+    // Force the boot sweep between malformed and repaired reads. An explicit private
+    // root bypasses the test-process guard without touching other sessions' fixtures.
+    const control = mkdtempSync(join(sweepRoot, "rmd-stale-control-"));
+    utimesSync(control, stale, stale);
+    utimesSync(dir, stale, stale);
+    const swept = sweepStaleTempDirs({ root: sweepRoot });
+    assert.deepEqual(swept.removed, [basename(control)]);
+    assert.equal(existsSync(control), false);
+    assert.equal(readFileSync(input, "utf8"), JSON.stringify(request));
+
+    writeFileSync(source, JSON.stringify({ schema: "capability-inspection-source-v1", grants: [] }));
+    const valid = run();
+    assert.equal(valid.status, 1);
+    assert.equal(valid.outcome.code, "unknown-grant");
+    assert.equal(readFileSync(source, "utf8"), JSON.stringify({ schema: "capability-inspection-source-v1", grants: [] }));
+  } finally {
+    rmSync(sweepRoot, { recursive: true, force: true });
   }
 });
 

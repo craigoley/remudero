@@ -13354,12 +13354,15 @@ function testFileChecks(failures: readonly CiFailure[]): string[] {
 export function baseRedHistoryFromLedger(lines: readonly Record<string, unknown>[]): {
   stoodDown: Map<string, string>;
   refreshed: Set<string>;
+  /** W1-T17068: the heads with a recorded value-test skip, which spends nothing and is written once per head. */
+  skipped: Set<string>;
   reproducedBeforeGreen: Set<string>;
   mainRepairPrUrls: Set<string>;
   heldSince: Map<string, number>;
 } {
   const stoodDown = new Map<string, string>();
   const refreshed = new Set<string>();
+  const skipped = new Set<string>();
   const reproduced = new Set<string>();
   const reproducedBeforeGreen = new Set<string>();
   const heldSince = new Map<string, number>();
@@ -13370,10 +13373,22 @@ export function baseRedHistoryFromLedger(lines: readonly Record<string, unknown>
     if (line.step === BASE_RED_STOOD_DOWN_STEP && typeof line.check_name === "string") stoodDown.set(key, line.check_name);
     const at = line.step === BASE_RED_STOOD_DOWN_STEP ? Date.parse(String(line.ts)) : NaN;
     if (Number.isFinite(at)) heldSince.set(key, Math.min(at, heldSince.get(key) ?? Infinity));
-    if ((line.step === BASE_RED_REFRESH_STEP || line.step === BASE_FIXED_REFRESH_STEP) && !refreshHeldByReview(line)) refreshed.add(key);
+    if (line.step === BASE_RED_REFRESH_STEP || line.step === BASE_FIXED_REFRESH_STEP) {
+      if (!refreshSpentNothing(line)) refreshed.add(key);
+      else if (line.outcome === REFRESH_VALUE_SKIP) skipped.add(key);
+    }
     if (line.step === "sweep.base_reproduction" && line.verdict === "reproduced") reproduced.add(key);
   }
-  return { stoodDown, refreshed, reproducedBeforeGreen, mainRepairPrUrls: mainRepairPrUrlsFromLedger(lines), heldSince };
+  return { stoodDown, refreshed, skipped, reproducedBeforeGreen, mainRepairPrUrls: mainRepairPrUrlsFromLedger(lines), heldSince };
+}
+
+/** W1-T17068: whether a press owes its ledger row. Every requested update does; a skip does once per head, not once per pass. */
+function refreshRowOwed(skipped: Set<string>, pr: Pick<OpenPrView, "prNumber" | "headSha">, outcome: string): boolean {
+  if (outcome !== REFRESH_VALUE_SKIP) return true;
+  const key = `${pr.prNumber}@${pr.headSha}`;
+  if (skipped.has(key)) return false;
+  skipped.add(key);
+  return true;
 }
 
 export const BASE_RED_REFRESH_ADMISSION_STEP = "sweep.base_red.refresh_admission";
@@ -13388,6 +13403,8 @@ export const BASE_FIXED_MAIN_CAUSE = "base-fixed-main";
 /** W1-T13156 — the hand-off cause of a no-commit CI fix whose failed run was cut from a main that has since moved. */
 export const NO_COMMIT_MOVED_MAIN_CAUSE = "no-commit-fix-moved-main";
 const LIGHT_REFRESH_HANDOFF_HOLD = "the branch refresh waits for the light pass's refresh admission";
+/** W1-T17068 — why a head whose press the value test skipped stands down. */
+const REFRESH_SKIP_HOLD = "the branch refresh waits for this head's CI to end";
 
 export interface RefreshAdmissionReading {
   signal: "clear" | "waiting" | "unreadable" | "slow-start";
@@ -13405,7 +13422,9 @@ export function refreshAdmissionReading(
   openPrs: readonly OpenPrView[], lines: readonly Record<string, unknown>[],
 ): RefreshAdmissionReading {
   let last: Record<string, unknown> | undefined;
-  for (const line of lines) if (line.step === BASE_RED_REFRESH_ADMISSION_STEP && Array.isArray(line.admitted) && line.admitted.length > 0) last = line;
+  // W1-T17068: an admission that requested nothing started no CI, so it replaces no earlier cohort.
+  for (const line of lines) if (line.step === BASE_RED_REFRESH_ADMISSION_STEP && Array.isArray(line.admitted) &&
+    line.admitted.some((e) => !refreshSpentNothing(e as Record<string, unknown>))) last = line;
   const rows = (field: string) => (Array.isArray(last?.[field]) ? last[field] as Array<Record<string, unknown>> : [])
     .filter((e) => typeof e?.pr_number === "number" && typeof e.head_sha === "string");
   const cohort = rows("admitted").filter((e) => e.outcome === "updated");
@@ -13463,6 +13482,9 @@ export function createRefreshAdmission(
 ) {
   const candidates = new Map<number, RefreshAdmissionCandidate>();
   const pressed = new Set<number>();
+  // W1-T17068: width paces the CI a refresh starts, so a press that requested nothing leaves its slot to the next head.
+  const unspent = new Set<number>();
+  const hasRoom = () => pressed.size - unspent.size < width;
   const held: Array<Record<string, unknown>> = [];
   const refused: Array<Record<string, unknown>> = [];
   const admitted: Array<Record<string, unknown>> = [];
@@ -13477,6 +13499,7 @@ export function createRefreshAdmission(
   const press = async (c: RefreshAdmissionCandidate) => {
     pressed.add(c.pr.prNumber);
     const outcome = await c.refresh();
+    if (refreshSpentNothing({ outcome })) unspent.add(c.pr.prNumber);
     // W1-T9949: the head the refresh produced, so a later pass tells it from a later push. An unread head, or one the
     // refresh has not yet moved, records nothing and the reading falls back to the head the row names.
     let postHead: string | undefined;
@@ -13502,7 +13525,7 @@ export function createRefreshAdmission(
     async enter(c: RefreshAdmissionCandidate): Promise<void> {
       if (candidates.has(c.pr.prNumber)) return;
       candidates.set(c.pr.prNumber, c);
-      if (passPrs !== undefined && pressed.size < width) await press(c);
+      if (passPrs !== undefined && hasRoom()) await press(c);
     },
     refuse: (c: AdmissionEntry, evidence: string): void => { refused.push(entry(c, { evidence })); },
     async run(append: (row: LedgerLine) => void, runId: string): Promise<number[]> {
@@ -13511,11 +13534,10 @@ export function createRefreshAdmission(
       if (passPrs === undefined) { signal = signalFor(order.map((c) => c.pr)); width = widthFor(signal); }
       const why = signal === "unreadable" ? `signal unreadable: CI uptake of #${reading.unreadable.join(", #")} is unread`
         : signal === "slow-start" ? "slow start: no earlier admission's CI uptake is read" : `this pass's width of ${width} is full`;
-      const take = passPrs === undefined ? order.slice(0, width) : [];
-      for (const c of take) await press(c);
-      const ahead = [...pressed];
+      while (passPrs === undefined && order.length > 0 && hasRoom()) await press(order.shift()!);
+      const ahead = [...pressed].filter((prNumber) => !unspent.has(prNumber));
       closed = ahead;
-      for (const c of order.slice(take.length)) {
+      for (const c of order) {
         held.push(entry(c, { behind: ahead, refresh_row: c.row }));
         c.settle({ hold: behindText(ahead, why) });
       }
@@ -13525,7 +13547,7 @@ export function createRefreshAdmission(
           admitted, waiting: held, refused, ci_not_started: reading.notStarted, ci_unreadable: reading.unreadable,
           ci_started: reading.started, ...(since.length > 0 ? { oldest_held_since: since[0] } : {}) });
       }
-      return ahead;
+      return [...pressed];
     },
   };
 }
@@ -16680,6 +16702,13 @@ export const UPDATE_BRANCH_HELD_BY_REVIEW = "held-by-review";
 /** W1-T15389: the `<pr>@<head>` refresh attempts a live review held, so they spent nothing (see {@link refreshSpentHeads}). */
 export function refreshHeldByReview(line: Record<string, unknown>): boolean {
   return line.outcome === UPDATE_BRANCH_HELD_BY_REVIEW || line.step === `sweep.update_branch.${UPDATE_BRANCH_HELD_BY_REVIEW}`;
+}
+/** The outcome of a base-red or base-fixed press the value test skipped, as it does while CI runs at the head. */
+export const REFRESH_VALUE_SKIP = "value-skip";
+/** W1-T17068: only a requested update spends a head's one refresh. A press a live review held, or the value test skipped,
+ *  asked GitHub for nothing, so the head is taken again once the review or the run ends. */
+export function refreshSpentNothing(line: Record<string, unknown>): boolean {
+  return refreshHeldByReview(line) || line.outcome === REFRESH_VALUE_SKIP;
 }
 /** The `<pr>@<head>` keys whose once-per-head refresh is spent: an attempt row, unless its outcome was held by a review. */
 export function refreshSpentHeads(lines: Iterable<Record<string, unknown>>): Set<string> {
@@ -24717,9 +24746,13 @@ export interface FixDispatchChildPorts {
   /** W1-T15111: the run id of a review that holds this head now, in any process ({@link liveReviewOfHead}), or `undefined`.
    *  The child reads it before any network read and again when its recheck refuses. A read that throws refuses the child. */
   reviewInFlight?: (pr: Pick<OpenPrView, "headSha" | "prUrl">) => string | undefined;
+  /** W1-T17013: whether a ci.yml run for `headSha` is queued or in progress NOW, read at act time: `undefined` when it
+   *  cannot be read. Absent, the recheck reads nothing (a test or a caller with no GitHub). */
+  readLiveCiRun?: (headSha: string) => Promise<boolean | undefined>;
 }
 
-export type FixDispatchRecheckPorts = Pick<FixDispatchChildPorts, "readLivePr" | "readTask" | "hold" | "readMergeFacts" | "log" | "stageClock">;
+export type FixDispatchRecheckPorts = Pick<FixDispatchChildPorts,
+  "readLivePr" | "readTask" | "hold" | "readMergeFacts" | "log" | "stageClock" | "readLiveCiRun">;
 
 /** W1-T13427: runs one step before the fix child's admission and writes its sweep.fix.prepare_timing row, also when the step throws. */
 export function timedFixStage<T>(
@@ -24794,6 +24827,15 @@ export async function recheckFixDispatch(
       if (adopted !== undefined) onHeadAdopted?.(adopted.pr);
       if (adopted !== undefined && (await ports.readLivePr(envelope.pr.prUrl))?.headSha !== adopted.pr.headSha) adopted = undefined;
       if (adopted === undefined) return refuse(`the PR head moved from ${envelope.pr.headSha} to ${live.headSha ?? "an unreadable head"}`);
+    }
+    // W1-T17013: a CI-red round was decided on a view that can be older than a CI run started since (core #22327: a light
+    // pass decided at 15:36, re-ran jobs itself, and dispatched at 16:28 while that rerun was live). At act time, a live run
+    // for the head decides the red, not this round; an unreadable answer is not permission to spend one.
+    const ciHead = (adopted ?? envelope).pr.headSha;
+    if (ports.readLiveCiRun && (envelope.evidence.ciFailures?.length ?? 0) > 0 && !envelope.evidence.resumeCi && ciHead) {
+      const liveRun = await timed("child-live-ci", () => ports.readLiveCiRun!(ciHead));
+      if (liveRun === undefined) return refuse(`whether a CI run for ${ciHead} is live could not be read`);
+      if (liveRun) return refuse(`a CI run for ${ciHead} is queued or in progress — its result decides this red, not a round decided before it`);
     }
     const taskId = envelope.pr.taskId;
     if (taskId !== undefined) {
@@ -27902,7 +27944,10 @@ async function runSweepPinned(
       await readRefreshHistory(pr);
       const refreshKey = `${pr.prNumber}@${pr.headSha}`;
       const prior = currentRows.findLast(row => (row.step === BASE_FIXED_REFRESH_STEP || row.step === BASE_RED_REFRESH_STEP) &&
-        row.pr_number === pr.prNumber && row.head_sha === pr.headSha);
+        row.pr_number === pr.prNumber && row.head_sha === pr.headSha && !refreshSpentNothing(row));
+      // W1-T17068: a surface that presses nothing leaves a skipped head to the pass that takes it, unless this main's trial merge refused it.
+      if (prior === undefined && !deps.updateBranch && baseRedHistory.skipped.has(refreshKey) && !baseRedHistory.refreshed.has(refreshKey) &&
+          !refusedClearances.has(refreshClearanceKey(pr.prNumber, pr.headSha, mainTipSha, fixedFiles))) return;
       let outcome = typeof prior?.outcome === "string" ? prior.outcome : undefined;
       const refreshed = (refreshOutcome: string) => {
         const row = { pr_number: pr.prNumber, ...fields,
@@ -27920,7 +27965,7 @@ async function runSweepPinned(
         if (clearance.refresh && refreshAdmission.hold(admit) !== undefined) return;
         if (clearance.refresh) {
           await refreshAdmission.enter({ ...admit, settle: (verdict) => { if ("outcome" in verdict && (verdict.outcome === "updated" || verdict.outcome === "head-moved")) refreshed(verdict.outcome); },
-            refresh: () => pressRefresh(pr, admit.row, (done) => { if (done !== UPDATE_BRANCH_HELD_BY_REVIEW) baseRedHistory.refreshed.add(refreshKey); recordRefresh(pr, checks, fixedFiles, done); }) });
+            refresh: () => pressRefresh(pr, admit.row, (done) => { if (!refreshSpentNothing({ outcome: done })) baseRedHistory.refreshed.add(refreshKey); recordRefresh(pr, checks, fixedFiles, done); }) });
           return;
         }
         refreshAdmission.refuse(admit, clearance.evidence);
@@ -28644,7 +28689,9 @@ async function runSweepPinned(
     for (const [key, evidence] of refusedRefreshClearancesFromLedger(rows)) {
       if (!refusedClearances.has(key)) refusedClearances.set(key, evidence);
     }
-    for (const key of baseRedHistoryFromLedger(rows).refreshed) baseRedHistory.refreshed.add(key);
+    const spent = baseRedHistoryFromLedger(rows);
+    for (const key of spent.refreshed) baseRedHistory.refreshed.add(key);
+    for (const key of spent.skipped) baseRedHistory.skipped.add(key);
     const unread = [...union.unread, ...(union.unclassified ?? [])];
     if ((!union.ok || union.archiveCount === 0) && unread.length === 0) unread.push(dirname(deps.ledgerPath));
     const history = { source: !union.ok || union.archiveCount === 0 || unread.length > 0 ? "unreadable" as const : "union" as const, unread };
@@ -28699,24 +28746,28 @@ async function runSweepPinned(
     postRefreshHeadReader(deps));
   const admissionReasons = new Map<number, string>();
   const clearedRefreshKeys = new Set(ledgerLines.flatMap((row) => row.step === REFRESH_CLEARANCE_STEP && row.refresh === true
-    ? [`${String(row.pr_number)}@${String(row.head_sha)}@${String(row.main_sha)}`] : []));
+    ? [refreshClearanceKey(Number(row.pr_number), String(row.head_sha), String(row.main_sha), Array.isArray(row.test_files) ? row.test_files as string[] : [])] : []));
   const refreshUnwired = `the branch refresh is unwired on this surface (${deps.dryRun ? "dry run" : deps.repairAdmissionSurface === "light" ? "light pass" : "no updateBranch"})`;
   // W1-T12945: a light pass's fan-out presses no refresh; it names the head for the pass's whole-snapshot admission.
   const handsRefreshToLightAdmission = !deps.dryRun && !deps.updateBranch && deps.repairAdmissionSurface === "light";
+  const handOffHold = (pr: OpenPrView) => baseRedHistory.skipped.has(`${pr.prNumber}@${pr.headSha}`)
+    ? `${LIGHT_REFRESH_HANDOFF_HOLD}, whose last value test skipped it for this head's CI` : LIGHT_REFRESH_HANDOFF_HOLD;
   const heldSinceMs = (pr: OpenPrView): number => {
     const since = baseRedHistory.heldSince.get(`${pr.prNumber}@${pr.headSha}`) ?? Date.parse(priorBlockerByPr.get(pr.prNumber)?.since ?? "");
     return Number.isFinite(since) ? since : Infinity;
   };
-  /** W1-T9595: a held head is assessed once per head and main; a candidate is assessed as before. */
+  /** W1-T9595: a held head is assessed once per head, main and red; a candidate is assessed as before.
+   *  W1-T17068: so is a skipped head, which is seen again on every pass until its CI ends. */
   const admissionClearance = async (pr: OpenPrView, arm: RefreshArm, checks: readonly string[], files: readonly string[], mainSha: string) =>
-    refreshAdmission.holding() && clearedRefreshKeys.has(`${pr.prNumber}@${pr.headSha}@${mainSha}`)
+    (refreshAdmission.holding() || baseRedHistory.skipped.has(`${pr.prNumber}@${pr.headSha}`)) &&
+      clearedRefreshKeys.has(refreshClearanceKey(pr.prNumber, pr.headSha, mainSha, files))
       ? { refresh: true as const } : assessRefresh(pr, arm, checks, files, mainSha);
   const pressRefresh = async (pr: OpenPrView, row: LedgerLine, after?: (outcome: string) => void): Promise<string> => {
     let outcome: string;
     // W1-T7735: an admitted repair still consults the value test per head; CI in flight holds it.
-    try { outcome = await repairRefreshAllowed(pr, "base-red", REFRESH_ADMISSION_FORCED_BY) ? await deps.updateBranch!(pr) : "value-skip"; }
+    try { outcome = await repairRefreshAllowed(pr, "base-red", REFRESH_ADMISSION_FORCED_BY) ? await deps.updateBranch!(pr) : REFRESH_VALUE_SKIP; }
     catch (error) { outcome = `error: ${String((error as Error)?.message ?? error)}`; }
-    appendLine(deps.ledgerPath, { ...row, outcome, forced_by: REFRESH_ADMISSION_FORCED_BY });
+    if (refreshRowOwed(baseRedHistory.skipped, pr, outcome)) appendLine(deps.ledgerPath, { ...row, outcome, forced_by: REFRESH_ADMISSION_FORCED_BY });
     after?.(outcome);
     return outcome;
   };
@@ -32909,6 +32960,10 @@ async function runSweepPinned(
                   : "escalated";
                 extraDisposedFields = { metadata_red_checks: metadataChecks, metadata_repair_outcome: outcome };
                 if (!result.notMetadata && !proofRepairRoute) {
+                  if (result.repaired && metadataChecks.length === 1 && metadataChecks[0] === "acceptance-author-gate") {
+                    disposition = "wait";
+                    reason = `plan repair (metadata): ${result.reason}; awaiting the gate's verdict on the repaired body`;
+                  }
                   if (!result.repaired) {
                     await deps.escalate(
                       pr,
@@ -33115,10 +33170,10 @@ async function runSweepPinned(
                   const check = baseRed.check;
                   const admit = { pr, arm: "base-red" as const, heldSinceMs: heldSinceMs(pr), row: { ...row, step: BASE_RED_REFRESH_STEP } };
                   if ((await readRefreshHistory(pr)).source === "unreadable") {
-                    // A handed head is assessed once per head and main, like a head the admission holds.
-                    const clearance = handOff && clearedRefreshKeys.has(`${pr.prNumber}@${pr.headSha}@${mainSha}`) ? { refresh: true as const }
-                      : await admissionClearance(pr, "base-red", (pr.ciFailures ?? []).map(failure => failure.name),
-                        baseReproductionFiles(pr.ciFailures ?? []), mainSha);
+                    // A handed head is assessed once per head, main and red, like a head the admission holds.
+                    const redFiles = baseReproductionFiles(pr.ciFailures ?? []);
+                    const clearance = handOff && clearedRefreshKeys.has(refreshClearanceKey(pr.prNumber, pr.headSha, mainSha, redFiles)) ? { refresh: true as const }
+                      : await admissionClearance(pr, "base-red", (pr.ciFailures ?? []).map(failure => failure.name), redFiles, mainSha);
                     if (!clearance.refresh) {
                       if (!handOff) refreshAdmission.refuse(admit, clearance.evidence);
                       standDownReason = `base red refresh refused: ${clearance.evidence} — ${clearance.reason}`;
@@ -33130,11 +33185,11 @@ async function runSweepPinned(
                       ...(Number.isFinite(admit.heldSinceMs) ? { held_since: clockFromMillisFn(() => admit.heldSinceMs).iso() } : {}),
                       refresh_row: { ...admit.row, cause: BASE_RED_MAIN_GREEN_CAUSE } } };
                   }
-                  const held = handOff ? LIGHT_REFRESH_HANDOFF_HOLD : refreshAdmission.hold(admit);
+                  const held = handOff ? handOffHold(pr) : refreshAdmission.hold(admit);
                   if (held === undefined) {
                     await refreshAdmission.enter({ ...admit, refresh: () => pressRefresh(pr, admit.row),
                       settle: (verdict) => admissionReasons.set(pr.prNumber, "outcome" in verdict
-                        ? `base red: ${check} was held while main was red; main is green at ${mainSha}, so the branch refresh was requested (${verdict.outcome}) — no fix dispatched`
+                        ? `base red: ${check} was held while main was red; main is green at ${mainSha}, ${verdict.outcome === REFRESH_VALUE_SKIP ? `but ${REFRESH_SKIP_HOLD}` : `so the branch refresh was requested (${verdict.outcome})`} — no fix dispatched`
                         : `base red: ${check} was held while main was red; main is green, but ${verdict.hold} — no fix dispatched`) });
                     standDownReason = `base red: ${check} was held while main was red; main is green at ${mainSha} — queued for refresh admission, no fix dispatched`;
                     break;
@@ -33530,7 +33585,7 @@ async function runSweepPinned(
                 // W1-T13156: a light pass assesses the head, presses nothing, and names it for the pass's one admission.
                 const handOff = handsRefreshToLightAdmission && refreshable && fixedOnMain;
                 const clearance = refreshable && (deps.updateBranch || handOff)
-                  ? (handOff && clearedRefreshKeys.has(`${pr.prNumber}@${pr.headSha}@${mainTipSha}`) ? { refresh: true as const }
+                  ? (handOff && clearedRefreshKeys.has(refreshClearanceKey(pr.prNumber, pr.headSha, mainTipSha, reproductionFiles)) ? { refresh: true as const }
                     : await admissionClearance(pr, arm, refreshChecks, reproductionFiles, mainTipSha)) : undefined;
                 if (clearance?.refresh === false && !handOff) refreshAdmission.refuse(admit, clearance.evidence);
                 if (refreshable && clearance?.refresh !== false) {
@@ -33542,12 +33597,12 @@ async function runSweepPinned(
                       ...(Number.isFinite(admit.heldSinceMs) ? { held_since: clockFromMillisFn(() => admit.heldSinceMs).iso() } : {}),
                       refresh_row: { ...admit.row, cause: BASE_FIXED_MAIN_CAUSE } } };
                   }
-                  const held = handOff ? LIGHT_REFRESH_HANDOFF_HOLD : clearance === undefined ? refreshUnwired : refreshAdmission.hold(admit);
+                  const held = handOff ? handOffHold(pr) : clearance === undefined ? refreshUnwired : refreshAdmission.hold(admit);
                   if (held === undefined) {
                     await refreshAdmission.enter({ ...admit,
-                      refresh: () => pressRefresh(pr, admit.row, (outcome) => { if (outcome !== UPDATE_BRANCH_HELD_BY_REVIEW) baseRedHistory.refreshed.add(key); recordRefresh(pr, refreshChecks, reproductionFiles, outcome); }),
+                      refresh: () => pressRefresh(pr, admit.row, (outcome) => { if (!refreshSpentNothing({ outcome })) baseRedHistory.refreshed.add(key); recordRefresh(pr, refreshChecks, reproductionFiles, outcome); }),
                       settle: (verdict) => admissionReasons.set(pr.prNumber, "outcome" in verdict
-                        ? `${clearText}; branch refresh requested (${verdict.outcome}) — no fix dispatched${fixedOnMain ? " or strike spent" : ""}`
+                        ? `${clearText}; ${verdict.outcome === REFRESH_VALUE_SKIP ? REFRESH_SKIP_HOLD : `branch refresh requested (${verdict.outcome})`} — no fix dispatched${fixedOnMain ? " or strike spent" : ""}`
                         : `${clearText}; ${verdict.hold} — no fix dispatched`) });
                   }
                   standDownReason = `${clearText}; ${held ?? "queued for refresh admission"} — no fix dispatched`;
@@ -35796,6 +35851,99 @@ export class LightPassPreReviewTiming {
   }
 }
 
+/**
+ * W1-T17014 — WHERE ONE LIGHT-PASS BATCH'S TIME WENT. Wall time per stage (selection, the per-PR fan-out, what follows
+ * it), and time the batch held the event loop: its own pass-level work, and each pull request's action. A light pass
+ * that ran 52 minutes explained only seconds in its pre-review phases; this names the rest. Evidence only: it rides the
+ * batch's `sweep.summary` row, and nothing decides on it.
+ *
+ * Sync time is exclusive: a nested key pauses its parent's count. Work a PR action detaches (a review, a fix wait)
+ * stays on that PR's count while the batch runs, because it holds the same loop; the count stops at {@link finish}.
+ */
+export class LightPassStageTiming {
+  private readonly key = new AsyncLocalStorage<string>();
+  private readonly stack: Array<{ key: string | undefined; startedAt: number }> = [];
+  private readonly syncByKey = new Map<string, number>();
+  private readonly marks = new Map<string, number>();
+  private readonly prWall = new Map<number, number>();
+  private readonly startedAt = performance.now();
+  private finished = false;
+  private readonly hook = createHook({
+    before: () => { this.push(this.key.getStore()); },
+    after: () => { this.pop(); },
+  });
+
+  constructor() { this.hook.enable(); }
+
+  private add(key: string | undefined, ms: number): void {
+    if (key !== undefined && ms > 0) this.syncByKey.set(key, (this.syncByKey.get(key) ?? 0) + ms);
+  }
+
+  private push(key: string | undefined): void {
+    const now = performance.now();
+    const top = this.stack.at(-1);
+    if (top) { this.add(top.key, now - top.startedAt); top.startedAt = now; }
+    this.stack.push({ key, startedAt: now });
+  }
+
+  private pop(): void {
+    const now = performance.now();
+    const top = this.stack.pop();
+    if (!top) return; // the callback that was running when the hook was enabled
+    this.add(top.key, now - top.startedAt);
+    const parent = this.stack.at(-1);
+    if (parent) parent.startedAt = now;
+  }
+
+  /** Runs `action` under `key`: its synchronous part and every async continuation it starts count to that key. Once the
+   *  batch has finished, an action still starting (a late refill) runs untimed. */
+  run<T>(key: string, action: () => T): T {
+    if (this.finished) return action();
+    this.push(key);
+    try { return this.key.run(key, action); }
+    finally { this.pop(); }
+  }
+
+  /** The first time `name` is reached, as ms since the batch started. */
+  mark(name: string): void { if (!this.marks.has(name)) this.marks.set(name, performance.now() - this.startedAt); }
+
+  /** How long the batch waited on one pull request's action; `add` sums a later refill of the same pull request. */
+  prSettled(prNumber: number, wallMs: number, add = false): void {
+    if (this.finished || !Number.isFinite(wallMs)) return;
+    this.prWall.set(prNumber, (add ? this.prWall.get(prNumber) ?? 0 : 0) + Math.max(0, wallMs));
+  }
+
+  finish(): Record<string, unknown> {
+    this.finished = true;
+    const end = performance.now() - this.startedAt;
+    while (this.stack.length > 0) this.pop();
+    this.hook.disable();
+    this.key.disable();
+    const fanOutStart = this.marks.get("fan_out_start");
+    const fanOutEnd = this.marks.get("fan_out_end");
+    const round = (ms: number) => Math.round(ms);
+    const prs = new Set<number>([...this.prWall.keys(),
+      ...[...this.syncByKey.keys()].filter((k) => k.startsWith("pr:")).map((k) => Number(k.slice(3)))]);
+    const prActions = [...prs].map((n) => ({ pr_number: n,
+      ...(this.prWall.has(n) ? { wall_ms: round(this.prWall.get(n)!) } : {}),
+      sync_on_loop_ms: round(this.syncByKey.get(`pr:${n}`) ?? 0) }))
+      .sort((a, b) => (b.wall_ms ?? 0) - (a.wall_ms ?? 0) || b.sync_on_loop_ms - a.sync_on_loop_ms);
+    const prSync = prActions.reduce((sum, pr) => sum + pr.sync_on_loop_ms, 0);
+    return {
+      stage_ms: {
+        selection: round(fanOutStart ?? end),
+        ...(fanOutStart === undefined ? {} : { fan_out: round((fanOutEnd ?? end) - fanOutStart) }),
+        ...(fanOutEnd === undefined ? {} : { after_fan_out: round(end - fanOutEnd) }),
+      },
+      stage_sync_on_loop_ms: { pass: round(this.syncByKey.get("pass") ?? 0), pr_actions: prSync },
+      pr_actions: prActions,
+    };
+  }
+}
+
+/** W1-T17014: the light-pass batches running in this process now, so each batch's row names the ones it overlapped. */
+const liveLightPassBatches = new Map<string, { scope: string; tickId?: string; startedAtMs: number; peak: number }>();
+
 /** W1-T7214: the ready-overlap heads one light refresh chooses among, minus W1-T5921's spent (PR, head) keys. */
 function readyOverlapCandidates(
   openPrs: readonly OpenPrView[],
@@ -36222,11 +36370,14 @@ export async function runLightPassRefreshAdmission(
     const waiting = (last !== undefined && Array.isArray(last.waiting) ? last.waiting as Array<Record<string, unknown>> : [])
       .filter((held) => typeof (held.refresh_row as { cause?: unknown } | null | undefined)?.cause !== "string");
     if ((waiting.length === 0 && handOffs.length === 0) || reading.signal === "waiting" || mainLatestRunFromLedger(ledgerLines)?.state === "red") return [];
-    const refreshed = baseRedHistoryFromLedger(ledgerLines).refreshed;
+    const { refreshed, skipped } = baseRedHistoryFromLedger(ledgerLines);
     const byNumber = new Map(openPrs.map((pr) => [pr.prNumber, pr]));
     const admission = createRefreshAdmission(reading, "light", undefined,
       postRefreshHeadReader(deps));
     let valueGate: Promise<RefreshValueGate> | undefined;
+    const valueAllows = async (pr: OpenPrView, path: RefreshPath, forcedBy: string): Promise<boolean> =>
+      (await (valueGate ??= buildRefreshValueGate(deps, openPrs, ledgerLines, clockFromMillisFn(deps.now).now(), appendLine))).settle(
+        { prNumber: pr.prNumber, prUrl: pr.prUrl, headSha: pr.headSha, ...(pr.taskId === undefined ? {} : { taskId: pr.taskId }) }, pr, path, undefined, forcedBy);
     // W1-T5939: an Actions incident holds every refresh, so a handed head waits it out.
     const incident = handOffs.length === 0 || deps.readActionsStatusSummary === undefined ? undefined : await Promise.resolve()
       .then(() => deps.readActionsStatusSummary!()).then((summary) => classifyActionsIncident(summary), (error) => unreadableActionsIncident(error));
@@ -36243,18 +36394,16 @@ export async function runLightPassRefreshAdmission(
         let outcome: string;
         try {
           // W1-T7735: the value test every repair refresh takes; CI in flight at this head holds the press.
-          const gate = await (valueGate ??= buildRefreshValueGate(deps, openPrs, ledgerLines, clockFromMillisFn(deps.now).now(), appendLine));
-          const allowed = await gate.settle({ prNumber: pr.prNumber, prUrl: pr.prUrl, headSha: pr.headSha, ...(pr.taskId === undefined ? {} : { taskId: pr.taskId }) },
-            pr, ownRecord ? "plan-repair" : "base-red", undefined, forcedBy);
+          const allowed = await valueAllows(pr, ownRecord ? "plan-repair" : "base-red", forcedBy);
           // Claim before the press, as the full surface does: a crash or a partial refresh never retries this head.
           if (allowed && noCommit) appendLine(deps.ledgerPath, row);
-          outcome = allowed ? await updateBranch(pr) : "value-skip";
+          outcome = allowed ? await updateBranch(pr) : REFRESH_VALUE_SKIP;
         } catch (error) { outcome = `error: ${String((error as Error)?.message ?? error)}`; }
         // The one record per head and cause. W1-T9232's refresh has no value test of its own, so a value-skip there
-        // pressed nothing and spends nothing; a base-red value-skip is recorded, as the full pass records it.
+        // pressed nothing and spends nothing; a base-red value-skip is recorded once per head, as the full pass records it.
         if (noCommit) {
-          if (outcome !== "value-skip") appendLine(deps.ledgerPath, { ...row, outcome, no_commit_refresh_outcome: outcome, forced_by: forcedBy });
-        } else if (!ownRecord || outcome !== "value-skip") appendLine(deps.ledgerPath, { ...row, outcome, forced_by: forcedBy });
+          if (outcome !== REFRESH_VALUE_SKIP) appendLine(deps.ledgerPath, { ...row, outcome, no_commit_refresh_outcome: outcome, forced_by: forcedBy });
+        } else if (ownRecord ? outcome !== REFRESH_VALUE_SKIP : refreshRowOwed(skipped, pr, outcome)) appendLine(deps.ledgerPath, { ...row, outcome, forced_by: forcedBy });
         return outcome;
       } });
     }
@@ -36267,10 +36416,13 @@ export async function runLightPassRefreshAdmission(
         row: { ...(row as LedgerLine), run_id: deps.runId, surface: "light" } };
       await admission.enter({ ...admit, settle: () => {}, refresh: async () => {
         let outcome: string;
-        recordForcedRefresh(deps, pr, REFRESH_ADMISSION_FORCED_BY); // W1-T7735: the repair still writes its decision row
-        try { outcome = await updateBranch(pr); }
-        catch (error) { outcome = `error: ${String((error as Error)?.message ?? error)}`; }
-        appendLine(deps.ledgerPath, { ...admit.row, outcome, forced_by: REFRESH_ADMISSION_FORCED_BY });
+        // W1-T17068: a head whose press was skipped goes back through the value test, which still sees a run at that head.
+        const wasSkipped = skipped.has(`${pr.prNumber}@${pr.headSha}`);
+        if (!wasSkipped) recordForcedRefresh(deps, pr, REFRESH_ADMISSION_FORCED_BY); // W1-T7735: the repair still writes its decision row
+        try {
+          outcome = !wasSkipped || await valueAllows(pr, "base-red", REFRESH_ADMISSION_FORCED_BY) ? await updateBranch(pr) : REFRESH_VALUE_SKIP;
+        } catch (error) { outcome = `error: ${String((error as Error)?.message ?? error)}`; }
+        if (refreshRowOwed(skipped, pr, outcome)) appendLine(deps.ledgerPath, { ...admit.row, outcome, forced_by: REFRESH_ADMISSION_FORCED_BY });
         return outcome;
       } });
     }
@@ -36878,7 +37030,23 @@ async function runSweepLightPassPinned(
       }
     },
   };
-  const result = await runSweepLightPassCore(openPrs, measuredDeps, policy, passId, passScope, planMergeReport, memoryPass);
+  // W1-T17014: the batches already running as this one starts, and where this one's own time goes.
+  const startedAtLiveMs = systemClock.now();
+  const overlapping = [...liveLightPassBatches].map(([id, live]) => ({ pass_id: id, light_pass_scope: live.scope,
+    ...(live.tickId === undefined ? {} : { tick_id: live.tickId }), running_ms: Math.max(0, startedAtLiveMs - live.startedAtMs) }));
+  const self = { scope: passScope, ...(deps.lightTickId === undefined ? {} : { tickId: deps.lightTickId }),
+    startedAtMs: startedAtLiveMs, peak: 0 };
+  liveLightPassBatches.set(passId, self);
+  for (const live of liveLightPassBatches.values()) live.peak = Math.max(live.peak, liveLightPassBatches.size - 1);
+  const stageTiming = new LightPassStageTiming();
+  let result: SweepSummary[];
+  try {
+    result = await stageTiming.run("pass", () =>
+      runSweepLightPassCore(openPrs, measuredDeps, policy, passId, passScope, planMergeReport, memoryPass, stageTiming));
+  } finally {
+    liveLightPassBatches.delete(passId);
+  }
+  const stages = stageTiming.finish();
   const elapsedMs = performance.now() - startedAtMs;
   if (passRecorded && Number.isFinite(elapsedMs) && elapsedMs >= 0) {
     const aggregate: Record<string, unknown> = {};
@@ -36898,7 +37066,8 @@ async function runSweepLightPassPinned(
       ...(planMergeReport.intervalMs === undefined ? {} : { plan_merge_interval_ms: planMergeReport.intervalMs }),
       ...(planMergeReport.stop === undefined ? {} : { plan_merge_stop: planMergeReport.stop }),
     };
-    log("sweep.summary", { ...aggregate, ...planMerges, pass_id: passId, light_pass_scope: passScope, ...tick, elapsed_ms: elapsedMs });
+    log("sweep.summary", { ...aggregate, ...planMerges, pass_id: passId, light_pass_scope: passScope, ...tick, elapsed_ms: elapsedMs,
+      ...stages, overlapping_passes_at_start: overlapping, peak_overlapping_passes: self.peak });
   }
   return result;
 }
@@ -36924,12 +37093,13 @@ async function runSweepLightPassCore(
   passScope: LightPassScopeName,
   planMergeReport: LightPassPlanMergeReport,
   memoryPass: SharedHostMemoryPass,
+  stageTiming?: LightPassStageTiming,
 ): Promise<SweepSummary[]> {
   const memoryHeld = openPrs.filter((pr) => lightPassMemoryWaits.has(lightPassHeadKey(pr)));
   if (memoryHeld.length > 0) {
     const held = memoryHeld.map((pr) => lightPassMemoryWaitSummary(pr, deps, lightPassMemoryWaits.get(lightPassHeadKey(pr))!.sinceMs));
     return [...held, ...await runSweepLightPassCore(openPrs.filter((pr) => !memoryHeld.includes(pr)), deps, policy, passId, passScope, planMergeReport,
-      memoryPass)];
+      memoryPass, stageTiming)];
   }
   if (openPrs.length === 0) {
     noteIdleReviewDemand(0, 0, deps.now ? deps.now() : systemClock.now());
@@ -37274,6 +37444,7 @@ async function runSweepLightPassCore(
       .map((pr) => pr.prNumber),
   );
   const admittedNumbers = spawning.map((p) => `#${p.prNumber}`).join(", ");
+  stageTiming?.mark("fan_out_start");
   const summaries = await Promise.all(
     openPrs.map((pr) => {
       const baseActionable: NonNullable<SweepDeps["actionable"]> = (d, current = pr) => {
@@ -37427,7 +37598,8 @@ async function runSweepLightPassCore(
       // 2026-11-28: the action's own start, not its detach. Stamped at the detach, an action that began before a
       // restart latch read as admitted after it, so the drain waited the full 559 s sweep bound for it (14:51 to 15:00Z).
       const startedAtMs = systemClock.now();
-      const settled = lightPassActionScope.run({ onMemoryWait: () => onMemoryWait() }, sweepOne).then(async (summary) => {
+      const runAction = () => lightPassActionScope.run({ onMemoryWait: () => onMemoryWait() }, sweepOne);
+      const settled = (stageTiming ? stageTiming.run(`pr:${pr.prNumber}`, runAction) : runAction()).then(async (summary) => {
         if (heldAtSelection !== undefined && !deps.dryRun) {
           const disposed = readLedger(deps.ledgerPath).findLast((l) => l.step === "sweep.disposed" &&
             l.pr_number === pr.prNumber && l.head_sha === pr.headSha);
@@ -37443,6 +37615,7 @@ async function runSweepLightPassCore(
         if (!detachedNumbers.has(pr.prNumber)) releases.get(pr.prNumber)?.();
       });
       return Promise.race([settled, memoryWait]).then((first) => {
+        stageTiming?.prSettled(pr.prNumber, systemClock.now() - startedAtMs);
         if (first !== "memory-wait") return first;
         const key = lightPassHeadKey(pr);
         const hold = { sinceMs: deps.now ? deps.now() : systemClock.now() };
@@ -37456,6 +37629,7 @@ async function runSweepLightPassCore(
       });
     }),
   );
+  stageTiming?.mark("fan_out_end");
   // THE REFILL. Measured 2026-10-10 on the core daemon: light passes ran 5-12 min apart, a review
   // took a median 2.2 min, and armed green PRs sat 10-16 min on an absent remudero-review while the
   // lanes their reviews had held stood empty. A lane this pass frees now admits the next PR of this
@@ -37726,9 +37900,16 @@ async function runSweepLightPassCore(
       markStarted?.();
       return undefined;
     };
-    void runSweep([next], refillDeps(next, release, recheckOrdinaryRoom, markStarted, startTimer), policy).then(
-      () => { if (!detachedRefills.has(key)) release(); },
+    // W1-T17014: a refill is that pull request's action too, so its loop time and wall time count to its key.
+    const refillStartedAtMs = systemClock.now();
+    const refillOne = () => runSweep([next], refillDeps(next, release, recheckOrdinaryRoom, markStarted, startTimer), policy);
+    void (stageTiming ? stageTiming.run(`pr:${next.prNumber}`, refillOne) : refillOne()).then(
+      () => {
+        stageTiming?.prSettled(next.prNumber, systemClock.now() - refillStartedAtMs, true);
+        if (!detachedRefills.has(key)) release();
+      },
       (error) => {
+        stageTiming?.prSettled(next.prNumber, systemClock.now() - refillStartedAtMs, true);
         release();
         deps.log?.("sweep.post_review.failed", { pr_number: next.prNumber, head_sha: next.headSha, error: String(error) });
       },

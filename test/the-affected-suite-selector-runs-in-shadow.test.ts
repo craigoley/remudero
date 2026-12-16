@@ -52,6 +52,75 @@ function input(changed: string[], over: Partial<AffectedSuitesInput> = {}): Affe
 }
 const select = (changed: string[], over: Partial<AffectedSuitesInput> = {}) => selectAffectedSuites(changed, input(changed, over));
 
+const instancePauseSuite = "test/a-pause-holds-only-the-instance-it-targets.test.ts";
+const instancePauseEdges = [
+  "src/lib/operator-interventions.ts",
+  "src/lib/sre-lane.ts",
+  "src/run-task.ts",
+  "test/inbox/a-cli-control-verb-counts-as-an-intervention-only-when-it-ran.test.ts",
+];
+
+function instancePauseInput(): AffectedSuitesInput {
+  const files = new Map(Object.entries(TREE));
+  for (const path of [instancePauseSuite, ...instancePauseEdges]) {
+    files.set(path, readFileSync(join(REPO_ROOT, path), "utf8"));
+  }
+  return { files, pathReaders: [], symbolSuites: [], packageRoot: REPO_ROOT };
+}
+
+test("W1-T16553: the selector covers the recorded suite for every recorded edge", async (t) => {
+  const input = instancePauseInput();
+  for (const edge of instancePauseEdges) {
+    await t.test(edge, () => {
+      const selection = selectAffectedSuites([edge], input);
+      assert.equal(selection.fullRun, false);
+      assert.ok(selection.suites.includes(instancePauseSuite), `${edge}: floor`);
+      assert.ok(selection.narrow?.includes(instancePauseSuite), `${edge}: narrow`);
+    });
+  }
+  assert.ok(!selectAffectedSuites(["src/a.ts"], input).suites.includes(instancePauseSuite));
+});
+
+test("W1-T16553: the shadow record reads the recorded suite as selected for every recorded edge", async (t) => {
+  const input = instancePauseInput();
+  for (const edge of instancePauseEdges) {
+    await t.test(edge, () => {
+      const selection = selectAffectedSuites([edge], input);
+      const record = shadowRecord(selection, [instancePauseSuite], { [instancePauseSuite]: "failed" });
+      assert.equal(record.fullRun, false);
+      assert.deepEqual(record.failures, [
+        { file: instancePauseSuite, floor: "selected", narrow: "selected", retry: "failed" },
+      ]);
+    });
+  }
+});
+
+test("W1-T16553: the selector still selects every suite it selected before the repair", () => {
+  const input = {
+    ...instancePauseInput(),
+    pathReaders: ["test/census.test.ts"],
+    symbolSuites: ["test/b.test.ts"],
+    recentFailures: ["test/unrelated.test.ts"],
+  };
+  // Removing the target disables only its additive rule, leaving the other selection arms active.
+  const priorFiles = new Map(input.files);
+  priorFiles.delete(instancePauseSuite);
+  for (const edge of [...instancePauseEdges, "src/a.ts"]) {
+    const before = selectAffectedSuites([edge], { ...input, files: priorFiles });
+    const after = selectAffectedSuites([edge], input);
+    assert.equal(before.fullRun, false, edge);
+    assert.equal(after.fullRun, false, edge);
+    assert.ok(before.narrow, edge);
+    for (const suite of [...input.pathReaders, ...input.symbolSuites, ...input.recentFailures]) {
+      assert.ok(before.narrow.includes(suite), `${edge}: prior arm selects ${suite}`);
+    }
+    const expected = (suites: readonly string[]) => instancePauseEdges.includes(edge)
+      ? [...new Set([...suites, instancePauseSuite])].sort() : suites;
+    assert.deepEqual(after.suites, expected(before.suites), `${edge}: floor preserved`);
+    assert.deepEqual(after.narrow, expected(before.narrow), `${edge}: narrow preserved`);
+  }
+});
+
 const draftFinalMessageSuite = "test/inbox/the-draft-lane-reads-one-final-message.test.ts";
 const draftFinalMessageEdges = [
   "src/lib/plan.ts",

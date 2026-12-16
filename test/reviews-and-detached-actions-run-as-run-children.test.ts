@@ -1628,6 +1628,62 @@ test("W1-T9114: the run path maps live PR evidence and reads the canonical task 
   }
 });
 
+test("W1-T17013: the fix run path reads the head's workflow runs fresh before a CI-red round dispatches", async () => {
+  const f = fixture();
+  const argv = [...process.argv];
+  process.argv.push("--repo-root", REPO_ROOT);
+  try {
+    const { runDetachedWork } = await import("#src/run-task.js");
+    const planPath = join(f.root, "tasks.yaml");
+    writeFileSync(planPath, JSON.stringify([{ id: FIX_TASK, title: "fix child fixture", repo: "remudero", type: "implement",
+      verify: "auto", depends_on: [], status: "queued", files: ["src/lib/sweep.ts"], design: "the original canonical design" }]));
+    const envelope = buildFixDispatchEnvelope(fixPr(), { unmetCriteria: [],
+      ciFailures: [{ name: "coverage-ratchet", conclusion: "FAILURE", logTail: "SHARD HANG" }] }, {
+      fixKey: `${FIX_TASK}@${FIX_HEAD}`, decidedAtMs: 1,
+      planContextDigest: riskJudgePlanContextDigestFor(loadPlan(planPath))({ taskId: FIX_TASK }),
+    });
+    const work: DetachedWorkSpec = { kind: "fix-dispatch", prNumber: envelope.pr.prNumber, headSha: envelope.pr.headSha,
+      fixKey: envelope.fixKey, inputs: { envelope } };
+    const ctx = { taskId: FIX_TASK, runId: "work-fix-live-ci-1" };
+    const runReads: string[][] = [];
+    const dispatched: OpenPrView[] = [];
+    let runs: unknown = { workflow_runs: [{ path: ".github/workflows/ci.yml", head_sha: FIX_HEAD, status: "in_progress" }] };
+    const github = fakeGitHub({ findMergedByTrailer: () => null, listMergedHeadBranches: () => [], listOpenHeadBranches: () => [] });
+    const ports = {
+      planPath, planSnapshot: () => ({ plan: loadPlan(planPath), staleDispatch: false }),
+      config: { root: f.root, claudeBin: "/bin/true" } as Config, github, hold: () => undefined, log: f.log,
+      claimFixAdmission: () => ({ admitted: true as const }),
+      readPr: async () => ({ state: "OPEN", mergedAt: null, headRefOid: FIX_HEAD }),
+      readCiRuns: async (args: string[]) => {
+        runReads.push(args);
+        if (runs instanceof Error) throw runs;
+        return typeof runs === "function" ? (runs as (a: string[]) => unknown)(args) : runs;
+      },
+      dispatcher: () => ({ dispatchFix: async (pr: OpenPrView) => { dispatched.push(pr); } }),
+    };
+    await assert.rejects(runDetachedWork(work, ctx, ports), /a CI run for 9c0fa1b0aa is queued or in progress/);
+    assert.match(runReads[0]!.join(" "), new RegExp(`actions/runs\\?head_sha=${FIX_HEAD}&per_page=100&page=1`));
+    for (const unreadable of [new Error("gh down"), {}, { workflow_runs: [{ path: ".github/workflows/ci.yml", head_sha: FIX_HEAD }] }]) {
+      runs = unreadable;
+      await assert.rejects(runDetachedWork(work, ctx, ports), /could not (be )?read/);
+    }
+    assert.deepEqual(dispatched, [], "no round while a run is live or unreadable");
+    // Another workflow, another head, or only completed runs across two pages: the round proceeds.
+    const page = (n: number, extra: unknown[]) => Array.from({ length: n }, () => ({ path: ".github/workflows/ci.yml", head_sha: FIX_HEAD,
+      status: "completed" })).concat(extra as never[]);
+    runs = (args: string[]) => ({ workflow_runs: args.join(" ").endsWith("page=1")
+      ? page(98, [{ path: ".github/workflows/codeql.yml", head_sha: FIX_HEAD, status: "in_progress" },
+        { path: ".github/workflows/ci.yml", head_sha: "other", status: "queued" }])
+      : page(1, []) });
+    await runDetachedWork(work, ctx, ports);
+    assert.deepEqual(dispatched, [envelope.pr]);
+    assert.ok(runReads.some((args) => args.join(" ").endsWith("page=2")), "every page is read");
+  } finally {
+    process.argv.splice(0, process.argv.length, ...argv);
+    f.cleanup();
+  }
+});
+
 test("W1-T9114: the fix run path reads real fleet holds and ledgers each refusal", async () => {
   const f = fixture();
   const savedHome = process.env.HOME;
