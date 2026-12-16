@@ -55,6 +55,7 @@ async function review(taskId: string, headRefName: string, replayed = false) {
       fetchHead: () => {},
       postReviewPending: async (args) => { pending = args; effects.push("pending"); return { posted: true }; },
       postStatus: async (args) => { posted = args; effects.push("status"); return { posted: true }; },
+      arm: () => "armed",
       reviewerCodeFreshness: () => ({ status: "fresh", codeSha: HEAD, originMainSha: HEAD, advance: "none" }),
       materialize: () => {
         effects.push("materialize");
