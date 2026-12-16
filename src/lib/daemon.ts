@@ -1918,6 +1918,9 @@ export interface DaemonDeps {
    *  `isOpenPr` reports a task in-flight. See drain.ts's `readLiveState` for the full contract
    *  (W1-T177, the terminal-state check at every spending site). */
   readLiveState?: LiveStateReader;
+  /** W1-T17124: whether a pull request {@link readLiveState} just saw merged holds its task until the merged list is
+   *  read again. See drain.ts's field of the same name; omitted, the task is admitted (W1-T177). */
+  isLiveMergeCredited?: NextRunnableOpts["isLiveMergeCredited"];
   /** The per-task dispatch circuit breaker: true when a task has been dispatched the policy-capped
    *  number of times with no new owned PR since. Re-derived from the ledger each call, so it persists
    *  across restarts, unlike this loop's in-memory flip below (P29(ii)). */
@@ -10637,6 +10640,9 @@ export async function runDaemon(
       // naming the freshly observed terminal state (W1-T177).
       onStoodDown: (t, prNumber, state) =>
         log("dispatch.stood_down", { task: t.id, pr_number: prNumber, state, reason: "cached in-flight read was stale" }),
+      isLiveMergeCredited: deps.isLiveMergeCredited,
+      onStaleCreditExcluded: (t, prNumber, state) =>
+        log("dispatch.stale_credit_excluded", { task: t.id, pr_number: prNumber, state, reason: "the merged list in use was read before this merge was seen" }),
       isIndeterminate: deps.isIndeterminate,
       // Indeterminate: a legible ledger line every tick it is consulted. The daemon keeps polling
       // everything else rather than halting (W1-T119).

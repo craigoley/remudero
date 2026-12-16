@@ -79,9 +79,11 @@ export const SANDBOX_KEYS = new Set([
   "ignoreViolations",
   "enableWeakerNestedSandbox",
   "allowNestedUserNamespaces",
+  "allowNewRepositories",
   "enableWeakerNetworkIsolation",
   "allowAppleEvents",
   "excludedCommands",
+  "allowManagedExcludedCommandsOnly",
   "ripgrep",
   "bwrapPath",
   "socatPath",
@@ -282,6 +284,14 @@ export function validateWorkerSettings(settings: unknown): void {
     throw new WorkerSettingsError(
       "`sandbox.allowNestedUserNamespaces` must not be true (it removes code-execution isolation, so a worker " +
         "could write past denyWrite and plant code that later runs outside the sandbox).",
+    );
+  }
+  // SDK 0.3.346 added this key; true lets a sandboxed command create a git repository, whose hooks and config the
+  // sandbox otherwise keeps read-only because git run outside the sandbox executes them.
+  if (sandbox.allowNewRepositories === true) {
+    throw new WorkerSettingsError(
+      "`sandbox.allowNewRepositories` must not be true (a worker could plant git hooks or git config that later " +
+        "run outside the sandbox).",
     );
   }
 
