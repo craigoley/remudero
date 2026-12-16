@@ -2381,7 +2381,9 @@ interface IncrementalUnionState {
   rotations: Map<string, IncrementalReadPart & { key: string }>;
   live?: IncrementalLiveState;
   /** Normally aliases the parts; only an uncommitted fragment or an unstattable part adds rows. */
-  last?: { signature: string; result: LedgerUnionRecordRead; extraSizes: MemoSize[] };
+  last?: { signature: string; result: LedgerUnionRecordRead; extraSizes: MemoSize[];
+    archives: string;
+    liveCommitted: boolean };
   /** Rotation path to the strict stat key at which this reader last hashed its bytes and found them unchanged. */
   verified?: Map<string, string>;
 }
@@ -2530,7 +2532,8 @@ export function createIncrementalLedgerUnion(
       // deliberate: an unstattable live file is never a cache hit; the union's own read decides what it costs.
       liveKey = undefined;
     }
-    const signature = JSON.stringify([unclassified, auxiliary, rotations.map((entry) => [entry.path, keys.get(entry.path) ?? null]), liveKey ?? null]);
+    const archives = JSON.stringify([unclassified, auxiliary, rotations.map((entry) => [entry.path, keys.get(entry.path) ?? null])]);
+    const signature = JSON.stringify([archives, liveKey ?? null]);
     const cacheable = !(refuseIncomplete && directoryUnread) && liveKey !== undefined &&
       (!opts.strictFileIdentity || keys.size === rotations.length);
     if (cacheable && state.last?.signature === signature) return finish(state.last.result);
@@ -2582,6 +2585,7 @@ export function createIncrementalLedgerUnion(
       pass.parsedLines += torn;
       return { rows, torn, tornLines };
     };
+    let liveDelta: { rescanned: boolean; added: number; fragment: number } | undefined;
     const liveRecords = (path: string): LedgerRotationRecords => {
       const stat = statSync(path);
       const strictKey = opts.strictFileIdentity ? rotationStatKey(stat, true) : undefined;
@@ -2609,14 +2613,41 @@ export function createIncrementalLedgerUnion(
         size: partSize(added, base?.size) };
       // A final line with no newline yet is read, exactly as a whole-file read reads it, but never committed.
       const fragment = scan(body.subarray(complete.length));
+      liveDelta = { rescanned: base === undefined, added: added.rows.length + added.torn, fragment: fragment.rows.length + fragment.torn };
       if (fragment.rows.length === 0 && fragment.torn === 0) return read;
       extraSizes.push(partSize(fragment, undefined, true));
       return { rows: [...read.rows, ...fragment.rows], torn: read.torn + fragment.torn, tornLines: [...read.tornLines, ...fragment.tornLines] };
     };
 
+    let liveAhead: { read: LedgerRotationRecords } | { error: unknown } | undefined;
+    const prior = state.last;
+    if (cacheable && prior !== undefined && prior.archives === archives && prior.liveCommitted && liveKey !== "absent" &&
+        state.live !== undefined && keys.size === rotations.length && state.rotations.size === rotations.length &&
+        rotations.every((entry) => state.rotations.get(entry.path)?.key === keys.get(entry.path))) {
+      try {
+        liveAhead = { read: liveRecords(livePath) };
+      } catch (error) {
+        liveAhead = { error };
+      }
+      if ("read" in liveAhead && liveDelta !== undefined && !liveDelta.rescanned && liveDelta.added === 0 && liveDelta.fragment === 0) {
+        state.last = { ...prior, signature };
+        for (const measure of pendingSizes) measure();
+        return finish(prior.result);
+      }
+    }
+    let liveInResult = false;
+    const liveOnce = (path: string): LedgerRotationRecords => {
+      const ahead = liveAhead;
+      liveAhead = undefined;
+      if (ahead !== undefined && "error" in ahead) throw ahead.error;
+      const read = ahead === undefined ? liveRecords(path) : ahead.read;
+      liveInResult = true;
+      return read;
+    };
+
     const tornLines: string[] = [];
     const fingerprints = new Set<unknown>();
-    const result = readLedgerUnionRecordsSync(stateDir, { step, refuseIncomplete, requireArchives, rotationRecords, liveRecords,
+    const result = readLedgerUnionRecordsSync(stateDir, { step, refuseIncomplete, requireArchives, rotationRecords, liveRecords: liveOnce,
       pattern: opts.rawPattern, projectRotationLine: projectLine, onTorn: (line) => void tornLines.push(line),
       ...(projectLine === undefined ? {} : { dedupe: false, where: (row) => {
         const fingerprint = row[LEDGER_LINE_FINGERPRINT];
@@ -2629,7 +2660,9 @@ export function createIncrementalLedgerUnion(
     Object.defineProperty(result, "tornLines", { value: tornLines, enumerable: false });
     Object.freeze(result.rows);
     state.rotations = kept;
-    state.last = cacheable && result.unread.length === 0 ? { signature, result, extraSizes } : undefined;
+    state.last = cacheable && result.unread.length === 0
+      ? { signature, result, extraSizes, archives, liveCommitted: liveInResult && liveDelta?.fragment === 0 }
+      : undefined;
     // Outside the union's read catches, just as the old set-time measurement was: a size error must
     // not turn a successful read into an unread archive. Only new parts/tails are visited here.
     for (const measure of pendingSizes) measure();
