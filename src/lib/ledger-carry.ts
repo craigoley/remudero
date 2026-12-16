@@ -181,7 +181,7 @@ function refreshLapSettledAt(rows: readonly LapRow[], from: number, prUrl: strin
   for (let i = from + 1; i < rows.length; i++) {
     const row = rows[i]!;
     if (!rowIsFor(row, prUrl) || typeof row.ts !== "string") continue;
-    if (SETTLING_STEPS.has(String(row.step))) return row.ts;
+    if (SETTLING_STEPS.has(String(row.step)) || isMergedLedgerRow(row)) return row.ts; // any merge the prune counts
     if (row.step === "sweep.disposed" && row.head_sha !== priorHeadSha && typeof row.blocker === "string" &&
       !PROGRESS_BLOCKERS.has(row.blocker)) return row.ts;
   }

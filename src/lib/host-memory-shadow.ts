@@ -54,7 +54,7 @@ import {
   type ReviewDemandReading,
   type YieldDecision,
 } from "./host-memory-priority.js";
-import { classEstimate, classSurvival, classTypical, readPeakSamples, type PeakSample, type Survival } from "./host-memory-learning.js";
+import { classEstimate, classSurvival, classTypical, readEveryClassPeakSamples, type PeakSample, type Survival } from "./host-memory-learning.js";
 import {
   JOINT_MODEL, calibrationReport, installCalibrationSink, jointMemoryClaim, kernelMemoryObservation,
   publishMemoryForecast, readCalibrationState, type JointEstimate, type MemoryForecast,
@@ -1284,9 +1284,7 @@ export function defaultShadowMemoryPorts(): ShadowMemoryPorts {
     estimate: (workerClass) => classEstimate(workerClass).estimateMib,
     typical: (workerClass) => classTypical(workerClass).estimateMib,
     survival: (workerClass, ageMs) => classSurvival(workerClass, ageMs),
-    calibrationSamples: storeDir => storeDir ? WORKER_CLASSES.flatMap(workerClass => readPeakSamples(workerClass, {
-      location: () => ({ dir: storeDir }),
-    })) : [],
+    calibrationSamples: storeDir => storeDir ? readEveryClassPeakSamples({ location: () => ({ dir: storeDir }) }) : [],
     publishCalibration: (stateDir, forecast) => {
       if (!existsSync(stateDir)) throw Object.assign(new Error("calibration state directory unavailable"), { code: "ENOENT" });
       publishMemoryForecast(stateDir, forecast);

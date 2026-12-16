@@ -2343,8 +2343,9 @@ export rows. It is measured each day, never a constant. Each open-weight deploym
 - `reconciled`: every meter is inside the band.
 - `diverged`: a meter is outside the band; the row names the meter, the metered and billed dollars,
   and the band.
-- `unreconcilable`: no traffic that day, no control deployment that day, no export rows for it, or
-  incomplete receipts. A reconciliation never sends a request to make traffic.
+- `unreconcilable`: unclassified meter, no traffic that day, no control deployment that day, no
+  export rows for it, or incomplete receipts. A reconciliation never sends a request to make
+  traffic.
 
 **One-time setup: a daily actual-cost export.** Run this once from a session signed in to the
 subscription that holds the cash accounts (it needs the `costmanagement` CLI extension and a storage
