@@ -284,6 +284,12 @@
       "grepHint": "Fix-lane abandonment failures at origin/main"
     },
     {
+      "path": "docs/fix-push-failure-causes.md",
+      "title": "Causes of the two fix-round push failures",
+      "summary": "Both rounds failed to land because Git rejected their force-with-lease pushes with",
+      "grepHint": "Causes of the two fix-round push failures"
+    },
+    {
       "path": "docs/forensics/README.md",
       "title": "Forensics",
       "summary": "This directory holds the measured forensic detail compacted out of source-file comments. Every",
@@ -336,6 +342,12 @@
       "title": "board.ts comment forensics",
       "summary": "The measured forensics, incidents and design arguments that were removed from `src/lib/board.ts`",
       "grepHint": "board.ts comment forensics"
+    },
+    {
+      "path": "docs/forensics/census-precheck-git-free-gap.md",
+      "title": "Census precheck: the git-free snapshot measurement gap",
+      "summary": "The operator ruling is whether snapshot mode should materialize a Git repository for",
+      "grepHint": "Census precheck: the git-free snapshot measurement gap"
     },
     {
       "path": "docs/forensics/ci-gate-yml.md",
@@ -956,6 +968,12 @@
       "grepHint": "W1-T11043 record location"
     },
     {
+      "path": "docs/forensics/w1-t15181-core-shed-table.md",
+      "title": "Core memory-shed incident replay, 2026-11-26–27 UTC",
+      "summary": "The retained core ledger extract contains 1,261 loop-lag rows and no shed or shed-held rows in the incident window.",
+      "grepHint": "Core memory-shed incident replay, 2026-11-26–27 UTC"
+    },
+    {
       "path": "docs/forensics/w1-t15495-record-custody.md",
       "title": "W1-T15495 record custody",
       "summary": "W1-T15495 is a task reference in the retained retro evidence; its original record and its alleged worktree-only artifact could not be recovered.",
@@ -966,6 +984,12 @@
       "title": "W1-T9930: blocked_inflight verdicts versus the lifetime attribution counter",
       "summary": "Evidence: every ledger row with `task_id` W1-T9930, taken from the live `ledger.ndjson` plus all",
       "grepHint": "W1-T9930: blocked_inflight verdicts versus the lifetime attribution counter"
+    },
+    {
+      "path": "docs/forensics/w1-t9939-escalation-check-repair-correlation.md",
+      "title": "W1-T9939 escalation, check and repair correlation",
+      "summary": "The common-cause hypothesis is unproven: the original run's escalation list was not recovered, so no per-PR check or repair attribution is justified.",
+      "grepHint": "W1-T9939 escalation, check and repair correlation"
     },
     {
       "path": "docs/forensics/why-a-review-refuses-head-task-metadata-unavailable.md",

@@ -32922,6 +32922,10 @@ async function runSweepPinned(
                   : "escalated";
                 extraDisposedFields = { metadata_red_checks: metadataChecks, metadata_repair_outcome: outcome };
                 if (!result.notMetadata && !proofRepairRoute) {
+                  if (result.repaired && metadataChecks.length === 1 && metadataChecks[0] === "acceptance-author-gate") {
+                    disposition = "wait";
+                    reason = `plan repair (metadata): ${result.reason}; awaiting the gate's verdict on the repaired body`;
+                  }
                   if (!result.repaired) {
                     await deps.escalate(
                       pr,
