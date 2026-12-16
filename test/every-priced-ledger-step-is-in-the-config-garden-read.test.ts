@@ -65,6 +65,7 @@ const EXEMPT: Readonly<Record<string, string>> = {
   "review.shadow_verdict": A_LANE_RUN_ID,
   // W1-T12145 (operator ruling 2026-11-22): a calibration case and its scored result, under REVIEWER-CALIBRATION-<ts>.
   "review.calibration.case": A_LANE_RUN_ID,
+  "wipetest.arm_pr_closed": A_LANE_RUN_ID, // W1-T16999: written under the wipe-test pair's WIPETEST-<ts> run_id, which ledgers no run.start
   "review.calibration.result": A_LANE_RUN_ID,
   "review.shadow_pair": A_LANE_RUN_ID, // W1-T15448: written under the sweep lane's run_id after a settled full review
   "review.shadow_pair.scored": A_LANE_RUN_ID, // W1-T15448: written under the sweep lane's run_id
