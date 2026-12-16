@@ -1010,6 +1010,12 @@
       "grepHint": "W1-T15495 record custody"
     },
     {
+      "path": "docs/forensics/w1-t16152-authoritative-record.md",
+      "title": "W1-T16152 follow-up: authoritative task record and resolution",
+      "summary": "This checkout holds no plan record for W1-T16152; its authoritative record is held in the configured ops catalog.",
+      "grepHint": "W1-T16152 follow-up: authoritative task record and resolution"
+    },
+    {
       "path": "docs/forensics/w1-t9930-blocked-inflight-attribution.md",
       "title": "W1-T9930: blocked_inflight verdicts versus the lifetime attribution counter",
       "summary": "Evidence: every ledger row with `task_id` W1-T9930, taken from the live `ledger.ndjson` plus all",
