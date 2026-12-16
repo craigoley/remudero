@@ -3204,19 +3204,37 @@ const LOOKUP_VERBS = new Set(("locate locates located locating recover recovers 
   "report record name note establish confirm").split(" "));
 const LOOKUP_GLUE = new Set(("the a an its their it this that where what whether which is are was were has have " +
   "had been be not never of in on at from within for by and or then to missing lives exists landed merged " +
-  "acceptance criteria criterion git ops yaml history status").split(" "));
+  "acceptance criteria criterion git ops yaml history status authoritative real before implementation").split(" "));
 /** Record nouns that are also action verbs: allowed mid-clause ("task YAML file"), never right after a clause
  *  boundary ("and file a follow-up", "then test it"), where they name a second action. */
 const VERB_SHAPED_NOUNS = new Set(
   "records task tasks file files shard catalog design test tests proof plan entry".split(" "));
-const CLAUSE_BOUNDARY = new Set(["", "and", "then", "to", "or", ",", ";", ":"]);
+const CLAUSE_BOUNDARY = new Set(["", "and", "then", "to", "or", ",", ";", ":", "."]);
+
+// W1-T17151: real asks end in a reason ("because the supplied path is absent from this checkout") and spell the
+// possessive with a typographic apostrophe, so the allowlist above caught none of the 71 filed between 2026-12-05
+// and 2026-12-15. A reason asks for nothing, so its words are free. A second action can still hide behind a
+// conjunction inside it ("..., so rebuild it"), so what follows one must open a noun phrase.
+const REASON_OPENS = /,?\s+(?:because|since)\s/i;
+const REASON_JOINS = /(?:\b(?:and|or|then|so|but)\b|[,;:]|[.!?](?=\s+\S))\s*([a-z'-]*)/gi;
+const OPENS_A_NOUN_PHRASE = new Set(("the a an its their it this that these no neither nor which supplied matching " +
+  "alternate conventional searched tracked acceptance task").split(" "));
+
+/** True when a reason clause only states why: after every conjunction or stop, another subject begins. */
+function statesOnlyAReason(reason: string): boolean {
+  return [...reason.matchAll(REASON_JOINS)].every((join) => OPENS_A_NOUN_PHRASE.has(join[1].toLowerCase()));
+}
 
 /** The one task id `text` only asks to locate the record of, or `undefined` for any other text. */
-function recordLookupReferent(text: string): string | undefined {
+function recordLookupReferent(written: string): string | undefined {
+  const text = written.replace(/[\u2018\u2019]/g, "'").replace(/\u2011/g, "-");
   const ids = new Set(text.match(TASK_ID_MENTION) ?? []);
   if (ids.size !== 1) return undefined;
-  if (!LOCATE_VERB.test(text) || !RECORD_NOUN.test(text)) return undefined;
-  const tokens = text.replace(/\bW1-T\d+(?:'s)?/g, " ").toLowerCase().match(/[a-z]+(?:['-][a-z]+)*|[,;:]/g) ?? [];
+  const reasonAt = text.search(REASON_OPENS);
+  const ask = reasonAt === -1 ? text : text.slice(0, reasonAt);
+  if (reasonAt !== -1 && !statesOnlyAReason(text.slice(reasonAt).replace(REASON_OPENS, ""))) return undefined;
+  if (!LOCATE_VERB.test(ask) || !RECORD_NOUN.test(ask)) return undefined;
+  const tokens = ask.replace(/\bW1-T\d+(?:'s)?/g, " ").toLowerCase().match(/[a-z]+(?:['-][a-z]+)*|[,;:]|\.(?=\s)/g) ?? [];
   let previous = "";
   for (const token of tokens) {
     const known = LOOKUP_VERBS.has(token) || LOOKUP_GLUE.has(token) || CLAUSE_BOUNDARY.has(token) ||
