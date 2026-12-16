@@ -68,7 +68,7 @@ import { ghUnauthorizedError, holdReviewRunLive, renewReviewPublisherToken, revi
   type ReviewTokenRenewal } from "../../lib/review.js";
 import { REVIEW_DECISION_STEP, REVIEWER_CHECKOUT_VANISHED_REASON, reviewHeartbeat, reviewOutboxEntryPath, watchReviewerCheckout } from "../../lib/review.js";
 import { isTestRunner } from "../../lib/live-write-guard.js";
-import { REVIEW_CONTEXT, REVIEW_ENGINE_REVISION, settleReviewOutboxEntry, applyVerdictStability, applyReviewStatusHistoryGuard, readReviewStatusHistory, type ReviewStatusHistoryReader, buildReviewPrompt, reviewVisualEvidence, reviewScopeContext, reviewPlacementAdmitted, cappedAnnotation, cappedOverrideFromLedger, UNCERTIFIED_PASS_HELD, cappedWordingApplies, decideAutoMergeArm, fetchPrLifecycle, fetchPrLifecycleAsync, floorDegradedAnnotation, judgeRubric, rubricAdvisorySection, scopeAdvisorySection, inverseScopeAdvisorySection, unwiredExportAdvisorySection, keywordOnlyAnnotation, markUnbackedBodyGuards, parseAcceptanceBlock, parseReviewerUnable, parseReviewerVerdictClauses, parseReviewerVerdicts, postReviewCommentGuarded, postReviewPending, postReviewStatus, postReviewStatusGuarded, postUnreadTaskHoldGuarded, reviewDescriptionWithCodeProvenance, reviewCodeShaFromDescription, semanticJudgementRefusal, reviewPendingDescriptionWithOwner, reviewStatusOwnerRun, reviewFollowUps, followUpFindingsSection, readReviewStatusEntry, reviewStatusEntryFromCombined, priorReviewVerdictFromLedger, priorHeadFindingsFromLedger, priorHeadReviewRows, reviewLedgerKeyFor, UNFILED_RUN_SENTINEL, planOnlyDiff, reviewerOutcome, reviewerRerunDecision, reviewerVerdictContract, reviewEvidenceStrength, claimReviewDecision, preparePromisedReviewDecision, reviewTaskIdEvidenceAsync, satelliteReservationRead, reviewContractDigest, reviewTaskNarrative, type ReviewTaskNarrativeInput, reviewInputDigest, reviewLedgerLegibilityFields, reviewLedgerReasons, unmetReviewCriteria, proofConcludedNothing, resolvePlanCriteriaAtHeadAsync, type PlanCriteriaAtHeadDivergence, type CriterionVerdict, type ReviewVerdict, type PlanLintOutcome, type ReviewEvaluatorProvenance, type ReviewStatusHistory, type PriorReproducedReviewFailure, type ReviewAdmission, type PostReviewStatusGuardedOpts } from "../../lib/review.js";
+import { REVIEW_CONTEXT, REVIEW_ENGINE_REVISION, settleReviewOutboxEntry, applyVerdictStability, applyReviewStatusHistoryGuard, readReviewStatusHistory, type ReviewStatusHistoryReader, buildReviewPrompt, reviewVisualEvidence, reviewScopeContext, reviewPlacementAdmitted, cappedAnnotation, cappedOverrideFromLedger, UNCERTIFIED_PASS_HELD, cappedWordingApplies, decideAutoMergeArm, fetchPrLifecycle, fetchPrLifecycleAsync, floorDegradedAnnotation, judgeRubric, rubricAdvisorySection, scopeAdvisorySection, inverseScopeAdvisorySection, unwiredExportAdvisorySection, keywordOnlyAnnotation, markUnbackedBodyGuards, parseAcceptanceBlock, parseReviewerUnable, parseReviewerVerdictClauses, parseReviewerVerdicts, postReviewCommentGuarded, postReviewPending, postReviewStatus, postReviewStatusGuarded, postUnreadTaskHoldGuarded, reviewDescriptionWithCodeProvenance, reviewCodeShaFromDescription, semanticJudgementRefusal, reviewPendingDescriptionWithOwner, reviewStatusOwnerRun, reviewFollowUps, followUpFindingsSection, readReviewStatusEntry, reviewStatusEntryFromCombined, priorReviewVerdictFromLedger, priorHeadFindingsFromLedger, priorHeadReviewRows, reviewLedgerKeyFor, UNFILED_RUN_SENTINEL, planOnlyDiff, reviewerOutcome, reviewerRerunDecision, reviewerVerdictContract, reviewEvidenceStrength, claimReviewDecision, preparePromisedReviewDecision, reviewTaskIdEvidenceAsync, satelliteReservationRead, reviewContractDigest, reviewTaskNarrative, type ReviewTaskNarrativeInput, reviewInputDigest, reviewLedgerLegibilityFields, reviewLedgerReasons, unmetReviewCriteria, proofConcludedNothing, releaseWithheldReviewClaim, type ReleaseReviewClaimIo, resolvePlanCriteriaAtHeadAsync, type PlanCriteriaAtHeadDivergence, type CriterionVerdict, type ReviewVerdict, type PlanLintOutcome, type ReviewEvaluatorProvenance, type ReviewStatusHistory, type PriorReproducedReviewFailure, type ReviewAdmission, type PostReviewStatusGuardedOpts } from "../../lib/review.js";
 import { resolveReviewProviderProvenance, reviewProviderProvenanceLedgerFields } from "../../lib/review-provider-provenance.js";
 import { coAuthorsOrUnread, CROSS_LAB_REVIEWER_STEP, crossLabReviewerPreference, headProviderClaimsOf, readPrCoAuthors } from "../../lib/review-cross-lab.js";
 import { validateWorkerSettingsFile } from "../../lib/settings.js";
@@ -1905,6 +1905,8 @@ export async function runReview(host: ReviewCommandHost, args: {
   admission?: ReviewAdmission;
   /** W1-T15559 test seam: the poster that retires this run's superseded pending. Default {@link postReviewStatus}. */
   retireSupersededReview?: PostReviewStatusGuardedOpts["retireOnSubjectChange"];
+  /** W1-T17032 test seam: the GitHub reads and the post that give a withheld review's claim back. Default: live GitHub. */
+  releaseWithheldClaim?: ReleaseReviewClaimIo;
   /** W1-T15439: a decision another host judged (`--record-only`). This run posts it in place of its own proofs and
    *  reviewer, after the same claims, stability and history guards, and only for the recorded head and reviewer code. */
   recordedDecision?: ReviewDecisionRecord;
@@ -2994,7 +2996,8 @@ export async function runReview(host: ReviewCommandHost, args: {
   const lostAtPost = await claimLost();
   if (lostAtPost !== undefined) return lostAtPost;
   // W1-T16871: a FAIL resting on a proof that failed outside the sandbox is withheld before any arm is withdrawn or
-  // status posted. The refusal row settles this run's claim; the pending it posted at start is left as it stands.
+  // status posted. The refusal row settles this run's claim here; W1-T17032 gives the claim back on GitHub too, because the
+  // host that judges the head next cannot read this ledger.
   // When a reviewer ran, the proofs ran in the preliminary judge and the binding judge replayed their outcomes, so
   // only the preliminary verdict records that their children started unsandboxed.
   const platform = args.platform ?? process.platform;
@@ -3003,11 +3006,17 @@ export async function runReview(host: ReviewCommandHost, args: {
   if (unsandboxedFail !== undefined) {
     replayInput = { ...replayInput, publication_refusal: UNSANDBOXED_PROOF_FAIL_REFUSAL };
     recordReplay(classifyReviewOutcome(replayInput));
+    const claimKept = await releaseWithheldReviewClaim({ owner, repo, sha: headSha, taskId: task.id, runId: args.runId,
+      ledgerPath: args.ledgerPath, withheld: unsandboxedFail, claimLost: readClaimLost,
+      renewToken: withdrawDeps.renewToken, io: args.releaseWithheldClaim });
     log("review.post_refused", { pr_url: prUrl, head_sha: headSha, attempted_state: verdict.state, reason: unsandboxedFail,
-      host_platform: platform, proof_sandbox_degraded: proofSandboxDegraded,
+      host_platform: platform, proof_sandbox_degraded: proofSandboxDegraded, claim_released: claimKept === undefined,
+      ...(claimKept !== undefined ? { claim_kept: claimKept } : {}),
       ...(inputDigest !== undefined ? { review_input_digest: inputDigest } : {}) });
     reportPhase("posted");
     say(`remudero-review: verdict WITHHELD for ${headSha.slice(0, 7)} — ${unsandboxedFail}`);
+    say(claimKept === undefined ? "remudero-review: this run's claim was given back; the head can be reviewed now"
+      : `remudero-review: this run's claim was kept: ${claimKept}`);
     return { ...verdict, headSha, reviewerOutcome: outcome, verdictWithheld: unsandboxedFail, reviewDecisionDigest: decisionDigest,
       decisionDisposition, evaluatorProvenance };
   }

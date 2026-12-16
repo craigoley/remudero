@@ -149,7 +149,7 @@ import { CODEQL_CONFIGURATION_NOT_FOUND } from "./code-scanning-merge-policy.mjs
 import { readSecurityMergeDecision } from "./code-scanning-merge-adapter.mjs";
 // @ts-expect-error — pure ESM argv mapping shared with the dependency-free producer.
 import { securityMetadataGhArgs } from "./security-metadata-gh-args.mjs";
-import { distanceRefreshCause, OWN_FILES_REFRESH_BOUND, ownFilesRefreshCounts, type BaseChangedFiles } from "./plan-pr-merge-safety.js";
+import { distanceRefreshCause, onlyWriteOnlyBaselineRefreshes, OWN_FILES_REFRESH_BOUND, ownFilesRefreshCounts, type BaseChangedFiles } from "./plan-pr-merge-safety.js";
 import { armedBodyNeedsGuard, rememberCleanArmedBody, type ClosingReferenceGuardResult } from "./closing-reference-guard.js";
 import { observeAdmissionDisposition } from "./action-executor.js";
 import { runIsolatedLocalMergeRoute, localMergeRouteForCheck, type IsolatedMergeRouteResult } from "./ci-parity.js";
@@ -16521,6 +16521,40 @@ export interface ReadyRefreshFacts {
   readSource?: (pr: OpenPrView, path: string) => string | undefined;
   /** Own-file refreshes per PR url ({@link ownFilesRefreshCounts}); a passed PR at the bound is not refreshed for them again. */
   ownFilesRefreshes?: ReadonlyMap<string, number>;
+  /** W1-T15505: will this pass's arm step act on the PR at this head ({@link mergeStepReader})? Absent: no PR is left to it. */
+  reachesMergeStep?: (pr: OpenPrView) => boolean;
+}
+
+/** The newest arm this sweep tried at the PR's head, when GitHub's refusal could not be decoded: that arm is not retried
+ *  until its evidence changes (W1-T5376). */
+function undecodedArmAttempt(lines: ReadonlyArray<Record<string, unknown>>, pr: OpenPrView): { attempt?: Record<string, unknown>; undecoded: boolean } {
+  const attempt = lines.findLast((line) => line.step === "sweep.disposed" &&
+    line.pr_number === pr.prNumber && line.head_sha === pr.headSha && line.arm_outcome !== undefined);
+  return { attempt, undecoded: attempt?.arm_outcome === "arm-error-ignored" &&
+    (attempt.arm_failure_class === "unknown" || (attempt.arm_failure_class === undefined && attempt.acted === true)) };
+}
+
+/** W1-T15505 — the PRs the arm step acts on at their current head: disposed `mergeable` with a recorded review verdict
+ *  that arms, and with no stand-down of that step in force (the owner merges by hand, an operator hold, a risk escalation,
+ *  spent re-arms, an undecoded arm failure, a hold disposed at this head). Any other PR keeps the sweep's refresh. */
+export function mergeStepReader(lines: ReadonlyArray<Record<string, unknown>>, policy: SweepPolicy, now: number): (pr: OpenPrView) => boolean {
+  return (pr) => {
+    if (pr.isDraft === true || isOwnerMergeOnlyHead(pr.headRefName)) return false;
+    if (deriveDisposition(pr, policy, now).disposition !== "mergeable" || undecodedArmAttempt(lines, pr).undecoded) return false;
+    if (!postedArmFactsFromLedger(lines, reviewLedgerKeyFor(pr.taskId, pr.prNumber), pr.headSha, pr.prUrl) || !decideSweepArm(pr, lines).arm) return false;
+    if (automergeHoldFromLedger(lines, pr.prNumber) || latestEscalation(lines, pr) || rowsAtHead(lines, REARM_EXHAUSTED_STEP, pr).length > 0) return false;
+    const last = rowsAtHead(lines, "sweep.disposed", pr).at(-1);
+    return last?.disposition !== "refused-escalate" && last?.disposition !== "blocked-ambiguous";
+  };
+}
+
+/** W1-T15505 — a PR whose only refresh cause is the write-only ledger step baseline is left to the arm step, which runs
+ *  that gate on the merge with main and updates the branch itself unless the gate passes. A changed test that names
+ *  another main-changed path, or whose source is unread, is another cause. */
+function leftToMergeStep(pr: OpenPrView, base: BaseChangedFiles | undefined, ready: ReadyRefreshFacts): boolean {
+  if (!onlyWriteOnlyBaselineRefreshes(pr.changedFiles, base) || ready.reachesMergeStep?.(pr) !== true) return false;
+  const { reached, unread } = testLiteralReach(pr, base, ready.readSource);
+  return !unread && onlyWriteOnlyBaselineRefreshes([...(pr.changedFiles ?? []), ...reached], base);
 }
 
 /** A passed PR that already took {@link OWN_FILES_REFRESH_BOUND} own-file refreshes merges as-is past main's later changes to its files. */
@@ -16542,6 +16576,13 @@ function readyRefreshCause(
   if (cause.reason === "distance-overlap") return { reason: "ready-overlap", files: cause.files, ownFiles: true };
   if (cause.reason !== undefined) return { reason: "ready-overlap", files: cause.files };
   if (pastBound) return { reason: undefined, files: [] };
+  const { reached, unread } = testLiteralReach(pr, base, readSource);
+  if (reached.size > 0) return { reason: "ready-overlap", files: [...reached], ownFiles: true };
+  return { reason: unread ? "ready-unknown" : undefined, files: [] };
+}
+
+/** The main-changed paths a literal in one of the PR's changed tests names, and whether any of those tests was unread. */
+function testLiteralReach(pr: OpenPrView, base: BaseChangedFiles | undefined, readSource: ReadyRefreshFacts["readSource"]): { reached: Set<string>; unread: boolean } {
   let unread = false;
   const reached = new Set<string>();
   for (const path of readSource ? (pr.changedFiles ?? []).filter((f) => /\.test\.[cm]?[jt]s$/.test(f)) : []) {
@@ -16552,8 +16593,7 @@ function readyRefreshCause(
       if (literals.some((l) => f === l || f.startsWith(l.endsWith("/") ? l : `${l}/`))) reached.add(f);
     }
   }
-  if (reached.size > 0) return { reason: "ready-overlap", files: [...reached], ownFiles: true };
-  return { reason: unread ? "ready-unknown" : undefined, files: [] };
+  return { reached, unread };
 }
 
 /** W1-T528 — the terminal outcome of ONE `gh pr update-branch` request. `"updated"`: GitHub ACCEPTED
@@ -16661,19 +16701,15 @@ export function openPrsBehindMain(
     if (readyBelowGate) {
       if (ready.incidentHold === true || ready.spentHeads?.has(`${pr.prNumber}@${pr.headSha}`)) continue;
       const cause = readyRefreshCause(pr, baseChangedFilesByPr.get(pr.prNumber), ready.readSource, pastOwnFilesBound(pr, ready));
-      if (cause.reason === undefined) continue;
+      if (cause.reason === undefined || leftToMergeStep(pr, baseChangedFilesByPr.get(pr.prNumber), ready)) continue;
       reason = cause.reason;
       matching = cause.files;
       ownFiles = cause.ownFiles === true;
     } else if (!staleBlocked && baseChangedFilesByPr !== undefined) {
-      const cause = distanceRefreshCause(
-        behindBy,
-        pr.changedFiles,
-        baseChangedFilesByPr.get(pr.prNumber),
-        policy.reviewWaitingBranchRefreshCeiling ?? DEFAULT_REVIEW_WAITING_BRANCH_REFRESH_CEILING,
-        { pastOwnFilesBound: pastOwnFilesBound(pr, ready) },
-      );
-      if (cause.reason === undefined) continue;
+      const base = baseChangedFilesByPr.get(pr.prNumber);
+      const ceiling = policy.reviewWaitingBranchRefreshCeiling ?? DEFAULT_REVIEW_WAITING_BRANCH_REFRESH_CEILING;
+      const cause = distanceRefreshCause(behindBy, pr.changedFiles, base, ceiling, { pastOwnFilesBound: pastOwnFilesBound(pr, ready) });
+      if (cause.reason === undefined || (behindBy <= ceiling && leftToMergeStep(pr, base, ready))) continue;
       reason = cause.reason;
       matching = cause.files;
       ownFiles = cause.reason === "distance-overlap";
@@ -32196,11 +32232,7 @@ async function runSweepPinned(
                   break;
                 }
               }
-              const previousAttempt = armLines.findLast(line => line.step === "sweep.disposed" &&
-                line.pr_number === pr.prNumber && line.head_sha === pr.headSha && line.arm_outcome !== undefined);
-              const failedArm = previousAttempt?.arm_outcome === "arm-error-ignored" &&
-                (previousAttempt.arm_failure_class === "unknown" ||
-                  (previousAttempt.arm_failure_class === undefined && previousAttempt.acted === true));
+              const { attempt: previousAttempt, undecoded: failedArm } = undecodedArmAttempt(armLines, pr);
               const facts = !armedIdleDue ? await deps.readArmFacts?.(pr) : undefined;
               if (facts) extraDisposedFields = { ...extraDisposedFields, arm_evidence: facts, arm_evidence_fingerprint: armEvidenceFingerprint(facts) };
               if (failedArm && !armedIdleDue) {
@@ -35136,6 +35168,7 @@ async function runSweepPinned(
       spentHeads: spentRefreshHeads,
       readSource: deps.readPrFileSource,
       ownFilesRefreshes: ownFilesRefreshCounts(ledgerLines),
+      reachesMergeStep: mergeStepReader(ledgerLines, policy, now),
     };
     const taskContractAdvance = await readTaskContractAdvance(refreshPrs, deps, spentRefreshHeads);
     // W1-T5903: a behind-main candidate whose base requires a merge queue stands down; ONE
@@ -35589,11 +35622,12 @@ export class LightPassPreReviewTiming {
 function readyOverlapCandidates(
   openPrs: readonly OpenPrView[],
   ledgerLines: ReadonlyArray<Record<string, unknown>>,
-  deps: Pick<SweepDeps, "behindMainByPr" | "baseChangedFilesByPr" | "readPrFileSource">,
+  deps: Pick<SweepDeps, "behindMainByPr" | "baseChangedFilesByPr" | "readPrFileSource" | "now">,
   policy: SweepPolicy,
 ): ArmedStalledPr[] {
   const spentHeads = refreshSpentHeads(ledgerLines);
-  const facts: ReadyRefreshFacts = { spentHeads, readSource: deps.readPrFileSource, ownFilesRefreshes: ownFilesRefreshCounts(ledgerLines) };
+  const facts: ReadyRefreshFacts = { spentHeads, readSource: deps.readPrFileSource, ownFilesRefreshes: ownFilesRefreshCounts(ledgerLines),
+    reachesMergeStep: mergeStepReader(ledgerLines, policy, clockFromMillisFn(deps.now).now()) };
   return openPrsBehindMain(openPrs, deps.behindMainByPr ?? new Map<number, number>(), policy, new Set(),
     deps.baseChangedFilesByPr, facts).filter((c) => c.updateReason === "ready-overlap");
 }
@@ -35611,7 +35645,7 @@ export function refreshAdmissionWaiters(lines: ReadonlyArray<Record<string, unkn
  *  It calls no update-branch. */
 export function selectLightPassReadyOverlap(
   openPrs: readonly OpenPrView[],
-  deps: Pick<SweepDeps, "ledgerPath" | "readLedger" | "behindMainByPr" | "baseChangedFilesByPr" | "readPrFileSource">,
+  deps: Pick<SweepDeps, "ledgerPath" | "readLedger" | "behindMainByPr" | "baseChangedFilesByPr" | "readPrFileSource" | "now">,
   policy: SweepPolicy = DEFAULT_SWEEP_POLICY,
 ): { selected: ArmedStalledPr[]; waiting: Set<string> } {
   const lines = (deps.readLedger ?? readLiveLedgerRows)(deps.ledgerPath);
