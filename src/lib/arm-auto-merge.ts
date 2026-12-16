@@ -37,6 +37,7 @@ import { join } from "node:path";
 import { parse as parseYaml } from "yaml";
 import { loadConfig, type Config } from "./config.js";
 import { PR_TERMINAL_STEP } from "./ledger-carry.js";
+import { ownFilesHoldFor } from "./own-files-hold.js";
 import { ledgerPathFor } from "./ledger-path.js";
 import { headWriteHeldByReview, headWriteHoldMessage, recordBranchUpdate, type BranchUpdateRecorder } from "./branch-update.js";
 import {
@@ -1311,7 +1312,7 @@ export interface DirectMergePreflightEvidence extends RatchetUpdateWithheldEvide
    *  the refresh bound. */
   reason?: "plan_pr_behind" | "plan_pr_refresh_bound" | "plan_pr_mergeability_unknown_bound" |
     "plan_pr_mergeability_unknown_already_escalated" | "main_changed_own_files" | "plan_merge_unread" |
-    "ratchet_collision" | "freshness_latch" | "direct_merge_in_flight" | "task_record_corrected";
+    "ratchet_collision" | "freshness_latch" | "direct_merge_in_flight" | "own_files_held" | "task_record_corrected";
   /** W1-T9962 — the merged-tree ratchet verdict this decision consulted. */
   ratchetJudge?: MergedRatchetJudgement;
   /** W1-T9536 — why main's changes since the merge base refreshed a behind PR, and the files. */
@@ -1320,6 +1321,11 @@ export interface DirectMergePreflightEvidence extends RatchetUpdateWithheldEvide
   /** Past {@link OWN_FILES_REFRESH_BOUND}: the own-file refreshes already taken, and main's changes to
    *  the PR's own files it merged past without another. */
   ownFilesRefreshBound?: { refreshes: number; files: string[] };
+  /** The PR's own files on an own-file refresh: the files its refreshed head holds ({@link ownFilesHoldFor}). */
+  ownFiles?: string[];
+  /** The passed PR whose own-file hold this PR waits for, and the files both touch. */
+  ownFilesHeldBy?: string;
+  ownFilesHeldFiles?: string[];
   /** W1-T15505 — the gate's answer on the merged tree when its baseline was the only refresh cause. */
   writeOnlyBaseline?: WriteOnlyBaselineJudgement;
   mergeabilityUnknownElapsedMs?: number;
@@ -1712,7 +1718,7 @@ function* ownFilesRefreshSteps(
     return { proceed: true, ...(bound !== undefined ? { bound } : {}), writeOnlyBaseline: baseline };
   }
   return yield* updateBehindBranchSteps(prUrl, deps, baseEvidence,
-    { ...evidence, ...ownFilesEvidence(own), ...(baseline !== undefined ? { writeOnlyBaseline: baseline } : {}) }, context);
+    { ...evidence, ...ownFilesEvidence(own, ownReadings?.prFiles), ...(baseline !== undefined ? { writeOnlyBaseline: baseline } : {}) }, context);
 }
 
 /** W1-T15505 — the gate's own answer when its baseline is this PR's only refresh cause; undefined when it is not, or when
@@ -1906,8 +1912,34 @@ function ownFilesPassedEvidence(
 
 function ownFilesEvidence(
   own: NonNullable<ReturnType<typeof mainChangedOwnFiles>>,
+  prFiles?: readonly string[],
 ): Partial<DirectMergePreflightEvidence> {
-  return { reason: "main_changed_own_files", ownFilesCause: own.cause, mainChangedOwnFiles: own.files };
+  return { reason: "main_changed_own_files", ownFilesCause: own.cause, mainChangedOwnFiles: own.files,
+    ...(own.cause === "overlap" && prFiles !== undefined ? { ownFiles: [...prFiles] } : {}) };
+}
+
+/** A passed PR refreshed for main's change to its own files holds them until its refreshed head settles
+ *  ({@link ownFilesHoldFor}); any other PR that touches them waits for a later pass. Reads this PR's own
+ *  files only when a live hold exists. */
+function* ownFilesHoldSteps(
+  prUrl: string,
+  deps: Partial<Pick<ArmDeps<true>, "ledgerLines" | "readOwnFiles">> & Pick<ArmDeps<true>, "say">,
+  priorHeadSha?: string,
+): Steps<ArmAttemptResult | undefined> {
+  if (!deps.ledgerLines || !deps.readOwnFiles) return undefined;
+  const rows = deps.ledgerLines();
+  const now = systemClock.now();
+  if (ownFilesHoldFor(rows, prUrl, undefined, now).heldBy === undefined) return undefined;
+  const readings = yield* readOwnFilesOrError(prUrl, deps);
+  const prFiles = readings.error === undefined ? readings.prFiles : undefined;
+  const verdict = ownFilesHoldFor(rows, prUrl, prFiles, now);
+  if (verdict.heldBy === undefined) return undefined;
+  deps.say(`automerge.direct_merge_preflight_refused: ${verdict.heldBy.prUrl} holds ${verdict.files.join(",")} since ` +
+    `${verdict.heldBy.since} for its refreshed head (expires after ${verdict.expiryMs} ms, the measured lap quantile of ` +
+    `${verdict.laps} laps) — waiting a later pass: ${prUrl}`);
+  return { outcome: "direct-merge-preflight-refused", directMergePreflight: {
+    ...(priorHeadSha !== undefined ? { priorHeadSha } : {}), remedy: "retry-later", reason: "own_files_held",
+    ownFilesHeldBy: verdict.heldBy.prUrl, ownFilesHeldFiles: verdict.files } };
 }
 
 /** W1-T5748 — read the merge-safety inputs (a reader that throws reads as an error) and this PR's
@@ -2139,6 +2171,9 @@ function* attemptArmSteps(
       );
     }
   }
+  // Before every arm, enqueue and merge below: another passed PR's refreshed head holds the files they share.
+  const ownFilesHeld = yield* ownFilesHoldSteps(prUrl, deps, priorHeadSha);
+  if (ownFilesHeld) return ownFilesHeld;
   if (yield* step(() => deps.mergeQueue?.(prUrl))) return yield* attemptQueueArmSteps(prUrl, deps);
   // W1-T5615: A PLAN PR IS NEVER ARMED. GitHub merges an armed PR the moment its checks go green,
   // behind or not, and those checks linted a plan that may not be the one landing: #8996 and
@@ -2958,6 +2993,9 @@ export function logArmAttribution(
         ...(directMergePreflight.ownFilesRefreshBound !== undefined ? {
           own_files_refresh_bound_reached: directMergePreflight.ownFilesRefreshBound.refreshes,
           own_files_merged_past: directMergePreflight.ownFilesRefreshBound.files } : {}),
+        ...(directMergePreflight.ownFiles !== undefined ? { own_files: directMergePreflight.ownFiles } : {}),
+        ...(directMergePreflight.ownFilesHeldBy !== undefined ? { own_files_held_by: directMergePreflight.ownFilesHeldBy,
+          own_files_held_files: directMergePreflight.ownFilesHeldFiles ?? [] } : {}),
         ...(directMergePreflight.writeOnlyBaseline !== undefined ? { write_only_baseline: writeOnlyBaselineLedgerFields(directMergePreflight.writeOnlyBaseline) } : {}),
       }
     : {};

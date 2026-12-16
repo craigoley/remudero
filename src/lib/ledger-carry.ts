@@ -156,3 +156,90 @@ export function planOnlyReviewMarkers<T extends CarriedRow>(rows: readonly T[], 
   }
   return markers;
 }
+
+/** W1-T17010 — the merge preflight's refresh row; a lap runs from it to the row that settles it. */
+export const OWN_FILE_REFRESH_STEP = "automerge.direct_merge_updated";
+type LapRow = Record<string, unknown>;
+/** Blockers a refreshed head reports while it is still on its way to merge; any other blocker ends its hold. */
+const PROGRESS_BLOCKERS: ReadonlySet<string> = new Set(["awaiting-ci", "awaiting-review", "awaiting-arm", "armed-idle"]);
+const SETTLING_STEPS: ReadonlySet<string> = new Set([
+  PR_TERMINAL_STEP, "automerge.armed", "automerge.clean_status_direct_merge", OWN_FILE_REFRESH_STEP,
+]);
+
+const prNumberOf = (url: string): number | undefined => {
+  const n = Number(url.split("/").pop());
+  return Number.isSafeInteger(n) ? n : undefined;
+};
+
+function rowIsFor(row: LapRow, prUrl: string): boolean {
+  if (row.pr_url === prUrl) return true;
+  return row.pr_url === undefined && typeof row.pr_number === "number" && row.pr_number === prNumberOf(prUrl);
+}
+
+/** W1-T17010: the first later row that ends a merge-preflight refresh's lap (own-files-hold.ts), or undefined while unsettled. */
+function refreshLapSettledAt(rows: readonly LapRow[], from: number, prUrl: string, priorHeadSha: unknown): string | undefined {
+  for (let i = from + 1; i < rows.length; i++) {
+    const row = rows[i]!;
+    if (!rowIsFor(row, prUrl) || typeof row.ts !== "string") continue;
+    if (SETTLING_STEPS.has(String(row.step))) return row.ts;
+    if (row.step === "sweep.disposed" && row.head_sha !== priorHeadSha && typeof row.blocker === "string" &&
+      !PROGRESS_BLOCKERS.has(row.blocker)) return row.ts;
+  }
+  return undefined;
+}
+
+/**
+ * The row rotation writes for a settled lap whose refresh or settling row it drops (a merged PR's refresh rows
+ * leave the live file, W1-T17015), so the measured sample the expiry reads survives rotation. Rotation's
+ * per-step cap keeps the newest of them, as it does every decision-relevant step.
+ */
+export const OWN_FILES_LAP_STEP = "automerge.refresh_lap_settled";
+
+/** A lap row names its PR as `lap_pr_url`, so no PR-keyed reader or prune takes a rotation row for PR activity. */
+export function settledLapRow(lap: SettledRefreshLap): Record<string, unknown> {
+  return { lap_pr_url: lap.pr_url, refreshed_at: lap.refreshed_at, lap_ms: lap.lap_ms };
+}
+
+export interface SettledRefreshLap {
+  pr_url: string;
+  refreshed_at: string;
+  lap_ms: number;
+}
+
+const lapKey = (lap: SettledRefreshLap): string => `${lap.pr_url}\u0000${lap.refreshed_at}`;
+
+/** Settled laps derived from the raw refresh rows the rows hold, any reason. */
+function rawSettledLaps(rows: readonly LapRow[]): SettledRefreshLap[] {
+  const laps: SettledRefreshLap[] = [];
+  rows.forEach((row, i) => {
+    if (row.step !== OWN_FILE_REFRESH_STEP || typeof row.pr_url !== "string" || typeof row.ts !== "string") return;
+    const end = refreshLapSettledAt(rows, i, row.pr_url, row.prior_head_sha);
+    const ms = end === undefined ? NaN : Date.parse(end) - Date.parse(row.ts);
+    if (Number.isFinite(ms) && ms >= 0) laps.push({ pr_url: row.pr_url, refreshed_at: row.ts, lap_ms: ms });
+  });
+  return laps;
+}
+
+/** Every settled lap the rows hold: derived from raw refresh rows, or carried by a rotation's lap row. One per refresh. */
+export function settledRefreshLaps(rows: readonly LapRow[]): SettledRefreshLap[] {
+  const byKey = new Map<string, SettledRefreshLap>();
+  for (const row of rows) {
+    if (row.step !== OWN_FILES_LAP_STEP || typeof row.lap_pr_url !== "string" || typeof row.refreshed_at !== "string" ||
+      typeof row.lap_ms !== "number" || !Number.isFinite(row.lap_ms) || row.lap_ms < 0) continue;
+    const lap = { pr_url: row.lap_pr_url, refreshed_at: row.refreshed_at, lap_ms: row.lap_ms };
+    byKey.set(lapKey(lap), lap);
+  }
+  for (const lap of rawSettledLaps(rows)) byKey.set(lapKey(lap), lap);
+  return [...byKey.values()];
+}
+
+
+/**
+ * The laps a rotation must write as {@link OWN_FILES_LAP_STEP} rows: each lap the raw rows `before` it settle
+ * and the rows it keeps no longer hold. A lap only a carried lap row held is never written again, so the
+ * step's cap ages those out.
+ */
+export function droppedSettledLaps(before: readonly LapRow[], kept: readonly LapRow[]): SettledRefreshLap[] {
+  const still = new Set(settledRefreshLaps(kept).map(lapKey));
+  return rawSettledLaps(before).filter((lap) => !still.has(lapKey(lap)));
+}
