@@ -466,31 +466,32 @@ instance of the orphaned-prose displacement noted above. Relocated to sit direct
 
 ## Landing review failures: ledger census
 
-Evidence status (2026-12-15): **incomplete**. The requested six historical
-`feedback.landing_review.failed` rows are not present in the checkout, and the worker's
-permission profile denies the host ledger directory. No `.rmd-evidence/` extract was staged.
-The six-row count is supplied by the task contract, not independently measured here.
-Consequently, the `ts`, `pr_url`, `exit_code`, `error` and `reason` of each of those six rows
-remain unknown. **Whether any row is dated after 2026-10-27 is also unknown**; this is not a
-finding of zero later failures.
+The staged host extract contains 163 `feedback.landing_review.failed` rows in the half-open
+window **2026-10-02T00:38:41.574Z through 2026-12-16T00:38:41.574Z**. It read 1 live ledger,
+0 plain rotations and 519 gzip rotations; no archives were unread. The newest matching row is
+2026-12-15T15:16:59.397Z. The task brief refers to six rows, but this extract does not mark a
+six-row subset, so these counts describe the complete extracted step population.
 
-The following is the verified emitter schema, not a reconstruction of those rows.
-`makeLandingReviewRequest` in `src/run-task.ts:11968–11994` emits:
+| Field | Values in the 163 rows |
+| --- | --- |
+| `exit_code` | `2`: 148; `1`: 1; absent: 14 |
+| `error` | absent: 149; present: 14 |
+| `reason` | absent: 163; present: 0 |
 
-| Production condition | Recorded failure field | Other failure fields |
-| --- | --- | --- |
-| PR URL cannot be parsed (`11978`) | `reason: "unparseable pull-request URL"` | No `exit_code` or `error` |
-| Review promise resolves with a nonzero code (`11987`) | `exit_code: code` | No `error` or `reason` |
-| Review promise rejects (`11990`) | `error: String((error as Error)?.message ?? error)` | No `exit_code` or `reason` |
+All 14 `error` values are: `This operation was aborted` (5); the GitHub API rate-limit error
+(4, each attached to a different pull request); `gh call pacer refused to sleep 25ms on this
+thread: a blocking sleep would freeze the event loop, so retry after the gap` (2); and one each
+of the same pacer refusal at 1315ms, the pacer standing down at 1513/15000 core quota, and the
+pacer refusal at 1757ms. The one `exit_code: 1` row is dated 2026-11-17T05:28:50.907Z; it has
+no `error` or `reason`. The extract's other 148 explicit exit codes are all `2`.
 
-All three branches include `pr_url`. An omitted field must be recorded as absent when the
-actual rows are available, rather than inferred from another branch. Values injected by
-`test/feedback-landing.test.ts` and `test/gardeners/scout-feedback-landing-review-failed.test.ts`
-exercise this behavior; they are not observations of the six historical failures.
+**134 rows are dated after 2026-10-27** (strictly later than 2026-10-27T23:59:59.999Z).
+This is a measured count, not an inference from the extract's newest timestamp.
 
-A completed census requires an authorized host-side
-`rmd ledger-grep 'feedback[.]landing_review[.]failed'` extract over gzip rotations, plain
-rotations and the live ledger, with per-form source coverage, a positive control and the corpus's newest timestamp.
-It must retain each matching row's timestamp and failure fields before answering the date
-question. Until that evidence is available, this page cannot identify which historical
-review failures W1-T10232 should fix.
+The fields match three emitter paths in `makeLandingReviewRequest` in
+`src/run-task.ts:11968–11994`: an unparseable PR URL records `reason: "unparseable pull-request
+URL"`; a nonzero resolved review records `exit_code`; and a rejected review records `error`.
+Each branch includes `pr_url`. In this extracted population, no row records `reason`, and 14
+record `error` instead of an exit code. These are the failure classes to investigate for
+W1-T10232; the ledger evidence does not establish that exactly six of the 163 rows are the
+intended subset.
