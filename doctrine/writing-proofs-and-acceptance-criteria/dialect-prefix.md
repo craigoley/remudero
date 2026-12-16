@@ -1,4 +1,4 @@
-- **EVERY proof needs a dialect prefix — `unit test:` or `grep:`. A bare title is PROSE and never
+- **EVERY proof needs a dialect prefix — `unit test:`, `grep:`, or `grep-absent:`. A bare title is PROSE and never
   executes.** `rmd check-proof` refuses it in as many words: *"a proof with no dialect prefix at all
   is prose and never executes."* It does not fail loudly; it silently contributes nothing and the
   verdict lands CAPPED at `proof_exec: 0/N`, which will not arm auto-merge. #1194 posted 0/3 that
