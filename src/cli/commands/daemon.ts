@@ -131,7 +131,7 @@ import { abortStandby, acquireLockWhenFree, awaitPromotion, leaveExitCodeForEntr
 import { createDaemonHandoff, daemonSlotsDir, type DaemonHandoff } from "../../lib/daemon-handoff.js";
 import { DAEMON_LABEL } from "../../lib/launchd.js";
 import { createSlotPreparer } from "../../lib/serve-slots.js";
-import { asyncGit, testRunnerOnItsOwnCheckout } from "../../lib/self-sync.js";
+import { asyncGit, checkReviewerCodeFreshnessAsync, testRunnerOnItsOwnCheckout } from "../../lib/self-sync.js";
 import { withLiveEditLadders } from "../../lib/live-edit-ladder.js";
 import { checkSharedPause, checkSharedPauseFresh, disposeSharedPauseRefresh, prepareSharedPause, clearKick, consumeDrainNow, consumeRestartInPlace, clearPrAction, consumeStop, isQuietHours, isRecyclePauseDetail, kickFilePath, pauseDetail, pendingKicks, pendingPrActions, stopDetail } from "../../lib/fleet-control.js";
 import { lastClosedWakePath, readSweepWakeMarker, sweepWakeMarkerPath, wireSweepWakeToDaemon } from "../../lib/github-event-wake.js";
@@ -145,7 +145,7 @@ import { resolveRepoLayout } from "../../lib/repo-layout.js";
 import { flagValue, unknownArgError } from "../../lib/cli-args.js";
 import { createOpsCatalogShadowSource, defaultOpsCatalogApi, servedAsLastGood, type OpsCatalogApi, type OpsCatalogShadowInput } from "../../lib/ops-catalog-source.js";
 import { liveInflightRuns, readCheckoutDepth } from "../../lib/report-commands.js";
-import { adoptRunChildren, createAdmittedPlanSlot, runChildAdoptableAt, runChildModeIsOn, startRunChildProbe, tapPlanSnapshot, type AdoptedRunChild } from "../../lib/run-child.js";
+import { adoptRunChildren, createAdmittedPlanSlot, decideReviewPath, runChildAdoptableAt, runChildModeIsOn, startRunChildProbe, tapPlanSnapshot, type AdoptedRunChild } from "../../lib/run-child.js";
 import { loadObservedOverlapMode, loadRunChildMode, type RunChildMode } from "../../lib/policy.js";
 import { observedScopeFromOpenPrs } from "../../lib/observed-overlap.js";
 import {
@@ -1488,6 +1488,8 @@ export async function daemonCommand(
      * established fix/review implementations; tests inject terminal fakes without touching GitHub. */
     fixCommand?: DaemonCommandHost["fixCommand"];
     reviewCommand?: DaemonCommandHost["reviewCommand"];
+    /** Lets a test read the options, and so the review request, the landing sweep is handed (W1-T17088). */
+    feedbackLandingSweepRungs?: typeof feedbackLandingSweepRungs;
     /** Lets tests observe immutable reviewer-code provenance in both sweep builders. */
     buildSweepHook?: DaemonSweepHookBuilder;
     buildSweepLightHook?: DaemonSweepLightHookBuilder;
@@ -2409,14 +2411,26 @@ export async function daemonCommand(
   // would otherwise open its PR in the wrong repo. The daemon ledger supplies standing holds (W1-T1000002).
   // Opening or reusing a landing PR hands it to review immediately (W1-T3990). Review owns exact-head
   // checks and idempotency. Failed requests leave the PR open for retry. See makeLandingReviewRequest (W1-T3995).
+  // W1-T17088: on code behind main no reviewer starts here, since its verdict would be refused; the sweep reviews the PR.
+  const leftToSweep = new Set<string>();
   const requestLandingReview: LandingReviewRequest = makeLandingReviewRequest(
     log,
-    reviewCommand,
+    (prArg: string, rest: string[], opts: Record<string, unknown>) =>
+      decideReviewPath(() => checkReviewerCodeFreshnessAsync(effectiveRepoRoot, process.env),
+        (reviewStartFreshness) => (deps.reviewCommand ?? reviewCommand)(prArg, rest, { ...opts, reviewStartFreshness }),
+        async (stale) => {
+          const key = `${prArg}@${stale.originMainSha}`;
+          if (!leftToSweep.has(key)) {
+            log("feedback.landing_review.left_to_sweep", { pr_number: Number(prArg), code_sha: stale.codeSha, origin_main_sha: stale.originMainSha });
+          }
+          leftToSweep.add(key);
+          return 0;
+        }),
     `${target.owner}/${target.repo}`,
   );
   // W1-T5620: the per-poll rung awaits its plan-PR preflight off the loop; W1-T9695: so does the boot pass.
   const feedbackLandingRungs = target.isSelf
-    ? feedbackLandingSweepRungs(repoRoot, {
+    ? (deps.feedbackLandingSweepRungs ?? feedbackLandingSweepRungs)(repoRoot, {
         log,
         ...(config.contributorAdmission === undefined ? {} : { publication: { mode: "shadow" as const, record: log } }),
         ledgerLines: () => readLedgerLines(ledgerPath),
