@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { join, relative } from "node:path";
 import { test } from "node:test";
 import { age, enrollTranscriptStore, fixture, run, type Fixture } from "#test/helpers/host-cleanup-fixture.js";
@@ -199,7 +199,7 @@ function enrolledStore(kind: Stat) {
   };
   return { fx, store, lock, pin, env, pass };
 }
-const repin = (pin: string, ids: string): void => { chmodSync(pin, 0o644); writeFileSync(pin, `${ids}\n`); };
+const repin = (pin: string, ids: string): void => { rmSync(pin); writeFileSync(pin, `${ids}\n`, { mode: 0o444 }); };
 const identity = (path: string): string => { const s = statSync(path); return `${s.dev}:${s.ino}`; };
 
 test("W1-T17028 criterion 1: a stat that refuses -c and answers -f still proves an enrolled store, so its idle transcript is archived", () => {
@@ -225,7 +225,7 @@ test("W1-T17028 criterion 2: under GNU and BSD stat, a store with another inode 
     writeFileSync(next, "", { mode: 0o444 });
     const nextIds = `${identity(replaced.store)} ${identity(next)}`;
     writeFileSync(claim, ["#!/bin/bash", `"${replaced.fx.flock}" "$@" || exit $?`,
-      `if [ "\${@: -1}" = 6 ]; then mv -f "${next}" "${replaced.lock}"; chmod 644 "${replaced.pin}"; echo "${nextIds}" > "${replaced.pin}"; echo replaced > "${claim}.ran"; fi`,
+      `if [ "\${@: -1}" = 6 ]; then mv -f "${next}" "${replaced.lock}"; rm -f "${replaced.pin}"; (umask 0333; echo "${nextIds}" > "${replaced.pin}"); echo replaced > "${claim}.ran"; fi`,
     ].join("\n") + "\n", { mode: 0o755 });
     const darwin = join(replaced.fx.root, "darwin"); mkdirSync(darwin);
     writeFileSync(join(darwin, "uname"), "#!/bin/sh\necho Darwin\n", { mode: 0o755 });
