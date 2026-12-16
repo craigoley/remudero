@@ -1208,6 +1208,12 @@
       "grepHint": "W1-T9157 ratification documentation placeholder"
     },
     {
+      "path": "docs/recon/W1-T13561-task-record.md",
+      "title": "W1-T13561 task record",
+      "summary": "Authoritative record: `craigoley/remudero-ops` at commit `a555c972d2ddab5d658862aba39a81c90f331542`, path `plan/tasks.d/W1-T13561-flow-awaiting-ci-checks-pendi…",
+      "grepHint": "W1-T13561 task record"
+    },
+    {
       "path": "docs/recon/cash-gpt-6-2-sol-bakeoff.md",
       "title": "Can the cadence trial cash:gpt-6.2-sol before a host entry exists?",
       "summary": "Repository reading at the supplied base `1771067ee5ac19c6312871895247705118c8e03e`.",
