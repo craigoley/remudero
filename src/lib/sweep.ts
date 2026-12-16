@@ -202,6 +202,7 @@ import {
   type PlanPrPreflightResult,
   probeExistingPlanPr,
 } from "./plan-pr-emitter.js";
+import { isPlanFilingHead, PLAN_LINT_REPAIR_STEP, planLintRepairTriedAtHead, repairPlanFilingLint, reviewFailNamesPlanLint, type PlanFilingLintRepairOutcome } from "./plan-filing-lint-repair.js";
 import {
   DEFAULT_RISK,
   RETIREMENT_REASONS,
@@ -293,6 +294,7 @@ import { withTempDir } from "./tmp.js";
 import { fetchPrDiff, prDiffSourceAsync } from "./pr-diff.js";
 import { ORPHANED_REVIEW_OWNER_SILENCE_MS, reviewOwnerOrphaned, type ReviewOwnerOrphanedOpts } from "./review.js";
 import { readReviewClaimHeartbeats, reviewClaimBeatText, reviewClaimHeartbeat, reviewClaimHeartbeats, type ReviewClaimHeartbeats } from "./review.js";
+import type { PlanLintOutcome } from "./review.js";
 import type {
   ArmDecision,
   AutomergeHold,
@@ -1819,6 +1821,8 @@ export interface BuildSweepEffectsDeps {
   captureWorktreeSnapshotImpl?: SweepRuntimeFn;
   runFixRungImpl?: SweepRuntimeFn;
   runPlanScopedFixRoundImpl?: SweepRuntimeFn;
+  /** W1-T17000: the review's own plan lint (run-task lintPlanForReview); absent, a filing's lint repair declines. */
+  lintPlanForReviewImpl?: (headCheckoutDir: string) => Promise<PlanLintOutcome>;
   materializePlanRoundWorktreeImpl?: SweepRuntimeFn;
   pushFixRoundImpl?: SweepRuntimeFn;
   buildFixRungDispatchArgsImpl?: SweepRuntimeFn;
@@ -2711,6 +2715,7 @@ export const SWEEP_EFFECT_SURFACE = [
   "conflictDependents",
   "repairPlanPr",
   "dispatchPlanGateRound",
+  "repairPlanFilingLint", // W1-T17000
   "withdrawStaleJudgePr", // W1-T11388
   "strikeLadder",
   "readMergeQueueMembership",
@@ -3208,6 +3213,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
   | "conflictDependents"
   | "repairPlanPr"
   | "dispatchPlanGateRound"
+  | "repairPlanFilingLint"
   | "withdrawStaleJudgePr"
   | "readMergeQueueMembership"
   | "escalateRearmExhausted"
@@ -3279,6 +3285,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
     runFixRungImpl: runFixRung = requiredSweepRuntime("runFixRungImpl"),
     runPlanScopedFixRoundImpl: runPlanScopedFixRound = requiredSweepRuntime("runPlanScopedFixRoundImpl"),
     materializePlanRoundWorktreeImpl: materializePlanRoundWorktree = requiredSweepRuntime("materializePlanRoundWorktreeImpl"),
+    lintPlanForReviewImpl: lintPlanForReview,
     pushFixRoundImpl: pushFixRound = requiredSweepRuntime("pushFixRoundImpl"),
     buildFixRungDispatchArgsImpl: buildFixRungDispatchArgs = requiredSweepRuntime("buildFixRungDispatchArgsImpl"),
     openTaskIdsFromPlanImpl: openTaskIdsFromPlan = requiredSweepRuntime("openTaskIdsFromPlanImpl"),
@@ -5326,6 +5333,70 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
         });
       } catch (error) {
         return { outcome: "refused", reason: String((error as Error)?.message ?? error) };
+      } finally {
+        try {
+          if (worktreePath) await (deps.reviewWorktreeRemoveImpl ?? worktreeRemoveForBuild)(repoDir, worktreePath);
+        } finally {
+          if (worktreePath) releaseReviewWorktree(worktreePath);
+          claim?.release();
+        }
+      }
+    },
+
+    // W1-T17000: the deterministic draft repair, applied to a fleet filing's own shards at its head, pushed only when the
+    // repaired commit passes the same plan preflight the planner and review run.
+    repairPlanFilingLint: async (pr) => {
+      let worktreePath = "";
+      let claim: InflightLockHandle | undefined;
+      const declined = (reason: string): PlanFilingLintRepairOutcome => ({ outcome: "declined", reason, checks: [] });
+      if (lintPlanForReview === undefined) return declined("this sweep has no review plan lint");
+      const lint = lintPlanForReview;
+      try {
+        if (await dispatchFixPreflightStandDown(ghLiveState, pr, log)) return declined("the filing is terminal");
+        const live = ghJsonForBuild(["api", `repos/${owner}/${repo}/pulls/${pr.prNumber}`]) as {
+          head: { ref: string; sha: string }; user: { login: string }; title: string; body: string;
+        };
+        if (live.head.sha !== pr.headSha || !isFleetAppAuthor(live.user.login) || !isPlanFilingHead(live.head.ref)) {
+          return declined("the filing head or author changed");
+        }
+        const paths = await fetchPrDiffFilesViaGh(pr.prUrl);
+        claim = acquireInflightLock(inflightDir, fixBranchClaimKey(owner, repo, live.head.ref), { run_id: runId });
+        const materialized = await materializePlanRoundWorktree(config, repoDir, pr.prNumber, pr.headSha);
+        if (!materialized.worktreePath) return declined(materialized.failure?.message ?? "the plan head could not be materialized");
+        const root = materialized.worktreePath;
+        worktreePath = root;
+        // The daemon loop awaits git (W1-T12952): no synchronous spawn here.
+        const git = (args: string[]) => hostWorktreeGitAsync(root, args, { maxBuffer: 1 << 24 });
+        return await repairPlanFilingLint({
+          headSha: pr.headSha,
+          changedShards: async () => paths.filter((path: string) => /^plan\/tasks\.d\/[^/]+\.ya?ml$/.test(path) &&
+            existsSync(join(root, path))),
+          read: async (path) => fs.promises.readFile(join(root, path), "utf8"),
+          write: async (path, text) => fs.promises.writeFile(join(root, path), text),
+          facts: {
+            pathExists: (path) => existsSync(join(root, path)),
+            pathIsDirectory: (path) => fs.statSync(join(root, path), { throwIfNoEntry: false })?.isDirectory() === true,
+          },
+          lint: async () => await lint(root),
+          commit: async (message, written) => {
+            await git(["add", "--", ...written]);
+            await git(["commit", "-m", message]);
+            return (await git(["rev-parse", "HEAD"])).trim();
+          },
+          push: async (sha) => {
+            const fresh = ghJsonForBuild(["api", `repos/${owner}/${repo}/pulls/${pr.prNumber}`]) as { head: { sha: string } };
+            if (fresh.head.sha !== pr.headSha) throw new Error("the filing head moved before the repair push");
+            await gitPushRunBranchForBuild(root, {
+              expectedHeadSha: sha,
+              capture: (file, args) => (deps.planRepairGitImpl ?? defaultGitCaptureAsync)(file, args),
+              exec: async (file, args) => {
+                await (deps.planRepairGitImpl ?? defaultGitCaptureAsync)(file, [...args.slice(0, -1), `HEAD:refs/heads/${live.head.ref}`]);
+              },
+            });
+          },
+        });
+      } catch (error) {
+        return { outcome: "declined", reason: String((error as Error)?.message ?? error), checks: [] };
       } finally {
         try {
           if (worktreePath) await (deps.reviewWorktreeRemoveImpl ?? worktreeRemoveForBuild)(repoDir, worktreePath);
@@ -19967,6 +20038,9 @@ export interface SweepDeps {
   /** W1-T11388: a conflicted machine-judge PR whose ruled record moved on main is withdrawn for a re-judge
    *  (closed, the judge's pending state cleared), never sent to a plan-scoped round machine-author-verify must refuse. */
   withdrawStaleJudgePr?: (pr: OpenPrView) => Promise<{ withdrawn: boolean; reason?: string }>;
+  /** W1-T17000: a fleet plan filing whose only red is its review's lint-plan FAIL gets the draft repair once per head
+   *  ({@link repairPlanFilingLint}); every outcome but `pushed` leaves the pass's escalation as it was. */
+  repairPlanFilingLint?: (pr: OpenPrView) => Promise<PlanFilingLintRepairOutcome>;
   dispatchPlanGateRound?: (pr: OpenPrView) => Promise<{
     outcome: "pushed" | "refused" | "metadata-repaired" | "not-started";
     headSha?: string;
@@ -22477,7 +22551,7 @@ function projectFixReviewChronology(row: Record<string, unknown>): Record<string
   return { step, ts, task_id, head_sha, pr_number, pr_url, review_decision_digest, finding_verified_count, finding_unverified_count };
 }
 const SWEEP_REPAIR_HISTORY_SLICE: EscalationTriageSlice = { holder: "sweep.repair-history",
-  steps: [...SWEEP_REFRESH_STEPS, ...FIX_ROUND_ARCHIVE_STEPS, "fix.scope_amendment", PR_TERMINAL_STEP,
+  steps: [...SWEEP_REFRESH_STEPS, ...FIX_ROUND_ARCHIVE_STEPS, "fix.scope_amendment", PR_TERMINAL_STEP, PLAN_LINT_REPAIR_STEP,
     "fix.progress_judged", "fix.progress_reused", "panel.question_answered", FIX_CI_WAIT_HANDOFF_STEP, "fix.live_round_resumed",
     "review.finding", "review.posted"], project: projectFixReviewChronology };
 const sweepRepairHistoryReaders = new Map<string, EscalationTriageHistoryReader>();
@@ -30743,6 +30817,36 @@ async function runSweepPinned(
         ruleBlockerByIndex.set(prIndex, "awaiting-review");
       }
     }
+    // W1-T17000: a product repository runs no lint-plan CI job, so an expand filing's lint verdict lives only in its review,
+    // which the plan-scoped round below never reads. Its draft repair runs once per head; only a pushed repair waits.
+    if ((disposition === "blocked-fixable" || disposition === "blocked-ambiguous") && pr.isPlanFiling === true &&
+        pr.reviewState === "failure" && pr.unmetCriteria.length === 0 && !isBlockedCi(pr) && !deps.dryRun &&
+        deps.repairPlanFilingLint !== undefined && isPlanFilingHead(pr.headRefName) &&
+        reviewFailNamesPlanLint(pr.reviewSummary) && deps.repairAdmissionSurface !== "light" &&
+        (deps.actionable?.(disposition, pr) ?? true) && !planLintRepairTriedAtHead(ledgerLines, pr.prNumber, pr.headSha) &&
+        // The live file rotates: the once-per-lineage bound also reads the archives, and an incomplete read repairs nothing.
+        await (async () => {
+          if (deps.readLedger !== undefined) return true;
+          const archived = await readRepairArchive();
+          return archived !== undefined && !planLintRepairTriedAtHead(archived, pr.prNumber, pr.headSha);
+        })()) {
+      let repairOutcome: PlanFilingLintRepairOutcome;
+      try {
+        repairOutcome = await deps.repairPlanFilingLint(pr);
+      } catch (error) {
+        repairOutcome = { outcome: "declined", reason: `the repair threw: ${String((error as Error)?.message ?? error)}`, checks: [] };
+      }
+      appendLine(deps.ledgerPath, { run_id: deps.runId, task_id: pr.taskId ?? "SWEEP", step: PLAN_LINT_REPAIR_STEP,
+        pr_number: pr.prNumber, head_sha: pr.headSha, outcome: repairOutcome.outcome,
+        checks: repairOutcome.checks, ...(repairOutcome.outcome === "pushed"
+          ? { pushed_head_sha: repairOutcome.headSha, repaired: repairOutcome.repaired }
+          : { reason: repairOutcome.reason }) });
+      if (repairOutcome.outcome === "pushed") {
+        disposition = "wait";
+        reason = `plan filing lint repaired (${repairOutcome.checks.join(", ")}) and pushed as ${repairOutcome.headSha.slice(0, 10)} — awaiting its review`;
+        ruleBlockerByIndex.set(prIndex, "awaiting-review");
+      }
+    }
     // W1-T5543: fleet filings have their own plan surface; the code rung still never owns one.
     if (planConflictRound || (disposition === "blocked-fixable" && isBlockedCi(pr) && pr.isPlanFiling === true)) {
       const pendingJudgment = judgedUnavailable.get(pr.prNumber);
@@ -31219,9 +31323,14 @@ async function runSweepPinned(
       // coverage now picks a split of what it covers or a close and rebuild, never a fix round the fix lane stands down on.
       const designCoverage = designQuestion === undefined || terminalDesignHold?.mainAdoption === true ? undefined
         : designHoldCoverage(terminalDesignHold?.producer);
+      // W1-T16958: the post-review arm's own dedup rule, read here so the remedy never hands review a head it will not re-post.
+      const parkedReviewKey = reviewOutcomeKeyForPr(pr);
+      const reviewDelivered = deliveredKeyReviewDecision(pr, prior.reviewDelivered.has(parkedReviewKey), ledgerLines,
+        parkedReviewKey).dedups;
       const facts = await parkedPrFacts(pr, { redChecks: redCheckNames(pr).filter(r => !r.startsWith("review:")),
         ...(designQuestion === undefined ? {} : { designQuestion }), ...(designCoverage === undefined ? {} : { designCoverage }),
-        fixModelOrder: policy.fixModelOrder ?? DEFAULT_FIX_MODEL_ORDER, planLintRetryEligible: planLintRetryEligibleAtHead(pr, ledgerLines) },
+        fixModelOrder: policy.fixModelOrder ?? DEFAULT_FIX_MODEL_ORDER, planLintRetryEligible: planLintRetryEligibleAtHead(pr, ledgerLines),
+        ...(reviewDelivered ? { reviewDelivered } : {}) },
       ledgerLines, deps.parkedPr);
       const holdCause = standDownHold === undefined ? undefined : "open-escalation";
       const cause = designQuestion !== undefined ? "needs-design" : pr.isPlanFiling === true ? "plan-gate"
