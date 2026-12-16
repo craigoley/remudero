@@ -196,7 +196,7 @@
     {
       "path": "docs/audits/stale-proof-refusal-recon.md",
       "title": "W1-T13194 stale proof refusal",
-      "summary": "Refused proof: The opener escalation for November run `W1-T13194-1795269598459` at `50edd266f3` records `grep: W1-T13194 criterion 2 in test/containment.test.t…",
+      "summary": "Refused proof: The reviewer's host ledger check found zero `pr.open_refused` or `fix.refused` rows for December run `W1-T13194-1796742015744`. The ledger recor…",
       "grepHint": "W1-T13194 stale proof refusal"
     },
     {
