@@ -11,36 +11,47 @@ Files in scope: docs/forensics/followup-w1-t13590-task-record.md
 
 ## Finding
 
-W1-T13590's task record is **absent from origin/main**. No origin/main path or blob SHA exists to report.
+W1-T13590's task record **exists**. It is on `origin/main` of the private ops catalog, not of this repository:
 
-Because the record is not on origin/main, the search below was extended to the other local refs. It found no task-record path for W1-T13590 in any ref searched. The record is therefore recorded as absent from every ref that was searched. This is a local-ref result; see the limits section.
+- Path: `plan/tasks.d/W1-T13590-flow-awaiting-ci-checks-pending-24m-60m-ceiling.yaml`
+- Blob SHA: `3e05f304ce2a807cb00e940c30060e8616ddb5d6`
+- Catalog commit read: `6c6e1fa7a8607ff950abb0b1713d4be7d8a53e45`
+- The shard's `id:` is `W1-T13590`, and its `status:` is `merged`.
+
+The record is **absent from this repository**: no branch on its `origin` holds it. That is expected for a task
+filed in the ops catalog, and it is not a sign that the record was lost or never filed.
+
+The task itself is finished. Its change merged to this repository's `main` as `ab945194a4` (#21809), whose
+commit carries the `Remudero-Task: W1-T13590` trailer.
 
 ## origin/main ref search performed
 
-Local `origin/main` resolved to `a722a3aa759863b6fb6cdd1b089ce2c44ecf163f`.
+Both repositories were fetched on 2026-12-16 before the search.
 
-1. Path search of the origin/main tree for `13590`:
-   `git ls-tree -r --name-only origin/main | grep -i 13590`
-   Result: no matching path.
-2. Plan-tree content search of origin/main for the task ID:
-   `git grep -c -I -E 'W1-T13590|13590' origin/main -- plan`
-   Result: no match in `plan/tasks.yaml` or `plan/tasks.d/`.
-3. Task-record file listing of origin/main:
-   `git ls-tree origin/main -- plan/tasks.yaml plan/tasks.d`
-   Result: `plan/tasks.yaml` (blob `4f7b11c7c694a482e077db0e692abc5874cf6611`) and the `plan/tasks.d` tree were present; neither contains the task ID.
-4. Path search of every local ref tree (`refs/remotes`, `refs/heads`, `refs/rmd-dispatch`, `refs/tags`):
-   `git ls-tree -r --name-only <ref> | grep 13590` for each ref.
-   Result: no path hit in any ref.
-5. History search across all refs:
-   `git log --all --oneline -S 'W1-T13590' -- plan`
-   Result: three commits mention the ID in plan-related history, none of which adds a task record file. They are `ab945194a4` and `4196108a8c` (both touch `src/lib/sweep.ts` and a sweep test, not `plan/`) and `3e060afa71` (touches two other task records). The `-S` hits are references, not a record.
-6. Named-ref check: local `refs/rmd-dispatch/W1-T13590` exists and has an empty tree, so it holds no task record.
+This repository, with `origin/main` at `81bfe1c27603f47c3fa14a395748a2904b397af6` (equal to
+`git ls-remote origin refs/heads/main` at the time):
 
-## Limits of this finding
+1. Path search of `plan/` on every remote-tracking branch, including `origin/main`:
+   `git ls-tree -r --name-only <ref> -- plan | grep W1-T13590`
+   Result: no match on any of the 85 refs searched. As a control, 80 of them list other `plan/tasks.d/W1-T…`
+   shards, so the search did read task records.
+2. Content search of `origin/main` for the record's own id line:
+   `git grep -c 'id: W1-T13590' origin/main -- plan`
+   Result: no match.
 
-- The remote was queried with `git ls-remote origin refs/heads/main`, which returned `bc4ad8a62236b9982a27ce02a5a17c44940fcc81`. This differs from local `origin/main` (`a722a3aa…`). The remote tree was not enumerated, so the absence claim covers local refs only and does not cover the newer remote `main`.
-- The search used local refs, not a fresh fetch. Fetching was not done, so refs were not moved.
+The ops catalog, with `origin/main` at `6c6e1fa7a8607ff950abb0b1713d4be7d8a53e45`:
 
-## Escalation
+3. Path search of its `origin/main`:
+   `git ls-tree origin/main plan/tasks.d/ | grep W1-T13590`
+   Result: one match, the path and blob SHA above.
 
-Per the task design, no task record was created or edited. The record is absent from origin/main and from the searched local refs. The operator should decide whether the record was never filed, lives on a remote ref newer than the local fetch, or should be re-filed from the operator checkout.
+## Why the first search missed it
+
+A worker's checkout holds this repository only. An earlier version of this note searched that checkout's local
+refs and concluded that the record was absent. The ops catalog is private, and the worker could not read it, so
+the search could not have found the record. A search of this repository alone cannot show that a task has no
+record.
+
+## Outcome
+
+No task record was created or edited. Nothing needs to be re-filed.
