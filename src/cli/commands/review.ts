@@ -692,6 +692,20 @@ export async function unclassifiedHoldRecorded(ledgerPath: string | undefined, h
  * A fresh read-only worker in a disposable checkout may downgrade via {@link parseReviewerVerdicts}.
  * Spawn failures, including the Field Finding 12 self-updater race, leave the floor in force. */
 
+/** W1-T16994: the {@link armIfVerdictPermitsAsync} context of one reviewed head, the same for a fresh verdict and a replayed one.
+ *  The arm itself reads this head's `review.posted` row, refuses a capped or non-success verdict, and re-reads the live head. */
+function reviewedHeadArmContext({ owner, repo, runId, reviewAttemptId, ...head }: {
+  owner: string; repo: string; prUrl: string; taskId: string; headSha: string; ledgerPath: string; headRefName?: string;
+  log: (step: string, extra?: Record<string, unknown>) => void; runId: string; reviewAttemptId?: string; repoMode?: "shadow" | "live";
+}): Parameters<typeof armIfVerdictPermitsAsync>[1] {
+  return { ...head,
+    // W1-T13698: a shadow instance reviews and posts exactly as live does, but arms and merges nothing —
+    // the arm refuses it (`automerge.shadow_refused`), as the sweep's does.
+    repoMode: head.repoMode ?? instanceMode(`${owner}/${repo}`, readInstanceRegistryText(repoRoot)),
+    readChecksGreenReviewed: (_url: string, sha: string) => readChecksGreenReviewedAtHead(owner, repo, sha),
+    ownReviewRunIds: reviewOwnRunIds(runId, reviewAttemptId) };
+}
+
 /** W1-T11163 — this head's required checks green (branch protection's own list) and its review success, read fresh. */
 export async function readChecksGreenReviewedAtHead(
   owner: string,
@@ -3278,12 +3292,8 @@ export async function runReview(host: ReviewCommandHost, args: {
   phases.armStart = systemClock.now();
   reappendLostReviewPosted({ ledgerPath: args.ledgerPath, runId: args.runId, headSha, decisionDigest, prUrl,
     row: reviewPostedRow, log, say });
-  // W1-T13698: a shadow instance reviews and posts exactly as live does, but arms and merges nothing —
-  // the arm refuses it (`automerge.shadow_refused`), as the sweep's does.
-  const repoMode = args.repoMode ?? instanceMode(`${owner}/${repo}`, readInstanceRegistryText(repoRoot));
-  const armCtx = { prUrl, taskId: task.id, headSha, ledgerPath: args.ledgerPath, headRefName: args.headRefName, log, repoMode,
-    readChecksGreenReviewed: (_url: string, head: string) => readChecksGreenReviewedAtHead(owner, repo, head),
-    ownReviewRunIds: reviewOwnRunIds(args.runId, args.reviewAttemptId) };
+  const armCtx = reviewedHeadArmContext({ owner, repo, prUrl, taskId: task.id, headSha, ledgerPath: args.ledgerPath,
+    headRefName: args.headRefName, log, runId: args.runId, reviewAttemptId: args.reviewAttemptId, repoMode: args.repoMode });
   // W1-T9549: AWAITED. The daemon runs this review (`trackInFlightReview`), so the arm's gh and git leave its loop free.
   await armIfVerdictPermitsAsync(verdict, armCtx, { arm: args.arm });
   await landFindings(false);
@@ -3547,6 +3557,9 @@ export interface ReviewCommandDeps {
   /** W1-T14195: the mover-removal read; the real two-repository read by default. */
   readMoverRemoval?: typeof readMoverRemoval;
   disarm?: (prUrl: string) => DisarmOutcome | void;
+  /** W1-T16994: the review's arm and instance mode, for a fresh and a replayed pass alike; the live ones by default. */
+  arm?: (prUrl: string, taskId: string) => ArmOutcome | Promise<ArmOutcome>;
+  repoMode?: "shadow" | "live";
   onPhase?: (phase: string) => void;
   planLintRetryHead?: string;
   /** Bounded admission identity, separate from the existing worker/run and ownership conventions. */
@@ -4738,6 +4751,8 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
             ...(calibrationCase ? { calibrationCase: true } : {}),
             ...(recordedDecision !== undefined ? { recordedDecision } : {}),
             opsCatalogApi: deps.taskLookup?.api,
+            ...(deps.arm === undefined ? {} : { arm: deps.arm }),
+            ...(deps.repoMode === undefined ? {} : { repoMode: deps.repoMode }),
           }), join(config.root, "state", "inflight")),
         ),
       baseProof?.baseIsGrepTree ? (_repo, tree) => rmSync(tree, { recursive: true, force: true }) : undefined,
@@ -4868,6 +4883,13 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
       }
       // W1-T11151: a restored, confirmed or refused replay is terminal; only a restore whose publication threw holds its slot.
       if (!restorePoster.failed()) (deps.onPhase ?? reportReviewPhase)("posted");
+      // W1-T16994: the first review's arm can fail for a reason that clears by itself (#22367: the security scan had not
+      // reported). Re-running the review is the retry, so a pass this replay published or confirmed tries the arm again.
+      if (replayStatusAction !== undefined && !verdict.verdictWithheld) {
+        await armIfVerdictPermitsAsync(verdict, reviewedHeadArmContext({ owner, repo, prUrl: view.url, taskId: reviewKey,
+          headSha: view.headRefOid, ledgerPath, headRefName: view.headRefName, log, runId, reviewAttemptId, repoMode: deps.repoMode }),
+          { arm: deps.arm });
+      }
     }
 
     console.log(
