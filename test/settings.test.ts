@@ -474,6 +474,24 @@ test("SDK 0.3.310: sandbox.allowNestedUserNamespaces true is refused by name, wh
   assert.doesNotThrow(() => validateWorkerSettings(withNested(false)));
 });
 
+test("W1-T17110 criterion 1: sandbox.allowNewRepositories true is refused by name, while false is accepted", () => {
+  const withNew = (value: boolean) => ({ ...GOOD, sandbox: { ...GOOD.sandbox, allowNewRepositories: value } });
+  assert.throws(
+    () => validateWorkerSettings(withNew(true)),
+    (e: unknown) => e instanceof WorkerSettingsError && /`sandbox\.allowNewRepositories` must not be true/.test((e as Error).message),
+  );
+  assert.doesNotThrow(() => validateWorkerSettings(withNew(false)));
+});
+
+test("W1-T17110 criterion 2: sandbox.allowManagedExcludedCommandsOnly is a known key and does not open excludedCommands", () => {
+  const managed = { ...GOOD.sandbox, allowManagedExcludedCommandsOnly: true };
+  assert.doesNotThrow(() => validateWorkerSettings({ ...GOOD, sandbox: managed }));
+  assert.throws(
+    () => validateWorkerSettings({ ...GOOD, sandbox: { ...managed, excludedCommands: ["gh *"] } }),
+    (e: unknown) => e instanceof WorkerSettingsError && /excludedCommands/.test((e as Error).message),
+  );
+});
+
 test("W1-T14821 the schema marker follows the SandboxSettings alias to a renamed declaration", () => {
   const renamed = [
     "declare const PublishedSandboxSettingsSchema: () => z.ZodObject<{",
