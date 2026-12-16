@@ -1232,6 +1232,12 @@
       "grepHint": "Fix-lane fixture clocks and the 14-day abandonment rule"
     },
     {
+      "path": "docs/recon/fix-push-failed-lease-correlation.md",
+      "title": "Historical fix.push_failed correlation with the retained-commit lease defect",
+      "summary": "The original five failures remain unresolved; the retained-commit lease mechanism is established.",
+      "grepHint": "Historical fix.push_failed correlation with the retained-commit lease defect"
+    },
+    {
       "path": "docs/recon/human-gate-projection.md",
       "title": "One actionable human-gate projection, with the Inbox as its front door (W1-T5021)",
       "summary": "STATUS: design only. Nothing here is implemented, and no `src/` file changes in this task. The child",
