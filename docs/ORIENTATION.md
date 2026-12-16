@@ -455,3 +455,6 @@ A	test/inbox/a-runs-token-spend-is-attributed-to-named-waste-patterns.test.ts
   them against the pairs it appended last time and publish the overlap; a count computed over an
   un-deduplicated credit list states a batch schedule, never work. [RETRO-1789332224777; DR-30;
   P70; 2026-09-13]
+- W1-T15819 was ledger-credited through pull request 21947.
+  - W1-T15819 acceptance criteria: carried by test/plan/a-campaign-fans-one-spec-out-into-one-task-per-managed-repo.test.ts, whose four tests cover selector resolution minus opt-outs, the shadow pass naming shards while filing none, the shadow pass reading the real profile table by default, and the progress projection reporting each repo state.
+  - plan shard absent from this checkout: the T15819 record lookup is answered as already-satisfied; no rebuild and no re-dispatch; the record is reached through git history, not a dispatch path.
