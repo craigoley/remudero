@@ -455,5 +455,7 @@ floor re-reads the head.
 
 The counts. Each tick adds `head_reads_made`, `head_reads_skipped` and, when skips were off,
 `head_reads_unguarded` (the reason, kept until taken even when a later tick is guarded) to
-`state/github-head-reads.json`. `sweep.summary` takes them,
+`state/github-head-reads.json`. `heads_in_view` is the count of open PR heads in the newest
+open-PR list read: it is replaced on each read, never summed, and absent until a list is read
+since `sweep.summary` last took the counts. `sweep.summary` takes them,
 so the existing per-sweep row carries them and no new ledger step is written.
