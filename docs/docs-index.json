@@ -188,6 +188,12 @@
       "grepHint": "Scout test-only rewrite gap: bounded diagnosis"
     },
     {
+      "path": "docs/audits/scout-trailing-window-census.md",
+      "title": "Census the scout's trailing-window failure rows and task-citation coverage through the authorized ledger reader",
+      "summary": "The daemon's authorized ledger export yielded 19,053 scout-eligible rows across 120 steps.",
+      "grepHint": "Census the scout's trailing-window failure rows and task-citation coverage through the authorized ledger reader"
+    },
+    {
       "path": "docs/audits/w1-t14642-ops-record-verdict.md",
       "title": "W1-T14642 ops-catalog verdict",
       "summary": "",
@@ -596,6 +602,12 @@
       "grepHint": "W1-T7898 follow-up: actual repairs for PRs 10578, 10628 and 10671"
     },
     {
+      "path": "docs/forensics/foreign-task-quiet-admission.md",
+      "title": "Foreign-task quiet-admission hold",
+      "summary": "The live cause is indeterminate: the available source and public PR evidence do not identify",
+      "grepHint": "Foreign-task quiet-admission hold"
+    },
+    {
       "path": "docs/forensics/fs-race-safe.md",
       "title": "fs-race-safe.ts forensics",
       "summary": "The measured forensics, incident narratives and design arguments removed from",
@@ -624,6 +636,18 @@
       "title": "Forensics: src/lib/github-event-wake.ts",
       "summary": "Every measured fact, incident and design argument the comments in `src/lib/github-event-wake.ts`",
       "grepHint": "Forensics: src/lib/github-event-wake.ts"
+    },
+    {
+      "path": "docs/forensics/heartbeat-shift-control.md",
+      "title": "Shifted heartbeat control: failure not reproduced",
+      "summary": "The heartbeat suite passes at every requested shift on the inspected HEAD; no failing assertion or defect class can be established from these runs.",
+      "grepHint": "Shifted heartbeat control: failure not reproduced"
+    },
+    {
+      "path": "docs/forensics/held-unpublished-retirement-conflict.md",
+      "title": "Held worktrees with unpublished commits",
+      "summary": "The Azure janitor can retire an unpublished worktree despite its keep-in-place rule.",
+      "grepHint": "Held worktrees with unpublished commits"
     },
     {
       "path": "docs/forensics/held-worktree-retirement-record.md",
@@ -1040,10 +1064,22 @@
       "grepHint": "W1-T11043 record location"
     },
     {
+      "path": "docs/forensics/w1-t14038-runreview-hang.md",
+      "title": "W1-T14038 runReview hang in the worker sandbox",
+      "summary": "All four unmodified criteria passed. An injected HTTP 502 froze the terminal status retry after the fixture's last mock-clock tick.",
+      "grepHint": "W1-T14038 runReview hang in the worker sandbox"
+    },
+    {
       "path": "docs/forensics/w1-t15181-core-shed-table.md",
       "title": "Core memory-shed incident replay, 2026-11-26–27 UTC",
       "summary": "The retained core ledger extract contains 1,261 loop-lag rows and no shed or shed-held rows in the incident window.",
       "grepHint": "Core memory-shed incident replay, 2026-11-26–27 UTC"
+    },
+    {
+      "path": "docs/forensics/w1-t15414-record-absence.md",
+      "title": "W1-T15414 plan record provenance",
+      "summary": "Cause class — never reached origin/main of the public implementation repository.",
+      "grepHint": "W1-T15414 plan record provenance"
     },
     {
       "path": "docs/forensics/w1-t15495-record-custody.md",
@@ -1056,6 +1092,12 @@
       "title": "W1-T16152 follow-up: authoritative task record and resolution",
       "summary": "This checkout holds no plan record for W1-T16152; its authoritative record is held in the configured ops catalog.",
       "grepHint": "W1-T16152 follow-up: authoritative task record and resolution"
+    },
+    {
+      "path": "docs/forensics/w1-t16179-record-provenance.md",
+      "title": "W1-T16179 task record provenance",
+      "summary": "W1-T16179 was filed in the ops catalog, where it remains under its original ID.",
+      "grepHint": "W1-T16179 task record provenance"
     },
     {
       "path": "docs/forensics/w1-t9930-blocked-inflight-attribution.md",
@@ -1220,6 +1262,12 @@
       "grepHint": "W1-T9157 ratification documentation placeholder"
     },
     {
+      "path": "docs/recon-w1-t16098-record-lookup.md",
+      "title": "W1-T16098 task record lookup",
+      "summary": "No W1-T16098 task record exists in the plan history reachable from origin/main.",
+      "grepHint": "W1-T16098 task record lookup"
+    },
+    {
       "path": "docs/recon/W1-T13561-task-record.md",
       "title": "W1-T13561 task record",
       "summary": "Authoritative record: `craigoley/remudero-ops` at commit `a555c972d2ddab5d658862aba39a81c90f331542`, path `plan/tasks.d/W1-T13561-flow-awaiting-ci-checks-pendi…",
@@ -1242,6 +1290,12 @@
       "title": "Fix-lane fixture clocks and the 14-day abandonment rule",
       "summary": "Two November 14 literals supply PR activity on this snapshot. Both sweeps use an injected clock set to the same instant as the activity.",
       "grepHint": "Fix-lane fixture clocks and the 14-day abandonment rule"
+    },
+    {
+      "path": "docs/recon/fix-push-failed-lease-correlation.md",
+      "title": "Historical fix.push_failed correlation with the retained-commit lease defect",
+      "summary": "The original five failures remain unresolved; the retained-commit lease mechanism is established.",
+      "grepHint": "Historical fix.push_failed correlation with the retained-commit lease defect"
     },
     {
       "path": "docs/recon/human-gate-projection.md",
@@ -1350,6 +1404,12 @@
       "title": "W1-T11038 record location",
       "summary": "Outcome: private ops catalog. The record is in `craigoley/remudero-ops` at",
       "grepHint": "W1-T11038 record location"
+    },
+    {
+      "path": "docs/recon/w1-t14038-criterion-3-hang.md",
+      "title": "W1-T14038 criterion 3 hang comparison",
+      "summary": "The bounded local run and three inspected main-branch CI executions finished successfully; the reported hang did not reproduce in this checkout.",
+      "grepHint": "W1-T14038 criterion 3 hang comparison"
     },
     {
       "path": "docs/recon/w1-t14645-record-location.md",
@@ -1490,6 +1550,12 @@
       "grepHint": "Run-child scope grounding for W1-T15005"
     },
     {
+      "path": "docs/research/sd-pam-census-undecidable.md",
+      "title": "Does systemd’s (sd-pam) member block the orphan-session census?",
+      "summary": "The availability check ran on 2026-12-16 from 16:07:36 to 16:08:16 UTC.",
+      "grepHint": "Does systemd’s (sd-pam) member block the orphan-session census?"
+    },
+    {
       "path": "docs/research/triage-relint-unavailable-census.md",
       "title": "Triage relint-unavailable census",
       "summary": "The seven-day replay contains 16 triage rows and one plan row, all caused by deterministic plan validation errors. Moving the seven-day window from the scout r…",
@@ -1508,16 +1574,34 @@
       "grepHint": "Review-reuse follow-up (W1-T14745)"
     },
     {
+      "path": "docs/research/w1-t16036-incomplete-precheck-and-suite-run.md",
+      "title": "Trace the incomplete census precheck and affected-suite run",
+      "summary": "The original run's cause remains unresolved: its command, verified suite list,",
+      "grepHint": "Trace the incomplete census precheck and affected-suite run"
+    },
+    {
       "path": "docs/research/w1-t16172-authoritative-task-record.md",
       "title": "W1-T16172 authoritative task record",
       "summary": "The authoritative W1-T16172 task record is in the `craigoley/remudero-ops` catalog.",
       "grepHint": "W1-T16172 authoritative task record"
     },
     {
+      "path": "docs/research/w1-t9071-sandbox-recycle-action-failure.md",
+      "title": "W1-T9071 sessions-action test failure in the sandbox",
+      "summary": "CAUSE: `rsync` was missing from the sandbox's `PATH`. The action printed `codex-sessions-to-data-disk: FAILED: copy into <fixture>/data-disk/codex-sessions` an…",
+      "grepHint": "W1-T9071 sessions-action test failure in the sandbox"
+    },
+    {
       "path": "docs/research/what-core-holds-for-one-operator.md",
       "title": "What public core holds for one operator, who reads it, and where it moves",
       "summary": "Recon for W1-T13729. Read at core `origin/main` eb79fd765. Nothing was changed, filed or pushed.",
       "grepHint": "What public core holds for one operator, who reads it, and where it moves"
+    },
+    {
+      "path": "docs/research/worker-preference-assignment-scope.md",
+      "title": "Worker-preference assignment scope",
+      "summary": "The preference-to-assignment path is built; the harvested scope item needs no further worker change.",
+      "grepHint": "Worker-preference assignment scope"
     },
     {
       "path": "docs/reservation-backed-skill-eval.md",
@@ -1602,6 +1686,12 @@
       "title": "W1-T14048 acceptance proof and test title comparison",
       "summary": "The repository-native ops-catalog lookup is unreadable in this worker environment;",
       "grepHint": "W1-T14048 acceptance proof and test title comparison"
+    },
+    {
+      "path": "docs/w1-t14215-vs-w1-t14617.md",
+      "title": "Ops task shard reads in W1-T14215 and W1-T14617",
+      "summary": "W1-T14215 was filed first and merged second. Its snapshot binding still matters when ops main advances between lookup and shard read.",
+      "grepHint": "Ops task shard reads in W1-T14215 and W1-T14617"
     },
     {
       "path": "docs/worker-mcp-isolation.md",

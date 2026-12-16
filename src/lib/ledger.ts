@@ -701,6 +701,8 @@ export function isDispatchPickWait(value: unknown): value is number {
   return typeof value === "number" && Number.isFinite(value) && value >= 0;
 }
 
+export const RETIRED_LEDGER_STEPS: ReadonlySet<string> = new Set(["pr.rehome.started", "pr.rehomed"]);
+
 /** Deciding readers' steps: retain through rotation, bounded by MAX_RETAINED_LINES_PER_STEP.
  * Trap: forgetting these rows resets breakers/dedup; entries name readers and consequences.
  * Display history uses RENDER_RELEVANT_LEDGER_STEPS; daemon.boot/deploy.* heartbeats instead
@@ -2355,21 +2357,27 @@ export function rotateLedger(
     const own = opts.retainedSteps ?? DECISION_RELEVANT_LEDGER_STEPS;
     const shared = readRetainedSteps(path);
     const record = shared.status === "ok" ? shared.record : undefined;
-    const missing = (record?.steps ?? []).filter((step) => !own.has(step)).sort();
+    const missing = (record?.steps ?? []).filter((step) => !own.has(step) && !RETIRED_LEDGER_STEPS.has(step)).sort();
+    const retiredNamed = (record?.steps ?? []).filter((step) => !own.has(step) && RETIRED_LEDGER_STEPS.has(step)).sort();
+    const skipRecarry = missing.length === 0 && retiredNamed.length > 0;
     if (missing.length > 0 && fsDeps.statSize(path) <= ceilingBytes * LEDGER_ROTATION_BACKSTOP_MULTIPLIER) {
       deferStaleRotation(path, record!, missing, opts.now);
       return { rotated: false, deferredMissingSteps: missing };
     }
     const result = rotateLedgerLocked(path, ceilingBytes, archiveFsDeps, opts.now, {
       retained: new Set([...own, ...(record?.steps ?? [])]),
-      current: missing.length === 0,
+      current: missing.length === 0 && !skipRecarry,
       record,
       unreadable: shared.status === "unreadable",
     }, opts.beforeRename);
     if (result.rotated) {
-      const steps = [...new Set([...own, ...(record?.steps ?? [])])].sort();
+      const steps = [...new Set([...own, ...(record?.steps ?? [])])].filter((step) => !RETIRED_LEDGER_STEPS.has(step) || own.has(step)).sort();
       const lastFullRotationMs = missing.length === 0 ? systemClock.now() : record?.lastFullRotationMs;
       writeFileAtomic(ledgerRetainedStepsPath(path), JSON.stringify({ steps, lastFullRotationMs, lastDeferral: record?.lastDeferral }));
+      if (skipRecarry) {
+        appendFileSync(path, rotationRow("ledger.recarry_skipped", { retired_steps: retiredNamed, last_full_rotation_ms: record?.lastFullRotationMs ?? null },
+          opts.now ? opts.now().toISOString() : systemClock.iso()));
+      }
     }
     return result;
   } finally {

@@ -166,7 +166,7 @@ import {
   originPlanBlobs, planAtRevisionAsync, planBlobsAtRevision, planSyncGitRunnerAsync,
   readOriginShardsAtRefAsync, shardListingArgs, shardPathsFromListing, shardReadFailure, tickReadProducer,
   type GitRunnerAsync, type PlanRevision, type PlanRevisionStore, type RevisionLoad,
-  type TickReadFacts, type TickReadInput, type TickReadRequest,
+  type DispatchReadPurpose, type TickReadFacts, type TickReadInput, type TickReadRequest,
 } from "./lib/tick-read-worker.js";
 export {
   GitFetchError, PLAN_SYNC_GIT_TIMEOUT_MS, PlanSyncGitTimeoutError, createPlanRevisionStore,
@@ -28866,22 +28866,22 @@ export function tickReadReverificationDeps(tickRead: Pick<TickReadFacts, "merged
 
 export function buildDaemonReadRefresher(options: {
   read: (input: { plan: Plan; previousProjection?: Array<[string, StatusProjection]> }) => Promise<ReadGeneration<TickReadFacts>>;
-  readForCatalogReselection?: (input: { plan: Plan; previousProjection?: Array<[string, StatusProjection]> }) => Promise<ReadGeneration<TickReadFacts>>;
+  readForDispatch?: (input: { plan: Plan; previousProjection?: Array<[string, StatusProjection]>; purpose: DispatchReadPurpose }) => Promise<ReadGeneration<TickReadFacts>>;
   plan: () => Plan;
   previous: () => Map<string, StatusProjection> | undefined;
   invalidate: () => void;
-  publish: (snapshot: ReadGeneration<TickReadFacts>, purpose?: "catalog-reselection") => void;
+  publish: (snapshot: ReadGeneration<TickReadFacts>, purpose?: DispatchReadPurpose) => void;
   ledgerPath: string;
   statusPath: string;
   log: (step: string, extra?: Record<string, unknown>) => void;
   /** W1-T14644: told where this read's projection spent its time; a read that measured nothing tells nothing. */
   observePhases?: (phases: ProjectPlanPhases) => void;
-}): (plan?: Plan, purpose?: "catalog-reselection") => Promise<MergedSet> {
+}): (plan?: Plan, purpose?: DispatchReadPurpose) => Promise<MergedSet> {
   return async (plan = options.plan(), purpose) => {
-    if (purpose !== "catalog-reselection") options.invalidate();
+    if (purpose === undefined) options.invalidate();
     const previous = options.previous();
-    const read = purpose === "catalog-reselection" ? options.readForCatalogReselection ?? options.read : options.read;
-    const snapshot = await read({ plan, previousProjection: previous ? [...previous] : undefined });
+    const input = { plan, previousProjection: previous ? [...previous] : undefined };
+    const snapshot = await (purpose !== undefined && options.readForDispatch ? options.readForDispatch({ ...input, purpose }) : options.read(input));
     if (snapshot.facts.projectionPhases) options.observePhases?.(snapshot.facts.projectionPhases);
     // A speculative catalog read supplies eligibility for this selection, without publishing durable status or credit.
     if (purpose !== "catalog-reselection") {

@@ -163,6 +163,9 @@ export interface FixProgressInput {
     scopeAmendmentsMerged?: number;
     /** Rounds whose scope amendment is still open: a wait on that PR, not a failed attempt. */
     scopeAmendmentsPending?: number;
+    /** W1-T17083: how many rounds ran before the task's record was amended and its hold released, while no round has been
+     *  dispatched since: every one of them worked on the old record. Present only then, so it ends with the next round. */
+    recordAmendedAfterRounds?: number;
     /** W1-T9618: rounds whose commit never reached the remote (`fix.done` subtype push_failed). Each is also a
      *  no-op round; a count that keeps growing is a push path that is broken, not a worker that needs another try. */
     pushFailedRounds?: number;
@@ -470,6 +473,7 @@ export function buildFixProgressInput(facts: {
     if (row.step === PR_TERMINAL_STEP && typeof row.state === "string") terminal.set(Number(row.pr_number), row.state);
   }
   let capacity: Record<string, unknown> | undefined;
+  let roundsBeforeAmendment = 0;
   // A finding's lineage_key, and beside it the anchor identity (criterion, path, evidence digest) when its anchor was verified.
   const findingKeys = new Map<string, Map<string, string | undefined>>();
   const headOrder = new Map<string, number>();
@@ -509,6 +513,11 @@ export function buildFixProgressInput(facts: {
       if (refused) round.scopeAmendment = { number, state: "refused" };
       else if (number !== undefined && ["created", "resumed", "branch_update_requested", "scope_amendment"].includes(String(row.outcome ?? row.kind)))
         round.scopeAmendment = { number, state: "pending" };
+    } else if (row.step === "sweep.contract_amended.refresh") {
+      // Only a release names the revision its hold stood on; an ops scope refresh writes this step without one. Any
+      // outcome but "updated" left the branch as it was, "head-moved" included: GitHub refused that update.
+      const heldUnder = stringValue(row.escalated_under) ?? stringValue(row.escalated_under_semantic);
+      if (heldUnder !== undefined && row.outcome === "updated") roundsBeforeAmendment = rounds.length;
     } else if (row.step === "review.finding" && !facts.omitFindingSignals) {
       const key = stringValue(row.lineage_key);
       if (head === undefined || key === undefined) continue;
@@ -582,6 +591,7 @@ export function buildFixProgressInput(facts: {
   const pending = rounds.filter(r => r.scopeAmendment?.state === "pending").length;
   if (merged > 0) signals.scopeAmendmentsMerged = merged;
   if (pending > 0) signals.scopeAmendmentsPending = pending;
+  if (roundsBeforeAmendment > 0 && roundsBeforeAmendment === rounds.length) signals.recordAmendedAfterRounds = roundsBeforeAmendment;
   const pushFailed = rounds.filter(r => r.completed && notLanded(r)).length;
   if (pushFailed > 0) signals.pushFailedRounds = pushFailed;
   if (pendingChecks.length > 0) signals.pendingChecks = pendingChecks.length;

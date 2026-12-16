@@ -2,7 +2,8 @@
 
 The measured forensics, incident narratives and design arguments removed from
 `src/lib/task-id-reservation.ts` when its comments were compacted to the plain-language standard.
-Every block below is the removed text verbatim, nothing else changed. Headings name the symbol or
+The historical blocks below are the removed text verbatim. The final investigation section records
+the current plan-repair reservation destination separately. Historical headings name the symbol or
 section the text explained; the code keeps a one-line `// Why:` (or, inside a JSDoc block, `Why:`)
 pointer where the history mattered. CLAUDE.md's own "Plan and task hygiene" section already records
 the contested-reservation rule (a contested reservation is never deleted and an unfiled one is
@@ -331,3 +332,102 @@ from the module header rather than retold here. Base revision: `origin/main` at
  * as it is not one for {@link reserveTaskIdBlock}'s unused-but-reserved local ids (design (iii)).
  */
 ```
+
+## plan-repair reservation destination
+
+This investigation describes the checkout inspected for this record, rather than the historical
+base revision above. File and line references below identify the inspected implementations;
+symbols remain the navigation anchors when lines move. No source, test or plan file is changed.
+
+**Answer:** the renumber reservation can target the plan destination's origin when the swept PR
+belongs to that repository. It does not select that origin from the destination configuration:
+it reserves through the swept PR's worktree. For a PR in any other managed repository it targets
+that other repository's origin. This establishes routing, not successful remote acceptance;
+credentials, network access and permission to create `refs/rmd-id/*` still govern success.
+No remote write probe was made.
+
+### Reservation producer and destination
+
+- `src/lib/sweep.ts:3370-3371` selects `repoDir` from the swept repository: the entrypoint
+  checkout for the local repository, otherwise `<config.root>/repos/<repo>`.
+  `repairPlanPr` at `src/lib/sweep.ts:7542-7557` passes that directory to
+  `renumberPlanPrIds` for the renumber action.
+- `renumberPlanPrIds` at `src/lib/sweep.ts:14191,14199,14209` defaults to
+  `reservePlanRepairTaskId`, cuts a worktree from that repository's `origin/<branch>`, then
+  calls the reserver with that worktree and the PR's filing branch. The reservation happens
+  before rewriting and pushing the PR branch (`14210-14220`).
+- `reservePlanRepairTaskId(` at `src/lib/sweep.ts:14487-14494` mints from
+  `<worktree>/plan/tasks.yaml` and defaults its runner to `planRepairGitRun(worktreePath)`.
+  `planRepairGitRun(` at `src/lib/sweep.ts:14472-14480` invokes `hostWorktreeGit(cwd, args)`.
+  The hardened leaf pins that worktree (`src/lib/worktree-git.ts:473-478`); its remote checks
+  reject a changed recorded origin or a different push URL (`323-340`), rather than redirecting
+  a reservation to a second repository.
+- The reservation protocol actually emits `push origin <anchor>:refs/rmd-id/<id>` at
+  `src/lib/task-id-reservation.ts:832-833`; `taskIdReservationRef` constructs that ref at
+  `340-342`. Thus the effective origin is the swept checkout's origin, including for a
+  destination PR. The default ID renderer is `W1-T<n>` (`1122`): this renumber path supplies
+  no `idFor` and never calls `planLaneIdNamespace` (`src/run-task.ts:16880`). Product-prefix
+  allocation in the plan lane (`36127-36161`) does not flow into this reserver.
+- `planDestinationRepository` reads the host's `<stateDir>/plan-destination.json` at
+  `src/lib/plan-destination.ts:64-104` and resolves its named repository's checkout under
+  `<config.root>/repos/<repo>`. `resolvePlanDestination` (`106-117`) applies the listed kind
+  for new files. Neither resolver is called by the renumber allocator or its git runner.
+  The actual private repository name and its installed permissions are not established here.
+
+### Can a destination PR reach renumbering?
+
+Yes, conditionally; this is a production route, not evidence that a particular live PR was
+renumbered. `rmd sweep --repo <name>` selects a repository at
+`src/cli/commands/sweep.ts:830-858`, builds its effects (`878-888`) and feeds those effects
+to the full `runSweep` (`907-914`). Selecting the configured destination is not excluded.
+`tryPlanRepair` reads GitHub author/title facts and calls `decidePlanRepair`
+(`src/lib/sweep.ts:28819-28840`); the effect reads those facts from the swept repository's
+pull request API (`7515-7525`).
+
+`decidePlanRepair` (`14119-14130`) permits renumbering only for a machine lane branch authored
+by the fleet App, with held/colliding IDs in CI failure output and no spent attempt for that
+head. Recognized branches include `run-TRIAGE-*` and `run-APPROVE-*` (`13636-13644`).
+`heldTaskIdsFromCiFailures` (`13952-13969`) recognizes the gate's HELD, ALREADY DECLARED and
+ALREADY CLAIMED sections in any failing check's log, including a bundled job. GitHub CI logs
+and fleet filing branches supply those inputs in production. A valid handoff takes precedence
+(`14121-14125`); ordinary session branches do not qualify for renumbering. There is no
+destination-repository exclusion in this decision or in the renumber effect.
+
+### Do the writers share one reservation origin?
+
+For core filings, plan, approve and triage reserve on the **public repository**, even when
+the new task file goes to the plan destination:
+
+- `openArchitectFilingTarget` makes a public source view while selecting the destination
+  filing checkout (`src/run-task.ts:35843-35857`). Plan uses that view for `idCwd`
+  (`36098`), then constructs its reservation runner there (`36134-36137`).
+- Triage likewise uses `view?.worktreePath ?? worktreePath` as `entryRoot` (`35201`) and
+  reserves through that root (`35341-35365`).
+- Approve selects `publicCloneRun(approvePublicClone(...))` for a destination filing
+  (`39291-39299`); the public clone is explicitly created from the command's public owner/repo
+  (`39769-39784`). Batch approve makes the same selection (`39916,39941-39951`).
+
+Consequently, renumbering a public-repository PR shares those writers' public
+`refs/rmd-id/*` store; renumbering a destination PR shares neither their origin nor their
+atomic reservation namespace. Renumbering another managed repository's PR uses that
+repository's store, also separate from core's public store. Matching ref names on separate
+origins do not exclude each other. The public-authority routing used for other sweep
+reservations (`src/lib/sweep.ts:3372-3386`, and the async allocator call at `6823-6824`)
+does not reach `renumberPlanPrIds`' default reserver.
+
+### plan-destination remedies
+
+These are engineering and operational costs, not measured time or monetary estimates.
+The operator must choose both where the authoritative reservation store lives and whether
+automatic renumbering may proceed without sharing that store with all core writers.
+
+| Remedy | Cost and remaining obligation |
+| --- | --- |
+| Route the renumber reservation through the plan destination checkout | Requires checkout resolution, remote access and fail-closed handling when unavailable, plus routing tests. It separates the reservation checkout from the PR edit checkout. This makes other repositories' renumbers reach the destination, but destination renumbers already do so. It does **not** unify reservations with today's plan/approve/triage: adopting the destination as authority also requires migrating those writers and readers and preserving existing public claims. |
+| Refuse a renumber whose origin is not the destination | Requires a verified repository/origin comparison and a visible refusal with tests. Automatic repair stops for public and other managed repositories until an operator repairs them. Destination renumbers remain separate from today's public-origin writers, so this guard alone does not establish one shared namespace. |
+| Accept and document the gap | No runtime implementation or credential migration cost now. Keeps automatic repair, but accepts independent claims for the same core ID on separate origins and the resulting collision/review/recovery work. Documentation provides no atomic exclusion across repositories. |
+
+If the operator instead retains the current public authority, a follow-up implementation must
+route renumber reservations through that public checkout, consistently with the existing
+writers and filing doctrine. Choosing the destination for file storage alone does not choose it
+for ID reservations. This record makes no authority migration or runtime repair.

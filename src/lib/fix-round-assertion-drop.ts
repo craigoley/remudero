@@ -15,6 +15,8 @@
  */
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
+import { tokenizer, tokTypes } from "acorn";
+import { valueSyntax } from "./fix-round-rename-dodge.js";
 import { sameTestFile } from "./test-path-resolver.js";
 import { hostWorktreeGitAsync, WorktreePointerRefusedError } from "./worktree-git.js";
 
@@ -26,7 +28,8 @@ export const ASSERTION_TEST_FILE = /\.test\.(?:[cm]?[jt]s|tsx)$/;
 const MAX_STATEMENT_LINES = 40;
 const ASSERT_START = /(?:^|[^\w$.])assert(?:\.[A-Za-z]+)*\s*\(/;
 
-/** The paren depth a line leaves, ignoring parentheses inside string and template literals. */
+/** The paren depth a line leaves, ignoring parentheses inside string and template literals. It reads one line at a time,
+ *  so a quote or parenthesis inside a regex literal misleads it; {@link sourceLines} uses it only where tokens cannot say. */
 function parenDelta(line: string): number {
   let depth = 0;
   let quote: string | undefined;
@@ -43,28 +46,77 @@ function parenDelta(line: string): number {
   return depth;
 }
 
+interface SourceLines {
+  lines: string[];
+  /** The last line of the call that opens at `line`, `column`: where its line's parentheses close, at most `span` lines on. */
+  callEnd: (line: number, column: number, span?: number) => number;
+}
+
+/**
+ * W1-T17090: `text` as lines, with each call's last line read from its tokens, so a parenthesis or a quote inside a regex
+ * literal, a comment or a template never moves it. A call inside a string or template is not code, so it is read line by
+ * line as before, but never into the line of the next code parenthesis. A text the tokenizer refuses is read as before.
+ */
+function sourceLines(text: string): SourceLines {
+  const lines = text.split("\n");
+  const offsets: number[] = [0];
+  for (const line of lines) offsets.push(offsets.at(-1)! + line.length + 1);
+  const parens = codeParens(text);
+  const callEnd = (line: number, column: number, span = lines.length): number => {
+    const start = offsets[line]! + column;
+    let last = Math.min(lines.length, line + span) - 1;
+    const isCode = parens?.has(lines[line]!.indexOf("(", column) + offsets[line]!) === true;
+    const nextCode = parens === undefined || isCode ? undefined : [...parens.keys()].find((offset) => offset > start);
+    if (nextCode !== undefined) while (last > line && offsets[last]! + lines[last]!.length >= nextCode) last--;
+    const delta = (at: number): number => {
+      if (!isCode) return parenDelta(at === line ? lines[at]!.slice(column) : lines[at]!);
+      let depth = 0;
+      for (let offset = at === line ? start : offsets[at]!; offset < offsets[at + 1]!; offset++) depth += parens!.get(offset) ?? 0;
+      return depth;
+    };
+    let end = line;
+    for (let depth = delta(line); depth > 0 && end < last;) depth += delta(++end);
+    return end;
+  };
+  return { lines, callEnd };
+}
+
+/** The offset of every parenthesis that is code, +1 to open and -1 to close; undefined when `text` cannot be tokenized. */
+function codeParens(text: string): Map<number, 1 | -1> | undefined {
+  const source = valueSyntax(text);
+  if (source === undefined) return undefined;
+  const parens = new Map<number, 1 | -1>();
+  try {
+    for (const token of tokenizer(source, { ecmaVersion: "latest", sourceType: "module", allowHashBang: true })) {
+      if (token.type === tokTypes.parenL) parens.set(token.start, 1);
+      else if (token.type === tokTypes.parenR) parens.set(token.start, -1);
+    }
+    return parens;
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error;
+    return undefined; // deliberate: a text acorn refuses is read line by line
+  }
+}
+
+function readAssertions({ lines, callEnd }: SourceLines): { line: number; statement: string }[] {
+  const read: { line: number; statement: string }[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    const match = ASSERT_START.exec(lines[i]!);
+    if (!match) continue;
+    const line = i, column = match.index + match[0].indexOf("assert");
+    i = callEnd(line, column, MAX_STATEMENT_LINES);
+    const parts = [lines[line]!.slice(column), ...lines.slice(line + 1, i + 1)].map((part) => part.trim());
+    read.push({ line, statement: parts.join(" ").replace(/\s+/g, " ") });
+  }
+  return read;
+}
+
 /**
  * Every assertion statement in `text`, whitespace-collapsed: a line that calls `assert(` or `assert.<name>(` begins
  * one, and it runs on until its parentheses close, so an argument on a continuation line belongs to its statement.
  */
 export function assertionStatements(text: string): Set<string> {
-  const statements = new Set<string>();
-  const lines = text.split("\n");
-  for (let i = 0; i < lines.length; i++) {
-    const match = ASSERT_START.exec(lines[i]!);
-    if (!match) continue;
-    const parts = [lines[i]!.slice(match.index + match[0].indexOf("assert")).trim()];
-    let depth = parenDelta(parts[0]!);
-    // A regex literal holding a parenthesis can leave the depth open; a statement never spans more than this.
-    const last = Math.min(lines.length - 1, i + MAX_STATEMENT_LINES - 1);
-    while (depth > 0 && i < last) {
-      const next = lines[++i]!.trim();
-      parts.push(next);
-      depth += parenDelta(next);
-    }
-    statements.add(parts.join(" ").replace(/\s+/g, " "));
-  }
-  return statements;
+  return new Set(readAssertions(sourceLines(text)).map(({ statement }) => statement));
 }
 
 /** One changed test file's three versions; `undefined` is a version that does not hold the file. */
@@ -91,21 +143,9 @@ export function acceptanceProofTargets(proofs: readonly string[]): ProofTargets 
   return targets;
 }
 
-/** Each `test(`/`it(` call in `text`: the line it opens on and its whole text, until its parentheses close. */
-function testBlocks(text: string): { head: string; body: string }[] {
-  const blocks: { head: string; body: string }[] = [];
-  const lines = text.split("\n");
-  for (let i = 0; i < lines.length; i++) {
-    if (!TEST_BLOCK_START.test(lines[i]!)) continue;
-    const body = [lines[i]!];
-    let depth = parenDelta(lines[i]!);
-    for (let j = i + 1; depth > 0 && j < lines.length; j++) {
-      body.push(lines[j]!);
-      depth += parenDelta(lines[j]!);
-    }
-    blocks.push({ head: lines[i]!, body: body.join("\n") });
-  }
-  return blocks;
+/** Each `test(`/`it(` call: the line it opens on, and its first and last line. */
+function testBlocks({ lines, callEnd }: SourceLines): { head: string; first: number; last: number }[] {
+  return lines.flatMap((head, first) => TEST_BLOCK_START.test(head) ? [{ head, first, last: callEnd(first, 0) }] : []);
 }
 
 /**
@@ -121,8 +161,10 @@ export function proofHeldAssertions(path: string, text: string, targets: ProofTa
   const names = [...targets.titles, ...targets.greps.filter((grep) => sameTestFile(grep.path, path)).map((grep) => grep.pattern)];
   const held = new Set<string>();
   if (names.length === 0) return held;
-  for (const block of testBlocks(text)) {
-    if (names.some((name) => block.head.includes(name))) for (const statement of assertionStatements(block.body)) held.add(statement);
+  const source = sourceLines(text);
+  const blocks = testBlocks(source).filter(({ head }) => names.some((name) => head.includes(name)));
+  for (const { line, statement } of readAssertions(source)) {
+    if (blocks.some(({ first, last }) => line >= first && line <= last)) held.add(statement);
   }
   return held;
 }
