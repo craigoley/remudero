@@ -188,6 +188,12 @@
       "grepHint": "Scout test-only rewrite gap: bounded diagnosis"
     },
     {
+      "path": "docs/audits/scout-trailing-window-census.md",
+      "title": "Census the scout's trailing-window failure rows and task-citation coverage through the authorized ledger reader",
+      "summary": "The daemon's authorized ledger export yielded 19,053 scout-eligible rows across 120 steps.",
+      "grepHint": "Census the scout's trailing-window failure rows and task-citation coverage through the authorized ledger reader"
+    },
+    {
       "path": "docs/audits/w1-t14642-ops-record-verdict.md",
       "title": "W1-T14642 ops-catalog verdict",
       "summary": "",
