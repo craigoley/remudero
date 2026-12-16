@@ -1466,6 +1466,12 @@
       "grepHint": "Another instance can hold the Codex history prune"
     },
     {
+      "path": "docs/research/codex-history-holder-remedy.md",
+      "title": "Options for a second instance holding the Codex history prune",
+      "summary": "Separate Codex homes remove the sibling mount hold when mounts are disjoint, but the nightly rollout sweep must cover each home to reclaim old history.",
+      "grepHint": "Options for a second instance holding the Codex history prune"
+    },
+    {
       "path": "docs/research/core-container-recycles.md",
       "title": "What recycled the core container in October 2026",
       "summary": "The core daemon booted 107 times in the October window and changed containers 35 times.",
