@@ -368,6 +368,12 @@
       "grepHint": "Census precheck: the git-free snapshot measurement gap"
     },
     {
+      "path": "docs/forensics/check-proof-executor-parity-timeout.md",
+      "title": "Check-proof executor parity timeout",
+      "summary": "Measurements at `0c6054132a0879b6696b38eec78e78da08c49933` on Node v24.23.0, Linux.",
+      "grepHint": "Check-proof executor parity timeout"
+    },
+    {
       "path": "docs/forensics/ci-gate-yml.md",
       "title": "ci-gate.yml forensics",
       "summary": "The measured forensics, incident narratives and design arguments removed from",
