@@ -1096,7 +1096,7 @@
     {
       "path": "docs/instance-registry-selection-contract.md",
       "title": "Instance registry selection contract",
-      "summary": "W1-T9435 supplies an additive public read/binding contract and an explicitly opted-in",
+      "summary": "After their separate preservation PR lands, the host-specific steps live in the home repository's [operator notes](https://github.com/craigoley/remudero-ops/bl…",
       "grepHint": "Instance registry selection contract"
     },
     {
@@ -1126,7 +1126,7 @@
     {
       "path": "docs/operator-guide.md",
       "title": "Operator guide",
-      "summary": "This is the day-to-day view: what you actually type, what to watch, and what",
+      "summary": "After their separate preservation PR lands, the host-specific steps live in the home repository's [operator notes](https://github.com/craigoley/remudero-ops/bl…",
       "grepHint": "Operator guide"
     },
     {

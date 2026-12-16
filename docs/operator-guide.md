@@ -1,5 +1,8 @@
 # Operator guide
 
+After their separate preservation PR lands, the host-specific steps live in the home repository's [operator notes](https://github.com/craigoley/remudero-ops/blob/main/docs/home/operator.md), selected by [the overlay home pointer](../.remudero/overlay-home.json).
+Existing procedures below are retained until their separate preservation PR lands in that repository.
+
 This is the day-to-day view: what you actually type, what to watch, and what
 to do when something needs a human. For the *why* behind these pieces, see
 [architecture.md](architecture.md); for what happens inside one task, see

@@ -1,5 +1,8 @@
 # Instance registry selection contract
 
+After their separate preservation PR lands, the host-specific steps live in the home repository's [operator notes](https://github.com/craigoley/remudero-ops/blob/main/docs/home/operator.md), selected by [the overlay home pointer](../.remudero/overlay-home.json).
+Existing procedures below are retained until their separate preservation PR lands in that repository.
+
 W1-T9435 supplies an additive public read/binding contract and an explicitly opted-in
 read-only registry route. It does not complete the remudero-ops split, activate a
 private registry, change admission, deploy an image, or authorize publication.
