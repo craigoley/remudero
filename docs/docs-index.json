@@ -1228,7 +1228,7 @@
     {
       "path": "docs/recon/unclosed-helper-calls-compared-to-end-of-file.md",
       "title": "Unclosed helper calls compared to end of file",
-      "summary": "CHECK-SITE: unavailable — the checked-out `src/lib/ci-remedy-execution.ts` does not contain the reported `closing` / `assertionsOf` reader or the `rewrittenTes…",
+      "summary": "CHECK-SITE: `src/lib/ci-remedy-execution.ts:closing` (used by `assertionsOf`, called by `rewrittenTestExpectations`); read from the PR 21079 head `c1ffab8bb41e…",
       "grepHint": "Unclosed helper calls compared to end of file"
     },
     {

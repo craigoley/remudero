@@ -1,15 +1,15 @@
 # Unclosed helper calls compared to end of file
 
-CHECK-SITE: unavailable — the checked-out `src/lib/ci-remedy-execution.ts` does not contain the reported `closing` / `assertionsOf` reader or the `rewrittenTestExpectations` comparison; PR 21079 at `c1ffab8bb41ed0974676a07f54a6c9913e280ff5` could not be read here.
-MEASURED-AT: not measured — neither the relevant `origin/main` change nor the named PR head was readable in this worker. The named head was the requested fallback, not a measurement revision.
-SWEPT-TEST-FILES: not measured — without the check's own call-span reader, a corpus sweep would use the wrong parser and cannot answer the question.
-UNCLOSED-HELPER-CALL-FILES: not measured — no zero is claimed; the previous report's 42 files came from the unrelated `assertionStatements` reader and do not answer this question.
-ADD-ONLY-FALSE-CHARGES: not measured — no file was tested with the target check's comparator.
-POSITIVE-CONTROL: not run — no planted unclosed helper call was passed to the target reader and comparator.
-GUARD-COVERAGE: not measured — the all-test-files add-only guard from PR 21079 could not be located in the checkout or read at the named head. Its file walk and behavior on the planted case are unknown.
+CHECK-SITE: `src/lib/ci-remedy-execution.ts:closing` (used by `assertionsOf`, called by `rewrittenTestExpectations`); read from the PR 21079 head `c1ffab8bb41ed0974676a07f54a6c9913e280ff5` via its raw source URL. `closing` returns the final token index when it finds no matching closer.
+MEASURED-AT: `c1ffab8bb41ed0974676a07f54a6c9913e280ff5` for source inspection only; the corpus measurement was not performed.
+SWEPT-TEST-FILES: not measured. The workspace source lacks this reader, and the permitted shell instructions prohibit git/gh; the raw source read did not provide a runnable copy of the reader and its complete dependencies.
+UNCLOSED-HELPER-CALL-FILES: not measured; no zero is claimed.
+ADD-ONLY-FALSE-CHARGES: not measured; no files were modified, including in-memory comparison inputs.
+POSITIVE-CONTROL: not run; no planted unclosed helper call was passed through the target sweep.
+GUARD-COVERAGE: not measured. The PR diff endpoint could not be read because the sandbox blocked `patch-diff.githubusercontent.com`; therefore the add-only guard's file walk and behavior on a planted case are unknown.
 
 ## Follow-ups
 
-research: Retrieve PR 21079's diff or a checkout containing `c1ffab8bb41ed0974676a07f54a6c9913e280ff5`, then rerun the corpus with its own reader, comparator, add-only guard, and a planted unclosed-call control; this report leaves the question unanswered because neither source was accessible.
+research: Run the reader and add-only guard from PR 21079's head against the tracked test corpus, append a harmless in-memory line to every reported candidate, and include a planted unclosed-call control; the source inspection alone cannot establish whether any real file is charged or whether the guard catches the case.
 
-Command used: no corpus-measurement command was run; the required reader and guard were unavailable. The prior report's command uses `assertionStatements` / `droppedAssertions` and is intentionally not repeated as evidence for this question.
+Command used: `curl -L --fail --silent --show-error https://raw.githubusercontent.com/craigoley/remudero/c1ffab8bb41ed0974676a07f54a6c9913e280ff5/src/lib/ci-remedy-execution.ts | sed -n '280,330p;520,680p'` (source inspection only; no corpus measurement).
