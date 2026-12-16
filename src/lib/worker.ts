@@ -238,6 +238,7 @@ import {
   type CashDraftFitInput,
   markOpenWeightDeploymentAbsent,
   type OpenWeightModelSelection,
+  type OpenWeightEmptyReply,
   codexCapabilityForRequestedModel,
   codexCandidatesForCapability,
   type WorkerExit,
@@ -414,6 +415,8 @@ export interface WorkerResult {
   /** W1-T10877: the class name of a model-attributable cash failure (a truncated reply or a request timeout). A returned
    *  result carries the error only as stderr text, which attribution never parses, so the class rides here instead. */
   openWeightErrorClass?: string;
+  /** Why a finished cash reply had no text and no tool call (worker-provider.ts OpenWeightEmptyReply). */
+  openWeightEmptyReply?: OpenWeightEmptyReply;
   /** Opaque join key for the immutable, pre-execution routing assignment. A terminal worker row
    * carries this only after its assignment event was emitted; the ID does NOT imply that a provider
    * reported serving the selected model. */
