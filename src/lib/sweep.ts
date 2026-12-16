@@ -35812,6 +35812,7 @@ export class LightPassStageTiming {
   private readonly marks = new Map<string, number>();
   private readonly prWall = new Map<number, number>();
   private readonly startedAt = performance.now();
+  private finished = false;
   private readonly hook = createHook({
     before: () => { this.push(this.key.getStore()); },
     after: () => { this.pop(); },
@@ -35839,8 +35840,10 @@ export class LightPassStageTiming {
     if (parent) parent.startedAt = now;
   }
 
-  /** Runs `action` under `key`: its synchronous part and every async continuation it starts count to that key. */
+  /** Runs `action` under `key`: its synchronous part and every async continuation it starts count to that key. Once the
+   *  batch has finished, an action still starting (a late refill) runs untimed. */
   run<T>(key: string, action: () => T): T {
+    if (this.finished) return action();
     this.push(key);
     try { return this.key.run(key, action); }
     finally { this.pop(); }
@@ -35849,10 +35852,14 @@ export class LightPassStageTiming {
   /** The first time `name` is reached, as ms since the batch started. */
   mark(name: string): void { if (!this.marks.has(name)) this.marks.set(name, performance.now() - this.startedAt); }
 
-  /** How long the batch waited on one pull request's action. */
-  prSettled(prNumber: number, wallMs: number): void { if (Number.isFinite(wallMs)) this.prWall.set(prNumber, Math.max(0, wallMs)); }
+  /** How long the batch waited on one pull request's action; `add` sums a later refill of the same pull request. */
+  prSettled(prNumber: number, wallMs: number, add = false): void {
+    if (this.finished || !Number.isFinite(wallMs)) return;
+    this.prWall.set(prNumber, (add ? this.prWall.get(prNumber) ?? 0 : 0) + Math.max(0, wallMs));
+  }
 
   finish(): Record<string, unknown> {
+    this.finished = true;
     const end = performance.now() - this.startedAt;
     while (this.stack.length > 0) this.pop();
     this.hook.disable();
@@ -37834,9 +37841,16 @@ async function runSweepLightPassCore(
       markStarted?.();
       return undefined;
     };
-    void runSweep([next], refillDeps(next, release, recheckOrdinaryRoom, markStarted, startTimer), policy).then(
-      () => { if (!detachedRefills.has(key)) release(); },
+    // W1-T17014: a refill is that pull request's action too, so its loop time and wall time count to its key.
+    const refillStartedAtMs = systemClock.now();
+    const refillOne = () => runSweep([next], refillDeps(next, release, recheckOrdinaryRoom, markStarted, startTimer), policy);
+    void (stageTiming ? stageTiming.run(`pr:${next.prNumber}`, refillOne) : refillOne()).then(
+      () => {
+        stageTiming?.prSettled(next.prNumber, systemClock.now() - refillStartedAtMs, true);
+        if (!detachedRefills.has(key)) release();
+      },
       (error) => {
+        stageTiming?.prSettled(next.prNumber, systemClock.now() - refillStartedAtMs, true);
         release();
         deps.log?.("sweep.post_review.failed", { pr_number: next.prNumber, head_sha: next.headSha, error: String(error) });
       },

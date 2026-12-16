@@ -17,7 +17,10 @@ import { test } from "node:test";
 import type { LightPassScope } from "#src/lib/daemon.js";
 import { createGhCallPacer } from "#src/lib/github-transport.js";
 import { reviewInputDigest } from "#src/lib/review.js";
-import { LightPassStageTiming, type BuildSweepEffectsDeps, type OpenPrView, type SweepDeps } from "#src/lib/sweep.js";
+import {
+  DEFAULT_SWEEP_POLICY, drainInFlightReviews, LightPassStageTiming, runSweepLightPass,
+  type BuildSweepEffectsDeps, type OpenPrView, type SweepDeps,
+} from "#src/lib/sweep.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import { ghShim } from "#test/helpers/gh-shim.js";
 import { buildSweepLightHook } from "#test/helpers/run-task-test.js";
@@ -146,7 +149,8 @@ test("W1-T17014: a light pass that starts while another runs names it, and the f
   } finally { await f.cleanup(); }
 });
 
-test("W1-T17014: the stage timing counts each pull request's loop time to that pull request, exclusive of the pass", async () => {
+test("W1-T17014: the stage timing counts each pull request's loop time to that pull request, exclusive of the pass", async (t) => {
+  await t.test("a refilled review lane's action counts to its own pull request", refillCountsToItsPullRequest);
   const timing = new LightPassStageTiming();
   await timing.run("pass", async () => {
     block(20);
@@ -171,3 +175,47 @@ test("W1-T17014: the stage timing counts each pull request's loop time to that p
   assert.deepEqual(out.pr_actions.map((a) => a.pr_number), [2, 1], "the slowest action is named first");
   assert.ok(out.stage_ms.fan_out! >= 99 && out.stage_ms.selection! >= 19 && out.stage_ms.after_fan_out! >= 9, JSON.stringify(out));
 });
+
+/** One review lane and three waiting heads: the second and third start as refills of the lane the first frees. Each
+ *  review holds the loop for 60 ms, and the pass stays open until all three have run, so its row must name each. */
+async function refillCountsToItsPullRequest(): Promise<void> {
+  const now = Date.now();
+  const rows: Array<Record<string, unknown>> = [];
+  const logs: Array<Record<string, unknown>> = [];
+  const started: number[] = [];
+  let allReviewed!: () => void;
+  const reviewed = { promise: new Promise<void>((done) => { allReviewed = done; }), resolve: () => allReviewed() };
+  const head = (n: number): OpenPrView => ({ ...view(n, `head-${n}`), reviewInputDigest: `input-${n}`,
+    createdAt: new Date(now - (10 - n) * 60_000).toISOString(), lastActivityAt: new Date(now - 60_000 * n).toISOString() });
+  const deps: SweepDeps = {
+    ledgerPath: "/unused", runId: "refill-timing", now: () => now,
+    readLedger: () => rows, appendLine: (_path, row) => { rows.push(row as Record<string, unknown>); },
+    readActiveWorkerCount: () => 0, readLiveHeadSha: async (pr) => pr.headSha,
+    arm: () => {}, close: () => {}, dispatchFix: () => {}, escalate: () => {},
+    log: (step, extra = {}) => { logs.push({ step, ...extra }); },
+    postReview: async (pr) => {
+      started.push(pr.prNumber);
+      block(60);
+      rows.push({ run_id: "review", task_id: pr.taskId!, step: "review.posted", state: "success",
+        pr_url: pr.prUrl, head_sha: pr.headSha, review_input_digest: pr.reviewInputDigest });
+      if (started.length === 3) reviewed.resolve();
+    },
+  };
+  try {
+    // The pass stays open until the refills have run, as a batch held by its other work does on the host.
+    const stayOpen: SweepDeps = { ...deps, reconcilePrimaryShadowAlert: async () => { await reviewed.promise; } };
+    await runSweepLightPass([head(1), head(2), head(3)], stayOpen, { ...DEFAULT_SWEEP_POLICY, reviewLanes: 1 });
+    await reviewed.promise;
+    const refilled = rows.filter((row) => row.step === "sweep.review_refilled").map((row) => row.pr_number);
+    assert.deepEqual(refilled, [2, 3], `the second and third heads start as refills: ${JSON.stringify(started)}`);
+    const summary = logs.find((row) => row.step === "sweep.summary");
+    const actions = new Map((summary?.pr_actions as Array<{ pr_number: number; sync_on_loop_ms: number }> ?? [])
+      .map((a) => [a.pr_number, a]));
+    for (const n of [2, 3]) {
+      assert.ok((actions.get(n)?.sync_on_loop_ms ?? 0) >= 55, `refill ${n} counts its 60 ms to its own key: ${JSON.stringify(summary)}`);
+    }
+  } finally {
+    reviewed.resolve();
+    await drainInFlightReviews({ boundMs: 1000 });
+  }
+}
