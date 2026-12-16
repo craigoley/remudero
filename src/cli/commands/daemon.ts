@@ -3,7 +3,7 @@ import { createTargetWipMemory } from "../../lib/target-wip-ownership.js";
 import { pendingImprovementActions } from "../../lib/improvement-thread.js";
 import type { RatifyCliGateway } from "../../lib/panel-graph.js";
 /** The daemon CLI handler moved from src/run-task.ts (W1-T9333). The wrapper supplies DaemonCommandHost. */
-import type { tickReadProducer, TickReadFacts, TickReadInput, TickReadRequest } from "../../lib/tick-read-worker.js";
+import type { DispatchReadPurpose, tickReadProducer, TickReadFacts, TickReadInput, TickReadRequest } from "../../lib/tick-read-worker.js";
 import { endLiveGardenPasses, registeredGardenEnabled, registeredGardenTargetArgs } from "../../lib/garden-registry.js";
 import { startReadPlane, startReadPlaneTelemetry, onePassPerGeneration, freshReadGeneration, joinableRead, keepLastServe, type ReadGeneration } from "../../lib/read-plane.js";
 import { remeasureSettledGoals, withGoalRemeasurement } from "../../lib/goals.js";
@@ -136,7 +136,7 @@ import { withLiveEditLadders } from "../../lib/live-edit-ladder.js";
 import { checkSharedPause, checkSharedPauseFresh, disposeSharedPauseRefresh, prepareSharedPause, clearKick, consumeDrainNow, consumeRestartInPlace, clearPrAction, consumeStop, isQuietHours, isRecyclePauseDetail, kickFilePath, pauseDetail, pendingKicks, pendingPrActions, stopDetail } from "../../lib/fleet-control.js";
 import { lastClosedWakePath, readSweepWakeMarker, sweepWakeMarkerPath, wireSweepWakeToDaemon } from "../../lib/github-event-wake.js";
 import { publishOperatorGithubLogins } from "../../lib/operator-github-logins.js";
-import { createRefillReader, decideRefillRead } from "../../lib/refill-snapshot-reuse.js";
+import { createLiveMergeHold, createRefillReader, decideRefillRead } from "../../lib/refill-snapshot-reuse.js";
 import { startInstallationTokenRefresh } from "../../lib/github-app.js";
 import { LEDGER_REQUEST_STEP, realScopedMint, startDaemonGitCredentialSocket, type ScopedTokenMint } from "../../lib/secret-boundary.js";
 import { automaticBranchReapStateFileName, orphanRunBranchEvidenceReader } from "../../lib/branch-reaper.js";
@@ -916,21 +916,64 @@ export async function readPushedRunBranchesOutputAsync(
 /** The drain reader's page bound; W1-T9243 owns replacing it. */
 const CLOSED_RUN_BRANCH_PR_MAX_PAGES = 8;
 
+type PrListRow = { number?: number; head?: { ref?: string }; merged_at?: string | null; updated_at?: string };
+type PrListFetch = (args: string[]) => Promise<unknown>;
+const ghPrListFetch: PrListFetch = (args) => ghJsonAsync(args);
+
+/** The newest-updated-first pages of one pull-request list, to a short page, `maxPages`, or the page `last` accepts.
+ *  REJECTS on any failed or malformed page. */
+async function walkPrList(owner: string, repo: string, state: "open" | "closed", fetch: PrListFetch, maxPages: number,
+  last: (rows: readonly PrListRow[]) => boolean = () => false): Promise<PrListRow[]> {
+  const all: PrListRow[] = [];
+  for (let page = 1; page <= maxPages; page++) {
+    const rows = await fetch(boardPrsRestArgs(owner, repo, state, page, 100));
+    if (!Array.isArray(rows)) throw new Error(`${state} pull-request page ${page} of ${owner}/${repo} is not a list`);
+    all.push(...rows as PrListRow[]);
+    if (rows.length < 100 || last(all)) break;
+  }
+  return all;
+}
+
+const closedPrLines = (rows: readonly PrListRow[]): string =>
+  rows.filter((row) => row.head?.ref).map((row) => `${row.head!.ref}\t${row.merged_at == null}`).join("\n");
+
 /** W1-T14233: the daemon's closed-PR listing for `readClosedRunBranchPrs`, awaited so the loop never blocks on gh.
  *  REJECTS on any failed or malformed page, so the daemon ledgers it and every ref keeps blocking. */
 export async function readClosedRunBranchPrsOutputAsync(
-  owner: string, repo: string, fetch: (args: string[]) => Promise<unknown> = (args) => ghJsonAsync(args),
+  owner: string, repo: string, fetch: PrListFetch = ghPrListFetch,
 ): Promise<string> {
-  const lines: string[] = [];
-  for (let page = 1; page <= CLOSED_RUN_BRANCH_PR_MAX_PAGES; page++) {
-    const rows = await fetch(boardPrsRestArgs(owner, repo, "closed", page, 100));
-    if (!Array.isArray(rows)) throw new Error(`closed pull-request page ${page} of ${owner}/${repo} is not a list`);
-    for (const row of rows as Array<{ head?: { ref?: string }; merged_at?: string | null }>) {
-      if (row.head?.ref) lines.push(`${row.head.ref}\t${row.merged_at == null}`);
+  return closedPrLines(await walkPrList(owner, repo, "closed", fetch, CLOSED_RUN_BRANCH_PR_MAX_PAGES));
+}
+
+/** W1-T17125: the same listing for a daemon that asks on every refill. It holds what it has read, so the next walk
+ *  stops after the page that passes the newest update held; an equal time does not stop it, for rows changed in one
+ *  second sort in any order. A reopened pull request leaves the closed list without a row, so the open heads are read
+ *  beside it and their held rows left out. With nothing held, or the open heads unread, the whole bound is walked and
+ *  answers alone. INVARIANT: only a completed walk is held, so a failed page rejects and releases no branch. */
+export function createClosedRunBranchPrReader(owner: string, repo: string, fetch: PrListFetch = ghPrListFetch): () => Promise<string> {
+  const held = new Map<number, PrListRow>();
+  const updatedAtMs = (row: PrListRow): number => Date.parse(row.updated_at ?? "");
+  const holdable = (row: PrListRow): row is PrListRow & { number: number } => row.number !== undefined && Number.isFinite(updatedAtMs(row));
+  const openHeads = async (): Promise<ReadonlySet<string> | undefined> => {
+    try {
+      return new Set((await walkPrList(owner, repo, "open", fetch, Number.POSITIVE_INFINITY)).flatMap((row) => row.head?.ref ?? []));
+    } catch (error) {
+      void error; // Reason: without the open heads a held row may be stale, so the caller walks the whole bound instead.
+      return undefined;
     }
-    if (rows.length < 100) break;
-  }
-  return lines.join("\n");
+  };
+  return async () => {
+    const open = held.size > 0 ? await openHeads() : undefined;
+    const newestMs = Math.max(...[...held.values()].map(updatedAtMs));
+    const walked = await walkPrList(owner, repo, "closed", fetch, CLOSED_RUN_BRANCH_PR_MAX_PAGES,
+      (rows) => open !== undefined && rows.every(holdable) && updatedAtMs(rows.at(-1)!) < newestMs);
+    for (const row of walked) {
+      const before = holdable(row) ? held.get(row.number) : undefined;
+      if (holdable(row) && !(before && updatedAtMs(before) > updatedAtMs(row))) held.set(row.number, row);
+    }
+    if (open === undefined || !walked.every(holdable)) return closedPrLines(walked);
+    return closedPrLines([...held.values()].filter(({ head }) => head?.ref !== undefined && !open.has(head.ref)));
+  };
 }
 
 /** Render a {@link DaemonSummary} — "what happened, or is happening" — at a glance. */
@@ -1910,6 +1953,8 @@ export async function daemonCommand(
   // discarded knownBoardPrs and forced a cold closed-PR walk every tick. resetFailureFlags clears
   // each tick's failed verdicts and their empty rows while retaining the delta cache.
   let lastReviewProjection: Map<string, StatusProjection> | undefined;
+  // W1-T17123: the read lastReviewProjection came from; a lane refill's carries no sweep facts, so it is kept apart.
+  let lastReviewSnapshot: ReadGeneration<TickReadFacts> | undefined;
   const activePlanRef: { current: Plan } = { current: plan };
   const projectionGithub = githubFactory(target.owner, target.repo);
   const boardOpenPrCount = createOpenPrCountObservation();
@@ -2726,25 +2771,29 @@ export async function daemonCommand(
     };
     const restorePublicDispatchProjection = (): MergedSet | undefined => {
       const projection = lastReviewProjection;
-      if (!lastRepairSnapshotGeneration || !projection) return undefined;
-      if (lastProj !== projection) publishDispatchProjection(lastRepairSnapshotGeneration, projection);
+      if (!lastReviewSnapshot || !projection) return undefined;
+      if (lastProj !== projection) publishDispatchProjection(lastReviewSnapshot, projection);
       return id => projection.get(id)?.merged ?? false;
     };
     const wakeMarkerPath = sweepWakeMarkerPath(config.root);
     const tickRefresher = firstTickRead ? buildDaemonReadRefresher({
       read: firstTickRead,
-      readForCatalogReselection: readTickFacts && ((input: TickReadInput) => readTickFacts({ ...input, purpose: "catalog-reselection" })),
+      // Never the joinable tick read: a full pass that joined a dispatch-only one would be served empty views.
+      readForDispatch: readTickFacts,
       plan: () => activePlanRef.current, previous: () => lastProj,
       observePhases: (phases: ProjectPlanPhases) => { pendingRefreshMergedPhases = phases; },
       invalidate: () => { tickReadGeneration = undefined; tickReadStartedAtMs = tickReadClock.now(); },
-      publish: (snapshot: ReadGeneration<TickReadFacts>, purpose?: "catalog-reselection") => {
+      publish: (snapshot: ReadGeneration<TickReadFacts>, purpose?: DispatchReadPurpose) => {
         const projection = new Map(snapshot.facts.projection);
         publishDispatchProjection(snapshot, projection);
-        // The supplemental dispatch projection does not replace the generation served to review and repair.
         if (purpose !== "catalog-reselection") {
+          lastReviewSnapshot = snapshot;
+          lastReviewProjection = projection;
+        }
+        // No dispatch-only projection replaces the generation served to review and repair.
+        if (purpose === undefined) {
           tickReadGeneration = snapshot;
           lastRepairSnapshotGeneration = snapshot;
-          lastReviewProjection = projection;
           refillReader?.observeRead(snapshot.settledAtMs ?? tickReadClock.now());
         }
         pendingTickReadStages = snapshot.facts.readStageMs;
@@ -2752,7 +2801,7 @@ export async function daemonCommand(
       ledgerPath, statusPath, log,
     }) : undefined;
     const refillReader = tickRefresher ? createRefillReader<Plan | undefined>({
-      read: (plan) => tickRefresher(plan),
+      read: (plan) => tickRefresher(plan, "lane-refill"),
       published: () => {
         // W1-T14893: the coalesced marker and the newest pull_request closed wake, which no later delivery overwrites.
         refillReader?.observeWake(readSweepWakeMarker(wakeMarkerPath));
@@ -2764,6 +2813,9 @@ export async function daemonCommand(
       decide: (input) => decideRefillRead(input),
       stateDir: join(config.root, "state"),
     }) : undefined;
+    // W1-T17124: a merge this daemon saw live is a closed wake too, so the next refill reads the list that decides it.
+    const isLiveMergeCredited = createLiveMergeHold({ listReadAtMs: () => lastPublishedRead?.atMs, clock: tickReadClock,
+      onSighted: (prNumber) => refillReader?.observeWake({ deliveryId: `live-merge-${prNumber}`, event: "pull_request", action: "closed", receivedAtIso: tickReadClock.iso() }) });
     // 2026-12-12: the spool drain also runs on its own poll-cadence timer, so a paused or long tick no
     // longer holds a host-side alert undelivered (host-escalation-spool.ts singleFlightSpoolDrain).
     const spoolDrain = testRunnerOnItsOwnCheckout(repoRoot) ? undefined : singleFlightSpoolDrain(escalationSpoolDrainWiring(config));
@@ -2874,7 +2926,7 @@ export async function daemonCommand(
         // The daemon awaits and records failures at each tick and refill, then leaves dispatch eligible (W1-T5805).
         readPushedRunBranches: () => readPushedRunBranchesOutputAsync(targetCheckoutRoot),
         // W1-T14233: without it the W1-T1207 closed-unmerged exemption never applies in the daemon.
-        readClosedRunBranchPrs: () => readClosedRunBranchPrsOutputAsync(target.owner, target.repo, deps.closedRunBranchPrFetch),
+        readClosedRunBranchPrs: createClosedRunBranchPrReader(target.owner, target.repo, deps.closedRunBranchPrFetch),
         readOrphanRunBranchEvidence: orphanRunBranchEvidenceReader(
           join(config.root, "state", automaticBranchReapStateFileName(target.repo)),
           () => liveInflightRuns(inflightDir).map((r) => r.taskId),
@@ -2883,6 +2935,7 @@ export async function daemonCommand(
         // W1-T177: a fresh `gh pr view` re-read, consulted only when isOpenPr
         // reports a task in-flight — see NextRunnableOpts.readLiveState's doc.
         readLiveState: daemonLiveStateReader(target.owner, target.repo),
+        isLiveMergeCredited,
         isIndeterminate,
         releaseLandedClaims: (isMerged) => {
           const claimDir = join(config.root, "repos", target.repo);

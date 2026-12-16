@@ -51,12 +51,13 @@
 // have this shape; this file joins them.
 
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { mkdirSync, readFileSync, readdirSync, writeFileSync, type Dirent } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import { chmodSync, mkdirSync, readFileSync, readdirSync, writeFileSync, type Dirent } from "node:fs";
 import { join, sep } from "node:path";
 import { test } from "node:test";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
+import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 import { assertInspected } from "#test/helpers/inspected-population.js";
 
 // ──────────────────────────────────────── the detector ────────────────────────────────────────
@@ -420,13 +421,61 @@ test("W1-T16920 criterion 1: the independent count never enters a mutants-* shad
   assert.equal(independentlyCountTests(repo.dir, vanished), 1, "only the tracked suite outside the shadow is counted");
 });
 
+/**
+ * W1-T17053: every *.test.ts under `root`/test outside mutants-*, as `find` lists them. `-prune` keeps find out of a shadow,
+ * but find still examines the shadow's name after reading it from test/, so a shadow removed in between is reported as
+ * missing and find exits 1 with a whole listing. Only that error is accepted. GNU find quotes the path, BSD find does not.
+ */
+function findListing(root: string, find = "find"): string[] {
+  const run = spawnSync(find, ["test", "-name", "mutants-*", "-prune", "-o", "-type", "f", "-name", "*.test.ts", "-print"],
+    { cwd: root, encoding: "utf8", maxBuffer: LISTING_BUFFER_BYTES });
+  if (run.error) throw run.error;
+  const errors = run.stderr.split("\n").filter(Boolean);
+  const vanishedShadow = /^find: ['\u2018]?test\/mutants-[^/'\u2019:]+['\u2019]?: No such file or directory$/;
+  if (run.status !== 0 && !(run.status === 1 && errors.length > 0 && errors.every((line) => vanishedShadow.test(line)))) {
+    throw new Error(`find exited ${run.status ?? run.signal}: ${errors.join("; ") || "it printed no error"}`);
+  }
+  return run.stdout.split("\n").filter(Boolean);
+}
+
 test("W1-T16920 criterion 2: over the real tree the walk counts every tracked suite outside mutants-*, as an independent find does", () => {
-  // find prunes mutants-* rather than entering it, so this control cannot itself hit the race it guards against.
-  const found = execFileSync("find", ["test", "-name", "mutants-*", "-prune", "-o", "-type", "f", "-name", "*.test.ts", "-print"],
-    { cwd: REPO_ROOT, encoding: "utf8", maxBuffer: LISTING_BUFFER_BYTES }).split("\n").filter(Boolean);
+  const found = findListing(REPO_ROOT);
   const untracked = new Set(execFileSync("git", ["-C", REPO_ROOT, "ls-files", "--others", "-z", "--", "test", ":(exclude)test/mutants-*"],
     { encoding: "utf8", maxBuffer: LISTING_BUFFER_BYTES }).split("\0"));
   const tracked = found.filter((path) => !untracked.has(path)).length;
   assert.ok(tracked > 500, `the real tree is a sizeable corpus (${tracked})`);
   assert.equal(independentlyCountTests(REPO_ROOT), tracked);
+});
+
+/** A stand-in `find` that lists one suite, prints `errors` and exits `code`. */
+function standInFind(dir: string, errors: string[], code: number): string {
+  const path = join(dir, "find");
+  writeFileSync(join(dir, "errors"), errors.map((line) => `${line}\n`).join(""));
+  writeFileSync(path, `#!/bin/sh\necho test/a.test.ts\ncat ${JSON.stringify(join(dir, "errors"))} >&2\nexit ${code}\n`);
+  chmodSync(path, 0o755);
+  return path;
+}
+
+test("W1-T17053 criterion 1: the control listing keeps its files when a mutants-* shadow vanishes while find runs", (t) => {
+  const { dir } = ownedFixtureDir(t, "find-vanished-shadow");
+  // The first is the line CI recorded on #22434 (run 49714702681); the others are the same error in curly quotes and from BSD find.
+  for (const error of ["find: 'test/mutants-OMAtSh': No such file or directory", "find: \u2018test/mutants-OMAtSh\u2019: No such file or directory",
+    "find: test/mutants-OMAtSh: No such file or directory"]) {
+    assert.deepEqual(findListing(dir, standInFind(dir, [error, error], 1)), ["test/a.test.ts"], error);
+  }
+});
+
+test("W1-T17053 criterion 2: any other find error still throws, with find's own message", (t) => {
+  const { dir } = ownedFixtureDir(t, "find-other-error");
+  const shadow = "find: 'test/mutants-OMAtSh': No such file or directory";
+  for (const [errors, code, message] of [
+    [["find: 'test/plan': No such file or directory"], 1, /test\/plan/],
+    [[shadow, "find: 'test/mutants-OMAtSh/test': No such file or directory"], 1, /mutants-OMAtSh\/test/],
+    [["find: 'test/mutants-OMAtSh': Permission denied"], 1, /Permission denied/],
+    [[shadow], 2, /find exited 2/],
+    [[], 1, /it printed no error/],
+  ] as Array<[string[], number, RegExp]>) {
+    assert.throws(() => findListing(dir, standInFind(dir, errors, code)), message, JSON.stringify(errors));
+  }
+  assert.throws(() => findListing(dir, join(dir, "absent")), /ENOENT/, "a find that cannot start is not an empty listing");
 });

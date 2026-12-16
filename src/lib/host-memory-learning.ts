@@ -408,6 +408,35 @@ export function recordPeak(workerClass: WorkerClass, peakMib: number, opts: Peak
 
 /** Every instance's samples of one class, from a bounded tail of each store file. A failure reads as no samples. */
 export function readPeakSamples(workerClass: WorkerClass, opts: PeakStoreOptions = {}, fileSamples = false): PeakSample[] {
+  return readClassSamples(workerClass, opts, fileSamples, (path, bytes) => parseSamples((opts.readTail ?? readFileTail)(path, bytes)));
+}
+
+/** Every class's samples in `WORKER_CLASSES.flatMap(readPeakSamples)` order, listing the store and reading and parsing
+ *  each file tail once instead of once per class. */
+export function readEveryClassPeakSamples(opts: PeakStoreOptions = {}): PeakSample[] {
+  const once = <T>(memo: Map<string, { value: T } | { error: unknown }>, key: string, run: () => T): T => {
+    let hit = memo.get(key);
+    if (hit === undefined) {
+      try {
+        hit = { value: run() };
+      } catch (thrown) {
+        hit = { error: thrown };
+      }
+      memo.set(key, hit);
+    }
+    if ("error" in hit) throw hit.error;
+    return hit.value;
+  };
+  const listed = new Map<string, { value: string[] } | { error: unknown }>();
+  const parsed = new Map<string, { value: PeakSample[] } | { error: unknown }>();
+  const shared: PeakStoreOptions = { ...opts,
+    list: (dir) => once(listed, dir, () => (opts.list ?? ((path: string) => readdirSync(path)))(dir)) };
+  return WORKER_CLASSES.flatMap((workerClass) => readClassSamples(workerClass, shared, false, (path, bytes) =>
+    once(parsed, `${bytes}:${path}`, () => parseSamples((opts.readTail ?? readFileTail)(path, bytes)))));
+}
+
+function readClassSamples(workerClass: WorkerClass, opts: PeakStoreOptions, fileSamples: boolean,
+  samplesOf: (path: string, bytes: number) => PeakSample[]): PeakSample[] {
   let names: string[];
   try {
     names = (opts.list ?? ((dir: string) => readdirSync(dir)))(storeDir(opts)).filter((name) => name.endsWith(".ndjson"));
@@ -420,8 +449,8 @@ export function readPeakSamples(workerClass: WorkerClass, opts: PeakStoreOptions
   const bytes = !fileSamples && CONCURRENT_FIRST_CLASSES.has(workerClass) ? PEAK_COMPACT_BYTES : PEAK_TAIL_BYTES;
   for (const name of names) {
     try {
-      const text = (opts.readTail ?? readFileTail)(join(storeDir(opts), name), bytes);
-      out.push(...parseSamples(text).filter((s) => s.workerClass === workerClass && (s.testFile !== undefined) === fileSamples));
+      out.push(...samplesOf(join(storeDir(opts), name), bytes)
+        .filter((s) => s.workerClass === workerClass && (s.testFile !== undefined) === fileSamples));
     } catch (error) {
       recordError(opts, "read", error);
     }

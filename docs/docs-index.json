@@ -638,6 +638,12 @@
       "grepHint": "Forensics: src/lib/github-event-wake.ts"
     },
     {
+      "path": "docs/forensics/heartbeat-shift-control.md",
+      "title": "Shifted heartbeat control: failure not reproduced",
+      "summary": "The heartbeat suite passes at every requested shift on the inspected HEAD; no failing assertion or defect class can be established from these runs.",
+      "grepHint": "Shifted heartbeat control: failure not reproduced"
+    },
+    {
       "path": "docs/forensics/held-worktree-retirement-record.md",
       "title": "Held-worktree retirement: recovered task evidence",
       "summary": "Inspected on 2026-12-14 at `origin/main`",
@@ -1052,6 +1058,12 @@
       "grepHint": "W1-T11043 record location"
     },
     {
+      "path": "docs/forensics/w1-t14038-runreview-hang.md",
+      "title": "W1-T14038 runReview hang in the worker sandbox",
+      "summary": "All four unmodified criteria passed. An injected HTTP 502 froze the terminal status retry after the fixture's last mock-clock tick.",
+      "grepHint": "W1-T14038 runReview hang in the worker sandbox"
+    },
+    {
       "path": "docs/forensics/w1-t15181-core-shed-table.md",
       "title": "Core memory-shed incident replay, 2026-11-26–27 UTC",
       "summary": "The retained core ledger extract contains 1,261 loop-lag rows and no shed or shed-held rows in the incident window.",
@@ -1068,6 +1080,12 @@
       "title": "W1-T16152 follow-up: authoritative task record and resolution",
       "summary": "This checkout holds no plan record for W1-T16152; its authoritative record is held in the configured ops catalog.",
       "grepHint": "W1-T16152 follow-up: authoritative task record and resolution"
+    },
+    {
+      "path": "docs/forensics/w1-t16179-record-provenance.md",
+      "title": "W1-T16179 task record provenance",
+      "summary": "W1-T16179 was filed in the ops catalog, where it remains under its original ID.",
+      "grepHint": "W1-T16179 task record provenance"
     },
     {
       "path": "docs/forensics/w1-t9930-blocked-inflight-attribution.md",
@@ -1376,6 +1394,12 @@
       "grepHint": "W1-T11038 record location"
     },
     {
+      "path": "docs/recon/w1-t14038-criterion-3-hang.md",
+      "title": "W1-T14038 criterion 3 hang comparison",
+      "summary": "The bounded local run and three inspected main-branch CI executions finished successfully; the reported hang did not reproduce in this checkout.",
+      "grepHint": "W1-T14038 criterion 3 hang comparison"
+    },
+    {
       "path": "docs/recon/w1-t14645-record-location.md",
       "title": "W1-T14645 task record location",
       "summary": "W1-T14645 has no task record in the inspected `origin/main` catalog or in base",
@@ -1514,6 +1538,12 @@
       "grepHint": "Run-child scope grounding for W1-T15005"
     },
     {
+      "path": "docs/research/sd-pam-census-undecidable.md",
+      "title": "Does systemd’s (sd-pam) member block the orphan-session census?",
+      "summary": "The availability check ran on 2026-12-16 from 16:07:36 to 16:08:16 UTC.",
+      "grepHint": "Does systemd’s (sd-pam) member block the orphan-session census?"
+    },
+    {
       "path": "docs/research/triage-relint-unavailable-census.md",
       "title": "Triage relint-unavailable census",
       "summary": "The seven-day replay contains 16 triage rows and one plan row, all caused by deterministic plan validation errors. Moving the seven-day window from the scout r…",
@@ -1542,6 +1572,12 @@
       "title": "W1-T16172 authoritative task record",
       "summary": "The authoritative W1-T16172 task record is in the `craigoley/remudero-ops` catalog.",
       "grepHint": "W1-T16172 authoritative task record"
+    },
+    {
+      "path": "docs/research/w1-t9071-sandbox-recycle-action-failure.md",
+      "title": "W1-T9071 sessions-action test failure in the sandbox",
+      "summary": "CAUSE: `rsync` was missing from the sandbox's `PATH`. The action printed `codex-sessions-to-data-disk: FAILED: copy into <fixture>/data-disk/codex-sessions` an…",
+      "grepHint": "W1-T9071 sessions-action test failure in the sandbox"
     },
     {
       "path": "docs/research/what-core-holds-for-one-operator.md",
