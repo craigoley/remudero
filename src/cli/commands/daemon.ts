@@ -916,21 +916,64 @@ export async function readPushedRunBranchesOutputAsync(
 /** The drain reader's page bound; W1-T9243 owns replacing it. */
 const CLOSED_RUN_BRANCH_PR_MAX_PAGES = 8;
 
+type PrListRow = { number?: number; head?: { ref?: string }; merged_at?: string | null; updated_at?: string };
+type PrListFetch = (args: string[]) => Promise<unknown>;
+const ghPrListFetch: PrListFetch = (args) => ghJsonAsync(args);
+
+/** The newest-updated-first pages of one pull-request list, to a short page, `maxPages`, or the page `last` accepts.
+ *  REJECTS on any failed or malformed page. */
+async function walkPrList(owner: string, repo: string, state: "open" | "closed", fetch: PrListFetch, maxPages: number,
+  last: (rows: readonly PrListRow[]) => boolean = () => false): Promise<PrListRow[]> {
+  const all: PrListRow[] = [];
+  for (let page = 1; page <= maxPages; page++) {
+    const rows = await fetch(boardPrsRestArgs(owner, repo, state, page, 100));
+    if (!Array.isArray(rows)) throw new Error(`${state} pull-request page ${page} of ${owner}/${repo} is not a list`);
+    all.push(...rows as PrListRow[]);
+    if (rows.length < 100 || last(all)) break;
+  }
+  return all;
+}
+
+const closedPrLines = (rows: readonly PrListRow[]): string =>
+  rows.filter((row) => row.head?.ref).map((row) => `${row.head!.ref}\t${row.merged_at == null}`).join("\n");
+
 /** W1-T14233: the daemon's closed-PR listing for `readClosedRunBranchPrs`, awaited so the loop never blocks on gh.
  *  REJECTS on any failed or malformed page, so the daemon ledgers it and every ref keeps blocking. */
 export async function readClosedRunBranchPrsOutputAsync(
-  owner: string, repo: string, fetch: (args: string[]) => Promise<unknown> = (args) => ghJsonAsync(args),
+  owner: string, repo: string, fetch: PrListFetch = ghPrListFetch,
 ): Promise<string> {
-  const lines: string[] = [];
-  for (let page = 1; page <= CLOSED_RUN_BRANCH_PR_MAX_PAGES; page++) {
-    const rows = await fetch(boardPrsRestArgs(owner, repo, "closed", page, 100));
-    if (!Array.isArray(rows)) throw new Error(`closed pull-request page ${page} of ${owner}/${repo} is not a list`);
-    for (const row of rows as Array<{ head?: { ref?: string }; merged_at?: string | null }>) {
-      if (row.head?.ref) lines.push(`${row.head.ref}\t${row.merged_at == null}`);
+  return closedPrLines(await walkPrList(owner, repo, "closed", fetch, CLOSED_RUN_BRANCH_PR_MAX_PAGES));
+}
+
+/** W1-T17125: the same listing for a daemon that asks on every refill. It holds what it has read, so the next walk
+ *  stops after the page that passes the newest update held; an equal time does not stop it, for rows changed in one
+ *  second sort in any order. A reopened pull request leaves the closed list without a row, so the open heads are read
+ *  beside it and their held rows left out. With nothing held, or the open heads unread, the whole bound is walked and
+ *  answers alone. INVARIANT: only a completed walk is held, so a failed page rejects and releases no branch. */
+export function createClosedRunBranchPrReader(owner: string, repo: string, fetch: PrListFetch = ghPrListFetch): () => Promise<string> {
+  const held = new Map<number, PrListRow>();
+  const updatedAtMs = (row: PrListRow): number => Date.parse(row.updated_at ?? "");
+  const holdable = (row: PrListRow): row is PrListRow & { number: number } => row.number !== undefined && Number.isFinite(updatedAtMs(row));
+  const openHeads = async (): Promise<ReadonlySet<string> | undefined> => {
+    try {
+      return new Set((await walkPrList(owner, repo, "open", fetch, Number.POSITIVE_INFINITY)).flatMap((row) => row.head?.ref ?? []));
+    } catch (error) {
+      void error; // Reason: without the open heads a held row may be stale, so the caller walks the whole bound instead.
+      return undefined;
     }
-    if (rows.length < 100) break;
-  }
-  return lines.join("\n");
+  };
+  return async () => {
+    const open = held.size > 0 ? await openHeads() : undefined;
+    const newestMs = Math.max(...[...held.values()].map(updatedAtMs));
+    const walked = await walkPrList(owner, repo, "closed", fetch, CLOSED_RUN_BRANCH_PR_MAX_PAGES,
+      (rows) => open !== undefined && rows.every(holdable) && updatedAtMs(rows.at(-1)!) < newestMs);
+    for (const row of walked) {
+      const before = holdable(row) ? held.get(row.number) : undefined;
+      if (holdable(row) && !(before && updatedAtMs(before) > updatedAtMs(row))) held.set(row.number, row);
+    }
+    if (open === undefined || !walked.every(holdable)) return closedPrLines(walked);
+    return closedPrLines([...held.values()].filter(({ head }) => head?.ref !== undefined && !open.has(head.ref)));
+  };
 }
 
 /** Render a {@link DaemonSummary} — "what happened, or is happening" — at a glance. */
@@ -2883,7 +2926,7 @@ export async function daemonCommand(
         // The daemon awaits and records failures at each tick and refill, then leaves dispatch eligible (W1-T5805).
         readPushedRunBranches: () => readPushedRunBranchesOutputAsync(targetCheckoutRoot),
         // W1-T14233: without it the W1-T1207 closed-unmerged exemption never applies in the daemon.
-        readClosedRunBranchPrs: () => readClosedRunBranchPrsOutputAsync(target.owner, target.repo, deps.closedRunBranchPrFetch),
+        readClosedRunBranchPrs: createClosedRunBranchPrReader(target.owner, target.repo, deps.closedRunBranchPrFetch),
         readOrphanRunBranchEvidence: orphanRunBranchEvidenceReader(
           join(config.root, "state", automaticBranchReapStateFileName(target.repo)),
           () => liveInflightRuns(inflightDir).map((r) => r.taskId),
