@@ -1016,6 +1016,12 @@
       "grepHint": "Forensics: src/lib/triage.ts"
     },
     {
+      "path": "docs/forensics/unread-rollup-followup.md",
+      "title": "The same-pass unread-rollup reread audit",
+      "summary": "The one-shot sweep, full daemon sweep, and ordinary daemon light sweep all reread unread rollups before per-PR disposition.",
+      "grepHint": "The same-pass unread-rollup reread audit"
+    },
+    {
       "path": "docs/forensics/unwired-gate-check.md",
       "title": "unwired-gate-check.mjs comment forensics",
       "summary": "The measured incidents, design arguments and rejected alternatives that were removed from",
