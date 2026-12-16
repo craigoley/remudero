@@ -1502,6 +1502,12 @@
       "grepHint": "Review-reuse follow-up (W1-T14745)"
     },
     {
+      "path": "docs/research/w1-t16172-authoritative-task-record.md",
+      "title": "W1-T16172 authoritative task record",
+      "summary": "The authoritative W1-T16172 task record is in the `craigoley/remudero-ops` catalog.",
+      "grepHint": "W1-T16172 authoritative task record"
+    },
+    {
       "path": "docs/research/what-core-holds-for-one-operator.md",
       "title": "What public core holds for one operator, who reads it, and where it moves",
       "summary": "Recon for W1-T13729. Read at core `origin/main` eb79fd765. Nothing was changed, filed or pushed.",
