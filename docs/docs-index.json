@@ -742,7 +742,7 @@
     {
       "path": "docs/forensics/ops-catalog-recurrence.md",
       "title": "Ops-catalog failure recurrence",
-      "summary": "Specific-failure recurrence is undetermined: the current catalog record is readable, but this checkout has no operational ledger extract.",
+      "summary": "One specific failure still recurs: 13 of the week's 23 failed landing reviews had finished, but could not publish because the daemon's reviewer code was behind…",
       "grepHint": "Ops-catalog failure recurrence"
     },
     {
