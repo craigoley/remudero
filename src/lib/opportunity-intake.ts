@@ -101,7 +101,8 @@ export function collectOpportunityCandidates(ports: OpportunityIntakePorts, work
       add("codeql-security", `${CODEQL_SECURITY_OPPORTUNITY_PREFIX}${pkg.ruleId}`, pkg.alerts[0]!.url, pkg.alerts.length, codeql.alerts.length, "scanned alerts", pkg.alerts.length, `open ${pkg.severity} security alerts`, `Repair CodeQL security rule ${pkg.ruleId} (${pkg.severity}) in one bounded fix; verify all ${pkg.alerts.length} alert(s) (${pkg.alerts.map((alert) => `#${alert.id}`).join(", ")}) without dismissing them.`);
     }
   } catch (error) {
-    unavailable.push(`codeql-security unavailable: ${String(error)}`);
+    const reason = `codeql-security unavailable: ${String(error)}`;
+    unavailable.push(reason);
   }
   try {
     const debt = readStandingRetroDebt(ports.readStandingDebt());
