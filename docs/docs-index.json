@@ -374,6 +374,12 @@
       "grepHint": "Census precheck: the git-free snapshot measurement gap"
     },
     {
+      "path": "docs/forensics/check-proof-executor-parity-timeout.md",
+      "title": "Check-proof executor parity timeout",
+      "summary": "Measurements at `0c6054132a0879b6696b38eec78e78da08c49933` on Node v24.23.0, Linux.",
+      "grepHint": "Check-proof executor parity timeout"
+    },
+    {
       "path": "docs/forensics/ci-gate-yml.md",
       "title": "ci-gate.yml forensics",
       "summary": "The measured forensics, incident narratives and design arguments removed from",
@@ -596,6 +602,12 @@
       "grepHint": "fs-race-safe.ts forensics"
     },
     {
+      "path": "docs/forensics/gardener-overseer-escalations.md",
+      "title": "Gardener overseer escalations",
+      "summary": "The scout's November 12, 2026 filing counted 22 escalation rows across seven days.",
+      "grepHint": "Gardener overseer escalations"
+    },
+    {
       "path": "docs/forensics/generate-docs-index.md",
       "title": "generate-docs-index.mjs comment forensics",
       "summary": "The measured incidents, design arguments and rejected alternatives that were removed from",
@@ -738,6 +750,12 @@
       "title": "Forensics — `src/lib/open-prs-rest.ts`",
       "summary": "A verbatim archive of the comment blocks compacted out of `src/lib/open-prs-rest.ts`. Each",
       "grepHint": "Forensics — `src/lib/open-prs-rest.ts`"
+    },
+    {
+      "path": "docs/forensics/ops-catalog-recurrence.md",
+      "title": "Ops-catalog failure recurrence",
+      "summary": "One specific failure still recurs: 13 of the week's 23 failed landing reviews had finished, but could not publish because the daemon's reviewer code was behind…",
+      "grepHint": "Ops-catalog failure recurrence"
     },
     {
       "path": "docs/forensics/ops-catalog-w1-t13525-record.md",
@@ -998,6 +1016,12 @@
       "grepHint": "Forensics: src/lib/triage.ts"
     },
     {
+      "path": "docs/forensics/unread-rollup-followup.md",
+      "title": "The same-pass unread-rollup reread audit",
+      "summary": "The one-shot sweep, full daemon sweep, and ordinary daemon light sweep all reread unread rollups before per-PR disposition.",
+      "grepHint": "The same-pass unread-rollup reread audit"
+    },
+    {
       "path": "docs/forensics/unwired-gate-check.md",
       "title": "unwired-gate-check.mjs comment forensics",
       "summary": "The measured incidents, design arguments and rejected alternatives that were removed from",
@@ -1120,7 +1144,7 @@
     {
       "path": "docs/instance-registry-selection-contract.md",
       "title": "Instance registry selection contract",
-      "summary": "W1-T9435 supplies an additive public read/binding contract and an explicitly opted-in",
+      "summary": "After their separate preservation PR lands, the host-specific steps live in the home repository's [operator notes](https://github.com/craigoley/remudero-ops/bl…",
       "grepHint": "Instance registry selection contract"
     },
     {
@@ -1150,7 +1174,7 @@
     {
       "path": "docs/operator-guide.md",
       "title": "Operator guide",
-      "summary": "This is the day-to-day view: what you actually type, what to watch, and what",
+      "summary": "After their separate preservation PR lands, the host-specific steps live in the home repository's [operator notes](https://github.com/craigoley/remudero-ops/bl…",
       "grepHint": "Operator guide"
     },
     {
@@ -1194,6 +1218,12 @@
       "title": "W1-T9157 ratification documentation placeholder",
       "summary": "W1-T9157 complements W1-T9156 and reserves space for related documentation changes.",
       "grepHint": "W1-T9157 ratification documentation placeholder"
+    },
+    {
+      "path": "docs/recon/W1-T13561-task-record.md",
+      "title": "W1-T13561 task record",
+      "summary": "Authoritative record: `craigoley/remudero-ops` at commit `a555c972d2ddab5d658862aba39a81c90f331542`, path `plan/tasks.d/W1-T13561-flow-awaiting-ci-checks-pendi…",
+      "grepHint": "W1-T13561 task record"
     },
     {
       "path": "docs/recon/cash-gpt-6-2-sol-bakeoff.md",
@@ -1308,6 +1338,12 @@
       "title": "The polled 404 — a real `gh` 404, silently caught, that leaks anyway (W1-T3679)",
       "summary": "METHOD, STATED UP FRONT. This repo (checked out here as a worktree) has no live shell into the",
       "grepHint": "The polled 404 — a real `gh` 404, silently caught, that leaks anyway (W1-T3679)"
+    },
+    {
+      "path": "docs/recon/unclosed-helper-calls-compared-to-end-of-file.md",
+      "title": "Unclosed helper calls compared to end of file",
+      "summary": "No real test file has one. The check's own reader closed every helper call in all 6,171 test files on main, and an added line was never charged.",
+      "grepHint": "Unclosed helper calls compared to end of file"
     },
     {
       "path": "docs/recon/w1-t11038-record-location.md",
@@ -1470,6 +1506,12 @@
       "title": "Review-reuse follow-up (W1-T14745)",
       "summary": "The pinned catalog commit is `7fd4c0510a990f2781caf51ea05feae69a1e7327`. [Catalog record](https://github.com/craigoley/remudero-ops/blob/7fd4c0510a990f2781caf5…",
       "grepHint": "Review-reuse follow-up (W1-T14745)"
+    },
+    {
+      "path": "docs/research/w1-t16172-authoritative-task-record.md",
+      "title": "W1-T16172 authoritative task record",
+      "summary": "The authoritative W1-T16172 task record is in the `craigoley/remudero-ops` catalog.",
+      "grepHint": "W1-T16172 authoritative task record"
     },
     {
       "path": "docs/research/what-core-holds-for-one-operator.md",
