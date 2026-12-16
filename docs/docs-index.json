@@ -686,6 +686,12 @@
       "grepHint": "Classify stuck pending review holds by owner identity before choosing a remedy"
     },
     {
+      "path": "docs/forensics/plan-gardener-ops-fingerprint.md",
+      "title": "Plan gardener: detecting ops-only changes",
+      "summary": "The plan gardener reads both catalogs, but its cheap due check observes only public-plan and credit-store mtimes.",
+      "grepHint": "Plan gardener: detecting ops-only changes"
+    },
+    {
       "path": "docs/forensics/plan-pr-emitter.md",
       "title": "Forensics — `src/lib/plan-pr-emitter.ts`",
       "summary": "A verbatim archive of the comment blocks compacted out of `src/lib/plan-pr-emitter.ts` when its",
@@ -1062,6 +1068,12 @@
       "title": "Plan-sync: the in-repo PR flow (W1-T15)",
       "summary": "`MASTER-PLAN.md` and `plan/tasks.yaml` are the one artifact whose edit history",
       "grepHint": "Plan-sync: the in-repo PR flow (W1-T15)"
+    },
+    {
+      "path": "docs/preopen-gate-branch-gap-recon.md",
+      "title": "Pre-open gate repair and PR-open branch-gap verdicts",
+      "summary": "The harness gives a measured pre-open gate failure one worker continuation. A later PR-open check can still refuse the pushed branch.",
+      "grepHint": "Pre-open gate repair and PR-open branch-gap verdicts"
     },
     {
       "path": "docs/probe.md",
