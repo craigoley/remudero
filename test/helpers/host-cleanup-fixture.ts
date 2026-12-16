@@ -82,7 +82,8 @@ function hostFlock(bin: string): string | undefined {
 }
 
 export function fixture(): Fixture {
-  const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}janitor-`));
+  // Physical, as the janitor prints and compares paths: macOS reaches its temp folder through a symlink.
+  const root = realpathSync(mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}janitor-`)));
   const home = join(root, "home");
   const scratch = join(root, "scratch");
   const archive = join(root, "archive");
@@ -200,6 +201,9 @@ export function enrollTranscriptStore(fx: Pick<Fixture, "root">, store: string) 
     writeFileSync(join(probes, "stat"), [
       "#!/bin/bash",
       `if [ "$1" = -c ] && [ "$2" = %u:%a ]; then case "\${4##*/}" in ${names}) echo 0:444; exit 0 ;; esac; fi`,
+      // The one GNU-only form the janitor reads with no BSD fallback of its own: mtime and name, for the resume history.
+      ...(process.platform === "darwin"
+        ? [`if [ "$1" = -c ] && [ "$2" = '%Y %n' ]; then shift 2; PATH="$TEST_HOST_PATH" exec stat -f '%m %N' "$@"; fi`] : []),
       'PATH="$TEST_HOST_PATH" exec stat "$@"',
     ].join("\n") + "\n", { mode: 0o755 });
     writeFileSync(join(probes, "lsattr"), [
