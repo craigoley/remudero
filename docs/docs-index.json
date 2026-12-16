@@ -1226,6 +1226,12 @@
       "grepHint": "W1-T9157 ratification documentation placeholder"
     },
     {
+      "path": "docs/recon-w1-t16098-record-lookup.md",
+      "title": "W1-T16098 task record lookup",
+      "summary": "No W1-T16098 task record exists in the plan history reachable from origin/main.",
+      "grepHint": "W1-T16098 task record lookup"
+    },
+    {
       "path": "docs/recon/W1-T13561-task-record.md",
       "title": "W1-T13561 task record",
       "summary": "Authoritative record: `craigoley/remudero-ops` at commit `a555c972d2ddab5d658862aba39a81c90f331542`, path `plan/tasks.d/W1-T13561-flow-awaiting-ci-checks-pendi…",
