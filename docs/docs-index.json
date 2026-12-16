@@ -1214,6 +1214,12 @@
       "grepHint": "W1-T9157 ratification documentation placeholder"
     },
     {
+      "path": "docs/recon-w1-t16098-record-lookup.md",
+      "title": "W1-T16098 task record lookup",
+      "summary": "No W1-T16098 task record exists in the plan history reachable from origin/main.",
+      "grepHint": "W1-T16098 task record lookup"
+    },
+    {
       "path": "docs/recon/cash-gpt-6-2-sol-bakeoff.md",
       "title": "Can the cadence trial cash:gpt-6.2-sol before a host entry exists?",
       "summary": "Repository reading at the supplied base `1771067ee5ac19c6312871895247705118c8e03e`.",
