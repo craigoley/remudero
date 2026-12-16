@@ -711,7 +711,19 @@ async function raiseRefusalAlarms(
 export const ESCALATION_ANSWER_HISTORY_SLICE: EscalationTriageSlice = {
   holder: "escalation-answers.refusal-history",
   steps: ["escalation_answer.ignored", "escalation_answer.refusal_alarm", "panel.question_answered"],
+  project: projectRefusalHistoryRow, version: "2",
 };
+
+/**
+ * A bot or fleet-authored refusal is read only for its origin ({@link rememberBotIgnored}); {@link observeRefusal}
+ * drops it. OBSERVED 2026-12-16 on the Azure host: 328,963 of the slice's 332,367 ignored rows were bot rows, from the
+ * re-ledgering W1-T10335 ended, held whole (174 MB) for the life of the process.
+ */
+function projectRefusalHistoryRow(row: Record<string, unknown>): Record<string, unknown> {
+  if (row.step !== "escalation_answer.ignored" || (row.reason !== "bot" && row.reason !== "fleet-authored")) return row;
+  const { step, ts, reason, origin } = row;
+  return { step, ts, reason, origin };
+}
 
 /**
  * W1-T10335: the bot comments this process has ledgered as ignored, by origin, oldest first. A bot's refusal is read by
