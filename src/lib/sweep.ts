@@ -24717,9 +24717,13 @@ export interface FixDispatchChildPorts {
   /** W1-T15111: the run id of a review that holds this head now, in any process ({@link liveReviewOfHead}), or `undefined`.
    *  The child reads it before any network read and again when its recheck refuses. A read that throws refuses the child. */
   reviewInFlight?: (pr: Pick<OpenPrView, "headSha" | "prUrl">) => string | undefined;
+  /** W1-T17013: whether a ci.yml run for `headSha` is queued or in progress NOW, read at act time: `undefined` when it
+   *  cannot be read. Absent, the recheck reads nothing (a test or a caller with no GitHub). */
+  readLiveCiRun?: (headSha: string) => Promise<boolean | undefined>;
 }
 
-export type FixDispatchRecheckPorts = Pick<FixDispatchChildPorts, "readLivePr" | "readTask" | "hold" | "readMergeFacts" | "log" | "stageClock">;
+export type FixDispatchRecheckPorts = Pick<FixDispatchChildPorts,
+  "readLivePr" | "readTask" | "hold" | "readMergeFacts" | "log" | "stageClock" | "readLiveCiRun">;
 
 /** W1-T13427: runs one step before the fix child's admission and writes its sweep.fix.prepare_timing row, also when the step throws. */
 export function timedFixStage<T>(
@@ -24794,6 +24798,15 @@ export async function recheckFixDispatch(
       if (adopted !== undefined) onHeadAdopted?.(adopted.pr);
       if (adopted !== undefined && (await ports.readLivePr(envelope.pr.prUrl))?.headSha !== adopted.pr.headSha) adopted = undefined;
       if (adopted === undefined) return refuse(`the PR head moved from ${envelope.pr.headSha} to ${live.headSha ?? "an unreadable head"}`);
+    }
+    // W1-T17013: a CI-red round was decided on a view that can be older than a CI run started since (core #22327: a light
+    // pass decided at 15:36, re-ran jobs itself, and dispatched at 16:28 while that rerun was live). At act time, a live run
+    // for the head decides the red, not this round; an unreadable answer is not permission to spend one.
+    const ciHead = (adopted ?? envelope).pr.headSha;
+    if (ports.readLiveCiRun && (envelope.evidence.ciFailures?.length ?? 0) > 0 && !envelope.evidence.resumeCi && ciHead) {
+      const liveRun = await timed("child-live-ci", () => ports.readLiveCiRun!(ciHead));
+      if (liveRun === undefined) return refuse(`whether a CI run for ${ciHead} is live could not be read`);
+      if (liveRun) return refuse(`a CI run for ${ciHead} is queued or in progress — its result decides this red, not a round decided before it`);
     }
     const taskId = envelope.pr.taskId;
     if (taskId !== undefined) {
