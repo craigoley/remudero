@@ -4007,6 +4007,18 @@ export const CODEX_HARNESS_COMMITS_PART =
   "command that writes. The harness commits every change you leave in the worktree when you finish. End your final " +
   "message with one line `COMMIT_MESSAGE: <conventional-commit subject, at most 100 characters>`.\n\n";
 
+export const CODEX_READS_GIT_PART =
+  "GIT: if the task below says you have no shell or must not run git, that was written for a provider without one. You " +
+  "have a shell here. Run git commands that only read whenever the task needs them: `git show <commit>:<path>`, `git log`, " +
+  "`git diff`, `git grep <pattern> <commit>`. When the task names a commit, read it from this checkout before you report " +
+  "anything about it as not measured. Every other part of that rule stands: run no git command that writes and no `gh`. " +
+  "The harness commits your saved edits, pushes them and owns the pull request.\n\n";
+
+export function codexGitPart(args: Pick<CodexSpawnArgs, "sandboxIntent" | "tools" | "cashTools">): string {
+  if (codexHarnessCommits(args)) return CODEX_HARNESS_COMMITS_PART;
+  return args.sandboxIntent === "disposable-review" || codexReadOnly(args) ? "" : CODEX_READS_GIT_PART;
+}
+
 const CODEX_FALLBACK_SUBJECT = "chore: commit the Codex worker's edits (harness commit, W1-T6148)";
 
 /** The subject a codex writer asked for: its last anchored `COMMIT_MESSAGE:` line, as worker.ts reads one. */
@@ -7809,7 +7821,7 @@ async function spawnCodexWorkerInPrivateTemp(
   });
   armClockBound();
   const harnessCommits = codexHarnessCommits(args);
-  const prompt = CODEX_DOCTRINE_PRELUDE + (harnessCommits ? CODEX_HARNESS_COMMITS_PART : "") + args.prompt;
+  const prompt = CODEX_DOCTRINE_PRELUDE + codexGitPart(args) + args.prompt;
   process.stdin.on("error", () => { /* Reason: EPIPE from a Codex that exited unread; its exit reports it. */ });
   process.stdin.write(`${prompt}\n`);
   process.stdin.end();
