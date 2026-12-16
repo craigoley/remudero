@@ -50,11 +50,17 @@ test("W1-T17142 criterion 2 under cpu-pressure the build dispatch holds a new ba
     [["fix", "cpu-pressure"], ["build", "cpu-pressure"]]);
 });
 
-test("W1-T17142 criterion 3 under cpu-pressure with no head past one cadence every fix and build starts as before", () => {
+test("W1-T17142 criterion 3 under cpu-pressure the held build and fix round start on the first pass with no head past one cadence", () => {
   let claimed = 0;
-  const claim = yieldingFixClaim("light", () => { claimed += 1; return { admitted: true } as const; },
-    rows("cpu-pressure", 7, T0 - CADENCE), T0, undefined, [head(7)]);
-  assert.equal(claim({ prNumber: 9 }).admitted, true);
+  const admit = () => { claimed += 1; return { admitted: true } as const; };
+  const held = yieldingFixClaim("light", admit, rows("cpu-pressure", 7, T0 - 2 * CADENCE), T0, undefined, [head(7)]);
+  assert.equal(held({ prNumber: 9 }).admitted, false, "while #7 waits past one cadence the round is held");
+  assert.equal(reviewPrecedenceHold("dispatch", T0, CADENCE)?.control, "REVIEW", "and so is a new build");
+  assert.equal(claimed, 0);
+  // The next pass: #7 got its review lane, and the only waiter has not yet waited one cadence. Nothing is held.
+  const next = T0 + CADENCE;
+  const freed = yieldingFixClaim("light", admit, rows("cpu-pressure", 8, next - CADENCE), next, undefined, [head(8)]);
+  assert.equal(freed({ prNumber: 9 }).admitted, true);
   assert.equal(claimed, 1);
-  assert.equal(reviewPrecedenceHold("dispatch", T0, CADENCE), undefined);
+  assert.equal(reviewPrecedenceHold("dispatch", next, CADENCE), undefined);
 });
