@@ -33139,6 +33139,27 @@ async function runSweepPinned(
                   break;
                 }
               }
+              // W1-T16499 — flake-screen is the owner of its own red: when it is the sole failed
+              // required check, give its exact Actions job one bounded rerun before spending a
+              // fix-round strike. The ordinary check-requeue ledger/key is shared with the other
+              // owner-driven reruns, so a persistent failure falls through to the existing fix
+              // path on the next pass. Any additional red check keeps the ordinary handling.
+              const flakeScreenFailure = ciFailuresForFix.length === 1 && ciFailuresForFix[0]?.name === "flake-screen"
+                ? ciFailuresForFix[0] : undefined;
+              const soleFlakeScreenRed = flakeScreenFailure !== undefined &&
+                (pr.redRequiredChecks ?? []).length === 1 && pr.redRequiredChecks?.[0] === "flake-screen";
+              if (soleFlakeScreenRed) {
+                const key = `${pr.headSha}@flake-screen`;
+                if (!requeuedCheckKeys.has(key) && flakeScreenFailure.jobId) {
+                  const result = await requeueCheckJob(deps, pr, flakeScreenFailure, checkDeferrals.get(key), ciGateRollup,
+                    { surface: "pr", owner: "flake-screen", outcome: "attempting", worker_strike_avoided: true });
+                  if (result.kind === "dispatched" || result.kind === "failed") requeuedCheckKeys.add(key);
+                  acted = false;
+                  standDownReason = `flake-screen failed on ${pr.headSha}; its owner re-ran the failed job` +
+                    (result.note ? ` (${result.note})` : "") + " — no fix strike";
+                  break;
+                }
+              }
               // W1-T1223 — A CANCELLED REQUIRED CHECK HAS NO DEFECT IN THE DIFF for a fix-rung
               // worker to read. Fires BEFORE `dispatchFix` so a PR whose ENTIRE red verdict is
               // cancellations never spends a strike on nothing.
