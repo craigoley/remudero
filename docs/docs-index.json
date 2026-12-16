@@ -1304,6 +1304,12 @@
       "grepHint": "Recon: the guard complements — what each gate structurally cannot see — 2026-08-11"
     },
     {
+      "path": "docs/research/recon-now-view-failure-census.md",
+      "title": "Now-view failure census",
+      "summary": "Verified on 2026-12-16 at `6ab6377ffa894fcebd0d627112f6b82254784e4f`.",
+      "grepHint": "Now-view failure census"
+    },
+    {
       "path": "docs/research/recon-open-failing-composition.md",
       "title": "Recon: what the 176 open-failing number is actually made of — 2026-08-06",
       "summary": "Run at origin/main `c7233cfb89e14a14ec53ad8a5d36ee4a25787832` (toplevel /home/user/remudero, branch main;",
