@@ -394,6 +394,33 @@ for the full contract and the regressions each rule fixes.
   sanctioned fix — never hand-edit `plan/tasks.yaml`'s status outside that
   path.
 
+### Rendered evidence (`previewSurface`)
+
+A repo whose UI changes should be read as rendered, not only as markup. A repo
+opts in by declaring a root `previewSurface` key in its config. The key holds:
+
+- `command` — the argv that serves a checkout (never a shell string);
+- `url` — the http(s) origin that checkout answers on, e.g. `http://127.0.0.1:4173`;
+- `routes` — a non-empty list of `{ route, paths }`, where `route` starts with `/`
+  and `paths` lists the repo paths whose change can alter that route;
+- `startTimeoutMs` — optional, how long to wait for the served checkout (positive).
+
+A repo that declares no `previewSurface` gets no rendered evidence and reviews
+exactly as before.
+
+When a pull request touches a declared route, the harness (never the worker)
+serves the base and the head checkouts and captures each touched route at two
+widths: **390** (phone) and **1440** (laptop). The images are stored beside the
+review record, and the reviewer receives their paths in a `RENDERED EVIDENCE`
+section beside the diff. Each capture is reported as measured or unmeasured:
+a capture that is absent or failed is recorded `unmeasured` with its reason,
+never as a pass or a clean render.
+
+Rendered evidence is information to weigh, not a gate. Rendered evidence
+never changes a verdict: a screenshot cannot turn a `blocked_*` into `merged`,
+nor the reverse. Read the captures beside the diff and the review comments before
+deciding.
+
 ## Changing the plan
 
 Plan edits (`MASTER-PLAN.md`, `plan/tasks.yaml`) go through the **same PR gate
