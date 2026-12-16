@@ -344,6 +344,12 @@
       "grepHint": "board.ts comment forensics"
     },
     {
+      "path": "docs/forensics/census-precheck-git-free-gap.md",
+      "title": "Census precheck: the git-free snapshot measurement gap",
+      "summary": "The operator ruling is whether snapshot mode should materialize a Git repository for",
+      "grepHint": "Census precheck: the git-free snapshot measurement gap"
+    },
+    {
       "path": "docs/forensics/ci-gate-yml.md",
       "title": "ci-gate.yml forensics",
       "summary": "The measured forensics, incident narratives and design arguments removed from",
