@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
+import { rewriteBodyProof } from "#src/lib/body-repair.js";
+import { shapeCommitMessage } from "#src/lib/commit-message.js";
 import { DEFAULT_SWEEP_POLICY, runSweep, type OpenPrView, type SweepDeps } from "#src/lib/sweep.js";
-import { repairPrMetadata } from "#src/run-task.js";
 
 const HEAD = "e".repeat(40);
 const ACCEPTANCE_GATE = "acceptance-author-gate";
+const OBSOLETE_PROOF = "unit test: obsolete proof";
 const PLAN_CRITERION = { claim: "the added suite passes", proof: "unit test: test/sweep/example.test.ts" };
 
 function pull(prNumber: number, failures: readonly string[] = [ACCEPTANCE_GATE]): OpenPrView {
@@ -30,7 +32,7 @@ function pull(prNumber: number, failures: readonly string[] = [ACCEPTANCE_GATE])
         ? "acceptance-author-gate: REFUSED (trailer-body-proof-divergence) — body and task proofs differ"
         : "check failed",
     })),
-    body: "## Acceptance\n\n- the added suite passes | unit test: obsolete proof\n\nRemudero-Task: W1-T16523\n",
+    body: `## Acceptance\n\n- the added suite passes | ${OBSOLETE_PROOF}\n\nRemudero-Task: W1-T16523\n`,
   };
 }
 
@@ -50,16 +52,18 @@ function harness() {
     dispatchFix: (pr) => { dispatches.push(pr.prNumber); },
     log: () => {},
     escalate: (pr) => { escalations.push(pr.prNumber); },
-    repairMetadata: (pr, checks) => {
+    // The edits repairPrMetadata makes, built from its leaves: test/ may gain no new importer of run-task.
+    // a-metadata-only-body-red-gets-its-proof-repaired-not-a-question.test.ts covers repairPrMetadata itself.
+    repairMetadata: async (pr, checks) => {
       repairs.push({ prNumber: pr.prNumber, checks: [...checks] });
-      return repairPrMetadata(
-        pr,
-        checks,
-        (_url, fields) => { writes.push(fields); },
-        () => ({ title: "Broken title", body: pr.body }),
-        () => [PLAN_CRITERION],
-        () => ({ kind: "read", files: [] }),
-      );
+      if (checks.includes("commitlint")) {
+        writes.push({ title: shapeCommitMessage("fix(pr)", "Broken title").header });
+        return { repaired: true, reason: "edited title through the PR REST endpoint" };
+      }
+      const body = rewriteBodyProof(pr.body ?? "", OBSOLETE_PROOF, PLAN_CRITERION.proof);
+      assert.ok(body, "the fixture body names the obsolete proof once");
+      writes.push({ body });
+      return { repaired: true, reason: "edited body through the PR REST endpoint" };
     },
   };
   return { rows, repairs, escalations, writes, dispatches, deps };
