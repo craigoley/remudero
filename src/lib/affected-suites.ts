@@ -20,7 +20,7 @@
 import { execFile, spawnSync, type ExecFileOptionsWithStringEncoding } from "node:child_process";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, normalize } from "node:path";
+import { basename, dirname, join, normalize } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import {
@@ -34,8 +34,9 @@ import {
   usedAtRuntime,
   type ImpactArmInput,
 } from "./test-impact-map.js";
+import { readFileIfExists, writeAtomic } from "./fs-race-safe.js";
 import { RMD_TMP_PREFIX } from "./tmp.js";
-import { resolveTestPath, type ResolveTestPathOptions } from "./test-path-resolver.js";
+import { isBasenameEligibleTestPath, resolveTestPath, sameTestFile, type ResolveTestPathOptions } from "./test-path-resolver.js";
 import { hostWorktreeGit, hostWorktreeGitAsync } from "./worktree-git.js";
 import { REVIEW_MATERIAL_ADVANCE_PATHS } from "./self-sync.js";
 import { resolveRepoLayout } from "./repo-layout.js";
@@ -85,7 +86,10 @@ export interface AffectedSelection {
 export interface AffectedSuitesInput {
   /** Every tracked code file under src/, scripts/, bin/ and test/, with its content. */
   files: ReadonlyMap<string, string>;
-  /** W1-T16891: how many of `files` this listing read from disk; a blob an earlier listing held is not read again. */
+  /** W1-T17022: each file of {@link SELECTOR_EDGES_DIR} in the same tree as `files`, path to text. Absent means the
+   *  reader did not look, so a change to one of them is a named full run. */
+  selectorEdges?: ReadonlyMap<string, string>;
+  /** W1-T16891: how many tracked files this listing read from disk; a blob an earlier listing held is not read again. */
   diskReads?: number;
   /** Suites that read a changed file by path (diff-class's census and plan-reading sets). */
   pathReaders: readonly string[];
@@ -496,6 +500,74 @@ export function buildAffectedSuitesGraph(
   return { dependencies, importers, directImports, namedDependencies };
 }
 
+/** W1-T17022 — one JSON file per suite, each holding the edges a coverage run proved the graph and the read map
+ *  miss. Two repairs for two suites add two files, so they never edit the same lines. */
+export const SELECTOR_EDGES_DIR = "scripts/selector-edges";
+/** The suite that validates the directory; a change to any file in it selects this suite. */
+const SELECTOR_EDGES_SUITE = "test/gardeners/a-recorded-selector-edge-is-one-data-file.test.ts";
+
+/** One changed path that must select the file's suite, and the task or coverage run that recorded it. */
+export interface SelectorEdge {
+  path: string;
+  recordedBy: string;
+}
+
+/** Every file of the directory but its README, so a misnamed or nested one is refused rather than ignored. */
+function isSelectorEdgeFile(path: string): boolean {
+  return path.startsWith(`${SELECTOR_EDGES_DIR}/`) && path !== `${SELECTOR_EDGES_DIR}/README.md`;
+}
+
+/** The one file that holds `suite`'s edges. Named by basename, a test's identity, so a moved suite keeps its file. */
+export function selectorEdgeFilePath(suite: string): string {
+  return `${SELECTOR_EDGES_DIR}/${basename(suite).replace(/\.test\.ts$/, "")}.json`;
+}
+
+/** THE VALIDATOR for one edge file. `trackedSuite` resolves a cited suite in the tree being judged, or returns
+ *  undefined when that tree has no such test; omitted, only the file itself is judged. */
+export function parseSelectorEdgeFile(
+  path: string, text: string, trackedSuite: (cited: string) => string | undefined = (cited) => cited,
+): { suite: string; edges: SelectorEdge[] } | { problem: string } {
+  let value: { suite?: unknown; edges?: unknown } | null;
+  try {
+    value = JSON.parse(text) as typeof value;
+  } catch {
+    // The parser's own message quotes the file's text, so it is not repeated.
+    return { problem: `${path} is not valid JSON` };
+  }
+  const { suite, edges } = value ?? {};
+  if (typeof suite !== "string" || !isBasenameEligibleTestPath(suite)) return { problem: `${path} names no test suite` };
+  if (path !== selectorEdgeFilePath(suite)) return { problem: `${path} holds ${suite}, whose file is ${selectorEdgeFilePath(suite)}` };
+  if (!Array.isArray(edges) || edges.length === 0) return { problem: `${path} records no edges` };
+  const bad = (edges as Array<Partial<SelectorEdge> | null>).findIndex((edge) =>
+    typeof edge?.path !== "string" || !/^[^/\\]+(?:\/[^/\\]+)*$/.test(edge.path) || normalize(edge.path) !== edge.path || edge.path.startsWith("..") ||
+    typeof edge.recordedBy !== "string" || edge.recordedBy.trim() === "");
+  if (bad >= 0) return { problem: `${path}: edge ${bad + 1} needs a repository-relative path and what recorded it` };
+  const tracked = trackedSuite(suite);
+  if (tracked === undefined) return { problem: `${path} names ${suite}, which is not a tracked test` };
+  return { suite: tracked, edges: edges as SelectorEdge[] };
+}
+
+/** THE WRITER: record `edges` for `suite` in the checkout at `root`, creating its file or extending it. Edges are
+ *  sorted by path and an edge already held keeps its first recorder, so the same edges in any order give the same
+ *  bytes and recording one again changes nothing. THROWS rather than write over a file it cannot read as valid. */
+export function recordSelectorEdges(root: string, suite: string, edges: readonly SelectorEdge[]): { path: string; changed: boolean } {
+  const path = selectorEdgeFilePath(suite);
+  const before = readFileIfExists(join(root, path));
+  const held = before === undefined ? { suite, edges: [] } : parseSelectorEdgeFile(path, before);
+  if ("problem" in held) throw new Error(`selector edges: ${held.problem}`);
+  const all: SelectorEdge[] = [];
+  for (const { path: changed, recordedBy } of [...held.edges, ...edges]) {
+    if (!all.some((edge) => sameTestFile(edge.path, changed))) all.push({ path: changed, recordedBy });
+  }
+  all.sort((a, b) => (a.path < b.path ? -1 : 1));
+  const after = `${JSON.stringify({ suite: held.suite, edges: all }, null, 2)}\n`;
+  const written = parseSelectorEdgeFile(path, after);
+  if ("problem" in written) throw new Error(`selector edges: ${written.problem}`);
+  if (after === before) return { path, changed: false };
+  writeAtomic(join(root, path), after);
+  return { path, changed: true };
+}
+
 /** THE SELECTOR — see the file header. Pure: it decides from `input` alone. */
 export function selectAffectedSuites(changed: readonly string[], input: AffectedSuitesInput): AffectedSelection {
   const files = changed.filter((f) => f.length > 0);
@@ -518,6 +590,16 @@ export function selectAffectedSuites(changed: readonly string[], input: Affected
     };
   }
 
+  // Deleted, untracked, or never read: the suite it named is unknown here, so nothing narrower is safe.
+  const absentEdgeFile = files.find((file) => isSelectorEdgeFile(file) && input.selectorEdges?.has(file) !== true);
+  if (absentEdgeFile !== undefined) {
+    return {
+      suites: [], fullRun: true,
+      reasons: [`full run: changed selector edge file ${absentEdgeFile} is absent from the current selector input`],
+      recentOnly: { floor: [] },
+    };
+  }
+
   const reasons = new Map<string, string>();
   const pick = (suite: string, why: string) => {
     if (!reasons.has(suite)) reasons.set(suite, why);
@@ -535,6 +617,19 @@ export function selectAffectedSuites(changed: readonly string[], input: Affected
     const resolved = resolveTestPath(cited, suitePathOptions);
     return "path" in resolved ? resolved.path : cited;
   };
+
+  const trackedSuite = (cited: string): string | undefined => {
+    const suite = suitePath(cited);
+    return input.files.has(suite) ? suite : undefined;
+  };
+  const recordedEdges: Array<{ file: string; suite: string; edges: readonly SelectorEdge[] }> = [];
+  for (const [file, text] of input.selectorEdges ?? []) {
+    const parsed = parseSelectorEdgeFile(file, text, trackedSuite);
+    if ("problem" in parsed) {
+      return { suites: [], fullRun: true, reasons: [`full run: ${parsed.problem}`], recentOnly: { floor: [] } };
+    }
+    recordedEdges.push({ file, ...parsed });
+  }
 
   const reviewPath = new Set<string>(REVIEW_MATERIAL_ADVANCE_PATHS);
   const reviewQueue = [...reviewPath];
@@ -584,6 +679,15 @@ export function selectAffectedSuites(changed: readonly string[], input: Affected
   }
 
   const pathReaders = [...input.pathReaders];
+  // W1-T17022: the recorded edges kept as data feed the same list as the blocks below.
+  for (const { file, suite, edges } of recordedEdges) {
+    const hit = edges.find((edge) => changedSet.has(suitePath(edge.path)));
+    if (hit === undefined && !changedSet.has(file)) continue;
+    pathReaders.push(suite);
+    pick(suite, hit === undefined ? `its edges changed in ${file}` : `recorded edge from ${hit.path} in ${file}`);
+  }
+  const edgesSuite = trackedSuite(SELECTOR_EDGES_SUITE);
+  if (edgesSuite !== undefined && files.some(isSelectorEdgeFile)) pathReaders.push(edgesSuite);
   // Standalone tsc probes run a compiler child whose diagnostics and timeouts aren't tracked by
   // runtime coverage. Keep them in every selection arm for TypeScript changes, including tests.
   if (files.some((f) => /^(?:src|scripts|bin|test)\/.*\.(?:[cm]?ts|tsx)$/.test(f))) {
@@ -1312,6 +1416,15 @@ export function selectAffectedSuites(changed: readonly string[], input: Affected
   if (input.files.has(planBaseReader) && planBaseReaderEdges.some((edge) => changedSet.has(edge))) {
     pathReaders.push(planBaseReader);
   }
+  // W1-T16290: keep the inbox draft bake-off selected for both recorded plan-loader edges.
+  const inboxBakeoff = suitePath("test/the-inbox-draft-lead-is-chosen-by-a-bake-off.test.ts");
+  const inboxBakeoffEdges = [
+    "src/lib/plan.ts",
+    suitePath("test/plan/the-plan-loader-refuses-a-verify-that-is-not-auto-or-human.test.ts"),
+  ];
+  if (input.files.has(inboxBakeoff) && inboxBakeoffEdges.some((edge) => changedSet.has(edge))) {
+    pathReaders.push(inboxBakeoff);
+  }
   // W1-T15375: keep the scout's healed-tree regression with the recorded reviewer-health changes.
   const healedTreeUnavailable = suitePath("test/worker/run-task/scout-reviewer-healed-tree-unavailable.test.ts");
   const healedTreeUnavailableEdges = [
@@ -1579,8 +1692,8 @@ export function readAffectedSuitesInput(
     listingLines(spawnSync(cmd, args, { cwd: repoRoot, encoding: "utf8" }), `${cmd} ${args.join(" ")}`);
   // W1-T6136: coveragePrecheck (run-task.ts) passes a WORKER worktree, so the listing goes through the leaf.
   const tracked = hostWorktreeGit(repoRoot, TRACKED_CODE_ARGS, { maxBuffer: 1 << 26 });
-  const { files, diskReads } = trackedCodeFiles(repoRoot, tracked);
-  return { files, diskReads, pathReaders: readAffectedListings(repoRoot, changed), packageRoot: repoRoot, ...extra };
+  const listed = trackedCodeFiles(repoRoot, tracked);
+  return { ...listed, pathReaders: readAffectedListings(repoRoot, changed), packageRoot: repoRoot, ...extra };
 }
 
 /** W1-T7744 — {@link readAffectedSuitesInput} with its git and listing children awaited, for the build lane the
@@ -1591,8 +1704,8 @@ export async function readAffectedSuitesInputAsync(
   extra: { recentFailures?: readonly string[]; symbolSuites?: readonly string[] } = {},
 ): Promise<AffectedSuitesInput> {
   const tracked = await hostWorktreeGitAsync(repoRoot, TRACKED_CODE_ARGS, { maxBuffer: 1 << 26 });
-  const { files, diskReads } = trackedCodeFiles(repoRoot, tracked);
-  return { files, diskReads, pathReaders: await readAffectedListingsAsync(repoRoot, changed), packageRoot: repoRoot, ...extra };
+  const listed = trackedCodeFiles(repoRoot, tracked);
+  return { ...listed, pathReaders: await readAffectedListingsAsync(repoRoot, changed), packageRoot: repoRoot, ...extra };
 }
 
 const CODE_ROOTS = ["src", "scripts", "bin", "test"];
@@ -1604,10 +1717,12 @@ const TRACKED_CODE_ARGS = ["ls-files", "-t", "-c", "-m", "-s", "--", ...CODE_ROO
  *  share blobs share one string per blob, and an unchanged blob is never read again. Replaced by each listing. */
 let blobTexts = new Map<string, string>();
 
-/** The tracked code files in an `ls-files -t -c -m -s` listing, with their contents. A path tagged `C` (changed on
- *  disk), or one not at stage 0, is read from disk and never cached: its blob sha does not name what is on disk. */
-function trackedCodeFiles(repoRoot: string, tracked: string): { files: Map<string, string>; diskReads: number } {
+/** The tracked code files in an `ls-files -t -c -m -s` listing, and the selector edge files, with their contents. A path
+ *  tagged `C` (changed on disk), or one not at stage 0, is read from disk and never cached: its blob sha does not name
+ *  what is on disk. */
+function trackedCodeFiles(repoRoot: string, tracked: string): { files: Map<string, string>; selectorEdges: Map<string, string>; diskReads: number } {
   const files = new Map<string, string>();
+  const selectorEdges = new Map<string, string>();
   const entries = tracked.split("\n").flatMap((line) => {
     const tab = line.indexOf("\t");
     if (tab < 0) return [];
@@ -1619,18 +1734,19 @@ function trackedCodeFiles(repoRoot: string, tracked: string): { files: Map<strin
   let reads = 0;
   for (const { tag, sha, stage, path } of entries) {
     if (tag === "C") continue;
-    if (!CODE_FILE.test(path) || files.has(path)) continue;
+    const into = isSelectorEdgeFile(path) ? selectorEdges : CODE_FILE.test(path) ? files : undefined;
+    if (into === undefined || into.has(path)) continue;
     const cacheable = stage === "0" && sha !== undefined && !onDisk.has(path);
     const cached = cacheable ? held.get(sha) ?? blobTexts.get(sha) : undefined;
     if (cached !== undefined) {
-      files.set(path, cached);
+      into.set(path, cached);
       held.set(sha, cached);
       continue;
     }
     try {
       reads += 1;
       const text = readFileSync(join(repoRoot, path), "utf8");
-      files.set(path, text);
+      into.set(path, text);
       if (cacheable) held.set(sha, text);
     } catch (err) {
       // Tracked but gone from disk imports nothing now; any other read failure is real.
@@ -1638,7 +1754,7 @@ function trackedCodeFiles(repoRoot: string, tracked: string): { files: Map<strin
     }
   }
   blobTexts = held;
-  return { files, diskReads: reads };
+  return { files, selectorEdges, diskReads: reads };
 }
 
 /** diff-class's census and plan-reading listings for `repoRoot`, from {@link HARNESS_ROOT}'s copy

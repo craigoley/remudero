@@ -15,6 +15,8 @@ import { spawn, spawnSync } from "node:child_process";
 import { closeSync, fstatSync, openSync, readSync, rmSync, writeFileSync } from "node:fs";
 import { boundChildByLoopTime } from "./loop-bounded-child.js";
 import { join, relative } from "node:path";
+import { WRITE_ONLY_LEDGER_BASELINE } from "./baseline-self-serve.js";
+import { isOwnFileRefreshRow } from "./ledger-carry.js";
 import { step, type Steps } from "./git-push.js";
 import { singlePrRestArgs } from "./open-prs-rest.js";
 import { mergePlanBlobsQuarantiningDuplicates, parseBlobBatch, PlanBlobCache } from "./plan.js";
@@ -175,6 +177,21 @@ export function distanceRefreshCause(
   return { reason: undefined, files: [] };
 }
 
+/** The gate that reads {@link WRITE_ONLY_LEDGER_BASELINE}. */
+export const WRITE_ONLY_LEDGER_GATE_SCRIPT = "scripts/write-only-ledger-step-ratchet.mjs";
+
+/** W1-T15505 — is the write-only ledger step baseline the ONLY main change that refreshes this PR? Judged over every
+ *  cause at once, because {@link distanceRefreshCause} names overlaps alone when there are some. An unread or cut list,
+ *  or an edit to the gate's own script on either side, answers no. */
+export function onlyWriteOnlyBaselineRefreshes(prFiles: readonly string[] | undefined, base: BaseChangedFiles | undefined): boolean {
+  if (prFiles === undefined || base === undefined || base.truncated) return false;
+  if (prFiles.includes(WRITE_ONLY_LEDGER_GATE_SCRIPT) || base.files.includes(WRITE_ONLY_LEDGER_GATE_SCRIPT)) return false;
+  const own = new Set(prFiles);
+  const causes = base.files.filter((f) => (own.has(f) && !OWN_FILE_OVERLAP_EXEMPT.has(f)) ||
+    REFRESH_RELEVANT_BASE_PATHS.some((glob) => refreshPathMatches(glob, f)));
+  return causes.length > 0 && causes.every((f) => f === WRITE_ONLY_LEDGER_BASELINE);
+}
+
 /** W1-T9536 — the PR's own non-plan files (`undefined` when unread or cut short) and main's files
  *  since the merge base. Plan paths are left to the merged-plan load (W1-T5748). */
 export interface OwnFilesReadings {
@@ -213,11 +230,8 @@ export const OWN_FILES_REFRESH_BOUND = 3;
 export function ownFilesRefreshCounts(lines: Iterable<Record<string, unknown>>): Map<string, number> {
   const heads = new Map<string, Set<string>>();
   for (const l of lines) {
-    const preflight = l.step === "automerge.direct_merge_updated" && l.reason === "main_changed_own_files" &&
-      l.own_files_cause === "overlap";
-    const sweep = l.step === "sweep.update_branch.updated" &&
-      (l.own_files_overlap === true || l.update_reason === "distance-overlap");
-    if (!(preflight || sweep) || typeof l.pr_url !== "string") continue;
+    if (!isOwnFileRefreshRow(l) || typeof l.pr_url !== "string") continue;
+    const preflight = l.step === "automerge.direct_merge_updated";
     const head = preflight ? l.prior_head_sha : l.head_sha;
     const set = heads.get(l.pr_url) ?? new Set<string>();
     set.add(typeof head === "string" ? head : `unkeyed-${set.size}`);
