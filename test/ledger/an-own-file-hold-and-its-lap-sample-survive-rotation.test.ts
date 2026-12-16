@@ -83,7 +83,7 @@ test("the measured lap sample survives rotation once its PRs merge", () => {
 
 test("a lap only a lap row holds is never written again, so the step's cap ages it out", () => {
   const lap = { pr_url: HOLDER, refreshed_at: iso(NOW - 90 * MIN), lap_ms: 30 * MIN };
-  const carried = [{ step: OWN_FILES_LAP_STEP, ...settledLapRow(lap) }];
+  const carried: Array<Record<string, unknown>> = [{ step: OWN_FILES_LAP_STEP, ...settledLapRow(lap) }];
   assert.deepEqual(droppedSettledLaps(carried, []), []);
   assert.equal(carried[0]!.pr_url, undefined, "a lap row is not keyed as PR activity");
   // A malformed lap row is not a lap.
