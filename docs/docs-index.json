@@ -644,6 +644,12 @@
       "grepHint": "Shifted heartbeat control: failure not reproduced"
     },
     {
+      "path": "docs/forensics/held-unpublished-retirement-conflict.md",
+      "title": "Held worktrees with unpublished commits",
+      "summary": "The Azure janitor can retire an unpublished worktree despite its keep-in-place rule.",
+      "grepHint": "Held worktrees with unpublished commits"
+    },
+    {
       "path": "docs/forensics/held-worktree-retirement-record.md",
       "title": "Held-worktree retirement: recovered task evidence",
       "summary": "Inspected on 2026-12-14 at `origin/main`",
