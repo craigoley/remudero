@@ -1329,6 +1329,17 @@ export function selectAffectedSuites(changed: readonly string[], input: Affected
   if (input.files.has(draftFinalMessage) && draftFinalMessageEdges.some((edge) => changedSet.has(edge))) {
     pathReaders.push(draftFinalMessage);
   }
+  // W1-T16458: the hand-filing destination suite was missed by a coverage shard retry on these
+  // plan catalog edges; it exercises plan destinations through a child CLI, not an import edge.
+  const handFilingDestination = suitePath("test/worker/run-task/a-hand-filing-follows-the-plan-destination.test.ts");
+  const handFilingDestinationEdges = [
+    "scripts/plan-reader-catalog-baseline.json",
+    "src/lib/plan.ts",
+    suitePath("test/plan/a-satellite-plans-core-records-resolve-their-dependencies-in-the-core-catalog.test.ts"),
+  ];
+  if (input.files.has(handFilingDestination) && handFilingDestinationEdges.some((edge) => changedSet.has(edge))) {
+    pathReaders.push(handFilingDestination);
+  }
   const shadowInstanceSafety = suitePath("test/shadow-instance-safety.test.ts");
   const shadowInstanceSafetyEdges = [
     "src/lib/arm-auto-merge.ts",
