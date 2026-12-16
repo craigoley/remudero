@@ -155,3 +155,100 @@ Deferred from W1-T4574: gardener consumption of the failure event; automated fre
 The site currently accepts no production `field-trials-v1` artifact. The first real release needs an approved public opt-in corpus, a frozen scoring and interval method, two comparable arms, assignment audit, denominators/coverage, uncertainty, date and provenance, a privacy review, and a revocation path. Static release data are reviewed as source; the marketing site never queries a private daemon. Release charts have an accessible table with the same values and a short description of the trend, following [W3C guidance on complex charts](https://www.w3.org/WAI/tutorials/images/complex/). Distinguish experimental estimates from observational fleet trends and keep a visible change log for rescored, superseded, or withdrawn results.
 
 The next implementation slices are deliberately independent: (1) `benchmark-run-v1` metadata and falsifiers for missing cost/outcome/served-model fields; (2) deterministic local cohort projection with lineage, late-data replay and resource accounting; (3) A/A allocation and integrity report on public fixtures; (4) insight-gardener proposals on derived cohorts; (5) reviewed aggregate release builder and site integration. No slice adds a new PR-stopping check. Existing routing and archives continue to work if the benchmark projection is unavailable. Publish a graph only after the relevant cohort has an actual release receipt.
+
+## Clean-draft turn counts: where they can be sourced
+
+The daemon extracted the three inbox steps from the host ledger for 2026-11-16T04:49:21.004Z (inclusive) through 2026-12-16T04:49:21.004Z (exclusive). Its receipt reports one live file, zero plain rotations, 425 gzip rotations and zero unread archives. The three steps returned 4,583 rows. The newest selected row was 2026-12-16T04:02:37.812Z.
+
+| Candidate source | Unit and per-draft turn coverage | Rows | First timestamp (UTC) | Last timestamp (UTC) |
+| --- | --- | ---: | --- | --- |
+| Draft spawn's ledger envelope (`inbox.draft_synthesized`) | One returned worker attempt, including retries and escalations. Numeric `num_turns` appears on 1,856 rows, with 1,246 missing. Per-provider coverage is Claude 1,189/1,934, Codex 599/818 and cash 68/350. Numeric counts first appear at 2026-11-25T05:50:53.042Z. A count describes that attempt and needs attribution to the adopted clean draft. | 3,102 | 2026-11-16T05:31:56.986Z | 2026-12-16T04:02:35.562Z |
+| Draft completion receipt (`inbox.drafted`) | One adopted completion with a lint outcome. All 1,465 completion IDs are distinct. Of 1,275 lint-clean receipts, 114 lack `draft_input_key`. None carries a turn count or an attempt/session ID. | 1,465 | 2026-11-16T05:33:06.612Z | 2026-12-16T04:02:37.812Z |
+| Inbox bake-off rows (`inbox.bakeoff`) | One aggregate per replay candidate. Across three runs, six rows are partial. The rows sum to 21 lint-clean drafts and 67 syntheses (worker attempts). `clean` counts fragments that pass the bounded relint and `cleanPerDollar` measures clean drafts per cash dollar. There is no per-draft turn count. See [`scoreCandidate`](../../src/lib/inbox-bakeoff.ts). | 16 | 2026-11-18T22:18:47.759Z | 2026-12-04T14:07:34.477Z |
+| Worker transcript store (`~/.claude/projects/<sanitized-cwd>/`) | Stores SDK session transcript files, with events as records. [`worker-scratch.ts`](../../src/lib/worker-scratch.ts) identifies the store. [`findBuilderTranscript`](../../src/lib/fix-lineage-replay.ts) locates a builder session for replay and the replay stages a copy. The checkout has no verified reader that produces a per-draft terminal turn count from this store. Transcript contents are unavailable in this checkout and outside the ledger extract. | UNKNOWN | UNKNOWN | UNKNOWN |
+| 2026-11-01 token recon | **NOT LOCATED** in this checkout after searching `docs/` and `plan/` by date and token/recon terms. The `operator-session#token-efficiency-2026-11-01` reference on W1-T11075 concerns a judge bake-off ([#16020](https://github.com/craigoley/remudero/pull/16020)). The recon's unit and per-draft turn coverage are UNKNOWN because its artifact and ledger selector could not be verified. | UNKNOWN | UNKNOWN | UNKNOWN |
+
+The daemon's [draft spawn](../../src/run-task.ts) returns the worker result to [`runDraftRung`](../../src/lib/inbox.ts). The rung logs `WorkerResult.numTurns` and `workerLedgerFields` before parsing and linting, including on the escalation path. For Claude, [`collectWorkerResult`](../../src/lib/worker.ts) reads `num_turns` from the terminal SDK result on success and error. The in-flight `turnsSoFar` counts assistant messages separately (W1-T2557). The [provider adapters](../../src/lib/worker-provider.ts) count Codex `turn.started` events and cash model-request loop iterations. Keep those units separate.
+
+Per [W1-T303 (#1208)](https://github.com/craigoley/remudero/pull/1208), num_turns is not max_turns unless the measured rows show they match. `max_turns` mirrors the configured spawn input. W1-T303 records failures at cap plus one and a success reporting 17 SDK turns under a cap of eight. [Containment probes](../../src/lib/containment.ts) retain both fields on the same row (W1-T2238). In this extract, all 1,934 Claude attempts carry `max_turns: 400`. The 1,189 paired counts range from 1 to 60 and none equals 400. Those paired rows are successes and provide no observed cap stop. The earlier W1-T3148 measurement covered 680 `recon.done` rows at a configured cap of 20 (p50 6, p90 10, p99 21, max 26) for the recon rung. [W1-T3148 measurement](https://github.com/craigoley/remudero/pull/4625)
+
+**Host re-run query.** Run from a repository checkout on the daemon host with `RMD_LEDGER_DIR` set to the daemon's state directory. The `openLedgerUnion` query uses the same steps, window and default deduplication as [`stageLedgerEvidence`](../../src/lib/ledger-evidence.ts). To reproduce the tabulation against the captured host read, instead set `RMD_LEDGER_EXTRACT` to the staged NDJSON and use its accompanying coverage receipt. Use the same retained corpus when comparing host reruns. The transcript store and unlocated recon are outside this query's corpus.
+
+```bash
+node --import tsx --input-type=module <<'JS'
+import { readFileSync } from 'node:fs';
+import { openLedgerUnion } from './src/lib/ledger-union.ts';
+
+const since = '2026-11-16T04:49:21.004Z';
+const end = '2026-12-16T04:49:21.004Z';
+const steps = ['inbox.draft_synthesized', 'inbox.drafted', 'inbox.bakeoff'];
+const sources = { live: 0, plain: 0, gzip: 0 };
+const unread = [];
+const extract = process.env.RMD_LEDGER_EXTRACT;
+const stateDir = process.env.RMD_LEDGER_DIR;
+if (!extract && !stateDir) throw new Error('Set RMD_LEDGER_DIR or RMD_LEDGER_EXTRACT');
+const input = extract
+  ? readFileSync(extract, 'utf8').trimEnd().split('\n').filter(Boolean).map(line => JSON.parse(line))
+  : openLedgerUnion(stateDir, {
+      since, step: steps, where: row => Date.parse(row.ts) < Date.parse(end),
+      onSourceRead: ({ form }) => { sources[form]++; },
+      onUnreadArchive: path => unread.push(path),
+      onUnreadLive: path => unread.push(path),
+      onUnreadDirectory: path => unread.push(path),
+    });
+const byStep = new Map(steps.map(step => [step, []]));
+for await (const row of input) {
+  if (row.ts >= since && row.ts < end) byStep.get(row.step)?.push(row);
+}
+if (!extract) {
+  console.log({ sources, unread });
+  if (unread.length || sources.live + sources.plain + sources.gzip === 0) {
+    throw new Error('UNKNOWN: incomplete or unreadable ledger corpus');
+  }
+}
+const numeric = row => Number.isFinite(row.num_turns);
+const paired = row => numeric(row) && Number.isFinite(row.max_turns);
+for (const [step, rows] of byStep) {
+  const timestamps = rows.map(row => row.ts).sort();
+  console.log(step, rows.length, timestamps[0] ?? null, timestamps.at(-1) ?? null,
+    'numeric turns', rows.filter(numeric).length);
+}
+const [attempts, completions, bakeoff] = [...byStep.values()];
+for (const provider of ['claude', 'codex', 'cash']) {
+  const rows = attempts.filter(row => row.provider === provider);
+  const measured = rows.filter(numeric);
+  const pairs = rows.filter(paired);
+  console.log(provider, measured.length, rows.length,
+    'first numeric', measured.map(row => row.ts).sort()[0],
+    'cap 400', rows.filter(row => row.max_turns === 400).length,
+    'paired', pairs.length, 'equal', pairs.filter(row => row.num_turns === row.max_turns).length,
+    'paired turn counts', pairs.length ? [Math.min(...pairs.map(row => row.num_turns)),
+      Math.max(...pairs.map(row => row.num_turns))] : [],
+    'paired outcomes', [...new Set(pairs.map(row => `${row.subtype}/${row.final_stop_reason}`))]);
+}
+const clean = completions.filter(row => row.lint_clean === true);
+const attribution = { unkeyed: 0, none: 0, multiple: 0, singleMeasured: 0, singleMissing: 0 };
+for (const receipt of clean) {
+  if (!receipt.draft_input_key) {
+    attribution.unkeyed++;
+    continue;
+  }
+  const matches = attempts.filter(row => row.proposal_id === receipt.proposal_id &&
+    row.draft_input_key === receipt.draft_input_key && row.ts <= receipt.ts);
+  if (matches.length === 0) attribution.none++;
+  else if (matches.length > 1) attribution.multiple++;
+  else if (numeric(matches[0])) attribution.singleMeasured++;
+  else attribution.singleMissing++;
+}
+console.log('completions', new Set(completions.map(row => row.completion_id)).size,
+  'lint-clean', clean.length, attribution);
+console.log('bake-off runs', new Set(bakeoff.map(row => row.run_id)).size,
+  'partial', bakeoff.filter(row => row.status === 'partial').length,
+  'clean', bakeoff.reduce((sum, row) => sum + row.clean, 0),
+  'syntheses', bakeoff.reduce((sum, row) => sum + row.syntheses, 0));
+JS
+```
+
+The **recommended turn source** for a turn-cap claim is the provider-specific draft spawn ledger envelope, paired with its recorded cap and linked to the adopted lint-clean completion by producing attempt identity. No source in this window is sufficient for a clean-draft turn-cap claim. Matching prior attempts by proposal ID and input key leaves 683 clean receipts with multiple candidates and 114 without a key. Of the 478 receipts with one candidate, 41 have no measured count. The remaining 437 have a single measured candidate within the window, which is a coverage check rather than proof of producing attempt identity. Even the paired Claude rows describe successful attempts at 400 and leave clean-draft yield at a lower cap unmeasured.
+
+This section authorizes no cap change, routing change or gate.
