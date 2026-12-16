@@ -674,6 +674,12 @@
       "grepHint": "mutation-ratchet.mjs forensics"
     },
     {
+      "path": "docs/forensics/now-view-failed-episodes.md",
+      "title": "Now-view failures against #20600",
+      "summary": "OBSERVED: The supplied window contains 33,448 `read_model.now_view_failed` rows,",
+      "grepHint": "Now-view failures against #20600"
+    },
+    {
       "path": "docs/forensics/npm-cpu-attribution.md",
       "title": "Daily npm CPU attribution across core, console and ops",
       "summary": "Measured on the host ledgers for 2026-12-14 UTC: zero npm installs recorded, 105 reused proof trees, no CPU field.",
