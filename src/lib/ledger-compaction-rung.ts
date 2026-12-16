@@ -35,7 +35,7 @@
  * a compaction fault can never block a write.
  */
 
-import { compactionStamp } from "./ledger-compact.js";
+import { compactionStamp, LEDGER_COMPACTION_ARCHIVE_BOUND } from "./ledger-compact.js";
 
 const DAY_MS = 24 * 60 * 60 * 1_000;
 
@@ -67,7 +67,7 @@ export interface LedgerCompactionTrigger {
  * against the ~5 needed to hold steady at +240 archives/day, so the bound is headroom, not a brake.
  */
 export const DEFAULT_LEDGER_COMPACTION_TRIGGER: LedgerCompactionTrigger = {
-  maxArchives: 400,
+  maxArchives: LEDGER_COMPACTION_ARCHIVE_BOUND,
   maxArchiveBytes: 700 * 1024 * 1024,
   minIntervalMs: 30 * 60_000,
 };

@@ -29,6 +29,10 @@ export const LEDGER_COMPACT_DEFAULT_OLDER_THAN_DAYS = 7;
  * for the reader's row objects under a 256 MiB per-read budget.
  */
 export const LEDGER_COMPACT_MAX_ARCHIVE_BYTES = 64 * 1024 * 1024;
+
+/** W1-T17060: the archive count the compaction rung holds the corpus under (W1-T3368: 959 archives OOM-looped the
+ *  daemon on 2026-09-10). Over it, a rewrite that retires archives is not priced against digest re-reads. */
+export const LEDGER_COMPACTION_ARCHIVE_BOUND = 400;
 const LEDGER_COMPACT_MAX_OLDER_THAN_DAYS = 36_500;
 const GZIP_ISIZE_BYTES = 4;
 // Ten header bytes, at least two DEFLATE bytes, and eight trailer bytes.
@@ -548,8 +552,10 @@ interface CompactWindow {
 
 function compactWindow({ mode, olderThanDays, maxSources, maxArchiveBytes, stateDir, fs, now, out, log }: CompactWindow): number {
   let selection: LedgerCompactSelection;
+  let archiveCount = 0;
   try {
     const names = fs.readdirSync(stateDir);
+    archiveCount = ledgerRotationEntries(names, stateDir).length;
     selection = selectLedgerCompactionSources(
       names,
       stateDir,
@@ -650,9 +656,13 @@ function compactWindow({ mode, olderThanDays, maxSources, maxArchiveBytes, state
   let pricing: RewritePricing | undefined = fs.listDigestHolders ? { retiredBytes: 0, rereadBytes: 0, digestHolders: 0 } : undefined;
   // The oversized-archive repair (one source over the ceiling, re-split) is never priced: it exists to bound a read.
   const repair = selection.sources.length === 1 && sourceBytes > maxArchiveBytes;
+  // W1-T17060: over the archive bound a rewrite retires archives the bound exists to remove; it is priced and reported,
+  // never declined. W1-T16873's decline alone stopped every pass from 2026-12-14 while the count grew ~100 a day.
+  const overArchiveBound = archiveCount > LEDGER_COMPACTION_ARCHIVE_BOUND;
   if (pricing && staged.length > 0 && !repair) {
     pricing = priceRewrite(fs, stateDir, selection.sources, sourceBytes, staged);
-    if (pricing.rereadBytes > 0 && pricing.retiredBytes <= pricing.rereadBytes) {
+    if (overArchiveBound) pricing = { ...pricing, archiveCount };
+    else if (pricing.rereadBytes > 0 && pricing.retiredBytes <= pricing.rereadBytes) {
       reason = `unprofitable — retiring ${pricing.retiredBytes} byte(s) would make ${pricing.digestHolders} digest holder(s) ` +
         `re-read ${pricing.rereadBytes} byte(s)`;
       // Declined exactly as no-reduction is: before any write, so every source keeps its bytes and mtime.
@@ -736,6 +746,8 @@ interface RewritePricing {
   digestHolders: number;
   /** Present only when the digest store could not be listed, so no holder was counted. */
   digestCache?: string;
+  /** W1-T17060: present when the corpus was over the archive bound, so the pricing was reported and not applied. */
+  archiveCount?: number;
 }
 
 /**
