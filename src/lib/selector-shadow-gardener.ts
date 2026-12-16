@@ -5,7 +5,8 @@ import { promisify } from "node:util";
 import { join } from "node:path";
 
 import {
-  affectedSelectionOrFull, changedSymbols, parseSelectorEdgeFile, readAffectedSuitesInput, selectorEdgeFilePath, shadowRecord,
+  affectedSelectionOrFull, changedSymbols, parseSelectorEdgeFile, readAffectedSuitesInput, recordSelectorEdges, selectorEdgeFilePath, shadowRecord,
+  type SelectorEdge,
 } from "./affected-suites.js";
 import { callerReachableSuites } from "./ci-parity.js";
 import { defaultPreflightSpawn, type PreflightSpawn } from "./commit-message.js";
@@ -13,7 +14,7 @@ import { catalogOrigins } from "./catalog-origins.js";
 import { readEscalationOpsSnapshot } from "./escalation-referent.js";
 import { readFileIfExists, writeAtomic } from "./fs-race-safe.js";
 import { clockFromMillisFn, systemClock, type Clock } from "./clock.js";
-import { landedPrUrl, prepareGardenTaskIds, releaseGardenTaskIds, type GardenCheckout, type GardenCheckoutAsync, type GardenerDeps, type GardenTaskIdMinter, type GardenTaskIdRelease } from "./gardener.js";
+import { landedPrUrl, prepareGardenTaskIds, releaseGardenTaskIds, type GardenCheckout, type GardenCheckoutAsync, type GardenerDeps, type GardenTaskIdMinter, type GardenTaskIdRelease, type PrState } from "./gardener.js";
 import { pullsForCommitRestArgs } from "./fold-debt-pull.js";
 import { ghExec, ghJson, ghJsonAsync, ghTextAsync } from "./github-transport.js";
 import { ledgerRotationDigests, readLedgerUnionRecordsSync } from "./ledger-union.js";
@@ -26,7 +27,7 @@ import {
   type MachineShardInvariants,
 } from "./machine-filing.js";
 import { hostWorktreeGitAsync } from "./worktree-git.js";
-import { sameTestFile } from "./test-path-resolver.js";
+import { isBasenameEligibleTestPath, sameTestFile } from "./test-path-resolver.js";
 
 /** W1-T4439: evidence from the full coverage shards before W1-T4406 may narrow PR CI. */
 // PRIMARY CONTROL: the live window one pass reads. Since W1-T5925 the verdict folds every stored
@@ -1712,9 +1713,109 @@ async function withoutMassFailures<M extends SelectorShadowMiss>(
   return kept;
 }
 
+/** W1-T17023: how a pass lands first misses as edge files itself; without it, each first miss files a task. The checkout
+ *  is of the public repository and lands only edge files; `prState` is the live state of the pull request it opened. */
+export type SelectorEdgeLanding = Required<Pick<GardenerDeps<GardenCheckout, PrState | Promise<PrState>>, "openWorkspace" | "prState">>;
+
+/** One missed suite whose edges wait to land: its first miss, and every changed path read for it. */
+interface HeldSelectorEdges { miss: SelectorShadowMiss; edges: SelectorEdge[] }
+
+/** The edge half of the gardener's state, each record keyed by suite. */
+interface SelectorEdgeState {
+  /** The edge pull request last seen unsettled; while it is set, no other opens. */
+  edgePr?: { url: string; suites: string[] };
+  heldEdges?: Record<string, HeldSelectorEdges>;
+  /** Suites whose edges are on main, and the pull request that carried them, or the file that already held them: a later
+   *  miss is a repeat. */
+  landedEdges?: Record<string, string>;
+  /** Suites whose edges are not landed as data again, and why: the next miss files the narrow task instead. */
+  declinedEdges?: Record<string, string>;
+}
+
+/** The value `record` holds for `suite`, also when the suite moved after it was written. */
+function heldFor<T>(record: Readonly<Record<string, T>>, suite: string): T | undefined {
+  return Object.entries(record).find(([path]) => sameTestFile(path, suite))?.[1];
+}
+
+/** The pull request for `added`: each suite's newly recorded paths. Its text names only suites, coverage runs and
+ *  changed paths of the public repository, never a task record. */
+function selectorEdgesPullRequest(added: ReadonlyArray<{ suite: string; file: string; edges: readonly SelectorEdge[] }>): { title: string; body: string } {
+  const basic = (text: string): string => text.replace(/[\\.*[\]^$]/g, "\\$&");
+  return {
+    title: added.length === 1 ? `chore(selector): record the missed edges into ${added[0]!.suite.split("/").at(-1)}`
+      : `chore(selector): record the missed edges into ${added.length} suites`,
+    body: [
+      "A full coverage run failed each suite below on a change the affected-suite selector did not pick it for. This records the",
+      "run's changed paths as that suite's edges, so a change to any of them selects it. Data only: one file per suite.",
+      "",
+      ...added.map(({ suite, file, edges }) =>
+        `- \`${suite}\`: ${edges.length} changed path(s) from ${[...new Set(edges.map((e) => e.recordedBy))].join(", ")}, in \`${file}\``),
+      "",
+      "## Acceptance",
+      "",
+      // A path this pull request adds is absent from the file at its base, so the proof misses there.
+      ...added.flatMap(({ suite, file, edges }) => [
+        `- claim: the selector holds the missed edge from ${edges[0]!.path} into ${suite}`,
+        `  proof: grep: "path": "${basic(edges[0]!.path)}" in ${file}`,
+      ]),
+    ].join("\n"),
+  };
+}
+
+/** Write each held suite's file in one fresh checkout and land them all in ONE pull request. `recorded` are the suites
+ *  whose file already holds every edge, `absent` those main no longer has, and `unwritable` those whose file could not
+ *  be written, with the reason. */
+async function landSelectorEdges(
+  openWorkspace: GardenerDeps["openWorkspace"], held: ReadonlyArray<readonly [string, HeldSelectorEdges]>,
+): Promise<{ prUrl?: string; suites: string[]; files: string[]; recorded: Record<string, string>; absent: string[]; unwritable: Record<string, string> }> {
+  const workspace = await openWorkspace();
+  try {
+    const tests = (await readdir(join(workspace.root, "test"), { recursive: true })).map((path) => `test/${path}`);
+    const added: Array<{ suite: string; file: string; edges: SelectorEdge[] }> = [];
+    const suites: string[] = [];
+    const recorded: Record<string, string> = {};
+    const absent: string[] = [];
+    const unwritable: Record<string, string> = {};
+    for (const [key, { edges }] of held) {
+      // An edge file whose suite main does not track makes every selection a full run, so a deleted suite lands nothing.
+      const suite = tests.find((path) => path === key) ?? tests.find((path) => sameTestFile(path, key));
+      if (suite === undefined) {
+        absent.push(key);
+        continue;
+      }
+      try {
+        const file = selectorEdgeFilePath(suite);
+        const before = readFileIfExists(join(workspace.root, file));
+        if (!recordSelectorEdges(workspace.root, suite, edges).changed) {
+          recorded[key] = file;
+          continue;
+        }
+        const pathsIn = (text: string | undefined): SelectorEdge[] => {
+          const parsed = text === undefined ? undefined : parseSelectorEdgeFile(file, text);
+          return parsed !== undefined && "edges" in parsed ? parsed.edges : [];
+        };
+        const known = new Set(pathsIn(before).map((edge) => edge.path));
+        added.push({ suite, file, edges: pathsIn(readFileSync(join(workspace.root, file), "utf8")).filter((edge) => !known.has(edge.path)) });
+        suites.push(key);
+      } catch (error) {
+        // Returned with its reason, so the caller files this suite's task instead and the other suites still land.
+        unwritable[key] = errorText(error);
+      }
+    }
+    if (added.length === 0) return { suites, files: [], recorded, absent, unwritable };
+    const files = added.map(({ file }) => file);
+    const prUrl = landedPrUrl(await workspace.land({ paths: files, ...selectorEdgesPullRequest(added) }), "selector shadow");
+    return { ...(prUrl ? { prUrl } : {}), suites, files, recorded, absent, unwritable };
+  } finally {
+    await workspace.dispose();
+  }
+}
+
 /** Report every pass. A missed TEST is the unit (W1-T4839): a miss whose suite already has a task is
- *  ledgered as evidence for it, whatever edge it names. A suite missed again AFTER its narrow task
- *  merged is filed once more as a structural task naming every edge seen, and never again. At most
+ *  ledgered as evidence for it, whatever edge it names. W1-T17023: with `deps.edgeLanding`, a first miss with readable
+ *  changed paths is no task: the pass writes it into the suite's edge file and lands every such suite in one pull request,
+ *  holding later misses until that one settles. A suite missed again AFTER its narrow task
+ *  (or its edges) merged is filed once more as a structural task naming every edge seen, and never again. At most
  *  one new task files per pass, so the daemon cannot flood the plan, and a mass- or base-failure run files
  *  nothing (W1-T5350; `mainFailures` reads main's CI at a run's base sha). The shared gardener seam carries
  *  state, checkout, workspace and log; the reads are this gardener's own inputs, passed beside it
@@ -1722,7 +1823,7 @@ async function withoutMassFailures<M extends SelectorShadowMiss>(
  *  home task's plan status is merged/done, or src/lib/affected-suites.ts or the suite's own file under
  *  scripts/selector-edges/ already records it). */
 export async function runSelectorShadowGardener(
-  deps: GardenerDeps,
+  deps: GardenerDeps & { edgeLanding?: SelectorEdgeLanding },
   readRuns: () => SelectorShadowRun[],
   readChangedPaths: (miss: SelectorShadowMiss) => string[] | Promise<string[]>,
   mintTaskId: SelectorShadowTaskIdMinter,
@@ -1735,7 +1836,7 @@ export async function runSelectorShadowGardener(
   const stored = readFileIfExists(path);
   const prior = stored === undefined ? {} : JSON.parse(stored) as {
     filedKeys?: string[]; causes?: Record<string, string>; edges?: Record<string, string[]>; structural?: Record<string, string>;
-  };
+  } & SelectorEdgeState;
   if (prior.filedKeys !== undefined && !Array.isArray(prior.filedKeys)) throw new Error("selector shadow: invalid filed-keys state");
   const seen = new Set(prior.filedKeys ?? []);
   const causes: Record<string, string> = { ...(prior.causes ?? {}) };
@@ -1744,6 +1845,10 @@ export async function runSelectorShadowGardener(
     .map(([file, held]): [string, string[]] => [file, held.filter((edge) => !SELECTOR_SHADOW_BARE_SHA_EDGE.test(edge))])
     .filter(([, held]) => held.length > 0));
   const structural: Record<string, string> = { ...(prior.structural ?? {}) };
+  let edgePr = prior.edgePr;
+  const heldEdges: Record<string, HeldSelectorEdges> = { ...(prior.heldEdges ?? {}) };
+  const landedEdges: Record<string, string> = { ...(prior.landedEdges ?? {}) };
+  const declinedEdges: Record<string, string> = { ...(prior.declinedEdges ?? {}) };
   const noteEdge = (file: string, edge: string): void => {
     const held = edges[file] ?? [];
     if (!held.includes(edge)) edges[file] = [...held, edge].slice(-SELECTOR_SHADOW_EDGES_KEPT);
@@ -1786,10 +1891,24 @@ export async function runSelectorShadowGardener(
       ...(miss.prNumber === undefined ? {} : { pr: miss.prNumber }),
     });
   }
+  const edgeLanding = deps.edgeLanding;
+  // W1-T17023: the open edge pull request is asked about only when there is something to place. "unknown" is an unread
+  // state, never a settled one, so it holds exactly as an open pull request does.
+  if (edgeLanding !== undefined && edgePr !== undefined && (unseen.length > 0 || Object.keys(heldEdges).length > 0)) {
+    const { url, suites } = edgePr;
+    const state = await edgeLanding.prState(url);
+    if (state !== "open") deps.log("selector-shadow.miss_filed", { pr_url: url, edge_pr_state: state, suites });
+    if (state === "merged" || state === "closed") {
+      // Closed unmerged: somebody declined it, so its suites never land as data again and no later pass reopens it.
+      for (const suite of suites) (state === "merged" ? landedEdges : declinedEdges)[suite] = url;
+      edgePr = undefined;
+    }
+  }
+  const landsEdges = edgeLanding !== undefined && edgePr === undefined && Object.keys(heldEdges).length > 0;
   // The plan is read only when there is something new to place, never on an idle pass.
   const planned = new Map<string, { id: string; retired: boolean; structural: boolean }>();
   const statusOf = new Map<string, string | undefined>();
-  if (unseen.length > 0) {
+  if (unseen.length > 0 || landsEdges) {
     const publicTasks = await planTasks();
     for (const task of [...publicTasks, ...await selectorShadowOpsTasks(deps, options.opsSnapshot, publicTasks)]) {
       statusOf.set(task.id, task.status);
@@ -1806,6 +1925,7 @@ export async function runSelectorShadowGardener(
   }
   const repaired = (home: string, file: string): boolean => {
     if (isRepaired) return isRepaired(home, file);
+    if (heldFor(landedEdges, file) !== undefined) return true;
     const status = statusOf.get(home);
     if (status !== undefined && SELECTOR_SHADOW_REPAIRED_STATUSES.has(status)) return true;
     if ((readFileIfExists(join(deps.repoRoot, "src", "lib", "affected-suites.ts")) ?? "").includes(file)) return true;
@@ -1817,8 +1937,11 @@ export async function runSelectorShadowGardener(
   const edgeOf = (miss: SelectorShadowMiss, paths: readonly string[]): string =>
     `${paths.length ? paths.join(", ") : SELECTOR_SHADOW_NO_PATH_EDGE} -> ${miss.file}`;
   let edgeReads = 0;
+  const edgesRead = new Map<string, { paths: string[] } | { reason: string; bounded: boolean }>();
   /** The miss's changed paths, or why they stay unread. `bounded` marks a read this pass did not attempt. */
   const readEdge = async (miss: SelectorShadowMiss): Promise<{ paths: string[] } | { reason: string; bounded: boolean }> => {
+    const known = edgesRead.get(selectorShadowMissKey(miss));
+    if (known !== undefined) return known;
     if (edgeReads >= SELECTOR_SHADOW_EDGE_READS_PER_PASS) {
       return { reason: `the per-pass changed-path read bound (${SELECTOR_SHADOW_EDGE_READS_PER_PASS}) was spent`, bounded: true };
     }
@@ -1860,12 +1983,90 @@ export async function runSelectorShadowGardener(
       await workspace.dispose();
     }
   };
+  const save = (): void => {
+    writeAtomic(path, JSON.stringify({ filedKeys: [...seen], causes, edges, structural, ...(edgePr === undefined ? {} : { edgePr }),
+      ...(edgeLanding === undefined && Object.keys(heldEdges).length === 0 ? {} : { heldEdges, landedEdges, declinedEdges }), report: accumulated }) + "\n");
+  };
+  const plannedFor = (file: string) => [...planned].find(([path]) => sameTestFile(path, file))?.[1];
+  const taskHome = (file: string): string | undefined => heldFor(structural, file) ?? heldFor(causes, file) ?? plannedFor(file)?.id;
+  let filings: readonly SelectorShadowMiss[] = unseen;
+  const returned: string[] = [];
+  if (edgeLanding !== undefined) {
+    const rest: SelectorShadowMiss[] = [];
+    for (const miss of unseen) {
+      const file = miss.file;
+      // A suite with a task, landed edges or declined edges, or one no edge file can name, is handled below.
+      const first = taskHome(file) === undefined && heldFor(landedEdges, file) === undefined && heldFor(declinedEdges, file) === undefined;
+      const read = first && isBasenameEligibleTestPath(file) ? await readEdge(miss) : undefined;
+      if (read !== undefined && !("bounded" in read && read.bounded)) edgesRead.set(selectorShadowMissKey(miss), read);
+      if (read === undefined || !("paths" in read) || read.paths.length === 0) {
+        rest.push(miss);
+        continue;
+      }
+      const held = heldFor(heldEdges, file) ?? (heldEdges[file] = { miss, edges: [] });
+      for (const changed of read.paths) {
+        if (!held.edges.some((edge) => sameTestFile(edge.path, changed))) held.edges.push({ path: changed, recordedBy: `coverage run ${miss.runId}` });
+      }
+      seen.add(selectorShadowMissKey(miss));
+      noteEdge(file, edgeOf(miss, read.paths));
+      deps.log("selector-shadow.miss_evidence", {
+        file, selection: miss.selection, ci_run_id: miss.runId, head_sha: miss.headSha,
+        ...(miss.prNumber === undefined ? {} : { pr: miss.prNumber }), ...(edgePr === undefined ? {} : { edge_pr_url: edgePr.url }),
+      });
+    }
+    if (edgePr === undefined) {
+      const landing: Array<readonly [string, HeldSelectorEdges]> = [];
+      for (const [file, held] of Object.entries(heldEdges)) {
+        const home = taskHome(file);
+        if (home !== undefined) {
+          // A task was filed for the suite while its edges waited: they are evidence for it, never a second repair.
+          causes[file] = home;
+          delete heldEdges[file];
+          deps.log("selector-shadow.miss_evidence", { task_id: home, file, selection: held.miss.selection, ci_run_id: held.miss.runId, head_sha: held.miss.headSha });
+        } else if (heldFor(declinedEdges, file) !== undefined) {
+          returned.push(file);
+          rest.unshift(held.miss);
+          edgesRead.set(selectorShadowMissKey(held.miss), { paths: held.edges.map((edge) => edge.path) });
+        } else {
+          landing.push([file, held]);
+        }
+      }
+      if (landing.length > 0) {
+        try {
+          const landed = await landSelectorEdges(edgeLanding.openWorkspace, landing);
+          // Nothing to land: the suite is gone, or its file holds these edges already, so its next miss is a repeat.
+          for (const file of [...landed.absent, ...Object.keys(landed.recorded)]) {
+            const { miss } = heldEdges[file]!;
+            deps.log("selector-shadow.miss_evidence", { file, selection: miss.selection, ci_run_id: miss.runId, head_sha: miss.headSha,
+              ...(landed.recorded[file] === undefined ? { suite_absent: true } : { recorded_in: landed.recorded[file] }) });
+            delete heldEdges[file];
+          }
+          Object.assign(landedEdges, landed.recorded);
+          Object.assign(declinedEdges, landed.unwritable);
+          if (landed.prUrl !== undefined) {
+            edgePr = { url: landed.prUrl, suites: landed.suites };
+            for (const file of landed.suites) delete heldEdges[file];
+            deps.log("selector-shadow.miss_filed", { pr_url: landed.prUrl, edge_pr_state: "open", suites: landed.suites, files: landed.files });
+          } else if (landed.suites.length > 0) {
+            deps.log("selector-shadow.gardener_failed", { error: "the edge pull request was not opened; its edges wait for the next pass", suites: landed.suites });
+          }
+        } catch (error) {
+          // The edges stay held, so the next pass tries again; the misses below are still handled in this one.
+          deps.log("selector-shadow.gardener_failed", { error: `the edge pull request was not opened: ${errorText(error)}`, suites: landing.map(([file]) => file) });
+        }
+      }
+    }
+    // Saved before any task is filed, so a filing that throws cannot lose the open pull request and open a second.
+    save();
+    filings = rest;
+  }
   let filedThisPass = false;
-  for (const miss of unseen) {
+  for (const miss of filings) {
     const key = selectorShadowMissKey(miss);
-    const plannedHome = [...planned].find(([path]) => sameTestFile(path, miss.file))?.[1];
-    const structuralHome = Object.entries(structural).find(([path]) => sameTestFile(path, miss.file))?.[1];
-    const home = structuralHome ?? Object.entries(causes).find(([path]) => sameTestFile(path, miss.file))?.[1] ?? plannedHome?.id;
+    const plannedHome = plannedFor(miss.file);
+    const structuralHome = heldFor(structural, miss.file);
+    const landedIn = heldFor(landedEdges, miss.file);
+    const home = taskHome(miss.file) ?? (landedIn === undefined ? undefined : landedIn.replace(/^https:.*\/pull\/(\d+)$/, "PR #$1"));
     // A suite that already has its one structural task only ever gains evidence.
     const escalate = home !== undefined && structuralHome === undefined && plannedHome?.structural !== true &&
       plannedHome?.retired !== true && repaired(home, miss.file);
@@ -1929,7 +2130,8 @@ export async function runSelectorShadowGardener(
     if (changedPaths.length > 0) noteEdge(miss.file, edge);
     deps.log("selector-shadow.miss_filed", { task_id: filed.taskId, pr_url: filed.prUrl, edge });
   }
-  writeAtomic(path, JSON.stringify({ filedKeys: [...seen], causes, edges, structural, report: accumulated }) + "\n");
+  for (const file of returned) if (taskHome(file) !== undefined) delete heldEdges[file];
+  save();
   return accumulated;
 }
 
