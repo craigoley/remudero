@@ -14,7 +14,7 @@ import { PassThrough } from "node:stream";
 import { test, type TestContext } from "node:test";
 
 import { FIX_CASH_TOOLS, FIX_WORKER_TOOLS_HARNESS_COMMITS } from "#src/lib/fix-fence.js";
-import type { PlanTask } from "#src/lib/plan.js";
+import type { Task } from "#src/lib/plan.js";
 import { renderFixPrompt } from "#src/lib/prompt-render.js";
 import { spawnCodexWorker } from "#src/lib/worker-provider.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
@@ -24,7 +24,7 @@ const TASK = {
   id: "W1-T15718", title: "Report which test files hold an unclosed helper call at c1ffab8bb41e", repo: "remudero", type: "recon",
   files: ["docs/recon/unclosed-helper-calls-compared-to-end-of-file.md"],
   acceptance: [{ claim: "the report names the files", proof: "grep: UNCLOSED-HELPER-CALL-FILES: in docs/recon/unclosed-helper-calls-compared-to-end-of-file.md" }],
-} as unknown as PlanTask;
+} as unknown as Task;
 
 const fixPrompt = (harnessCommits: boolean): string => renderFixPrompt({
   task: TASK, round: 1, branch: "run-W1-T15718-1797410726755", harnessCommits,

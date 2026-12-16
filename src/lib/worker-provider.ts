@@ -4007,10 +4007,6 @@ export const CODEX_HARNESS_COMMITS_PART =
   "command that writes. The harness commits every change you leave in the worktree when you finish. End your final " +
   "message with one line `COMMIT_MESSAGE: <conventional-commit subject, at most 100 characters>`.\n\n";
 
-/**
- * W1-T17089: told to a codex writer whose caller holds git and rendered "you have no shell" for a Claude worker. `tools`
- * takes Bash from Claude only; codex keeps its shell. So the caller's line is untrue here, and reads of history are allowed.
- */
 export const CODEX_READS_GIT_PART =
   "GIT: if the task below says you have no shell or must not run git, that was written for a provider without one. You " +
   "have a shell here. Run git commands that only read whenever the task needs them: `git show <commit>:<path>`, `git log`, " +
@@ -4018,7 +4014,6 @@ export const CODEX_READS_GIT_PART =
   "anything about it as not measured. Every other part of that rule stands: run no git command that writes and no `gh`. " +
   "The harness commits your saved edits, pushes them and owns the pull request.\n\n";
 
-/** What a codex worker is told about git ahead of its task: nothing for a reader, whose prompt never denies it a shell. */
 export function codexGitPart(args: Pick<CodexSpawnArgs, "sandboxIntent" | "tools" | "cashTools">): string {
   if (codexHarnessCommits(args)) return CODEX_HARNESS_COMMITS_PART;
   return args.sandboxIntent === "disposable-review" || codexReadOnly(args) ? "" : CODEX_READS_GIT_PART;
