@@ -686,6 +686,12 @@
       "grepHint": "Classify stuck pending review holds by owner identity before choosing a remedy"
     },
     {
+      "path": "docs/forensics/plan-gardener-ops-fingerprint.md",
+      "title": "Plan gardener: detecting ops-only changes",
+      "summary": "The plan gardener reads both catalogs, but its cheap due check observes only public-plan and credit-store mtimes.",
+      "grepHint": "Plan gardener: detecting ops-only changes"
+    },
+    {
       "path": "docs/forensics/plan-pr-emitter.md",
       "title": "Forensics — `src/lib/plan-pr-emitter.ts`",
       "summary": "A verbatim archive of the comment blocks compacted out of `src/lib/plan-pr-emitter.ts` when its",
