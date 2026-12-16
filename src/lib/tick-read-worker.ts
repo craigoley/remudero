@@ -671,13 +671,15 @@ export interface RawOpenPr {
 
 export const REVIEW_CTX = "remudero-review";
 
-/** Map the `remudero-review` rollup entry onto the sweep's reviewState. */
+/** Map the `remudero-review` rollup entry onto the sweep's reviewState. W1-T17032: `error` is no verdict. Its only writers
+ *  replace a run's own claim with it (review.ts's replaceOwnPending), so it reads as a head no review has judged. */
 export function reviewStateFromRollup(rollup: RollupCheck[] | undefined): OpenPrView["reviewState"] {
   const r = (rollup ?? []).find((c) => c.context === REVIEW_CTX || c.name === REVIEW_CTX);
   if (!r) return "none";
   const s = (r.state ?? r.conclusion ?? r.status ?? "").toUpperCase();
   if (s === "SUCCESS") return "success";
-  if (s === "FAILURE" || s === "ERROR") return "failure";
+  if (s === "FAILURE") return "failure";
+  if (s === "ERROR") return "none";
   return "pending";
 }
 

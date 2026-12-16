@@ -1312,6 +1312,15 @@ export function selectAffectedSuites(changed: readonly string[], input: Affected
   if (input.files.has(planBaseReader) && planBaseReaderEdges.some((edge) => changedSet.has(edge))) {
     pathReaders.push(planBaseReader);
   }
+  // W1-T16290: keep the inbox draft bake-off selected for both recorded plan-loader edges.
+  const inboxBakeoff = suitePath("test/the-inbox-draft-lead-is-chosen-by-a-bake-off.test.ts");
+  const inboxBakeoffEdges = [
+    "src/lib/plan.ts",
+    suitePath("test/plan/the-plan-loader-refuses-a-verify-that-is-not-auto-or-human.test.ts"),
+  ];
+  if (input.files.has(inboxBakeoff) && inboxBakeoffEdges.some((edge) => changedSet.has(edge))) {
+    pathReaders.push(inboxBakeoff);
+  }
   // W1-T15375: keep the scout's healed-tree regression with the recorded reviewer-health changes.
   const healedTreeUnavailable = suitePath("test/worker/run-task/scout-reviewer-healed-tree-unavailable.test.ts");
   const healedTreeUnavailableEdges = [
@@ -1347,6 +1356,17 @@ export function selectAffectedSuites(changed: readonly string[], input: Affected
   ];
   if (input.files.has(draftFinalMessage) && draftFinalMessageEdges.some((edge) => changedSet.has(edge))) {
     pathReaders.push(draftFinalMessage);
+  }
+  // W1-T16458: the hand-filing destination suite was missed by a coverage shard retry on these
+  // plan catalog edges; it exercises plan destinations through a child CLI, not an import edge.
+  const handFilingDestination = suitePath("test/worker/run-task/a-hand-filing-follows-the-plan-destination.test.ts");
+  const handFilingDestinationEdges = [
+    "scripts/plan-reader-catalog-baseline.json",
+    "src/lib/plan.ts",
+    suitePath("test/plan/a-satellite-plans-core-records-resolve-their-dependencies-in-the-core-catalog.test.ts"),
+  ];
+  if (input.files.has(handFilingDestination) && handFilingDestinationEdges.some((edge) => changedSet.has(edge))) {
+    pathReaders.push(handFilingDestination);
   }
   const shadowInstanceSafety = suitePath("test/shadow-instance-safety.test.ts");
   const shadowInstanceSafetyEdges = [
