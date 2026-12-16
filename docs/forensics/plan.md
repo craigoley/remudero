@@ -3,7 +3,7 @@
 Every measured fact, incident and design argument the comments in `src/lib/plan.ts` used to
 carry, archived VERBATIM when that file's comments were compacted to the plain-language standard.
 
-Nothing here is a rule. The loader's behaviour lives in the code, and each block below is quoted
+Nothing here is a rule. The loader's behaviour lives in the code, and each archived block is quoted
 exactly as it stood on `origin/main` at `4e4275b2`, under a heading naming the symbol it explained.
 The code keeps a one-line `Why:` pointer wherever the history still matters.
 
@@ -274,3 +274,42 @@ Base revision `4e4275b2`, line 547, 25 comment lines.
  * every plan that is not mid-write — only the SOURCE of the bytes differs.
  */
 ```
+
+## W1-T15500 dispatch provenance
+
+The private ops catalog supplied the task ID and record for run `W1-T15500-1796876378204`.
+The shard was filed in ops commit `9480bf3ba` on December 1, 2026, and was present in
+ops main at `368ca9b8e` before dispatch on December 10. The
+[daemon](../../src/lib/daemon.ts) selects from the composed public and ops plans.
+On a public-plan miss, the [runner](../../src/cli/commands/run-task-verb.ts) resolves
+the ID in the ops catalog and [inlines the contract](../../src/lib/task-record-context.ts)
+in the implement prompt. The worker's checkout comes from the public code repository.
+
+The December 10 ledger archive (`ledger.2026-12-10T23-59-58-636Z.ndjson.gz`) records
+the following events, with times in UTC. The four December 10 compressed segments in
+the backup contained 52 `run.start` rows in total.
+
+| Time (UTC) | Step | Recorded evidence |
+| --- | --- | --- |
+| 04:19:07.849 | `dispatch.ops_catalog_refreshed` | The same daemon successfully revalidated the ops catalog before the pick. |
+| 04:19:27.156 | `dispatch.pick_scored` | Daemon `DAEMON-1796871469362` picked `W1-T15500` at lane refill. |
+| 04:20:32.698 | `run.start` | Task `W1-T15500` started run `W1-T15500-1796876378204` for `remudero`. |
+| 04:29:05.015 | `worktree.add` | The run created its checkout at public base `4cb74a04ce`. |
+| 04:29:34.350 | `prompt.linted` | The implement prompt recorded `record_delivery: inline`, the delivery mode for an ops contract. |
+
+The ledger confirms dispatch and inline delivery. The catalog history establishes
+that the shard was available before the pick. The exact ops commit read by the runner
+is unconfirmed.
+
+1. The [redesign fixture](../../test/gardeners/the-redesign-architect-splits-a-held-task-keeping-every-claim.test.ts)
+   uses a temporary repository and captures ledger rows and landing requests in memory.
+   The [inbox fixture](../../test/inbox/a-fleet-escalation-files-into-the-private-ops-repo.test.ts)
+   routes fake replies to a temporary ledger and questions file. The
+   [supersession fixture](../../test/gardeners/a-dependent-of-an-original-rebuilt-in-the-other-catalog-is-not-retired.test.ts)
+   writes its synthetic record to a temporary Git repository. These write paths are
+   isolated from the live ledger and plans.
+2. The search for a W1-T2982-style removal or renumbering found no addition,
+   removal or rename matching the ID or shard slug in public main's plan history.
+3. The public plan at worker base `4cb74a04ce`, preserved run tip `9068539179` and
+   the inspected `origin/main` contained the control declaration `W1-T6153` and
+   no `W1-T15500` declaration.
