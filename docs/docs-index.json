@@ -1682,6 +1682,12 @@
       "grepHint": "W1-T14048 acceptance proof and test title comparison"
     },
     {
+      "path": "docs/w1-t14215-vs-w1-t14617.md",
+      "title": "Ops task shard reads in W1-T14215 and W1-T14617",
+      "summary": "W1-T14215 was filed first and merged second. Its snapshot binding still matters when ops main advances between lookup and shard read.",
+      "grepHint": "Ops task shard reads in W1-T14215 and W1-T14617"
+    },
+    {
       "path": "docs/worker-mcp-isolation.md",
       "title": "Staged worker MCP isolation",
       "summary": "This policy is default off: no production caller supplies `mcpIsolation` today. It changes neither",
