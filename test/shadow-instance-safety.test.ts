@@ -12,7 +12,7 @@ import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { main } from "#src/run-task.js";
 import { withTempDir } from "#src/lib/tmp.js";
@@ -582,6 +582,37 @@ test("selected runtime Codex spawn denies private bytes without adding them to c
       assert.deepEqual(readdirSync(codexHome), [], "shared authentication/configuration files are never copied or changed");
     }
     assert.equal(spawns, 3);
+  } finally { fixture.cleanup(); }
+});
+
+test("W1-T17012: the private Codex profile never grants a checkout's dependency folder a managed rule denies", async () => {
+  const fixture = runtimeRegistryFixture(), codexHome = join(fixture.root, "codex-home");
+  const cwd = join(fixture.root, "checkout"), slot = join(fixture.root, "slot-state", "node_modules");
+  mkdirSync(codexHome); mkdirSync(cwd); mkdirSync(slot, { recursive: true });
+  symlinkSync(slot, join(cwd, "node_modules"), "dir");
+  const granted = `${JSON.stringify(realpathSync(slot))}="read"`;
+  try {
+    for (const denies of [[dirname(slot)], []]) {
+      const stdin = new PassThrough(), stdout = new PassThrough(), stderr = new PassThrough();
+      const child = Object.assign(new EventEmitter(), { stdin, stdout, stderr });
+      let inline = "";
+      stdin.resume();
+      stdin.on("finish", () => {
+        stdout.end(JSON.stringify({ type: "turn.completed", usage: {} }) + "\n");
+        queueMicrotask(() => child.emit("exit", 0));
+      });
+      await runtimeRegistryRunner()(() => spawnCodexWorker({
+        cwd, workerHome: fixture.root, prompt: "review", settingsFile: join(REPO_ROOT, "settings", "worker.json"),
+        tools: ["Read", "Bash"], sandboxIntent: "disposable-review", sandboxReadRoots: [slot],
+        containment: { spawn: options => {
+          inline = options.args.filter((_, i) => options.args[i - 1] === "-c").join("\n");
+          return { process: child as never, pid: 9877 };
+        }, teardown: () => {} },
+      }, { root: fixture.root, claudeBin: "/unused", workerProviders: {
+        enabled: ["codex"], codexBin: "/bin/sh", codexModel: "gpt-6-luna", codexHome,
+      } }, undefined, denies), { envPath: fixture.selected });
+      assert.equal(inline.includes(granted), denies.length === 0, `denies ${JSON.stringify(denies)}`);
+    }
   } finally { fixture.cleanup(); }
 });
 

@@ -296,6 +296,12 @@
       "grepHint": "account-usage.ts comment forensics"
     },
     {
+      "path": "docs/forensics/affected-suite-view-owner-omission.md",
+      "title": "Find why the affected-suite selector omitted the view-owner shadow comparison suite",
+      "summary": "OBSERVED. PR #21260's floor selected the view-owner suite. The narrow and impact shadows omitted it.",
+      "grepHint": "Find why the affected-suite selector omitted the view-owner shadow comparison suite"
+    },
+    {
       "path": "docs/forensics/assertion-discrimination-check.md",
       "title": "assertion-discrimination-check.mjs forensics",
       "summary": "The measured forensics, incident narrative and design arguments removed from",
@@ -504,6 +510,12 @@
       "title": "Forensics: src/lib/feedback.ts",
       "summary": "Every measured fact, incident and design argument the comments in `src/lib/feedback.ts` used to",
       "grepHint": "Forensics: src/lib/feedback.ts"
+    },
+    {
+      "path": "docs/forensics/fix-lane-abandoned-14d.md",
+      "title": "Fix-lane fixtures that crossed the 14-day abandonment boundary",
+      "summary": "Two fix-lane fixtures failed on November 28, 2026 because their November 14 activity stamps aged against the wall clock. Both were subsequently repaired in [PR…",
+      "grepHint": "Fix-lane fixtures that crossed the 14-day abandonment boundary"
     },
     {
       "path": "docs/forensics/fix-peak-estimate-drivers.md",
@@ -1070,6 +1082,12 @@
       "grepHint": "Plan-sync: the in-repo PR flow (W1-T15)"
     },
     {
+      "path": "docs/preopen-gate-branch-gap-recon.md",
+      "title": "Pre-open gate repair and PR-open branch-gap verdicts",
+      "summary": "The harness gives a measured pre-open gate failure one worker continuation. A later PR-open check can still refuse the pushed branch.",
+      "grepHint": "Pre-open gate repair and PR-open branch-gap verdicts"
+    },
+    {
       "path": "docs/probe.md",
       "title": "Mount Routing Probe — Deterministic Task-Class Routing (W1-T167)",
       "summary": "The mount routing probe is the decision structure that routes a task to a dynamically-selected model and effort based on what the task actually touches: determ…",
@@ -1314,6 +1332,12 @@
       "title": "Triage relint-unavailable census",
       "summary": "The seven-day replay contains 16 triage rows and one plan row, all caused by deterministic plan validation errors. Moving the seven-day window from the scout r…",
       "grepHint": "Triage relint-unavailable census"
+    },
+    {
+      "path": "docs/research/w1-t14745-record-locate.md",
+      "title": "Review-reuse follow-up (W1-T14745)",
+      "summary": "The pinned catalog commit is `7fd4c0510a990f2781caf51ea05feae69a1e7327`. [Catalog record](https://github.com/craigoley/remudero-ops/blob/7fd4c0510a990f2781caf5…",
+      "grepHint": "Review-reuse follow-up (W1-T14745)"
     },
     {
       "path": "docs/research/what-core-holds-for-one-operator.md",

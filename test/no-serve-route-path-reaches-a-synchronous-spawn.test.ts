@@ -125,7 +125,6 @@ const SERVE_SYNC_SPAWN_ROUTE_BASELINE: Readonly<Record<string, number>> = {
   localBranchExists: 1,
   localMergeSpawn: 1,
   main: 5,
-  materializeReviewerSnapshot: 1,
   mergeBaseFor: 1,
   mergeDirectViaRest: 1,
   mergeShaNow: 1,

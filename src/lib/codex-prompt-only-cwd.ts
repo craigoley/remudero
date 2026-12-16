@@ -39,6 +39,24 @@ function physical(path: string): string {
   }
 }
 
+/** W1-T17012: whether `path`, as written or through its links, lies under one of the managed `denies`. */
+export function underManagedDenyRead(path: string, denies: readonly string[] = codexManagedDenyReadPaths()): boolean {
+  const lexical = resolve(path), real = physical(path);
+  return denies.some((root) => within(lexical, resolve(root)) || within(real, physical(root)));
+}
+
+/**
+ * W1-T17012: `args` without the read roots a managed rule denies. Codex refuses a permission profile that grants a managed
+ * `deny_read` path and exits before its first turn, so such a grant never gave a read: it only stopped the run. Nothing is
+ * granted in its place, and the managed rules stay as they are.
+ */
+export function withoutManagedDeniedReadRoots<T extends { sandboxReadRoots?: string[] }>(
+  args: T, denies: readonly string[] = codexManagedDenyReadPaths(),
+): T {
+  const kept = args.sandboxReadRoots?.filter((root) => !underManagedDenyRead(root, denies));
+  return kept === undefined || kept.length === args.sandboxReadRoots!.length ? args : { ...args, sandboxReadRoots: kept };
+}
+
 /**
  * W1-T15315: a prompt-only, read-only Codex run (tools: [], not a disposable review) whose cwd lies under a managed
  * `deny_read` path cannot start: Codex is denied its own cwd and aborts at thread start ("failed to load AGENTS.md
@@ -50,8 +68,7 @@ export function codexPromptOnlyCwd<T extends { cwd: string; workerHome: string; 
   args: T, denies: readonly string[] = codexManagedDenyReadPaths(),
 ): T {
   if (args.sandboxIntent === "disposable-review" || !Array.isArray(args.tools) || args.tools.length !== 0) return args;
-  const lexical = resolve(args.cwd), real = physical(args.cwd);
-  if (!denies.some((root) => within(lexical, resolve(root)) || within(real, physical(root)))) return args;
+  if (!underManagedDenyRead(args.cwd, denies)) return args;
   const cwd = join(args.workerHome, CODEX_PROMPT_ONLY_CWD);
   mkdirSync(cwd, { recursive: true });
   return { ...args, cwd };

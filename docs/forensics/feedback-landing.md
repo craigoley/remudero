@@ -463,3 +463,35 @@ instance of the orphaned-prose displacement noted above. Relocated to sit direct
  * feedback entry" — W1-T243 acceptance claim 4).
  */
 ```
+
+## Landing review failures: ledger census
+
+The staged host extract contains 163 `feedback.landing_review.failed` rows in the half-open
+window **2026-10-02T00:38:41.574Z through 2026-12-16T00:38:41.574Z**. It read 1 live ledger,
+0 plain rotations and 519 gzip rotations; no archives were unread. The newest matching row is
+2026-12-15T15:16:59.397Z. The task brief refers to six rows, but this extract does not mark a
+six-row subset, so these counts describe the complete extracted step population.
+
+| Field | Values in the 163 rows |
+| --- | --- |
+| `exit_code` | `2`: 148; `1`: 1; absent: 14 |
+| `error` | absent: 149; present: 14 |
+| `reason` | absent: 163; present: 0 |
+
+All 14 `error` values are: `This operation was aborted` (5); the GitHub API rate-limit error
+(4, each attached to a different pull request); `gh call pacer refused to sleep 25ms on this
+thread: a blocking sleep would freeze the event loop, so retry after the gap` (2); and one each
+of the same pacer refusal at 1315ms, the pacer standing down at 1513/15000 core quota, and the
+pacer refusal at 1757ms. The one `exit_code: 1` row is dated 2026-11-17T05:28:50.907Z; it has
+no `error` or `reason`. The extract's other 148 explicit exit codes are all `2`.
+
+**134 rows are dated after 2026-10-27** (strictly later than 2026-10-27T23:59:59.999Z).
+This is a measured count, not an inference from the extract's newest timestamp.
+
+The fields match three emitter paths in `makeLandingReviewRequest` in
+`src/run-task.ts:11968–11994`: an unparseable PR URL records `reason: "unparseable pull-request
+URL"`; a nonzero resolved review records `exit_code`; and a rejected review records `error`.
+Each branch includes `pr_url`. In this extracted population, no row records `reason`, and 14
+record `error` instead of an exit code. These are the failure classes to investigate for
+W1-T10232; the ledger evidence does not establish that exactly six of the 163 rows are the
+intended subset.
