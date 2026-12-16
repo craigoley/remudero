@@ -31,10 +31,10 @@ function fixture(t: TestContext, records: Record<string, string> = {"W1-T1.yaml"
   t.after(()=>rmSync(shim.dir,{recursive:true,force:true}));
   const home=join(root,"home");mkdirSync(home);
   let invocation=0;
-  const run=(extra:string[]=[])=>{
+  const run=(extra:string[]=[],spawn:typeof spawnSync=spawnSync)=>{
     const cache=join(home,`github-fixture-${++invocation}`);mkdirSync(cache);
     save();
-    const child=spawnSync(process.execPath,["--import",import.meta.resolve("tsx"),join(REPO_ROOT,"src/run-task.ts"),"migration-preview","--public-root",pub.clone.dir,"--public-commit",pubCommit,"--public-repo","fixture/remudero","--ops-root",ops.clone.dir,"--ops-commit",opsCommit,"--ops-repo","fixture/ops",...extra],{
+    const child=spawn(process.execPath,["--import",import.meta.resolve("tsx"),join(REPO_ROOT,"src/run-task.ts"),"migration-preview","--public-root",pub.clone.dir,"--public-commit",pubCommit,"--public-repo","fixture/remudero","--ops-root",ops.clone.dir,"--ops-commit",opsCommit,"--ops-repo","fixture/ops",...extra],{
       cwd:pub.clone.dir,encoding:"utf8",timeout:120_000,env:{PATH:`${shim.dir}:${process.env.PATH}`,HOME:home,RMD_GH_CACHE_HOME:cache,TMPDIR:tmpdir(),NODE_TEST_CONTEXT:process.env.NODE_TEST_CONTEXT,LANG:"C",GIT_ALLOW_PROTOCOL:"file",GIT_CONFIG_GLOBAL:"/dev/null",GIT_CONFIG_SYSTEM:"/dev/null",RMD_SELF_SYNC_DONE:"1",GIT_CONFIG_COUNT:"2",GIT_CONFIG_KEY_0:`url.${pub.origin.dir}.insteadOf`,GIT_CONFIG_VALUE_0:"https://github.com/fixture/remudero.git",GIT_CONFIG_KEY_1:`url.${ops.origin.dir}.insteadOf`,GIT_CONFIG_VALUE_1:"https://github.com/fixture/ops.git",
       ...(process.env.NODE_OPTIONS?{NODE_OPTIONS:process.env.NODE_OPTIONS}:{}),...(process.env.NODE_V8_COVERAGE?{NODE_V8_COVERAGE:process.env.NODE_V8_COVERAGE}:{})}});
     assert.equal(child.error,undefined);
@@ -55,19 +55,17 @@ test("migration preview uses actual dispatch order and refuses remaining public 
 });
 
 test("W1-T16485 pins the cause of the intermittent failure", t => {
-  // Git's shard catalog order is lexical, while migration preserves reverse dispatch
-  // order within a filing commit. Make those orders disagree to pin the order actually used.
-  const f=fixture(t,{
-    "W1-T4.yaml":record("W1-T4",9),
-    "W1-T3.yaml":record("W1-T3",8,["W1-T1"]),
-    "W1-T2.yaml":record("W1-T2",7),
-    "W1-T1.yaml":record("W1-T1",1),
-  });
-  f.publicAnswer.merged.nodes.push({...f.closed,number:2,headRefName:"run-W1-T2-123",body:""});
-  f.publicAnswer.merged.totalCount++;
-  const r=f.run();
+  // CI run 47144119046, shard 1: the preview child was killed at its 30 s limit (spawnSync ETIMEDOUT,
+  // 30,823 ms), before it printed any order. Replay a child that needs that long without waiting for it.
+  const recordedSlowRunMs=30_824;
+  const limits:number[]=[];
+  const slowSpawn=((command:string,args:string[],options:{timeout:number})=>{
+    limits.push(options.timeout);
+    if(options.timeout<=recordedSlowRunMs)return {status:null,stdout:"",stderr:"",error:Object.assign(new Error(`spawnSync ${command} ETIMEDOUT`),{code:"ETIMEDOUT"})};
+    return spawnSync(command,args,options);
+  }) as unknown as typeof spawnSync;
+  const r=fixture(t).run([],slowSpawn);
+  assert.equal(limits.length,1);
   assert.equal(r.status,0);
-  assert.equal(r.answer.outcome,"candidate");
   assert.equal(r.answer.candidate.id,"W1-T1");
-  assert.deepEqual(r.answer.batch.map((m:any)=>m.id),["W1-T1","W1-T3","W1-T4"]);
 });
