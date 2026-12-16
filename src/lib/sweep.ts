@@ -2778,6 +2778,10 @@ export function productionFixProgressJudge(opts: {
       "scopeAmendmentsMerged > 0 means a round stopped for a scope amendment that has since MERGED: the paths it lacked " +
         "are now in scope, so that round is progress and the next round can act — prefer continue.",
       "scopeAmendmentsPending > 0 means an amendment PR is still open: that is a wait on it, not a failed round — never escalate for it.",
+      ...(input.signals.recordAmendedAfterRounds ? ["recordAmendedAfterRounds is how many rounds ran before this task's record was " +
+        "amended; the pull request's hold was released for that amendment and no round has been dispatched since. Those rounds " +
+        "worked on the old record, so the new findings they raised (newFindingRounds) are not evidence against the amended one, " +
+        "and the next round is the first to use it."] : []),
       "redClass names the red being judged and every round carries the class it was dispatched against. " +
         "signals.otherClassRounds counts rounds dispatched against a DIFFERENT class: they are context, not failed attempts " +
         "at this red. Rule whether they still apply to this red; do not carry an earlier class's approach over unexamined.",
@@ -23029,6 +23033,35 @@ export const REDESIGN_GRILL_ESCALATION_FIELD = "redesign_grill_escalation";
 /** W1-T16375: the Architect answers that leave a task-backed hold with no amendment to wait for. */
 const REDESIGN_UNAMENDED_OUTCOMES: ReadonlySet<string> = new Set(["grill", "refused"]);
 const redesignHoldBase = (hold: string) => hold.split(REDESIGN_ANSWER_MARKER)[0]!;
+const isSemanticRevision = (value: string): boolean => /^narrative-v1:[a-f0-9]{64}$/.test(value);
+
+/** W1-T17081: the task-record revisions a new-findings hold at `pr`'s head stands on. For each one, the newest of: a release
+ *  already tried at this head; the hold's own rows at this head; the last earlier round of the same pull request that
+ *  recorded it, or the last release its branch took; the judgement at this head, which reads the record after that round
+ *  and so is asked last. `undefined` where no row recorded one. PURE. */
+function newFindingsHoldRevisions(rows: readonly Record<string, unknown>[],
+  pr: Pick<OpenPrView, "prNumber" | "prUrl" | "headSha"> & { taskId?: string }): { contract?: string; semantic?: string } {
+  const taskId = fixLedgerTaskIdFor(pr);
+  const own = rows.filter(row => row.task_id === taskId && (row.pr_number === pr.prNumber || row.repair_pr_url === pr.prUrl));
+  const atHead = (row: Record<string, unknown>) => row.head_sha === pr.headSha;
+  // An ops scope refresh writes the same step with a digest of its amendment, never a task revision; it names no hold.
+  const release = (row: Record<string, unknown>) => row.step === CONTRACT_AMENDED_REFRESH_STEP &&
+    (row.escalated_under !== undefined || row.escalated_under_semantic !== undefined) && !refreshHeldByReview(row);
+  const hold = (row: Record<string, unknown>) => typeof row.reason === "string" && row.reason.startsWith(NEW_FINDINGS_REDESIGN_REASON) &&
+    (row.step === "sweep.disposed" || row.step === "fix.stood_down" && row.site === FIX_PROGRESS_REDESIGN_SITE);
+  const newest = (keys: readonly string[], valid: (value: string) => boolean): string | undefined => {
+    const read = (row: Record<string, unknown>) => keys.map(key => row[key]).find((value): value is string => typeof value === "string" && valid(value));
+    const among = (matches: (row: Record<string, unknown>) => boolean) => {
+      const row = own.findLast(candidate => matches(candidate) && read(candidate) !== undefined);
+      return row && read(row);
+    };
+    return among(row => atHead(row) && release(row)) ?? among(row => atHead(row) && hold(row)) ??
+      among(row => row.step === "fix.needs_design" || row.step === "fix.progress_judged" && !atHead(row) ||
+        release(row) && row.outcome === "updated") ?? among(row => row.step === "fix.progress_judged");
+  };
+  return { contract: newest(["progress_contract_revision", "contract_revision", "read_contract_revision"], () => true),
+    semantic: newest(["progress_task_semantic_revision", "task_semantic_revision", "read_task_semantic_revision"], isSemanticRevision) };
+}
 
 /** W1-T15489: the redesign Architect's verdict for a trailerless PR at its current head (the gardener's
  *  `redesign.judged` row, keyed `PR-<n>` and carrying the PR and head it was asked about). A GRILL outranks any other
@@ -23322,20 +23355,23 @@ export async function buildFixProgressInputWithHostedProofs(
   facts: Parameters<typeof buildFixProgressInput>[0], read?: HostedFixProofReader,
   readHistory?: () => Promise<LedgerUnionRecordRead>,
 ): Promise<ReturnType<typeof buildFixProgressInput>> {
-  const findingSignals: Pick<FixProgressInput["signals"], "newFindingRounds" | "repeatedFindingRounds"> = {};
+  const findingSignals: Pick<FixProgressInput["signals"], "newFindingRounds" | "repeatedFindingRounds" | "recordAmendedAfterRounds"> = {};
   if (readHistory) {
     const history = await readHistory();
     if (history.ok) {
       // The archive can deduplicate legacy round receipts. Use it for lineage only and keep the
       // live snapshot's original counts, ordering and proof evidence for every other signal.
       const lineageRows = (rows: readonly Record<string, unknown>[]) => rows.filter(row =>
-        (row.step === "review.finding" || row.step === "review.posted" || row.step === "fix.dispatch" || row.step === "fix.retrigger" || row.step === "fix.done") &&
+        (row.step === "review.finding" || row.step === "review.posted" || row.step === "fix.dispatch" || row.step === "fix.retrigger" || row.step === "fix.done" ||
+          row.step === CONTRACT_AMENDED_REFRESH_STEP) &&
         (facts.taskId !== undefined ? row.task_id === facts.taskId : rowPrNumber(row) === facts.prNumber)).map(projectFixReviewChronology);
-      const { newFindingRounds, repeatedFindingRounds } = buildFixProgressInput({
+      const { newFindingRounds, repeatedFindingRounds, recordAmendedAfterRounds } = buildFixProgressInput({
         ...facts, ledger: mergePriorRoundHistory(lineageRows(history.rows), lineageRows(facts.ledger)),
       }).signals;
       if (newFindingRounds !== undefined) findingSignals.newFindingRounds = newFindingRounds;
       if (repeatedFindingRounds !== undefined) findingSignals.repeatedFindingRounds = repeatedFindingRounds;
+      // W1-T17083: rotation sheds a held PR's old rounds from the live file before the release that came after them.
+      if (recordAmendedAfterRounds !== undefined) findingSignals.recordAmendedAfterRounds = recordAmendedAfterRounds;
     }
     facts = { ...facts, omitFindingSignals: true };
   }
@@ -27729,6 +27765,8 @@ async function runSweepPinned(
   let contractHoldRefreshSpent = false;
   // W1-T10608: at most one design-hold main adoption per pass, so a main fix never fans out update-branch.
   let designMainAdoptionSpent = false;
+  // W1-T17081: the same bound for new-findings holds whose record was amended: each release re-runs a head's CI.
+  let redesignReleaseSpent = false;
   // An unreadable contract is an unreadable witness (undefined → judged afresh, never reused); it must not
   // abort the PR's disposition, which still owes the fix rung its dispatch.
   const readWitnessContractRevision = (taskId: string): string | undefined => {
@@ -30423,9 +30461,127 @@ async function runSweepPinned(
     let { disposition, reason } = derived;
     const judgedHold = judgedRedesign.get(lightPassHeadKey(pr));
     const redesignHold = judgedHold === undefined ? undefined : redesignHoldBase(judgedHold);
+    const updateAmendedContract = async (
+      updateBranch: NonNullable<SweepDeps["updateBranch"]>, fields: Record<string, unknown>,
+    ): Promise<string> => {
+      let outcome: string;
+      recordForcedRefresh(deps, pr, "contract-amended"); // W1-T7735
+      try { outcome = await updateBranch(pr); }
+      catch (error) { outcome = `error: ${String(error)}`; }
+      appendLine(deps.ledgerPath, { run_id: deps.runId, task_id: pr.taskId ?? "SWEEP",
+        step: CONTRACT_AMENDED_REFRESH_STEP, pr_number: pr.prNumber, head_sha: pr.headSha, ...fields, outcome });
+      return outcome;
+    };
+    // The one release of a hold that waits for its task record to be amended: main is taken into the branch once per head
+    // and revision. `row` receives what the caller's own sweep.disposed row says about it.
+    const refreshOnAmendment = async (
+      row: { acted: (value: boolean) => void; fields: (fields: Record<string, unknown>) => void },
+      latched: readonly Record<string, unknown>[], inputKey?: string, observedRevision?: string,
+      semantic?: { standingOn: string; observed: string },
+      updateBranch = deps.updateBranch,
+    ): Promise<string | undefined> => {
+      const current = pr.taskId !== undefined ? deps.readTaskContractRevision?.(pr.taskId) : undefined;
+      let currentSemantic: string | undefined, semanticReadError: { reason: string } | undefined;
+      try { currentSemantic = semantic === undefined || pr.taskId === undefined ? undefined : deps.readTaskSemanticRevision?.(pr.taskId); }
+      catch (error) { semanticReadError = { reason: String(error) }; }
+      if (semanticReadError) {
+        row.acted(false);
+        return `task semantic revision unavailable during design-handoff observation — no fix admitted: ${semanticReadError.reason}`;
+      }
+      if (observedRevision !== undefined && current !== observedRevision || semantic !== undefined && currentSemantic !== semantic.observed) {
+        row.acted(false);
+        return "task contract changed during design-handoff observation — no fix admitted";
+      }
+      const standingOn = latched.findLast(line => typeof line.progress_contract_revision === "string")
+        ?.progress_contract_revision as string | undefined;
+      const record = (revision: string | undefined) => {
+        row.fields({ ...(inputKey !== undefined ? { progress_escalated_key: inputKey } : {}),
+          ...(revision !== undefined ? { progress_contract_revision: revision } : {}) });
+      };
+      // First observation (or a latch predating the record): adopt the current contract, change nothing.
+      if ((current === undefined || standingOn === undefined || standingOn === current) &&
+          (semantic === undefined || semantic.standingOn === currentSemantic)) {
+        record(standingOn ?? current);
+        return undefined;
+      }
+      record(standingOn);
+      row.acted(false);
+      if (semantic !== undefined && ledgerLines.some(line => line.step === CONTRACT_AMENDED_REFRESH_STEP &&
+          line.task_id === fixLedgerTaskIdFor(pr) && line.pr_number === pr.prNumber && line.head_sha === pr.headSha &&
+          line.escalated_under_semantic === semantic.standingOn && line.task_semantic_revision === currentSemantic &&
+          line.contract_revision === current && line.outcome !== "updated" && line.outcome !== "head-moved" && !refreshHeldByReview(line))) {
+        return "amendment refresh failed; awaiting new evidence/operator answer — no repeat update or fix admitted";
+      }
+      if (!updateBranch) {
+        return "task contract amended since this head was escalated — deferred to full sweep (update-branch not available on this pass)";
+      }
+      const outcome = await updateAmendedContract(updateBranch, { escalated_under: standingOn, contract_revision: current,
+        ...(semantic === undefined ? {} : { escalated_under_semantic: semantic.standingOn, task_semantic_revision: currentSemantic }) });
+      record(current);
+      if (outcome === UPDATE_BRANCH_HELD_BY_REVIEW) {
+        return "task contract amended since this head was escalated — a live review holds this head; the refresh waits for its verdict";
+      }
+      if (outcome === "updated" || outcome === "head-moved") {
+        if (semantic !== undefined) row.fields({ progress_task_semantic_revision: currentSemantic });
+        row.acted(true);
+        return `task contract amended since this head was escalated — took main into the branch (${outcome}) ` +
+          "so the next round works on the amended contract";
+      }
+      return `task contract amended since this head was escalated — branch refresh ${outcome}; ` +
+        "awaiting new evidence or an operator answer";
+    };
+    // W1-T17081: the revisions a new-findings hold stands on, recorded on its own rows; with none recorded, today's.
+    const redesignHoldRevisions = () => {
+      const standing = newFindingsHoldRevisions(ledgerLines, pr);
+      let current: { contract?: string; semantic?: string } = {};
+      let unreadable: string | undefined;
+      if (pr.taskId !== undefined) {
+        try {
+          const semantic = deps.readTaskSemanticRevision?.(pr.taskId);
+          current = { contract: deps.readTaskContractRevision?.(pr.taskId),
+            semantic: semantic !== undefined && isSemanticRevision(semantic) ? semantic : undefined };
+        } catch (error) {
+          unreadable = String(error); // named on the hold's row; an unread record releases nothing
+        }
+      }
+      const contract = standing.contract ?? current.contract;
+      const semantic = standing.semantic ?? current.semantic;
+      return { current, contract, semantic,
+        semanticPair: semantic !== undefined && current.semantic !== undefined ? { standingOn: semantic, observed: current.semantic } : undefined,
+        fields: { ...(contract === undefined ? {} : { progress_contract_revision: contract }),
+          ...(semantic === undefined ? {} : { progress_task_semantic_revision: semantic }),
+          ...(unreadable === undefined ? {} : { redesign_hold_record_unreadable: unreadable }) } };
+    };
+    /** Takes main once when the held record was amended. `undefined`: nothing amended, or nothing readable: the hold stands. */
+    const releaseAmendedRedesignHold = async (held: ReturnType<typeof redesignHoldRevisions>): Promise<{ acted: boolean; reason: string } | undefined> => {
+      const { current, contract, semanticPair } = held;
+      const amended = current.contract !== undefined &&
+        (contract !== current.contract || semanticPair !== undefined && semanticPair.standingOn !== semanticPair.observed);
+      if (!amended || deps.dryRun || inFlightFixKeys.has(`${fixLedgerTaskIdFor(pr)}@${pr.headSha}`)) return undefined;
+      if (redesignReleaseSpent) return { acted: false, reason: "task contract amended since this head was held — another held head takes main this pass" };
+      const updateBranch = deps.updateBranch;
+      let acted = false;
+      const reason = await refreshOnAmendment({ acted: (value) => { acted = value; }, fields: () => {} },
+        [{ progress_contract_revision: contract }], undefined, current.contract, semanticPair,
+        updateBranch && (async (target) => {
+          redesignReleaseSpent = true;
+          const outcome = await updateBranch(target);
+          redesignReleaseSpent = outcome !== UPDATE_BRANCH_HELD_BY_REVIEW; // a held press asked GitHub for nothing
+          return outcome;
+        }));
+      return reason === undefined ? undefined : { acted, reason };
+    };
     const recordRedesignHold = async (hold: string) => {
       ruleBlockerByIndex.set(prIndex, "escalated");
       byDisposition["refused-escalate"]++;
+      const held = redesignHoldRevisions();
+      // W1-T17081: the row keeps the hold's own reason, so a head that has not moved yet is still held at the next pass.
+      const released = await releaseAmendedRedesignHold(held);
+      if (released !== undefined) {
+        await finalizeDisposition(prIndex, pr, "refused-escalate", hold, undefined, released.acted, false, undefined,
+          released.reason, undefined, undefined, false, undefined, held.fields);
+        return;
+      }
       // W1-T15489, invariant:no-silent-hold: a trailerless PR's hold names the Architect's answer at this head, and a
       // GRILL moves it onto the held-escalation ladder: one needs-human escalation per head, then the SLO ladder. A
       // task-backed hold has a record to amend and keeps its routing.
@@ -30435,11 +30591,11 @@ async function runSweepPinned(
       const answer = pr.taskId === undefined || (found !== undefined && REDESIGN_UNAMENDED_OUTCOMES.has(found.outcome)) ? found : undefined;
       if (answer === undefined) {
         await finalizeDisposition(prIndex, pr, "refused-escalate", hold, undefined, false, false, undefined,
-          hold, undefined, undefined, false);
+          hold, undefined, undefined, false, undefined, held.fields);
         return;
       }
       const short = pr.headSha.slice(0, 7);
-      const answerFields = { redesign_answer_outcome: answer.outcome, redesign_answer_reason: answer.reason,
+      const answerFields = { ...held.fields, redesign_answer_outcome: answer.outcome, redesign_answer_reason: answer.reason,
         ...(answer.signature === undefined ? {} : { redesign_answer_signature: answer.signature }),
         ...(answer.at === undefined ? {} : { redesign_answer_at: answer.at }) };
       if (pr.taskId === undefined && answer.outcome !== "grill") {
@@ -32100,72 +32256,13 @@ async function runSweepPinned(
         return await action();
       } finally { headContractRefreshInFlight = false; }
     };
-    const updateAmendedContract = async (
-      updateBranch: NonNullable<SweepDeps["updateBranch"]>, fields: Record<string, unknown>,
-    ): Promise<string> => {
-      let outcome: string;
-      recordForcedRefresh(deps, pr, "contract-amended"); // W1-T7735
-      try { outcome = await updateBranch(pr); }
-      catch (error) { outcome = `error: ${String(error)}`; }
-      appendLine(deps.ledgerPath, { run_id: deps.runId, task_id: pr.taskId ?? "SWEEP",
-        step: CONTRACT_AMENDED_REFRESH_STEP, pr_number: pr.prNumber, head_sha: pr.headSha, ...fields, outcome });
-      return outcome;
-    };
-    const refreshAmendedContract = async (
+    const refreshAmendedContract = (
       latched: readonly Record<string, unknown>[], inputKey?: string, observedRevision?: string,
-      semantic?: { standingOn: string; observed: string },
-      updateBranch = deps.updateBranch,
-    ): Promise<string | undefined> => {
-      const current = pr.taskId !== undefined ? deps.readTaskContractRevision?.(pr.taskId) : undefined;
-      let currentSemantic: string | undefined, semanticReadError: { reason: string } | undefined;
-      try { currentSemantic = semantic === undefined || pr.taskId === undefined ? undefined : deps.readTaskSemanticRevision?.(pr.taskId); }
-      catch (error) { semanticReadError = { reason: String(error) }; }
-      if (semanticReadError) {
-        acted = false;
-        return `task semantic revision unavailable during design-handoff observation — no fix admitted: ${semanticReadError.reason}`;
-      }
-      if (observedRevision !== undefined && current !== observedRevision || semantic !== undefined && currentSemantic !== semantic.observed) {
-        acted = false;
-        return "task contract changed during design-handoff observation — no fix admitted";
-      }
-      const standingOn = latched.findLast(row => typeof row.progress_contract_revision === "string")
-        ?.progress_contract_revision as string | undefined;
-      const record = (revision: string | undefined) => {
-        extraDisposedFields = { ...extraDisposedFields, ...(inputKey !== undefined ? { progress_escalated_key: inputKey } : {}),
-          ...(revision !== undefined ? { progress_contract_revision: revision } : {}) };
-      };
-      // First observation (or a latch predating the record): adopt the current contract, change nothing.
-      if ((current === undefined || standingOn === undefined || standingOn === current) &&
-          (semantic === undefined || semantic.standingOn === currentSemantic)) {
-        record(standingOn ?? current);
-        return undefined;
-      }
-      record(standingOn);
-      acted = false;
-      if (semantic !== undefined && ledgerLines.some(row => row.step === CONTRACT_AMENDED_REFRESH_STEP &&
-          row.task_id === fixLedgerTaskIdFor(pr) && row.pr_number === pr.prNumber && row.head_sha === pr.headSha &&
-          row.escalated_under_semantic === semantic.standingOn && row.task_semantic_revision === currentSemantic &&
-          row.contract_revision === current && row.outcome !== "updated" && row.outcome !== "head-moved" && !refreshHeldByReview(row))) {
-        return "amendment refresh failed; awaiting new evidence/operator answer — no repeat update or fix admitted";
-      }
-      if (!updateBranch) {
-        return "task contract amended since this head was escalated — deferred to full sweep (update-branch not available on this pass)";
-      }
-      const outcome = await updateAmendedContract(updateBranch, { escalated_under: standingOn, contract_revision: current,
-        ...(semantic === undefined ? {} : { escalated_under_semantic: semantic.standingOn, task_semantic_revision: currentSemantic }) });
-      record(current);
-      if (outcome === UPDATE_BRANCH_HELD_BY_REVIEW) {
-        return "task contract amended since this head was escalated — a live review holds this head; the refresh waits for its verdict";
-      }
-      if (outcome === "updated" || outcome === "head-moved") {
-        if (semantic !== undefined) extraDisposedFields = { ...extraDisposedFields, progress_task_semantic_revision: currentSemantic };
-        acted = true;
-        return `task contract amended since this head was escalated — took main into the branch (${outcome}) ` +
-          "so the next round works on the amended contract";
-      }
-      return `task contract amended since this head was escalated — branch refresh ${outcome}; ` +
-        "awaiting new evidence or an operator answer";
-    };
+      semantic?: { standingOn: string; observed: string }, updateBranch = deps.updateBranch,
+    ): Promise<string | undefined> => refreshOnAmendment({
+      acted: (value) => { acted = value; },
+      fields: (fields) => { extraDisposedFields = { ...extraDisposedFields, ...fields }; },
+    }, latched, inputKey, observedRevision, semantic, updateBranch);
     let contradictoryEscalated = false;
     // W1-T254 — PER-PR THROW CONTAINMENT: a thrown action used to propagate straight out of
     // `runSweep` as one unattributed error, aborting the WHOLE pass. Named here and ledgered on
@@ -32653,6 +32750,7 @@ async function runSweepPinned(
                 acted = false;
                 spent = false;
                 standDownReason = why;
+                extraDisposedFields = { ...extraDisposedFields, ...redesignHoldRevisions().fields };
                 ruleBlockerByIndex.set(prIndex, "escalated");
                 return false;
               };

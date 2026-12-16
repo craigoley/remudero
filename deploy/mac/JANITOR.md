@@ -1,5 +1,8 @@
 # Account-aware workspace retirement
 
+After their separate preservation PR lands, the host-specific steps live in the home repository's [operator notes](https://github.com/craigoley/remudero-ops/blob/main/docs/home/operator.md). See [the operator guide](../../docs/operator-guide.md) for the overlay home pointer.
+Existing procedures below are retained until their separate preservation PR lands in that repository.
+
 Install code with `bash deploy/mac/install-janitor.sh`. This preserves the previous
 script and installs both guards and the cache helper beside `~/bin/remudero-janitor.sh`; it does not
 change schedules. Existing Craig launchd and agent cron jobs can use the same
