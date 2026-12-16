@@ -1504,6 +1504,10 @@ export function escalateStarvationCleared(
 const HOST_HEADROOM_RECOVERED = "dispatch.host_headroom.recovered";
 const HOST_HEADROOM_ESCALATED = "dispatch.host_headroom.escalated";
 const HOST_HEADROOM_CLEARED = "dispatch.host_headroom.cleared";
+/** The page's own record of its holds, and the steps that stand in for holds older than that record. */
+const HOST_HEADROOM_STEPS = [HOST_HEADROOM_RECOVERED, HOST_HEADROOM_ESCALATED, HOST_HEADROOM_CLEARED];
+const LEGACY_HEADROOM_STEPS = ["run.start", "daemon.target", "daemon.iteration", "lane.idle_changed", "dispatch.lane_target",
+  "dispatch.lane_target_held", "daemon.memory_governor", "daemon.queue_governor"];
 const HEADROOM_HISTORY_MS = 30 * 24 * 60 * 60_000;
 const HEADROOM_MIN_SAMPLES = 5;
 // BACKSTOP: the broad pre-change capacity checkpoint sample topped out at 34 minutes.
@@ -1522,7 +1526,7 @@ export interface HostHeadroomPagePorts {
   issues?: AsyncIssueGateway;
   readHost?: typeof readReviewHostObservation;
   readProcesses?: () => Promise<readonly CpuConsumer[]>;
-  /** The 30-day history read, once per process; a slow one is how a pass can outrun an observation. */
+  /** The 30-day history read, made once per process and never waited for by a dispatch tick. */
   readHistory?: typeof ledgerRowsFor;
 }
 
@@ -1564,6 +1568,8 @@ export async function readHeadroomCpuConsumers(
 
 type HeadroomRow = Record<string, unknown>;
 type HeadroomSample = { ended: number; duration: number };
+/** A settled history read, and the close of a restored page it started: whoever started the read follows that close. */
+type HeadroomHistoryRead = { closing?: Promise<void> };
 
 function headroomAt(row: HeadroomRow): number {
   return typeof row.at_ms === "number" ? row.at_ms : Date.parse(String(row.ts));
@@ -1618,9 +1624,16 @@ function legacyHeadroomSamples(rows: readonly HeadroomRow[], repository: string,
   return samples;
 }
 
+function firstHeadroomStart(rows: readonly HeadroomRow[], repo: string, since: number): HeadroomRow | undefined {
+  return rows.reduce<HeadroomRow | undefined>((first, row) => {
+    const at = headroomAt(row);
+    return headroomRunStart(row, repo) && at > since && (first === undefined || at < headroomAt(first)) ? row : first;
+  }, undefined);
+}
+
 /** Compose from the daemon's existing target and ledger. Only a held tick can request a page. */
 export function createHostHeadroomPage(
-  ctx: { repository: string; ledgerPath: string },
+  ctx: { repository: string; ledgerPath: string; clock?: Pick<Clock, "now"> },
   ports: HostHeadroomPagePorts = {},
 ) {
   const [owner, repo] = ctx.repository.split("/") as [string, string];
@@ -1634,29 +1647,37 @@ export function createHostHeadroomPage(
   let pending: { since: number; at: number; url: string | null } | undefined;
   let history: HeadroomSample[] | undefined;
   let closing: Promise<void> | undefined;
-  let restoring: Promise<void> | undefined;
+  let reading: Promise<HeadroomHistoryRead> | undefined;
+  let retryAt = -Infinity;
+  /** Holds that ended before the history was read. Whether they close an open page is not known until it is. */
+  const ended: Array<{ since: number; start: HeadroomRow }> = [];
+  const stopped = new AbortController();
   const gateway = () => ports.issues ?? ghIssueGatewayAsync(owner, repo);
+
+  const recordRecovery = (since: number, start: HeadroomRow): void => {
+    const at = headroomAt(start);
+    history?.push({ ended: at, duration: at - since });
+    marker(HOST_HEADROOM_RECOVERED, at, { duration_ms: at - since, started_run_id: start.run_id });
+  };
 
   const recover = (rows: readonly HeadroomRow[]): Promise<void> | undefined => {
     if (closing) return closing;
     const opened = pending;
     const since = opened?.at ?? episode?.since;
     if (since === undefined) return undefined;
-    const start = rows.reduce<HeadroomRow | undefined>((first, row) => {
-      const at = headroomAt(row);
-      return headroomRunStart(row, repo) && at > since && (first === undefined || at < headroomAt(first)) ? row : first;
-    }, undefined);
+    const start = firstHeadroomStart(rows, repo, since);
     if (start === undefined) return undefined;
     const at = headroomAt(start);
-    const taskId = String(start.task_id);
-    const duration = at - (opened?.since ?? since);
-    history?.push({ ended: at, duration });
-    episode = undefined;
-    pending = undefined;
+    // A hold that began after this start is not the one it ended.
+    if (episode !== undefined && episode.since < at) episode = undefined;
     if (opened === undefined) {
-      marker(HOST_HEADROOM_RECOVERED, at, { duration_ms: duration, started_run_id: start.run_id });
+      if (history === undefined) ended.push({ since, start });
+      else recordRecovery(since, start);
       return undefined;
     }
+    const taskId = String(start.task_id);
+    history?.push({ ended: at, duration: at - opened.since });
+    pending = undefined;
     const url = opened.url;
     if (url === null) {
       marker(HOST_HEADROOM_CLEARED, at, {
@@ -1683,48 +1704,92 @@ export function createHostHeadroomPage(
     return closing;
   };
 
-  const loadHistory = async (now: number): Promise<void> => {
-    if (history !== undefined) return;
-    const read = await (ports.readHistory ?? ledgerRowsFor)(stateDir, {
-      since: clockFromMillisFn(() => now - HEADROOM_HISTORY_MS).iso(),
-      steps: [HOST_HEADROOM_RECOVERED, HOST_HEADROOM_ESCALATED, HOST_HEADROOM_CLEARED, "run.start",
-        "daemon.target", "daemon.iteration", "lane.idle_changed", "dispatch.lane_target", "dispatch.lane_target_held",
-        "daemon.memory_governor", "daemon.queue_governor"],
-    }, { refuseIncomplete: true });
+  const readRows = async (since: number, steps: readonly string[]): Promise<readonly HeadroomRow[]> => {
+    const read = await (ports.readHistory ?? ledgerRowsFor)(stateDir, { since: clockFromMillisFn(() => since).iso(), steps },
+      { refuseIncomplete: true, signal: stopped.signal });
     if (!read.ok) throw new Error(`host headroom history unreadable (${read.unread.length} ledger sources)`);
-    const own = read.rows.filter(row => row.repository === ctx.repository);
-    const firstRecorded = own.find(row => row.step === HOST_HEADROOM_RECOVERED || row.step === HOST_HEADROOM_ESCALATED);
-    history = legacyHeadroomSamples(read.rows.filter(row => firstRecorded === undefined || headroomAt(row) < headroomAt(firstRecorded)), ctx.repository, repo);
+    return read.rows;
+  };
+
+  /** The page's own steps first: the older ones are 30 days of the ledger's commonest rows, and only stand in for holds
+   *  the page has not recorded. Nothing is applied until every read has answered. */
+  const loadHistory = async (now: number): Promise<HeadroomHistoryRead> => {
+    const own = (await readRows(now - HEADROOM_HISTORY_MS, HOST_HEADROOM_STEPS)).filter(row => row.repository === ctx.repository);
+    const samples: HeadroomSample[] = [];
+    let open: typeof pending;
     for (const row of own) {
       const at = headroomAt(row);
       if (row.step === HOST_HEADROOM_RECOVERED && typeof row.duration_ms === "number" && row.duration_ms > 0) {
-        history.push({ ended: at, duration: row.duration_ms });
+        samples.push({ ended: at, duration: row.duration_ms });
       } else if (row.step === HOST_HEADROOM_ESCALATED && typeof row.hold_started_at_ms === "number") {
-        pending = { since: row.hold_started_at_ms, at, url: typeof row.issue_url === "string" ? row.issue_url : null };
+        open = { since: row.hold_started_at_ms, at, url: typeof row.issue_url === "string" ? row.issue_url : null };
       } else if (row.step === HOST_HEADROOM_CLEARED) {
         const since = row.hold_started_at_ms;
-        if (typeof since === "number" && at > since) history.push({ ended: at, duration: at - since });
-        pending = undefined;
+        if (typeof since === "number" && at > since) samples.push({ ended: at, duration: at - since });
+        open = undefined;
       }
     }
-    if (pending !== undefined) await recover(read.rows);
+    let starts: readonly HeadroomRow[] = [];
+    if (samples.length < HEADROOM_MIN_SAMPLES) {
+      starts = await readRows(now - HEADROOM_HISTORY_MS, LEGACY_HEADROOM_STEPS);
+      const recorded = own.find(row => row.step === HOST_HEADROOM_RECOVERED || row.step === HOST_HEADROOM_ESCALATED);
+      // Rows written while this read ran are this process's own holds, which it records itself.
+      const before = Math.min(now + 1, recorded === undefined ? Infinity : headroomAt(recorded));
+      samples.unshift(...legacyHeadroomSamples(starts.filter(row => headroomAt(row) < before), ctx.repository, repo));
+    } else if (open !== undefined) {
+      starts = await readRows(open.at, ["run.start"]);
+    }
+    if (stopped.signal.aborted) return {};
+    history = samples;
+    pending = open;
+    const held = ended.splice(0);
+    starts = [...starts, ...held.map(hold => hold.start)];
+    const closedBy = open && firstHeadroomStart(starts, repo, open.at);
+    const close = open && recover(starts);
+    for (const { since, start } of held) {
+      if (open === undefined || (closedBy !== undefined && since >= headroomAt(closedBy))) recordRecovery(since, start);
+    }
+    return { closing: close };
   };
 
-  const restore = (now: number): Promise<void> => restoring ??= loadHistory(now).finally(() => { restoring = undefined; });
+  /** A read that failed is retried after as long again as it took, so a slow failing one cannot run back to back. */
+  const read = (now: number): Promise<HeadroomHistoryRead> => reading ??= (async () => {
+    const clock = ctx.clock ?? systemClock;
+    const began = clock.now();
+    try { return await loadHistory(now); }
+    catch (error) {
+      if (stopped.signal.aborted) return {};
+      const failed = clock.now();
+      retryAt = failed + (failed - began);
+      throw error;
+    }
+  })().finally(() => { reading = undefined; });
 
   return {
-    restore,
+    loaded: () => history !== undefined,
+    /** Starts the history read unless it is made, running, stopped or just failed. */
+    load: (now: number): Promise<HeadroomHistoryRead> | undefined =>
+      history !== undefined || reading || stopped.signal.aborted || (ctx.clock ?? systemClock).now() < retryAt ? undefined : read(now),
+    /** Keeps the first time of a hold the page cannot judge yet. */
+    hold: (at: number): void => { episode ??= { since: at }; },
+    /** Drops an unsettled history read, records the holds that were waiting for it, and returns a close still under way. */
+    stop: (): Promise<void> | undefined => {
+      stopped.abort();
+      for (const { since, start } of ended.splice(0)) recordRecovery(since, start);
+      return closing;
+    },
     /** Ends the current hold. Given the time the hold was found interrupted, a hold that began after it survives. */
     interrupt: (at?: number) => { if (episode !== undefined && (at === undefined || episode.since <= at)) episode = undefined; },
     armed: () => episode !== undefined || pending !== undefined,
     recover,
+    /** Judges the hold at `at`. Waits for the history when it is unread; the daemon calls {@link hold} and `load` then. */
     async observe(at: number, observation: HostHeadroomObservation): Promise<void> {
       if (observation.dispatchable <= 0 || observation.freeLanes <= 0) {
         episode = undefined;
         return;
       }
       const active = episode ??= { since: at };
-      await restore(at);
+      if (history === undefined) await (await read(at)).closing;
       if (pending !== undefined || episode !== active) return;
       const { since } = active;
       history = history!.filter(sample => sample.ended >= at - HEADROOM_HISTORY_MS && sample.ended <= at);
