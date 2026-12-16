@@ -24717,9 +24717,13 @@ export interface FixDispatchChildPorts {
   /** W1-T15111: the run id of a review that holds this head now, in any process ({@link liveReviewOfHead}), or `undefined`.
    *  The child reads it before any network read and again when its recheck refuses. A read that throws refuses the child. */
   reviewInFlight?: (pr: Pick<OpenPrView, "headSha" | "prUrl">) => string | undefined;
+  /** W1-T17013: whether a ci.yml run for `headSha` is queued or in progress NOW, read at act time: `undefined` when it
+   *  cannot be read. Absent, the recheck reads nothing (a test or a caller with no GitHub). */
+  readLiveCiRun?: (headSha: string) => Promise<boolean | undefined>;
 }
 
-export type FixDispatchRecheckPorts = Pick<FixDispatchChildPorts, "readLivePr" | "readTask" | "hold" | "readMergeFacts" | "log" | "stageClock">;
+export type FixDispatchRecheckPorts = Pick<FixDispatchChildPorts,
+  "readLivePr" | "readTask" | "hold" | "readMergeFacts" | "log" | "stageClock" | "readLiveCiRun">;
 
 /** W1-T13427: runs one step before the fix child's admission and writes its sweep.fix.prepare_timing row, also when the step throws. */
 export function timedFixStage<T>(
@@ -24794,6 +24798,15 @@ export async function recheckFixDispatch(
       if (adopted !== undefined) onHeadAdopted?.(adopted.pr);
       if (adopted !== undefined && (await ports.readLivePr(envelope.pr.prUrl))?.headSha !== adopted.pr.headSha) adopted = undefined;
       if (adopted === undefined) return refuse(`the PR head moved from ${envelope.pr.headSha} to ${live.headSha ?? "an unreadable head"}`);
+    }
+    // W1-T17013: a CI-red round was decided on a view that can be older than a CI run started since (core #22327: a light
+    // pass decided at 15:36, re-ran jobs itself, and dispatched at 16:28 while that rerun was live). At act time, a live run
+    // for the head decides the red, not this round; an unreadable answer is not permission to spend one.
+    const ciHead = (adopted ?? envelope).pr.headSha;
+    if (ports.readLiveCiRun && (envelope.evidence.ciFailures?.length ?? 0) > 0 && !envelope.evidence.resumeCi && ciHead) {
+      const liveRun = await timed("child-live-ci", () => ports.readLiveCiRun!(ciHead));
+      if (liveRun === undefined) return refuse(`whether a CI run for ${ciHead} is live could not be read`);
+      if (liveRun) return refuse(`a CI run for ${ciHead} is queued or in progress — its result decides this red, not a round decided before it`);
     }
     const taskId = envelope.pr.taskId;
     if (taskId !== undefined) {
@@ -35800,6 +35813,99 @@ export class LightPassPreReviewTiming {
   }
 }
 
+/**
+ * W1-T17014 — WHERE ONE LIGHT-PASS BATCH'S TIME WENT. Wall time per stage (selection, the per-PR fan-out, what follows
+ * it), and time the batch held the event loop: its own pass-level work, and each pull request's action. A light pass
+ * that ran 52 minutes explained only seconds in its pre-review phases; this names the rest. Evidence only: it rides the
+ * batch's `sweep.summary` row, and nothing decides on it.
+ *
+ * Sync time is exclusive: a nested key pauses its parent's count. Work a PR action detaches (a review, a fix wait)
+ * stays on that PR's count while the batch runs, because it holds the same loop; the count stops at {@link finish}.
+ */
+export class LightPassStageTiming {
+  private readonly key = new AsyncLocalStorage<string>();
+  private readonly stack: Array<{ key: string | undefined; startedAt: number }> = [];
+  private readonly syncByKey = new Map<string, number>();
+  private readonly marks = new Map<string, number>();
+  private readonly prWall = new Map<number, number>();
+  private readonly startedAt = performance.now();
+  private finished = false;
+  private readonly hook = createHook({
+    before: () => { this.push(this.key.getStore()); },
+    after: () => { this.pop(); },
+  });
+
+  constructor() { this.hook.enable(); }
+
+  private add(key: string | undefined, ms: number): void {
+    if (key !== undefined && ms > 0) this.syncByKey.set(key, (this.syncByKey.get(key) ?? 0) + ms);
+  }
+
+  private push(key: string | undefined): void {
+    const now = performance.now();
+    const top = this.stack.at(-1);
+    if (top) { this.add(top.key, now - top.startedAt); top.startedAt = now; }
+    this.stack.push({ key, startedAt: now });
+  }
+
+  private pop(): void {
+    const now = performance.now();
+    const top = this.stack.pop();
+    if (!top) return; // the callback that was running when the hook was enabled
+    this.add(top.key, now - top.startedAt);
+    const parent = this.stack.at(-1);
+    if (parent) parent.startedAt = now;
+  }
+
+  /** Runs `action` under `key`: its synchronous part and every async continuation it starts count to that key. Once the
+   *  batch has finished, an action still starting (a late refill) runs untimed. */
+  run<T>(key: string, action: () => T): T {
+    if (this.finished) return action();
+    this.push(key);
+    try { return this.key.run(key, action); }
+    finally { this.pop(); }
+  }
+
+  /** The first time `name` is reached, as ms since the batch started. */
+  mark(name: string): void { if (!this.marks.has(name)) this.marks.set(name, performance.now() - this.startedAt); }
+
+  /** How long the batch waited on one pull request's action; `add` sums a later refill of the same pull request. */
+  prSettled(prNumber: number, wallMs: number, add = false): void {
+    if (this.finished || !Number.isFinite(wallMs)) return;
+    this.prWall.set(prNumber, (add ? this.prWall.get(prNumber) ?? 0 : 0) + Math.max(0, wallMs));
+  }
+
+  finish(): Record<string, unknown> {
+    this.finished = true;
+    const end = performance.now() - this.startedAt;
+    while (this.stack.length > 0) this.pop();
+    this.hook.disable();
+    this.key.disable();
+    const fanOutStart = this.marks.get("fan_out_start");
+    const fanOutEnd = this.marks.get("fan_out_end");
+    const round = (ms: number) => Math.round(ms);
+    const prs = new Set<number>([...this.prWall.keys(),
+      ...[...this.syncByKey.keys()].filter((k) => k.startsWith("pr:")).map((k) => Number(k.slice(3)))]);
+    const prActions = [...prs].map((n) => ({ pr_number: n,
+      ...(this.prWall.has(n) ? { wall_ms: round(this.prWall.get(n)!) } : {}),
+      sync_on_loop_ms: round(this.syncByKey.get(`pr:${n}`) ?? 0) }))
+      .sort((a, b) => (b.wall_ms ?? 0) - (a.wall_ms ?? 0) || b.sync_on_loop_ms - a.sync_on_loop_ms);
+    const prSync = prActions.reduce((sum, pr) => sum + pr.sync_on_loop_ms, 0);
+    return {
+      stage_ms: {
+        selection: round(fanOutStart ?? end),
+        ...(fanOutStart === undefined ? {} : { fan_out: round((fanOutEnd ?? end) - fanOutStart) }),
+        ...(fanOutEnd === undefined ? {} : { after_fan_out: round(end - fanOutEnd) }),
+      },
+      stage_sync_on_loop_ms: { pass: round(this.syncByKey.get("pass") ?? 0), pr_actions: prSync },
+      pr_actions: prActions,
+    };
+  }
+}
+
+/** W1-T17014: the light-pass batches running in this process now, so each batch's row names the ones it overlapped. */
+const liveLightPassBatches = new Map<string, { scope: string; tickId?: string; startedAtMs: number; peak: number }>();
+
 /** W1-T7214: the ready-overlap heads one light refresh chooses among, minus W1-T5921's spent (PR, head) keys. */
 function readyOverlapCandidates(
   openPrs: readonly OpenPrView[],
@@ -36882,7 +36988,23 @@ async function runSweepLightPassPinned(
       }
     },
   };
-  const result = await runSweepLightPassCore(openPrs, measuredDeps, policy, passId, passScope, planMergeReport, memoryPass);
+  // W1-T17014: the batches already running as this one starts, and where this one's own time goes.
+  const startedAtLiveMs = systemClock.now();
+  const overlapping = [...liveLightPassBatches].map(([id, live]) => ({ pass_id: id, light_pass_scope: live.scope,
+    ...(live.tickId === undefined ? {} : { tick_id: live.tickId }), running_ms: Math.max(0, startedAtLiveMs - live.startedAtMs) }));
+  const self = { scope: passScope, ...(deps.lightTickId === undefined ? {} : { tickId: deps.lightTickId }),
+    startedAtMs: startedAtLiveMs, peak: 0 };
+  liveLightPassBatches.set(passId, self);
+  for (const live of liveLightPassBatches.values()) live.peak = Math.max(live.peak, liveLightPassBatches.size - 1);
+  const stageTiming = new LightPassStageTiming();
+  let result: SweepSummary[];
+  try {
+    result = await stageTiming.run("pass", () =>
+      runSweepLightPassCore(openPrs, measuredDeps, policy, passId, passScope, planMergeReport, memoryPass, stageTiming));
+  } finally {
+    liveLightPassBatches.delete(passId);
+  }
+  const stages = stageTiming.finish();
   const elapsedMs = performance.now() - startedAtMs;
   if (passRecorded && Number.isFinite(elapsedMs) && elapsedMs >= 0) {
     const aggregate: Record<string, unknown> = {};
@@ -36902,7 +37024,8 @@ async function runSweepLightPassPinned(
       ...(planMergeReport.intervalMs === undefined ? {} : { plan_merge_interval_ms: planMergeReport.intervalMs }),
       ...(planMergeReport.stop === undefined ? {} : { plan_merge_stop: planMergeReport.stop }),
     };
-    log("sweep.summary", { ...aggregate, ...planMerges, pass_id: passId, light_pass_scope: passScope, ...tick, elapsed_ms: elapsedMs });
+    log("sweep.summary", { ...aggregate, ...planMerges, pass_id: passId, light_pass_scope: passScope, ...tick, elapsed_ms: elapsedMs,
+      ...stages, overlapping_passes_at_start: overlapping, peak_overlapping_passes: self.peak });
   }
   return result;
 }
@@ -36928,12 +37051,13 @@ async function runSweepLightPassCore(
   passScope: LightPassScopeName,
   planMergeReport: LightPassPlanMergeReport,
   memoryPass: SharedHostMemoryPass,
+  stageTiming?: LightPassStageTiming,
 ): Promise<SweepSummary[]> {
   const memoryHeld = openPrs.filter((pr) => lightPassMemoryWaits.has(lightPassHeadKey(pr)));
   if (memoryHeld.length > 0) {
     const held = memoryHeld.map((pr) => lightPassMemoryWaitSummary(pr, deps, lightPassMemoryWaits.get(lightPassHeadKey(pr))!.sinceMs));
     return [...held, ...await runSweepLightPassCore(openPrs.filter((pr) => !memoryHeld.includes(pr)), deps, policy, passId, passScope, planMergeReport,
-      memoryPass)];
+      memoryPass, stageTiming)];
   }
   if (openPrs.length === 0) {
     noteIdleReviewDemand(0, 0, deps.now ? deps.now() : systemClock.now());
@@ -37278,6 +37402,7 @@ async function runSweepLightPassCore(
       .map((pr) => pr.prNumber),
   );
   const admittedNumbers = spawning.map((p) => `#${p.prNumber}`).join(", ");
+  stageTiming?.mark("fan_out_start");
   const summaries = await Promise.all(
     openPrs.map((pr) => {
       const baseActionable: NonNullable<SweepDeps["actionable"]> = (d, current = pr) => {
@@ -37431,7 +37556,8 @@ async function runSweepLightPassCore(
       // 2026-11-28: the action's own start, not its detach. Stamped at the detach, an action that began before a
       // restart latch read as admitted after it, so the drain waited the full 559 s sweep bound for it (14:51 to 15:00Z).
       const startedAtMs = systemClock.now();
-      const settled = lightPassActionScope.run({ onMemoryWait: () => onMemoryWait() }, sweepOne).then(async (summary) => {
+      const runAction = () => lightPassActionScope.run({ onMemoryWait: () => onMemoryWait() }, sweepOne);
+      const settled = (stageTiming ? stageTiming.run(`pr:${pr.prNumber}`, runAction) : runAction()).then(async (summary) => {
         if (heldAtSelection !== undefined && !deps.dryRun) {
           const disposed = readLedger(deps.ledgerPath).findLast((l) => l.step === "sweep.disposed" &&
             l.pr_number === pr.prNumber && l.head_sha === pr.headSha);
@@ -37447,6 +37573,7 @@ async function runSweepLightPassCore(
         if (!detachedNumbers.has(pr.prNumber)) releases.get(pr.prNumber)?.();
       });
       return Promise.race([settled, memoryWait]).then((first) => {
+        stageTiming?.prSettled(pr.prNumber, systemClock.now() - startedAtMs);
         if (first !== "memory-wait") return first;
         const key = lightPassHeadKey(pr);
         const hold = { sinceMs: deps.now ? deps.now() : systemClock.now() };
@@ -37460,6 +37587,7 @@ async function runSweepLightPassCore(
       });
     }),
   );
+  stageTiming?.mark("fan_out_end");
   // THE REFILL. Measured 2026-10-10 on the core daemon: light passes ran 5-12 min apart, a review
   // took a median 2.2 min, and armed green PRs sat 10-16 min on an absent remudero-review while the
   // lanes their reviews had held stood empty. A lane this pass frees now admits the next PR of this
@@ -37730,9 +37858,16 @@ async function runSweepLightPassCore(
       markStarted?.();
       return undefined;
     };
-    void runSweep([next], refillDeps(next, release, recheckOrdinaryRoom, markStarted, startTimer), policy).then(
-      () => { if (!detachedRefills.has(key)) release(); },
+    // W1-T17014: a refill is that pull request's action too, so its loop time and wall time count to its key.
+    const refillStartedAtMs = systemClock.now();
+    const refillOne = () => runSweep([next], refillDeps(next, release, recheckOrdinaryRoom, markStarted, startTimer), policy);
+    void (stageTiming ? stageTiming.run(`pr:${next.prNumber}`, refillOne) : refillOne()).then(
+      () => {
+        stageTiming?.prSettled(next.prNumber, systemClock.now() - refillStartedAtMs, true);
+        if (!detachedRefills.has(key)) release();
+      },
       (error) => {
+        stageTiming?.prSettled(next.prNumber, systemClock.now() - refillStartedAtMs, true);
         release();
         deps.log?.("sweep.post_review.failed", { pr_number: next.prNumber, head_sha: next.headSha, error: String(error) });
       },

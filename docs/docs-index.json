@@ -170,6 +170,12 @@
       "grepHint": "Remudero — Codebase Audit (fresh-eyes recon, bugs and technical debt)"
     },
     {
+      "path": "docs/audits/recon-green-ci-exposures.md",
+      "title": "Measure green CI exposure without treating PR existence as evidence",
+      "summary": "A PR is exposed only when a named required check is observed green at a specific head SHA.",
+      "grepHint": "Measure green CI exposure without treating PR existence as evidence"
+    },
+    {
       "path": "docs/audits/scout-test-only-rewrite-gap.md",
       "title": "Scout test-only rewrite gap: bounded diagnosis",
       "summary": "The historical rewrite refusal is identified as `design-invariant-proof`; the current live",
@@ -1022,6 +1028,12 @@
       "grepHint": "Bounded heavy READY reservations, v2"
     },
     {
+      "path": "docs/inbox-draft-verify-trace.md",
+      "title": "Inbox draft verification trace",
+      "summary": "An approved proposal's new task gets its authored `verify` value from the Architect draft, with possible mechanical draft repair before filing.",
+      "grepHint": "Inbox draft verification trace"
+    },
+    {
       "path": "docs/inbox-recommendation-root-cause.md",
       "title": "Inbox recommendation dedup root cause",
       "summary": "An unrelated edit in the plan monolith can reset a refused recommendation's dedup key.",
@@ -1190,6 +1202,12 @@
       "grepHint": "Run-child offer paths and ceilings"
     },
     {
+      "path": "docs/recon/scout-garden-filing-failed-emitter.md",
+      "title": "Scout filing failure ledger emitter",
+      "summary": "The single emitter of `scout.garden_filing_failed` is the shared gardener pass’s filing catch in [`src/lib/gardener.ts:1781`](../../src/lib/gardener.ts#L1781).",
+      "grepHint": "Scout filing failure ledger emitter"
+    },
+    {
       "path": "docs/recon/scout-lane-task-structure.md",
       "title": "Scout-lane task structure",
       "summary": "The W1-T9269 and W1-T9271 shards in `plan/tasks.d/` use the same filing shape for two recurring ledger steps.",
@@ -1338,6 +1356,12 @@
       "title": "Triage relint-unavailable census",
       "summary": "The seven-day replay contains 16 triage rows and one plan row, all caused by deterministic plan validation errors. Moving the seven-day window from the scout r…",
       "grepHint": "Triage relint-unavailable census"
+    },
+    {
+      "path": "docs/research/w1-t14656-record-location.md",
+      "title": "Where the record lives",
+      "summary": "W1-T14656 is in the private ops catalog, in",
+      "grepHint": "Where the record lives"
     },
     {
       "path": "docs/research/w1-t14745-record-locate.md",

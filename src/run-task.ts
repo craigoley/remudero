@@ -45087,6 +45087,8 @@ type DetachedFixRuntimePorts = Partial<Pick<FixDispatchChildPorts, "hold" | "log
   config?: Config;
   github?: GitHub;
   readPr?: (args: string[]) => Promise<unknown>;
+  /** W1-T17013 test seam: the fix child's act-time read of the head's workflow runs. Omitted, a fresh REST read. */
+  readCiRuns?: (args: string[]) => Promise<unknown>;
   sharedPauseGit?: SharedPauseGitDeps;
   runRetroSubprocess?: typeof runAutomatedRetroSubprocess;
   reviewCommand?: typeof reviewCommand;
@@ -45196,6 +45198,23 @@ async function runFixDispatchWork(work: DetachedWorkSpec, ctx: { runId: string; 
       if (typeof live?.state !== "string") return undefined;
       return { state: live.state, merged: typeof live.mergedAt === "string" && live.mergedAt !== "",
         ...(typeof live.headRefOid === "string" ? { headSha: live.headRefOid } : {}) };
+    },
+    // W1-T17013: read fresh at act time, every page, so a run started after the sweep's view is seen.
+    readLiveCiRun: async (headSha) => {
+      // W1-T17013: a malformed answer throws with its cause; recheckFixDispatch refuses with that reason.
+      for (let page = 1; ; page++) {
+        const body = await (ports.readCiRuns ?? ((args: string[]) => ghJsonAsync(args, undefined, undefined, { fresh: true })))(["api",
+          `repos/${ownerName()}/${repoName()}/actions/runs?head_sha=${headSha}&per_page=100&page=${page}`]) as
+          { workflow_runs?: Array<{ path?: unknown; status?: unknown; head_sha?: unknown }> } | undefined;
+        const runs = body === undefined || body === null ? undefined : body.workflow_runs;
+        if (runs === undefined || !Array.isArray(runs)) throw new Error(`workflow runs page ${page} for ${headSha} names no workflow_runs list`);
+        for (const run of runs) {
+          if (run.path !== ".github/workflows/ci.yml" || run.head_sha !== headSha) continue;
+          if (typeof run.status !== "string") throw new Error(`a ci.yml run for ${headSha} has no readable status`);
+          if (run.status !== "completed") return true;
+        }
+        if (runs.length < 100) return false;
+      }
     },
     readTask: async (taskId) => {
       const catalog = await timed("child-task-catalog", () => findReleasePlanInCatalogs(taskId, planNow(), {
