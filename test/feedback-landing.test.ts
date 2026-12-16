@@ -20,11 +20,14 @@ import {
 } from "../src/lib/feedback-landing.js";
 import { checkCliFreshness } from "../src/lib/self-sync.js";
 import { missingFeedbackMessage } from "../src/lib/triage.js";
-import { makeLandingReviewRequest, triageCommand } from "../src/run-task.js";
+import { daemonCommand, makeLandingReviewRequest, triageCommand } from "../src/run-task.js";
 import { withLiveWritesAllowed } from "../src/lib/live-write-guard.js";
 import { setImmediate as flushLanding } from "node:timers/promises";
 import { reviewLaneCancellation } from "#src/lib/review.js";
 import * as sweep from "#src/lib/sweep.js";
+import type { LandingReviewRequest } from "#src/lib/feedback-landing.js";
+import { originWithClone } from "#test/helpers/git-repo.js";
+import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 
 // ── Why every landFeedback()/captureFeedback({land}) call below is wrapped ──────────────
 // This whole suite exercises the durable-inbox commit bridge, which commits and PUSHES for
@@ -1371,4 +1374,87 @@ test("a landing-PR review does not make the next light pass review-only", async 
   await tracked;
   for (let i = 0; i < 5; i++) await flushLanding();
   assert.equal(sweep.inFlightReviewCount(), 0);
+});
+
+// ── W1-T17088: the review request daemonCommand hands its landing sweep, on code at main and on code behind it. The checkout,
+// its origin and the freshness read are real. A review on code behind main ran to its end and was then refused at publication.
+const BEHIND_PR_URL = "https://github.com/craigoley/remudero/pull/22173";
+
+async function landingRequestOfDaemon(t: import("node:test").TestContext, behind: boolean) {
+  type DaemonSeams = NonNullable<Parameters<typeof daemonCommand>[1]>;
+  const base = ownedFixtureDir(t, "landing-review-behind").dir;
+  const { clone } = originWithClone(join(base, "checkout"));
+  const advance = (version: string): void => {
+    writeFileSync(join(clone.dir, "package.json"), JSON.stringify({ name: "fixture", version }) + "\n");
+    clone.git("add", "package.json");
+    clone.git("commit", "--quiet", "-m", `version ${version}`);
+    clone.git("push", "--quiet", "origin", "HEAD:main");
+  };
+  advance("1.0.0");
+  if (behind) {
+    advance("2.0.0"); // package.json: a path a computed verdict depends on
+    clone.git("reset", "--quiet", "--hard", "HEAD~1");
+  }
+  const home = join(base, "home");
+  const root = join(base, "root");
+  mkdirSync(join(home, ".config", "remudero"), { recursive: true });
+  mkdirSync(join(root, "state"), { recursive: true });
+  writeFileSync(join(home, ".config", "remudero", "config.json"), JSON.stringify({ claudeBin: "/bin/true", root }));
+  writeFileSync(join(home, "tasks.yaml"), "[]\n");
+  const inProcess: Array<{ prArg: string; rest: string[]; start?: string; mode?: string }> = [];
+  let request: LandingReviewRequest | undefined;
+  const seams: DaemonSeams = {
+    repoRoot: clone.dir,
+    reviewCommand: async (prArg: string, rest: string[], deps: { reviewStartFreshness?: { status: string }; executionMode?: string }) => {
+      inProcess.push({ prArg, rest, start: deps.reviewStartFreshness?.status, mode: deps.executionMode });
+      return 0;
+    },
+    feedbackLandingSweepRungs: ((_root: string, landing: { requestReview?: LandingReviewRequest }) => {
+      request = landing.requestReview;
+      return { boot: async () => undefined, perPoll: async () => undefined };
+    }) as unknown as DaemonSeams["feedbackLandingSweepRungs"],
+    runDaemon: async () => ({ attempted: [], merged: [], stopReason: "stopped", costUsd: 0, ticks: 0 }),
+  };
+  const oldHome = process.env.HOME;
+  process.env.HOME = home;
+  t.after(() => {
+    if (oldHome === undefined) delete process.env.HOME;
+    else process.env.HOME = oldHome;
+  });
+  assert.equal(await daemonCommand(["--allow-self-target", "--plan", join(home, "tasks.yaml"), "--max", "0"], seams), 0);
+  assert.ok(request, "the daemon hands its landing sweep a review request");
+  const rows = () => readFileSync(join(root, "state", "ledger.ndjson"), "utf8").split("\n").filter(Boolean)
+    .map((line) => JSON.parse(line) as Record<string, unknown> & { step: string }).filter((row) => row.step.startsWith("feedback.landing_review."));
+  /** Ask, and wait until the request leaves the in-flight registry, which is when it has settled. */
+  const ask = async (): Promise<void> => {
+    request!(BEHIND_PR_URL);
+    while (sweep.inFlightReviewCount() > 0) await flushLanding();
+  };
+  return { clone, inProcess, rows, ask };
+}
+
+test("W1-T17088 criterion 1: a landing review requested while the daemon is behind main starts no reviewer and leaves the pull request to the sweep", { timeout: 60_000 }, async (t) => {
+  const { clone, inProcess, rows, ask } = await landingRequestOfDaemon(t, true);
+  await ask();
+  await ask();
+  assert.deepEqual(inProcess, [], "no reviewer starts on the daemon's older code");
+  assert.deepEqual(rows().map((row) => [row.step, row.pr_number, row.code_sha, row.origin_main_sha]), [[
+    "feedback.landing_review.left_to_sweep", 22173, clone.git("rev-parse", "HEAD").trim(), clone.git("rev-parse", "origin/main").trim(),
+  ]], "one row per pull request and main commit, however often the landing pass asks, and no failure row");
+});
+
+test("W1-T17088 criterion 2: a pull request left to the sweep is reviewed in the daemon again once its code is at main", { timeout: 60_000 }, async (t) => {
+  const { clone, inProcess, ask } = await landingRequestOfDaemon(t, true);
+  await ask();
+  assert.equal(inProcess.length, 0, "control: the first request was left to the sweep");
+  clone.git("merge", "--quiet", "--ff-only", "origin/main");
+  await ask();
+  assert.deepEqual(inProcess.map((review) => [review.prArg, review.start]), [["22173", "fresh"]]);
+});
+
+test("W1-T17088 criterion 3: a landing review requested on current code still runs in the daemon, with its start reading", { timeout: 60_000 }, async (t) => {
+  const { inProcess, rows, ask } = await landingRequestOfDaemon(t, false);
+  await ask();
+  assert.deepEqual(inProcess, [{ prArg: "22173", rest: ["--repo", "craigoley/remudero"], start: "fresh", mode: "deterministic" }]);
+  assert.deepEqual(rows(), [], "nothing is left to the sweep and nothing failed");
 });
