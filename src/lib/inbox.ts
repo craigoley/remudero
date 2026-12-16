@@ -523,9 +523,24 @@ export function inboxDraftLaneForMount(mount: Mount, capabilities: CapabilityLad
     : { leadDeployment, effort: mount.effort };
 }
 
-/** W1-T13864: what a draft is drafted from, without the lane: the anchor fingerprint and the reframe count. */
-export function draftInputKey(proposal: Pick<Proposal, "evidenceAnchors" | "reframeHistory">): string {
-  return `${anchorFingerprint(proposal.evidenceAnchors)}::${(proposal.reframeHistory ?? []).length}`;
+/** W1-T13864: a draft's input: anchor fingerprint, reframe count and (W1-T17170) any CodeQL-Snapshot alert set. */
+export function draftInputKey(proposal: Pick<Proposal, "evidenceAnchors" | "reframeHistory"> & { summary?: unknown }): string {
+  const base = `${anchorFingerprint(proposal.evidenceAnchors)}::${(proposal.reframeHistory ?? []).length}`;
+  const alerts = codeqlSnapshotAlerts(proposal.summary);
+  return alerts === undefined ? base : `${base}::codeql=${createHash("sha256").update(alerts.join(",")).digest("hex").slice(0, 16)}`;
+}
+
+function codeqlSnapshotAlerts(summary: unknown): string[] | undefined {
+  if (typeof summary !== "string") return undefined;
+  const line = summary.split("\n").find((row) => row.startsWith("CodeQL-Snapshot: "));
+  if (!line) return undefined;
+  try {
+    const numbers = (JSON.parse(line.slice("CodeQL-Snapshot: ".length)) as { alertNumbers?: unknown }).alertNumbers;
+    return Array.isArray(numbers) && numbers.every((id) => typeof id === "string") ? [...numbers].sort() : undefined;
+  } catch (error) {
+    void error; // deliberate: an unreadable snapshot leaves the anchor key, exactly as before this change
+    return undefined;
+  }
 }
 
 /**
@@ -677,9 +692,9 @@ export function draftsDueOnDaemon(
     const cached = drafts[p.id];
     const completion = cached?.completion;
     const cachedInput = completion?.snapshot?.proposal;
-    // Legacy drafts carry only anchors. A completion read from disk must identify a valid input.
+    // Legacy drafts carry only anchors (never a CodeQL alert set, W1-T17170). A completion read from disk must identify a valid input.
     const hasCurrentDraft = completion === undefined
-      ? Boolean(cached && !isDraftStale(cached, p.evidenceAnchors))
+      ? Boolean(cached && !isDraftStale(cached, p.evidenceAnchors) && codeqlSnapshotAlerts(p.summary) === undefined)
       : completion?.lintClean === true && cachedInput?.id === p.id &&
         Array.isArray(cachedInput.evidenceAnchors) &&
         cachedInput.evidenceAnchors.every(anchor => typeof anchor?.pattern === "string" &&
