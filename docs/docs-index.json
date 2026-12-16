@@ -206,6 +206,12 @@
       "grepHint": "W1-T13194 stale proof refusal"
     },
     {
+      "path": "docs/audits/test-slot-aged-and-withheld-ledger-recon.md",
+      "title": "Test-slot aged holds and withheld reclaims",
+      "summary": "This audit traces when a waiter reports an aged hold or withholds reclaim, and how those rows reach the ledger.",
+      "grepHint": "Test-slot aged holds and withheld reclaims"
+    },
+    {
       "path": "docs/audits/w1-t14642-ops-record-verdict.md",
       "title": "W1-T14642 ops-catalog verdict",
       "summary": "",
