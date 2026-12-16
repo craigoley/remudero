@@ -115,6 +115,62 @@ test("W1-T16279: the selector still selects every suite it selected before the r
   }
 });
 
+const handFilingDestinationSuite = "test/worker/run-task/a-hand-filing-follows-the-plan-destination.test.ts";
+const handFilingDestinationEdges = [
+  "scripts/plan-reader-catalog-baseline.json",
+  "src/lib/plan.ts",
+  "test/plan/a-satellite-plans-core-records-resolve-their-dependencies-in-the-core-catalog.test.ts",
+] as const;
+
+function handFilingDestinationInput(includeSuite = true): AffectedSuitesInput {
+  const files = new Map(Object.entries(TREE));
+  for (const path of ["src/lib/plan.ts", handFilingDestinationEdges[2], ...(includeSuite ? [handFilingDestinationSuite] : [])]) {
+    files.set(path, readFileSync(join(REPO_ROOT, path), "utf8"));
+  }
+  return {
+    files,
+    pathReaders: [],
+    symbolSuites: [],
+    packageRoot: REPO_ROOT,
+    readMap: {
+      map: { format: READ_MAP_FORMAT, sha: "main", suites: [], reads: {}, listed: {}, unknownDescriptorSuites: [] },
+      drift: { distance: 0, changedSinceMap: [] },
+    },
+  };
+}
+
+test("W1-T16458: the selector covers the recorded suite for every recorded edge", () => {
+  const input = handFilingDestinationInput();
+  for (const edge of handFilingDestinationEdges) {
+    const selection = selectAffectedSuites([edge], input);
+    assert.equal(selection.fullRun, false, edge);
+    assert.ok(selection.suites.includes(handFilingDestinationSuite), `${edge} must select ${handFilingDestinationSuite}`);
+  }
+});
+
+test("W1-T16458: the shadow record reads the recorded suite as selected for every recorded edge", () => {
+  const input = handFilingDestinationInput();
+  for (const edge of handFilingDestinationEdges) {
+    const selection = selectAffectedSuites([edge], input);
+    const { failures } = shadowRecord(selection, [handFilingDestinationSuite], { [handFilingDestinationSuite]: "failed" });
+    assert.deepEqual(failures, [
+      { file: handFilingDestinationSuite, floor: "selected", narrow: "selected", retry: "failed" },
+    ], edge);
+  }
+});
+
+test("W1-T16458: the selector still selects every suite it selected before the repair", () => {
+  const before = handFilingDestinationInput(false);
+  const after = handFilingDestinationInput();
+  for (const edge of handFilingDestinationEdges) {
+    const prior = selectAffectedSuites([edge], before);
+    const repaired = selectAffectedSuites([edge], after);
+    assert.equal(prior.fullRun, repaired.fullRun, edge);
+    assert.ok(prior.suites.every((suite) => repaired.suites.includes(suite)), `${edge} lost a prior selection`);
+    assert.ok(repaired.suites.includes(handFilingDestinationSuite), `${edge} must add the recorded suite`);
+  }
+});
+
 test("W1-T16214: the selector still selects every suite it selected before the repair", () => {
   const input = {
     ...shadowInstanceInput(),

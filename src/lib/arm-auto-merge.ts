@@ -416,8 +416,9 @@ export function unloadablePlanShards(planDir: string): Array<{ path: string; err
 }
 
 /** Private mirror of run-task.ts's `ghUpdateBranchArgv`. */
-function ghUpdateBranchArgv(owner: string, repo: string, prNumber: number): string[] {
-  return ["api", "--method", "PUT", `repos/${owner}/${repo}/pulls/${prNumber}/update-branch`];
+function ghUpdateBranchArgv(owner: string, repo: string, prNumber: number, expectedHeadSha?: string): string[] {
+  return ["api", "--method", "PUT", `repos/${owner}/${repo}/pulls/${prNumber}/update-branch`,
+    ...(expectedHeadSha ? ["-f", `expected_head_sha=${expectedHeadSha}`] : [])];
 }
 
 /** Private mirror of run-task.ts's `ghUpdateBranch`. Exported for test: same reasoning as
@@ -435,15 +436,16 @@ export function ghUpdateBranch(
 }
 
 function* updateBranchSteps(owner: string, repo: string, prNumber: number, exec: RestReader, record?: BranchUpdateRecorder,
-  ownReviewRunIds?: readonly string[]): Steps<{ ok: boolean; error?: string; heldByReview?: true }> {
+  ownReviewRunIds?: readonly string[], expectedHeadSha?: string): Steps<{ ok: boolean; error?: string; heldByReview?: true }> {
   assertLiveWriteAllowed("gh-pr-update-branch", `updating the base of ${owner}/${repo}#${prNumber}`);
-  const fields = { repo: `${owner}/${repo}`, prNumber, via: "arm-direct-merge-preflight" };
+  const fields = { repo: `${owner}/${repo}`, prNumber, via: "arm-direct-merge-preflight",
+    ...(expectedHeadSha ? { expectedHeadSha } : {}) };
   // W1-T15389: the preflight knows only the PR, so any live review hold on it makes the update wait, with no GitHub call.
   const held = headWriteHeldByReview({ owner, repo, prNumber }, { via: fields.via, record, fields: { repo: fields.repo, pr_number: prNumber },
     ...(ownReviewRunIds === undefined ? {} : { ownReviewRunIds }) });
   if (held) return { ok: false, heldByReview: true, error: headWriteHoldMessage(held) };
   try {
-    yield* step(() => exec(ghUpdateBranchArgv(owner, repo, prNumber)));
+    yield* step(() => exec(ghUpdateBranchArgv(owner, repo, prNumber, expectedHeadSha)));
     recordBranchUpdate({ ...fields, outcome: "updated" }, record);
     return { ok: true };
   } catch (e) {
@@ -3093,9 +3095,10 @@ export async function armIfVerdictPermitsAsync(
   return logVerdictArmResult(ctx, gate.reason, await arm(ctx.prUrl, ctx.taskId));
 }
 
-/** W1-T11163 — the review arm's production deps, plus the context's head read when it carries one. */
+/** W1-T11163 — the review arm's production deps, plus the context's head read when it carries one. With
+ *  `expectedHeadSha`, GitHub refuses the branch update unless that is still the live head. */
 export function verdictArmDeps(ctx: Pick<VerdictArmCtx, "readChecksGreenReviewed" | "ownReviewRunIds">,
-  base: () => ArmDeps<true> = realArmDepsAsync, exec: RestReader = ghTextAsync): ArmDeps<true> {
+  base: () => ArmDeps<true> = realArmDepsAsync, exec: RestReader = ghTextAsync, expectedHeadSha?: string): ArmDeps<true> {
   const read = ctx.readChecksGreenReviewed;
   const deps = read === undefined ? base() : { ...base(), readChecksGreenReviewed: read };
   const own = ctx.ownReviewRunIds;
@@ -3104,8 +3107,69 @@ export function verdictArmDeps(ctx: Pick<VerdictArmCtx, "readChecksGreenReviewed
   return { ...deps, updateBranch: async (prUrl) => {
     const target = mergeTargetFromPrUrl(prUrl);
     if (!target) return { ok: false, error: `cannot resolve update-branch target from ${prUrl}` };
-    return runStepsAsync(updateBranchSteps(target.owner, target.repo, target.prNumber, exec, undefined, own));
+    return runStepsAsync(updateBranchSteps(target.owner, target.repo, target.prNumber, exec, undefined, own, expectedHeadSha));
   } };
+}
+
+/** W1-T17021 — what the arm step's own-files rule says of a head no reviewer has judged yet. `refreshed`: main changed
+ *  the named files, and this call updated the branch (`updated`) or an earlier one already did. Any other answer is
+ *  reviewed as it stands. */
+export type BeforeReviewRefresh =
+  | { outcome: "refreshed"; updated: boolean; cause?: string; files: string[] }
+  | { outcome: "not-due" | "unread"; why: string };
+
+/** W1-T17021 — the arm context of a review that has not started, plus the caller's last word before the update: why this
+ *  head must not be replaced now (a red check, another writer, another reviewer), or undefined. */
+type BeforeReviewCtx = Omit<VerdictArmCtx, "readChecksGreenReviewed"> & { heldBecause: () => Promise<string | undefined> };
+
+function* refreshBeforeReviewSteps(ctx: BeforeReviewCtx, deps: ArmDeps<true>): Steps<{ ruling: BeforeReviewRefresh; result?: ArmAttemptResult }> {
+  const { prUrl, headSha } = ctx;
+  const reviewed = (outcome: "not-due" | "unread", why: string) => ({ ruling: { outcome, why } });
+  const facts = (yield* step(() => deps.readMergeFacts?.(prUrl))) ?? {};
+  if (!Number.isInteger(facts.behindBy) || Number(facts.behindBy) < 0) return reviewed("unread", `behind_by=${String(facts.behindBy)}`);
+  if (facts.behindBy === 0) return reviewed("not-due", "the head is not behind its base");
+  const readings = yield* readOwnFilesOrError(prUrl, deps);
+  const changed = mainChangedOwnFiles(readings);
+  if (changed === undefined) return reviewed("not-due", "main changed none of its own files and no refresh-relevant path");
+  // The arm refreshes on an unread list, because a PASS is at stake there; here the review simply runs.
+  if (changed.cause === "unread") return reviewed("unread", readings.error ?? "a file list was unread or cut short");
+  // Only where the arm step reaches its own-files rule: each refusal below stops an arm before it.
+  const refusal = (yield* shadowInstanceRefusalSteps(prUrl, deps)) ?? (yield* taskHoldRefusalSteps(prUrl, deps)) ??
+    operatorHoldRefusal(prUrl, deps) ?? (yield* sharedCommitsRefusalSteps(prUrl, deps));
+  if (refusal) return reviewed("not-due", refusal.error ?? refusal.outcome);
+  const stack = yield* step(() => deps.stackPrerequisite?.(prUrl));
+  if (stack && stack.state !== "unstacked" && stack.state !== "ready") return reviewed("not-due", stack.detail ?? `stack ${stack.state}`);
+  if (yield* step(() => deps.mergeQueue?.(prUrl))) return reviewed("not-due", "the base branch has a merge queue");
+  const planTouch = yield* readPlanTouchOrUnreadable(prUrl, deps, headSha);
+  if (planTouch !== "untouched") return reviewed("not-due", `plan files ${String(planTouch)}`);
+  const held = yield* step(() => ctx.heldBecause());
+  if (held !== undefined) return reviewed("not-due", held);
+  const ruled = yield* ownFilesRefreshSteps(prUrl, deps, { priorHeadSha: headSha, behindBy: facts.behindBy,
+    ...(facts.mergeable !== undefined ? { mergeable: facts.mergeable } : {}) }, {}, {}, readings);
+  if (ruled.proceed) return reviewed("not-due", "past the own-files refresh bound");
+  const { outcome, directMergePreflight: evidence } = ruled.result;
+  const updated = outcome === "direct-merge-updated";
+  // The only other wait this rule answers: the same head was refreshed before and its new head is on the way.
+  if (!updated && outcome !== "direct-merge-preflight-refused") return reviewed("unread", evidence?.error ?? outcome);
+  return { ruling: { outcome: "refreshed", updated, cause: evidence?.ownFilesCause, files: evidence?.mainChangedOwnFiles ?? [] }, result: ruled.result };
+}
+
+/** W1-T17021 — the arm step's own-files refresh, asked BEFORE a reviewer is spent on a head whose PASS could only lead
+ *  to it. Same readers, rule, per-PR bound, once-per-head check and ledger rows as the arm after a PASS, which still
+ *  runs. A failed read or update answers `unread`, and the caller reviews the head as it stands. */
+export async function refreshHeadBeforeReview(ctx: BeforeReviewCtx, base: () => ArmDeps<true> = realArmDepsAsync,
+  exec: RestReader = ghTextAsync): Promise<BeforeReviewRefresh> {
+  if (ctx.repoMode === "shadow" || ctx.isDraft === true || ctx.headRefName?.startsWith("dependabot/") || isOwnerMergeOnlyHead(ctx.headRefName)) {
+    return { outcome: "not-due", why: "the review arm never arms this head" };
+  }
+  try {
+    const { ruling, result } = await runStepsAsync(refreshBeforeReviewSteps(ctx, verdictArmDeps(ctx, base, exec, ctx.headSha)));
+    if (ruling.outcome === "refreshed" && ruling.updated && result) logVerdictArmResult(ctx, "no review ran: main changed this head's files first", result);
+    return ruling;
+  } catch (e) {
+    // Any failed read is its own answer, with its cause: never "refreshed", and the caller prints it and reviews the head.
+    return { outcome: "unread", why: String((e as Error)?.message ?? e) };
+  }
 }
 
 /**

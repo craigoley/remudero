@@ -3495,8 +3495,10 @@ export function startInterphaseReviewClock(
           // pass. Keep at most two passes alive; only the first may take the ordinary light
           // actions, and a follow-up may only review and arm (W1-T11510). When both slots are
           // occupied, retain the wake/time debt for a later tick.
-          if (activePasses.size >= 2) continue;
-          if (repairTurnDue && activePasses.size > 0) continue;
+          // W1-T17016: the count is the daemon's, so a stopped clock's passes and every other launcher's count too.
+          const alive = daemonLightPasses(deps).size;
+          if (alive >= LIGHT_PASSES_ALIVE) continue;
+          if (repairTurnDue && alive > 0) continue;
 
           const halt = deps.checkStop?.() ?? (scope === "pause" ? undefined : deps.checkPause?.());
           if (halt) {
@@ -3505,7 +3507,7 @@ export function startInterphaseReviewClock(
           }
           const paused = scope === "pause" ? deps.checkPause?.() : undefined;
 
-          const reviewOnly = scope !== undefined || (!repairTurnDue && (activePasses.size > 0 || inFlightPassReviewCount() > 0));
+          const reviewOnly = scope !== undefined || (!repairTurnDue && (alive > 0 || inFlightPassReviewCount() > 0));
           const trigger = eventWakePending ? "github-event" : repairTurnDue && elapsedMs < pollIntervalMs ? "repair-turn" : "interval";
           eventWakePending = false;
           elapsedMs = 0;
@@ -3554,6 +3556,7 @@ export function startInterphaseReviewClock(
           })();
           activePasses.set(pass, { pass: passes, trigger, review_only: reviewOnly, started_at_ms: startedAtMs });
           void pass.finally(() => activePasses.delete(pass));
+          trackLightPass(deps, `review_clock:${phase}`, pass, startedAtMs);
         }
       })()
     : undefined;
@@ -3794,6 +3797,37 @@ let inFlightTickerOwner: InFlightTickerOwner | undefined;
 let pausedReviewPass: Promise<void> | undefined;
 /** Process-wide, so a generation handed back to a sweep's hold is never issued to a later holder. */
 let inFlightTickerGenerations = 0;
+
+/** W1-T4732's rule: at most two light passes alive, the second one review-only. */
+const LIGHT_PASSES_ALIVE = 2;
+/** W1-T17016 — THE LIGHT PASSES RUNNING ON ONE DAEMON, WHICHEVER LAUNCHER STARTED THEM. W1-T4732's two-pass rule used
+ *  to count only the passes of one review clock. A clock's stop waits one second and returns with its passes still
+ *  running, and the next clock started with an empty count, as did the ticker, the paused pass and the idle pass:
+ *  on 2026-12-15 the core daemon peaked at 2-5 light passes at once on most boots, and 24 clock stops left 40 running.
+ *  Every launcher now adds its pass here and starts none while {@link LIGHT_PASSES_ALIVE} run. */
+const runningLightPasses = new WeakMap<DaemonDeps, Map<Promise<void>, { launcher: string; started_at_ms: number }>>();
+
+function daemonLightPasses(deps: DaemonDeps): Map<Promise<void>, { launcher: string; started_at_ms: number }> {
+  let passes = runningLightPasses.get(deps);
+  if (passes === undefined) runningLightPasses.set(deps, passes = new Map());
+  return passes;
+}
+
+/** Counts `pass` against the daemon's light-pass slots until it settles. */
+function trackLightPass(deps: DaemonDeps, launcher: string, pass: Promise<void>, startedAtMs: number): Promise<void> {
+  const passes = daemonLightPasses(deps);
+  passes.set(pass, { launcher, started_at_ms: startedAtMs });
+  // The caller awaits `pass` and handles its error; both arms only free the slot, so this chain never rejects.
+  const free = (): void => { passes.delete(pass); };
+  void pass.then(free, free);
+  return pass;
+}
+
+/** The launchers of the light passes filling every slot, for the held row; undefined while a slot is free. */
+function lightPassSlotsFull(deps: DaemonDeps): string[] | undefined {
+  const passes = daemonLightPasses(deps);
+  return passes.size >= LIGHT_PASSES_ALIVE ? [...passes.values()].map((pass) => pass.launcher) : undefined;
+}
 
 /** BACKSTOP: refresh account headroom after 300s; policy data (rule 2).
  * Sampling only after dispatch coupled staleness to spend: p95 gaps were 4,400s, max 21,586s;
@@ -4207,6 +4241,8 @@ function startInFlightTicker(
                   ? "no_light_pass"
                   : pausedReviewPass
                     ? "review_in_flight"
+                    : lightPassSlotsFull(deps)
+                    ? "passes_in_flight"
                     : (owner.lanesInFlight?.() ?? 0) === 0
                       ? "no_lane"
                       : undefined;
@@ -4224,6 +4260,7 @@ function startInFlightTicker(
               }
             })();
             pausedReviewPass = pass;
+            trackLightPass(deps, "pause", pass, daemonClock.now());
             void pass.finally(() => {
               if (pausedReviewPass === pass) pausedReviewPass = undefined;
             });
@@ -4240,6 +4277,12 @@ function startInFlightTicker(
             await Promise.race([running, new Promise<void>((resolve) => setImmediate(resolve))]);
             continue;
           }
+          const full = lightPassSlotsFull(deps);
+          if (full) {
+            log("daemon.sweep_light.held", { phase: owner.phase, reason: "passes_in_flight", running: full });
+            await new Promise<void>((resolve) => setImmediate(resolve));
+            continue;
+          }
           const pass = (async () => {
             try {
               await deps.sweepLight!(heapHeldLightPass(deps, log, admit ? { reviewOnly: false, admit } : undefined));
@@ -4248,6 +4291,7 @@ function startInFlightTicker(
             }
           })();
           owner.lightPass = pass;
+          trackLightPass(deps, `ticker:${owner.phase}`, pass, daemonClock.now());
           void pass.finally(() => {
             if (owner.lightPass === pass) owner.lightPass = undefined;
           });
@@ -9538,7 +9582,7 @@ export async function runDaemon(
       void deps.claimSweepSettled?.then(claimSweepDone, claimSweepDone);
       const claimSweepWait = deps.claimSweepSettled?.then(claimSweepDone, claimSweepDone);
       const waitForClaimSweep = async () => { await claimSweepWait; };
-      void (async () => {
+      const bootPass = (async () => {
         try {
           await deps.sweepLight?.(heapHeldLightPass(deps, log,
             { reviewOnly: true, scope: "boot", claimSweepPending: () => claimSweepPending, waitForClaimSweep }));
@@ -9549,6 +9593,8 @@ export async function runDaemon(
           releaseGatedCadences();
         }
       })();
+      // W1-T17016: the boot review pass holds one of the daemon's light-pass slots while it runs.
+      if (deps.sweepLight) trackLightPass(deps, "boot", bootPass, daemonClock.now());
     }
 
     // The level-triggered PR-pipeline reconciler, once per iteration: re-derive every open PR's disposition
@@ -9707,11 +9753,19 @@ export async function runDaemon(
           eligible: demand.eligible, cadence_ms: cadenceMs, median_review_ms: demand.medianReviewMs,
           pushes_per_pr_hour: demand.pushesPerPrHour, poll_interval_ms: pollIntervalMs, pass: passes,
         });
-        try {
-          await pulseStage.during("idle_light_pass", daemonClock.now(),
-            async () => { await deps.sweepLight!(heapHeldLightPass(deps, log, { reviewOnly: true, scope: "idle" })); });
-        } catch (e) {
-          log("daemon.sweep_light.failed", { phase: "idle", error: String((e as Error)?.message ?? e) });
+        const full = lightPassSlotsFull(deps);
+        if (full) {
+          log("daemon.sweep_light.held", { phase: "idle", reason: "passes_in_flight", running: full });
+        } else {
+          try {
+            await pulseStage.during("idle_light_pass", daemonClock.now(), async () => {
+              await trackLightPass(deps, "idle", (async () => {
+                await deps.sweepLight!(heapHeldLightPass(deps, log, { reviewOnly: true, scope: "idle" }));
+              })(), daemonClock.now());
+            });
+          } catch (e) {
+            log("daemon.sweep_light.failed", { phase: "idle", error: String((e as Error)?.message ?? e) });
+          }
         }
         const next = deps.readIdleReviewDemand?.();
         if (!next || !(next.eligible > 0)) {
