@@ -124,7 +124,7 @@
     {
       "path": "docs/audits/followup-w1-t15539-origin-state.md",
       "title": "W1-T15539 live origin state",
-      "summary": "Observed on 2026-12-17, between 00:05 and 00:06 UTC, against",
+      "summary": "Observed on 2026-12-17, between 00:05 and 00:06 UTC unless a time is given, against",
       "grepHint": "W1-T15539 live origin state"
     },
     {
