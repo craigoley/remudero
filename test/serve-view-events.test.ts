@@ -11,10 +11,13 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { buildServeServer, resolveConsoleSha, type ServeDeps } from "#src/lib/serve.js";
 import { makeTempDir } from "#src/lib/tmp.js";
 import { VIEW_EVENTS_PATH } from "#src/lib/view-events.js";
-import { readModelSwitchesPath } from "#src/lib/read-model-worker.js";
+import { READ_MODEL_STATUS_GENERATION_HOLD_MS, readModelSwitchesPath } from "#src/lib/read-model-worker.js";
 
 const T0 = Date.parse("2026-09-30T12:00:00.000Z");
 const READ = { authorization: "Bearer read-token" };
+/** W1-T17200: the status view shows a moved generation only after its hold (W1-T13836), so a row's event is due at the hold's
+ *  end. The 10 s here are the delivery allowance this wait had before the hold existed. */
+const ROW_EVENT_WAIT_MS = READ_MODEL_STATUS_GENERATION_HOLD_MS + 10_000;
 const SILENT_WORKER = new URL("data:text/javascript,setInterval(() => {}, 1000)");
 type TestCtx = { after: (fn: () => void | Promise<void>) => void };
 
@@ -128,7 +131,7 @@ test("a ledger row reaches an events subscriber of the assembled serve over real
   const appendedAt = performance.now();
   appendFileSync(ledgerPath, row(2));
   await until(() => frames.slice(seen).some((f) => f.event === "view" &&
-    f.data.etag !== before && f.data.cause === "body"), 10_000, "the new row's body view event");
+    f.data.etag !== before && f.data.cause === "body"), ROW_EVENT_WAIT_MS, "the new row's body view event");
   const event = frames.slice(seen).find((f) => f.event === "view" &&
     f.data.etag !== before && f.data.cause === "body")!;
   assert.equal(event.data.view, "read-model");
