@@ -4539,7 +4539,11 @@ export interface OpenWeightEmptyReply {
   completionTokens: number;
   reasoningTokens: number | null;
   reasoningChars: number;
+  afterNudge?: true;
 }
+
+export const OPENWEIGHT_EMPTY_REPLY_NUDGE = "Your last reply held reasoning but no answer. Reply now with the final answer " +
+  "the request asks for, in its required format. If you still need a file, call a declared tool through the tools interface.";
 
 export function openWeightEmptyReply(message: { content?: unknown; reasoning?: unknown; reasoning_content?: unknown },
   finishReason: unknown, usage: unknown, turn: number, completionTokens: number): OpenWeightEmptyReply | undefined {
@@ -7296,6 +7300,7 @@ export async function spawnOpenWeightWorker(
   let turns = 0;
   let sessionId = "";
   let text = "";
+  let nudgedEmpty = false;
   const servedModels: Array<string | undefined> = [];
   const requestEfforts: CashRequestEffortCount[] = [];
   let budgetReservedUsd = 0;
@@ -7464,11 +7469,18 @@ export async function spawnOpenWeightWorker(
         text = args.responseFormat === undefined ? message.content : openWeightUnfence(message.content);
       }
       if (calls.length === 0) {
-        lineageEnd = "stream-ended";
-        const finished = openWeightResult({ model: selection.model, effort: selection.effort, requestEfforts, servedModels, startedAt, clock, text, sessionId, turns, promptTokens, completionTokens, cacheReadTokens, cacheCreationTokens, ...(usesResponses ? { actualCostUsd: budgetSettledUsd } : {}), budgetReservedUsd, budgetSettledUsd, budgetHeldUsd, webSearchAttempted, webSearchAccepted, webSearchRefused, webSearchUsd });
         const emptyReply = openWeightEmptyReply(message as Parameters<typeof openWeightEmptyReply>[0],
           payload.choices?.[0]?.finish_reason, (envelope as { usage?: unknown } | null)?.usage, turns, turnCompletionTokens);
+        if (emptyReply && emptyReply.cause !== "no-output" && !responses && !nudgedEmpty && turns < maxTurns) {
+          nudgedEmpty = true;
+          console.error(JSON.stringify({ event: "worker.openweight.empty_reply_nudged", deployment: selection.model, ...emptyReply }));
+          messages.push({ role: "user", content: OPENWEIGHT_EMPTY_REPLY_NUDGE });
+          continue;
+        }
+        lineageEnd = "stream-ended";
+        const finished = openWeightResult({ model: selection.model, effort: selection.effort, requestEfforts, servedModels, startedAt, clock, text, sessionId, turns, promptTokens, completionTokens, cacheReadTokens, cacheCreationTokens, ...(usesResponses ? { actualCostUsd: budgetSettledUsd } : {}), budgetReservedUsd, budgetSettledUsd, budgetHeldUsd, webSearchAttempted, webSearchAccepted, webSearchRefused, webSearchUsd });
         if (emptyReply) {
+          if (nudgedEmpty) emptyReply.afterNudge = true;
           finished.openWeightEmptyReply = emptyReply;
           console.error(JSON.stringify({ event: "worker.openweight.empty_reply", deployment: selection.model, ...emptyReply }));
         }

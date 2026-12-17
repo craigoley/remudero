@@ -25,6 +25,8 @@ function fixture() {
     "scripts/lib/git.mjs", "scripts/lib/repo-root.mjs", "scripts/lib/lcov.mjs", ".github/workflows/ci.yml",
     // W1-T5923: ci.yml's coverage invocation names the duration reporter, so the fixture needs it.
     "scripts/test-duration-reporter.mjs",
+    // W1-T17156: the local check reads its line report through CI's merger.
+    "scripts/coverage-merge-ratchet.mjs", "scripts/lib/coverage-chunk-codec.mjs", ".nvmrc",
   ]) {
     mkdirSync(join(repo.dir, path, ".."), { recursive: true });
     copyFileSync(join(process.cwd(), path), join(repo.dir, path));

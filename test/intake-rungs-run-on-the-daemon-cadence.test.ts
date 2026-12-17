@@ -290,6 +290,35 @@ test("the codeqlQuality rung's SUCCESS arm partitions the alerts it was handed a
   }
 });
 
+test("W1-T8820: the codeqlQuality rung reconciles security proposals and ledgers them", async () => {
+  const f = fixture();
+  const config = { root: f.root, claudeBin: "/bin/true" };
+  try {
+    const hooks = buildIntakeRungsDaemonHooks({
+      config,
+      clock: fixedClock(NOW.getTime()),
+      policy: policyWithIssues(true),
+      readCodeScanningAlerts: () => ({
+        ok: true,
+        alerts: [{
+          source: "code-scanning" as const, id: "1355", severity: "high" as const, state: "open", createdAt: "2026-11-20T00:00:00Z",
+          summary: "remote property injection", url: "https://github.com/o/r/security/code-scanning/1355",
+          toolName: "CodeQL", ruleTags: ["security"], ruleId: "js/remote-property-injection",
+        }],
+      }),
+    });
+    const result = await hooks.runIntakeRung({ rung: "codeqlQuality", fire: true, reason: "due" });
+    assert.notEqual(result.status, "refused");
+    const row = readLedgerRows(ledgerPathFor(config)).find((r) => r.step === "codeql_quality.partitioned");
+    assert.equal(row?.security_packages, 1);
+    assert.deepEqual(row?.security_proposals_created, ["codeql-security:js/remote-property-injection"]);
+    const registry = JSON.parse(readFileSync(join(f.root, "state", "inbox-proposals.json"), "utf8")) as { proposals: Array<{ id: string }> };
+    assert.ok(registry.proposals.some((p) => p.id === "codeql-security:js/remote-property-injection"));
+  } finally {
+    f.cleanup();
+  }
+});
+
 test("each declared rung dispatches to its own verb and reports that verb's own numbers", async () => {
   const f = fixture();
   const config = { root: f.root, claudeBin: "/bin/true" };

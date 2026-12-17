@@ -10,9 +10,11 @@ import { test } from "node:test";
 
 import type { Config } from "#src/lib/config-schema.js";
 import { draftContractMissShape } from "#src/lib/inbox.js";
-import { openWeightEmptyReply, spawnOpenWeightWorker } from "#src/lib/worker-provider.js";
+import { OPENWEIGHT_EMPTY_REPLY_NUDGE, openWeightEmptyReply, spawnOpenWeightWorker } from "#src/lib/worker-provider.js";
 
-async function reply(message: Record<string, unknown>, usage: Record<string, unknown> = { prompt_tokens: 30_000, completion_tokens: 412 }) {
+async function reply(message: Record<string, unknown>, usage: Record<string, unknown> = { prompt_tokens: 30_000, completion_tokens: 412 },
+  later: Record<string, unknown>[] = [], maxTurns?: number, bodies: Array<{ messages: Array<{ role: string; content: unknown }> }> = []) {
+  const replies = [message, ...later];
   const root = mkdtempSync(join(tmpdir(), "rmd-empty-reply-"));
   try {
     return await spawnOpenWeightWorker(
@@ -21,8 +23,13 @@ async function reply(message: Record<string, unknown>, usage: Record<string, unk
         workerHome: join(root, "worker-home"),
         prompt: "draft",
         env: { RMD_OPENWEIGHT_API_KEY: "test-only-daemon-secret" },
-        fetchImpl: async () => new Response(JSON.stringify({ id: "empty", usage, choices: [{ message, finish_reason: "stop" }] }),
-          { status: 200, headers: { "content-type": "application/json" } }),
+        ...(maxTurns === undefined ? {} : { maxTurns }),
+        fetchImpl: async (_url, init) => {
+          bodies.push(JSON.parse(String(init?.body)));
+          const next = replies[Math.min(bodies.length, replies.length) - 1];
+          return new Response(JSON.stringify({ id: "empty", usage, choices: [{ message: next, finish_reason: "stop" }] }),
+            { status: 200, headers: { "content-type": "application/json" } });
+        },
       },
       { claudeBin: "/unused/claude", root, dailyCapUsd: 5, workerProviders: { enabled: ["openweight"], openweightEndpoint: "https://example.test/" } } as Config,
       { model: "gpt-5-nano", effort: "low" },
@@ -58,4 +65,34 @@ test("a reply with text carries no empty-reply evidence", async () => {
   const answered = await reply({ content: "=== FRAGMENT START ===" });
   assert.equal(answered.openWeightEmptyReply, undefined);
   assert.equal(openWeightEmptyReply({ content: "  done  " }, "stop", undefined, 1, 3), undefined);
+});
+
+test("a reasoning-only reply with turns left is asked once for its answer, and the answer it then gives is kept", async () => {
+  const bodies: Array<{ messages: Array<{ role: string; content: unknown }> }> = [];
+  const result = await reply({ content: "", reasoning: "Need to emit the fragment." }, undefined,
+    [{ content: "=== FRAGMENT START ===" }], 400, bodies);
+  assert.equal(bodies.length, 2);
+  assert.deepEqual(bodies[1]!.messages.at(-1), { role: "user", content: OPENWEIGHT_EMPTY_REPLY_NUDGE });
+  assert.equal(result.text, "=== FRAGMENT START ===");
+  assert.equal(result.openWeightEmptyReply, undefined);
+});
+
+test("a second empty reply after the follow-up is recorded as afterNudge, and no third request is sent", async () => {
+  const bodies: Array<{ messages: Array<{ role: string; content: unknown }> }> = [];
+  const result = await reply({ content: null, reasoning: "Still thinking." }, undefined, [], 400, bodies);
+  assert.equal(bodies.length, 2);
+  assert.equal(result.openWeightEmptyReply?.cause, "reasoning-only");
+  assert.equal(result.openWeightEmptyReply?.turn, 2);
+  assert.equal(result.openWeightEmptyReply?.afterNudge, true);
+  assert.equal(draftContractMissShape(result.text, result), "empty-reasoning-only");
+});
+
+test("a no-output reply, or one with no turn left, gets no follow-up", async () => {
+  const silent: Array<{ messages: Array<{ role: string; content: unknown }> }> = [];
+  assert.equal((await reply({ content: null }, undefined, [], 400, silent)).openWeightEmptyReply?.cause, "no-output");
+  assert.equal(silent.length, 1);
+  const lastTurn: Array<{ messages: Array<{ role: string; content: unknown }> }> = [];
+  const result = await reply({ content: "", reasoning: "x" }, undefined, [], 1, lastTurn);
+  assert.equal(lastTurn.length, 1);
+  assert.equal(result.openWeightEmptyReply?.afterNudge, undefined);
 });

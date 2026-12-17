@@ -809,7 +809,7 @@ import {
   renderAlertsSummary,
   type AlertGateway,
 } from "./lib/ops.js";
-import { reconcileCodeqlQualityProposals } from "./lib/codeql-quality-intake.js";
+import { reconcileCodeqlQualityProposals, reconcileCodeqlSecurityProposals } from "./lib/codeql-quality-intake.js";
 import {
   decideAlertDisposition,
   loadAlertPolicy,
@@ -22714,6 +22714,8 @@ export function buildIntakeRungsDaemonHooks(deps: {
           listFeedback(repoRoot),
         );
         const partition = result.partition;
+        // W1-T8820: security-tagged CodeQL alerts the quality partition excludes reach the registry too.
+        const security = reconcileCodeqlSecurityProposals(join(config.root, "state", "inbox-proposals.json"), source.alerts, listFeedback(repoRoot));
         appendLedger(ledgerPath, {
           run_id: runId,
           task_id: "INTAKE",
@@ -22729,6 +22731,10 @@ export function buildIntakeRungsDaemonHooks(deps: {
           proposal_created: result.createdProposalId ?? null,
           proposals_updated: result.updatedProposalIds,
           proposals_retired: result.retiredProposalIds,
+          security_packages: security.packages,
+          security_proposals_created: security.createdProposalIds,
+          security_proposals_updated: security.updatedProposalIds,
+          security_proposals_retired: security.retiredProposalIds,
         });
         return {
           rung,
