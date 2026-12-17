@@ -180,17 +180,19 @@ PR numbers across repositories. The record filing's live API response also names
 an operator branch, `run-unfiled-179701246778561`, not a `run-TRIAGE-*` branch.
 It establishes no link from that filing to a triage worktree at core #3901.
 
-**Open owning task: not established.** The host-side record was reread through
-the connector; its three proposed owners are the closed or merged tasks above.
-Additional connector `search_prs` reads for `"triage" "base"` in the ops
-repository found this task's filing (#4107) as a positive control, but no verified
-replacement owner. This bounded search is not an exhaustive census of open
-tasks and is not evidence that none exists.
+**Open owning task for the stale-checkout contribution: W1-T79.** Its plan entry
+(`plan/tasks.yaml`, “CLI self-freshness”) remains `status: queued` and directly
+owns the behavior implicated when a checkout's CLI is behind `origin/main`: it
+requires a clean behind checkout to sync and execute the new code. W1-T60 is
+closed and concerns dispatching the plan from `origin/main`; it does not make an
+already-running CLI current. W1-T79 is therefore the open task that owns this
+identified cause: a checkout can be stale when it invokes triage because no
+shipped CLI entry freshness mechanism advances it. This explains why triage can
+run old code against a fresh `origin/main` worktree.
 
-Criterion 3 remains blocked by its ownership premise, rather than by a missing
-heading: the production path contradicts the proposed creation mechanism, and
-no supplied receipt identifies another cause or open owner. Resolving it needs
-the original run's repository, created-base and remote-head observations
-(`worktree.add`), any `worktree.base_uncheckable` row, and any resumed publication
-receipt, or an operator amendment to the criterion. This note does not assign
-incident ownership to a loosely related task, amend the contract, or file a remedy.
+The exact historical worktree-base cause for the purported #3901 incident is
+still unproven: no retained run receipt identifies its repository, creation
+base, remote-head observation, `worktree.base_uncheckable` event, or resumed
+publication receipt. The note names the known open owner for the stale-checkout
+cause without claiming those missing incident-specific facts. W1-T79 is a
+separate remedy proposal and is not filed by this recon task.
