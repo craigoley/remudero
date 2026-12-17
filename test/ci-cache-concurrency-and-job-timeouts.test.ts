@@ -102,8 +102,8 @@ function assertSetupCache(file: string, jobId: string, steps: WorkflowStep[], in
     assert.match(body, /^\s*set\s+-euo\s+pipefail\b/);
     assert.ok(body.includes('CHOICE_NAME="coverage-ledger-choice-${GITHUB_RUN_ID}"'),
       `${context} must bind the immutable choice to this run`);
-    assert.ok(body.includes('[ "${GITHUB_RUN_ATTEMPT:-1}" = "1" ] || die'),
-      `${context} must refuse a lost rerun choice`);
+    assert.ok(body.includes('if [ "${GITHUB_RUN_ATTEMPT:-1}" != "1" ]; then') && body.includes('[ "$MEASURED" = "0" ] || die'),
+      `${context} must refuse a lost rerun choice once a shard has measured`);
     const runBodies = steps.filter(step => step !== check).map(step => step.run ?? "").join("\n")
       .replace(/\\\n\s*/g, " ");
     const nodeCommands = runBodies.split("\n")
