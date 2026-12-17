@@ -162,6 +162,7 @@ export function catalogMoveHeldIds(primary: Plan, ops: Plan): Set<string> | unde
   for (const task of ops.tasks) {
     const original = primary.byId.get(task.id);
     if (original === undefined) continue;
+    if (original.sourceContractDigest === undefined || original.sourceContractDigest !== task.sourceContractDigest) return undefined;
     const { sourcePath: _publicPath, ...publicFields } = original;
     const { sourcePath: _opsPath, moved_from: _movedFrom, ...opsFields } = task;
     if (!isInFlightCatalogMove(original, task) || !isDeepStrictEqual(publicFields, opsFields)) return undefined;

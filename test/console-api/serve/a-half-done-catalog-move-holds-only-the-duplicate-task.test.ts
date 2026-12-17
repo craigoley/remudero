@@ -4,7 +4,7 @@ import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import type { OpsCatalogApi } from "#src/lib/ops-catalog-source.js";
-import { parseTasksFromYaml, type Plan } from "#src/lib/plan.js";
+import { parseTasksFromYaml, taskIntentDigest, type Plan } from "#src/lib/plan.js";
 import { adoptBoardCatalogs, readBoardCatalogs } from "#src/lib/serve-plan-reload.js";
 import { computeBoardSnapshot } from "#src/lib/board.js";
 import { buildStatusBoardAsync } from "#src/lib/status-board.js";
@@ -123,10 +123,12 @@ test("W1-T14196 criterion 2: a changed private contract refuses the catalog with
   const state = stateDir(t);
   for (const copy of [movedCopy.replace(secret, `${secret}_CHANGED`),
     movedCopy.replace(`title: Task ${movedId}`, `title: ${secret}`),
+    movedCopy.replace("verify: human", "verify: 'human'"),
     `${movedCopy}  description: ${secret}\n`]) {
     const api = opsApi({ [movedFile]: copy, [`${opsId}.yaml`]: record(opsId) });
     const catalog = await readBoardCatalogs(() => primary, state, api);
     const status = await readCatalogStatusContext(primary, state, api);
+    assert.ok(catalog);
     assert.deepEqual([catalog?.outcome, status.outcome], ["unreadable", "duplicate_task_id"]);
     assert.equal(catalog.reason, "duplicate_task_id");
     assert.equal(catalog.plan, primary);
@@ -136,6 +138,19 @@ test("W1-T14196 criterion 2: a changed private contract refuses the catalog with
     assert.equal(status.opsPlan, undefined);
     assert.doesNotMatch(JSON.stringify({ catalog, status }), new RegExp(secret));
   }
+});
+
+test("move identity survives worker transfer and refuses a read without source evidence", async t => {
+  const state = stateDir(t);
+  const primary = structuredClone(publicPlan());
+  const api = opsApi({ [movedFile]: movedCopy, [`${opsId}.yaml`]: record(opsId) });
+  assert.equal((await readBoardCatalogs(() => primary, state, api))?.outcome, "ok");
+  assert.equal((await readCatalogStatusContext(primary, state, api)).outcome, "ok");
+  const intent = taskIntentDigest(primary.byId.get(movedId)!);
+  delete primary.byId.get(movedId)!.sourceContractDigest;
+  assert.equal(taskIntentDigest(primary.byId.get(movedId)!), intent, "source evidence does not change approval pins");
+  assert.equal((await readBoardCatalogs(() => primary, state, api))?.outcome, "unreadable");
+  assert.equal((await readCatalogStatusContext(primary, state, api)).outcome, "duplicate_task_id");
 });
 
 test("ambiguous reads still refuse and a completed move composes normally", async t => {
