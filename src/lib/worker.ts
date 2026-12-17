@@ -1485,6 +1485,7 @@ export interface SpawnWorkerArgs {
    * clock bound uses; one is constructed when only this is set). Omitted leaves behaviour byte-identical. */
   signal?: AbortSignal;
   memoryAdmissionSinceMs?: number;
+  memoryRankAs?: WorkerClass;
   onMemoryAdmissionEnd?: () => void;
   /** Observe the per-spawn worker-home reap this teardown already runs. `reapWorkerHome` ALREADY COMPUTES a {@link
    * WorkerHomeReapResult} naming what it removed and why, and that value was discarded in statement position until this.
@@ -2785,6 +2786,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
     workerClass: workerClassOf(args),
     signal: args.signal,
     sinceMs: args.memoryAdmissionSinceMs,
+    ...(args.memoryRankAs === undefined ? {} : { rankAs: args.memoryRankAs }),
     root: () => (args.config ?? loadConfig()).root,
     ...(args.runId ? { runId: args.runId } : {}),
     ...(args.taskId ? { taskId: args.taskId } : {}),
@@ -8688,11 +8690,15 @@ export function runWorktreeReapRung(
     configLockRepoDir?: string;
     configLock?: ConfigLockReclaimOpts;
     reclaimConfigLock?: typeof reclaimStaleConfigLock;
+    reap?: (root: string, opts: WorktreeReapOpts) => WorktreeReapSummary;
+    pidNamespace?: () => string | undefined;
   } = {},
 ): WorktreeReapSummary {
   let reapSummary: WorktreeReapSummary = { reaped: [], reapedLocks: [], kept: [] };
   try {
-    reapSummary = reapStaleWorktrees(worktreesDir(config));
+    const reap = deps.reap ?? reapStaleWorktrees;
+    const opts = deps.pidNamespace === undefined ? {} : { pidNamespace: deps.pidNamespace };
+    reapSummary = reap(worktreesDir(config), opts);
     if (reapSummary.reaped.length || reapSummary.reapedLocks.length) log("worktree.reaped", { ...reapSummary });
     // An `activity-unknown` keep is the one outcome needing its own row: the reaper declining to decide, and what bounds disk
     // growth now that an ambiguous signal keeps. Logged even when nothing was reaped, and never for the ordinary keeps, which
@@ -8775,6 +8781,7 @@ export async function runAdhocLaneReapRung(
     enabled?: () => boolean;
     maxAgeMs?: number;
     isPidAlive?: (pid: number, info: RunLockInfo) => boolean;
+    pidNamespace?: () => string | undefined;
     /** W1-T2847 design (vi), the REPORTING half. When given, the parent checkout whose registration is read for lanes outside
      * BOTH managed roots — see {@link unmanagedWorktreeLanes}. Omitted ⇒ that report is skipped entirely. */
     repoDir?: string;
@@ -8812,6 +8819,7 @@ export async function runAdhocLaneReapRung(
       dryRun: !enabled,
       maxAgeMs: graceMs,
       isPidAlive: deps.isPidAlive ?? worktreeLockIsPidAlive,
+      ...(deps.pidNamespace === undefined ? {} : { pidNamespace: deps.pidNamespace }),
       onEnumerationError: (e: unknown): void => {
         // W1-T13789: a lanes root that was never made is a survey of zero lanes.
         if ((e as NodeJS.ErrnoException)?.code === "ENOENT") return;

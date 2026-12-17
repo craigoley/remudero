@@ -46,6 +46,28 @@ function traced(path: string): Array<{cwd: string; args: string[]; identity?: st
   return existsSync(path) ? readFileSync(path, "utf8").trim().split("\n").filter(Boolean).map(l => JSON.parse(l)) : [];
 }
 
+test("all four preflight forms pass the caller public pin to the task-id child and omit it when unpinned", async t => {
+  const f = fixture(t);
+  const program = `import {appendFileSync} from 'node:fs';appendFileSync(${JSON.stringify(f.trace)},JSON.stringify({cwd:process.cwd(),args:process.argv.slice(2)})+String.fromCharCode(10));`;
+  put(join(f.code.dir, "scripts/task-id-existence-check.mjs"), program);
+  const publicCommit = f.code.git("rev-parse", "HEAD");
+  const input = { cwd: f.plan.dir, title: "chore(plan): fixture", body: BODY, codeRoot: f.code.dir, publicCommit };
+  const checks = { lintPlan: GREEN, shardCensus: GREEN, checkProof: () => 0 };
+  const head = f.plan.git("rev-parse", "HEAD");
+  const results = [planPrPreflight(input, checks), await planPrPreflightAsync(input, asAsyncChecks(checks)),
+    planPrPreflightAtCommit(f.plan.dir, head, input, checks), await planPrPreflightAtCommitAsync(f.plan.dir, head, input, asAsyncChecks(checks))];
+  for (const result of results) { assert.equal(result.ok, true, JSON.stringify(result)); assert.deepEqual(result.unreadable, []); }
+  const calls = traced(f.trace);
+  assert.equal(calls.length, 4);
+  for (const call of calls) {
+    assert.ok(call.args.includes("--public-commit"));
+    assert.equal(call.args[call.args.indexOf("--public-commit") + 1], publicCommit);
+  }
+  const unpinned = planPrPreflight({ ...input, publicCommit: undefined }, checks);
+  assert.equal(unpinned.ok, true);
+  assert.equal(traced(f.trace).at(-1)!.args.includes("--public-commit"), false);
+});
+
 test("W1-T12205 criterion 1: all four real preflight forms pass --code-root to the configured lint child", async t => {
   const f = fixture(t); const input = { cwd: f.plan.dir, title: "chore(plan): fixture", body: BODY, codeRoot: f.code.dir };
   const program = `import {appendFileSync,readFileSync} from 'node:fs';appendFileSync(${JSON.stringify(f.trace)},JSON.stringify({cwd:process.cwd(),args:process.argv.slice(2),identity:readFileSync(process.cwd()+'/plan/identity.txt','utf8')})+String.fromCharCode(10));`;

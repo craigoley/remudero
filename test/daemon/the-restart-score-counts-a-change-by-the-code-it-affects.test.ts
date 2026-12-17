@@ -237,12 +237,12 @@ test("W1-T12230 criterion 5: freshnessRestart has the bounded row loopOnlyHorizo
   };
   const refused = (values: Record<string, number>, pattern: RegExp) =>
     assert.throws(() => validatePolicy(withRows(values)), (e: unknown) => e instanceof PolicyError && pattern.test(e.message), JSON.stringify(values));
-  // The record's 3 h sits below the shipped 4 h staleness horizon, so the loader refuses it.
-  refused({ loopOnlyHorizonMs: 10_800_000 }, /loopOnlyHorizonMs\.value' \(10800000\) is below freshnessRestart\.stalenessHorizonMs \(14400000\)/);
+  // The record's 3 h sits below a 4 h staleness horizon, so the loader refuses it.
+  refused({ stalenessHorizonMs: 14_400_000, loopOnlyHorizonMs: 10_800_000 }, /loopOnlyHorizonMs\.value' \(10800000\) is below freshnessRestart\.stalenessHorizonMs \(14400000\)/);
   refused({ loopOnlyHorizonMs: 3_599_999 }, /out of its declared bound/);
   refused({ loopOnlyHorizonMs: 43_200_001 }, /out of its declared bound/);
   assert.equal(validatePolicy(withRows({ stalenessHorizonMs: 3_600_000, loopOnlyHorizonMs: 10_800_000 })).values.freshnessRestart.loopOnlyHorizonMs, 10_800_000);
-  assert.equal(validatePolicy(withRows({ loopOnlyHorizonMs: 14_400_000 })).values.freshnessRestart.loopOnlyHorizonMs, 14_400_000, "equal is accepted");
+  assert.equal(validatePolicy(withRows({ stalenessHorizonMs: 14_400_000, loopOnlyHorizonMs: 14_400_000 })).values.freshnessRestart.loopOnlyHorizonMs, 14_400_000, "equal is accepted");
   const absent = parseYaml(text) as Record<string, Record<string, unknown>>;
   delete absent.freshnessRestart!.loopOnlyHorizonMs;
   assert.equal(validatePolicy(absent).values.freshnessRestart.loopOnlyHorizonMs, undefined, "absent, the daemon keeps one horizon");
