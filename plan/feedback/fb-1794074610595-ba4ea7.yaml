@@ -16,10 +16,11 @@ raw: Re-evaluate the global triage serialization ceiling using current
   collision and minimum necessary lock scope.
 attachments: []
 origin: cli
-status: new
+status: rejected
 reply_to: null
 proposal_pr: null
 summary: null
 expansion: null
 submission_key: null
 thread_id: null
+answered_by: null
