@@ -1545,13 +1545,19 @@ export const reverseEdits = (edits: ConfigEdit[]): ConfigEdit[] => edits.map((e)
 /** Check every rollback line in memory before writing any file. A line already at its baseline is
  * safe to leave alone and is not one of the `applied` edits; a missing or ambiguous line refuses the
  * whole rollback PR. `applied` is exactly the set of lines this revert puts back, so its proofs are
- * chosen by the same rule that chose its writes. */
-function applyExactConfigRollback(root: string, edits: ConfigEdit[]): { paths: string[]; applied: ConfigEdit[] } {
+ * chosen by the same rule that chose its writes. W1-T17240: a file that has left the repository (a task
+ * record moved to the ops catalog) holds no line to put back here and never will, so it is named in
+ * `gone` rather than refusing every later pass; only absence answers so, any other failed read throws. */
+function applyExactConfigRollback(root: string, edits: ConfigEdit[]): { paths: string[]; applied: ConfigEdit[]; gone: string[] } {
   const staged = new Map<string, string>();
   const applied: ConfigEdit[] = [];
+  const gone = new Set<string>();
   for (const edit of edits) {
     const raw = staged.get(edit.path) ?? readFileIfExists(join(root, edit.path));
-    if (raw === undefined) throw new Error(`config gardener: rollback source unreadable: ${edit.path}`);
+    if (raw === undefined) {
+      gone.add(edit.path);
+      continue;
+    }
     const lines = raw.split("\n");
     const from = spanStarts(lines, edit.from);
     const to = spanStarts(lines, edit.to);
@@ -1562,7 +1568,7 @@ function applyExactConfigRollback(root: string, edits: ConfigEdit[]): { paths: s
     applied.push(edit);
   }
   for (const [path, text] of staged) writeAtomic(join(root, path), text);
-  return { paths: [...staged.keys()].sort(), applied };
+  return { paths: [...staged.keys()].sort(), applied, gone: [...gone].sort() };
 }
 
 /** One code point of a proven line. A control character other than tab, such as a CRLF file's carriage return, is
@@ -1784,12 +1790,14 @@ async function rollBack(deps: GardenerDeps, c: ConfigCanary): Promise<string | u
   try {
     const edits = reverseEdits(c.edits);
     const before = new Map([...new Set(edits.map((e) => e.path))].map((path) => [path, readFileIfExists(join(ws.root, path)) ?? ""]));
-    const { paths, applied } = applyExactConfigRollback(ws.root, edits);
+    const { paths, applied, gone } = applyExactConfigRollback(ws.root, edits);
+    if (gone.length > 0) deps.log(`${CONFIG_GARDEN_NAME}.rollback_files_gone`, { scope: c.promotion.scope.policyScope, pr_url: c.prUrl, files: gone });
     if (paths.length === 0) {
       deps.log(`${CONFIG_GARDEN_NAME}.rollback_nothing_to_revert`, { scope: c.promotion.scope.policyScope, pr_url: c.prUrl });
       return undefined;
     }
-    const body = [`The config gardener (W1-T4113) rolls back its \`${c.actionClass}\` canary from ${c.prUrl}: ${c.reason ?? "a cohort guardrail breach"}.`, "", rollbackAcceptance(applied, before, ws.root)].join("\n");
+    const body = [`The config gardener (W1-T4113) rolls back its \`${c.actionClass}\` canary from ${c.prUrl}: ${c.reason ?? "a cohort guardrail breach"}.`,
+      ...(gone.length > 0 ? ["", `Not reverted here, because the file has left this repository: ${gone.map((path) => `\`${path}\``).join(", ")}.`] : []), "", rollbackAcceptance(applied, before, ws.root)].join("\n");
     // A revert keeps its own PR. The shared task-files landing counts a path its open PR already holds as carried,
     // whatever that PR's content, so a budget revert riding it could be recorded while the canary's values stay.
     const prUrl = landedPrUrl(await ws.land({ paths, title: `revert(config): the config gardener rolls back its ${c.actionClass} canary`, body, sealedLanding: false }), "config gardener");

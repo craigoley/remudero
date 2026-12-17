@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { parse as parseYaml } from "yaml";
 import { findTaskInCatalogs, catalogTaskContract, type TaskLookupOptions, type TaskLookupResult } from "../../lib/task-lookup.js";
+import { TASK_ID_SHAPE } from "../../lib/untasked-review.js";
 import type { WorkerStreamEvent } from "../../lib/worker.js";
 import type { GhApiFetcher } from "../../lib/open-prs-rest.js";
 import { type WorkerStateSensor, type ReviewRunResult, type MaterializationErrorClass, type MaterializationFailure, type CensusChildResult } from "./run-task-verb.js";
@@ -4336,12 +4337,12 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
   let criteria: AcceptanceCriterion[] = [];
   let source = "NONE (fail closed — nothing to judge is never a pass)";
   const reviewPlanOnlyFiling = planOnlyFiling ?? isPlanOnlyFilingPr(reviewLedger, view.url);
-  const taskId = resolveReviewTaskId(
+  let taskId = resolveReviewTaskId(
     body,
     view.headRefName,
     reviewPlanOnlyFiling,
   );
-  const reviewKey = reviewLedgerKeyFor(taskId, view.number);
+  let reviewKey = reviewLedgerKeyFor(taskId, view.number);
   // W1-T10269: a shadow review publishes nothing and its rows are renamed; every terminal row names the judging code's sha.
   // W1-T13380: `startFailure` is the reason this run recorded when its reviewer could not start.
   // W1-T16918: `semanticIncomplete` is the reason of this run's newest review.semantic_incomplete row.
@@ -4514,7 +4515,8 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
   // is known, so the hold is unread before anything else runs.
   if (mainPlanDivergence !== undefined) await publishUnreadHoldFor("public plan at origin/main", mainPlanDivergence.reason);
   if (taskId && publicTaskAbsent) {
-    const lookUp = () => findTaskInCatalogs(taskId, { ...deps.taskLookup, stateDir: join(config.root, "state"), byId: new Map() });
+    const catalogTaskId = taskId;
+    const lookUp = () => findTaskInCatalogs(catalogTaskId, { ...deps.taskLookup, stateDir: join(config.root, "state"), byId: new Map() });
     let found = await lookUp();
     // W1-T12226: a push to the ops branch during the read refuses it; the next read sees the new commit. One retry only.
     if (found.outcome === "unreadable" && found.reason === "ops-ref_moved") found = await lookUp();
@@ -4542,6 +4544,13 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
       taskNarrative = contract.taskNarrative ?? {};
       source = contract.source ?? source;
       headTaskResolved = true;
+    }
+    if (found.outcome === "absent" && !reviewTaskIdFromBody(reportBody) && !TASK_ID_SHAPE.test(taskId) &&
+        !usesUntaskedReviewMetadata(taskId, view.headRefName)) {
+      const branchTaskId = taskId;
+      taskId = undefined;
+      reviewKey = reviewLedgerKeyFor(taskId, view.number);
+      log("review.branch_task_id_ignored", { branch_task_id: branchTaskId, reason: "absent-nonminted-branch-id" });
     }
   }
   let criteriaFromBody = false;

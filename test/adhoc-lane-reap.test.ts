@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { mock, test } from "node:test";
@@ -17,6 +17,7 @@ import {
   reapStaleWorktreesAsync,
   runAdhocLaneReapRung,
   unmanagedWorktreeLanes,
+  writeRunLock,
 } from "#src/lib/worker.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 
@@ -214,6 +215,29 @@ test("W1-T2847: the rung passes adhocLaneRoot and the LANE ceiling — not workt
   });
   assert.equal(sawRoot, "/srv/rmd-root/lanes", "the lane root, derived from config.root");
   assert.equal(sawOpts.maxAgeMs, ADHOC_LANE_REAP_GRACE_MS, "and its own human-scaled ceiling");
+});
+
+test("runAdhocLaneReapRung hands an injected pid namespace to the reaper it runs", async (t) => {
+  const root = mkdtempSync(join(realpathSync(tmpdir()), `${RMD_TMP_PREFIX}adhoc-lane-pid-ns-`));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const config = cfg(root);
+  const lane = join(adhocLaneRoot(config), "namespace-fixture");
+  mkdirSync(lane, { recursive: true });
+  const now = new Date();
+  utimesSync(lane, now, now);
+  const pidNs = "pid:[4026531836]";
+  writeRunLock(lane, { pid: 42, run_id: "lane", startedAt: now.toISOString(), pidNs });
+  const pidNamespace = mock.fn(() => pidNs);
+
+  const summary = await runAdhocLaneReapRung(config, () => {}, {
+    pidNamespace,
+    isPidAlive: () => false,
+    diskHeadroom: () => ({ freeBytes: 1, totalBytes: 1 }),
+    sizeBytes: () => 0,
+  });
+
+  assert.equal(pidNamespace.mock.callCount(), 1);
+  assert.deepEqual(summary?.reaped, ["namespace-fixture"], "the dead same-namespace pid outranks recent activity");
 });
 
 test("W1-T2847: an unreadable lane root is best-effort — the rung ledgers the error and never throws into the dispatch", async () => {

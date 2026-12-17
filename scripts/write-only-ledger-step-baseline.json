@@ -1396,6 +1396,7 @@
     "ci_judge.verdicts_unreadable": "PR-unfiled ci-judge reuse: a diagnostic that the verdicts file could not be read, so the pass judged afresh; it is rewritten on the same pass, and nothing re-reads the row.",
     "config.randomised_finding": "An operator-facing finding naming the routing setting that can carry a randomised winner the mounts table cannot express; the config gardener re-reads it only to write each finding once per evidence day.",
     "config.randomised_recommendations_unread": "A diagnostic for a failed read of the randomised evidence; it records the error and changes no candidate.",
+    "config.rollback_files_gone": "W1-T17240: a diagnostic naming the files an expired or breached config canary could not put back because they left the repository; the revert pull request names them too, so nothing re-reads the row.",
     "coverage_nightly.impact_map": "Observability for W1-T14530: one row per impact-map refresh; the map file and its run record carry the state lint-plan reads, and no decision reads the row.",
     "deps.retire_deferred": "W1-T15920: an audit row that a dependency-tree retirement pass kept every tree because a folder, link or install lock could not be read or taken; the trees on disk are the state, and nothing decides on the row.",
     "deps.retire_failed": "W1-T15920: an audit row that one dependency tree's retirement failed and the tree stayed; the trees on disk are the state, and nothing decides on the row.",
