@@ -3,9 +3,7 @@ import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypt
 import { closeSync, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { hostname } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
 import { createOrReadExclusive, createOrReadPublished, HEX_SECRET_RE, InvalidSecretFileError } from "./fs-race-safe.js";
-import { OwnerRepoUnresolvableError, resolveOwnerRepoAt } from "./owner-repo.js";
 import { GENERIC_EXIT_CODE, RmdError } from "./errors.js";
 import { appendLedger } from "./ledger.js";
 import { appendThreadMessage } from "./inbox-thread.js";
@@ -2484,17 +2482,11 @@ export function ghIssueGateway(
   opts: { exec?: (args: string[]) => string; destination?: EscalationDestinationRead } = {},
 ): IssueGateway {
   const code = `${owner}/${repo}`;
-  const route = escalationIssueRoute(opts, code);
-  if (route.outcome === "unfiled" && route.unrouted !== true) return unfiledIssueGateway(route.reason, "sync") as IssueGateway;
+  const route = escalationIssueRoute(opts);
+  if (route.outcome === "unfiled") return unfiledIssueGateway(route.reason, "sync") as IssueGateway;
   const run =
     opts.exec ??
     ((args: string[]) => ghExec(args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }));
-  if (route.outcome === "unfiled") {
-    // Unrouted: the code repository's own issues as before this task, less another repository's recorded ones.
-    const local = withoutOtherRecordedIssues(issueGatewaySteps(code, run, runStepsSync), code) as IssueGateway;
-    if (opts.exec === undefined) asyncIssueTwins.set(local, ghIssueGatewayAsync(owner, repo, { destination: () => route }));
-    return local;
-  }
   const gateway = scopedToCodeRepository(issueGatewaySteps(route.repository, run, runStepsSync), route.repository, code, true) as IssueGateway;
   markGateway(gateway, GATEWAY_REPOSITORY_MARK, route.repository);
   if (opts.exec === undefined) asyncIssueTwins.set(gateway, ghIssueGatewayAsync(owner, repo, { destination: () => route }));
@@ -2509,10 +2501,9 @@ export function ghIssueGatewayAsync(
   opts: { exec?: (args: string[]) => Promise<string>; destination?: EscalationDestinationRead; scopeToCodeRepository?: boolean } = {},
 ): AsyncIssueGateway {
   const code = `${owner}/${repo}`;
-  const route = escalationIssueRoute(opts, code);
-  if (route.outcome === "unfiled" && route.unrouted !== true) return unfiledIssueGateway(route.reason);
+  const route = escalationIssueRoute(opts);
+  if (route.outcome === "unfiled") return unfiledIssueGateway(route.reason);
   const run = opts.exec ?? ((args: string[]) => ghTextAsync(args));
-  if (route.outcome === "unfiled") return withoutOtherRecordedIssues(issueGatewaySteps(code, run, runStepsAsync), code); // as ghIssueGateway's
   const raw = issueGatewaySteps(route.repository, run, runStepsAsync);
   const gateway = opts.scopeToCodeRepository === false ? raw
     : scopedToCodeRepository(raw, route.repository, code, true);
@@ -2523,8 +2514,8 @@ export function ghIssueGatewayAsync(
 /**
  * W1-T14998 — WHERE A FLEET ESCALATION ISSUE IS FILED: the host's private plan destination (the ops repository),
  * never public core (OBSERVED 2026-11-26: #21036, #21001, #21006). The body names the public PR by URL. With no route,
- * managed repositories file in themselves and the engine repository writes a ledger row only. An unreadable
- * destination or engine origin stops filing. An injected `exec` changes the transport, never the route.
+ * every repository writes a ledger row only. An unreadable destination stops filing.
+ * An injected `exec` changes the transport, never the route.
  */
 export type EscalationDestinationRead = () => { outcome: "named"; repository: string } | { outcome: "unfiled"; reason: string; unrouted?: true };
 
@@ -2552,17 +2543,9 @@ export function escalationDestinationAt(stateDir: string | undefined): Escalatio
   };
 }
 
-function escalationIssueRoute(opts: { destination?: EscalationDestinationRead }, code: string): ReturnType<EscalationDestinationRead> {
+function escalationIssueRoute(opts: { destination?: EscalationDestinationRead }): ReturnType<EscalationDestinationRead> {
   // Production producers inject an exec too (SRE lane, liveness, host-alert), so only a destination names a route.
-  const route = (opts.destination ?? hostEscalationDestination)();
-  if (route.outcome === "named" || route.unrouted !== true) return route;
-  try {
-    if (engineRepository().toLowerCase() !== code.toLowerCase()) return route;
-    return { outcome: "unfiled", reason: route.reason };
-  } catch (error) {
-    if (!(error instanceof OwnerRepoUnresolvableError)) throw error;
-    return { outcome: "unfiled", reason: "engine-repository-unreadable" };
-  }
+  return (opts.destination ?? hostEscalationDestination)();
 }
 
 
@@ -2614,17 +2597,6 @@ export function pooledIssueIsCodeRepositorys(issue: Pick<OpenIssue, "url" | "bod
 export function recordsAnotherCodeRepository(body: string | undefined, codeRepository: string): boolean {
   const recorded = escalationCodeRepository(body);
   return recorded !== undefined && recorded.toLowerCase() !== codeRepository.toLowerCase();
-}
-
-/** An unrouted gateway's listing, less issues recording another code repository (a pool this repository is). */
-function withoutOtherRecordedIssues(gateway: AsyncIssueGateway, codeRepository: string): AsyncIssueGateway {
-  const { listOpen } = gateway;
-  if (!listOpen) return gateway;
-  const own = (open: OpenIssue[]) => open.filter((issue) => !recordsAnotherCodeRepository(issue.body, codeRepository));
-  return { ...gateway, listOpen: (label: string) => {
-    const open = listOpen(label);
-    return open instanceof Promise ? open.then(own) : own(open);
-  } };
 }
 
 /** W1-T14998 — whether `gateway` lists from a routed pool (a real gateway on a configured route, even one naming the
@@ -2699,17 +2671,6 @@ function unfiledIssueGateway(reason: string, form: "sync" | "async" = "async"): 
 }
 
 const NO_ESCALATION_ROUTE = "no-private-escalation-repository";
-const engineRepositoryCache: { value?: string } = {};
-
-/** The engine repository is the checkout this installed module came from, independent of which managed target it drains. */
-function engineRepository(): string {
-  if (engineRepositoryCache.value !== undefined) return engineRepositoryCache.value;
-  const root = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
-  const { owner, repo } = resolveOwnerRepoAt(root);
-  engineRepositoryCache.value = `${owner}/${repo}`;
-  return engineRepositoryCache.value;
-}
-
 const OPEN_ISSUES_BY_LABEL_QUERY =
   "query($owner:String!,$name:String!,$label:String!,$cursor:String){repository(owner:$owner,name:$name){" +
   "issues(labels:[$label],states:OPEN,first:100,after:$cursor){nodes{number url title body}pageInfo{hasNextPage endCursor}}}}";
@@ -2728,9 +2689,9 @@ export function ghIssueGatewayGraphql(
   opts: { exec?: (args: string[]) => Promise<string>; destination?: EscalationDestinationRead } = {},
 ): AsyncIssueGateway {
   const code = `${codeOwner}/${codeRepo}`;
-  const route = escalationIssueRoute(opts, code);
-  if (route.outcome === "unfiled" && route.unrouted !== true) return unfiledIssueGateway(route.reason);
-  const repoArg = route.outcome === "named" ? route.repository : code;
+  const route = escalationIssueRoute(opts);
+  if (route.outcome === "unfiled") return unfiledIssueGateway(route.reason);
+  const repoArg = route.repository;
   const [owner, repo] = repoArg.split("/") as [string, string];
   const run = opts.exec ?? ((args: string[]) => ghTextAsync(args));
   const graphql = async (query: string, vars: Record<string, string>): Promise<Record<string, unknown>> => {
@@ -2783,9 +2744,6 @@ export function ghIssueGatewayGraphql(
       return url;
     },
   };
-  // Unrouted, it lists the code repository's own issues as the REST forms do; routed, it is the same pool they scope
-  // (a route naming the code repository itself included), so its listing and writes are scoped the same way.
-  if (route.outcome === "unfiled") return withoutOtherRecordedIssues(gateway, code);
   const scoped = scopedToCodeRepository(gateway, repoArg, code, true);
   markGateway(scoped, GATEWAY_REPOSITORY_MARK, repoArg);
   return scoped;
