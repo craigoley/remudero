@@ -567,6 +567,14 @@ test("W1-T13681: the host ports pin both mains with bounded git reads, read a pu
 
     // The verb's dry run, in its own process, through the CLI's own GitHub read.
     const fresh = await ports.readHeads(opsTarget);
+    const forwarded: string[][] = [];
+    const forwarding = planTaskMovePorts({ publicRoot: w.pub.clone.dir, publicRepository: PUBLIC, readSwitch: () => ON,
+      readOpsCatalog: () => "ok", cliEntry: "fixture-cli", execArgv: [], exec: async (_file, args) => {
+        forwarded.push([...args]); return { stdout: '{"step":"copy"}\n', stderr: "" };
+      } });
+    await forwarding.move(fresh, false);
+    await forwarding.move(fresh, true);
+    for (const args of forwarded) assert.equal(args[args.indexOf("--public-commit") + 1], fresh.publicCommit);
     writeFileSync(answer, JSON.stringify(w.answer("")));
     const dry = await ports.move(fresh, false);
     assert.equal(dry.status, 0, JSON.stringify(dry));

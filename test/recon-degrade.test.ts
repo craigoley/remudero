@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { test } from "node:test";
@@ -12,6 +12,8 @@ import { cashDivertToolsForLane } from "#src/lib/worker.js";
 import type { SpawnWorkerArgs, WorkerResult, spawnWorker } from "#src/lib/worker.js";
 import type { ProbeExecResult } from "#src/lib/containment.js";
 import type { ProbeExecResult as IsolationProbeExecResult } from "#src/lib/isolation.js";
+import { parseTasksFromYaml } from "#src/lib/plan.js";
+import { opsTaskRecordContract, renderTaskRecordContext, taskRecordDelivery } from "#src/lib/task-record-context.js";
 
 // ── W1-T299: a recon worker that runs out of turns must not kill the whole dispatch — a
 // read-only preamble failing must never cost the task its ability to ever run again. These
@@ -96,7 +98,11 @@ function gitFixture(root: string, seedFiles: Record<string, string> = {}): { rep
   execFileSync("git", ["-C", seed, "config", "user.email", "recon-degrade-test@example.invalid"]);
   execFileSync("git", ["-C", seed, "config", "user.name", "recon-degrade-test"]);
   writeFileSync(join(seed, "README.md"), "seed\n");
-  for (const [name, text] of Object.entries(seedFiles)) writeFileSync(join(seed, name), text);
+  for (const [name, text] of Object.entries(seedFiles)) {
+    const path = join(seed, name);
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, text);
+  }
   execFileSync("git", ["-C", seed, "add", "-A"]);
   execFileSync("git", ["-C", seed, "commit", "-q", "-m", "seed"]);
   execFileSync("git", ["-C", seed, "push", "-q", "origin", "main"]);
@@ -157,17 +163,20 @@ async function runFixture(
   // Files committed to the fixture repo, so they reach the worktree the run cuts from it.
   seedFiles: Record<string, string> = {},
   workerRuleHeadlinesEnabled?: boolean,
+  workerPlan: { text?: string; file?: string } = {},
 ): Promise<{
   res: Awaited<ReturnType<typeof runTask>>;
   ledger: Array<Record<string, unknown>>;
   planPath: string;
 }> {
   const root = mkdtempSync(join(tmpdir(), "runtask-recon-degrade-root-"));
-  const planPath = join(root, "tasks.yaml");
+  const planFile = workerPlan.file ?? "plan/tasks.yaml";
+  const planPath = join(root, planFile);
+  mkdirSync(dirname(planPath));
   writeFileSync(planPath, planText);
   const config: Config = { claudeBin: "/bin/true", root, installRoot: process.cwd() };
 
-  gitFixture(root, seedFiles);
+  gitFixture(root, { [planFile]: workerPlan.text ?? planText, ...seedFiles });
 
   const FIXED_TS = 1785100000000;
   const branch = `run-T-RECON-DEGRADE-${FIXED_TS}`;
@@ -368,14 +377,18 @@ const FIXTURE_PLAN_WITH_ACCEPTANCE = [
   "",
 ].join("\n");
 
-test("BEHAVIORAL: a degraded implement prompt NAMES the task's own record path and carries its acceptance criteria", async (t) => {
+const FIXTURE_POINTER = "- YOUR TASK'S OWN RECORD IS AT plan/tasks.yaml — READ IT FIRST. It carries the design, " +
+  "rationale and acceptance criteria that recon would otherwise have relayed, and nothing else in this prompt contains them. " +
+  "[src: plan#T-RECON-DEGRADE]";
+
+test("BEHAVIORAL: a degraded implement prompt NAMES the task's own record path and carries its acceptance criteria — the healthy and degraded call sites render a resolvable record byte-identically", async (t) => {
   const spawnCalls: SpawnWorkerArgs[] = [];
   const spawn: typeof spawnWorker = async (args) => {
     spawnCalls.push(args);
     if (spawnCalls.length <= 2) {
       return result({ sessionId: `s-recon-${spawnCalls.length}`, subtype: "error_max_turns", isError: true, numTurns: 20 });
     }
-    return result({ sessionId: "s-implement", text: "REPORT\nPR_URL: https://github.com/acme/remudero/pull/1\n" });
+    return result({ sessionId: "s-implement", subtype: "error_max_budget_usd", isError: true });
   };
 
   const { ledger, planPath } = await runFixture(t, spawn, FIXTURE_PLAN_WITH_ACCEPTANCE);
@@ -400,6 +413,8 @@ test("BEHAVIORAL: a degraded implement prompt NAMES the task's own record path a
   assert.match(prompt, /the widget is load-bearing/, "the acceptance criteria travel with it");
   assert.match(prompt, /the second criterion is also carried/, "every criterion, not just the first");
   assert.match(prompt, /unit test: the widget bears load/, "including each criterion's proof");
+  assert.equal(prompt.split("\n").find((line) => line.startsWith("- YOUR TASK'S OWN RECORD IS AT")), FIXTURE_POINTER);
+  assert.equal(ledger.find((row) => row.step === "prompt.linted")?.record_delivery, "pointer");
 });
 
 // ── AND SO IS THE HEALTHY ONE ────────────────────────────────────────────────────────────────
@@ -415,7 +430,7 @@ test("BEHAVIORAL: a degraded implement prompt NAMES the task's own record path a
 //       own doc says must never happen.
 // So the pointer was injected exactly when recon FAILED and withheld whenever it worked — while
 // the healthy path is the one that runs on every dispatch.
-test("BEHAVIORAL: a NON-degraded implement prompt ALSO names the task's own record path", async (t) => {
+test("BEHAVIORAL: a NON-degraded implement prompt ALSO names the task's own record path — the healthy and degraded call sites render a resolvable record byte-identically", async (t) => {
   const spawnCalls: SpawnWorkerArgs[] = [];
   const spawn: typeof spawnWorker = async (args) => {
     spawnCalls.push(args);
@@ -429,7 +444,7 @@ test("BEHAVIORAL: a NON-degraded implement prompt ALSO names the task's own reco
         text: "RECON REPORT\nOBSERVED: the repo has a README.md\nINFERRED: it is a node project\n",
       });
     }
-    return result({ sessionId: "s-implement", text: "REPORT\nPR_URL: https://github.com/acme/remudero/pull/1\n" });
+    return result({ sessionId: "s-implement", subtype: "error_max_budget_usd", isError: true });
   };
 
   const { ledger, planPath } = await runFixture(t, spawn, FIXTURE_PLAN_WITH_ACCEPTANCE);
@@ -445,6 +460,8 @@ test("BEHAVIORAL: a NON-degraded implement prompt ALSO names the task's own reco
   assert.ok(prompt.includes(relRecord), `the healthy prompt names the record path too (${relRecord})`);
   assert.ok(!prompt.includes(planPath), "tree-relative on the healthy path as well (W1-T501)");
   assert.match(prompt, /YOUR TASK'S OWN RECORD IS AT/, "with the same READ IT FIRST instruction");
+  assert.equal(prompt.split("\n").find((line) => line.startsWith("- YOUR TASK'S OWN RECORD IS AT")), FIXTURE_POINTER);
+  assert.equal(ledger.find((row) => row.step === "prompt.linted")?.record_delivery, "pointer");
   assert.match(prompt, /the repo has a README\.md/, "and recon's OBSERVED lines are still relayed");
 
   // CRITERIA DO NOT TRAVEL HERE. The pointer costs one line; the criteria cost N, recon may
@@ -454,7 +471,7 @@ test("BEHAVIORAL: a NON-degraded implement prompt ALSO names the task's own reco
   assert.doesNotMatch(prompt, /the widget is load-bearing/, "the criteria themselves stay out");
 });
 
-test("BEHAVIORAL: the healthy path names the record even when recon's OBSERVED section is EMPTY", async (t) => {
+test("BEHAVIORAL: the healthy path names the record even when recon's OBSERVED section is EMPTY — a resolvable record keeps the pointer as its record delivery", async (t) => {
   // THE CASE THAT KILLS THE OLD RATIONALE OUTRIGHT. "recon already relayed all of this" assumed
   // recon produced something; an unparseable report yields `parsed?.observed ?? ""` → a CONTEXT
   // block with nothing in it. Before this change that worker got a title and no pointer, without
@@ -463,10 +480,10 @@ test("BEHAVIORAL: the healthy path names the record even when recon's OBSERVED s
   const spawn: typeof spawnWorker = async (args) => {
     spawnCalls.push(args);
     if (spawnCalls.length === 1) return result({ sessionId: "s-recon", text: "no report shape at all, just prose" });
-    return result({ sessionId: "s-implement", text: "REPORT\nPR_URL: https://github.com/acme/remudero/pull/1\n" });
+    return result({ sessionId: "s-implement", subtype: "error_max_budget_usd", isError: true });
   };
 
-  const { ledger, planPath } = await runFixture(t, spawn, FIXTURE_PLAN_WITH_ACCEPTANCE);
+  const { ledger, planPath } = await runFixture(t, spawn, FIXTURE_PLAN_WITH_ACCEPTANCE, {}, undefined, { file: "plan/dispatch-tasks.yaml" });
 
   assert.equal(spawnCalls.length, 2, "recon 'succeeded' — no degrade, so the healthy arm rendered");
   assert.equal(ledger.filter((l) => l.step === "recon.degraded").length, 0, "nothing degraded");
@@ -482,13 +499,11 @@ test("BEHAVIORAL: the healthy path names the record even when recon's OBSERVED s
   const relRecord = relative(dirname(dirname(planPath)), planPath);
   assert.ok(String(spawnCalls[1].prompt).includes(relRecord), "the pointer is there even with no OBSERVED lines");
   assert.ok(!String(spawnCalls[1].prompt).includes(planPath), "and still tree-relative (W1-T501)");
+  assert.equal(ledger.find((row) => row.step === "prompt.linted")?.record_delivery, "pointer");
 });
 
 test("the record line says it is absent, not thrown, when the record cannot be resolved", () => {
-  // FAIL-SOFT, the property #1525 built `taskRecordPath` for: an advisory line must never turn one
-  // unresolvable plan record into a failed run. This branch is unreachable behaviourally — a plan
-  // that does not hold the task cannot dispatch it — so the helper is exported and driven directly,
-  // the same reason `softBudgetWarning` next to it is.
+  // A caller without a full task contract can still render a cited notice and its supplied criteria.
   // mkdtemp-callsite-check counts quotes inside this file's regexes, so the apostrophes must stay paired.
   const absent = taskRecordContextLine("T-NOT-IN-ANY-PLAN", undefined, [{ claim: "unreachable", proof: "unit test: unreachable" }]);
   assert.match(absent, /^- TASK T-NOT-IN-ANY-PLAN'S OWN RECORD COULD NOT BE LOCATED AT DISPATCH/, "an unresolved record says so, naming the task");
@@ -590,21 +605,98 @@ function assertAbsenceNamesNoPath(line: string): void {
   assert.doesNotMatch(line, /(^|\s)\/[\w.-]+\//, "no absolute path is interpolated");
 }
 
-test("W1-T15536 criterion 1: an unresolvable task record renders an explicit absence bullet, never the empty string", () => {
+test("W1-T15536 criterion 1: an unresolvable task record renders an explicit absence bullet, never the empty string — an absent task record renders an explicit cited bullet, never the empty string", () => {
   const line = taskRecordContextLine("W1-T15536", undefined);
   assert.notEqual(line, "");
   assert.equal(line.split("\n").length, 1, "exactly one bullet when no criteria are passed");
   assert.match(line, /^- TASK W1-T15536'S OWN RECORD COULD NOT BE LOCATED AT DISPATCH/);
-  assert.ok(line.includes("plan/tasks.yaml") && line.includes("plan/tasks.d/<id>-<slug>.yaml"));
+  assert.match(line, /not in the worker's tree/);
+  assert.match(line, /plan\/tasks\.yaml or plan\/tasks\.d\/<id>-<slug>\.yaml on origin\/main/);
+  assert.match(line, /\[src: plan#W1-T15536\]$/);
+  assert.doesNotMatch(line, /W1-T15536[^\s]*\.ya?ml/);
   assert.doesNotMatch(line, /(^|\s)\/[\w.-]+\//, "never an absolute path");
 });
 
-test("W1-T15536 criterion 2: the absence bullet never throws and carries a citation on its first line", () => {
+test("W1-T15536 criterion 2: the absence bullet never throws and carries a citation on its first line — an unresolvable record never throws out of context building", () => {
   for (const criteria of [undefined, [], [{ claim: "c", proof: "unit test: c" }]]) {
     let line = "";
     assert.doesNotThrow(() => { line = taskRecordContextLine("W1-T15536", undefined, criteria); });
     assert.match(line.split("\n")[0], /\[src: plan#W1-T15536\]$/, "cited on the first line");
   }
+});
+
+const ABSENT_PUBLIC_PLAN = FIXTURE_PLAN_WITH_ACCEPTANCE + [
+  '    - claim: "private fixture claim"',
+  '      proof: "unit test: private fixture proof"',
+  '      holdout: true',
+  '  design: |',
+  '    Deliver the fixture design from the dispatch plan.',
+  '',
+].join("\n");
+
+async function dispatchWithoutRecord(t: import("node:test").TestContext, degrade: boolean) {
+  const prompts: string[] = [];
+  const spawn: typeof spawnWorker = async ({ cwd, prompt }) => {
+    assert.equal(existsSync(join(cwd, "plan", "tasks.yaml")), true);
+    assert.equal(readFileSync(join(cwd, "plan", "tasks.yaml"), "utf8"), "[]\n");
+    prompts.push(String(prompt));
+    if (prompts.length <= (degrade ? 2 : 1)) {
+      return degrade
+        ? result({ subtype: "error_max_turns", isError: true })
+        : result({ text: "RECON REPORT\nOBSERVED: fixture checkout\n" });
+    }
+    return result({ subtype: "error_max_budget_usd", isError: true });
+  };
+  const { ledger } = await runFixture(t, spawn, ABSENT_PUBLIC_PLAN, {}, undefined, { text: "[]\n" });
+  assert.equal(prompts.length, degrade ? 3 : 2);
+  assert.equal(ledger.some((row) => row.step === "recon.degraded"), degrade);
+  return { prompts, ledger };
+}
+
+test("an absent public record is delivered inline from the in-memory task contract", async (t) => {
+  const { prompts, ledger } = await dispatchWithoutRecord(t, false);
+  for (const prompt of prompts) {
+    assert.match(prompt, /not in the worker's tree.*\[src: plan#T-RECON-DEGRADE\]/);
+    assert.match(prompt, /Title:\n {6}\| recon-degrade wiring probe/);
+    assert.match(prompt, /Files:\n {6}\| src\/lib\/daemon\.ts/);
+    assert.match(prompt, /Design:\n {6}\| Deliver the fixture design from the dispatch plan\./);
+    assert.match(prompt, /the widget is load-bearing\n {8}proof: unit test: the widget bears load/);
+    assert.doesNotMatch(prompt, /YOUR TASK'S OWN RECORD IS AT/);
+  }
+  assert.equal(ledger.find((row) => row.step === "prompt.linted")?.record_delivery, "inline");
+});
+
+test("a holdout criterion never renders on the absent-record path", async (t) => {
+  const { prompts } = await dispatchWithoutRecord(t, true);
+  for (const prompt of prompts) {
+    assert.match(prompt, /Deliver the fixture design from the dispatch plan\./);
+    assert.match(prompt, /the widget is load-bearing/);
+    assert.doesNotMatch(prompt, /private fixture claim|private fixture proof/);
+  }
+  assert.match(prompts.at(-1)!, /^- the widget bears load \[src: plan#T-RECON-DEGRADE\]$/m);
+});
+
+test("the ops-catalog inline contract renders byte-identically", () => {
+  const task = parseTasksFromYaml(ABSENT_PUBLIC_PLAN, "tasks.d/fixture.yaml")[0]!;
+  const contract = opsTaskRecordContract({ outcome: "found", catalog: "ops", task });
+  assert.equal(taskRecordDelivery(contract), "inline");
+  assert.equal(renderTaskRecordContext({ taskId: task.id, recordPath: undefined, contract }), [
+    "- YOUR TASK'S OWN CONTRACT, verbatim from its ops-catalog record (that record is not in your worktree; nothing else in this prompt contains it). [src: plan#T-RECON-DEGRADE]",
+    "    Title:",
+    "      | recon-degrade wiring probe",
+    "    Files:",
+    "      | src/lib/daemon.ts",
+    "    Acceptance criteria:",
+    "    (a) the widget is load-bearing",
+    "        proof: unit test: the widget bears load",
+    "    (b) the second criterion is also carried",
+    "        proof: grep: WIDGET in src/lib/daemon.ts",
+    "    (c) private fixture claim",
+    "        proof: unit test: private fixture proof",
+    "    Design:",
+    "      | Deliver the fixture design from the dispatch plan.",
+    '    Proof labels: a proof of the form `grep: T-RECON-DEGRADE criterion N in <test>` means the test proving criterion N must be titled "T-RECON-DEGRADE criterion N: ...".',
+  ].join("\n"));
 });
 
 test("W1-T15536 criterion 3: a holdout criterion never reaches the worker on the absent-pointer path", () => {
@@ -644,11 +736,8 @@ test("W1-T501: no worker prompt text carries an orchestrator absolute path", asy
   assert.equal(spawnCalls.length, 2, "the fixture reached a real implement spawn");
 
   const prompt = String(spawnCalls[1].prompt);
-  // ANCHOR ON THE DIRECTORY THE PLAN ACTUALLY LIVES IN, not a computed repo root. This fixture is
-  // FLAT (`planPath` is `<root>/tasks.yaml`), so `dirname(dirname(planPath))` is `/tmp` and would
-  // match the prompt's own unrelated `/tmp/done` boilerplate — a false positive that says nothing
-  // about the defect. `dirname(planPath)` is the orchestrator tree here and `<repo>/plan` in
-  // production; either way, no worker prompt line has any business naming it absolutely.
+  // The pointer must be relative to the worker's checkout, even when the same record also exists
+  // in the orchestrator's plan directory.
   const planDir = dirname(planPath);
   assert.ok(!prompt.includes(planPath), "the plan's own absolute path must not appear");
   for (const line of prompt.split("\n")) {

@@ -14,10 +14,29 @@ raw: "Plan PR preflight collides with the Azure post-checkout dependency hook.
   blocks every ordinary plan/feedback landing on this Azure checkout."
 attachments: []
 origin: cli
-status: new
+status: proposed
 reply_to: null
 proposal_pr: null
-summary: null
+summary:
+  headline: Approve safe reuse of hook provisioned dependencies
+  what_happened: The checkout hook can create dependencies before plan preflight
+    tries to link them, causing EEXIST and stopping feedback landing before
+    push. The proposed fix reuses valid dependencies and refuses invalid entries
+    without changing them.
+  decision: Approve W1-T17266 to make dependency borrowing idempotent and fail closed.
+  options:
+    - label: Approve
+      consequence: Implement the safe reuse behavior and tests so plan and feedback
+        landings can proceed.
+      intent: approve
+    - label: Decline
+      consequence: The preflight collision will continue blocking ordinary plan and
+        feedback landings.
+      intent: decline
+    - label: Reframe
+      consequence: Revise the task scope before implementation proceeds.
+      intent: reframe
 expansion: null
 submission_key: null
 thread_id: null
+answered_by: null

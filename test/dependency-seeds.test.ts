@@ -1,9 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFile, execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { promisify } from "node:util";
 import { pathToFileURL } from "node:url";
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { configuredDependencySeedRoot, defaultDependencySeedRoot, dependencySeedConfigPath, dependencySeedIdentity, DEPENDENCY_SEED_MIN_IDLE_MS, legacyHostNamespace, materializeDependencySeed, sweepDependencySeeds } from "#src/lib/dependency-seeds.js";
@@ -379,4 +380,109 @@ test("a pre-namespace consumer record on a macOS host path is read from the host
   writable(join(checkout, "node_modules")); rmSync(join(checkout, "node_modules"), { recursive: true });
   const [row] = sweepDependencySeeds(store, { now: Date.now(), isOpen: () => false });
   assert.equal(row.reason, process.platform === "darwin" ? "unreferenced and idle for six hours" : "foreign or unverified consumer mount namespace");
+}));
+
+/** Gives both trees this repository's shape: a workspace package the lockfile links to, linked by the donor install. */
+function addWorkspace(donor: string, checkout: string): void {
+  for (const dir of [donor, checkout]) {
+    mkdirSync(join(dir, "packages", "api-client"), { recursive: true });
+    writeFileSync(join(dir, "packages", "api-client", "package.json"), '{"name":"@fixture/api-client","version":"1.0.0"}');
+    const lock = JSON.parse(readFileSync(join(dir, "package-lock.json"), "utf8"));
+    lock.packages["packages/api-client"] = { name: "@fixture/api-client", version: "1.0.0" };
+    lock.packages["node_modules/@fixture/api-client"] = { resolved: "packages/api-client", link: true };
+    writeFileSync(join(dir, "package-lock.json"), JSON.stringify(lock));
+  }
+  mkdirSync(join(donor, "node_modules", "@fixture"));
+  symlinkSync("../../packages/api-client", join(donor, "node_modules", "@fixture", "api-client"), "dir");
+}
+/** Every path under `dir` with its mode and bytes. */
+function snapshot(dir: string): string[] {
+  return readdirSync(dir, { recursive: true, encoding: "utf8" }).sort().map(name => {
+    const path = join(dir, name), s = lstatSync(path);
+    return [name, s.mode.toString(8), s.isFile() ? readFileSync(path, "utf8") : s.isSymbolicLink() ? realpathSync(path) : ""].join(" ");
+  });
+}
+/** Turns a checkout and its generation into what the provisioner left before seals had an identity of their own. */
+function beforeSealing(store: string, seed: string, checkout: string): string {
+  if (existsSync(join(seed, "packages"))) writable(join(seed, "packages")); // the older provisioner sealed only node_modules
+  const { key: _key, lastUsed, sealing: _sealing, ...identity } = JSON.parse(readFileSync(join(seed, "ready.json"), "utf8"));
+  const key = createHash("sha256").update(JSON.stringify(identity)).digest("hex"), old = join(store, key);
+  writeFileSync(join(seed, "ready.json"), JSON.stringify({ ...identity, key, lastUsed }));
+  renameSync(seed, old);
+  const marker = join(checkout, "node_modules", ".rmd-dependency-seed.json");
+  writeFileSync(marker, JSON.stringify({ ...JSON.parse(readFileSync(marker, "utf8")), key, seed: old }));
+  return old;
+}
+
+test("W1-T12062 criterion 1: a new generation's linked workspace package is read-only before it is published", () => fixture((root, donor, checkout) => {
+  addWorkspace(donor, checkout);
+  // npm can link a package whose own lockfile entry is absent, so no manifest names its directory.
+  const lock = JSON.parse(readFileSync(join(checkout, "package-lock.json"), "utf8"));
+  lock.packages["node_modules/tool"] = { resolved: "vendor/tool", link: true };
+  writeFileSync(join(checkout, "package-lock.json"), JSON.stringify(lock));
+  mkdirSync(join(checkout, "vendor", "tool"), { recursive: true });
+  writeFileSync(join(checkout, "vendor", "tool", "index.js"), "1;\n");
+  const made = materializeDependencySeed(checkout, { ...identityOptions, root: join(root, "seeds"), proof: true, runInstall: stage => {
+    execFileSync("/bin/cp", ["-RP", join(donor, "node_modules"), join(stage, "node_modules")]);
+    mkdirSync(join(stage, "vendor", "tool"), { recursive: true });
+    writeFileSync(join(stage, "vendor", "tool", "index.js"), "1;\n");
+    symlinkSync("../vendor/tool", join(stage, "node_modules", "tool"), "dir");
+  } });
+  if (made.status !== "materialized") throw new Error("seed required");
+  for (const name of ["packages/api-client", "packages/api-client/package.json", "vendor/tool", "vendor/tool/index.js"]) {
+    assert.equal(lstatSync(join(made.seed, name)).mode & 0o222, 0, `${name} is writable in the published generation`);
+  }
+  assert.deepEqual(materializeDependencySeed(checkout, { ...identityOptions, root: join(root, "seeds"), proof: true }), { status: "present" });
+}));
+
+test("W1-T12062 criterion 2: a workspace link that leaves the staged generation is refused before any mode changes", () => fixture((root, donor, checkout) => {
+  const outside = join(root, "outside"), store = join(root, "seeds");
+  mkdirSync(outside); writeFileSync(join(outside, "keep.js"), "1;\n");
+  const before = snapshot(outside), outsideMode = lstatSync(outside).mode;
+  for (const [how, resolved] of [["by its path", "../../outside"], ["through a link", "node_modules/way-out"]] as const) {
+    const lock = JSON.parse(readFileSync(join(donor, "package-lock.json"), "utf8"));
+    lock.packages["node_modules/inside"] = { resolved: "vendor/inside", link: true };
+    lock.packages["node_modules/leaves"] = { resolved, link: true };
+    writeFileSync(join(checkout, "package-lock.json"), JSON.stringify(lock));
+    let stage = "";
+    assert.throws(() => materializeDependencySeed(checkout, { ...identityOptions, root: store, proof: true, runInstall: dir => {
+      stage = dir;
+      execFileSync("/bin/cp", ["-RP", join(donor, "node_modules"), join(dir, "node_modules")]);
+      symlinkSync(outside, join(dir, "node_modules", "way-out"), "dir");
+    } }), /workspace link target escapes its generation/, how);
+    assert.notEqual(stage, "", how);
+    assert.deepEqual([snapshot(outside), lstatSync(outside).mode], [before, outsideMode], how);
+    assert.deepEqual(readdirSync(store).filter(name => /^[0-9a-f]{64}$/.test(name)), [], `${how}: nothing is published`);
+    assert.equal(existsSync(join(checkout, "node_modules")), false, how);
+  }
+}));
+
+test("W1-T12062 criterion 3: a new checkout gets a fresh generation, and an unsealed older one and its borrower stay as they were", () => fixture((root, donor, checkout) => {
+  addWorkspace(donor, checkout);
+  const opts = { ...identityOptions, root: join(root, "seeds"), sourceDir: donor, proof: true };
+  const first = materializeDependencySeed(checkout, opts);
+  if (first.status !== "materialized") throw new Error("seed required");
+  const old = beforeSealing(opts.root, first.seed, checkout);
+  assert.notEqual(lstatSync(join(old, "packages", "api-client")).mode & 0o222, 0, "the older provisioner left the package writable");
+  const before = [snapshot(old), snapshot(join(checkout, "node_modules"))];
+
+  const review = join(root, "review"); mkdirSync(join(review, "packages", "api-client"), { recursive: true });
+  for (const name of ["package.json", "package-lock.json", "packages/api-client/package.json"]) writeFileSync(join(review, name), readFileSync(join(checkout, name)));
+  const fresh = materializeDependencySeed(review, opts);
+  if (fresh.status !== "materialized") throw new Error("a reviewer's checkout needs its own install");
+  assert.notEqual(fresh.seed, old);
+  assert.equal(lstatSync(join(fresh.seed, "packages", "api-client")).mode & 0o222, 0);
+  assert.equal(JSON.parse(readFileSync(join(fresh.seed, "ready.json"), "utf8")).version, 1);
+  assert.deepEqual([snapshot(old), snapshot(join(checkout, "node_modules"))], before);
+}));
+
+test("W1-T12062 criterion 3: a checkout filled before the new identity still counts as present, and a changed toolchain still does not", () => fixture((root, donor, checkout) => {
+  const opts = { ...identityOptions, root: join(root, "seeds"), sourceDir: donor, proof: true };
+  const first = materializeDependencySeed(checkout, opts);
+  if (first.status !== "materialized") throw new Error("seed required");
+  beforeSealing(opts.root, first.seed, checkout);
+  const before = snapshot(join(checkout, "node_modules"));
+  assert.deepEqual(materializeDependencySeed(checkout, opts), { status: "present" });
+  assert.throws(() => materializeDependencySeed(checkout, { ...opts, npmVersion: "changed" }), /identity mismatch/);
+  assert.deepEqual(snapshot(join(checkout, "node_modules")), before);
 }));

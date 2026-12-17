@@ -87,12 +87,15 @@ export interface WaitingDemand {
   workerClass: WorkerClass;
   /** When this demand started waiting (ms epoch). */
   waitingSinceMs: number;
+  /** W1-T17259: the class whose weight this demand waits under, when its work is nearer a merge than its class. It reserves,
+   *  and is measured, under `workerClass`. */
+  rankAs?: WorkerClass;
 }
 
 /** Class weight times aged wait. Monotone in wait, so every waiting demand eventually outranks any newer one. */
 export function priorityScore(demand: WaitingDemand, policy: HostMemoryPriorityPolicy, now: number): number {
   const minutes = Math.max(0, now - demand.waitingSinceMs) / 60_000;
-  return policy.classWeight[demand.workerClass] * (1 + policy.agingPerMinute * minutes);
+  return policy.classWeight[demand.rankAs ?? demand.workerClass] * (1 + policy.agingPerMinute * minutes);
 }
 
 /** Highest score first; ties go to the older wait, then the instance name, so the order is total and stable. */

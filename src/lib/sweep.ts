@@ -480,6 +480,7 @@ import {
   type RefusalCandidate,
 } from "./refusal-amendment.js";
 import { landTaskFilesAsync, landingIdentity, stagedTaskFiles, type LandTaskFilesOpts } from "./feedback-landing.js";
+import { readOpsCheckoutAtMain } from "./ops-checkout-at-main.js";
 import { withPlanPrRefusalMemo } from "./plan-pr-refusal-memo.js";
 import { PARKED_PR_REMEDY_STEP, openEscalationRelease, actOnParkedPr, designHoldCoverage, heldFollowUpOf, heldFollowUpParents, heldFollowUpsOfTaskText, heldRebuildOf, heldRebuildsOfTaskText, parkedPrFacts, parkedPrRemedy, planPreflightRefusalChecks, planRoundExhaustedRemedy, boundOpsShard, opsMainMovedSince, readOpsShardAtBoundCommit, readParkedPrShard, remedyStalledCriterion, standDownHoldRemedied, standDownHoldRemedy, takeParkedPrRemedy, type HeldFollowUp, type HeldRebuild, type OpsBoundShard, type ParkedPrHost, type ParkedPrObserved, type ParkedPrTarget } from "./parked-pr-remedy.js";
 
@@ -4465,9 +4466,10 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
         const planLane = reviewsInPlanLane(pr);
         const reviewPr = pr.planFilingSource === "emitter-ledger" ? { ...pr, isPlanFiling: planLane } : pr;
         const flowLaunch = reviewFlowLaunchCheck.getStore();
+        const admittedAtMs = reviewLanePr.admittedAtMs() ?? systemClock.now();
         let launchHold: string | undefined;
         const hosted = mode.kind === "full-review"
-          ? await installedWorkHost?.spawnReview({ pr: reviewPr, reviewKey, reviewAttemptId, planLane,
+          ? await installedWorkHost?.spawnReview({ pr: reviewPr, reviewKey, reviewAttemptId, planLane, admittedAtMs,
             beforeLaunch: flowLaunch && (async published => launchHold = await flowLaunch.check(published)),
           }) : undefined;
         if (hosted !== undefined) {
@@ -4484,7 +4486,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
           void adoptChildWork({
             runId: hosted.runId, taskId: pr.taskId ?? `PR-${pr.prNumber}`, pid: hosted.pid, reservationId: hosted.reservationId,
             work: { kind: "review", prNumber: pr.prNumber, headSha: pr.headSha, reviewKey, planLane },
-            settled, readPhase: hosted.readPhase,
+            admittedAtMs, settled, readPhase: hosted.readPhase,
             ...(hosted.acknowledge === undefined ? {} : { acknowledge: hosted.acknowledge }),
           }, log);
           log("sweep.post_review.child", { pr_number: pr.prNumber, head_sha: pr.headSha, review_key: reviewKey, child_run_id: hosted.runId,
@@ -7362,20 +7364,6 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
         return true;
       }
       const { checkoutDir: repairRepoDir, owner: repairOwner, repo: repairRepo } = resolved.target;
-      let shardRelPath: string | undefined;
-      try {
-        shardRelPath = readdirSync(join(repairRepoDir, "plan", "tasks.d"))
-          .filter((f) => isTaskShardName(f, taskId) && /\.ya?ml$/.test(f))
-          .map((f) => join("plan", "tasks.d", f))[0];
-      } catch {
-        /* the shard directory is unreadable — fall through to the monolith below */
-      }
-      if (!shardRelPath) {
-        const monolith = join(repairRepoDir, "plan", "tasks.yaml");
-        if (existsSync(monolith) && readFileSync(monolith, "utf8").includes(`id: ${taskId}\n`)) {
-          shardRelPath = "plan/tasks.yaml";
-        }
-      }
       const planRepairLog = (outcome: string, extra: Record<string, unknown> = {}) =>
         log(PLAN_REPAIR_DISPATCH_STEP, {
           task_id: taskId,
@@ -7386,6 +7374,41 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
           progress_approach: evidence.progressApproach,
           ...extra,
         });
+      let shardRelPath: string | undefined;
+      let original = "";
+      if (resolved.target === publicTaskRepository) {
+        try {
+          shardRelPath = readdirSync(join(repairRepoDir, "plan", "tasks.d"))
+            .filter((f) => isTaskShardName(f, taskId) && /\.ya?ml$/.test(f))
+            .map((f) => join("plan", "tasks.d", f))[0];
+        } catch {
+          /* the shard directory is unreadable — fall through to the monolith below */
+        }
+        if (!shardRelPath) {
+          const monolith = join(repairRepoDir, "plan", "tasks.yaml");
+          if (existsSync(monolith) && readFileSync(monolith, "utf8").includes(`id: ${taskId}\n`)) {
+            shardRelPath = "plan/tasks.yaml";
+          }
+        }
+      } else {
+        try {
+          const shard = await readTaskShardAtMain(repairRepoDir, taskId, planRepairGitAsync(repairRepoDir));
+          if (shard) {
+            shardRelPath = shard.relPath;
+            original = shard.text;
+          } else {
+            const monolith = (await readOpsCheckoutAtMain(repairRepoDir, { paths: ["plan/tasks.yaml"] },
+              planRepairGitAsync(repairRepoDir))).files.get("plan/tasks.yaml");
+            if (monolith?.text.includes(`id: ${taskId}\n`)) {
+              shardRelPath = "plan/tasks.yaml";
+              original = monolith.text;
+            }
+          }
+        } catch (error) {
+          planRepairLog("lookup_unreadable", { code: "ops-unreadable", error: String((error as Error)?.message ?? error) });
+          return true;
+        }
+      }
       if (!shardRelPath) {
         planRepairLog("no_shard");
         return true;
@@ -7401,7 +7424,9 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
         planRepairLog("deduped", { plan_repair_pr: existing.prUrl });
         return true;
       }
-      const original = readFileSync(join(repairRepoDir, shardRelPath), "utf8");
+      if (resolved.target === publicTaskRepository) {
+        original = readFileSync(join(repairRepoDir, shardRelPath), "utf8");
+      }
       const marker =
         `sweep-flagged proof — an Architect must correct this criterion's ` +
         `proof; W1-T3390 plan-only repair rung, PR #${pr.prNumber}, ${new Date(nowMsImpl()).toISOString()}`;
@@ -24339,7 +24364,7 @@ export function directMergeRestartItem(operation: DirectMergeOperation): Restart
     admitted_at_ms: operation.admittedAtMs, settled: operation.settled };
 }
 /** W1-T15181: a review or detached action hosted in a run child, as the container-shed rung reads it: a restart never
- *  waits for one (W1-T9114), so only `restartDrainInventory({ children: true })` lists it. Admitted when registered. */
+ *  waits for one (W1-T9114), so only `restartDrainInventory({ children: true })` lists it. */
 function childRestartItem(work: RegisteredChildWork, settled: Promise<void>): RestartDrainInventoryEntry {
   return { what: work.kind === "review" ? "review" : "detached", kind: work.kind, task_id: work.taskId,
     ...(work.prNumber === undefined ? {} : { pr: work.prNumber }),
@@ -24527,7 +24552,7 @@ export async function drainInFlightReviews(opts: {
 export interface ChildWorkRegistration {
   runId: string; kind: string; taskId: string; prNumber?: number; headSha?: string; pid?: number; reviewKey?: string; fixKey?: string;
   reservationId?: string;
-  /** Original run admission recovered from run_child.spawned on boot. */
+  /** Original admission from the sweep or recovered from run_child.spawned on boot. */
   admittedAtMs?: number;
   /** W1-T15181: set when the container-shed rung signalled this child, in this process or before the boot adopting it. */
   memoryShed?: boolean;
@@ -24716,6 +24741,7 @@ export interface DetachedWorkHost {
     reviewKey: string;
     reviewAttemptId: string | undefined;
     planLane?: boolean;
+    admittedAtMs?: number;
     beforeLaunch?: (reservationPublished: boolean) => ReturnType<FlowWorkerLaunchCheck>;
   }) => Promise<ReviewChildLaunch | undefined>;
   /** Starts a fix child, refuses abandoned admission, or returns `undefined` to stay in process. Absent: stay in process. */
@@ -25114,7 +25140,7 @@ export function adoptChildWork(child: AdoptedWorkChild, log: (step: string, extr
     runId: child.runId, taskId: child.taskId, ...registered, pid: child.pid ?? registered.pid, reservationId: child.reservationId,
     ...(planLane ? { planLane } : {}), readPhase: child.readPhase,
     ...(resumesFixCi ? { resumesFixCi } : {}),
-    ...(child.admittedAtMs === undefined ? {} : { admittedAtMs: child.admittedAtMs }),
+    admittedAtMs: child.admittedAtMs,
     ...(child.memoryShed ? { memoryShed: true } : {}),
   });
   const done = child.settled.then(

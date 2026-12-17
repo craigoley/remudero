@@ -6,16 +6,14 @@
 import assert from "node:assert/strict";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { pathToFileURL } from "node:url";
 import { test, type TestContext } from "node:test";
 import { formatReservationAnchorMessage } from "#src/lib/task-id-reservation.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
 import { ghShim } from "#test/helpers/gh-shim.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
-import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
-const gate = await import(pathToFileURL(join(REPO_ROOT, "scripts", "task-id-existence-check.mjs")).href);
-
+const gateSpecifier = "#scripts/task-id-existence-check.mjs";
+const gate = await import(gateSpecifier);
 const MOVED = "W1-T950";
 const PATH = `plan/tasks.d/${MOVED}-a-moved-record.yaml`;
 const MOVER_BRANCH = `plan-move-${MOVED}-1795090000000`;
@@ -92,6 +90,19 @@ test("an ops record that is not byte for byte the public record keeps the holder
   assert.equal(r.exitCode, 1, r.out);
   assert.match(r.err, new RegExp(`${MOVED} -- reserved by public-filer, while this filing is ${MOVER_BRANCH}`));
   assert.doesNotMatch(r.out, /verified move/);
+});
+
+test("an explicit invalid public pin keeps the CLI holder refusal even with a usable tracking ref", t => {
+  const w = world(t);
+  for (const pin of ["", "main", "0".repeat(40), w.code.git("rev-parse", `${w.publicCommit}^{tree}`)]) {
+    const r = runGateMain([...w.argv, "--public-commit", pin]);
+    assert.equal(r.exitCode, 1, `${r.out}\n${r.err}`);
+    assert.match(r.err, /reserved by public-filer/);
+    assert.doesNotMatch(r.out, /verified move/);
+  }
+  const valid = runGateMain([...w.argv, "--public-commit", w.publicCommit]);
+  assert.equal(valid.exitCode ?? 0, 0, `${valid.out}\n${valid.err}`);
+  assert.match(valid.out, /verified move/);
 });
 
 test("verifiedMoveIds proves a move only with a code root, one moved_from line and a readable public original", (t) => {
