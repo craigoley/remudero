@@ -18921,6 +18921,10 @@ async function reviewerCodeRequeue(
     }
   }
   if (delivered === undefined) return undefined;
+  // Preserve the owner's passing review. A requeue that already posted pending still needs a review.
+  if (isOwnerMergeOnlyHead(pr.headRefName) && delivered.state === "success" && (!requeued || pr.reviewState !== "pending")) {
+    return undefined;
+  }
   const codeSha = delivered.reviewer_code_sha;
   if (!requeued) {
     const code = await advance.judge(codeSha);

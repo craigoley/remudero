@@ -5030,7 +5030,7 @@
     "test/status-board-operator-message.test.ts": 2,
     "test/status-board-reads-rotations.test.ts": 1500,
     "test/status-board.test.ts": 3400,
-    "test/status-json-deadline.test.ts": 4800,
+    "test/status-json-deadline.test.ts": 5000,
     "test/status-page-freshness-follows-its-stalest-source.test.ts": 2,
     "test/status-rest-transport.test.ts": 1,
     "test/status-service-liveness.test.ts": 36,
