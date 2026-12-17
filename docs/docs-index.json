@@ -242,6 +242,12 @@
       "grepHint": "W1-T16099 task record lookup"
     },
     {
+      "path": "docs/audits/w1-t16288-record-location.md",
+      "title": "W1-T16288 task record location",
+      "summary": "The W1-T16288 record is in the private ops catalog. An authenticated GitHub",
+      "grepHint": "W1-T16288 task record location"
+    },
+    {
       "path": "docs/audits/worktree-base-provisioning-2026-09.md",
       "title": "Worktree base provisioning — a read-only forensic pass (2026-09-02)",
       "summary": "Scope: W1-T2625. Read-only. No source changed. The trigger is the follow-up harvest from run",
