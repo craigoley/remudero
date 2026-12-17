@@ -122,6 +122,12 @@
       "grepHint": "Diagnose whole-file hang in the flow-gardener remedy test file (audit document)"
     },
     {
+      "path": "docs/audits/followup-w1-t15539-origin-state.md",
+      "title": "W1-T15539 live origin state",
+      "summary": "Observed on 2026-12-17, between 00:05 and 00:06 UTC unless a time is given, against",
+      "grepHint": "W1-T15539 live origin state"
+    },
+    {
       "path": "docs/audits/grep-proof-retirements.md",
       "title": "Grep-proof retirements — which commit closed each task",
       "summary": "A read-only report over origin/main at `3cc9c5a1c5` (W1-T15610). It covers every task that",
@@ -1196,6 +1202,12 @@
       "grepHint": "`src/lib/worker.ts` — comment forensics"
     },
     {
+      "path": "docs/forensics/wt-sbx-7-missing-task-record.md",
+      "title": "Origin of `wt-sbx-7`",
+      "summary": "The tracked Remudero plan has no `wt-sbx-7` task. Close the missing-record follow-up because the ID belongs to a generated sandbox subject.",
+      "grepHint": "Origin of `wt-sbx-7`"
+    },
+    {
       "path": "docs/gate-garden-log.md",
       "title": "Gate garden log",
       "summary": "Each section is one pass of the gate gardener (W1-T4116).",
@@ -1406,6 +1418,12 @@
       "grepHint": "Plan task move: offer path and ceilings"
     },
     {
+      "path": "docs/recon/review-finding-anchor-category-dedup.md",
+      "title": "Review finding identity and anchor/category dedup across modules",
+      "summary": "Finding receipts, cross-round lineage, fix-progress anchors and cross-task classes answer different identity questions.",
+      "grepHint": "Review finding identity and anchor/category dedup across modules"
+    },
+    {
       "path": "docs/recon/rmd-instance-registry-has-two-meanings.md",
       "title": "`RMD_INSTANCE_REGISTRY` has two meanings",
       "summary": "Snapshot: `origin/main` at `1438f25d780f8119342dbc36dc8715f9c6670e26` (2026-11-05). The only changes between this head and the earlier `9ddfd8b4ce0734de4a67499…",
@@ -1466,6 +1484,12 @@
       "grepHint": "W1-T14645 task record location"
     },
     {
+      "path": "docs/recon/w1-t16298-task-record-missing.md",
+      "title": "W1-T16298 task record location",
+      "summary": "W1-T16298 was filed in the ops catalog and never merged into the public `plan/tasks.d` history checked here.",
+      "grepHint": "W1-T16298 task record location"
+    },
+    {
       "path": "docs/repo-dashboard-research.md",
       "title": "Repo dashboard research",
       "summary": "Checked 2026-09-19 against public product documentation. This is a design input for the",
@@ -1500,6 +1524,12 @@
       "title": "Census membership runner calibration",
       "summary": "The worker reproduces tsx's IPC bind failure; outside-sandbox calibration remains blocked by runner approval.",
       "grepHint": "Census membership runner calibration"
+    },
+    {
+      "path": "docs/research/census-snapshot-git-calls.md",
+      "title": "Git calls on the census snapshot path",
+      "summary": "The fix census snapshot replaces checkout Git reads for file discovery, historical text, and reader calibration. The report-only `rmd census-membership` comman…",
+      "grepHint": "Git calls on the census snapshot path"
     },
     {
       "path": "docs/research/claude-md-headlines-by-stage.md",
@@ -1734,6 +1764,12 @@
       "title": "Account-private shared Git workspaces",
       "summary": "Stage new unfiled author work in linked worktrees sharing one existing account's",
       "grepHint": "Account-private shared Git workspaces"
+    },
+    {
+      "path": "docs/strip-types-parameter-properties.md",
+      "title": "Constructor parameter properties in strip-types readers",
+      "summary": "Executed probes show that the coverage classifier retains executable code and the reviewer comparison handles a constructor parameter property through its tran…",
+      "grepHint": "Constructor parameter properties in strip-types readers"
     },
     {
       "path": "docs/system-diagrams.md",
