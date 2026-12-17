@@ -632,6 +632,26 @@ function raiseProcessLineHits(summary, processHits) {
   return { lines, files };
 }
 
+/** W1-T17155: leave a line covered only when one process ran it. Range trees of several processes can combine into a
+ *  count no process recorded, and a shard report must not add such a line to the final merge. */
+function keepProcessLines(summary, processHits) {
+  for (const file of summary.files) {
+    const hits = processHits.get(file.path);
+    let dropped = 0;
+    for (const line of file.lines) {
+      if (line.count <= 0 || hits?.has(line.line)) continue;
+      if (line.ignore) continue;
+      line.count = 0;
+      dropped++;
+    }
+    if (dropped === 0) continue;
+    file.coveredLineCount -= dropped;
+    file.coveredLinePercent = (file.coveredLineCount / file.totalLineCount) * 100;
+    summary.totals.coveredLineCount -= dropped;
+  }
+  summary.totals.coveredLinePercent = (summary.totals.coveredLineCount / summary.totals.totalLineCount) * 100;
+}
+
 function* coverageReports(directories, bytes, onReport = () => {}, chosen = undefined) {
   const childSuites = childSuiteCache();
   for (const directory of directories) {
@@ -1082,7 +1102,7 @@ function* premappedReports(file, collector, bytes, onHitRecord, onDefinePlanters
  * and range merger before it assigns LCOV indexes. Only its directory reader changes, so repeated
  * source maps need no disk expansion; Node still owns mapping and summary algorithms.
  */
-export function mergeRawCoverageDirectories(directories) {
+export function mergeRawCoverageDirectories(directories, { processLines = false } = {}) {
   if (directories.length === 0) throw new Error('at least one raw coverage directory is required');
   assertPinnedNodeVersion();
   const TestCoverage = loadTestCoverage();
@@ -1122,6 +1142,7 @@ export function mergeRawCoverageDirectories(directories) {
   const summary = collector.summary();
   if (summary.files.length === 0) throw new Error('raw coverage merge produced no source records');
   const processLineHitsRescued = raiseProcessLineHits(summary, processHits);
+  if (processLines) keepProcessLines(summary, processHits);
   const mixedShapeFiles = [...shapes.values()].filter((extents) => extents.size > 1).length;
   return { ...bytes, summary, stagingBytes: 0, peakBytes: bytes.inputBytes, stagingDir: 'none', processLineHitsRescued, mixedShapeFiles, definePlanters };
 }
@@ -1181,6 +1202,7 @@ export async function main(argv) {
       'source-root': { type: 'string' },
       'shard-count': { type: 'string' },
       'line-lcov': { type: 'string', multiple: true },
+      'process-lines': { type: 'boolean' },
     },
   });
   const lineLcovFiles = values['line-lcov'] === undefined ? [] :
@@ -1225,7 +1247,7 @@ export async function main(argv) {
     );
   } else {
     const { rawFileCount, summary, inputBytes, stagingBytes, peakBytes, stagingDir, droppedRepeatInstances, processLineHitsRescued, mixedShapeFiles, definePlanters } =
-      mergeRawCoverageDirectories(positionals);
+      mergeRawCoverageDirectories(positionals, { processLines: values['process-lines'] });
     const lineUnion = lineLcovFiles.length === 0 ? undefined :
       mergeShardLineHits(summary, lineLcovFiles.map((file) => readFileSync(file, 'utf8')), definePlanters);
     writeFileSync(values.output, renderCoverageSummary(summary));
