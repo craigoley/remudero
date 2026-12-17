@@ -1172,6 +1172,12 @@
       "grepHint": "W1-T15414 plan record provenance"
     },
     {
+      "path": "docs/forensics/w1-t15418-record-location.md",
+      "title": "W1-T15418 record location",
+      "summary": "W1-T15418 record path: plan/tasks.d/W1-T15418-document-where-the-ops-catalog-lives-and-how-to-find-a-task-id-the-publi.yaml",
+      "grepHint": "W1-T15418 record location"
+    },
+    {
       "path": "docs/forensics/w1-t15495-record-custody.md",
       "title": "W1-T15495 record custody",
       "summary": "W1-T15495 is a task reference in the retained retro evidence; its original record and its alleged worktree-only artifact could not be recovered.",
