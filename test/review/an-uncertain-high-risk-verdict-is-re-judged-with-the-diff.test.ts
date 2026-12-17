@@ -136,16 +136,13 @@ test("PR-16213: an uncertain high with no readable diff still escalates and name
   assert.equal(unwired.calls.length, 1);
 });
 
-test("PR-16213: a confident high or a STOP escalates without reading the diff", async () => {
-  const confident = harness([{ verdict: "high", confidence: 0.9, reasons: ["touches the merge gate"] }]);
-  const result = await runRiskJudge(input(), confident.deps, CONFIG);
-  assert.equal(result.action.kind, "escalate");
-  assert.equal(confident.calls.length, 1, "no second judgment");
-  assert.equal(confident.reads, 0, "the diff is never read");
-
+// A confident `high` is re-judged too since W1-T17149: see
+// a-description-only-high-risk-verdict-is-re-judged-with-the-diff.test.ts. `isUncertainVerdict` itself is unchanged.
+test("PR-16213: a STOP escalates without reading the diff", async () => {
   const stop = harness([{ ...uncertainHigh, gateConsequence: "STOP" }]);
   await runRiskJudge(input(), stop.deps, CONFIG);
   assert.equal(stop.calls.length, 1, "a STOP is never re-judged");
+  assert.equal(stop.reads, 0, "the diff is never read");
 
   // The band applies to both labels alike, and the threshold is the live policy value.
   assert.equal(isUncertainVerdict({ verdict: "high", confidence: 0.72, reasons: [] }, CONFIG), false);
