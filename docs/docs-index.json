@@ -1556,6 +1556,12 @@
       "grepHint": "W1-T16298 task record location"
     },
     {
+      "path": "docs/recon/w1-t16451-record-location.md",
+      "title": "W1-T16451 task record location",
+      "summary": "Authoritative record: W1-T16451 is filed in `craigoley/remudero-ops`.",
+      "grepHint": "W1-T16451 task record location"
+    },
+    {
       "path": "docs/repo-dashboard-research.md",
       "title": "Repo dashboard research",
       "summary": "Checked 2026-09-19 against public product documentation. This is a design input for the",
