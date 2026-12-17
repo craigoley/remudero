@@ -11,7 +11,11 @@ const ROOT_MARKER = ".rmd-dependency-seed-root.json";
 const CONSUMER_MARKER = ".rmd-dependency-seed.json";
 const VERSION = 1;
 type Manifest = { name?: string; dependencies?: Record<string, string>; devDependencies?: Record<string, string>; scripts?: Record<string, string> };
-type SeedMetadata = { version: number; key: string; lastUsed: number; files: Record<string, string>; policy: string; platform: string; arch: string; node: string; npm: string };
+/** W1-T12062: how a generation's payload was sealed. A provisioner older than this rule writes under another key, so
+ * its generations, whose workspace packages can be writable, are never offered to a checkout that must verify them. */
+const SEALING = "workspace-link-targets-v1";
+
+type SeedMetadata = { version: number; key: string; sealing?: string; lastUsed: number; files: Record<string, string>; policy: string; platform: string; arch: string; node: string; npm: string };
 export type SeedMethod = "apfs-clone" | "readonly-links" | "private-copy";
 export interface DependencySeedOptions {
   root?: string;
@@ -289,6 +293,15 @@ function readInputs(checkout: string): Record<string, string> {
   return files;
 }
 
+function identityKey(identity: object): string {
+  return createHash("sha256").update(JSON.stringify(identity)).digest("hex");
+}
+
+/** The key this identity had before {@link SEALING} joined it. Checkouts filled before then still name it. */
+function keyBeforeSealing({ key: _key, lastUsed: _lastUsed, sealing: _sealing, ...identity }: SeedMetadata): string {
+  return identityKey(identity);
+}
+
 export function dependencySeedIdentity(checkout: string, opts: DependencySeedOptions = {}): SeedMetadata {
   const files = readInputs(checkout);
   const env = opts.env ?? process.env;
@@ -296,8 +309,8 @@ export function dependencySeedIdentity(checkout: string, opts: DependencySeedOpt
   const npmConfig = Object.fromEntries(Object.entries(env).filter(([key]) => /^npm_config_(omit|include|legacy_peer_deps|install_links|install_strategy|ignore_scripts|optional|production|arch|platform|libc)$/i.test(key)).sort());
   const npm = opts.npmVersion ?? npmVersion(env);
   const identity = { version: VERSION, files, policy: opts.proof ? "proof-ignore-scripts" : "development-ignore-scripts", platform: opts.platform ?? process.platform, arch: process.arch, node: process.version, abi: process.versions.modules, npm, npmConfig, nodeEnv: env.NODE_ENV ?? "" };
-  const key = createHash("sha256").update(JSON.stringify(identity)).digest("hex");
-  return { ...identity, key, lastUsed: opts.now ?? systemClock.now() };
+  const sealed = { ...identity, sealing: SEALING };
+  return { ...sealed, key: identityKey(sealed), lastUsed: opts.now ?? systemClock.now() };
 }
 
 function ownedDirectory(path: string): void {
@@ -471,6 +484,20 @@ function setWritable(path: string, writable: boolean): void {
   if (stat.isDirectory()) for (const name of readdirSync(path)) setWritable(join(path, name), writable);
 }
 
+/** Makes every workspace package the lockfile links to read-only. All targets are checked before any mode changes,
+ * so a link that leaves the staged generation is refused with nothing outside it touched. */
+function sealWorkspaceLinkTargets(stage: string, lockText: string): void {
+  const root = realpathSync(stage);
+  const lock = JSON.parse(lockText) as { packages?: Record<string, { link?: boolean; resolved?: string }> };
+  const targets = Object.values(lock.packages ?? {}).filter(pkg => pkg.link && typeof pkg.resolved === "string").map(pkg => {
+    const named = resolve(root, pkg.resolved!);
+    const target = lstatExists(named) ? realpathSync(named) : named;
+    if (!target.startsWith(`${root}${sep}`)) throw new Error(`workspace link target escapes its generation: ${pkg.resolved}`);
+    return target;
+  });
+  for (const target of targets) if (lstatExists(target)) setWritable(target, false);
+}
+
 function verifyPackages(checkout: string, modules: string): void {
   const pkg = JSON.parse(readFileSync(join(checkout, "package.json"), "utf8")) as Manifest;
   const lock = JSON.parse(readFileSync(join(checkout, "package-lock.json"), "utf8")) as { packages?: Record<string, { link?: boolean; version?: string }> };
@@ -564,14 +591,14 @@ function verifyExistingDependencies(checkout: string, modules: string, opts: Dep
     throw error;
   }
   const expected = dependencySeedIdentity(checkout, opts);
-  if (reference.version !== VERSION || reference.key !== expected.key || reference.checkout !== checkout ||
-      typeof reference.seed !== "string" || !isAbsolute(reference.seed)) {
+  if (reference.version !== VERSION || (reference.key !== expected.key && reference.key !== keyBeforeSealing(expected)) ||
+      reference.checkout !== checkout || typeof reference.seed !== "string" || !isAbsolute(reference.seed)) {
     throw new Error("occupied dependency generation identity mismatch");
   }
-  const seed = reference.seed;
-  checkReadyGeneration(seed, expected.key, checkout, opts, () => {
+  const { seed, key } = reference as { seed: string; key: string };
+  checkReadyGeneration(seed, key, checkout, opts, () => {
     const ready = JSON.parse(readFileSync(join(seed, "ready.json"), "utf8")) as SeedMetadata;
-    if (ready.version !== VERSION || ready.key !== expected.key) throw new Error("occupied dependency generation is not ready");
+    if (ready.version !== VERSION || ready.key !== key) throw new Error("occupied dependency generation is not ready");
     verifyImmutableGeneration(seed, expected.files);
   });
 }
@@ -799,6 +826,7 @@ export function materializeDependencySeed(checkout: string, opts: DependencySeed
         installed = true;
       }
       verifyPackages(stage, join(stage, "node_modules"));
+      sealWorkspaceLinkTargets(stage, meta.files["package-lock.json"]!);
       setWritable(join(stage, "node_modules"), false);
       for (const name of Object.keys(meta.files).filter(name => name.endsWith(`${sep}package.json`))) {
         setWritable(join(stage, dirname(name)), false);
