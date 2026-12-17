@@ -915,6 +915,10 @@ const CI_AGGREGATOR_FAMILIES: ReadonlySet<string> = new Set(["coverage-ratchet",
 /** A signature that is exactly a failing test file's path (what {@link testRunnerFailureSignature} returns for one). */
 const CI_TEST_FILE_SIGNATURE = /^test\/[\w./-]+\.test\.[mc]?[jt]s$/;
 
+/** W1-T17224: a match starts only where a dash-free run does. Without the lookbehind each character of a reason was tried
+ *  as a start, so one pass spent 218 s here on 376,330 reasons of up to 160,722 characters. */
+const CHECK_NAMED_IN_REASON = /(?<![^—])([^—]+?) failed on [0-9a-f]{7}/;
+
 /** `head_sha -> the red checks the sweep saw on it`, from `sweep.disposed` (its `red_checks`, or
  *  the check its reason names, "<check> failed on <sha>"). */
 function redChecksByHead(records: readonly LedgerRecord[]): Map<string, string[]> {
@@ -922,7 +926,7 @@ function redChecksByHead(records: readonly LedgerRecord[]): Map<string, string[]
   for (const r of records) {
     if (r.step !== "sweep.disposed" || typeof r.head_sha !== "string") continue;
     const listed = Array.isArray(r.red_checks) ? (r.red_checks as unknown[]).filter((c): c is string => typeof c === "string") : [];
-    const named = typeof r.reason === "string" ? /([^—]+?) failed on [0-9a-f]{7}/.exec(r.reason)?.[1]?.trim() : undefined;
+    const named = typeof r.reason === "string" ? CHECK_NAMED_IN_REASON.exec(r.reason)?.[1]?.trim() : undefined;
     const checks = listed.length > 0 ? listed : named ? [named] : [];
     if (checks.length > 0) index.set(r.head_sha, checks);
   }
