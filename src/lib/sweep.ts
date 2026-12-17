@@ -480,6 +480,7 @@ import {
   type RefusalCandidate,
 } from "./refusal-amendment.js";
 import { landTaskFilesAsync, landingIdentity, stagedTaskFiles, type LandTaskFilesOpts } from "./feedback-landing.js";
+import { readOpsCheckoutAtMain } from "./ops-checkout-at-main.js";
 import { withPlanPrRefusalMemo } from "./plan-pr-refusal-memo.js";
 import { PARKED_PR_REMEDY_STEP, openEscalationRelease, actOnParkedPr, designHoldCoverage, heldFollowUpOf, heldFollowUpParents, heldFollowUpsOfTaskText, heldRebuildOf, heldRebuildsOfTaskText, parkedPrFacts, parkedPrRemedy, planPreflightRefusalChecks, planRoundExhaustedRemedy, boundOpsShard, opsMainMovedSince, readOpsShardAtBoundCommit, readParkedPrShard, remedyStalledCriterion, standDownHoldRemedied, standDownHoldRemedy, takeParkedPrRemedy, type HeldFollowUp, type HeldRebuild, type OpsBoundShard, type ParkedPrHost, type ParkedPrObserved, type ParkedPrTarget } from "./parked-pr-remedy.js";
 
@@ -7362,20 +7363,6 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
         return true;
       }
       const { checkoutDir: repairRepoDir, owner: repairOwner, repo: repairRepo } = resolved.target;
-      let shardRelPath: string | undefined;
-      try {
-        shardRelPath = readdirSync(join(repairRepoDir, "plan", "tasks.d"))
-          .filter((f) => isTaskShardName(f, taskId) && /\.ya?ml$/.test(f))
-          .map((f) => join("plan", "tasks.d", f))[0];
-      } catch {
-        /* the shard directory is unreadable — fall through to the monolith below */
-      }
-      if (!shardRelPath) {
-        const monolith = join(repairRepoDir, "plan", "tasks.yaml");
-        if (existsSync(monolith) && readFileSync(monolith, "utf8").includes(`id: ${taskId}\n`)) {
-          shardRelPath = "plan/tasks.yaml";
-        }
-      }
       const planRepairLog = (outcome: string, extra: Record<string, unknown> = {}) =>
         log(PLAN_REPAIR_DISPATCH_STEP, {
           task_id: taskId,
@@ -7386,6 +7373,41 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
           progress_approach: evidence.progressApproach,
           ...extra,
         });
+      let shardRelPath: string | undefined;
+      let original = "";
+      if (resolved.target === publicTaskRepository) {
+        try {
+          shardRelPath = readdirSync(join(repairRepoDir, "plan", "tasks.d"))
+            .filter((f) => isTaskShardName(f, taskId) && /\.ya?ml$/.test(f))
+            .map((f) => join("plan", "tasks.d", f))[0];
+        } catch {
+          /* the shard directory is unreadable — fall through to the monolith below */
+        }
+        if (!shardRelPath) {
+          const monolith = join(repairRepoDir, "plan", "tasks.yaml");
+          if (existsSync(monolith) && readFileSync(monolith, "utf8").includes(`id: ${taskId}\n`)) {
+            shardRelPath = "plan/tasks.yaml";
+          }
+        }
+      } else {
+        try {
+          const shard = await readTaskShardAtMain(repairRepoDir, taskId, planRepairGitAsync(repairRepoDir));
+          if (shard) {
+            shardRelPath = shard.relPath;
+            original = shard.text;
+          } else {
+            const monolith = (await readOpsCheckoutAtMain(repairRepoDir, { paths: ["plan/tasks.yaml"] },
+              planRepairGitAsync(repairRepoDir))).files.get("plan/tasks.yaml");
+            if (monolith?.text.includes(`id: ${taskId}\n`)) {
+              shardRelPath = "plan/tasks.yaml";
+              original = monolith.text;
+            }
+          }
+        } catch (error) {
+          planRepairLog("lookup_unreadable", { code: "ops-unreadable", error: String((error as Error)?.message ?? error) });
+          return true;
+        }
+      }
       if (!shardRelPath) {
         planRepairLog("no_shard");
         return true;
@@ -7401,7 +7423,9 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
         planRepairLog("deduped", { plan_repair_pr: existing.prUrl });
         return true;
       }
-      const original = readFileSync(join(repairRepoDir, shardRelPath), "utf8");
+      if (resolved.target === publicTaskRepository) {
+        original = readFileSync(join(repairRepoDir, shardRelPath), "utf8");
+      }
       const marker =
         `sweep-flagged proof — an Architect must correct this criterion's ` +
         `proof; W1-T3390 plan-only repair rung, PR #${pr.prNumber}, ${new Date(nowMsImpl()).toISOString()}`;
