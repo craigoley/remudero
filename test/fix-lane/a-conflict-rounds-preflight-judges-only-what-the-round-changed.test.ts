@@ -15,6 +15,7 @@ import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 const ownTest = "test/fix-lane/the-pull-requests-own.test.ts";
 const mainSource = "src/lib/landed.ts";
 const mainTest = "test/fix-lane/a-main-landed.test.ts";
+const mainGuard = "test/fix-lane/main-guards-the-shared-source.test.ts";
 type Fixture = Parameters<Parameters<typeof runRound>[1][number]>[0];
 
 const suite = (title: string, body: string): string =>
@@ -27,16 +28,19 @@ const seed = {
 };
 
 /** Main lands a module, its suite and an edit of the shared source; then the round merges main and resolves the source. */
-function mergeMain(fx: Fixture, options: { landed?: number; resolve?: (fx: Fixture) => void } = {}): void {
+function mergeMain(fx: Fixture, options: { forked?: boolean; resolve?: (fx: Fixture) => void } = {}): void {
   const git = fx.repo.git;
-  git("checkout", "-q", "-B", "main-side", fx.start);
-  fx.write(mainSource, `export const landed: number = ${options.landed ?? 2};\n`);
+  git("checkout", "-q", "-B", "main-side", options.forked ? `${fx.start}~1` : fx.start);
+  // Forked earlier, both sides wrote the shared files, so the merge conflicts on the source main edits below.
+  if (options.forked) git("checkout", "-q", fx.start, "--", ".gitignore", "package.json", "tsconfig.json", "src", "test");
+  fx.write(mainSource, "export const landed: number = 2;\n");
   fx.write(mainTest, suite("a suite main landed", 'import { landed } from "#src/lib/landed.js";\nassert.notEqual(landed, 1);'));
   fx.write(source, 'export const stamp: string = "stored";\nexport const revision = 0;\nexport const fromMain = true;\n');
-  git("add", "--", "src", "test");
+  if (options.forked) fx.write(mainGuard, suite("main's edit of the shared source", 'import * as shared from "#src/cli/commands/fix.js";\nassert.ok("fromMain" in shared);'));
+  git("add", "--", ".");
   git("commit", "-qm", "feat: main lands a module");
-  git("push", "-q", "origin", "HEAD:refs/heads/main");
-  git("fetch", "-q", "origin", "main:refs/remotes/origin/main");
+  git("push", "-q", "--force", "origin", "HEAD:refs/heads/main"); // the throwaway remote's main starts at the round's own commit
+  git("fetch", "-q", "origin", "+main:refs/remotes/origin/main");
   git("checkout", "-q", branch);
   try { git("merge", "--no-ff", "--no-commit", "origin/main"); } catch { /* the shared source may conflict; the round resolves it */ }
   (options.resolve ?? (f => f.write(source, 'export const stamp: string = "stored";\nexport const revision = 1;\nexport const fromMain = true;\n')))(fx);
@@ -69,6 +73,19 @@ test("W1-T17260 criterion 2: a resolution that loses a side's behaviour is still
   assert.deepEqual(run.pushes, []);
 });
 
+test("W1-T17260 criterion 2: a resolution that loses a side's behaviour is still refused before the push, when the conflict was settled on the pull request's own side", async t => {
+  const run = await runRound(t, [fx => mergeMain(fx, { forked: true, resolve: f => {
+    f.repo.git("checkout", "--ours", "--", source);
+    f.repo.git("checkout", "--theirs", "--", mainSource);
+  } })],
+    { workerOwned: true, seed });
+  const git = run.repo.git;
+  assert.equal(git("rev-parse", `HEAD:${source}`), git("rev-parse", `${run.start}:${source}`), "positive control: the diff from the start omits it");
+  const refusal = run.rows.find(row => row.step === "fix.commit_refused");
+  assert.deepEqual([refusal?.reason, refusal?.detail], ["affected-suite-red", `${mainGuard} :: main's edit of the shared source`]);
+  assert.deepEqual(run.pushes, []);
+});
+
 /** A repository whose branch holds the pull request and whose origin/main moved, for reading the split itself. */
 function repository(t: TestContext) {
   const repo = gitRepo({ scope: t, branch: "pull-request" });
@@ -98,7 +115,12 @@ test("W1-T17260 criterion 3: a file resolved to main's own version stays judged 
   const head = repo.git("rev-parse", "HEAD");
   assert.equal(repo.git("rev-parse", "HEAD:src/a.ts"), repo.git("rev-parse", `${main}:src/a.ts`), "positive control: main's text won");
   assert.deepEqual(await fix.fixRoundOwnPaths(git, start, head, await changed(start, head)),
-    { own: ["src/a.ts"], tests: ["test/own.test.ts"], fromMain: 2 });
+    { own: ["src/a.ts"], tests: ["test/own.test.ts"], fromMain: 2, merged: main });
+  repo.git("reset", "-q", "--hard", start);
+  repo.git("merge", "-q", "--no-ff", "-X", "ours", "-m", "fix(ci): keep the pull request's side", "origin/main");
+  const ours = repo.git("rev-parse", "HEAD");
+  assert.deepEqual(await fix.fixRoundOwnPaths(git, start, ours, await changed(start, ours)),
+    { own: ["src/a.ts"], tests: ["test/own.test.ts"], fromMain: 2, merged: main }, "a file kept on the pull request's side is judged though the diff omits it");
 });
 
 test("W1-T17260 criterion 3: the pull request's own suites that main's code reaches run first, and main's suites stay with CI", t => {
@@ -116,6 +138,9 @@ test("W1-T17260 criterion 3: the pull request's own suites that main's code reac
   const tracked = Object.keys(files).join("\0");
   const changed = ["src/resolved.ts", "src/landed.ts", "test/main.test.ts"];
   const round = { own: ["src/resolved.ts"], tests: ["test/own.test.ts", "test/own-elsewhere.test.ts"], fromMain: 2 };
+  assert.deepEqual(fix.fixRoundSuites(dir, tracked, changed, round), ["test/own.test.ts", "test/imports-resolved.test.ts"]);
+  // One that also reads the resolved file comes before an unrelated suite that sorts ahead of it.
+  writeFileSync(join(dir, "test/own.test.ts"), 'import "#src/resolved.js";');
   assert.deepEqual(fix.fixRoundSuites(dir, tracked, changed, round), ["test/own.test.ts", "test/imports-resolved.test.ts"]);
   assert.deepEqual(fix.fixRoundSuites(dir, tracked, changed, { ...round, own: [], tests: [] }), [], "nothing of its own, nothing to run");
   assert.deepEqual(fix.fixRoundSuites(dir, tracked, changed, { own: changed, tests: [], fromMain: 0 }),
