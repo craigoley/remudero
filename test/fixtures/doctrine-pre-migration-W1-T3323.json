@@ -28,9 +28,11 @@
     {
       "id": "every-proof-needs-a-dialect-prefix-unit-test-or-grep-a-bare-titl",
       "headline": "EVERY proof needs a dialect prefix — `unit test:` or `grep:`. A bare title is PROSE and never\n  executes.",
-      "bodyBytes": 1513,
-      "bodySha256": "ed1189140a83c60481315cc09ae268ce06e9beb10a79fcf2a2e68d4e7dbe22f6",
-      "meaningHash": "f067c0ac8dc0cdc5e6584ba0b7d3d5540e7d1f706a21bfb18a53d493ddd07294"
+      "bodyBytes": 1703,
+      "bodySha256": "ef2491bfd69194fbd88aeeba7971dc903f422cd679632b2ed5e6692ead908128",
+      "meaningHash": "f067c0ac8dc0cdc5e6584ba0b7d3d5540e7d1f706a21bfb18a53d493ddd07294",
+      "refrozenAt": "2026-12-17",
+      "refrozenReason": "W1-T16720: name grep-absent, which the executor already runs, as the proof form for a removal; the headline and what the rule asks for are unchanged."
     },
     {
       "id": "a-unit-test-title-is-matched-as-a-literal-substring-after-escapi",
