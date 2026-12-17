@@ -166,6 +166,16 @@ const DECLARED: readonly Declared[] = [
       "Parent-denial assertions explicitly skip uid 0, which bypasses permissions; teardown restores modes.",
   },
   {
+    kind: "chmod", file: "infra/making-an-owned-tree-writable-never-follows-a-swapped-in-symlink.test.ts", key: "0o444", count: 1,
+    reason: "W1-T13942: read-only seed files reproduce the tree that repair must remove.",
+  },
+  {
+    kind: "chmod", file: "infra/making-an-owned-tree-writable-never-follows-a-swapped-in-symlink.test.ts", key: "0o555", count: 2,
+    reason:
+      "W1-T13942: the symlink target exposes any unintended permission change, and the owned directories need repair. " +
+      "The first removal is forced to fail under every uid, and teardown restores surviving directory modes.",
+  },
+  {
     kind: "chmod", file: "routing/model-canary-private-replay.cli.test.ts", key: "0o600", count: 3,
     reason:
       "The replay fixtures create private JSON/SQLite inputs and restore the supported owner mode " +
