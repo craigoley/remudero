@@ -8,6 +8,7 @@ import { reviewCommand, type ReviewCommandDeps, type ReviewCommandHost } from "#
 import type { Config } from "#src/lib/config.js";
 import { DEFAULT_RISK, parseTasksFromYaml } from "#src/lib/plan.js";
 import { parseAcceptanceBlock, resolvePlanCriteriaAtHeadAsync } from "#src/lib/review.js";
+import { readPullRequestNamedTaskHold, readTaskDispatchHold, type TaskDispatchHoldSources } from "#src/lib/task-dispatch-hold.js";
 import { UNTASKED_REVIEW_BUDGET_USD } from "#src/lib/tick-read-worker.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
@@ -74,6 +75,16 @@ async function review(id: string, options: {
   }
 }
 
+/** Posting a pass and arming it both read the hold again from the live pull row, whose branch still names the id. */
+async function postedHold(id: string, sources: Partial<TaskDispatchHoldSources> = {}, trailer?: string) {
+  const { reading } = await readPullRequestNamedTaskHold(`https://github.com/craigoley/remudero/pull/${PR}`,
+    { stateDir: "/nonexistent/state", readMainPlan: async () => ({ byId: new Map() }),
+      lookup: async () => ({ outcome: "absent" }), ...sources },
+    async () => ({ body: ACCEPTANCE + (trailer === undefined ? "" : `\nRemudero-Task: ${trailer}`),
+      head: { ref: `run-${id}-1797494324234`, sha: HEAD } }), () => false);
+  return reading;
+}
+
 test("W1-T16664 criterion 1: an absent nonminted branch id gets body criteria and untasked defaults", async () => {
   for (const catalog of [undefined, "absent"] as const) {
     const result = await review("ad-hoc-repair", { catalog });
@@ -97,6 +108,7 @@ test("W1-T16664 criterion 1: an absent nonminted branch id gets body criteria an
     assert.equal(ignored[0].branch_task_id, "ad-hoc-repair");
     assert.equal(ignored[0].reason, "absent-nonminted-branch-id");
   }
+  assert.deepEqual(await postedHold("ad-hoc-repair"), { outcome: "clear" }, "posting the pass does not bring the id back as a hold");
 });
 
 test("W1-T16664 criterion 2: missing minted and trailer-declared ids still refuse and publish the unread hold", async () => {
@@ -114,7 +126,12 @@ test("W1-T16664 criterion 2: missing minted and trailer-declared ids still refus
     assert.equal(result.rows.find(row => row.step === "review.semantic_setup_refused")?.reason,
       "head-task-metadata-unavailable");
     assert.equal(result.rows.some(row => row.step === "review.branch_task_id_ignored"), false);
+    assert.deepEqual(await postedHold(id, {}, trailer), { outcome: "unread", taskId: trailer ?? id,
+      reason: "no plan at origin/main and no ops catalog holds it" });
   }
+  assert.equal((await readTaskDispatchHold("ad-hoc-repair", { stateDir: "/nonexistent/state", headRefName: "run-ad-hoc-repair-1",
+    readMainPlan: async () => ({ byId: new Map() }), lookup: async () => ({ outcome: "absent" }) })).outcome, "unread",
+  "a caller that names the id itself, with no pull request body to show it has no trailer, still holds");
 });
 
 test("W1-T16664 criterion 3: held branch ids retain their record and an unreadable catalog retains its hold", async () => {
@@ -148,4 +165,16 @@ test("W1-T16664 criterion 3: held branch ids retain their record and an unreadab
   assert.equal(unread.holds[0].source, "task catalog");
   assert.equal(unread.pending, 0);
   assert.equal(unread.rows.some(row => row.step === "review.branch_task_id_ignored"), false);
+  const heldRecord = { dispatch_hold: true };
+  for (const [sources, expected] of [
+    [{ readMainPlan: async () => ({ byId: new Map([["ad-hoc-repair", heldRecord]]) }) }, "held"],
+    [{ lookup: async () => ({ outcome: "found", task: heldRecord }) }, "held"],
+    [{ lookup: async () => ({ outcome: "found", task: {} }) }, "clear"],
+    [{ lookup: async () => ({ outcome: "found", task: {}, lastGood: { refusal: "ref_moved" } }) }, "unread"],
+    [{ lookup: async () => ({ outcome: "unreadable", reason: "ops-ref_moved" }) }, "unread"],
+    [{ lookup: async () => { throw new Error("HTTP 502"); } }, "unread"],
+    [{ readMainPlan: async () => { throw new Error("no origin/main"); } }, "unread"],
+  ] as const satisfies ReadonlyArray<readonly [Partial<TaskDispatchHoldSources>, string]>) {
+    assert.equal((await postedHold("ad-hoc-repair", sources)).outcome, expected);
+  }
 });

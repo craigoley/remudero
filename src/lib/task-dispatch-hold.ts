@@ -5,7 +5,7 @@ import { defaultGitRunnerAsync, loadPlanAtRefAsync, type KeepsUnseenDependency }
 import { readOpsCatalogSnapshotAsync } from "./ops-catalog-source.js";
 import { planDestinationRepository } from "./plan-destination.js";
 import { ghJsonAsync } from "./github-transport.js";
-import { extractTaskTrailerId, isPlanOnlyFilingPr, resolveReviewTaskId, usesUntaskedReviewMetadata } from "./untasked-review.js";
+import { extractTaskTrailerId, isPlanOnlyFilingPr, resolveReviewTaskId, TASK_ID_SHAPE, usesUntaskedReviewMetadata } from "./untasked-review.js";
 import { readLedgerUnionRawLinesAsync } from "./ledger-union.js";
 import { createPlanFilingFileCache, hydratePlanFilingFilesSteps, type GhApiFetcher, type GhReadSteps } from "./open-prs-rest.js";
 
@@ -155,6 +155,15 @@ function targetsRepo(taskRepo: string | undefined, subject: string): boolean {
 }
 
 export async function readTaskDispatchHold(taskId: string | undefined, sources: TaskDispatchHoldSources): Promise<TaskHoldReading> {
+  const read = await readCatalogedTaskHold(taskId, sources);
+  return read.outcome === "absent"
+    ? { outcome: "unread", taskId: read.taskId, reason: "no plan at origin/main and no ops catalog holds it" } : read;
+}
+
+/** {@link readTaskDispatchHold}'s read, with `absent` kept apart: every plan and the ops catalog were read, and none
+ *  holds the id. A plan or catalog that could not be read is `unread`, never `absent`. */
+async function readCatalogedTaskHold(taskId: string | undefined,
+  sources: TaskDispatchHoldSources): Promise<TaskHoldReading | { outcome: "absent"; taskId: string }> {
   // The review lane's own untasked classification: no trailer, `PR-<n>`, the unfiled sentinel, or a generated lane's
   // correlation id on its own run branch names no filed task, so it reviews and arms as today. Every other id is a
   // task, whatever its shape (`W1-T12e`, `NEW-1a`), and a lane's private key (`dep-review-PR<n>`) is not exempt: a
@@ -188,7 +197,7 @@ export async function readTaskDispatchHold(taskId: string | undefined, sources: 
     return { outcome: "unread", taskId, reason: `the ops catalog lookup threw: ${String((error as Error)?.message ?? error)}` };
   }
   if (found.outcome === "unreadable") return { outcome: "unread", taskId, reason: found.reason };
-  if (found.outcome === "absent") return { outcome: "unread", taskId, reason: "no plan at origin/main and no ops catalog holds it" };
+  if (found.outcome === "absent") return { outcome: "absent", taskId };
   if (found.lastGood !== undefined) return { outcome: "unread", taskId, reason: `served from the last good ops snapshot (${found.lastGood.refusal})` };
   return found.task.dispatch_hold === true ? { outcome: "held", taskId } : { outcome: "clear" };
 }
@@ -322,7 +331,8 @@ export interface PullRequestTaskHold {
 }
 
 /** W1-T14902: THE hold lookup for a pull request: the task the live PR names, read fresh at act time, through the one
- *  hold reader. An unreadable pull row reads unread (an unread hold holds); an untasked PR reads clear. */
+ *  hold reader. An unreadable pull row reads unread (an unread hold holds); an untasked PR reads clear. W1-T16664: so
+ *  does one whose only id is its run branch's, not minted-shaped and held by no catalog: the review judged it untasked. */
 export async function readPullRequestNamedTaskHold(prUrl: string | undefined, sources: Omit<TaskDispatchHoldSources, "headRefName" | "repository">,
   read: PullRowRead = freshPullRowRead, planOnlyFiling: PlanOnlyFilingRead): Promise<PullRequestTaskHold> {
   let subject: PullRequestTaskSubject;
@@ -333,8 +343,11 @@ export async function readPullRequestNamedTaskHold(prUrl: string | undefined, so
   }
   if (subject.untasked) return { reading: { outcome: "clear" }, snapshot: subject.snapshot };
   const target = pullRequestOfUrl(prUrl)!;
-  return { reading: await readTaskDispatchHold(subject.taskId, { ...sources, repository: { owner: target.owner, repo: target.repo },
-    headRefName: subject.headRefName }), snapshot: subject.snapshot };
+  const named = { ...sources, repository: { owner: target.owner, repo: target.repo }, headRefName: subject.headRefName };
+  const branchOnlyUnminted = extractTaskTrailerId(subject.snapshot.body) === undefined && !TASK_ID_SHAPE.test(subject.taskId ?? "");
+  if (!branchOnlyUnminted) return { reading: await readTaskDispatchHold(subject.taskId, named), snapshot: subject.snapshot };
+  const held = await readCatalogedTaskHold(subject.taskId, named);
+  return { reading: held.outcome === "absent" ? { outcome: "clear" } : held, snapshot: subject.snapshot };
 }
 
 /** The ops catalog's fresh answer for `taskId`: no destination is absent (no ops catalog to hold it), and a refused
