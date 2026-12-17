@@ -481,7 +481,7 @@ import {
 } from "./refusal-amendment.js";
 import { landTaskFilesAsync, landingIdentity, stagedTaskFiles, type LandTaskFilesOpts } from "./feedback-landing.js";
 import { withPlanPrRefusalMemo } from "./plan-pr-refusal-memo.js";
-import { PARKED_PR_REMEDY_STEP, openEscalationRelease, actOnParkedPr, designHoldCoverage, heldFollowUpOf, heldFollowUpParents, heldFollowUpsOfTaskText, heldRebuildOf, heldRebuildsOfTaskText, parkedPrFacts, parkedPrRemedy, planPreflightRefusalChecks, planRoundExhaustedRemedy, boundOpsShard, opsMainMovedSince, readOpsShardAtBoundCommit, readParkedPrShard, remedyStalledCriterion, standDownHoldRemedied, standDownHoldRemedy, takeParkedPrRemedy, type HeldFollowUp, type HeldRebuild, type OpsBoundShard, type ParkedPrHost, type ParkedPrTarget } from "./parked-pr-remedy.js";
+import { PARKED_PR_REMEDY_STEP, openEscalationRelease, actOnParkedPr, designHoldCoverage, heldFollowUpOf, heldFollowUpParents, heldFollowUpsOfTaskText, heldRebuildOf, heldRebuildsOfTaskText, parkedPrFacts, parkedPrRemedy, planPreflightRefusalChecks, planRoundExhaustedRemedy, boundOpsShard, opsMainMovedSince, readOpsShardAtBoundCommit, readParkedPrShard, remedyStalledCriterion, standDownHoldRemedied, standDownHoldRemedy, takeParkedPrRemedy, type HeldFollowUp, type HeldRebuild, type OpsBoundShard, type ParkedPrHost, type ParkedPrObserved, type ParkedPrTarget } from "./parked-pr-remedy.js";
 
 /** W1-T6434: the bounded, already-scrubbed view of a preserved fix-owner patch. */
 export interface PriorPartialWork {
@@ -17389,16 +17389,29 @@ async function proposeStallAmendment(pr: OpenPrView, criterion: string, rounds: 
   }
 }
 
+function observeParkedPr(pr: OpenPrView, redChecks: readonly string[], disposition: Disposition,
+  deps: Pick<SweepDeps, "actionable" | "escalate">, readOpenEscalations: () => Promise<OpenIssue[]>): ParkedPrObserved {
+  return { bodyDigest: prBodyDigest(pr.body), redChecks,
+    refusalLine: (check) => pr.ciFailures?.find(failure => failure.name === check)?.statusDescription,
+    ...((deps.actionable?.(disposition, pr) ?? true)
+      ? { escalate: (text, remediesTried) => deps.escalate(pr, text,
+        { ...renderClarificationQuestion(pr, text, pr.strikeHistory ?? []), ...(remediesTried?.length ? { remediesTried } : {}) }) } : {}),
+    issueOpen: async () => (await readOpenEscalations()).some(issue => escalationHeadSha(issue.body) === pr.headSha &&
+      matchDuplicateEscalation({ ...fixEscalationDedupKey(escalationTaskIdFor(pr), pr.prUrl, pr.headSha, false, false), cause: undefined }, [issue]) !== undefined) };
+}
+
 /**
  * W1-T12710: before a fix round, the criterion that did not move in `fix.stallRounds` rounds gets the first remedy it
  * has not had: a stronger worker, then an acceptance amendment proposal, then one operator question. Each is one
  * `fix.stall_remedy` row. After every remedy, no round runs for it until the operator answers.
  */
 async function takeStallRemedy(pr: OpenPrView, ledgerLines: readonly Record<string, unknown>[], policy: SweepPolicy,
-  deps: Pick<SweepDeps, "ledgerPath" | "runId" | "appendLine" | "escalate" | "draftRefusalAmendments" | "readTaskContractRevision" | "dryRun" | "parkedPr" | "now">,
+  deps: Pick<SweepDeps, "ledgerPath" | "runId" | "appendLine" | "escalate" | "draftRefusalAmendments" | "readTaskContractRevision" | "dryRun" | "parkedPr" | "now" | "actionable">,
+  readOpenEscalations: () => Promise<OpenIssue[]>,
 ): Promise<{ kind: "dispatch"; stallRemedy?: NonNullable<FixDispatchEvidence["stallRemedy"]> } | { kind: "hold"; reason: string }> {
   if (deps.dryRun) return { kind: "dispatch" };
-  const currentRed = [...redCheckNames(pr).filter(r => !r.startsWith("review:")), ...pr.unmetCriteria.map(c => `review:${c.claim}`)];
+  const redChecks = redCheckNames(pr).filter(r => !r.startsWith("review:"));
+  const currentRed = [...redChecks, ...pr.unmetCriteria.map(c => `review:${c.claim}`)];
   const input = buildFixProgressInput({ taskId: fixLedgerTaskIdFor(pr), prNumber: pr.prNumber, headSha: pr.headSha, currentRed,
     ledger: ledgerLines, pendingChecks: pr.pendingRequiredChecks });
   const threshold = policy.fixStallRounds ?? DEFAULT_FIX_STALL_ROUNDS;
@@ -17419,6 +17432,7 @@ async function takeStallRemedy(pr: OpenPrView, ledgerLines: readonly Record<stri
   const parkedHost = deps.parkedPr;
   const parked = parkedHost && (async () => (await remedyStalledCriterion(pr, criterion, stalledOn, ledgerLines, parkedHost,
     { runId: deps.runId, ledgerTaskId: escalationTaskIdFor(pr), nowIso: deps.now ? clockFromMillisFn(deps.now).iso() : systemClock.iso(),
+      observed: observeParkedPr(pr, redChecks, "refused-escalate", deps, readOpenEscalations),
       append: (row) => (deps.appendLine ?? appendLedger)(deps.ledgerPath, row) })));
   for (;;) {
     const next = nextStallRemedy(tried, { fixModelOrder: policy.fixModelOrder ?? DEFAULT_FIX_MODEL_ORDER });
@@ -18907,6 +18921,10 @@ async function reviewerCodeRequeue(
     }
   }
   if (delivered === undefined) return undefined;
+  // Preserve the owner's passing review. A requeue that already posted pending still needs a review.
+  if (isOwnerMergeOnlyHead(pr.headRefName) && delivered.state === "success" && (!requeued || pr.reviewState !== "pending")) {
+    return undefined;
+  }
   const codeSha = delivered.reviewer_code_sha;
   if (!requeued) {
     const code = await advance.judge(codeSha);
@@ -31708,13 +31726,7 @@ async function runSweepPinned(
       // W1-T13361: the remedy's row records this head's body and red checks, so a fix-on-pr that dispatches nothing is not
       // taken again while they stand; with no remedy left one needs-human issue is opened. A pass that may not escalate
       // (a light pass) records and compares too, and leaves the issue to a full pass.
-      const observed = { bodyDigest: prBodyDigest(pr.body), redChecks: facts.redChecks,
-        refusalLine: (check: string) => pr.ciFailures?.find(failure => failure.name === check)?.statusDescription,
-        ...((deps.actionable?.(disposition, pr) ?? true)
-          ? { escalate: (text: string, remediesTried?: ReadonlyArray<{ remedy: string; count: number }>) => deps.escalate(pr, text,
-            { ...renderClarificationQuestion(pr, text, pr.strikeHistory ?? []), ...(remediesTried?.length ? { remediesTried } : {}) }) } : {}),
-        issueOpen: async () => (await readOpenEscalations()).some(issue => escalationHeadSha(issue.body) === pr.headSha &&
-          matchDuplicateEscalation({ ...fixEscalationDedupKey(escalationTaskIdFor(pr), pr.prUrl, pr.headSha, false, false), cause: undefined }, [issue]) !== undefined) };
+      const observed = observeParkedPr(pr, facts.redChecks, disposition, deps, readOpenEscalations);
       const parked = await actOnParkedPr(pr, decision, facts, ledgerLines, deps.parkedPr, { runId: deps.runId, ledgerTaskId: escalationTaskIdFor(pr), nowIso: clockFromMillisFn(() => now).iso(),
         cause, text: reason, append: (row) => appendLine(deps.ledgerPath, row), observed, ...parkedPrLiveHead(deps, pr) });
       parkedBlockerByPr.set(pr.prNumber, parked.blocker);
@@ -33871,7 +33883,7 @@ async function runSweepPinned(
               const canRetryScope = retryPaths !== undefined && roundHold?.hold === "NEEDS_SCOPE" && !proofRepairActive;
               if (!planOnlyRoute && !canRetryScope && standDownForPriorRound(roundHold)) break;
               if (!planShardRepairDue && !proofRepairFlagRung && !await askProgress()) break;
-              const stall = planShardRepairDue || proofRepairFlagRung ? undefined : await takeStallRemedy(pr, ledgerLines, policy, deps);
+              const stall = planShardRepairDue || proofRepairFlagRung ? undefined : await takeStallRemedy(pr, ledgerLines, policy, deps, readOpenEscalations);
               if (stall?.kind === "hold") {
                 acted = false;
                 standDownReason = stall.reason;

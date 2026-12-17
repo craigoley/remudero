@@ -211,8 +211,9 @@ const workerProofIo = {
 };
 
 type FixPreflightRefusal = { reason: "typecheck-red" | "affected-suite-red"; detail: string };
-type FixPreflightResult = { unconfirmed?: string[] } & (
+type FixPreflightResult = { unconfirmed?: string[]; reapplicable_heads?: string[] } & (
   { outcome: "passed"; suites: number } | { outcome: "skipped"; reason: string }
+  | { outcome: "head-moved"; moved_head_sha: string; reason: string; suites_ran: number }
   | { outcome: "partial"; reason: string; suites_selected: number; suites_ran: number; first_left_to_ci: string }
   | ({ outcome: "refused" } & FixPreflightRefusal));
 
@@ -344,7 +345,9 @@ async function fixSuiteTap(root: string, suite: string, remaining: () => number,
 
 /** Typecheck the exact push candidate, then compare failures against a separate checkout of the start head. */
 async function checkFixRoundPreflight(worktree: string, start: string, head: string, onSuitesStart: (count: number) => void,
-  budgetMs?: number, scopeTypecheck?: PartialRepairTypecheck, typecheckPorts: MergedTypecheckPorts = {}): Promise<FixPreflightResult> {
+  headGuard: { branch: string; startHead: string; unread: (reason: string) => void },
+  budgetMs?: number, scopeTypecheck?: PartialRepairTypecheck, typecheckPorts: MergedTypecheckPorts = {},
+): Promise<FixPreflightResult> {
   // A stripped scope repair already compares the publishable tree with the worker's full candidate.
   const typecheck = scopeTypecheck ?? await typecheckPartialRepair(worktree, head, typecheckPorts);
   if (typecheck.outcome === "fails") return { outcome: "refused", reason: "typecheck-red", detail: typecheck.text };
@@ -375,7 +378,33 @@ async function checkFixRoundPreflight(worktree: string, start: string, head: str
   const unconfirmed: string[] = [];
   let selected: readonly string[] = [];
   let ran = 0;
-  const confirmationFields = () => unconfirmed.length > 0 ? { unconfirmed } : {};
+  let completed = 0;
+  const cleanHeads = new Set<string>();
+  const movedHead = async (): Promise<Extract<FixPreflightResult, { outcome: "head-moved" }> | undefined> => {
+    try {
+      const tip = (await git(worktree, ["ls-remote", "origin", `refs/heads/${headGuard.branch}`])).split(/\s/)[0];
+      if (!tip) throw new Error("the remote branch has no readable head");
+      const startHead = headGuard.startHead;
+      if (tip === startHead || tip === head || cleanHeads.has(tip)) return undefined;
+      // ls-remote does not transfer objects. Fetch this exact tip before asking about ancestry or its merge tree.
+      await git(worktree, ["fetch", "--no-tags", "--quiet", "origin", tip]);
+      const exitOne = (error: unknown): false => {
+        if ((error as { code?: unknown }).code === 1) return false;
+        throw error;
+      };
+      const descends = await git(worktree, ["merge-base", "--is-ancestor", startHead, tip]).then(() => true, exitOne);
+      const clean = descends && await git(worktree, ["merge-tree", "--write-tree", head, tip]).then(() => true, exitOne);
+      if (clean) { cleanHeads.add(tip); return undefined; }
+      return { outcome: "head-moved", moved_head_sha: tip, suites_ran: completed,
+        reason: descends ? "the round's commit conflicts with the moved head" : "the moved head rewrote the round's start history" };
+    } catch (error) {
+      // An unreadable head or merge probe supplies no evidence of supersession; keep the existing fail-open policy.
+      headGuard.unread(String((error as Error)?.message ?? error).slice(0, 500));
+      return undefined;
+    }
+  };
+  const confirmationFields = () => ({ ...(unconfirmed.length > 0 ? { unconfirmed } : {}),
+    ...(cleanHeads.size > 0 ? { reapplicable_heads: [...cleanHeads] } : {}) });
   try {
     const changed = (await git(worktree, ["diff", "--name-only", "--no-renames", "-z", start, head, "--", "src", "scripts", "bin", "test"]))
       .split("\0").filter(path => /\.(?:ts|mts|mjs|js|cjs)$/.test(path));
@@ -400,7 +429,10 @@ async function checkFixRoundPreflight(worktree: string, start: string, head: str
     let unmeasured: string | undefined;
     for (const [index, suite] of suites.entries()) {
       ran = index;
+      const moved = await movedHead();
+      if (moved) return moved;
       const tap = await fixSuiteTap(candidate, suite, remaining, signal);
+      completed = index + 1;
       if (!/^# tests [1-9]\d*$/m.test(tap)) {
         unmeasured ??= `${suite} did not report a completed test run`;
         continue;
@@ -414,6 +446,8 @@ async function checkFixRoundPreflight(worktree: string, start: string, head: str
       }
       baseline ??= await checkout("start", start);
       if (!existsSync(join(baseline, suite))) continue;
+      const movedBeforeBaseline = await movedHead();
+      if (movedBeforeBaseline) return movedBeforeBaseline;
       const baseTap = await fixSuiteTap(baseline, suite, remaining, signal);
       if (!/^# tests [1-9]\d*$/m.test(baseTap)) {
         unmeasured ??= `${suite} did not report a completed test run at the round start`;
@@ -427,6 +461,8 @@ async function checkFixRoundPreflight(worktree: string, start: string, head: str
       if (regressed.length === 0) continue;
 
       unconfirmed.push(suite);
+      const movedBeforeRetry = await movedHead();
+      if (movedBeforeRetry) return movedBeforeRetry;
       const retryTap = await fixSuiteTap(candidate, suite, remaining, signal);
       const retryFailures = /^# tests [1-9]\d*$/m.test(retryTap) ? failingTestsFromTap(retryTap, candidate) : [];
       const confirmed = regressed.find(test => retryFailures.some(retry => retry.title === test.title && retry.fileLevel === test.fileLevel));
@@ -1078,14 +1114,15 @@ function renderEscalationEvidence<T>(items: readonly T[], format: (item: T) => s
 
 /**
  * Identify a live head moved by another actor (W1-T296). Compare against the last SHA this
- * invocation pushed, which remains ours across CI waits. The first round lacks a reference.
+ * invocation pushed across CI waits, or the round's start head during its commit preflight.
  * An unreadable live head abstains and leaves the caller's fail-open policy in effect.
  */
 function branchAuthorshipStandDownReason(
   rungOwnHeadSha: string | undefined,
   liveHead: LiveHeadResult,
+  reference: "this rung last pushed" | "this round started from" = "this rung last pushed",
 ): { reason: string; headSha: string; author: string } | undefined {
-  if (rungOwnHeadSha === undefined) return undefined; // first round: nothing to compare against yet
+  if (rungOwnHeadSha === undefined) return undefined; // no reference to compare against yet
   if (!liveHead.ok || !liveHead.headSha) return undefined; // unreadable: fail open, exactly as before this check existed
   if (liveHead.headSha === rungOwnHeadSha) return undefined; // still the rung's own head
   const author = liveHead.author ?? "unknown author";
@@ -1094,7 +1131,7 @@ function branchAuthorshipStandDownReason(
     author,
     reason:
       `branch moved by a non-rung push — head is now ${liveHead.headSha} (author: ${author}), not the ` +
-      `${rungOwnHeadSha} this rung last pushed`,
+      `${rungOwnHeadSha} ${reference}`,
   };
 }
 
@@ -3101,6 +3138,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
   };
   const {
     formerBoundStandIn,
+    branchAuthorshipStandDownReason,
     fixRungStandDownReason,
     resolveClearedEscalation,
     strikeRegimeForDispatch,
@@ -5992,6 +6030,8 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       (publishedHead === priorHeadSha ? priorHeadSha : roundBase.baseSha);
     const roundStartHeadSha = roundBase.advanced && publishedHead === priorHeadSha ? priorHeadSha // proven unpublished
       : scopeMergeStartSha ?? roundBase.baseSha; // W1-T14138: may already be on the PR, so re-pushing it is no push
+    // Compare published PR heads, not a retained private worktree commit whose publication read failed.
+    const preflightStartHead = publishedHead ?? scopeMergeStartSha ?? currentPrHeadSha;
     const pushedByThisRound = (sha: string | undefined): boolean => sha !== undefined && sha !== roundStartHeadSha;
     recordFixLearningsShadow(); // W1-T14138: only now is this iteration a worker round (no adopt, supersede or up-to-date)
     const fixRoundStartedAtMs = systemClock.now();
@@ -6614,6 +6654,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     sessionToResume = fixResult.sessionId;
     previousForResume = fixResult;
     let preflightRefusal: FixPreflightRefusal | undefined;
+    let preflightStandDown: FixRungOutcome | undefined;
     let commitPreflight: (FixPreflightResult & { start_head_sha: string; head_sha: string }) | undefined;
     const logCommitRefusal = () => {
       const scopeAmendment = scopeAmendmentFromFixReport(fixReport);
@@ -6730,9 +6771,23 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       if (!head || head === start) return false;
       const result = await checkFixRoundPreflight(opts.worktreePath, start, head,
         suiteCount => deps.log("fix.preflight_started", { round_id: roundId, suite_count: suiteCount, head_sha: head, start_head_sha: start }),
+        { branch: opts.branch, startHead: preflightStartHead,
+          unread: reason => deps.log("fix.gate_read_error", { site: "rung.preflight", read: "remote_head_reapply", round_id: roundId, reason }) },
         opts.fixPreflightBudgetMs,
         scopeTypecheck, opts.partialRepairTypecheck);
       commitPreflight = { ...result, start_head_sha: start, head_sha: head };
+      if (result.outcome === "head-moved") {
+        const foreign = branchAuthorshipStandDownReason(preflightStartHead, { ok: true, headSha: result.moved_head_sha }, "this round started from")!;
+        const reason = `${foreign.reason}; ${result.reason}`;
+        deps.log("fix.stood_down", { site: "rung.preflight", round_id: roundId, strike: attempt, head_sha: head,
+          moved_head_sha: foreign.headSha, reason });
+        deps.log("fix.strike_refunded", { strike: attempt, head_sha: priorHeadSha, reason, moved_head_sha: foreign.headSha });
+        logFixDone(undefined, "stood_down", undefined, { fix_outcome: "NOT_LANDED", worker_fix_outcome: outcome?.kind ?? "unstated",
+          reason, moved_head_sha: foreign.headSha });
+        deps.say(`fix rung: standing down during commit preflight — ${reason}`);
+        preflightStandDown = finish({ outcome: "stood_down", review, strikes: unlandedStrikes(), retriggers, reason, standDownReason: reason });
+        return true;
+      }
       if (result.outcome === "skipped") deps.say(`fix rung: commit preflight skipped — ${result.reason}`);
       if (result.outcome === "partial") deps.say(`fix rung: commit preflight partial — ${result.reason}; ran ${result.suites_ran} of ` +
         `${result.suites_selected} suite(s), ${result.first_left_to_ci} onward left to CI`);
@@ -7130,6 +7185,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       };
       const kept = await keepDesignDiff();
       if (kept.assertionRefusal) return kept.assertionRefusal;
+      if (preflightStandDown) return preflightStandDown;
       if (preflightRefusal) continue;
       // W1-T13046: the hold names what it covers, so the sweep splits those criteria out or rebuilds, never all of them.
       deps.log("fix.needs_design", { reason: fixAction.reason, head_sha: priorHeadSha, contract_revision: currentContractRevision,
@@ -7384,6 +7440,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       }
       const repairedHead = await pushScopeRepair();
       if (typeof repairedHead === "object") return repairedHead;
+      if (preflightStandDown) return preflightStandDown;
       if (preflightRefusal) continue;
       if (renameRefusal) {
         refuseRename(renameRefusal);
@@ -7547,7 +7604,10 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       continue;
     }
     if (await refuseRemovedProofAssertionsForNextStrike(expectedHeadShaForPush)) continue;
-    if (await refuseRedCandidate(expectedHeadShaForPush)) continue;
+    if (await refuseRedCandidate(expectedHeadShaForPush)) {
+      if (preflightStandDown) return preflightStandDown;
+      continue;
+    }
     let landing: FixRoundLanding = { landed: false, outcome: "failed", reason: "the push did not return" };
     try {
       const priorHeadSha = opts.guardRoundHead && fixHarnessOwnsGit && ownedSessionPushGuard === undefined ? roundPushBaseSha : undefined;
