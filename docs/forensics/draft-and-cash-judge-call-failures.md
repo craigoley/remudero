@@ -22,6 +22,13 @@ from local `origin/main`, so its three document grep proofs do not already pass 
 The retained production ledger is outside this worker's permitted read access. It was not read.
 Consequently, this audit cannot supply failure counts, medians, or a provider root cause.
 
+The per-arm failure-share acceptance criterion remains unmet: the staged runtime extract needed
+to join assignments to terminal calls was not supplied. Assignment counts from the read models
+cannot provide either the failure numerator or the terminal-call denominator. Treating missing
+terminal rows as zero, or inventing a UTC window, would misstate the measurement. The evidence
+availability class is therefore unresolved until an authorized extract or verified aggregate is
+provided; no local source test can establish a historical runtime rate.
+
 | Lane | Reported arm | Joined failures / terminal calls | Failure share |
 | --- | --- | --- | --- |
 | inbox-draft | cash Haiku | unavailable | unknown |
@@ -182,3 +189,7 @@ replay the actual draft choices, comparing their recorded posteriors, costs and 
 with failed-call diagnostics. That would distinguish intentional cheap-arm exploration,
 row-order fallback and provider failure before proposing a routing change. No threshold or
 provider configuration is changed by this source audit.
+
+## Follow-ups
+
+task: Stage an authorized assignment/terminal extract with a declared UTC window, then compute the per-arm joined counts and shares.
