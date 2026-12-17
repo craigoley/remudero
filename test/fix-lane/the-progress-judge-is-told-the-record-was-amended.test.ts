@@ -193,12 +193,13 @@ describe("the fix progress judge is told that the task record was amended after 
     assert.deepEqual({ ...released, signals: without(released.signals, "recordAmendedAfterRounds") }, plain);
   });
 
-  test("W1-T17083 criterion 4: a redesign answer still holds the released pull request", async () => {
+  test("W1-T17083 criterion 4: a redesign answer sends the released pull request one fix round", async () => {
+    // W1-T17185: this answer held the released head until then, so the amended record was never tried.
     const { rows, state } = await releasedBySweep(changeApproach);
-    const held = rows.findLast(row => row.step === "sweep.disposed" && row.pr_number === PR);
-    assert.equal(held?.head_sha, RELEASED);
-    assert.equal(held?.disposition, "refused-escalate");
-    assert.ok(String(held?.reason).startsWith(`${NEW_FINDINGS_REDESIGN_REASON} — 2 round(s)`), String(held?.reason));
-    assert.equal(state.dispatched, 0);
+    const disposed = rows.findLast(row => row.step === "sweep.disposed" && row.pr_number === PR);
+    assert.equal(disposed?.head_sha, RELEASED);
+    assert.notEqual(disposed?.disposition, "refused-escalate");
+    assert.ok(!String(disposed?.reason).startsWith(NEW_FINDINGS_REDESIGN_REASON), String(disposed?.reason));
+    assert.equal(state.dispatched, 1);
   });
 });
