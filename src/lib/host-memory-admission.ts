@@ -277,6 +277,8 @@ export interface AdmissionRequest {
   /** W1-T15397: the run child's lane (run-child-reservation.ts passes it), so the distance-to-merge shadow row names
    *  which advisory lane held a place. Decides nothing. */
   lane?: string;
+  /** W1-T17259: wait in the queue under this class's weight. The reservation, estimate and mode stay `workerClass`'s. */
+  rankAs?: WorkerClass;
 }
 
 export type AdmissionOutcome =
@@ -392,6 +394,7 @@ interface Waiter {
   waitingSinceMs: number;
   /** W1-T15397: reported on the distance-to-merge shadow row only. */
   lane?: string;
+  rankAs?: WorkerClass;
 }
 
 const waiting: Waiter[] = [];
@@ -650,7 +653,8 @@ function admissionLoop(request: AdmissionRequest, ports: AdmissionPorts): Promis
 function admissionLoop(request: ValidationAdmissionRequest, ports: AdmissionPorts, validation: ValidationPorts): Promise<ValidationAdmissionOutcome>;
 async function admissionLoop(request: AdmissionRequest, ports: AdmissionPorts, validation?: ValidationPorts): Promise<AdmissionOutcome | ValidationAdmissionOutcome> {
   let ledgerPath: string | undefined;
-  const base = { run_id: request.runId ?? "memory-budget-enforce", task_id: request.taskId ?? "MEMORY-BUDGET" };
+  const base = { run_id: request.runId ?? "memory-budget-enforce", task_id: request.taskId ?? "MEMORY-BUDGET",
+    ...(request.rankAs === undefined ? {} : { rank_as: request.rankAs }) };
   const write = (row: { step: string } & Record<string, unknown>): void => {
     try {
       if (ledgerPath !== undefined) ports.write?.(ledgerPath, { ...base, ...row });
@@ -716,7 +720,8 @@ async function admissionLoop(request: AdmissionRequest, ports: AdmissionPorts, v
     const askedSince = open?.askedSinceMs ?? startedAt;
     const seededSince = open === undefined && due !== undefined ? Math.min(startedAt, due) : undefined;
     waiter = { instance: root, workerClass: request.workerClass, waitingSinceMs: since,
-      ...(typeof request.lane === "string" && request.lane ? { lane: request.lane } : {}) };
+      ...(typeof request.lane === "string" && request.lane ? { lane: request.lane } : {}),
+      ...(request.rankAs === undefined ? {} : { rankAs: request.rankAs }) };
     waiting.push(waiter);
     const ownRunId = typeof request.runId === "string" && request.runId.trim() ? request.runId : undefined;
     const ownTaskId = typeof request.taskId === "string" && request.taskId.trim() ? request.taskId : undefined;
