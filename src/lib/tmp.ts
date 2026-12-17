@@ -67,8 +67,6 @@ export function removeOwnedTree(dir: string): { ok: true } | { ok: false; reason
   }
   try {
     const makeWritable = (path: string): void => {
-      const st = fs.lstatSync(path);
-      if (!st.isDirectory() || st.isSymbolicLink()) return;
       let fd: number;
       try {
         fd = fs.openSync(path, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW);
