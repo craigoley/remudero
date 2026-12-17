@@ -544,7 +544,11 @@ async function readOps(stateDir?: string, api?: OpsCatalogApi, snapshot?: OpsCat
   const destination = planDestinationRepository(stateDir);
   if (destination.outcome === "off") return { outcome: "off" };
   if (destination.outcome === "unreadable") return { outcome: "destination-unreadable" };
-  return snapshot ?? readOpsCatalogSnapshotAsync({ repository: `${destination.owner}/${destination.repo}` }, api);
+  // W1-T17222: an api of the caller's own keeps its blobs in memory unless it is told the state dir, so each garden pass
+  // fetched all 2,730 ops records again at two seconds apart. Blobs only: the last good record dispatch falls back to is
+  // not this gardener's to write.
+  return snapshot ?? readOpsCatalogSnapshotAsync({ repository: `${destination.owner}/${destination.repo}` }, api,
+    api === undefined || stateDir === undefined ? {} : { stateDir, blobsOnly: true });
 }
 
 function publicReplayPlan(taskId: string, plan: Plan, read: OpsRead): TaskReleasePlan {
