@@ -133,6 +133,34 @@ change on these results: both related suites passed alone, the production grep p
 passed, and the retry's two-file production spawn passed. Nothing was changed in `src`
 or `scripts`.
 
+### Reassessment from captured timeout evidence
+
+**Verdict for the W1-T13944 proof-timeout criterion: cause still unestablished.**
+No record in the sources read on 2026-12-17 ties the reported timeout to a proof
+argv, the applied limit and elapsed time in milliseconds, and the stderr tail
+emitted by `proofRunEndCause`. The operational ledger and its archives were
+outside this session's read permissions, so whether they contain a qualifying
+record remains unknown.
+
+**Sources read and searches run**
+
+- At checkout `c8c02bc661`, searched tracked `docs/` and `reports/` with
+  `git grep -n -i -E 'W1-T13944|ended by ETIMEDOUT|stderr tail:' HEAD -- docs reports`.
+  The W1-T13944 matches located the earlier investigation above.
+- Searched the PR bodies and posted reviews for the task and suite names,
+  `ETIMEDOUT`, and `stderr tail:`. The W1-T13944 review records completed grep
+  proofs. The timeout mentions describe preflight failures in remedy scenarios,
+  and the investigation's review records verdicts without the reported proof's
+  timeout transcript. [W1-T13944 #19871](https://github.com/craigoley/remudero/pull/19871),
+  [scope amendment #20046](https://github.com/craigoley/remudero/pull/20046),
+  [timeout investigation #22236](https://github.com/craigoley/remudero/pull/22236).
+
+This reassessment used the captured review material. Both sweep test files were
+left unrun.
+
+The filed verdict check uses the basic grep pattern `cause still unestablished|cause established`,
+where `|` matches a literal pipe. The verdict above selects the first phrase.
+
 ## Can a refused reviewer model's divergence incident close? (W1-T16817)
 
 Source and line numbers are from the checkout's `origin/main` at
