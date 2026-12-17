@@ -1845,7 +1845,14 @@ jobs:
             echo "existing_artifact_id=${EXISTING}" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          [ "${GITHUB_RUN_ATTEMPT:-1}" = "1" ] || die "this rerun's immutable choice is unavailable; start a new run, never replace a lost choice"
+          if [ "${GITHUB_RUN_ATTEMPT:-1}" != "1" ]; then
+            # W1-T17176: "Re-run all jobs" drops the first attempt's artifacts. With no shard measured, nothing rests on the lost choice.
+            MEASURED="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/artifacts?per_page=100" --paginate \
+              | jq -sr "[.[].artifacts[] | select(.name | startswith(\"coverage-shard-\"))] | length")" \
+              || die "cannot read whether this run already measured coverage; refusing to choose again"
+            [ "$MEASURED" = "0" ] || die "this rerun's immutable choice is unavailable; start a new run, never replace a lost choice"
+            echo "coverage-ledger: attempt ${GITHUB_RUN_ATTEMPT} found no earlier choice and no measured shard; choosing once for this attempt."
+          fi
           CREATED="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" --jq .created_at)" \
             || die "cannot read run creation time"
           [ -n "$CREATED" ] && [ "$CREATED" != "null" ] || die "run creation time is missing"
