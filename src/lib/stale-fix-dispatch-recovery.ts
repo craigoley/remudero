@@ -9,6 +9,7 @@
  * one named reason; `recover` needs every piece of evidence to agree.
  */
 import { createHash } from "node:crypto";
+import { describeProcessCwdProbe, readBoundedProcessCwdCensus, type ProcessCwdCensus, type UnreadableCwdDetail } from "./process-cwd-census.js";
 import { RECOVERY_REF_NAMESPACE } from "./recovery-refs.js";
 
 export const STALE_FIX_DISPATCH_RECEIPT_STEP = "pr_owner.recovery_receipt";
@@ -63,7 +64,13 @@ export interface StaleFixDispatchFacts {
   latestDispatch?: StaleFixDispatchLatest;
   process: StaleFixDispatchProcess;
   descendants: { state: "none" | "present" | "unknown"; pids?: number[] };
-  cwdCensus: { state: "clear" | "occupied" | "unknown" };
+  cwdCensus: {
+    state: ProcessCwdCensus["state"];
+    reason?: Extract<ProcessCwdCensus, { state: "unknown" }>["reason"];
+    pid?: number;
+    via?: number;
+    detail?: string;
+  };
   fixBranchClaim: {
     state: "clear" | "held" | "unknown";
     holder?: string;
@@ -76,6 +83,31 @@ export interface StaleFixDispatchFacts {
     | { state: "nothing_to_preserve"; headContained: true }
     | { state: "failed" | "unknown"; reason: string };
   ledgerRead: { ok: boolean; unread?: string[] };
+}
+
+export function staleFixDispatchCwdCensus(
+  census: ProcessCwdCensus,
+  unreadable?: UnreadableCwdDetail,
+): StaleFixDispatchFacts["cwdCensus"] {
+  const { state } = census;
+  if (state === "clear") return { state };
+  if (state === "occupied") {
+    const { pid, via } = census;
+    return { state, pid, ...(via !== undefined ? { via } : {}) };
+  }
+  const { reason } = census;
+  return {
+    state,
+    reason,
+    ...(reason === "cwd_unreadable" && unreadable !== undefined ? { pid: unreadable.pid } : {}),
+    detail: describeProcessCwdProbe(census, unreadable),
+  };
+}
+
+export function readStaleFixDispatchCwdCensus(path: string): StaleFixDispatchFacts["cwdCensus"] {
+  let unreadable: UnreadableCwdDetail | undefined;
+  const census = readBoundedProcessCwdCensus(path, { onUnreadable: (detail) => { unreadable = detail; } });
+  return staleFixDispatchCwdCensus(census, unreadable);
 }
 
 export type StaleFixDispatchHoldReason =

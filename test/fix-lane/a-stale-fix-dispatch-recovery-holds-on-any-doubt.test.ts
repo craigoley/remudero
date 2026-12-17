@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import fs, { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { gzipSync } from "node:zlib";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import * as recovery from "#src/lib/stale-fix-dispatch-recovery.js";
 import {
   STALE_FIX_DISPATCH_RECEIPT_STEP,
@@ -21,6 +22,7 @@ const HEAD_PLUS_ONE = "b".repeat(40);
 const BASE = "c".repeat(40);
 const PRIOR_CLAIM = "SWEEP-1:fix-claim:4851:1794000000000";
 const INVOCATION = "RECOVER-1";
+const meta = { actor: "operator", nowIso: "2026-11-11T00:00:00.000Z", reason: "worker gone" };
 
 function expected(over: Partial<StaleFixDispatchExpected> = {}): StaleFixDispatchExpected {
   return {
@@ -148,7 +150,6 @@ test("W1-T12113 identity mismatch holds", () => {
 });
 
 test("W1-T12113 recovery receipt is stable", () => {
-  const meta = { actor: "operator", nowIso: "2026-11-11T00:00:00.000Z", reason: "worker gone" };
   const held = staleFixDispatchRecoveryReceipt(expected(), facts({ process: { state: "alive", pid: 4242, host: "host-a" } }), meta);
   const released = staleFixDispatchRecoveryReceipt(expected(), facts(), { ...meta, nowIso: "2026-11-11T01:00:00.000Z" });
   assert.equal(held.outcome, "held");
@@ -212,6 +213,75 @@ test("W1-T12113 recovery receipt is stable", () => {
       assert.equal(Object.hasOwn(receipt, forbidden), false, forbidden);
     }
   }
+});
+
+function recoveryReceiptWithProcess(t: TestContext, readCwd: () => string) {
+  const { opendirSync, readlinkSync, readFileSync: readFile } = fs;
+  const entries = [{ name: "4243" }];
+  const denied = () => Object.assign(new Error("proc access denied"), { code: "EACCES" });
+  t.mock.method(fs, "opendirSync", (...args: Parameters<typeof opendirSync>) => {
+    if (args[0] !== "/proc") return opendirSync(...args);
+    return { readSync: () => entries.shift() ?? null, closeSync() {} };
+  });
+  t.mock.method(fs, "readlinkSync", (...args: Parameters<typeof readlinkSync>) =>
+    args[0] === join("/proc", "4243", "cwd") ? readCwd() : readlinkSync(...args));
+  t.mock.method(fs, "readFileSync", (...args: Parameters<typeof readFile>) => {
+    if (args[0] === join("/proc", "4243", "status")) throw denied();
+    return Reflect.apply(readFile, fs, args);
+  });
+  syncBuiltinESMExports();
+  t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
+  const cwdCensus = recovery.readStaleFixDispatchCwdCensus("/owner");
+  return staleFixDispatchRecoveryReceipt(expected(), facts({ cwdCensus }), meta);
+}
+
+test("an unreadable cwd census names its reason and the pid it could not read", (t) => {
+  const receipt = recoveryReceiptWithProcess(t, () => {
+    throw Object.assign(new Error("cwd denied"), { code: "EACCES" });
+  });
+  assert.equal(receipt.outcome, "held");
+  assert.equal(receipt.hold_reason, "cwd_unknown");
+  assert.deepEqual(receipt.liveness.cwd_census, {
+    state: "unknown",
+    reason: "cwd_unreadable",
+    pid: 4243,
+    detail: "cwd_unreadable pid=4243 errno=EACCES uid=unreadable",
+  });
+  assert.deepEqual(recovery.staleFixDispatchCwdCensus({ state: "unknown", scanned: 1, reason: "cwd_unreadable" }), {
+    state: "unknown", reason: "cwd_unreadable", detail: "cwd_unreadable",
+  });
+  assert.deepEqual(recovery.staleFixDispatchCwdCensus({ state: "unknown", scanned: 0, reason: "proc_unavailable" }), {
+    state: "unknown", reason: "proc_unavailable", detail: "proc_unavailable",
+  });
+});
+
+test("an occupied cwd census names the blocking pid on its hold receipt", (t) => {
+  const receipt = recoveryReceiptWithProcess(t, () => "/owner/src");
+  assert.equal(receipt.outcome, "held");
+  assert.equal(receipt.hold_reason, "cwd_occupied");
+  assert.deepEqual(receipt.liveness.cwd_census, { state: "occupied", pid: 4243 });
+  assert.deepEqual(recovery.staleFixDispatchCwdCensus({ state: "occupied", scanned: 1, pid: 4243, via: 4244 }), {
+    state: "occupied", pid: 4243, via: 4244,
+  });
+});
+
+test("a detailed cwd census decides the same hold as its bare state", () => {
+  const cases = [
+    [recovery.staleFixDispatchCwdCensus({ state: "occupied", scanned: 1, pid: 4243 }), "cwd_occupied"],
+    [recovery.staleFixDispatchCwdCensus({ state: "unknown", scanned: 1, reason: "entry_bound" }), "cwd_unknown"],
+  ] as const;
+  for (const [cwdCensus, reason] of cases) {
+    const bare = decideStaleFixDispatchRecovery(expected(), facts({ cwdCensus: { state: cwdCensus.state } }));
+    assert.deepEqual(bare, { kind: "hold", reason });
+    assert.deepEqual(decideStaleFixDispatchRecovery(expected(), facts({ cwdCensus })), bare);
+  }
+});
+
+test("a clear cwd census keeps the bare receipt shape", () => {
+  const cwdCensus = recovery.staleFixDispatchCwdCensus({ state: "clear", scanned: 3, skippedForeign: 2 });
+  const receipt = staleFixDispatchRecoveryReceipt(expected(), facts({ cwdCensus }), meta);
+  assert.deepEqual(receipt.liveness.cwd_census, { state: "clear" });
+  assert.deepEqual(receipt, staleFixDispatchRecoveryReceipt(expected(), facts(), meta));
 });
 
 test("W1-T12113 decision export exists", () => {
