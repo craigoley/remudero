@@ -1,6 +1,6 @@
 import { readFile as readTextFile } from "node:fs/promises";
 import { stripTypeScriptTypes } from "node:module";
-import { join } from "node:path";
+import { join, matchesGlob } from "node:path";
 import { parse, tokenizer, tokTypes, type AnyNode, type Pattern, type Program } from "acorn";
 import { createScanner, SyntaxKind } from "typescript/unstable/ast";
 import { CST, Parser } from "yaml";
@@ -735,8 +735,8 @@ function literalLines(path: string, source: string, old: string): number[] {
 const escapeRegex = (text: string): string => text.replace(/[\\^$.|?*+()[\]{}]/g, "\\$&");
 
 /**
- * Whether a reader's text names one of these files: by repo path with or without its extension, or by file stem as an
- * import specifier spells it (`./a.js`, `"a.js"`, `./a`). A regex literal's `\/` and `\.` read as `/` and `.`.
+ * Whether a literal names one of these files: by repo path with or without its extension, or by file stem
+ * (`./a.js`, `"a.js"`, `./a`). A regex literal's `\/` and `\.` read as `/` and `.`.
  */
 function namesAnyPath(source: string, repoPaths: readonly string[]): boolean {
   const text = source.replace(/\\+(?=[./])/g, "");
@@ -747,8 +747,72 @@ function namesAnyPath(source: string, repoPaths: readonly string[]): boolean {
   });
 }
 
+/** Only the source literal of a module declaration/expression is a specifier; other arguments stay text. */
+function moduleSpecifierOffsets(path: string, source: string): Set<number> {
+  const values = /\.[cm]?tsx?$/i.test(path) && /!\s*\//.test(source) ? valueSyntax(source) : undefined;
+  const tokens = [...scanSourceTokens(source, values)];
+  const offsets = new Set<number>();
+  for (let i = 0; i < tokens.length; i++) {
+    const token = tokens[i]!;
+    if (token.kind !== SyntaxKind.ImportKeyword && token.kind !== SyntaxKind.ExportKeyword) continue;
+    if (tokens[i - 1]?.text === "." || tokens[i - 1]?.text === "?.") continue;
+    const next = tokens[i + 1];
+    if (token.kind === SyntaxKind.ImportKeyword && next?.kind === SyntaxKind.StringLiteral) {
+      offsets.add(next.start);
+    } else if (token.kind === SyntaxKind.ImportKeyword && next?.text === "(") {
+      let end = i + 2, parentheses = 0;
+      while (tokens[end]?.text === "(") { parentheses++; end++; }
+      const argument = tokens[end];
+      const parts: number[] = [];
+      if (argument?.kind === SyntaxKind.StringLiteral || argument?.kind === SyntaxKind.NoSubstitutionTemplateLiteral) {
+        parts.push(argument.start);
+      } else if (argument?.kind === SyntaxKind.TemplateHead) {
+        let depth = 0;
+        for (; end < tokens.length; end++) {
+          const part = tokens[end]!;
+          if (part.kind === SyntaxKind.TemplateHead) depth++;
+          if (depth === 1 && [SyntaxKind.TemplateHead, SyntaxKind.TemplateMiddle, SyntaxKind.TemplateTail].includes(part.kind)) parts.push(part.start);
+          if (part.kind === SyntaxKind.TemplateTail && --depth === 0) break;
+        }
+      }
+      while (parentheses > 0 && tokens[end + 1]?.text === ")") { parentheses--; end++; }
+      if (parentheses === 0 && /^(?:\)|,)$/.test(tokens[end + 1]?.text ?? "")) {
+        for (const start of parts) offsets.add(start);
+      }
+    } else if (next && (token.kind === SyntaxKind.ImportKeyword && next.text !== "." ||
+        token.kind === SyntaxKind.ExportKeyword && /^(?:\{|\*|type)$/.test(next.text))) {
+      for (let j = i + 1; j < tokens.length; j++) {
+        const part = tokens[j]!;
+        if (part.text === ";" || part.kind === SyntaxKind.ImportKeyword || part.kind === SyntaxKind.ExportKeyword) break;
+        if (part.text === "from" && tokens[j + 1]?.kind === SyntaxKind.StringLiteral) {
+          offsets.add(tokens[j + 1]!.start);
+          break;
+        }
+      }
+    }
+  }
+  return offsets;
+}
+
+function readerNamesPath(path: string, source: string, repoPaths: readonly string[]): boolean {
+  for (const line of source.split("\n")) {
+    const declaration = /^\s*(?:\/\/|\/\*+|\*|#)\s*@source-text-subject\s*[:—-]?\s*(.*)$/.exec(line)?.[1];
+    if (declaration === undefined) continue;
+    for (const token of declaration.split(/\s+/)) {
+      const subject = token.replace(/[,;]$/, "");
+      if (!/^(?:src|scripts)\//.test(subject)) break;
+      if (repoPaths.some((file) => matchesGlob(file, subject) || subject.endsWith("/") && file.startsWith(subject))) return true;
+    }
+  }
+  const specifiers = /\.[cm]?[jt]sx?$/i.test(path) ? moduleSpecifierOffsets(path, source) : new Set<number>();
+  for (const literal of readerLiterals(path, source)) {
+    if (!specifiers.has(literal.start) && namesAnyPath(literal.text, repoPaths)) return true;
+  }
+  return false;
+}
+
 export async function renameDodgeRefusal({ pairs, changedPaths, readFile, listReaders }: RenameDodgeInput): Promise<string | undefined> {
-  const locations = new Map<string, Array<{ at: string; source: string }>>();
+  const locations = new Map<string, Array<{ at: string; source: string; path: string }>>();
   const refusals: string[] = [];
   for (const { old, next, localTo } of pairs) {
     let readers = locations.get(old);
@@ -757,12 +821,12 @@ export async function renameDodgeRefusal({ pairs, changedPaths, readFile, listRe
       for (const path of await listReaders(old)) {
         if (changedPaths.has(path) || !/^(test|scripts)\//.test(path)) continue;
         const source = await readFile(path);
-        for (const line of literalLines(path, source, old)) readers.push({ at: `${path}:${line}`, source });
+        for (const line of literalLines(path, source, old)) readers.push({ at: `${path}:${line}`, source, path });
       }
       locations.set(old, readers);
     }
-    // A function-local name is out of reach of a reader that never names its file.
-    const reaching = localTo ? readers.filter(({ source }) => namesAnyPath(source, localTo)) : readers;
+    // A module specifier reaches exports, while a text path or subject marker can reach function locals.
+    const reaching = localTo ? readers.filter(({ path, source }) => readerNamesPath(path, source, localTo)) : readers;
     if (reaching.length > 0) refusals.push(`${old} → ${next} leaves an unchanged reader at ${reaching.map(({ at }) => at).join(", ")}`);
   }
   return refusals.length === 0 ? undefined : `${CENSUS_RENAME_DODGE} ${refusals.join("; ")}`;
