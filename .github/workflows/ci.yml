@@ -2446,6 +2446,9 @@ jobs:
           # wrapper adds a per-test timeout from the fast tier's duration policy over these files'
           # instrumented durations (capped; scripts/test-tier-manifest.mjs coverageShardHangBoundArgs),
           # and --test-force-exit, which ends a file whose tests all have results but whose handles stay open.
+          # W1-T17155: Node builds no report of its own. The wrapper packs the raw reports here and reads the lcov
+          # back from the pack, so each report is source-mapped once and on every core.
+          export RMD_COVERAGE_PACKED=coverage/packed
           RMD_COVERAGE_HANG_MANIFEST=scripts/test-tier-coverage-manifest.json node scripts/test-with-retry.mjs --coverage-first-pass coverage/raw \
             node --enable-source-maps --experimental-test-coverage --test-coverage-exclude="test/**" \
             --test-reporter=spec --test-reporter-destination=stdout \
@@ -2500,8 +2503,13 @@ jobs:
           if [ -s coverage/lcov.info ]; then
             # W1-T5923: source-map every process report HERE, in parallel (~70% of the serial merge);
             # the aggregator replays the recorded line state and range merge in order, byte-identically.
+            # W1-T17155: the test step already wrote that pack, to read this shard's lcov from it.
             mkdir -p coverage-artifact/raw
-            node --expose-internals scripts/coverage-merge-ratchet.mjs --premap-output coverage-artifact/raw coverage/raw
+            if [ -d coverage/packed ]; then
+              cp -R coverage/packed/. coverage-artifact/raw/
+            else
+              node --expose-internals scripts/coverage-merge-ratchet.mjs --premap-output coverage-artifact/raw coverage/raw
+            fi
             cp coverage/lcov.info coverage-artifact/lcov.info
           else
             echo "${GITHUB_EVENT_NAME}:${{ steps.classify.outputs.class }}" > coverage-artifact/skipped
