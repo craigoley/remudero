@@ -6,6 +6,9 @@ The archived comment blocks below are reproduced verbatim from the source at the
 
 ## Contents
 
+- [Restart holds of fix rounds (W1-T13395)](#restart-holds-of-fix-rounds-w1-t13395)
+- [Where a held fix round is visible (W1-T13395)](#where-a-held-fix-round-is-visible-w1-t13395)
+- [No admission change (W1-T13395)](#no-admission-change-w1-t13395)
 - [Host process visibility contract](#host-process-visibility-contract)
 - [Module header](#module-header) — base lines 1-32
 - [DaemonStopReason](#daemonstopreason) — base lines 103-136
@@ -134,6 +137,214 @@ The archived comment blocks below are reproduced verbatim from the source at the
 - [crash recovery](#crash-recovery) — base lines 4502-4523
 - [parseOrphanedBranch](#parseorphanedbranch) — base lines 4545-4552
 - [reconstructOrphan](#reconstructorphan) — base lines 4565-4580
+
+## Restart holds of fix rounds (W1-T13395)
+
+**OBSERVED** over the 14-day fleet-ledger window `2026-12-02T23:28:57.889Z` inclusive
+to `2026-12-16T23:28:57.889Z` exclusive. The daemon's
+[ledger evidence reader](../../src/lib/ledger-evidence.ts) staged the selected steps from
+1 live ledger and 183 gzip archives, with 0 plain archives and 0 reported unread archives.
+The companion summary and the query below account for 4,178 rows, including 2,895
+`daemon.admission_held` rows. The latest selected row is `2026-12-16T22:50:22.097Z`.
+The extract returned zero memory-drain start, completion or exit rows. These counts
+describe the retained rows in the fleet extract.
+
+**OBSERVED** 85 `fix-dispatch` refusals with `reason: "restart latched"` across 70 episodes
+(83 on `light` and 2 on `full-sweep`). A row counts a refusal of the fix rung on a pass.
+The light pass checks admission before selecting repair work, and the rows carry daemon
+run IDs without PR or fix-round IDs. **NOT READ** the count or wait time of distinct PR
+fix rounds from those rows. The observed hold span below is last refusal minus first
+refusal in the same daemon run. The 60 single-row episodes show one instant of refusal
+and therefore a span of 0 ms. The longest observed span was 451,676 ms. Another 77 runs
+with a recorded `latched_at` marker had zero observed fix-dispatch refusals, so they
+have no first or last hold row.
+
+**OBSERVED** all 70 runs with fix refusals had a matching `daemon.freshness_exit`.
+Nine exit markers fell after the final drain's wait deadline. The other 61 fell at or
+before it. The query reconstructs the deadline from the last matching
+`daemon.freshness_drain.completed` row before exit, using
+`ts - exit_wait_ms + exit_bound_ms`. The [daemon](../../src/lib/daemon.ts) logs elapsed
+wait from the start of that drain and the larger of its review and detached-work waits.
+The clock stamps the completion row separately, so the reconstructed timestamp inherits
+that logging offset. The nearest exit was 251 ms from its reconstructed deadline.
+The exit timestamp marks `daemon.freshness_exit`. The separately logged
+`drain_deadline_at` carries the derived drain target, which can precede the wait bound
+the exit actually uses. All 69 final drain completions carrying that field had an
+exit marker after the derived target. For the other run, the derived target is
+**NOT READ** because the completion omitted the field. The wait deadline was
+recoverable for that run too.
+
+Run this command from the checkout containing the staged extract to reproduce the
+counts and episode table.
+
+```sh
+python3 - <<'PY'
+from collections import Counter, defaultdict
+from datetime import datetime, timezone
+from pathlib import Path
+import json
+
+base = Path(".rmd-evidence/W1-T13395")
+summary = json.loads(base.with_suffix(".summary.json").read_text())
+rows = sorted(map(json.loads, base.with_suffix(".ledger.ndjson").read_text().splitlines()),
+              key=lambda row: row["ts"])
+steps = Counter(row["step"] for row in rows)
+assert len(rows) == summary["rows"] and steps == summary["byStep"]
+assert not summary["unreadArchives"] and rows[-1]["ts"] == summary["newestTs"]
+assert all(summary["windowStart"] <= row["ts"] < summary["windowEnd"] for row in rows)
+print(summary["windowStart"], summary["windowEnd"], summary["sourcesRead"])
+print("Selected steps", {step: steps[step] for step in summary["steps"]})
+print("Newest", rows[-1]["ts"])
+fixes = [r for r in rows if r["step"] == "daemon.admission_held" and r.get("kind") == "fix-dispatch"]
+print("Fix refusals", Counter((r["reason"], r["surface"]) for r in fixes))
+print("Likely fix refusals", sum(r["reason"] == "restart likely" for r in fixes))
+cycles = [r for r in rows if r["step"] == "daemon.restart_cycle" and r.get("kind") == "freshness"]
+print("Freshness cycle hold totals", Counter(r["admissions_held"] for r in cycles))
+
+def ms(ts):
+    return round(datetime.fromisoformat(ts).timestamp() * 1000)
+
+groups = defaultdict(list)
+for row in rows:
+    groups[row["host"], row["run_id"]].append(row)
+episodes = []
+zero_latches = 0
+for group in groups.values():
+    held = [r for r in group if r["step"] == "daemon.admission_held"
+            and r.get("kind") == "fix-dispatch" and r.get("reason") == "restart latched"]
+    if not held:
+        zero_latches += any(r["step"].startswith("daemon.freshness_drain.") and r.get("latched_at")
+                            for r in group)
+        continue
+    exit_row, = [r for r in group if r["step"] == "daemon.freshness_exit"]
+    assert all(r["ts"] <= exit_row["ts"] for r in held)
+    drain = [r for r in group if r["step"] == "daemon.freshness_drain.completed"
+             and r["ts"] <= exit_row["ts"]][-1]
+    deadline = ms(drain["ts"]) - drain["exit_wait_ms"] + drain["exit_bound_ms"]
+    span = ms(held[-1]["ts"]) - ms(held[0]["ts"])
+    derived = drain.get("drain_deadline_at")
+    episodes.append((held[0]["ts"], held[-1]["ts"], exit_row["run_id"], len(held),
+                     span, deadline, exit_row["ts"], derived))
+
+print("Explicit latches with no recorded fix refusal", zero_latches)
+print("Episodes, single-row spans, longest span (ms)", len(episodes),
+      sum(e[4] == 0 for e in episodes), max(e[4] for e in episodes))
+print("Exits past final wait deadline", sum(ms(e[6]) > e[5] for e in episodes))
+print("Closest exit to final wait deadline (ms)", min(abs(ms(e[6]) - e[5]) for e in episodes))
+print("Derived target comparisons", Counter(None if e[7] is None else ms(e[6]) > ms(e[7])
+                                           for e in episodes))
+for first, last, run, count, span, deadline, exit_at, _ in sorted(episodes):
+    bound = datetime.fromtimestamp(deadline / 1000, timezone.utc).isoformat(timespec="milliseconds")
+    late = "yes" if ms(exit_at) > deadline else "no"
+    print("|", " | ".join(map(str, (run, first, last, count, span, bound.replace("+00:00", "Z"),
+                                    exit_at, late))), "|")
+PY
+```
+
+| Daemon run | First fix refusal (UTC) | Last fix refusal (UTC) | Refusals | Span (ms) | Final drain wait deadline (UTC) | Freshness exit marker (UTC) | Past deadline |
+| --- | --- | --- | ---: | ---: | --- | --- | --- |
+| DAEMON-1796383026647 | 2026-12-04T12:53:29.905Z | 2026-12-04T12:53:29.905Z | 1 | 0 | 2026-12-04T13:01:08.044Z | 2026-12-04T12:56:32.746Z | no |
+| DAEMON-1796388786273 | 2026-12-04T14:38:49.517Z | 2026-12-04T14:38:49.517Z | 1 | 0 | 2026-12-04T14:46:53.465Z | 2026-12-04T14:41:35.253Z | no |
+| DAEMON-1796414350472 | 2026-12-04T21:07:38.324Z | 2026-12-04T21:07:38.324Z | 1 | 0 | 2026-12-04T21:15:27.104Z | 2026-12-04T21:08:40.536Z | no |
+| DAEMON-1796421867593 | 2026-12-05T00:19:20.889Z | 2026-12-05T00:19:20.889Z | 1 | 0 | 2026-12-05T00:27:29.293Z | 2026-12-05T00:20:22.096Z | no |
+| DAEMON-1796429911525 | 2026-12-05T01:19:40.366Z | 2026-12-05T01:19:40.366Z | 1 | 0 | 2026-12-05T01:28:14.232Z | 2026-12-05T01:21:24.965Z | no |
+| DAEMON-1796433553105 | 2026-12-05T02:27:49.456Z | 2026-12-05T02:27:49.456Z | 1 | 0 | 2026-12-05T02:35:59.205Z | 2026-12-05T02:30:02.014Z | no |
+| DAEMON-1796437640016 | 2026-12-05T03:26:34.705Z | 2026-12-05T03:26:34.705Z | 1 | 0 | 2026-12-05T03:33:52.537Z | 2026-12-05T03:28:21.069Z | no |
+| DAEMON-1796452125824 | 2026-12-05T08:13:50.350Z | 2026-12-05T08:13:50.350Z | 1 | 0 | 2026-12-05T08:21:37.369Z | 2026-12-05T08:15:08.205Z | no |
+| DAEMON-1796458375822 | 2026-12-05T09:56:40.795Z | 2026-12-05T09:56:40.795Z | 1 | 0 | 2026-12-05T10:04:34.998Z | 2026-12-05T09:58:32.825Z | no |
+| DAEMON-1796464543634 | 2026-12-05T10:40:13.721Z | 2026-12-05T10:40:13.721Z | 1 | 0 | 2026-12-05T10:48:29.662Z | 2026-12-05T10:42:06.118Z | no |
+| DAEMON-1796467170016 | 2026-12-05T13:06:51.138Z | 2026-12-05T13:06:51.138Z | 1 | 0 | 2026-12-05T13:14:50.788Z | 2026-12-05T13:07:34.466Z | no |
+| DAEMON-1796475950211 | 2026-12-05T15:01:30.910Z | 2026-12-05T15:01:30.910Z | 1 | 0 | 2026-12-05T15:09:37.679Z | 2026-12-05T15:03:08.976Z | no |
+| DAEMON-1796482848613 | 2026-12-05T17:56:37.706Z | 2026-12-05T18:00:44.263Z | 2 | 246557 | 2026-12-05T18:04:49.347Z | 2026-12-05T18:04:50.942Z | yes |
+| DAEMON-1796493510601 | 2026-12-05T18:47:53.459Z | 2026-12-05T18:47:53.459Z | 1 | 0 | 2026-12-05T18:55:49.136Z | 2026-12-05T18:49:25.907Z | no |
+| DAEMON-1796503507335 | 2026-12-05T22:41:14.721Z | 2026-12-05T22:41:14.721Z | 1 | 0 | 2026-12-05T22:49:07.135Z | 2026-12-05T22:45:05.402Z | no |
+| DAEMON-1796532432300 | 2026-12-06T06:39:34.759Z | 2026-12-06T06:39:34.759Z | 1 | 0 | 2026-12-06T06:48:01.522Z | 2026-12-06T06:40:41.389Z | no |
+| DAEMON-1796539142380 | 2026-12-06T07:20:15.404Z | 2026-12-06T07:20:15.404Z | 1 | 0 | 2026-12-06T07:28:11.489Z | 2026-12-06T07:21:06.438Z | no |
+| DAEMON-1796541548917 | 2026-12-06T08:51:53.246Z | 2026-12-06T08:51:53.246Z | 1 | 0 | 2026-12-06T09:00:19.416Z | 2026-12-06T08:53:24.483Z | no |
+| DAEMON-1796547080747 | 2026-12-06T10:05:35.388Z | 2026-12-06T10:05:35.388Z | 1 | 0 | 2026-12-06T10:14:37.602Z | 2026-12-06T10:08:21.230Z | no |
+| DAEMON-1796551545218 | 2026-12-06T11:09:04.612Z | 2026-12-06T11:09:04.612Z | 1 | 0 | 2026-12-06T11:18:00.092Z | 2026-12-06T11:11:05.746Z | no |
+| DAEMON-1796557839380 | 2026-12-06T13:01:09.784Z | 2026-12-06T13:01:09.784Z | 1 | 0 | 2026-12-06T13:09:27.495Z | 2026-12-06T13:03:00.841Z | no |
+| DAEMON-1796585162769 | 2026-12-06T20:52:10.905Z | 2026-12-06T20:52:10.905Z | 1 | 0 | 2026-12-06T21:00:27.724Z | 2026-12-06T20:54:26.279Z | no |
+| DAEMON-1796591437452-6 | 2026-12-06T21:33:28.217Z | 2026-12-06T21:33:28.217Z | 1 | 0 | 2026-12-06T21:41:18.563Z | 2026-12-06T21:36:33.663Z | no |
+| DAEMON-1796651763972 | 2026-12-07T15:39:51.324Z | 2026-12-07T15:47:23.000Z | 2 | 451676 | 2026-12-07T15:48:43.286Z | 2026-12-07T15:48:43.851Z | yes |
+| DAEMON-1796657986791 | 2026-12-07T16:12:56.811Z | 2026-12-07T16:12:56.811Z | 1 | 0 | 2026-12-07T16:21:03.712Z | 2026-12-07T16:15:03.954Z | no |
+| DAEMON-1796659934337 | 2026-12-07T17:17:03.659Z | 2026-12-07T17:17:03.659Z | 1 | 0 | 2026-12-07T17:25:28.912Z | 2026-12-07T17:18:52.332Z | no |
+| DAEMON-1796686175777 | 2026-12-08T01:55:43.931Z | 2026-12-08T01:55:43.931Z | 1 | 0 | 2026-12-08T02:02:34.571Z | 2026-12-08T01:59:07.378Z | no |
+| DAEMON-1796702144387-7 | 2026-12-08T04:56:26.213Z | 2026-12-08T04:56:26.213Z | 1 | 0 | 2026-12-08T05:05:43.026Z | 2026-12-08T05:00:34.249Z | no |
+| DAEMON-1796705802208 | 2026-12-08T05:54:54.237Z | 2026-12-08T05:54:54.237Z | 1 | 0 | 2026-12-08T06:03:54.824Z | 2026-12-08T05:56:54.026Z | no |
+| DAEMON-1796709291512 | 2026-12-08T07:56:06.630Z | 2026-12-08T07:56:06.630Z | 1 | 0 | 2026-12-08T08:03:09.849Z | 2026-12-08T07:58:43.833Z | no |
+| DAEMON-1796719619555 | 2026-12-08T09:36:28.701Z | 2026-12-08T09:37:43.420Z | 2 | 74719 | 2026-12-08T09:45:28.839Z | 2026-12-08T09:38:58.168Z | no |
+| DAEMON-1796728418204-7 | 2026-12-08T12:11:10.266Z | 2026-12-08T12:11:10.266Z | 1 | 0 | 2026-12-08T12:20:15.037Z | 2026-12-08T12:14:38.105Z | no |
+| DAEMON-1796754052312 | 2026-12-08T19:47:34.863Z | 2026-12-08T19:47:34.863Z | 1 | 0 | 2026-12-08T19:56:12.762Z | 2026-12-08T19:50:08.589Z | no |
+| DAEMON-1796759235986 | 2026-12-08T20:37:28.417Z | 2026-12-08T20:37:28.417Z | 1 | 0 | 2026-12-08T20:46:21.356Z | 2026-12-08T20:40:40.037Z | no |
+| DAEMON-1796768437427-7 | 2026-12-09T01:41:47.186Z | 2026-12-09T01:41:47.186Z | 1 | 0 | 2026-12-09T01:50:00.838Z | 2026-12-09T01:44:05.940Z | no |
+| DAEMON-1796795031287 | 2026-12-09T06:51:48.797Z | 2026-12-09T06:51:48.797Z | 1 | 0 | 2026-12-09T07:00:58.453Z | 2026-12-09T06:54:47.020Z | no |
+| DAEMON-1796799128894 | 2026-12-09T08:04:32.840Z | 2026-12-09T08:04:32.840Z | 1 | 0 | 2026-12-09T08:13:16.192Z | 2026-12-09T08:07:59.041Z | no |
+| DAEMON-1796803468095 | 2026-12-09T09:29:57.578Z | 2026-12-09T09:37:18.116Z | 4 | 440538 | 2026-12-09T09:38:56.091Z | 2026-12-09T09:38:56.342Z | yes |
+| DAEMON-1796808595216 | 2026-12-09T10:21:11.181Z | 2026-12-09T10:23:27.297Z | 2 | 136116 | 2026-12-09T10:29:59.524Z | 2026-12-09T10:23:48.964Z | no |
+| DAEMON-1796811666319 | 2026-12-09T11:10:01.547Z | 2026-12-09T11:10:01.547Z | 1 | 0 | 2026-12-09T11:17:55.832Z | 2026-12-09T11:10:58.169Z | no |
+| DAEMON-1796860542772 | 2026-12-10T02:14:17.655Z | 2026-12-10T02:14:17.655Z | 1 | 0 | 2026-12-10T02:23:22.134Z | 2026-12-10T02:14:36.333Z | no |
+| DAEMON-1796868885647-7 | 2026-12-10T02:58:17.285Z | 2026-12-10T02:58:17.285Z | 1 | 0 | 2026-12-10T03:06:44.156Z | 2026-12-10T02:59:38.082Z | no |
+| DAEMON-1796871469362 | 2026-12-10T04:26:38.960Z | 2026-12-10T04:33:58.076Z | 3 | 439116 | 2026-12-10T04:35:26.428Z | 2026-12-10T04:35:26.746Z | yes |
+| DAEMON-1796876785941 | 2026-12-10T05:09:43.772Z | 2026-12-10T05:09:43.772Z | 1 | 0 | 2026-12-10T05:18:00.605Z | 2026-12-10T05:10:59.178Z | no |
+| DAEMON-1796890289826 | 2026-12-10T09:58:12.064Z | 2026-12-10T10:00:03.147Z | 3 | 111083 | 2026-12-10T10:07:15.887Z | 2026-12-10T10:00:47.856Z | no |
+| DAEMON-1796896689774 | 2026-12-10T11:04:17.074Z | 2026-12-10T11:04:17.074Z | 1 | 0 | 2026-12-10T11:12:17.236Z | 2026-12-10T11:05:14.745Z | no |
+| DAEMON-1796900612588 | 2026-12-10T11:59:46.670Z | 2026-12-10T11:59:46.670Z | 1 | 0 | 2026-12-10T12:08:34.278Z | 2026-12-10T12:02:47.936Z | no |
+| DAEMON-1796916183381-7 | 2026-12-10T15:56:33.565Z | 2026-12-10T15:56:33.565Z | 1 | 0 | 2026-12-10T16:04:31.918Z | 2026-12-10T15:57:22.179Z | no |
+| DAEMON-1796934330051-7 | 2026-12-10T22:24:34.056Z | 2026-12-10T22:24:34.056Z | 1 | 0 | 2026-12-10T22:33:37.249Z | 2026-12-10T22:27:02.266Z | no |
+| DAEMON-1796941510665 | 2026-12-10T23:27:57.788Z | 2026-12-10T23:27:57.788Z | 1 | 0 | 2026-12-10T23:36:41.315Z | 2026-12-10T23:30:19.804Z | no |
+| DAEMON-1796946807778-6 | 2026-12-11T00:55:30.258Z | 2026-12-11T00:55:30.258Z | 1 | 0 | 2026-12-11T01:04:30.430Z | 2026-12-11T00:58:10.167Z | no |
+| DAEMON-1796954887478 | 2026-12-11T03:29:30.013Z | 2026-12-11T03:29:30.013Z | 1 | 0 | 2026-12-11T03:37:35.206Z | 2026-12-11T03:31:49.712Z | no |
+| DAEMON-1796964879005 | 2026-12-11T08:15:06.187Z | 2026-12-11T08:15:06.187Z | 1 | 0 | 2026-12-11T08:21:57.833Z | 2026-12-11T08:15:49.485Z | no |
+| DAEMON-1797049074225 | 2026-12-12T06:45:35.521Z | 2026-12-12T06:48:42.628Z | 2 | 187107 | 2026-12-12T06:48:48.788Z | 2026-12-12T06:48:53.170Z | yes |
+| DAEMON-1797060141125-7 | 2026-12-12T09:11:33.699Z | 2026-12-12T09:11:33.699Z | 1 | 0 | 2026-12-12T09:20:08.595Z | 2026-12-12T09:13:30.690Z | no |
+| DAEMON-1797096147661 | 2026-12-12T18:08:11.843Z | 2026-12-12T18:08:11.843Z | 1 | 0 | 2026-12-12T18:16:22.358Z | 2026-12-12T18:10:36.156Z | no |
+| DAEMON-1797119536158 | 2026-12-13T00:54:52.874Z | 2026-12-13T00:54:52.874Z | 1 | 0 | 2026-12-13T01:04:08.781Z | 2026-12-13T00:57:13.114Z | no |
+| DAEMON-1797153276083-7 | 2026-12-13T10:13:29.483Z | 2026-12-13T10:14:39.293Z | 3 | 69810 | 2026-12-13T10:22:24.547Z | 2026-12-13T10:15:25.186Z | no |
+| DAEMON-1797159635294-7 | 2026-12-13T15:06:01.883Z | 2026-12-13T15:06:01.883Z | 1 | 0 | 2026-12-13T15:13:41.078Z | 2026-12-13T15:07:58.517Z | no |
+| DAEMON-1797268948840-7 | 2026-12-14T18:24:19.227Z | 2026-12-14T18:24:19.227Z | 1 | 0 | 2026-12-14T18:31:56.395Z | 2026-12-14T18:32:19.272Z | yes |
+| DAEMON-1797273151776-7 | 2026-12-14T19:21:47.209Z | 2026-12-14T19:21:47.209Z | 1 | 0 | 2026-12-14T19:30:05.690Z | 2026-12-14T19:25:24.505Z | no |
+| DAEMON-1797276110083 | 2026-12-14T20:00:00.812Z | 2026-12-14T20:06:42.574Z | 2 | 401762 | 2026-12-14T20:07:54.149Z | 2026-12-14T20:07:54.556Z | yes |
+| DAEMON-1797286418913-7 | 2026-12-14T23:38:13.138Z | 2026-12-14T23:38:13.138Z | 1 | 0 | 2026-12-14T23:46:20.288Z | 2026-12-14T23:40:10.692Z | no |
+| DAEMON-1797291453042 | 2026-12-15T01:46:16.849Z | 2026-12-15T01:46:16.849Z | 1 | 0 | 2026-12-15T01:54:19.894Z | 2026-12-15T01:48:24.442Z | no |
+| DAEMON-1797315540403 | 2026-12-15T06:54:16.713Z | 2026-12-15T06:54:16.713Z | 1 | 0 | 2026-12-15T07:01:23.705Z | 2026-12-15T06:54:36.543Z | no |
+| DAEMON-1797334427674 | 2026-12-15T11:58:53.962Z | 2026-12-15T11:58:53.962Z | 1 | 0 | 2026-12-15T12:06:13.873Z | 2026-12-15T11:59:47.387Z | no |
+| DAEMON-1797335835838 | 2026-12-15T13:11:38.285Z | 2026-12-15T13:11:38.285Z | 1 | 0 | 2026-12-15T13:16:14.909Z | 2026-12-15T13:11:42.250Z | no |
+| DAEMON-1797361557075 | 2026-12-15T19:58:08.585Z | 2026-12-15T19:58:08.585Z | 1 | 0 | 2026-12-15T20:05:00.493Z | 2026-12-15T19:59:21.909Z | no |
+| DAEMON-1797364578135 | 2026-12-15T20:55:40.677Z | 2026-12-15T20:55:40.677Z | 1 | 0 | 2026-12-15T20:56:18.702Z | 2026-12-15T20:56:20.901Z | yes |
+| DAEMON-1797388394788 | 2026-12-16T03:16:56.126Z | 2026-12-16T03:16:56.126Z | 1 | 0 | 2026-12-16T03:18:13.122Z | 2026-12-16T03:18:16.022Z | yes |
+
+## Where a held fix round is visible (W1-T13395)
+
+**OBSERVED** 0 `daemon.admission_held` rows with `kind: "fix-dispatch"` and
+`reason: "restart likely"` in the same window. The query's 85 latched refusals
+are the positive control for the fix-dispatch selection. A likely restart can
+close the fix rung when the measured fix duration exceeds the predicted time
+to restart plus the maximum drain wait. A closed rung has no per-PR tally.
+
+| Surface | What the operator could see |
+| --- | --- |
+| Admission ledger | The exact refusal reason, pass surface and measured fix duration. Latched rows show the remaining admission time clamped to zero. Likely rows would carry predicted time to restart and the maximum drain wait. The rows record pass-level refusals. See [the daemon admission predicates](../../src/lib/daemon.ts). |
+| Restart cycle report | **OBSERVED** 189 freshness `daemon.restart_cycle` rows with a combined `admissions_held` of 115 across all admission kinds, using the query above. The report counts `restart latched` and `restart decided` in its cycle window. `gave_up.fix_rounds` describes work already admitted and abandoned during the drain. The report has no fix-only admission count or hold age and excludes likely refusals. See [`restartCycleRow`](../../src/lib/restart-cycle.ts). |
+| Idle-lane accounting | `lane.idle_changed` and `lane.idle_summary` account for empty build slots and can charge time to `freshness_drain` once the drain starts. A fix-dispatch refusal for either restart reason supplies no idle-lane cause or fix wait age. **NOT READ** this window's idle totals because the extract omitted the idle-lane steps. See [`idleLaneCauseForStep`](../../src/lib/idle-lane-accounting.ts) and [the daemon's idle-lane sampler](../../src/lib/daemon.ts). |
+| Flow gardener's open-repair-wait filing | It shows which open red or conflicting PRs passed the wait bound, each PR's age and when a fix first started or last ran. Its inputs are PR state and `fix.dispatch`/`fix.done`, so it cannot attribute that wait to a restart. The history cited in [PR #22076](https://github.com/craigoley/remudero/pull/22076) records W1-T15998 on December 4 and W1-T16474 on December 10. **NOT READ** their PR-level wait figures because the extract omitted the flow report and filing rows. See [`openRepairFiling`](../../src/lib/flow-gardener.ts). |
+| `rmd status` | The **restart cost** section shows boots per day by cause and median boot-to-first-dispatch time. **Idle lane** summarizes build-lane minutes by cause over the last day. Neither section shows how many fix rounds a likely or latched restart held or the age of those holds. **NOT READ** historical status output because the extract contains selected daemon rows. See [`deriveRestartCost` and `deriveIdleLane`](../../src/lib/status-board.ts). |
+
+## No admission change (W1-T13395)
+
+Invariant `no-held-fix-round-is-released`. A latched restart still holds a fix round
+and a build refill after the drain deadline, as pinned by
+[W1-T12160 criterion 4](../../test/daemon/a-latched-restart-holds-a-review-no-longer-than-its-drain-limit.test.ts).
+This measurement changes no admission code.
+
+**Proposed operator task** — Show the count and age of fix rounds held by likely or
+latched restarts in the restart cycle report and `rmd status`. Use the
+restart cost section for the current count and oldest hold age by reason, and the cycle
+report for the count and age at exit. Capture the identity of due fix rounds at the
+admission surface so retries can be deduplicated. The proposed files are
+`src/lib/daemon.ts`, `src/cli/commands/sweep.ts`, `src/lib/restart-cycle.ts`,
+`src/lib/status-board.ts`, `test/daemon/one-row-for-each-restart-cycle-states-what-the-restart-cost.test.ts`
+and `test/memory/the-restart-cost-is-charged-through-a-kill-and-shown-per-day.test.ts`.
 
 ## Host process visibility contract
 
