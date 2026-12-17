@@ -216,6 +216,7 @@ import { explainDispatchScore, openDependentFanout, type DispatchValueContext } 
 import {
   DISPATCH_STARVED_STEP, dispatchReadySince, indexStarvationLedger, observeDispatchStarvation, utcDayOf,
 } from "./dispatch-starvation.js";
+import { DISPATCH_FRONTIER_SUMMARY_STEP, indexFrontierSummaryDays, observeDispatchFrontier } from "./dispatch-frontier-summary.js";
 import { CLAIM_SILENCE_FLOOR_MS, claimSilenceWindow, dispatchClaimRef, type DispatchClaimListing } from "./dispatch-claim.js";
 import {
   OPS_CATALOG_OUTCOMES, opsCatalogRefusalStage, readOpsCatalogSnapshotAsync, type OpsCatalogApi, type OpsCatalogOutcome, type OpsCatalogShadowInput,
@@ -5973,6 +5974,17 @@ export async function runDaemon(
       log(DISPATCH_STARVED_STEP, { ...row });
     }
   };
+  // W1-T17269: every eligible task the pick leaves and every filtered task is named once per UTC day, uncapped.
+  const frontierSummaryDays = indexFrontierSummaryDays(bootLedgerLines);
+  const logDispatchFrontier = (eligible: readonly Task[], picked: readonly Task[],
+    filtered: Readonly<Record<string, readonly string[]>>, context: DispatchValueContext | undefined) => {
+    const nowMs = daemonClock.now();
+    for (const row of observeDispatchFrontier({ eligible, picked, filtered, context, nowMs,
+      readySinceById: readySinceFor(eligible, context, nowMs), lastRowDayByReason: frontierSummaryDays })) {
+      frontierSummaryDays.set(row.reason, utcDayOf(nowMs));
+      log(DISPATCH_FRONTIER_SUMMARY_STEP, { ...row });
+    }
+  };
   // W1-T13248: a page left open by an earlier process (a marker row in the boot read) keeps its close armed.
   claimStallCloseArmed = bootLedgerLines.some((raw) => raw.includes("dispatch.claim_stall.escalated"));
   const restartBoots = restartLedger.rows.filter(row => row.step === "daemon.boot" && typeof row.ts === "string")
@@ -10523,6 +10535,7 @@ export async function runDaemon(
     let occupiedTasks: Task[];
     let dispatchSet: Task[];
     let tickEligible: Task[];
+    let tickFiltered: Readonly<Record<string, readonly string[]>> = {};
     let tickContext: DispatchValueContext | undefined;
     let freshnessReadsAsync: boolean;
     let selfFreshness: DaemonFreshness | undefined;
@@ -10837,6 +10850,7 @@ export async function runDaemon(
       forgetPassedOver(planForBatch, candidates);
       tickEligible = selection.eligible;
       tickContext = selection.context;
+      tickFiltered = idleReasons.all();
       // Passed explicitly rather than relying on the partition's own default parameter — see
       // `DaemonDeps.observedByTask` (W1-T2286).
       const partition = tickTiming.probe("partitionByFileOverlap", () =>
@@ -10953,6 +10967,7 @@ export async function runDaemon(
         lastIdleSignature = idleSignature;
         log("daemon.idle_reasons", { tick: ticks, ...idleReasons.snapshot() });
       }
+      logDispatchFrontier(tickEligible, [], idleReasons.all(), tickContext); // W1-T17269: an idle tick's empty pick is final
 
       // Queue starvation. A queue that has run OUT of dispatchable work was indistinguishable in the ledger
       // from one quietly healthy between tasks: both emitted only an idle row. Starved means zero dispatchable
@@ -12124,6 +12139,7 @@ export async function runDaemon(
       try {
         const tickStarted = admitted.filter(t => !occupiedChildren.has(t));
         logDispatchPicks("tick", tickEligible, tickStarted, occupiedTasks, tickContext);
+        logDispatchFrontier(tickEligible, tickStarted, tickFiltered, tickContext);
         if (dispatchSet.length > 1 && admitted.length > 0) {
           log("dispatch.concurrent_set", { tasks: admitted.map((t) => t.id), lane_count: laneCount });
         }
