@@ -7,102 +7,52 @@ At the source audit's final ref check, HEAD is two commits behind local `origin/
 (`d91d071b7f0a532f833b47115f422b51e9679f1c`). This establishes source behavior,
 not the deployed revision or current provider health. Links below name symbols in the audited tree.
 
-## Measurement boundary
+## Measured failure share per arm
 
-The supplied investigation describes frequent, subsecond failures of cash Haiku, cash Luna,
-cash gpt-oss and Codex Luna inbox drafts, contrasting with successful Claude subscription drafts,
-and roughly one-third failures of a DeepSeek risk-judge arm. Those are investigation leads,
-not measurements reproduced here. In particular, the task title's "most" risk-judge calls and
-the supplied approximately one-third description do not establish the same proportion.
+Window: assignments from 2026-12-10T00:00:00Z inclusive to 2026-12-17T00:00:00Z
+exclusive. An operator session read the fleet ledger read-only on 2026-12-17: the
+live file and 113 gzip rotations, none unreadable, with rows to 03:05Z. Each
+`worker.assignment` row was joined to its `worker.attempt` row by
+`worker_assignment.id = selection_assignment_id`. No id repeated on either side.
+One risk-judge attempt, a success, carried no assignment id and is left out.
 
-No measured window or joined runtime rows were supplied. No tracked task record for W1-T14477
-or matching runtime extract was found in this checkout. The supplied contract is the acceptance
-source; its named source symbol and file were checked at HEAD. The requested document is absent
-from local `origin/main`, so its three document grep proofs do not already pass there.
-The retained production ledger is outside this worker's permitted read access. It was not read.
-Consequently, this audit cannot supply failure counts, medians, or a provider root cause.
+| Lane | Arm (provider, model, effort) | Assigned | Joined | Failed | Failure share | Failed with no `worker_failure` |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| inbox-draft | cash gpt-oss-120b, high | 251 | 251 | 56 | 22.3% | 2 |
+| inbox-draft | claude claude-haiku-5-5, high | 299 | 299 | 0 | 0% | 0 |
+| inbox-draft | claude claude-sonnet-5-5, medium | 56 | 56 | 0 | 0% | 0 |
+| inbox-draft | codex gpt-6-luna, high | 117 | 116 | 0 | 0% | 0 |
+| risk-judge | cash DeepSeek-V4-Flash | 32 | 32 | 0 | 0% | 0 |
+| risk-judge | cash Kimi-K3.1-Pro | 30 | 30 | 1 | 3.3% | 1 |
+| risk-judge | cash gpt-5-nano | 14 | 14 | 1 | 7.1% | 1 |
+| risk-judge | cash gpt-6-luna | 29 | 29 | 0 | 0% | 0 |
+| risk-judge | cash gpt-6.1-sol, low | 27 | 26 | 0 | 0% | 0 |
+| risk-judge | cash gpt-6.1-terra, low | 25 | 25 | 0 | 0% | 0 |
+| risk-judge | cash gpt-6.2-sol, low | 22 | 21 | 0 | 0% | 0 |
+| risk-judge | cash gpt-oss-120b | 15 | 14 | 0 | 0% | 0 |
+| risk-judge | claude claude-haiku-5-5, low | 240 | 240 | 1 | 0.4% | 0 |
+| risk-judge | claude claude-sonnet-5-5, low | 30 | 30 | 0 | 0% | 0 |
+| risk-judge | codex gpt-6-luna, low | 171 | 170 | 0 | 0% | 0 |
 
-The per-arm failure-share acceptance criterion remains unmet: the staged runtime extract needed
-to join assignments to terminal calls was not supplied. Assignment counts from the read models
-cannot provide either the failure numerator or the terminal-call denominator. Treating missing
-terminal rows as zero, or inventing a UTC window, would misstate the measurement. The evidence
-availability class is therefore unresolved until an authorized extract or verified aggregate is
-provided; no local source test can establish a historical runtime rate.
+Failure share is failed over joined. An assignment with no attempt row is counted
+as assigned only, never as a success. The risk-judge lane holds both primary and
+shadow calls.
 
-| Lane | Reported arm | Joined failures / terminal calls | Failure share |
-| --- | --- | --- | --- |
-| inbox-draft | cash Haiku | unavailable | unknown |
-| inbox-draft | cash Luna | unavailable | unknown |
-| inbox-draft | cash gpt-oss | unavailable | unknown |
-| inbox-draft | Codex Luna | unavailable | unknown |
-| inbox-draft | Claude subscription arms, separately by model | unavailable | unknown |
-| risk-judge | cash DeepSeek shadow | unavailable | unknown |
+What the failures were:
 
-These entries denote missing evidence, not zero calls or zero failures. Friendly arm names above
-come from the investigation; exact deployment, effort and provider identities require assignments.
-The current [mounts table](../../.remudero/mounts.yaml) instead pins `risk_judge.shadow` to
-`systemone-eastus2` and `inbox_draft.provider` to `cash`; it cannot establish the historical
-DeepSeek configuration or that every configured arm actually ran during the unknown window.
+- 54 of the 56 gpt-oss drafts never reached the provider. Each row says
+  `spawn-threw-before-result` with `CashDraftSkippedError`, "cash draft skipped
+  before transport: window": the draft was estimated to exceed the model's window.
+- The other four cash failures, two drafts and two risk-judge calls, are the only
+  rows with no `worker_failure`. Their `stderr_tail` reads "fetch failed", and
+  they ended after 15 to 30 seconds. They are transport failures.
+- The one Claude risk-judge failure threw before a result and says so.
 
-### Evidence availability recheck
-
-The review correctly identified that the table above does not satisfy the requested failure-share
-measurement. A join description or a passing keyword proof cannot replace its numerator,
-denominator and UTC window. The following additional checks were made on 2026-12-17:
-
-- The checkout has no `.rmd-evidence` directory. The installed
-  [`stageLedgerEvidence`](../../src/lib/ledger-evidence.ts) writes an authorized extract to
-  `.rmd-evidence/W1-T14477.ledger.ndjson` and its coverage to
-  `.rmd-evidence/W1-T14477.summary.json`. `prepareLedgerEvidenceBlock` only stages evidence when
-  the dispatched task supplies `ledger_evidence`; a review request alone does not supply rows.
-- Read-only SQLite queries inspected the accessible `core`, `console`, `site`, `ops`,
-  `wreckterra` and `oleyarcade` read models under `/home/node/rmd-scratch/read-model/`.
-  Every `fact` table contained `worker.assignment` rows and no `worker.attempt` rows.
-  As a positive control, core contained 102,912 assignments, including 12,909 inbox-draft
-  and 23,384 risk-judge assignments. Its assignment timestamps ranged from
-  `2026-09-15T02:13:43.713Z` through `2026-12-17T01:56:01.201Z`.
-  These are corpus-availability counts, **not** terminal-call denominators or a measured
-  failure window. Zero retained terminals is not evidence of zero production calls or failures.
-- [`isFactRow`](../../src/lib/ledger-projector.ts) keeps selected fact steps and rows with
-  numeric `cost_usd`; it does not preserve every ledger row. Each read model's `activity_ring`
-  contained only 500 recent events. `ACTIVITY_RING_PROJECTION` trims that table to the newest
-  events, so it cannot reconstruct the historical terminal population from the fact assignments.
-
-The missing material is therefore an operator-staged assignment/terminal extract with its
-coverage summary, or a verifiable aggregate of that join with the window declared. Reading
-the protected state directory is not an available remedy. No provider failure percentage is
-inferred from the incomplete read models, and the source audit below does not resolve this
-measurement gap.
-
-## Reproducible aggregation contract
-
-The join is `worker.assignment.worker_assignment.id = worker.attempt.selection_assignment_id`.
-It is a worker-call join, not a task, proposal, session, or final draft outcome join.
-`benchmarkNonDispatchSpawn` can issue several assignments during one walking fallback ladder.
-Counting only `inbox.draft_synthesized` would omit departed rungs and bias the denominator.
-
-To produce the missing aggregate from an authorized extract:
-
-1. Declare an assignment-time UTC interval `[start, end)` and the actual source/deployment revision.
-   Read all retained compressed rotations, plain rotations and the live ledger, recording file
-   counts for each form, read failures, malformed lines, and earliest/latest timestamps. A known
-   assignment/terminal pair is the positive control; the newest timestamp must cover the window.
-2. Select `worker.assignment` rows for lanes `inbox-draft` and `risk-judge`. Group by
-   `worker_assignment.selected.provider`, `.model` and `.effort`, retaining assignment IDs privately.
-   Use trial/routing metadata and shadow receipts to distinguish primary from shadow risk calls;
-   the lane alone includes both. Do not infer the historical arm from today's mounts table.
-3. Join terminal `worker.attempt` rows by `selection_assignment_id`, including terminals after
-   `end` for assignments in the interval. Report duplicate IDs, multiple terminals, missing
-   assignments and assignments without terminals separately. Unresolved calls are censored,
-   not successful. Do not count an additional observer receipt as another call.
-4. For each arm publish assigned calls, uniquely joined terminal calls, `success: false` calls,
-   unknown-success terminals and censored calls. Report failed / joined terminals and the
-   unknown-success count beside it; also report failed / assigned and censoring so completion
-   bias is visible. Separately count failed terminals lacking `worker_failure`, those lacking
-   all retained diagnostic fields, and pre-request refusals versus invoked failures.
-5. Compute duration quantiles only from numeric `worker_duration_ms` on the relevant failed
-   terminals, with their own denominator. Preserve unknown duration as missing. Export only
-   aggregates, never prompts, stderr, credentials, task text, or individual call identities.
+The router assessment of 2026-11-23 reported something else: most cash Haiku, cash
+Luna, gpt-oss and Codex Luna drafts failing in under a second, and about a third
+of DeepSeek risk-judge calls. None of that holds in this window. Cash Haiku and
+cash Luna drew no draft at all, Codex Luna failed none of 116, and DeepSeek failed
+none of 32. This read does not cover the assessment's own dates.
 
 ## Where the missing cause is written
 
@@ -184,12 +134,20 @@ does not update a draft posterior or remove its mount configuration; a later inv
 ask it again. `shadow: auto` uses a separate pool path, so that behavior must not be inferred
 for a historically named DeepSeek arm merely from today's automatic pools.
 
-Proposed follow-up: use an authorized aggregate extract following the join contract above to
-replay the actual draft choices, comparing their recorded posteriors, costs and skip reasons
-with failed-call diagnostics. That would distinguish intentional cheap-arm exploration,
-row-order fallback and provider failure before proposing a routing change. No threshold or
-provider configuration is changed by this source audit.
+In the measured week the router made 123 choices and picked gpt-oss-120b every time.
+At each one the clean-rate floor had dropped the other three arms: cash Haiku at
+1.5% clean over 132 attempts, gpt-5-nano at 1.5% over 2,264 and gpt-6-luna at 0.2%
+over 1,141. Those figures did not move all week, because a dropped arm is not
+sampled again. The 123 choices ended as 54 window skips, 47 contract failures, 12
+clean drafts, 9 not clean and one failure.
 
-## Follow-ups
+A window skip writes no `draft.routing.outcome` row, since `CashDraftSkippedError`
+is thrown before `runOpenWeight` returns. `draftStatsFromRows` therefore never
+counts one, and `chooseDraftDeployment` picks the same arm for the next oversized
+draft. Of the 251 gpt-oss assignments, 123 have a router choice; the other 128
+have none, and this audit does not say what selected them.
 
-task: Stage an authorized assignment/terminal extract with a declared UTC window, then compute the per-arm joined counts and shares.
+Proposed follow-up: check `cashDraftFit` for every eligible deployment before
+`chooseDraftDeployment` draws, and leave out the arms the draft cannot fit. All 54
+skips would then have been known before the draw. No score, threshold or provider
+changes.
