@@ -1485,6 +1485,7 @@ export interface SpawnWorkerArgs {
    * clock bound uses; one is constructed when only this is set). Omitted leaves behaviour byte-identical. */
   signal?: AbortSignal;
   memoryAdmissionSinceMs?: number;
+  memoryRankAs?: WorkerClass;
   onMemoryAdmissionEnd?: () => void;
   /** Observe the per-spawn worker-home reap this teardown already runs. `reapWorkerHome` ALREADY COMPUTES a {@link
    * WorkerHomeReapResult} naming what it removed and why, and that value was discarded in statement position until this.
@@ -2785,6 +2786,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
     workerClass: workerClassOf(args),
     signal: args.signal,
     sinceMs: args.memoryAdmissionSinceMs,
+    ...(args.memoryRankAs === undefined ? {} : { rankAs: args.memoryRankAs }),
     root: () => (args.config ?? loadConfig()).root,
     ...(args.runId ? { runId: args.runId } : {}),
     ...(args.taskId ? { taskId: args.taskId } : {}),

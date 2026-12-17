@@ -1669,7 +1669,7 @@ export async function runDaemonAlertPoll(target: AlertPollTarget, ports: DaemonA
   }
   // Read once: this poll writes only escalation rows before the Inbox step reads its own ops.alert_inbox rows.
   const history = await readLedgerUnionMemoized(target.ledgerPath, alertPollHistory);
-  const newCritical = newCriticalAlerts(open, priorEscalatedAlertIds(history));
+  const newCritical = newCriticalAlerts(open, priorEscalatedAlertIds(history), owner, repo);
   let escalated = 0;
   let captured = 0;
   let inboxAdded = 0;
@@ -1677,7 +1677,7 @@ export async function runDaemonAlertPoll(target: AlertPollTarget, ports: DaemonA
     inboxAdded = await recordAlertInboxItems(target, owner, repo, open, runId, history);
   } else {
     for (const alert of newCritical) {
-      await escalateAsync(buildAlertEscalation(alert), {
+      await escalateAsync(buildAlertEscalation(alert, owner, repo), {
         issues: (ports.issues ?? ghIssueGatewayAsync)(owner, repo), ledgerPath: target.ledgerPath, runId,
       });
       escalated++;

@@ -65,7 +65,7 @@ const MIN_FINISHED_MOVES = 5;
 export type MoveStep = "copy" | "remove" | "rollback" | "restore" | "wait" | "complete" | "none" | "held" | "unknown";
 type Json = Record<string, unknown>;
 type PullRequest = { title: string; body: string; head: string; base: string };
-type Preflight = (repoDir: string, commit: string, pr: { title: string; body: string; headRef: string; codeRoot?: string; bodyProofRoot?: "plan" }) => Promise<PlanPrPreflightResult>;
+type Preflight = (repoDir: string, commit: string, pr: { title: string; body: string; headRef: string; codeRoot?: string; publicCommit?: string; bodyProofRoot?: "plan" }) => Promise<PlanPrPreflightResult>;
 
 export interface MovePorts {
   /** Every row this verb writes: one `plan.move.step` per step taken. Required: a mover never writes silently. */
@@ -526,7 +526,7 @@ export async function movePlanTask(args: readonly string[], ports: MovePorts): P
       const body = bodyOf(planned);
       await fastForwardTrackingMain(root, parent);
       const verdict = await (ports.preflight ?? defaultPreflight)(root, commit, { title: planned.title, body, headRef: branch,
-        ...(planned.repository === "ops" ? { codeRoot: o.publicRoot, bodyProofRoot: "plan" as const } : {}) });
+        ...(planned.repository === "ops" ? { codeRoot: o.publicRoot, publicCommit: o.publicCommit, bodyProofRoot: "plan" as const } : {}) });
       const allowed = planPrPreflightAllows(verdict, { lane: "move-task", branch });
       if (!allowed) refusals.push(...verdict.failures.map(f => ({ check: f.check, first_lines: f.lines ?? [f.firstLine] })));
       // A preflight check that could not run is reported, never refusing (the emitter's rule); the row names it.
