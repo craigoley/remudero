@@ -140,3 +140,23 @@ test("W1-T17154 criterion 3: a truncated raw report is still named when the repa
   assert.match(declined.output, /declined retry/, declined.output);
   assert.match(declined.output, named, "and when the budget leaves no time for one");
 });
+
+test("a repair's memory does not grow with the number of raw reports it has read", (t) => {
+  const { dir } = ownedFixtureDir(t, "one-read-memory");
+  // Each report names one file no other report does, as a fixture in its own temporary folder does. On 2026-12-16 the
+  // repair kept a slice of each such name, and so every report's text: hosted shards died at their 4 GB heap limit.
+  const pad = "x".repeat(4 * 2 ** 20);
+  for (let n = 1; n <= 40; n += 1) {
+    writeFileSync(join(dir, `coverage-${n}-1794859933719-${n}.json`),
+      JSON.stringify({ result: [{ url: url(join(dir, "gone", `only-in-${n}.mjs`)), pad }], "source-map-cache": {} }));
+  }
+  const run = spawnSync(process.execPath, ["--max-old-space-size=80", "--input-type=module", "-e", `
+    import { dropFixtureSourceMaps } from ${JSON.stringify(url(join(REPO_ROOT, "scripts/test-with-retry.mjs")))};
+    const drop = {};
+    dropFixtureSourceMaps(${JSON.stringify(dir)}, [], drop);
+    console.log(JSON.stringify({ reports: drop.reports, bytes: drop.bytes }));`], { cwd: REPO_ROOT, encoding: "utf8" });
+  assert.equal(run.status, 0, run.stderr.slice(0, 2_000));
+  const read = JSON.parse(run.stdout) as { reports: number; bytes: number };
+  assert.equal(read.reports, 40, "every report was read");
+  assert.ok(read.bytes > 80 * 2 ** 20, "control: the reports together do not fit in the heap");
+});
