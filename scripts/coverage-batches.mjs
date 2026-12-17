@@ -216,6 +216,9 @@ export async function runCoverageBatches({ cwd = process.cwd(), flags, files, ba
       const verdict = judgeRun(batch, { status: result.interrupted ? 1 : result.status, pool: false, root, ...evidence });
       Object.assign(record, { result, verdict }); save();
       if (verdict.status !== 0 || !verdict.complete) throw new Error(`coverage batch failed: ${verdict.problems.join('; ')}`);
+      // W1-T17156: Node's own report calls every line above a class covered, and the line union below would keep them.
+      const mapped = await phase(['--expose-internals', MERGER, '--output', batchLcov, '--process-lines', raw], { cwd: root, env });
+      if (mapped.status !== 0 || mapped.interrupted) throw new Error('coverage batch line report failed');
       const batchDigest = coverageArtifactDigest(batchLcov);
       const compressed = await phase(['--expose-internals', MERGER, '--compact-output', packed, raw], { cwd: root, env });
       if (compressed.status !== 0 || compressed.interrupted) throw new Error('coverage batch compaction failed');
