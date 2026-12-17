@@ -1,6 +1,6 @@
 # W1-T15539 live origin state
 
-Observed on 2026-12-17, between 00:05 and 00:06 UTC, against
+Observed on 2026-12-17, between 00:05 and 00:06 UTC unless a time is given, against
 `https://github.com/craigoley/remudero.git`. The inspected checkout HEAD and
 cached `origin/main` are `f52a38c23bfff5e93c068772fa4d2c98dc01f4fe`.
 The live main query below returned that same SHA; the checkout was not behind
@@ -36,19 +36,35 @@ branch named in earlier recon is not evidence of a currently existing origin hea
 
 ## Open pull requests
 
-The requested CLI call is `gh pr list --state open --search W1-T15539`.
-It was **not executed**, because this run's instructions prohibit `gh` commands.
-Instead, the connected GitHub `search_prs` tool was called with:
+`gh pr list --state open --search W1-T15539` was run at 2026-12-17T00:58:31Z from an
+operator session, because the worker that wrote the rest of this record may not run
+`gh`. The call went through this repository's read broker, with the repository named:
+
+```sh
+rmd gh --class interactive -- pr list -R craigoley/remudero --state open --search W1-T15539 --json number,title,headRefName,state
+```
+
+It exited 0 and returned exactly one row:
+
+```json
+[{"headRefName":"run-W1-T16709-1797465655390","number":22604,"state":"OPEN","title":"feat: record the live origin state of the w1-t15539 run branch and its open prs before… (W1-T16709)"}]
+```
+
+That row is the pull request that adds this record. It matches because its title names
+W1-T15539; its head belongs to W1-T16709. So **no pull request that builds W1-T15539 is
+open**. The row is also the positive control: the search does find open pull requests.
+
+The worker's own search agrees. At about 00:05 UTC, before this pull request existed, the
+connected GitHub `search_prs` tool was called with:
 
 ```json
 {"query":"repo:craigoley/remudero is:open W1-T15539"}
 ```
 
-The successful response was `{"issues":[]}`: no open PR matching W1-T15539
-was found. This is the connector's result, not claimed CLI output. A positive
-control using the same tool with `repo:craigoley/remudero is:open` returned open
-PRs, including [#22603](https://github.com/craigoley/remudero/pull/22603),
-created at `2026-12-17T00:04:47Z`, so the corpus includes current activity.
+It returned `{"issues":[]}`. A positive control using the same tool with
+`repo:craigoley/remudero is:open` returned open PRs, including
+[#22603](https://github.com/craigoley/remudero/pull/22603), created at
+`2026-12-17T00:04:47Z`, so the corpus included current activity.
 
 The connected GitHub `get_pr_info` call for repository `craigoley/remudero`,
 PR 22009, independently returned `state: closed`, `merged: true`, and
