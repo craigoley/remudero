@@ -48,6 +48,7 @@ test("W1-T17261 criterion 1: every suite that reads the committed restart rows p
     assert.equal(committedPolicyPath(), file, "the suites read the tuned copy, not the committed file");
     const env: NodeJS.ProcessEnv = { ...process.env };
     delete env.NODE_TEST_CONTEXT;
+    env.NODE_V8_COVERAGE = undefined;
     const run = spawnSync(process.execPath, ["--import", "tsx", "--import", "./test/setup/tmp-hygiene.ts", "--test",
       "--test-reporter=tap", ...READERS], { cwd: REPO_ROOT, env, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
     const failed = [...run.stdout.matchAll(/^ *not ok \d+ - (.*)$/gm)].map((m) => m[1]);
