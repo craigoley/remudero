@@ -2,8 +2,8 @@
 
 The measured forensics, incident narratives and design arguments removed from
 `src/lib/ledger.ts` when its comments were compacted to the plain-language standard.
-Every block below is the removed text verbatim, marker characters stripped and nothing
-else changed. Headings name the symbol the text explained; the code keeps a one-line
+Blocks labeled “Base lines” preserve the removed text verbatim with marker characters
+stripped. Headings name the symbol the text explained; the code keeps a one-line
 `// Why:` pointer where the history mattered. Base revision: origin/main at d2a1c7782343a737f449538b07b1b1f577dbaa2a; the line numbers below are that
 revision's.
 
@@ -132,6 +132,18 @@ actually crosses this rather than the ceiling being theoretical; comfortably abo
 single run's worth of appends, so a healthy, actively-rotating ledger never thrashes.
 
 ## DECISION_RELEVANT_LEDGER_STEPS
+
+In [the current ledger registry](../../src/lib/ledger.ts), add a step here when a
+decision-making reader needs the row across rotations. Examples include circuit
+breakers and deduplication. Name the reader and the consequence of losing the row.
+Rotation applies a default cap of 200 rows per step, with step-specific exceptions.
+
+`review.provider_provenance` is already a member. The W1-T10221 reader
+[`hostGapRereviewFacts`](../../src/lib/sweep.ts) uses this per-review row to link a
+library-owned `review.post_refused` row to its admitted review attempt. Losing the
+link can make a completed attempt look unfinished. The original investigation
+reported that a literal grep of the tree missed the step. Reading `src/lib/ledger.ts`
+directly shows the entry, and a literal `git grep -F` finds it in the current tree.
 
 ### Base lines 338-495 — The ledger `step` names a…
 
@@ -669,6 +681,10 @@ class, never to grant one.
 
 ## RENDER_RELEVANT_LEDGER_STEPS
 
+Add a step here when an operator-facing reader needs recent history across
+rotation. Name the reader and the history it needs. Rotation normally retains
+these rows within `RENDER_STEP_RETENTION_WINDOW_MS` (30 minutes).
+
 ### Base lines 938-966 — RENDER-RELEVANT, not decision-relevant: consulted by…
 
 RENDER-RELEVANT, not decision-relevant: consulted by the console to render OPERATOR-VISIBLE
@@ -819,6 +835,15 @@ src/lib/doctor.ts's `readSweepPassSummaryTimestamps` reads both steps through do
 exported `SWEEP_LIVENESS_STEPS` boundary marker (`.has(step)`) — the single source
 `test/ledger-render-retention.test.ts`'s derived-from-consumers lock also scans, so this
 registration cannot silently rot the way an untested hardcoded pair could.
+
+## MODEL_ATTRIBUTION_LEDGER_STEPS
+
+Add a step here when per-model attribution depends on its row surviving beyond
+the render window. The sole member, `implement.done`, carries `served_model` and
+`routed_model` from `workerLedgerFields`. `verdict` remains the terminal decision
+row. `implement.done` also appears in the render set for the retention census.
+Rotation checks model attribution first, so the row bypasses the 30-minute window
+and is subject to the 200-row step cap.
 
 ## MAX_RETAINED_LINES_PER_STEP
 
