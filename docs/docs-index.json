@@ -1508,6 +1508,12 @@
       "grepHint": "Scout-lane task structure"
     },
     {
+      "path": "docs/recon/slo-ladder-replay-over-refused-escalate-and-held-blocked-fixable-prs.md",
+      "title": "SLO ladder replay over refused-escalate and held blocked-fixable PRs",
+      "summary": "Keep the current entry gate for both dispositions. Widening would add one October",
+      "grepHint": "SLO ladder replay over refused-escalate and held blocked-fixable PRs"
+    },
+    {
       "path": "docs/recon/the-polled-404.md",
       "title": "The polled 404 — a real `gh` 404, silently caught, that leaks anyway (W1-T3679)",
       "summary": "METHOD, STATED UP FRONT. This repo (checked out here as a worktree) has no live shell into the",
