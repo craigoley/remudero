@@ -8,6 +8,90 @@ removed block exactly as it stood, comment markers included. The source file kee
 
 Base revision: origin/main at b586cc7d6ebb7bc824469eb50df05c7b7c36d668; every line number below is that revision's.
 
+## decision_verdict contract check
+
+Checked on 2026-12-17 against `4f27f0c1a4f9baf85a9f200747d2fb7105cfe510`,
+which matched the locally cached `origin/main`. References in this section describe
+that revision, separately from the archived comments below.
+
+### Where the verdict is built and carried
+
+`src/lib/review.ts` defines `CriterionVerdict` and `ReviewVerdict`. `judgeCriterion`
+builds each criterion; `judgeReview` folds them into the aggregate verdict, and
+`judgeReviewAsync` obtains proof observations and folds them through the same judge.
+The optional `CriterionVerdict.preProofVerdict` and aggregate counts
+`ReviewVerdict.overturnedToUnmet` / `overturnedToMet` already exist at this revision:
+`judgeCriterion` supplies the former, and `judgeReview` computes the latter from
+the criteria. This check introduces no field or count.
+
+The production writers and recovery paths are:
+
+- `src/cli/commands/review.ts`: the normal review builds `reviewPostedRow` with
+  `decision_verdict: verdict`, logs `review.posted`, then calls
+  `writeReviewEvidenceRecord`. Its held and restored review paths also carry verdicts.
+- `src/cli/commands/sweep.ts`: delivered evidence, restoration and verdict reuse
+  read prior verdicts and append `review.posted` with the resulting verdict.
+- `src/lib/review.ts`: guarded posting can replace the effective verdict; outbox
+  storage retains it, and `drainReviewOutbox` appends the replayed verdict.
+- `src/run-task.ts`: the dependency-review lane records
+  `posted.effectiveVerdict` when guarded posting returns a non-success state.
+- `src/lib/sweep.ts`: GitHub evidence recovery appends `record.row` as
+  `review.posted`, so the evidence record's projection becomes the recovered verdict.
+- `src/lib/ledger.ts`: `LedgerLine` permits `[k: string]: unknown`;
+  `appendLedgerWhole` spreads the supplied row and serializes it with `JSON.stringify`.
+  It does not validate or enumerate nested `decision_verdict` fields. An undefined
+  optional property is omitted by JSON serialization.
+
+The direct reader/projection census (`git grep -l decision_verdict HEAD -- src`)
+also identifies these files, beyond the writers above:
+
+- `src/lib/tick-read-worker.ts`, `src/lib/prompt-render.ts`,
+  `src/lib/review-reasons-mirror.ts` and `src/lib/loop-decision.ts`.
+- `src/lib/ci-failure-corpus.ts`, `src/lib/eval-card.ts`,
+  `src/lib/field-trials-judges.ts`, `src/lib/fix-lineage-replay.ts`,
+  `src/lib/fix-progress-judge.ts` and `src/lib/golden-corpus.ts`.
+- `src/lib/review-replay-sample.ts`, `src/lib/review-shadow-pairs.ts`,
+  `src/lib/work-integrity.ts` and `src/lib/board-projection.ts`.
+- `src/lib/review-evidence-record.ts`, whose separate payload contract is described below.
+
+These are not all full-verdict consumers. For example, `pairingRowOf` in
+`review-shadow-pairs.ts` retains only criterion claims and `met` values;
+`workIntegrityRow` in `work-integrity.ts` selects named verdict fields; and
+`BOARD_ROW_UNREAD_FIELDS` in `board-projection.ts` discards `decision_verdict`.
+Adding a ledger field therefore does not automatically expose it on every read surface.
+
+### contract update needed for decision_verdict
+
+**None in `openapi/daemon.yaml` or `contracts/automation-flow-v1.json` for an
+optional verdict field plus aggregate counts carried only in the ledger.**
+The complete files were parsed and checked for NUL bytes and the literal
+`decision_verdict`: neither names that property. OpenAPI's sole `review.posted`
+mention is prose describing the activity feed's `review` verb, not a verdict schema.
+The automation-flow manifest covers automation actions, intent plans and external
+effects, with its own fixture and compatibility rules; it does not define review verdicts.
+`contracts/` contains three files at this revision: `automation-flow-v1.json`,
+`automation-flow-v1-fixtures.json` and `target-profiles.json`. The third describes
+target suite roots and quality profiles. None of these three defines `decision_verdict`.
+
+There is a narrower runtime contract in `src/lib/review-evidence-record.ts`:
+the `remudero-review-evidence:v1` GitHub comment's `payloadSchema` validates a
+`decision_verdict.criteria` projection, and `renderReviewEvidenceRecord` explicitly
+copies `claim`, `proof`, `reason`, `met`, `proof_exec` and optional `holdout`.
+`parseRecord` validates the payload on recovery. Additional ledger fields and
+aggregate counts do not pass through this projection automatically.
+
+For a future ledger-only addition, update the types and actual producing fold in
+`src/lib/review.ts`, with tests of that production path and historical rows lacking
+the optional values. Update `reviewLedgerLegibilityFields` there only if counts
+must also appear as top-level ledger fields. The CLI writers already carry the
+whole verdict. If GitHub evidence and its recovered rows must preserve the new
+values, also update `payloadSchema`, the input type and renderer in
+`src/lib/review-evidence-record.ts`, plus round-trip tests; schema changes alone
+cannot supply values the renderer never copies. Update any selected reader above
+only when its output is intended to use the new values. No OpenAPI, automation-flow
+manifest, fixture corpus or generated API-client schema change is required merely
+to add optional fields to the ledger verdict.
+
 ## W1-T13944 proof-executor timeout — measurement before changes
 
 Measured on 2026-12-14 at checkout revision
