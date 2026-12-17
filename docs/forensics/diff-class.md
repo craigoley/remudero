@@ -224,3 +224,87 @@ export function sourceTextPathsRead(content) {
       // test/host-capability-fixtures.test.ts ratchets against a declared allowlist this task's
       // file scope (W1-T1227) does not include.
 ```
+
+## The scanner load (research)
+
+The acceptance-author gate was fixed by W1-T16377 (#22085). In
+[`scripts/acceptance-author-gate.mjs`](../../scripts/acceptance-author-gate.mjs),
+`loadOpsScopeReaderModules()` lazily loads the catalog modules through ESM `import()` under
+`node --import tsx`. The bundled reviewer passes its statically linked modules to
+`readOpsScopeAtMergeBase()`.
+[`the-acceptance-author-gate-loads-its-catalog-modules-as-esm.test.ts`](../../test/review/the-acceptance-author-gate-loads-its-catalog-modules-as-esm.test.ts)
+checks that coverage maps `task-lookup.ts` without a `<define:import.meta>` entry and that the
+default and statically linked readers agree for found, absent, and unreadable records.
+
+The remaining CommonJS load is in [`scripts/diff-class.mjs`](../../scripts/diff-class.mjs).
+`runOrReadScanner()` caches the result of
+`createRequire(import.meta.url)("../src/lib/test-impact-map.ts")` on the first nonempty census
+request. Under tsx, that route compiles the scanner as CommonJS. The coverage hazard is latent.
+[`src/lib/test-impact-map.ts`](../../src/lib/test-impact-map.ts) has no `import.meta` and imports
+only `node:child_process`, `node:fs`, `node:path`, and `node:url`. A future `import.meta` in the
+scanner or a TypeScript dependency would expose the graph to the same substitution. The
+W1-T9565 [`CJS_API` guard](../../test/a-near-crossing-check-loads-the-gate-gardener-as-esm.test.ts)
+recognizes imports or requires of `tsx/cjs/api`. The scanner gets its require from
+`node:module`. The newer W1-T16377 [architecture guard](../../test/architecture-fitness.test.ts)
+detects that inline form and already lists `scripts/diff-class.mjs` in `CREATE_REQUIRE_SRC_EXEMPT`
+because its census callers are synchronous.
+
+### Load shapes and their ripple
+
+1. **Lazy ESM via `tsImport` from `tsx/esm/api`.** Make `censusSuiteFiles()` async and propagate the
+   promise through `testOnlyRun()`, `planReadingSuiteFiles()`, and CLI `main()` in
+   `scripts/diff-class.mjs`. The in-process callers below would have to await before iterating,
+   asserting on a return value, or checking a failure. `planOnlySuiteFiles()` has its own walk
+   and can stay synchronous. The subprocess callers can keep their arguments and output
+   contract if the CLI awaits inside its error handlers. The slow tier in
+   `.github/workflows/ci.yml` calls `--test-only-run` and `--list-plan-reading-suites` with bare
+   Node before dependency installation, so those census paths would need a way to resolve
+   tsx. Keep scanner loading lazy so classification still works in sparse, dependency-free
+   checkouts.
+2. **Synchronous `createRequire` with a named exception.** The existing
+   `CREATE_REQUIRE_SRC_EXEMPT` entry in `test/architecture-fitness.test.ts` already records the
+   synchronous contract. The CLI and in-process callers below keep their current call shape,
+   and the CommonJS hazard remains if the scanner graph grows. Adding an exception to another
+   guard or widening the existing one would require the operator's explicit approval.
+3. **A plain `.mjs` scanner.** A lazy synchronous load of a plain JavaScript scanner could
+   keep the CLI and in-process calls below synchronous and work before dependency installation.
+   A separate copy for `scripts/diff-class.mjs` would duplicate `stripComments()` and
+   `testFilesASuiteRunsOrReads()` from `src/lib/test-impact-map.ts`. Both also feed
+   `src/lib/affected-suites.ts`, so fixes to which test paths count as run or read would have
+   to land in both implementations. A shared extraction would move that work to the scanner
+   module and its importers, including the impact map and affected-suite selector.
+
+At `ec178def40`, the symbol sweep for `censusSuiteFiles`, `testOnlyRun`, `planOnlySuiteFiles`,
+`planReadingSuiteFiles`, and `list-census-suites` includes prose and guard references. The
+in-process and subprocess call sites have different migration costs.
+
+- **In-process tests** include `test/a-census-suite-is-unreachable-from-the-symbols-a-diff-changes.test.ts`,
+  `test/a-changed-test-selects-the-suites-that-run-or-read-it.test.ts`,
+  `test/a-plan-only-diff-runs-the-suites-that-read-its-paths.test.ts`,
+  `test/a-suite-that-lists-only-its-fixtures-is-not-a-tree-walker.test.ts`,
+  `test/a-test-only-change-runs-its-own-tests.test.ts`,
+  `test/a-test-only-diff-runs-the-suites-that-walk-the-test-tree.test.ts`,
+  `test/ci/gates/test-rules-declares-the-rule-suites.test.ts`,
+  `test/ci/the-plan-reading-walk-skips-a-mutant-shadow.test.ts`,
+  `test/ci/the-selector-reaches-every-whole-tree-suite-it-missed.test.ts`,
+  `test/doctrine-and-root-markdown-are-docs.test.ts`, `test/fast-lane-classifier.test.ts`,
+  `test/suite-selection-sees-tests-in-subfolders.test.ts`,
+  `test/the-fast-lane-cannot-see-a-suite-that-joins-its-docs-path.test.ts`, and
+  `test/the-selector-learns-from-its-misses.test.ts`. The in-process comparison in
+  `test/preflight-author-sizes-its-selection-by-reach-and-host-capacity.test.ts` uses the
+  independent `planOnlySuiteFiles()` path.
+- **Production subprocess callers** include `src/lib/affected-suites.ts` and
+  `src/lib/worker-provider.ts` request census and plan-reading listings.
+  `src/lib/affected-suites.ts` and `src/lib/retro-preflight.ts` also use the plan-only listing.
+  `.github/workflows/ci.yml` consumes test-only and plan-reading output.
+- **Other matches.** `test/the-coverage-precheck-runs-no-worker-written-selector-script.test.ts`
+  runs the listing as a subprocess for comparison.
+  `test/a-diff-with-no-src-path-skips-coverage-but-not-its-tests.test.ts` and
+  `test/a-test-helper-change-runs-the-slow-tier.test.ts` cover workflow behavior.
+  `test/architecture-fitness.test.ts` owns the load guard and its exception.
+
+**Recommendation for the operator.** Prefer lazy ESM through `tsImport` if the scanner is
+migrated. It preserves a single scanner implementation and removes the CommonJS coverage risk
+for future scanner dependencies. Include the async callers and a before-installation CLI check
+in that migration. Once the architecture guard stops finding the inline require, remove its
+stale exception.
