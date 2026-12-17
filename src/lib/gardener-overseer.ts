@@ -56,7 +56,7 @@ export const OVERSEER_MIN_INTERVAL_MS = HOUR_MS;
 
 /** The ledger lines the overseer reads — a raw-line prefilter, so the union is not parsed whole.
  *  W1-T10728: the retro's four outcome steps match whole, never as a suffix, as does W1-T12834's plan-PR refusal. */
-export const OVERSEER_STEP_PATTERN = /"step":"([^"]*(\.(scorecard|gardener_failed|garden_filing_failed|garden_filing_escalated|gardener_judged)|garden\.(pass|due_failed)|evidence_coverage\.pass|selector-shadow\.report|flow\.report|fixlane\.report|machine_judge\.failed|host_resource\.failed)|retro\.(synthesized|no_op|error)|retro_aborted_integrity|plan_pr\.preflight_refused)"/;
+export const OVERSEER_STEP_PATTERN = /"step":"([^"]*(\.(scorecard|gardener_failed|garden_filing_failed|garden_filing_escalated|gardener_judged|landing_refused|garden_dispose_failed)|garden\.(pass|due_failed)|evidence_coverage\.pass|selector-shadow\.report|flow\.report|fixlane\.report|machine_judge\.failed|host_resource\.(failed|file_failed)|(flow|flake_incident|evidence_coverage)\.filing_failed|issue_revalidation\.(failed|action_failed)|plan\.ops_landing_failed)|retro\.(synthesized|no_op|error)|retro_aborted_integrity|plan_pr\.preflight_refused)"/;
 
 /**
  * W1-T10728: loops the overseer judges by their failures alone, each with the ledger rows that are its evidence.
@@ -76,7 +76,22 @@ const KIND_BY_SUFFIX: Record<string, EventKind> = {
   garden_filing_failed: "filing_failed",
   garden_filing_escalated: "filing_escalated",
   gardener_judged: "judged",
+  // W1-T12843: a change the landing lint refused was not filed, and a checkout that stayed behind is the pass's own fault.
+  landing_refused: "filing_failed",
+  garden_dispose_failed: "failed",
 };
+
+/** W1-T12843: garden failure rows whose names fit no suffix above, each under its garden's own name. A pass that wrote
+ *  one exited 0, so the registry counted it as a success and the overseer never noticed. */
+const FAILURE_STEPS: ReadonlyMap<string, { name: string; kind: EventKind }> = new Map([
+  ["flow.filing_failed", { name: "flow", kind: "filing_failed" }],
+  ["flake_incident.filing_failed", { name: "flake_incident", kind: "filing_failed" }],
+  ["evidence_coverage.filing_failed", { name: "evidence_coverage", kind: "filing_failed" }],
+  ["host_resource.file_failed", { name: "host_resource", kind: "filing_failed" }],
+  ["plan.ops_landing_failed", { name: "plan", kind: "filing_failed" }],
+  ["issue_revalidation.failed", { name: "issue-revalidation", kind: "failed" }],
+  ["issue_revalidation.action_failed", { name: "issue-revalidation", kind: "failed" }],
+]);
 
 const legacyName = (name: string): string => ({
   "machine-judge": "machine_judge", "host-resource": "host_resource",
@@ -103,6 +118,8 @@ export function classifyGardenerStep(step: unknown): { name: string; kind: Event
   // and `retro.preflight_failed` keeps its own strike cap (`retro.publication.escalated`), so neither is read.
   if (step === "retro.synthesized" || step === "retro.no_op") return { name: "retro", kind: "pass" };
   if (step === "retro.error" || step === "retro_aborted_integrity") return { name: "retro", kind: "failed" };
+  const failure = FAILURE_STEPS.get(step);
+  if (failure !== undefined) return { ...failure };
   const dot = step.lastIndexOf(".");
   const name = step.slice(0, dot);
   const suffix = step.slice(dot + 1);
@@ -346,11 +363,11 @@ function groupEvents(rows: readonly Row[], registered: readonly string[] | undef
       : classifyGardenerStep(row.step);
     const at = tsOf(row);
     if (!c || Number.isNaN(at) || c.name === "overseer") continue;
-    // A scorecard written beside a failed filing is a measurement, not a healthy pass: counting it
+    // A scorecard written beside a failed filing or a refused landing is a measurement, not a healthy pass: counting it
     // would hide the filing streak it sits next to.
     const name = legacyName(c.name);
     const list = byName.get(name) ?? [];
-    list.push({ at, kind: c.kind === "pass" && row.filing_failed !== undefined ? "judged" : c.kind, row });
+    list.push({ at, kind: c.kind === "pass" && (row.filing_failed !== undefined || row.landing_refused === true) ? "judged" : c.kind, row });
     byName.set(name, list);
   }
   for (const list of byName.values()) {

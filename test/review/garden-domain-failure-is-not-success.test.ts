@@ -99,3 +99,17 @@ test("W1-T15726: the pass observer names the checks of a preflight refusal logge
   overseer.log("gardener_overseer.overseer_failed", { error: "x" });
   assert.equal(overseer.cause(), "GardenPassError: gardener_overseer.overseer_failed: x");
 });
+
+test("W1-T12843: a pass that only ledgers a refused landing or a failed filing is a failed pass, and a clean one is not", () => {
+  for (const step of ["flow.filing_failed", "flake_incident.filing_failed", "evidence_coverage.filing_failed", "host_resource.file_failed", "plan.ops_landing_failed",
+    "issue_revalidation.failed", "issue_revalidation.action_failed", "config.landing_refused", "redesign.garden_dispose_failed"]) {
+    const observer = gardenFailureObserver(() => {});
+    observer.log(step, { error: "boom" });
+    observer.log("config.scorecard", { landing_refused: true });
+    assert.equal(observer.cause(), `GardenPassError: ${step}: boom`, step);
+  }
+  const clean = gardenFailureObserver(() => {});
+  for (const step of ["config.scorecard", "flow.report", "flow.filing_deferred", "evidence_coverage.filed", "host_resource.filed", "issue_revalidation.pass", "plan.ops_landing",
+    "queue_judge.row_refused", "scout.record_refused", "selector-shadow.cache_failed", "test.evidence_failed"]) clean.log(step, { error: "said" });
+  assert.equal(clean.cause(), undefined, "a pass that writes only these exits 0");
+});
