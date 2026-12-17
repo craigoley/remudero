@@ -1184,6 +1184,12 @@
       "grepHint": "W1-T15495 record custody"
     },
     {
+      "path": "docs/forensics/w1-t15590-record-location.md",
+      "title": "W1-T15590 task record location",
+      "summary": "record-verdict: found",
+      "grepHint": "W1-T15590 task record location"
+    },
+    {
       "path": "docs/forensics/w1-t16152-authoritative-record.md",
       "title": "W1-T16152 follow-up: authoritative task record and resolution",
       "summary": "This checkout holds no plan record for W1-T16152; its authoritative record is held in the configured ops catalog.",
