@@ -19,7 +19,7 @@ import { dirname } from "node:path";
 import { planDestinationRepository } from "./plan-destination.js";
 import { defaultOpsCatalogApi, readBranchSha, readOpsCatalogSnapshotAsync, type OpsCatalogApi } from "./ops-catalog-source.js";
 import type { AcceptanceCriterion, Task } from "./plan.js";
-import { isInFlightCatalogMove } from "./status.js";
+import { catalogMoveHeldIds, catalogMoveHoldReason } from "./status.js";
 
 const HOUSE_LAYOUT = resolveRepoLayout("", () => undefined);
 const PLAN_MONOLITH = `${HOUSE_LAYOUT.planDir}/tasks.yaml`;
@@ -187,7 +187,7 @@ export interface PlanSourceHolder {
 }
 
 export type BoardCatalogSummary =
-  | { outcome: "ok"; observedAt: string; taskCount: number }
+  | { outcome: "ok"; observedAt: string; taskCount: number; reason?: string }
   | { outcome: "unreadable"; observedAt: string; reason: string };
 export type BoardCatalogContext = BoardCatalogSummary & {
   readonly plan?: Plan;
@@ -266,21 +266,18 @@ export async function readBoardCatalogs(readPublic: () => Plan | undefined, stat
 
 function composeBoardCatalog(primary: Plan, ops: Plan, observedAt: string): BoardCatalogContext {
   const refused = (reason: string): BoardCatalogContext => catalogContext({ outcome: "unreadable", observedAt, reason }, primary);
-  const opsIds = new Set<string>();
-  const inFlight = new Set<string>();
-  for (const opsTask of ops.tasks) {
-    opsIds.add(opsTask.id);
-    const publicTask = primary.byId.get(opsTask.id);
-    if (publicTask === undefined) continue;
-    if (!isInFlightCatalogMove(publicTask, opsTask)) return refused("duplicate_task_id");
-    inFlight.add(opsTask.id);
-  }
+  const inFlight = catalogMoveHeldIds(primary, ops);
+  if (inFlight === undefined) return refused("duplicate_task_id");
+  const opsTasks = ops.tasks.filter(task => !inFlight.has(task.id));
+  const opsIds = new Set(opsTasks.map(task => task.id));
   const publicTasks = inFlight.size === 0 ? primary.tasks : primary.tasks.filter(task => !inFlight.has(task.id));
   if (publicTasks.some(task => task.depends_on.some(id => opsIds.has(id))) ||
-    ops.tasks.some(task => task.depends_on.some(id => !primary.byId.has(id) && !opsIds.has(id)))) return refused("invalid_cross_catalog_dependency");
+    opsTasks.some(task => task.depends_on.some(id => !primary.byId.has(id) && !ops.byId.has(id)))) return refused("invalid_cross_catalog_dependency");
   const publicView: Plan = inFlight.size === 0 ? primary : { tasks: publicTasks, byId: new Map(publicTasks.map(task => [task.id, task])) };
-  const combined: Plan = { tasks: [...publicTasks, ...ops.tasks], byId: new Map([...publicView.byId, ...ops.byId]) };
-  return catalogContext({ outcome: "ok", observedAt, taskCount: ops.tasks.length }, publicView, combined, opsIds);
+  const tasks = [...publicTasks, ...opsTasks];
+  const combined: Plan = { tasks, byId: new Map(tasks.map(task => [task.id, task])) };
+  return catalogContext({ outcome: "ok", observedAt, taskCount: opsTasks.length,
+    ...(inFlight.size > 0 ? { reason: catalogMoveHoldReason(inFlight) } : {}) }, publicView, combined, opsIds);
 }
 
 /** Private composite for the scoped board only. Legacy task-card/graph readers retain the public plan. */

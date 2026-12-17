@@ -1,4 +1,5 @@
 import { threadName } from "./thread-names.js";
+import { isDeepStrictEqual } from "node:util";
 import { execFileSync } from "node:child_process";
 import { ghExec, ghExecFile, ghTextAsync } from "./github-transport.js";
 import { DEFAULT_GH_CALL_TIMEOUT_MS, configureGithubInstallationBudget, createNonBlockingGhCallPacer, githubInstallationBudget, parseGhRateLimitHeaders, splitGhHeaderBlock, type GhRateLimitReading } from "./github-transport.js";
@@ -56,9 +57,10 @@ import { resolveRepoLayout } from "./repo-layout.js";
 import { prNumberFromSquashSubject, revertRestored, revertedMergesFromLog, type MainHistoryRecord, type RevertedMerge } from "./reverted-merges.js";
 import { taskIdFromRunBranch } from "./untasked-review.js";
 
-/** Host-private inputs for one status pass. Only the finite outcome is enumerable. */
+/** Host-private inputs for one status pass. Only the outcome and id-only hold reason are enumerable. */
 export interface CatalogStatusContext {
   outcome: OpsCatalogOutcome | "off" | "invalid_cross_catalog_dependency";
+  reason?: string;
   plan: Plan;
   inFlightMovedIds: ReadonlySet<string>;
   opsPlan?: Plan;
@@ -70,7 +72,8 @@ export interface CatalogStatusContext {
 function statusCatalogContext(outcome: CatalogStatusContext["outcome"], plan: Plan,
   opsPlan?: Plan, destination?: PlanDestinationRepository, commit?: string,
   inFlightMovedIds: ReadonlySet<string> = new Set(), refusal?: CatalogStatusContext["refusal"]): CatalogStatusContext {
-  return Object.freeze(Object.defineProperties({ outcome }, {
+  return Object.freeze(Object.defineProperties({ outcome, ...(outcome === "ok" && inFlightMovedIds.size > 0
+    ? { reason: catalogMoveHoldReason(inFlightMovedIds) } : {}) }, {
     plan: { value: plan }, opsPlan: { value: opsPlan }, destination: { value: destination }, commit: { value: commit },
     inFlightMovedIds: { value: inFlightMovedIds }, refusal: { value: refusal },
   })) as CatalogStatusContext;
@@ -89,15 +92,13 @@ export async function readCatalogStatusContext(publicPlan: Plan, stateDir: strin
       undefined, undefined, undefined, undefined, { stage: snapshot.refusalStage, bound: snapshot.bound });
   }
   const ops = snapshot.plan;
-  // W1-T14827: the mover's ops copy names its public record (moved_from) under the same shard file until the public
-  // removal lands. That id is read once, as the ops copy; any other id both catalogs hold is still a duplicate.
-  const shared = ops.tasks.filter(task => publicPlan.byId.has(task.id));
-  if (shared.some(task => !isInFlightCatalogMove(publicPlan.byId.get(task.id)!, task))) return statusCatalogContext("duplicate_task_id", publicPlan);
-  const inFlight = new Set(shared.map(task => task.id));
-  const publicView = shared.length === 0 ? publicPlan : viewWithout(publicPlan, inFlight);
-  const snapshotTasks = [...publicView.tasks, ...ops.tasks], snapshotById = new Map(snapshotTasks.map(task => [task.id, task]));
-  if (publicView.tasks.some(task => task.depends_on.some(id => ops.byId.has(id))) ||
-      ops.tasks.some(task => task.depends_on.some(id => !snapshotById.has(id)))) {
+  const inFlight = catalogMoveHeldIds(publicPlan, ops);
+  if (inFlight === undefined) return statusCatalogContext("duplicate_task_id", publicPlan);
+  const publicView = inFlight.size === 0 ? publicPlan : viewWithout(publicPlan, inFlight);
+  const opsView = viewWithout(ops, inFlight);
+  const snapshotTasks = [...publicView.tasks, ...opsView.tasks];
+  if (publicView.tasks.some(task => task.depends_on.some(id => opsView.byId.has(id))) ||
+      opsView.tasks.some(task => task.depends_on.some(id => !publicPlan.byId.has(id) && !ops.byId.has(id)))) {
     return statusCatalogContext("invalid_cross_catalog_dependency", publicPlan);
   }
   const tasks: Task[] = [];
@@ -150,6 +151,27 @@ export function isInFlightCatalogMove(publicTask: Task, opsTask: Task): boolean 
   const file = shardFileName(opsTask.sourcePath);
   return opsTask.moved_from !== undefined && MOVED_FROM_VALUE.test(opsTask.moved_from) &&
     file !== undefined && file === shardFileName(publicTask.sourcePath);
+}
+
+/** Validate move provenance and all parsed contract fields before holding shared ids. */
+export function catalogMoveHeldIds(primary: Plan, ops: Plan): Set<string> | undefined {
+  for (const plan of [primary, ops]) {
+    if (plan.tasks.length !== plan.byId.size || plan.tasks.some(task => plan.byId.get(task.id) !== task)) return undefined;
+  }
+  const held = new Set<string>();
+  for (const task of ops.tasks) {
+    const original = primary.byId.get(task.id);
+    if (original === undefined) continue;
+    const { sourcePath: _publicPath, ...publicFields } = original;
+    const { sourcePath: _opsPath, moved_from: _movedFrom, ...opsFields } = task;
+    if (!isInFlightCatalogMove(original, task) || !isDeepStrictEqual(publicFields, opsFields)) return undefined;
+    held.add(task.id);
+  }
+  return held;
+}
+
+export function catalogMoveHoldReason(ids: ReadonlySet<string>): string {
+  return `duplicate_task_id: ${[...ids].sort().join(", ")}`;
 }
 
 function viewWithout(plan: Plan, ids: ReadonlySet<string>): Plan {
