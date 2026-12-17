@@ -572,6 +572,12 @@
       "grepHint": "Trace why a done-marked task reached the implement lane"
     },
     {
+      "path": "docs/forensics/draft-and-cash-judge-call-failures.md",
+      "title": "Draft and risk-judge worker-call failures",
+      "summary": "Returned worker errors can lose their detailed cause when they become attempt receipts or shadow summaries; the draft router still treats them as unsuccessful…",
+      "grepHint": "Draft and risk-judge worker-call failures"
+    },
+    {
       "path": "docs/forensics/drain.md",
       "title": "Forensics — `src/lib/drain.ts`",
       "summary": "A verbatim archive of comment blocks compacted out of `src/lib/drain.ts`. Each heading names",
