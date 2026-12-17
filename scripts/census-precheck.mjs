@@ -2487,6 +2487,11 @@ function runCausedCensusSuites({ root, files, mergeBase, runSuites, ...optionsFo
   }
 }
 
+/** W1-T17263: one line as each part of a snapshot round's check STARTS, so a check its controller stops still says which part
+ *  it was in and what the parts before it took. `atMs` counts from this process's start. */
+const censusStage = (stage, files = []) => console.log(`census-stage: ${JSON.stringify({ stage, atMs: Math.round(performance.now()),
+  ...(files.length > 0 ? { suites: files.length, first: files[0] } : {}) })}`);
+
 const SNAPSHOT_REACH = "test/the-affected-suite-reach-ratchet.test.ts";
 const GIT_NAME_RE = /^git(?:[-.]|$)/;
 
@@ -2530,6 +2535,7 @@ function runSnapshotReach(snapshot, files, root) {
     priority: { wrap: (file, args) => ({ file, args }) } });
   const failing = run(root);
   if (failing.length === 0) return [];
+  censusStage("merge-base", failing);
   const temporary = mkdtempSync(join(tmpdir(), "rmd-census-snapshot-base-"));
   try {
     for (const path of snapshot.basePaths) {
@@ -2564,6 +2570,7 @@ function runSnapshotGitFree(snapshot, files, root) {
     const run = (cwd) => runCensusSuitesViaChild({ root: cwd, files, priority: identity, pathOverride: noGit.bin });
     const failing = run(root);
     if (failing.length === 0) return [];
+    censusStage("merge-base", failing);
     return withSnapshotGitFreeBase(snapshot, root, (temporary) => {
       for (const file of failing) {
         if (!existsSync(join(temporary, file))) throw new Error(`merge-base suite ${file} is absent`);
@@ -2653,6 +2660,7 @@ export function runSnapshotReaders({ files, root, readerRuntimePolicy, snapshotP
       try {
         if (measure(root, snapshotPath).length === 0) continue;
         if (!snapshot.basePaths.includes(file)) throw new Error(`merge-base suite ${file} is absent`);
+        censusStage("merge-base", [file]);
         const baseRed = withSnapshotGitFreeBase(snapshot, root, (temporary) => {
           const state = join(temporary, "state");
           mkdirSync(state);
@@ -2932,6 +2940,7 @@ export function main(argv, { measure = measureViaChild, admitted = listAdmittedC
   try {
     const snapshot = readCensusSnapshot();
     if (snapshot && resolve(snapshot.root) !== root) throw new Error("census snapshot belongs to another worktree");
+    if (snapshot) censusStage("counts");
     const mergeBase = snapshot?.mergeBase ?? gitOut(root, ["merge-base", "HEAD", values.base]).trim();
     changed = snapshot
       ? [...new Set([...snapshot.basePaths, ...censusSnapshotPaths(snapshot)])]
@@ -2981,6 +2990,7 @@ export function main(argv, { measure = measureViaChild, admitted = listAdmittedC
       console.log(`census-precheck: full pass runs - ${decision.reason}`);
     }
     const countsRefuse = violations.length > 0;
+    if (snapshot) censusStage("instrument-surface");
     const instrument = evaluateInstrumentSurface({
       changed,
       readHead: readers.readHead,
@@ -3003,6 +3013,7 @@ export function main(argv, { measure = measureViaChild, admitted = listAdmittedC
     violations.push(...instrument.violations);
     if (instrument.unmeasured !== null) unmeasured.push(`instrument-surface NOT MEASURED - ${instrument.unmeasured}`);
     if (countsRefuse) unmeasured.unshift("census suites NOT STARTED - the counts above already refuse this branch");
+    if (snapshot && !countsRefuse) censusStage("admission");
     const suites = countsRefuse ? { violations: [], unmeasured: null } : evaluateAdmittedCensusSuites({
       changed,
       ...readers,
@@ -3020,6 +3031,7 @@ export function main(argv, { measure = measureViaChild, admitted = listAdmittedC
             throw e;
           }
         }
+        censusStage("suites", files);
         if (options.readerRuntimePolicy !== undefined) {
           const readers = runSnapshotReaders({ files, root, snapshot, readerRuntimePolicy: options.readerRuntimePolicy,
             snapshotPath: process.env[CENSUS_SNAPSHOT_ENV], platform,
@@ -3032,6 +3044,7 @@ export function main(argv, { measure = measureViaChild, admitted = listAdmittedC
         return measured.failing;
       },
     });
+    if (snapshot) censusStage("end");
     violations.push(...suites.violations);
     for (const reason of suites.deferred ?? []) console.log(`census-precheck: census suites deferred to CI: ${reason}`);
     const suiteReasons = [...(suites.unmeasured === null ? [] : [suites.unmeasured]), ...snapshotUnmeasured];
