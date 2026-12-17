@@ -79,8 +79,11 @@ export const CENSUS_SNAPSHOT_ENV = "RMD_CENSUS_SNAPSHOT";
 export const CENSUS_SNAPSHOT_ROOTS = [...MEASURED_ROOTS, "test", "plan"];
 
 export function readCensusSnapshot(path = process.env[CENSUS_SNAPSHOT_ENV]) {
-  if (!path) return null;
-  const snapshot = JSON.parse(readFileSync(path, "utf8"));
+  return path ? parseCensusSnapshot(readFileSync(path, "utf8")) : null;
+}
+
+function parseCensusSnapshot(text) {
+  const snapshot = JSON.parse(text);
   if (snapshot.version !== 1 || typeof snapshot.root !== "string" || typeof snapshot.mergeBase !== "string" ||
       !Array.isArray(snapshot.headPaths) || !Array.isArray(snapshot.basePaths) ||
       !snapshot.baseBlobs || typeof snapshot.baseBlobs !== "object" || Array.isArray(snapshot.baseBlobs) ||
@@ -1021,56 +1024,38 @@ function censusReaderContext(root, child, options) {
  * (the snapshot's own population), so no git process is spawned and the context still follows the tree.
  */
 export function snapshotReaderContext(snapshot, root, child, options) {
-  const dependencies = join(root, "node_modules");
-  const dependency = lstatSync(dependencies, { throwIfNoEntry: false }) ? statSync(dependencies) : null;
-  if (dependency && !dependency.isDirectory()) throw new Error("source-reader runtime is UNKNOWN: node_modules is not a directory donor");
-  const input = { root: resolve(root), mergeBase: snapshot.mergeBase,
-    files: censusSnapshotPaths(snapshot).map((p) => [p, existsSync(join(root, p)) ? readFileSync(join(root, p)).toString("base64") : null]),
-    dependency: dependency ? [realpathSync(dependencies), dependency.dev, dependency.ino,
-      ...["package-lock.json", "node_modules/tsx/package.json"].map((p) => existsSync(join(root, p)) ? readFileSync(join(root, p)).toString("base64") : null)] : null,
-    loader: readFileSync(fileURLToPath(import.meta.resolve("tsx"))).toString("base64"),
-    runtime: [process.execPath, process.version, process.versions.v8, process.platform, process.arch],
-    command: child, environment: Object.entries(options.env).sort(([a], [b]) => a.localeCompare(b)),
-    // W1-T15795: the snapshot file's own bytes, as censusReaderContext hashes them.
-    snapshot: options.env[CENSUS_SNAPSHOT_ENV] ? readFileSync(options.env[CENSUS_SNAPSHOT_ENV]).toString("base64") : null };
-  return createHash("sha256").update(JSON.stringify(input)).digest("hex");
+  return digestSnapshotReaderContext(snapshot, root, child, options, readSnapshotContextBytes(options));
 }
 
-/** Every regular file under the census roots of `root`, sorted by path, node_modules skipped (no git is read). */
-function censusRootFiles(root) {
-  const out = [];
-  function walk(rel) {
-    const stat = lstatSync(join(root, rel), { throwIfNoEntry: false });
-    if (!stat) return;
-    if (stat.isFile()) { out.push(rel); return; }
-    if (!stat.isDirectory()) return;
-    for (const entry of readdirSync(join(root, rel))) if (entry !== "node_modules") walk(posix.join(rel, entry));
-  }
-  for (const dir of CENSUS_SNAPSHOT_ROOTS) walk(dir);
-  return out.sort();
+function readSnapshotContextBytes(options) {
+  const path = options.env[CENSUS_SNAPSHOT_ENV];
+  return path ? readFileSync(path) : null;
 }
 
-/**
- * W1-T15787: the git-free calibration context of a snapshot run. It keeps every input of censusReaderContext that
- * reads no git, and replaces its four git reads with one digest over the bytes of every regular file under the
- * census roots, so a change to any of them (or to the snapshot file's own bytes) changes the context.
- */
-export function censusSnapshotReaderContext(root, child, options) {
+function digestSnapshotReaderContext(snapshot, root, child, options, bytes) {
+  if (resolve(snapshot.root) !== resolve(root)) throw new Error("census snapshot belongs to another worktree");
   const dependencies = join(root, "node_modules");
   const dependency = lstatSync(dependencies, { throwIfNoEntry: false }) ? statSync(dependencies) : null;
   if (dependency && !dependency.isDirectory()) throw new Error("source-reader runtime is UNKNOWN: node_modules is not a directory donor");
   const tree = createHash("sha256");
-  for (const p of censusRootFiles(root)) {
-    tree.update(`${p}\0${createHash("sha256").update(readFileSync(join(root, p))).digest("hex")}\n`);
+  for (const p of censusSnapshotPaths(snapshot)) {
+    tree.update(JSON.stringify([p, createHash("sha256").update(readFileSync(join(root, p))).digest("hex")]));
   }
-  const input = { root: resolve(root), tree: tree.digest("hex"),
+  const input = { root: resolve(root), mergeBase: snapshot.mergeBase, tree: tree.digest("hex"),
     dependency: dependency ? [realpathSync(dependencies), dependency.dev, dependency.ino,
       ...["package-lock.json", "node_modules/tsx/package.json"].map((p) => existsSync(join(root, p)) ? readFileSync(join(root, p)).toString("base64") : null)] : null,
     loader: readFileSync(fileURLToPath(import.meta.resolve("tsx"))).toString("base64"),
     runtime: [process.execPath, process.version, process.versions.v8, process.platform, process.arch],
     command: child, environment: Object.entries(options.env).sort(([a], [b]) => a.localeCompare(b)),
-    snapshot: options.env[CENSUS_SNAPSHOT_ENV] ? readFileSync(options.env[CENSUS_SNAPSHOT_ENV]).toString("base64") : null };
+    snapshot: bytes === null ? null : createHash("sha256").update(bytes).digest("hex") };
   return createHash("sha256").update(JSON.stringify(input)).digest("hex");
+}
+
+/** Each sample binds the bytes of the snapshot and the tree those same bytes name. */
+export function censusSnapshotReaderContext(root, child, options) {
+  const bytes = readSnapshotContextBytes(options);
+  if (bytes === null) throw new Error("source-reader runtime is UNKNOWN: no census snapshot file");
+  return digestSnapshotReaderContext(parseCensusSnapshot(bytes.toString("utf8")), root, child, options, bytes);
 }
 
 /** A snapshot run (its env names the snapshot file) derives its context from the tree; any other run reads git. */
@@ -2579,60 +2564,103 @@ function runSnapshotGitFree(snapshot, files, root) {
     const run = (cwd) => runCensusSuitesViaChild({ root: cwd, files, priority: identity, pathOverride: noGit.bin });
     const failing = run(root);
     if (failing.length === 0) return [];
-    const temporary = mkdtempSync(join(tmpdir(), "rmd-census-snapshot-base-"));
-    try {
-      for (const path of snapshot.basePaths) {
-        if (typeof snapshot.baseBlobs[path] !== "string") throw new Error(`snapshot lacks base blob ${path}`);
-        mkdirSync(dirname(join(temporary, path)), { recursive: true });
-        writeFileSync(join(temporary, path), snapshot.baseBlobs[path]);
-      }
-      const owned = new Set([...snapshot.basePaths.map((path) => path.split("/")[0]), ".git", "state"]);
-      for (const entry of readdirSync(root)) {
-        if (!owned.has(entry)) symlinkSync(join(root, entry), join(temporary, entry));
-      }
+    return withSnapshotGitFreeBase(snapshot, root, (temporary) => {
       for (const file of failing) {
         if (!existsSync(join(temporary, file))) throw new Error(`merge-base suite ${file} is absent`);
       }
       const baseFailing = new Set(run(temporary));
       return failing.filter((file) => !baseFailing.has(file));
-    } finally {
-      rmSync(temporary, { recursive: true, force: true });
-    }
+    });
   } finally {
     noGit.cleanup();
   }
 }
 
-// W1-T15909: how a child that ran with git absent from PATH reports the spawn it could not make, and the reader source
-// that spawns git by name (`spawnSync("git"`, `execSync("git log"`) or through the shared git fixture helper.
-const GIT_ABSENT_OUTPUT_RE = /\bspawn(?:Sync)?\s+git\b|\bgit: (?:command )?not found\b|\bENOENT\b[^\n]*\bgit\b/;
+function withSnapshotGitFreeBase(snapshot, root, useBase) {
+  const temporary = mkdtempSync(join(tmpdir(), "rmd-census-snapshot-base-"));
+  try {
+    for (const path of snapshot.basePaths) {
+      if (typeof snapshot.baseBlobs[path] !== "string") throw new Error(`snapshot lacks base blob ${path}`);
+      mkdirSync(dirname(join(temporary, path)), { recursive: true });
+      writeFileSync(join(temporary, path), snapshot.baseBlobs[path]);
+    }
+    const owned = new Set([...snapshot.basePaths.map((path) => path.split("/")[0]), ".git", "state"]);
+    for (const entry of readdirSync(root)) {
+      if (!owned.has(entry)) symlinkSync(join(root, entry), join(temporary, entry));
+    }
+    return useBase(temporary);
+  } finally {
+    rmSync(temporary, { recursive: true, force: true });
+  }
+}
+
+const GIT_ABSENT_OUTPUT_RE = /\bspawn(?:Sync)?\s+git\s+ENOENT\b|\bgit: (?:command )?not found\b|\bENOENT\b[^\n]*\bgit\b/;
 const GIT_SPAWN_SOURCE_RE = /\b(?:spawnSync|execFileSync|execSync|spawn|execFile|exec)\s*\(\s*(["'`])git\b|helpers\/git-repo\b/;
 
-/**
- * W1-T15909: the source readers a snapshot round admits, each calibrated and qualified alone (one file per call) by
- * runCensusSuitesViaChild over the round's own tree, with git absent from PATH and a calibration context read off the
- * snapshot tree (censusSnapshotReaderContext spawns no git). A reader red on that tree is a refusal by name, with no
- * merge-base rerun; a red that git's absence can explain, and any run that cannot complete, is `notMeasured` by file
- * name with its reason, never a pass.
- */
-export function runSnapshotReaders({ files, root, readerRuntimePolicy, snapshotPath, platform = process.platform, run = runCensusSuitesViaChild }) {
+// Record direct Node spawns even if the reader catches ENOENT and exits green.
+function snapshotReaderPriority(attempt) {
+  const preload = `
+    import childProcess from "node:child_process";
+    import { writeFileSync } from "node:fs";
+    import { syncBuiltinESMExports } from "node:module";
+    import { basename } from "node:path";
+    const record = (file) => {
+      if (typeof file === "string" && ${GIT_NAME_RE}.test(basename(file))) writeFileSync(${JSON.stringify(attempt)}, "");
+    };
+    const wrap = (target, name, fileOf) => {
+      const spawn = target[name];
+      target[name] = function (...args) {
+        record(fileOf(args[0]));
+        return Reflect.apply(spawn, this, args);
+      };
+    };
+    wrap(childProcess.ChildProcess.prototype, "spawn", (options) => options?.file);
+    for (const name of ["spawnSync", "execFileSync"]) wrap(childProcess, name, (file) => file);
+    const firstWord = (command) => typeof command === "string" ? command.trimStart().split(/\\s/, 1)[0] : undefined;
+    for (const name of ["exec", "execSync"]) wrap(childProcess, name, firstWord);
+    syncBuiltinESMExports();
+  `;
+  const url = `data:text/javascript;base64,${Buffer.from(preload).toString("base64")}`;
+  return { wrap: (file, args) => ({ file, args: ["--import", url, ...args] }) };
+}
+
+/** W1-T16147: price each reader on the round's tree and compare a measured failure to the frozen base. */
+export function runSnapshotReaders({ files, root, readerRuntimePolicy, snapshotPath, snapshot = readCensusSnapshot(snapshotPath),
+  platform = process.platform, history, run = runCensusSuitesViaChild }) {
   if (!existsSync(join(root, "node_modules"))) throw new Error(`${root} has no node_modules, so ${files.join(", ")} cannot run from it`);
   const noGit = makeGitAbsentBin();
   const failing = [];
   const notMeasured = [];
   try {
     for (const file of files) {
-      let output = "";
+      const unavailable = (reason) => new Error(`git-free snapshot cannot tell its red from git's absence (${reason})`);
+      const measure = (dir, path) => {
+        const attempt = join(dirname(noGit.bin), randomUUID());
+        const red = run({ root: dir, files: [file], readerRuntimePolicy, snapshotPath: path, platform, history, pathOverride: noGit.bin,
+          priority: snapshotReaderPriority(attempt),
+          readContext: censusSnapshotReaderContext,
+          observe: (res) => {
+            if (existsSync(attempt)) throw unavailable("its child attempted to spawn git");
+            if (GIT_ABSENT_OUTPUT_RE.test(`${res.stdout ?? ""}\n${res.stderr ?? ""}`)) {
+              throw unavailable("its output reports a git spawn that failed");
+            }
+          } });
+        if (red.length > 0 && GIT_SPAWN_SOURCE_RE.test(readFileSync(join(dir, file), "utf8"))) {
+          throw unavailable("its source spawns git");
+        }
+        return red;
+      };
       try {
-        const red = run({ root, files: [file], readerRuntimePolicy, snapshotPath, platform, pathOverride: noGit.bin,
-          priority: { wrap: (exe, args) => ({ file: exe, args }) },
-          readContext: (dir, child, options) => censusSnapshotReaderContext(dir, child, options),
-          observe: (res) => { output += `${res.stdout ?? ""}\n${res.stderr ?? ""}\n`; } });
-        if (red.length === 0) continue;
-        const source = readFileSync(join(root, file), "utf8");
-        const evidence = GIT_ABSENT_OUTPUT_RE.test(output) ? "its output reports a git spawn that failed" : GIT_SPAWN_SOURCE_RE.test(source) ? "its source spawns git" : null;
-        if (evidence === null) failing.push(...red);
-        else notMeasured.push(`${file}: git-free snapshot cannot tell its red from git's absence (${evidence})`);
+        if (measure(root, snapshotPath).length === 0) continue;
+        if (!snapshot.basePaths.includes(file)) throw new Error(`merge-base suite ${file} is absent`);
+        const baseRed = withSnapshotGitFreeBase(snapshot, root, (temporary) => {
+          const state = join(temporary, "state");
+          mkdirSync(state);
+          const path = join(state, "snapshot.json");
+          writeFileSync(path, JSON.stringify({ ...snapshot, root: temporary, headPaths: snapshot.basePaths }), { mode: 0o444 });
+          return measure(temporary, path);
+        });
+        if (baseRed.length === 0) failing.push(file);
       } catch (e) {
         notMeasured.push(`${file}: ${String(e?.message ?? e)}`);
       }
@@ -2665,9 +2693,8 @@ function runSnapshotSuites(snapshot, files, root) {
   return { failing, notMeasured };
 }
 
-/** Snapshot-only controller work: source-reader policies that require Git stay explicitly unmeasured.
- * Static structural Git-free suites each get head/base children; the joined group and reach do too.
- * The controller needs its own setup allowance plus those existing bounded children. */
+/** The fixed stages of snapshot controller work include setup, admission, and head/base children
+ * for reach, the joined git-free group and each static structural git-free suite. */
 export function snapshotControllerBudget({ suiteHistory } = {}) {
   const gitFree = [...PRECHECK_TRIGGERED_SUITES, ...PRECHECK_PATH_TRIGGERED_SUITES].filter(member => member.gitFree === true);
   const structural = new Set(gitFree.filter(member => member.structural === true).map(member => member.testFile));
@@ -2994,8 +3021,9 @@ export function main(argv, { measure = measureViaChild, admitted = listAdmittedC
           }
         }
         if (options.readerRuntimePolicy !== undefined) {
-          const readers = runSnapshotReaders({ files, root, readerRuntimePolicy: options.readerRuntimePolicy,
-            snapshotPath: process.env[CENSUS_SNAPSHOT_ENV], platform });
+          const readers = runSnapshotReaders({ files, root, snapshot, readerRuntimePolicy: options.readerRuntimePolicy,
+            snapshotPath: process.env[CENSUS_SNAPSHOT_ENV], platform,
+            history: { path: suiteHistoryPath, mode: process.env[CENSUS_READER_HISTORY_ENV] === "act" ? "act" : "shadow" } });
           snapshotUnmeasured.push(...readers.notMeasured);
           return readers.failing;
         }

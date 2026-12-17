@@ -2938,6 +2938,11 @@ export function buildSweepEffects(
   return buildSweepEffectsFromModule(sweepCommandHost({ freshTreeGit: (args) => execFileSync("git", args, { encoding: "utf8", stdio: "pipe" }).toString() }), { ...deps, feedbackLandingStateRoot: deps.feedbackLandingStateRoot ?? deps.config.root });
 }
 
+/** W1-T17259: a judgment that holds a reviewed, green head's merge waits for memory with the reviews, not the advisory lanes.
+ *  Its shadow copy decides nothing and keeps its own place. */
+export const mergeHoldingJudgeStart = (args: SpawnWorkerArgs): SpawnWorkerArgs =>
+  args.routingTrial?.id === JUDGE_SHADOW_TRIAL_ID ? args : { ...args, memoryRankAs: "review" };
+
 /**
  * W1-T5633 — the sweep's code-scanning judge and its PR comment, wired beside {@link handedOffHeadRiskJudge} at every sweep entrypoint. The judge is the
  * SAME mount, policy and spend collector, shown the alerts and the PR's own diff hunks (REST `patch`, bounded); its escalation is a no-op, because an
@@ -2991,7 +2996,7 @@ export function codeScanningJudgeDeps(
             // W1-T14916: a spawn a retired daemon withheld is not an empty answer; throw so the gate writes no ruling.
             const raw = spawn ?? benchmarkNonDispatchSpawn("risk-judge");
             const guarded: typeof spawnWorker = async (args) => {
-              const result = await raw(args);
+              const result = await raw(mergeHoldingJudgeStart(args));
               if (result.notStarted !== undefined) throw new WorkerNotStartedError(result.notStarted);
               return result;
             };
@@ -3061,7 +3066,7 @@ export function handedOffHeadRiskJudge(
           // W1-T14916: a withheld spawn (either tier) throws rather than parsing its empty text as unparseable.
           const raw = spawn ?? benchmarkNonDispatchSpawn("risk-judge");
           const guarded: typeof spawnWorker = async (args) => {
-            const result = await raw(args);
+            const result = await raw(mergeHoldingJudgeStart(args));
             if (result.notStarted !== undefined) throw new WorkerNotStartedError(result.notStarted);
             return result;
           };
@@ -3093,7 +3098,7 @@ export function handedOffHeadRiskJudge(
 import { dropDerivativeAggregateCiFailure } from "./lib/derivative-ci-failure.js";
 import { applyCorrection } from "./lib/correct.js";
 import { projectHeldTaskQuestionGates, renderHeldTaskQuestions } from "./lib/human-gate.js";
-import { DEFAULT_PRUNE_GRACE_MS, appendQuestion, ghJson, ghRateLimitRefusalUnknown, type GhRateLimitRefusal, parseDecisionRequest, parseFollowups, parseLearningsUsed, parseSkillsUsed, parseQuestion, parseReconReport, parseReport, pruneStaleRuns, reapStaleWorktrees, removeWorktreeBase, removeRunLock, renderWorkerSettings, resolveGenericRouteToolBound, harnessOwnsGitFor, IMPLEMENT_CASH_TOOLS, IMPLEMENT_CLAUDE_TOOLS, WORKER_RULE_TOOL_NAME, implementToolBound, resolveDispatchLaneToolBound, cashDivertSpawnFields, cashFallbackRefusal, runAdhocLaneReapRung, runWorktreeReapRung, spawnWorker, readClaudeProviderCapacity, activeWorkerCount, cacheTokenLedgerFields, capStderrExcerpt, REPORT_EXCERPT_CAP, STDERR_EXCERPT_CAP, noPrReportExcerpt, foreignTreeStandDownReason, listRegisteredWorktrees, readRunLock, runLockPath, runLockRecord, workerLedgerFields, workerTranscript, withAssignmentTrailer, resolveCommitAssignment, uniqueRunBranch, excludeNodeModulesFromGit, linkWorktreeNodeModules, resolveNodeModulesSource, worktreeAdd, worktreeAddAsync, worktreeLockIsPidAlive, worktreeRemove, worktreeRemoveAsync, worktreeRemoveIfPresent, worktreeRemoveIfPresentAsync, worktreesDir, writeRunLock, WorktreeBaseStaleError, WorktreeNodeModulesRefusedError, detectWorktreeBaseUncheckableStreak, WORKTREE_BASE_UNCHECKABLE_STREAK_BOUND, type RunLockInfo, type SpawnWorkerArgs, buildInboxDraftWorkerArgs, type ForeignTreeStandDown, type RegisteredWorktree, type WorkerResult, type WorktreeReapSummary, openUsageProbeSession, type UsageProbeQueryFn, WorkerStateTracker, DEFAULT_WORKER_QUIET_FLOOR_MS, type WorkerState, type WorkerStreamObserver, type WorkerStreamEvent, type WorkerSelectionAssignment, WorkerAbandonedError, SubscriptionOnlyRefusedError, deliverOperatorAnswerToRunningWorker, sharesHarnessCheckout, unwireCredentialHelperSocket, wireCredentialHelperSocket, workerContinuation, workerExecutionForProvider, taskInputAnswerWithLedger } from "./lib/worker.js";
+import { DEFAULT_PRUNE_GRACE_MS, appendQuestion, ghJson, ghRateLimitRefusalUnknown, type GhRateLimitRefusal, parseDecisionRequest, parseFollowups, parseLearningsUsed, parseSkillsUsed, parseQuestion, parseReconReport, parseReport, pruneStaleRuns, reapStaleWorktrees, removeWorktreeBase, removeRunLock, renderWorkerSettings, resolveGenericRouteToolBound, harnessOwnsGitFor, IMPLEMENT_CASH_TOOLS, IMPLEMENT_CLAUDE_TOOLS, WORKER_RULE_TOOL_NAME, implementToolBound, resolveDispatchLaneToolBound, cashDivertSpawnFields, cashFallbackRefusal, runAdhocLaneReapRung, runWorktreeReapRung, spawnWorker, readClaudeProviderCapacity, activeWorkerCount, cacheTokenLedgerFields, capStderrExcerpt, REPORT_EXCERPT_CAP, STDERR_EXCERPT_CAP, noPrReportExcerpt, foreignTreeStandDownReason, listRegisteredWorktrees, readRunLock, runLockPath, runLockRecord, workerLedgerFields, workerTranscript, withAssignmentTrailer, resolveCommitAssignment, uniqueRunBranch, excludeNodeModulesFromGit, linkWorktreeNodeModules, resolveNodeModulesSource, worktreeAdd, worktreeAddAsync, worktreeLockIsPidAlive, worktreeRemove, worktreeRemoveAsync, worktreeRemoveIfPresent, worktreeRemoveIfPresentAsync, worktreesDir, writeRunLock, WorktreeBaseStaleError, WorktreeNodeModulesRefusedError, detectWorktreeBaseUncheckableStreak, WORKTREE_BASE_UNCHECKABLE_STREAK_BOUND, type RunLockInfo, type SpawnWorkerArgs, buildInboxDraftWorkerArgs, type ForeignTreeStandDown, type RegisteredWorktree, type WorkerResult, type WorktreeReapSummary, openUsageProbeSession, type UsageProbeQueryFn, WorkerStateTracker, DEFAULT_WORKER_QUIET_FLOOR_MS, type WorkerState, type WorkerStreamObserver, type WorkerStreamEvent, type WorkerSelectionAssignment, WorkerAbandonedError, SubscriptionOnlyRefusedError, deliverOperatorAnswerToRunningWorker, sharesHarnessCheckout, JUDGE_SHADOW_TRIAL_ID, unwireCredentialHelperSocket, wireCredentialHelperSocket, workerContinuation, workerExecutionForProvider, taskInputAnswerWithLedger } from "./lib/worker.js";
 import { healedReviewerTreeTools, readTaskInputAnswer, workerHeadroomTiming, workerSpawnRetiredBy, WorkerNotStartedError, WorkerSpawnRetiredError } from "./lib/worker.js";
 import {
   QuietRoundEndedError, createQuietBoundHistory, guardSpawnWithQuietWatchdog, productionQuietWorkerJudge, quietHistoryOptions,
@@ -9400,8 +9405,7 @@ function commitsAhead(worktreePath: string, base: string): number {
  * answer at `dirname(planPath)` — it returns `planPath` itself for the monolith, or `<plan dir>/tasks.d/<f>` for a shard — so the tree root is
  * `dirname(dirname(planPath))`, which is the anchor the neighbouring `learningsDir` already uses and needs no new plumbing. NOT the module-level
  * `repoRoot`: that is resolved from `process.cwd()` at import time and is unrelated to an injected `opts.planPath`. If the relative form would escape that
- * root (`..`) or come back absolute, this returns `undefined` and the bullet is OMITTED. Omitting one advisory line is strictly better than emitting a path
- * that points outside the worker's tree, which is the defect itself.
+ * root (`..`) or come back absolute, this returns `undefined` so the caller can render the absence notice.
  */
 export function workerVisibleRecordPath(
   planPath: string,
@@ -9411,13 +9415,9 @@ export function workerVisibleRecordPath(
 }
 
 /**
- * SAY WHERE — the one CONTEXT bullet naming the task's own record on disk, shared by BOTH context paths so neither can drift and the degraded path cannot
- * gain a duplicate. THE PATH MUST ALREADY BE WORKER-VISIBLE (W1-T501): callers pass {@link workerVisibleRecordPath}'s output, never {@link
- * taskRecordPath}'s raw absolute answer. This function interpolates whatever it is given, so the anchoring decision lives in exactly one place rather than
- * being re-made at each call site. `recordPath` is {@link taskRecordPath}'s output and is `undefined` when the record cannot be resolved
- * (unreadable/unparseable plan file); that yields `""` here, so an advisory line can never turn one malformed plan file into a failed run. The bullet
- * carries `plan#<taskId>` — an ACCEPTED_KIND for `assertProvenance` — and renders any criteria as NON-BULLET continuation lines, which `contextBlocks`
- * absorbs into this same block rather than opening uncited ones.
+ * Render one cited CONTEXT bullet for the task record. Pass {@link workerVisibleRecordPath}'s output
+ * so a pointer is relative to the worker's tree. An unresolved record yields a cited absence notice
+ * with any supplied worker-visible criteria as continuation lines.
  */
 export function taskRecordContextLine(
   taskId: string,

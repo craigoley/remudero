@@ -7,8 +7,9 @@ import assert from "node:assert/strict";
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
+import { stringify } from "yaml";
 import { campaignProgress } from "#src/lib/campaign-progress.js";
-import { campaignShadowPass, parseCampaign, resolveCampaignRepos } from "#src/lib/campaigns.js";
+import { campaignShadowPass, loadCampaigns, parseCampaign, resolveCampaignRepos } from "#src/lib/campaigns.js";
 import { LEDGER_FILENAME } from "#src/lib/ledger-path.js";
 import { makeTempDir } from "#src/lib/tmp.js";
 
@@ -28,6 +29,99 @@ const spec = (extra: Record<string, unknown> = {}) => parseCampaign({
 });
 const managed = MANAGED.map((m) => { const [owner, repo] = m.split("/"); return { owner, repo }; });
 const names = (rs: { owner: string; repo: string }[]) => rs.map((r) => `${r.owner}/${r.repo}`);
+
+function campaignFile(root: string, name: string, input: unknown): string {
+  const dir = join(root, "plan", "campaigns");
+  mkdirSync(dir, { recursive: true });
+  const path = join(dir, name);
+  writeFileSync(path, typeof input === "string" ? input : stringify(input));
+  return path;
+}
+
+test("a campaign spec loader reads each plan/campaigns yaml through parseCampaign", () => {
+  const w = world();
+  try {
+    const zulu = spec({ id: "zulu", selector: { owners: ["beta"], repos: ["acme/site"] }, optOut: ["beta/game"] });
+    campaignFile(w.root, "zulu.yaml", zulu);
+    campaignFile(w.root, "alpha.yaml", "id: alpha\nspec: |\n  First line.\n  Second line.\nacceptance: Keep coverage.\nselector: {}\n");
+    campaignFile(w.root, "notes.txt", "not a campaign");
+    mkdirSync(join(w.root, "plan", "campaigns", "nested"));
+    const before = readdirSync(join(w.root, "plan", "campaigns")).sort();
+    assert.deepEqual(loadCampaigns(w.root), [
+      { id: "alpha", spec: "First line.\nSecond line.\n", acceptance: "Keep coverage.", selector: {}, optOut: [] },
+      zulu,
+    ]);
+    assert.deepEqual(readdirSync(join(w.root, "plan", "campaigns")).sort(), before);
+    assert.deepEqual(readdirSync(w.root).sort(), [".remudero", "plan"]);
+    assert.deepEqual(readdirSync(join(w.root, "plan")), ["campaigns"]);
+  } finally { w.dispose(); }
+});
+
+test("an absent plan/campaigns directory loads as zero campaigns", () => {
+  const w = world();
+  try {
+    assert.deepEqual(loadCampaigns(w.root), []);
+    assert.equal(existsSync(join(w.root, "plan")), false);
+    mkdirSync(join(w.root, "plan"));
+    assert.deepEqual(loadCampaigns(w.root), []);
+    writeFileSync(join(w.root, "plan", "campaigns"), "not a directory");
+    assert.throws(() => loadCampaigns(w.root), { code: "ENOTDIR" });
+    rmSync(join(w.root, "plan", "campaigns"));
+    mkdirSync(join(w.root, "plan", "campaigns"));
+    assert.deepEqual(loadCampaigns(w.root), []);
+  } finally { w.dispose(); }
+});
+
+test("a campaign file named differently from its id is refused by name", () => {
+  const w = world();
+  try {
+    const path = campaignFile(w.root, "wrong-name.yaml", spec());
+    assert.throws(() => loadCampaigns(w.root), (error: Error) => {
+      assert.ok(error.message.includes(path));
+      assert.ok(error.message.includes("coverage-raise.yaml"));
+      return true;
+    });
+  } finally { w.dispose(); }
+});
+
+test("a malformed or duplicate campaign file throws naming the file", () => {
+  const w = world();
+  try {
+    campaignFile(w.root, "alpha.yaml", spec({ id: "alpha" }));
+    const invalid = [
+      "id: [unterminated", "id: zulu\nid: zulu", "", "- not-a-record",
+      { ...spec({ id: "zulu" }), spec: "" },
+      { ...spec({ id: "zulu" }), acceptance: 3 },
+      { ...spec({ id: "zulu" }), selector: { repos: ["bad"] } },
+      { ...spec({ id: "zulu" }), extra: true },
+      spec({ id: "alpha" }),
+    ];
+    for (const input of invalid) {
+      const path = campaignFile(w.root, "zulu.yaml", input);
+      assert.throws(() => loadCampaigns(w.root), (error: Error) => {
+        assert.ok(error.message.includes(path), error.message);
+        assert.ok(error.cause instanceof Error);
+        if (typeof input === "object" && !Array.isArray(input) && input.id === "alpha") {
+          assert.ok(error.message.includes("duplicate campaign id: alpha"));
+        }
+        return true;
+      });
+    }
+  } finally { w.dispose(); }
+});
+
+test("a campaign record that parsed before still parses to the same value", () => {
+  const input = { id: "raise-2", spec: "Raise coverage.", acceptance: "Coverage stays up.", selector: {} };
+  assert.deepEqual(parseCampaign(input), { ...input, optOut: [] });
+  const explicit = { ...input, selector: { owners: ["acme"], repos: ["beta/game"] }, optOut: ["acme/site"] };
+  assert.deepEqual(parseCampaign(explicit), explicit);
+  for (const invalid of [
+    null, [], {}, { ...input, id: "Bad Id" }, { ...input, id: "" }, { ...input, spec: "" },
+    { ...input, acceptance: "" }, { ...input, selector: undefined }, { ...input, selector: { extra: true } },
+    { ...input, selector: { owners: [""] } }, { ...input, selector: { repos: ["bad"] } },
+    { ...input, optOut: ["bad"] }, { ...input, extra: true },
+  ]) assert.throws(() => parseCampaign(invalid));
+});
 
 test("W1-T15819: a campaign selector resolves its managed repos minus opt-outs", () => {
   assert.deepEqual(names(resolveCampaignRepos(spec(), managed).repos), MANAGED, "an empty selector selects every managed repo");
