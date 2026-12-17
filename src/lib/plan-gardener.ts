@@ -99,6 +99,31 @@ export function orphanedHolds(inv: Pick<PlanInventory, "all">): string[] {
   return inv.all.filter((t) => t.status === "blocked" && !t.retirement && t.needs_input === undefined).map((t) => t.id);
 }
 
+/** W1-T16305: classification only; quiet age never supplies retirement evidence. */
+export function quietOpenState(
+  task: Task,
+  facts: {
+    ageDays: number;
+    /** Credited merge from the credit projection, never the task's decorative status. */
+    merged: boolean;
+    /** Files or acceptance amended since filing. */
+    rescoped: boolean;
+    /** A recorded recon finding. */
+    findingRecorded: boolean;
+  },
+  quietAgeDays: number,
+): "quiet-open" | "merged" | "rescoped" | "finding-recorded" | "retired" | "active" {
+  if (facts.merged) return "merged";
+  if (facts.rescoped) return "rescoped";
+  if (facts.findingRecorded) return "finding-recorded";
+  if (task.retirement) return "retired";
+  const testOnly = task.type === "implement" && (task.files?.length ?? 0) > 0
+    && task.files!.every((path) => path.startsWith("test/"));
+  const investigation = task.type === "recon" || task.type === "diagnose";
+  return task.status === "queued" && facts.ageDays > quietAgeDays && (testOnly || investigation)
+    ? "quiet-open" : "active";
+}
+
 /** Title similarity at which two queued tasks are one task. Exact, because templated titles for
  *  different subjects (one ci-learning lesson per gate) score 0.8 against each other. */
 export const DUPLICATE_TITLE_SIMILARITY = 1;
