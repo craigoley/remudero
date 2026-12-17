@@ -84,10 +84,56 @@ Existing behavioral evidence, read for this recon:
   records the production start-failure shape in which the daemon survived its review.
   Its tests distinguish retrying a failed start from trampling a newer claim.
 
-## Scope verdict
+## Authoritative records
 
-**Yes: `src/cli/commands/review.ts` must join the owning repair's declared files when
-that repair claims cross-process pending-owner lifecycle correctness through `rmd review`.**
+Retrieved on 2026-12-17 through the authenticated GitHub connection. The authoritative
+filing source is `craigoley/remudero-ops`, pinned to main commit
+`c06e9c9d69852e60c5d5b3bf9f98e4a137c3ce67`; the recursive tree read was complete
+(`truncated: false`). Both task records below were read at that same pin.
+
+- Recon: **W1-T15675**, [authoritative recon record](https://github.com/craigoley/remudero-ops/blob/c06e9c9d69852e60c5d5b3bf9f98e4a137c3ce67/plan/tasks.d/W1-T15675-recon-name-the-cross-process-review-owner-lifecycle-defect-and-rule-whet.yaml).
+  Its originating follow-up explicitly identifies **W1-T15005** and core PR #21047.
+  This establishes the owning task directly, rather than inferring it from nearby
+  W1-T15111 source labels. The recon itself landed in
+  [core PR #22363](https://github.com/craigoley/remudero/pull/22363), merge commit
+  `6ebc77eef17dcdde8d10bfbd80b0b82207dde78b`; GitHub reports it merged on 2026-12-15.
+- Owning repair: **W1-T15005**, [authoritative owning task record](https://github.com/craigoley/remudero-ops/blob/c06e9c9d69852e60c5d5b3bf9f98e4a137c3ce67/plan/tasks.d/W1-T15005-the-fix-lane-waits-while-a-review-of-the-head-is-in-flight.yaml).
+  Its complete declared `files:` list, in record order, is:
+
+```text
+src/lib/sweep.ts
+src/lib/board.ts
+test/console-api/board/the-console-shows-a-fix-waiting-on-a-review.test.ts
+test/sweep/the-fix-lane-waits-while-a-review-of-the-head-is-in-flight.test.ts
+src/cli/commands/review.ts
+src/lib/run-child.ts
+src/lib/ledger.ts
+```
+
+## Final scope ruling
+
+**Yes: `src/cli/commands/review.ts` is already in W1-T15005's declared files.**
+The declaration above settles membership. The
+[scope amendment in ops PR #1225](https://github.com/craigoley/remudero-ops/commit/c63cf3f2f343094a90fd957fb2cdf5f0a8bcd9b7)
+added that exact path on 2026-11-27, explaining that the command must hold the
+review-worker lock before publishing its pending claim. The commit's patch adds
+the path to `files:`; it is not merely a mention in explanatory prose.
+Consequently, the originating request to add this path needs no further scope
+amendment. [Core PR #21047](https://github.com/craigoley/remudero/pull/21047)
+names W1-T15005 in its task trailer; GitHub reports it merged on 2026-11-29 as
+`bf0099b7f7d29792b5db98425148a8837e7d2d37`.
+
+This rules on declared scope, not completion of a separate pending-takeover repair.
+In particular, W1-T15005's full declaration does not list `src/lib/review.ts` or
+the CLI regression suite proposed below. That proposal cannot authorize edits to
+those files. The earlier absence of an owning record from this core checkout
+was a lookup limitation, not evidence that the authoritative declaration omitted
+the CLI command.
+
+## Scope verdict (technical recommendation from the original recon)
+
+The original technical recommendation was to include `src/cli/commands/review.ts`
+in a repair claiming cross-process pending-owner lifecycle correctness through `rmd review`.
 That file owns acquisition/release around setup, the bound-status prerequisite and the
 refusal-to-stand-down decision. A library-only or fix-dispatch-only change cannot establish
 that all three command boundaries obey the repaired lifecycle. The existing CLI tests
@@ -108,9 +154,11 @@ the live-holder, nested-hold, dead-owner, unknown-owner and status-history-race 
 The shared hold primitives already exist; `src/lib/sweep.ts` need not join solely to
 reimplement them. Existing fix-dispatch tests remain preservation checks.
 
-This list remains a proposed minimum for pending takeover. The declaration recovered
-below confirms the originating fix-dispatch task and its CLI amendment; it does not
-turn this recommendation into authorized pending-takeover work.
+This list remains a proposed minimum for a pending-owner repair, not W1-T15005's
+declared files. The authoritative records and final ruling above supersede the
+original recon's unresolved task identity and scope-membership question. The defect
+evidence retains its explicitly named historical snapshot; this retrieval does not
+claim to remeasure current runtime behavior or authorize source changes.
 
 ## Recovered declaration and amendment
 
