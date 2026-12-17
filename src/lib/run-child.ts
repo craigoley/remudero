@@ -1486,6 +1486,7 @@ export interface DetachedWorkChildHost {
     reviewKey: string;
     reviewAttemptId: string | undefined;
     planLane?: boolean;
+    admittedAtMs?: number;
     beforeLaunch?: SpawnRunChildInput["beforeLaunch"];
   }) => Promise<{ runId: string; pid?: number; reservationId?: string; settled: Promise<unknown>; readPhase?: () => string | undefined; acknowledge?: (outcome: PromiseSettledResult<never>) => void } | undefined>;
   /** Starts a fix child, refuses abandoned admission, or returns `undefined` when it stays in process. */
@@ -1667,7 +1668,7 @@ export async function runDetachedReview(work: DetachedWorkSpec, ctx: { runId: st
     excludeProviders = [...new Set(inputs.excludeProviders as WorkerProviderId[])];
   }
   // W1-T16175: the sweep's admission, so this child's proofs stop waiting for a slot before the review's ceiling.
-  const code = await reviewLanePr.admitted({}, inputs.admittedAtMs, () =>
+  const code = await reviewLanePr.admitted({}, work.admittedAtMs ?? inputs.admittedAtMs, () =>
     review(String(work.prNumber), typeof inputs.repo === "string" ? ["--repo", inputs.repo] : [], {
       executionMode: "semantic",
       ...(typeof inputs.planOnlyFiling === "boolean" ? { planOnlyFiling: inputs.planOnlyFiling } : {}),
@@ -1720,6 +1721,7 @@ export interface DetachedWorkSpec {
   kind: DetachedWorkKind;
   prNumber?: number;
   headSha?: string;
+  admittedAtMs?: number;
   /** The review mutex key the child's review holds; adoption claims it again so the PR is not re-admitted. */
   reviewKey?: string;
   /** The fix-dispatch mutex key the child's fix holds. */
@@ -1744,6 +1746,7 @@ export function readWorkSpec(dir: string): DetachedWorkSpec | "malformed" | unde
   if (kind === undefined) return "malformed";
   const out: DetachedWorkSpec = { kind };
   if (typeof w.prNumber === "number" && Number.isSafeInteger(w.prNumber)) out.prNumber = w.prNumber;
+  if (typeof w.admittedAtMs === "number" && Number.isFinite(w.admittedAtMs)) out.admittedAtMs = w.admittedAtMs;
   for (const key of ["headSha", "reviewKey", "fixKey"] as const) if (typeof w[key] === "string") out[key] = w[key] as string;
   if (typeof w.inputs === "object" && w.inputs !== null && !Array.isArray(w.inputs)) out.inputs = w.inputs as Record<string, unknown>;
   return out;
@@ -1960,17 +1963,17 @@ export function createDetachedWorkHost(input: DetachedWorkHostInput): DetachedWo
   return {
     hosts: HOSTED_DETACHED_WORK_KINDS,
     mode,
-    async spawnReview({ pr, reviewKey, reviewAttemptId, planLane, beforeLaunch }) {
+    async spawnReview({ pr, reviewKey, reviewAttemptId, planLane, admittedAtMs = reviewLanePr.admittedAtMs(), beforeLaunch }) {
       // W1-T11162: a plan-only filing is lint and grep proofs, so it never pays for a run child's start.
       if (pr.isPlanFiling === true) {
         log("review.placement", { pr_number: pr.prNumber, head_sha: pr.headSha, placement: "in-process", reason: "plan-only-filing" });
         return undefined;
       }
       const current = mode();
-      // W1-T16175: the sweep calls this inside the review's lane; the child is another process, so the spec carries it.
-      const admittedAtMs = reviewLanePr.admittedAtMs();
       const work: DetachedWorkSpec = {
         kind: "review", prNumber: pr.prNumber, headSha: pr.headSha, reviewKey,
+        ...(admittedAtMs === undefined ? {} : { admittedAtMs }),
+        // W1-T16175: an older child engine reads the admission from inputs.
         inputs: { repo: input.repo, ...(reviewAttemptId !== undefined ? { reviewAttemptId } : {}),
           ...(admittedAtMs === undefined ? {} : { admittedAtMs }),
           ...(planLane === undefined ? {} : { planLane }),

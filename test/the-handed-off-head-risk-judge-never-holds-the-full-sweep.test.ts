@@ -344,6 +344,7 @@ test("W1-T5523: the daemon's judge reads the change view through the async trans
     const reads: string[] = [];
     const hung = deferred<RiskJudgeChangeView>();
     const spawns: string[] = [];
+    const ranks: unknown[] = [];
     const judge = runTaskModule.handedOffHeadRiskJudge(
       "craigoley",
       "remudero",
@@ -353,7 +354,10 @@ test("W1-T5523: the daemon's judge reads the change view through the async trans
       "SWEEP-5523",
       () => {},
       async (args) => {
-        if (args.routingTrial?.id !== JUDGE_SHADOW_TRIAL_ID) spawns.push(String(args.prompt)); // W1-T12187: not the cash shadow
+        if (args.routingTrial?.id !== JUDGE_SHADOW_TRIAL_ID) { // W1-T12187: not the cash shadow
+          spawns.push(String(args.prompt));
+          ranks.push(args.memoryRankAs);
+        }
         return { text: "RISK_VERDICT: low\nRISK_CONFIDENCE: 0.95", costUsd: 0, numTurns: 1 } as unknown as WorkerResult;
       },
       () => "https://github.com/craigoley/remudero/issues/1",
@@ -373,6 +377,7 @@ test("W1-T5523: the daemon's judge reads the change view through the async trans
       hung.resolve({ files: [{ path: "src/lib/sweep.ts", additions: 3, deletions: 1 }], truncated: false });
       for (let i = 0; i < 20; i++) await nextTurn();
       assert.equal(spawns.length, 1, "the judgment continued off the pass once the read returned");
+      assert.deepEqual(ranks, ["review"], "W1-T17259: the judgment holds a merge, so it waits for memory with the reviews");
       assert.ok(String(spawns.at(0)).includes("src/lib/sweep.ts"), "the judge was shown the asynchronously read change view");
     } finally {
       rmSync(h.dir, { recursive: true, force: true });
@@ -380,6 +385,13 @@ test("W1-T5523: the daemon's judge reads the change view through the async trans
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("W1-T17259 criterion 3: only the judgment itself waits with the reviews; its shadow copy decides nothing and keeps its own place", () => {
+  const args = { cwd: "/unused", prompt: "judge" } as unknown as Parameters<typeof runTaskModule.mergeHoldingJudgeStart>[0];
+  assert.equal(runTaskModule.mergeHoldingJudgeStart(args).memoryRankAs, "review");
+  const shadow = { ...args, routingTrial: { id: JUDGE_SHADOW_TRIAL_ID, arm: "cash", reason: "shadow" } } as typeof args;
+  assert.equal(runTaskModule.mergeHoldingJudgeStart(shadow), shadow);
 });
 
 test("W1-T5523: changeViewAsync reads the PR's REST file list through an async reader and refuses an unparseable URL before any read", async () => {
