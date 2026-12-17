@@ -430,6 +430,70 @@ neither a decisive test result nor an identifiable unfinished test.
 **W1-T9407 disposition** — The existing classifiers cover the `SHARD HANG` timeout class.
 The named round's match to that class remains **UNKNOWN**, and no task was filed.
 
+## W1-T16825 fix-rung hang on ci-shard 8
+
+The `Test` step's isolated rerun on PR #21895 at
+`89a33953076456af5d63e41d22ee34246ee7e7ad` reported six timeouts in
+`test/a-fix-worker-is-attributed-to-its-model.test.ts`:
+
+```text
+location: '/home/runner/work/remudero/remudero/test/a-fix-worker-is-attributed-to-its-model.test.ts:1:5364'
+failureType: 'testTimeoutFailure'
+error: 'test timed out after 120000ms'
+```
+
+It reported three more in `test/a-red-branch-behind-its-base-spends-a-strike-first.test.ts`:
+
+```text
+location: '/home/runner/work/remudero/remudero/test/a-red-branch-behind-its-base-spends-a-strike-first.test.ts:1:9755'
+failureType: 'testTimeoutFailure'
+error: 'test timed out after 120000ms'
+```
+
+The isolated rerun reported 395/395 files, `# tests 2613`, and `# cancelled 9`.
+[PR #21895, ci-shard (8/8) step output](https://github.com/craigoley/remudero/actions/runs/47996925175/job/147269746864)
+
+### W1-T16825 fix-rung hang mechanism
+
+Both files await `runFixRung` through commit preflight. At the incident head,
+`checkFixRoundPreflight` passed only `testSlot` into `typecheckPartialRepair`, which
+selected the real compiler path. That path awaits admission for `typecheck:merge-probe`
+before spawning the compiler. In the attribution file the log records CPU saturation
+and a slot wait of 105,468 ms. The red-branch file reaches the same preflight on the
+ordinary strike path and records CPU saturation and a slot wait of 80,042 ms. The
+admission wait consumed most of the test budget while the test still awaited preflight.
+The fast-tier runner set Node's per-test timer to 120 seconds. The shard had a separate
+35-minute job ceiling. The later job cancellation came after the failed-file retry began.
+[Incident preflight source](https://github.com/craigoley/remudero/blob/89a33953076456af5d63e41d22ee34246ee7e7ad/src/cli/commands/fix.ts#L6381)
+· [Shard log](https://github.com/craigoley/remudero/actions/runs/47996925175/job/147269746864)
+
+### W1-T16825 fix-rung hang overlap with timed-out-with-no-test-result
+
+The observed failure is distinct. The retired
+[W1-T10907](../plan/tasks.d/W1-T10907-check-ci-log-coverage-shard-timed-out-with-no-test-result.yaml)
+records coverage-shard kills with no identifiable unfinished test. The retired
+[W1-T11125](../plan/tasks.d/W1-T11125-check-ci-log-ci-shard-timed-out-with-no-test-result.yaml)
+records ci-shard cancellations without a test verdict, including one at the 35-minute
+job ceiling. The named TAP timeouts and completed summary in PR #21895 establish a
+per-test failure. The older records do not establish a shared typecheck-admission cause.
+W1-T255's existing [retry wrapper](../scripts/test-with-retry.mjs) already used those
+TAP locations to start one failed-file retry, with the same preflight code at that head.
+
+### W1-T16825 fix-rung hang recommended follow-up
+
+None is warranted for these two hangs. W1-T16276 landed in `892091945f` via PR #21963.
+Commit preflight now forwards all of `partialRepairTypecheck`. The attribution fixture
+supplies a skipped result, and the red-branch fixture gets a clean result through the
+shared test helper. These injected typechecks bypass compiler admission, as covered by
+the [preflight regression suite](../test/ci/a-fix-rounds-commit-preflight-uses-the-typecheck-its-caller-injected.test.ts).
+Both incident files passed locally on `ec178def40ac` with the 120-second per-test
+timer and file concurrency set to one (23 tests, zero cancellations). The original
+runner load was not reproduced. Under the W1-T1009/W1-T312 invariant, the
+[shard ceiling](../.github/workflows/ci.yml) is
+35 minutes (2,100 seconds), strictly below the [ci-gate cap](../.github/workflows/ci-gate.yml)
+of `WAIT_CAP_SECONDS=4500` (75 minutes).
+[Merged repair](https://github.com/craigoley/remudero/pull/21963)
+
 ## PR-13834 tested-merge-parent observation
 
 W1-T10529 fixes the cohort at **PR #13834 only**, from 2026-10-23 21:29:15Z through
