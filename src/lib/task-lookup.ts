@@ -1,9 +1,10 @@
 import { createHash } from "node:crypto";
 import { join } from "node:path";
+import { preDispatchContractRevision } from "./dispatch-repair.js";
 import { isSafeTaskId } from "./fleet-control.js";
 import { defaultGitRunnerAsync, loadPlan, loadPlanAtRefAsync, loadPlanQuarantiningDuplicates, MOVED_FROM_VALUE, parseTasksFromYaml, PlanError, TASK_RISKS, TASK_STATUSES, TASK_TYPES, taskIntentDigest, type Plan, type Task } from "./plan.js";
 import { planDestinationRepository } from "./plan-destination.js";
-import { readLastGoodOpsCatalogSnapshot, readOpsCatalogSnapshotAsync, type OpsCatalogApi, type OpsCatalogReadOptions, type OpsCatalogSnapshot } from "./ops-catalog-source.js";
+import { readLastGoodOpsCatalogSnapshot, readOpsCatalogSnapshotAsync, type OpsCatalogApi, type OpsCatalogLastGood, type OpsCatalogReadOptions, type OpsCatalogSnapshot } from "./ops-catalog-source.js";
 import type { PlanCriteriaAtHeadResult } from "./review.js";
 
 /** Bind a detached fix to the full canonical ops record, independent of its checkout label. */
@@ -15,6 +16,8 @@ export function opsFixTaskContextDigest(task: Task): string {
 export interface TaskLookupOptions {
   stateDir?: string;
   api?: OpsCatalogApi;
+  /** A dispatch plan whose task source labels carry the ops-blob provenance. */
+  allowOpsSourceLabelLookup?: boolean;
   /** A caller that already read and pinned both catalogs can reuse that exact ops snapshot. */
   opsSnapshot?: OpsCatalogSnapshot;
   /** W1-T14564: where the ops reads keep their blobs and last good binding; omitted, as each read resolves it. */
@@ -34,6 +37,7 @@ export type TaskLookupResult =
 // Keep the complete private snapshot off enumerable lookup results and serializers.
 // Only the exact lookup result can recover the already-read Plan; no second reader is opened.
 const opsLookupPlans = new WeakMap<object, Plan>();
+const composedOpsIdsByIndex = new WeakMap<object, ReadonlySet<string>>();
 export function opsPlanForLookup(result: TaskLookupResult): Plan | undefined {
   return result.outcome === "found" && result.catalog === "ops" ? opsLookupPlans.get(result) : undefined;
 }
@@ -191,18 +195,32 @@ export function composeSecondaryPlan(primary: Plan, secondary: Plan): SecondaryC
   }
   const tasks = candidates.filter(task => !held.has(task.id));
   const secondaryIds = new Set([...opsOnlyIds].filter(id => !held.has(id)));
-  return { outcome: "ok", secondaryIds, pendingMoveIds, held, plan: { tasks, byId: new Map(tasks.map(task => [task.id, task])) } };
+  const byId = new Map(tasks.map(task => [task.id, task]));
+  composedOpsIdsByIndex.set(byId, secondaryIds);
+  return { outcome: "ok", secondaryIds, pendingMoveIds, held, plan: { tasks, byId } };
 }
 
-/** Resolve a host-private task. The existing public reader owns its reads; only a proven miss opens ops. */
+export function isOpsCatalogSourceLabel(path: Task["sourcePath"]): boolean {
+  return typeof path === "string" && /^tasks(?:\.yaml|\.d\/[^/]+)$/.test(path);
+}
+
+/** Resolve a task from the supplied plan first. Only a miss can open the remote ops reader. */
 export async function findTaskInCatalogs(taskId: string, sources: TaskLookupOptions & Pick<Plan, "byId">): Promise<TaskLookupResult> {
-  let publicTask: Task | undefined;
-  try { publicTask = sources.byId.get(taskId); }
+  let selected: Task | undefined;
+  try { selected = sources.byId.get(taskId); }
   catch (error) {
     // The public read failed, not the task lookup: retain that distinction without echoing plan bytes.
     return { outcome: "unreadable", reason: error instanceof Error ? "public-plan-error" : "public-plan-thrown" };
   }
-  if (publicTask !== undefined) return { outcome: "found", task: publicTask, catalog: "public" };
+  if (selected !== undefined) {
+    const selectedCatalog = (selected as Task & { catalog?: unknown }).catalog;
+    if (!isOpsCatalogSourceLabel(selected.sourcePath)) return { outcome: "found", task: selected, catalog: "public" };
+    const composedOps = composedOpsIdsByIndex.get(sources.byId)?.has(taskId) === true;
+    if (selectedCatalog !== "ops" && !composedOps && sources.allowOpsSourceLabelLookup !== true) {
+      return { outcome: "found", task: selected, catalog: "public" };
+    }
+    return bindComposedOpsTask(selected, sources);
+  }
   const destination = planDestinationRepository(sources.stateDir);
   if (destination.outcome === "off") return { outcome: "absent" };
   if (destination.outcome === "unreadable") return { outcome: "unreadable", reason: "destination-unreadable" };
@@ -213,10 +231,34 @@ export async function findTaskInCatalogs(taskId: string, sources: TaskLookupOpti
   }
   const task = snapshot.plan.byId.get(taskId);
   if (task === undefined) return { outcome: "absent" };
+  return foundOpsTask(task, snapshot.plan, snapshot.binding?.commit);
+}
+
+async function bindComposedOpsTask(task: Task, sources: TaskLookupOptions): Promise<TaskLookupResult> {
+  const unreadable = { outcome: "unreadable", reason: "composed-ops-source-unavailable" } as const;
+  let snapshot: OpsCatalogSnapshot | OpsCatalogLastGood | undefined = sources.opsSnapshot;
+  if (snapshot === undefined) {
+    const destination = planDestinationRepository(sources.stateDir);
+    if (destination.outcome !== "named") return unreadable;
+    snapshot = await readLastGoodOpsCatalogSnapshot({ repository: `${destination.owner}/${destination.repo}` },
+      sources.api, { stateDir: sources.stateDir, ...sources.opsRead });
+  }
+  if (snapshot.outcome !== "ok" || snapshot.binding === undefined || snapshot.plan === undefined) return unreadable;
+  // The daemon's accepted binding and verified blobs are local to the instance. Compare the
+  // full record and its label before using the binding. Child snapshots omit undefined fields.
+  const boundTask = snapshot.plan.byId.get(task.id);
+  if (boundTask === undefined || boundTask.sourcePath !== task.sourcePath ||
+      preDispatchContractRevision(boundTask) !== preDispatchContractRevision(task)) {
+    return unreadable;
+  }
+  return foundOpsTask(task, snapshot.plan, snapshot.binding.commit);
+}
+
+function foundOpsTask(task: Task, plan: Plan, commit: string | undefined): TaskLookupResult {
   const result: Extract<TaskLookupResult, { outcome: "found" }> = {
-    outcome: "found", task: { ...task, catalog: "ops" }, catalog: "ops", commit: snapshot.binding?.commit,
+    outcome: "found", task: { ...task, catalog: "ops" }, catalog: "ops", commit,
   };
-  opsLookupPlans.set(result, snapshot.plan);
+  opsLookupPlans.set(result, plan);
   return result;
 }
 

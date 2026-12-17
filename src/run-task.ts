@@ -801,6 +801,7 @@ import { mainCeilingLogReducer, mainRepairRecordsFromLedger, mainRepairMergesBri
 import { emailChannel, imessageChannel, notify, renderEscalationPing, type NotifyChannel } from "./lib/notify.js";
 import {
   alertOriginId,
+  alertLaneHistory,
   alertTaskId,
   buildAlertEscalation,
   ghAlertGateway,
@@ -41442,12 +41443,14 @@ export async function alertFixCommand(rest: string[], deps: AlertFixCommandDeps 
     return 0;
   }
 
+  const history = alertLaneHistory(await readLiveLedgerRowsOffLoop(ledgerPath), open, owner, repo);
   const result = await runAlertLane(open, policy, {
     ledgerPath,
     runId,
+    readLedger: () => history,
     escalate:
       deps.escalate ??
-      ((alert) => escalate(buildAlertEscalation(alert), { issues: ghIssueGateway(owner, repo), ledgerPath, runId })),
+      ((alert) => escalate(buildAlertEscalation(alert, owner, repo), { issues: ghIssueGateway(owner, repo), ledgerPath, runId })),
     dispatch: deps.dispatch ?? (async (alert) => dispatchAlertFixRun(owner, repo, config, alert, ledgerPath, runId)),
   });
 

@@ -211,7 +211,7 @@ const workerProofIo = {
 };
 
 type FixPreflightRefusal = { reason: "typecheck-red" | "affected-suite-red"; detail: string };
-type FixPreflightResult = { unconfirmed?: string[]; reapplicable_heads?: string[] } & (
+type FixPreflightResult = { unconfirmed?: string[]; reapplicable_heads?: string[]; main_paths_left_to_ci?: number } & (
   { outcome: "passed"; suites: number } | { outcome: "skipped"; reason: string }
   | { outcome: "head-moved"; moved_head_sha: string; reason: string; suites_ran: number }
   | { outcome: "partial"; reason: string; suites_selected: number; suites_ran: number; first_left_to_ci: string }
@@ -260,6 +260,36 @@ export function rankFixSuites(suites: readonly string[], changed: ReadonlySet<st
   return [...suites].sort((a, b) => tier(a) - tier(b) || (tier(a) === 2 ? cost(a) - cost(b) : 0) || (a < b ? -1 : a > b ? 1 : 0));
 }
 
+/** The paths of a `-z` name list that the commit preflight judges: source and test modules. */
+const fixScopePaths = (list: string): string[] =>
+  list.split("\0").filter(path => /^(?:src|scripts|bin|test)\/.*\.(?:ts|mts|mjs|js|cjs)$/.test(path));
+
+type FixRoundPaths = { own: string[]; tests: string[]; fromMain: number; merged?: string };
+
+/** W1-T17260: split a round's changed paths into the ones it must answer for and the ones main brought. A conflict round ends
+ *  in a merge of main, so its start-to-head diff also holds every file main landed since the branch was cut; main's own CI
+ *  answered for those. The round keeps each changed path that differs from main or that the pull request had edited (taking
+ *  main's side can lose that edit), and each path main changed that the merge leaves unlike main: one resolved to the pull
+ *  request's side is missing from the diff, and main's edit may be lost. `tests` are the pull request's own suites, which ran
+ *  against the old main only. No merge, or a merge of something that is not on origin/main, keeps every path. */
+export async function fixRoundOwnPaths(
+  git: (args: string[]) => Promise<string>, start: string, head: string, changed: readonly string[],
+): Promise<FixRoundPaths> {
+  const all = { own: [...changed], tests: [], fromMain: 0 };
+  const merge = (await git(["rev-list", "--first-parent", "--merges", "--parents", "-n", "1", `${start}..${head}`])).trim().split(" ");
+  const merged = merge[2];
+  if (merged === undefined) return all;
+  // Exit 1 is "not an ancestor"; an unreadable ancestry keeps every path too, so doubt runs more suites, never fewer.
+  if (!(await git(["merge-base", "--is-ancestor", merged, "origin/main"]).then(() => true, () => false))) return all;
+  const names = async (from: string, to: string) => fixScopePaths(await git(["diff", "--name-only", "--no-renames", "-z", from, to]));
+  const base = (await git(["merge-base", start, merged])).trim();
+  const pullRequest = new Set(await names(base, start));
+  const unlikeMain = new Set(await names(merged, head));
+  const kept = changed.filter(path => unlikeMain.has(path) || pullRequest.has(path));
+  const own = [...new Set([...kept, ...(await names(base, merged)).filter(path => unlikeMain.has(path))])];
+  return { own, tests: [...pullRequest].filter(path => /^test\/.*\.test\.ts$/.test(path)), fromMain: changed.length - kept.length, merged };
+}
+
 /** Select changed suites and importers of the diff, traversing only through test helpers. */
 export function fixAffectedSuites(root: string, tracked: string, changed: string[]): string[] {
   const files = new Map<string, string>();
@@ -296,6 +326,15 @@ export function fixAffectedSuites(root: string, tracked: string, changed: string
   }
   const suites = [...new Set([...affected, ...readers])].filter(path => /^test\/.*\.test\.ts$/.test(path) && files.has(path));
   return rankFixSuites(suites, changedSet, readers, fixSuiteCosts(root));
+}
+
+/** W1-T17260: the suites a round runs, in order: the pull request's own suites that the merge reaches (no CI has run them on
+ *  this main), then what the round's own paths reach. */
+export function fixRoundSuites(root: string, tracked: string, changed: string[], round: FixRoundPaths): string[] {
+  const reached = round.own.length === 0 ? [] : fixAffectedSuites(root, tracked, round.own);
+  if (round.tests.length === 0) return reached;
+  const first = fixAffectedSuites(root, tracked, [...new Set([...changed, ...round.own])]).filter(suite => round.tests.includes(suite));
+  return [...first, ...reached.filter(suite => !first.includes(suite))];
 }
 
 function passedFixTests(tap: string): Set<string> {
@@ -379,6 +418,7 @@ async function checkFixRoundPreflight(worktree: string, start: string, head: str
   let selected: readonly string[] = [];
   let ran = 0;
   let completed = 0;
+  let fromMain = 0;
   const cleanHeads = new Set<string>();
   const movedHead = async (): Promise<Extract<FixPreflightResult, { outcome: "head-moved" }> | undefined> => {
     try {
@@ -403,12 +443,16 @@ async function checkFixRoundPreflight(worktree: string, start: string, head: str
       return undefined;
     }
   };
-  const confirmationFields = () => ({ ...(unconfirmed.length > 0 ? { unconfirmed } : {}),
+  const confirmationFields = () => ({ ...(fromMain > 0 ? { main_paths_left_to_ci: fromMain } : {}),
+    ...(unconfirmed.length > 0 ? { unconfirmed } : {}),
     ...(cleanHeads.size > 0 ? { reapplicable_heads: [...cleanHeads] } : {}) });
   try {
-    const changed = (await git(worktree, ["diff", "--name-only", "--no-renames", "-z", start, head, "--", "src", "scripts", "bin", "test"]))
-      .split("\0").filter(path => /\.(?:ts|mts|mjs|js|cjs)$/.test(path));
-    if (changed.length === 0) return typecheckSkip ?? { outcome: "passed", suites: 0 };
+    const changed = fixScopePaths(await git(worktree, ["diff", "--name-only", "--no-renames", "-z", start, head]));
+    const round = await fixRoundOwnPaths(args => git(worktree, args), start, head, changed);
+    fromMain = round.fromMain;
+    if (round.own.length === 0 && round.tests.length === 0) {
+      return { ...(typecheckSkip ?? { outcome: "passed", suites: 0 }), ...confirmationFields() };
+    }
     const root = scratch = await mkdtemp(join(tmpdir(), "rmd-fix-preflight-"));
     const modules = await realpath(join(worktree, "node_modules"));
     const checkout = async (name: string, sha: string) => {
@@ -422,21 +466,20 @@ async function checkFixRoundPreflight(worktree: string, start: string, head: str
     };
     const candidate = await checkout("head", head);
     const tracked = await git(candidate, ["ls-files", "-z", "--", "src", "scripts", "bin", "test"]);
-    const suites = fixAffectedSuites(candidate, tracked, changed);
+    const suites = fixRoundSuites(candidate, tracked, changed, round);
     if (suites.length > 0) onSuitesStart(suites.length);
     selected = suites;
-    let baseline: string | undefined;
+    const baselines = new Map<string, string>();
     let unmeasured: string | undefined;
+    const reported = (tap: string, reason: string): boolean =>
+      /^# tests [1-9]\d*$/m.test(tap) || (unmeasured ??= reason, false);
     for (const [index, suite] of suites.entries()) {
       ran = index;
       const moved = await movedHead();
       if (moved) return moved;
       const tap = await fixSuiteTap(candidate, suite, remaining, signal);
       completed = index + 1;
-      if (!/^# tests [1-9]\d*$/m.test(tap)) {
-        unmeasured ??= `${suite} did not report a completed test run`;
-        continue;
-      }
+      if (!reported(tap, `${suite} did not report a completed test run`)) continue;
       // A cancelled test (a timeout, or a throwing hook cancelling its children) is attributed like a failed one.
       if (/^# fail 0$/m.test(tap) && /^# cancelled 0$/m.test(tap)) continue;
       const failures = failingTestsFromTap(tap, candidate);
@@ -444,20 +487,23 @@ async function checkFixRoundPreflight(worktree: string, start: string, head: str
         unmeasured ??= `${suite} reported no attributable test failure`;
         continue;
       }
-      baseline ??= await checkout("start", start);
-      if (!existsSync(join(baseline, suite))) continue;
-      const movedBeforeBaseline = await movedHead();
-      if (movedBeforeBaseline) return movedBeforeBaseline;
-      const baseTap = await fixSuiteTap(baseline, suite, remaining, signal);
-      if (!/^# tests [1-9]\d*$/m.test(baseTap)) {
-        unmeasured ??= `${suite} did not report a completed test run at the round start`;
-        continue;
+      // W1-T17260: a resolution can lose either side, so a test that passed at the round's start or on the main it merged counts.
+      const regressed: typeof failures = [];
+      for (const sha of round.merged === undefined ? [start] : [start, round.merged]) {
+        const baseline = baselines.get(sha) ?? await checkout(sha === start ? "start" : "main", sha);
+        baselines.set(sha, baseline);
+        if (!existsSync(join(baseline, suite))) continue;
+        const movedBeforeBaseline = await movedHead();
+        if (movedBeforeBaseline) return movedBeforeBaseline;
+        const baseTap = await fixSuiteTap(baseline, suite, remaining, signal);
+        if (!reported(baseTap, `${suite} did not report a completed test run at the ${sha === start ? "round start" : "merged main"}`)) continue;
+        const passed = passedFixTests(baseTap);
+        for (const failing of failingTestsFromTap(baseTap, baseline)) passed.delete(failing.title);
+        regressed.push(...failures.filter(test => test.fileLevel
+          ? /^# fail 0$/m.test(baseTap) && /^# cancelled 0$/m.test(baseTap) && /^# pass [1-9]\d*$/m.test(baseTap)
+          : passed.has(test.title)));
+        if (regressed.length > 0) break;
       }
-      const passed = passedFixTests(baseTap);
-      for (const failing of failingTestsFromTap(baseTap, baseline)) passed.delete(failing.title);
-      const regressed = failures.filter(test => test.fileLevel
-        ? /^# fail 0$/m.test(baseTap) && /^# cancelled 0$/m.test(baseTap) && /^# pass [1-9]\d*$/m.test(baseTap)
-        : passed.has(test.title));
       if (regressed.length === 0) continue;
 
       unconfirmed.push(suite);
