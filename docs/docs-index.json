@@ -1178,6 +1178,12 @@
       "grepHint": "W1-T15495 record custody"
     },
     {
+      "path": "docs/forensics/w1-t15608-dispatch-eligibility.md",
+      "title": "W1-T15608 dispatch eligibility and merged credit",
+      "summary": "The W1-T15608 run has verified delivery credit through merged PR #22322. Whether a historical eligibility gap explains its admission is unknown: the dispatch r…",
+      "grepHint": "W1-T15608 dispatch eligibility and merged credit"
+    },
+    {
       "path": "docs/forensics/w1-t16152-authoritative-record.md",
       "title": "W1-T16152 follow-up: authoritative task record and resolution",
       "summary": "This checkout holds no plan record for W1-T16152; its authoritative record is held in the configured ops catalog.",
