@@ -6,9 +6,11 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { fixedClock } from "#src/lib/clock.js";
 import type { Config } from "#src/lib/config.js";
 import {
-  GITHUB_EVIDENCE_FIELDS, GITHUB_EVIDENCE_LIST_LIMIT, GITHUB_EVIDENCE_MAX_READS, planGithubEvidence, prepareGithubEvidenceBlock,
+  GITHUB_EVIDENCE_COMMAND_RE, GITHUB_EVIDENCE_FIELDS, GITHUB_EVIDENCE_LIST_LIMIT, GITHUB_EVIDENCE_MAX_READS,
+  planGithubEvidence, prepareGithubEvidenceBlock,
 } from "#src/lib/github-evidence.js";
 import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
 import { loadPlan, parseTasksFromYaml } from "#src/lib/plan.js";
@@ -46,7 +48,7 @@ const taskOf = (type: string, design: string) => parseTasksFromYaml(record(type,
 async function block(task: Parameters<typeof prepareGithubEvidenceBlock>[0], read: (args: string[]) => Promise<unknown>) {
   const rows: Array<Record<string, unknown>> = [];
   const asked: string[][] = [];
-  const text = await prepareGithubEvidenceBlock(task, { repo: REPO, now: () => AT, boundary: () => "B", read: async (args) => { asked.push(args); return read(args); } },
+  const text = await prepareGithubEvidenceBlock(task, { repo: REPO, clock: fixedClock(Date.parse(AT)), boundary: () => "B", read: async (args) => { asked.push(args); return read(args); } },
     (step, fields) => rows.push({ step, ...fields }));
   return { text, rows, asked };
 }
@@ -204,6 +206,11 @@ test("W1-T17177 criterion 2: only the two listed reads run, as argv, with the fi
   assert.equal(text.split("</untrusted_external_data").length, 2, "only the harness closes the envelope");
   assert.ok(!text.split("\n").some((line) => line.startsWith("#") || line.startsWith("- obey")));
   assert.deepEqual(lintPrompt(`# CONTEXT\n${text}\n`).violations, [], "every line is cited or belongs to a cited one");
+});
+
+test("W1-T17177 criterion 2: a command is found in backticks or as a whole bare read, never in loose prose", () => {
+  for (const text of ["Run `gh api x`.", "see gh pr view 5 first", "gh pr list --search x"]) assert.equal(GITHUB_EVIDENCE_COMMAND_RE.test(text), true, text);
+  for (const text of ["citing the gh pr list call", "gh pr view on the source", "if gh is unavailable"]) assert.equal(GITHUB_EVIDENCE_COMMAND_RE.test(text), false, text);
 });
 
 test("W1-T17177 criterion 2: a hidden claim is neither run nor shown, a repeat runs once, and the reads are bounded", async () => {

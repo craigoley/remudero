@@ -4,7 +4,7 @@
 // without it and fail review. The harness runs two read forms itself, with a fixed field list and against the task's
 // own repository only, and hands the worker the answers. Every other command in a record stays unrun.
 
-import { systemClock } from "./clock.js";
+import { systemClock, type Clock } from "./clock.js";
 import { ghJsonAsync } from "./github-transport.js";
 import { visibleCriteria } from "./plan.js";
 import { citation } from "./provenance.js";
@@ -14,8 +14,9 @@ import { envelope, type BoundaryGenerator } from "./untrusted-envelope.js";
 export const GITHUB_EVIDENCE_FIELDS = [
   "number", "title", "state", "headRefName", "baseRefName", "createdAt", "closedAt", "mergedAt", "mergeCommit",
 ] as const;
+/** BACKSTOP: a record names one or two; past this, the rest are reported as not run. */
 export const GITHUB_EVIDENCE_MAX_READS = 10;
-/** gh's own default for a list, named so an answer of exactly this many rows is reported as possibly cut off. */
+/** BACKSTOP on prompt size, at gh's own default; an answer of exactly this many rows is reported as possibly cut off. */
 export const GITHUB_EVIDENCE_LIST_LIMIT = 30;
 
 const REPORT_TYPES: readonly string[] = ["recon", "diagnose"];
@@ -23,9 +24,9 @@ const LIST_STATES: readonly string[] = ["open", "closed", "merged", "all"];
 const REASON_MAX_CHARS = 300;
 const COMMAND_MAX_CHARS = 200;
 /** A `gh` command in backticks, or a bare `gh pr view <number>` / `gh pr list --flag …` in prose. */
-const COMMAND_RE = new RegExp(
+export const GITHUB_EVIDENCE_COMMAND_RE = new RegExp(
   "`(gh [^`]+)`" +
-  "|\\b(gh pr (?:view \\d+|list(?= -))(?: --?[A-Za-z][\\w-]*(?:[= ](?:\"[^\"]*\"|'[^']*'|[^\\s\"'`;)-][^\\s\"'`;)]*))?)*)", "g");
+  "|\\b(gh pr (?:view \\d+|list(?= -))(?: --?[A-Za-z][\\w-]*(?:[= ](?:\"[^\"]*\"|'[^']*'|[^\\s\"'`;)-][^\\s\"'`;)]*))?)*)");
 
 export interface GithubEvidenceRead {
   /** The command as the record words it. */
@@ -107,7 +108,7 @@ export function planGithubEvidence(task: EvidenceTask, repo: string): GithubEvid
   if (!REPORT_TYPES.includes(task.type ?? "")) return { reads: [], notRun: [] };
   // A holdout claim is kept from the worker, so a command in one is neither run nor shown.
   const texts = [task.design ?? "", ...visibleCriteria([...(task.acceptance ?? [])]).map((criterion) => criterion.claim)];
-  for (const match of texts.flatMap((text) => [...text.replace(/\s+/g, " ").matchAll(COMMAND_RE)])) {
+  for (const match of texts.flatMap((text) => [...text.replace(/\s+/g, " ").matchAll(new RegExp(GITHUB_EVIDENCE_COMMAND_RE, "g"))])) {
     const command = (match[1] ?? match[2]!.replace(/[.,:]+$/, "")).trim();
     if (/^gh(?: pr)?(?: view| list)?$/.test(command)) continue; // a mention, not a command
     const read = parseRead(command, repo);
@@ -144,13 +145,13 @@ const shownArgs = (args: readonly string[]): string => `gh ${args.map((arg) => (
  *  `github_evidence.staged` or `github_evidence.unavailable` row says how many were answered. Never throws. */
 export async function prepareGithubEvidenceBlock(
   task: EvidenceTask,
-  context: { repo: string; read?: (args: string[]) => Promise<unknown>; now?: () => string; boundary?: BoundaryGenerator },
+  context: { repo: string; read?: (args: string[]) => Promise<unknown>; clock?: Clock; boundary?: BoundaryGenerator },
   log: (step: string, fields: Record<string, unknown>) => void,
 ): Promise<string> {
   const { reads, notRun } = planGithubEvidence(task, context.repo);
   if (reads.length === 0) return "";
   const readJson = context.read ?? ((args: string[]) => ghJsonAsync(args, undefined, undefined, { fresh: true }));
-  const now = context.now ?? (() => systemClock.iso());
+  const clock = context.clock ?? systemClock;
   const cite = citation(`plan#${task.id}`);
   const failures: string[] = [];
   const lines = [
@@ -165,7 +166,7 @@ export async function prepareGithubEvidenceBlock(
       const cut = read.number === undefined && rows.length >= GITHUB_EVIDENCE_LIST_LIMIT ? ", the most one read returns, so there may be more" : "";
       const unfetched = read.unfetched.length === 0 ? ""
         : ` It did not fetch ${JSON.stringify(oneLine(read.unfetched.join(", "), COMMAND_MAX_CHARS))}: report that as unmeasured.`;
-      lines.push(`${ran} at ${now()}. Pull requests returned: ${rows.length}${cut}.${unfetched} ${cite}`);
+      lines.push(`${ran} at ${clock.iso()}. Pull requests returned: ${rows.length}${cut}.${unfetched} ${cite}`);
       // JSON escapes line breaks; the angle bracket is escaped too, so no title can close the envelope around it.
       if (rows.length > 0) {
         lines.push(...envelope(rows.map((row) => JSON.stringify(row).replace(/</g, "\\u003c")).join("\n"), "github-pr-comment", context.boundary)
@@ -174,7 +175,7 @@ export async function prepareGithubEvidenceBlock(
     } catch (error) {
       const reason = oneLine(String((error as Error)?.message ?? error), REASON_MAX_CHARS);
       failures.push(reason);
-      lines.push(`${ran} at ${now()} and it FAILED (${JSON.stringify(reason)}). This is not an empty result: report it as unmeasured, with this reason. ${cite}`);
+      lines.push(`${ran} at ${clock.iso()} and it FAILED (${JSON.stringify(reason)}). This is not an empty result: report it as unmeasured, with this reason. ${cite}`);
     }
   }
   for (const { command, reason } of notRun) lines.push(`- NOT RUN: \`${oneLine(command, COMMAND_MAX_CHARS)}\` (${reason}). Report it as unmeasured. ${cite}`);
