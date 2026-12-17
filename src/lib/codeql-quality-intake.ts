@@ -275,6 +275,43 @@ function activeCodeqlRuleIds(proposals: Proposal[]): ReadonlySet<string> {
   );
 }
 
+export const CODEQL_SECURITY_OPPORTUNITY_PREFIX = "codeql-security:";
+
+const SECURITY_RANK: Readonly<Record<string, number>> = { critical: 3, high: 2, medium: 1 };
+
+/** W1-T8820: one open CodeQL alert tagged security at warning level or above. Notes (low) stay out,
+ *  and an alert the quality predicate already admits stays in that package alone. */
+export function isCodeqlSecurityAlert(alert: RawAlert): alert is CodeqlQualityAlert {
+  return (
+    alert.source === "code-scanning" &&
+    alert.state.toLowerCase() === "open" &&
+    alert.toolName?.trim().toLowerCase() === "codeql" &&
+    typeof alert.ruleId === "string" &&
+    alert.ruleId.trim().length > 0 &&
+    Array.isArray(alert.ruleTags) &&
+    hasTag(alert, "security") &&
+    SECURITY_RANK[alert.severity] !== undefined &&
+    !isCodeqlQualityAlert(alert)
+  );
+}
+
+export interface CodeqlSecurityRulePackage {
+  ruleId: string;
+  severity: "critical" | "high" | "medium";
+  alerts: CodeqlQualityAlert[];
+}
+
+/** W1-T8820: one package per security rule, minus alerts an operator rejected, most severe first,
+ *  then the rule with more open alerts, then rule id. The quality partition is not consulted. */
+export function codeqlSecurityRulePackages(alerts: RawAlert[], feedback: FeedbackEntry[]): CodeqlSecurityRulePackage[] {
+  const rejected = rejectedAlertIds(feedback);
+  const byRule = groupByRule(alerts.filter(isCodeqlSecurityAlert).filter((alert) => !rejected.has(alert.id)).sort(alertSort));
+  return [...byRule].map(([ruleId, group]) => {
+    const top = group.reduce((best, alert) => (SECURITY_RANK[alert.severity]! > SECURITY_RANK[best]! ? alert.severity : best), group[0]!.severity);
+    return { ruleId, severity: top as CodeqlSecurityRulePackage["severity"], alerts: group };
+  }).sort((left, right) => SECURITY_RANK[right.severity]! - SECURITY_RANK[left.severity]! || right.alerts.length - left.alerts.length || left.ruleId.localeCompare(right.ruleId));
+}
+
 /** Partition the source population before any proposal registry mutation. */
 export function partitionCodeqlQualityAlerts(
   alerts: RawAlert[],
@@ -414,6 +451,51 @@ export function reconcileCodeqlQualityProposals(
     }
     result = { partition, createdProposalId, updatedProposalIds, retiredProposalIds, deltas };
     return changed ? next : null;
+  });
+  return result;
+}
+
+export interface CodeqlSecurityReconciliation {
+  packages: number;
+  createdProposalIds: string[];
+  updatedProposalIds: string[];
+  retiredProposalIds: string[];
+}
+
+function securitySummary(pkg: CodeqlSecurityRulePackage): string {
+  const where = pkg.alerts.map((alert) => `#${alert.id}${alert.location ? ` ${alert.location.path}${alert.location.startLine ? `:${alert.location.startLine}` : ""}` : ""}`).join(", ");
+  const count = pkg.alerts.length;
+  return `CodeQL security finding (${pkg.severity}) for rule ${pkg.ruleId}: ${count} open alert${count === 1 ? "" : "s"} (${where}). ` +
+    `Propose one bounded fix for this rule; verify every alert closes without dismissing it.\nCodeQL-Security-Rank: ${SECURITY_RANK[pkg.severity]}`;
+}
+
+/**
+ * W1-T8820: the live intake rung's security half. Every open security rule package gets one
+ * `codeql-security:<rule>` proposal in the registry (an unknown kind, so the operator owns it); an
+ * existing one is refreshed to the current alerts and retired once its rule has no open alert left.
+ */
+export function reconcileCodeqlSecurityProposals(registryPath: string, alerts: RawAlert[], feedback: FeedbackEntry[]): CodeqlSecurityReconciliation {
+  const packages = codeqlSecurityRulePackages(alerts, feedback);
+  let result: CodeqlSecurityReconciliation = { packages: packages.length, createdProposalIds: [], updatedProposalIds: [], retiredProposalIds: [] };
+  updateProposalRegistry(registryPath, (current) => {
+    const byId = new Map(packages.map((pkg) => [`${CODEQL_SECURITY_OPPORTUNITY_PREFIX}${pkg.ruleId}`, pkg]));
+    const createdProposalIds: string[] = [], updatedProposalIds: string[] = [], retiredProposalIds: string[] = [];
+    const next = current.flatMap((proposal) => {
+      if (!proposal.id.startsWith(CODEQL_SECURITY_OPPORTUNITY_PREFIX)) return [proposal];
+      const pkg = byId.get(proposal.id);
+      if (!pkg) { retiredProposalIds.push(proposal.id); return []; }
+      byId.delete(proposal.id);
+      const summary = securitySummary(pkg);
+      if (proposal.summary === summary) return [proposal];
+      updatedProposalIds.push(proposal.id);
+      return [{ ...proposal, summary }];
+    });
+    for (const [id, pkg] of byId) {
+      next.push({ id, summary: securitySummary(pkg), evidenceAnchors: [] });
+      createdProposalIds.push(id);
+    }
+    result = { packages: packages.length, createdProposalIds, updatedProposalIds, retiredProposalIds };
+    return createdProposalIds.length + updatedProposalIds.length + retiredProposalIds.length > 0 ? next : null;
   });
   return result;
 }
