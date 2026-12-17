@@ -556,7 +556,7 @@
     {
       "path": "docs/forensics/dispatch-claim.md",
       "title": "dispatch-claim.ts forensics",
-      "summary": "The measured forensics, incident narratives and design arguments removed from",
+      "summary": "Dispatch-claim measurements and the archived design history of `src/lib/dispatch-claim.ts`.",
       "grepHint": "dispatch-claim.ts forensics"
     },
     {
