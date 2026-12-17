@@ -448,7 +448,12 @@ roots: the worktree roots, `/mnt/scratch` with its `o/`, `tmp/` and `rmd-work-tm
 `deploy/rmd-host-cleanup.sh`, which also runs from stdin, and not through
 `preserve-retire.py`, whose roots must live inside the home. Copies go to
 `/mnt/scratch/host-cleanup-preserved/<path>@<UTC>`, on the scratch disk rather than
-the full state disk. A folder of units that is held only because a child is live,
+the full state disk. The exception is that held hand worktrees save to the state disk
+at `/mnt/rmd/host/preserved-worktrees` (the default `$STATE_DISK/host/preserved-worktrees`,
+with `STATE_DISK` defaulting to `/mnt/rmd`): the patch, the unpublished-commit bundle,
+untracked files and a MANIFEST, each read back before the worktree leaves. Setting
+`RMD_CLEANUP_PRESERVE_ROOT` moves both kinds of copy, the scratch-disk copies and the
+held-worktree copies. A folder of units that is held only because a child is live,
 open, mounted or otherwise held is descended, so each child is judged on its own.
 A folder holding an instance's protected checkout (`rmd/<key>/remudero` or `serve-repo`)
 is held whole. The 6-hourly service-user pass judges only what that user owns;
