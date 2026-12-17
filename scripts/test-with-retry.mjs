@@ -280,7 +280,32 @@ export function coverageChildEnvironment(env) {
   const childEnv = { ...env, NODE_DISABLE_COMPILE_CACHE: "1" };
   delete childEnv.NODE_COMPILE_CACHE;
   delete childEnv[COVERAGE_HANG_MANIFEST_ENV];
+  delete childEnv[COVERAGE_PACKED_ENV];
   return childEnv;
+}
+
+/** W1-T17155: the directory a coverage shard packs its raw reports into. When it is set, Node builds no report. */
+const COVERAGE_PACKED_ENV = "RMD_COVERAGE_PACKED";
+
+/** The coverage command without Node's own coverage report: its coverage flags and its lcov reporter are gone, and
+ *  every other reporter stays. NODE_V8_COVERAGE alone makes each process write its raw report. */
+export function withoutNodeCoverageReport(args) {
+  const kept = [];
+  const reporters = { "--test-reporter": [], "--test-reporter-destination": [] };
+  for (let i = 0; i < args.length; i += 1) {
+    const [flag] = args[i].split("=");
+    if (COVERAGE_FLAGS.has(args[i])) continue;
+    if (!COVERAGE_VALUE_FLAGS.has(flag)) {
+      kept.push(args[i]);
+      continue;
+    }
+    const value = args[i].includes("=") ? args[i].slice(flag.length + 1) : args[(i += 1)];
+    reporters[flag]?.push(value);
+  }
+  const pairs = reporters["--test-reporter"].flatMap((reporter, index) =>
+    reporter === "lcov" ? [] : [`--test-reporter=${reporter}`, `--test-reporter-destination=${reporters["--test-reporter-destination"][index]}`]);
+  const testAt = kept.indexOf("--test");
+  return testAt === -1 ? [...kept, ...pairs] : [...kept.slice(0, testAt), ...pairs, ...kept.slice(testAt)];
 }
 
 /** W1-T4398 — pass two of the coverage lane: the same Node test command narrowed to the failed files,
@@ -586,22 +611,29 @@ function unparseableCoverage(path) {
   }
 }
 
-async function recoverEmptyCoverage(treeBefore, first, cmd, args, rawDir) {
+/** Deletes each empty raw report and moves each truncated one aside; returns what it took, for the log. */
+function setAsideUnreportable(rawDir) {
   const dropped = [];
-  try {
-    for (const entry of readdirSync(rawDir, { withFileTypes: true })) {
-      if (!entry.isFile() || !/^coverage-\d+-\d{13}-\d+\.json$/.test(entry.name)) continue;
-      const path = join(rawDir, entry.name);
-      if (statSync(path).size === 0) {
-        unlinkSync(path);
-        dropped.push(path);
-      } else if (unparseableCoverage(path)) {
-        const aside = `${resolve(rawDir)}-unparseable`;
-        mkdirSync(aside, { recursive: true });
-        renameSync(path, join(aside, entry.name));
-        dropped.push(`${path} (truncated, kept in ${aside})`);
-      }
+  for (const entry of readdirSync(rawDir, { withFileTypes: true })) {
+    if (!entry.isFile() || !RAW_REPORT.test(entry.name)) continue;
+    const path = join(rawDir, entry.name);
+    if (statSync(path).size === 0) {
+      unlinkSync(path);
+      dropped.push(path);
+    } else if (unparseableCoverage(path)) {
+      const aside = `${resolve(rawDir)}-unparseable`;
+      mkdirSync(aside, { recursive: true });
+      renameSync(path, join(aside, entry.name));
+      dropped.push(`${path} (truncated, kept in ${aside})`);
     }
+  }
+  return dropped;
+}
+
+async function recoverEmptyCoverage(treeBefore, first, cmd, args, rawDir) {
+  let dropped;
+  try {
+    dropped = setAsideUnreportable(rawDir);
   } catch (error) {
     console.error(`test-with-retry: could not drop empty or truncated coverage files: ${error.message}`);
     return reportTrackedTreeDirt(treeBefore, first.code);
@@ -755,6 +787,49 @@ async function repairFixtureSourceMaps(firstOutput, args, rawDir) {
   return false;
 }
 
+function recordCoverageRecovery(what, items) {
+  const line = `FLAKE-RETRY-RECOVERED: ${what} — ${items.join(", ")}`;
+  console.log(line);
+  if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, line + "\n");
+}
+
+// W1-T17155 — A SHARD'S LINE REPORT COMES FROM THE DATA IT PACKS. Node built its own report serially after the last
+// test (147 to 362 s in three hosted shards of 2026-12-16), and the shard then source-mapped the same raw reports
+// again to pack them. The pack already holds each process's line hits, so the lcov is read back from it.
+/** Packs `rawDir` into `packedDir` and writes `lcov` from the pack. Reports Node could not read and source maps of
+ *  deleted fixtures are set aside first, as the repairs above do. False when there is no lcov. */
+async function packCoverage(rawDir, packedDir, lcov) {
+  const startedAt = Date.now();
+  const env = coverageChildEnvironment({ ...process.env, NODE_V8_COVERAGE: "" });
+  const merger = (...args) => runChild(process.execPath,
+    [...NODE_EXIT_DEADLOCK_WORKAROUND_ARGS, "--expose-internals", fileURLToPath(new URL("./coverage-merge-ratchet.mjs", import.meta.url)), ...args], env);
+  const pack = () => {
+    // A pack that fails part-way leaves the chunks it already wrote, and the merger refuses a folder that holds any.
+    rmSync(packedDir, { recursive: true, force: true });
+    return merger("--premap-output", packedDir, rawDir);
+  };
+  const drop = {};
+  try {
+    dropFixtureSourceMaps(rawDir, [], drop);
+    if (drop.scripts.length > 0) recordCoverageRecovery("dropped the source maps of deleted fixture module(s) outside the tree", drop.scripts);
+    let packed = await pack();
+    if (packed.code !== 0) {
+      // Reading every report to find a bad one costs as much as a pack, so it waits for a pack to fail.
+      const dropped = setAsideUnreportable(rawDir);
+      if (dropped.length === 0) return false;
+      recordCoverageRecovery("dropped unreportable coverage file(s)", dropped);
+      packed = await pack();
+    }
+    if (packed.code !== 0 || (await merger("--output", lcov, "--process-lines", packedDir)).code !== 0) return false;
+  } catch (error) {
+    console.error(`test-with-retry: could not pack the raw coverage: ${error.message}`);
+    return false;
+  }
+  console.log(`test-with-retry: packed ${drop.reports} raw report(s), ${Math.round(drop.bytes / 1e6)} MB, and wrote ${lcov} from the pack ` +
+    `in ${((Date.now() - startedAt) / 1000).toFixed(1)} s`);
+  return true;
+}
+
 export async function main(argv) {
   if (argv[0] === "--rebuild-coverage") return rebuildCoverage(argv[1], argv.slice(2));
   const coverageFirstPass = argv[0] === "--coverage-first-pass";
@@ -780,9 +855,12 @@ export async function main(argv) {
   const firstEnv = coverageFirstPass
     ? coverageChildEnvironment({ ...process.env, NODE_V8_COVERAGE: rawCoverageDir })
     : process.env;
-  const first = await runOnce(cmd, args, firstEnv);
+  const packedDir = coverageFirstPass && isNodeTestRun(cmd, args) ? process.env[COVERAGE_PACKED_ENV] : undefined;
+  const first = await runOnce(cmd, packedDir ? withoutNodeCoverageReport(args) : args, firstEnv);
+  // A shard with no lcov never passes, whatever its tests or their retry say.
+  const packed = !packedDir || (await packCoverage(rawCoverageDir, packedDir, coverageOptions(args).output));
   if (first.code === 0) {
-    return reportTrackedTreeDirt(treeBefore, 0);
+    return reportTrackedTreeDirt(treeBefore, packed ? 0 : 1);
   }
 
   // W1-T17154: naming the unparseable reports parses every one. When node's own reason is a deleted fixture's source
@@ -823,7 +901,10 @@ export async function main(argv) {
     if (repaired && !namedFailure && finalSummaryAllPass(first.output)) return reportTrackedTreeDirt(treeBefore, 0);
   }
   if (coverageFirstPass && !namedFailure && emptyCoverageFailure(cmd, args, first.output)) return recoverEmptyCoverage(treeBefore, first, cmd, args, rawCoverageDir);
-  if (coverageFirstPass) return coverageRetry(treeBefore, first.code, coverageRetryInvocation(cmd, args, failedFiles), failedFiles, firstNames);
+  if (coverageFirstPass) {
+    const code = await coverageRetry(treeBefore, first.code, coverageRetryInvocation(cmd, args, failedFiles), failedFiles, firstNames);
+    return packed ? code : code || 1;
+  }
 
   const retry = retryInvocationForFailedFiles(cmd, args, failedFiles);
   if (retry.scoped) {
