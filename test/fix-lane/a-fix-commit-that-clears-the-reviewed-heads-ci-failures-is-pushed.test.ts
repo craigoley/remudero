@@ -10,7 +10,7 @@ import type { Config } from "#src/lib/config.js";
 import { ciRedCriteria } from "#src/lib/fix-reproduction-check.js";
 import type { CriterionVerdict } from "#src/lib/review.js";
 import type { WorkerResult } from "#src/lib/worker.js";
-import { gitRepo } from "#test/helpers/git-repo.js";
+import { GIT_REPO_FIXTURE_IDENTITY, gitRepo } from "#test/helpers/git-repo.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 import { fixCommandHost } from "#test/helpers/run-task-test.js";
 
@@ -57,6 +57,9 @@ interface Options {
 
 function fixture(t: TestContext, options: Options = {}) {
   const repo = gitRepo({ scope: t, branch: `run-${TASK}-1` });
+  // The scope repair runs its own `git commit-tree`, and a CI runner has no identity to lend it.
+  repo.git("config", "user.name", GIT_REPO_FIXTURE_IDENTITY.name);
+  repo.git("config", "user.email", GIT_REPO_FIXTURE_IDENTITY.email);
   const put = (file: string, content: string) => {
     mkdirSync(dirname(join(repo.dir, file)), { recursive: true });
     writeFileSync(join(repo.dir, file), content);
