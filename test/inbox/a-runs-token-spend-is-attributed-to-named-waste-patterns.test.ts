@@ -187,3 +187,65 @@ test("W1-T15817: the waste digest reports per class and never acts", (t) => {
 
   assert.doesNotMatch(fire().text, /token waste/, "weekly: the next digest of the same week omits it");
 });
+
+function writeTranscript(store: string, project: string, sessionId: string, input: number): void {
+  const dir = join(store, project);
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, `${sessionId}.jsonl`), jsonl([turn("m1", 0, [input, 0, 0], { reads: ["r1"] })]));
+}
+
+test("the weekly token waste report enumerates a review run from its verdict row", (t) => {
+  const home = tmp(t);
+  const priorHome = process.env.HOME;
+  process.env.HOME = home;
+  t.after(() => { process.env.HOME = priorHome; });
+  const store = join(home, ".claude", "projects");
+  const first = "11111111-1111-4111-8111-111111111111";
+  const second = "22222222-2222-4222-8222-222222222222";
+  const project = "-tmp-rmd-review-aBc123-checkout";
+  writeTranscript(store, project, first, 10);
+  writeTranscript(store, project, second, 20);
+  writeTranscript(store, project, "33333333-3333-4333-8333-333333333333", 400);
+  const ledgerPath = join(tmp(t), "ledger.ndjson");
+  const ts = new Date().toISOString();
+  writeFileSync(ledgerPath, jsonl([{
+    ts, step: "review.verdict_settled", run_id: "review-PR42-1797498194591", task_id: "W1-T1",
+    lane: "review", samples: 3, session_ids: [first, null, second],
+  }]));
+
+  const { text } = runDigestCadenceReport({
+    ledgerPath,
+    sinceIso: ts,
+    deps: { channel: { send: () => {} }, ledgerPath, runId: "DIGEST-1", taskId: "DIGEST" },
+  });
+  assert.match(text, / {2}review: 1 run\(s\) measured, 0 unmeasured .*preload 2x ~30 tok/);
+});
+
+test("a review transcript under its review-PR directory is measured", (t) => {
+  const store = tmp(t);
+  const runId = "review-PR42-1797498194591";
+  writeTranscript(store, `-srv-worktrees-${runId}`, "session", 10);
+
+  const report = reportTokenWaste([{ runId, taskClass: "review" }], { transcriptsDir: store });
+  assert.equal(report.runs[0].state === "measured" && report.runs[0].turns, 1);
+  assert.deepEqual(tags(report.runs[0]).map((tag) => tag.tokens), [10]);
+});
+
+test("a review directory matches only its own review run", (t) => {
+  const store = tmp(t);
+  const runId = "review-PR42-1797498194591";
+  const otherRunId = "review-PR42-1797498194592";
+  writeTranscript(store, `-srv-worktrees-${runId}`, "session", 10);
+  writeTranscript(store, `-srv-worktrees-${otherRunId}`, "session", 20);
+  writeTranscript(store, `-srv-worktrees-${runId}-checkout`, "session", 30);
+  writeTranscript(store, `-srv-worktrees-run-${runId}`, "session", 40);
+
+  const report = reportTokenWaste([
+    { runId, taskClass: "review" },
+    { runId: otherRunId, taskClass: "review" },
+    { runId: "review-PR43-1797498194591", taskClass: "review" },
+  ], { transcriptsDir: store });
+  assert.deepEqual(tags(report.runs[0]).map((tag) => tag.tokens), [10]);
+  assert.deepEqual(tags(report.runs[1]).map((tag) => tag.tokens), [20]);
+  assert.deepEqual(report.runs[2], { runId: "review-PR43-1797498194591", state: "unmeasured", reason: "no transcript" });
+});
