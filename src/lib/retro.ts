@@ -3204,19 +3204,47 @@ const LOOKUP_VERBS = new Set(("locate locates located locating recover recovers 
   "report record name note establish confirm").split(" "));
 const LOOKUP_GLUE = new Set(("the a an its their it this that where what whether which is are was were has have " +
   "had been be not never of in on at from within for by and or then to missing lives exists landed merged " +
-  "acceptance criteria criterion git ops yaml history status").split(" "));
+  "acceptance criteria criterion git ops yaml history status authoritative real before implementation").split(" "));
 /** Record nouns that are also action verbs: allowed mid-clause ("task YAML file"), never right after a clause
  *  boundary ("and file a follow-up", "then test it"), where they name a second action. */
 const VERB_SHAPED_NOUNS = new Set(
   "records task tasks file files shard catalog design test tests proof plan entry".split(" "));
-const CLAUSE_BOUNDARY = new Set(["", "and", "then", "to", "or", ",", ";", ":"]);
+const CLAUSE_BOUNDARY = new Set(["", "and", "then", "to", "or", ",", ";", ":", ".", "!", "?", "—", "–", "-", "("]);
+
+// W1-T17151: real asks end in a reason ("because the supplied path is absent from this checkout") and spell the
+// possessive with a typographic apostrophe, so the allowlist above caught none of the 71 filed between 2026-12-05
+// and 2026-12-15. A reason gets its own allowlist: words that say where a record was looked for and that it was not
+// there. Any other word may name work ("the dispatcher needs a fix"), so the ask routes.
+const REASON_OPENS = /,?\s+(?:because|since)\s/i;
+const REASON_WORDS = new Set(("the a an it its their this that these no not neither nor of in on at from under by and or " +
+  "is are was were be been has have had could cannot may might does doesn't did didn't isn't aren't wasn't weren't " +
+  "absent unavailable missing unverified unconfirmed available exist exists contain contains remain remains " +
+  "supplied conventional alternate matching tracked searched advertised stated given named local authoritative " +
+  "path paths filename filenames checkout worktree brief catalog history requirements acceptance criteria").split(" "));
+/** Reason words that are also action verbs, so like {@link VERB_SHAPED_NOUNS} they may not open a clause. */
+const VERB_SHAPED_REASON_WORDS = new Set("record records task file files plan design index contract name read resolve".split(" "));
+
+/** True when every word of a reason only says that something is absent. */
+function statesOnlyAnAbsence(reason: string): boolean {
+  let previous = "";
+  for (const token of reason.toLowerCase().match(/[a-z0-9]+(?:['-][a-z0-9]+)*|[^\sa-z0-9]+/g) ?? []) {
+    const word = /^[a-z0-9]/.test(token);
+    if (word && !REASON_WORDS.has(token) && (!VERB_SHAPED_REASON_WORDS.has(token) || CLAUSE_BOUNDARY.has(previous))) return false;
+    previous = word ? token : ",";
+  }
+  return true;
+}
 
 /** The one task id `text` only asks to locate the record of, or `undefined` for any other text. */
-function recordLookupReferent(text: string): string | undefined {
+function recordLookupReferent(written: string): string | undefined {
+  const text = written.replace(/[\u2018\u2019]/g, "'").replace(/\u2011/g, "-");
   const ids = new Set(text.match(TASK_ID_MENTION) ?? []);
   if (ids.size !== 1) return undefined;
-  if (!LOCATE_VERB.test(text) || !RECORD_NOUN.test(text)) return undefined;
-  const tokens = text.replace(/\bW1-T\d+(?:'s)?/g, " ").toLowerCase().match(/[a-z]+(?:['-][a-z]+)*|[,;:]/g) ?? [];
+  const reasonAt = text.search(REASON_OPENS);
+  const ask = reasonAt === -1 ? text : text.slice(0, reasonAt);
+  if (reasonAt !== -1 && !statesOnlyAnAbsence(text.slice(reasonAt).replace(REASON_OPENS, ""))) return undefined;
+  if (!LOCATE_VERB.test(ask) || !RECORD_NOUN.test(ask)) return undefined;
+  const tokens = ask.replace(/\bW1-T\d+(?:'s)?/g, " ").toLowerCase().match(/[a-z]+(?:['-][a-z]+)*|[,;:]|[.!?](?=\s)|[—–(]|-(?=\s)/g) ?? [];
   let previous = "";
   for (const token of tokens) {
     const known = LOOKUP_VERBS.has(token) || LOOKUP_GLUE.has(token) || CLAUSE_BOUNDARY.has(token) ||
