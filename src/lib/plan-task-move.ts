@@ -17,9 +17,9 @@
  *
  * W1-T14345: one step carries a batch. COPY adds every task of the preview's batch in one commit; CONVERGE takes every
  * id both mains hold at once, rolling back each owned one in one ops pull request, then removing the rest in one public
- * pull request (one Remudero-Moved-To receipt per removed record, the shape the review admits); RESTORE restores every
+ * pull request (one migration note and one Remudero-Moved-To trailer per removed record); RESTORE restores every
  * id neither holds in one. An id held (its ops copy differs, its reservation is gone) is left out rather than holding
- * the rest. A batch of one writes exactly the branch, commit, receipts and pull request a one-task move always wrote.
+ * the rest. A batch of one uses the individual task's branch and trailers.
  *
  * The mover never deletes a record it has not first found byte-identical in the other catalog, never uses a run-
  * branch or a Remudero-Task line (so neither merge credits the task as built), and pushes, deletes and mints no
@@ -47,7 +47,7 @@ import {
   MOVE_COPY_RECEIPT, PreviewUnknown, type OpsGateNamedReader, type BatchFits, catalog, liveHeadJudge, migrationOptions, publicReferences, readState, refs, selectPlanTaskMigration, unknown,
   heldAtBase, moveReservation, unresolvedCitations, type CatalogOriginal, type MigrationGraphqlReader, type MigrationOptions, type PreviewState,
 } from "./plan-task-migration.js";
-import { planPrPreflightAllows, planPrPreflightAtCommitAsync, ratifyPrCreateRestArgs, type PlanPrPreflightResult } from "./plan-pr-emitter.js";
+import { planPrPreflightAllows, planPrPreflightAtCommitAsync, ratifyPrCreateRestArgs, renderAcceptanceBlock, type PlanPrPreflightResult } from "./plan-pr-emitter.js";
 import { ghJsonAsync } from "./github-transport.js";
 import type { OpsCatalogBoundsIo } from "./ops-catalog-source.js";
 import { isInFlightCatalogMove, taskIdFromRunBranch } from "./status.js";
@@ -119,9 +119,25 @@ function stepOf(members: Planned[]): PlannedStep {
 
 /** PRIMARY CONTROL (GitHub's, not ours): GitHub refuses a pull request body longer than this: "body is too long (maximum is 65536 characters)". */
 export const GITHUB_PULL_REQUEST_BODY_LIMIT = 65_536;
-/** A step's pull request body: its commit message after the subject. */
-const bodyOf = (step: PlannedStep): string => step.message.slice(step.message.indexOf("\n\n") + 2);
+const migrationReceiptPath = (id: string): string => `plan/notes/migration-${id}.md`;
+const sourceBlobLine = (member: Planned): string => `Source blob: ${member.blob ?? unknown("source_blob_unreadable")}`;
+
+/** Keep the removal trailers at the end of the body, with one Acceptance proof for the lead receipt. */
+function bodyOf(step: PlannedStep): string {
+  const start = step.message.indexOf("\n\n") + 2;
+  if (step.step !== "remove") return step.message.slice(start);
+  const lead = step.members.reduce((first, member) => member.id < first.id ? member : first);
+  const acceptance = renderAcceptanceBlock([{
+    claim: "The migration receipt records the exact source blob.",
+    proof: `grep: ^${sourceBlobLine(lead)}$ in ${migrationReceiptPath(lead.id)}`,
+  }]).replace(/^Acceptance:/, "## Acceptance");
+  const trailers = step.message.lastIndexOf("\n\n") + 2;
+  return `${step.message.slice(start, trailers)}${acceptance}\n\n${step.message.slice(trailers)}`;
+}
+
 type ReceiptOptions = { publicCommit: string; opsRepo: string; opsCommit: string };
+const COPY_SUMMARY = "The public record, byte for byte, plus one moved_from line after its id line.";
+const REMOVE_SUMMARY = "The ops catalog holds this record byte for byte plus its moved_from line.";
 /** The receipt lines one member adds to a COPY step. */
 const copyReceipt = (o: ReceiptOptions, id: string, path: string, blob: string, reservation: string) =>
   `${MOVE_COPY_RECEIPT} ${id} path=${path} blob=${blob} from=remudero@${o.publicCommit}\n${MOVE_RESERVATION_TRAILER} ${id} ${reservation}\n`;
@@ -135,8 +151,9 @@ const removeReceipt = (o: ReceiptOptions, id: string, path: string, blob: string
 export function batchFits(o: ReceiptOptions, publicRefs: ReadonlyMap<string, string>, limit = GITHUB_PULL_REQUEST_BODY_LIMIT): BatchFits {
   return batch => (["copy", "remove"] as const).every(step => {
     const receipt = step === "copy" ? copyReceipt : removeReceipt;
-    const members = batch.map((m): Planned => ({ step, id: m.id, repository: step === "copy" ? "ops" : "public", path: m.path, title: "", evidence: {},
-      message: `\n\n${receipt(o, m.id, m.path, m.blob, publicRefs.get(`refs/rmd-id/${m.id}`) ?? heldAtBase(o.publicCommit))}` }));
+    const summary = step === "copy" ? COPY_SUMMARY : REMOVE_SUMMARY;
+    const members = batch.map((m): Planned => ({ step, id: m.id, repository: step === "copy" ? "ops" : "public", path: m.path, blob: m.blob, title: "", evidence: {},
+      message: `\n\n${summary}\n\n${receipt(o, m.id, m.path, m.blob, publicRefs.get(`refs/rmd-id/${m.id}`) ?? heldAtBase(o.publicCommit))}` }));
     return bodyOf(stepOf(members)).length <= limit;
   });
 }
@@ -379,7 +396,7 @@ function plannedConverge(o: MigrationOptions, state: PreviewState, publicRefs: M
   if (reservation === undefined) return { held: "reservation_absent" };
   return { step: "remove", id, repository: "public", path: pub.path, blob: bound.blob, evidence: { ...evidence, reservation },
     title: `chore(plan): move ${id} to the ops catalog`,
-    message: `chore(plan): move ${id} to the ops catalog\n\nThe ops catalog holds this record byte for byte plus its moved_from line.\n\n` +
+    message: `chore(plan): move ${id} to the ops catalog\n\n${REMOVE_SUMMARY}\n\n` +
       removeReceipt(o, id, pub.path, bound.blob, reservation) };
 }
 
@@ -490,14 +507,20 @@ export async function movePlanTask(args: readonly string[], ports: MovePorts): P
         members.push({ step: "copy", id, repository: "ops", path, text, blob: String(candidate.sourceBlob),
           evidence: { sourceCommit: o.publicCommit, sourceBlob: candidate.sourceBlob, reservation },
           title: `chore(plan): move ${id} into the ops catalog`,
-          message: `chore(plan): move ${id} into the ops catalog\n\nThe public record, byte for byte, plus one moved_from line after its id line.\n\n` +
+          message: `chore(plan): move ${id} into the ops catalog\n\n${COPY_SUMMARY}\n\n` +
             copyReceipt(o, id, path, String(candidate.sourceBlob), reservation) });
       }
       planned = stepOf(members);
     }
-    // W1-T14447: a main that moved past its pin is admitted only when its range touches none of the step's records on
-    // either side (the selection judged its own reads; this judges the step's). The step is still written on the pin.
-    await liveHeadJudge(o, { public: pub.paths, ops: ops.paths })(state, planned.members.map(m => ({ id: m.id, path: m.path, files: [m.path] })));
+    // W1-T14447: a main that moved past its pin is admitted only when its range touches none of the step's records or
+    // receipts (the selection judged its own reads; this judges the step's). The step is still written on the pin.
+    const carried = planned.members.map(m => ({ id: m.id, path: m.path, files: [m.path] }));
+    for (const member of planned.members) {
+      if (member.step !== "remove") continue;
+      const path = migrationReceiptPath(member.id);
+      carried.push({ id: member.id, path, files: [path] });
+    }
+    await liveHeadJudge(o, { public: pub.paths, ops: ops.paths })(state, carried);
     // ── Write: one commit, the emitter's preflight, one branch push, one pull request, one ledger row. ──
     const repository = planned.repository === "public" ? o.publicRepo : o.opsRepo;
     const root = planned.repository === "public" ? o.publicRoot : o.opsRoot;
@@ -519,6 +542,14 @@ export async function movePlanTask(args: readonly string[], ports: MovePorts): P
       for (const member of planned.members) {
         const blob = member.text === undefined ? undefined : (await git(root, ["hash-object", "-w", "--stdin"], member.text)).trim();
         tree = await treeWith(root, tree, member.path, blob);
+        if (member.step !== "remove") continue;
+        const path = migrationReceiptPath(member.id);
+        const exists = (await git(root, ["ls-tree", "--name-only", parent, "--", path])).trim() !== "";
+        const prior = exists ? await git(root, ["cat-file", "blob", `${parent}:${path}`]) : "";
+        const separator = prior === "" ? "" : prior.endsWith("\n") ? "\n" : "\n\n";
+        const receipt = `${prior}${separator}${sourceBlobLine(member)}\nOps landing: ${o.opsRepo}@${o.opsCommit}\n`;
+        const receiptBlob = (await git(root, ["hash-object", "-w", "--stdin"], receipt)).trim();
+        tree = await treeWith(root, tree, path, receiptBlob);
       }
       const commit = await commitOn(root, parent, tree, planned.message);
       // A one-task step names its task, which the review requires of a single receipt; a batch's branch names its shape.
