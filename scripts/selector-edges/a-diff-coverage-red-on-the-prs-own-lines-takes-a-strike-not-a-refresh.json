@@ -1,0 +1,17 @@
+{
+  "suite": "test/a-diff-coverage-red-on-the-prs-own-lines-takes-a-strike-not-a-refresh.test.ts",
+  "edges": [
+    {
+      "path": "src/lib/serve-plan-reload.ts",
+      "recordedBy": "coverage run 50141928791"
+    },
+    {
+      "path": "src/lib/status.ts",
+      "recordedBy": "coverage run 50141928791"
+    },
+    {
+      "path": "test/console-api/serve/a-half-done-catalog-move-holds-only-the-duplicate-task.test.ts",
+      "recordedBy": "coverage run 50141928791"
+    }
+  ]
+}

@@ -13,10 +13,11 @@ raw: "Clarified correction for fb-1794082767548-ccbff0 and
   triage-only, bounded and conditional on no task-side effects."
 attachments: []
 origin: cli
-status: new
+status: rejected
 reply_to: null
 proposal_pr: null
 summary: null
 expansion: null
 submission_key: null
 thread_id: null
+answered_by: null

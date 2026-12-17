@@ -180,7 +180,7 @@ test("W1-T14551: a private engine target escalates once and captures feedback", 
 test("the alert poll reads its rotated history off the event loop and still dedups an escalation opened before a rotation", async (t) => {
   const f = fixture(t);
   const rotatedAt = new Date(Date.now() - 3_600_000).toISOString().replace(/:/g, "-").replace(".", "-");
-  const opened = { ts: hoursAgo(2), run_id: "r0", task_id: "alert-dependabot-7", step: "escalation.issue_opened", url: "https://x/1" };
+  const opened = { ts: hoursAgo(2), run_id: "r0", task_id: "alert-acme-widget-dependabot-7", step: "escalation.issue_opened", url: "https://x/1" };
   writeFileSync(join(f.stateDir, `ledger.${rotatedAt}.ndjson.gz`), gzipSync(`${JSON.stringify(opened)}\n`));
   const gunzips = t.mock.method(realLedgerFs, "gunzipSync");
   const { gh } = fakeGh({ private: true });
