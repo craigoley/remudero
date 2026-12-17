@@ -10967,6 +10967,7 @@ export async function runDaemon(
         lastIdleSignature = idleSignature;
         log("daemon.idle_reasons", { tick: ticks, ...idleReasons.snapshot() });
       }
+      logDispatchFrontier(tickEligible, [], idleReasons.all(), tickContext); // W1-T17269: an idle tick's empty pick is final
 
       // Queue starvation. A queue that has run OUT of dispatchable work was indistinguishable in the ledger
       // from one quietly healthy between tasks: both emitted only an idle row. Starved means zero dispatchable

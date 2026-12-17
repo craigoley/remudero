@@ -132,6 +132,27 @@ test("W1-T17269 criterion 1: the tick names the eligible task it left unpicked a
   } finally { await again.finish(); }
 });
 
+test("W1-T17269 criterion 1: an idle tick whose every task is filtered names them all, past the idle row's cap", async () => {
+  const tasks = Array.from({ length: 12 }, (_, i) => task(`W1-T95${String(i).padStart(2, "0")}`, { verify: "human" }));
+  const rows: Row[] = [];
+  let sleeps = 0;
+  await runDaemon({ tasks, byId: new Map(tasks.map(t => [t.id, t])) }, {
+    ...hostIndependentDaemonDeps(),
+    now: () => new Date(NOW),
+    readLedgerLines: () => [],
+    refreshMerged: () => () => false,
+    log: (step, payload) => { rows.push({ step, extra: payload }); },
+    runOne: async id => { throw new Error(`nothing should start: ${id}`); },
+    sleep: async () => { sleeps++; await drainMicrotasks(); },
+    checkStop: () => sleeps >= 2 ? "fixture complete" : undefined,
+  }, { laneCount: 2, max: tasks.length });
+  const idle = rows.find(r => r.step === "daemon.idle_reasons")?.extra?.["verify-not-auto"] as { ids: string[] } | undefined;
+  assert.equal(idle?.ids.length, IDLE_REASON_ID_CAP, "the idle row still caps");
+  const summaries = rows.filter(r => r.step === DISPATCH_FRONTIER_SUMMARY_STEP).map(r => r.extra);
+  assert.deepEqual(summaries, [{ reason: "verify-not-auto", count: 12, eligible_count: 0, ids: tasks.map(t => t.id) }],
+    "one row, every id, and no empty unpicked row");
+});
+
 test("W1-T17269 criterion 1: every id is named with no cap, a sub-1 task past its tier wait is flagged, and the day rolls over", () => {
   const eligible = Array.from({ length: 30 }, (_, i) => task(`W1-T91${String(i).padStart(2, "0")}`, { priority: i === 29 ? 0.02 : 1 }));
   eligible.push(task("W1-T9200", { priority: undefined }));
