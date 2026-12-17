@@ -553,6 +553,16 @@ Archived from `src/lib/drain.ts` lines 865-873 at the merge base.
   // dispatches — measured, and the reason this branch exists at all.
 ```
 
+`src/lib/drain.ts` defines `MACHINE_SHARE_STEP` as `dispatch.machine_share`.
+When a machine-share promotion changes the candidate order, `applyMachineShare`
+invokes `onMoved` with the promoted task and move details, triggering emission
+of the ledger step through that callback.
+
+In `src/lib/daemon.ts`, the `machineShareFor` closure wires `onMoved` for both
+the dispatch tick and lane refill. The callback suppresses consecutive duplicates
+by task ID and start counts. It emits the step only through the imported constant
+with `log(MACHINE_SHARE_STEP, { task_id: task.id, ...move })`.
+
 ## packDisjointFirst
 
 Archived from `src/lib/drain.ts` lines 878-896 at the merge base.

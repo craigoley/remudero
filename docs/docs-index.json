@@ -242,6 +242,12 @@
       "grepHint": "W1-T16099 task record lookup"
     },
     {
+      "path": "docs/audits/w1-t16288-record-location.md",
+      "title": "W1-T16288 task record location",
+      "summary": "The W1-T16288 record is in the private ops catalog. An authenticated GitHub",
+      "grepHint": "W1-T16288 task record location"
+    },
+    {
       "path": "docs/audits/worktree-base-provisioning-2026-09.md",
       "title": "Worktree base provisioning — a read-only forensic pass (2026-09-02)",
       "summary": "Scope: W1-T2625. Read-only. No source changed. The trigger is the follow-up harvest from run",
@@ -556,7 +562,7 @@
     {
       "path": "docs/forensics/dispatch-claim.md",
       "title": "dispatch-claim.ts forensics",
-      "summary": "The measured forensics, incident narratives and design arguments removed from",
+      "summary": "Dispatch-claim measurements and the archived design history of `src/lib/dispatch-claim.ts`.",
       "grepHint": "dispatch-claim.ts forensics"
     },
     {
@@ -1514,6 +1520,12 @@
       "grepHint": "Scout-lane task structure"
     },
     {
+      "path": "docs/recon/shell-less-fix-round-spawn-callback.md",
+      "title": "Diagnose the missing spawn callback in the shell-less fix-round test",
+      "summary": "The writable Codex retry reaches the real provider adapter, then native-cache ancestor validation throws before argv construction or the fixture's child-proces…",
+      "grepHint": "Diagnose the missing spawn callback in the shell-less fix-round test"
+    },
+    {
       "path": "docs/recon/the-polled-404.md",
       "title": "The polled 404 — a real `gh` 404, silently caught, that leaks anyway (W1-T3679)",
       "summary": "METHOD, STATED UP FRONT. This repo (checked out here as a worktree) has no live shell into the",
@@ -1548,6 +1560,12 @@
       "title": "W1-T16298 task record location",
       "summary": "W1-T16298 was filed in the ops catalog and never merged into the public `plan/tasks.d` history checked here.",
       "grepHint": "W1-T16298 task record location"
+    },
+    {
+      "path": "docs/recon/w1-t16451-record-location.md",
+      "title": "W1-T16451 task record location",
+      "summary": "Authoritative record: W1-T16451 is filed in `craigoley/remudero-ops`.",
+      "grepHint": "W1-T16451 task record location"
     },
     {
       "path": "docs/repo-dashboard-research.md",
@@ -1752,6 +1770,12 @@
       "title": "W1-T16237 acceptance provenance",
       "summary": "",
       "grepHint": "W1-T16237 acceptance provenance"
+    },
+    {
+      "path": "docs/research/w1-t16365-task-record.md",
+      "title": "W1-T16365 task-record retrieval",
+      "summary": "W1-T16365 authoritative task record: `craigoley/remudero-ops`,",
+      "grepHint": "W1-T16365 task-record retrieval"
     },
     {
       "path": "docs/research/w1-t9071-sandbox-recycle-action-failure.md",
