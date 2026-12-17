@@ -39,10 +39,8 @@ function namesATask(capture: string): boolean {
   return true;
 }
 
-/** The canonical minted shape — `W<n>-T<n>` with an optional split-out letter (`W1-T12a`,
- *  `W1-T1C`). Used ONLY to recognise an id that has had a suffix appended, never as a whitelist:
- *  1457 of 1457 plan ids match it, and ids that do NOT (TRIAGE runs) are still real. */
-const TASK_ID_SHAPE = /^[A-Za-z]+\d*-T\d+[A-Za-z]*$/;
+/** Recognise minted ids, including split-out letters; a catalog can also hold ids of other shapes. */
+export const TASK_ID_SHAPE = /^[A-Za-z]+\d*-T\d+[A-Za-z]*$/;
 
 /** A hand PR pushed before it had a number carries the trailer `PR-pending`; it names no shard, so on its own
  *  `run-PR-pending-<epoch>` head it is reviewed like a trailerless PR instead of refusing setup every pass. */
