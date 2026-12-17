@@ -69,8 +69,14 @@ export async function stageLedgerEvidence(args: StageLedgerEvidenceArgs): Promis
       : exactSteps.has(String(row.step)) || pattern.test(String(row.step));
   const runSelected = (row: Record<string, unknown>): boolean =>
     runIds.size === 0 || Object.values(row).some((value) => typeof value === "string" && [...runIds].some((id) => value.includes(id)));
+  const exactDedupe = args.open === undefined
+    ? { createLedgerExactDedupe: (await import("./ledger-exact-dedupe.js")).createLedgerExactDedupe, scratchDir: args.worktreePath }
+    : undefined;
   const rows = open(args.stateDir, {
     since: windowStart,
+    // The default union reader keeps every accepted raw line in a Set. A staged extract can span the full
+    // ledger, so keep exact replay identity in its temporary SQLite index instead of pinning that history on heap.
+    ...(exactDedupe === undefined ? {} : { exactDedupe }),
     ...(pattern === undefined && exactSteps.size > 0 ? { step: args.spec.steps } : {}),
     where: (row) => typeof row.ts === "string" && Date.parse(row.ts) < windowEndMs && stepSelected(row) && runSelected(row),
     onSourceRead: ({ form }) => { sourcesRead[form]++; },
