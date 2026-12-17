@@ -248,6 +248,12 @@
       "grepHint": "W1-T16288 task record location"
     },
     {
+      "path": "docs/audits/w1-t17015-authoritative-record.md",
+      "title": "W1-T17015 authoritative record search",
+      "summary": "authoritative-record-verdict: FOUND `craigoley/remudero-ops@24f75f9da5ad46646901f2027d62e5a7cfd13604` `plan/tasks.d/W1-T17015-ledger-rotation-keeps-the-direct-…",
+      "grepHint": "W1-T17015 authoritative record search"
+    },
+    {
       "path": "docs/audits/worktree-base-provisioning-2026-09.md",
       "title": "Worktree base provisioning — a read-only forensic pass (2026-09-02)",
       "summary": "Scope: W1-T2625. Read-only. No source changed. The trigger is the follow-up harvest from run",
