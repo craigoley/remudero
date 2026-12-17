@@ -302,6 +302,26 @@ test("the reap rung LEDGERS an undecidable keep — the row that bounds disk gro
   }
 });
 
+test("runWorktreeReapRung hands an injected pid namespace to the worktree reaper it runs", (t) => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "rmd-reap-rung-pid-ns-")));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const entry = join(root, "worktrees", "namespace-fixture");
+  mkdirSync(entry, { recursive: true });
+  touchNow(entry);
+  const pidNs = "pid:[4026531836]";
+  writeRunLock(entry, { pid: 42, run_id: "worktree", startedAt: new Date().toISOString(), pidNs });
+  const pidNamespace = mock.fn(() => pidNs);
+
+  const summary = runWorktreeReapRung({ root, claudeBin: "/bin/true" } as Config, () => {}, {
+    pidNamespace,
+    reap: (worktreesRoot, opts) =>
+      reapStaleWorktrees(worktreesRoot, { ...opts, isPidAlive: () => false, dryRun: true }),
+  });
+
+  assert.equal(pidNamespace.mock.callCount(), 1);
+  assert.deepEqual(summary.reaped, ["namespace-fixture"], "the dead same-namespace pid outranks recent activity");
+});
+
 test("REGRESSION LOCK: the rung does NOT ledger an undecidable row for ordinary keeps", () => {
   // A row on every healthy pass would be noise, and noise is how the W1-T181 outage stayed
   // invisible for hours. Only the keeps that bound disk get a line.
