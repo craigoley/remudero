@@ -443,6 +443,37 @@ test("the actual consumer retries only the chosen id and fails before install, n
   });
 });
 
+test("W1-T17176 criterion 1: a full re-run whose first choice is gone chooses again when no shard has measured", () => {
+  // GitHub drops the first attempt's artifacts on "Re-run all jobs", so what is left is another job's evidence.
+  const left = artifactPages({ id: 5, name: "ci-dependency-evidence-42-2" });
+  for (const listing of [artifactPages(), left]) {
+    shellFixture(h => {
+      const chosen = h.shell("coverage-ledger", "Resolve one immutable", { GITHUB_RUN_ATTEMPT: "2" });
+      assert.equal(chosen.status, 0, chosen.stderr);
+      assert.deepEqual(JSON.parse(readFileSync(join(h.at, "runner/coverage-ledger-publish/ledger-choice.json"), "utf8")), choice,
+        "the cut-off is the run's creation time, so a later attempt picks what the first one picked");
+      assert.doesNotMatch(readFileSync(join(h.at, "outputs"), "utf8"), /existing_artifact_id/, "the new choice is published, not reused");
+    }, [{ when: currentArtifacts, stdout: listing }]);
+  }
+});
+
+test("W1-T17176 criterion 2: a re-run still refuses to replace a lost choice once a shard has measured, or when it cannot tell", () => {
+  const measured = artifactPages({ id: 6, name: "ci-dependency-evidence-42-1" }, { id: 7, name: "coverage-shard-3" });
+  const unreadable = artifactPages({ id: 8, name: null });
+  for (const [listing, message] of [
+    [measured, /immutable choice is unavailable.*never replace/],
+    [unreadable, /cannot read whether this run already measured coverage/],
+  ] as const) {
+    shellFixture(h => {
+      const lost = h.shell("coverage-ledger", "Resolve one immutable", { GITHUB_RUN_ATTEMPT: "2" });
+      assert.equal(lost.status, 1, lost.stderr);
+      assert.match(lost.stderr, message);
+      assert.equal(existsSync(join(h.at, "runner/coverage-ledger-publish")), false, "nothing is chosen");
+      assert.ok(h.gh.calls().every(c => !c.includes(proposalArtifacts)));
+    }, [{ when: currentArtifacts, stdout: listing }]);
+  }
+});
+
 test("reruns reuse the validated immutable run artifact and never rechoose a missing one", () => {
   shellFixture(h => {
     const reused = h.shell("coverage-ledger", "Resolve one immutable", { GITHUB_RUN_ATTEMPT: "2" });
@@ -454,12 +485,6 @@ test("reruns reuse the validated immutable run artifact and never rechoose a mis
     const finish = h.shell("coverage-ledger", "Require the published", { DIGEST: digest, EXISTING_ID: "88", PUBLISHED_ID: "" });
     assert.equal(finish.status, 0, finish.stderr);
   }, [{ when: currentArtifacts, stdout: existingChoicePage }, { when: "actions/artifacts/88/zip", stdout: "fake archive" }]);
-  shellFixture(h => {
-    const lost = h.shell("coverage-ledger", "Resolve one immutable", { GITHUB_RUN_ATTEMPT: "2" });
-    assert.equal(lost.status, 1);
-    assert.match(lost.stderr, /immutable choice is unavailable.*never replace/);
-    assert.equal(h.gh.calls().length, 1);
-  });
   shellFixture(h => {
     const wrongSource = h.shell("coverage-ledger", "Resolve one immutable", { GITHUB_RUN_ATTEMPT: "2", GITHUB_SHA: "b".repeat(40) });
     assert.equal(wrongSource.status, 1);

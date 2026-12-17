@@ -40,6 +40,7 @@ import { REPO_ROOT } from "./lib/repo-root.mjs";
 export const CI_YAML_RELATIVE_PATH = ".github/workflows/ci.yml";
 export const COVERAGE_JOB_NAME = "coverage-ratchet";
 export const COVERAGE_STEP_NAME_PREFIX = "Test with coverage";
+const MERGER = join(REPO_ROOT, "scripts", "coverage-merge-ratchet.mjs");
 const NODE_INVOCATION_MARKER = "node --enable-source-maps";
 const TEST_FILES_PLACEHOLDER = '"${COVERAGE_TEST_FILES[@]}"';
 const LCOV_REPORTER_FLAG = "--test-reporter=lcov";
@@ -208,17 +209,24 @@ export function ensureRawCoverageDir() {
 
 /** Removes a stale lcov at `lcovPath` first -- inside the seam every `main` test fakes, so none can
  *  delete the lcov an enclosing coverage run is writing (W1-T5485). */
-export function runInstrumentedTests(nodeArgs, lcovPath, { keepRaw = false, spawn = spawnSync, log = console.log } = {}) {
+export function runInstrumentedTests(nodeArgs, lcovPath, { keepRaw = false, spawn = spawnSync, log = console.log, cwd = REPO_ROOT } = {}) {
   if (lcovPath !== undefined) {
     rmSync(lcovPath, { force: true });
     mkdirSync(dirname(lcovPath), { recursive: true });
   }
   const rawDir = mkdtempSync(join(tmpdir(), "rmd-diff-coverage-raw-"));
   try {
-    return spawn(process.execPath, nodeArgs, {
+    const run = spawn(process.execPath, nodeArgs, {
       stdio: "inherit",
-      cwd: REPO_ROOT,
+      cwd,
       env: { ...process.env, NODE_V8_COVERAGE: rawDir },
+    });
+    if (run.status !== 0 || lcovPath === undefined || !nodeArgs.includes("--experimental-test-coverage")) return run;
+    // W1-T17156: Node's own report calls every line above a class covered, so the gate reads CI's merger instead.
+    return spawn(process.execPath, ["--expose-internals", MERGER, "--output", lcovPath, "--process-lines", rawDir], {
+      stdio: "inherit",
+      cwd,
+      env: { ...process.env, NODE_V8_COVERAGE: "" },
     });
   } finally {
     if (keepRaw) log(`diff-coverage-local: kept raw coverage at: ${rawDir}`);

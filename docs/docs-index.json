@@ -194,6 +194,12 @@
       "grepHint": "Sticky reviewer history: pattern and memo-version audit"
     },
     {
+      "path": "docs/audits/reviewer-calibration-surface.md",
+      "title": "Reviewer known-answer calibration, divergence incidents and refusal",
+      "summary": "Production paths from historical verdict outcomes to frozen reviewer cases, model divergence incidents and code-PR review eligibility.",
+      "grepHint": "Reviewer known-answer calibration, divergence incidents and refusal"
+    },
+    {
       "path": "docs/audits/scout-test-only-rewrite-gap.md",
       "title": "Scout test-only rewrite gap: bounded diagnosis",
       "summary": "The historical rewrite refusal is identified as `design-invariant-proof`; the current live",

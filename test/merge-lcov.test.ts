@@ -215,7 +215,9 @@ test('coverage manifest reads reject replacement and growth before publishing LC
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
-function pinnedNodeControl(root: string, rawDirectories: string[]): { lcov: string; order: number[]; reportPaths: string[] } {
+/** Node's own report over the raw files. `corrected` first takes out the compiler's static blocks, as the merger does
+ *  (W1-T17156); every other field still has to match what Node makes of the same input. */
+function pinnedNodeControl(root: string, rawDirectories: string[], corrected = false): { lcov: string; order: number[]; reportPaths: string[] } {
   // Match the production merger's explicit input order: caller directory order, then sorted report paths.
   // Do not infer order from a separate process's directory enumeration; filesystems can return a different
   // order there, making the expected LCOV depend on the host rather than on the reports being compared.
@@ -228,12 +230,13 @@ function pinnedNodeControl(root: string, rawDirectories: string[]): { lcov: stri
   execFileSync(process.execPath, ['--expose-internals', '--input-type=module', '-e', `
     import { createRequire } from 'node:module';
     import { readFileSync, writeFileSync } from 'node:fs';
-    import { newTestCoverage, renderCoverageSummary } from './scripts/coverage-merge-ratchet.mjs';
+    import { newTestCoverage, renderCoverageSummary, withoutCompilerStaticBlocks } from './scripts/coverage-merge-ratchet.mjs';
     const { TestCoverage } = createRequire(import.meta.url)('internal/test_runner/coverage');
     const collector = newTestCoverage(TestCoverage, { cwd: process.cwd(), excludeGlobs: ['test/**'], includeGlobs: undefined, sourceMaps: true });
     const merged = new Map();
     for (const path of process.argv.slice(2)) {
-      const report = JSON.parse(readFileSync(path, 'utf8'));
+      const raw = JSON.parse(readFileSync(path, 'utf8'));
+      const report = ${corrected} ? withoutCompilerStaticBlocks(raw, new Map()) : raw;
       collector.mergeCoverage(merged, collector.mapCoverageWithSourceMap(report));
     }
     collector.getCoverageFromDirectory = () => [...merged.values()];
@@ -770,7 +773,10 @@ test('streamed compact coverage preserves pinned-Node LCOV without writable scra
         assert.match(tap, /^# fail 0$/m, 'the real profile producer must not hide a failed test');
       }
     }
-    const control = pinnedNodeControl(root, rawDirs);
+    const uncorrected = pinnedNodeControl(root, rawDirs).lcov;
+    const control = pinnedNodeControl(root, rawDirs, true);
+    assert.match(uncorrected, /^FN:1,<static_initializer>$/m, 'Node maps the compiler\'s static block to line 1');
+    assert.notEqual(control.lcov, uncorrected, 'the corrected control differs from Node only through that block');
     const reportCounts = rawDirs.map((directory) => readdirSync(directory)
       .filter((name) => /^coverage-\d+-\d{13}-\d+\.json$/.test(name)).length);
     assert.ok(reportCounts.every((count) => count > 1), `each compact directory must contribute multiple process reports, got ${reportCounts.join(',')}`);
