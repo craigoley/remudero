@@ -18,12 +18,36 @@ re-read of the host archives. Counts below come from parsing every supplied JSON
 the 799 matching steps are the positive control. The last portion of the window has
 no matching row, rather than a measured absence of all daemon activity.
 
-The original description's **three rows are not identified by timestamp or run ID**.
-There are 799 supplied rows, not three. No local task record selecting an original
-triple was found. Consequently this page accounts for the supplied population and
-names individual observations without pretending they are that original triple.
-The old `sweep.ts` line hints 19326, 22119 and 22147 now lie in review/history handling,
-not these emitters. The surviving symbols and current emit sites are listed below.
+## Original triple resolution
+
+The source searched for the original three rows was run
+`W1-T15050-1797368928951`, observed while working at PR #22401 head
+`240153926f7da35e5f6b418f477ea70f38df5ed9` (short head `240153926f`). That
+head is **not reachable from origin/main**. I checked with
+`git merge-base --is-ancestor 240153926f7da35e5f6b418f477ea70f38df5ed9 origin/main`
+(exit 1); the PR's squash merge `2997bdc093b440c5890a430f7db19d867363cd40`
+is reachable from `origin/main` (same command with the squash SHA, exit 0).
+
+**UNRECOVERABLE:** the original triple cannot be mapped to three timestamps and
+run IDs from the available record. I searched:
+
+- The source run's ledger rows in the preserved backup's
+  `ledger.2026-12-15T23-59-59-415Z.ndjson.gz`, filtered to run
+  `W1-T15050-1797368928951` and step `sweep.fix.dispatch_failed`; no matching
+  rows were present.
+- PR #22401's merged change and its page at head `240153926f`; the page records
+  799 extracted rows and discusses three scout rows at
+  `2026-11-16T01:04:04.862Z` (`GARDEN-scout-1794790679949`),
+  `2026-11-16T01:42:42.459Z` (`GARDEN-scout-1794792877771`) and
+  `2026-11-16T02:39:18.055Z` (`GARDEN-scout-1794796341553`), but explicitly
+  says those are not proven to be the originally requested triple.
+- The task's source run reference and PR head recorded in the available task
+  contract; neither identifies row timestamps or run IDs.
+
+The three scout rows therefore remain examples from the 799-row extraction,
+not a resolved identification of the original triple. The old `sweep.ts` line
+hints 19326, 22119 and 22147 now lie in review/history handling, not these
+emitters. The surviving symbols and current emit sites are listed below.
 
 ## Current emit sites and retained error information
 
@@ -85,6 +109,15 @@ Admission abandonment takes a separate path: `host.spawnFix` returns an abandone
 result → release claim → direct append at line 29301. It is not a rejected child:
 no worker was spawned. Review-in-flight and review-precedence results take earlier
 branches and do not emit this abandonment row.
+
+## Deployed revision attribution rule
+
+Only a deploy.ok row establishes a deployed revision, taken verbatim from its `to` field. For a
+timestamp, the latest deploy.ok at or before it names the revision. If the timestamp is before any
+healthy deploy, the revision is unknown with reason `no-prior-healthy-deploy`. A
+deploy.unhealthy_rollback after the latest deploy.ok makes the revision unknown with reason
+`rolled-back-since-last-healthy-deploy`. The deploy.kickstart and deploy.pulled rows never establish
+a deployed revision. This rule never guesses a revision.
 
 ## Observed rows and attribution limits
 

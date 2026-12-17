@@ -2739,6 +2739,14 @@ export interface LedgerRowsForOptions {
   rotationLines?: LedgerRotationLineStore;
 }
 
+export interface LedgerRowsForSyncOptions extends Pick<LedgerRowsForOptions, "refuseIncomplete"> {
+  requireArchives?: boolean;
+}
+
+export interface LedgerRowsForSyncResult extends LedgerRowsForResult {
+  torn: number;
+}
+
 function keyedUnionOptions(query: LedgerKeyQuery): Pick<OpenLedgerUnionOptions, "since" | "step" | "where"> {
   return {
     ...(query.since !== undefined ? { since: query.since } : {}),
@@ -2793,18 +2801,19 @@ export async function ledgerRowsFor(
   return { rows: ok ? rows : [], archivesOpened, archivesSkipped: skipped, unindexed, manifestsBuilt: built, unread, ok };
 }
 
-/** {@link ledgerRowsFor} for a synchronous caller: one archive decoded at a time, the same rows. */
+/** Synchronous {@link ledgerRowsFor} with a corpus-wide torn count and optional rotation requirement. */
 export function ledgerRowsForSync(
   stateDir: string,
   query: LedgerKeyQuery,
-  opts: Omit<LedgerRowsForOptions, "signal" | "rotationLines"> = {},
+  opts: LedgerRowsForSyncOptions = {},
   fsDeps: LedgerGrepFsDeps = realLedgerFs,
-): LedgerRowsForResult {
+): LedgerRowsForSyncResult {
   const unreadDirectory: string[] = [];
   const corpus = listedLedgerFiles(stateDir, fsDeps, (path) => { unreadDirectory.push(path); });
   const { rotations } = corpus;
   if (unreadDirectory.length === 0) pruneLedgerKeyManifests(stateDir, new Set(rotations.map((entry) => basename(entry.path))));
   const open = new Set<string>();
+  const unscannedTorn = new Map<string, number>();
   const unindexed: string[] = [];
   let skipped = 0;
   let built = 0;
@@ -2814,8 +2823,11 @@ export function ledgerRowsForSync(
     if (read.kind === "unbuildable") {
       unindexed.push(entry.path);
       open.add(entry.path);
-    } else if (ledgerManifestMayHold(read.manifest, query)) open.add(entry.path);
-    else skipped += 1;
+    } else {
+      unscannedTorn.set(entry.path, read.manifest.torn);
+      if (ledgerManifestMayHold(read.manifest, query)) open.add(entry.path);
+      else skipped += 1;
+    }
   }
   const archivesOpened: string[] = [];
   const read = readLedgerUnionRecordsSync(stateDir, {
@@ -2828,7 +2840,13 @@ export function ledgerRowsForSync(
       return true;
     },
   }, fsDeps);
-  const unread = [...new Set([...unreadDirectory, ...read.unread])];
-  const ok = read.ok && !(opts.refuseIncomplete && unreadDirectory.length > 0);
-  return { rows: ok ? read.rows : [], archivesOpened, archivesSkipped: skipped, unindexed, manifestsBuilt: built, unread, ok };
+  const unread = new Set([...unreadDirectory, ...read.unread]);
+  for (const path of archivesOpened) {
+    if (!unread.has(path)) unscannedTorn.delete(path);
+  }
+  let torn = read.torn;
+  for (const count of unscannedTorn.values()) torn += count;
+  const ok = read.ok && !(opts.refuseIncomplete && unreadDirectory.length > 0) &&
+    !(opts.requireArchives && rotations.length === 0);
+  return { rows: ok ? read.rows : [], archivesOpened, archivesSkipped: skipped, unindexed, manifestsBuilt: built, unread: [...unread], ok, torn };
 }

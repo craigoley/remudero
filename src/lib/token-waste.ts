@@ -13,6 +13,7 @@ import { readdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
+import { RMD_TMP_PREFIX } from "./tmp.js";
 import { CLAUDE_TRANSCRIPTS_REL, workerClaudeCredentialDir } from "./worker-home.js";
 import { FOUNDRY_CLAUDE_PRICES, OPENWEIGHT_PRICES } from "./worker-provider.js";
 
@@ -270,17 +271,42 @@ export interface TokenWasteReport {
   runs: RunWaste[];
 }
 
-/** The `.jsonl` files of every transcript project whose cwd was this run's `run-<runId>` worktree. */
-function runTranscriptPaths(transcriptsDir: string, projects: readonly string[], runId: string): string[] {
-  const suffix = `-run-${runId.replace(/[^A-Za-z0-9_-]/g, "-")}`;
+export interface TokenWasteRun {
+  runId: string;
+  taskClass: string;
+  reviewSessionIds?: readonly string[];
+}
+
+/** Project names encode the cwd with dashes. A review project keyed by run id carries the full id. */
+function runTranscriptPaths(transcriptsDir: string, projects: readonly string[], { runId, taskClass }: TokenWasteRun): string[] {
+  const runSuffix = `-run-${runId.replace(/[^A-Za-z0-9_-]/g, "-")}`;
+  const review = taskClass === "review" && /^review-PR\d+-\d+$/.test(runId);
   return projects
-    .filter((name) => name.endsWith(suffix))
+    .filter((name) => review
+      ? name === runId || (name.endsWith(`-${runId}`) && !name.endsWith(runSuffix))
+      : name.endsWith(runSuffix))
     .flatMap((name) => readdirSync(join(transcriptsDir, name)).filter((f) => f.endsWith(".jsonl")).map((f) => join(transcriptsDir, name, f)));
+}
+
+// The semantic reviewer runs from withTempDir("review")/checkout. Its verdict row names
+// those transcripts by session id. A duplicate filename leaves the session ambiguous.
+function reviewSnapshotTranscripts(transcriptsDir: string, projects: readonly string[]): Map<string, string | null> {
+  const snapshot = new RegExp(`(?:^|-)${RMD_TMP_PREFIX}review-[a-zA-Z0-9]{6}-checkout$`);
+  const paths = new Map<string, string | null>();
+  for (const project of projects.filter((name) => snapshot.test(name))) {
+    const dir = join(transcriptsDir, project);
+    for (const file of readdirSync(dir, { withFileTypes: true })) {
+      if (!file.isFile() || !file.name.endsWith(".jsonl")) continue;
+      const sessionId = file.name.slice(0, -".jsonl".length);
+      paths.set(sessionId, paths.has(sessionId) ? null : join(dir, file.name));
+    }
+  }
+  return paths;
 }
 
 /** Measure `runs` (give them newest first: the byte cap drops the tail) and fold them by class. */
 export function reportTokenWaste(
-  runs: ReadonlyArray<{ runId: string; taskClass: string }>,
+  runs: readonly TokenWasteRun[],
   opts: { transcriptsDir?: string; maxBytes?: number } = {},
 ): TokenWasteReport {
   const transcriptsDir = opts.transcriptsDir ?? workerTranscriptsDir();
@@ -293,10 +319,19 @@ export function reportTokenWaste(
     storeError = `transcript store unreadable: ${(error as Error).message}`;
   }
   const classes = new Map<string, WasteClassTotals>();
-  const measured = runs.map(({ runId, taskClass }): RunWaste => {
+  let snapshots: Map<string, string | null> | undefined;
+  const measured = runs.map((input): RunWaste => {
+    const { runId, taskClass, reviewSessionIds } = input;
     let run: RunWaste;
     try {
-      const paths = storeError ? [] : runTranscriptPaths(transcriptsDir, projects, runId);
+      const paths = storeError ? [] : runTranscriptPaths(transcriptsDir, projects, input);
+      if (!storeError && paths.length === 0 && reviewSessionIds?.length) {
+        const bySession = (snapshots ??= reviewSnapshotTranscripts(transcriptsDir, projects));
+        for (const sessionId of new Set(reviewSessionIds)) {
+          const path = bySession.get(sessionId);
+          if (path) paths.push(path);
+        }
+      }
       const bytes = paths.reduce((sum, path) => sum + statSync(path).size, 0);
       if (storeError) run = { runId, state: "unmeasured", reason: storeError };
       else if (bytes > bytesLeft) run = { runId, state: "unmeasured", reason: "past the transcript byte cap" };
