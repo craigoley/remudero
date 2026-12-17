@@ -667,7 +667,8 @@ export function deletedFixtureSourceMaps(rawDir, cwd = process.cwd(), drop = und
   const known = new Map();
   const gone = (url) => {
     let answer = known.get(url);
-    if (answer === undefined) known.set(url, answer = outsideTree(url, root) && !existsSync(fileURLToPath(url)));
+    // The key is a copy: `url` is a slice of a report's text, and a kept slice keeps that whole text in memory.
+    if (answer === undefined) known.set(Buffer.from(url).toString(), answer = outsideTree(url, root) && !existsSync(fileURLToPath(url)));
     return answer;
   };
   const named = drop?.named ?? [];
