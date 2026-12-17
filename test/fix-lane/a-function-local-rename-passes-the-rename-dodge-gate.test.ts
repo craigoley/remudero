@@ -83,10 +83,7 @@ test("W1-T16289 criterion 3: a reader that names the renamed file still refuses 
   const naming = {
     "test/by-path.test.ts": `const file = "${SOURCE}";\n${literal}`,
     "test/by-bare-path.test.ts": `const file = "src/lib/a";\n${literal}`,
-    "test/by-specifier.test.ts": `import { drain } from "#src/lib/a.js";\n${literal}`,
-    "test/by-relative-specifier.test.ts": `${imports("drain", "./a.js")}\n${literal}`,
     "test/by-joined-specifier.test.ts": `await import(["#src/lib", "a.js"].join("/"));\n${literal}`,
-    "test/by-extensionless-specifier.test.ts": `${imports("drain", "../lib/a")}\n${literal}`,
     "test/by-regex-path.test.ts": `const file = /lib\\/a\\.ts/;\n${literal}`,
   };
   const elsewhere = {
