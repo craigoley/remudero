@@ -6500,6 +6500,16 @@ function satelliteNodeModulesSource(repoDir: string, worktreePath: string, opts:
   }
 }
 
+/** Separately cut toolchain worktrees use the same satellite dependency tree and fail-open fallback as worktreeAdd. */
+export function linkWorktreeToolchain(
+  repoDir: string,
+  worktreePath: string,
+  deps: Pick<WorktreeAddDepsArg, "resolveSource" | "depsRoot" | "installDependencies" | "renameDir" | "clock" | "sleepMs" | "log" | "warn"> = {},
+): NodeModulesLinkOutcome {
+  const source = satelliteNodeModulesSource(repoDir, worktreePath, deps);
+  return linkWorktreeNodeModules(repoDir, worktreePath, source ? { ...deps, resolveSource: () => source } : deps);
+}
+
 /** W1-T10752: what {@link reprovisionWorktreeDependencies} did. `unchanged` means the linked tree already carries this checkout's
  *  own install inputs; `failed` names the stage and the link that was left in place (always ledgered, never silent). */
 export type ReprovisionOutcome =
