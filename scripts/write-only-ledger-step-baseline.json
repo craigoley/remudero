@@ -1427,6 +1427,8 @@
     "github.delivery.read_failed": "W1-T14881: a diagnostic that a delivery-log pass could not read a page; the next pass rereads from the same cursor, so nothing re-reads the row.",
     "github.delivery.redelivered": "W1-T14979: the record that a failed delivery was redelivered once; only its own pass reads it back, to never redeliver twice.",
     "github_app.token_refresh_late": "W1-T14537: a diagnostic that a scheduled App token refresh ran after the token it replaced had expired, with how late; it changes no refresh or credential decision.",
+    "github_evidence.staged": "W1-T17177: records which pull request reads the dispatch ran for a report task and how many were answered, so a report's evidence can be audited; the prompt block is the worker's input and nothing reads this receipt.",
+    "github_evidence.unavailable": "W1-T17177: records why none of a report task's pull request reads was answered; the worker is told in its prompt and nothing reads this receipt.",
     "head_write.deferred_review_in_flight": "W1-T15389: one evidence row when a push, update-branch or auto-merge arm waits because a live review holds the head it would replace; the write is simply not made, the caller's next pass retries it, so nothing re-reads the row.",
     "head_write.over_live_review": "W1-T15389: one evidence row when an operator's RMD_OVER_LIVE_REVIEW reason lets a head write go ahead over a live review hold; it records the override and its reason, and nothing re-reads the row.",
     "host_memory.shared": "W1-T14903: an audit row of the one host memory snapshot both lanes cut from; the widths act on the snapshot itself, and nothing decides on the row.",

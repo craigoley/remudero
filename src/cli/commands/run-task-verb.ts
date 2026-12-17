@@ -41,6 +41,7 @@ import { hashInstallInputs } from "../../lib/install-hash.js";
 import { PREOPEN_GATE_STEP, preopenGateLedgerFields, renderPreopenGatePrompt, runPreopenGate, updatePreopenGateAlert, withFiledProofCheck, type PreopenGateResult } from "../../lib/preopen-gate.js";
 import { readPreopenGateRows } from "../../lib/preopen-gate-health.js";
 import { implementPromptParts, renderDiagnosePrompt, renderFixPrompt, renderImplementPrompt, renderImplementPromptWithParts, renderPrerequisiteOutcomeBlock, renderReconPrompt, scopeGuardOutOfScopeFiles, withPrerequisiteOutcomes, withProviderRuleHeadlines, type PriorPartialWork } from "../../lib/prompt-render.js";
+import { prepareGithubEvidenceBlock } from "../../lib/github-evidence.js";
 import { prepareLedgerEvidenceBlock } from "../../lib/ledger-evidence.js";
 import type { RunResult } from "../../lib/run-result.js";
 import { dropTierRowsBeforePush, prePushGateRefusal } from "../../lib/pre-push-refusal.js";
@@ -354,7 +355,7 @@ export interface RunTaskCommandHost {
   taskId: string;
   runId: string;
   
-  task: { id: string; title: string; acceptance?: AcceptanceCriterion[]; files?: string[]; design?: string; amendment?: string; narrativeUnavailable?: true;
+  task: { id: string; title: string; type?: string; acceptance?: AcceptanceCriterion[]; files?: string[]; design?: string; amendment?: string; narrativeUnavailable?: true;
     ledger_evidence?: LedgerEvidenceSpec };
   prUrl: string;
   branch: string;
@@ -6250,8 +6251,12 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     });
     // A task naming `ledger_evidence:` gets its rows extracted into the checkout before recon, since the worker cannot
     // read the state directory. Shared by recon AND implement below, like the prerequisite block.
-    const ledgerEvidenceBlock = await prepareLedgerEvidenceBlock(task, { stateDir: dirname(ledgerPath), worktreePath, nowMs: systemClock.now() },
-      (step, fields) => log(step, fields));
+    // The pull request reads a report task names ride in the same block: a worker may not run gh either.
+    const ledgerEvidenceBlock = [
+      await prepareLedgerEvidenceBlock(task, { stateDir: dirname(ledgerPath), worktreePath, nowMs: systemClock.now() },
+        (step, fields) => log(step, fields)),
+      await prepareGithubEvidenceBlock(task, { repo: `${owner}/${task.repo}` }, (step, fields) => log(step, fields)),
+    ].filter((block) => block !== "").join("\n");
     ctx.releasePlan?.();
     // impl-BP: recon uses the mount table (§9). Undefined model/effort leave the SDK defaults intact.
     // W1-T299: share this spawn closure with the bounded retry so its arguments cannot drift.

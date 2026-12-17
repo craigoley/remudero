@@ -37,6 +37,7 @@ import { performance } from "node:perf_hooks";
 import { setTimeout as delay } from "node:timers/promises";
 import { parse, type AnyNode, type CallExpression, type Expression, type Super } from "acorn";
 import { loadConfig, type Config } from "../../lib/config.js";
+import { prepareGithubEvidenceBlock } from "../../lib/github-evidence.js";
 import { prepareLedgerEvidenceBlock } from "../../lib/ledger-evidence.js";
 import { ledgerPathFor } from "../../lib/ledger-path.js";
 import { isPrMergedNow, mergeTargetFromPrUrl } from "../../lib/arm-auto-merge.js";
@@ -3832,6 +3833,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
   // Staged once per rung: a fix worker cannot read the state directory either, so a task naming ledger steps gets the
   // same extract its build had (lib/ledger-evidence.ts).
   let ledgerEvidenceBlock: string | undefined;
+  let githubEvidenceBlock: string | undefined;
   const fixProofActions = (transcriptText: string, priorHeadSha: string) => {
     const amendProofs = (proofEvidence: ProofDiscriminationEvidence) => dispatchProofAmendmentWrite({
       prUrl: opts.prUrl, taskId: opts.taskId, worktreePath: opts.worktreePath, config: opts.config, reviewBase: opts.reviewBase,
@@ -5705,6 +5707,8 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     fixSkillSelectionLogged = true;
     ledgerEvidenceBlock ??= await prepareLedgerEvidenceBlock(opts.task,
       { stateDir: dirname(deps.ledgerPath), worktreePath: opts.worktreePath, nowMs: systemClock.now() }, deps.log);
+    githubEvidenceBlock ??= await prepareGithubEvidenceBlock(opts.task,
+      { repo: `${opts.reviewBase.owner}/${opts.reviewBase.repo}` }, deps.log);
     const prompt = [
       renderFixPrompt({
         harnessCommits: fixHarnessOwnsGit,
@@ -5733,6 +5737,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
             "still follows its rule."]
         : []),
       ...(ledgerEvidenceBlock ? ["", "# LEDGER EVIDENCE", ledgerEvidenceBlock] : []),
+      ...(githubEvidenceBlock ? ["", "# GITHUB EVIDENCE", githubEvidenceBlock] : []),
       ...(scopeRecoveryEvidence ? [scopeRecoveryEvidence] : []),
       ...(reproductionReview && reproduction && priorReproduction
         ? [renderFixReproductionRequired(priorReproduction.decision, reproductionReview)] : []),
