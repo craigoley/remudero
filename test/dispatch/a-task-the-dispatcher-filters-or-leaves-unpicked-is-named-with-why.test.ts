@@ -162,6 +162,8 @@ test("W1-T17269 criterion 1: every id is named with no cap, a sub-1 task past it
   assert.deepEqual([...days], [[UNPICKED_REASON, TODAY], ["verify-not-auto", TODAY]]);
   assert.deepEqual(observeDispatchFrontier({ ...input, nowMs: NOW + HOUR, lastRowDayByReason: days }), [], "same day: nothing");
   assert.equal(observeDispatchFrontier({ ...input, nowMs: NOW + DAY, lastRowDayByReason: days }).length, 2, "next day: both again");
+  const none = observeDispatchFrontier({ ...input, picked: eligible, filtered: {} });
+  assert.deepEqual(none, [], "a tick that leaves nothing unpicked writes no row and so claims no day");
 });
 
 test("W1-T17269 criterion 1: the filter tally hands every declined id to the summary while the idle row keeps its cap", () => {

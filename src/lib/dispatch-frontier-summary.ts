@@ -72,7 +72,8 @@ export function observeDispatchFrontier(input: FrontierSummaryInput): FrontierSu
         past_tier_wait: priority !== null && priority < 1 && wait !== null && tier !== null && wait > tier,
       });
     });
-    rows.push({ reason: UNPICKED_REASON, count: unpicked.length, eligible_count: input.eligible.length, unpicked });
+    // An empty list claims no day: a forced or idle first tick must not hide the day's real list.
+    if (unpicked.length > 0) rows.push({ reason: UNPICKED_REASON, count: unpicked.length, eligible_count: input.eligible.length, unpicked });
   }
   for (const [reason, ids] of Object.entries(input.filtered)) {
     if (ids.length === 0 || !due(reason)) continue;
