@@ -1,11 +1,12 @@
 /**
- * W1-T12113 — the one pure, fail-closed decision over whether a stale fix dispatch may be
+ * W1-T12113 — the one fail-closed decision over whether a stale fix dispatch may be
  * recovered, and the one receipt schema that records the attempt.
  *
  * `rmd pr-owner` reports OWNED while any fix.dispatch row for the PR exists, so a dispatch whose
- * worker died before writing fix.done holds the PR forever. This module only DECIDES: callers
- * gather the evidence (inflight lock, process and cwd census, claims, preservation) and the
- * W1-T12114 operator verb acts. Every unknown, missing or unexpected value decides `hold` with
+ * worker died before writing fix.done holds the PR forever. The decision reads no host state: callers
+ * gather the evidence (inflight lock, process, claims, preservation) and the W1-T12114 operator verb
+ * acts. The one reader here is {@link readStaleFixDispatchCwdCensus}, which scans /proc for the
+ * census that the verb passes in. Every unknown, missing or unexpected value decides `hold` with
  * one named reason; `recover` needs every piece of evidence to agree.
  */
 import { createHash } from "node:crypto";

@@ -1460,6 +1460,7 @@ import {
   staleFixDispatchShadowInputs,
   withStaleFixDispatchShadow,
   type StaleFixDispatchShadow,
+  readStaleFixDispatchCwdCensus,
 } from "./lib/stale-fix-dispatch-recovery.js";
 import { prStateCommand } from "./lib/pr-state.js";
 import { previewPlanTaskMigration } from "./lib/plan-task-migration.js";
@@ -4364,7 +4365,7 @@ function prOwnerRecoverCommonPorts(opts: PrOwnerRecoverOptions): Omit<RecoveryPo
     processActor: () => deriveLedgerActor(),
     probeProcess: (holder) => defaultProbeProcess(holder, { hostname }),
     descendants: (pid) => defaultDescendants(pid),
-    cwdCensus: (path) => ({ state: readProcessCwdCensus(path).state }),
+    cwdCensus: readStaleFixDispatchCwdCensus,
     nowIso: () => systemClock.iso(),
     nonce: () => randomUUID().replace(/-/g, ""),
     hostname,

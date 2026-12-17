@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import fs, { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { gzipSync } from "node:zlib";
 import { test, type TestContext } from "node:test";
 import * as recovery from "#src/lib/stale-fix-dispatch-recovery.js";
@@ -263,6 +265,45 @@ test("an occupied cwd census names the blocking pid on its hold receipt", (t) =>
   assert.deepEqual(recovery.staleFixDispatchCwdCensus({ state: "occupied", scanned: 1, pid: 4243, via: 4244 }), {
     state: "occupied", pid: 4243, via: 4244,
   });
+});
+
+/** The census that `rmd pr-owner-recover`'s own port returns for `/owner`, on a host whose only process has `cwd`. It runs
+ *  in a child process, so this file does not load the whole CLI. */
+function censusFromProductionPort(t: TestContext, cwd: "denied" | "inside"): StaleFixDispatchFacts["cwdCensus"] {
+  const dir = mkdtempSync(join(tmpdir(), "rmd-cwd-port-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const script = join(dir, "port.mjs");
+  writeFileSync(script, `
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+const denied = () => { throw Object.assign(new Error("proc access denied"), { code: "EACCES" }); };
+const { opendirSync, readlinkSync, readFileSync } = fs;
+const entries = [{ name: "4243" }];
+fs.opendirSync = (...args) => args[0] === "/proc" ? { readSync: () => entries.shift() ?? null, closeSync() {} } : opendirSync(...args);
+fs.readlinkSync = (...args) => args[0] !== "/proc/4243/cwd" ? readlinkSync(...args) : ${cwd === "inside" ? '"/owner/src"' : "denied()"};
+fs.readFileSync = (...args) => args[0] === "/proc/4243/status" ? denied() : readFileSync(...args);
+syncBuiltinESMExports();
+const { prOwnerRecoverPorts } = await import(${JSON.stringify(new URL("../../src/run-task.ts", import.meta.url).href)});
+const ports = prOwnerRecoverPorts("acme/widgets", { ledgerPath: ${JSON.stringify(join(dir, "state", "ledger.ndjson"))}, root: ${JSON.stringify(dir)} });
+fs.writeFileSync(${JSON.stringify(join(dir, "census.json"))}, JSON.stringify(await ports.cwdCensus("/owner")));
+`);
+  execFileSync(process.execPath, ["--import", "tsx", script], { cwd: fileURLToPath(new URL("../../", import.meta.url)), stdio: "pipe" });
+  return JSON.parse(readFileSync(join(dir, "census.json"), "utf8")) as StaleFixDispatchFacts["cwdCensus"];
+}
+
+test("an unreadable cwd census names its reason and the pid it could not read when the operator verb's own port reads it", (t) => {
+  const cwdCensus = censusFromProductionPort(t, "denied");
+  const receipt = staleFixDispatchRecoveryReceipt(expected(), facts({ cwdCensus }), meta);
+  assert.equal(receipt.hold_reason, "cwd_unknown");
+  assert.deepEqual(receipt.liveness.cwd_census, { state: "unknown", reason: "cwd_unreadable", pid: 4243,
+    detail: "cwd_unreadable pid=4243 errno=EACCES uid=unreadable" });
+});
+
+test("an occupied cwd census names the blocking pid on its hold receipt when the operator verb's own port reads it", (t) => {
+  const cwdCensus = censusFromProductionPort(t, "inside");
+  const receipt = staleFixDispatchRecoveryReceipt(expected(), facts({ cwdCensus }), meta);
+  assert.equal(receipt.hold_reason, "cwd_occupied");
+  assert.deepEqual(receipt.liveness.cwd_census, { state: "occupied", pid: 4243 });
 });
 
 test("a detailed cwd census decides the same hold as its bare state", () => {
