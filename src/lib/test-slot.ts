@@ -531,8 +531,10 @@ export interface TestSlotHolder {
   releaseRequestedAt?: string;
   /** Present only while a live event loop beats this record at this cadence; absent keeps the pid judgment. */
   heartbeatIntervalMs?: number;
-  /** Cadence at withdrawal, retained only for judging the final beat's age. */
+  /** Legacy withdrawal metadata, cleared by the next beat or withdrawal. */
   withdrawnHeartbeatIntervalMs?: number;
+  /** Cadence at withdrawal, used only by the quiescent scan class. */
+  withdrawnIntervalMs?: number;
   /** The OS owner of this reservation; missing ownership never authorizes tree-based recovery. */
   ownerUid?: number;
   /** Sticky once work uses a marker: withdrawing a cadence must not restore parent-pid-only recovery. */
@@ -644,7 +646,7 @@ function clearQuiescentScan(path: string): void {
  * W1-T14253 — the `proc-scan-quiescent` evidence class, for a lease that records no dedicated cgroup scope. One /proc
  * scan cannot end a reservation: a descendant can replace its environment or fork while the scan runs. Two complete
  * quiescent scans can, as a weaker class than scope evidence. They must be separated by the lease's own heartbeat
- * interval, or by the default poll interval after a withdrawn heartbeat becomes stale. The first scan is kept
+ * interval, recorded separately when the heartbeat is withdrawn. The first scan is kept
  * beside the slot record ({@link quiescentScanPath}), keyed by the
  * exact reservation identity, and any scan that is not quiescent voids it. The owner pid, boot, namespace and uid
  * checks stay with the callers. INVARIANT scope-evidence-unchanged: a recorded dedicated scope never takes this class.
@@ -664,7 +666,7 @@ function quiescentScanEvidence(slotPath: string, held: TestSlotHolder, evidence:
   const firstAt = Date.parse(kept?.firstScanAt ?? "");
   const sameReservation = kept !== undefined && Object.entries(identity).every(([key, value]) =>
     kept.reservation?.[key as keyof TestSlotReservationIdentity] === value);
-  const interval = held.heartbeatIntervalMs === undefined ? "poll interval" : "recorded heartbeat";
+  const interval = held.heartbeatIntervalMs === undefined ? "withdrawn heartbeat" : "recorded heartbeat";
   const pending = (firstScanAt: string): ReservedTreeEvidence => ({ ...evidence, firstScanAt,
     reason: `first quiescent scan at ${firstScanAt}; a second complete scan one ${interval} (${cadence}ms) later releases` });
   if (sameReservation && firstAt >= Date.parse(held.heartbeatAt) && firstAt <= nowMs) {
@@ -681,15 +683,13 @@ function quiescentScanEvidence(slotPath: string, held: TestSlotHolder, evidence:
   return pending(firstScanAt);
 }
 
-/** W1-T15110: the default poll interval separates quiet scans after a withdrawn beat goes stale. */
-export const TEST_SLOT_WITHDRAWN_SCAN_SPACING_MS = TEST_SLOT_POLL_MS;
 function withdrawnScanSpacing(held: TestSlotHolder, nowMs: number, isPidAlive: (pid: number) => boolean): number | undefined {
   if (held.workIdentity !== "reservation-marker-v1") return undefined;
-  const heartbeat = held.withdrawnHeartbeatIntervalMs ?? TEST_SLOT_HEARTBEAT_MS;
-  if (!Number.isSafeInteger(heartbeat) || heartbeat < 1 ||
+  const heartbeat = held.withdrawnIntervalMs;
+  if (heartbeat === undefined || !Number.isSafeInteger(heartbeat) || heartbeat < 1 ||
       !(nowMs - Date.parse(held.heartbeatAt) > TEST_SLOT_SILENT_BEATS * heartbeat)) return undefined;
-  // PID reuse can satisfy the general stale-holder predicate. This fallback still requires a dead recorded PID.
-  return isPidAlive(held.pid) ? undefined : TEST_SLOT_WITHDRAWN_SCAN_SPACING_MS;
+  // PID reuse can satisfy the general stale-holder predicate. Withdrawal still requires a dead recorded PID.
+  return isPidAlive(held.pid) ? undefined : heartbeat;
 }
 
 /** Seams for {@link probeReservedTree}; every field defaults to this host. */
@@ -1351,7 +1351,8 @@ export function beatTestSlot(handle: TestSlotHeartbeatHandle, opts: { withdraw?:
       const next: TestSlotHolder = { ...held, heartbeatAt: when.toISOString(), workIdentity: "reservation-marker-v1" };
       delete next.heartbeatIntervalMs;
       delete next.withdrawnHeartbeatIntervalMs;
-      if (opts.withdraw) next.withdrawnHeartbeatIntervalMs = handle.intervalMs;
+      delete next.withdrawnIntervalMs;
+      if (opts.withdraw) next.withdrawnIntervalMs = handle.intervalMs;
       else next.heartbeatIntervalMs = handle.intervalMs;
       const body = Buffer.from(JSON.stringify(next));
       let offset = 0;

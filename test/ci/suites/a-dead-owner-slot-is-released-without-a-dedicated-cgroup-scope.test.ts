@@ -20,7 +20,7 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 
 import {
-  acquireTestSlot, probeReservedTree, releaseTestSlotForOwner, testSlotReservationIdentity, TEST_SLOT_RUN_ENV,
+  acquireTestSlot, beatTestSlot, probeReservedTree, releaseTestSlotForOwner, testSlotReservationIdentity, TEST_SLOT_RUN_ENV, TEST_SLOT_SILENT_BEATS,
   type ReservedTreeEvidence, type TestSlotHolder, type TestSlotOptions,
 } from "#src/lib/test-slot.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
@@ -212,18 +212,56 @@ test("W1-T14253 criterion 3: one scan, a scan that finds a marker carrier, or a 
   assert.equal(existsSync(sidecar(path)), false);
 });
 
-test("W1-T14253: the class needs the lease's own cadence and exact identity, and a kept scan that cannot be read or written never releases", t => {
+test("W1-T14361 criterion 1: a dead owner's withdrawn lease requires two complete scans spaced by the withdrawn cadence", t => {
+  const dir = slotDir(t, "withdrawn"), path = join(dir, "slot-1.json"), held = holder();
+  const time = fakeTime();
+  writeHolder(path, held);
+  assert.equal(beatTestSlot({
+    path, host: held.host, bootId: held.bootId, pidNs: held.pidNs, ownerUid: held.ownerUid,
+    pid: held.pid, processStart: held.processStart!, ownerNonce: held.ownerNonce!,
+    intervalMs: CADENCE, coverageEnvironment: {},
+  }, { withdraw: true, clock: time.clock }), "withdrawn");
+
+  time.advance(TEST_SLOT_SILENT_BEATS * CADENCE + 1);
+  assert.equal(attempt(dir, time, QUIET).lease.outcome, "wait_bound_exceeded", "one scan never releases");
+  assert.ok(existsSync(sidecar(path)));
+  time.advance(CADENCE - 1);
+  assert.equal(attempt(dir, time, QUIET).lease.outcome, "wait_bound_exceeded", "the withdrawn interval has not elapsed");
+  time.advance(1);
+  const second = attempt(dir, time, QUIET);
+  assert.equal(second.lease.outcome, "acquired", second.lease.note);
+  t.after(() => second.lease.release());
+  assert.deepEqual(second.reclaimed.map(row => [row.coverage, row.scans, row.spacing_ms]), [["proc-scan-quiescent", 2, CADENCE]]);
+});
+
+test("W1-T14361 criterion 2: missing or invalid cadence, a live marker, an unreadable process, and a dedicated scope withhold release", t => {
+  const legacy = holder({ heartbeatIntervalMs: undefined });
+  const withdrawn = { ...legacy, withdrawnIntervalMs: CADENCE };
+  const cases = [
+    { name: "missing", held: legacy, table: QUIET },
+    { name: "invalid", held: { ...withdrawn, withdrawnIntervalMs: 0 }, table: QUIET },
+    { name: "marker", held: withdrawn, table: { 600: { start: 600, environ: marker(withdrawn) } } },
+    { name: "unreadable", held: withdrawn, table: { 600: { start: 600, environ: failure("EACCES") } } },
+    { name: "dedicated", held: { ...withdrawn, cgroupScope: { path: SCOPE, dedicated: true } }, table: QUIET, scope: "denied" as const },
+  ];
+  for (const { name, held, table, scope } of cases) {
+    const dir = slotDir(t, name), path = join(dir, "slot-1.json");
+    const time = fakeTime();
+    writeHolder(path, held);
+    for (let i = 0; i < 2; i++) {
+      const run = attempt(dir, time, table, scope);
+      assert.equal(run.lease.outcome, "wait_bound_exceeded", name);
+      assert.equal(run.reclaimed.length, 0, name);
+      assert.equal(existsSync(sidecar(path)), false, name);
+      time.advance(CADENCE);
+    }
+    assert.equal(JSON.parse(readFileSync(path, "utf8")).ownerNonce, legacy.ownerNonce, name);
+  }
+});
+
+test("W1-T14253: the class needs the lease's exact identity, and a kept scan that cannot be read or written never releases", t => {
   const dir = slotDir(t, "guards"), path = join(dir, "slot-1.json");
   const time = fakeTime();
-  // No recorded cadence: no spacing can be derived, so no number stands in for it. W1-T15110 narrowed this to a lease
-  // whose withdrawn beat is still fresh; once stale, a withdrawn lease takes the poll spacing (its own test).
-  const beatMs = 5_000;
-  writeHolder(path, holder({ heartbeatIntervalMs: undefined, heartbeatAt: time.clock.iso() }));
-  for (let i = 0; i < 2; i++) {
-    assert.equal(attempt(dir, time, QUIET).lease.outcome, "wait_bound_exceeded");
-    time.advance(beatMs);
-  }
-  assert.equal(existsSync(sidecar(path)), false);
   // A kept scan for another reservation (a replaced owner) is not this one's first scan.
   const held = holder();
   writeHolder(path, held);

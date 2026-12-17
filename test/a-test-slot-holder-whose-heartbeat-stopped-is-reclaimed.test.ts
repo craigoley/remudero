@@ -301,7 +301,7 @@ test("W1-T9928: a beating or cadence-less live holder keeps its slot", t => {
   }
 });
 
-test("W1-T9928: preflight-author keeps beating its slot while a step runs", async t => {
+test("W1-T14361 criterion 3: a withdrawal keeps its cadence separately and is never reported silent. W1-T9928: preflight-author keeps beating its slot while a step runs", async t => {
   const capture = await import(pathToFileURL(join(process.cwd(), "scripts/lib/author-step-capture.mjs")).href) as {
     captureStepSync: (file: string, args: string[], options: Record<string, unknown>) => { status: number | null; stdout: string; stderr: string };
   };
@@ -328,15 +328,19 @@ test("W1-T9928: preflight-author keeps beating its slot while a step runs", asyn
   assert.equal(JSON.parse(seen.marker).nonce, lease.heartbeat.ownerNonce, "every covered descendant carries the reservation marker");
   const after = JSON.parse(readFileSync(path, "utf8")) as TestSlotHolder;
   assert.equal(after.heartbeatIntervalMs, undefined, "the cadence is withdrawn once the step's process group ended");
+  assert.equal(after.withdrawnIntervalMs, 100, "the withdrawn cadence is available for scan spacing");
   assert.equal(after.workIdentity, "reservation-marker-v1", "withdrawal never restores parent-only recovery");
   lease.refresh();
   assert.equal(JSON.parse(readFileSync(path, "utf8")).workIdentity, "reservation-marker-v1", "an owner refresh preserves work identity");
   assert.equal(after.ownerNonce, before.ownerNonce);
-  // A delayed beat is diagnostic only: far past three intervals, a live owner keeps its slot.
-  assert.equal(beatTestSlot({ ...lease.heartbeat, intervalMs: 100 }), "beat");
   const lines: string[] = [], time = fakeTime(Date.now() + 60_000);
-  const late = acquireTestSlot("late waiter", { dir, slots: 1, load: IDLE, clock: time.clock, waitBoundMs: 0, log: line => lines.push(line) });
-  assert.equal(late.outcome, "wait_bound_exceeded");
+  const lateWaiter = () => acquireTestSlot("late waiter", { dir, slots: 1, load: IDLE, clock: time.clock, waitBoundMs: 0, log: line => lines.push(line) });
+  assert.equal(lateWaiter().outcome, "wait_bound_exceeded");
+  assert.equal(rows(lines, "test_slot.heartbeat_silent").length, 0);
+  // A delayed active beat is diagnostic only: far past three intervals, a live owner keeps its slot.
+  assert.equal(beatTestSlot({ ...lease.heartbeat, intervalMs: 100 }), "beat");
+  assert.equal(JSON.parse(readFileSync(path, "utf8")).withdrawnIntervalMs, undefined);
+  assert.equal(lateWaiter().outcome, "wait_bound_exceeded");
   assert.equal(rows(lines, "test_slot.heartbeat_silent").length, 1);
   assert.equal(JSON.parse(readFileSync(path, "utf8")).ownerNonce, before.ownerNonce);
 
