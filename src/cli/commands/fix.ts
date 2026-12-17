@@ -3,7 +3,7 @@ import { catalogTaskContract, findTaskInCatalogs, type TaskLookupOptions, type T
 import { planDestinationRepository } from "../../lib/plan-destination.js";
 import type { RunTaskCommandHost, GitRunner, CiGateOutcome, ReviewRunResult, FixRungOutcome, LiveHeadResult, WorktreeSnapshot, FixRebaseMergeFacts, FixRoundCommit, CensusPushRefusal, FixRoundPushReceipt } from "./run-task-verb.js";
 import { buildBaseProofDir, buildBaseProofDirAsync, releaseBaseProofDir, resolveProofPathsAtTree, type BaseProofDir } from "../../lib/check-proof.js";
-import { decideFixReproduction, measureFixReproduction, reproductionCriteria, type FixReproductionDecision } from "../../lib/fix-reproduction-check.js";
+import { ciRedCriteria, ciRedMayAnswer, decideFixReproduction, measureFixReproduction, reproductionCriteria, type FixReproductionDecision } from "../../lib/fix-reproduction-check.js";
 import { buildFixProgressInput as buildShadowFixProgressInput, FIX_PROGRESS_REDESIGN_SITE, newFindingsRedesignReason, NEW_FINDINGS_REDESIGN_REASON, conflictRoundProgressVerdict, fixRoundCapabilityFor, judgeFixProgress, resolveFixProgress, rowPrNumber, type FixProgressJudge, type FixProgressResult, type FixProgressVerdict, type FixProgressWorkerProofResult, reviewerProofFailures, unfiledScopeGrant, UNFILED_SCOPE_GRANT_ANSWER } from "../../lib/fix-progress-judge.js";
 import { openEscalationRelease, PARKED_PR_REMEDY_STEP } from "../../lib/parked-pr-remedy.js";
 import { buildFixProgressInputWithHostedProofs, changedPathsOutsideDeclaredFiles, conflictRoundHeldHead, createEscalationTriageHistoryReader, fixRoundArchiveRows, readHostedFixProofResults, readSweepRepairHistory, reservePlanRepairTaskId, type HostedFixProofReader } from "../../lib/sweep.js";
@@ -7264,6 +7264,31 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       });
       return decision;
     };
+    // W1-T17241: a finding about a suite no criterion names can never turn the criterion's own test red. A commit that
+    // would be discarded for that is kept when every test file CI failed at the reviewed head passes at this head.
+    const ciRedCleared = async (decision: FixReproductionDecision, head: string, turn: number, site?: "scope-repair"): Promise<boolean> => {
+      if (!ciRedMayAnswer(decision) || !deps.fetchCiFailures) return false;
+      try {
+        const started = systemClock.now();
+        const failed = ciRedCriteria(await deps.fetchCiFailures(opts.prUrl, priorHeadSha));
+        if (failed.length === 0) return false;
+        const { legs } = await measureFixReproduction(failed, opts.worktreePath, head, priorHeadSha,
+          reproductionIo, { headCheckout: site === "scope-repair" });
+        const cleared = decideFixReproduction(legs).state === "reproduced";
+        deps.log("fix.reproduction_check", {
+          round_id: roundId, strike: attempt, head_sha: head, reviewed_head_sha: priorHeadSha, turn,
+          state: cleared ? "ci-red-cleared" : "ci-red-remains", duration_ms: systemClock.now() - started, ...(site ? { site } : {}),
+          ci_red_files: legs.map(({ test, head }) => ({ file: test.title, head })),
+        });
+        return cleared;
+      } catch (error) {
+        deps.log("fix.reproduction_check", {
+          round_id: roundId, strike: attempt, head_sha: head, reviewed_head_sha: priorHeadSha, turn,
+          state: "ci-red-unread", reason: String(error).slice(0, 500), ...(site ? { site } : {}),
+        });
+        return false;
+      }
+    };
     if (fixAction.kind === "scope-contract-moved" || fixAction.kind === "scope-declared") {
       const { paths, commit } = fixAction;
       const fields = { paths, record_commit: commit, catalog: opsTask ? "ops" : "public",
@@ -7336,8 +7361,9 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
           // W1-T15206: this push is gated as the strike push is, so a commit that did not reproduce (this strike's,
           // or one an earlier strike held back beneath it) stays local instead of reaching the PR.
           const candidate: string = partialHead;
-          if (reproduction && reproductionReview && candidate !== priorHeadSha &&
-              (await checkReproduction(reproduction, candidate, 0, "scope-repair")).state === "not-reproduced") {
+          const repairDecision = reproduction && reproductionReview && candidate !== priorHeadSha
+            ? await checkReproduction(reproduction, candidate, 0, "scope-repair") : undefined;
+          if (repairDecision?.state === "not-reproduced" && !(await ciRedCleared(repairDecision, candidate, 0, "scope-repair"))) {
             deps.say(`fix rung: scope repair ${candidate.slice(0, 12)} not pushed: its proof-named tests did not reproduce the review`);
             return undefined;
           }
@@ -7581,8 +7607,10 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       let previousTurn = fixResult;
       let turn = 0;
       let decision: FixReproductionDecision;
+      let measured: { head: string; outcome: typeof outcome };
       for (;;) {
         const head: string = expectedHeadShaForPush;
+        measured = { head, outcome };
         decision = await checkReproduction(reproduction, head, turn);
         if (decision.state !== "not-reproduced") break;
         const reproduced = new Set(decision.criteria.flatMap((criterion, position) => criterion.state === "reproduced" ? [position] : []));
@@ -7626,7 +7654,11 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
           break;
         }
       }
-      if (!renameRefusal && decision.state === "not-reproduced") {
+      const answeredByCi = !renameRefusal && decision.state === "not-reproduced" && expectedHeadShaForPush === measured.head &&
+        await ciRedCleared(decision, measured.head, turn);
+      // The commit being pushed is the measured one, so it carries the outcome its own turn reported.
+      if (answeredByCi) outcome = measured.outcome;
+      if (!renameRefusal && decision.state === "not-reproduced" && !answeredByCi) {
         pendingReproduction = { reviewedHead: priorHeadSha, decision, criteria: reproduction };
         progressRoundReason = "The proof-named tests did not reproduce the review failure and the round made no further reproduction progress.";
         logFixDoneRow(undefined, undefined, undefined, { fix_outcome: "NEEDS_REPRODUCTION",
