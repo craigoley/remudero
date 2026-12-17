@@ -1,16 +1,17 @@
 import { createHash, randomUUID } from "node:crypto";
-import { linkSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, linkSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, posix } from "node:path";
 import { isMap, isSeq, parseDocument, Scalar, stringify } from "yaml";
 
 import { stallLadderSpent, stallRemedyRows } from "./fix-progress-judge.js";
+import { machineShardFilingRefusal, reparkStaleRuling } from "./machine-filing.js";
 import { readOpsCheckoutAtMain, type OpsCheckoutGit } from "./ops-checkout-at-main.js";
 import { isInPlanScope } from "./plan-scope.js";
 import { resolveRepoLayout } from "./repo-layout.js";
 import type { PrBlocker } from "./pr-blocker.js";
 import type { TaskFileInput, TaskFilesLandingResult } from "./feedback-landing.js";
 import type { PlanDestination } from "./plan-destination.js";
-import type { Task } from "./plan.js";
+import { parseTasksFromYaml, type Task } from "./plan.js";
 import { declaresDesignInvariant, designContractChanged, INVARIANT_CLAIM_RE, INVARIANT_DECL_RE, invariantSlugViolations,
   NO_INVARIANTS_RE } from "./task-linter.js";
 
@@ -712,14 +713,25 @@ export async function takeParkedPrRemedy(pr: ParkedPrSubject, decision: ParkedPr
       return { remedy: decision.remedy, unchanged: true, reason: `the ${decision.remedy} remedy was refused by the plan preflight ` +
         `(${last.refusal_checks.map(String).join(", ")}) at this head, task file and criteria, so it is not tried again (W1-T13830)` };
     }
+    const draftFiles = (id: string) => read?.outcome === "read" ? heldTaskFiles(read.shard, pr.taskId!, id, moving, pr, ctx)
+      : heldPlanRebuildFiles(id, moving, pr, ctx);
+    const drafts = draftFiles(DRAFT_TASK_ID);
     // W1-T14042, invariant:no-refused-draft: the drafts meet the plan linter's invariant rule before an id is reserved.
-    const violations = read?.outcome === "read" ? draftInvariantViolations(read.shard, pr.taskId!, moving, pr, ctx, target.owner) : [];
+    const violations = read?.outcome === "read" ? draftInvariantViolations(drafts, read.shard, pr.taskId!, target.owner) : [];
     if (violations.length > 0) {
       const checks = [...new Set(violations.map(v => v.check))].sort();
       const reason = `the ${decision.remedy} draft fails the plan linter's ${checks.join(", ")} rule, so no id is reserved ` +
         `and nothing lands (W1-T14042): ${violations[0]!.message}`;
       ctx.append({ ...row, outcome: "refused", reason, input_digest: inputDigest, refusal_checks: checks });
       return { remedy: decision.remedy, unchanged: true, reason };
+    }
+    const refusals = await draftMachineFilingRefusals(drafts, target, filingTarget, host);
+    if (refusals.length > 0) {
+      const checks = [...new Set(refusals.flatMap(refusal =>
+        [...refusal.matchAll(/(?:^|; )[\w-]+: ([\w-]+): /g)].map(match => match[1]!)))].sort();
+      const reason = `the ${decision.remedy} draft was refused by the plan preflight: ${refusals.join("; ")}`;
+      ctx.append({ ...row, outcome: "refused", reason, input_digest: inputDigest, refusal_checks: checks });
+      return { remedy: decision.remedy, unchanged: true, reason, refusalChecks: checks };
     }
     const claim = claimRoot === undefined ? undefined
       : takeHeldFollowUpClaims(claimRoot, claimParent, split ? moving.inputCriteria.map(c => c.claim) : claimKeys, checked);
@@ -751,8 +763,7 @@ export async function takeParkedPrRemedy(pr: ParkedPrSubject, decision: ParkedPr
         heldTaskId = adopted ?? await host.reserveTaskId(filingTarget, claim === undefined ? undefined : (taskId, anchor) => {
           recordPendingPush(claim, claimParent, { taskId, anchor, claims: moved });
         });
-        files = read?.outcome === "read" ? heldTaskFiles(read.shard, pr.taskId!, heldTaskId, moving, pr, ctx)
-          : heldPlanRebuildFiles(heldTaskId, moving, pr, ctx);
+        files = draftFiles(heldTaskId);
         if (claim !== undefined) writeHeldFollowUpClaims(claim, claimParent, heldTaskId, files);
       }
       landed = await landHeldTaskFiles(host, files, target, filingTarget);
@@ -851,19 +862,48 @@ async function landHeldTaskFiles(host: Pick<ParkedPrHost, "landTaskFiles">, file
 
 const DRAFT_TASK_ID = "W1-T0";
 
-function taskOfText(text: string, taskId: string): Task | undefined {
+function tasksOfText(text: string): Array<Task | null> {
   const seq = parseDocument(text).toJSON() as unknown;
-  return Array.isArray(seq) ? seq.find(t => (t as { id?: unknown } | null)?.id === taskId) as Task | undefined : undefined;
+  return Array.isArray(seq) ? seq as Array<Task | null> : [];
+}
+
+function taskOfText(text: string, taskId: string): Task | undefined {
+  return tasksOfText(text).find(task => task?.id === taskId) ?? undefined;
 }
 
 /** W1-T14042: the plan linter's invariant rule on each file the remedy would draft, as the changed-task pass applies it. */
-function draftInvariantViolations(shard: ParkedPrShard, taskId: string, decision: ParkedPrDecision, pr: ParkedPrSubject,
-  ctx: ParkedPrContext, owner: string): ReturnType<typeof invariantSlugViolations> {
+function draftInvariantViolations(drafts: readonly TaskFileInput[], shard: ParkedPrShard, taskId: string,
+  owner: string): ReturnType<typeof invariantSlugViolations> {
   const base = taskOfText(shard.text, taskId);
-  return heldTaskFiles(shard, taskId, DRAFT_TASK_ID, decision, pr, ctx).flatMap(file => {
+  return drafts.flatMap(file => {
     const draft = taskOfText(file.content, file.newFile === true ? DRAFT_TASK_ID : taskId)!;
     const require = designContractChanged(file.newFile === true ? undefined : base, draft) || declaresDesignInvariant(draft);
     return invariantSlugViolations(draft, { requireDesignInvariantDeclaration: require, taskRepoOwner: owner });
+  });
+}
+
+async function draftMachineFilingRefusals(drafts: readonly TaskFileInput[], parent: ParkedPrTarget, filingTarget: ParkedPrTarget,
+  host: ParkedPrHost): Promise<string[]> {
+  const machineFiles = drafts.filter(file => tasksOfText(file.content).some(task => task?.author_class === "machine"));
+  if (machineFiles.length === 0) return [];
+  const records = machineFiles.flatMap(file => parseTasksFromYaml(file.content, file.relPath));
+  const machine = records.filter(task => task.author_class === "machine");
+  const byId = new Map(records.map(task => [task.id, task]));
+  // A split depends on its parent, and a copied task can also depend on records in other shards or catalogs.
+  const missing = new Set(machine.flatMap(task => task.depends_on).filter(id => !byId.has(id)));
+  for (const id of missing) {
+    const read = await host.readTaskShard(id);
+    if (read.outcome === "refused" && read.reason !== "task-absent") throw new Error(read.reason);
+    const task = read.outcome === "read" ? taskOfText(read.shard.text, id) : undefined;
+    if (task !== undefined) byId.set(id, task);
+  }
+  const catalog = { tasks: [...byId.values()], byId };
+  return machineFiles.flatMap(file => {
+    const checkout = file.newFile === true ? filingTarget.checkoutDir : parent.checkoutDir;
+    const codeCheckout = host.planFilingTarget?.checkoutDir ?? checkout;
+    const refused = machineShardFilingRefusal(file.content, file.relPath, { catalog,
+      pathExists: path => existsSync(join(checkout, path)) || existsSync(join(codeCheckout, path)) });
+    return refused === undefined ? [] : [refused];
   });
 }
 
@@ -948,7 +988,7 @@ function heldTaskFiles(shard: { relPath: string; text: string }, taskId: string,
     files.push({ relPath: shard.relPath, content: doc.toString({ lineWidth: 0 }),
       claim: `${taskId} no longer carries the criteria moved to ${heldTaskId}`, proof: `grep: MOVED to ${heldTaskId} in ${shard.relPath}` });
   }
-  return files;
+  return files.map(file => ({ ...file, content: reparkStaleRuling(file.content, file.relPath) }));
 }
 
 /**
@@ -978,7 +1018,7 @@ function heldPlanRebuildFiles(heldTaskId: string, decision: ParkedPrDecision, pr
     rationale: `REBUILD of the plan filing ${pr.prUrl}, filed by the sweep (W1-T13047) at ${pr.headSha}: ${decision.reason}.\n` +
       `RED GATES AND REFUSAL: ${ctx.text}\nPLAN FILES of the pull request:\n${files.map(f => `- ${f}`).join("\n")}\n` };
   const heldRel = posix.join(resolveRepoLayout("", () => undefined).planDir, "tasks.d", `${heldTaskId}-${slug(title)}.yaml`);
-  return [{ relPath: heldRel, content: stringify([held], { lineWidth: 0 }),
+  return [{ relPath: heldRel, content: reparkStaleRuling(stringify([held], { lineWidth: 0 }), heldRel),
     claim: `the held rebuild task ${heldTaskId} for ${pr.prUrl} is filed`, proof: `grep: id: ${heldTaskId} in ${heldRel}`, newFile: true }];
 }
 
