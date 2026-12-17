@@ -1760,6 +1760,12 @@
       "grepHint": "Account-private shared Git workspaces"
     },
     {
+      "path": "docs/strip-types-parameter-properties.md",
+      "title": "Constructor parameter properties in strip-types readers",
+      "summary": "Executed probes show that the coverage classifier retains executable code and the reviewer comparison handles a constructor parameter property through its tran…",
+      "grepHint": "Constructor parameter properties in strip-types readers"
+    },
+    {
       "path": "docs/system-diagrams.md",
       "title": "System diagrams",
       "summary": "Three Mermaid diagrams of how remudero actually runs: the two hosts, the daemon loop, and the",
