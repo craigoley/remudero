@@ -140,14 +140,20 @@ test("W1-T7724: a verdict still uncertain with the diff escalates on the diff ti
 });
 
 test("W1-T7724: a high-risk description verdict escalates without a diff re-judgment", async () => {
-  // A CONFIDENT `high` escalates on the description alone. An uncertain one is re-judged with the diff
-  // (test/review/an-uncertain-high-risk-verdict-is-re-judged-with-the-diff.test.ts, after PR #16213).
-  const h = harness([{ verdict: "high", confidence: 0.9, reasons: ["touches the merge gate"] }]);
+  // With no diff source the `high` stands on the description alone, and with one a STOP still does. Since
+  // W1-T17149 a wired diff source re-judges every other `high`
+  // (test/review/a-description-only-high-risk-verdict-is-re-judged-with-the-diff.test.ts).
+  const h = harness([{ verdict: "high", confidence: 0.9, reasons: ["touches the merge gate"] }], "none");
   const result = await runRiskJudge(baseInput(), h.deps, CONFIG);
   assert.equal(result.action.kind, "escalate");
+  assert.equal(h.escalations, 1);
   assert.equal(h.calls.length, 1, "no second judgment");
-  assert.equal(h.reads, 0, "the diff is never read");
   assert.match(result.action.reason, /no diff was read/);
+
+  const highStop = harness([{ verdict: "high", confidence: 0.9, reasons: ["x"], gateConsequence: "STOP" }]);
+  await runRiskJudge(baseInput(), highStop.deps, CONFIG);
+  assert.equal(highStop.calls.length, 1, "a high STOP is never re-judged");
+  assert.equal(highStop.reads, 0, "the diff is never read");
 
   const stop = harness([{ verdict: "low", confidence: 0.3, reasons: ["x"], gateConsequence: "STOP" }]);
   await runRiskJudge(baseInput(), stop.deps, CONFIG);
