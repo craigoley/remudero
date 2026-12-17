@@ -1514,6 +1514,12 @@
       "grepHint": "Scout-lane task structure"
     },
     {
+      "path": "docs/recon/shell-less-fix-round-spawn-callback.md",
+      "title": "Diagnose the missing spawn callback in the shell-less fix-round test",
+      "summary": "The writable Codex retry reaches the real provider adapter, then native-cache ancestor validation throws before argv construction or the fixture's child-proces…",
+      "grepHint": "Diagnose the missing spawn callback in the shell-less fix-round test"
+    },
+    {
       "path": "docs/recon/the-polled-404.md",
       "title": "The polled 404 — a real `gh` 404, silently caught, that leaks anyway (W1-T3679)",
       "summary": "METHOD, STATED UP FRONT. This repo (checked out here as a worktree) has no live shell into the",
