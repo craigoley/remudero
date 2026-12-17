@@ -152,13 +152,20 @@ const recordSchema = z.object({
   answers: z.array(answerSchema).max(PRODUCT_RESEARCH_LIMITS.answers),
   runs: z.array(runSchema).max(PRODUCT_RESEARCH_LIMITS.runs),
 }).strict();
+
+function nullRecord<T>(entries: Iterable<readonly [string, T]> = []): Record<string, T> {
+  const record: Record<string, T> = Object.create(null);
+  for (const [key, value] of entries) record[key] = value;
+  return record;
+}
+
 const stateSchema = z.object({
   version: z.literal(PRODUCT_RESEARCH_VERSION), ownerKey: hash,
-  products: z.record(productIdSchema, recordSchema),
+  products: z.record(productIdSchema, recordSchema).transform((value) => nullRecord(Object.entries(value))),
   receipts: z.record(hash, z.object({ payloadDigest: hash, productId: productIdSchema, runId: z.string().nullable(), savedAt: instant,
     // Older receipts remain readable; only new requests can retain their original input.
     request: requestSnapshotSchema.optional(),
-    canonicalTransition: productTransitionSchema.optional() }).strict()),
+    canonicalTransition: productTransitionSchema.optional() }).strict()).transform((value) => nullRecord(Object.entries(value))),
 }).strict();
 
 type State = z.infer<typeof stateSchema>;
@@ -278,7 +285,7 @@ export class ProductResearchService {
       if (!parsed || parsed.ownerKey !== paths.ownerKey) throw new ResearchFault("corrupt");
       return parsed;
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return { version: PRODUCT_RESEARCH_VERSION, ownerKey: paths.ownerKey, products: {}, receipts: {} };
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return { version: PRODUCT_RESEARCH_VERSION, ownerKey: paths.ownerKey, products: nullRecord(), receipts: nullRecord() };
       throw error;
     } finally { if (fd !== undefined) closeSync(fd); }
   }
@@ -375,7 +382,7 @@ export class ProductResearchService {
         // Validate the whole batch, then durably accept it before spending on provider work.
         // A run receipt is saved only after research finishes; a retry can resume this checkpoint.
         if (input.answers?.length) this.commit(paths, { ...before,
-          products: { ...before.products, [input.productId]: { ...next, answers: [...next.answers, ...answered] } } });
+          products: nullRecord([...Object.entries(before.products), [input.productId, { ...next, answers: [...next.answers, ...answered] }]]) });
       }
       const current = normalize(this.read(paths).products[input.productId] ?? emptyRecord(), first.brief, this.clock.iso());
       const request: RequestSnapshot = {
@@ -422,8 +429,8 @@ export class ProductResearchService {
         const currentRun = [...next.runs].reverse().find((run) => run.objectiveRevision === product.objectiveRevision);
         this.commit(paths, {
           ...state,
-          products: Object.fromEntries([...Object.entries(state.products).filter(([key]) => key !== input.productId), [input.productId, next] as const]),
-          receipts: Object.fromEntries([...Object.entries(state.receipts), [requestKey, { payloadDigest, request, productId: input.productId, runId: currentRun?.id ?? null, savedAt: now }] as const]),
+          products: nullRecord([...Object.entries(state.products).filter(([key]) => key !== input.productId), [input.productId, next] as const]),
+          receipts: nullRecord([...Object.entries(state.receipts), [requestKey, { payloadDigest, request, productId: input.productId, runId: currentRun?.id ?? null, savedAt: now }] as const]),
         });
         return { run: currentRun, view: project(product.id, product.brief, product.objectiveRevision, next, false) };
       })();
@@ -459,7 +466,7 @@ export class ProductResearchService {
       };
       // Preserve the exact input before the canonical call: a lost acknowledgement must replay
       // its original revision and digest through the store's durability barrier, never read-and-skip.
-      this.commit(paths, { ...state, receipts: Object.fromEntries(Object.entries(state.receipts)
+      this.commit(paths, { ...state, receipts: nullRecord(Object.entries(state.receipts)
         .map(([key, value]) => [key, key === requestKey ? { ...value, canonicalTransition: transition } : value])) });
     }
     let saved = this.store.transition(actor, transition);
@@ -472,7 +479,7 @@ export class ProductResearchService {
         const revised = { ...transition, expectedRevision: latest.value.revision,
           requestId: `prsrch_${digest(`${run.id}:${latest.value.revision}`).slice(0, 40)}` };
         const state = this.read(paths);
-        this.commit(paths, { ...state, receipts: Object.fromEntries(Object.entries(state.receipts)
+        this.commit(paths, { ...state, receipts: nullRecord(Object.entries(state.receipts)
           .map(([key, value]) => [key, value.productId === productId && value.runId === run.id ? { ...value, canonicalTransition: revised } : value])) });
         saved = this.store.transition(actor, revised);
       }
