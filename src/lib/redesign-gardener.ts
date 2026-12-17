@@ -10,6 +10,7 @@ import type { Escalation } from "./escalate.js";
 import { landTaskFilesAsync, type LandTaskFilesOpts, type TaskFileInput, type TaskFilesLandingResult } from "./feedback-landing.js";
 import { writeAtomic } from "./fs-race-safe.js";
 import { gardenLedgerBucket, gardenStatePath, readGardenState, type GardenAction, type GardenCheckout, type GardenerDeps, type GardenSpec, type GardenTaskIdMinter } from "./gardener.js";
+import { gardenLedgerDigests } from "./gardener-runtime.js";
 import { readMainHistory } from "./hot-file-gardener.js";
 import { readOriginMainSha } from "./inbox.js";
 import { recordedLedgerSteps } from "./ledger-evidence.js";
@@ -48,6 +49,10 @@ export const REDESIGN_JUDGED_STEP = "redesign.judged";
 const REDESIGN_SCORECARD_STEP = `${REDESIGN_NAME}.scorecard`;
 export const REDESIGN_OPS_LANDING_STEP = `${REDESIGN_NAME}.ops_landing_submitted`;
 export const REDESIGN_OPS_LANDING_RESULT_STEP = `${REDESIGN_NAME}.ops_landing_result`;
+/** W1-T17206: the steps a pass reads over the ledger's whole history. They are few rows, so they share one digest per archive. */
+const REDESIGN_HISTORY_STEPS: readonly string[] = [
+  REDESIGN_JUDGED_STEP, REDESIGN_SCORECARD_STEP, REDESIGN_OPS_LANDING_STEP, REDESIGN_OPS_LANDING_RESULT_STEP, PR_OPEN_SATISFIED_BY_MAIN_STEP,
+];
 /** A submitted ops record no landing result answered for this long was lost (a restart, a skipped landing), so is released. */
 export const REDESIGN_OPS_LANDING_LOST_MS = 2 * 60 * 60_000;
 /** A refusal that judged nothing about the record's bytes: another edit holds the path, or main moved under it. */
@@ -1074,7 +1079,16 @@ export function buildRedesignSources(deps: GardenerDeps, overrides: Partial<Rede
       return inv;
     },
     ledger: (steps, sinceIso) => {
-      const read = readLedgerUnionRecordsSync(deps.stateDir, { step: [...steps], refuseIncomplete: true, sinceTs: sinceIso });
+      // W1-T17206: each read unpacked every archive in its window again. The dispositions keep a digest of their own:
+      // they are read over seven days only, and their rows would fill the whole history's digest.
+      const history = steps.every((step) => REDESIGN_HISTORY_STEPS.includes(step));
+      const digests = gardenLedgerDigests(deps.stateDir, {
+        holder: history ? "redesign-history" : "redesign-window", reducerVersion: "1", steps: history ? REDESIGN_HISTORY_STEPS : steps,
+      });
+      const read = readLedgerUnionRecordsSync(deps.stateDir, {
+        step: [...steps], refuseIncomplete: true, sinceTs: sinceIso, rotationRecords: digests.rotationRecords,
+      }, digests.fs);
+      digests.done();
       if (!read.ok) throw new Error(`redesign: incomplete ledger union: ${read.unread.join(", ")}`);
       return read.rows;
     },
