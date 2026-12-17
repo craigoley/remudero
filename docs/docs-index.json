@@ -914,6 +914,12 @@
       "grepHint": "Historical fleet acknowledgement reaction provenance"
     },
     {
+      "path": "docs/forensics/recovered-task-records.md",
+      "title": "Recovered task records and cited rulings",
+      "summary": "The ops catalog preserves the original requirements for W1-T14400, W1-T14929, and W1-T13396.",
+      "grepHint": "Recovered task records and cited rulings"
+    },
+    {
       "path": "docs/forensics/recovery-drill.md",
       "title": "recovery-drill.mjs comment forensics",
       "summary": "The measured incidents, design arguments and rejected alternatives that were removed from",
