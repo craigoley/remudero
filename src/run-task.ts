@@ -801,6 +801,7 @@ import { mainCeilingLogReducer, mainRepairRecordsFromLedger, mainRepairMergesBri
 import { emailChannel, imessageChannel, notify, renderEscalationPing, type NotifyChannel } from "./lib/notify.js";
 import {
   alertOriginId,
+  alertLaneHistory,
   alertTaskId,
   buildAlertEscalation,
   ghAlertGateway,
@@ -10802,7 +10803,10 @@ function* fixCensusSnapshotSteps(
   }
   const precheck = yield* step(() => run(process.execPath, [join(scriptsRoot, "scripts/census-precheck.mjs"), "--root", root],
     { cwd: scriptsRoot, env, encoding: "utf8", timeout: controllerTimeBoundMs, maxBuffer: 64 * 1024 * 1024 }));
-  const text = `${precheck.stdout ?? ""}${precheck.stderr ?? ""}`;
+  const output = `${precheck.stdout ?? ""}${precheck.stderr ?? ""}`;
+  // W1-T17263: the parts the precheck started, in order; one it was stopped in is the last.
+  const stages = [...output.matchAll(/^census-stage: (\{.*\})$/gm)].map(([, stage]) => JSON.parse(stage!) as Record<string, unknown>);
+  const text = output.replace(/^census-stage: \{.*\}\n/gm, "");
   let unmeasured = precheck.status === 2 ? text.trim() : undefined;
   const unavailable = (subject: string, result: CensusChildResult, output: string) => {
     unmeasured = `${subject}: ${String(result.error ?? result.signal ?? (output || `exit ${result.status} without a complete test summary`)).slice(-4000)}`;
@@ -10849,7 +10853,8 @@ function* fixCensusSnapshotSteps(
   }
   log("fix.census_check", { outcome: refusal ? "refused" : unmeasured ? "partially-measured" : "passed",
     ...(refusal ? { refusal: refusal.text } : {}), ...(unmeasured ? { reason: unmeasured } : {}),
-    ...(timedOutChildren.length > 0 ? { timed_out_child: timedOutChildren.join(", ") } : {}) });
+    ...(timedOutChildren.length > 0 ? { timed_out_child: timedOutChildren.join(", ") } : {}),
+    ...(stages.length > 0 ? { stages } : {}) });
   return { refusal, unmeasured };
 }
 
@@ -41437,12 +41442,14 @@ export async function alertFixCommand(rest: string[], deps: AlertFixCommandDeps 
     return 0;
   }
 
+  const history = alertLaneHistory(await readLiveLedgerRowsOffLoop(ledgerPath), open, owner, repo);
   const result = await runAlertLane(open, policy, {
     ledgerPath,
     runId,
+    readLedger: () => history,
     escalate:
       deps.escalate ??
-      ((alert) => escalate(buildAlertEscalation(alert), { issues: ghIssueGateway(owner, repo), ledgerPath, runId })),
+      ((alert) => escalate(buildAlertEscalation(alert, owner, repo), { issues: ghIssueGateway(owner, repo), ledgerPath, runId })),
     dispatch: deps.dispatch ?? (async (alert) => dispatchAlertFixRun(owner, repo, config, alert, ledgerPath, runId)),
   });
 
