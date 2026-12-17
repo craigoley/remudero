@@ -130,7 +130,7 @@
     {
       "path": "docs/audits/grep-proof-retirements.md",
       "title": "Grep-proof retirements — which commit closed each task",
-      "summary": "A read-only report over origin/main at `3cc9c5a1c5` (W1-T15610). It covers every task that",
+      "summary": "A read-only replay over origin/main at `828e86e7cb6f2301d470634e1f4adaeaa17f50a7`.",
       "grepHint": "Grep-proof retirements — which commit closed each task"
     },
     {
@@ -556,7 +556,7 @@
     {
       "path": "docs/forensics/dispatch-claim.md",
       "title": "dispatch-claim.ts forensics",
-      "summary": "The measured forensics, incident narratives and design arguments removed from",
+      "summary": "Dispatch-claim measurements and the archived design history of `src/lib/dispatch-claim.ts`.",
       "grepHint": "dispatch-claim.ts forensics"
     },
     {
@@ -1182,6 +1182,18 @@
       "title": "W1-T15495 record custody",
       "summary": "W1-T15495 is a task reference in the retained retro evidence; its original record and its alleged worktree-only artifact could not be recovered.",
       "grepHint": "W1-T15495 record custody"
+    },
+    {
+      "path": "docs/forensics/w1-t15590-record-location.md",
+      "title": "W1-T15590 task record location",
+      "summary": "record-verdict: found",
+      "grepHint": "W1-T15590 task record location"
+    },
+    {
+      "path": "docs/forensics/w1-t15608-dispatch-eligibility.md",
+      "title": "W1-T15608 dispatch eligibility and merged credit",
+      "summary": "The W1-T15608 run has verified delivery credit through merged PR #22322. Whether a historical eligibility gap explains its admission is unknown: the dispatch r…",
+      "grepHint": "W1-T15608 dispatch eligibility and merged credit"
     },
     {
       "path": "docs/forensics/w1-t16152-authoritative-record.md",

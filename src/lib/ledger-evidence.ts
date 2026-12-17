@@ -6,10 +6,12 @@
 // reads those rows from the ledger union and writes them into the worker's checkout, beside a coverage summary.
 // The state directory stays closed to the worker: only the named rows cross.
 
-import { mkdirSync, writeFileSync } from "node:fs";
+import { closeSync, mkdirSync, openSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { setImmediate as turn } from "node:timers/promises";
 import { fixedClock } from "./clock.js";
-import { openLedgerUnion, type OpenLedgerUnionOptions } from "./ledger-union.js";
+import { readLedgerKeyManifest } from "./ledger-key-manifest.js";
+import { ledgerRotationEntries, openLedgerUnion, type OpenLedgerUnionOptions } from "./ledger-union.js";
 import type { LedgerEvidenceSpec } from "./plan.js";
 import { citation } from "./provenance.js";
 import { excludeNodeModulesFromGit } from "./worker.js";
@@ -17,6 +19,8 @@ import { excludeNodeModulesFromGit } from "./worker.js";
 /** The checkout-relative directory the extract is written to. Kept out of git by the common dir's `info/exclude`. */
 export const LEDGER_EVIDENCE_DIR = ".rmd-evidence";
 const DAY_MS = 24 * 60 * 60 * 1000;
+/** How much text waits in memory before it is written to the extract. */
+const CHUNK_CHARS = 1024 * 1024;
 
 /** What one staging wrote, and how much of the corpus it saw: the coverage a report needs before it trusts a count. */
 export interface StagedLedgerEvidence {
@@ -45,7 +49,7 @@ export interface StageLedgerEvidenceArgs {
 }
 
 /** Read the named steps over the trailing window and write `<checkout>/.rmd-evidence/<task>.ledger.ndjson` plus its
- *  summary. A read failure throws: the caller records it and dispatches without the extract, never with a partial one
+ *  summary. Rows reach the disk as they are read (W1-T17184), so a wide window does not ride on the heap. A read failure throws: the caller records it and dispatches without the extract, never with a partial one
  *  presented as whole. */
 export async function stageLedgerEvidence(args: StageLedgerEvidenceArgs): Promise<StagedLedgerEvidence> {
   const windowEndMs = args.nowMs;
@@ -54,7 +58,7 @@ export async function stageLedgerEvidence(args: StageLedgerEvidenceArgs): Promis
   const sourcesRead = { live: 0, plain: 0, gzip: 0 };
   const unreadArchives: string[] = [];
   const byStep: Record<string, number> = {};
-  const lines: string[] = [];
+  let count = 0;
   let newestTs: string | null = null;
   const open = args.open ?? openLedgerUnion;
   const pattern = args.spec.step_pattern === undefined ? undefined : new RegExp(args.spec.step_pattern);
@@ -65,31 +69,61 @@ export async function stageLedgerEvidence(args: StageLedgerEvidenceArgs): Promis
       : exactSteps.has(String(row.step)) || pattern.test(String(row.step));
   const runSelected = (row: Record<string, unknown>): boolean =>
     runIds.size === 0 || Object.values(row).some((value) => typeof value === "string" && [...runIds].some((id) => value.includes(id)));
+  const exactDedupe = args.open === undefined
+    ? { createLedgerExactDedupe: (await import("./ledger-exact-dedupe.js")).createLedgerExactDedupe, scratchDir: args.worktreePath }
+    : undefined;
   const rows = open(args.stateDir, {
     since: windowStart,
+    // The default union reader keeps every accepted raw line in a Set. A staged extract can span the full
+    // ledger, so keep exact replay identity in its temporary SQLite index instead of pinning that history on heap.
+    ...(exactDedupe === undefined ? {} : { exactDedupe }),
     ...(pattern === undefined && exactSteps.size > 0 ? { step: args.spec.steps } : {}),
     where: (row) => typeof row.ts === "string" && Date.parse(row.ts) < windowEndMs && stepSelected(row) && runSelected(row),
     onSourceRead: ({ form }) => { sourcesRead[form]++; },
     onUnreadArchive: (path) => { unreadArchives.push(path); },
   });
-  for await (const row of rows) {
-    const step = String(row.step);
-    byStep[step] = (byStep[step] ?? 0) + 1;
-    if (typeof row.ts === "string" && (newestTs === null || row.ts > newestTs)) newestTs = row.ts;
-    lines.push(JSON.stringify(row));
-  }
   const dir = join(args.worktreePath, LEDGER_EVIDENCE_DIR);
   mkdirSync(dir, { recursive: true });
   const rowsPath = join(dir, `${args.taskId}.ledger.ndjson`);
   const summaryPath = join(dir, `${args.taskId}.summary.json`);
-  writeFileSync(rowsPath, lines.length === 0 ? "" : `${lines.join("\n")}\n`);
+  const fd = openSync(rowsPath, "w");
+  let whole = false;
+  try {
+    let chunk = "";
+    for await (const row of rows) {
+      const step = String(row.step);
+      byStep[step] = (byStep[step] ?? 0) + 1;
+      if (typeof row.ts === "string" && (newestTs === null || row.ts > newestTs)) newestTs = row.ts;
+      chunk += `${JSON.stringify(row)}\n`;
+      count++;
+      if (chunk.length >= CHUNK_CHARS) { writeFileSync(fd, chunk); chunk = ""; }
+    }
+    writeFileSync(fd, chunk);
+    whole = true;
+  } finally {
+    closeSync(fd);
+    if (!whole) rmSync(rowsPath, { force: true });
+  }
   const staged: StagedLedgerEvidence = {
     rowsPath, summaryPath, windowStart, windowEnd, steps: [...args.spec.steps], stepPattern: args.spec.step_pattern ?? null,
-    runIds: [...runIds], rows: lines.length, byStep, sourcesRead,
+    runIds: [...runIds], rows: count, byStep, sourcesRead,
     unreadArchives, newestTs,
   };
   writeFileSync(summaryPath, `${JSON.stringify({ ...staged, rowsPath: undefined, summaryPath: undefined }, null, 1)}\n`);
   return staged;
+}
+
+/** Every step name the rotated archives hold, from the key manifest each one already has (W1-T17184). An archive that
+ *  cannot be read is left out, since a step of any age is in many; when none can be read the caller is told. */
+export async function recordedLedgerSteps(stateDir: string): Promise<ReadonlySet<string>> {
+  const steps = new Set<string>();
+  for (const entry of ledgerRotationEntries(readdirSync(stateDir), stateDir)) {
+    const read = await readLedgerKeyManifest(stateDir, entry);
+    if (read.kind !== "unbuildable") for (const step of read.manifest.steps) steps.add(step);
+    await turn(); // Hundreds of manifests are parsed, so the daemon's loop gets a turn after each.
+  }
+  if (steps.size === 0) throw new Error("no ledger archive could be read");
+  return steps;
 }
 
 /** The prompt block naming the extract. A worker reads the file with its own tools; the block carries only coverage. */

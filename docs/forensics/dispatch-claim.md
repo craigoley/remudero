@@ -1,11 +1,110 @@
 # dispatch-claim.ts forensics
 
-The measured forensics, incident narratives and design arguments removed from
+Dispatch-claim measurements and the archived design history of `src/lib/dispatch-claim.ts`.
+
+The historical sections beginning at “Module header” contain the forensics and design arguments removed from
 `src/lib/dispatch-claim.ts` when its comments were compacted to the plain-language standard.
-Every block below is the removed text verbatim, marker characters stripped and nothing else
+Every historical block is the removed text verbatim, marker characters stripped and nothing else
 changed. Headings name the symbol the text explained; the code keeps a one-line `Why:` pointer
 where the history mattered. Base revision: origin/main at
 4500257d7225d5e77874e3d7405c31c4c9ab1e9d; the line numbers below are that revision's.
+
+## dispatch-claim-count-measurement
+
+Measured window: **[2026-12-10T05:38:30.624Z, 2026-12-17T05:38:30.624Z)**
+(start inclusive, end exclusive). Source inspected at checkout revision
+`15e21a203750c0a598f554deb50b8596bdb9f7d8`, equal to local `origin/main` at initial inspection (behind: 0).
+
+The measurement reads `.rmd-evidence/W1-T13675.ledger.ndjson` and checks its coverage receipt,
+`.rmd-evidence/W1-T13675.summary.json`. These are host-supplied, uncommitted evidence.
+The receipt reports reading the host ledger union: `state/ledger.ndjson` (1 live file),
+`state/ledger.*.ndjson` (0 plain archives), and `state/ledger.*.ndjson.gz` (97 gzip archives),
+with no unread archives. Individual archive filenames are not provided by the receipt;
+this is extraction coverage reported by the host, not an independent host filesystem census.
+
+Count `run.start` rows by their **`type`**, join to `dispatch.claim` rows by exact `run_id`,
+and require the literal boolean `proceed === true`. A claim row records a decision, not
+necessarily successful acquisition. In particular, `worker_role: implementer` also appears
+on recon starts and is not the implement population selector.
+
+| Start type | Starts | With claim row | With proceed true | With false only | No claim row |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| implement | 156 | 156 | 150 | 6 | 0 |
+| recon | 178 | 176 | 176 | 0 | 2 |
+| diagnose | 30 | 30 | 30 | 0 | 0 |
+| triage | 145 | 0 | 0 | 0 | 145 |
+| retro | 13 | 0 | 0 | 0 | 13 |
+| **Total** | **522** | **362** | **356** | **6** | **160** |
+
+Positive controls: 884 parsed rows = 522 starts + 362 claim decisions. There are no duplicate
+start run IDs, duplicate claim run IDs, unmatched claims, or rows outside the window.
+Newest selected row: `2026-12-17T05:38:24.607Z`, 6.017 seconds before the end.
+The zero implement no-claim count therefore answers a join over an observed population of
+156 implement starts; it does not assert that every possible implement path takes a claim.
+Both sides of the join are restricted to this window; claims outside it are not measured.
+
+Reproduce the counts from the retained extraction (run from the repository root):
+
+```js
+const fs = require("node:fs");
+const receipt = JSON.parse(fs.readFileSync(".rmd-evidence/W1-T13675.summary.json", "utf8"));
+const rows = fs.readFileSync(".rmd-evidence/W1-T13675.ledger.ndjson", "utf8")
+  .trim().split("\n").map(JSON.parse);
+const starts = rows.filter(r => r.step === "run.start");
+const claims = rows.filter(r => r.step === "dispatch.claim");
+for (const type of [...new Set(starts.map(r => r.type))].sort()) {
+  const population = starts.filter(r => r.type === type);
+  const joined = population.map(s => claims.filter(c => c.run_id === s.run_id));
+  console.log(type, {
+    starts: population.length,
+    withClaim: joined.filter(c => c.length > 0).length,
+    proceedTrue: joined.filter(c => c.some(r => r.proceed === true)).length,
+    falseOnly: joined.filter(c => c.length > 0 && c.every(r => r.proceed === false)).length,
+    noClaim: joined.filter(c => c.length === 0).length,
+  });
+}
+console.log({ rows: rows.length, starts: starts.length, claims: claims.length,
+  newest: rows.map(r => r.ts).sort().at(-1),
+  outOfWindow: rows.filter(r => r.ts < receipt.windowStart || r.ts >= receipt.windowEnd).length,
+  duplicateStarts: starts.length - new Set(starts.map(r => r.run_id)).size,
+  duplicateClaims: claims.length - new Set(claims.map(r => r.run_id)).size,
+  unmatchedClaims: claims.filter(c => !starts.some(s => s.run_id === c.run_id)).length });
+```
+
+## no-claim-run-paths
+
+Call sites below were read at the measurement revision, not inferred from lane names alone.
+Counts are starts lacking a claim row in the selected window, grouped by their start route.
+
+| Run path | Start call site in `src/` | No-claim count in window |
+| --- | --- | ---: |
+| Triage: `triageCommandLocked`, separate lane worktree/spawn path | `src/run-task.ts:35156` | 145 |
+| Retro: `retroCommand`, separate lane worktree/spawn path | `src/run-task.ts:23864` | 13 |
+| Generic `runTaskBody`, start emitted before claim setup | `src/cli/commands/run-task-verb.ts:5475` | 2 recon; 0 implement; 0 diagnose |
+
+The generic path reaches claim acquisition at `src/cli/commands/run-task-verb.ts:5933`
+(`mintAnchor`), attempts it at line 5934, and emits `dispatch.claim` at line 5944 with the
+`decideDispatchClaim` result. The production producer of `proceed` is that decision at
+line 5939, implemented in `src/lib/dispatch-claim.ts:53` (created yields true).
+Triage and retro do not pass through this generic claim site.
+
+Generic starts can end before that site through a pending scope amendment (return at
+`src/cli/commands/run-task-verb.ts:5506`), settings rendering/validation (lines 5710–5716),
+containment refusal (return at line 5836) or rethrow (line 5841), isolation refusal (return at
+line 5907) or rethrow (line 5911), or failure in clone/claim setup (lines 5924–5943).
+An exception between start and claim, or process termination by the host, can also leave
+only a start. These are possible exits of the generic route, not independently counted
+observed causes: the extraction selects only starts and claims, excluding verdicts and
+probe/error events. No count per individual guard or termination cause can be derived.
+
+The two generic no-claim starts are both recon:
+
+- `W1-T15143-1797153462588`, at `2026-12-13T09:18:26.211Z`.
+- `W1-T15347-1797153463679`, at `2026-12-13T09:18:28.787Z`.
+
+Their exact exit causes remain unassigned. Attributing either to containment or isolation
+would exceed this evidence. The measured route counts reconcile to all 160 no-claim starts
+(145 + 13 + 2), with none in the implement population.
 
 ## Module header
 
