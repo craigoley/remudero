@@ -110,6 +110,15 @@ result → release claim → direct append at line 29301. It is not a rejected c
 no worker was spawned. Review-in-flight and review-precedence results take earlier
 branches and do not emit this abandonment row.
 
+## Deployed revision attribution rule
+
+Only a deploy.ok row establishes a deployed revision, taken verbatim from its `to` field. For a
+timestamp, the latest deploy.ok at or before it names the revision. If the timestamp is before any
+healthy deploy, the revision is unknown with reason `no-prior-healthy-deploy`. A
+deploy.unhealthy_rollback after the latest deploy.ok makes the revision unknown with reason
+`rolled-back-since-last-healthy-deploy`. The deploy.kickstart and deploy.pulled rows never establish
+a deployed revision. This rule never guesses a revision.
+
 ## Observed rows and attribution limits
 
 The supplied rows partition without overlap as follows:
