@@ -277,6 +277,8 @@ export interface Task {
   retirement?: RetirementReason;
   /** W1-T9729: the task a retirement hands its origin to; the origin stays held until that task lands. */
   superseded_by?: string;
+  /** The task this one replaces; its record may live in another catalog. */
+  rebuilds?: string;
   /** W1-T13680: the public commit an ops copy was moved from, as `remudero@<40-hex sha>` on one line of its own
    *  (the ops gate's shape). Present only on an ops copy; a shared id carrying it is a pending move. */
   moved_from?: string;
@@ -978,6 +980,10 @@ export function parseTasksFromYaml(
     if (supersededBy !== undefined && (typeof supersededBy !== "string" || !TASK_ID_SHAPE.test(supersededBy))) {
       throw new PlanError(`task ${id}: superseded_by must be a task id, got '${String(supersededBy)}'`);
     }
+    const rebuilds = e.rebuilds;
+    if (rebuilds !== undefined && (typeof rebuilds !== "string" || !TASK_ID_SHAPE.test(rebuilds))) {
+      throw new PlanError(`task ${id}: rebuilds must be a task id`);
+    }
     const bandMeaning = e.band_meaning as BandMeaning | undefined;
     if (bandMeaning !== undefined && !BAND_MEANINGS.includes(bandMeaning)) {
       throw new PlanError(`task ${id}: invalid band_meaning '${String(bandMeaning)}' (must be ${BAND_MEANINGS.join("|")})`);
@@ -1044,6 +1050,7 @@ export function parseTasksFromYaml(
       files: Array.isArray(e.files) ? (e.files as string[]) : undefined,
       retirement,
       superseded_by: supersededBy,
+      ...(rebuilds !== undefined ? { rebuilds } : {}),
       ...(typeof e.moved_from === "string" ? { moved_from: e.moved_from } : {}),
       // W1-T2920: capture provenance once so taskRecordPath needs no reread (see Task.sourcePath).
       sourcePath: sourceLabel,
