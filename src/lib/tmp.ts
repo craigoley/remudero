@@ -67,9 +67,19 @@ export function removeOwnedTree(dir: string): { ok: true } | { ok: false; reason
   }
   try {
     const makeWritable = (path: string): void => {
-      const st = fs.lstatSync(path);
-      if (!st.isDirectory() || st.isSymbolicLink()) return;
-      fs.chmodSync(path, st.mode | 0o700);
+      let fd: number;
+      try {
+        fd = fs.openSync(path, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW, 0o700);
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code === "ELOOP" || code === "ENOTDIR") return;
+        throw error;
+      }
+      try {
+        fs.fchmodSync(fd, fs.fstatSync(fd).mode | 0o700);
+      } finally {
+        fs.closeSync(fd);
+      }
       for (const name of fs.readdirSync(path)) makeWritable(join(path, name));
     };
     makeWritable(dir);

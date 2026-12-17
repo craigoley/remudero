@@ -1128,34 +1128,45 @@ export async function actOnParkedPr(pr: ParkedPrSubject, decision: ParkedPrDecis
 }
 
 /**
- * W1-T13361: no remedy is left for a pull request that fix-on-pr left unchanged. One needs-human issue is opened for
+ * W1-T13361: no remedy is left after an unchanged fix-on-pr or an exhausted stall. One needs-human issue is opened for
  * this head and body, through the sweep's escalation, and one row records it. The issue is opened before the row is
  * written, so an escalation that failed is tried again on the next pass. A pass that may not escalate leaves it to one
  * that may. The pull request keeps its wait.
  */
 async function askPerson(pr: ParkedPrSubject, facts: ParkedPrFacts, ledger: readonly Record<string, unknown>[], ctx: ParkedPrContext,
   observed: ParkedPrObserved | undefined, refusedAtInput: readonly ParkedPrRemedy[] = []): Promise<ParkedPrSweepOutcome> {
-  const answer = { remedy: "fix-on-pr" as const, ...parkedPrAnswer("fix-on-pr", facts) };
+  const stalled = ctx.cause.startsWith("stall:");
+  const answer: Pick<ParkedPrSweepOutcome, "remedy" | "disposition" | "blocker"> = { remedy: "fix-on-pr",
+    ...(stalled ? { disposition: "wait", blocker: "escalated" } : parkedPrAnswer("fix-on-pr", facts)) };
   const refused = refusedAtInput.length === 0 ? "" : `; ${refusedAtInput.join(" and ")} was refused by the plan preflight at ` +
     "this same input, so it is not tried again (W1-T13830)";
-  const held = `fix-on-pr was taken at head ${pr.headSha.slice(0, 7)} and left the head, the body and the red checks unchanged, ` +
+  const held = stalled
+    ? `the stall remedies were tried at head ${pr.headSha.slice(0, 7)} (W1-T12710)${refused}, and no remedy is left`
+    : `fix-on-pr was taken at head ${pr.headSha.slice(0, 7)} and left the head, the body and the red checks unchanged, ` +
     `so it is not taken again (W1-T13361)${refused}, and no remedy is left`;
-  if (observed === undefined) return { ...answer, reason: `${held}; the needs-human issue waits for a pass that reads the pull request's state` };
+  const row = { run_id: ctx.runId, task_id: ctx.ledgerTaskId, step: PARKED_PR_REMEDY_STEP, pr_number: pr.prNumber, head_sha: pr.headSha,
+    cause: ctx.cause, remedy: answer.remedy, outcome: "refused", text: ctx.text.slice(0, 2000), ...observedFields(observed) };
+  if (observed === undefined) {
+    const reason = `${held}; the needs-human issue waits for a pass that reads the pull request's state`;
+    if (stalled) ctx.append({ ...row, reason });
+    return { ...answer, reason };
+  }
   if (ledger.some(r => r.step === PARKED_PR_REMEDY_STEP && r.pr_number === pr.prNumber && r.needs_human === true &&
       r.head_sha === pr.headSha && r.body_digest === observed.bodyDigest)) {
     return { ...answer, reason: `${held}; one needs-human issue was opened for this head and body` };
   }
   const escalate = observed.escalate;
   if (escalate === undefined) return { ...answer, reason: `${held}; the needs-human issue waits for a pass that may escalate` };
-  const row = { run_id: ctx.runId, task_id: ctx.ledgerTaskId, step: PARKED_PR_REMEDY_STEP, pr_number: pr.prNumber, head_sha: pr.headSha,
-    cause: ctx.cause, remedy: answer.remedy, outcome: "refused", text: ctx.text.slice(0, 2000), ...observedFields(observed) };
   const counts = new Map<string, number>();
-  for (const r of ledger) {
-    if (r.step === PARKED_PR_REMEDY_STEP && r.pr_number === pr.prNumber && r.outcome === "taken") {
-      counts.set(String(r.remedy), (counts.get(String(r.remedy)) ?? 0) + 1);
+  const remedies = stalled ? stallRemedyRows(ledger, pr.prNumber, ctx.cause.slice("stall:".length))
+    : ledger.filter(r => r.step === PARKED_PR_REMEDY_STEP && r.pr_number === pr.prNumber);
+  for (const r of remedies) {
+    if (r.outcome === "taken") {
+      const remedy = String(r.remedy);
+      counts.set(remedy, (counts.get(remedy) ?? 0) + 1);
     }
   }
-  const tried = [...counts].map(([remedy, count]) => `${count} x ${remedy}`).join(", ");
+  const tried = [...counts].map(([remedy, count]) => `${count} x ${remedy}`).join(", ") || (stalled ? "none recorded" : "");
   const red = observed.redChecks.map(check => {
     const line = observed.refusalLine(check);
     return line === undefined ? check : `${check} (${line})`;
@@ -1186,8 +1197,8 @@ export async function remedyStalledCriterion(pr: ParkedPrSubject, criterion: str
   const facts: ParkedPrFacts = { redChecks: [], isPlanFiling: false,
     unmetCriteria: [{ claim: claim ?? criterion, ...(known?.reason === undefined ? {} : { reason: known.reason }), needsInput: true, ladderSpent: true }],
     ...(claim === undefined ? {} : { taskCriteria: await taskCriteriaCount(host, pr.taskId) }) };
-  // W1-T14042: through actOnParkedPr, so a split refused on its own draft moves the ladder on in the same call.
-  return actOnParkedPr(pr, parkedPrRemedy(facts), facts, ledger, host, { ...ctx, cause: `stall:${criterion}`, text: stalledOn });
+  // The first remedy is a split or rebuild. The stall already exhausted fix rounds on this PR.
+  return actOnParkedPr(pr, parkedPrRemedy(facts), facts, ledger, host, { ...ctx, cause: `stall:${criterion}`, text: stalledOn }, ["fix-on-pr"]);
 }
 
 /** W1-T13047: the cause of the remedy for a plan filing whose plan-scoped round is exhausted. */
