@@ -18,7 +18,7 @@ import { type FixRoundReapplyPorts } from "../../lib/fix-round-reapply.js";
 import { fixRoundBranchClaim, productionFixProgressJudge, type JobRequeueOutcome } from "../../lib/sweep.js";
 import { ghExec, ghJsonAsync, ghTextAsync } from "../../lib/github-transport.js";
 import { composeSecondaryPlan, findTaskInCatalogs, opsPlanForLookup } from "../../lib/task-lookup.js";
-import { opsTaskRecordContract, renderTaskRecordContext, taskRecordDelivery, type TaskRecordContract } from "../../lib/task-record-context.js";
+import { absentPublicTaskRecordContract, opsTaskRecordContract, renderAbsentTaskRecordContext, renderTaskRecordContext, taskRecordDelivery, type TaskRecordContract } from "../../lib/task-record-context.js";
 import { renderAcceptanceBlock } from "../../lib/plan-pr-emitter.js";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmdirSync, writeFileSync } from "node:fs";
@@ -2666,13 +2666,15 @@ function workerVisibleRecordPath(
   return rel;
 }
 
-/** The pointer form, kept for run-task.ts's re-export; the body lives in lib/task-record-context.ts (W1-T14795). */
+/** Record notice for callers that only have a worker-visible path and optional criteria. */
 function taskRecordContextLine(
   taskId: string,
   recordPath: string | undefined,
   criteria: ReadonlyArray<AcceptanceCriterion> = [],
 ): string {
-  return renderTaskRecordContext({ taskId, recordPath, criteria });
+  return recordPath
+    ? renderTaskRecordContext({ taskId, recordPath, criteria })
+    : renderAbsentTaskRecordContext(taskId, criteria);
 }
 
 function nonEmptyLines(s: string): string[] {
@@ -2709,18 +2711,7 @@ function reconDegradedContextNote(
       `inspection. ${citation(`recon#${taskId}`)}`,
   ];
 
-  // ── SAY WHERE. The note above has always told a degraded worker to rely on "your own read-only
-  // inspection" and never said WHERE to look — and nothing else in the prompt carries the task's
-  // own text. `renderImplementPrompt` renders `task.prompt ?? task.title` (MEASURED: zero task
-  // records carry `prompt:`, so it is always the title), `design:` is read by nothing in src/ at
-  // all, and `task.acceptance` is consumed by `runReview` — the REVIEWER, not the worker. The
-  // specification therefore reaches a worker ONLY because recon opens the record from disk and
-  // relays it, which makes recon the sole transport for the task's own text rather than a
-  // research phase. When recon degrades that transport is gone: MEASURED on W1-T399, implement
-  // burned 138 turns and produced zero commits from a one-line title.
-  // The bullet itself now lives in {@link taskRecordContextLine}, shared with the HEALTHY path —
-  // extracted rather than copied so the two cannot drift and this path cannot gain a second copy.
-  // Output here is byte-identical to before the extraction; only the criteria travel on this side.
+  // Use the same record renderer as healthy recon. The degraded pointer also carries the criteria.
   const recordLine = renderTaskRecordContext({ taskId, recordPath, criteria: acceptance, contract });
   if (recordLine) lines.push(recordLine);
   return lines.join("\n");
@@ -2749,7 +2740,7 @@ function fileDigestOrAbsent(helperHost: Pick<RunTaskHelperHost, "sha256Hex">, p:
   try {
     return sha256Hex(readFileSync(p, "utf8"));
   } catch {
-    return "absent";
+    return PLAN_RECORD_ABSENT;
   }
 }
 
@@ -2761,16 +2752,8 @@ function filesDigest(helperHost: Pick<RunTaskHelperHost, "sha256Hex">, worktreeP
 }
 
 function taskRecordSha(helperHost: Pick<RunTaskHelperHost, "sha256Hex">, planPath: string, taskId: string): string {
-  const { sha256Hex } = helperHost;
   const recordPath = taskRecordPath(planPath, taskId);
-  if (!recordPath) return PLAN_RECORD_ABSENT;
-  try {
-    return sha256Hex(readFileSync(recordPath, "utf8"));
-  } catch {
-    // A race (the resolved path vanished between taskRecordPath's read and this one) reads
-    // identically to "never resolved" — both are the same ABSENT sentinel to every consumer.
-    return PLAN_RECORD_ABSENT;
-  }
+  return recordPath ? fileDigestOrAbsent(helperHost, recordPath) : PLAN_RECORD_ABSENT;
 }
 
 function decideReconArtifactReuse(
@@ -4646,7 +4629,6 @@ export async function runTask(
     reconMaskedContextNote,
     fileDigestOrAbsent,
     filesDigest,
-    taskRecordSha,
     decideReconArtifactReuse,
     reconArtifactPath,
     loadReconArtifact,
@@ -5336,7 +5318,6 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     reconMaskedContextNote,
     fileDigestOrAbsent,
     filesDigest,
-    taskRecordSha,
     decideReconArtifactReuse,
     reconArtifactPath,
     loadReconArtifact,
@@ -6218,9 +6199,25 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     const operatorNotesBlock = [renderOperatorNotes(operatorNotes), renderTaskInputAnswer(task, task.needs_input ? taskInputAnswerWithLedger(repoRoot, ledgerPath)(task.id) : undefined)]
       .filter((part) => part !== "").join("\n");
     log("operator_notes.injected", { count: operatorNotes.length });
-    // W1-T2632/W1-T501: share one fail-soft task record lookup between recon and implement.
-    // Re-anchor it to the worker's tree. W1-T2920 uses the loaded plan's sourcePath instead of rescanning shards.
-    const recordPath = workerVisibleRecordPath(planPath, taskRecordPath(planPath, taskId, ctx.plan));
+    // W1-T16181: share the recon artifact's worker-tree lookup with prompt delivery. The
+    // dispatch plan supplies the task's contract, but may have been read from a different tree.
+    const workerPlanPath = join(worktreePath, "plan", "tasks.yaml");
+    const workerRecordPath = taskRecordPath(workerPlanPath, taskId);
+    // A daemon launched with --plan may have a record at another worker-visible location.
+    const selectedPlanRelative = workerVisibleRecordPath(planPath, resolve(planPath));
+    const selectedWorkerPlan = selectedPlanRelative ? join(worktreePath, selectedPlanRelative) : workerPlanPath;
+    const alternateRecordPath = !opsTaskContract && selectedWorkerPlan !== workerPlanPath
+      ? workerVisibleRecordPath(selectedWorkerPlan, taskRecordPath(selectedWorkerPlan, taskId))
+      : undefined;
+    const recordPath = opsTaskContract
+      ? workerVisibleRecordPath(planPath, taskRecordPath(planPath, taskId, ctx.plan))
+      : alternateRecordPath ?? workerVisibleRecordPath(workerPlanPath, workerRecordPath);
+    const recordContract = opsTaskContract ?? (recordPath === undefined ? absentPublicTaskRecordContract(task) : undefined);
+    // The implement prompt also lists proof titles in its file-scope guidance.
+    const promptTask = recordContract?.absentInWorktree ? { ...task, acceptance: recordContract.criteria } : task;
+    const reconRecordContext = recordContract?.absentInWorktree
+      ? renderTaskRecordContext({ taskId, recordPath, contract: recordContract })
+      : "";
     // W1-T11396: the bounded prerequisite-outcome block for DECLARED depends_on only, built ONCE
     // from the projection and plan snapshot this run already prepared (no per-dependency read) and
     // bound to the frozen child base. The projection carries no merge commit SHA, so base
@@ -6281,7 +6278,8 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
         maxTurns: RECON_MAX_TURNS,
         maxBudgetUsd: budgetUsd, // dollars are the real backstop (WS-0 knob a).
         config,
-        prompt: renderReconPrompt(planIndexBlock, operatorNotesBlock, task, recordPath) + withPrerequisiteOutcomes("", prerequisiteOutcomeBlock) +
+        prompt: renderReconPrompt(planIndexBlock, operatorNotesBlock, task, recordPath) +
+          withPrerequisiteOutcomes("", reconRecordContext) + withPrerequisiteOutcomes("", prerequisiteOutcomeBlock) +
           withPrerequisiteOutcomes("", ledgerEvidenceBlock),
       });
 
@@ -6307,9 +6305,8 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       });
     } else {
       // W1-T2241/W1-T2510: reuse recon only for this task's (plan_sha, files_digest).
-      // taskRecordSha hashes the task's own record. Read both keys from this worker checkout,
-      // where recon will actually run. ReconArtifact explains why head_sha is outside the key.
-      const currentPlanSha = taskRecordSha(join(worktreePath, "plan", "tasks.yaml"), taskId);
+      // Both keys come from the worker checkout. ReconArtifact explains why head_sha is outside the key.
+      const currentPlanSha = workerRecordPath ? fileDigestOrAbsent(workerRecordPath) : PLAN_RECORD_ABSENT;
       const currentFilesDigest = filesDigest(worktreePath, task.files ?? []);
       const priorReconArtifact = loadReconArtifact(config.root, taskId);
       const reconDecision = decideReconArtifactReuse(priorReconArtifact, currentPlanSha, currentFilesDigest);
@@ -6437,18 +6434,18 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     // W1-T2632: reuse the recon path so implement can locate the task even when OBSERVED is empty.
     // W1-T2241/W1-T2512: the four recon outcomes are exclusive. Masking prevents the other three producers.
     const reconContext = reconMasked
-      ? reconMaskedContextNote(taskId, recordPath, task.acceptance ?? [], opsTaskContract)
+      ? reconMaskedContextNote(taskId, recordPath, promptTask.acceptance ?? [], recordContract)
       : reusedReconArtifact
-        ? reconArtifactToContext(reusedReconArtifact, taskId, recordPath, opsTaskContract)
+        ? reconArtifactToContext(reusedReconArtifact, taskId, recordPath, recordContract)
         : reconDegradedSubtype
-          ? reconDegradedContextNote(reconDegradedSubtype, taskId, recordPath, task.acceptance ?? [], opsTaskContract)
-          : reconObservedToContext(recon!, taskId, recordPath, opsTaskContract);
+          ? reconDegradedContextNote(reconDegradedSubtype, taskId, recordPath, promptTask.acceptance ?? [], recordContract)
+          : reconObservedToContext(recon!, taskId, recordPath, recordContract);
     const learningsSelectionText = [
       task.title,
       task.rationale ?? "",
       task.prompt ?? "",
       ...(task.context ?? []).map((claim) => claim.claim),
-      ...(task.acceptance ?? []).flatMap((criterion) => [criterion.claim, criterion.proof]),
+      ...(promptTask.acceptance ?? []).flatMap((criterion) => [criterion.claim, criterion.proof]),
       reconContext,
     ];
     // W1-T86 (P12 wipe-test harness): arm B of a wipe-test pair MASKS injection —
@@ -6530,7 +6527,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     // manifest below is ledgered from THESE parts; deriving them a second time is what let the
     // manifest disagree with the prompt (see renderImplementPromptWithParts).
     const { prompt: renderedImplementPrompt, parts: implementParts } = renderImplementPromptWithParts(
-      task, reconContext, runId, matchedLearnings, operatorNotesBlock, ruleHeadlinesPart, skillsPart,
+      promptTask, reconContext, runId, matchedLearnings, operatorNotesBlock, ruleHeadlinesPart, skillsPart,
       harnessOwnsGit, "", prerequisiteOutcomeBlock, ledgerEvidenceBlock,
     );
     // This is an output-only contract, deliberately outside `# CONTEXT`; the provenance manifest
@@ -6554,7 +6551,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     // run is about to spawn with, so `rmd receipt <pr>` (src/lib/receipt.ts's buildReceipt) has a
     // ground-truth field to read instead of a fabricated one. Rides the SAME `prompt.linted` line
     // (a one-line addition, per the task's own design), never a second ledger step.
-    log("prompt.linted", { provenance: "clean", prompt_template_hash: createHash("sha256").update(prompt).digest("hex"), record_delivery: taskRecordDelivery(opsTaskContract) });
+    log("prompt.linted", { provenance: "clean", prompt_template_hash: createHash("sha256").update(prompt).digest("hex"), record_delivery: taskRecordDelivery(recordContract) });
     say("prompt provenance-linted: clean");
     // W1-T2297: ledger the exact parts returned by the render, including skills.
     // A second manifest calculation once marked a supplied skill absent. Record hashes and bytes,
