@@ -4,7 +4,7 @@ import { fixedClock } from "./clock.js";
 import { createGhCallPacer, ghExec, ghTextAsync, paceGhEntry } from "./github-transport.js";
 import { join } from "node:path";
 import { appendLedger } from "./ledger.js";
-import { escalate, splitConcatenatedJsonPages, type Escalation, type IssueGateway } from "./escalate.js";
+import { escalate, NEEDS_HUMAN_LABEL, splitConcatenatedJsonPages, type Escalation, type IssueGateway } from "./escalate.js";
 import type { LandFeedbackOpts } from "./feedback-landing.js";
 import { classifyGhFailure, isGhRateLimitError, readLedgerLines } from "./status.js";
 import { feedbackCaptured, feedbackDir, setFeedbackStatus, stageFeedbackCapture, type FeedbackEntry, type FeedbackOrigin } from "./feedback.js";
@@ -21,7 +21,7 @@ import { isTestRunner } from "./live-write-guard.js";
  * see the decision note in the PR that shipped this), folds them into the
  * counts+ages block the daily digest renders (digest.ts), and opens exactly
  * ONE `needs-human` escalation (the SHIPPED escalate() path, lib/escalate.ts)
- * per alert that is BOTH new (never escalated before) AND critical/high.
+ * per critical/high alert without an active escalation. Closed alerts retire their escalation.
  *
  * v1 (W1-T56, §7B): "an alert is MACHINE-ORIGIN FEEDBACK — it flows through
  * the §7B inbox, not a parallel loop." SURFACING (v0) becomes ACTING — the
@@ -35,7 +35,7 @@ import { isTestRunner } from "./live-write-guard.js";
  *
  * SCOPE FENCE (P20, MASTER-PLAN.md:466 — "the alert loop reviews and triages
  * but never fixes without a human per alert"): this module only reads GitHub,
- * opens issues, and writes `plan/feedback/` entries. It never dismisses an
+ * opens/closes escalation issues, and writes `plan/feedback/` entries. It never dismisses an
  * alert, never opens a fix PR itself, and never edits the repo. Turning a
  * feedback entry into a corrective task is `rmd triage` (W1-T41, already
  * shipped and origin-agnostic); auto-fixing under a ratified policy is
@@ -257,6 +257,8 @@ export interface AlertGateway {
   codeScanning(owner: string, repo: string): RawAlert[];
   dependabot(owner: string, repo: string): RawAlert[];
   secretScanning(owner: string, repo: string): RawAlert[];
+  /** Latest failed source reads; fail-soft empty lists are not evidence an alert closed. */
+  readFailures?: ReadonlyMap<AlertSource, string>;
 }
 
 export type CodeScanningReadFailureKind = "unauthorized" | "rate_limited" | "unavailable";
@@ -338,29 +340,41 @@ export function readCodeScanningAlerts(owner: string, repo: string, options: { i
  * never throws, never crashes the other two sources' reads.
  */
 export function ghAlertGateway(): AlertGateway {
-  function tryList<T>(args: string[]): T[] {
+  const readFailures = new Map<AlertSource, string>();
+  function tryList<T>(source: AlertSource, args: string[]): T[] {
     try {
       const raw = ghExec(args, { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
-      const parsed = JSON.parse(raw) as unknown;
-      return Array.isArray(parsed) ? (parsed as T[]) : [];
-    } catch {
+      const pages = splitConcatenatedJsonPages(raw);
+      if (pages.length === 0) throw new Error("GitHub returned no alert response");
+      const alerts = pages.flatMap((page) => {
+        const parsed = JSON.parse(page) as unknown;
+        if (!Array.isArray(parsed)) throw new Error("GitHub returned a non-array alert response");
+        return parsed as T[];
+      });
+      readFailures.delete(source);
+      return alerts;
+    } catch (error) {
+      readFailures.set(source, String(error));
       return [];
     }
   }
   return {
+    readFailures,
     codeScanning(owner, repo) {
       const result = readCodeScanningAlerts(owner, repo);
+      if (result.ok) readFailures.delete("code-scanning");
+      else readFailures.set("code-scanning", result.error);
       return result.ok ? result.alerts : [];
     },
     dependabot(owner, repo) {
-      return tryList<GhDependabotAlertJson>([
+      return tryList<GhDependabotAlertJson>("dependabot", [
         "api",
         `repos/${owner}/${repo}/dependabot/alerts`,
         "--paginate",
       ]).map(normalizeDependabotAlert);
     },
     secretScanning(owner, repo) {
-      return tryList<GhSecretScanningAlertJson>([
+      return tryList<GhSecretScanningAlertJson>("secret-scanning", [
         "api",
         `repos/${owner}/${repo}/secret-scanning/alerts`,
         "--paginate",
@@ -460,13 +474,83 @@ export function newCriticalAlerts(
   );
 }
 
-/** Every alert taskId the ledger already recorded an `escalation.issue_opened` line for. */
+/** Escalations remain active only until their newest retirement, independent of ledger read order. */
 export function priorEscalatedAlertIds(lines: Array<Record<string, unknown>>): Set<string> {
-  const ids = new Set<string>();
+  const opened = new Map<string, string>();
+  const retired = new Map<string, string>();
   for (const l of lines) {
-    if (l.step === "escalation.issue_opened" && typeof l.task_id === "string") ids.add(l.task_id);
+    if (typeof l.task_id !== "string") continue;
+    const target = l.step === "escalation.issue_opened" ? opened
+      : l.step === "ops.alert_escalation_retired" ? retired : undefined;
+    if (!target) continue;
+    const ts = typeof l.ts === "string" ? l.ts : "";
+    if (!target.has(l.task_id) || ts > target.get(l.task_id)!) target.set(l.task_id, ts);
   }
-  return ids;
+  return new Set([...opened].filter(([id, ts]) => !retired.has(id) || ts > retired.get(id)!).map(([id]) => id));
+}
+
+/** Escalation history for one repository's open alerts, under the bare ids the alert lane matches. */
+export function alertLaneHistory(
+  lines: Array<Record<string, unknown>>, open: RawAlert[], owner: string, repo: string,
+): Array<Record<string, unknown>> {
+  const bareIds = new Map(open.map((alert) => [repoAlertTaskId(owner, repo, alert), alertTaskId(alert)]));
+  return lines.flatMap((row) => {
+    if (row.step !== "escalation.issue_opened" && row.step !== "ops.alert_escalation_retired") return [row];
+    const taskId = typeof row.task_id === "string" ? bareIds.get(row.task_id) : undefined;
+    return taskId === undefined ? [] : [{ ...row, task_id: taskId }];
+  });
+}
+
+async function retireAlertEscalations(
+  owner: string, repo: string, deps: OpsPollDeps, lines: Array<Record<string, unknown>>, open: RawAlert[], readFailures: ReadonlyMap<AlertSource, string>,
+): Promise<void> {
+  if (readFailures.size > 0) {
+    console.warn("ops: alert escalation retirement skipped: alert read failed", [...readFailures]);
+    return;
+  }
+  // Older rows carry no repository; the open-issue listing below is this repository's, so it attributes them.
+  const escalationId = new RegExp(
+    `^alert-(?:${slugAlertRepoPart(owner)}-${slugAlertRepoPart(repo)}-)?(code-scanning|dependabot|secret-scanning)-(.+)$`,
+  );
+  const openIds = new Set(open.flatMap((alert) => [alertTaskId(alert), repoAlertTaskId(owner, repo, alert)]));
+  const retiredAt = new Map<string, string>();
+  for (const row of lines) {
+    if (row.step !== "ops.alert_escalation_retired" || typeof row.task_id !== "string") continue;
+    const ts = typeof row.ts === "string" ? row.ts : "";
+    if (!retiredAt.has(row.task_id) || ts > retiredAt.get(row.task_id)!) retiredAt.set(row.task_id, ts);
+  }
+  const candidates = lines.filter((row) => row.step === "escalation.issue_opened"
+    && typeof row.task_id === "string" && escalationId.test(row.task_id)
+    && typeof row.issue_url === "string" && !openIds.has(row.task_id)
+    && (!retiredAt.has(row.task_id) || (typeof row.ts === "string" ? row.ts : "") > retiredAt.get(row.task_id)!));
+  if (candidates.length === 0) return;
+  if (!deps.issues.listOpen || !deps.issues.closeWithComment) {
+    console.warn("ops: alert escalation retirement skipped: listOpen or closeWithComment unavailable");
+    return;
+  }
+  let openIssues: Set<string>;
+  try {
+    openIssues = new Set((await deps.issues.listOpen(NEEDS_HUMAN_LABEL)).map((issue) => issue.url));
+  } catch (error) {
+    console.warn("ops: alert escalation retirement skipped: listOpen failed", error);
+    return;
+  }
+  for (const row of candidates) {
+    const taskId = row.task_id as string, issueUrl = row.issue_url as string;
+    if (!openIssues.has(issueUrl)) continue;
+    const [, source, id] = escalationId.exec(taskId)!;
+    const reason = `Alert ${source} #${id} is no longer open, dismissed or fixed on GitHub; reopen to undo.`;
+    try {
+      await deps.issues.closeWithComment(issueUrl, reason);
+    } catch (error) {
+      console.warn(`ops: alert escalation retirement failed for ${issueUrl}`, error);
+      continue;
+    }
+    appendLedger(deps.ledgerPath, {
+      run_id: deps.runId, task_id: taskId, step: "ops.alert_escalation_retired", issue_url: issueUrl, reason,
+    });
+    openIssues.delete(issueUrl);
+  }
 }
 
 /** The ledger step {@link staleAlertFeedbackIds}'s dedup reads — one line per reconciled entry. */
@@ -619,19 +703,28 @@ export async function pollAlerts(owner: string, repo: string, deps: OpsPollDeps)
   const readLedger = deps.readLedger ?? readLedgerLines;
   const now = deps.now ? deps.now() : Date.now();
 
-  const open = [
-    ...deps.alerts.codeScanning(owner, repo),
-    ...deps.alerts.dependabot(owner, repo),
-    ...deps.alerts.secretScanning(owner, repo),
-  ].filter((a) => a.state === "open");
+  const readFailures = new Map<AlertSource, string>();
+  const open = ALERT_SOURCES.flatMap((source) => {
+    try {
+      const read = source === "code-scanning" ? deps.alerts.codeScanning.bind(deps.alerts)
+        : source === "dependabot" ? deps.alerts.dependabot.bind(deps.alerts) : deps.alerts.secretScanning.bind(deps.alerts);
+      return read(owner, repo);
+    } catch (error) {
+      console.warn(`ops: ${source} alert read failed`, error);
+      readFailures.set(source, String(error));
+      return [];
+    }
+  }).filter((a) => a.state === "open");
+  for (const [source, error] of deps.alerts.readFailures ?? []) readFailures.set(source, error);
 
   const summary = summarizeAlerts(open, now);
-  const prior = priorEscalatedAlertIds(readLedger(deps.ledgerPath));
+  const lines = readLedger(deps.ledgerPath);
+  const prior = priorEscalatedAlertIds(lines);
   const newCritical = newCriticalAlerts(open, prior, owner, repo);
 
   const escalated: Array<{ alert: RawAlert; issueUrl: string }> = [];
   const feedbackCreated: FeedbackEntry[] = [];
-  const reconciledPrior = priorReconciledAlertFeedbackIds(readLedger(deps.ledgerPath));
+  const reconciledPrior = priorReconciledAlertFeedbackIds(lines);
   const reconciled: string[] = [];
   if (!deps.dryRun) {
     for (const alert of newCritical) {
@@ -642,6 +735,7 @@ export async function pollAlerts(owner: string, repo: string, deps: OpsPollDeps)
       });
       escalated.push({ alert, issueUrl });
     }
+    await retireAlertEscalations(owner, repo, deps, lines, open, readFailures);
     for (const alert of open) {
       const id = alertFeedbackId(owner, repo, alert);
       if (feedbackCaptured(deps.root, id, deps.landingStateRoot)) continue;
@@ -688,7 +782,9 @@ export async function pollAlerts(owner: string, repo: string, deps: OpsPollDeps)
 
 
 function parseCodeScanningAlerts(raw: string, options: { includeAnalysisInstances?: boolean }): CodeScanningAlertsRead {
-  const pages = splitConcatenatedJsonPages(raw).map((chunk) => {
+  const chunks = splitConcatenatedJsonPages(raw);
+  if (chunks.length === 0) throw new Error("GitHub returned no code-scanning response");
+  const pages = chunks.map((chunk) => {
     const parsed = JSON.parse(chunk) as unknown;
     if (!Array.isArray(parsed)) throw new Error("GitHub returned a non-array code-scanning response");
     return parsed as GhCodeScanningAlertJson[];

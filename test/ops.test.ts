@@ -1,10 +1,18 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { test } from "node:test";
+import { dirname, join } from "node:path";
+import { test, type TestContext } from "node:test";
+import { runAlertLane } from "#src/lib/alert-lane.js";
+import { escalate } from "#src/lib/escalate.js";
+import { DECISION_RELEVANT_LEDGER_STEPS } from "#src/lib/ledger.js";
+import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
+import type { OpsPollDeps } from "#src/lib/ops.js";
+import { ghAlertGateway } from "#src/lib/ops.js";
+import { ghStubPath, pathWith } from "#test/helpers/gh-stub.js";
 import {
   alertFeedbackId,
+  alertLaneHistory,
   alertOriginId,
   alertTaskId,
   buildAlertEscalation,
@@ -488,4 +496,232 @@ test("digest renders '(no poll this window)' when rmd ops never ran inside the w
   const s = summarizeDigest([], "2026-07-01T00:00:00.000Z");
   assert.equal(s.alerts, undefined);
   assert.match(renderDigest(s), /alerts: \(no poll this window\)/);
+});
+
+function retirementFixture(t: TestContext) {
+  const root = ownedFixtureDir(t, "ops-retirement").dir;
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  const alerts = seededGateway().codeScanning("o", "r").filter((a) => a.severity === "critical");
+  const openIssues = new Set<string>();
+  const closed: Array<{ url: string; comment: string }> = [];
+  let created = 0;
+  const issues: IssueGateway = {
+    create: () => {
+      const url = `https://github.com/o/r/issues/${++created}`;
+      openIssues.add(url);
+      return url;
+    },
+    listOpen: (label) => {
+      assert.equal(label, "needs-human");
+      return [...openIssues].map((url, index) => ({ number: index + 1, url }));
+    },
+    closeWithComment: (url, comment) => {
+      closed.push({ url, comment });
+      openIssues.delete(url);
+    },
+  };
+  const deps: OpsPollDeps = {
+    alerts: {
+      codeScanning: () => alerts.filter((a) => a.source === "code-scanning"),
+      dependabot: () => alerts.filter((a) => a.source === "dependabot"),
+      secretScanning: () => alerts.filter((a) => a.source === "secret-scanning"),
+    },
+    issues, root, landingStateRoot: root, ledgerPath: join(root, "ledger.ndjson"), runId: "OPS-RETIRE",
+  };
+  const lines = (): Array<Record<string, unknown>> => existsSync(deps.ledgerPath)
+    ? readFileSync(deps.ledgerPath, "utf8").trim().split("\n").map((line) => JSON.parse(line)) : [];
+  const poll = (dryRun = false) => {
+    t.mock.timers.tick(1000);
+    return pollAlerts("o", "r", { ...deps, dryRun });
+  };
+  return { alerts, openIssues, closed, deps, lines, poll, created: () => created };
+}
+
+test("a closed alert's escalation is retired and an open alert's escalation stays open in the same poll", async (t) => {
+  const f = retirementFixture(t);
+  f.alerts.push(normalizeDependabotAlert(DEPENDABOT_RAW[0]), normalizeSecretScanningAlert(SECRET_SCANNING_RAW[0]));
+  await f.poll();
+  const unrelated = escalate({ ...buildAlertEscalation(f.alerts[0], "o", "r"), taskId: "W1-T999" }, f.deps);
+  f.alerts[0].state = "fixed";
+  f.alerts[2].state = "resolved";
+  await f.poll();
+  assert.deepEqual(f.closed.map((issue) => issue.url), ["https://github.com/o/r/issues/1", "https://github.com/o/r/issues/3"]);
+  assert.deepEqual([...f.openIssues], ["https://github.com/o/r/issues/2", unrelated]);
+  assert.match(f.closed[0].comment, /alert code-scanning #5 is no longer open.*dismissed or fixed on GitHub.*reopen to undo/i);
+  assert.match(f.closed[1].comment, /alert secret-scanning #3/i);
+  const retired = f.lines().filter((row) => row.step === "ops.alert_escalation_retired");
+  assert.deepEqual(retired.map((row) => row.task_id), ["alert-o-r-code-scanning-5", "alert-o-r-secret-scanning-3"]);
+  assert.equal(retired[0].issue_url, f.closed[0].url);
+  assert.equal(retired[0].reason, f.closed[0].comment);
+  assert.ok(DECISION_RELEVANT_LEDGER_STEPS.has("ops.alert_escalation_retired"));
+});
+
+test("an escalation recorded before ids named the repository retires only from its own repository's poll", async (t) => {
+  const f = retirementFixture(t);
+  const own = "https://github.com/o/r/issues/41", other = "https://github.com/o/second/issues/7";
+  f.openIssues.add(own);
+  const rows = [
+    ["alert-code-scanning-9", own], ["alert-code-scanning-9", other], ["alert-o-second-code-scanning-9", other],
+  ].map(([task_id, issue_url]) => JSON.stringify({ ts: new Date(0).toISOString(), step: "escalation.issue_opened", task_id, issue_url }));
+  writeFileSync(f.deps.ledgerPath, `${rows.join("\n")}\n`);
+  f.alerts.push({ ...f.alerts[0], id: "9" });
+  await f.poll();
+  assert.equal(f.closed.length, 0, "alert 9 is still open here");
+  f.alerts[1].state = "fixed";
+  await f.poll();
+  assert.deepEqual(f.closed.map((issue) => issue.url).sort(), ["https://github.com/o/r/issues/2", own]);
+});
+
+test("a retirement happens once across repeated polls and a dry run closes nothing", async (t) => {
+  const f = retirementFixture(t);
+  await f.poll();
+  f.alerts[0].state = "dismissed";
+  const before = readFileSync(f.deps.ledgerPath, "utf8");
+  await f.poll(true);
+  assert.equal(readFileSync(f.deps.ledgerPath, "utf8"), before);
+  assert.deepEqual(f.closed, []);
+  await f.poll();
+  // Even a stale issue listing cannot repeat a ledgered retirement.
+  f.openIssues.add("https://github.com/o/r/issues/1");
+  await f.poll();
+  assert.equal(f.closed.length, 1);
+  assert.equal(f.lines().filter((row) => row.step === "ops.alert_escalation_retired").length, 1);
+});
+
+test("a reopened alert whose escalation was retired is escalated again once", async (t) => {
+  const f = retirementFixture(t);
+  await f.poll();
+  f.alerts[0].state = "fixed";
+  await f.poll();
+  assert.equal(f.closed.length, 1);
+  f.alerts[0].state = "open";
+  assert.equal((await f.poll()).escalated.length, 1);
+  assert.equal((await f.poll()).escalated.length, 0);
+  assert.equal(f.created(), 2);
+  assert.deepEqual([...f.openIssues], ["https://github.com/o/r/issues/2"]);
+  f.openIssues.add("https://github.com/o/r/issues/1");
+  f.alerts[0].state = "fixed";
+  await f.poll();
+  assert.deepEqual(f.closed.map((issue) => issue.url), ["https://github.com/o/r/issues/1", "https://github.com/o/r/issues/2"]);
+  assert.deepEqual([...f.openIssues], ["https://github.com/o/r/issues/1"], "a prior retirement still covers its old issue row");
+});
+
+test("an open alert escalation is never opened twice across polls", async (t) => {
+  const f = retirementFixture(t);
+  f.alerts.push(normalizeDependabotAlert(DEPENDABOT_RAW[0]));
+  const lane = () => runAlertLane(f.alerts, { actSeverities: [], criticalPaths: {} }, {
+    ledgerPath: f.deps.ledgerPath, runId: "ALERT-LANE",
+    readLedger: () => alertLaneHistory(f.lines(), f.alerts, "o", "r"),
+    escalate: async (alert) => escalate(buildAlertEscalation(alert, "o", "r"), f.deps),
+    dispatch: async () => { assert.fail("critical alerts must escalate"); },
+  });
+  await f.poll();
+  assert.equal((await lane()).skippedDuplicateEscalate.length, 2);
+  assert.equal((await f.poll()).escalated.length, 0);
+  f.alerts[0].state = "fixed";
+  f.alerts[1].state = "dismissed";
+  await f.poll();
+  assert.equal(f.closed.length, 2);
+  f.alerts[0].state = "open";
+  f.alerts[1].state = "open";
+  t.mock.timers.tick(1000);
+  assert.equal((await lane()).escalated.length, 2);
+  assert.equal((await f.poll()).escalated.length, 0);
+  assert.equal((await lane()).skippedDuplicateEscalate.length, 2);
+  assert.equal(f.created(), 4);
+});
+
+test("alert retirement refuses failed reads, missing capabilities, and failed closures, then retries", async (t) => {
+  for (const failure of ["listOpen", "missing-list", "missing-close", "alert-read", "close", "not-listed"] as const) {
+    await t.test(failure, async (t) => {
+      const f = retirementFixture(t);
+      await f.poll();
+      f.alerts[0].state = "fixed";
+      const listOpen = f.deps.issues.listOpen, close = f.deps.issues.closeWithComment;
+      const codeScanning = f.deps.alerts.codeScanning;
+      const warnings: unknown[][] = [];
+      t.mock.method(console, "warn", (...args: unknown[]) => warnings.push(args));
+      if (failure === "listOpen") f.deps.issues.listOpen = () => { throw new Error("issue read unavailable"); };
+      if (failure === "missing-list") delete f.deps.issues.listOpen;
+      if (failure === "missing-close") delete f.deps.issues.closeWithComment;
+      if (failure === "alert-read") f.deps.alerts.codeScanning = () => { throw new Error("alert read unavailable"); };
+      if (failure === "close") f.deps.issues.closeWithComment = () => { throw new Error("closure unavailable"); };
+      if (failure === "not-listed") f.deps.issues.listOpen = () => [];
+      await f.poll();
+      assert.deepEqual(f.closed, []);
+      assert.equal(f.lines().filter((row) => row.step === "ops.alert_escalation_retired").length, 0);
+      if (failure !== "not-listed") assert.match(warnings.flat().join(" "), /unavailable|failed/);
+      f.deps.issues.listOpen = listOpen;
+      f.deps.issues.closeWithComment = close;
+      f.deps.alerts.codeScanning = codeScanning;
+      await f.poll();
+      assert.equal(f.closed.length, 1);
+    });
+  }
+});
+
+test("the production alert gateway preserves escalations on failed or malformed reads and retires after recovery", async (t) => {
+  for (const source of ["code-scanning", "dependabot", "secret-scanning"] as const) {
+    for (const output of ["exit 1", "printf '%s' '{}'", "printf '%s' '['", "exit 0"]) {
+      await t.test(`${source}: ${output}`, async (t) => {
+        const f = retirementFixture(t);
+        await f.poll();
+        const bin = ghStubPath(`#!/bin/sh\ncase "$2" in\n  */${source}/alerts) ${output} ;;\n  *) printf '%s' '[]' ;;\nesac\n`);
+        t.after(() => rmSync(dirname(bin), { recursive: true, force: true }));
+        const savedPath = process.env.PATH;
+        process.env.PATH = pathWith(bin);
+        t.after(() => { process.env.PATH = savedPath; });
+        const warnings: unknown[][] = [];
+        t.mock.method(console, "warn", (...args: unknown[]) => warnings.push(args));
+        f.deps.alerts = ghAlertGateway();
+        await f.poll();
+        assert.deepEqual(f.closed, []);
+        assert.equal(f.lines().filter((row) => row.step === "ops.alert_escalation_retired").length, 0);
+        assert.match(warnings.flat().join(" "), /alert read failed/);
+        assert.equal(f.deps.alerts.readFailures?.has(source), true);
+        const recoveryBin = ghStubPath("#!/bin/sh\nprintf '%s' '[][]'\n");
+        t.after(() => rmSync(dirname(recoveryBin), { recursive: true, force: true }));
+        process.env.PATH = pathWith(recoveryBin);
+        await f.poll();
+        assert.equal(f.deps.alerts.readFailures?.size, 0);
+        assert.equal(f.closed.length, 1);
+      });
+    }
+  }
+});
+
+test("alert escalation dedup uses newest ledger timestamps rather than union read order", () => {
+  const opened = { task_id: "alert-code-scanning-5", step: "escalation.issue_opened", ts: "2026-12-17T01:00:00.000Z" };
+  const retired = { ...opened, step: "ops.alert_escalation_retired", ts: "2026-12-17T02:00:00.000Z" };
+  const reopened = { ...opened, ts: "2026-12-17T03:00:00.000Z" };
+  for (const rows of [[opened, retired], [retired, opened]]) {
+    assert.deepEqual([...priorEscalatedAlertIds(rows)], []);
+  }
+  for (const rows of [[opened, retired, reopened], [reopened, retired, opened]]) {
+    assert.deepEqual([...priorEscalatedAlertIds(rows)], [opened.task_id]);
+  }
+});
+
+test("paginated production alert reads keep every source's still-open escalation", async (t) => {
+  const f = retirementFixture(t);
+  f.alerts.push(normalizeDependabotAlert(DEPENDABOT_RAW[0]), normalizeSecretScanningAlert(SECRET_SCANNING_RAW[0]));
+  await f.poll();
+  const bin = ghStubPath(`#!/bin/sh
+case "$2" in
+  */code-scanning/alerts) printf '%s' '[]${JSON.stringify([CODE_SCANNING_RAW[0]])}' ;;
+  */dependabot/alerts) printf '%s' '[]${JSON.stringify([DEPENDABOT_RAW[0]])}' ;;
+  */secret-scanning/alerts) printf '%s' '[]${JSON.stringify(SECRET_SCANNING_RAW)}' ;;
+  *) exit 1 ;;
+esac
+`);
+  t.after(() => rmSync(dirname(bin), { recursive: true, force: true }));
+  const savedPath = process.env.PATH;
+  process.env.PATH = pathWith(bin);
+  t.after(() => { process.env.PATH = savedPath; });
+  f.deps.alerts = ghAlertGateway();
+  const result = await f.poll();
+  assert.equal(result.summary.totalOpen, 3);
+  assert.equal(result.escalated.length, 0);
+  assert.deepEqual(f.closed, []);
+  assert.equal(f.openIssues.size, 3);
 });

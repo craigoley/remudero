@@ -801,13 +801,13 @@ import { mainCeilingLogReducer, mainRepairRecordsFromLedger, mainRepairMergesBri
 import { emailChannel, imessageChannel, notify, renderEscalationPing, type NotifyChannel } from "./lib/notify.js";
 import {
   alertOriginId,
+  alertLaneHistory,
   alertTaskId,
   buildAlertEscalation,
   ghAlertGateway,
   pollAlerts,
   readCodeScanningAlerts,
   renderAlertsSummary,
-  repoAlertTaskId,
   type AlertGateway,
 } from "./lib/ops.js";
 import { reconcileCodeqlQualityProposals, reconcileCodeqlSecurityProposals } from "./lib/codeql-quality-intake.js";
@@ -41438,13 +41438,7 @@ export async function alertFixCommand(rest: string[], deps: AlertFixCommandDeps 
     return 0;
   }
 
-  const escalationIds = new Map(open.map((alert) => [repoAlertTaskId(owner, repo, alert), alertTaskId(alert)]));
-  // The lane matches bare alert ids. Give it escalation history for its target only.
-  const history = (await readLiveLedgerRowsOffLoop(ledgerPath)).flatMap((row) => {
-    if (row.step !== "escalation.issue_opened") return [row];
-    const taskId = typeof row.task_id === "string" ? escalationIds.get(row.task_id) : undefined;
-    return taskId === undefined ? [] : [{ ...row, task_id: taskId }];
-  });
+  const history = alertLaneHistory(await readLiveLedgerRowsOffLoop(ledgerPath), open, owner, repo);
   const result = await runAlertLane(open, policy, {
     ledgerPath,
     runId,

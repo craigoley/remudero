@@ -19723,6 +19723,9 @@ export interface FixDispatchHoldOptions {
   onProgress?: (progress: FixProgressResult) => void;
   /** W1-T13750: the stuck-state registry's probe for a cause it names (task catalog unreadable: ops-<outcome>). */
   causeProbe?: SweepDeps["fixDispatchCauseProbe"];
+  /** W1-T17242: whether a CI run for this PR's head is live now; `undefined` when it cannot be read. Asked only for a hold
+   *  whose refusal named a live run. */
+  liveCiRun?: () => boolean | undefined | Promise<boolean | undefined>;
 }
 
 /** The synchronous reader never starts a judge; the async sweep records its verdict for later readers. */
@@ -19784,6 +19787,9 @@ const FIX_ADMISSION_MEMORY_CAUSE = /^fix dispatch refused: worker admission refu
 export function fixDispatchMemoryCause(cause: string): boolean {
   return FIX_ADMISSION_MEMORY_CAUSE.test(cause);
 }
+
+/** W1-T17242: {@link recheckFixDispatch}'s refusal of a round whose head still has a CI run live, as {@link dispatchFailureCause} reads it. */
+const FIX_LIVE_CI_RUN_CAUSE = /^fix dispatch refused: a CI run for <sha> is queued or in progress$/;
 
 function fixDispatchSuccess(row: Record<string, unknown>, pr: OpenPrView): boolean {
   if (isProofAmendmentIdentityRow(row)) return false;
@@ -19898,6 +19904,11 @@ function* fixDispatchHoldAtHeadSteps(
   } else if (cause.startsWith("preservation:") && typeof last.worktree_path === "string") {
     if (!ownerWorktreeExists(last.worktree_path) ||
         (yield* step(() => ownerReclaimable?.(pr, last))) === true) return undefined;
+  } else if (options.liveCiRun && FIX_LIVE_CI_RUN_CAUSE.test(cause)) {
+    // W1-T17242: the run that refused the round is the thing to wait for, not a delay derived from past waits.
+    const live = yield* step(() => options.liveCiRun!());
+    if (live === false) return undefined;
+    if (live === true) probe = "present";
   } else if (options.causeProbe && (memoryCause || fixDispatchRefusalClass(cause) !== undefined)) {
     // W1-T13750: a registered cause reads its probe as fleet-held does: a clear read lifts the hold at this head.
     const read = yield* step(() => options.causeProbe!(cause));
@@ -28138,7 +28149,8 @@ async function runSweepPinned(
         }
         return dispatchFleetHold;
       },
-      onProgress: progress => dispatchCauseProgress.set(pr.prNumber, progress), causeProbe: deps.fixDispatchCauseProbe };
+      onProgress: progress => dispatchCauseProgress.set(pr.prNumber, progress), causeProbe: deps.fixDispatchCauseProbe,
+      ...(deps.refreshCiRunForHead ? { liveCiRun: () => deps.refreshCiRunForHead!(pr) } : {}) };
     if (!deps.dryRun) {
       opts.judge = deps.fixProgressJudge;
       opts.record = row => appendLine(deps.ledgerPath, { run_id: deps.runId, task_id: pr.taskId ?? "SWEEP", ...row });
@@ -35723,6 +35735,7 @@ async function runSweepPinned(
         bodySha256: carriesTaskTrailer(pr) ? undefined : prBodyDigest(pr.body) });
       const hold = await fixDispatchHoldAtHeadAsync(pr, rows, existsSync, deps.fixOwnerReclaimableAtHold, {
         nowMs: deps.now?.() ?? systemClock.now(), causeProbe: deps.fixDispatchCauseProbe,
+        ...(deps.refreshCiRunForHead ? { liveCiRun: () => deps.refreshCiRunForHead!(pr) } : {}),
         fleetHold: deps.fixDispatchFleetHold,
       });
       const disposed = rows.findLast(row => row.step === "sweep.disposed" && row.pr_number === pr.prNumber && row.head_sha === pr.headSha);
