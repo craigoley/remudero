@@ -1772,6 +1772,12 @@
       "grepHint": "W1-T16237 acceptance provenance"
     },
     {
+      "path": "docs/research/w1-t16365-task-record.md",
+      "title": "W1-T16365 task-record retrieval",
+      "summary": "W1-T16365 authoritative task record: `craigoley/remudero-ops`,",
+      "grepHint": "W1-T16365 task-record retrieval"
+    },
+    {
       "path": "docs/research/w1-t9071-sandbox-recycle-action-failure.md",
       "title": "W1-T9071 sessions-action test failure in the sandbox",
       "summary": "CAUSE: `rsync` was missing from the sandbox's `PATH`. The action printed `codex-sessions-to-data-disk: FAILED: copy into <fixture>/data-disk/codex-sessions` an…",
