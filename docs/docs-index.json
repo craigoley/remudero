@@ -800,6 +800,12 @@
       "grepHint": "mkdtemp-callsite-check.mjs comment forensics"
     },
     {
+      "path": "docs/forensics/mount-exploration-never-explores.md",
+      "title": "Mount exploration resumed after the loader fix",
+      "summary": "The ledger extract records 16 explorations after the loader fix, 14 from the run child. Strip-only errors ceased, and five sweep timeouts followed.",
+      "grepHint": "Mount exploration resumed after the loader fix"
+    },
+    {
       "path": "docs/forensics/mount-headroom-sweep.md",
       "title": "mount-headroom-sweep.mjs comment forensics",
       "summary": "The measured incidents, design arguments and rejected alternatives that were removed from",
