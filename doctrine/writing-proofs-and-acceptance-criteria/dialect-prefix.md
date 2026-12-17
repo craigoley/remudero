@@ -1,8 +1,10 @@
-- **EVERY proof needs a dialect prefix — `unit test:`, `grep:`, or `grep-absent:`. A bare title is PROSE and never
+- **EVERY proof needs a dialect prefix — `unit test:` or `grep:`. A bare title is PROSE and never
   executes.** `rmd check-proof` refuses it in as many words: *"a proof with no dialect prefix at all
   is prose and never executes."* It does not fail loudly; it silently contributes nothing and the
   verdict lands CAPPED at `proof_exec: 0/N`, which will not arm auto-merge. #1194 posted 0/3 that
   way, and **#1189 MERGED at 2/4** — only its two `grep:` proofs ever ran, and nothing said so.
+  `grep-absent: <pattern> in <path>` is the third prefix the executor runs, beside those two: it
+  passes when the pattern is gone from that path, so it is the form a removal's proof takes.
   Write `unit test: <exact-title substring>`: the prefix is required; `test/foo.test.ts::title`
   feeds the whole string to `--test-name-pattern`. In a **plan shard** use ONLY the pure-path form
   `unit test: test/foo.test.ts`: `judgeCriterion`'s `not_yet_built` carve-out has four conditions not two
