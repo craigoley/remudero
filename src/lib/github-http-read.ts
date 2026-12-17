@@ -180,20 +180,22 @@ function ghExecError(args: readonly string[], stdout: string, stderr: string): E
 
 /** Resolve before sending credentials; check the raw path before URL normalization can erase traversal. */
 function resolveGithubReadUrl(path: string, args: readonly string[], stdout = "", paged = false): URL {
-  let url: URL | undefined;
+  const refusal = (reason: string): Error =>
+    Object.assign(ghExecError(args, stdout, `gh: ${reason}\n`), { name: "GithubHttpReadPathError" });
+  const unsafe = "in-process read refused an unsafe API path";
+  // No control character, space or backslash: the URL parser drops tabs and newlines and reads `\` as `/`,
+  // so any of them can hide a `..` or a host from the checks below.
+  if (!/^[\x21-\x5b\x5d-\u{10ffff}]*$/u.test(path)) throw refusal(unsafe);
+  let url: URL;
   try {
     url = new URL(path, `${origin}/`);
-  } catch {
-    url = undefined;
+  } catch (err) {
+    throw refusal(`${unsafe}: ${(err as Error).message}`);
   }
-  const rawPath = path.split(/[?#]/, 1)[0]!;
-  if (url === undefined || url.origin !== origin || path.includes("\\") ||
-      /^[^/]*@|(?:^|\/)\.\.(?:\/|$)|%(?:2e|2f)/i.test(rawPath)) {
-    const reason = paged && url?.origin !== origin
-      ? `in-process paged read was given a next page on another host: ${url?.host ?? "unreadable"}`
-      : "in-process read refused an unsafe API path";
-    throw Object.assign(ghExecError(args, stdout, `gh: ${reason}\n`), { name: "GithubHttpReadPathError" });
+  if (url.origin !== origin) {
+    throw refusal(paged ? `in-process paged read was given a next page on another host: ${url.host}` : unsafe);
   }
+  if (/^[^/]*@|(?:^|\/)\.\.(?:\/|$)|%(?:2e|2f)/i.test(path.split(/[?#]/, 1)[0]!)) throw refusal(unsafe);
   return url;
 }
 

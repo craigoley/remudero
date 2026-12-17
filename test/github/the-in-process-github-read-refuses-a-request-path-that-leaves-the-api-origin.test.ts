@@ -36,9 +36,11 @@ test("W1-T17164 a request path that resolves off the API origin is refused befor
     "attacker@example/collect", "attacker@example", "../repos/o/r", "repos/../o/r", "repos/o/..",
     "repos/o/..?page=2", "repos/o/..#next", "repos/%2e/o/r", "repos/%2E%2e/o/r",
     "repos/o%2fr/issues", "repos/o%2Fr/issues", "http://[invalid",
+    // The URL parser drops these characters, so each of these would otherwise resolve as a `..` traversal.
+    "repos/.\t./o/r", "repos/.\n./o/r", "\u0001../repos/o/r", " ../repos/o/r",
   ];
   for (const path of paths) {
-    await t.test(path, async () => {
+    await t.test(JSON.stringify(path), async () => {
       const args = ["api", path];
       await assert.rejects(githubHttpRead({ args, path, include: false }, TOKEN), { name: "GithubHttpReadPathError" });
       const parsed = parseGhApiRead(args);
@@ -56,8 +58,9 @@ test("W1-T17164 a next link on another origin is refused", async (t) => {
     "https://api.github.com@attacker.example/collect", "//attacker.example/collect",
     "https://api.github.com/repos/../collect", "https://api.github.com/repos/%2e/collect",
     "https://api.github.com/repos/o%2Fr", "https://api.github.com/repos\\collect",
+    "https://api.github.com/repos/.\t./collect", "https://[invalid",
   ]) {
-    await t.test(next, async (t) => {
+    await t.test(JSON.stringify(next), async (t) => {
       const server = apiServer(t, () => next);
       let before = 0;
       let after = 0;
@@ -71,16 +74,24 @@ test("W1-T17164 a next link on another origin is refused", async (t) => {
   }
 });
 
+test("W1-T17164 a path with an unencoded non-ASCII character still fetches, percent-encoded", async (t) => {
+  const server = apiServer(t, () => "unused");
+  await githubHttpRead(parseGhApiRead(["api", "repos/o/r/contents/é.md"])!, TOKEN);
+  assert.deepEqual(server.requests, [{ url: "/repos/o/r/contents/%C3%A9.md", authorization: `token ${TOKEN}` }]);
+});
+
 test("W1-T17164 an ordinary API path and same-origin next link still fetch", async (t) => {
   const paths = [
     "repos/o/r", PATH,
     `repos/o/r/pulls?head=${encodeURIComponent("o:remudero/x")}`,
     `repos/o/r/commits?path=${encodeURIComponent("src/a.ts")}`,
     `search/issues?q=${encodeURIComponent("repo:o/r")}`,
+    "repos/o/r/compare/main...topic~1", "repos/o/r/labels?name=[a]|b^c",
   ];
   for (const origin of ["https://api.github.com", "https://github-api.example:8443"]) {
     for (const path of paths) {
       await t.test(`${origin}/${path}`, async (t) => {
+        assert.equal(parseGhApiRead(["api", path])?.path, path, "the in-process client sends this path");
         const nextPath = `${path}${path.includes("?") ? "&" : "?"}page=2`;
         const server = apiServer(t, (origin) => `${origin}/${nextPath}`, origin);
         const single = await githubHttpRead(parseGhApiRead(["api", path])!, TOKEN);
