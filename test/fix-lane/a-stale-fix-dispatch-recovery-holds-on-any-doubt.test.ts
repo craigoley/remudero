@@ -4,7 +4,7 @@ import fs, { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFil
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { pathToFileURL } from "node:url";
 import { gzipSync } from "node:zlib";
 import { test, type TestContext } from "node:test";
 import * as recovery from "#src/lib/stale-fix-dispatch-recovery.js";
@@ -18,6 +18,7 @@ import {
   type StaleFixDispatchFacts,
 } from "#src/lib/stale-fix-dispatch-recovery.js";
 import { readPrOwnerLedgerProjection } from "#src/lib/pr-owner-ledger.js";
+import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 const HEAD = "a".repeat(40);
 const HEAD_PLUS_ONE = "b".repeat(40);
@@ -283,11 +284,11 @@ fs.opendirSync = (...args) => args[0] === "/proc" ? { readSync: () => entries.sh
 fs.readlinkSync = (...args) => args[0] !== "/proc/4243/cwd" ? readlinkSync(...args) : ${cwd === "inside" ? '"/owner/src"' : "denied()"};
 fs.readFileSync = (...args) => args[0] === "/proc/4243/status" ? denied() : readFileSync(...args);
 syncBuiltinESMExports();
-const { prOwnerRecoverPorts } = await import(${JSON.stringify(new URL("../../src/run-task.ts", import.meta.url).href)});
+const { prOwnerRecoverPorts } = await import(${JSON.stringify(pathToFileURL(join(REPO_ROOT, "src", "run-task.ts")).href)});
 const ports = prOwnerRecoverPorts("acme/widgets", { ledgerPath: ${JSON.stringify(join(dir, "state", "ledger.ndjson"))}, root: ${JSON.stringify(dir)} });
 fs.writeFileSync(${JSON.stringify(join(dir, "census.json"))}, JSON.stringify(await ports.cwdCensus("/owner")));
 `);
-  execFileSync(process.execPath, ["--import", "tsx", script], { cwd: fileURLToPath(new URL("../../", import.meta.url)), stdio: "pipe" });
+  execFileSync(process.execPath, ["--import", "tsx", script], { cwd: REPO_ROOT, stdio: "pipe" });
   return JSON.parse(readFileSync(join(dir, "census.json"), "utf8")) as StaleFixDispatchFacts["cwdCensus"];
 }
 
