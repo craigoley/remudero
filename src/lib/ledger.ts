@@ -953,6 +953,7 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   // impl-EV: ops.ts's `priorReconciledAlertFeedbackIds` counts these to decide whether an
   // alert-feedback entry was already closed; the local entry stays `new`, so the line IS the dedup.
   "ops.feedback_reconciled",
+  "ops.alert_escalation_retired",
   "ops.alert_poll",
   "ops.alert_inbox",
   "inbox.drafted",
