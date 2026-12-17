@@ -211,7 +211,7 @@ const workerProofIo = {
 };
 
 type FixPreflightRefusal = { reason: "typecheck-red" | "affected-suite-red"; detail: string };
-type FixPreflightResult = { unconfirmed?: string[]; reapplicable_heads?: string[] } & (
+type FixPreflightResult = { unconfirmed?: string[]; reapplicable_heads?: string[]; main_paths_left_to_ci?: number } & (
   { outcome: "passed"; suites: number } | { outcome: "skipped"; reason: string }
   | { outcome: "head-moved"; moved_head_sha: string; reason: string; suites_ran: number }
   | { outcome: "partial"; reason: string; suites_selected: number; suites_ran: number; first_left_to_ci: string }
@@ -260,6 +260,30 @@ export function rankFixSuites(suites: readonly string[], changed: ReadonlySet<st
   return [...suites].sort((a, b) => tier(a) - tier(b) || (tier(a) === 2 ? cost(a) - cost(b) : 0) || (a < b ? -1 : a > b ? 1 : 0));
 }
 
+type FixRoundPaths = { own: string[]; tests: string[]; fromMain: number };
+
+/** W1-T17260: split a round's changed paths into the ones it must answer for and the ones main brought. A conflict round ends
+ *  in a merge of main, so its start-to-head diff also holds every file main landed since the branch was cut; main's own CI
+ *  answered for those. The round keeps each path the merge leaves different from main, and each path the pull request had
+ *  already edited (taking main's side can lose that edit). `tests` are the pull request's own suites among the rest: they ran
+ *  against the old main only. No merge, or a merge of something that is not on origin/main, keeps every path. */
+export async function fixRoundOwnPaths(
+  git: (args: string[]) => Promise<string>, start: string, head: string, changed: readonly string[],
+): Promise<FixRoundPaths> {
+  const all = { own: [...changed], tests: [], fromMain: 0 };
+  const merge = (await git(["rev-list", "--first-parent", "--merges", "--parents", "-n", "1", `${start}..${head}`])).trim().split(" ");
+  const merged = merge[2];
+  if (merged === undefined) return all;
+  // Exit 1 is "not an ancestor"; an unreadable ancestry keeps every path too, so doubt runs more suites, never fewer.
+  if (!(await git(["merge-base", "--is-ancestor", merged, "origin/main"]).then(() => true, () => false))) return all;
+  const names = async (from: string, to: string) =>
+    (await git(["diff", "--name-only", "--no-renames", "-z", from, to])).split("\0").filter(Boolean);
+  const pullRequest = new Set(await names((await git(["merge-base", start, merged])).trim(), start));
+  const unlikeMain = new Set(await names(merged, head));
+  const own = changed.filter(path => unlikeMain.has(path) || pullRequest.has(path));
+  return { own, tests: [...pullRequest].filter(path => /^test\/.*\.test\.ts$/.test(path)), fromMain: changed.length - own.length };
+}
+
 /** Select changed suites and importers of the diff, traversing only through test helpers. */
 export function fixAffectedSuites(root: string, tracked: string, changed: string[]): string[] {
   const files = new Map<string, string>();
@@ -296,6 +320,15 @@ export function fixAffectedSuites(root: string, tracked: string, changed: string
   }
   const suites = [...new Set([...affected, ...readers])].filter(path => /^test\/.*\.test\.ts$/.test(path) && files.has(path));
   return rankFixSuites(suites, changedSet, readers, fixSuiteCosts(root));
+}
+
+/** W1-T17260: the suites a round runs, in order: the pull request's own suites that main's new code reaches (no CI has run
+ *  them on this merge), then what the round's own paths reach. */
+export function fixRoundSuites(root: string, tracked: string, changed: string[], round: FixRoundPaths): string[] {
+  const reached = round.own.length === 0 ? [] : fixAffectedSuites(root, tracked, round.own);
+  if (round.fromMain === 0 || round.tests.length === 0) return reached;
+  const onMainsCode = fixAffectedSuites(root, tracked, changed).filter(suite => round.tests.includes(suite) && !reached.includes(suite));
+  return [...onMainsCode, ...reached];
 }
 
 function passedFixTests(tap: string): Set<string> {
@@ -379,6 +412,7 @@ async function checkFixRoundPreflight(worktree: string, start: string, head: str
   let selected: readonly string[] = [];
   let ran = 0;
   let completed = 0;
+  let fromMain = 0;
   const cleanHeads = new Set<string>();
   const movedHead = async (): Promise<Extract<FixPreflightResult, { outcome: "head-moved" }> | undefined> => {
     try {
@@ -403,12 +437,17 @@ async function checkFixRoundPreflight(worktree: string, start: string, head: str
       return undefined;
     }
   };
-  const confirmationFields = () => ({ ...(unconfirmed.length > 0 ? { unconfirmed } : {}),
+  const confirmationFields = () => ({ ...(fromMain > 0 ? { main_paths_left_to_ci: fromMain } : {}),
+    ...(unconfirmed.length > 0 ? { unconfirmed } : {}),
     ...(cleanHeads.size > 0 ? { reapplicable_heads: [...cleanHeads] } : {}) });
   try {
     const changed = (await git(worktree, ["diff", "--name-only", "--no-renames", "-z", start, head, "--", "src", "scripts", "bin", "test"]))
       .split("\0").filter(path => /\.(?:ts|mts|mjs|js|cjs)$/.test(path));
-    if (changed.length === 0) return typecheckSkip ?? { outcome: "passed", suites: 0 };
+    const round = await fixRoundOwnPaths(args => git(worktree, args), start, head, changed);
+    fromMain = round.fromMain;
+    if (changed.length === 0 || (round.own.length === 0 && round.tests.length === 0)) {
+      return { ...(typecheckSkip ?? { outcome: "passed", suites: 0 }), ...confirmationFields() };
+    }
     const root = scratch = await mkdtemp(join(tmpdir(), "rmd-fix-preflight-"));
     const modules = await realpath(join(worktree, "node_modules"));
     const checkout = async (name: string, sha: string) => {
@@ -422,7 +461,7 @@ async function checkFixRoundPreflight(worktree: string, start: string, head: str
     };
     const candidate = await checkout("head", head);
     const tracked = await git(candidate, ["ls-files", "-z", "--", "src", "scripts", "bin", "test"]);
-    const suites = fixAffectedSuites(candidate, tracked, changed);
+    const suites = fixRoundSuites(candidate, tracked, changed, round);
     if (suites.length > 0) onSuitesStart(suites.length);
     selected = suites;
     let baseline: string | undefined;
