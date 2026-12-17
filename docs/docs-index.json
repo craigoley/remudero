@@ -1412,6 +1412,12 @@
       "grepHint": "Plan task move: offer path and ceilings"
     },
     {
+      "path": "docs/recon/review-finding-anchor-category-dedup.md",
+      "title": "Review finding identity and anchor/category dedup across modules",
+      "summary": "Finding receipts, cross-round lineage, fix-progress anchors and cross-task classes answer different identity questions.",
+      "grepHint": "Review finding identity and anchor/category dedup across modules"
+    },
+    {
       "path": "docs/recon/rmd-instance-registry-has-two-meanings.md",
       "title": "`RMD_INSTANCE_REGISTRY` has two meanings",
       "summary": "Snapshot: `origin/main` at `1438f25d780f8119342dbc36dc8715f9c6670e26` (2026-11-05). The only changes between this head and the earlier `9ddfd8b4ce0734de4a67499…",
@@ -1752,6 +1758,12 @@
       "title": "Account-private shared Git workspaces",
       "summary": "Stage new unfiled author work in linked worktrees sharing one existing account's",
       "grepHint": "Account-private shared Git workspaces"
+    },
+    {
+      "path": "docs/strip-types-parameter-properties.md",
+      "title": "Constructor parameter properties in strip-types readers",
+      "summary": "Executed probes show that the coverage classifier retains executable code and the reviewer comparison handles a constructor parameter property through its tran…",
+      "grepHint": "Constructor parameter properties in strip-types readers"
     },
     {
       "path": "docs/system-diagrams.md",
