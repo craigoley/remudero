@@ -9400,8 +9400,7 @@ function commitsAhead(worktreePath: string, base: string): number {
  * answer at `dirname(planPath)` — it returns `planPath` itself for the monolith, or `<plan dir>/tasks.d/<f>` for a shard — so the tree root is
  * `dirname(dirname(planPath))`, which is the anchor the neighbouring `learningsDir` already uses and needs no new plumbing. NOT the module-level
  * `repoRoot`: that is resolved from `process.cwd()` at import time and is unrelated to an injected `opts.planPath`. If the relative form would escape that
- * root (`..`) or come back absolute, this returns `undefined` and the bullet is OMITTED. Omitting one advisory line is strictly better than emitting a path
- * that points outside the worker's tree, which is the defect itself.
+ * root (`..`) or come back absolute, this returns `undefined` so the caller can render the absence notice.
  */
 export function workerVisibleRecordPath(
   planPath: string,
@@ -9411,13 +9410,9 @@ export function workerVisibleRecordPath(
 }
 
 /**
- * SAY WHERE — the one CONTEXT bullet naming the task's own record on disk, shared by BOTH context paths so neither can drift and the degraded path cannot
- * gain a duplicate. THE PATH MUST ALREADY BE WORKER-VISIBLE (W1-T501): callers pass {@link workerVisibleRecordPath}'s output, never {@link
- * taskRecordPath}'s raw absolute answer. This function interpolates whatever it is given, so the anchoring decision lives in exactly one place rather than
- * being re-made at each call site. `recordPath` is {@link taskRecordPath}'s output and is `undefined` when the record cannot be resolved
- * (unreadable/unparseable plan file); that yields `""` here, so an advisory line can never turn one malformed plan file into a failed run. The bullet
- * carries `plan#<taskId>` — an ACCEPTED_KIND for `assertProvenance` — and renders any criteria as NON-BULLET continuation lines, which `contextBlocks`
- * absorbs into this same block rather than opening uncited ones.
+ * Render one cited CONTEXT bullet for the task record. Pass {@link workerVisibleRecordPath}'s output
+ * so a pointer is relative to the worker's tree. An unresolved record yields a cited absence notice
+ * with any supplied worker-visible criteria as continuation lines.
  */
 export function taskRecordContextLine(
   taskId: string,
