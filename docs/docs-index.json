@@ -1514,6 +1514,12 @@
       "grepHint": "The polled 404 — a real `gh` 404, silently caught, that leaks anyway (W1-T3679)"
     },
     {
+      "path": "docs/recon/triage-record-pr-state-and-base.md",
+      "title": "Triage record PR state and historical base staleness",
+      "summary": "Evidence checked on 2026-12-17 at checkout HEAD and cached `origin/main`",
+      "grepHint": "Triage record PR state and historical base staleness"
+    },
+    {
       "path": "docs/recon/unclosed-helper-calls-compared-to-end-of-file.md",
       "title": "Unclosed helper calls compared to end of file",
       "summary": "No real test file has one. The check's own reader closed every helper call in all 6,171 test files on main, and an added line was never charged.",
