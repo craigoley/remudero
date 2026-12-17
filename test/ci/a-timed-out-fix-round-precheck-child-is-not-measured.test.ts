@@ -103,3 +103,30 @@ test("W1-T10332: a reach suite that runs and fails still refuses, naming the rea
     assert.equal(refused.last.data?.timed_out_child, undefined);
   }
 });
+
+test("W1-T17263: a precheck stopped at its time limit leaves the parts it had started on its row, and no verdict reads them", async () => {
+  const lines = ['census-stage: {"stage":"counts","atMs":90}', 'census-stage: {"stage":"suites","atMs":4100,"suites":7,"first":"test/a.test.ts"}'];
+  const started = [{ stage: "counts", atMs: 90 }, { stage: "suites", atMs: 4100, suites: 7, first: "test/a.test.ts" }];
+  const stopped = runSync([{ ...killedByBound, stdout: `${lines.join("\n")}\ncensus-stage: {"stage":"mer` }, passed]);
+  assert.deepEqual(stopped.last.data?.stages, started, "the last part is the one it was stopped in; a line cut by the kill is dropped");
+  assert.match(stopped.outcome.unmeasured!, /^census-precheck: not measured — scripts\/census-precheck\.mjs timed out at \d+ s/);
+
+  // The daemon's async form, with a real child that prints its parts and then outlives its bound.
+  const events: Event[] = [];
+  const script = `process.stdout.write(${JSON.stringify(`${lines.join("\n")}\n`)}); setTimeout(() => {}, 30_000);`;
+  await checkFixCensusSnapshotAsync("/unused-injected-root", "/unused-snapshot", (step, data) => events.push({ step, data }),
+    (file, args, options) => args.includes("--snapshot-budget") ? spawnCensusChild(file, args, options)
+      : spawnCensusChild(process.execPath, ["-e", script], { ...options, timeout: 1_000 }));
+  assert.deepEqual(events.at(-1)?.data?.stages, started);
+
+  const refusal = "census-precheck: this branch grows 1 census count(s) CI will refuse:\n  comment-load: src/x.ts grows\n";
+  const refused = runSync([{ ...failedSuite, stdout: `${lines.join("\n")}\n`, stderr: refusal }]);
+  const plain = runSync([{ ...failedSuite, stdout: "", stderr: refusal }]);
+  assert.deepEqual(refused.outcome, plain.outcome, "the lines change no verdict and reach no worker");
+  assert.equal(plain.last.data?.stages, undefined, "a check that printed no part adds no field");
+
+  const reason = "census-precheck: census suites NOT MEASURED - git-free snapshot reader unavailable for test/a.test.ts";
+  const unmeasured = runSync([{ ...failedSuite, status: 2, stdout: `${lines.join("\n")}\n`, stderr: `${reason}\n` }, passed]);
+  assert.equal(unmeasured.outcome.unmeasured, reason, "the reason a round carries is the check's own, without the parts");
+  assert.deepEqual(unmeasured.last.data?.stages, started);
+});
