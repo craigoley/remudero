@@ -196,10 +196,13 @@ export const FIX_PROGRESS_REDESIGN_SITE = "rung.progress_redesign";
  * raising lineage keys no earlier round raised says the design is unsound, so another fix round under a constraint is
  * not the remedy: the redesign Architect is. Any other verdict, or a history whose findings only repeat, returns
  * undefined and the fix lane dispatches as before. No round count decides it; the judge's verdict does. PURE.
+ * W1-T17185: while no round has run on an amended record, the findings are about the old one, so the approach goes to
+ * the next round instead.
  */
 export function newFindingsRedesignReason(verdict: { verdict: string; approach?: string; reason?: string },
-  signals: Pick<FixProgressInput["signals"], "newFindingRounds">): string | undefined {
+  signals: Pick<FixProgressInput["signals"], "newFindingRounds" | "recordAmendedAfterRounds">): string | undefined {
   if (verdict.verdict !== "change-approach" || !(signals.newFindingRounds && signals.newFindingRounds > 0)) return undefined;
+  if (signals.recordAmendedAfterRounds) return undefined;
   return `${NEW_FINDINGS_REDESIGN_REASON} — ${signals.newFindingRounds} round(s) each raised a review finding no earlier ` +
     `round had; the judge's approach: ${verdict.approach ?? ""} (${verdict.reason ?? ""})`;
 }
