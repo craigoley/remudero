@@ -19,7 +19,7 @@ import { createGunzip, gunzipSync } from "node:zlib";
 /** The reserved holder name in the rotation-digests store; no reader's digest may use it. */
 export const LEDGER_KEY_MANIFEST_HOLDER = "ledger-key-manifest";
 /** Bump whenever {@link ledgerRowKeys} or the manifest's shape changes: every manifest is then rebuilt. */
-export const LEDGER_KEY_MANIFEST_VERSION = "2";
+export const LEDGER_KEY_MANIFEST_VERSION = "3";
 
 export interface LedgerKeyManifest {
   /** Earliest and latest parseable `ts` strings; undefined when none were parseable. */
@@ -31,6 +31,7 @@ export interface LedgerKeyManifest {
   runIds: string[];
   steps: string[];
   rows: number;
+  torn: number;
 }
 
 export interface LedgerKeyQuery {
@@ -130,6 +131,7 @@ class ManifestBuilder {
   private maxMs = Number.NEGATIVE_INFINITY;
   private hasInvalidStringTs = false;
   private rows = 0;
+  private torn = 0;
 
   line(raw: string): void {
     const line = raw.trim();
@@ -138,7 +140,8 @@ class ManifestBuilder {
     try {
       row = JSON.parse(line);
     } catch {
-      // deliberate: a torn line names no verifiable key, so no keyed query can ever keep it.
+      // A torn line contributes to the count and supplies no keys to the manifest.
+      this.torn += 1;
       return;
     }
     if (row === null || typeof row !== "object" || Array.isArray(row)) return;
@@ -167,6 +170,7 @@ class ManifestBuilder {
       runIds: [...this.runIds].sort(),
       steps: [...this.steps].sort(),
       rows: this.rows,
+      torn: this.torn,
     };
   }
 }
@@ -251,6 +255,7 @@ function validManifest(value: unknown): value is LedgerKeyManifest {
   return isStringArray(m.taskIds) && isStringArray(m.runIds) && isStringArray(m.steps) &&
     typeof m.hasInvalidStringTs === "boolean" &&
     Array.isArray(m.prNumbers) && m.prNumbers.every((n) => Number.isSafeInteger(n)) &&
+    typeof m.torn === "number" && Number.isSafeInteger(m.torn) && m.torn >= 0 &&
     Number.isSafeInteger(m.rows) && (m.minTs === undefined || typeof m.minTs === "string") &&
     (m.maxTs === undefined || typeof m.maxTs === "string");
 }
