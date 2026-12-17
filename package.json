@@ -149,11 +149,15 @@
   },
   "overrides": {
     "qs": "^6.17.1",
-    "js-yaml": "^4.3.2"
+    "js-yaml": "^4.3.2",
+    "@stryker-mutator/core": {
+      "minimatch": "11.0.8"
+    }
   },
   "_overridesRationale": {
     "qs": "Forces typed-rest-client's qs 6.15.1 pin and Express/body-parser qs ranges to 6.16.0, patched for GHSA-4mjr-xmp4-gh2g and GHSA-x5fp-wj9c-mxmx.",
-    "js-yaml": "Forces cosmiconfig's js-yaml 4.3.1, reached only through @commitlint/cli, to 4.3.2 \u2014 patched for GHSA-2883-xcg3-v3hh (maxTotalMergeKeys does not bound CPU on empty merge keys). Dev-scope, and no direct dependency declares js-yaml, so an override is the only lever short of waiting on cosmiconfig."
+    "js-yaml": "Forces cosmiconfig's js-yaml 4.3.1, reached only through @commitlint/cli, to 4.3.2 \u2014 patched for GHSA-2883-xcg3-v3hh (maxTotalMergeKeys does not bound CPU on empty merge keys). Dev-scope, and no direct dependency declares js-yaml, so an override is the only lever short of waiting on cosmiconfig.",
+    "@stryker-mutator/core": "Resolves Stryker's minimatch to 11.0.8 for GHSA-c859-jr93-m5j4 and GHSA-g3hv-75wg-m249. commit-and-tag-version 13.6.0 still requires dotgitignore 2.1.0, whose makeRe call is incompatible with minimatch 11; its separate minimatch 3.1.5 resolution remains unresolved."
   },
   "commit-and-tag-version": {
     "skip": {
