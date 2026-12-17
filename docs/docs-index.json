@@ -128,6 +128,12 @@
       "grepHint": "W1-T15539 live origin state"
     },
     {
+      "path": "docs/audits/followup-w1-t9939-failed-check-rows.md",
+      "title": "Failed-check follow-up row examination",
+      "summary": "The supplied evidence does not recover the original 31-row cohort, establish a shared cause,",
+      "grepHint": "Failed-check follow-up row examination"
+    },
+    {
       "path": "docs/audits/grep-proof-retirements.md",
       "title": "Grep-proof retirements — which commit closed each task",
       "summary": "A read-only report over origin/main at `3cc9c5a1c5` (W1-T15610). It covers every task that",
