@@ -1937,7 +1937,7 @@ pausePolicy:
 #   but no path a review depends on; one with a reviewer commit keeps stalenessHorizonMs. The loader refuses a value
 #   below stalenessHorizonMs, so it starts at that row's 4 h; the record's 3 h assumed the 1 h horizon before W1-T12552.
 freshnessRestart:
-  scoreLimit: { value: 18, origin: "lifted:src/lib/deploy-judge.ts (DEPLOY_RESTART_SCORE_THRESHOLD)", min: 6, max: 54 }
+  scoreLimit: { value: 23, origin: "lifted:src/lib/deploy-judge.ts (DEPLOY_RESTART_SCORE_THRESHOLD)", min: 6, max: 54 }
   stalenessHorizonMs: { value: 14400000, origin: "lifted:src/lib/deploy-judge.ts (DEPLOY_RESTART_RATE_CEILING_MS)", min: 900000, max: 14400000 }
   quietWindowMs: { value: 600000, origin: "lifted:src/lib/deploy-judge.ts (FRESHNESS_COALESCE_WINDOW_MS)", min: 0, max: 1800000 }
   minLifetimeMs: { value: 10800000, origin: "lifted:src/lib/deploy-judge.ts (FRESHNESS_MIN_LIFETIME_MS)", min: 0, max: 21600000 }
