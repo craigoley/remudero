@@ -16,6 +16,8 @@ export function opsFixTaskContextDigest(task: Task): string {
 export interface TaskLookupOptions {
   stateDir?: string;
   api?: OpsCatalogApi;
+  /** A dispatch plan whose task source labels carry the ops-blob provenance. */
+  allowOpsSourceLabelLookup?: boolean;
   /** A caller that already read and pinned both catalogs can reuse that exact ops snapshot. */
   opsSnapshot?: OpsCatalogSnapshot;
   /** W1-T14564: where the ops reads keep their blobs and last good binding; omitted, as each read resolves it. */
@@ -35,6 +37,7 @@ export type TaskLookupResult =
 // Keep the complete private snapshot off enumerable lookup results and serializers.
 // Only the exact lookup result can recover the already-read Plan; no second reader is opened.
 const opsLookupPlans = new WeakMap<object, Plan>();
+const composedOpsIdsByIndex = new WeakMap<object, ReadonlySet<string>>();
 export function opsPlanForLookup(result: TaskLookupResult): Plan | undefined {
   return result.outcome === "found" && result.catalog === "ops" ? opsLookupPlans.get(result) : undefined;
 }
@@ -192,7 +195,9 @@ export function composeSecondaryPlan(primary: Plan, secondary: Plan): SecondaryC
   }
   const tasks = candidates.filter(task => !held.has(task.id));
   const secondaryIds = new Set([...opsOnlyIds].filter(id => !held.has(id)));
-  return { outcome: "ok", secondaryIds, pendingMoveIds, held, plan: { tasks, byId: new Map(tasks.map(task => [task.id, task])) } };
+  const byId = new Map(tasks.map(task => [task.id, task]));
+  composedOpsIdsByIndex.set(byId, secondaryIds);
+  return { outcome: "ok", secondaryIds, pendingMoveIds, held, plan: { tasks, byId } };
 }
 
 export function isOpsCatalogSourceLabel(path: Task["sourcePath"]): boolean {
@@ -208,7 +213,12 @@ export async function findTaskInCatalogs(taskId: string, sources: TaskLookupOpti
     return { outcome: "unreadable", reason: error instanceof Error ? "public-plan-error" : "public-plan-thrown" };
   }
   if (selected !== undefined) {
+    const selectedCatalog = (selected as Task & { catalog?: unknown }).catalog;
     if (!isOpsCatalogSourceLabel(selected.sourcePath)) return { outcome: "found", task: selected, catalog: "public" };
+    const composedOps = composedOpsIdsByIndex.get(sources.byId)?.has(taskId) === true;
+    if (selectedCatalog !== "ops" && !composedOps && sources.allowOpsSourceLabelLookup !== true) {
+      return { outcome: "found", task: selected, catalog: "public" };
+    }
     return bindComposedOpsTask(selected, sources);
   }
   const destination = planDestinationRepository(sources.stateDir);

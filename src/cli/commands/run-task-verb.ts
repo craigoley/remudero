@@ -4828,7 +4828,8 @@ export async function runTask(
   // Keep the synchronous public hit, including tasks loaded from an explicit local plan.
   const selected = plan.byId.get(taskId);
   const lookup = selected === undefined || (!opts.skipGitSync && isOpsCatalogSourceLabel(selected.sourcePath))
-    ? await findTaskInCatalogs(taskId, { byId: plan.byId, stateDir: join(config.root, "state") })
+    ? await findTaskInCatalogs(taskId, { byId: plan.byId, stateDir: join(config.root, "state"),
+      allowOpsSourceLabelLookup: !opts.skipGitSync })
     : { outcome: "found" as const, task: selected, catalog: "public" as const };
   if (lookup.outcome === "unreadable") throw new Error(`task catalog unreadable (${lookup.reason})`);
   const task: RunTaskContext["task"] = lookup.outcome === "found" ? lookup.task : selectTask(plan, taskId);

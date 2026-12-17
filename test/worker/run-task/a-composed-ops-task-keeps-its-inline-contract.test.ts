@@ -13,7 +13,7 @@ import { renderSkillsPart } from "#src/lib/skill-workshop.js";
 import { composeSecondaryPlan, findTaskInCatalogs, opsPlanForLookup } from "#src/lib/task-lookup.js";
 import type { WorkerResult } from "#src/lib/worker.js";
 import { planSnapshotHandOver } from "#src/run-child-main.js";
-import { runTask } from "#src/run-task.js";
+import { runTask } from "#test/helpers/run-task-test.js";
 import { withGhShim } from "#test/helpers/gh-shim.js";
 import { originWithClone } from "#test/helpers/git-repo.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
