@@ -710,6 +710,12 @@
       "grepHint": "Measure the synchronous merge-credit read that an unmerged ops-ask dependency triggers"
     },
     {
+      "path": "docs/forensics/inbox-draft-ledger-baseline.md",
+      "title": "Inbox draft ledger baseline",
+      "summary": "Source baseline for measuring `inbox_draft` turns, verified at `828e86e7cb`.",
+      "grepHint": "Inbox draft ledger baseline"
+    },
+    {
       "path": "docs/forensics/inbox-draft-turns.md",
       "title": "inbox_draft turn distribution (W1-T15264)",
       "summary": "Measured over every `inbox.draft_synthesized` row in the retained ledger union",
