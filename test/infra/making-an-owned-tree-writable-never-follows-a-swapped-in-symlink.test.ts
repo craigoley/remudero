@@ -38,10 +38,16 @@ test("W1-T13942 criterion 1: a stale directory check never lets repair chmod a s
       path === link ? directoryStat : lstat(path));
     assert.ok(checked(link).isDirectory(), "the stale check reports the already-swapped link as a directory");
     const remove = forceRepair(t, owned);
+    const open = fs.openSync;
+    const opened = t.mock.method(fs, "openSync", (path: fs.PathLike, flags: string | number, mode?: fs.Mode) =>
+      open(path, flags, mode));
 
     assert.deepEqual(removeOwnedTree(owned), { ok: true });
     assert.equal(remove.mock.callCount(), 2);
     assert.equal(checked.mock.calls.filter(call => call.arguments[0] === link).length, 1);
+    const linkOpen = opened.mock.calls.find(call => call.arguments[0] === link);
+    assert.ok(linkOpen, "repair attempts to open the swapped-in link as a directory");
+    assert.equal(Number(linkOpen.arguments[1]) & fs.constants.O_NOFOLLOW, fs.constants.O_NOFOLLOW);
     assert.equal(fs.existsSync(owned), false);
     assert.equal(fs.statSync(outside).mode, directoryStat.mode);
     assert.deepEqual(fs.readdirSync(outside), ["seed"]);

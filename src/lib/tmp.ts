@@ -69,7 +69,7 @@ export function removeOwnedTree(dir: string): { ok: true } | { ok: false; reason
     const makeWritable = (path: string): void => {
       let fd: number;
       try {
-        fd = fs.openSync(path, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW);
+        fd = fs.openSync(path, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW, 0o700);
       } catch (error) {
         const code = (error as NodeJS.ErrnoException).code;
         if (code === "ELOOP" || code === "ENOTDIR") return;
