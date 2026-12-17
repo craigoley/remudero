@@ -4,11 +4,13 @@ The ledger extract records 16 explorations after the loader fix, 14 from the run
 
 ## What the ledger records
 
-The extract covers 2026-10-18 01:32:55.435 UTC inclusive through
-2026-12-17 01:32:55.435 UTC exclusive. Its coverage summary reports one live
-file, zero plain rotations, 404 gzip rotations and zero unread archives. The
+The extract covers 2026-10-18 02:34:00.057 UTC inclusive through
+2026-12-17 02:34:00.057 UTC exclusive. Its coverage summary reports one live
+file, zero plain rotations, 401 gzip rotations and five unread archives. The
 981 parsed rows match the extraction totals for both selected steps, with the
-newest selected row at 2026-12-16 22:45:02.998 UTC.
+newest selected row at 2026-12-16 22:45:02.998 UTC. The extract selected only
+`mount.exploration` and `mount.exploration.error`; the unread archive list and
+coverage totals apply to those steps, not to `run.start`.
 
 W1-T13791 (#19652, `4ad987edaf`, 2026-11-19 18:42:13 UTC) replaced the run
 child's plain import with the tsx-backed `loadMountHeadroomCells`.
@@ -71,34 +73,30 @@ and a sample in the admitted interval.
 
 ## Expected explorations and proposed follow-up
 
-The denominator is distinct `run.start` runs with `type == "implement"`
-from the #19652 cutoff through the extract's exclusive end. `runTaskBody`
-writes `type` and `risk` from the task and `task_class` from
-`resolveRunMounts`. Group by those three fields to reconstruct `cellKeyOf`.
-The start row precedes the exploration call and the `scopeWait` early return,
-so the denominator can include runs that never call the resolver.
+The expected explorations for this window cannot be stated as a numeric fleet
+count from the supplied extract. Its `steps` selection contains no `run.start`
+rows, so the distinct implement-start count by risk, class and cell is
+unavailable. The numeric observation is 16 recorded explorations: 14
+run-child and two daemon rows, all for low-risk implement cells (`src`: 12
+run-child and two daemon; `docs`: two run-child). That observed outcome count
+is not the expected count for the dispatched implement population.
 
-With `N` implement starts and `H` high-risk starts, the risk exclusion leaves
-`N − H` potential sampler inputs. The lane exclusion removes zero from an
-implement-only cohort. Let `A` count starts that actually reached `stableUnit`
-after the caller's early return, input loading and the pre-sample guards.
-Under a uniform-hash model, expected explorations are `0.05 × N × (A / N)`,
-with a risk-only ceiling of `0.05 × (N − H)`. Each cell contributes `0.05`
-times its own sampler-input count, including both exploration and
-`outside-fraction` decisions.
+The numeric expectation for a cohort is 0.05 times its sampler-admitted start
+count. The risk refusal admits exactly zero high-risk starts to sampling;
+implement starts pass the excluded-lane refusal. The extract does not state
+how many high-risk starts there were, nor how many low-risk starts passed the
+cell, arm and current-mount guards. Therefore the numeric risk-only ceiling
+and the cohort expectation cannot be evaluated. The five unread archives
+also mean source coverage is incomplete for the two selected steps. Ordinary
+refusals do not emit an exploration row, so the 16 successes cannot supply
+either missing denominator.
 
-The supplied extract has zero `run.start` rows by selection. It supplies
-neither `N` nor `H`, and ordinary refusals leave no exploration row. The 16
-successes directly contradict the zero-exploration premise. They confirm
-that the low-risk `src` and `docs` cells reached and passed the sampler, but
-their outcome-selected counts cannot establish a fleet admitted share or
-point estimate.
-
-The proposed follow-up is one operator-side aggregate for the same cutoff
-and end time. Read the live and rotated ledger with `run.start` selected and
-publish the distinct implement-start counts by risk, class and cell. For
-each cohort, count starts that skipped the resolver and the first decision
-for those that entered it using dispatch-time inputs where recoverable.
-Report unknown outcomes as a count and use them to bound the admitted share.
-If historical cell arms or other inputs are missing, carry the same
-aggregate prospectively to measure sampler inputs and refusals directly.
+The finding class is an absent dispatch denominator for an expected-count
+claim. The evidence check confirms 981 rows across the two selected steps and
+no `run.start` step in the extract; this is a selection check, not a test of
+the underlying fleet population. To resolve the criterion, an operator must
+provide a same-window aggregate of distinct implement `run.start` runs by
+risk, `task_class` and reconstructed cell, plus dispatch-time inputs to count
+sampler admissions. Without those inputs, the only branch-level zero that can
+be stated is the designed high-risk exclusion; no fleet refusal branch can
+be identified as admitting no runs.
