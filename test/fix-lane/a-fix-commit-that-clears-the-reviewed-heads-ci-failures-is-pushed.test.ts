@@ -228,6 +228,8 @@ test("W1-T17241 criterion 3: without CI evidence that the commit cleared, nothin
     assert.deepEqual(f.done().map((row) => row.fix_outcome), ["NEEDS_REPRODUCTION"], name);
     assert.equal(f.checks().some((row) => row.state === "ci-red-cleared"), false, name);
     assert.deepEqual(f.checks().find((row) => row.state === "ci-red-remains")?.ci_red_files, files, name);
+    assert.equal(f.checks().find((row) => row.state === "ci-red-unread")?.reason,
+      options.ci instanceof Error ? "Error: API rate limit exceeded" : undefined, name);
   }
   const many = Array.from({ length: BASE_REPRODUCTION_MAX_FILES + 1 }, (_, i) => `test/suite-${i}.test.ts`);
   assert.deepEqual(ciRedCriteria(many.map((file) => shardRed(file)[0]!)), [], "more files than the cap is no evidence");

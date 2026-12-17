@@ -7236,7 +7236,10 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         });
         return cleared;
       } catch (error) {
-        deps.say(`fix rung: CI's failures at ${priorHeadSha.slice(0, 12)} could not be read: ${String(error).slice(0, 500)}`);
+        deps.log("fix.reproduction_check", {
+          round_id: roundId, strike: attempt, head_sha: head, reviewed_head_sha: priorHeadSha, turn,
+          state: "ci-red-unread", reason: String(error).slice(0, 500), ...(site ? { site } : {}),
+        });
         return false;
       }
     };
