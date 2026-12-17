@@ -207,29 +207,30 @@ test("renderAlertsSummary names severities + oldest age per source", () => {
 
 // ── newCriticalAlerts: severity + open-state gate, dedup against prior escalations ──
 
-test("newCriticalAlerts keeps only OPEN critical/high alerts not already escalated", () => {
+test("newCriticalAlerts keys on the repository-qualified id", () => {
   const all = [
     ...CODE_SCANNING_RAW.map(normalizeCodeScanningAlert), // #5 critical/open, #6 low/open
     ...DEPENDABOT_RAW.map(normalizeDependabotAlert), // #12 high/open, #13 critical/fixed
     ...SECRET_SCANNING_RAW.map(normalizeSecretScanningAlert), // #3 critical/open
   ];
-  const fresh = newCriticalAlerts(all, new Set());
+  const prior = new Set([alertTaskId(all[0]), "alert-craigoley-other-repo-code-scanning-5"]);
+  const fresh = newCriticalAlerts(all, prior, "craigoley", "remudero");
   const ids = fresh.map(alertTaskId).sort();
   assert.deepEqual(ids, ["alert-code-scanning-5", "alert-dependabot-12", "alert-secret-scanning-3"]);
 
-  // Already escalated once -> excluded next time.
-  const afterDedup = newCriticalAlerts(all, new Set(["alert-code-scanning-5"]));
+  prior.add("alert-craigoley-remudero-code-scanning-5");
+  const afterDedup = newCriticalAlerts(all, prior, "craigoley", "remudero");
   assert.deepEqual(
     afterDedup.map(alertTaskId).sort(),
     ["alert-dependabot-12", "alert-secret-scanning-3"],
   );
 });
 
-test("buildAlertEscalation is class MANUAL, carries fix/dismiss options, recommends fix", () => {
+test("buildAlertEscalation names the repository in its task id", () => {
   const alert = normalizeCodeScanningAlert(CODE_SCANNING_RAW[0]);
-  const e = buildAlertEscalation(alert);
+  const e = buildAlertEscalation(alert, "craigoley", "remudero");
   assert.equal(e.class, "MANUAL");
-  assert.equal(e.taskId, "alert-code-scanning-5");
+  assert.equal(e.taskId, "alert-craigoley-remudero-code-scanning-5");
   assert.equal(e.recommendation, "fix");
   assert.deepEqual(
     e.options.map((o) => o.label),
@@ -253,7 +254,7 @@ test("priorEscalatedAlertIds reads every escalation.issue_opened task_id, any cl
 // "seeded alert payloads produce the digest block (counts + ages) and exactly
 // ONE escalation per NEW critical, with NO duplicate on re-poll."
 
-test("pollAlerts escalates exactly one issue per new critical/high alert, and a re-poll of the SAME payloads escalates nothing new", async () => {
+test("the poll escalates each open critical alert exactly once across two polls", async () => {
   const path = ledgerPath();
   const issues = fakeIssues();
   const deps = {
@@ -286,7 +287,39 @@ test("pollAlerts escalates exactly one issue per new critical/high alert, and a 
   assert.equal(polled.length, 2, "one ops.alerts_polled ledger line per real poll");
   assert.equal(polled[1].new_critical_count, 0);
   const opened = lines.filter((l) => l.step === "escalation.issue_opened");
-  assert.equal(opened.length, 3, "exactly one escalation.issue_opened line per new critical, never duplicated");
+  assert.deepEqual(opened.map((l) => l.task_id).sort(), [
+    "alert-craigoley-remudero-code-scanning-5",
+    "alert-craigoley-remudero-dependabot-12",
+    "alert-craigoley-remudero-secret-scanning-3",
+  ]);
+});
+
+test("two repositories sharing one ledger each escalate their own alert number 5", async () => {
+  const root = tmpRoot("rmd-ops-root-");
+  const path = join(root, "ledger.ndjson");
+  const alerts: AlertGateway = {
+    codeScanning: (owner, repo) => [normalizeCodeScanningAlert({
+      ...CODE_SCANNING_RAW[0], html_url: `https://github.com/${owner}/${repo}/security/code-scanning/5`,
+    })],
+    dependabot: () => [],
+    secretScanning: () => [],
+  };
+  const targets = [["first", fakeIssues()], ["second", fakeIssues()]] as const;
+  const deps = { alerts, ledgerPath: path, root, now: () => NOW };
+
+  for (const [repo, issues] of targets) {
+    const result = await pollAlerts("acme", repo, { ...deps, issues, runId: `OPS-${repo}` });
+    assert.deepEqual(result.escalated.map(({ alert }) => alert.id), ["5"], repo);
+  }
+  for (const [repo, issues] of targets) {
+    const result = await pollAlerts("acme", repo, { ...deps, issues, runId: `OPS-${repo}-again` });
+    assert.deepEqual(result.escalated, [], repo);
+    assert.equal(issues.calls.length, 1, repo);
+    assert.ok(issues.calls[0].body.split("\n").includes(`**Task:** alert-acme-${repo}-code-scanning-5`));
+  }
+
+  const lines = readFileSync(path, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+  assert.deepEqual([...priorEscalatedAlertIds(lines)].sort(), ["alert-acme-first-code-scanning-5", "alert-acme-second-code-scanning-5"]);
 });
 
 test("pollAlerts --dry-run previews newCritical but escalates nothing, captures no feedback, and writes no ledger line", async () => {
@@ -360,6 +393,14 @@ test("alertFeedbackId is deterministic and slugs owner/repo into a safe filename
   );
 });
 
+test("the repository-qualified alert task id is slugged like the feedback id", () => {
+  const alert = normalizeDependabotAlert(DEPENDABOT_RAW[0]);
+  const taskId = buildAlertEscalation(alert, "Acme-Corp", "My._Repo").taskId;
+  assert.equal(taskId, "alert-acme-corp-my-repo-dependabot-12");
+  assert.equal(`fb-${taskId}`, alertFeedbackId("Acme-Corp", "My._Repo", alert));
+  assert.match(taskId, /^[a-z0-9-]+$/);
+});
+
 test("renderAlertRaw names source/id/severity/summary and carries the alert url", () => {
   const alert = normalizeCodeScanningAlert(CODE_SCANNING_RAW[0]);
   const raw = renderAlertRaw("craigoley", "remudero", alert);
@@ -385,7 +426,7 @@ test("W1-T4273: renderAlertRaw appends location and instance message, byte-ident
 // "a seeded alert becomes a plan/feedback artifact with origin: alert#<id> and
 // rmd triage proposes a corrective task citing that alert id."
 
-test("pollAlerts captures a plan/feedback entry (origin: alert#<source>-<id>) for EVERY open alert, any severity, not just critical/high", async () => {
+test("the alert origin provenance is unchanged by the repository-qualified id", async () => {
   const root = tmpRoot("rmd-ops-root-");
   const path = ledgerPath();
   const issues = fakeIssues();
@@ -415,6 +456,11 @@ test("pollAlerts captures a plan/feedback entry (origin: alert#<source>-<id>) fo
   assert.ok(existsSync(feedbackEntryPath(root, "fb-alert-craigoley-remudero-secret-scanning-3")));
 
   const lines = readFileSync(path, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+  const critical = result.newCritical.find((alert) => alert.source === "code-scanning");
+  assert.ok(critical);
+  assert.equal(alertOriginId(critical), "code-scanning-5");
+  assert.equal(byOrigin["alert#code-scanning-5"].origin, "alert#code-scanning-5");
+  assert.ok(priorEscalatedAlertIds(lines).has("alert-craigoley-remudero-code-scanning-5"));
   const polled = lines.filter((l) => l.step === "ops.alerts_polled");
   assert.equal(polled[0].feedback_created, 4);
 });

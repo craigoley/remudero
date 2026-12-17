@@ -29,8 +29,8 @@ import { isTestRunner } from "./live-write-guard.js";
  * `plan/feedback/<id>.yaml` entry (origin: `alert#<source>-<id>`, ANY
  * severity, not just critical/high) for each open alert not already
  * captured, so `rmd triage` (W1-T41) can ground it and propose a corrective
- * task citing the alert id. One fetch, one dedup key ({@link alertTaskId}),
- * two effects (escalate the criticals, capture everything) — deliberately
+ * task citing the alert id. One fetch drives both effects (escalate the
+ * criticals, capture everything) — deliberately
  * NOT a second poller re-hitting the same three `gh api` endpoints.
  *
  * SCOPE FENCE (P20, MASTER-PLAN.md:466 — "the alert loop reviews and triages
@@ -45,7 +45,7 @@ import { isTestRunner } from "./live-write-guard.js";
  * the SAME open alerts must escalate NOTHING new AND capture NOTHING new.
  * Escalation dedup reuses the ledger escalate() ALREADY writes — every
  * escalation.issue_opened line's task_id IS the alert's dedup key
- * ({@link alertTaskId}). Feedback-capture dedup mirrors issues-intake.ts's
+ * ({@link repoAlertTaskId}). Feedback-capture dedup mirrors issues-intake.ts's
  * discipline instead: each alert's feedback id is DETERMINISTIC
  * ({@link alertFeedbackId}), so `existsSync` on that one path IS the dedup
  * check — no second store, no ledger read needed for this half.
@@ -86,7 +86,7 @@ export interface RawAlert {
   instanceMessage?: string;
 }
 
-/** `${source}-${id}` — the escalation taskId AND the dedup key ({@link alertTaskId}). */
+/** Unqualified alert task id used by alert-fix dispatch and older escalation rows. */
 export function alertTaskId(alert: Pick<RawAlert, "source" | "id">): string {
   return `alert-${alert.source}-${alert.id}`;
 }
@@ -96,6 +96,15 @@ export function alertOriginId(alert: Pick<RawAlert, "source" | "id">): string {
   return `${alert.source}-${alert.id}`;
 }
 
+function slugAlertRepoPart(part: string): string {
+  return part.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+}
+
+/** Repository-qualified task id for an escalation and its ledger dedup key. */
+export function repoAlertTaskId(owner: string, repo: string, alert: Pick<RawAlert, "source" | "id">): string {
+  return `alert-${slugAlertRepoPart(owner)}-${slugAlertRepoPart(repo)}-${alertOriginId(alert)}`;
+}
+
 /**
  * `fb-alert-<owner>-<repo>-<source>-<id>` — the feedback entry's id AND the dedup key
  * (mirrors issues-intake.ts's `issueFeedbackId`). Owner/repo are slugged (lowercased,
@@ -103,12 +112,7 @@ export function alertOriginId(alert: Pick<RawAlert, "source" | "id">): string {
  * GitHub allows in an org/repo name; source+id are already filename-safe.
  */
 export function alertFeedbackId(owner: string, repo: string, alert: Pick<RawAlert, "source" | "id">): string {
-  const slug = (s: string) =>
-    s
-      .toLowerCase()
-      .replace(/[^a-z0-9]+/g, "-")
-      .replace(/^-+|-+$/g, "");
-  return `fb-alert-${slug(owner)}-${slug(repo)}-${alertOriginId(alert)}`;
+  return `fb-alert-${slugAlertRepoPart(owner)}-${slugAlertRepoPart(repo)}-${alertOriginId(alert)}`;
 }
 
 /** One `plan/feedback/<id>.yaml` `raw` body per alert (mirrors issues-intake.ts's `renderIssueRaw`). */
@@ -440,17 +444,19 @@ export function renderAlertsSummary(s: AlertsPollSummary): string {
 
 /**
  * Open, critical/high-severity alerts NOT already escalated. Dedup key is
- * {@link alertTaskId} against `priorEscalatedTaskIds` — the SET of every
+ * {@link repoAlertTaskId} against `priorEscalatedTaskIds` — the SET of every
  * `escalation.issue_opened` ledger line's task_id a caller has already read
  * (any class, any source; see {@link priorEscalatedAlertIds}). PURE — takes
- * the prior-escalated set as data, never reads the ledger itself.
+ * the prior-escalated set as data. Old unqualified ids cannot identify a repository.
  */
-export function newCriticalAlerts(alerts: RawAlert[], priorEscalatedTaskIds: ReadonlySet<string>): RawAlert[] {
+export function newCriticalAlerts(
+  alerts: RawAlert[], priorEscalatedTaskIds: ReadonlySet<string>, owner: string, repo: string,
+): RawAlert[] {
   return alerts.filter(
     (a) =>
       a.state === "open" &&
       (a.severity === "critical" || a.severity === "high") &&
-      !priorEscalatedTaskIds.has(alertTaskId(a)),
+      !priorEscalatedTaskIds.has(repoAlertTaskId(owner, repo, a)),
   );
 }
 
@@ -533,14 +539,14 @@ export function staleAlertFeedbackIds(
 /**
  * Build the {@link Escalation} for one new critical/high alert — class MANUAL
  * (mirrors dep-review.ts's major-bump escalation: needs a human, this loop
- * never fixes it itself, P20's scope fence). `taskId` is {@link alertTaskId},
+ * never fixes it itself, P20's scope fence). `taskId` is {@link repoAlertTaskId},
  * so escalate()'s own ledger line becomes next poll's dedup entry with no
  * separate bookkeeping.
  */
-export function buildAlertEscalation(alert: RawAlert): Escalation {
+export function buildAlertEscalation(alert: RawAlert, owner: string, repo: string): Escalation {
   return {
     class: "MANUAL",
-    taskId: alertTaskId(alert),
+    taskId: repoAlertTaskId(owner, repo, alert),
     summary: `new ${alert.severity} ${alert.source} alert: ${alert.summary}`,
     detail: [
       `GitHub opened ${alert.source} alert #${alert.id} (severity: ${alert.severity}, created ${alert.createdAt}).`,
@@ -621,7 +627,7 @@ export async function pollAlerts(owner: string, repo: string, deps: OpsPollDeps)
 
   const summary = summarizeAlerts(open, now);
   const prior = priorEscalatedAlertIds(readLedger(deps.ledgerPath));
-  const newCritical = newCriticalAlerts(open, prior);
+  const newCritical = newCriticalAlerts(open, prior, owner, repo);
 
   const escalated: Array<{ alert: RawAlert; issueUrl: string }> = [];
   const feedbackCreated: FeedbackEntry[] = [];
@@ -629,7 +635,7 @@ export async function pollAlerts(owner: string, repo: string, deps: OpsPollDeps)
   const reconciled: string[] = [];
   if (!deps.dryRun) {
     for (const alert of newCritical) {
-      const issueUrl = escalate(buildAlertEscalation(alert), {
+      const issueUrl = escalate(buildAlertEscalation(alert, owner, repo), {
         issues: deps.issues,
         ledgerPath: deps.ledgerPath,
         runId: deps.runId,

@@ -807,6 +807,7 @@ import {
   pollAlerts,
   readCodeScanningAlerts,
   renderAlertsSummary,
+  repoAlertTaskId,
   type AlertGateway,
 } from "./lib/ops.js";
 import { reconcileCodeqlQualityProposals, reconcileCodeqlSecurityProposals } from "./lib/codeql-quality-intake.js";
@@ -41437,12 +41438,20 @@ export async function alertFixCommand(rest: string[], deps: AlertFixCommandDeps 
     return 0;
   }
 
+  const escalationIds = new Map(open.map((alert) => [repoAlertTaskId(owner, repo, alert), alertTaskId(alert)]));
+  // The lane matches bare alert ids. Give it escalation history for its target only.
+  const history = (await readLiveLedgerRowsOffLoop(ledgerPath)).flatMap((row) => {
+    if (row.step !== "escalation.issue_opened") return [row];
+    const taskId = typeof row.task_id === "string" ? escalationIds.get(row.task_id) : undefined;
+    return taskId === undefined ? [] : [{ ...row, task_id: taskId }];
+  });
   const result = await runAlertLane(open, policy, {
     ledgerPath,
     runId,
+    readLedger: () => history,
     escalate:
       deps.escalate ??
-      ((alert) => escalate(buildAlertEscalation(alert), { issues: ghIssueGateway(owner, repo), ledgerPath, runId })),
+      ((alert) => escalate(buildAlertEscalation(alert, owner, repo), { issues: ghIssueGateway(owner, repo), ledgerPath, runId })),
     dispatch: deps.dispatch ?? (async (alert) => dispatchAlertFixRun(owner, repo, config, alert, ledgerPath, runId)),
   });
 
