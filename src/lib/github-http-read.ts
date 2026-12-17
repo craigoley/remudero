@@ -180,8 +180,12 @@ function ghExecError(args: readonly string[], stdout: string, stderr: string): E
 
 /** Resolve before sending credentials; check the raw path before URL normalization can erase traversal. */
 function resolveGithubReadUrl(path: string, args: readonly string[], stdout = "", paged = false): URL {
-  const base = `${origin}/`;
-  const url = URL.canParse(path, base) ? new URL(path, base) : undefined;
+  let url: URL | undefined;
+  try {
+    url = new URL(path, `${origin}/`);
+  } catch {
+    url = undefined;
+  }
   const rawPath = path.split(/[?#]/, 1)[0]!;
   if (url === undefined || url.origin !== origin || path.includes("\\") ||
       /^[^/]*@|(?:^|\/)\.\.(?:\/|$)|%(?:2e|2f)/i.test(rawPath)) {
