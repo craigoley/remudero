@@ -16,10 +16,30 @@ raw: >-
   gardener updates this entry in place while the gap persists.
 attachments: []
 origin: cli
-status: new
+status: proposed
 reply_to: null
 proposal_pr: null
-summary: null
+summary:
+  headline: Restore token metrics for ci-judge lane or record why it lacks them
+  what_happened: The ci-judge lane's tokens field has 85.9% evidence coverage (293
+    of 341 worker calls) over the past 7 days, below the 90% floor. This is a
+    chronic gap, and it does not block any PR or work.
+  decision: Choose whether to restore the tokens field at the ledger write site in
+    src/lib/benchmark-evidence.ts, or record a reason this lane legitimately
+    lacks it.
+  options:
+    - label: Restore the tokens field
+      consequence: The ledger write site captures token counts for ci-judge, bringing
+        coverage back above the 90% floor.
+      intent: approve
+    - label: Record why the lane lacks tokens
+      consequence: The gap is documented as a legitimate exception, and the gardener
+        stops flagging it.
+      intent: keep
+    - label: Defer and keep the gap open
+      consequence: The entry stays open and the gardener keeps updating it in place;
+        no work is blocked.
+      intent: decline
 expansion: null
 submission_key: null
 thread_id: null
@@ -254,3 +274,4 @@ evidence_coverage_revision:
   closure:
     eligible: false
     reason: record is open
+answered_by: null
