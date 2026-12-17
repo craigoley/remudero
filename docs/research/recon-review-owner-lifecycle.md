@@ -159,3 +159,75 @@ declared files. The authoritative records and final ruling above supersede the
 original recon's unresolved task identity and scope-membership question. The defect
 evidence retains its explicitly named historical snapshot; this retrieval does not
 claim to remeasure current runtime behavior or authorize source changes.
+
+## Recovered declaration and amendment
+
+Original declaration files: W1-T15005, “The fix lane waits while a review of the PR's current head is in flight, so a review is never superseded mid-run”, originally declared exactly:
+
+```text
+src/lib/sweep.ts
+test/sweep/the-fix-lane-waits-while-a-review-of-the-head-is-in-flight.test.ts
+```
+
+Source: the `files:` block in the [original ops declaration, lines 13–15](https://github.com/craigoley/remudero-ops/blob/81b4b009a65a9a61476d75b06e13b7c8c2390891/plan/tasks.d/W1-T15005-the-fix-lane-waits-while-a-review-of-the-head-is-in-flight.yaml#L13-L15),
+filed November 26, 2026 in ops PR #1027. This is a historical declaration read,
+not an inference from the implementation's changed files.
+
+The provenance chain identifies W1-T15005 rather than guessing from test labels:
+the [W1-T15675 recon record](https://github.com/craigoley/remudero-ops/blob/db6075159d4066b8cc545bfb08789edf5dd1d049/plan/tasks.d/W1-T15675-recon-name-the-cross-process-review-owner-lifecycle-defect-and-rule-whet.yaml)
+traces the CLI scope request to [public PR #21047](https://github.com/craigoley/remudero/pull/21047)
+at `198c86322327b6ef867cf121956eea7d1e0ff333`. Reading that commit locally
+confirms the parent-side `decideReviewInFlight` / `detachFixDispatch` change in
+`src/lib/sweep.ts` and its fix-lane regression. The PR API confirms #21047 merged
+on November 29 at `bf0099b7f7d29792b5db98425148a8837e7d2d37`; its body carries
+`Remudero-Task: W1-T15005`. The later recon landed in public commit
+`6ebc77eef17dcdde8d10bfbd80b0b82207dde78b` (#22363).
+
+Scope amendment comparison: the November 27 CLI addition is confirmed by the declaration history; the three-file pending-takeover minimum above remains a recommendation.
+
+The same ops shard's history establishes these successive scope changes:
+
+| Date / pinned ops commit | Declared addition | Relation to the proposed minimum |
+| --- | --- | --- |
+| November 26, [e6707e3da3ad12d1335dcbfd0d82b47bb0ecf394](https://github.com/craigoley/remudero-ops/commit/e6707e3da3ad12d1335dcbfd0d82b47bb0ecf394) (#1033) | `src/lib/board.ts`; `test/console-api/board/the-console-shows-a-fix-waiting-on-a-review.test.ts` | Board visibility scope, outside the proposed takeover minimum. |
+| November 27, [c63cf3f2f343094a90fd957fb2cdf5f0a8bcd9b7](https://github.com/craigoley/remudero-ops/commit/c63cf3f2f343094a90fd957fb2cdf5f0a8bcd9b7) (#1225) | `src/cli/commands/review.ts` | Confirms the CLI path already joined the originating task. |
+| November 28, [f3ba37dde0931c198e947d0d9d31c04111752d93](https://github.com/craigoley/remudero-ops/commit/f3ba37dde0931c198e947d0d9d31c04111752d93) (#1385) | `src/lib/run-child.ts` | Re-check after child admission, outside the proposed takeover minimum. |
+| November 29, [67cbeeb72908e6cf0081d37dfb356095c89847e8](https://github.com/craigoley/remudero-ops/commit/67cbeeb72908e6cf0081d37dfb356095c89847e8) (#1582) | `src/lib/ledger.ts` | Preserve the deferral step across rotation; outside the proposed takeover minimum. |
+
+The November 27 amendment's `note:` specifically addresses daemon on-demand reviews
+posting under the daemon PID before taking their review-worker lock. It authorizes
+the CLI to take that lock before posting the pending claim. That confirms an actual
+scope amendment for the originating fix-dispatch behavior, rather than merely a request
+to amend it. It does not authorize every later change to pending ownership.
+
+The [recovered current declaration](https://github.com/craigoley/remudero-ops/blob/db6075159d4066b8cc545bfb08789edf5dd1d049/plan/tasks.d/W1-T15005-the-fix-lane-waits-while-a-review-of-the-head-is-in-flight.yaml)
+(blob `3dd3c21b8b7a9e97552e515f7361657d1d9b547f`) declares exactly these seven
+paths, in this order:
+
+```text
+src/lib/sweep.ts
+src/lib/board.ts
+test/console-api/board/the-console-shows-a-fix-waiting-on-a-review.test.ts
+test/sweep/the-fix-lane-waits-while-a-review-of-the-head-is-in-flight.test.ts
+src/cli/commands/review.ts
+src/lib/run-child.ts
+src/lib/ledger.ts
+```
+
+Only `src/cli/commands/review.ts` overlaps the proposed three-file takeover minimum.
+Neither `src/lib/review.ts` nor
+`test/review/a-dead-owner-proof-holds-only-against-a-live-replacement.test.ts`
+is declared by W1-T15005. Its original sweep source and regression remain part of
+that task's scope even though the proposed takeover minimum omits them.
+The [W1-T15111 declaration](https://github.com/craigoley/remudero-ops/blob/db6075159d4066b8cc545bfb08789edf5dd1d049/plan/tasks.d/W1-T15111-a-fix-child-sees-a-review-live-in-any-process-before-it-dispatches.yaml)
+separately declares `src/lib/sweep.ts`, `src/run-task.ts`, `src/lib/review.ts` and
+the cross-process fix-child suite. That neighboring task supplies no authorization
+for the recommended pending-takeover regression either.
+
+These catalog reads are pinned to ops commit
+`db6075159d4066b8cc545bfb08789edf5dd1d049` and its path history, inspected on
+December 17, 2026. The original defect evidence above remains tied to its stated
+public snapshot; this recovery changes the scope finding, not that snapshot's line
+references or runtime behavior. The earlier absence finding concerned public `plan/`,
+whereas the recovered authoritative declaration is in the ops catalog. No task scope
+is amended by this document.
