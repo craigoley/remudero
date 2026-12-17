@@ -1202,6 +1202,12 @@
       "grepHint": "`src/lib/worker.ts` — comment forensics"
     },
     {
+      "path": "docs/forensics/wt-sbx-7-missing-task-record.md",
+      "title": "Origin of `wt-sbx-7`",
+      "summary": "The tracked Remudero plan has no `wt-sbx-7` task. Close the missing-record follow-up because the ID belongs to a generated sandbox subject.",
+      "grepHint": "Origin of `wt-sbx-7`"
+    },
+    {
       "path": "docs/gate-garden-log.md",
       "title": "Gate garden log",
       "summary": "Each section is one pass of the gate gardener (W1-T4116).",
@@ -1472,6 +1478,12 @@
       "grepHint": "W1-T14645 task record location"
     },
     {
+      "path": "docs/recon/w1-t16298-task-record-missing.md",
+      "title": "W1-T16298 task record location",
+      "summary": "W1-T16298 was filed in the ops catalog and never merged into the public `plan/tasks.d` history checked here.",
+      "grepHint": "W1-T16298 task record location"
+    },
+    {
       "path": "docs/repo-dashboard-research.md",
       "title": "Repo dashboard research",
       "summary": "Checked 2026-09-19 against public product documentation. This is a design input for the",
@@ -1506,6 +1518,12 @@
       "title": "Census membership runner calibration",
       "summary": "The worker reproduces tsx's IPC bind failure; outside-sandbox calibration remains blocked by runner approval.",
       "grepHint": "Census membership runner calibration"
+    },
+    {
+      "path": "docs/research/census-snapshot-git-calls.md",
+      "title": "Git calls on the census snapshot path",
+      "summary": "The fix census snapshot replaces checkout Git reads for file discovery, historical text, and reader calibration. The report-only `rmd census-membership` comman…",
+      "grepHint": "Git calls on the census snapshot path"
     },
     {
       "path": "docs/research/claude-md-headlines-by-stage.md",
