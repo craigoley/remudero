@@ -12,18 +12,22 @@ import { runDaemon, type DaemonFreshness, type DaemonOpts } from "#src/lib/daemo
 import * as judge from "#src/lib/deploy-judge.js";
 import { runLiveEditLadder } from "#src/lib/live-edit-ladder.js";
 import { loadPlan } from "#src/lib/plan.js";
-import { DEFAULT_FRESHNESS_RESTART, loadPolicy, policyPath, PolicyError, validatePolicy } from "#src/lib/policy.js";
+import { DEFAULT_FRESHNESS_RESTART, loadPolicy, PolicyError, validatePolicy } from "#src/lib/policy.js";
 import { trackInFlightReview } from "#src/lib/sweep.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
-import { REPO_ROOT } from "#test/helpers/repo-root.js";
+import { committedPolicyPath } from "#test/helpers/committed-policy.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
 
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
-const POLICY_PATH = policyPath(REPO_ROOT);
+const POLICY_PATH = committedPolicyPath();
 const POLICY_TEXT = readFileSync(POLICY_PATH, "utf8");
 const committed = () => loadPolicy(POLICY_PATH);
 const rawPolicy = () => parseYaml(POLICY_TEXT) as Record<string, unknown>;
+
+/** The value in the committed file. The config gardener tunes scoreLimit and stalenessHorizonMs, so no test pins those two. */
+const committedValue = (key: string): number =>
+  (rawPolicy().freshnessRestart as Record<string, { value: number }>)[key]!.value;
 
 /** The committed policy with one freshnessRestart row's `value` replaced. */
 function withRow(key: string, value: number): unknown {
@@ -38,8 +42,8 @@ const sourceCommits = (tag: string, count: number) =>
 
 test("W1-T12228 criterion 1: the policy file has the block freshnessRestart with four one-line bounded rows", () => {
   const rows: Array<[string, number, string, number, number]> = [
-    ["scoreLimit", 18, "DEPLOY_RESTART_SCORE_THRESHOLD", 6, 54],
-    ["stalenessHorizonMs", 14400000, "DEPLOY_RESTART_RATE_CEILING_MS", 900000, 14400000],
+    ["scoreLimit", committedValue("scoreLimit"), "DEPLOY_RESTART_SCORE_THRESHOLD", 6, 54],
+    ["stalenessHorizonMs", committedValue("stalenessHorizonMs"), "DEPLOY_RESTART_RATE_CEILING_MS", 900000, 14400000],
     ["quietWindowMs", 600000, "FRESHNESS_COALESCE_WINDOW_MS", 0, 1800000],
     ["minLifetimeMs", 10800000, "FRESHNESS_MIN_LIFETIME_MS", 0, 21600000],
   ];
@@ -48,6 +52,7 @@ test("W1-T12228 criterion 1: the policy file has the block freshnessRestart with
   for (const [key, value, constant, min, max] of rows) {
     const line = new RegExp(`^  ${key}: \\{ value: ${value}, origin: "lifted:src/lib/deploy-judge\\.ts \\(${constant}\\)", min: ${min}, max: ${max} \\}$`, "m");
     assert.match(POLICY_TEXT, line, `${key} is one flow-style line naming ${constant}`);
+    assert.ok(value >= min && value <= max, `${key} ${value} sits inside its row's bounds`);
     assert.ok(constant in judge, `${constant} is still exported by deploy-judge.ts`);
     assert.equal(policy.values.freshnessRestart[key as keyof typeof DEFAULT_FRESHNESS_RESTART], value);
     assert.deepEqual(policy.bounds[`freshnessRestart.${key}`], { min, max });
@@ -116,7 +121,7 @@ test("W1-T12228 criterion 3: a policy with scoreLimit 9 restarts a busy daemon a
   const dir = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}freshness-policy-`));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const file = join(dir, "policy.yaml");
-  writeFileSync(file, POLICY_TEXT.replace(/^(  scoreLimit: \{ value: )18,/m, "$19,").replace(/^(  quietWindowMs: \{ value: )600000,/m, "$10,"));
+  writeFileSync(file, POLICY_TEXT.replace(/^(  scoreLimit: \{ value: )\d+,/m, "$19,").replace(/^(  quietWindowMs: \{ value: )600000,/m, "$10,"));
   const policy = loadPolicy(file);
   assert.equal(policy.values.freshnessRestart.scoreLimit, 9);
   // The options the daemon command builds from the loaded policy, beside the bound it already threads.
@@ -126,8 +131,8 @@ test("W1-T12228 criterion 3: a policy with scoreLimit 9 restarts a busy daemon a
   assert.equal(decided[0]!.busy, true);
   assert.equal(decided[0]!.pressure, 9);
   assert.equal(decided[0]!.action, "restart", "9 >= scoreLimit 9");
-  // Control: the committed 18 defers the same advance at the same pressure.
-  const control = decisions(await busyDaemon(changes, { ...opts, ...freshnessRestartOpts(committed().values.freshnessRestart), freshnessMinLifetimeMs: 0 }));
+  // Control: a limit of 18 defers the same advance at the same pressure.
+  const control = decisions(await busyDaemon(changes, { ...opts, ...freshnessRestartOpts({ ...committed().values.freshnessRestart, scoreLimit: 18 }), freshnessMinLifetimeMs: 0 }));
   assert.equal(control[0]!.pressure, 9);
   assert.equal(control[0]!.action, "defer", "9 < 18");
 });
@@ -150,14 +155,14 @@ test("W1-T12228 criterion 4: with the default rows the freshness judge decides a
   const explicitCoalesce = {
     ...explicit, window: { value: rows.quietWindowMs, reason: "policy" }, minLifetimeMs: rows.minLifetimeMs,
   };
-  const enough = sourceCommits("enough", limit.value);
+  const enough = sourceCommits("enough", Math.max(limit.value, rows.scoreLimit));
 
   for (const extra of [{}, explicit]) {
     const extraCoalesce = extra === explicit ? explicitCoalesce : {};
     // defer: one low-weight commit while busy.
     const deferred = decide(sourceCommits("low", 1), true, T0, extra);
     assert.equal(deferred.action, "defer");
-    assert.equal(deferred.reason, "busy, and pressure 1 (change 1 + staleness 0) < 18: wait for an idle moment");
+    assert.equal(deferred.reason, `busy, and pressure 1 (change 1 + staleness 0) < ${extra === explicit ? rows.scoreLimit : 18}: wait for an idle moment`);
     // hold for the minimum lifetime: a restart decision 1 minute into a lifetime.
     const young = coalesce(enough, T0 + MINUTE, T0, T0 + MINUTE, extraCoalesce);
     assert.equal(young.action, "hold");

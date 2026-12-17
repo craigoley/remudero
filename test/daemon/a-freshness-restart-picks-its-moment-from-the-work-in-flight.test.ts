@@ -20,19 +20,19 @@ import { freshnessRestartOpts } from "#src/cli/commands/daemon.js";
 import { runDaemon, type DaemonDeps, type DaemonOpts, type LightPassScope, type ReviewAdmissionGate } from "#src/lib/daemon.js";
 import { timeToLikelyFreshnessRestart } from "#src/lib/deploy-judge.js";
 import { loadPlan } from "#src/lib/plan.js";
-import { loadPolicy, policyPath, PolicyError, validatePolicy } from "#src/lib/policy.js";
+import { loadPolicy, PolicyError, validatePolicy } from "#src/lib/policy.js";
 import {
   detachSweepAction, detachedSweepActionCount, drainDetachedSweepActions, drainInFlightReviews, inFlightReviewCount, trackInFlightReview,
 } from "#src/lib/sweep.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
-import { REPO_ROOT } from "#test/helpers/repo-root.js";
+import { committedPolicyPath } from "#test/helpers/committed-policy.js";
 
 type RunResult = Awaited<ReturnType<DaemonDeps["runOne"]>>;
 
 const MINUTE = 60_000;
 const OLD_SHA = "a".repeat(40);
 const NEW_SHA = "b".repeat(40);
-const POLICY_PATH = policyPath(REPO_ROOT);
+const POLICY_PATH = committedPolicyPath();
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -400,7 +400,7 @@ test("W1-T12231 criterion 7: freshnessRestart has bounded rows likelyFraction 0.
   }
   // The loaded rows drive the daemon, and its light pass asks the daemon's own admission: the fix round of 60 minutes
   // is longer than 24 2/3 minutes to the likely restart plus the 30-minute drain.
-  const daemonOpts = freshnessRestartOpts({ ...rows, stalenessHorizonMs: 60 * MINUTE, minLifetimeMs: 0 });
+  const daemonOpts = freshnessRestartOpts({ ...rows, scoreLimit: 18, stalenessHorizonMs: 60 * MINUTE, minLifetimeMs: 0 });
   assert.equal(daemonOpts.freshnessLikelyFraction, rows.likelyFraction);
   assert.equal(daemonOpts.freshnessMaxDrainWaitMs, rows.maxDrainWaitMs);
   const h = restartLanes(t, (unit) => [...reviewHistory(5 * unit, unit), ...fixHistory(60 * unit, unit)], { staleUnits: 30,

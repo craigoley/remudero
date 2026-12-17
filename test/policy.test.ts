@@ -11,7 +11,6 @@ import {
   dailyCostCeilingOverridePath,
   loadPolicy,
   parseOrigin,
-  policyPath,
   PolicyError,
   resolveDailyCostCeiling,
   validatePolicy,
@@ -46,10 +45,11 @@ import { HEADROOM_LIMIT_PCT } from "../src/lib/headroom.js";
 import { DEFAULT_RETRO_MERGES_THRESHOLD, DEFAULT_RETRO_DAYS_THRESHOLD } from "../src/lib/retro.js";
 import type { Config } from "../src/lib/config.js";
 import type { Plan } from "../src/lib/plan.js";
+import { committedPolicyPath } from "./helpers/committed-policy.js";
 import { fakeGitHub } from "./helpers/fake-github.js";
 
 const REPO_ROOT = join(fileURLToPath(new URL(".", import.meta.url)), "..");
-const SHIPPED = policyPath(REPO_ROOT);
+const SHIPPED = committedPolicyPath();
 
 /** A minimal, valid `plan/tasks.yaml` body — just enough for `loadPlan` to accept it;
  *  these lint-plan integration tests are about `plan/policy.yaml`, not task shape. */
