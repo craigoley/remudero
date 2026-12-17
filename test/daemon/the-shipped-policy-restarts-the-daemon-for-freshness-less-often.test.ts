@@ -7,11 +7,11 @@ import { readFileSync } from "node:fs";
 
 import { freshnessRestartLadder, freshnessRestartOpts } from "#src/cli/commands/daemon.js";
 import * as judge from "#src/lib/deploy-judge.js";
-import { loadPolicy, PolicyError, validatePolicy } from "#src/lib/policy.js";
-import { committedPolicyPath } from "#test/helpers/committed-policy.js";
+import { loadPolicy, policyPath, PolicyError, validatePolicy } from "#src/lib/policy.js";
+import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 const HOUR = 3_600_000;
-const POLICY_PATH = committedPolicyPath();
+const POLICY_PATH = policyPath(REPO_ROOT);
 const shipped = () => loadPolicy(POLICY_PATH);
 const raw = () => parseYaml(readFileSync(POLICY_PATH, "utf8")) as Record<string, unknown>;
 

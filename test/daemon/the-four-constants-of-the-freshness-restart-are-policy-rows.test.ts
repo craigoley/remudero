@@ -12,15 +12,15 @@ import { runDaemon, type DaemonFreshness, type DaemonOpts } from "#src/lib/daemo
 import * as judge from "#src/lib/deploy-judge.js";
 import { runLiveEditLadder } from "#src/lib/live-edit-ladder.js";
 import { loadPlan } from "#src/lib/plan.js";
-import { DEFAULT_FRESHNESS_RESTART, loadPolicy, PolicyError, validatePolicy } from "#src/lib/policy.js";
+import { DEFAULT_FRESHNESS_RESTART, loadPolicy, policyPath, PolicyError, validatePolicy } from "#src/lib/policy.js";
 import { trackInFlightReview } from "#src/lib/sweep.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
-import { committedPolicyPath } from "#test/helpers/committed-policy.js";
+import { REPO_ROOT } from "#test/helpers/repo-root.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
 
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
-const POLICY_PATH = committedPolicyPath();
+const POLICY_PATH = policyPath(REPO_ROOT);
 const POLICY_TEXT = readFileSync(POLICY_PATH, "utf8");
 const committed = () => loadPolicy(POLICY_PATH);
 const rawPolicy = () => parseYaml(POLICY_TEXT) as Record<string, unknown>;

@@ -19,7 +19,6 @@ import type { GardenerDeps } from "#src/lib/gardener.js";
 import { loadPolicy, policyPath } from "#src/lib/policy.js";
 import { writeLedger } from "#test/helpers/ledger-fixture.js";
 import { ownedFixtureDir, type FixtureScope } from "#test/helpers/owned-fixture-dir.js";
-import { committedPolicyPath } from "#test/helpers/committed-policy.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 const ISO = fixedClock(Date.parse("2026-11-23T12:00:00.000Z")).iso();
@@ -208,7 +207,7 @@ test("W1-T12232 criterion 5: a row with a null cost part is not counted, the pas
 });
 
 test("W1-T12232 criterion 6: configCandidates returns the proposal as one edit of one line of plan/policy.yaml, it passes the config gardener's canary, and a cooling or held scope is not proposed again", (t) => {
-  const realText = readFileSync(committedPolicyPath(), "utf8");
+  const realText = readFileSync(policyPath(REPO_ROOT), "utf8");
   const real = restartPolicyRows(realText).find((r) => r.name === "scoreLimit")!;
   assert.ok(real && real.value > real.min, "the real scoreLimit row can be lowered");
   const inv = inventory(input(cycles(20, 9 * HOUR, HOUR), realText));

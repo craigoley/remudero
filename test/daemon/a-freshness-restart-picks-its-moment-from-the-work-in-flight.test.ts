@@ -20,19 +20,19 @@ import { freshnessRestartOpts } from "#src/cli/commands/daemon.js";
 import { runDaemon, type DaemonDeps, type DaemonOpts, type LightPassScope, type ReviewAdmissionGate } from "#src/lib/daemon.js";
 import { timeToLikelyFreshnessRestart } from "#src/lib/deploy-judge.js";
 import { loadPlan } from "#src/lib/plan.js";
-import { loadPolicy, PolicyError, validatePolicy } from "#src/lib/policy.js";
+import { loadPolicy, policyPath, PolicyError, validatePolicy } from "#src/lib/policy.js";
 import {
   detachSweepAction, detachedSweepActionCount, drainDetachedSweepActions, drainInFlightReviews, inFlightReviewCount, trackInFlightReview,
 } from "#src/lib/sweep.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
-import { committedPolicyPath } from "#test/helpers/committed-policy.js";
+import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 type RunResult = Awaited<ReturnType<DaemonDeps["runOne"]>>;
 
 const MINUTE = 60_000;
 const OLD_SHA = "a".repeat(40);
 const NEW_SHA = "b".repeat(40);
-const POLICY_PATH = committedPolicyPath();
+const POLICY_PATH = policyPath(REPO_ROOT);
 
 function deferred<T>() {
   let resolve!: (value: T) => void;

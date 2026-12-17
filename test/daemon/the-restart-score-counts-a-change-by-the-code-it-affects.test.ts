@@ -21,12 +21,12 @@ import {
   type DeployWorthChange,
 } from "#src/lib/deploy-judge.js";
 import { loadPlan } from "#src/lib/plan.js";
-import { loadPolicy, PolicyError, validatePolicy } from "#src/lib/policy.js";
+import { loadPolicy, policyPath, PolicyError, validatePolicy } from "#src/lib/policy.js";
 import { classifyAdvanceCommit, daemonFreshnessFromService, type AdvanceClosure, type ServiceFreshness } from "#src/lib/self-sync.js";
 import { trackInFlightReview } from "#src/lib/sweep.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import { hostIndependentDaemonDeps } from "#test/helpers/daemon-host-pins.js";
-import { committedPolicyPath } from "#test/helpers/committed-policy.js";
+import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
@@ -180,13 +180,13 @@ async function busyDaemon(read: (nowMs: number) => DaemonFreshness, opts: Daemon
 const decisions = (rows: Row[]) => rows.filter((row) => row.step === "daemon.freshness_decision");
 
 test("W1-T12230 criterion 3: the policy row loopOnlyHorizonMs reaches runDaemon through the daemon command's options", async () => {
-  const raw = parseYaml(readFileSync(committedPolicyPath(), "utf8")) as Record<string, Record<string, Record<string, unknown>>>;
+  const raw = parseYaml(readFileSync(policyPath(REPO_ROOT), "utf8")) as Record<string, Record<string, Record<string, unknown>>>;
   raw.freshnessRestart!.stalenessHorizonMs = { ...raw.freshnessRestart!.stalenessHorizonMs!, value: HOUR };
   raw.freshnessRestart!.loopOnlyHorizonMs = { ...raw.freshnessRestart!.loopOnlyHorizonMs!, value: 3 * HOUR };
   const opts = freshnessRestartOpts(validatePolicy(raw).values.freshnessRestart);
   assert.equal(opts.freshnessStalenessHorizonMs, HOUR);
   assert.equal(opts.freshnessLoopOnlyHorizonMs, 3 * HOUR, "the daemon command passes the row on");
-  const shipped = freshnessRestartOpts(loadPolicy(committedPolicyPath()).values.freshnessRestart);
+  const shipped = freshnessRestartOpts(loadPolicy(policyPath(REPO_ROOT)).values.freshnessRestart);
   assert.equal(shipped.freshnessLoopOnlyHorizonMs, FRESHNESS_LOOP_ONLY_HORIZON_MS, "the shipped row reaches the daemon");
   const reading = (): DaemonFreshness => ({ stale: true, oldSha: sha("e0"), newSha: loop.sha, changes: [loop] });
   const rows = decisions(await busyDaemon(reading, opts, 30 * MINUTE));
@@ -223,9 +223,9 @@ test("W1-T12230 criterion 4: with a reviewer commit the staleness reaches the sc
 });
 
 test("W1-T12230 criterion 5: freshnessRestart has the bounded row loopOnlyHorizonMs, never below stalenessHorizonMs", () => {
-  const text = readFileSync(committedPolicyPath(), "utf8");
+  const text = readFileSync(policyPath(REPO_ROOT), "utf8");
   assert.match(text, /^ {2}loopOnlyHorizonMs: \{ value: 14400000, origin: "lifted:src\/lib\/deploy-judge\.ts \(FRESHNESS_LOOP_ONLY_HORIZON_MS\)", min: 3600000, max: 43200000 \}$/m);
-  const policy = loadPolicy(committedPolicyPath());
+  const policy = loadPolicy(policyPath(REPO_ROOT));
   const rows = policy.values.freshnessRestart;
   assert.equal(rows.loopOnlyHorizonMs, FRESHNESS_LOOP_ONLY_HORIZON_MS);
   assert.ok(rows.loopOnlyHorizonMs! >= rows.stalenessHorizonMs);
