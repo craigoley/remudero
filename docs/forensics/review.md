@@ -133,6 +133,90 @@ change on these results: both related suites passed alone, the production grep p
 passed, and the retry's two-file production spawn passed. Nothing was changed in `src`
 or `scripts`.
 
+## Can a refused reviewer model's divergence incident close? (W1-T16817)
+
+Source and line numbers are from the checkout's `origin/main` at
+`f52a38c23bfff5e93c068772fa4d2c98dc01f4fe`. This checkout holds no
+`state/reviewer-health.json`, so the production `modelIncidents` entries and
+any actual closures are unobserved here.
+
+### What deletes an incident
+
+- **Closure.** `reconcileModels` is the sole incident-closing deleter.
+  It requires an existing incident, a judgment other than `diverged`, and two
+  non-null overlapping intervals (`src/lib/reviewer-health.ts:3598–3613`).
+  If there is an issue URL, the issue must close successfully first
+  (`src/lib/reviewer-health.ts:3642–3650`). The in-memory deletion is at
+  `src/lib/reviewer-health.ts:3652`. The same function applies it to a fresh
+  copy under the state lock with `incidents.delete(model)`, then saves it
+  (`src/lib/reviewer-health.ts:3661–3671`).
+- **Checkpoint fallback.** If the full evaluation save throws, the evaluator
+  writes a SHA-only checkpoint and retains the full state in process
+  (`src/lib/reviewer-health.ts:3819–3826`). That write omits the entire
+  `modelIncidents` map from disk (`src/lib/reviewer-health.ts:3332–3339`).
+  Subsequent evaluations recover it from memory if the checkpoint still
+  matches (`src/lib/reviewer-health.ts:3311–3329`). The auction reader reads
+  the file directly (`src/lib/reviewer-model-incidents.ts:34–46`), so the
+  omission can make the refusal disappear even though no closure ran.
+  Loading an absent, malformed, or version-mismatched state also starts from
+  an empty map and reseeds from the ledger on evaluation
+  (`src/lib/reviewer-health.ts:296–299`, `3253–3265`, `3755–3763`).
+
+### What can change once the auction stops serving the model
+
+For auctioned Codex reviews, the worker supplies the refusal list to model
+selection, which filters the refused candidates (`src/lib/worker.ts:3000–3019`,
+`src/lib/worker-provider.ts:1713–1723`). Reviewer health counts only posted,
+attributed PASS and FAIL verdicts, and shadow verdicts carry no attribution
+for this count (`src/lib/reviewer-health.ts:337–350`, `415–432`). Once the
+model stops producing live verdicts and the evaluator has counted any already
+posted, its own PASS and FAIL counts stop changing. In `judgeEvaluatorModels`,
+its Wilson interval is therefore frozen for a fixed SHA population and model
+family. The calculation uses shared reviewer-code SHAs when available, otherwise
+healthy SHAs, and splits the statistical threshold across the models judged.
+Changes to that population or model family can change the computed bounds
+without a fresh verdict from the refused model. With its interval frozen,
+closure needs the pooled baseline interval to move into overlap. Only other
+models' verdicts in the selected population contribute to that baseline
+(`src/lib/reviewer-health.ts:1300–1348`).
+
+### What calibration can do
+
+The cadence runs model-pinned shadow reviews on frozen cases and writes
+`review.calibration.result` rows with the incident ID and pair decisions
+(`src/run-task.ts:22198–22210`, `22413`,
+`src/lib/reviewer-calibration.ts:936–963`, `840–853`). While the incident
+remains recorded, those rows are the only evidence from verdicts outside the
+auction that can lift the refusal. `decidesInFavour` accepts a matching
+incident result from the current opening that names the model as better on
+`control-false-fail`. The refusal reader then omits the model from its
+returned list and leaves the incident in place. A decision against the model
+or an undecided pair leaves both in place when there is no qualifying
+favourable result (`src/lib/reviewer-model-incidents.ts:56–67`, `85–111`).
+
+Subscription headroom alone is insufficient. For a needed, unrun case
+within the pass budget, `incidentAdmissionRefusal` requires measured fleet
+liveness of `up` and readable provider capacity that qualifies on subscription
+headroom above the routing reserve. It bypasses the quiet-fleet gate for an
+incident's subscription model and declines credits or other fallback lanes
+(`src/lib/reviewer-calibration.ts:704–719`, `790–815`). `incidentHoldsEpoch`
+keeps the current epoch if an undecided pair still has a case of the relevant
+metric that the diverged model has yet to run. Once that model has run every
+case, the pair stops holding the epoch even if it remains undecided.
+`NEW_EPOCH_ESCAPED_DEFECTS` then governs the next epoch, which freezes when
+there are 20 new qualifying escaped defects and no other pair holds the epoch
+(`src/lib/reviewer-calibration.ts:71`, `628–648`, `752–773`).
+
+**Answer.** Yes. An incident for a still-refused model can close with no
+further auction verdicts if the baseline reaches overlap and
+`reconcileModels` completes closure (`src/lib/reviewer-health.ts:1343–1348`,
+`3598–3613`, `3642–3671`). A favourable calibration decision can instead
+lift the refusal while the incident remains open, allowing later live
+verdicts to change the model's interval. The same overlap and reconciliation
+are still required for closure (`src/lib/reviewer-model-incidents.ts:56–67`,
+`104–111`, `src/lib/worker.ts:3003–3019`, `src/lib/reviewer-health.ts:415–432`,
+`3642–3671`).
+
 ## module header
 
 ### Base lines 24-45 — The JUDGE (MASTER-PLAN §12 rule…
