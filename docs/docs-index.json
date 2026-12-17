@@ -1160,6 +1160,12 @@
       "grepHint": "Core memory-shed incident replay, 2026-11-26–27 UTC"
     },
     {
+      "path": "docs/forensics/w1-t15352-record-location.md",
+      "title": "W1-T15352 task record location",
+      "summary": "Verdict: located",
+      "grepHint": "W1-T15352 task record location"
+    },
+    {
       "path": "docs/forensics/w1-t15414-record-absence.md",
       "title": "W1-T15414 plan record provenance",
       "summary": "Cause class — never reached origin/main of the public implementation repository.",
