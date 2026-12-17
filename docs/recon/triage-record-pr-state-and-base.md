@@ -174,25 +174,18 @@ The proposed ownership premise is stale:
   daemon freshness change. W1-T126 is therefore not an open owning task.
   Process restart is also distinct from worktree sync.
 
-**Cause established for the apparent inconsistency:** the diagnosis treats an
-absent ops record as evidence of an old core checkout and compares unqualified
-PR numbers across repositories. The record filing's live API response also names
-an operator branch, `run-unfiled-179701246778561`, not a `run-TRIAGE-*` branch.
-It establishes no link from that filing to a triage worktree at core #3901.
+The proposed explanation that triage used an old operator checkout is not
+supported by the production creation path described above: a newly created
+triage worktree fetches and checks `origin/main`, while a resumed publication
+receipt may reuse an existing worktree. The available evidence does not identify
+which path #3901 took, whether a remote read failed, or whether the remote moved
+after creation. Therefore the exact cause of the old base is **unestablished**;
+the absent ops record and unqualified PR numbers do not establish it.
 
-**Open owning task for the stale-checkout contribution: W1-T79.** Its plan entry
-(`plan/tasks.yaml`, “CLI self-freshness”) remains `status: queued` and directly
-owns the behavior implicated when a checkout's CLI is behind `origin/main`: it
-requires a clean behind checkout to sync and execute the new code. W1-T60 is
-closed and concerns dispatching the plan from `origin/main`; it does not make an
-already-running CLI current. W1-T79 is therefore the open task that owns this
-identified cause: a checkout can be stale when it invokes triage because no
-shipped CLI entry freshness mechanism advances it. This explains why triage can
-run old code against a fresh `origin/main` worktree.
-
-The exact historical worktree-base cause for the purported #3901 incident is
-still unproven: no retained run receipt identifies its repository, creation
-base, remote-head observation, `worktree.base_uncheckable` event, or resumed
-publication receipt. The note names the known open owner for the stale-checkout
-cause without claiming those missing incident-specific facts. W1-T79 is a
-separate remedy proposal and is not filed by this recon task.
+The prior draft cited W1-T79 as an open owner for stale CLI code. That attribution
+is withdrawn: reviewer evidence identifies CLI freshness as shipped by PR #662
+(`e773788a25`), and `queued` is a test hold, not evidence that W1-T79 is open.
+W1-T243 and W1-T60 are closed, and W1-T126 is merged. No open task in the
+available evidence owns the still-unknown cause of this particular worktree's
+base. The run receipt needed to distinguish a resumed worktree, failed remote
+read, and post-creation movement is absent. This recon does not file a remedy.
