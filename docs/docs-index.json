@@ -230,6 +230,12 @@
       "grepHint": "W1-T14642 ops-catalog verdict"
     },
     {
+      "path": "docs/audits/w1-t15144-authoritative-record.md",
+      "title": "W1-T15144 authoritative record search",
+      "summary": "authoritative-record-verdict: ABSENT",
+      "grepHint": "W1-T15144 authoritative record search"
+    },
+    {
       "path": "docs/audits/w1-t16099-record-lookup.md",
       "title": "W1-T16099 task record lookup",
       "summary": "verdict: FOUND",
