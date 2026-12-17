@@ -6,7 +6,9 @@
  * answered `unknown` ("marker absence does not prove complete process-tree quiescence") with a complete quiescent
  * scan, but the `proc-scan-quiescent` class needs a recorded cadence, so no waiter could ever free it.
  *
- * Now such a lease, once its last beat is stale, takes the same two-scan class at TEST_SLOT_WITHDRAWN_SCAN_SPACING_MS.
+ * W1-T14361: withdrawal records the cadence it withdrew (`withdrawnIntervalMs`). Once its last beat is stale, such a
+ * lease takes the same two-scan class, spaced by that cadence.
+ * INVARIANT spacing-is-recorded-never-invented: a lease that records no cadence is never freed by quiet scans.
  * INVARIANT live-holder-kept: a slot whose holder pid is alive is never reclaimed.
  * INVARIANT scope-evidence-unchanged (W1-T14253): a withdrawn lease that records a dedicated cgroup scope never takes the
  * two-scan class, even when its scope cannot be read; only scope evidence ends it.
@@ -21,11 +23,12 @@ import { test, type TestContext } from "node:test";
 
 import {
   acquireTestSlot, beatTestSlot, INITIAL_PID_NAMESPACE, probeReservedTree, TEST_SLOT_HEARTBEAT_MS, TEST_SLOT_RUN_ENV, TEST_SLOT_SILENT_BEATS,
-  TEST_SLOT_WITHDRAWN_SCAN_SPACING_MS, testSlotProcessFacts, type TestSlotHolder, type TestSlotOptions,
+  testSlotProcessFacts, type TestSlotHolder, type TestSlotOptions,
 } from "#src/lib/test-slot.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 
-const SPACING = TEST_SLOT_WITHDRAWN_SCAN_SPACING_MS;
+/** The cadence every fixture lease withdrew, so its two scans are spaced by it. */
+const SPACING = TEST_SLOT_HEARTBEAT_MS;
 const SILENCE_MS = TEST_SLOT_SILENT_BEATS * TEST_SLOT_HEARTBEAT_MS;
 const STALE_MS = SILENCE_MS + 1;
 const IDLE = () => ({ cores: 8, load1: 0 });
@@ -48,7 +51,7 @@ function withdrawn(now: number, fields: Partial<TestSlotHolder> = {}): TestSlotH
   const beat = new Date(now - STALE_MS).toISOString();
   return { pid: fields.pid ?? deadPid(), host: hostname(), bootId: "boot-1", pidNs: "ns-1", ownerUid: process.getuid?.(),
     processStart: "proc:500", ownerNonce: "nonce-w", startedAt: beat, heartbeatAt: beat, label: "dead withdrawn owner",
-    workIdentity: "reservation-marker-v1", concurrency: 1, ...fields };
+    workIdentity: "reservation-marker-v1", concurrency: 1, withdrawnIntervalMs: SPACING, ...fields };
 }
 
 function writeHolder(path: string, held: TestSlotHolder): void {
@@ -134,6 +137,7 @@ test("W1-T15110 criterion 1: a dead holder with a stale heartbeat is reclaimed w
   const quietTable = { [subsequentPid]: { start: Number(processStart.slice("proc:".length)) + 1 } };
   const recorded = withdrawn(time.clock.now(), {
     pid: owner.pid!, processStart, startedAt: time.clock.iso(), heartbeatIntervalMs: TEST_SLOT_HEARTBEAT_MS,
+    withdrawnIntervalMs: undefined,
   });
   writeHolder(path, recorded);
   assert.equal(beatTestSlot({
@@ -144,6 +148,7 @@ test("W1-T15110 criterion 1: a dead holder with a stale heartbeat is reclaimed w
   const held = JSON.parse(readFileSync(path, "utf8")) as TestSlotHolder;
   assert.equal(held.heartbeatIntervalMs, undefined);
   assert.equal(held.withdrawnHeartbeatIntervalMs, TEST_SLOT_HEARTBEAT_MS);
+  assert.equal(held.withdrawnIntervalMs, TEST_SLOT_HEARTBEAT_MS);
   assert.equal(held.heartbeatAt, time.clock.iso());
   owner.stdin.end();
   assert.deepEqual(await exited, [0, null]);
@@ -206,23 +211,39 @@ test("W1-T15110 criterion 1: a withdrawn lease is still kept while its beat is f
   assert.equal(JSON.parse(readFileSync(path, "utf8")).ownerNonce, "nonce-w");
 });
 
-test("W1-T15110: withdrawal uses the previous cadence or the production cadence for older records", t => {
-  for (const previousCadence of [TEST_SLOT_HEARTBEAT_MS * 2, undefined]) {
+test("W1-T15110: the withdrawn cadence sets both staleness and scan spacing", t => {
+  const dir = slotDir(t), path = join(dir, "slot-1.json");
+  const time = fakeTime(Date.now());
+  const beat = time.clock.iso(), cadence = TEST_SLOT_HEARTBEAT_MS * 2;
+  writeHolder(path, withdrawn(time.clock.now(), { startedAt: beat, heartbeatAt: beat, withdrawnIntervalMs: cadence }));
+  time.advance(TEST_SLOT_SILENT_BEATS * cadence);
+  assert.equal(attempt(dir, time, QUIET).lease.outcome, "wait_bound_exceeded");
+  assert.equal(existsSync(`${path}.quiescent-scan.json`), false);
+  time.advance(1);
+  assert.equal(attempt(dir, time, QUIET).lease.outcome, "wait_bound_exceeded");
+  time.advance(cadence - 1);
+  assert.equal(attempt(dir, time, QUIET).lease.outcome, "wait_bound_exceeded", "the withdrawn cadence has not elapsed");
+  time.advance(1);
+  const terminal = attempt(dir, time, QUIET);
+  assert.equal(terminal.lease.outcome, "acquired", terminal.lease.note);
+  terminal.lease.release?.();
+  assert.equal(terminal.reclaimed[0]!.spacing_ms, cadence);
+});
+
+test("W1-T15110: an older record with no recorded cadence is withheld, never given a default spacing", t => {
+  // Neither field W1-T14361 reads; the second shape also carries the legacy field, which sets no spacing.
+  for (const legacy of [undefined, TEST_SLOT_HEARTBEAT_MS]) {
     const dir = slotDir(t), path = join(dir, "slot-1.json");
     const time = fakeTime(Date.now());
-    const beat = time.clock.iso();
-    writeHolder(path, withdrawn(time.clock.now(), {
-      startedAt: beat, heartbeatAt: beat, withdrawnHeartbeatIntervalMs: previousCadence,
-    }));
-    time.advance(TEST_SLOT_SILENT_BEATS * (previousCadence ?? TEST_SLOT_HEARTBEAT_MS));
-    assert.equal(attempt(dir, time, QUIET).lease.outcome, "wait_bound_exceeded");
-    assert.equal(existsSync(`${path}.quiescent-scan.json`), false);
-    time.advance(1);
-    assert.equal(attempt(dir, time, QUIET).lease.outcome, "wait_bound_exceeded");
-    time.advance(SPACING);
-    const terminal = attempt(dir, time, QUIET);
-    assert.equal(terminal.lease.outcome, "acquired", terminal.lease.note);
-    terminal.lease.release?.();
+    writeHolder(path, withdrawn(time.clock.now(), { withdrawnIntervalMs: undefined, withdrawnHeartbeatIntervalMs: legacy }));
+    for (let i = 0; i < 3; i += 1) {
+      const run = attempt(dir, time, QUIET);
+      assert.equal(run.lease.outcome, "wait_bound_exceeded");
+      assert.equal(run.reclaimed.length, 0);
+      assert.equal(existsSync(`${path}.quiescent-scan.json`), false);
+      time.advance(SILENCE_MS);
+    }
+    assert.equal(JSON.parse(readFileSync(path, "utf8")).ownerNonce, "nonce-w");
   }
 });
 

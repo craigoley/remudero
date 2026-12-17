@@ -1352,8 +1352,10 @@ export function beatTestSlot(handle: TestSlotHeartbeatHandle, opts: { withdraw?:
       delete next.heartbeatIntervalMs;
       delete next.withdrawnHeartbeatIntervalMs;
       delete next.withdrawnIntervalMs;
-      if (opts.withdraw) next.withdrawnIntervalMs = handle.intervalMs;
-      else next.heartbeatIntervalMs = handle.intervalMs;
+      if (opts.withdraw) {
+        next.withdrawnHeartbeatIntervalMs = handle.intervalMs;
+        next.withdrawnIntervalMs = handle.intervalMs;
+      } else next.heartbeatIntervalMs = handle.intervalMs;
       const body = Buffer.from(JSON.stringify(next));
       let offset = 0;
       while (offset < body.length) {
