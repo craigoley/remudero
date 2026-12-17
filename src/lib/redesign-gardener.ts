@@ -12,10 +12,11 @@ import { writeAtomic } from "./fs-race-safe.js";
 import { gardenLedgerBucket, gardenStatePath, readGardenState, type GardenAction, type GardenCheckout, type GardenerDeps, type GardenSpec, type GardenTaskIdMinter } from "./gardener.js";
 import { readMainHistory } from "./hot-file-gardener.js";
 import { readOriginMainSha } from "./inbox.js";
+import { recordedLedgerSteps } from "./ledger-evidence.js";
 import { readLedgerUnionRecordsSync } from "./ledger-union.js";
 import { machineShardFilingRefusal, reparkStaleRuling } from "./machine-filing.js";
 import { renderFilingRulingBlock, type MachineJudgement } from "./machine-filing-judge.js";
-import { parseTasksFromYaml, type Plan, type Task } from "./plan.js";
+import { parseTasksFromYaml, type LedgerEvidenceSpec, type Plan, type Task } from "./plan.js";
 import { grepProofHeldAt, grepProofHolds, planCheapFingerprint, planInventory, type PlanGardenOps, type PlanInventory, type PlanOpsCatalog, type PlanOpsRead } from "./plan-gardener.js";
 import { escapeGrepLiteral, planPrPreflightAtCommitAsync } from "./plan-pr-emitter.js";
 import { PR_OPEN_SATISFIED_BY_MAIN_STEP } from "./pr-open.js";
@@ -80,6 +81,8 @@ export type PathKind = "file" | "dir" | "none";
 export interface RedesignEdit {
   filesAdd: string[];
   proofs: Array<{ criterion: number; proof: string }>;
+  /** W1-T17184: the ledger rows the next builder needs staged, joined to the ones the record already names. */
+  ledgerEvidence?: Pick<LedgerEvidenceSpec, "steps" | "window_days">;
   amendment: string;
   reason: string;
 }
@@ -155,6 +158,8 @@ export interface RedesignSources {
   readTarget?: (rel: string) => string | undefined;
   /** Undefined means the head could not be read; it is not evidence that a proof is absent. */
   proofResolvesAt?: (proof: string, head: string) => boolean | undefined | Promise<boolean | undefined>;
+  /** W1-T17184: every step the ledger's archives hold. Throws when none can be read. */
+  ledgerSteps: () => Promise<ReadonlySet<string>>;
   /** W1-T15406: reserves one task id for a split child against the branch its landing files from. Absent, no split lands. */
   mintTaskId?: GardenTaskIdMinter;
   prepareSplitMinter?: () => Promise<GardenTaskIdMinter>;
@@ -418,11 +423,29 @@ const THREAT_MODEL_ASK = [
 const OPERATOR_INPUT_ASK = [
   "",
   "OPERATOR INPUT MISSING: a worker refused a criterion as needs-operator-input. Writing the missing input down as a",
-  "precondition does not supply it, and an amendment of words alone is refused. Change a proof or add a file so the next",
-  "build can satisfy the same claim without that input, or answer GRILL and say in the reason what a person must decide.",
+  "precondition does not supply it, and an amendment of words alone is refused.",
+  "First ask whether the missing input is rows of the fleet's ledger, which no worker can read: an extract, an aggregate, a",
+  "count, an error text or a reason that some recorded step carries. Then no person is needed: answer amend, and name the",
+  "rows in a `ledger_evidence` field of the JSON object. Words in the amendment stage nothing; only the field does:",
+  '{"verdict":"amend","reason":"one sentence","files_add":[],"proofs":[],"ledger_evidence":{"steps":["run.start"],"window_days":7},"amendment":"plain text"}',
+  "The daemon is authorized to read those rows and puts them in the next builder's checkout. Name every step the criterion",
+  "counts or joins, and a window in whole days that covers the period it measures. Code checks each name, so choose the",
+  "likeliest ones instead of asking a person to confirm them.",
+  "Otherwise: Change a proof or add a file so the next build can satisfy the same claim without that input, or answer GRILL",
+  "and say in the reason what a person must decide.",
 ];
 
-export function redesignPrompt(candidate: RedesignCandidate): string {
+/** The step names to choose from, whole, so the Architect copies a name instead of building or recalling one. */
+async function ledgerStepMenu(sources: RedesignSources): Promise<string> {
+  try {
+    return `LEDGER STEPS, every one the ledger holds; copy names from here exactly:\n${[...await sources.ledgerSteps()].sort().join(" ")}`;
+  } catch (error) {
+    const reason = String((error as Error)?.message ?? error);
+    return `LEDGER STEPS could not be read (${reason}), so a ledger_evidence cannot be accepted now.`;
+  }
+}
+
+export function redesignPrompt(candidate: RedesignCandidate, stepMenu = ""): string {
   return [
     "You are the plan Architect (MASTER-PLAN §5B). A fix worker could not build this task and stood down, so its PR waits on",
     "a person. Propose the SMALLEST amendment to the task record that lets the next build satisfy the SAME claims.",
@@ -462,7 +485,7 @@ export function redesignPrompt(candidate: RedesignCandidate): string {
     "WHY IT IS HELD:",
     ...candidate.evidence.map((e) => `- ${e}`),
     ...(candidate.evidence.some((e) => e.includes(NEW_FINDINGS_MARKER)) ? THREAT_MODEL_ASK : []),
-    ...(awaitsOperatorInput(candidate.text) ? OPERATOR_INPUT_ASK : []),
+    ...(awaitsOperatorInput(candidate.text) ? [...OPERATOR_INPUT_ASK, "", stepMenu] : []),
   ].join("\n");
 }
 
@@ -508,7 +531,50 @@ export function parseRedesignAnswer(text: string): Parsed {
   if (!filesAdd.every((p) => typeof p === "string") ||
       !proofs.every((p) => typeof p === "object" && p !== null && Number.isSafeInteger((p as Row).criterion) && typeof (p as Row).proof === "string") ||
       !amendment || !reason) return { verdict: "unparseable", reason: "amend needs reason, amendment, string files_add and {criterion, proof} proofs" };
-  return { verdict: "amend", edit: { filesAdd: filesAdd as string[], proofs: proofs as RedesignEdit["proofs"], amendment, reason } };
+  const evidence = value.ledger_evidence ?? undefined;
+  if (evidence !== undefined && !isEvidenceAsk(evidence)) {
+    return { verdict: "unparseable", reason: "ledger_evidence needs steps (exact ledger step names) and window_days (a positive whole number)" };
+  }
+  return { verdict: "amend", edit: { filesAdd: filesAdd as string[], proofs: proofs as RedesignEdit["proofs"], amendment, reason,
+    ...(evidence === undefined ? {} : { ledgerEvidence: { steps: evidence.steps, window_days: evidence.window_days } }) } };
+}
+
+/** The names are written into the record's text, so only plain step names pass. */
+function isEvidenceAsk(value: unknown): value is NonNullable<RedesignEdit["ledgerEvidence"]> {
+  const { steps, window_days: days } = value as Row;
+  return Array.isArray(steps) && steps.length > 0 && steps.every((s) => typeof s === "string" && /^[\w.:-]+$/.test(s)) &&
+    Number.isSafeInteger(days) && (days as number) > 0;
+}
+
+/** The record's `ledger_evidence` after this edit: the steps of both and the longer window, so it only grows. */
+function grownEvidence(task: Task, edit: RedesignEdit): LedgerEvidenceSpec | undefined {
+  const had = task.ledger_evidence;
+  const ask = edit.ledgerEvidence;
+  if (ask === undefined) return had;
+  return { ...had, steps: [...new Set([...had?.steps ?? [], ...ask.steps])], window_days: Math.max(had?.window_days ?? 0, ask.window_days) };
+}
+
+const evidenceGrows = (task: Task, edit: RedesignEdit): boolean =>
+  JSON.stringify(grownEvidence(task, edit)) !== JSON.stringify(task.ledger_evidence);
+
+/** W1-T17184: the reason the asked rows are refused, or undefined. A made-up step would stage nothing and still release the hold. */
+async function ledgerEvidenceRefusal(task: Task, edit: RedesignEdit, sources: RedesignSources): Promise<string | undefined> {
+  const had = task.ledger_evidence;
+  if (edit.ledgerEvidence === undefined && had === undefined && /\bledger[ _]evidence\b/i.test(edit.amendment)) {
+    return "the amendment says the next builder gets ledger evidence, but the answer has no ledger_evidence field, so nothing would be staged";
+  }
+  if (!evidenceGrows(task, edit)) return undefined;
+  if (had !== undefined && had.steps.length === 0 && had.step_pattern === undefined) {
+    return "ledger_evidence already selects every step of the runs it names, and a step name would narrow it";
+  }
+  try {
+    const known = new Set([...await sources.ledgerSteps(), ...had?.steps ?? []]);
+    const unknown = edit.ledgerEvidence!.steps.filter((step) => !known.has(step));
+    return unknown.length === 0 ? undefined : `the ledger holds no step named ${unknown.join(", ")}; name steps from the list`;
+  } catch (error) {
+    const reason = String((error as Error)?.message ?? error);
+    return `the ledger steps could not be checked (${reason})`;
+  }
 }
 
 /** Rule 16 and the operator's grants, checked in code: the reason an edit is refused, or undefined. */
@@ -538,7 +604,7 @@ export function redesignEditRefusal(
     const commentOnly = commentOnlyGrepProofRefusal(proof, readTarget);
     if (commentOnly !== undefined) return `criterion ${criterion}'s proof is refused: ${commentOnly}`;
   }
-  if (edit.filesAdd.length === 0 && edit.proofs.length === 0 && task.amendment?.includes(edit.amendment)) return "the edit changes nothing";
+  if (edit.filesAdd.length === 0 && edit.proofs.length === 0 && !evidenceGrows(task, edit) && task.amendment?.includes(edit.amendment)) return "the edit changes nothing";
   return undefined;
 }
 
@@ -547,10 +613,10 @@ const awaitsOperatorInput = (shardText: string): boolean => liveRefusalClasses(s
 /** W1-T16983: any amendment changes the record, and a changed record releases its hold. When a worker refused for input
  *  only a person can give, an edit of words alone supplies none of it, so the next build meets the same refusal. */
 export function statedPreconditionRefusal(shardText: string, task: Task, edit: RedesignEdit): string | undefined {
-  const changes = edit.filesAdd.some((path) => !(task.files ?? []).includes(path)) ||
+  const changes = evidenceGrows(task, edit) || edit.filesAdd.some((path) => !(task.files ?? []).includes(path)) ||
     edit.proofs.some(({ criterion, proof }) => task.acceptance?.[criterion - 1]?.proof !== proof);
   if (changes || !awaitsOperatorInput(shardText)) return undefined;
-  return "a worker refused this task as needs-operator-input, and the amendment changes no file and no proof: stating the " +
+  return "a worker refused this task as needs-operator-input, and the amendment changes no file, no proof and no ledger row: stating the " +
     "missing input does not supply it, so the next build would be refused again. Answer GRILL when a person must decide";
 }
 
@@ -565,6 +631,16 @@ export function applyRedesignEdit(text: string, rel: string, edit: RedesignEdit,
     if (files === null) return { refused: "the shard has no block-list files:" };
     const at = files.index + files[0].length;
     next = next.slice(0, at) + fresh.map((p) => `    - ${p}\n`).join("") + next.slice(at);
+  }
+  const evidence = grownEvidence(before[0]!, edit);
+  if (evidence !== undefined && evidenceGrows(before[0]!, edit)) {
+    const fields = [`steps: [${evidence.steps.join(", ")}]`,
+      ...(evidence.step_pattern === undefined ? [] : [`step_pattern: ${JSON.stringify(evidence.step_pattern)}`]),
+      ...(evidence.run_ids === undefined ? [] : [`run_ids: [${evidence.run_ids.join(", ")}]`]), `window_days: ${evidence.window_days}`];
+    const at = before[0]!.ledger_evidence === undefined ? /^ {2}type:.*$/m.exec(next) : /^ {2}ledger_evidence: \{.*\}[ \t]*$/m.exec(next);
+    if (at === null) return { refused: "the record's ledger_evidence is not written on one line, or it has no type: line" };
+    const line = `  ledger_evidence: {${fields.join(", ")}}`;
+    next = next.slice(0, at.index) + (before[0]!.ledger_evidence === undefined ? `${at[0]}\n${line}` : line) + next.slice(at.index + at[0].length);
   }
   const proofLines = [...next.matchAll(/^ {6}proof:.*$/gm)];
   if (proofLines.length !== (before[0]!.acceptance ?? []).length && edit.proofs.length > 0) return { refused: "a proof is not on one line" };
@@ -596,10 +672,10 @@ export function applyRedesignEdit(text: string, rel: string, edit: RedesignEdit,
   if (!(a.files ?? []).every((p) => (b.files ?? []).includes(p))) return { refused: "a declared file was removed" };
   if (a.status !== b.status || a.priority !== b.priority || a.verify !== b.verify ||
       JSON.stringify(a.depends_on ?? []) !== JSON.stringify(b.depends_on ?? [])) return { refused: "status, priority, verify or depends_on changed" };
-  // Every other field is the record's own: only files, proofs and the amendment may differ.
+  // Every other field is the record's own: only files, proofs, the amendment and the grown ledger rows may differ.
   const rest = (t: Task) => JSON.stringify(Object.entries({ ...t, files: undefined, amendment: undefined, acceptance: undefined })
     .filter(([, v]) => v !== undefined).sort(([x], [y]) => x.localeCompare(y)));
-  if (rest(a) !== rest(b)) return { refused: "a field other than files, a proof or the amendment changed" };
+  if (rest({ ...a, ledger_evidence: evidence }) !== rest(b)) return { refused: "a field other than files, a proof or the amendment changed" };
   // A machine record edited after it was judged goes back to its judge (reparkStaleRuling): the stale ruling is
   // dropped and the record parks at verify: human, as every machine filing arrives, so the landing never carries a pin
   // machine-author-verify refuses.
@@ -842,7 +918,7 @@ export async function redesignInventory(sources: RedesignSources, deps: Gardener
   const outcomes: RedesignInventory["outcomes"] = [];
   let repairUsed = false;
   for (const candidate of candidates.slice(0, REDESIGN_MAX_PER_PASS)) {
-    const prompt = redesignPrompt(candidate);
+    const prompt = redesignPrompt(candidate, awaitsOperatorInput(candidate.text) ? await ledgerStepMenu(sources) : undefined);
     const answer = await sources.judgeText(prompt);
     const parsed = parseRedesignAnswer(answer);
     const action = { target: candidate.id, shard: candidate.shard, signature: candidate.signature, keys: candidate.keys };
@@ -864,7 +940,7 @@ export async function redesignInventory(sources: RedesignSources, deps: Gardener
           }
         }
         const dryRun = applyRedesignEdit(candidate.text, candidate.shard, edit, candidate.signature, "0000-00-00");
-        return statedPreconditionRefusal(candidate.text, task, edit) ?? redesignEditRefusal(task, edit, sources.pathKind, sources.readTarget,
+        return await ledgerEvidenceRefusal(task, edit, sources) ?? statedPreconditionRefusal(candidate.text, task, edit) ?? redesignEditRefusal(task, edit, sources.pathKind, sources.readTarget,
           { heads: candidate.heldHeads ?? [], resolves: (proof, head) => holds.get(JSON.stringify([proof, head])) }) ??
           ("refused" in dryRun ? dryRun.refused : sources.landingRefusal(candidate.shard, dryRun.text, pinnedBase));
       };
@@ -989,6 +1065,7 @@ async function proofResolvesAt(repoRoot: string, proof: string, head: string): P
 export function buildRedesignSources(deps: GardenerDeps, overrides: Partial<RedesignSources> = {}, opsRead?: PlanOpsRead): RedesignSources {
   const ops = opsRead?.outcome === "ok" ? opsRead : undefined;
   const readPublicShard = overrides.readShard ?? ((rel) => readFileSync(join(deps.repoRoot, rel), "utf8"));
+  let recordedSteps: Promise<ReadonlySet<string>> | undefined;
   const sources: Omit<RedesignSources, "settled"> = {
     clock: deps.clock ?? systemClock,
     plan: () => {
@@ -1016,6 +1093,7 @@ export function buildRedesignSources(deps: GardenerDeps, overrides: Partial<Rede
       }
     },
     proofResolvesAt: (proof, head) => proofResolvesAt(deps.repoRoot, proof, head),
+    ledgerSteps: () => recordedSteps ??= recordedLedgerSteps(deps.stateDir),
     judgeText: () => Promise.reject(new Error("the redesign Architect's spawn is not wired")),
     // backlogLandingGuard's two arms over the drafted text: a machine record is linted whole with admission, any
     // other record only for block violations its base did not already have.
