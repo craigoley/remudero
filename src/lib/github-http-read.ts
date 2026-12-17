@@ -178,6 +178,21 @@ function ghExecError(args: readonly string[], stdout: string, stderr: string): E
   });
 }
 
+/** Resolve before sending credentials; check the raw path before URL normalization can erase traversal. */
+function resolveGithubReadUrl(path: string, args: readonly string[], stdout = "", paged = false): URL {
+  const base = `${origin}/`;
+  const url = URL.canParse(path, base) ? new URL(path, base) : undefined;
+  const rawPath = path.split(/[?#]/, 1)[0]!;
+  if (url === undefined || url.origin !== origin || path.includes("\\") ||
+      /^[^/]*@|(?:^|\/)\.\.(?:\/|$)|%(?:2e|2f)/i.test(rawPath)) {
+    const reason = paged && url?.origin !== origin
+      ? `in-process paged read was given a next page on another host: ${url?.host ?? "unreadable"}`
+      : "in-process read refused an unsafe API path";
+    throw Object.assign(ghExecError(args, stdout, `gh: ${reason}\n`), { name: "GithubHttpReadPathError" });
+  }
+  return url;
+}
+
 /**
  * Send one read with `token`. A token that is the test-runner sentinel is refused, as
  * refuseSentinelGhToken refuses it. A request that fails to send rejects with the gh-shaped error,
@@ -198,6 +213,7 @@ export async function githubHttpRead(
       `(W1-T4805, W1-T12531: the in-process client cannot reach live GitHub either; point it at a local server with configureGithubHttpRead)`);
   }
   if (token === "") throw new Error(`\`gh ${read.args.slice(0, 2).join(" ")}\`: the in-process client was handed no token (W1-T12531)`);
+  const url = resolveGithubReadUrl(read.path, read.args);
   const timeoutMs = opts.timeoutMs ?? GITHUB_HTTP_READ_TIMEOUT_MS;
   const controller = new AbortController();
   let timedOut = false;
@@ -206,7 +222,7 @@ export async function githubHttpRead(
   const cancel = loopAvailableDeadline(systemClock, timeoutMs, () => { timedOut = true; controller.abort(); });
   if (stored !== undefined) conditionalCounts.sent += 1;
   try {
-    const response = await fetch(`${origin}/${read.path}`, {
+    const response = await fetch(url, {
       method: "GET",
       headers: {
         Accept: "application/vnd.github+json", "User-Agent": "remudero", Authorization: `token ${token}`,
@@ -313,11 +329,7 @@ export async function githubHttpPagedRead(
     }
     const next = nextPageUrl(response);
     if (next === undefined) break;
-    // gh sends its token only to its own host; this client sends it nowhere else either.
-    if (!next.startsWith(`${origin}/`)) {
-      throw ghExecError(read.args, stdout, `gh: in-process paged read was given a next page on another host: ${URL.canParse(next) ? new URL(next).host : "unreadable"}\n`);
-    }
-    path = next.slice(origin.length + 1);
+    path = resolveGithubReadUrl(next, read.args, stdout, true).href.slice(origin.length + 1);
     if (read.include) stdout += "\n";
     await opts.beforePage();
   }
