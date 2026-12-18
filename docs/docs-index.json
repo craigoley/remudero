@@ -230,6 +230,12 @@
       "grepHint": "Test-slot aged holds and withheld reclaims"
     },
     {
+      "path": "docs/audits/w1-t13212-record-and-evaluated-base.md",
+      "title": "W1-T13212 task record and the merge base for run 1795056386606",
+      "summary": "The ops catalog holds the filed record, and the main reflog identifies the opener's merge base.",
+      "grepHint": "W1-T13212 task record and the merge base for run 1795056386606"
+    },
+    {
       "path": "docs/audits/w1-t14642-ops-record-verdict.md",
       "title": "W1-T14642 ops-catalog verdict",
       "summary": "",
