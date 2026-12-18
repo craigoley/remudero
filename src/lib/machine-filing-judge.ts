@@ -910,10 +910,20 @@ export async function machineJudgeComposedPlan(
     heldPublic: publicPlan.tasks.length - publicKept };
 }
 
+type MachineJudgeOpsGetter = () => { outcome: string; opsCommit?: string; identityDigest?: string } | undefined;
+
+function machineJudgeOpsStamp(ops?: MachineJudgeOpsGetter): string {
+  if (ops === undefined) return "";
+  const snapshot = ops();
+  return snapshot === undefined ? ":ops=pending"
+    : `:ops=${snapshot.outcome}:${snapshot.opsCommit ?? "-"}:${snapshot.identityDigest ?? "-"}`;
+}
+
 /** What the machine judge reads that a pass can change: the plan tree it judges (and its risk policy, which
  *  lives in it) and the operator's releases. A plan that cannot be resolved stamps as unreadable, so it
  *  differs from any recorded tree and the pass runs and reports the failure. */
-export function machineJudgeInputs(repoRoot: string, stateDir: string, ref = "HEAD"): string {
+export function machineJudgeInputs(repoRoot: string, stateDir: string, ref = "HEAD", ops?: MachineJudgeOpsGetter): string {
+  const opsStamp = machineJudgeOpsStamp(ops);
   let plan: string;
   try {
     plan = hostWorktreeGit(repoRoot, ["rev-parse", `${ref}:${relative(repoRoot, resolveRepoLayout(repoRoot).planDir)}`], { stdio: "pipe" }).trim();
@@ -922,10 +932,11 @@ export function machineJudgeInputs(repoRoot: string, stateDir: string, ref = "HE
     plan = "unreadable";
   }
   const releases = statSync(join(stateDir, OPERATOR_RELEASES_FILE), { throwIfNoEntry: false });
-  return `${plan}:${releases ? `${releases.size}:${releases.mtimeMs}` : "absent"}`;
+  return `${plan}:${releases ? `${releases.size}:${releases.mtimeMs}` : "absent"}${opsStamp}`;
 }
 
-export async function machineJudgeInputsAsync(repoRoot: string, stateDir: string, ref = "HEAD"): Promise<string> {
+export async function machineJudgeInputsAsync(repoRoot: string, stateDir: string, ref = "HEAD", ops?: MachineJudgeOpsGetter): Promise<string> {
+  const opsStamp = machineJudgeOpsStamp(ops);
   let plan: string;
   try {
     plan = (await hostWorktreeGitAsync(repoRoot, ["rev-parse", `${ref}:${relative(repoRoot, resolveRepoLayout(repoRoot).planDir)}`], { stdio: "pipe" })).trim();
@@ -934,7 +945,7 @@ export async function machineJudgeInputsAsync(repoRoot: string, stateDir: string
     plan = "unreadable";
   }
   const releases = statSync(join(stateDir, OPERATOR_RELEASES_FILE), { throwIfNoEntry: false });
-  return `${plan}:${releases ? `${releases.size}:${releases.mtimeMs}` : "absent"}`;
+  return `${plan}:${releases ? `${releases.size}:${releases.mtimeMs}` : "absent"}${opsStamp}`;
 }
 
 /** Whether a pass moved anything: a ruling proceeded, escalated, refused or settled, or a PR opened. Waiting
