@@ -1224,7 +1224,7 @@ export function withPrerequisiteOutcomes(reconPrompt: string, prerequisiteOutcom
  *
  * The plan body is not shipped to workers; `planIndexBlock` names retrievable headings. `task` and
  * `recordPath` default to absent so older callers stay byte-identical, and an unresolvable record
- * path omits only the pointer.
+ * path announces the missing record without guessing a location.
  */
 export function renderReconPrompt(
   planIndexBlock: string,
@@ -1254,7 +1254,10 @@ export function renderReconPrompt(
     task && recordPath
       ? `YOUR TASK'S OWN RECORD IS AT ${recordPath} — the design, rationale and acceptance ` +
         "criteria for the task above live there, one `Read` away; this recon need not guess them."
-      : "",
+      : task && recordPath === undefined
+        ? `YOUR TASK'S RECORD COULD NOT BE LOCATED IN THIS TREE: no plan file holds ${task.id}. ` +
+          "Say so under COULDN'T-VERIFY and do not guess its design or criteria."
+        : "",
     planIndexBlock,
     operatorNotesBlock,
   ]

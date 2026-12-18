@@ -6213,6 +6213,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     const recordPath = opsTaskContract
       ? undefined
       : alternateRecordPath ?? workerVisibleRecordPath(workerPlanPath, workerRecordPath);
+    log("dispatch.task_record", { task_id: taskId, record: recordPath ? "present" : "absent" });
     const recordContract = opsTaskContract ?? (recordPath === undefined ? absentPublicTaskRecordContract(task) : undefined);
     // The implement prompt also lists proof titles in its file-scope guidance.
     const promptTask = recordContract?.absentInWorktree ? { ...task, acceptance: recordContract.criteria } : task;
