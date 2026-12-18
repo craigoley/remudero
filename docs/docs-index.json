@@ -1214,6 +1214,12 @@
       "grepHint": "W1-T15608 dispatch eligibility and merged credit"
     },
     {
+      "path": "docs/forensics/w1-t15798-selector-shadow-reproduction.md",
+      "title": "Recover W1-T15798's CI shadow evidence and selector reproduction",
+      "summary": "Recovered input: run=W1-T15798-1797388149728 head=30e65fd4f2388be989decd525d9bd2263ef5aef5",
+      "grepHint": "Recover W1-T15798's CI shadow evidence and selector reproduction"
+    },
+    {
       "path": "docs/forensics/w1-t16152-authoritative-record.md",
       "title": "W1-T16152 follow-up: authoritative task record and resolution",
       "summary": "This checkout holds no plan record for W1-T16152; its authoritative record is held in the configured ops catalog.",
