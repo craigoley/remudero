@@ -2257,6 +2257,26 @@ as_service_user() {
   else sudo -n -u "$SERVICE_USER" -H -- "$@"; fi
 }
 
+# The launcher mounts these even without engine bootstrap. Leave shared sources untouched.
+provision_instance_mount_sources() {
+  local path
+  for path in "$CLAUDE_DIR" "$CODEX_DIR" "$CONTAINER_CONFIG_DIR"; do
+    if [ -e "$path" ] || [ -L "$path" ]; then
+      echo "install-host-units: ok      $path"
+    elif [ "$MODE" = check ]; then
+      echo "install-host-units: MISSING $path"
+      drift=$(( drift + 1 ))
+    else
+      if [ "$(id -u)" = 0 ]; then
+        install -d -m 0700 -o "$SERVICE_USER" -g "$SERVICE_USER" "$path"
+      else
+        as_service_user mkdir -m 0700 "$path"
+      fi
+      echo "install-host-units: created $path"
+    fi
+  done
+}
+
 # W1-T14582: what a NEW instance needs before one launcher run can boot it. Only an ABSENT state
 # directory or engine checkout is created; an existing one is never replaced, reset or re-primed.
 provision_instance_engine() {
@@ -2322,6 +2342,7 @@ if [ -n "$registry_shadow_session" ]; then
   fi
 fi
 registry_shadow_observe install "$INSTANCE_NAME" "${github_repo:-}" host "$STATE_DIR|$CONTAINER_NAME"
+if [ -n "$INSTANCE_NAME" ]; then provision_instance_mount_sources; fi
 converge_host_node
 # After the Node converge (the prime runs on it) and before any timer is enabled. Managed only where
 # real: the default host layout, or an explicit RMD_ENGINE_BOOTSTRAP=1.
