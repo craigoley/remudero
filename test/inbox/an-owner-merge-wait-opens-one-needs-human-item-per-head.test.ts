@@ -1,14 +1,13 @@
 import assert from "node:assert/strict";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { buildSweepEffects } from "#src/run-task.js";
-import type { Config } from "#src/lib/config.js";
 import { configureEscalationTriage, type IssueGateway, type OpenIssue } from "#src/lib/escalate.js";
+import { escalateOwnerMergeWait } from "#src/lib/escalation-catalogue.js";
 import { appendLedger, rotateLedger } from "#src/lib/ledger.js";
 import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
 import { judgeReview } from "#src/lib/review.js";
 import { readLedgerLines } from "#src/lib/status.js";
-import { DEFAULT_SWEEP_POLICY, runEscalationReconcile, runSweep, type OpenPrView, type SweepDeps } from "#src/lib/sweep.js";
+import { DEFAULT_SWEEP_POLICY, runEscalationReconcile, runSweep, type OpenPrView } from "#src/lib/sweep.js";
 import { buildEscalationReconcileCandidates } from "#src/lib/tick-read-worker.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 import { withGhShim } from "#test/helpers/gh-shim.js";
@@ -56,16 +55,13 @@ function fixture(t: TestContext, recording = true) {
       pr_url: URL, head_sha: view.headSha, review_input_digest: view.reviewInputDigest, decision_verdict: verdict,
       reviewer_code_sha: "c".repeat(40), reviewer_outcome: state, capped: false, plan_only: false });
   }
-  const effects = buildSweepEffects({
-    owner: OWNER, repo: REPO, repoRoot: dir, localRepoName: REPO, config: { root: dir } as Config,
-    ledgerPath, runId: "owner-wait-sweep", plan: PLAN, log: () => {}, issuesImpl: recording ? issues : undefined,
-    reviewerCodeFreshnessImpl: () => ({ status: "fresh", codeSha: HEAD, originMainSha: HEAD, advance: "none" }),
-  });
   const actions: string[] = [];
   const run = async (views = [pr], enabled = true, dryRun = false) => {
     actions.length = 0;
     await withLiveWritesAllowed(() => runSweep(views, {
-      ownerMergeWait: enabled ? (effects as Partial<SweepDeps>).ownerMergeWait : undefined, ledgerPath, runId: "owner-wait-sweep", dryRun,
+      ownerMergeWait: enabled ? (view) => escalateOwnerMergeWait(view, {
+        owner: OWNER, repo: REPO, ledgerPath, runId: "owner-wait-sweep", ...(recording ? { issues } : {}),
+      }) : undefined, ledgerPath, runId: "owner-wait-sweep", dryRun,
       arm: () => { actions.push("arm"); }, close: () => { actions.push("close"); },
       dispatchFix: () => { actions.push("fix"); }, escalate: () => { actions.push("escalate"); },
       postReview: () => { actions.push("review"); }, reviewerCodeAdvance: undefined,

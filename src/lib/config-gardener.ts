@@ -417,6 +417,8 @@ export const CONFIG_GARDEN_LEDGER_STEPS: readonly string[] = [
   "proof_reuse.disagreement",
   // Automatic follow-up filing records the originating PR on this worker-priced receipt.
   "followup.filed",
+  // The owner-wait issue marker carries a PR URL and belongs in the bounded run-history read.
+  "sweep.owner_merge_wait.escalated",
   // Reviewer-health receipts carry PR URLs and belong in the bounded run-history read.
   "reviewer.health_unavailable", "reviewer.regression_revert_orphan_closed", "main-repair.revert_opened",
   // W1-T12187: the judges' cash shadow rows, for judgeShadowSummary.
