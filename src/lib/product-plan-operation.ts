@@ -873,6 +873,10 @@ export class ProductPlanOperationService {
       "rewrite existing tasks it changes, and name in your PROPOSED summary any task it makes obsolete (never delete one):",
       ...steer.map((note) => listItem(`${note.value} (${note.at})`))].join("\n");
     const parts = [direction, productCasePlanText(product.brief), constraints ? `Constraints:\n${constraints}` : "",
+      "Plan the first dependency-free task as a playable vertical slice of the approved brief's core experience " +
+      "(for a game: one match that can be won or lost). In every task's design, state which part of that " +
+      "experience it adds. Review the plan before proposing it: refuse a first dependency-free task that names " +
+      "no core-experience slice, and give a plain reason the planner can redraft from.",
       `Resource envelope: budgetUsd=${envelope.budgetUsd} maxConcurrentBuilds=${envelope.maxConcurrentBuilds} existingSetupOnly=${envelope.existingSetupOnly}`,
       `Task origin: ${productPlanOrigin(product.id, planEvidenceId)}`, `Operation: ${operationId}`].filter(Boolean);
     const items = productPlanCoverageInventory(product.brief);
