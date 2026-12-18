@@ -3519,9 +3519,9 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     ? unfiledScopeGrant(deps.ledgerLines ? deps.ledgerLines() : await readFixScopeHistory(deps.ledgerPath, prNumber), { prNumber }) : undefined;
   let gateRoundStartSha: string | undefined;
   let conversation: PrConversation | undefined;
-  // A caller that supplies its own PR body gateway but no conversation reader has no comment authority: its rounds
+  // A caller without the harness PR body gateway and without a conversation reader has no comment authority: its rounds
   // dispatch with the prompt as before, and a push that needs the conversation refuses (fail closed).
-  const noConversationReader = !deps.readPrConversation && deps.fetchPrBody !== undefined && deps.fetchPrBody !== host.fetchPrBodyViaGh;
+  const noConversationReader = !deps.readPrConversation && deps.fetchPrBody !== host.fetchPrBodyViaGh;
   const readGateConversation = async (): Promise<PrConversation> => {
     if (noConversationReader) {
       const unreadable = "PR body gateway has no PR conversation reader";
