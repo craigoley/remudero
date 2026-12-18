@@ -430,6 +430,52 @@ neither a decisive test result nor an identifiable unfinished test.
 **W1-T9407 disposition** — The existing classifiers cover the `SHARD HANG` timeout class.
 The named round's match to that class remains **UNKNOWN**, and no task was filed.
 
+## W1-T16449 root mechanism
+
+The [incident filing](https://github.com/craigoley/remudero-ops/pull/3629) names four
+rounds. The archived `test.flake_retry` rows from December 3, 2026 tie each PR and
+historical head to its CI run. In each linked job, the instrumented first pass of
+`Test with coverage` failed on “startup asks defer parsing and every worker role is
+carried through the adoption log” at
+`test/a-thread-parses-a-pinned-plan-only-when-it-first-reads-one.test.ts:174:3`.
+The failure block reports `testTimeoutFailure`, `ERR_TEST_FAILURE`, and
+`test timed out after 15000ms`. Each isolated, uninstrumented retry recovered.
+Actions recorded success for all four jobs and CI runs on attempt 1.
+
+### W1-T16449 round signature
+
+| PR | CI head SHA | Check and job that logged the first-pass failure | First-pass duration | Wait that expired | Pending worker operation |
+| --- | --- | --- | ---: | --- | --- |
+| [#21592](https://github.com/craigoley/remudero/pull/21592) | `5175bc1aa6fc3a79da98f50cb211a7f8cdc3d96c` | [coverage-shard (11/16)](https://github.com/craigoley/remudero/actions/runs/47027114598/job/143982736663) | 15,121 ms | 15 s parent-test deadline | UNKNOWN |
+| [#21594](https://github.com/craigoley/remudero/pull/21594) | `9dffd312ae248f6ed3245b9c53992530e9bd41fd` | [coverage-shard (8/16)](https://github.com/craigoley/remudero/actions/runs/47032560229/job/144001235479) | 15,020 ms | 15 s parent-test deadline | UNKNOWN |
+| [#21604](https://github.com/craigoley/remudero/pull/21604) | `0336cd25d9c03085501699ff44ca93eee7de27f2` | [coverage-shard (11/16)](https://github.com/craigoley/remudero/actions/runs/47045042858/job/144043240476) | 15,263 ms | 15 s parent-test deadline | UNKNOWN |
+| [#21602](https://github.com/craigoley/remudero/pull/21602) | `b65c68fe08f2d94669b583c0a358ea40ba85a9b4` | [coverage-shard (11/16)](https://github.com/craigoley/remudero/actions/runs/47056975466/job/144082821235) | 15,118 ms | 15 s parent-test deadline | UNKNOWN |
+
+**same wait: Yes at the parent-test deadline. UNKNOWN for the internal worker wait.**
+The historical test awaited startup, publication receipt, read response, adoption
+logging and teardown for each of seven worker cases in sequence. The failure blocks
+identify the enclosing test and provide no worker role or pending operation. The
+current required-check wait in [`ci-gate.yml`](../.github/workflows/ci-gate.yml) has
+its own `WAIT_CAP_SECONDS` of 4,500 seconds (75 minutes).
+
+Each historical base-to-head PR diff has changed paths, with zero changes to the
+test or its four direct repository imports (`plan.ts`, `serve-plan-reload.ts`,
+`tmp.ts`, and `thread-plan.ts`). [The merged regression in #22444](https://github.com/craigoley/remudero/pull/22444)
+forces two overlapping adoption-log waits and demonstrates how a single callback
+could lose the first wait. The four historical rounds establish recurrence of the
+same test timeout. Whether the callback overwrite occurred in those rounds is
+UNKNOWN. The [W1-T9407 ruling](#w1-t9407-root-mechanism) treats a shared timeout
+signature across check families as evidence of a class and requires separate evidence
+for a common cause.
+
+W1-T16449 does not reopen W1-T10907 (retired) or W1-T10911 (withdrawn) for
+coverage-shard timeouts, or W1-T11125 and W1-T11194 (both retired) for
+`ci-shard` and `mutation-ratchet` timeouts, respectively. Their dispositions are
+recorded in the [W1-T9407 section](#w1-t9407-root-mechanism).
+
+**W1-T16449 ruling: findings only.** This record proposes no workflow, timeout,
+cap or classifier changes.
+
 ## W1-T16825 fix-rung hang on ci-shard 8
 
 The `Test` step's isolated rerun on PR #21895 at
