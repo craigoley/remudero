@@ -1838,6 +1838,12 @@
       "grepHint": "Seven-day recurrence evidence against W1-T15941"
     },
     {
+      "path": "docs/research/w1-t16007-authoritative-record.md",
+      "title": "W1-T16007 authoritative record and inventory contract",
+      "summary": "Inspected 2026-12-18. This report recovers a documentation contract and its published",
+      "grepHint": "W1-T16007 authoritative record and inventory contract"
+    },
+    {
       "path": "docs/research/w1-t16036-incomplete-precheck-and-suite-run.md",
       "title": "Trace the incomplete census precheck and affected-suite run",
       "summary": "The original run's cause remains unresolved: its command, verified suite list,",

@@ -14,7 +14,7 @@ import type { TaskFileInput, TaskFilesLandingResult } from "./feedback-landing.j
 import type { PlanDestination } from "./plan-destination.js";
 import { parseTasksFromYaml, type Task } from "./plan.js";
 import { declaresDesignInvariant, designContractChanged, INVARIANT_CLAIM_RE, INVARIANT_DECL_RE, invariantSlugViolations,
-  NO_INVARIANTS_RE } from "./task-linter.js";
+  NO_INVARIANTS_RE, shardSlugFromPath, subsystemsOf } from "./task-linter.js";
 
 /**
  * W1-T12709: an open pull request is never left with "a person must answer" as its only next action. Where the
@@ -997,6 +997,12 @@ function heldTaskFiles(shard: { relPath: string; text: string }, taskId: string,
       `${typeof task.rationale === "string" ? task.rationale : ""}` };
   const dir = shard.relPath.includes("/tasks.d/") ? posix.dirname(shard.relPath) : posix.join(posix.dirname(shard.relPath), "tasks.d");
   const heldRel = `${dir}/${heldTaskId}-${slug(String(task.title))}.yaml`;
+  const concerns = subsystemsOf(held as Task, undefined, undefined, shardSlugFromPath(heldRel)?.text.toLowerCase());
+  if (concerns.size >= 2 && task.risk !== "high") {
+    Object.assign(held, { risk: "high", band_meaning: "span" });
+    held.rationale += `\nRaised risk:${String(task.risk)} to risk:high, band_meaning:span for ${concerns.size} concerns ` +
+      `(${[...concerns].sort().join(", ")}) counted at ${heldRel}.\n`;
+  }
   const files: TaskFileInput[] = [{ relPath: heldRel, content: stringify([held], { lineWidth: 0 }),
     claim: `the held ${split ? "follow-up" : "rebuild"} task ${heldTaskId} for ${pr.prUrl} is filed`, proof: `grep: id: ${heldTaskId} in ${heldRel}`, newFile: true }];
   if (split) {
