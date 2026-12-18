@@ -716,6 +716,8 @@ export interface ReadModelTickerOptions {
   tickMs?: number;
   /** Checked between instances and inside every projector transaction, so a stop lands mid-rebuild. */
   stopRequested?: () => boolean;
+  /** Minimum time between per-instance projector cost rows; defaults to one minute. */
+  projectorCostIntervalMs?: number;
   /** Where the consistency oracle's escalations go; without it drift is still healed and recorded. */
   escalation?: EscalateDeps;
   consistencyWindowMs?: number;
@@ -1174,6 +1176,8 @@ interface Slot {
   db?: ReadModelDb;
   lease?: ReadModelLease;
   projector?: LedgerProjector;
+  projectorCost?: { ticks: number; rows_ingested: number; files_read: number; cpu_ms: number; wall_ms: number };
+  projectorCostLoggedAt?: number;
   /** The inode `db` was opened on: `rmd read-model rebuild` renames a new file over the path. */
   ino?: string;
   renewedAt: number;
@@ -1250,6 +1254,8 @@ export function createReadModelTicker(opts: ReadModelTickerOptions): ReadModelTi
     return { [INBOX_VIEW_NAME]: population };
   } : undefined;
   const tickMs = opts.tickMs ?? READ_MODEL_TICK_MS;
+  const projectorCostIntervalMs = opts.projectorCostIntervalMs ?? 60_000;
+  const projectorCostStartedAt = clock.now();
   const stopRequested = opts.stopRequested ?? (() => false);
   const windowMs = opts.consistencyWindowMs ?? ORACLE_DEFAULT_WINDOW_MS;
   const settleMs = opts.ingestSettleMs ?? ORACLE_INGEST_SETTLE_MS;
@@ -1411,7 +1417,7 @@ export function createReadModelTicker(opts: ReadModelTickerOptions): ReadModelTi
     try {
       if (!ensureLease(slot, now)) return;
       if (now >= slot.integrity!.at && !slot.integrity!.running) startIntegrity(slot, now);
-      const result = slot.projector!.tick({ budgetMs });
+      const result = projectSlot(slot);
       const db = slot.db!;
       const newest = db.prepare("SELECT max(ts_ms) AS m FROM seen WHERE ts_ms > 0 AND ts_ms <= ?").get(now + FUTURE_ROW_TOLERANCE_MS)?.m;
       // Stamped when the tick COMPLETED: a catch-up tick is judged from its end, not from its start.
@@ -1435,6 +1441,29 @@ export function createReadModelTicker(opts: ReadModelTickerOptions): ReadModelTi
       // failSlot logs it, backs this instance off, and closes the slot on a lost lease.
       failSlot(slot, now, error);
       watchProgress(slot, now, true);
+    }
+  }
+
+  function projectSlot(slot: Slot): ProjectorTickResult {
+    const cost = slot.projectorCost ??= { ticks: 0, rows_ingested: 0, files_read: 0, cpu_ms: 0, wall_ms: 0 };
+    const started = performance.now();
+    const cpu = process.cpuUsage();
+    try {
+      const result = slot.projector!.tick({ budgetMs });
+      cost.rows_ingested += result.fresh;
+      cost.files_read += result.archivesRead + Number(result.liveBytes > 0);
+      return result;
+    } finally {
+      const used = process.cpuUsage(cpu);
+      cost.ticks++;
+      cost.cpu_ms += (used.user + used.system) / 1_000;
+      cost.wall_ms += performance.now() - started;
+      const ended = clock.now();
+      if (ended - (slot.projectorCostLoggedAt ?? projectorCostStartedAt) >= projectorCostIntervalMs) {
+        log("read_model.projector_cost", { instance: slot.instance.name, ...cost });
+        slot.projectorCostLoggedAt = ended;
+        slot.projectorCost = undefined;
+      }
     }
   }
 

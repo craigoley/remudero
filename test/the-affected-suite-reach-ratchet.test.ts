@@ -3,17 +3,17 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
-import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 
 import * as selector from "../src/lib/affected-suites.js";
 // @ts-ignore executable census module has no declaration file.
-import { measureReach as measureTree } from "#scripts/affected-reach-count.mjs";
+import { measureReach as measureTree, unreadableImports } from "#scripts/affected-reach-count.mjs";
 // @ts-ignore executable census module has no declaration file.
 import { censusSnapshotPaths, readCensusSnapshot } from "../scripts/census-precheck.mjs";
+import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 const SNAPSHOT = readCensusSnapshot();
-const ROOT = SNAPSHOT?.root ?? fileURLToPath(new URL("../", import.meta.url));
+const ROOT = SNAPSHOT?.root ?? REPO_ROOT;
 const BASELINE = `${ROOT}/scripts/affected-reach-baseline.json`;
 const SUITE = /^test\/.*\.test\.ts$/;
 const CODE = /\.(?:ts|mts|mjs|js|cjs)$/;
@@ -85,6 +85,50 @@ export function readCodeTree(): Map<string, string> {
   return new Map([...new Set([...paths, own])].map((p) => [p, readFileSync(`${ROOT}/${p}`, "utf8")]));
 }
 
+function unreadableImportRefusals(current: ReadonlyMap<string, string>, previous: ReadonlyMap<string, string>): string[] {
+  const remaining = new Map<string, number>();
+  for (const site of unreadableImports(previous) as string[]) {
+    remaining.set(site, (remaining.get(site) ?? 0) + 1);
+  }
+  const refused: string[] = [];
+  for (const site of unreadableImports(current) as string[]) {
+    const inherited = remaining.get(site) ?? 0;
+    if (inherited > 0) remaining.set(site, inherited - 1);
+    else refused.push(`${site} has an unreadable module specifier. Import the module literally.`);
+  }
+  return refused;
+}
+
+function unreadableImportsAgainstMain(tree: ReadonlyMap<string, string>): string[] {
+  const current = new Map<string, string>();
+  const previous = new Map<string, string>();
+  if (SNAPSHOT) {
+    // The snapshot's full source baseline is the frozen merge base. Its main blobs contain only baseline JSON.
+    for (const [path, text] of tree) {
+      const base = SNAPSHOT.baseBlobs[path];
+      if (base === text) continue;
+      current.set(path, text);
+      if (base !== undefined) previous.set(path, base);
+    }
+  } else {
+    // Compare the branch's changes from main. A later main can move an inherited call before this checkout merges it.
+    const git = (args: string[]) => execFileSync("git", ["--no-optional-locks", ...args], {
+      cwd: ROOT, encoding: "utf8", maxBuffer: 16 * 1024 * 1024,
+    });
+    const base = git(["merge-base", "HEAD", "origin/main"]).trim();
+    const changes = git(["diff", "--name-status", "--no-renames", "-z", base, "--", "src", "test"]).split("\0");
+    for (let index = 0; index + 1 < changes.length; index += 2) {
+      const status = changes[index]!;
+      const path = changes[index + 1]!;
+      const text = tree.get(path);
+      if (text === undefined) continue;
+      current.set(path, text);
+      if (status !== "A") previous.set(path, git(["show", `${base}:${path}`]));
+    }
+  }
+  return unreadableImportRefusals(current, previous);
+}
+
 const FIXTURE = new Map([
   ["src/run-task.ts", 'export { a } from "./a.js";'],
   ["src/a.ts", "export const a = 1;"],
@@ -92,6 +136,34 @@ const FIXTURE = new Map([
   ["test/old.test.ts", 'import "../src/run-task.js";'],
   ["test/isolated.test.ts", 'import "../src/isolated.js";'],
 ]);
+
+test("W1-T14488 criterion 1: a new computed import is refused with its file and line", () => {
+  const previous = new Map(FIXTURE).set("test/inherited.test.ts", "import(modulePath);");
+  const added = new Map(previous)
+    .set("test/new.test.ts", 'const modulePath = "#src/" + "run-task.js";\nawait import(modulePath);')
+    .set("src/new.cjs", '// π\nrequire(\n  "./" + name\n);')
+    .set("scripts/ignored.mjs", "import(modulePath);");
+  assert.deepEqual(unreadableImportRefusals(added, previous), [
+    "test/new.test.ts:2 import() has an unreadable module specifier. Import the module literally.",
+    "src/new.cjs:2 require() has an unreadable module specifier. Import the module literally.",
+  ]);
+  const duplicated = new Map(previous).set("test/inherited.test.ts", "import(modulePath); import(modulePath);");
+  assert.equal(unreadableImportRefusals(duplicated, previous).length, 1);
+  assert.deepEqual(unreadableImportRefusals(FIXTURE, previous), []);
+  assert.equal(unreadableImportRefusals(previous, FIXTURE).length, 1);
+});
+
+test("W1-T14488 criterion 2: a literal-only tree retains its origin/main importer count", () => {
+  const literals = new Map(FIXTURE)
+    .set("test/alias.test.ts", 'import { main } from "#src/run-task.js";')
+    .set("test/dynamic.test.ts", 'import(\n  "#src/run-task.js"\n);')
+    .set("test/require.test.ts", 'require("#src/run-task.js");')
+    .set("test/prose.test.ts", '// require(specifier)\nconst example = "import(specifier)";');
+  const actual = measureReach(literals);
+  assert.deepEqual(actual.importers, ["test/alias.test.ts", "test/dynamic.test.ts", "test/old.test.ts", "test/require.test.ts"]);
+  assert.equal(actual.importerCount, 4);
+  assert.deepEqual(unreadableImports(literals), []);
+});
 
 test("unit test: test/the-affected-suite-reach-ratchet.test.ts", () => {
   const baseline = measureReach(FIXTURE);
@@ -110,6 +182,8 @@ test("unit test: test/the-affected-suite-reach-ratchet.test.ts", () => {
   const tree = readCodeTree();
   assert.ok(tree.has("src/lib/affected-suites.ts") && tree.has("test/the-affected-suite-reach-ratchet.test.ts"),
     "control: the selector and its census suite must be read");
+  const unreadable = unreadableImportsAgainstMain(tree);
+  assert.deepEqual(unreadable, [], unreadable.join("\n"));
   const actual = measureReach(tree);
   const live = reachVerdict(actual, recorded);
   assert.deepEqual(live.refused, [], live.refused.join("\n"));

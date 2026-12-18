@@ -4,6 +4,7 @@ import { join, posix } from "node:path";
 import { isMap, isSeq, parseDocument, Scalar, stringify } from "yaml";
 
 import { stallLadderSpent, stallRemedyRows } from "./fix-progress-judge.js";
+import { readFileIfExists } from "./fs-race-safe.js";
 import { machineShardFilingRefusal, reparkStaleRuling } from "./machine-filing.js";
 import { readOpsCheckoutAtMain, type OpsCheckoutGit } from "./ops-checkout-at-main.js";
 import { isInPlanScope } from "./plan-scope.js";
@@ -13,7 +14,7 @@ import type { TaskFileInput, TaskFilesLandingResult } from "./feedback-landing.j
 import type { PlanDestination } from "./plan-destination.js";
 import { parseTasksFromYaml, type Task } from "./plan.js";
 import { declaresDesignInvariant, designContractChanged, INVARIANT_CLAIM_RE, INVARIANT_DECL_RE, invariantSlugViolations,
-  NO_INVARIANTS_RE } from "./task-linter.js";
+  NO_INVARIANTS_RE, shardSlugFromPath, subsystemsOf } from "./task-linter.js";
 
 /**
  * W1-T12709: an open pull request is never left with "a person must answer" as its only next action. Where the
@@ -646,6 +647,7 @@ export async function takeParkedPrRemedy(pr: ParkedPrSubject, decision: ParkedPr
   }
   let inputDigest: string | undefined;
   let refusalChecks: string[] | undefined;
+  let landingRebuildId: string | undefined;
   try {
     const closed = decision.remedy === "close-and-rebuild";
     const read = pr.taskId === undefined ? undefined : await host.readTaskShard(pr.taskId);
@@ -766,6 +768,7 @@ export async function takeParkedPrRemedy(pr: ParkedPrSubject, decision: ParkedPr
         files = draftFiles(heldTaskId);
         if (claim !== undefined) writeHeldFollowUpClaims(claim, claimParent, heldTaskId, files);
       }
+      if (closed) landingRebuildId = heldTaskId;
       landed = await landHeldTaskFiles(host, files, target, filingTarget);
     } catch (error) {
       if (claim !== undefined) finishHeldFollowUpClaims(claim.slots, claimParent);
@@ -781,13 +784,21 @@ export async function takeParkedPrRemedy(pr: ParkedPrSubject, decision: ParkedPr
       finishHeldFollowUpClaims(claim.slots, claimParent, completed ? heldTaskId : undefined);
     }
     const otherRefusals = (landed.refused ?? []).filter(r => r.relPath !== heldFile.relPath).map(r => r.reason);
-    const landingError = landed.error ?? (split ? heldRefusal?.reason : undefined);
+    const landingError = closed && heldRefusal !== undefined ? heldRefusal.reason
+      : landed.error ?? (split ? heldRefusal?.reason : undefined);
     const partial = heldStaged && otherRefusals.length > 0;
     if (landingError !== undefined && !partial) throw new Error(`the task files did not land: ${landingError}`);
+    landingRebuildId = undefined;
     const partialRefusal = partial ? [...new Set([...otherRefusals, ...(landingError === undefined ? [] : [landingError])])].join("; ") : undefined;
+    let landingPrUrl = landed.prUrl;
     if (closed) {
-      const waits = landed.prUrl !== undefined && landed.staged?.includes(heldFile.relPath) === true;
-      const location = waits ? `. Its record waits to land in ${landed.prUrl}. Answer it in the inbox once it lands.`
+      // The result can name a sealed landing while this record waits for a later batch, so the row and reason claim
+      // no landing then. The close comment still names where the staged record waits to land (W1-T15161 criterion 3).
+      const queuedOnly = landingPrUrl !== undefined && fileStaged && claimRoot !== undefined &&
+        heldRebuildQueuedOutsideLanding(claimRoot, heldFile, landingPrUrl);
+      if (queuedOnly) landingPrUrl = undefined;
+      const location = landed.prUrl !== undefined && fileStaged
+        ? `. Its record waits to land in ${landed.prUrl}. Answer it in the inbox once it lands.`
         : `${landed.prUrl === undefined ? "" : `, filed in ${landed.prUrl}`}. Answer it in the inbox and the rebuild runs.`;
       await host.closePr(pr.prUrl, `Closed by the sweep (${pr.isPlanFiling === true ? "W1-T13047" : "W1-T12709"}): ` +
         `${pr.isPlanFiling === true ? "the plan-scoped round on this plan filing is exhausted, so it" : "no part of this pull request"} ` +
@@ -795,19 +806,28 @@ export async function takeParkedPrRemedy(pr: ParkedPrSubject, decision: ParkedPr
         location);
     }
     ctx.append({ ...row, outcome: "taken", reason: decision.reason, held_task_id: heldTaskId,
-      criteria: moving.inputCriteria.map(c => c.claim), ...(landed.prUrl === undefined ? {} : { landing_pr_url: landed.prUrl }),
+      criteria: moving.inputCriteria.map(c => c.claim), ...(landingPrUrl === undefined ? {} : { landing_pr_url: landingPrUrl }),
       ...(closed ? { closed: true } : {}),
       ...(partialRefusal === undefined ? {} : { partial_refusal: partialRefusal, ...(refusalChecks === undefined ? {} : { refusal_checks: refusalChecks }) }) });
     return { remedy: decision.remedy, heldTaskId,
-      reason: `${decision.reason}: held task ${heldTaskId}${landed.prUrl === undefined ? "" : ` (${landed.prUrl})`}` +
+      reason: `${decision.reason}: held task ${heldTaskId}${landingPrUrl === undefined ? "" : ` (${landingPrUrl})`}` +
         `${partialRefusal === undefined ? "" : `; the landing refused the edit of the parent task file: ${partialRefusal}`}` };
   } catch (error) {
     const reason = String((error as Error)?.message ?? error);
     ctx.append({ ...row, outcome: "refused", reason, ...(inputDigest === undefined ? {} : { input_digest: inputDigest }),
+      ...(landingRebuildId === undefined ? {} : { reserved_id: landingRebuildId }),
       ...(refusalChecks === undefined ? {} : { refusal_checks: refusalChecks }) });
     return { remedy: decision.remedy, error: reason, ...(refusalChecks === undefined ? {} : { refusalChecks }),
       reason: `the ${decision.remedy} remedy could not act, and the next pass tries it again: ${reason}` };
   }
+}
+
+/** The landing writes this record with the file's acceptance, and adds its PR URL after publication. */
+function heldRebuildQueuedOutsideLanding(root: string, file: TaskFileInput, prUrl: string): boolean {
+  const text = readFileIfExists(join(root, "state", "task-files-landing-pending", `${file.relPath}.meta.json`));
+  if (text === undefined) return false; // The landing may have merged and cleared the queue.
+  const pending = JSON.parse(text) as { claim?: string; proof?: string; prUrl?: string };
+  return pending.claim === file.claim && pending.proof === file.proof && pending.prUrl !== prUrl;
 }
 
 const sameCatalog = (a: ParkedPrTarget, b: ParkedPrTarget): boolean => a.owner === b.owner && a.repo === b.repo;
@@ -977,6 +997,12 @@ function heldTaskFiles(shard: { relPath: string; text: string }, taskId: string,
       `${typeof task.rationale === "string" ? task.rationale : ""}` };
   const dir = shard.relPath.includes("/tasks.d/") ? posix.dirname(shard.relPath) : posix.join(posix.dirname(shard.relPath), "tasks.d");
   const heldRel = `${dir}/${heldTaskId}-${slug(String(task.title))}.yaml`;
+  const concerns = subsystemsOf(held as Task, undefined, undefined, shardSlugFromPath(heldRel)?.text.toLowerCase());
+  if (concerns.size >= 2 && task.risk !== "high") {
+    Object.assign(held, { risk: "high", band_meaning: "span" });
+    held.rationale += `\nRaised risk:${String(task.risk)} to risk:high, band_meaning:span for ${concerns.size} concerns ` +
+      `(${[...concerns].sort().join(", ")}) counted at ${heldRel}.\n`;
+  }
   const files: TaskFileInput[] = [{ relPath: heldRel, content: stringify([held], { lineWidth: 0 }),
     claim: `the held ${split ? "follow-up" : "rebuild"} task ${heldTaskId} for ${pr.prUrl} is filed`, proof: `grep: id: ${heldTaskId} in ${heldRel}`, newFile: true }];
   if (split) {
