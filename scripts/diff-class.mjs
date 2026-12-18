@@ -13,7 +13,8 @@
 // it still fails closed to SOURCE for an empty, unreadable, or mixed list.
 //
 // USAGE: `--changed-files <path>` classifies a newline-separated file list (`-` reads stdin);
-// `--list-plan-reading-suites` prints the suites `planReadingSuiteFiles` selects; W1-T2680's
+// `--list-plan-reading-suites` prints plan/docs readers, or shard readers, plan-integrity and census
+// suites for a deletion-only shard diff. W1-T2680's
 // `--list-census-suites --changed-files <path>` prints the suites `censusSuiteFiles` selects —
 // suites a `git grep -l <symbol>` caller sweep cannot reach, because a census names none of the
 // symbols a diff touches.
@@ -24,7 +25,7 @@
 //
 // Why: docs/forensics/diff-class.md#module-header (CI-spend measurement, scope-predicate rationale).
 
-import { readFileSync, readdirSync } from "node:fs";
+import { lstatSync, readFileSync, readdirSync } from "node:fs";
 // W1-T3602: a SECOND, namespace-style import of the same built-in, used only inside
 // `censusSuiteFiles`'s per-file read below. A named `import { readFileSync }` binding cannot be
 // intercepted by `t.mock.method` (verified: it still calls the real implementation), while the
@@ -314,8 +315,7 @@ export function planReadingSuiteFiles(root = REPO_ROOT, changedFiles = []) {
 
 /**
  * W1-T7809 — the suites a PLAN-ONLY author diff reaches: those that read a changed shard by path or id,
- * and the plan-integrity suites. Not every suite that calls `loadPlan(`: at origin/main that listing was
- * ~469 suites for one filed shard. CI keeps {@link planReadingSuiteFiles}; only the author lane narrows.
+ * and the plan-integrity suites. Shared by the author lane and CI's deletion-only selection.
  */
 export function planOnlySuiteFiles(root = REPO_ROOT, changedFiles = []) {
   const testDir = join(root, "test");
@@ -725,6 +725,19 @@ function readChangedFilesArg(value) {
   return parseChangedFiles(raw);
 }
 
+function deletesOnlyPlanShards(root, files) {
+  if (files.length === 0 || !files.every((path) => /^plan\/tasks\.d\/[^/]+\.yaml$/.test(path))) return false;
+  try {
+    // A checkout can lose its last shard, but it must still have a readable plan directory.
+    readdirSync(join(root, "plan"));
+    return files.every((path) =>
+      lstatSync(join(root, path), { throwIfNoEntry: false }) === undefined);
+  } catch (err) {
+    console.error(`diff-class: could not confirm shard deletions, using the full plan-reading selector — ${err}`);
+    return false;
+  }
+}
+
 export function main(argv) {
   const { values } = parseArgs({
     args: argv,
@@ -734,8 +747,7 @@ export function main(argv) {
       // spend ~39 minutes installing browsers and collecting an unchanged source-coverage graph.
       "coverage-class": { type: "boolean", default: false },
       "list-plan-reading-suites": { type: "boolean", default: false },
-      // W1-T7809: given a plan-only changed-file list, print the suites that read a changed shard plus the
-      // plan-integrity suites — the author lane's narrower reach than --list-plan-reading-suites.
+      // W1-T7809: the author lane's shard readers and plan-integrity suites.
       "list-plan-only-suites": { type: "boolean", default: false },
       // W1-T4395: prints "files" then the changed test files plus the census suites that walk them, or "full",
       // or nothing (not a test-only diff).
@@ -797,11 +809,14 @@ export function main(argv) {
   if (values["list-plan-reading-suites"]) {
     try {
       const root = values["plan-reading-root"] ?? REPO_ROOT;
-      // The changed list narrows plan/docs readers and adds changed prose readers and censuses.
       const changed = values["changed-files"] ? readChangedFilesArg(values["changed-files"]) : [];
-      const suites = planReadingSuiteFiles(root, changed);
+      const deletionOnly = deletesOnlyPlanShards(root, changed);
+      const suites = deletionOnly
+        ? [...new Set([...planOnlySuiteFiles(root, changed), ...censusSuiteFiles(changed, root)])].sort()
+        : planReadingSuiteFiles(root, changed);
       const previous = changed.length > 0 ? planReadingSuiteFiles(root).length : suites.length;
-      console.error(`diff-class: plan-reading selected_count=${suites.length} previous_count=${previous}`);
+      const selection = deletionOnly ? " selection=deletion-only" : "";
+      console.error(`diff-class: plan-reading selected_count=${suites.length} previous_count=${previous}${selection}`);
       for (const path of suites) console.log(path);
       process.exitCode = 0;
     } catch (err) {
