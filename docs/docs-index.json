@@ -128,6 +128,12 @@
       "grepHint": "W1-T15539 live origin state"
     },
     {
+      "path": "docs/audits/followup-w1-t9939-failed-check-rows.md",
+      "title": "Failed-check follow-up evidence review",
+      "summary": "The requested 31 ledger rows cannot be identified from the supplied corpus.",
+      "grepHint": "Failed-check follow-up evidence review"
+    },
+    {
       "path": "docs/audits/grep-proof-retirements.md",
       "title": "Grep-proof retirements — which commit closed each task",
       "summary": "A read-only replay over origin/main at `828e86e7cb6f2301d470634e1f4adaeaa17f50a7`.",
