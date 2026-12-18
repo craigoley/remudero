@@ -2,6 +2,8 @@ import { stripTypeScriptTypes } from "node:module";
 import { parse, type AnyNode } from "acorn";
 import { ghJsonAsync } from "./github-transport.js";
 import { classifyInstrumentChange, INSTRUMENT_SURFACE } from "./review.js";
+import { isSelfServeBaseline, type SelfServeRoundOutcome } from "./baseline-self-serve.js";
+import { isVerbRegistrationPath, ownVerbRegistrationPaths, withPrAddedVerbs, type RegistrationChange } from "./sweep.js";
 
 export type PrConversation = { body: string; instructions: string[] } | { unreadable: string };
 export type GateRefusal = { reason: string; files: string[]; detail: string; keys?: string[] };
@@ -125,6 +127,34 @@ async function candidateIsNoCommitHere(input: { worktree: string; head: string;
 }
 
 /** Grants use the existing scope question's exact paths; a map key is requested as `file#key`. */
+/**
+ * W1-T14449 design F: the touched gate files a merged judge rules on whole for this round's own diff. The self-serve
+ * ledger judge's verdict, admitted or refused, is acted on before any push (a refused one never leaves the worktree);
+ * W1-T13378 admits a verb registration only when its change is the PR's own new verb rows and nothing else. Any other
+ * file, or any other entry in a file, stays the gate's to judge.
+ */
+export async function mergedJudgeSettled(input: {
+  files: readonly string[]; worktree: string; roundStartSha?: string; head?: string;
+  git: (worktree: string, args: string[]) => Promise<string>;
+  selfServe: () => Promise<SelfServeRoundOutcome>;
+}): Promise<ReadonlySet<string>> {
+  const settled = new Set<string>();
+  if (input.files.some(isSelfServeBaseline)) {
+    const verdict = await input.selfServe();
+    if (verdict.kind !== "untouched" && input.files.includes(verdict.path)) settled.add(verdict.path);
+  }
+  const verbFiles = input.files.filter(isVerbRegistrationPath);
+  const { roundStartSha, head } = input;
+  if (verbFiles.length === 0 || !roundStartSha || !head) return settled;
+  const git = (args: string[]) => input.git(input.worktree, args);
+  const changes: RegistrationChange[] = await Promise.all(verbFiles.map(async (path) => {
+    try { return { path, before: await git(["show", `${roundStartSha}:${path}`]), after: await git(["show", `${head}:${path}`]) }; }
+    catch (error) { return { path, error: `registration evidence unreadable: ${String(error)}` }; }
+  }));
+  for (const path of ownVerbRegistrationPaths(await withPrAddedVerbs(changes, git, head))) settled.add(path);
+  return settled;
+}
+
 export async function gateLooseningRefusal(input: {
   worktree: string; roundStartSha?: string; head?: string;
   git: (worktree: string, args: string[]) => Promise<string>;
@@ -134,6 +164,9 @@ export async function gateLooseningRefusal(input: {
   unjudged?: (why: string) => void;
   /** The harness's own merge of main this round: protected paths it staged from that exact main sha. */
   mainCarried?: { main: string; paths: ReadonlySet<string> };
+  /** Design F: of the touched gate files, those a merged judge rules on whole for this round's own diff: an admitted
+   *  file lands, and a refused one is refused by that judge before any push. Asked only when a gate file is touched. */
+  judgedElsewhere?: (files: readonly string[]) => Promise<ReadonlySet<string>>;
 }): Promise<GateRefusal | undefined> {
   const refusal = (reason: string, files: string[], extra = ""): GateRefusal => ({ reason, files,
     detail: `${reason}: the operator's yes naming the exact path${extra} is required before a fix-lane push: ${files.join(", ")}` });
@@ -176,8 +209,17 @@ export async function gateLooseningRefusal(input: {
       // Either copy unreadable: the path stays the round's own and is judged below, never let through.
     }
   }
-  const blocked = judged.filter(change => !fromMain.has(change.file));
-  additions.splice(0, additions.length, ...additions.filter(entry => !fromMain.has(entry.file)));
+  const roundOwn = new Set([...judged.map(change => change.file), ...additions.map(entry => entry.file)].filter(file => !fromMain.has(file)));
+  let elsewhere: ReadonlySet<string> = new Set();
+  if (roundOwn.size > 0 && input.judgedElsewhere) {
+    try { elsewhere = await input.judgedElsewhere([...roundOwn]); }
+    catch {
+      // A merged judge that cannot answer admits nothing: every touched file is judged here as before.
+    }
+  }
+  const settled = (file: string) => fromMain.has(file) || elsewhere.has(file);
+  const blocked = judged.filter(change => !settled(change.file));
+  additions.splice(0, additions.length, ...additions.filter(entry => !settled(entry.file)));
   // invariant tightening-still-lands: a round that only tightens, or touches no such file, is pushed as before.
   if (blocked.length === 0 && additions.length === 0) return undefined;
   const conversation = await input.conversation();

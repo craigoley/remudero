@@ -92,7 +92,7 @@ import { fleetAdmissionHold } from "../../lib/fleet-control.js";
 import { hostWorktreeGit, hostWorktreeGitAsync } from "../../lib/worktree-git.js";
 import { observeComputedPlacement } from "../../lib/test-path-resolver.js";
 import { recordInstrumentGrantShadow } from "../../lib/instrument-grant.js";
-import { gateGrantFile, gateLooseningRefusal, readPrConversation, type PrConversation } from "../../lib/fix-round-gate-loosening.js";
+import { gateGrantFile, gateLooseningRefusal, mergedJudgeSettled, readPrConversation, type PrConversation } from "../../lib/fix-round-gate-loosening.js";
 import type { MergeConflictEvidence } from "../../lib/merge-state.js";
 import { runStepsAsync, runStepsSync, step } from "../../lib/git-push.js";
 import { FIX_CASH_TOOLS, FIX_WORKER_TOOLS, FIX_WORKER_TOOLS_HARNESS_COMMITS, judgeResolutionKeepsThePr, RESOLUTION_EMPTIED_DIFF_REASON } from "../../lib/fix-fence.js";
@@ -3795,6 +3795,9 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     const gateNoCheckout = (!gateRoundStartSha || !headSha) && !existsSync(join(opts.worktreePath, ".git"));
     if (gateNoCheckout) deps.log("fix.gate_read_error", { site, read: "round_checkout",
       error: `no git checkout at ${opts.worktreePath}; nothing there can be pushed` });
+    // One self-serve ledger verdict per push: the gate defers to it (design F) and the push below acts on it.
+    let selfServeVerdict: ReturnType<typeof selfServeRound> | undefined;
+    const selfServeOnce = () => (selfServeVerdict ??= selfServeRound(headSha));
     const gateRefusal = gateNoCheckout ? undefined : await gateLooseningRefusal({ worktree: opts.worktreePath,
       roundStartSha: gateRoundStartSha, head: headSha,
       git: (cwd, args) => gateGit(cwd, args, { maxBuffer: 1 << 26 }),
@@ -3802,6 +3805,8 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       grantedPaths: async () => (await unfiledGrantNow())?.paths ?? [],
       unjudged: (why) => deps.log("fix.gate_read_error", { site, read: "round_candidate", error: why }),
       mainCarried: gateMainCarried,
+      judgedElsewhere: (files) => mergedJudgeSettled({ files, worktree: opts.worktreePath, roundStartSha: gateRoundStartSha,
+        head: headSha, git: (cwd, args) => gateGit(cwd, args, { maxBuffer: 1 << 26 }), selfServe: selfServeOnce }),
     });
     if (gateRefusal) {
       roundCommentContext = undefined;
@@ -3815,7 +3820,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     if (emptied) return emptied;
     try {
       handedCheckEvidence = undefined;
-      const selfServe = await selfServeRound(headSha);
+      const selfServe = await selfServeOnce();
       if (selfServe.kind === "admitted") {
         deps.log("fix.baseline_self_served", { site, head_sha: headSha, pr_head_sha: review.headSha, path: selfServe.path,
           removed_debt: selfServe.removedDebt, removed_record_only: selfServe.removedRecordOnly, recorded_steps: selfServe.recordedSteps });

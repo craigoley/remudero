@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { gateLooseningRefusal, readPrConversation, type PrConversation } from "#src/lib/fix-round-gate-loosening.js";
+import { gateLooseningRefusal, mergedJudgeSettled, readPrConversation, type PrConversation } from "#src/lib/fix-round-gate-loosening.js";
+import { judgeSelfServeRound, WRITE_ONLY_LEDGER_BASELINE } from "#src/lib/baseline-self-serve.js";
 import type { Config } from "#src/lib/config.js";
 import type { Mount } from "#src/lib/mounts.js";
 import type { ReviewVerdict } from "#src/lib/review.js";
@@ -304,7 +305,7 @@ test("a candidate that is no commit in a readable checkout cannot be pushed, so 
   assert.equal(said.length, 1);
 });
 
-test("a gate path the harness merge carried from main unchanged is main's content, and any edit on top is still judged", async t => {
+test("W1-T14449 criterion 10: a gate path the harness merge carried from main unchanged is main's content, and any edit on top is still judged", async t => {
   const fixture = gitRepo({ kind: "w1-t14449-main-carried" });
   t.after(() => fixture.cleanup());
   const save = (text: string) => { mkdirSync(dirname(join(fixture.dir, baseline)), { recursive: true }); writeFileSync(join(fixture.dir, baseline), text); };
@@ -336,6 +337,84 @@ test("a gate path the harness merge carried from main unchanged is main's conten
   save('[{"route":"main","reason":"reviewed and merged on main"},{"route":"round","reason":"added by the round"}]\n');
   fixture.git("add", "."); fixture.git("commit", "-m", "test: round adds a row on top of main's");
   assert.equal((await judge(fixture.git("rev-parse", "HEAD"), carried))?.reason, "gate-loosening");
+});
+
+const parityBaseline = "scripts/console-parity-baseline.json";
+const verbRow = (verb: string) => `  {\n    name: "${verb}",\n    syntax: "rmd ${verb}",\n    summary: "s",\n    detail: "d",\n  },\n`;
+const verbRegistry = (verbs: string[]) => `const COMMANDS: readonly CommandSpec[] = [\n${verbs.map(verbRow).join("")}];\nexport { COMMANDS };\n`;
+const parityRows = (verbs: string[]) => `{\n  "_comment": "the recorded set",\n  "uncoveredVerbs": [\n${verbs.map(verb => `    "${verb}"`).join(",\n")}\n  ]\n}\n`;
+
+/** A PR that adds `new-verb` to COMMANDS; the round then edits the files it is given, from the PR head. */
+function verbRound(t: TestContext, edits: Record<string, string>) {
+  const fixture = gitRepo({ kind: "w1-t14449-merged-judge" });
+  t.after(() => fixture.cleanup());
+  const save = (path: string, text: string) => { mkdirSync(dirname(join(fixture.dir, path)), { recursive: true }); writeFileSync(join(fixture.dir, path), text); };
+  save("src/run-task.ts", verbRegistry(["gh", "old-verb"]));
+  save(parityBaseline, parityRows(["gh", "old-verb"]));
+  save(baseline, "[]\n");
+  fixture.git("add", "."); fixture.git("commit", "-m", "test: main");
+  fixture.git("update-ref", "refs/remotes/origin/main", "HEAD");
+  save("src/run-task.ts", verbRegistry(["gh", "old-verb", "new-verb"]));
+  fixture.git("add", "."); fixture.git("commit", "-m", "test: the PR adds new-verb");
+  const start = fixture.git("rev-parse", "HEAD");
+  for (const [path, text] of Object.entries(edits)) save(path, text);
+  fixture.git("add", "."); fixture.git("commit", "--allow-empty", "-m", "test: the round's edit");
+  const head = fixture.git("rev-parse", "HEAD");
+  const git = (cwd: string, args: string[]) => hostWorktreeGitAsync(cwd, args);
+  const judge = (selfServe = async () => ({ kind: "untouched" as const }), elsewhere = true) => gateLooseningRefusal({
+    worktree: fixture.dir, roundStartSha: start, head, git, conversation: async () => readable, grantedPaths: async () => [],
+    ...(elsewhere ? { judgedElsewhere: (files: readonly string[]) => mergedJudgeSettled({ files, worktree: fixture.dir,
+      roundStartSha: start, head, git, selfServe }) } : {}) });
+  return { fixture, save, start, head, git, judge };
+}
+
+test("W1-T14449 criterion 9: a console-parity row W1-T13378 admits for the PR's own new verb lands; another row in the same file does not", async t => {
+  const own = verbRound(t, { [parityBaseline]: parityRows(["gh", "new-verb", "old-verb"]) });
+  assert.equal(await gateLooseningRefusal({ worktree: own.fixture.dir, roundStartSha: own.start, head: own.head, git: own.git,
+    conversation: async () => { throw new Error("an admitted entry needs no conversation read"); },
+    grantedPaths: async () => { throw new Error("an admitted entry needs no grant"); },
+    judgedElsewhere: files => mergedJudgeSettled({ files, worktree: own.fixture.dir, roundStartSha: own.start, head: own.head,
+      git: own.git, selfServe: async () => assert.fail("no self-serve ledger was touched") }) }), undefined);
+  assert.equal((await own.judge(undefined, false))?.reason, "gate-loosening", "without the merged judge the row is refused");
+  const other = verbRound(t, { [parityBaseline]: parityRows(["gh", "new-verb", "old-verb", "other-verb"]) });
+  assert.deepEqual(await other.judge(), { reason: "gate-loosening", files: [parityBaseline],
+    detail: `gate-loosening: the operator's yes naming the exact path is required before a fix-lane push: ${parityBaseline}` });
+  const beside = verbRound(t, { [parityBaseline]: parityRows(["gh", "new-verb", "old-verb"]),
+    [baseline]: '[{"route":"beside","reason":"not the verb row"}]\n' });
+  assert.deepEqual((await beside.judge())?.files, [baseline], "the admitted file lands; another gate path is still refused");
+});
+
+test("W1-T14449 criterion 9: a recordOnly row the self-serve ledger judge admits lands; a writeOnly entry beside it is the judge's refusal", async t => {
+  const ledger = (writeOnly: string[], recordOnly: Record<string, string>) =>
+    `${JSON.stringify({ _comment: "debt only shrinks", writeOnly, recordOnly }, null, 2)}\n`;
+  const before = ledger(["a.gone"], { "c.main_row": "nothing reads it" });
+  const round = async (after: string) => {
+    const r = verbRound(t, {});
+    r.save(WRITE_ONLY_LEDGER_BASELINE, before);
+    r.save("src/lib/old.ts", 'log("c.main_row");\n');
+    r.fixture.git("add", "."); r.fixture.git("commit", "-m", "test: seed ledger");
+    r.fixture.git("update-ref", "refs/remotes/origin/main", "HEAD");
+    const start = r.fixture.git("rev-parse", "HEAD");
+    r.save(WRITE_ONLY_LEDGER_BASELINE, after);
+    r.save("src/lib/new.ts", 'log("d.new_step");\n');
+    r.fixture.git("add", "."); r.fixture.git("commit", "-m", "test: the round's ledger edit");
+    const head = r.fixture.git("rev-parse", "HEAD");
+    const verdict = await judgeSelfServeRound((args, input) => hostWorktreeGitAsync(r.fixture.dir, args, input === undefined ? {} : { input }),
+      { priorHead: start, nextHead: head, declaredFiles: [],
+        scan: async sources => new Set(sources.flatMap(source => [...source.text.matchAll(/log\("([^"]+)"\)/g)].map(match => match[1]!))) });
+    const gate = (elsewhere: boolean) => gateLooseningRefusal({ worktree: r.fixture.dir, roundStartSha: start, head, git: r.git,
+      conversation: async () => readable, grantedPaths: async () => [],
+      ...(elsewhere ? { judgedElsewhere: (files: readonly string[]) => mergedJudgeSettled({ files, worktree: r.fixture.dir,
+        roundStartSha: start, head, git: r.git, selfServe: async () => verdict }) } : {}) });
+    return { verdict, gate };
+  };
+  const admitted = await round(ledger([], { "c.main_row": "nothing reads it", "d.new_step": "an audit row nothing reads" }));
+  assert.equal(admitted.verdict.kind, "admitted");
+  assert.equal(await admitted.gate(true), undefined);
+  assert.equal((await admitted.gate(false))?.reason, "gate-loosening", "without the merged judge the row is refused");
+  const loosened = await round(ledger(["a.gone", "e.debt"], { "c.main_row": "nothing reads it", "d.new_step": "an audit row nothing reads" }));
+  assert.equal(loosened.verdict.kind, "refused", "the judge refuses the other entry, so the push never happens");
+  assert.match(loosened.verdict.kind === "refused" ? loosened.verdict.reasons.join("\n") : "", /adds e\.debt to "writeOnly"/);
 });
 
 test("frozen records and Map entries also require exact key grants", async t => {
