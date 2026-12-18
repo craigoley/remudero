@@ -34,6 +34,13 @@ function fixture(t: TestContext, extra: Partial<ReadModelTickerOptions> = {}) {
 test("W1-T16795 criterion 1: real instance ticks roll up their CPU and ingest counts once per interval", t => {
   const f = fixture(t);
   writeFileSync(join(f.ledgerDir, "ledger.2026-09-30T12-00-00-000Z.ndjson"), f.input.replace("projector-cost", "archived-cost"));
+  const cpuUsage = process.cpuUsage.bind(process);
+  const tickCpu: number[] = [];
+  t.mock.method(process, "cpuUsage", (previous?: NodeJS.CpuUsage) => {
+    const used = cpuUsage(previous);
+    if (previous) tickCpu.push((used.user + used.system) / 1_000);
+    return used;
+  });
   f.ticker.tick();
   assert.deepEqual(f.costs(), []);
   f.advance(100);
@@ -45,7 +52,7 @@ test("W1-T16795 criterion 1: real instance ticks roll up their CPU and ingest co
     assert.equal(row.ticks, 2);
     assert.equal(row.rows_ingested, instance === "core" ? 2 : 1);
     assert.equal(row.files_read, instance === "core" ? 2 : 1);
-    assert.ok(Number(row.cpu_ms) > 0);
+    assert.equal(row.cpu_ms, tickCpu[index]! + tickCpu[index + 2]!);
     assert.ok(Number(row.wall_ms) > 0);
   }
   f.ticker.tick();
