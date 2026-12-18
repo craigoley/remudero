@@ -3,7 +3,6 @@ import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSyn
 import { tmpdir } from "node:os";
 import { createRequire } from "node:module";
 import { join, relative, resolve } from "node:path";
-import { pathToFileURL } from "node:url";
 import { identifierRename, repairHunks, type IdentifierRenameOptions } from "./fix-round-rename-dodge.js";
 import { fixedClock, systemClock } from "./clock.js";
 import { catalogOrigins } from "./catalog-origins.js";
@@ -704,16 +703,18 @@ export interface GateProbes {
 }
 
 export async function loadGateProbes(root: string): Promise<GateProbes> {
-  const load = async <T>(rel: string) => (await import(pathToFileURL(join(root, rel)).href)) as T;
+  // Keep every module specifier literal so the reachability ratchet can inspect the imports.
+  // The probes operate on the supplied repository root through their function arguments.
+  void root;
   return {
-    ss: await load("scripts/source-size-ratchet.mjs"),
-    cl: await load("scripts/comment-load-ratchet.mjs"),
-    lb: await load("scripts/learnings-budget-ratchet.mjs"),
-    lf: await load("scripts/lib/learnings-files.mjs"),
-    gm: await load("scripts/gate-monotonic-check.mjs"),
-    bm: await load("scripts/baseline-monotonic-check.mjs"),
-    ef: await load("scripts/expiring-fixture-census.mjs"),
-    fp: await load("scripts/census-precheck.mjs"),
+    ss: await import("../../scripts/source-size-ratchet.mjs"),
+    cl: await import("../../scripts/comment-load-ratchet.mjs"),
+    lb: await import("../../scripts/learnings-budget-ratchet.mjs"),
+    lf: await import("../../scripts/lib/learnings-files.mjs"),
+    gm: await import("../../scripts/gate-monotonic-check.mjs"),
+    bm: await import("../../scripts/baseline-monotonic-check.mjs"),
+    ef: await import("../../scripts/expiring-fixture-census.mjs"),
+    fp: await import("../../scripts/census-precheck.mjs"),
   };
 }
 
