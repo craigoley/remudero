@@ -8,7 +8,7 @@ import { appendLedger, matchesRepoScopedTask, queueDispatchRunStarts } from "./l
 import type { ReplayStranded } from "./inbox-replay.js";
 import type { Task } from "./plan.js";
 import { DEFAULT_MAX_TASK_LIFETIME_DISPATCHES, readLedgerLines } from "./status.js";
-import type { EscalationTriageSlice, PostReviewStallVerdict } from "./sweep.js";
+import type { EscalationTriageSlice, OpenPrView, PostReviewStallVerdict } from "./sweep.js";
 import { randomUUID } from "node:crypto";
 import { dirname } from "node:path";
 import { readFile, readlink } from "node:fs/promises";
@@ -829,6 +829,33 @@ export function escalateCrashLoop(
  * because THIS function reads it back.
  */
 export const POST_REVIEW_STALL_EPISODE_MS = 60 * 60 * 1000;
+
+export async function escalateOwnerMergeWait(
+  pr: Pick<OpenPrView, "prNumber" | "prUrl" | "headSha">,
+  ctx: { owner: string; repo: string; ledgerPath: string; runId: string; issues?: IssueGateway },
+): Promise<void> {
+  const rows = (await ledgerRowsFor(dirname(ctx.ledgerPath), { steps: ["sweep.owner_merge_wait.escalated"] })).rows;
+  const already = rows.some(row =>
+    row.step === "sweep.owner_merge_wait.escalated" && row.pr_url === pr.prUrl &&
+    row.head_sha === pr.headSha && row.delivered === true);
+  if (already) return;
+  const taskId = `PR-${pr.prNumber}`;
+  const issueUrl = tryEscalate({
+    class: "MANUAL", taskId, runId: ctx.runId, headSha: pr.headSha, headDedup: "dependent",
+    summary: `owner merge needed for ${pr.prUrl} at ${pr.headSha}`,
+    detail: `Review passed and checks are green for ${pr.prUrl} at head ${pr.headSha}. ` +
+      "Only the owner can merge this pull request; the sweep is waiting for that decision.",
+    options: [
+      { label: "merge the pull request on GitHub", detail: `The owner can merge ${pr.prUrl} after reading the field note.`,
+        kind: { type: "operator-only" } },
+      { label: "leave it for the next day's import", detail: "Keep the pull request open for the next import to refresh it.",
+        kind: { type: "operator-only" } },
+    ],
+    recommendation: "merge the pull request on GitHub",
+  }, { issues: ctx.issues ?? ghIssueGateway(ctx.owner, ctx.repo), ledgerPath: ctx.ledgerPath, runId: ctx.runId });
+  appendLedger(ctx.ledgerPath, { run_id: ctx.runId, task_id: taskId, step: "sweep.owner_merge_wait.escalated",
+    pr_url: pr.prUrl, head_sha: pr.headSha, issue_url: issueUrl, delivered: issueUrl !== null });
+}
 
 export function escalatePostReviewStall(
   verdict: PostReviewStallVerdict,
