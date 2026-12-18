@@ -1232,6 +1232,12 @@
       "grepHint": "W1-T15689 task record and acceptance evidence"
     },
     {
+      "path": "docs/forensics/w1-t15692-round-identity.md",
+      "title": "W1-T15692 fix-round identities",
+      "summary": "The authoritative ops task record selects the two failed fix rounds for PR #21079.",
+      "grepHint": "W1-T15692 fix-round identities"
+    },
+    {
       "path": "docs/forensics/w1-t15798-selector-shadow-reproduction.md",
       "title": "Recover W1-T15798's CI shadow evidence and selector reproduction",
       "summary": "Recovered input: run=W1-T15798-1797388149728 head=30e65fd4f2388be989decd525d9bd2263ef5aef5",
