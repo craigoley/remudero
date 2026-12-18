@@ -92,6 +92,7 @@ import { fleetAdmissionHold } from "../../lib/fleet-control.js";
 import { hostWorktreeGit, hostWorktreeGitAsync } from "../../lib/worktree-git.js";
 import { observeComputedPlacement } from "../../lib/test-path-resolver.js";
 import { recordInstrumentGrantShadow } from "../../lib/instrument-grant.js";
+import { gateGrantFile, gateLooseningRefusal, readPrConversation, type PrConversation } from "../../lib/fix-round-gate-loosening.js";
 import type { MergeConflictEvidence } from "../../lib/merge-state.js";
 import { runStepsAsync, runStepsSync, step } from "../../lib/git-push.js";
 import { FIX_CASH_TOOLS, FIX_WORKER_TOOLS, FIX_WORKER_TOOLS_HARNESS_COMMITS, judgeResolutionKeepsThePr, RESOLUTION_EMPTIED_DIFF_REASON } from "../../lib/fix-fence.js";
@@ -2658,6 +2659,7 @@ export function withoutOpsCatalogSource<T extends object>(task: T): T {
 export type FixRungOptions = Parameters<RunTaskCommandHost["runFixRung"]>[0] & {
   task: Parameters<RunTaskCommandHost["runFixRung"]>[0]["task"] & { catalog?: "public" | "ops"; sourcePath?: string };
   deps: {
+    readPrConversation?: typeof readPrConversation;
     scopeDeclaredAtCatalogMain?: (taskId: string, paths: readonly string[]) => Promise<ScopeAtCatalogMain>;
     opsScopeAmendment?: Pick<ProductionPlanGardenOpsOptions, "landTaskFiles" | "planPrPreflight"> & {
       catalogLookup?: Omit<TaskLookupOptions, "stateDir">;
@@ -3513,6 +3515,21 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
   const unfiledScope = opts.taskId === `PR-${prNumber}` && (branchTaskId === undefined || branchTaskId === UNFILED_RUN_SENTINEL);
   const unfiledGrantNow = async () => unfiledScope && prNumber !== undefined
     ? unfiledScopeGrant(deps.ledgerLines ? deps.ledgerLines() : await readFixScopeHistory(deps.ledgerPath, prNumber), { prNumber }) : undefined;
+  let gateRoundStartSha: string | undefined;
+  let conversation: PrConversation | undefined;
+  const readGateConversation = async (): Promise<PrConversation> => {
+    try {
+      if (deps.readPrConversation) conversation = await deps.readPrConversation(opts.prUrl);
+      else if (deps.fetchPrBody !== host.fetchPrBodyViaGh) {
+        // Production supplies the harness body gateway; other callers must supply their conversation reader too.
+        conversation = { unreadable: "PR body gateway has no PR conversation reader" };
+      } else conversation = await readPrConversation(opts.prUrl);
+    }
+    catch (error) { conversation = { unreadable: String(error) }; }
+    if ("unreadable" in conversation) deps.log("fix.gate_read_error", {
+      site: "rung.gate_conversation", read: "pr_conversation", error: conversation.unreadable });
+    return conversation;
+  };
   const readScopeCatalog = async (taskId = opts.taskId, lookup = deps.opsScopeAmendment?.catalogLookup): Promise<TaskLookupResult> => {
     try {
       const found = await findTaskInCatalogs(taskId, { ...lookup,
@@ -3763,6 +3780,20 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       deps.log("fix.stood_down", { site: prePushSite, head_sha: headSha, pr_head_sha: review.headSha, strikes, reason: prePushStandDown.reason });
       deps.say(`fix rung: standing down before push — ${prePushStandDown.reason}`);
       return { outcome: "stood_down", review, strikes, retriggers, reason: prePushStandDown.reason, standDownReason: prePushStandDown.reason };
+    }
+    const gateRefusal = await gateLooseningRefusal({ worktree: opts.worktreePath,
+      roundStartSha: gateRoundStartSha, head: headSha,
+      git: (cwd, args) => (deps.scopeAmendmentGit ?? hostWorktreeGitAsync)(cwd, args, { maxBuffer: 1 << 26 }),
+      conversation: readGateConversation,
+      grantedPaths: async () => (await unfiledGrantNow())?.paths ?? [],
+    });
+    if (gateRefusal) {
+      roundCommentContext = undefined;
+      roundPushFailure = { landed: false, outcome: "refused", reason: gateRefusal.reason };
+      deps.log("fix.commit_refused", { site, head_sha: headSha, ...gateRefusal });
+      deps.log("fix.done", { site, head_sha: headSha, subtype: "commit_refused" });
+      return { outcome: "stood_down", review, strikes, retriggers,
+        reason: gateRefusal.reason, standDownReason: gateRefusal.detail };
     }
     const emptied = await refuseEmptiedDiff(headSha, site);
     if (emptied) return emptied;
@@ -4774,6 +4805,11 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       const commitGeneratorOutput = deps.commitGeneratorOutput;
       let generatorPush: FixRungOutcome | "refused" | undefined;
       let generatorLanding: FixRoundLanding | undefined;
+      try { gateRoundStartSha = (await (deps.scopeAmendmentGit ?? hostWorktreeGitAsync)(opts.worktreePath, ["rev-parse", "HEAD"])).trim(); }
+      catch (error) {
+        gateRoundStartSha = undefined;
+        deps.log("fix.gate_read_error", { site: "rung.generator_fix", read: "round_start", error: String(error) });
+      }
       const generatorResult = await runGeneratorFixForCiFailures({
         failures: currentCiFailures,
         scripts: deps.packageScripts ?? {},
@@ -4781,7 +4817,10 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         taskId: opts.taskId,
         branch: opts.branch,
         deps: {
-          runScript: runGeneratorScript,
+          runScript: async (script, cwd) => {
+            if (conversation === undefined) await readGateConversation();
+            return runGeneratorScript(script, cwd);
+          },
           commit: (o) => commitGeneratorOutput(o),
           push: async (o) => {
             const renamed = renameDodgeBaseSha === undefined ? undefined : await renameDodgeAt(renameDodgeBaseSha, "HEAD");
@@ -4898,6 +4937,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       deps.say(`fix rung: ${reason} — standing down before spending a worker round`);
       return { outcome: "stood_down", review, strikes, retriggers, reason, standDownReason: reason };
     }
+    const unfiledGrantedFiles = (unfiledGrant?.paths ?? []).map(gateGrantFile);
     if (deps.fetchPrDiffFiles && baselineDiffFiles !== undefined) {
       const declaredFiles = roundDeclaredFiles();
       let currentDiffFiles: string[] | undefined;
@@ -4915,7 +4955,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
               currentDiffFiles,
               baselineDiffFiles,
               admitFixTests && declaredFiles
-                ? [...declaredFiles, ...(unfiledGrant?.paths ?? []), "test/", ...admittedFixTestPaths(currentDiffFiles, declaredFiles.length > 0)]
+                ? [...declaredFiles, ...unfiledGrantedFiles, "test/", ...admittedFixTestPaths(currentDiffFiles, declaredFiles.length > 0)]
                 : declaredFiles,
               reachableRemedyFiles,
               currentCiFailures ?? [],
@@ -5781,7 +5821,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       : [...new Set([
           // W1-T13378: a log-named verb registration is never staged whole; only the PR's own verb rows are (ownVerbRows).
           ...(roundDeclaredFiles() ?? []), ...(baselineDiffFiles ?? []), ...reachableRemedyFiles.map((file) => file.path).filter((path) => !isVerbRegistrationPath(path)),
-          ...(unfiledGrant?.paths ?? []),
+          ...unfiledGrantedFiles,
         ])];
     // An empty filed scope can still admit a new test or a registered regenerable artifact.
     // Let the worker try; the harness commit stages only those admitted paths and reports
@@ -5793,6 +5833,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       { stateDir: dirname(deps.ledgerPath), worktreePath: opts.worktreePath, nowMs: systemClock.now() }, deps.log);
     githubEvidenceBlock ??= await prepareGithubEvidenceBlock(opts.task,
       { repo: `${opts.reviewBase.owner}/${opts.reviewBase.repo}` }, deps.log);
+    if (conversation === undefined) await readGateConversation();
     const prompt = [
       renderFixPrompt({
         harnessCommits: fixHarnessOwnsGit,
@@ -5801,6 +5842,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         round: attempt,
         branch: opts.branch,
         evidence,
+        ownerInstructions: conversation && "instructions" in conversation ? conversation.instructions : [],
         scopeRetryPaths,
         skillsPart: renderSkillsPart(fixSkillSelection.selected),
         // W1-T2607: the SAME baseline captured above (before this invocation's first strike) that
@@ -6010,10 +6052,11 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     // W1-T4458 (ii): this round's own starting head; whatever lands ahead of it is this round's work.
     let roundStartSha: string | undefined;
     try {
-      roundStartSha = hostWorktreeGit(opts.worktreePath, ["rev-parse", "HEAD"]).trim();
+      roundStartSha = (await (deps.scopeAmendmentGit ?? hostWorktreeGitAsync)(opts.worktreePath, ["rev-parse", "HEAD"])).trim();
     } catch {
       // Unreadable HEAD: commitCount falls back to 0, as before this task — never a throw mid-dispatch.
     }
+    gateRoundStartSha = roundStartSha;
     // #10470: guard and lease the tip the worker builds on when it merely advanced from the snapshot.
     const roundBase = fixRoundBaseHead({
       snapshotHeadSha: priorHeadSha,
@@ -6331,7 +6374,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     });
     const admitUnfiledOwnDiff = (action: ReturnType<typeof decideFixOutcomeAction>): ReturnType<typeof decideFixOutcomeAction> => {
       if (unfiledScope && action.kind === "scope-needed" &&
-          action.paths.every((path) => baselineDiffFiles?.includes(path) || unfiledGrant?.paths.includes(path))) {
+          action.paths.every((path) => baselineDiffFiles?.includes(path) || unfiledGrantedFiles.includes(path))) {
         const granted = action.paths.filter((path) => baselineDiffFiles?.includes(path) !== true);
         deps.log("fix.scope_amendment", { outcome: granted.length > 0 ? "unfiled-granted" : "unfiled-own-diff", paths: action.paths,
           head_sha: priorHeadSha, pr_number: prNumber, round_id: roundId,
@@ -6348,7 +6391,12 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     };
     const readWorkerPaths = () => hostWorktreeGitAsync(opts.worktreePath,
       ["status", "--porcelain", "-z", "--no-renames", host.GIT_UNTRACKED_FILES_ALL]).then(host.workerChangedPaths, () => undefined);
-    const decideRoundAction = async () => {
+    const decideRoundAction = async (): Promise<ReturnType<typeof decideFixOutcomeAction>> => {
+      if (outcome?.kind === "NEEDS_SCOPE" && outcome.paths.some(path => /^(?:test|scripts)\/.+\.[cm]?[jt]sx?#.+$/.test(path))) {
+        return outcome.paths.every(path => unfiledGrant?.paths.includes(path))
+          ? { kind: "commit" as const }
+          : { kind: "scope-needed" as const, paths: outcome.paths, testPaths: [] };
+      }
       ownRows = fixHarnessOwnsGit && !proofRepairRound ? await ownVerbRows() : [];
       const attribution = await attributeRed(outcome);
       const paths = outcome?.kind === "NEEDS_SCOPE"
