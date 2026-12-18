@@ -1232,10 +1232,22 @@
       "grepHint": "W1-T15689 task record and acceptance evidence"
     },
     {
+      "path": "docs/forensics/w1-t15692-round-identity.md",
+      "title": "W1-T15692 fix-round identities",
+      "summary": "The authoritative ops task record selects the two failed fix rounds for PR #21079.",
+      "grepHint": "W1-T15692 fix-round identities"
+    },
+    {
       "path": "docs/forensics/w1-t15798-selector-shadow-reproduction.md",
       "title": "Recover W1-T15798's CI shadow evidence and selector reproduction",
       "summary": "Recovered input: run=W1-T15798-1797388149728 head=30e65fd4f2388be989decd525d9bd2263ef5aef5",
       "grepHint": "Recover W1-T15798's CI shadow evidence and selector reproduction"
+    },
+    {
+      "path": "docs/forensics/w1-t15918-source-provenance.md",
+      "title": "W1-T15918 source task and producer/cache provenance",
+      "summary": "Inspected on 2026-12-18 at worker HEAD and local `origin/main`",
+      "grepHint": "W1-T15918 source task and producer/cache provenance"
     },
     {
       "path": "docs/forensics/w1-t16152-authoritative-record.md",
@@ -1818,6 +1830,12 @@
       "title": "W1-T15800 acceptance and pending-PR behavior",
       "summary": "Evidence checked on 2026-12-18. The comparison below reads repository objects at",
       "grepHint": "W1-T15800 acceptance and pending-PR behavior"
+    },
+    {
+      "path": "docs/research/w1-t15941-seven-day-recurrence-evidence.md",
+      "title": "Seven-day recurrence evidence against W1-T15941",
+      "summary": "The published seven-day report supports recurrence of a finished review being withheld",
+      "grepHint": "Seven-day recurrence evidence against W1-T15941"
     },
     {
       "path": "docs/research/w1-t16036-incomplete-precheck-and-suite-run.md",
