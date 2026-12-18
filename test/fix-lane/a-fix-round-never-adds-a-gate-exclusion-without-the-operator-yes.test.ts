@@ -287,6 +287,22 @@ test("an unreadable round diff refuses even ordinary source changes", async () =
   assert.match(result!.detail, /cannot verify/);
 });
 
+test("a candidate that is no commit in a readable checkout cannot be pushed, so the guard leaves it unjudged and says so", async t => {
+  const fixture = gitRepo({ kind: "w1-t14449-no-commit" });
+  t.after(() => fixture.cleanup());
+  const start = fixture.git("rev-parse", "HEAD");
+  const said: string[] = [];
+  const result = await gateLooseningRefusal({ worktree: fixture.dir, roundStartSha: start, head: "0".repeat(40),
+    git: hostWorktreeGitAsync, conversation: async () => readable, grantedPaths: async () => [], unjudged: why => said.push(why) });
+  assert.equal(result, undefined);
+  assert.equal(said.length, 1);
+  assert.match(said[0]!, /is no commit in .*git cannot push it/);
+  const unreadable = await gateLooseningRefusal({ worktree: "/missing-round", roundStartSha: start, head: "0".repeat(40),
+    git: hostWorktreeGitAsync, conversation: async () => readable, grantedPaths: async () => [], unjudged: why => said.push(why) });
+  assert.equal(unreadable?.reason, "gate-diff-unreadable", "an unreadable checkout still refuses");
+  assert.equal(said.length, 1);
+});
+
 test("frozen records and Map entries also require exact key grants", async t => {
   for (const [before, after] of [
     ['const EXEMPT = Object.freeze({ known: "reason" });', 'const EXEMPT = Object.freeze({ known: "reason", added: "reason" });'],

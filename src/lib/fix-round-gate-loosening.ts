@@ -107,12 +107,31 @@ function mapKeys(source: string): Set<string> {
   return keys;
 }
 
+/** True only when the checkout reads and the candidate is no commit in it: the fix push sends exactly that sha, so
+ *  git cannot land it, and there is no round diff to judge. Any unreadable answer is false, so the caller refuses. */
+async function candidateIsNoCommitHere(input: { worktree: string; head: string;
+  git: (worktree: string, args: string[]) => Promise<string> }): Promise<boolean> {
+  try {
+    if ((await input.git(input.worktree, ["rev-parse", "--is-inside-work-tree"])).trim() !== "true") return false;
+  } catch {
+    return false; // an unreadable checkout is not evidence of anything: the caller refuses
+  }
+  try {
+    await input.git(input.worktree, ["cat-file", "-e", `${input.head}^{commit}`]);
+    return false;
+  } catch {
+    return true; // the readable checkout holds no such commit
+  }
+}
+
 /** Grants use the existing scope question's exact paths; a map key is requested as `file#key`. */
 export async function gateLooseningRefusal(input: {
   worktree: string; roundStartSha?: string; head?: string;
   git: (worktree: string, args: string[]) => Promise<string>;
   conversation: () => Promise<PrConversation>;
   grantedPaths: () => Promise<readonly string[]>;
+  /** Told why a push was left unjudged: its candidate is no commit in a readable checkout. */
+  unjudged?: (why: string) => void;
 }): Promise<GateRefusal | undefined> {
   const refusal = (reason: string, files: string[], extra = ""): GateRefusal => ({ reason, files,
     detail: `${reason}: the operator's yes naming the exact path${extra} is required before a fix-lane push: ${files.join(", ")}` });
@@ -122,6 +141,10 @@ export async function gateLooseningRefusal(input: {
     diff = await input.git(input.worktree, ["diff", "--no-renames", "--text", "--unified=1000000", input.roundStartSha, input.head, "--"]);
     files = changes(diff);
   } catch (error) {
+    if (input.roundStartSha && input.head && await candidateIsNoCommitHere({ ...input, head: input.head })) {
+      input.unjudged?.(`candidate ${input.head} is no commit in ${input.worktree}; git cannot push it`);
+      return undefined;
+    }
     return { reason: "gate-diff-unreadable", files: [], detail: `cannot verify the round's gate diff: ${String(error)}` };
   }
   const additions: Array<{ file: string; key: string }> = [];

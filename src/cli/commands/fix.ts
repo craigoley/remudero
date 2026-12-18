@@ -3791,6 +3791,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       git: (cwd, args) => (deps.scopeAmendmentGit ?? hostWorktreeGitAsync)(cwd, args, { maxBuffer: 1 << 26 }),
       conversation: readGateConversation,
       grantedPaths: async () => (await unfiledGrantNow())?.paths ?? [],
+      unjudged: (why) => deps.log("fix.gate_read_error", { site, read: "round_candidate", error: why }),
     });
     if (gateRefusal) {
       roundCommentContext = undefined;
