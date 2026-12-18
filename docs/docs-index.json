@@ -1268,6 +1268,12 @@
       "grepHint": "W1-T16179 task record provenance"
     },
     {
+      "path": "docs/forensics/w1-t16180-task-record-and-admission-evidence.md",
+      "title": "W1-T16180 task-record custody and admission evidence",
+      "summary": "Task-record custody: unresolved; the authoritative record is unavailable within this session's access boundary.",
+      "grepHint": "W1-T16180 task-record custody and admission evidence"
+    },
+    {
       "path": "docs/forensics/w1-t16194-record-and-failure.md",
       "title": "W1-T16194 task criteria and original failure evidence",
       "summary": "The filed criteria and the source worker's timeout report were recovered. The",
