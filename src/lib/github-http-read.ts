@@ -168,7 +168,24 @@ export function parseGhApiRead(args: readonly string[]): GithubHttpReadRequest |
   if (path === undefined || path === "" || /^\/?graphql(?:[?/]|$)/.test(path) || path.includes("://") || /[{}\s]/.test(path)) {
     return undefined;
   }
+  if (encodedSegmentSlash(path)) return undefined;
   return { args, path: path.replace(/^\/+/, ""), include, ...(paginate ? { paginate: true } : {}) };
+}
+
+/**
+ * W1-T17164: true for a path whose only encoded slash sits inside a segment, as callers write an
+ * encodeURIComponent branch or ref name (`branches/release%2F1.0/protection`). This client refuses
+ * every encoded slash, so gh sends these reads, as it sends every form the client does not parse.
+ * A segment that decodes to a `.` or `..` piece stays with this client, whose guard refuses it.
+ */
+function encodedSegmentSlash(path: string): boolean {
+  const part = path.split(/[?#]/, 1)[0]!;
+  if (!/%2f/i.test(part)) return false;
+  return part.split("/").every((segment) => {
+    let decoded: string;
+    try { decoded = decodeURIComponent(segment); } catch { return false; }
+    return !decoded.split(/[/\\]/).some((piece) => piece === "." || piece === "..");
+  });
 }
 
 /** An error shaped like the one `execFile("gh", …)` rejects with, which every caller already reads. */
@@ -192,7 +209,8 @@ function resolveGithubReadUrl(path: string, args: readonly string[], stdout = ""
   } catch (err) {
     throw refusal(`${unsafe}: ${(err as Error).message}`);
   }
-  if (url.origin !== origin) {
+  // A same-origin URL carrying a user or password would also make the next page's path wrong.
+  if (url.origin !== origin || url.username !== "" || url.password !== "") {
     throw refusal(paged ? `in-process paged read was given a next page on another host: ${url.host}` : unsafe);
   }
   if (/^[^/]*@|(?:^|\/)\.\.(?:\/|$)|%(?:2e|2f)/i.test(path.split(/[?#]/, 1)[0]!)) throw refusal(unsafe);

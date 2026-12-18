@@ -1,9 +1,15 @@
 import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 
 import {
   configureGithubHttpRead, githubHttpPagedRead, githubHttpRead, parseGhApiRead,
 } from "#src/lib/github-http-read.js";
+import { ghJsonAsync } from "#src/lib/github-transport.js";
+import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
+import { ghShim } from "#test/helpers/gh-shim.js";
 
 const TOKEN = "w1-t17164-fixture-token";
 const PATH = "repos/o/r/issues?per_page=1";
@@ -109,5 +115,91 @@ test("W1-T17164 an ordinary API path and same-origin next link still fetch", asy
           .map((url) => ({ url, authorization: `token ${TOKEN}` })));
       });
     }
+  }
+});
+
+const SCENE_KEYS = ["GH_TOKEN", "GITHUB_TOKEN", "PATH", "HOME", "RMD_GH_CACHE_HOME", "GH_CONFIG_DIR", "GH_HOST"] as const;
+const CONFIGURED = "https://github-api.example:8443";
+
+/** The daemon's read path end to end: a fixture token, the client on its own origin, and a recording `gh`. */
+function transportScene(t: TestContext) {
+  const saved = Object.fromEntries(SCENE_KEYS.map((key) => [key, process.env[key]]));
+  const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}w1-t17164-`));
+  mkdirSync(join(root, "cache"));
+  mkdirSync(join(root, "gh-config"));
+  const shim = ghShim([{ when: "api", stdout: "{\"sent\":\"gh\"}" }]);
+  process.env.GH_TOKEN = TOKEN;
+  delete process.env.GITHUB_TOKEN;
+  delete process.env.GH_HOST;
+  process.env.HOME = root;
+  process.env.GH_CONFIG_DIR = join(root, "gh-config");
+  process.env.RMD_GH_CACHE_HOME = join(root, "cache");
+  process.env.PATH = `${shim.dir}:${saved.PATH ?? ""}`;
+  const fetched: string[] = [];
+  t.mock.method(globalThis, "fetch", async (input: string | URL) => {
+    const url = new URL(input);
+    fetched.push(`${url.origin}${url.pathname}${url.search}`);
+    return new Response("{\"sent\":\"in-process\"}");
+  });
+  configureGithubHttpRead({ origin: CONFIGURED });
+  t.after(() => {
+    configureGithubHttpRead(undefined);
+    for (const key of SCENE_KEYS) {
+      if (saved[key] === undefined) delete process.env[key];
+      else process.env[key] = saved[key];
+    }
+    rmSync(shim.dir, { recursive: true, force: true });
+    rmSync(root, { recursive: true, force: true });
+  });
+  return { shim, fetched };
+}
+
+test("W1-T17164 a slash-named branch or ref read is still sent, by gh, never as an encoded slash in-process", async (t) => {
+  const { shim, fetched } = transportScene(t);
+  // The scene's own control: an ordinary read goes to the in-process client and starts no gh.
+  assert.deepEqual(await ghJsonAsync(["api", "repos/o/r"]), { sent: "in-process" });
+  assert.deepEqual(fetched, [`${CONFIGURED}/repos/o/r`]);
+  assert.deepEqual(shim.calls(), []);
+  // The shapes sweep.ts and review-inline-notes.ts build with encodeURIComponent(baseBranch).
+  const reads = [
+    "repos/o/r/branches/release%2F1.0/protection",
+    "repos/o/r/branches/release%2F1.0/protection/required_status_checks",
+    "repos/o/r/rules/branches/release%2F1.0",
+    "repos/o/r/git/ref/heads/feat%2fx",
+    "repos/o/r/rules/branches/release%2F1.0?per_page=100",
+  ];
+  for (const path of reads) {
+    assert.equal(parseGhApiRead(["api", path]), undefined, `${path}: gh's to send`);
+    assert.deepEqual(await ghJsonAsync(["api", path]), { sent: "gh" }, path);
+    assert.ok(shim.calls().some((call) => call.includes(path)), `${path}: gh sent the read`);
+  }
+  assert.equal(fetched.length, 1, "no encoded slash reached fetch");
+});
+
+test("W1-T17164 a traversal hidden in an encoded segment stays in-process and is refused before fetch or gh", async (t) => {
+  const { shim, fetched } = transportScene(t);
+  for (const path of [
+    "repos/o/r/branches/..%2f..%2fuser", "repos/o/r/branches/%2e%2e%2Fuser", "repos/o/r/branches/%2E%2E%2F%2E%2E%2Fuser",
+    "repos/o/r/branches/a%2F..%2F..%2Fuser", "repos/o/r/branches/..%2F", "repos/o/r/branches/a%2F.%2Fb",
+    "repos/o/r/branches/a%5C..%2Fb", "..%2f..%2f@evil.example/x", "repos/o/r/branches/%E0%A4%A%2Fb",
+  ]) {
+    const read = parseGhApiRead(["api", path]);
+    assert.equal(read?.path, path, `${path}: the in-process client keeps it`);
+    await assert.rejects(githubHttpRead(read!, TOKEN), { name: "GithubHttpReadPathError" }, path);
+    await assert.rejects(ghJsonAsync(["api", path]), { name: "GithubHttpReadPathError" }, path);
+  }
+  assert.deepEqual(fetched, [], "a refused path never reaches fetch");
+  assert.deepEqual(shim.calls(), [], "a refused path is never handed to gh either");
+});
+
+test("W1-T17164 a same-origin next link that carries a user or password is refused", async (t) => {
+  for (const userinfo of ["user@", "user:secret@", ":secret@"]) {
+    await t.test(userinfo, async (t) => {
+      const server = apiServer(t, (origin) => origin.replace("://", `://${userinfo}`) + "/repos/o/r/issues?page=2");
+      await assert.rejects(githubHttpPagedRead(parseGhApiRead(["api", PATH, "--paginate"])!, TOKEN, {
+        beforePage: async () => {}, afterPage: () => {},
+      }), { name: "GithubHttpReadPathError", stdout: "[1]" });
+      assert.deepEqual(server.requests, [{ url: `/${PATH}`, authorization: `token ${TOKEN}` }]);
+    });
   }
 });
