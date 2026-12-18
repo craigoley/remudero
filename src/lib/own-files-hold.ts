@@ -17,6 +17,10 @@
  * (refresh to settle, any refresh reason); with fewer laps than that quantile can tell from their
  * maximum, no hold applies. Rotation carries each settled lap whose rows it drops as one
  * {@link OWN_FILES_LAP_STEP} row, so the sample survives the live file's rotation.
+ *
+ * W1-T17030: a refresh made before any reviewer ran (its row's `before_review` field) holds nothing: no PASS
+ * is at stake, so a PR nobody has passed never makes a passed one wait. It still settles a lap, is a lap
+ * sample and counts toward the refresh bound; as the PR's newest refresh it replaces an earlier hold.
  */
 import { OWN_FILE_REFRESH_STEP, settledRefreshLaps } from "./ledger-carry.js";
 import { quantile } from "./model-canary-metrics.js";
@@ -63,7 +67,7 @@ export interface OwnFilesHoldVerdict {
 
 function isOwnFilesHoldRow(row: Row): boolean {
   return row.step === OWN_FILES_HOLD_STEP && row.reason === "main_changed_own_files" && row.own_files_cause === "overlap" &&
-    typeof row.pr_url === "string" && Array.isArray(row.own_files) && typeof row.ts === "string";
+    row.before_review !== true && typeof row.pr_url === "string" && Array.isArray(row.own_files) && typeof row.ts === "string";
 }
 
 /** Settled lap times (ms) of every merge-preflight refresh the rows hold, any reason. */
