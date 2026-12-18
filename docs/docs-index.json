@@ -1490,6 +1490,12 @@
       "grepHint": "Historical fix.push_failed correlation with the retained-commit lease defect"
     },
     {
+      "path": "docs/recon/followup-w1-t16119-ops-blob-move-receipt.md",
+      "title": "W1-T16119 acceptance proof and move receipt",
+      "summary": "Comparison result: the checkpoint's hash mismatch is confirmed and explained.",
+      "grepHint": "W1-T16119 acceptance proof and move receipt"
+    },
+    {
       "path": "docs/recon/human-gate-projection.md",
       "title": "One actionable human-gate projection, with the Inbox as its front door (W1-T5021)",
       "summary": "STATUS: design only. Nothing here is implemented, and no `src/` file changes in this task. The child",
