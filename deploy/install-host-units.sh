@@ -278,7 +278,13 @@ EOF
     "gh_app_installation_id:$gh_app_installation_id" "gh_app_private_key_path:$gh_app_private_key_path" \
     "claude_dir:$claude_dir" "codex_dir:$codex_dir" "container_config_dir:$container_config_dir"; do
     name="${pair%%:*}"; val="${pair#*:}"
-    [ -n "$val" ] || { echo "install-host-units: FATAL -- instance '${INSTANCE_NAME}' missing required field '${name}'." >&2; exit 2; }
+    if [ -z "$val" ]; then
+      echo "install-host-units: FATAL -- instance '${INSTANCE_NAME}' missing required field '${name}'." >&2
+      if [ "$REGISTRY_FILE" = "$DEFAULT_INSTANCE_REGISTRY" ]; then
+        echo "  Set RMD_INSTANCE_REGISTRY=/etc/remudero/daemon-instances.yaml to use the operator overlay; checked-in .remudero/daemon-instances.yaml carries no host fields." >&2
+      fi
+      exit 2
+    fi
   done
   STATE_DIR="$state_dir"
   IMAGE="$image"
