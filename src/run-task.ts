@@ -2109,7 +2109,11 @@ function inspectFreshReviewerWorktree(
  * is runnable but may explain a later module resolution result. Missing source or a failed link
  * means `bin/rmd` cannot be proven runnable, so this path refuses before spawning it. */
 function prepareWorktreeToolchain(repoDir: string, worktreePath: string): boolean {
-  const linked = linkWorktreeNodeModules(repoDir, worktreePath);
+  const linked = linkWorktreeToolchain(repoDir, worktreePath, {
+    log: (step, fields) => appendLedger(ledgerPathFor(loadConfig()), {
+      run_id: `TOOLCHAIN-${process.pid}`, task_id: "HARNESS", step, lane: "harness", ...fields,
+    }),
+  });
   // This is deliberately the existing common-dir helper rather than a reviewer-local ignore file.
   // Its best-effort contract is retained; it may report a permission diagnostic but cannot turn a proven symlink into a different code revision.
   excludeNodeModulesFromGit(worktreePath);
@@ -3100,7 +3104,7 @@ export function handedOffHeadRiskJudge(
 import { dropDerivativeAggregateCiFailure } from "./lib/derivative-ci-failure.js";
 import { applyCorrection } from "./lib/correct.js";
 import { projectHeldTaskQuestionGates, renderHeldTaskQuestions } from "./lib/human-gate.js";
-import { DEFAULT_PRUNE_GRACE_MS, appendQuestion, ghJson, ghRateLimitRefusalUnknown, type GhRateLimitRefusal, parseDecisionRequest, parseFollowups, parseLearningsUsed, parseSkillsUsed, parseQuestion, parseReconReport, parseReport, pruneStaleRuns, reapStaleWorktrees, removeWorktreeBase, removeRunLock, renderWorkerSettings, resolveGenericRouteToolBound, harnessOwnsGitFor, IMPLEMENT_CASH_TOOLS, IMPLEMENT_CLAUDE_TOOLS, WORKER_RULE_TOOL_NAME, implementToolBound, resolveDispatchLaneToolBound, cashDivertSpawnFields, cashFallbackRefusal, runAdhocLaneReapRung, runWorktreeReapRung, spawnWorker, readClaudeProviderCapacity, activeWorkerCount, cacheTokenLedgerFields, capStderrExcerpt, REPORT_EXCERPT_CAP, STDERR_EXCERPT_CAP, noPrReportExcerpt, foreignTreeStandDownReason, listRegisteredWorktrees, readRunLock, runLockPath, runLockRecord, workerLedgerFields, workerTranscript, withAssignmentTrailer, resolveCommitAssignment, uniqueRunBranch, excludeNodeModulesFromGit, linkWorktreeNodeModules, resolveNodeModulesSource, worktreeAdd, worktreeAddAsync, worktreeLockIsPidAlive, worktreeRemove, worktreeRemoveAsync, worktreeRemoveIfPresent, worktreeRemoveIfPresentAsync, worktreesDir, writeRunLock, WorktreeBaseStaleError, WorktreeNodeModulesRefusedError, detectWorktreeBaseUncheckableStreak, WORKTREE_BASE_UNCHECKABLE_STREAK_BOUND, type RunLockInfo, type SpawnWorkerArgs, buildInboxDraftWorkerArgs, type ForeignTreeStandDown, type RegisteredWorktree, type WorkerResult, type WorktreeReapSummary, openUsageProbeSession, type UsageProbeQueryFn, WorkerStateTracker, DEFAULT_WORKER_QUIET_FLOOR_MS, type WorkerState, type WorkerStreamObserver, type WorkerStreamEvent, type WorkerSelectionAssignment, WorkerAbandonedError, SubscriptionOnlyRefusedError, deliverOperatorAnswerToRunningWorker, sharesHarnessCheckout, JUDGE_SHADOW_TRIAL_ID, unwireCredentialHelperSocket, wireCredentialHelperSocket, workerContinuation, workerExecutionForProvider, taskInputAnswerWithLedger } from "./lib/worker.js";
+import { DEFAULT_PRUNE_GRACE_MS, appendQuestion, ghJson, ghRateLimitRefusalUnknown, type GhRateLimitRefusal, parseDecisionRequest, parseFollowups, parseLearningsUsed, parseSkillsUsed, parseQuestion, parseReconReport, parseReport, pruneStaleRuns, reapStaleWorktrees, removeWorktreeBase, removeRunLock, renderWorkerSettings, resolveGenericRouteToolBound, harnessOwnsGitFor, IMPLEMENT_CASH_TOOLS, IMPLEMENT_CLAUDE_TOOLS, WORKER_RULE_TOOL_NAME, implementToolBound, resolveDispatchLaneToolBound, cashDivertSpawnFields, cashFallbackRefusal, runAdhocLaneReapRung, runWorktreeReapRung, spawnWorker, readClaudeProviderCapacity, activeWorkerCount, cacheTokenLedgerFields, capStderrExcerpt, REPORT_EXCERPT_CAP, STDERR_EXCERPT_CAP, noPrReportExcerpt, foreignTreeStandDownReason, listRegisteredWorktrees, readRunLock, runLockPath, runLockRecord, workerLedgerFields, workerTranscript, withAssignmentTrailer, resolveCommitAssignment, uniqueRunBranch, excludeNodeModulesFromGit, linkWorktreeNodeModules, linkWorktreeToolchain, resolveNodeModulesSource, worktreeAdd, worktreeAddAsync, worktreeLockIsPidAlive, worktreeRemove, worktreeRemoveAsync, worktreeRemoveIfPresent, worktreeRemoveIfPresentAsync, worktreesDir, writeRunLock, WorktreeBaseStaleError, WorktreeNodeModulesRefusedError, detectWorktreeBaseUncheckableStreak, WORKTREE_BASE_UNCHECKABLE_STREAK_BOUND, type RunLockInfo, type SpawnWorkerArgs, buildInboxDraftWorkerArgs, type ForeignTreeStandDown, type RegisteredWorktree, type WorkerResult, type WorktreeReapSummary, openUsageProbeSession, type UsageProbeQueryFn, WorkerStateTracker, DEFAULT_WORKER_QUIET_FLOOR_MS, type WorkerState, type WorkerStreamObserver, type WorkerStreamEvent, type WorkerSelectionAssignment, WorkerAbandonedError, SubscriptionOnlyRefusedError, deliverOperatorAnswerToRunningWorker, sharesHarnessCheckout, JUDGE_SHADOW_TRIAL_ID, unwireCredentialHelperSocket, wireCredentialHelperSocket, workerContinuation, workerExecutionForProvider, taskInputAnswerWithLedger } from "./lib/worker.js";
 import { healedReviewerTreeTools, readTaskInputAnswer, workerHeadroomTiming, workerSpawnRetiredBy, WorkerNotStartedError, WorkerSpawnRetiredError } from "./lib/worker.js";
 import {
   QuietRoundEndedError, createQuietBoundHistory, guardSpawnWithQuietWatchdog, productionQuietWorkerJudge, quietHistoryOptions,
@@ -11494,7 +11498,11 @@ export async function materializePlanRoundWorktreeAsync(
 }
 
 async function prepareWorktreeToolchainAsync(repoDir: string, worktreePath: string): Promise<boolean> {
-  const linked = linkWorktreeNodeModules(repoDir, worktreePath);
+  const linked = linkWorktreeToolchain(repoDir, worktreePath, {
+    log: (step, fields) => appendLedger(ledgerPathFor(loadConfig()), {
+      run_id: `TOOLCHAIN-${process.pid}`, task_id: "HARNESS", step, lane: "harness", ...fields,
+    }),
+  });
   let commonDir: string | undefined;
   try { commonDir = (await hostWorktreeGitAsync(worktreePath, ["rev-parse", "--path-format=absolute", "--git-common-dir"])).trim(); }
   catch { /* Preserve the existing best-effort exclusion when Git cannot name its directory. */ }
@@ -23821,12 +23829,13 @@ async function retroCommand(
   );
   // W1-T13861: after staging and expiry, the fleet runs at most one staged draft's held-out eval, once per text and
   // inside the existing spend limits, so the Inbox shows a verdict. A throw is printed and never fails the retro.
-  // W1-T13946: a retro that has yielded starts no eval and its worker spawns; the next boundary covers the eval itself.
   if (retroYielded("pre-start:followups", runId)) return 1;
+  const retroSkillEvalYield = opts.recycleYield;
   const skillEvalInput = skillEvalProductionInput(checkoutRoot, workerBoundaryStack.harnessRevision, readUsageSnapshotPreferSdk,
-    { loadConfig: () => config });
+    { loadConfig: () => config, signal: retroSkillEvalYield });
   await reportSkillEvalAuto(() => autoEvaluateSkillDrafts(skillEvalInput,
     (proposalId, approval, runId) => evaluateStagedSkillDraft(proposalId, approval, skillEvalInput, runId)), say);
+  if (retroYielded("pre-start:skill-eval", runId)) return 1;
   // W1-T2601: THE RETIREMENT ARM'S ONE CALL SITE. `retireSettledFollowups` (lib/retro.ts) shipped
   // with W1-T2563, tested, and with ZERO production callers — the producer above was wired and its
   // counterpart was not, so the registry could only ever GROW. MEASURED 2026-09-01: 351 proposals,

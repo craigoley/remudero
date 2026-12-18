@@ -182,6 +182,12 @@
       "grepHint": "Remudero — Codebase Audit (fresh-eyes recon, bugs and technical debt)"
     },
     {
+      "path": "docs/audits/recon-census-timeout-three-incidents.md",
+      "title": "Compare the three census-timeout incident logs for a shared cause",
+      "summary": "Shared-cause verdict: UNRESOLVED. The available records establish recurring census-child",
+      "grepHint": "Compare the three census-timeout incident logs for a shared cause"
+    },
+    {
       "path": "docs/audits/recon-green-ci-exposures.md",
       "title": "Measure green CI exposure without treating PR existence as evidence",
       "summary": "A PR is exposed only when a named required check is observed green at a specific head SHA.",
@@ -696,6 +702,12 @@
       "title": "generate-docs-index.mjs comment forensics",
       "summary": "The measured incidents, design arguments and rejected alternatives that were removed from",
       "grepHint": "generate-docs-index.mjs comment forensics"
+    },
+    {
+      "path": "docs/forensics/generated-entry-followup.md",
+      "title": "Generated-entry follow-up for the scout rewrite-gap audit",
+      "summary": "The scout rewrite-gap audit was already in the generated documentation index when the follow-up was filed.",
+      "grepHint": "Generated-entry follow-up for the scout rewrite-gap audit"
     },
     {
       "path": "docs/forensics/github-app.md",
@@ -1214,6 +1226,12 @@
       "grepHint": "W1-T15608 dispatch eligibility and merged credit"
     },
     {
+      "path": "docs/forensics/w1-t15798-selector-shadow-reproduction.md",
+      "title": "Recover W1-T15798's CI shadow evidence and selector reproduction",
+      "summary": "Recovered input: run=W1-T15798-1797388149728 head=30e65fd4f2388be989decd525d9bd2263ef5aef5",
+      "grepHint": "Recover W1-T15798's CI shadow evidence and selector reproduction"
+    },
+    {
       "path": "docs/forensics/w1-t16152-authoritative-record.md",
       "title": "W1-T16152 follow-up: authoritative task record and resolution",
       "summary": "This checkout holds no plan record for W1-T16152; its authoritative record is held in the configured ops catalog.",
@@ -1224,6 +1242,12 @@
       "title": "W1-T16179 task record provenance",
       "summary": "W1-T16179 was filed in the ops catalog, where it remains under its original ID.",
       "grepHint": "W1-T16179 task record provenance"
+    },
+    {
+      "path": "docs/forensics/w1-t16540-ci-failures.md",
+      "title": "W1-T16540 task provenance and affected CI failures",
+      "summary": "The W1-T16540 record identifies three CI runs. Each had a first-pass assertion failure and recovered on the in-job retry.",
+      "grepHint": "W1-T16540 task provenance and affected CI failures"
     },
     {
       "path": "docs/forensics/w1-t9930-blocked-inflight-attribution.md",
@@ -1772,6 +1796,18 @@
       "grepHint": "Review-reuse follow-up (W1-T14745)"
     },
     {
+      "path": "docs/research/w1-t15551-branch-gap-persistence.md",
+      "title": "Branch-gap persistence in W1-T15551's window",
+      "summary": "",
+      "grepHint": "Branch-gap persistence in W1-T15551's window"
+    },
+    {
+      "path": "docs/research/w1-t15800-pending-pr.md",
+      "title": "W1-T15800 acceptance and pending-PR behavior",
+      "summary": "Evidence checked on 2026-12-18. The comparison below reads repository objects at",
+      "grepHint": "W1-T15800 acceptance and pending-PR behavior"
+    },
+    {
       "path": "docs/research/w1-t16036-incomplete-precheck-and-suite-run.md",
       "title": "Trace the incomplete census precheck and affected-suite run",
       "summary": "The original run's cause remains unresolved: its command, verified suite list,",
@@ -1794,6 +1830,12 @@
       "title": "W1-T16365 task-record retrieval",
       "summary": "W1-T16365 authoritative task record: `craigoley/remudero-ops`,",
       "grepHint": "W1-T16365 task-record retrieval"
+    },
+    {
+      "path": "docs/research/w1-t16473-ci-failure-comparison.md",
+      "title": "Compare the three CI failures for W1-T16473 against its task specification",
+      "summary": "The migration-preview test timed out on three first coverage passes and recovered on all three retries.",
+      "grepHint": "Compare the three CI failures for W1-T16473 against its task specification"
     },
     {
       "path": "docs/research/w1-t9071-sandbox-recycle-action-failure.md",

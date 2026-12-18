@@ -79,7 +79,7 @@ export interface SkillEvalCommandInput {
   readLedger?: (stateDir: string, onUnread: (path: string) => void) => AsyncIterable<Record<string, unknown>>;
   /** Absent: each item's proofs through the reviewer's own executor. */
   grade?: PairedGrader;
-  /** Default OFF. No production configuration manufactures a deadline or cancellation grant. */
+  /** Optional whole-loop control supplied by the caller. */
   control?: SkillEvalRunInput["control"];
   clock?: Clock;
   print?: (line: string) => void;
@@ -94,6 +94,7 @@ export type SkillEvalSpendApproval = { argv: readonly string[] } | { standingApp
 export interface SkillEvalOutcome {
   code: number;
   refusedBeforeDispatch: boolean;
+  cancelledDetail?: string;
 }
 
 const sha256 = (text: string): string => createHash("sha256").update(text).digest("hex");
@@ -241,7 +242,7 @@ export async function evaluateStagedSkillDraft(proposalId: string, approval: Ski
   }
   if (run.state === "cancelled") {
     print(`skill-eval: cancelled ${proposalId}: ${run.detail}; capacity retained, whole-tree termination unverified`);
-    return ended(2, false); // Never record a partial run as a judged proposal, including cancellation during grading/cleanup.
+    return { ...ended(2, false), cancelledDetail: run.detail };
   }
   const { verdict } = run;
   // inbox.ts declares SkillEvalRecord structurally, never importing skill-eval.ts: the drafter imports inbox.ts.
@@ -320,7 +321,7 @@ export function skillEvalStack(pins: RuntimePins, mount: Pick<Mount, "model" | "
  */
 export function skillEvalProductionInput(repoRoot: string, harnessRevision: BenchmarkStackEvidence["harnessRevision"],
   readHeadroom: (config: Config) => Promise<UsageSnapshot | undefined>,
-  options: { loadConfig?: () => Config; clock?: Clock; workerAbandonMs?: number; policy?: Policy } = {}): SkillEvalCommandInput {
+  options: { loadConfig?: () => Config; clock?: Clock; workerAbandonMs?: number; policy?: Policy; signal?: AbortSignal } = {}): SkillEvalCommandInput {
   let loaded: Config | undefined;
   const config = (): Config => (loaded ??= (options.loadConfig ?? loadConfig)());
   const clock = options.clock ?? systemClock;
@@ -345,6 +346,7 @@ export function skillEvalProductionInput(repoRoot: string, harnessRevision: Benc
     },
     log: (row) => appendLedger(ledgerPathFor(config()), row, { clock }),
     readSpendFit: () => readSkillEvalSpendFit(config(), input.stack().pin, clock, policy()),
+    ...(options.signal === undefined ? {} : { control: { signal: options.signal } }),
     clock,
   };
   return input;

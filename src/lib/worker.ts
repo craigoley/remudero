@@ -6472,10 +6472,7 @@ function provisionDependencyTree(repoDir: string, worktreePath: string, packageN
   }
 }
 
-/** W1-T4260: the `node_modules` a CROSS-PACKAGE worktree links instead of the install root's, or `undefined` to keep today's
- * link. Only a worktree whose clone has no tree of its own AND whose package name differs from the fallback source's changes
- * behaviour; a core worktree reads two names and returns. Never throws: any failure ledgers `deps.install_failed` and keeps
- * today's link, plus W1-T4193's `worktree.node_modules_cross_package` when the implement lane has not already written it. */
+/** Return the provisioned tree for a cross-package worktree, or preserve the existing source. */
 function satelliteNodeModulesSource(repoDir: string, worktreePath: string, opts: WorktreeAddDepsArg): string | undefined {
   const source = (opts.resolveSource ?? resolveNodeModulesSource)(repoDir);
   if (!source || source === join(repoDir, "node_modules")) return undefined;
@@ -6498,6 +6495,15 @@ function satelliteNodeModulesSource(repoDir: string, worktreePath: string, opts:
     }
     return undefined;
   }
+}
+
+export function linkWorktreeToolchain(
+  repoDir: string,
+  worktreePath: string,
+  deps: Pick<WorktreeAddDepsArg, "resolveSource" | "depsRoot" | "installDependencies" | "renameDir" | "clock" | "sleepMs" | "log" | "warn"> = {},
+): NodeModulesLinkOutcome {
+  const source = satelliteNodeModulesSource(repoDir, worktreePath, deps);
+  return linkWorktreeNodeModules(repoDir, worktreePath, source ? { ...deps, resolveSource: () => source } : deps);
 }
 
 /** W1-T10752: what {@link reprovisionWorktreeDependencies} did. `unchanged` means the linked tree already carries this checkout's
