@@ -1,0 +1,21 @@
+{
+  "suite": "test/the-machine-judge-settles-an-operator-released-ruling.test.ts",
+  "edges": [
+    {
+      "path": "src/lib/plan.ts",
+      "recordedBy": "coverage run 50208826047"
+    },
+    {
+      "path": "src/lib/serve-plan-reload.ts",
+      "recordedBy": "coverage run 50208826047"
+    },
+    {
+      "path": "src/lib/status.ts",
+      "recordedBy": "coverage run 50208826047"
+    },
+    {
+      "path": "test/console-api/serve/a-half-done-catalog-move-holds-only-the-duplicate-task.test.ts",
+      "recordedBy": "coverage run 50208826047"
+    }
+  ]
+}

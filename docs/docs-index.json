@@ -662,6 +662,12 @@
       "grepHint": "Follow-up: location of W1-T13590's task record"
     },
     {
+      "path": "docs/forensics/followup-w1-t15534-authoritative-record.md",
+      "title": "W1-T15534 authoritative task record",
+      "summary": "AUTHORITATIVE RECORD FINDING: found in the private ops catalog through the authenticated GitHub connection on 2026-12-17; the public catalog miss does not mean…",
+      "grepHint": "W1-T15534 authoritative task record"
+    },
+    {
       "path": "docs/forensics/followup-w1-t7898-pr-repairs.md",
       "title": "W1-T7898 follow-up: actual repairs for PRs 10578, 10628 and 10671",
       "summary": "The three PRs had different repairs; the inspected `Analyze (actions)` reds were cancelled jobs,",
@@ -1766,6 +1772,12 @@
       "grepHint": "Review-reuse follow-up (W1-T14745)"
     },
     {
+      "path": "docs/research/w1-t15551-branch-gap-persistence.md",
+      "title": "Branch-gap persistence in W1-T15551's window",
+      "summary": "",
+      "grepHint": "Branch-gap persistence in W1-T15551's window"
+    },
+    {
       "path": "docs/research/w1-t16036-incomplete-precheck-and-suite-run.md",
       "title": "Trace the incomplete census precheck and affected-suite run",
       "summary": "The original run's cause remains unresolved: its command, verified suite list,",
@@ -1788,6 +1800,12 @@
       "title": "W1-T16365 task-record retrieval",
       "summary": "W1-T16365 authoritative task record: `craigoley/remudero-ops`,",
       "grepHint": "W1-T16365 task-record retrieval"
+    },
+    {
+      "path": "docs/research/w1-t16473-ci-failure-comparison.md",
+      "title": "Compare the three CI failures for W1-T16473 against its task specification",
+      "summary": "The migration-preview test timed out on three first coverage passes and recovered on all three retries.",
+      "grepHint": "Compare the three CI failures for W1-T16473 against its task specification"
     },
     {
       "path": "docs/research/w1-t9071-sandbox-recycle-action-failure.md",
