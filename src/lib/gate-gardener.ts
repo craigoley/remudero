@@ -703,19 +703,12 @@ export interface GateProbes {
 }
 
 export async function loadGateProbes(root: string): Promise<GateProbes> {
-  // Keep every module specifier literal so the reachability ratchet can inspect the imports.
-  // The probes operate on the supplied repository root through their function arguments.
   void root;
-  return {
-    ss: await import("../../scripts/source-size-ratchet.mjs"),
-    cl: await import("../../scripts/comment-load-ratchet.mjs"),
-    lb: await import("../../scripts/learnings-budget-ratchet.mjs"),
-    lf: await import("../../scripts/lib/learnings-files.mjs"),
-    gm: await import("../../scripts/gate-monotonic-check.mjs"),
-    bm: await import("../../scripts/baseline-monotonic-check.mjs"),
-    ef: await import("../../scripts/expiring-fixture-census.mjs"),
-    fp: await import("../../scripts/census-precheck.mjs"),
-  };
+  // @ts-expect-error plain .mjs scripts with no declaration files, as src/lib/merged-ratchet-verdict.ts imports its siblings.
+  const [ss, cl, lb, lf] = await Promise.all([import("../../scripts/source-size-ratchet.mjs"), import("../../scripts/comment-load-ratchet.mjs"), import("../../scripts/learnings-budget-ratchet.mjs"), import("../../scripts/lib/learnings-files.mjs")]);
+  // @ts-expect-error plain .mjs scripts with no declaration files, as src/lib/merged-ratchet-verdict.ts imports its siblings.
+  const [gm, bm, ef, fp] = await Promise.all([import("../../scripts/gate-monotonic-check.mjs"), import("../../scripts/baseline-monotonic-check.mjs"), import("../../scripts/expiring-fixture-census.mjs"), import("../../scripts/census-precheck.mjs")]);
+  return { ss, cl, lb, lf, gm, bm, ef, fp };
 }
 
 type DefuseCatalogOutcome = OpsCatalogOutcome | "destination_unreadable";
