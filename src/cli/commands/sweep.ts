@@ -27,7 +27,7 @@ import type { BoardSnapshotCache } from "../../lib/board-snapshot-cache.js";
 import type { PanelGraphDeps } from "../../lib/panel-graph.js";
 import { createGhCallPacer, createPlanFilingFileCache, loadPlanFilingFileCache, type GhApiFetcher, type GhCallPacer } from "../../lib/open-prs-rest.js";
 import { configureEscalationTriage, ghIssueGateway, tryEscalate } from "../../lib/escalate.js";
-import { createSweepStageWatch, escalatePostReviewStall, SWEEP_STAGE_STREAK_SLICE, type SweepStageOutcome } from "../../lib/escalation-catalogue.js";
+import { createSweepStageWatch, escalateOwnerMergeWait, escalatePostReviewStall, SWEEP_STAGE_STREAK_SLICE, type SweepStageOutcome } from "../../lib/escalation-catalogue.js";
 import { ghPrDiffAsync } from "../../lib/pr-diff.js";
 import { riskJudgePlanContextDigestFor } from "../../lib/risk-judge.js";
 import { opsFixTaskContextDigest } from "../../lib/task-lookup.js";
@@ -220,6 +220,7 @@ export function buildSweepEffects(
   | "dispatchFix"
   | "appendLine"
   | "escalate"
+  | "ownerMergeWait"
   | "fixOwnerReclaimableAtHold"
   | "readLiveState"
   | "terminalFixStandDown"
@@ -708,6 +709,10 @@ export function buildSweepEffects(
       : reviewerCodeAdvanceFor({ owner: deps.owner, repo: deps.repo, ledgerPath: deps.ledgerPath, runId: deps.runId }, judgeReviewerCode),
       join(deps.config.root, "repos", deps.repo)),
     stallNotice: escalatePostReviewStall,
+    ownerMergeWaitImpl: (pr) => escalateOwnerMergeWait(pr, {
+      owner: deps.owner, repo: deps.repo, ledgerPath: deps.ledgerPath, runId: deps.runId,
+      issues: deps.issuesImpl ?? ghIssueGateway(deps.owner, deps.repo),
+    }),
     registeredOwnerRecovery: {
       capture: captureRegisteredFixOwnerSnapshot,
       remove: removeAbandonedFixWorktreeOwner,

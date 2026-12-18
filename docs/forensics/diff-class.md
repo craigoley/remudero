@@ -69,6 +69,16 @@ code keeps a one-line `// Why:` pointer where the history mattered. Base revisio
 
 ## planReadingSuiteFiles
 
+When CI passes `--list-plan-reading-suites` a nonempty changed-file list of
+`plan/tasks.d/*.yaml` paths, the CLI confirms that `plan/` is readable and each
+shard path is absent from the checkout. It then prints the sorted, deduplicated
+union of `planOnlySuiteFiles` (shard path and ID readers plus plan-integrity
+suites) and `censusSuiteFiles`. Stderr records `selection=deletion-only`.
+A present path, a path outside the shard pattern, an empty list, or a failed
+checkout read uses the regular `planReadingSuiteFiles` selection. An unreadable
+changed-file list or failed suite enumeration still exits nonzero with empty
+stdout so CI can run the full suite.
+
 ### Base lines 171-182 — the 94-file plan-reading set doc
 
 ```

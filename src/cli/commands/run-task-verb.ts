@@ -18,7 +18,7 @@ import { type FixRoundReapplyPorts } from "../../lib/fix-round-reapply.js";
 import { fixRoundBranchClaim, productionFixProgressJudge, type JobRequeueOutcome } from "../../lib/sweep.js";
 import { ghExec, ghJsonAsync, ghTextAsync } from "../../lib/github-transport.js";
 import { composeSecondaryPlan, findTaskInCatalogs, isOpsCatalogSourceLabel, opsPlanForLookup } from "../../lib/task-lookup.js";
-import { absentPublicTaskRecordContract, opsTaskRecordContract, renderAbsentTaskRecordContext, renderTaskRecordContext, taskRecordDelivery, type TaskRecordContract } from "../../lib/task-record-context.js";
+import { absentPublicTaskRecordContract, opsTaskRecordContract, renderAbsentTaskRecordContext, renderTaskRecordContext, taskRecordDelivery, taskRecordInBase, type TaskRecordContract } from "../../lib/task-record-context.js";
 import { renderAcceptanceBlock } from "../../lib/plan-pr-emitter.js";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmdirSync, writeFileSync } from "node:fs";
@@ -5397,8 +5397,24 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
   // W1-T4655: set BEFORE the write, so no thrown-run exit (endThrownRun) writes a second verdict.
   let verdictWritten = false;
   let prOpened = false;
+  let plannerRecordPath: string | undefined;
+  let pendingRunStart: Record<string, unknown> | undefined;
+  const writeRunStart = (worktreePath?: string): void => {
+    if (pendingRunStart === undefined) return;
+    const fields = pendingRunStart;
+    pendingRunStart = undefined;
+    ctxLog("run.start", { ...fields, task_record_in_base: taskRecordInBase(worktreePath, plannerRecordPath) });
+  };
   const log: RunTaskContext["log"] = (step, extra) => {
-    if (step === "verdict") verdictWritten = true;
+    if (step === "run.start") {
+      pendingRunStart = { ...extra, ts: systemClock.iso() };
+      if (plannerRecordPath === undefined) writeRunStart();
+      return;
+    }
+    if (step === "verdict") {
+      writeRunStart();
+      verdictWritten = true;
+    }
     if (step === "pr.opened") prOpened = true;
     ctxLog(step, extra);
   };
@@ -5453,6 +5469,11 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       scopeRecovery = { status: "unverifiable", path: scopePointer, reason: String(error) };
     }
   }
+  // Synced public plans label records with their git ref. Explicit plans use filesystem paths.
+  const plannerRecord = opsTaskContract ? undefined : taskRecordPath(planPath, taskId, ctx.plan);
+  plannerRecordPath = plannerRecord?.startsWith("origin/main:")
+    ? plannerRecord.slice("origin/main:".length)
+    : workerVisibleRecordPath(planPath, plannerRecord && resolve(plannerRecord));
   log("run.start", {
     ...(scopeRecovery ? { scope_recovery: scopeRecovery.status, recovery_path: scopeRecovery.path,
       ...(scopeRecovery.status !== "verified" ? { recovery_reason: scopeRecovery.reason } : {}) } : {}),
@@ -5473,6 +5494,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     mount: { model: mount.model, effort: mount.effort, max_turns: mount.maxTurns, context_budget: mount.contextBudget },
   });
 
+  try {
   if (scopeWait) {
     let state: string;
     try {
@@ -6051,7 +6073,15 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     writeRunLock(worktreePath, runLockRecord({ pid: process.pid, run_id: runId, startedAt: new Date().toISOString() }));
     // W1-T2621: `log` goes last so a test's `worktreeBaseDeps` can never swallow this run's ledger.
     // W1-T4193: the implement lane, and only it, refuses a same-package lockfile mismatch (the arm below defers it).
-    await worktreeAddAsync(repoDir, worktreePath, branch, "origin/main", { ...opts.worktreeBaseDeps, log, refuseSamePackageLockfileMismatch: true });
+    await worktreeAddAsync(repoDir, worktreePath, branch, "origin/main", {
+      ...opts.worktreeBaseDeps,
+      log: (step, fields) => {
+        // The base has settled after any catch-up and precedes checkpoint restoration.
+        if (step === "worktree.add") writeRunStart(worktreePath);
+        log(step, fields);
+      },
+      refuseSamePackageLockfileMismatch: true,
+    });
   } catch (caught) {
     removeRunLock(worktreePath); // W1-T5280: no arm below hands this worktree on
     // W1-T4356: a refusal over a checkout the refresh had to leave behind names why it was left.
@@ -8470,6 +8500,9 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     } catch (e) {
       log("dispatch.claim_release_error", { error: String((e as Error)?.message ?? e) });
     }
+  }
+  } finally {
+    writeRunStart();
   }
 } // ── end runTaskBody
 
