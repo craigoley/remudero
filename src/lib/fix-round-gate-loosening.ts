@@ -149,6 +149,7 @@ export async function gateLooseningRefusal(input: {
   let granted: readonly string[] = [];
   try { granted = await input.grantedPaths(); }
   catch (error) {
+    // An unreadable grant record grants nothing (operator ruling 2026-11-23): the push is refused, never let through.
     return { ...refusal(additions.length > 0 ? "census-map-key-added" : "gate-loosening", touched),
       detail: `operator grant unreadable; no exemption can be verified: ${String(error)}` };
   }

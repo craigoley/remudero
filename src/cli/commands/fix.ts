@@ -3781,7 +3781,12 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       deps.say(`fix rung: standing down before push — ${prePushStandDown.reason}`);
       return { outcome: "stood_down", review, strikes, retriggers, reason: prePushStandDown.reason, standDownReason: prePushStandDown.reason };
     }
-    const gateRefusal = await gateLooseningRefusal({ worktree: opts.worktreePath,
+    // A path with no git checkout and no readable round heads holds nothing git can push, so there is no round diff to
+    // judge; a real checkout whose heads or diff are unreadable still refuses below (W1-T14449 design B).
+    const gateNoCheckout = (!gateRoundStartSha || !headSha) && !existsSync(join(opts.worktreePath, ".git"));
+    if (gateNoCheckout) deps.log("fix.gate_read_error", { site, read: "round_checkout",
+      error: `no git checkout at ${opts.worktreePath}; nothing there can be pushed` });
+    const gateRefusal = gateNoCheckout ? undefined : await gateLooseningRefusal({ worktree: opts.worktreePath,
       roundStartSha: gateRoundStartSha, head: headSha,
       git: (cwd, args) => (deps.scopeAmendmentGit ?? hostWorktreeGitAsync)(cwd, args, { maxBuffer: 1 << 26 }),
       conversation: readGateConversation,

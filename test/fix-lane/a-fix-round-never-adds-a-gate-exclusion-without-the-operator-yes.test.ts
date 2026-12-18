@@ -11,6 +11,7 @@ import { anchoredFixOutcome } from "#src/lib/fix-outcome.js";
 import { harnessCommitForShellLessWorker, runFixRung } from "#test/helpers/run-task-test.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
 import { hostWorktreeGitAsync } from "#src/lib/worktree-git.js";
+import { renderFixPrompt } from "#src/lib/prompt-render.js";
 
 const baseline = "scripts/core-read-contract-baseline.json";
 const census = "test/every-priced-ledger-step-is-in-the-config-garden-read.test.ts";
@@ -322,4 +323,22 @@ test("the guard reads git's quoted Unicode paths without refusing ordinary sourc
     git: hostWorktreeGitAsync, conversation: async () => { throw new Error("ordinary source needs no conversation re-read"); },
     grantedPaths: async () => { throw new Error("ordinary source needs no grant"); } });
   assert.equal(result, undefined);
+});
+
+test("renderFixPrompt tells every round to ask before loosening a gate, and fences the owner's instructions", () => {
+  const prompt = (ownerInstructions?: string[]) => renderFixPrompt({
+    task: { id: "W1-T14449", title: "gate loosening", files: ["src/lib/fix-round-gate-loosening.ts"] },
+    round: 1, branch: "run-W1-T14449-1", evidence: {}, ...(ownerInstructions === undefined ? {} : { ownerInstructions }),
+  });
+  const rule = "Never add a gate exclusion or baseline entry without the operator's explicit yes naming the exact path.";
+  const unread = prompt();
+  assert.ok(!unread.includes(rule), "no conversation read: the prompt is as before");
+  const quiet = prompt([]);
+  assert.ok(quiet.includes(rule));
+  assert.match(quiet, /FIX_OUTCOME: NEEDS_SCOPE file#key/);
+  assert.doesNotMatch(quiet, /OWNER INSTRUCTIONS/);
+  const instruction = "Fix lane: never touch scripts/source-size-baseline.json.";
+  const owned = prompt([instruction]);
+  const at = owned.indexOf("OWNER INSTRUCTIONS");
+  assert.ok(at >= 0 && owned.indexOf(instruction, at) > at, "the owner's instruction follows its header");
 });
