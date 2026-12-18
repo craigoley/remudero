@@ -3518,6 +3518,8 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
   const unfiledGrantNow = async () => unfiledScope && prNumber !== undefined
     ? unfiledScopeGrant(deps.ledgerLines ? deps.ledgerLines() : await readFixScopeHistory(deps.ledgerPath, prNumber), { prNumber }) : undefined;
   let gateRoundStartSha: string | undefined;
+  // W1-T10598: the protected paths this round's harness merge staged from main, for the gate guard to tell apart.
+  let gateMainCarried: { main: string; paths: ReadonlySet<string> } | undefined;
   let conversation: PrConversation | undefined;
   // A caller without the harness PR body gateway and without a conversation reader has no comment authority: its rounds
   // dispatch with the prompt as before, and a push that needs the conversation refuses (fail closed).
@@ -3799,6 +3801,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       conversation: readGateConversation,
       grantedPaths: async () => (await unfiledGrantNow())?.paths ?? [],
       unjudged: (why) => deps.log("fix.gate_read_error", { site, read: "round_candidate", error: why }),
+      mainCarried: gateMainCarried,
     });
     if (gateRefusal) {
       roundCommentContext = undefined;
@@ -6061,6 +6064,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       if (status.status === 0) protectedScopeMerge = { main: conflictRepairMainSha,
         paths: protectedPathsStagedFromMain(opts.worktreePath, status.stdout, conflictRepairMainSha, protectedScopePath, host) };
     }
+    gateMainCarried = protectedScopeMerge;
     const workerHeadReflogBefore = host.readWorktreeHeadReflog(opts.worktreePath);
     // W1-T4458 (ii): this round's own starting head; whatever lands ahead of it is this round's work.
     let roundStartSha: string | undefined;

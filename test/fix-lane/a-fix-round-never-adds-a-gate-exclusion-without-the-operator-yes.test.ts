@@ -304,6 +304,40 @@ test("a candidate that is no commit in a readable checkout cannot be pushed, so 
   assert.equal(said.length, 1);
 });
 
+test("a gate path the harness merge carried from main unchanged is main's content, and any edit on top is still judged", async t => {
+  const fixture = gitRepo({ kind: "w1-t14449-main-carried" });
+  t.after(() => fixture.cleanup());
+  const save = (text: string) => { mkdirSync(dirname(join(fixture.dir, baseline)), { recursive: true }); writeFileSync(join(fixture.dir, baseline), text); };
+  const mainRow = '[{"route":"main","reason":"reviewed and merged on main"}]\n';
+  save("[]\n");
+  fixture.git("add", "."); fixture.git("commit", "-m", "test: seed gate");
+  const base = fixture.git("rev-parse", "HEAD");
+  save(mainRow);
+  fixture.git("add", "."); fixture.git("commit", "-m", "test: main adds its own row");
+  const main = fixture.git("rev-parse", "HEAD");
+  fixture.git("checkout", "-q", "-b", "pr", base);
+  writeFileSync(join(fixture.dir, "pr.txt"), "pr work\n");
+  fixture.git("add", "."); fixture.git("commit", "-m", "test: pr work");
+  const start = fixture.git("rev-parse", "HEAD");
+  fixture.git("merge", "-q", "--no-edit", "--no-ff", main);
+  const merged = fixture.git("rev-parse", "HEAD");
+  const judge = (head: string, mainCarried?: { main: string; paths: ReadonlySet<string> }) => gateLooseningRefusal({
+    worktree: fixture.dir, roundStartSha: start, head, git: hostWorktreeGitAsync, conversation: async () => readable,
+    grantedPaths: async () => [], ...(mainCarried ? { mainCarried } : {}) });
+  const carried = { main, paths: new Set([baseline]) };
+  assert.equal(await gateLooseningRefusal({ worktree: fixture.dir, roundStartSha: start, head: merged, git: hostWorktreeGitAsync,
+    conversation: async () => { throw new Error("main's own content needs no conversation read"); },
+    grantedPaths: async () => { throw new Error("main's own content needs no grant"); }, mainCarried: carried }), undefined);
+  assert.equal((await judge(merged))?.reason, "gate-loosening", "with no harness merge recorded, the row is the round's");
+  assert.equal((await judge(merged, { main, paths: new Set(["scripts/other-baseline.json"]) }))?.reason, "gate-loosening",
+    "only a path the harness merge staged from main is told apart");
+  assert.equal((await judge(merged, { main: base, paths: carried.paths }))?.reason, "gate-loosening",
+    "the candidate must hold exactly the merged main's copy");
+  save('[{"route":"main","reason":"reviewed and merged on main"},{"route":"round","reason":"added by the round"}]\n');
+  fixture.git("add", "."); fixture.git("commit", "-m", "test: round adds a row on top of main's");
+  assert.equal((await judge(fixture.git("rev-parse", "HEAD"), carried))?.reason, "gate-loosening");
+});
+
 test("frozen records and Map entries also require exact key grants", async t => {
   for (const [before, after] of [
     ['const EXEMPT = Object.freeze({ known: "reason" });', 'const EXEMPT = Object.freeze({ known: "reason", added: "reason" });'],

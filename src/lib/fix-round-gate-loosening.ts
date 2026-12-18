@@ -132,6 +132,8 @@ export async function gateLooseningRefusal(input: {
   grantedPaths: () => Promise<readonly string[]>;
   /** Told why a push was left unjudged: its candidate is no commit in a readable checkout. */
   unjudged?: (why: string) => void;
+  /** The harness's own merge of main this round: protected paths it staged from that exact main sha. */
+  mainCarried?: { main: string; paths: ReadonlySet<string> };
 }): Promise<GateRefusal | undefined> {
   const refusal = (reason: string, files: string[], extra = ""): GateRefusal => ({ reason, files,
     detail: `${reason}: the operator's yes naming the exact path${extra} is required before a fix-lane push: ${files.join(", ")}` });
@@ -159,8 +161,23 @@ export async function gateLooseningRefusal(input: {
     return { reason: "gate-diff-unreadable", files: files.map(change => change.file), detail: `cannot verify census maps: ${String(error)}` };
   }
   const gates = files.filter(change => gatePath(change.file));
-  const blocked = gates.filter(change => change.added.some(line => line.trim() !== "") &&
+  const judged = gates.filter(change => change.added.some(line => line.trim() !== "") &&
     classifyInstrumentChange(diff, files.map(entry => entry.file), change.file) !== "tightening");
+  // A path the harness's merge of main staged, and that the candidate still holds byte for byte as that main has it,
+  // is main's reviewed content, not this round's addition (W1-T10598); any edit on top of it is judged as usual.
+  const fromMain = new Set<string>();
+  for (const file of new Set([...judged.map(change => change.file), ...additions.map(entry => entry.file)])) {
+    if (!input.mainCarried?.paths.has(file)) continue;
+    try {
+      const [atHead, atMain] = await Promise.all([input.head, input.mainCarried.main].map(async sha =>
+        (await input.git(input.worktree, ["rev-parse", "--verify", "--quiet", `${sha}:${file}`])).trim()));
+      if (atHead && atHead === atMain) fromMain.add(file);
+    } catch {
+      // Either copy unreadable: the path stays the round's own and is judged below, never let through.
+    }
+  }
+  const blocked = judged.filter(change => !fromMain.has(change.file));
+  additions.splice(0, additions.length, ...additions.filter(entry => !fromMain.has(entry.file)));
   // invariant tightening-still-lands: a round that only tightens, or touches no such file, is pushed as before.
   if (blocked.length === 0 && additions.length === 0) return undefined;
   const conversation = await input.conversation();
