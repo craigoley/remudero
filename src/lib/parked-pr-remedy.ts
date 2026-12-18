@@ -792,13 +792,14 @@ export async function takeParkedPrRemedy(pr: ParkedPrSubject, decision: ParkedPr
     const partialRefusal = partial ? [...new Set([...otherRefusals, ...(landingError === undefined ? [] : [landingError])])].join("; ") : undefined;
     let landingPrUrl = landed.prUrl;
     if (closed) {
-      // The result can name a sealed landing while this record waits for a later batch.
+      // The result can name a sealed landing while this record waits for a later batch, so the row and reason claim
+      // no landing then. The close comment still names where the staged record waits to land (W1-T15161 criterion 3).
       const queuedOnly = landingPrUrl !== undefined && fileStaged && claimRoot !== undefined &&
         heldRebuildQueuedOutsideLanding(claimRoot, heldFile, landingPrUrl);
       if (queuedOnly) landingPrUrl = undefined;
-      const location = queuedOnly ? ". Its record waits in the task-files landing queue. Answer it in the inbox once it lands."
-        : landingPrUrl !== undefined && fileStaged ? `. Its record waits to land in ${landingPrUrl}. Answer it in the inbox once it lands.`
-        : `${landingPrUrl === undefined ? "" : `, filed in ${landingPrUrl}`}. Answer it in the inbox and the rebuild runs.`;
+      const location = landed.prUrl !== undefined && fileStaged
+        ? `. Its record waits to land in ${landed.prUrl}. Answer it in the inbox once it lands.`
+        : `${landed.prUrl === undefined ? "" : `, filed in ${landed.prUrl}`}. Answer it in the inbox and the rebuild runs.`;
       await host.closePr(pr.prUrl, `Closed by the sweep (${pr.isPlanFiling === true ? "W1-T13047" : "W1-T12709"}): ` +
         `${pr.isPlanFiling === true ? "the plan-scoped round on this plan filing is exhausted, so it" : "no part of this pull request"} ` +
         `can merge without operator input. The held rebuild task ${heldTaskId} carries the question and this pull request's findings` +
