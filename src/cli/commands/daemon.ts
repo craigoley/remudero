@@ -2407,8 +2407,6 @@ export async function daemonCommand(
       kill: (pid) => killProcessGroup(pid),
       ledger: orphanWorkerKillLedger(ledgerPath),
     });
-  // Land feedback only in this checkout's plan/feedback/ where captureFeedback writes it (W1-T530). A foreign target
-  // would otherwise open its PR in the wrong repo. The daemon ledger supplies standing holds (W1-T1000002).
   // Opening or reusing a landing PR hands it to review immediately (W1-T3990). Review owns exact-head
   // checks and idempotency. Failed requests leave the PR open for retry. See makeLandingReviewRequest (W1-T3995).
   // W1-T17088: on code behind main no reviewer starts here, since its verdict would be refused; the sweep reviews the PR.
@@ -2429,19 +2427,30 @@ export async function daemonCommand(
     `${target.owner}/${target.repo}`,
   );
   // W1-T5620: the per-poll rung awaits its plan-PR preflight off the loop; W1-T9695: so does the boot pass.
-  const feedbackLandingRungs = target.isSelf
-    ? (deps.feedbackLandingSweepRungs ?? feedbackLandingSweepRungs)(repoRoot, {
-        log,
-        ...(config.contributorAdmission === undefined ? {} : { publication: { mode: "shadow" as const, record: log } }),
-        ledgerLines: () => readLedgerLines(ledgerPath),
-        requestReview: requestLandingReview,
-        // W1-T5460: drain the console decisions `rmd serve` queued under the same state root.
-        stateRoot: config.root,
-        // W1-T12203: each pass also lands in the plan destination checkout while the host file names one.
-        planDestinationStateDir: join(config.root, "state"),
-      })
-    : undefined;
-  const sweepFeedbackLandingRung = feedbackLandingRungs?.perPoll;
+  const { perPoll: sweepFeedbackLandingRung } = (deps.feedbackLandingSweepRungs ?? feedbackLandingSweepRungs)(repoRoot, {
+    log,
+    ...(config.contributorAdmission === undefined ? {} : { publication: { mode: "shadow" as const, record: log } }),
+    ledgerLines: () => readLedgerLines(ledgerPath),
+    // W1-T16840: a foreign daemon can publish its staged captures only in the plan destination.
+    ...(target.isSelf ? { requestReview: requestLandingReview } : { destinationOnlyFor: [target, self] }),
+    stateRoot: config.root,
+    planDestinationStateDir: join(config.root, "state"),
+  });
+  const withDestinationFeedback = (sweep: NonNullable<DaemonDeps["sweep"]>): NonNullable<DaemonDeps["sweep"]> => {
+    if (target.isSelf) return sweep;
+    // The target sweep can queue own-red feedback. Publish it in the destination after reconciliation.
+    return async (continueReviewAdmissions) => {
+      try {
+        return await sweep(continueReviewAdmissions);
+      } finally {
+        try {
+          await sweepFeedbackLandingRung();
+        } catch (error) {
+          log("daemon.feedback_landing_sweep.failed", { error: String((error as Error)?.message ?? error) });
+        }
+      }
+    };
+  };
   // Assert clean ANTHROPIC env in the live process before the loop (W1-T12b). The W1-T115 temp sweep
   // is the ENOSPC backstop and records daemon.tmp_sweep. Injected loops use fixture holds unless checkPause is supplied.
   const checkPause = deps.checkPause ?? (deps.runDaemon ? () => pauseDetail(config.root) : () => checkSharedPause(config.root, realDeps().sharedPauseGit));
@@ -2758,11 +2767,12 @@ export async function daemonCommand(
     const buildSweepHook: DaemonSweepHookBuilder = (...args) => {
       const sweep: (continueReviewAdmissions?: ReviewAdmissionGate) => Promise<SweepCycleOutcome | void> =
         (deps.buildSweepHook ?? daemonDefaultBuildSweepHook)(...args);
-      return retirement.refuse("sweep", withGoalRemeasurement(
+      const reconcile = withGoalRemeasurement(
         withCiJudgeAfterSweep(withSweepTaskReaders(sweepTaskReaders, sweep), retiringCiJudgeKick(retirement, () => target.isSelf ? kickCiJudge?.() : undefined)),
         () => remeasureSettledGoals({ repoRoot: target.isSelf ? effectiveRepoRoot : targetCheckoutRoot, stateDir: join(config.root, "state"),
           tasks: activePlanRef.current.tasks, settled: (id) => lastProj?.get(id)?.indeterminate ? undefined : lastProj?.get(id)?.merged,
-          log }), log));
+          log }), log);
+      return retirement.refuse("sweep", withDestinationFeedback(reconcile));
     };
     const buildSweepLightHook: DaemonSweepLightHookBuilder = (...args) => {
       const light = withSweepTaskReaders(sweepTaskReaders, (deps.buildSweepLightHook ?? daemonDefaultBuildSweepLightHook)(...args));
@@ -3448,7 +3458,7 @@ export async function daemonCommand(
         // W1-T530: the per-poll half of the feedback-landing sweep — the SAME options daemonBoot's
         // pass runs with, wired here so an entry captured (or a landing attempt that failed)
         // BETWEEN polls is still found within one cycle; awaited off the loop (W1-T5620).
-        sweepFeedbackLanding: sweepFeedbackLandingRung,
+        sweepFeedbackLanding: target.isSelf ? sweepFeedbackLandingRung : undefined,
         // RETRO CADENCE TRIGGER (W1-T160) — SELF-TARGET ONLY: the retro reads/writes
         // THIS repo's own MASTER-PLAN/LEARNINGS.md/plan/tasks.yaml/state, never a
         // drained target's, so the trigger is wired only when the daemon is draining

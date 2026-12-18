@@ -1,0 +1,13 @@
+{
+  "suite": "test/worktree-reap-liveness.test.ts",
+  "edges": [
+    {
+      "path": "src/lib/process-cwd-census.ts",
+      "recordedBy": "coverage run 50281173363"
+    },
+    {
+      "path": "test/ci/gates/make-the-process-cwd-census-fail-closed-for-a-foreign-owner-pid-namespac.test.ts",
+      "recordedBy": "coverage run 50281173363"
+    }
+  ]
+}

@@ -1760,6 +1760,7 @@ export interface BuildSweepEffectsDeps {
   spawnImpl?: (args: SpawnWorkerArgs) => Promise<WorkerResult>;
   pushEmptyCommit?: typeof gitPushEmptyCommit;
   issuesImpl?: IssueGateway;
+  ownerMergeWaitImpl?: SweepDeps["ownerMergeWait"];
   stallNotice?: (
     verdict: PostReviewStallVerdict,
     ctx: { owner: string; repo: string; ledgerPath: string; runId: string; issues?: IssueGateway },
@@ -2701,6 +2702,7 @@ export const SWEEP_EFFECT_SURFACE = [
   // buildSweepEffects caches the read once per sweep cycle rather than once per PR.
   "reviewerCodeStaleThisPass",
   "reviewerCodeAdvance", // W1-T11847
+  "ownerMergeWait",
   // W1-T4415: every open draft is marked ready for review (operator ruling 2026-09-24: no drafts).
   "readyDraft",
   "readPrHeadDiff",
@@ -3168,6 +3170,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
   | "readPrFileSource"
   | "readyDraft"
   | "reviewerCodeAdvance"
+  | "ownerMergeWait"
   | "guardArmedBody"
   | "draftRefusalAmendments"
   | "parkedPr"
@@ -3275,6 +3278,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
     reviewCommandImpl = requiredSweepRuntime<NonNullable<BuildSweepEffectsDeps["reviewCommandImpl"]>>("reviewCommandImpl"),
     reviewerCodeStaleThisPassImpl = requiredSweepRuntime<NonNullable<BuildSweepEffectsDeps["reviewerCodeStaleThisPassImpl"]>>("reviewerCodeStaleThisPassImpl"),
     reviewerCodeAdvanceImpl,
+    ownerMergeWaitImpl,
     registeredOwnerRecovery = {
       capture: requiredSweepRuntime("registeredOwnerRecovery.capture"),
       remove: requiredSweepRuntime("registeredOwnerRecovery.remove"),
@@ -4104,6 +4108,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
     // effect surfaces stay key-identical (W1-T2890).
     reviewerCodeStaleThisPass: reviewerCodeStaleThisPassImpl,
     reviewerCodeAdvance: reviewerCodeAdvanceImpl,
+    ownerMergeWait: ownerMergeWaitImpl,
     // W1-T2853: one controller instance is retained per config root by review-capacity.ts, while
     // each pass supplies its already-read ledger snapshot. Host observation is local, provider
     // capacity comes only from the existing age-bounded status file, and all worker kinds count
@@ -18925,15 +18930,25 @@ function reviewerCodeRequeueReleases(row: Record<string, unknown>, delivered: Re
     (row.delivered_run_id === undefined || row.delivered_run_id === delivered.run_id);
 }
 
+type ReviewerCodeRequeueDecision = { admit: boolean; reason: string };
+type ReviewerCodeRequeue = { reason: string } & (
+  { kind: "waiting" | "already-pending" } |
+  { kind: "queued"; postPending: () => Promise<ReviewerCodeRequeueDecision> }
+);
+
+function reviewerCodeRequeueWait(judged: string, hold?: string): string {
+  return `${judged}${hold === undefined ? "" : ` — ${hold}`} — the requeue waits for a pass that admits its review; ` +
+    "no pending is posted, so the delivered verdict stays showing (W1-T13704)";
+}
+
 /** W1-T11847: one requeue row per (PR URL, exact head, judged reviewer-code sha). The row follows the newest delivered
- *  terminal verdict of this head and input; a later verdict needs its own. While the row is the newest, the review is
- *  admitted only when GitHub shows pending, so the old terminal is never left visible beside a queued review. */
+ *  terminal verdict of this head and input; a later verdict needs its own. Carry the pending post to review admission. */
 async function reviewerCodeRequeue(
   pr: OpenPrView,
   lines: Array<Record<string, unknown>>,
   advance: ReviewerCodeAdvance,
-  at: { ledgerPath: string; runId: string; ts: string; append: (path: string, line: LedgerLine) => void; admitting: boolean },
-): Promise<{ admit: boolean; reason: string } | undefined> {
+  at: { ledgerPath: string; runId: string; ts: string; append: (path: string, line: LedgerLine) => void; actionHold?: string },
+): Promise<ReviewerCodeRequeue | undefined> {
   const taskId = reviewOutcomeTaskIdFor(pr);
   let delivered: Record<string, unknown> | undefined;
   let requeued = false;
@@ -18968,13 +18983,13 @@ async function reviewerCodeRequeue(
   }
   const judged = isFullReviewerCodeSha(codeSha) ? `reviewer code ${codeSha.slice(0, 12)} is materially behind origin/main`
     : "the delivered verdict names no full reviewer-code sha";
-  if (pr.reviewState === "pending") return { admit: true, reason: `${judged} — one fresh review of this head (W1-T11847)` };
-  // W1-T13704: a pending posted on a pass that does not admit the review held the PR for the 60 min ceiling with no
-  // reviewer behind it (2026-11-18 13:00Z). Only a pass that admits the review posts; the requeue row above waits for it.
-  if (!at.admitting) {
-    return { admit: false, reason: `${judged} — the requeue waits for a pass that admits its review; no pending is posted, ` +
-      "so the delivered verdict stays showing (W1-T13704)" };
-  }
+  if (pr.reviewState === "pending") return { kind: "already-pending", reason: `${judged} — one fresh review of this head (W1-T11847)` };
+  if (at.actionHold !== undefined) return { kind: "waiting", reason: reviewerCodeRequeueWait(judged, at.actionHold) };
+  return { kind: "queued", reason: judged, postPending: () => postReviewerCodeRequeuePending(pr, advance, judged) };
+}
+
+async function postReviewerCodeRequeuePending(pr: OpenPrView, advance: ReviewerCodeAdvance,
+  judged: string): Promise<ReviewerCodeRequeueDecision> {
   // W1-T15713: #21379 drew three requeued reviews on one head that conflicted with main all along; the sweep read its
   // mergeability as unread or "clean" on every requeue pass. A conflicting head cannot merge, and its resolution is a new
   // head that earns its own review, so the requeue holds without posting.
@@ -20154,6 +20169,8 @@ export interface SweepDeps {
   };
   /** W1-T11847: judges a delivered verdict's reviewer code and posts pending before its fresh review. Omitted: no requeue. */
   reviewerCodeAdvance?: ReviewerCodeAdvance;
+  /** Notify the owner once a reviewed head is waiting only for their merge. Omitted: no notification. */
+  ownerMergeWait?: (pr: OpenPrView) => void | Promise<void>;
   /** Recheck an initial light-pass selection immediately before its review starts. */
   beforeLightReviewStart?: (pr: OpenPrView, sharedSlot: boolean) => string | undefined;
   /** W1-T16861 — the light pass admitted this PR's carry-over (reuse) review outside the semantic review admission bound. */
@@ -29997,6 +30014,7 @@ async function runSweepPinned(
     // recomputing it from `pr` would work, but carrying it removes any chance of drift.
     reviewKey: string;
     mode: ReviewDispatchMode;
+    postRequeuePending?: () => Promise<ReviewerCodeRequeueDecision>;
   }> = [];
   let stickyHistoryRead: ReturnType<typeof readStickyReviewerHistory> | undefined;
   let stickyRefusedRead: ReturnType<typeof refusedReviewerModels> | undefined;
@@ -30830,11 +30848,18 @@ async function runSweepPinned(
       !(disposition === "blocked-fixable" && isBlockedCi(pr)) &&
       (pr.checksState === "green" || pr.checksState === "pending") ? await reviewerCodeRequeue(pr, ledgerLines, deps.reviewerCodeAdvance,
       { ledgerPath: deps.ledgerPath, runId: deps.runId, ts: clockFromMillisFn(() => now).iso(), append: appendLine,
-        admitting: deps.actionable?.("post-review") !== false && !deps.dryRun }) : undefined;
+        actionHold: deps.actionable?.("post-review", pr) === false
+          ? deps.standDownReasonFor?.("post-review") ?? "post-review deferred by this pass" : undefined }) : undefined;
     if (codeAdvance !== undefined) {
-      if (codeAdvance.admit) prior.reviewDelivered.delete(reviewOutcomeKeyForPr(pr));
-      disposition = codeAdvance.admit ? "post-review" : "wait";
+      if (codeAdvance.kind !== "waiting") prior.reviewDelivered.delete(reviewOutcomeKeyForPr(pr));
+      disposition = codeAdvance.kind === "waiting" ? "wait" : "post-review";
       reason = codeAdvance.reason;
+    }
+    if (!deps.dryRun && deps.ownerMergeWait && isOwnerMergeOnlyHead(pr.headRefName) &&
+        disposition === "wait" && derived.blocker === "operator-hold" && pr.reviewState === "success" &&
+        pr.checksState === "green" && pr.mergeState !== "dirty" && pr.mergeable !== false && pr.mergeableState !== "dirty" &&
+        newestFullVerdictRow(postedRowsForInput(pr, ledgerLines))?.state === "success") {
+      await deps.ownerMergeWait(pr);
     }
     if (headIdentityRed(pr) && !isDispatchedRunBranch(pr.headRefName)) {
       const row = { run_id: deps.runId, task_id: pr.taskId ?? "SWEEP", from_pr: pr.prNumber,
@@ -34844,11 +34869,15 @@ async function runSweepPinned(
       // W1-T16861: a carry-over the light pass admitted outside the bound keeps that admission on its job.
       const mode: ReviewDispatchMode = reached.kind === "reuse" && deps.reviewOutsideAdmissionBound === true
         ? { ...reached, outsideAdmissionBound: true } : reached;
-      const jobReason = mode.kind === "full-review" || disposition !== "post-review"
-        ? reason
-        : `${reason} — the head only took main since the verdict on ${mode.judgedHeadSha.slice(0, 7)}; ` +
+      const modeNote = mode.kind === "full-review" || disposition !== "post-review" ? ""
+        : ` — the head only took main since the verdict on ${mode.judgedHeadSha.slice(0, 7)}; ` +
           `${mode.kind === "reuse" ? "reusing that verdict" : "re-running discrimination alone"} (W1-T9047)`;
-      pendingReviews.push({ index: prIndex, pr: dispatchPr, reason: jobReason, question, reviewKey, mode });
+      const postPending = codeAdvance?.kind === "queued" ? codeAdvance.postPending : undefined;
+      pendingReviews.push({ index: prIndex, pr: dispatchPr, reason: reason + modeNote, question, reviewKey, mode,
+        postRequeuePending: postPending && (async () => {
+          const result = await postPending();
+          return result.admit ? { ...result, reason: result.reason + modeNote } : result;
+        }) });
       continue;
     }
 
@@ -35014,6 +35043,18 @@ async function runSweepPinned(
     return bound > 0 ? undefined : `not admitted this pass: semantic post-review admission bound 0${inFlightNote(inFlight)}`;
   };
 
+  const finishUnadmittedReview = (job: (typeof orderedReviews)[number], disposition: Disposition, hold: string,
+    requeueReason?: string): Promise<void> => {
+    const requeue = job.postRequeuePending !== undefined;
+    if (requeue) {
+      byDisposition["post-review"]--;
+      byDisposition.wait++;
+    }
+    return finalizeDisposition(job.index, job.pr, requeue ? "wait" : disposition,
+      requeue ? requeueReason ?? reviewerCodeRequeueWait(job.reason, hold) : job.reason, job.question,
+      false, false, undefined, hold, undefined, undefined, undefined);
+  };
+
   const runReview = async (job: (typeof orderedReviews)[number], registration: ReviewRegistration, onPhase?: (phase: string) => void,
     beforeStart = deps.beforeLightReviewStart): Promise<void> => {
     const jobDisposition: Disposition =
@@ -35081,8 +35122,7 @@ async function runSweepPinned(
     if (startHold !== undefined) {
       flowSlot.claim?.release();
       claim.release();
-      await finalizeDisposition(job.index, job.pr, jobDisposition, job.reason, job.question,
-        false, false, undefined, startHold, undefined, undefined, undefined);
+      await finishUnadmittedReview(job, jobDisposition, startHold);
       return;
     }
     const slot = flowSlot.claim;
@@ -35095,8 +35135,10 @@ async function runSweepPinned(
     let actionError: string | undefined;
     // A budget floor stand-down is separate from a failed review.
     let standDownReason: string | undefined;
-    try {
-      const reviewAttemptId = `review-PR${job.pr.prNumber}-${randomUUID()}`;
+    let reason = job.reason;
+    let admitted = false;
+    const reviewAttemptId = `review-PR${job.pr.prNumber}-${randomUUID()}`;
+    const recordAdmission = async (): Promise<void> => {
       const hostGapSkips = hostGapReviews.get(job.reviewKey);
       // W1-T15773: the row records the key and the expedite flag the full order ranked this head on, so its
       // eligible-to-admitted wait reads from this one row. An unparseable key records no wait.
@@ -35128,7 +35170,7 @@ async function runSweepPinned(
         observation_version: 1,
       });
       if (deps.detachReviewWait) {
-        await finalizeDisposition(job.index, job.pr, jobDisposition, job.reason, job.question,
+        await finalizeDisposition(job.index, job.pr, jobDisposition, reason, job.question,
           true, false, undefined, undefined, undefined, undefined, undefined);
       }
       const repairCapacity = repairAdmissionTelemetry?.();
@@ -35146,7 +35188,24 @@ async function runSweepPinned(
           head_sha: job.pr.headSha,
         });
       }
-        if (postReview) {
+      admitted = true;
+    };
+    const postRequeuePending = reviewMode.kind === "restore" ? undefined : job.postRequeuePending;
+    let requeueAdmission: Promise<string | undefined> | undefined;
+    const admitRequeue = postRequeuePending && (async (): Promise<string | undefined> => {
+      const decision = await postRequeuePending();
+      reason = decision.reason;
+      if (!decision.admit) return reason;
+      await recordAdmission();
+      return undefined;
+    });
+    try {
+      if (admitRequeue === undefined) await recordAdmission();
+      else if (slot === undefined) {
+        standDownReason = await admitRequeue();
+        acted = standDownReason === undefined;
+      }
+        if (acted && postReview) {
           try {
           const reviewStartedAtMs = performance.now();
           const post = () => postReviewPastPacerGaps((phase) => postReview(job.pr, reviewMode, reviewAttemptId, phase), {
@@ -35168,8 +35227,13 @@ async function runSweepPinned(
           });
           await (slot === undefined ? post() : slot.run(() =>
             reviewFlowLaunchCheck.run({
-              check: published => slot.start(() => sweepFlowLaunchHold(deps, policy, "review", published,
-                ordinaryAfterFlow ? ordinaryReviewLaunchHold : undefined), () => pendingFlowReviewLaunches.delete(slot)),
+              check: async published => {
+                const hold = await slot.start(() => sweepFlowLaunchHold(deps, policy, "review", published,
+                  ordinaryAfterFlow ? ordinaryReviewLaunchHold : undefined), () => pendingFlowReviewLaunches.delete(slot));
+                if (hold !== undefined || admitRequeue === undefined) return hold;
+                // The launch recheck can still yield after claiming a flow slot.
+                return requeueAdmission ??= admitRequeue();
+              },
               held: reason => { standDownReason = reason; acted = false; },
             }, post)));
           if (standDownReason === undefined) noteReviewDuration(performance.now() - reviewStartedAtMs);
@@ -35247,11 +35311,14 @@ async function runSweepPinned(
           }
         } finally { if (!childWorkHoldsReviewKey(job.reviewKey)) claim.release(); }
       }
-      if (!deps.detachReviewWait) await finalizeDisposition(
+      if (admitRequeue !== undefined && !admitted && standDownReason !== undefined) {
+        await finishUnadmittedReview(job, jobDisposition, standDownReason,
+          slot === undefined || requeueAdmission !== undefined ? reason : undefined);
+      } else if (!deps.detachReviewWait || !admitted) await finalizeDisposition(
         job.index,
         job.pr,
         jobDisposition,
-        job.reason,
+        reason,
         job.question,
         acted,
         false,
@@ -35450,32 +35517,18 @@ async function runSweepPinned(
   // but never pulled, so they own NO mutex key — do not `delete` theirs here, since a concurrent
   // pass may own it for a real active review. Ledger `acted:false` with no outcome key.
   for (const job of overtakenJobs) {
-    await finalizeDisposition(job.index, job.pr, "post-review", job.reason, job.question, false, false, undefined,
-      "overtaken by a repair queued before it — this review keeps its place in the queue, re-derived next pass",
-      undefined, undefined, undefined);
+    await finishUnadmittedReview(job, "post-review",
+      "overtaken by a repair queued before it — this review keeps its place in the queue, re-derived next pass");
   }
   // W1-T14903: a held re-review is never pulled, so it is disposed here like the unstarted tail, or the pass leaves a hole.
   for (const job of heldReReviews) {
-    await finalizeDisposition(job.index, job.pr, "post-review", job.reason, job.question, false, false, undefined,
-      RE_REVIEW_HELD_FOR_BUILD_REASON, undefined, undefined, undefined);
+    await finishUnadmittedReview(job, "post-review", RE_REVIEW_HELD_FOR_BUILD_REASON);
   }
   for (const [lane, job] of [codeLane, planLane].flatMap((lane) => lane.jobs.slice(lane.next).map((job) => [lane, job] as const))) {
-    await finalizeDisposition(
-      job.index,
-      job.pr,
-      "post-review",
-      job.reason,
-      job.question,
-      false,
-      false,
-      undefined,
+    await finishUnadmittedReview(job, "post-review",
       admissionStopReason ?? lane.stop ?? (lane === codeLane ? widthStopReason : planWidthStopReason) ?? (overtakenJobs.length > 0
         ? "review lanes taken by repairs queued before their reviews — re-derived next pass"
-        : "review admissions stopped — re-derived next pass"),
-      undefined,
-      undefined,
-      undefined,
-    );
+        : "review admissions stopped — re-derived next pass"));
   }
 
   const summary: SweepSummary = {

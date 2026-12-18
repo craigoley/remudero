@@ -13,6 +13,7 @@ import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { reviewerCodeAdvanceFor } from "#src/cli/commands/sweep.js";
+import { GhPaceFloorStandDownError } from "#src/lib/github-transport.js";
 import { appendLedger, rotateLedger } from "#src/lib/ledger.js";
 import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
 import { judgeReview, postReviewPending, REVIEW_ENGINE_REVISION, REVIEWER_CODE_ADVANCED } from "#src/lib/review.js";
@@ -88,13 +89,15 @@ function fixture({ withdrawn = "success", checks = "green" }: Shape = {}) {
   const full = async (over: Partial<SweepDeps> = {}) => {
     await withLiveWritesAllowed(() => runSweep([view], { ...deps, now: () => base, repairAdmissionSurface: "full", ...over }, ONE_LANE));
   };
-  /** The full pass that posts the requeue's pending and then stands its review down. */
+  /** The full pass that admits the requeue, so posts its pending (W1-T17049), and whose review then stands down on the
+   *  gh budget floor before it starts: the pending names no running review. */
   const requeueStoodDown = async () => {
-    await full({ workerAdmissionHold: () => "fleet PAUSE hold: image recycle" });
+    await full({ postReview: () => { throw new GhPaceFloorStandDownError({ resource: "core", remaining: 20, limit: 5000 }); } });
     assert.deepEqual(started, [], "the full pass stands its review down");
     const claim = rows("review.pending_posted").at(-1)!;
     assert.equal(claim.run_id, DAEMON, JSON.stringify(rows().map((row) => [row.step, row.reason])));
     assert.equal(claim.head_hold, false, "the pending is the requeue's own announcement");
+    assert.match(String(rows("sweep.disposed").at(-1)?.stand_down_reason), /gh budget at or below the stand-down floor/);
     return pendingView();
   };
   /** The view the producer builds from this ledger while GitHub shows the newest claim's pending. */
@@ -305,6 +308,11 @@ test("W1-T16985 criterion 2: deciding a requeued head reads the ledger no more o
 test("W1-T16985 criterion 3: the requeue posts its pending on the pass that admits it, and nothing restores the old verdict", async () => {
   for (const withdrawn of ["success", "failure"] as const) {
     const f = fixture({ withdrawn });
+    // A pass whose review the fleet holds writes the requeue but posts nothing: the delivered verdict stays showing.
+    await f.full({ workerAdmissionHold: () => "fleet PAUSE hold: image recycle" });
+    assert.deepEqual(f.statusPosts(), [], "a held requeue posts no pending");
+    assert.equal(f.rows(REVIEW_REQUEUED_STEP).length, 1);
+    assert.equal(f.rows("review.pending_posted").at(-1)?.run_id, `review-PR${f.prNumber}-1`);
     const pending = await f.requeueStoodDown();
     const [post, ...more] = f.statusPosts();
     assert.match(String(post), /state=pending/, "the withdrawn verdict is covered on the same pass");

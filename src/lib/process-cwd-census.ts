@@ -20,6 +20,10 @@ export interface ProcessCwdCensusDeps {
   readCmdline?: (pid: string) => string;
   /** W1-T11659: a pid's `/proc/<pid>/cgroup` text. Same default rule as `readStatus`. */
   readCgroup?: (pid: string) => string;
+  /** The namespace from the owner's sibling run lock. A supplied process table reads locks only through this port. */
+  readOwnerPidNs?: (ownerPath: string) => OwnerPidNsRead;
+  /** Defaults to the kernel's `/proc/self/ns/pid` link. */
+  readOwnPidNs?: () => string | undefined;
   /** W1-T10389: the daemon's own real uid; defaults to `process.getuid()`. */
   ownUid?: number;
   /** W1-T10389: told why an unreadable cwd still answered `unknown`, so the decline row can name it. */
@@ -28,6 +32,8 @@ export interface ProcessCwdCensusDeps {
   maxEntries?: number;
   wallMs?: number;
 }
+
+type OwnerPidNsRead = { kind: "absent" } | { kind: "namespaceless" } | { kind: "namespace"; pidNs: string };
 
 /** W1-T10389: how a pid's real uid relates to the daemon's. */
 export type CwdOwnerUid = "same" | "foreign" | "unreadable";
@@ -46,6 +52,7 @@ export type ProcessCwdCensus = (
   | { state: "clear"; scanned: number }
   | { state: "occupied"; scanned: number; pid: number; via?: number }
   | { state: "unknown"; scanned: number; reason: "proc_absent" | "proc_unavailable" | "cwd_unreadable" | "entry_bound" | "wall_bound" }
+  | { state: "unknown"; scanned: 0; reason: "foreign_pid_namespace"; ownerPidNs: string | null }
 ) & { skippedForeign?: number; skippedUserManagers?: number; attributed?: number; attributedVia?: number[] };
 
 const FIX_OWNER_PROC_ENTRY_BOUND = 4_096;
@@ -90,10 +97,44 @@ function errnoOf(e: unknown): string {
   return typeof code === "string" && code ? code : "unknown";
 }
 
+function readOwnerLockPidNs(ownerPath: string): OwnerPidNsRead {
+  try {
+    // RunLockInfo is written atomically to this sibling path by the worktree owner.
+    const record = JSON.parse(readFileSync(`${ownerPath}.lock`, "utf8")) as { pidNs?: unknown } | null;
+    const pidNs = record?.pidNs;
+    return typeof pidNs === "string" && pidNs.length > 0 ? { kind: "namespace", pidNs } : { kind: "namespaceless" };
+  } catch (error) {
+    // An unreadable or malformed lock cannot establish the owner's namespace.
+    return errnoOf(error) === "ENOENT" ? { kind: "absent" } : { kind: "namespaceless" };
+  }
+}
+
+function readOwnPidNamespace(read = (): string | undefined => readlinkSync("/proc/self/ns/pid")): string | undefined {
+  try {
+    return read();
+  } catch (error) {
+    // Without a local namespace to compare, keep the existing process probe.
+    void error;
+    return undefined;
+  }
+}
+
 export function readBoundedProcessCwdCensus(
   ownerPath: string,
   deps: ProcessCwdCensusDeps = {},
 ): ProcessCwdCensus {
+  const readOwnerPidNs = deps.readOwnerPidNs ?? (deps.readNextPid ? undefined : readOwnerLockPidNs);
+  const owner = readOwnerPidNs?.(ownerPath);
+  // A lock with no namespace (pre-W1-T14319, off Linux, or unreadable) keeps the census answer,
+  // so the reaper still reaps aged dead-owner debris (W1-T156, W1-T175, W1-T381).
+  if (owner?.kind === "namespace") {
+    const ownPidNs = readOwnPidNamespace(deps.readOwnPidNs);
+    // A process in a sibling PID namespace can be invisible to this /proc.
+    if (ownPidNs !== undefined && owner.pidNs !== ownPidNs) {
+      return { state: "unknown", scanned: 0, reason: "foreign_pid_namespace", ownerPidNs: owner.pidNs };
+    }
+  }
+
   const clock = deps.clock ?? systemClock;
   const now = () => clock.now();
   const maxEntries = deps.maxEntries ?? FIX_OWNER_PROC_ENTRY_BOUND;
@@ -256,6 +297,9 @@ export function describeProcessCwdProbe(census: ProcessCwdCensus, detail?: Unrea
     ...(census.attributedVia?.length ? [`attributed_via=${census.attributedVia.join(",")}`] : []),
   ];
   if (census.state === "unknown") {
+    if (census.reason === "foreign_pid_namespace") {
+      return [census.reason, `owner_pid_ns=${census.ownerPidNs ?? "none"}`, ...counts].join(" ");
+    }
     if (census.reason !== "cwd_unreadable" || !detail) return [census.reason, ...counts].join(" ");
     const walk = detail.walk ? ` walk=${detail.walk}` : "";
     const ancestor = detail.ancestorPid !== undefined
