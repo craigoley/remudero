@@ -2111,7 +2111,7 @@ function inspectFreshReviewerWorktree(
 function prepareWorktreeToolchain(repoDir: string, worktreePath: string): boolean {
   const linked = linkWorktreeToolchain(repoDir, worktreePath, {
     log: (step, fields) => appendLedger(ledgerPathFor(loadConfig()), {
-      run_id: `TOOLCHAIN-${process.pid}`, task_id: "TOOLCHAIN", step, ...fields,
+      run_id: `TOOLCHAIN-${process.pid}`, task_id: "HARNESS", step, lane: "harness", ...fields,
     }),
   });
   // This is deliberately the existing common-dir helper rather than a reviewer-local ignore file.
@@ -11500,7 +11500,7 @@ export async function materializePlanRoundWorktreeAsync(
 async function prepareWorktreeToolchainAsync(repoDir: string, worktreePath: string): Promise<boolean> {
   const linked = linkWorktreeToolchain(repoDir, worktreePath, {
     log: (step, fields) => appendLedger(ledgerPathFor(loadConfig()), {
-      run_id: `TOOLCHAIN-${process.pid}`, task_id: "TOOLCHAIN", step, ...fields,
+      run_id: `TOOLCHAIN-${process.pid}`, task_id: "HARNESS", step, lane: "harness", ...fields,
     }),
   });
   let commonDir: string | undefined;
