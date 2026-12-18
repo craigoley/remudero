@@ -21,11 +21,11 @@
  */
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { test } from "node:test";
-import { checkCliFreshness, SELF_SYNC_GUARD_ENV, type GitRunner } from "../src/lib/self-sync.js";
+import { checkCliFreshness, SELF_SYNC_GUARD_ENV, type GitRunner } from "#src/lib/self-sync.js";
 
 const git = (dir: string, args: string[]): string => execFileSync("git", args, { cwd: dir, encoding: "utf8" });
 
@@ -34,7 +34,7 @@ function planYaml(title: string): string {
 }
 
 /** A real origin + a real clone, the clone one commit BEHIND — the only state that can sync. */
-function behindFixture(): { originDir: string; localDir: string } {
+function behindFixture(advance = "plan/tasks.yaml"): { originDir: string; localDir: string } {
   const root = mkdtempSync(join(tmpdir(), "rmd-branch-guard-"));
   const originDir = join(root, "origin");
   const localDir = join(root, "local");
@@ -49,7 +49,9 @@ function behindFixture(): { originDir: string; localDir: string } {
   git(localDir, ["config", "user.email", "test@example.com"]);
   git(localDir, ["config", "user.name", "Test"]);
   // Publish a commit the clone does not have, so the clone is CLEAN + BEHIND + ff-possible.
-  writeFileSync(join(originDir, "plan", "tasks.yaml"), planYaml("newer-title"), "utf8");
+  const changedFile = join(originDir, advance);
+  mkdirSync(dirname(changedFile), { recursive: true });
+  writeFileSync(changedFile, advance === "plan/tasks.yaml" ? planYaml("newer-title") : "published\n", "utf8");
   git(originDir, ["add", "."]);
   git(originDir, ["commit", "--quiet", "-m", "newer"]);
   return { originDir, localDir };
@@ -123,20 +125,80 @@ test("the refusal names the branch and the remedy rather than failing silently",
   assert.equal(warnCalls[0], message, "the warning and the returned message are the same text");
 });
 
-// ── DIRECTION 2: a detached HEAD refuses too, deliberately ────────────────────────────────────
+function detachedRefs(dir: string) {
+  return {
+    head: headSha(dir),
+    headFile: readFileSync(join(dir, ".git", "HEAD"), "utf8"),
+    refs: git(dir, ["for-each-ref", "--format=%(refname) %(objectname)"]),
+  };
+}
 
-test("a DETACHED HEAD is refused — a silently advanced base turns base-vs-head into head-vs-head", () => {
-  const { localDir } = behindFixture();
-  git(localDir, ["checkout", "--quiet", "--detach", "HEAD"]);
-  const before = headSha(localDir);
+test("W1-T14492: a detached checkout behind only by plan or docs paths runs without moving head", () => {
+  for (const path of ["plan/tasks.yaml", "docs/operator.md"]) {
+    const { originDir, localDir } = behindFixture(path);
+    git(localDir, ["checkout", "--quiet", "--detach", "HEAD"]);
+    const before = detachedRefs(localDir);
+    const { deps, logCalls, warnCalls } = spies(localDir);
+    const result = checkCliFreshness(localDir, {}, {
+      log: deps.log, warn: deps.warn, reexec: () => assert.fail("unexpected re-exec"),
+    });
 
-  const { deps } = spies(localDir);
-  const result = checkCliFreshness(localDir, {}, deps);
+    assert.equal(result.status, "immaterial-detached", path);
+    assert.deepEqual(detachedRefs(localDir), before, path);
+    assert.deepEqual(warnCalls, []);
+    assert.deepEqual(logCalls, [{
+      step: "self_sync", extra: { reason: "immaterial-detached", old_sha: before.head, new_sha: headSha(originDir) },
+    }]);
+  }
+});
 
-  assert.equal(result.status, "refused");
-  assert.equal(result.status === "refused" ? result.reason : undefined, "off-main");
-  assert.match(result.status === "refused" ? result.message : "", /DETACHED HEAD/);
-  assert.equal(headSha(localDir), before, "the detached HEAD must not advance");
+test("W1-T14492: a detached checkout behind by a material or unreadable advance still refuses", () => {
+  for (const unreadable of [false, true]) {
+    const { originDir, localDir } = behindFixture(unreadable ? "docs/operator.md" : "src/café.ts");
+    git(localDir, ["checkout", "--quiet", "--detach", "HEAD"]);
+    const before = detachedRefs(localDir);
+    const { deps, logCalls, reexecCount } = spies(localDir);
+    const result = checkCliFreshness(localDir, {}, {
+      ...deps,
+      git: (args) => {
+        if (unreadable && args[0] === "diff") throw new Error("could not read the incoming tree");
+        return deps.git(args);
+      },
+    });
+
+    assert.equal(result.status, "refused");
+    assert.equal(result.reason, "off-main");
+    assert.match(result.message, /DETACHED HEAD/);
+    assert.match(result.message, /RMD_SELF_SYNC_DONE=1/);
+    assert.deepEqual(detachedRefs(localDir), before);
+    assert.equal(reexecCount(), 0);
+    assert.deepEqual(logCalls, [{
+      step: "self_sync.refused", extra: { reason: "off-main", old_sha: before.head, new_sha: headSha(originDir) },
+    }]);
+  }
+});
+
+test("W1-T14492: head and refs never move on a detached checkout", () => {
+  for (const dirt of [undefined, "scratch.txt", "plan/tasks.yaml"]) {
+    const { localDir, originDir } = behindFixture();
+    git(localDir, ["checkout", "--quiet", "--detach", "HEAD"]);
+    if (dirt) writeFileSync(join(localDir, dirt), "operator edit\n");
+    const before = detachedRefs(localDir);
+    assert.equal(git(localDir, ["rev-parse", "origin/main"]).trim(), before.head);
+    assert.notEqual(headSha(originDir), before.head, "the remote advance is absent from the tracking ref");
+    const { deps, reexecCount } = spies(localDir);
+    const result = checkCliFreshness(localDir, {}, deps);
+
+    assert.deepEqual(detachedRefs(localDir), before);
+    assert.equal(existsSync(join(localDir, ".git", "FETCH_HEAD")), false);
+    assert.equal(reexecCount(), 0);
+    assert.equal(result.status, dirt ? "refused" : "immaterial-detached");
+    if (dirt) {
+      assert.equal(result.status, "refused");
+      assert.equal(result.reason, dirt === "scratch.txt" ? "off-main" : "dirty");
+      assert.equal(readFileSync(join(localDir, dirt), "utf8"), "operator edit\n");
+    }
+  }
 });
 
 // ── DIRECTION 3: main still syncs, exactly as before ──────────────────────────────────────────
