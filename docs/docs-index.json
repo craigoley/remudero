@@ -182,6 +182,12 @@
       "grepHint": "Remudero — Codebase Audit (fresh-eyes recon, bugs and technical debt)"
     },
     {
+      "path": "docs/audits/recon-census-timeout-three-incidents.md",
+      "title": "Compare the three census-timeout incident logs for a shared cause",
+      "summary": "Shared-cause verdict: UNRESOLVED. The available records establish recurring census-child",
+      "grepHint": "Compare the three census-timeout incident logs for a shared cause"
+    },
+    {
       "path": "docs/audits/recon-green-ci-exposures.md",
       "title": "Measure green CI exposure without treating PR existence as evidence",
       "summary": "A PR is exposed only when a named required check is observed green at a specific head SHA.",
