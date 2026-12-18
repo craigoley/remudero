@@ -17,7 +17,7 @@ import { type FixOutcome as TypedFixOutcome } from "../../lib/fix-outcome.js";
 import { type FixRoundReapplyPorts } from "../../lib/fix-round-reapply.js";
 import { fixRoundBranchClaim, productionFixProgressJudge, type JobRequeueOutcome } from "../../lib/sweep.js";
 import { ghExec, ghJsonAsync, ghTextAsync } from "../../lib/github-transport.js";
-import { composeSecondaryPlan, findTaskInCatalogs, opsPlanForLookup } from "../../lib/task-lookup.js";
+import { composeSecondaryPlan, findTaskInCatalogs, isOpsCatalogSourceLabel, opsPlanForLookup } from "../../lib/task-lookup.js";
 import { absentPublicTaskRecordContract, opsTaskRecordContract, renderAbsentTaskRecordContext, renderTaskRecordContext, taskRecordDelivery, type TaskRecordContract } from "../../lib/task-record-context.js";
 import { renderAcceptanceBlock } from "../../lib/plan-pr-emitter.js";
 import { createHash } from "node:crypto";
@@ -4807,12 +4807,12 @@ export async function runTask(
     }
     plan = synced.plan;
   }
-  // A public hit keeps the original synchronous setup before selected intent is copied.
-  // Only the proven public miss opens the asynchronous private reader.
-  const publicTask = plan.byId.get(taskId);
-  const lookup = publicTask === undefined
-    ? await findTaskInCatalogs(taskId, { byId: plan.byId, stateDir: join(config.root, "state") })
-    : { outcome: "found" as const, task: publicTask, catalog: "public" as const };
+  // Keep the synchronous public hit, including tasks loaded from an explicit local plan.
+  const selected = plan.byId.get(taskId);
+  const lookup = selected === undefined || (!opts.skipGitSync && isOpsCatalogSourceLabel(selected.sourcePath))
+    ? await findTaskInCatalogs(taskId, { byId: plan.byId, stateDir: join(config.root, "state"),
+      allowOpsSourceLabelLookup: !opts.skipGitSync })
+    : { outcome: "found" as const, task: selected, catalog: "public" as const };
   if (lookup.outcome === "unreadable") throw new Error(`task catalog unreadable (${lookup.reason})`);
   const task: RunTaskContext["task"] = lookup.outcome === "found" ? lookup.task : selectTask(plan, taskId);
   const opsCriteriaAtOpen = lookup.outcome === "found" && lookup.catalog === "ops"
@@ -6209,8 +6209,9 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     const alternateRecordPath = !opsTaskContract && selectedWorkerPlan !== workerPlanPath
       ? workerVisibleRecordPath(selectedWorkerPlan, taskRecordPath(selectedWorkerPlan, taskId))
       : undefined;
+    // An ops contract travels inline, so it never points at a record file.
     const recordPath = opsTaskContract
-      ? workerVisibleRecordPath(planPath, taskRecordPath(planPath, taskId, ctx.plan))
+      ? undefined
       : alternateRecordPath ?? workerVisibleRecordPath(workerPlanPath, workerRecordPath);
     const recordContract = opsTaskContract ?? (recordPath === undefined ? absentPublicTaskRecordContract(task) : undefined);
     // The implement prompt also lists proof titles in its file-scope guidance.

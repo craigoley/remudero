@@ -1,0 +1,13 @@
+{
+  "suite": "test/plan/a-prose-cited-record-moves-with-its-citers.test.ts",
+  "edges": [
+    {
+      "path": "src/lib/plan-task-move.ts",
+      "recordedBy": "coverage run 50163301694"
+    },
+    {
+      "path": "test/plan/a-catalog-move-public-pull-request-passes-the-author-gate.test.ts",
+      "recordedBy": "coverage run 50163301694"
+    }
+  ]
+}
