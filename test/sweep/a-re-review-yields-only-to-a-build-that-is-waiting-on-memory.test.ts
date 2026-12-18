@@ -13,6 +13,7 @@ import { test, type TestContext } from "node:test";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import { reviewerCodeAdvanceFor } from "#src/cli/commands/sweep.js";
 import { runDaemon, type DaemonDeps } from "#src/lib/daemon.js";
+import { GhPaceFloorStandDownError } from "#src/lib/github-transport.js";
 import {
   HOST_MEMORY_SHARED_STEP, laneTarget, publishSharedHostMemory, setSharedHostMemoryReader, SHARED_HOST_MEMORY_STALE_MS,
   type LaneGovernorPorts, type LaneMemoryReading,
@@ -202,13 +203,18 @@ function passedHead() {
       assert.deepEqual(rows(REVIEW_REQUEUED_STEP).map((row) => [row.reason, row.ts]), [["reviewer-code-advanced", iso(base)]]);
       assert.equal(rows("review.pending_posted").length, 1, "only the first review's own claim");
     },
-    /** The full pass that writes the requeue at `base`, posts its pending, and stands the review down for a recycle. */
+    /** The full pass that writes the requeue at `base` and admits it, so posts its pending (W1-T17049), and whose review
+     *  then stands down on the gh budget floor before it starts. */
     requeue: async (): Promise<OpenPrView> => {
-      await full([view], base, { workerAdmissionHold: () => "fleet PAUSE hold: image recycle" });
+      await full([view], base, {
+        postReview: () => { throw new GhPaceFloorStandDownError({ resource: "core", remaining: 20, limit: 5000 }); },
+      });
       assert.deepEqual(started, []);
       assert.deepEqual(rows(REVIEW_REQUEUED_STEP).map((row) => [row.reason, row.ts]), [["reviewer-code-advanced", iso(base)]]);
       const claim = rows("review.pending_posted").at(-1)!;
       assert.equal(claim.run_id, DAEMON);
+      assert.match(String(rows("sweep.disposed").at(-1)?.stand_down_reason), /gh budget at or below the stand-down floor/,
+        "the admitted review stood down after its pending was posted");
       return { ...view, reviewState: "pending", reviewPendingSince: String(claim.ts), reviewVerdictPostedAt: String(claim.ts),
         reviewPendingOwnerRunId: DAEMON, reviewPendingStatusRunId: DAEMON };
     },
