@@ -698,6 +698,12 @@
       "grepHint": "generate-docs-index.mjs comment forensics"
     },
     {
+      "path": "docs/forensics/generated-entry-followup.md",
+      "title": "Generated-entry follow-up for the scout rewrite-gap audit",
+      "summary": "The scout rewrite-gap audit was already in the generated documentation index when the follow-up was filed.",
+      "grepHint": "Generated-entry follow-up for the scout rewrite-gap audit"
+    },
+    {
       "path": "docs/forensics/github-app.md",
       "title": "Forensics: src/lib/github-app.ts",
       "summary": "Every measured fact, incident and design argument the comments in `src/lib/github-app.ts` used to",
