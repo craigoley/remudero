@@ -260,7 +260,9 @@ export function checkCliFreshness(
 
   // Read raw, not trimmed: porcelain's status column can start with a leading space, and
   // trimming the whole blob before splitting would shift every `slice(3)` path parse by one.
-  const porcelainRaw = git(["status", "--porcelain"]);
+  const porcelainRaw = git(detached
+    ? ["status", "--porcelain", "--untracked-files=normal", "--ignore-submodules=none"]
+    : ["status", "--porcelain"]);
   const dirty = porcelainRaw.trim().length > 0;
   const detachedRange = `${headSha}..${originSha}`;
   if (dirty) {
@@ -328,7 +330,9 @@ export function checkCliFreshness(
   if (detached && !dirty) {
     // NUL delimiters preserve literal paths. Disable rename detection so a move out of src/
     // still reports the removed source path.
-    const changedPaths = readDetachedDiff(git, detachedRange, ["--no-renames", "-z"])?.split("\0").filter(Boolean);
+    const changedPaths = readDetachedDiff(git, detachedRange, [
+      "--no-renames", "--ignore-submodules=none", "-z",
+    ])?.replace(/\0$/, "").split("\0");
     if (!advanceIsMaterial(changedPaths)) {
       log("self_sync", { reason: "immaterial-detached", old_sha: headSha, new_sha: originSha });
       return { status: "immaterial-detached" };

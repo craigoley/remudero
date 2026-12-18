@@ -26,6 +26,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { checkCliFreshness, SELF_SYNC_GUARD_ENV, type GitRunner } from "#src/lib/self-sync.js";
+import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 const git = (dir: string, args: string[]): string => execFileSync("git", args, { cwd: dir, encoding: "utf8" });
 
@@ -138,17 +139,27 @@ test("W1-T14492: a detached checkout behind only by plan or docs paths runs with
     const { originDir, localDir } = behindFixture(path);
     git(localDir, ["checkout", "--quiet", "--detach", "HEAD"]);
     const before = detachedRefs(localDir);
-    const { deps, logCalls, warnCalls } = spies(localDir);
-    const result = checkCliFreshness(localDir, {}, {
-      log: deps.log, warn: deps.warn, reexec: () => assert.fail("unexpected re-exec"),
+    const home = join(dirname(localDir), "home");
+    const state = join(home, "Remudero", "state");
+    mkdirSync(state, { recursive: true });
+    const output = execFileSync(process.execPath, [
+      "--import", import.meta.resolve("tsx"), join(REPO_ROOT, "src", "run-task.ts"),
+      "census-membership", "--base", "HEAD",
+    ], {
+      cwd: localDir,
+      encoding: "utf8",
+      env: { PATH: process.env.PATH, HOME: home, TMPDIR: dirname(localDir) },
     });
 
-    assert.equal(result.status, "immaterial-detached", path);
+    assert.match(output, /0 changed path\(s\) against HEAD/, path);
     assert.deepEqual(detachedRefs(localDir), before, path);
-    assert.deepEqual(warnCalls, []);
-    assert.deepEqual(logCalls, [{
-      step: "self_sync", extra: { reason: "immaterial-detached", old_sha: before.head, new_sha: headSha(originDir) },
-    }]);
+    const admissions = readFileSync(join(state, "ledger.ndjson"), "utf8").trim().split("\n")
+      .map((line) => JSON.parse(line)).filter((row) => row.step === "self_sync");
+    assert.equal(admissions.length, 1);
+    const [{ reason, old_sha, new_sha, verb }] = admissions;
+    assert.deepEqual({ reason, old_sha, new_sha, verb }, {
+      reason: "immaterial-detached", old_sha: before.head, new_sha: headSha(originDir), verb: "census-membership",
+    });
   }
 });
 
@@ -182,7 +193,13 @@ test("W1-T14492: head and refs never move on a detached checkout", () => {
   for (const dirt of [undefined, "scratch.txt", "plan/tasks.yaml"]) {
     const { localDir, originDir } = behindFixture();
     git(localDir, ["checkout", "--quiet", "--detach", "HEAD"]);
-    if (dirt) writeFileSync(join(localDir, dirt), "operator edit\n");
+    git(localDir, ["config", "remote.origin.prune", "true"]);
+    git(localDir, ["config", "remote.origin.pruneTags", "true"]);
+    git(localDir, ["tag", "local-only"]);
+    if (dirt) {
+      git(localDir, ["config", "status.showUntrackedFiles", "no"]);
+      writeFileSync(join(localDir, dirt), "operator edit\n");
+    }
     const before = detachedRefs(localDir);
     assert.equal(git(localDir, ["rev-parse", "origin/main"]).trim(), before.head);
     assert.notEqual(headSha(originDir), before.head, "the remote advance is absent from the tracking ref");
@@ -197,6 +214,10 @@ test("W1-T14492: head and refs never move on a detached checkout", () => {
       assert.equal(result.status, "refused");
       assert.equal(result.reason, dirt === "scratch.txt" ? "off-main" : "dirty");
       assert.equal(readFileSync(join(localDir, dirt), "utf8"), "operator edit\n");
+    } else {
+      // The first check fetched the advance; a second can resolve its object locally.
+      assert.deepEqual(checkCliFreshness(localDir, {}, deps), result);
+      assert.deepEqual(detachedRefs(localDir), before);
     }
   }
 });
