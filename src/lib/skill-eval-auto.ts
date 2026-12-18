@@ -15,12 +15,12 @@
  * at least that much cash allowance left). A closed gate records why the draft waits and spends nothing. With every gate open it claims
  * the text on the registry entry, writes one claim row, and runs the same eval path as `rmd skill-eval`.
  *
- * ONE EVAL PER TEXT. Only a refusal with zero attempts dispatched releases the claim. A crash, a cancelled run or a
- * finished one keeps it, so no text is ever evaluated twice by the fleet. The workshop's next rewrite is a new
- * sha256 and earns one new eval.
+ * ONE EVAL PER TEXT. A refusal before dispatch or a cancellation for a container recycle releases the claim.
+ * Finished runs, crashes and other cancellations keep it. The workshop's next rewrite earns one new eval.
  */
 import { createHash } from "node:crypto";
 import { systemClock, type Clock } from "./clock.js";
+import { isRecyclePauseDetail } from "./fleet-control.js";
 import type { ReplayIdleSignal } from "./golden-corpus.js";
 import { loadProposalRegistry, SKILL_DRAFT_ID_PREFIX, updateProposalRegistry, type Proposal, type SkillEvalAutoRecord } from "./inbox.js";
 import type { LedgerLine } from "./ledger.js";
@@ -61,7 +61,7 @@ export interface SkillEvalAutoInput {
 /** The one eval path (skill-eval-command.ts's `evaluateStagedSkillDraft` over the same input), run with the standing
  *  approval and the claim's run id. `refusedBeforeDispatch`: it refused with zero attempts dispatched. */
 export type SkillEvalAutoEvaluate = (proposalId: string, approval: { standingApproval: Readonly<{ ref: string }> }, runId: string)
-  => Promise<{ code: number; refusedBeforeDispatch: boolean }>;
+  => Promise<{ code: number; refusedBeforeDispatch: boolean; cancelledDetail?: string }>;
 
 /** One pass's outcome: the draft it acted on (absent when none was eligible) and a line the retro prints. */
 export interface SkillEvalAutoPass {
@@ -169,10 +169,11 @@ export async function autoEvaluateSkillDrafts(input: SkillEvalAutoInput, evaluat
     ...(fit === undefined ? {} : { unpriced_rows: fit.unpricedRows, ...unpricedBoundFields(fit) }) });
 
   const outcome = await evaluate(proposalId, { standingApproval: SKILL_EVAL_STANDING_APPROVAL }, runId);
-  if (outcome.refusedBeforeDispatch) {
-    // Nothing was spent, so the text is not judged: release the claim and let a later pass try again.
+  const recycle = isRecyclePauseDetail(outcome.cancelledDetail);
+  if (outcome.refusedBeforeDispatch || recycle) {
     writeAutoRecord(registryPath, proposalId, draftSha256, (entry) => (entry.skillEvalAuto?.runId === runId ? undefined : null));
-    return { proposalId, reason: `${proposalId}'s eval refused before any attempt; the claim is released` };
+    const reason = recycle ? `yielded to ${outcome.cancelledDetail}` : "refused before any attempt";
+    return { proposalId, reason: `${proposalId}'s eval ${reason}; the claim is released` };
   }
   return { proposalId, reason: `${proposalId}'s eval ended with exit ${outcome.code}; its claim stays on this text` };
 }
