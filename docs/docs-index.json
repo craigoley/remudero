@@ -1796,6 +1796,12 @@
       "grepHint": "W1-T16365 task-record retrieval"
     },
     {
+      "path": "docs/research/w1-t16473-ci-failure-comparison.md",
+      "title": "Compare the three CI failures for W1-T16473 against its task specification",
+      "summary": "The migration-preview test timed out on three first coverage passes and recovered on all three retries.",
+      "grepHint": "Compare the three CI failures for W1-T16473 against its task specification"
+    },
+    {
       "path": "docs/research/w1-t9071-sandbox-recycle-action-failure.md",
       "title": "W1-T9071 sessions-action test failure in the sandbox",
       "summary": "CAUSE: `rsync` was missing from the sandbox's `PATH`. The action printed `codex-sessions-to-data-disk: FAILED: copy into <fixture>/data-disk/codex-sessions` an…",
