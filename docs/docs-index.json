@@ -242,6 +242,12 @@
       "grepHint": "W1-T15144 authoritative record search"
     },
     {
+      "path": "docs/audits/w1-t16081-record-lookup.md",
+      "title": "W1-T16081 record lookup",
+      "summary": "W1-T16081 record lookup result: FOUND in the authoritative `craigoley/remudero-ops` catalog; it is missing from this public checkout's task shards, not from th…",
+      "grepHint": "W1-T16081 record lookup"
+    },
+    {
       "path": "docs/audits/w1-t16099-record-lookup.md",
       "title": "W1-T16099 task record lookup",
       "summary": "verdict: FOUND",
@@ -1262,6 +1268,18 @@
       "grepHint": "W1-T16179 task record provenance"
     },
     {
+      "path": "docs/forensics/w1-t16180-task-record-and-admission-evidence.md",
+      "title": "W1-T16180 task-record custody and admission evidence",
+      "summary": "Task-record custody: unresolved; the authoritative record is unavailable within this session's access boundary.",
+      "grepHint": "W1-T16180 task-record custody and admission evidence"
+    },
+    {
+      "path": "docs/forensics/w1-t16194-record-and-failure.md",
+      "title": "W1-T16194 task criteria and original failure evidence",
+      "summary": "The filed criteria and the source worker's timeout report were recovered. The",
+      "grepHint": "W1-T16194 task criteria and original failure evidence"
+    },
+    {
       "path": "docs/forensics/w1-t16540-ci-failures.md",
       "title": "W1-T16540 task provenance and affected CI failures",
       "summary": "The W1-T16540 record identifies three CI runs. Each had a first-pass assertion failure and recovered on the in-job retry.",
@@ -1482,6 +1500,12 @@
       "title": "Historical fix.push_failed correlation with the retained-commit lease defect",
       "summary": "The original five failures remain unresolved; the retained-commit lease mechanism is established.",
       "grepHint": "Historical fix.push_failed correlation with the retained-commit lease defect"
+    },
+    {
+      "path": "docs/recon/followup-w1-t16119-ops-blob-move-receipt.md",
+      "title": "W1-T16119 acceptance proof and move receipt",
+      "summary": "Comparison result: the checkpoint's hash mismatch is confirmed and explained.",
+      "grepHint": "W1-T16119 acceptance proof and move receipt"
     },
     {
       "path": "docs/recon/human-gate-projection.md",

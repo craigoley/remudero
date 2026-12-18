@@ -123,3 +123,94 @@ installed `completeTestResult` at lines 279–283 also requires exit 0, no signa
 error, complete output, positive test/pass counts and zero failures. Even that
 outer summary needs the per-suite completion judge. No original-run pass/fail
 count is inferred in this report.
+
+## Retrieval for W1-T16083-1797433540562
+
+Retrieved on 2026-12-18 from checkout HEAD
+`e3410070517272a9bab843a9ccf76462b29d9b38`, equal to the locally stored
+`origin/main` (behind-count 0). This section records retrieval only, not cause.
+It supplies the evidence boundary for W1-T52 (terminal-cause triage of incomplete
+runs) and W1-T71 (run receipt). No original-run pass/fail count is asserted.
+
+TASK_RECORD: UNAVAILABLE — the local history search recovered the research note, not the original task record.
+
+Commands and results:
+
+```sh
+git log --all -S'W1-T16083' --oneline
+```
+
+The complete search returned these two hits:
+
+```text
+1a6e15edb2 feat: trace the incomplete census precheck and affected-suite run (W1-T16083) (#22529)
+d2d8bcab3c chore(checkpoint): yield at container recycle
+```
+
+The first hit's source is commit
+`1a6e15edb266c8da338bd8f024b9b4b7be6d3fd8`,
+`docs/research/w1-t16036-incomplete-precheck-and-suite-run.md:18–20`:
+
+```text
+The supplied task contract is the authority for this report; no W1-T16083 or
+W1-T16036 record was found by enumerating `plan/tasks.d/`, and `tasks.d/` is
+absent. The same enumeration found W1-T10253's record. Searches of repository
+```
+
+`git show origin/main:plan/tasks.yaml | rg -n 'W1-T16083|W1-T10253'`
+returned no matches. A separate read of that blob's first 18 lines confirmed
+the plan file was readable. The ignore-disabled search
+`rg -n --hidden --no-ignore -g '*.yaml' 'W1-T17370|W1-T16083|W1-T10253' plan`
+found neither retrieval task nor original task; its positive control was
+`plan/tasks.d/W1-T10253-the-pre-push-census-precheck-never-measures-on-the-azure-host.yaml:1`:
+`- id: W1-T10253`. `git grep -n 'W1-T16083' 1a6e15edb2 -- plan`
+and the same command at `d2d8bcab3c` both returned no matches. These searches
+cover available local refs, not inaccessible host catalogs or remote freshness.
+
+RECEIPT_RETRIEVAL: UNAVAILABLE — the operator ledger is denied by the active permission profile, and the named run worktree is absent.
+
+`docs/operator-guide.md:305–312` identifies the ledger as
+`<config.root>/state/ledger.ndjson`, defaulting to
+`~/Remudero/state/ledger.ndjson`. The session's supplied permission instructions
+state verbatim:
+
+```text
+The active permission profile denies reading these paths/globs. Do not request escalation or additional permissions to read them; these denials are policy restrictions.
+- path `/home/node/Remudero/state`
+```
+
+This is a declared access restriction, not output from a ledger search. No ledger
+read was attempted, no alternate route or wider access was requested, and no
+claim about ledger contents follows. Searches for
+`W1-T16083-1797433540562` and head
+`e3471d9a35c03938bfbba3eb2e22e61d7ffb8917` in the ledger union could therefore
+not execute; matching row numbers and step names remain unavailable.
+
+The read-only command
+`ls -ld /home/node/Remudero/worktrees/run-W1-T16083-1797433540562 /home/node/Remudero/worktrees/run-W1-T16083-1797433540562/coverage coverage`
+returned:
+
+```text
+ls: cannot access '/home/node/Remudero/worktrees/run-W1-T16083-1797433540562': No such file or directory
+ls: cannot access '/home/node/Remudero/worktrees/run-W1-T16083-1797433540562/coverage': No such file or directory
+ls: cannot access 'coverage': No such file or directory
+```
+
+`git worktree list --porcelain` listed this retrieval checkout but no worktree
+for the original run. Thus no `coverage/rmd-author-*` directories, `receipt.json`
+or step logs could be listed by name and size at that run path. An additional
+checkout search,
+`rg --files --hidden --no-ignore -g '!node_modules' -g '!.git' -g '*native-result.json' -g 'receipt.json' -g '*.stdout.log' -g '*.stderr.log'`,
+returned no files. This does not establish absence from private host archives.
+The original run's worktree and coverage directories were not modified, moved
+or deleted.
+
+INVOCATION_RETRIEVAL: UNAVAILABLE — no captured native-result.json or readable ledger step row for W1-T16083-1797433540562 was recovered.
+
+The sources and searches are those recorded above: the original worktree is
+absent, the checkout capture search returned no files, and ledger reads are
+prohibited. There is no captured argv to quote with a source path and line.
+No invocation is inferred from `scripts/preflight-author.mjs` or current command
+construction. The original invocation, capture and termination receipt remain
+unresolved evidence for W1-T52 and W1-T71; these retrieval outcomes identify no
+terminal cause.
