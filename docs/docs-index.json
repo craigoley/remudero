@@ -1784,6 +1784,12 @@
       "grepHint": "Branch-gap persistence in W1-T15551's window"
     },
     {
+      "path": "docs/research/w1-t15800-pending-pr.md",
+      "title": "W1-T15800 acceptance and pending-PR behavior",
+      "summary": "Evidence checked on 2026-12-18. The comparison below reads repository objects at",
+      "grepHint": "W1-T15800 acceptance and pending-PR behavior"
+    },
+    {
       "path": "docs/research/w1-t16036-incomplete-precheck-and-suite-run.md",
       "title": "Trace the incomplete census precheck and affected-suite run",
       "summary": "The original run's cause remains unresolved: its command, verified suite list,",
