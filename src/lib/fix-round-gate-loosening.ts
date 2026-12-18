@@ -199,10 +199,12 @@ export async function gateLooseningRefusal(input: {
   // A path the harness's merge of main staged, and that the candidate still holds byte for byte as that main has it,
   // is main's reviewed content, not this round's addition (W1-T10598); any edit on top of it is judged as usual.
   const fromMain = new Set<string>();
-  for (const file of new Set([...judged.map(change => change.file), ...additions.map(entry => entry.file)])) {
-    if (!input.mainCarried?.paths.has(file)) continue;
+  const carried = input.mainCarried;
+  const carriedFiles = carried === undefined ? [] : [...new Set([...judged.map(change => change.file),
+    ...additions.map(entry => entry.file)])].filter(file => carried.paths.has(file));
+  for (const file of carriedFiles) {
     try {
-      const [atHead, atMain] = await Promise.all([input.head, input.mainCarried.main].map(async sha =>
+      const [atHead, atMain] = await Promise.all([input.head, carried!.main].map(async sha =>
         (await input.git(input.worktree, ["rev-parse", "--verify", "--quiet", `${sha}:${file}`])).trim()));
       if (atHead && atHead === atMain) fromMain.add(file);
     } catch {
