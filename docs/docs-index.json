@@ -704,6 +704,12 @@
       "grepHint": "generate-docs-index.mjs comment forensics"
     },
     {
+      "path": "docs/forensics/generated-entry-followup.md",
+      "title": "Generated-entry follow-up for the scout rewrite-gap audit",
+      "summary": "The scout rewrite-gap audit was already in the generated documentation index when the follow-up was filed.",
+      "grepHint": "Generated-entry follow-up for the scout rewrite-gap audit"
+    },
+    {
       "path": "docs/forensics/github-app.md",
       "title": "Forensics: src/lib/github-app.ts",
       "summary": "Every measured fact, incident and design argument the comments in `src/lib/github-app.ts` used to",
@@ -1236,6 +1242,12 @@
       "title": "W1-T16179 task record provenance",
       "summary": "W1-T16179 was filed in the ops catalog, where it remains under its original ID.",
       "grepHint": "W1-T16179 task record provenance"
+    },
+    {
+      "path": "docs/forensics/w1-t16540-ci-failures.md",
+      "title": "W1-T16540 task provenance and affected CI failures",
+      "summary": "The W1-T16540 record identifies three CI runs. Each had a first-pass assertion failure and recovered on the in-job retry.",
+      "grepHint": "W1-T16540 task provenance and affected CI failures"
     },
     {
       "path": "docs/forensics/w1-t16553-authoritative-record.md",
