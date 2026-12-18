@@ -2263,6 +2263,10 @@ provision_instance_mount_sources() {
   for path in "$CLAUDE_DIR" "$CODEX_DIR" "$CONTAINER_CONFIG_DIR"; do
     if [ -e "$path" ] || [ -L "$path" ]; then
       echo "install-host-units: ok      $path"
+    elif ! id -u "$SERVICE_USER" >/dev/null 2>&1; then
+      # No such account here, so nothing can own the source: --install leaves it absent, as before
+      # this step, and --check counts no drift an install could never close.
+      echo "install-host-units: absent  $path (service user $SERVICE_USER does not exist on this host)" >&2
     elif [ "$MODE" = check ]; then
       echo "install-host-units: MISSING $path"
       drift=$(( drift + 1 ))

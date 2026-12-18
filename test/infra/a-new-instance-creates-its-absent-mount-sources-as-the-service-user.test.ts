@@ -24,7 +24,7 @@ const LOCK = {
 };
 
 // Copied from the first-boot fixture: run the real installer from a local origin checkout.
-function fixture(t: TestContext, engineBootstrap = "1") {
+function fixture(t: TestContext, engineBootstrap = "1", serviceUser = userInfo().username) {
   const origin = gitRepo({ bare: true, kind: "mount-origin" });
   const seed = gitRepo({ seedCommit: false, kind: "mount-seed" });
   const work = gitRepo({ kind: "mount-instance" });
@@ -62,7 +62,7 @@ function fixture(t: TestContext, engineBootstrap = "1") {
     "    repo: remudero-fresh",
     `    state_dir: ${stateDir}`,
     "    container_name: remudero-fresh-daemon",
-    `    service_user: ${userInfo().username}`,
+    `    service_user: ${serviceUser}`,
     "    image: example.invalid/remudero:latest",
     "    max_old_space_mb: 4096",
     "    service_name: rmd-fresh.service",
@@ -176,4 +176,19 @@ test("a dangling mount source symlink is present and is left untouched", (t) => 
   assert.equal(readlinkSync(f.mounts[0]), target);
   assert.ok(!existsSync(target));
   for (const path of f.mounts.slice(1)) assertPrivateMount(path);
+});
+
+test("a service user this host does not have leaves its absent mount sources absent", (t) => {
+  const missingUser = "rmd-no-such-user-w1t16419";
+  assert.notEqual(spawnSync("id", ["-u", missingUser]).status, 0, "the fixture user must not exist");
+  const f = fixture(t, "0", missingUser);
+  const installed = f.run("--install");
+  assert.equal(installed.status, 0, `${installed.stdout}${installed.stderr}`);
+  for (const path of f.mounts) {
+    assert.ok(!existsSync(path), path);
+    assert.ok(installed.stderr.includes(`absent  ${path} (service user ${missingUser} does not exist`), installed.stderr);
+  }
+  const checked = f.run("--check");
+  for (const path of f.mounts) assert.ok(!checked.stdout.includes(`MISSING ${path}`), checked.stdout);
+  assert.equal(checked.status, 0, `${checked.stdout}${checked.stderr}`);
 });
