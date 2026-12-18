@@ -230,8 +230,8 @@ test("W1-T9741: a new test importing src/run-task.ts past the reach ceiling fail
     turns: [(cwd) => { write(cwd, { [NEW]: importer() }); return "REPORT\nCOMMIT_MESSAGE: test(d): add a suite\n"; }],
   });
   const [first] = steps(h.rows, "implement.preopen_gate");
-  assert.equal(h.gates[0]!.status, "", "the counted suite is committed, not untracked");
   assert.equal(first!.result, "fail", JSON.stringify(first));
+  assert.equal(h.gates[0]!.status, "", "the counted suite is committed, not untracked");
   assert.equal(first!.tree_committed, true);
   const failed = (first!.failed as string[]).join("\n");
   assert.match(failed, /affected-reach: importerCount 3 > ceiling 2/);

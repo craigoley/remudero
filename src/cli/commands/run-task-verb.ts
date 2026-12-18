@@ -7057,54 +7057,6 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       if (continueFail) return continueFail;
     }
 
-    // W1-T14671: a build that could not fetch its task's data ends here: before any harness commit, push or PR.
-    // Its branch and worktree stay, and the escalation names the fetch command for a host that has network.
-    const endIfDataUnreachable = async (): Promise<RunResult | undefined> => {
-      const blocked = parseExternalDataUnreachable(fullText(impl));
-      if (!blocked) return undefined;
-      const fetchCommand = scrubGitCredentialText(blocked.fetchCommand);
-      harvestFollowupsFromReport(fullText(impl), { label: "implement", runId, log, say });
-      const keptHead = keptHeadOfFailedRun();
-      let headSha: string | undefined;
-      let headRefError: string | undefined;
-      try {
-        headSha = (await hostWorktreeGitAsync(worktreePath, ["rev-parse", "HEAD"])).trim();
-        await hostWorktreeGitAsync(worktreePath, ["update-ref", keptRunHeadRef(branch), headSha]);
-      } catch (error) {
-        const reason = String((error as Error)?.message ?? error);
-        headRefError = reason;
-      }
-      let issueUrl: string | undefined;
-      let escalationError: string | undefined;
-      try {
-        issueUrl = await escalateAsync(externalDataEscalation({ taskId, runId, branch, fetchCommand }),
-          { issues: opts.prOpenRefusalIssues ?? ghIssueGatewayAsync(owner, task.repo), ledgerPath, runId });
-      } catch (error) {
-        const reason = String((error as Error)?.message ?? error);
-        escalationError = reason;
-      }
-      log("verdict", {
-        verdict: EXTERNAL_DATA_VERDICT,
-        reason: EXTERNAL_DATA_REASON,
-        fetch_command: fetchCommand,
-        branch,
-        worktree: worktreePath,
-        ...(headSha ? { head_sha: headSha } : {}),
-        ...(issueUrl ? { issue_url: issueUrl } : {}),
-        ...(headRefError ? { head_ref_error: headRefError } : {}),
-        ...(escalationError ? { escalation_error: escalationError } : {}),
-        cost_usd: costUsd,
-        billing_mode: billingMode(impl.childEnvKeys),
-        account_label: impl.accountLabel,
-        ...terminalVerdictFields(impl),
-      });
-      keepFailedRunHead(keptHead, EXTERNAL_DATA_REASON);
-      say(`verdict: ${EXTERNAL_DATA_VERDICT} — fetch on a host with network: ${fetchCommand} · branch ${branch} kept, worktree ${worktreePath}`);
-      return externalDataRunResult({ taskId, runId, merged: false, costUsd });
-    };
-    const dataUnreachable = await endIfDataUnreachable();
-    if (dataUnreachable) return dataUnreachable;
-
     // W1-T3696: the harness commits shell-free workers' edits before the existing push and PR-open path.
     // Gate on the spawn's tool surface, which also governs its output contract. Shell-capable no-commit runs
     // retain their verdict. The helper owns this guard so tests can exercise the decision directly.
@@ -7218,6 +7170,66 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
         return { tree_committed_unread: String((error as Error)?.message ?? error).slice(0, 200) };
       }
     };
+
+    // W1-T14671: a build that could not fetch its task's data ends here: before any harness commit, push or PR.
+    // Its branch and worktree stay, and the escalation names the fetch command for a host that has network.
+    const endIfDataUnreachable = async (): Promise<RunResult | undefined> => {
+      const blocked = parseExternalDataUnreachable(fullText(impl));
+      if (!blocked) return undefined;
+      const fetchCommand = scrubGitCredentialText(blocked.fetchCommand);
+      harvestFollowupsFromReport(fullText(impl), { label: "implement", runId, log, say });
+      const keptHead = keptHeadOfFailedRun();
+      let headSha: string | undefined;
+      let headRefError: string | undefined;
+      // W1-T9741: a stop found after the pre-gate harness commit rewinds it; the edits stay in the worktree, uncommitted.
+      let rewindError: string | undefined;
+      if (harnessCommitShas.length > 0) {
+        try {
+          await hostWorktreeGitAsync(worktreePath, ["reset", "--quiet", "--mixed", `${harnessCommitShas[0]}^`]);
+          log("implement.harness_commit_rewound", { shas: [...harnessCommitShas], reason: EXTERNAL_DATA_REASON });
+          harnessCommitShas.length = 0;
+        } catch (error) {
+          rewindError = String((error as Error)?.message ?? error);
+        }
+      }
+      try {
+        headSha = (await hostWorktreeGitAsync(worktreePath, ["rev-parse", "HEAD"])).trim();
+        await hostWorktreeGitAsync(worktreePath, ["update-ref", keptRunHeadRef(branch), headSha]);
+      } catch (error) {
+        const reason = String((error as Error)?.message ?? error);
+        headRefError = reason;
+      }
+      let issueUrl: string | undefined;
+      let escalationError: string | undefined;
+      try {
+        issueUrl = await escalateAsync(externalDataEscalation({ taskId, runId, branch, fetchCommand }),
+          { issues: opts.prOpenRefusalIssues ?? ghIssueGatewayAsync(owner, task.repo), ledgerPath, runId });
+      } catch (error) {
+        const reason = String((error as Error)?.message ?? error);
+        escalationError = reason;
+      }
+      log("verdict", {
+        verdict: EXTERNAL_DATA_VERDICT,
+        reason: EXTERNAL_DATA_REASON,
+        fetch_command: fetchCommand,
+        branch,
+        worktree: worktreePath,
+        ...(headSha ? { head_sha: headSha } : {}),
+        ...(issueUrl ? { issue_url: issueUrl } : {}),
+        ...(headRefError ? { head_ref_error: headRefError } : {}),
+        ...(rewindError ? { rewind_error: rewindError } : {}),
+        ...(escalationError ? { escalation_error: escalationError } : {}),
+        cost_usd: costUsd,
+        billing_mode: billingMode(impl.childEnvKeys),
+        account_label: impl.accountLabel,
+        ...terminalVerdictFields(impl),
+      });
+      keepFailedRunHead(keptHead, EXTERNAL_DATA_REASON);
+      say(`verdict: ${EXTERNAL_DATA_VERDICT} — fetch on a host with network: ${fetchCommand} · branch ${branch} kept, worktree ${worktreePath}`);
+      return externalDataRunResult({ taskId, runId, merged: false, costUsd });
+    };
+    const dataUnreachable = await endIfDataUnreachable();
+    if (dataUnreachable) return dataUnreachable;
 
     // The harness runs the fast gate itself before opening the PR; a failing step goes back to the worker once.
     const gateHistory = { stateDir: dirname(ledgerPath), readRows: () => readPreopenGateRows(dirname(ledgerPath)) };
