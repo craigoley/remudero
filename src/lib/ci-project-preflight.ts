@@ -1,5 +1,5 @@
 import { accessSync, constants, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { join, posix, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parse as parseYaml } from "yaml";
 import { resolveOwnerRepoAt } from "./owner-repo.js";
@@ -8,13 +8,15 @@ import { commitlintStep, defaultPreflightSpawn, emitterChecksStep, type Prefligh
 import { boundedSuiteLeaf, LOCAL_FULL_SUITE_TIMEOUT_MS, type CiParityStepResult } from "./ci-parity.js";
 import { acquireTestSlot, lowPriorityCommand, readMemoryHeadroom, testSlotExecutionAllowed, type TestSlotLease, type TestSlotOptions } from "./test-slot.js";
 import { TYPECHECK_COLD_PEAK_BYTES } from "./typecheck-buildinfo.js";
+import { resolveRepoLayout } from "./repo-layout.js";
 import { hostWorktreeGit } from "./worktree-git.js";
 
 const HARNESS_ROOT = fileURLToPath(new URL("../../", import.meta.url));
+const OPS_RECORD_LINT = "scripts/core-lint-changed-records.mts";
 interface QualityCommand { name: string; file: string; args: string[] }
 export type ProjectPreflight =
   | { kind: "core"; root: string; repository: string }
-  | { kind: "consumer"; root: string; repository: string; harnessRoot: string; commands: QualityCommand[] }
+  | { kind: "consumer"; root: string; repository: string; harnessRoot: string; commands: QualityCommand[]; recordLint?: string }
   | { kind: "unavailable"; root: string; repository?: string; reason: string };
 
 export interface ProjectPreflightOptions {
@@ -29,6 +31,13 @@ export function resolveProjectPreflight(root: string, options: ProjectPreflightO
   try {
     const target = resolveOwnerRepoAt(root);
     repository = `${target.owner}/${target.repo}`;
+    if (target.owner === "craigoley" && target.repo === "remudero-ops") {
+      if (options.proofs) throw new Error("catalog proof discrimination is unavailable in this preflight profile");
+      if (options.coverage) throw new Error("target declares no coverage command");
+      const recordLint = resolve(root, OPS_RECORD_LINT);
+      accessSync(recordLint, constants.R_OK);
+      return { kind: "consumer", root: resolve(root), repository, harnessRoot: resolve(HARNESS_ROOT), commands: [], recordLint };
+    }
     const quality = targetProfileFor(target.owner, target.repo)?.preflight;
     if (quality?.kind === "core") return { kind: "core", root, repository };
     if (!quality) throw new Error(`unregistered quality profile: ${repository}`);
@@ -89,6 +98,31 @@ function qualificationSource(root: string): { head: string; clean: boolean; erro
   } catch (error) { return { head: "unknown", clean: false, error: String(error).slice(0, 500) }; }
 }
 
+function opsRecordLintStep(
+  root: string,
+  harnessRoot: string,
+  script: string,
+  spawn: NonNullable<PreflightDeps["spawn"]>,
+  range: NonNullable<PreflightDeps["range"]> = { from: "origin/main", to: "HEAD" },
+): CiParityStepResult | undefined {
+  const name = "project:core-lint-changed-records";
+  try {
+    // The ops workflow and lint script use the default catalog layout.
+    const shards = posix.join(resolveRepoLayout("", () => undefined).planDir, "tasks.d");
+    const changed = hostWorktreeGit(root, ["diff", "--name-only", "--diff-filter=AM", "-z",
+      "--end-of-options", `${range.from}..${range.to}`, "--", `${shards}/*.yaml`, `${shards}/*.yml`]);
+    if (!changed) return undefined;
+    const records = changed.split("\0").filter(Boolean).map(path => join(root, path));
+    const args = ["--import", "tsx", script, ...records];
+    const { ok, detail } = boundedSuiteLeaf(spawn, name, process.execPath, args, {
+      cwd: harnessRoot, env: { CORE_ROOT: harnessRoot, OPS_ROOT: root },
+    });
+    return { name, ok, detail };
+  } catch (error) {
+    return { name, ok: false, detail: `${name}: unavailable — ${String(error)}` };
+  }
+}
+
 /** Shared commit policy runs against the target range using the installed harness's pinned tools. */
 export function runProjectPreflight(
   project: ProjectPreflight,
@@ -97,13 +131,18 @@ export function runProjectPreflight(
   const unavailable = (reason: string): ProjectPreflightResult => ({ ok: false, steps: [{ name: "project:unavailable", ok: false, detail: reason }] });
   if (project.kind !== "consumer") return unavailable(project.kind === "unavailable" ? project.reason : "Core requires its existing preflight engine");
   const spawn = deps.spawn ?? defaultPreflightSpawn;
-  const sourceBefore = spawn === defaultPreflightSpawn ? qualificationSource(project.root) : undefined;
+  const sourceBefore = project.recordLint === undefined && spawn === defaultPreflightSpawn ? qualificationSource(project.root) : undefined;
   const steps: ProjectPreflightResult["steps"] = [
     commitlintStep(project.root, deps.range, (file, args, opts) => spawn(file, args.map(arg =>
       arg === join(project.root, "node_modules/.bin/commitlint") ? join(project.harnessRoot, "node_modules/.bin/commitlint") :
       arg === join(project.root, "commitlint.config.mjs") ? join(project.harnessRoot, "commitlint.config.mjs") : arg), opts)),
     emitterChecksStep(project.root, deps.range, spawn),
   ];
+  if (project.recordLint !== undefined) {
+    const lint = opsRecordLintStep(project.root, project.harnessRoot, project.recordLint, spawn, deps.range);
+    if (lint) steps.push(lint);
+    return { ok: steps.every(step => step.ok), steps };
+  }
   let slot: TestSlotLease | undefined;
   try {
     const memory = (deps.testSlot?.memoryHeadroom ?? readMemoryHeadroom)();
