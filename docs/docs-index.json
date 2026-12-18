@@ -1238,6 +1238,12 @@
       "grepHint": "Recover W1-T15798's CI shadow evidence and selector reproduction"
     },
     {
+      "path": "docs/forensics/w1-t15918-source-provenance.md",
+      "title": "W1-T15918 source task and producer/cache provenance",
+      "summary": "Inspected on 2026-12-18 at worker HEAD and local `origin/main`",
+      "grepHint": "W1-T15918 source task and producer/cache provenance"
+    },
+    {
       "path": "docs/forensics/w1-t16152-authoritative-record.md",
       "title": "W1-T16152 follow-up: authoritative task record and resolution",
       "summary": "This checkout holds no plan record for W1-T16152; its authoritative record is held in the configured ops catalog.",
