@@ -313,9 +313,9 @@ const PROFILES: Record<Profile, ProfileSpec> = {
       `      - name: Install (clean, from lockfile)\n` +
       `        run: npm ci\n` +
       `      - name: Typecheck\n` +
-      `        run: npx tsc -p tsconfig.json --noEmit\n` +
+      `        run: npm run typecheck\n` +
       `      - name: Test\n` +
-      `        run: npm test\n`,
+      `        run: npm run test:unit\n`,
     depcruiseSteps: () =>
       `      - uses: ${CHECKOUT}\n` +
       `      - uses: ${SETUP_NODE}\n` +
@@ -346,11 +346,11 @@ const PROFILES: Record<Profile, ProfileSpec> = {
       `      - name: Install (clean, from lockfile)\n` +
       `        run: npm ci\n` +
       `      - name: Typecheck\n` +
-      `        run: npx tsc -p tsconfig.json --noEmit\n` +
+      `        run: npm run typecheck\n` +
       `      - name: Build\n` +
       `        run: npm run build --if-present\n` +
       `      - name: Test\n` +
-      `        run: npm test\n`,
+      `        run: npm run test:unit\n`,
     depcruiseSteps: () =>
       `      - uses: ${CHECKOUT}\n` +
       `      - uses: ${SETUP_NODE}\n` +
