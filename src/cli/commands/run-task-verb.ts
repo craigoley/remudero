@@ -7167,7 +7167,8 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       try {
         return { tree_committed: !worktreeHasUncommittedChanges(worktreePath) };
       } catch (error) {
-        return { tree_committed_unread: String((error as Error)?.message ?? error).slice(0, 200) };
+        const reason = String((error as Error)?.message ?? error).slice(0, 200);
+        return { tree_committed_unread: reason };
       }
     };
 
@@ -7189,7 +7190,8 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
           log("implement.harness_commit_rewound", { shas: [...harnessCommitShas], reason: EXTERNAL_DATA_REASON });
           harnessCommitShas.length = 0;
         } catch (error) {
-          rewindError = String((error as Error)?.message ?? error);
+          const reason = String((error as Error)?.message ?? error);
+          rewindError = reason;
         }
       }
       try {
