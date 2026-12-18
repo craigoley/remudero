@@ -902,7 +902,8 @@ export function perFileRunSuites(runSuite) {
 }
 
 function crossingIsNear(row) {
-  return row.daysLeft > 0 && row.daysLeft * 24 < NEAR_CROSSING_HOURS;
+  // JSON fixtures have no suite of their own to run with a shifted clock.
+  return row.daysLeft > 0 && row.daysLeft * 24 < NEAR_CROSSING_HOURS && !row.file.endsWith(".json");
 }
 
 /** Headline and exit share this decision. Named sweep crossings need proof inside the 24-hour tier. */
@@ -1058,8 +1059,14 @@ function loadGateGardener() {
   return gateGardener;
 }
 
+export function listTrackedFixtures(execFile = execFileSync, pathspecs = ["test/*.test.ts", "test/fixtures/*.json"]) {
+  return execFile("git", ["ls-files", ...pathspecs], { encoding: "utf8" }).split("\n").filter(Boolean);
+}
+
 export async function main({
   execFile = execFileSync,
+  // Callers that inject a command runner can keep supplying their existing test-only corpus.
+  listFiles = execFile === execFileSync ? listTrackedFixtures : () => listTrackedFixtures(execFile, ["test/*.test.ts"]),
   readFile = (p) => readFileSync(p, "utf8"),
   now = () => Date.now(),
   log = (message) => console.log(message),
@@ -1085,7 +1092,7 @@ export async function main({
 } = {}) {
   assertAged();
   assertComplete();
-  const files = execFile("git", ["ls-files", "test/*.test.ts"], { encoding: "utf8" }).split("\n").filter(Boolean);
+  const files = listFiles();
   // The threshold comes from the policy the sweep actually loads, never a copy of the number here.
   const policy = JSON.parse(execFile("node", ["--import", "tsx", "-e", "import {loadDefaultPolicy} from './src/lib/policy.ts'; console.log(JSON.stringify(loadDefaultPolicy().values.sweep));"], { encoding: "utf8" }));
   // Default to origin/main rather than requiring a workflow change to pass it: CI checks out with
