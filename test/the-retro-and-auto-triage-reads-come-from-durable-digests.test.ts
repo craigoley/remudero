@@ -146,12 +146,29 @@ test("W1-T10046: a restarted retro check reads its run slice from digests, not r
   }
 });
 
+/** W1-T11473: a private plan/feedback tree holding production-shaped status:new entries, so a proof never
+ *  depends on how many entries the live corpus happens to hold. */
+function writeFixtureFeedback(dir: string, ids: readonly string[]): string {
+  mkdirSync(join(dir, "plan", "feedback"), { recursive: true });
+  ids.forEach((id, i) => {
+    writeFileSync(join(dir, "plan", "feedback", `${id}.yaml`), [
+      `id: ${id}`, `ts: 2026-11-0${i + 1}T00:00:00.000Z`, "raw: >-", `  W1-T11473 fixture entry ${i + 1}.`,
+      "attachments: []", "origin: cli", "status: new", "reply_to: null", "proposal_pr: null", "summary: null",
+      "expansion: null", "submission_key: null", "thread_id: null", "",
+    ].join("\n"));
+  });
+  return dir;
+}
+
 test("W1-T10046: a fresh auto-triage check reads its refusal slice from digests off the loop", async () => {
-  const readers = await triageCandidateReaders(REPO_ROOT);
-  const candidates = readers.newFeedbackIdsOldestFirst(REPO_ROOT);
-  assert.ok(candidates.length >= 1, "origin/main holds at least one status: new entry to exercise");
   const { root, stateDir, config } = stateRoot("triage-refusal-digest");
   try {
+    // W1-T11473: a private status:new corpus, so this proof runs whatever the live plan/feedback holds.
+    const feedbackRoot = writeFixtureFeedback(join(root, "feedback-checkout"), ["w1-t11473-digest-a", "w1-t11473-digest-b"]);
+    const readers = await triageCandidateReaders(feedbackRoot);
+    const candidates = readers.newFeedbackIdsOldestFirst(feedbackRoot);
+    assert.deepEqual(candidates, ["w1-t11473-digest-a", "w1-t11473-digest-b"],
+      "W1-T11473 criterion 3: the refusal-digest proof reads its own fixture's candidates");
     const refusals = candidates.map((id, i) => ({
       ts: `2026-10-02T00:00:${String(i % 60).padStart(2, "0")}.000Z`, run_id: `TRIAGE-${id}`, task_id: `TRIAGE-${id}`, step: TRIAGE_COMMIT_REFUSED_STEP, feedback_id: id,
     }));
@@ -163,6 +180,7 @@ test("W1-T10046: a fresh auto-triage check reads its refusal slice from digests 
     const claimReserver = { mintAnchor: () => "a", attempt: () => "created", claimedIds: () => new Map() } as never;
     const check = (refusalHistory: ReturnType<typeof freshRefusalReader>) => turnsWhile(() => runTask.autoTriageCheck({
       config, policy: TRIAGE_POLICY, now: new Date(), deferralPending: true, dispatchCount: 1, laneBudget: 1, claimReserver, refusalHistory,
+      feedbackRoot,
     }));
 
     const first = await check(freshRefusalReader());
@@ -220,7 +238,9 @@ test("W1-T10046: the production checks build their own slice readers", async () 
     const union = retro.parseLedger(ledgerUnion.resolveLedgerUnion(stateDir, RUN_PATTERN).matches.join("\n"));
     assert.deepEqual(await runTask.readRetroTriggerRunsAsync(config, freshRunReader()), union);
     const claimReserver = { mintAnchor: () => "a", attempt: () => "created", claimedIds: () => new Map() } as never;
-    await runTask.autoTriageCheck({ config, policy: TRIAGE_POLICY, now: new Date(), deferralPending: true, dispatchCount: 1, laneBudget: 1, claimReserver });
+    // W1-T11473: one private status:new entry, so the check reaches its refusal read whatever the live corpus holds.
+    const feedbackRoot = writeFixtureFeedback(join(root, "feedback-checkout"), ["w1-t11473-default-readers"]);
+    await runTask.autoTriageCheck({ config, policy: TRIAGE_POLICY, now: new Date(), deferralPending: true, dispatchCount: 1, laneBudget: 1, claimReserver, feedbackRoot });
     assert.equal(rowsOfStep(stateDir, "auto_triage.refusal_read").at(-1)?.ok, true);
   } finally {
     rmSync(root, { recursive: true, force: true });

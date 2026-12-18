@@ -1531,6 +1531,20 @@ test("W1-T4203: no triage commit body line exceeds 100 characters", () => {
   }
 });
 
+/** W1-T11473: a private plan/feedback tree holding production-shaped status:new entries, so a proof never
+ *  depends on how many entries the live corpus happens to hold. */
+function writeFixtureFeedback(dir: string, ids: readonly string[]): string {
+  mkdirSync(join(dir, "plan", "feedback"), { recursive: true });
+  ids.forEach((id, i) => {
+    writeFileSync(join(dir, "plan", "feedback", `${id}.yaml`), [
+      `id: ${id}`, `ts: 2026-11-0${i + 1}T00:00:00.000Z`, "raw: >-", `  W1-T11473 fixture entry ${i + 1}.`,
+      "attachments: []", "origin: cli", "status: new", "reply_to: null", "proposal_pr: null", "summary: null",
+      "expansion: null", "submission_key: null", "thread_id: null", "",
+    ].join("\n"));
+  });
+  return dir;
+}
+
 test("W1-T4203: a refused triage commit is not re-triaged", async () => {
   // (1) A refused commit writes ONE terminal, non-retryable row naming the refusal, and still throws.
   const rows: Array<{ step: string; extra?: Record<string, unknown> }> = [];
@@ -1569,19 +1583,21 @@ test("W1-T4203: a refused triage commit is not re-triaged", async () => {
   const { autoTriageCheck } = await import("../src/run-task.js");
   const { loadPolicy, policyPath } = await import("../src/lib/policy.js");
   const { triageCandidateReaders } = await import("../src/lib/auto-triage.js");
-  // Production reads the origin/main feedback view. This PR changes a status in the checkout,
-  // so using checkout candidates here omits the still-new base entry from the refusal list.
-  const readers = await triageCandidateReaders(REPO_ROOT);
-  const candidates = readers.newFeedbackIdsOldestFirst(REPO_ROOT);
-  assert.ok(candidates.length >= 1, "origin/main holds at least one status: new entry to exercise");
   const shipped = loadPolicy(policyPath(REPO_ROOT));
   const policy = { ...shipped, values: { ...shipped.values, autoTriage: { enabled: true, minIntervalMinutes: 1, maxPerDay: 50 } } };
   const root = mkdtempSync(join(tmpdir(), "rmd-triage-refused-"));
   mkdirSync(join(root, "state"), { recursive: true });
+  // W1-T11473: a private feedback corpus, read through the production readers, so the live corpus never moves the result.
+  const feedbackRoot = mkdtempSync(join(tmpdir(), "rmd-triage-refused-feedback-"));
   try {
+    writeFixtureFeedback(feedbackRoot, ["w1-t11473-fixture-older", "w1-t11473-fixture-newer"]);
+    const readers = await triageCandidateReaders(feedbackRoot);
+    const candidates = readers.newFeedbackIdsOldestFirst(feedbackRoot);
+    assert.deepEqual(candidates, ["w1-t11473-fixture-older", "w1-t11473-fixture-newer"],
+      "W1-T11473 criterion 1: the wiring test's candidates are exactly its private fixture's");
     const config = { root, claudeBin: "/bin/true" } as unknown as import("../src/lib/config.js").Config;
     const claimReserver = { mintAnchor: () => "a", attempt: () => "created", claimedIds: () => new Map() } as never;
-    const args = { config, policy, now: new Date(), deferralPending: true, dispatchCount: 1, laneBudget: 1, claimReserver };
+    const args = { config, policy, now: new Date(), deferralPending: true, dispatchCount: 1, laneBudget: 1, claimReserver, feedbackRoot };
     const [head] = candidates;
     const before = await autoTriageCheck({ ...args, readRefusalRows: () => [] });
     assert.equal(before.fire && before.feedbackId, head, "unrefused, the oldest entry fires");
@@ -1604,5 +1620,6 @@ test("W1-T4203: a refused triage commit is not re-triaged", async () => {
     assert.equal(unreadable.fire && unreadable.feedbackId, head);
   } finally {
     rmSync(root, { recursive: true, force: true });
+    rmSync(feedbackRoot, { recursive: true, force: true });
   }
 });

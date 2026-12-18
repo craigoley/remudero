@@ -181,18 +181,35 @@ test("a failed triage anchor mint is refused as unreachable, names the failure, 
   assert.match(blank.reason, /the claim anchor came back empty/);
 });
 
+/** W1-T11473: a private plan/feedback tree holding production-shaped status:new entries, so a proof never
+ *  depends on how many entries the live corpus happens to hold. */
+function writeFixtureFeedback(dir: string, ids: readonly string[]): string {
+  mkdirSync(join(dir, "plan", "feedback"), { recursive: true });
+  ids.forEach((id, i) => {
+    writeFileSync(join(dir, "plan", "feedback", `${id}.yaml`), [
+      `id: ${id}`, `ts: 2026-11-0${i + 1}T00:00:00.000Z`, "raw: >-", `  W1-T11473 fixture entry ${i + 1}.`,
+      "attachments: []", "origin: cli", "status: new", "reply_to: null", "proposal_pr: null", "summary: null",
+      "expansion: null", "submission_key: null", "thread_id: null", "",
+    ].join("\n"));
+  });
+  return dir;
+}
+
 test("the auto-triage pass sweeps the claim namespace through awaited git, keeping a timer firing", async () => {
   const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
-  const candidates = newFeedbackIdsOldestFirst(repoRoot);
-  assert.ok(candidates.length >= 2, `this proof needs two status:new feedback entries in the checkout (${candidates.length})`);
-  const [head] = candidates;
   const root = mkdtempSync(join(tmpdir(), "rmd-triage-sweep-root-"));
+  // W1-T11473: two private status:new entries, so the sweep proof runs whatever the live plan/feedback holds.
+  const feedbackRoot = writeFixtureFeedback(join(root, "feedback-checkout"), ["w1-t11473-sweep-head", "w1-t11473-sweep-next"]);
+  const candidates = newFeedbackIdsOldestFirst(feedbackRoot);
+  const [head] = candidates;
   mkdirSync(join(root, "state"), { recursive: true });
   mkdirSync(join(root, "repos"), { recursive: true });
   // The sweep's production default: `<root>/repos/<repo>`, a clone whose origin holds the claims.
   const f = originAndWork();
   symlinkSync(f.work.dir, join(root, "repos", "sweep-repo"));
   try {
+    assert.deepEqual(candidates, ["w1-t11473-sweep-head", "w1-t11473-sweep-next"],
+      "W1-T11473 criterion 4: the sweep proof reads its own fixture's two candidates");
     // A LIVE claim on the head (claimed now, so it is inside the liveness window): the pass must skip it.
     const tree = f.work.git("hash-object", "-t", "tree", "/dev/null").trim();
     const held = f.work.git("commit-tree", tree, "-m", `rmd-triage claim 7@elsewhere ${new Date().toISOString()}`).trim();
@@ -214,6 +231,7 @@ test("the auto-triage pass sweeps the claim namespace through awaited git, keepi
           resolveClaimRepo: () => ({ repo: "sweep-repo" }),
           readClaimLivenessRows: () => [],
           readRefusalRows: () => [],
+          feedbackRoot,
         }),
       ),
     );
