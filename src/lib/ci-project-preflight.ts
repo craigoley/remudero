@@ -25,6 +25,19 @@ export interface ProjectPreflightOptions {
   proofs?: boolean;
 }
 
+function declaredCiCommands(ciYmlText: string): Set<string> {
+  const workflow = parseYaml(ciYmlText) as {
+    jobs?: Record<string, { steps?: { run?: unknown }[] }>;
+  } | null;
+  return new Set(Object.values(workflow?.jobs ?? {}).flatMap(job =>
+    (job.steps ?? []).flatMap(step => typeof step.run === "string" ? step.run.trim().split("\n").map(line => line.trim()) : [])));
+}
+
+export function ciDeclarationGaps(ciYmlText: string, scriptNames: readonly string[]): string[] {
+  const declared = declaredCiCommands(ciYmlText);
+  return scriptNames.filter(name => !declared.has(`npm run ${name}`));
+}
+
 /** Canonical identity is read from this checkout, never from flags, package metadata or cwd shape. */
 export function resolveProjectPreflight(root: string, options: ProjectPreflightOptions = {}): ProjectPreflight {
   let repository: string | undefined;
@@ -45,17 +58,17 @@ export function resolveProjectPreflight(root: string, options: ProjectPreflightO
     const { coverage, parity } = quality;
     if (options.coverage && !coverage) throw new Error("target declares no coverage command");
     const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8")) as { scripts?: Record<string, unknown> };
-    const workflow = parseYaml(readFileSync(join(root, ".github/workflows/ci.yml"), "utf8")) as {
-      jobs?: Record<string, { steps?: { run?: unknown }[] }>;
-    } | null;
-    const declared = new Set(Object.values(workflow?.jobs ?? {}).flatMap(job =>
-      (job.steps ?? []).flatMap(step => typeof step.run === "string" ? step.run.trim().split("\n").map(line => line.trim()) : [])));
+    const ciYmlText = readFileSync(join(root, ".github/workflows/ci.yml"), "utf8");
+    const declared = declaredCiCommands(ciYmlText);
     const requireDeclaration = (command: string) => {
       if (!declared.has(command)) throw new Error(`CI declaration missing: ${command}`);
     };
     const instrumented = options.coverage || options.ciParity;
     const names = [...quality.run.map(name => instrumented && name === coverage?.replaces ? coverage.script : name),
       ...(options.ciParity ? parity?.run ?? [] : [])];
+    // The uninstrumented replacement also relies on CI declaring the coverage script.
+    const declaredScript = (name: string) => name === coverage?.replaces ? coverage.script : name;
+    const gaps = ciDeclarationGaps(ciYmlText, names.map(declaredScript));
     const commands: QualityCommand[] = quality.checks.map(name => {
       const path = `scripts/${name}.mjs`;
       accessSync(join(root, path), constants.R_OK);
@@ -64,8 +77,8 @@ export function resolveProjectPreflight(root: string, options: ProjectPreflightO
     });
     for (const name of names) {
       if (pkg.scripts?.[name] !== quality.scripts[name]) throw new Error(`missing or changed target script: ${name}`);
-      // A replaced script is the uninstrumented form of CI's declared coverage run, so CI declares the latter.
-      requireDeclaration(`npm run ${name === coverage?.replaces ? coverage.script : name}`);
+      const script = declaredScript(name);
+      if (gaps.includes(script)) throw new Error(`CI declaration missing: npm run ${script}`);
       commands.push({ name, file: "npm", args: ["run", name, ...(quality.scriptArgs?.[name] ?? [])] });
     }
     if (parity?.audit && options.ciParity) {
