@@ -7331,6 +7331,21 @@ export async function spawnOpenWeightWorker(
   let sessionId = "";
   let text = "";
   let nudgedEmpty = false;
+  const settleFailedReservation = (error: unknown): void => {
+    if (pendingReservation === undefined) return;
+    const unbilled = unbilledCashRefusal(error, azureOpenAi429Unbilled);
+    const recorded = pendingReservation.receipt ?? settleOpenWeightBudget(config, { requestId: pendingReservation.requestId, identity: pendingReservation.identity,
+      ...(unbilled ? { actualUsd: 0, unbilled: true } : {}), atIso: pendingReservation.atIso,
+      reason: error instanceof Error ? error.message : String(error) });
+    const chargedUsd = recorded?.settledUsd ?? pendingReservation.reservation.reservedUsd;
+    budgetSettledUsd += chargedUsd;
+    if (recorded?.settledUsd == null) budgetHeldUsd += pendingReservation.reservation.reservedUsd;
+    promptTokens += pendingReservation.tokens?.input ?? 0;
+    completionTokens += pendingReservation.tokens?.output ?? 0;
+    cacheReadTokens += pendingReservation.tokens?.cacheRead ?? 0;
+    cacheCreationTokens += pendingReservation.tokens?.cacheCreation ?? 0;
+    pendingReservation = undefined;
+  };
   const servedModels: Array<string | undefined> = [];
   const requestEfforts: CashRequestEffortCount[] = [];
   let budgetReservedUsd = 0;
@@ -7461,6 +7476,7 @@ export async function spawnOpenWeightWorker(
         if (failure instanceof CashHttpFailure && failure.status === 400 && !failure.message.includes("context_too_long")
           && !openWeightReasoningRefused.has(selection.model) && stripOpenWeightReasoning(messages)) {
           openWeightReasoningRefused.add(selection.model);
+          settleFailedReservation(failure);
           console.error(JSON.stringify({ event: "worker.openweight.reasoning_passback_refused", deployment: selection.model, turn: turns }));
           continue;
         }
@@ -7604,19 +7620,7 @@ export async function spawnOpenWeightWorker(
       reason: "capacity_shortfall", deployment: selection.model,
       estimatedTokens: error.estimatedTokens, limitTokens: error.limitTokens!,
     }, args);
-    if (pendingReservation !== undefined) {
-      const unbilled = unbilledCashRefusal(error, azureOpenAi429Unbilled);
-      const recorded = pendingReservation.receipt ?? settleOpenWeightBudget(config, { requestId: pendingReservation.requestId, identity: pendingReservation.identity,
-        ...(unbilled ? { actualUsd: 0, unbilled: true } : {}), atIso: pendingReservation.atIso,
-        reason: error instanceof Error ? error.message : String(error) });
-      const chargedUsd = recorded?.settledUsd ?? pendingReservation.reservation.reservedUsd;
-      budgetSettledUsd += chargedUsd;
-      if (recorded?.settledUsd == null) budgetHeldUsd += pendingReservation.reservation.reservedUsd;
-      promptTokens += pendingReservation.tokens?.input ?? 0;
-      completionTokens += pendingReservation.tokens?.output ?? 0;
-      cacheReadTokens += pendingReservation.tokens?.cacheRead ?? 0;
-      cacheCreationTokens += pendingReservation.tokens?.cacheCreation ?? 0;
-    }
+    settleFailedReservation(error);
     // Preserve the transport/tool failure in the result's stderr + error flags; a failure must not
     // collapse into an ordinary empty worker response for callers or the catch-erasure census.
     return reconcileBoundedProviderAttempt(

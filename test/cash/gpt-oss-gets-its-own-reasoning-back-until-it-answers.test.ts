@@ -86,6 +86,8 @@ test("a refused request that carried reasoning is sent once more without it, and
   assert.equal(result.isError, false);
   assert.equal(result.text, "answered");
   assert.equal(sent.length, 3);
+  assert.ok(result.budgetHeldUsd > 0, "the refused request's reservation stays in the run's held cash");
+  assert.ok(result.costUsd >= result.budgetHeldUsd, "and in its cost");
   assert.equal(assistants(sent[1])[0]?.reasoning, "Need the plan.");
   assert.equal(assistants(sent[2])[0]?.reasoning, undefined, "the retry carries no reasoning");
   assert.deepEqual(assistants(sent[2])[0]?.tool_calls, READ_CALL.tool_calls, "the tool call itself is kept");
