@@ -125,12 +125,13 @@ export function readBoundedProcessCwdCensus(
 ): ProcessCwdCensus {
   const readOwnerPidNs = deps.readOwnerPidNs ?? (deps.readNextPid ? undefined : readOwnerLockPidNs);
   const owner = readOwnerPidNs?.(ownerPath);
-  if (owner && owner.kind !== "absent") {
+  // A lock with no namespace (pre-W1-T14319, off Linux, or unreadable) keeps the census answer,
+  // so the reaper still reaps aged dead-owner debris (W1-T156, W1-T175, W1-T381).
+  if (owner?.kind === "namespace") {
     const ownPidNs = readOwnPidNamespace(deps.readOwnPidNs);
-    const ownerPidNs = owner.kind === "namespace" ? owner.pidNs : null;
     // A process in a sibling PID namespace can be invisible to this /proc.
-    if (ownPidNs !== undefined && ownerPidNs !== ownPidNs) {
-      return { state: "unknown", scanned: 0, reason: "foreign_pid_namespace", ownerPidNs };
+    if (ownPidNs !== undefined && owner.pidNs !== ownPidNs) {
+      return { state: "unknown", scanned: 0, reason: "foreign_pid_namespace", ownerPidNs: owner.pidNs };
     }
   }
 
