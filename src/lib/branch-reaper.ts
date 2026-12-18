@@ -2,13 +2,14 @@
  * The CLI stays in run-task.ts: importing its repoRoot/resolveOwnerRepo/argument plumbing here
  * would create a cycle. Cross-boundary helpers are exported; escapeEre and the run token stay private.
  * Guard the landing family through its owner, isLandingRef, rather than duplicating its pattern. */
+import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { isLandingRef } from "./feedback-landing.js";
 import type { Clock } from "./clock.js";
 import { runStepsSync, step, type Steps } from "./git-push.js";
 
-export type BranchReapExec = (cmd: string, args: string[]) => string | Promise<string>;
+export type BranchReapExec = (cmd: string, args: string[], stdin?: string) => string | Promise<string>;
 
 /** Declared guards (W1-T447) complement the independent name scan: neither suffices alone.
  * Declarations can rot; a scan misses variable-derived names such as LANDING_BRANCH when absent.
@@ -315,6 +316,124 @@ export function tipInMainFor(
   return merged.has(name);
 }
 
+type PullHeadState = "open" | "merged" | "closed" | "unknown";
+
+/** Propagate candidate tips from parents to children in one reverse pass over Git's topological order. */
+function containedTipsByCommit(raw: string, candidates: ReadonlySet<string>): Map<string, ReadonlySet<string>> {
+  const tipsByCommit = new Map<string, ReadonlySet<string>>();
+  for (const line of raw.trimEnd().split("\n").reverse()) {
+    const [sha, ...parents] = line.split(" ");
+    const inherited = parents.map((parent) => tipsByCommit.get(parent)).filter((tips) => tips !== undefined);
+    if (candidates.has(sha)) inherited.push(new Set([sha]));
+    if (inherited.length === 1) tipsByCommit.set(sha, inherited[0]);
+    else if (inherited.length > 1) tipsByCommit.set(sha, new Set(inherited.flatMap((tips) => [...tips])));
+  }
+  return tipsByCommit;
+}
+
+export function* readPullHeadContainmentSteps(
+  runGit: (args: string[], input?: string) => string | Promise<string>,
+  candidates: ReadonlySet<string>,
+  includeMain: boolean,
+  reportError: (why: string) => void,
+): Steps<{ headShas: Map<string, string>; pullsByTip: Map<string, string[]> } | undefined> {
+  const namespace = `refs/rmd-branch-reap/${randomUUID()}`;
+  const list = ["for-each-ref", "--format=%(refname)\t%(objectname)", namespace];
+  let fetched = false;
+  let refs: string | undefined;
+  try {
+    if ((yield* step(() => runGit(["rev-parse", "--is-shallow-repository"]))).trim() === "true") {
+      throw new Error("the checkout is shallow");
+    }
+    yield* step(() => runGit([
+      "fetch", "--quiet", "--atomic", "--no-tags", "--no-write-fetch-head", "--refmap=", "origin",
+      `refs/pull/*/head:${namespace}/*`,
+    ]));
+    fetched = true;
+    refs = yield* step(() => runGit(list));
+    const headShas = new Map<string, string>();
+    for (const line of refs.split("\n")) {
+      const [ref, sha] = line.split("\t");
+      if (ref.startsWith(`${namespace}/`) && sha) headShas.set(ref.slice(namespace.length + 1), sha);
+    }
+    const pullsByTip = new Map<string, string[]>();
+    if (headShas.size > 0) {
+      // Main ancestry is needed only if a candidate tip is already in main and could also be in an open PR.
+      const raw = yield* step(() => runGit([
+        "rev-list", "--topo-order", "--parents", `--glob=${namespace}/*`, ...(includeMain ? [] : ["--not", "origin/main"]),
+      ]));
+      const tipsByCommit = containedTipsByCommit(raw, candidates);
+      for (const [number, sha] of headShas) {
+        for (const tip of tipsByCommit.get(sha) ?? []) {
+          const pulls = pullsByTip.get(tip) ?? [];
+          pulls.push(number);
+          pullsByTip.set(tip, pulls);
+        }
+      }
+    }
+    return { headShas, pullsByTip };
+  } catch (err) {
+    reportError(String(err));
+    return undefined;
+  } finally {
+    if (fetched) {
+      try {
+        const listing = refs ?? (yield* step(() => runGit(list)));
+        const deletes = listing.split("\n").map((line) => line.split("\t")[0])
+          .filter((ref) => ref.startsWith(`${namespace}/`)).map((ref) => `delete ${ref}\n`).join("");
+        if (deletes) yield* step(() => runGit(["update-ref", "--stdin"], deletes));
+      } catch (err) {
+        reportError(`could not clean up ${namespace} (${String(err)})`);
+      }
+    }
+  }
+}
+
+/** Only PRs found by the Git walk need metadata, including PRs older than the name-based window. */
+export function* readContainingPullStatesSteps(
+  exec: BranchReapExec,
+  owner: string,
+  repo: string,
+  pullsByTip: ReadonlyMap<string, readonly string[]>,
+  headShas: ReadonlyMap<string, string>,
+  reportError: (why: string) => void,
+): Steps<Map<string, PullHeadState>> {
+  const numbers = [...new Set([...pullsByTip.values()].flat())].filter((number) => /^[1-9][0-9]*$/.test(number));
+  const states = new Map<string, PullHeadState>();
+  for (let i = 0; i < numbers.length; i += 100) {
+    const batch = numbers.slice(i, i + 100);
+    const fields = batch.map((n) => `pr${n}:pullRequest(number:${n}){state headRefOid}`).join(" ");
+    const query = `query($owner:String!,$repo:String!){repository(owner:$owner,name:$repo){${fields}}}`;
+    try {
+      const raw = yield* step(() => exec("gh", ["api", "graphql", "-f", `query=${query}`, "-f", `owner=${owner}`, "-f", `repo=${repo}`]));
+      type Pull = { state?: string; headRefOid?: string };
+      const result = JSON.parse(raw) as { data?: { repository?: Record<string, Pull | null> } };
+      for (const n of batch) {
+        const pull = result.data?.repository?.[`pr${n}`];
+        const state = pull?.state?.toLowerCase();
+        if (pull?.headRefOid === headShas.get(n) && (state === "open" || state === "merged" || state === "closed")) {
+          states.set(n, state);
+        } else {
+          reportError(`state of pull request #${n} could not be confirmed at its fetched head`);
+        }
+      }
+    } catch (err) {
+      reportError(String(err));
+    }
+  }
+  return states;
+}
+
+export function containingPullState(
+  pulls: readonly string[],
+  states: ReadonlyMap<string, PullHeadState>,
+): PullHeadState {
+  const values = pulls.map((n) => states.get(n) ?? "unknown");
+  if (values.includes("open")) return "open";
+  if (values.includes("unknown")) return "unknown";
+  return values.includes("merged") ? "merged" : "closed";
+}
+
 /** One scan preserves per-branch -l -F unanchored SUBSTRING semantics.
  * Leftmost-longest hits may name a longer neighbor; includes recovers the shorter name. */
 export function readNamedInSource(
@@ -421,7 +540,8 @@ export interface BranchManifestEntry {
   /** `"unknown"` when `git rev-parse` could not resolve the ref — see {@link pruneDeletableBranches}. */
   readonly sha: string;
   /** `planBranchReap`'s own `reasons[name]`: `merged`, `merged_squash_patch_id_differs`,
-   *  `closed_unmerged`, `tip_in_main` or `patch_id_equivalent`. */
+   *  `closed_unmerged`, `tip_in_main` or `patch_id_equivalent`. Containment supplies
+   *  `merged_via_pr` and `closed_via_pr` for branches without a PR by name. */
   readonly reason: string;
 }
 
@@ -429,6 +549,10 @@ export interface BranchManifestEntry {
  * A just-pushed run branch cut from main looks identical to an abandoned ref. withholdActiveBranches
  * must age-gate these reasons; merged/closed PR evidence needs no age gate. */
 export const NO_PR_EVIDENCE_REASONS: readonly string[] = ["tip_in_main", "patch_id_equivalent"];
+
+export function isViaPrReapReason(reason: string): boolean {
+  return reason === "merged_via_pr" || reason === "closed_via_pr";
+}
 
 /** Cheap `git ls-remote` fingerprints trigger the expensive classifier on first use, branch-set
  * change, or this bound; keeping the policy here gives every repo target one tested cadence. */
@@ -569,7 +693,9 @@ export function* pruneDeletableBranchesSteps(
   for (let i = 0; i < deletable.length; i += chunkSize) {
     const chunk = deletable.slice(i, i + chunkSize);
     try {
-      yield* pushOriginSteps(exec, [], ["--delete", ...chunk.map((e) => e.name)]);
+      const leases = chunk.filter((e) => isViaPrReapReason(e.reason))
+        .map((e) => `--force-with-lease=refs/heads/${e.name}:${e.sha}`);
+      yield* pushOriginSteps(exec, leases.length ? ["--atomic", ...leases] : [], ["--delete", ...chunk.map((e) => e.name)]);
       for (const e of chunk) deleted.push(e.name);
     } catch (err) {
       // The whole chunk survives: git applies a rejected push atomically per invocation, so naming
@@ -595,13 +721,17 @@ export interface ActiveBranchScreen {
 /** Final screen at PRUNE time: only remove from planBranchReap's set, never reclassify.
  * Re-read open PR heads independently of the fold: a PR may open after classification, and
  * W1-T3020 fixed reused names where merged once outranked open. Withhold any open head.
- * For NO_PR_EVIDENCE_REASONS, withhold recent OR unreadable ages: no PR yet is not no PR ever.
- * Merged/closed PRs are decisive about completed work and are not age-gated. */
+ * Withhold recent or unreadable ages when the branch has no PR by name.
+ * Containment also requires a fresh open-head check and a readable, clear claim screen. */
 export function withholdActiveBranches(
   manifest: readonly BranchManifestEntry[],
   openPrHeads: ReadonlySet<string>,
   tipAgeMs: (name: string) => number | undefined,
-  opts: { readonly minNoPrEvidenceAgeMs?: number } = {},
+  opts: {
+    readonly minNoPrEvidenceAgeMs?: number;
+    readonly blockedByOpenContainment?: (name: string) => string | undefined;
+    readonly viaPrClaimBlocked?: (name: string) => boolean;
+  } = {},
 ): ActiveBranchScreen {
   // A day. A dispatched build is bounded well under it, so this withholds an in-flight branch for
   // its whole life while costing a finished one only a later run of the same verb.
@@ -614,7 +744,17 @@ export function withholdActiveBranches(
       withheld.push({ name: entry.name, reason: "an open pull request is on this head right now" });
       continue;
     }
-    if (NO_PR_EVIDENCE_REASONS.includes(entry.reason)) {
+    const containmentBlock = opts.blockedByOpenContainment?.(entry.name);
+    if (containmentBlock !== undefined) {
+      withheld.push({ name: entry.name, reason: containmentBlock });
+      continue;
+    }
+    const viaPr = isViaPrReapReason(entry.reason);
+    if (viaPr && opts.viaPrClaimBlocked?.(entry.name)) {
+      withheld.push({ name: entry.name, reason: "a live dispatch claim cannot be ruled out" });
+      continue;
+    }
+    if (viaPr || NO_PR_EVIDENCE_REASONS.includes(entry.reason)) {
       const age = tipAgeMs(entry.name);
       if (age === undefined) {
         withheld.push({

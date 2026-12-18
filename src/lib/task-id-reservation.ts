@@ -1306,10 +1306,14 @@ export function parsePrefixedTaskId(id: string): { prefix: string; n: number } |
   return m ? { prefix: m[1], n: Number(m[2]) } : null;
 }
 
-/** Every allocatable `<prefix>-T<n>` the texts mention; `prefix` comes from {@link parsePrefixedTaskId}, so holds no regex metacharacter. */
+/** Mentions strictly below the bound; sentinel prose starts AT the bound.
+ * Keep this exclusion local to mention scanning: reserveRemoteSteps still permits the final
+ * allocatable id and checks collisions against its ref before claiming it.
+ * `prefix` comes from {@link parsePrefixedTaskId}, so holds no regex metacharacter. */
 export function prefixedTaskIdsIn(texts: readonly string[], prefix: string): number[] {
   const re = new RegExp(`(?<![A-Za-z0-9])${prefix}-T([0-9]+)(?![A-Za-z0-9])`, "g");
-  return texts.flatMap((t) => [...t.matchAll(re)].map((m) => Number(m[1]))).filter(isAllocatableTaskId);
+  return texts.flatMap((t) => [...t.matchAll(re)].map((m) => Number(m[1])))
+    .filter((n) => isAllocatableTaskId(n) && n < MAX_ALLOCATABLE_TASK_ID);
 }
 
 /** The walk starts above the target's plan and refs/rmd-id/ texts; `idFor` skips the default reservedFloor. */
