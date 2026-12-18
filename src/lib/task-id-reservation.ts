@@ -1306,7 +1306,9 @@ export function parsePrefixedTaskId(id: string): { prefix: string; n: number } |
   return m ? { prefix: m[1], n: Number(m[2]) } : null;
 }
 
-/** Mentions below the bound; sentinel prose starts AT the bound, while reservations keep their inclusive limit.
+/** Mentions strictly below the bound; sentinel prose starts AT the bound.
+ * Keep this exclusion local to mention scanning: reserveRemoteSteps still permits the final
+ * allocatable id and checks collisions against its ref before claiming it.
  * `prefix` comes from {@link parsePrefixedTaskId}, so holds no regex metacharacter. */
 export function prefixedTaskIdsIn(texts: readonly string[], prefix: string): number[] {
   const re = new RegExp(`(?<![A-Za-z0-9])${prefix}-T([0-9]+)(?![A-Za-z0-9])`, "g");
