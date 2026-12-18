@@ -6,7 +6,8 @@ import { test, type TestContext } from "node:test";
 import { taskShapeCovariates } from "#src/lib/benchmark-run.js";
 import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
 import { loadMounts, mountsPath, resolveMountForClass } from "#src/lib/mounts.js";
-import { runTask } from "#src/run-task.js";
+// The shared run-task seam: the reach ratchet admits no new direct importer of src/run-task.ts.
+import { runTask } from "#test/helpers/run-task-test.js";
 import { fakeGitHub } from "#test/helpers/fake-github.js";
 import { originWithClone } from "#test/helpers/git-repo.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
