@@ -5,8 +5,9 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { DECLARED_BRANCH_GUARDS } from "#src/lib/branch-reaper.js";
 import { hostWorktreeGit } from "#src/lib/worktree-git.js";
-import { reapBranchesCommand, reapBranchesCommandAsync } from "#src/run-task.js";
 import { GIT_REPO_FIXTURE_IDENTITY, gitRepo } from "#test/helpers/git-repo.js";
+// The shared run-task seam: the reach ratchet admits no new direct importer of src/run-task.ts.
+import { reapBranchesCommand, reapBranchesCommandAsync } from "#test/helpers/run-task-test.js";
 
 const claimedTask = "W1-T999999";
 const claimedBranch = `run-${claimedTask}-1700000000000`;
