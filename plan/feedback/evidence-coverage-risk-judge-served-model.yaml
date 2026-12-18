@@ -16,10 +16,24 @@ raw: >-
   gardener updates this entry in place while the gap persists.
 attachments: []
 origin: cli
-status: new
+status: proposed
 reply_to: null
 proposal_pr: null
-summary: null
+summary:
+  headline: Rule on missing served-model evidence
+  what_happened: Only 230 of 1,224 joined risk-judge calls recorded `servedModel`
+    in the last seven days, or 18.8% against a 90% floor. The gap was first seen
+    on November 8, 2026, and this follow-up does not gate PRs or block work.
+  decision: Restore `servedModel` at the risk-judge ledger write site, or record
+    why this lane legitimately lacks the field.
+  options:
+    - label: Restore the field
+      consequence: Record `servedModel` for risk-judge calls and close the coverage gap.
+      intent: approve
+    - label: Record a justified exception
+      consequence: Document why risk-judge calls legitimately lack `servedModel`.
+      intent: reframe
 expansion: null
 submission_key: null
 thread_id: null
+answered_by: null
