@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import type { Config } from "#src/lib/config.js";
@@ -192,7 +192,8 @@ test("the sweep records product discovery failures before dispatching a review",
   });
   openPull(1, { lane: true });
   await sweep();
-  chmodSync(productState, 0o644);
+  unlinkSync(productState);
+  mkdirSync(productState);
   await sweep();
   assert.deepEqual(posted, []);
   assert.match(JSON.stringify(errors[0]), /product pull listing unavailable/);
