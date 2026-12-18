@@ -23821,12 +23821,13 @@ async function retroCommand(
   );
   // W1-T13861: after staging and expiry, the fleet runs at most one staged draft's held-out eval, once per text and
   // inside the existing spend limits, so the Inbox shows a verdict. A throw is printed and never fails the retro.
-  // W1-T13946: a retro that has yielded starts no eval and its worker spawns; the next boundary covers the eval itself.
   if (retroYielded("pre-start:followups", runId)) return 1;
+  const retroSkillEvalYield = opts.recycleYield;
   const skillEvalInput = skillEvalProductionInput(checkoutRoot, workerBoundaryStack.harnessRevision, readUsageSnapshotPreferSdk,
-    { loadConfig: () => config });
+    { loadConfig: () => config, signal: retroSkillEvalYield });
   await reportSkillEvalAuto(() => autoEvaluateSkillDrafts(skillEvalInput,
     (proposalId, approval, runId) => evaluateStagedSkillDraft(proposalId, approval, skillEvalInput, runId)), say);
+  if (retroYielded("pre-start:skill-eval", runId)) return 1;
   // W1-T2601: THE RETIREMENT ARM'S ONE CALL SITE. `retireSettledFollowups` (lib/retro.ts) shipped
   // with W1-T2563, tested, and with ZERO production callers — the producer above was wired and its
   // counterpart was not, so the registry could only ever GROW. MEASURED 2026-09-01: 351 proposals,
