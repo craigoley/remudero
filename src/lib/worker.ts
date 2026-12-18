@@ -8525,7 +8525,7 @@ function* worktreeReapPass(
   const branchIsLiveUpstream = opts.branchIsLiveUpstream ?? defaultBranchIsLiveUpstream;
   const newestActivity = opts.newestActivity ?? ((d: string) => newestActivityMs(d));
   const processCwdCensus = opts.processCwdCensus
-    ?? ((path: string) => readBoundedProcessCwdCensus(path, { skipNamespaceInit: true }));
+    ?? ((path: string) => readBoundedProcessCwdCensus(path, { skipNamespaceInit: true, readOwnPidNs: () => ownPidNs }));
   const dryRun = opts.dryRun ?? false;
   const reaped: string[] = [];
   const reapedLocks: string[] = [];
