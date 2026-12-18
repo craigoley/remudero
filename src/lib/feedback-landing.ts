@@ -24,9 +24,12 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
+import { fileURLToPath } from "node:url";
 import { parse as parseYaml } from "yaml";
 import { assertLiveWriteAllowed } from "./live-write-guard.js";
+import { childEntryArgv } from "./child-entry-argv.js";
 import { systemClock, type Clock } from "./clock.js";
+import { budgetedSpawn, killBudgetLeftovers } from "./in-tree-budget.js";
 import { releaseTaskIdReservationAsync, type ReservationReleaseOutcome } from "./task-id-release.js";
 import { reservationHolderBranch, taskIdReservationRef } from "./task-id-reservation.js";
 import { loadPlanFromYaml } from "./plan.js";
@@ -3031,10 +3034,86 @@ function landingWaitChanged(stateRoot: string, branch: string, state: Record<str
 
 /** As W1-T5531: a red is main's when every failing check reads the plan tree and fails on main alone too. */
 function taskFileRedIsMainCaused(failures: PlanPrPreflightResult["failures"], base: PlanPrPreflightResult["failures"]): boolean {
-  return failures.length > 0 && failures.every((f) => (f.check === "lint-plan" || f.check === "shard-census") && base.some((b) => b.check === f.check));
+  return readsOnlyPlanTree(failures) && failures.every((f) => base.some((b) => b.check === f.check));
+}
+const readsOnlyPlanTree = (failures: PlanPrPreflightResult["failures"]): boolean =>
+  failures.length > 0 && failures.every((f) => f.check === "lint-plan" || f.check === "shard-census");
+
+/** W1-T16838: a preflight verdict on task files, after a red main shares was settled by linting the landing's own records. */
+interface TaskFilesVerdict extends PlanPrPreflightResult {
+  /** The red was main's alone: the checks that failed there, at that main. */
+  mainRedPassed?: { main_sha: string; checks: string[] };
+  /** `failures` are the landing's own records'; `onMain` when main's copies of them already fail as much. */
+  ownRecordsRed?: { onMain: boolean };
+  /** Why the own records could not be linted; the red is then decided as before. */
+  ownLintUnread?: string;
+}
+type OwnRecordLint = { ran: true; failures: PlanPrPreflightResult["failures"]; onMain?: boolean } | { ran: false; reason: string };
+
+/**
+ * W1-T16838: read a changed-record plan lint's report. A `N violation(s)` row names a record this commit changed; any
+ * other red row (a record both plans hold, plan/policy.yaml) is main's, and the landing's only when it names one of `ids`.
+ */
+export function ownRecordLintOf(status: number | null, output: string, ids: ReadonlySet<string>): OwnRecordLint {
+  const lines = output.split(/\r?\n/);
+  const ran = lines.some((l) => /rmd lint-plan: \d+ task\(s\) checked/.test(l));
+  if (ran && status === 0) return { ran: true, failures: [] };
+  if (!ran || status !== 1 || !lines.some((l) => l.startsWith("✗ "))) {
+    return { ran: false, reason: lines.find((l) => l.startsWith("### rmd lint-plan:")) ?? `lint-plan exited ${status} with no result it could name` };
+  }
+  const own: string[] = [];
+  const named = new Set<string>();
+  let inOwn = false;
+  let onMain = true;
+  for (const line of lines) {
+    const id = /^✗ ([^\s:]+):/.exec(line)?.[1];
+    if (line.startsWith("✗ ")) {
+      const count = /: (\d+) violation\(s\)(?: \((\d+) pre-existing on base)?/.exec(line);
+      inOwn = id !== undefined && (ids.has(id) || count !== null);
+      if (inOwn) named.add(id!);
+      if (count !== null && Number(count[2] ?? 0) < Number(count[1])) onMain = false;
+    } else if (!line.startsWith("    [")) inOwn = false;
+    if (inOwn) own.push(line.trim());
+  }
+  if (own.length === 0) return { ran: true, failures: [] };
+  return { ran: true, failures: [{ check: "lint-plan", firstLine: own[0]!, lines: own, task_ids: [...named] }], onMain };
 }
 
-const greenTaskFileTrees = new Set<string>();
+/**
+ * W1-T16838: the plan lint the review runs (run-task's lintPlanForReview, which this module cannot import), on the
+ * records `commitSha` changes against its parent `baseSha`. The preflight's own driver materializes the tree and
+ * selects the code root, with every check but the lint stubbed green.
+ */
+async function lintOwnRecordsAsync(root: string, commitSha: string, baseSha: string, ids: ReadonlySet<string>): Promise<OwnRecordLint> {
+  let lint: OwnRecordLint | undefined;
+  const green = { status: 0, output: "" };
+  const harnessRoot = fileURLToPath(new URL("../../", import.meta.url));
+  const tree = await planPrPreflightAtCommitAsync(root, commitSha, { title: TASK_FILES_LANDING_PR_TITLE, body: "" }, {
+    lintPlan: async (cwd, budgetMs, codeRoot) => {
+      const { argv } = childEntryArgv(harnessRoot, "run-task", "src/run-task.ts", [
+        "lint-plan", "--base", baseSha, "--offline", "--repo-root", cwd,
+        ...(codeRoot === undefined ? [] : ["--code-root", codeRoot]),
+      ]);
+      const run = execFileAsync(process.execPath, argv, {
+        cwd: harnessRoot, encoding: "utf8", maxBuffer: 1 << 26, env: { ...process.env, RMD_SELF_SYNC_DONE: "1" }, ...budgetedSpawn(budgetMs),
+      });
+      const exit = await run.then(
+        (r) => ({ status: 0, output: `${r.stdout}\n${r.stderr}` }),
+        (e: { code?: unknown; stdout?: string; stderr?: string }) => {
+          killBudgetLeftovers(run.child.pid);
+          return { status: typeof e.code === "number" ? e.code : null, output: `${e.stdout ?? ""}\n${e.stderr ?? ""}` };
+        },
+      );
+      // The tree's path is new on each pass; a waiting row that names it would repeat for one unchanged cause.
+      lint = ownRecordLintOf(exit.status, exit.output.replaceAll(cwd, "."), ids);
+      return green;
+    },
+    taskIdExistence: async () => green, checkProof: async () => 0, shardCensus: async () => green,
+  });
+  return lint ?? { ran: false, reason: [...tree.unreadable, ...(tree.timedOut ?? [])][0]?.firstLine ?? "the lint did not start" };
+}
+
+const greenTaskFileTrees = new Map<string, TaskFilesVerdict>();
 
 /**
  * W1-T13987: a refusal the record's own bytes earned. The tree a preflight reads includes main, so a merge or a
@@ -3288,36 +3367,64 @@ function* taskFilesLandingSteps(
       )).trim();
     };
     type Tested = { relPath: string; blob: string; claim: string; proof: string };
-    const verdictOf = function* (files: readonly Tested[]): Generator<LandingAsk, PlanPrPreflightResult, AskReply> {
+    const verdictOf = function* (files: readonly Tested[]): Generator<LandingAsk, TaskFilesVerdict, AskReply> {
       const treeSha = yield* treeOf(files);
       const body = taskFilesPrBody(files);
       // W1-T16849: the verdict judges the body's proofs as well as the tree, so it is known only for both.
       const key = `${treeSha}\n${body}`;
-      if (greenTaskFileTrees.has(key)) return { ok: true, failures: [], unreadable: [] };
+      const green = greenTaskFileTrees.get(key);
+      if (green) return green;
       const known = refusedPlanPrTrees.get(key);
-      if (known) return known;
       const commitSha = yield* commitOf(treeSha, files.map((f) => f.relPath));
-      const verdict = (yield { commitSha, pr: { title: kind.prTitle, body, headRef: kind.branch } }) as PlanPrPreflightResult;
-      planPrPreflightAllows(verdict, { lane, branch: kind.branch, log: opts.log });
-      if (!verdict.ok) refusedPlanPrTrees.set(key, verdict);
-      else if (verdict.timedOut === undefined) {
+      let verdict: TaskFilesVerdict = known ?? (yield { commitSha, pr: { title: kind.prTitle, body, headRef: kind.branch } }) as PlanPrPreflightResult;
+      if (!known) planPrPreflightAllows(verdict, { lane, branch: kind.branch, log: opts.log });
+      if (!verdict.ok) {
+        refusedPlanPrTrees.set(key, verdict);
+        verdict = yield* settleMainRed(verdict, commitSha, files);
+      }
+      if (verdict.ok && verdict.timedOut === undefined) {
         if (greenTaskFileTrees.size > 256) greenTaskFileTrees.clear();
-        greenTaskFileTrees.add(key);
+        greenTaskFileTrees.set(key, verdict);
       }
       return verdict;
     };
-    /** Whether main alone has the same red. A probe that cannot run leaves the red the file's own, and says why. */
-    const mainProbeOf = function* (failures: PlanPrPreflightResult["failures"]): Generator<LandingAsk, { mainRed: boolean; mainRedProbeError?: string; base?: PlanPrPreflightResult }, AskReply> {
+    /** W1-T16838: a red main shares holds a landing only while one of the landing's own records fails the review's lint. */
+    const settleMainRed = function* (verdict: PlanPrPreflightResult, commitSha: string, files: readonly Tested[]): Generator<LandingAsk, TaskFilesVerdict, AskReply> {
+      if (!readsOnlyPlanTree(verdict.failures) || !(yield* mainProbeOf(verdict)).mainRed) return verdict;
+      const main_sha = yield* freshMain();
+      let lint: OwnRecordLint;
       try {
-        const onBase = (yield { commitSha: yield* freshMain(), pr: { title: kind.prTitle, body: taskFilesPrBody([]) } }) as PlanPrPreflightResult;
-        return { mainRed: taskFileRedIsMainCaused(failures, onBase.failures), base: onBase };
+        const ids = new Set<string>();
+        for (const f of files) for (const m of (yield* net.git(["cat-file", "blob", f.blob])).matchAll(/^\s*(?:-\s+)?id:\s*["']?([A-Z][A-Z0-9]*-T\d+[A-Za-z]?)["']?\s*$/gm)) ids.add(m[1]!);
+        lint = JSON.parse((yield {
+          run: () => { throw new Error("the task-file landing lints its own records only under the async driver"); },
+          runAsync: async () => JSON.stringify(await lintOwnRecordsAsync(root, commitSha, main_sha, ids)),
+        }) as string) as OwnRecordLint;
+      } catch (e) {
+        const reason = String((e as Error)?.message ?? e);
+        lint = { ran: false, reason };
+      }
+      if (!lint.ran) return { ...verdict, ownLintUnread: lint.reason };
+      if (lint.failures.length > 0) return { ...verdict, failures: lint.failures, ownRecordsRed: { onMain: lint.onMain === true } };
+      return { ...verdict, ok: true, failures: [], mainRedPassed: { main_sha, checks: verdict.failures.map((f) => f.check) } };
+    };
+    /** Main's own preflight, kept for this call: one red landing asks about the same main once for each file. */
+    let mainPreflight: { sha: string; onBase: PlanPrPreflightResult } | undefined;
+    /** Whether main alone has the same red. A probe that cannot run leaves the red the file's own, and says why. */
+    const mainProbeOf = function* (verdict: TaskFilesVerdict): Generator<LandingAsk, { mainRed: boolean; mainRedProbeError?: string; base?: PlanPrPreflightResult }, AskReply> {
+      try {
+        const sha = yield* freshMain();
+        const onBase = mainPreflight?.sha === sha ? mainPreflight.onBase
+          : (yield { commitSha: sha, pr: { title: kind.prTitle, body: taskFilesPrBody([]) } }) as PlanPrPreflightResult;
+        if (onBase.timedOut === undefined) mainPreflight = { sha, onBase };
+        return { mainRed: verdict.ownRecordsRed?.onMain ?? taskFileRedIsMainCaused(verdict.failures, onBase.failures), base: onBase };
       } catch (e) {
         const reason = String((e as Error)?.message ?? e);
         return { mainRed: false, mainRedProbeError: reason };
       }
     };
-    const mainRedOf = function* (failures: PlanPrPreflightResult["failures"]): Generator<LandingAsk, { mainRed: boolean; mainRedProbeError?: string }, AskReply> {
-      const { mainRed, mainRedProbeError } = yield* mainProbeOf(failures);
+    const mainRedOf = function* (verdict: TaskFilesVerdict): Generator<LandingAsk, { mainRed: boolean; mainRedProbeError?: string }, AskReply> {
+      const { mainRed, mainRedProbeError } = yield* mainProbeOf(verdict);
       return mainRedProbeError === undefined ? { mainRed } : { mainRed, mainRedProbeError };
     };
     const refusalText = (failures: PlanPrPreflightResult["failures"]): string =>
@@ -3389,7 +3496,7 @@ function* taskFilesLandingSteps(
         continue;
       }
       if (!verdict.ok) {
-        refusal(refusalText(verdict.failures), { failures: verdict.failures, ...yield* mainRedOf(verdict.failures) });
+        refusal(refusalText(verdict.failures), { failures: verdict.failures, ...yield* mainRedOf(verdict) });
         continue;
       }
       if (conflicts()) {
@@ -3463,7 +3570,7 @@ function* taskFilesLandingSteps(
       }
       const verdict = yield* verdictOf([{ relPath, blob, claim, proof }]);
       if (!verdict.ok) {
-        const { base, ...probe } = yield* mainProbeOf(verdict.failures);
+        const { base, ...probe } = yield* mainProbeOf(verdict);
         const rules = verdict.timedOut !== undefined || verdict.unreadable.length > 0 || probe.mainRed || base === undefined || base.timedOut !== undefined
           ? undefined : recordIntrinsicRules(verdict.failures, { content, proof }, base.failures);
         if (rules !== undefined) {
@@ -3745,6 +3852,7 @@ function* taskFilesLandingSteps(
     if (!verdict.ok) {
       const green: typeof batch = [];
       let mainRed = false;
+      let unread = "";
       const tested = new Set<string>();
       for (const file of batch) {
         if (tested.has(file.relPath)) continue;
@@ -3756,13 +3864,15 @@ function* taskFilesLandingSteps(
           if (alone.timedOut === undefined) green.push(...unit);
           continue;
         }
-        const probe = yield* mainRedOf(alone.failures);
-        if (probe.mainRed) mainRed = true;
-        else for (const member of unit) {
+        const probe = yield* mainRedOf(alone);
+        if (probe.mainRed && alone.ownRecordsRed === undefined) {
+          mainRed = true;
+          if (alone.ownLintUnread !== undefined) unread = `; its own records could not be linted: ${alone.ownLintUnread}`;
+        } else for (const member of unit) {
           yield* setAside(member, { reason: refusalText(alone.failures), failures: alone.failures, mainSha: yield* freshMain(), ...probe }, member.baseBlob);
         }
       }
-      if (mainRed) return hold(`origin/main is red at ${yield* freshMain()}, so no file was set aside and the landing waits for main to move`);
+      if (mainRed) return hold(`origin/main is red at ${yield* freshMain()}, so no file was set aside and the landing waits for main to move${unread}`);
       if (green.length === 0) return yield* nothingToRebuild();
       if (green.length === batch.length) return hold(`each file passes the plan preflight alone and the batch fails: ${refusalText(verdict.failures)}`);
       landing = green;
@@ -3811,6 +3921,7 @@ function* taskFilesLandingSteps(
     result.landed = paths;
     opts.log?.("task_files_landing.opened", {
       branch: kind.branch, pr_url: prUrl, files: paths, pushed: result.pushed,
+      ...(verdict.mainRedPassed === undefined ? {} : { main_red_passed: verdict.mainRedPassed }),
       ...(rebuilding === undefined ? {} : { rebuilt: {
         head_sha: rebuilding.headRefOid, checks: rebuilding.checks, failing_checks: rebuilding.failing,
         ...(retryMissingChecks ? { reason: rebuilding.missingChecksReason } : {}),
