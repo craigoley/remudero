@@ -120,3 +120,123 @@ the notice, heal, and escalation behavior.
 [`readQueueJudgeAnswer`](../../src/lib/queue-judge-gardener.ts#L412) ·
 [`gardenFailureObserver`](../../src/run-task.ts#L28700) ·
 [Parent pass ledger writer](../../src/lib/garden-registry.ts#L586)
+
+## DEC-06 SELECTOR — date discrepancy and evidence coverage
+
+Rechecked on December 18 at `7baccce2e1c0cecaa06266844b56370bfcf14d96`.
+Local `origin/main` was `e3410070517272a9bab843a9ccf76462b29d9b38`, one commit ahead;
+its copy of this document was identical. The three DEC-06 section markers were absent.
+The task contract supplied to this worker has no file:line citations and no checkout
+task record; the historical filing below is independently readable in git.
+
+**Result: the identifiable 22-row cohort is the November cohort above. A separate
+December 6 cohort of 22 has not been established.** GitHub's PR API reports that
+[#21730](https://github.com/craigoley/remudero/pull/21730) opened December 5 at
+`02:10:40Z`, closed December 6 at `06:45:25Z`, and did not merge. Its body repeats
+the 22-row task title. The [closure comment](https://github.com/craigoley/remudero/pull/21730#issuecomment-7453193603)
+says the task was retired; it supplies no new ledger selector or measurement cutoff.
+Its [last review](https://github.com/craigoley/remudero/pull/21730#issuecomment-7450673636)
+records an unmet recurrence criterion despite a passing proof execution. Neither
+closing the PR nor passing that proof establishes that the producers recovered.
+
+The original selector is recoverable from
+`66a4746443b5f9b235546b49017c9ff79c4baa9b:plan/tasks.d/W1-T12435-scout-gardener-overseer-escalated.yaml`:
+`origin: scout:gardener_overseer.escalated`, with 7 older-half and 15 newer-half rows.
+At that same commit, `src/lib/scout-gardener.ts` exports `scoutSymptoms` and
+`SCOUT_WINDOW_MS = 7 * 24 * 3_600_000`. For this step, the selector accepts finite
+row timestamps in `[cutoff - 7 days, cutoff]`, splits at `cutoff - 3.5 days`
+(equality belongs to the newer half), and requires `older > 0 && newer >= older`.
+Current `scoutSymptoms` additionally excludes `gardener_origin.name === "scout"`;
+that exclusion was absent in the filing revision. Do not silently substitute the
+current selector for the historical one.
+
+The filing PR's `created_at`, independently retrieved from GitHub, confirms
+`2026-11-12T20:21:11Z`. The exact scout cutoff remains unavailable. The interval of
+cutoffs and the 22 members reported above are inherited from the prior export replay,
+not a new replay in this worker. December 6 `06:45:25Z` is a closure timestamp,
+not a recovered measurement cutoff. No December 6 seven-day window was selected here.
+
+| Evidence surface | Coverage checked this run | Positive control and limitation |
+| --- | --- | --- |
+| Checkout and local main | Read this document at both named SHAs; read the original filing and selector with `git show`. | The filing contains the exact step and 7/15 split; `git grep` finds W1-T16254 in this document. These controls establish readable repository evidence, not readable ledger history. |
+| GitHub | Read PRs #18203, #21730 and #22502; read all 21 issue bodies and their first comments pages with `per_page=100`. Each returned only 1–4 comments. | #17298 comment 6738457217 names the repeated delivery and run, and comment 6740824629 reports recovery. The original filing and December closure agree across git and GitHub. |
+| Original ledger export | `W1-T16254.ledger.ndjson` and its manifest were not supplied in this checkout. | The preceding report records 74 selected rows, 1 live / 0 plain / 498 gzip sources, 0 unread archives, and newest matching row December 14. Those are prior reported measurements, not freshly verified source coverage or a positive control for this run. |
+| Live ledger union | Not accessed: worker policy excludes the host state directory. Live, plain-archive and gzip-archive counts and newest timestamp are unmeasured here. | No live-ledger positive control was possible. This is unavailable evidence, not zero matching rows or zero unread archives. |
+
+The [separate December 9–16 census](../audits/scout-trailing-window-census.md)
+reports 3/2 overseer rows, not 22. Its different window cannot settle a December 6
+count. Recovering any distinct December 6 measurement still requires its original
+selector/cutoff and an authorized export with per-form source counts, unread paths,
+newest timestamp, and a known matching row. The accessible evidence does not justify
+inventing that cohort or relabelling November timestamps.
+
+## DEC-06 ROW ATTRIBUTION — all 22 identifiable rows
+
+The existing row table supplies escalation timestamps, recorded producer names,
+failure patterns and episode evidence. The following join adds independently read
+producer-run identities and recovery records for every one of those rows. Run suffixes
+abbreviate `GARDEN-overseer-`; they identify the observing overseer, not the failing
+child process. Issue bodies report the notice/heal/persistence sequence and name
+`<gardener>.gardener_failed` / `<gardener>.scorecard` as the underlying history.
+Those raw producer rows, child stderr, and per-row noticed/healed/cleared ledger
+records were unavailable. Thus exit 1 is a reported producer failure, not a diagnosed
+root cause; silence alone does not prove a producer crashed.
+
+All recovery timestamps below are UTC in 2026, as reported by the linked comment.
+They establish what the observer reported, not that its heal caused the recovery.
+
+| Export line | Issue / observing run suffix | Recovery evidence |
+| ---: | --- | --- |
+| 4 | [#17026](https://github.com/craigoley/remudero/issues/17026) / `1793957221049` | [11-06 12:51:58.986Z](https://github.com/craigoley/remudero/issues/17026#issuecomment-6687651503) |
+| 5 | [#17113](https://github.com/craigoley/remudero/issues/17113) / `1794013653640` | [11-07 07:29:27.684Z](https://github.com/craigoley/remudero/issues/17113#issuecomment-6704690627) |
+| 6 | [#17126](https://github.com/craigoley/remudero/issues/17126) / `1794021598500` | [No gate episode in state written 11-09 03:46:10.462Z; no passing timestamp](https://github.com/craigoley/remudero/issues/17126#issuecomment-6731770601) |
+| 7 | [#17136](https://github.com/craigoley/remudero/issues/17136) / `1794028559077` | [11-07 07:41:10.587Z](https://github.com/craigoley/remudero/issues/17136#issuecomment-6704087049) |
+| 8 | [#17298](https://github.com/craigoley/remudero/issues/17298) / `1794113129053` | [11-09 12:16:00.814Z; shared issue closure, first episode recovery unobserved](https://github.com/craigoley/remudero/issues/17298#issuecomment-6740824629) |
+| 9 | [#17451](https://github.com/craigoley/remudero/issues/17451) / `1794180795031` | [11-09 05:56:22.920Z](https://github.com/craigoley/remudero/issues/17451#issuecomment-6736610602) |
+| 10 | [#17452](https://github.com/craigoley/remudero/issues/17452) / `1794180795031` | [11-09 12:16:00.786Z](https://github.com/craigoley/remudero/issues/17452#issuecomment-6746963011) |
+| 11 | [#17298](https://github.com/craigoley/remudero/issues/17298) / `1794222268794` | [11-09 12:16:00.814Z](https://github.com/craigoley/remudero/issues/17298#issuecomment-6740824629) |
+| 12 | [#17506](https://github.com/craigoley/remudero/issues/17506) / `1794222268794` | [11-09 09:55:03.087Z; predates escalation](https://github.com/craigoley/remudero/issues/17506#issuecomment-6783501477) |
+| 13 | [#17560](https://github.com/craigoley/remudero/issues/17560) / `1794259013087` | [11-10 00:19:37.998Z](https://github.com/craigoley/remudero/issues/17560#issuecomment-6767542980) |
+| 16 | [#17570](https://github.com/craigoley/remudero/issues/17570) / `1794271039026` | [11-10 01:11:51.384Z](https://github.com/craigoley/remudero/issues/17570#issuecomment-6782072574) |
+| 17 | [#17572](https://github.com/craigoley/remudero/issues/17572) / `1794271039026` | [11-10 01:01:46.504Z](https://github.com/craigoley/remudero/issues/17572#issuecomment-6775721528) |
+| 18 | [#17573](https://github.com/craigoley/remudero/issues/17573) / `1794271039026` | [11-09 17:53:52.584Z; predates escalation](https://github.com/craigoley/remudero/issues/17573#issuecomment-6758188411) |
+| 19 | [#17589](https://github.com/craigoley/remudero/issues/17589) / `1794281243122` | [11-10 14:17:09.560Z](https://github.com/craigoley/remudero/issues/17589#issuecomment-6772788153) |
+| 14 | [#17643](https://github.com/craigoley/remudero/issues/17643) / `1794313981675` | [11-11 07:46:57.051Z](https://github.com/craigoley/remudero/issues/17643#issuecomment-6791512639) |
+| 15 | [#17670](https://github.com/craigoley/remudero/issues/17670) / `1794327680896` | [11-11 07:46:57.051Z](https://github.com/craigoley/remudero/issues/17670#issuecomment-6790401910) |
+| 20 | [#17873](https://github.com/craigoley/remudero/issues/17873) / `1794383701961` | [11-11 07:49:02.878Z](https://github.com/craigoley/remudero/issues/17873#issuecomment-6800653456) |
+| 21 | [#17975](https://github.com/craigoley/remudero/issues/17975) / `1794417012050` | [11-12 01:58:23.648Z](https://github.com/craigoley/remudero/issues/17975#issuecomment-6812397789) |
+| 22 | [#17983](https://github.com/craigoley/remudero/issues/17983) / `1794419965451` | [11-11 18:41:48.221Z](https://github.com/craigoley/remudero/issues/17983#issuecomment-6809982460) |
+| 23 | [#17984](https://github.com/craigoley/remudero/issues/17984) / `1794419965451` | [11-11 20:44:30.358Z](https://github.com/craigoley/remudero/issues/17984#issuecomment-6806718854) |
+| 24 | [#18044](https://github.com/craigoley/remudero/issues/18044) / `1794447747363` | [11-12 01:58:23.648Z](https://github.com/craigoley/remudero/issues/18044#issuecomment-6813682796) |
+| 25 | [#18190](https://github.com/craigoley/remudero/issues/18190) / `1794504733379` | [11-13 07:37:11.526Z](https://github.com/craigoley/remudero/issues/18190#issuecomment-6847140381) |
+
+Twenty-one rows have a passing-scorecard closure comment; two rows share the
+same #17298 comment, so these are 20 distinct passing comments. The remaining row
+(line 6, gate) has only an issue-revalidation closure based on absent episode state.
+Line 8 has no independently observed recovery before line 11's repeated delivery.
+For lines 12 (redesign) and 18 (hot-file), the reported passing times precede the
+escalation times. They cannot prove a later recovery or bound outage duration.
+The current overseer can fall back to the latest earlier pass when it finds no
+post-heal pass (`runGardenerOverseer`); the missing historical event stream prevents
+attributing these two comments conclusively to that branch. No row here establishes
+a common producer cause or 22 independent outages.
+
+## DEC-06 FIX ASSESSMENT — no source change justified
+
+Recommend **no source change on this evidence**. This is an evidence-limited
+decision, not a finding that the December producers were healthy. The identifiable
+cohort contains eleven exit-only failures, eight silences and three different named
+failure symptoms. Issue bodies corroborate those patterns, but unavailable producer
+rows prevent joining exit-only failures to a specific child failure mechanism.
+The recovery join supplies 20 distinct passing comments and one state-only closure,
+with the shared-issue and earlier-timestamp limitations above. It does not show
+that suppressing escalation, changing cadence, or clearing more state repairs a
+producer. Keep escalation behavior while the separate December measurement remains
+unverified; a bounded repair requires an attributable producer failure and a
+reproducing unhealthy input from that production path.
+
+The prior recommendation therefore remains supported for the reconstructed November
+cohort. It must not be promoted into a source-fix verdict for an unobserved December
+cohort. The precise missing evidence is the original December selector/cutoff and
+its complete row export, followed by matching producer failures and overseer episode
+transitions; GitHub closure state alone cannot replace those records.
