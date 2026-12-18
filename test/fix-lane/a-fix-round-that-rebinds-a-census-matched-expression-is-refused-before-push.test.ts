@@ -1,4 +1,4 @@
-// @census-reads: none — all source and reader text belongs to disposable round fixtures.
+// @census-reads: src/lib/fix-round-rename-dodge.ts — the refusal it imports; reader text is round fixtures.
 import assert from "node:assert/strict";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
