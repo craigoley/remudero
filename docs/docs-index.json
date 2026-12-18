@@ -1244,6 +1244,12 @@
       "grepHint": "W1-T16179 task record provenance"
     },
     {
+      "path": "docs/forensics/w1-t16540-ci-failures.md",
+      "title": "W1-T16540 task provenance and affected CI failures",
+      "summary": "The W1-T16540 record identifies three CI runs. Each had a first-pass assertion failure and recovered on the in-job retry.",
+      "grepHint": "W1-T16540 task provenance and affected CI failures"
+    },
+    {
       "path": "docs/forensics/w1-t9930-blocked-inflight-attribution.md",
       "title": "W1-T9930: blocked_inflight verdicts versus the lifetime attribution counter",
       "summary": "Evidence: every ledger row with `task_id` W1-T9930, taken from the live `ledger.ndjson` plus all",
