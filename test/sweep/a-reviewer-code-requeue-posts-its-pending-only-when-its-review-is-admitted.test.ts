@@ -51,9 +51,11 @@ test("W1-T17049 criterion 1: a requeue whose review is withheld by a yield posts
     const runId = "work-review-t17049-other-head";
     registerChildWork({ runId, kind: "review", taskId: "PR-95050", prNumber: 95_050, headSha: "b".repeat(40) });
     t.after(() => settleChildWork(runId));
-    await f.run();
+    const summary = await f.run();
     assert.equal(f.rows("sweep.disposed").at(-1)?.disposition, "wait");
     assert.match(String(f.rows("sweep.disposed").at(-1)?.stand_down_reason), /semantic post-review admission bound 0/);
+    assert.equal(summary.actions[0]?.acted, false);
+    assert.match(String(summary.actions[0]?.reason), /semantic post-review admission bound 0/);
     assert.deepEqual(f.rows("sweep.review_admitted"), []);
     assert.deepEqual(f.effects, []);
     assert.equal(f.status(), "success");
@@ -61,9 +63,11 @@ test("W1-T17049 criterion 1: a requeue whose review is withheld by a yield posts
 
   await t.test("memory", async (t) => {
     const f = fixture(t);
-    await f.run({ reviewMemoryHigh: shortOnMemory });
+    const summary = await f.run({ reviewMemoryHigh: shortOnMemory });
     assert.equal(f.rows("sweep.disposed").at(-1)?.disposition, "wait");
     assert.match(String(f.rows("sweep.disposed").at(-1)?.stand_down_reason), /memory\.high headroom/);
+    assert.equal(summary.actions[0]?.acted, false);
+    assert.match(String(summary.actions[0]?.reason), /memory\.high headroom/);
     assert.deepEqual(f.rows("sweep.review_admitted"), []);
     assert.deepEqual(f.effects, []);
     assert.equal(f.status(), "success");
