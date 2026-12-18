@@ -2,7 +2,7 @@ import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { daemonCommand } from "#src/run-task.js";
+import { daemonCommand } from "#test/helpers/daemon-command.js";
 import { stageFeedbackCapture } from "#src/lib/feedback.js";
 import { LANDING_BRANCH, feedbackLandingSweepRungs, landFeedbackStatusContent, queuedFeedbackDir, queuedFeedbackLandings } from "#src/lib/feedback-landing.js";
 import { ledgerPathFor } from "#src/lib/ledger-path.js";
