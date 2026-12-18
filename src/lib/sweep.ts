@@ -42,6 +42,7 @@ import { AsyncLocalStorage, createHook } from "node:async_hooks";
 import type { AdmissionPorts } from "./host-memory-admission.js";
 import { fixSwapMib, readReviewTreeResidents, reviewAdmissionCharge } from "./host-memory-admission.js";
 import fs, { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, unlinkSync, writeFileSync } from "node:fs";
+import { lstat, mkdir, open, readFile, readdir, rename, rm } from "node:fs/promises";
 import { createHash, randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { daemonInstanceRegistryPath, deployFailedAlertPath, deployLastFailedPath, deployMarkerPath, IMAGE_BUILD_SHA_PATH, readDeployFactsAsync, realDeploySensorsAsync, type AsyncDeploySensors, type DeployFacts } from "./deployer.js";
@@ -188,6 +189,9 @@ import {
   type ActionsIncidentHoldRecord,
 } from "./actions-incident.js";
 import { isInPlanScope } from "./plan-scope.js";
+import { PRODUCT_INTENT_LIMITS, productOwnerStateSchema, type StoredProduct } from "./product-intent.js";
+import { productPlanLedgerTaskId, refreshProductPlanCheckout, verifyProductPlanCheckout, type PlanRepository } from "./product-plan-operation.js";
+import { parseOwnerRepoFromRemoteUrl } from "./onboard/inventory.js";
 import { loadMounts, mountsPath, resolveMount, type JudgeMount, type Mount } from "./mounts.js";
 import { planParallelAttempts, type ShapeGain, type TaskShape } from "./parallel-attempts.js";
 import { strikeScheduleFor, type StrikePassRate } from "./strike-schedule.js";
@@ -268,6 +272,8 @@ import {
   parseWhitelistedProof,
   resolveProofTestPath,
   planOnlyDiff,
+  reviewInputDigest,
+  reviewStatusEntryFromCombined,
   proofChildEnv,
   proofSandboxArgv,
   proofSandboxStatus,
@@ -291,6 +297,7 @@ import {
   isPlanLintRetryEligible,
 } from "./review.js";
 import { withTempDir } from "./tmp.js";
+import { parseReviewDecisionRecord, recordedDecisionRefusal, REVIEW_POST_RECORD_FLAG, REVIEW_RECORD_ONLY_FLAG } from "./review-record.js";
 import { fetchPrDiff, prDiffSourceAsync } from "./pr-diff.js";
 import { ORPHANED_REVIEW_OWNER_SILENCE_MS, reviewOwnerOrphaned, type ReviewOwnerOrphanedOpts } from "./review.js";
 import { readReviewClaimHeartbeats, reviewClaimBeatText, reviewClaimHeartbeat, reviewClaimHeartbeats, type ReviewClaimHeartbeats } from "./review.js";
@@ -416,6 +423,8 @@ import {
   reviewReuseReachFactsSteps,
   type ReviewReuseReachFacts,
   prFilesRestArgs,
+  combinedStatusRestArgs,
+  openPrsRestArgs,
   rollupFromRest,
   rollupForAsync,
   takeHeadReadCounts,
@@ -431,6 +440,7 @@ import {
   paceGhEntry,
   readingEveryCheckRunAttempt,
   type GhApiFetcher,
+  type RestPullRow,
   type GhCallPacer,
   type CodeqlHeadAlert,
   type CodeqlHeadObservation,
@@ -1702,6 +1712,7 @@ export interface FleetStateParts {
 
 export interface BuildSweepEffectsDeps {
   selectedModeFileIO?: RegistryFileIO;
+  prepareProductPlanReviewImpl?: typeof prepareProductPlanReview;
   contributorAdmissionImpl?: AdmissionObserver;
   /** W1-T7096: the daemon and CLI entrypoints ask the production LLM progress judge; a caller that
    *  sets nothing (a fixture) keeps the former fixed bound as an explicit stand-in. */
@@ -2734,6 +2745,7 @@ export const SWEEP_EFFECT_SURFACE = [
   "readMainChangedPaths",
   "readOpenEscalations",
   "reconcilePrimaryShadowAlert",
+  "reviewProductPlanPulls",
   "deferToLiveFixRound", // W1-T13991
   "fixAdmissionLockDir", // W1-T13991
   "fixRoundHoldsBranch", // W1-T13991
@@ -3126,6 +3138,199 @@ async function readStickyReviewerHistory(ledgerPath: string): Promise<{ rows: Ar
  *  with it. */
 const stickyReviewerRowsWritten = new WeakMap<LedgerLine, Set<string | undefined>>();
 
+type ProductPlanPull = RestPullRow & {
+  base?: { ref?: string; sha?: string; repo?: { id?: number } };
+};
+
+async function readProductPlanReviewProducts(root: string): Promise<StoredProduct[]> {
+  const store = join(root, "state", "products");
+  const records = join(store, "v1");
+  for (const dir of [store, records]) {
+    if (!existsSync(dir)) return [];
+    const info = await lstat(dir);
+    if (!info.isDirectory() || (info.mode & 0o077) !== 0) throw new Error("product store directory is not private");
+  }
+  const products: StoredProduct[] = [];
+  // Core shares the store with Serve. The operator-identity file can be mounted only in Serve.
+  for (const name of await readdir(records)) {
+    if (!/^[a-f0-9]{64}\.json$/.test(name)) continue;
+    const file = await open(join(records, name), fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+    try {
+      const info = await file.stat();
+      if (!info.isFile() || info.nlink !== 1 || (info.mode & 0o077) !== 0 || info.size > PRODUCT_INTENT_LIMITS.stateBytes)
+        throw new Error("product store record is not a private, bounded file");
+      const bytes = Buffer.alloc(info.size + 1);
+      const { bytesRead } = await file.read(bytes, { offset: 0, length: bytes.length, position: 0 });
+      if (bytesRead !== info.size) throw new Error("product store record changed while reading");
+      const record = productOwnerStateSchema.parse(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(0, bytesRead))));
+      if (`${record.ownerKey}.json` !== name) throw new Error("product store record has the wrong owner key");
+      products.push(...Object.values(record.products));
+    } finally {
+      await file.close();
+    }
+  }
+  return products;
+}
+
+const productPlanBranchRun = (branch: string | undefined): string | undefined =>
+  /^run-(PLAN-(?:create|clarify)-\d+?)(?:-[1-9]\d*)?$/.exec(branch ?? "")?.[1];
+
+async function productPlanReviewRuns(stateDir: string, runIds: string[], products: readonly StoredProduct[]): Promise<Map<string, string>> {
+  // Plan briefs can leave the live ledger. The run keys let the archive reader open only rotations that can hold these starts.
+  const starts = await ledgerRowsFor(stateDir, { runIds, steps: ["plan.start"] }, { refuseIncomplete: true });
+  if (!starts.ok) throw new Error("product plan start ledger is unreadable");
+  const byProduct = new Map(products.map(product => [product.id, product]));
+  const runs = new Map<string, { operation: string; prefix: string; ts: string; queuedAt: string }>();
+  const ambiguousRuns = new Set<string>();
+  for (const row of starts.rows) {
+    if (row.lane !== "plan" || typeof row.brief !== "string" || typeof row.ts !== "string" ||
+      (row.mode !== "create" && row.mode !== "clarify") || row.task_id !== `PLAN-${row.mode}` ||
+      typeof row.run_id !== "string" || !/^PLAN-(?:create|clarify)-\d+$/.test(row.run_id)) continue;
+    const stamp = /^Task origin: product-plan#(prd_[a-f0-9]{32})\/pplan-([a-f0-9]{24})\n\nOperation: \2([a-f0-9]{40})$/m.exec(row.brief);
+    if (!stamp) continue;
+    const [, productId, prefix, suffix] = stamp;
+    const operation = prefix + suffix;
+    const product = byProduct.get(productId);
+    const repo = product?.repository;
+    if (!repo) continue;
+    const repoUrl = `https://github.com/${repo.owner}/${repo.name}`;
+    const queued = product.stageEvidence.find(evidence =>
+      evidence.stage === "plan" && evidence.outcome === "queued" && evidence.id === `pplan-op:${operation.slice(0, 32)}` &&
+      evidence.references.some(reference => reference.url === repoUrl));
+    if (!queued || queued.observedAt > row.ts) continue;
+    if (runs.has(row.run_id)) ambiguousRuns.add(row.run_id);
+    runs.set(row.run_id, { operation: productPlanLedgerTaskId(operation), prefix: `${repoUrl}/pull/`, ts: row.ts, queuedAt: queued.observedAt });
+  }
+  if (runs.size === 0) return new Map();
+  const handoffs = await ledgerRowsFor(stateDir, { taskIds: [...new Set([...runs.values()].map(run => run.operation))],
+    steps: ["ratify.cli_started"] }, { refuseIncomplete: true });
+  if (!handoffs.ok) throw new Error("product plan handoff ledger is unreadable");
+  const handedOff = new Map(handoffs.rows.filter(row => row.origin === "ratify-gateway" && row.verb === "plan" && typeof row.pid === "number")
+    .map(row => [row.task_id, row.ts]));
+  const receipts = await ledgerRowsFor(stateDir, { runIds: [...runs.keys()], steps: ["pr.opened"] }, { refuseIncomplete: true });
+  if (!receipts.ok) throw new Error("product plan pull ledger is unreadable");
+  const opened = new Map<string, string>();
+  for (const row of receipts.rows) {
+    if (row.lane !== "plan" || row.plan_only !== true || typeof row.run_id !== "string" ||
+      typeof row.pr_url !== "string" || typeof row.ts !== "string") continue;
+    const run = runs.get(row.run_id);
+    if (!run || ambiguousRuns.has(row.run_id)) continue;
+    const startedAt = handedOff.get(run.operation);
+    if (typeof startedAt === "string" && startedAt >= run.queuedAt && row.ts >= run.ts && row.pr_url.startsWith(run.prefix) &&
+      /^\d+$/.test(row.pr_url.slice(run.prefix.length))) opened.set(row.pr_url, row.run_id);
+  }
+  return opened;
+}
+
+async function prepareProductPlanReview(root: string, repository: PlanRepository, mainSha: string, pull: number, head: string): Promise<string> {
+  const checkout = join(root, "repos", repository.name);
+  if (!existsSync(checkout)) {
+    await mkdir(dirname(checkout), { recursive: true });
+    const staging = `${checkout}.review-${randomUUID()}`;
+    try {
+      await execFileRouted("git", ["clone", "--quiet", "--no-tags", "--branch", "main", "--",
+        `https://github.com/${repository.owner}/${repository.name}.git`, staging], { timeout: 120_000 });
+      await rename(staging, checkout);
+    } finally {
+      await rm(staging, { recursive: true, force: true });
+    }
+  }
+  const git = (args: string[]) => hostWorktreeGitAsync(checkout, args, { timeout: 60_000, maxBuffer: 1 << 26 });
+  const origin = parseOwnerRepoFromRemoteUrl(await git(["config", "--get", "remote.origin.url"]));
+  if (origin?.owner !== repository.owner || origin.repo !== repository.name) throw new Error("product review checkout has a different origin");
+  const refresh = await refreshProductPlanCheckout(checkout, repository, mainSha, join(root, "state", `managed-checkout-${repository.name}.lock`));
+  if (refresh.kind === "left") throw new Error(refresh.reason);
+  await verifyProductPlanCheckout(checkout, repository, mainSha);
+  if ((await git(["rev-parse", "--verify", "origin/main"])).trim() !== mainSha) throw new Error("product checkout is not at origin/main");
+  await git(["fetch", "--quiet", "--no-tags", "origin", `refs/pull/${pull}/head`]);
+  return git(["diff", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames", "--ignore-submodules=none", `${mainSha}...${head}`]);
+}
+
+function runProductPlanReviewCommand(command: NonNullable<BuildSweepEffectsDeps["reviewCommandImpl"]>, repository: PlanRepository,
+  pull: ProductPlanPull, headSha: string): Promise<number> {
+  const request = { owner: repository.owner, repo: repository.name, prNumber: pull.number, headSha, inputDigest: reviewInputDigest(headSha, pull.body ?? "") };
+  const target = ["--repo", `${request.owner}/${request.repo}`];
+  const opts = { planOnlyFiling: true, executionMode: "semantic" } as const;
+  return withTempDir("product-plan-review", async dir => {
+    const path = join(dir, "verdict.json");
+    // These flags keep the head binding when the review adapter runs on a fresh origin/main tree.
+    const judged = await command(String(pull.number), [...target, REVIEW_RECORD_ONLY_FLAG, path, "--calibration-head", headSha], opts);
+    if (judged !== 0) return judged;
+    const result = parseReviewDecisionRecord(await readFile(path, "utf8"), request);
+    if (!result.ok) throw new Error(result.reason);
+    const refusal = recordedDecisionRefusal(result.record, { ...request, prUrl: pull.html_url });
+    if (refusal) throw new Error(refusal);
+    if (result.record.verdict.planOnly !== true) throw new Error("the reviewer read a diff outside plan scope");
+    return command(String(pull.number), [...target, REVIEW_POST_RECORD_FLAG, path], opts);
+  });
+}
+
+const activeProductPlanReviews = new Set<string>();
+
+function productPlanReviewSweep(deps: BuildSweepEffectsDeps, readJson: NonNullable<BuildSweepEffectsDeps["readJsonImpl"]>,
+  command: NonNullable<BuildSweepEffectsDeps["reviewCommandImpl"]>) {
+  const { config, ledgerPath, log } = deps;
+  const prepare = deps.prepareProductPlanReviewImpl ?? prepareProductPlanReview;
+  return async (mayStart: () => boolean): Promise<void> => {
+    if (activeProductPlanReviews.has(ledgerPath) || !mayStart()) return;
+    activeProductPlanReviews.add(ledgerPath);
+    try {
+      const products = (await readProductPlanReviewProducts(config.root)).flatMap(product => {
+        const repo = product.repository;
+        return repo?.defaultBranch === "main" && !(repo.owner === deps.owner && repo.name === deps.repo) &&
+          product.stageEvidence.some(evidence => evidence.stage === "plan" && evidence.outcome === "queued") ? [{ ...product, repository: repo }] : [];
+      });
+      const repositories = new Map(products.map(({ repository }) => [repository.id, repository]));
+      const read = (args: string[]) => paceGhEntryAsync(deps.pacer, isGhRateLimitError, () => readJson(args, { fresh: true }));
+      const candidates: Array<{ listed: RestPullRow; repository: PlanRepository; run: string }> = [];
+      for (const repository of repositories.values()) {
+        const { owner, name } = repository;
+        try {
+          const pages = await read([...openPrsRestArgs(owner, name), "--paginate", "--slurp"]) as RestPullRow[][];
+          for (const listed of pages.flat()) {
+            const run = productPlanBranchRun(listed.head?.ref);
+            if (run && Number.isSafeInteger(listed.number) && listed.number > 0) candidates.push({ listed, repository, run });
+          }
+        } catch (error) {
+          log("sweep.post_review.failed", { repository: `${owner}/${name}`, review_mode: "product-plan", error: String(error) });
+        }
+      }
+      if (candidates.length === 0) return;
+      const opened = await productPlanReviewRuns(dirname(ledgerPath), [...new Set(candidates.map(({ run }) => run))], products);
+      for (const { listed, repository, run } of candidates) {
+        if (opened.get(listed.html_url) !== run) continue;
+        if (!mayStart() || workerSpawnRetiredBy() !== undefined) return;
+        const { owner, name } = repository;
+        try {
+          const pull = await read(singlePrRestArgs(owner, name, listed.number)) as ProductPlanPull;
+          const head = pull.head?.sha;
+          const base = pull.base?.sha;
+          if (pull.number !== listed.number || pull.html_url !== listed.html_url || pull.state !== "open" || pull.draft !== false ||
+            pull.base?.ref !== "main" || pull.base.repo?.id !== repository.id || pull.head?.repo?.id !== repository.id ||
+            productPlanBranchRun(pull.head?.ref) !== run || !isFullReviewerCodeSha(head) || !isFullReviewerCodeSha(base)) continue;
+          const status = reviewStatusEntryFromCombined(await read(combinedStatusRestArgs(owner, name, head)));
+          if (status?.state === "success" || status?.state === "failure") continue;
+          const rollup = await rollupForAsync(owner, name, head, read);
+          if (checksStateFromRollup(rollup, [CI_GATE_CHECK_NAME]) !== "green") continue;
+          const diff = await prepare(config.root, repository, base, pull.number, head);
+          if (!planOnlyDiff(diff) || !mayStart() || workerSpawnRetiredBy() !== undefined) continue;
+          await trackInFlightReview(({ admittedAtMs }) => reviewLanePr.admitted(
+            { prUrl: pull.html_url, createdAt: pull.created_at }, admittedAtMs, async () => {
+              const exit = await runProductPlanReviewCommand(command, repository, pull, head);
+              log("sweep.post_review.done", { repository: `${owner}/${name}`, pr_number: pull.number, head_sha: head, exit, review_mode: "product-plan" });
+            }), { kind: "plan-review", prNumber: pull.number, headSha: head });
+        } catch (error) {
+          log("sweep.post_review.failed", { repository: `${owner}/${name}`, pr_number: listed.number, review_mode: "product-plan", error: String(error) });
+        }
+      }
+    } catch (error) {
+      log("sweep.post_review.failed", { review_mode: "product-plan", error: String(error) });
+    } finally {
+      activeProductPlanReviews.delete(ledgerPath);
+    }
+  };
+}
+
 export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
   SweepDeps,
   | "readerAgreement"
@@ -3234,6 +3439,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
   | "readMainChangedPaths"
   | "readOpenEscalations"
   | "reconcilePrimaryShadowAlert"
+  | "reviewProductPlanPulls"
 > & {
   /** W1-T3618 — see `reviewerCodeStaleThisPassImpl`. Not a `SweepDeps` member: it is a read-back on
    *  this builder's own return, not an effect the sweep invokes. */
@@ -4092,6 +4298,8 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
       });
     },
     reconcilePrimaryShadowAlert: () => maintainPrimaryShadowAlert(primaryShadowAlerts.reconcile).catch(primaryShadowAlertFailed),
+    reviewProductPlanPulls: deps.productionProgressJudge && repoMode === "live" && repo === "remudero" && repo === localRepoName
+      ? productPlanReviewSweep(deps, readJsonImpl, reviewCommandImpl) : undefined,
     readOpenEscalations: () => openEscalationIssues.listOpen?.(NEEDS_HUMAN_LABEL) ?? [],
     fixProgressJudge: effectsProgressJudge,
     readHostedProofResults: (headSha, proofs) => readHostedFixProofResults({ owner, repo, headSha, proofs },
@@ -20030,6 +20238,7 @@ export interface SweepDeps {
   readReviewEvidenceRecord?: typeof readReviewEvidenceRecord;
   /** Awaited once per effects instance; unknown selection never closes a shadow notice. */
   reconcilePrimaryShadowAlert?: () => Promise<void>;
+  reviewProductPlanPulls?: (mayStart: () => boolean) => Promise<void>;
   /** One shared open needs-human snapshot per pass; missing or unreadable fails toward fixing. */
   readOpenEscalations?: () => OpenIssue[] | Promise<OpenIssue[]>;
   fixProgressJudge?: FixProgressJudge;
@@ -27659,6 +27868,13 @@ async function runSweepPinned(
   if (endsForRestart("start")) return endedEarly();
   if (!sweepDeps.dryRun && sweepDeps.repairAdmissionSurface !== "light") {
     await sweepDeps.reconcilePrimaryShadowAlert?.();
+  }
+  if (!sweepDeps.dryRun && sweepDeps.repairAdmissionSurface === "full" && sweepDeps.reviewProductPlanPulls) {
+    const mayStart = () => (sweepDeps.continueReviewAdmissions?.() ?? true) &&
+      sweepDeps.continueReviewAdmissions?.restartDecided?.() !== true && sweepDeps.workerAdmissionHold?.("review") === undefined;
+    const work = sweepDeps.reviewProductPlanPulls(mayStart);
+    if (sweepDeps.detachReviewWait) sweepDeps.detachReviewWait(work);
+    else await work;
   }
   const memoryHeld = openPrs.filter((pr) => lightPassMemoryWaits.has(lightPassHeadKey(pr)));
   const memoryHeldSummaries = memoryHeld.map((pr) =>
