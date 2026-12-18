@@ -744,6 +744,55 @@ test("collectWorkerResult: success stream captures cost, turns, and text", async
   assert.deepEqual(r.blocks, ["hello"]);
 });
 
+test("collectWorkerResult marks a result envelope with no num_turns as absent rather than zero", async () => {
+  for (const turns of [{}, { num_turns: undefined }, { num_turns: null }, { num_turns: "3" },
+    { num_turns: NaN }, { num_turns: Infinity }, { num_turns: -Infinity }]) {
+    const r = await collectWorkerResult((async function* () {
+      yield { type: "result", subtype: "success", is_error: false, session_id: "no-turns",
+        result: "done", total_cost_usd: 0.42, ...turns };
+    })(), { childEnvKeys: [] });
+    assert.equal(r.numTurns, 0);
+    assert.equal(r.numTurnsAbsent, true);
+  }
+});
+
+test("collectWorkerResult keeps a present num_turns as the count and unmarked", async () => {
+  for (const count of [0, 12]) {
+    const r = await collectWorkerResult((async function* () {
+      for await (const message of successStream()) {
+        const msg = message as Record<string, unknown>;
+        yield msg.type === "result" ? { ...msg, num_turns: count } : msg;
+      }
+    })(), { childEnvKeys: [] });
+    assert.equal(r.numTurns, count);
+    assert.equal(r.numTurnsAbsent, false);
+  }
+  const failed = await collectWorkerResult(errorResultStream("error_max_turns", 1.73, 60), { childEnvKeys: [] });
+  assert.equal(failed.numTurns, 60);
+  assert.equal(failed.numTurnsAbsent, false);
+});
+
+test("workerLedgerFields emits num_turns_absent only for a result whose envelope lacked num_turns", async () => {
+  for (const isError of [false, true]) {
+    for (const turns of [{}, { num_turns: 0 }, { num_turns: 12 }]) {
+      const r = await collectWorkerResult((async function* () {
+        yield { type: "result", subtype: isError ? "error_max_turns" : "success", is_error: isError,
+          session_id: "ledger-turns", result: "done", total_cost_usd: 0.42, ...turns };
+        if (isError) throw new Error("Claude Code returned an error result: error_max_turns");
+      })(), { childEnvKeys: [] });
+      const fields = workerLedgerFields(r);
+      if ("num_turns" in turns) {
+        assert.equal(r.numTurns, turns.num_turns);
+        assert.equal(Object.hasOwn(fields, "num_turns_absent"), false);
+      } else {
+        assert.equal(r.numTurns, 0);
+        assert.equal(fields.num_turns_absent, true);
+        assert.equal(Object.hasOwn(fields, "num_turns_absent"), true);
+      }
+    }
+  }
+});
+
 test("collectWorkerResult: a max-turns error does NOT throw — it returns the envelope with cost + turns", async () => {
   // This is the honest-ledger guarantee: a failed run must never be free.
   const r = await collectWorkerResult(errorResultStream("error_max_turns", 1.73, 60), {
