@@ -1772,6 +1772,12 @@
       "grepHint": "Review-reuse follow-up (W1-T14745)"
     },
     {
+      "path": "docs/research/w1-t15551-branch-gap-persistence.md",
+      "title": "Branch-gap persistence in W1-T15551's window",
+      "summary": "The observation window is identified by the host reviewer, but persistence after repair remains unmeasured here: the four-step ledger extract is absent from th…",
+      "grepHint": "Branch-gap persistence in W1-T15551's window"
+    },
+    {
       "path": "docs/research/w1-t16036-incomplete-precheck-and-suite-run.md",
       "title": "Trace the incomplete census precheck and affected-suite run",
       "summary": "The original run's cause remains unresolved: its command, verified suite list,",
