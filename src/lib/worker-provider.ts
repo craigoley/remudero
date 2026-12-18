@@ -4545,6 +4545,36 @@ export interface OpenWeightEmptyReply {
 export const OPENWEIGHT_EMPTY_REPLY_NUDGE = "Your last reply held reasoning but no answer. Reply now with the final answer " +
   "the request asks for, in its required format. If you still need a file, call a declared tool through the tools interface.";
 
+const openWeightReasoningRefused = new Set<string>();
+
+export function resetOpenWeightReasoningRefusals(): void {
+  openWeightReasoningRefused.clear();
+}
+
+export function openWeightReasoningField(message: { reasoning?: unknown; reasoning_content?: unknown }): Record<string, string> {
+  if (typeof message.reasoning === "string" && message.reasoning.trim() !== "") return { reasoning: message.reasoning };
+  if (typeof message.reasoning_content === "string" && message.reasoning_content.trim() !== "") {
+    return { reasoning_content: message.reasoning_content };
+  }
+  return {};
+}
+
+export function stripOpenWeightReasoning(messages: Record<string, unknown>[]): boolean {
+  let stripped = false;
+  for (let index = messages.length - 1; index >= 0; index--) {
+    const message = messages[index]!;
+    if (!("reasoning" in message) && !("reasoning_content" in message)) continue;
+    stripped = true;
+    if (message.role === "assistant" && message.tool_calls === undefined && message.content === "") {
+      messages.splice(index, 1);
+      continue;
+    }
+    delete message.reasoning;
+    delete message.reasoning_content;
+  }
+  return stripped;
+}
+
 export function openWeightEmptyReply(message: { content?: unknown; reasoning?: unknown; reasoning_content?: unknown },
   finishReason: unknown, usage: unknown, turn: number, completionTokens: number): OpenWeightEmptyReply | undefined {
   if (typeof message.content === "string" && message.content.trim() !== "") return undefined;
@@ -7374,7 +7404,7 @@ export async function spawnOpenWeightWorker(
       const body = openWeightTurnBody(selection.model, selection.effort, messages, tools, args.responseFormat, responses,
         { temperatureField, responseFormatField });
       const requestBodyBytes = Buffer.byteLength(body, "utf8");
-      const { envelope, attempt: { requestId, reservation } } = await cashRequestJson<CashBudgetAttempt>({
+      const request = await cashRequestJson<CashBudgetAttempt>({
         args, deployment: selection.model, source: "openweight", endpoint, body, refuseLaunch: launched ? undefined : () => { refuseRetiredLaunch(); launched = true; },
         headers: { "content-type": "application/json", "api-key": key },
         onEnvelope: (envelope, attempt) => {
@@ -7425,7 +7455,18 @@ export async function spawnOpenWeightWorker(
           recordCashRequestEffort(requestEfforts, body, usesResponses ? "responses" : "chat-completions");
           return pendingReservation;
         },
-      });
+      }).then(sent => ({ sent }), (error: unknown) => ({ error }));
+      if ("error" in request) {
+        const failure = request.error;
+        if (failure instanceof CashHttpFailure && failure.status === 400 && !failure.message.includes("context_too_long")
+          && !openWeightReasoningRefused.has(selection.model) && stripOpenWeightReasoning(messages)) {
+          openWeightReasoningRefused.add(selection.model);
+          console.error(JSON.stringify({ event: "worker.openweight.reasoning_passback_refused", deployment: selection.model, turn: turns }));
+          continue;
+        }
+        throw failure;
+      }
+      const { envelope, attempt: { requestId, reservation } } = request.sent;
       const usage = openWeightEnvelopeUsage(envelope, usesResponses);
       const actualUsd = openWeightReceiptUsd(usage, selection.model, usesResponses);
       // Valid counters remain observable even when an incomplete receipt cannot price the request.
@@ -7448,7 +7489,7 @@ export async function spawnOpenWeightWorker(
       pendingReservation = undefined;
       const payload = (responses ? responses.read(envelope as Parameters<CashResponsesConversation["read"]>[0]) : envelope) as {
         id?: unknown; model?: unknown;
-        choices?: Array<{ message?: { content?: unknown; tool_calls?: unknown }; finish_reason?: unknown }>;
+        choices?: Array<{ message?: { content?: unknown; tool_calls?: unknown; reasoning?: unknown; reasoning_content?: unknown }; finish_reason?: unknown }>;
       };
       sessionId = typeof payload.id === "string" ? payload.id : sessionId;
       const message = payload.choices?.[0]?.message;
@@ -7474,6 +7515,8 @@ export async function spawnOpenWeightWorker(
         if (emptyReply && emptyReply.cause !== "no-output" && !responses && !nudgedEmpty && turns < maxTurns) {
           nudgedEmpty = true;
           console.error(JSON.stringify({ event: "worker.openweight.empty_reply_nudged", deployment: selection.model, ...emptyReply }));
+          const reasoning = openWeightReasoningRefused.has(selection.model) ? {} : openWeightReasoningField(message);
+          if (Object.keys(reasoning).length > 0) messages.push({ role: "assistant", content: "", ...reasoning });
           messages.push({ role: "user", content: OPENWEIGHT_EMPTY_REPLY_NUDGE });
           continue;
         }
@@ -7487,7 +7530,8 @@ export async function spawnOpenWeightWorker(
         return reconcileBoundedProviderAttempt(finished, args.externalEffect);
       }
       if (turns >= maxTurns) throw new Error(`openweight tool loop exceeded maxTurns=${maxTurns}`);
-      messages.push({ role: "assistant", content: message.content ?? null, tool_calls: calls });
+      messages.push({ role: "assistant", content: message.content ?? null, tool_calls: calls,
+        ...(responses || openWeightReasoningRefused.has(selection.model) ? {} : openWeightReasoningField(message)) });
       for (const call of calls) {
         const name = call.function?.name;
         const id = call.id;
