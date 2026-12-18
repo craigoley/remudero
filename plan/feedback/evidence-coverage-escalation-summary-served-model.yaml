@@ -16,10 +16,31 @@ raw: >-
   gardener updates this entry in place while the gap persists.
 attachments: []
 origin: cli
-status: new
+status: proposed
 reply_to: null
 proposal_pr: null
-summary: null
+summary:
+  headline: Restore servedModel evidence in escalation-summary lane or record why
+    it is exempt
+  what_happened: The escalation-summary lane's servedModel field is present on
+    only 88.8% of joined worker calls over the last 7 days, versus a 99.1%
+    baseline. This is a non-blocking follow-up that does not gate any PR.
+  decision: "Choose an option below: restore the servedModel field at the ledger
+    write site in src/lib/benchmark-evidence.ts, or document why this lane
+    legitimately lacks it."
+  options:
+    - label: Restore the field
+      consequence: Fixes the write site so servedModel is recorded again, and coverage
+        should return toward the 99.1% baseline.
+      intent: approve
+    - label: Record a legitimate exemption
+      consequence: Documents that this lane does not need servedModel, so the gap is
+        accepted and the entry is closed.
+      intent: keep
+    - label: Leave as-is for now
+      consequence: The gap stays open and the gardener keeps updating this entry until
+        it is resolved.
+      intent: decline
 expansion: null
 submission_key: null
 thread_id: null
@@ -880,3 +901,4 @@ evidence_coverage_revision:
   closure:
     eligible: false
     reason: record is open
+answered_by: null
