@@ -1005,8 +1005,6 @@ test("W1-T15427 criterion 1: a SIGTERM ledgers its exit, then holds the lock and
     let finish: (() => void) | undefined;
     const drain: SignalDrain = async () => { await new Promise<void>(resolve => { finish = resolve; }); };
     let returned = false;
-    let markReturned!: () => void;
-    const loopReturned = new Promise<void>(resolve => { markReturned = resolve; });
     const lockPath = join(root, "state", "drain.lock");
     // The --max return (#21395 review, finding 2): runDaemon returns max_reached while the signal drain still runs.
     const pending = daemonCommand(["--allow-self-target", "--plan", planPath, "--max", "0"], {
@@ -1016,15 +1014,12 @@ test("W1-T15427 criterion 1: a SIGTERM ledgers its exit, then holds the lock and
         (process as EventEmitter).emit("SIGTERM", "SIGTERM");
         withdraw();
         returned = true;
-        markReturned();
         return { attempted: [], merged: [], stopReason: "max_reached" as const, costUsd: 0, ticks: 0 };
       },
     });
     let settled = false;
     void pending.then(() => { settled = true; });
-    // Waits for the loop's own return, however long the boot takes on a loaded runner. A fixed 100 ms poll let a slow
-    // boot fail here and leave this daemonCommand running, and its later SIGTERM reached the next test's listener.
-    await Promise.race([loopReturned, pending]);
+    for (let i = 0; i < 20 && !returned; i++) await new Promise(resolve => setTimeout(resolve, 5));
     for (let i = 0; i < 20; i++) await new Promise(resolve => setImmediate(resolve));
     assert.ok(returned && finish, "the loop returned with the drain still running");
     assert.equal(settled, false, "the command's cleanup waits for the drain");
