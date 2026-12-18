@@ -2,9 +2,48 @@
 
 Two fix-lane fixtures failed on November 28, 2026 because their November 14 activity stamps aged against the wall clock. Both were subsequently repaired in [PR #21225](https://github.com/craigoley/remudero/pull/21225), merge `40f1f4755f9a4dde63ce61b02cde97d048bcf772`. This note attributes the historical failures and distinguishes them from the fixtures at checkout `30e65fd4f2388be989decd525d9bd2263ef5aef5`.
 
+## Source task record
+
+The source is [W1-T15771's ops-catalog record](https://github.com/craigoley/remudero-ops/blob/19600cafd43934f1e63a9b543ff4096bdb4eb483/plan/tasks.d/W1-T15771-name-every-fixture-that-lets-the-14-day-stale-row-fire-on-the-wall-clock.yaml), read on December 18, 2026 at the pinned ops commit `19600cafd43934f1e63a9b543ff4096bdb4eb483` (record blob `34e02cd22d17a1333dc6777af938d37633bdd9bb`). Its title is “Name every fixture that lets the 14-day stale row fire on the wall clock, and the CI run each failure came from”. The record was located in a recursive tree response with `truncated: false` and then read at that same commit. [PR #22435](https://github.com/craigoley/remudero/pull/22435) is the merged historical implementation, `65f457f24dd0422fa71e6e7a33375ecbe8f48881`; it is not the source of the requested scope.
+
+The source acceptance criteria require:
+
+1. Every fix-lane test file reaching the stale row on the wall clock, its CI run, literal stamp and fourteen-day crossing date.
+2. Each listed fixture's clock injection and disposition reachability, with the cleared examples named.
+3. A per-fixture census verdict and the related R56-3(ii) and W1-T4739 references.
+4. A final follow-up implementation specification naming files and fixes, with no source, test or plan changes.
+
+The inspected evidence below reconciles “every” with the original failures: **two stale fixture files recur in both run inventories**, with three and five failed tests respectively, rather than six stale fixtures in the first run or four in the second. The other failed shards and aggregate jobs must retain their separate attributions. The existing Clock source, Census verdict and final Follow-up implement sections address the other requested distinctions; the fixture repair had already landed in #21225. This is exhaustive attribution of stale-fixture assertion failures in these two inspected runs, not a claim that every repository fixture or future calendar date is clock-safe.
+
 ## Failing fixtures
 
-The evidence is the failed coverage-job logs from two attempts of PR #21229: [run `46168665551`](https://github.com/craigoley/remudero/actions/runs/46168665551), created November 28 at 17:06:07Z, and [run `46173768848`](https://github.com/craigoley/remudero/actions/runs/46173768848), created at 18:03:32Z. All four failed coverage-job logs in the earlier attempt and both failed coverage-job logs in the later attempt were inspected. They identify these two fix-lane files; the other two earlier failures concern provider comment compression and its comment-byte cap.
+The evidence is the original failed-job logs from two runs of PR #21229: [run `46168665551`](https://github.com/craigoley/remudero/actions/runs/46168665551), created November 28 at 17:06:07Z, and [run `46173768848`](https://github.com/craigoley/remudero/actions/runs/46173768848), created at 18:03:32Z. On December 18, both complete job inventories and every failed job's log were retrieved again. Each `GET /repos/craigoley/remudero/actions/runs/<run>/jobs?per_page=100` returned `total_count: 56` and 56 entries; the default 30-entry page is insufficient. Failed assertions and terminal summaries, including the uninstrumented retries, identify the two fix-lane files below.
+
+### Complete inspected failed-job inventories
+
+First run inspected failed jobs: 141051914771, 141051914781, 141051914738, 141051914774, 141060684476, 141060779691.
+
+| Run `46168665551` job | Inspected failure and attribution | Instrumented summary; isolated retry |
+| --- | --- | --- |
+| [141051914771 — coverage 13/16](https://github.com/craigoley/remudero/actions/runs/46168665551/job/141051914771) | Progress-judgment stale fixture, W1-T12701 criteria 2–4; assertion mapping below. | 327/327 files, 2,720 tests, 3 failures; 1/1 file, 7 tests, 3 failures. |
+| [141051914781 — coverage 11/16](https://github.com/craigoley/remudero/actions/runs/46168665551/job/141051914781) | Run-branch stale fixture, W1-T12702 criteria 1, 3 and 4; assertion mapping below. | 339/339 files, 2,650 tests, 5 failures; 1/1 file, 10 tests, 5 failures. |
+| [141051914738 — coverage 15/16](https://github.com/craigoley/remudero/actions/runs/46168665551/job/141051914738) | Unrelated: `test/worker/spawn/compress-src-lib-worker-provider-ts.test.ts`; both W1-T10918 cases, “current provider retains the maintained comment reduction” and “comment compression preserves executable code: current PR-base comparison”, fail `comment bytes must decrease; rewrapping alone is insufficient` (expected true, actual false). | 317/317 files, 2,277 tests, 2 failures; 1/1 file, 3 tests, 2 failures. |
+| [141051914774 — coverage 6/16](https://github.com/craigoley/remudero/actions/runs/46168665551/job/141051914774) | Unrelated: `test/worker/the-cash-served-model-comments-describe-the-latest-wins-rule.test.ts`, W1-T14389 criterion 3; `worker-provider.ts comment bytes 105030 stay below 104858` fails (expected true, actual false). | 353/353 files, 2,715 tests, 1 failure; 1/1 file, 3 tests, 1 failure. |
+| [141060684476 — coverage-ratchet](https://github.com/craigoley/remudero/actions/runs/46168665551/job/141060684476) | Aggregate consequence: `SHARD_RESULT: failure`; reports a failed shard matrix and exits 1. | No additional fixture assertion. |
+| [141060779691 — ci-gate](https://github.com/craigoley/remudero/actions/runs/46168665551/job/141060779691) | Aggregate consequence: after its grace window, names the four failed shards and coverage-ratchet, holds merge and exits 1. | No additional fixture assertion. |
+
+Second run inspected failed jobs: 141098330694, 141098331666, 141102627831, 141102723930.
+
+| Run `46173768848` job | Inspected failure and attribution | Instrumented summary; isolated retry |
+| --- | --- | --- |
+| [141098330694 — coverage 4/16](https://github.com/craigoley/remudero/actions/runs/46173768848/job/141098330694) | Progress-judgment stale fixture, the same W1-T12701 criteria 2–4 and assertions. | 328/328 files, 2,863 tests, 3 failures; 1/1 file, 7 tests, 3 failures. |
+| [141098331666 — coverage 14/16](https://github.com/craigoley/remudero/actions/runs/46173768848/job/141098331666) | Run-branch stale fixture, the same W1-T12702 criteria 1, 3 and 4 and assertions. | 331/331 files, 2,691 tests, 5 failures; 1/1 file, 10 tests, 5 failures. |
+| [141102627831 — coverage-ratchet](https://github.com/craigoley/remudero/actions/runs/46173768848/job/141102627831) | Aggregate consequence: failed shard matrix, exits 1. | No additional fixture assertion. |
+| [141102723930 — ci-gate](https://github.com/craigoley/remudero/actions/runs/46173768848/job/141102723930) | Aggregate consequence: names coverage 4/16, coverage 14/16 and coverage-ratchet as failed after the grace window, exits 1. | No additional fixture assertion. |
+
+**Unrelated failed jobs are excluded from stale-fixture attribution.** The first run's two provider-comment shards are independent failures; the aggregate gates propagate the shard failures and do not add stale fixtures. The second run has no unrelated failed shard. Embedded diagnostic output from tests of deliberately failing child runs is not an additional top-level failure: the inventories above use actual failing TAP cases and the completed shard/retry summaries.
+
+### Fixture, run, job and assertion mapping
 
 | Fixture | Literal activity stamp in the failing tree | Instant it reached 14 days (UTC) | CI run and failed job |
 | --- | --- | --- | --- |
@@ -12,6 +51,19 @@ The evidence is the failed coverage-job logs from two attempts of PR #21229: [ru
 | `test/fix-lane/rmd-fix-resolves-a-prs-task-from-its-run-branch-as-the-sweep-does.test.ts` | `STAMP = "2026-11-14T16:41:24.000Z"` | **2026-11-28T16:41:24.000Z** | `46168665551`, [coverage 11/16, job `141051914781`](https://github.com/craigoley/remudero/actions/runs/46168665551/job/141051914781); `46173768848`, [coverage 14/16, job `141098331666`](https://github.com/craigoley/remudero/actions/runs/46173768848/job/141098331666) |
 
 The literals are retained in the tested merge's [progress-judgment fixture](https://github.com/craigoley/remudero/blob/279fd2a8ed013d24c612aa72cc84da0b74640258/test/fix-lane/rmd-fix-never-reports-a-round-fixed-when-its-progress-judgment-failed.test.ts#L22) and [run-branch fixture](https://github.com/craigoley/remudero/blob/279fd2a8ed013d24c612aa72cc84da0b74640258/test/fix-lane/rmd-fix-resolves-a-prs-task-from-its-run-branch-as-the-sweep-does.test.ts#L17).
+
+Both first-run stale shards checked out `511bb4298c620babf89cf892b980499fa4aa8cf1`; both second-run stale shards checked out `279fd2a8ed013d24c612aa72cc84da0b74640258`. The two fixture files were read at both merge SHAs and are byte-identical across the runs. The following mappings apply to both instrumented execution and each file's uninstrumented retry:
+
+| Fixture and jobs in the two runs | Failed assertion at the historical source | Observed result |
+| --- | --- | --- |
+| Progress-judgment: `46168665551/141051914771` and `46173768848/141098330694`, W1-T12701 criterion 2 | `judged?.verdict === "unavailable"`, [line 173](https://github.com/craigoley/remudero/blob/279fd2a8ed013d24c612aa72cc84da0b74640258/test/fix-lane/rmd-fix-never-reports-a-round-fixed-when-its-progress-judgment-failed.test.ts#L173). | Actual `undefined`: “the production judge ran and failed” assertion fails. |
+| Same progress-judgment jobs, criterion 3 | Verdict line must begin `### rmd fix — PR #18422 is not fixable: no fix round ran: fix progress judgment failed: `, [line 189](https://github.com/craigoley/remudero/blob/279fd2a8ed013d24c612aa72cc84da0b74640258/test/fix-lane/rmd-fix-never-reports-a-round-fixed-when-its-progress-judgment-failed.test.ts#L189). | Actual verdict says `abandoned — no activity in 14d (>= 14d threshold)` and `No spawn.` |
+| Same progress-judgment jobs, criterion 4 | `rungRows.includes("fix.dispatch")`, [line 204](https://github.com/craigoley/remudero/blob/279fd2a8ed013d24c612aa72cc84da0b74640258/test/fix-lane/rmd-fix-never-reports-a-round-fixed-when-its-progress-judgment-failed.test.ts#L204). | Actual false; diagnostic steps are `["ci_gate.required_unreadable"]`, so the expected round did not run. |
+| Run-branch: `46168665551/141051914781` and `46173768848/141098331666`, W1-T12702 criterion 1 | `assert.ok(o.dispatched)`, [line 113](https://github.com/craigoley/remudero/blob/279fd2a8ed013d24c612aa72cc84da0b74640258/test/fix-lane/rmd-fix-resolves-a-prs-task-from-its-run-branch-as-the-sweep-does.test.ts#L113). | Actual false: “the router reached the dispatch” assertion fails. |
+| Same run-branch jobs, criterion 3's two children | Refusal must include `criteria unrecoverable (no Remudero-Task: trailer to resolve them from)`, [line 151](https://github.com/craigoley/remudero/blob/279fd2a8ed013d24c612aa72cc84da0b74640258/test/fix-lane/rmd-fix-resolves-a-prs-task-from-its-run-branch-as-the-sweep-does.test.ts#L151). | Both children instead report the fourteen-day abandonment refusal; their parent fails as well. |
+| Same run-branch jobs, criterion 4 | The same criteria-unrecoverable refusal, [line 163](https://github.com/craigoley/remudero/blob/279fd2a8ed013d24c612aa72cc84da0b74640258/test/fix-lane/rmd-fix-resolves-a-prs-task-from-its-run-branch-as-the-sweep-does.test.ts#L163). | Actual refusal is abandonment rather than criteria unrecoverable. |
+
+The log `location` fields name each test declaration (progress criteria at lines 168, 184 and 194; run-branch criteria at 107, 139 and 158, with children at 146). The links above name the assertions inside those tests, rather than treating declaration lines as assertion locations.
 
 The progress-judgment file failed these three cases in both attempts:
 

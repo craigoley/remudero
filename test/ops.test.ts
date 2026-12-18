@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
+import { parseDocument } from "yaml";
 import { runAlertLane } from "#src/lib/alert-lane.js";
 import { escalate } from "#src/lib/escalate.js";
 import { DECISION_RELEVANT_LEDGER_STEPS } from "#src/lib/ledger.js";
@@ -10,6 +11,8 @@ import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 import type { OpsPollDeps } from "#src/lib/ops.js";
 import { ghAlertGateway } from "#src/lib/ops.js";
 import { ghStubPath, pathWith } from "#test/helpers/gh-stub.js";
+import { REPO_ROOT } from "#test/helpers/repo-root.js";
+import { readLedgerLines } from "#src/lib/status.js";
 import {
   alertFeedbackId,
   alertLaneHistory,
@@ -490,6 +493,113 @@ test("pollAlerts re-poll of the SAME open alerts captures NOTHING new (id-keyed 
   const polled = lines.filter((l) => l.step === "ops.alerts_polled");
   assert.equal(polled[0].feedback_created, 4);
   assert.equal(polled[1].feedback_created, 0);
+});
+
+function alertCapturePolicyFixture(t: TestContext, policyFile = "plan/alert-policy.yaml") {
+  const root = ownedFixtureDir(t, "ops-capture-policy").dir;
+  const policyPath = join(root, policyFile);
+  mkdirSync(dirname(policyPath), { recursive: true });
+  writeFileSync(policyPath, readFileSync(join(REPO_ROOT, "plan", "alert-policy.yaml")));
+  const deps: OpsPollDeps = {
+    alerts: {
+      ...seededGateway(),
+      codeScanning: () => [
+        ...CODE_SCANNING_RAW.map(normalizeCodeScanningAlert),
+        normalizeCodeScanningAlert({
+          ...CODE_SCANNING_RAW[1], number: 7, rule: { security_severity_level: "medium" },
+        }),
+        normalizeCodeScanningAlert({ ...CODE_SCANNING_RAW[1], number: 8, rule: {} }),
+      ],
+    },
+    issues: fakeIssues(),
+    ledgerPath: join(root, "ledger.ndjson"),
+    runId: "OPS-CAPTURE",
+    root,
+    now: () => NOW,
+  };
+  return {
+    root,
+    policyPath,
+    ledgerPath: deps.ledgerPath,
+    poll: (runId = deps.runId) => pollAlerts("craigoley", "remudero", { ...deps, runId }),
+    origins: () => listFeedback(root).map((entry) => entry.origin).sort(),
+  };
+}
+
+const FLOOR_ORIGINS = [
+  "alert#code-scanning-5",
+  "alert#code-scanning-8",
+  "alert#dependabot-12",
+  "alert#secret-scanning-3",
+] as const;
+const DIGEST_ONLY_ORIGINS = ["alert#code-scanning-6", "alert#code-scanning-7"] as const;
+
+test("a medium or low alert gets no plan feedback entry under the floor", async (t) => {
+  const f = alertCapturePolicyFixture(t);
+  await f.poll();
+  const origins = f.origins();
+  for (const origin of DIGEST_ONLY_ORIGINS) assert.ok(!origins.includes(origin), origin);
+
+  const digest = summarizeDigest(readLedgerLines(f.ledgerPath), "2026-07-01T00:00:00.000Z");
+  assert.equal(digest.alerts?.totalOpen, 6);
+  assert.match(renderDigest(digest), /code-scanning 1 critical, 1 medium, 1 low, 1 unknown \(oldest 5d\)/);
+});
+
+test("a critical, high or unknown alert still captures exactly one feedback entry under the floor", async (t) => {
+  const policyFile = "config/alerts.yaml";
+  const f = alertCapturePolicyFixture(t, policyFile);
+  mkdirSync(join(f.root, ".remudero"));
+  writeFileSync(join(f.root, ".remudero", "layout.json"), JSON.stringify({ alertPolicy: policyFile }));
+
+  const first = await f.poll();
+  assert.deepEqual(f.origins(), FLOOR_ORIGINS);
+  assert.deepEqual(first.escalated.map(({ alert }) => `${alert.source}-${alert.id}`), [
+    "code-scanning-5", "dependabot-12", "secret-scanning-3",
+  ]);
+  const second = await f.poll("OPS-CAPTURE-2");
+  assert.deepEqual(second.feedbackCreated, []);
+  assert.deepEqual(second.escalated, []);
+  assert.deepEqual(f.origins(), FLOOR_ORIGINS);
+});
+
+test("a policy with no capture key still captures every alert severity", async (t) => {
+  const withFloor = alertCapturePolicyFixture(t);
+  await withFloor.poll();
+  assert.equal(withFloor.origins().length, FLOOR_ORIGINS.length);
+
+  const f = alertCapturePolicyFixture(t);
+  const policy = parseDocument(readFileSync(f.policyPath, "utf8"));
+  assert.ok(policy.delete("feedback_capture_severities"));
+  writeFileSync(f.policyPath, policy.toString());
+
+  await f.poll();
+  assert.deepEqual(f.origins(), [...FLOOR_ORIGINS, ...DIGEST_ONLY_ORIGINS].sort());
+});
+
+test("a custom capture list controls feedback independently of escalation", async (t) => {
+  const f = alertCapturePolicyFixture(t);
+  const policy = parseDocument(readFileSync(f.policyPath, "utf8"));
+  policy.set("feedback_capture_severities", ["medium"]);
+  writeFileSync(f.policyPath, policy.toString());
+
+  const result = await f.poll();
+  assert.deepEqual(f.origins(), ["alert#code-scanning-7"]);
+  assert.deepEqual(result.escalated.map(({ alert }) => alert.severity), ["critical", "high", "critical"]);
+});
+
+test("malformed alert capture policies fall back to capturing every severity", async (t) => {
+  for (const yaml of [
+    "feedback_capture_severities: high\n",
+    "feedback_capture_severities: [high, typo]\n",
+    "feedback_capture_severities: [high\n",
+  ]) {
+    await t.test(yaml.trim(), async (subtest) => {
+      const f = alertCapturePolicyFixture(subtest);
+      writeFileSync(f.policyPath, yaml);
+      await f.poll();
+      assert.deepEqual(f.origins(), [...FLOOR_ORIGINS, ...DIGEST_ONLY_ORIGINS].sort());
+    });
+  }
 });
 
 test("digest renders '(no poll this window)' when rmd ops never ran inside the window", () => {

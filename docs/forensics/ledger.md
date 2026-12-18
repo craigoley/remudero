@@ -1121,6 +1121,33 @@ telemetry shape via {@link import("./worker.js").workerLedgerFields} —
 onto that call's ledger line, so the full metering surface is queryable
 uniformly regardless of which stage or tier produced the line.
 
+## `operator.intervention` evidence
+
+An `operator.intervention` row can carry an `evidence` object. All eight fields
+are optional and defined by `InterventionEvidence` in
+[`src/lib/operator-interventions.ts`](../../src/lib/operator-interventions.ts).
+
+| Field | Meaning |
+| --- | --- |
+| `commit` | Object ID of the pushed commit or the merge commit for a hand build. |
+| `prior_head` | Object ID of the pushed commit's first parent, when available. |
+| `task` | Filed task ID taken from the hand build's run branch. |
+| `files` | Changed paths ordered most-changed first by insertions plus deletions, with ties ordered by path. The list is bounded by `MAX_EVIDENCE_FILES` (20). |
+| `files_total` | Number of changed paths in the source list before applying the bound. |
+| `files_unread` | Reason a changed-file list is absent after an attempted read failed. An absent list without this reason has no recorded read attempt. |
+| `insertions` | Total lines added, when available. |
+| `deletions` | Total lines removed, when available. |
+
+W1-T12836 and W1-T12833 are both merged on `origin/main`.
+[#18821](https://github.com/craigoley/remudero/pull/18821),
+[#18737](https://github.com/craigoley/remudero/pull/18737).
+
+W1-T12837 can rely on this evidence schema. Its first criterion exercises the
+scheduled learning rung, which groups PR interventions by `cause_class` and
+`evidence.files[0]`. The rung uses the recorded paths to scope the draft and
+`evidence.commit`, when present, to cite the hand commit alongside the PR.
+[#19084](https://github.com/craigoley/remudero/pull/19084).
+
 ## matchesRepoScopedTask
 
 ### Base lines 110-124 — True iff `line` records a…

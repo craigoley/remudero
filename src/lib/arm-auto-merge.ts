@@ -1339,6 +1339,8 @@ export interface DirectMergePreflightEvidence extends RatchetUpdateWithheldEvide
   refreshedHeads?: string[];
   /** W1-T5615 — GitHub's `mergeable_state` behind a `plan-pr-held` outcome. */
   mergeableState?: string;
+  /** W1-T17030 — the update was made before any reviewer ran ({@link refreshHeadBeforeReview}): no PASS is at stake, so it holds no files. */
+  beforeReview?: true;
 }
 
 /**
@@ -2994,6 +2996,7 @@ export function logArmAttribution(
           own_files_refresh_bound_reached: directMergePreflight.ownFilesRefreshBound.refreshes,
           own_files_merged_past: directMergePreflight.ownFilesRefreshBound.files } : {}),
         ...(directMergePreflight.ownFiles !== undefined ? { own_files: directMergePreflight.ownFiles } : {}),
+        ...(directMergePreflight.beforeReview === true ? { before_review: true } : {}),
         ...(directMergePreflight.ownFilesHeldBy !== undefined ? { own_files_held_by: directMergePreflight.ownFilesHeldBy,
           own_files_held_files: directMergePreflight.ownFilesHeldFiles ?? [] } : {}),
         ...(directMergePreflight.writeOnlyBaseline !== undefined ? { write_only_baseline: writeOnlyBaselineLedgerFields(directMergePreflight.writeOnlyBaseline) } : {}),
@@ -3296,8 +3299,10 @@ export async function refreshHeadBeforeReview(ctx: BeforeReviewCtx, base: () => 
   }
   try {
     const { ruling, result } = await runStepsAsync(refreshBeforeReviewSteps(ctx, verdictArmDeps(ctx, base, exec, ctx.headSha)));
+    // W1-T17030: the row says by its own field that no review ran, so the own-files hold never reads its prose.
     if (ruling.outcome === "refreshed" && ruling.updated && result) logVerdictArmResult(ctx, ruling.files.length > 0
-      ? "no review ran: main changed this head's files first" : "no review ran: main holds a correction of this task's record first", result);
+      ? "no review ran: main changed this head's files first" : "no review ran: main holds a correction of this task's record first",
+      { ...result, directMergePreflight: { remedy: "update-branch", ...result.directMergePreflight, beforeReview: true } });
     return ruling;
   } catch (e) {
     // Any failed read is its own answer, with its cause: never "refreshed", and the caller prints it and reviews the head.
