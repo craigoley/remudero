@@ -6,7 +6,7 @@ import { isSelfServeBaseline, type SelfServeRoundOutcome } from "./baseline-self
 import { isVerbRegistrationPath, ownVerbRegistrationPaths, withPrAddedVerbs, type RegistrationChange } from "./sweep.js";
 
 export type PrConversation = { body: string; instructions: string[] } | { unreadable: string };
-export type GateRefusal = { reason: string; files: string[]; detail: string; keys?: string[] };
+export type GateRefusal = { reason: string; files: string[]; detail: string; keys?: string[]; error?: string };
 const instruments = new RegExp(INSTRUMENT_SURFACE.join("|"));
 const exemptionName = /exempt|allow_?list|record_?only|baseline/i;
 const gatePath = (path: string) => instruments.test(path) ||
@@ -171,16 +171,23 @@ export async function gateLooseningRefusal(input: {
   const refusal = (reason: string, files: string[], extra = ""): GateRefusal => ({ reason, files,
     detail: `${reason}: the operator's yes naming the exact path${extra} is required before a fix-lane push: ${files.join(", ")}` });
   let diff: string, files: FileChange[];
+  let candidate: string | undefined = input.head?.trim() || undefined;
   try {
-    if (!input.roundStartSha || !input.head) throw new Error("round starting head or candidate unavailable");
-    diff = await input.git(input.worktree, ["diff", "--no-renames", "--text", "--unified=1000000", input.roundStartSha, input.head, "--"]);
+    if (!input.roundStartSha) throw new Error("round starting head unavailable");
+    // Push adapters may omit their candidate SHA. Resolve it from this round's worktree,
+    // never from the PR head, so the diff remains scoped to the round's own work.
+    candidate ??= (await input.git(input.worktree, ["rev-parse", "HEAD"])).trim() || undefined;
+    if (!candidate) throw new Error("round candidate unavailable");
+    diff = await input.git(input.worktree, ["diff", "--no-renames", "--text", "--unified=1000000", input.roundStartSha, candidate, "--"]);
     files = changes(diff);
   } catch (error) {
-    if (input.roundStartSha && input.head && await candidateIsNoCommitHere({ ...input, head: input.head })) {
-      input.unjudged?.(`candidate ${input.head} is no commit in ${input.worktree}; git cannot push it`);
+    if (input.roundStartSha && candidate && await candidateIsNoCommitHere({ ...input, head: candidate })) {
+      input.unjudged?.(`candidate ${candidate} is no commit in ${input.worktree}; git cannot push it`);
       return undefined;
     }
-    return { reason: "gate-diff-unreadable", files: [], detail: `cannot verify the round's gate diff: ${String(error)}` };
+    const reason = String(error);
+    return { reason: "gate-diff-unreadable", files: [], error: reason,
+      detail: `cannot verify the round's gate diff: ${reason}` };
   }
   const additions: Array<{ file: string; key: string }> = [];
   try {
@@ -191,7 +198,9 @@ export async function gateLooseningRefusal(input: {
       }
     }
   } catch (error) {
-    return { reason: "gate-diff-unreadable", files: files.map(change => change.file), detail: `cannot verify census maps: ${String(error)}` };
+    const reason = String(error);
+    return { reason: "gate-diff-unreadable", files: files.map(change => change.file), error: reason,
+      detail: `cannot verify census maps: ${reason}` };
   }
   const gates = files.filter(change => gatePath(change.file));
   const judged = gates.filter(change => change.added.some(line => line.trim() !== "") &&
@@ -204,7 +213,7 @@ export async function gateLooseningRefusal(input: {
     ...additions.map(entry => entry.file)])].filter(file => carried.paths.has(file));
   for (const file of carriedFiles) {
     try {
-      const [atHead, atMain] = await Promise.all([input.head, carried!.main].map(async sha =>
+      const [atHead, atMain] = await Promise.all([candidate, carried!.main].map(async sha =>
         (await input.git(input.worktree, ["rev-parse", "--verify", "--quiet", `${sha}:${file}`])).trim()));
       if (atHead && atHead === atMain) fromMain.add(file);
     } catch {
@@ -234,8 +243,9 @@ export async function gateLooseningRefusal(input: {
   try { granted = await input.grantedPaths(); }
   catch (error) {
     // An unreadable grant record grants nothing (operator ruling 2026-11-23): the push is refused, never let through.
+    const reason = String(error);
     return { ...refusal(additions.length > 0 ? "census-map-key-added" : "gate-loosening", touched),
-      detail: `operator grant unreadable; no exemption can be verified: ${String(error)}` };
+      error: reason, detail: `operator grant unreadable; no exemption can be verified: ${reason}` };
   }
   const keys = additions.filter(({ file, key }) => !granted.includes(`${file}#${key}`));
   if (keys.length > 0) return { ...refusal("census-map-key-added", [...new Set(keys.map(entry => entry.file))], " and key"),

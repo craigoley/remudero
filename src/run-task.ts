@@ -3210,7 +3210,7 @@ import { readGithubWebhookSecret, resolveGithubWebhookSecretFilePath } from "./l
 import { startInstallationTokenRefresh } from "./lib/github-app.js";
 import { armCliTokenRenewal } from "./lib/cli-token-renewal.js";
 import { withManagedGardenTokenRefresh } from "./lib/managed-garden-token.js";
-import { branchCitationPattern, branchNamesFingerprint, decideAutomaticBranchReap, DECLARED_BRANCH_GUARDS, declaredGuardsBlockSpan, DECLARED_BRANCH_GUARDS_FILE, nextMergedHeadCache, nextNoPrHeadCache, parseBranchCitationHits, planReverseBranchDrift, planStaleHoldArchive, readDispatchClaimTaskIdsSteps, remoteBranchHeadsSteps, archiveStaleHoldsSteps, staleHoldRestoreCommand, STALE_HOLD_ARCHIVE_CAP, pruneDeletableBranchesSteps, readNamedInSourceSteps, readRemoteBranchTipsSteps, readTipInMainMembershipSteps, remoteBranchNamesSteps, tipInMainFor, type AutomaticBranchReapState, type BranchReapExec, withholdActiveBranches, type BranchManifestEntry } from "./lib/branch-reaper.js";
+import { branchCitationPattern, branchNamesFingerprint, containingPullState, decideAutomaticBranchReap, DECLARED_BRANCH_GUARDS, declaredGuardsBlockSpan, DECLARED_BRANCH_GUARDS_FILE, isDeclaredBranchGuard, nextMergedHeadCache, nextNoPrHeadCache, parseBranchCitationHits, planReverseBranchDrift, planStaleHoldArchive, readContainingPullStatesSteps, readDispatchClaimTaskIdsSteps, readPullHeadContainmentSteps, remoteBranchHeadsSteps, archiveStaleHoldsSteps, staleHoldRestoreCommand, STALE_HOLD_ARCHIVE_CAP, pruneDeletableBranchesSteps, readNamedInSourceSteps, readRemoteBranchTipsSteps, readTipInMainMembershipSteps, remoteBranchNamesSteps, tipInMainFor, type AutomaticBranchReapState, type BranchReapExec, withholdActiveBranches, type BranchManifestEntry } from "./lib/branch-reaper.js";
 // The repo-location cluster (W1-T2260) MOVED to ./lib/repo-location.ts, together with the
 // initialiser (`resolveRepoRoot`) its own declaration (`repoRoot`) depends on — a move, never
 // an interface change. `resolveRepoRoot` is re-exported below so every existing import path
@@ -14278,16 +14278,14 @@ export function reapBranchesCommand(rest: string[], opts: ReapBranchesOpts = {})
   return runStepsSync(reapBranchesSteps(rest, {
     ...opts,
     readWipeTestPairRows: opts.readWipeTestPairRows ?? ((dir) => readLedgerUnionRecordsSync(dir, { step: WIPE_TEST_PAIR_STEP }).rows),
-  }));
+  }, hostWorktreeGit));
 }
 
 export function reapBranchesCommandAsync(rest: string[], opts: ReapBranchesOpts = {}): Promise<number> {
-  const root = opts.root ?? repoRoot;
   return runStepsAsync(reapBranchesSteps(rest, {
     ...opts,
-    exec: opts.exec ?? branchReapExec(root),
     readWipeTestPairRows: opts.readWipeTestPairRows ?? ((dir) => readLedgerUnionRecords(dir, { step: WIPE_TEST_PAIR_STEP })),
-  }));
+  }, hostWorktreeGitAsync, branchReapExec(opts.root ?? repoRoot)));
 }
 
 const branchReapExecFile = promisify(execFile);
@@ -14296,7 +14294,12 @@ function branchReapExec(root: string): BranchReapExec {
   return async (cmd, args) => (await branchReapExecFile(cmd, args, { cwd: root, encoding: "utf8" })).stdout;
 }
 
-function* reapBranchesSteps(rest: string[], opts: ReapBranchesOpts & Required<Pick<ReapBranchesOpts, "readWipeTestPairRows">>): Steps<number> {
+function* reapBranchesSteps(
+  rest: string[],
+  opts: ReapBranchesOpts & Required<Pick<ReapBranchesOpts, "readWipeTestPairRows">>,
+  gitLeaf: typeof hostWorktreeGit | typeof hostWorktreeGitAsync,
+  asyncExec?: BranchReapExec,
+): Steps<number> {
   const print = opts.quiet ? (..._args: unknown[]) => {} : console.log;
   const printError = opts.quiet ? (..._args: unknown[]) => {} : console.error;
   const badArg = unknownArgError("reap-branches", rest, [], ["--prune", "--archive-stale"]);
@@ -14318,8 +14321,8 @@ function* reapBranchesSteps(rest: string[], opts: ReapBranchesOpts & Required<Pi
     archiveStale = armed === true;
   }
   const target = opts.ownerRepo ?? resolveOwnerRepo();
-  const exec =
-    opts.exec ?? ((cmd: string, args: string[]) => execFileSync(cmd, args, { cwd: checkoutRoot, encoding: "utf8" }).toString());
+  const exec = opts.exec ?? asyncExec ??
+    ((cmd: string, args: string[]) => execFileSync(cmd, args, { cwd: checkoutRoot, encoding: "utf8" }));
 
   const liveHeads = yield* remoteBranchHeadsSteps(exec);
   const names = [...liveHeads.keys()];
@@ -14451,6 +14454,36 @@ function* reapBranchesSteps(rest: string[], opts: ReapBranchesOpts & Required<Pi
   const tipShaByName = new Map<string, string>();
   for (const [name, tip] of remoteTips) tipShaByName.set(name, tip.sha);
   opts.onMergedHeadCacheUpdate?.(nextMergedHeadCache(facts, tipShaByName));
+
+  const unverifiedTips = new Set<string>();
+  const eligible = facts.filter((f) => {
+    if (f.prState !== "none" || f.namedInSource || isDeclaredBranchGuard(f.name)) return false;
+    if (liveHeads.get(f.name) === tipShaByName.get(f.name)) return true;
+    unverifiedTips.add(f.name);
+    return false;
+  });
+  const candidateShas = new Set(eligible.map((f) => liveHeads.get(f.name)!));
+  const containmentError = (why: string) => printError(`rmd reap-branches: PR-head containment: ${why}`);
+  const containmentGit = opts.exec?.bind(undefined, "git") ??
+    ((args: string[], input?: string) => gitLeaf(checkoutRoot, args, { input, maxBuffer: 1 << 26 }));
+  const containment = candidateShas.size === 0 ? undefined : yield* readPullHeadContainmentSteps(
+    containmentGit, candidateShas, eligible.some((f) => f.tipInMain === true), containmentError,
+  );
+  const pullStates = containment && (yield* readContainingPullStatesSteps(
+    exec, owner, repo, containment.pullsByTip, containment.headShas, containmentError,
+  ));
+  const pullsByBranch = new Map<string, readonly string[]>();
+  const viaPrReasons = new Map<string, "merged_via_pr" | "closed_via_pr">();
+  for (const f of eligible) {
+    const pulls = containment?.pullsByTip.get(liveHeads.get(f.name)!) ?? [];
+    pullsByBranch.set(f.name, pulls);
+    if (!pullStates || pulls.length === 0) continue;
+    const state = containingPullState(pulls, pullStates);
+    f.prState = state;
+    if (state !== "merged" && state !== "closed") continue;
+    viaPrReasons.set(f.name, state === "merged" ? "merged_via_pr" : "closed_via_pr");
+  }
+
   // A failed bulk walk reads every head "open", so it proves no "none" and must not clear the cache.
   if (!prReadFailed) opts.onNoPrHeadCacheUpdate?.(nextNoPrHeadCache(facts, tipShaByName));
 
@@ -14460,6 +14493,7 @@ function* reapBranchesSteps(rest: string[], opts: ReapBranchesOpts & Required<Pi
     const sourcePath = opts.creditLedgerPath ?? opts.ledgerPath ?? configuredLedgerPathOrUndefined();
     return sourcePath === undefined ? undefined : readLedgerLines(sourcePath);
   });
+  const reasons = { ...plan.reasons, ...Object.fromEntries(viaPrReasons) };
   let receiptBranches = new Set<string>();
   const receiptLedgerPath = opts.creditLedgerPath ?? opts.ledgerPath;
   try {
@@ -14532,7 +14566,7 @@ function* reapBranchesSteps(rest: string[], opts: ReapBranchesOpts & Required<Pi
     // a branch that vanished mid-run (or was never fetched locally) has no entry and reports
     // `unknown` rather than aborting the report, exactly as a failed `git rev-parse` did before.
     const sha = remoteTips.get(b)?.sha ?? "unknown";
-    const reason = plan.reasons[b] ?? "unknown";
+    const reason = reasons[b] ?? "unknown";
     manifest.push({ name: b, sha, reason });
     print(`  ${sha}\t${b}\t${reason}`);
   }
@@ -14593,7 +14627,7 @@ function* reapBranchesSteps(rest: string[], opts: ReapBranchesOpts & Required<Pi
       held_branches: plan.hold,
       kept_reversible_close_branches: keptReversibleClose,
       kept_handoff_receipt_branches: keptHandoffReceipts,
-      reasons: plan.reasons,
+      reasons,
     });
   }
 
@@ -14667,9 +14701,24 @@ function* reapBranchesSteps(rest: string[], opts: ReapBranchesOpts & Required<Pi
    * worth having without it — and it deletes nothing either way.
    */
   let openHeads: Set<string> | undefined;
+  const openNumbers = new Set<string>();
+  let openSnapshotMatches = true;
   try {
-    const raw = yield* step(() => exec("gh", ["api", `repos/${owner}/${repo}/pulls?state=open&per_page=100`, "--jq", ".[].head.ref"]));
-    openHeads = new Set(raw.split("\n").map((l) => l.trim()).filter(Boolean));
+    const readShas = containment !== undefined;
+    const raw = yield* step(() => exec("gh", [
+      "api", `repos/${owner}/${repo}/pulls?state=open&per_page=100`, "--jq",
+      readShas ? '.[]|"\\(.head.ref)\\t\\(.number)\\t\\(.head.sha)"' : ".[].head.ref",
+      ...(readShas ? ["--paginate"] : []),
+    ]));
+    openHeads = new Set();
+    for (const line of raw.split("\n").filter((l) => l.trim())) {
+      const [name, number, sha] = line.trim().split("\t");
+      openHeads.add(name);
+      if (readShas) {
+        openNumbers.add(number);
+        if (!sha || containment.headShas.get(number) !== sha) openSnapshotMatches = false;
+      }
+    }
   } catch (err) {
     const why = String((err as Error)?.message ?? err);
     if (prune) {
@@ -14691,7 +14740,21 @@ function* reapBranchesSteps(rest: string[], opts: ReapBranchesOpts & Required<Pi
     return committedAtMs === undefined ? undefined : Date.now() - committedAtMs;
   };
 
-  const screen = openHeads ? withholdActiveBranches(manifest, openHeads, tipAgeMs) : undefined;
+  const blockedByOpenContainment = (name: string): string | undefined => {
+    if (unverifiedTips.has(name)) return "its live tip differs from the local tracking ref";
+    const pulls = pullsByBranch.get(name);
+    if (!pulls) return undefined;
+    // Keep the by-name classification for reporting, but require containment evidence before acting on it.
+    if (!containment) return "its containment in open pull requests could not be checked";
+    if (!openSnapshotMatches) return "an open pull request's head changed since the containment walk";
+    if (pulls.some((n) => openNumbers.has(n))) return "its tip is reachable from an open pull request";
+    return undefined;
+  };
+  const screen = openHeads ? withholdActiveBranches(manifest, openHeads, tipAgeMs, {
+    blockedByOpenContainment,
+    viaPrClaimBlocked: (name) => claimedTaskIds === undefined ||
+      claimedTaskIds.has(taskIdFromRunBranch(name) ?? namedTaskByBranch.get(name) ?? ""),
+  }) : undefined;
   if (screen && screen.withheld.length > 0) {
     print(`withheld:  ${screen.withheld.length} branch(es) look ACTIVE and will not be deleted`);
     for (const w of screen.withheld) print(`  ${w.name} — ${w.reason}`);
@@ -14707,7 +14770,7 @@ function* reapBranchesSteps(rest: string[], opts: ReapBranchesOpts & Required<Pi
   // per branch and carried on the row (staleHoldRestoreCommand): fetch the archive ref, then push it back.
   if (archiveStale) {
     const heads = openHeads;
-    const actable = heads ? staleHolds.filter((c) => !heads.has(c.name)) : [];
+    const actable = heads ? staleHolds.filter((c) => !heads.has(c.name) && !blockedByOpenContainment(c.name)) : [];
     const outcome = yield* archiveStaleHoldsSteps(actable, exec);
     print(`stale:     ${staleHolds.length} held run branches; archived ${outcome.archived.length}, ` +
       `${outcome.failed.length} failed, ${outcome.capped} left past the cap of ${STALE_HOLD_ARCHIVE_CAP}` +
@@ -33563,7 +33626,7 @@ function* automaticBranchReapSteps(
       },
       root: checkoutRoot,
       ownerRepo: { owner, repo },
-      exec,
+      exec: opts.exec,
       plan: opts.plan,
       ledgerPath,
       quiet: true,
@@ -33586,7 +33649,7 @@ function* automaticBranchReapSteps(
       onNoPrHeadCacheUpdate: (next) => {
         state.noPrHeadShas = next;
       },
-    });
+    }, hostWorktreeGitAsync, exec);
   } catch (e) {
     log("branch_reap.sweep.failed", {
       outcome: "exception",
