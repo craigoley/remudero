@@ -5,6 +5,7 @@
  * and keeps its assertions.
  */
 import assert from "node:assert/strict";
+import { createRequire } from "node:module";
 
 import * as selector from "../src/lib/affected-suites.ts";
 
@@ -80,6 +81,38 @@ export function measureReach(files, aliases) {
     largestScc = Math.max(largestScc, component.size);
   }
   return { importerCount: importers.length, largestScc, medianReachPercent: median * 100 / suites.length, importers };
+}
+
+/** @param {ReadonlyMap<string, string>} files @returns {string[]} */
+export function unreadableImports(files) {
+  // Keep the native parser out of the counts-only and merge-time callers of measureReach.
+  const { parseSync } = createRequire(import.meta.url)("@swc/core");
+  const sites = [];
+  for (const [path, text] of files) {
+    if (!REACH_CODE_RE.test(path) || !/^(?:src|test)\//.test(path)) continue;
+    const source = text.replace(/^\uFEFF/, "");
+    const bytes = Buffer.from(source);
+    const visit = (node) => {
+      if (node === null || typeof node !== "object") return;
+      if (node.type === "CallExpression") {
+        const { callee, arguments: [specifier] } = node;
+        const dynamic = callee.type === "Import";
+        const require = callee.type === "Identifier" && callee.value === "require";
+        if ((dynamic || require) && (specifier?.spread || specifier?.expression.type !== "StringLiteral")) {
+          // SWC spans start at 1 and count UTF-8 bytes.
+          const line = bytes.subarray(0, callee.span.start - 1).toString().split(/\r\n|[\n\r\u2028\u2029]/).length;
+          sites.push(`${path}:${line} ${dynamic ? "import" : "require"}()`);
+        }
+      }
+      for (const child of Object.values(node)) visit(child);
+    };
+    try {
+      visit(parseSync(source, { syntax: "typescript", decorators: true }));
+    } catch (error) {
+      throw new Error(`cannot scan module specifiers in ${path}: ${error.message}`, { cause: error });
+    }
+  }
+  return sites;
 }
 
 /** A line that can carry a graph edge: an import, export-from or require, or a quoted repo path. */
