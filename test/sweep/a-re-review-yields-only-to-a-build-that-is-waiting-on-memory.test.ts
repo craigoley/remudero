@@ -453,6 +453,9 @@ test("W1-T17054 criterion 2: a head due again for an edited body waits from when
 test("W1-T17054 criterion 3: a held head's light-pass row says it is held for a build, and that time is the fleet's", async (t) => {
   const f = passedHead();
   const pending = await f.requeue();
+  // A head that really lost the one slot is requeued before any build waits on memory, so its review is admitted.
+  const g = passedHead();
+  const loser = await g.requeue();
   const lane = await buildLane(t, f.base - 20 * MINUTE_MS);
   await lane.runTo(f.base + 6 * MINUTE_MS);
   await f.light([pending], lane.host.ms);
@@ -464,8 +467,6 @@ test("W1-T17054 criterion 3: a held head's light-pass row says it is held for a 
   assert.equal(fleetWithheldStageMs([held], at + 7 * MINUTE_MS), 7 * MINUTE_MS, "a hold is a wait the fleet imposed, never the stage's own age");
 
   // A head that really lost the one slot still says so.
-  const g = passedHead();
-  const loser = await g.requeue();
   const first = unjudged(g, 900 * MINUTE_MS);
   lane.host.pause = "operator: hold";
   await lane.poll();
