@@ -242,6 +242,12 @@
       "grepHint": "W1-T15144 authoritative record search"
     },
     {
+      "path": "docs/audits/w1-t16081-record-lookup.md",
+      "title": "W1-T16081 record lookup",
+      "summary": "W1-T16081 record lookup result: FOUND in the authoritative `craigoley/remudero-ops` catalog; it is missing from this public checkout's task shards, not from th…",
+      "grepHint": "W1-T16081 record lookup"
+    },
+    {
       "path": "docs/audits/w1-t16099-record-lookup.md",
       "title": "W1-T16099 task record lookup",
       "summary": "verdict: FOUND",
