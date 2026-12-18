@@ -1760,6 +1760,7 @@ export interface BuildSweepEffectsDeps {
   spawnImpl?: (args: SpawnWorkerArgs) => Promise<WorkerResult>;
   pushEmptyCommit?: typeof gitPushEmptyCommit;
   issuesImpl?: IssueGateway;
+  ownerMergeWaitImpl?: SweepDeps["ownerMergeWait"];
   stallNotice?: (
     verdict: PostReviewStallVerdict,
     ctx: { owner: string; repo: string; ledgerPath: string; runId: string; issues?: IssueGateway },
@@ -2701,6 +2702,7 @@ export const SWEEP_EFFECT_SURFACE = [
   // buildSweepEffects caches the read once per sweep cycle rather than once per PR.
   "reviewerCodeStaleThisPass",
   "reviewerCodeAdvance", // W1-T11847
+  "ownerMergeWait",
   // W1-T4415: every open draft is marked ready for review (operator ruling 2026-09-24: no drafts).
   "readyDraft",
   "readPrHeadDiff",
@@ -3168,6 +3170,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
   | "readPrFileSource"
   | "readyDraft"
   | "reviewerCodeAdvance"
+  | "ownerMergeWait"
   | "guardArmedBody"
   | "draftRefusalAmendments"
   | "parkedPr"
@@ -3275,6 +3278,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
     reviewCommandImpl = requiredSweepRuntime<NonNullable<BuildSweepEffectsDeps["reviewCommandImpl"]>>("reviewCommandImpl"),
     reviewerCodeStaleThisPassImpl = requiredSweepRuntime<NonNullable<BuildSweepEffectsDeps["reviewerCodeStaleThisPassImpl"]>>("reviewerCodeStaleThisPassImpl"),
     reviewerCodeAdvanceImpl,
+    ownerMergeWaitImpl,
     registeredOwnerRecovery = {
       capture: requiredSweepRuntime("registeredOwnerRecovery.capture"),
       remove: requiredSweepRuntime("registeredOwnerRecovery.remove"),
@@ -4104,6 +4108,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
     // effect surfaces stay key-identical (W1-T2890).
     reviewerCodeStaleThisPass: reviewerCodeStaleThisPassImpl,
     reviewerCodeAdvance: reviewerCodeAdvanceImpl,
+    ownerMergeWait: ownerMergeWaitImpl,
     // W1-T2853: one controller instance is retained per config root by review-capacity.ts, while
     // each pass supplies its already-read ledger snapshot. Host observation is local, provider
     // capacity comes only from the existing age-bounded status file, and all worker kinds count
@@ -20154,6 +20159,8 @@ export interface SweepDeps {
   };
   /** W1-T11847: judges a delivered verdict's reviewer code and posts pending before its fresh review. Omitted: no requeue. */
   reviewerCodeAdvance?: ReviewerCodeAdvance;
+  /** Notify the owner once a reviewed head is waiting only for their merge. Omitted: no notification. */
+  ownerMergeWait?: (pr: OpenPrView) => void | Promise<void>;
   /** Recheck an initial light-pass selection immediately before its review starts. */
   beforeLightReviewStart?: (pr: OpenPrView, sharedSlot: boolean) => string | undefined;
   /** W1-T16861 — the light pass admitted this PR's carry-over (reuse) review outside the semantic review admission bound. */
@@ -30835,6 +30842,12 @@ async function runSweepPinned(
       if (codeAdvance.admit) prior.reviewDelivered.delete(reviewOutcomeKeyForPr(pr));
       disposition = codeAdvance.admit ? "post-review" : "wait";
       reason = codeAdvance.reason;
+    }
+    if (!deps.dryRun && deps.ownerMergeWait && isOwnerMergeOnlyHead(pr.headRefName) &&
+        disposition === "wait" && derived.blocker === "operator-hold" && pr.reviewState === "success" &&
+        pr.checksState === "green" && pr.mergeState !== "dirty" && pr.mergeable !== false && pr.mergeableState !== "dirty" &&
+        newestFullVerdictRow(postedRowsForInput(pr, ledgerLines))?.state === "success") {
+      await deps.ownerMergeWait(pr);
     }
     if (headIdentityRed(pr) && !isDispatchedRunBranch(pr.headRefName)) {
       const row = { run_id: deps.runId, task_id: pr.taskId ?? "SWEEP", from_pr: pr.prNumber,
