@@ -44,7 +44,7 @@ import { readEscalationAnswers } from "../../lib/escalation-answers.js";
 import type { FullPassServe } from "../../lib/read-plane.js";
 import { createLightPassOpenPrList, headReadOrStandDown, LIGHT_PASS_VIEWS_DEADLINE_MS, LIGHT_PASS_VIEWS_FALLBACK_MAX_AGE_MS, mergeAtListHead } from "../../lib/light-pass-open-pr-list.js";
 import { buildBehindMainByPr, buildBehindMainByPrAsync, createDistanceProbeSequence, buildCreditCandidates, buildOpenPrViewsAsync, buildStaleGateWorkflowsByPr, createOpenPrStageReuse, fetchCiFailuresAsync, openPrListReadStart, type TickReadFacts } from "../../lib/tick-read-worker.js";
-import { DEFAULT_SWEEP_POLICY, FULL_REVIEW_FALLBACK_PHASE, REVIEW_STATUS_RESTORED_STEP, restorableDeliveredVerdict, buildSweepEffects as buildSweepEffectsFromLib, dispatchFixCatchOutcome, fixRungTaskFor, sweepPlanContext, discriminateReviewReuseAsync, projectMergedTaskCandidates, runSweep, runSweepLightPass, runCreditBackfill, renderSweepSummary, planOnlyRunBranchReceipts, withFullSweepRepairAdmission, createEscalationTriageHistoryReader, ESCALATION_TRIAGE_EVIDENCE_SLICE, createFullPreludeTimer, type FullPreludeTimer, LightPassPreReviewTiming, observeLightPassReviewEligibility, runLightPassReadyRefresh, selectLightPassReadyOverlap, refreshAdmissionWaiters, runLightPassRefreshAdmission, lightPassHeadContractRefresh, runArmedRatchetRejudge, isReviewLaneDisposition, deriveDisposition, lightPassEarlyReviewBatch, lightPassProgressNotifier, type LightPassProgress, type BuildSweepEffectsDeps, type ReviewerCodeAdvance, type SweepDeps, type OpenPrView, type ReviewDispatchMode, type ReviewReuseInputs, type BaseChangedFiles, type Disposition } from "../../lib/sweep.js";
+import { DEFAULT_SWEEP_POLICY, FULL_REVIEW_FALLBACK_PHASE, REVIEW_STATUS_RESTORED_STEP, restorableDeliveredVerdict, buildSweepEffects as buildSweepEffectsFromLib, dispatchFixCatchOutcome, fixRungTaskFor, sweepPlanContext, discriminateReviewReuseAsync, projectMergedTaskCandidates, runSweep, runSweepLightPass, runCreditBackfill, renderSweepSummary, planOnlyRunBranchReceipts, withFullSweepRepairAdmission, createEscalationTriageHistoryReader, ESCALATION_TRIAGE_EVIDENCE_SLICE, createFullPreludeTimer, type FullPreludeTimer, LightPassPreReviewTiming, observeLightPassReviewEligibility, runLightPassReadyRefresh, selectLightPassReadyOverlap, refreshAdmissionWaiters, runLightPassRefreshAdmission, lightPassHeadContractRefresh, runArmedRatchetRejudge, isReviewLaneDisposition, deriveDisposition, lightPassEarlyReviewBatch, currentLightPassProgress, lightPassProgressNotifier, type BuildSweepEffectsDeps, type ReviewerCodeAdvance, type SweepDeps, type OpenPrView, type ReviewDispatchMode, type ReviewReuseInputs, type BaseChangedFiles, type Disposition } from "../../lib/sweep.js";
 import { missingReviewReuseFact, priorPostedReviewRow, reviewLedgerKeyFor, semanticJudgementRefusal, REVIEW_ENGINE_REVISION, REVIEW_CONTEXT, reviewEvidenceStrength, UNFILED_RUN_SENTINEL, type ProofExecutor, type ReviewVerdict } from "../../lib/review.js";
 import { resolveReviewProviderProvenance, reviewProviderProvenanceLedgerFields } from "../../lib/review-provider-provenance.js";
 import { failureRecordingPoster, reviewCommand as reviewCommandFromModule, runReview as runReviewFromModule, type ReviewCommandDeps, type ReviewCommandHost } from "./review.js";
@@ -1516,7 +1516,7 @@ export function buildSweepLightHook(
     /** W1-T12357: the daemon's sweep tick bound; absent, the default policy's. */
     sweepWallClockBoundMs?: number;
   } = {},
-): (scope?: LightPassScope, progress?: LightPassProgress) => Promise<void> {
+): (scope?: LightPassScope) => Promise<void> {
   const {
     createPlanFilingClassificationTelemetry, fixRungAllowedBesideInFlight, buildSweepEffects,
     inFlightTaskIdsFrom, blockedFixableIsRequeueOnly, lightPassActionable, reviewOnlyLightPassDeps,
@@ -1551,8 +1551,9 @@ export function buildSweepLightHook(
     completeness: { key: (pr) => pr.prNumber, unread: (pr) => pr.rollupUnreadable === true } });
   // W1-T17014: the calls of this hook running now, so each call's row names the ones it overlapped.
   const liveCalls = new Map<string, { scope: string; startedAtMs: number; peak: number }>();
-  // W1-T17033: `progress` is the daemon's; it is told each wait this call enters, so a held row can name it.
-  return withMainHealthOnLightPass(async (scope?: LightPassScope, progress?: LightPassProgress) => {
+  return withMainHealthOnLightPass(async (scope?: LightPassScope) => {
+    // W1-T17033: the daemon's progress callback is told each wait this call enters, so a held row can name it.
+    const progress = currentLightPassProgress();
     const note = lightPassProgressNotifier(progress);
     // W1-T4053: a freshness drain's pass. The fix rung reads closed and the requeue batch never forms,
     // so `post-review` is the only lane left.

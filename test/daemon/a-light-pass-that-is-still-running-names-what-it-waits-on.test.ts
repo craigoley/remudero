@@ -7,7 +7,9 @@
  * naming is evidence only: the slots, the passes started and held, and each pull request's outcome are unchanged.
  *
  * The daemon tests run the real daemon and review clock with a light pass supplied by the test; the light-pass tests
- * drive the real `buildSweepLightHook` through its io ports, as W1-T12267's suite does.
+ * drive the real `buildSweepLightHook` through its io ports, as W1-T12267's suite does. The daemon hands a pass its
+ * progress callback as a context (`withLightPassProgress`), never an argument, because its production wiring wraps the
+ * hook in the retirement guard, which forwards the scope alone; one test drives the hook through that guard.
  */
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -19,8 +21,9 @@ import {
   INTERPHASE_REVIEW_CLOCK_STOP_BOUND_MS as BOUND_MS, LIGHT_PASS_WAITS_NAMED, LightPassWaits, runDaemon,
   startInterphaseReviewClock, type DaemonDeps, type LightPassScope,
 } from "#src/lib/daemon.js";
+import { createDaemonRetirement } from "#src/cli/commands/daemon.js";
 import { loadPlan } from "#src/lib/plan.js";
-import type { LightPassProgress, OpenPrView, SweepDeps } from "#src/lib/sweep.js";
+import { currentLightPassProgress, withLightPassProgress, type LightPassProgress, type OpenPrView, type SweepDeps } from "#src/lib/sweep.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import { hostIndependentDaemonDeps } from "#test/helpers/daemon-host-pins.js";
 import { ghShim } from "#test/helpers/gh-shim.js";
@@ -31,7 +34,9 @@ type Row = { step: string; extra?: Record<string, unknown> };
 
 const settle = (): Promise<void> => new Promise((resolve) => setImmediate(resolve));
 
-function deferred<T = void>() {
+type Deferred<T = void> = { promise: Promise<T>; resolve: (value: T) => void };
+
+function deferred<T = void>(): Deferred<T> {
   let resolve!: (value: T) => void;
   const promise = new Promise<T>((done) => { resolve = done; });
   return { promise, resolve };
@@ -48,16 +53,16 @@ function movableNow(startMs: number) {
 /**
  * Fills the daemon's two light-pass slots the way the host did: a review clock on `deps` runs two passes that hang,
  * and its stop returns with both still running. Each pass first tells the daemon what it waits on, through the
- * `progress` argument the daemon hands it. Returns the passes, to release.
+ * progress callback the daemon runs it with. Returns the passes, to release.
  */
 async function leaveTwoClockPassesRunning(t: TestContext, deps: DaemonDeps, says: Array<(progress?: LightPassProgress) => void>) {
-  const hung: Array<ReturnType<typeof deferred>> = [];
+  const hung: Deferred[] = [];
   let waiter: ((result: "wake" | "timeout") => void) | undefined;
   const saved = { sleepUntilSweepWake: deps.sleepUntilSweepWake, sweepLight: deps.sweepLight };
   const clock = startInterphaseReviewClock(Object.assign(deps, {
     sleepUntilSweepWake: () => new Promise<"wake" | "timeout">((resolve) => { waiter = resolve; }),
-    sweepLight: (_scope?: LightPassScope, progress?: LightPassProgress) => {
-      says[hung.length]?.(progress);
+    sweepLight: () => {
+      says[hung.length]?.(currentLightPassProgress());
       const pass = deferred();
       hung.push(pass);
       return pass.promise;
@@ -190,7 +195,7 @@ test("W1-T17033 criterion 2: the row written while the ticker's own pass runs na
   writeFileSync(path, "- id: A\n  title: A\n  repo: remudero\n  type: implement\n  verify: auto\n  depends_on: []\n" +
     "  status: queued\n  files: [src/A.ts]\n");
   const rows: Row[] = [];
-  const sleeps: Array<ReturnType<typeof deferred>> = [];
+  const sleeps: Deferred[] = [];
   const lane = deferred();
   const started = deferred();
   const { clock, now } = movableNow(Date.UTC(2026, 11, 18, 9, 0, 0));
@@ -208,8 +213,9 @@ test("W1-T17033 criterion 2: the row written while the ticker's own pass runs na
       sleeps.push(sleep);
       return sleep.promise;
     },
-    sweepLight: (_scope?: LightPassScope, progress?: LightPassProgress) => {
+    sweepLight: () => {
       passes++;
+      const progress = currentLightPassProgress();
       progress?.({ step: "list_read" });
       progress?.({ prNumber: 77, step: "walk" });
       progress?.({ prNumber: 77, step: "github_read" });
@@ -343,7 +349,10 @@ test("W1-T17033 criterion 3: a pass whose GitHub read never settles is named wit
   const waits = new LightPassWaits();
   let pass: Promise<void> | undefined;
   try {
-    pass = f.hook(undefined, waits.report);
+    // The daemon's production wiring: the retirement guard forwards the scope alone, and the progress still arrives.
+    const retirement = createDaemonRetirement(() => {});
+    const wired = retirement.refuse("sweep_light", (scope?: LightPassScope) => f.hook(retirement.lightPassScope(scope)));
+    pass = withLightPassProgress(waits.report, () => wired(undefined)).then(() => {});
     await untilWaiting(waits, pr.prNumber, "github_read");
     const row = waits.describe("ticker:dispatch", 0, 1);
     assert.equal(row.step, "github_read");
@@ -370,7 +379,7 @@ test("W1-T17033 criterion 3: a pass whose merge call never settles, and the plan
   const waits = new LightPassWaits();
   let pass: Promise<void> | undefined;
   try {
-    pass = f.hook(undefined, waits.report);
+    pass = withLightPassProgress(waits.report, () => f.hook(undefined));
     await untilWaiting(waits, first.prNumber, "arm_or_merge");
     await untilWaiting(waits, second.prNumber, "plan_merge_turn");
     const row = waits.describe("review_clock:dispatch", 0, 1);
@@ -400,7 +409,7 @@ test("W1-T17033 criterion 4: a progress callback that throws ends no pass, and e
   const throwing = hookFixture(prs);
   try {
     await without.hook(undefined);
-    await throwing.hook(undefined, () => { calls++; throw new Error("progress reporter broke"); });
+    await withLightPassProgress(() => { calls++; throw new Error("progress reporter broke"); }, () => throwing.hook(undefined));
     assert.ok(calls > 0, "the pass told its progress callback each wait it entered");
     assert.equal(throwing.rows.filter((r) => r.step === "sweep_light.error").length, 0, "the throw ended no pass");
     assert.deepEqual(throwing.merged, without.merged, "the same plan PRs merged, in the same order");

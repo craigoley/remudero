@@ -20022,6 +20022,21 @@ export type LightPassWaitStep = "list_read" | "selection" | "ready_refresh" | "w
   "plan_merge_turn" | "refill" | "final_settle" | "settled";
 export type LightPassProgress = (event: { readonly step: LightPassWaitStep; readonly prNumber?: number }) => void;
 
+/** W1-T17033 — the progress callback of the light pass started inside {@link withLightPassProgress}. A context, not an
+ *  argument: the daemon's wiring wraps `sweepLight` in hooks that forward the scope alone (the retirement guard in
+ *  src/cli/commands/daemon.ts), and a context reaches the pass through every one of them. */
+const lightPassProgressScope = new AsyncLocalStorage<LightPassProgress>();
+
+/** W1-T17033: runs `start`, so the light pass it starts tells `progress` each wait it enters. */
+export function withLightPassProgress<T>(progress: LightPassProgress, start: () => T): T {
+  return lightPassProgressScope.run(progress, start);
+}
+
+/** W1-T17033: the progress callback of the light pass running here; undefined outside {@link withLightPassProgress}. */
+export function currentLightPassProgress(): LightPassProgress | undefined {
+  return lightPassProgressScope.getStore();
+}
+
 /** W1-T17033: `progress`, made safe to call from inside a pass. A reporter that throws must end no pass. */
 export function lightPassProgressNotifier(progress: LightPassProgress | undefined): LightPassProgress {
   if (progress === undefined) return () => {};

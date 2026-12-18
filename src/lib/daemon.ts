@@ -152,6 +152,7 @@ import type {
 import {
   DEFAULT_SWEEP_POLICY,
   closeLightPassRefills,
+  withLightPassProgress,
   readSweepFlowPlan,
   readPendingSweepFlowClaims,
   countPendingSweepFlowWorkers,
@@ -2420,8 +2421,9 @@ export interface DaemonDeps {
    *  real wiring restricts it to the sha-pinned, mutex-serialized post-review re-post only; every other
    *  lane must stay single-threaded and never runs from here. Forensics: docs/forensics/daemon.md.
    *  W1-T4053: only a freshness drain passes a {@link LightPassScope}; every other caller passes nothing.
-   *  W1-T17033: `progress` is told each wait the pass enters, so a held row names what a running pass waits on. */
-  sweepLight?: (scope?: LightPassScope, progress?: LightPassProgress) => Promise<void> | void;
+   *  W1-T17033: every call runs inside `withLightPassProgress` (src/lib/sweep.ts), so the pass can tell the daemon each
+   *  wait it enters and a held row names what a running pass waits on. */
+  sweepLight?: (scope?: LightPassScope) => Promise<void> | void;
   /** W1-T7734 — eligible review demand the last passes left waiting, and the light-pass interval derived
    *  from observed review duration and head churn. Memory only, never a ledger read. `undefined` or
    *  `eligible <= 0` is no demand: the idle branch sleeps as it always has. A `cadenceMs` that is
@@ -3550,8 +3552,9 @@ export function startInterphaseReviewClock(
                 ...(observe ? { observeRepairTurn: observe } : {}) } as const;
               const ordinary: LightPassScope | undefined = handoff
                 ? { reviewOnly: false, ...(passAdmit ? { admit: passAdmit } : {}), observeRepairTurn: observeHandoff } : undefined;
-              await (reviewOnly ? deps.sweepLight!(heapHeldLightPass(deps, log, passAdmit ? { ...named, admit: passAdmit } : named), waits.report)
-                : deps.sweepLight!(heapHeldLightPass(deps, log, ordinary), waits.report));
+              await withLightPassProgress(waits.report, () => (reviewOnly
+                ? deps.sweepLight!(heapHeldLightPass(deps, log, passAdmit ? { ...named, admit: passAdmit } : named))
+                : deps.sweepLight!(heapHeldLightPass(deps, log, ordinary))));
               if (reviewOnly) log("daemon.review_clock.pass", { trigger, ...scopeTag, review_only: true });
               if (trigger === "github-event") log("daemon.review_clock.wake_consumed", { trigger, ...scopeTag });
             } catch (e) {
@@ -4304,7 +4307,8 @@ function startInFlightTicker(
             const pass = (async () => {
               try {
                 const passAdmit = recycleAdmit ?? admit;
-                await deps.sweepLight!(heapHeldLightPass(deps, log, passAdmit ? { reviewOnly: true, scope: "pause", admit: passAdmit } : { reviewOnly: true, scope: "pause" }), waits.report);
+                await withLightPassProgress(waits.report, () => deps.sweepLight!(heapHeldLightPass(deps, log,
+                  passAdmit ? { reviewOnly: true, scope: "pause", admit: passAdmit } : { reviewOnly: true, scope: "pause" })));
               } catch (e) {
                 log("daemon.sweep_light.failed", { phase: owner.phase, review_only: true, error: String((e as Error)?.message ?? e) });
               }
@@ -4339,7 +4343,7 @@ function startInFlightTicker(
           const waits = new LightPassWaits();
           const pass = (async () => {
             try {
-              await deps.sweepLight!(heapHeldLightPass(deps, log, admit ? { reviewOnly: false, admit } : undefined), waits.report);
+              await withLightPassProgress(waits.report, () => deps.sweepLight!(heapHeldLightPass(deps, log, admit ? { reviewOnly: false, admit } : undefined)));
             } catch (e) {
               log("daemon.sweep_light.failed", { error: String((e as Error)?.message ?? e) });
             }
@@ -9738,8 +9742,8 @@ export async function runDaemon(
       const bootWaits = new LightPassWaits();
       const bootPass = (async () => {
         try {
-          await deps.sweepLight?.(heapHeldLightPass(deps, log,
-            { reviewOnly: true, scope: "boot", claimSweepPending: () => claimSweepPending, waitForClaimSweep }), bootWaits.report);
+          await withLightPassProgress(bootWaits.report, () => deps.sweepLight?.(heapHeldLightPass(deps, log,
+            { reviewOnly: true, scope: "boot", claimSweepPending: () => claimSweepPending, waitForClaimSweep })));
         } catch (e) {
           log("daemon.sweep_light.failed", { phase: "boot", error: String((e as Error)?.message ?? e) });
         } finally {
@@ -9915,7 +9919,7 @@ export async function runDaemon(
             await pulseStage.during("idle_light_pass", daemonClock.now(), async () => {
               const waits = new LightPassWaits();
               await trackLightPass(deps, "idle", (async () => {
-                await deps.sweepLight!(heapHeldLightPass(deps, log, { reviewOnly: true, scope: "idle" }), waits.report);
+                await withLightPassProgress(waits.report, () => deps.sweepLight!(heapHeldLightPass(deps, log, { reviewOnly: true, scope: "idle" })));
               })(), daemonClock.now(), waits);
             });
           } catch (e) {
