@@ -1820,6 +1820,12 @@
       "grepHint": "W1-T15800 acceptance and pending-PR behavior"
     },
     {
+      "path": "docs/research/w1-t15941-seven-day-recurrence-evidence.md",
+      "title": "Seven-day recurrence evidence against W1-T15941",
+      "summary": "The published seven-day report supports recurrence of a finished review being withheld",
+      "grepHint": "Seven-day recurrence evidence against W1-T15941"
+    },
+    {
       "path": "docs/research/w1-t16036-incomplete-precheck-and-suite-run.md",
       "title": "Trace the incomplete census precheck and affected-suite run",
       "summary": "The original run's cause remains unresolved: its command, verified suite list,",
