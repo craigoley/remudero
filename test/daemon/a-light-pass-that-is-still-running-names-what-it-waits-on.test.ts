@@ -128,7 +128,7 @@ async function twoStuckPasses(t: TestContext, says: Array<(progress?: LightPassP
   let release = false;
   const { plan, lane } = holdLane(root, deps, () => release && counter.sleeps > 400);
   const run = runDaemon(plan, deps, LANE_HELD);
-  return { rows, scopes, counter, hung,
+  return { rows, scopes, counter, hung, deps,
     async finish() {
       release = true;
       for (const pass of hung) pass.resolve();
@@ -253,6 +253,43 @@ test("W1-T17033 criterion 2: the row written while the ticker's own pass runs na
     }
     await run;
     rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("W1-T17033 criterion 1: a ticker held on its own pass still lists the clock pass filling the other slot", async (t) => {
+  const f = await twoStuckPasses(t, [
+    (progress) => {
+      progress?.({ step: "list_read" });
+      progress?.({ prNumber: 81, step: "walk" });
+      progress?.({ prNumber: 81, step: "github_read" });
+    },
+    () => {},
+  ]);
+  const tickerPass = deferred();
+  f.deps.sweepLight = () => {
+    const progress = currentLightPassProgress();
+    progress?.({ step: "list_read" });
+    progress?.({ prNumber: 82, step: "walk" });
+    progress?.({ prNumber: 82, step: "refill" });
+    return tickerPass.promise;
+  };
+  f.hung[1].resolve();
+  try {
+    for (let i = 0; i < 30 && !f.rows.some((row) => row.step === "daemon.sweep_light.held" && row.extra?.reason === "pass_in_flight"); i++) {
+      await settle();
+    }
+    const held = f.rows.find((row) => row.step === "daemon.sweep_light.held" && row.extra?.reason === "pass_in_flight");
+    assert.ok(held, "the ticker records the hold on its own pass");
+    assert.deepEqual(held.extra!.running, ["review_clock:interphase", "ticker:dispatch"]);
+    assert.deepEqual(held.extra!.passes, [
+      { launcher: "review_clock:interphase", age_ms: 90_000, step: "github_read", pr_number: 81,
+        unsettled: [{ pr_number: 81, step: "github_read" }] },
+      { launcher: "ticker:dispatch", age_ms: 0, step: "refill", pr_number: 82,
+        unsettled: [{ pr_number: 82, step: "refill" }] },
+    ]);
+  } finally {
+    tickerPass.resolve();
+    await f.finish();
   }
 });
 

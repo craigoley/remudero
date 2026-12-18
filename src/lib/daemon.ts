@@ -4327,10 +4327,14 @@ function startInFlightTicker(
           }
           const running = owner.lightPass;
           if (running) {
-            // W1-T17033: the ticker's own pass, named as a full slot's passes are, so one stuck pass is traced too.
+            // W1-T17033: include every pass when this ticker's pass fills the last slot. The clock can
+            // already own another pass, so describing only `running` would hide the pass that occupied
+            // the first slot and leave the full-slot hold unexplained.
             const own = daemonLightPasses(deps).get(running);
+            const full = lightPassSlotsFull(deps);
+            const held = full ?? (own ? [own] : undefined);
             log("daemon.sweep_light.held", { phase: owner.phase, reason: "pass_in_flight",
-              ...(own ? heldLightPassFields([own], daemonClock.now()) : {}) });
+              ...(held ? heldLightPassFields(held, daemonClock.now()) : {}) });
             await Promise.race([running, new Promise<void>((resolve) => setImmediate(resolve))]);
             continue;
           }
