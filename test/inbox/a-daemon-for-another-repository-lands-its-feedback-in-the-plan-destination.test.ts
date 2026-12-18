@@ -1,3 +1,4 @@
+/** W1-T16840 acceptance: a daemon whose target is another repository lands its queued feedback only in the named plan destination. */
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
