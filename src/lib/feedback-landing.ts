@@ -33,7 +33,7 @@ import { budgetedSpawn, killBudgetLeftovers } from "./in-tree-budget.js";
 import { releaseTaskIdReservationAsync, type ReservationReleaseOutcome } from "./task-id-release.js";
 import { reservationHolderBranch, taskIdReservationRef } from "./task-id-reservation.js";
 import { loadPlanFromYaml } from "./plan.js";
-import { planDestinationRepository, type PlanDestination, type PlanDestinationRepository } from "./plan-destination.js";
+import { planDestinationRepository, type PlanDestination, type PlanDestinationRepository, type PlanDestinationRepositoryRead } from "./plan-destination.js";
 import { PLAN_RECONCILE_LANDING_RECORD_LIMIT, planReconcilePrBody, planReconcileProofFor, planReconcileStatusCountProof } from "./plan-reconcile-batch.js";
 import { reconcileShardStatus, requeueShardStatusText } from "./plan-reconcile.js";
 import { readOpsCheckoutAtMainSync } from "./ops-checkout-at-main.js";
@@ -1591,11 +1591,19 @@ export function sweepFeedbackLanding(root: string, opts: SweepFeedbackLandingOpt
  *  directory, each pass reads the plan destination switch and also lands in the destination checkout. */
 export function feedbackLandingSweepRungs(
   root: string,
-  opts: Omit<SweepFeedbackLandingOpts, "planPrPreflight"> & { planDestinationStateDir?: string },
+  opts: Omit<SweepFeedbackLandingOpts, "planPrPreflight"> & {
+    planDestinationStateDir?: string;
+    destinationOnlyFor?: readonly [target: LandingRepository, publicRepository: LandingRepository];
+  },
 ): { atBoot: () => Promise<LandFeedbackResult>; perPoll: () => Promise<LandFeedbackResult> } {
-  const { planDestinationStateDir, ...sweepOpts } = opts;
-  const pass = (): Promise<LandFeedbackResult> => planDestinationStateDir === undefined
-    ? sweepFeedbackLandingAsync(root, sweepOpts) : sweepWithPlanDestination(root, sweepOpts, planDestinationStateDir);
+  const { planDestinationStateDir, destinationOnlyFor, ...sweepOpts } = opts;
+  const pass = (): Promise<LandFeedbackResult> => {
+    if (destinationOnlyFor !== undefined) {
+      return sweepDestinationOnly(root, sweepOpts, planDestinationRepository(planDestinationStateDir), destinationOnlyFor);
+    }
+    return planDestinationStateDir === undefined
+      ? sweepFeedbackLandingAsync(root, sweepOpts) : sweepWithPlanDestination(root, sweepOpts, planDestinationStateDir);
+  };
   return { atBoot: pass, perPoll: pass };
 }
 
@@ -1669,12 +1677,50 @@ async function sweepWithPlanDestination(
   }
   const result = await sweepFeedbackLandingAsync(root, { ...opts, queueScope: toPublic });
   if (!kindOn && toDestination.size === 0) return result;
-  const destination = planDestinationLandingOpts({ ...opts, servedRoot: named.checkoutDir, queueScope: toDestination }, named);
+  await sweepPlanDestination(opts, named, toDestination);
+  return result;
+}
+
+async function sweepDestinationOnly(
+  root: string,
+  opts: SweepFeedbackLandingOpts,
+  named: PlanDestinationRepositoryRead,
+  [target, publicRepository]: readonly [LandingRepository, LandingRepository],
+): Promise<LandFeedbackResult> {
+  const queued = opts.stateRoot === undefined ? [] : queuedFeedbackLandings(opts.stateRoot);
+  const wait = (reason: string): LandFeedbackResult => {
+    opts.log?.("feedback.landing_sweep", {
+      landed: false, pushed: false, plan_destination: named.outcome, plan_destination_reason: reason, queue_waiting: queued.length,
+    });
+    return { landed: false, files: [] };
+  };
+  if (named.outcome === "off") return wait("no plan destination is named");
+  if (named.outcome === "unreadable") return wait(named.reason);
+  const destinationKey = repoKey(named).toLowerCase();
+  // The target and destination checkouts are both keyed by repository name under repos/.
+  if (target.repo === named.repo || root === named.checkoutDir ||
+      [target, publicRepository].some((repo) => repoKey(repo).toLowerCase() === destinationKey)) {
+    return wait("the plan destination names the target or public repository");
+  }
+  if (!planDestinationCheckoutPresent(named.checkoutDir)) return wait("the plan destination checkout is not a git checkout");
+
+  const scope = new Set<string>();
+  for (const rel of queued) {
+    if (await queuedRecordHome(root, named.checkoutDir, rel, true) === "destination") scope.add(rel);
+  }
+  return sweepPlanDestination(opts, named, scope);
+}
+
+function sweepPlanDestination(
+  opts: Omit<SweepFeedbackLandingAsyncOpts, "planPrPreflight">,
+  named: PlanDestinationRepository,
+  queueScope: ReadonlySet<string>,
+): Promise<LandFeedbackResult> {
+  const destination = planDestinationLandingOpts({ ...opts, servedRoot: named.checkoutDir, queueScope }, named);
   const log = destination.log;
-  await sweepFeedbackLandingAsync(named.checkoutDir, {
+  return sweepFeedbackLandingAsync(named.checkoutDir, {
     ...destination, followMain: true, ...(log === undefined ? {} : { log: (step, extra) => log(step, { ...extra, plan_destination: "destination" }) }),
   });
-  return result;
 }
 
 export interface SweepFeedbackLandingAsyncOpts extends Omit<SweepFeedbackLandingOpts, "planPrPreflight"> {
