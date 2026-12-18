@@ -3516,6 +3516,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
   const unfiledGrantNow = async () => unfiledScope && prNumber !== undefined
     ? unfiledScopeGrant(deps.ledgerLines ? deps.ledgerLines() : await readFixScopeHistory(deps.ledgerPath, prNumber), { prNumber }) : undefined;
   let gateRoundStartSha: string | undefined;
+  let gateAdmittedVerbRows: string[] = [];
   let conversation: PrConversation | undefined;
   const readGateConversation = async (): Promise<PrConversation> => {
     try {
@@ -3781,8 +3782,15 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       deps.say(`fix rung: standing down before push — ${prePushStandDown.reason}`);
       return { outcome: "stood_down", review, strikes, retriggers, reason: prePushStandDown.reason, standDownReason: prePushStandDown.reason };
     }
+    let selfServePreview: Awaited<ReturnType<typeof selfServeRound>> | undefined;
+    try { selfServePreview = await selfServeRound(headSha); }
+    catch (error) {
+      deps.log("fix.gate_read_error", { site, read: "self_serve_preview", error: String(error) });
+    }
     const gateRefusal = await gateLooseningRefusal({ worktree: opts.worktreePath,
       roundStartSha: gateRoundStartSha, head: headSha,
+      admittedPaths: [...(selfServePreview?.kind === "admitted" ? [selfServePreview.path] : []),
+        ...(site === "rung.strike" ? gateAdmittedVerbRows : [])],
       git: (cwd, args) => (deps.scopeAmendmentGit ?? hostWorktreeGitAsync)(cwd, args, { maxBuffer: 1 << 26 }),
       conversation: readGateConversation,
       grantedPaths: async () => (await unfiledGrantNow())?.paths ?? [],
@@ -3799,7 +3807,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     if (emptied) return emptied;
     try {
       handedCheckEvidence = undefined;
-      const selfServe = await selfServeRound(headSha);
+      const selfServe = selfServePreview ?? await selfServeRound(headSha);
       if (selfServe.kind === "admitted") {
         deps.log("fix.baseline_self_served", { site, head_sha: headSha, pr_head_sha: review.headSha, path: selfServe.path,
           removed_debt: selfServe.removedDebt, removed_record_only: selfServe.removedRecordOnly, recorded_steps: selfServe.recordedSteps });
@@ -4805,6 +4813,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       const commitGeneratorOutput = deps.commitGeneratorOutput;
       let generatorPush: FixRungOutcome | "refused" | undefined;
       let generatorLanding: FixRoundLanding | undefined;
+      gateAdmittedVerbRows = [];
       try { gateRoundStartSha = (await (deps.scopeAmendmentGit ?? hostWorktreeGitAsync)(opts.worktreePath, ["rev-parse", "HEAD"])).trim(); }
       catch (error) {
         gateRoundStartSha = undefined;
@@ -6051,10 +6060,12 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     const workerHeadReflogBefore = host.readWorktreeHeadReflog(opts.worktreePath);
     // W1-T4458 (ii): this round's own starting head; whatever lands ahead of it is this round's work.
     let roundStartSha: string | undefined;
+    gateAdmittedVerbRows = [];
     try {
       roundStartSha = (await (deps.scopeAmendmentGit ?? hostWorktreeGitAsync)(opts.worktreePath, ["rev-parse", "HEAD"])).trim();
-    } catch {
+    } catch (error) {
       // Unreadable HEAD: commitCount falls back to 0, as before this task — never a throw mid-dispatch.
+      deps.log("fix.gate_read_error", { site: "rung.strike", read: "round_start", error: String(error) });
     }
     gateRoundStartSha = roundStartSha;
     // #10470: guard and lease the tip the worker builds on when it merely advanced from the snapshot.
@@ -6398,6 +6409,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
           : { kind: "scope-needed" as const, paths: outcome.paths, testPaths: [] };
       }
       ownRows = fixHarnessOwnsGit && !proofRepairRound ? await ownVerbRows() : [];
+      gateAdmittedVerbRows = ownRows;
       const attribution = await attributeRed(outcome);
       const paths = outcome?.kind === "NEEDS_SCOPE"
         ? outcome.paths.filter(path => !admitFixTests || !path.startsWith("test/")) : [];

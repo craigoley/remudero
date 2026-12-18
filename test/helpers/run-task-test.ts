@@ -1,5 +1,8 @@
 import { runFixRung as runFixRungProduction } from "../../src/run-task.js";
 import type { MergedTypecheckPorts } from "../../src/lib/merge-probe.js";
+import { existsSync } from "node:fs";
+import { join } from "node:path";
+import { hostWorktreeGitAsync } from "#src/lib/worktree-git.js";
 
 export * from "../../src/run-task.js";
 export { runDiagnoseThenRetry } from "../../src/lib/classify.js";
@@ -23,7 +26,23 @@ export function withDefaultTypecheckPort(options: FixRungArgs[0]): FixRungArgs[0
 
 /** The helper rung over a given production rung, so a test can stand in for the rung and read the options it was handed. */
 export function rungWithDefaultTypecheck(rung: typeof runFixRungProduction) {
-  return async (...args: FixRungArgs) => rung(withDefaultTypecheckPort(args[0]));
+  return async (...args: FixRungArgs) => {
+    const options = withDefaultTypecheckPort(args[0]);
+    // Older shell-less rung fixtures have no Git metadata. Give the new round gate its
+    // fixture head and an empty round diff, while preserving real Git in repository-backed
+    // tests and all explicitly injected scope-amendment readers.
+    if (options.deps.scopeAmendmentGit === undefined && !existsSync(join(options.worktreePath, ".git"))) {
+      options.deps.scopeAmendmentGit = async (worktree, gitArgs, gitOptions) => {
+        if (gitArgs.length === 2 && gitArgs[0] === "rev-parse" && gitArgs[1] === "HEAD") {
+          return options.initialReview?.headSha ?? "fixture-round-start";
+        }
+        if (gitArgs[0] === "diff" && gitArgs[1] === "--no-renames" && gitArgs[2] === "--text" &&
+          gitArgs[3] === "--unified=1000000") return "";
+        return hostWorktreeGitAsync(worktree, gitArgs, gitOptions);
+      };
+    }
+    return rung(options);
+  };
 }
 
 /**

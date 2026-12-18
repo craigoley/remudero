@@ -4,7 +4,7 @@ import { ghJsonAsync } from "./github-transport.js";
 import { classifyInstrumentChange, INSTRUMENT_SURFACE } from "./review.js";
 
 export type PrConversation = { body: string; instructions: string[] } | { unreadable: string };
-export type GateRefusal = { reason: string; files: string[]; detail: string; keys?: string[] };
+export type GateRefusal = { reason: string; files: string[]; detail: string; keys?: string[]; error?: string };
 const instruments = new RegExp(INSTRUMENT_SURFACE.join("|"));
 const exemptionName = /exempt|allow_?list|record_?only|baseline/i;
 const gatePath = (path: string) => instruments.test(path) ||
@@ -110,6 +110,7 @@ function mapKeys(source: string): Set<string> {
 /** Grants use the existing scope question's exact paths; a map key is requested as `file#key`. */
 export async function gateLooseningRefusal(input: {
   worktree: string; roundStartSha?: string; head?: string;
+  admittedPaths?: readonly string[];
   git: (worktree: string, args: string[]) => Promise<string>;
   conversation: () => Promise<PrConversation>;
   grantedPaths: () => Promise<readonly string[]>;
@@ -118,11 +119,17 @@ export async function gateLooseningRefusal(input: {
     detail: `${reason}: the operator's yes naming the exact path${extra} is required before a fix-lane push: ${files.join(", ")}` });
   let diff: string, files: FileChange[];
   try {
-    if (!input.roundStartSha || !input.head) throw new Error("round starting head or candidate unavailable");
-    diff = await input.git(input.worktree, ["diff", "--no-renames", "--text", "--unified=1000000", input.roundStartSha, input.head, "--"]);
+    if (!input.roundStartSha) throw new Error("round starting head unavailable");
+    // Push adapters may omit their candidate SHA. Resolve it from this round's worktree,
+    // never from the PR head, so the diff remains scoped to the round's own work.
+    const candidate = input.head?.trim() || (await input.git(input.worktree, ["rev-parse", "HEAD"])).trim();
+    if (!candidate) throw new Error("round candidate unavailable");
+    diff = await input.git(input.worktree, ["diff", "--no-renames", "--text", "--unified=1000000", input.roundStartSha, candidate, "--"]);
     files = changes(diff);
   } catch (error) {
-    return { reason: "gate-diff-unreadable", files: [], detail: `cannot verify the round's gate diff: ${String(error)}` };
+    const reason = String(error);
+    return { reason: "gate-diff-unreadable", files: [], error: reason,
+      detail: `cannot verify the round's gate diff: ${reason}` };
   }
   const additions: Array<{ file: string; key: string }> = [];
   try {
@@ -133,24 +140,28 @@ export async function gateLooseningRefusal(input: {
       }
     }
   } catch (error) {
-    return { reason: "gate-diff-unreadable", files: files.map(change => change.file), detail: `cannot verify census maps: ${String(error)}` };
+    const reason = String(error);
+    return { reason: "gate-diff-unreadable", files: files.map(change => change.file), error: reason,
+      detail: `cannot verify census maps: ${reason}` };
   }
+  const admittedPaths = new Set(input.admittedPaths ?? []);
   const gates = files.filter(change => gatePath(change.file));
-  if (gates.length === 0 && additions.length === 0) return undefined;
+  const blocked = gates.filter(change => change.added.some(line => line.trim() !== "") &&
+    classifyInstrumentChange(diff, files.map(entry => entry.file), change.file) !== "tightening" &&
+    !admittedPaths.has(change.file));
+  if (blocked.length === 0 && additions.length === 0) return undefined;
+  const touched = [...new Set([...blocked.map(change => change.file), ...additions.map(change => change.file)])];
   const conversation = await input.conversation();
-  const touched = [...new Set([...gates.map(change => change.file), ...additions.map(change => change.file)])];
   if ("unreadable" in conversation) return refusal("pr-conversation-unreadable", touched);
   const ownerRefused = touched.filter(file => conversation.instructions.some(text => text.includes(file) ||
     /baseline|exclusion|ignore|waiver/i.test(text)));
   if (ownerRefused.length > 0) return refusal("owner-refusal", ownerRefused);
-  const blocked = gates.filter(change => change.added.some(line => line.trim() !== "") &&
-    classifyInstrumentChange(diff, files.map(entry => entry.file), change.file) !== "tightening");
-  if (blocked.length === 0 && additions.length === 0) return undefined;
   let granted: readonly string[] = [];
   try { granted = await input.grantedPaths(); }
   catch (error) {
+    const reason = String(error);
     return { ...refusal(additions.length > 0 ? "census-map-key-added" : "gate-loosening", touched),
-      detail: `operator grant unreadable; no exemption can be verified: ${String(error)}` };
+      error: reason, detail: `operator grant unreadable; no exemption can be verified: ${reason}` };
   }
   const keys = additions.filter(({ file, key }) => !granted.includes(`${file}#${key}`));
   if (keys.length > 0) return { ...refusal("census-map-key-added", [...new Set(keys.map(entry => entry.file))], " and key"),
