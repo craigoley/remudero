@@ -121,10 +121,7 @@ test("a task whose every criterion is a guard is not refused by this gate", () =
   assert.equal(code, 0, out);
 });
 
-// ── W1-T14627 — AN OPS TASK'S GUARD RIDES IN THE PR BODY, AND COUNTS ONLY WHEN THE PR NAMES ITS TASK ──
-//
-// An ops-catalog task has no core plan record, so the gate reads the PR body (Actions holds no ops credential).
-// The body now carries the record's `kind: guard`; remudero-review refuses one the record does not declare.
+// W1-T14627: on a body fallback, guard marks count only when the PR names its task.
 const bodyGate = gate as unknown as typeof gate & { BODY_CRITERIA_SOURCE: string };
 const { parseAcceptanceBlock } = await import("#src/lib/review.js");
 

@@ -16,6 +16,8 @@ import { REPO_ROOT } from "./lib/repo-root.mjs";
 import { bodyWithRecoveredIdentity, readEventPayload, resolveTaskIdentity } from "./acceptance-author-gate.mjs";
 import { parseAcceptanceBlock, parseWhitelistedProof, resolvePlanCriteriaAtHead } from "../src/lib/review.ts";
 import { buildAffectedSuitesGraph } from "../src/lib/affected-suites.ts";
+import { instanceStateDir } from "../src/lib/feedback.ts";
+import { catalogTaskContract, findTaskInCatalogs } from "../src/lib/task-lookup.ts";
 
 function defaultGit(args, root) {
   return spawnSync("git", ["-C", root, ...args], { encoding: "utf8" });
@@ -34,22 +36,22 @@ export function resolveMergeBase(baseSha, headSha, { root = REPO_ROOT, git = def
   return { ok: true, mergeBase };
 }
 
-/** Match the reviewer's trailer-at-head resolver, falling back to the body only when that resolver
- * supplied no criteria.  The event checkout is pinned to `headSha` by the workflow. */
+/** Resolve core criteria at the event head and keep the body ready if an ops read is needed. */
 export function criteriaForReview(body, headSha, { root = REPO_ROOT, resolveAtHead = resolvePlanCriteriaAtHead } = {}) {
   const resolved = resolveAtHead(body, root, "plan/tasks.yaml", headSha);
   if (resolved.criteria.length > 0) return { criteria: resolved.criteria, source: resolved.source ?? "task acceptance" };
-  return { criteria: parseAcceptanceBlock(body), source: BODY_CRITERIA_SOURCE };
+  const fallback = { criteria: parseAcceptanceBlock(body), source: BODY_CRITERIA_SOURCE };
+  // Risk is required on a parsed core record, even when that record has no criteria.
+  if (resolved.taskId === undefined || resolved.taskRisk !== undefined || resolved.divergence !== undefined) return fallback;
+  return { ...fallback, opsTaskId: resolved.taskId };
 }
 
 /** The source {@link criteriaForReview} names when it fell back to the PR body. */
 export const BODY_CRITERIA_SOURCE = "PR body Acceptance block";
 
 /**
- * W1-T14627: a body `kind: guard` is exempt only on a PR that names its task. An ops-catalog task's record is out of
- * this job's reach (Actions holds no ops credential), so the body carries the record's guard here and remudero-review,
- * which reads the record, refuses a body guard the record does not declare. A PR naming no task has no record to
- * back a guard, so its body guards are executed like any other criterion. Criteria from the core plan pass unchanged.
+ * W1-T14627: on a body fallback, a PR naming its task keeps its body guard marks. Review checks those marks against
+ * the task record. A PR naming no task executes its body guards like any other criterion.
  */
 export function honouredGuards(criteria, source, taskId) {
   if (source !== BODY_CRITERIA_SOURCE || taskId !== undefined) return criteria;
@@ -58,6 +60,31 @@ export function honouredGuards(criteria, source, taskId) {
     const { kind: _guard, ...executed } = criterion;
     return executed;
   });
+}
+
+async function resolveOpsCriteria(run, { stateDir, api } = {}) {
+  let reason = "unreadable";
+  try {
+    const resolvedStateDir = stateDir ?? instanceStateDir();
+    const read = () => findTaskInCatalogs(run.opsTaskId, {
+      byId: new Map(), stateDir: resolvedStateDir, api,
+      opsRead: { stateDir: resolvedStateDir, blobsOnly: true },
+    });
+    let record = await read();
+    if (record.outcome === "unreadable" && record.reason === "ops-ref_moved") record = await read();
+    if (record.outcome === "found" && record.catalog === "ops") {
+      const { criteria, source } = catalogTaskContract(record);
+      if (criteria.length > 0) return { ...run, criteria, source };
+      reason = "has no acceptance criteria";
+    } else if (record.outcome === "absent") {
+      reason = "unavailable";
+    }
+  } catch (error) {
+    // A failed instance/config read also falls back. Its diagnostic can contain private paths.
+    void error;
+  }
+  run.log.log(`proof-discrimination: ops catalog record ${reason} — using ${BODY_CRITERIA_SOURCE}.`);
+  return run;
 }
 
 /** Run the public diagnostic command instead of duplicating any proof parsing or execution. */
@@ -462,10 +489,10 @@ function prepareProofDiscrimination(argv, {
   }
   // W1-T4206: the reviewer's identity surfaces, in its order — the body trailer, then a run-shaped head ref.
   const identity = resolveTaskIdentity({ body: payload.body, headRefName: payload.headRefName });
-  const { criteria, source } = resolveCriteria(bodyWithRecoveredIdentity(payload.body, identity), payload.headSha, { root });
+  const { criteria, source, opsTaskId } = resolveCriteria(bodyWithRecoveredIdentity(payload.body, identity), payload.headSha, { root });
   const taskId = identity.taskId;
   return { criteria: honouredGuards(criteria, source, taskId), mergeBase: base.mergeBase, runProof, payload, source,
-    taskId, identity, root, baseline, log, executorDigests, writeResult, resultPath: values["result-path"] };
+    taskId, opsTaskId, identity, root, baseline, log, executorDigests, writeResult, resultPath: values["result-path"] };
 }
 
 /** W1-T15183: the verdict and its log for one evaluated head, the same for both entry points. */
@@ -531,15 +558,18 @@ function reportProofDiscrimination({ mergeBase, payload, source, taskId, identit
 export function main(argv, deps = {}) {
   const run = prepareProofDiscrimination(argv, deps);
   if (run.exit !== undefined) return run.exit;
-  return reportProofDiscrimination(run, evaluateProofDiscrimination(run.criteria, run.mergeBase, run.runProof));
+  const evaluate = (resolved) => reportProofDiscrimination(resolved,
+    evaluateProofDiscrimination(resolved.criteria, resolved.mergeBase, resolved.runProof));
+  return run.opsTaskId === undefined ? evaluate(run) : resolveOpsCriteria(run, deps.taskLookup).then(evaluate);
 }
 
 /** W1-T15183: the command-line entry. {@link main} with the proofs run concurrently, up to the runner's cores;
  *  the verdict, the published record and the exit codes are {@link main}'s. */
 export async function mainConcurrent(argv, deps = {}) {
   const root = deps.root ?? REPO_ROOT;
-  const run = prepareProofDiscrimination(argv, { runProof: (proof, base) => runCheckProofAsync(proof, base, { root }), ...deps });
-  if (run.exit !== undefined) return run.exit;
+  const prepared = prepareProofDiscrimination(argv, { runProof: (proof, base) => runCheckProofAsync(proof, base, { root }), ...deps });
+  if (prepared.exit !== undefined) return prepared.exit;
+  const run = prepared.opsTaskId === undefined ? prepared : await resolveOpsCriteria(prepared, deps.taskLookup);
   const result = await evaluateProofDiscriminationConcurrently(run.criteria, run.mergeBase, run.runProof,
     { poolSize: deps.poolSize });
   return reportProofDiscrimination(run, result);
