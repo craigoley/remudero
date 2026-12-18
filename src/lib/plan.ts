@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import { execFile, execFileSync, type ExecFileSyncOptionsWithStringEncoding } from "node:child_process";
 import { basename, dirname, join, posix } from "node:path";
 import { fileURLToPath } from "node:url";
-import { parse as parseYaml, type DocumentOptions } from "yaml";
+import { parse as parseYaml, parseDocument, type DocumentOptions } from "yaml";
 import { RmdError } from "./errors.js";
 import { resolveOwnerRepoAt } from "./owner-repo.js";
 import { readFileIfExists } from "./fs-race-safe.js";
@@ -280,6 +280,8 @@ export interface Task {
   /** W1-T13680: the public commit an ops copy was moved from, as `remudero@<40-hex sha>` on one line of its own
    *  (the ops gate's shape). Present only on an ops copy; a shared id carrying it is a pending move. */
   moved_from?: string;
+  /** Exact task source with at most one moved_from line removed; absent for hand-built or unlocatable tasks. */
+  sourceContractDigest?: string;
   /** W1-T2920: {@link parseTasksFromYaml}'s `sourceLabel` enables constant-time {@link taskRecordPath}.
    *  Monolith/shard path or git-ref label; optional for hand-built tasks that were never parsed. */
   sourcePath?: string;
@@ -945,8 +947,21 @@ export function parseTasksFromYaml(
   if (!Array.isArray(raw)) throw new PlanError("plan must be a YAML list of task entries (schema v1).");
   detachStrings(raw);
 
+  const document = parseDocument(text, yamlOptions);
+  const sourceDigests = document.contents && "items" in document.contents
+    ? document.contents.items.map((item) => {
+      const range = (item as { range?: [number, number, number?] }).range;
+      if (!range) return undefined;
+      const source = text.slice(range[0], range[1]);
+      let movedFromLines = 0;
+      const contract = source.replace(MOVED_FROM_LINE, () => { movedFromLines++; return ""; });
+      if (movedFromLines > 1) return undefined;
+      return createHash("sha256").update(contract, "utf8").digest("hex");
+    })
+    : [];
+
   const byId = new Map<string, Task>();
-  return raw.map((entry) => {
+  return raw.map((entry, entryIndex) => {
     if (typeof entry !== "object" || entry === null) throw new PlanError("each task must be a mapping.");
     const e = entry as Record<string, unknown>;
     const id = req(e.id as string, "id", String(e.id ?? "<unknown>"));
@@ -1045,6 +1060,7 @@ export function parseTasksFromYaml(
       retirement,
       superseded_by: supersededBy,
       ...(typeof e.moved_from === "string" ? { moved_from: e.moved_from } : {}),
+      ...(sourceDigests[entryIndex] !== undefined ? { sourceContractDigest: sourceDigests[entryIndex] } : {}),
       // W1-T2920: capture provenance once so taskRecordPath needs no reread (see Task.sourcePath).
       sourcePath: sourceLabel,
       ...(e.needs_input !== undefined ? { needs_input: readNeedsInput(e.needs_input) } : {}),
@@ -2112,7 +2128,8 @@ export function taskIntentDigest(task: Task): string {
     }
     return JSON.stringify(v) ?? "null";
   };
-  const { new_path_approval_ref: _ref, risk_ruling: _ruling, sourcePath: _label, ...acted } = task;
+  const { new_path_approval_ref: _ref, risk_ruling: _ruling, sourcePath: _label,
+    sourceContractDigest: _sourceContract, ...acted } = task;
   return createHash("sha256").update(`remudero:${NEW_PATH_APPROVAL_PROTOCOL}:task-intent\0${stable(acted)}`).digest("hex");
 }
 

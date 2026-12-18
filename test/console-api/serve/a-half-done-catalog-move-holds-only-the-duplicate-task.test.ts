@@ -124,6 +124,7 @@ test("W1-T14196 criterion 2: a changed private contract refuses the catalog with
   for (const copy of [movedCopy.replace(secret, `${secret}_CHANGED`),
     movedCopy.replace(`title: Task ${movedId}`, `title: ${secret}`),
     movedCopy.replace("verify: human", "verify: 'human'"),
+    movedCopy.replace("  title:", "  status: merged\n  title:"),
     `${movedCopy}  description: ${secret}\n`]) {
     const api = opsApi({ [movedFile]: copy, [`${opsId}.yaml`]: record(opsId) });
     const catalog = await readBoardCatalogs(() => primary, state, api);
