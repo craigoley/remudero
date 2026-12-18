@@ -97,7 +97,7 @@ import { requestStop } from "../src/lib/fleet-control.js";
 import { LaunchdPlistError } from "../src/lib/launchd.js";
 import { RMD_TMP_PREFIX } from "../src/lib/tmp.js";
 import type { AlertLaneAlert } from "../src/lib/alert-lane.js";
-import type { AlertGateway } from "../src/lib/ops.js";
+import { buildAlertEscalation, type AlertGateway } from "../src/lib/ops.js";
 import { realOnboardFsDeps, type Inventory, type OnboardGhGateway } from "../src/lib/onboard/inventory.js";
 import type { Candidate } from "../src/lib/onboard/recon.js";
 import { realReconFsDeps, type ReconGhGateway } from "../src/lib/onboard/recon.js";
@@ -7742,6 +7742,27 @@ test("alertFixCommand: a real (non-dry-run) pass dispatches the 'act' alert, esc
   const printed = logSpy.mock.calls.map((c) => String(c.arguments[0])).join("\n");
   assert.match(printed, /dispatched 1 · escalated 1/);
   rmSync(root, { recursive: true, force: true });
+});
+
+test("alertFixCommand: an alert `rmd ops` already escalated for this repository stays quiet; another repository's same number does not silence it", async (t) => {
+  t.mock.method(console, "log", () => {});
+  for (const [escalatedRepo, expected] of [["remudero", []], ["other-repo", ["302"]]] as const) {
+    const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}alert-fix-cmd-prior-`));
+    const ledgerPath = join(root, "ledger.ndjson");
+    writeFileSync(ledgerPath, `${JSON.stringify({ ts: new Date(0).toISOString(), run_id: "OPS-1", step: "escalation.issue_opened",
+      task_id: buildAlertEscalation(ALERT_FIX_CRITICAL_ALERT, "craigoley", escalatedRepo).taskId })}\n`);
+    const escalated: string[] = [];
+    const code = await alertFixCommand([], {
+      config: { root } as Config, ledgerPath, runId: "ALERT-FIX-CMD-PRIOR",
+      resolveOwnerRepo: () => ({ owner: "craigoley", repo: "remudero" }),
+      gateway: fakeAlertGateway([ALERT_FIX_CRITICAL_ALERT]),
+      dispatch: async () => { throw new Error("a critical alert is never dispatched"); },
+      escalate: (alert) => { escalated.push(alert.id); return "https://github.com/craigoley/remudero/issues/1"; },
+    });
+    assert.equal(code, 0);
+    assert.deepEqual(escalated, expected, escalatedRepo);
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 class AlertFixProcessExitCalled extends Error {

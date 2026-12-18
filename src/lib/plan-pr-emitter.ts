@@ -667,6 +667,8 @@ export interface PlanPrPreflightInput {
   body: string;
   headRef?: string;
   codeRoot?: string;
+  /** Public main pinned and fetched by the caller; never inferred from a moved copy. */
+  publicCommit?: string;
   /** Check PR-body proofs against the candidate plan checkout when they assert plan-file contents. */
   bodyProofRoot?: "code" | "plan";
 }
@@ -975,9 +977,10 @@ function codeRootLint(cwd: string, codeRoot: string): { entry: string; args: str
   if (!entry) throw new Error("the public code root lint has no script");
   return { entry, args: [...args, "--repo-root", cwd, "--code-root", codeRoot] };
 }
-function codeRootTaskIds(codeRoot: string, headRef?: string): { entry: string; args: string[] } {
+function codeRootTaskIds(codeRoot: string, headRef?: string, publicCommit?: string): { entry: string; args: string[] } {
   const entry = join(codeRoot, TASK_ID_SCRIPT);
-  return { entry, args: [entry, ...taskIdArgv(headRef).slice(1), "--code-root", codeRoot, "--baseline", join(codeRoot, "scripts/task-id-existence-baseline.json")] };
+  return { entry, args: [entry, ...taskIdArgv(headRef).slice(1), "--code-root", codeRoot, "--baseline", join(codeRoot, "scripts/task-id-existence-baseline.json"),
+    ...(publicCommit === undefined ? [] : ["--public-commit", publicCommit])] };
 }
 /** The four checks that shell out inside `cwd` (`checkProof` answers check-proof's exit), sync and awaited, budgeted. */
 const defaultPreflightChecks = {
@@ -985,8 +988,8 @@ const defaultPreflightChecks = {
     if (codeRoot === undefined) return runInTree(cwd, LINT_PLAN_SCRIPT, LINT_PLAN_ARGV, budgetMs);
     const launch = codeRootLint(cwd, codeRoot); return runInTree(cwd, launch.entry, launch.args, budgetMs);
   },
-  taskIdExistence: (cwd: string, headRef: string | undefined, budgetMs: number, codeRoot?: string): PlanPrPreflightReading => {
-    const launch = codeRoot === undefined ? { entry: TASK_ID_SCRIPT, args: taskIdArgv(headRef) } : codeRootTaskIds(codeRoot, headRef);
+  taskIdExistence: (cwd: string, headRef: string | undefined, budgetMs: number, codeRoot?: string, publicCommit?: string): PlanPrPreflightReading => {
+    const launch = codeRoot === undefined ? { entry: TASK_ID_SCRIPT, args: taskIdArgv(headRef) } : codeRootTaskIds(codeRoot, headRef, publicCommit);
     return taskIdReading(runInTree(cwd, launch.entry, launch.args, budgetMs));
   },
   shardCensus: (cwd: string, budgetMs: number): PlanPrPreflightReading => runShardCensus(cwd, budgetMs),
@@ -1000,8 +1003,8 @@ const defaultPreflightChecksAsync = {
     if (codeRoot === undefined) return runInTreeAsync(cwd, LINT_PLAN_SCRIPT, LINT_PLAN_ARGV, budgetMs);
     const launch = codeRootLint(cwd, codeRoot); return runInTreeAsync(cwd, launch.entry, launch.args, budgetMs);
   },
-  taskIdExistence: async (cwd: string, headRef: string | undefined, budgetMs: number, codeRoot?: string): Promise<PlanPrPreflightReading> => {
-    const launch = codeRoot === undefined ? { entry: TASK_ID_SCRIPT, args: taskIdArgv(headRef) } : codeRootTaskIds(codeRoot, headRef);
+  taskIdExistence: async (cwd: string, headRef: string | undefined, budgetMs: number, codeRoot?: string, publicCommit?: string): Promise<PlanPrPreflightReading> => {
+    const launch = codeRoot === undefined ? { entry: TASK_ID_SCRIPT, args: taskIdArgv(headRef) } : codeRootTaskIds(codeRoot, headRef, publicCommit);
     return taskIdReading(await runInTreeAsync(cwd, launch.entry, launch.args, budgetMs));
   },
   shardCensus: (cwd: string, budgetMs: number): Promise<PlanPrPreflightReading> => runShardCensusAsync(cwd, budgetMs),
@@ -1245,7 +1248,7 @@ export function planPrPreflight(input: PlanPrPreflightInput, checks: PlanPrPrefl
     tally.record(check, reading);
   };
   read("lint-plan", () => codeRoot === undefined ? d.lintPlan(input.cwd, budgetMs()) : d.lintPlan(input.cwd, budgetMs(), codeRoot));
-  read("task-id-existence", () => codeRoot === undefined ? d.taskIdExistence(input.cwd, input.headRef, budgetMs()) : d.taskIdExistence(input.cwd, input.headRef, budgetMs(), codeRoot));
+  read("task-id-existence", () => codeRoot === undefined ? d.taskIdExistence(input.cwd, input.headRef, budgetMs()) : d.taskIdExistence(input.cwd, input.headRef, budgetMs(), codeRoot, input.publicCommit));
   read("proof-discrimination", () => proofDiscrimination(
     input.cwd,
     input.body,
@@ -1285,7 +1288,7 @@ export async function planPrPreflightAsync(
     return tally.result();
   }
   await read("lint-plan", () => codeRoot === undefined ? d.lintPlan(input.cwd, budgetMs()) : d.lintPlan(input.cwd, budgetMs(), codeRoot));
-  await read("task-id-existence", () => codeRoot === undefined ? d.taskIdExistence(input.cwd, input.headRef, budgetMs()) : d.taskIdExistence(input.cwd, input.headRef, budgetMs(), codeRoot));
+  await read("task-id-existence", () => codeRoot === undefined ? d.taskIdExistence(input.cwd, input.headRef, budgetMs()) : d.taskIdExistence(input.cwd, input.headRef, budgetMs(), codeRoot, input.publicCommit));
   await read("proof-discrimination", () => proofDiscriminationAsync(
     input.cwd,
     input.body,
@@ -1418,7 +1421,7 @@ export async function planPrPreflightAtCommitAsync(
     try {
       await add;
       borrowNodeModules(repoDir, firstParent.tree);
-      return await taskIds(firstParent.tree, headRef, budget, root);
+      return await taskIds(firstParent.tree, headRef, budget, root, pr.publicCommit);
     } catch (e) {
       const result = treeNotMaterialized(`${commitSha}^1`, e, budgetMs, add.child.pid); // a parent it cannot read: the commit's red stands
       if (result.timedOut !== undefined && !(await waitForProcessGroupExit(add.child.pid))) firstParent.leaveForSafety = true;
@@ -1426,8 +1429,8 @@ export async function planPrPreflightAtCommitAsync(
     }
   };
   const treeChecks: PlanPrPreflightAsyncChecks = codeRoot === undefined ? checks : { ...checks,
-    taskIdExistence: async (cwd, headRef, budget, root) => {
-      const reading = await taskIds(cwd, headRef, budget, root);
+    taskIdExistence: async (cwd, headRef, budget, root, publicCommit) => {
+      const reading = await taskIds(cwd, headRef, budget, root, publicCommit);
       if (reading.status !== 1 || root === undefined || unresolvedIdBlock(reading.output) === undefined) return reading;
       return withoutInheritedIds(reading, await readFirstParent(headRef, budget, root));
     } };

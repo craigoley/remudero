@@ -801,6 +801,7 @@ import { mainCeilingLogReducer, mainRepairRecordsFromLedger, mainRepairMergesBri
 import { emailChannel, imessageChannel, notify, renderEscalationPing, type NotifyChannel } from "./lib/notify.js";
 import {
   alertOriginId,
+  alertLaneHistory,
   alertTaskId,
   buildAlertEscalation,
   ghAlertGateway,
@@ -1460,6 +1461,7 @@ import {
   staleFixDispatchShadowInputs,
   withStaleFixDispatchShadow,
   type StaleFixDispatchShadow,
+  readStaleFixDispatchCwdCensus,
 } from "./lib/stale-fix-dispatch-recovery.js";
 import { prStateCommand } from "./lib/pr-state.js";
 import { previewPlanTaskMigration } from "./lib/plan-task-migration.js";
@@ -2938,6 +2940,11 @@ export function buildSweepEffects(
   return buildSweepEffectsFromModule(sweepCommandHost({ freshTreeGit: (args) => execFileSync("git", args, { encoding: "utf8", stdio: "pipe" }).toString() }), { ...deps, feedbackLandingStateRoot: deps.feedbackLandingStateRoot ?? deps.config.root });
 }
 
+/** W1-T17259: a judgment that holds a reviewed, green head's merge waits for memory with the reviews, not the advisory lanes.
+ *  Its shadow copy decides nothing and keeps its own place. */
+export const mergeHoldingJudgeStart = (args: SpawnWorkerArgs): SpawnWorkerArgs =>
+  args.routingTrial?.id === JUDGE_SHADOW_TRIAL_ID ? args : { ...args, memoryRankAs: "review" };
+
 /**
  * W1-T5633 — the sweep's code-scanning judge and its PR comment, wired beside {@link handedOffHeadRiskJudge} at every sweep entrypoint. The judge is the
  * SAME mount, policy and spend collector, shown the alerts and the PR's own diff hunks (REST `patch`, bounded); its escalation is a no-op, because an
@@ -2991,7 +2998,7 @@ export function codeScanningJudgeDeps(
             // W1-T14916: a spawn a retired daemon withheld is not an empty answer; throw so the gate writes no ruling.
             const raw = spawn ?? benchmarkNonDispatchSpawn("risk-judge");
             const guarded: typeof spawnWorker = async (args) => {
-              const result = await raw(args);
+              const result = await raw(mergeHoldingJudgeStart(args));
               if (result.notStarted !== undefined) throw new WorkerNotStartedError(result.notStarted);
               return result;
             };
@@ -3061,7 +3068,7 @@ export function handedOffHeadRiskJudge(
           // W1-T14916: a withheld spawn (either tier) throws rather than parsing its empty text as unparseable.
           const raw = spawn ?? benchmarkNonDispatchSpawn("risk-judge");
           const guarded: typeof spawnWorker = async (args) => {
-            const result = await raw(args);
+            const result = await raw(mergeHoldingJudgeStart(args));
             if (result.notStarted !== undefined) throw new WorkerNotStartedError(result.notStarted);
             return result;
           };
@@ -3093,7 +3100,7 @@ export function handedOffHeadRiskJudge(
 import { dropDerivativeAggregateCiFailure } from "./lib/derivative-ci-failure.js";
 import { applyCorrection } from "./lib/correct.js";
 import { projectHeldTaskQuestionGates, renderHeldTaskQuestions } from "./lib/human-gate.js";
-import { DEFAULT_PRUNE_GRACE_MS, appendQuestion, ghJson, ghRateLimitRefusalUnknown, type GhRateLimitRefusal, parseDecisionRequest, parseFollowups, parseLearningsUsed, parseSkillsUsed, parseQuestion, parseReconReport, parseReport, pruneStaleRuns, reapStaleWorktrees, removeWorktreeBase, removeRunLock, renderWorkerSettings, resolveGenericRouteToolBound, harnessOwnsGitFor, IMPLEMENT_CASH_TOOLS, IMPLEMENT_CLAUDE_TOOLS, WORKER_RULE_TOOL_NAME, implementToolBound, resolveDispatchLaneToolBound, cashDivertSpawnFields, cashFallbackRefusal, runAdhocLaneReapRung, runWorktreeReapRung, spawnWorker, readClaudeProviderCapacity, activeWorkerCount, cacheTokenLedgerFields, capStderrExcerpt, REPORT_EXCERPT_CAP, STDERR_EXCERPT_CAP, noPrReportExcerpt, foreignTreeStandDownReason, listRegisteredWorktrees, readRunLock, runLockPath, runLockRecord, workerLedgerFields, workerTranscript, withAssignmentTrailer, resolveCommitAssignment, uniqueRunBranch, excludeNodeModulesFromGit, linkWorktreeNodeModules, resolveNodeModulesSource, worktreeAdd, worktreeAddAsync, worktreeLockIsPidAlive, worktreeRemove, worktreeRemoveAsync, worktreeRemoveIfPresent, worktreeRemoveIfPresentAsync, worktreesDir, writeRunLock, WorktreeBaseStaleError, WorktreeNodeModulesRefusedError, detectWorktreeBaseUncheckableStreak, WORKTREE_BASE_UNCHECKABLE_STREAK_BOUND, type RunLockInfo, type SpawnWorkerArgs, buildInboxDraftWorkerArgs, type ForeignTreeStandDown, type RegisteredWorktree, type WorkerResult, type WorktreeReapSummary, openUsageProbeSession, type UsageProbeQueryFn, WorkerStateTracker, DEFAULT_WORKER_QUIET_FLOOR_MS, type WorkerState, type WorkerStreamObserver, type WorkerStreamEvent, type WorkerSelectionAssignment, WorkerAbandonedError, SubscriptionOnlyRefusedError, deliverOperatorAnswerToRunningWorker, sharesHarnessCheckout, unwireCredentialHelperSocket, wireCredentialHelperSocket, workerContinuation, workerExecutionForProvider, taskInputAnswerWithLedger } from "./lib/worker.js";
+import { DEFAULT_PRUNE_GRACE_MS, appendQuestion, ghJson, ghRateLimitRefusalUnknown, type GhRateLimitRefusal, parseDecisionRequest, parseFollowups, parseLearningsUsed, parseSkillsUsed, parseQuestion, parseReconReport, parseReport, pruneStaleRuns, reapStaleWorktrees, removeWorktreeBase, removeRunLock, renderWorkerSettings, resolveGenericRouteToolBound, harnessOwnsGitFor, IMPLEMENT_CASH_TOOLS, IMPLEMENT_CLAUDE_TOOLS, WORKER_RULE_TOOL_NAME, implementToolBound, resolveDispatchLaneToolBound, cashDivertSpawnFields, cashFallbackRefusal, runAdhocLaneReapRung, runWorktreeReapRung, spawnWorker, readClaudeProviderCapacity, activeWorkerCount, cacheTokenLedgerFields, capStderrExcerpt, REPORT_EXCERPT_CAP, STDERR_EXCERPT_CAP, noPrReportExcerpt, foreignTreeStandDownReason, listRegisteredWorktrees, readRunLock, runLockPath, runLockRecord, workerLedgerFields, workerTranscript, withAssignmentTrailer, resolveCommitAssignment, uniqueRunBranch, excludeNodeModulesFromGit, linkWorktreeNodeModules, resolveNodeModulesSource, worktreeAdd, worktreeAddAsync, worktreeLockIsPidAlive, worktreeRemove, worktreeRemoveAsync, worktreeRemoveIfPresent, worktreeRemoveIfPresentAsync, worktreesDir, writeRunLock, WorktreeBaseStaleError, WorktreeNodeModulesRefusedError, detectWorktreeBaseUncheckableStreak, WORKTREE_BASE_UNCHECKABLE_STREAK_BOUND, type RunLockInfo, type SpawnWorkerArgs, buildInboxDraftWorkerArgs, type ForeignTreeStandDown, type RegisteredWorktree, type WorkerResult, type WorktreeReapSummary, openUsageProbeSession, type UsageProbeQueryFn, WorkerStateTracker, DEFAULT_WORKER_QUIET_FLOOR_MS, type WorkerState, type WorkerStreamObserver, type WorkerStreamEvent, type WorkerSelectionAssignment, WorkerAbandonedError, SubscriptionOnlyRefusedError, deliverOperatorAnswerToRunningWorker, sharesHarnessCheckout, JUDGE_SHADOW_TRIAL_ID, unwireCredentialHelperSocket, wireCredentialHelperSocket, workerContinuation, workerExecutionForProvider, taskInputAnswerWithLedger } from "./lib/worker.js";
 import { healedReviewerTreeTools, readTaskInputAnswer, workerHeadroomTiming, workerSpawnRetiredBy, WorkerNotStartedError, WorkerSpawnRetiredError } from "./lib/worker.js";
 import {
   QuietRoundEndedError, createQuietBoundHistory, guardSpawnWithQuietWatchdog, productionQuietWorkerJudge, quietHistoryOptions,
@@ -4364,7 +4371,7 @@ function prOwnerRecoverCommonPorts(opts: PrOwnerRecoverOptions): Omit<RecoveryPo
     processActor: () => deriveLedgerActor(),
     probeProcess: (holder) => defaultProbeProcess(holder, { hostname }),
     descendants: (pid) => defaultDescendants(pid),
-    cwdCensus: (path) => ({ state: readProcessCwdCensus(path).state }),
+    cwdCensus: readStaleFixDispatchCwdCensus,
     nowIso: () => systemClock.iso(),
     nonce: () => randomUUID().replace(/-/g, ""),
     hostname,
@@ -10797,7 +10804,10 @@ function* fixCensusSnapshotSteps(
   }
   const precheck = yield* step(() => run(process.execPath, [join(scriptsRoot, "scripts/census-precheck.mjs"), "--root", root],
     { cwd: scriptsRoot, env, encoding: "utf8", timeout: controllerTimeBoundMs, maxBuffer: 64 * 1024 * 1024 }));
-  const text = `${precheck.stdout ?? ""}${precheck.stderr ?? ""}`;
+  const output = `${precheck.stdout ?? ""}${precheck.stderr ?? ""}`;
+  // W1-T17263: the parts the precheck started, in order; one it was stopped in is the last.
+  const stages = [...output.matchAll(/^census-stage: (\{.*\})$/gm)].map(([, stage]) => JSON.parse(stage!) as Record<string, unknown>);
+  const text = output.replace(/^census-stage: \{.*\}\n/gm, "");
   let unmeasured = precheck.status === 2 ? text.trim() : undefined;
   const unavailable = (subject: string, result: CensusChildResult, output: string) => {
     unmeasured = `${subject}: ${String(result.error ?? result.signal ?? (output || `exit ${result.status} without a complete test summary`)).slice(-4000)}`;
@@ -10844,7 +10854,8 @@ function* fixCensusSnapshotSteps(
   }
   log("fix.census_check", { outcome: refusal ? "refused" : unmeasured ? "partially-measured" : "passed",
     ...(refusal ? { refusal: refusal.text } : {}), ...(unmeasured ? { reason: unmeasured } : {}),
-    ...(timedOutChildren.length > 0 ? { timed_out_child: timedOutChildren.join(", ") } : {}) });
+    ...(timedOutChildren.length > 0 ? { timed_out_child: timedOutChildren.join(", ") } : {}),
+    ...(stages.length > 0 ? { stages } : {}) });
   return { refusal, unmeasured };
 }
 
@@ -41432,12 +41443,14 @@ export async function alertFixCommand(rest: string[], deps: AlertFixCommandDeps 
     return 0;
   }
 
+  const history = alertLaneHistory(await readLiveLedgerRowsOffLoop(ledgerPath), open, owner, repo);
   const result = await runAlertLane(open, policy, {
     ledgerPath,
     runId,
+    readLedger: () => history,
     escalate:
       deps.escalate ??
-      ((alert) => escalate(buildAlertEscalation(alert), { issues: ghIssueGateway(owner, repo), ledgerPath, runId })),
+      ((alert) => escalate(buildAlertEscalation(alert, owner, repo), { issues: ghIssueGateway(owner, repo), ledgerPath, runId })),
     dispatch: deps.dispatch ?? (async (alert) => dispatchAlertFixRun(owner, repo, config, alert, ledgerPath, runId)),
   });
 

@@ -468,6 +468,7 @@ test("the daemon's code-scanning judge reads the PR's diff hunks, drives the rea
     const config = { claudeBin: "/bin/true", root, installRoot: process.cwd() } as unknown as Parameters<typeof runTaskModule.codeScanningJudgeDeps>[2];
     const reads: string[][] = [];
     const prompts: string[] = [];
+    const ranks: unknown[] = [];
     const logged: Array<Record<string, unknown>> = [];
     const deps = runTaskModule.codeScanningJudgeDeps(
       "craigoley",
@@ -478,6 +479,7 @@ test("the daemon's code-scanning judge reads the PR's diff hunks, drives the rea
       (step, extra) => logged.push({ step, ...extra }),
       async (args) => {
         prompts.push(String(args.prompt));
+        ranks.push(args.memoryRankAs);
         return { text: "RISK_VERDICT: low\nRISK_CONFIDENCE: 0.95\nRISK_REASON: the replaced input is a constant", costUsd: 0, numTurns: 1 } as unknown as WorkerResult;
       },
       async (args) => {
@@ -493,6 +495,7 @@ test("the daemon's code-scanning judge reads the PR's diff hunks, drives the rea
     assert.equal(judgment.ruling, "false_positive", "a confident low verdict is a false positive");
     assert.deepEqual(reads, [["api", `repos/craigoley/remudero/pulls/${N}/files?per_page=100`]], "the PR's file patches are read once");
     assert.equal(prompts.length, 1, "one real judge spawn");
+    assert.deepEqual(ranks, ["review"], "W1-T17259: the judge holds a merge, so it waits for memory with the reviews");
     assert.match(prompts[0], /CODE-SCANNING JUDGE/);
     assert.match(prompts[0], /KNOWN\.replace\('x', 'y'\)/, "the alert's own file hunk is shown");
     assert.match(prompts[0], /no diff hunk could be read/, "an alert in an unpatched file says so");

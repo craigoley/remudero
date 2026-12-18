@@ -711,6 +711,7 @@ export function tallyDispatchFilters(): {
   onFiltered: (task: Task, reason: DispatchFilterReason) => void;
   snapshot: () => IdleReasonTally;
   signature: () => string;
+  all: () => Record<DispatchFilterReason, string[]>;
 } {
   const seen: Record<DispatchFilterReason, string[]> = {
     "already-merged": [],
@@ -741,6 +742,8 @@ export function tallyDispatchFilters(): {
     // The CHANGE key: the daemon re-emits only when this differs, so an unchanged picture does not
     // repeat 390 times. Ids are included so a swap of equal-sized buckets still counts as a change.
     signature: () => JSON.stringify(seen),
+    // W1-T17269: every declined id, uncapped, for the daily frontier summary.
+    all: () => Object.fromEntries(Object.entries(seen).map(([r, ids]) => [r, [...ids]])) as Record<DispatchFilterReason, string[]>,
   };
 }
 
