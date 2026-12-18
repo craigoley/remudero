@@ -1774,7 +1774,7 @@
     {
       "path": "docs/research/w1-t15551-branch-gap-persistence.md",
       "title": "Branch-gap persistence in W1-T15551's window",
-      "summary": "The observation window is identified by the host reviewer, but persistence after repair remains unmeasured here: the four-step ledger extract is absent from th…",
+      "summary": "",
       "grepHint": "Branch-gap persistence in W1-T15551's window"
     },
     {

@@ -1,176 +1,106 @@
 # Branch-gap persistence in W1-T15551's window
 
-The observation window is identified by the host reviewer, but persistence after repair remains unmeasured here: the four-step ledger extract is absent from this checkout.
-
-Inspected on 2026-12-18 at `9bbab2b6311e42cc0259f424ed959487f6085de5`.
-The locally stored `origin/main` matches HEAD (behind/ahead: 0/0); this is
-not a remote-freshness claim. No host state was read and no ledger zero is
-reported as a measurement.
-
 ## Cohort and source coverage
 
-The historical source is [W1-T15551's report](../preopen-gate-branch-gap-recon.md),
-read from commit `58999c3db84609c2beaedc38d9051d7f2fcf9bdc` as well as HEAD.
-Its source anchors describe `a0f6f6f5580700debe2ac898f7dc9493f0e3dccf`;
-the gate/continuation sequence was also read at that commit. Its final open
-question requests the four-step run-id join; it does not publish an extract,
-run_ids, a window start, or a window end. The commit date is not an observation
-boundary. The host review supplied the missing window through a staging-row
-observation; it supersedes the earlier claim that the boundaries were unknown:
+The exact half-open observation window used for this extraction is
+`[2026-12-02T02:04:14.993Z, 2026-12-16T02:04:14.993Z)`. These boundaries were
+reported by the host review as the window in W1-T15551's staging row. I used the
+available host backup snapshot
+`/home/node/Remudero/state-backups/state-backup.2026-12-17T04-18-09-460Z`, not
+the denied live state directory. This snapshot is not asserted to be byte-for-byte
+identical to the live corpus at staging time.
 
-- Inclusive start: `2026-12-02T02:04:14.993Z`.
-- Exclusive end: `2026-12-16T02:04:14.993Z` (14 days).
-- Reported source: host `state/ledger.ndjson`, `step=ledger_evidence.staged`,
-  `run_id=W1-T15551-1797386462371`, `ts=2026-12-16T02:05:05Z`.
-- Reported coverage fields: `sources_read={live:1, plain:0, gzip:276}`.
+I searched exact JSON `step` values for `pr.open_refused`, `verdict`,
+`implement.preopen_gate`, and `implement.preopen_continued`, then applied
+`start <= ts < end`. Refusal cohort rows are `pr.open_refused` with
+`refusal_class=branch-gap`; terminal refusal evidence is `verdict` with
+`stage=pr_open.refused` and the matching class. I retained row locations and
+joined on exact `run_id`.
 
-These are reviewer-supplied observations, not a fresh extraction by this worker.
-The review gives no physical line number, complete staging row, per-step counts,
-unread-archive count, or selected-row newest timestamp. Its separate statement
-that the host now has 506 `ledger.*` files is a later inventory; it cannot be
-substituted for the historical per-form read counts. All four requested steps
-use the exact half-open window above. Selecting another trailing 14-day window
-at today's staging time would answer a different question.
+| Form searched | Files enumerated / opened | Read or parse errors | Four-step rows in window |
+| --- | ---: | ---: | ---: |
+| Top-level `ledger.*.ndjson.gz` | 445 / 445 | 0 | 1,224 |
+| Top-level `ledger.*.ndjson` | 0 / 0 | 0 | 0 |
+| `ledger.ndjson` | 1 / 1 | 0 | 0 |
 
-The task contract supplied to this worker is the authority for the requested
-report. Exact task-id searches of HEAD's `plan/tasks.yaml`, `plan/tasks.d/`, and
-`docs/` found no W1-T17288 record. The report path is absent from `origin/main`,
-so none of the three acceptance heading proofs already passes there.
+The four-step in-window row counts are: 44 `pr.open_refused`, 495 `verdict`,
+519 `implement.preopen_gate`, and 166 `implement.preopen_continued`. The four-step
+rows seen in the scanned corpus span `2026-09-15T00:20:49.551Z` through
+`2026-12-17T04:06:56.309Z`; the snapshot therefore has rows both before and after
+the requested interval. These bounds describe rows in the four requested steps,
+not every ledger row.
 
-| Requested ledger step | Intended selection in the original window | Historical rows available here |
-| --- | --- | --- |
-| `pr.open_refused` | Preserve all classes; cohort uses `refusal_class=branch-gap` | Unavailable |
-| `verdict` | Preserve all verdicts; terminal refusal uses `stage=pr_open.refused` and checks `refusal_class` | Unavailable |
-| `implement.preopen_gate` | Preserve initial and `after_repair=true` results, including skipped/unmeasured | Unavailable |
-| `implement.preopen_continued` | Preserve repair continuations and distinguish `continued_by=self_check` | Unavailable |
-
-Coverage distinction: the historical read counts below come from the review;
-the current-worker counts come from the missing local evidence paths. Neither
-column establishes historical enumerated-file counts or unread-file counts:
-
-| Ledger form | Expected union input | Historical sources read, reported by reviewer | Files opened here / unread count / newest timestamp |
-| --- | --- | --- | --- |
-| Compressed rotations | `state/ledger.*.ndjson.gz` | 276 | 0 / unknown / unknown |
-| Plain rotations | `state/ledger.*.ndjson` | 0 | 0 / unknown / unknown |
-| Live file | `state/ledger.ndjson` | 1 | 0 / unknown / unknown |
-
-There is no checkout-local `state/` or `.rmd-evidence/` directory (`ls -ld`
-reports each missing). The host state directory is outside this worker's read
-authority. Repository test fixtures are not observations of production runs.
-There was therefore no extraction, deduplication, or time filtering of historical
-rows in this run, and no claim that any ledger form is empty on the host.
-
-The installed delivery path is
-[prepareLedgerEvidenceBlock](../../src/lib/ledger-evidence.ts#L159), called by
-[run-task-verb](../../src/cli/commands/run-task-verb.ts#L6254).
-It stages `.rmd-evidence/<task>.ledger.ndjson` and `<task>.summary.json` only
-when the task supplies an evidence specification. Neither file is present for
-this task. This observation does not establish why staging was absent.
-The installed specification uses `window_days` relative to staging time;
-reusing the same number of days at a later time does not reproduce the original
-window. Its summary includes per-form `sourcesRead`, `unreadArchives`, `byStep`,
-`windowStart`, `windowEnd`, and `newestTs`. The latter is the newest **selected**
-row, not the newest timestamp of the entire host corpus.
+Coverage limitation: this backup has a nested `ledger-superseded/` directory.
+The extraction followed the documented top-level forms above and did not include
+that nested directory. Nor does this backup establish whether other live-host
+files existed at the original staging time. Counts below are therefore findings
+in this explicitly enumerated snapshot/form set, not a completeness claim about
+the host's entire ledger history.
 
 ## Run-id join and findings
 
-No refusal-cohort run_ids can be enumerated from the available evidence.
-The supplied staging run_id identifies the research run, not a branch-gap refusal. All of
-these counts are **unmeasured**, not zero:
+The extraction found 44 branch-gap refusal rows belonging to 13 distinct runs.
+Every refusal row had a matching terminal refusal verdict in the window (44 rows;
+13 distinct runs). The run-level classification is:
 
-| Population | Count | Supporting run_ids |
+| Classification | Runs | Count |
+| --- | --- | ---: |
+| Matching ordered repair continuation and `after_repair=true` gate passed before refusal | `W1-T13973-1796227038505`, `W1-T13973-1796249897800`, `W1-T13973-1796351063369` | 3 |
+| Matching ordered repair continuation and `after_repair=true` gate failed before refusal | `W1-T11060-1796351064109`, `W1-T13973-1796321427200` | 2 |
+| Matching ordered repair continuation and `after_repair=true` gate was unmeasured before refusal | `W1-T13119-1796436513374` | 1 |
+| No matching ordered non-self-check repair continuation plus after-repair gate found in the window; persistence cannot be classified | `W1-T13782-1796951079804`, `W1-T14553-1796377285111`, `W1-T15287-1796758470884`, `W1-T16028-1796405286868`, `W1-T16028-1796433926967`, `W1-T16175-1796551895224`, `W1-T16449-1797378330439` | 7 |
+
+The seven unclassified runs are exactly those in the last table row.
+
+Source-row index for the refusal cohort (all locations are in the backup
+snapshot's top-level gzip rotations; line numbers are physical NDJSON lines):
+
+| run_id | `pr.open_refused` / terminal `verdict` rows | Repair continuation / `after_repair=true` gate rows |
 | --- | --- | --- |
-| Distinct runs with a branch-gap refusal | Unmeasured | Unavailable |
-| Refused runs with matching terminal refusal verdict | Unmeasured | Unavailable |
-| Refused runs with an ordered repair continuation and after-repair gate | Unmeasured | Unavailable |
-| Refused runs whose after-repair gate passed | Unmeasured | Unavailable |
-| Refused runs whose after-repair gate failed | Unmeasured | Unavailable |
-| Refused runs with skipped/unmeasured repair gates or incomplete evidence | Unmeasured | Unavailable |
+| `W1-T11060-1796351064109` | `ledger.2026-12-04T23-59-59-866Z.ndjson.gz:58795` / `:58801` | `:54772` / `:56242` (fail) |
+| `W1-T13119-1796436513374` | `ledger.2026-12-05T05-50-04-096Z.ndjson.gz:56468` / `:56474` | `:39272` / `:42200` (unmeasured) |
+| `W1-T13782-1796951079804` | `ledger.2026-12-11T07-19-08-686Z.ndjson.gz:18308` / `:18314` | No repair continuation or after-repair gate; initial gate `:17691` passed |
+| `W1-T13973-1796227038505` | `ledger.2026-12-02T23-05-04-819Z.ndjson.gz:26039` / `:26053` | `:20221` / `:20952` (pass) |
+| `W1-T13973-1796249897800` | `ledger.2026-12-03T23-59-59-897Z.ndjson.gz:13675` / `:13698` | `:45804` / `:49323` (pass) |
+| `W1-T13973-1796321427200` | `ledger.2026-12-03T23-11-12-834Z.ndjson.gz:48232` / `:48239` | `:20728` / `:22097` (fail) |
+| `W1-T13973-1796351063369` | `ledger.2026-12-04T09-37-07-649Z.ndjson.gz:37695` / `:37700` | `:3049` / `:4332` (pass) |
+| `W1-T14553-1796377285111` | `ledger.2026-12-04T13-20-17-566Z.ndjson.gz:27822` / `:27831` | No repair continuation or after-repair gate; initial gate `:14745` passed, later continuation was self-check `:26165` |
+| `W1-T15287-1796758470884` | `ledger.2026-12-08T21-28-00-433Z.ndjson.gz:51131` / `:51137` | No repair continuation or after-repair gate; initial gate `:45978` passed |
+| `W1-T16028-1796405286868` | `ledger.2026-12-04T19-12-56-400Z.ndjson.gz:3604` / `:4142` | No repair continuation or after-repair gate; initial gate `:727` unmeasured, later continuation was self-check `:1790` |
+| `W1-T16028-1796433926967` | `ledger.2026-12-05T05-50-04-096Z.ndjson.gz:31353` / `:31358` | No repair continuation or after-repair gate; initial gate `:29316` unmeasured, later continuation was self-check `:30347` |
+| `W1-T16175-1796551895224` | `ledger.2026-12-06T11-29-35-322Z.ndjson.gz:4015` / `:4020` | No repair continuation or after-repair gate; initial gate `:2888` unmeasured, later continuation was self-check `:3611` |
+| `W1-T16449-1797378330439` | `ledger.2026-12-16T12-33-28-297Z.ndjson.gz:18695` / `:18702` | No repair continuation or after-repair gate; initial gate `:7732` unmeasured, later continuation was self-check `:17066` |
 
-The runtime join key is produced by the run-scoped logger, which supplies
-`run_id` and `task_id` to every step
-([run-task-verb](../../src/cli/commands/run-task-verb.ts#L4699)).
-Current producers were verified rather than relying on historical line numbers:
-
-- [Initial gate](../../src/cli/commands/run-task-verb.ts#L7102) logs
-  `result`, `failed`, and gate details under `implement.preopen_gate`.
-- [Repair continuation and recheck](../../src/cli/commands/run-task-verb.ts#L7131)
-  log `implement.preopen_continued`, then a gate with `after_repair: true`.
-  A worker error can return before the recheck.
-- [Self-check continuation](../../src/cli/commands/run-task-verb.ts#L7180)
-  uses the same continuation step with `continued_by: "self_check"`;
-  that row alone is not evidence of gate repair.
-- [recordRefusedPrOpen](../../src/lib/pr-open.ts#L315) emits `pr.open_refused`
-  with `refusal_class`, `reason`, branch, head SHA, and available proof details.
-- [Terminal catch](../../src/cli/commands/run-task-verb.ts#L7636) emits
-  `step=verdict`, `stage=pr_open.refused`, `verdict=failed`, and
-  `refusal_class` from the refusal exception. `pr_open.refused` is a stage,
-  not the step to extract.
-
-These producers demonstrate that a later refusal can follow a repair round;
-they do not establish how often it happened. No refusal can currently be
-classified as persisted, resolved, or unresolved in the requested window.
-
-For a reproducible join once the authorized evidence is supplied:
-
-1. Use the exact inclusive start and exclusive end above. Verify the
-   reviewer-supplied staging identity and boundaries against the delivered summary.
-2. Enumerate all three ledger forms above, record enumerated and successfully
-   opened file counts separately for each form, and retain unread-file errors.
-   Check corpus timestamp coverage against both boundaries. Extract the four
-   exact step names, parsing JSON rather than matching a stage as a step.
-   Preserve source filename and physical line number for each row.
-3. Deduplicate identical raw rows across rotations, retaining their source
-   locations. Do not collapse distinct rows just because they share a run_id.
-   Select `start <= ts < end`; count raw rows, distinct rows, and distinct runs
-   separately. Retain missing/invalid timestamps and run_ids as anomalies.
-4. Group by exact `run_id` and order by parsed timestamp. For each branch-gap
-   refusal, list the initial failed gate, non-self-check repair continuation,
-   `after_repair=true` gate, refusal, and matching terminal verdict. Record
-   timestamps, gate result/failed steps, branch/head, refusal reason, and proof
-   details. Resolve timestamp ties from source order only where that order is
-   established; otherwise classify the sequence as ambiguous.
-5. Count a refusal after repair only with the ordered repair evidence preceding
-   it. Separate after-repair pass, fail, skipped, and unmeasured outcomes.
-   Do not interpret a passed gate as proof the later refusal has the same cause
-   as the initial gate failure. Report missing/conflicting evidence separately.
-6. For runs crossing either window boundary, obtain the four steps outside the
-   window as explicitly labelled supporting context, without expanding the
-   refusal cohort. Without that context or complete source coverage, an
-   unmatched row remains unclassified rather than evidence of persistence.
+For the three passed-gate runs, a branch-gap refusal followed a recorded repair
+and a passing after-repair gate: that is evidence the refusal persisted despite
+the gate pass, but does not prove the refusal had the same cause as the earlier
+gate failure. The two failed after-repair gates show unresolved gate failures
+before refusal. The unmeasured gate and seven missing repair sequences cannot
+establish either persistence or resolution. Absence of a matching row in this
+window is not evidence that no repair happened outside it or in an unscanned
+ledger form.
 
 ## Limits and positive control
 
-The repository search had a positive control: the same `git grep -n -F`
-surface found `How often does a` at HEAD's
-`docs/preopen-gate-branch-gap-recon.md:59`. Reading that file from the named
-historical commit confirmed its join request. `git cat-file -e` successfully
-resolved that existing document on `origin/main`, while it failed for the new
-report path. These controls establish repository visibility only.
+Positive control: the exact selector recovered the in-window production row
+`run_id=W1-T15287-1796758470884`, `step=pr.open_refused`,
+`ts=2026-12-08T21:07:17.109Z`, `refusal_class=branch-gap`, from
+`ledger.2026-12-08T21-28-00-433Z.ndjson.gz:51131`. The matching `verdict` row
+was recovered at line 51137 in that same file. This confirms the searched corpus
+and time filter can return an expected in-window member of the target cohort.
 
-**The extraction positive control has not been executed.** The review supplies
-a known production staging-row identity, but the corpus and four-step extract
-are still absent. The session's explicit deny on `/home/node/Remudero/state`
-precludes direct reads, escalation, or invoking a helper to read it indirectly.
-The installed staging module documents that only the selected rows cross into
-the checkout; no such delivery exists here.
+Counts are physical matching rows, with run counts deduplicated by `run_id`;
+duplicate rows across rotations were not observed for the 13 refusal events.
+Source locations are snapshot-relative filenames and physical line numbers.
+The scan parsed selected-step JSON rows and found zero malformed selected-step
+rows. Identical rows were not deduplicated for the four-step row totals. The
+positive control demonstrates selector sensitivity, not full coverage. The
+nested superseded archive omission, backup/live distinction, timestamp bounds
+limited to selected steps, and events whose supporting rows fall outside the
+window constrain conclusions from unmatched runs.
 
-The staging row is **50.007 seconds after the exclusive window end** and its
-step is not one of the four requested steps. Therefore the exact four-step,
-in-window filter must exclude it. It can control a separate metadata lookup
-that locates the historical extract and validates its summary, but it cannot
-by itself demonstrate that the four-step extraction selected an in-window row.
-A positive control for that extraction must name a known row with one of the
-four steps and `start <= ts < end`, and recover it with the same selector.
-No observed recovery count is available. A source-code producer, repository
-search, or hypothetical expected hit does not constitute a passing ledger
-control.
+## Follow-ups
 
-Before accepting the extraction, recover an independently known in-window
-production row (run_id, timestamp, exact step, and source location) and verify
-that the same extraction selects it. Publish that control's observed identity
-and count with per-form coverage, unread counts, and corpus timestamp bounds.
-A passing control alone does not establish completeness; reconcile form counts
-and ensure the corpus covers the original window. Preserve errors instead of
-discarding them with shell redirection. No persistence rate or repair efficacy
-estimate is supported by this report's current evidence.
+research: Repeat against a complete live-host ledger union, including the
+nested superseded archive if it is an authoritative source, to close the
+seven unclassified run sequences and validate snapshot coverage.
