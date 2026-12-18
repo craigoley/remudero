@@ -43,6 +43,7 @@ const write = (cwd: string, tree: Tree) => {
 async function build(t: TestContext, input: {
   files: string[];
   seed?: Tree;
+  acceptance?: { claim: string; proof: string }[];
   turns: ((cwd: string) => string)[];
   gate: (path: string, n: number) => Promise<PreopenGateResult>;
 }) {
@@ -61,7 +62,8 @@ async function build(t: TestContext, input: {
   renameSync(repo.dir, join(root.dir, "repos", "remudero"));
   const planPath = join(root.dir, "tasks.yaml");
   writeFileSync(planPath, "- id: D\n  title: shell-less gate fixture\n  repo: remudero\n  type: implement\n  verify: auto\n" +
-    `  risk: medium\n  origin: test\n  status: queued\n  files: [${input.files.join(", ")}]\n`);
+    `  risk: medium\n  origin: test\n  status: queued\n  files: [${input.files.join(", ")}]\n` +
+    (input.acceptance?.length ? `  acceptance:\n${input.acceptance.map(item => `    - claim: ${JSON.stringify(item.claim)}\n      proof: ${JSON.stringify(item.proof)}\n`).join("")}` : ""));
   const now = Date.now();
   t.mock.method(Date, "now", () => now);
   const branch = `run-D-${now}`;
@@ -162,6 +164,33 @@ test("W1-T9741: edits after a failed gate are committed again before the push", 
       assert.deepEqual(h.pushedSubjects(), [repairCommit ?? "feat(d): add the value", "feat(d): add the value"]);
     });
   }
+
+  const proofTitle = "W1-T9741: edits after a failed gate are committed again before the push";
+  const admittedPath = "test/repair-admitted.test.ts";
+  const proofFile = (version: number) => `import assert from "node:assert/strict";\nimport { test } from "node:test";\ntest(${JSON.stringify(proofTitle)}, () => { assert.equal(${version}, ${version}); });\n`;
+  const admitted = await build(t, {
+    files: ["src/D.ts"],
+    acceptance: [{ claim: "the repair keeps its proof-admitted test", proof: `unit test: ${proofTitle}` }],
+    turns: [
+      cwd => {
+        write(cwd, { "src/D.ts": "export const value = 1;\n", [admittedPath]: proofFile(1) });
+        return "REPORT\nCOMMIT_MESSAGE: feat(d): add the value\n";
+      },
+      cwd => {
+        write(cwd, { [admittedPath]: proofFile(2) });
+        return "REPORT\nCOMMIT_MESSAGE: fix(d): repair the proof test\n";
+      },
+    ],
+    gate: async (_path, n) => n === 1 ? { kind: "fail", failedSteps: ["typecheck"], durationMs: 1 } : { kind: "pass", durationMs: 1 },
+  });
+  assert.equal(admitted.gates.length, 2);
+  assert.equal(admitted.gates[1]!.status, "", "the repaired proof test is committed before retrying the gate");
+  assert.equal(admitted.gates[1]!.ahead, 2);
+  const commits = steps(admitted.rows, "implement.harness_commit");
+  assert.equal((commits[0]!.proofMatchedTests as string[]).includes(admittedPath), true);
+  assert.equal((commits[1]!.admitted_tests as string[]).includes(admittedPath), true);
+  assert.equal(steps(admitted.rows, "implement.harness_commit_refused").length, 0);
+  assert.equal(admitted.pushed(admittedPath), proofFile(2));
 });
 
 test("W1-T9741: a refused harness commit spends no gate", async t => {

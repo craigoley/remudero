@@ -31809,7 +31809,7 @@ export function commitWorkerEdits(
   acceptance: readonly AcceptanceCriterion[] = [],
   // `checkpoint` (W1-T8008): a restart checkpoint keeps EVERY worker change, declared or not -- the undeclared paths are
   // staged too and returned in `undeclared` (named, never dropped); scope is judged later, on the ordinary push path.
-  options: { admitTests?: boolean; priorHeadSha?: string; branch?: string; checkpoint?: boolean; aliasRewriter?: TestAliasRewriter } = {},
+  options: { admitTests?: boolean; admittedTestPaths?: readonly string[]; priorHeadSha?: string; branch?: string; checkpoint?: boolean; aliasRewriter?: TestAliasRewriter } = {},
 ): WorkerEditCommit & { readonly ignored_declared?: readonly string[] } {
   const runGit = deps.runGit ?? ((args: string[]) => hostWorktreeGit(
     repoDir,
@@ -31882,7 +31882,10 @@ export function commitWorkerEdits(
     runGit(["ls-tree", "--name-only", "HEAD", "--", path]).trim() === "" &&
     declaresProofTitle(readFileSync(join(repoDir, path), "utf8"), titles),
   );
-  const admittedTests = admittedFixTestPaths(changed, options.admitTests);
+  const admittedTests = [...new Set([
+    ...admittedFixTestPaths(changed, options.admitTests),
+    ...changed.filter((path) => options.admittedTestPaths?.includes(path)),
+  ])];
   // W1-T11501: a declared-but-not-yet-created test written at its contents-computed folder is the declared test, not
   // scope widening — the ONE shared predicate (lib/test-path-resolver.ts) also used by the push, fix and review guards.
   const computedPlacementTests = observeComputedPlacement({
@@ -31979,6 +31982,9 @@ export function commitWorkerEdits(
     ...(regenerable.length > 0 ? { regenerable } : {}),
     ...(proofMatchedTests.length > 0 ? { proofMatchedTests } : {}),
     ...(admittedTests.length > 0 ? { admittedTests } : {}),
+    ...(admittedTests.length > 0 || proofMatchedTests.length > 0 || computedPlacementTests.size > 0
+      ? { admittedTestPaths: [...new Set([...admittedTests, ...proofMatchedTests, ...computedPlacementTests])] }
+      : {}),
     ...(admittedRegistrations.length > 0 ? { admittedRegistrations } : {}),
     ...(aliasRewrite.rewritten.length + aliasRewrite.unresolved.length + aliasRewrite.failed.length > 0 ? { aliasRewrite } : {}),
   };
@@ -32238,7 +32244,7 @@ export async function harnessCommitForShellLessWorker(
     await refreshDocsIndexBeforeCommit(input, deps.docsIndex ?? harnessDocsIndexGenerator());
   }
   const committed = commit(input.worktreePath, input.declaredPaths, message, {}, input.acceptance, {
-    admitTests: input.admitTests, priorHeadSha: input.priorHeadSha, branch: input.branch,
+    admitTests: input.admitTests, admittedTestPaths: input.admittedTestPaths, priorHeadSha: input.priorHeadSha, branch: input.branch,
   });
   if (committed.headMoved) input.log("fix.head_moved_under_round", { ...committed.headMoved, reason: committed.reason });
   const refusalReason = committed.reason ?? "harness commit refused";
@@ -32259,7 +32265,7 @@ export async function harnessCommitForShellLessWorker(
     input.onRefusal?.(refusalReason, committed.undeclared, committed.conflictMarkerFiles);
     return input.commitCount;
   }
-  if (committed.sha) input.onCommit?.(committed.sha, committed.undeclared);
+  if (committed.sha) input.onCommit?.(committed.sha, committed.undeclared, committed.admittedTestPaths ?? []);
   input.say(`harness committed the worker's edits (${committed.sha?.slice(0, 8)}) — it had no shell of its own`);
   return ahead(input.worktreePath, "origin/main");
 }
