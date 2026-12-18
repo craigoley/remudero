@@ -11,6 +11,10 @@ act_severities:
   - medium
   - low
 
+# Only these severities create Inbox entries. Every open alert counts in the digest.
+# Omitting this list or providing an invalid value enables capture for every severity.
+feedback_capture_severities: [critical, high, unknown]
+
 # critical_paths: the gate/containment-critical path set P20's own text names explicitly —
 # "review, gate, containment, ledger, and status paths are IN it". A medium/low alert whose
 # path matches ANY glob below escalates regardless of severity; a path this repo's alert
