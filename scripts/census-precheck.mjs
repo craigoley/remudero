@@ -1724,6 +1724,13 @@ const censusFixtureSmokeTrigger = closureImportTrigger("scripts/census-precheck.
 /** Suites a diff joins by path with no npm script of their own (W1-T9565): evaluateAdmittedCensusSuites runs each by
  *  testFile and models it in PRECHECK_PARITY as `modeled`. A row is `{ testFile, trigger, remedy }`. */
 export const PRECHECK_PATH_TRIGGERED_SUITES = [
+  // W1-T16698: the binding rewrite refusal is a census guard; run its regression suite before the push.
+  { testFile: "test/fix-lane/a-fix-round-that-rebinds-a-census-matched-expression-is-refused-before-push.test.ts",
+    trigger: ({ changed }) => changed.some((p) => [
+      "src/lib/fix-round-rename-dodge.ts",
+      "test/fix-lane/a-fix-round-that-rebinds-a-census-matched-expression-is-refused-before-push.test.ts",
+    ].includes(p)),
+    remedy: "preserve refusal when a binding rewrite blinds an unchanged census reader" },
   // W1-T14832: this census walks src/ for plan readers, so a source file that names loadPlan, planInventory or
   // tasks.yaml at head or base, the baseline, or the suite asks it. A fixture tree that never had the suite starts no child.
   { testFile: "test/rules/every-plan-reader-names-the-catalog-it-reads.test.ts", gitFree: true,
