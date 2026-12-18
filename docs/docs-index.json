@@ -1262,6 +1262,12 @@
       "grepHint": "W1-T16179 task record provenance"
     },
     {
+      "path": "docs/forensics/w1-t16180-task-record-and-admission-evidence.md",
+      "title": "W1-T16180 task-record custody and admission evidence",
+      "summary": "Task-record custody: unresolved; the authoritative record is unavailable within this session's access boundary.",
+      "grepHint": "W1-T16180 task-record custody and admission evidence"
+    },
+    {
       "path": "docs/forensics/w1-t16540-ci-failures.md",
       "title": "W1-T16540 task provenance and affected CI failures",
       "summary": "The W1-T16540 record identifies three CI runs. Each had a first-pass assertion failure and recovered on the in-job retry.",
