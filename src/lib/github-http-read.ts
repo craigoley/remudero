@@ -180,12 +180,10 @@ export function parseGhApiRead(args: readonly string[]): GithubHttpReadRequest |
  */
 function encodedSegmentSlash(path: string): boolean {
   const part = path.split(/[?#]/, 1)[0]!;
-  if (!/%2f/i.test(part)) return false;
-  return part.split("/").every((segment) => {
-    let decoded: string;
-    try { decoded = decodeURIComponent(segment); } catch { return false; }
-    return !decoded.split(/[/\\]/).some((piece) => piece === "." || piece === "..");
-  });
+  // A malformed escape is not a branch name: it stays here, where the guard refuses it.
+  if (!/%2f/i.test(part) || /%(?![0-9a-f]{2})/i.test(part)) return false;
+  const pieces = part.replace(/%2e/gi, ".").replace(/%2f/gi, "/").replace(/%5c/gi, "\\").split(/[/\\]/);
+  return !pieces.some((piece) => piece === "." || piece === "..");
 }
 
 /** An error shaped like the one `execFile("gh", …)` rejects with, which every caller already reads. */
