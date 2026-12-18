@@ -2660,6 +2660,8 @@ export type FixRungOptions = Parameters<RunTaskCommandHost["runFixRung"]>[0] & {
   task: Parameters<RunTaskCommandHost["runFixRung"]>[0]["task"] & { catalog?: "public" | "ops"; sourcePath?: string };
   deps: {
     readPrConversation?: typeof readPrConversation;
+    /** W1-T14449: the gate guard's own git reads (its round start and diff), apart from the scope-amendment seam. */
+    gateGit?: typeof hostWorktreeGitAsync;
     scopeDeclaredAtCatalogMain?: (taskId: string, paths: readonly string[]) => Promise<ScopeAtCatalogMain>;
     opsScopeAmendment?: Pick<ProductionPlanGardenOpsOptions, "landTaskFiles" | "planPrPreflight"> & {
       catalogLookup?: Omit<TaskLookupOptions, "stateDir">;
@@ -3517,19 +3519,24 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     ? unfiledScopeGrant(deps.ledgerLines ? deps.ledgerLines() : await readFixScopeHistory(deps.ledgerPath, prNumber), { prNumber }) : undefined;
   let gateRoundStartSha: string | undefined;
   let conversation: PrConversation | undefined;
+  // A caller that supplies its own PR body gateway but no conversation reader has no comment authority: its rounds
+  // dispatch with the prompt as before, and a push that needs the conversation refuses (fail closed).
+  const noConversationReader = !deps.readPrConversation && deps.fetchPrBody !== undefined && deps.fetchPrBody !== host.fetchPrBodyViaGh;
   const readGateConversation = async (): Promise<PrConversation> => {
+    if (noConversationReader) {
+      const unreadable = "PR body gateway has no PR conversation reader";
+      deps.log("fix.gate_read_error", { site: "rung.gate_conversation", read: "pr_conversation", error: unreadable });
+      return { unreadable };
+    }
     try {
-      if (deps.readPrConversation) conversation = await deps.readPrConversation(opts.prUrl);
-      else if (deps.fetchPrBody !== host.fetchPrBodyViaGh) {
-        // Production supplies the harness body gateway; other callers must supply their conversation reader too.
-        conversation = { unreadable: "PR body gateway has no PR conversation reader" };
-      } else conversation = await readPrConversation(opts.prUrl);
+      conversation = await (deps.readPrConversation ?? readPrConversation)(opts.prUrl);
     }
     catch (error) { conversation = { unreadable: String(error) }; }
     if ("unreadable" in conversation) deps.log("fix.gate_read_error", {
       site: "rung.gate_conversation", read: "pr_conversation", error: conversation.unreadable });
     return conversation;
   };
+  const gateGit = deps.gateGit ?? hostWorktreeGitAsync;
   const readScopeCatalog = async (taskId = opts.taskId, lookup = deps.opsScopeAmendment?.catalogLookup): Promise<TaskLookupResult> => {
     try {
       const found = await findTaskInCatalogs(taskId, { ...lookup,
@@ -3788,7 +3795,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       error: `no git checkout at ${opts.worktreePath}; nothing there can be pushed` });
     const gateRefusal = gateNoCheckout ? undefined : await gateLooseningRefusal({ worktree: opts.worktreePath,
       roundStartSha: gateRoundStartSha, head: headSha,
-      git: (cwd, args) => (deps.scopeAmendmentGit ?? hostWorktreeGitAsync)(cwd, args, { maxBuffer: 1 << 26 }),
+      git: (cwd, args) => gateGit(cwd, args, { maxBuffer: 1 << 26 }),
       conversation: readGateConversation,
       grantedPaths: async () => (await unfiledGrantNow())?.paths ?? [],
       unjudged: (why) => deps.log("fix.gate_read_error", { site, read: "round_candidate", error: why }),
@@ -4811,7 +4818,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       const commitGeneratorOutput = deps.commitGeneratorOutput;
       let generatorPush: FixRungOutcome | "refused" | undefined;
       let generatorLanding: FixRoundLanding | undefined;
-      try { gateRoundStartSha = (await (deps.scopeAmendmentGit ?? hostWorktreeGitAsync)(opts.worktreePath, ["rev-parse", "HEAD"])).trim(); }
+      try { gateRoundStartSha = (await gateGit(opts.worktreePath, ["rev-parse", "HEAD"])).trim(); }
       catch (error) {
         gateRoundStartSha = undefined;
         deps.log("fix.gate_read_error", { site: "rung.generator_fix", read: "round_start", error: String(error) });
@@ -4824,7 +4831,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         branch: opts.branch,
         deps: {
           runScript: async (script, cwd) => {
-            if (conversation === undefined) await readGateConversation();
+            if (conversation === undefined && !noConversationReader) await readGateConversation();
             return runGeneratorScript(script, cwd);
           },
           commit: (o) => commitGeneratorOutput(o),
@@ -5839,7 +5846,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       { stateDir: dirname(deps.ledgerPath), worktreePath: opts.worktreePath, nowMs: systemClock.now() }, deps.log);
     githubEvidenceBlock ??= await prepareGithubEvidenceBlock(opts.task,
       { repo: `${opts.reviewBase.owner}/${opts.reviewBase.repo}` }, deps.log);
-    if (conversation === undefined) await readGateConversation();
+    if (conversation === undefined && !noConversationReader) await readGateConversation();
     const prompt = [
       renderFixPrompt({
         harnessCommits: fixHarnessOwnsGit,
@@ -5848,7 +5855,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         round: attempt,
         branch: opts.branch,
         evidence,
-        ownerInstructions: conversation && "instructions" in conversation ? conversation.instructions : [],
+        ...(noConversationReader ? {} : { ownerInstructions: conversation && "instructions" in conversation ? conversation.instructions : [] }),
         scopeRetryPaths,
         skillsPart: renderSkillsPart(fixSkillSelection.selected),
         // W1-T2607: the SAME baseline captured above (before this invocation's first strike) that
@@ -6058,7 +6065,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     // W1-T4458 (ii): this round's own starting head; whatever lands ahead of it is this round's work.
     let roundStartSha: string | undefined;
     try {
-      roundStartSha = (await (deps.scopeAmendmentGit ?? hostWorktreeGitAsync)(opts.worktreePath, ["rev-parse", "HEAD"])).trim();
+      roundStartSha = hostWorktreeGit(opts.worktreePath, ["rev-parse", "HEAD"]).trim();
     } catch {
       // Unreadable HEAD: commitCount falls back to 0, as before this task — never a throw mid-dispatch.
     }

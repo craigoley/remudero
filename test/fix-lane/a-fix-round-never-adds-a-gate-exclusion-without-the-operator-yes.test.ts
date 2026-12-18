@@ -76,7 +76,7 @@ async function round(t: TestContext, options: {
     escalationJudge: async () => ({ decision: "deliver", reason: "the operator must decide the scope" }),
     reviewBase: { owner: "acme", repo: options.repo ?? "remudero", headCheckoutDir: fixture.dir, reviewerMount: mount },
     deps: {
-      scopeAmendmentGit: async (cwd, args, options) => {
+      gateGit: async (cwd, args, options) => {
         gitReads.push({ cwd, args: [...args] });
         return hostWorktreeGitAsync(cwd, args, options);
       },
@@ -175,7 +175,8 @@ test("W1-T14449 criterion 4: conversation failures dispatch ordinary rounds and 
     assert.equal(gate.spawns, 1);
     assert.equal(gate.result.reason, "pr-conversation-unreadable");
     assert.deepEqual(gate.pushes, []);
-    assert.equal(gate.rows.filter(row => row.step === "fix.gate_read_error" && row.read === "pr_conversation").length, 2);
+    // No reader means no dispatch-time read: only the push that needs the conversation records it, once.
+    assert.equal(gate.rows.filter(row => row.step === "fix.gate_read_error" && row.read === "pr_conversation").length, 1);
   });
   await t.test("ordinary", async t => {
     const run = await round(t, { file: "src/ordinary.ts", before: "export const n = 1;\n", after: "export const n = 2;\n", conversation: [unread] });

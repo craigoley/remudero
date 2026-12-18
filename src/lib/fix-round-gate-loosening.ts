@@ -159,16 +159,16 @@ export async function gateLooseningRefusal(input: {
     return { reason: "gate-diff-unreadable", files: files.map(change => change.file), detail: `cannot verify census maps: ${String(error)}` };
   }
   const gates = files.filter(change => gatePath(change.file));
-  if (gates.length === 0 && additions.length === 0) return undefined;
+  const blocked = gates.filter(change => change.added.some(line => line.trim() !== "") &&
+    classifyInstrumentChange(diff, files.map(entry => entry.file), change.file) !== "tightening");
+  // invariant tightening-still-lands: a round that only tightens, or touches no such file, is pushed as before.
+  if (blocked.length === 0 && additions.length === 0) return undefined;
   const conversation = await input.conversation();
-  const touched = [...new Set([...gates.map(change => change.file), ...additions.map(change => change.file)])];
+  const touched = [...new Set([...blocked.map(change => change.file), ...additions.map(change => change.file)])];
   if ("unreadable" in conversation) return refusal("pr-conversation-unreadable", touched);
   const ownerRefused = touched.filter(file => conversation.instructions.some(text => text.includes(file) ||
     /baseline|exclusion|ignore|waiver/i.test(text)));
   if (ownerRefused.length > 0) return refusal("owner-refusal", ownerRefused);
-  const blocked = gates.filter(change => change.added.some(line => line.trim() !== "") &&
-    classifyInstrumentChange(diff, files.map(entry => entry.file), change.file) !== "tightening");
-  if (blocked.length === 0 && additions.length === 0) return undefined;
   let granted: readonly string[] = [];
   try { granted = await input.grantedPaths(); }
   catch (error) {

@@ -80,8 +80,6 @@ async function fixRound(t: TestContext, options: {
         if (args.join(" ") === "ls-tree -r --name-only origin/main") return options.changedPaths.join("\n");
         if (args.join(" ") === "rev-list head-a..head-b") return "head-b";
         if (args.join(" ") === "show -s --format=%B head-b") return "fix(src): repair the check";
-        if (args.join(" ") === "rev-parse HEAD") return "head-a";
-        if (args.join(" ") === "diff --no-renames --text --unified=1000000 head-a head-b --") return "";
         throw new Error(`fixture: unexpected evidence read ${args.join(" ")}`);
       },
       harnessCommitForShellLessWorker: (input) => {
@@ -133,11 +131,9 @@ test("W1-T4074: a retro PR fix declares the retro lane files", async (t) => {
       assert.equal(result.calls.commit, 1);
       assert.equal(result.calls.push, 1);
       assert.deepEqual([...new Map(result.evidenceCalls.map(args => [args.join(" "), args])).values()], [
-        ["rev-parse", "HEAD"],
         ["ls-tree", "-r", "--name-only", "origin/main"],
         ["rev-list", "head-a..head-b"],
         ["show", "-s", "--format=%B", "head-b"],
-        ["diff", "--no-renames", "--text", "--unified=1000000", "head-a", "head-b", "--"],
       ]);
     });
   }
