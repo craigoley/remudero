@@ -1256,6 +1256,12 @@
       "grepHint": "W1-T16540 task provenance and affected CI failures"
     },
     {
+      "path": "docs/forensics/w1-t16553-authoritative-record.md",
+      "title": "W1-T16553 authoritative record lookup",
+      "summary": "Inspected on 2026-12-18. Result: **no W1-T16553 public plan record at the",
+      "grepHint": "W1-T16553 authoritative record lookup"
+    },
+    {
       "path": "docs/forensics/w1-t9930-blocked-inflight-attribution.md",
       "title": "W1-T9930: blocked_inflight verdicts versus the lifetime attribution counter",
       "summary": "Evidence: every ledger row with `task_id` W1-T9930, taken from the live `ledger.ndjson` plus all",
