@@ -362,22 +362,25 @@ test("W1-T1134: the exempt set is declared, not inferred from the verb name", as
 /** A real origin + a real clone, the clone one commit BEHIND — mirrors
  *  test/self-sync-branch-guard.test.ts's own fixture (that file sits outside this task's
  *  `files:` scope; this is a fresh, minimal copy of the same shape, not an import from it). */
-function behindFixture(): { originDir: string; localDir: string } {
+function behindFixture(materialAdvance = false): { originDir: string; localDir: string } {
   const git = (dir: string, args: string[]): string => execFileSync("git", args, { cwd: dir, encoding: "utf8" });
   const root = mkdtempSync(join(tmpdir(), "rmd-w1-t1134-"));
   const originDir = join(root, "origin");
   const localDir = join(root, "local");
   mkdirSync(join(originDir, "plan"), { recursive: true });
+  if (materialAdvance) mkdirSync(join(originDir, "src"), { recursive: true });
   git(originDir, ["init", "--quiet", "-b", "main"]);
   git(originDir, ["config", "user.email", "test@example.com"]);
   git(originDir, ["config", "user.name", "Test"]);
   writeFileSync(join(originDir, "plan", "tasks.yaml"), "- id: T1\n  title: \"origin\"\n  repo: remudero\n  type: implement\n", "utf8");
+  if (materialAdvance) writeFileSync(join(originDir, "src", "main.ts"), "export const value = 1;\n", "utf8");
   git(originDir, ["add", "."]);
   git(originDir, ["commit", "--quiet", "-m", "init"]);
   execFileSync("git", ["clone", "--quiet", originDir, localDir], { encoding: "utf8" });
   git(localDir, ["config", "user.email", "test@example.com"]);
   git(localDir, ["config", "user.name", "Test"]);
   writeFileSync(join(originDir, "plan", "tasks.yaml"), "- id: T1\n  title: \"newer\"\n  repo: remudero\n  type: implement\n", "utf8");
+  if (materialAdvance) writeFileSync(join(originDir, "src", "main.ts"), "export const value = 2;\n", "utf8");
   git(originDir, ["add", "."]);
   git(originDir, ["commit", "--quiet", "-m", "newer"]);
   return { originDir, localDir };
@@ -389,7 +392,7 @@ test("W1-T1134: the freshness predicate is unchanged by this task", () => {
   // this task's `files:` at all. Drives the real predicate directly, on a real detached-and-
   // behind repo, and pins it to the exact contract W1-T445 established: still `refused`, still
   // reason `off-main`, still names "a DETACHED HEAD" and the `git pull --ff-only` remedy.
-  const { localDir } = behindFixture();
+  const { localDir } = behindFixture(true);
   execFileSync("git", ["checkout", "--quiet", "--detach", "HEAD"], { cwd: localDir, encoding: "utf8" });
 
   const result = checkCliFreshness(localDir, {}, { say: () => {}, warn: () => {} });
