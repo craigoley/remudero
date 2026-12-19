@@ -8,6 +8,9 @@
 # producer the reviewer names, which a check could detect before review by requiring that producer to be reached.
 # The falsifier names the artifact whose arrival would discharge this record (DR-26: an artifact, not a reading);
 # its identifier is a proposed name, so a remedy shipped under another name must update this record.
+# R128: W1-T14479's proof injects `deps.taskLookup` and a `stateDir`; in production `instanceStateDir()` is
+# undefined on the hosted runner, so the ops-catalog read is off and the PR-body fallback always runs. The reviewer
+# downgraded the passing proof semantically. This is the record's third member and its second cycle.
 id: P93
 title: 'A proof that injects its producer''s output passes on a path the production producer never feeds'
 status: open

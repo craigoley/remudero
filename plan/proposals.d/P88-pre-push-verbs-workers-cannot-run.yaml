@@ -5,6 +5,8 @@
 # R123: W1-T15816, W1-T16242, W1-T16238, W1-T16299, W1-T16295 and W1-T15495 report tsx IPC EPERM or no shell.
 # R125: W1-T15795's fix rounds report no shell, no git and `rmd` absent across five rounds; W1-T16629, W1-T13375,
 # W1-T16050 and W1-T13558 report tsx IPC refused; W1-T16388 ended no_pr behind the shared `gh` cooldown.
+# R128: W1-T14465 (`rmd preflight --fast`, sandbox networking), W1-T16959 (`preflight-author`, tsx IPC EPERM) and
+# W1-T14183 (fast preflight needs loopback) ask for their checks to be rerun outside the sandbox.
 id: P88
 title: 'The pre-push prompt prescribes verbs the worker environment cannot run'
 status: open

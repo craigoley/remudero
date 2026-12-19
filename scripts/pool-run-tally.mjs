@@ -6,8 +6,47 @@
 // the real `process.exit(0)` in the shared pool process — never reaches the end, so it leaves no line,
 // and "no line" is read as "no summary", never as a pass.
 
-import { closeSync, openSync, readFileSync, writeSync } from "node:fs";
+import { closeSync, openSync, readdirSync, readFileSync, writeSync } from "node:fs";
 import { isAbsolute, relative, resolve, sep } from "node:path";
+import { setTimeout } from "node:timers";
+
+function liveChildren() {
+  if (process.platform !== "linux") return undefined;
+  let threads;
+  try {
+    threads = readdirSync("/proc/self/task");
+  } catch {
+    // procfs may be unavailable in this runner.
+    return undefined;
+  }
+  const pids = new Set();
+  let readable = false;
+  for (const tid of threads) {
+    try {
+      const children = readFileSync(`/proc/self/task/${tid}/children`, "utf8");
+      readable = true;
+      for (const pid of children.match(/\d+/g) ?? []) pids.add(pid);
+    } catch {
+      // A thread may exit during the snapshot, or its children file may be unavailable.
+    }
+  }
+  if (!readable) return undefined;
+
+  const children = [];
+  for (const pid of pids) {
+    try {
+      // stat supplies the command name, process state and parent in one read.
+      const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+      const match = /^\d+ \(([\s\S]*)\) (\S) (\d+) /.exec(stat);
+      if (match && Number(match[3]) === process.pid && !/^[ZXx]$/.test(match[2])) {
+        children.push({ pid: Number(pid), command: match[1] });
+      }
+    } catch {
+      // A child may exit between the two reads, or its stat may be unreadable.
+    }
+  }
+  return children;
+}
 
 // This raw observation stream never supplies summary counts or duration truth.
 function fileDiagnostics() {
@@ -57,7 +96,17 @@ function fileDiagnostics() {
         seen.add(key);
         emit(phase, { file: files.get(absolute) });
       },
-      end() { emit("stream-ended"); },
+      end() {
+        emit("stream-ended");
+        if (!available) return;
+        setTimeout(() => {
+          const activeResources = Object.create(null);
+          for (const kind of process.getActiveResourcesInfo()) {
+            activeResources[kind] = (activeResources[kind] ?? 0) + 1;
+          }
+          emit("alive-after-stream-end", { activeResources, children: liveChildren() });
+        }, 60_000).unref();
+      },
     };
   } catch {
     // A missing, corrupt, already-owned or unwritable observation is not a verdict.
