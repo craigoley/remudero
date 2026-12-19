@@ -5614,11 +5614,6 @@ export type DraftTaskIdMaterialization =
   | { ok: true; fragmentYaml: string; stampLine: string; ids: string[] }
   | { ok: false; reason: string };
 
-/** W1-T14316: the design-invariant-proof refusals for a drafted task that declares NEITHER `INVARIANT <slug>:` NOR
- *  `NO-INVARIANTS:`, read before anything is reserved. The push floor asks a new task for the declaration, and the
- *  relint that follows the mint asks it too, so a draft refused there had already reserved its ids. Only the missing
- *  declaration is read: a draft that declares either form is left to the later relint exactly as before, and nothing is
- *  ever added to a design. A fragment that does not parse is refused as `draft-parse`, the reason the later relint gives it. */
 function undeclaredInvariantRefusals(fragmentYaml: string, proposalId: string): { ok: true } | { ok: false; reason: string } {
   const out: string[] = [];
   try {
@@ -5648,7 +5643,6 @@ export function materializeDraftTaskIds(
   if (placeholders.length === 0) {
     return { ok: true, fragmentYaml: payload.fragmentYaml, stampLine: payload.stampLine, ids: [] };
   }
-  // W1-T14316: the push floor's invariant declaration is asked BEFORE the mint, so a refusal reserves nothing.
   const undeclared = undeclaredInvariantRefusals(payload.fragmentYaml, "materialize");
   if (!undeclared.ok) {
     return { ok: false, reason: `the draft fails the filing lint — refusing before any id is reserved: ${undeclared.reason}` };
