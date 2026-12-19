@@ -8,8 +8,7 @@
 
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { EventEmitter } from "node:events";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -43,11 +42,14 @@ function rowsOf(path: string): Array<Record<string, unknown>> {
 /**
  * A daemon process in miniature: it marks itself as the daemon (as daemonCommand does), writes its daemon.boot row
  * through the real appendLedger (as daemonCommand's `log` does), installs the real listener against the real process,
- * and then throws from a timer callback, where nothing can catch it. `depth` frames sit under the throw.
+ * twice, as a re-entered main() would, and then throws from a timer callback, where nothing can catch it. `depth` frames
+ * sit under the throw. With `unwritable`, the listener's ledger path runs through a regular file, so its append fails.
  */
-function crashingDaemon(t: TestContext, opts: { message: string; depth: number; thrown?: "error" | "string" }) {
+function crashingDaemon(t: TestContext, opts: { message: string; depth: number; thrown?: "error" | "string"; unwritable?: boolean }) {
   const dir = scratch(t);
   const ledger = join(dir, "state", "ledger.ndjson");
+  writeFileSync(join(dir, "a-regular-file"), "");
+  const listenerLedger = opts.unwritable ? join(dir, "a-regular-file", "ledger.ndjson") : ledger;
   const runId = `DAEMON-${Date.now()}`;
   const program = `
     import { appendLedger, markDaemonProcessActor } from "#src/lib/ledger.js";
@@ -55,7 +57,8 @@ function crashingDaemon(t: TestContext, opts: { message: string; depth: number; 
     const ledger = process.env.FIXTURE_LEDGER;
     markDaemonProcessActor();
     appendLedger(ledger, { run_id: process.env.FIXTURE_RUN_ID, task_id: "DAEMON", step: "daemon.boot", lane: "daemon" });
-    installUncaughtExceptionLedger({ step: CLI_UNCAUGHT_EXCEPTION_STEP, ledgerPath: () => ledger });
+    const installs = [1, 2].map(() => installUncaughtExceptionLedger({ step: CLI_UNCAUGHT_EXCEPTION_STEP, ledgerPath: () => process.env.FIXTURE_LISTENER_LEDGER }));
+    process.stdout.write("installs " + JSON.stringify(installs) + "\\n");
     Error.stackTraceLimit = 200;
     const message = process.env.FIXTURE_MESSAGE;
     function dive(n) {
@@ -66,7 +69,7 @@ function crashingDaemon(t: TestContext, opts: { message: string; depth: number; 
   `;
   const env: NodeJS.ProcessEnv = {
     PATH: process.env.PATH, HOME: process.env.HOME, TMPDIR: process.env.TMPDIR,
-    FIXTURE_LEDGER: ledger, FIXTURE_RUN_ID: runId, FIXTURE_MESSAGE: opts.message, FIXTURE_DEPTH: String(opts.depth),
+    FIXTURE_LEDGER: ledger, FIXTURE_LISTENER_LEDGER: listenerLedger, FIXTURE_RUN_ID: runId, FIXTURE_MESSAGE: opts.message, FIXTURE_DEPTH: String(opts.depth),
     FIXTURE_THROWN: opts.thrown ?? "error", UNCAUGHT_FIXTURE_SENTINEL: ENV_SENTINEL,
     ...(process.env.NODE_V8_COVERAGE ? { NODE_V8_COVERAGE: process.env.NODE_V8_COVERAGE } : {}),
   };
@@ -82,6 +85,7 @@ test("W1-T17385 criterion 1: an uncaught exception in a daemon process writes on
   const rows = rowsOf(ledger);
   const uncaught = rows.filter((row) => row.step === UNCAUGHT_STEP);
   assert.equal(uncaught.length, 1, `one ${UNCAUGHT_STEP} row; stderr:\n${child.stderr}`);
+  assert.match(child.stdout, /installs \[true,false\]/, "a second install in the same process adds no second listener");
   const row = uncaught[0]!;
   assert.equal(row.error, message);
   assert.equal(row.origin, "uncaughtException");
@@ -113,29 +117,36 @@ test("W1-T17385 criterion 1: a thrown non-Error value and a very long message ar
   assert.equal(child.status, 1);
 });
 
-test("W1-T17385 criterion 1: the listener observes once per target and never ends the process itself", async () => {
+test("W1-T17385 criterion 1: a ledger that cannot be written is said on stderr, and the exit code still stays 1", (t) => {
+  const message = "fixture defect with an unwritable ledger";
+  const { ledger, child } = crashingDaemon(t, { message, depth: 1, unwritable: true });
+  assert.equal(rowsOf(ledger).filter((r) => r.step === UNCAUGHT_STEP).length, 0, "nothing reached the ledger");
+  assert.match(child.stderr, /rmd: the uncaught exception was not ledgered -- E[A-Z]+: /);
+  assert.match(child.stderr, /Error: fixture defect with an unwritable ledger/, "Node still reports the exception itself");
+  assert.equal(child.signal, null);
+  assert.equal(child.status, 1);
+});
+
+test("W1-T17385 criterion 1: in this process, the listener writes its row and a failed write never throws", async (t) => {
   const { CLI_UNCAUGHT_EXCEPTION_STEP, installUncaughtExceptionLedger } = await import("#src/lib/escalation-catalogue.js");
-  const target = new EventEmitter();
-  const written: Array<{ path: string; row: Record<string, unknown> }> = [];
-  const failures: string[] = [];
-  const deps = {
-    step: CLI_UNCAUGHT_EXCEPTION_STEP, target, ledgerPath: () => "/fixture/ledger.ndjson",
-    append: (path: string, row: Record<string, unknown>) => { written.push({ path, row }); },
-  };
-  assert.equal(installUncaughtExceptionLedger(deps), true, "the first call installs");
-  assert.equal(installUncaughtExceptionLedger(deps), false, "a second call on the same target does not stack a listener");
-  assert.equal(target.listenerCount("uncaughtExceptionMonitor"), 1);
-  target.emit("uncaughtExceptionMonitor", new Error("fixture in-process"), "uncaughtException");
-  assert.equal(written.length, 1);
-  assert.equal(written[0]!.path, "/fixture/ledger.ndjson");
-  assert.equal(written[0]!.row.step, CLI_UNCAUGHT_EXCEPTION_STEP);
-  assert.equal(written[0]!.row.error, "fixture in-process");
-  // A ledger that cannot be written must not replace the exception Node is about to report.
-  const broken = new EventEmitter();
-  installUncaughtExceptionLedger({ ...deps, target: broken, append: () => { throw new Error("EROFS fixture"); }, warn: (line: string) => failures.push(line) });
-  assert.doesNotThrow(() => broken.emit("uncaughtExceptionMonitor", new Error("fixture"), "uncaughtException"));
-  assert.equal(failures.length, 1);
-  assert.match(failures[0]!, /EROFS fixture/);
+  const dir = scratch(t);
+  writeFileSync(join(dir, "a-regular-file"), "");
+  let ledger = join(dir, "ledger.ndjson");
+  const before = process.listenerCount("uncaughtExceptionMonitor");
+  assert.equal(installUncaughtExceptionLedger({ step: CLI_UNCAUGHT_EXCEPTION_STEP, ledgerPath: () => ledger }), true);
+  assert.equal(installUncaughtExceptionLedger({ step: CLI_UNCAUGHT_EXCEPTION_STEP, ledgerPath: () => ledger }), false);
+  assert.equal(process.listenerCount("uncaughtExceptionMonitor"), before + 1);
+  // Emitting the monitor event only calls its listeners: this process does not end.
+  process.emit("uncaughtExceptionMonitor", new Error("fixture in-process"), "uncaughtException");
+  const row = rowsOf(ledger).find((r) => r.step === CLI_UNCAUGHT_EXCEPTION_STEP);
+  assert.equal(row?.error, "fixture in-process");
+  ledger = join(dir, "a-regular-file", "ledger.ndjson");
+  const said: string[] = [];
+  t.mock.method(process.stderr, "write", (chunk: string) => { said.push(String(chunk)); return true; });
+  assert.doesNotThrow(() => process.emit("uncaughtExceptionMonitor", new Error("fixture"), "uncaughtException"));
+  t.mock.restoreAll();
+  assert.equal(said.length, 1);
+  assert.match(said[0]!, /not ledgered -- E[A-Z]+: /);
 });
 
 test("W1-T17385 criterion 2: the next boot's abnormal-exit row carries the error the dead process ledgered", (t) => {

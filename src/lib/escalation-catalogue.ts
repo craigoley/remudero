@@ -264,44 +264,30 @@ export function uncaughtExceptionFields(error: unknown): { error: string; stack:
   return { error: cut(message, UNCAUGHT_EXCEPTION_MESSAGE_CHARS), stack: top === undefined ? null : cut(top, UNCAUGHT_EXCEPTION_STACK_CHARS) };
 }
 
-/** Seams for {@link installUncaughtExceptionLedger}. Each defaults to the real thing. */
-export interface UncaughtExceptionLedgerDeps {
-  /** The step the row is written under. The daemon's install in src/run-task.ts names it. */
-  step: string;
-  /** The ledger the row goes to, resolved when the exception comes. */
-  ledgerPath: () => string;
-  /** Where the listener is registered. Default `process`. */
-  target?: { on(event: "uncaughtExceptionMonitor", listener: (error: unknown, origin: string) => void): unknown };
-  /** Ledger append. Default {@link appendLedger}. */
-  append?: (path: string, row: { run_id: string; task_id: string; step: string } & Record<string, unknown>) => void;
-  /** Where a failed append is said. Default stderr. */
-  warn?: (line: string) => void;
-}
-
-const uncaughtExceptionLedgerTargets = new WeakSet<object>();
+/** Set once the process carries the listener, so a second install does not write a second row. */
+let uncaughtExceptionLedgered = false;
 
 /**
  * W1-T17385 — an exception no code catches ends Node with exit code 1 and only a stack on stderr. A fleet daemon's
  * stderr is the container's, so the next boot's crash row read exit code 1 and stop_detail null with nothing to say why.
- * This registers an `uncaughtExceptionMonitor` listener, which only OBSERVES: Node still prints the stack and exits as
- * it did. The listener appends one row, synchronously, naming the error and the top of its stack, and never the process
- * environment. A row that cannot be written is said on stderr and never replaces the exception being reported.
+ * This registers an `uncaughtExceptionMonitor` listener on the process, which only OBSERVES: Node still prints the stack
+ * and exits as it did. The listener appends one row, synchronously, naming the error and the top of its stack, and never
+ * the process environment. A row that cannot be written is said on stderr and never replaces the exception being reported.
+ * `step` is the step the row is written under (the daemon's install in src/run-task.ts names it); `ledgerPath` is
+ * resolved when the exception comes.
  *
- * @returns whether this call installed the listener — `false` for a target that already has it.
+ * @returns whether this call installed the listener — `false` when the process already has it.
  */
-export function installUncaughtExceptionLedger(deps: UncaughtExceptionLedgerDeps): boolean {
-  const target = deps.target ?? process;
-  if (uncaughtExceptionLedgerTargets.has(target)) return false;
-  uncaughtExceptionLedgerTargets.add(target);
-  const append = deps.append ?? appendLedger;
-  const warn = deps.warn ?? ((line: string) => process.stderr.write(`${line}\n`));
-  target.on("uncaughtExceptionMonitor", (error: unknown, origin: string) => {
+export function installUncaughtExceptionLedger(row: { step: string; ledgerPath: () => string }): boolean {
+  if (uncaughtExceptionLedgered) return false;
+  uncaughtExceptionLedgered = true;
+  process.on("uncaughtExceptionMonitor", (error: unknown, origin: string) => {
     try {
-      append(deps.ledgerPath(), {
-        run_id: `CLI-${Date.now()}`, task_id: "CLI", step: deps.step, verb: process.argv[2] ?? "(none)", origin, ...uncaughtExceptionFields(error),
+      appendLedger(row.ledgerPath(), {
+        run_id: `CLI-${systemClock.now()}`, task_id: "CLI", step: row.step, verb: process.argv[2] ?? "(none)", origin, ...uncaughtExceptionFields(error),
       });
     } catch (failure) {
-      warn(`rmd: the uncaught exception was not ledgered -- ${String((failure as Error)?.message ?? failure)}`);
+      process.stderr.write(`rmd: the uncaught exception was not ledgered -- ${String((failure as Error)?.message ?? failure)}\n`);
     }
   });
   return true;
