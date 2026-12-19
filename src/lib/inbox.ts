@@ -677,20 +677,11 @@ export function parseDraftAttemptCache(text: string | undefined): DraftAttemptCa
 // Why: the measured batch duration and rung cadence — docs/forensics/inbox.md.
 export const DAEMON_DRAFT_BATCH_CAP = 3;
 
-/**
- * W1-T14312: the daemon's own selection may leave out a proposal it will never ratify itself. `leaveOutOperatorOnly`
- * is OFF unless the production daemon draft rung passes it, so every other caller selects exactly as before.
- */
 export interface DaemonDraftSelectionOptions {
-  leaveOutOperatorOnly?: boolean;
+  leaveOutOperatorOnly?: boolean; // W1-T14312: off unless the production daemon draft rung opts in; `rmd approve` drafts what it leaves out
 }
 
-/**
- * Daemon selection compares the full draft input and applies both the clean and failed attempt history. With
- * `options.leaveOutOperatorOnly` a proposal whose ratify route needs the operator ({@link fleetExecutionEligible}, the
- * predicate the daemon's own ratify is gated on, never re-derived here) stays classified but undrafted; `rmd approve`
- * drafts it when the operator asks.
- */
+/** Daemon selection compares the full draft input and applies both the clean and failed attempt history. */
 export function draftsDueOnDaemon(
   proposals: Proposal[],
   drafts: DraftCache,
@@ -702,7 +693,7 @@ export function draftsDueOnDaemon(
 ): Proposal[] {
   const clean = cleanDraftInputKeys(ctx?.draftLedgerRows ?? []);
   const candidates = draftableProposals(proposals, ctx).filter((p) => {
-    if (options.leaveOutOperatorOnly === true && !fleetExecutionEligible(p)) return false;
+    if (options.leaveOutOperatorOnly === true && !fleetExecutionEligible(p)) return false; // the daemon's own ratify gate, not re-derived
     const inputKey = draftInputKey(p);
     const cached = drafts[p.id];
     const completion = cached?.completion;

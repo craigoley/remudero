@@ -39153,11 +39153,11 @@ export function needsDraftBeforeApprove(proposal: Proposal, classification: Inbo
     !fleetExecutionEligible(proposal) && !isImprovementBoundProposal(proposal) && !proposal.lifecycleAction && !proposal.skillFile;
 }
 
-/** Draft one proposal for the operator's approve and commit the outcome. Returns why it could not, or undefined. */
+/** Draft one proposal for the operator's approve and commit the outcome; `ok: false` carries why it could not. */
 async function draftOnApprove(
   proposal: Proposal,
   ctx: { config: Config; owner: string; repo: string; inboxRoot: string; ledgerPath: string; draftBatch?: typeof draftProposalBatch },
-): Promise<string | undefined> {
+): Promise<{ ok: true } | { ok: false; reason: string }> {
   const runId = `APPROVE-DRAFT-${proposal.id}-${Date.now()}`;
   const log = (step: string, extra: Record<string, unknown> = {}) => appendLedger(ctx.ledgerPath, { run_id: runId, task_id: proposal.id, step, lane: "approve", ...extra });
   const scope = { repository: `${ctx.owner}/${ctx.repo}` };
@@ -39166,9 +39166,9 @@ async function draftOnApprove(
     const snapshots = [captureInboxDraftSnapshot(proposal, scope)];
     const outcomes = await (ctx.draftBatch ?? draftProposalBatch)([proposal], ctx.config, ctx.owner, ctx.repo, runId, log);
     commitInboxDraftOutcomes({ stateDir, scope, snapshots, outcomes, log });
-    return undefined;
+    return { ok: true };
   } catch (error) {
-    return String((error as Error)?.message ?? error);
+    return { ok: false, reason: String((error as Error)?.message ?? error) };
   }
 }
 
@@ -39307,8 +39307,8 @@ export async function approveCommand(
   if (needsDraftBeforeApprove(proposal, classification)) {
     // W1-T14312: the daemon left this operator-only proposal undrafted; the operator's approve is the ask that drafts it.
     const drafting = await draftOnApprove(proposal, { config, owner, repo, inboxRoot, ledgerPath, draftBatch: deps.draftBatch });
-    if (drafting !== undefined) {
-      console.error(`rmd approve: could not draft '${proposalId}' before approving it — ${drafting}`);
+    if (!drafting.ok) {
+      console.error(`rmd approve: could not draft '${proposalId}' before approving it — ${drafting.reason}`);
       return 1;
     }
     ({ proposal, classification } = loadProposalForRatify(proposalId, plan, ledgerPath, owner, repo, config, inboxRoot, deps.github));
