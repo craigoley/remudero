@@ -6526,12 +6526,27 @@ export function reviewScopeContext(
   };
 }
 
+/** W1-T15070: the plan shard at `rev` whose task list holds a record with id `taskId`, or undefined when none does. */
+async function identifiedTaskShard(runGit: (argv: string[]) => Promise<string>, rev: string, taskId: string): Promise<string | undefined> {
+  const id = taskId.replace(/[.[\]()*+?{}|^$\\]/g, "\\$&");
+  let listed = "";
+  try { listed = await runGit(["grep", "-l", "-E", "-e", `^(- |  )id: ["']?${id}["']?[[:space:]]*$`, rev, "--", "plan/tasks.yaml", "plan/tasks.d/"]); }
+  catch (error) { if ((error as { code?: unknown }).code !== 1) throw error; }
+  const prefix = `${rev}:`;
+  return listed.trim().split("\n").filter(Boolean).map(line => {
+    if (!line.startsWith(prefix)) throw new Error("promise shard query escaped its pinned tree");
+    return line.slice(prefix.length);
+  }).find(path => /^plan\/tasks(?:\.yaml|\.d\/[^/]+\.ya?ml)$/.test(path));
+}
+
 /** Observe promises before decision claiming. Git reads are awaited, bounded and pinned to two immutable objects. */
 export async function observePromisedFollowUps(args: {
   diff: string; headSha: string; headCheckoutDir?: string;
   /** `sealedRecord` (W1-T17007): the exact text of a record that exists only where its run wrote it (a generated
    *  wipe-test subject). It is read in place of the record at the base; every other read is unchanged. */
-  task: { id: string; sourcePath?: string; sealedRecord?: string };
+  task: { id: string; sourcePath?: string; sealedRecord?: string;
+    /** W1-T15070: an ops-catalog task's record is not in this repository, so no shard is looked up for it here. */
+    catalog?: "public" | "ops" };
   /** W1-T15069: a synthetic task's sealed record. Its pinned promises are the only source; no plan shard is read. */
   synthetic?: { readonly id: string; readonly promises?: readonly { readonly path: string; readonly text: string }[] };
   runGit?: (args: string[], stdin?: string) => Promise<string>;
@@ -6546,8 +6561,14 @@ export async function observePromisedFollowUps(args: {
   }
   const paths = changedFiles(walkDiff(args.diff)).filter(path => /^docs\/adr\/[^/]+\.md$/.test(path));
   const taskPath = args.task.sourcePath?.match(/(?:^|[:/])(plan\/tasks(?:\.yaml|\.d\/[^/]+\.ya?ml))$/)?.[1];
-  if (paths.length === 0 && args.task.sourcePath === undefined) return empty;
-  if (!args.headCheckoutDir) return { state: "unknown", reason: "promise source requires the exact PR-head checkout" };
+  // W1-T15070 (invariant no-shard-no-silent-empty): a task with no sourcePath that is not an ops-catalog task must
+  // identify its shard in the pinned plan. Only then can its promises read complete; otherwise they read unknown.
+  const shardUnnamed = args.task.sourcePath === undefined && args.task.catalog !== "ops";
+  if (paths.length === 0 && args.task.sourcePath === undefined && !shardUnnamed) return empty;
+  if (!args.headCheckoutDir) {
+    return { state: "unknown", reason: `${shardUnnamed ? `no task shard is identified for ${args.task.id}: ` : ""}` +
+      "promise source requires the exact PR-head checkout" };
+  }
   const deadline = performance.now() + 45_000;
   const runGit = async (argv: string[]): Promise<string> => {
     if (performance.now() >= deadline) throw new Error("promise source read deadline expired");
@@ -6561,6 +6582,15 @@ export async function observePromisedFollowUps(args: {
     if (args.task.sourcePath !== undefined && taskPath === undefined) throw new Error("promise task source path is unavailable");
     const [headSha, baseSha] = (await runGit(["rev-parse", "HEAD", "origin/main"])).trim().split("\n");
     if (headSha !== args.headSha || !/^[a-f0-9]{40}$/.test(baseSha ?? "")) throw new Error("promise source is not the exact head/pinned origin/main");
+    let shardPath = taskPath;
+    if (shardUnnamed) {
+      // A shard only at the head is a filing this PR adds: its promises are owed by the build, so none is read here.
+      shardPath = await identifiedTaskShard(runGit, baseSha!, args.task.id);
+      if (shardPath === undefined && await identifiedTaskShard(runGit, headSha, args.task.id) === undefined) {
+        return { state: "unknown", reason: `no task shard identifies ${args.task.id} at the pinned origin/main or the PR head: ` +
+          "its promised follow-ups cannot be read" };
+      }
+    }
     const present = paths.length ? (await runGit(["ls-tree", "--name-only", headSha, "--", ...paths])).trim().split("\n").filter(Boolean) : [];
     if (present.length > 256) throw new Error("promise ADR corpus exceeds its bounded read limit");
     const blobs: string[] = []; for (const path of present) blobs.push(await runGit(["show", `${headSha}:${path}`]));
@@ -6568,9 +6598,9 @@ export async function observePromisedFollowUps(args: {
     const atBase = new Set(present.length ? (await runGit(["ls-tree", "--name-only", baseSha!, "--", ...present])).trim().split("\n").filter(Boolean) : []);
     const baseBlobs = new Map<string, string>(); for (const path of present) if (atBase.has(path)) baseBlobs.set(path, await runGit(["show", `${baseSha}:${path}`]));
     const promised: PromisedFollowUp[] = promisedFollowUps(present, path => contents.get(path)!, path => baseBlobs.get(path) ?? "").map(promise => ({ ...promise, taskId: args.task.id }));
-    if (taskPath !== undefined) {
-      const blob = args.task.sealedRecord ?? await runGit(["show", `${baseSha}:${taskPath}`]);
-      promised.push(...promisedFollowUps([taskPath], () => blob).filter(promise => promise.taskId === args.task.id));
+    if (shardPath !== undefined) {
+      const blob = args.task.sealedRecord ?? await runGit(["show", `${baseSha}:${shardPath}`]);
+      promised.push(...promisedFollowUps([shardPath], () => blob).filter(promise => promise.taskId === args.task.id));
     }
     if (promised.length === 0) return empty;
     const corpus = (await runGit(["ls-tree", "-r", "--name-only", baseSha!, "--", "plan/tasks.yaml", "plan/tasks.d/"])).trim().split("\n").filter(Boolean);
@@ -6703,7 +6733,7 @@ export async function recoverPromisedFollowUpReports(observation: PromisedFollow
 /** One immutable preparation binds the promise observation to both claiming and judging. */
 export async function preparePromisedReviewDecision(args: {
   input: ReviewDecisionDigestInput; headCheckoutDir?: string;
-  task: { id: string; sourcePath?: string; sealedRecord?: string }; ledgerPath: string; prUrl: string;
+  task: { id: string; sourcePath?: string; sealedRecord?: string; catalog?: "public" | "ops" }; ledgerPath: string; prUrl: string;
   prCreatedAt?: string; fetchPrCreatedAt?: (prUrl: string) => Promise<string>;
   /** W1-T16875: told the name of each awaited read as it starts ({@link REVIEW_DECISION_STEP}). */
   onStep?: (name: string) => void;

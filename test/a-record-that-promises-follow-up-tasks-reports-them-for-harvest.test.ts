@@ -154,7 +154,10 @@ test("failed Git reads, invalid task paths and absent head checkouts remain UNKN
   assert.equal(failed.state, "unknown");
   assert.equal((await observePromisedFollowUps({ ...args, task: { ...args.task, sourcePath: "outside-plan.yaml" } })).state, "unknown");
   assert.equal((await observePromisedFollowUps({ ...args, headCheckoutDir: undefined })).state, "unknown");
-  assert.deepEqual(await observePromisedFollowUps({ ...args, diff: "+++ b/src/example.ts\n+changed" }), { state: "complete", promised: [], planRecords: [] });
+  // W1-T15070: only an ops-catalog task with no ADR change reads complete without a read; a public one must find its shard.
+  assert.deepEqual(await observePromisedFollowUps({ ...args, diff: "+++ b/src/example.ts\n+changed", task: { ...args.task, catalog: "ops" } }),
+    { state: "complete", promised: [], planRecords: [] });
+  assert.equal((await observePromisedFollowUps({ ...args, diff: "+++ b/src/example.ts\n+changed" })).state, "unknown");
 });
 
 test("a later review recovers actual harvested entries across gzip, plain and live forms without trusting another task or PR", async t => {

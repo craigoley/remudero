@@ -221,7 +221,8 @@ async function judged(design: string, diff: string) {
     const report = "station readings are committed: grep station in data/stations.csv";
     const prepared = await preparePromisedReviewDecision({
       input: { headSha: "a".repeat(40), diff, report, acceptance: CRITERIA, design },
-      task: { id: TASK_ID }, ledgerPath: join(dir, "ledger.ndjson"), prUrl: "https://github.com/acme/remudero/pull/1",
+      // W1-T15070: with no checkout a public task identifies no shard; an ops-catalog task reads no promise here.
+      task: { id: TASK_ID, catalog: "ops" }, ledgerPath: join(dir, "ledger.ndjson"), prUrl: "https://github.com/acme/remudero/pull/1",
     });
     return await prepared.judge({ diff, report });
   } finally {

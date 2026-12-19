@@ -418,6 +418,8 @@ test("W1-T11132 criterion 2: successive inconclusive reviews retry on the first 
 });
 
 test("W1-T11132 criterion 2: production decision preparation recovers prior load by head and exact proof", async t => {
+  // W1-T15070: the checkout is not a Git tree, so a public task would identify no shard and read its promises as unknown.
+  // An ops-catalog task reads none here, which keeps this test on the prior load it is about.
   const dir = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}prior-proof-load-`));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const ledgerPath = join(dir, "ledger.ndjson");
@@ -431,7 +433,7 @@ test("W1-T11132 criterion 2: production decision preparation recovers prior load
   ] as const) {
     const prepared = await preparePromisedReviewDecision({
       input: { headSha, diff: DIFF, report: "the behaviour holds", acceptance: [...acceptance] },
-      headCheckoutDir: checkout, ledgerPath, prUrl: URL, task: { id: "W1-T10573" },
+      headCheckoutDir: checkout, ledgerPath, prUrl: URL, task: { id: "W1-T10573", catalog: "ops" },
     });
     const result = await prepared.judge({ diff: DIFF, report: "the behaviour holds", sampleLoad: samples(5, 5),
       asyncExecProof: async () => "fail", hostedCiFilePassed: new Map([[PROOF_FILE, "passed"], ["test/other.test.ts", "passed"]]) });
@@ -445,7 +447,7 @@ test("W1-T11132 criterion 2: production decision preparation recovers prior load
     writeFileSync(archive, compressed ? gzipSync(text) : text);
     const prepared = await preparePromisedReviewDecision({
       input: { headSha: HEAD, diff: DIFF, report: "the behaviour holds", acceptance: criteria },
-      headCheckoutDir: checkout, ledgerPath, prUrl: URL, task: { id: "W1-T10573" },
+      headCheckoutDir: checkout, ledgerPath, prUrl: URL, task: { id: "W1-T10573", catalog: "ops" },
     });
     const result = await prepared.judge({ diff: DIFF, report: "the behaviour holds", sampleLoad: samples(5, 5),
       asyncExecProof: async () => "fail", hostedCiFilePassed: new Map([[PROOF_FILE, "passed"]]) });

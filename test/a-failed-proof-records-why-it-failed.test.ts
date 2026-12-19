@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import {
@@ -9,6 +8,7 @@ import {
 } from "#src/lib/review.js";
 import { runReview } from "#src/run-task.js";
 import { ghShim } from "#test/helpers/gh-shim.js";
+import { gitRepo } from "#test/helpers/git-repo.js";
 import { REPO_ROOT as ROOT } from "#test/helpers/repo-root.js";
 
 const PROOF = "unit test: test/a-failed-proof-records-why-it-failed.test.ts";
@@ -64,8 +64,15 @@ test("W1-T6179: a long failure output is cut to a redacted tail that says so", (
 });
 
 test("W1-T6179: review.posted records the failure tail only for failed criteria", async () => {
-  const root = mkdtempSync(join(tmpdir(), "rmd-failed-proof-"));
-  const sha = "abc1234def5678abc1234def5678abc1234def56";
+  // W1-T15070: the review finds the task's shard on the checkout's origin/main, so the checkout is a real Git tree.
+  const repo = gitRepo({ kind: "failed-proof" });
+  const root = repo.dir;
+  mkdirSync(join(root, "plan/tasks.d"), { recursive: true });
+  writeFileSync(join(root, "plan/tasks.d/W1-T6179-a-failed-proof.yaml"), "- id: W1-T6179\n  title: a failed proof\n");
+  repo.git("add", "-A"); repo.git("commit", "-m", "file W1-T6179");
+  repo.git("update-ref", "refs/remotes/origin/main", repo.git("rev-parse", "HEAD"));
+  repo.git("commit", "--allow-empty", "-m", "the reviewed head");
+  const sha = repo.git("rev-parse", "HEAD");
   const gh = ghShim([
     { when: "/statuses?", stdout: "[[]]" },
     { when: "reviews?", stdout: "[]" },
