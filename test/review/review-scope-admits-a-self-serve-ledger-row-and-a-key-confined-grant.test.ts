@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+// @ts-expect-error a plain .mjs script with no declaration file, as src/lib/baseline-self-serve.ts imports its ratchet.
 import { canonicalScopeRefusal } from "#scripts/acceptance-author-gate.mjs";
 import { WRITE_ONLY_LEDGER_BASELINE, type SelfServeGit } from "#src/lib/baseline-self-serve.js";
 import { renderFixPrompt } from "#src/lib/prompt-render.js";
