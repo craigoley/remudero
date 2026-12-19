@@ -2,9 +2,9 @@ import assert from "node:assert/strict";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
-import { pathToFileURL } from "node:url";
 import { CENSUS_REMEDY_SWAPS, declaredRemedySwap } from "#src/lib/census-remedy-swaps.js";
 import { readRenameDodgeRound, renameDodgeRefusal } from "#src/lib/fix-round-rename-dodge.js";
+import * as worktreeGit from "#src/lib/worktree-git.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
@@ -111,6 +111,9 @@ test("W1-T17481 criterion 4: a real round that swaps one hostWorktreeGit call pa
   assert.equal(await renameDodgeRefusal(dropped), `census-rename-dodge: ${FROM} → ${TO} leaves an unchanged reader at ${CENSUS}:2`);
 });
 
+/** Each module an entry names as `definedIn`, imported literally; a new entry's module joins this map. */
+const DECLARING_MODULES: Readonly<Record<string, Readonly<Record<string, unknown>>>> = { [LEAF]: worktreeGit };
+
 test("W1-T17481 criterion 5: every declared swap is pinned to censuses that name it and a module that exports it", async () => {
   assert.ok(CENSUS_REMEDY_SWAPS.length > 0, "control: the declaration holds entries");
   for (const swap of CENSUS_REMEDY_SWAPS) {
@@ -123,7 +126,8 @@ test("W1-T17481 criterion 5: every declared swap is pinned to censuses that name
         assert.ok(new RegExp(`(?<![\\w$])${name}(?![\\w$])`).test(text), `${census} names ${name}`);
       }
     }
-    const leaf = await import(pathToFileURL(join(REPO_ROOT, swap.definedIn)).href) as Record<string, unknown>;
+    const leaf = DECLARING_MODULES[swap.definedIn];
+    assert.ok(leaf, `${swap.definedIn} is imported here, so its exports are checked as loaded`);
     assert.equal(typeof leaf[swap.from], "function", `${swap.definedIn} exports ${swap.from}`);
     assert.equal(typeof leaf[swap.to], "function", `${swap.definedIn} exports ${swap.to}`);
     // The production gate reads the same module from the checkout and finds both declarations.
