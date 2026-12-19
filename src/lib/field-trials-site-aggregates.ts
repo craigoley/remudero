@@ -10,7 +10,7 @@ import { appCloneToken, appWriteProof, SITE_IMPORT_BASE, SITE_IMPORT_OWNER, SITE
   type SiteCloneToken, type syncFieldNoteSiteImport } from "./field-trials-site-import.js";
 import type { GhApiFetcher } from "./open-prs-rest.js";
 import { createPlanPrRest, probeExistingPlanPr } from "./plan-pr-emitter.js";
-import { execFileLoopBounded } from "./loop-bounded-child.js";
+import { execFileRouted } from "./spawn-helper.js";
 import { hostWorktreeGitEnv, hostWorktreeGitAsync } from "./worktree-git.js";
 
 const OWNER = SITE_IMPORT_OWNER;
@@ -122,7 +122,7 @@ async function checkout(dir: string, token: string, url: string): Promise<SiteBa
   env[`GIT_CONFIG_VALUE_${index}`] = `AUTHORIZATION: basic ${auth}`;
   env.GIT_TERMINAL_PROMPT = "0";
   try {
-    await execFileLoopBounded("git", ["clone", "--quiet", "--single-branch", "--branch", BASE, url, dir],
+    await execFileRouted("git", ["clone", "--quiet", "--single-branch", "--branch", BASE, url, dir],
       { env, encoding: "utf8", timeout: 12 * 60_000 });
   } catch (error) {
     const stderr = (error as { stderr?: unknown }).stderr;
