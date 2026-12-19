@@ -35369,7 +35369,8 @@ async function runSweepPinned(
     }
     // W1-T16959: a live fix round's branch admits no review of its head — the round will move it, and a review admitted
     // under it only stands down again. A restore takes no slot and keeps its path.
-    const roundHold = reviewMode.kind === "restore" ? undefined : fixRoundReviewHold(deps, job.pr, readLedger(deps.ledgerPath));
+    const roundHold = reviewMode.kind === "restore" ? undefined
+      : fixRoundReviewHold(deps, job.pr, () => readLedger(deps.ledgerPath));
     if (roundHold !== undefined) {
       claim.release();
       await finishUnadmittedReview(job, jobDisposition, roundHold);
@@ -36501,9 +36502,12 @@ function newestFixRoundRunId(lines: ReadonlyArray<Record<string, unknown>>, pr: 
 function fixRoundReviewHold(
   deps: Pick<SweepDeps, "fixRoundHoldsBranch">,
   pr: OpenPrView,
-  lines: ReadonlyArray<Record<string, unknown>>,
+  readLines: () => ReadonlyArray<Record<string, unknown>>,
 ): string | undefined {
-  if (deps.fixRoundHoldsBranch?.(pr, lines) !== true) return undefined;
+  // Only a wired probe reads the ledger: with none, admission reads exactly what it read before.
+  if (deps.fixRoundHoldsBranch === undefined) return undefined;
+  const lines = readLines();
+  if (!deps.fixRoundHoldsBranch(pr, lines)) return undefined;
   const round = newestFixRoundRunId(lines, pr);
   return `not admitted this pass: a live fix round${round === undefined ? "" : ` (${round})`} holds this branch; ` +
     "the review waits for it to end";
