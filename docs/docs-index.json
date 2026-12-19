@@ -236,6 +236,12 @@
       "grepHint": "Test-slot aged holds and withheld reclaims"
     },
     {
+      "path": "docs/audits/w1-t12826-authoritative-record.md",
+      "title": "W1-T12826 authoritative task record and recovered scope",
+      "summary": "W1-T12826-record-verdict: FOUND in `craigoley/remudero-ops`, path `plan/tasks.d/W1-T12826-record-whether-any-contract-constrains-the-review-posted-decision-ver…",
+      "grepHint": "W1-T12826 authoritative task record and recovered scope"
+    },
+    {
       "path": "docs/audits/w1-t13212-record-and-evaluated-base.md",
       "title": "W1-T13212 task record and the merge base for run 1795056386606",
       "summary": "The ops catalog holds the filed record, and the main reflog identifies the opener's merge base.",
