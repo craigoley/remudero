@@ -12,7 +12,7 @@
 //
 // Plain .mjs on purpose: ci runs scripts/test-tier-manifest.mjs under plain node, with no tsx.
 
-import { globSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, globSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { randomUUID } from "node:crypto";
 import { join, resolve } from "node:path";
@@ -481,26 +481,82 @@ export function unreportedFilesIn(output) {
   return [...files].filter(Boolean);
 }
 
+/** Keep each attempt's selection and summaries even if the final tally never gets written. */
+export async function* recordTestFileSummaries(source, path) {
+  appendFileSync(path, `${JSON.stringify(process.argv.slice(1))}\n`);
+  for await (const event of source) {
+    if (event.type === "test:summary" && typeof event.data.file === "string") {
+      appendFileSync(path, `${JSON.stringify(event.data.file)}\n`);
+    }
+    yield event;
+  }
+}
+
+export function unfinishedTestFiles(files, path, root) {
+  const text = readFileSync(path, "utf8");
+  let selection = files;
+  const finished = new Set();
+  // A kill can cut short the retry's selection record. Keep the earlier evidence until a
+  // complete record establishes that another attempt has begun.
+  for (const line of text.split("\n").slice(0, -1)) {
+    const record = JSON.parse(line);
+    if (Array.isArray(record)) {
+      selection = record;
+      finished.clear();
+    } else {
+      finished.add(realOrResolved(resolve(root, record)));
+    }
+  }
+  return selection.filter((file) => !finished.has(realOrResolved(resolve(root, file))));
+}
+
+/** Keep the inherited output streaming. With a deadline, isolate the runner's process group
+ *  so that a timed-out runner's surviving file children can be identified and killed too. */
+export function spawnWithinTestDeadline(spawn, args, options, { deadlineMs, pool = false, log }) {
+  if (!(deadlineMs > 0)) return spawn(process.execPath, args, options);
+  const detached = !pool && process.platform !== "win32";
+  const result = spawn(process.execPath, args, { ...options, timeout: deadlineMs, killSignal: "SIGKILL", ...(detached ? { detached } : {}) });
+  if (detached && result.error?.code === "ETIMEDOUT" && result.pid > 0) {
+    try {
+      const members = spawn("ps", ["-ww", "-g", String(result.pid), "-o", "pgid=,pid=,stat=,args="], { encoding: "utf8" });
+      for (const line of (members.stdout ?? "").trim().split("\n")) {
+        const member = /^\s*(\d+)\s+(\d+)\s+(\S+)\s+(.*)$/.exec(line);
+        if (member && Number(member[1]) === result.pid && !member[3].startsWith("Z")) {
+          log(`test-judge: ending descendant ${member[2]}: ${member[4]}`);
+        }
+      }
+    } finally {
+      try {
+        process.kill(-result.pid, "SIGKILL");
+      } catch (error) {
+        // The descendants may have exited on their own while ps was running.
+        if (error.code !== "ESRCH") throw error;
+      }
+    }
+  }
+  return result;
+}
+
 /**
  * Spawn ONE judged `node --test` child: `args` are the runner arguments up to the file list (reporters
  * included); the judge's marker and tally are appended. Returns the judged status, which is non-zero
  * for a child that exited 0 without completing every file. Given `deadlineMs`, a child still running
- * then is SIGKILLed (a pooled file spawns nothing, so the child is the whole tree) and the run returns
- * {@link RUN_PAST_DEADLINE}.
+ * then is SIGKILLed and the run returns {@link RUN_PAST_DEADLINE}.
  */
 export function spawnJudgedRun(files, { spawn, cwd, args, pool, quiet = false, role, prefix = "pure-test-pool", log = (line) => console.error(line), env = process.env, deadlineMs }) {
   const judged = prepareJudgedRun({ files, root: cwd });
   try {
-    const result = spawn(process.execPath, [...args, ...judged.args, ...files], {
+    const result = spawnWithinTestDeadline(spawn, [...args, ...judged.args, ...files], {
       cwd,
       stdio: quiet ? "ignore" : "inherit",
       env: { ...env, ...judged.env },
-      ...(deadlineMs > 0 ? { timeout: deadlineMs, killSignal: "SIGKILL" } : {}),
-    });
+    }, { deadlineMs, pool, log });
+    const pastDeadline = deadlineMs > 0 && result.error?.code === "ETIMEDOUT";
+    if (pastDeadline && !pool) return RUN_PAST_DEADLINE;
     const status = result.status ?? (result.signal ? 1 : 0);
     const verdict = judgeRun(files, { status, pool, root: cwd, ...judged.read() });
     log(describeJudgedRun(role, verdict, { prefix, pool }));
-    if (deadlineMs > 0 && result.error?.code === "ETIMEDOUT") return RUN_PAST_DEADLINE;
+    if (pastDeadline) return RUN_PAST_DEADLINE;
     return verdict.status;
   } finally {
     judged.cleanup();

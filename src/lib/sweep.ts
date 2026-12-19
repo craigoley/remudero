@@ -13602,11 +13602,11 @@ function movedPublicScopeRound(lines: readonly Record<string, unknown>[], taskId
 async function headContractRefreshHistory(deps: Pick<SweepDeps, "ledgerPath" | "readHeadContractRefreshHistory">) {
   if (deps.readHeadContractRefreshHistory) return deps.readHeadContractRefreshHistory();
   headContractHistoryReader ??= createEscalationTriageHistoryReader({ parseAll: true, slice: {
-    holder: "sweep.head-contract-refresh", version: "3",
+    holder: "sweep.head-contract-refresh", version: "4",
     steps: [HEAD_CONTRACT_REFRESH_ATTEMPT_STEP, CONTRACT_AMENDED_REFRESH_STEP, "fix.contract_hold", "fix.scope_amendment"],
     project: row => ({ step: row.step, task_id: row.task_id, pr_number: row.pr_number, head_sha: row.head_sha,
       contract_revision: row.contract_revision, outcome: row.outcome, kind: row.kind, pr_url: row.pr_url,
-      paths: row.paths, issue_url: row.issue_url, catalog: row.catalog, amendment_url: row.amendment_url }),
+      paths: row.paths, issue_url: row.issue_url, catalog: row.catalog, amendment_url: row.amendment_url, main_sha: row.main_sha }),
   } });
   const read = await headContractHistoryReader(dirname(deps.ledgerPath));
   // The incremental step reader only parses live lines that mention a tracked step or have
@@ -13631,10 +13631,58 @@ async function headContractRefreshHistory(deps: Pick<SweepDeps, "ledgerPath" | "
   return { complete: liveComplete, lines: read.rows };
 }
 
-function headContractRefreshAttempted(lines: readonly Record<string, unknown>[], pr: OpenPrView, revision: string) {
-  return lines.some(row => [HEAD_CONTRACT_REFRESH_ATTEMPT_STEP, CONTRACT_AMENDED_REFRESH_STEP].includes(String(row.step)) &&
+function headContractRefreshRows(lines: readonly Record<string, unknown>[], pr: OpenPrView, revision: string) {
+  return lines.filter(row => [HEAD_CONTRACT_REFRESH_ATTEMPT_STEP, CONTRACT_AMENDED_REFRESH_STEP].includes(String(row.step)) &&
     row.pr_number === pr.prNumber && row.task_id === fixLedgerTaskIdFor(pr) &&
     row.head_sha === pr.headSha && row.contract_revision === revision);
+}
+
+/** W1-T17229: the main tips at which a refresh of one head and revision answered up-to-date and nothing else. Its attempt
+ *  row is written before the update, so the two pair by head, revision and the main tip both name. */
+function upToDateRefreshTips(rows: readonly Record<string, unknown>[]): Set<string> {
+  const answered = (row: Record<string, unknown>) => row.step === CONTRACT_AMENDED_REFRESH_STEP && typeof row.main_sha === "string";
+  const tips = new Set(rows.filter(row => answered(row) && row.outcome === "up-to-date").map(row => String(row.main_sha)));
+  for (const row of rows) if (answered(row) && row.outcome !== "up-to-date") tips.delete(String(row.main_sha));
+  return tips;
+}
+
+/** Spent for good, except an up-to-date answer read at a main tip that is no longer main's (W1-T17229). A row with no
+ *  recorded tip, an attempt nothing answered, and an unread main tip all stay spent. */
+function headContractRefreshAttempted(lines: readonly Record<string, unknown>[], pr: OpenPrView, revision: string, mainTip?: string) {
+  const rows = headContractRefreshRows(lines, pr, revision);
+  const reopened = mainTip === undefined ? new Set<string>() : upToDateRefreshTips(rows);
+  if (mainTip !== undefined) reopened.delete(mainTip);
+  return rows.some(row => typeof row.main_sha !== "string" || !reopened.has(row.main_sha));
+}
+
+/** W1-T17229: the main tip a refresh of this head and revision found nothing to merge at, while it is still main's tip and
+ *  no other answer stands: a refresh now would read the same record again, so the head waits for main to move. */
+function correctedRecordWaitsForMain(lines: readonly Record<string, unknown>[], pr: OpenPrView, revision: string,
+  mainTip: string | undefined): string | undefined {
+  const rows = headContractRefreshRows(lines, pr, revision);
+  const tips = upToDateRefreshTips(rows);
+  return mainTip !== undefined && tips.has(mainTip) && rows.every(row => tips.has(String(row.main_sha))) ? mainTip : undefined;
+}
+
+/** W1-T17229: the fix lane's stand-down while a corrected record waits for main. Only a green-or-pending head whose every
+ *  unmet criterion is the merge-base scope refusal its current ops record answers waits; any other unmet criterion or a
+ *  red check gets its fix round. The ledger is read first, so the catalog is read only for a head that answered up-to-date. */
+function correctedRecordWaitStandDown(lines: readonly Record<string, unknown>[], pr: OpenPrView, mainTip: string | undefined,
+  ledgerPath: string): { mainTip: string; reason: string } | undefined {
+  if (mainTip === undefined || pr.checksState === "red" || !lines.some(row => row.step === CONTRACT_AMENDED_REFRESH_STEP &&
+    row.pr_number === pr.prNumber && row.head_sha === pr.headSha && row.main_sha === mainTip && row.outcome === "up-to-date")) {
+    return undefined;
+  }
+  const unmet = pr.unmetCriteria.filter(criterion => !criterion.met);
+  if (!unmet.every(criterion => typeof criterion.reason === "string" &&
+    criterion.reason.startsWith(`${SCOPE_EXCEEDED_GATE_REFUSAL}:`))) return undefined;
+  const readers = sweepTaskReaders.getStore();
+  const revision = reviewScopeRefusalRevision(pr, () => readBoundOpsCatalog(readers?.opsCatalogForContract, dirname(ledgerPath)),
+    readers?.reloadPlanForFixImpl);
+  const waits = revision === undefined ? undefined : correctedRecordWaitsForMain(lines, pr, revision, mainTip);
+  return waits === undefined ? undefined : { mainTip: waits, reason: `the corrected task record waits for main: its refresh ` +
+    `at main ${waits.slice(0, 10)} found nothing to merge, and main has not moved since — the branch is refreshed again ` +
+    "once it does; no fix round" };
 }
 
 function opsScopeAmendmentRevision(
@@ -13677,7 +13725,8 @@ function reviewScopeRefusalRevision(pr: OpenPrView, readCatalog: () => OpsCatalo
 /** One selected capability over the whole light snapshot; the generic fanout update port stays closed. */
 export async function lightPassHeadContractRefresh(
   prs: readonly OpenPrView[],
-  deps: Pick<SweepDeps, "ledgerPath" | "readLedger" | "readHeadContractRefreshHistory" | "readTaskContractRevision" | "updateBranch" | "log">,
+  deps: Pick<SweepDeps, "ledgerPath" | "readLedger" | "readHeadContractRefreshHistory" | "readTaskContractRevision" | "updateBranch" |
+    "readMainTip" | "log">,
 ): Promise<Pick<SweepDeps, "headContractRefreshFor" | "headContractHoldEvidenceFor" |
   "headContractOpsScopeRefreshFor" | "readHeadContractRefreshHistory">> {
   if (!deps.updateBranch || headContractRefreshInFlight) return {};
@@ -13687,6 +13736,8 @@ export async function lightPassHeadContractRefresh(
     const history = await headContractRefreshHistory(deps);
     if (!history.complete) return {};
     const lines = history.lines; // Holds and attempts must both survive rotation in the same strict union.
+    // W1-T17229: the pass's own cached main read; an up-to-date answer at another tip is no longer spent.
+    const mainTip = await deps.readMainTip?.();
     const candidates = prs.flatMap(pr => {
       const hold = refusedHeadContract(lines, pr);
       const scope = scopeEscalationStandDown(lines, pr);
@@ -13698,7 +13749,7 @@ export async function lightPassHeadContractRefresh(
       const revision = standingOn !== undefined && pr.taskId !== undefined ? deps.readTaskContractRevision?.(pr.taskId) : undefined;
       return standingOn !== undefined && revision !== undefined && revision !== standingOn ? [{ pr, revision }] : [];
     });
-    const selected = candidates.filter(({ pr, revision }) => !headContractRefreshAttempted(history.lines, pr, revision))
+    const selected = candidates.filter(({ pr, revision }) => !headContractRefreshAttempted(history.lines, pr, revision, mainTip))
       .sort((a, b) => a.pr.prNumber - b.pr.prNumber)[0];
     if (selected === undefined) {
       // An ops amendment uses the slot only when the existing public selection has no pending refresh.
@@ -13713,7 +13764,7 @@ export async function lightPassHeadContractRefresh(
       for (const revisionFor of [opsRevisionFor, reviewRevisionFor]) {
         for (const candidate of sorted) {
           const revision = revisionFor(candidate);
-          if (revision === undefined || headContractRefreshAttempted(lines, candidate, revision)) continue;
+          if (revision === undefined || headContractRefreshAttempted(lines, candidate, revision, mainTip)) continue;
           return {
             readHeadContractRefreshHistory: deps.readHeadContractRefreshHistory,
             headContractOpsScopeRefreshFor: pr => pr.prNumber === candidate.prNumber && pr.headSha === candidate.headSha &&
@@ -32976,14 +33027,14 @@ async function runSweepPinned(
       headContractRefreshInFlight = true;
       try {
         const history = await headContractRefreshHistory(deps);
-        if (!history.complete || headContractRefreshAttempted([...history.lines, ...ledgerLines], pr, revision)) {
+        if (!history.complete || headContractRefreshAttempted([...history.lines, ...ledgerLines], pr, revision, mainTipSha)) {
           return history.complete ? "head-contract amendment refresh already attempted — awaiting new evidence"
             : "head-contract refresh history unreadable — no refresh or fix admitted";
         }
         if (isCurrent?.() === false) return "ops scope amendment declaration changed before refresh";
         appendLine(deps.ledgerPath, { run_id: deps.runId, task_id: fixLedgerTaskIdFor(pr),
           step: HEAD_CONTRACT_REFRESH_ATTEMPT_STEP, pr_number: pr.prNumber, head_sha: pr.headSha,
-          contract_revision: revision });
+          contract_revision: revision, ...(mainTipSha === undefined ? {} : { main_sha: mainTipSha }) });
         contractHoldRefreshSpent = true;
         return await action();
       } finally { headContractRefreshInFlight = false; }
@@ -33026,6 +33077,8 @@ async function runSweepPinned(
       (redCheckNames(pr).includes(CI_GATE_CHECK_NAME) ||
         (pendingAgeMinutes(pr, actNowMs) ?? policy.pendingCeilingMinutes) >= policy.pendingCeilingMinutes);
     const opsScopeRefresh = disposition === "blocked-fixable" ? deps.headContractOpsScopeRefreshFor?.(pr) : undefined;
+    const recordWait = disposition === "blocked-fixable" && opsScopeRefresh === undefined
+      ? correctedRecordWaitStandDown(ledgerLines, pr, mainTipSha, deps.ledgerPath) : undefined;
     if (ciHandoff && handoffDisposition && !recoverUnsettledCi && !pr.isDraft && holdToWithdraw === undefined &&
         pr.mergeState !== "dirty" && !stackParentWithdrawal && !pr.planResequenceIneligible &&
         !pr.taskRetirement && queueMembership !== "queued") {
@@ -33047,6 +33100,12 @@ async function runSweepPinned(
           log("sweep.fix.dispatch_failed", { task_id: fixLedgerTaskIdFor(pr), pr_number: pr.prNumber, head_sha: pr.headSha, error: actionError });
         }
       }
+    } else if (acted && recordWait !== undefined) {
+      // W1-T17229: the refresh found nothing to merge at this main tip, so a fix round could only meet the same refusal.
+      acted = false;
+      spent = false;
+      standDownReason = recordWait.reason;
+      extraDisposedFields = { ...extraDisposedFields, record_correction_waits_for_main: recordWait.mainTip };
     } else if (acted || (opsScopeRefresh !== undefined && !deps.dryRun)) {
       // W1-T254 — LIGHT-SWEEP RESTRICTION. `actionable` defaults to everything, so `rmd sweep` and
       // the full sweep are unchanged. The light ticker passes `d => d === "post-review"`, so every
@@ -33116,7 +33175,8 @@ async function runSweepPinned(
             spent = false;
             const { revision, updateBranch, isCurrent } = opsScopeRefresh;
             standDownReason = await selectedContractRefresh(revision, async () => {
-              const outcome = await updateAmendedContract(updateBranch, { contract_revision: revision });
+              const outcome = await updateAmendedContract(updateBranch, { contract_revision: revision,
+                ...(mainTipSha === undefined ? {} : { main_sha: mainTipSha }) });
               acted = outcome === "updated" || outcome === "head-moved";
               return `ops scope amendment declared in the catalog — branch refresh ${outcome}`;
             }, isCurrent);
