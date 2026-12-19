@@ -20223,6 +20223,41 @@ export interface StrikeLadderEffects {
 /** W1-T9569 — why a light pass is review-only. 487 PAUSE-held deferrals once read as routine light-pass ones. */
 export type LightPassScopeName = "pause" | "drain" | "boot" | "idle" | "interphase-review";
 
+/** W1-T17033 — the wait a running light pass is entering: its open-PR list read, a per-PR walk, a live GitHub read, an
+ *  arm or merge call, a plan PR's turn behind the one ahead, a refill, the ready refresh, or its final settle. `settled`
+ *  ends a pull request's wait. Evidence only: no step is a ledger row, and none changes what the pass does. */
+export type LightPassWaitStep = "list_read" | "selection" | "ready_refresh" | "walk" | "github_read" | "arm_or_merge" |
+  "plan_merge_turn" | "refill" | "final_settle" | "settled";
+export type LightPassProgress = (event: { readonly step: LightPassWaitStep; readonly prNumber?: number }) => void;
+
+/** W1-T17033 — the progress callback of the light pass started inside {@link withLightPassProgress}. A context, not an
+ *  argument: the daemon's wiring wraps `sweepLight` in hooks that forward the scope alone (the retirement guard in
+ *  src/cli/commands/daemon.ts), and a context reaches the pass through every one of them. */
+const lightPassProgressScope = new AsyncLocalStorage<LightPassProgress>();
+
+/** W1-T17033: runs `start`, so the light pass it starts tells `progress` each wait it enters. */
+export function withLightPassProgress<T>(progress: LightPassProgress, start: () => T): T {
+  return lightPassProgressScope.run(progress, start);
+}
+
+/** W1-T17033: the progress callback of the light pass running here; undefined outside {@link withLightPassProgress}. */
+export function currentLightPassProgress(): LightPassProgress | undefined {
+  return lightPassProgressScope.getStore();
+}
+
+/** W1-T17033: `progress`, made safe to call from inside a pass. A reporter that throws must end no pass. */
+export function lightPassProgressNotifier(progress: LightPassProgress | undefined): LightPassProgress {
+  if (progress === undefined) return () => {};
+  return (event) => {
+    try {
+      progress(event);
+    } catch {
+      // Deliberate skip: the reporter only names this wait for a held row. Losing that name is the whole cost of its
+      // failure; the pass's own rows and actions are unchanged, which is the invariant this guard exists to keep.
+    }
+  };
+}
+
 const LIGHT_PASS_SCOPE_ENDS: Readonly<Record<LightPassScopeName, string>> = {
   pause: "the PAUSE lifts",
   drain: "the freshness drain ends",
@@ -20677,6 +20712,9 @@ export interface SweepDeps {
   observeRepairTurn?: (observation: { prNumber: number; headSha: string; disposition: Disposition; due: boolean }) => void;
   /** W1-T12267: one id for every light pass that one tick starts. The plan-merge interval counts a tick once. */
   lightTickId?: string;
+  /** W1-T17033: told the step and pull request before each wait of a light pass, so a held row can name what a pass
+   *  still running waits on. Absent, nothing is told. */
+  lightPassProgress?: LightPassProgress;
 
   /** W1-T2379/W1-T3202 — DO NOT AWAIT THE FIX RUNG'S CI WAIT. Set by the light pass and by the
    *  production full-sweep wrapper. The
@@ -37503,6 +37541,24 @@ interface LightPassPlanMergeReport {
   stop?: string;
 }
 
+/** W1-T17033: names each live GitHub read and each arm or merge call of one pull request's walk while it runs, and the
+ *  walk again once it settles. Every seam returns exactly what it returned before; an absent seam stays absent. */
+function nameLightPassWaits(deps: SweepDeps, prNumber: number, note: LightPassProgress): void {
+  const during = <A extends unknown[], R>(step: LightPassWaitStep, run: (...args: A) => R) => (...args: A): R => {
+    note({ prNumber, step });
+    const back = (): void => note({ prNumber, step: "walk" });
+    const result = run(...args);
+    if (result instanceof Promise) void result.then(back, back);
+    else back();
+    return result;
+  };
+  const { arm, readLiveStateAtAct, readLiveHeadSha, rereadPrAtAct } = deps;
+  deps.arm = during("arm_or_merge", arm);
+  if (readLiveStateAtAct) deps.readLiveStateAtAct = during("github_read", readLiveStateAtAct);
+  if (readLiveHeadSha) deps.readLiveHeadSha = during("github_read", readLiveHeadSha);
+  if (rereadPrAtAct) deps.rereadPrAtAct = during("github_read", rereadPrAtAct);
+}
+
 async function runSweepLightPassCore(
   openPrs: OpenPrView[],
   deps: SweepDeps,
@@ -37519,10 +37575,13 @@ async function runSweepLightPassCore(
     return [...held, ...await runSweepLightPassCore(openPrs.filter((pr) => !memoryHeld.includes(pr)), deps, policy, passId, passScope, planMergeReport,
       memoryPass, stageTiming)];
   }
+  // W1-T17033: each wait below is named to the daemon before it is entered; a held row reads the newest.
+  const note = lightPassProgressNotifier(deps.lightPassProgress);
   if (openPrs.length === 0) {
     noteIdleReviewDemand(0, 0, deps.now ? deps.now() : systemClock.now());
     // ledger-read-intent: live — the snapshot folds the live rows into its own history; it never reads rotations.
     publishPassFlowSnapshot(deps.snapshotOpenPrs ?? [], (deps.readLedger ?? readLiveLedgerRows)(deps.ledgerPath), deps, passId);
+    note({ step: "walk" });
     return [await runSweep([], { ...deps, sharedMemoryPass: memoryPass }, policy)];
   }
   // A light pass fans out into one runSweep per PR; their issue snapshot belongs to this pass.
@@ -37545,6 +37604,7 @@ async function runSweepLightPassCore(
   const ownNumbers = new Set(openPrs.map((pr) => pr.prNumber));
   let queuePrs = deps.snapshotOpenPrs === undefined ? openPrs
     : [...openPrs, ...deps.snapshotOpenPrs.filter((pr) => !ownNumbers.has(pr.prNumber))];
+  note({ step: "selection" });
   const claimHeartbeats = await sweepClaimHeartbeats(queuePrs, deps, selectionLedgerLines, now);
   queuePrs = queuePrs.map(pr => promiseHarvestRetryView(pr, selectionLedgerLines, deps.sampleLoad, now, claimHeartbeats));
   const selectionPrior = priorActionsFromLedger(selectionLedgerLines, queuePrs, deps.sampleLoad, now);
@@ -38007,8 +38067,13 @@ async function runSweepLightPassCore(
         ? planMergeSequence.get(planMerges[planMergeTurn.index - 1]!.prNumber)?.done : undefined;
       const heldAtSelection = planMergeTurn !== undefined
         ? heldPlanPrFromLedger(selectionLedgerLines, pr) : undefined;
+      if (deps.lightPassProgress) nameLightPassWaits(scopedDeps, pr.prNumber, note);
       const sweepOne = async (): Promise<SweepSummary> => {
-        if (previousPlanMerge !== undefined) await previousPlanMerge;
+        if (previousPlanMerge !== undefined) {
+          note({ prNumber: pr.prNumber, step: "plan_merge_turn" });
+          await previousPlanMerge;
+        }
+        note({ prNumber: pr.prNumber, step: "walk" });
         return runSweep([pr], scopedDeps, policy);
       };
       let onMemoryWait!: () => void;
@@ -38033,6 +38098,7 @@ async function runSweepLightPassCore(
         if (!detachedNumbers.has(pr.prNumber)) releases.get(pr.prNumber)?.();
       });
       return Promise.race([settled, memoryWait]).then((first) => {
+        note({ prNumber: pr.prNumber, step: "settled" });
         stageTiming?.prSettled(pr.prNumber, systemClock.now() - startedAtMs);
         if (first !== "memory-wait") return first;
         const key = lightPassHeadKey(pr);
@@ -38100,6 +38166,7 @@ async function runSweepLightPassCore(
     if (!deps.readOpenPrsForRefill || refillViewUnreadable) return;
     let fresh: Awaited<ReturnType<NonNullable<SweepDeps["readOpenPrsForRefill"]>>>;
     try {
+      note({ step: "refill" });
       fresh = await deps.readOpenPrsForRefill();
     } catch (error) {
       // Not an erasing catch: the error is logged, the refill row's view_age_ms shows the older view it
@@ -38265,6 +38332,7 @@ async function runSweepLightPassCore(
       view_age_ms: nowMs - refillViewReadAtMs };
     let skip: string | undefined;
     try {
+      note({ prNumber: next.prNumber, step: "refill" });
       const live = deps.readLiveStateAtAct ? await deps.readLiveStateAtAct(next) : undefined;
       const liveHead = deps.readLiveStateAtAct ? live?.headSha : await deps.readLiveHeadSha?.(next);
       const terminal = live?.ok === true ? terminalStateReason(live.state) : undefined;
@@ -38275,6 +38343,8 @@ async function runSweepLightPassCore(
       skip = `live head unreadable (${String((error as Error)?.message ?? error)}) — left to the next pass`;
     }
     startTimer.mark("head_read");
+    // The refilled review itself runs detached: this pass no longer waits on its pull request.
+    note({ prNumber: next.prNumber, step: "settled" });
     if (skip !== undefined) {
       unreserve();
       append(deps.ledgerPath, { ...row, step: "sweep.review_refill.skipped", reason: skip });
@@ -38358,6 +38428,7 @@ async function runSweepLightPassCore(
     }
   });
   // Let completed effects release their capacity before a caller starts the next pass.
+  note({ step: "final_settle" });
   if (detachedNumbers.size > 0) await new Promise<void>((resolve) => setImmediate(resolve));
   refillArmed = true;
   // W1-T9904: a review may have settled before its release callback could reach this controller.

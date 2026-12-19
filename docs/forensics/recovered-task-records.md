@@ -127,3 +127,64 @@ source of the host observations. [W1-T8863 retention ruling on core main](https:
 `15f135ee03e3f9474c7321351530275717020c11:plan/tasks.d/W1-T13396-the-host-janitor-reclaims-idle-hand-worktrees-on-the-root-disk.yaml`
 (lines 11–16 for origin and references, 23–33 for acceptance, and 47–58 for
 design and rulings).
+
+## Recovered record 4 — W1-T16731
+
+W1-T16731 source locator:
+
+`craigoley/remudero-ops@4b6dbe3a4d74ae5bb36223c25496e42c2dadcffe:plan/tasks.d/W1-T16731-map-which-iso-stamped-json-fixtures-under-test-and-contracts-are-loaded.yaml`
+
+The [original filing](https://github.com/craigoley/remudero-ops/blob/4b6dbe3a4d74ae5bb36223c25496e42c2dadcffe/plan/tasks.d/W1-T16731-map-which-iso-stamped-json-fixtures-under-test-and-contracts-are-loaded.yaml)
+was added on 2026-12-12 in ops PR #3960. The authenticated catalog tree read
+at `c6571db18313d380cb0b05b39441bdf0b9e2e730` located the shard
+(`truncated: false`); its path history led back to that filing. Both revisions
+were read, and the title, files, design, and acceptance text are identical.
+
+Recovery anchors: run `W1-T16731-1797456032533` and core head
+`bd107823e96475d117223dd2b3b7903f2a9e443f`. The core commit was read
+locally: it is the #22575 caller-census test fix, not the task filing. The
+requirements below come from the original ops shard, not from that fix or
+an inferred inventory. The seed observations are transcribed historical
+instructions, not fresh measurements.
+
+**Original title (verbatim)**
+
+> Map which ISO-stamped JSON fixtures under test/ and contracts/ are loaded by tests, sizing the census false-positive set before any scan widening
+
+**Original declared files (verbatim)**
+
+```yaml
+files:
+  - docs/forensics/json-fixture-iso-map.md
+```
+
+**Original scope and design (verbatim)**
+
+```text
+CREATES: docs/forensics/json-fixture-iso-map.md
+SCOPE: research only. Change no test, source, fixture or census file. scripts/expiring-fixture-census.mjs stays unwidened; it parses .ts and .mjs source via SWC and does not read JSON today.
+ENUMERATE: git ls-files 'test/**/*.json' 'contracts/*-fixtures.json'. Record the real count from git. The architect's Glob found 60 under test/**/*.json, not the 61 the harvest states, so the git output is authoritative.
+SEED (architect grep, re-verify before relying on it): the ISO regex \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2} matches in three test/ files: test/fixtures/rest-pulls-list/pulls-state-closed.json (19 stamps, loaded by test/rest-list-merged-at.test.ts), test/fixtures/account-usage/claude-json.json (2 stamps, loaded by seven test files), test/fixtures/onboard/expected-inventory.json (1 stamp, loaded by test/onboard-inventory.test.ts). One contract fixture also matches: contracts/automation-flow-v1-fixtures.json (38 stamps), reached through contracts/automation-flow-v1.json by the test/contract-manifest-*.test.ts files and openapi/daemon.yaml.
+CLASSIFY each ISO-bearing file's stamps as exactly one of: threshold-live (a loader ages the stamp against Date.now() or a clock, the census defect), exempt-by-design (tests staleness itself, or the outcome does not depend on the disposition, with its reason stated), or inert (the stamp is never compared against a clock). Cite the loader line for every threshold-live row.
+SIZE: report the false-positive set as the threshold-live rows, with the total per class and, where computable, the date each would go red.
+```
+
+W1-T16731 original acceptance criteria:
+
+The five claims and their proof strings are transcribed verbatim from the
+original filing; they describe W1-T16731's inventory, not new criteria for
+this recovery.
+
+```yaml
+acceptance:
+  - claim: the map records the real tracked-JSON total under test/ and contracts/*-fixtures.json from git ls-files, not the harvest's 61
+    proof: "grep: tracked JSON total in docs/forensics/json-fixture-iso-map.md"
+  - claim: every ISO-bearing test/ JSON file has a row naming its stamp count and the test that loads it by path
+    proof: "grep: test/rest-list-merged-at.test.ts in docs/forensics/json-fixture-iso-map.md"
+  - claim: contracts/automation-flow-v1-fixtures.json is mapped through its manifest contracts/automation-flow-v1.json rather than listed as unloaded
+    proof: "grep: automation-flow-v1.json in docs/forensics/json-fixture-iso-map.md"
+  - claim: "every ISO-bearing row carries exactly one classification: threshold-live, exempt-by-design or inert"
+    proof: "grep: threshold-live in docs/forensics/json-fixture-iso-map.md"
+  - claim: the map states the false-positive set size, the threshold-live rows, and the total per class
+    proof: "grep: false-positive set in docs/forensics/json-fixture-iso-map.md"
+```
