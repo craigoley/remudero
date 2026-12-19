@@ -27,6 +27,7 @@ import {
   type TriggerInputs,
 } from "../src/lib/deployer.js";
 import { RMD_TMP_PREFIX } from "../src/lib/tmp.js";
+import { deadHostSwitchEnv } from "#test/setup/no-live-remote.js";
 
 const REPO_ROOT = join(import.meta.dirname, "..");
 const LIB = join(REPO_ROOT, "deploy", "scratch-mounts.sh");
@@ -78,6 +79,8 @@ function fixture(t: { after: (fn: () => void) => void }): Fixture {
   return {
     root, install, state, scratch,
     env: {
+      // W1-T14646: every host switch seam at a dead path; the keys below (and the pin) still win.
+      ...deadHostSwitchEnv(),
       PATH: process.env.PATH,
       NODE_V8_COVERAGE: "",
       RMD_SCRATCH: "on",

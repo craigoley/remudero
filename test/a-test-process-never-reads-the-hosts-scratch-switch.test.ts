@@ -23,7 +23,7 @@ import { RMD_TMP_PREFIX } from "../src/lib/tmp.js";
 
 const REPO_ROOT = join(import.meta.dirname, "..");
 const LIB = join(REPO_ROOT, "deploy", "scratch-mounts.sh");
-const { installNoLiveRemote } = noLiveRemote;
+const { installNoLiveRemote, deadHostSwitchEnv } = noLiveRemote;
 const deadSwitch = (noLiveRemote as unknown as { DEAD_SCRATCH_SWITCH?: string }).DEAD_SCRATCH_SWITCH;
 
 /** Source the scratch lib under `env`, ask `scratch_enabled`, then `scratch_plan`, and report both. */
@@ -80,6 +80,8 @@ test("W1-T5631: the setup overrides an inherited RMD_SCRATCH and a real switch f
   const host = liveScratchHost(t);
   // A host with a REAL switch file and an operator shell exporting RMD_SCRATCH=on.
   const env: NodeJS.ProcessEnv = {
+    // W1-T14646: the other host switches at dead paths; this host's own scratch switch is set after.
+    ...deadHostSwitchEnv(),
     PATH: process.env.PATH,
     HOME: process.env.HOME,
     NODE_TEST_CONTEXT: "child-v8",

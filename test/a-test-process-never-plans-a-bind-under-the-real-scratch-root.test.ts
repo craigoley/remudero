@@ -22,6 +22,7 @@ import { test } from "node:test";
 
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
+import { deadHostSwitchEnv } from "#test/setup/no-live-remote.js";
 
 const LIB = join(REPO_ROOT, "deploy", "scratch-mounts.sh");
 const REAL_ROOT = "/mnt/scratch";
@@ -49,6 +50,9 @@ function leakyHost(t: { after: (fn: () => void) => void }): LeakyHost {
   return {
     root, state, fixtureScratch,
     env: {
+      // W1-T14646: every OTHER host switch at a dead path, so the production control below never reads
+      // the host's /etc/remudero; the scratch switch is this host's own file, set after the spread.
+      ...deadHostSwitchEnv(),
       PATH: process.env.PATH,
       HOME: process.env.HOME,
       NODE_TEST_CONTEXT: "child-v8",
