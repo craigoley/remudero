@@ -1810,6 +1810,22 @@ export function isOpsPullRequestWatchRow(line: string): boolean {
   } catch (error) { void error; return false; /* a torn line is not the watch's row */ }
 }
 
+/**
+ * W1-T17058: what `runLedgerCompaction` returns for a pass whose report had `sourceCount` 0. It is a
+ * `LedgerCompactionOutcome` (all zero/empty) so existing callers read it unchanged, plus the report's own
+ * reason and counts for the `ledger_compaction.nothing_eligible` row. `reportReason` is the REPORT's
+ * no-reduction/unprofitable reason, kept apart from the firing `reason` the row already carries.
+ */
+export interface LedgerCompactionNothingCompacted extends LedgerCompactionOutcome {
+  sourceCount: 0;
+  reportReason?: string;
+  eligibleCount?: number;
+  sizeSkippedCount?: number;
+  retiredBytes?: number;
+  rereadBytes?: number;
+  digestHolders?: number;
+}
+
 export interface DaemonDeps {
   /** Immutable identity of the code loaded at boot, independent of later checkout changes. */
   loadedCodeSha?: string;
@@ -8713,8 +8729,18 @@ export async function runDaemon(
           ledgerCompaction = (async () => {
             try {
               const outcome = await compact();
-              if (outcome === undefined) {
-                log("ledger_compaction.nothing_eligible", { reason });
+              if (outcome === undefined || outcome.sourceCount === 0) {
+                // W1-T17058: the zero-source report's own reason and counts ride beside the firing reason.
+                const report = outcome as LedgerCompactionNothingCompacted | undefined;
+                log("ledger_compaction.nothing_eligible", {
+                  reason,
+                  ...(report?.reportReason === undefined ? {} : { reportReason: report.reportReason }),
+                  ...(report?.eligibleCount === undefined ? {} : { eligibleCount: report.eligibleCount }),
+                  ...(report?.sizeSkippedCount === undefined ? {} : { sizeSkippedCount: report.sizeSkippedCount }),
+                  ...(report?.retiredBytes === undefined ? {} : { retiredBytes: report.retiredBytes }),
+                  ...(report?.rereadBytes === undefined ? {} : { rereadBytes: report.rereadBytes }),
+                  ...(report?.digestHolders === undefined ? {} : { digestHolders: report.digestHolders }),
+                });
               } else {
                 log("ledger_compaction.ran", {
                   reason,

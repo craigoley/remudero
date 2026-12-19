@@ -148,7 +148,7 @@ export { COVERAGE_BUILD_PUSH_SITE, IMPLEMENT_REFUSAL_REPORT_CONTRACT, IMPLEMENT_
 export type { WorkerStateSensor, SyncedPlan, BoundaryCheckpointRestore, AddedTestsAtHead, PrHeadGateway, OwnershipVerdict, RemotePresenceProbeFailure, FallbackPushCause, PollDeps, PrOpenHandoffDeclineReason, ExternalWaitFreshness, CiGateOutcome, ReviewRunResult, FixRungOutcome, LiveHeadResult, WorktreeSnapshot, FixRebaseMergeFacts, FixRoundCommit, ReadFixRoundCommits, WorkerErrorVerdict, NoPrVerdict, AlreadySatisfiedClaim, AlreadySatisfiedRefusal, AlreadySatisfiedResolution, AlreadySatisfiedVerdict, ReconArtifact, ProbeKeyInputs, ProbeProof, ProbeVerdictCache, RunTaskContext, ManagedCheckoutRefresh, SourceSizeGatePostureResult, RunErrorCause, CensusPushRefusal, CensusChildResult, CensusChildRunner, FixRoundPushReceipt, CoveragePrecheck, CoverageRunResult, CoveragePrecheckPorts, CensusPushRungOutcome, MaterializationErrorClass, MaterializationFailure, WorkerEditCommit, RequiredCompanion, PublishAbandonedFixOwnerAheadDeps };
 import { newPublicTaskRecords, readCatalogNewTasksRow } from "./cli/commands/lint-plan.js";
 import { daemonCommand as daemonCommandFromModule, daemonTargetCheckoutRoot, readPushedRunBranchesOutput, readPushedRunBranchesOutputAsync, type DaemonCommandHost, type GardenBuildContext } from "./cli/commands/daemon.js";
-import { daemonBoot, GH_CHECK_IDENTITY_UNREADABLE, installDaemonAlertPoll, learnedSweepBound, runDaemonAlertPoll, SWEEP_BOUND_WINDOW } from "./lib/daemon.js";
+import { daemonBoot, GH_CHECK_IDENTITY_UNREADABLE, type LedgerCompactionNothingCompacted, installDaemonAlertPoll, learnedSweepBound, runDaemonAlertPoll, SWEEP_BOUND_WINDOW } from "./lib/daemon.js";
 import { describeProcessCwdProbe, pathIsAtOrBelow, readBoundedProcessCwdCensus as readProcessCwdCensus, type ProcessCwdCensus, type ProcessCwdCensusDeps, type UnreadableCwdDetail } from "./lib/process-cwd-census.js";
 export type { ProcessCwdCensus, ProcessCwdCensusDeps } from "./lib/process-cwd-census.js";
 import { settleRunChildBacklog } from "./lib/run-child.js";
@@ -21916,7 +21916,25 @@ export function buildLedgerCompactionDaemonHooks(deps: {
         duplicatesCollapsed: number;
         archiveName: string;
       };
-      if (result.sourceCount === 0) return undefined;
+      if (result.sourceCount === 0) {
+        // W1-T17058: a pass that compacted nothing still carries what its report said, so the daemon's row records it.
+        const r = parsed as Record<string, unknown>;
+        const count = (value: unknown): value is number => Number.isSafeInteger(value) && (value as number) >= 0;
+        const nothing: LedgerCompactionNothingCompacted = {
+          sourceCount: 0,
+          rowsWritten: result.rowsWritten,
+          duplicatesCollapsed: result.duplicatesCollapsed,
+          archiveName: result.archiveName,
+          // reportFor omits sizeSkippedCount at 0, exactly as ledgerCompactionNothingEligible reads it.
+          sizeSkippedCount: count(r.sizeSkippedCount) ? r.sizeSkippedCount : 0,
+        };
+        if (count(r.eligibleCount)) nothing.eligibleCount = r.eligibleCount;
+        if (typeof r.reason === "string") nothing.reportReason = r.reason;
+        if (count(r.retiredBytes)) nothing.retiredBytes = r.retiredBytes;
+        if (count(r.rereadBytes)) nothing.rereadBytes = r.rereadBytes;
+        if (count(r.digestHolders)) nothing.digestHolders = r.digestHolders;
+        return nothing;
+      }
       return {
         sourceCount: result.sourceCount,
         rowsWritten: result.rowsWritten,
