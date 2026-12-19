@@ -352,7 +352,10 @@ function stampRe(field) {
 const MAX_ALIAS_HOPS = 8;
 
 /** Index the parser's resolved identifier contexts, including block and parameter shadowing. */
-function fileClockConstants(text) {
+function fileClockConstants(text, file = "") {
+  // W1-T15755: a JSON fixture holds literal stamps only. It has no bindings to resolve, and its
+  // `{ ... }` body is not a TypeScript program, so it is never handed to the parser.
+  if (file.endsWith(".json")) return { resolve: () => undefined, resolveLedgerComment: () => undefined };
   let parsed;
   let legacy;
   return {
@@ -768,7 +771,7 @@ export function censusExpiringFixtures({ files, readFile, now, thresholdDays, ma
   for (const file of files) {
     const text = readFile(file);
     const lines = text.split("\n");
-    const constants = fileClockConstants(text);
+    const constants = fileClockConstants(text, file);
     const rows = AGED_FIELDS.filter((row) => rowAppliesTo(row, text));
     for (const { index, line, offset } of fixtureLines(text)) {
       for (const row of rows) {
@@ -815,7 +818,7 @@ export function censusExpiringFixtures({ files, readFile, now, thresholdDays, ma
     for (const file of new Set(reported.map((r) => r.file))) {
       const baseText = readBaseFile(file);
       if (baseText === undefined) continue; // absent at base ⇒ every stamp in it is this diff's
-      const baseConstants = fileClockConstants(baseText);
+      const baseConstants = fileClockConstants(baseText, file);
       const baseRows = AGED_FIELDS.filter(row => rowAppliesTo(row, baseText));
       for (const { line, offset } of fixtureLines(baseText)) {
         for (const row of baseRows) {
@@ -1085,7 +1088,10 @@ export async function main({
 } = {}) {
   assertAged();
   assertComplete();
-  const files = execFile("git", ["ls-files", "test/*.test.ts"], { encoding: "utf8" }).split("\n").filter(Boolean);
+  // W1-T15755: the JSON fixtures a test loads carry the same clock-aged stamps a .ts file does.
+  const files = [...new Set(
+    execFile("git", ["ls-files", "test/*.test.ts", "test/fixtures/*.json"], { encoding: "utf8" }).split("\n").filter(Boolean),
+  )];
   // The threshold comes from the policy the sweep actually loads, never a copy of the number here.
   const policy = JSON.parse(execFile("node", ["--import", "tsx", "-e", "import {loadDefaultPolicy} from './src/lib/policy.ts'; console.log(JSON.stringify(loadDefaultPolicy().values.sweep));"], { encoding: "utf8" }));
   // Default to origin/main rather than requiring a workflow change to pass it: CI checks out with
