@@ -1,0 +1,25 @@
+{
+  "suite": "test/learning/fix-lane-inherits-empty-scope-from-pr-diff.test.ts",
+  "edges": [
+    {
+      "path": "src/cli/commands/fix.ts",
+      "recordedBy": "coverage run 50297731428"
+    },
+    {
+      "path": "src/lib/fix-round-gate-loosening.ts",
+      "recordedBy": "coverage run 50297731428"
+    },
+    {
+      "path": "src/lib/prompt-render.ts",
+      "recordedBy": "coverage run 50297731428"
+    },
+    {
+      "path": "test/a-synthetic-fix-task-declares-its-pr-surface.test.ts",
+      "recordedBy": "coverage run 50297731428"
+    },
+    {
+      "path": "test/fix-lane/a-fix-round-never-adds-a-gate-exclusion-without-the-operator-yes.test.ts",
+      "recordedBy": "coverage run 50297731428"
+    }
+  ]
+}

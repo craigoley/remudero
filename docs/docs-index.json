@@ -230,6 +230,12 @@
       "grepHint": "Test-slot aged holds and withheld reclaims"
     },
     {
+      "path": "docs/audits/w1-t13212-record-and-evaluated-base.md",
+      "title": "W1-T13212 task record and the merge base for run 1795056386606",
+      "summary": "The ops catalog holds the filed record, and the main reflog identifies the opener's merge base.",
+      "grepHint": "W1-T13212 task record and the merge base for run 1795056386606"
+    },
+    {
       "path": "docs/audits/w1-t14642-ops-record-verdict.md",
       "title": "W1-T14642 ops-catalog verdict",
       "summary": "",
@@ -1280,6 +1286,12 @@
       "grepHint": "W1-T16194 task criteria and original failure evidence"
     },
     {
+      "path": "docs/forensics/w1-t16534-task-record-lookup.md",
+      "title": "W1-T16534 task record lookup",
+      "summary": "verdict: FOUND",
+      "grepHint": "W1-T16534 task record lookup"
+    },
+    {
       "path": "docs/forensics/w1-t16540-ci-failures.md",
       "title": "W1-T16540 task provenance and affected CI failures",
       "summary": "The W1-T16540 record identifies three CI runs. Each had a first-pass assertion failure and recovered on the in-job retry.",
@@ -1738,7 +1750,7 @@
     {
       "path": "docs/research/host-janitor-archive-locus.md",
       "title": "Host janitor and transcript archive placement",
-      "summary": "Source inventory read in the W1-T16504 checkout on 2026-12-16. Citations below name",
+      "summary": "The 2026-12-18 Azure verification found the worker mount and the checkout defaults.",
       "grepHint": "Host janitor and transcript archive placement"
     },
     {

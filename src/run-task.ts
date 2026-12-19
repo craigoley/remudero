@@ -14487,6 +14487,27 @@ function* reapBranchesSteps(
   // A failed bulk walk reads every head "open", so it proves no "none" and must not clear the cache.
   if (!prReadFailed) opts.onNoPrHeadCacheUpdate?.(nextNoPrHeadCache(facts, tipShaByName));
 
+  // PRIMARY CONTROL: bound patch-id work per head; over-cap or unreadable histories stay unknown.
+  const patchIdCommitCap = 100;
+  for (const f of facts) {
+    const sha = tipShaByName.get(f.name);
+    if (f.prState !== "none" || f.tipInMain !== false || sha === undefined) continue;
+    try {
+      const commits = (yield* step(() => containmentGit([
+        "log", "--format=%H", `--max-count=${patchIdCommitCap + 1}`, `origin/main..${sha}`,
+      ]))).trim().split("\n").filter(Boolean);
+      if (commits.length === 0 || commits.length > patchIdCommitCap) continue;
+      const patches = (yield* step(() => containmentGit(["cherry", "origin/main", sha])))
+        .trim().split("\n").filter(Boolean);
+      // Cherry omits merges: only a complete answer for every counted commit can certify a head.
+      if (patches.length === commits.length && patches.every((line) => /^[+-] [0-9a-f]+$/.test(line))) {
+        f.patchIdEquivalentInMain = patches.every((line) => line.startsWith("- "));
+      }
+    } catch (err) {
+      if (!opts.quiet) console.error(`rmd reap-branches: patch-id equivalence unknown for ${f.name} (${String(err)})`);
+    }
+  }
+
   const plan = planBranchReap(facts, DECLARED_BRANCH_GUARDS);
   const readFile = opts.readFile ?? ((p: string) => readFileSync(p, "utf8"));
   const keptReversibleClose = keepReversiblyClosedHeads(plan, () => {
