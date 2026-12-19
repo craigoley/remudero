@@ -71,3 +71,22 @@
   falsifier: |
     Count worker.attempt api rows that share a selection_assignment_id with a produced row: criterion 1's total
     rises above the fixture's known bill and the test fails.
+  measurement: |
+    SECOND-PASS MEASUREMENT (W1-T14274, 2026-12-19, host ledger union under state/, Node heap capped at 3 GB, three runs):
+    - Corpus: 452 ledger files (1 live ledger.ndjson of 9.07 MB plus 451 rotations, 2.1 GB on disk all told); the 7-day
+      window reads 109 files, 418.9 MB of mostly gzip. Rows are not countable cheaply: one UTC day alone parses 1,277,014 rows.
+    - Second pass, latestSpendPerMergedRow over readLedgerUnionBounded with the keep filter on "spend.per_merged_daily":
+      11.9 s, 12.2 s, 12.9 s (median 12.2 s); it keeps and parses 7 rows, and the fold itself takes 0.4 ms.
+    - First read, the board's readLedger window with its satisfied stop (daemon.summary, daemon.headroom.degraded,
+      dispatch.indeterminate): at the full 7-day window it ran out of memory at both 3 GB and 6 GB heaps, so no wall time exists;
+      the 1-day window alone took 23.2 s for 1,277,014 rows. The second pass is therefore at least 53 percent of a ONE-day
+      first read (12.2 s / 23.2 s) and a much smaller share of a seven-day one, which cannot be measured on this host.
+    - The second pass also serves restartCost (deriveRestartCost) from the same history rows, so it is one filtered read, not a spend-only one.
+  readledger_decision: |
+    READLEDGER RECOMMENDATION: leave-two-reads. Do not add an injected readLedger parameter to latestSpendPerMergedRow.
+    The one board read it would reuse is the `lines` window (readLedger(ledgerPath) at status-board.ts, the satisfied-stopped
+    union read). That read stops once three steps are seen, so it is not guaranteed to reach seven days back, and daily
+    spend rows are written once a day; feeding it to the function would silently drop days from the 7-day median.
+    The second read is the keep-filtered history read, which parses 7 rows rather than millions and also serves
+    restartCost; removing it would need the first read to parse the whole window, which exhausts memory here. The injected
+    form is not recommended, so no parameter is added to the design for the build.
