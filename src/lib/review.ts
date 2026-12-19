@@ -4792,9 +4792,9 @@ class NameFilteredProofIncompleteRunError extends RmdError {
 
 /** A name-filtered run node refused before any test ran (W1-T17454): its stdout is empty and its stderr names why. The
  *  proof could not start, so it is neither a verdict nor a run cut short under load. */
-class NodeRefusedProofRunError extends Error {
+class NodeRefusedProofRunError extends RmdError {
   constructor(readonly nodeMessage: string) {
-    super(`node refused the name-filtered proof run before any test ran: ${nodeMessage}`);
+    super("usage", GENERIC_EXIT_CODE, `node refused the name-filtered proof run before any test ran: ${nodeMessage}`);
   }
 }
 
