@@ -158,6 +158,12 @@
       "grepHint": "PR #20794 flow gardener stage timing"
     },
     {
+      "path": "docs/audits/pr-22160-api-record.md",
+      "title": "PR #22160 API task and merge record",
+      "summary": "PR #22160's stored GitHub body supplies the public W1-T15144 task record; its API merge fields establish the merge.",
+      "grepHint": "PR #22160 API task and merge record"
+    },
+    {
       "path": "docs/audits/pr-4045-stale-head-fix-race-2026-09.md",
       "title": "PR #4045 — which head merged while a review-gate fix was in flight? (W1-T4464)",
       "summary": "Scope: W1-T4464. Read-only forensic pass: one artifact plus its docs-index entry; no source,",
