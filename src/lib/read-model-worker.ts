@@ -1868,7 +1868,7 @@ export function createReadModelTicker(opts: ReadModelTickerOptions): ReadModelTi
         const where = `${unit.view.name}@${unit.slot?.instance.name ?? "all"}:${opts.lane ?? (viewsOnly ? "views" : "projector")}`;
         const name = `${UNPUBLISHED_VIEW_INCIDENT}:${where}`;
         log("incident.event", {
-          run_id: `INCIDENT-${UNPUBLISHED_VIEW_INCIDENT}-${where}`, task_id: "INCIDENT", source: "daemon", kind: UNPUBLISHED_VIEW_INCIDENT, name,
+          run_id: `INCIDENT-${UNPUBLISHED_VIEW_INCIDENT}-${where}`, task_id: "INCIDENT", source: "daemon", kind: UNPUBLISHED_VIEW_INCIDENT, name, template_id: "read-model.view-unpublished",
           fingerprint: createHash("sha256").update(`${UNPUBLISHED_VIEW_INCIDENT}\u0000${name}`, "utf8").digest("hex"),
           message: `read-model unit ${where} has worked ${unit.openRun} view_builds windows without a ready build call; its longest healthy run is ${unit.healthyRun}` +
             `${cpuUs === undefined ? "" : `, and this window spent ${Math.round(cpuUs / 1000)} ms of thread CPU`}. Its stepped prepare is not finishing: read its read_model.slow_view stages.`,

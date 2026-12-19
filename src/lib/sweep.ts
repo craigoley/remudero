@@ -27907,6 +27907,72 @@ export async function reverseResequenceCloses(input: {
   }
 }
 
+// ── W1-T14647: the sweep's own incident.event rows, each naming its catalog template (incident-templates.ts) ──────
+// Each row keeps the fingerprint it wrote before for its other readers (the pr-stage-stall name hash, the reconcile gap
+// id hash, the reconcile.unreadable dedupe just above its writer); the SRE lane groups them by template instead.
+
+/** One literal template per pr-stage-stall stage. */
+const PR_STAGE_STALL_TEMPLATE_IDS: Readonly<Record<PrBlocker, string>> = {
+  "awaiting-ci": "pr-stage-stall.awaiting-ci",
+  "own-red": "pr-stage-stall.own-red",
+  "base-red": "pr-stage-stall.base-red",
+  "awaiting-review": "pr-stage-stall.awaiting-review",
+  "review-failed": "pr-stage-stall.review-failed",
+  "awaiting-arm": "pr-stage-stall.awaiting-arm",
+  "armed-idle": "pr-stage-stall.armed-idle",
+  "conflict": "pr-stage-stall.conflict",
+  "strikes-exhausted": "pr-stage-stall.strikes-exhausted",
+  "escalated": "pr-stage-stall.escalated",
+  "stale-reviewer-withheld": "pr-stage-stall.stale-reviewer-withheld",
+  "plan-proof-unrunnable": "pr-stage-stall.plan-proof-unrunnable",
+  "held-draft": "pr-stage-stall.held-draft",
+  "operator-hold": "pr-stage-stall.operator-hold",
+  "security-alert-hold": "pr-stage-stall.security-alert-hold",
+  "security-unknown-hold": "pr-stage-stall.security-unknown-hold",
+  "other": "pr-stage-stall.other",
+};
+
+/** The `incident.event` fields a stuck PR stage records (its run, PR and time come from the stage's own recorder). */
+export function prStageStallIncidentRow(input: { blocker: PrBlocker; prNumber: number; signature: string; diagnosis: string }): { step: string } & Record<string, unknown> {
+  const name = `pr-stage-stall:${input.blocker}:${input.signature}`;
+  return {
+    task_id: "INCIDENT", step: "incident.event", source: "daemon", kind: "flow", name,
+    template_id: PR_STAGE_STALL_TEMPLATE_IDS[input.blocker],
+    fingerprint: createHash("sha256").update(`flow\u0000${name}`, "utf8").digest("hex"),
+    subject: `pr=${input.prNumber}`, message: `pr=${input.prNumber} ${input.blocker}: ${input.diagnosis}`,
+  };
+}
+
+/** One literal template per fleet-reconciler pipeline. */
+const RECONCILE_GAP_TEMPLATE_IDS: Readonly<Record<FleetStateRow["pipeline"], string>> = {
+  "ci": "reconcile.ci",
+  "image": "reconcile.image",
+  "deploy": "reconcile.deploy",
+  "failure-latch": "reconcile.failure-latch",
+};
+
+/** The `incident.event` row an escalated fleet-reconciler gap appends. */
+export function reconcileGapIncidentRow(
+  gap: Pick<FleetStateRow, "pipeline" | "target" | "desired"> & { gap_id: string; reason: string }, runId: string,
+): LedgerLine {
+  return {
+    run_id: runId, task_id: "INCIDENT", step: "incident.event", source: "daemon", kind: "invariant",
+    template_id: RECONCILE_GAP_TEMPLATE_IDS[gap.pipeline],
+    name: `reconcile.${gap.pipeline}`, message: `${gap.desired}: ${gap.reason} (${gap.target})`,
+    fingerprint: createHash("sha256").update(gap.gap_id).digest("hex"),
+  };
+}
+
+/** The `incident.event` row the first refusal of an unreadable reconcile history appends, under its caller's fingerprint. */
+export function reconcileUnreadableIncidentRow(input: { reason: string; fingerprint: string; stateDir: string }, runId: string): LedgerLine {
+  return {
+    run_id: runId, task_id: "INCIDENT", step: "incident.event", source: "daemon", kind: "invariant",
+    template_id: "reconcile.unreadable",
+    name: "reconcile.unreadable", fingerprint: input.fingerprint,
+    message: `${input.reason} — the fleet reconciler repairs nothing until it can read its history; move the named file out of the state dir (${input.stateDir})`,
+  };
+}
+
 export async function runSweep(
   openPrs: OpenPrView[],
   sweepDeps: SweepDeps,
@@ -28272,12 +28338,10 @@ async function runSweepPinned(
     const recordStuck = (row: Record<string, unknown> & { diagnosis: string }): void => {
       record("pr.stuck", row);
       stuckStages.set(key, row);
-      const name = `pr-stage-stall:${fields.blocker}:${repeated?.[0] ?? signatureOf(row.diagnosis)}`;
-      record("incident.event", {
-        task_id: "INCIDENT", source: "daemon", kind: "flow", name,
-        fingerprint: createHash("sha256").update(`flow\u0000${name}`, "utf8").digest("hex"),
-        subject: `pr=${pr.prNumber}`, message: `pr=${pr.prNumber} ${fields.blocker}: ${row.diagnosis}`,
+      const { step, ...incident } = prStageStallIncidentRow({
+        blocker: fields.blocker, prNumber: pr.prNumber, signature: repeated?.[0] ?? signatureOf(row.diagnosis), diagnosis: row.diagnosis,
       });
+      record(step, incident);
     };
     const diagnoses: string[] = fields.blocker_cause ? [fields.blocker_cause] : [];
     if (stageHistoryError) diagnoses.push(`stage history unreadable (${stageHistoryError})`);
@@ -29385,11 +29449,7 @@ async function runSweepPinned(
         appendLine(deps.ledgerPath, { ...event, run_id: deps.runId, task_id: "SWEEP" });
         log(event.step, event);
       }, (gap) => {
-        appendLine(deps.ledgerPath, {
-          run_id: deps.runId, task_id: "INCIDENT", step: "incident.event", source: "daemon", kind: "invariant",
-          name: `reconcile.${gap.pipeline}`, message: `${gap.desired}: ${gap.reason} (${gap.target})`,
-          fingerprint: createHash("sha256").update(gap.gap_id).digest("hex"),
-        });
+        appendLine(deps.ledgerPath, reconcileGapIncidentRow(gap, deps.runId));
       });
     } catch (error) {
       // W1-T5996 — the refusal is right, the silence was the defect: the first refusal for a
@@ -29399,12 +29459,7 @@ async function runSweepPinned(
       log("reconcile.unreadable", { reason });
       const fingerprint = createHash("sha256").update(reason).digest("hex");
       if (!ledgerLines.some((e) => e.step === "incident.event" && e.name === "reconcile.unreadable" && e.fingerprint === fingerprint)) {
-        appendLine(deps.ledgerPath, {
-          run_id: deps.runId, task_id: "INCIDENT", step: "incident.event", source: "daemon", kind: "invariant",
-          name: "reconcile.unreadable", fingerprint,
-          message: `${reason} — the fleet reconciler repairs nothing until it can read its history; ` +
-            `move the named file out of the state dir (${dirname(deps.ledgerPath)})`,
-        });
+        appendLine(deps.ledgerPath, reconcileUnreadableIncidentRow({ reason, fingerprint, stateDir: dirname(deps.ledgerPath) }, deps.runId));
       }
     }
   } else if (!deps.readFleetState && deps.reconcileMainRunGaps && !deps.dryRun && deps.repairAdmissionSurface !== "light") {
