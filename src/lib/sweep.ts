@@ -22346,7 +22346,7 @@ function codeqlNeverRejudged(body: unknown, headSha: string, standing: number): 
  *  written (nothing was dispatched; the next pass tries again); otherwise `note` says what this pass did. It never writes
  *  a status, grants or merges. */
 async function redispatchSecurityProducerOnce(deps: SweepDeps, lines: ReadonlyArray<Record<string, unknown>>, pr: OpenPrView,
-  row: Record<string, unknown>, fresh: string): Promise<{ unrecorded?: string; note: string }> {
+  row: { run_id: string; task_id: string; pr_number: number; pr_url: string; head_sha: string }, fresh: string): Promise<{ unrecorded?: string; note: string }> {
   const appendLine = deps.appendLine ?? appendLedger;
   const failed = (error: unknown) => String((error as Error)?.message ?? error);
   const alreadyDispatched = (line: Record<string, unknown>) =>

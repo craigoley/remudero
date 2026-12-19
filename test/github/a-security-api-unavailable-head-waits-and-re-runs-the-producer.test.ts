@@ -6,6 +6,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
+// @ts-expect-error — trusted metadata producer is plain ESM outside tsconfig roots.
 import { createSecurityMetadataReader } from "#scripts/security-merge-producer.mjs";
 import * as sweep from "#src/lib/sweep.js";
 import type { OpenPrView, SecurityMergeObservation, SweepDeps } from "#src/lib/sweep.js";
