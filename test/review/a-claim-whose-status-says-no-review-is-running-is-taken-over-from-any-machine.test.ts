@@ -96,7 +96,7 @@ async function endedStatuses(t: TestContext): Promise<Array<{ run: string; live:
   return out;
 }
 
-const githubTime = (minutesAgo: number): string =>
+const statusCreatedAt = (minutesAgo: number): string =>
   new Date(Date.now() - minutesAgo * 60_000).toISOString().replace(/\.\d{3}Z$/, "Z");
 
 /** One claim by `runId` against GitHub's live `remudero-review` status `live` (none when undefined), posted `minutesAgo`. The
@@ -120,7 +120,7 @@ async function claimAgainst(t: TestContext, live: string | undefined, opts: { mi
     reviewInputDigest: reviewInputDigest(HEAD, BODY), ownerIdentity: { pid: process.pid, startedAt: new Date().toISOString() },
     fetchLifecycle: () => ({ merged: false, closed: false }),
     fetchStatus: () => ({ statuses: live === undefined ? [] : [{ context: "remudero-review", state: "pending", description: live,
-      created_at: githubTime(opts.minutesAgo) }] }),
+      created_at: statusCreatedAt(opts.minutesAgo) }] }),
     assessPendingOwner: (record) => { assessed.push(record.runId); return "active"; },
     post: (status) => { posts.push(status.description ?? ""); },
   });
