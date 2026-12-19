@@ -56,7 +56,7 @@ export function campaignProgress(
   const pass = mine.filter((r) => r.step === "campaign.shadow_pass").at(-1);
   for (const row of mine) {
     if (row.step !== "campaign.shard" || typeof row.repo !== "string" || typeof row.event !== "string") continue;
-    const next = EVENT_STATE[row.event];
+    const next = Object.hasOwn(EVENT_STATE, row.event) ? EVENT_STATE[row.event] : undefined;
     if (next === undefined || !selected.includes(row.repo)) continue;
     state.set(row.repo, {
       repo: row.repo, state: next,
