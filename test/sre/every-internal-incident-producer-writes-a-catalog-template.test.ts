@@ -401,6 +401,8 @@ test("W1-T14647 criterion 4: a missing, unknown, malformed or mismatched templat
     at({ ...costRow("plan"), template_id: 42 }, NOW - 30 * MIN),
     at({ ...ci.failure, kind: "flake" }, NOW - 20 * MIN),
     at({ ...invariantRow("loop-lag"), source: "daemon" }, NOW - 10 * MIN),
+    // A lane-owned row keeps its own fingerprint, so an unpublishable one is still refused as malformed.
+    at({ ...interventionRow("queue"), fingerprint: "not-hex" }, NOW - 5 * MIN),
   ];
   const logs: Array<{ step: string; extra?: Record<string, unknown> }> = [];
   const ran: string[] = [];
@@ -410,7 +412,7 @@ test("W1-T14647 criterion 4: a missing, unknown, malformed or mismatched templat
   });
   for (let pass = 0; pass < 3; pass++) assert.equal((await runSreLanePass(deps)).filed, undefined, `pass ${pass}: nothing refused is filed`);
   assert.deepEqual(logs.filter((l) => l.step === "sre_lane.template_refused").map((l) => l.extra),
-    [{ refused: 5, missing: 1, unknown: 1, malformed: 1, mismatched: 2 }], "each refused row is counted once across passes");
+    [{ refused: 6, missing: 1, unknown: 1, malformed: 2, mismatched: 2 }], "each refused row is counted once across passes");
   assert.deepEqual(ran, [], "a refusal never reaches a runbook");
   assert.equal(listFeedback(root).length, 0);
 
