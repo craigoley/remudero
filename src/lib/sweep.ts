@@ -16117,9 +16117,11 @@ export const DISPOSITION_RULES: readonly DispositionRule[] = [
     // W1-T13470 / W1-T12281 — a policy-only red waits for trusted CodeQL evidence. The configuration warning has its own observer.
     disposition: "wait",
     blocker: "security-unknown-hold",
-    when: (pr) => codeqlEvidenceWait(pr, CODEQL_RESULT_MISSING) || codeqlConfigurationWarningWait(pr),
+    when: (pr) => codeqlEvidenceWait(pr, CODEQL_RESULT_MISSING) || codeqlConfigurationWarningWait(pr) ||
+      securityApiUnavailableWait(pr),
     reason: (pr) => pr.securityMergePolicy?.reason === CODEQL_RESULT_MISSING
       ? `security-merge-policy unknown at this head: ${CODEQL_RESULT_MISSING} — waiting for trusted CodeQL evidence at this head`
+      : pr.securityMergePolicy?.reason === SECURITY_API_UNAVAILABLE ? SECURITY_API_UNAVAILABLE_WAIT_REASON
       : CODEQL_CONFIGURATION_WAIT_REASON,
   },
   {
@@ -22408,6 +22410,9 @@ export const CODE_SCANNING_CONFIGURATION_WARNING_STEP = "security.codeql_configu
 export const CODE_SCANNING_CONFIGURATION_WARNING_ESCALATED_STEP = "security.codeql_configuration_warning_escalated";
 const SECURITY_PRODUCER_REDISPATCHED_STEP = "security.producer_redispatched";
 const CODEQL_RESULT_MISSING = "trusted-exact-head-codeql-result-missing";
+const SECURITY_API_UNAVAILABLE = "security-api-unavailable";
+const SECURITY_API_UNAVAILABLE_WAIT_REASON = `security-merge-policy unknown at this head: ${SECURITY_API_UNAVAILABLE} — ` +
+  "GitHub's API failed while the trusted producer read this head; re-reading, no fix round and no strike";
 const CODEQL_CONFIGURATION_WAIT_REASON = `security-merge-policy unknown at this head: ${CODEQL_CONFIGURATION_NOT_FOUND} — ` +
   "GitHub's CodeQL check reports a missing configuration, a GitHub-side state no source edit clears — " +
   "waiting for GitHub's refresh, no fix round and no strike";
@@ -22465,6 +22470,86 @@ function codeqlNeverRejudged(body: unknown, headSha: string, standing: number): 
   return atHead.some((run) => run.status !== "completed" || !(began(run) <= standing)) ? undefined : atHead.length;
 }
 
+/** W1-T13787 / W1-T14772 — dispatch the trusted producer once per PR head. Its receipt is written under the ledger lock
+ *  BEFORE the dispatch, so a failed send is never repeated at this head. `unrecorded` names a receipt that could not be
+ *  written (nothing was dispatched; the next pass tries again); otherwise `note` says what this pass did. It never writes
+ *  a status, grants or merges. */
+async function redispatchSecurityProducerOnce(deps: SweepDeps, lines: ReadonlyArray<Record<string, unknown>>, pr: OpenPrView,
+  row: { run_id: string; task_id: string; pr_number: number; pr_url: string; head_sha: string }, fresh: string): Promise<{ unrecorded?: string; note: string }> {
+  const appendLine = deps.appendLine ?? appendLedger;
+  const failed = (error: unknown) => String((error as Error)?.message ?? error);
+  const alreadyDispatched = (line: Record<string, unknown>) =>
+    line.step === SECURITY_PRODUCER_REDISPATCHED_STEP && line.pr_number === pr.prNumber && line.head_sha === pr.headSha;
+  let claimed = false;
+  try {
+    if (!lines.some(alreadyDispatched)) {
+      mkdirSync(dirname(deps.ledgerPath), { recursive: true });
+      const lock = new DatabaseSync(`${deps.ledgerPath}${LEDGER_SECURITY_PRODUCER_LOCK_SUFFIX}`, { timeout: 0 });
+      try {
+        // Serialize receipt lookup and append across processes. Closing releases the lock before GitHub I/O.
+        lock.exec("BEGIN IMMEDIATE");
+        let recorded = (deps.readLedger ?? readLiveLedgerRows)(deps.ledgerPath).some(alreadyDispatched);
+        if (!recorded && !deps.readLedger) {
+          const history = await ledgerRowsFor(dirname(deps.ledgerPath), {
+            steps: [SECURITY_PRODUCER_REDISPATCHED_STEP], prNumbers: [pr.prNumber],
+          }, { refuseIncomplete: true });
+          if (!history.ok) throw new Error("producer dispatch receipt history is unreadable");
+          recorded = history.rows.some(alreadyDispatched);
+        }
+        if (!recorded) {
+          appendLine(deps.ledgerPath, { ...row, step: SECURITY_PRODUCER_REDISPATCHED_STEP, decision: fresh,
+            posted_status: `${pr.securityMergePolicy?.state}: ${pr.securityMergePolicy?.reason}` });
+          claimed = true;
+        }
+      } finally {
+        lock.close();
+      }
+    }
+  } catch (error) {
+    // Named in the disposed row; no receipt was written, nothing was dispatched, and the next pass tries again.
+    return { unrecorded: `the fresh read answers ${fresh}; could not record a producer dispatch at this head (${failed(error)})`, note: "" };
+  }
+  if (!claimed) return { note: `the fresh read answers ${fresh}; the security-merge-policy producer was already re-run at this head` };
+  try {
+    await deps.dispatchSecurityMergeProducer?.(pr);
+    return { note: `the fresh read answers ${fresh}, so the security-merge-policy producer was dispatched once for this head` };
+  } catch (error) {
+    // Named in the disposed row; the receipt is already written, so the failed dispatch is not repeated at this head.
+    return { note: `the fresh read answers ${fresh}; the producer dispatch failed (${failed(error)}) and is not repeated at this head` };
+  }
+}
+
+/** W1-T14772 — GitHub's API failed while the trusted producer read this head: the status says so, and no source edit
+ *  clears it. A full pass re-reads the decision; any answer at this head other than the outage re-runs the producer once. */
+export function securityApiUnavailableWait(pr: OpenPrView): boolean {
+  return codeqlEvidenceWait(pr, SECURITY_API_UNAVAILABLE);
+}
+
+/** W1-T14772 — one full pass over a security-api-unavailable wait. A read that throws, answers another head or still
+ *  answers the outage dispatches nothing, and the next pass reads again. */
+export async function observeSecurityApiUnavailable(deps: SweepDeps, lines: ReadonlyArray<Record<string, unknown>>,
+  pr: OpenPrView, waitReason: string): Promise<string> {
+  if (!deps.readSecurityMergeObservation) return waitReason;
+  let observed: SecurityMergeObservation;
+  try {
+    observed = await deps.readSecurityMergeObservation(pr);
+  } catch (error) {
+    // Named in the disposed row; nothing is dispatched, and the next pass reads again.
+    return `${waitReason} — the security decision was not read this pass (${String((error as Error)?.message ?? error)})`;
+  }
+  if (observed.headSha !== pr.headSha) {
+    return `${waitReason} — the decision read answered ${observed.decision.state}: ${observed.decision.reason} at ` +
+      `${observed.headSha?.slice(0, 7) ?? "no head"}, not this head — re-read next pass`;
+  }
+  const fresh = `${observed.decision.state}: ${observed.decision.reason}`;
+  if (observed.decision.reason === SECURITY_API_UNAVAILABLE || !deps.dispatchSecurityMergeProducer) {
+    return `${waitReason} — the fresh read still answers ${fresh}; re-read next pass`;
+  }
+  const row = { run_id: deps.runId, task_id: pr.taskId ?? "SWEEP", pr_number: pr.prNumber, pr_url: pr.prUrl, head_sha: pr.headSha };
+  const dispatched = await redispatchSecurityProducerOnce(deps, lines, pr, row, fresh);
+  return `${waitReason} — ${dispatched.unrecorded ?? dispatched.note}`;
+}
+
 /** W1-T13470 — one full pass over a configuration-not-found wait; returns the wait's reason with what this pass did. */
 export async function observeCodeqlConfigurationWarning(deps: SweepDeps, lines: ReadonlyArray<Record<string, unknown>>,
   pr: OpenPrView, waitReason: string): Promise<string> {
@@ -22493,48 +22578,9 @@ export async function observeCodeqlConfigurationWarning(deps: SweepDeps, lines: 
     (observed.decision.state === "safe" || observed.decision.state === "not-applicable") &&
     observed.decision.reason !== CODEQL_CONFIGURATION_NOT_FOUND;
   if (warning === undefined && clearedDecision && deps.dispatchSecurityMergeProducer) {
-    const alreadyDispatched = (line: Record<string, unknown>) =>
-      line.step === SECURITY_PRODUCER_REDISPATCHED_STEP && line.pr_number === pr.prNumber && line.head_sha === pr.headSha;
-    let claimed = false;
-    try {
-      if (!lines.some(alreadyDispatched)) {
-        mkdirSync(dirname(deps.ledgerPath), { recursive: true });
-        const lock = new DatabaseSync(`${deps.ledgerPath}${LEDGER_SECURITY_PRODUCER_LOCK_SUFFIX}`, { timeout: 0 });
-        try {
-          // Serialize receipt lookup and append across processes. Closing releases the lock before GitHub I/O.
-          lock.exec("BEGIN IMMEDIATE");
-          let recorded = (deps.readLedger ?? readLiveLedgerRows)(deps.ledgerPath).some(alreadyDispatched);
-          if (!recorded && !deps.readLedger) {
-            const history = await ledgerRowsFor(dirname(deps.ledgerPath), {
-              steps: [SECURITY_PRODUCER_REDISPATCHED_STEP], prNumbers: [pr.prNumber],
-            }, { refuseIncomplete: true });
-            if (!history.ok) throw new Error("producer dispatch receipt history is unreadable");
-            recorded = history.rows.some(alreadyDispatched);
-          }
-          if (!recorded) {
-            appendLine(deps.ledgerPath, { ...row, step: SECURITY_PRODUCER_REDISPATCHED_STEP, decision: fresh,
-              posted_status: `${pr.securityMergePolicy?.state}: ${pr.securityMergePolicy?.reason}` });
-            claimed = true;
-          }
-        } finally {
-          lock.close();
-        }
-      }
-    } catch (error) {
-      const reason = `could not record a producer dispatch at this head (${failed(error)})`;
-      return `${waitReason} — the fresh read answers ${fresh}; ${reason}`;
-    }
-    if (!claimed) {
-      notes.push(`the fresh read answers ${fresh}; the security-merge-policy producer was already re-run at this head`);
-    } else {
-      try {
-        await deps.dispatchSecurityMergeProducer(pr);
-        notes.push(`the fresh read answers ${fresh}, so the security-merge-policy producer was dispatched once for this head`);
-      } catch (error) {
-        const reason = `the producer dispatch failed (${failed(error)}) and is not repeated at this head`;
-        notes.push(`the fresh read answers ${fresh}; ${reason}`);
-      }
-    }
+    const dispatched = await redispatchSecurityProducerOnce(deps, lines, pr, row, fresh);
+    if (dispatched.unrecorded !== undefined) return `${waitReason} — ${dispatched.unrecorded}`;
+    notes.push(dispatched.note);
   } else if (warning === undefined && !clearedDecision) {
     notes.push(`the fresh read did not verify warning clearance (${fresh})`);
   }
@@ -32700,9 +32746,10 @@ async function runSweepPinned(
         // is no refusal to distinguish, but the row still read `acted:false` with nothing saying
         // why. `reason` already narrates what is being waited on, reused verbatim.
         // W1-T13470: a full pass observes a configuration-not-found wait; it still acts on nothing the arms own.
-        if (ruleBlockerByIndex.get(prIndex) === "security-unknown-hold" && codeqlConfigurationWarningWait(pr) &&
-            !deps.dryRun && deps.repairAdmissionSurface !== "light") {
-          reason = await observeCodeqlConfigurationWarning(deps, ledgerLines, pr, reason);
+        // W1-T14772: the same full-pass gate re-reads a security-api-unavailable wait.
+        if (ruleBlockerByIndex.get(prIndex) === "security-unknown-hold" && !deps.dryRun && deps.repairAdmissionSurface !== "light") {
+          if (codeqlConfigurationWarningWait(pr)) reason = await observeCodeqlConfigurationWarning(deps, ledgerLines, pr, reason);
+          else if (securityApiUnavailableWait(pr)) reason = await observeSecurityApiUnavailable(deps, ledgerLines, pr, reason);
         }
         dedupStandDownReason = reason;
         break;
