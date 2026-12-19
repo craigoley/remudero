@@ -954,6 +954,10 @@ export interface SweepWakeWiring {
   acknowledge(): void;
   /** MUST be called on every daemon shutdown path, so the `fs.watch` watcher never keeps the process alive after a stop. */
   close(): void;
+  /** W1-T17475 — an in-process wake with no GitHub delivery behind it (a handed-off head's proceeding risk judgment).
+   *  It ends the current sleep as a delivery does; with no sleep waiting (a pass running) it is the signal's one
+   *  pending level, so the next sleep ends at once and the pass that acknowledges it claims it. */
+  wakeLocal?(): void;
 }
 
 /** W1-T2741: daemon-side scheduling policy and clock seams for high-fanout event settlement. */
@@ -1071,6 +1075,7 @@ export function wireSweepWakeToDaemon(
   };
   return {
     sleep,
+    wakeLocal: () => signal.wake(),
     acknowledge: () => {
       // `runDaemon` calls this only after STOP/PAUSE and the sweep gate accept a pass.
       signal.acknowledge();
