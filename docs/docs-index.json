@@ -236,6 +236,12 @@
       "grepHint": "Test-slot aged holds and withheld reclaims"
     },
     {
+      "path": "docs/audits/w1-t12826-authoritative-record.md",
+      "title": "W1-T12826 authoritative task record and recovered scope",
+      "summary": "W1-T12826-record-verdict: FOUND in `craigoley/remudero-ops`, path `plan/tasks.d/W1-T12826-record-whether-any-contract-constrains-the-review-posted-decision-ver…",
+      "grepHint": "W1-T12826 authoritative task record and recovered scope"
+    },
+    {
       "path": "docs/audits/w1-t13212-record-and-evaluated-base.md",
       "title": "W1-T13212 task record and the merge base for run 1795056386606",
       "summary": "The ops catalog holds the filed record, and the main reflog identifies the opener's merge base.",
@@ -276,6 +282,18 @@
       "title": "W1-T17015 authoritative record search",
       "summary": "authoritative-record-verdict: FOUND `craigoley/remudero-ops@24f75f9da5ad46646901f2027d62e5a7cfd13604` `plan/tasks.d/W1-T17015-ledger-rotation-keeps-the-direct-…",
       "grepHint": "W1-T17015 authoritative record search"
+    },
+    {
+      "path": "docs/audits/wider-gate-stall-outcomes.md",
+      "title": "GitHub outcomes for replayed stalls and close candidates",
+      "summary": "GitHub outcomes for 106 replayed PRs and the inferred count of stalls a wider gate would have ended.",
+      "grepHint": "GitHub outcomes for replayed stalls and close candidates"
+    },
+    {
+      "path": "docs/audits/wider-gate-stall-replay.md",
+      "title": "Replay the stall and close-candidate steps over both halves of the trailing window from the staged extract",
+      "summary": "The staged seven-day ledger extract contains 150 selected rows across 106 distinct PR numbers.",
+      "grepHint": "Replay the stall and close-candidate steps over both halves of the trailing window from the staged extract"
     },
     {
       "path": "docs/audits/worktree-base-provisioning-2026-09.md",
@@ -1880,6 +1898,12 @@
       "grepHint": "Review-reuse follow-up (W1-T14745)"
     },
     {
+      "path": "docs/research/w1-t15250-authoritative-task-record.md",
+      "title": "W1-T15250 task record and acceptance reconciliation",
+      "summary": "Authoritative record: W1-T15250 was filed in the `craigoley/remudero-ops` catalog",
+      "grepHint": "W1-T15250 task record and acceptance reconciliation"
+    },
+    {
       "path": "docs/research/w1-t15551-branch-gap-persistence.md",
       "title": "Branch-gap persistence in W1-T15551's window",
       "summary": "",
@@ -1932,6 +1956,12 @@
       "title": "Compare the three CI failures for W1-T16473 against its task specification",
       "summary": "The migration-preview test timed out on three first coverage passes and recovered on all three retries.",
       "grepHint": "Compare the three CI failures for W1-T16473 against its task specification"
+    },
+    {
+      "path": "docs/research/w1-t17182-authoritative-task-record.md",
+      "title": "W1-T17182 authoritative task record",
+      "summary": "W1-T17182 lookup result: Located in `craigoley/remudero-ops`, at inspected commit ref `d955b48ca33e5be8607271ffbeaf49da60b74133`.",
+      "grepHint": "W1-T17182 authoritative task record"
     },
     {
       "path": "docs/research/w1-t9071-sandbox-recycle-action-failure.md",
