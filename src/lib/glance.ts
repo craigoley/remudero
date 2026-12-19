@@ -75,14 +75,17 @@ export function glanceSpendScanCount(): number {
  * what this function returned before W1-T2240 — only `channel`/`sessionSpendUsd` are new, and
  * `sessionSpendUsd` is unconditionally `null` (see {@link GlanceSpend}).
  * W1-T14632: given `dayRows` (today's rows across every rotation, readLedgerDayRows), `spendTodayUsd` is
- * {@link deriveDayCostUsd} over them instead; every other figure is still over `lines`.
+ * {@link deriveDayCostUsd} over them instead; W1-T14650: given `weekRows` (the week's, readLedgerWeekRows),
+ * `spendWeekUsd` is {@link deriveWeekCostUsd} over them. Every other figure is still over `lines`.
  */
 export function computeGlanceSpend(lines: ReadonlyArray<Record<string, unknown>>, now: number,
-  dayRows?: ReadonlyArray<Record<string, unknown>>): GlanceSpend {
+  dayRows?: ReadonlyArray<Record<string, unknown>>, weekRows?: ReadonlyArray<Record<string, unknown>>): GlanceSpend {
   const spend = glanceSpendOverLines(lines, now);
-  // W1-T14632: today's rows from every rotation of the day, when the caller read them; the week figure and the
-  // memo over `lines` are unchanged.
-  return dayRows === undefined ? spend : { ...spend, spendTodayUsd: deriveDayCostUsd(dayRows, now) };
+  // W1-T14632/W1-T14650: the day's and the week's rows from every rotation of their window, when the caller read
+  // them; the memo over `lines` is unchanged.
+  if (dayRows !== undefined) spend.spendTodayUsd = deriveDayCostUsd(dayRows, now);
+  if (weekRows !== undefined) spend.spendWeekUsd = deriveWeekCostUsd(weekRows, now);
+  return spend;
 }
 
 function glanceSpendOverLines(lines: ReadonlyArray<Record<string, unknown>>, now: number): GlanceSpend {
