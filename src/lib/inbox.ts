@@ -5619,7 +5619,7 @@ export type DraftTaskIdMaterialization =
  *  relint that follows the mint asks it too, so a draft refused there had already reserved its ids. Only the missing
  *  declaration is read: a draft that declares either form is left to the later relint exactly as before, and nothing is
  *  ever added to a design. A fragment that does not parse is refused as `draft-parse`, the reason the later relint gives it. */
-function undeclaredInvariantRefusals(fragmentYaml: string, proposalId: string): string[] {
+function undeclaredInvariantRefusals(fragmentYaml: string, proposalId: string): { ok: true } | { ok: false; reason: string } {
   const out: string[] = [];
   try {
     for (const task of parseTasksFromYaml(queueDraftedBlockedTasks(fragmentYaml), `approve ${proposalId}`)) {
@@ -5628,9 +5628,9 @@ function undeclaredInvariantRefusals(fragmentYaml: string, proposalId: string): 
       for (const v of invariantSlugViolations(task, { requireDesignInvariantDeclaration: true })) out.push(`[${v.check}] ${v.message}`);
     }
   } catch (error) {
-    return [`draft-parse: ${String((error as Error)?.message ?? error)}`];
+    return { ok: false, reason: `draft-parse: ${String((error as Error)?.message ?? error)}` };
   }
-  return out;
+  return out.length > 0 ? { ok: false, reason: out.join("; ") } : { ok: true };
 }
 
 /** Materialize `NEW-…` placeholders into concrete, RESERVED `W1-Tnnn` ids. DEGRADE HONESTLY, NEVER GUESS: a degraded
@@ -5650,8 +5650,8 @@ export function materializeDraftTaskIds(
   }
   // W1-T14316: the push floor's invariant declaration is asked BEFORE the mint, so a refusal reserves nothing.
   const undeclared = undeclaredInvariantRefusals(payload.fragmentYaml, "materialize");
-  if (undeclared.length > 0) {
-    return { ok: false, reason: `the draft fails the filing lint — refusing before any id is reserved: ${undeclared.join("; ")}` };
+  if (!undeclared.ok) {
+    return { ok: false, reason: `the draft fails the filing lint — refusing before any id is reserved: ${undeclared.reason}` };
   }
 
   const mint = deps.mint();
