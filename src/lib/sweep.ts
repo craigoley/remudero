@@ -1782,6 +1782,7 @@ export interface BuildSweepEffectsDeps {
   rebaseDirtyFleetBranchImpl?: (pr: OpenPrView) => DirtyFleetRebaseOutcome | Promise<DirtyFleetRebaseOutcome>;
   captureRepairFeedbackImpl?: (filing: RepairFilingCapture) => void | Promise<void>;
   ghRunImpl?: (file: string, args: readonly string[]) => void;
+  mainRepairGitImpl?: typeof hostWorktreeGitAsync;
   spawnWallClockBoundMsOverride?: number;
   /** W1-T4105: how often a running fix worker's PR is re-read; defaults to the daemon poll pace. */
   fixSupersededPollMsOverride?: number;
@@ -2641,6 +2642,7 @@ export const SWEEP_EFFECT_SURFACE = [
   "arm",
   "readArmFacts",
   "close",
+  "closeSupersededMainRepair",
   "resequenceCloseReversal", // W1-T12891
   "withDependencyCloseFence",
   "dispatchFix",
@@ -2669,7 +2671,7 @@ export const SWEEP_EFFECT_SURFACE = [
   "disarmAutoMerge",
   "stackPrerequisite",
   "withdrawStackAutoMerge",
-  "requeueCheck",
+  "requeueCheck", "rerunRunFailedJobs", // W1-T17350: the run re-run beside the job re-run
   "escalateCancelledCheck",
   "escalateInfrastructureCheck",
   "readCiGateRollup",
@@ -3349,6 +3351,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
   | "arm"
   | "readArmFacts"
   | "close"
+  | "closeSupersededMainRepair"
   | "resequenceCloseReversal"
   | "withDependencyCloseFence"
   | "headRehome"
@@ -3383,7 +3386,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
   | "disarmAutoMerge"
   | "stackPrerequisite"
   | "withdrawStackAutoMerge"
-  | "requeueCheck"
+  | "requeueCheck" | "rerunRunFailedJobs"
   | "rerunFailedChecks"
   | "readCoverageLedgerChoice"
   | "rerunCoverageShardRun"
@@ -3472,6 +3475,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
     rebaseDirtyFleetBranchImpl,
     captureRepairFeedbackImpl = requiredSweepRuntime<NonNullable<BuildSweepEffectsDeps["captureRepairFeedbackImpl"]>>("captureRepairFeedbackImpl"),
     ghRunImpl = defaultSweepGhRun,
+    mainRepairGitImpl = hostWorktreeGitAsync,
     spawnWallClockBoundMsOverride,
     fixSupersededPollMsOverride,
     reclaimWorkerImpl = requiredSweepRuntime<NonNullable<BuildSweepEffectsDeps["reclaimWorkerImpl"]>>("reclaimWorkerImpl"),
@@ -3657,7 +3661,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
     // A 404 answers "no classic protection"; any other failed read leaves the base's requirements partly unknown.
     const protectionUnknown = protection.kind === "unreadable" && !/not protected|HTTP 404/i.test(protection.reason);
     const required = new Map<string, number | null>();
-    const require = (name: string, pin: number | null) => {
+    const addRuleRequirement = (name: string, pin: number | null) => {
       const prior = required.get(name);
       required.set(name, prior === null || pin === null ? null : prior ?? pin);
     };
@@ -3667,7 +3671,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
       if (rule?.type !== "required_status_checks") continue;
       for (const check of rule.parameters?.required_status_checks ?? []) {
         if (typeof check?.context !== "string" || check.context.length === 0) continue;
-        require(check.context, typeof check.integration_id === "number" ? check.integration_id : null);
+        addRuleRequirement(check.context, typeof check.integration_id === "number" ? check.integration_id : null);
       }
     }
     return { checks: required, complete: !protectionUnknown && rules !== undefined };
@@ -4870,6 +4874,27 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
         throw e;
       }
     },
+    closeSupersededMainRepair: repoMode === "shadow" ? undefined : async (pr, close) => {
+      const read = async () => await readJsonImpl(["api", `repos/${owner}/${repo}/pulls/${pr.prNumber}`], { fresh: true, alone: true }) as {
+        state?: string; changed_files?: number; head?: { ref?: string; sha?: string }; base?: { ref?: string; sha?: string };
+      } | undefined;
+      const emptyAt = (live: Awaited<ReturnType<typeof read>>) =>
+        live?.state === "open" && live.head?.ref === pr.headRefName && live.head?.sha === pr.headSha &&
+        live.base?.ref === "main" && live.changed_files === 0 ? live.base.sha : undefined;
+      const mainSha = emptyAt(await read());
+      if (!mainSha) return undefined;
+
+      const preservedRef = `refs/rmd-preserved/pr-${pr.prNumber}`;
+      await mainRepairGitImpl(repoDir, ["fetch", "--no-tags", "--no-write-fetch-head", "origin", `refs/pull/${pr.prNumber}/head`],
+        { timeout: 60_000 });
+      await mainRepairGitImpl(repoDir, ["update-ref", preservedRef, pr.headSha]);
+      if (emptyAt(await read()) !== mainSha) throw new Error("main-repair PR changed during head preservation");
+
+      const repairBase = /^run-main-repair-(?:(?:revert|ratchet)-)?([0-9a-f]{12})-\d+$/.exec(pr.headRefName ?? "")?.[1];
+      const reason = `superseded by main — no changed files remain after ${repairBase ?? pr.headSha}..${mainSha}`;
+      await close(reason);
+      return { mainSha, preservedRef, reason };
+    },
     // W1-T12891 — the reopen that reverses a plan-resequence close, on the same read and effect seams as the close.
     resequenceCloseReversal: createResequenceCloseReversalPort({ readJson: readJsonImpl, ghRun: ghRunImpl }),
 
@@ -4985,6 +5010,19 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
         log("sweep.check_requeue.error", { pr_number: pr.prNumber, check_name: check.name, error });
         const refusal = jobRerunRefusal(error);
         return refusal ? { kind: "deferred", refusal, error } : false;
+      }
+    },
+    // W1-T17350 — the RUN endpoint, sent only for a group that is every failed job of its run's attempt (requeueCheckJobs).
+    rerunRunFailedJobs: (pr, runId, checkNames) => {
+      try {
+        ghRunImpl("gh", ["api", "-X", "POST", `repos/${owner}/${repo}/actions/runs/${runId}/rerun-failed-jobs`]);
+        log("sweep.check_requeue.dispatched", { pr_number: pr.prNumber, check_names: [...checkNames], workflow_run_id: runId });
+        return { kind: "dispatched" };
+      } catch (e) {
+        const error = String((e as Error)?.message ?? e);
+        log("sweep.check_requeue.error", { pr_number: pr.prNumber, check_names: [...checkNames], workflow_run_id: runId, error });
+        const refusal = jobRerunRefusal(error);
+        return refusal ? { kind: "deferred", refusal, error } : { kind: "failed", error };
       }
     },
 
@@ -11500,42 +11538,154 @@ export function deferredRequeueTarget(rollup: RollupCheckEntry[] | undefined, na
 }
 
 type CheckJobRequeue = { kind: JobRequeueOutcome["kind"] | "held"; note?: string; escalate?: string };
+type RequeueCheck = CancelledRequiredCheck | CiFailure;
 
-/** W1-T5920 — one job requeue for runSweep. A previously deferred one waits for its run (a pass
- *  blind to it holds, W1-T5953), re-resolves the current attempt's job, and at the BACKSTOP
- *  escalates once instead. The bounding row is written BEFORE the POST (W1-T1223); a deferral row
- *  after it voids it. */
-async function requeueCheckJob(
-  deps: SweepDeps,
-  pr: OpenPrView,
-  check: CancelledRequiredCheck | CiFailure,
-  deferral: CheckRequeueDeferral | undefined,
+/** W1-T5920 — a previously deferred requeue's gate: it waits for its run (a pass blind to it holds, W1-T5953), re-resolves
+ *  the current attempt's job, and at the BACKSTOP escalates once instead. `check` is the target a POST may now name. */
+function deferredRequeueGate(
+  deps: SweepDeps, pr: OpenPrView, check: RequeueCheck, deferral: CheckRequeueDeferral | undefined,
   rollup: RollupCheckEntry[] | undefined,
-  fields: Record<string, unknown> = {},
-): Promise<CheckJobRequeue> {
-  const append = deps.appendLine ?? appendLedger;
-  const row = { run_id: deps.runId, task_id: pr.taskId ?? "SWEEP", pr_number: pr.prNumber, pr_url: pr.prUrl,
-    head_sha: pr.headSha, check_name: check.name };
-  if (deferral) {
-    const name = `"${check.name}"`;
-    if (deferral.escalated) return { kind: "held", note: `${name} requeue deferred ${deferral.count} times, already escalated` };
-    if (deferral.count >= CHECK_REQUEUE_DEFERRAL_BACKSTOP) {
-      append(deps.ledgerPath, { ...row, pr_url: pr.prUrl, step: CHECK_REQUEUE_DEFERRED_STEP, refusal: deferral.refusal, outcome: "escalated" });
-      const escalate = `GitHub refused the job rerun of ${name} ${deferral.count} times while its run was in flight ` +
-        `(${deferral.refusal}), the BACKSTOP of ${CHECK_REQUEUE_DEFERRAL_BACKSTOP}`;
-      return { kind: "held", note: `${name} requeue deferred ${deferral.count} times — escalated`, escalate };
-    }
-    const target = deferredRequeueTarget(rollup, check.name);
-    if (!target) return { kind: "held", note: `${name} deferred requeue held: this pass cannot see its run` };
-    if (target.runInFlight) return { kind: "held", note: `${name} deferred requeue waits: its run is still in flight` };
-    check = { ...check, jobId: target.jobId ?? check.jobId };
+): { held: CheckJobRequeue } | { check: RequeueCheck } {
+  if (!deferral) return { check };
+  const name = `"${check.name}"`;
+  if (deferral.escalated) return { held: { kind: "held", note: `${name} requeue deferred ${deferral.count} times, already escalated` } };
+  if (deferral.count >= CHECK_REQUEUE_DEFERRAL_BACKSTOP) {
+    (deps.appendLine ?? appendLedger)(deps.ledgerPath, { ...requeueRow(deps, pr, check), pr_url: pr.prUrl, step: CHECK_REQUEUE_DEFERRED_STEP,
+      refusal: deferral.refusal, outcome: "escalated" });
+    const escalate = `GitHub refused the job rerun of ${name} ${deferral.count} times while its run was in flight ` +
+      `(${deferral.refusal}), the BACKSTOP of ${CHECK_REQUEUE_DEFERRAL_BACKSTOP}`;
+    return { held: { kind: "held", note: `${name} requeue deferred ${deferral.count} times — escalated`, escalate } };
   }
+  const target = deferredRequeueTarget(rollup, check.name);
+  if (!target) return { held: { kind: "held", note: `${name} deferred requeue held: this pass cannot see its run` } };
+  if (target.runInFlight) return { held: { kind: "held", note: `${name} deferred requeue waits: its run is still in flight` } };
+  return { check: { ...check, jobId: target.jobId ?? check.jobId } };
+}
+
+const requeueRow = (deps: SweepDeps, pr: OpenPrView, check: RequeueCheck) => ({ run_id: deps.runId, task_id: pr.taskId ?? "SWEEP",
+  pr_number: pr.prNumber, pr_url: pr.prUrl, head_sha: pr.headSha, check_name: check.name });
+
+/** The one job POST: its bounding row BEFORE the call (W1-T1223), a deferral row after it voiding that row (W1-T5920). */
+async function postCheckJobRequeue(deps: SweepDeps, pr: OpenPrView, check: RequeueCheck, fields: Record<string, unknown>):
+  Promise<CheckJobRequeue> {
+  const append = deps.appendLine ?? appendLedger;
+  const row = requeueRow(deps, pr, check);
   append(deps.ledgerPath, { ...row, pr_url: pr.prUrl, step: CHECK_REQUEUE_STEP, ...fields, ...(check.jobId ? { job_id: check.jobId } : {}) });
   const outcome = jobRequeueOutcome(deps.requeueCheck ? await deps.requeueCheck(pr, check) : false);
   if (outcome.kind !== "deferred") return { kind: outcome.kind };
   append(deps.ledgerPath, { ...row, pr_url: pr.prUrl, step: CHECK_REQUEUE_DEFERRED_STEP, job_id: check.jobId, refusal: outcome.refusal,
     outcome: "deferred", error: outcome.error });
   return { kind: "deferred", note: `"${check.name}" requeue deferred (${outcome.refusal})` };
+}
+
+/** W1-T5920 — one job requeue for runSweep: {@link deferredRequeueGate}, then {@link postCheckJobRequeue}. */
+async function requeueCheckJob(
+  deps: SweepDeps,
+  pr: OpenPrView,
+  check: RequeueCheck,
+  deferral: CheckRequeueDeferral | undefined,
+  rollup: RollupCheckEntry[] | undefined,
+  fields: Record<string, unknown> = {},
+): Promise<CheckJobRequeue> {
+  const gated = deferredRequeueGate(deps, pr, check, deferral, rollup);
+  return "held" in gated ? gated.held : postCheckJobRequeue(deps, pr, gated.check, fields);
+}
+
+/** W1-T17350 — one re-queue target of a pass: the check, its deferral record, and its bounding row's extra fields. */
+export interface CheckRequeueTarget {
+  check: RequeueCheck;
+  deferral: CheckRequeueDeferral | undefined;
+  fields?: Record<string, unknown>;
+}
+
+/** W1-T17350 — the attempt a rollup entry names: a posted gate's run-scoped external id (`run:<id>:<attempt>:job:<id>`).
+ *  An Actions check run names none, so its run's entries share the one unread attempt its latest entries hold. */
+function rollupRunAttempt(entry: RollupCheckEntry | undefined): number | undefined {
+  const posted = Number(entry?.externalId?.match(/^run:\d+:(\d+):job:\d+$/)?.[1]);
+  return Number.isSafeInteger(posted) && posted > 0 ? posted : undefined;
+}
+
+/** W1-T17350 — the workflow run and attempt holding `check`'s latest job, read off the fresh rollup: matched by its job id,
+ *  else by its one unresolved entry of that name. Undefined when the rollup is unread or names no run. */
+export function requeueTargetRun(rollup: RollupCheckEntry[] | undefined, check: RequeueCheck):
+  { runId: number; attempt: number | undefined } | undefined {
+  if (!rollup) return undefined;
+  const latest = dedupeRollupByLatestAttempt(rollup);
+  const named = latest.filter((c) => (c.name ?? c.context) === check.name);
+  const unresolved = named.filter((c) => !REQUIRED_CHECK_OK.has(rollupState(c)));
+  const entry = (check.jobId ? named.find((c) => (c.jobId ?? checkJobId(c)) === check.jobId) : undefined) ??
+    (unresolved.length === 1 ? unresolved[0] : named.length === 1 ? named[0] : undefined);
+  const runId = entry ? rollupRunId(entry) : undefined;
+  return runId === undefined ? undefined : { runId, attempt: rollupRunAttempt(entry) };
+}
+
+/** W1-T17350 — the names of every failed job of `runId`'s `attempt` in the fresh rollup's latest entries. */
+export function failedJobNamesOfRun(rollup: RollupCheckEntry[], runId: number, attempt: number | undefined): Set<string> {
+  return new Set(dedupeRollupByLatestAttempt(rollup).filter((c) => rollupRunId(c) === runId &&
+    REQUIRED_CHECK_FAIL.has(rollupState(c)) && rollupRunAttempt(c) === attempt).map((c) => c.name ?? c.context ?? ""));
+}
+
+/**
+ * W1-T17350 — re-queue a pass's targets on ONE PR head, one CI cycle per workflow run rather than one per check. Targets are
+ * grouped by the workflow run and attempt holding their job. A group of two or more that is EVERY failed job of that attempt
+ * is re-run by one `rerun-failed-jobs` request (`rerunRunFailedJobs`): it re-runs no green job, so it re-spends nothing the
+ * per-job route protects. Each check's bounding row is written first; a refusal is one deferral per check. Any other group
+ * goes through each check's own job, and once one job restarts the run every later check of it is HELD — no POST, no
+ * deferral row — since GitHub refuses a job of a running run; the next pass, the run finished, judges it afresh. `restarted`
+ * carries the `${headSha}@${runId}` runs this pass restarted across the pass's several re-queue loops. Results align with
+ * `targets`. Grouping needs the run re-run wired, as {@link buildSweepEffects} always does.
+ */
+export async function requeueCheckJobs(
+  deps: SweepDeps,
+  pr: OpenPrView,
+  targets: readonly CheckRequeueTarget[],
+  rollup: RollupCheckEntry[] | undefined,
+  restarted: Set<string>,
+): Promise<CheckJobRequeue[]> {
+  const results: CheckJobRequeue[] = [];
+  const groups = new Map<string, { index: number; check: RequeueCheck; fields: Record<string, unknown>; runId?: number;
+    attempt?: number }[]>();
+  for (const [index, target] of targets.entries()) {
+    const gated = deferredRequeueGate(deps, pr, target.check, target.deferral, rollup);
+    if ("held" in gated) { results[index] = gated.held; continue; }
+    // A caller wiring no run re-run (a partial deps object) keeps one job POST per check, as before W1-T17350.
+    const run = deps.rerunRunFailedJobs ? requeueTargetRun(rollup, gated.check) : undefined;
+    const key = run === undefined ? `#${index}` : `${run.runId}#${run.attempt ?? "?"}`;
+    groups.set(key, [...groups.get(key) ?? [], { index, check: gated.check, fields: target.fields ?? {}, ...run }]);
+  }
+  const append = deps.appendLine ?? appendLedger;
+  for (const group of groups.values()) {
+    const { runId, attempt } = group[0]!;
+    const runKey = runId === undefined ? undefined : `${pr.headSha}@${runId}`;
+    const names = new Set(group.map((g) => g.check.name));
+    const failed = runId === undefined || !rollup ? undefined : failedJobNamesOfRun(rollup, runId, attempt);
+    const everyFailedJob = failed !== undefined && failed.size === names.size && [...failed].every((n) => names.has(n));
+    if (group.length >= 2 && everyFailedJob && deps.rerunRunFailedJobs && !restarted.has(runKey!)) {
+      for (const { check, fields } of group) {
+        append(deps.ledgerPath, { ...requeueRow(deps, pr, check), pr_url: pr.prUrl, step: CHECK_REQUEUE_STEP, ...fields,
+          ...(check.jobId ? { job_id: check.jobId } : {}), workflow_run_id: runId, rerun_scope: "run-failed-jobs" });
+      }
+      const outcome = jobRequeueOutcome(await deps.rerunRunFailedJobs(pr, runId!, [...names]));
+      if (outcome.kind === "dispatched") restarted.add(runKey!);
+      for (const { index, check } of group) {
+        if (outcome.kind !== "deferred") { results[index] = { kind: outcome.kind, note: `re-ran "${check.name}" with run ${runId}'s ` +
+          `failed jobs${outcome.kind === "failed" ? " (failed)" : ""}` }; continue; }
+        append(deps.ledgerPath, { ...requeueRow(deps, pr, check), pr_url: pr.prUrl, step: CHECK_REQUEUE_DEFERRED_STEP, job_id: check.jobId,
+          refusal: outcome.refusal, outcome: "deferred", error: outcome.error, workflow_run_id: runId, rerun_scope: "run-failed-jobs" });
+        results[index] = { kind: "deferred", note: `"${check.name}" requeue deferred with run ${runId} (${outcome.refusal})` };
+      }
+      continue;
+    }
+    for (const { index, check, fields } of group) {
+      if (runKey !== undefined && restarted.has(runKey)) {
+        results[index] = { kind: "held", note: `"${check.name}" waits on run ${runId}, restarted this pass` };
+        continue;
+      }
+      results[index] = await postCheckJobRequeue(deps, pr, check, fields);
+      if (results[index]!.kind === "dispatched" && runKey !== undefined) restarted.add(runKey);
+    }
+  }
+  return results;
 }
 
 // ── W1-T2204 — MAIN'S OWN CHECK ROLLUP HAS NO READER ─────────────────────────────────────────
@@ -13434,11 +13584,11 @@ function movedPublicScopeRound(lines: readonly Record<string, unknown>[], taskId
 async function headContractRefreshHistory(deps: Pick<SweepDeps, "ledgerPath" | "readHeadContractRefreshHistory">) {
   if (deps.readHeadContractRefreshHistory) return deps.readHeadContractRefreshHistory();
   headContractHistoryReader ??= createEscalationTriageHistoryReader({ parseAll: true, slice: {
-    holder: "sweep.head-contract-refresh", version: "3",
+    holder: "sweep.head-contract-refresh", version: "4",
     steps: [HEAD_CONTRACT_REFRESH_ATTEMPT_STEP, CONTRACT_AMENDED_REFRESH_STEP, "fix.contract_hold", "fix.scope_amendment"],
     project: row => ({ step: row.step, task_id: row.task_id, pr_number: row.pr_number, head_sha: row.head_sha,
       contract_revision: row.contract_revision, outcome: row.outcome, kind: row.kind, pr_url: row.pr_url,
-      paths: row.paths, issue_url: row.issue_url, catalog: row.catalog, amendment_url: row.amendment_url }),
+      paths: row.paths, issue_url: row.issue_url, catalog: row.catalog, amendment_url: row.amendment_url, main_sha: row.main_sha }),
   } });
   const read = await headContractHistoryReader(dirname(deps.ledgerPath));
   // The incremental step reader only parses live lines that mention a tracked step or have
@@ -13463,10 +13613,58 @@ async function headContractRefreshHistory(deps: Pick<SweepDeps, "ledgerPath" | "
   return { complete: liveComplete, lines: read.rows };
 }
 
-function headContractRefreshAttempted(lines: readonly Record<string, unknown>[], pr: OpenPrView, revision: string) {
-  return lines.some(row => [HEAD_CONTRACT_REFRESH_ATTEMPT_STEP, CONTRACT_AMENDED_REFRESH_STEP].includes(String(row.step)) &&
+function headContractRefreshRows(lines: readonly Record<string, unknown>[], pr: OpenPrView, revision: string) {
+  return lines.filter(row => [HEAD_CONTRACT_REFRESH_ATTEMPT_STEP, CONTRACT_AMENDED_REFRESH_STEP].includes(String(row.step)) &&
     row.pr_number === pr.prNumber && row.task_id === fixLedgerTaskIdFor(pr) &&
     row.head_sha === pr.headSha && row.contract_revision === revision);
+}
+
+/** W1-T17229: the main tips at which a refresh of one head and revision answered up-to-date and nothing else. Its attempt
+ *  row is written before the update, so the two pair by head, revision and the main tip both name. */
+function upToDateRefreshTips(rows: readonly Record<string, unknown>[]): Set<string> {
+  const answered = (row: Record<string, unknown>) => row.step === CONTRACT_AMENDED_REFRESH_STEP && typeof row.main_sha === "string";
+  const tips = new Set(rows.filter(row => answered(row) && row.outcome === "up-to-date").map(row => String(row.main_sha)));
+  for (const row of rows) if (answered(row) && row.outcome !== "up-to-date") tips.delete(String(row.main_sha));
+  return tips;
+}
+
+/** Spent for good, except an up-to-date answer read at a main tip that is no longer main's (W1-T17229). A row with no
+ *  recorded tip, an attempt nothing answered, and an unread main tip all stay spent. */
+function headContractRefreshAttempted(lines: readonly Record<string, unknown>[], pr: OpenPrView, revision: string, mainTip?: string) {
+  const rows = headContractRefreshRows(lines, pr, revision);
+  const reopened = mainTip === undefined ? new Set<string>() : upToDateRefreshTips(rows);
+  if (mainTip !== undefined) reopened.delete(mainTip);
+  return rows.some(row => typeof row.main_sha !== "string" || !reopened.has(row.main_sha));
+}
+
+/** W1-T17229: the main tip a refresh of this head and revision found nothing to merge at, while it is still main's tip and
+ *  no other answer stands: a refresh now would read the same record again, so the head waits for main to move. */
+function correctedRecordWaitsForMain(lines: readonly Record<string, unknown>[], pr: OpenPrView, revision: string,
+  mainTip: string | undefined): string | undefined {
+  const rows = headContractRefreshRows(lines, pr, revision);
+  const tips = upToDateRefreshTips(rows);
+  return mainTip !== undefined && tips.has(mainTip) && rows.every(row => tips.has(String(row.main_sha))) ? mainTip : undefined;
+}
+
+/** W1-T17229: the fix lane's stand-down while a corrected record waits for main. Only a green-or-pending head whose every
+ *  unmet criterion is the merge-base scope refusal its current ops record answers waits; any other unmet criterion or a
+ *  red check gets its fix round. The ledger is read first, so the catalog is read only for a head that answered up-to-date. */
+function correctedRecordWaitStandDown(lines: readonly Record<string, unknown>[], pr: OpenPrView, mainTip: string | undefined,
+  ledgerPath: string): { mainTip: string; reason: string } | undefined {
+  if (mainTip === undefined || pr.checksState === "red" || !lines.some(row => row.step === CONTRACT_AMENDED_REFRESH_STEP &&
+    row.pr_number === pr.prNumber && row.head_sha === pr.headSha && row.main_sha === mainTip && row.outcome === "up-to-date")) {
+    return undefined;
+  }
+  const unmet = pr.unmetCriteria.filter(criterion => !criterion.met);
+  if (!unmet.every(criterion => typeof criterion.reason === "string" &&
+    criterion.reason.startsWith(`${SCOPE_EXCEEDED_GATE_REFUSAL}:`))) return undefined;
+  const readers = sweepTaskReaders.getStore();
+  const revision = reviewScopeRefusalRevision(pr, () => readBoundOpsCatalog(readers?.opsCatalogForContract, dirname(ledgerPath)),
+    readers?.reloadPlanForFixImpl);
+  const waits = revision === undefined ? undefined : correctedRecordWaitsForMain(lines, pr, revision, mainTip);
+  return waits === undefined ? undefined : { mainTip: waits, reason: `the corrected task record waits for main: its refresh ` +
+    `at main ${waits.slice(0, 10)} found nothing to merge, and main has not moved since — the branch is refreshed again ` +
+    "once it does; no fix round" };
 }
 
 function opsScopeAmendmentRevision(
@@ -13509,7 +13707,8 @@ function reviewScopeRefusalRevision(pr: OpenPrView, readCatalog: () => OpsCatalo
 /** One selected capability over the whole light snapshot; the generic fanout update port stays closed. */
 export async function lightPassHeadContractRefresh(
   prs: readonly OpenPrView[],
-  deps: Pick<SweepDeps, "ledgerPath" | "readLedger" | "readHeadContractRefreshHistory" | "readTaskContractRevision" | "updateBranch" | "log">,
+  deps: Pick<SweepDeps, "ledgerPath" | "readLedger" | "readHeadContractRefreshHistory" | "readTaskContractRevision" | "updateBranch" |
+    "readMainTip" | "log">,
 ): Promise<Pick<SweepDeps, "headContractRefreshFor" | "headContractHoldEvidenceFor" |
   "headContractOpsScopeRefreshFor" | "readHeadContractRefreshHistory">> {
   if (!deps.updateBranch || headContractRefreshInFlight) return {};
@@ -13519,6 +13718,8 @@ export async function lightPassHeadContractRefresh(
     const history = await headContractRefreshHistory(deps);
     if (!history.complete) return {};
     const lines = history.lines; // Holds and attempts must both survive rotation in the same strict union.
+    // W1-T17229: the pass's own cached main read; an up-to-date answer at another tip is no longer spent.
+    const mainTip = await deps.readMainTip?.();
     const candidates = prs.flatMap(pr => {
       const hold = refusedHeadContract(lines, pr);
       const scope = scopeEscalationStandDown(lines, pr);
@@ -13530,7 +13731,7 @@ export async function lightPassHeadContractRefresh(
       const revision = standingOn !== undefined && pr.taskId !== undefined ? deps.readTaskContractRevision?.(pr.taskId) : undefined;
       return standingOn !== undefined && revision !== undefined && revision !== standingOn ? [{ pr, revision }] : [];
     });
-    const selected = candidates.filter(({ pr, revision }) => !headContractRefreshAttempted(history.lines, pr, revision))
+    const selected = candidates.filter(({ pr, revision }) => !headContractRefreshAttempted(history.lines, pr, revision, mainTip))
       .sort((a, b) => a.pr.prNumber - b.pr.prNumber)[0];
     if (selected === undefined) {
       // An ops amendment uses the slot only when the existing public selection has no pending refresh.
@@ -13545,7 +13746,7 @@ export async function lightPassHeadContractRefresh(
       for (const revisionFor of [opsRevisionFor, reviewRevisionFor]) {
         for (const candidate of sorted) {
           const revision = revisionFor(candidate);
-          if (revision === undefined || headContractRefreshAttempted(lines, candidate, revision)) continue;
+          if (revision === undefined || headContractRefreshAttempted(lines, candidate, revision, mainTip)) continue;
           return {
             readHeadContractRefreshHistory: deps.readHeadContractRefreshHistory,
             headContractOpsScopeRefreshFor: pr => pr.prNumber === candidate.prNumber && pr.headSha === candidate.headSha &&
@@ -15992,9 +16193,11 @@ export const DISPOSITION_RULES: readonly DispositionRule[] = [
     // W1-T13470 / W1-T12281 — a policy-only red waits for trusted CodeQL evidence. The configuration warning has its own observer.
     disposition: "wait",
     blocker: "security-unknown-hold",
-    when: (pr) => codeqlEvidenceWait(pr, CODEQL_RESULT_MISSING) || codeqlConfigurationWarningWait(pr),
+    when: (pr) => codeqlEvidenceWait(pr, CODEQL_RESULT_MISSING) || codeqlConfigurationWarningWait(pr) ||
+      securityApiUnavailableWait(pr),
     reason: (pr) => pr.securityMergePolicy?.reason === CODEQL_RESULT_MISSING
       ? `security-merge-policy unknown at this head: ${CODEQL_RESULT_MISSING} — waiting for trusted CodeQL evidence at this head`
+      : pr.securityMergePolicy?.reason === SECURITY_API_UNAVAILABLE ? SECURITY_API_UNAVAILABLE_WAIT_REASON
       : CODEQL_CONFIGURATION_WAIT_REASON,
   },
   {
@@ -20413,6 +20616,8 @@ export interface SweepDeps {
   parkedPr?: ParkedPrHost;
   /** Close superseded/abandoned PRs with a reason; the dependency fence alone holds the existing branch mutex through fresh reads and close. */
   close: (pr: OpenPrView, reason: string) => void | Promise<void>;
+  closeSupersededMainRepair?: (pr: OpenPrView, close: (reason: string) => void | Promise<void>) =>
+    Promise<{ mainSha: string; preservedRef: string; reason: string } | undefined>;
   withDependencyCloseFence?: (pr: OpenPrView, close: (supersededBy?: string) => Promise<void>) => Promise<{ closed: boolean; reason?: string }>;
   /** Invoke the W1-T54 dep-review lane on a Dependabot PR and return its DECISION, so the disposed
    *  line records the outcome and dedup can tell TERMINAL outcomes — never re-run for the same
@@ -20593,6 +20798,10 @@ export interface SweepDeps {
     pr: OpenPrView,
     check: CancelledRequiredCheck | CiFailure,
   ) => boolean | void | JobRequeueOutcome | Promise<boolean | void | JobRequeueOutcome>;
+  /** W1-T17350 — re-run the failed jobs of ONE workflow run (`POST .../actions/runs/{run_id}/rerun-failed-jobs`), sent only
+   *  when the pass's re-queue targets `checkNames` are EVERY failed job of that run's attempt, so no green job is re-spent. */
+  rerunRunFailedJobs?: (pr: OpenPrView, runId: number, checkNames: readonly string[]) =>
+    boolean | void | JobRequeueOutcome | Promise<boolean | void | JobRequeueOutcome>;
   /** W1-T11294: base recorded on a completed failed workflow run for this PR and head. */
   readFailedRunBase?: (pr: OpenPrView) => Promise<string | undefined>;
   /** W1-T6353: retry failed jobs after a successful ci-log round left the head unchanged. */
@@ -21902,10 +22111,13 @@ export interface HandedOffHeadJudgmentPool {
   readonly flights: Map<string, HandedOffHeadJudgmentFlight>;
   readonly settled: Map<string, Exclude<HandedOffHeadJudgment, { action: "unavailable" }>>;
   openHeads?: ReadonlySet<string>;
+  /** W1-T17475 — called once with `pr@head` when a judgment settles `proceed` for a head still open, after the pool
+   *  holds it, so the daemon's sleep ends and the next pass arms the head. The daemon's wake is an in-memory edge. */
+  onProceed?: (key: string) => void;
 }
 
 export function handedOffHeadJudgmentPool(
-  over: Partial<Pick<HandedOffHeadJudgmentPool, "limit" | "timeoutMs" | "schedule">> = {},
+  over: Partial<Pick<HandedOffHeadJudgmentPool, "limit" | "timeoutMs" | "schedule" | "onProceed">> = {},
 ): HandedOffHeadJudgmentPool {
   return {
     limit: HANDED_OFF_HEAD_JUDGMENT_CONCURRENCY_LIMIT,
@@ -21944,14 +22156,28 @@ export async function awaitHandedOffHeadJudgments(pool: HandedOffHeadJudgmentPoo
 const sharedHandedOffHeadJudgments = handedOffHeadJudgmentPool();
 const handedOffHeadJudgmentsByLedger = new Map<string, HandedOffHeadJudgmentPool>();
 
-function sweepJudgmentPool(deps: SweepDeps): HandedOffHeadJudgmentPool {
-  if (deps.handedOffHeadJudgments !== undefined) return deps.handedOffHeadJudgments;
-  let pool = handedOffHeadJudgmentsByLedger.get(deps.ledgerPath);
+function judgmentPoolForLedger(ledgerPath: string): HandedOffHeadJudgmentPool {
+  let pool = handedOffHeadJudgmentsByLedger.get(ledgerPath);
   if (pool === undefined) {
     pool = { ...sharedHandedOffHeadJudgments, settled: new Map() };
-    handedOffHeadJudgmentsByLedger.set(deps.ledgerPath, pool);
+    handedOffHeadJudgmentsByLedger.set(ledgerPath, pool);
   }
   return pool;
+}
+
+function sweepJudgmentPool(deps: SweepDeps): HandedOffHeadJudgmentPool {
+  if (deps.handedOffHeadJudgments !== undefined) return deps.handedOffHeadJudgments;
+  return judgmentPoolForLedger(deps.ledgerPath);
+}
+
+/** W1-T17475 — the daemon's wiring: a proceeding judgment in the pool its sweep passes reach for `ledgerPath` calls
+ *  `wake`. Returns the unwiring, which leaves a later wiring in place. */
+export function wakeOnProceedingHandedOffHeadJudgment(ledgerPath: string, wake: (key: string) => void): () => void {
+  const pool = judgmentPoolForLedger(ledgerPath);
+  pool.onProceed = wake;
+  return () => {
+    if (pool.onProceed === wake) pool.onProceed = undefined;
+  };
 }
 
 function logRiskJudgeUnavailable(
@@ -21993,10 +22219,13 @@ function startHandedOffHeadJudgment(
     flight.settled = judgment;
     pool.flights.delete(key);
     cancelBound();
-    if (judgment.action !== "unavailable" && (pool.openHeads === undefined || pool.openHeads.has(key))) {
+    const open = pool.openHeads === undefined || pool.openHeads.has(key);
+    if (judgment.action !== "unavailable" && open) {
       pool.settled.set(key, judgment);
     }
     finished();
+    // W1-T17475: a proceeding open head is armed by the next pass, so wake it rather than wait out the interval.
+    if (judgment.action === "proceed" && open) pool.onProceed?.(key);
     if (judgment.action !== "unavailable" || unattempted) return;
     logRiskJudgeUnavailable(pr, handoff, judgment.reason, log);
   };
@@ -22279,6 +22508,9 @@ export const CODE_SCANNING_CONFIGURATION_WARNING_STEP = "security.codeql_configu
 export const CODE_SCANNING_CONFIGURATION_WARNING_ESCALATED_STEP = "security.codeql_configuration_warning_escalated";
 const SECURITY_PRODUCER_REDISPATCHED_STEP = "security.producer_redispatched";
 const CODEQL_RESULT_MISSING = "trusted-exact-head-codeql-result-missing";
+const SECURITY_API_UNAVAILABLE = "security-api-unavailable";
+const SECURITY_API_UNAVAILABLE_WAIT_REASON = `security-merge-policy unknown at this head: ${SECURITY_API_UNAVAILABLE} — ` +
+  "GitHub's API failed while the trusted producer read this head; re-reading, no fix round and no strike";
 const CODEQL_CONFIGURATION_WAIT_REASON = `security-merge-policy unknown at this head: ${CODEQL_CONFIGURATION_NOT_FOUND} — ` +
   "GitHub's CodeQL check reports a missing configuration, a GitHub-side state no source edit clears — " +
   "waiting for GitHub's refresh, no fix round and no strike";
@@ -22336,6 +22568,86 @@ function codeqlNeverRejudged(body: unknown, headSha: string, standing: number): 
   return atHead.some((run) => run.status !== "completed" || !(began(run) <= standing)) ? undefined : atHead.length;
 }
 
+/** W1-T13787 / W1-T14772 — dispatch the trusted producer once per PR head. Its receipt is written under the ledger lock
+ *  BEFORE the dispatch, so a failed send is never repeated at this head. `unrecorded` names a receipt that could not be
+ *  written (nothing was dispatched; the next pass tries again); otherwise `note` says what this pass did. It never writes
+ *  a status, grants or merges. */
+async function redispatchSecurityProducerOnce(deps: SweepDeps, lines: ReadonlyArray<Record<string, unknown>>, pr: OpenPrView,
+  row: { run_id: string; task_id: string; pr_number: number; pr_url: string; head_sha: string }, fresh: string): Promise<{ unrecorded?: string; note: string }> {
+  const appendLine = deps.appendLine ?? appendLedger;
+  const failed = (error: unknown) => String((error as Error)?.message ?? error);
+  const alreadyDispatched = (line: Record<string, unknown>) =>
+    line.step === SECURITY_PRODUCER_REDISPATCHED_STEP && line.pr_number === pr.prNumber && line.head_sha === pr.headSha;
+  let claimed = false;
+  try {
+    if (!lines.some(alreadyDispatched)) {
+      mkdirSync(dirname(deps.ledgerPath), { recursive: true });
+      const lock = new DatabaseSync(`${deps.ledgerPath}${LEDGER_SECURITY_PRODUCER_LOCK_SUFFIX}`, { timeout: 0 });
+      try {
+        // Serialize receipt lookup and append across processes. Closing releases the lock before GitHub I/O.
+        lock.exec("BEGIN IMMEDIATE");
+        let recorded = (deps.readLedger ?? readLiveLedgerRows)(deps.ledgerPath).some(alreadyDispatched);
+        if (!recorded && !deps.readLedger) {
+          const history = await ledgerRowsFor(dirname(deps.ledgerPath), {
+            steps: [SECURITY_PRODUCER_REDISPATCHED_STEP], prNumbers: [pr.prNumber],
+          }, { refuseIncomplete: true });
+          if (!history.ok) throw new Error("producer dispatch receipt history is unreadable");
+          recorded = history.rows.some(alreadyDispatched);
+        }
+        if (!recorded) {
+          appendLine(deps.ledgerPath, { ...row, step: SECURITY_PRODUCER_REDISPATCHED_STEP, decision: fresh,
+            posted_status: `${pr.securityMergePolicy?.state}: ${pr.securityMergePolicy?.reason}` });
+          claimed = true;
+        }
+      } finally {
+        lock.close();
+      }
+    }
+  } catch (error) {
+    // Named in the disposed row; no receipt was written, nothing was dispatched, and the next pass tries again.
+    return { unrecorded: `the fresh read answers ${fresh}; could not record a producer dispatch at this head (${failed(error)})`, note: "" };
+  }
+  if (!claimed) return { note: `the fresh read answers ${fresh}; the security-merge-policy producer was already re-run at this head` };
+  try {
+    await deps.dispatchSecurityMergeProducer?.(pr);
+    return { note: `the fresh read answers ${fresh}, so the security-merge-policy producer was dispatched once for this head` };
+  } catch (error) {
+    // Named in the disposed row; the receipt is already written, so the failed dispatch is not repeated at this head.
+    return { note: `the fresh read answers ${fresh}; the producer dispatch failed (${failed(error)}) and is not repeated at this head` };
+  }
+}
+
+/** W1-T14772 — GitHub's API failed while the trusted producer read this head: the status says so, and no source edit
+ *  clears it. A full pass re-reads the decision; any answer at this head other than the outage re-runs the producer once. */
+export function securityApiUnavailableWait(pr: OpenPrView): boolean {
+  return codeqlEvidenceWait(pr, SECURITY_API_UNAVAILABLE);
+}
+
+/** W1-T14772 — one full pass over a security-api-unavailable wait. A read that throws, answers another head or still
+ *  answers the outage dispatches nothing, and the next pass reads again. */
+export async function observeSecurityApiUnavailable(deps: SweepDeps, lines: ReadonlyArray<Record<string, unknown>>,
+  pr: OpenPrView, waitReason: string): Promise<string> {
+  if (!deps.readSecurityMergeObservation) return waitReason;
+  let observed: SecurityMergeObservation;
+  try {
+    observed = await deps.readSecurityMergeObservation(pr);
+  } catch (error) {
+    // Named in the disposed row; nothing is dispatched, and the next pass reads again.
+    return `${waitReason} — the security decision was not read this pass (${String((error as Error)?.message ?? error)})`;
+  }
+  if (observed.headSha !== pr.headSha) {
+    return `${waitReason} — the decision read answered ${observed.decision.state}: ${observed.decision.reason} at ` +
+      `${observed.headSha?.slice(0, 7) ?? "no head"}, not this head — re-read next pass`;
+  }
+  const fresh = `${observed.decision.state}: ${observed.decision.reason}`;
+  if (observed.decision.reason === SECURITY_API_UNAVAILABLE || !deps.dispatchSecurityMergeProducer) {
+    return `${waitReason} — the fresh read still answers ${fresh}; re-read next pass`;
+  }
+  const row = { run_id: deps.runId, task_id: pr.taskId ?? "SWEEP", pr_number: pr.prNumber, pr_url: pr.prUrl, head_sha: pr.headSha };
+  const dispatched = await redispatchSecurityProducerOnce(deps, lines, pr, row, fresh);
+  return `${waitReason} — ${dispatched.unrecorded ?? dispatched.note}`;
+}
+
 /** W1-T13470 — one full pass over a configuration-not-found wait; returns the wait's reason with what this pass did. */
 export async function observeCodeqlConfigurationWarning(deps: SweepDeps, lines: ReadonlyArray<Record<string, unknown>>,
   pr: OpenPrView, waitReason: string): Promise<string> {
@@ -22364,48 +22676,9 @@ export async function observeCodeqlConfigurationWarning(deps: SweepDeps, lines: 
     (observed.decision.state === "safe" || observed.decision.state === "not-applicable") &&
     observed.decision.reason !== CODEQL_CONFIGURATION_NOT_FOUND;
   if (warning === undefined && clearedDecision && deps.dispatchSecurityMergeProducer) {
-    const alreadyDispatched = (line: Record<string, unknown>) =>
-      line.step === SECURITY_PRODUCER_REDISPATCHED_STEP && line.pr_number === pr.prNumber && line.head_sha === pr.headSha;
-    let claimed = false;
-    try {
-      if (!lines.some(alreadyDispatched)) {
-        mkdirSync(dirname(deps.ledgerPath), { recursive: true });
-        const lock = new DatabaseSync(`${deps.ledgerPath}${LEDGER_SECURITY_PRODUCER_LOCK_SUFFIX}`, { timeout: 0 });
-        try {
-          // Serialize receipt lookup and append across processes. Closing releases the lock before GitHub I/O.
-          lock.exec("BEGIN IMMEDIATE");
-          let recorded = (deps.readLedger ?? readLiveLedgerRows)(deps.ledgerPath).some(alreadyDispatched);
-          if (!recorded && !deps.readLedger) {
-            const history = await ledgerRowsFor(dirname(deps.ledgerPath), {
-              steps: [SECURITY_PRODUCER_REDISPATCHED_STEP], prNumbers: [pr.prNumber],
-            }, { refuseIncomplete: true });
-            if (!history.ok) throw new Error("producer dispatch receipt history is unreadable");
-            recorded = history.rows.some(alreadyDispatched);
-          }
-          if (!recorded) {
-            appendLine(deps.ledgerPath, { ...row, step: SECURITY_PRODUCER_REDISPATCHED_STEP, decision: fresh,
-              posted_status: `${pr.securityMergePolicy?.state}: ${pr.securityMergePolicy?.reason}` });
-            claimed = true;
-          }
-        } finally {
-          lock.close();
-        }
-      }
-    } catch (error) {
-      const reason = `could not record a producer dispatch at this head (${failed(error)})`;
-      return `${waitReason} — the fresh read answers ${fresh}; ${reason}`;
-    }
-    if (!claimed) {
-      notes.push(`the fresh read answers ${fresh}; the security-merge-policy producer was already re-run at this head`);
-    } else {
-      try {
-        await deps.dispatchSecurityMergeProducer(pr);
-        notes.push(`the fresh read answers ${fresh}, so the security-merge-policy producer was dispatched once for this head`);
-      } catch (error) {
-        const reason = `the producer dispatch failed (${failed(error)}) and is not repeated at this head`;
-        notes.push(`the fresh read answers ${fresh}; ${reason}`);
-      }
-    }
+    const dispatched = await redispatchSecurityProducerOnce(deps, lines, pr, row, fresh);
+    if (dispatched.unrecorded !== undefined) return `${waitReason} — ${dispatched.unrecorded}`;
+    notes.push(dispatched.note);
   } else if (warning === undefined && !clearedDecision) {
     notes.push(`the fresh read did not verify warning clearance (${fresh})`);
   }
@@ -24270,8 +24543,34 @@ export function fixRoundTally(
   return tally;
 }
 
-function repeatedFixRefusalReason(reason: string): string {
+export function repeatedFixRefusalReason(reason: string): string {
   return `fix rounds refused twice at this head (${reason}) — no strike spent — no further round can add information`;
+}
+
+/** W1-T17466: the reason of the newest commit refusal at this head when an earlier refusal at the head carried the same
+ *  reason and a progress judgment for the PR at the head sits between them; undefined otherwise. A merge refusal is a
+ *  strike in {@link fixRoundTally}, not a refusal, so it is not read here either. */
+export function refusalRecurredAfterRuling(
+  lines: ReadonlyArray<Record<string, unknown>>,
+  taskId: string | undefined,
+  prNumber: number | undefined,
+  headSha: string,
+): string | undefined {
+  const ruledOn = new Set<string>();
+  const sinceRuling = new Set<string>();
+  let newest: { reason: string; recurred: boolean } | undefined;
+  for (const line of lines) {
+    if (line.head_sha !== headSha) continue;
+    if (line.step === "fix.progress_judged" && line.pr_number === prNumber) {
+      for (const reason of sinceRuling) ruledOn.add(reason);
+      sinceRuling.clear();
+    } else if (line.step === "fix.commit_refused" && line.task_id === taskId && typeof line.reason === "string" &&
+        line.merge_start_failed !== true && line.merge_commit_refused !== true) {
+      newest = { reason: line.reason, recurred: ruledOn.has(line.reason) };
+      sinceRuling.add(line.reason);
+    }
+  }
+  return newest?.recurred ? newest.reason : undefined;
 }
 
 /** W1-T2379 — THE DETACHED-WAIT REGISTRY, module-scoped for the reason {@link inFlightReviewKeys}
@@ -28926,6 +29225,7 @@ async function runSweepPinned(
   // memory across passes. See `requeuedCheckKeysFromLedger`'s own doc.
   const requeuedCheckKeys = requeuedCheckKeysFromLedger(ledgerLines);
   const checkDeferrals = checkRequeueDeferralsFromLedger(ledgerLines); // W1-T5920
+  const restartedRuns = new Set<string>(); // W1-T17350: `${headSha}@${runId}` this pass restarted, across its re-queue loops
   // W1-T3194: one bounded job re-run per `<head>@<check>`, else escalation; the plan-only route shares it (W1-T9932).
   const requeueInfrastructureFailures = async (
     pr: OpenPrView,
@@ -28936,24 +29236,32 @@ async function runSweepPinned(
     const handledNames = new Set<string>();
     const outcomes: string[] = [];
     let escalated = false;
+    // W1-T17350: this pass's targets re-queue together, so one restarted run is never sent a second check's job.
+    const targets = classified.filter(({ failure }, i) => !requeuedCheckKeys.has(`${pr.headSha}@${failure.name}`) &&
+      failure.jobId && classified.findIndex(c => c.failure.name === failure.name) === i);
+    const requeued = await requeueCheckJobs(deps, pr, targets.map(({ failure, signature }) => ({ check: failure,
+      deferral: checkDeferrals.get(`${pr.headSha}@${failure.name}`),
+      fields: { surface: "pr", signature, outcome: "attempting", worker_strike_avoided: true } })), rollup, restartedRuns);
     for (const { failure, signature } of classified) {
       handledNames.add(failure.name);
       const key = `${pr.headSha}@${failure.name}`;
       let outcome: CheckJobRequeue["kind"] | "repeated" | "missing-job-id";
       let reason: string | undefined;
       let note: string | undefined;
-      if (requeuedCheckKeys.has(key)) {
+      const target = targets.findIndex(t => t.failure === failure);
+      if (target >= 0) {
+        ({ kind: outcome, note, escalate: reason } = requeued[target]!);
+        if (outcome === "dispatched" || outcome === "failed") requeuedCheckKeys.add(key);
+        if (outcome === "failed") reason = "the single-job rerun API call failed";
+      } else if (requeuedCheckKeys.has(key)) {
         outcome = "repeated";
         reason = "the same infrastructure signature remained after its one bounded job retry";
       } else if (!failure.jobId) {
         outcome = "missing-job-id";
         reason = "the positively classified failure had no resolvable Actions job id";
       } else {
-        const result = await requeueCheckJob(deps, pr, failure, checkDeferrals.get(key), rollup,
-          { surface: "pr", signature, outcome: "attempting", worker_strike_avoided: true });
-        ({ kind: outcome, note, escalate: reason } = result);
-        if (outcome === "dispatched" || outcome === "failed") requeuedCheckKeys.add(key);
-        if (outcome === "failed") reason = "the single-job rerun API call failed";
+        outcome = "held";
+        note = `"${failure.name}" was already re-queued this pass`;
       }
       const matchedError = ciInfrastructureMatchedError(failure.logTail);
       const failedStep = ciInfrastructureFailedStep(failure.logTail);
@@ -30732,6 +31040,30 @@ async function runSweepPinned(
     // fell through to the checks-none rules meant for a genuinely mergeable-but-quiet head.
     let { pr, inherited: inheritedMergeState } = withInheritedMergeState(openPrs[prIndex], ledgerLines, mainTipSha);
     noteHeadObservation(pr.prNumber, pr.headSha, passClockMs());
+    if (!deps.dryRun && pr.headRefName?.startsWith("run-main-repair-") && deps.closeSupersededMainRepair &&
+        (deps.actionable?.("stale", pr) ?? true)) {
+      let closed: Awaited<ReturnType<NonNullable<SweepDeps["closeSupersededMainRepair"]>>>;
+      try {
+        closed = await deps.closeSupersededMainRepair(pr, (reason) => deps.close(pr, reason));
+      } catch (error) {
+        const reason = "main-repair supersession could not be completed";
+        ruleBlockerByIndex.set(prIndex, "other");
+        byDisposition.wait++;
+        await finalizeDisposition(prIndex, pr, "wait", reason, undefined, false, false,
+          String(error), reason, undefined, undefined, undefined);
+        continue;
+      }
+      if (closed !== undefined) {
+        appendLine(deps.ledgerPath, { run_id: deps.runId, task_id: pr.taskId ?? "SWEEP", step: "sweep.repair_superseded",
+          pr_number: pr.prNumber, head_sha: pr.headSha, main_sha: closed.mainSha,
+          preserved_ref: closed.preservedRef, reason: closed.reason });
+        ruleBlockerByIndex.set(prIndex, "other");
+        byDisposition.stale++;
+        await finalizeDisposition(prIndex, pr, "stale", closed.reason, undefined, true, false,
+          undefined, undefined, undefined, undefined, undefined);
+        continue;
+      }
+    }
     const loopDecision = loopDecisions.has(pr.prNumber) ? undefined : decideLoopOutcome({
       taskId: pr.taskId, prNumber: pr.prNumber, prUrl: pr.prUrl, headSha: pr.headSha,
       reviewInputDigest: pr.reviewInputDigest,
@@ -31381,12 +31713,21 @@ async function runSweepPinned(
       const deterministicTimeouts = new Set<string>();
       const outcomes: string[] = [];
       let escalated = false;
-      for (const check of cancelled) {
+      const judge = (check: CancelledRequiredCheck) => {
         const key = `${pr.headSha}@${check.name}`;
         const alreadyRequeued = incidentHolds.fresh.get(key) !== (check.runAttempt ?? null) &&
           (requeuedCheckKeys.has(key) || cancelledCheckAlreadyRequeuedFromSurface(check.runAttempt));
         const decision = cancelledCheckRequeueDecision(alreadyRequeued);
         const signature = deterministicTimeoutSignature(pr.ciFailures?.find(f => f.name === check.name)?.logTail);
+        return { key, decision, signature, requeue: decision.requeue && signature === undefined && deferred === undefined &&
+          confirmsPostedCancellation(check, freshProducers) };
+      };
+      // W1-T17350: every check this pass re-queues goes together, so one restarted run is never sent a second check's job.
+      const targets = cancelled.filter(check => judge(check).requeue);
+      const requeued = await requeueCheckJobs(deps, pr, targets.map(check => ({ check,
+        deferral: checkDeferrals.get(`${pr.headSha}@${check.name}`) })), rollup, restartedRuns);
+      for (const check of cancelled) {
+        const { key, decision, signature } = judge(check);
         if (decision.requeue && signature !== undefined) {
           deterministicTimeouts.add(check.name);
           if (deferred === undefined) appendLine(deps.ledgerPath, {
@@ -31402,7 +31743,7 @@ async function runSweepPinned(
           continue;
         }
         if (decision.requeue) {
-          const result = await requeueCheckJob(deps, pr, check, checkDeferrals.get(key), rollup);
+          const result = requeued[targets.indexOf(check)]!;
           if (result.kind === "dispatched" || result.kind === "failed") requeuedCheckKeys.add(key);
           if (result.escalate && deps.escalateCancelledCheck) {
             await deps.escalateCancelledCheck(pr, check, result.escalate, "requeue-deferral-backstop");
@@ -32553,9 +32894,10 @@ async function runSweepPinned(
         // is no refusal to distinguish, but the row still read `acted:false` with nothing saying
         // why. `reason` already narrates what is being waited on, reused verbatim.
         // W1-T13470: a full pass observes a configuration-not-found wait; it still acts on nothing the arms own.
-        if (ruleBlockerByIndex.get(prIndex) === "security-unknown-hold" && codeqlConfigurationWarningWait(pr) &&
-            !deps.dryRun && deps.repairAdmissionSurface !== "light") {
-          reason = await observeCodeqlConfigurationWarning(deps, ledgerLines, pr, reason);
+        // W1-T14772: the same full-pass gate re-reads a security-api-unavailable wait.
+        if (ruleBlockerByIndex.get(prIndex) === "security-unknown-hold" && !deps.dryRun && deps.repairAdmissionSurface !== "light") {
+          if (codeqlConfigurationWarningWait(pr)) reason = await observeCodeqlConfigurationWarning(deps, ledgerLines, pr, reason);
+          else if (securityApiUnavailableWait(pr)) reason = await observeSecurityApiUnavailable(deps, ledgerLines, pr, reason);
         }
         dedupStandDownReason = reason;
         break;
@@ -32658,14 +33000,14 @@ async function runSweepPinned(
       headContractRefreshInFlight = true;
       try {
         const history = await headContractRefreshHistory(deps);
-        if (!history.complete || headContractRefreshAttempted([...history.lines, ...ledgerLines], pr, revision)) {
+        if (!history.complete || headContractRefreshAttempted([...history.lines, ...ledgerLines], pr, revision, mainTipSha)) {
           return history.complete ? "head-contract amendment refresh already attempted — awaiting new evidence"
             : "head-contract refresh history unreadable — no refresh or fix admitted";
         }
         if (isCurrent?.() === false) return "ops scope amendment declaration changed before refresh";
         appendLine(deps.ledgerPath, { run_id: deps.runId, task_id: fixLedgerTaskIdFor(pr),
           step: HEAD_CONTRACT_REFRESH_ATTEMPT_STEP, pr_number: pr.prNumber, head_sha: pr.headSha,
-          contract_revision: revision });
+          contract_revision: revision, ...(mainTipSha === undefined ? {} : { main_sha: mainTipSha }) });
         contractHoldRefreshSpent = true;
         return await action();
       } finally { headContractRefreshInFlight = false; }
@@ -32708,6 +33050,8 @@ async function runSweepPinned(
       (redCheckNames(pr).includes(CI_GATE_CHECK_NAME) ||
         (pendingAgeMinutes(pr, actNowMs) ?? policy.pendingCeilingMinutes) >= policy.pendingCeilingMinutes);
     const opsScopeRefresh = disposition === "blocked-fixable" ? deps.headContractOpsScopeRefreshFor?.(pr) : undefined;
+    const recordWait = disposition === "blocked-fixable" && opsScopeRefresh === undefined
+      ? correctedRecordWaitStandDown(ledgerLines, pr, mainTipSha, deps.ledgerPath) : undefined;
     if (ciHandoff && handoffDisposition && !recoverUnsettledCi && !pr.isDraft && holdToWithdraw === undefined &&
         pr.mergeState !== "dirty" && !stackParentWithdrawal && !pr.planResequenceIneligible &&
         !pr.taskRetirement && queueMembership !== "queued") {
@@ -32729,6 +33073,12 @@ async function runSweepPinned(
           log("sweep.fix.dispatch_failed", { task_id: fixLedgerTaskIdFor(pr), pr_number: pr.prNumber, head_sha: pr.headSha, error: actionError });
         }
       }
+    } else if (acted && recordWait !== undefined) {
+      // W1-T17229: the refresh found nothing to merge at this main tip, so a fix round could only meet the same refusal.
+      acted = false;
+      spent = false;
+      standDownReason = recordWait.reason;
+      extraDisposedFields = { ...extraDisposedFields, record_correction_waits_for_main: recordWait.mainTip };
     } else if (acted || (opsScopeRefresh !== undefined && !deps.dryRun)) {
       // W1-T254 — LIGHT-SWEEP RESTRICTION. `actionable` defaults to everything, so `rmd sweep` and
       // the full sweep are unchanged. The light ticker passes `d => d === "post-review"`, so every
@@ -32798,7 +33148,8 @@ async function runSweepPinned(
             spent = false;
             const { revision, updateBranch, isCurrent } = opsScopeRefresh;
             standDownReason = await selectedContractRefresh(revision, async () => {
-              const outcome = await updateAmendedContract(updateBranch, { contract_revision: revision });
+              const outcome = await updateAmendedContract(updateBranch, { contract_revision: revision,
+                ...(mainTipSha === undefined ? {} : { main_sha: mainTipSha }) });
               acted = outcome === "updated" || outcome === "head-moved";
               return `ops scope amendment declared in the catalog — branch refresh ${outcome}`;
             }, isCurrent);
@@ -33907,12 +34258,13 @@ async function runSweepPinned(
               if (soleFlakeScreenRed) {
                 const key = `${pr.headSha}@flake-screen`;
                 if (!requeuedCheckKeys.has(key) && flakeScreenFailure.jobId) {
-                  const result = await requeueCheckJob(deps, pr, flakeScreenFailure, checkDeferrals.get(key), ciGateRollup,
-                    { surface: "pr", owner: "flake-screen", outcome: "attempting", worker_strike_avoided: true });
-                  if (result.kind === "dispatched" || result.kind === "failed") requeuedCheckKeys.add(key);
+                  const [result] = await requeueCheckJobs(deps, pr, [{ check: flakeScreenFailure, deferral: checkDeferrals.get(key),
+                    fields: { surface: "pr", owner: "flake-screen", outcome: "attempting", worker_strike_avoided: true } }],
+                    ciGateRollup, restartedRuns);
+                  if (result!.kind === "dispatched" || result!.kind === "failed") requeuedCheckKeys.add(key);
                   acted = false;
                   standDownReason = `flake-screen failed on ${pr.headSha}; its owner re-ran the failed job` +
-                    (result.note ? ` (${result.note})` : "") + " — no fix strike";
+                    (result!.note ? ` (${result!.note})` : "") + " — no fix strike";
                   break;
                 }
               }
@@ -33928,7 +34280,7 @@ async function runSweepPinned(
                 // W1-T8040: cancelled checks whose own log proves a deterministic ceiling timeout; they stay
                 // genuine failures for the ci-log fix path instead of earning a requeue.
                 const deterministicTimeouts = new Set<string>();
-                for (const check of cancelledChecks) {
+                const judge = (check: CancelledRequiredCheck) => {
                   const key = `${pr.headSha}@${check.name}`;
                   // W1-T2431: OR the ledger-derived reading with the surface-derived one — a re-run
                   // this fleet ledgered, OR one GitHub's `run_attempt` shows already happened (an
@@ -33937,6 +34289,15 @@ async function runSweepPinned(
                     (requeuedCheckKeys.has(key) || cancelledCheckAlreadyRequeuedFromSurface(check.runAttempt));
                   const decision = cancelledCheckRequeueDecision(alreadyRequeued);
                   const timeoutSignature = deterministicTimeoutSignature(ciFailuresForFix.find((f) => f.name === check.name)?.logTail);
+                  const unconfirmed = cancelledPosts.has(check) && (ciGateRollup?.length ?? 0) > 0 && !confirmsPostedCancellation(check, latest);
+                  return { key, decision, timeoutSignature, requeue: decision.requeue && timeoutSignature === undefined && !unconfirmed };
+                };
+                // W1-T17350: every check this pass re-queues goes together, so one restarted run is never sent a second check's job.
+                const targets = cancelledChecks.filter(check => judge(check).requeue);
+                const requeued = await requeueCheckJobs(deps, pr, targets.map(check => ({ check,
+                  deferral: checkDeferrals.get(`${pr.headSha}@${check.name}`) })), ciGateRollup, restartedRuns);
+                for (const check of cancelledChecks) {
+                  const { key, decision, timeoutSignature } = judge(check);
                   if (decision.requeue && timeoutSignature !== undefined) {
                     deterministicTimeouts.add(check.name);
                     appendLine(deps.ledgerPath, {
@@ -33957,9 +34318,9 @@ async function runSweepPinned(
                     continue;
                   }
                   if (decision.requeue) {
-                    // LEDGERED BEFORE THE CALL (inside `requeueCheckJob`). Not dry-run-guarded:
+                    // LEDGERED BEFORE THE CALL (inside `requeueCheckJobs`). Not dry-run-guarded:
                     // reaching this line already proves `acted` was true, which `dryRun` forces false.
-                    const result = await requeueCheckJob(deps, pr, check, checkDeferrals.get(key), ciGateRollup);
+                    const result = requeued[targets.indexOf(check)]!;
                     if (result.kind === "dispatched" || result.kind === "failed") requeuedCheckKeys.add(key);
                     if (result.escalate && deps.escalateCancelledCheck)
                       await deps.escalateCancelledCheck(pr, check, result.escalate, "requeue-deferral-backstop");
@@ -34004,9 +34365,12 @@ async function runSweepPinned(
                 !requeuedCheckKeys.has(`${pr.headSha}@${f.name}`) && checkDeferrals.has(`${pr.headSha}@${f.name}`));
               if (deferredFailures.length > 0) {
                 const notes: string[] = [];
-                for (const failure of deferredFailures) {
+                // W1-T17350: retried together, so one restarted run is never sent a second check's job.
+                const requeued = await requeueCheckJobs(deps, pr, deferredFailures.map(check => ({ check,
+                  deferral: checkDeferrals.get(`${pr.headSha}@${check.name}`) })), ciGateRollup, restartedRuns);
+                for (const [i, failure] of deferredFailures.entries()) {
                   const key = `${pr.headSha}@${failure.name}`;
-                  const result = await requeueCheckJob(deps, pr, failure, checkDeferrals.get(key), ciGateRollup);
+                  const result = requeued[i]!;
                   if (result.kind === "dispatched" || result.kind === "failed") requeuedCheckKeys.add(key);
                   if (result.escalate) await deps.escalate(pr, result.escalate, renderClarificationQuestion(pr, result.escalate, pr.strikeHistory ?? []));
                   notes.push(result.note ?? `${result.kind === "dispatched" ? "re-queued" : "requeue failed for"} "${failure.name}"`);

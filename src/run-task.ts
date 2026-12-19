@@ -317,7 +317,7 @@ import {
 } from "./lib/ledger-compaction-rung.js";
 import * as headroomRecovery from "./lib/headroom-recovery.js";
 // Compatibility re-export target: lib/escalation-catalogue"
-import { DISK_HEADROOM_EPISODE_MS, POST_REVIEW_STALL_EPISODE_MS, escalateCircuitBreak, escalateCrashLoop, escalateDiskHeadroomBreach, escalateHeadroomParkCeiling, escalateHeadroomReserve, escalateLifetimeCapExceeded, escalatePostReviewStall, escalateQuotaExhaustion, escalateStarvation, escalateStarvationCleared } from "./lib/escalation-catalogue.js";
+import { CLI_UNCAUGHT_EXCEPTION_STEP, DISK_HEADROOM_EPISODE_MS, POST_REVIEW_STALL_EPISODE_MS, escalateCircuitBreak, escalateCrashLoop, escalateDiskHeadroomBreach, escalateHeadroomParkCeiling, escalateHeadroomReserve, escalateLifetimeCapExceeded, escalatePostReviewStall, escalateQuotaExhaustion, escalateStarvation, escalateStarvationCleared, installUncaughtExceptionLedger } from "./lib/escalation-catalogue.js";
 export {
   DISK_HEADROOM_EPISODE_MS,
   POST_REVIEW_STALL_EPISODE_MS,
@@ -1139,6 +1139,7 @@ import {
   INBOX_DRAFT_DISALLOWED_TOOLS,
   DRAFT_RETRY_FULL_INDEX_FILE,
   runDraftRung,
+  readDraftPlan,
   captureInboxDraftSnapshot,
   inboxDraftGeneration,
   commitInboxDraftOutcomes,
@@ -1156,6 +1157,7 @@ import {
   type DraftCashResumes,
   type DraftSelectionContext,
   type DraftRungOutcome,
+  type DraftPlan,
   type DraftSpawnContext,
   type DraftWorkerResult,
   type EvidenceAnchor,
@@ -36657,7 +36659,7 @@ export function buildInboxDraftSpawnArgs(args: {
   disallowedTools: readonly string[];
   proposalId?: string;
   proposal?: Proposal;
-  currentPlanText?: string;
+  currentPlanText?: DraftPlan;
   draftRoutingLog?: (step: string, extra?: Record<string, unknown>) => void;
   draftRoutingReadStats?: () => DraftStats | Promise<DraftStats>;
   cashFit?: NonNullable<SpawnWorkerArgs["draftRouting"]>["cashFit"];
@@ -36813,12 +36815,12 @@ export async function draftProposalBatch(
   const { branch, worktreePath } = await createDaemonLaneWorktree(repoDir, worktreesDir(config), runId, log);
 
   try {
-    const planText = stringifyYaml(loadPlan(join(worktreePath, "plan", "tasks.yaml")).tasks);
+    const plan = await readDraftPlan(worktreePath);
     // W1-T13185: the stats load off the loop before the first spawn; each spawn then reads the loaded snapshot.
     await routingStats.load();
     return await withSelectedRegistryContext(selectedRegistryObserverFromIntent(registryIntent, log), () => runDraftRung(
       toDraft,
-      planText,
+      plan,
       {
         repoFacts: checkoutRepoFacts(worktreePath),
         causalScope,
@@ -36834,7 +36836,7 @@ export async function draftProposalBatch(
             prompt,
             proposalId: proposal.id,
             proposal,
-            currentPlanText: planText,
+            currentPlanText: plan,
             draftRoutingLog: routingStats.log,
             draftRoutingReadStats: routingStats.readStats,
             cashFit: ctx?.cashFit,
@@ -36861,7 +36863,7 @@ export async function draftProposalBatch(
         ...(inboxDraftMount.provider === "cash" ? {
           escalate: async (proposal, prompt) => {
             const args = { cwd: worktreePath, settingsFile, mount: inboxDraftMount, config, prompt, proposal,
-              currentPlanText: planText, disallowedTools: INBOX_DRAFT_DISALLOWED_TOOLS };
+              currentPlanText: plan, disallowedTools: INBOX_DRAFT_DISALLOWED_TOOLS };
             const spawn = benchmarkNonDispatchSpawn("inbox-draft", rawSpawn);
             const readClaude = providerRouting?.readClaude;
             return spawnEscalatedInboxDraft(args, spawn, readClaude && (() => readClaude({ forceRefresh: true })));
@@ -44999,7 +45001,12 @@ async function main(
   const [cmd, ...rest] = stripRepoRootFlag(process.argv.slice(2));
   if (cmd === "serve") markLedgerProcessActor("service");
   else if (cmd === "deploy-run") markLedgerProcessActor("host_automation");
-  else if (cmd === "daemon") markDaemonProcessActor();
+  else if (cmd === "daemon") {
+    markDaemonProcessActor();
+    // W1-T17385: an exception nothing catches ends the daemon with exit code 1; this leaves its row first. The listener
+    // only observes, so the exit is Node's own, as before.
+    installUncaughtExceptionLedger({ step: CLI_UNCAUGHT_EXCEPTION_STEP, ledgerPath: () => ledgerPathFor(loadConfig()) });
+  }
   // W1-T7094: every worker start this process makes writes its counterfactual `memory_budget.shadow` row to the
   // ledger of the root that start names. The recorder never throws and never delays the start; SHADOW ONLY.
   installShadowMemorySink((path, row) => appendLedger(path, row));

@@ -11864,3 +11864,47 @@ Removed from `src/lib/review.ts:6708-6717` (base 58e6c840), verbatim:
  * rather than by racing. The posted status carries the posting `run_id`, which is what sweep.ts's
  * `OpenPrView.reviewPendingSince` producer derives its staleness clock from. */
 ```
+
+## keywordMet derivation in judgeCriterion (W1-T12827)
+
+The record cites `src/lib/review.ts` lines 4483 (assignment) and 4787 (later use). Both have drifted: at this HEAD the
+assignment is `const keywordMet = met;` at line 5332 and the only later use is `met = keywordMet;` at line 5696.
+
+### Inputs to keywordMet
+
+`keywordMet` is a frozen copy of the keyword floor's `met` (lines 5287-5329), taken before proof execution and before
+the semantic layer. Its inputs, and only these:
+
+- `floorKeywords` arm: picks `proofKeywords(criterion.claim)` or `proofKeywords(criterion.proof)` as `kws` (line 5283).
+- `reportTokens` (as `floorTokens`, line 5284): the PR body, or a substitute for it. Coverage is `kws` found in it.
+- `reportSubstituted`: when true the floor is `met = false` and coverage is withheld (line 5303).
+- `MIN_COVERAGE`: `coverage < MIN_COVERAGE` gives `met = false` (line 5322); otherwise `met = true` (line 5326).
+- `kws.length === 0`: `met = false`, reason "INDETERMINATE — no mechanical anchors" (line 5289).
+
+`semantic`, `reviewerUnable`, `proofExec` and the proof's execution result are NOT inputs: they are read after line 5332.
+`keywordReason` is captured beside it (line 5333).
+
+### Later use
+
+Line 5696 is the sole read-back. When `proofExec` is `executed_fail` and `proofFormCorrections` holds an entry for the
+proof, the proof's own form is blamed rather than the change: `proofExec` becomes `not_executable`, `proofSkip` becomes
+`proof-form`, and `met` is restored to `keywordMet` with `keywordReason` as the reason. Everything else uses `met`/`floorMet`.
+
+### no verdict versus unmet
+
+Question: does a criterion with no reviewer verdict at all produce the same keywordMet as an unmet criterion?
+
+Yes. `keywordMet` is computed in the branch at lines 5289-5329, which never reads `semantic`, so `semantic === undefined`
+(no verdict), `true` and `false` (reviewer unmet) all yield the same `keywordMet`. The decision that splits them is later:
+only `if (semantic === false && met)` (line 5715) downgrades `met` to false. So the final `met` differs only when the floor
+is met: no verdict keeps `met = true`, an explicit unmet becomes `met = false`. When the floor is unmet, both end with
+`met = false` and the boolean cannot tell them apart.
+
+What does tell them apart is the verdict object, not `met` or `keywordMet`: `preProofVerdict` is `"none"` for
+`semantic === undefined` and `"unmet"` for false (line 5235), and `reviewerUnavailable` is set when the reviewer was asked
+and could not inspect (lines 5237-5240, 5753). The floor's own cannot-observe case (`kws.length === 0`) collapses to
+`met = false` and is marked only in the reason text, with no structured field.
+
+### keywordMet recommendation
+
+No change is needed for keywordMet itself: it is deliberately a plain floor boolean and no-verdict is separable via `preProofVerdict`; one optional follow-up, a structured `floorIndeterminate` field for the `kws.length === 0` case, would separate that state.
