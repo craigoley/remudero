@@ -4881,7 +4881,6 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
       const emptyAt = (live: Awaited<ReturnType<typeof read>>) =>
         live?.state === "open" && live.head?.ref === pr.headRefName && live.head?.sha === pr.headSha &&
         live.base?.ref === "main" && live.changed_files === 0 ? live.base.sha : undefined;
-      // The file-list cache is keyed by PR head alone and treats an empty listing as unreadable.
       const mainSha = emptyAt(await read());
       if (!mainSha) return undefined;
 
