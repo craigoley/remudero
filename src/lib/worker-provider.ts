@@ -6512,7 +6512,7 @@ export function selectOpenWeightUnitTestSuites(cwd: string, spawn: PreflightSpaw
         fullRun: false, reasons: [CONSUMER_UNIT_TEST_SCOPE_RULE], recentOnly: { floor: [] } };
     }
   } catch (err) {
-    // No readable diff means no narrow answer: a FULL selection naming why, which then refuses.
+    // No diff: refuse a full selection.
     return fullSelection(`the worktree's diff could not be read — ${(err as Error).message}`);
   }
   return affectedSelectionOrFull(changed, (): AffectedSuitesInput => {
@@ -6525,7 +6525,7 @@ export function selectOpenWeightUnitTestSuites(cwd: string, spawn: PreflightSpaw
       if (!/\.(?:ts|mts|mjs|js|cjs)$/.test(path) || !existsSync(join(root, path))) continue;
       files.set(path, readFile(path));
     }
-    // W1-T17031: the recorded selector edges, read from THIS worktree as data, as CI and preflight do.
+    // Selector edges from this worktree.
     const selectorEdges = new Map<string, string>();
     for (const path of new Set([...tracked, ...changed])) {
       if (!path.startsWith(`${SELECTOR_EDGES_DIR}/`) || path === `${SELECTOR_EDGES_DIR}/README.md` || !existsSync(join(root, path))) continue;

@@ -18,7 +18,7 @@ function selectorTree(): GitRepo {
   };
   put("scripts/diff-class.mjs", "// the selector marker\n");
   put("src/lib/alpha.ts", "export function alpha(): number {\n  return 1;\n}\n");
-  put("test/alpha.test.ts", 'import { alpha } from "../src/lib/alpha.js";\nvoid alpha;\n');
+  put("test/alpha.test.ts", 'import { alpha } from "#src/lib/alpha.js";\nvoid alpha;\n');
   put("test/beta.test.ts", "export {};\n");
   put("test/setup/tmp-hygiene.ts", "export {};\n");
   repo.git("add", "-A");
