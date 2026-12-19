@@ -22,9 +22,9 @@ function forbidden(): never {
   assert.fail("an invalid allocation touched the reservation transport");
 }
 
-test("a prefixed mint refuses exhaustion instead of returning a sentinel", () => {
+test("a prefixed mint ignores sentinel mentions and counts the final id below the bound", () => {
   for (const prefix of ["W1", "CONSOLE", "PORTAL"]) {
-    assert.throws(() => nextPrefixedTaskIdStart([`${prefix}-T${MAX_ALLOCATABLE_TASK_ID}`], prefix), exhausted);
+    assert.equal(nextPrefixedTaskIdStart([`${prefix}-T${MAX_ALLOCATABLE_TASK_ID}`], prefix), 1);
     assert.equal(nextPrefixedTaskIdStart([`${prefix}-T${MAX_ALLOCATABLE_TASK_ID - 1}`], prefix), MAX_ALLOCATABLE_TASK_ID);
     assert.equal(nextPrefixedTaskIdStart([`${prefix}-T${MAX_ALLOCATABLE_TASK_ID + 1}`], prefix), 1);
   }

@@ -3,13 +3,12 @@ import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSyn
 import { tmpdir } from "node:os";
 import { createRequire } from "node:module";
 import { join, relative, resolve } from "node:path";
-import { pathToFileURL } from "node:url";
 import { identifierRename, repairHunks, type IdentifierRenameOptions } from "./fix-round-rename-dodge.js";
 import { fixedClock, systemClock } from "./clock.js";
 import { catalogOrigins } from "./catalog-origins.js";
 import { checkoutHeadStamp } from "./checkout-head.js";
-import { readEscalationOpsSnapshot } from "./escalation-referent.js";
-import type { OpsCatalogSnapshot } from "./ops-catalog-source.js";
+import { readOpsCatalogSnapshotAsync, type OpsCatalogOutcome, type OpsCatalogSnapshot } from "./ops-catalog-source.js";
+import { planDestinationRepository } from "./plan-destination.js";
 import { landedPrUrl, prepareGardenTaskIds, type GardenLandResult, type GardenTaskIdMinter, type GardenAction, type GardenCheckout, type GardenerDeps, type GardenSpec, type Outcome } from "./gardener.js";
 import { gateFireRatesPath, type GateFireRate, type GateFireRateReport } from "./gate-fire-rate.js";
 import { writeAtomic } from "./fs-race-safe.js";
@@ -454,8 +453,7 @@ async function falsePositiveInventoryAsync(deps: GardenerDeps, probes: GateProbe
   return falsePositiveActions(deps, rules, observations, open, sources.opsSnapshot);
 }
 
-/** W1-T14834: ops origins suppress duplicate defuse and false-positive filings regardless of task status or
- *  retirement. The public plan's queued and retirement rules remain unchanged; unreadable snapshots add none. */
+/** W1-T14834: ops origins suppress duplicate false-positive filings regardless of task status or retirement. */
 function gateOpsTasks<T extends { id: string; origin?: string }>(ops: OpsCatalogSnapshot | undefined, publicTasks: readonly T[]) {
   if (ops?.outcome !== "ok" || ops.plan === undefined) return [];
   const held = catalogOrigins({ tasks: [] }, ops);
@@ -705,20 +703,19 @@ export interface GateProbes {
 }
 
 export async function loadGateProbes(root: string): Promise<GateProbes> {
-  const load = async <T>(rel: string) => (await import(pathToFileURL(join(root, rel)).href)) as T;
-  return {
-    ss: await load("scripts/source-size-ratchet.mjs"),
-    cl: await load("scripts/comment-load-ratchet.mjs"),
-    lb: await load("scripts/learnings-budget-ratchet.mjs"),
-    lf: await load("scripts/lib/learnings-files.mjs"),
-    gm: await load("scripts/gate-monotonic-check.mjs"),
-    bm: await load("scripts/baseline-monotonic-check.mjs"),
-    ef: await load("scripts/expiring-fixture-census.mjs"),
-    fp: await load("scripts/census-precheck.mjs"),
-  };
+  void root;
+  // @ts-expect-error plain .mjs scripts with no declaration files, as src/lib/merged-ratchet-verdict.ts imports its siblings.
+  const [ss, cl, lb, lf] = await Promise.all([import("../../scripts/source-size-ratchet.mjs"), import("../../scripts/comment-load-ratchet.mjs"), import("../../scripts/learnings-budget-ratchet.mjs"), import("../../scripts/lib/learnings-files.mjs")]);
+  // @ts-expect-error plain .mjs scripts with no declaration files, as src/lib/merged-ratchet-verdict.ts imports its siblings.
+  const [gm, bm, ef, fp] = await Promise.all([import("../../scripts/gate-monotonic-check.mjs"), import("../../scripts/baseline-monotonic-check.mjs"), import("../../scripts/expiring-fixture-census.mjs"), import("../../scripts/census-precheck.mjs")]);
+  return { ss, cl, lb, lf, gm, bm, ef, fp };
 }
 
-function defuseCandidates(deps: GardenerDeps, probes: GateProbes, sources: GateDefuseSources): GateGardenAction[] {
+type DefuseCatalogOutcome = OpsCatalogOutcome | "destination_unreadable";
+
+function defuseCandidates(
+  deps: GardenerDeps, probes: GateProbes, sources: GateDefuseSources, opsOutcome?: DefuseCatalogOutcome,
+): GateGardenAction[] {
   if (!probes.ef) throw new Error("gate gardener: expiring-fixture census probe is missing");
   const run = (cmd: string, args: string[]): string => sources.execFile
     ? sources.execFile(cmd, args, { cwd: deps.repoRoot, encoding: "utf8" })
@@ -738,14 +735,21 @@ function defuseCandidates(deps: GardenerDeps, probes: GateProbes, sources: GateD
     if (!prior || f.expiresAt < prior.expiresAt) byFile.set(f.file, f);
   }
   if (byFile.size === 0) return [];
+  if (opsOutcome !== undefined && opsOutcome !== "ok") {
+    for (const finding of byFile.values()) {
+      deps.log("gate_garden.defuse_deferred", { ...defuseEvidence(finding, leadDays),
+        reason: "ops_catalog_unreadable", opsCatalogOutcome: opsOutcome });
+    }
+    return [];
+  }
   // W1-T9729: a retirement whose superseding task has not landed still covers its origin.
   const landed = (id: string) => hostWorktreeGit(deps.repoRoot, taskLandedArgs(id)).trim() !== "";
   const publicTasks = existsSync(layout.planMonolith) ? loadPlan(layout.planMonolith).tasks : [];
-  const queued = [...publicTasks, ...gateOpsTasks(sources.opsSnapshot, publicTasks)]
+  const queued = publicTasks
     .filter((t) => (t.status === "queued" && !t.retirement) || (t.origin?.startsWith("expiring-fixture:") === true && retirementHoldsOrigin(t, landed)))
     .map((t) => t.origin);
   const open = sources.openOrigins ? sources.openOrigins() : (JSON.parse(run("gh", ["pr", "list", "--state", "open", "--limit", "1000", "--json", "body"])) as Array<{ body: string }>).flatMap((pr) => [...pr.body.matchAll(/expiring-fixture:test\/[^\s"'`]+\.test\.ts/g)].map((m) => m[0]));
-  const covered = new Set([...queued, ...open]);
+  const covered = new Set([...queued, ...catalogOrigins({ tasks: [] }, sources.opsSnapshot), ...open]);
   const runSuite = sources.runSuite ?? ((file: string, days: number) => runSuiteShifted(deps.repoRoot, file, days));
   return [...byFile.values()].flatMap((finding): GateGardenAction[] => {
     const target = `expiring-fixture:${finding.file}`;
@@ -1285,9 +1289,9 @@ function prBody(actions: GateGardenAction[], heading: string): string {
 /** The repo's gates as a gardener spec, over probes loaded by {@link loadGateProbes}. */
 export function gateGardenSpec(deps: GardenerDeps, probes: GateProbes, sources: GateDefuseSources = {}): GardenSpec<GateGardenClass, GateInventory, GateGardenAction, GardenCheckout> {
   const clock = deps.clock ?? systemClock;
-  const localInventory = (input: GateDefuseSources): GateInventory => {
+  const localInventory = (input: GateDefuseSources, opsOutcome?: DefuseCatalogOutcome): GateInventory => {
     const inv = gateInventory(deps.repoRoot, deps.stateDir, probes);
-    if (!existsSync(join(deps.stateDir, "GATE_OFF-defuse"))) inv.candidates.push(...defuseCandidates(deps, probes, input));
+    if (!existsSync(join(deps.stateDir, "GATE_OFF-defuse"))) inv.candidates.push(...defuseCandidates(deps, probes, input, opsOutcome));
     if (!existsSync(join(deps.stateDir, "GATE_OFF-compress"))) inv.candidates.push(...commentCompressionCandidates(deps, probes, input));
     return inv;
   };
@@ -1314,15 +1318,19 @@ export function gateGardenSpec(deps: GardenerDeps, probes: GateProbes, sources: 
     },
     // W1-T9049: the daemon's pass reads GitHub for repair evidence awaited, never as a blocking spawn.
     ...(sources.openOrigins ? {} : { inventoryAsync: async () => {
-      // W1-T14834: read once per awaited pass; it never throws, a refused or unreadable catalog is its outcome.
-      const read = { ...sources, opsSnapshot: sources.opsSnapshot ?? await readEscalationOpsSnapshot(deps.stateDir) };
+      const destination = sources.opsSnapshot === undefined ? planDestinationRepository(deps.stateDir) : undefined;
+      const opsSnapshot = destination?.outcome === "named"
+        ? await readOpsCatalogSnapshotAsync({ repository: `${destination.owner}/${destination.repo}` }, undefined, { stateDir: deps.stateDir })
+        : sources.opsSnapshot;
+      const opsOutcome = destination?.outcome === "unreadable" ? "destination_unreadable" : opsSnapshot?.outcome;
+      const read = { ...sources, opsSnapshot };
       let input = read;
       if (!sources.openOrigins && !existsSync(join(deps.stateDir, "GATE_OFF-compress")) &&
           commentCompressionCandidates(deps, probes, { ...sources, openOrigins: () => [] }).length > 0) {
         const origins = await readGateFollowupOrigins(deps.repoRoot);
         input = { ...read, openOrigins: () => origins };
       }
-      const inv = localInventory(input);
+      const inv = localInventory(input, opsOutcome);
       if (!existsSync(join(deps.stateDir, "GATE_OFF-headroom"))) inv.candidates.push(...await headroomCandidates(deps, probes, input));
       if (!falsePositiveOff()) {
         const repairs = await falsePositiveInventoryAsync(deps, probes, read);

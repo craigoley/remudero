@@ -144,11 +144,15 @@ import type { HeadroomPolicy, UsageSnapshot } from "./headroom.js";
 // Type-only: daemon-health.ts imports a value from here; a value edge would cycle (W1-T372).
 // This module never shells GitHub itself.
 import type { GhRateLimitBuckets } from "./daemon-health.js";
-import type { CostGovernorResult, LightPassScopeName, MemoryGovernorResult, QueueGovernorResult, SweepConflictGarden } from "./sweep.js";
+import type {
+  CostGovernorResult, LightPassProgress, LightPassScopeName, LightPassWaitStep, MemoryGovernorResult, QueueGovernorResult,
+  SweepConflictGarden,
+} from "./sweep.js";
 // Value imports are cycle-free: sweep.ts imports nothing from here (W1-T3691, W1-T2744).
 import {
   DEFAULT_SWEEP_POLICY,
   closeLightPassRefills,
+  withLightPassProgress,
   readSweepFlowPlan,
   readPendingSweepFlowClaims,
   countPendingSweepFlowWorkers,
@@ -2416,7 +2420,9 @@ export interface DaemonDeps {
    *  remaining duration — #707 swept at 13:12 and never swept the new head again (W1-T254). Trap: the
    *  real wiring restricts it to the sha-pinned, mutex-serialized post-review re-post only; every other
    *  lane must stay single-threaded and never runs from here. Forensics: docs/forensics/daemon.md.
-   *  W1-T4053: only a freshness drain passes a {@link LightPassScope}; every other caller passes nothing. */
+   *  W1-T4053: only a freshness drain passes a {@link LightPassScope}; every other caller passes nothing.
+   *  W1-T17033: every call runs inside `withLightPassProgress` (src/lib/sweep.ts), so the pass can tell the daemon each
+   *  wait it enters and a held row names what a running pass waits on. */
   sweepLight?: (scope?: LightPassScope) => Promise<void> | void;
   /** W1-T7734 — eligible review demand the last passes left waiting, and the light-pass interval derived
    *  from observed review duration and head churn. Memory only, never a ledger read. `undefined` or
@@ -3538,6 +3544,7 @@ export function startInterphaseReviewClock(
           }
           passes += 1;
           const startedAtMs = interphaseClock.now();
+          const waits = new LightPassWaits();
           const pass = (async () => {
             try {
               const observe = scope !== undefined ? undefined : handoff ? observeHandoff : requestRepairTurn;
@@ -3545,8 +3552,9 @@ export function startInterphaseReviewClock(
                 ...(observe ? { observeRepairTurn: observe } : {}) } as const;
               const ordinary: LightPassScope | undefined = handoff
                 ? { reviewOnly: false, ...(passAdmit ? { admit: passAdmit } : {}), observeRepairTurn: observeHandoff } : undefined;
-              await (reviewOnly ? deps.sweepLight!(heapHeldLightPass(deps, log, passAdmit ? { ...named, admit: passAdmit } : named))
-                : deps.sweepLight!(heapHeldLightPass(deps, log, ordinary)));
+              await withLightPassProgress(waits.report, () => (reviewOnly
+                ? deps.sweepLight!(heapHeldLightPass(deps, log, passAdmit ? { ...named, admit: passAdmit } : named))
+                : deps.sweepLight!(heapHeldLightPass(deps, log, ordinary))));
               if (reviewOnly) log("daemon.review_clock.pass", { trigger, ...scopeTag, review_only: true });
               if (trigger === "github-event") log("daemon.review_clock.wake_consumed", { trigger, ...scopeTag });
             } catch (e) {
@@ -3561,7 +3569,7 @@ export function startInterphaseReviewClock(
           })();
           activePasses.set(pass, { pass: passes, trigger, review_only: reviewOnly, started_at_ms: startedAtMs });
           void pass.finally(() => activePasses.delete(pass));
-          trackLightPass(deps, `review_clock:${phase}`, pass, startedAtMs);
+          trackLightPass(deps, `review_clock:${phase}`, pass, startedAtMs, waits);
         }
       })()
     : undefined;
@@ -3810,28 +3818,65 @@ const LIGHT_PASSES_ALIVE = 2;
  *  running, and the next clock started with an empty count, as did the ticker, the paused pass and the idle pass:
  *  on 2026-12-15 the core daemon peaked at 2-5 light passes at once on most boots, and 24 clock stops left 40 running.
  *  Every launcher now adds its pass here and starts none while {@link LIGHT_PASSES_ALIVE} run. */
-const runningLightPasses = new WeakMap<DaemonDeps, Map<Promise<void>, { launcher: string; started_at_ms: number }>>();
+const runningLightPasses = new WeakMap<DaemonDeps, Map<Promise<void>, RunningLightPass>>();
 
-function daemonLightPasses(deps: DaemonDeps): Map<Promise<void>, { launcher: string; started_at_ms: number }> {
+interface RunningLightPass { launcher: string; started_at_ms: number; waits: LightPassWaits }
+
+/** W1-T17033 — at most this many of one pass's unsettled pull requests are named on a held row; the rest are counted. */
+export const LIGHT_PASS_WAITS_NAMED = 8;
+
+/** W1-T17033 — WHAT A RUNNING LIGHT PASS WAITS ON. Two passes that never settled held both slots, and the held row named
+ *  only their launchers. The pass now tells {@link report} each wait it enters; this keeps the newest, and each pull
+ *  request it still waits on with that request's own newest step, longest unchanged first. Evidence only. */
+export class LightPassWaits {
+  last: { readonly step: LightPassWaitStep; readonly prNumber?: number } | undefined;
+  readonly unsettled = new Map<number, LightPassWaitStep>();
+  readonly report: LightPassProgress = (event) => {
+    this.last = event;
+    if (event.prNumber === undefined) return;
+    this.unsettled.delete(event.prNumber);
+    if (event.step !== "settled") this.unsettled.set(event.prNumber, event.step);
+  };
+
+  /** The held row's entry for a pass that `launcher` started at `startedAtMs`. */
+  describe(launcher: string, startedAtMs: number, nowMs: number): Record<string, unknown> {
+    const unsettled = [...this.unsettled];
+    const last = this.last;
+    return { launcher, age_ms: Math.max(0, nowMs - startedAtMs),
+      ...(last === undefined ? {} : { step: last.step, ...(last.prNumber === undefined ? {} : { pr_number: last.prNumber }) }),
+      unsettled: unsettled.slice(0, LIGHT_PASS_WAITS_NAMED).map(([prNumber, step]) => ({ pr_number: prNumber, step })),
+      ...(unsettled.length > LIGHT_PASS_WAITS_NAMED ? { unsettled_more: unsettled.length - LIGHT_PASS_WAITS_NAMED } : {}) };
+  }
+}
+
+function daemonLightPasses(deps: DaemonDeps): Map<Promise<void>, RunningLightPass> {
   let passes = runningLightPasses.get(deps);
   if (passes === undefined) runningLightPasses.set(deps, passes = new Map());
   return passes;
 }
 
-/** Counts `pass` against the daemon's light-pass slots until it settles. */
-function trackLightPass(deps: DaemonDeps, launcher: string, pass: Promise<void>, startedAtMs: number): Promise<void> {
+/** Counts `pass` against the daemon's light-pass slots until it settles; `waits` is what its held rows print. */
+function trackLightPass(
+  deps: DaemonDeps, launcher: string, pass: Promise<void>, startedAtMs: number, waits = new LightPassWaits(),
+): Promise<void> {
   const passes = daemonLightPasses(deps);
-  passes.set(pass, { launcher, started_at_ms: startedAtMs });
+  passes.set(pass, { launcher, started_at_ms: startedAtMs, waits });
   // The caller awaits `pass` and handles its error; both arms only free the slot, so this chain never rejects.
   const free = (): void => { passes.delete(pass); };
   void pass.then(free, free);
   return pass;
 }
 
-/** The launchers of the light passes filling every slot, for the held row; undefined while a slot is free. */
-function lightPassSlotsFull(deps: DaemonDeps): string[] | undefined {
+/** The light passes filling every slot, for the held row; undefined while a slot is free. */
+function lightPassSlotsFull(deps: DaemonDeps): RunningLightPass[] | undefined {
   const passes = daemonLightPasses(deps);
-  return passes.size >= LIGHT_PASSES_ALIVE ? [...passes.values()].map((pass) => pass.launcher) : undefined;
+  return passes.size >= LIGHT_PASSES_ALIVE ? [...passes.values()] : undefined;
+}
+
+/** W1-T17033: the held row's fields for `passes`: their launchers, as before, and each one's age and newest wait. */
+function heldLightPassFields(passes: readonly RunningLightPass[], nowMs: number): { running: string[]; passes: Array<Record<string, unknown>> } {
+  return { running: passes.map((pass) => pass.launcher),
+    passes: passes.map((pass) => pass.waits.describe(pass.launcher, pass.started_at_ms, nowMs)) };
 }
 
 /** BACKSTOP: refresh account headroom after 300s; policy data (rule 2).
@@ -4252,20 +4297,24 @@ function startInFlightTicker(
                       ? "no_lane"
                       : undefined;
             if (heldBy) {
-              log("daemon.sweep_light.held", { phase: owner.phase, detail: stopped ?? lightHalt, reason: heldBy });
+              const full = heldBy === "passes_in_flight" ? lightPassSlotsFull(deps) : undefined;
+              log("daemon.sweep_light.held", { phase: owner.phase, detail: stopped ?? lightHalt, reason: heldBy,
+                ...(full ? heldLightPassFields(full, daemonClock.now()) : {}) });
               continue;
             }
             log("daemon.sweep_light.review_only", { phase: owner.phase, detail: lightHalt });
+            const waits = new LightPassWaits();
             const pass = (async () => {
               try {
                 const passAdmit = recycleAdmit ?? admit;
-                await deps.sweepLight!(heapHeldLightPass(deps, log, passAdmit ? { reviewOnly: true, scope: "pause", admit: passAdmit } : { reviewOnly: true, scope: "pause" }));
+                await withLightPassProgress(waits.report, () => deps.sweepLight!(heapHeldLightPass(deps, log,
+                  passAdmit ? { reviewOnly: true, scope: "pause", admit: passAdmit } : { reviewOnly: true, scope: "pause" })));
               } catch (e) {
                 log("daemon.sweep_light.failed", { phase: owner.phase, review_only: true, error: String((e as Error)?.message ?? e) });
               }
             })();
             pausedReviewPass = pass;
-            trackLightPass(deps, "pause", pass, daemonClock.now());
+            trackLightPass(deps, "pause", pass, daemonClock.now(), waits);
             void pass.finally(() => {
               if (pausedReviewPass === pass) pausedReviewPass = undefined;
             });
@@ -4278,25 +4327,33 @@ function startInFlightTicker(
           }
           const running = owner.lightPass;
           if (running) {
-            log("daemon.sweep_light.held", { phase: owner.phase, reason: "pass_in_flight" });
+            // W1-T17033: include every pass when this ticker's pass fills the last slot. The clock can
+            // already own another pass, so describing only `running` would hide the pass that occupied
+            // the first slot and leave the full-slot hold unexplained.
+            const own = daemonLightPasses(deps).get(running);
+            const full = lightPassSlotsFull(deps);
+            const held = full ?? (own ? [own] : undefined);
+            log("daemon.sweep_light.held", { phase: owner.phase, reason: "pass_in_flight",
+              ...(held ? heldLightPassFields(held, daemonClock.now()) : {}) });
             await Promise.race([running, new Promise<void>((resolve) => setImmediate(resolve))]);
             continue;
           }
           const full = lightPassSlotsFull(deps);
           if (full) {
-            log("daemon.sweep_light.held", { phase: owner.phase, reason: "passes_in_flight", running: full });
+            log("daemon.sweep_light.held", { phase: owner.phase, reason: "passes_in_flight", ...heldLightPassFields(full, daemonClock.now()) });
             await new Promise<void>((resolve) => setImmediate(resolve));
             continue;
           }
+          const waits = new LightPassWaits();
           const pass = (async () => {
             try {
-              await deps.sweepLight!(heapHeldLightPass(deps, log, admit ? { reviewOnly: false, admit } : undefined));
+              await withLightPassProgress(waits.report, () => deps.sweepLight!(heapHeldLightPass(deps, log, admit ? { reviewOnly: false, admit } : undefined)));
             } catch (e) {
               log("daemon.sweep_light.failed", { error: String((e as Error)?.message ?? e) });
             }
           })();
           owner.lightPass = pass;
-          trackLightPass(deps, `ticker:${owner.phase}`, pass, daemonClock.now());
+          trackLightPass(deps, `ticker:${owner.phase}`, pass, daemonClock.now(), waits);
           void pass.finally(() => {
             if (owner.lightPass === pass) owner.lightPass = undefined;
           });
@@ -4426,6 +4483,17 @@ async function runGatedSweep(
     const startedAtMs = Date.now();
     const elapsedSinceStart = (): number => Date.now() - startedAtMs;
     let abandoned = false;
+    let overdueReported = false;
+    const reportOverdue = (elapsedMs: number): void => {
+      if (overdueReported) return;
+      overdueReported = true;
+      log("daemon.sweep_overdue", { elapsed_ms: elapsedMs, bound_ms: bound.boundMs,
+        last_step: deps.lastStepBeforeBlock?.() ?? "daemon.sweep.started" });
+    };
+    // A synchronous stall can delay the timer until after the pass settles.
+    const reportLateSettlement = (elapsedMs: number): void => {
+      if (elapsedMs > bound.boundMs) reportOverdue(elapsedMs);
+    };
     const sweepPromise: Promise<SweepCycleOutcome | void | undefined> = Promise.resolve().then(() => deps.sweep!(continueReviewAdmissions));
     // Cleared on settle, never on abandon. Attaching this to the pass promise itself, rather than to the
     // `finally` below, which runs when the await ends, is what keeps the flag true through the
@@ -4437,10 +4505,14 @@ async function runGatedSweep(
         if (!endedEarly) liveness.lastCompletedAtMs = clockFromDateFn(deps.now).now();
       }
       const elapsedMs = elapsedSinceStart();
+      reportLateSettlement(elapsedMs);
       if (!endedEarly) recordSettledSweep(sweepBound, elapsedMs); // W1-T9563: a pass past its bound is still a healthy sample
       log("daemon.sweep.settled", { elapsed_ms: elapsedMs, abandoned, bound_ms: bound.boundMs, bound_basis: bound.basis,
         ...(endedEarly ? { ended_early: true } : {}) });
-    }, () => { if (liveness) liveness.inFlight = false; });
+    }, () => {
+      if (liveness) liveness.inFlight = false;
+      reportLateSettlement(elapsedSinceStart());
+    });
     let timer: ReturnType<typeof setTimeout> | undefined;
     const boundTimer = new Promise<"abandoned">((resolve) => {
       timer = setTimeout(() => resolve("abandoned"), bound.boundMs);
@@ -4450,6 +4522,7 @@ async function runGatedSweep(
       if (winner === "abandoned") {
         abandoned = true;
         const elapsedMs = elapsedSinceStart();
+        reportOverdue(elapsedMs);
         log("daemon.sweep.abandoned", { elapsed_ms: elapsedMs, bound_ms: bound.boundMs, bound_basis: bound.basis, samples: bound.samples });
         // Never leave the real pass's eventual outcome unhandled — it may resolve or throw well after this
         // call has moved on, which the reconciler's shared mutex is what makes safe.
@@ -8490,7 +8563,7 @@ export async function runDaemon(
 
   // W1-T7690: an independent timer prevents due rungs waiting behind dispatch (18+ minutes observed 2026-10-10).
   // The outer call order stays intact; timer and cycle share one single-flight slot per rung.
-  let ledgerCompactionDecision: LedgerCompactionDecision | undefined;
+  let ledgerCompaction: Promise<void> | undefined;
   type RungSteps<R> = Generator<unknown, R, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
   /** Yielded promises preserve outer-cycle await timing; the independent timer drives the same steps. */
   const driveRungSteps = async <R>(steps: RungSteps<R>): Promise<R> => {
@@ -8608,41 +8681,44 @@ export async function runDaemon(
       }
     }
 
-    // W1-T3368: bounded, best-effort corpus-pressure repair; sizing is in `ledger-compaction-rung.ts`.
-    // Preserve the reason from the firing decision; never re-derive it here.
-    ledgerCompactionDecision = undefined;
-    if (deps.checkLedgerCompaction) {
+    // The worker owns the archive pass. Keep its report off the sweep's iteration path and
+    // skip pressure checks while it runs so the hook retains the firing check's corpus key.
+    if (deps.checkLedgerCompaction && !ledgerCompaction) {
+      let decision: LedgerCompactionDecision | undefined;
       try {
-        ledgerCompactionDecision = deps.checkLedgerCompaction();
+        decision = deps.checkLedgerCompaction();
       } catch (e) {
         log("ledger_compaction.check_failed", { error: String((e as Error)?.message ?? e) });
       }
-      if (ledgerCompactionDecision?.fire) {
-        log("ledger_compaction.fired", { reason: ledgerCompactionDecision.reason });
-        if (deps.runLedgerCompaction) {
-          try {
-            const outcome = (yield deps.runLedgerCompaction()) as Awaited<ReturnType<NonNullable<typeof deps.runLedgerCompaction>>>;
-            if (outcome === undefined) {
-              // No eligible archive is a result, not a failure; keep it distinct from a broken run.
-              log("ledger_compaction.nothing_eligible", { reason: ledgerCompactionDecision.reason });
-            } else {
-              log("ledger_compaction.ran", {
-                reason: ledgerCompactionDecision.reason,
-                source_count: outcome.sourceCount,
-                rows_written: outcome.rowsWritten,
-                duplicates_collapsed: outcome.duplicatesCollapsed,
-                archive_name: outcome.archiveName,
-              });
+      if (decision?.fire) {
+        const { reason } = decision;
+        log("ledger_compaction.fired", { reason });
+        const compact = deps.runLedgerCompaction;
+        if (compact) {
+          ledgerCompaction = (async () => {
+            try {
+              const outcome = await compact();
+              if (outcome === undefined) {
+                log("ledger_compaction.nothing_eligible", { reason });
+              } else {
+                log("ledger_compaction.ran", {
+                  reason,
+                  source_count: outcome.sourceCount,
+                  rows_written: outcome.rowsWritten,
+                  duplicates_collapsed: outcome.duplicatesCollapsed,
+                  archive_name: outcome.archiveName,
+                });
+              }
+            } catch (e) {
+              log("ledger_compaction.run_failed", { reason, error: String((e as Error)?.message ?? e) });
             }
-          } catch (e) {
-            log("ledger_compaction.run_failed", {
-              reason: ledgerCompactionDecision.reason,
-              error: String((e as Error)?.message ?? e),
-            });
-          }
+          })();
+          const clear = (): void => { ledgerCompaction = undefined; };
+          void ledgerCompaction.then(clear, clear);
+          if (!deps.sweep) yield ledgerCompaction;
         }
-      } else if (ledgerCompactionDecision) {
-        log("ledger_compaction.skipped", { reason: ledgerCompactionDecision.reason });
+      } else if (decision) {
+        log("ledger_compaction.skipped", { reason: decision.reason });
       }
     }
 
@@ -9258,9 +9334,8 @@ export async function runDaemon(
     daemonClock.now() - lastAutoTriageRunAtMs >= autoTriageRearmMs ? lastAutoTriageSignals : undefined;
   // Timer starts spending rungs only after this cycle passes headroom, cost, and WIP governors.
   let spendGatesOpen = false;
-  /** W1-T9321: the debts a gated tick left. The sweeps read nothing the rungs decide; the retro and auto-triage spend,
-   *  so they wait for the spend gates, and the retro follows this firing's read-only rungs, whose compaction decision
-   *  carries the ledger-pressure deferral it honours. */
+  /** W1-T9321: the debts a gated tick left. Retro and auto-triage wait for the spend gates, and the retro follows
+   *  this firing's read-only rungs. */
   const payOwedCadences = (readOnly: Promise<unknown>): Promise<unknown>[] => {
     const paid: Promise<unknown>[] = [];
     if (tickSweeps.owed()) paid.push(tickSweeps.run());
@@ -9686,10 +9761,11 @@ export async function runDaemon(
       void deps.claimSweepSettled?.then(claimSweepDone, claimSweepDone);
       const claimSweepWait = deps.claimSweepSettled?.then(claimSweepDone, claimSweepDone);
       const waitForClaimSweep = async () => { await claimSweepWait; };
+      const bootWaits = new LightPassWaits();
       const bootPass = (async () => {
         try {
-          await deps.sweepLight?.(heapHeldLightPass(deps, log,
-            { reviewOnly: true, scope: "boot", claimSweepPending: () => claimSweepPending, waitForClaimSweep }));
+          await withLightPassProgress(bootWaits.report, () => deps.sweepLight?.(heapHeldLightPass(deps, log,
+            { reviewOnly: true, scope: "boot", claimSweepPending: () => claimSweepPending, waitForClaimSweep })));
         } catch (e) {
           log("daemon.sweep_light.failed", { phase: "boot", error: String((e as Error)?.message ?? e) });
         } finally {
@@ -9698,7 +9774,7 @@ export async function runDaemon(
         }
       })();
       // W1-T17016: the boot review pass holds one of the daemon's light-pass slots while it runs.
-      if (deps.sweepLight) trackLightPass(deps, "boot", bootPass, daemonClock.now());
+      if (deps.sweepLight) trackLightPass(deps, "boot", bootPass, daemonClock.now(), bootWaits);
     }
 
     // The level-triggered PR-pipeline reconciler, once per iteration: re-derive every open PR's disposition
@@ -9859,13 +9935,14 @@ export async function runDaemon(
         });
         const full = lightPassSlotsFull(deps);
         if (full) {
-          log("daemon.sweep_light.held", { phase: "idle", reason: "passes_in_flight", running: full });
+          log("daemon.sweep_light.held", { phase: "idle", reason: "passes_in_flight", ...heldLightPassFields(full, daemonClock.now()) });
         } else {
           try {
             await pulseStage.during("idle_light_pass", daemonClock.now(), async () => {
+              const waits = new LightPassWaits();
               await trackLightPass(deps, "idle", (async () => {
-                await deps.sweepLight!(heapHeldLightPass(deps, log, { reviewOnly: true, scope: "idle" }));
-              })(), daemonClock.now());
+                await withLightPassProgress(waits.report, () => deps.sweepLight!(heapHeldLightPass(deps, log, { reviewOnly: true, scope: "idle" })));
+              })(), daemonClock.now(), waits);
             });
           } catch (e) {
             log("daemon.sweep_light.failed", { phase: "idle", error: String((e as Error)?.message ?? e) });
