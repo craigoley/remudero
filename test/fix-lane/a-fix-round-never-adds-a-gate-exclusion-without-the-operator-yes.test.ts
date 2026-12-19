@@ -289,6 +289,30 @@ test("an unreadable round diff refuses even ordinary source changes", async () =
   assert.match(result!.detail, /cannot verify/);
 });
 
+test("an unreadable census map refuses with the affected file and parse error", async t => {
+  const fixture = gitRepo({ kind: "w1-t14449-unreadable-map" });
+  t.after(() => fixture.cleanup());
+  const file = "test/fix-lane/broken-exempt-map.test.ts";
+  const path = join(fixture.dir, file);
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, 'const EXEMPT: Record<string, string> = { "existing": "receipt" };\n');
+  fixture.git("add", file);
+  fixture.git("commit", "-m", "test: seed readable map");
+  const start = fixture.git("rev-parse", "HEAD");
+  writeFileSync(path, 'const EXEMPT: Record<string, string> = { "added": ;\n');
+  fixture.git("add", file);
+  fixture.git("commit", "-m", "test: add malformed map");
+  const head = fixture.git("rev-parse", "HEAD");
+
+  const refusal = await gateLooseningRefusal({ worktree: fixture.dir, roundStartSha: start, head,
+    git: hostWorktreeGitAsync, conversation: async () => readable, grantedPaths: async () => [] });
+
+  assert.equal(refusal?.reason, "gate-diff-unreadable");
+  assert.deepEqual(refusal?.files, [file]);
+  assert.match(refusal?.error ?? "", /SyntaxError|Unexpected token|Unexpected character/);
+  assert.match(refusal?.detail ?? "", /cannot verify census maps/);
+});
+
 test("a candidate that is no commit in a readable checkout cannot be pushed, so the guard leaves it unjudged and says so", async t => {
   const fixture = gitRepo({ kind: "w1-t14449-no-commit" });
   t.after(() => fixture.cleanup());
