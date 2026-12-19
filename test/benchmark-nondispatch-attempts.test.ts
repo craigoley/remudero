@@ -172,7 +172,29 @@ test("codex subscription cost and token placeholders remain unknown while measur
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
-test("malformed fallback and final resource envelopes remain named unknown without changing worker flow", async () => {
+const resourceGapKeys = [
+  "served_model_unavailable_reason", "billing_mode_unavailable_reason", "cost_unavailable_reason",
+  "turns_unreported_reason", "model_steps_unreported_reason",
+  "uncached_input_tokens_unreported_reason", "cached_input_tokens_unreported_reason",
+];
+
+function assertResourceGaps(row: Record<string, unknown>): void {
+  const reason = "worker-result-fields-unavailable";
+  assert.equal(row.benchmark_run_unavailable_reason, reason);
+  for (const field of resourceGapKeys) assert.equal(row[field], reason, field);
+  for (const field of ["served_model", "billing_mode", "turns", "model_steps", "uncached_input_tokens",
+    "cached_input_tokens", "tokens", "total_cost_usd", "notional_cost_usd"]) {
+    assert.equal(Object.hasOwn(row, field), false, field);
+  }
+}
+
+test("benchmarkResourceGapFields names every count gap as the reason and never a zero", async () => {
+  const { benchmarkResourceGapFields } = await import("#src/lib/benchmark-run.js");
+  const reason = "resource-test-reason";
+  assert.deepEqual(benchmarkResourceGapFields(reason), Object.fromEntries(resourceGapKeys.map((field) => [field, reason])));
+});
+
+test("a fallback resource fault names each count gap on its worker.attempt row", async () => {
   const root = mkdtempSync(join(tmpdir(), "rmd-benchmark-malformed-resource-"));
   const broken = { ...result("cash", "cash-a", "a1"), tokens: undefined } as unknown as WorkerResult;
   const logged: string[] = [];
@@ -188,12 +210,37 @@ test("malformed fallback and final resource envelopes remain named unknown witho
     assert.equal(await benchmarkNonDispatchSpawn("review", raw)(args(root)), broken);
     const attempts = rows(root).filter((entry) => entry.step === "worker.attempt");
     assert.equal(attempts.length, 1, "the same malformed terminal envelope is retained once");
-    assert.ok(attempts.every((entry) => entry.benchmark_run_unavailable_reason === "worker-result-fields-unavailable"));
-    assert.ok(attempts.every((entry) => entry.total_cost_usd === undefined && entry.tokens === undefined));
+    assert.equal(attempts[0]!.worker_failure, "deployment-absent");
+    assertResourceGaps(attempts[0]!);
     assert.equal(logged.filter((line) => line.includes("benchmark.non_dispatch_resource_unavailable")).length, 2);
     assert.ok(logged.every((line) => line.includes('"error_class":"TypeError"')
       && !line.includes("sensitive-prompt-sentinel")), "only a bounded error class is logged");
   } finally { console.error = originalError; rmSync(root, { recursive: true, force: true }); }
+});
+
+test("a final resource fault names each count gap on its worker.attempt row", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "rmd-benchmark-final-resource-"));
+  const selected = assignment("final-assignment", "codex", "codex-a");
+  const broken = Object.defineProperty(result("codex", "codex-a", selected.id), "tokens", {
+    get: () => { throw new TypeError("private usage failure"); },
+  });
+  const warn = t.mock.method(console, "error", () => {});
+  try {
+    const raw: typeof spawnWorker = async (input) => {
+      input.onSelectionAssignment?.(selected);
+      return broken;
+    };
+    assert.equal(await benchmarkNonDispatchSpawn("review", raw)(args(root)), broken);
+    const attempts = rows(root).filter((entry) => entry.step === "worker.attempt");
+    assert.equal(attempts.length, 1);
+    assert.equal(attempts[0]!.selection_assignment_id, selected.id);
+    assert.equal(attempts[0]!.success, true);
+    assertResourceGaps(attempts[0]!);
+    assert.deepEqual(warn.mock.calls.map((call) => JSON.parse(String(call.arguments[0]))), [{
+      event: "benchmark.non_dispatch_resource_unavailable", lane: "review",
+      reason: "worker-result-fields-unavailable", error_class: "TypeError",
+    }]);
+  } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
 test("non-dispatch benchmark attempts separate fallback calls from task outcomes", async () => {
