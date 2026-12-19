@@ -161,7 +161,7 @@ test("two proposals whose independent mints both land on the SAME floor (the P34
     { fragmentYaml: P34_STYLE_FRAGMENT, stampLine: P34_STYLE_STAMP },
     { mint: sameStaleMint, reserveBlock: (startId, count) => reserveTaskIdBlock(startId, count, dir, { info: { purpose: "P34" } }) },
   );
-  const declared = "  design: |\n    NO-INVARIANTS: the fixture drafts new tasks only; no prior behavior changes.\n";
+  const declared = "  type: implement\n  design: |\n    NO-INVARIANTS: the fixture drafts new tasks only; no prior behavior changes.\n";
   const p37Fragment = `- id: NEW-1\n  title: p37 task one\n  repo: remudero\n${declared}- id: NEW-2\n  title: p37 task two\n  repo: remudero\n${declared}`;
   const p37 = materializeDraftTaskIds(
     { fragmentYaml: p37Fragment, stampLine: "- P37 (plan) — RATIFIED 2026-08-03 -> NEW-1/NEW-2." },
