@@ -21,6 +21,7 @@ import { treeFfSafe } from "./deployer.js";
  * clean-but-diverged never mutates and refuses with the exact remedy (`git pull --ff-only`) so
  * the caller exits non-zero; {@link SELF_SYNC_GUARD_ENV} = `"1"` skips the whole check, not even
  * a fetch, so a re-exec's child can never recurse into a second attempt.
+ * A clean detached checkout can run across an immaterial advance without updating refs.
  *
  * Degraded, not refused, on a fetch/rev-parse failure: a network hiccup must never block a
  * best-effort UX check like `rmd --help`, unlike the fail-closed plan-dispatch gate
@@ -120,8 +121,8 @@ export interface SelfSyncDeps {
   recentFetchFallback?: boolean; // W1-T6033: the reviewer opts in; the daemon's per-tick read would only wait twice
   clock?: Clock; // W1-T6033: the clock a recent-fetch ref's age is read against; defaults to `systemClock`
   /**
-   * W1-T486: one ledger-shaped line per distinct refusal reason per process, no-op by default.
-   * Carries `reason` and the two shas already in `warn()`'s message, plus a dirty-path `count`
+   * Ledger sink for refusals and detached admission, no-op by default.
+   * Carries `reason` and both commit SHAs, plus a dirty-path `count`
    * for `reason: "dirty"` — never the paths themselves (can hold customer/credential material).
    * Why not a real ledger here: `loadConfig()` pulls in `resolveClaudeBin()`, which throws where
    * no claude binary exists. docs/forensics/self-sync.md#selfsyncdepslog.
@@ -133,6 +134,7 @@ export type SelfSyncResult =
   | { status: "guarded" }
   | { status: "degraded"; reason: string }
   | { status: "up-to-date" }
+  | { status: "immaterial-detached" }
   | { status: "synced"; oldSha: string; newSha: string }
   | { status: "refused"; reason: "dirty" | "diverged" | "off-main"; message: string }
   /**
@@ -180,8 +182,7 @@ export function testRunnerOnItsOwnCheckout(repoDir: string, env: NodeJS.ProcessE
 
 /**
  * The W1-T79 entry-point freshness check. Compares local HEAD to `origin/main` in `repoDir`
- * and reacts per the contract in the module doc above; read-only except on `"synced"` (a real
- * ff-merge + reexec).
+ * and reacts per the contract above. Detached checks can fetch commit objects without moving refs.
  *
  * @param env   Injectable process environment (production passes `process.env`); the loop guard
  *              also reads the real `process.env` regardless — see {@link alreadySelfSynced}.
@@ -213,9 +214,14 @@ export function checkCliFreshness(
   const reexec = deps.reexec ?? (() => defaultReexec(env));
   const log = deps.log ?? (() => {});
 
+  const detached = currentBranch(git) === null;
+  let detachedOriginSha: string | undefined;
   try {
-    // The freshness refspec updates only origin/main, never the working tree or local branches.
-    fetchOriginRetryingRefLock(git, undefined, undefined, "main");
+    if (detached) {
+      detachedOriginSha = readDetachedOriginMain(git);
+    } else {
+      fetchOriginRetryingRefLock(git, undefined, undefined, "main");
+    }
   } catch (err) {
     return { status: "degraded", reason: `git fetch origin failed in ${repoDir}: ${String(err)}` };
   }
@@ -224,7 +230,7 @@ export function checkCliFreshness(
   let originSha: string;
   try {
     headSha = git(["rev-parse", "HEAD"]).trim();
-    originSha = git(["rev-parse", "origin/main"]).trim();
+    originSha = detachedOriginSha ?? git(["rev-parse", "origin/main"]).trim();
   } catch (err) {
     return { status: "degraded", reason: `could not resolve HEAD/origin/main in ${repoDir}: ${String(err)}` };
   }
@@ -254,8 +260,12 @@ export function checkCliFreshness(
 
   // Read raw, not trimmed: porcelain's status column can start with a leading space, and
   // trimming the whole blob before splitting would shift every `slice(3)` path parse by one.
-  const porcelainRaw = git(["status", "--porcelain"]);
-  if (porcelainRaw.trim().length > 0) {
+  const porcelainRaw = git(detached
+    ? ["status", "--porcelain", "--untracked-files=normal", "--ignore-submodules=none"]
+    : ["status", "--porcelain"]);
+  const dirty = porcelainRaw.trim().length > 0;
+  const detachedRange = `${headSha}..${originSha}`;
+  if (dirty) {
     // W1-T446: scoped to the incoming diff, not every dirty path — a dirty file the incoming
     // fast-forward would never touch is not a hazard. Same intersect predicate (`treeFfSafe`)
     // the deploy supervisor already uses; the diff is read locally, no second fetch.
@@ -264,7 +274,10 @@ export function checkCliFreshness(
       .split("\n")
       .map((line) => line.slice(3).trim())
       .filter(Boolean);
-    const incomingFiles = git(["diff", "--name-only", "HEAD..origin/main"])
+    const diff = detached
+      ? readDetachedDiff(git, detachedRange) ?? ""
+      : git(["diff", "--name-only", "HEAD..origin/main"]);
+    const incomingFiles = diff
       .split("\n")
       .map((line) => line.trim())
       .filter(Boolean);
@@ -297,7 +310,7 @@ export function checkCliFreshness(
   // never mutate, never merge or rebase on the operator's behalf.
   let ffPossible = true;
   try {
-    git(["merge-base", "--is-ancestor", "HEAD", "origin/main"]);
+    git(["merge-base", "--is-ancestor", ...(detached ? [headSha, originSha] : ["HEAD", "origin/main"])]);
   } catch {
     ffPossible = false;
   }
@@ -314,14 +327,22 @@ export function checkCliFreshness(
     return { status: "refused", reason: "diverged", message };
   }
 
-  // W1-T445: the ref this would move must be `main` — the refusals above protect the working
-  // tree and history, none protects the ref itself, so a worktree's own branch could otherwise
-  // get fast-forwarded from under its task (observed once). A detached HEAD also refuses: this
-  // repo cuts one for base-side comparisons, and silently advancing it would turn a base-vs-head
-  // diff into head-vs-head. Why: docs/forensics/self-sync.md#the-w1-t445-branch-guard.
-  const branch = currentBranch(git);
+  if (detached && !dirty) {
+    // NUL delimiters preserve literal paths. Disable rename detection so a move out of src/
+    // still reports the removed source path.
+    const changedPaths = readDetachedDiff(git, detachedRange, [
+      "--no-renames", "--ignore-submodules=none", "-z",
+    ])?.replace(/\0$/, "").split("\0");
+    if (changedPaths && !advanceIsMaterial(changedPaths) && !advanceMeetsCliClosureDomain(changedPaths)) {
+      log("self_sync", { reason: "immaterial-detached", old_sha: headSha, new_sha: originSha });
+      return { status: "immaterial-detached" };
+    }
+  }
+
+  // W1-T445: only main can fast-forward. Recheck the branch before merging a named checkout.
+  const branch = detached ? null : currentBranch(git);
   if (branch !== "main") {
-    const where = branch === undefined ? "a DETACHED HEAD" : `branch \`${branch}\``;
+    const where = branch == null ? "a DETACHED HEAD" : `branch \`${branch}\``;
     const message =
       `rmd is behind origin/main (${shortSha(headSha)}..${shortSha(originSha)}) but this checkout is ` +
       `on ${where}, not \`main\` -- refusing to auto-sync (never moving a ref that is not main). ` +
@@ -349,23 +370,39 @@ function shortSha(sha: string): string {
   return sha.slice(0, 7);
 }
 
-/**
- * The branch HEAD points at, or `undefined` for a detached HEAD. `git symbolic-ref --short -q
- * HEAD` answers this without guessing; `rev-parse --abbrev-ref HEAD` was rejected because on a
- * detached HEAD it prints the literal string `HEAD`, a plausible-looking name for a state with
- * no branch at all — `-q` exits 1 there instead and stays off stderr.
- *
- * A git failure and a detached HEAD both return `undefined` here, which is correct only because
- * the caller treats "not provably on main" as refuse — the fail-closed direction. Falsifier: a
- * reader that fails to answer must never license the mutation (W1-T119).
- */
-function currentBranch(git: GitRunner): string | undefined {
+function readDetachedOriginMain(git: GitRunner): string {
+  const remote = git(["ls-remote", "--exit-code", "origin", "refs/heads/main"]).trim();
+  const match = /^([a-f0-9]{40}|[a-f0-9]{64})\trefs\/heads\/main$/.exec(remote);
+  if (!match) throw new Error("ls-remote returned no unambiguous main ref");
+  const sha = match[1];
   try {
-    // No empty-string guard: `symbolic-ref -q` always prints a ref name on success, and the
-    // detached case is the non-zero exit handled below.
-    return git(["symbolic-ref", "--short", "-q", "HEAD"]).trim();
+    git(["rev-parse", "--verify", "--quiet", `${sha}^{commit}`]);
   } catch {
+    // Fetch only the advertised object and leave even the tracking ref and FETCH_HEAD alone.
+    git(["fetch", "--quiet", "--no-tags", "--no-prune", "--no-prune-tags", "--no-recurse-submodules",
+      "--no-auto-maintenance", "--no-write-fetch-head", "--refmap=", "origin", sha]);
+  }
+  return sha;
+}
+
+function readDetachedDiff(git: GitRunner, range: string, options: string[] = []): string | undefined {
+  try {
+    return git(["diff", "--name-only", ...options, range, "--"]);
+  } catch {
+    // An unreadable advance cannot qualify for detached admission.
     return undefined;
+  }
+}
+
+/**
+ * `symbolic-ref -q` exits 1 for detached HEAD. Keep an unreadable branch distinct so it cannot
+ * qualify for detached admission or for a fast-forward (W1-T119).
+ */
+function currentBranch(git: GitRunner): string | null | undefined {
+  try {
+    return git(["symbolic-ref", "--short", "-q", "HEAD"]).trim();
+  } catch (err) {
+    return (err as { status?: number } | null)?.status === 1 ? null : undefined;
   }
 }
 
@@ -555,6 +592,26 @@ export const MATERIAL_ADVANCE_PATHS = ["src/", "bin/", "package.json", "package-
  * A needless restart costs a boot; a skipped one leaves the daemon reasoning with code it cannot
  * account for, indefinitely. The costs are not symmetric, so the uncertain case takes the cheap side.
  */
+/**
+ * W1-T14492: every path the import-closure reader (daemon-closure.ts) can count, for any entry:
+ * its roots, root files and the `openapi`/`packages` literals its edge pattern names. The daemon
+ * judges an advance against its read closure (`behindIsMaterial`); the CLI cannot read its own
+ * here (that reader is async, and importing it closes a cycle through affected-suites.ts). So a
+ * detached CLI runs past an advance only when no path could be in ANY closure: a scripts/ module
+ * src/ imports is prefix-immaterial yet loaded code. Parity with the reader's constants is pinned
+ * in test/self-sync-branch-guard.test.ts.
+ */
+export const CLI_CLOSURE_DOMAIN = [
+  "src/", "scripts/", "bin/", "openapi/", "packages/", "package.json", "package-lock.json", "tsconfig.json",
+] as const;
+
+function advanceMeetsCliClosureDomain(changedPaths: readonly string[]): boolean {
+  return changedPaths.some((raw) => {
+    const path = raw.trim();
+    return CLI_CLOSURE_DOMAIN.some((root) => (root.endsWith("/") ? path.startsWith(root) : path === root));
+  });
+}
+
 export function advanceIsMaterial(changedPaths: readonly string[] | undefined): boolean {
   if (!changedPaths || changedPaths.length === 0) return true;
   return changedPaths.some((raw) => {
@@ -752,8 +809,8 @@ function assessFetchedService(repoDir: string, git: GitRunner): ServiceFreshness
 
 /**
  * The service freshness adapter behind `DaemonDeps.checkFreshness`.
- * Not {@link checkCliFreshness}, which cannot answer this on a container — it refuses a detached
- * HEAD (how the daemon boots) with no sha pair, and it mutates, which a daemon must never do.
+ * {@link checkCliFreshness} can fast-forward and re-exec on main. The daemon assesses the
+ * advance so its supervisor can decide when to restart it.
  *
  * Unassessed and dirty trees never trigger a restart: entrypoint.sh refuses to sync dirty trees.
  * A material dirty advance still reports behind evidence, so its age counts when it becomes clean.
