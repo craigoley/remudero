@@ -32,7 +32,7 @@ import { bearerTokenId } from "./panel-actions.js";
 import type { LastSeenStore } from "./last-seen.js";
 import { buildRecapEvents, type RecapEvent } from "./recap.js";
 import { computeGlanceSpend, type GlanceSpend } from "./glance.js";
-import { readLedgerDayRows } from "./ledger-day-rows.js";
+import { readLedgerDayRows, readLedgerWeekRows } from "./ledger-day-rows.js";
 import { dirname } from "node:path";
 import {
   FIX_DEFERRED_REVIEW_IN_FLIGHT_STEP, REVIEW_HELD_PASS_STEPS, REVIEW_RUN_SETTLED_STEPS,
@@ -167,8 +167,8 @@ interface BoardComputeOptions {
   projectCatalog?: (deps: BoardDeps, catalog: BoardCatalogContext) => Map<string, StatusProjection>;
   /** W1-T14410: called after each part (project, rows, sections, queue), so a caller can time the parts. */
   lap?: (part: string) => void;
-  /** W1-T14632: `deps.readLedger` is the snapshot cache's live tail, not a caller's own rows, so today's spend is
-   *  read from every rotation of the day as with the default reader. */
+  /** W1-T14632/W1-T14650: `deps.readLedger` is the snapshot cache's live tail, not a caller's own rows, so today's
+   *  and the week's spend are read from every rotation of their window as with the default reader. */
   readsLiveTail?: boolean;
 }
 
@@ -418,11 +418,13 @@ function derivePrQueue(
   return { complete: true, rows };
 }
 
-/** W1-T14632: the glance spend, today's figure read from every rotation of the day when the snapshot read the live
- *  ledger itself (the default reader or the cache's tail); a caller injecting `readLedger` keeps its rows' figure. */
+/** W1-T14632/W1-T14650: the glance spend, today's and the week's figures read from every rotation of their window
+ *  when the snapshot read the live ledger itself (the default reader or the cache's tail); a caller injecting
+ *  `readLedger` keeps its rows' figures. */
 function glanceSpendFor(deps: BoardDeps, lines: ReadonlyArray<Record<string, unknown>>, nowMs: number, readsLiveTail: boolean): GlanceSpend {
   if (deps.readLedger !== undefined && !readsLiveTail) return computeGlanceSpend(lines, nowMs);
-  return computeGlanceSpend(lines, nowMs, readLedgerDayRows(dirname(deps.ledgerPath), nowMs).rows);
+  const stateDir = dirname(deps.ledgerPath);
+  return computeGlanceSpend(lines, nowMs, readLedgerDayRows(stateDir, nowMs).rows, readLedgerWeekRows(stateDir, nowMs).rows);
 }
 
 /** Join projectPlan's unchanged merge-state projections with plan title/risk and ledger

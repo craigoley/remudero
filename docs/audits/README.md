@@ -68,6 +68,8 @@ The W1-T15353 ec62f523aa77cb950411aa3264788db4eb902fd0 task record is in the pri
 `craigoley/remudero-ops`, under `plan/tasks.d/`; its verified source head is
 [`ec62f523aa77cb950411aa3264788db4eb902fd0`](https://github.com/craigoley/remudero/commit/ec62f523aa77cb950411aa3264788db4eb902fd0).
 
+W1-T15353 shard filename: W1-T15353-locate-the-record-of-the-cpupsilowpct-calm-line-task-and-write-where-its.yaml
+
 ## W1-T11274 record locator
 
 W1-T11274 has no shard under `plan/tasks.d/` and no entry in `plan/tasks.yaml`, `MASTER-PLAN.md`,
