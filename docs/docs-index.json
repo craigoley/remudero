@@ -1952,6 +1952,12 @@
       "grepHint": "Compare the three CI failures for W1-T16473 against its task specification"
     },
     {
+      "path": "docs/research/w1-t17182-authoritative-task-record.md",
+      "title": "W1-T17182 authoritative task record",
+      "summary": "W1-T17182 lookup result: Located in `craigoley/remudero-ops`, at inspected commit ref `d955b48ca33e5be8607271ffbeaf49da60b74133`.",
+      "grepHint": "W1-T17182 authoritative task record"
+    },
+    {
       "path": "docs/research/w1-t9071-sandbox-recycle-action-failure.md",
       "title": "W1-T9071 sessions-action test failure in the sandbox",
       "summary": "CAUSE: `rsync` was missing from the sandbox's `PATH`. The action printed `codex-sessions-to-data-disk: FAILED: copy into <fixture>/data-disk/codex-sessions` an…",
