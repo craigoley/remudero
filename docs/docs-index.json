@@ -278,6 +278,12 @@
       "grepHint": "W1-T17015 authoritative record search"
     },
     {
+      "path": "docs/audits/wider-gate-stall-replay.md",
+      "title": "Replay the stall and close-candidate steps over both halves of the trailing window from the staged extract",
+      "summary": "The staged seven-day ledger extract contains 150 selected rows across 106 distinct PR numbers.",
+      "grepHint": "Replay the stall and close-candidate steps over both halves of the trailing window from the staged extract"
+    },
+    {
       "path": "docs/audits/worktree-base-provisioning-2026-09.md",
       "title": "Worktree base provisioning — a read-only forensic pass (2026-09-02)",
       "summary": "Scope: W1-T2625. Read-only. No source changed. The trigger is the follow-up harvest from run",
