@@ -536,6 +536,7 @@ export async function claimReviewDecision(opts: {
  * parse error = authoring; prose-no-match = zero candidates (W1-T161/#349); exec-error = throw/timeout;
  * runner-absent = missing local tool; runtime-broken = only failing test is the file (W1-T1077);
  * incomplete-run = results without duration summary (W1-T2740); cwd-missing = deleted checkout (W1-T7822);
+ * node-refused = node rejected the run's argv before any test ran, naming why on stderr (W1-T17454);
  * no-exec-context = no head checkout. Forward references are head-absent shard declarations
  * ({@link shardDeclaredFilesInDiff}), or unchanged filing targets ({@link FILING_FORWARD_ADVISORY}). */
 export type ProofSkipReason =
@@ -546,6 +547,7 @@ export type ProofSkipReason =
   | "runtime-broken"
   | "cannot-load"
   | "incomplete-run"
+  | "node-refused"
   | "runner-absent"
   | "cwd-missing"
   | "no-exec-context"
@@ -1447,6 +1449,8 @@ const TEST_GLOB = "test/**/*.test.ts";
  *  execWhitelistedProof} pins to the PR-head checkout; must sort AFTER `--import tsx`. TRAP: omitted, the executor
  *  leaked one OS-tmpdir dir per fixture and ENOSPC-crash-looped the daemon (plan/feedback/fb-1785807201821-e4c9dc.yaml). */
 const TMP_HYGIENE_IMPORT = "./test/setup/tmp-hygiene.ts";
+/** node's test name filter flag, written by {@link nameFilterArgs}. */
+const NAME_FILTER_FLAG = "--test-name-pattern";
 
 /** True when a proof's TEXT is written in a recognised house dialect — meant to be executed (`grep:`/`unit test:`,
  *  W1-T72) or an on-the-record declaration that no execution will occur (`demonstration:`, W1-T277). Independent of
@@ -2067,8 +2071,7 @@ function parseTestTarget(body: string, target?: SuiteRegistryTarget, encodedFile
         "tsx",
         "--import",
         TMP_HYGIENE_IMPORT,
-        "--test-name-pattern",
-        escapeRegExp(trimmed),
+        ...nameFilterArgs(escapeRegExp(trimmed)),
         TEST_GLOB,
       ],
       label: trimmed,
@@ -2091,6 +2094,22 @@ function parseTestTarget(body: string, target?: SuiteRegistryTarget, encodedFile
   // config: the target's own checkout-local pinned Vitest resolves its config the ordinary way.
   args.push("-t", trimmed, soleRoot.root);
   return { kind: "test", command: "node", args, label: trimmed, runner: "vitest", nameFiltered: true };
+}
+
+/** node's name filter for `pattern`. A pattern starting with a dash rides in ONE argv value (W1-T17454): passed as its
+ *  own value node reads it as an option and refuses the whole run ("node: --test-name-pattern requires an argument",
+ *  exit 9, nothing run, MEASURED on node 24.24.0). Every other pattern keeps the two-value form, so its argv is
+ *  unchanged. */
+function nameFilterArgs(pattern: string): string[] {
+  return pattern.startsWith("-") ? [`${NAME_FILTER_FLAG}=${pattern}`] : [NAME_FILTER_FLAG, pattern];
+}
+
+/** `args` without its node name filter, in either form {@link nameFilterArgs} writes, so a reader of the argv's test
+ *  files never takes the filter's value for a file. */
+function withoutNameFilter(args: readonly string[]): readonly string[] {
+  const at = args.findIndex((arg) => arg === NAME_FILTER_FLAG || arg.startsWith(`${NAME_FILTER_FLAG}=`));
+  if (at < 0) return args;
+  return [...args.slice(0, at), ...args.slice(at + (args[at] === NAME_FILTER_FLAG ? 2 : 1))];
 }
 
 function encodedTestFileProof(path: string): string {
@@ -4238,9 +4257,7 @@ function withProofJudge(whitelisted: WhitelistedProof, args: readonly string[], 
   if (whitelisted.kind !== "test" || whitelisted.runner === "vitest" || !args.includes("--test")) return args;
   const judge = loadProofJudge();
   const judged = judge.hasInlineJudge(args) ? [...args] : judge.judgedNodeTestArgs(args, judge.inlineJudgedArgs());
-  const patternAt = judged.indexOf("--test-name-pattern");
-  const fileArgs = patternAt < 0 ? judged : [...judged.slice(0, patternAt), ...judged.slice(patternAt + 2)];
-  const files = resolvedFiles?.length ? resolvedFiles : judge.testFilesInArgv(fileArgs, cwd);
+  const files = resolvedFiles?.length ? resolvedFiles : judge.testFilesInArgv(withoutNameFilter(judged), cwd);
   return proofTestRunnerArgs(judged, cwd, files);
 }
 
@@ -4263,8 +4280,7 @@ function splitProofOutput(args: readonly string[], raw: string): { stdout: strin
 function unfinishedProofRun(args: readonly string[], cwd: string, tallyText: string, expectedFiles?: readonly string[]): string | undefined {
   const judge = loadProofJudge();
   if (!judge.hasInlineJudge(args) || args.includes(TEST_GLOB)) return undefined;
-  const at = args.indexOf("--test-name-pattern");
-  const files = expectedFiles ?? judge.testFilesInArgv(at < 0 ? args : [...args.slice(0, at), ...args.slice(at + 2)], cwd);
+  const files = expectedFiles ?? judge.testFilesInArgv(withoutNameFilter(args), cwd);
   const verdict = judge.judgeRun(files, { status: 0, pool: false, root: cwd, tallyText });
   return verdict.complete ? undefined : judge.describeJudgedRun("proof", verdict, { prefix: "test-judge" });
 }
@@ -4774,6 +4790,20 @@ class NameFilteredProofIncompleteRunError extends RmdError {
   }
 }
 
+/** A name-filtered run node refused before any test ran (W1-T17454): its stdout is empty and its stderr names why. The
+ *  proof could not start, so it is neither a verdict nor a run cut short under load. */
+class NodeRefusedProofRunError extends RmdError {
+  constructor(readonly nodeMessage: string) {
+    super("usage", GENERIC_EXIT_CODE, `node refused the name-filtered proof run before any test ran: ${nodeMessage}`);
+  }
+}
+
+/** node's own refusal line (`node: <why>`) when the run wrote nothing to stdout, else `undefined`. */
+function nodeRefusal(stdout: string, stderr: string): string | undefined {
+  if (stdout.trim() !== "") return undefined;
+  return stderr.split("\n").find((line) => line.startsWith("node: "))?.trim().slice(0, 240);
+}
+
 /** Read a name-filtered run's TAP stdout for the verdict of the REAL (non-file-wrapper) subtests it matched,
  * independent of the process exit code. Zero real matches on a COMPLETED run ⇒ "fail" (W1-T72's guard: a named test
  * absent from the head is unmet, never a silent pass via the trivial "0 children ⇒ ok" wrapper). Zero real matches on
@@ -4799,6 +4829,8 @@ export function nameFilteredOutcome(stdout: string, stderr = ""): ProofResult {
   }
   if (!matched) {
     if (!hasFinalSummary(stdout)) {
+      const refusal = nodeRefusal(stdout, stderr);
+      if (refusal !== undefined) throw new NodeRefusedProofRunError(refusal);
       throw new NameFilteredProofIncompleteRunError(
         "name-filtered proof run was truncated before its trailing summary (proof timeout) — " +
           "inconclusive, not evidence the named test is missing",
@@ -5637,6 +5669,12 @@ export function judgeCriterion(
           } else if (e instanceof NameFilteredProofIncompleteRunError) {
             proofSkip = "incomplete-run";
             inconclusiveUnderLoad(e.message);
+          } else if (e instanceof NodeRefusedProofRunError) {
+            // W1-T17454: node refused the argv, so nothing ran and host load explains nothing; met keeps the keyword floor.
+            proofExec = "exec_error";
+            proofSkip = "node-refused";
+            reason = `${reason} — NOTE: proof (${whitelisted.kind}: ${whitelisted.label}) could not start: ${e.message}; ` +
+              "not executed, keyword floor applied";
           } else if (e instanceof PureProofIncompleteRunError) {
             // W1-T2740, the same rule as the sibling arm: record the DISCRIMINATOR, never the stream. The bounded
             // fact is that node's completion signal is absent after N real results.
