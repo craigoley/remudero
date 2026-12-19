@@ -1783,6 +1783,7 @@ async function opsScopeAdmission(files: readonly string[], diffPaths: readonly s
     const mergeBase = (await git(["merge-base", "origin/main", headSha])).trim();
     return await admittedOutsideScope({ files, diffPaths, mergeBase, headSha, git });
   } catch (error) {
+    // An unread merge base admits nothing: every path is judged by the plain files: filter, as before W1-T17470.
     return { paths: new Set(), notes: [`scope admission unread: ${String((error as Error)?.message ?? error).slice(0, 200)}`] };
   }
 }
@@ -2240,7 +2241,8 @@ export async function runReview(host: ReviewCommandHost, args: {
   const scopeAdmission = opsScope?.outcome === "found" && (opsScope.files?.length ?? 0) > 0
     ? await decisionStep("ops-scope-admission", () => opsScopeAdmission(opsScope.files!, diffPaths, headSha, args.headCheckoutDir)) : undefined;
   for (const note of scopeAdmission?.notes ?? []) say(`rmd review: ${task.id} ${note}`);
-  const judgedPaths = diffPaths.filter((path) => !scopeAdmission?.paths.has(path));
+  const admittedPaths: ReadonlySet<string> = scopeAdmission?.paths ?? new Set();
+  const judgedPaths = diffPaths.filter((path) => !admittedPaths.has(path));
   const canonicalScopeRefusal = judgedPaths.length === 0 ? undefined : opsScopeRefusal(task.id, opsScope, judgedPaths);
   const criteria = task.acceptance ?? [];
   const taskIdEvidence = await decisionStep("task-id-evidence", () => reviewTaskIdEvidenceAsync(diff, args.headRefName, args.headCheckoutDir,

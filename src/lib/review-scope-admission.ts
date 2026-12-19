@@ -39,6 +39,7 @@ export async function admittedOutsideScope(input: {
         notes.push(`self-serve baseline edit refused: ${verdict.reasons.join("; ")}`);
       }
     } catch (error) {
+      // An unread judgement admits nothing: the ledger stays in the scope check and is refused as before.
       notes.push(`self-serve baseline edit unread: ${String((error as Error)?.message ?? error).slice(0, 300)}`);
     }
   }
@@ -64,6 +65,7 @@ async function keyConfinement(git: SelfServeGit, file: string, key: string, base
     before = await git(["show", `${base}:${file}`]);
     after = await git(["show", `${head}:${file}`]);
   } catch (error) {
+    // Either copy unread: no confinement is proven, so the caller admits nothing and the path is judged as before.
     return `unreadable: ${String((error as Error)?.message ?? error).slice(0, 200)}`;
   }
   const atBase = withoutKey(before, key);
@@ -90,6 +92,7 @@ function withoutKey(text: string, key: string): { rest: string; count: number } 
   try {
     tree = parse(stripTypeScriptTypes(text, { mode: "strip" }), { ecmaVersion: "latest", sourceType: "module", onToken: tokens }) as AnyNode;
   } catch (error) {
+    // An unparsable file has no element to confine the edit to: the reason is returned and nothing is admitted.
     return `does not parse: ${String((error as Error)?.message ?? error).slice(0, 200)}`;
   }
   const found: AnyNode[] = [];
