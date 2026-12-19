@@ -3,8 +3,8 @@
  *
  * The daemon's checkout is detached and behind origin/main, so every lane approve spawned there died at
  * the CLI's self-sync guard ("refusing to auto-sync ... DETACHED HEAD") with no ledger row, while the lane
- * counted it as filed. The fixtures below build exactly that: a bare origin, a daemon checkout detached at
- * an older sha, and origin/main moved ahead with a plan task only main has. The gateway's spawn is
+ * counted it as filed. The fixtures use a bare origin, a daemon checkout detached at an older sha,
+ * and a newer origin/main with a source change and a plan task only main has. The gateway's spawn is
  * recorded, and the REAL `checkCliFreshness` is run in the recorded cwd with the recorded env.
  */
 import assert from "node:assert/strict";
@@ -37,8 +37,8 @@ function identify(repo: GitRepo): void {
 const PLAN = (ids: string[]) =>
   ids.map((id) => `- id: ${id}\n  title: "task ${id}"\n  repo: remudero\n  type: implement\n  verify: auto\n  depends_on: []\n  status: queued\n`).join("");
 
-/** A bare origin, a daemon checkout detached at the first commit, and origin/main one commit ahead
- *  whose plan alone holds W1-T2 — the shape deploy/entrypoint.sh leaves the daemon in after a merge. */
+/** A material advance keeps the detached daemon checkout on the refusal path.
+ *  The same commit files W1-T2 so the child can prove it reads the newer plan. */
 function outageFixture(): { daemon: GitRepo; baseSha: string; mainSha: string } {
   const origin = gitRepo({ bare: true, kind: "w9065-origin" });
   const author = gitRepo({ kind: "w9065-author" });
@@ -58,7 +58,10 @@ function outageFixture(): { daemon: GitRepo; baseSha: string; mainSha: string } 
   identify(daemon);
   daemon.git("checkout", "-q", "--detach");
   writeFileSync(join(author.dir, "plan", "tasks.yaml"), PLAN(["W1-T1", "W1-T2"]));
-  author.git("commit", "-q", "-am", "main moves: W1-T2 filed");
+  mkdirSync(join(author.dir, "src"));
+  writeFileSync(join(author.dir, "src", "lane.ts"), "export const lane = 1;\n");
+  author.git("add", "plan/tasks.yaml", "src/lane.ts");
+  author.git("commit", "-q", "-m", "main advances plan and source");
   author.git("push", "-q", "origin", "main");
   return { daemon, baseSha, mainSha: author.git("rev-parse", "HEAD") };
 }

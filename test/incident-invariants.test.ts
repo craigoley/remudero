@@ -18,6 +18,7 @@ import {
 } from "../src/lib/incident-invariants.js";
 import { startIncidentInvariantsMonitor } from "../src/lib/serve.js";
 import type { EventLoopLag } from "../src/lib/daemon-health.js";
+import { INCIDENT_TEMPLATE_CATALOG, incidentTemplateFingerprint } from "#src/lib/incident-templates.js";
 
 const NOW_MS = Date.parse("2026-09-23T12:00:00.000Z");
 
@@ -103,6 +104,17 @@ test("a sustained dispatch hold with no implement run start fires the dispatch-s
   assert.equal(ledgerLine.step, "incident.event");
   assert.equal(ledgerLine.kind, "invariant");
   assert.equal(ledgerLine.name, DISPATCH_STALL_RULE_ID);
+  // W1-T14647: the row names its rule's catalog template and is fingerprinted by it, so the SRE lane reads it.
+  assert.equal(ledgerLine.template_id, "invariant.dispatch-stall");
+  const stallTemplate = INCIDENT_TEMPLATE_CATALOG.find((t) => t.id === "invariant.dispatch-stall")!;
+  assert.equal(ledgerLine.fingerprint, incidentTemplateFingerprint(stallTemplate, "invariant"));
+});
+
+test("W1-T14647: an invariant rule with no catalog template writes no template id and no fingerprint", () => {
+  const line = invariantFindingLedgerLine({ ruleId: "no-such-rule", message: "m", longMs: 1, shortMs: 1 }, NOW_MS);
+  assert.equal(line.step, "incident.event");
+  assert.equal(line.template_id, undefined, "an unmapped rule stays refused by the lane, never given a catch-all");
+  assert.equal(line.fingerprint, undefined);
 });
 
 test("a fulfilled dispatch in the window clears the dispatch-stall rule even while dispatch is held", () => {
