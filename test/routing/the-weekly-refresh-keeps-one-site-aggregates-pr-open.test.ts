@@ -271,12 +271,12 @@ while [[ "$#" -gt 0 && "$1" != -c ]]; do shift; done
 shift
 launch="$1"
 shift
-exec /bin/sh -c "$launch" "$1" "$2" "$3" "$4" "$TEST_NODE" --import tsx --input-type=module -e '
+exec /bin/sh -c "$launch" "$1" "$TEST_NODE" --import tsx --input-type=module -e '
   import assert from "node:assert/strict";
   import { readFileSync } from "node:fs";
   import { join } from "node:path";
   import { recordFieldTrialsRefresh, parseRefreshSteps } from "#src/lib/field-trials-refresh.js";
-  assert.equal(readFileSync(join(process.env.TMPDIR, "field-trials-weekly-site-input"), "utf8"),
+  assert.equal(readFileSync(join(process.env.TEST_OUT, "weekly-site-input"), "utf8"),
     "/tmp/field-trials-site-aggregates\\n/field-trials/site\\n/field-trials/console\\n");
   recordFieldTrialsRefresh({ outDir: process.env.TEST_OUT, ledgerPath: process.env.TEST_LEDGER,
     asOf: "${now}", snapshotAsOf: "${now}", scriptBlob: "a".repeat(40),

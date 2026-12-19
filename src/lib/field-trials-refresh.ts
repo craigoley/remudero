@@ -1,7 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { closeSync, constants, fstatSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { closeSync, constants, fstatSync, openSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { appendLedger } from "./ledger.js";
@@ -73,16 +72,18 @@ interface WeeklySiteRefresh {
   run?: typeof runWeeklySiteRefresh;
 }
 
-function readWeeklySitePaths(): WeeklySitePaths | undefined {
+function readWeeklySitePaths(outDir: string): WeeklySitePaths | undefined {
+  const path = join(outDir, "weekly-site-input");
   let file: number;
   try {
-    file = openSync(join(tmpdir(), "field-trials-weekly-site-input"), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    file = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
     throw error;
   }
   let text: string;
   try {
+    unlinkSync(path);
     const stat = fstatSync(file);
     if (!stat.isFile() || stat.uid !== process.getuid?.() || (stat.mode & 0o077) !== 0) {
       throw new Error("weekly site inputs must be a private file owned by the refresh user");
@@ -127,7 +128,7 @@ export function recordFieldTrialsRefresh(input: { outDir: string; ledgerPath: st
     snapshotOk: input.snapshotAsOf !== null && input.steps.some(step => step.name === "snapshot" && step.state === "ok") });
   if (plan) {
     try {
-      const paths = weekly.paths ?? readWeeklySitePaths();
+      const paths = weekly.paths ?? readWeeklySitePaths(input.outDir);
       if (paths) {
         result.siteAggregates = (weekly.run ?? runWeeklySiteRefresh)({
           ...paths, week: plan.week, nowIso: input.asOf, coreLedger: dirname(input.ledgerPath),

@@ -1,15 +1,16 @@
-import { spawnSync } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import type { PreflightSpawn } from "./commit-message.js";
+import { clockFromIsoFn, fixedClock, type Clock } from "./clock.js";
 import { appCloneToken, appWriteProof, SITE_IMPORT_BASE, SITE_IMPORT_OWNER, SITE_IMPORT_REPO, siteTokenFetch,
   type SiteCloneToken, type syncFieldNoteSiteImport } from "./field-trials-site-import.js";
 import type { GhApiFetcher } from "./open-prs-rest.js";
 import { createPlanPrRest, probeExistingPlanPr } from "./plan-pr-emitter.js";
-import { hostWorktreeGit, hostWorktreeGitEnv } from "./worktree-git.js";
+import { hostWorktreeGitEnv, hostWorktreeGitAsync } from "./worktree-git.js";
 
 const OWNER = SITE_IMPORT_OWNER;
 const REPO = SITE_IMPORT_REPO;
@@ -42,6 +43,7 @@ interface WeeklyRefresh {
   nowIso: string;
   snapshotOk: boolean;
   completedWeek?: string;
+  clock?: Clock;
 }
 
 export interface SiteAggregateInput extends WeeklyRefresh {
@@ -56,16 +58,19 @@ export type SiteAggregateOutcome =
 
 export function planSiteAggregateRefresh(input: WeeklyRefresh): { week: string; closedWeek: string } | null {
   if (!input.snapshotOk) return null;
-  const now = new Date(input.nowIso);
+  const clock = input.clock ?? clockFromIsoFn(() => input.nowIso);
+  const now = clock.date();
   const start = Date.parse(`${now.toISOString().slice(0, 10)}T00:00:00.000Z`) - ((now.getUTCDay() + 6) % 7) * DAY;
-  const week = new Date(start).toISOString().slice(0, 10);
-  return input.completedWeek === week ? null : { week, closedWeek: new Date(start - 7 * DAY).toISOString() };
+  const week = fixedClock(start).iso().slice(0, 10);
+  return input.completedWeek === week ? null : { week, closedWeek: fixedClock(start - 7 * DAY).iso() };
 }
 
+// The site's own commands run in the weekly pass's child process (runWeeklySiteRefresh spawns this
+// module's entry), never on the daemon loop; the same blocking runner as the daily site import.
 const spawnSiteCommand: PreflightSpawn = (file, args, opts) => {
   const result = spawnSync(file, args, { cwd: opts?.cwd, env: opts?.env, encoding: "utf8",
     timeout: 12 * 60_000, maxBuffer: 128 * 1024 * 1024 });
-  return { status: result.status, stdout: result.stdout ?? "", stderr: result.error?.message ?? result.stderr ?? "" };
+  return { status: result.status, stdout: result.stdout ?? "", stderr: result.error ? String(result.error) : result.stderr ?? "" };
 };
 
 const message = (error: unknown) => error instanceof Error ? error.message : String(error);
@@ -100,7 +105,12 @@ const siteModule = `
   process.stdout.write(JSON.stringify(result));
 `;
 
-function checkout(dir: string, token: string, url: string): { baseSha: string; baseTree: string } {
+interface SiteBase { baseSha: string; baseTree: string }
+type SiteCheckout = (dir: string, token: string, url: string) => SiteBase | Promise<SiteBase>;
+/** Clone site main into fresh scratch (no tree exists yet to pin, so the leaf's env is applied by hand, as
+ *  the daily import's siteClone does), then read its commit and tree through the async worktree leaf.
+ *  Both git steps are awaited: neither blocks the process that runs the pass. */
+async function checkout(dir: string, token: string, url: string): Promise<SiteBase> {
   const { GIT_DIR: _dir, GIT_WORK_TREE: _tree, ...env } = hostWorktreeGitEnv({
     worktree: dir, gitDir: join(dir, ".git"), source: "git-directory",
   });
@@ -110,20 +120,23 @@ function checkout(dir: string, token: string, url: string): { baseSha: string; b
   const auth = Buffer.from(`x-access-token:${token}`).toString("base64");
   env[`GIT_CONFIG_VALUE_${index}`] = `AUTHORIZATION: basic ${auth}`;
   env.GIT_TERMINAL_PROMPT = "0";
-  const result = spawnSync("git", ["clone", "--quiet", "--single-branch", "--branch", BASE, url, dir],
-    { env, encoding: "utf8", timeout: 12 * 60_000 });
-  if (result.status !== 0) {
-    const reason = result.error?.message ?? result.stderr?.trim() ?? `exit ${result.status}`;
-    throw new Error(`site checkout: ${reason.replaceAll(token, "<token>").replaceAll(auth, "<token>")}`);
-  }
-  const [baseSha, baseTree] = hostWorktreeGit(dir, ["rev-parse", "HEAD", "HEAD^{tree}"], { timeout: 30_000 }).trim().split("\n");
+  await new Promise<void>((cloned, failed) => {
+    execFile("git", ["clone", "--quiet", "--single-branch", "--branch", BASE, url, dir],
+      { env, encoding: "utf8", timeout: 12 * 60_000 }, (error, _stdout, stderr) => {
+        if (!error) return cloned();
+        const reason = stderr?.trim() || error.message || "clone failed";
+        failed(new Error(`site checkout: ${reason.replaceAll(token, "<token>").replaceAll(auth, "<token>")}`));
+      });
+  });
+  const head = await hostWorktreeGitAsync(dir, ["rev-parse", "HEAD", "HEAD^{tree}"], { timeout: 30_000 });
+  const [baseSha, baseTree] = head.trim().split("\n");
   if (!baseSha || !baseTree) throw new Error("site checkout: missing commit or tree SHA");
   return { baseSha, baseTree };
 }
 
 function derivations(input: SiteAggregateInput, dir: string, scratch: string, run: PreflightSpawn, token: SiteCloneToken) {
   const env = { PATH: process.env.PATH, TMPDIR: process.env.TMPDIR };
-  const command = (file: string, args: string[], label: string, extraEnv?: NodeJS.ProcessEnv): string => {
+  const command = async (file: string, args: string[], label: string, extraEnv?: NodeJS.ProcessEnv): Promise<string> => {
     const result = run(file, args, { cwd: dir, env: { ...env, ...extraEnv } });
     if (result.status !== 0) throw new Error(`${label}: ${result.stderr.trim() || `exit ${result.status}`}`);
     return result.stdout;
@@ -143,21 +156,21 @@ function derivations(input: SiteAggregateInput, dir: string, scratch: string, ru
     if (!grant.ok) throw new Error(`${repo} read token: ${grant.reason}`);
     return grant.token;
   };
-  function published<T>(artifact: Artifact, derivation: string): T {
+  async function published<T>(artifact: Artifact, derivation: string): Promise<T> {
     const path = join(dir, artifactPath(artifact));
     const value = readJson(path) as PublishedArtifact | null;
     if (value?.consent?.by !== "owner" || typeof value.consent.at !== "string" || value.consent.at === "") {
       throw new Error(`${artifact.name}: missing consent stamp`);
     }
     if (value.derivation !== derivation) throw new Error(`${artifact.name}: unsupported recorded derivation`);
-    check(artifact, path);
+    await check(artifact, path);
     return value as T;
   }
 
-  function candidate(artifact: Artifact, previous: unknown, value: object, asOf: string, sha256: string, derivation: string,
-    field: "asOf" | "weekStart", stamp: string): Candidate | undefined {
+  async function candidate(artifact: Artifact, previous: unknown, value: object, asOf: string, sha256: string, derivation: string,
+    field: "asOf" | "weekStart", stamp: string): Promise<Candidate | undefined> {
     const content = JSON.stringify(value, null, 2) + "\n";
-    check(artifact, save(`${artifact.name}-candidate.json`, content));
+    await check(artifact, save(`${artifact.name}-candidate.json`, content));
     if (isDeepStrictEqual(previous, value)) return undefined;
     if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z$/.test(stamp)
       || JSON.stringify(previous).includes(JSON.stringify(stamp))) {
@@ -168,24 +181,24 @@ function derivations(input: SiteAggregateInput, dir: string, scratch: string, ru
   }
 
   return async (closedWeek: string) => {
-    const calls = published<PublishedArtifact>(CALLS, CALLS_DERIVATION);
-    const merge = published<PublishedMerge>(MERGE, MERGE_DERIVATION);
+    const calls = await published<PublishedArtifact>(CALLS, CALLS_DERIVATION);
+    const merge = await published<PublishedMerge>(MERGE, MERGE_DERIVATION);
     const { dependencies } = readJson(join(dir, "package.json")) as { dependencies?: { commonmark?: string } };
     const commonmark = dependencies?.commonmark;
     if (!commonmark || !/^\d+\.\d+\.\d+$/.test(commonmark)) throw new Error("site fleet-activity commonmark version is not pinned");
-    command("npm", ["install", "--ignore-scripts", "--no-audit", "--no-fund", "--no-save", "--package-lock=false",
+    await command("npm", ["install", "--ignore-scripts", "--no-audit", "--no-fund", "--no-save", "--package-lock=false",
       "--prefix", scratch, "--cache", join(scratch, "npm-cache"), `commonmark@${commonmark}`], "site fleet-activity dependency");
     const fleetPath = join(dir, artifactPath(FLEET));
-    const fleet = JSON.parse(check(FLEET, fleetPath)) as PublishedFleet;
+    const fleet = JSON.parse(await check(FLEET, fleetPath)) as PublishedFleet;
     const changes: Candidate[] = [];
     if (fleet.weeks.at(-1)!.weekStart < closedWeek) {
       const path = join(scratch, "fleet.json");
-      node(["--experimental-strip-types", FLEET_SCRIPT, "--now", input.nowIso, "--weeks", String(fleet.weeks.length), "--out", path],
+      await node(["--experimental-strip-types", FLEET_SCRIPT, "--now", input.nowIso, "--weeks", String(fleet.weeks.length), "--out", path],
         FLEET.name, await readToken(byFleet.core));
       const raw = readFileSync(path);
       const next = JSON.parse(raw.toString("utf8")) as PublishedFleet;
       if (next.weeks.at(-1)?.weekStart !== closedWeek) throw new Error("fleet-activity: generator omitted the latest closed week");
-      const changed = candidate(FLEET, fleet, next, next.generatedAt, digest(raw), FLEET_SCRIPT, "weekStart", closedWeek);
+      const changed = await candidate(FLEET, fleet, next, next.generatedAt, digest(raw), FLEET_SCRIPT, "weekStart", closedWeek);
       if (changed) changes.push(changed);
     }
 
@@ -195,7 +208,7 @@ function derivations(input: SiteAggregateInput, dir: string, scratch: string, ru
     if (typeof lastGood?.asOf !== "string") throw new Error("model-call-reliability: cohort index has no lastGood snapshot");
     if (lastGood.asOf > calls.asOf) {
       const indexPath = save("cohort-index.json", rawIndex);
-      const summed = JSON.parse(command("jq", ["-c", CALLS_JQ, indexPath], CALLS.name)) as {
+      const summed = JSON.parse(await command("jq", ["-c", CALLS_JQ, indexPath], CALLS.name)) as {
         modelId: string; assignments: number; workerCallsOk: number; workerCallsFailed: number;
         servedModelObserved: number; apiCostUsd: number; subscriptionNotionalUsd: number;
       }[];
@@ -206,37 +219,37 @@ function derivations(input: SiteAggregateInput, dir: string, scratch: string, ru
       })).sort((a, b) => b.callsOk + b.callsFailed - a.callsOk - a.callsFailed);
       const days = lastGood.cohorts.flatMap(row => row.dimensions.day === null ? [] : [row.dimensions.day]).sort();
       const next = { ...calls, asOf: lastGood.asOf, firstDay: days[0], lastDay: days.at(-1), sourceSha256: digest(rawIndex), rows };
-      const changed = candidate(CALLS, calls, next, next.asOf, next.sourceSha256, calls.derivation, "asOf", next.asOf);
+      const changed = await candidate(CALLS, calls, next, next.asOf, next.sourceSha256, calls.derivation, "asOf", next.asOf);
       if (changed) changes.push(changed);
     }
 
     // First implement means the first one in retained history, including runs before the rolling cohort.
     const labels = Object.keys(byFleet) as (keyof typeof byFleet)[];
     const daysSinceEpoch = Math.ceil(Date.parse(input.nowIso) / DAY) + 1;
-    const rawRecon = node([RECON_SCRIPT, String(daysSinceEpoch), ...labels.map(label => `${label}=${input.ledgers[label]}`)], MERGE.name);
+    const rawRecon = await node([RECON_SCRIPT, String(daysSinceEpoch), ...labels.map(label => `${label}=${input.ledgers[label]}`)], MERGE.name);
     const recon = JSON.parse(rawRecon) as { asOf: string; sources: { label: string; files: number; newestTs: string }[] };
     const missing = labels.filter(label => recon.sources?.some(source => source.label === label && source.files > 0 && source.newestTs) !== true);
     if (missing.length > 0) throw new Error(`model-task-merge-rate: recon did not observe these ledgers: ${missing.join(", ")}`);
     if (recon.asOf > merge.asOf) {
       const span = Date.parse(merge.cohortEnd) - Date.parse(merge.cohortStart);
       const end = Date.parse(recon.asOf.slice(0, 10)) - merge.settleDays * DAY;
-      const cohortStart = new Date(end - span).toISOString().slice(0, 10);
-      const cohortEnd = new Date(end).toISOString().slice(0, 10);
+      const cohortStart = fixedClock(end - span).iso().slice(0, 10);
+      const cohortEnd = fixedClock(end).iso().slice(0, 10);
       const prs: unknown[] = [];
       for (const label of labels) {
         const repo = byFleet[label];
-        const list = node([MERGES_SCRIPT, `${cohortStart}T00:00:00Z`, repo], MERGE.name, await readToken(repo));
+        const list = await node([MERGES_SCRIPT, `${cohortStart}T00:00:00Z`, repo], MERGE.name, await readToken(repo));
         prs.push(...JSON.parse(list) as unknown[]);
       }
       const sourceSha256 = digest(rawRecon);
       const options = { cohortStart, cohortEnd, sourceSha256, derivation: merge.derivation, consentAt: merge.consent.at };
-      const value = JSON.parse(module(MERGE, "deriveModelTaskMergeRate",
+      const value = JSON.parse(await module(MERGE, "deriveModelTaskMergeRate",
         [save("recon.json", rawRecon), save("merges.json", JSON.stringify(prs)), save("merge-options.json", JSON.stringify(options))],
         `${MERGE.name} derivation`)) as PublishedMerge;
       if (!isDeepStrictEqual(value.consent, merge.consent) || value.settleDays !== merge.settleDays || value.derivation !== merge.derivation) {
         throw new Error("model-task-merge-rate: derivation changed the published consent, settlement or provenance");
       }
-      const changed = candidate(MERGE, merge, value, recon.asOf, sourceSha256, merge.derivation, "asOf", recon.asOf);
+      const changed = await candidate(MERGE, merge, value, recon.asOf, sourceSha256, merge.derivation, "asOf", recon.asOf);
       if (changed) changes.push(changed);
     }
     return changes;
@@ -245,7 +258,7 @@ function derivations(input: SiteAggregateInput, dir: string, scratch: string, ru
 
 const weekMarker = (week: string) => `<!-- field-trials-site-aggregates-week: ${week} -->`;
 
-function publish(fetch: GhApiFetcher, week: string, changes: Candidate[], { baseSha, baseTree }: ReturnType<typeof checkout>,
+function publish(fetch: GhApiFetcher, week: string, changes: Candidate[], { baseSha, baseTree }: SiteBase,
   scratch: string, open: ReturnType<typeof probeExistingPlanPr>): SiteAggregateOutcome {
   const refs = fetch(["api", `${API}/git/matching-refs/heads/${BRANCH}`]) as { ref: string }[];
   if (!Array.isArray(refs)) throw new Error("site branch lookup returned no ref list");
@@ -295,7 +308,7 @@ function publish(fetch: GhApiFetcher, week: string, changes: Candidate[], { base
 
 export async function runSiteAggregateRefresh(input: SiteAggregateInput,
   deps: Pick<NonNullable<Parameters<typeof syncFieldNoteSiteImport>[1]>, "spawn" | "fetch" | "cloneToken" | "siteUrl">
-    & { checkout?: typeof checkout } = {}): Promise<SiteAggregateOutcome> {
+    & { checkout?: SiteCheckout } = {}): Promise<SiteAggregateOutcome> {
   const plan = planSiteAggregateRefresh(input);
   if (!plan) return { state: "unchanged", week: input.completedWeek ?? "", reason: "already-staged" };
   const { week, closedWeek } = plan;
@@ -329,7 +342,7 @@ export async function runSiteAggregateRefresh(input: SiteAggregateInput,
     mkdirSync(input.checkoutRoot, { recursive: true, mode: 0o700 });
     scratch = mkdtempSync(join(input.checkoutRoot, "weekly-"));
     const dir = join(scratch, "site");
-    const base = (deps.checkout ?? checkout)(dir, grant.token, deps.siteUrl ?? `https://github.com/${SITE}.git`);
+    const base = await (deps.checkout ?? checkout)(dir, grant.token, deps.siteUrl ?? `https://github.com/${SITE}.git`);
     const changes = await derivations(input, dir, scratch, run, token)(closedWeek);
     if (changes.length === 0) return { state: "unchanged", week, reason: "no-changes" };
     phase = "write-failed";
@@ -347,11 +360,22 @@ export async function runSiteAggregateRefresh(input: SiteAggregateInput,
   }
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const [nowIso, checkoutRoot, core, site, consoleLedger] = process.argv.slice(2);
+/** The weekly pass's child entry (runWeeklySiteRefresh in field-trials-refresh.ts spawns this module):
+ *  argv is `<nowIso> <checkoutRoot> <core> <site> <console>`; the outcome is one JSON line on stdout. */
+export async function runSiteAggregateRefreshMain(argv: readonly string[],
+  write: (line: string) => void = (line) => { process.stdout.write(line); }): Promise<SiteAggregateOutcome> {
+  const [nowIso, checkoutRoot, core, site, consoleLedger] = argv;
   if (!nowIso || !checkoutRoot || !core || !site || !consoleLedger) throw new Error("weekly site aggregates require checkout and ledger paths");
   const outcome = await runSiteAggregateRefresh({
     nowIso, snapshotOk: true, checkoutRoot, ledgers: { core, site, console: consoleLedger },
   });
-  process.stdout.write(JSON.stringify(outcome) + "\n");
+  write(JSON.stringify(outcome) + "\n");
+  return outcome;
+}
+
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  void runSiteAggregateRefreshMain(process.argv.slice(2)).catch((error: unknown) => {
+    process.stderr.write(`${message(error)}\n`);
+    process.exitCode = 1;
+  });
 }
