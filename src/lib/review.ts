@@ -6516,8 +6516,17 @@ export async function observePromisedFollowUps(args: {
     const baseBlobs = new Map<string, string>(); for (const path of present) if (atBase.has(path)) baseBlobs.set(path, await runGit(["show", `${baseSha}:${path}`]));
     const promised: PromisedFollowUp[] = promisedFollowUps(present, path => contents.get(path)!, path => baseBlobs.get(path) ?? "").map(promise => ({ ...promise, taskId: args.task.id }));
     if (taskPath !== undefined) {
-      const blob = args.task.sealedRecord ?? await runGit(["show", `${baseSha}:${taskPath}`]);
-      promised.push(...promisedFollowUps([taskPath], () => blob).filter(promise => promise.taskId === args.task.id));
+      let blob = args.task.sealedRecord;
+      if (blob === undefined) {
+        for (const sha of [baseSha!, headSha]) {
+          const taskPaths: string[] = (await runGit(["ls-tree", "--name-only", sha, "--", taskPath])).trim().split("\n");
+          if (taskPaths.includes(taskPath)) {
+            blob = await runGit(["show", `${sha}:${taskPath}`]);
+            break;
+          }
+        }
+      }
+      if (blob !== undefined) promised.push(...promisedFollowUps([taskPath], () => blob).filter(promise => promise.taskId === args.task.id));
     }
     if (promised.length === 0) return empty;
     const corpus = (await runGit(["ls-tree", "-r", "--name-only", baseSha!, "--", "plan/tasks.yaml", "plan/tasks.d/"])).trim().split("\n").filter(Boolean);
