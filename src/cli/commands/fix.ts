@@ -2860,6 +2860,7 @@ function protectedPathsStagedFromMain(
 
 /** W1-T17487: the gate paths an ordinary conflict round's harness merge staged from its MERGE_HEAD, as the gate's carry. */
 function conflictMergeMainCarried(worktreePath: string, host: ScopeStatusHost): { main: string; paths: ReadonlySet<string> } | undefined {
+  if (!existsSync(join(worktreePath, ".git"))) return undefined; // no checkout git can pin: the gate judges every path
   const mergeHead = host.hostWorktreeGitResult(worktreePath, ["rev-parse", "--verify", "MERGE_HEAD"]);
   const status = mergeHead.status === 0 ? scopeWorktreeStatus(worktreePath, host) : undefined;
   const main = mergeHead.stdout.trim();
