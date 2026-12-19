@@ -103,7 +103,7 @@ import {
   type BootSweepInputs, type DispatchClaimReserverAsync,
 } from "../../lib/dispatch-claim.js";
 import { type ProjectPlanPhases, loadCreditStore, saveCreditStore, recordCredit, refusesAsPlanOnly, buildCommitTrailerIndex, planCreditOverridePath, projectPlan, independentBlockReleasesFrom, readLedgerLines, readLedgerSnapshot, buildLedgerIndex, createDispatchBreakerCache, evaluateDispatchBreakerCorroboratedDetailed, hasRepeatedTaskAttributableLifetimeDispatches, type LedgerLines, type LedgerSnapshot, type DispatchBreakerDetail, type GitHub, type PrRef, type StatusProjection, taskIdFromRunBranch } from "../../lib/status.js";
-import { DEFAULT_SWEEP_POLICY, productionFixPressure, readIdleLightCadence, readObservedReviewMedianMs, withSweepTaskReaders, type OpenPrView } from "../../lib/sweep.js";
+import { DEFAULT_SWEEP_POLICY, productionFixPressure, readIdleLightCadence, readObservedReviewMedianMs, wakeOnProceedingHandedOffHeadJudgment, withSweepTaskReaders, type OpenPrView } from "../../lib/sweep.js";
 import { startMainEntryWatch } from "../../lib/main-entry.js";
 import { createLiveSetKeeper, createPlanCopyBook, daemonHolderSource, observedPlanSync, startDaemonMemoryCensus } from "../../lib/daemon-memory-census.js";
 import { startDaemonHeapProfiler } from "../../lib/daemon-heap-profiler.js";
@@ -134,7 +134,7 @@ import { createSlotPreparer } from "../../lib/serve-slots.js";
 import { asyncGit, checkReviewerCodeFreshnessAsync, testRunnerOnItsOwnCheckout } from "../../lib/self-sync.js";
 import { withLiveEditLadders } from "../../lib/live-edit-ladder.js";
 import { checkSharedPause, checkSharedPauseFresh, disposeSharedPauseRefresh, prepareSharedPause, clearKick, consumeDrainNow, consumeRestartInPlace, clearPrAction, consumeStop, isQuietHours, isRecyclePauseDetail, kickFilePath, pauseDetail, pendingKicks, pendingPrActions, stopDetail } from "../../lib/fleet-control.js";
-import { lastClosedWakePath, readSweepWakeMarker, sweepWakeMarkerPath, wireSweepWakeToDaemon } from "../../lib/github-event-wake.js";
+import { lastClosedWakePath, readSweepWakeMarker, sweepWakeMarkerPath, wireSweepWakeToDaemon, type SweepWakeWiring } from "../../lib/github-event-wake.js";
 import { publishOperatorGithubLogins } from "../../lib/operator-github-logins.js";
 import { createLiveMergeHold, createRefillReader, decideRefillRead } from "../../lib/refill-snapshot-reuse.js";
 import { startInstallationTokenRefresh } from "../../lib/github-app.js";
@@ -1459,6 +1459,12 @@ function warmStandbyRotations(stateDir: string, cache: ReturnType<typeof createL
   readRestartHistoryLines(stateDir, undefined, cache.hook(DAEMON_RESTART_HISTORY_STEPS), OPS_RESTART_HISTORY_STEPS);
 }
 
+/** W1-T17475 — a handed-off head's risk judgment that proceeds wakes the daemon's sleep between passes, so the pass
+ *  that arms its PR runs at once. The pool is the one this daemon's sweep reaches by its ledger path. Returns the unwiring. */
+export function wakeTheSweepOnAProceedingJudgment(ledgerPath: string, wiring: Pick<SweepWakeWiring, "wakeLocal">): () => void {
+  return wakeOnProceedingHandedOffHeadJudgment(ledgerPath, () => wiring.wakeLocal?.());
+}
+
 export async function daemonCommand(
   rest: string[],
   deps: {
@@ -2291,6 +2297,7 @@ export async function daemonCommand(
     onCheckBurstSettled: () => void mainHealthRung(),
   });
   cleanup.push({ resource: "github_event_wake", close: () => githubEventWake.close() });
+  cleanup.push({ resource: "risk_judgment_wake", close: wakeTheSweepOnAProceedingJudgment(ledgerPath, githubEventWake) });
   // W1-T15280: serve mounts this state but not this config, so it reads the operator list from here (operator-github-logins.ts).
   publishOperatorGithubLogins(config.root, config.operatorGithubLogins, log);
   const processKill = deps.processKill ?? ((pid: number, signal: NodeJS.Signals) => process.kill(pid, signal));
