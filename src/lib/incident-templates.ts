@@ -133,6 +133,14 @@ export const INCIDENT_TEMPLATE_CATALOG: readonly IncidentTemplate[] = [
     placeholders: ["task_id", "run_id", "elapsed_ms", "task_class", "median_ms", "multiplier", "sample_size", "excluded"],
     kinds: ["anomaly"], sources: ["daemon"], classification: "anomaly.running-long", quotedFrom: "src/lib/cost-anomaly.ts", groupedByTemplate: true,
   },
+  {
+    id: "read-model.view-unpublished",
+    literal: "read-model unit {where} has worked {windows} view_builds windows without a ready build call; its longest healthy run is {healthy_run}{cpu}. " +
+      "Its stepped prepare is not finishing: read its read_model.slow_view stages.",
+    placeholders: ["where", "windows", "healthy_run", "cpu"],
+    kinds: ["read_model.view_unpublished"], sources: ["daemon"], classification: "read-model.view-unpublished",
+    quotedFrom: "src/lib/read-model-worker.ts", groupedByTemplate: true,
+  },
   // One per pr-stage-stall stage (pr-blocker.ts's PR_BLOCKERS): the stage is the template, the PR and diagnosis values.
   prStageStall("pr-stage-stall.awaiting-ci"),
   prStageStall("pr-stage-stall.own-red"),

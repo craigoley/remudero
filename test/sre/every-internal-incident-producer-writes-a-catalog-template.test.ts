@@ -28,6 +28,7 @@ import {
 import type { LedgerLine } from "#src/lib/ledger.js";
 import { interventionFingerprint, interventionIncidentEvent } from "#src/lib/operator-interventions.js";
 import { PR_BLOCKERS } from "#src/lib/pr-blocker.js";
+import { UNPUBLISHED_VIEW_INCIDENT } from "#src/lib/read-model-worker.js";
 import { SERVE_MEMORY_RELIEF_RULE_ID } from "#src/lib/serve-memory.js";
 import {
   admitTemplatedEvents,
@@ -295,10 +296,6 @@ function srcFiles(dir = join(REPO_ROOT, "src")): Array<{ path: string; text: str
 
 const CATALOG_IDS = new Set(INCIDENT_TEMPLATE_CATALOG.map((entry) => entry.id));
 
-/** Writers outside W1-T14647's declared files: named here so the census still sees them, and so a conversion that
- *  lands fails this list until the entry is removed. Never a place to add a writer this task's files own. */
-const OUTSIDE_THIS_TASK: readonly string[] = ["src/lib/read-model-worker.ts"];
-
 // ── criterion 1 ────────────────────────────────────────────────────────────────────────────────
 
 test("W1-T14647 criterion 1: every internal producer writes a source-literal template id that resolves for its row", async (t) => {
@@ -323,7 +320,7 @@ test("W1-T14647 criterion 1: every internal producer writes a source-literal tem
   }
   // The template id is a literal in each producer's own source (criterion 3's census, over the real tree).
   const { problems } = incidentWriterProblems(srcFiles(), CATALOG_IDS);
-  assert.deepEqual(problems.filter((p) => !OUTSIDE_THIS_TASK.includes(p.file)), [], "every in-scope writer names a catalog literal");
+  assert.deepEqual(problems, [], "every writer names a catalog literal");
 });
 
 // ── criterion 2 ────────────────────────────────────────────────────────────────────────────────
@@ -351,6 +348,18 @@ test("W1-T14647 criterion 2: the lane admits one row from each producer and grou
   assert.notEqual(costRow("implement").fingerprint, costRow("review").fingerprint, "control: the producer's own fingerprints differ");
   assert.deepEqual([...pair.admitted.keys()].sort(), [costFp, longFp].sort(), "one incident per template");
   assert.equal(pair.events.filter((e) => e.fingerprint === costFp).length, 2, "both cost rows group under the cost template");
+
+  // The read-model worker's unpublished-view row (noteUnpublishedRun) names its catalog literal; two units are one incident.
+  const unpublished = (where: string): Record<string, unknown> => ({
+    step: "incident.event", run_id: `INCIDENT-${UNPUBLISHED_VIEW_INCIDENT}-${where}`, task_id: "INCIDENT", source: "daemon", kind: UNPUBLISHED_VIEW_INCIDENT,
+    name: `${UNPUBLISHED_VIEW_INCIDENT}:${where}`, template_id: "read-model.view-unpublished", fingerprint: sha256(where),
+    message: `read-model unit ${where} has worked 5 view_builds windows without a ready build call; its longest healthy run is 2.`,
+  });
+  const views = admitTemplatedEvents([laneEvent(unpublished("fleet@all:views")), laneEvent(unpublished("board@all:projector"))],
+    { stateDir: join(root, "state"), nowMs: NOW, log: () => {} });
+  assert.deepEqual(views.refused, { missing: 0, malformed: 0, unknown: 0, mismatched: 0 }, "the read-model row is admitted, not refused");
+  assert.deepEqual([...views.admitted.keys()], [incidentTemplateFingerprint(template("read-model.view-unpublished"), UNPUBLISHED_VIEW_INCIDENT)],
+    "units with different rendered names group under one template");
 });
 
 // ── criterion 3 ────────────────────────────────────────────────────────────────────────────────
@@ -383,10 +392,9 @@ test("W1-T14647 criterion 3: the census names each incident.event writer with no
     "src/lib/foreign-pause-detector.ts", "src/lib/stranded-task-detector.ts", "src/lib/operator-interventions.ts", "src/lib/sweep.ts"]) {
     assert.ok(writerFiles.has(file), `the census reads ${file}'s writer`);
   }
-  assert.deepEqual(problems.filter((p) => !OUTSIDE_THIS_TASK.includes(p.file)), []);
-  for (const file of OUTSIDE_THIS_TASK) {
-    assert.ok(problems.some((p) => p.file === file), `${file} is still unconverted; remove it from OUTSIDE_THIS_TASK once it names a template`);
-  }
+  assert.ok(writerFiles.has("src/lib/read-model-worker.ts"), "the census reads the read-model worker's writer (noteUnpublishedRun)");
+  // No writer is exempt but HTTP ingest: every problem the census finds fails, the read-model worker's included.
+  assert.deepEqual(problems, []);
 });
 
 // ── criterion 4 ────────────────────────────────────────────────────────────────────────────────
