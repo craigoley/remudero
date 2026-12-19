@@ -29,7 +29,7 @@ import { ledgerPathFor } from "../../lib/ledger-path.js";
 import { disarmOutcomeWithdrawn, disarmAutoMerge, disarmAutoMergeAsync, realArmDepsAsync, armIfVerdictPermitsAsync, refreshHeadBeforeReview, type ArmOutcome, type DisarmOutcome, type DisarmRenewal, type RecordCorrection } from "../../lib/arm-auto-merge.js";
 import { reviewOwnRunIds } from "../../lib/branch-update.js";
 import { type ComposedRealGraph, type ReviewWorktreeDeps } from "../../lib/composition-root.js";
-import { writeReviewEvidenceRecord } from "../../lib/review-evidence-record.js";
+import { opsPublicUnmetReason, writeReviewEvidenceRecord } from "../../lib/review-evidence-record.js";
 import { SPECIALIST_TOOLS } from "../../lib/specialist-panel.js";
 import { REVIEW_POST_RECORD_FLAG, REVIEW_RECORD_ONLY_FLAG, REVIEW_RECORDED_STEP, readReviewDecisionRecord, recordWithheldReason, recordedDecisionRefusal, recordedReviewerCodeRefusal, reviewDecisionRecord, shadowVerdictWithheld, writeReviewDecisionRecord, type ReviewDecisionRecord, type ReviewDecisionRequest, type ReviewerCodeReading, type ShadowReviewResult } from "../../lib/review-record.js";
 import { REVIEWER_INCIDENT_FLAG, REVIEWER_SHADOW_FLAG, REVIEWER_SHADOW_VERDICT_STEP, loadedReviewerCodeSha, reviewerHealthRowFields, reviewerShadowStep } from "../../lib/reviewer-health.js";
@@ -1429,16 +1429,18 @@ export function catalogReviewPoster(catalog: "public" | "ops" | undefined, post:
 }
 
 /** W1-T14581: the ops-task review comment. Publication permits only acceptance text (W1-T12207), so each visible
- *  claim carries its verdict mark — PASS, FAIL, or UNDETERMINED for a proof that reached no conclusion — and nothing
- *  else: no reason, proof output, path or measurement. A reader of the PR can see WHICH claim failed. */
+ *  claim carries its verdict mark — PASS, FAIL, or UNDETERMINED for a proof that reached no conclusion — and no reason,
+ *  proof output, path or measurement. A reader of the PR can see WHICH claim failed. W1-T14859: a FAIL mark is followed
+ *  by one nested line, its public reason built only from fixed category strings ({@link opsPublicUnmetReason}). */
 export function opsReviewCommentBody(state: string, acceptance: readonly AcceptanceCriterion[],
-  criteria: ReadonlyArray<Pick<CriterionVerdict, "claim" | "met" | "proof_exec">>): string {
+  criteria: ReadonlyArray<Pick<CriterionVerdict, "claim" | "met" | "proof_exec"> &
+    Partial<Pick<CriterionVerdict, "floorMet" | "downgrade_class" | "proof_skip" | "reviewerUnmet">>>): string {
   const marks = visibleCriteria([...acceptance]).map(criterion => {
     const index = acceptance.indexOf(criterion);
     const judged = criteria[index]?.claim === criterion.claim ? criteria[index] : criteria.find(c => c.claim === criterion.claim);
     const mark = judged === undefined || !judged.met && proofConcludedNothing(judged.proof_exec) ? "UNDETERMINED"
       : judged.met ? "PASS" : "FAIL";
-    return `- ${mark}: ${criterion.claim}`;
+    return mark === "FAIL" ? `- ${mark}: ${criterion.claim}\n  - ${opsPublicUnmetReason(judged!)}` : `- ${mark}: ${criterion.claim}`;
   });
   return `**remudero-review=${state}** — detailed evidence retained on host\n\n${marks.join("\n")}`;
 }
@@ -3581,7 +3583,8 @@ export async function runReview(host: ReviewCommandHost, args: {
   // A holdout criterion's text never reaches a worker-readable surface (W1-T166), so its follow-ups stay host-side.
   const followUpSection = followUpFindingsSection(followUps.filter((f) => verdict.criteria[f.criterion - 1]?.holdout !== true));
   if (followUpSection) parts.push(followUpSection);
-  // Ops publication permits only acceptance text; derived reasons, proof output and scope stay local.
+  // Ops publication permits only acceptance text and fixed-category reasons (W1-T14859); record reasons, proof output and
+  // scope stay local.
   const body = task.catalog === "ops"
     ? opsReviewCommentBody(verdict.state, task.acceptance ?? [], verdict.criteria)
     : `${parts.join("\n\n---\n\n")}\n\n${reviewWriterMarker(args.runId, inputDigest, codeSha)}`;
