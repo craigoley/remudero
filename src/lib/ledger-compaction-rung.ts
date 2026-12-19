@@ -38,6 +38,8 @@
 import { closeSync, fstatSync, openSync, readSync } from "node:fs";
 import { basename } from "node:path";
 
+import { fixedClock } from "./clock.js";
+
 import {
   compactionStamp,
   LEDGER_COMPACT_MAX_ARCHIVE_BYTES,
@@ -248,7 +250,7 @@ export function ledgerCompactionSelectionKey(
   const trailerOf = io.gzipTrailerSizeOf ?? gzipTrailerSize;
   try {
     const selection = selectLedgerCompactionSources(
-      io.readdir(stateDir), stateDir, ledgerCompactionProtectedHours(pressure, trigger) / 24, undefined, new Date(nowMs),
+      io.readdir(stateDir), stateDir, ledgerCompactionProtectedHours(pressure, trigger) / 24, undefined, fixedClock(nowMs).date(),
       io.sizeOf,
       (entry) => {
         if (entry.form === "plain") return io.sizeOf(entry.path);
