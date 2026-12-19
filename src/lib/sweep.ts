@@ -22377,6 +22377,7 @@ async function redispatchSecurityProducerOnce(deps: SweepDeps, lines: ReadonlyAr
       }
     }
   } catch (error) {
+    // Named in the disposed row; no receipt was written, nothing was dispatched, and the next pass tries again.
     return { unrecorded: `the fresh read answers ${fresh}; could not record a producer dispatch at this head (${failed(error)})`, note: "" };
   }
   if (!claimed) return { note: `the fresh read answers ${fresh}; the security-merge-policy producer was already re-run at this head` };
@@ -22384,6 +22385,7 @@ async function redispatchSecurityProducerOnce(deps: SweepDeps, lines: ReadonlyAr
     await deps.dispatchSecurityMergeProducer?.(pr);
     return { note: `the fresh read answers ${fresh}, so the security-merge-policy producer was dispatched once for this head` };
   } catch (error) {
+    // Named in the disposed row; the receipt is already written, so the failed dispatch is not repeated at this head.
     return { note: `the fresh read answers ${fresh}; the producer dispatch failed (${failed(error)}) and is not repeated at this head` };
   }
 }
@@ -22403,6 +22405,7 @@ export async function observeSecurityApiUnavailable(deps: SweepDeps, lines: Read
   try {
     observed = await deps.readSecurityMergeObservation(pr);
   } catch (error) {
+    // Named in the disposed row; nothing is dispatched, and the next pass reads again.
     return `${waitReason} — the security decision was not read this pass (${String((error as Error)?.message ?? error)})`;
   }
   if (observed.headSha !== pr.headSha) {
