@@ -7,7 +7,7 @@ import { appendLedger } from "./ledger.js";
 import { LEDGER_FILENAME } from "./ledger-path.js";
 import { readLedgerUnionRecords, readLedgerUnionRecordsSync } from "./ledger-union.js";
 import { spendRoleOf } from "./spend-rows.js";
-import { isFoundryClaudeDeployment, OPENWEIGHT_PRICES, type OpenWeightPrice } from "./worker-provider.js";
+import { isFoundryClaudeDeployment, OPENWEIGHT_PRICES, trueUpCashReservations, type OpenWeightPrice } from "./worker-provider.js";
 
 /**
  * W1-T10858: AN OPEN-WEIGHT ARM CANNOT LEAD A CASH ROW ON A LIST PRICE.
@@ -322,6 +322,12 @@ export function recordCashInvoiceVerdicts(stateDir: string, result: CashInvoiceR
       step: CASH_INVOICE_RECONCILED_STEP, day: result.day, deployment: verdict.deployment, verdict,
       band: result.band, controls: result.controls, unattributed_export_rows: result.unattributedExportRows,
       export_file: source.path, export_digest: source.digest });
+    for (const change of trueUpCashReservations(stateDir, result.day, verdict)) {
+      appendLedger(join(stateDir, LEDGER_FILENAME), { run_id: runId, task_id: `cash-invoice-${result.day}`,
+        step: "cash.reservation.trued_up", request_id: change.requestId, deployment: verdict.deployment,
+        day: result.day, reserved_usd: change.reservedUsd, settled_usd: change.settledUsd, verdict,
+        export_file: source.path, export_digest: source.digest });
+    }
   }
 }
 
