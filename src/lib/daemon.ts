@@ -2820,11 +2820,26 @@ function dispatchSelectionTiming(
       if (log === undefined || limit <= 0) return { isMerged, opts, finish: () => {} };
       const started = clock.now();
       const before = measuredMs;
+      // W1-T14419: an inline eligibility guard is timed under its own name. A wrapped probe that runs INSIDE it (the
+      // dependency walk reads `isMerged`) is already in `measuredMs`, so it is taken out of the guard's own ms and no
+      // time is counted twice. Observation only: the guard's value is returned untouched.
+      const guard = <T>(name: string, check: () => T): T => {
+        const guardStarted = clock.now();
+        const nestedBefore = measuredMs;
+        try {
+          return check();
+        } finally {
+          const ms = Math.max(0, elapsed(guardStarted) - (measuredMs - nestedBefore));
+          probeMs[name] = (probeMs[name] ?? 0) + ms;
+          measuredMs += ms;
+        }
+      };
       return {
         isMerged: (id: string) => probe("isMerged", () => isMerged(id)),
         opts: {
           ...opts,
           beginSelectionPass: wrap("beginSelectionPass", opts.beginSelectionPass),
+          timeGuard: guard,
           isCreditIndeterminate: wrap("isCreditIndeterminate", opts.isCreditIndeterminate),
           isIndependentFailureBlocked: wrap("isIndependentFailureBlocked", opts.isIndependentFailureBlocked),
           inputAnswer: wrap("inputAnswer", opts.inputAnswer),
@@ -2841,7 +2856,7 @@ function dispatchSelectionTiming(
         finish() {
           // A positive-limit walk checks every plan task, including those declined or already merged.
           candidatesExamined = plan.tasks.length;
-          // The shared selector's inline guards and packing have no probe hook at the daemon boundary.
+          // W1-T14419: the named inline guards are in `measuredMs`; packing (packDisjointFirst) has no probe and stays here.
           probeMs.selector_unattributed = Math.max(0, elapsed(started) - (measuredMs - before));
         },
       };
