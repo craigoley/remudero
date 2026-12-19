@@ -1580,6 +1580,12 @@
       "grepHint": "Merge-queue canary rehearsal (W1-T7736)"
     },
     {
+      "path": "docs/recon/merged-pr-wait-attribution.md",
+      "title": "Merged-PR wait attribution (W1-T15532)",
+      "summary": "Cohort: trailing 24-hour window; UTC capture boundary: 2026-12-19T06:30:00Z (window start 2026-12-18T06:30:00Z).",
+      "grepHint": "Merged-PR wait attribution (W1-T15532)"
+    },
+    {
       "path": "docs/recon/merged-projection-phase-seams.md",
       "title": "Merged projection phase seams",
       "summary": "The merged projection turns plan tasks, ledger rows, and PR evidence into a task-keyed status map used for dispatch eligibility.",
