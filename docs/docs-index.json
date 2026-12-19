@@ -1304,6 +1304,12 @@
       "grepHint": "W1-T16553 authoritative record lookup"
     },
     {
+      "path": "docs/forensics/w1-t16913-authoritative-record.md",
+      "title": "W1-T16913 authoritative record and affected run",
+      "summary": "The affected run is the W1-T15158 fix run investigated by W1-T16913; the proposal's source run is the later investigation.",
+      "grepHint": "W1-T16913 authoritative record and affected run"
+    },
+    {
       "path": "docs/forensics/w1-t9930-blocked-inflight-attribution.md",
       "title": "W1-T9930: blocked_inflight verdicts versus the lifetime attribution counter",
       "summary": "Evidence: every ledger row with `task_id` W1-T9930, taken from the live `ledger.ndjson` plus all",
