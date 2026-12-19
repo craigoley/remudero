@@ -1775,7 +1775,6 @@ let draftPlanTextParses = 0;
 
 export function draftPlanTextParseCount(): number { return draftPlanTextParses; }
 
-/** Text callers share one bounded parse; production batches already hold the loaded tasks. */
 function draftPlanRows(plan: DraftPlan): unknown {
   if (typeof plan !== "string") return plan.tasks;
   if (draftPlanTextMemo?.text === plan) return draftPlanTextMemo.rows;
@@ -1785,11 +1784,8 @@ function draftPlanRows(plan: DraftPlan): unknown {
   return rows;
 }
 
-/** A lane is a clean HEAD checkout. Await its blobs and share the ref reader's content cache across lanes. */
 export async function readDraftPlan(worktreePath: string, cache?: PlanBlobCache): Promise<Plan> {
   const plan = await loadPlanAtRefAsync(worktreePath, "plan/tasks.yaml", "HEAD", undefined, undefined, cache);
-  // Parked prompts serialize the task, including provenance. Match loadPlan's checkout labels while
-  // leaving the ref reader's cached rows untouched for the next lane at a different path.
   const tasks = plan.tasks.map(task => ({ ...task, sourcePath: join(worktreePath, task.sourcePath!.slice("HEAD:".length)) }));
   return { tasks, byId: new Map(tasks.map(task => [task.id, task])) };
 }
