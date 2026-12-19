@@ -13667,7 +13667,7 @@ async function readOpsRecordCommit(taskId: string, stateDir: string): Promise<Op
   if (bound === undefined || destination.outcome !== "named") return undefined;
   try {
     const [commit = "", committedAt = ""] = (await hostWorktreeGitAsync(destination.checkoutDir,
-      ["log", "-1", "--format=%H%x1f%cI", bound.commit, "--", bound.relPath], { timeout: 30_000 })).trim().split("\x1f");
+      ["log", "-1", "--format=%H%x1f%cI", bound.commit, "--", bound.relPath])).trim().split("\x1f");
     if (/^[0-9a-f]{40}$/.test(commit) && Number.isFinite(Date.parse(committedAt))) return { commit, committedAt };
   } catch {
     // Deliberate: git's text can name private catalog paths, so the unread reading below says it in fixed words.
