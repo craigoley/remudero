@@ -184,7 +184,9 @@ docker run --rm --network host --volumes-from remudero-daemon \
   --env "GH_APP_ID=$APP_ID" --env "GH_APP_INSTALLATION_ID=$INSTALLATION_ID" \
   --env "GH_APP_PRIVATE_KEY_PATH=$KEY_PATH" \
   --workdir /home/node/Remudero/daemon-install --entrypoint /bin/sh "$IMAGE" \
-  -c 'umask 077; exec "$@"' field-trials-refresh /home/node/Remudero/daemon-install/bin/rmd field-trials \
+  -c 'umask 077; (set -C; printf "%s\n" "$1" "$2" "$3" > "${TMPDIR:-/tmp}/field-trials-weekly-site-input") || printf "%s\n" "field-trials-refresh: could not pass weekly site inputs" >&2; shift 3; exec "$@"' \
+  field-trials-refresh /tmp/field-trials-site-aggregates /field-trials/site /field-trials/console \
+  /home/node/Remudero/daemon-install/bin/rmd field-trials \
   --source core=craigoley/remudero --source site=craigoley/remudero-site --source console=craigoley/remudero-console \
   --ledger core=/home/node/Remudero/state --ledger site=/field-trials/site --ledger console=/field-trials/console \
   --out-dir /home/node/Remudero/state/field-trials \
