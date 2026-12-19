@@ -1019,14 +1019,6 @@ function censusReaderContext(root, child, options) {
   return createHash("sha256").update(JSON.stringify(input)).digest("hex");
 }
 
-/**
- * W1-T15588: the calibration context of a git-free snapshot run. The census files are read off disk under `root`
- * (the snapshot's own population), so no git process is spawned and the context still follows the tree.
- */
-export function snapshotReaderContext(snapshot, root, child, options) {
-  return digestSnapshotReaderContext(snapshot, root, child, options, readSnapshotContextBytes(options));
-}
-
 function readSnapshotContextBytes(options) {
   const path = options.env[CENSUS_SNAPSHOT_ENV];
   return path ? readFileSync(path) : null;
