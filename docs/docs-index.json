@@ -1970,6 +1970,12 @@
       "grepHint": "W1-T17182 authoritative task record"
     },
     {
+      "path": "docs/research/w1-t17204-authoritative-declarations.md",
+      "title": "W1-T17204 authoritative declarations",
+      "summary": "Run `W1-T17204-1797490425107` (head `6e4f1940f1b7d4da518e70a40f96327e8d314820`) filed a",
+      "grepHint": "W1-T17204 authoritative declarations"
+    },
+    {
       "path": "docs/research/w1-t9071-sandbox-recycle-action-failure.md",
       "title": "W1-T9071 sessions-action test failure in the sandbox",
       "summary": "CAUSE: `rsync` was missing from the sandbox's `PATH`. The action printed `codex-sessions-to-data-disk: FAILED: copy into <fixture>/data-disk/codex-sessions` an…",
