@@ -170,6 +170,8 @@ export async function evaluateFleetFlowDetectors(input: FleetFlowInput): Promise
       const event: LedgerLine = {
         run_id: `FLOW-${now}-${detector.id}`, task_id: "INCIDENT", step: "incident.event",
         source: "sre-lane", kind: "flow", name: finding.name,
+        // W1-T14647: the lane-owned flow template (incident-templates.ts); the row keeps its own fingerprint.
+        template_id: "sre-lane.flow-finding",
         fingerprint: createHash("sha256").update(`flow\u0000${finding.name}`, "utf8").digest("hex"),
         subject: finding.subject, population: finding.population, measured: finding.measured, bound,
         // Runbooks read the first key=value token, so the finding's exact subject must lead.
