@@ -78,11 +78,13 @@ function drive(provider: "claude" | "codex", events: unknown[], reviewer?: { rec
   lineage.finish("stream-ended");
   return { receipts, counts: lineage.commandKinds() };
 }
-/** A receipt less its per-stream uuid and its kind: what a reviewer and a non-reviewer run must agree on. */
+/** A receipt less its per-stream uuid and its reviewer-only command fields: what a reviewer and a non-reviewer run must agree on. */
 const withoutStream = (receipts: WorkerToolReceipt[]) => receipts.map((receipt) => {
   const rest: Partial<WorkerToolReceipt> = { ...receipt };
   delete rest.streamId;
   delete rest.commandKind;
+  delete rest.commandDigest; // W1-T14946: the digest and cwd are the other fields a reviewer's command receipt adds
+  delete rest.cwd;
   return rest;
 });
 
