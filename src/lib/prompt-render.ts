@@ -466,6 +466,7 @@ export function renderFixPrompt(opts: {
   // never a guessed remedy.
   reachableRemedyFiles?: readonly RemedyFileForGate[];
   scopeRetryPaths?: readonly string[];
+  ownerInstructions?: readonly string[];
   /** `renderSkillsPart` of the fix lane's selected skills; "", omitted, or a plan-gate round renders nothing. */
   skillsPart?: string;
 }): string {
@@ -483,7 +484,14 @@ export function renderFixPrompt(opts: {
       ]
     : [];
   // W1-T6434: a preserved dead-owner patch rides the same mode-agnostic slot.
-  const constraintBlock = [...operatorConstraintBlock, ...priorPartialWorkLines(opts.evidence.priorPartialWork),
+  const constraintBlock = [...operatorConstraintBlock,
+    ...(opts.ownerInstructions === undefined ? [] : [
+      "Never add a gate exclusion or baseline entry without the operator's explicit yes naming the exact path.",
+      "For a census map key, request exact file#key scope with FIX_OUTCOME: NEEDS_SCOPE file#key; a file grant alone does not grant a key.",
+      ...(opts.ownerInstructions.length === 0 ? [] : ["", "OWNER INSTRUCTIONS (from the PR conversation; override the task design):",
+        CI_LOG_FENCE_OPEN, ...opts.ownerInstructions.map(neutralizeFenceMarkers), CI_LOG_FENCE_CLOSE]),
+    ]),
+    ...priorPartialWorkLines(opts.evidence.priorPartialWork),
     ...(taskSemanticRevision(opts.task) === undefined ? [] : [
       ...(opts.task.design ? ["", "AUTHORITATIVE TASK DESIGN:", opts.task.design] : []),
       ...(opts.task.amendment ? ["", "AUTHORITATIVE TASK AMENDMENT:", opts.task.amendment] : []),

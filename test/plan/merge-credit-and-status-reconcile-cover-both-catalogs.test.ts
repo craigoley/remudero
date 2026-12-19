@@ -175,6 +175,60 @@ test("a mixed-status inline catalog passes the real ops landing preflight", asyn
   assert.match(preflights[0]!.body, /status: 'merged' # plan-reconcile W1-T900101/);
   assert.equal(f.calls.filter(call => call.root === f.opsRoot).length, 1);
 });
+test("grep: W1-T14579 criterion 1 in test/plan/merge-credit-and-status-reconcile-cover-both-catalogs.test.ts", async t => {
+  const run = async (touchCarried: boolean) => {
+    const f = fixture(t);
+    const updater = gitRepo({ cloneFrom: f.opsOrigin.dir, scope: t, kind: touchCarried ? "ops-main-carried-advance" : "ops-main-unrelated-advance" });
+    git(updater.dir, "config", "user.name", "fixture"); git(updater.dir, "config", "user.email", "fixture@remudero.invalid");
+    const changedPath = touchCarried ? `plan/tasks.d/${opsIds[0]}.yaml` : "src/unrelated-after-pin.ts";
+    const content = touchCarried
+      ? shard(opsIds[0]!).replace("title: Reconcile the fixture status", "title: amended after the pin")
+      : "export const unrelatedAfterPin = true;\n";
+    writeFileSync(join(updater.dir, changedPath), content);
+    git(updater.dir, "add", changedPath); git(updater.dir, "commit", "--quiet", "-m", "test: advance ops main after status pin");
+    const movedMain = git(updater.dir, "rev-parse", "HEAD");
+
+    const ghAsync = async (args: string[]) => {
+      if (args[0] === "pr" && args[1] === "list") return "[]";
+      if (args[0] === "pr" && args[1] === "create") return "https://github.com/fixture-private/ops/pull/900100\n";
+      throw new Error(`unexpected gh call: ${JSON.stringify(args)}`);
+    };
+    const land = f.options.land;
+    let opsResult: Awaited<ReturnType<typeof landPlanReconcileShardsAsync>> | undefined;
+    f.options.land = (root, inputs, opts) => root === f.opsRoot
+      ? withLiveWritesAllowed(async () => {
+        git(updater.dir, "push", "--quiet", "origin", "main");
+        assert.notEqual(movedMain, f.currentOpsCommit(), "positive control: ops main advanced after the catalog pin");
+        opsResult = await landPlanReconcileShardsAsync(root, inputs, { ...opts, ghAsync }); return opsResult;
+      })
+      : land(root, inputs, opts);
+    const input = await buildPlanReconcileProductionInput(f.options); assert.ok(input);
+    const report = planReconcileCadence(input);
+    if (touchCarried) {
+      await assert.rejects(input.settled(), /ops-status-source-moved/);
+      assert.equal(report.drift, 20);
+      assert.deepEqual(git(f.opsOrigin.dir, "for-each-ref", "--format=%(refname)", "refs/heads/"), "refs/heads/main");
+    } else {
+      await input.settled();
+      assert.equal(report.drift, 20);
+      assert.equal(opsResult?.landed, true, String(opsResult?.error));
+      const branches = git(f.opsOrigin.dir, "for-each-ref", "--format=%(refname:short)", "refs/heads/").split("\n").filter(ref => ref !== "main" && ref !== "");
+      assert.equal(branches.length, 1, "production ops landing pushed its candidate branch");
+      const tip = git(f.opsOrigin.dir, "rev-parse", `refs/heads/${branches[0]}`);
+      assert.equal(git(f.opsOrigin.dir, "rev-parse", `${tip}^`), movedMain, "candidate is based on advanced ops main");
+    }
+  };
+  await run(false);
+  await run(true);
+});
+test("grep: W1-T14579 criterion 2 in test/plan/merge-credit-and-status-reconcile-cover-both-catalogs.test.ts", async t => {
+  // Keep the pre-existing both-catalogs cases intact; this named case is an explicit preservation sentinel.
+  const f = fixture(t);
+  const input = await buildPlanReconcileProductionInput(f.options); assert.ok(input);
+  const report = planReconcileCadence(input); await input.settled();
+  assert.equal(report.drift, 20);
+  assert.deepEqual(f.calls.map(call => call.root), [f.publicRoot, f.opsRoot]);
+});
 test("a checkout ahead of the pinned ops main keeps ops status reconciliation based on that pin", async t => {
   const f = fixture(t);
   writeFileSync(join(f.opsRoot, "src", "unrelated.ts"), "export const later = true;\n");

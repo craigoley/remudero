@@ -1422,7 +1422,7 @@ import { impossibleCanaryCommand, runImpossibleCanary } from "./lib/impossible-c
 import { buildFieldTrialsFlowSnapshot, fieldTrialsCommand } from "./lib/field-trials-flow.js";
 import { cashTrialPolicy, cashTrialSpawnFields, decideCashTrial } from "./lib/cash-trial.js";
 import { foldTriageLaneOutcomes, triageOutcomesCommand } from "./lib/triage-lane-outcomes.js";
-import { benchmarkNonDispatchSpawn, benchmarkRunAssignmentReceipt, benchmarkRunAttemptReceipt, benchmarkRunTerminalReceipt, benchmarkWorkerAttemptResources, executingHarnessRevision, withCallerOwnedReceipt, withReceiptIdentity, type BenchmarkStackEvidence, attemptAssignmentJoin, recordBenchmarkWorkerAttempt, benchmarkEvidenceLedgerPath, nonDispatchBenchmarkWork, observeBenchmarkWork, receiptOrphanedAssignments, sweepInflightLocksWithReceipts, type BenchmarkWorkInput, terminalVerdictFields, namedTaskWork, planTaskBenchmarkWork, type BenchmarkTaskWorkReader } from "./lib/benchmark-run.js";
+import { benchmarkNonDispatchSpawn, benchmarkResourceGapFields, benchmarkRunAssignmentReceipt, benchmarkRunAttemptReceipt, benchmarkRunTerminalReceipt, benchmarkWorkerAttemptResources, executingHarnessRevision, withCallerOwnedReceipt, withReceiptIdentity, type BenchmarkStackEvidence, attemptAssignmentJoin, recordBenchmarkWorkerAttempt, benchmarkEvidenceLedgerPath, nonDispatchBenchmarkWork, observeBenchmarkWork, receiptOrphanedAssignments, sweepInflightLocksWithReceipts, type BenchmarkWorkInput, terminalVerdictFields, namedTaskWork, planTaskBenchmarkWork, type BenchmarkTaskWorkReader } from "./lib/benchmark-run.js";
 export { planTaskBenchmarkWork };
 import { repairReceiptFields, type RepairReceiptContext } from "./lib/repair-cost-evidence.js";
 
@@ -10365,9 +10365,9 @@ export function dispatchFallbackObserver(
     let resources: Record<string, unknown> = {};
     try { if (attempt.result) resources = benchmarkWorkerAttemptResources(attempt.result); }
     catch (error) {
-      resources = { benchmark_run_unavailable_reason: "worker-result-fields-unavailable" };
-      console.error(JSON.stringify({ event: "benchmark.dispatch_fallback_resource_unavailable",
-        reason: "worker-result-fields-unavailable",
+      const reason = "worker-result-fields-unavailable";
+      resources = { benchmark_run_unavailable_reason: reason, ...benchmarkResourceGapFields(reason) };
+      console.error(JSON.stringify({ event: "benchmark.dispatch_fallback_resource_unavailable", reason,
         error_class: error instanceof TypeError ? "TypeError" : error instanceof Error ? "Error" : "non-error" }));
     }
     try { log("worker.attempt", { ...attemptAssignmentJoin(attempt.selectionAssignmentId, false),
@@ -14487,6 +14487,27 @@ function* reapBranchesSteps(
   // A failed bulk walk reads every head "open", so it proves no "none" and must not clear the cache.
   if (!prReadFailed) opts.onNoPrHeadCacheUpdate?.(nextNoPrHeadCache(facts, tipShaByName));
 
+  // PRIMARY CONTROL: bound patch-id work per head; over-cap or unreadable histories stay unknown.
+  const patchIdCommitCap = 100;
+  for (const f of facts) {
+    const sha = tipShaByName.get(f.name);
+    if (f.prState !== "none" || f.tipInMain !== false || sha === undefined) continue;
+    try {
+      const commits = (yield* step(() => containmentGit([
+        "log", "--format=%H", `--max-count=${patchIdCommitCap + 1}`, `origin/main..${sha}`,
+      ]))).trim().split("\n").filter(Boolean);
+      if (commits.length === 0 || commits.length > patchIdCommitCap) continue;
+      const patches = (yield* step(() => containmentGit(["cherry", "origin/main", sha])))
+        .trim().split("\n").filter(Boolean);
+      // Cherry omits merges: only a complete answer for every counted commit can certify a head.
+      if (patches.length === commits.length && patches.every((line) => /^[+-] [0-9a-f]+$/.test(line))) {
+        f.patchIdEquivalentInMain = patches.every((line) => line.startsWith("- "));
+      }
+    } catch (err) {
+      if (!opts.quiet) console.error(`rmd reap-branches: patch-id equivalence unknown for ${f.name} (${String(err)})`);
+    }
+  }
+
   const plan = planBranchReap(facts, DECLARED_BRANCH_GUARDS);
   const readFile = opts.readFile ?? ((p: string) => readFileSync(p, "utf8"));
   const keptReversibleClose = keepReversiblyClosedHeads(plan, () => {
@@ -17985,7 +18006,7 @@ export async function nextTaskIdCommand(
         if (handle.takenOver) logRow("next_task_id.reclaimed", reservationTakeoverFields(handle, handle.takenOver));
         if (i === 0 && handle.taskId !== mint.id) console.log(`(note: the reservation walk advanced from ${mint.id}; ${handle.taskId} is the id actually HELD)`);
       });
-      for (const line of contested.slice(contestedAt[held.length - 1] ?? 0)) console.log(line);
+      for (const line of contested.slice(contestedAt[held.length - 1] ?? 0)) console.error(line);
       const summary = countArg.explicit ? describeHeldTaskIds(held, countArg.count) : undefined;
       if (summary) console.log(summary.held);
       if (summary?.partial && error !== undefined) console.error(summary.partial);

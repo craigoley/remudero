@@ -595,10 +595,9 @@ function finalSummaryAllPass(output) {
     counts.fail === 0 && counts.cancelled === 0 && (counts.todo ?? 0) === 0;
 }
 
-function emptyCoverageFailure(cmd, args, output) {
+function unreportableCoverageFailure(cmd, args, output) {
   return isNodeCommand(cmd) && args.includes("--test") && args.includes("--experimental-test-coverage") &&
-    /ERR_OPERATION_FAILED[^\n]*(?:coverage file is empty:|failed to parse coverage file )/.test(output) &&
-    finalSummaryAllPass(output);
+    /ERR_OPERATION_FAILED[^\n]*(?:coverage file is empty:|failed to parse coverage file )/.test(output);
 }
 
 // A child killed mid-write leaves a truncated report; it moves beside rawDir as evidence, never deleted.
@@ -630,29 +629,35 @@ function setAsideUnreportable(rawDir) {
   return dropped;
 }
 
-async function recoverEmptyCoverage(treeBefore, first, cmd, args, rawDir) {
+/** Sets aside empty or truncated reports and rebuilds lcov from the remaining first-pass reports. */
+async function recoverEmptyCoverage(rawDir, args) {
   let dropped;
   try {
     dropped = setAsideUnreportable(rawDir);
   } catch (error) {
     console.error(`test-with-retry: could not drop empty or truncated coverage files: ${error.message}`);
-    return reportTrackedTreeDirt(treeBefore, first.code);
+    return null;
   }
-  if (dropped.length === 0 || !coverageOptions(args).output) return reportTrackedTreeDirt(treeBefore, first.code);
+  if (dropped.length === 0 || !coverageOptions(args).output) return null;
   const env = coverageChildEnvironment({ ...process.env, NODE_V8_COVERAGE: "" });
   // The rebuild is this script, not a test run, even though the coverage command's own args ride along.
   const rebuilt = await runChild(process.execPath, rebuildCoverageChildArgs(rawDir, args), env);
-  let code = rebuilt.code;
+  return { code: rebuilt.code, dropped };
+}
+
+async function retryEmptyCoverage(treeBefore, first, cmd, args, rawDir) {
+  const rebuilt = await recoverEmptyCoverage(rawDir, args);
+  if (rebuilt === null) return reportTrackedTreeDirt(treeBefore, first.code);
+  let { code } = rebuilt;
+  const { dropped } = rebuilt;
   if (code === 1) {
     console.log(`FLAKE-RETRY: coverage rebuild failed — retrying the coverage shard once — ${dropped.join(", ")}`);
-    const second = await runOnce(cmd, args, { ...env, NODE_V8_COVERAGE: rawDir });
+    const second = await runOnce(cmd, args, coverageChildEnvironment({ ...process.env, NODE_V8_COVERAGE: rawDir }));
     code = second.code;
     if (code !== 0) recordFlakeEvidence("retry ALSO failed", parseFailingTestNames(second.output));
   }
   if (code === 0) {
-    const line = `FLAKE-RETRY-RECOVERED: dropped unreportable coverage file(s) — ${dropped.join(", ")}`;
-    console.log(line);
-    if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, line + "\n");
+    recordCoverageRecovery("dropped unreportable coverage file(s)", dropped);
   }
   // W1-T8585: the rebuild repairs coverage only; a run whose own summary is not all-pass keeps its code.
   return reportTrackedTreeDirt(treeBefore, code === 0 && finalSummaryAllPass(first.output) ? 0 : first.code || 1);
@@ -900,9 +905,11 @@ export async function main(argv) {
     if (!repaired) reportUnparseableCoverage(first, rawCoverageDir);
     if (repaired && !namedFailure && finalSummaryAllPass(first.output)) return reportTrackedTreeDirt(treeBefore, 0);
   }
-  if (coverageFirstPass && !namedFailure && emptyCoverageFailure(cmd, args, first.output)) return recoverEmptyCoverage(treeBefore, first, cmd, args, rawCoverageDir);
+  const unreportable = coverageFirstPass && unreportableCoverageFailure(cmd, args, first.output);
+  if (unreportable && !namedFailure && finalSummaryAllPass(first.output)) return retryEmptyCoverage(treeBefore, first, cmd, args, rawCoverageDir);
   if (coverageFirstPass) {
-    const code = await coverageRetry(treeBefore, first.code, coverageRetryInvocation(cmd, args, failedFiles), failedFiles, firstNames);
+    const rebuild = unreportable && !packedDir ? { rawDir: rawCoverageDir, args } : undefined;
+    const code = await coverageRetry(treeBefore, first.code, coverageRetryInvocation(cmd, args, failedFiles), failedFiles, firstNames, rebuild);
     return packed ? code : code || 1;
   }
 
@@ -957,7 +964,7 @@ function reportUnparseableCoverage(first, rawDir) {
 }
 
 /** W1-T4398 — the coverage lane's pass two. Pass one's code stands when nothing can be retried. */
-async function coverageRetry(treeBefore, firstCode, retry, failedFiles, firstNames) {
+async function coverageRetry(treeBefore, firstCode, retry, failedFiles, firstNames, rebuild) {
   if (retry === null) {
     console.log("FLAKE-RETRY-FILES: no failed test file could be named — the instrumented run is not repeated, and its verdict stands");
     return reportTrackedTreeDirt(treeBefore, firstCode);
@@ -967,12 +974,19 @@ async function coverageRetry(treeBefore, firstCode, retry, failedFiles, firstNam
   if (second.code !== 0) {
     recordFlakeEvidence("retry ALSO failed", parseFailingTestNames(second.output));
     appendFlakeLedger(parseFailingTestEntries(second.output), "retry ALSO failed");
+    return reportTrackedTreeDirt(treeBefore, second.code);
+  }
+  if (rebuild) {
+    const rebuilt = await recoverEmptyCoverage(rebuild.rawDir, rebuild.args);
+    if (rebuilt?.code !== 0) return reportTrackedTreeDirt(treeBefore, firstCode);
+    const names = firstNames.length > 0 ? firstNames : failedFiles;
+    recordCoverageRecovery("retry passed and rebuilt lcov after dropping unreportable coverage file(s)", [...names, ...rebuilt.dropped]);
   } else {
     const line = `FLAKE-RETRY-RECOVERED: a flake, not a pass — coverage figures are pass one's — ${firstNames.join(", ") || "(no test name parsed from output)"}`;
     console.log(line);
     if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, line + "\n");
   }
-  return reportTrackedTreeDirt(treeBefore, second.code);
+  return reportTrackedTreeDirt(treeBefore, 0);
 }
 
 /**
