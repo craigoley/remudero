@@ -4,13 +4,18 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { setTimeout as sleep } from "node:timers/promises";
+import { gzipSync } from "node:zlib";
 
 import { buildLedgerCompactionDaemonHooks, daemonCommand, lastLedgerCompactionFiredAtMs } from "../src/run-task.js";
 import { fixedClock } from "../src/lib/clock.js";
 import { loadConfig } from "../src/lib/config.js";
 import type { LedgerCompactCommandDeps } from "../src/lib/ledger-compact.js";
-import type { DaemonDeps, DaemonSummary } from "../src/lib/daemon.js";
+import { runDaemon, type DaemonDeps, type DaemonSummary } from "#src/lib/daemon.js";
 import { requestRestartInPlace, restartInPlaceFilePath } from "#src/lib/fleet-control.js";
+import { readLedgerUnionRawLinesSync } from "#src/lib/ledger-union.js";
+import { loadPlanFromYaml } from "#src/lib/plan.js";
+import { hostIndependentDaemonDeps } from "#test/helpers/daemon-host-pins.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 type Compactor = (rest: string[], deps: LedgerCompactCommandDeps) => number;
@@ -46,9 +51,75 @@ function writeOverboundCorpus(stateDir: string): void {
   }
 }
 
-test("daemonCommand: the self-target daemon wires and runs the bounded ledger compaction rung", async () => {
+const sweepFixtureDeps = () => ({
+  ...hostIndependentDaemonDeps(),
+  refreshMerged: () => () => false,
+  runOne: async () => assert.fail("the plan is empty"),
+  sleep: (ms: number) => sleep(ms),
+});
+const sweepFixtureOpts = { pollIntervalMs: 10, sweepWallClockBoundMs: 500 };
+
+function deferred(): { promise: Promise<void>; resolve: () => void } {
+  let resolve!: () => void;
+  const promise = new Promise<void>((done) => { resolve = done; });
+  return { promise, resolve };
+}
+
+test("W1-T14480 criterion 1: full sweeps start and settle within their bound during a held compaction", async () => {
+  const release = deferred();
+  let stop = false;
+  let active = false;
+  let released = false;
+  let runs = 0;
+  let starts = 0;
+  const settled: Array<Record<string, unknown>> = [];
+  const watchdog = setTimeout(() => { stop = true; release.resolve(); }, 2_000);
+  try {
+    await runDaemon(loadPlanFromYaml("[]", "sweep overlap fixture"), {
+      ...sweepFixtureDeps(),
+      checkStop: () => stop ? "fixture finished" : undefined,
+      checkLedgerCompaction: () => ({ fire: !released, overBound: true, reason: "fixture pressure" }),
+      runLedgerCompaction: async () => {
+        runs++;
+        active = true;
+        await release.promise;
+        active = false;
+        return undefined;
+      },
+      sweep: () => { if (active) starts++; },
+      log: (step, fields = {}) => {
+        if (step === "daemon.sweep.settled" && active) {
+          settled.push(fields);
+          if (settled.length === 2) {
+            released = true;
+            release.resolve();
+          }
+        }
+        if (step === "ledger_compaction.nothing_eligible") stop = true;
+      },
+    }, sweepFixtureOpts);
+  } finally {
+    clearTimeout(watchdog);
+    release.resolve();
+  }
+  assert.equal(starts, 2, "two full passes start while the compaction is still held");
+  assert.equal(runs, 1, "the iteration and due timer share one compaction flight");
+  assert.equal(settled.length, 2);
+  for (const row of settled) {
+    assert.equal(row.abandoned, false);
+    assert.ok(Number(row.elapsed_ms) < Number(row.bound_ms));
+  }
+});
+
+test("W1-T14480 criterion 2: the real daemon compactor preserves the ledger union while sweeps continue", async () => {
   const { home, planPath, stateDir } = fixtureHome();
   writeOverboundCorpus(stateDir);
+  const old = new Date(Date.now() - 5 * 24 * 60 * 60_000).toISOString();
+  const archive = join(stateDir, `ledger.${old.replace(/[:.]/g, "-")}.ndjson.gz`);
+  const archivedRow = JSON.stringify({ ts: old, step: "fixture.gz" });
+  const liveRow = JSON.stringify({ ts: new Date().toISOString(), step: "fixture.live" });
+  writeFileSync(archive, gzipSync(`${archivedRow}\n`));
+  writeFileSync(join(stateDir, "ledger.ndjson"), `${liveRow}\n`);
   const oldHome = process.env.HOME;
   process.env.HOME = home;
   let captured: DaemonDeps | undefined;
@@ -72,24 +143,104 @@ test("daemonCommand: the self-target daemon wires and runs the bounded ledger co
 
     const decision = captured.checkLedgerCompaction!();
     assert.equal(decision.fire, true, decision.reason);
-    assert.match(decision.reason, /401 archive\(s\) > 400/);
+    assert.match(decision.reason, /402 archive\(s\) > 400/);
+    const before = readLedgerUnionRawLinesSync(stateDir, { refuseIncomplete: true });
+    assert.equal(before.ok, true);
+    assert.ok(before.rawLines.includes(archivedRow) && before.rawLines.includes(liveRow));
 
-    const outcome = await captured.runLedgerCompaction!();
+    const release = deferred();
+    let started = false;
+    let sweptDuringCompaction = false;
+    let stop = false;
+    let outcome: Awaited<ReturnType<NonNullable<DaemonDeps["runLedgerCompaction"]>>>;
+    const watchdog = setTimeout(() => release.resolve(), 2_000);
+    try {
+      await runDaemon(loadPlanFromYaml("[]", "ledger union fixture"), {
+        ...sweepFixtureDeps(),
+        checkStop: () => stop ? "fixture finished" : undefined,
+        checkLedgerCompaction: captured.checkLedgerCompaction,
+        runLedgerCompaction: async () => {
+          started = true;
+          const work = captured!.runLedgerCompaction!();
+          [, outcome] = await Promise.all([release.promise, work]);
+          return outcome;
+        },
+        sweep: () => {
+          if (!started) return;
+          sweptDuringCompaction = true;
+          release.resolve();
+        },
+        log: (step) => {
+          if (step === "ledger_compaction.ran" || step === "ledger_compaction.run_failed") stop = true;
+        },
+      }, sweepFixtureOpts);
+    } finally {
+      clearTimeout(watchdog);
+    }
+    assert.equal(sweptDuringCompaction, true, "the next sweep entered before the compactor was released");
     assert.deepEqual(
       outcome && {
         sourceCount: outcome.sourceCount,
         rowsWritten: outcome.rowsWritten,
         duplicatesCollapsed: outcome.duplicatesCollapsed,
       },
-      // W1-T14729: the pass is bounded by its byte budget alone, so all 401 small archives merge at once.
-      { sourceCount: 401, rowsWritten: 1, duplicatesCollapsed: 400 },
+      { sourceCount: 402, rowsWritten: 2, duplicatesCollapsed: 400 },
       "the real production hook invokes exactly one pass over every archive the byte budget admits",
     );
     assert.ok(outcome?.archiveName, "the outcome names the durable replacement archive");
     assert.ok(existsSync(join(stateDir, outcome!.archiveName)), "the replacement was atomically written in the configured state dir");
+    const after = readLedgerUnionRawLinesSync(stateDir, { refuseIncomplete: true });
+    assert.equal(after.ok, true);
+    assert.deepEqual(after.rawLines.sort(), before.rawLines.sort());
   } finally {
     rmSync(home, { recursive: true, force: true });
   }
+});
+
+test("W1-T14480 criterion 3: an overdue sweep reports the last step once before it settles", async () => {
+  const release = deferred();
+  const rows: Array<{ step: string; fields: Record<string, unknown> }> = [];
+  let stop = false;
+  let lastStep: string | undefined;
+  await runDaemon(loadPlanFromYaml("[]", "overdue sweep fixture"), {
+    ...sweepFixtureDeps(),
+    checkStop: () => stop ? "fixture finished" : undefined,
+    sweep: () => {
+      lastStep = "sweep.full_prelude";
+      return release.promise;
+    },
+    lastStepBeforeBlock: () => lastStep,
+    log: (step, fields = {}) => {
+      rows.push({ step, fields });
+      if (step === "daemon.sweep.abandoned") {
+        release.resolve();
+        stop = true;
+      }
+    },
+  }, { pollIntervalMs: 10, sweepWallClockBoundMs: 40 });
+  const overdue = rows.filter(({ step }) => step === "daemon.sweep_overdue");
+  assert.equal(overdue.length, 1);
+  assert.equal(overdue[0]!.fields.last_step, "sweep.full_prelude");
+  assert.equal(overdue[0]!.fields.bound_ms, 40);
+  assert.ok(Number(overdue[0]!.fields.elapsed_ms) >= 40);
+  assert.ok(rows.indexOf(overdue[0]!) < rows.findIndex(({ step }) => step === "daemon.sweep.settled"));
+});
+
+test("a sweep that blocks the timer still reports an overrun when it settles", async () => {
+  let stop = false;
+  const overdue: Array<Record<string, unknown>> = [];
+  await runDaemon(loadPlanFromYaml("[]", "blocked sweep timer fixture"), {
+    ...sweepFixtureDeps(),
+    checkStop: () => stop ? "fixture finished" : undefined,
+    sweep: () => { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 40); },
+    log: (step, fields = {}) => {
+      if (step === "daemon.sweep_overdue") overdue.push(fields);
+      if (step === "daemon.sweep.settled") stop = true;
+    },
+  }, { pollIntervalMs: 10, sweepWallClockBoundMs: 20 });
+  assert.equal(overdue.length, 1);
+  assert.equal(overdue[0]!.last_step, "daemon.sweep.started");
+  assert.ok(Number(overdue[0]!.elapsed_ms) > 20);
 });
 
 test("W1-T3959: daemonCommand wires durable terminal refusal reads from the configured state root", async () => {

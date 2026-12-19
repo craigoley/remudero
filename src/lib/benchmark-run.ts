@@ -554,6 +554,12 @@ export function unreportedAttemptCounts(reason: string): AttemptCounts {
     ...attemptCount("cached_input_tokens", undefined, reason) };
 }
 
+export function benchmarkResourceGapFields(reason: string) {
+  return { served_model_unavailable_reason: reason, billing_mode_unavailable_reason: reason,
+    cost_unavailable_reason: reason, turns_unreported_reason: reason, model_steps_unreported_reason: reason,
+    uncached_input_tokens_unreported_reason: reason, cached_input_tokens_unreported_reason: reason };
+}
+
 /** W1-T12151: attempt counts. `tokens` remains unchanged for older readers. */
 function attemptCounts(result: WorkerResult, observedEnvelope: boolean, tokensObserved: boolean,
   usageState: string | undefined): AttemptCounts {
@@ -985,9 +991,9 @@ export function benchmarkNonDispatchSpawn(
         let resources: Record<string, unknown> = {};
         try { if (attempt.result) resources = benchmarkWorkerAttemptResources(attempt.result); }
         catch (error) {
-          resources = { benchmark_run_unavailable_reason: "worker-result-fields-unavailable" };
-          console.error(JSON.stringify({ event: "benchmark.non_dispatch_resource_unavailable", lane,
-            reason: "worker-result-fields-unavailable",
+          const reason = "worker-result-fields-unavailable";
+          resources = { benchmark_run_unavailable_reason: reason, ...benchmarkResourceGapFields(reason) };
+          console.error(JSON.stringify({ event: "benchmark.non_dispatch_resource_unavailable", lane, reason,
             error_class: error instanceof TypeError ? "TypeError" : error instanceof Error ? "Error" : "non-error" }));
         }
         recordAttempt({ ...attemptAssignmentJoin(attempt.selectionAssignmentId, false),
@@ -1010,9 +1016,9 @@ export function benchmarkNonDispatchSpawn(
     let resources: Record<string, unknown>;
     try { resources = benchmarkWorkerAttemptResources(result); }
     catch (error) {
-      resources = { benchmark_run_unavailable_reason: "worker-result-fields-unavailable" };
-      console.error(JSON.stringify({ event: "benchmark.non_dispatch_resource_unavailable", lane,
-        reason: "worker-result-fields-unavailable",
+      const reason = "worker-result-fields-unavailable";
+      resources = { benchmark_run_unavailable_reason: reason, ...benchmarkResourceGapFields(reason) };
+      console.error(JSON.stringify({ event: "benchmark.non_dispatch_resource_unavailable", lane, reason,
         error_class: error instanceof TypeError ? "TypeError" : error instanceof Error ? "Error" : "non-error" }));
     }
     recordAttempt({ ...attemptAssignmentJoin(assignmentId, false),

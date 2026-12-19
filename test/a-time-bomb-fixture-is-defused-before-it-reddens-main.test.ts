@@ -7,9 +7,12 @@ import { fileURLToPath } from "node:url";
 
 import { fixedClock } from "#src/lib/clock.js";
 import { gateGardenSpec, loadGateProbes, renderDefuseShard, type GateDefuseSources } from "#src/lib/gate-gardener.js";
-import { gardenStatePath, runGarden, type GardenCheckout } from "#src/lib/gardener.js";
+import { gardenStatePath, runGarden, runGardenAsync, type GardenCheckout } from "#src/lib/gardener.js";
+import { planDestinationPath } from "#src/lib/plan-destination.js";
+import { withMovedFromLine } from "#src/lib/plan-task-move.js";
 import { loadPlanFromYaml } from "#src/lib/plan.js";
 import { lintPlanCommand } from "#src/run-task.js";
+import { withGhShim } from "#test/helpers/gh-shim.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
@@ -123,6 +126,65 @@ test("W1-T5539: queued shards cover a file and urgent crossings have priority on
   const urgent = await fixture(3);
   const action = gateGardenSpec(urgent.deps, urgent.probes, urgent.sources).inventory().candidates.find((a) => a.class === "defuse")!;
   assert.equal(loadPlanFromYaml(renderDefuseShard(action, "W1-T6002").text, "urgent").tasks[0]!.priority, 1);
+});
+
+function runAwaitedDefuse(f: Awaited<ReturnType<typeof fixture>>, overrides: GateDefuseSources = {}) {
+  for (const lane of ["compress", "headroom", "false-positive"]) f.put(`state/GATE_OFF-${lane}`, "");
+  const { openOrigins: _openOrigins, ...sources } = f.sources;
+  return runGardenAsync(gateGardenSpec(f.deps, f.probes, {
+    ...sources,
+    execFile: (command, args, options) => command === "gh" ? "[]" : execFileSync(command, args, options),
+    ...overrides,
+  }), f.deps);
+}
+
+test("W1-T14588: a crossing covered by a merged ops filing is not filed again", async () => {
+  for (const status of ["merged", "queued"] as const) {
+    const f = await fixture(3);
+    const action = gateGardenSpec(f.deps, f.probes, f.sources).inventory().candidates.find((a) => a.class === "defuse")!;
+    const id = "W1-T5999";
+    const { text, refused } = renderDefuseShard(action, id);
+    assert.equal(refused, undefined);
+    let opsText = text.replace("status: queued", `status: ${status}`);
+    if (status === "queued") {
+      const path = "plan/tasks.d/defuse.yaml";
+      f.put(path, text);
+      f.repo.git("add", path);
+      f.repo.git("commit", "-qm", "seed the public record at copy");
+      opsText = withMovedFromLine(text, id, f.repo.git("rev-parse", "HEAD"));
+      f.put(path, text.replace("status: queued", "status: blocked"));
+    }
+    const plan = loadPlanFromYaml(opsText, "ops defuse");
+    const pass = await runAwaitedDefuse(f, { opsSnapshot: {
+      outcome: "ok", plan, counts: { treeEntries: 3, shards: 1, bytes: opsText.length, passes: 1, fetchedObjects: [], cachedObjects: 0 },
+    } });
+    assert.equal(pass.prUrl, undefined, status);
+    assert.equal(f.landed.length, 0, status);
+    assert.equal(f.minted(), 0, status);
+    assert.deepEqual(f.rows.filter((r) => r.step === "gate_garden.defuse_deferred").map((r) => r.extra?.file), [FILE], status);
+  }
+});
+
+test("W1-T14588: an unreadable ops catalog defers the defuse filing", async () => {
+  for (const [configuration, outcome] of [
+    [JSON.stringify({ repository: "acme/ops", kinds: ["task"] }), "unreadable"],
+    ["{", "destination_unreadable"],
+  ] as const) {
+    const f = await fixture(3);
+    writeFileSync(planDestinationPath(f.deps.stateDir), configuration);
+    const pass = await withGhShim([{ when: "api repos/acme/ops", stderr: "gh: HTTP 503", exit: 1 }], async (shim) => {
+      const result = await runAwaitedDefuse(f);
+      assert.deepEqual(shim.calls(), outcome === "unreadable" ? ["api repos/acme/ops"] : []);
+      return result;
+    });
+    assert.equal(pass.prUrl, undefined, outcome);
+    assert.equal(f.landed.length, 0, outcome);
+    assert.equal(f.minted(), 0, outcome);
+    assert.deepEqual(f.rows.filter((r) => r.step === "gate_garden.defuse_deferred").map((r) => r.extra), [{
+      file: FILE, line: 2, crossingDate: "2026-10-07T00:00:00.000Z", leadDays: 21,
+      reason: "ops_catalog_unreadable", opsCatalogOutcome: outcome,
+    }]);
+  }
 });
 
 test("W1-T5539: time advancing without a commit discovers the lead crossing", async () => {
