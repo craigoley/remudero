@@ -13751,3 +13751,56 @@
 # (plan/tasks.d/W1-T3764-*.yaml) is already `retirement: closed`; #6029 made the control accept
 # /^(?:hooks\/pre-push:)?1:#!\/bin\/sh$/m and test/a-proof-can-name-an-extensionless-file.test.ts
 # passes (6/6) on main. Nothing left to change; W1-T5973 (scope update) is therefore moot.
+
+- id: W1-T13524
+  title: "The flow remedy gardener charges only episodes its owner failed to clear"
+  repo: remudero
+  type: implement
+  verify: auto
+  principles: {tdd: strict}
+  budget_usd: 12.00
+  risk: medium
+  origin: "restored by W1-T15130; the original record was absent from plan/tasks.yaml although its code and tests shipped (#20693)"
+  plan_refs: [W1-T12548]
+  files:
+    - src/lib/flow-remedy-gardener.ts
+    - test/gardeners/the-flow-remedy-gardener-charges-only-episodes-its-owner-failed-to-clear.test.ts
+  status: merged
+  attempts: 0
+  rationale: |
+    RESTORED, NOT RE-DERIVED. The recon artifact state/recon-artifacts/W1-T13524.json was unreadable
+    (absent from the worktree and from origin/run-W1-T13524-1795513624598's tree), so this design is
+    DRAFTED FROM SHIPPED SOURCE: src/lib/flow-remedy-gardener.ts (neverFlowEligible, ownerActed,
+    markEligibility, eligibleSlice, ladderOf) and the test file named in files:.
+    The earlier run branch run-W1-T13524-1795513624598 (origin/run-W1-T13524-1795513624598) was read with git show; its head is a
+    checkpoint (b59b123966) carrying no task record. The work shipped as commit 08a7a48a88 (#20693).
+  design: |
+    DRAFTED FROM SHIPPED SOURCE (artifact unreadable). The flow remedy gardener prices an own-red
+    episode against its owner only when the owner failed to clear it.
+    INVARIANT owner-failures-still-file: an unowned blocker and an owner failure with no owner-acted
+    exclusion still file a remedy.
+    INVARIANT pending-and-held-never-owner-failures: a pending-checks wait or a held draft is never
+    eligible on any arm.
+    INVARIANT owner-acted-exempt-only-on-failed-and-open-age: an owner-acted episode is ineligible only
+    on the failed and open-age arms; the unowned arm stays.
+    INVARIANT widened-before-window-needs-eligible-overlap: a filing needs eligible overlap with the
+    widened before-window and explains its episodes.
+  acceptance:
+    - claim: "owner fix, review and acted observations suppress a flow-blocker filing"
+      proof: "unit test: W1-T13524 criterion 1"
+    - claim: "terminal observations, pending waits and held drafts never qualify"
+      proof: "unit test: W1-T13524 criterion 2"
+    - claim: "filing needs eligible overlap with the widened before-window and explains its episodes"
+      proof: "unit test: W1-T13524 criterion 3"
+    - claim: "the existing unowned, terminal failure and open-age eligibility arms still apply"
+      proof: "unit test: W1-T13524 criterion 4"
+    - claim: "invariant:owner-failures-still-file — see design"
+      proof: "grep: W1-T13524 criterion 4 in test/gardeners/the-flow-remedy-gardener-charges-only-episodes-its-owner-failed-to-clear.test.ts"
+    - claim: "invariant:pending-and-held-never-owner-failures — see design"
+      proof: "grep: W1-T13524 criterion 2 in test/gardeners/the-flow-remedy-gardener-charges-only-episodes-its-owner-failed-to-clear.test.ts"
+    - claim: "invariant:owner-acted-exempt-only-on-failed-and-open-age — see design"
+      proof: "grep: W1-T13524 criterion 1 in test/gardeners/the-flow-remedy-gardener-charges-only-episodes-its-owner-failed-to-clear.test.ts"
+    - claim: "invariant:widened-before-window-needs-eligible-overlap — see design"
+      proof: "grep: W1-T13524 criterion 3 in test/gardeners/the-flow-remedy-gardener-charges-only-episodes-its-owner-failed-to-clear.test.ts"
+  note: |
+    reservation hand-off: run-unfiled-1794956997036 -> run-W1-T15130-1797681202905
