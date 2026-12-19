@@ -113,6 +113,7 @@ import {
   type ArmOutcome,
   type DisarmOutcome,
   type StackPrerequisiteCheck,
+  type RecordCorrection,
 } from "./arm-auto-merge.js";
 import { diagnoseBodyDefects, planFilingAcceptanceCure, type BodyCriterion, type BodyRepairDeps, type PlanFilingDiffAtHead } from "./body-repair.js";
 import { RATCHET_JUDGE_DECIDED_STEP, armedRejudgeHold, judgeMergedRatchets, ratchetJudgeLedgerFields, ratchetReadsAnyPath, withheldRatchetFixRoute, type MergedRatchetJudgement, type SweepFixRoute } from "./merged-ratchet-verdict.js";
@@ -13646,25 +13647,77 @@ function correctedRecordWaitsForMain(lines: readonly Record<string, unknown>[], 
   return mainTip !== undefined && tips.has(mainTip) && rows.every(row => tips.has(String(row.main_sha))) ? mainTip : undefined;
 }
 
+/** W1-T17248: the ops commit that last changed a task record, or why the host's ops checkout could not name it. */
+type OpsRecordCommit = { commit: string; committedAt: string } | { unread: string };
+/** W1-T17248: W1-T17037's `waiting` correction, as the sweep reads it, beside main's tip commit time. */
+type RecordCorrectionWait = Omit<Extract<RecordCorrection, { state: "waiting" }>, "state" | "files"> & { mainCommittedAt: string };
+type RecordCorrectionRead = { wait?: RecordCorrectionWait; unread?: string };
+
+/** W1-T17248: the newest commit of an ops task record, read in the host's ops checkout at the commit the bound catalog
+ *  snapshot was read at: no fetch and no GitHub read. Undefined (decided as before) for a record core's own plan holds or
+ *  no bound task file; `unread`, in fixed words, when that checkout cannot answer. */
+async function readOpsRecordCommit(taskId: string, stateDir: string): Promise<OpsRecordCommit | undefined> {
+  const readers = sweepTaskReaders.getStore();
+  const publicPlan = readers?.reloadPlanForFixImpl();
+  if (publicPlan === undefined || publicPlan.byId.has(taskId)) return undefined;
+  const snapshot = readBoundOpsCatalog(readers?.opsCatalogForContract, stateDir);
+  const task = snapshot?.plan?.byId.get(taskId);
+  const bound = task && boundOpsShard({ commit: snapshot?.opsCommit, lastGood: snapshot?.lastGood, task });
+  const destination = planDestinationRepository(stateDir);
+  if (bound === undefined || destination.outcome !== "named") return undefined;
+  try {
+    const [commit = "", committedAt = ""] = (await hostWorktreeGitAsync(destination.checkoutDir,
+      ["log", "-1", "--format=%H%x1f%cI", bound.commit, "--", bound.relPath], { timeout: 30_000 })).trim().split("\x1f");
+    if (/^[0-9a-f]{40}$/.test(commit) && Number.isFinite(Date.parse(committedAt))) return { commit, committedAt };
+  } catch {
+    // Deliberate: git's text can name private catalog paths, so the unread reading below says it in fixed words.
+  }
+  return { unread: "the ops checkout could not read the record's history at the catalog snapshot's commit" };
+}
+
+/** W1-T17248 (W1-T17037's comparison): the record's newest ops commit, when it is newer than main's tip commit, so a merge
+ *  base at that tip still reads the record it replaced. Undefined when it is not, or when either time is unread. */
+function recordCorrectionWaitsForMain(record: OpsRecordCommit | undefined, mainTip: string | undefined,
+  mainCommittedAt: string | undefined): RecordCorrectionWait | undefined {
+  if (record === undefined || "unread" in record || mainTip === undefined || mainCommittedAt === undefined) return undefined;
+  const main = Date.parse(mainCommittedAt);
+  return Number.isFinite(main) && Date.parse(record.committedAt) > main ? { ...record, mainTip, mainCommittedAt } : undefined;
+}
+
+/** W1-T17248: what the refresh and the fix lane both say while the corrected record waits for main, and the row's fields. */
+function recordCorrectionWaitReason(wait: RecordCorrectionWait): { reason: string; fields: Record<string, unknown> } {
+  return {
+    reason: `the corrected task record waits for main: its correction (ops ${wait.commit.slice(0, 12)}, ${wait.committedAt}) ` +
+      `is newer than main's tip ${wait.mainTip.slice(0, 10)} (${wait.mainCommittedAt}), so no merge base can read it yet — ` +
+      "the branch is refreshed once main is newer; no refresh attempt or fix round spent",
+    fields: { record_correction_waits_for_main: wait.mainTip, correction_commit: wait.commit,
+      correction_committed_at: wait.committedAt, main_committed_at: wait.mainCommittedAt },
+  };
+}
+
 /** W1-T17229: the fix lane's stand-down while a corrected record waits for main. Only a green-or-pending head whose every
  *  unmet criterion is the merge-base scope refusal its current ops record answers waits; any other unmet criterion or a
- *  red check gets its fix round. The ledger is read first, so the catalog is read only for a head that answered up-to-date. */
-function correctedRecordWaitStandDown(lines: readonly Record<string, unknown>[], pr: OpenPrView, mainTip: string | undefined,
-  ledgerPath: string): { mainTip: string; reason: string } | undefined {
-  if (mainTip === undefined || pr.checksState === "red" || !lines.some(row => row.step === CONTRACT_AMENDED_REFRESH_STEP &&
-    row.pr_number === pr.prNumber && row.head_sha === pr.headSha && row.main_sha === mainTip && row.outcome === "up-to-date")) {
-    return undefined;
-  }
+ *  red check gets its fix round. It waits while the refresh found nothing to merge at main's tip, or (W1-T17248) while the
+ *  record's correction is newer than that tip; the checkout is read only for a head the current record answers. */
+async function correctedRecordWaitStandDown(lines: readonly Record<string, unknown>[], pr: OpenPrView,
+  mainTip: string | undefined, ledgerPath: string, correctionFor: (pr: OpenPrView) => Promise<RecordCorrectionRead>,
+): Promise<{ mainTip: string; reason: string; fields?: Record<string, unknown> } | undefined> {
+  if (mainTip === undefined || pr.checksState === "red") return undefined;
   const unmet = pr.unmetCriteria.filter(criterion => !criterion.met);
   if (!unmet.every(criterion => typeof criterion.reason === "string" &&
     criterion.reason.startsWith(`${SCOPE_EXCEEDED_GATE_REFUSAL}:`))) return undefined;
   const readers = sweepTaskReaders.getStore();
   const revision = reviewScopeRefusalRevision(pr, () => readBoundOpsCatalog(readers?.opsCatalogForContract, dirname(ledgerPath)),
     readers?.reloadPlanForFixImpl);
-  const waits = revision === undefined ? undefined : correctedRecordWaitsForMain(lines, pr, revision, mainTip);
-  return waits === undefined ? undefined : { mainTip: waits, reason: `the corrected task record waits for main: its refresh ` +
-    `at main ${waits.slice(0, 10)} found nothing to merge, and main has not moved since — the branch is refreshed again ` +
-    "once it does; no fix round" };
+  if (revision === undefined) return undefined;
+  const waits = correctedRecordWaitsForMain(lines, pr, revision, mainTip);
+  if (waits !== undefined) {
+    return { mainTip: waits, reason: `the corrected task record waits for main: its refresh ` +
+      `at main ${waits.slice(0, 10)} found nothing to merge, and main has not moved since — the branch is refreshed again ` +
+      "once it does; no fix round" };
+  }
+  const { wait } = await correctionFor(pr);
+  return wait === undefined ? undefined : { mainTip: wait.mainTip, ...recordCorrectionWaitReason(wait) };
 }
 
 function opsScopeAmendmentRevision(
@@ -29313,6 +29366,17 @@ async function runSweepPinned(
     log("sweep.strike_ladder.main_read_failed", { reason: String(error) });
   }
   const mainTipSha = mainRepair?.sha ?? (deps.readMainTip ? await deps.readMainTip() : undefined);
+  // W1-T17248: main's tip commit time from the pass's one main read, and each ops record's newest commit, read once a pass.
+  const mainTipCommittedAt = mainRepair?.sha === mainTipSha ? mainRepair?.committedAt : undefined;
+  const opsRecordCommits = new Map<string, Promise<OpsRecordCommit | undefined>>();
+  const recordCorrectionFor = async (pr: OpenPrView): Promise<RecordCorrectionRead> => {
+    if (pr.taskId === undefined || mainTipSha === undefined || mainTipCommittedAt === undefined) return {};
+    let read = opsRecordCommits.get(pr.taskId);
+    if (read === undefined) opsRecordCommits.set(pr.taskId, read = readOpsRecordCommit(pr.taskId, dirname(deps.ledgerPath)));
+    const record = await read;
+    return record !== undefined && "unread" in record ? { unread: record.unread }
+      : { wait: recordCorrectionWaitsForMain(record, mainTipSha, mainTipCommittedAt) };
+  };
   // W1-T2620 — AT MOST ONE base-caused PR selected for release THIS pass, oldest activity first,
   // computed ONCE before the walk — the same single-winner shape `selectUpdateBranchTarget` uses.
   const baseCausedReleaseTarget =
@@ -31217,6 +31281,16 @@ async function runSweepPinned(
         step: CONTRACT_AMENDED_REFRESH_STEP, pr_number: pr.prNumber, head_sha: pr.headSha, ...fields, outcome });
       return outcome;
     };
+    // W1-T17248: asked before main is taken in for an amended record, and before an attempt is written: while the record's
+    // correction is newer than main's tip, the wait's reason. `fields` receives what the disposition row records of it.
+    const correctedRecordWait = async (fields: (fields: Record<string, unknown>) => void): Promise<string | undefined> => {
+      const { wait, unread } = await recordCorrectionFor(pr);
+      if (unread !== undefined) fields({ record_correction_unread: unread });
+      if (wait === undefined) return undefined;
+      const waiting = recordCorrectionWaitReason(wait);
+      fields(waiting.fields);
+      return waiting.reason;
+    };
     // The one release of a hold that waits for its task record to be amended: main is taken into the branch once per head
     // and revision. `row` receives what the caller's own sweep.disposed row says about it.
     const refreshOnAmendment = async (
@@ -31260,6 +31334,8 @@ async function runSweepPinned(
       if (!updateBranch) {
         return "task contract amended since this head was escalated — deferred to full sweep (update-branch not available on this pass)";
       }
+      const waits = await correctedRecordWait(row.fields); // the latch stays on `standingOn`, so a later pass takes main in
+      if (waits !== undefined) return waits;
       const outcome = await updateAmendedContract(updateBranch, { escalated_under: standingOn, contract_revision: current,
         ...(semantic === undefined ? {} : { escalated_under_semantic: semantic.standingOn, task_semantic_revision: currentSemantic }) });
       record(current);
@@ -33005,6 +33081,9 @@ async function runSweepPinned(
             : "head-contract refresh history unreadable — no refresh or fix admitted";
         }
         if (isCurrent?.() === false) return "ops scope amendment declaration changed before refresh";
+        // W1-T17248: a wait for main is decided before the attempt is written, so it never reads as a spent attempt.
+        const waits = await correctedRecordWait((fields) => { extraDisposedFields = { ...extraDisposedFields, ...fields }; });
+        if (waits !== undefined) return waits;
         appendLine(deps.ledgerPath, { run_id: deps.runId, task_id: fixLedgerTaskIdFor(pr),
           step: HEAD_CONTRACT_REFRESH_ATTEMPT_STEP, pr_number: pr.prNumber, head_sha: pr.headSha,
           contract_revision: revision, ...(mainTipSha === undefined ? {} : { main_sha: mainTipSha }) });
@@ -33050,8 +33129,8 @@ async function runSweepPinned(
       (redCheckNames(pr).includes(CI_GATE_CHECK_NAME) ||
         (pendingAgeMinutes(pr, actNowMs) ?? policy.pendingCeilingMinutes) >= policy.pendingCeilingMinutes);
     const opsScopeRefresh = disposition === "blocked-fixable" ? deps.headContractOpsScopeRefreshFor?.(pr) : undefined;
-    const recordWait = disposition === "blocked-fixable" && opsScopeRefresh === undefined
-      ? correctedRecordWaitStandDown(ledgerLines, pr, mainTipSha, deps.ledgerPath) : undefined;
+    const recordWait = acted && disposition === "blocked-fixable" && opsScopeRefresh === undefined
+      ? await correctedRecordWaitStandDown(ledgerLines, pr, mainTipSha, deps.ledgerPath, recordCorrectionFor) : undefined;
     if (ciHandoff && handoffDisposition && !recoverUnsettledCi && !pr.isDraft && holdToWithdraw === undefined &&
         pr.mergeState !== "dirty" && !stackParentWithdrawal && !pr.planResequenceIneligible &&
         !pr.taskRetirement && queueMembership !== "queued") {
@@ -33078,7 +33157,7 @@ async function runSweepPinned(
       acted = false;
       spent = false;
       standDownReason = recordWait.reason;
-      extraDisposedFields = { ...extraDisposedFields, record_correction_waits_for_main: recordWait.mainTip };
+      extraDisposedFields = { ...extraDisposedFields, record_correction_waits_for_main: recordWait.mainTip, ...recordWait.fields };
     } else if (acted || (opsScopeRefresh !== undefined && !deps.dryRun)) {
       // W1-T254 — LIGHT-SWEEP RESTRICTION. `actionable` defaults to everything, so `rmd sweep` and
       // the full sweep are unchanged. The light ticker passes `d => d === "post-review"`, so every
