@@ -1469,6 +1469,20 @@
 # shipped records W1-T110, W1-T111, W1-T192). Ratification note: plan/notes/ratification-W1-T9158.md.
 # This block carries no claim, proof, or task; it maps to a real W1-T id only on operator ratification.
 
+# P25-OPEN-GAP-CRITERIA — open-task gaps against the ratification scope (review capture, W1-T15087).
+# Scope: P25 (i)-(iv) ratified the inbox/approve/reframe loop; shipped records W1-T110, W1-T111, W1-T192.
+# Gap 1: ratification candidates still open (e.g. W1-T5071, W1-T9158, W1-T9159) carry no recorded
+#        acceptance beyond their anchors; the operator cannot inspect what approval would require.
+# Gap 2: the anchors above map to no task id until operator ratification, so their proofs do not execute.
+# Gap 3: no single stable marker lists differences between open tasks and the ratification scope.
+# This block carries no claim, proof, or task of its own; it is review input for the operator.
+#
+# P25-ACCEPTANCE-DRAFT — proposed acceptance criteria for the ratification review (draft, unratified).
+# (1) Every open ratification candidate names its files: and at least one executable proof: line.
+# (2) Every anchor either maps to a real W1-T id or is closed with a stated reason.
+# (3) Each gap above is closed by a plan record whose proof resolves with the executor's real invocation.
+# Operator approval is required before any of these becomes a task claim (standing rule 15).
+
 # W1-T9159 validation record — its shard declares `files:` and an executable `acceptance` proof.
 # The matching validation note is plan/notes/ratification-W1-T9159.md.
 
