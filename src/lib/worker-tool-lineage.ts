@@ -29,12 +29,18 @@ export interface WorkerToolReceipt {
   reason?: Reason;
   /** W1-T14037: set only on a reviewer's command receipt; the command text itself is never recorded. */
   commandKind?: ReviewerCommandKind;
+  /** W1-T14946: sha256 of a reviewer command's shell text, on the same rows as `commandKind`; the text itself is never recorded. */
+  commandDigest?: string;
+  /** W1-T14946: the directory a reviewer command ran in (the call's own when it names one, else the reviewer's checkout). */
+  cwd?: string;
 }
 
 /** W1-T14037: one proof execution the orchestrator recorded at the reviewed head, as argv (never a shell string). */
 export interface RecordedProofCommand { command: string; args: readonly string[]; cwd?: string }
 export type ReviewerCommandKind = "proof-rerun" | "test-run" | "read";
 export type ReviewerCommandKindCounts = Record<ReviewerCommandKind, number>;
+/** W1-T14946: one reviewer command call, as the review names it when the reviewer's checkout is gone. */
+export interface ReviewerCommandCall { tool: string; commandKind: ReviewerCommandKind; commandDigest: string; cwd?: string }
 
 export interface WorkerToolLineageOptions {
   provider: string;
@@ -43,7 +49,12 @@ export interface WorkerToolLineageOptions {
   root?: string;
   sink?: (receipt: WorkerToolReceipt) => unknown;
   /** W1-T14037: present only on a reviewer spawn; its command receipts then carry a kind and the lineage counts each. */
-  reviewer?: { recordedProofCommands: readonly RecordedProofCommand[]; cwd?: string };
+  reviewer?: {
+    recordedProofCommands: readonly RecordedProofCommand[]; cwd?: string;
+    /** W1-T14946: called with each command call as it starts, so the review knows the last one even when the spawn is
+     *  aborted before a result. It must not throw. */
+    onCommand?: (call: ReviewerCommandCall) => void;
+  };
 }
 
 const SHELL_OPERATORS = new Set(["&&", "||", ";", "|", "&", "\n"]);
@@ -157,9 +168,11 @@ function shellTextOf(value: unknown): string | undefined {
 
 type Delivery = { state: "unavailable" | "written" | "pending" }
   | { state: "failed"; reason: "sink-threw" | "normalization-threw"; errorClass: "TypeError" | "Error" | "non-error" };
-type Call = { turnId: string; tool: Tool; completed: boolean; ambiguous: boolean; commandKind?: ReviewerCommandKind };
+/** W1-T14946: what a reviewer command call is: its kind, the digest of its text and where it ran. */
+type CommandInfo = { kind: ReviewerCommandKind; digest: string; cwd?: string };
+type Call = { turnId: string; tool: Tool; completed: boolean; ambiguous: boolean; command?: CommandInfo };
 type Metadata = { kind: "use" | "result"; id: unknown; turnId?: unknown; name?: unknown; result?: Result; reason?: Reason;
-  commandKind?: ReviewerCommandKind };
+  command?: CommandInfo };
 
 function encoded(value: unknown): string | null {
   return typeof value === "string" && value.length > 0 && value.length <= 4096
@@ -178,8 +191,14 @@ function errorClass(error: unknown): "TypeError" | "Error" | "non-error" {
   return error instanceof TypeError ? "TypeError" : error instanceof Error ? "Error" : "non-error";
 }
 
-function kindOf(call: Call): { commandKind?: ReviewerCommandKind } {
-  return call.commandKind === undefined ? {} : { commandKind: call.commandKind };
+/** The receipt fields of a reviewer command call; none for any other call. */
+function commandFields(command: CommandInfo | undefined): Pick<WorkerToolReceipt, "commandKind" | "commandDigest" | "cwd"> {
+  return command === undefined ? {}
+    : { commandKind: command.kind, commandDigest: command.digest, ...(command.cwd === undefined ? {} : { cwd: command.cwd }) };
+}
+
+function kindOf(call: Call): ReturnType<typeof commandFields> {
+  return commandFields(call.command);
 }
 
 function resultOf(value: unknown): Result {
@@ -197,14 +216,15 @@ export class WorkerToolLineage {
   private codexTurn = 0;
   private codexTurnActive = false;
   private closed = false;
-  private readonly reviewer?: { recordedProofCommands: readonly RecordedProofCommand[]; cwd?: string };
+  private readonly reviewer?: NonNullable<WorkerToolLineageOptions["reviewer"]>;
   private readonly kindCounts?: ReviewerCommandKindCounts;
 
   constructor(options: WorkerToolLineageOptions) {
     this.provider = PROVIDERS.includes(options.provider as typeof PROVIDERS[number]) ? options.provider as Provider : "unsupported";
     if (options.reviewer) {
       const recordedProofCommands = options.reviewer.recordedProofCommands.map((proof) => ({ ...proof, args: [...proof.args] }));
-      this.reviewer = { recordedProofCommands, ...(options.reviewer.cwd === undefined ? {} : { cwd: options.reviewer.cwd }) };
+      this.reviewer = { recordedProofCommands, ...(options.reviewer.cwd === undefined ? {} : { cwd: options.reviewer.cwd }),
+        ...(options.reviewer.onCommand === undefined ? {} : { onCommand: options.reviewer.onCommand }) };
       this.kindCounts = { "proof-rerun": 0, "test-run": 0, read: 0 };
     }
     this.runId = encoded(options.runId);
@@ -241,16 +261,22 @@ export class WorkerToolLineage {
     return this.kindCounts ? { ...this.kindCounts } : undefined;
   }
 
-  private classify(command: unknown): ReviewerCommandKind | undefined {
+  /** `itemCwd` is the directory the provider's own call names (a Codex `item.cwd`); Claude's Bash input names none. */
+  private classify(command: unknown, itemCwd?: unknown): CommandInfo | undefined {
     if (!this.reviewer) return undefined;
-    return classifyReviewerCommand(shellTextOf(command) ?? "", this.reviewer.recordedProofCommands, this.reviewer.cwd);
+    const text = shellTextOf(command) ?? "";
+    const cwd = typeof itemCwd === "string" && itemCwd.length > 0 ? itemCwd : this.reviewer.cwd;
+    return { kind: classifyReviewerCommand(text, this.reviewer.recordedProofCommands, this.reviewer.cwd),
+      digest: createHash("sha256").update(text).digest("hex"), ...(cwd === undefined ? {} : { cwd }) };
   }
 
-  /** Counts one command call (never a duplicate of a use already seen) and returns its receipt field. */
-  private counted(kind: ReviewerCommandKind | undefined): { commandKind?: ReviewerCommandKind } {
-    if (kind === undefined || !this.kindCounts) return {};
-    this.kindCounts[kind]++;
-    return { commandKind: kind };
+  /** Counts one command call (never a duplicate of a use already seen), tells the reviewer's observer, and returns its receipt fields. */
+  private counted(command: CommandInfo | undefined, toolName: Tool): ReturnType<typeof commandFields> {
+    if (command === undefined || !this.kindCounts) return {};
+    this.kindCounts[command.kind]++;
+    this.reviewer?.onCommand?.({ tool: toolName, commandKind: command.kind, commandDigest: command.digest,
+      ...(command.cwd === undefined ? {} : { cwd: command.cwd }) });
+    return commandFields(command);
   }
 
   private accept(meta: Metadata): void {
@@ -259,7 +285,7 @@ export class WorkerToolLineage {
     if (!this.runId || !callId || (meta.kind === "use" && !turnId)) {
       this.emit({ state: "unsupported", callId, turnId, tool: tool(meta.name),
         reason: !this.runId ? "missing-run-id" : !callId ? "missing-call-id" : "missing-turn-id",
-        ...(meta.kind === "use" ? this.counted(meta.commandKind) : {}) });
+        ...(meta.kind === "use" ? this.counted(meta.command, tool(meta.name)) : {}) });
       return;
     }
     const variants = this.calls.get(callId);
@@ -267,19 +293,19 @@ export class WorkerToolLineage {
     if (meta.kind === "use") {
       if (existing) {
         if (existing.tool !== tool(meta.name)) existing.ambiguous = true;
-        const kind = existing.commandKind ?? meta.commandKind;
         this.emit({ state: existing.ambiguous ? "unsupported" : "duplicate", callId, turnId,
           tool: tool(meta.name), reason: existing.ambiguous ? "ambiguous-call-id" : "duplicate-use",
-          ...(kind === undefined ? {} : { commandKind: kind }) });
+          ...commandFields(existing.command ?? meta.command) });
       } else if (this.callCount >= WORKER_TOOL_LINEAGE_MAX_CALLS) {
-        this.emit({ state: "unsupported", callId, turnId, reason: "capacity-exceeded", ...this.counted(meta.commandKind) });
+        this.emit({ state: "unsupported", callId, turnId, reason: "capacity-exceeded",
+          ...this.counted(meta.command, tool(meta.name)) });
       } else {
         const turns = variants ?? new Map<string, Call>();
         turns.set(turnId!, { turnId: turnId!, tool: tool(meta.name), completed: false, ambiguous: false,
-          ...(meta.commandKind === undefined ? {} : { commandKind: meta.commandKind }) });
+          ...(meta.command === undefined ? {} : { command: meta.command }) });
         this.calls.set(callId, turns);
         this.callCount++;
-        this.emit({ state: "attempt", callId, turnId, tool: tool(meta.name), ...this.counted(meta.commandKind) });
+        this.emit({ state: "attempt", callId, turnId, tool: tool(meta.name), ...this.counted(meta.command, tool(meta.name)) });
       }
       return;
     }
@@ -321,7 +347,7 @@ export class WorkerToolLineage {
           const block = record(value);
           if (event.type === "assistant" && block?.type === "tool_use") {
             this.accept({ kind: "use", id: block.id, turnId: message?.id, name: block.name,
-              commandKind: block.name === "Bash" ? this.classify(record(block.input)?.command) : undefined });
+              command: block.name === "Bash" ? this.classify(record(block.input)?.command) : undefined });
           } else if (event.type === "user" && block?.type === "tool_result") {
             this.accept({ kind: "result", id: block.tool_use_id, result: resultOf(block.is_error) });
           } else if (!block) this.emit({ state: "unsupported", reason: "malformed-payload" });
@@ -338,7 +364,7 @@ export class WorkerToolLineage {
           (typeof item.exit_code === "number" && item.exit_code !== 0) ? "error"
           : item.status === "completed" && (item.type !== "command_execution" || item.exit_code === 0) ? "success" : "unknown";
         this.accept({ kind: event.type === "item.started" ? "use" : "result", id: item.id, turnId, name: item.type, result: outcome,
-          commandKind: event.type === "item.started" && item.type === "command_execution" ? this.classify(item.command) : undefined });
+          command: event.type === "item.started" && item.type === "command_execution" ? this.classify(item.command, item.cwd) : undefined });
       } else if (event.type === "tool_use" || event.type === "tool_result") {
         this.accept({ kind: event.type === "tool_use" ? "use" : "result", id: event.type === "tool_use" ? event.id : event.tool_use_id,
           turnId: event.turnId, name: event.name, result: resultOf(event.is_error) });
