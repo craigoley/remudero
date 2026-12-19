@@ -1316,6 +1316,12 @@
       "grepHint": "W1-T16913 shard load comparison"
     },
     {
+      "path": "docs/forensics/w1-t16916-contract-recovery.md",
+      "title": "W1-T16916 contract and incident CI recovery",
+      "summary": "Recovered the original contract and confirmed the incident and a passing slow-job sample.",
+      "grepHint": "W1-T16916 contract and incident CI recovery"
+    },
+    {
       "path": "docs/forensics/w1-t9930-blocked-inflight-attribution.md",
       "title": "W1-T9930: blocked_inflight verdicts versus the lifetime attribution counter",
       "summary": "Evidence: every ledger row with `task_id` W1-T9930, taken from the live `ledger.ndjson` plus all",
