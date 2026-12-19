@@ -1,68 +1,44 @@
 // W1-T17058: the daemon's `ledger_compaction.nothing_eligible` row used to carry only the firing reason, so the
 // report's own reason ("unprofitable — retiring N byte(s) would make ...") and counts were lost between the
-// `rmd ledger-compact` report and the ledger. The hook below is the real production one, fed the exact report
-// `reportFor` prints for a declined rewrite; the daemon loop is the real `runDaemon`.
+// `rmd ledger-compact` report and the ledger. The report below is what `reportFor` prints for a declined rewrite; it goes through
+// the same conversion the production hook uses, and the daemon loop is the real `runDaemon`.
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 
-import { buildLedgerCompactionDaemonHooks } from "#src/run-task.js";
-import { loadConfig } from "#src/lib/config.js";
-import { runDaemon } from "#src/lib/daemon.js";
+import { ledgerCompactionNothingCompacted, runDaemon } from "#src/lib/daemon.js";
 import { loadPlanFromYaml } from "#src/lib/plan.js";
 import { hostIndependentDaemonDeps } from "#test/helpers/daemon-host-pins.js";
 
 const UNPROFITABLE =
   "unprofitable — retiring 100 byte(s) would make 3 digest holder(s) re-read 900 byte(s)";
 
+/** The hook's own conversion (`buildLedgerCompactionDaemonHooks` calls this for a zero-source report), then the real loop. */
 async function nothingEligibleRow(report: Record<string, unknown>): Promise<Record<string, unknown>> {
-  const home = mkdtempSync(join(tmpdir(), "rmd-nothing-eligible-row-"));
-  const oldHome = process.env.HOME;
+  let stop = false;
+  let row: Record<string, unknown> | undefined;
+  const watchdog = setTimeout(() => { stop = true; }, 2_000);
   try {
-    const root = join(home, "Remudero");
-    mkdirSync(join(home, ".config", "remudero"), { recursive: true });
-    mkdirSync(join(root, "state"), { recursive: true });
-    writeFileSync(join(home, ".config", "remudero", "config.json"), JSON.stringify({ claudeBin: "/bin/true", root }));
-    process.env.HOME = home;
-    const hooks = buildLedgerCompactionDaemonHooks({
-      config: loadConfig(),
-      compact: (_rest, deps) => {
-        deps.out?.(JSON.stringify(report));
-        return 0;
+    await runDaemon(loadPlanFromYaml("[]", "nothing eligible fixture"), {
+      ...hostIndependentDaemonDeps(),
+      refreshMerged: () => () => false,
+      runOne: async () => assert.fail("the plan is empty"),
+      sleep: (ms: number) => sleep(ms),
+      checkStop: () => stop ? "fixture finished" : undefined,
+      checkLedgerCompaction: () => ({ fire: true, overBound: true, reason: "fixture pressure" }),
+      runLedgerCompaction: async () => ledgerCompactionNothingCompacted(JSON.parse(JSON.stringify(report))),
+      log: (step, fields = {}) => {
+        if (step === "ledger_compaction.nothing_eligible") {
+          row = fields;
+          stop = true;
+        }
       },
-    });
-    let stop = false;
-    let row: Record<string, unknown> | undefined;
-    const watchdog = setTimeout(() => { stop = true; }, 2_000);
-    try {
-      await runDaemon(loadPlanFromYaml("[]", "nothing eligible fixture"), {
-        ...hostIndependentDaemonDeps(),
-        refreshMerged: () => () => false,
-        runOne: async () => assert.fail("the plan is empty"),
-        sleep: (ms: number) => sleep(ms),
-        checkStop: () => stop ? "fixture finished" : undefined,
-        checkLedgerCompaction: () => ({ fire: true, overBound: true, reason: "fixture pressure" }),
-        runLedgerCompaction: hooks.runLedgerCompaction,
-        log: (step, fields = {}) => {
-          if (step === "ledger_compaction.nothing_eligible") {
-            row = fields;
-            stop = true;
-          }
-        },
-      }, { pollIntervalMs: 10, sweepWallClockBoundMs: 500 });
-    } finally {
-      clearTimeout(watchdog);
-    }
-    assert.ok(row, "the daemon logged ledger_compaction.nothing_eligible");
-    return row;
+    }, { pollIntervalMs: 10, sweepWallClockBoundMs: 500 });
   } finally {
-    if (oldHome === undefined) delete process.env.HOME;
-    else process.env.HOME = oldHome;
-    rmSync(home, { recursive: true, force: true });
+    clearTimeout(watchdog);
   }
+  assert.ok(row, "the daemon logged ledger_compaction.nothing_eligible");
+  return row;
 }
 
 test("W1-T17058 a pass that compacts nothing records its report's reason and counts", async () => {

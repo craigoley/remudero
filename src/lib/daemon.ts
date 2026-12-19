@@ -1826,6 +1826,29 @@ export interface LedgerCompactionNothingCompacted extends LedgerCompactionOutcom
   digestHolders?: number;
 }
 
+/**
+ * W1-T17058: the zero-source outcome for a valid `rmd ledger-compact` report (already checked by the caller to carry
+ * integer `rowsWritten`/`duplicatesCollapsed`, a string `archiveName` and `sourceCount` 0). Each optional field is kept
+ * only when the report holds it as a valid count, so a report that omits one adds nothing to the row.
+ */
+export function ledgerCompactionNothingCompacted(report: Record<string, unknown>): LedgerCompactionNothingCompacted {
+  const count = (value: unknown): value is number => Number.isSafeInteger(value) && (value as number) >= 0;
+  const nothing: LedgerCompactionNothingCompacted = {
+    sourceCount: 0,
+    rowsWritten: report.rowsWritten as number,
+    duplicatesCollapsed: report.duplicatesCollapsed as number,
+    archiveName: report.archiveName as string,
+    // reportFor omits sizeSkippedCount at 0, exactly as ledgerCompactionNothingEligible reads it.
+    sizeSkippedCount: count(report.sizeSkippedCount) ? report.sizeSkippedCount : 0,
+  };
+  if (count(report.eligibleCount)) nothing.eligibleCount = report.eligibleCount;
+  if (typeof report.reason === "string") nothing.reportReason = report.reason;
+  if (count(report.retiredBytes)) nothing.retiredBytes = report.retiredBytes;
+  if (count(report.rereadBytes)) nothing.rereadBytes = report.rereadBytes;
+  if (count(report.digestHolders)) nothing.digestHolders = report.digestHolders;
+  return nothing;
+}
+
 export interface DaemonDeps {
   /** Immutable identity of the code loaded at boot, independent of later checkout changes. */
   loadedCodeSha?: string;
