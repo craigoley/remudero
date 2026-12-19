@@ -128,6 +128,12 @@
       "grepHint": "W1-T15539 live origin state"
     },
     {
+      "path": "docs/audits/followup-w1-t16663-live-frequency.md",
+      "title": "Live fix preflight head move frequency",
+      "summary": "The supplied ledger records **0 `head-moved` outcomes among 48 `fix.done` rows",
+      "grepHint": "Live fix preflight head move frequency"
+    },
+    {
       "path": "docs/audits/grep-proof-retirements.md",
       "title": "Grep-proof retirements — which commit closed each task",
       "summary": "A read-only replay over origin/main at `828e86e7cb6f2301d470634e1f4adaeaa17f50a7`.",
@@ -710,6 +716,12 @@
       "grepHint": "W1-T15534 authoritative task record"
     },
     {
+      "path": "docs/forensics/followup-w1-t16705-authoritative-record.md",
+      "title": "W1-T16705 authoritative record",
+      "summary": "AUTHORITATIVE RECORD FINDING: unresolved. The ops-catalog lookup could not be run from this worker, so",
+      "grepHint": "W1-T16705 authoritative record"
+    },
+    {
       "path": "docs/forensics/followup-w1-t7898-pr-repairs.md",
       "title": "W1-T7898 follow-up: actual repairs for PRs 10578, 10628 and 10671",
       "summary": "The three PRs had different repairs; the inspected `Analyze (actions)` reds were cancelled jobs,",
@@ -1248,6 +1260,12 @@
       "title": "W1-T15495 record custody",
       "summary": "W1-T15495 is a task reference in the retained retro evidence; its original record and its alleged worktree-only artifact could not be recovered.",
       "grepHint": "W1-T15495 record custody"
+    },
+    {
+      "path": "docs/forensics/w1-t15532-authoritative-record.md",
+      "title": "W1-T15532 authoritative record",
+      "summary": "Canonical record: not present in the public plan. The task contract lives in the private ops task catalog, which this checkout does not carry; its locator and…",
+      "grepHint": "W1-T15532 authoritative record"
     },
     {
       "path": "docs/forensics/w1-t15590-record-location.md",
@@ -1968,6 +1986,12 @@
       "title": "W1-T17182 authoritative task record",
       "summary": "W1-T17182 lookup result: Located in `craigoley/remudero-ops`, at inspected commit ref `d955b48ca33e5be8607271ffbeaf49da60b74133`.",
       "grepHint": "W1-T17182 authoritative task record"
+    },
+    {
+      "path": "docs/research/w1-t17204-authoritative-declarations.md",
+      "title": "W1-T17204 scope report: authoritative declarations",
+      "summary": "Read-only retrieval for run `W1-T17204-1797490425107` (main-repo head",
+      "grepHint": "W1-T17204 scope report: authoritative declarations"
     },
     {
       "path": "docs/research/w1-t9071-sandbox-recycle-action-failure.md",

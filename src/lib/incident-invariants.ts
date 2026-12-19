@@ -1,4 +1,5 @@
 import type { EventLoopLag } from "./daemon-health.js";
+import { incidentTemplateFingerprint, resolveIncidentTemplate } from "./incident-templates.js";
 import { queueDispatchRunStarts, type LedgerLine } from "./ledger.js";
 import type { PrBlocker } from "./pr-blocker.js";
 
@@ -308,8 +309,8 @@ const RULES: readonly InvariantRule[] = [
       const last = window.filter((row) => row.step === SERVE_MEMORY_STEP).at(-1) ?? {};
       return {
         bad: readings.length > 0 && best < LEGACY_RELIEF_HEADROOM,
-        message: `headroom at most ${Math.round(best * 100)}% over ${readings.length} sample(s), below ${LEGACY_RELIEF_HEADROOM * 100}%; ` +
-          `reliefs=${reliefs}; last rss=${numberField(last, "rss_bytes")} unattributed=${numberField(last, "unattributed_bytes")}`,
+        // W1-T14647: one source line, so incident-templates.ts quotes it whole.
+        message: `headroom at most ${Math.round(best * 100)}% over ${readings.length} sample(s), below ${LEGACY_RELIEF_HEADROOM * 100}%; reliefs=${reliefs}; last rss=${numberField(last, "rss_bytes")} unattributed=${numberField(last, "unattributed_bytes")}`,
       };
     },
   },
@@ -456,8 +457,26 @@ export const INVARIANT_INCIDENT_STEP = "incident.event";
 export const INVARIANT_INCIDENT_KIND = "invariant";
 export const INVARIANT_INCIDENT_SOURCE = "gateway";
 
-/** One {@link InvariantFinding} as the `incident.event` ledger row `serve.ts`'s timer appends. */
+/** W1-T14647: each rule id's catalog template (incident-templates.ts), a literal per rule. serve-memory.ts's relief
+ *  escalation writes through {@link invariantFindingLedgerLine} too, so its rule is here beside the evaluator's own. */
+export const INVARIANT_TEMPLATE_IDS: Readonly<Record<string, string>> = {
+  "dispatch-stall": "invariant.dispatch-stall",
+  "repeated-refusal": "invariant.repeated-refusal",
+  "loop-lag": "invariant.loop-lag",
+  "no-merges-with-green-queue": "invariant.no-merges-with-green-queue",
+  "serve-memory-headroom": "invariant.serve-memory-headroom",
+  "daemon-loop-silent": "invariant.daemon-loop-silent",
+  "serve-cpu-budget": "invariant.serve-cpu-budget",
+  "serve-memory-relief": "invariant.serve-memory-relief",
+};
+
+/** One {@link InvariantFinding} as the `incident.event` ledger row `serve.ts`'s timer appends. W1-T14647: it names its
+ *  rule's template and is fingerprinted by it, so the SRE lane can read it; a rule with no template writes neither. */
 export function invariantFindingLedgerLine(finding: InvariantFinding, nowMs: number): LedgerLine {
+  const resolved = resolveIncidentTemplate({
+    templateId: Object.hasOwn(INVARIANT_TEMPLATE_IDS, finding.ruleId) ? INVARIANT_TEMPLATE_IDS[finding.ruleId] : undefined,
+    kind: INVARIANT_INCIDENT_KIND, source: INVARIANT_INCIDENT_SOURCE,
+  });
   return {
     run_id: `INVARIANT-${nowMs}-${finding.ruleId}`,
     task_id: "INCIDENT",
@@ -466,6 +485,9 @@ export function invariantFindingLedgerLine(finding: InvariantFinding, nowMs: num
     source: INVARIANT_INCIDENT_SOURCE,
     name: finding.ruleId,
     message: finding.message,
+    ...(resolved.ok
+      ? { template_id: INVARIANT_TEMPLATE_IDS[finding.ruleId], fingerprint: incidentTemplateFingerprint(resolved.template, INVARIANT_INCIDENT_KIND) }
+      : {}),
   };
 }
 

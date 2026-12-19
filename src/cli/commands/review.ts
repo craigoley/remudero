@@ -21,7 +21,7 @@ import {
 import { feedbackEntryRepoPath, instanceStateDir } from "../../lib/feedback.js";
 import { liveInlineNotePorts, postInlineNotes, reviewNoteFindings, type InlineNotePorts } from "../../lib/review-inline-notes.js";
 import { ghMirrorApi } from "../../lib/review-reasons-mirror.js";
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { isWorkerProviderId, loadConfig, type Config, type WorkerProviderId } from "../../lib/config.js";
@@ -69,6 +69,9 @@ import { CI_RISK_SCORED_STEP, ciRiskRowForHead, type CiRiskDiffReader } from "..
 import { ghUnauthorizedError, holdReviewRunLive, renewReviewPublisherToken, reviewClaimTakenOverBy, type ReviewIssueGateway,
   type ReviewTokenRenewal } from "../../lib/review.js";
 import { REVIEW_DECISION_STEP, REVIEWER_CHECKOUT_VANISHED_REASON, reviewHeartbeat, reviewOutboxEntryPath, watchReviewerCheckout } from "../../lib/review.js";
+import { ensureDepsAsync, PROOF_INSTALL_ARGS, proofInstallEnv } from "../../lib/review.js";
+import { execFileRouted } from "../../lib/spawn-helper.js";
+import { targetProfileFor } from "../../lib/target-profiles.js";
 import { isTestRunner } from "../../lib/live-write-guard.js";
 import { REVIEW_CONTEXT, REVIEW_ENGINE_REVISION, settleReviewOutboxEntry, applyVerdictStability, applyReviewStatusHistoryGuard, readReviewStatusHistory, type ReviewStatusHistoryReader, buildReviewPrompt, reviewVisualEvidence, reviewScopeContext, reviewPlacementAdmitted, cappedAnnotation, cappedOverrideFromLedger, UNCERTIFIED_PASS_HELD, cappedWordingApplies, decideAutoMergeArm, fetchPrLifecycle, fetchPrLifecycleAsync, floorDegradedAnnotation, judgeRubric, rubricAdvisorySection, scopeAdvisorySection, inverseScopeAdvisorySection, unwiredExportAdvisorySection, keywordOnlyAnnotation, markUnbackedBodyGuards, parseAcceptanceBlock, parseReviewerUnable, parseReviewerVerdictClauses, parseReviewerVerdicts, postReviewCommentGuarded, postReviewPending, postReviewStatus, postReviewStatusGuarded, postUnreadTaskHoldGuarded, reviewDescriptionWithCodeProvenance, reviewCodeShaFromDescription, semanticJudgementRefusal, reviewPendingDescriptionWithOwner, reviewLiveStatusWriterRun, reviewStatusOwnerRun, reviewFollowUps, followUpFindingsSection, readReviewStatusEntry, reviewStatusEntryFromCombined, priorReviewVerdictFromLedger, priorHeadFindingsFromLedger, priorHeadReviewRows, reviewLedgerKeyFor, UNFILED_RUN_SENTINEL, planOnlyDiff, reviewerOutcome, reviewerRerunDecision, reviewerVerdictContract, reviewEvidenceStrength, claimReviewDecision, preparePromisedReviewDecision, reviewTaskIdEvidenceAsync, satelliteReservationRead, reviewContractDigest, reviewTaskNarrative, type ReviewTaskNarrativeInput, reviewInputDigest, reviewLedgerLegibilityFields, reviewLedgerReasons, unmetReviewCriteria, proofConcludedNothing, releaseWithheldReviewClaim, type ReleaseReviewClaimIo, resolvePlanCriteriaAtHeadAsync, type PlanCriteriaAtHeadDivergence, type CriterionVerdict, type ReviewVerdict, type PlanLintOutcome, type ReviewEvaluatorProvenance, type ReviewStatusHistory, type PriorReproducedReviewFailure, type ReviewAdmission, type PostReviewStatusGuardedOpts } from "../../lib/review.js";
 import { resolveReviewProviderProvenance, reviewProviderProvenanceLedgerFields } from "../../lib/review-provider-provenance.js";
@@ -3630,6 +3633,54 @@ export type MaterializeReviewWorktreeResult =
   | { worktreePath: string; failure?: undefined }
   | { worktreePath: undefined; failure: MaterializationFailure };
 
+/** The core Node suite also invokes checkout-local binaries from its tests and npm scripts. */
+const CORE_PROOF_BINS = [".bin/tsx", ".bin/tsc", ".bin/commitlint", ".bin/depcruise"];
+
+async function prepareReviewWorktreeDependencies(
+  cwd: string, criteria: readonly AcceptanceCriterion[], target: { owner: string; repo: string },
+  log: (step: string, fields: Record<string, unknown>) => void, signal?: AbortSignal,
+): Promise<string[]> {
+  if (!existsSync(join(cwd, "package.json"))) return [];
+  const required = new Set<string>();
+  for (const criterion of criteria) {
+    if (criterion.satisfied_by !== undefined) continue;
+    const proof = parseWhitelistedProof(criterion.proof, target);
+    if (proof?.kind !== "test") continue;
+    if (proof.runner === "vitest") required.add("vitest/vitest.mjs");
+    else required.add("tsx/package.json");
+  }
+  if (required.size === 0) return [];
+  if (required.has("tsx/package.json") && targetProfileFor(target.owner, target.repo)?.preflight?.kind === "core") {
+    for (const bin of CORE_PROOF_BINS) required.add(bin);
+  }
+
+  const modules = join(cwd, "node_modules");
+  const missingEntries = () => [...required].filter(entry => !existsSync(join(modules, entry)));
+  // Detached review heads normally start without dependencies. Use the same priming policy as the proof runner
+  // first, then inspect its output as well as any install that was already present on the worktree.
+  const primed = lstatSync(modules, { throwIfNoEntry: false }) !== undefined
+    || await ensureDepsAsync(cwd, undefined, { proofTree: true });
+  signal?.throwIfAborted();
+  const missing = missingEntries();
+  if (!primed || missing.length === 0) return missing;
+
+  let error: string | undefined;
+  try {
+    // A seed generation or canonical install may be shared with other worktrees. Detach only our link.
+    if (lstatSync(modules, { throwIfNoEntry: false })?.isSymbolicLink()) unlinkSync(modules);
+    await execFileRouted("npm", PROOF_INSTALL_ARGS, {
+      cwd, env: proofInstallEnv(), encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL", signal,
+    });
+  } catch (failure) {
+    // A failed installation can leave a partial tree. Keep the error with the reinstall row and check what survived.
+    error = failure instanceof Error ? failure.message.split("\n")[0] : String(failure);
+  }
+  const remaining = missingEntries();
+  log("review.worktree_reinstalled", { missing, remaining, ...(error === undefined ? {} : { error }) });
+  signal?.throwIfAborted();
+  return remaining;
+}
+
 /** Worker-visible publication fields, excluding proofs that reached no conclusion. */
 export function reviewUnmetFields(verdict: ReviewVerdict) {
   const visibleUnmet = visibleCriteria(unmetReviewCriteria(verdict.criteria));
@@ -4754,6 +4805,7 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
     host.reviewWorkerLockId(runId), { run_id: runId, reclaim: false });
   // W1-T15804: declared outside the try so the catch below sees whether this command's own claim posted.
   let claimPosted = false;
+  let worktreeAwaitingReview: string | undefined;
   try {
     let claimHeld: string | undefined;
     let headMovedBeforeClaim: string | undefined;
@@ -4893,6 +4945,26 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
       );
     }
     const worktreePath = materialized.worktreePath;
+    worktreeAwaitingReview = worktreePath;
+    if (worktreePath !== undefined && recordedDecision === undefined) {
+      const missing = await prepareReviewWorktreeDependencies(worktreePath, criteria, { owner, repo },
+        (step, fields) => log(step, { pr_number: view.number, head_sha: view.headRefOid, ...fields }), signal);
+      if (missing.length > 0) {
+        const reason = `missing ${missing.join(", ")}`;
+        log("review.reviewer.skipped", { pr_url: view.url, pr_number: view.number, head_sha: view.headRefOid, reason, missing });
+        if (!shadow) {
+          const statusReason = `missing ${missing.map(entry => entry === "tsx/package.json" ? "tsx" : entry).join(",")}`;
+          await postStatusDep({ post: catalogReviewPoster(taskCatalog, postReviewStatus), owner, repo, sha: view.headRefOid,
+            state: "pending", description: noReviewRunningDescription(runId, statusReason),
+            taskId: reviewKey, evidence: "no_evidence", ledgerPath, runId, prUrl: view.url, signal,
+            reviewInputDigest: inputDigest, reviewEngineRevision: REVIEW_ENGINE_REVISION, fetchLifecycle: () => fetchPrLifecycleAsync(view.url),
+            claimLost: () => reviewClaimLost(ledgerPath, runId, view.headRefOid, view.url) });
+        }
+        console.log(`rmd review: PR #${view.number} pending — ${reason} in the proof install`);
+        exit.as("verdict-pending");
+        return 2;
+      }
+    }
 
     // impl-GE/R-11: compare proofs at the merge base so pre-existing passes become executed_stale.
     // The head worktree resolves the base, served by a detached checkout or blob-only tree when available.
@@ -4927,6 +4999,7 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
       }
     }
     exit.step = "review";
+    worktreeAwaitingReview = undefined;
     let verdict = await withMaterialized(
       baseProof?.baseIsCheckout || baseProof?.baseIsGrepTree ? baseProof.baseCheckoutDir : undefined,
       subjectRepoDir,
@@ -5180,7 +5253,11 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
     return endClaimOnThrow(e, claimPosted, { ledgerPath, runId, taskId: reviewKey, prUrl: view.url, headSha: view.headRefOid,
       reviewInputDigest: inputDigest, reviewAttemptId });
   } finally {
-    reviewLock?.release();
+    try {
+      if (worktreeAwaitingReview !== undefined) await withMaterialized(worktreeAwaitingReview, subjectRepoDir, async () => {});
+    } finally {
+      reviewLock?.release();
+    }
   }
 }
 
