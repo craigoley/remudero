@@ -27,7 +27,7 @@ import { draftAccountRow, draftFallthrough, finalizeDraftAttempt, missDraftContr
   settleDraftAccount, type DraftAccounts } from "./draft-account.js";
 import { appendLedger } from "./ledger.js";
 import { appendThreadEvent, captureInboxInput, verifiedInboxInput, type InboxCausalScope, type InboxInputReference, type ThreadEvent, type ThreadEventKind, type ThreadMessageExtra, type ThreadStoreDeps } from "./inbox-thread.js";
-import { inboxKind, isAgeOnlyInboxInformation } from "./inbox-owner.js";
+import { fleetExecutionEligible, inboxKind, isAgeOnlyInboxInformation } from "./inbox-owner.js";
 import { skillEvalApprovalRefusal, skillEvalInboxStatus } from "./skill-eval-gate.js";
 import { defaultIsPidAlive } from "./drain-lock.js";
 import { defaultGetProcessStartTime, isHolderStale, readFileIfExists, reclaimStaleLock, writeAtomic, writeAtomicAsync } from "./fs-race-safe.js";
@@ -677,7 +677,20 @@ export function parseDraftAttemptCache(text: string | undefined): DraftAttemptCa
 // Why: the measured batch duration and rung cadence — docs/forensics/inbox.md.
 export const DAEMON_DRAFT_BATCH_CAP = 3;
 
-/** Daemon selection compares the full draft input and applies both the clean and failed attempt history. */
+/**
+ * W1-T14312: the daemon's own selection may leave out a proposal it will never ratify itself. `leaveOutOperatorOnly`
+ * is OFF unless the production daemon draft rung passes it, so every other caller selects exactly as before.
+ */
+export interface DaemonDraftSelectionOptions {
+  leaveOutOperatorOnly?: boolean;
+}
+
+/**
+ * Daemon selection compares the full draft input and applies both the clean and failed attempt history. With
+ * `options.leaveOutOperatorOnly` a proposal whose ratify route needs the operator ({@link fleetExecutionEligible}, the
+ * predicate the daemon's own ratify is gated on, never re-derived here) stays classified but undrafted; `rmd approve`
+ * drafts it when the operator asks.
+ */
 export function draftsDueOnDaemon(
   proposals: Proposal[],
   drafts: DraftCache,
@@ -685,9 +698,11 @@ export function draftsDueOnDaemon(
   cap: number = DAEMON_DRAFT_BATCH_CAP,
   ctx?: DraftSelectionContext,
   lane: DraftLaneIdentity = resolvedInboxDraftLane(),
+  options: DaemonDraftSelectionOptions = {},
 ): Proposal[] {
   const clean = cleanDraftInputKeys(ctx?.draftLedgerRows ?? []);
   const candidates = draftableProposals(proposals, ctx).filter((p) => {
+    if (options.leaveOutOperatorOnly === true && !fleetExecutionEligible(p)) return false;
     const inputKey = draftInputKey(p);
     const cached = drafts[p.id];
     const completion = cached?.completion;
