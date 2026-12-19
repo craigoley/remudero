@@ -15146,6 +15146,13 @@ export function reviewLiveStatusWriterRun(description: string | undefined): stri
   return trailing !== undefined && named.size === 1 ? trailing : undefined;
 }
 
+/** W1-T17255: the run whose live status is its own word that its review ended with no review running: the pending the
+ *  review command posts over its own claim opens "pending (owned by run <id>) — no review running" and goes on with "; " or
+ *  ": ". Only that whole opening counts; a hold that carries those words later in its text names no ended review. */
+export function reviewStatusEndedRun(description: string | undefined): string | undefined {
+  return /^pending \(owned by run ([^\s)]+)\) — no review running[;:] /.exec(description ?? "")?.[1];
+}
+
 /** W1-T14035: a pending `remudero-review` description that names the run publishing it, within GitHub's 140 characters.
  *  The text is cut, never the marker: a hold (promise harvest, cannot-evaluate, host load, an ops redaction) names its
  *  run exactly as a claim does, so a reader that proves a run dead can tell that run's status from a newer one. */
@@ -16533,6 +16540,7 @@ export async function postReviewPending(opts: PostReviewPendingOpts): Promise<Po
   let takenOverFrom: PendingReviewStatusRecord | undefined;
   let ownerProvenDead = false;
   let ownerOrphaned = false;
+  let ownerEnded = false;
   let liveStatus: { state?: string; description?: string } = {};
   const assessOwner = opts.assessPendingOwner ??
     ((record: PendingReviewStatusRecord) => assessPendingReviewOwner(record, { isPidAlive: defaultIsPidAlive }));
@@ -16596,9 +16604,14 @@ export async function postReviewPending(opts: PostReviewPendingOpts): Promise<Po
         const foreignPending = foreignLine && pendingReviewStatusRecord(foreignLine);
         ownerProvenDead = Number.isFinite(ageMs) && ageMs < REVIEW_LOCK_TTL_MS &&
           foreignPending !== undefined && assessOwner(foreignPending) === "dead";
-        ownerOrphaned = Number.isFinite(ageMs) && ageMs < REVIEW_LOCK_TTL_MS && !ownerProvenDead &&
+        // W1-T17255: the owner's own status saying its review ended releases the claim on any machine, as an orphaned
+        // owner does; the owner's row, which only its own machine holds, is not needed. A fresh beat still holds below.
+        ownerEnded = Number.isFinite(ageMs) && ageMs < REVIEW_LOCK_TTL_MS && !ownerProvenDead &&
+          reviewStatusEndedRun(status.description) === foreignRun;
+        ownerOrphaned = Number.isFinite(ageMs) && ageMs < REVIEW_LOCK_TTL_MS && !ownerProvenDead && !ownerEnded &&
           reviewOwnerOrphaned(foreignRun, opts.sha, lines, { now: (opts.clock ?? systemClock).now() });
-        if (await heartbeatHolds(foreignRun, !Number.isFinite(ageMs) || (ageMs < REVIEW_LOCK_TTL_MS && !ownerProvenDead && !ownerOrphaned))) {
+        if (await heartbeatHolds(foreignRun, !Number.isFinite(ageMs) ||
+          (ageMs < REVIEW_LOCK_TTL_MS && !ownerProvenDead && !ownerOrphaned && !ownerEnded))) {
           return {
             posted: false,
             reason: `remudero-review is already pending (owned by run ${foreignRun}) — host-independent claim; no-op`,
@@ -16627,6 +16640,8 @@ export async function postReviewPending(opts: PostReviewPendingOpts): Promise<Po
       ? `pending (owned by run ${opts.runId}) — took over run ${takenOverFrom.runId}: ${reviewClaimBeatText(beatRelease)}`
       : takenOverFrom && ownerProvenDead
       ? `pending (owned by run ${opts.runId}) — took over run ${takenOverFrom.runId}: owner proven dead`
+      : takenOverFrom && ownerEnded
+      ? `pending (owned by run ${opts.runId}) — took over run ${takenOverFrom.runId}: its review had ended`
       : takenOverFrom && ownerOrphaned
       ? `pending (owned by run ${opts.runId}) — took over run ${takenOverFrom.runId}: owner orphaned`
       : takenOverFrom
