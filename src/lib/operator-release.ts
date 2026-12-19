@@ -47,7 +47,16 @@ export function legacyOperatorReleasePin(task: ReleaseContract): string {
  *  the legacy formula (W1-T14661), so no release recorded before the change is voided by it. Every comparison of a
  *  recorded pin with the task goes through here. */
 export function releasePinMatches(task: ReleaseContract, recorded: unknown): boolean {
-  return typeof recorded === "string" && (recorded === operatorReleasePin(task) || recorded === legacyOperatorReleasePin(task));
+  return typeof recorded === "string" && acceptedReleasePins(task).includes(recorded);
+}
+/** W1-T14811: until the loader kept a record's `falsifier:`, no loaded Task carried it, so every pin recorded before then
+ *  hashed the record without it. A new release pins the falsifier like any other term; a pin recorded before still
+ *  matches the record with its falsifier left out, so the loader change voids no release. */
+function acceptedReleasePins(task: ReleaseContract): string[] {
+  const pins = [operatorReleasePin(task), legacyOperatorReleasePin(task)];
+  if (!Object.prototype.hasOwnProperty.call(task, "falsifier")) return pins;
+  const { falsifier: _falsifier, ...unloaded } = task as ReleaseContract & { falsifier?: unknown };
+  return [...pins, operatorReleasePin(unloaded), legacyOperatorReleasePin(unloaded)];
 }
 
 /** The current pin of each task by id; `matches` also accepts a legacy-formula pin (see releasePinMatches). */
@@ -55,17 +64,17 @@ export type ReleasePinLookup = ((id: string) => string | undefined) & { readonly
 
 export function releaseContractPins(tasks: readonly ReleaseContract[]): ReleasePinLookup {
   const byId = new Map(tasks.map(task => [task.id, task]));
-  const pins = new Map<string, { current: string; legacy: string }>();
-  const pinsOf = (id: string): { current: string; legacy: string } | undefined => {
+  const pins = new Map<string, { current: string; accepted: readonly string[] }>();
+  const pinsOf = (id: string): { current: string; accepted: readonly string[] } | undefined => {
     const task = byId.get(id);
     if (task === undefined) return undefined;
     let pin = pins.get(id);
-    if (pin === undefined) { pin = { current: operatorReleasePin(task), legacy: legacyOperatorReleasePin(task) }; pins.set(id, pin); }
+    if (pin === undefined) { pin = { current: operatorReleasePin(task), accepted: acceptedReleasePins(task) }; pins.set(id, pin); }
     return pin;
   };
   const matches = (id: string, recorded: unknown): boolean => {
     const pin = typeof recorded === "string" ? pinsOf(id) : undefined;
-    return pin !== undefined && (recorded === pin.current || recorded === pin.legacy);
+    return pin !== undefined && pin.accepted.includes(recorded as string);
   };
   return Object.assign((id: string) => pinsOf(id)?.current, { matches });
 }
