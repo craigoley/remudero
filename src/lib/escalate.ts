@@ -4,7 +4,8 @@ import { closeSync, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSy
 import { hostname } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { createOrReadExclusive, createOrReadPublished, HEX_SECRET_RE, InvalidSecretFileError } from "./fs-race-safe.js";
+import { createOrReadExclusive, createOrReadPublished, HEX_SECRET_RE, InvalidSecretFileError, readFileIfExists } from "./fs-race-safe.js";
+import { InstanceRegistryError, registryEscalationRepository } from "./instance-registry.js";
 import { OwnerRepoUnresolvableError, resolveOwnerRepoAt } from "./owner-repo.js";
 import { GENERIC_EXIT_CODE, RmdError } from "./errors.js";
 import { appendLedger } from "./ledger.js";
@@ -2481,7 +2482,7 @@ export function operatorNotifyLogins(logins: readonly string[] | undefined): str
 export function ghIssueGateway(
   owner: string,
   repo: string,
-  opts: { exec?: (args: string[]) => string; destination?: EscalationDestinationRead } = {},
+  opts: { exec?: (args: string[]) => string; destination?: EscalationDestinationRead; registryText?: EscalationRegistryRead } = {},
 ): IssueGateway {
   const code = `${owner}/${repo}`;
   const route = escalationIssueRoute(opts, code);
@@ -2489,6 +2490,10 @@ export function ghIssueGateway(
   const run =
     opts.exec ??
     ((args: string[]) => ghExec(args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }));
+  if (route.outcome === "named" && route.checkPrivate === true) {
+    const refusal = privacyRefusalSync(route.repository, run);
+    if (refusal !== undefined) return unfiledIssueGateway(refusal, "sync") as IssueGateway;
+  }
   if (route.outcome === "unfiled") {
     // Unrouted: the code repository's own issues as before this task, less another repository's recorded ones.
     const local = withoutOtherRecordedIssues(issueGatewaySteps(code, run, runStepsSync), code) as IssueGateway;
@@ -2506,14 +2511,15 @@ export function ghIssueGateway(
 export function ghIssueGatewayAsync(
   owner: string,
   repo: string,
-  opts: { exec?: (args: string[]) => Promise<string>; destination?: EscalationDestinationRead; scopeToCodeRepository?: boolean } = {},
+  opts: { exec?: (args: string[]) => Promise<string>; destination?: EscalationDestinationRead; registryText?: EscalationRegistryRead; scopeToCodeRepository?: boolean } = {},
 ): AsyncIssueGateway {
   const code = `${owner}/${repo}`;
   const route = escalationIssueRoute(opts, code);
   if (route.outcome === "unfiled" && route.unrouted !== true) return unfiledIssueGateway(route.reason);
   const run = opts.exec ?? ((args: string[]) => ghTextAsync(args));
   if (route.outcome === "unfiled") return withoutOtherRecordedIssues(issueGatewaySteps(code, run, runStepsAsync), code); // as ghIssueGateway's
-  const raw = issueGatewaySteps(route.repository, run, runStepsAsync);
+  const stepped = issueGatewaySteps(route.repository, run, runStepsAsync);
+  const raw = route.checkPrivate === true ? privateOnlyGateway(stepped, route.repository, run) : stepped;
   const gateway = opts.scopeToCodeRepository === false ? raw
     : scopedToCodeRepository(raw, route.repository, code, true);
   markGateway(gateway, GATEWAY_REPOSITORY_MARK, route.repository);
@@ -2526,7 +2532,7 @@ export function ghIssueGatewayAsync(
  * managed repositories file in themselves and the engine repository writes a ledger row only. An unreadable
  * destination or engine origin stops filing. An injected `exec` changes the transport, never the route.
  */
-export type EscalationDestinationRead = () => { outcome: "named"; repository: string } | { outcome: "unfiled"; reason: string; unrouted?: true };
+export type EscalationDestinationRead = () => { outcome: "named"; repository: string; checkPrivate?: true } | { outcome: "unfiled"; reason: string; unrouted?: true };
 
 /** W1-T14998 — an operator's explicit escalation repository, `<owner>/<name>`, ahead of the plan destination. */
 export const ESCALATION_REPOSITORY_ENV = "RMD_ESCALATION_REPOSITORY";
@@ -2552,9 +2558,112 @@ export function escalationDestinationAt(stateDir: string | undefined): Escalatio
   };
 }
 
-function escalationIssueRoute(opts: { destination?: EscalationDestinationRead }, code: string): ReturnType<EscalationDestinationRead> {
+/** W1-T15071 — the text of the instance registry (`daemon-instances.yaml`) a route is read from; `undefined` when there is none. */
+export type EscalationRegistryRead = () => string | undefined;
+
+/** The repo-tracked registry of the checkout this module came from: the deploy config every instance of the fleet shares. */
+const engineRegistryText: EscalationRegistryRead = () =>
+  readFileIfExists(join(resolve(dirname(fileURLToPath(import.meta.url)), "../.."), ".remudero", "daemon-instances.yaml"));
+
+/**
+ * W1-T15071 — THE ROUTE A REGISTRY GIVES `code`: its row's `escalation_repository` (private ops), to be CHECKED PRIVATE
+ * before any issue is filed there. `undefined` when the registry names none for `code`: the caller's other routes stand.
+ * A registry or a row that cannot be read files nowhere, with the reason; never in the code repository instead.
+ */
+function registryEscalationRoute(code: string, read: EscalationRegistryRead): ReturnType<EscalationDestinationRead> | undefined {
+  let text: string | undefined;
+  try {
+    text = read();
+  } catch (error) {
+    const errno = (error as NodeJS.ErrnoException | undefined)?.code;
+    return { outcome: "unfiled", reason: `escalation-registry-unreadable: ${typeof errno === "string" ? errno : "error"}` };
+  }
+  if (text === undefined) return undefined;
+  try {
+    const found = registryEscalationRepository(text, code);
+    if (found.outcome === "none") return undefined;
+    return found.outcome === "named" ? { outcome: "named", repository: found.repository, checkPrivate: true }
+      : { outcome: "unfiled", reason: `escalation-registry-unreadable: ${found.reason}` };
+  } catch (error) {
+    return { outcome: "unfiled", reason: `escalation-registry-unreadable: ${error instanceof InstanceRegistryError ? error.code : "error"}` };
+  }
+}
+
+/** W1-T15071 — `route` itself when it names a repository or files nowhere on purpose; an UNROUTED one (no env, no plan
+ *  destination) takes the registry's route for `code` when the registry names one. */
+function withRegistryRoute(route: ReturnType<EscalationDestinationRead>, code: string,
+  read: EscalationRegistryRead = engineRegistryText): ReturnType<EscalationDestinationRead> {
+  if (route.outcome === "named" || route.unrouted !== true) return route;
+  return registryEscalationRoute(code, read) ?? route;
+}
+
+const PUBLIC_ESCALATION_REPOSITORY = "escalation-repository-public";
+const UNREADABLE_ESCALATION_REPOSITORY = "escalation-repository-visibility-unreadable";
+/** A repository confirmed private is not asked again for this long; a failed or public answer is never remembered. */
+const PRIVATE_CONFIRMATION_MS = 60_000;
+const confirmedPrivate = new Map<string, number>();
+
+/** The reason an escalation repository's `.private` answer forbids filing there, or undefined when it is private. */
+function privacyRefusal(repository: string, answer: string): string | undefined {
+  const verdict = answer.trim();
+  if (verdict === "true") {
+    confirmedPrivate.set(repository.toLowerCase(), systemClock.now() + PRIVATE_CONFIRMATION_MS);
+    return undefined;
+  }
+  return verdict === "false" ? PUBLIC_ESCALATION_REPOSITORY : UNREADABLE_ESCALATION_REPOSITORY;
+}
+
+function privateConfirmed(repository: string): boolean {
+  return (confirmedPrivate.get(repository.toLowerCase()) ?? 0) > systemClock.now();
+}
+
+const visibilityArgs = (repository: string): string[] => ["api", `repos/${repository}`, "--jq", ".private"];
+
+/** W1-T15071 — INVARIANT no-public-escalation: the reason `repository` must not take an issue (public, or its
+ *  visibility cannot be read), or undefined when it is private. A failed read is never read as private. */
+function privacyRefusalSync(repository: string, run: (args: string[]) => string): string | undefined {
+  if (privateConfirmed(repository)) return undefined;
+  try {
+    return privacyRefusal(repository, run(visibilityArgs(repository)));
+  } catch (error) {
+    void error; // The failure text can name a private repository; the reason names the rule only.
+    return UNREADABLE_ESCALATION_REPOSITORY;
+  }
+}
+
+async function privacyRefusalAsync(repository: string, run: (args: string[]) => string | Promise<string>): Promise<string | undefined> {
+  if (privateConfirmed(repository)) return undefined;
+  try {
+    return privacyRefusal(repository, await run(visibilityArgs(repository)));
+  } catch (error) {
+    void error; // As privacyRefusalSync.
+    return UNREADABLE_ESCALATION_REPOSITORY;
+  }
+}
+
+/**
+ * W1-T15071 — `gateway` behind the visibility of `repository`, read on its first call (a gateway is built without
+ * awaiting): while the repository is not confirmed private, every write is refused with the reason and every read is
+ * empty, exactly as {@link unfiledIssueGateway}. Each call re-asks while the answer is not a confirmed private one.
+ */
+function privateOnlyGateway(gateway: AsyncIssueGateway, repository: string, run: (args: string[]) => string | Promise<string>): AsyncIssueGateway {
+  const empty: Record<string, unknown> = { listOpen: [], listCommentsSince: [], ensureLabel: false };
+  const gated: Record<string, unknown> = {};
+  for (const [name, method] of Object.entries(gateway)) {
+    if (typeof method !== "function") continue;
+    gated[name] = async (...args: unknown[]) => {
+      const refusal = await privacyRefusalAsync(repository, run);
+      if (refusal === undefined) return (method as (...a: unknown[]) => unknown).apply(gateway, args);
+      if (name in empty) return empty[name];
+      throw new Error(`no escalation issue is filed: ${refusal}`);
+    };
+  }
+  return gated as AsyncIssueGateway;
+}
+
+function escalationIssueRoute(opts: { destination?: EscalationDestinationRead; registryText?: EscalationRegistryRead }, code: string): ReturnType<EscalationDestinationRead> {
   // Production producers inject an exec too (SRE lane, liveness, host-alert), so only a destination names a route.
-  const route = (opts.destination ?? hostEscalationDestination)();
+  const route = withRegistryRoute((opts.destination ?? hostEscalationDestination)(), code, opts.registryText);
   if (route.outcome === "named" || route.unrouted !== true) return route;
   try {
     if (engineRepository().toLowerCase() !== code.toLowerCase()) return route;
@@ -2568,8 +2677,8 @@ function escalationIssueRoute(opts: { destination?: EscalationDestinationRead },
 
 /** W1-T14998 — the repository the host's escalation issues live in, for their readers: the route's, else the code's. */
 export function escalationIssueRepository(owner: string, repo: string,
-  destination: EscalationDestinationRead = hostEscalationDestination): [string, string] {
-  const route = destination();
+  destination: EscalationDestinationRead = hostEscalationDestination, registryText?: EscalationRegistryRead): [string, string] {
+  const route = withRegistryRoute(destination(), `${owner}/${repo}`, registryText);
   if (route.outcome !== "named") return [owner, repo];
   const [routeOwner, routeRepo] = route.repository.split("/") as [string, string];
   return [routeOwner, routeRepo];
@@ -2578,9 +2687,9 @@ export function escalationIssueRepository(owner: string, repo: string,
 /** W1-T14998 — every repository an escalation issue of `owner/repo` may live in: the route's (new issues), then the
  *  code repository (legacy ones, still read and answered). One entry when the route is the code repository or none. */
 export function escalationIssueRepositories(owner: string, repo: string,
-  destination: EscalationDestinationRead = hostEscalationDestination): string[] {
+  destination: EscalationDestinationRead = hostEscalationDestination, registryText?: EscalationRegistryRead): string[] {
   const code = `${owner}/${repo}`;
-  const route = destination();
+  const route = withRegistryRoute(destination(), code, registryText);
   return route.outcome === "named" && route.repository.toLowerCase() !== code.toLowerCase() ? [route.repository, code] : [code];
 }
 
@@ -2725,7 +2834,7 @@ const CREATE_ISSUE_MUTATION =
 export function ghIssueGatewayGraphql(
   codeOwner: string,
   codeRepo: string,
-  opts: { exec?: (args: string[]) => Promise<string>; destination?: EscalationDestinationRead } = {},
+  opts: { exec?: (args: string[]) => Promise<string>; destination?: EscalationDestinationRead; registryText?: EscalationRegistryRead } = {},
 ): AsyncIssueGateway {
   const code = `${codeOwner}/${codeRepo}`;
   const route = escalationIssueRoute(opts, code);
@@ -2786,7 +2895,7 @@ export function ghIssueGatewayGraphql(
   // Unrouted, it lists the code repository's own issues as the REST forms do; routed, it is the same pool they scope
   // (a route naming the code repository itself included), so its listing and writes are scoped the same way.
   if (route.outcome === "unfiled") return withoutOtherRecordedIssues(gateway, code);
-  const scoped = scopedToCodeRepository(gateway, repoArg, code, true);
+  const scoped = scopedToCodeRepository(route.checkPrivate === true ? privateOnlyGateway(gateway, repoArg, run) : gateway, repoArg, code, true);
   markGateway(scoped, GATEWAY_REPOSITORY_MARK, repoArg);
   return scoped;
 }
