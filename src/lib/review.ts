@@ -7091,7 +7091,7 @@ export function memoizeProofExecutor(exec: ProofExecutor, sample: () => HostLoad
     outcome: ReturnType<ProofExecutor>; failureOutput?: string; failureTail?: string; cancellationOnly?: boolean;
     load: ProofLoadRecord;
   }>();
-  const thrown = new Map<string, { error: unknown; load: ProofLoadRecord }>();
+  const thrown = new Map<string, { error: unknown; failureOutput?: string; failureTail?: string; load: ProofLoadRecord }>();
   let uniqueRuns = 0;
   let reuses = 0;
   const keyOf = (w: WhitelistedProof, cwd: string): string =>
@@ -7104,6 +7104,8 @@ export function memoizeProofExecutor(exec: ProofExecutor, sample: () => HostLoad
         reuses += 1;
         const prior = thrown.get(key)!;
         whitelisted.executionLoad = prior.load;
+        whitelisted.failureOutput = prior.failureOutput;
+        whitelisted.failureTail = prior.failureTail;
         throw prior.error;
       }
       if (returned.has(key)) {
@@ -7128,7 +7130,7 @@ export function memoizeProofExecutor(exec: ProofExecutor, sample: () => HostLoad
       } catch (e) {
         const load = whitelisted.executionLoad ?? { start, end: sample() };
         whitelisted.executionLoad = load;
-        thrown.set(key, { error: e, load });
+        thrown.set(key, { error: e, failureOutput: whitelisted.failureOutput, failureTail: whitelisted.failureTail, load });
         throw e;
       }
     },
@@ -7148,8 +7150,8 @@ interface AsyncProofExecutionObservation {
 export function memoizeAsyncProofExecutor(exec: AsyncProofExecutor, sample: () => HostLoadSample = sampleHostLoad): AsyncProofExecutor &
   Pick<ProofExecutionMemo, "uniqueRuns" | "reuses"> & { observations: () => readonly AsyncProofExecutionObservation[] } {
   type Observation = ({ outcome: ReturnType<ProofExecutor>; matchedLines?: string[];
-    loadError?: string; failureOutput?: string; failureTail?: string; cancellationOnly?: boolean } | { error: unknown }) &
-    { load: ProofLoadRecord };
+    loadError?: string; failureOutput?: string; failureTail?: string; cancellationOnly?: boolean } |
+    { error: unknown; failureOutput?: string; failureTail?: string }) & { load: ProofLoadRecord };
   const observations = new Map<string, Promise<Observation>>();
   const records: AsyncProofExecutionObservation[] = [];
   let uniqueRuns = 0, reuses = 0;
@@ -7169,7 +7171,9 @@ export function memoizeAsyncProofExecutor(exec: AsyncProofExecutor, sample: () =
       } catch (error) {
         record.error = String((error as Error)?.message ?? error).slice(0, STATUS_DESC_MAX);
         record.load = whitelisted.executionLoad ?? { start, end: sample() };
-        return { error: error, load: record.load };
+        // W1-T14952: a run that concluded nothing (a timeout, a signal) still keeps its own output tail.
+        return { error: error, failureOutput: whitelisted.failureOutput, failureTail: whitelisted.failureTail,
+          load: record.load };
       }
     };
     let identity: string;
@@ -7194,7 +7198,11 @@ export function memoizeAsyncProofExecutor(exec: AsyncProofExecutor, sample: () =
     } else reuses++;
     const prior = await observation;
     whitelisted.executionLoad = prior.load;
-    if ("error" in prior) throw prior.error;
+    if ("error" in prior) {
+      whitelisted.failureOutput = prior.failureOutput;
+      whitelisted.failureTail = prior.failureTail;
+      throw prior.error;
+    }
     whitelisted.matchedLines = prior.matchedLines?.slice();
     whitelisted.loadError = prior.loadError;
     whitelisted.failureOutput = prior.failureOutput;
@@ -7785,7 +7793,7 @@ function proofRecordMark(): ProofRecordMark {
 export type ProofObservation =
   | { outcome: ReturnType<ProofExecutor>; matchedLines?: string[]; loadError?: string; failureOutput?: string; failureTail?: string;
       cancellationOnly?: boolean; load?: ProofLoadRecord }
-  | { error: unknown; load?: ProofLoadRecord };
+  | { error: unknown; failureOutput?: string; failureTail?: string; load?: ProofLoadRecord };
 
 /** One settled execution of a fold: what the fold stores under its key, its run time and its install wait. */
 export interface ProofExecutionResult {
@@ -7817,7 +7825,8 @@ export async function runPendingProofExecutions(
         };
       } catch (error) {
         // Preserve this exact proof error for the next deterministic verdict fold.
-        observation = { error, load: whitelisted.executionLoad };
+        observation = { error, failureOutput: whitelisted.failureOutput, failureTail: whitelisted.failureTail,
+          load: whitelisted.executionLoad };
       }
       const installMs = Math.round(whitelisted.dependencyInstallMs ?? 0);
       const runMs = Math.max(0, Math.round(performance.now() - startedMs) - installMs);
@@ -7992,7 +8001,12 @@ export async function judgeReviewAsync(
       const prior = observed.get(key);
       if (prior) {
         whitelisted.executionLoad = prior.load;
-        if ("error" in prior) throw prior.error;
+        if ("error" in prior) {
+          // W1-T14952: restore the run's own output before the replayed throw, as the sync path keeps it.
+          whitelisted.failureOutput = prior.failureOutput;
+          whitelisted.failureTail = prior.failureTail;
+          throw prior.error;
+        }
         whitelisted.matchedLines = prior.matchedLines;
         whitelisted.loadError = prior.loadError;
         whitelisted.failureOutput = prior.failureOutput;
