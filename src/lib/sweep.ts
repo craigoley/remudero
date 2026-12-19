@@ -34032,7 +34032,7 @@ async function runSweepPinned(
                     (requeuedCheckKeys.has(key) || cancelledCheckAlreadyRequeuedFromSurface(check.runAttempt));
                   const decision = cancelledCheckRequeueDecision(alreadyRequeued);
                   const timeoutSignature = deterministicTimeoutSignature(ciFailuresForFix.find((f) => f.name === check.name)?.logTail);
-                  const unconfirmed = cancelledPosts.has(check) && !!ciGateRollup?.length && !confirmsPostedCancellation(check, latest);
+                  const unconfirmed = cancelledPosts.has(check) && (ciGateRollup?.length ?? 0) > 0 && !confirmsPostedCancellation(check, latest);
                   return { key, decision, timeoutSignature, requeue: decision.requeue && timeoutSignature === undefined && !unconfirmed };
                 };
                 // W1-T17350: every check this pass re-queues goes together, so one restarted run is never sent a second check's job.
