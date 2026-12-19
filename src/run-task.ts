@@ -18006,7 +18006,7 @@ export async function nextTaskIdCommand(
         if (handle.takenOver) logRow("next_task_id.reclaimed", reservationTakeoverFields(handle, handle.takenOver));
         if (i === 0 && handle.taskId !== mint.id) console.log(`(note: the reservation walk advanced from ${mint.id}; ${handle.taskId} is the id actually HELD)`);
       });
-      for (const line of contested.slice(contestedAt[held.length - 1] ?? 0)) console.log(line);
+      for (const line of contested.slice(contestedAt[held.length - 1] ?? 0)) console.error(line);
       const summary = countArg.explicit ? describeHeldTaskIds(held, countArg.count) : undefined;
       if (summary) console.log(summary.held);
       if (summary?.partial && error !== undefined) console.error(summary.partial);
