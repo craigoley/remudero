@@ -4,7 +4,7 @@ import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { hostname, tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { join } from "node:path";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import { appendLedger } from "#src/lib/ledger.js";
 import { readLedgerLines } from "#src/lib/status.js";
 import { CLAUDE_BIN_ENV_OVERRIDE, spawnWorker, type SpawnWorkerArgs, type WorkerResult } from "#src/lib/worker.js";
@@ -838,28 +838,34 @@ test("W1-T2844: live, legacy, incomplete and foreign-indeterminate owners never 
   assert.equal(staleCalls, 2, "only complete identities reach the shared primitive; a foreign non-stale result remains unknown");
 });
 
-test("W1-T2844: buildOpenPrViews carries a dead-owner fact only for the current pending head", () => {
+function greenPendingReviewFixture(t: TestContext) {
   const dir = tmpDir();
-  try {
-    const ledgerPath = join(dir, "ledger.ndjson");
-    const headSha = "cccc3333cccc3333cccc3333cccc3333cccc3333";
-    const taskId = "W1-T2844";
-    const prUrl = "https://github.com/o/r/pull/2844";
-    const body = `Remudero-Task: ${taskId}`;
-    const pendingLine = {
-      ts: "2026-09-04T20:30:00.000Z",
-      host: "deadbeefcafe",
-      run_id: "run-owner",
-      task_id: taskId,
-      step: "review.pending_posted",
-      head_sha: headSha,
-      pr_url: prUrl,
-      review_input_digest: reviewInputDigest(headSha, body),
-      owner_pid: 41,
-      owner_started_at: "2026-09-04T20:29:00.000Z",
-    };
-    writeFileSync(ledgerPath, `${JSON.stringify(pendingLine)}\n`);
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const ledgerPath = join(dir, "ledger.ndjson");
+  const headSha = "cccc3333cccc3333cccc3333cccc3333cccc3333";
+  const taskId = "W1-T2844";
+  const prUrl = "https://github.com/o/r/pull/2844";
+  const body = `Remudero-Task: ${taskId}`;
+  const pendingLine = {
+    ts: "2026-09-04T20:30:00.000Z",
+    host: "deadbeefcafe",
+    run_id: "run-owner",
+    task_id: taskId,
+    step: "review.pending_posted",
+    head_sha: headSha,
+    pr_url: prUrl,
+    review_input_digest: reviewInputDigest(headSha, body),
+    owner_pid: 41,
+    owner_started_at: "2026-09-04T20:29:00.000Z",
+  };
+  writeFileSync(ledgerPath, `${JSON.stringify(pendingLine)}\n`);
+  const claim = { id: 2844, description: "remudero-review: review in progress (owned by run run-owner)" };
+  type Status = { id?: number; description?: string };
+  const asRestStatus = (status: Status) => ({
+    context: "remudero-review", state: "pending", created_at: pendingLine.ts, ...status,
+  });
 
+  const read = (live: Status, history: readonly Status[] | undefined) => {
     const fetch = (args: string[]): unknown => {
       const path = args[args.length - 1] ?? "";
       if (/state=open/.test(path)) {
@@ -876,11 +882,11 @@ test("W1-T2844: buildOpenPrViews carries a dead-owner fact only for the current 
       if (/check-runs/.test(path)) {
         return { check_runs: [{ name: "ci-gate", status: "completed", conclusion: "success", started_at: "2026-09-04T20:25:00.000Z" }] };
       }
-      if (/commits\/.+\/status/.test(path)) {
-        const status = { context: "remudero-review", state: "pending", id: 2844, created_at: "2026-09-04T20:30:00.000Z",
-          description: "remudero-review: review in progress (owned by run run-owner)" };
-        return path.includes("/statuses") ? [status] : { statuses: [status] };
+      if (path.endsWith("/statuses?per_page=100")) {
+        if (history === undefined) throw new Error("commit status history unavailable");
+        return history.map(asRestStatus);
       }
+      if (path.endsWith("/status")) return { statuses: [asRestStatus(live)] };
       if (/\/pulls\/2844$/.test(path)) return { mergeable: true, mergeable_state: "clean" };
       return [];
     };
@@ -888,23 +894,64 @@ test("W1-T2844: buildOpenPrViews carries a dead-owner fact only for the current 
     const deps = {
       fetch,
       requiredContexts: () => ["ci-gate"],
+      readCiGateRequired: () => ["ci-gate"],
+      mainPlanPath: join(dir, "unused-plan.yaml"),
       assessPendingOwner: () => {
         assessed++;
         return "dead" as const;
       },
     };
-    const [current] = buildOpenPrViews("o", "r", ledgerPath, deps);
-    assert.equal(assessed, 1);
-    assert.equal(current?.reviewPendingOwnerDead, true);
+    const [view] = buildOpenPrViews("o", "r", ledgerPath, deps);
+    assert.equal(view?.checksState, "green");
+    assert.equal(view.reviewState, "pending");
+    return { view, assessed };
+  };
+  return { read, claim, ledgerPath, pendingLine };
+}
 
-    writeFileSync(ledgerPath, `${JSON.stringify({ ...pendingLine, head_sha: "old-head" })}\n`);
-    assessed = 0;
-    const [old] = buildOpenPrViews("o", "r", ledgerPath, deps);
-    assert.equal(assessed, 0, "an old-head owner is never assessed as if it owned the current review");
-    assert.equal(old?.reviewPendingOwnerDead, undefined);
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
+test("W1-T2844: buildOpenPrViews requires the dead owner to own the current pending head", (t) => {
+  const { read, claim, ledgerPath, pendingLine } = greenPendingReviewFixture(t);
+  assert.equal(read({ id: claim.id }, []).view.reviewPendingOwnerDead, undefined, "a descriptionless status binds no owner");
+  assert.equal(read(claim, [claim]).view.reviewPendingOwnerDead, true);
+
+  writeFileSync(ledgerPath, `${JSON.stringify({ ...pendingLine, head_sha: "old-head" })}\n`);
+  const old = read(claim, [claim]);
+  assert.equal(old.assessed, 0, "an old-head owner is never assessed as if it owned the current review");
+  assert.equal(old.view.reviewPendingOwnerDead, undefined);
+});
+
+test("W1-T14120 criterion 1: a green head carries no dead-owner fact without a proven live writer", (t) => {
+  const { read, claim, ledgerPath, pendingLine } = greenPendingReviewFixture(t);
+  const takeover = { id: 2845, description: "pending (owned by run another-run) — took over run run-owner: owner proven dead" };
+  const hold = { id: 2846, description: "remudero-review: pending — detailed evidence retained on host" };
+  const claimWithoutId = { description: claim.description };
+  appendLedger(ledgerPath, { ...pendingLine, step: "review.posted", state: "pending" });
+
+  for (const [label, result] of [
+    ["another run's takeover", read(takeover, [takeover, claim])],
+    ["an identical unmarked hold with a different live status id", read({ ...hold, id: 2847 }, [hold, claim])],
+    ["an unmarked hold after another run's claim", read(hold, [hold, takeover, claim])],
+    ["a claim with missing status ids", read(claimWithoutId, [claimWithoutId])],
+  ] as const) {
+    assert.equal(result.view.reviewPendingOwnerDead, undefined, label);
+    assert.equal(result.assessed, 0, label);
   }
+});
+
+test("W1-T14120 criterion 2: a green head carries the dead-owner fact for a bound claim or legacy hold", (t) => {
+  const { read, claim, ledgerPath, pendingLine } = greenPendingReviewFixture(t);
+  const hold = { id: 2845, description: "remudero-review: pending — detailed evidence retained on host" };
+  appendLedger(ledgerPath, { ...pendingLine, step: "review.posted", state: "pending" });
+
+  for (const [live, history] of [[claim, [claim]], [hold, [hold, claim]]] as const) {
+    const { view, assessed } = read(live, history);
+    assert.equal(view.reviewPendingStatusId, live.id);
+    assert.equal(view.reviewPendingOwnerDead, true);
+    assert.equal(assessed, 1);
+  }
+  const unread = read(claim, undefined);
+  assert.equal(unread.view.reviewPendingOwnerDead, undefined, "the claim repeats the same marker without a readable history");
+  assert.equal(unread.assessed, 0);
 });
 
 test("W1-T913: a checksState=green, reviewState=none head (the pre-existing shape) is UNCHANGED — still routes to post-review", () => {

@@ -128,6 +128,12 @@
       "grepHint": "W1-T15539 live origin state"
     },
     {
+      "path": "docs/audits/followup-w1-t16663-live-frequency.md",
+      "title": "Live fix preflight head move frequency",
+      "summary": "The supplied ledger records **0 `head-moved` outcomes among 48 `fix.done` rows",
+      "grepHint": "Live fix preflight head move frequency"
+    },
+    {
       "path": "docs/audits/grep-proof-retirements.md",
       "title": "Grep-proof retirements — which commit closed each task",
       "summary": "A read-only replay over origin/main at `828e86e7cb6f2301d470634e1f4adaeaa17f50a7`.",
@@ -156,6 +162,12 @@
       "title": "PR #20794 flow gardener stage timing",
       "summary": "GitHub timestamps give 117.5 minutes open to merge. The reported 300-minute total is UNVERIFIED from the daemon ledger.",
       "grepHint": "PR #20794 flow gardener stage timing"
+    },
+    {
+      "path": "docs/audits/pr-22160-api-record.md",
+      "title": "PR #22160 API task and merge record",
+      "summary": "PR #22160's stored GitHub body supplies the public W1-T15144 task record; its API merge fields establish the merge.",
+      "grepHint": "PR #22160 API task and merge record"
     },
     {
       "path": "docs/audits/pr-4045-stale-head-fix-race-2026-09.md",
@@ -230,6 +242,12 @@
       "grepHint": "Test-slot aged holds and withheld reclaims"
     },
     {
+      "path": "docs/audits/w1-t12826-authoritative-record.md",
+      "title": "W1-T12826 authoritative task record and recovered scope",
+      "summary": "W1-T12826-record-verdict: FOUND in `craigoley/remudero-ops`, path `plan/tasks.d/W1-T12826-record-whether-any-contract-constrains-the-review-posted-decision-ver…",
+      "grepHint": "W1-T12826 authoritative task record and recovered scope"
+    },
+    {
       "path": "docs/audits/w1-t13212-record-and-evaluated-base.md",
       "title": "W1-T13212 task record and the merge base for run 1795056386606",
       "summary": "The ops catalog holds the filed record, and the main reflog identifies the opener's merge base.",
@@ -270,6 +288,18 @@
       "title": "W1-T17015 authoritative record search",
       "summary": "authoritative-record-verdict: FOUND `craigoley/remudero-ops@24f75f9da5ad46646901f2027d62e5a7cfd13604` `plan/tasks.d/W1-T17015-ledger-rotation-keeps-the-direct-…",
       "grepHint": "W1-T17015 authoritative record search"
+    },
+    {
+      "path": "docs/audits/wider-gate-stall-outcomes.md",
+      "title": "GitHub outcomes for replayed stalls and close candidates",
+      "summary": "GitHub outcomes for 106 replayed PRs and the inferred count of stalls a wider gate would have ended.",
+      "grepHint": "GitHub outcomes for replayed stalls and close candidates"
+    },
+    {
+      "path": "docs/audits/wider-gate-stall-replay.md",
+      "title": "Replay the stall and close-candidate steps over both halves of the trailing window from the staged extract",
+      "summary": "The staged seven-day ledger extract contains 150 selected rows across 106 distinct PR numbers.",
+      "grepHint": "Replay the stall and close-candidate steps over both halves of the trailing window from the staged extract"
     },
     {
       "path": "docs/audits/worktree-base-provisioning-2026-09.md",
@@ -684,6 +714,12 @@
       "title": "W1-T15534 authoritative task record",
       "summary": "AUTHORITATIVE RECORD FINDING: found in the private ops catalog through the authenticated GitHub connection on 2026-12-17; the public catalog miss does not mean…",
       "grepHint": "W1-T15534 authoritative task record"
+    },
+    {
+      "path": "docs/forensics/followup-w1-t16705-authoritative-record.md",
+      "title": "W1-T16705 authoritative record",
+      "summary": "AUTHORITATIVE RECORD FINDING: unresolved. The ops-catalog lookup could not be run from this worker, so",
+      "grepHint": "W1-T16705 authoritative record"
     },
     {
       "path": "docs/forensics/followup-w1-t7898-pr-repairs.md",
@@ -1226,6 +1262,12 @@
       "grepHint": "W1-T15495 record custody"
     },
     {
+      "path": "docs/forensics/w1-t15532-authoritative-record.md",
+      "title": "W1-T15532 authoritative record",
+      "summary": "Canonical record: not present in the public plan. The task contract lives in the private ops task catalog, which this checkout does not carry; its locator and…",
+      "grepHint": "W1-T15532 authoritative record"
+    },
+    {
       "path": "docs/forensics/w1-t15590-record-location.md",
       "title": "W1-T15590 task record location",
       "summary": "record-verdict: found",
@@ -1556,6 +1598,12 @@
       "grepHint": "Merge-queue canary rehearsal (W1-T7736)"
     },
     {
+      "path": "docs/recon/merged-pr-wait-attribution.md",
+      "title": "Merged-PR wait attribution (W1-T15532)",
+      "summary": "Cohort: trailing 24-hour window; UTC capture boundary: 2026-12-19T06:30:00Z (window start 2026-12-18T06:30:00Z).",
+      "grepHint": "Merged-PR wait attribution (W1-T15532)"
+    },
+    {
       "path": "docs/recon/merged-projection-phase-seams.md",
       "title": "Merged projection phase seams",
       "summary": "The merged projection turns plan tasks, ledger rows, and PR evidence into a task-keyed status map used for dispatch eligibility.",
@@ -1874,6 +1922,12 @@
       "grepHint": "Review-reuse follow-up (W1-T14745)"
     },
     {
+      "path": "docs/research/w1-t15250-authoritative-task-record.md",
+      "title": "W1-T15250 task record and acceptance reconciliation",
+      "summary": "Authoritative record: W1-T15250 was filed in the `craigoley/remudero-ops` catalog",
+      "grepHint": "W1-T15250 task record and acceptance reconciliation"
+    },
+    {
       "path": "docs/research/w1-t15551-branch-gap-persistence.md",
       "title": "Branch-gap persistence in W1-T15551's window",
       "summary": "",
@@ -1926,6 +1980,18 @@
       "title": "Compare the three CI failures for W1-T16473 against its task specification",
       "summary": "The migration-preview test timed out on three first coverage passes and recovered on all three retries.",
       "grepHint": "Compare the three CI failures for W1-T16473 against its task specification"
+    },
+    {
+      "path": "docs/research/w1-t17182-authoritative-task-record.md",
+      "title": "W1-T17182 authoritative task record",
+      "summary": "W1-T17182 lookup result: Located in `craigoley/remudero-ops`, at inspected commit ref `d955b48ca33e5be8607271ffbeaf49da60b74133`.",
+      "grepHint": "W1-T17182 authoritative task record"
+    },
+    {
+      "path": "docs/research/w1-t17204-authoritative-declarations.md",
+      "title": "W1-T17204 scope report: authoritative declarations",
+      "summary": "Read-only retrieval for run `W1-T17204-1797490425107` (main-repo head",
+      "grepHint": "W1-T17204 scope report: authoritative declarations"
     },
     {
       "path": "docs/research/w1-t9071-sandbox-recycle-action-failure.md",

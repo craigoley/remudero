@@ -7,6 +7,10 @@
 # R127: W1-T15347 (`git init -q` failed) and W1-T15143 (codex spawn returned no pid) ended `failed` at stage
 # `preflight.containment` with cause run-error and $0 spent, 2026-12-13T09:26-09:27Z on one host. The gather's guard
 # table read 0 containment fires over 14 markers and called the guard a retirement candidate, counting neither crash.
+# R128: W1-T17414-1797642888168 ended `failed` at `preflight.containment` (`git init -q`, cause run-error, $0) at
+# 2026-12-19T01:16Z; its sibling run merged #22815. The guard table read 0 fires over 15 markers. wt-sbx-28-1797631597574
+# ended `blocked_git_fetch` at `dispatch.claim` after `git push` to the sandbox origin timed out (300 s, SSL timeout):
+# a correct refusal with nothing observed, printed as an unmapped verdict class while infrastructure events read None.
 id: P52
 title: 'A guard that blocked on its own non-execution is a retry, not a verdict'
 status: open
