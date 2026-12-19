@@ -128,6 +128,12 @@
       "grepHint": "W1-T15539 live origin state"
     },
     {
+      "path": "docs/audits/followup-w1-t16663-live-frequency.md",
+      "title": "Live fix preflight head move frequency",
+      "summary": "The supplied ledger records **0 `head-moved` outcomes among 48 `fix.done` rows",
+      "grepHint": "Live fix preflight head move frequency"
+    },
+    {
       "path": "docs/audits/grep-proof-retirements.md",
       "title": "Grep-proof retirements — which commit closed each task",
       "summary": "A read-only replay over origin/main at `828e86e7cb6f2301d470634e1f4adaeaa17f50a7`.",
