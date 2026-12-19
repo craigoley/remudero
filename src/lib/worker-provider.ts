@@ -5950,6 +5950,32 @@ export function settleOpenWeightBudget(
   return settled;
 }
 
+export function trueUpCashReservations(stateDir: string, day: string,
+  verdict: { deployment: string; verdict: string; meters: readonly { meteredUsd: number; billedUsd: number }[] }):
+  Array<{ requestId: string; reservedUsd: number; settledUsd: number }> {
+  const path = join(stateDir, OPENWEIGHT_ALLOWANCE_FILENAME);
+  if (verdict.verdict !== "reconciled" || readFileIfExists(path) === undefined) return [];
+  const meteredUsd = verdict.meters.reduce((sum, meter) => sum + meter.meteredUsd, 0);
+  const billedUsd = verdict.meters.reduce((sum, meter) => sum + meter.billedUsd, 0);
+  if (!Number.isFinite(meteredUsd) || meteredUsd <= 0 || !Number.isFinite(billedUsd) || billedUsd < 0) return [];
+  const ratio = Math.min(1, billedUsd / meteredUsd);
+  return mutateOpenWeightAllowance(path, day, (state) => {
+    const changes: Array<{ requestId: string; reservedUsd: number; settledUsd: number }> = [];
+    if (state.utcDay !== day) return { next: state, result: changes };
+    const reservations = { ...state.reservations };
+    for (const [requestId, row] of Object.entries(reservations)) {
+      if (row.deployment !== verdict.deployment || row.settledUsd !== null) continue;
+      const settledUsd = row.reservedUsd * ratio;
+      reservations[requestId] = { ...row, settledUsd, settledReason: `invoice reconciled for ${day}`,
+        accountingState: undefined, usageEstimateUsd: null, billedUsd: settledUsd, heldUsd: 0 };
+      changes.push({ requestId, reservedUsd: row.reservedUsd, settledUsd });
+    }
+    const summary = changes.some(({ requestId }) => reservations[requestId]!.source === DECISION_MODEL_CASH_SOURCE)
+      ? decisionDaySummary(state, reservations, DECISION_MODEL_CASH_SOURCE) : {};
+    return { next: { ...state, reservations, ...summary }, result: changes };
+  }, undefined, false, false, true);
+}
+
 type CashBudgetAttempt = {
   requestId: string; identity: CashRequestIdentity; atIso: string;
   reservation: ReturnType<typeof reserveOpenWeightBudget>;

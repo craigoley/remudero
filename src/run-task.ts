@@ -1142,6 +1142,7 @@ import {
   INBOX_DRAFT_DISALLOWED_TOOLS,
   DRAFT_RETRY_FULL_INDEX_FILE,
   runDraftRung,
+  readDraftPlan,
   captureInboxDraftSnapshot,
   inboxDraftGeneration,
   commitInboxDraftOutcomes,
@@ -1159,6 +1160,7 @@ import {
   type DraftCashResumes,
   type DraftSelectionContext,
   type DraftRungOutcome,
+  type DraftPlan,
   type DraftSpawnContext,
   type DraftWorkerResult,
   type EvidenceAnchor,
@@ -36662,7 +36664,7 @@ export function buildInboxDraftSpawnArgs(args: {
   disallowedTools: readonly string[];
   proposalId?: string;
   proposal?: Proposal;
-  currentPlanText?: string;
+  currentPlanText?: DraftPlan;
   draftRoutingLog?: (step: string, extra?: Record<string, unknown>) => void;
   draftRoutingReadStats?: () => DraftStats | Promise<DraftStats>;
   cashFit?: NonNullable<SpawnWorkerArgs["draftRouting"]>["cashFit"];
@@ -36818,12 +36820,12 @@ export async function draftProposalBatch(
   const { branch, worktreePath } = await createDaemonLaneWorktree(repoDir, worktreesDir(config), runId, log);
 
   try {
-    const planText = stringifyYaml(loadPlan(join(worktreePath, "plan", "tasks.yaml")).tasks);
+    const plan = await readDraftPlan(worktreePath);
     // W1-T13185: the stats load off the loop before the first spawn; each spawn then reads the loaded snapshot.
     await routingStats.load();
     return await withSelectedRegistryContext(selectedRegistryObserverFromIntent(registryIntent, log), () => runDraftRung(
       toDraft,
-      planText,
+      plan,
       {
         repoFacts: checkoutRepoFacts(worktreePath),
         causalScope,
@@ -36839,7 +36841,7 @@ export async function draftProposalBatch(
             prompt,
             proposalId: proposal.id,
             proposal,
-            currentPlanText: planText,
+            currentPlanText: plan,
             draftRoutingLog: routingStats.log,
             draftRoutingReadStats: routingStats.readStats,
             cashFit: ctx?.cashFit,
@@ -36866,7 +36868,7 @@ export async function draftProposalBatch(
         ...(inboxDraftMount.provider === "cash" ? {
           escalate: async (proposal, prompt) => {
             const args = { cwd: worktreePath, settingsFile, mount: inboxDraftMount, config, prompt, proposal,
-              currentPlanText: planText, disallowedTools: INBOX_DRAFT_DISALLOWED_TOOLS };
+              currentPlanText: plan, disallowedTools: INBOX_DRAFT_DISALLOWED_TOOLS };
             const spawn = benchmarkNonDispatchSpawn("inbox-draft", rawSpawn);
             const readClaude = providerRouting?.readClaude;
             return spawnEscalatedInboxDraft(args, spawn, readClaude && (() => readClaude({ forceRefresh: true })));
