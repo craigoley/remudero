@@ -2472,6 +2472,12 @@ export interface SandboxStartFailure {
   bindSources: Array<{ path: string; existed: boolean }>;
 }
 
+/** W1-T14952: bwrap's own stderr and exit status from a failed start check, as a proof's failure excerpt. */
+function startFailureOutput(f: SandboxStartFailure): string {
+  const exit = f.signal ? `signal ${f.signal}` : `exit ${f.exitCode ?? "unknown"}`;
+  return `sandbox start check failed\n${exit}\n${proofFailureTail("", f.stderr) || "(no output)"}`;
+}
+
 /** The {@link SandboxStartFailure} of a start check's spawn error, its bind sources read from the check's own argv. */
 export function sandboxStartFailure(error: unknown, args: readonly string[], exists: (path: string) => boolean = existsSync): SandboxStartFailure {
   const err = error as { stderr?: string | Buffer | null; status?: number | null; code?: unknown; signal?: string | null };
@@ -4405,6 +4411,11 @@ export function execWhitelistedProof(
     // SIGTERM at `timeoutMs`, but `node --test` TRAPS SIGTERM and shuts down cleanly, so the error carries `status:
     // 1`, `signal: null`, `killed: undefined` — MEASURED — and reads as an ordinary nonzero exit, grading a merely
     // slow proof `executed_fail`. Node sets `code: "ETIMEDOUT"` regardless, so it is checked FIRST.
+    // W1-T14952: the run's own redacted stdout/stderr tail rides the record of a run that concluded nothing too.
+    if (err.code === "ETIMEDOUT" || typeof err.status !== "number") {
+      whitelisted.failureOutput = proofFailureExcerpt(whitelisted.command, shownArgs, typeof err.status === "number" ? err.status : -1,
+        splitProofOutput(args, outputText(err.stdout)).stdout, outputText(err.stderr));
+    }
     if (err.code === "ETIMEDOUT") throw err; // ⇒ exec_error: ran out of time, concluded nothing
     if (typeof err.status !== "number") throw err; // killed by signal (timeout) / spawn error (ENOENT, …) ⇒ exec_error
     // grep exit 2 means it could not even LOOK — a renamed or missing target, a read error — distinct from exit 1's
@@ -4499,7 +4510,7 @@ export function proofFailureExcerpt(command: string, args: readonly string[], st
   const argv = [command, ...args].join(" ");
   const kept = proofFailureTail(stdout, stderr);
   return [
-    `$ ${argv.length > 400 ? `${argv.slice(0, 400)}…` : argv}`,
+    `$ ${argv}`,
     `exit ${status}`,
     kept === "" ? "(no output)" : kept,
   ].join("\n");
@@ -5402,6 +5413,7 @@ export function judgeCriterion(
         const inconclusiveUnderLoad = (why: string): void => {
           proofExec = "inconclusive_load";
           met = false;
+          if (proofFailureOutput === undefined) proofFailureOutput = whitelisted.failureOutput;
           proofLoad = whitelisted.kind === "test" ? whitelisted.executionLoad : undefined;
           reason = `${reason} — NOTE: proof (${whitelisted.kind}: ${whitelisted.label}) ${why}; inconclusive under ` +
             `host load, not an unmet criterion — the review is pending until a re-review at lower load`;
@@ -5588,6 +5600,7 @@ export function judgeCriterion(
             proofExec = "sandbox_start_failed";
             proofSkip = "runner-absent";
             startFailure = e.startFailure;
+            proofFailureOutput = startFailureOutput(e.startFailure);
             proofLoad = whitelisted.executionLoad;
             met = false;
             const exit = startFailure.signal ? `signal ${startFailure.signal}` : `exit ${startFailure.exitCode ?? "unknown"}`;
@@ -5597,6 +5610,7 @@ export function judgeCriterion(
               `sandbox_start_failed, not an unmet criterion — the next pass re-runs it`;
           } else if (e instanceof ProofSandboxUnavailableError) {
             proofSkip = "runner-absent";
+            if (e.startFailure !== undefined) proofFailureOutput = startFailureOutput(e.startFailure);
             if (whitelisted.kind === "test") {
               inconclusiveUnderLoad(`could not start its sandbox (${e.sandboxReason})`);
             } else {
@@ -5738,7 +5752,8 @@ export function judgeCriterion(
     ...(followUp !== undefined ? { followUp } : {}),
     ...(reviewerUnavailable !== undefined ? { reviewerUnavailable } : {}),
     ...(reviewerOwnSandboxSocket ? { reviewerOwnSandboxSocket: true as const } : {}),
-    ...(proofExec === "executed_fail" && proofFailureOutput ? { proofFailureOutput } : {}),
+    ...((proofExec === "executed_fail" || (proofExec as ProofExecOutcome) === "inconclusive_load" || proofExec === "sandbox_start_failed") && proofFailureOutput
+      ? { proofFailureOutput } : {}),
     ...(proofExec === "executed_fail" || proofExec === "cannot_evaluate"
       ? { failureTail: failureTail || "(the proof printed nothing)" } : {}), floorMet, holdout: !!criterion.holdout,
   };
@@ -7076,7 +7091,7 @@ export function memoizeProofExecutor(exec: ProofExecutor, sample: () => HostLoad
     outcome: ReturnType<ProofExecutor>; failureOutput?: string; failureTail?: string; cancellationOnly?: boolean;
     load: ProofLoadRecord;
   }>();
-  const thrown = new Map<string, { error: unknown; load: ProofLoadRecord }>();
+  const thrown = new Map<string, { error: unknown; failureOutput?: string; failureTail?: string; load: ProofLoadRecord }>();
   let uniqueRuns = 0;
   let reuses = 0;
   const keyOf = (w: WhitelistedProof, cwd: string): string =>
@@ -7089,6 +7104,8 @@ export function memoizeProofExecutor(exec: ProofExecutor, sample: () => HostLoad
         reuses += 1;
         const prior = thrown.get(key)!;
         whitelisted.executionLoad = prior.load;
+        whitelisted.failureOutput = prior.failureOutput;
+        whitelisted.failureTail = prior.failureTail;
         throw prior.error;
       }
       if (returned.has(key)) {
@@ -7113,7 +7130,7 @@ export function memoizeProofExecutor(exec: ProofExecutor, sample: () => HostLoad
       } catch (e) {
         const load = whitelisted.executionLoad ?? { start, end: sample() };
         whitelisted.executionLoad = load;
-        thrown.set(key, { error: e, load });
+        thrown.set(key, { error: e, failureOutput: whitelisted.failureOutput, failureTail: whitelisted.failureTail, load });
         throw e;
       }
     },
@@ -7133,8 +7150,8 @@ interface AsyncProofExecutionObservation {
 export function memoizeAsyncProofExecutor(exec: AsyncProofExecutor, sample: () => HostLoadSample = sampleHostLoad): AsyncProofExecutor &
   Pick<ProofExecutionMemo, "uniqueRuns" | "reuses"> & { observations: () => readonly AsyncProofExecutionObservation[] } {
   type Observation = ({ outcome: ReturnType<ProofExecutor>; matchedLines?: string[];
-    loadError?: string; failureOutput?: string; failureTail?: string; cancellationOnly?: boolean } | { error: unknown }) &
-    { load: ProofLoadRecord };
+    loadError?: string; failureOutput?: string; failureTail?: string; cancellationOnly?: boolean } |
+    { error: unknown; failureOutput?: string; failureTail?: string }) & { load: ProofLoadRecord };
   const observations = new Map<string, Promise<Observation>>();
   const records: AsyncProofExecutionObservation[] = [];
   let uniqueRuns = 0, reuses = 0;
@@ -7154,7 +7171,9 @@ export function memoizeAsyncProofExecutor(exec: AsyncProofExecutor, sample: () =
       } catch (error) {
         record.error = String((error as Error)?.message ?? error).slice(0, STATUS_DESC_MAX);
         record.load = whitelisted.executionLoad ?? { start, end: sample() };
-        return { error: error, load: record.load };
+        // W1-T14952: a run that concluded nothing (a timeout, a signal) still keeps its own output tail.
+        return { error: error, failureOutput: whitelisted.failureOutput, failureTail: whitelisted.failureTail,
+          load: record.load };
       }
     };
     let identity: string;
@@ -7179,7 +7198,11 @@ export function memoizeAsyncProofExecutor(exec: AsyncProofExecutor, sample: () =
     } else reuses++;
     const prior = await observation;
     whitelisted.executionLoad = prior.load;
-    if ("error" in prior) throw prior.error;
+    if ("error" in prior) {
+      whitelisted.failureOutput = prior.failureOutput;
+      whitelisted.failureTail = prior.failureTail;
+      throw prior.error;
+    }
     whitelisted.matchedLines = prior.matchedLines?.slice();
     whitelisted.loadError = prior.loadError;
     whitelisted.failureOutput = prior.failureOutput;
@@ -7770,7 +7793,7 @@ function proofRecordMark(): ProofRecordMark {
 export type ProofObservation =
   | { outcome: ReturnType<ProofExecutor>; matchedLines?: string[]; loadError?: string; failureOutput?: string; failureTail?: string;
       cancellationOnly?: boolean; load?: ProofLoadRecord }
-  | { error: unknown; load?: ProofLoadRecord };
+  | { error: unknown; failureOutput?: string; failureTail?: string; load?: ProofLoadRecord };
 
 /** One settled execution of a fold: what the fold stores under its key, its run time and its install wait. */
 export interface ProofExecutionResult {
@@ -7802,7 +7825,8 @@ export async function runPendingProofExecutions(
         };
       } catch (error) {
         // Preserve this exact proof error for the next deterministic verdict fold.
-        observation = { error, load: whitelisted.executionLoad };
+        observation = { error, failureOutput: whitelisted.failureOutput, failureTail: whitelisted.failureTail,
+          load: whitelisted.executionLoad };
       }
       const installMs = Math.round(whitelisted.dependencyInstallMs ?? 0);
       const runMs = Math.max(0, Math.round(performance.now() - startedMs) - installMs);
@@ -7977,7 +8001,12 @@ export async function judgeReviewAsync(
       const prior = observed.get(key);
       if (prior) {
         whitelisted.executionLoad = prior.load;
-        if ("error" in prior) throw prior.error;
+        if ("error" in prior) {
+          // W1-T14952: restore the run's own output before the replayed throw, as the sync path keeps it.
+          whitelisted.failureOutput = prior.failureOutput;
+          whitelisted.failureTail = prior.failureTail;
+          throw prior.error;
+        }
         whitelisted.matchedLines = prior.matchedLines;
         whitelisted.loadError = prior.loadError;
         whitelisted.failureOutput = prior.failureOutput;
