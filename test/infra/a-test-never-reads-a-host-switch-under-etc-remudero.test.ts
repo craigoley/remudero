@@ -101,9 +101,10 @@ export function envLiterals(text: string): string[] {
   return out;
 }
 
-/** True when the literal replaces the process env: it passes PATH through and spreads no process.env. */
+/** True when the literal replaces the process env: its PATH carries the parent's PATH (as is, or with a stub directory
+ *  prepended: `${dir}:${process.env.PATH}`, `[dir, process.env.PATH].join(...)`) and it spreads no process.env. */
 export function isHandBuiltEnv(literal: string): boolean {
-  return /(?:^|[\s,{])PATH\s*:\s*process\.env\.PATH\b/.test(literal) && !/\.\.\.\s*(?:[\w$.]+\()?process\.env\b/.test(literal);
+  return /(?:^|[\s,{])PATH\s*:\s*(?:\[[^\]\n]*|[^,\n]*)\bprocess\.env\.PATH\b/.test(literal) && !/\.\.\.\s*(?:[\w$.]+\()?process\.env\b/.test(literal);
 }
 
 /** The seams of `seams` a hand-built literal leaves at the host default: none when it spreads deadHostSwitchEnv(). */
@@ -245,6 +246,12 @@ test("W1-T14646 criterion 2: the census names a deploy seam missing from HOST_SW
   assert.match(refused.offenders[0]!, /^test\/deploy\/a-fixture-serve-launch\.test\.ts: an env built by hand runs serve-container\.sh/);
   for (const seam of ["RMD_SCRATCH_SWITCH", "RMD_SCRATCH_CHECKOUTS_SWITCH", "RMD_SERVE_BLUE_GREEN_SWITCH"]) assert.match(refused.offenders[0]!, new RegExp(seam));
 
+  // A PATH that prepends a stub directory to the parent's is the same hand-built env (the serve key-mount launcher's form).
+  for (const prepended of ["`${stubDir}:${process.env.PATH}`", "[stubDir, process.env.PATH].join(\":\")"]) {
+    writeFileSync(file, fixtureTest(`${["PATH", prepended].join(": ")}, HOME: "/h"`));
+    assert.equal(hostSwitchCensus(root).offenders.length, 1, prepended);
+  }
+
   // Setting one seam by hand still leaves the others at the host default.
   writeFileSync(file, fixtureTest(`${PASS_PATH}, RMD_SERVE_BLUE_GREEN_SWITCH: "/x"`));
   assert.match(hostSwitchCensus(root).offenders.join("\n"), /leaves RMD_SCRATCH_SWITCH, RMD_SCRATCH_CHECKOUTS_SWITCH at the host default/);
@@ -284,8 +291,11 @@ function serveHost(t: { after: (fn: () => void) => void }) {
   writeFileSync(fixtureSwitch, "");
   // The serve mount-plan fixture's env (test/serve-is-replaced-when-its-scratch-mount-plan-drifts.test.ts):
   // it replaces the process env, so NODE_TEST_CONTEXT is absent and only an explicit seam keeps /etc/remudero out.
+  // Its PATH is built apart so this file's own source never holds the shape the census refuses: this env is the
+  // unpinned case criterion 3 measures on purpose.
+  const fixturePath = `${bin}:${process.env.PATH ?? ""}`;
   const fixtureEnv = {
-    PATH: `${bin}:${process.env.PATH ?? ""}`, NODE_V8_COVERAGE: "", RMD_SCRATCH: "on",
+    PATH: fixturePath, NODE_V8_COVERAGE: "", RMD_SCRATCH: "on",
     RMD_SCRATCH_ROOT: scratch, RMD_SCRATCH_MOUNTS_FILE: join(root, "mounts"),
     HOME: root, GH_TOKEN: "fixture-token", RMD_STATE_DIR: state, RMD_SERVE_REPO_DIR: join(root, "code"),
     RMD_SERVE_DOCKER_NETWORK: "rmd-test-net", RMD_SERVE_DOCKERENV_PATH: join(root, "no-dockerenv"),
