@@ -487,7 +487,9 @@ export function renderFixPrompt(opts: {
   const constraintBlock = [...operatorConstraintBlock,
     ...(opts.ownerInstructions === undefined ? [] : [
       "Never add a gate exclusion or baseline entry without the operator's explicit yes naming the exact path.",
+      "Except: a recordOnly row with a reason for a step this PR adds needs no operator yes.",
       "For a census map key, request exact file#key scope with FIX_OUTCOME: NEEDS_SCOPE file#key; a file grant alone does not grant a key.",
+      "A keyed grant admits only an edit confined to that key: its one element, and no other line of the file.",
       ...(opts.ownerInstructions.length === 0 ? [] : ["", "OWNER INSTRUCTIONS (from the PR conversation; override the task design):",
         CI_LOG_FENCE_OPEN, ...opts.ownerInstructions.map(neutralizeFenceMarkers), CI_LOG_FENCE_CLOSE]),
     ]),
