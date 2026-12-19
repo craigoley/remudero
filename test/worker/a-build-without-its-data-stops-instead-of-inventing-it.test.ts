@@ -137,7 +137,9 @@ function assertBlocked(seen: Awaited<ReturnType<typeof drive>>): void {
   assert.equal(seen.verdict.reason, "external-data-unreachable");
   assert.equal(seen.verdict.fetch_command, FETCH);
   assert.equal(seen.commitsOnBranch, "0", "no data, and nothing else, was committed");
-  assert.equal(seen.rows.some((row) => row.step === "implement.harness_commit"), false);
+  // W1-T9741: a stop found after the pre-gate harness commit rewinds every harness commit it made.
+  const rewound = seen.rows.filter((row) => row.step === "implement.harness_commit_rewound").flatMap((row) => row.shas as string[]);
+  assert.deepEqual(seen.rows.filter((row) => row.step === "implement.harness_commit").map((row) => row.sha), rewound);
   assert.equal(seen.originBranches, "refs/heads/main", "nothing was pushed");
   assert.equal(seen.created.length, 0, "no PR opened");
 }

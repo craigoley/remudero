@@ -621,7 +621,7 @@ export interface RunTaskCommandHost {
     fetchChangedFiles?: (prNumber: string) => Promise<string[] | undefined>;
   }) => (owner: string, repo: string) => GitHub;
   readonly readRegistrationChanges: (repoDir: string, paths: readonly string[], baseRef?: string, git?: PublishAbandonedFixOwnerAheadDeps["runGit"], headRef?: string) => RegistrationChange[];
-  readonly commitWorkerEdits: (repoDir: string, declaredPaths: readonly string[], message: string, deps?: PublishAbandonedFixOwnerAheadDeps, acceptance?: readonly AcceptanceCriterion[], options?: { admitTests?: boolean; priorHeadSha?: string; branch?: string; checkpoint?: boolean; aliasRewriter?: TestAliasRewriter }) => WorkerEditCommit;
+  readonly commitWorkerEdits: (repoDir: string, declaredPaths: readonly string[], message: string, deps?: PublishAbandonedFixOwnerAheadDeps, acceptance?: readonly AcceptanceCriterion[], options?: { admitTests?: boolean; admittedTestPaths?: readonly string[]; priorHeadSha?: string; branch?: string; checkpoint?: boolean; aliasRewriter?: TestAliasRewriter }) => WorkerEditCommit;
   readonly fixRoundGitOwnership: (config: Pick<Config, "workerProviders">) => { harnessCommits: boolean; cashTools: string[] | undefined };
   readonly MISSING_COMMIT_MESSAGE_REASON: string;
   readonly harnessCommitForShellLessWorker: (input: {
@@ -633,6 +633,7 @@ export interface RunTaskCommandHost {
     declaredPaths: readonly string[];
     acceptance?: readonly AcceptanceCriterion[];
     admitTests?: boolean;
+    admittedTestPaths?: readonly string[];
     priorHeadSha?: string;
     branch?: string;
     fixOutcome?: TypedFixOutcome["kind"];
@@ -646,7 +647,7 @@ export interface RunTaskCommandHost {
     
     onRefusal?: (reason: string, undeclared?: readonly string[], conflictMarkerFiles?: readonly string[]) => void;
     
-    onCommit?: (sha: string, undeclared?: readonly string[]) => void;
+    onCommit?: (sha: string, undeclared?: readonly string[], admittedTestPaths?: readonly string[]) => void;
   }, deps?: { commit?: RunTaskCommandHost["commitWorkerEdits"]; ahead?: (worktreePath: string, base: string) => number; docsIndex?: (repoDir: string) => Promise<void> }) => Promise<number> | number;
   readonly worktreeHasUncommittedChanges: (worktreePath: string) => boolean;
   readonly COMMIT_LINE_RESUME_PROMPT: string;
@@ -1241,6 +1242,8 @@ export interface WorkerEditCommit {
   /** W1-T5386: new tests admitted by the task's own title proofs. */
   readonly proofMatchedTests?: readonly string[];
   readonly admittedTests?: readonly string[];
+  /** Exact test paths admitted for this commit, including proof and placement admissions. */
+  readonly admittedTestPaths?: readonly string[];
   readonly admittedRegistrations?: readonly string[];
   /** Why nothing was committed, when `committed` is false. */
   readonly reason?: string;
@@ -5142,6 +5145,10 @@ export function learningsInjectedRow(
   };
 }
 
+async function readHarnessWorktreeStatus(worktreePath: string): Promise<string> {
+  return hostWorktreeGitAsync(worktreePath, ["status", "--porcelain", "-z", "--untracked-files=all"]);
+}
+
 export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost): Promise<RunResult> {
   if (ctx.task.catalog === "ops" && ctx.opsCriteriaAtOpen === undefined) {
     throw new Error("ops run has no canonical publication binding");
@@ -7057,6 +7064,127 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       if (continueFail) return continueFail;
     }
 
+    // W1-T3696: the harness commits shell-free workers' edits before the existing push and PR-open path.
+    // Gate on the spawn's tool surface, which also governs its output contract. Shell-capable no-commit runs
+    // retain their verdict. The helper owns this guard so tests can exercise the decision directly.
+    // Use the worker's anchored subject first, then the task title if a non-resumable re-ask leaves it missing.
+    // W1-T9741: it runs ONCE, before the pre-open gate when one is due, so the gate and the push judge the same tree.
+    const harnessCommitRefusalState: { reason?: string } = {};
+    let harnessCommitted: { sha: string; undeclared: readonly string[] } | undefined;
+    const harnessCommitShas: string[] = [];
+    const harnessCommitRecords: { sha: string; undeclared: readonly string[] }[] = [];
+    const harnessAdmittedTestPaths = new Set<string>();
+    const onHarnessCommit = (sha: string, undeclared: readonly string[] = [], admittedTestPaths: readonly string[] = []) => {
+      harnessCommitted = { sha, undeclared };
+      harnessCommitShas.push(sha);
+      harnessCommitRecords.push({ sha, undeclared });
+      for (const path of admittedTestPaths) harnessAdmittedTestPaths.add(path);
+    };
+    // SILENT NO-OP GUARD: a successful worker without a commit or PR produces no_pr, not a worker
+    // failure or an empty-branch PR attempt (W1-T12a-1784117152056).
+    // W1-T407: reuse the guard's commitCount on the ledger row below.
+    let commitCount = 0;
+    let harnessCommitDecided = false;
+    // The report whose COMMIT_MESSAGE named the first harness commit, and the worktree status that commit left.
+    let committedReport = "";
+    let statusAfterCommit: string | undefined;
+    const worktreeStatus = () => readHarnessWorktreeStatus(worktreePath);
+    const commitShellLessBuild = async (): Promise<void> => {
+      if (harnessCommitDecided) return;
+      harnessCommitDecided = true;
+      commitCount = commitsAhead(worktreePath, "origin/main");
+      commitCount = await harnessCommitForShellLessWorker({
+        harnessOwnsGit,
+        commitCount,
+        report: fullText(impl),
+        worktreePath,
+        declaredPaths: task.files ?? [],
+        acceptance: task.acceptance,
+        assignmentId: impl.selectionAssignmentId,
+        leftEdits: () => worktreeHasUncommittedChanges(worktreePath),
+        log,
+        say,
+        onRefusal: createHarnessCommitRefusalRecorder(harnessCommitRefusalState),
+        onCommit: onHarnessCommit,
+      });
+
+      // W1-T4052: A MISSING COMMIT_MESSAGE LINE IS ASKED FOR, NOT DISCARDED. `resumeForMissingCommitLine`
+      // owns its own precondition (called unconditionally, exactly like the helper above) — it no-ops
+      // for every refusal EXCEPT the exact missing-line one, and only when the worktree still holds
+      // uncommitted changes. A Codex writer gets its own diff and report because its resumed spawn
+      // starts fresh. A still-missing line may use the task record, through the same commit guard.
+      const commitLineRecovery = await resumeForMissingCommitLine({
+        commitCount,
+        refusalReason: harnessCommitRefusalState.reason,
+        report: fullText(impl),
+        task: writerCannotResume(impl.provider ?? implementMount.provider, implementTools) ? task : undefined,
+        worktreePath,
+        declaredPaths: task.files ?? [],
+        acceptance: task.acceptance,
+        assignmentId: impl.selectionAssignmentId,
+        log,
+        say,
+        onCommit: onHarnessCommit,
+        resume: commitLineResume(spawn, account, {
+          cwd: worktreePath,
+          permissionMode: "bypassPermissions",
+          settingsFile,
+          resumeSessionId: impl.sessionId,
+          continuation: workerContinuation(impl, prompt, worktreePath),
+          model: implementMount.model,
+          mountProvider: implementMount.provider,
+          effort: implementMount.effort,
+          maxTurns: implementMount.maxTurns,
+          maxBudgetUsd: budgetUsd,
+          config: implementConfig,
+          tools: implementTools === undefined ? undefined : [...implementTools],
+          ...(ruleLookup === undefined ? {} : { ruleLookup }),
+          ...(implementCashTools === undefined ? {} : { cashTools: implementCashTools }),
+          ...cashTrialSpawn,
+        }, { provider: impl.provider ?? implementMount.provider, title: task.title, report: fullText(impl), declaredPaths: task.files ?? [] }),
+      });
+      commitCount = commitLineRecovery.commitCount;
+      harnessCommitRefusalState.reason = commitLineRecovery.refusalReason;
+      if (harnessCommitted !== undefined) {
+        committedReport = commitLineRecovery.report;
+        statusAfterCommit = await worktreeStatus();
+      }
+    };
+    const harnessCommitRefusedNow = () => harnessCommitRefusalState.reason !== undefined && commitCount === 0;
+    // W1-T9741: a worker sent back after the harness commit leaves new edits; the same call commits them as one more
+    // commit, under the turn's own COMMIT_MESSAGE or, when the turn named none, the first commit's. A turn that
+    // changed nothing the first commit had not already left behind commits nothing.
+    const commitShellLessEditsAgain = async (): Promise<void> => {
+      if (!harnessOwnsGit || harnessCommitted === undefined || await worktreeStatus() === statusAfterCommit) return;
+      const latest = fullText(impl);
+      const committed = await harnessCommitForShellLessWorker({
+        harnessOwnsGit,
+        commitCount: 0,
+        report: parseReport(latest)?.commitMessage === undefined ? committedReport : latest,
+        worktreePath,
+        declaredPaths: task.files ?? [],
+        acceptance: task.acceptance,
+        admittedTestPaths: [...harnessAdmittedTestPaths],
+        assignmentId: impl.selectionAssignmentId,
+        log,
+        say,
+        onCommit: onHarnessCommit,
+      });
+      // A refused re-commit leaves the first commit standing; its own row names why.
+      if (committed > 0) commitCount = committed;
+      statusAfterCommit = await worktreeStatus();
+    };
+    // W1-T9741: whether the gate judged a committed tree, so the fleet can count dirty-tree gates per day.
+    const treeCommittedField = async (): Promise<{ tree_committed: boolean } | { tree_committed_unread: string }> => {
+      try {
+        const status = await worktreeStatus();
+        return { tree_committed: status.length === 0 };
+      } catch (error) {
+        const reason = String((error as Error)?.message ?? error).slice(0, 200);
+        return { tree_committed_unread: reason };
+      }
+    };
+
     // W1-T14671: a build that could not fetch its task's data ends here: before any harness commit, push or PR.
     // Its branch and worktree stay, and the escalation names the fetch command for a host that has network.
     const endIfDataUnreachable = async (): Promise<RunResult | undefined> => {
@@ -7067,6 +7195,18 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       const keptHead = keptHeadOfFailedRun();
       let headSha: string | undefined;
       let headRefError: string | undefined;
+      // W1-T9741: a stop found after the pre-gate harness commit rewinds it; the edits stay in the worktree, uncommitted.
+      let rewindError: string | undefined;
+      if (harnessCommitShas.length > 0) {
+        try {
+          await hostWorktreeGitAsync(worktreePath, ["reset", "--quiet", "--mixed", `${harnessCommitShas[0]}^`]);
+          log("implement.harness_commit_rewound", { shas: [...harnessCommitShas], reason: EXTERNAL_DATA_REASON });
+          harnessCommitShas.length = 0;
+        } catch (error) {
+          const reason = String((error as Error)?.message ?? error);
+          rewindError = reason;
+        }
+      }
       try {
         headSha = (await hostWorktreeGitAsync(worktreePath, ["rev-parse", "HEAD"])).trim();
         await hostWorktreeGitAsync(worktreePath, ["update-ref", keptRunHeadRef(branch), headSha]);
@@ -7092,6 +7232,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
         ...(headSha ? { head_sha: headSha } : {}),
         ...(issueUrl ? { issue_url: issueUrl } : {}),
         ...(headRefError ? { head_ref_error: headRefError } : {}),
+        ...(rewindError ? { rewind_error: rewindError } : {}),
         ...(escalationError ? { escalation_error: escalationError } : {}),
         cost_usd: costUsd,
         billing_mode: billingMode(impl.childEnvKeys),
@@ -7123,14 +7264,20 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       opts.prOpenProofRunner ?? ((proof, base, root, target) => defaultProofRunnerAsync(proof, base, root, target, { store: { log } })),
       { owner, repo: task.repo },
     );
-    if (preopenGate !== undefined && !parseReport(fullText(impl))?.prUrl) {
+    const gateDue = preopenGate !== undefined && !parseReport(fullText(impl))?.prUrl;
+    if (gateDue) {
       const workerYield = await yieldAtWorkerBoundary("worker", "preopen_gate");
       if (workerYield) return workerYield;
       reprovisionInstallIfDrifted("preopen_gate");
+      // W1-T9741: commit first, so the gate judges the tree the push sends; a refused commit spends no gate.
+      await commitShellLessBuild();
+    }
+    const gateRan = gateDue && !harnessCommitRefusedNow();
+    if (preopenGate !== undefined && gateRan) {
       const gate = await preopenGate(worktreePath);
       const { failed_detail: failedDetail, backstop_ms, backstop_basis, ...gateFields } = preopenGateLedgerFields(gate);
       log(PREOPEN_GATE_STEP, { result: gate.kind, failed: gate.kind === "fail" ? gate.failedSteps : [], duration_ms: gate.durationMs,
-        backstop_ms, backstop_basis,
+        backstop_ms, backstop_basis, ...await treeCommittedField(),
         ...(failedDetail ? { failed_detail: failedDetail } : {}),
         ...(gate.kind === "unmeasured" || gate.kind === "skipped" ? { reason: gate.reason } : {}), ...gateFields });
       updatePreopenGateAlert({ ...gateHistory, log });
@@ -7161,9 +7308,10 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
         log("implement.preopen_continued", { session_id: impl.sessionId, cost_usd: impl.costUsd, num_turns: impl.numTurns, subtype: impl.subtype, ...workerLedgerFields(impl) });
         const gateFail = failOnWorkerError(impl, "implement.preopen_continued");
         if (gateFail) return gateFail;
+        await commitShellLessEditsAgain();
         const repairedGate = await preopenGate(worktreePath);
         const { failed_detail: repairedFailedDetail, ...repairedGateFields } = preopenGateLedgerFields(repairedGate);
-        log(PREOPEN_GATE_STEP, { after_repair: true, result: repairedGate.kind,
+        log(PREOPEN_GATE_STEP, { after_repair: true, result: repairedGate.kind, ...await treeCommittedField(),
           failed: repairedGate.kind === "fail" ? repairedGate.failedSteps : [], duration_ms: repairedGate.durationMs,
           ...(repairedFailedDetail ? { failed_detail: repairedFailedDetail } : {}),
           ...(repairedGate.kind === "unmeasured" || repairedGate.kind === "skipped" ? { reason: repairedGate.reason } : {}), ...repairedGateFields });
@@ -7189,7 +7337,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     // W1-T15527: the reviewer's own check on the local change, before the PR opens; uncleared criteria go back to the builder.
     let selfCheckWorkerFail: RunResult | undefined;
     await maybeRunImplementSelfCheck({
-      runner: opts.implementSelfCheck ?? host.runImplementSelfCheck, gateRan: preopenGate !== undefined, workerOpenedPr: parseReport(fullText(impl))?.prUrl !== undefined,
+      runner: opts.implementSelfCheck ?? host.runImplementSelfCheck, gateRan, workerOpenedPr: parseReport(fullText(impl))?.prUrl !== undefined,
       task: { ...task, acceptance: [...((opsCriteriaAtOpen ?? coreCriteriaAtOpen)?.criteria ?? task.acceptance ?? [])] },
       owner, repo: task.repo, worktreePath, reviewerMount, settingsFile, config: implementConfig, budgetUsd, runId, taskId, log,
       headSha: async () => (await hostWorktreeGitAsync(worktreePath, ["rev-parse", "HEAD"])).trim(),
@@ -7245,81 +7393,29 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     let prUrl = parseReport(fullText(impl))?.prUrl;
     let stagedClosureCatalogFiles: string[] = [];
 
-    // SILENT NO-OP GUARD: a successful worker without a commit or PR produces no_pr, not a worker
-    // failure or an empty-branch PR attempt (W1-T12a-1784117152056).
-    // W1-T407: reuse the guard's commitCount on the ledger row below.
-    let commitCount = commitsAhead(worktreePath, "origin/main");
-
-    // W1-T3696: the harness commits shell-free workers' edits before the existing push and PR-open path.
-    // Gate on the spawn's tool surface, which also governs its output contract. Shell-capable no-commit runs
-    // retain their verdict. The helper owns this guard so tests can exercise the decision directly.
-    // Use the worker's anchored subject first, then the task title if a non-resumable re-ask leaves it missing.
-    const harnessCommitRefusalState: { reason?: string } = {};
-    let harnessCommitted: { sha: string; undeclared: readonly string[] } | undefined;
-    const onHarnessCommit = (sha: string, undeclared: readonly string[] = []) => { harnessCommitted = { sha, undeclared }; };
-    commitCount = await harnessCommitForShellLessWorker({
-      harnessOwnsGit,
-      commitCount,
-      report: fullText(impl),
-      worktreePath,
-      declaredPaths: task.files ?? [],
-      acceptance: task.acceptance,
-      assignmentId: impl.selectionAssignmentId,
-      leftEdits: () => worktreeHasUncommittedChanges(worktreePath),
-      log,
-      say,
-      onRefusal: createHarnessCommitRefusalRecorder(harnessCommitRefusalState),
-      onCommit: onHarnessCommit,
-    });
-
-    // W1-T4052: A MISSING COMMIT_MESSAGE LINE IS ASKED FOR, NOT DISCARDED. `resumeForMissingCommitLine`
-    // owns its own precondition (called unconditionally, exactly like the helper above) — it no-ops
-    // for every refusal EXCEPT the exact missing-line one, and only when the worktree still holds
-    // uncommitted changes. A Codex writer gets its own diff and report because its resumed spawn
-    // starts fresh. A still-missing line may use the task record, through the same commit guard.
-    const commitLineRecovery = await resumeForMissingCommitLine({
-      commitCount,
-      refusalReason: harnessCommitRefusalState.reason,
-      report: fullText(impl),
-      task: writerCannotResume(impl.provider ?? implementMount.provider, implementTools) ? task : undefined,
-      worktreePath,
-      declaredPaths: task.files ?? [],
-      acceptance: task.acceptance,
-      assignmentId: impl.selectionAssignmentId,
-      log,
-      say,
-      onCommit: onHarnessCommit,
-      resume: commitLineResume(spawn, account, {
-        cwd: worktreePath,
-        permissionMode: "bypassPermissions",
-        settingsFile,
-        resumeSessionId: impl.sessionId,
-        continuation: workerContinuation(impl, prompt, worktreePath),
-        model: implementMount.model,
-        mountProvider: implementMount.provider,
-        effort: implementMount.effort,
-        maxTurns: implementMount.maxTurns,
-        maxBudgetUsd: budgetUsd,
-        config: implementConfig,
-        tools: implementTools === undefined ? undefined : [...implementTools],
-        ...(ruleLookup === undefined ? {} : { ruleLookup }),
-        ...(implementCashTools === undefined ? {} : { cashTools: implementCashTools }),
-        ...cashTrialSpawn,
-      }, { provider: impl.provider ?? implementMount.provider, title: task.title, report: fullText(impl), declaredPaths: task.files ?? [] }),
-    });
-    commitCount = commitLineRecovery.commitCount;
-    harnessCommitRefusalState.reason = commitLineRecovery.refusalReason;
+    // W1-T9741: a build that ran no pre-open gate is committed here, exactly once; one that ran it commits what its
+    // repair or self-check turns left since.
+    const decidedBeforeGate = harnessCommitDecided;
+    await commitShellLessBuild();
+    await commitShellLessEditsAgain();
+    // A shell-capable worker may have committed its own repair after the count was taken before the gate.
+    if (decidedBeforeGate) commitCount = commitsAhead(worktreePath, "origin/main");
     const harnessCommitRefusalReason = harnessCommitRefusalState.reason;
     const harnessCommitRefused = harnessCommitRefusalReason !== undefined && commitCount === 0;
 
     // W1-T10026: a commit whose own files import a path it left out never opens bare; it asks for that scope.
-    const scopeNeeded = await askScopeForLeftOutImports({
-      taskId, branch, commit: harnessCommitted, log, git: (args, options) => hostWorktreeGit(worktreePath, args, options),
-      amend: opts.implementScopeAmendment ?? ((request) => requestScopeAmendment(request, buildProofAmendmentWritePorts({
-        taskId, worktreePath: repoDir, config, owner, repo: task.repo, prNumber: request.prNumber, ledgerLinesNow: [], log,
-        gitOps: buildProofAmendmentGitOps(), amendmentKind: "scope_amendment",
-      }, opts.implementScopeAmendmentPortsIo))),
-    });
+    // W1-T9741: each harness commit is asked, newest first, with what the newest left out; the first that needs scope asks.
+    let scopeNeeded: Awaited<ReturnType<typeof askScopeForLeftOutImports>>;
+    for (const { sha, undeclared } of [...harnessCommitRecords].reverse()) {
+      scopeNeeded = await askScopeForLeftOutImports({
+        taskId, branch, commit: { sha, undeclared }, log, git: (args, options) => hostWorktreeGit(worktreePath, args, options),
+        amend: opts.implementScopeAmendment ?? ((request) => requestScopeAmendment(request, buildProofAmendmentWritePorts({
+          taskId, worktreePath: repoDir, config, owner, repo: task.repo, prNumber: request.prNumber, ledgerLinesNow: [], log,
+          gitOps: buildProofAmendmentGitOps(), amendmentKind: "scope_amendment",
+        }, opts.implementScopeAmendmentPortsIo))),
+      });
+      if (scopeNeeded) break;
+    }
     if (scopeNeeded) {
       harvestFollowupsFromReport(fullText(impl), { label: "implement", runId, log, say });
       const { amendment } = scopeNeeded;
