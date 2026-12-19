@@ -1422,7 +1422,7 @@ import { impossibleCanaryCommand, runImpossibleCanary } from "./lib/impossible-c
 import { buildFieldTrialsFlowSnapshot, fieldTrialsCommand } from "./lib/field-trials-flow.js";
 import { cashTrialPolicy, cashTrialSpawnFields, decideCashTrial } from "./lib/cash-trial.js";
 import { foldTriageLaneOutcomes, triageOutcomesCommand } from "./lib/triage-lane-outcomes.js";
-import { benchmarkNonDispatchSpawn, benchmarkRunAssignmentReceipt, benchmarkRunAttemptReceipt, benchmarkRunTerminalReceipt, benchmarkWorkerAttemptResources, executingHarnessRevision, withCallerOwnedReceipt, withReceiptIdentity, type BenchmarkStackEvidence, attemptAssignmentJoin, recordBenchmarkWorkerAttempt, benchmarkEvidenceLedgerPath, nonDispatchBenchmarkWork, observeBenchmarkWork, receiptOrphanedAssignments, sweepInflightLocksWithReceipts, type BenchmarkWorkInput, terminalVerdictFields, namedTaskWork, planTaskBenchmarkWork, type BenchmarkTaskWorkReader } from "./lib/benchmark-run.js";
+import { benchmarkNonDispatchSpawn, benchmarkResourceGapFields, benchmarkRunAssignmentReceipt, benchmarkRunAttemptReceipt, benchmarkRunTerminalReceipt, benchmarkWorkerAttemptResources, executingHarnessRevision, withCallerOwnedReceipt, withReceiptIdentity, type BenchmarkStackEvidence, attemptAssignmentJoin, recordBenchmarkWorkerAttempt, benchmarkEvidenceLedgerPath, nonDispatchBenchmarkWork, observeBenchmarkWork, receiptOrphanedAssignments, sweepInflightLocksWithReceipts, type BenchmarkWorkInput, terminalVerdictFields, namedTaskWork, planTaskBenchmarkWork, type BenchmarkTaskWorkReader } from "./lib/benchmark-run.js";
 export { planTaskBenchmarkWork };
 import { repairReceiptFields, type RepairReceiptContext } from "./lib/repair-cost-evidence.js";
 
@@ -10365,9 +10365,9 @@ export function dispatchFallbackObserver(
     let resources: Record<string, unknown> = {};
     try { if (attempt.result) resources = benchmarkWorkerAttemptResources(attempt.result); }
     catch (error) {
-      resources = { benchmark_run_unavailable_reason: "worker-result-fields-unavailable" };
-      console.error(JSON.stringify({ event: "benchmark.dispatch_fallback_resource_unavailable",
-        reason: "worker-result-fields-unavailable",
+      const reason = "worker-result-fields-unavailable";
+      resources = { benchmark_run_unavailable_reason: reason, ...benchmarkResourceGapFields(reason) };
+      console.error(JSON.stringify({ event: "benchmark.dispatch_fallback_resource_unavailable", reason,
         error_class: error instanceof TypeError ? "TypeError" : error instanceof Error ? "Error" : "non-error" }));
     }
     try { log("worker.attempt", { ...attemptAssignmentJoin(attempt.selectionAssignmentId, false),
