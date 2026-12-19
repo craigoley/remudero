@@ -333,7 +333,7 @@ export function checkCliFreshness(
     const changedPaths = readDetachedDiff(git, detachedRange, [
       "--no-renames", "--ignore-submodules=none", "-z",
     ])?.replace(/\0$/, "").split("\0");
-    if (!advanceIsMaterial(changedPaths)) {
+    if (changedPaths && !advanceIsMaterial(changedPaths) && !advanceMeetsCliClosureDomain(changedPaths)) {
       log("self_sync", { reason: "immaterial-detached", old_sha: headSha, new_sha: originSha });
       return { status: "immaterial-detached" };
     }
@@ -592,6 +592,26 @@ export const MATERIAL_ADVANCE_PATHS = ["src/", "bin/", "package.json", "package-
  * A needless restart costs a boot; a skipped one leaves the daemon reasoning with code it cannot
  * account for, indefinitely. The costs are not symmetric, so the uncertain case takes the cheap side.
  */
+/**
+ * W1-T14492: every path the import-closure reader (daemon-closure.ts) can count, for any entry:
+ * its roots, root files and the `openapi`/`packages` literals its edge pattern names. The daemon
+ * judges an advance against its read closure (`behindIsMaterial`); the CLI cannot read its own
+ * here (that reader is async, and importing it closes a cycle through affected-suites.ts). So a
+ * detached CLI runs past an advance only when no path could be in ANY closure: a scripts/ module
+ * src/ imports is prefix-immaterial yet loaded code. Parity with the reader's constants is pinned
+ * in test/self-sync-branch-guard.test.ts.
+ */
+export const CLI_CLOSURE_DOMAIN = [
+  "src/", "scripts/", "bin/", "openapi/", "packages/", "package.json", "package-lock.json", "tsconfig.json",
+] as const;
+
+function advanceMeetsCliClosureDomain(changedPaths: readonly string[]): boolean {
+  return changedPaths.some((raw) => {
+    const path = raw.trim();
+    return CLI_CLOSURE_DOMAIN.some((root) => (root.endsWith("/") ? path.startsWith(root) : path === root));
+  });
+}
+
 export function advanceIsMaterial(changedPaths: readonly string[] | undefined): boolean {
   if (!changedPaths || changedPaths.length === 0) return true;
   return changedPaths.some((raw) => {

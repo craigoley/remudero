@@ -25,7 +25,8 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
-import { checkCliFreshness, SELF_SYNC_GUARD_ENV, type GitRunner } from "#src/lib/self-sync.js";
+import { DAEMON_CLOSURE_ROOT_FILES, DAEMON_CLOSURE_ROOTS } from "#src/lib/daemon-closure.js";
+import { advanceIsMaterial, checkCliFreshness, CLI_CLOSURE_DOMAIN, SELF_SYNC_GUARD_ENV, type GitRunner } from "#src/lib/self-sync.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 const git = (dir: string, args: string[]): string => execFileSync("git", args, { cwd: dir, encoding: "utf8" });
@@ -164,8 +165,11 @@ test("W1-T14492: a detached checkout behind only by plan or docs paths runs with
 });
 
 test("W1-T14492: a detached checkout behind by a material or unreadable advance still refuses", () => {
-  for (const unreadable of [false, true]) {
-    const { originDir, localDir } = behindFixture(unreadable ? "docs/operator.md" : "src/café.ts");
+  // scripts/lib/loaded.mjs is outside the prefix list but inside the closure domain: a scripts/ module
+  // src/ imports is code the CLI loads, so the daemon's closure verdict would call it material.
+  for (const [advance, unreadable] of [["src/café.ts", false], ["scripts/lib/loaded.mjs", false],
+    ["docs/operator.md", true]] as const) {
+    const { originDir, localDir } = behindFixture(advance);
     git(localDir, ["checkout", "--quiet", "--detach", "HEAD"]);
     const before = detachedRefs(localDir);
     const { deps, logCalls, reexecCount } = spies(localDir);
@@ -187,6 +191,16 @@ test("W1-T14492: a detached checkout behind by a material or unreadable advance 
       step: "self_sync.refused", extra: { reason: "off-main", old_sha: before.head, new_sha: headSha(originDir) },
     }]);
   }
+});
+
+test("W1-T14492: the detached CLI domain covers every path the import-closure reader can count", () => {
+  // The reader's roots and root files, and the two literal roots its edge pattern names.
+  for (const root of [...DAEMON_CLOSURE_ROOTS.map((r) => `${r}/`), ...DAEMON_CLOSURE_ROOT_FILES, "openapi/", "packages/"]) {
+    const covered = CLI_CLOSURE_DOMAIN.some((d) => (d.endsWith("/") ? root.startsWith(d) : root === d));
+    assert.ok(covered, `${root} can be in a process closure, so the detached CLI must treat it as loaded code`);
+  }
+  // The prefix verdict alone would admit a scripts/ module; that is the gap the domain closes.
+  assert.equal(advanceIsMaterial(["scripts/lib/loaded.mjs"]), false);
 });
 
 test("W1-T14492: head and refs never move on a detached checkout", () => {
