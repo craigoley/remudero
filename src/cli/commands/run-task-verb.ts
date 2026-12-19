@@ -6464,6 +6464,15 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     const learningsDir = projectLearningsHome(repoDir); // W1-T2506: follows the TARGET repo, not the plan's checkout
     // W1-T2632: reuse the recon path so implement can locate the task even when OBSERVED is empty.
     // W1-T2241/W1-T2512: the four recon outcomes are exclusive. Masking prevents the other three producers.
+    // W1-T16701: an unresolvable public record is announced in the prompt (the renderer stays pure)
+    // and ledgered here, once per dispatch, naming the task and the resolver that came back empty.
+    // No path or guessed filename rides on the row; an inline ops contract is not an absence.
+    if (!opsTaskContract && recordPath === undefined) {
+      log("task_record.absent", {
+        task_id: taskId,
+        resolver: workerRecordPath === undefined ? "taskRecordPath" : "workerVisibleRecordPath",
+      });
+    }
     const reconContext = reconMasked
       ? reconMaskedContextNote(taskId, recordPath, promptTask.acceptance ?? [], recordContract)
       : reusedReconArtifact
