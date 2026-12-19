@@ -5,6 +5,7 @@ import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import type { PreflightSpawn } from "./commit-message.js";
+import type { PreflightFastDeps } from "./ci-parity.js";
 import { clockFromIsoFn, fixedClock, type Clock } from "./clock.js";
 import { appCloneToken, appWriteProof, SITE_IMPORT_BASE, SITE_IMPORT_OWNER, SITE_IMPORT_REPO, siteTokenFetch,
   type SiteCloneToken, type syncFieldNoteSiteImport } from "./field-trials-site-import.js";
@@ -363,20 +364,28 @@ export async function runSiteAggregateRefresh(input: SiteAggregateInput,
 
 /** The weekly pass's child entry (runWeeklySiteRefresh in field-trials-refresh.ts spawns this module):
  *  argv is `<nowIso> <checkoutRoot> <core> <site> <console>`; the outcome is one JSON line on stdout. */
-export async function runSiteAggregateRefreshMain(argv: readonly string[],
+export async function runSiteAggregateRefreshMain(argv: readonly string[], deps: Pick<PreflightFastDeps, "spawn"> = {},
   write: (line: string) => void = (line) => { process.stdout.write(line); }): Promise<SiteAggregateOutcome> {
   const [nowIso, checkoutRoot, core, site, consoleLedger] = argv;
   if (!nowIso || !checkoutRoot || !core || !site || !consoleLedger) throw new Error("weekly site aggregates require checkout and ledger paths");
   const outcome = await runSiteAggregateRefresh({
     nowIso, snapshotOk: true, checkoutRoot, ledgers: { core, site, console: consoleLedger },
-  });
+  }, deps);
   write(JSON.stringify(outcome) + "\n");
   return outcome;
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  void runSiteAggregateRefreshMain(process.argv.slice(2)).catch((error: unknown) => {
+export async function main(argv: readonly string[], deps: Pick<PreflightFastDeps, "spawn"> = {}): Promise<number> {
+  try {
+    await runSiteAggregateRefreshMain(argv, deps);
+    return 0;
+  } catch (error) {
     process.stderr.write(`${message(error)}\n`);
-    process.exitCode = 1;
-  });
+    return 1;
+  }
+}
+
+// diff-cov: process-boundary — the direct entry maps the tested main result to this process's exit code.
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  void main(process.argv.slice(2)).then((code) => { process.exitCode = code; });
 }

@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { parseRefreshSteps, recordFieldTrialsRefresh } from "#src/lib/field-trials-refresh.js";
-import { planSiteAggregateRefresh, runSiteAggregateRefresh } from "#src/lib/field-trials-site-aggregates.js";
+import { main as runSiteAggregateRefreshMain, planSiteAggregateRefresh, runSiteAggregateRefresh } from "#src/lib/field-trials-site-aggregates.js";
 import type { GhApiFetcher } from "#src/lib/open-prs-rest.js";
 import { parseAcceptanceBlock } from "#src/lib/review.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
@@ -238,6 +238,8 @@ test("W1-T14538 criterion 4: consent, parser and GitHub failures reach the refre
   const rows = readFileSync(ledgerPath, "utf8").trim().split("\n").map(line => JSON.parse(line));
   assert.deepEqual(rows.filter(row => row.step === "field-trials.refresh").map(row => row.siteAggregates.state),
     ["refused", "refused", "write-failed"]);
+  const thrown = recordFieldTrialsRefresh(refresh, { paths: f.paths, run: () => { throw new Error("runner exploded"); } });
+  assert.deepEqual(thrown.siteAggregates, { state: "write-failed", week, reason: "runner exploded" });
   const failed = parseRefreshSteps(["routing-review=0", "case-files=0", "snapshot=3"], true);
   recordFieldTrialsRefresh({ ...refresh, steps: failed, snapshotAsOf: null },
     { paths: f.paths, run: () => assert.fail("a failed snapshot must skip the weekly pass") });
@@ -247,6 +249,11 @@ test("W1-T14538 criterion 4: consent, parser and GitHub failures reach the refre
   const retry = await runSiteAggregateRefresh(f.input, f.deps);
   assert.equal(retry.state, "staged", JSON.stringify(retry));
   assert.equal(f.requests.filter(request => request.path.endsWith("/git/refs")).length, 1);
+});
+
+test("the weekly child main turns an invalid invocation into an asserted exit result", async () => {
+  const code = await runSiteAggregateRefreshMain([]);
+  assert.equal(code, 1);
 });
 
 test("the host wrapper supplies the weekly checkout and both peer ledgers to the real refresh recorder", (t) => {
