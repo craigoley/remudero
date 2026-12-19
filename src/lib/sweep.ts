@@ -24472,8 +24472,34 @@ export function fixRoundTally(
   return tally;
 }
 
-function repeatedFixRefusalReason(reason: string): string {
+export function repeatedFixRefusalReason(reason: string): string {
   return `fix rounds refused twice at this head (${reason}) — no strike spent — no further round can add information`;
+}
+
+/** W1-T17466: the reason of the newest commit refusal at this head when an earlier refusal at the head carried the same
+ *  reason and a progress judgment for the PR at the head sits between them; undefined otherwise. A merge refusal is a
+ *  strike in {@link fixRoundTally}, not a refusal, so it is not read here either. */
+export function refusalRecurredAfterRuling(
+  lines: ReadonlyArray<Record<string, unknown>>,
+  taskId: string | undefined,
+  prNumber: number | undefined,
+  headSha: string,
+): string | undefined {
+  const ruledOn = new Set<string>();
+  const sinceRuling = new Set<string>();
+  let newest: { reason: string; recurred: boolean } | undefined;
+  for (const line of lines) {
+    if (line.head_sha !== headSha) continue;
+    if (line.step === "fix.progress_judged" && line.pr_number === prNumber) {
+      for (const reason of sinceRuling) ruledOn.add(reason);
+      sinceRuling.clear();
+    } else if (line.step === "fix.commit_refused" && line.task_id === taskId && typeof line.reason === "string" &&
+        line.merge_start_failed !== true && line.merge_commit_refused !== true) {
+      newest = { reason: line.reason, recurred: ruledOn.has(line.reason) };
+      sinceRuling.add(line.reason);
+    }
+  }
+  return newest?.recurred ? newest.reason : undefined;
 }
 
 /** W1-T2379 — THE DETACHED-WAIT REGISTRY, module-scoped for the reason {@link inFlightReviewKeys}
