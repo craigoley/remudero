@@ -666,6 +666,36 @@ test("an absent public record is delivered inline from the in-memory task contra
   assert.equal(ledger.find((row) => row.step === "prompt.linted")?.record_delivery, "inline");
 });
 
+test("an unresolvable task record is ledgered once as task_record.absent", async (t) => {
+  const { ledger } = await dispatchWithoutRecord(t, false);
+  const rows = ledger.filter((row) => row.step === "task_record.absent");
+  assert.equal(rows.length, 1, "exactly one task_record.absent row per dispatch");
+  assert.equal(rows[0]!.task_id, "T-RECON-DEGRADE", "the row names the task");
+  assert.equal(rows[0]!.resolver, "taskRecordPath", "and the resolver that came back empty");
+});
+
+test("a resolvable task record writes no task_record.absent row", async (t) => {
+  let calls = 0;
+  const spawn: typeof spawnWorker = async () => {
+    calls += 1;
+    if (calls === 1) return result({ text: "RECON REPORT\nOBSERVED: fixture checkout\n" });
+    return result({ subtype: "error_max_budget_usd", isError: true });
+  };
+  const { ledger } = await runFixture(t, spawn, FIXTURE_PLAN_WITH_ACCEPTANCE);
+  assert.equal(ledger.some((row) => row.step === "prompt.linted" && row.record_delivery === "pointer"), true, "CONTROL: the record resolved as a pointer");
+  assert.equal(ledger.filter((row) => row.step === "task_record.absent").length, 0);
+});
+
+test("the task_record.absent row names no absolute path or guessed filename", async (t) => {
+  const { ledger } = await dispatchWithoutRecord(t, true);
+  const rows = ledger.filter((row) => row.step === "task_record.absent");
+  assert.equal(rows.length, 1, "CONTROL: the row exists even when recon degrades");
+  const text = JSON.stringify(rows[0]);
+  assert.doesNotMatch(text, /"\/|\s\/[\w.-]+\//, "no absolute path");
+  assert.doesNotMatch(text, /\.ya?ml|tasks\.d|plan\/tasks/, "no guessed filename");
+  assert.deepEqual(rows[0]!.resolver, "taskRecordPath", "the resolver is named by its function, never a location");
+});
+
 test("a holdout criterion never renders on the absent-record path", async (t) => {
   const { prompts } = await dispatchWithoutRecord(t, true);
   for (const prompt of prompts) {
