@@ -1880,6 +1880,12 @@
       "grepHint": "Review-reuse follow-up (W1-T14745)"
     },
     {
+      "path": "docs/research/w1-t15250-authoritative-task-record.md",
+      "title": "W1-T15250 task record and acceptance reconciliation",
+      "summary": "Authoritative record: W1-T15250 was filed in the `craigoley/remudero-ops` catalog",
+      "grepHint": "W1-T15250 task record and acceptance reconciliation"
+    },
+    {
       "path": "docs/research/w1-t15551-branch-gap-persistence.md",
       "title": "Branch-gap persistence in W1-T15551's window",
       "summary": "",
