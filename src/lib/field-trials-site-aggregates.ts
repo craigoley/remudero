@@ -1,4 +1,4 @@
-import { execFile, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -10,6 +10,7 @@ import { appCloneToken, appWriteProof, SITE_IMPORT_BASE, SITE_IMPORT_OWNER, SITE
   type SiteCloneToken, type syncFieldNoteSiteImport } from "./field-trials-site-import.js";
 import type { GhApiFetcher } from "./open-prs-rest.js";
 import { createPlanPrRest, probeExistingPlanPr } from "./plan-pr-emitter.js";
+import { execFileLoopBounded } from "./loop-bounded-child.js";
 import { hostWorktreeGitEnv, hostWorktreeGitAsync } from "./worktree-git.js";
 
 const OWNER = SITE_IMPORT_OWNER;
@@ -120,14 +121,14 @@ async function checkout(dir: string, token: string, url: string): Promise<SiteBa
   const auth = Buffer.from(`x-access-token:${token}`).toString("base64");
   env[`GIT_CONFIG_VALUE_${index}`] = `AUTHORIZATION: basic ${auth}`;
   env.GIT_TERMINAL_PROMPT = "0";
-  await new Promise<void>((cloned, failed) => {
-    execFile("git", ["clone", "--quiet", "--single-branch", "--branch", BASE, url, dir],
-      { env, encoding: "utf8", timeout: 12 * 60_000 }, (error, _stdout, stderr) => {
-        if (!error) return cloned();
-        const reason = stderr?.trim() || error.message || "clone failed";
-        failed(new Error(`site checkout: ${reason.replaceAll(token, "<token>").replaceAll(auth, "<token>")}`));
-      });
-  });
+  try {
+    await execFileLoopBounded("git", ["clone", "--quiet", "--single-branch", "--branch", BASE, url, dir],
+      { env, encoding: "utf8", timeout: 12 * 60_000 });
+  } catch (error) {
+    const stderr = (error as { stderr?: unknown }).stderr;
+    const reason = (typeof stderr === "string" ? stderr.trim() : "") || (error as Error).message || "clone failed";
+    throw new Error(`site checkout: ${reason.replaceAll(token, "<token>").replaceAll(auth, "<token>")}`);
+  }
   const head = await hostWorktreeGitAsync(dir, ["rev-parse", "HEAD", "HEAD^{tree}"], { timeout: 30_000 });
   const [baseSha, baseTree] = head.trim().split("\n");
   if (!baseSha || !baseTree) throw new Error("site checkout: missing commit or tree SHA");
