@@ -14,7 +14,7 @@ import { hostname } from "node:os";
 import { basename, dirname, extname, join, resolve as resolvePath } from "node:path";
 import type { MergedResolver, Plan, Task } from "./plan.js";
 import { isPlacedTestPath, missingDeclaredPaths, placementImports, placementSubsystemMap, parseTasksFromYaml, PlanError, RETIREMENT_REASONS, TASK_TYPES, unmetDependencies, loadPlanAtRefAsync, type PlanBlobCache } from "./plan.js";
-import { declaresDesignInvariant, designContractChanged, designCreatedPaths, lintPlan, lintTask, MINTED_TASK_ID_RE, promoteIntroducedPlanOnlyDiagnostics, type LintOpts, type LintViolation } from "./task-linter.js";
+import { declaresDesignInvariant, designContractChanged, designCreatedPaths, INVARIANT_DECL_RE, invariantSlugViolations, lintPlan, lintTask, MINTED_TASK_ID_RE, NO_INVARIANTS_RE, promoteIntroducedPlanOnlyDiagnostics, type LintOpts, type LintViolation } from "./task-linter.js";
 import { DUPLICATE_SLUG_SHINGLE_K, literalTestTitlesIn } from "./task-linter.js";
 import { bestNearDuplicate, DEFAULT_DUPLICATE_CUTOFF, type DuplicateCorpusEntry } from "./knowledge-dedup.js";
 import type { GhFailureReason } from "./status.js";
@@ -5642,6 +5642,20 @@ export type DraftTaskIdMaterialization =
   | { ok: true; fragmentYaml: string; stampLine: string; ids: string[] }
   | { ok: false; reason: string };
 
+function undeclaredInvariantRefusals(fragmentYaml: string, proposalId: string): { ok: true } | { ok: false; reason: string } {
+  const out: string[] = [];
+  try {
+    for (const task of parseTasksFromYaml(queueDraftedBlockedTasks(fragmentYaml), `approve ${proposalId}`)) {
+      const design = task.design ?? "";
+      if (new RegExp(INVARIANT_DECL_RE.source, "m").test(design) || new RegExp(NO_INVARIANTS_RE.source, "m").test(design)) continue;
+      for (const v of invariantSlugViolations(task, { requireDesignInvariantDeclaration: true })) out.push(`[${v.check}] ${v.message}`);
+    }
+  } catch (error) {
+    return { ok: false, reason: `draft-parse: ${String((error as Error)?.message ?? error)}` };
+  }
+  return out.length > 0 ? { ok: false, reason: out.join("; ") } : { ok: true };
+}
+
 /** Materialize `NEW-…` placeholders into concrete, RESERVED `W1-Tnnn` ids. DEGRADE HONESTLY, NEVER GUESS: a degraded
  *  mint, a reservation failing for anything but contention, or an id that would land unminted (W1-T9292, #11402)
  *  REFUSES, and the caller must treat `{ ok: false }` as "write nothing, open no PR" (it releases what was reserved). */
@@ -5656,6 +5670,10 @@ export function materializeDraftTaskIds(
   }
   if (placeholders.length === 0) {
     return { ok: true, fragmentYaml: payload.fragmentYaml, stampLine: payload.stampLine, ids: [] };
+  }
+  const undeclared = undeclaredInvariantRefusals(payload.fragmentYaml, "materialize");
+  if (!undeclared.ok) {
+    return { ok: false, reason: `the draft fails the filing lint — refusing before any id is reserved: ${undeclared.reason}` };
   }
 
   const mint = deps.mint();
