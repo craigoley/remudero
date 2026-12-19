@@ -7,11 +7,12 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { execFileSync } from "node:child_process";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { gitRepo } from "#test/helpers/git-repo.js";
+import { ghShim } from "#test/helpers/gh-shim.js";
+import { REPO_ROOT } from "#test/helpers/repo-root.js";
 import { runReview } from "#test/helpers/run-task-test.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import { shadowJudgeSampled } from "#src/lib/shadow-judge.js";
@@ -138,32 +139,24 @@ test("W1-T14946 criterion 3: a reviewer test run writing its TMPDIR still passes
 // shadow that removes its checkout is named by the SHADOW's last call, never the primary reviewer's.
 test("W1-T14946 criterion 1: a reviewer command that deletes its review root cannot remove the checkout, and a sampled shadow is named by its own call", async () => {
   const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}w1-t14946-shadow-`));
-  const sourceDir = join(root, "source"), binDir = join(root, "bin");
-  mkdirSync(join(sourceDir, "src"), { recursive: true });
-  mkdirSync(binDir);
   mkdirSync(join(root, ".remudero"), { recursive: true });
-  copyFileSync(join(import.meta.dirname, "..", "..", ".remudero", "mounts.yaml"), join(root, ".remudero", "mounts.yaml"));
-  const git = (...args: string[]) => execFileSync("git", ["-C", sourceDir, ...args], { encoding: "utf8" }).trim();
-  execFileSync("git", ["init", "-q", sourceDir]);
-  git("config", "user.name", "RMD Test");
-  git("config", "user.email", "rmd-test@example.invalid");
+  copyFileSync(join(REPO_ROOT, ".remudero", "mounts.yaml"), join(root, ".remudero", "mounts.yaml"));
+  const source = gitRepo({ kind: "w1-t14946-shadow-source" });
+  const sourceDir = source.dir;
+  mkdirSync(join(sourceDir, "src"), { recursive: true });
   writeFileSync(join(sourceDir, "src", "example.ts"), "export const fixed = true;\n");
-  git("add", "src/example.ts");
-  git("commit", "-q", "-m", "fixture");
-  const headSha = git("rev-parse", "HEAD");
+  source.git("add", "src/example.ts");
+  source.git("commit", "-q", "-m", "fixture");
+  const headSha = source.git("rev-parse", "HEAD");
   const settingsFile = join(root, "settings.json");
   writeFileSync(settingsFile, "{}\n");
-  writeFileSync(join(binDir, "gh"), `#!/bin/sh
-case "$1 $2" in
-  "api "*) case "$*" in
-    *"/statuses?"*) echo '[[]]' ;;
-    *pulls/*) echo '{"number":2868,"html_url":"https://github.com/acme/remudero/pull/2868","updated_at":"t","body":"fixed","state":"open","head":{"ref":"b","sha":"${headSha}"}}' ;;
-    *) echo '{}' ;;
-  esac ;;
-  "pr diff") printf '%s\\n' 'diff --git a/src/example.ts b/src/example.ts' '+export const fixed = true;' ;;
-  *) exit 0 ;;
-esac
-`, { mode: 0o755 });
+  const shim = ghShim([
+    { when: "pr diff", stdout: "diff --git a/src/example.ts b/src/example.ts\n+export const fixed = true;" },
+    { when: "/statuses?", stdout: "[[]]" },
+    { when: "pulls/", stdout: JSON.stringify({ number: 2868, html_url: "https://github.com/acme/remudero/pull/2868",
+      updated_at: "t", body: "fixed", state: "open", head: { ref: "b", sha: headSha } }) },
+    { when: "api ", stdout: "{}" },
+  ], { kind: "w1-t14946-shadow" });
   const prUrl = "https://github.com/acme/remudero/pull/2868";
   const diff = "diff --git a/src/example.ts b/src/example.ts\n+export const fixed = true;\n";
   const acceptance = [{ claim: "the fixed source is present", proof: "grep: fixed in src/example.ts" }];
@@ -181,9 +174,9 @@ esac
   const logs: { step: string; extra: Record<string, unknown> }[] = [];
   const calls: SpawnWorkerArgs[] = [];
   const primaryCall: ReviewerCommandCall = { tool: "Bash", commandKind: "read", commandDigest: digestOf("git status") };
-  const shadowCall: ReviewerCommandCall = { tool: "Bash", commandKind: "other", commandDigest: digestOf("rm -rf ."), cwd: "/shadow" };
+  const shadowCall: ReviewerCommandCall = { tool: "Bash", commandKind: "test-run", commandDigest: digestOf("rm -rf ."), cwd: "/shadow" };
   const oldPath = process.env.PATH;
-  process.env.PATH = `${binDir}:${oldPath}`;
+  process.env.PATH = `${shim.dir}:${oldPath}`;
   try {
     await runReview({
       owner: "acme", repo: "remudero", prUrl,
@@ -207,12 +200,13 @@ esac
   } finally {
     process.env.PATH = oldPath;
     rmSync(root, { recursive: true, force: true });
+    source.cleanup();
   }
   assert.equal(calls.length, 2, "the sampled path spawned one shadow reviewer");
   assert.ok(calls[1]!.reviewer, "the shadow spawn carries reviewer lineage metadata, so its rows get a digest and cwd");
   const removed = logs.filter((row) => row.step === "review.reviewer.checkout_removed");
   assert.ok(removed.length >= 1, "the shadow's removed checkout is its own row");
   assert.deepEqual(removed[0]!.extra.last_tool_call,
-    { tool: "Bash", command_kind: "other", command_digest: digestOf("rm -rf ."), cwd: "/shadow" },
+    { tool: "Bash", command_kind: "test-run", command_digest: digestOf("rm -rf ."), cwd: "/shadow" },
     "the row names the shadow's own last call, not the primary reviewer's");
 });
