@@ -11527,7 +11527,7 @@ function deferredRequeueGate(
   const name = `"${check.name}"`;
   if (deferral.escalated) return { held: { kind: "held", note: `${name} requeue deferred ${deferral.count} times, already escalated` } };
   if (deferral.count >= CHECK_REQUEUE_DEFERRAL_BACKSTOP) {
-    (deps.appendLine ?? appendLedger)(deps.ledgerPath, { ...requeueRow(deps, pr, check), step: CHECK_REQUEUE_DEFERRED_STEP,
+    (deps.appendLine ?? appendLedger)(deps.ledgerPath, { ...requeueRow(deps, pr, check), pr_url: pr.prUrl, step: CHECK_REQUEUE_DEFERRED_STEP,
       refusal: deferral.refusal, outcome: "escalated" });
     const escalate = `GitHub refused the job rerun of ${name} ${deferral.count} times while its run was in flight ` +
       `(${deferral.refusal}), the BACKSTOP of ${CHECK_REQUEUE_DEFERRAL_BACKSTOP}`;
@@ -11547,10 +11547,10 @@ async function postCheckJobRequeue(deps: SweepDeps, pr: OpenPrView, check: Reque
   Promise<CheckJobRequeue> {
   const append = deps.appendLine ?? appendLedger;
   const row = requeueRow(deps, pr, check);
-  append(deps.ledgerPath, { ...row, step: CHECK_REQUEUE_STEP, ...fields, ...(check.jobId ? { job_id: check.jobId } : {}) });
+  append(deps.ledgerPath, { ...row, pr_url: pr.prUrl, step: CHECK_REQUEUE_STEP, ...fields, ...(check.jobId ? { job_id: check.jobId } : {}) });
   const outcome = jobRequeueOutcome(deps.requeueCheck ? await deps.requeueCheck(pr, check) : false);
   if (outcome.kind !== "deferred") return { kind: outcome.kind };
-  append(deps.ledgerPath, { ...row, step: CHECK_REQUEUE_DEFERRED_STEP, job_id: check.jobId, refusal: outcome.refusal,
+  append(deps.ledgerPath, { ...row, pr_url: pr.prUrl, step: CHECK_REQUEUE_DEFERRED_STEP, job_id: check.jobId, refusal: outcome.refusal,
     outcome: "deferred", error: outcome.error });
   return { kind: "deferred", note: `"${check.name}" requeue deferred (${outcome.refusal})` };
 }
@@ -11610,7 +11610,7 @@ export function failedJobNamesOfRun(rollup: RollupCheckEntry[], runId: number, a
  * goes through each check's own job, and once one job restarts the run every later check of it is HELD — no POST, no
  * deferral row — since GitHub refuses a job of a running run; the next pass, the run finished, judges it afresh. `restarted`
  * carries the `${headSha}@${runId}` runs this pass restarted across the pass's several re-queue loops. Results align with
- * `targets`.
+ * `targets`. Grouping needs the run re-run wired, as {@link buildSweepEffects} always does.
  */
 export async function requeueCheckJobs(
   deps: SweepDeps,
@@ -11625,7 +11625,8 @@ export async function requeueCheckJobs(
   for (const [index, target] of targets.entries()) {
     const gated = deferredRequeueGate(deps, pr, target.check, target.deferral, rollup);
     if ("held" in gated) { results[index] = gated.held; continue; }
-    const run = requeueTargetRun(rollup, gated.check);
+    // A caller wiring no run re-run (a partial deps object) keeps one job POST per check, as before W1-T17350.
+    const run = deps.rerunRunFailedJobs ? requeueTargetRun(rollup, gated.check) : undefined;
     const key = run === undefined ? `#${index}` : `${run.runId}#${run.attempt ?? "?"}`;
     groups.set(key, [...groups.get(key) ?? [], { index, check: gated.check, fields: target.fields ?? {}, ...run }]);
   }
@@ -11638,7 +11639,7 @@ export async function requeueCheckJobs(
     const everyFailedJob = failed !== undefined && failed.size === names.size && [...failed].every((n) => names.has(n));
     if (group.length >= 2 && everyFailedJob && deps.rerunRunFailedJobs && !restarted.has(runKey!)) {
       for (const { check, fields } of group) {
-        append(deps.ledgerPath, { ...requeueRow(deps, pr, check), step: CHECK_REQUEUE_STEP, ...fields,
+        append(deps.ledgerPath, { ...requeueRow(deps, pr, check), pr_url: pr.prUrl, step: CHECK_REQUEUE_STEP, ...fields,
           ...(check.jobId ? { job_id: check.jobId } : {}), workflow_run_id: runId, rerun_scope: "run-failed-jobs" });
       }
       const outcome = jobRequeueOutcome(await deps.rerunRunFailedJobs(pr, runId!, [...names]));
@@ -11646,7 +11647,7 @@ export async function requeueCheckJobs(
       for (const { index, check } of group) {
         if (outcome.kind !== "deferred") { results[index] = { kind: outcome.kind, note: `re-ran "${check.name}" with run ${runId}'s ` +
           `failed jobs${outcome.kind === "failed" ? " (failed)" : ""}` }; continue; }
-        append(deps.ledgerPath, { ...requeueRow(deps, pr, check), step: CHECK_REQUEUE_DEFERRED_STEP, job_id: check.jobId,
+        append(deps.ledgerPath, { ...requeueRow(deps, pr, check), pr_url: pr.prUrl, step: CHECK_REQUEUE_DEFERRED_STEP, job_id: check.jobId,
           refusal: outcome.refusal, outcome: "deferred", error: outcome.error, workflow_run_id: runId, rerun_scope: "run-failed-jobs" });
         results[index] = { kind: "deferred", note: `"${check.name}" requeue deferred with run ${runId} (${outcome.refusal})` };
       }
