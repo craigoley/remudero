@@ -13,6 +13,7 @@ import { test, type TestContext } from "node:test";
 import { gzipSync } from "node:zlib";
 
 import { fixedClock } from "#src/lib/clock.js";
+import type { Config } from "#src/lib/config.js";
 import { compactedArchiveName } from "#src/lib/ledger.js";
 import { ledgerCompactCommand } from "#src/lib/ledger-compact.js";
 import {
@@ -28,6 +29,7 @@ import {
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import { ledgerRotationDigests, ledgerRotationEntries } from "#src/lib/ledger-union.js";
 import { writeLedger } from "#test/helpers/ledger-fixture.js";
+import { buildLedgerCompactionDaemonHooks } from "#test/helpers/run-task-test.js";
 
 const NOW = Date.parse("2026-12-13T12:00:00.000Z");
 const MINUTE = 60_000;
@@ -181,4 +183,50 @@ test("W1-T17059 a pass that was not declined by its pricing is not remembered, a
   assert.equal(ledgerCompactionSelectionKey(missing, stats, NOW, real), undefined, "a trailerless archive names no key");
   assert.equal(ledgerCompactionSelectionKey(missing, stats, NOW, { ...real, gzipTrailerSizeOf: () => undefined }), undefined);
   assert.ok(ledgerCompactionSelectionKey(missing, stats, NOW, { ...real, gzipTrailerSizeOf: () => 10 }), "an injected trailer reader selects");
+});
+
+test("W1-T17059 daemon hooks remember a pricing decline by selection until that selection changes", async (t) => {
+  const root = tempDir(t, "rmd-w1t17059-hooks-");
+  const stateDir = join(root, "state");
+  corpus(stateDir, 10);
+
+  // Cross only the byte bound so pricing applies. The sparse rotation is inside the protected window.
+  const { maxArchiveBytes } = DEFAULT_LEDGER_COMPACTION_TRIGGER;
+  const recentName = compactedArchiveName("2026-12-13T11:40:00.000Z").replace(/\.gz$/, "");
+  const recentPath = join(stateDir, recentName);
+  nodeFs.writeFileSync(recentPath, "");
+  nodeFs.truncateSync(recentPath, maxArchiveBytes + 1);
+
+  const clock = fixedClock(NOW);
+  const hooks = buildLedgerCompactionDaemonHooks({
+    config: { root } as Config,
+    clock,
+    compact: (args, deps) => ledgerCompactCommand(args, { ...deps, clock }),
+  });
+  const first = hooks.checkLedgerCompaction();
+  assert.equal(first.fire, true, first.reason);
+  assert.ok(first.reason.includes(`bytes on disk > ${maxArchiveBytes}`), first.reason);
+  const declined = await hooks.runLedgerCompaction();
+  assert.ok(declined);
+  assert.ok("reportReason" in declined && typeof declined.reportReason === "string");
+  assert.match(declined.reportReason, /^unprofitable — /);
+  assert.partialDeepStrictEqual(declined, {
+    sourceCount: 0,
+    rowsWritten: 0,
+    duplicatesCollapsed: 0,
+    archiveName: "",
+    eligibleCount: 3,
+    sizeSkippedCount: 0,
+    digestHolders: HOLDERS.length,
+  });
+
+  recentRotation(stateDir, NOW);
+  const waiting = hooks.checkLedgerCompaction();
+  assert.equal(waiting.fire, false, waiting.reason);
+  assert.ok(waiting.reason.includes(`unchanged since its pricing declined them — ${declined.reportReason}`), waiting.reason);
+
+  const oldRotation = compactedArchiveName("2026-12-03T23:59:59.000Z").replace(/\.gz$/, "");
+  nodeFs.writeFileSync(join(stateDir, oldRotation), `${JSON.stringify(rows("2026-12-03T23:59:00.000Z", 1, 6_000)[0])}\n`);
+  const changed = hooks.checkLedgerCompaction();
+  assert.equal(changed.fire, true, changed.reason);
 });
