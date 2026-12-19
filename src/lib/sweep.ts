@@ -7144,6 +7144,13 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
         await ghTextAsync(["pr", "close", prUrl, "--comment", comment]);
       },
       readPrFiles: (prUrl) => fetchPrDiffFilesViaGh(prUrl),
+      // W1-T14506: the lines the pull request adds, from the same REST pull files endpoint the sweep already reads (one call).
+      readPrAddedLines: async (prUrl) => {
+        const at = /github\.com\/([^/]+)\/([^/]+)\/pull\/(\d+)/.exec(prUrl);
+        if (at === null) throw new Error(`${prUrl} is not a pull request URL`);
+        return addedLinesFromPullFiles(await readJsonImpl(["api", "--paginate", "--slurp",
+          `repos/${at[1]}/${at[2]}/pulls/${at[3]}/files?per_page=${PR_FILES_PAGE}`]));
+      },
     },
     // W1-T4838 — hold each refused task, then open ONE plan-only amendment PR for it. The hold is
     // written FIRST (cheap, local, idempotent) so a slow or failed PR never lets the task re-dispatch.
@@ -9620,6 +9627,22 @@ export function prFileStatusesFromPullFiles(pages: unknown): PrFileStatus[] {
     const { filename, status } = (file ?? {}) as { filename?: unknown; status?: unknown };
     return typeof filename === "string" && typeof status === "string" ? [{ filename, status }] : [];
   });
+}
+
+/**
+ * W1-T14506: the lines each file of a `--paginate --slurp` read of `pulls/{n}/files` adds, by path, in patch order. A
+ * file GitHub sends no patch for (a binary or very large file) maps to no line. THROWS on a payload that is no array.
+ */
+export function addedLinesFromPullFiles(pages: unknown): Record<string, string[]> {
+  if (!Array.isArray(pages)) throw new Error("pulls/{n}/files did not return an array");
+  const added: Record<string, string[]> = {};
+  for (const file of pages.flat()) {
+    const { filename, patch } = (file ?? {}) as { filename?: unknown; patch?: unknown };
+    if (typeof filename !== "string") continue;
+    added[filename] = typeof patch !== "string" ? [] :
+      patch.split("\n").filter(line => line.startsWith("+")).map(line => line.slice(1));
+  }
+  return added;
 }
 
 /** The sources {@link CiFailure.logTail} can come from, in preference order. */
