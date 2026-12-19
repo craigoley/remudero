@@ -32,6 +32,7 @@ import {
 import { reconcileExternalEffect, type ExternalEffectRequest, type ExternalEffectResult } from "./action-reconciliation.js";
 import {
   affectedSelectionOrFull,
+  SELECTOR_EDGES_DIR,
   changedSymbols,
   symbollessSourceFiles,
   type AffectedSelection,
@@ -6511,7 +6512,7 @@ export function selectOpenWeightUnitTestSuites(cwd: string, spawn: PreflightSpaw
         fullRun: false, reasons: [CONSUMER_UNIT_TEST_SCOPE_RULE], recentOnly: { floor: [] } };
     }
   } catch (err) {
-    // No readable diff means no narrow answer: a FULL selection naming why, which then refuses.
+    // No diff: refuse a full selection.
     return fullSelection(`the worktree's diff could not be read — ${(err as Error).message}`);
   }
   return affectedSelectionOrFull(changed, (): AffectedSuitesInput => {
@@ -6524,6 +6525,12 @@ export function selectOpenWeightUnitTestSuites(cwd: string, spawn: PreflightSpaw
       if (!/\.(?:ts|mts|mjs|js|cjs)$/.test(path) || !existsSync(join(root, path))) continue;
       files.set(path, readFile(path));
     }
+    // Selector edges from this worktree.
+    const selectorEdges = new Map<string, string>();
+    for (const path of new Set([...tracked, ...changed])) {
+      if (!path.startsWith(`${SELECTOR_EDGES_DIR}/`) || path === `${SELECTOR_EDGES_DIR}/README.md` || !existsSync(join(root, path))) continue;
+      selectorEdges.set(path, readFile(path));
+    }
     const dir = makeTempDir("ow-unit-test");
     try {
       const list = join(dir, "changed.txt");
@@ -6535,6 +6542,7 @@ export function selectOpenWeightUnitTestSuites(cwd: string, spawn: PreflightSpaw
       const pathReaders = [...listing("--list-census-suites"), ...(prose ? listing("--list-plan-reading-suites") : [])];
       return {
         files,
+        selectorEdges,
         pathReaders,
         ...(symbolless.length > 0 ? {} : { symbolSuites: symbols.length === 0 ? [] : callerReachableSuites(symbols, root, spawn).suites }),
       };
