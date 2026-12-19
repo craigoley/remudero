@@ -73,6 +73,8 @@ const isHold = (r: Row): r is Row & { reason: string } => typeof r.reason === "s
 const POINTER = /^ {2}# refusal-amendment \(.*(?:\n {2}# {3}.*)*/gm;
 /** The stamp refusal-amendment.ts writes into the pointer's head: `(<task>, run <run>, <iso>)`. */
 export const POINTER_STAMP_RE = /^ {2}# refusal-amendment \([^,]+, run [^,]+, (\d{4}-\d\d-\d\dT[\d:.]+Z)\)/;
+/** redesignEditRefusal's refusal of a rewrite of a proof that already resolves at a held head. */
+const HELD_HEAD_PROOF_REFUSAL = /^criterion \d+'s proof already resolves at /;
 /** The head of the evidence line a shard's pointers make; every other evidence line is a held open pull request's. */
 const POINTER_EVIDENCE = "refusal-amendment pointer in the shard:";
 const MARKER = (signature: string) => `  # redesign: signature=${signature}`;
@@ -935,8 +937,8 @@ export async function redesignInventory(sources: RedesignSources, deps: Gardener
         reason: `a trailerless PR has no task record to ${parsed.verdict}: ${parsed.edit.reason}` };
     } else if (parsed.verdict === "amend") {
       const task = plan.open.find((t) => t.id === candidate.id)!;
+      const holds = new Map<string, boolean | undefined>();
       const lint = async (edit: RedesignEdit) => {
-        const holds = new Map<string, boolean | undefined>();
         for (const { criterion, proof } of edit.proofs) {
           const current = task.acceptance?.[criterion - 1]?.proof;
           if (current === undefined || current === proof) continue;
@@ -949,8 +951,26 @@ export async function redesignInventory(sources: RedesignSources, deps: Gardener
           { heads: candidate.heldHeads ?? [], resolves: (proof, head) => holds.get(JSON.stringify([proof, head])) }) ??
           ("refused" in dryRun ? dryRun.refused : sources.landingRefusal(candidate.shard, dryRun.text, pinnedBase));
       };
+      /** W1-T17354: the draft's rewrites of a proof that already resolves at a held head, with the head that resolves it. */
+      const resolvingRewrites = (edit: RedesignEdit) => edit.proofs.flatMap(({ criterion, proof }) => {
+        const current = task.acceptance?.[criterion - 1]?.proof;
+        const head = current === undefined || current === proof ? undefined
+          : (candidate.heldHeads ?? []).find((sha) => holds.get(JSON.stringify([current, sha])) === true);
+        return head === undefined ? [] : [{ criterion, head }];
+      });
       let edit = parsed.edit;
       let refused = await lint(edit);
+      let resolving: { criterion: number; head: string }[] = [];
+      if (refused !== undefined && HELD_HEAD_PROOF_REFUSAL.test(refused)) {
+        // The rest of the draft stands: only the rewrites the held-head guard refuses are dropped.
+        resolving = resolvingRewrites(edit);
+        const dropped = new Set(resolving.map((r) => r.criterion));
+        const rest = { ...edit, proofs: edit.proofs.filter((p) => !dropped.has(p.criterion)) };
+        if (resolving.length > 0 && await lint(rest) === undefined) {
+          edit = rest;
+          refused = undefined;
+        }
+      }
       if (refused !== undefined) {
         if (repairUsed) continue; // Leave this evidence eligible for a later pass.
         repairUsed = true;
@@ -958,7 +978,11 @@ export async function redesignInventory(sources: RedesignSources, deps: Gardener
           prompt,
           "",
           "Your amendment draft was refused. Return one corrected REDESIGN amendment, preserving every claim.",
-          "Use distinct per-criterion test titles or greps on those titles for proofs.",
+          ...(resolving.length > 0
+            ? [...resolving.map(({ criterion, head }) =>
+              `Criterion ${criterion}'s current proof already resolves at the held head ${head}: leave it unchanged and do not list it in proofs.`),
+            "Change something else the record needs: files_add, a ledger_evidence ask, or the amendment text."]
+            : ["Use distinct per-criterion test titles or greps on those titles for proofs."]),
           "files_add may name only existing files or new tests. All earlier path restrictions still apply.",
           "",
           "REFUSED DRAFT",
