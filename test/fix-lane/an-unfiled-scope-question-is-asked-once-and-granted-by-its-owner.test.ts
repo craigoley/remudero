@@ -217,6 +217,7 @@ function rungFixture(seed: (headSha: string) => Row[], worker: WorkerMode = "ask
           modelUsage: {}, provider: "codex" } as WorkerResult;
       },
       fetchPrBody: async () => "An unfiled change with no task trailer.",
+      readPrConversation: async () => ({ body: "", instructions: [] }),
       fetchPrDiffFiles: async () => repo.git("diff", "--name-only", "origin/main...HEAD").split("\n").filter(Boolean),
       push: () => { pushes++; },
       waitForCiGreen: async () => "green",
