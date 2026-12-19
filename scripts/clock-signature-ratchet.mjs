@@ -162,6 +162,31 @@ export function readBaseline(text, path = "clock-signature-baseline.json") {
   return parsed;
 }
 
+const COUNT_FIELDS = ["legacy", "dateNow", "newDate"];
+
+/** Rows whose count exceeds the baseline row, or that have a nonzero count and no baseline row. Key order never matters. */
+export function growthRows(current, baseline) {
+  const grown = [];
+  for (const key of Object.keys(current).sort()) {
+    const row = current[key];
+    const old = Object.hasOwn(baseline, key) ? baseline[key] : undefined;
+    const exceeds = COUNT_FIELDS.some((field) => (row[field] ?? 0) > (old?.[field] ?? 0));
+    if (exceeds) grown.push({ key, row, old });
+  }
+  return grown;
+}
+
+/** Baseline rows the tree no longer matches from above: a count that fell, or a file that left the census. */
+export function shrunkRows(current, baseline) {
+  const shrunk = [];
+  for (const key of Object.keys(baseline).filter((k) => k !== "_comment").sort()) {
+    const old = baseline[key];
+    const row = current[key];
+    if (!row || COUNT_FIELDS.some((field) => (row[field] ?? 0) < (old?.[field] ?? 0))) shrunk.push(key);
+  }
+  return shrunk;
+}
+
 export function main(argv, deps = {}) {
   const { values } = parseArgs({
     args: argv,
@@ -185,23 +210,17 @@ export function main(argv, deps = {}) {
   }
 
   const next = { ...current };
-  const drift = [];
-  const keys = new Set([...Object.keys(current), ...Object.keys(baseline).filter((key) => key !== "_comment")]);
-  for (const key of [...keys].sort()) {
-    const row = current[key];
-    const old = baseline[key];
-    if (!row) continue;
-    if (!old || row.legacy > (old.legacy ?? 0) || row.dateNow > (old.dateNow ?? 0) || row.newDate > (old.newDate ?? 0)) {
-      drift.push({ key, row, old });
-    }
-  }
-  const changed = JSON.stringify(next) !== JSON.stringify(Object.fromEntries(Object.entries(baseline).filter(([k]) => k !== "_comment")));
   if (values.check || values["no-record"]) {
-    if (changed) {
-      console.error(`clock-signature-ratchet: CHECK FAILED -- ${drift.length} growth/new row change(s) require recording`);
-      for (const item of drift) console.error(`  ${item.key}: ${JSON.stringify(item.row)}`);
+    const grown = growthRows(current, baseline);
+    if (grown.length > 0) {
+      console.error(`clock-signature-ratchet: CHECK FAILED -- ${grown.length} growth/new row change(s) require recording`);
+      for (const item of grown) {
+        console.error(`  ${item.key}: ${JSON.stringify(item.old ?? null)} -> ${JSON.stringify(item.row)}`);
+      }
       return 1;
     }
+    const shrunk = shrunkRows(current, baseline);
+    for (const key of shrunk) console.log(`clock-signature-ratchet: ${key} shrank or left the tree -- recordable`);
     console.log("clock-signature-ratchet: OK");
     return 0;
   }
