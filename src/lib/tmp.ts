@@ -104,7 +104,10 @@ export async function withTempDir<T>(kind: string, fn: (dir: string) => T | Prom
   try {
     return await fn(dir);
   } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
+    // Cleanup never replaces the result: removeOwnedTree never throws, and a dir it cannot remove
+    // is reported once and left for sweepStaleTempDirs rather than masking fn's value or error.
+    const removal = removeOwnedTree(dir);
+    if (!removal.ok) process.emitWarning(`withTempDir kept its temp dir for sweepStaleTempDirs: ${removal.reason}`);
   }
 }
 
