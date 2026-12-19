@@ -5,7 +5,8 @@
  * refused the push (core #22866, 2026-12-19). Every fixture is real git driven through the real runFixRung: a bare
  * origin, a branch cut from main, main advanced on origin afterwards, the real shell-less merge start, the real
  * harness commit and the real gate. The file contents are excerpts of the real #22866 blobs: the adjacent import
- * lines of src/lib/inbox.ts that conflicted, and main's own hunks to review.ts and the plan-reader baseline.
+ * lines of src/lib/inbox.ts that conflicted (their module specifiers in the alias form), and main's own hunks to
+ * review.ts and the plan-reader baseline.
  */
 import assert from "node:assert/strict";
 import { mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
@@ -33,12 +34,12 @@ const CATALOG_BASELINE = "scripts/plan-reader-catalog-baseline.json";
 const UNTOUCHED_BASELINE = "scripts/comment-load-baseline.json";
 
 const lines = (...rows: string[]) => `${rows.join("\n")}\n`;
-const PLAN_IMPORT_BASE = 'import { isPlacedTestPath, missingDeclaredPaths, placementImports, placementSubsystemMap, parseTasksFromYaml, PlanError, RETIREMENT_REASONS, TASK_TYPES, unmetDependencies } from "./plan.js";';
-const PLAN_IMPORT_MAIN = 'import { isPlacedTestPath, missingDeclaredPaths, placementImports, placementSubsystemMap, parseTasksFromYaml, PlanError, RETIREMENT_REASONS, TASK_TYPES, unmetDependencies, loadPlanAtRefAsync, type PlanBlobCache } from "./plan.js";';
-const LINTER_IMPORT_BASE = 'import { declaresDesignInvariant, designContractChanged, designCreatedPaths, lintPlan, lintTask, MINTED_TASK_ID_RE, promoteIntroducedPlanOnlyDiagnostics, type LintOpts, type LintViolation } from "./task-linter.js";';
-const LINTER_IMPORT_PR = 'import { declaresDesignInvariant, designContractChanged, designCreatedPaths, INVARIANT_DECL_RE, invariantSlugViolations, lintPlan, lintTask, MINTED_TASK_ID_RE, NO_INVARIANTS_RE, promoteIntroducedPlanOnlyDiagnostics, type LintOpts, type LintViolation } from "./task-linter.js";';
-const INBOX_HEAD = 'import type { MergedResolver, Plan, Task } from "./plan.js";';
-const INBOX_TAIL = 'import { DUPLICATE_SLUG_SHINGLE_K, literalTestTitlesIn } from "./task-linter.js";';
+const PLAN_IMPORT_BASE = 'import { isPlacedTestPath, missingDeclaredPaths, placementImports, placementSubsystemMap, parseTasksFromYaml, PlanError, RETIREMENT_REASONS, TASK_TYPES, unmetDependencies } from "#src/lib/plan.js";';
+const PLAN_IMPORT_MAIN = 'import { isPlacedTestPath, missingDeclaredPaths, placementImports, placementSubsystemMap, parseTasksFromYaml, PlanError, RETIREMENT_REASONS, TASK_TYPES, unmetDependencies, loadPlanAtRefAsync, type PlanBlobCache } from "#src/lib/plan.js";';
+const LINTER_IMPORT_BASE = 'import { declaresDesignInvariant, designContractChanged, designCreatedPaths, lintPlan, lintTask, MINTED_TASK_ID_RE, promoteIntroducedPlanOnlyDiagnostics, type LintOpts, type LintViolation } from "#src/lib/task-linter.js";';
+const LINTER_IMPORT_PR = 'import { declaresDesignInvariant, designContractChanged, designCreatedPaths, INVARIANT_DECL_RE, invariantSlugViolations, lintPlan, lintTask, MINTED_TASK_ID_RE, NO_INVARIANTS_RE, promoteIntroducedPlanOnlyDiagnostics, type LintOpts, type LintViolation } from "#src/lib/task-linter.js";';
+const INBOX_HEAD = 'import type { MergedResolver, Plan, Task } from "#src/lib/plan.js";';
+const INBOX_TAIL = 'import { DUPLICATE_SLUG_SHINGLE_K, literalTestTitlesIn } from "#src/lib/task-linter.js";';
 const inbox = (plan: string, linter: string) => lines(INBOX_HEAD, plan, linter, INBOX_TAIL);
 
 const reviewSource = (argvLine: string, added: string[] = []) => lines(
