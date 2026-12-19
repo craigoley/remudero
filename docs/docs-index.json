@@ -128,6 +128,12 @@
       "grepHint": "W1-T15539 live origin state"
     },
     {
+      "path": "docs/audits/followup-w1-t16663-live-frequency.md",
+      "title": "Live fix preflight head move frequency",
+      "summary": "The supplied ledger records **0 `head-moved` outcomes among 48 `fix.done` rows",
+      "grepHint": "Live fix preflight head move frequency"
+    },
+    {
       "path": "docs/audits/grep-proof-retirements.md",
       "title": "Grep-proof retirements — which commit closed each task",
       "summary": "A read-only replay over origin/main at `828e86e7cb6f2301d470634e1f4adaeaa17f50a7`.",
@@ -1254,6 +1260,12 @@
       "title": "W1-T15495 record custody",
       "summary": "W1-T15495 is a task reference in the retained retro evidence; its original record and its alleged worktree-only artifact could not be recovered.",
       "grepHint": "W1-T15495 record custody"
+    },
+    {
+      "path": "docs/forensics/w1-t15532-authoritative-record.md",
+      "title": "W1-T15532 authoritative record",
+      "summary": "Canonical record: not present in the public plan. The task contract lives in the private ops task catalog, which this checkout does not carry; its locator and…",
+      "grepHint": "W1-T15532 authoritative record"
     },
     {
       "path": "docs/forensics/w1-t15590-record-location.md",
