@@ -1782,6 +1782,7 @@ export interface BuildSweepEffectsDeps {
   rebaseDirtyFleetBranchImpl?: (pr: OpenPrView) => DirtyFleetRebaseOutcome | Promise<DirtyFleetRebaseOutcome>;
   captureRepairFeedbackImpl?: (filing: RepairFilingCapture) => void | Promise<void>;
   ghRunImpl?: (file: string, args: readonly string[]) => void;
+  mainRepairGitImpl?: typeof hostWorktreeGitAsync;
   spawnWallClockBoundMsOverride?: number;
   /** W1-T4105: how often a running fix worker's PR is re-read; defaults to the daemon poll pace. */
   fixSupersededPollMsOverride?: number;
@@ -2641,6 +2642,7 @@ export const SWEEP_EFFECT_SURFACE = [
   "arm",
   "readArmFacts",
   "close",
+  "closeSupersededMainRepair",
   "resequenceCloseReversal", // W1-T12891
   "withDependencyCloseFence",
   "dispatchFix",
@@ -3349,6 +3351,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
   | "arm"
   | "readArmFacts"
   | "close"
+  | "closeSupersededMainRepair"
   | "resequenceCloseReversal"
   | "withDependencyCloseFence"
   | "headRehome"
@@ -3472,6 +3475,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
     rebaseDirtyFleetBranchImpl,
     captureRepairFeedbackImpl = requiredSweepRuntime<NonNullable<BuildSweepEffectsDeps["captureRepairFeedbackImpl"]>>("captureRepairFeedbackImpl"),
     ghRunImpl = defaultSweepGhRun,
+    mainRepairGitImpl = hostWorktreeGitAsync,
     spawnWallClockBoundMsOverride,
     fixSupersededPollMsOverride,
     reclaimWorkerImpl = requiredSweepRuntime<NonNullable<BuildSweepEffectsDeps["reclaimWorkerImpl"]>>("reclaimWorkerImpl"),
@@ -3657,7 +3661,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
     // A 404 answers "no classic protection"; any other failed read leaves the base's requirements partly unknown.
     const protectionUnknown = protection.kind === "unreadable" && !/not protected|HTTP 404/i.test(protection.reason);
     const required = new Map<string, number | null>();
-    const require = (name: string, pin: number | null) => {
+    const addRuleRequirement = (name: string, pin: number | null) => {
       const prior = required.get(name);
       required.set(name, prior === null || pin === null ? null : prior ?? pin);
     };
@@ -3667,7 +3671,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
       if (rule?.type !== "required_status_checks") continue;
       for (const check of rule.parameters?.required_status_checks ?? []) {
         if (typeof check?.context !== "string" || check.context.length === 0) continue;
-        require(check.context, typeof check.integration_id === "number" ? check.integration_id : null);
+        addRuleRequirement(check.context, typeof check.integration_id === "number" ? check.integration_id : null);
       }
     }
     return { checks: required, complete: !protectionUnknown && rules !== undefined };
@@ -4869,6 +4873,28 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
         log("sweep.close.error", { pr_number: pr.prNumber, error: String((e as Error)?.message ?? e) });
         throw e;
       }
+    },
+    closeSupersededMainRepair: repoMode === "shadow" ? undefined : async (pr, close) => {
+      const read = async () => await readJsonImpl(["api", `repos/${owner}/${repo}/pulls/${pr.prNumber}`], { fresh: true, alone: true }) as {
+        state?: string; changed_files?: number; head?: { ref?: string; sha?: string }; base?: { ref?: string; sha?: string };
+      } | undefined;
+      const emptyAt = (live: Awaited<ReturnType<typeof read>>) =>
+        live?.state === "open" && live.head?.ref === pr.headRefName && live.head?.sha === pr.headSha &&
+        live.base?.ref === "main" && live.changed_files === 0 ? live.base.sha : undefined;
+      // The file-list cache is keyed by PR head alone and treats an empty listing as unreadable.
+      const mainSha = emptyAt(await read());
+      if (!mainSha) return undefined;
+
+      const preservedRef = `refs/rmd-preserved/pr-${pr.prNumber}`;
+      await mainRepairGitImpl(repoDir, ["fetch", "--no-tags", "--no-write-fetch-head", "origin", `refs/pull/${pr.prNumber}/head`],
+        { timeout: 60_000 });
+      await mainRepairGitImpl(repoDir, ["update-ref", preservedRef, pr.headSha]);
+      if (emptyAt(await read()) !== mainSha) throw new Error("main-repair PR changed during head preservation");
+
+      const repairBase = /^run-main-repair-(?:(?:revert|ratchet)-)?([0-9a-f]{12})-\d+$/.exec(pr.headRefName ?? "")?.[1];
+      const reason = `superseded by main — no changed files remain after ${repairBase ?? pr.headSha}..${mainSha}`;
+      await close(reason);
+      return { mainSha, preservedRef, reason };
     },
     // W1-T12891 — the reopen that reverses a plan-resequence close, on the same read and effect seams as the close.
     resequenceCloseReversal: createResequenceCloseReversalPort({ readJson: readJsonImpl, ghRun: ghRunImpl }),
@@ -20383,6 +20409,8 @@ export interface SweepDeps {
   parkedPr?: ParkedPrHost;
   /** Close superseded/abandoned PRs with a reason; the dependency fence alone holds the existing branch mutex through fresh reads and close. */
   close: (pr: OpenPrView, reason: string) => void | Promise<void>;
+  closeSupersededMainRepair?: (pr: OpenPrView, close: (reason: string) => void | Promise<void>) =>
+    Promise<{ mainSha: string; preservedRef: string; reason: string } | undefined>;
   withDependencyCloseFence?: (pr: OpenPrView, close: (supersededBy?: string) => Promise<void>) => Promise<{ closed: boolean; reason?: string }>;
   /** Invoke the W1-T54 dep-review lane on a Dependabot PR and return its DECISION, so the disposed
    *  line records the outcome and dedup can tell TERMINAL outcomes — never re-run for the same
@@ -30647,6 +30675,30 @@ async function runSweepPinned(
     // fell through to the checks-none rules meant for a genuinely mergeable-but-quiet head.
     let { pr, inherited: inheritedMergeState } = withInheritedMergeState(openPrs[prIndex], ledgerLines, mainTipSha);
     noteHeadObservation(pr.prNumber, pr.headSha, passClockMs());
+    if (!deps.dryRun && pr.headRefName?.startsWith("run-main-repair-") && deps.closeSupersededMainRepair &&
+        (deps.actionable?.("stale", pr) ?? true)) {
+      let closed: Awaited<ReturnType<NonNullable<SweepDeps["closeSupersededMainRepair"]>>>;
+      try {
+        closed = await deps.closeSupersededMainRepair(pr, (reason) => deps.close(pr, reason));
+      } catch (error) {
+        const reason = "main-repair supersession could not be completed";
+        ruleBlockerByIndex.set(prIndex, "other");
+        byDisposition.wait++;
+        await finalizeDisposition(prIndex, pr, "wait", reason, undefined, false, false,
+          String(error), reason, undefined, undefined, undefined);
+        continue;
+      }
+      if (closed !== undefined) {
+        appendLine(deps.ledgerPath, { run_id: deps.runId, task_id: pr.taskId ?? "SWEEP", step: "sweep.repair_superseded",
+          pr_number: pr.prNumber, head_sha: pr.headSha, main_sha: closed.mainSha,
+          preserved_ref: closed.preservedRef, reason: closed.reason });
+        ruleBlockerByIndex.set(prIndex, "other");
+        byDisposition.stale++;
+        await finalizeDisposition(prIndex, pr, "stale", closed.reason, undefined, true, false,
+          undefined, undefined, undefined, undefined, undefined);
+        continue;
+      }
+    }
     const loopDecision = loopDecisions.has(pr.prNumber) ? undefined : decideLoopOutcome({
       taskId: pr.taskId, prNumber: pr.prNumber, prUrl: pr.prUrl, headSha: pr.headSha,
       reviewInputDigest: pr.reviewInputDigest,
