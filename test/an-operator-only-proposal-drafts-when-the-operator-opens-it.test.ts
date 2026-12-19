@@ -12,7 +12,7 @@ import type { Config } from "#src/lib/config.js";
 import { draftsDueOnDaemon, parseDraftCache, parseProposalRegistry, type DraftLaneIdentity, type Proposal, type RatifyGateway } from "#src/lib/inbox.js";
 import { fleetExecutionEligible } from "#src/lib/inbox-owner.js";
 import { LEDGER_FILENAME } from "#src/lib/ledger-path.js";
-import { approveCommand, needsDraftBeforeApprove, reframeCommand, sweepCommandHost } from "#src/run-task.js";
+import { approveCommand, needsDraftBeforeApprove, reframeCommand, sweepCommandHost } from "#test/helpers/run-task-test.js";
 import { buildInboxDraftHook } from "#test/helpers/run-task-test.js";
 
 const lane: DraftLaneIdentity = { leadDeployment: "gpt-oss-120b", effort: "high" };

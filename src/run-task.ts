@@ -39158,7 +39158,7 @@ async function draftOnApprove(
   proposal: Proposal,
   ctx: { config: Config; owner: string; repo: string; inboxRoot: string; ledgerPath: string; draftBatch?: typeof draftProposalBatch },
 ): Promise<{ ok: true } | { ok: false; reason: string }> {
-  const runId = `APPROVE-DRAFT-${proposal.id}-${Date.now()}`;
+  const runId = `APPROVE-DRAFT-${proposal.id}-${systemClock.now()}`;
   const log = (step: string, extra: Record<string, unknown> = {}) => appendLedger(ctx.ledgerPath, { run_id: runId, task_id: proposal.id, step, lane: "approve", ...extra });
   const scope = { repository: `${ctx.owner}/${ctx.repo}` };
   const stateDir = join(ctx.inboxRoot, "state");
