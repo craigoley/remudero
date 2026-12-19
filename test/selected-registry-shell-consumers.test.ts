@@ -795,8 +795,7 @@ test("selected shell qualification preserves mixed version legacy effects", t =>
     const bytes = readFileSync(script);
     const blob = createHash("sha1").update(`blob ${bytes.length}\0`).update(bytes).digest("hex");
     assert.ok(calls.at(-1)?.endsWith(`--refresh-script-blob ${blob}`), "each version reports its own actual script blob");
-    return calls.map(call => withoutRetiredPageBound(
-      call.replace(`--refresh-script-blob ${blob}`, "--refresh-script-blob VERIFIED_VERSION")));
+    return calls.map(call => withoutRetiredPageBound(call.replace(`--refresh-script-blob ${blob}`, "--refresh-script-blob VERIFIED_VERSION")));
   };
   assert.deepEqual(withoutVersionReceipt(old.calls, join(pinned, "deploy/field-trials-refresh.sh")),
     withoutVersionReceipt(before.calls, join(REPO_ROOT, "deploy/field-trials-refresh.sh")),
@@ -893,8 +892,7 @@ test("bash 3.2 runs the old and maintained shell consumers and launchers with un
     const bytes = readFileSync(script);
     const blob = createHash("sha1").update(`blob ${bytes.length}\0`).update(bytes).digest("hex");
     assert.ok(calls.at(-1)?.endsWith(`--refresh-script-blob ${blob}`), "each version reports its own actual script blob");
-    return calls.map(call => withoutRetiredPageBound(
-      call.replace(`--refresh-script-blob ${blob}`, "--refresh-script-blob VERIFIED_VERSION")));
+    return calls.map(call => withoutRetiredPageBound(call.replace(`--refresh-script-blob ${blob}`, "--refresh-script-blob VERIFIED_VERSION")));
   };
   for (const script of [join(pinned, "deploy/field-trials-refresh.sh"), join(REPO_ROOT, "deploy/field-trials-refresh.sh")]) {
     const result = f.run([], script, historical.shell, historical.env);
