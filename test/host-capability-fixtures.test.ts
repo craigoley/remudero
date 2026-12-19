@@ -166,6 +166,16 @@ const DECLARED: readonly Declared[] = [
       "Parent-denial assertions explicitly skip uid 0, which bypasses permissions; teardown restores modes.",
   },
   {
+    kind: "chmod", file: "infra/a-temp-dir-holding-a-read-only-tree-is-removed-and-never-replaces-its-result.test.ts",
+    key: "0o400", count: 1,
+    reason: "W1-T17356: a real read-only seed file is the tree withTempDir must remove; teardown restores modes.",
+  },
+  {
+    kind: "chmod", file: "infra/a-temp-dir-holding-a-read-only-tree-is-removed-and-never-replaces-its-result.test.ts",
+    key: "0o555", count: 3,
+    reason: "W1-T17356: a read-only seed dir and an unlinkable TMPDIR parent are the cleanup failures under test.",
+  },
+  {
     kind: "chmod", file: "infra/making-an-owned-tree-writable-never-follows-a-swapped-in-symlink.test.ts", key: "0o444", count: 1,
     reason: "W1-T13942: read-only seed files reproduce the tree that repair must remove.",
   },
