@@ -22060,10 +22060,13 @@ export interface HandedOffHeadJudgmentPool {
   readonly flights: Map<string, HandedOffHeadJudgmentFlight>;
   readonly settled: Map<string, Exclude<HandedOffHeadJudgment, { action: "unavailable" }>>;
   openHeads?: ReadonlySet<string>;
+  /** W1-T17475 — called once with `pr@head` when a judgment settles `proceed` for a head still open, after the pool
+   *  holds it, so the daemon's sleep ends and the next pass arms the head. The daemon's wake is an in-memory edge. */
+  onProceed?: (key: string) => void;
 }
 
 export function handedOffHeadJudgmentPool(
-  over: Partial<Pick<HandedOffHeadJudgmentPool, "limit" | "timeoutMs" | "schedule">> = {},
+  over: Partial<Pick<HandedOffHeadJudgmentPool, "limit" | "timeoutMs" | "schedule" | "onProceed">> = {},
 ): HandedOffHeadJudgmentPool {
   return {
     limit: HANDED_OFF_HEAD_JUDGMENT_CONCURRENCY_LIMIT,
@@ -22102,14 +22105,28 @@ export async function awaitHandedOffHeadJudgments(pool: HandedOffHeadJudgmentPoo
 const sharedHandedOffHeadJudgments = handedOffHeadJudgmentPool();
 const handedOffHeadJudgmentsByLedger = new Map<string, HandedOffHeadJudgmentPool>();
 
-function sweepJudgmentPool(deps: SweepDeps): HandedOffHeadJudgmentPool {
-  if (deps.handedOffHeadJudgments !== undefined) return deps.handedOffHeadJudgments;
-  let pool = handedOffHeadJudgmentsByLedger.get(deps.ledgerPath);
+function judgmentPoolForLedger(ledgerPath: string): HandedOffHeadJudgmentPool {
+  let pool = handedOffHeadJudgmentsByLedger.get(ledgerPath);
   if (pool === undefined) {
     pool = { ...sharedHandedOffHeadJudgments, settled: new Map() };
-    handedOffHeadJudgmentsByLedger.set(deps.ledgerPath, pool);
+    handedOffHeadJudgmentsByLedger.set(ledgerPath, pool);
   }
   return pool;
+}
+
+function sweepJudgmentPool(deps: SweepDeps): HandedOffHeadJudgmentPool {
+  if (deps.handedOffHeadJudgments !== undefined) return deps.handedOffHeadJudgments;
+  return judgmentPoolForLedger(deps.ledgerPath);
+}
+
+/** W1-T17475 — the daemon's wiring: a proceeding judgment in the pool its sweep passes reach for `ledgerPath` calls
+ *  `wake`. Returns the unwiring, which leaves a later wiring in place. */
+export function wakeOnProceedingHandedOffHeadJudgment(ledgerPath: string, wake: (key: string) => void): () => void {
+  const pool = judgmentPoolForLedger(ledgerPath);
+  pool.onProceed = wake;
+  return () => {
+    if (pool.onProceed === wake) pool.onProceed = undefined;
+  };
 }
 
 function logRiskJudgeUnavailable(
@@ -22151,10 +22168,13 @@ function startHandedOffHeadJudgment(
     flight.settled = judgment;
     pool.flights.delete(key);
     cancelBound();
-    if (judgment.action !== "unavailable" && (pool.openHeads === undefined || pool.openHeads.has(key))) {
+    const open = pool.openHeads === undefined || pool.openHeads.has(key);
+    if (judgment.action !== "unavailable" && open) {
       pool.settled.set(key, judgment);
     }
     finished();
+    // W1-T17475: a proceeding open head is armed by the next pass, so wake it rather than wait out the interval.
+    if (judgment.action === "proceed" && open) pool.onProceed?.(key);
     if (judgment.action !== "unavailable" || unattempted) return;
     logRiskJudgeUnavailable(pr, handoff, judgment.reason, log);
   };
