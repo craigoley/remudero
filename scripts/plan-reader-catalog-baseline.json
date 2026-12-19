@@ -17,6 +17,7 @@
   { "file": "src/lib/gate-gardener.ts", "catalog": "gap", "task": "W1-T14834" },
   { "file": "src/lib/improvement-thread.ts", "catalog": "public-by-design", "reason": "The path check binds an improvement to the selected instance's repository plan." },
   { "file": "src/lib/inbox-gardener.ts", "catalog": "gap", "reason": "The persisted Inbox gardener classifies against its instance plan file. Its background report still lacks ops referents." },
+  { "file": "src/lib/inbox.ts", "catalog": "public-by-design", "reason": "Draft batches parse the triage worktree's plan once (loadPlanAtRefAsync at HEAD) and reuse it to check each draft's files before filing, the same public read triage.ts makes." },
   { "file": "src/lib/instance-gateway.ts", "catalog": "public-by-design", "reason": "The gateway loads the mounted instance's own plan to keep each instance's routes scoped to its repository." },
   { "file": "src/lib/measurement-cadence.ts", "catalog": "gap", "reason": "Knowledge measurement joins ledger rows to public task file lists. Ops coverage is deferred for that advisory report." },
   { "file": "src/lib/now-view.ts", "catalog": "two-catalog", "reason": "Each instance plan is read as its daemon reads it, and the board rows come from the served catalog context, which carries the ops records." },
