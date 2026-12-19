@@ -35367,6 +35367,14 @@ async function runSweepPinned(
         return;
       }
     }
+    // W1-T16959: a live fix round's branch admits no review of its head — the round will move it, and a review admitted
+    // under it only stands down again. A restore takes no slot and keeps its path.
+    const roundHold = reviewMode.kind === "restore" ? undefined : fixRoundReviewHold(deps, job.pr, readLedger(deps.ledgerPath));
+    if (roundHold !== undefined) {
+      claim.release();
+      await finishUnadmittedReview(job, jobDisposition, roundHold);
+      return;
+    }
     // W1-T16861: a carry-over admitted outside the bound takes no review slot, so, like a restore, it claims none here.
     const slotless = reviewMode.kind === "restore" || (reviewMode.kind === "reuse" && reviewMode.outsideAdmissionBound === true);
     const flowSlot = slotless ? {} :
@@ -36462,8 +36470,7 @@ function refreshHeldByFixRound(
     l.pr_number === target.prNumber && l.head_sha === target.headSha)) {
     return true;
   }
-  const round = lines.findLast((l) => l.step === "fix.dispatch" && typeof l.run_id === "string" &&
-    (l.pr_number === target.prNumber || l.repair_pr_url === target.prUrl))?.run_id as string | undefined;
+  const round = newestFixRoundRunId(lines, target);
   // No `pr_url`: the row is keyed by pr_number + head_sha, and a priced-row census would claim it.
   appendLine(deps.ledgerPath, {
     run_id: deps.runId, task_id: target.taskId ?? "SWEEP", step: FIX_ROUND_REFRESH_HOLD_STEP,
@@ -36476,6 +36483,30 @@ function refreshHeldByFixRound(
     ...extra,
   });
   return true;
+}
+
+/** W1-T16666 — the run id of the newest `fix.dispatch` row for `pr`: the round that holds its branch. */
+function newestFixRoundRunId(lines: ReadonlyArray<Record<string, unknown>>, pr: { prNumber: number; prUrl: string }):
+  string | undefined {
+  return lines.findLast((l) => l.step === "fix.dispatch" && typeof l.run_id === "string" &&
+    (l.pr_number === pr.prNumber || l.repair_pr_url === pr.prUrl))?.run_id as string | undefined;
+}
+
+/**
+ * W1-T16959 — A REVIEW IS NOT ADMITTED ONTO A BRANCH A LIVE FIX ROUND HOLDS. The hold reason when
+ * {@link fixRoundHoldsBranch} reads a live round on `pr`'s branch, naming that round by its newest `fix.dispatch` run
+ * id; `undefined` (admit as before) when the round has ended or the probe is absent. The review child's own
+ * head-write check (W1-T15389) stays the backstop for a round that starts after admission.
+ */
+function fixRoundReviewHold(
+  deps: Pick<SweepDeps, "fixRoundHoldsBranch">,
+  pr: OpenPrView,
+  lines: ReadonlyArray<Record<string, unknown>>,
+): string | undefined {
+  if (deps.fixRoundHoldsBranch?.(pr, lines) !== true) return undefined;
+  const round = newestFixRoundRunId(lines, pr);
+  return `not admitted this pass: a live fix round${round === undefined ? "" : ` (${round})`} holds this branch; ` +
+    "the review waits for it to end";
 }
 
 /** W1-T14315/W1-T15400 — the ONE live re-read every refresh slot makes immediately before its
