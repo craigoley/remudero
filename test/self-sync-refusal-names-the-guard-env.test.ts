@@ -38,22 +38,25 @@ function planYaml(title: string): string {
 
 /** A real origin + a real clone, the clone one commit BEHIND -- mirrors the sibling suites'
  *  own gitFixture()/behindFixture() so this test exercises real git plumbing, not a double. */
-function behindFixture(): { originDir: string; localDir: string } {
+function behindFixture(materialAdvance = false): { originDir: string; localDir: string } {
   const root = mkdtempSync(join(tmpdir(), "rmd-refusal-names-guard-env-"));
   const originDir = join(root, "origin");
   const localDir = join(root, "local");
   mkdirSync(join(originDir, "plan"), { recursive: true });
+  if (materialAdvance) mkdirSync(join(originDir, "src"), { recursive: true });
   const git = (dir: string, args: string[]) => execFileSync("git", args, { cwd: dir, encoding: "utf8" });
   git(originDir, ["init", "--quiet", "-b", "main"]);
   git(originDir, ["config", "user.email", "test@example.com"]);
   git(originDir, ["config", "user.name", "Test"]);
   writeFileSync(join(originDir, "plan", "tasks.yaml"), planYaml("origin-title"), "utf8");
+  if (materialAdvance) writeFileSync(join(originDir, "src", "main.ts"), "export const value = 1;\n", "utf8");
   git(originDir, ["add", "."]);
   git(originDir, ["commit", "--quiet", "-m", "init"]);
   execFileSync("git", ["clone", "--quiet", originDir, localDir], { encoding: "utf8" });
   git(localDir, ["config", "user.email", "test@example.com"]);
   git(localDir, ["config", "user.name", "Test"]);
   writeFileSync(join(originDir, "plan", "tasks.yaml"), planYaml("newer-title"), "utf8");
+  if (materialAdvance) writeFileSync(join(originDir, "src", "main.ts"), "export const value = 2;\n", "utf8");
   git(originDir, ["add", "."]);
   git(originDir, ["commit", "--quiet", "-m", "newer"]);
   return { originDir, localDir };
@@ -103,7 +106,7 @@ test("the off-main refusal on a feature branch names RMD_SELF_SYNC_DONE=1 alongs
 });
 
 test("the off-main refusal on a DETACHED HEAD also names RMD_SELF_SYNC_DONE=1 -- the exact reader the mutating remedy was wrong for", () => {
-  const { localDir } = behindFixture();
+  const { localDir } = behindFixture(true);
   execFileSync("git", ["-C", localDir, "checkout", "--quiet", "--detach", "HEAD"]);
 
   const { deps } = spies(localDir);
