@@ -710,6 +710,12 @@
       "grepHint": "W1-T15534 authoritative task record"
     },
     {
+      "path": "docs/forensics/followup-w1-t16705-authoritative-record.md",
+      "title": "W1-T16705 authoritative record",
+      "summary": "AUTHORITATIVE RECORD FINDING: unresolved. The ops-catalog lookup could not be run from this worker, so",
+      "grepHint": "W1-T16705 authoritative record"
+    },
+    {
       "path": "docs/forensics/followup-w1-t7898-pr-repairs.md",
       "title": "W1-T7898 follow-up: actual repairs for PRs 10578, 10628 and 10671",
       "summary": "The three PRs had different repairs; the inspected `Analyze (actions)` reds were cancelled jobs,",
