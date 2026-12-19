@@ -39,6 +39,10 @@ export interface IncidentTemplate {
   readonly classification: string;
   /** The source file the literal is quoted from, so a reviewer can check it. */
   readonly quotedFrom: string;
+  /** W1-T14647: an in-process producer writes this template and keeps its OWN fingerprint field for its other readers
+   *  (a CI flake id, a cost class, a stall name hash), so the SRE lane groups its rows under
+   *  {@link incidentTemplateFingerprint} instead. Absent, the lane groups by the row's own fingerprint, as before. */
+  readonly groupedByTemplate?: true;
 }
 
 // PRIMARY CONTROL: the longest template id the resolver accepts; a longer one is refused as malformed.
@@ -48,6 +52,30 @@ const PLACEHOLDER_PATTERN = /\{([a-z_]+)\}/g;
 
 /** The SRE lane's own flow and intervention producers, which never pass through HTTP ingest. */
 const SRE_LANE_SOURCE = "sre-lane";
+
+/** W1-T14647: an incident-invariants.ts rule's entry. The rule id is its name, and the gateway's serve timer writes it. */
+function invariant(rule: string, literal: string, placeholders: readonly string[], quotedFrom = "src/lib/incident-invariants.ts"): IncidentTemplate {
+  return {
+    id: `invariant.${rule}`, literal, placeholders, kinds: ["invariant"], sources: ["gateway"],
+    classification: `invariant.${rule}`, quotedFrom, groupedByTemplate: true,
+  };
+}
+
+/** W1-T14647: one pr-stage-stall stage's entry; sweep.ts writes `pr=<n> <stage>: <diagnosis>` under kind flow. */
+function prStageStall(id: string): IncidentTemplate {
+  return {
+    id, literal: "pr={pr} {blocker}: {diagnosis}", placeholders: ["pr", "blocker", "diagnosis"], kinds: ["flow"], sources: ["daemon"],
+    classification: id, quotedFrom: "src/lib/sweep.ts", groupedByTemplate: true,
+  };
+}
+
+/** W1-T14647: one fleet-reconciler pipeline's escalated gap; sweep.ts writes `<desired>: <reason> (<target>)`. */
+function reconcileGap(id: string): IncidentTemplate {
+  return {
+    id, literal: "{desired}: {reason} ({target})", placeholders: ["desired", "reason", "target"], kinds: ["invariant"], sources: ["daemon"],
+    classification: id, quotedFrom: "src/lib/sweep.ts", groupedByTemplate: true,
+  };
+}
 
 export const INCIDENT_TEMPLATE_CATALOG: readonly IncidentTemplate[] = [
   {
@@ -68,14 +96,71 @@ export const INCIDENT_TEMPLATE_CATALOG: readonly IncidentTemplate[] = [
     classification: "board.snapshot-unavailable",
     quotedFrom: "src/lib/board.ts",
   },
+  // ── W1-T14647: the fleet's own in-process producers, one entry per producer and rule ──
+  // Each literal is quoted from its emitter with every interpolation (a conditional suffix included) a placeholder.
+  invariant("dispatch-stall", "dispatch hold rows={held}, implement run starts={implement_starts}, fulfilled dispatches={fulfilled}",
+    ["held", "implement_starts", "fulfilled"]),
+  invariant("repeated-refusal", "{step} reason={reason} x{count}", ["step", "reason", "count"]),
+  invariant("loop-lag", "p99={worst_lag}ms over {samples} sample(s), bound={bound}ms{stall}{top}",
+    ["worst_lag", "samples", "bound", "stall", "top"]),
+  invariant("no-merges-with-green-queue", "green-queued={green_queued}{named}, merges={merges}", ["green_queued", "named", "merges"]),
+  invariant("serve-memory-headroom",
+    "headroom at most {headroom}% over {samples} sample(s), below {bound}%; reliefs={reliefs}; last rss={rss_bytes} unattributed={unattributed_bytes}",
+    ["headroom", "samples", "bound", "reliefs", "rss_bytes", "unattributed_bytes"]),
+  invariant("daemon-loop-silent", "no daemon.* row in {rows} row(s); newest step={newest_step}", ["rows", "newest_step"]),
+  invariant("serve-cpu-budget", "steady {steady} cores (previous hour {previous}), budget {budget}; top: {top}",
+    ["steady", "previous", "budget", "top"]),
+  invariant("serve-memory-relief",
+    "serve relieved memory on {streak} consecutive samples; headroom={headroom}% of {limit_bytes} bytes, rss={rss_bytes}; last relief: {reliefs}",
+    ["streak", "headroom", "limit_bytes", "rss_bytes", "reliefs"], "src/lib/serve-memory.ts"),
   {
-    id: "invariant.dispatch-stall",
-    literal: "dispatch hold rows={held}, implement run starts={implement_starts}, fulfilled dispatches={fulfilled}",
-    placeholders: ["held", "implement_starts", "fulfilled"],
-    kinds: ["invariant"],
-    sources: ["gateway"],
-    classification: "invariant.dispatch-stall",
-    quotedFrom: "src/lib/incident-invariants.ts",
+    id: "ci.test-failure", literal: "{title}", placeholders: ["title"], kinds: ["test_failure"], sources: ["ci"],
+    classification: "ci.test-failure", quotedFrom: "src/lib/ci-incidents.ts", groupedByTemplate: true,
+  },
+  {
+    id: "ci.flake", literal: "{title}", placeholders: ["title"], kinds: ["flake"], sources: ["ci"],
+    classification: "ci.flake", quotedFrom: "src/lib/ci-incidents.ts", groupedByTemplate: true,
+  },
+  {
+    id: "anomaly.cost",
+    literal: "task {task_id} (run {run_id}) cost ${cost_usd} against class \"{task_class}\"'s median ${median_cost_usd} (×{multiplier}, n={sample_size}{excluded})",
+    placeholders: ["task_id", "run_id", "cost_usd", "task_class", "median_cost_usd", "multiplier", "sample_size", "excluded"],
+    kinds: ["anomaly"], sources: ["daemon"], classification: "anomaly.cost", quotedFrom: "src/lib/cost-anomaly.ts", groupedByTemplate: true,
+  },
+  {
+    id: "anomaly.running-long",
+    literal: "task {task_id} (run {run_id}) has run {elapsed_ms}ms against class \"{task_class}\"'s median {median_ms}ms (×{multiplier}, n={sample_size}{excluded})",
+    placeholders: ["task_id", "run_id", "elapsed_ms", "task_class", "median_ms", "multiplier", "sample_size", "excluded"],
+    kinds: ["anomaly"], sources: ["daemon"], classification: "anomaly.running-long", quotedFrom: "src/lib/cost-anomaly.ts", groupedByTemplate: true,
+  },
+  // One per pr-stage-stall stage (pr-blocker.ts's PR_BLOCKERS): the stage is the template, the PR and diagnosis values.
+  prStageStall("pr-stage-stall.awaiting-ci"),
+  prStageStall("pr-stage-stall.own-red"),
+  prStageStall("pr-stage-stall.base-red"),
+  prStageStall("pr-stage-stall.awaiting-review"),
+  prStageStall("pr-stage-stall.review-failed"),
+  prStageStall("pr-stage-stall.awaiting-arm"),
+  prStageStall("pr-stage-stall.armed-idle"),
+  prStageStall("pr-stage-stall.conflict"),
+  prStageStall("pr-stage-stall.strikes-exhausted"),
+  prStageStall("pr-stage-stall.escalated"),
+  prStageStall("pr-stage-stall.stale-reviewer-withheld"),
+  prStageStall("pr-stage-stall.plan-proof-unrunnable"),
+  prStageStall("pr-stage-stall.held-draft"),
+  prStageStall("pr-stage-stall.operator-hold"),
+  prStageStall("pr-stage-stall.security-alert-hold"),
+  prStageStall("pr-stage-stall.security-unknown-hold"),
+  prStageStall("pr-stage-stall.other"),
+  // One per state-reconciler.ts pipeline, then the reconciler's unreadable-history refusal.
+  reconcileGap("reconcile.ci"),
+  reconcileGap("reconcile.image"),
+  reconcileGap("reconcile.deploy"),
+  reconcileGap("reconcile.failure-latch"),
+  {
+    id: "reconcile.unreadable",
+    literal: "{reason} — the fleet reconciler repairs nothing until it can read its history; move the named file out of the state dir ({state_dir})",
+    placeholders: ["reason", "state_dir"],
+    kinds: ["invariant"], sources: ["daemon"], classification: "reconcile.unreadable", quotedFrom: "src/lib/sweep.ts", groupedByTemplate: true,
   },
   {
     id: "sre-lane.flow-finding",
