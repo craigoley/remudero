@@ -1,0 +1,127 @@
+import { stripTypeScriptTypes } from "node:module";
+import { parse, type AnyNode, type Token } from "acorn";
+import { judgeSelfServeRound, WRITE_ONLY_LEDGER_BASELINE, type SelfServeGit } from "./baseline-self-serve.js";
+
+/**
+ * W1-T17470 invariant only-judged-edits-leave-the-scope-check: the paths outside an ops record's plain files: that review's
+ * scope check may drop, because a merged judge admits their edit. A self-serve ledger row passes only when
+ * judgeSelfServeRound admits it; a file#key grant passes only when the edit is confined to that key's one element.
+ * Every refused, unread or unproven edit admits nothing, so the scope check judges it as before.
+ */
+export interface ScopeAdmission {
+  paths: Set<string>;
+  notes: string[];
+}
+
+type Scan = (sources: { path: string; text: string }[]) => Promise<ReadonlySet<string> | ReadonlyMap<string, unknown>>;
+
+export async function admittedOutsideScope(input: {
+  files: readonly string[];
+  diffPaths: readonly string[];
+  mergeBase: string;
+  headSha: string;
+  git: SelfServeGit;
+  scan?: Scan;
+}): Promise<ScopeAdmission> {
+  const paths = new Set<string>();
+  const notes: string[] = [];
+  const plain = new Set(input.files.filter((entry) => !entry.includes("#")));
+  if (input.diffPaths.includes(WRITE_ONLY_LEDGER_BASELINE) && !input.files.includes(WRITE_ONLY_LEDGER_BASELINE)) {
+    try {
+      const verdict = await judgeSelfServeRound(input.git, { priorHead: input.mergeBase, nextHead: input.headSha,
+        declaredFiles: input.files, ...(input.scan === undefined ? {} : { scan: input.scan }) });
+      if (verdict.kind === "admitted") {
+        paths.add(verdict.path);
+        const steps = [...verdict.recordedSteps, ...verdict.removedDebt.map((s) => `-${s}`),
+          ...verdict.removedRecordOnly.map((s) => `-${s}`)];
+        notes.push(`self-serve baseline row admitted: ${steps.join(", ")}`);
+      } else if (verdict.kind === "refused") {
+        notes.push(`self-serve baseline edit refused: ${verdict.reasons.join("; ")}`);
+      }
+    } catch (error) {
+      notes.push(`self-serve baseline edit unread: ${String((error as Error)?.message ?? error).slice(0, 300)}`);
+    }
+  }
+  for (const entry of input.files) {
+    const at = entry.indexOf("#");
+    if (at <= 0) continue;
+    const file = entry.slice(0, at);
+    const key = entry.slice(at + 1);
+    if (key === "" || paths.has(file) || plain.has(file) || !input.diffPaths.includes(file)) continue;
+    const why = await keyConfinement(input.git, file, key, input.mergeBase, input.headSha);
+    if (why === undefined) {
+      paths.add(file);
+      notes.push(`keyed grant admitted: ${entry}`);
+    } else notes.push(`keyed grant ${entry} not admitted: ${why}`);
+  }
+  return { paths, notes };
+}
+
+/** undefined when `file`'s edit from base to head is exactly `key`'s one element; otherwise why it is not. */
+async function keyConfinement(git: SelfServeGit, file: string, key: string, base: string, head: string): Promise<string | undefined> {
+  let before: string, after: string;
+  try {
+    before = await git(["show", `${base}:${file}`]);
+    after = await git(["show", `${head}:${file}`]);
+  } catch (error) {
+    return `unreadable: ${String((error as Error)?.message ?? error).slice(0, 200)}`;
+  }
+  const atBase = withoutKey(before, key);
+  const atHead = withoutKey(after, key);
+  if (typeof atHead === "string") return `at the head: ${atHead}`;
+  if (typeof atBase === "string") return `at the merge base: ${atBase}`;
+  if (atHead.count !== 1) return `the head holds ${atHead.count} elements keyed ${key}`;
+  if (atBase.count > 1) return `the merge base holds ${atBase.count} elements keyed ${key}`;
+  return atHead.rest === atBase.rest ? undefined : "the edit reaches outside that key's element";
+}
+
+const literalValue = (node: AnyNode | null | undefined): string | undefined =>
+  node?.type === "Literal" && typeof node.value === "string" ? node.value : undefined;
+
+/**
+ * `text` with K's element removed, and how many elements match K. An element is a Property keyed K, the [K, v] entry
+ * of a `new Map([...])` literal, or an array's object element with a property whose value is the string K. Its removal
+ * runs from the token before it (keeping that token) through one adjoining comma, so the comments and whitespace
+ * leading the element go with it and nothing but tokens of the element and that comma is removed.
+ */
+function withoutKey(text: string, key: string): { rest: string; count: number } | string {
+  const tokens: Token[] = [];
+  let tree: AnyNode;
+  try {
+    tree = parse(stripTypeScriptTypes(text, { mode: "strip" }), { ecmaVersion: "latest", sourceType: "module", onToken: tokens }) as AnyNode;
+  } catch (error) {
+    return `does not parse: ${String((error as Error)?.message ?? error).slice(0, 200)}`;
+  }
+  const found: AnyNode[] = [];
+  const walk = (node: AnyNode) => {
+    if (node.type === "Property" && (node.key.type === "Identifier" && !node.computed ? node.key.name : literalValue(node.key)) === key) {
+      found.push(node);
+    }
+    if (node.type === "NewExpression" && node.callee.type === "Identifier" && node.callee.name === "Map" &&
+      node.arguments[0]?.type === "ArrayExpression") {
+      for (const entry of node.arguments[0].elements) {
+        if (entry?.type === "ArrayExpression" && literalValue(entry.elements[0]) === key) found.push(entry);
+      }
+    }
+    if (node.type === "ArrayExpression") {
+      for (const element of node.elements) {
+        if (element?.type === "ObjectExpression" &&
+          element.properties.some((p) => p.type === "Property" && literalValue(p.value as AnyNode) === key)) found.push(element);
+      }
+    }
+    for (const value of Object.values(node)) {
+      if (Array.isArray(value)) {
+        for (const child of value) if (child && typeof child.type === "string") walk(child as AnyNode);
+      } else if (value && typeof value === "object" && typeof (value as { type?: unknown }).type === "string") walk(value as AnyNode);
+    }
+  };
+  walk(tree);
+  if (found.length !== 1) return { rest: text, count: found.length };
+  const element = found[0]!;
+  const prev = tokens.filter((t) => t.end <= element.start).at(-1);
+  const next = tokens.find((t) => t.start >= element.end);
+  const isComma = (t: Token | undefined) => t !== undefined && t.type.label === ",";
+  const [from, to] = isComma(next) ? [prev?.end ?? element.start, next!.end]
+    : isComma(prev) ? [prev!.start, element.end] : [element.start, element.end];
+  return { rest: text.slice(0, from) + text.slice(to), count: 1 };
+}
