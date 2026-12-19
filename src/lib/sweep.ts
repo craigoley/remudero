@@ -2669,8 +2669,7 @@ export const SWEEP_EFFECT_SURFACE = [
   "disarmAutoMerge",
   "stackPrerequisite",
   "withdrawStackAutoMerge",
-  "requeueCheck",
-  "rerunRunFailedJobs", // W1-T17350
+  "requeueCheck", "rerunRunFailedJobs", // W1-T17350: the run re-run beside the job re-run
   "escalateCancelledCheck",
   "escalateInfrastructureCheck",
   "readCiGateRollup",
@@ -3384,8 +3383,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
   | "disarmAutoMerge"
   | "stackPrerequisite"
   | "withdrawStackAutoMerge"
-  | "requeueCheck"
-  | "rerunRunFailedJobs"
+  | "requeueCheck" | "rerunRunFailedJobs"
   | "rerunFailedChecks"
   | "readCoverageLedgerChoice"
   | "rerunCoverageShardRun"
