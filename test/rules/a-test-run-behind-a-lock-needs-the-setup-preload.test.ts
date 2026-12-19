@@ -1,3 +1,4 @@
+// @census-reads: hooks/deny-floor.sh — the suite pipes commands to the hook; its checkouts are temp fixtures
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";
