@@ -1310,6 +1310,12 @@
       "grepHint": "W1-T16913 authoritative record and affected run"
     },
     {
+      "path": "docs/forensics/w1-t16913-shard-load-comparison.md",
+      "title": "W1-T16913 shard load comparison",
+      "summary": "Shard 4 repeated its timeout without a broad slowdown across passing siblings. Shard 6 passed on retry, leaving the shared load test inconclusive.",
+      "grepHint": "W1-T16913 shard load comparison"
+    },
+    {
       "path": "docs/forensics/w1-t16916-contract-recovery.md",
       "title": "W1-T16916 contract and incident CI recovery",
       "summary": "Recovered the original contract and confirmed the incident and a passing slow-job sample.",

@@ -103,7 +103,7 @@ test("benchmark attempt telemetry writer failure does not change the worker resu
   assert.equal(calls, 2);
 });
 
-test("dispatch fallback observer keeps per-call resources and isolates resource, ledger and caller faults", () => {
+test("a dispatch fallback resource fault names each count gap on its worker.attempt row", () => {
   const rows: Record<string, unknown>[] = [];
   const warnings: string[] = [];
   const originalError = console.error;
@@ -122,8 +122,14 @@ test("dispatch fallback observer keeps per-call resources and isolates resource,
     const broken = Object.defineProperty({ ...good }, "tokens", { get: () => { throw new TypeError("raw usage unavailable"); } });
     observe({ selectionAssignmentId: "a2", model: "cash-b", reason: "deployment-absent",
       result: broken as WorkerResult });
-    assert.equal(rows[1]?.benchmark_run_unavailable_reason, "worker-result-fields-unavailable");
-    assert.equal(rows[1]?.total_cost_usd, undefined, "partial resource reads never claim a cash value");
+    const reason = "worker-result-fields-unavailable";
+    assert.deepEqual(rows[1], {
+      selection_assignment_id: "a2", attempted_model: "cash-b", success: false, worker_failure: "deployment-absent",
+      benchmark_run_unavailable_reason: reason,
+      served_model_unavailable_reason: reason, billing_mode_unavailable_reason: reason, cost_unavailable_reason: reason,
+      turns_unreported_reason: reason, model_steps_unreported_reason: reason,
+      uncached_input_tokens_unreported_reason: reason, cached_input_tokens_unreported_reason: reason,
+    });
     dispatchFallbackObserver(() => { throw new Error("ledger unavailable"); },
       () => { throw new Error("caller observer unavailable"); })({ model: "cash-c", reason: "deployment-absent" });
     assert.ok(warnings.some((line) => line.includes("benchmark.dispatch_fallback_resource_unavailable")

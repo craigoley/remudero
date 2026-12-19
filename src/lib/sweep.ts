@@ -13317,6 +13317,8 @@ export interface MainLatestRun {
   failingChecks: readonly string[];
   /** Absent on legacy rows: absence of a name is evidence only when the observer supplied its census. */
   observedChecks?: readonly string[];
+  /** The older green run's census, before any rule-suite observations at the head are folded in. */
+  olderGreenEvidence?: { depth: number; observedChecks?: readonly string[] };
   /** W1-T7848: what a probe saw of the rule suites at this `sha`; main's own CI never runs `rule-checks`. */
   ruleChecks?: { state: "red" | "green"; suites: readonly string[] };
   /** W1-T7848: main's CI reading, present only when a rule-suite probe turned `state` red. */
@@ -13360,12 +13362,17 @@ export function mainLatestRunFromLedger(lines: readonly Record<string, unknown>[
     // that very shard reads as a check main "ran green" and is sent to a fix worker.
     const failing = [...new Set([line.failing_checks, line.advisory_failing_checks]
       .flatMap((list) => (Array.isArray(list) ? list.filter((n): n is string => typeof n === "string") : [])))];
+    const decidedBySha = typeof line.decided_by_sha === "string" ? line.decided_by_sha : line.sha;
+    const observedChecks = Array.isArray(line.observed_checks)
+      ? line.observed_checks.filter((n): n is string => typeof n === "string") : undefined;
+    const depth = line.evidence_depth;
     latest = {
-      sha: line.sha, decidedBySha: typeof line.decided_by_sha === "string" ? line.decided_by_sha : line.sha,
+      sha: line.sha, decidedBySha,
       state: line.state, failingChecks: failing,
-      ...(Array.isArray(line.observed_checks)
-        ? { observedChecks: line.observed_checks.filter((n): n is string => typeof n === "string") }
-        : {}),
+      ...(observedChecks === undefined ? {} : { observedChecks }),
+      ...(line.state === "undetermined" && decidedBySha !== line.sha && line.ci_sha === decidedBySha && line.ci_state === "green" &&
+        typeof depth === "number" && Number.isInteger(depth) && depth > 0
+        ? { olderGreenEvidence: { depth, observedChecks } } : {}),
       ...(HEAD_REPRODUCTIONS.has(String(line.head_reproduction))
         ? { headReproduction: line.head_reproduction as NonNullable<MainLatestRun["headReproduction"]> }
         : {}),
@@ -35004,8 +35011,17 @@ async function runSweepPinned(
                   appendLine(deps.ledgerPath, { run_id: deps.runId, task_id: pr.taskId ?? "SWEEP", pr_number: pr.prNumber,
                     head_sha: pr.headSha, check_name: refresh.check, main_sha: mainLatestRun?.sha ?? "unread", step: BASE_RED_STOOD_DOWN_STEP });
                 }
-                if (isBlockedCi(pr)) extraDisposedFields = { ...extraDisposedFields, dependabot_refresh: refresh.kind === "request" ? refresh.cause : refresh.kind };
-                depReviewOutcome = (await deps.depReview(pr, refresh, dependabotOwnRedSignal(refresh, mainLatestRun, (pr.ciFailures ?? []).map((f) => f.name)))) ?? "unknown";
+                const olderGreen = mainLatestRun?.olderGreenEvidence;
+                const behind = deps.behindMainByPr?.get(pr.prNumber);
+                // The head cannot inherit a break after the deciding commit if its base is at or before it.
+                const ownRedMain = mainLatestRun?.state === "undetermined" && olderGreen && behind !== undefined && behind >= olderGreen.depth
+                  ? { state: "green", failingChecks: mainLatestRun.failingChecks, observedChecks: olderGreen.observedChecks }
+                  : mainLatestRun;
+                const ownRed = dependabotOwnRedSignal(refresh, ownRedMain, (pr.ciFailures ?? []).map((f) => f.name));
+                if (isBlockedCi(pr)) extraDisposedFields = { ...extraDisposedFields,
+                  dependabot_refresh: refresh.kind === "request" ? refresh.cause : refresh.kind,
+                  ...(ownRed === undefined ? {} : { dependabot_own_red: ownRed }) };
+                depReviewOutcome = (await deps.depReview(pr, refresh, ownRed)) ?? "unknown";
               } else {
                 acted = false;
                 standDownReason = "no depReview dep wired — dependabot PR left for the operator lane";
