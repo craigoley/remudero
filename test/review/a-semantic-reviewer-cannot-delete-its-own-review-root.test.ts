@@ -7,10 +7,16 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { gitRepo } from "#test/helpers/git-repo.js";
+import { runReview } from "#test/helpers/run-task-test.js";
+import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
+import { shadowJudgeSampled } from "#src/lib/shadow-judge.js";
+import { reviewDecisionDigest } from "#src/lib/review.js";
+import type { SpawnWorkerArgs, WorkerResult } from "#src/lib/worker.js";
 import {
   assertReviewerSnapshotIntegrity,
   assertShadowSnapshotIntegrity,
@@ -126,4 +132,87 @@ test("W1-T14946 criterion 3: a reviewer test run writing its TMPDIR still passes
     rmSync(scratch, { recursive: true, force: true });
     repo.cleanup();
   }
+});
+
+// The production shadow: runReview's sampled second reviewer. Its spawn must carry its own command observer, and a
+// shadow that removes its checkout is named by the SHADOW's last call, never the primary reviewer's.
+test("W1-T14946 criterion 1: a reviewer command that deletes its review root cannot remove the checkout, and a sampled shadow is named by its own call", async () => {
+  const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}w1-t14946-shadow-`));
+  const sourceDir = join(root, "source"), binDir = join(root, "bin");
+  mkdirSync(join(sourceDir, "src"), { recursive: true });
+  mkdirSync(binDir);
+  mkdirSync(join(root, ".remudero"), { recursive: true });
+  copyFileSync(join(import.meta.dirname, "..", "..", ".remudero", "mounts.yaml"), join(root, ".remudero", "mounts.yaml"));
+  const git = (...args: string[]) => execFileSync("git", ["-C", sourceDir, ...args], { encoding: "utf8" }).trim();
+  execFileSync("git", ["init", "-q", sourceDir]);
+  git("config", "user.name", "RMD Test");
+  git("config", "user.email", "rmd-test@example.invalid");
+  writeFileSync(join(sourceDir, "src", "example.ts"), "export const fixed = true;\n");
+  git("add", "src/example.ts");
+  git("commit", "-q", "-m", "fixture");
+  const headSha = git("rev-parse", "HEAD");
+  const settingsFile = join(root, "settings.json");
+  writeFileSync(settingsFile, "{}\n");
+  writeFileSync(join(binDir, "gh"), `#!/bin/sh
+case "$1 $2" in
+  "api "*) case "$*" in
+    *"/statuses?"*) echo '[[]]' ;;
+    *pulls/*) echo '{"number":2868,"html_url":"https://github.com/acme/remudero/pull/2868","updated_at":"t","body":"fixed","state":"open","head":{"ref":"b","sha":"${headSha}"}}' ;;
+    *) echo '{}' ;;
+  esac ;;
+  "pr diff") printf '%s\\n' 'diff --git a/src/example.ts b/src/example.ts' '+export const fixed = true;' ;;
+  *) exit 0 ;;
+esac
+`, { mode: 0o755 });
+  const prUrl = "https://github.com/acme/remudero/pull/2868";
+  const diff = "diff --git a/src/example.ts b/src/example.ts\n+export const fixed = true;\n";
+  const acceptance = [{ claim: "the fixed source is present", proof: "grep: fixed in src/example.ts" }];
+  let report: string | undefined;
+  for (let i = 0; i < 1000 && report === undefined; i += 1) {
+    const candidate = `the fixed source is present (${i})`;
+    const digest = reviewDecisionDigest({ headSha, diff, report: candidate, body: candidate, acceptance, declaredFiles: ["src/example.ts"] });
+    if (shadowJudgeSampled(`review:${prUrl}:${headSha}:${digest}`)) report = candidate;
+  }
+  assert.ok(report, "a sampled review decision exists");
+  const result = (text: string): WorkerResult => ({ sessionId: "reviewer", costUsd: 0, numTurns: 1, text, blocks: [], stderr: "",
+    subtype: "success", isError: false, apiError: false, permissionDenials: [], childEnvKeys: [], model: "claude-sonnet-5",
+    effort: "high", tokens: { input: 0, output: 0, cacheRead: 0, cacheCreation: 0 }, modelUsage: {}, compactionEvents: [],
+    qualitySuspect: false, provider: "claude" });
+  const logs: { step: string; extra: Record<string, unknown> }[] = [];
+  const calls: SpawnWorkerArgs[] = [];
+  const primaryCall: ReviewerCommandCall = { tool: "Bash", commandKind: "read", commandDigest: digestOf("git status") };
+  const shadowCall: ReviewerCommandCall = { tool: "Bash", commandKind: "other", commandDigest: digestOf("rm -rf ."), cwd: "/shadow" };
+  const oldPath = process.env.PATH;
+  process.env.PATH = `${binDir}:${oldPath}`;
+  try {
+    await runReview({
+      owner: "acme", repo: "remudero", prUrl,
+      task: { id: "W1-T2868", files: ["src/example.ts"], acceptance },
+      report, settingsFile, config: { claudeBin: "/unused", root } as never,
+      log: (step: string, extra: Record<string, unknown> = {}) => logs.push({ step, extra }),
+      say: () => {}, account: (worker: WorkerResult) => worker, spawnReviewer: true,
+      reviewerSpawnWorker: (async (args: SpawnWorkerArgs) => {
+        calls.push(args);
+        if (calls.length === 1) args.reviewer?.onCommand?.(primaryCall);
+        else {
+          args.reviewer?.onCommand?.(shadowCall);
+          rmSync(args.cwd!, { recursive: true, force: true });
+        }
+        return result("REVIEW_VERDICT 1: PASS");
+      }) as never,
+      reviewerMount: { model: "sonnet", effort: "high", maxTurns: 10, contextBudget: 120_000 },
+      headCheckoutDir: sourceDir, ledgerPath: join(root, "ledger.ndjson"), runId: "RUN-W1-T14946-shadow",
+      disarm: () => "not-armed" as const, arm: () => ({ armed: false, reason: "test" }),
+    } as never);
+  } finally {
+    process.env.PATH = oldPath;
+    rmSync(root, { recursive: true, force: true });
+  }
+  assert.equal(calls.length, 2, "the sampled path spawned one shadow reviewer");
+  assert.ok(calls[1]!.reviewer, "the shadow spawn carries reviewer lineage metadata, so its rows get a digest and cwd");
+  const removed = logs.filter((row) => row.step === "review.reviewer.checkout_removed");
+  assert.ok(removed.length >= 1, "the shadow's removed checkout is its own row");
+  assert.deepEqual(removed[0]!.extra.last_tool_call,
+    { tool: "Bash", command_kind: "other", command_digest: digestOf("rm -rf ."), cwd: "/shadow" },
+    "the row names the shadow's own last call, not the primary reviewer's");
 });

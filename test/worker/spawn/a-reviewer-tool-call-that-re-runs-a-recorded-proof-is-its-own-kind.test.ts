@@ -258,9 +258,11 @@ async function reviewOnce(keepReviewer: boolean, pr: number = PR_NUMBER): Promis
       }) };
     }
     spawns.push(args);
-    // The reviewer's own spawn carries the reviewer field; the shadow judge's never does (asserted below).
+    // W1-T14867: the shadow judge is told apart by its Read/Grep/Glob tool surface (W1-T14946 gives it its own reviewer
+    // field, so the field no longer separates the two).
+    const shadowSpawn = JSON.stringify(args.tools) === JSON.stringify(["Read", "Grep", "Glob"]);
     const forwarded: SpawnArgs = { ...args, keychain: { platform: "linux", readCredentialFile: () => "{}" },
-      queryFn: args.reviewer === undefined ? shadowQueryFn : reviewerQueryFn };
+      queryFn: shadowSpawn ? shadowQueryFn : reviewerQueryFn };
     if (!keepReviewer) delete forwarded.reviewer;
     return spawnWorker(forwarded);
   };

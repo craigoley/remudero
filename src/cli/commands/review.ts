@@ -2778,6 +2778,9 @@ export async function runReview(host: ReviewCommandHost, args: {
           mounts: () => [args.reviewerMount!, resolveRiskJudgeMount(reviewMounts(repoRoot, resolveInstallRoot(args.config)))],
           log,
           judge: async (mount) => {
+            // W1-T14946: the shadow's own command observer. Its lineage rows carry their digest and cwd, and a shadow that
+            // deletes its checkout is named by ITS last call, never the primary reviewer's.
+            const shadowLast: { call?: ReviewerCommandCall } = {};
             const shadow = args.account(await reviewerSpawnWithReceipt({
               cwd: snapshot.cwd, permissionMode: "bypassPermissions", settingsFile: args.settingsFile,
               model: mount.model, mountProvider: mount.provider, effort: mount.effort,
@@ -2787,10 +2790,11 @@ export async function runReview(host: ReviewCommandHost, args: {
               sandboxReadRoots: snapshot.dependencyReadRoots,
               runId: args.runId, taskId: task.id,
               clockBound: { boundMs: Math.min(reviewerClockBoundMs, 60_000) },
+              reviewer: { recordedProofCommands, cwd: snapshot.cwd, onCommand: (call) => { shadowLast.call = call; } },
               promptTemplate,
               prompt,
             }));
-            await assertShadowSnapshotIntegrity(host, snapshot.cwd, headSha, log, { lastCall: reviewerLast.call });
+            await assertShadowSnapshotIntegrity(host, snapshot.cwd, headSha, log, { lastCall: shadowLast.call });
             return {
               decision: reviewerSemanticVerdicts(shadow, criteria.length),
               servedModel: shadow.servedModel ?? shadow.routedModel ?? null,
