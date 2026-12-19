@@ -471,3 +471,56 @@ test("W1-T13333 criterion 6: a failed worker rejects with the in-place error tex
   }
   assert.deepEqual(coldFiles(cli.stateDir), [...cli.sources].sort());
 });
+
+test("W1-T17059 the daemon's compaction hooks remember a pricing decline under its selection and wait for it to change", async (t) => {
+  const [{ fixedClock }, { compactedArchiveName }] = await Promise.all([
+    import("#src/lib/clock.js"),
+    import("#src/lib/ledger.js"),
+  ]);
+  const root = ownedFixtureDir(t, "ledger-decline-selection").dir;
+  const stateDir = join(root, "state");
+  mkdirSync(stateDir, { recursive: true });
+  const now = Date.parse("2026-12-13T12:00:00.000Z");
+  const row = `${JSON.stringify({ ts: "2026-12-09T00:00:00.000Z", step: "fixture" })}\n`;
+  const rotationAt = (ms: number, extra = "") =>
+    writeFileSync(join(stateDir, compactedArchiveName(new Date(ms).toISOString()).replace(/\.gz$/, "")), row + extra);
+  for (let i = 0; i < 401; i += 1) rotationAt(now - 4 * DAY - i * 1_000);
+  writeFileSync(join(stateDir, "ledger.ndjson"), "");
+
+  const reports: string[] = [];
+  const hooks = buildLedgerCompactionDaemonHooks({
+    config: { root } as Config,
+    clock: fixedClock(now),
+    compact: (_rest, deps) => {
+      deps.out?.(reports.at(-1)!);
+      return 0;
+    },
+  });
+  assert.equal(hooks.checkLedgerCompaction().fire, true, "over the archive bound, no memory");
+  reports.push(JSON.stringify({
+    mode: "apply", olderThanDays: 1, maxSources: null, eligibleCount: 401, unparseableAgeCount: 0, sourceCount: 0, rowsWritten: 0,
+    duplicatesCollapsed: 0, archiveName: "", archiveNames: [], reason: "unprofitable — retiring 10 byte(s) would make 3 digest holder(s) re-read 90 byte(s)",
+  }));
+  const declined = await hooks.runLedgerCompaction();
+  assert.deepEqual(declined, {
+    sourceCount: 0,
+    rowsWritten: 0,
+    duplicatesCollapsed: 0,
+    archiveName: "",
+    sizeSkippedCount: 0,
+    eligibleCount: 401,
+    reportReason: "unprofitable — retiring 10 byte(s) would make 3 digest holder(s) re-read 90 byte(s)",
+  }, "the valid zero-source report is returned as its nothing-compacted outcome");
+
+  // A rotation the pass would not select arrives: the corpus differs, the selection does not.
+  rotationAt(now - 5 * 60_000);
+  const waiting = hooks.checkLedgerCompaction();
+  assert.equal(waiting.fire, false, waiting.reason);
+  assert.match(waiting.reason, /402 archive\(s\) > 400/);
+  assert.match(waiting.reason, /unchanged since its pricing declined them — unprofitable — retiring 10 byte\(s\)/);
+
+  // A rotation old enough to be selected changes the selection, and the rung fires as before.
+  rotationAt(now - 5 * DAY, "\n".repeat(3));
+  const changed = hooks.checkLedgerCompaction();
+  assert.equal(changed.fire, true, changed.reason);
+});

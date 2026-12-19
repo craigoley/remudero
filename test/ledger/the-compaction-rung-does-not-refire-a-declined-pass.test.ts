@@ -12,9 +12,7 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { gzipSync } from "node:zlib";
 
-import { buildLedgerCompactionDaemonHooks } from "#src/run-task.js";
 import { fixedClock } from "#src/lib/clock.js";
-import { loadConfig } from "#src/lib/config.js";
 import { compactedArchiveName } from "#src/lib/ledger.js";
 import { ledgerCompactCommand } from "#src/lib/ledger-compact.js";
 import {
@@ -151,7 +149,6 @@ test("W1-T17059 the rung does not refire a pass its pricing declined until the s
     assert.deepEqual(after.withMemory, after.asOnMain, label);
   }
 });
-
 test("W1-T17059 a pass that was not declined by its pricing is not remembered, and no selection names no key", (t) => {
   const { first, report } = declinedPass(t);
   const good = JSON.stringify(report);
@@ -184,51 +181,4 @@ test("W1-T17059 a pass that was not declined by its pricing is not remembered, a
   assert.equal(ledgerCompactionSelectionKey(missing, stats, NOW, real), undefined, "a trailerless archive names no key");
   assert.equal(ledgerCompactionSelectionKey(missing, stats, NOW, { ...real, gzipTrailerSizeOf: () => undefined }), undefined);
   assert.ok(ledgerCompactionSelectionKey(missing, stats, NOW, { ...real, gzipTrailerSizeOf: () => 10 }), "an injected trailer reader selects");
-});
-
-test("W1-T17059 the daemon's compaction hooks remember a pricing decline under its selection and wait for it to change", async (t) => {
-  const home = tempDir(t, "rmd-w1t17059-home-");
-  const root = join(home, "Remudero");
-  const stateDir = join(root, "state");
-  nodeFs.mkdirSync(join(home, ".config", "remudero"), { recursive: true });
-  nodeFs.mkdirSync(stateDir, { recursive: true });
-  nodeFs.writeFileSync(join(home, ".config", "remudero", "config.json"), JSON.stringify({ claudeBin: "/bin/true", root }));
-  const oldHome = process.env.HOME;
-  process.env.HOME = home;
-  t.after(() => { if (oldHome === undefined) delete process.env.HOME; else process.env.HOME = oldHome; });
-
-  // 401 rotations four days old: one over the archive bound, all eligible, the pass selects among them.
-  const row = `${JSON.stringify({ ts: "2026-12-09T00:00:00.000Z", step: "fixture" })}\n`;
-  const rotationAt = (ms: number, extra = "") =>
-    nodeFs.writeFileSync(join(stateDir, compactedArchiveName(new Date(ms).toISOString()).replace(/\.gz$/, "")), row + extra);
-  for (let i = 0; i < 401; i += 1) rotationAt(NOW - 4 * 24 * 60 * MINUTE - i * 1_000);
-  nodeFs.writeFileSync(join(stateDir, "ledger.ndjson"), "");
-
-  const reports: string[] = [];
-  const hooks = buildLedgerCompactionDaemonHooks({
-    config: loadConfig(),
-    clock: fixedClock(NOW),
-    compact: (_rest, deps) => {
-      deps.out?.(reports.at(-1)!);
-      return 0;
-    },
-  });
-  assert.equal(hooks.checkLedgerCompaction().fire, true, "over the archive bound, no memory");
-  reports.push(JSON.stringify({
-    mode: "apply", olderThanDays: 1, maxSources: null, eligibleCount: 401, unparseableAgeCount: 0, sourceCount: 0, rowsWritten: 0,
-    duplicatesCollapsed: 0, archiveName: "", archiveNames: [], reason: "unprofitable — retiring 10 byte(s) would make 3 digest holder(s) re-read 90 byte(s)",
-  }));
-  assert.equal(await hooks.runLedgerCompaction(), undefined, "the declined pass compacted nothing");
-
-  // A rotation the pass would not select arrives: the corpus differs, the selection does not.
-  rotationAt(NOW - 5 * MINUTE);
-  const waiting = hooks.checkLedgerCompaction();
-  assert.equal(waiting.fire, false, waiting.reason);
-  assert.match(waiting.reason, /402 archive\(s\) > 400/);
-  assert.match(waiting.reason, /unchanged since its pricing declined them — unprofitable — retiring 10 byte\(s\)/);
-
-  // A rotation old enough to be selected changes the selection, and the rung fires as before.
-  rotationAt(NOW - 5 * 24 * 60 * MINUTE, "\n".repeat(3));
-  const changed = hooks.checkLedgerCompaction();
-  assert.equal(changed.fire, true, changed.reason);
 });
