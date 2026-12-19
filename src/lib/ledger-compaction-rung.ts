@@ -225,6 +225,13 @@ function gzipTrailerSize(path: string): number | undefined {
   }
 }
 
+/** What the selection key reads from the state directory: names, sizes and gzip trailers. */
+export interface LedgerSelectionIo {
+  readdir: (dir: string) => string[];
+  sizeOf: (path: string) => number;
+  gzipTrailerSizeOf?: (path: string) => number | undefined;
+}
+
 /**
  * W1-T17059: identifies the sources a pass at `nowMs` would select, by name and compressed size, computed as the pass
  * computes them (`selectLedgerCompactionSources`, with the age `daemonLedgerCompactArgs` passes) from names, sizes and
@@ -235,20 +242,16 @@ export function ledgerCompactionSelectionKey(
   stateDir: string,
   pressure: LedgerCorpusPressure,
   nowMs: number,
-  deps: {
-    readdir: (dir: string) => string[];
-    sizeOf: (path: string) => number;
-    gzipTrailerSizeOf?: (path: string) => number | undefined;
-  },
+  io: LedgerSelectionIo,
   trigger: LedgerCompactionTrigger = DEFAULT_LEDGER_COMPACTION_TRIGGER,
 ): string | undefined {
-  const trailerOf = deps.gzipTrailerSizeOf ?? gzipTrailerSize;
+  const trailerOf = io.gzipTrailerSizeOf ?? gzipTrailerSize;
   try {
     const selection = selectLedgerCompactionSources(
-      deps.readdir(stateDir), stateDir, ledgerCompactionProtectedHours(pressure, trigger) / 24, undefined, new Date(nowMs),
-      deps.sizeOf,
+      io.readdir(stateDir), stateDir, ledgerCompactionProtectedHours(pressure, trigger) / 24, undefined, new Date(nowMs),
+      io.sizeOf,
       (entry) => {
-        if (entry.form === "plain") return deps.sizeOf(entry.path);
+        if (entry.form === "plain") return io.sizeOf(entry.path);
         const size = trailerOf(entry.path);
         // The pass would inflate this archive to learn its size; the key will not, and declines to name a selection.
         if (size === undefined) throw new Error(`no gzip trailer for ${entry.path}`);
@@ -257,7 +260,7 @@ export function ledgerCompactionSelectionKey(
       LEDGER_COMPACT_MAX_ARCHIVE_BYTES,
     );
     if (selection.sources.length === 0) return undefined;
-    return JSON.stringify(selection.sources.map(({ path }) => `${basename(path)}:${deps.sizeOf(path)}`).sort());
+    return JSON.stringify(selection.sources.map(({ path }) => `${basename(path)}:${io.sizeOf(path)}`).sort());
   } catch {
     // A selection that cannot be computed (a rotation gone between listing and sizing) names no key, so the next
     // decision is the one it would have been with no memory.
