@@ -284,6 +284,12 @@
       "grepHint": "W1-T17015 authoritative record search"
     },
     {
+      "path": "docs/audits/wider-gate-stall-outcomes.md",
+      "title": "GitHub outcomes for replayed stalls and close candidates",
+      "summary": "GitHub outcomes for 106 replayed PRs and the inferred count of stalls a wider gate would have ended.",
+      "grepHint": "GitHub outcomes for replayed stalls and close candidates"
+    },
+    {
       "path": "docs/audits/wider-gate-stall-replay.md",
       "title": "Replay the stall and close-candidate steps over both halves of the trailing window from the staged extract",
       "summary": "The staged seven-day ledger extract contains 150 selected rows across 106 distinct PR numbers.",
