@@ -2669,7 +2669,7 @@ export const SWEEP_EFFECT_SURFACE = [
   "disarmAutoMerge",
   "stackPrerequisite",
   "withdrawStackAutoMerge",
-  "requeueCheck",
+  "requeueCheck", "rerunRunFailedJobs", // W1-T17350: the run re-run beside the job re-run
   "escalateCancelledCheck",
   "escalateInfrastructureCheck",
   "readCiGateRollup",
@@ -3383,7 +3383,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
   | "disarmAutoMerge"
   | "stackPrerequisite"
   | "withdrawStackAutoMerge"
-  | "requeueCheck"
+  | "requeueCheck" | "rerunRunFailedJobs"
   | "rerunFailedChecks"
   | "readCoverageLedgerChoice"
   | "rerunCoverageShardRun"
@@ -4985,6 +4985,19 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
         log("sweep.check_requeue.error", { pr_number: pr.prNumber, check_name: check.name, error });
         const refusal = jobRerunRefusal(error);
         return refusal ? { kind: "deferred", refusal, error } : false;
+      }
+    },
+    // W1-T17350 — the RUN endpoint, sent only for a group that is every failed job of its run's attempt (requeueCheckJobs).
+    rerunRunFailedJobs: (pr, runId, checkNames) => {
+      try {
+        ghRunImpl("gh", ["api", "-X", "POST", `repos/${owner}/${repo}/actions/runs/${runId}/rerun-failed-jobs`]);
+        log("sweep.check_requeue.dispatched", { pr_number: pr.prNumber, check_names: [...checkNames], workflow_run_id: runId });
+        return { kind: "dispatched" };
+      } catch (e) {
+        const error = String((e as Error)?.message ?? e);
+        log("sweep.check_requeue.error", { pr_number: pr.prNumber, check_names: [...checkNames], workflow_run_id: runId, error });
+        const refusal = jobRerunRefusal(error);
+        return refusal ? { kind: "deferred", refusal, error } : { kind: "failed", error };
       }
     },
 
@@ -11500,42 +11513,154 @@ export function deferredRequeueTarget(rollup: RollupCheckEntry[] | undefined, na
 }
 
 type CheckJobRequeue = { kind: JobRequeueOutcome["kind"] | "held"; note?: string; escalate?: string };
+type RequeueCheck = CancelledRequiredCheck | CiFailure;
 
-/** W1-T5920 — one job requeue for runSweep. A previously deferred one waits for its run (a pass
- *  blind to it holds, W1-T5953), re-resolves the current attempt's job, and at the BACKSTOP
- *  escalates once instead. The bounding row is written BEFORE the POST (W1-T1223); a deferral row
- *  after it voids it. */
-async function requeueCheckJob(
-  deps: SweepDeps,
-  pr: OpenPrView,
-  check: CancelledRequiredCheck | CiFailure,
-  deferral: CheckRequeueDeferral | undefined,
+/** W1-T5920 — a previously deferred requeue's gate: it waits for its run (a pass blind to it holds, W1-T5953), re-resolves
+ *  the current attempt's job, and at the BACKSTOP escalates once instead. `check` is the target a POST may now name. */
+function deferredRequeueGate(
+  deps: SweepDeps, pr: OpenPrView, check: RequeueCheck, deferral: CheckRequeueDeferral | undefined,
   rollup: RollupCheckEntry[] | undefined,
-  fields: Record<string, unknown> = {},
-): Promise<CheckJobRequeue> {
-  const append = deps.appendLine ?? appendLedger;
-  const row = { run_id: deps.runId, task_id: pr.taskId ?? "SWEEP", pr_number: pr.prNumber, pr_url: pr.prUrl,
-    head_sha: pr.headSha, check_name: check.name };
-  if (deferral) {
-    const name = `"${check.name}"`;
-    if (deferral.escalated) return { kind: "held", note: `${name} requeue deferred ${deferral.count} times, already escalated` };
-    if (deferral.count >= CHECK_REQUEUE_DEFERRAL_BACKSTOP) {
-      append(deps.ledgerPath, { ...row, pr_url: pr.prUrl, step: CHECK_REQUEUE_DEFERRED_STEP, refusal: deferral.refusal, outcome: "escalated" });
-      const escalate = `GitHub refused the job rerun of ${name} ${deferral.count} times while its run was in flight ` +
-        `(${deferral.refusal}), the BACKSTOP of ${CHECK_REQUEUE_DEFERRAL_BACKSTOP}`;
-      return { kind: "held", note: `${name} requeue deferred ${deferral.count} times — escalated`, escalate };
-    }
-    const target = deferredRequeueTarget(rollup, check.name);
-    if (!target) return { kind: "held", note: `${name} deferred requeue held: this pass cannot see its run` };
-    if (target.runInFlight) return { kind: "held", note: `${name} deferred requeue waits: its run is still in flight` };
-    check = { ...check, jobId: target.jobId ?? check.jobId };
+): { held: CheckJobRequeue } | { check: RequeueCheck } {
+  if (!deferral) return { check };
+  const name = `"${check.name}"`;
+  if (deferral.escalated) return { held: { kind: "held", note: `${name} requeue deferred ${deferral.count} times, already escalated` } };
+  if (deferral.count >= CHECK_REQUEUE_DEFERRAL_BACKSTOP) {
+    (deps.appendLine ?? appendLedger)(deps.ledgerPath, { ...requeueRow(deps, pr, check), pr_url: pr.prUrl, step: CHECK_REQUEUE_DEFERRED_STEP,
+      refusal: deferral.refusal, outcome: "escalated" });
+    const escalate = `GitHub refused the job rerun of ${name} ${deferral.count} times while its run was in flight ` +
+      `(${deferral.refusal}), the BACKSTOP of ${CHECK_REQUEUE_DEFERRAL_BACKSTOP}`;
+    return { held: { kind: "held", note: `${name} requeue deferred ${deferral.count} times — escalated`, escalate } };
   }
+  const target = deferredRequeueTarget(rollup, check.name);
+  if (!target) return { held: { kind: "held", note: `${name} deferred requeue held: this pass cannot see its run` } };
+  if (target.runInFlight) return { held: { kind: "held", note: `${name} deferred requeue waits: its run is still in flight` } };
+  return { check: { ...check, jobId: target.jobId ?? check.jobId } };
+}
+
+const requeueRow = (deps: SweepDeps, pr: OpenPrView, check: RequeueCheck) => ({ run_id: deps.runId, task_id: pr.taskId ?? "SWEEP",
+  pr_number: pr.prNumber, pr_url: pr.prUrl, head_sha: pr.headSha, check_name: check.name });
+
+/** The one job POST: its bounding row BEFORE the call (W1-T1223), a deferral row after it voiding that row (W1-T5920). */
+async function postCheckJobRequeue(deps: SweepDeps, pr: OpenPrView, check: RequeueCheck, fields: Record<string, unknown>):
+  Promise<CheckJobRequeue> {
+  const append = deps.appendLine ?? appendLedger;
+  const row = requeueRow(deps, pr, check);
   append(deps.ledgerPath, { ...row, pr_url: pr.prUrl, step: CHECK_REQUEUE_STEP, ...fields, ...(check.jobId ? { job_id: check.jobId } : {}) });
   const outcome = jobRequeueOutcome(deps.requeueCheck ? await deps.requeueCheck(pr, check) : false);
   if (outcome.kind !== "deferred") return { kind: outcome.kind };
   append(deps.ledgerPath, { ...row, pr_url: pr.prUrl, step: CHECK_REQUEUE_DEFERRED_STEP, job_id: check.jobId, refusal: outcome.refusal,
     outcome: "deferred", error: outcome.error });
   return { kind: "deferred", note: `"${check.name}" requeue deferred (${outcome.refusal})` };
+}
+
+/** W1-T5920 — one job requeue for runSweep: {@link deferredRequeueGate}, then {@link postCheckJobRequeue}. */
+async function requeueCheckJob(
+  deps: SweepDeps,
+  pr: OpenPrView,
+  check: RequeueCheck,
+  deferral: CheckRequeueDeferral | undefined,
+  rollup: RollupCheckEntry[] | undefined,
+  fields: Record<string, unknown> = {},
+): Promise<CheckJobRequeue> {
+  const gated = deferredRequeueGate(deps, pr, check, deferral, rollup);
+  return "held" in gated ? gated.held : postCheckJobRequeue(deps, pr, gated.check, fields);
+}
+
+/** W1-T17350 — one re-queue target of a pass: the check, its deferral record, and its bounding row's extra fields. */
+export interface CheckRequeueTarget {
+  check: RequeueCheck;
+  deferral: CheckRequeueDeferral | undefined;
+  fields?: Record<string, unknown>;
+}
+
+/** W1-T17350 — the attempt a rollup entry names: a posted gate's run-scoped external id (`run:<id>:<attempt>:job:<id>`).
+ *  An Actions check run names none, so its run's entries share the one unread attempt its latest entries hold. */
+function rollupRunAttempt(entry: RollupCheckEntry | undefined): number | undefined {
+  const posted = Number(entry?.externalId?.match(/^run:\d+:(\d+):job:\d+$/)?.[1]);
+  return Number.isSafeInteger(posted) && posted > 0 ? posted : undefined;
+}
+
+/** W1-T17350 — the workflow run and attempt holding `check`'s latest job, read off the fresh rollup: matched by its job id,
+ *  else by its one unresolved entry of that name. Undefined when the rollup is unread or names no run. */
+export function requeueTargetRun(rollup: RollupCheckEntry[] | undefined, check: RequeueCheck):
+  { runId: number; attempt: number | undefined } | undefined {
+  if (!rollup) return undefined;
+  const latest = dedupeRollupByLatestAttempt(rollup);
+  const named = latest.filter((c) => (c.name ?? c.context) === check.name);
+  const unresolved = named.filter((c) => !REQUIRED_CHECK_OK.has(rollupState(c)));
+  const entry = (check.jobId ? named.find((c) => (c.jobId ?? checkJobId(c)) === check.jobId) : undefined) ??
+    (unresolved.length === 1 ? unresolved[0] : named.length === 1 ? named[0] : undefined);
+  const runId = entry ? rollupRunId(entry) : undefined;
+  return runId === undefined ? undefined : { runId, attempt: rollupRunAttempt(entry) };
+}
+
+/** W1-T17350 — the names of every failed job of `runId`'s `attempt` in the fresh rollup's latest entries. */
+export function failedJobNamesOfRun(rollup: RollupCheckEntry[], runId: number, attempt: number | undefined): Set<string> {
+  return new Set(dedupeRollupByLatestAttempt(rollup).filter((c) => rollupRunId(c) === runId &&
+    REQUIRED_CHECK_FAIL.has(rollupState(c)) && rollupRunAttempt(c) === attempt).map((c) => c.name ?? c.context ?? ""));
+}
+
+/**
+ * W1-T17350 — re-queue a pass's targets on ONE PR head, one CI cycle per workflow run rather than one per check. Targets are
+ * grouped by the workflow run and attempt holding their job. A group of two or more that is EVERY failed job of that attempt
+ * is re-run by one `rerun-failed-jobs` request (`rerunRunFailedJobs`): it re-runs no green job, so it re-spends nothing the
+ * per-job route protects. Each check's bounding row is written first; a refusal is one deferral per check. Any other group
+ * goes through each check's own job, and once one job restarts the run every later check of it is HELD — no POST, no
+ * deferral row — since GitHub refuses a job of a running run; the next pass, the run finished, judges it afresh. `restarted`
+ * carries the `${headSha}@${runId}` runs this pass restarted across the pass's several re-queue loops. Results align with
+ * `targets`. Grouping needs the run re-run wired, as {@link buildSweepEffects} always does.
+ */
+export async function requeueCheckJobs(
+  deps: SweepDeps,
+  pr: OpenPrView,
+  targets: readonly CheckRequeueTarget[],
+  rollup: RollupCheckEntry[] | undefined,
+  restarted: Set<string>,
+): Promise<CheckJobRequeue[]> {
+  const results: CheckJobRequeue[] = [];
+  const groups = new Map<string, { index: number; check: RequeueCheck; fields: Record<string, unknown>; runId?: number;
+    attempt?: number }[]>();
+  for (const [index, target] of targets.entries()) {
+    const gated = deferredRequeueGate(deps, pr, target.check, target.deferral, rollup);
+    if ("held" in gated) { results[index] = gated.held; continue; }
+    // A caller wiring no run re-run (a partial deps object) keeps one job POST per check, as before W1-T17350.
+    const run = deps.rerunRunFailedJobs ? requeueTargetRun(rollup, gated.check) : undefined;
+    const key = run === undefined ? `#${index}` : `${run.runId}#${run.attempt ?? "?"}`;
+    groups.set(key, [...groups.get(key) ?? [], { index, check: gated.check, fields: target.fields ?? {}, ...run }]);
+  }
+  const append = deps.appendLine ?? appendLedger;
+  for (const group of groups.values()) {
+    const { runId, attempt } = group[0]!;
+    const runKey = runId === undefined ? undefined : `${pr.headSha}@${runId}`;
+    const names = new Set(group.map((g) => g.check.name));
+    const failed = runId === undefined || !rollup ? undefined : failedJobNamesOfRun(rollup, runId, attempt);
+    const everyFailedJob = failed !== undefined && failed.size === names.size && [...failed].every((n) => names.has(n));
+    if (group.length >= 2 && everyFailedJob && deps.rerunRunFailedJobs && !restarted.has(runKey!)) {
+      for (const { check, fields } of group) {
+        append(deps.ledgerPath, { ...requeueRow(deps, pr, check), pr_url: pr.prUrl, step: CHECK_REQUEUE_STEP, ...fields,
+          ...(check.jobId ? { job_id: check.jobId } : {}), workflow_run_id: runId, rerun_scope: "run-failed-jobs" });
+      }
+      const outcome = jobRequeueOutcome(await deps.rerunRunFailedJobs(pr, runId!, [...names]));
+      if (outcome.kind === "dispatched") restarted.add(runKey!);
+      for (const { index, check } of group) {
+        if (outcome.kind !== "deferred") { results[index] = { kind: outcome.kind, note: `re-ran "${check.name}" with run ${runId}'s ` +
+          `failed jobs${outcome.kind === "failed" ? " (failed)" : ""}` }; continue; }
+        append(deps.ledgerPath, { ...requeueRow(deps, pr, check), pr_url: pr.prUrl, step: CHECK_REQUEUE_DEFERRED_STEP, job_id: check.jobId,
+          refusal: outcome.refusal, outcome: "deferred", error: outcome.error, workflow_run_id: runId, rerun_scope: "run-failed-jobs" });
+        results[index] = { kind: "deferred", note: `"${check.name}" requeue deferred with run ${runId} (${outcome.refusal})` };
+      }
+      continue;
+    }
+    for (const { index, check, fields } of group) {
+      if (runKey !== undefined && restarted.has(runKey)) {
+        results[index] = { kind: "held", note: `"${check.name}" waits on run ${runId}, restarted this pass` };
+        continue;
+      }
+      results[index] = await postCheckJobRequeue(deps, pr, check, fields);
+      if (results[index]!.kind === "dispatched" && runKey !== undefined) restarted.add(runKey);
+    }
+  }
+  return results;
 }
 
 // ── W1-T2204 — MAIN'S OWN CHECK ROLLUP HAS NO READER ─────────────────────────────────────────
@@ -20593,6 +20718,10 @@ export interface SweepDeps {
     pr: OpenPrView,
     check: CancelledRequiredCheck | CiFailure,
   ) => boolean | void | JobRequeueOutcome | Promise<boolean | void | JobRequeueOutcome>;
+  /** W1-T17350 — re-run the failed jobs of ONE workflow run (`POST .../actions/runs/{run_id}/rerun-failed-jobs`), sent only
+   *  when the pass's re-queue targets `checkNames` are EVERY failed job of that run's attempt, so no green job is re-spent. */
+  rerunRunFailedJobs?: (pr: OpenPrView, runId: number, checkNames: readonly string[]) =>
+    boolean | void | JobRequeueOutcome | Promise<boolean | void | JobRequeueOutcome>;
   /** W1-T11294: base recorded on a completed failed workflow run for this PR and head. */
   readFailedRunBase?: (pr: OpenPrView) => Promise<string | undefined>;
   /** W1-T6353: retry failed jobs after a successful ci-log round left the head unchanged. */
@@ -28926,6 +29055,7 @@ async function runSweepPinned(
   // memory across passes. See `requeuedCheckKeysFromLedger`'s own doc.
   const requeuedCheckKeys = requeuedCheckKeysFromLedger(ledgerLines);
   const checkDeferrals = checkRequeueDeferralsFromLedger(ledgerLines); // W1-T5920
+  const restartedRuns = new Set<string>(); // W1-T17350: `${headSha}@${runId}` this pass restarted, across its re-queue loops
   // W1-T3194: one bounded job re-run per `<head>@<check>`, else escalation; the plan-only route shares it (W1-T9932).
   const requeueInfrastructureFailures = async (
     pr: OpenPrView,
@@ -28936,24 +29066,32 @@ async function runSweepPinned(
     const handledNames = new Set<string>();
     const outcomes: string[] = [];
     let escalated = false;
+    // W1-T17350: this pass's targets re-queue together, so one restarted run is never sent a second check's job.
+    const targets = classified.filter(({ failure }, i) => !requeuedCheckKeys.has(`${pr.headSha}@${failure.name}`) &&
+      failure.jobId && classified.findIndex(c => c.failure.name === failure.name) === i);
+    const requeued = await requeueCheckJobs(deps, pr, targets.map(({ failure, signature }) => ({ check: failure,
+      deferral: checkDeferrals.get(`${pr.headSha}@${failure.name}`),
+      fields: { surface: "pr", signature, outcome: "attempting", worker_strike_avoided: true } })), rollup, restartedRuns);
     for (const { failure, signature } of classified) {
       handledNames.add(failure.name);
       const key = `${pr.headSha}@${failure.name}`;
       let outcome: CheckJobRequeue["kind"] | "repeated" | "missing-job-id";
       let reason: string | undefined;
       let note: string | undefined;
-      if (requeuedCheckKeys.has(key)) {
+      const target = targets.findIndex(t => t.failure === failure);
+      if (target >= 0) {
+        ({ kind: outcome, note, escalate: reason } = requeued[target]!);
+        if (outcome === "dispatched" || outcome === "failed") requeuedCheckKeys.add(key);
+        if (outcome === "failed") reason = "the single-job rerun API call failed";
+      } else if (requeuedCheckKeys.has(key)) {
         outcome = "repeated";
         reason = "the same infrastructure signature remained after its one bounded job retry";
       } else if (!failure.jobId) {
         outcome = "missing-job-id";
         reason = "the positively classified failure had no resolvable Actions job id";
       } else {
-        const result = await requeueCheckJob(deps, pr, failure, checkDeferrals.get(key), rollup,
-          { surface: "pr", signature, outcome: "attempting", worker_strike_avoided: true });
-        ({ kind: outcome, note, escalate: reason } = result);
-        if (outcome === "dispatched" || outcome === "failed") requeuedCheckKeys.add(key);
-        if (outcome === "failed") reason = "the single-job rerun API call failed";
+        outcome = "held";
+        note = `"${failure.name}" was already re-queued this pass`;
       }
       const matchedError = ciInfrastructureMatchedError(failure.logTail);
       const failedStep = ciInfrastructureFailedStep(failure.logTail);
@@ -31381,12 +31519,21 @@ async function runSweepPinned(
       const deterministicTimeouts = new Set<string>();
       const outcomes: string[] = [];
       let escalated = false;
-      for (const check of cancelled) {
+      const judge = (check: CancelledRequiredCheck) => {
         const key = `${pr.headSha}@${check.name}`;
         const alreadyRequeued = incidentHolds.fresh.get(key) !== (check.runAttempt ?? null) &&
           (requeuedCheckKeys.has(key) || cancelledCheckAlreadyRequeuedFromSurface(check.runAttempt));
         const decision = cancelledCheckRequeueDecision(alreadyRequeued);
         const signature = deterministicTimeoutSignature(pr.ciFailures?.find(f => f.name === check.name)?.logTail);
+        return { key, decision, signature, requeue: decision.requeue && signature === undefined && deferred === undefined &&
+          confirmsPostedCancellation(check, freshProducers) };
+      };
+      // W1-T17350: every check this pass re-queues goes together, so one restarted run is never sent a second check's job.
+      const targets = cancelled.filter(check => judge(check).requeue);
+      const requeued = await requeueCheckJobs(deps, pr, targets.map(check => ({ check,
+        deferral: checkDeferrals.get(`${pr.headSha}@${check.name}`) })), rollup, restartedRuns);
+      for (const check of cancelled) {
+        const { key, decision, signature } = judge(check);
         if (decision.requeue && signature !== undefined) {
           deterministicTimeouts.add(check.name);
           if (deferred === undefined) appendLine(deps.ledgerPath, {
@@ -31402,7 +31549,7 @@ async function runSweepPinned(
           continue;
         }
         if (decision.requeue) {
-          const result = await requeueCheckJob(deps, pr, check, checkDeferrals.get(key), rollup);
+          const result = requeued[targets.indexOf(check)]!;
           if (result.kind === "dispatched" || result.kind === "failed") requeuedCheckKeys.add(key);
           if (result.escalate && deps.escalateCancelledCheck) {
             await deps.escalateCancelledCheck(pr, check, result.escalate, "requeue-deferral-backstop");
@@ -33907,12 +34054,13 @@ async function runSweepPinned(
               if (soleFlakeScreenRed) {
                 const key = `${pr.headSha}@flake-screen`;
                 if (!requeuedCheckKeys.has(key) && flakeScreenFailure.jobId) {
-                  const result = await requeueCheckJob(deps, pr, flakeScreenFailure, checkDeferrals.get(key), ciGateRollup,
-                    { surface: "pr", owner: "flake-screen", outcome: "attempting", worker_strike_avoided: true });
-                  if (result.kind === "dispatched" || result.kind === "failed") requeuedCheckKeys.add(key);
+                  const [result] = await requeueCheckJobs(deps, pr, [{ check: flakeScreenFailure, deferral: checkDeferrals.get(key),
+                    fields: { surface: "pr", owner: "flake-screen", outcome: "attempting", worker_strike_avoided: true } }],
+                    ciGateRollup, restartedRuns);
+                  if (result!.kind === "dispatched" || result!.kind === "failed") requeuedCheckKeys.add(key);
                   acted = false;
                   standDownReason = `flake-screen failed on ${pr.headSha}; its owner re-ran the failed job` +
-                    (result.note ? ` (${result.note})` : "") + " — no fix strike";
+                    (result!.note ? ` (${result!.note})` : "") + " — no fix strike";
                   break;
                 }
               }
@@ -33928,7 +34076,7 @@ async function runSweepPinned(
                 // W1-T8040: cancelled checks whose own log proves a deterministic ceiling timeout; they stay
                 // genuine failures for the ci-log fix path instead of earning a requeue.
                 const deterministicTimeouts = new Set<string>();
-                for (const check of cancelledChecks) {
+                const judge = (check: CancelledRequiredCheck) => {
                   const key = `${pr.headSha}@${check.name}`;
                   // W1-T2431: OR the ledger-derived reading with the surface-derived one — a re-run
                   // this fleet ledgered, OR one GitHub's `run_attempt` shows already happened (an
@@ -33937,6 +34085,15 @@ async function runSweepPinned(
                     (requeuedCheckKeys.has(key) || cancelledCheckAlreadyRequeuedFromSurface(check.runAttempt));
                   const decision = cancelledCheckRequeueDecision(alreadyRequeued);
                   const timeoutSignature = deterministicTimeoutSignature(ciFailuresForFix.find((f) => f.name === check.name)?.logTail);
+                  const unconfirmed = cancelledPosts.has(check) && (ciGateRollup?.length ?? 0) > 0 && !confirmsPostedCancellation(check, latest);
+                  return { key, decision, timeoutSignature, requeue: decision.requeue && timeoutSignature === undefined && !unconfirmed };
+                };
+                // W1-T17350: every check this pass re-queues goes together, so one restarted run is never sent a second check's job.
+                const targets = cancelledChecks.filter(check => judge(check).requeue);
+                const requeued = await requeueCheckJobs(deps, pr, targets.map(check => ({ check,
+                  deferral: checkDeferrals.get(`${pr.headSha}@${check.name}`) })), ciGateRollup, restartedRuns);
+                for (const check of cancelledChecks) {
+                  const { key, decision, timeoutSignature } = judge(check);
                   if (decision.requeue && timeoutSignature !== undefined) {
                     deterministicTimeouts.add(check.name);
                     appendLine(deps.ledgerPath, {
@@ -33957,9 +34114,9 @@ async function runSweepPinned(
                     continue;
                   }
                   if (decision.requeue) {
-                    // LEDGERED BEFORE THE CALL (inside `requeueCheckJob`). Not dry-run-guarded:
+                    // LEDGERED BEFORE THE CALL (inside `requeueCheckJobs`). Not dry-run-guarded:
                     // reaching this line already proves `acted` was true, which `dryRun` forces false.
-                    const result = await requeueCheckJob(deps, pr, check, checkDeferrals.get(key), ciGateRollup);
+                    const result = requeued[targets.indexOf(check)]!;
                     if (result.kind === "dispatched" || result.kind === "failed") requeuedCheckKeys.add(key);
                     if (result.escalate && deps.escalateCancelledCheck)
                       await deps.escalateCancelledCheck(pr, check, result.escalate, "requeue-deferral-backstop");
@@ -34004,9 +34161,12 @@ async function runSweepPinned(
                 !requeuedCheckKeys.has(`${pr.headSha}@${f.name}`) && checkDeferrals.has(`${pr.headSha}@${f.name}`));
               if (deferredFailures.length > 0) {
                 const notes: string[] = [];
-                for (const failure of deferredFailures) {
+                // W1-T17350: retried together, so one restarted run is never sent a second check's job.
+                const requeued = await requeueCheckJobs(deps, pr, deferredFailures.map(check => ({ check,
+                  deferral: checkDeferrals.get(`${pr.headSha}@${check.name}`) })), ciGateRollup, restartedRuns);
+                for (const [i, failure] of deferredFailures.entries()) {
                   const key = `${pr.headSha}@${failure.name}`;
-                  const result = await requeueCheckJob(deps, pr, failure, checkDeferrals.get(key), ciGateRollup);
+                  const result = requeued[i]!;
                   if (result.kind === "dispatched" || result.kind === "failed") requeuedCheckKeys.add(key);
                   if (result.escalate) await deps.escalate(pr, result.escalate, renderClarificationQuestion(pr, result.escalate, pr.strikeHistory ?? []));
                   notes.push(result.note ?? `${result.kind === "dispatched" ? "re-queued" : "requeue failed for"} "${failure.name}"`);
