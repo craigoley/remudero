@@ -1032,9 +1032,6 @@ function heldTaskFiles(shard: { relPath: string; text: string }, taskId: string,
   return files.map(file => ({ ...file, content: reparkStaleRuling(file.content, file.relPath) }));
 }
 
-/** A line of only YAML or markdown punctuation: it names nothing the plan file says. */
-const LONE_PUNCTUATION_RE = /^[-.[\]{}|>:,?&*!%@`"'#~=]+$/;
-
 /**
  * W1-T14506: the first line a pull request adds to a plan file that can prove the file: not blank, not lone punctuation, and
  * free of " in " (a proof reads `grep: <pattern> in <path>`), escaped as a basic regular expression. Undefined when the file
@@ -1043,7 +1040,8 @@ const LONE_PUNCTUATION_RE = /^[-.[\]{}|>:,?&*!%@`"'#~=]+$/;
 export function proofLineOf(added: readonly string[] | undefined): string | undefined {
   for (const raw of added ?? []) {
     const line = raw.replace(/\r$/, "").trim();
-    if (line === "" || LONE_PUNCTUATION_RE.test(line) || ` ${line} `.includes(" in ") || /[\r\n]/.test(line)) continue;
+    // A line of only YAML or markdown punctuation names nothing the plan file says.
+    if (line === "" || /^[-.[\]{}|>:,?&*!%@`"'#~=]+$/.test(line) ||` ${line} `.includes(" in ") || /[\r\n]/.test(line)) continue;
     return line.replace(/[\\.[\]*^$]/g, "\\$&");
   }
   return undefined;
