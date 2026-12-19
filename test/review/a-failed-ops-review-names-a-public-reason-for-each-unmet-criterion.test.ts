@@ -13,7 +13,8 @@ import { opsReviewCommentBody, runReview, type ReviewCommandHost } from "#src/cl
 import type { Config } from "#src/lib/config.js";
 import { appendLedger } from "#src/lib/ledger.js";
 import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
-import type { AcceptanceCriterion, CriterionVerdict } from "#src/lib/review.js";
+import type { AcceptanceCriterion } from "#src/lib/plan.js";
+import type { CriterionVerdict } from "#src/lib/review.js";
 import { opsPublicUnmetReason, renderReviewEvidenceRecord } from "#src/lib/review-evidence-record.js";
 import { makeTempDir } from "#src/lib/tmp.js";
 import { spawnWorker, type WorkerResult } from "#src/lib/worker.js";
