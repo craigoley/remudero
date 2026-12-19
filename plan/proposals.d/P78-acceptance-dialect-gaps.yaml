@@ -3,6 +3,9 @@
 # The falsifier names the artifact whose arrival would discharge this record (DR-26: an artifact, not a reading);
 # its identifier is a proposed name, so a remedy shipped under another name must update this record.
 # A `unit test:` title that paraphrases its proof grades the same as a missing test.
+# R128: three implement runs were refused at PR open (`base-proof-refused`) only after spending a full run.
+# W1-T14439 and W1-T16675 are `executed_stale`: each proof claims non-regression, so it passes on head and base.
+# W1-T17161's `unit test:` title resolves to no candidate file, and its second run ended no_pr.
 id: P78
 title: 'The acceptance dialect lacks a non-regression form, an in-scope grep target and a resolvable unit-test title'
 status: open

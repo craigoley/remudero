@@ -1,146 +1,47 @@
 # ORIENTATION
 
-_MAINTAINED BY `rmd retro` — regenerated 2026-12-13T22:06:08.495Z. Hand edits are overwritten on the next retro; change MASTER-PLAN.md or plan/tasks.yaml instead, never this file directly._
+_MAINTAINED BY `rmd retro` — regenerated 2026-12-19T05:17:06.801Z. Hand edits are overwritten on the next retro; change MASTER-PLAN.md or plan/tasks.yaml instead, never this file directly._
 
 A fresh Architect session should be able to orient from THIS doc alone plus the plan index —
 not by re-deriving state from the full plan and ledger.
 
 ## Current state
 
-40 run(s) since the last retro marker. Verdicts: {"blocked":2,"blocked_inflight":1,"failed":2,"handed_off":9,"incomplete":12,"merged":12,"no_pr":2}.
+40 run(s) since the last retro marker. Verdicts: {"blocked_git_fetch":1,"failed":4,"handed_off":14,"incomplete":12,"merged":7,"no_pr":2}.
 
 ### Shipped since marker
-- W1-T12890 → https://github.com/craigoley/remudero/pull/22137 (ledger-credited gate-side merge (verdictSource=ledger-credit, matched by pr_url); run observed handed_off)
-- W1-T13398 → https://github.com/craigoley/remudero/pull/22140 (ledger-credited gate-side merge (verdictSource=ledger-credit, matched by pr_url); run observed handed_off)
-- W1-T13405 → https://github.com/craigoley/remudero/pull/22139 (ledger-credited gate-side merge (verdictSource=ledger-credit, matched by pr_url); run observed handed_off)
-- W1-T13465 → https://github.com/craigoley/remudero/pull/22141 (ledger-credited gate-side merge (verdictSource=ledger-credit, matched by pr_url); run observed handed_off)
-- W1-T13525 → https://github.com/craigoley/remudero/pull/22145 (ledger-credited gate-side merge (verdictSource=ledger-credit, matched by pr_url); run observed handed_off)
-- W1-T13800 → https://github.com/craigoley/remudero/pull/22164 (ledger-credited gate-side merge (verdictSource=ledger-credit, matched by pr_url); run observed handed_off)
-- W1-T13819 → https://github.com/craigoley/remudero/pull/22161 (ledger-credited gate-side merge (verdictSource=ledger-credit, matched by pr_url); run observed handed_off)
-- W1-T13847 → https://github.com/craigoley/remudero/pull/22163 (ledger-credited gate-side merge (verdictSource=ledger-credit, matched by pr_url); run observed handed_off)
-- W1-T14257 → https://github.com/craigoley/remudero/pull/22169 (ledger-credited gate-side merge (verdictSource=ledger-credit, matched by pr_url); run observed handed_off)
-- W1-T14275 → https://github.com/craigoley/remudero/pull/22168 (ledger-credited gate-side merge (verdictSource=ledger-credit, matched by pr_url); run observed handed_off)
-- W1-T14379 → https://github.com/craigoley/remudero/pull/22172 (ledger-credited gate-side merge (verdictSource=ledger-credit, matched by pr_url); run observed handed_off)
-- W1-T14560 → https://github.com/craigoley/remudero/pull/22174 (ledger-credited gate-side merge (verdictSource=ledger-credit, matched by pr_url); run observed handed_off)
-- W1-T14792 → https://github.com/craigoley/remudero/pull/22181 (ledger-credited gate-side merge (verdictSource=ledger-credit, matched by pr_url); run observed handed_off)
-- W1-T15143 → https://github.com/craigoley/remudero/pull/22170 (ledger-credited gate-side merge (verdictSource=ledger-credit, matched by pr_url); run observed handed_off)
-- W1-T15144 → https://github.com/craigoley/remudero/pull/22160 (ledger-credited gate-side merge (verdictSource=ledger-credit, matched by pr_url); run observed handed_off)
-- W1-T15249 → https://github.com/craigoley/remudero/pull/22162 (ledger-credited gate-side merge (verdictSource=ledger-credit, matched by pr_url); run observed handed_off)
-- W1-T15264 → https://github.com/craigoley/remudero/pull/22138 (ledger-credited gate-side merge (verdictSource=ledger-credit, matched by pr_url); run observed handed_off)
-- W1-T15684 → https://github.com/craigoley/remudero/pull/22165 (ledger-credited gate-side merge (verdictSource=ledger-credit, matched by pr_url); run observed handed_off)
-- W1-T16764 → https://github.com/craigoley/remudero/pull/22147 (ledger-credited gate-side merge (verdictSource=ledger-credit, matched by pr_url); run observed handed_off)
-- W1-T16777 → https://github.com/craigoley/remudero/pull/22151 (ledger-credited gate-side merge (verdictSource=ledger-credit, matched by pr_url); run observed handed_off)
-
-## W1-T15817 recovered record
-
-Source PR #21921
-
-[Pull request](https://github.com/craigoley/remudero/pull/21921) · [Stored PR body (`body` field)](https://api.github.com/repos/craigoley/remudero/pulls/21921)
-
-### PR #21921 Acceptance block
-
-```text
-Acceptance:
-- From a run's per-turn usage, the pass tags large tool results that stay in context, cache-creation spikes after a gap longer than the cache TTL, preload tokens before the first tool call, and identical file reads, each with estimated tokens and cost at the ledger's price table | unit test: W1-T15817: each named waste pattern is tagged with its tokens and cost
-- The weekly digest reports waste per task class and nothing dispatches, refuses or reroutes on it | unit test: W1-T15817: the waste digest reports per class and never acts
-- invariant:no-usage-is-unmeasured — a run whose transcript carries no per-turn usage is reported as unmeasured, never as zero waste | unit test: W1-T15817: a run with no per-turn usage is unmeasured
-```
-
-- recovered-criterion evidence: W1-T15817: each named waste pattern is tagged with its tokens and cost
-- recovered-criterion evidence: W1-T15817: the waste digest reports per class and never acts
-- recovered-criterion evidence: W1-T15817: a run with no per-turn usage is unmeasured
-
-## W1-T15817 history
-
-W1-T15817 history outcome: NEVER-MERGED — no commit in the available non-shallow history added a `plan/tasks.d/W1-T15817*` shard, including the history of `origin/main`.
-
-Checked on 2026-12-16 at checkout HEAD `3726426f8ab3371ff8683b03b4d185922ac54d62`.
-The local `origin/main` was `ee9db5bd43288696d360ba2ea632eb02f4f8bb06`, three commits
-ahead of HEAD; `git ls-remote origin refs/heads/main` returned that same SHA.
-`git rev-parse --is-shallow-repository` returned `false`. Here, `--all` covers the
-locally available refs; it cannot establish what an unpublished or deleted ref once held.
-
-The shard is absent because the available public history contains no addition of it,
-rather than an addition followed by removal. The implementation did reach main:
-[PR #21921](https://github.com/craigoley/remudero/pull/21921)'s API reports
-`merged: true`, `merged_at: 2026-12-09T02:07:38Z`, and merge commit
-`857476726a71f49bd4c17e835a508e6baa20851e`. Its body carries
-`Remudero-Task: W1-T15817`, but its changed-file list contains only the three files
-below. The later recovery commit `93d985e025db3a69f032197ea5a1caaf82a102c8`
-changed only `docs/ORIENTATION.md`, recovering the acceptance block above.
-Both commits are ancestors of `origin/main`; neither introduced a plan shard.
-The original filing location and the reason a shard was never published cannot be
-settled from these Git and PR records. Task credit is evidence of the implementation's
-merge, not of a public plan filing.
-
-### W1-T15817 git log output
-
-These completed commands produced empty stdout (exit 0):
-
-```sh
-git log --all -- 'plan/tasks.d/W1-T15817*'
-git log origin/main --format='%H %ad %s' --date=iso-strict --grep='W1-T15817' -- plan/
-git log origin/main --format='%H %ad %s' --date=iso-strict -G 'W1-T15817' -- plan/
-```
-
-The first searches shard paths across all available refs. The second filters main's
-plan history by commit message; the third also checks changed content anywhere under
-`plan/`, including the older monolithic plan. Filtering the full plan log separately
-also produced empty stdout (`grep` exit 1; no matching line):
-
-```sh
-git log origin/main --format='%H %ad %s' --date=iso-strict -- plan/ | grep -an -- 'W1-T15817'
-```
-
-Positive controls confirmed that both history queries can find known plan records.
-The all-ref path control returned:
-
-```text
-$ git log --all -3 --format='%H %ad %s' --date=iso-strict -- 'plan/tasks.d/W1-T6153*'
-b2351f1b73096835a513a1c03e0ffe7f5511792c 2026-12-13T02:33:43-05:00 chore(plan): retire W1-T6153, a closed machine record that held the only dispatch lane (#22136)
-33a91208279f30560247cf90dd44dd7381a2d175 2026-12-12T18:20:53-05:00 chore(plan): retire W1-T6153, a closed machine record that held the only dispatch lane
-b49bf32a5dcdeea8c00b85885a67881bb82d653b 2026-10-08T14:32:34+00:00 chore(plan): the plan gardener proposes to retire 1 queued task(s) (#10120)
-```
-
-The `git log origin/main --format='%H %ad %s' --date=iso-strict -G 'W1-T6153' -- plan/`
-content control returned 11 commits, including
-`dc6733383d4c5adeeed2d9783613c95244cb89e1` (2026-11-25, move 53 tasks to the ops catalog).
-These controls establish visibility of plan history, not W1-T15817's filing location.
-
-### PR #21921 file commits
-
-The PR API's complete changed-file list agrees with `git show --name-only` for its
-merge commit:
-
-- `src/lib/digest.ts`
-- `src/lib/token-waste.ts`
-- `test/inbox/a-runs-token-spend-is-attributed-to-named-waste-patterns.test.ts`
-
-`git log --all` over these three paths completed successfully. It shows the
-implementation in merge commit `857476726a71f49bd4c17e835a508e6baa20851e` and worker
-checkpoint `2832253309458a2e5e7db6ee7cdda4d04251e3b9`; the other entries predate this
-work and concern `digest.ts`. Restricting the same query to the implementation window
-returns exactly these two commits and their file changes:
-
-```text
-$ git log --all --since=2026-12-08T00:00:00Z --format='%H %ad %s' --date=iso-strict --name-status -- src/lib/digest.ts src/lib/token-waste.ts test/inbox/a-runs-token-spend-is-attributed-to-named-waste-patterns.test.ts
-857476726a71f49bd4c17e835a508e6baa20851e 2026-12-09T02:07:37+00:00 feat: a run's token spend is attributed to named waste patterns in a report that never… (W1-T15817) (#21921)
-
-M	src/lib/digest.ts
-A	src/lib/token-waste.ts
-A	test/inbox/a-runs-token-spend-is-attributed-to-named-waste-patterns.test.ts
-2832253309458a2e5e7db6ee7cdda4d04251e3b9 2026-12-08T22:12:13+00:00 chore(checkpoint): yield at container recycle
-
-M	src/lib/digest.ts
-A	src/lib/token-waste.ts
-A	test/inbox/a-runs-token-spend-is-attributed-to-named-waste-patterns.test.ts
-```
+- W1-T14120 → https://github.com/craigoley/remudero/pull/22813 (gate-side merge; run ended handed_off)
+- W1-T14465 → https://github.com/craigoley/remudero/pull/22798 (ledger-credited gate-side merge (verdictSource=ledger-credit, matched by pr_url); run observed handed_off)
+- W1-T14469 → https://github.com/craigoley/remudero/pull/22760 (gate-side merge; run ended incomplete)
+- W1-T14480 → https://github.com/craigoley/remudero/pull/22800 (ledger-credited gate-side merge (verdictSource=ledger-credit, matched by pr_url); run observed handed_off)
+- W1-T14509 → https://github.com/craigoley/remudero/pull/22809 (gate-side merge; run ended handed_off)
+- W1-T15613 → https://github.com/craigoley/remudero/pull/22758 (gate-side merge; run ended incomplete)
+- W1-T16445 → https://github.com/craigoley/remudero/pull/22759 (gate-side merge; run ended incomplete)
+- W1-T16959 → https://github.com/craigoley/remudero/pull/22817 (gate-side merge; run ended handed_off)
+- W1-T17113 → https://github.com/craigoley/remudero/pull/22812 (gate-side merge; run ended handed_off)
+- W1-T17122 → https://github.com/craigoley/remudero/pull/22810 (gate-side merge; run ended handed_off)
+- W1-T17314 → https://github.com/craigoley/remudero/pull/22752 (gate-side merge; run ended handed_off)
+- W1-T17318 → https://github.com/craigoley/remudero/pull/22748 (gate-side merge; run ended handed_off)
+- W1-T17323 → https://github.com/craigoley/remudero/pull/22753 (gate-side merge; run ended handed_off)
+- W1-T17378 → https://github.com/craigoley/remudero/pull/22797 (ledger-credited gate-side merge (verdictSource=ledger-credit, matched by pr_url); run observed handed_off)
+- W1-T17386 → https://github.com/craigoley/remudero/pull/22794 (ledger-credited gate-side merge (verdictSource=ledger-credit, matched by pr_url); run observed handed_off)
+- W1-T17388 → https://github.com/craigoley/remudero/pull/22793 (ledger-credited gate-side merge (verdictSource=ledger-credit, matched by pr_url); run observed handed_off)
+- W1-T17389 → https://github.com/craigoley/remudero/pull/22795 (ledger-credited gate-side merge (verdictSource=ledger-credit, matched by pr_url); run observed handed_off)
+- W1-T17408 → https://github.com/craigoley/remudero/pull/22805 (gate-side merge; run ended handed_off)
+- W1-T17409 → https://github.com/craigoley/remudero/pull/22803 (ledger-credited gate-side merge (verdictSource=ledger-credit, matched by pr_url); run observed handed_off)
+- W1-T17410 → https://github.com/craigoley/remudero/pull/22811 (gate-side merge; run ended handed_off)
+- W1-T17413 → https://github.com/craigoley/remudero/pull/22804 (gate-side merge; run ended handed_off)
+- W1-T17414 → https://github.com/craigoley/remudero/pull/22815 (gate-side merge; run ended handed_off)
+- W1-T17419 → https://github.com/craigoley/remudero/pull/22816 (gate-side merge; run ended handed_off)
+- W1-T17422 → https://github.com/craigoley/remudero/pull/22823 (gate-side merge; run ended handed_off)
+- W1-T17424 → https://github.com/craigoley/remudero/pull/22820 (gate-side merge; run ended handed_off)
+- W1-T17429 → https://github.com/craigoley/remudero/pull/22821 (gate-side merge; run ended handed_off)
 
 ## Next runnable task
 
-**W1-T11608** — Console Wreckterra plan recovery aborts with no receipt: 8000 ms browser budget vs 5000 ms upstream write timeout leaves the frozen plan command unreconciled and Resume enabled
+**W1-T12515** — Correct CONSOLE-T172's timeout proofs in a separate plan amendment before retry
 
-- risk: high · depends_on: (none)
+- risk: medium · depends_on: (none)
 
 ## Never-do invariants (MASTER-PLAN §12 Standing rules — extracted verbatim; §12 is authoritative)
 
@@ -455,6 +356,3 @@ A	test/inbox/a-runs-token-spend-is-attributed-to-named-waste-patterns.test.ts
   them against the pairs it appended last time and publish the overlap; a count computed over an
   un-deduplicated credit list states a batch schedule, never work. [RETRO-1789332224777; DR-30;
   P70; 2026-09-13]
-- W1-T15819 was ledger-credited through pull request 21947.
-  - W1-T15819 acceptance criteria: carried by test/plan/a-campaign-fans-one-spec-out-into-one-task-per-managed-repo.test.ts, whose four tests cover selector resolution minus opt-outs, the shadow pass naming shards while filing none, the shadow pass reading the real profile table by default, and the progress projection reporting each repo state.
-  - plan shard absent from this checkout: the T15819 record lookup is answered as already-satisfied; no rebuild and no re-dispatch; the record is reached through git history, not a dispatch path.
