@@ -32,7 +32,7 @@ import {
 } from "./plan.js";
 import { loadPlanIndex, type PlanIndex, type PlanIndexEntry } from "./plan-index.js";
 import { threadPlanPin, threadStrictPlan } from "./thread-plan.js";
-import { readBoardCatalogs, type BoardCatalogContext, type PlanSourceOutcome } from "./serve-plan-reload.js";
+import { readBoardCatalogs, serveBoardCatalogs, type BoardCatalogContext, type PlanSourceOutcome } from "./serve-plan-reload.js";
 import { resolveRepoLayout } from "./repo-layout.js";
 import {
   buildLedgerIndex,
@@ -435,7 +435,8 @@ export function buildFeedbackInboxRoute(deps: PanelGraphDeps, readPlanSnapshot?:
       }
       // The entries and a fresh plan parse come off-thread when serve wired a worker (W1-T4454). Fail-soft:
       // an unreadable plan degrades to no discharge flags, never a 500 over a decoration.
-      const snapshot = readPlanSnapshot?.();
+      const publicSnapshot = readPlanSnapshot?.();
+      const snapshot = publicSnapshot ? panelCatalog(deps, publicSnapshot) : undefined;
       const input = { root: deps.root, planPath: deps.planPath, ...(snapshot ? { taskOrigins: taskOriginsOf(snapshot) } : {}) };
       let projected = deps.projectFeedback ? await deps.projectFeedback(input) : computeFeedbackProjectionSync(input);
       if (!projected.ok) {
@@ -874,7 +875,11 @@ function parseMaxParam(url: URL): { max?: number } | { error: string } {
 /** The one read-model boundary shared by the three console routes W1-T3415 owns. The snapshot
  * travels as a separate read-builder capability, never through the write-route dependency bag. */
 function readPanelPlan(deps: PanelGraphDeps, readPlanSnapshot?: () => Plan): Plan {
-  return readPlanSnapshot?.() ?? loadPlan(deps.planPath);
+  return panelCatalog(deps, readPlanSnapshot?.() ?? loadPlan(deps.planPath));
+}
+
+function panelCatalog(deps: PanelGraphDeps, plan: Plan): Plan {
+  return serveBoardCatalogs({ plan, ledgerPath: deps.ledgerPath })?.plan ?? plan;
 }
 
 function withPlanSource<B extends object>(deps: PanelGraphDeps, body: B): B | (B & { planSource: PlanSourceOutcome }) {
@@ -2461,7 +2466,7 @@ function inboxFingerprint(deps: PanelGraphDeps, state: InboxClassifyState, readP
   let plan: Plan;
   let planKey: string | undefined;
   if (snapshot !== undefined) {
-    plan = snapshot;
+    plan = panelCatalog(deps, snapshot);
   } else {
     planKey = inboxPlanKey(deps);
     const last = state.last;
@@ -2548,7 +2553,7 @@ function freshInboxDecision(deps: PanelGraphDeps, proposalId: string, lapseDecli
     if (age >= 0 && age < INBOX_WRITE_CLASSIFICATION_MAX_AGE_MS && last?.writeKey !== undefined
       && held.result.classifications.some(c => c.proposalId === proposalId)
       && last.writeKey === inboxWriteKey(stampInboxInputs(deps))
-      && (last.planKey === undefined ? last.readPlanSnapshot?.() === last.plan : last.planKey === inboxPlanKey(deps))) {
+      && (last.planKey === undefined ? last.readPlanSnapshot !== undefined && readPanelPlan(deps, last.readPlanSnapshot) === last.plan : last.planKey === inboxPlanKey(deps))) {
       return held.result;
     }
   }
@@ -3629,7 +3634,7 @@ function slowLaneInboxView(slot: InboxSlot, deps: PanelGraphDeps): SlowLaneInbox
     attentionEvidence: persisted.attentionEvidence,
     dismissalAudit: persisted.dismissalAudit,
     mergedTaskIds: shared.mergedTaskIds, projectionIndeterminate: persisted.projectionIndeterminate,
-    plan: () => deps.readPlanSnapshot?.() ?? loadPlan(deps.planPath),
+    plan: () => readPanelPlan(deps, deps.readPlanSnapshot),
     lanes: () => {
       // An operator write moves a lane store and must show at once, so a moved store rebuilds the lanes here, as before.
       const key = inboxLanesKey(join(deps.inboxRoot, "state"));
