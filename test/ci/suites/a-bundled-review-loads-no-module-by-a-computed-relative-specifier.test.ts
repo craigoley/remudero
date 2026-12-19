@@ -24,6 +24,38 @@ const build = requireFromHere(join(REPO_ROOT, "scripts", "build-child-entries.mj
 };
 const esbuild = requireFromHere("esbuild") as typeof import("esbuild");
 
+test("review links the author gate library and never its CLI entry", async () => {
+  const result = await esbuild.build({
+    absWorkingDir: REPO_ROOT, entryPoints: ["src/cli/commands/review.ts"],
+    bundle: true, platform: "node", format: "esm", packages: "external", write: false, metafile: true,
+  });
+  const inputs = result.metafile!.inputs;
+  assert.ok(inputs["scripts/lib/acceptance-author-gate-core.mjs"], "review links the gate core");
+  const imports = inputs["src/cli/commands/review.ts"]!.imports;
+  assert.equal(imports.some((entry) => entry.path === "scripts/acceptance-author-gate.mjs"), false);
+  assert.equal(imports.some((entry) => entry.path === "scripts/lib/ops-scope-tsx-modules.mjs"), false);
+  assert.ok(imports.some(
+    (entry) => entry.path === "scripts/lib/acceptance-author-gate-core.mjs"), "the production caller imports the core");
+});
+
+test("no child-entry bundle links the author gate entry", async () => {
+  assert.ok(build.CHILD_ENTRIES.length > 0, "the production build declares child entries");
+  const linked: string[] = [];
+  for (const entry of build.CHILD_ENTRIES) {
+    const result = await esbuild.build({
+      absWorkingDir: REPO_ROOT, entryPoints: [entry.source],
+      bundle: true, platform: "node", format: "esm", packages: "external", write: false, metafile: true,
+    });
+    const inputs = result.metafile!.inputs;
+    if (inputs["scripts/lib/acceptance-author-gate-core.mjs"] !== undefined) linked.push(entry.name);
+    assert.equal(inputs["scripts/acceptance-author-gate.mjs"], undefined, `${entry.name} links no gate CLI`);
+    assert.equal(inputs["scripts/lib/ops-scope-tsx-modules.mjs"], undefined, `${entry.name} links no tsx loader`);
+    assert.doesNotMatch(result.outputFiles[0]!.text, /\bloadOpsScopeReaderModules\b/, `${entry.name} carries no tsx loader`);
+  }
+  // Not every child runs the gate (check-proof does not); run-task does, so the sweep above saw a real caller.
+  assert.ok(linked.includes("run-task"), `run-task links the gate library; linked: ${linked.join(", ")}`);
+});
+
 /** Each `import(<identifier>)` in a bundle whose identifier is assigned a relative string literal in that bundle. */
 function computedRelativeImports(text: string): string[] {
   const found: string[] = [];
@@ -196,7 +228,7 @@ test("W1-T16054 criterion 1: a TypeScript source loaded through createRequire or
   ]);
 });
 
-test("W1-T16054 criterion 2: data paths and absolute URLs pass, as does every child-entry bundle", async () => {
+test("every child-entry bundle carries no TypeScript require at all — W1-T16054 criterion 2: data paths and absolute URLs pass, as does every child-entry bundle", async () => {
   assert.deepEqual(refusedTypeScriptRequires(`
     const message = 'Unable to run require("./src/lib/feedback.ts")';
     const files = ["./src/lib/feedback.ts", "../src/lib/extensionless"];
@@ -220,6 +252,7 @@ test("W1-T16054 criterion 2: data paths and absolute URLs pass, as does every ch
       assert.deepEqual(computedRelativeImports(text), [],
         `${entry.name}'s bundle resolves these relative to dist/child-entries/ at runtime, where no such module exists`);
       const census = censusTypeScriptRequires(text);
+      assert.deepEqual(census.exempted, [], `${entry.name} needs no exemption`);
       assert.deepEqual(census.refused, [],
         `${entry.name}'s bundle requires TypeScript source, which a bundled child has no loader for`);
       exempted += census.exempted.length;
