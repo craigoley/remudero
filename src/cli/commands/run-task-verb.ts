@@ -640,6 +640,8 @@ export interface RunTaskCommandHost {
     derivedCommit?: { subject: string; reason: string };
     leftEdits?: () => boolean;
     assignmentId?: string;
+    /** W1-T14420: the PR's own anchored Remudero-Task id; the commit carries it, and no worker-reported id overrides it. */
+    prTaskId?: string;
     requireMergeHead?: boolean;
     log: (step: string, extra?: Record<string, unknown>) => void;
     say: (msg: string) => void;

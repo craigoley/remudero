@@ -2696,6 +2696,17 @@ export type FixRungOptions = Parameters<RunTaskCommandHost["runFixRung"]>[0] & {
 
 let readFixEscalationBirths: ReturnType<typeof createEscalationTriageHistoryReader> | undefined;
 
+/** W1-T14420 invariant pr-trailer-is-the-source: the task id a PR's OWN anchored `Remudero-Task:` trailer names — its body
+ *  first, else the messages of the branch's own commits. Exactly one distinct id answers; none or two conflicting ones
+ *  answer `undefined` (nothing is invented). A body that conflicts never falls through to the history. */
+export function prOwnTaskId(body: string, history: readonly string[]): string | undefined {
+  const idsIn = (text: string) => new Set([...text.matchAll(/^Remudero-Task:[ \t]*(\S+)[ \t]*$/gm)].map(match => match[1]!));
+  const fromBody = idsIn(body);
+  if (fromBody.size > 0) return fromBody.size === 1 ? [...fromBody][0] : undefined;
+  const fromHistory = idsIn(history.join("\n"));
+  return fromHistory.size === 1 ? [...fromHistory][0] : undefined;
+}
+
 function recordedFixContract(rows: readonly Record<string, unknown>[], taskId: string, issueUrl: string): string | undefined {
   const birth = rows.findLast(row => row.step === "escalation.issue_opened" && row.task_id === taskId && row.issue_url === issueUrl);
   const revision = (birth?.triage_subject as Partial<Escalation> | undefined)?.recordedContractRevision;
@@ -6366,6 +6377,19 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     // W1-T16028: instrument paths this round's exact STALE-removal judgment admitted; the harness may stage them.
     let admittedInstrumentPaths: readonly string[] = [];
     const fixLeftEdits = () => (deps.worktreeHasUncommittedChanges ?? host.worktreeHasUncommittedChanges)(opts.worktreePath);
+    // W1-T14420: the PR's own anchored Remudero-Task id, read once per rung before any round commit moves the branch;
+    // `undefined` when the PR carries none, two conflicting ones, or the read failed (the failure is logged with its reason).
+    let prTaskIdRead: Promise<string | undefined> | undefined;
+    const readPrTaskId = () => prTaskIdRead ??= (async () => {
+      try {
+        const body = await (deps.fetchPrBody ?? host.fetchPrBodyViaGh)(opts.prUrl);
+        const history = (await hostWorktreeGitAsync(opts.worktreePath, ["log", "--format=%B%x00", "origin/main..HEAD"])).split("\0");
+        return prOwnTaskId(body, history);
+      } catch (error) {
+        deps.log("fix.pr_task_id_unreadable", { task_id: opts.taskId, pr_url: opts.prUrl, reason: String((error as Error)?.message ?? error).slice(0, 500) });
+        return undefined;
+      }
+    })();
     const harnessCommit = async (report: string, options: Pick<Parameters<typeof host.harnessCommitForShellLessWorker>[0], "subjectSource" | "derivedCommit" | "fixOutcome"> = {}, candidate?: { branch: string; base: string }) => {
       const refusal = renameRefusal ?? censusCheck?.refusal?.text;
       if (refusal) {
@@ -6387,6 +6411,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         ...options,
         leftEdits: fixLeftEdits,
         assignmentId: fixResult.selectionAssignmentId,
+        prTaskId: await readPrTaskId(),
         requireMergeHead: currentMergeConflict !== undefined,
         log: deps.log,
         say: deps.say,
@@ -7067,6 +7092,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
             harnessOwnsGit: true, commitCount: 0, ...(opts.guardRoundHead ? { priorHeadSha: commitSha, branch: opts.branch } : {}),
             report: workerTranscript(turnResult), worktreePath: opts.worktreePath, declaredPaths: [...fixDeclaredPaths, ...ownRows],
             acceptance: opts.task.acceptance, admitTests: admitFixTests, assignmentId: turnResult.selectionAssignmentId,
+            prTaskId: await readPrTaskId(),
             derivedCommit: derivedFixCommit(unmet[0]?.claim ?? opts.task.title, opts.prUrl), log: deps.log, say: deps.say,
           });
           const turnHead = (await hostWorktreeGitAsync(opts.worktreePath, ["rev-parse", "HEAD"])).trim();
@@ -7729,6 +7755,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
               harnessOwnsGit: true, commitCount: 0, ...(opts.guardRoundHead ? { priorHeadSha: head, branch: opts.branch } : {}),
               report, worktreePath: opts.worktreePath, declaredPaths: [...fixDeclaredPaths, ...ownRows],
               acceptance: opts.task.acceptance, admitTests: admitFixTests, assignmentId: result.selectionAssignmentId,
+              prTaskId: await readPrTaskId(),
               derivedCommit: derivedFixCommit(unmet[0]?.claim ?? opts.task.title, opts.prUrl), log: deps.log, say: deps.say,
             });
           }
