@@ -107,6 +107,7 @@ import { managedCheckoutInstallEscalation, stagedInstall, type StagedInstallFail
 import { UNTASKED_REVIEW_BUDGET_USD, isPlanOnlyFilingPr, resolveReviewTaskId, reviewStateFromRollup, reviewStatusHistoryFromRest, usesUntaskedReviewMetadata } from "../../lib/tick-read-worker.js";
 import { freshPullRowRead, resolvePullRequestTaskSubject, type PullRequestTaskSubject } from "../../lib/task-dispatch-hold.js";
 import { execWhitelistedProofAsync, memoizeAsyncProofExecutor, type WhitelistedProof } from "../../lib/review.js";
+import { admittedOutsideScope } from "../../lib/review-scope-admission.js";
 
 export interface ReviewCommandHost {
   readonly GIT_UNTRACKED_FILES_ALL: string;
@@ -1794,6 +1795,21 @@ async function opsScopeAtPrMergeBase(taskId: string, headSha: string, headChecko
     .catch(() => /* git and catalog errors can carry private catalog details; unreadable is named by the caller */ ({ outcome: "unreadable" as const }));
 }
 
+/** W1-T17470: the paths of this diff outside the record's plain files: whose edit a merged judge admits, read in the
+ *  head checkout against its merge base with main. An unread merge base admits nothing and says so. */
+async function opsScopeAdmission(files: readonly string[], diffPaths: readonly string[], headSha: string,
+  headCheckoutDir: string | undefined): Promise<{ paths: Set<string>; notes: string[] }> {
+  if (headCheckoutDir === undefined || !diffPaths.some((path) => !files.includes(path))) return { paths: new Set(), notes: [] };
+  const git = (argv: string[], input?: string) => hostWorktreeGitAsync(headCheckoutDir, argv, { input, maxBuffer: 1 << 26 });
+  try {
+    const mergeBase = (await git(["merge-base", "origin/main", headSha])).trim();
+    return await admittedOutsideScope({ files, diffPaths, mergeBase, headSha, git });
+  } catch (error) {
+    // An unread merge base admits nothing: every path is judged by the plain files: filter, as before W1-T17470.
+    return { paths: new Set(), notes: [`scope admission unread: ${String((error as Error)?.message ?? error).slice(0, 200)}`] };
+  }
+}
+
 /** W1-T14974: the gate's refusal of an ops task's diff against `scope`. Only a found record that declares files judges it. */
 function opsScopeRefusal(taskId: string, scope: OpsMergeBaseScope | undefined, diffPaths: readonly string[]): { defect: string; message: string } | undefined {
   return scope?.outcome === "found" && (scope.files?.length ?? 0) > 0 ? gateCanonicalScopeRefusal(taskId, scope, diffPaths, false) : undefined;
@@ -2243,7 +2259,13 @@ export async function runReview(host: ReviewCommandHost, args: {
     ? { outcome: "found", files: task.files } : opsScopeAtMergeBase;
   if (opsScope !== opsScopeAtMergeBase) say(`rmd review: ${task.id} ops record absent at the merge base: its diff is bounded by the record this review judges`);
   if (opsScope !== undefined && opsScope.outcome !== "found") say(`rmd review: ${task.id} scope unenforced: ops record ${opsScope.outcome} at the merge base`);
-  const canonicalScopeRefusal = opsScopeRefusal(task.id, opsScope, diffPaths);
+  // W1-T17470: a path outside the plain files: leaves the check only when a merged judge admits its edit; each note says why.
+  const scopeAdmission = opsScope?.outcome === "found" && (opsScope.files?.length ?? 0) > 0
+    ? await decisionStep("ops-scope-admission", () => opsScopeAdmission(opsScope.files!, diffPaths, headSha, args.headCheckoutDir)) : undefined;
+  for (const note of scopeAdmission?.notes ?? []) say(`rmd review: ${task.id} ${note}`);
+  const admittedPaths: ReadonlySet<string> = scopeAdmission?.paths ?? new Set();
+  const judgedPaths = diffPaths.filter((path) => !admittedPaths.has(path));
+  const canonicalScopeRefusal = judgedPaths.length === 0 ? undefined : opsScopeRefusal(task.id, opsScope, judgedPaths);
   const criteria = task.acceptance ?? [];
   const taskIdEvidence = await decisionStep("task-id-evidence", () => reviewTaskIdEvidenceAsync(diff, args.headRefName, args.headCheckoutDir,
     args.reservationHomeDir && args.headCheckoutDir ? satelliteReservationRead(args.headCheckoutDir, args.reservationHomeDir) : undefined));
