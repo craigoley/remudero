@@ -13,7 +13,7 @@ import fs from "node:fs";
 import { hostname } from "node:os";
 import { basename, dirname, extname, join, resolve as resolvePath } from "node:path";
 import type { MergedResolver, Plan, Task } from "./plan.js";
-import { isPlacedTestPath, missingDeclaredPaths, placementImports, placementSubsystemMap, parseTasksFromYaml, PlanError, RETIREMENT_REASONS, TASK_TYPES, unmetDependencies } from "./plan.js";
+import { isPlacedTestPath, missingDeclaredPaths, placementImports, placementSubsystemMap, parseTasksFromYaml, PlanError, RETIREMENT_REASONS, TASK_TYPES, unmetDependencies, loadPlanAtRefAsync, type PlanBlobCache } from "./plan.js";
 import { declaresDesignInvariant, designContractChanged, designCreatedPaths, lintPlan, lintTask, MINTED_TASK_ID_RE, promoteIntroducedPlanOnlyDiagnostics, type LintOpts, type LintViolation } from "./task-linter.js";
 import { DUPLICATE_SLUG_SHINGLE_K, literalTestTitlesIn } from "./task-linter.js";
 import { bestNearDuplicate, DEFAULT_DUPLICATE_CUTOFF, type DuplicateCorpusEntry } from "./knowledge-dedup.js";
@@ -1768,6 +1768,32 @@ export class PlanProjectionError extends RmdError {
  *  question. The worker keeps Read/Grep/Glob, so a task it wants in full is one tool call away. */
 export const PLAN_PROJECTION_FIELDS = ["title", "status", "type", "depends_on"] as const;
 
+export type DraftPlan = string | Pick<Plan, "tasks">;
+
+let draftPlanTextMemo: { text: string; rows: unknown } | undefined;
+let draftPlanTextParses = 0;
+
+export function draftPlanTextParseCount(): number { return draftPlanTextParses; }
+
+/** Text callers share one bounded parse; production batches already hold the loaded tasks. */
+function draftPlanRows(plan: DraftPlan): unknown {
+  if (typeof plan !== "string") return plan.tasks;
+  if (draftPlanTextMemo?.text === plan) return draftPlanTextMemo.rows;
+  draftPlanTextParses++;
+  const rows: unknown = parseYaml(plan);
+  draftPlanTextMemo = { text: plan, rows };
+  return rows;
+}
+
+/** A lane is a clean HEAD checkout. Await its blobs and share the ref reader's content cache across lanes. */
+export async function readDraftPlan(worktreePath: string, cache?: PlanBlobCache): Promise<Plan> {
+  const plan = await loadPlanAtRefAsync(worktreePath, "plan/tasks.yaml", "HEAD", undefined, undefined, cache);
+  // Parked prompts serialize the task, including provenance. Match loadPlan's checkout labels while
+  // leaving the ref reader's cached rows untouched for the next lane at a different path.
+  const tasks = plan.tasks.map(task => ({ ...task, sourcePath: join(worktreePath, task.sourcePath!.slice("HEAD:".length)) }));
+  return { tasks, byId: new Map(tasks.map(task => [task.id, task])) };
+}
+
 /**
  * Project plan/tasks.yaml down to what grounds a `depends_on` field.
  *
@@ -1942,10 +1968,10 @@ function relintPromptFragment(relintPrompt: string): string | undefined {
 
 const RELINT_FRAGMENT_LABEL = "\nThe fragment you must fix:\n";
 
-function projectPlanRows(planText: string): ProjectedPlanRow[] {
+function projectPlanRows(plan: DraftPlan): ProjectedPlanRow[] {
   let parsed: unknown;
   try {
-    parsed = parseYaml(planText);
+    parsed = draftPlanRows(plan);
   } catch (error) {
     throw new PlanProjectionError(`the plan is not parseable YAML (${error instanceof Error ? error.message : String(error)})`);
   }
@@ -2008,7 +2034,7 @@ export function inboxDraftExampleFragmentYaml(): string {
   ].join("\n");
 }
 
-export function inboxDraftPrompt(proposal: Proposal, currentPlanText: string, runId: string,
+export function inboxDraftPrompt(proposal: Proposal, currentPlanText: DraftPlan, runId: string,
   planIndex: PlanDependsOnIndex = dependsOnIndexFor(proposal, projectPlanRows(currentPlanText))): string {
   const parked = parkedProposalTask(proposal.id, currentPlanText);
   // W1-T194: retraction is STRUCTURAL — a retracted round is omitted entirely, never summarised. Numbering stays
@@ -2243,17 +2269,17 @@ function isReleasableTask(task: { verify?: unknown; status?: unknown; dispatch_h
   return task?.verify === "human" && task.status === "queued" && task.dispatch_hold !== true;
 }
 
-function parkedProposalTask(proposalId: string, planText: string): Record<string, unknown> | undefined {
+function parkedProposalTask(proposalId: string, plan: DraftPlan): Record<string, unknown> | undefined {
   const id = parkedProposalTaskId(proposalId);
   if (!id) return undefined;
-  const rows: unknown = parseYaml(planText);
+  const rows = draftPlanRows(plan);
   if (!Array.isArray(rows)) return undefined;
   const task = rows.find((row) => row?.id === id);
   return isReleasableTask(task) ? task : undefined;
 }
 
 /** Parse a validated RELEASE or the last FRAGMENT/STAMP pair; malformed fences throw into the rung's isolation. */
-export function parseDraftedCandidate(text: string, proposal?: Proposal, currentPlanText?: string): ParsedDraft | null {
+export function parseDraftedCandidate(text: string, proposal?: Proposal, currentPlanText?: DraftPlan): ParsedDraft | null {
   const releases = [...text.matchAll(/^RELEASE:[ \t]*([^\s]+)[ \t]*\r?$/gm)];
   if (releases.length > 0) {
     const task = proposal && currentPlanText ? parkedProposalTask(proposal.id, currentPlanText) : undefined;
@@ -3121,7 +3147,7 @@ function draftHasPaidCashWork(result: WorkerResult): boolean {
 
 /** Independent proposals run concurrently up to {@link DAEMON_DRAFT_BATCH_CAP}. Each proposal's
  *  projection, spawn and parse failures are caught within that proposal. */
-export async function runDraftRung(toDraft: Proposal[], currentPlanText: string, deps: DraftRungDeps, runId: string): Promise<DraftRungOutcome[]> {
+export async function runDraftRung(toDraft: Proposal[], currentPlanText: DraftPlan, deps: DraftRungDeps, runId: string): Promise<DraftRungOutcome[]> {
   const captured = toDraft.map(proposal => ({ proposal: structuredClone(proposal),
     snapshot: deps.causalScope ? captureInboxDraftSnapshot(proposal, deps.causalScope) : undefined }));
   let planRows: ProjectedPlanRow[] | undefined;
@@ -3151,7 +3177,7 @@ export async function runDraftRung(toDraft: Proposal[], currentPlanText: string,
     let lastWorker: DraftWorkerResult | undefined;
     let lastRequestedModel: string | null = null;
     try {
-      // The plan is parsed once per rung; each proposal keeps the landed tasks its own text names.
+      // Project the loaded rows once per rung; each proposal keeps the landed tasks its own text names.
       const rows = planRows ??= projectPlanRows(currentPlanText);
       const planIndex = draftPlanIndexFromRows(proposal, rows, deps.indexMode, deps.topK);
       const planIndexChars = planIndex.text.length;
