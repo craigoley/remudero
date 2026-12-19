@@ -8,7 +8,7 @@
  * filing every repo reads `would-file`; the latest such row only dates the last pass. A repo the campaign does not
  * select, or has opted out, never appears.
  */
-import { repoKey, resolveCampaignRepos, type CampaignRecord } from "./campaigns.js";
+import { CAMPAIGN_SHARD_EVENTS, repoKey, resolveCampaignRepos, type CampaignRecord, type CampaignShardEvent } from "./campaigns.js";
 import type { ManagedRepo } from "./managed-repos.js";
 
 export type CampaignRepoState = "would-file" | "filed" | "pr-open" | "merged" | "refused";
@@ -28,9 +28,18 @@ export interface CampaignProgress {
   lastShadowPassAt?: string;
 }
 
-const EVENT_STATE: Readonly<Record<string, CampaignRepoState>> = {
+/** The closed vocabulary of `campaign.shard` events, declared in campaigns.ts (the writer's module, so there is no import
+ *  cycle) and exported here as the one list the writer validates against and the projection reads. */
+export { CAMPAIGN_SHARD_EVENTS, type CampaignShardEvent };
+
+const STATE_OF: Readonly<Record<CampaignShardEvent, CampaignRepoState>> = {
   filed: "filed", pr_open: "pr-open", merged: "merged", refused: "refused",
 };
+
+/** Derived from {@link CAMPAIGN_SHARD_EVENTS}, never a second list; an event outside it has no entry. */
+const EVENT_STATE: Readonly<Record<string, CampaignRepoState>> = Object.fromEntries(
+  CAMPAIGN_SHARD_EVENTS.map((event) => [event, STATE_OF[event]]),
+);
 
 type Row = Record<string, unknown>;
 
