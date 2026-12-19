@@ -1810,6 +1810,45 @@ export function isOpsPullRequestWatchRow(line: string): boolean {
   } catch (error) { void error; return false; /* a torn line is not the watch's row */ }
 }
 
+/**
+ * W1-T17058: what `runLedgerCompaction` returns for a pass whose report had `sourceCount` 0. It is a
+ * `LedgerCompactionOutcome` (all zero/empty) so existing callers read it unchanged, plus the report's own
+ * reason and counts for the `ledger_compaction.nothing_eligible` row. `reportReason` is the REPORT's
+ * no-reduction/unprofitable reason, kept apart from the firing `reason` the row already carries.
+ */
+export interface LedgerCompactionNothingCompacted extends LedgerCompactionOutcome {
+  sourceCount: 0;
+  reportReason?: string;
+  eligibleCount?: number;
+  sizeSkippedCount?: number;
+  retiredBytes?: number;
+  rereadBytes?: number;
+  digestHolders?: number;
+}
+
+/**
+ * W1-T17058: the zero-source outcome for a valid `rmd ledger-compact` report (already checked by the caller to carry
+ * integer `rowsWritten`/`duplicatesCollapsed`, a string `archiveName` and `sourceCount` 0). Each optional field is kept
+ * only when the report holds it as a valid count, so a report that omits one adds nothing to the row.
+ */
+export function ledgerCompactionNothingCompacted(report: Record<string, unknown>): LedgerCompactionNothingCompacted {
+  const count = (value: unknown): value is number => Number.isSafeInteger(value) && (value as number) >= 0;
+  const nothing: LedgerCompactionNothingCompacted = {
+    sourceCount: 0,
+    rowsWritten: report.rowsWritten as number,
+    duplicatesCollapsed: report.duplicatesCollapsed as number,
+    archiveName: report.archiveName as string,
+    // reportFor omits sizeSkippedCount at 0, exactly as ledgerCompactionNothingEligible reads it.
+    sizeSkippedCount: count(report.sizeSkippedCount) ? report.sizeSkippedCount : 0,
+  };
+  if (count(report.eligibleCount)) nothing.eligibleCount = report.eligibleCount;
+  if (typeof report.reason === "string") nothing.reportReason = report.reason;
+  if (count(report.retiredBytes)) nothing.retiredBytes = report.retiredBytes;
+  if (count(report.rereadBytes)) nothing.rereadBytes = report.rereadBytes;
+  if (count(report.digestHolders)) nothing.digestHolders = report.digestHolders;
+  return nothing;
+}
+
 export interface DaemonDeps {
   /** Immutable identity of the code loaded at boot, independent of later checkout changes. */
   loadedCodeSha?: string;
@@ -2820,11 +2859,26 @@ function dispatchSelectionTiming(
       if (log === undefined || limit <= 0) return { isMerged, opts, finish: () => {} };
       const started = clock.now();
       const before = measuredMs;
+      // W1-T14419: an inline eligibility guard is timed under its own name. A wrapped probe that runs INSIDE it (the
+      // dependency walk reads `isMerged`) is already in `measuredMs`, so it is taken out of the guard's own ms and no
+      // time is counted twice. Observation only: the guard's value is returned untouched.
+      const guard = <T>(name: string, check: () => T): T => {
+        const guardStarted = clock.now();
+        const nestedBefore = measuredMs;
+        try {
+          return check();
+        } finally {
+          const ms = Math.max(0, elapsed(guardStarted) - (measuredMs - nestedBefore));
+          probeMs[name] = (probeMs[name] ?? 0) + ms;
+          measuredMs += ms;
+        }
+      };
       return {
         isMerged: (id: string) => probe("isMerged", () => isMerged(id)),
         opts: {
           ...opts,
           beginSelectionPass: wrap("beginSelectionPass", opts.beginSelectionPass),
+          timeGuard: guard,
           isCreditIndeterminate: wrap("isCreditIndeterminate", opts.isCreditIndeterminate),
           isIndependentFailureBlocked: wrap("isIndependentFailureBlocked", opts.isIndependentFailureBlocked),
           inputAnswer: wrap("inputAnswer", opts.inputAnswer),
@@ -2841,7 +2895,7 @@ function dispatchSelectionTiming(
         finish() {
           // A positive-limit walk checks every plan task, including those declined or already merged.
           candidatesExamined = plan.tasks.length;
-          // The shared selector's inline guards and packing have no probe hook at the daemon boundary.
+          // W1-T14419: the named inline guards are in `measuredMs`; packing (packDisjointFirst) has no probe and stays here.
           probeMs.selector_unattributed = Math.max(0, elapsed(started) - (measuredMs - before));
         },
       };
@@ -8698,8 +8752,18 @@ export async function runDaemon(
           ledgerCompaction = (async () => {
             try {
               const outcome = await compact();
-              if (outcome === undefined) {
-                log("ledger_compaction.nothing_eligible", { reason });
+              if (outcome === undefined || outcome.sourceCount === 0) {
+                // W1-T17058: the zero-source report's own reason and counts ride beside the firing reason.
+                const report = outcome as LedgerCompactionNothingCompacted | undefined;
+                log("ledger_compaction.nothing_eligible", {
+                  reason,
+                  ...(report?.reportReason === undefined ? {} : { reportReason: report.reportReason }),
+                  ...(report?.eligibleCount === undefined ? {} : { eligibleCount: report.eligibleCount }),
+                  ...(report?.sizeSkippedCount === undefined ? {} : { sizeSkippedCount: report.sizeSkippedCount }),
+                  ...(report?.retiredBytes === undefined ? {} : { retiredBytes: report.retiredBytes }),
+                  ...(report?.rereadBytes === undefined ? {} : { rereadBytes: report.rereadBytes }),
+                  ...(report?.digestHolders === undefined ? {} : { digestHolders: report.digestHolders }),
+                });
               } else {
                 log("ledger_compaction.ran", {
                   reason,
