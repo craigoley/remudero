@@ -934,7 +934,7 @@ export function parseTasksFromYaml(
   onDuplicate?: (id: string) => void,
   yamlOptions: Pick<DocumentOptions, "logLevel"> = {},
   dependencyMode: "strict" | "preserve-external" = "strict",
-  verifyReading: VerifyReading = "keep-raw",
+  verifyReading: VerifyReading = "refuse",
 ): Task[] {
   let raw: unknown;
   try {
@@ -958,7 +958,8 @@ export function parseTasksFromYaml(
     const verify = (e.verify ?? "auto") as Task["verify"];
     if (verifyReading === "refuse" && !TASK_VERIFY_MODES.includes(verify)) {
       const kind = Array.isArray(verify) ? "list" : typeof verify === "object" ? "mapping" : typeof verify;
-      throw new PlanError(`task ${id}: invalid verify ${kind} (must be ${TASK_VERIFY_MODES.join("|")})`);
+      const value = typeof verify === "object" ? kind : `${kind} ${typeof verify === "string" ? JSON.stringify(verify) : String(verify)}`;
+      throw new PlanError(`task ${id}: invalid verify ${value} (must be ${TASK_VERIFY_MODES.join("|")})`);
     }
     const status = (e.status ?? "queued") as TaskStatus;
     if (!TASK_STATUSES.includes(status)) {
@@ -1178,7 +1179,8 @@ export function loadPlan(
   verify: VerifyReading = "refuse",
 ): Plan {
   return verify === "keep-raw"
-    ? readMergedPlan(path, io, shardDir, undefined, undefined, parseTasksFromYaml)
+    ? readMergedPlan(path, io, shardDir, undefined, undefined,
+      (text, label, onDuplicate) => parseTasksFromYaml(text, label, onDuplicate, {}, "strict", "keep-raw"))
     : readMergedPlanReusingParses(path, io, shardDir);
 }
 
