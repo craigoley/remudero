@@ -137,13 +137,13 @@ test("W1-T17385 criterion 1: in this process, the listener writes its row and a 
   assert.equal(installUncaughtExceptionLedger({ step: CLI_UNCAUGHT_EXCEPTION_STEP, ledgerPath: () => ledger }), false);
   assert.equal(process.listenerCount("uncaughtExceptionMonitor"), before + 1);
   // Emitting the monitor event only calls its listeners: this process does not end.
-  process.emit("uncaughtExceptionMonitor", new Error("fixture in-process"), "uncaughtException");
+  (process as NodeJS.EventEmitter).emit("uncaughtExceptionMonitor", new Error("fixture in-process"), "uncaughtException");
   const row = rowsOf(ledger).find((r) => r.step === CLI_UNCAUGHT_EXCEPTION_STEP);
   assert.equal(row?.error, "fixture in-process");
   ledger = join(dir, "a-regular-file", "ledger.ndjson");
   const said: string[] = [];
   t.mock.method(process.stderr, "write", (chunk: string) => { said.push(String(chunk)); return true; });
-  assert.doesNotThrow(() => process.emit("uncaughtExceptionMonitor", new Error("fixture"), "uncaughtException"));
+  assert.doesNotThrow(() => (process as NodeJS.EventEmitter).emit("uncaughtExceptionMonitor", new Error("fixture"), "uncaughtException"));
   t.mock.restoreAll();
   assert.equal(said.length, 1);
   assert.match(said[0]!, /not ledgered -- E[A-Z]+: /);
