@@ -157,3 +157,60 @@ export function campaignShadowPass(campaign: CampaignRecord, deps: CampaignShado
   });
   return { campaignId: campaign.id, shards, optedOut, digest, filed: 0 };
 }
+
+/** The closed vocabulary of `campaign.shard` events; campaign-progress.ts re-exports it and derives its state map from it. */
+export const CAMPAIGN_SHARD_EVENTS = ["filed", "pr_open", "merged", "refused"] as const;
+export type CampaignShardEvent = (typeof CAMPAIGN_SHARD_EVENTS)[number];
+
+export interface CampaignShardEventInput {
+  /** `owner/repo` of a repo the campaign selects. */
+  repo: string;
+  /** One of {@link CAMPAIGN_SHARD_EVENTS}. */
+  event: string;
+  /** Required, non-empty, when `event` is `refused`. */
+  reason?: string;
+}
+
+export interface CampaignShardEventPorts {
+  /** The state root whose live ledger under `state/` takes the row. */
+  root: string;
+  managed?: readonly ManagedRepo[];
+  append?: (path: string, line: LedgerLine) => void;
+  clock?: Clock;
+}
+
+/**
+ * The one writer of a `campaign.shard` row: the row {@link campaignProgress} reads back as that repo's state. It throws
+ * BEFORE any append when the event is outside the closed vocabulary, when the campaign does not select the repo (or the
+ * repo is opted out), or when a `refused` event carries no non-empty reason. It never writes a shadow-pass row.
+ */
+export function appendCampaignShardEvent(
+  campaign: CampaignRecord,
+  deps: CampaignShardEventPorts,
+  input: CampaignShardEventInput,
+): LedgerLine {
+  const { repo, event, reason } = input;
+  if (!(CAMPAIGN_SHARD_EVENTS as readonly string[]).includes(event)) {
+    throw new Error(`campaign ${campaign.id}: shard event "${event}" is not one of ${CAMPAIGN_SHARD_EVENTS.join(", ")}`);
+  }
+  const managed = deps.managed ?? loadManagedRepos(deps.root);
+  if (!resolveCampaignRepos(campaign, managed).repos.map(repoKey).includes(repo)) {
+    throw new Error(`campaign ${campaign.id}: repo ${repo} is not selected by the campaign, or is opted out`);
+  }
+  if (event === "refused" && (typeof reason !== "string" || reason.trim() === "")) {
+    throw new Error(`campaign ${campaign.id}: a refused shard event for ${repo} needs a non-empty reason`);
+  }
+  const append = deps.append ?? ((path: string, line: LedgerLine) => appendLedger(path, line));
+  const at = (deps.clock ?? systemClock).now();
+  const row: LedgerLine = {
+    run_id: `campaign-${campaign.id}-${at}`,
+    task_id: `campaign:${campaign.id}`,
+    step: "campaign.shard",
+    campaign_id: campaign.id,
+    repo,
+    event,
+    ...(reason !== undefined ? { reason } : {}),
+  };
+  append(join(deps.root, "state", LEDGER_FILENAME), row);
+  return row;
+}
