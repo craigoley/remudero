@@ -206,6 +206,12 @@ export interface ParkedPrHost {
   /** W1-T13047: the paths the pull request adds or changes, for a plan filing rebuilt from the pull request itself. */
   readPrFiles?(prUrl: string): Promise<readonly string[]>;
   /**
+   * W1-T14506: the lines the pull request adds, per file path (GitHub's pull files endpoint carries each file's patch). A
+   * file whose patch GitHub withholds is absent or maps to no line. The held plan rebuild proves a plan file with no task
+   * id by one of these lines; a host that cannot read them, or that throws, leaves the `grep: .` proof of W1-T14454.
+   */
+  readPrAddedLines?(prUrl: string): Promise<Readonly<Record<string, readonly string[]>>>;
+  /**
    * W1-T13944: the held follow-ups on the plan of origin/main of `target` and in the task-files landing queue; the
    * daemon's own plans add one only for a task and criterion neither of those holds.
    */
@@ -715,8 +721,17 @@ export async function takeParkedPrRemedy(pr: ParkedPrSubject, decision: ParkedPr
       return { remedy: decision.remedy, unchanged: true, reason: `the ${decision.remedy} remedy was refused by the plan preflight ` +
         `(${last.refusal_checks.map(String).join(", ")}) at this head, task file and criteria, so it is not tried again (W1-T13830)` };
     }
+    // W1-T14506: the lines the pull request adds, read once per pass; any failure leaves W1-T14454's `grep: .` proof.
+    let addedLines: Readonly<Record<string, readonly string[]>> = {};
+    if (fromPr && host.readPrAddedLines !== undefined) {
+      try { addedLines = await host.readPrAddedLines(pr.prUrl); } catch {
+        // deliberate: an unreadable patch only costs the rebuild its content proof, never the rebuild itself; every plan file
+        // with no task id then keeps the `grep: .` proof of W1-T14454, and the next pass reads the patch again.
+        addedLines = {};
+      }
+    }
     const draftFiles = (id: string) => read?.outcome === "read" ? heldTaskFiles(read.shard, pr.taskId!, id, moving, pr, ctx)
-      : heldPlanRebuildFiles(id, moving, pr, ctx);
+      : heldPlanRebuildFiles(id, moving, pr, ctx, addedLines);
     const drafts = draftFiles(DRAFT_TASK_ID);
     // W1-T14042, invariant:no-refused-draft: the drafts meet the plan linter's invariant rule before an id is reserved.
     const violations = read?.outcome === "read" ? draftInvariantViolations(drafts, read.shard, pr.taskId!, target.owner) : [];
@@ -1018,14 +1033,31 @@ function heldTaskFiles(shard: { relPath: string; text: string }, taskId: string,
 }
 
 /**
+ * W1-T14506: the first line a pull request adds to a plan file that can prove the file: not blank, not lone punctuation, and
+ * free of " in " (a proof reads `grep: <pattern> in <path>`), escaped as a basic regular expression. Undefined when the file
+ * adds no such line, and the caller keeps `.`. PURE.
+ */
+export function proofLineOf(added: readonly string[] | undefined): string | undefined {
+  for (const raw of added ?? []) {
+    const line = raw.replace(/\r$/, "").trim();
+    // A line of only YAML or markdown punctuation names nothing the plan file says.
+    if (line === "" || /^[-.[\]{}|>:,?&*!%@`"'#~=]+$/.test(line) ||` ${line} `.includes(" in ") || /[\r\n]/.test(line)) continue;
+    return line.replace(/[\\.[\]*^$]/g, "\\$&");
+  }
+  return undefined;
+}
+
+/**
  * W1-T13047: the held rebuild of a plan filing whose task file cannot be read. Its files are the plan files the pull
  * request adds or changes, and its rationale carries the red gates, the refusal and the plan files' paths.
  * W1-T14454: the record carries the verify and risk keys the ops gate requires, and every proof is a `grep:` proof. The
  * sweep knows the pull request's plan paths, not their content, so a path with no task id is proven by `grep: .`: the
  * file is there and not empty once the rebuild lands it.
+ * W1-T14506: when the host reads the lines the pull request adds, a path with no task id is proven by one of them instead
+ * (proofLineOf), the line the rebuilt file must carry; `grep: .` stays for a file whose added lines are unread or unusable.
  */
-function heldPlanRebuildFiles(heldTaskId: string, decision: ParkedPrDecision, pr: ParkedPrSubject, ctx: ParkedPrContext):
-  TaskFileInput[] {
+function heldPlanRebuildFiles(heldTaskId: string, decision: ParkedPrDecision, pr: ParkedPrSubject, ctx: ParkedPrContext,
+  addedLines: Readonly<Record<string, readonly string[]>> = {}): TaskFileInput[] {
   const files = [...new Set(pr.planFiles ?? [])].sort();
   const repo = /github\.com\/[^/]+\/([^/]+)\/pull\//.exec(pr.prUrl)?.[1] ?? "remudero";
   const title = `Rebuild the plan filing of pull request ${pr.prNumber}`;
@@ -1034,7 +1066,7 @@ function heldPlanRebuildFiles(heldTaskId: string, decision: ParkedPrDecision, pr
   const acceptance = files.map(path => {
     const id = /\/tasks\.d\/(W\d+-T\d+)-/.exec(path)?.[1];
     return { claim: `${path} carries the plan change of ${pr.prUrl}, and the plan gates pass on it`,
-      proof: id === undefined ? `grep: . in ${path}` : `grep: id: ${id} in ${path}` };
+      proof: id !== undefined ? `grep: id: ${id} in ${path}` : `grep: ${proofLineOf(addedLines[path]) ?? "."} in ${path}` };
   });
   // verify: auto releases nothing: the unanswered needs_input question holds the rebuild for the operator.
   const risk = Object.assign(new Scalar("medium"), { comment: " a held rebuild of a plan filing the sweep closed (W1-T13047)" });
