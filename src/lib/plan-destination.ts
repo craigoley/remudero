@@ -169,7 +169,7 @@ export function registryEscalationRoute(code: string, read: EscalationRegistryRe
     text = read();
   } catch (error) {
     const errno = (error as NodeJS.ErrnoException | undefined)?.code;
-    return unreadable(typeof errno === "string" ? errno : "error");
+    return { outcome: "unfiled", reason: `escalation-registry-unreadable: ${typeof errno === "string" ? errno : "error"}` };
   }
   if (text === undefined) return undefined;
   try {
@@ -177,7 +177,7 @@ export function registryEscalationRoute(code: string, read: EscalationRegistryRe
     if (found.outcome === "none") return undefined;
     return found.outcome === "named" ? { outcome: "named", repository: found.repository, checkPrivate: true } : unreadable(found.reason);
   } catch (error) {
-    return unreadable(error instanceof InstanceRegistryError ? error.code : "error");
+    return { outcome: "unfiled", reason: `escalation-registry-unreadable: ${error instanceof InstanceRegistryError ? error.code : "error"}` };
   }
 }
 
@@ -195,6 +195,12 @@ function privacyRefusal(repository: string, answer: string): string | undefined 
   return verdict === "false" ? "escalation-repository-public" : "escalation-repository-visibility-unreadable";
 }
 
+/** The unreadable-visibility reason, with the error's code when it has one; the message can name a private repository. */
+function unreadableVisibility(error: unknown): string {
+  const code = (error as NodeJS.ErrnoException | undefined)?.code;
+  return `escalation-repository-visibility-unreadable${typeof code === "string" ? `: ${code}` : ""}`;
+}
+
 const privateConfirmed = (repository: string): boolean => (confirmedPrivate.get(repository.toLowerCase()) ?? 0) > systemClock.now();
 const visibilityArgs = (repository: string): string[] => ["api", `repos/${repository}`, "--jq", ".private"];
 
@@ -204,8 +210,8 @@ export function privacyRefusalSync(repository: string, run: (args: string[]) => 
   try {
     return privacyRefusal(repository, run(visibilityArgs(repository)));
   } catch (error) {
-    void error; // The failure text can name a private repository; the reason names the rule only.
-    return "escalation-repository-visibility-unreadable";
+    const reason = unreadableVisibility(error);
+    return reason;
   }
 }
 
@@ -214,7 +220,7 @@ export async function privacyRefusalAsync(repository: string, run: (args: string
   try {
     return privacyRefusal(repository, await run(visibilityArgs(repository)));
   } catch (error) {
-    void error; // As privacyRefusalSync.
-    return "escalation-repository-visibility-unreadable";
+    const reason = unreadableVisibility(error);
+    return reason;
   }
 }
