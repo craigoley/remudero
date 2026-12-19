@@ -7,7 +7,7 @@ import {
   type LedgerCorpusEntry, type LedgerGrepFsDeps, type LedgerRotationRecords, type MemoSize,
 } from "./ledger-union.js";
 import { spendRoleOf } from "./spend-rows.js";
-import { utcDayWindowMs } from "./time-window.js";
+import { utcDayWindowMs, utcWeekWindowMs } from "./time-window.js";
 
 /**
  * W1-T14632: today's cost rows from EVERY ledger file that can hold one: each rotation cut after the UTC day began,
@@ -25,6 +25,10 @@ import { utcDayWindowMs } from "./time-window.js";
  * dedupe by exact line, `unread`) is createIncrementalLedgerUnion's pass-through read, handed these two hooks.
  * An unreadable rotation is named in `read.unread` and its rows are missing; an unreadable live file throws, as
  * readLedgerLines does.
+ *
+ * W1-T14650: the window is the reader's own, the UTC day by default. A week reader (createLedgerWeekRowsReader,
+ * readLedgerWeekRows) reads the same rows from utcWeekWindowMs's start, under a holder of its own, so the board's
+ * week-to-date spend sums every rotation of the week while the daemon's per-tick day read never holds a week of rows.
  */
 
 /** The fields the day reductions read (deriveDayCostUsd, deriveDayUnpricedRows, deriveDayUnpricedSpendBound). */
@@ -54,7 +58,8 @@ function projectDayRow(row: Record<string, unknown>, line: string): Record<strin
 
 const reduceDayRows = (rows: Array<Record<string, unknown>>): Array<Record<string, unknown>> => rows.filter((row) => row !== DROPPED);
 
-/** What one call read. `rotations`: the in-day rotations the answer covers; `rotationsLoaded`: those loaded on this
+/** What one call read. `dayStart`: the window's start (the UTC day's, or the week's for a week reader).
+ *  `rotations`: the in-window rotations the answer covers; `rotationsLoaded`: those loaded on this
  *  call (from a digest or parsed) rather than held; `liveBytesRead`: live bytes past the last read point (the whole
  *  file on a first or reset read); `anchorBytesRead`: the bytes re-read to prove that point unchanged. */
 export interface LedgerDayRead {
@@ -69,7 +74,7 @@ export interface LedgerDayRead {
 }
 
 export interface LedgerDayRows {
-  /** Every row stamped in the UTC day of `nowMs`, once, in ledger order (rotations by cut, then the live file). */
+  /** Every row stamped in the reader's window (the UTC day of `nowMs` by default), once, in ledger order (rotations by cut, then the live file). */
   rows: ReadonlyArray<Record<string, unknown>>;
   read: LedgerDayRead;
 }
@@ -123,8 +128,13 @@ function scanDayLines(buf: Buffer, rows: Array<Record<string, unknown>>): number
   return torn;
 }
 
-/** A reader with its own state; {@link readLedgerDayRows} is the process's one instance. */
-export function createLedgerDayRowsReader(holder: string, fsDeps: LedgerGrepFsDeps = realLedgerFs): LedgerDayRowsReader {
+/** The `[start, end)` window a reader keeps rows from, for a read at `nowMs`. */
+export type LedgerRowsWindow = (nowMs: number) => [start: number, end: number];
+
+/** A reader with its own state; {@link readLedgerDayRows} is the process's one instance. `window` defaults to the UTC
+ *  day; a rotation cut at or before its start is never opened. */
+export function createLedgerDayRowsReader(holder: string, fsDeps: LedgerGrepFsDeps = realLedgerFs,
+  window: LedgerRowsWindow = utcDayWindowMs): LedgerDayRowsReader {
   // Census-visible: the union read goes through the incremental union, with this reader's own rotation and live hooks.
   const union = createIncrementalLedgerUnion({ holder, reducerVersion: REDUCER_VERSION }, fsDeps);
   const statSync = fsDeps.statSync ?? realLedgerFs.statSync;
@@ -132,7 +142,7 @@ export function createLedgerDayRowsReader(holder: string, fsDeps: LedgerGrepFsDe
   let lastRead: LedgerDayRead | undefined;
 
   const read = (stateDir: string, nowMs: number): LedgerDayRows => {
-    const [dayStartMs, dayEndMs] = utcDayWindowMs(nowMs);
+    const [dayStartMs, dayEndMs] = window(nowMs);
     const dayStart = fixedClock(dayStartMs).iso();
     const state: DayState = states.get(stateDir) ?? { rotations: new Map() };
     states.set(stateDir, state);
@@ -297,4 +307,24 @@ export function ledgerDayRowsMemoSize(): MemoSize {
 /** What the process reader's last call read; undefined before its first read. */
 export function ledgerDayRowsLastRead(): LedgerDayRead | undefined {
   return processReader?.lastRead();
+}
+
+/** W1-T14650: a reader of the UTC week to date (utcWeekWindowMs), with its own state and rotation digests. */
+export function createLedgerWeekRowsReader(holder: string, fsDeps: LedgerGrepFsDeps = realLedgerFs): LedgerDayRowsReader {
+  return createLedgerDayRowsReader(holder, fsDeps, utcWeekWindowMs);
+}
+
+export const LEDGER_WEEK_ROWS_HOLDER = "ledger-week-rows";
+let processWeekReader: LedgerDayRowsReader | undefined;
+
+/** This UTC week's (to `nowMs`) cost rows across every rotation of the week and the live file of `stateDir`, read
+ *  through the process's one week reader: the board's, never the daemon's day reader. */
+export function readLedgerWeekRows(stateDir: string, nowMs: number): LedgerDayRows {
+  processWeekReader ??= createLedgerWeekRowsReader(LEDGER_WEEK_ROWS_HOLDER);
+  return processWeekReader(stateDir, nowMs);
+}
+
+/** What the process week reader's last call read; undefined before its first read. */
+export function ledgerWeekRowsLastRead(): LedgerDayRead | undefined {
+  return processWeekReader?.lastRead();
 }

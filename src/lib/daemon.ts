@@ -2820,11 +2820,26 @@ function dispatchSelectionTiming(
       if (log === undefined || limit <= 0) return { isMerged, opts, finish: () => {} };
       const started = clock.now();
       const before = measuredMs;
+      // W1-T14419: an inline eligibility guard is timed under its own name. A wrapped probe that runs INSIDE it (the
+      // dependency walk reads `isMerged`) is already in `measuredMs`, so it is taken out of the guard's own ms and no
+      // time is counted twice. Observation only: the guard's value is returned untouched.
+      const guard = <T>(name: string, check: () => T): T => {
+        const guardStarted = clock.now();
+        const nestedBefore = measuredMs;
+        try {
+          return check();
+        } finally {
+          const ms = Math.max(0, elapsed(guardStarted) - (measuredMs - nestedBefore));
+          probeMs[name] = (probeMs[name] ?? 0) + ms;
+          measuredMs += ms;
+        }
+      };
       return {
         isMerged: (id: string) => probe("isMerged", () => isMerged(id)),
         opts: {
           ...opts,
           beginSelectionPass: wrap("beginSelectionPass", opts.beginSelectionPass),
+          timeGuard: guard,
           isCreditIndeterminate: wrap("isCreditIndeterminate", opts.isCreditIndeterminate),
           isIndependentFailureBlocked: wrap("isIndependentFailureBlocked", opts.isIndependentFailureBlocked),
           inputAnswer: wrap("inputAnswer", opts.inputAnswer),
@@ -2841,7 +2856,7 @@ function dispatchSelectionTiming(
         finish() {
           // A positive-limit walk checks every plan task, including those declined or already merged.
           candidatesExamined = plan.tasks.length;
-          // The shared selector's inline guards and packing have no probe hook at the daemon boundary.
+          // W1-T14419: the named inline guards are in `measuredMs`; packing (packDisjointFirst) has no probe and stays here.
           probeMs.selector_unattributed = Math.max(0, elapsed(started) - (measuredMs - before));
         },
       };
@@ -4483,6 +4498,17 @@ async function runGatedSweep(
     const startedAtMs = Date.now();
     const elapsedSinceStart = (): number => Date.now() - startedAtMs;
     let abandoned = false;
+    let overdueReported = false;
+    const reportOverdue = (elapsedMs: number): void => {
+      if (overdueReported) return;
+      overdueReported = true;
+      log("daemon.sweep_overdue", { elapsed_ms: elapsedMs, bound_ms: bound.boundMs,
+        last_step: deps.lastStepBeforeBlock?.() ?? "daemon.sweep.started" });
+    };
+    // A synchronous stall can delay the timer until after the pass settles.
+    const reportLateSettlement = (elapsedMs: number): void => {
+      if (elapsedMs > bound.boundMs) reportOverdue(elapsedMs);
+    };
     const sweepPromise: Promise<SweepCycleOutcome | void | undefined> = Promise.resolve().then(() => deps.sweep!(continueReviewAdmissions));
     // Cleared on settle, never on abandon. Attaching this to the pass promise itself, rather than to the
     // `finally` below, which runs when the await ends, is what keeps the flag true through the
@@ -4494,10 +4520,14 @@ async function runGatedSweep(
         if (!endedEarly) liveness.lastCompletedAtMs = clockFromDateFn(deps.now).now();
       }
       const elapsedMs = elapsedSinceStart();
+      reportLateSettlement(elapsedMs);
       if (!endedEarly) recordSettledSweep(sweepBound, elapsedMs); // W1-T9563: a pass past its bound is still a healthy sample
       log("daemon.sweep.settled", { elapsed_ms: elapsedMs, abandoned, bound_ms: bound.boundMs, bound_basis: bound.basis,
         ...(endedEarly ? { ended_early: true } : {}) });
-    }, () => { if (liveness) liveness.inFlight = false; });
+    }, () => {
+      if (liveness) liveness.inFlight = false;
+      reportLateSettlement(elapsedSinceStart());
+    });
     let timer: ReturnType<typeof setTimeout> | undefined;
     const boundTimer = new Promise<"abandoned">((resolve) => {
       timer = setTimeout(() => resolve("abandoned"), bound.boundMs);
@@ -4507,6 +4537,7 @@ async function runGatedSweep(
       if (winner === "abandoned") {
         abandoned = true;
         const elapsedMs = elapsedSinceStart();
+        reportOverdue(elapsedMs);
         log("daemon.sweep.abandoned", { elapsed_ms: elapsedMs, bound_ms: bound.boundMs, bound_basis: bound.basis, samples: bound.samples });
         // Never leave the real pass's eventual outcome unhandled — it may resolve or throw well after this
         // call has moved on, which the reconciler's shared mutex is what makes safe.
@@ -8547,7 +8578,7 @@ export async function runDaemon(
 
   // W1-T7690: an independent timer prevents due rungs waiting behind dispatch (18+ minutes observed 2026-10-10).
   // The outer call order stays intact; timer and cycle share one single-flight slot per rung.
-  let ledgerCompactionDecision: LedgerCompactionDecision | undefined;
+  let ledgerCompaction: Promise<void> | undefined;
   type RungSteps<R> = Generator<unknown, R, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
   /** Yielded promises preserve outer-cycle await timing; the independent timer drives the same steps. */
   const driveRungSteps = async <R>(steps: RungSteps<R>): Promise<R> => {
@@ -8665,41 +8696,44 @@ export async function runDaemon(
       }
     }
 
-    // W1-T3368: bounded, best-effort corpus-pressure repair; sizing is in `ledger-compaction-rung.ts`.
-    // Preserve the reason from the firing decision; never re-derive it here.
-    ledgerCompactionDecision = undefined;
-    if (deps.checkLedgerCompaction) {
+    // The worker owns the archive pass. Keep its report off the sweep's iteration path and
+    // skip pressure checks while it runs so the hook retains the firing check's corpus key.
+    if (deps.checkLedgerCompaction && !ledgerCompaction) {
+      let decision: LedgerCompactionDecision | undefined;
       try {
-        ledgerCompactionDecision = deps.checkLedgerCompaction();
+        decision = deps.checkLedgerCompaction();
       } catch (e) {
         log("ledger_compaction.check_failed", { error: String((e as Error)?.message ?? e) });
       }
-      if (ledgerCompactionDecision?.fire) {
-        log("ledger_compaction.fired", { reason: ledgerCompactionDecision.reason });
-        if (deps.runLedgerCompaction) {
-          try {
-            const outcome = (yield deps.runLedgerCompaction()) as Awaited<ReturnType<NonNullable<typeof deps.runLedgerCompaction>>>;
-            if (outcome === undefined) {
-              // No eligible archive is a result, not a failure; keep it distinct from a broken run.
-              log("ledger_compaction.nothing_eligible", { reason: ledgerCompactionDecision.reason });
-            } else {
-              log("ledger_compaction.ran", {
-                reason: ledgerCompactionDecision.reason,
-                source_count: outcome.sourceCount,
-                rows_written: outcome.rowsWritten,
-                duplicates_collapsed: outcome.duplicatesCollapsed,
-                archive_name: outcome.archiveName,
-              });
+      if (decision?.fire) {
+        const { reason } = decision;
+        log("ledger_compaction.fired", { reason });
+        const compact = deps.runLedgerCompaction;
+        if (compact) {
+          ledgerCompaction = (async () => {
+            try {
+              const outcome = await compact();
+              if (outcome === undefined) {
+                log("ledger_compaction.nothing_eligible", { reason });
+              } else {
+                log("ledger_compaction.ran", {
+                  reason,
+                  source_count: outcome.sourceCount,
+                  rows_written: outcome.rowsWritten,
+                  duplicates_collapsed: outcome.duplicatesCollapsed,
+                  archive_name: outcome.archiveName,
+                });
+              }
+            } catch (e) {
+              log("ledger_compaction.run_failed", { reason, error: String((e as Error)?.message ?? e) });
             }
-          } catch (e) {
-            log("ledger_compaction.run_failed", {
-              reason: ledgerCompactionDecision.reason,
-              error: String((e as Error)?.message ?? e),
-            });
-          }
+          })();
+          const clear = (): void => { ledgerCompaction = undefined; };
+          void ledgerCompaction.then(clear, clear);
+          if (!deps.sweep) yield ledgerCompaction;
         }
-      } else if (ledgerCompactionDecision) {
-        log("ledger_compaction.skipped", { reason: ledgerCompactionDecision.reason });
+      } else if (decision) {
+        log("ledger_compaction.skipped", { reason: decision.reason });
       }
     }
 
@@ -9315,9 +9349,8 @@ export async function runDaemon(
     daemonClock.now() - lastAutoTriageRunAtMs >= autoTriageRearmMs ? lastAutoTriageSignals : undefined;
   // Timer starts spending rungs only after this cycle passes headroom, cost, and WIP governors.
   let spendGatesOpen = false;
-  /** W1-T9321: the debts a gated tick left. The sweeps read nothing the rungs decide; the retro and auto-triage spend,
-   *  so they wait for the spend gates, and the retro follows this firing's read-only rungs, whose compaction decision
-   *  carries the ledger-pressure deferral it honours. */
+  /** W1-T9321: the debts a gated tick left. Retro and auto-triage wait for the spend gates, and the retro follows
+   *  this firing's read-only rungs. */
   const payOwedCadences = (readOnly: Promise<unknown>): Promise<unknown>[] => {
     const paid: Promise<unknown>[] = [];
     if (tickSweeps.owed()) paid.push(tickSweeps.run());

@@ -7119,6 +7119,13 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
         await ghTextAsync(["pr", "close", prUrl, "--comment", comment]);
       },
       readPrFiles: (prUrl) => fetchPrDiffFilesViaGh(prUrl),
+      // W1-T14506: the lines the pull request adds, from the same REST pull files endpoint the sweep already reads (one call).
+      readPrAddedLines: async (prUrl) => {
+        const at = /github\.com\/([^/]+)\/([^/]+)\/pull\/(\d+)/.exec(prUrl);
+        if (at === null) throw new Error(`${prUrl} is not a pull request URL`);
+        return addedLinesFromPullFiles(await readJsonImpl(["api", "--paginate", "--slurp",
+          `repos/${at[1]}/${at[2]}/pulls/${at[3]}/files?per_page=${PR_FILES_PAGE}`]));
+      },
     },
     // W1-T4838 — hold each refused task, then open ONE plan-only amendment PR for it. The hold is
     // written FIRST (cheap, local, idempotent) so a slow or failed PR never lets the task re-dispatch.
@@ -9595,6 +9602,22 @@ export function prFileStatusesFromPullFiles(pages: unknown): PrFileStatus[] {
     const { filename, status } = (file ?? {}) as { filename?: unknown; status?: unknown };
     return typeof filename === "string" && typeof status === "string" ? [{ filename, status }] : [];
   });
+}
+
+/**
+ * W1-T14506: the lines each file of a `--paginate --slurp` read of `pulls/{n}/files` adds, by path, in patch order. A
+ * file GitHub sends no patch for (a binary or very large file) maps to no line. THROWS on a payload that is no array.
+ */
+export function addedLinesFromPullFiles(pages: unknown): Record<string, string[]> {
+  if (!Array.isArray(pages)) throw new Error("pulls/{n}/files did not return an array");
+  const added: Record<string, string[]> = {};
+  for (const file of pages.flat()) {
+    const { filename, patch } = (file ?? {}) as { filename?: unknown; patch?: unknown };
+    if (typeof filename !== "string") continue;
+    added[filename] = typeof patch !== "string" ? [] :
+      patch.split("\n").filter(line => line.startsWith("+")).map(line => line.slice(1));
+  }
+  return added;
 }
 
 /** The sources {@link CiFailure.logTail} can come from, in preference order. */
@@ -13317,6 +13340,8 @@ export interface MainLatestRun {
   failingChecks: readonly string[];
   /** Absent on legacy rows: absence of a name is evidence only when the observer supplied its census. */
   observedChecks?: readonly string[];
+  /** The older green run's census, before any rule-suite observations at the head are folded in. */
+  olderGreenEvidence?: { depth: number; observedChecks?: readonly string[] };
   /** W1-T7848: what a probe saw of the rule suites at this `sha`; main's own CI never runs `rule-checks`. */
   ruleChecks?: { state: "red" | "green"; suites: readonly string[] };
   /** W1-T7848: main's CI reading, present only when a rule-suite probe turned `state` red. */
@@ -13360,12 +13385,17 @@ export function mainLatestRunFromLedger(lines: readonly Record<string, unknown>[
     // that very shard reads as a check main "ran green" and is sent to a fix worker.
     const failing = [...new Set([line.failing_checks, line.advisory_failing_checks]
       .flatMap((list) => (Array.isArray(list) ? list.filter((n): n is string => typeof n === "string") : [])))];
+    const decidedBySha = typeof line.decided_by_sha === "string" ? line.decided_by_sha : line.sha;
+    const observedChecks = Array.isArray(line.observed_checks)
+      ? line.observed_checks.filter((n): n is string => typeof n === "string") : undefined;
+    const depth = line.evidence_depth;
     latest = {
-      sha: line.sha, decidedBySha: typeof line.decided_by_sha === "string" ? line.decided_by_sha : line.sha,
+      sha: line.sha, decidedBySha,
       state: line.state, failingChecks: failing,
-      ...(Array.isArray(line.observed_checks)
-        ? { observedChecks: line.observed_checks.filter((n): n is string => typeof n === "string") }
-        : {}),
+      ...(observedChecks === undefined ? {} : { observedChecks }),
+      ...(line.state === "undetermined" && decidedBySha !== line.sha && line.ci_sha === decidedBySha && line.ci_state === "green" &&
+        typeof depth === "number" && Number.isInteger(depth) && depth > 0
+        ? { olderGreenEvidence: { depth, observedChecks } } : {}),
       ...(HEAD_REPRODUCTIONS.has(String(line.head_reproduction))
         ? { headReproduction: line.head_reproduction as NonNullable<MainLatestRun["headReproduction"]> }
         : {}),
@@ -35004,8 +35034,17 @@ async function runSweepPinned(
                   appendLine(deps.ledgerPath, { run_id: deps.runId, task_id: pr.taskId ?? "SWEEP", pr_number: pr.prNumber,
                     head_sha: pr.headSha, check_name: refresh.check, main_sha: mainLatestRun?.sha ?? "unread", step: BASE_RED_STOOD_DOWN_STEP });
                 }
-                if (isBlockedCi(pr)) extraDisposedFields = { ...extraDisposedFields, dependabot_refresh: refresh.kind === "request" ? refresh.cause : refresh.kind };
-                depReviewOutcome = (await deps.depReview(pr, refresh, dependabotOwnRedSignal(refresh, mainLatestRun, (pr.ciFailures ?? []).map((f) => f.name)))) ?? "unknown";
+                const olderGreen = mainLatestRun?.olderGreenEvidence;
+                const behind = deps.behindMainByPr?.get(pr.prNumber);
+                // The head cannot inherit a break after the deciding commit if its base is at or before it.
+                const ownRedMain = mainLatestRun?.state === "undetermined" && olderGreen && behind !== undefined && behind >= olderGreen.depth
+                  ? { state: "green", failingChecks: mainLatestRun.failingChecks, observedChecks: olderGreen.observedChecks }
+                  : mainLatestRun;
+                const ownRed = dependabotOwnRedSignal(refresh, ownRedMain, (pr.ciFailures ?? []).map((f) => f.name));
+                if (isBlockedCi(pr)) extraDisposedFields = { ...extraDisposedFields,
+                  dependabot_refresh: refresh.kind === "request" ? refresh.cause : refresh.kind,
+                  ...(ownRed === undefined ? {} : { dependabot_own_red: ownRed }) };
+                depReviewOutcome = (await deps.depReview(pr, refresh, ownRed)) ?? "unknown";
               } else {
                 acted = false;
                 standDownReason = "no depReview dep wired — dependabot PR left for the operator lane";
@@ -35366,6 +35405,15 @@ async function runSweepPinned(
           false, false, undefined, recovered, undefined, undefined, undefined);
         return;
       }
+    }
+    // W1-T16959: a live fix round's branch admits no review of its head — the round will move it, and a review admitted
+    // under it only stands down again. A restore takes no slot and keeps its path.
+    const roundHold = reviewMode.kind === "restore" ? undefined
+      : fixRoundReviewHold(deps, job.pr, () => readLedger(deps.ledgerPath));
+    if (roundHold !== undefined) {
+      claim.release();
+      await finishUnadmittedReview(job, jobDisposition, roundHold);
+      return;
     }
     // W1-T16861: a carry-over admitted outside the bound takes no review slot, so, like a restore, it claims none here.
     const slotless = reviewMode.kind === "restore" || (reviewMode.kind === "reuse" && reviewMode.outsideAdmissionBound === true);
@@ -36462,8 +36510,7 @@ function refreshHeldByFixRound(
     l.pr_number === target.prNumber && l.head_sha === target.headSha)) {
     return true;
   }
-  const round = lines.findLast((l) => l.step === "fix.dispatch" && typeof l.run_id === "string" &&
-    (l.pr_number === target.prNumber || l.repair_pr_url === target.prUrl))?.run_id as string | undefined;
+  const round = newestFixRoundRunId(lines, target);
   // No `pr_url`: the row is keyed by pr_number + head_sha, and a priced-row census would claim it.
   appendLine(deps.ledgerPath, {
     run_id: deps.runId, task_id: target.taskId ?? "SWEEP", step: FIX_ROUND_REFRESH_HOLD_STEP,
@@ -36476,6 +36523,33 @@ function refreshHeldByFixRound(
     ...extra,
   });
   return true;
+}
+
+/** W1-T16666 — the run id of the newest `fix.dispatch` row for `pr`: the round that holds its branch. */
+function newestFixRoundRunId(lines: ReadonlyArray<Record<string, unknown>>, pr: { prNumber: number; prUrl: string }):
+  string | undefined {
+  return lines.findLast((l) => l.step === "fix.dispatch" && typeof l.run_id === "string" &&
+    (l.pr_number === pr.prNumber || l.repair_pr_url === pr.prUrl))?.run_id as string | undefined;
+}
+
+/**
+ * W1-T16959 — A REVIEW IS NOT ADMITTED ONTO A BRANCH A LIVE FIX ROUND HOLDS. The hold reason when
+ * {@link fixRoundHoldsBranch} reads a live round on `pr`'s branch, naming that round by its newest `fix.dispatch` run
+ * id; `undefined` (admit as before) when the round has ended or the probe is absent. The review child's own
+ * head-write check (W1-T15389) stays the backstop for a round that starts after admission.
+ */
+function fixRoundReviewHold(
+  deps: Pick<SweepDeps, "fixRoundHoldsBranch">,
+  pr: OpenPrView,
+  readLines: () => ReadonlyArray<Record<string, unknown>>,
+): string | undefined {
+  // Only a wired probe reads the ledger: with none, admission reads exactly what it read before.
+  if (deps.fixRoundHoldsBranch === undefined) return undefined;
+  const lines = readLines();
+  if (!deps.fixRoundHoldsBranch(pr, lines)) return undefined;
+  const round = newestFixRoundRunId(lines, pr);
+  return `not admitted this pass: a live fix round${round === undefined ? "" : ` (${round})`} holds this branch; ` +
+    "the review waits for it to end";
 }
 
 /** W1-T14315/W1-T15400 — the ONE live re-read every refresh slot makes immediately before its
