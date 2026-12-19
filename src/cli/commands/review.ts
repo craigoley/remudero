@@ -12,7 +12,7 @@ import { homedir } from "node:os";
 import { checksStateFromRollup, currentReviewSignal, reportReviewPhase, withheldReviewRefusalRow, readHostedFixProofResults, type HostedFixProofReader } from "../../lib/sweep.js";
 import { MOVER_BRANCH_PREFIX, movedFromCommit, parseMoverReceipts, verifyMoverRemoval, type MoverOpsRead, verifyMoverRemovalPublic, type MoverRemovalVerdict, parseReviewerHistoryEvidence, parseWhitelistedProof, reviewRowNamesPr, resolveProofTestPath, resolveNameFilteredCandidatesAsync, publicTaskHoldDescription, taskHoldRefusal, type TaskHoldReading } from "../../lib/review.js";
 // @ts-expect-error executable gate module has no declaration file.
-import { canonicalScopeRefusal as gateCanonicalScopeRefusal, isPlanOnlyDiff, readOpsScopeAtMergeBase } from "../../../scripts/acceptance-author-gate.mjs";
+import { canonicalScopeRefusal as gateCanonicalScopeRefusal, isPlanOnlyDiff, readOpsScopeWithModules } from "../../../scripts/lib/acceptance-author-gate-core.mjs";
 import { changedFilesInDiff } from "../../lib/dep-review.js";
 import { extractReviewFindings, recordReviewFindings, type FindingCapture } from "../../lib/review-findings.js";
 import {
@@ -1683,7 +1683,7 @@ export type OpsMergeBaseScope = { outcome: "found"; files: readonly string[] | u
  *  from the run-task bundle under plain node, where the gate's own runtime load of those .ts modules finds no loader. */
 export function readOpsScopeForReview(taskId: string, mergeBase: string, root: string, stateDir: string,
   api: OpsCatalogApi | undefined): Promise<OpsMergeBaseScope> {
-  return readOpsScopeAtMergeBase(taskId, mergeBase, root, stateDir, api,
+  return readOpsScopeWithModules(taskId, mergeBase, root, stateDir, api,
     { instanceStateDir, planDestinationRepository, findTaskInCatalogs, defaultOpsCatalogApi }) as Promise<OpsMergeBaseScope>;
 }
 
@@ -1759,7 +1759,7 @@ export async function readStandingReviewTerminal(owner: string, repo: string, pr
 }
 
 /** W1-T14974: an ops task's files: at the PR merge base, through the gate's shared catalog reader
- *  ({@link readOpsScopeAtMergeBase}: ops main as of the merge base's commit time). Any read it cannot make answers
+ *  ({@link readOpsScopeWithModules}: ops main as of the merge base's commit time). Any read it cannot make answers
  *  `unreadable`, which the caller names as an unenforced scope and never refuses on. */
 async function opsScopeAtPrMergeBase(taskId: string, headSha: string, headCheckoutDir: string | undefined,
   configRoot: string | undefined, api: OpsCatalogApi | undefined): Promise<OpsMergeBaseScope> {

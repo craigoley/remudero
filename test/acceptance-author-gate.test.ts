@@ -17,13 +17,13 @@ import { test } from "node:test";
 import { execFileSync, spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { gitRepo } from "#test/helpers/git-repo.js";
+import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
-const __dirname = dirname(fileURLToPath(import.meta.url));
-const REPO_ROOT = join(__dirname, "..");
 const SCRIPT = join(REPO_ROOT, "scripts", "acceptance-author-gate.mjs");
+const CORE_SCRIPT = join(REPO_ROOT, "scripts", "lib", "acceptance-author-gate-core.mjs");
 
 // `scripts/**` sits OUTSIDE tsconfig's `include` (see tsconfig.json), so a static
 // `import … from "#scripts/acceptance-author-gate.mjs"` is a TS7016 — the same reason
@@ -89,6 +89,104 @@ const mod = (await import(GATE_URL)) as {
   ) => { ok: boolean; eventPath?: string; message?: string };
 };
 const { EXEMPT_BOT_LOGINS, changedPathsAtRange, commitTaskTrailersAtRange, evaluateCommitTrailerGate, evaluateGate, introducedShardTaskIds, main, planTaskFilesResolver, readEventPayload, resolveEffectiveBaseSha, resolveEventPath, rule15SplitAtRange } = mod;
+
+test("the gate entry keeps every name its importers take", async () => {
+  // @ts-expect-error The JavaScript core has no declaration file.
+  const core = await import("#scripts/lib/acceptance-author-gate-core.mjs");
+  const originalNames = [
+    "EXEMPT_BOT_LOGINS", "REPO_ROOT", "bodyGuardUnbackedRefusal", "bodyProofTargetMissing",
+    "bodyWithRecoveredIdentity", "canonicalScopeRefusal", "changedPathsAtRange", "commitTaskTrailersAtRange",
+    "criteriaResolveAtHead", "declaredPlanTaskIds", "evaluateCommitTrailerGate", "evaluateGate",
+    "followupCommitImplementationTrailerRefusal", "introducedShardTaskIds", "isPlanOnlyDiff", "main",
+    "moverPublicAtRange", "planOnlyImplementationTrailerRefusal", "planTaskAcceptanceResolver",
+    "planTaskFilesResolver", "planTrailerResolver", "readEventPayload", "readOpsScopeAtMergeBase",
+    "renderAcceptanceBlock", "resolveEffectiveBaseSha", "resolveEventPath", "resolveTaskIdentity",
+    "rule15SplitAtRange", "trailerBodyProofDivergenceRefusal",
+  ];
+  for (const name of originalNames) {
+    assert.ok(name in mod, `CLI entry still exports ${name}`);
+    if (name !== "main" && name !== "readOpsScopeAtMergeBase") {
+      assert.equal((mod as Record<string, unknown>)[name], core[name], `${name} is re-exported from the core`);
+    }
+  }
+  assert.equal(core.REPO_ROOT, REPO_ROOT);
+  assert.equal(typeof core.readOpsScopeWithModules, "function");
+  assert.equal(core.readOpsScopeAtMergeBase, undefined, "the loader-backed reader belongs only to the entry");
+  await assert.rejects(core.readOpsScopeWithModules("W1-T1", "a".repeat(40), REPO_ROOT), TypeError,
+    "the core reader requires the caller's modules");
+});
+
+test("the split gate answers the same verdict on a fixed event payload", async () => {
+  // @ts-expect-error The JavaScript core has no declaration file.
+  const core = await import("#scripts/lib/acceptance-author-gate-core.mjs");
+  const cases = [
+    {
+      body: "## Acceptance\n\n- claim: a fixed gate payload\n  proof: unit test: a fixed proof\n",
+      verdict: { ok: true, message: "Acceptance block is judgeable" },
+    },
+    {
+      body: "missing acceptance",
+      verdict: {
+        ok: false, defect: "no-header",
+        message: "no `## Acceptance` header and no `Remudero-Task:` trailer — review has nothing to resolve criteria from and fails CLOSED. Add a bare `## Acceptance` (or `Acceptance:`) header followed by bullets, or a `Remudero-Task: <id>` trailer line. Task identity was read from the PR body (no Remudero-Task trailer) and the head ref (no head ref was supplied); the trailer must be in the PR body.",
+      },
+    },
+  ];
+  for (const { body, verdict } of cases) {
+    const event = tmpEventFile({ pull_request: { body, user: { login: "human" } } });
+    try {
+      assert.deepEqual(core.evaluateGate({ body, authorLogin: "human" }), verdict);
+      assert.deepEqual(evaluateGate({ body, authorLogin: "human" }), verdict);
+      const expected = verdict.ok
+        ? { exitCode: 0, err: [], out: [`acceptance-author-gate: OK — ${verdict.message}`] }
+        : { exitCode: 1, err: [`acceptance-author-gate: REFUSED (${verdict.defect}) — ${verdict.message}`], out: [] };
+      assert.deepEqual(await withExitCode(() => core.main(["--event-path", event.path])), expected);
+      const cli = runGate(event.path);
+      assert.equal(cli.status, expected.exitCode, cli.stderr);
+      assert.equal(cli.stdout, expected.out.length ? `${expected.out[0]}\n` : "");
+      assert.equal(cli.stderr, expected.err.length ? `${expected.err[0]}\n` : "");
+    } finally {
+      event.cleanup();
+    }
+  }
+});
+
+test("the core reports unreadable ops scope unless its caller supplies a reader", async (t) => {
+  // @ts-expect-error The JavaScript core has no declaration file.
+  const core = await import("#scripts/lib/acceptance-author-gate-core.mjs");
+  const repo = gitRepo({ scope: t, kind: "gate-core-reader" });
+  mkdirSync(join(repo.dir, "plan"));
+  writeFileSync(join(repo.dir, "plan", "tasks.yaml"), "[]\n");
+  repo.git("add", ".");
+  repo.git("commit", "-qm", "public plan");
+  const baseSha = repo.git("rev-parse", "HEAD");
+  writeFileSync(join(repo.dir, "feature.ts"), "export const flag = true;\n");
+  repo.git("add", ".");
+  repo.git("commit", "-qm", "feature");
+  const headSha = repo.git("rev-parse", "HEAD");
+  const event = tmpEventFile({ pull_request: {
+    body: "## Acceptance\n\n- claim: a fixture feature\n  proof: unit test: a fixture proof\n",
+    user: { login: "human" }, base: { sha: baseSha },
+    head: { sha: headSha, ref: "run-W1-T900999-12345" },
+  } });
+  try {
+    const argv = ["--event-path", event.path];
+    const unreadable = await withExitCode(() => core.main(argv, { root: repo.dir }));
+    assert.equal(unreadable.exitCode, 0, unreadable.err.join("\n"));
+    assert.match(unreadable.out.join("\n"), /W1-T900999 scope unenforced: ops record unreadable/);
+    const rejected = await withExitCode(() => core.main(argv, {
+      root: repo.dir, readOpsScope: () => Promise.reject(new Error("catalog unavailable")),
+    }));
+    assert.deepEqual(rejected, unreadable, "a failed lookup is also unreadable");
+    const found = await withExitCode(() => core.main(argv, {
+      root: repo.dir, readOpsScope: () => ({ outcome: "found", files: ["other.ts"] }),
+    }));
+    assert.equal(found.exitCode, 1);
+    assert.match(found.err.join("\n"), /REFUSED \(canonical-task-scope-exceeded\).*"feature.ts"/);
+  } finally {
+    event.cleanup();
+  }
+});
 
 test("W1-T4898: a stale base sha does not charge newer main plan shards to the pull request", async () => {
   const repo = gitRepo({ kind: "author-base" });
@@ -203,31 +301,45 @@ function runGate(eventPath: string, rest: string[] = []) {
   });
 }
 
-async function structuralPredicateMutant(): Promise<{ evaluateGate: (input: GateInput) => GateVerdict; cleanup: () => void }> {
-  const source = readFileSync(SCRIPT, "utf8");
+async function structuralPredicateMutant(): Promise<{ verdict: GateVerdict; cleanup: () => void }> {
+  const source = readFileSync(CORE_SCRIPT, "utf8");
   const predicate =
     "  const structuralRefusal = planOnlyImplementationTrailerRefusal({ body, changedPaths, taskFilesForId });\n" +
     "  if (structuralRefusal !== undefined) return structuralRefusal;\n";
   assert.equal(source.split(predicate).length - 1, 1, "the W1-T3149 predicate must have exactly one source location");
   const imports = [
-    ["./lib/argv.mjs", join(REPO_ROOT, "scripts", "lib", "argv.mjs")],
-    ["../src/lib/review.ts", join(REPO_ROOT, "src", "lib", "review.ts")],
-    ["../src/lib/ci-parity.ts", join(REPO_ROOT, "src", "lib", "ci-parity.ts")],
-    ["../src/lib/plan.ts", join(REPO_ROOT, "src", "lib", "plan.ts")],
-    ["../src/lib/plan-scope.ts", join(REPO_ROOT, "src", "lib", "plan-scope.ts")],
-    ["../src/lib/task-linter.ts", join(REPO_ROOT, "src", "lib", "task-linter.ts")],
-    ["../src/lib/status.ts", join(REPO_ROOT, "src", "lib", "status.ts")],
-    ["./lib/repo-root.mjs", join(REPO_ROOT, "scripts", "lib", "repo-root.mjs")],
+    ["../../src/lib/review.ts", join(REPO_ROOT, "src", "lib", "review.ts")],
+    ["../../src/lib/ci-parity.ts", join(REPO_ROOT, "src", "lib", "ci-parity.ts")],
+    ["../../src/lib/plan.ts", join(REPO_ROOT, "src", "lib", "plan.ts")],
+    ["../../src/lib/plan-scope.ts", join(REPO_ROOT, "src", "lib", "plan-scope.ts")],
+    ["../../src/lib/task-linter.ts", join(REPO_ROOT, "src", "lib", "task-linter.ts")],
+    ["../../src/lib/status.ts", join(REPO_ROOT, "src", "lib", "status.ts")],
   ] as const;
   const rewrittenImports = imports.reduce(
     (text, [from, absolute]) => text.replace(`from "${from}"`, `from "${pathToFileURL(absolute).href}"`),
-    source.replace(predicate, ""),
+    source.replace(predicate, "").replace(
+      'const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), "..", "..");',
+      `const REPO_ROOT = ${JSON.stringify(REPO_ROOT)};`,
+    ),
   );
   const dir = mkdtempSync(join(tmpdir(), "rmd-acceptance-gate-mutant-"));
   const path = join(dir, "acceptance-author-gate.mjs");
   writeFileSync(path, rewrittenImports);
-  const mutant = (await import(pathToFileURL(path).href)) as { evaluateGate: (input: GateInput) => GateVerdict };
-  return { evaluateGate: mutant.evaluateGate, cleanup: () => rmSync(dir, { recursive: true, force: true }) };
+  const probe = spawnSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", `
+    import { evaluateGate } from ${JSON.stringify(pathToFileURL(path).href)};
+    const fixture = JSON.parse(process.argv[1]);
+    console.log(JSON.stringify(evaluateGate({
+      body: fixture.body,
+      authorLogin: "a-human",
+      trailerResolves: (taskId) => taskId === fixture.taskId,
+      changedPaths: ["plan/tasks.d/W1-T3149.yaml"],
+      taskFilesForId: (taskId) => taskId === fixture.taskId ? fixture.files : undefined,
+    })));
+  `, JSON.stringify({ body: IMPLEMENTATION_BODY, taskId: IMPLEMENTATION_TASK, files: IMPLEMENTATION_FILES })], {
+    cwd: REPO_ROOT, encoding: "utf8",
+  });
+  assert.equal(probe.status, 0, probe.stderr);
+  return { verdict: JSON.parse(probe.stdout) as GateVerdict, cleanup: () => rmSync(dir, { recursive: true, force: true }) };
 }
 
 // ── The six task acceptance criteria, each its own named `unit test:` proof ────────────────────
@@ -402,13 +514,7 @@ test("W1-T3149 criterion 4: missing, empty, or unreadable local diff evidence pr
 test("W1-T3149 criterion 5 mutation: removing only the structural predicate makes the #4573 shape pass", async () => {
   const mutant = await structuralPredicateMutant();
   try {
-    const result = mutant.evaluateGate({
-      body: IMPLEMENTATION_BODY,
-      authorLogin: "a-human",
-      trailerResolves: (taskId) => taskId === IMPLEMENTATION_TASK,
-      changedPaths: ["plan/tasks.d/W1-T3149.yaml"],
-      taskFilesForId: implementationTaskFiles,
-    });
+    const result = mutant.verdict;
     assert.equal(result.ok, true, result.message);
   } finally {
     mutant.cleanup();
@@ -464,7 +570,7 @@ test("the refusal names the offending commit and the unshipped files", () => {
 
 test("W1-T3414 follow-up commit criterion", () => {
   const workflow = readFileSync(join(REPO_ROOT, ".github", "workflows", "acceptance-author-gate.yml"), "utf8");
-  const source = readFileSync(SCRIPT, "utf8");
+  const source = readFileSync(CORE_SCRIPT, "utf8");
   assert.match(workflow, /node --import tsx scripts\/acceptance-author-gate\.mjs/);
   assert.match(source, /commitTaskTrailersAtRange\(/);
   assert.match(source, /followupCommitImplementationTrailerRefusal\(/);
@@ -788,7 +894,7 @@ test("W1-T1060: with no --event-path and no GITHUB_EVENT_PATH the gate REFUSES r
 // invocation, so exporting it adds no behaviour. process.exitCode is saved and restored around
 // each call — leaving it set would fail this suite's own process.
 
-async function withExitCode(fn: () => void): Promise<{ exitCode: typeof process.exitCode; err: string[]; out: string[] }> {
+async function withExitCode(fn: () => void | Promise<void>): Promise<{ exitCode: typeof process.exitCode; err: string[]; out: string[] }> {
   const priorExit = process.exitCode;
   const err: string[] = [];
   const out: string[] = [];
@@ -797,7 +903,7 @@ async function withExitCode(fn: () => void): Promise<{ exitCode: typeof process.
   console.error = (...a: unknown[]) => void err.push(a.join(" "));
   console.log = (...a: unknown[]) => void out.push(a.join(" "));
   try {
-    fn();
+    await fn();
     return { exitCode: process.exitCode, err, out };
   } finally {
     console.error = realErr;

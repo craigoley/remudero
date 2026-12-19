@@ -81,6 +81,7 @@
     "plan/tasks.d": [472, 5036],
     "plan/tasks.yaml": [4, 24],
     "scripts/acceptance-author-gate.mjs": [6, 21],
+    "scripts/lib/acceptance-author-gate-core.mjs": [6, 21],
     "scripts/bound-kind-baseline.json": [3, 6],
     "scripts/build-child-entries.mjs": [7, 14],
     "scripts/census-precheck-parity-baseline.json": [5, 10],

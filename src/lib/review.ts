@@ -12157,6 +12157,7 @@ export const INSTRUMENT_SURFACE: readonly string[] = [
   // (.github/workflows/acceptance-author-gate.yml, already covered by the workflows entry above; this line is the
   // script that job's `run:` step calls).
   "^scripts/acceptance-author-gate\\.mjs$",
+  "^scripts/lib/acceptance-author-gate-core\\.mjs$",
   "^scripts/ci-gate-from-contract\\.mjs$",
   "^scripts/security-merge-producer\\.mjs$",
   "^src/lib/code-scanning-merge-(?:policy|adapter)\\.mjs$",
