@@ -20,8 +20,11 @@
  * passes the state directory and its own public repository and checkout as plain values, so the `off`
  * answer is exactly what the caller uses today, and there is no injection seam to count.
  */
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { systemClock } from "./clock.js";
 import { readFileIfExists } from "./fs-race-safe.js";
+import { InstanceRegistryError, registryEscalationRepository } from "./instance-registry.js";
 
 export const PLAN_DESTINATION_KINDS = ["decision", "feedback", "task"] as const;
 export type PlanDestinationKind = typeof PLAN_DESTINATION_KINDS[number];
@@ -144,4 +147,74 @@ export function resolvePlanDestinationForTarget(
     return { outcome: "unreadable", reason: "the instance's own repository cannot be read, so the plan destination cannot be applied" };
   }
   return sameRepository(target, own) ? destination : { outcome: "another_repository", ...target };
+}
+
+/**
+ * W1-T15071 — WHERE AN INSTANCE'S ESCALATIONS ARE FILED, from the instance registry (daemon-instances.yaml): its row's
+ * `escalation_repository`, the private ops repository. INVARIANT no-public-escalation: it takes an issue only once its
+ * `.private` answer reads true; a public repository, or one whose visibility cannot be read, takes none, with the reason.
+ */
+export type EscalationRegistryRead = () => string | undefined;
+
+/** The repo-tracked registry of the checkout this module came from: the deploy config the fleet shares. */
+const engineRegistryText: EscalationRegistryRead = () =>
+  readFileIfExists(join(resolve(dirname(fileURLToPath(import.meta.url)), "../.."), ".remudero", "daemon-instances.yaml"));
+
+/** The route the registry gives `code`: named (to be checked private), or unfiled with a reason; undefined when it names none. */
+export function registryEscalationRoute(code: string, read: EscalationRegistryRead = engineRegistryText):
+  { outcome: "named"; repository: string; checkPrivate: true } | { outcome: "unfiled"; reason: string } | undefined {
+  const unreadable = (why: string) => ({ outcome: "unfiled" as const, reason: `escalation-registry-unreadable: ${why}` });
+  let text: string | undefined;
+  try {
+    text = read();
+  } catch (error) {
+    const errno = (error as NodeJS.ErrnoException | undefined)?.code;
+    return unreadable(typeof errno === "string" ? errno : "error");
+  }
+  if (text === undefined) return undefined;
+  try {
+    const found = registryEscalationRepository(text, code);
+    if (found.outcome === "none") return undefined;
+    return found.outcome === "named" ? { outcome: "named", repository: found.repository, checkPrivate: true } : unreadable(found.reason);
+  } catch (error) {
+    return unreadable(error instanceof InstanceRegistryError ? error.code : "error");
+  }
+}
+
+/** A repository confirmed private is not asked again for this long; a failed or public answer is never remembered. */
+const PRIVATE_CONFIRMATION_MS = 60_000;
+const confirmedPrivate = new Map<string, number>();
+
+/** The reason a `.private` answer forbids filing in `repository`, or undefined when it reads true. */
+function privacyRefusal(repository: string, answer: string): string | undefined {
+  const verdict = answer.trim();
+  if (verdict === "true") {
+    confirmedPrivate.set(repository.toLowerCase(), systemClock.now() + PRIVATE_CONFIRMATION_MS);
+    return undefined;
+  }
+  return verdict === "false" ? "escalation-repository-public" : "escalation-repository-visibility-unreadable";
+}
+
+const privateConfirmed = (repository: string): boolean => (confirmedPrivate.get(repository.toLowerCase()) ?? 0) > systemClock.now();
+const visibilityArgs = (repository: string): string[] => ["api", `repos/${repository}`, "--jq", ".private"];
+
+/** The reason `repository` must not take an escalation issue, or undefined when it is private. A failed read is no answer. */
+export function privacyRefusalSync(repository: string, run: (args: string[]) => string): string | undefined {
+  if (privateConfirmed(repository)) return undefined;
+  try {
+    return privacyRefusal(repository, run(visibilityArgs(repository)));
+  } catch (error) {
+    void error; // The failure text can name a private repository; the reason names the rule only.
+    return "escalation-repository-visibility-unreadable";
+  }
+}
+
+export async function privacyRefusalAsync(repository: string, run: (args: string[]) => string | Promise<string>): Promise<string | undefined> {
+  if (privateConfirmed(repository)) return undefined;
+  try {
+    return privacyRefusal(repository, await run(visibilityArgs(repository)));
+  } catch (error) {
+    void error; // As privacyRefusalSync.
+    return "escalation-repository-visibility-unreadable";
+  }
 }

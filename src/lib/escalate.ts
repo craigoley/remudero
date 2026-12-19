@@ -4,8 +4,7 @@ import { closeSync, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSy
 import { hostname } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { createOrReadExclusive, createOrReadPublished, HEX_SECRET_RE, InvalidSecretFileError, readFileIfExists } from "./fs-race-safe.js";
-import { InstanceRegistryError, registryEscalationRepository } from "./instance-registry.js";
+import { createOrReadExclusive, createOrReadPublished, HEX_SECRET_RE, InvalidSecretFileError } from "./fs-race-safe.js";
 import { OwnerRepoUnresolvableError, resolveOwnerRepoAt } from "./owner-repo.js";
 import { GENERIC_EXIT_CODE, RmdError } from "./errors.js";
 import { appendLedger } from "./ledger.js";
@@ -22,7 +21,7 @@ import { assertLiveWriteAllowed } from "./live-write-guard.js";
 // W1-T5283/W1-T5284: shared steps run synchronously for CLI callers, asynchronously on the daemon.
 import { runStepsAsync, runStepsSync, step, type Steps } from "./git-push.js";
 import { instanceStateDir, validateDecisionSummary, type DecisionSummary, type SummarizeDeps } from "./feedback.js";
-import { planDestinationRepository } from "./plan-destination.js";
+import { planDestinationRepository, privacyRefusalAsync, privacyRefusalSync, registryEscalationRoute, type EscalationRegistryRead } from "./plan-destination.js";
 import type { Mount, Mounts } from "./mounts.js";
 import { spawnWorker, type SpawnWorkerArgs, type WorkerResult } from "./worker.js";
 import { benchmarkNonDispatchSpawn, withReceiptIdentity } from "./benchmark-run.js";
@@ -2558,94 +2557,14 @@ export function escalationDestinationAt(stateDir: string | undefined): Escalatio
   };
 }
 
-/** W1-T15071 — the text of the instance registry (`daemon-instances.yaml`) a route is read from; `undefined` when there is none. */
-export type EscalationRegistryRead = () => string | undefined;
-
-/** The repo-tracked registry of the checkout this module came from: the deploy config every instance of the fleet shares. */
-const engineRegistryText: EscalationRegistryRead = () =>
-  readFileIfExists(join(resolve(dirname(fileURLToPath(import.meta.url)), "../.."), ".remudero", "daemon-instances.yaml"));
-
-/**
- * W1-T15071 — THE ROUTE A REGISTRY GIVES `code`: its row's `escalation_repository` (private ops), to be CHECKED PRIVATE
- * before any issue is filed there. `undefined` when the registry names none for `code`: the caller's other routes stand.
- * A registry or a row that cannot be read files nowhere, with the reason; never in the code repository instead.
- */
-function registryEscalationRoute(code: string, read: EscalationRegistryRead): ReturnType<EscalationDestinationRead> | undefined {
-  let text: string | undefined;
-  try {
-    text = read();
-  } catch (error) {
-    const errno = (error as NodeJS.ErrnoException | undefined)?.code;
-    return { outcome: "unfiled", reason: `escalation-registry-unreadable: ${typeof errno === "string" ? errno : "error"}` };
-  }
-  if (text === undefined) return undefined;
-  try {
-    const found = registryEscalationRepository(text, code);
-    if (found.outcome === "none") return undefined;
-    return found.outcome === "named" ? { outcome: "named", repository: found.repository, checkPrivate: true }
-      : { outcome: "unfiled", reason: `escalation-registry-unreadable: ${found.reason}` };
-  } catch (error) {
-    return { outcome: "unfiled", reason: `escalation-registry-unreadable: ${error instanceof InstanceRegistryError ? error.code : "error"}` };
-  }
-}
-
-/** W1-T15071 — `route` itself when it names a repository or files nowhere on purpose; an UNROUTED one (no env, no plan
- *  destination) takes the registry's route for `code` when the registry names one. */
+/** W1-T15071: the unrouted `route` takes the registry's route for `code` when its row names one. */
 function withRegistryRoute(route: ReturnType<EscalationDestinationRead>, code: string,
-  read: EscalationRegistryRead = engineRegistryText): ReturnType<EscalationDestinationRead> {
+  read?: EscalationRegistryRead): ReturnType<EscalationDestinationRead> {
   if (route.outcome === "named" || route.unrouted !== true) return route;
   return registryEscalationRoute(code, read) ?? route;
 }
 
-const PUBLIC_ESCALATION_REPOSITORY = "escalation-repository-public";
-const UNREADABLE_ESCALATION_REPOSITORY = "escalation-repository-visibility-unreadable";
-/** A repository confirmed private is not asked again for this long; a failed or public answer is never remembered. */
-const PRIVATE_CONFIRMATION_MS = 60_000;
-const confirmedPrivate = new Map<string, number>();
-
-/** The reason an escalation repository's `.private` answer forbids filing there, or undefined when it is private. */
-function privacyRefusal(repository: string, answer: string): string | undefined {
-  const verdict = answer.trim();
-  if (verdict === "true") {
-    confirmedPrivate.set(repository.toLowerCase(), systemClock.now() + PRIVATE_CONFIRMATION_MS);
-    return undefined;
-  }
-  return verdict === "false" ? PUBLIC_ESCALATION_REPOSITORY : UNREADABLE_ESCALATION_REPOSITORY;
-}
-
-function privateConfirmed(repository: string): boolean {
-  return (confirmedPrivate.get(repository.toLowerCase()) ?? 0) > systemClock.now();
-}
-
-const visibilityArgs = (repository: string): string[] => ["api", `repos/${repository}`, "--jq", ".private"];
-
-/** W1-T15071 — INVARIANT no-public-escalation: the reason `repository` must not take an issue (public, or its
- *  visibility cannot be read), or undefined when it is private. A failed read is never read as private. */
-function privacyRefusalSync(repository: string, run: (args: string[]) => string): string | undefined {
-  if (privateConfirmed(repository)) return undefined;
-  try {
-    return privacyRefusal(repository, run(visibilityArgs(repository)));
-  } catch (error) {
-    void error; // The failure text can name a private repository; the reason names the rule only.
-    return UNREADABLE_ESCALATION_REPOSITORY;
-  }
-}
-
-async function privacyRefusalAsync(repository: string, run: (args: string[]) => string | Promise<string>): Promise<string | undefined> {
-  if (privateConfirmed(repository)) return undefined;
-  try {
-    return privacyRefusal(repository, await run(visibilityArgs(repository)));
-  } catch (error) {
-    void error; // As privacyRefusalSync.
-    return UNREADABLE_ESCALATION_REPOSITORY;
-  }
-}
-
-/**
- * W1-T15071 — `gateway` behind the visibility of `repository`, read on its first call (a gateway is built without
- * awaiting): while the repository is not confirmed private, every write is refused with the reason and every read is
- * empty, exactly as {@link unfiledIssueGateway}. Each call re-asks while the answer is not a confirmed private one.
- */
+/** W1-T15071: `gateway` behind `repository`'s visibility, read on its first call; not private, it files nowhere. */
 function privateOnlyGateway(gateway: AsyncIssueGateway, repository: string, run: (args: string[]) => string | Promise<string>): AsyncIssueGateway {
   const empty: Record<string, unknown> = { listOpen: [], listCommentsSince: [], ensureLabel: false };
   const gated: Record<string, unknown> = {};
