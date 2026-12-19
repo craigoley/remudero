@@ -1724,6 +1724,13 @@ const censusFixtureSmokeTrigger = closureImportTrigger("scripts/census-precheck.
 /** Suites a diff joins by path with no npm script of their own (W1-T9565): evaluateAdmittedCensusSuites runs each by
  *  testFile and models it in PRECHECK_PARITY as `modeled`. A row is `{ testFile, trigger, remedy }`. */
 export const PRECHECK_PATH_TRIGGERED_SUITES = [
+  // W1-T17111: run the deny-floor lock and shell-variable regression suite when its rule changes.
+  { testFile: "test/rules/a-test-run-behind-a-lock-needs-the-setup-preload.test.ts",
+    trigger: ({ changed }) => changed.some((p) => [
+      "hooks/deny-floor.sh",
+      "test/rules/a-test-run-behind-a-lock-needs-the-setup-preload.test.ts",
+    ].includes(p)),
+    remedy: "keep locked and variable-named hand-run tests behind the setup preload" },
   // W1-T16698: the binding rewrite refusal is a census guard; run its regression suite before the push.
   { testFile: "test/fix-lane/a-fix-round-that-rebinds-a-census-matched-expression-is-refused-before-push.test.ts",
     trigger: ({ changed }) => changed.some((p) => [
