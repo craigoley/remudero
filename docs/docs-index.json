@@ -1256,6 +1256,12 @@
       "grepHint": "W1-T15495 record custody"
     },
     {
+      "path": "docs/forensics/w1-t15532-authoritative-record.md",
+      "title": "W1-T15532 authoritative record",
+      "summary": "Canonical record: not present in the public plan. The task contract lives in the private ops task catalog, which this checkout does not carry; its locator and…",
+      "grepHint": "W1-T15532 authoritative record"
+    },
+    {
       "path": "docs/forensics/w1-t15590-record-location.md",
       "title": "W1-T15590 task record location",
       "summary": "record-verdict: found",
