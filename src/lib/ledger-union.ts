@@ -113,6 +113,95 @@ function reportArchiveTruncation(stateDir: string, archivePath: string, row: Led
   }
 }
 
+/** W1-T17591: the ledger row naming, per process, which code inflated gzip ledger rotations over one window. */
+export const LEDGER_ROTATION_READS_STEP = "ledger.rotation_reads";
+/** W1-T17591: the span one {@link LEDGER_ROTATION_READS_STEP} row covers, the ten minutes serve's other CPU rows cover. */
+export const LEDGER_ROTATION_READS_WINDOW_MS = 10 * 60_000;
+
+/** One calling site's inflates in a window: how many rotations, their compressed and their inflated bytes. */
+export interface LedgerRotationReadSite { site: string; inflates: number; gzBytes: number; bytes: number }
+export interface LedgerRotationReads { window: [number, number]; sites: LedgerRotationReadSite[] }
+type LedgerRotationReadSink = (reads: LedgerRotationReads) => void;
+
+// W1-T17591: OBSERVED 2026-12-20 (60 s V8 profile of serve on the Azure host) serve's main thread and the read-model slow
+// lane spent most of their CPU inflating gzip rotations here, and the profile named only this module's frames: the code
+// that asked for each union read was an async caller no profile shows. Each inflate is booked to that caller instead.
+let rotationReadSink: LedgerRotationReadSink | undefined;
+let rotationReadClock: () => number = Date.now;
+let rotationReadBook = new Map<string, LedgerRotationReadSite>();
+let rotationReadFrom = 0;
+
+/** Books every gzip rotation this isolate inflates to the code outside this module that asked for it, and hands the
+ *  sink one {@link LedgerRotationReads} per window. With no sink installed no stack is read and nothing is booked. */
+export function installLedgerRotationReadSink(sink: LedgerRotationReadSink, clock: () => number = Date.now): () => void {
+  const previous = { sink: rotationReadSink, clock: rotationReadClock, book: rotationReadBook, from: rotationReadFrom };
+  rotationReadSink = sink;
+  rotationReadClock = clock;
+  rotationReadBook = new Map();
+  rotationReadFrom = clock();
+  return () => {
+    rotationReadSink = previous.sink;
+    rotationReadClock = previous.clock;
+    rotationReadBook = previous.book;
+    rotationReadFrom = previous.from;
+  };
+}
+
+/** The first frame outside this module, async frames included (`file#function`); undefined while no sink listens. */
+function rotationReadSite(): string | undefined {
+  if (rotationReadSink === undefined) return undefined;
+  const priorPrepare = Error.prepareStackTrace;
+  const priorLimit = Error.stackTraceLimit;
+  try {
+    Error.stackTraceLimit = 32;
+    Error.prepareStackTrace = (_error, sites) => sites;
+    const holder: { stack?: unknown } = {};
+    Error.captureStackTrace(holder);
+    const sites = (holder.stack as NodeJS.CallSite[] | undefined) ?? [];
+    const own = sites[0]?.getFileName();
+    const caller = sites.find((site) => {
+      const file = site.getFileName();
+      return typeof file === "string" && file !== own && !file.startsWith("node:");
+    });
+    const file = caller?.getFileName();
+    if (!file) return "unknown";
+    const fn = caller?.getFunctionName();
+    return `${basename(file)}${fn ? `#${fn}` : ""}`;
+  } finally {
+    Error.prepareStackTrace = priorPrepare;
+    Error.stackTraceLimit = priorLimit;
+  }
+}
+
+function bookRotationRead(site: string | undefined, gzBytes: number, bytes: number): void {
+  const sink = rotationReadSink;
+  if (site === undefined || sink === undefined) return;
+  const booked = rotationReadBook.get(site) ?? { site, inflates: 0, gzBytes: 0, bytes: 0 };
+  booked.inflates += 1;
+  booked.gzBytes += gzBytes;
+  booked.bytes += bytes;
+  rotationReadBook.set(site, booked);
+  const now = rotationReadClock();
+  if (now - rotationReadFrom < LEDGER_ROTATION_READS_WINDOW_MS) return;
+  const reads: LedgerRotationReads = { window: [rotationReadFrom, now], sites: [...rotationReadBook.values()].sort((a, b) => b.bytes - a.bytes) };
+  rotationReadBook = new Map();
+  rotationReadFrom = now;
+  try {
+    sink(reads);
+  } catch (error) {
+    // Carried, not erased: a throwing sink costs this window's row, never the read that closed the window.
+    process.stderr.write(`${LEDGER_ROTATION_READS_STEP}: the row for ${reads.sites.length} site(s) was not written: ${
+      error instanceof Error ? error.message : String(error)}\n`);
+  }
+}
+
+/** A synchronous inflate, booked to `site`. */
+function inflateBooked(gunzip: (buf: Buffer) => Buffer, buf: Buffer, site: string | undefined): Buffer {
+  const out = gunzip(buf);
+  bookRotationRead(site, buf.length, out.length);
+  return out;
+}
+
 async function* countedBytes(input: AsyncIterable<Buffer>, onChunk: (bytes: number) => void): AsyncGenerator<Buffer> {
   for await (const chunk of input) {
     onChunk(chunk.length);
@@ -639,6 +728,7 @@ export async function ledgerFileRangeDigests(
   form: LedgerFileForm,
   ranges: ReadonlyArray<{ start: number; end: number }>,
 ): Promise<Array<string | undefined>> {
+  const readSite = rotationReadSite();
   const hashes = ranges.map(() => createHash("sha256"));
   const last = Math.max(0, ...ranges.map((range) => range.end));
   let at = 0;
@@ -655,6 +745,7 @@ export async function ledgerFileRangeDigests(
       if (at >= last) break;
     }
   } finally {
+    if (form === "gzip") bookRotationRead(readSite, source.bytesRead, at);
     input.destroy();
     source.destroy();
   }
@@ -697,6 +788,7 @@ export async function* openLedgerUnion(
   opts: OpenLedgerUnionOptions = {},
   io: LedgerUnionStreamIO = realLedgerUnionStreamIO,
 ): AsyncGenerator<Record<string, unknown>> {
+  const readSite = rotationReadSite();
   if (
     opts.dedupeWindowPerStep !== undefined &&
     (!Number.isInteger(opts.dedupeWindowPerStep) || opts.dedupeWindowPerStep < 1)
@@ -917,6 +1009,7 @@ export async function* openLedgerUnion(
           rows_read: rowOrdinal, decompressed_offset: decompressedBytes, compressed_bytes: compressedBytes, error: zlibCode } });
       }
       if (entry.path === livePath && archiveUnread) opts.onUnreadLive?.(entry.path);
+      if (gunzip) bookRotationRead(readSite, compressedBytes, decompressedBytes);
       // Explicit ownership rather than relying only on async-iterator return semantics: timeout,
       // server close and stale-code exit all need the active descriptor and gunzip released before
       // this generator can settle and before another rotation can open.
@@ -1160,6 +1253,7 @@ export function readLedgerUnionRawLinesSync(
   const liveFileRead = fsDeps.existsSync(livePath);
   const minimumTs = sinceMs(opts);
   const { rawLines, scan } = rawLineCollector(opts, memoCreationSite());
+  const readSite = rotationReadSite();
   let filesRead = 0;
 
   const readEntry = (entry: LedgerCorpusEntry): void => {
@@ -1167,7 +1261,7 @@ export function readLedgerUnionRawLinesSync(
     try {
       const buf = fsDeps.readFileSync(entry.path);
       filesRead += 1;
-      scan(entry.form === "gzip" ? fsDeps.gunzipSync(buf) : buf);
+      scan(entry.form === "gzip" ? inflateBooked(fsDeps.gunzipSync, buf, readSite) : buf);
     } catch {
       // deliberate: archive read failures are reported through unread rather than thrown.
       unread.push(entry.path);
@@ -1289,6 +1383,7 @@ export async function readLedgerUnionRawLinesAsync(
   // read for want of a manifest never reaches the caller.
   const keepInWindow = opts.keep;
   const site = memoCreationSite();
+  const readSite = rotationReadSite();
   const { rawLines, scan, checkpoint } = rawLineCollector(maximumTs === undefined ? opts : {
     ...opts,
     keep: (line: string) => (keepInWindow?.(line) ?? true) && lineStampedWithin(line, minimumTs, maximumTs),
@@ -1333,7 +1428,13 @@ export async function readLedgerUnionRawLinesAsync(
     const restore = checkpoint();
     try {
       if (entry.form === "gzip") filesRead += 1;
-      if (entry.form === "gzip") await pipeline(nodeCreateReadStream(entry.path, { highWaterMark: 1 << 20 }), createGunzip({ chunkSize: 1 << 20 }), scanStream);
+      if (entry.form === "gzip") {
+        const source = nodeCreateReadStream(entry.path, { highWaterMark: 1 << 20 });
+        let inflated = 0;
+        await pipeline(source, createGunzip({ chunkSize: 1 << 20 }),
+          (input: AsyncIterable<Buffer>) => scanStream(countedBytes(input, (bytes) => { inflated += bytes; })));
+        bookRotationRead(readSite, source.bytesRead, inflated);
+      }
       else buf = await nodeReadFile(entry.path);
       if (buf !== undefined) filesRead += 1;
     } catch {
@@ -1675,6 +1776,9 @@ export function createLedgerRotationMemo(
   if (io.durableDigest && (!io.holder || !io.durableDigest.reducerVersion)) {
     throw new Error("rotation digests require a holder and reducer version");
   }
+  const memoName = io.holder ?? memoCreationSite();
+  // W1-T17591: a memo's inflates are booked to the memo, named as the memo book names it, whoever asks it to load.
+  const memoReadSite = `memo:${memoName}`;
   const statKey = io.statKey ?? ((path: string) => {
     const stat = nodeStatSync(path);
     return `${stat.size}:${stat.mtimeMs}`;
@@ -1778,6 +1882,7 @@ export function createLedgerRotationMemo(
         // Preserve the existing injected-buffer seam; real files use bounded streaming below.
         const raw = await readFile(entry.path);
         const buf = entry.form === "gzip" ? await gunzipAsync(raw) : raw;
+        if (entry.form === "gzip") bookRotationRead(memoReadSite, raw.length, buf.length);
         for (let at = 0; at < buf.length; ) {
           const slice: Array<Record<string, unknown>> = [];
           const scanned = scanLedgerBuffer(buf, io.pattern, (row, line) => slice.push(io.projectLine?.(row, line) ?? row),
@@ -1821,7 +1926,11 @@ export function createLedgerRotationMemo(
         const source = nodeCreateReadStream(entry.path);
         // pipeline propagates source/decompressor errors and closes both on failure; no partial
         // memo is installed. Keep the existing failed-marker/inline-retry behavior below.
-        if (entry.form === "gzip") await pipeline(source, createGunzip(), consume);
+        if (entry.form === "gzip") {
+          let inflated = 0;
+          await pipeline(source, createGunzip(), (input: AsyncIterable<Buffer>) => consume(countedBytes(input, (bytes) => { inflated += bytes; })));
+          bookRotationRead(memoReadSite, source.bytesRead, inflated);
+        }
         else await pipeline(source, consume);
       }
       const read = { rows, torn, tornLines };
@@ -1940,7 +2049,7 @@ export function createLedgerRotationMemo(
       };
     },
   };
-  enterLedgerMemoBook(io.holder ?? memoCreationSite(), "rotation-memo", result, measureRotationMemo);
+  enterLedgerMemoBook(memoName, "rotation-memo", result, measureRotationMemo);
   return result;
 }
 
@@ -2021,6 +2130,7 @@ export function readLedgerUnionRecordsSync(
   const livePath = ledgerLivePath(stateDir);
   const liveFileRead = opts.readLiveRecords !== undefined ? true : fsDeps.existsSync(livePath);
   const minimumTs = sinceMs(opts);
+  const readSite = rotationReadSite();
   const seen = createLedgerLineSeen();
   const rows: Array<Record<string, unknown>> = [];
   const stepsSeen = new Set<string>();
@@ -2079,7 +2189,7 @@ export function readLedgerUnionRecordsSync(
     const buf = fsDeps.readFileSync(entry.path);
     const rows: Array<Record<string, unknown>> = [];
     const tornLines: string[] = [];
-    const bad = scanBuffer(entry.form === "gzip" ? fsDeps.gunzipSync(buf) : buf,
+    const bad = scanBuffer(entry.form === "gzip" ? inflateBooked(fsDeps.gunzipSync, buf, readSite) : buf,
       (row, line) => rows.push(opts.projectRotationLine?.(row, line) ?? row), (line) => tornLines.push(line), skipSeen);
     return { rows, torn: bad, tornLines };
   };
@@ -2098,7 +2208,7 @@ export function readLedgerUnionRecordsSync(
       }
       const buf = fsDeps.readFileSync(entry.path);
       filesRead += 1;
-      addBuffer(entry.form === "gzip" ? fsDeps.gunzipSync(buf) : buf);
+      addBuffer(entry.form === "gzip" ? inflateBooked(fsDeps.gunzipSync, buf, readSite) : buf);
       return opts.satisfied?.(stepsSeen) ?? false;
     } catch {
       // deliberate: archive read failures are surfaced in unread for callers that refuse partial coverage.
@@ -2194,6 +2304,8 @@ export function ledgerRotationDigests(
 ): { rotationRecords: LedgerRotationHook; counts: () => LedgerRotationDigestCounts } {
   if (!opts.holder || !opts.reducerVersion) throw new Error("rotation digests require a holder and reducer version");
   const counts: LedgerRotationDigestCounts = { hits: 0, parsed: 0, writeFailed: 0, pruned: 0 };
+  // W1-T17591: a digest holder's parses are booked to the holder, whoever asks it for a rotation.
+  const readSite = `digest:${opts.holder}`;
   const directory = join(stateDir, "cache", "rotation-digests", encodeURIComponent(opts.holder).replaceAll(".", "%2E"));
   const pathOf = (entry: LedgerCorpusEntry): string => join(directory, `${basename(entry.path)}.json`);
   try {
@@ -2233,7 +2345,7 @@ export function ledgerRotationDigests(
     const buf = fsDeps.readFileSync(entry.path);
     const rows: Array<Record<string, unknown>> = [];
     const tornLines: string[] = [];
-    const torn = scanLedgerBuffer(entry.form === "gzip" ? fsDeps.gunzipSync(buf) : buf, opts.rawPattern,
+    const torn = scanLedgerBuffer(entry.form === "gzip" ? inflateBooked(fsDeps.gunzipSync, buf, readSite) : buf, opts.rawPattern,
       (row, line) => rows.push(opts.projectLine?.(row, line) ?? row), 0, Number.POSITIVE_INFINITY, (line) => tornLines.push(line)).bad;
     const read: LedgerRotationRecords = { rows: reduce(rows), torn, tornLines };
     if (opts.verifyRotationContents) read.archiveFingerprint = hash("sha256", buf);

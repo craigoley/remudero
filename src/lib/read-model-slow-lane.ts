@@ -51,6 +51,7 @@ import { BOARD_CATALOG_REFRESH_MS, BOARD_CATALOG_WIRE_VERSION, createWorkerBoard
 import { NO_INSTANCE_RATIFY } from "./instance-gateway.js";
 import { collectDailyProgress, type DailyProgressCollectionConfig } from "./daily-progress-collector.js";
 import type { DailyProgressPublication } from "./daily-progress-store.js";
+import { installLedgerRotationReadSink, LEDGER_ROTATION_READS_STEP } from "./ledger-union.js";
 
 const SLOW_LANE_KIND = "remudero-read-model-slow-lane" as const;
 /** BACKSTOP: the lane's heap; a unit that outgrows it kills this thread, never serve's. */
@@ -559,7 +560,11 @@ export function runSlowLaneWorker(
 }
 
 if (!isMainThread && (workerData as { kind?: unknown } | undefined)?.kind === SLOW_LANE_KIND && parentPort) {
-  runSlowLaneWorker(parentPort, workerData as SlowLaneData);
+  const port = parentPort;
+  // W1-T17591: this thread's rotation inflates, booked to the unit's code that asked for each.
+  installLedgerRotationReadSink((reads) => port.postMessage({ type: "log", step: LEDGER_ROTATION_READS_STEP,
+    extra: { thread: "slow-lane", ...reads } } satisfies SlowLaneMessage));
+  runSlowLaneWorker(port, workerData as SlowLaneData);
 }
 
 export interface SlowLane {
