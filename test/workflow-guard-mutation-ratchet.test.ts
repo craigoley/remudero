@@ -12,6 +12,7 @@
 import assert from "node:assert/strict";
 import { availableParallelism } from "node:os";
 import { test } from "node:test";
+import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 // @ts-expect-error — this executable .mjs intentionally has no declaration output; the complete
 // seam consumed by this TypeScript suite is declared immediately below rather than left as any.
@@ -377,6 +378,59 @@ test("a catch that reproduces when the suite is re-run alone still covers the gu
   );
   assert.deepEqual(out, { covered: true, by: "test/a.test.ts" });
   assert.deepEqual(confirmed, ["test/a.test.ts"], "only the catching suite pays for the re-run");
+});
+
+const CLEAN_CORPUS_WORKFLOW = 'jobs:\n  j:\n    steps:\n      - run: |\n          if [ "$A" ]; then\n            exit 0\n          fi\n';
+
+test("a suite red only under the pool does not refuse the clean corpus", (t) => {
+  const suite = "test/fixtures/golden-verdicts/dead-proof/checkout/test/existing.test.ts";
+  // The real confirming child needs its own Node test runner.
+  const testContext = process.env.NODE_TEST_CONTEXT;
+  delete process.env.NODE_TEST_CONTEXT;
+  t.after(() => {
+    if (testContext !== undefined) process.env.NODE_TEST_CONTEXT = testContext;
+  });
+  const errors: string[] = [];
+  const code = main([], {
+    readCi: () => CLEAN_CORPUS_WORKFLOW,
+    readBaseline: () => ({ guards: {} }),
+    suites: () => [suite],
+    createScratch: () => ({ root: REPO_ROOT, cleanup: () => {} }),
+    runBatch: () => [{ failed: true }],
+    classify: () => ({ covered: true, by: suite }),
+    log: () => {},
+    err: (message: string) => errors.push(message),
+  });
+  assert.equal(code, 0, errors.join("\n"));
+  assert.deepEqual(errors, []);
+});
+
+test("a suite still red when re-run alone still refuses the clean corpus", () => {
+  const green = "test/green.test.ts";
+  const red = "test/red.test.ts";
+  const incomplete = "test/incomplete.test.ts";
+  const confirmed: Array<[string, string]> = [];
+  const errors: string[] = [];
+  const code = main([], {
+    readCi: () => CLEAN_CORPUS_WORKFLOW,
+    readBaseline: () => ({ guards: {} }),
+    suites: () => [green, red, incomplete],
+    createScratch: () => ({ root: "/clean-scratch", cleanup: () => {} }),
+    runBatch: (batch: string[]) => batch[0] === incomplete
+      ? [{ failed: true }]
+      : [{ failed: false }, { failed: true }, null],
+    confirmSuite: (suite: string, root: string) => {
+      confirmed.push([suite, root]);
+      return { failed: suite === incomplete ? undefined : true };
+    },
+    classify: () => assert.fail("a red clean corpus must stop mutation"),
+    log: () => {},
+    err: (message: string) => errors.push(message),
+  });
+  assert.equal(code, 1);
+  assert.deepEqual(confirmed, [[red, "/clean-scratch"], [incomplete, "/clean-scratch"]]);
+  assert.match(errors[0], /test\/red\.test\.ts is already failing/);
+  assert.match(errors[0], /test\/incomplete\.test\.ts produced no `# fail` summary/);
 });
 
 test("ratchetPoolWidth returns one less than the core count and never less than one", () => {

@@ -490,7 +490,7 @@
     {
       "path": "docs/forensics/check-proof-executor-parity-timeout.md",
       "title": "Check-proof executor parity timeout",
-      "summary": "Measurements at `0c6054132a0879b6696b38eec78e78da08c49933` on Node v24.23.0, Linux.",
+      "summary": "Focused December 20 reruns isolate the 60000 ms baseline timeout; the 180000 ms controls complete.",
       "grepHint": "Check-proof executor parity timeout"
     },
     {

@@ -636,6 +636,8 @@ export interface RunTaskCommandHost {
     derivedCommit?: { subject: string; reason: string };
     leftEdits?: () => boolean;
     assignmentId?: string;
+    /** W1-T14420: the PR's own anchored Remudero-Task id (or its reader, called only when a message is built). */
+    prTaskId?: string | (() => Promise<string | undefined>);
     requireMergeHead?: boolean;
     log: (step: string, extra?: Record<string, unknown>) => void;
     say: (msg: string) => void;
@@ -6033,7 +6035,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
         maxTurns: RECON_MAX_TURNS,
         maxBudgetUsd: budgetUsd, // dollars are the real backstop (WS-0 knob a).
         config,
-        prompt: renderReconPrompt(planIndexBlock, operatorNotesBlock, task, recordPath) +
+        prompt: renderReconPrompt(planIndexBlock, operatorNotesBlock, task, recordPath, opsTaskContract) +
           withPrerequisiteOutcomes("", reconRecordContext) + withPrerequisiteOutcomes("", prerequisiteOutcomeBlock) +
           withPrerequisiteOutcomes("", ledgerEvidenceBlock),
       });
