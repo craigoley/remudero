@@ -32,7 +32,7 @@ import { closeSync, existsSync, fstatSync, openSync, readFileSync } from "node:f
 import { copyFile, mkdtemp, realpath, rm, symlink } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
-import { dirname, isAbsolute, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { performance } from "node:perf_hooks";
 import { setTimeout as delay } from "node:timers/promises";
 import { parse, type AnyNode, type CallExpression, type Expression, type Super } from "acorn";
@@ -89,7 +89,7 @@ import { FIX_CI_WAIT_HANDOFF_STEP, pendingQualityGateNames, type FixCiWaitHandof
 import { dropDerivativeAggregateCiFailure } from "../../lib/derivative-ci-failure.js";
 import { ghJson, parseReport, foreignTreeStandDownReason, workerTranscript, worktreeAdd, worktreeRemove, type SpawnWorkerArgs, type ForeignTreeStandDown, type RegisteredWorktree, type WorkerResult, workerContinuation, describeWorkerAdmissionHold, type WorkerAdmissionHold } from "../../lib/worker.js";
 import { fleetAdmissionHold } from "../../lib/fleet-control.js";
-import { hostWorktreeGit, hostWorktreeGitAsync } from "../../lib/worktree-git.js";
+import { hostWorktreeGit, hostWorktreeGitAsync, WorktreePointerRefusedError } from "../../lib/worktree-git.js";
 import { observeComputedPlacement } from "../../lib/test-path-resolver.js";
 import { recordInstrumentGrantShadow } from "../../lib/instrument-grant.js";
 import { gateGrantFile, gateLooseningRefusal, isGateJudgedPath, mergedJudgeSettled, readPrConversation, type PrConversation } from "../../lib/fix-round-gate-loosening.js";
@@ -2903,7 +2903,70 @@ function changeRefusalInstruction(reason: string): string | undefined {
   if (reason === ASSERTION_REMOVED_REASON) return "restore every assertion listed above to the test that named it, then add new assertions beside them; a proof-named test must keep what it asserted. If the finding cannot be answered with those assertions kept, report NEEDS_DESIGN naming the test.";
   if (reason.startsWith(PROOF_ANCHOR_LOST)) return "keep the line each acceptance grep proof matches in the file the proof names; edit it in place instead of moving it, or amend the proof in your report's PROOF_AMENDMENT block with a pattern and path that match your tree.";
   if (reason.startsWith(EXPECTATION_REWRITE)) return "never change a test's expected value unless the review finding you are answering names that test; restore the expectation and fix the code, or report NEEDS_DESIGN naming the assertion.";
+  if (reason.startsWith(TEST_DELETION)) return "restore each listed test file and fix the code, or report NEEDS_DESIGN if the finding requires deleting the test.";
   return undefined;
+}
+
+const TEST_DELETION = "fix-round-test-deletion:";
+
+/** INVARIANT a-round-never-deletes-a-test-unasked: each test file removed by the round needs a review reference. */
+async function readTestDeletionRefusal(
+  worktree: string, base: string, head: "HEAD" | undefined, review: FixEvidence["review"], say: (line: string) => void,
+): Promise<string | undefined> {
+  if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(base)) return undefined;
+  const git = (args: string[]) => hostWorktreeGitAsync(worktree, args, { maxBuffer: 1 << 26 });
+  const paths = async (revs: string[], filter: string[]) => (await git([
+    "diff", "--name-only", "-z", ...filter, ...revs, "--", "test/",
+  ])).split("\0").filter(path => ASSERTION_TEST_FILE.test(path));
+  const deletedPaths = (revs: string[]) => paths(revs, ["--find-renames", "--diff-filter=D"]);
+  const optional = (args: string[]) => git(args).then(out => out.trim(), (error: { code?: unknown }) => {
+    if (error.code === 1) return undefined;
+    throw error;
+  });
+  try {
+    const candidates = await deletedPaths(head ? [base, head] : [base]);
+    if (candidates.length === 0) return undefined;
+    // A shell-less worker can move a test to an untracked destination. Include it for Git's rename detection.
+    const savedTree = head === undefined ? await worktreeContentTree(worktree, say) : undefined;
+    const deleted = savedTree === undefined ? candidates : await deletedPaths([base, savedTree]);
+    if (deleted.length === 0) return undefined;
+
+    // Main can remove a test in a merge. A PR version that differs from the old main still needs review evidence.
+    const main = await optional(["rev-parse", "--verify", "--quiet", "refs/remotes/origin/main"]);
+    const inherited = new Set<string>();
+    if (main !== undefined) {
+      const incoming = head ?? await optional(["rev-parse", "--verify", "--quiet", "MERGE_HEAD"]) ?? "HEAD";
+      const [oldMain, newMain] = await Promise.all([
+        optional(["merge-base", base, main]), optional(["merge-base", incoming, main]),
+      ]);
+      if (oldMain !== undefined && newMain !== undefined && oldMain !== newMain) {
+        const [removedOnMain, changedOnPr] = await Promise.all([
+          deletedPaths([oldMain, newMain]), paths([oldMain, base], ["--no-renames"]),
+        ]);
+        const prPaths = new Set(changedOnPr);
+        for (const path of removedOnMain) if (!prPaths.has(path)) inherited.add(path);
+      }
+    }
+
+    const unmet = review?.unmetCriteria ?? [];
+    const findings = (review?.findings ?? []).filter(finding => unmet.some(c => c.criterionIndex === finding.criterionIndex));
+    const text = [
+      ...findings.flatMap(({ mechanism, remedy }) => [mechanism, remedy ?? ""]),
+      ...unmet.flatMap(({ claim, proof, reason }) => [claim, proof, reason]),
+    ];
+    const unnamed = deleted.filter(path => {
+      if (inherited.has(path) || findings.some(f => f.path === path || f.changedProducer?.path === path)) return false;
+      const escape = (name: string) => name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const reference = new RegExp(`(?<![\\w./-])(?:\\./)?(?:${escape(path)}|${escape(basename(path))})(?![\\w/-]|\\.[\\w.-])`);
+      return !text.some(value => reference.test(value));
+    });
+    return unnamed.length === 0 ? undefined
+      : `${TEST_DELETION} the round deletes test files its answered review evidence does not name: ${unnamed.join(", ")}`;
+  } catch (error) {
+    // The scope and push guards handle an unreadable worktree pointer.
+    if (error instanceof WorktreePointerRefusedError) return undefined;
+    throw error;
+  }
 }
 
 const ASSERT_MESSAGE_POSITION: Readonly<Record<string, number>> = {
@@ -3240,7 +3303,9 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
   const roundRows: Record<string, unknown>[] = [];
   let renameDodgeBaseSha: string | undefined;
   let preflightRefusedBaseSha: string | undefined;
-  const renameDodgeAt = async (base: string, head?: "HEAD", answered?: unknown, report?: string) => {
+  const renameDodgeAt = async (base: string, head?: "HEAD", evidence?: FixEvidence, report?: string) => {
+    const deletion = await readTestDeletionRefusal(opts.worktreePath, base, head, evidence?.review, deps.say);
+    if (deletion !== undefined) return deletion;
     const input = await readRenameDodgeRound(opts.worktreePath, base, head);
     // W1-T15553: a round that removes or changes a main-held assertion is refused by the same commit and push hook.
     // The PR's own acceptance proof files are exempt: the reviewer judges them, and a round may sharpen them (W1-T15206).
@@ -3249,7 +3314,8 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       ?? await readInvariantDropRefusal(opts.worktreePath, base, head)
       // W1-T15064: no round rewrites a test expectation unless the review finding it answers names that test.
       ?? await readExpectationRewriteRefusal((args) => hostWorktreeGitAsync(opts.worktreePath, args, { maxBuffer: 1 << 26 }),
-        opts.worktreePath, base, head, answered,
+        opts.worktreePath, base, head,
+        [evidence?.review?.unmetCriteria, evidence?.review?.findings, evidence?.actionableGateFailures, evidence?.proofDiscrimination],
         (error) => deps.log("fix.gate_read_error", { site: "rung.strike", read: "expectation_diff", error }))
       // W1-T16295: a round that stops matching a grep proof that matched at its start, without amending it, is refused.
       ?? await readProofAnchorRefusal(opts.worktreePath, base, head,
@@ -6332,9 +6398,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     let proofAnchorReport = workerTranscript(fixResult);
     const checkRoundRename = async (head?: "HEAD") => {
       const base = renameDodgeBaseSha ?? roundStartSha;
-      return base === undefined ? undefined : renameDodgeAt(base, head,
-        [evidence.review?.unmetCriteria, evidence.review?.findings, evidence.actionableGateFailures, evidence.proofDiscrimination],
-        proofAnchorReport);
+      return base === undefined ? undefined : renameDodgeAt(base, head, evidence, proofAnchorReport);
     };
     let renameRefusal = await checkRoundRename();
     // W1-T15498: a refused change is answered once in the worker's own session, so it costs a turn, not a strike. The
