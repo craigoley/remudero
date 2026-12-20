@@ -13751,3 +13751,24 @@
 # (plan/tasks.d/W1-T3764-*.yaml) is already `retirement: closed`; #6029 made the control accept
 # /^(?:hooks\/pre-push:)?1:#!\/bin\/sh$/m and test/a-proof-can-name-an-extensionless-file.test.ts
 # passes (6/6) on main. Nothing left to change; W1-T5973 (scope update) is therefore moot.
+
+- id: W1-T9407
+  title: "THE CI FRICTION GARDENER'S COSTLIEST OPEN CAUSE — check:ci-log:coverage-shard cost 54.8 PR minute(s) across 36 round(s) on 32 pull request(s)"
+  repo: remudero
+  depends_on: []
+  type: implement
+  verify: human
+  risk: high
+  priority: 1.12
+  status: queued
+  attempts: 0
+  author_class: machine
+  origin: "ci-friction:check:ci-log:coverage-shard"
+  files:
+    - src/lib/config.ts
+    - src/lib/sweep.ts
+    - src/lib/prompt-render.ts
+  acceptance:
+    - claim: "the harness no longer spends a fix round on check:ci-log:coverage-shard"
+      proof: "unit test: W1-T9407: check:ci-log:coverage-shard is prevented, not retried"
+  note: "Restored from git history (plan/tasks.d/W1-T9407-check-ci-log-coverage-shard.yaml) after its move to the ops catalog. files: widened to src/lib/sweep.ts and src/lib/prompt-render.ts, the paths its failing tests exercise; test/ and plan/ paths are not granted."
