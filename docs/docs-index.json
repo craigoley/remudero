@@ -302,6 +302,12 @@
       "grepHint": "W1-T17015 authoritative record search"
     },
     {
+      "path": "docs/audits/w1-t17298-ci-log-retrieval.md",
+      "title": "Retrieve the CI logs the committed forensic account cites and record the outcome of each run",
+      "summary": "GitHub records both cited Actions runs for PR #21229 as failures.",
+      "grepHint": "Retrieve the CI logs the committed forensic account cites and record the outcome of each run"
+    },
+    {
       "path": "docs/audits/wider-gate-stall-outcomes.md",
       "title": "GitHub outcomes for replayed stalls and close candidates",
       "summary": "GitHub outcomes for 106 replayed PRs and the inferred count of stalls a wider gate would have ended.",
