@@ -5,6 +5,8 @@ import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { ownedFixtureDir } from '#test/helpers/owned-fixture-dir.js';
 import { REPO_ROOT } from '#test/helpers/repo-root.js';
+// @ts-expect-error — plain .mjs, no declaration file.
+import { main } from '#scripts/test-with-retry.mjs';
 
 // @source-text-subject: this census inventories literal internal API references and their guards.
 // @census-reads: src/ scripts/ test/ .github/ docs/ plan/ — inventory spans all tracked references.
@@ -146,6 +148,23 @@ test('W1-T14119 criterion 1: coverage rebuild refuses a mismatched Node and name
     assert.equal(child.output.includes(loadMarker), version === pin, child.output);
     if (version !== pin) assert.ok(child.output.includes(`repository-pinned Node ${pin}; running ${mismatch}`), child.output);
     else assert.match(readFileSync(output, 'utf8'), /SF:.*covered\.mjs/);
+  }
+});
+
+test('W1-T14119: the rebuild entry reports the pinned-version failure in process', async (t) => {
+  const { dir } = ownedFixtureDir(t, 'w1-t14119-entry-');
+  const errors: string[] = [];
+  t.mock.method(console, 'error', (message: string) => errors.push(message));
+  const originalVersion = Object.getOwnPropertyDescriptor(process, 'version')!;
+  Object.defineProperty(process, 'version', { value: `v${mismatch}` });
+  try {
+    assert.equal(await main(['--rebuild-coverage', dir]), 1);
+    assert.deepEqual(errors, [
+      `test-with-retry: coverage rebuild failed: raw coverage merge requires the repository-pinned Node ${pin}; running ${mismatch}`,
+    ]);
+    assert.deepEqual(readdirSync(dir), [], 'a rejected rebuild writes no coverage output');
+  } finally {
+    Object.defineProperty(process, 'version', originalVersion);
   }
 });
 
