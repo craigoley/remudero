@@ -88,7 +88,8 @@ test("a proposal declined and then restored is judged on its other predicates ag
     { step: "panel.proposal_restored", id: "P-declined", reason: "taken back" },
   ]);
   try {
-    await quietly(() => approveCommand(["P-declined"], { config: f.config, gateway: f.gateway }));
+    // W1-T14312: approve drafts an undrafted operator-only proposal first; the stand-in drafts nothing, so it stays undrafted.
+    await quietly(() => approveCommand(["P-declined"], { config: f.config, gateway: f.gateway, draftBatch: async () => [] }));
     const refused = f.rows().filter((r) => r.step === "ratify.approve_refused" && r.task_id === "P-declined");
     assert.equal(refused.length, 1);
     assert.equal(refused[0]!.state, "not_ready", "with no drafted candidate it is not ready, and nothing else");

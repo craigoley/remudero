@@ -175,3 +175,105 @@ measured HEAD. Criterion (b) has a complete measured bracket. Criterion (c)'s ma
 failure class and criterion (d)'s mandatory defect-fix location cannot be established without
 the missing failure. The original failing revision, command, environment and TAP transcript
 are needed before a later fix can be justified; no historical cause is claimed here.
+
+## DIAGNOSIS(ad9f5904d575bb6f0240114dd3beffa5685a7c7f)
+
+AD9F5904_DIAGNOSIS: The +0.001-day run passed. The +2- and +8-day runs each failed the publish subtest, with different errors from the shell's publish path.
+
+Measured on 2026-12-20 from a `git archive` of the proposed commit, with its embedded SHA
+verified by `git get-tar-commit-id`. The runner used Node `v24.24.0` and the host's installed
+tsx `4.23.15` on Debian 12 and Linux `7.0.0-1017-azure`. The runs were sequential, each with
+a fresh, empty private `TMPDIR`. After each run, a separate process with the same preloads
+checked that shifted `Date.now()` fell within the real `/bin/date` sampling bounds plus
+the requested offset (`86400`, `172800000`, and `691200000` ms respectively).
+
+```sh
+TMPDIR="$private_tmp" FK_SHIFT_DAYS="$shift" node --test --test-reporter=tap \
+  --import tsx --import ./test/setup/tmp-hygiene.ts \
+  --import ./scripts/clock-shift.mjs \
+  test/the-beat-publishes-each-daemons-memory-high.test.ts
+```
+
+AD9F5904_TAP_ASSERTION: +0.001 days NOT REPRODUCED. At +2 and +8 days, the first failure was subtest 4 and the same shell exit-status assertion observed `1 !== 0`.
+
+### +0.001 days, NOT REPRODUCED (exit 0)
+
+```text
+1..6
+# tests 6
+# suites 0
+# pass 6
+# fail 0
+# cancelled 0
+# skipped 0
+# todo 0
+# duration_ms 24058.276232
+```
+
+### +2 days (exit 1)
+
+```text
+not ok 4 - a published beat keeps the raw counters so the next beat can take a delta
+```
+
+```text
+    fleet-heartbeat: BEAT NOT PUBLISHED — could not build the payload tree
+
+
+    1 !== 0
+```
+
+```text
+1..6
+# tests 6
+# suites 0
+# pass 5
+# fail 1
+# cancelled 0
+# skipped 0
+# todo 0
+# duration_ms 18718.480805
+```
+
+### +8 days (exit 1)
+
+```text
+not ok 4 - a published beat keeps the raw counters so the next beat can take a delta
+```
+
+```text
+    fleet-heartbeat: BEAT NOT PUBLISHED — could not write the payload blob
+
+
+    1 !== 0
+```
+
+```text
+1..6
+# tests 6
+# suites 0
+# pass 5
+# fail 1
+# cancelled 0
+# skipped 0
+# todo 0
+# duration_ms 14536.550592
+```
+
+Both failure stacks point to the same assertion in
+`test/the-beat-publishes-each-daemons-memory-high.test.ts:125`, quoted verbatim below.
+
+```ts
+    assert.equal(result.status, 0, `${result.error ?? ""}\n${result.stderr}`);
+```
+
+AD9F5904_DOCTRINE_CLASS: Independent defect in the observed publish runs. The shell exited 1 while building the payload tree at +2 days and while writing the payload blob at +8 days.
+
+The [clock-shift doctrine](../../doctrine/investigation-discipline/clock-shift-enoent.md)
+distinguishes a failing date assertion from an `ENOENT` or unreadable fixture path. The interval
+subtest passed at all three shifts. Both failures came from the Git pipelines in `publish_beat`
+at lines 2375 and 2379 of `scripts/fleet-heartbeat.sh`. The fixture's Git stub at suite line 84
+prints `fixture-sha` without reading stdin. Both pipelines feed data to that stub under
+`pipefail`. TAP identifies each failed pipeline and gives the shell's final exit status.
+Which command failed within each pipeline remains undetermined. A separate unshifted run
+selected just the publish subtest and passed (exit 0, `# tests 1`, `# pass 1`, `# fail 0`).
