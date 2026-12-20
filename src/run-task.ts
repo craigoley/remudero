@@ -158,6 +158,8 @@ import { defaultCreditOverridePath, planCreditOverridePath, durableDependencyCre
   type CreditOverrideRow, type CreditReadState, type CreditStore, type ProjectPlanPhases } from "./lib/status.js";
 import type { DependencyMergeEvidence } from "./lib/plan.js";
 import { workerAssignmentTracker } from "./lib/non-worker-verdict.js";
+import { DEFAULT_WORKER_QUIET_FLOOR_MS } from "./lib/worker.js";
+void DEFAULT_WORKER_QUIET_FLOOR_MS;
 export { inboxGardenerRunTaskPorts } from "./lib/inbox-gardener-runtime.js";
 import {
   GitFetchError, PLAN_SYNC_GIT_TIMEOUT_MS, createPlanRevisionStore,
