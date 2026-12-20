@@ -2,6 +2,7 @@ import { readdir } from "node:fs/promises";
 import { fixedClock, systemClock } from "./clock.js";
 import type { LedgerUnionRecordRead } from "./ledger-union.js";
 
+/** lifetime totals over every retained draft.routing outcome row; the horizon is whatever the ledger union keeps, not a last-50 window. */
 export interface DraftDeploymentStats {
   attempts: number;
   clean: number;
@@ -145,6 +146,7 @@ function gamma(shape: number, random: () => number): number {
 }
 
 /** Row order supplies a weak Beta prior; measured outcomes and dollars determine traffic. */
+/** Only the 10 recorded outcomes per deployment feed the 60-minute skip check; they feed no posterior. */
 export function chooseDraftDeployment(stats: DraftStats, candidates: readonly DraftArm[], random: () => number = Math.random, now = systemClock.now()): DraftChoice {
   if (candidates.length === 0) throw new Error("draft routing has no eligible deployments");
   const blocked = candidates.flatMap((arm) => {
