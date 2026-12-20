@@ -37,8 +37,10 @@ function stateDir(t: TestContext): string {
   return dir;
 }
 
-function ledgerRows(dir: string): Record<string, unknown>[] {
-  return readFileSync(join(dir, LEDGER_FILENAME), "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line));
+/** The incident events a lane pass wrote to the state dir's live ledger. */
+function incidentEvents(dir: string): Record<string, unknown>[] {
+  return readFileSync(join(dir, LEDGER_FILENAME), "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line))
+    .filter((row) => row.step === "incident.event");
 }
 
 function judged(nowIso: string, stage: string, rows: readonly FleetFlowRow[] = ROWS) {
@@ -157,11 +159,11 @@ test("W1-T17574 the SRE lane turns a sweep-stage finding into one flow incident"
   });
   // The second slow pass is not yet an incident; the lane learns its stored history from it.
   assert.equal((await pass(SECOND_SLOW)).filed, undefined);
-  assert.deepEqual(ledgerRows(dir).filter((row) => row.step === "incident.event"), []);
+  assert.deepEqual(incidentEvents(dir), []);
   append(third, written!);
   const result = await pass(THIRD_SLOW);
 
-  const events = ledgerRows(dir).filter((row) => row.step === "incident.event");
+  const events = incidentEvents(dir);
   assert.equal(events.length, 1);
   assert.deepEqual(events[0], {
     ...events[0], task_id: "INCIDENT", kind: "flow", source: "sre-lane", template_id: "sre-lane.flow-finding",
