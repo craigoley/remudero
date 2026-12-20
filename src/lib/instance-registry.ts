@@ -54,6 +54,7 @@ export type InstanceRegistryErrorCode =
   | "invalid_retired"
   | "invalid_mode"
   | "invalid_primary"
+  | "invalid_escalation_repository"
   | "duplicate_primary"
   | "no_primary"
   | "duplicate_live_repo";
@@ -90,6 +91,11 @@ export interface RegistryInstance {
    * declares `primary:`; a retired row's `primary` is ignored (never carried here).
    */
   primary?: boolean;
+  /**
+   * W1-T15071 — the private repository this instance's escalation issues are filed in (`owner/name`), present only
+   * when the row declares `escalation_repository:`. Never carried by the public projection ({@link projectRegistry}).
+   */
+  escalationRepository?: string;
 }
 
 export interface InstanceRegistry {
@@ -105,6 +111,11 @@ const PROJECT_ID = /^[a-z0-9][a-z0-9_-]*$/;
 interface RawInstance {
   name: string;
   fields: Map<string, string>;
+}
+
+/** `owner/name` in GitHub's alphabet; a name of dots only would leave a checkout directory. */
+function isOwnerName(value: string): boolean {
+  return OWNER_NAME.test(value) && !/(^|\/)\.+(\/|$)/.test(value);
 }
 
 /** The `instances:` block as raw rows, in the shell readers' grammar. */
@@ -194,6 +205,12 @@ export function parseInstanceRegistry(text: string): InstanceRegistry {
     if (primary !== undefined && primary !== "true" && primary !== "false") {
       throw new InstanceRegistryError("invalid_primary", `instance '${row.name}' primary must be true or false`);
     }
+    // W1-T15071: the escalation repository is validated as `owner/name` here, so a row that cannot name one is refused.
+    const escalationRepository = row.fields.get("escalation_repository");
+    if (escalationRepository !== undefined && !isOwnerName(escalationRepository)) {
+      throw new InstanceRegistryError("invalid_escalation_repository",
+        `instance '${row.name}' escalation_repository is not owner/name`);
+    }
     // Preserve the shape of pre-mode registry rows as well as their live behavior. Callers
     // resolve an absent mode to live at the decision boundary.
     return {
@@ -203,6 +220,7 @@ export function parseInstanceRegistry(text: string): InstanceRegistry {
       live: retired !== "true",
       ...(mode === undefined ? {} : { mode }),
       ...(primary === undefined || retired === "true" ? {} : { primary: primary === "true" }),
+      ...(escalationRepository === undefined ? {} : { escalationRepository }),
     };
   });
   const liveRepos = new Map<string, string>();
@@ -331,4 +349,29 @@ export function registryInstanceForRepo(
     && (row.fields.get("github_repo") || row.fields.get("repo"))?.toLowerCase() === want);
   if (matches.length === 1) return { name: matches[0]!.name };
   return { reason: matches.length === 0 ? "no_registry_match" : "several_registry_matches" };
+}
+
+/** W1-T15071 — what a registry says of the repository an instance's escalation issues are filed in. */
+export type RegistryEscalationRepository =
+  | { outcome: "named"; repository: string }
+  /** The instance's row declares none: the caller's other sources decide. */
+  | { outcome: "none" }
+  /** The row cannot be read as one repository, so the caller files nowhere: never a guess, never a fallback. */
+  | { outcome: "unresolved"; reason: "invalid_escalation_repository" | "several_registry_matches" };
+
+/**
+ * W1-T15071 — the `escalation_repository` of the one live instance whose `github_repo` (else `repo`) is `ownerRepo`,
+ * ignoring case. Every instance of one fleet names the same private repository here; the issue body names the
+ * instance's own repository. Read in the shell readers' line grammar like {@link registryInstanceForRepo}, so a registry
+ * that is not wholly valid for {@link parseInstanceRegistry} still answers for the row it is asked about.
+ */
+export function registryEscalationRepository(registryText: string, ownerRepo: string): RegistryEscalationRepository {
+  const want = ownerRepo.toLowerCase();
+  const matches = scanInstances(registryText).filter((row) => row.fields.get("retired") !== "true"
+    && (row.fields.get("github_repo") || row.fields.get("repo"))?.toLowerCase() === want);
+  if (matches.length > 1) return { outcome: "unresolved", reason: "several_registry_matches" };
+  const declared = matches[0]?.fields.get("escalation_repository");
+  if (declared === undefined) return { outcome: "none" };
+  return isOwnerName(declared) ? { outcome: "named", repository: declared }
+    : { outcome: "unresolved", reason: "invalid_escalation_repository" };
 }

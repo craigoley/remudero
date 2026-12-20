@@ -78,11 +78,13 @@ function drive(provider: "claude" | "codex", events: unknown[], reviewer?: { rec
   lineage.finish("stream-ended");
   return { receipts, counts: lineage.commandKinds() };
 }
-/** A receipt less its per-stream uuid and its kind: what a reviewer and a non-reviewer run must agree on. */
+/** A receipt less its per-stream uuid and its reviewer-only command fields: what a reviewer and a non-reviewer run must agree on. */
 const withoutStream = (receipts: WorkerToolReceipt[]) => receipts.map((receipt) => {
   const rest: Partial<WorkerToolReceipt> = { ...receipt };
   delete rest.streamId;
   delete rest.commandKind;
+  delete rest.commandDigest; // W1-T14946: the digest and cwd are the other fields a reviewer's command receipt adds
+  delete rest.cwd;
   return rest;
 });
 
@@ -256,9 +258,11 @@ async function reviewOnce(keepReviewer: boolean, pr: number = PR_NUMBER): Promis
       }) };
     }
     spawns.push(args);
-    // The reviewer's own spawn carries the reviewer field; the shadow judge's never does (asserted below).
+    // W1-T14867: the shadow judge is told apart by its Read/Grep/Glob tool surface (W1-T14946 gives it its own reviewer
+    // field, so the field no longer separates the two).
+    const shadowSpawn = JSON.stringify(args.tools) === JSON.stringify(["Read", "Grep", "Glob"]);
     const forwarded: SpawnArgs = { ...args, keychain: { platform: "linux", readCredentialFile: () => "{}" },
-      queryFn: args.reviewer === undefined ? shadowQueryFn : reviewerQueryFn };
+      queryFn: shadowSpawn ? shadowQueryFn : reviewerQueryFn };
     if (!keepReviewer) delete forwarded.reviewer;
     return spawnWorker(forwarded);
   };
