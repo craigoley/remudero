@@ -4,6 +4,7 @@ import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { canonicalWorkerProviderId, validateConfigShape, WORKER_PROVIDER_IDS, type Config, type WorkerProviderId } from "./config-schema.js";
 import { createOrReadPublished } from "./fs-race-safe.js";
+import { assertConfigPathNotLive } from "./live-write-guard.js";
 export { canonicalWorkerProviderId, WORKER_PROVIDER_IDS } from "./config-schema.js";
 export type { Config, WorkerProviderId } from "./config-schema.js";
 
@@ -341,7 +342,9 @@ export function workerCacheDir(
 
 /** Path to the instance config file. Derived, never a committed literal. */
 export function configPath(): string {
-  return join(homedir(), ".config", "remudero", "config.json");
+  const p = join(homedir(), ".config", "remudero", "config.json");
+  assertConfigPathNotLive(p);
+  return p;
 }
 
 // Why: the W1-T2414 incident this census exists to catch — docs/forensics/config.md#fixture_config_path_segments.

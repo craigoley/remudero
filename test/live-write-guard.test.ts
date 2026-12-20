@@ -6,9 +6,10 @@
 // shut under the test runner, and lock them OPEN everywhere else so the daemon is unaffected.
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, statSync, symlinkSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { syncBuiltinESMExports } from "node:module";
+import os, { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { ghExec, ghExecFile, ghJson } from "#src/lib/github-transport.js";
@@ -22,8 +23,11 @@ import { main } from "#src/run-task.js";
 import { formatReservationAnchorMessage, gitRemoteRefReserver } from "#src/lib/task-id-reservation.js";
 import { gitTriageClaimReserver } from "#src/lib/auto-triage.js";
 import { gitDispatchClaimReserver, gitRepairClaimReserver } from "#src/lib/dispatch-claim.js";
+import { configPath } from "#src/lib/config.js";
+import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import {
   assertClaimRefPushAllowed,
+  assertConfigPathNotLive,
   assertLedgerPathNotLive,
   assertLiveWriteAllowed,
   isNetworkRemoteUrl,
@@ -37,6 +41,77 @@ import {
   withLiveWritesAllowed,
   type LiveWriteBoundary,
 } from "#src/lib/live-write-guard.js";
+
+test("W1-T14116 criterion 1: test signals refuse the operator config, including aliases and overrides", (t) => {
+  const home = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}config-guard-operator-`));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const configDir = join(home, ".config", "remudero");
+  const path = join(configDir, "config.json");
+  mkdirSync(configDir, { recursive: true });
+  const aliasHome = mkdtempSync(join(home, "alias-home-"));
+  const finalAlias = join(home, "config-file-alias");
+  mkdirSync(join(aliasHome, ".config"));
+  symlinkSync(configDir, join(aliasHome, ".config", "remudero"));
+  symlinkSync(path, finalAlias);
+  const signals: { env: NodeJS.ProcessEnv; argv1: string }[] = [
+    { env: { NODE_TEST_CONTEXT: "child-v8" }, argv1: "daemon.js" },
+    { env: {}, argv1: "guard.test.ts" },
+    { env: { NODE_TEST_CONTEXT: "future-runner", [LIVE_WRITE_OVERRIDE_ENV]: "1" }, argv1: "daemon.js" },
+    ...["ts", "cts", "mts", "tsx", "js", "cjs", "mjs", "jsx"].map((ext) => ({
+      env: { NODE_TEST_CONTEXT: "", [LIVE_WRITE_OVERRIDE_ENV]: "1" }, argv1: join(home, `guard.test.${ext}`),
+    })),
+  ];
+  for (const { env, argv1 } of signals) {
+    for (const candidate of [path, join(aliasHome, ".config", "remudero", "config.json"), finalAlias]) {
+      assert.throws(() => withLiveWritesAllowed(() => assertConfigPathNotLive(candidate, env, { operatorHome: () => home, argv1 })),
+        (error: unknown) => {
+          assert.ok(error instanceof LiveWriteBlockedError);
+          assert.equal(error.boundary, "instance-config");
+          assert.match(error.message, /REFUSED instance-config.*W1-T14116/);
+          assert.match(error.message, /--import .\/test\/setup\/tmp-hygiene.ts or set HOME in the test/);
+          return true;
+        });
+    }
+  }
+  writeFileSync(path, "{}");
+  assert.throws(() => assertConfigPathNotLive(path, { NODE_TEST_CONTEXT: "child-v8" }, { operatorHome: () => home }),
+    LiveWriteBlockedError, "an existing config is also protected");
+});
+
+test("W1-T14116 criterion 2: a scratch HOME is allowed under tests and the operator path is allowed outside tests", (t) => {
+  const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}config-guard-controls-`));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const home = mkdtempSync(join(root, "operator-"));
+  const scratchHome = mkdtempSync(join(root, "fixture-"));
+  const operatorHome = () => home;
+  assert.doesNotThrow(() => assertConfigPathNotLive(join(scratchHome, ".config", "remudero", "config.json"),
+    { HOME: scratchHome, NODE_TEST_CONTEXT: "child-v8" }, { operatorHome, argv1: "guard.test.ts" }));
+  for (const argv1 of ["daemon.js", "cli.ts", "guard.test.ts.backup", join("directory.test.ts", "daemon.js"), ""]) {
+    assert.doesNotThrow(() => assertConfigPathNotLive(join(home, ".config", "remudero", "config.json"),
+      { HOME: home, NODE_TEST_CONTEXT: "" }, { operatorHome, argv1 }));
+  }
+});
+
+test("W1-T14116 criterion 3: configPath refuses the account home before a config write can happen", (t) => {
+  const home = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}config-guard-resolver-`));
+  const originalHome = process.env.HOME;
+  const config = join(home, ".config", "remudero", "config.json");
+  t.mock.method(os, "userInfo", () => ({ uid: 0, gid: 0, username: "fixture", homedir: home, shell: null }));
+  syncBuiltinESMExports();
+  process.env.HOME = home;
+  try {
+    mkdirSync(join(home, ".config", "remudero"), { recursive: true });
+    assert.throws(() => writeFileSync(configPath(), "{}"),
+      (error: unknown) => error instanceof LiveWriteBlockedError && error.boundary === "instance-config");
+    assert.equal(existsSync(config), false);
+  } finally {
+    if (originalHome === undefined) delete process.env.HOME;
+    else process.env.HOME = originalHome;
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+    rmSync(home, { recursive: true, force: true });
+  }
+});
 
 test("the cli test harness never resolves the live ledger path", async (t) => {
   const home = mkdtempSync(join(tmpdir(), "rmd-ledger-guard-home-"));

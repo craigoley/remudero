@@ -48,7 +48,14 @@ const tmp = (label: string): string => {
   scratch.push(dir);
   return dir;
 };
-after(() => { for (const dir of scratch) rmSync(dir, { recursive: true, force: true }); });
+// W1-T14116: a bare test invocation must keep config writes in this suite's scratch HOME.
+const originalHome = process.env.HOME;
+process.env.HOME = tmp("home");
+after(() => {
+  if (originalHome === undefined) delete process.env.HOME;
+  else process.env.HOME = originalHome;
+  for (const dir of scratch) rmSync(dir, { recursive: true, force: true });
+});
 
 const sha1 = (text: string): string => createHash("sha1").update(text).digest("hex");
 const blobSha = (text: string): string => sha1(`blob ${Buffer.byteLength(text)}\0${text}`);

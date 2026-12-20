@@ -137,6 +137,18 @@ export function operatorHomeFrom(userInfo: () => { homedir: string }, homeAtLoad
   throw new Error("W1-T6029: no operator home: os.userInfo() gave an empty homedir and HOME was unset at load");
 }
 
+export function assertConfigPathNotLive(
+  path: string,
+  env: NodeJS.ProcessEnv = process.env,
+  { operatorHome = () => operatorHomeFrom(osUserInfo, HOME_AT_LOAD), argv1 = process.argv[1] }:
+    { operatorHome?: () => string; argv1?: string } = {},
+): void {
+  if (!isTestRunner(env) && !/\.test\.[cm]?[jt]sx?$/.test(basename(argv1 ?? ""))) return;
+  if (canonicalCandidate(path) === canonicalCandidate(join(operatorHome(), ".config", "remudero", "config.json"))) {
+    throw new LiveWriteBlockedError("instance-config", `W1-T14116: ${path} is the operator's own config`);
+  }
+}
+
 export function assertLedgerPathNotLive(
   path: string,
   env: NodeJS.ProcessEnv = process.env,
@@ -180,7 +192,7 @@ export function isTestRunner(env: NodeJS.ProcessEnv = process.env): boolean {
  *  verdict was posted against the old one), so it belongs behind this boundary exactly like
  *  the merge and push writes beside it. Reusing one of those four would have mislabelled the
  *  refusal in the error a blocked test reads. */
-export type LiveWriteBoundary = "gh-transport" | "git-push" | "gh-pr-create" | "gh-pr-merge" | "gh-issue-create" | "gh-pr-update-branch" | "ledger-append";
+export type LiveWriteBoundary = "gh-transport" | "git-push" | "gh-pr-create" | "gh-pr-merge" | "gh-issue-create" | "gh-pr-update-branch" | "ledger-append" | "instance-config";
 
 /** Thrown at a boundary rather than returning silently: a swallowed refusal would
  * read as "the effect did not happen for some other reason", which is the same
@@ -192,7 +204,10 @@ export class LiveWriteBlockedError extends Error {
     public readonly detail: string,
   ) {
     super(
-      boundary === "ledger-append"
+      boundary === "instance-config"
+        ? `live-write-guard: REFUSED instance-config under the node test runner — ${detail}. ` +
+          `This run did not give the test a scratch HOME; run it with --import ./test/setup/tmp-hygiene.ts or set HOME in the test`
+        : boundary === "ledger-append"
         ? `live-write-guard: REFUSED ledger-append under test containment — ${detail}. ` +
           `Use a scratch HOME/config root for this test; withLiveWritesAllowed does not exempt a live ledger path.`
         : `live-write-guard: REFUSED ${boundary} under the node test runner — ${detail}. ` +

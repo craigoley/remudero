@@ -7,7 +7,7 @@ import fs, { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { afterEach, test, type TestContext } from "node:test";
+import { after, afterEach, test, type TestContext } from "node:test";
 
 import { configPath } from "#src/lib/config.js";
 import type { Config } from "#src/lib/config-schema.js";
@@ -51,6 +51,16 @@ const READ = ["api", "repos/craigoley/remudero/pulls"];
 const WRITE = ["api", "-X", "POST", "repos/craigoley/remudero/issues/1/comments", "-f", "body=x"];
 
 type Row = Record<string, unknown> & { step: string };
+
+// W1-T14116: a bare test invocation must keep config writes in this suite's scratch HOME.
+const originalHome = process.env.HOME;
+const home = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}t12950-home-`));
+process.env.HOME = home;
+after(() => {
+  if (originalHome === undefined) delete process.env.HOME;
+  else process.env.HOME = originalHome;
+  rmSync(home, { recursive: true, force: true });
+});
 
 afterEach(() => configureGithubInstallationBudget(undefined));
 

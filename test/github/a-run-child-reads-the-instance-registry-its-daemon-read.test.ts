@@ -8,7 +8,7 @@ import fs, { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFile
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { afterEach, test, type TestContext } from "node:test";
+import { after, afterEach, test, type TestContext } from "node:test";
 
 import { daemonInstallationRegistry, startDaemonInstallationBudget } from "#src/cli/commands/daemon.js";
 import { configPath } from "#src/lib/config.js";
@@ -58,6 +58,16 @@ const probe: RunChildProbe = { process: () => ({ state: "alive", start: "proc:1"
 const READ = ["api", "repos/craigoley/remudero/pulls"];
 
 type Row = Record<string, unknown> & { step: string };
+
+// W1-T14116: a bare test invocation must keep config writes in this suite's scratch HOME.
+const originalHome = process.env.HOME;
+const home = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}t13179-home-`));
+process.env.HOME = home;
+after(() => {
+  if (originalHome === undefined) delete process.env.HOME;
+  else process.env.HOME = originalHome;
+  rmSync(home, { recursive: true, force: true });
+});
 
 afterEach(() => configureGithubInstallationBudget(undefined));
 
