@@ -3,7 +3,7 @@ import { z } from "zod";
 import { mergeTargetFromPrUrl } from "./arm-auto-merge.js";
 import { ghJsonAsync, ghTextAsync, type GhJsonReadOptions } from "./github-transport.js";
 import { reviewCodeShaFromDescription, REVIEW_CONTEXT, REVIEWER_IDENTITY_ENV, REVIEWER_TOKEN_ENV,
-  type CriterionVerdict, type ReviewState } from "./review.js";
+  type CriterionVerdict, type DowngradeClass, type ProofExecOutcome, type ProofSkipReason, type ReviewState } from "./review.js";
 
 const MARKER = "<!-- remudero-review-evidence:v1";
 const END = "\n-->";
@@ -60,6 +60,40 @@ type PostedReview = Omit<ReviewEvidencePayload, "state" | "review_input_digest" 
 
 const checksum = (evidence: unknown) => createHash("sha256").update(JSON.stringify(evidence)).digest("hex");
 
+// W1-T14859: the only words an ops-catalog review may publish about an unmet criterion. Every category value is looked
+// up here, never interpolated, so no record text (reason, proof output, finding, path) can reach a public surface.
+const PUBLIC_PROOF_STATE: Record<ProofExecOutcome, string> = {
+  executed_pass: "proof passed", executed_fail: "proof failed", not_executable: "proof not executable",
+  exec_error: "proof could not run", cannot_evaluate: "proof could not be evaluated",
+  inconclusive_load: "proof inconclusive under host load", sandbox_start_failed: "proof sandbox did not start",
+  executed_stale: "proof stale (it also passes at the base)", base_unreadable: "proof base unreadable",
+  not_yet_built: "proof names a path not yet built", stale_self_path: "proof stale (it matches only its own path)",
+};
+const PUBLIC_DOWNGRADE_CLASS: Record<DowngradeClass, string> = { a: "class a", b: "class b", c: "class c", unclassified: "unclassified" };
+const PUBLIC_FLOOR_CLASS: Record<ProofSkipReason, string> = {
+  "no-dialect": "no dialect prefix", "dialect-parse-error": "proof does not parse", "prose-no-match": "prose did not match",
+  "exec-error": "execution error", "runtime-broken": "broken test runtime", "cannot-load": "proof file cannot load",
+  "incomplete-run": "incomplete run", "node-refused": "node refused the run", "runner-absent": "test runner absent",
+  "cwd-missing": "checkout missing", "no-exec-context": "no head checkout", "forward-reference": "forward reference",
+  "proof-form": "proof form correction",
+};
+const fixed = <K extends string>(table: Record<K, string>, key: unknown, fallback: string): string =>
+  typeof key === "string" && Object.hasOwn(table, key) ? table[key as K] : fallback;
+
+/** W1-T14859: an ops-catalog criterion's public unmet reason — its proof state, then who judged it unmet (a semantic
+ *  downgrade and its class, the mechanical floor and its class, or the reviewer), from fixed category strings only. */
+export function opsPublicUnmetReason(criterion: Pick<CriterionVerdict, "proof_exec"> &
+  Partial<Pick<CriterionVerdict, "floorMet" | "downgrade_class" | "proof_skip" | "reviewerUnmet">>): string {
+  const state = fixed(PUBLIC_PROOF_STATE, criterion.proof_exec, "proof in an unrecognised state");
+  const judged = criterion.downgrade_class !== undefined
+    ? `semantic review judged it non-responsive (${fixed(PUBLIC_DOWNGRADE_CLASS, criterion.downgrade_class, "unrecognised class")})`
+    : criterion.floorMet === false
+      ? `the mechanical floor judged it unmet${criterion.proof_skip === undefined ? ""
+        : ` (floor class: ${fixed(PUBLIC_FLOOR_CLASS, criterion.proof_skip, "unrecognised")})`}`
+      : criterion.reviewerUnmet === true ? "the reviewer judged it unmet" : "judged unmet";
+  return `unmet: ${state}, ${judged}; detailed evidence is retained on the host`;
+}
+
 export function renderReviewEvidenceRecord(row: PostedReview, catalog?: "public" | "ops"): string {
   const evidence = payloadSchema.parse({
     pr_url: row.pr_url, head_sha: row.head_sha, review_input_digest: row.review_input_digest, state: row.state,
@@ -69,7 +103,9 @@ export function renderReviewEvidenceRecord(row: PostedReview, catalog?: "public"
       met: criterion.met, proof_exec: criterion.proof_exec,
       claim: criterion.holdout ? "" : criterion.claim,
       proof: criterion.holdout || catalog === "ops" ? "" : criterion.proof,
-      reason: criterion.holdout || catalog === "ops" ? "" : criterion.reason,
+      // W1-T14859: an ops criterion's reason is its fixed-category public reason when unmet, never the record's text.
+      reason: criterion.holdout ? "" : catalog !== "ops" ? criterion.reason
+        : criterion.met || criterion.notApplicableToFiling ? "" : opsPublicUnmetReason(criterion),
       ...(criterion.holdout ? { holdout: true } : {}),
     })) },
     unmet_criteria: row.unmet_criteria,

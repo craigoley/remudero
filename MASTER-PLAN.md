@@ -3083,6 +3083,123 @@ Not individually read: the remaining files the grep names (status, daemon, sweep
 rows for state, joins or lifecycle decisions rather than as a rate denominator. They are unclassified here; a later
 pass should confirm that with a per-module read.
 
+#### verdict-row-consumer-src-census remaining-module audit (W1-T17070)
+
+W1-T15224 classifications remain authoritative. The 15 candidates already classified in the two audits above are
+excluded from this pass. At `46c9b473ed`, the W1-T16744 matcher found 58 tracked `src/` paths. Adding the literal
+alternatives `"verdict"` and `'verdict'` found 91 paths in total, leaving 76 candidates below. The sweep includes
+step lists, switch cases, producers and type references. This is a source census, with no live incidence or effect
+size measured. Readers reached only through projections may fall outside the sweep.
+
+The runtime distinction is a terminal dispatch versus an assigned worker attempt. `benchmarkRunLedgerLogger`
+in `src/run-task.ts` stamps `worker_assigned: false` when the run ends without a written `worker.assignment` or
+assignment receipt on the terminal. The boot monitor in `dispatch-claim.ts` also tracks assignment evidence when
+settling orphaned runs. For example, `runTaskBody` can write `failed` through `endThrownRun` when adding its
+worktree throws, and can write `no_pr` when checkpoint restoration fails before assignment. Verdict-name lists
+alone cannot establish worker attribution. `endedBeforeWorkerAssignment` also distinguishes known absence of
+assignment from unseen history when interpreting legacy rows.
+
+**Needs change for worker attribution.** Keep the source terminal rows available to the lifecycle and spend readers.
+
+| Module | Classification and rationale |
+|---|---|
+| `repo-dashboard-route.ts` | Needs change. The seven-day task-attributable failure list accepts `failed` by name, including a pre-assignment worktree error. Keep last-run activity and the later merge-credit supersession logic. |
+| `verify-human-release.ts` | Needs change. A pre-assignment `no_pr` from checkpoint restore enters the baseline failure count or becomes the latest decisive failure after a machine release. Keep merge credit in the audit. |
+| `retro.ts` | Needs change in per-worker calibration. `gatherRuns` creates a summary per start and its type/class aggregators include refusals in run totals, cost/turn averages and merge-rate denominators. Keep the dispatch history and recorded spend available. |
+| `retro-closure.ts` | Needs change only where the fallback denominator treats dispatched runs from `gatherRuns` as worker attempts. The filings-based denominator and the intentional inclusion of refusal spend in cost per merge have separate bases. |
+| `status.ts` | Partial refusal filter. Streak and attributable lifetime counts use `streakRefusal` with run context. A pre-assignment `failed` at `worktree.add` falls outside its named stages. Keep merge evidence and terminal activity. |
+| `stall-verifier.ts` | Partial refusal filter. `dispatchBreakAttempts` takes each terminal after the latest reset and calls `streakRefusal` without run context. Its evidence can include pre-assignment failures such as `worktree.add`. |
+| `reader-agreement.ts` | Partial refusal filter. The independent streak reader excludes via `infrastructureRefusal` only, then counts starts. Its exclusion set does not cover every explicit pre-assignment terminal. |
+| `lifetime-identity-index.ts` | Partial refusal filter inherited from the caller. The index reconciles a start against the terminal's `excluded` input, which `lifetimeAccounting` in `src/run-task.ts` derives from `streakRefusal(row)`. |
+| `breaker-release.ts` | Partial refusal filter. `strikesSinceReset` uses terminal evidence with `nonWorkerVerdictClass` to establish whether all strikes were non-worker. An unrecognized pre-assignment failure can leave a strike without a cause. |
+| `stranded-task-detector.ts` | Partial refusal filter. A terminal outside `nonWorkerVerdictClass` sets `episode.worker`, suppressing stranded/resumable findings even when the run stopped before assignment. Keep the merge and handoff lifecycle evidence. |
+| `queue-judge-gardener.ts` | Partial refusal filter in the judge evidence. It displays raw starts and names a subset of non-worker refusals via `streakRefusal`. Keep all terminal rows for its separate in-flight calculation. |
+
+**Needs an explicit population decision.**
+
+| Module | Classification and rationale |
+|---|---|
+| `daemon.ts` | Decide whether refill and priority-backfill estimates use dispatch elapsed time or assigned worker time. `dispatchRunHistory` samples every positive start-to-verdict interval. Restart history separately needs terminal rows to settle pending phases and handoffs. |
+| `luna-build-canary.ts` | Decide whether first-attempt PR rates cover arm admission or actual implement attempts. Terminal rows complete the denominator, and the control marker in `run-task-verb.ts` is written before preflight can fail. The Luna arm's marker is emitted on the implement path. |
+| `routing-experiments.ts` | Decide whether a later pre-assignment `failed`/`no_pr` settles an already-enrolled task in the Sol comparison. Admission needs a `codex_experiment.assignment`, but its latest verdict/start comparison is keyed by task. The receipt-by-assignment joins are separate. |
+
+**Assignment- or trial-gated.**
+
+| Module | Classification and rationale |
+|---|---|
+| `benchmark-aa-readiness.ts` | Unaffected. Readiness counts stage evidence on admitted task pairs and reports pre-spawn refusals separately. The verified stage requires a labelled pass/fail receipt. |
+| `benchmark-aa.ts` | Unaffected. Verdicts supply terminal evidence for tagged, admitted worker assignments matched by assignment id. |
+| `benchmark-run.ts` | Unaffected. `benchmarkRunTerminalReceipt` requires an observed assignment and its id before accepting a verdict as benchmark terminal evidence. |
+| `benchmark-verified-outcome.ts` | Unaffected. The case-file verdict can establish an ending only after the run id and assignment id match. Completion still requires current PR, merge and head-gate evidence. |
+| `evidence-coverage-gardener.ts` | Unaffected for cohort outcomes. Terminals join to observed assignments by id. Missing or unmatched terminal evidence belongs in the coverage diagnostics. |
+| `field-trials-controlled-release.ts` | Unaffected. A verdict with a receipt id and served model annotates a previously selected assignment's served arm. Assignment rows establish membership. |
+| `field-trials-flow.ts` | Unaffected. The task funnel keeps pre-assignment endings as evidence of unreached stages. Worker-call stages need a success observation, and model-adoption samples start from assignments and join call evidence by receipt id. |
+| `goals.ts` | Unaffected. Terminal coverage compares receipt ids against observed assignments. PR lead time uses PR-open and merge evidence. |
+| `onboarding-golive.ts` | Unaffected. Validated `shadow.verdict` rows define the shadow run population. Ordinary verdicts provide joined cost totals by run id. |
+| `routing-experiment-result.ts` | Unaffected in the worker-receipt path. Build outcomes join to registered worker assignments before entering a cohort. The Sol task-level settlement path delegates to `routing-experiments.ts`. |
+| `usage-telemetry.ts` | Unaffected. `addVerdict` can settle only an existing marked run enrolled by a worker assignment. |
+| `work-integrity.ts` | Unaffected. Verdicts contribute completion evidence for assignment-scoped rates, whose denominator comes from observed assignments. |
+
+**Retain lifecycle, merge, display and spend evidence.**
+
+| Module | Classification and rationale |
+|---|---|
+| `auto-triage.ts` | Lifecycle. A verdict can close the feedback fire's episode for backoff. The failure count comes from `auto_triage.run_failed`. |
+| `board-projection.ts` | Projection. Retains terminal rows for live spend, recent activity and merge-only readers. Filtering upstream would remove evidence from those readers. |
+| `daily-progress-collector.ts` | Display. Labels a terminal ledger event as work status in the daily activity feed. |
+| `deployer.ts` | Lifecycle. A verdict can settle a deploy-drain lock holder even when its run ended before assignment. |
+| `dispatch-claim.ts` | Lifecycle and timing. Terminals settle old claims and supply claim-to-verdict latency to the silence bound. That duration measures how long the claim was held. |
+| `dispatch-starvation.ts` | Merge and dispatch history. Merge verdicts satisfy dependencies, while starts record dispatch activity. |
+| `escalation-catalogue.ts` | Dispatch evidence. Start rows mark dispatch/gap history and claim-silence evidence comes from the claim-to-verdict bound. |
+| `fix-lane-gardener.ts` | Intervention evidence. The prior fleet outcome explains or disqualifies a qualifying human merge. The intervention unit is a GitHub PR. |
+| `glance.ts` | Merge and spend. The verdict-based throughput counter is merge-only, alongside an accounting total for spend. |
+| `ledger-carry.ts` | Retention. Merge verdicts provide PR terminal keys and merge evidence when pruning carried rows. |
+| `ledger-day-rows.ts` | Projection. Retains verdicts and other spend inputs from rotations for downstream daily/weekly accounting. |
+| `ledger.ts` | Retention. Keeps verdict and merge rows in the live retention set for readers after rotation. |
+| `now-view.ts` | Merge and activity. Today's count uses merged verdicts and its existing PR join, while activity timestamps can reflect a refusal. |
+| `product-build.ts` | Lifecycle. A verdict closes the launched build for the surface that reports its state. |
+| `progress-watchdog-drain-memo.ts` | Projection. Memoizes the terminal and handoff inputs to the drain-wait calculation. |
+| `recap.ts` | Display. Emits blocked-outcome events from matching verdicts so operator-visible blocks remain visible. |
+| `recent-projection.ts` | Display. Maps verdict rows to recent task activity with the recorded outcome, cost and PR. |
+| `refusal-amendment.ts` | Lifecycle. Uses the latest verdict to nominate a `no_pr` with a refusal excerpt or supersede a prior candidate. The categorized path also checks the latest start's run id. |
+| `remedy-effect.ts` | Merge evidence. Uses merged verdicts as one source of shipped remedies. |
+| `repo-ledger-index.ts` | Projection. Retains compact verdict rows and earlier starts for repo attribution. The worker-attribution decision belongs to the dashboard consumer, which would need the assignment evidence preserved here. |
+| `report-commands.ts` | Merge evidence. `localMergedProjections` uses verdicts with `merged === true` to supply the stall check's local merged set. |
+| `review.ts` | PR ownership evidence. The start/claim scan identifies live PR ownership. Its quoted verdict type fields describe review decisions. |
+| `status-stream-publisher.ts` | Lifecycle and spend. A verdict finishes the task's current spend display even when the dispatch ends before a worker starts. |
+| `sweep.ts` | Lifecycle and spend. Verdicts can resolve in-flight or handoff state and provide a recorded dollar total per run. Those accounting and settlement paths need the row. |
+| `task-card.ts` | Display. Shows the outcome per run and prefers the terminal's recorded price over earlier costs. |
+| `task-case-file.ts` | Evidence projection. Preserves the run's terminal outcome for downstream joins. Served model, billing and cost are attached only with an assignment receipt matching the run. |
+| `trace.ts` | Display. Attaches the latest terminal verdict to the dispatch history beside PR facts. |
+| `worker-home.ts` | Lifecycle. Uses a run's terminal verdict as evidence that the worker-home lease can be retired. |
+| `workstreams-projection-reuse.ts` | Projection. Start timestamps and cross-task activity invalidate cached status projections as dispatch history changes. Worker attribution is handled by the status reader. |
+| `src/run-task.ts` | Mixed. The logger produces assignment evidence, and activity/credit/report readers retain dispatch and PR facts. The lifetime-accounting caller supplies the narrower `streakRefusal` exclusion to `lifetime-identity-index.ts`. |
+
+**Producers and other meanings of verdict.**
+
+| Module | Classification and rationale |
+|---|---|
+| `src/cli/commands/fix.ts` | Type reference. `FixProgressResult["verdict"]` is a fix-progress decision. |
+| `src/cli/commands/run-task-verb.ts` | Producer. Emits terminal verdicts for both pre-assignment exits and worker outcomes, and recognizes the step to flush a pending start and avoid duplicate terminals. |
+| `benchmark-aa-prospective.ts` | Producer. Writes trial terminal receipts with the assigned unit's receipt id. |
+| `block-reason.ts` | Result classification. Maps `RunResult.verdict` to failure and fixability classes. |
+| `capability-inspection.ts` | Inspection decision. The verdict is a capability allow/refuse/unknown/unavailable result. |
+| `ci-lesson-recurrence.ts` | Lesson outcome. The verdict is derived from gate history as held, recurred or unmeasurable. |
+| `gardener-opportunity-evidence.ts` | Effect outcome. Validates a saved helped/hurt/unchanged/insufficient-evidence finding. |
+| `gate-posture.ts` | Gate decision. The quoted field describes risk-judge output and its gate consequence. |
+| `judge-calibration.ts` | Judge outcome. Samples review and risk-judge decisions against human labels. |
+| `merged-ratchet-verdict.ts` | Ratchet decision. The verdict describes a baseline comparison or verification outcome. |
+| `non-worker-verdict.ts` | Shared predicate and producer support. Interprets supplied terminal rows and generates assignment-marker fields for loggers. Its callers choose their counting populations. |
+| `object-reaper.ts` | Maintenance decision. The quoted verdict field describes the repository maintenance disposition. |
+| `redesign-gardener.ts` | Redesign decision. The verdict describes amend/split/retire/grill decisions and their receipts. |
+| `refresh-value.ts` | Judge response. The quoted verdict is an overlap/independent judgment. |
+| `run-child.ts` | Child result/status. Its verdict category comes from the child's exit code and cause plus the adopted run result. |
+| `selector-shadow-gardener.ts` | Trial report. The quoted field is the selector shadow report's verdict. |
+| `skill-eval-command.ts` | Skill evaluation. Displays the verdict of the held-out skill trial. |
+| `skill-eval.ts` | Skill evaluation. Scores corpus proof outcomes and writes `skill_eval.attempt`/`skill_eval.result` rows. |
+| `triage.ts` | Triage decision. The `verdict` variant is the parsed feedback recommendation. |
+| `wipe-test.ts` | Paired test result. Compares `RunResult.verdict` values and measures paired wipe-test receipts. |
+
 ## 14. Immediate queue
 
 **SETUP COMPLETE (2026-07-14)** — the full inventory (repos, org settings, workspace, auth, deny-floor)
@@ -3142,8 +3259,26 @@ higher-thinking mount than the coding agents; relative, config-validated, flywhe
     >   the same head, body and reviewer code twice is held and escalated once as
     >   W1-T13193 does for a setup refusal, never retried without bound.
   - t13380-pr-20750-state (W1-T16777): merged; head sha b5588b920049634d77dcda0ca33c4dd4f5200cf2 (`git ls-remote origin 'refs/pull/20750/*'`, 2026-12-13); merge commit 9c6614b1f67b8e0b377452056cff1cda23153bab is an ancestor of origin/main at 75fb40a2b3, committed 2026-11-24T21:37:33Z. The GitHub pulls API read was refused this run by the gh cadence floor (W1-T3275), so state `merged` rests on the merge commit's ancestry, not on an API response read in this run.
-- record-location W1-T15571 (W1-T16714): `git log --all --diff-filter=D -- 'plan/tasks.d/*T15571*'` found no deleted shard, and `git log --all -S'W1-T15571' -- plan/tasks.yaml` found no commit changing the ID's occurrence count in the monolithic plan. The public history searched holds no task record. The ops catalog at `craigoley/remudero-ops` is the only unread source. It remains unreadable from this host because `git ls-remote https://github.com/craigoley/remudero-ops HEAD` returned "could not read Username" (no credentials).
-  - t15571-public-reads: `plan/tasks.d/*T15571*` does not exist and `plan/tasks.yaml` has no such `- id:` at 48d3239ec1; the id is credited gate-side as PR #22013 (banked queue, `docs/ORIENTATION.md`). No record is invented here. `taskRecordPath` reads only the public plan, so it cannot see an ops-only record.
+- record-location W1-T14259 (W1-T17153): found and read the task record in `craigoley/remudero-ops`, `refs/heads/main` pinned to commit `86347ccbe257280363f226255127928706f604e5`, through the authenticated GitHub connection on 2026-12-20.
+  - t14259-record-path: `plan/tasks.d/W1-T14259-measure-one-full-day-of-attributable-npm-runs-cpu-time-and-lockfile-reus.yaml`, blob `96be210f6bb29e5ad7ea3a2c822e3dd277353a77`, contains `- id: W1-T14259`. The catalog tree listing was complete (`truncated: false`); the file was read at the pinned commit. This is the record location; no record or criteria are reconstructed here.
+  - t14259-plan-search: at checkout HEAD and cached `origin/main` `64272815fa87cf56fd8674b78ac744115dc9b248` (behind-count 0), neither `plan/tasks.yaml` nor `plan/tasks.d/` contains the id or a `*T14259*` path. Across all local refs, `git log --all -S'W1-T14259' -- plan` returns no commits. A case-insensitive content scan of all 18,553 reachable plan blobs also returns zero; positive control `W1-T10000` matches 179 blobs. Extending the scan to every locally readable tip advertised by `git ls-remote origin` covers 18,587 plan blobs, still zero target matches and 179 control matches, with no target-named path.
+  - t14259-originating-run: cached `origin/run-W1-T14259-1797308376353` resolves to `141259b8f417933626528070f73aa4012252f62d`; the named starting head `1f16c2c226a0abc28292f06c5f0678585267dff9` belongs to W1-T16908. Both plan trees and their ancestry were checked: no target path, YAML id, plan-content occurrence or plan pickaxe result. The starting head's ancestry has no W1-T14259 trailer; the cached run's ancestry has the two worker commits below.
+  - t14259-trailer-search: `git log --all --grep='Remudero-Task: W1-T14259'` and the exact anchored trailer search find `8a9b52edf10fa5ae2c0192bb1895eee5cdf8b90d`, `141259b8f417933626528070f73aa4012252f62d` and `a409220016eee522997d3b9b7baea0d48d07d5ff` (#22283); including locally readable advertised remote tips finds the same three. The same trailer query finds W1-T10000 as a positive control. These commits carry the id and forensic report work, not a task-record file or a complete criteria block; the catalog file above supplies the actual record.
+  - t14259-live-remote: the remote was readable and advertised main at the checkout SHA, but no `refs/heads/run-W1-T14259-*`. It advertised `refs/rmd-id/W1-T14259` at `585d1b9a96e3e7a30a4b0b5747fbd2bde466b567`; reading that commit shows an id reservation with an empty tree and no parents, not a task record.
+  - t14259-unchecked: 22,100 distinct advertised remote tip objects were unavailable locally, including historical `refs/pull/*` objects and `refs/heads/heartbeat-azure`; their trees and ancestry remain unchecked, not absent. Unreachable objects and ops-catalog refs/history other than the pinned main tree were not searched. The located catalog record resolves this bounded search without asserting global absence or restoring a shard.
+- record-location W1-T15571 (W1-T16714): W1-T15571 ops-catalog read at `craigoley/remudero-ops`, `refs/heads/main` pinned to commit `4f0c3537f62edf33c20388f42f1f472b22232c72`, succeeded through the authenticated GitHub connection on 2026-12-19.
+  - w1-t15571-record-location-result: found and read `plan/tasks.d/W1-T15571-classify-wipe-test-attempt-branches-against-the-pair-rows-that-name-thei.yaml` at that repository and commit; its record ID is `W1-T15571` (blob `b947e96c436cbc4603e37c29fdf0a326b560ab7f`).
+  - t15571-public-reads: at `craigoley/remudero` commit `5decdaf5976d2ecae195ac9fd28e636a7171534e`, tracked `plan/` has no W1-T15571 occurrence. Local-ref history searches for deleted `plan/tasks.d/*T15571*` shards and occurrence changes in `plan/tasks.yaml` also returned no matches. These bounded public searches do not establish absence from the ops catalog. W1-T16714's earlier credential failure was an access limit; the authenticated catalog read above resolves it without inventing a public record.
+- record-location W1-T14257 (W1-T17094): the authoritative record is the [ops catalog shard](https://github.com/craigoley/remudero-ops/blob/main/plan/tasks.d/w1-t14257-selector-shadow-miss.yaml), read on `main` as blob `9275aed02db174890dab4698b3b8b42ea7d1acdc`. The same record ID was verified at the [original filing](https://github.com/craigoley/remudero-ops/pull/283), commit `393e61d53f455e5bbd4c52a356cf7c459e28ede6`.
+  - Public plan: `plan/tasks.yaml` and `plan/tasks.d/` contain no W1-T14257 entry at checkout `46c9b473ed5c2d047d2f29689edf384302407324` or checked `origin/main` (`3d3e9df84e5f682d8531d9b52169783d430ee4ad`). No public entry was added (no record invented).
+  - Public refs: `git log --all -S'W1-T14257' -- plan/tasks.yaml plan/tasks.d` and the all-ref shard filename search found no local history of the entry. Both searches also found no entry in the 1,866 additional commits reachable from advertised refs with locally readable commit objects. `git ls-remote origin` found `refs/rmd-id/W1-T14257`, whose [commit is an ID reservation](https://github.com/craigoley/remudero/commit/8bd23cdae1325c9d89f1a13673cee62fc1481958). The 22,149 advertised ref rows without locally readable trees are unchecked for plan contents.
+  - Worker run `W1-T14257-1797158406441`: the supplied host-ledger extract `.rmd-evidence/W1-T17094.ledger.ndjson` has 313 exact `run_id` matches in 343 rows. Line 314 records `handed_off` with reason `orphaned-by-restart`. The live host ledger is unchecked because this workspace cannot read host state.
+  - Feedback inbox: the exact run ID had no match in tracked `plan/feedback/`. The extract's line 320 records `inbox.drafted` for proposal `followup:W1-T14257-1797158406441:2026-12-13T10:46:52.673Z:0`. Line 338 links to the [ratification that filed W1-T17094](https://github.com/craigoley/remudero-ops/pull/4533). The live inbox (`state/inbox-proposals.json`, `state/inbox-proposals.d/`, and `state/inbox-drafts.json`) is unchecked because this workspace cannot read host state.
+  - Original CI failure: the shard points to [Actions run 44987567703](https://github.com/craigoley/remudero/actions/runs/44987567703) on [PR #20070](https://github.com/craigoley/remudero/pull/20070) at `9eaae8af032e831e91cb0b15cb498e0bff7e1fc0`. GitHub reports a completed run with conclusion `failure`.
+  - Regression tests from [the merged repair](https://github.com/craigoley/remudero/pull/22169) live in `test/the-affected-suite-selector-runs-in-shadow.test.ts`. They cover selection and shadow reporting for the recorded routing-policy estimate suite and preservation of prior selections. The ops shard remains the authoritative task record.
+    - `W1-T14257: the selector covers the recorded suite for every recorded edge`
+    - `W1-T14257: the shadow record reads the recorded suite as selected for every recorded edge`
+    - `W1-T14257: the selector still selects every suite it selected before the repair`
 - Grill-me protocol as in-harness interactive intake (`rmd chat`) — post-WS-4.
 - Agent Teams as an optional worker sub-mode for parallel exploration inside one task.
 - **Beads import/export adapter** — tasks.yaml stays the schema-tight native substrate; Beads (23k★,

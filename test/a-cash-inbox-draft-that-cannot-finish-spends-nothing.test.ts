@@ -28,6 +28,18 @@ const dirty = "=== FRAGMENT START ===\n- id: NEW-1\n  title: x\n  acceptance: no
 const PLAN = "- id: W1-T1\n  title: one\n- id: W1-T2\n  title: two\n";
 const AT = "2026-11-19T12:00:00.000Z";
 
+/** W1-T17479 took gpt-5-nano off the live cash ladder. These walks still exercise it, so the fixture
+ * checkout carries its own mounts table with nano back in the economy and balanced rows; the draft
+ * spawn's worktree reads that table ahead of the install root's. */
+function nanoLadderMounts(): string {
+  const live = readFileSync(mountsPath(REPO_ROOT), "utf8");
+  const fixture = live
+    .replaceAll("[gpt-oss-120b, gpt-6-luna, claude-haiku-5-5]", "[gpt-oss-120b, gpt-5-nano, gpt-6-luna, claude-haiku-5-5]")
+    .replaceAll("[gpt-oss-120b, gpt-6-luna, gpt-6.1-terra", "[gpt-5-nano, gpt-oss-120b, gpt-6-luna, gpt-6.1-terra");
+  assert.notEqual(fixture, live, "the fixture must put nano back on the cash rows");
+  return fixture;
+}
+
 function worker(over: Partial<DraftWorkerResult> = {}): DraftWorkerResult {
   return { sessionId: "fixture", costUsd: 0, numTurns: 1, text: clean, blocks: [], stderr: "",
     subtype: "success", isError: false, apiError: false, permissionDenials: [], childEnvKeys: [],
@@ -73,6 +85,8 @@ async function productionBatch(t: TestContext, opts: FixtureOptions) {
     for (const manifest of ["package.json", "package-lock.json"]) {
       writeFileSync(join(target.dir, manifest), readFileSync(join(REPO_ROOT, manifest)));
     }
+    mkdirSync(join(target.dir, ".remudero"));
+    writeFileSync(mountsPath(target.dir), nanoLadderMounts());
     target.git("add", ".");
     target.git("commit", "-m", "fixture plan");
     const origin = gitRepo({ scope: t, bare: true, kind: "cash-fit-origin" });
