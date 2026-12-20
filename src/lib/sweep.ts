@@ -13277,23 +13277,41 @@ export function restMainInheritanceReads(
   };
 }
 
+interface MainRepairRed {
+  offendingSha: string;
+  red: MainRedSignature;
+  key?: string;
+  prs: Map<number, { firstSeen: string; mergeBase?: string }>;
+  resolved: boolean;
+  fixedAt?: string;
+}
+
 /** The handed-over and located reds main repair holds, by offending sha, with the PRs each was handed. */
-export function mainRepairRedsFromLedger(
-  lines: readonly Record<string, unknown>[],
-): Array<{ offendingSha: string; red: MainRedSignature; prs: Map<number, string>; resolved: boolean }> {
-  const bySha = new Map<string, { offendingSha: string; red: MainRedSignature; prs: Map<number, string>; resolved: boolean }>();
+export function mainRepairRedsFromLedger(lines: readonly Record<string, unknown>[]): MainRepairRed[] {
+  const bySha = new Map<string, MainRepairRed>();
   for (const line of lines) {
     const sha = line.offending_sha;
     if (typeof sha !== "string") continue;
     const opens = line.step === "main.repair.located" || (line.step === MAIN_INHERITED_RED_STEP && line.outcome === "opened");
     const red = mainRedOfRow(line);
-    if (opens && red && (!bySha.get(sha) || bySha.get(sha)!.resolved)) bySha.set(sha, { offendingSha: sha, red, prs: new Map(), resolved: false });
+    if (opens && red && (!bySha.get(sha) || bySha.get(sha)!.resolved)) {
+      bySha.set(sha, { offendingSha: sha, red, prs: new Map(), resolved: false,
+        ...(typeof line.record_key === "string" ? { key: line.record_key } : {}) });
+    }
     const record = bySha.get(sha);
     if (!record) continue;
-    if (line.step === "main.repair.resolved") record.resolved = true;
+    if (line.step === "main.repair.resolved") {
+      record.resolved = true;
+      if (typeof line.fixed_at_sha === "string") record.fixedAt = line.fixed_at_sha;
+    }
     if (line.step !== MAIN_INHERITED_RED_STEP || !Array.isArray(line.inherited_prs)) continue;
     for (const pr of line.inherited_prs as Array<Record<string, unknown>>) {
-      if (typeof pr?.pr_number === "number" && !record.prs.has(pr.pr_number)) record.prs.set(pr.pr_number, String(pr.first_seen_at ?? line.ts ?? ""));
+      if (typeof pr?.pr_number !== "number") continue;
+      const prior = record.prs.get(pr.pr_number);
+      record.prs.set(pr.pr_number, {
+        firstSeen: prior?.firstSeen ?? String(pr.first_seen_at ?? line.ts ?? ""),
+        mergeBase: typeof pr.merge_base === "string" ? pr.merge_base : prior?.mergeBase,
+      });
     }
   }
   return [...bySha.values()];
@@ -29485,14 +29503,23 @@ async function runSweepPinned(
     const held = mainRepairRedsFromLedger(ledgerLines);
     for (const red of mainInherited.reds) {
       const owner = held.findLast((record) => !record.resolved && mainRedCovers(red.red, record.red));
-      const joined = owner ? red.prs.filter((p) => !owner.prs.has(p.prNumber)) : red.prs;
-      if (owner && joined.length === 0) continue;
+      const fixedAt = held.findLast((record) => record.fixedAt && record.key === red.key)?.fixedAt;
+      if (!owner && fixedAt && mainTipSha) {
+        try {
+          const bases = [...new Set(red.prs.map((pr) => pr.mergeBase))];
+          if ((mainTipSha === fixedAt || await deps.mainInheritance.contains(mainTipSha, fixedAt)) &&
+              (await Promise.all(bases.map((base) => base !== fixedAt && deps.mainInheritance!.contains(fixedAt, base)))).every(Boolean)) continue;
+        } catch (error) {
+          log("sweep.main_inherited.unreadable", { reason: String((error as Error)?.message ?? error) });
+        }
+      }
+      if (owner && red.prs.every((pr) => owner.prs.get(pr.prNumber)?.mergeBase === pr.mergeBase)) continue;
       const seenAt = clockFromMillisFn(() => now).iso();
       appendLine(deps.ledgerPath, { run_id: deps.runId, task_id: "SWEEP", step: MAIN_INHERITED_RED_STEP,
         outcome: owner ? "advanced" : "opened", offending_sha: owner?.offendingSha ?? red.candidateSha,
         candidate_sha: red.candidateSha, record_key: red.key, ...mainRedFields(red.red), test_files: [...red.files],
         inherited_prs: red.prs.map((p) => ({ pr_number: p.prNumber, head_sha: p.headSha, merge_base: p.mergeBase,
-          first_seen_at: owner?.prs.get(p.prNumber) ?? seenAt })),
+          first_seen_at: owner?.prs.get(p.prNumber)?.firstSeen ?? seenAt })),
         log_excerpt: red.logExcerpt });
     }
   }

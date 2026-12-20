@@ -680,42 +680,96 @@ export interface AutoTriagePolicy {
   maxPerDay: number;
 }
 
+export const AUTO_TRIAGE_REFUSAL_REPEATED_STEP = "auto_triage.refusal_repeated";
+const TRIAGE_PROGRESS_STEPS = ["pr.opened", "triage.grill_opened", "verdict"] as const;
+const TRIAGE_PROGRESS: ReadonlySet<unknown> = new Set(TRIAGE_PROGRESS_STEPS);
+
 export const AUTO_TRIAGE_FAILURE_STEPS = [
-  "auto_triage.run_failed", "pr.opened", "triage.grill_opened", "triage.relint_refused", "verdict",
+  "auto_triage.fired", "auto_triage.run_failed", "triage.relint_refused", "triage.error",
+  ...TRIAGE_PROGRESS_STEPS, AUTO_TRIAGE_REFUSAL_REPEATED_STEP,
 ] as const;
 
-/** Consecutive failed fires since a triage end or the entry's last content commit. */
+interface FailedTriageFire {
+  ts: number;
+  checks: Set<string>;
+}
+
+function repeatedRefusal(
+  failures: readonly FailedTriageFire[], receipts: readonly Record<string, unknown>[],
+): { check: string; since: string } | undefined {
+  const [first, second, third] = failures.slice(-3);
+  if (third === undefined) return undefined;
+  const common = [...third.checks].filter((check) => first.checks.has(check) && second.checks.has(check)).sort();
+  const repeats = common.map((check) => {
+    const before = failures.findLastIndex((fire) => !fire.checks.has(check));
+    return { check, since: fixedClock(failures[before + 1].ts).iso() };
+  });
+  if (repeats.some(({ check, since }) => receipts.some((row) => row.check === check && row.since === since))) return undefined;
+  return repeats[0];
+}
+
+/** Consecutive failed fires since triage made progress or the entry's content changed. */
 export function failedFireBackoff(
   rows: readonly Record<string, unknown>[], feedbackId: string, minIntervalMinutes: number,
   now: Date, contentChangedAt?: string,
-): { failures: number; backedOff: boolean; retryAtMs?: number } {
+): { failures: number; backedOff: boolean; retryAtMs?: number; repeatedRefusal?: ReturnType<typeof repeatedRefusal> } {
   const changedMs = Date.parse(contentChangedAt ?? "");
+  const taskId = `TRIAGE-${feedbackId}`;
+  const relevant = rows.filter((row) => row.feedback === feedbackId || row.task_id === taskId)
+    .map((row) => ({ row, ts: typeof row.ts === "string" ? Date.parse(row.ts) : Number.NaN }))
+    .filter(({ ts }) => Number.isFinite(ts))
+    .sort((a, b) => a.ts - b.ts);
   let lastEnd = Number.NEGATIVE_INFINITY;
-  const failures: number[] = [];
-  for (const row of rows) {
-    const ts = typeof row.ts === "string" ? Date.parse(row.ts) : Number.NaN;
-    if (!Number.isFinite(ts)) continue;
-    if (row.step === "auto_triage.run_failed" && row.feedback === feedbackId) {
-      if (!Number.isFinite(changedMs) || ts >= changedMs) failures.push(ts);
-    } else if (row.task_id === `TRIAGE-${feedbackId}` &&
-      (row.step === "pr.opened" || row.step === "triage.grill_opened" || row.step === "triage.relint_refused" || row.step === "verdict")) {
-      lastEnd = Math.max(lastEnd, ts);
+  const failures: FailedTriageFire[] = [];
+  const failedRuns = new Map<string, FailedTriageFire>();
+  const receipts: Record<string, unknown>[] = [];
+  // The daemon runs triage in-process and can ledger the same thrown error when the promise rejects.
+  // Pair it with the lane's terminal row only inside that process's current fire.
+  const daemonFires = new Map<string, boolean>();
+  for (const { row, ts } of relevant) {
+    const actor = typeof row.host === "string" && typeof row.actor_pid === "number"
+      ? `${row.host}:${row.actor_pid}` : undefined;
+    if (row.step === "auto_triage.fired" && row.feedback === feedbackId && actor !== undefined) {
+      daemonFires.set(actor, false);
+    } else if (row.step === "auto_triage.run_failed" && row.feedback === feedbackId) {
+      if (actor === undefined || daemonFires.get(actor) !== true) failures.push({ ts, checks: new Set() });
+      if (actor !== undefined) daemonFires.delete(actor);
+    } else if (row.step === AUTO_TRIAGE_REFUSAL_REPEATED_STEP && row.feedback === feedbackId) {
+      receipts.push(row);
+    } else if (row.task_id === taskId && TRIAGE_PROGRESS.has(row.step)) {
+      lastEnd = ts;
+      failedRuns.clear();
+      if (actor !== undefined && daemonFires.has(actor)) daemonFires.set(actor, false);
+    } else if (row.task_id === taskId && (row.step === "triage.relint_refused" || row.step === "triage.error")) {
+      const runId = typeof row.run_id === "string" ? row.run_id : undefined;
+      const prior = runId === undefined ? undefined : failedRuns.get(runId);
+      const fire = prior ?? { ts, checks: new Set<string>() };
+      fire.ts = ts;
+      if (row.step === "triage.relint_refused" && Array.isArray(row.checks)) {
+        for (const check of row.checks) if (typeof check === "string" && check.length > 0) fire.checks.add(check);
+      }
+      if (prior === undefined) failures.push(fire);
+      if (runId !== undefined) failedRuns.set(runId, fire);
+      if (actor !== undefined && daemonFires.has(actor)) daemonFires.set(actor, true);
     }
   }
-  const consecutive = failures.filter((ts) => ts > lastEnd);
+  const consecutive = failures.filter(({ ts }) => ts > lastEnd && (!Number.isFinite(changedMs) || ts >= changedMs))
+    .sort((a, b) => a.ts - b.ts);
   if (consecutive.length === 0) return { failures: 0, backedOff: false };
-  const newest = consecutive.reduce((latest, ts) => Math.max(latest, ts));
-  const retryAtMs = newest + minIntervalMinutes * 60_000 * 2 ** consecutive.length;
-  return { failures: consecutive.length, backedOff: now.getTime() < retryAtMs, retryAtMs };
+  const retryAtMs = consecutive[consecutive.length - 1].ts + minIntervalMinutes * 60_000 * 2 ** consecutive.length;
+  return { failures: consecutive.length, backedOff: now.getTime() < retryAtMs, retryAtMs,
+    repeatedRefusal: repeatedRefusal(consecutive, receipts) };
 }
 
 /** Unreadable main history retains the failure history; security refusals still propagate. */
 export async function feedbackChangedAtOnMain(
   root: string, feedbackId: string, git: typeof hostWorktreeGitAsync = hostWorktreeGitAsync,
 ): Promise<string | undefined> {
+  const filename = `${feedbackId}.yaml`;
+  const entryRoot = triageFeedbackRoots(root).find((dir) => currentMainFeedbackView(dir)?.mainNames.has(filename)) ?? root;
   try {
-    const ts = (await git(root,
-      ["log", "-1", "--format=%cI", "origin/main", "--", `plan/feedback/${feedbackId}.yaml`],
+    const ts = (await git(entryRoot,
+      ["log", "-1", "--format=%cI", "origin/main", "--", `plan/feedback/${filename}`],
       { timeout: 10_000 })).trim();
     return Number.isFinite(Date.parse(ts)) ? ts : undefined;
   } catch (error) {
