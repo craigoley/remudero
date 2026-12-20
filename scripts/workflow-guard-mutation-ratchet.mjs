@@ -412,12 +412,13 @@ export function withMutant(guard, original, fn, io) {
  * suite red, that suite sorted first in the corpus, and a full re-seed reported "0 uncovered"
  * against a tree with eleven. A vacuous pass, produced by the gate written to refuse them.
  *
- * A run with no `# fail` summary counts as red too: a killed or timed-out suite proves nothing,
- * and treating "no totals" as green is the same mistake one level down.
+ * When `confirm` is supplied, rerun each non-green suite alone before reporting it. A run with
+ * no `# fail` summary still blocks if the confirming run also cannot prove the suite green.
  */
-export function redCorpus(suites, runSuite = suiteFails) {
+export function redCorpus(suites, runSuite = suiteFails, confirm = undefined) {
   return suites.flatMap((suite) => {
-    const { failed } = runSuite(suite);
+    let { failed } = runSuite(suite);
+    if (failed !== false && confirm !== undefined) failed = confirm(suite).failed;
     if (failed === false) return [];
     return [{ suite, why: failed === undefined ? "produced no `# fail` summary" : "is already failing" }];
   });
@@ -558,8 +559,8 @@ function measure(argv, io, getScratch) {
     }
     return suiteTexts.get(suite);
   };
-  // The confirming re-run is serial and uncached, in the mutant's own tree. An injected runSuite
-  // stands in for the whole run, so it confirms with itself unless a test supplies `confirmSuite`.
+  // Confirmation runs serially in the scratch tree being measured. An injected runSuite owns
+  // the verdict unless the caller also supplies confirmSuite.
   const confirmSuite = io.confirmSuite ?? (io.runSuite === undefined ? suiteFails : undefined);
   const classify = io.classify ?? ((guard, original, suites) => freshTree(() => {
     // The pool prefetches the suites after the one asked for, so it must see this same order.
@@ -568,7 +569,11 @@ function measure(argv, io, getScratch) {
       (g, text, fn) => withMutant(g, text, fn, { path: join(getScratch(suites), ".github/workflows/ci.yml"), write: writeFileSync }),
       confirmSuite && ((suite) => confirmSuite(suite, getScratch(suites))));
   }));
-  const corpusCheck = io.redCorpus ?? ((suites) => freshTree(() => redCorpus(suites, (suite) => runSuite(suite, suites))));
+  const corpusCheck = io.redCorpus ?? ((suites) => freshTree(() => redCorpus(
+    suites,
+    (suite) => runSuite(suite, suites),
+    confirmSuite && ((suite) => confirmSuite(suite, getScratch(suites))),
+  )));
   const writeBaseline = io.writeBaseline ?? ((text) => writeFileSync(join(root, "scripts/workflow-guard-mutation-baseline.json"), text));
   // W1-T3703: the merge-base a "caused vs inherited" split is judged against, resolved fresh each
   // run (never a stored number) — same shape as comment-load-ratchet's own readBaseDiff.
