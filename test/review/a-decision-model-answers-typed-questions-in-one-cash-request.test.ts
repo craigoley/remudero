@@ -361,16 +361,18 @@ test("W1-T12416 criterion 5: a candidate reads its endpoint source from the deci
 
 test("W1-T12416 criterion 9: both declared candidates resolve from today's config keys, and a missing entry or key is unavailable and sends nothing", async (t) => {
   const declared = Object.values(loadMounts(mountsPath(REPO_ROOT)).decision_models ?? {});
-  // W1-T14520: Microsoft-Decision-1.1 (decision-1-1) joins decision-1 on the same shape and endpoint.
-  assert.deepEqual(declared.map((c) => c.name).sort(), ["decisions-eastus", "systemone-1-1-eastus2", "systemone-eastus2"]);
+  // W1-T14520: Microsoft-Decision-1.1 (decision-1-1) joined decision-1 on the same shape and endpoint; W1-T17480: decision-1,
+  // which Microsoft retires on 2027-02-04, left the config.
+  assert.deepEqual(declared.map((c) => c.name).sort(), ["decisions-eastus", "systemone-1-1-eastus2"]);
   assert.deepEqual([...new Set(declared.map((c) => c.shape))].sort(), [...DECISION_MODEL_SHAPES].sort());
   for (const candidate of declared) {
     assert.match(candidate.price.readAt, /^\d{4}-\d{2}-\d{2}$/);
     assert.ok(candidate.price.source.length > 20);
   }
   const microsoft = declared.find((c) => c.shape === "microsoft-systemone")!;
-  assert.equal(microsoft.price.outputUsdPerMillion, microsoft.price.inputUsdPerMillion, "output is priced at the input rate");
-  assert.match(microsoft.price.source, /W1-T10858/);
+  assert.equal(microsoft.deployment, "decision-1-1");
+  assert.equal(microsoft.price.outputUsdPerMillion, 0, "Decision-1.1's input price includes its output");
+  assert.match(microsoft.price.source, /output included/);
   assert.match(declared.find((c) => c.shape === "openai-decisions")!.price.source, /no Decisions price/);
   const entries = declared.flatMap((c) => (c.endpoint.source === "cash-entry" ? [c.endpoint.entry] : []));
   assert.ok(entries.length > 0);
