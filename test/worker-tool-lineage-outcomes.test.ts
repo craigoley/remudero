@@ -60,3 +60,61 @@ test("test/worker-tool-lineage-outcomes.test.ts a contradictory tool identity pr
   assert.equal(rows[2].reason, "ambiguous-call-id");
   assert.equal(rows[2].result, "unknown");
 });
+
+test("test/worker-tool-lineage-outcomes.test.ts tool error episode shadow preserves healthy repeated checks", () => {
+  const observer = createWorkerToolLineage({ provider: "codex", runId: "r", sink: () => {} });
+  observer.observe({ type: "turn.started" });
+  for (let i = 0; i < 8; i++) {
+    const item = { id: `item_${i}`, type: "command_execution", command: "npm test" };
+    observer.observe({ type: "item.started", item });
+    observer.observe({ type: "item.completed", item: { ...item, status: "completed", exit_code: 0 } });
+  }
+  observer.observe({ type: "turn.completed" });
+  const summary = observer.finish("stream-ended");
+  assert.ok(summary);
+  assert.equal(summary.eligibleResults, 8);
+  assert.equal(summary.completeness, "complete");
+  assert.deepEqual(summary.byTool, [
+    { tool: "command_execution", successes: 8, errors: 0, episodes: 0, episodeErrors: 0, longestEpisode: 0 },
+  ]);
+});
+
+test("test/worker-tool-lineage-outcomes.test.ts tool error episode shadow counts exclusions without inflating the streak", () => {
+  const rows: WorkerToolReceipt[] = [];
+  const observer = createWorkerToolLineage({ provider: "claude", runId: "r", sink: row => rows.push(row) });
+  const use = (id: string, name = "Read") => observer.observe({
+    type: "assistant", message: { id: "t", content: [{ type: "tool_use", id, name }] },
+  });
+  const result = (id: string, isReplay = false) => observer.observe({
+    type: "user", isReplay, message: { content: [{ type: "tool_result", tool_use_id: id, is_error: true }] },
+  });
+  use("first");
+  result("first");
+  use("first");
+  result("first");
+  result("orphan");
+  use("from-history");
+  result("from-history", true);
+  use("second");
+  result("second");
+  use("ambiguous", "Read");
+  result("ambiguous");
+  use("ambiguous", "Bash"); // The earlier join falls out of the shadow once its identity is contradicted.
+  use("unsupported", "unlisted_tool");
+  result("unsupported");
+  observer.observe({ type: "assistant", message: { id: "t", content: [{ type: "server_tool_use", id: "server" }] } });
+  use("third");
+  result("third");
+  const summary = observer.finish("stream-ended");
+  assert.ok(summary);
+  assert.equal(rows.filter(row => row.state === "joined").length, 6);
+  assert.equal(summary.eligibleResults, 3);
+  assert.equal(summary.completeness, "incomplete");
+  assert.deepEqual(summary.excluded, {
+    unknown: 0, duplicateUses: 1, duplicateResults: 1, replays: 1, orphanResults: 1, ambiguous: 2,
+    unsupported: 2, unfinished: 0, interrupted: 0, capacity: 0,
+  });
+  assert.deepEqual(summary.byTool, [
+    { tool: "Read", successes: 0, errors: 3, episodes: 0, episodeErrors: 0, longestEpisode: 0 },
+  ]);
+});

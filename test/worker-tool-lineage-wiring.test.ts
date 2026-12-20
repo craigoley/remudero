@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -21,12 +22,29 @@ async function* stream() {
   yield { type: "result", subtype: "success", result: "done", session_id: "s", total_cost_usd: 0.1, num_turns: 1, is_error: false };
 }
 
+function assertShadow(rows: ReturnType<typeof JSON.parse>[], provider: string, runId: string, interrupted = false) {
+  const lineage = rows.filter(row => row.step === "worker.tool_lineage");
+  const shadow = rows.filter(row => row.step === "worker.tool_lineage_shadow");
+  assert.equal(shadow.length, 1);
+  assert.equal(rows.length, lineage.length + shadow.length);
+  assert.equal(rows.at(-1), shadow[0]);
+  const summary = shadow[0].tool_lineage_shadow;
+  assert.equal(summary.provider, provider);
+  assert.equal(summary.runId, createHash("sha256").update(runId).digest("hex"));
+  assert.equal(shadow[0].run_id, summary.runId);
+  assert.equal(summary.streamId, lineage[0].tool_lineage.streamId);
+  assert.equal(summary.completeness, interrupted ? "incomplete" : "complete");
+  assert.deepEqual(summary.window, { scope: "stream", end: interrupted ? "interrupted" : "stream-ended" });
+  assert.doesNotMatch(JSON.stringify(summary), /secret-|\/private\/secret|private-file-body|input\.txt|actual-call|transport ended/);
+  return lineage;
+}
+
 test("test/worker-tool-lineage-wiring.test.ts the consumed stream uses the default durable observer", async () => {
   const root = mkdtempSync(join(tmpdir(), "rmd-tool-lineage-"));
   const result = await collectWorkerResult(stream(), { childEnvKeys: [], root, runId: "r", taskId: "task" });
   assert.equal(result.text, "done");
   const text = readFileSync(join(root, "state", "ledger.ndjson"), "utf8");
-  const rows = text.trim().split("\n").map(line => JSON.parse(line));
+  const rows = assertShadow(text.trim().split("\n").map(line => JSON.parse(line)), "claude", "r");
   assert.ok(rows.every(r => r.step === "worker.tool_lineage"));
   assert.deepEqual(rows.map(r => r.tool_lineage.state), ["attempt", "attempt", "joined", "joined"]);
   assert.deepEqual(rows.slice(2).map(r => [r.tool_lineage.tool, r.tool_lineage.result]), [["Read", "error"], ["Bash", "success"]]);
@@ -48,7 +66,10 @@ test("test/worker-tool-lineage-wiring.test.ts durable sink failure and interrupt
   }
   const interruptedRoot = mkdtempSync(join(tmpdir(), "rmd-tool-lineage-interrupted-"));
   await assert.rejects(collectWorkerResult(interrupted(), { childEnvKeys: [], root: interruptedRoot, runId: "r" }), /transport ended/);
-  const rows = readFileSync(join(interruptedRoot, "state", "ledger.ndjson"), "utf8").trim().split("\n").map(line => JSON.parse(line));
+  const rows = assertShadow(
+    readFileSync(join(interruptedRoot, "state", "ledger.ndjson"), "utf8").trim().split("\n").map(line => JSON.parse(line)),
+    "claude", "r", true,
+  );
   assert.equal(rows.at(-1).tool_lineage.state, "unfinished");
   assert.equal(rows.at(-1).tool_lineage.reason, "interrupted");
 });
@@ -70,7 +91,10 @@ test("test/worker-tool-lineage-wiring.test.ts spawnWorker forwards attribution t
   });
   assert.equal(result.text, "done");
   assert.equal(consumed, 1);
-  const rows = readFileSync(join(root, "state", "ledger.ndjson"), "utf8").trim().split("\n").map(line => JSON.parse(line));
+  const rows = assertShadow(
+    readFileSync(join(root, "state", "ledger.ndjson"), "utf8").trim().split("\n").map(line => JSON.parse(line)),
+    "claude", "assembly-run",
+  );
   assert.equal(rows.filter(r => r.tool_lineage?.state === "joined").length, 2);
   assert.ok(rows.every(r => r.tool_lineage.provider === "claude" && r.tool_lineage.runId !== null));
 });
@@ -104,7 +128,7 @@ test("test/worker-tool-lineage-wiring.test.ts the real Codex JSONL consumer join
   assert.equal(result.text, "done");
   assert.equal(spawns, 1);
   const text = readFileSync(join(root, "state", "ledger.ndjson"), "utf8");
-  const rows = text.trim().split("\n").map(line => JSON.parse(line));
+  const rows = assertShadow(text.trim().split("\n").map(line => JSON.parse(line)), "codex", "r");
   assert.deepEqual(rows.map(r => r.tool_lineage.state), ["attempt", "joined"]);
   assert.equal(rows[1].tool_lineage.result, "success");
   assert.ok(!text.includes("secret-command") && !text.includes("secret-output"));
@@ -141,7 +165,8 @@ test("test/worker-tool-lineage-wiring.test.ts cash adapters retain actual IDs an
       assert.equal(requests, failedTool && (foundry || responses) ? 1 : 2);
       if (failedSink) continue;
       const text = readFileSync(join(root, "state", "ledger.ndjson"), "utf8");
-      const rows = text.trim().split("\n").map(line => JSON.parse(line));
+      const rows = assertShadow(text.trim().split("\n").map(line => JSON.parse(line)),
+        foundry ? "cash-claude" : responses ? "cash-responses" : "cash-chat", "r", failedTool && (foundry || responses));
       assert.deepEqual(rows.map(r => r.tool_lineage.state), ["attempt", "joined"]);
       assert.equal(rows[1].tool_lineage.result, failedTool ? "error" : "success");
       assert.equal(rows[0].tool_lineage.callId, rows[1].tool_lineage.callId);
