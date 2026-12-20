@@ -186,6 +186,16 @@ const DECLARED: readonly Declared[] = [
       "The first removal is forced to fail under every uid, and teardown restores surviving directory modes.",
   },
   {
+    kind: "chmod", file: "infra/an-owned-tree-with-an-unreadable-folder-is-still-removed.test.ts", key: "0o000", count: 3,
+    reason:
+      "W1-T17220: a folder its owner cannot read is the shape under test. The reading open is made to refuse it under " +
+      "every uid (EACCES from its mode bits), the first removal is forced to fail, and teardown restores the folder's mode.",
+  },
+  {
+    kind: "chmod", file: "infra/an-owned-tree-with-an-unreadable-folder-is-still-removed.test.ts", key: "0o500", count: 1,
+    reason: "W1-T17220: a link target without owner write exposes any mode change that follows the swapped-in link.",
+  },
+  {
     kind: "chmod", file: "routing/model-canary-private-replay.cli.test.ts", key: "0o600", count: 3,
     reason:
       "The replay fixtures create private JSON/SQLite inputs and restore the supported owner mode " +
