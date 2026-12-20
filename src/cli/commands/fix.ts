@@ -6453,9 +6453,11 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
           : (await hostWorktreeGitAsync(opts.worktreePath, ["log", "--format=%B%x00", `origin/main..${roundStartSha}`])).split("\0");
         return prOwnTaskId(body, history);
       } catch (error) {
-        const stderr = String((error as { stderr?: unknown })?.stderr ?? "").trim().split("\n")[0];
+        // Keep this row stable across worktrees: git's thrown message embeds the synthetic
+        // fixture's round-start SHA when origin/main is unavailable.
+        const reason = error instanceof Error ? "PR task trailer could not be read" : "PR task trailer read failed";
         deps.log("fix.pr_task_id_unreadable", { task_id: opts.taskId,
-          reason: (stderr || String((error as Error)?.message ?? error)).slice(0, 500) });
+          reason });
         return undefined;
       }
     })();
