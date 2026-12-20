@@ -777,9 +777,9 @@
     },
     {
       "path": "docs/forensics/heartbeat-shift-control.md",
-      "title": "Shifted heartbeat control: failure not reproduced",
-      "summary": "The heartbeat suite passes at every requested shift on the inspected HEAD; no failing assertion or defect class can be established from these runs.",
-      "grepHint": "Shifted heartbeat control: failure not reproduced"
+      "title": "Shifted heartbeat control and publish failure",
+      "summary": "The heartbeat interval passed at every measured shift. The historical failure occurred at the shell exit assertion in the separate publish subtest.",
+      "grepHint": "Shifted heartbeat control and publish failure"
     },
     {
       "path": "docs/forensics/held-unpublished-retirement-conflict.md",
