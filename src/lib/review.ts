@@ -6558,7 +6558,7 @@ export async function observePromisedFollowUps(args: {
     });
   };
   try {
-    if (args.task.sourcePath !== undefined && taskPath === undefined) throw new Error("promise task source path is unavailable");
+    if (args.task.sourcePath !== undefined && taskPath === undefined) throw new Error(`promise task source path is unavailable: ${args.task.sourcePath}`);
     const [headSha, baseSha] = (await runGit(["rev-parse", "HEAD", "origin/main"])).trim().split("\n");
     if (headSha !== args.headSha || !/^[a-f0-9]{40}$/.test(baseSha ?? "")) throw new Error("promise source is not the exact head/pinned origin/main");
     const present = paths.length ? (await runGit(["ls-tree", "--name-only", headSha, "--", ...paths])).trim().split("\n").filter(Boolean) : [];
