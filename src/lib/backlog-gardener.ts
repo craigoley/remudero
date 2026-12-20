@@ -189,7 +189,7 @@ export function readBacklogLedgerRecords(
   const cited = steps.filter((step) => !historical.includes(step));
   const rows: Record<string, unknown>[] = [];
   if (cited.length > 0) {
-    const result = reader(stateDir, { step: cited, sinceTs: new Date(now.getTime() - 48 * 3_600_000).toISOString(), refuseIncomplete: true });
+    const result = reader(stateDir, { step: cited, sinceTs: clockFromMillisFn(() => now.getTime() - 48 * 3_600_000).iso(), refuseIncomplete: true });
     if (!result.ok) throw new Error(`backlog gardener: incomplete ledger union: ${result.unread.join(", ")}`);
     rows.push(...result.rows);
   }
