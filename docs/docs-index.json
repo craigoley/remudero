@@ -1388,6 +1388,12 @@
       "grepHint": "Why a review refuses head-task-metadata-unavailable"
     },
     {
+      "path": "docs/forensics/wipe-test-harness-dotfiles.md",
+      "title": "Do harness dotfiles make wipe-test trees appear dirty?",
+      "summary": "The observed dotfiles do not establish harness contamination: the candidate root files are tracked and unchanged, while the surviving sandbox's dirt consists o…",
+      "grepHint": "Do harness dotfiles make wipe-test trees appear dirty?"
+    },
+    {
       "path": "docs/forensics/wipe-test.md",
       "title": "wipe-test.ts forensics",
       "summary": "The measured forensics, incident narratives and design arguments removed from",
