@@ -3330,6 +3330,41 @@ higher-thinking mount than the coding agents; relative, config-validated, flywhe
     - Amended acceptance — The forensics page counts the feedback.landing_review.failed rows in the extracted window by exit_code, error and reason, names the window, and states how many rows are dated after 2026-10-27, so the scout symptom task W1-T10232 can say which review failures to fix. The amendment specifies a 75-day extraction.
     - Both versions use the proof `grep: Landing review failures: ledger census in docs/forensics/feedback-landing.md`.
   - PR #22413 merged on 2026-12-16 at 02:09:22 UTC. The [published census](https://github.com/craigoley/remudero/blob/3c0b0aa706fba2d7ff3e7daf9962f1bccd2f6c3b/docs/forensics/feedback-landing.md#L467) reports 163 rows in the half-open window from `2026-10-02T00:38:41.574Z` to `2026-12-16T00:38:41.574Z`, including 134 dated after 2026-10-27.
+- **W1-T17219 contract recovery (W1-T17465).** The authoritative record was read through
+  the authenticated GitHub connection on 2026-12-20 from the [pinned ops catalog shard](https://github.com/craigoley/remudero-ops/blob/5be37cf7991e8e1c99d8ead315acd76592ea6bdf/plan/tasks.d/W1-T17219-attribute-each-observed-sweep-fix-dispatch-failed-row-to-the-deployed-re.yaml),
+  blob `7db6f1c909d26bedc2f125ce29a4872f86f280ec`. Only its title and acceptance
+  criteria are reproduced here.
+  - Title: Attribute each observed sweep.fix.dispatch_failed row to the deployed revision live when it was written
+  - Acceptance:
+    - Each observed row is attributed a full sha, an ambiguous short revision, or unknown with its reason, or the page states the ledger is unreachable
+      — `grep: Attributed deployed revision in docs/forensics/sweep-fix-dispatch-failed.md`
+    - The page states how many deploy.ok rows were read and the ledger path read
+      — `grep: deploy.ok rows read in docs/forensics/sweep-fix-dispatch-failed.md`
+    - A short revision is expanded only when git rev-parse resolves it to exactly one commit; otherwise the row is recorded as ambiguous short revision
+      — `grep: ambiguous short revision in docs/forensics/sweep-fix-dispatch-failed.md`
+  - GitHub confirms [PR #22670](https://github.com/craigoley/remudero/pull/22670) merged
+    on 2026-12-17 at 11:58:50 UTC. Its stored body carries `Remudero-Task: W1-T17219`
+    and the same acceptance criteria. Local merge commit
+    `475b97554e8eee6cb624a3ae75c3863e624e1726` changes only the forensics page.
+    Starting commit `5dd528cebaab3f048f322f976656317c526efdea` has the attribution rule
+    but lacks the later attribution section. At verification HEAD and cached `origin/main`
+    `c1215368eaace2d83ed9d6f32170ed3b8558d65d` (behind-count 0), all three original
+    grep proofs match the page. This establishes published coverage of the original contract,
+    not independent verification of its historical ledger measurements.
+  - Ledger recovery remains blocked. The supplied W1-T17465 extract is 0 bytes and 0 rows.
+    Its summary reports a read of 1 live source, 0 plain archives and 310 gzip archives,
+    with no unread archives, for `[2026-11-20T13:29:32.981Z, 2026-12-20T13:29:32.981Z)`.
+    There are no selected `taskContract` or `failureEvidence` rows in that window;
+    `newestTs` is null. The summary supplies source coverage, but no positive row control
+    or newest timestamp establishes temporal coverage of the underlying corpus.
+    This does not establish absence of dispatch-failure or deployment rows.
+  - The published [attribution section](docs/forensics/sweep-fix-dispatch-failed.md#attributed-deployed-revision-for-each-observed-row)
+    reports 799 failures across 11 revisions and 130 healthy-deploy rows read. Those are
+    historical document claims; this recovery did not replay them. The live host ledger
+    is outside this workspace's permitted read scope. W1-T17465 criterion (a), retrieval
+    of ledger rows for the contract and permitted failure evidence, remains unmet;
+    its named unit-test proof is absent at verification HEAD. No substitute rows or
+    passing proof were fabricated.
 - Grill-me protocol as in-harness interactive intake (`rmd chat`) — post-WS-4.
 - Agent Teams as an optional worker sub-mode for parallel exploration inside one task.
 - **Beads import/export adapter** — tasks.yaml stays the schema-tight native substrate; Beads (23k★,
