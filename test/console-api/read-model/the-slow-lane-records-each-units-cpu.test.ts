@@ -1,0 +1,76 @@
+// W1-T17582: OBSERVED 2026-12-20 on the Azure host, the read-model child's slow-lane thread (rmd-rm-slowlane) ran 0.171
+// cores and no ledger row said which unit spent it.
+import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import type { Clock } from "#src/lib/clock.js";
+import { runSlowLaneWorker, SLOW_LANE_UNITS_ROW_MS, type SlowLaneMessage } from "#src/lib/read-model-slow-lane.js";
+import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
+
+function harness() {
+  const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}slow-lane-units-`));
+  mkdirSync(join(root, "state"), { recursive: true });
+  const ledgerPath = join(root, "state", "ledger.ndjson");
+  writeFileSync(ledgerPath, "");
+  let nowMs = Date.parse("2026-12-20T21:00:00.000Z");
+  let cpuUs = 1_000_000;
+  const clock: Clock = { now: () => nowMs, date: () => new Date(nowMs), iso: () => new Date(nowMs).toISOString() };
+  let onMessage: ((msg: { type?: string; held?: unknown }) => void) | undefined;
+  const posted: SlowLaneMessage[] = [];
+  let next: (() => void) | undefined;
+  const handle = runSlowLaneWorker({ on: (_event, run) => (onMessage = run), postMessage: (m) => void posted.push(m as SlowLaneMessage) },
+    { accountUsage: { ledgerPath, root, accountFilePath: join(root, "absent.json") }, intervalMs: 60_000 },
+    { clock, threadCpuUs: () => cpuUs, schedule: (run) => { next = run; return () => void (next = undefined); } });
+  const units = (): number => posted.filter((m) => m.type === "unit").length;
+  const settle = async (want: number): Promise<void> => {
+    const deadline = Date.now() + 5_000;
+    while (units() < want && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 5));
+    assert.equal(units(), want, "the unit ran");
+  };
+  const rows = () => posted.flatMap((m) => m.type === "log" && m.step === "read_model.slow_lane_units" ? [m.extra] : []);
+  return {
+    handle, rows, settle, lease: () => onMessage?.({ type: "lease", held: true }), fire: () => next?.(),
+    advance: (ms: number, cpu: number) => { nowMs += ms; cpuUs += cpu; },
+    cleanup: () => { handle.stop(); rmSync(root, { recursive: true, force: true }); },
+  };
+}
+
+test("W1-T17582 criterion 1: once a window has passed, the slow lane writes one read_model.slow_lane_units row naming each unit's runs, wall and thread CPU beside the thread's whole CPU", async () => {
+  const h = harness();
+  try {
+    h.lease();
+    await h.settle(1);
+    assert.deepEqual(h.rows(), [], "no row before a window has passed");
+    h.advance(SLOW_LANE_UNITS_ROW_MS, 250_000);
+    h.fire();
+    await h.settle(2);
+    const rows = h.rows();
+    assert.equal(rows.length, 1, JSON.stringify(rows));
+    assert.equal(rows[0]!.cpuMs, 250, "the thread's CPU over the window");
+    const units = rows[0]!.units as Array<Record<string, unknown>>;
+    assert.equal(units.length, 1);
+    assert.equal(units[0]!.unit, "credit-edge");
+    assert.equal(units[0]!.runs, 2);
+    assert.equal(units[0]!.failed, 0);
+    assert.equal(typeof units[0]!.cpuMs, "number");
+    assert.deepEqual(rows[0]!.window, [Date.parse("2026-12-20T21:00:00.000Z"), Date.parse("2026-12-20T21:00:00.000Z") + SLOW_LANE_UNITS_ROW_MS]);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("W1-T17582 criterion 2: invariant:passes-unchanged — inside one window the lane posts its unit messages as before and writes no units row", async () => {
+  const h = harness();
+  try {
+    h.lease();
+    await h.settle(1);
+    h.advance(SLOW_LANE_UNITS_ROW_MS - 1, 10_000);
+    h.fire();
+    await h.settle(2);
+    assert.deepEqual(h.rows(), []);
+  } finally {
+    h.cleanup();
+  }
+});
