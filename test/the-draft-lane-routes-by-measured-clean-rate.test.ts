@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { gzipSync } from "node:zlib";
@@ -51,14 +51,19 @@ function result(text: string, model: string): WorkerResult {
 }
 
 async function draftFixture(run: (args: Parameters<typeof spawnWorker>[0], config: Config, selection: { model: string; effort: string }) => Promise<WorkerResult>,
-  readStats: () => ReturnType<typeof draftStatsFromRows> = () => ({}), prompt = "draft P1", cap = 10) {
+  readStats: () => ReturnType<typeof draftStatsFromRows> = () => ({}), prompt = "draft P1", cap = 10, mounts?: string) {
   return withTempDir("rmd-draft-routing-", async (root) => {
     const settingsFile = join(root, "settings.json");
     writeFileSync(settingsFile, JSON.stringify({ sandbox: { enabled: true, failIfUnavailable: true, allowUnsandboxedCommands: false } }));
+    // A fixture mounts table, when given, is read from the spawn's cwd ahead of the live one.
+    if (mounts !== undefined) {
+      mkdirSync(join(root, ".remudero"));
+      writeFileSync(mountsPath(root), mounts);
+    }
     const config = { root, workerHomeRoot: join(root, "worker-home"), claudeBin: "/unused", dailyCapUsd: { normal: cap, squeezed: cap },
       workerProviders: { enabled: ["cash"], cashEndpoint: "https://example.test/" } } as Config;
     const rows: Array<{ step: string; extra: Record<string, unknown> }> = [];
-    const args = buildInboxDraftSpawnArgs({ cwd: process.cwd(), settingsFile, config, prompt,
+    const args = buildInboxDraftSpawnArgs({ cwd: mounts === undefined ? process.cwd() : root, settingsFile, config, prompt,
       mount: { model: "haiku", effort: "high", provider: "cash", maxTurns: 400, contextBudget: 180000 },
       disallowedTools: [], proposalId: "P1", draftRoutingLog: (step, extra = {}) => rows.push({ step, extra }) });
     args.draftRouting!.readStats = readStats;
@@ -135,7 +140,7 @@ test("W1-T4067: all contract failures exhaust each eligible rung once", async ()
   assert.equal(attempts.length, 1 + expected.alternatives.length);
   assert.equal(new Set(attempts).size, attempts.length);
   assert.deepEqual([...attempts].sort(),
-    ["gpt-oss-120b", "gpt-5-nano", "gpt-6-luna", "claude-haiku-5-5"].sort());
+    ["gpt-oss-120b", "gpt-6-luna", "claude-haiku-5-5"].sort());
   const outcomes = rows.filter((r) => r.step === "draft.routing.outcome");
   assert.equal(outcomes.length, attempts.length);
   assert.ok(outcomes.every((r) => r.extra.contract_failed === true));
@@ -148,6 +153,10 @@ test("W1-T4067: a refusal is not a contract failure and does not walk", async ()
 });
 
 test("W1-T4067: each contract fallback checks the real cash cap before transport", async () => {
+  // W1-T17479 took nano off the live economy row; this walk needs its cheap first rung, so a fixture puts it back.
+  const live = readFileSync(mountsPath(process.cwd()), "utf8");
+  const nanoMounts = live.replaceAll("[gpt-oss-120b, gpt-6-luna, claude-haiku-5-5]", "[gpt-oss-120b, gpt-5-nano, gpt-6-luna, claude-haiku-5-5]");
+  assert.notEqual(nanoMounts, live, "the fixture must put nano back on the economy rows");
   let transported = 0;
   const { worker, attempts, rows } = await draftFixture(async (args, config, selection) => spawnOpenWeightWorker({
     ...args, workerHome: join(config.root, "provider-home"),
@@ -157,7 +166,7 @@ test("W1-T4067: each contract fallback checks the real cash cap before transport
       return new Response(JSON.stringify({ id: "fixture", usage: { prompt_tokens: 1000, completion_tokens: 200 },
         choices: [{ message: { content: "prose only" } }] }), { status: 200 });
     },
-  }, config, selection), () => ({}), "draft P1", 0.0045);
+  }, config, selection), () => ({}), "draft P1", 0.0045, nanoMounts);
   assert.equal(transported, 1, "the second rung cannot bypass the cap");
   assert.equal(attempts.length, 2);
   assert.equal(worker.budgetRefused, true);

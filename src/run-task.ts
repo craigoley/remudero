@@ -307,10 +307,13 @@ import { writeLedgerColdShadowCutoff } from "./lib/ledger-cold-index.js";
 import {
   DEFAULT_LEDGER_COMPACTION_TRIGGER,
   decideLedgerCompaction,
+  ledgerCompactionDeclined,
   ledgerCompactionNothingEligible,
   ledgerCompactionProtectedHours,
+  ledgerCompactionSelectionKey,
   ledgerCorpusKey,
   readLedgerCorpusPressure,
+  type LedgerCompactionDeclined,
   type LedgerCompactionDecision,
   type LedgerCompactionNothingEligible,
   type LedgerCompactionOutcome,
@@ -21851,6 +21854,9 @@ export function buildLedgerCompactionDaemonHooks(deps: {
   // W1-T16870: in-process only; a restart forgets it and costs one pass, as before.
   let judgedCorpusKey: string | undefined;
   let lastNothingEligible: LedgerCompactionNothingEligible | undefined;
+  // W1-T17059: the selection the last check judged, and the last pass its pricing declined; in-process like the above.
+  let judgedSelectionKey: string | undefined;
+  let lastDeclined: LedgerCompactionDeclined | undefined;
   const check =
     deps.check ??
     (() => {
@@ -21868,8 +21874,11 @@ export function buildLedgerCompactionDaemonHooks(deps: {
       const lastFiredAtMs = lastLedgerCompactionFiredAtMs(readLedgerRawLines(ledgerPath));
       const nowMs = clock.now();
       judgedCorpusKey = ledgerCorpusKey(pressure, sized, nowMs);
+      // Names, sizes and gzip trailers only; kept so a pass the pricing declines is remembered under what it selected.
+      judgedSelectionKey = ledgerCompactionSelectionKey(stateDir, pressure, nowMs,
+        { readdir: readdirSync, sizeOf: (path) => statSync(path).size });
       return decideLedgerCompaction(pressure, lastFiredAtMs, nowMs, DEFAULT_LEDGER_COMPACTION_TRIGGER,
-        { corpusKey: judgedCorpusKey, lastNothingEligible });
+        { corpusKey: judgedCorpusKey, lastNothingEligible, selectionKey: judgedSelectionKey, lastDeclined });
     });
   const run =
     deps.run ??
@@ -21878,6 +21887,7 @@ export function buildLedgerCompactionDaemonHooks(deps: {
       let errors: string[] = [];
       let code: number;
       lastNothingEligible = undefined;
+      lastDeclined = undefined;
       const rest = daemonLedgerCompactArgs(stateDirFor());
       if (deps.compact) {
         code = deps.compact(rest, {
@@ -21892,6 +21902,7 @@ export function buildLedgerCompactionDaemonHooks(deps: {
         ({ code, report, errors } = await compactLedgerInWorker(rest, stateDirFor(), deps.worker));
       }
       lastNothingEligible = ledgerCompactionNothingEligible(judgedCorpusKey, code, report);
+      lastDeclined = ledgerCompactionDeclined(judgedSelectionKey, code, report);
       if (code !== 0) {
         throw new Error(errors.join("\n") || `rmd ledger-compact exited ${code}`);
       }
