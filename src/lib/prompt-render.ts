@@ -20,6 +20,7 @@ import { isInPlanScope, outOfPlanScopeFiles } from "./plan-architect.js";
 import { visibleCriteria, type AcceptanceCriterion, type Task } from "./plan.js";
 import { taskSemanticRevision } from "./escalate.js";
 import { citation } from "./provenance.js";
+import { renderTaskRecordContext, type TaskRecordContract } from "./task-record-context.js";
 import {
   COUNTEREXAMPLE_PRODUCER_RULE, REFUSAL_REASON_CLASSES, REVIEW_PRESERVATION_LINES, REVIEW_PRODUCER_TRACE_LINES,
   workerProofTitles, type CriterionVerdict,
@@ -1230,17 +1231,19 @@ export function withPrerequisiteOutcomes(reconPrompt: string, prerequisiteOutcom
 
 /**
  * Render the RECON worker's prompt (W1-T37, W1-T2632): fixed read-only instructions, optional
- * task identity, optional task-record pointer, the generated PLAN INDEX, and operator notes.
+ * task identity, optional task-record context, the generated PLAN INDEX, and operator notes.
  *
  * The plan body is not shipped to workers; `planIndexBlock` names retrievable headings. `task` and
  * `recordPath` default to absent so older callers stay byte-identical, and an unresolvable record
- * path omits only the pointer.
+ * path omits only the pointer. Ops contracts use the shared inline renderer because their records
+ * are absent from the worker's tree.
  */
 export function renderReconPrompt(
   planIndexBlock: string,
   operatorNotesBlock = "",
   task?: Pick<Task, "id" | "title">,
   recordPath?: string,
+  contract?: TaskRecordContract,
 ): string {
   return [
     // W1-T3656: NAME WHAT TO OBSERVE, NEVER WHICH BINARY TO RUN. This used to say "git remote
@@ -1261,7 +1264,9 @@ export function renderReconPrompt(
       "per line, its own one-line why inline: `research: <what, why>` | `task: <what, why>` |\n" +
       "`action: <what, why>` — for anything discovered that is out of THIS recon's scope.",
     task ? `TASK: ${task.id} — ${task.title}` : "",
-    task && recordPath
+    task && contract?.taskCatalog === "ops"
+      ? renderTaskRecordContext({ taskId: task.id, recordPath, contract })
+      : task && recordPath
       ? `YOUR TASK'S OWN RECORD IS AT ${recordPath} — the design, rationale and acceptance ` +
         "criteria for the task above live there, one `Read` away; this recon need not guess them."
       : "",
