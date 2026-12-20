@@ -112,8 +112,20 @@ test("W1-T17543 the risk judge prompt states whether each linked path and headin
     mergedTasks: async () => assert.fail("no dependency, so the projection is not read") });
   assert.deepEqual(computed.links, [{ from: "MASTER-PLAN.md", target: LINK, path: "docs/forensics/recovered-task-records.md",
     anchor: "recovered-record-4--w1-t16731", pathState: "present", anchorState: "found" }]);
+  const mainSha = (await hostWorktreeGitAsync(checkout, ["rev-parse", "origin/main"], { encoding: "latin1" })).trim();
+  assert.equal(computed.mainCommit, mainSha.slice(0, 12), "the facts name the origin/main commit they were checked at");
   const description = riskJudge.buildRiskJudgePrompt(input22940({ computedFacts: computed }));
   assert.match(description, /COMPUTED FACTS \(W1-T17543/);
+  assert.ok(description.includes(`each path checked at origin/main ${mainSha.slice(0, 12)} and against`), "the prompt names that commit");
+  // A reader that cannot name its commit, or fails to, leaves the commit out and the link facts standing.
+  const real = originMainReader(checkout);
+  for (const commit of [undefined, async () => { throw new Error("rev-parse failed"); }]) {
+    const reader = { present: real.present, read: real.read, ...(commit === undefined ? {} : { commit }) };
+    const plain = await riskJudgeComputedFacts({ view: view22940(), dependsOn: [], originMain: reader, mergedTasks: async () => assert.fail("unread") });
+    assert.equal(plain.mainCommit, undefined);
+    assert.equal(plain.links[0]?.pathState, "present");
+    assert.ok(riskJudge.buildRiskJudgePrompt(input22940({ computedFacts: plain })).includes("each path checked at origin/main and against"));
+  }
   assert.ok(description.includes(`MASTER-PLAN.md links ${LINK} — the path exists at origin/main; the anchor #recovered-record-4--w1-t16731 names a heading in that file`),
     "the description tier states the link's path and heading as checked");
   const diffTier = riskJudge.buildRiskJudgePrompt(input22940({ computedFacts: computed,

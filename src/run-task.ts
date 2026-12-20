@@ -3069,12 +3069,12 @@ export function handedOffHeadRiskJudge(
           inputBudgetChars: (tier1Chars) =>
             riskJudgeDiffInputBudget(resolveRiskJudgeRoleMount(loadMounts(mountsPath(repoRoot))))(tier1Chars),
         },
-        // W1-T17543: what the judge would otherwise doubt, checked: the diff's links at origin/main in this checkout, and
+        // W1-T17543: what the judge would otherwise doubt, checked: the diff's links at origin/main in the code checkout, and
         // the task's dependencies in the merged-task projection the daemon writes. Same change view; no GitHub call.
         computedFacts: async () => riskJudgeComputedFacts({
           view: await readViewOnce(),
           dependsOn: task?.depends_on ?? [],
-          originMain: originMainReader(config.root),
+          originMain: originMainReader(repoRoot),
           mergedTasks: () => readMergedTaskProjection(join(config.root, "state", "status.json")),
         }),
         judge: async (input) => {

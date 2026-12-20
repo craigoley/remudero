@@ -171,6 +171,8 @@ export interface OriginMainReader {
   present(paths: readonly string[]): Promise<ReadonlySet<string>>;
   /** Each of `paths`' text at origin/main; a path absent from the result was not read. Throws when the read fails. */
   read(paths: readonly string[]): Promise<ReadonlyMap<string, string>>;
+  /** The origin/main commit the reads are made at, so the prompt names what "exists at origin/main" was checked against. */
+  commit?(): Promise<string>;
 }
 
 /** The git runner {@link originMainReader} uses: args and stdin in, stdout (latin1, so byte counts hold) out. */
@@ -197,6 +199,7 @@ export function originMainReader(
     return resolved;
   }));
   return {
+    commit: main,
     async present(paths) {
       const at = await main();
       const out = await git(["cat-file", "--batch-check"], paths.map((p) => `${at}:${p}\n`).join(""));
@@ -334,10 +337,14 @@ export async function riskJudgeComputedFacts(opts: {
   mergedTasks: () => Promise<MergedTaskProjection>;
 }): Promise<RiskJudgeComputedFacts> {
   const links = await linkFacts(opts.view, opts.originMain);
+  const atMain = links.some((l) => l.pathState === "present" || l.pathState === "absent");
+  const mainCommit = atMain && opts.originMain.commit !== undefined
+    ? await opts.originMain.commit().then((sha) => sha.slice(0, 12), () => undefined) : undefined;
   const projection: MergedTaskProjection = opts.dependsOn.length === 0 ? { kind: "read", tasks: new Map() } : await opts.mergedTasks();
   return {
     links,
     dependencies: dependencyFacts(opts.dependsOn, projection),
+    ...(mainCommit === undefined ? {} : { mainCommit }),
     ...(projection.kind === "read" && projection.generatedAt !== undefined ? { mergedAsOf: projection.generatedAt } : {}),
   };
 }

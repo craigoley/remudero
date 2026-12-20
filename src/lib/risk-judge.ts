@@ -355,6 +355,7 @@ export interface RiskJudgeComputedFacts {
   links: RiskJudgeLinkFact[];
   dependencies: RiskJudgeDependencyFact[];
   mergedAsOf?: string;
+  mainCommit?: string;
   unreadable?: string;
   cut?: { links?: string; dependencies?: string };
 }
@@ -728,7 +729,8 @@ function computedFactsLines(facts: RiskJudgeComputedFacts | undefined): string[]
       `  Remudero-Task trailers and run-<id>-* branches${asOf}, never a shard's status:`, ...facts.dependencies.map(dependencyFactLine));
   }
   if (facts.links.length > 0) {
-    lines.push(`  RELATIVE LINKS THE DIFF ADDS — each path checked at origin/main and against this change's own files, each`,
+    const at = facts.mainCommit === undefined ? "origin/main" : `origin/main ${facts.mainCommit}`;
+    lines.push(`  RELATIVE LINKS THE DIFF ADDS — each path checked at ${at} and against this change's own files, each`,
       `  anchor against that file's headings by GitHub's heading-anchor rule:`, ...facts.links.map(linkFactLine));
   }
   if (facts.cut !== undefined) lines.push(`  Some facts were cut to fit your input budget (${JSON.stringify(facts.cut)}); you have not been shown them.`);
