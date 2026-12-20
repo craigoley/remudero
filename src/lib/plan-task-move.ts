@@ -477,10 +477,13 @@ export async function movePlanTask(args: readonly string[], ports: MovePorts): P
           (event.reservation.startsWith("held-at=") ? event.reservation : undefined)) === event.reservation }));
     if (step !== undefined) planned = step;
     else {
-      const selection = await selectPlanTaskMigration(o, reader, ports.bounds, batchFits(o, publicRefs, ports.bodyLimit), ports.opsGateNamed);
+      const fits = batchFits(o, publicRefs, ports.bodyLimit);
+      const selection = await selectPlanTaskMigration(o, reader, ports.bounds, fits, ports.opsGateNamed);
       if (selection.candidate === undefined) return report(completed.length > 0 ? "complete" : "none", { completed, refused: selection.refused.length,
         // W1-T14870: every record selection refused and why, so a stand-down names what stays on core.
         refusals: selection.refused });
+      // Selection admits its first dependency group whole; both its COPY and future REMOVE must fit too.
+      if (!fits(selection.batch.map(m => ({ id: String(m.id), path: String(m.sourcePath), blob: String(m.sourceBlob) })))) return unknown("github_pull_request_body_limit");
       const members: Planned[] = [];
       for (const candidate of selection.batch) {
         const id = String(candidate.id), path = String(candidate.sourcePath), original = String(candidate.yaml);
@@ -507,6 +510,8 @@ export async function movePlanTask(args: readonly string[], ports: MovePorts): P
     const refusals: Array<{ check: string; first_lines: string[] }> = [];
     const dropped: Array<{ id: string; proof: string }> = [];
     for (;;) {
+      const body = bodyOf(planned);
+      if (body.length > (ports.bodyLimit ?? GITHUB_PULL_REQUEST_BODY_LIMIT)) return unknown("github_pull_request_body_limit");
       const [lead] = planned.members as [Planned, ...Planned[]];
       const batched = planned.members.length > 1;
       // A batch of one prints and records exactly what a one-task step always did; a batch adds every member's id.
@@ -523,7 +528,6 @@ export async function movePlanTask(args: readonly string[], ports: MovePorts): P
       const commit = await commitOn(root, parent, tree, planned.message);
       // A one-task step names its task, which the review requires of a single receipt; a batch's branch names its shape.
       const branch = `${MOVE_BRANCH_PREFIX}${batched ? "batch" : lead.id}-${clock.now()}`;
-      const body = bodyOf(planned);
       await fastForwardTrackingMain(root, parent);
       const verdict = await (ports.preflight ?? defaultPreflight)(root, commit, { title: planned.title, body, headRef: branch,
         ...(planned.repository === "ops" ? { codeRoot: o.publicRoot, publicCommit: o.publicCommit, bodyProofRoot: "plan" as const } : {}) });
