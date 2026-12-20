@@ -44,7 +44,7 @@ import { isPrMergedNow, mergeTargetFromPrUrl } from "../../lib/arm-auto-merge.js
 import { ciFailureLedgerEntry } from "../../lib/ci-friction-gardener.js";
 import { conflictedFilePaths } from "../../lib/hot-file-gardener.js";
 import { billingMode } from "../../lib/env.js";
-import { FIX_MODE_RULES, bodyCoverageSelfHealCriteria, deriveFixMode, fixScopeRegime, outOfDeclaredScopeFiles, renderFixPrompt, renderFixReproductionRequired, renderPrerequisitePrPrompt, sameHeadReviewUnmet, type FixEvidence, type FixMode, type FixReviewFinding } from "../../lib/prompt-render.js";
+import { FIX_MODE_RULES, bodyCoverageSelfHealCriteria, deriveFixMode, fixScopeRegime, outOfDeclaredScopeFiles, ownTscDiagnostics, renderFixPrompt, renderFixReproductionRequired, renderPrerequisitePrPrompt, sameHeadReviewUnmet, type FixEvidence, type FixMode, type FixReviewFinding } from "../../lib/prompt-render.js";
 import { bakedClosureCatalogDetails } from "../../lib/baked-closure-catalog.js";
 import { escalateWithJudge, escalationCause, escalationContractRevision, operatorNotifyLogins, realEscalationJudge, escalationHeadSha, openEscalationStandDownReason, fixEscalationDedupKey, findDuplicateEscalations, taskContractRevision, taskSemanticRevision, type Escalation, type EscalationDedupKey, type IssueGateway, type OpenIssue } from "../../lib/escalate.js";
 import { fetchSinglePrRest, codeqlCheckFailed, hydrateCodeqlHeadAlertsSteps, CODEQL_CHECK_NAME, createPlanFilingFileCache, hydratePlanFilingFilesSteps, type GhApiFetcher, rollupForAsync } from "../../lib/open-prs-rest.js";
@@ -748,6 +748,37 @@ export interface FixDeps {
   /** The ledger the judge reads the round history from. */
   ledgerLines?: () => ReadonlyArray<Record<string, unknown>>;
   log?: (step: string, extra?: Record<string, unknown>) => void;
+}
+
+/** Only complete ci-shard TypeScript evidence outside the PR diff can be inherited. */
+export async function ciShardInheritedTscPrevention(
+  failures: readonly CiFailure[],
+  readDiff: () => Promise<readonly string[] | undefined>,
+  probeBase: () => Promise<PartialRepairTypecheck | undefined>,
+): Promise<{ prevent: true; files: string[] } | { prevent: false; reason?: string }> {
+  if (failures.length === 0 || failures.some((failure) => !/^ci-shard \(\d+\/\d+\)$/.test(failure.name))) return { prevent: false };
+  const files = new Set<string>();
+  for (const failure of failures) {
+    const output = failure.logTail.split("\n").map((line) => line.replace(CI_LOG_LINE_PREFIX_RE, "")).join("\n").replace(/\x1b\[[0-9;]*m/g, "")
+      .replace(/^\d{4}-\d\d-\d\dT\S+\s+/gm, "").replace(/^\s*#\s?/gm, "");
+    if (/\bnot ok\s+\d+\s*-|# fail [1-9]\d*\b/m.test(failure.logTail)) return { prevent: false };
+    const diagnostics = output.split("\n").filter((line) => /\berror TS\d+:/.test(line));
+    if (diagnostics.length === 0) return { prevent: false };
+    for (const line of diagnostics) {
+      const file = /^([\w./-]+)\(\d+,\d+\):\s*error TS\d+:/.exec(line)?.[1];
+      if (!file || file.startsWith("/") || file.split("/").includes("..") || ownTscDiagnostics(line, file).length !== 1) return { prevent: false };
+      files.add(file.replace(/^\.\//, ""));
+    }
+  }
+  try {
+    const changed = await readDiff();
+    if (changed === undefined || changed.some((file) => files.has(file))) return { prevent: false };
+    const base = await probeBase();
+    if (base?.outcome !== "fails" || [...files].some((file) => ownTscDiagnostics(base.text, file).length === 0)) return { prevent: false };
+    return { prevent: true, files: [...files].sort() };
+  } catch (error) {
+    return { prevent: false, reason: `inherited TypeScript evidence unreadable: ${String(error)}` };
+  }
 }
 
 const helpersByHost = new WeakMap<FixCommandHost, ReturnType<typeof buildFixCommandHelpers>>();
@@ -5791,6 +5822,26 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         ? { ...evidenceBase, priorPartialWork: opts.priorPartialWork }
         : evidenceBase;
     const fixMode = deriveFixMode(evidence, PROOF_REPAIR_FIX_MODE_RULES);
+    if (fixMode === "ci-log" && !evidence.review) {
+      let mainSha: string | undefined;
+      const inherited = await ciShardInheritedTscPrevention(currentCiFailures ?? [],
+        async () => {
+          mainSha = (await hostWorktreeGitAsync(opts.worktreePath, ["rev-parse", "origin/main"])).trim();
+          return (await hostWorktreeGitAsync(opts.worktreePath,
+            ["diff", "--no-renames", "--name-only", "-z", `${mainSha}...${priorHeadSha}`])).split("\0").filter(Boolean);
+        },
+        () => typecheckPartialRepair(opts.worktreePath, mainSha!, opts.partialRepairTypecheck));
+      if (inherited.prevent) {
+        const reason = `ci-shard TypeScript failures inherited from origin/main ${mainSha}: ${inherited.files.join(", ")}`;
+        const read = await readStandDownChecks(priorHeadSha);
+        deps.log("fix.stood_down", { site: "rung.ci_shard_inherited_tsc", strike: attempt, reason,
+          files: inherited.files, main_sha: mainSha,
+          ...fixRungInputFields({ checksState: read.checksState }), ...fixRungRedCheckFields(read.redChecks) });
+        deps.say(`fix rung: standing down before strike ${attempt} — ${reason}`);
+        return finish({ outcome: "stood_down", review, strikes, retriggers, reason, standDownReason: reason });
+      }
+      if (inherited.reason) deps.log("fix.gate_read_error", { site: "rung.ci_shard_inherited_tsc", reason: inherited.reason });
+    }
     // W1-T15064: a red step the base already carries is not this PR's to repair, so no worker edits source for it.
     if (fixMode === "ci-log" && !evidence.review) {
       const jobs = (currentCiFailures ?? []).map((f) => f.jobId ?? f.name).sort().join(",");
