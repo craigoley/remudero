@@ -1,17 +1,26 @@
 /**
  * W1-T14312: a proposal the daemon will not ratify itself (its ratify route needs the operator) stays classified but
- * undrafted until the operator approves or reframes it. A proposal the daemon ratifies itself drafts as ever.
+ * undrafted until the operator approves it. Reframe only records feedback. Fleet proposals draft as ever.
  */
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import type { IncomingMessage, ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { Readable } from "node:stream";
 
 import type { Config } from "#src/lib/config.js";
 import { draftsDueOnDaemon, parseDraftCache, parseProposalRegistry, type DraftLaneIdentity, type Proposal, type RatifyGateway } from "#src/lib/inbox.js";
 import { fleetExecutionEligible } from "#src/lib/inbox-owner.js";
 import { LEDGER_FILENAME } from "#src/lib/ledger-path.js";
+import { buildPanelWriteRoutes, type PanelGraphDeps } from "#src/lib/panel-graph.js";
+import { loadPlan } from "#src/lib/plan.js";
+import { proposalFromRefusedRuling } from "#src/lib/ruling-judge.js";
+import { uniqueRunBranch } from "#src/lib/worker.js";
+import { fakeGitHub } from "#test/helpers/fake-github.js";
+import { REPO_ROOT } from "#test/helpers/repo-root.js";
 import { approveCommand, needsDraftBeforeApprove, reframeCommand, sweepCommandHost } from "#test/helpers/run-task-test.js";
 import { buildInboxDraftHook } from "#test/helpers/run-task-test.js";
 
@@ -62,13 +71,13 @@ async function quietly<T>(fn: () => Promise<T>): Promise<{ value: T; err: string
   }
 }
 
-/** A seam that stands in for the Architect spawn: it writes the clean draft the real batch would commit. */
-function fakeDraftBatch(state: string, calls: Proposal[][]) {
+/** Stand in for the model batch; approve commits the returned draft through its production store. */
+function fakeDraftBatch(calls: Proposal[][]) {
   return async (batch: Proposal[]) => {
     calls.push(batch);
-    const drafts = Object.fromEntries(batch.map(p => [p.id, { proposalId: p.id, fragmentYaml: FRAGMENT, stampLine: `- ${p.id} (plan) — RATIFIED -> W1-T14312-FIXTURE.`, anchorFingerprint: "" }]));
-    writeFileSync(join(state, "inbox-drafts.json"), JSON.stringify(drafts));
-    return [];
+    return batch.map(p => ({ proposalId: p.id, ok: true as const, candidate: {
+      proposalId: p.id, fragmentYaml: FRAGMENT, stampLine: `- ${p.id} (plan) — RATIFIED -> W1-T14312-FIXTURE.`, anchorFingerprint: "",
+    } }));
   };
 }
 
@@ -79,6 +88,94 @@ function gatewayCalls(): { gateway: RatifyGateway; calls: string[] } {
     openPlanPr: () => (calls.push("pr"), "https://github.com/craigoley/remudero/pull/999999"),
   } };
 }
+
+async function consoleApprove(deps: PanelGraphDeps, proposalId: string): Promise<{ status: number; body: unknown }> {
+  const route = buildPanelWriteRoutes(deps).find(route => route.path === "/v1/inbox/approve")!;
+  const request = Readable.from([Buffer.from(JSON.stringify({ proposalId }))]) as IncomingMessage;
+  request.headers = { authorization: "Bearer fixture", "content-type": "application/json" };
+  let status = 0, body: unknown;
+  const response = {
+    writeHead: (code: number) => { status = code; },
+    end: (value: string) => { body = JSON.parse(value); },
+  } as unknown as ServerResponse;
+  await route.handler(request, response, { params: {} });
+  return { status, body };
+}
+
+const ruling = proposalFromRefusedRuling({ taskId: "W1-T14312", runId: "RUN-1", title: "a bounded ruling",
+  ruling: "Ask the operator before recording this decision.", evidence: ["the operator owns this decision"],
+  rollback: "revert the decision record", author: "fixture" }, { decision: "escalate", reason: "operator judgment" });
+
+test("W1-T14312 criterion 2: terminal and console approve draft staged rulings and other operator ids using valid Git refs", async () => {
+  for (const via of ["terminal", "console"] as const) {
+    for (const proposal of [operatorOnly, ruling, { ...operatorOnly, id: "operator:ask/with..punctuation[1]@{review}.lock" }]) {
+      const f = root();
+      try {
+        seed(f.state, [proposal]);
+        const planPath = join(f.config.root, "tasks.yaml");
+        writeFileSync(planPath, "[]\n");
+        const batches: Proposal[][] = [], runIds: string[] = [];
+        const { gateway, calls } = gatewayCalls();
+        const draftBatch: NonNullable<Parameters<typeof approveCommand>[1]>["draftBatch"] = async (batch, _config, _owner, _repo, runId) => {
+          runIds.push(runId);
+          const branch = uniqueRunBranch(REPO_ROOT, runId);
+          assert.equal(execFileSync("git", ["check-ref-format", "--branch", branch], { encoding: "utf8" }).trim(), branch);
+          return fakeDraftBatch(batches)(batch);
+        };
+        const approve = () => quietly(() => approveCommand([proposal.id], { config: f.config, planPath, gateway, draftBatch }));
+        let approval: ReturnType<typeof approve> | undefined;
+        if (via === "console") {
+          const answer = await consoleApprove({ root: f.config.root, inboxRoot: f.config.root, planPath, ledgerPath: f.ledger,
+            github: { prView: () => null }, statusGithub: fakeGitHub(), inboxMainSha: () => "fixture",
+            readPlanSnapshot: () => loadPlan(planPath),
+            readPlanSource: () => ({ state: "loaded", generation: 1, identity: "ref:fixture", observedAt: new Date().toISOString() }),
+            ratify: { approve: id => { assert.equal(id, proposal.id); approval = approve(); }, reframe: () => assert.fail("unexpected reframe") },
+          }, proposal.id);
+          assert.equal(answer.status, 200, JSON.stringify(answer.body));
+          assert.deepEqual(answer.body, { ok: true, proposalId: proposal.id, started: true });
+          assert.ok(approval, "console handed the original proposal id to the CLI approval path");
+        } else approval = approve();
+        // The fake publication gateway stops before hosted CI; real drafting/ref validation and ratification run first.
+        await assert.rejects(() => approval!, /gateway reported success but never created a ratification branch/);
+        assert.equal(runIds.length, 1);
+        assert.deepEqual(batches.map(batch => batch.map(p => p.id)), [[proposal.id]]);
+        assert.deepEqual(calls, ["branch", "pr"]);
+        assert.deepEqual(parseProposalRegistry(readFileSync(join(f.state, "inbox-proposals.json"), "utf8")), [], "ratification removed the active proposal");
+        const rows = readFileSync(f.ledger, "utf8").trim().split("\n").map(line => JSON.parse(line));
+        assert.equal(rows.filter(row => row.step === "ratify.approved" && row.task_id === proposal.id).length, 1);
+      } finally {
+        f.cleanup();
+      }
+    }
+  }
+});
+
+test("W1-T14312 criterion 2: console approve preserves refusals for declined, ratified, deferred and fleet proposals", async () => {
+  for (const kind of ["declined", "ratified", "deferred", "fleet", "improvement", "invalid-draft", "unknown"] as const) {
+    const f = root();
+    try {
+      const proposal: Proposal = kind === "fleet" ? selfRatified : kind === "improvement" ? { ...operatorOnly, id: "improvement:fixture" }
+        : kind === "deferred" ? { ...operatorOnly, trigger: { description: "wait for the operator", fired: false } } : operatorOnly;
+      seed(f.state, [proposal]);
+      const planPath = join(f.config.root, "tasks.yaml");
+      writeFileSync(planPath, "[]\n");
+      if (kind === "invalid-draft") writeFileSync(join(f.state, "inbox-drafts.json"), JSON.stringify({
+        [proposal.id]: { proposalId: proposal.id, fragmentYaml: "not: [valid", stampLine: "invalid", anchorFingerprint: "" },
+      }));
+      writeFileSync(f.ledger, kind === "declined" || kind === "ratified" ? JSON.stringify({ run_id: "fixture", task_id: proposal.id,
+        step: kind === "declined" ? "panel.proposal_declined" : "ratify.approved", reason: "already decided" }) + "\n" : "");
+      const answer = await consoleApprove({ root: f.config.root, inboxRoot: f.config.root, planPath, ledgerPath: f.ledger,
+        github: { prView: () => null }, statusGithub: fakeGitHub(), inboxMainSha: () => "fixture",
+        readPlanSnapshot: () => loadPlan(planPath),
+        readPlanSource: () => ({ state: "loaded", generation: 1, identity: "ref:fixture", observedAt: new Date().toISOString() }),
+        ratify: { approve: () => assert.fail(`${kind} must not start approval`), reframe: () => assert.fail("unexpected reframe") },
+      }, kind === "unknown" ? "missing-proposal" : proposal.id);
+      assert.equal(answer.status, kind === "unknown" ? 404 : 409, `${kind}: ${JSON.stringify(answer.body)}`);
+    } finally {
+      f.cleanup();
+    }
+  }
+});
 
 test("W1-T14312 criterion 1: the daemon draft rung leaves out an operator-only proposal and keeps one the daemon ratifies itself", async () => {
   assert.equal(fleetExecutionEligible(operatorOnly), false);
@@ -110,7 +207,7 @@ test("W1-T14312 criterion 2: approve drafts a left-out, undrafted proposal first
     // approve drafts once, with the feedback in the proposal it hands the batch, then files it.
     const { gateway, calls } = gatewayCalls();
     await assert.rejects(
-      () => quietly(() => approveCommand([operatorOnly.id], { config: f.config, gateway, planPath: plan, draftBatch: fakeDraftBatch(f.state, batches) })),
+      () => quietly(() => approveCommand([operatorOnly.id], { config: f.config, gateway, planPath: plan, draftBatch: fakeDraftBatch(batches) })),
       /gateway reported success but never created a ratification branch/,
     );
     assert.equal(batches.length, 1, "approve drafted exactly once");
@@ -131,7 +228,7 @@ test("W1-T14312 criterion 2: approve never drafts a proposal that is ratified, d
     writeFileSync(plan, "[]\n");
     const batches: Proposal[][] = [];
     const { gateway, calls } = gatewayCalls();
-    const { value } = await quietly(() => approveCommand([operatorOnly.id], { config: f.config, gateway, planPath: plan, draftBatch: fakeDraftBatch(f.state, batches) }));
+    const { value } = await quietly(() => approveCommand([operatorOnly.id], { config: f.config, gateway, planPath: plan, draftBatch: fakeDraftBatch(batches) }));
     assert.notEqual(value, 0);
     assert.deepEqual(batches, [], "a declined proposal is never drafted by approve");
     assert.deepEqual(calls, []);
@@ -140,9 +237,13 @@ test("W1-T14312 criterion 2: approve never drafts a proposal that is ratified, d
   }
   const undrafted = { proposalId: "x", state: "not_ready" as const, reasons: [{ predicate: "drafted" as const, detail: "not-drafted" }] };
   assert.equal(needsDraftBeforeApprove(operatorOnly, undrafted), true);
-  assert.equal(needsDraftBeforeApprove(operatorOnly, { ...undrafted, state: "declined" as never }), false);
+  for (const state of ["declined", "ratified", "retired", "deferred_with_trigger", "drafting", "ready"] as const) {
+    assert.equal(needsDraftBeforeApprove(operatorOnly, { ...undrafted, state }), false, state);
+  }
+  assert.equal(needsDraftBeforeApprove(operatorOnly, { ...undrafted, reasons: [] }), false);
   assert.equal(needsDraftBeforeApprove(operatorOnly, { ...undrafted, reasons: [{ predicate: "lint_clean", detail: "draft-unclean" }] }), false);
   assert.equal(needsDraftBeforeApprove({ ...operatorOnly, id: "improvement:x" }, undrafted), false);
+  assert.equal(needsDraftBeforeApprove({ ...operatorOnly, improvement: {} as never }, undrafted), false);
   assert.equal(needsDraftBeforeApprove({ ...operatorOnly, skillFile: { path: "a", content: "b" } as never }, undrafted), false);
   assert.equal(needsDraftBeforeApprove({ ...operatorOnly, lifecycleAction: {} as never }, undrafted), false);
 });
@@ -160,7 +261,7 @@ test("W1-T14312 criterion 3: a proposal the daemon ratifies itself drafts as on 
     writeFileSync(plan, "[]\n");
     const batches: Proposal[][] = [];
     const { gateway, calls } = gatewayCalls();
-    const { value } = await quietly(() => approveCommand([selfRatified.id], { config: f.config, gateway, planPath: plan, draftBatch: fakeDraftBatch(f.state, batches) }));
+    const { value } = await quietly(() => approveCommand([selfRatified.id], { config: f.config, gateway, planPath: plan, draftBatch: fakeDraftBatch(batches) }));
     assert.notEqual(value, 0);
     assert.deepEqual(batches, []);
     assert.deepEqual(calls, []);

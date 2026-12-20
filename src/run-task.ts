@@ -1,5 +1,5 @@
 import { isImprovementBoundProposal, isReviewedImprovementDraft, runImprovementAction, type ImprovementPlanReceipt } from "./lib/improvement-thread.js";
-import { fleetExecutionEligible } from "./lib/inbox-owner.js";
+export { needsDraftBeforeApprove } from "./lib/inbox.js";
 import { compositionHoldEdge, findReleasePlanInCatalogs, findTaskInCatalogs, catalogTaskContract, opsFixTaskContextDigest, loadLocalReleasePlan, readVerifyHumanCadencePlan, type TaskLookupOptions } from "./lib/task-lookup.js";
 import type { OpsCatalogApi, OpsCatalogBoundsIo, OpsCatalogSnapshot } from "./lib/ops-catalog-source.js";
 import { catalogReferentPlan, readEscalationOpsSnapshot } from "./lib/escalation-referent.js";
@@ -1092,6 +1092,7 @@ import {
   releasedHumanTaskPredicate,
   SKILL_DRAFT_ID_PREFIX,
   draftsDueOnDaemon,
+  needsDraftBeforeApprove,
   indexInboxDraftReceipts,
   resolvedInboxDraftLane,
   inboxDraftLaneForMount,
@@ -39141,24 +39142,12 @@ export async function approveCommandMirrored(rest: string[], deps: NonNullable<P
   return code;
 }
 
-/**
- * W1-T14312: an UNDRAFTED, still-open proposal the daemon leaves out of its draft rung (its ratify route needs the
- * operator, `fleetExecutionEligible` false). Only the classifier's own "no draft yet" refusal qualifies, so a ratified,
- * declined, retired, trigger-deferred or needs-triage proposal never drafts, and neither does an improvement, lifecycle
- * or skill proposal, whose drafts are not this rung's.
- */
-export function needsDraftBeforeApprove(proposal: Proposal, classification: InboxClassification): boolean {
-  return classification.state === "not_ready" && classification.reasons.length > 0 &&
-    classification.reasons.every(reason => reason.predicate === "drafted") &&
-    !fleetExecutionEligible(proposal) && !isImprovementBoundProposal(proposal) && !proposal.lifecycleAction && !proposal.skillFile;
-}
-
 /** Draft one proposal for the operator's approve and commit the outcome; `ok: false` carries why it could not. */
 async function draftOnApprove(
   proposal: Proposal,
   ctx: { config: Config; owner: string; repo: string; inboxRoot: string; ledgerPath: string; draftBatch?: typeof draftProposalBatch },
 ): Promise<{ ok: true } | { ok: false; reason: string }> {
-  const runId = `APPROVE-DRAFT-${proposal.id}-${systemClock.now()}`;
+  const runId = `APPROVE-DRAFT-${systemClock.now()}-${randomUUID()}`;
   const log = (step: string, extra: Record<string, unknown> = {}) => appendLedger(ctx.ledgerPath, { run_id: runId, task_id: proposal.id, step, lane: "approve", ...extra });
   const scope = { repository: `${ctx.owner}/${ctx.repo}` };
   const stateDir = join(ctx.inboxRoot, "state");

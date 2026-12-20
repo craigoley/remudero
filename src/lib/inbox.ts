@@ -897,6 +897,13 @@ export interface InboxClassification {
   referentUnverifiedReason?: BoardReferentUnverifiedReason;
 }
 
+export function needsDraftBeforeApprove(proposal: Proposal, classification: InboxClassification): boolean { // Shared by console handoff and terminal approval; other refusals retain their gates.
+  return classification.state === "not_ready" && classification.reasons.length > 0 &&
+    classification.reasons.every(reason => reason.predicate === "drafted") &&
+    !fleetExecutionEligible(proposal) && proposal.improvement === undefined && !proposal.id.startsWith("improvement:") &&
+    !proposal.lifecycleAction && !proposal.skillFile;
+}
+
 export interface ReadinessContext {
   retirement?: (proposal: Proposal) => InboxRetirementView | { unknown: string } | undefined;
   clock?: Clock;
