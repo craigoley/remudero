@@ -2782,11 +2782,10 @@ export function buildMainHealthRung(
     for (const record of mainRepairRecordsFromLedger(lines).values()) {
       const inherited = record.inherited;
       if (record.resolved || !inherited || inherited.testFiles.length === 0) continue;
-      // A check name can group unrelated test files. Only a current failure that names one of
-      // this repair's inherited files means the inherited red is still live on main.
-      const currentRedStillNamesInheritedFiles = redFilesAtHead === undefined
-        ? record.failingChecks.some((check) => redChecksAtHead.includes(check))
-        : inherited.testFiles.some((file) => redFilesAtHead.includes(file));
+      // A check name can group unrelated test files: only current failing-test evidence naming one of this
+      // repair's inherited files vetoes it. Without file evidence, the head probe of those files decides.
+      const currentRedStillNamesInheritedFiles = redFilesAtHead !== undefined &&
+        inherited.testFiles.some((file) => redFilesAtHead.includes(file));
       if (redChecksAtHead.length > 0 && currentRedStillNamesInheritedFiles) continue;
       const { testFiles, mergeBases } = inherited;
       const cachedProbes = probes ??= probeCacheFromLedger(lines);

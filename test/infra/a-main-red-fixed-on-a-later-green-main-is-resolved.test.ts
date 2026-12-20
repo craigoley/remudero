@@ -44,7 +44,9 @@ function fixture(t: TestContext, local?: Readonly<Record<string, BaseProbeOutcom
   const errors: unknown[] = [];
   const closes: Array<{ url: string; comment: string }> = [];
   const probes: Array<{ sha: string; files: readonly string[] }> = [];
-  const state: { tip: string; green?: string; red?: string; omitShard?: boolean; waitForPrRead?: boolean; currentLog?: string } = { tip: HEAD };
+  const state: {
+    tip: string; green?: string; red?: string; omitShard?: boolean; waitForPrRead?: boolean; currentLog?: string; logsUnread?: boolean;
+  } = { tip: HEAD };
   const check = (id: number, name: string, green: boolean) =>
     ({ id, name, status: green ? "completed" : "in_progress", conclusion: green ? "success" : null });
   const fetch = async (args: string[]) => {
@@ -97,7 +99,8 @@ function fixture(t: TestContext, local?: Readonly<Record<string, BaseProbeOutcom
   };
   const rung = buildMainHealthRung("o", "r", {
     fetch, ledgerPath, runId: "DAEMON", now: () => NOW, readRequiredChecks: () => ["ci"],
-    readCiFailures: (rollup) => rollup?.map((check) => ({ name: check.name ?? "ci", conclusion: "FAILURE", logTail: state.currentLog ?? LOG })),
+    readCiFailures: (rollup) => state.logsUnread ? undefined
+      : rollup?.map((check) => ({ name: check.name ?? "ci", conclusion: "FAILURE", logTail: state.currentLog ?? LOG })),
     issues: { create: () => "https://github.com/o/r/issues/1", listOpen: () => [], closeWithComment: () => {} },
     log: (step, fields) => {
       if (step === "main.health.error") errors.push(fields);
@@ -154,6 +157,38 @@ test("W1-T14416 criterion 1: a later green CI run resolves the inherited red and
   assert.deepEqual(f.closes.map(({ url }) => url), [FIX_PR, REVERT_PR]);
   for (const { comment } of f.closes) assert.ok(comment.includes(`Superseded by main commit \`${FIXED}\``));
   assert.deepEqual(f.fixes, []);
+
+  // W1-T14416 review reproduction: a red shard can be unrelated to this inherited repair's files.
+  const unrelated = fixture(t, { [FILE]: "passes", [OTHER_FILE]: "passes" });
+  await unrelated.sweep();
+  unrelated.state.red = HEAD;
+  unrelated.state.currentLog = "not ok 1 - test/unrelated.test.ts";
+  await unrelated.observe();
+  await unrelated.observe();
+  const unrelatedResolved = unrelated.rows("main.repair.resolved");
+  assert.equal(unrelatedResolved.length, 1);
+  assert.equal(unrelatedResolved[0]?.offending_sha, RED);
+  assert.equal(unrelatedResolved[0]?.evidence, "base-reproduction");
+  assert.deepEqual(unrelated.fixes, [], "an unrelated current shard failure cannot dispatch this repair");
+
+  // W1-T14416 round 2 review reproduction: the failing shard (`ci-shard (1/4)`, not the inherited `(2/4)`)
+  // shares the normalized check name `ci-shard`, and main's CI log names no failing test file. The check
+  // name alone must not veto: the inherited files pass a probe at the current main, so the red resolves.
+  const unread = fixture(t, { [FILE]: "passes", [OTHER_FILE]: "passes" });
+  await unread.sweep();
+  unread.state.red = HEAD;
+  unread.state.logsUnread = true;
+  await unread.observe();
+  await unread.observe();
+  await unread.observe();
+  assert.deepEqual(unread.probes, [{ sha: HEAD, files: [OTHER_FILE, FILE].sort() }]);
+  const unreadResolved = unread.rows("main.repair.resolved");
+  assert.equal(unreadResolved.length, 1, "exactly one resolved row for the inherited red whose files pass");
+  assert.equal(unreadResolved[0]?.offending_sha, RED);
+  assert.equal(unreadResolved[0]?.fixed_at_sha, HEAD);
+  assert.equal(unreadResolved[0]?.evidence, "base-reproduction");
+  assert.equal(unread.rows("main.repair.fix_dispatched").length, 0, "no repair dispatch for the passing files");
+  assert.deepEqual(unread.fixes, []);
 });
 
 test("passing base reproduction resolves an unstarted repair and a later sweep cannot reopen it from the same PR bases", async (t) => {
@@ -233,17 +268,3 @@ test("a current CI failure remains live even if the files pass in isolation", as
   assert.equal(f.fixes[0]?.offendingSha, RED);
 });
 
-test("an unrelated current shard failure does not keep a passing inherited red live", async (t) => {
-  const f = fixture(t, { [FILE]: "passes", [OTHER_FILE]: "passes" });
-  await f.sweep();
-  f.state.red = HEAD;
-  f.state.currentLog = "not ok 1 - test/unrelated.test.ts";
-  await f.observe();
-  await f.observe();
-
-  const resolved = f.rows("main.repair.resolved");
-  assert.equal(resolved.length, 1);
-  assert.equal(resolved[0]?.offending_sha, RED);
-  assert.equal(resolved[0]?.evidence, "base-reproduction");
-  assert.deepEqual(f.fixes, []);
-});
