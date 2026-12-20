@@ -33,11 +33,11 @@ test("Sol 6.1 leads subscription Sol seats and cash keeps the measured economy o
     assert.deepEqual(table.codex.frontier[effort].slice(0, 2), [SOL62, MODEL]);
     assert.equal(table.cash!.economy[effort][0], "gpt-oss-120b");
     assert.equal(table.cash!.economy[effort].includes(MODEL), false);
-    assert.equal(table.cash!.balanced[effort][0], "gpt-5-nano");
+    assert.equal(table.cash!.balanced[effort][0], "gpt-oss-120b");
     assert.equal(table.cash!.balanced[effort].at(-1), MODEL);
   }
   assert.equal(selectOpenWeightModel(table, "sonnet", "high", 100, { only: [MODEL] }).model, MODEL);
-  assert.equal(selectOpenWeightModel(table, "sonnet", "high", 100).model, "gpt-5-nano");
+  assert.equal(selectOpenWeightModel(table, "sonnet", "high", 100).model, "gpt-oss-120b");
   assert.equal(selectOpenWeightModel(table, "sonnet", "high", 100, { cashSqueezed: true }).model, "gpt-6-luna");
 });
 
