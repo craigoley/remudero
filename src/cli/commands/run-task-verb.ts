@@ -6309,9 +6309,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
         maxTurns: RECON_MAX_TURNS,
         maxBudgetUsd: budgetUsd, // dollars are the real backstop (WS-0 knob a).
         config,
-        prompt: (opsTaskContract === undefined
-          ? renderReconPrompt(planIndexBlock, operatorNotesBlock, task, recordPath)
-          : renderReconPrompt(planIndexBlock, operatorNotesBlock, task, recordPath, opsTaskContract)) +
+        prompt: renderReconPrompt(planIndexBlock, operatorNotesBlock, task, recordPath, opsTaskContract) +
           withPrerequisiteOutcomes("", reconRecordContext) + withPrerequisiteOutcomes("", prerequisiteOutcomeBlock) +
           withPrerequisiteOutcomes("", ledgerEvidenceBlock),
       });
