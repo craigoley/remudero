@@ -12236,12 +12236,14 @@ export function withoutDownstreamGateFailure(failures: readonly CiFailure[]): Ci
   return others.filter((f) => !aggregatorRedBecauseOfShard(f.name, others));
 }
 
+const CI_SHARD_CHECK = /^ci-shard \(\d+\/\d+\)$/;
+
 /** ci.yml's matrix aggregators. Each required check on the left goes red when a matrix check its
  *  pattern names fails, and its own log then says only "a coverage shard FAILED — open the shard
  *  log". Measured 2026-09-29: 69 of 82 red coverage-ratchet heads were a failing shard. */
 export const CI_MATRIX_AGGREGATORS: ReadonlyArray<{ readonly aggregator: string; readonly constituent: RegExp }> = [
   { aggregator: "coverage-ratchet", constituent: /^coverage-shard \(\d+\/\d+\)$/ },
-  { aggregator: "ci", constituent: /^ci-shard \(\d+\/\d+\)$/ },
+  { aggregator: "ci", constituent: CI_SHARD_CHECK },
   { aggregator: "test-slow", constituent: /^test-slow-shard \(\d+\/\d+\)$/ },
 ];
 
@@ -12253,6 +12255,49 @@ function aggregatorRedBecauseOfShard(name: string, failures: readonly CiFailure[
     entry !== undefined &&
     failures.some((f) => entry.constituent.test(f.name) && (f.conclusion ?? "FAILURE") !== "CANCELLED")
   );
+}
+
+function ciShardTypecheckPaths(failure: CiFailure): Set<string> | undefined {
+  if (!CI_SHARD_CHECK.test(failure.name) || (failure.conclusion ?? "FAILURE") !== "FAILURE" ||
+      failure.logUnavailable || failure.tailSource === "annotations" || failure.tailSource === "check-output") return undefined;
+  const lines = failure.logTail.trimEnd().split("\n").map(line => line.replace(ACTIONS_LOG_TIMESTAMP, ""));
+  // fetchCiFailuresAsync keeps 60 lines overall and 8 lines of context before an Actions error.
+  if (lines.length >= 60) return undefined;
+  if (/^##\[error\]Process completed with exit code [12]\.$/.test(lines.at(-1) ?? "")) lines.pop();
+  const paths = new Set<string>();
+  let contextLines = 0;
+  for (const raw of lines) {
+    const marked = raw.startsWith("##[error]");
+    contextLines = marked ? 0 : contextLines + 1;
+    if (contextLines >= 8) return undefined;
+    const line = raw.replace(/^##\[error\]\s*/, "");
+    const file = /^([^\s:][^:]*?)\(\d+,\d+\): error TS\d+:/.exec(line)?.[1];
+    if (file !== undefined) {
+      const path = posix.normalize(file);
+      if (path === ".." || path.startsWith("../") || posix.isAbsolute(path)) return undefined;
+      paths.add(path);
+      continue;
+    }
+    if (!marked && (line.trim() === "" || (paths.size > 0 && /^ {2}/.test(line) && !/\berror TS\d+:/.test(line)))) continue;
+    return undefined;
+  }
+  return paths.size > 0 ? paths : undefined;
+}
+
+function unownedCiShardTypecheckReason(failures: readonly CiFailure[], changedFiles: readonly string[] | undefined,
+  requiredReds: readonly string[]): string | undefined {
+  if (changedFiles === undefined || failures.length === 0) return undefined;
+  const checks = withoutDownstreamGateFailure(failures);
+  if (requiredReds.some(name => name !== CI_GATE_CHECK_NAME && !aggregatorRedBecauseOfShard(name, checks) &&
+      !checks.some(check => check.name === name))) return undefined;
+  const changed = new Set(changedFiles);
+  const diagnostics: string[] = [];
+  for (const check of checks) {
+    const paths = ciShardTypecheckPaths(check);
+    if (paths === undefined || [...paths].some(path => changed.has(path))) return undefined;
+    diagnostics.push(`${check.name}: ${[...paths].join(", ")}`);
+  }
+  return `TypeScript diagnostics name only paths outside the PR's changed files (${diagnostics.join("; ")}) — no fix dispatched`;
 }
 
 /** The rollup a still-pending PR's evidence is read from: each red required check, plus the matrix
@@ -34614,6 +34659,13 @@ async function runSweepPinned(
               // W1-T8041: no requeue arm took this pass, so an unavailable rerun stands down exactly as it did before.
               if (unavailableRerunStandDown !== undefined) {
                 standDownReason = unavailableRerunStandDown;
+                break;
+              }
+              const unownedTypecheck = ciFailuresForFix.length > 0 ? unownedCiShardTypecheckReason(ciFailuresForFix,
+                pr.changedFiles, stillRedRequiredNames(pr.redRequiredChecks ?? [], ciGateRollup)) : undefined;
+              if (unownedTypecheck !== undefined) {
+                acted = false;
+                standDownReason = unownedTypecheck;
                 break;
               }
               const reproductionFiles = baseReproductionFiles(ciFailuresForFix);
