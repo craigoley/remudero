@@ -24,8 +24,8 @@ const FLAGS = tier.NODE_EXIT_DEADLOCK_WORKAROUND_ARGS as readonly string[];
 const PROBE = "test/probe.test.mjs";
 const REPORT_ENV = "RMD_W1_T17264_EXEC_ARGV_REPORT";
 
-/** A checkout holding one test file that writes its own process.execArgv where REPORT_ENV names. */
-function probeCheckout(t: TestContext) {
+/** A directory holding one test file that writes its own process.execArgv where REPORT_ENV names. */
+function probeFixture(t: TestContext) {
   const { dir } = ownedFixtureDir(t, "exit-freeze-flags");
   mkdirSync(join(dir, "test/setup"), { recursive: true });
   symlinkSync(join(REPO_ROOT, "node_modules"), join(dir, "node_modules"));
@@ -55,7 +55,7 @@ function assertFlagsOnce(argv: readonly string[], where: string): void {
 
 test("W1-T17264 criterion 1: the author preflight's and a Node review proof's argv carry both exit-freeze flags once, and the test file's own child reports both in its execArgv", (t) => {
   assert.deepEqual(FLAGS, ["--no-concurrent-sparkplug", "--no-concurrent-recompilation"], "the coverage runs' own flags");
-  const dir = probeCheckout(t);
+  const dir = probeFixture(t);
 
   // The author preflight's shape (scripts/preflight-author.mjs runs its suites through authorTestRunnerArgs).
   const author = authorTestRunnerArgs(["--test", "--test-reporter=tap", "--import", "tsx",
