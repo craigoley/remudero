@@ -75,7 +75,7 @@ import { currentStallDepth, economicsGaps, economicsRedSet, fixRoundEconomics, r
 import { loadInjectableSkills, observeSkillSelection, renderSkillsPart, SKILL_FIX_TASK_TYPE, SKILL_WITHHOLDING_SHARE, skillWithheldUnderRetirement, stagedSkillRetirements } from "../../lib/skill-workshop.js";
 import { SKILL_ARM_EPOCH, TASK_ARM_UNIT, taskArmWithheld } from "../../lib/task-arm.js";
 import { DEFAULT_KNOWLEDGE_BUDGET_CHARS } from "../../lib/learnings.js";
-import { fixLearningsRoundsToGreen, fixLearningsShadowFields, type FixLearningsRound } from "../../lib/fix-learnings-shadow.js";
+import { fixLearningsInjection, fixLearningsRoundsToGreen, type FixLearningsRound } from "../../lib/fix-learnings-shadow.js";
 import { recognizeChangesetClaims, acceptanceAuthorTimeCheck, acceptanceBlockRegion, extractTaskTrailerId, parseAcceptanceBlock, bodyProofSetDivergence, reviewLedgerKeyFor, UNFILED_RUN_SENTINEL, reviewInputDigest, reviewLedgerReasons, resolvePlanCriteriaAtHeadAsync, type CriterionVerdict } from "../../lib/review.js";
 import { repairedProofsAreSafeToPush, diagnoseUnrunnableProofs, renderBodyDefects } from "../../lib/body-repair.js";
 import { recordHeadProviderAfterPush } from "../../lib/review-provider-provenance.js";
@@ -6010,6 +6010,10 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     githubEvidenceBlock ??= await prepareGithubEvidenceBlock(opts.task,
       { repo: `${opts.reviewBase.owner}/${opts.reviewBase.repo}` }, deps.log);
     if (conversation === undefined && !noConversationReader) await readGateConversation();
+    const fixSkillsPart = renderSkillsPart(fixSkillSelection.selected);
+    const fixLearnings = await fixLearningsInjection({ taskId: opts.taskId, config: opts.config,
+      repo: opts.reviewBase.repo, failures: priorCiFailures ?? [], review: evidence.review,
+      worktreePath: opts.worktreePath, skillsPart: fixSkillsPart });
     const prompt = [
       renderFixPrompt({
         harnessCommits: fixHarnessOwnsGit,
@@ -6020,7 +6024,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         evidence,
         ...(noConversationReader ? {} : { ownerInstructions: conversation && "instructions" in conversation ? conversation.instructions : [] }),
         scopeRetryPaths,
-        skillsPart: renderSkillsPart(fixSkillSelection.selected),
+        skillsPart: [fixSkillsPart, fixLearnings.text].filter(Boolean).join("\n\n"),
         // W1-T2607: the SAME baseline captured above (before this invocation's first strike) that
         // fixRungScopeStandDownReason's pre-strike gate already exempts — so the worker is told
         // which of its own branch's out-of-scope paths are inherited, not re-derived a second way.
@@ -6160,9 +6164,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     const shadowRound: FixLearningsRound = { run_id: opts.runId, task_id: opts.taskId, pr_number: prNumber,
       pr_url: opts.prUrl, round_id: roundId, attempt, round, head_sha: null };
     // W1-T14138: only the reds THIS round's prompt carries.
-    const recordFixLearningsShadow = () => deps.log("fix.learnings_shadow", fixLearningsShadowFields(shadowRound, {
-      config: opts.config, repo: opts.reviewBase.repo, failures: priorCiFailures ?? [], review: evidence.review,
-    }));
+    const recordFixLearningsShadow = () => deps.log("fix.learnings_shadow", { ...shadowRound, ...fixLearnings.fields });
     const recordFixLearningsOutcome = (outcome: "green" | "red" | "no_push", pushedHeadSha?: string) =>
       deps.log("fix.learnings_outcome", { ...shadowRound, outcome, pushed_head_sha: pushedHeadSha,
         ...(outcome === "green" ? { rounds_to_green: fixLearningsRoundsToGreen(
