@@ -1094,6 +1094,7 @@ import {
   releasedHumanTaskPredicate,
   SKILL_DRAFT_ID_PREFIX,
   draftsDueOnDaemon,
+  needsDraftBeforeApprove,
   indexInboxDraftReceipts,
   resolvedInboxDraftLane,
   inboxDraftLaneForMount,
@@ -1183,6 +1184,7 @@ import {
   type ShardWriteFs,
   writeApprovedSkillFile,
 } from "./lib/inbox.js";
+export { needsDraftBeforeApprove };
 import { declinedWithReceipts } from "./lib/inbox-verdict-receipts.js";
 import { draftAutofixOff } from "./lib/draft-repair.js";
 import { learnedBakeoffLimit, renderBakeoff, runInboxBakeoff, type BakeoffCandidate } from "./lib/inbox-bakeoff.js";
@@ -37115,6 +37117,8 @@ export function buildInboxDraftHook(
   legacyGrepAnchorAsync?: (ref: string, anchor: EvidenceAnchor) => Promise<boolean>,
   onlyProposalId?: string,
   planningStore?: { root: string; ledgerPath: string },
+  // W1-T14312: off for every caller but {@link buildDaemonInboxDraftHook}, so a hook built directly selects as ever.
+  leaveOutOperatorOnly = false,
 ): (tickRead?: TickReadFacts) => Promise<void> {
   // 2026-10-06: the sync `git grep` behind each anchor held the daemon loop up to 29 s a spawn. The
   // readiness pass stays sync, so every anchor is warmed into the cache OFF the loop first. A test
@@ -37339,7 +37343,8 @@ export function buildInboxDraftHook(
       // The ordinary cadence never selects a saved improvement: only its daemon-owned handoff names it here.
       const population = onlyProposalId === undefined ? proposals.filter(proposal => !isImprovementBoundProposal(proposal))
         : proposals.filter(proposal => proposal.id === onlyProposalId);
-      const eligible = draftsDueOnDaemon(population, drafts, attempts, 0, { ...draftSelection, draftLedgerRows, onMissingCleanDraft }, draftLane);
+      const eligible = draftsDueOnDaemon(population, drafts, attempts, 0, { ...draftSelection, draftLedgerRows, onMissingCleanDraft }, draftLane,
+        { leaveOutOperatorOnly });
       if (newMisses.length > 0) indexInboxDraftReceipts(inboxState, causalScope.repository, newMisses, log);
       const eligibleIds = new Set(eligible.map(proposal => proposal.id));
       for (const id of cashDeferred.keys()) if (!eligibleIds.has(id)) cashDeferred.delete(id);
@@ -37435,6 +37440,27 @@ export function buildInboxDraftHook(
       log("inbox.draft_rung.error", { error: String((e as Error)?.message ?? e) });
     }
   });
+}
+
+/**
+ * W1-T14312: the PRODUCTION daemon's draft rung. A proposal whose ratify route needs the operator is left classified and
+ * undrafted here (`rmd approve` drafts it when the operator asks); every proposal the daemon ratifies itself drafts as
+ * ever. `sweepCommandHost` hands this to the sweep as its `buildInboxDraftHook`, so the daemon is the only caller that opts in.
+ */
+export function buildDaemonInboxDraftHook(
+  owner: string,
+  repo: string,
+  config: Config,
+  runId: string,
+  log: (step: string, extra?: Record<string, unknown>) => void,
+  draftBatch?: typeof draftProposalBatch,
+  grepAnchor?: (ref: string, anchor: EvidenceAnchor) => boolean,
+  mainSha?: () => string | undefined,
+  grepAnchorAsync?: (ref: string, anchor: EvidenceAnchor) => Promise<boolean>,
+  legacyGrepAnchorAsync?: (ref: string, anchor: EvidenceAnchor) => Promise<boolean>,
+): (tickRead?: TickReadFacts) => Promise<void> {
+  return buildInboxDraftHook(owner, repo, config, runId, log, draftBatch, grepAnchor, mainSha, grepAnchorAsync, legacyGrepAnchorAsync,
+    undefined, undefined, true);
 }
 
 /**
@@ -39140,6 +39166,25 @@ export async function approveCommandMirrored(rest: string[], deps: NonNullable<P
   return code;
 }
 
+/** Draft one proposal for the operator's approve and commit the outcome; `ok: false` carries why it could not. */
+async function draftOnApprove(
+  proposal: Proposal,
+  ctx: { config: Config; owner: string; repo: string; inboxRoot: string; ledgerPath: string; draftBatch?: typeof draftProposalBatch },
+): Promise<{ ok: true } | { ok: false; reason: string }> {
+  const runId = `APPROVE-DRAFT-${systemClock.now()}-${randomUUID()}`;
+  const log = (step: string, extra: Record<string, unknown> = {}) => appendLedger(ctx.ledgerPath, { run_id: runId, task_id: proposal.id, step, lane: "approve", ...extra });
+  const scope = { repository: `${ctx.owner}/${ctx.repo}` };
+  const stateDir = join(ctx.inboxRoot, "state");
+  try {
+    const snapshots = [captureInboxDraftSnapshot(proposal, scope)];
+    const outcomes = await (ctx.draftBatch ?? draftProposalBatch)([proposal], ctx.config, ctx.owner, ctx.repo, runId, log);
+    commitInboxDraftOutcomes({ stateDir, scope, snapshots, outcomes, log });
+    return { ok: true };
+  } catch (error) {
+    return { ok: false, reason: String((error as Error)?.message ?? error) };
+  }
+}
+
 export async function approveCommand(
   rest: string[],
   // W1-T3351 appended `root`/`clock`/`log` LAST, all optional: the `--note` chain needs a store
@@ -39165,6 +39210,8 @@ export async function approveCommand(
     readInboxCatalog?: PanelGraphDeps["readInboxCatalog"];
     /** Status gateway for the same live facts used to classify the named proposal. */
     github?: GitHub;
+    /** W1-T14312: how an undrafted operator-only proposal is drafted when the operator approves it (default: the real batch). */
+    draftBatch?: typeof draftProposalBatch;
   } = {},
 ): Promise<number> {
   const proposalId = rest[0];
@@ -39265,10 +39312,23 @@ export async function approveCommand(
   const { owner, repo } = proposalPlan.target ?? resolveOwnerRepo();
   const registryIntent = selectedRegistryIntentForConfig(config);
 
-  const { proposal, classification } = loadProposalForRatify(proposalId, plan, ledgerPath, owner, repo, config, inboxRoot, deps.github);
+  let { proposal, classification } = loadProposalForRatify(proposalId, plan, ledgerPath, owner, repo, config, inboxRoot, deps.github);
   if (!proposal || !classification) {
     console.error(`rmd approve: unknown proposal '${proposalId}' — not in the ACTIVE registry (state/inbox-proposals.json)`);
     return 2;
+  }
+  if (needsDraftBeforeApprove(proposal, classification)) {
+    // W1-T14312: the daemon left this operator-only proposal undrafted; the operator's approve is the ask that drafts it.
+    const drafting = await draftOnApprove(proposal, { config, owner, repo, inboxRoot, ledgerPath, draftBatch: deps.draftBatch });
+    if (!drafting.ok) {
+      console.error(`rmd approve: could not draft '${proposalId}' before approving it — ${drafting.reason}`);
+      return 1;
+    }
+    ({ proposal, classification } = loadProposalForRatify(proposalId, plan, ledgerPath, owner, repo, config, inboxRoot, deps.github));
+    if (!proposal || !classification) {
+      console.error(`rmd approve: unknown proposal '${proposalId}' — not in the ACTIVE registry (state/inbox-proposals.json)`);
+      return 2;
+    }
   }
 
   if (proposal.improvement && !isReviewedImprovementDraft(proposal, parseDraftCache(readFileIfExists(join(inboxRoot, "state", "inbox-drafts.json")))[proposal.id], deps.reviewedImprovement)) {
@@ -45740,9 +45800,9 @@ function reviewCommandHost(): ReviewCommandHost {
     triagePullRequest: isTestRunner() ? undefined : (config, pr) => triagePullRequest(config, pr, {}, reviewTriageCandidates(repoRoot, resolveInstallRoot(config))),
   };
 }
-function sweepCommandHost<P extends Pick<SweepCommandHost, "freshTreeGit" | "commandViews">>(ports: P): SweepCommandHost & P;
-function sweepCommandHost(): SweepCommandHost;
-function sweepCommandHost(ports: Pick<SweepCommandHost, "freshTreeGit" | "commandViews"> = {}): SweepCommandHost {
+export function sweepCommandHost<P extends Pick<SweepCommandHost, "freshTreeGit" | "commandViews">>(ports: P): SweepCommandHost & P;
+export function sweepCommandHost(): SweepCommandHost;
+export function sweepCommandHost(ports: Pick<SweepCommandHost, "freshTreeGit" | "commandViews"> = {}): SweepCommandHost {
   return {
     ...ports,
     buildSweepEffects,
@@ -45819,7 +45879,7 @@ function sweepCommandHost(ports: Pick<SweepCommandHost, "freshTreeGit" | "comman
     sweepEscalationTriage,
     runAutomaticBranchReapRung,
     renderEscalationReconcileSummary,
-    buildInboxDraftHook,
+    buildInboxDraftHook: buildDaemonInboxDraftHook,
     createPlanFilingClassificationTelemetry,
     refreshEscalationTriageEvidence,
     tickReadReverificationDeps,
