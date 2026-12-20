@@ -1,0 +1,40 @@
+[
+  {
+    "file": "contracts/automation-flow-v1-fixtures.json",
+    "count": 38,
+    "classification": "exempt-by-design",
+    "evidence": [
+      "test/contract-manifest-fixtures.test.ts:51",
+      "test/contract-manifest-fixtures.test.ts:70",
+      "test/contract-manifest-fixtures.test.ts:80"
+    ]
+  },
+  {
+    "file": "test/fixtures/account-usage/claude-json.json",
+    "count": 2,
+    "classification": "inert",
+    "evidence": [
+      "test/account-usage.test.ts:140",
+      "test/account-usage.test.ts:149",
+      "test/account-usage.test.ts:150"
+    ]
+  },
+  {
+    "file": "test/fixtures/onboard/expected-inventory.json",
+    "count": 1,
+    "classification": "inert",
+    "evidence": [
+      "test/onboard-inventory.test.ts:88",
+      "test/onboard-inventory.test.ts:93"
+    ]
+  },
+  {
+    "file": "test/fixtures/rest-pulls-list/pulls-state-closed.json",
+    "count": 19,
+    "classification": "inert",
+    "evidence": [
+      "test/rest-list-merged-at.test.ts:40",
+      "test/rest-list-merged-at.test.ts:113"
+    ]
+  }
+]
