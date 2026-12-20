@@ -3230,6 +3230,43 @@ higher-thinking mount than the coding agents; relative, config-validated, flywhe
 
 ## Banked queue
 
+- record-location W1-T17219 (W1-T17465): the authoritative contract was recovered through the
+  authenticated GitHub connection from the [pinned ops catalog shard](https://github.com/craigoley/remudero-ops/blob/90346fef1f1103c78dd7097e1d8d1d17c44ef5ae/plan/tasks.d/W1-T17219-attribute-each-observed-sweep-fix-dispatch-failed-row-to-the-deployed-re.yaml)
+  (blob `7db6f1c909d26bedc2f125ce29a4872f86f280ec`). Its title is
+  “Attribute each observed sweep.fix.dispatch_failed row to the deployed revision live when it was written”.
+  Its acceptance criteria and proofs are reproduced verbatim:
+
+    > Each observed row is attributed a full sha, an ambiguous short revision, or unknown with its reason, or the page states the ledger is unreachable
+    >
+    > grep: Attributed deployed revision in docs/forensics/sweep-fix-dispatch-failed.md
+    >
+    > The page states how many deploy.ok rows were read and the ledger path read
+    >
+    > grep: deploy.ok rows read in docs/forensics/sweep-fix-dispatch-failed.md
+    >
+    > A short revision is expanded only when git rev-parse resolves it to exactly one commit; otherwise the row is recorded as ambiguous short revision
+    >
+    > grep: ambiguous short revision in docs/forensics/sweep-fix-dispatch-failed.md
+
+  - t17219-saved-evidence: the GitHub API confirms [PR #22670](https://github.com/craigoley/remudero/pull/22670)
+    merged on 2026-12-17T11:58:50Z as `475b97554e8eee6cb624a3ae75c3863e624e1726`;
+    its stored body carries `Remudero-Task: W1-T17219` and the same three criteria.
+    The [page at that merge](https://github.com/craigoley/remudero/blob/475b97554e8eee6cb624a3ae75c3863e624e1726/docs/forensics/sweep-fix-dispatch-failed.md#attributed-deployed-revision-for-each-observed-row)
+    reports 130 healthy-deploy rows, 13 rollback rows and attribution of 799 failure rows.
+    These are the earlier author's recorded measurements, not ledger rows retrieved in this run.
+    Local reads of that commit and checkout/cached `origin/main`
+    `c5ac6b294775765e09ff008ca4195e6bcdf598f8` confirm all three acceptance grep patterns
+    match the page. The originating head `5dd528cebaab3f048f322f976656317c526efdea`
+    lacks the later per-row attribution section; the merged page supplies the saved result.
+  - t17219-retrieval-boundary: the supplied local extract contains zero bytes and zero rows.
+    Its summary selects `taskContract` and `failureEvidence` in
+    `[2026-11-20T19:54:21.371Z, 2026-12-20T19:54:21.371Z)`, reporting one live and 312
+    gzip sources read, zero plain sources, no unread archives and `newestTs: null`.
+    This establishes an empty supplied selection; it does not independently establish host-ledger
+    completeness or retrieve the deployment/failure rows behind the earlier page. Host-state
+    access is prohibited in this worker. Contract recovery is complete, but the requirement to
+    retrieve ledger rows remains unmet. No passing retrieval test is claimed for an empty corpus.
+
 - record-location W1-T16831 (W1-T17403): the follow-up of run `W1-T16831-1797468046094` requested the authoritative record at head `c4a296e829c46261b2eacd28c0267bdd910e0905`. The supplied ledger extract's rows 188 (`report.followups`) and 423 (`followup.harvested`) carry that request; its 452 rows end at 2026-12-18T22:49:55.931Z, with two unread archives reported, so it is bounded context rather than a complete host history.
   - t16831-search-keys: searched from checkout HEAD and cached `origin/main` `e596bcd884c2766d71e1b74cb9db8989347563ea` on 2026-12-20: `git log --all -S'W1-T16831' --oneline`, `git log --all --grep='W1-T16831' --oneline`, and `git log --all --grep='Remudero-Task: W1-T16831' --oneline`. These cover all locally available refs, not inaccessible remote objects. At both cached `origin/main` and originating head `c4a296e829c46261b2eacd28c0267bdd910e0905`, `git ls-tree -r --name-only <ref> -- plan/tasks.yaml plan/tasks.d/` enumerated 5,351 catalog files with no `*T16831*` path; `git grep -n '^- id: W1-T16831$' <ref> -- plan/tasks.yaml plan/tasks.d/` found no record, while the same query for `W1-T2631` matched a shard in each tree as a positive control. Live `git ls-remote origin refs/heads/main` advertised `e8b7b97c770ea9f3af84d35dc10183a8e1065402`, unavailable locally; no fetch was performed, so the cached-tree result does not describe live main.
   - Local history results: the all-ref pickaxe returned no occurrence-changing commit; the same catalog-history query for `W1-T2631` returned three commits as a positive control. Both message and trailer searches found `302c8a5abfd7b22179603f823f1ef0934a1437ab` and merge `40df4dabdff2d8d8d5332710b9759046be076107` (#22611). Reading their complete bodies found task trailers, not a task record or criteria; the authoritative criteria below come from the ops shard.
