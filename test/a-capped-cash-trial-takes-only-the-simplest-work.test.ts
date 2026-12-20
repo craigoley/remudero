@@ -276,7 +276,7 @@ test("a cash-arm decision moves the spawn onto the trial models and a control ke
 });
 
 test("the cash ladder restricted to the trial models never reaches nano", () => {
-  const live = loadMounts(mountsPath(REPO_ROOT)).capabilities;
+  const live = loadMounts(mountsPath(REPO_ROOT)).capabilities!;
   const ready = () => true;
   assert.equal(selectOpenWeightModel(live, "sonnet", "high", undefined, { ready }).model, "gpt-oss-120b", "the balanced row leads gpt-oss");
   // W1-T17479 took nano off the live ladder; this fixture row puts it back so `only` still has a lead to skip.
