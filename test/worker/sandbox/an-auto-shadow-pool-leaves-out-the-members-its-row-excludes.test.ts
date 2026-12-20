@@ -1,6 +1,7 @@
 /**
  * W1-T15904 — a `shadow: auto` row may name pool members it never draws (`shadow_exclude`). The repo's fix-progress row
- * leaves decision-1 (systemone-eastus2) out of its pool (Craig, 2026-12-03); every other role's pool keeps it.
+ * left decision-1 (systemone-eastus2) out of its pool (Craig, 2026-12-03); every other role's pool kept it. W1-T17480 took
+ * decision-1 out of the repo's config, so the draws below exclude it from a fixture row of their own.
  * Every decision request and cash spawn here is a fake: no network and no paid call runs.
  */
 import assert from "node:assert/strict";
@@ -17,7 +18,10 @@ import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 const TABLE = parseYaml(readFileSync(mountsPath(REPO_ROOT), "utf8")) as Record<string, unknown>;
 const MOUNTS = loadMounts(mountsPath(REPO_ROOT));
-const DECISIONS = MOUNTS.decision_models!;
+const LIVE_ROWS = TABLE.decision_models as Record<string, Record<string, unknown>>;
+/** W1-T17480: the live file no longer declares decision-1; this fixture table adds it back as a member to exclude. */
+const DECISIONS = validateMounts({ ...TABLE, decision_models: { ...LIVE_ROWS,
+  "systemone-eastus2": { ...LIVE_ROWS["systemone-1-1-eastus2"], deployment: "decision-1" } } }).decision_models!;
 const ROW = { model: "haiku", effort: "low", max_turns: 400, context_budget: 60000 };
 const decisionMember = (name: string): JudgeShadowPoolMember => {
   const candidate = DECISIONS[name]!;
@@ -53,7 +57,9 @@ const INPUTS = Array.from({ length: 60 }, (_, i) => `fix-progress case ${i}`);
 test("W1-T15904 criterion 1: the repo's fix-progress row excludes decision-1 from its pool, and no other auto row excludes anything", () => {
   const arm = MOUNTS.fix_progress_judge!.shadow;
   assert.equal(arm?.provider, "auto");
-  assert.deepEqual(arm?.provider === "auto" ? arm.exclude : undefined, ["systemone-eastus2"]);
+  // W1-T17480: decision-1 left the config, so no pool can draw it and the row's exclusion went with it.
+  assert.ok(!Object.values(MOUNTS.decision_models ?? {}).some((c) => c.deployment === "decision-1"), "no member deploys decision-1");
+  assert.equal(arm?.provider === "auto" ? arm.exclude : undefined, undefined);
   for (const row of [MOUNTS.ci_judge, MOUNTS.verify_human_judge, MOUNTS.risk_judge]) {
     assert.equal(row?.shadow?.provider === "auto" ? row.shadow.exclude : undefined, undefined);
   }
