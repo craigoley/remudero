@@ -105,6 +105,7 @@ function diffEvidence(): RiskJudgeInput["change"]["diff"] {
 test("W1-T17543 the risk judge prompt states whether each linked path and heading exists", async () => {
   const { relativeMarkdownLinksAdded, originMainReader, riskJudgeComputedFacts, githubHeadingSlug } = facts();
   assert.equal(githubHeadingSlug("Recovered record 4 — W1-T16731"), "recovered-record-4--w1-t16731", "GitHub's slug keeps both spaces round the em dash");
+  assert.equal(githubHeadingSlug("Use <code>rmd gh</code> <<em>here</em>"), "use-rmd-gh-here", "tags are dropped, nested or not");
 
   // #22940 itself, against a real checkout's origin/main through the real git reader.
   const checkout = checkoutWithMain();

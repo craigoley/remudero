@@ -112,7 +112,8 @@ export function relativeMarkdownLinksAdded(view: RiskJudgeChangeView): AddedRela
  *  letter, mark, number, connector, hyphen or space dropped, each space a hyphen. `Recovered record 4 — W1-T16731`
  *  slugs to `recovered-record-4--w1-t16731`: the em dash is dropped and both spaces remain. */
 export function githubHeadingSlug(text: string): string {
-  const rendered = text.replace(/!?\[([^\]]*)\]\([^)]*\)/g, "$1").replace(/<[^>]+>/g, "");
+  let rendered = text.replace(/!?\[([^\]]*)\]\([^)]*\)/g, "$1");
+  for (let previous = ""; previous !== rendered;) [previous, rendered] = [rendered, rendered.replace(/<[^>]*>/g, "")];
   return rendered.trim().toLowerCase().replace(/[^\p{L}\p{M}\p{N}\p{Pc} -]/gu, "").replace(/ /g, "-");
 }
 
