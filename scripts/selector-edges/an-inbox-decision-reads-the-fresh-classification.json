@@ -1,0 +1,25 @@
+{
+  "suite": "test/console-api/an-inbox-decision-reads-the-fresh-classification.test.ts",
+  "edges": [
+    {
+      "path": "src/lib/inbox.ts",
+      "recordedBy": "coverage run 50589518016"
+    },
+    {
+      "path": "src/lib/panel-graph.ts",
+      "recordedBy": "coverage run 50589518016"
+    },
+    {
+      "path": "src/run-task.ts",
+      "recordedBy": "coverage run 50589518016"
+    },
+    {
+      "path": "test/a-declined-proposal-is-never-approved-from-the-terminal.test.ts",
+      "recordedBy": "coverage run 50589518016"
+    },
+    {
+      "path": "test/an-operator-only-proposal-drafts-when-the-operator-opens-it.test.ts",
+      "recordedBy": "coverage run 50589518016"
+    }
+  ]
+}
