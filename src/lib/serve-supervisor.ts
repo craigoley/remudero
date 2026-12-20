@@ -361,6 +361,7 @@ function descendantLabel(pid: number, proc: string): string {
   try {
     return readFileSync(`${proc}/${pid}/comm`, "utf8").trim() || `pid-${pid}`;
   } catch (_err) {
+    // Carried, not erased: a child gone before its comm was read still has its CPU named, by pid.
     return `pid-${pid}`;
   }
 }
