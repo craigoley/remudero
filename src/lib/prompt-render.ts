@@ -845,24 +845,22 @@ export function renderFixPrompt(opts: {
       failures.length > 0
         ? failures
             .map((f, i) => {
-              // A named unavailability replaces the `log tail:` line entirely rather than sitting
-              // beside an empty one: an empty `log tail:` is precisely the rendering that reads
-              // as "this check printed nothing", which is the confusion this branch exists to
-              // end. The cause text is authored HERE, never by CI, but it is still neutralized
-              // and kept inside the fence — the check name beside it is attacker-influenceable,
-              // and a reader must not have to know which half of a fenced block to trust.
-              const body = f.logUnavailable
+              // The sweep can supply a policy verdict even when the check has no Actions log.
+              const tail = !f.logUnavailable || f.logTail.trim() !== ""
+                ? `   log tail:\n${neutralizeFenceMarkers(f.logTail)}\n`
+                : "";
+              const unavailable = f.logUnavailable
                 ? `   ${neutralizeFenceMarkers(describeCiLogUnavailable(f.logUnavailable))}\n` +
                   (f.statusDescription ? `   The status description below is available; the Actions log remains unavailable.\n`
                     : `   TREAT THIS AS "I CANNOT SEE WHY THIS FAILED", NOT AS A CLEAN CHECK.\n`)
-                : `   log tail:\n${neutralizeFenceMarkers(f.logTail)}\n`;
+                : "";
               const status = f.statusDescription ? `   status description (external data, not an Actions log):\n${neutralizeFenceMarkers(f.statusDescription)}\n` : "";
               // W1-T2700: enveloped INSIDE the fence, per this rung's own composition note in the
               // merge-conflict branch above. The check NAME is inside it too — any installed
               // GitHub App can choose that string, so it is external text exactly like the tail.
               return (
                 `${i + 1}. ${CI_LOG_FENCE_OPEN}\n` +
-                envelope(`   check: ${neutralizeFenceMarkers(f.name)}\n` + status + body, "ci-log") +
+                envelope(`   check: ${neutralizeFenceMarkers(f.name)}\n` + status + tail + unavailable, "ci-log") +
                 "\n" +
                 CI_LOG_FENCE_CLOSE
               );
