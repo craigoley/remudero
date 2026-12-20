@@ -1,6 +1,8 @@
 # Check-proof executor parity timeout
 
-Measurements at `0c6054132a0879b6696b38eec78e78da08c49933` on Node v24.23.0, Linux.
+Focused December 20 reruns isolate the 60000 ms baseline timeout; the 180000 ms controls complete.
+
+Historical measurements below: `0c6054132a0879b6696b38eec78e78da08c49933`, Node v24.23.0, Linux.
 
 ## REPRODUCTION-LOG
 
@@ -241,3 +243,149 @@ under the actual 180000 ms policy in the same loaded run. CPU contention exposes
 the mismatch; the live policy still accommodates the measured healthy workload.
 This attributes the failure reproduced here. No original CI failure log was
 supplied, so this is not a claim to have replayed that historical environment.
+
+## FOCUSED-RERUN-DISPOSITION: baseline deadline reproduced under bounded contention
+
+December 20, 2026, measured source HEAD
+`82da797eabf72478048515c116a5af49ae127443`, Node v24.24.0, Linux.
+Cached `origin/main` was `2596db40ff3bc0c7bbed1dbf5055bcbefbc59b86`:
+this checkout was one commit behind. A read-only diff confirmed no differences
+in the parity suite, review executor, check-proof command or timeout policy.
+Before editing, the focused-disposition marker was absent from that cached
+main's report; `ROOT-CAUSE-CLASS` was present as a positive search control.
+The supplied title and acceptance criterion are this task's contract; the
+separate host-side record is not mounted in this checkout. That criterion cites
+no source line. Historical source locations above belong to their measured
+revision; current locations were checked independently below.
+
+### Commands and observation method
+
+The three test files were verified to exist before running. A fixed-string
+`git grep -lF` of the runtime-assembled fixture name still returned exactly
+`test/fix-rung-no-task.test.ts` and
+`test/fix-branch-checkout-serialization.test.ts`. Neither contains a matching
+test title. Only the two existing `ACCEPTANCE #1` assertions were selected;
+these are focused runs, not full ten-assertion parity-suite runs.
+One outer runner executed at a time; F2 started only after F1 exited.
+
+```sh
+# F1, started 2026-12-20T17:37:33Z, no added CPU workers
+TMPDIR=/tmp/w1-t17544-focused/tmp node --test --test-reporter=tap --import /tmp/w1-t17544-focused/observe.mjs --import tsx --import ./test/setup/tmp-hygiene.ts --test-name-pattern 'ACCEPTANCE #1' test/check-proof-executor-parity.test.ts
+# F2, started 2026-12-20T17:40:25Z, three added CPU workers
+TMPDIR=/tmp/w1-t17544-focused/tmp taskset -c 7 node --test --test-reporter=tap --import /tmp/w1-t17544-focused/observe.mjs --import tsx --import ./test/setup/tmp-hygiene.ts --test-name-pattern 'ACCEPTANCE #1' test/check-proof-executor-parity.test.ts
+# Each of F2's three load workers, started before its measurement interval
+taskset -c 7 nice -n 10 node -e 'while(true){}'
+```
+
+The launcher used Python `subprocess.run`, redirected stdout and stderr to a
+per-run TAP file, and measured `time.monotonic_ns()` through runner exit, as in
+the historical launcher above. There was no outer launcher deadline. F1 inherited
+CPU affinity 0-7; F2 and its descendants inherited CPU 7 affinity. Effective
+cpuset was 0-7 and cgroup `cpu.max` was `max 100000`. F2 added exactly three CPU
+workers, each at niceness 10. All were alive when the runner exited; their
+`wait4` user-plus-system CPU measurements were 23953, 23955 and 23955 ms.
+The launcher terminated and reaped all three after measurement. Shared host
+activity was neither controlled nor measured; F1 means no *added* load, not idle.
+
+The diagnostic preload delegated to the real `execFileSync`, preserved its
+arguments and environment, and rethrew the original error. Its complete source
+is retained here so the temporary file is not needed to repeat the observation:
+
+```js
+import cp from 'node:child_process';
+import { syncBuiltinESMExports } from 'node:module';
+const real = cp.execFileSync;
+cp.execFileSync = function(file, args, opts) {
+  if (!args?.includes('--test')) return real.apply(this, arguments);
+  const started = performance.now();
+  const info = {file, args: args.map(a => a.startsWith('--test-reporter=data:') ? '--test-reporter=<inline judge>' : a), timeout:opts?.timeout, parentContext:process.env.NODE_TEST_CONTEXT??null, childContext:opts?.env?.NODE_TEST_CONTEXT??null};
+  console.error('OBS-START '+JSON.stringify(info));
+  function end(out, extra) { console.error('OBS-END '+JSON.stringify({...info, elapsed_ms:Math.round(performance.now()-started), ...extra, summary:String(out??'').split('\n').filter(l=>/^# (tests|pass|fail|duration_ms)/.test(l))})); }
+  try { const out=real.apply(this,arguments); end(out,{status:0,signal:null}); return out; }
+  catch(e) { end(e.stdout,{status:e.status??null,signal:e.signal??null,code:e.code??null}); throw e; }
+};
+syncBuiltinESMExports();
+```
+
+The observed child executable was `/usr/bin/ionice`, with prefix
+`-c 2 -n 7 /usr/bin/nice -n 10 node --test --test-concurrency=1`.
+Both assertions used identical child argv, including `--test-reporter=tap`,
+`--test-force-exit`, `--test-timeout=480000`, the inline judge reporter,
+the `tsx` and temp-hygiene imports, the same name filter, and the two candidates
+listed above. Only the enclosing spawn timeout differed. The observer abbreviated
+the inline judge URL in its diagnostic output; it passed the real URL unchanged.
+Incoming launcher `NODE_TEST_CONTEXT` was absent, and every observed proof call
+recorded both parent and supplied child context as null. No policy-fallback
+warning appeared.
+
+### Measured results and positive controls
+
+| Run | Runner exit | Wall ms through exit | Final outer TAP | Timed-out assertion |
+| --- | ---: | ---: | --- | --- |
+| F1, no added load | 1 | 171762 | tests 2, pass 1, fail 1 | ACCEPTANCE #1 baseline |
+| F2, three CPU workers | 1 | 237190 | tests 2, pass 1, fail 1 | ACCEPTANCE #1 baseline |
+
+| Proof child | Configured spawn timeout ms | Actual elapsed ms | Exit status | Signal / error | Final child TAP |
+| --- | ---: | ---: | --- | --- | --- |
+| F1 baseline | 60000 | 60090 | null | SIGKILL / ETIMEDOUT | absent |
+| F1 CLI control | 180000 | 89668 | 0 | none | tests 2, pass 2, fail 0 |
+| F2 baseline | 60000 | 60202 | null | SIGKILL / ETIMEDOUT | absent |
+| F2 CLI control | 180000 | 165489 | 0 | none | tests 2, pass 2, fail 0 |
+
+Outer TAP durations were 171605.021271 ms (F1) and 236943.331221 ms (F2).
+Successful child TAP durations were 89517.237247 ms and 165188.279305 ms.
+TAP durations and observer spawn durations measure different intervals.
+Both outer runners reached exit with complete summaries. The baseline failure
+header and stack explicitly identify `test/check-proof-executor-parity.test.ts:157`
+calling `execWhitelistedProof`, then `spawnPreparedProofSync` at
+`src/lib/review.ts:3059`, with `spawnSync /usr/bin/ionice ETIMEDOUT`.
+This identifies the timed-out invocation independently of nearby output.
+Which candidate was active when killed was not recorded.
+
+Both CLI assertions passed their actual exit-0, pinned-candidate and `no-match`
+checks. Their two-test child summaries are file-wrapper results: zero named
+fixture tests are expected. These controls show the real fixture can complete
+above 60000 ms and correctly return `no-match` under the operating policy.
+Active load is separately established by worker liveness and measured CPU use.
+There were two timed-out focused invocations out of two, one per profile;
+at child level, two timeouts out of four spawns. This small selected sample is
+not an incidence estimate or evidence that every parity-suite run fails.
+
+### Attribution and limits
+
+At the measured HEAD, the baseline passes literal `60_000` at test line 157.
+`plan/policy.yaml:49-54` specifies value 180000, minimum 60000 and maximum
+300000. `defaultProofTimeoutMs` at `src/lib/review.ts:2382-2383` and
+`checkProofTimeoutMs` at `src/lib/check-proof.ts:616-628` read that field.
+`spawnPreparedProofSync` at `src/lib/review.ts:3058-3073` supplies the timeout
+and `SIGKILL` to the real synchronous child. The observed options confirm the
+runtime path: baseline 60000, CLI 180000. Both kills hit the former, neither
+the live policy nor the distinct nested 480000 ms test deadline.
+
+Disposition: the focused reproduction supports `literal-bound-below-policy`
+for these measured failures. Bounded CPU contention lengthened the successful
+control, but added contention is not necessary: F1 also timed out. Sequential
+controls are not simultaneous counterfactuals; cache state, scheduler delays,
+fixture admission and other host activity were not isolated. No cold-cache,
+uninstrumented repeat or fresh environment repeat was performed here. The
+observer's overhead was not separately quantified. These observations therefore
+do not identify the internal source of startup delay, establish deterministic
+failure at a load level, or retrospectively attribute the original December 5
+failure whose raw output remains unavailable. The historical December 16
+conclusion above remains scoped to its own experiment. No executor, policy or
+test-bound change is made by this report.
+
+
+Document validation: regenerated `docs/docs-index.json`; `docs-index:check`,
+`comment-load-signal`, `source-size-ratchet` and `git diff --check` passed.
+The size signal used cached main after its automatic refresh was denied.
+Census membership was evaluated with the two actual working-tree paths supplied
+to `censusMembershipCommand`, since its default reads only committed changes.
+The selected census suite `test/the-knowledge-gardener-pins-its-own-retirement-golden.test.ts`
+and text readers `test/docs-index.test.ts` and
+`test/worker/a-harness-commit-that-changes-a-doc-carries-a-fresh-docs-index.test.ts`
+ran in one runner with concurrency 1: exit 0, tests 40, pass 40, fail 0,
+TAP duration 36580.57806 ms. Selection also reported unmodelled candidates and
+three unplaced suites (`config-reader-seams`, `enforcement-data-carveout`,
+`source-text-assertion-census`); these were not run. This is scoped document
+validation, not a full-suite or complete census-coverage claim.

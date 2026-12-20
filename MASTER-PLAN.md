@@ -3258,6 +3258,7 @@ higher-thinking mount than the coding agents; relative, config-validated, flywhe
 - P25-RATIFICATION-SCAFFOLD (W1-T15086) — initial plan ratification entry, awaiting operator review.
   It records no approval. Background: P25, the ratification inbox (W1-T110, W1-T111).
   - P25-RATIFICATION-SOURCE: followup:W1-T9267-1795514054103:2026-11-24T10:03:06.744Z:1
+- record-location W1-T16731: see [the recovered task record](docs/forensics/recovered-task-records.md#recovered-record-4--w1-t16731).
 - record-location W1-T14651 (W1-T15149): no task record for W1-T14651 landed. No `plan/tasks.d/*T14651*` file exists at any ref, and `plan/tasks.yaml` has no such `- id:`.
   - task-record-location-is-explicit: the id is carried only by code and fix-up commits (e.g. PR #20737, `src/lib/queue-judge-gardener.ts`); no alternate-named record was found, and none is invented here.
 - record-location W1-T13380 (W1-T14357): the question was raised by the follow-up of run W1-T13380-1795347667660. No task record for W1-T13380 landed: no `plan/tasks.d/*T13380*` file exists at any ref, `plan/tasks.yaml` has no such `- id:`, and `git log --all -S'T13380' -- plan` finds nothing.
@@ -3397,6 +3398,96 @@ higher-thinking mount than the coding agents; relative, config-validated, flywhe
     cached `origin/main`). The same search found the `W1-T13752` shard. The advertised
     public `main` tip `f55a6684c98d5a9207be0156367f9811188e14a9` was one commit ahead
     with no catalog changes.
+- **W1-T16411-source-resolution:** The authoritative task source is the
+  `craigoley/remudero-ops` catalog, verified through the GitHub connector on 2026-12-20
+  at full repository revision `c433538f8e5e2deea202bfd309ea17cc97a6c2c5`.
+  The [pinned task shard](https://github.com/craigoley/remudero-ops/blob/c433538f8e5e2deea202bfd309ea17cc97a6c2c5/plan/tasks.d/W1-T16411-plan-repair-reads-an-ops-catalog-shard-at-origin-main-never-from-the-ops.yaml)
+  declares `id: W1-T16411`, titled “Plan repair reads an ops-catalog shard at origin/main,
+  never from the ops working tree”. This is a verified catalog snapshot; the original
+  filing revision and catalog revision consumed by the original run remain unresolved.
+  The public checkout at `34cd951ab0aa01a694864f2ab95c8ff1337ee45d` (also cached
+  `origin/main`, behind-count 0) lacked this source-resolution entry; the same search
+  found the neighboring W1-T16305 record-location entry. Live remote-main freshness
+  was not measured. Recovered acceptance criteria and proofs, verbatim:
+
+  ```yaml
+  acceptance:
+    - claim: "an ops-catalog plan repair reads its task shard at origin/main, never from the ops checkout's working tree"
+      proof: "unit test: an ops-catalog plan repair reads its shard at origin/main, not the ops working tree"
+    - claim: "an ops-catalog plan repair with no shard file falls back to plan/tasks.yaml at origin/main"
+      proof: "unit test: an ops-catalog plan repair falls back to plan/tasks.yaml at origin/main when no shard file exists"
+    - claim: "a git failure in the ops-catalog read logs lookup_unreadable and never throws out of the plan-repair rung"
+      proof: "unit test: a plan repair whose ops-catalog read fails logs lookup_unreadable and does not throw"
+    - claim: "invariant:public-repair-reads-unchanged — a public-catalog plan repair still flags its shard from the public working tree"
+      proof: "unit test: a public-catalog plan repair still flags its shard from the public working tree"
+    - claim: "invariant:plan-repair-branch-unchanged — an ops-catalog plan repair opens plan-repair/<task> from origin/main with the same title and body"
+      proof: "unit test: an ops-catalog plan repair opens plan-repair/<task> from origin/main with the same title and body"
+  ```
+
+- **t14237-record-location (W1-T17515).** The authoritative W1-T14237 record is the
+  [filed shard in `craigoley/remudero-ops`](https://github.com/craigoley/remudero-ops/blob/7ec99b0efdba1f202887198d6c3fec7caa9c328d/plan/tasks.d/W1-T14237-a-move-copy-verifies-when-the-tracking-ref-lags-the-pinned-main.yaml),
+  added by [ops PR #267](https://github.com/craigoley/remudero-ops/pull/267). The shard
+  declares `id: W1-T14237` and has blob `8529f6d0a9caeda95693c15a1ade25951b734326`
+  both at filing and at ops `main` revision `25290647edccade2e561a6463feb6fc2e313db8e`,
+  the last commit dated before the historical run timestamp. The exact ops revision
+  read by the dispatcher remains unverified. A search of `plan/tasks.yaml` and
+  `plan/tasks.d/` in the public repository found no W1-T14237 record at this checkout's
+  `origin/main` (`e0173b7ca409f3bbaac325d2bca47d8efc1cb358`), the filing's public
+  reproduction revision, or the implementation branch base and PR head. The same
+  search found the W1-T13752 record at all four revisions.
+- **t14237-checkout-revision (W1-T17515).** Use public commit
+  [`76b67bda4faf07bb5b88c8c8a48605d1fecc6143`](https://github.com/craigoley/remudero/commit/76b67bda4faf07bb5b88c8c8a48605d1fecc6143)
+  to reproduce the filing's starting point. The filed shard names `76b67bda4` as
+  the public `origin/main` revision it inspected and the revision of the reported
+  reproduction. The historical implementation branch was based on
+  [`f80a34383bc35adb4921fb8d85d85929ff0bbfd1`](https://github.com/craigoley/remudero/commit/f80a34383bc35adb4921fb8d85d85929ff0bbfd1),
+  the parent of both implementation heads recorded in the remote-tracking reflog.
+  [Public PR #22701](https://github.com/craigoley/remudero/pull/22701) identifies
+  `run-W1-T14237-1797525927336` and head `ad9f5904d575bb6f0240114dd3beffa5685a7c7f`.
+  The surviving reflog records pushes and the original worktree is absent from the
+  worktree list, so the SHA at initial worktree creation remains unverified.
+
+- **t16698-search-keys (W1-T17538).** On 2026-12-20, a search for the
+  `id: W1-T16698` declaration and shard filenames containing `W1-T16698`
+  found no record in the public repository's `plan/tasks.yaml` or `plan/tasks.d/`
+  at these revisions:
+
+  | Public ref or revision | Commit |
+  | --- | --- |
+  | Checkout `HEAD` and cached `origin/main`, also advertised by `refs/heads/main` | `2596db40ff3bc0c7bbed1dbf5055bcbefbc59b86` |
+  | Historical recon head | `d1287fce96` |
+  | Implementation commit | `64d54d72a0` |
+  | PR #22716 base | `c1488b3638` |
+  | PR #22716 head and retained `origin/run-W1-T16698-1797540289522` | `581a09ce43` |
+  | PR #22716 squash commit | `0cc8cd80d3` |
+
+  `git ls-tree` listed 5,351 catalog paths at each revision and the same
+  `git grep` query found the W1-T13752 declaration at each as a positive control.
+  The authoritative W1-T16698 record is a
+  [`plan/tasks.d/` shard in `craigoley/remudero-ops`](https://github.com/craigoley/remudero-ops/blob/742fb45290740ca107eaebda9201cf54194deaf3/plan/tasks.d/W1-T16698-a-fix-round-that-rebinds-a-census-matched-expression-is-refused-before-push.yaml),
+  filed by [ops PR #3916](https://github.com/craigoley/remudero-ops/pull/3916)
+  at `ef7de6647a0cb24e87686a68050fa9d6cba5a598`.
+- **t16698-scope-evidence (W1-T17538).** The original filing covers
+  `src/lib/fix-round-rename-dodge.ts` and the regression test linked below.
+  The [scope amendment](https://github.com/craigoley/remudero-ops/commit/f30aaaa6b35fb419de5ba15f19bc8061115b98d2)
+  adds `scripts/census-precheck.mjs`. The filed criteria require (1) refusing a
+  binding rewrite before commit and push when an unchanged census reader that
+  targets the source file has a regex that names the expression and matches only
+  the original line, with a reason identifying the reader's file and line and
+  the rewritten line, and (2) preserving existing behavior when no reader
+  qualifies, including existing identifier-rename behavior.
+  [Public PR #22716](https://github.com/craigoley/remudero/pull/22716) merged with
+  the `Remudero-Task: W1-T16698` trailer. The filed grep patterns
+  `W1-T16698 criterion 1` and `W1-T16698 criterion 2` both match the
+  [regression test](test/fix-lane/a-fix-round-that-rebinds-a-census-matched-expression-is-refused-before-push.test.ts)
+  at `0cc8cd80d3` and at the checkout HEAD listed above. The first covers the
+  `named.checkoutDir` reproduction and refusal before commit and push. The
+  second covers rewrites without a qualifying reader.
+- **t16698-unavailable-sources (W1-T17538).** The exact ops catalog revision
+  read by the December 17 dispatcher and the contents of that run's host-side
+  artifacts are unknown. The pinned ops shard verifies the filing, while the
+  public search is limited to the revisions listed above.
+
 - Grill-me protocol as in-harness interactive intake (`rmd chat`) — post-WS-4.
 - Agent Teams as an optional worker sub-mode for parallel exploration inside one task.
 - **Beads import/export adapter** — tasks.yaml stays the schema-tight native substrate; Beads (23k★,
@@ -3473,6 +3564,7 @@ higher-thinking mount than the coding agents; relative, config-validated, flywhe
 - ops:W1-T15656 W1-T14998 inherited fixture rerun #20913 — merged as 3a904f49f1 (2026-11-30, the base fix, merged); W1-T14998 final head 022841d5dc52ae2b04befe13afd1ad6601b20f76 (PR #21041, squashed as e77fb0ed4a); fresh run at main db48fe3bd6, `node --test`, one suite at a time: a-light-pass-decides-from-its-last-good-open-pr-list-when-the-read-fails 6/6 pass, a-light-pass-with-no-scope-decides-from-the-tick-reads-open-pr-views 6/6 pass, an-idle-light-pass-decides-from-the-tick-reads-open-pr-views 8/8 pass — both inherited crossings clear; the earlier census result is not evidence about this head.
 - record-location W1-T14908 (W1-T15973): the original record is in `remudero-ops`. On 2026-12-20, the exact shard path and task ID were absent from the `remudero` plan at `origin/main` (`7cf8b38993`, two commits ahead of this checkout), the originating run head `41b4d7d21e`, and the implementation head `34f26519b4`. This entry originated in [remudero PR #22087](https://github.com/craigoley/remudero/pull/22087).
   - `t14908-ops-filing` — GitHub records the original filing as merged on 2026-11-26 in `f068ad506414017db2aafdcd8f1ad69b9fd63c9a`. The commit adds `plan/tasks.d/W1-T14908-a-double-quoted-body-proof-decodes-as-its-yaml-record-does.yaml`, whose first task ID is `W1-T14908`. The YAML added in #2763 identifies the first record-location follow-up as `W1-T15973`, and the YAML added in #4893 identifies this follow-up as `W1-T17311`. [Original filing #917](https://github.com/craigoley/remudero-ops/pull/917) · [Filed shard](https://github.com/craigoley/remudero-ops/blob/f068ad506414017db2aafdcd8f1ad69b9fd63c9a/plan/tasks.d/W1-T14908-a-double-quoted-body-proof-decodes-as-its-yaml-record-does.yaml) · [Follow-up filing #2763](https://github.com/craigoley/remudero-ops/pull/2763) · [Follow-up filing #4893](https://github.com/craigoley/remudero-ops/pull/4893)
-  - `t14908-pr-evidence` — GitHub reports `merged: true` at `2026-12-03T09:34:06Z` for PR #21614, with head `34f26519b41fb95bc41ba334155e60884060984b` on `run-W1-T14908-1796281861731` and merge commit `bcc5a2d9451bd1e322787e0d3d77d71b36b12b30`. The PR body and merge commit carry `Remudero-Task: W1-T14908`. The merge commit changed `src/lib/review.ts` and `test/review/a-double-quoted-body-proof-decodes-as-its-yaml-record-does.test.ts`. [Implementation PR #21614](https://github.com/craigoley/remudero/pull/21614)
+  - `t14908-gh-pr-view` (`t14908-pr-evidence`) — The GitHub API query for the source PR #21614 returned `state: closed`, `merged: true` at `2026-12-03T09:34:06Z`, head `34f26519b41fb95bc41ba334155e60884060984b` on `run-W1-T14908-1796281861731`, and merge commit `bcc5a2d9451bd1e322787e0d3d77d71b36b12b30`. The PR body and merge commit carry `Remudero-Task: W1-T14908`. The merge commit changed `src/lib/review.ts` and `test/review/a-double-quoted-body-proof-decodes-as-its-yaml-record-does.test.ts`. [Implementation PR #21614](https://github.com/craigoley/remudero/pull/21614)
   - `t14908-ledger-check` — The host extract selected rows naming `W1-T14908-1796273346115` or `W1-T16778-1797398602036` from `2026-09-21T12:25:22.277Z` inclusive to `2026-12-20T12:25:22.277Z` exclusive. It returned 391 rows through `2026-12-18T06:45:53.504Z` from one live file and 471 gzip archives, with zero unread archives. The originating run's `report.followups` at `2026-12-03T04:56:37.015Z` reported the local record missing. Its `run.freshness_handoff` at `04:58:41.879Z` records head `41b4d7d21ec409a410318df984da601ff9dc79eb`. The `approve.id_materialized` rows at `2026-12-03T15:32:08.793Z` and `2026-12-18T06:41:36.538Z` link the two runs' follow-ups to `W1-T15973` and `W1-T17311`, respectively. The later run's `verdict` at `2026-12-16T05:30:22.255Z` was `blocked_external_data`. The extract covers those selected runs and their follow-up rows. The original filing is established by the ops-catalog commit above.
-  - `t14908-custom-ref-check` — On 2026-12-20, `git ls-remote` advertised `refs/rmd-id/W1-T14908` at `a7831dd84479977e2059af6a6b4d7208c6d21c9c`. The checkout had neither a local ref nor the target object. GitHub's Git commit API returned the target as a parentless reservation commit with tree `4b825dc642cb6eb9a060e54bf8d69288fbee4904`, which matches Git's empty tree. The reservation object is readable through the API. The task record is available in the ops shard linked above. [GitHub ref](https://api.github.com/repos/craigoley/remudero/git/ref/rmd-id/W1-T14908) · [GitHub commit object](https://api.github.com/repos/craigoley/remudero/git/commits/a7831dd84479977e2059af6a6b4d7208c6d21c9c)
+  - `t14908-ledger-search` — The host extract for `2026-11-05T19:20:44.063Z` inclusive through `2026-12-20T19:20:44.063Z` exclusive covered one live file and 390 gzip archives with zero unread archives. All 859 rows contained `W1-T14908`, with the newest match at `2026-12-20T17:45:48.123Z`. In extract order, line 88 (`report.followups`) reports the missing local record, line 725 (`pr.opened`) records #21614, line 822 (`verdict.merged`) records its merge outcome, and line 834 (`approve.shards_written`) names the W1-T15973 follow-up shard. Line 846 mentions the reservation SHA in a prior worker report. The search found zero rows containing the original shard filename or filing merge SHA in this extract.
+  - `t14908-rmd-id-fetch` (`t14908-custom-ref-check`) — On 2026-12-20, a fresh `git ls-remote` and GitHub Git ref API read both resolved `refs/rmd-id/W1-T14908` to `a7831dd84479977e2059af6a6b4d7208c6d21c9c`. The checkout held neither the local ref nor the target object. GitHub's Git commit API returned the target as a parentless reservation commit with Git's empty tree, `4b825dc642cb6eb9a060e54bf8d69288fbee4904`. GitHub holds the reservation object, and the filed YAML is in the ops shard linked above. [GitHub ref](https://api.github.com/repos/craigoley/remudero/git/ref/rmd-id/W1-T14908) · [GitHub commit object](https://api.github.com/repos/craigoley/remudero/git/commits/a7831dd84479977e2059af6a6b4d7208c6d21c9c)
