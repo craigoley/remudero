@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { securityMergePolicyRefusal } from "#src/lib/open-prs-rest.js";
 import { renderFixPrompt } from "#src/lib/prompt-render.js";
 import { withCodeqlAlertEvidence, type CiFailure } from "#src/lib/sweep.js";
-import { fetchCiFailures } from "#src/run-task.js";
+import { fetchCiFailures } from "#src/lib/tick-read-worker.js";
 
 const POLICY = "security-merge-policy";
 const REASON = "new-high-or-critical-security-alert";
