@@ -27,7 +27,7 @@ import { draftAccountRow, draftFallthrough, finalizeDraftAttempt, missDraftContr
   settleDraftAccount, type DraftAccounts } from "./draft-account.js";
 import { appendLedger } from "./ledger.js";
 import { appendThreadEvent, captureInboxInput, verifiedInboxInput, type InboxCausalScope, type InboxInputReference, type ThreadEvent, type ThreadEventKind, type ThreadMessageExtra, type ThreadStoreDeps } from "./inbox-thread.js";
-import { inboxKind, isAgeOnlyInboxInformation } from "./inbox-owner.js";
+import { fleetExecutionEligible, inboxKind, isAgeOnlyInboxInformation } from "./inbox-owner.js";
 import { skillEvalApprovalRefusal, skillEvalInboxStatus } from "./skill-eval-gate.js";
 import { defaultIsPidAlive } from "./drain-lock.js";
 import { defaultGetProcessStartTime, isHolderStale, readFileIfExists, reclaimStaleLock, writeAtomic, writeAtomicAsync } from "./fs-race-safe.js";
@@ -677,6 +677,10 @@ export function parseDraftAttemptCache(text: string | undefined): DraftAttemptCa
 // Why: the measured batch duration and rung cadence — docs/forensics/inbox.md.
 export const DAEMON_DRAFT_BATCH_CAP = 3;
 
+export interface DaemonDraftSelectionOptions {
+  leaveOutOperatorOnly?: boolean; // W1-T14312: off unless the production daemon draft rung opts in; `rmd approve` drafts what it leaves out
+}
+
 /** Daemon selection compares the full draft input and applies both the clean and failed attempt history. */
 export function draftsDueOnDaemon(
   proposals: Proposal[],
@@ -685,9 +689,11 @@ export function draftsDueOnDaemon(
   cap: number = DAEMON_DRAFT_BATCH_CAP,
   ctx?: DraftSelectionContext,
   lane: DraftLaneIdentity = resolvedInboxDraftLane(),
+  options: DaemonDraftSelectionOptions = {},
 ): Proposal[] {
   const clean = cleanDraftInputKeys(ctx?.draftLedgerRows ?? []);
   const candidates = draftableProposals(proposals, ctx).filter((p) => {
+    if (options.leaveOutOperatorOnly === true && !fleetExecutionEligible(p)) return false; // the daemon's own ratify gate, not re-derived
     const inputKey = draftInputKey(p);
     const cached = drafts[p.id];
     const completion = cached?.completion;
@@ -889,6 +895,14 @@ export interface InboxClassification {
    *  referent tracking did not exist — cannot-observe means WAIT (W1-T130). */
   referentUnverified?: boolean;
   referentUnverifiedReason?: BoardReferentUnverifiedReason;
+}
+
+export function needsDraftBeforeApprove(proposal: Proposal, classification: InboxClassification): boolean { // Shared by console handoff and terminal approval; other refusals retain their gates.
+  return classification.state === "not_ready" && classification.reasons.length > 0 &&
+    classification.reasons.every(reason => reason.predicate === "drafted") &&
+    !fleetExecutionEligible(proposal) && proposal.improvement === undefined && !proposal.id.startsWith("improvement:") &&
+    !proposal.lifecycleAction && !proposal.skillFile &&
+    (deriveTaskReferent(proposal.id) === undefined || (proposal.reframeHistory ?? []).some(round => !round.retracted)); // task asks: only reframed
 }
 
 export interface ReadinessContext {
