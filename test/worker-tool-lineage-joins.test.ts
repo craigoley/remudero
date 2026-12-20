@@ -85,3 +85,49 @@ test("test/worker-tool-lineage-joins.test.ts an ID reused in explicit provider t
   assert.equal(rows[3].turnId, rows[0].turnId);
   assert.notEqual(rows[2].turnId, rows[3].turnId);
 });
+
+test("tool error episode shadow counts exclusions without inflating the streak", () => {
+  const options = { provider: "claude", runId: "same-run", sink: () => {} };
+  const observer = createWorkerToolLineage(options);
+  const restarted = createWorkerToolLineage(options);
+  const use = (id: string, name = "Read") => ({
+    type: "assistant", message: { id: "t", content: [{ type: "tool_use", id, name }] },
+  });
+  const result = (id: string, is_error = true) => ({
+    type: "user", message: { content: [{ type: "tool_result", tool_use_id: id, is_error }] },
+  });
+  for (const event of [
+    use("a"), use("a"), result("a"), result("a"), use("b"), result("b"),
+    result("orphan"), use("c"), result("c"), use("ambiguous"), result("ambiguous", false),
+    use("ambiguous", "Write"), result("ambiguous"), use("unknown-tool", "custom"), result("unknown-tool", false),
+    use("d"), result("d"), use("conflicting-result"), result("conflicting-result"), result("conflicting-result", false),
+  ]) observeWorkerToolLineage(observer, event);
+  for (const event of [use("d"), result("d")]) observeWorkerToolLineage(restarted, event);
+
+  const shadow = observer.finish("stream-ended");
+  const separate = restarted.finish("stream-ended");
+  assert.ok(shadow && separate);
+  assert.deepEqual(shadow.excluded, {
+    duplicateUses: 1, replayedResults: 2, orphanResults: 1, ambiguous: 4, unknown: 0,
+    unsupported: 1, unfinished: 0, interrupted: 0, capacityExceeded: 0,
+  });
+  assert.equal(shadow.eligibleResults, 4);
+  assert.deepEqual(shadow.tools, [{ tool: "Read", successes: 0, episodeLengths: [1, 1, 1, 1] }]);
+  assert.equal(separate.runId, shadow.runId);
+  assert.notEqual(separate.streamId, shadow.streamId);
+  assert.equal(separate.eligibleResults, 1);
+  assert.deepEqual(separate.tools, [{ tool: "Read", successes: 0, episodeLengths: [1] }]);
+});
+
+test("tool error episode shadow excludes results outside a known Codex turn", () => {
+  const observer = createWorkerToolLineage({ provider: "codex", runId: "r", sink: () => {} });
+  const item = { id: "check", type: "command_execution" };
+  for (const event of [
+    { type: "turn.started" }, { type: "item.started", item }, { type: "turn.failed" },
+    { type: "item.completed", item: { ...item, status: "failed" } },
+  ]) observeWorkerToolLineage(observer, event);
+  const shadow = observer.finish("stream-ended");
+  assert.equal(shadow?.eligibleResults, 0);
+  assert.equal(shadow?.excluded.unknown, 2);
+  assert.deepEqual(shadow?.incompleteReasons, ["evidence-gap"]);
+});

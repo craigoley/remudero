@@ -60,3 +60,59 @@ test("test/worker-tool-lineage-outcomes.test.ts a contradictory tool identity pr
   assert.equal(rows[2].reason, "ambiguous-call-id");
   assert.equal(rows[2].result, "unknown");
 });
+
+test("tool error episode shadow requires continuous unique joined error evidence", () => {
+  const observer = createWorkerToolLineage({ provider: "cash-chat", runId: "r", sink: () => {} });
+  const use = (id: string, name = "read_file", turnId = "t") =>
+    observeWorkerToolLineage(observer, { type: "tool_use", id, name, turnId });
+  const result = (id: string, is_error: unknown, turnId = "t") =>
+    observeWorkerToolLineage(observer, { type: "tool_result", tool_use_id: id, turnId, is_error });
+
+  use("success");
+  use("b");
+  use("other-tool", "write_file");
+  use("a");
+  result("a", true);
+  result("other-tool", false);
+  result("b", true);
+  result("success", false);
+  use("c");
+  result("c", true);
+  use("unknown");
+  result("unknown", "malformed");
+  use("d");
+  result("d", true);
+  use("unfinished");
+  use("e");
+  result("e", true);
+  use("f", "read_file", "next");
+  result("f", true, "next");
+
+  const shadow = observer.finish("stream-ended");
+  assert.ok(shadow);
+  assert.deepEqual(shadow.window, { scope: "stream", order: "result-arrival", continuity: "same-turn", end: "stream-ended" });
+  assert.deepEqual(shadow.tools, [
+    { tool: "read_file", successes: 1, episodeLengths: [2, 1, 1, 1, 1] },
+    { tool: "write_file", successes: 1, episodeLengths: [] },
+  ]);
+  assert.equal(shadow.eligibleResults, 8);
+  assert.equal(shadow.excluded.unknown, 1);
+  assert.equal(shadow.excluded.unfinished, 1);
+  assert.deepEqual(shadow.incompleteReasons, ["evidence-gap"]);
+});
+
+test("tool error episode shadow preserves healthy repeated checks", () => {
+  const observer = createWorkerToolLineage({ provider: "codex", runId: "r", sink: () => {} });
+  observeWorkerToolLineage(observer, { type: "turn.started" });
+  for (let i = 0; i < 12; i++) {
+    const item = { id: `check-${i}`, type: "command_execution", command: "npm run check" };
+    observeWorkerToolLineage(observer, { type: "item.started", item });
+    observeWorkerToolLineage(observer, { type: "item.completed", item: { ...item, status: "completed", exit_code: 0 } });
+  }
+  observeWorkerToolLineage(observer, { type: "turn.completed" });
+  const shadow = observer.finish("stream-ended");
+  assert.equal(shadow?.completeness, "complete");
+  assert.equal(shadow?.eligibleResults, 12);
+  assert.deepEqual(shadow?.tools, [{ tool: "command_execution", successes: 12, episodeLengths: [] }]);
+  assert.equal(observer.finish("stream-ended"), undefined);
+});

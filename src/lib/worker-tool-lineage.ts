@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { join } from "node:path";
-import { appendLedger } from "./ledger.js";
+import { appendLedgerWhole, type LedgerLine } from "./ledger.js";
 import { LEDGER_FILENAME } from "./ledger-path.js";
 
 // PRIMARY CONTROL: bound retained identities; exhaustion reports unknown rather than evicting joins.
@@ -167,12 +167,109 @@ function shellTextOf(value: unknown): string | undefined {
 }
 
 type Delivery = { state: "unavailable" | "written" | "pending" }
-  | { state: "failed"; reason: "sink-threw" | "normalization-threw"; errorClass: "TypeError" | "Error" | "non-error" };
+  | { state: "failed"; reason: "sink-threw" | "normalization-threw"; errorClass: "TypeError" | "Error" | "non-error" }
+  | { state: "failed"; reason: "short-write" };
 /** W1-T14946: what a reviewer command call is: its kind, the digest of its text and where it ran. */
 type CommandInfo = { kind: ReviewerCommandKind; digest: string; cwd?: string };
-type Call = { turnId: string; tool: Tool; completed: boolean; ambiguous: boolean; command?: CommandInfo };
+type Call = {
+  turnId: string; tool: Tool; completed: boolean; ambiguous: boolean; command?: CommandInfo;
+  outcome?: Result; conflictingOutcome?: boolean;
+};
 type Metadata = { kind: "use" | "result"; id: unknown; turnId?: unknown; name?: unknown; result?: Result; reason?: Reason;
   command?: CommandInfo };
+
+type StreamEnd = "stream-ended" | "interrupted";
+type Exclusion = "duplicateUses" | "replayedResults" | "orphanResults" | "ambiguous" | "unknown"
+  | "unsupported" | "unfinished" | "interrupted" | "capacityExceeded";
+type IncompleteReason = "evidence-gap" | "interrupted" | "capacity-exceeded" | "delivery";
+type ToolEpisodes = { tool: Tool; successes: number; episodeLengths: number[] };
+type ShadowEvidence = { call: Call; result?: "success" | "error" } | null;
+
+export interface WorkerToolLineageShadow {
+  version: 1;
+  provider: Provider;
+  streamId: string;
+  runId: string | null;
+  window: { scope: "stream"; order: "result-arrival"; continuity: "same-turn"; end: StreamEnd };
+  completeness: "complete" | "incomplete";
+  incompleteReasons: IncompleteReason[];
+  eligibleResults: number;
+  tools: ToolEpisodes[];
+  excluded: Record<Exclusion, number>;
+  admission: "unknown";
+  taskOutcome: "unknown";
+}
+
+function exclusionOf(receipt: WorkerToolReceipt): Exclusion {
+  switch (receipt.reason) {
+    case "ambiguous-call-id": return "ambiguous";
+    case "duplicate-use": return "duplicateUses";
+    case "duplicate-result": return "replayedResults";
+    case "unmatched-result": return "orphanResults";
+    case "capacity-exceeded": return "capacityExceeded";
+    default:
+      if (receipt.state === "unfinished") return "unfinished";
+      return receipt.state === "joined" && receipt.tool !== "other" ? "unknown" : "unsupported";
+  }
+}
+
+class ToolEpisodeEvidence {
+  // Each retained call contributes at most two entries. Coalesced gaps add at most one between entries.
+  private readonly events: ShadowEvidence[] = [];
+  private readonly excluded: Record<Exclusion, number> = {
+    duplicateUses: 0, replayedResults: 0, orphanResults: 0, ambiguous: 0, unknown: 0,
+    unsupported: 0, unfinished: 0, interrupted: 0, capacityExceeded: 0,
+  };
+
+  gap(): void {
+    if (this.events.at(-1) !== null) this.events.push(null);
+  }
+
+  exclude(category: Exclusion): void {
+    this.excluded[category] = Math.min(this.excluded[category] + 1, Number.MAX_SAFE_INTEGER);
+    this.gap();
+  }
+
+  observe(receipt: WorkerToolReceipt, call: Call | undefined, turnKnown: boolean): void {
+    if (call && receipt.state === "attempt") this.events.push({ call });
+    else if (call && turnKnown && receipt.tool !== "other" &&
+      (receipt.result === "success" || receipt.result === "error")) this.events.push({ call, result: receipt.result });
+    else this.exclude(exclusionOf(receipt));
+  }
+
+  fold(end: StreamEnd) {
+    const tools = new Map<Tool, ToolEpisodes>();
+    const active = new Map<Tool, number>();
+    let turnId: string | undefined;
+    let eligibleResults = 0;
+    for (const event of this.events) {
+      // Ambiguity and unfinished calls can become known after an earlier receipt was appended.
+      const ambiguous = event?.call.ambiguous || event?.call.conflictingOutcome;
+      if (!event || event.call.turnId !== turnId || ambiguous || !event.call.completed) active.clear();
+      turnId = event?.call.turnId;
+      if (!event || event.result === undefined) continue;
+      if (ambiguous) {
+        this.excluded.ambiguous++;
+        continue;
+      }
+      eligibleResults++;
+      const { tool } = event.call;
+      const totals = tools.get(tool) ?? { tool, successes: 0, episodeLengths: [] };
+      tools.set(tool, totals);
+      if (event.result === "success") {
+        totals.successes++;
+        active.delete(tool);
+      } else {
+        const index = active.get(tool) ?? totals.episodeLengths.length;
+        totals.episodeLengths[index] = (totals.episodeLengths[index] ?? 0) + 1;
+        active.set(tool, index);
+      }
+    }
+    this.events.length = 0;
+    this.excluded.interrupted = Number(end === "interrupted");
+    return { eligibleResults, tools: [...tools.values()], excluded: this.excluded };
+  }
+}
 
 function encoded(value: unknown): string | null {
   return typeof value === "string" && value.length > 0 && value.length <= 4096
@@ -213,6 +310,10 @@ export class WorkerToolLineage {
   private readonly calls = new Map<string, Map<string, Call>>();
   private callCount = 0;
   private readonly sink?: WorkerToolLineageOptions["sink"];
+  private readonly ledger?: { path: string; run_id: string; task_id: string };
+  private readonly episodes = new ToolEpisodeEvidence();
+  private pendingWrites = 0;
+  private claudeResultSeen = false;
   private codexTurn = 0;
   private codexTurnActive = false;
   private closed = false;
@@ -228,29 +329,49 @@ export class WorkerToolLineage {
       this.kindCounts = { "proof-rerun": 0, "test-run": 0, read: 0 };
     }
     this.runId = encoded(options.runId);
-    const taskId = encoded(options.taskId);
-    this.sink = options.sink ?? (options.root ? receipt => appendLedger(join(options.root!, "state", LEDGER_FILENAME), {
-      run_id: this.runId ?? "unattributed",
-      task_id: taskId ?? "unattributed",
-      step: "worker.tool_lineage",
-      tool_lineage: receipt,
-    }) : undefined);
+    if (!options.sink && options.root) {
+      this.ledger = {
+        path: join(options.root, "state", LEDGER_FILENAME),
+        run_id: this.runId ?? "unattributed",
+        task_id: encoded(options.taskId) ?? "unattributed",
+      };
+    }
+    this.sink = options.sink ?? (this.ledger
+      ? receipt => this.appendDefault({ step: "worker.tool_lineage", tool_lineage: receipt })
+      : undefined);
   }
 
-  private emit(fields: Pick<WorkerToolReceipt, "state"> & Partial<WorkerToolReceipt>): void {
+  private appendDefault(row: Pick<LedgerLine, "step"> & Record<string, unknown>): void {
+    const { path, run_id, task_id } = this.ledger!;
+    if (!appendLedgerWhole(path, { run_id, task_id, ...row })) {
+      this.delivery = { state: "failed", reason: "short-write" };
+    }
+  }
+
+  private emit(fields: Pick<WorkerToolReceipt, "state"> & Partial<WorkerToolReceipt>, call?: Call): void {
     const receipt: WorkerToolReceipt = {
       provider: this.provider, streamId: this.streamId, runId: this.runId, turnId: null, callId: null,
       tool: "other", result: "unknown", admission: "unknown", taskOutcome: "unknown", ...fields,
     };
-    if (!this.sink) return;
+    this.episodes.observe(receipt, call, this.provider !== "codex" || this.codexTurnActive);
+    const sink = this.sink;
+    if (sink) this.deliver(() => sink(receipt));
+  }
+
+  private deliver(write: () => unknown): void {
     try {
-      const pending = this.sink(receipt);
+      const pending = write();
       if (pending instanceof Promise) {
+        this.pendingWrites++;
         if (this.delivery.state !== "failed") this.delivery = { state: "pending" };
         void pending.then(() => {
-          if (this.delivery.state !== "failed") this.delivery = { state: "written" };
-        }, error => { this.delivery = { state: "failed", reason: "sink-threw", errorClass: errorClass(error) }; });
-      } else if (this.delivery.state !== "failed") this.delivery = { state: "written" };
+          this.pendingWrites--;
+          if (this.pendingWrites === 0 && this.delivery.state !== "failed") this.delivery = { state: "written" };
+        }, error => {
+          this.pendingWrites--;
+          this.delivery = { state: "failed", reason: "sink-threw", errorClass: errorClass(error) };
+        });
+      } else if (this.pendingWrites === 0 && this.delivery.state !== "failed") this.delivery = { state: "written" };
     } catch (error) {
       this.delivery = { state: "failed", reason: "sink-threw", errorClass: errorClass(error) };
     }
@@ -301,11 +422,12 @@ export class WorkerToolLineage {
           ...this.counted(meta.command, tool(meta.name)) });
       } else {
         const turns = variants ?? new Map<string, Call>();
-        turns.set(turnId!, { turnId: turnId!, tool: tool(meta.name), completed: false, ambiguous: false,
-          ...(meta.command === undefined ? {} : { command: meta.command }) });
+        const call = { turnId: turnId!, tool: tool(meta.name), completed: false, ambiguous: false,
+          ...(meta.command === undefined ? {} : { command: meta.command }) };
+        turns.set(turnId!, call);
         this.calls.set(callId, turns);
         this.callCount++;
-        this.emit({ state: "attempt", callId, turnId, tool: tool(meta.name), ...this.counted(meta.command, tool(meta.name)) });
+        this.emit({ state: "attempt", callId, turnId, tool: call.tool, ...this.counted(meta.command, call.tool) }, call);
       }
       return;
     }
@@ -316,13 +438,16 @@ export class WorkerToolLineage {
     } else if (existing.ambiguous) {
       this.emit({ state: "unsupported", callId, reason: "ambiguous-call-id" });
     } else if (existing.completed) {
+      if ((existing.outcome === "success" && meta.result === "error") ||
+        (existing.outcome === "error" && meta.result === "success")) existing.conflictingOutcome = true;
       this.emit({ state: "duplicate", callId, turnId: existing.turnId, tool: existing.tool, reason: "duplicate-result",
         ...kindOf(existing) });
     } else {
       existing.completed = true;
+      existing.outcome = meta.result;
       this.emit({ state: "joined", callId, turnId: existing.turnId, tool: existing.tool,
         result: meta.result, ...(meta.result === "unknown" ? { reason: meta.reason ?? "malformed-outcome" } : {}),
-        ...kindOf(existing) });
+        ...kindOf(existing) }, existing);
     }
   }
 
@@ -335,6 +460,7 @@ export class WorkerToolLineage {
       } else if (!event) {
         this.emit({ state: "unsupported", reason: "malformed-payload" });
       } else if (this.provider === "claude") {
+        if (event.type === "result") this.claudeResultSeen = true;
         if (event.type !== "assistant" && event.type !== "user") return;
         const message = record(event.message);
         const content = message?.content;
@@ -353,8 +479,12 @@ export class WorkerToolLineage {
           } else if (!block) this.emit({ state: "unsupported", reason: "malformed-payload" });
         }
       } else if (this.provider === "codex") {
-        if (event.type === "turn.started") { this.codexTurn++; this.codexTurnActive = true; }
-        if (event.type === "turn.completed" || event.type === "turn.failed") this.codexTurnActive = false;
+        if (event.type === "turn.started") { this.codexTurn++; this.codexTurnActive = true; this.episodes.gap(); }
+        if (event.type === "turn.completed" || event.type === "turn.failed") {
+          this.codexTurnActive = false;
+          if (event.type === "turn.failed") this.episodes.exclude("unknown");
+          else this.episodes.gap();
+        }
         const item = record(event.item);
         if (event.type !== "item.started" && event.type !== "item.completed") return;
         if (!item) { this.emit({ state: "unsupported", reason: "malformed-payload" }); return; }
@@ -375,7 +505,7 @@ export class WorkerToolLineage {
     }
   }
 
-  finish(reason: "stream-ended" | "interrupted"): void {
+  finish(reason: StreamEnd): WorkerToolLineageShadow | undefined {
     if (this.closed) return;
     this.closed = true;
     for (const [callId, turns] of this.calls) {
@@ -384,6 +514,27 @@ export class WorkerToolLineage {
       }
     }
     this.calls.clear();
+    const evidence = this.episodes.fold(reason);
+    const { excluded } = evidence;
+    const incompleteReasons: IncompleteReason[] = [];
+    if (!this.runId || this.provider === "unsupported" || (this.provider === "claude" && !this.claudeResultSeen) ||
+      excluded.orphanResults || excluded.ambiguous ||
+      excluded.unknown || excluded.unsupported || excluded.unfinished) incompleteReasons.push("evidence-gap");
+    if (excluded.interrupted) incompleteReasons.push("interrupted");
+    if (excluded.capacityExceeded) incompleteReasons.push("capacity-exceeded");
+    if (!this.sink || this.delivery.state === "failed" || this.pendingWrites > 0) incompleteReasons.push("delivery");
+    const summary: WorkerToolLineageShadow = {
+      version: 1, provider: this.provider, streamId: this.streamId, runId: this.runId,
+      window: { scope: "stream", order: "result-arrival", continuity: "same-turn", end: reason },
+      completeness: incompleteReasons.length === 0 ? "complete" : "incomplete",
+      incompleteReasons, ...evidence, admission: "unknown", taskOutcome: "unknown",
+    };
+    if (this.ledger) this.deliver(() => this.appendDefault({ step: "worker.tool_lineage_shadow", tool_lineage_shadow: summary }));
+    if (this.delivery.state === "failed" && !incompleteReasons.includes("delivery")) {
+      summary.completeness = "incomplete";
+      incompleteReasons.push("delivery");
+    }
+    return summary;
   }
 }
 
