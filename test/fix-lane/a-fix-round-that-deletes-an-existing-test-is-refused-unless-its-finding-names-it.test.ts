@@ -2,10 +2,8 @@ import assert from "node:assert/strict";
 import { mkdirSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
-import type { Config } from "#src/lib/config.js";
-import { runFixRung } from "#src/run-task.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
-import { harnessCommitForShellLessWorker } from "#test/helpers/run-task-test.js";
+import { harnessCommitForShellLessWorker, runFixRung } from "#test/helpers/run-task-test.js";
 
 const TASK = "W1-T15091";
 const PR = "https://github.com/craigoley/remudero/pull/21035";
@@ -78,7 +76,7 @@ async function fixRound(t: TestContext, options: {
     taskId: TASK, runId: "test-deletion-round",
     task: { id: TASK, title: "Retire old behavior", files: moved ? [...files, moved.to] : files, acceptance: [] },
     prUrl: PR, branch, worktreePath: repo.dir, initialSessionId: "initial", mount: MOUNT, settingsFile: join(repo.dir, "settings.json"),
-    config: { root: repo.dir, workerProviders: { harnessCommitsFix: !workerCommits } } as Config,
+    config: { root: repo.dir, workerProviders: { harnessCommitsFix: !workerCommits } } as Parameters<typeof runFixRung>[0]["config"],
     budgetUsd: 10, strikeCap: 1, initialReview: review(base, false),
     reviewBase: { owner: "craigoley", repo: "remudero", headCheckoutDir: repo.dir, reviewerMount: MOUNT },
     deps: {
