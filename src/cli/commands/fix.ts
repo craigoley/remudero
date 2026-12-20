@@ -92,7 +92,7 @@ import { fleetAdmissionHold } from "../../lib/fleet-control.js";
 import { hostWorktreeGit, hostWorktreeGitAsync } from "../../lib/worktree-git.js";
 import { observeComputedPlacement } from "../../lib/test-path-resolver.js";
 import { recordInstrumentGrantShadow } from "../../lib/instrument-grant.js";
-import { gateGrantFile, gateLooseningRefusal, isGateJudgedPath, mergedJudgeSettled, readPrConversation, type PrConversation } from "../../lib/fix-round-gate-loosening.js";
+import { gateGrantFile, gateLooseningRefusal, mergedJudgeSettled, readPrConversation, type PrConversation } from "../../lib/fix-round-gate-loosening.js";
 import type { MergeConflictEvidence } from "../../lib/merge-state.js";
 import { runStepsAsync, runStepsSync, step } from "../../lib/git-push.js";
 import { FIX_CASH_TOOLS, FIX_WORKER_TOOLS, FIX_WORKER_TOOLS_HARNESS_COMMITS, judgeResolutionKeepsThePr, RESOLUTION_EMPTIED_DIFF_REASON } from "../../lib/fix-fence.js";
@@ -2856,15 +2856,6 @@ function protectedPathsStagedFromMain(
   if (index.status !== 0) return new Set();
   const otherEdits = new Set([...index.stdout.split("\0"), ...entries.filter(entry => !/^[AMDT] /.test(entry)).map(entry => entry.slice(3))]);
   return new Set(paths.filter(path => !otherEdits.has(path)));
-}
-
-/** W1-T17487: the gate paths an ordinary conflict round's harness merge staged from its MERGE_HEAD, as the gate's carry. */
-function conflictMergeMainCarried(worktreePath: string, host: ScopeStatusHost): { main: string; paths: ReadonlySet<string> } | undefined {
-  if (!existsSync(join(worktreePath, ".git"))) return undefined; // no checkout git can pin: the gate judges every path
-  const mergeHead = host.hostWorktreeGitResult(worktreePath, ["rev-parse", "--verify", "MERGE_HEAD"]);
-  const status = mergeHead.status === 0 ? scopeWorktreeStatus(worktreePath, host) : undefined;
-  const main = mergeHead.stdout.trim();
-  return status?.status === 0 ? { main, paths: protectedPathsStagedFromMain(worktreePath, status.stdout, main, isGateJudgedPath, host) } : undefined;
 }
 
 function resolvedScopeRepair(
@@ -6096,10 +6087,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       if (status.status === 0) protectedScopeMerge = { main: conflictRepairMainSha,
         paths: protectedPathsStagedFromMain(opts.worktreePath, status.stdout, conflictRepairMainSha, protectedScopePath, host) };
     }
-    // W1-T17487: HEAD stays the PR head while an ordinary conflict round's merge is in progress, so the gate's round diff
-    // carries main's own edits too; a scope-amendment repair keeps its own carry unchanged.
-    gateMainCarried = conflictRepairMainSha !== undefined ? protectedScopeMerge
-      : merged?.started ? conflictMergeMainCarried(opts.worktreePath, host) : undefined;
+    gateMainCarried = protectedScopeMerge;
     const workerHeadReflogBefore = host.readWorktreeHeadReflog(opts.worktreePath);
     // W1-T4458 (ii): this round's own starting head; whatever lands ahead of it is this round's work.
     let roundStartSha: string | undefined;

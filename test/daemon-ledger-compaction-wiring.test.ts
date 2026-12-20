@@ -197,20 +197,7 @@ test("W1-T14480 criterion 2: the real daemon compactor preserves the ledger unio
   }
 });
 
-test("W1-T14480 criterion 3: an overdue sweep reports the last step once before it settles", async (t) => {
-  const boundMs = 40;
-  const realSetTimeout = globalThis.setTimeout;
-  let wokeEarly = false;
-  t.mock.method(globalThis, "setTimeout", (callback: (...args: unknown[]) => void, delay?: number, ...args: unknown[]) => {
-    const timer = realSetTimeout(callback, delay, ...args);
-    if (delay === boundMs && !wokeEarly) {
-      wokeEarly = true;
-      // Wake the first bound timer in the same turn to exercise the early callback path.
-      clearTimeout(timer);
-      queueMicrotask(() => callback(...args));
-    }
-    return timer;
-  });
+test("W1-T14480 criterion 3: an overdue sweep reports the last step once before it settles", async () => {
   const release = deferred();
   const rows: Array<{ step: string; fields: Record<string, unknown> }> = [];
   let stop = false;
@@ -230,13 +217,12 @@ test("W1-T14480 criterion 3: an overdue sweep reports the last step once before 
         stop = true;
       }
     },
-  }, { pollIntervalMs: 10, sweepWallClockBoundMs: boundMs });
+  }, { pollIntervalMs: 10, sweepWallClockBoundMs: 40 });
   const overdue = rows.filter(({ step }) => step === "daemon.sweep_overdue");
-  assert.ok(wokeEarly);
   assert.equal(overdue.length, 1);
   assert.equal(overdue[0]!.fields.last_step, "sweep.full_prelude");
-  assert.equal(overdue[0]!.fields.bound_ms, boundMs);
-  assert.ok(Number(overdue[0]!.fields.elapsed_ms) >= boundMs);
+  assert.equal(overdue[0]!.fields.bound_ms, 40);
+  assert.ok(Number(overdue[0]!.fields.elapsed_ms) >= 40);
   assert.ok(rows.indexOf(overdue[0]!) < rows.findIndex(({ step }) => step === "daemon.sweep.settled"));
 });
 

@@ -4534,8 +4534,8 @@ async function runGatedSweep(
     if (!recyclePause) continueReviewAdmissions.conflictGarden = liveness?.conflictGarden;
     let endedEarly = false;
     if (restartDecided) continueReviewAdmissions.restartDecided = () => (endedEarly ||= restartDecided());
-    const startedAtMs = performance.now();
-    const elapsedSinceStart = (): number => performance.now() - startedAtMs;
+    const startedAtMs = Date.now();
+    const elapsedSinceStart = (): number => Date.now() - startedAtMs;
     let abandoned = false;
     let overdueReported = false;
     const reportOverdue = (elapsedMs: number): void => {
@@ -4569,15 +4569,7 @@ async function runGatedSweep(
     });
     let timer: ReturnType<typeof setTimeout> | undefined;
     const boundTimer = new Promise<"abandoned">((resolve) => {
-      const armBound = (delayMs: number): void => {
-        timer = setTimeout(() => {
-          // A timer can wake before the elapsed clock reaches the bound.
-          const remainingMs = bound.boundMs - elapsedSinceStart();
-          if (remainingMs > 0) armBound(remainingMs);
-          else resolve("abandoned");
-        }, Math.min(2 ** 31 - 1, Math.ceil(delayMs)));
-      };
-      armBound(bound.boundMs);
+      timer = setTimeout(() => resolve("abandoned"), bound.boundMs);
     });
     try {
       const winner = await Promise.race([sweepPromise, boundTimer]);

@@ -12,9 +12,6 @@ const exemptionName = /exempt|allow_?list|record_?only|baseline/i;
 const gatePath = (path: string) => instruments.test(path) ||
   /(?:^|\/)(?:osv-scanner\.toml|\.semgrepignore|\.gitleaksignore|\.trivyignore)$/.test(path) ||
   path.startsWith(".github/semgrep/");
-const censusMapPath = (path: string) => /^(?:test|scripts)\/.+\.[cm]?[jt]sx?$/.test(path);
-/** Every path {@link gateLooseningRefusal} judges: a gate path, or a test/script file whose census map keys it reads. */
-export const isGateJudgedPath = (path: string): boolean => gatePath(path) || censusMapPath(path);
 
 export async function readPrConversation(prUrl: string, gh = ghJsonAsync): Promise<PrConversation> {
   try {
@@ -194,7 +191,7 @@ export async function gateLooseningRefusal(input: {
   }
   const additions: Array<{ file: string; key: string }> = [];
   try {
-    for (const change of files.filter(change => censusMapPath(change.file))) {
+    for (const change of files.filter(change => /^(?:test|scripts)\/.+\.[cm]?[jt]sx?$/.test(change.file))) {
       const before = mapKeys(change.before.join("\n"));
       for (const entry of mapKeys(change.after.join("\n"))) {
         if (!before.has(entry)) additions.push({ file: change.file, key: entry.slice(entry.indexOf("#") + 1) });
