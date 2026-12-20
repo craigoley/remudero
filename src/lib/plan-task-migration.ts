@@ -338,18 +338,20 @@ function credited(pr: Json): string[] {
     .filter(id => branch === id || creditsByAnchoredTrailer("MERGED", pr.headRefName as string, pr.body as string, id));
 }
 const runRefOwner = (ref: string) => ref.startsWith("refs/heads/") ? taskIdFromRunBranch(ref.slice(11)) : undefined;
-const ownedByOpenPull = (id: string, paths: readonly string[], open: Json[]) =>
-  open.some(pr => taskIdFromRunBranch(String(pr.headRefName)) === id || String(pr.body).split(/\r?\n/).includes(`Remudero-Task: ${id}`) || page(pr.files).nodes.some(file => paths.includes(String(file.path))));
+const ownedByOpenPull = (id: string, files: readonly string[], recordPath: string, open: Json[]) =>
+  open.some(pr => {
+    const branch = taskIdFromRunBranch(String(pr.headRefName)), body = String(pr.body);
+    if (branch === id || body.split(/\r?\n/).includes(`Remudero-Task: ${id}`)) return true;
+    const unattributed = branch === undefined && !/^Remudero-Task: W[0-9]+-T[0-9]+\r?$/m.test(body);
+    return page(pr.files).nodes.some(file => file.path === recordPath || (unattributed && files.includes(String(file.path))));
+  });
 
 /** Whether `id` is owned: a dispatch claim or run branch names it, or an open pull request names it by its run branch or
- *  `Remudero-Task:` trailer, or edits one of `paths` (the record's own shard). An open pull request that only edits the
- *  code a record's `files:` lists does not own it (operator ruling 2026-11-26, decision card
- *  cmsg_01KfHU5QoLahDBtwgXxjyKDYNxapcGM6jACdh7UcsY2Z61): credit follows the trailer or run branch, and hot files always
- *  carry some open pull request, so that overlap pinned records on core for good. */
-export function taskOwned(id: string, paths: readonly string[], remote: Map<string, string>, open: Json[]): boolean {
+ *  `Remudero-Task:` line, edits its record path, or has no task attribution and edits a declared file. */
+export function taskOwned(id: string, files: readonly string[], remote: Map<string, string>, open: Json[], recordPath: string): boolean {
   if (remote.has(`refs/rmd-dispatch/${id}`)) return true;
   for (const ref of remote.keys()) if (runRefOwner(ref) === id) return true;
-  return ownedByOpenPull(id, paths, open);
+  return ownedByOpenPull(id, files, recordPath, open);
 }
 
 function indexedOwnership(remote: ReadonlyMap<string, string>) {
@@ -358,8 +360,8 @@ function indexedOwnership(remote: ReadonlyMap<string, string>) {
     const id = runRefOwner(ref);
     if (id !== undefined) runOwners.add(id);
   }
-  return (id: string, path: string, open: Json[]) =>
-    remote.has(`refs/rmd-dispatch/${id}`) || runOwners.has(id) || ownedByOpenPull(id, [path], open);
+  return (id: string, files: readonly string[], path: string, open: Json[]) =>
+    remote.has(`refs/rmd-dispatch/${id}`) || runOwners.has(id) || ownedByOpenPull(id, files, path, open);
 }
 
 export interface PreviewState {
@@ -411,15 +413,14 @@ export async function readState(o: Options, primaryRefs: Map<string, string>, pr
       refusedMoves: moverRows(data.refusedMoves, opsId, o.opsRepo, ["CLOSED", "MERGED"]) } : {}),
     ...(movers ? { publicMoves: moverRows(data.publicMoves, repositoryId, o.publicRepo, ["OPEN"]), opsMoves: moverRows(data.opsMoves, opsId, o.opsRepo, ["OPEN"]) } : {}) };
 }
-/** W1-T14447: a task a move step carries: its id, its record path (the same path on both sides), and every path
- *  taskOwned reads as its own: its record path alone (the operator's 2026-11-26 ruling: a pull request that only
- *  edits a record's `files:` does not own it; one naming its task or editing its record does). */
+/** W1-T14447: a task a move step carries: its id, record path (the same on both sides), and declared files. */
 export interface CarriedTask { id: string; path: string; files: readonly string[]; history?: boolean }
 const NO_REFS: Map<string, string> = new Map();
 /**
  * W1-T14447: the re-read refuses ownership_changed only for a change that touches a carried task: another repository,
  * an open pull request owning a carried task by taskOwned's rules (its record path, its run branch, its
- * trailer), or a merged pull request crediting one. Every open and merged pull request of `after` is judged, not only
+ * trailer, or an unattributed declared-file edit), or a merged pull request crediting one. Every open and merged
+ * pull request of `after` is judged, not only
  * the new or changed ones: the selection already refused any task owned in `before.open` or credited in
  * `before.recent`, so a hit here is a change, and judging the whole read cannot miss one. A merged pull request that
  * is new or changed since `before` is also refused when it merely names a carried task the way taskOwned reads an open
@@ -429,7 +430,7 @@ const NO_REFS: Map<string, string> = new Map();
 function stable(before: PreviewState, after: PreviewState, carried: readonly CarriedTask[]): void {
   if (before.repositoryId !== after.repositoryId || before.opsId !== after.opsId) return unknown("ownership_changed");
   const ids = new Set(carried.filter(task => !task.history).map(task => task.id));
-  if (carried.some(task => taskOwned(task.id, task.files, NO_REFS, after.open)) || after.recent.some(pr => credited(pr).some(id => ids.has(id)))) return unknown("ownership_changed");
+  if (carried.some(task => taskOwned(task.id, task.files, NO_REFS, after.open, task.path)) || after.recent.some(pr => credited(pr).some(id => ids.has(id)))) return unknown("ownership_changed");
   const prior = new Map(before.recent.map(pr => [pr.number, JSON.stringify(pr)]));
   const named = (pr: Json) => carried.some(task => taskIdFromRunBranch(String(pr.headRefName)) === task.id || String(pr.body).split(/\r?\n/).includes(`Remudero-Task: ${task.id}`));
   if (after.recent.some(pr => prior.get(pr.number) !== JSON.stringify(pr) && named(pr))) return unknown("ownership_changed");
@@ -679,7 +680,7 @@ export async function selectPlanTaskMigration(
   const batch: Json[] = [];
   // W1-T14447: what each re-read protects: every member selected so far, and the candidate under lookup.
   const carried: CarriedTask[] = [];
-  const carriedOf = (task: Task, path: string): CarriedTask => ({ id: task.id, path, files: [path], history: isHistory(task) });
+  const carriedOf = (task: Task, path: string): CarriedTask => ({ id: task.id, path, files: task.files ?? [], history: isHistory(task) });
   let lookups = 0;
   // W1-T14825: a record public records still name moves WITH them. Its group is the record plus every public record
   // that names it through depends_on or superseded_by, transitively; a retired, merged or done namer moves as history.
@@ -707,7 +708,7 @@ export async function selectPlanTaskMigration(
     const orig = pub.originals.get(t.id)!;
     if (!isHistory(t) && knownMerged.has(t.id)) return "merged";
     if (t.repo !== o.publicRepo.split("/")[1]) return "target_not_bound";
-    if (initiallyOwned(t.id, orig.path, initial.open)) return "owned";
+    if (initiallyOwned(t.id, t.files ?? [], orig.path, initial.open)) return "owned";
     if (!orig.single || !orig.shard) return "not_single_shard";
     if (alreadyMoved(orig)) return "already_moved";
     // W1-T14858: the ops gate judges a record as moved history by its status alone, so a retired record whose status is
@@ -747,7 +748,7 @@ export async function selectPlanTaskMigration(
     if (inBatch.has(task.id)) continue;
     const original = pub.originals.get(task.id)!;
     const ownershipRefusal = knownMerged.has(task.id) ? "merged" : task.repo !== o.publicRepo.split("/")[1] ? "target_not_bound" :
-      initiallyOwned(task.id, original.path, initial.open) ? "owned" : undefined;
+      initiallyOwned(task.id, task.files ?? [], original.path, initial.open) ? "owned" : undefined;
     if (ownershipRefusal) { refused.push({ id: task.id, reason: ownershipRefusal }); continue; }
     // W1-T14825: an unnamed record is a group of one, selected exactly as before.
     const group = blockedLeads.has(task.id) ? undefined : named.has(task.id) ? groupOf(task) : [task];
@@ -815,7 +816,7 @@ export async function selectPlanTaskMigration(
     if (member && control) {
       if (!historyIds.has(String(member.id)) && searchedMerged(last, String(member.id), control)) return unknown("candidate_credit_changed");
       const task = pub.plan.byId.get(String(member.id))!;
-      if (finallyOwned(task.id, String(member.sourcePath), last.open)) return unknown("ownership_changed");
+      if (finallyOwned(task.id, task.files ?? [], String(member.sourcePath), last.open)) return unknown("ownership_changed");
     }
   }
   const candidate = batch[0];
