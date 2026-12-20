@@ -114,7 +114,8 @@ function harness(now: number, prior: Record<string, unknown>[] = [], seams: Seam
   const escalated: string[] = [];
   const writes: string[] = [];
   const reads = { runs: 0, fresh: 0, decision: 0 };
-  const write = (name: string) => () => { writes.push(name); };
+  // Recorded, then refused: a write this path must never make fails the pass loudly as well as appearing in `writes`.
+  const write = (name: string) => (): never => { writes.push(name); throw new Error(`a pending security-merge-policy never ${name}`); };
   const deps: SweepDeps = {
     arm: write("arm"), close: write("close"), dispatchFix: write("dispatchFix"), postReview: write("postReview"),
     updateBranch: write("updateBranch"), requeueCheck: write("requeueCheck"), rerunFailedChecks: write("rerunFailedChecks"),
