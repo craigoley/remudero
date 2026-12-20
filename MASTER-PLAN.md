@@ -3362,6 +3362,28 @@ higher-thinking mount than the coding agents; relative, config-validated, flywhe
     `923a346b41895926e7bfdd3ce69060bd988579c6`, with body trailer `Remudero-Task: W1-T2660`
     and branch `run-W1-T2660-1788522282191`. Its state and attribution do not identify a
     triage record PR or prove that a historical worktree used that commit as its base.
+- **t16305-record-location (W1-T17471).** The authoritative record is in the
+  `craigoley/remudero-ops` catalog at
+  `plan/tasks.d/W1-T16305-a-quiet-queued-test-only-draft-or-investigation-is-named-quiet-open-with.yaml`.
+  The [pinned ops shard](https://github.com/craigoley/remudero-ops/blob/eb6c1607759552497cbe5d524f45eb79775f99ad/plan/tasks.d/W1-T16305-a-quiet-queued-test-only-draft-or-investigation-is-named-quiet-open-with.yaml)
+  declares `id: W1-T16305` and resolves to blob `03e413afa45deef9a61fb3cccf1ac9091e7d9723`.
+  Its acceptance criteria say `quietOpenState` classifies queued test-only drafts and
+  investigations past the caller-supplied quiet age as `quiet-open` when none of the
+  `merged`, `rescoped`, or `finding-recorded` exits applies. Quiet age alone never
+  supplies retirement evidence.
+  - [Ops filing PR #3444](https://github.com/craigoley/remudero-ops/pull/3444) merged on
+    2026-12-07 at `b2e66213ab4bfb74988561a937f8ca25f62eb708`. The shard at that commit
+    resolves to blob `62a68c42618518a9b365ead17d9522b4bc525246`. The two copies differ
+    only in the status field, which changed from `queued` to `merged`.
+  - [Public implementation PR #22675](https://github.com/craigoley/remudero/pull/22675)
+    merged on 2026-12-17 at `78a9c3ceb7692cbde9615c61c6cbe2da5aa490be`. GitHub confirms
+    the merge, the body trailer `Remudero-Task: W1-T16305`, and the head branch
+    `run-W1-T16305-1797508278181`.
+  - The public catalog search for `W1-T16305` in `plan/tasks.yaml` and `plan/tasks.d/`
+    found no match at `6c789de8a4483707185d93ec24f55a1d2c3eb747` (checkout HEAD and
+    cached `origin/main`). The same search found the `W1-T13752` shard. The advertised
+    public `main` tip `f55a6684c98d5a9207be0156367f9811188e14a9` was one commit ahead
+    with no catalog changes.
 - Grill-me protocol as in-harness interactive intake (`rmd chat`) — post-WS-4.
 - Agent Teams as an optional worker sub-mode for parallel exploration inside one task.
 - **Beads import/export adapter** — tasks.yaml stays the schema-tight native substrate; Beads (23k★,
