@@ -7096,6 +7096,8 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     let harnessCommitDecided = false;
     // The report whose COMMIT_MESSAGE named the first harness commit, and the worktree status that commit left.
     let committedReport = "";
+    // The first commit's subject when the harness derived it from the task record: that report names no line to reuse.
+    let firstCommitSubject: { subject: string; reason: string } | undefined;
     let statusAfterCommit: string | undefined;
     const worktreeStatus = () => readHarnessWorktreeStatus(worktreePath);
     const commitShellLessBuild = async (): Promise<void> => {
@@ -7156,6 +7158,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       harnessCommitRefusalState.reason = commitLineRecovery.refusalReason;
       if (harnessCommitted !== undefined) {
         committedReport = commitLineRecovery.report;
+        if (parseReport(committedReport)?.commitMessage === undefined) firstCommitSubject = derivedImplementCommit(task, task.files ?? []);
         statusAfterCommit = await worktreeStatus();
       }
     };
@@ -7170,6 +7173,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
         harnessOwnsGit,
         commitCount: 0,
         report: parseReport(latest)?.commitMessage === undefined ? committedReport : latest,
+        derivedCommit: firstCommitSubject,
         worktreePath,
         declaredPaths: task.files ?? [],
         acceptance: task.acceptance,

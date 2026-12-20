@@ -46,6 +46,8 @@ async function build(t: TestContext, input: {
   acceptance?: { claim: string; proof: string }[];
   turns: ((cwd: string) => string)[];
   gate: (path: string, n: number) => Promise<PreopenGateResult>;
+  /** The writer's provider; a Codex writer cannot resume, so a still-missing line takes a harness-derived subject. */
+  provider?: WorkerResult["provider"];
 }) {
   const root = gitRepo({ scope: t });
   const origin = gitRepo({ bare: true, scope: t });
@@ -79,6 +81,7 @@ async function build(t: TestContext, input: {
     subtype: "success", isError: false, apiError: false, permissionDenials: [],
     childEnvKeys: [], model: "test", effort: "test", tokens: { input: 0, output: 0, cacheRead: 0, cacheCreation: 0 },
     modelUsage: {}, compactionEvents: [], qualitySuspect: false,
+    ...(input.provider ? { provider: input.provider } : {}),
   });
   const gates: GateView[] = [];
   let calls = 0;
@@ -191,6 +194,28 @@ test("W1-T9741: edits after a failed gate are committed again before the push", 
   assert.equal((commits[1]!.admitted_tests as string[]).includes(admittedPath), true);
   assert.equal(steps(admitted.rows, "implement.harness_commit_refused").length, 0);
   assert.equal(admitted.pushed(admittedPath), proofFile(2));
+});
+
+test("W1-T9741: a repair with no commit line reuses the first commit's harness-derived subject", async t => {
+  const derived = "feat(src): shell-less gate fixture";
+  const h = await build(t, {
+    files: ["src/D.ts"],
+    provider: "codex",
+    turns: [edit(1), () => "REPORT\nstill no line\n", edit(2)],
+    gate: async (_path, n) => n === 1 ? { kind: "fail", failedSteps: ["typecheck"], durationMs: 1 } : { kind: "pass", durationMs: 1 },
+  });
+  const commits = steps(h.rows, "implement.harness_commit");
+  assert.deepEqual(commits.map(row => row.subject_source), ["harness-derived", "harness-derived"]);
+  const order = steps(h.rows, "implement.harness_commit", "implement.harness_commit_refused", "implement.preopen_gate");
+  assert.deepEqual(order.map(row => row.step), ["implement.harness_commit_refused", "implement.harness_commit",
+    "implement.preopen_gate", "implement.harness_commit", "implement.preopen_gate"],
+  "only the build's own missing line is refused; the repair is committed before the second gate");
+  assert.equal(h.gates.length, 2);
+  assert.equal(h.gates[1]!.status, "", "the repaired gate sees a clean worktree");
+  assert.equal(h.gates[1]!.ahead, 2, "the repair is a second commit");
+  assert.equal(h.outcome.verdict, "pushed");
+  assert.equal(h.pushed("src/D.ts"), "export const value = 2;\n", "the push carries the repair");
+  assert.deepEqual(h.pushedSubjects(), [derived, derived]);
 });
 
 test("W1-T9741: a refused harness commit spends no gate", async t => {
