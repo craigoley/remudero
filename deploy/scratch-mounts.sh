@@ -318,6 +318,8 @@ scratch_fresh_tmp() {
   # Never fatal: a launch must not die after the old container is gone; scratch_prepare made it.
   rm -rf "${SCRATCH_CONTAINER_TMP}" 2>/dev/null || true
   mkdir -p "${SCRATCH_CONTAINER_TMP}" 2>/dev/null || true
+  # tsx keeps no cache under a group-writable /tmp, which a launch from a umask 002 shell would make.
+  chmod 755 "${SCRATCH_CONTAINER_TMP}" 2>/dev/null || true
   return 0
 }
 
