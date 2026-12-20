@@ -420,7 +420,9 @@ synthesis:
   # 3 lint-clean, $0.045, 0.8 min; gpt-5-nano 5/8, 1 clean, $0.051, 4 min; gpt-6-luna 0/8 with or without tools
   # (fragment-contract failures). `haiku` resolves to the economy capability, whose cash row leads gpt-oss-120b with
   # nano behind it, so this moves the lane without touching a shared ladder row.
-  inbox_draft: { model: haiku,         effort: high, max_turns: 400, context_budget: 180000, provider: cash }
+  # Turn cap: ceil(1.75 x p99 / 10) x 10 = 80, from 1,609 samples with p99 = 42;
+  # recorded in docs/forensics/inbox-draft-turns.md.
+  inbox_draft: { model: haiku,         effort: high, max_turns: 80, context_budget: 180000, provider: cash }
 
 # ── The step-up mount (operator ruling 2026-09-22) ──────────────────────────────
 # "Sol and Opus are okay to use whenever Luna or Sonnet can't do the work, but I would prefer that
