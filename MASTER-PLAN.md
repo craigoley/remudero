@@ -3446,6 +3446,47 @@ higher-thinking mount than the coding agents; relative, config-validated, flywhe
   The surviving reflog records pushes and the original worktree is absent from the
   worktree list, so the SHA at initial worktree creation remains unverified.
 
+- **t16698-search-keys (W1-T17538).** On 2026-12-20, a search for the
+  `id: W1-T16698` declaration and shard filenames containing `W1-T16698`
+  found no record in the public repository's `plan/tasks.yaml` or `plan/tasks.d/`
+  at these revisions:
+
+  | Public ref or revision | Commit |
+  | --- | --- |
+  | Checkout `HEAD` and cached `origin/main`, also advertised by `refs/heads/main` | `2596db40ff3bc0c7bbed1dbf5055bcbefbc59b86` |
+  | Historical recon head | `d1287fce96` |
+  | Implementation commit | `64d54d72a0` |
+  | PR #22716 base | `c1488b3638` |
+  | PR #22716 head and retained `origin/run-W1-T16698-1797540289522` | `581a09ce43` |
+  | PR #22716 squash commit | `0cc8cd80d3` |
+
+  `git ls-tree` listed 5,351 catalog paths at each revision and the same
+  `git grep` query found the W1-T13752 declaration at each as a positive control.
+  The authoritative W1-T16698 record is a
+  [`plan/tasks.d/` shard in `craigoley/remudero-ops`](https://github.com/craigoley/remudero-ops/blob/742fb45290740ca107eaebda9201cf54194deaf3/plan/tasks.d/W1-T16698-a-fix-round-that-rebinds-a-census-matched-expression-is-refused-before-push.yaml),
+  filed by [ops PR #3916](https://github.com/craigoley/remudero-ops/pull/3916)
+  at `ef7de6647a0cb24e87686a68050fa9d6cba5a598`.
+- **t16698-scope-evidence (W1-T17538).** The original filing covers
+  `src/lib/fix-round-rename-dodge.ts` and the regression test linked below.
+  The [scope amendment](https://github.com/craigoley/remudero-ops/commit/f30aaaa6b35fb419de5ba15f19bc8061115b98d2)
+  adds `scripts/census-precheck.mjs`. The filed criteria require (1) refusing a
+  binding rewrite before commit and push when an unchanged census reader that
+  targets the source file has a regex that names the expression and matches only
+  the original line, with a reason identifying the reader's file and line and
+  the rewritten line, and (2) preserving existing behavior when no reader
+  qualifies, including existing identifier-rename behavior.
+  [Public PR #22716](https://github.com/craigoley/remudero/pull/22716) merged with
+  the `Remudero-Task: W1-T16698` trailer. The filed grep patterns
+  `W1-T16698 criterion 1` and `W1-T16698 criterion 2` both match the
+  [regression test](test/fix-lane/a-fix-round-that-rebinds-a-census-matched-expression-is-refused-before-push.test.ts)
+  at `0cc8cd80d3` and at the checkout HEAD listed above. The first covers the
+  `named.checkoutDir` reproduction and refusal before commit and push. The
+  second covers rewrites without a qualifying reader.
+- **t16698-unavailable-sources (W1-T17538).** The exact ops catalog revision
+  read by the December 17 dispatcher and the contents of that run's host-side
+  artifacts are unknown. The pinned ops shard verifies the filing, while the
+  public search is limited to the revisions listed above.
+
 - Grill-me protocol as in-harness interactive intake (`rmd chat`) — post-WS-4.
 - Agent Teams as an optional worker sub-mode for parallel exploration inside one task.
 - **Beads import/export adapter** — tasks.yaml stays the schema-tight native substrate; Beads (23k★,
