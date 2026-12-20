@@ -28,6 +28,7 @@ import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdir
 import { availableParallelism, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { parseSync } from "@swc/core";
 // W1-T3703: reuses comment-load-ratchet's own caused-vs-inherited rule (see
 // splitCoverageViolations below) rather than restating it, the way W1-T3701 reused it for
 // repo-layout's house-literal counts.
@@ -255,7 +256,138 @@ export function ciReadingSuites(root = REPO_ROOT) {
   return out
     .split("\n")
     .map((l) => l.trim())
-    .filter((l) => l.endsWith(".test.ts") && l !== OWN_SUITE && l !== LINKED_GUARD_SUITE);
+    .filter((l) => l.endsWith(".test.ts") && l !== OWN_SUITE && l !== LINKED_GUARD_SUITE)
+    .filter((suite) => readsCi(readFileSync(join(root, suite), "utf8"), suite));
+}
+
+/** Follow path expressions and same-file helper arguments to reads, never stringified fixtures.
+ * Paths are resolved in a symbolic checkout so a read under a temporary fixture is not a reader
+ * of the workflow being mutated. SWC binding contexts keep a helper parameter distinct from a
+ * same-named constant in another scope. */
+function readsCi(text, suite) {
+  const tree = parseSync(text, { syntax: "typescript" });
+  const checkout = "/__workflow_corpus__";
+  const target = join(checkout, ".github/workflows/ci.yml");
+  const bindings = new Map();
+  const helpers = new Map();
+  const key = (node) => `${node.ctxt}:${node.value}`;
+  const name = (node) => node?.type === "Identifier" ? node.value : node?.property?.value;
+  const walk = (node, visit) => {
+    if (!node || typeof node !== "object") return;
+    if (node.type && visit(node) === false) return;
+    for (const [field, child] of Object.entries(node)) {
+      if (field === "span") continue;
+      if (Array.isArray(child)) child.forEach((part) => walk(part, visit));
+      else if (child && typeof child === "object") walk(child, visit);
+    }
+  };
+  walk(tree, (node) => {
+    if (node.type === "VariableDeclarator" && node.id.type === "Identifier" && node.init) {
+      bindings.set(key(node.id), node.init);
+      if (["ArrowFunctionExpression", "FunctionExpression"].includes(node.init.type)) helpers.set(key(node.id), node.init);
+    }
+    if (node.type === "FunctionDeclaration") helpers.set(key(node.identifier), node);
+    if (node.type === "ImportDeclaration" && /(?:^#test\/helpers\/repo-root\.js$|\/helpers\/repo-root\.js$)/.test(node.source.value)) {
+      for (const spec of node.specifiers) {
+        if ((spec.imported?.value ?? spec.local.value) === "REPO_ROOT") bindings.set(key(spec.local), { type: "StringLiteral", value: checkout });
+      }
+    }
+  });
+  const value = (node, env, seen = new Set()) => {
+    if (!node) return undefined;
+    if (node.type === "StringLiteral") return node.value;
+    if (node.type === "ArrayExpression") return node.elements.flatMap((item) => {
+      const part = value(item?.expression, env, seen);
+      return item?.spread && Array.isArray(part) ? part : [part];
+    });
+    if (node.type === "ObjectExpression") return Object.fromEntries(node.properties
+      .filter((prop) => prop.type === "KeyValueProperty").map((prop) => [prop.key.value, value(prop.value, env, seen)]));
+    if (node.type === "Identifier") {
+      const id = key(node);
+      if (env.has(id)) return env.get(id);
+      if (seen.has(id)) return undefined;
+      return value(bindings.get(id), env, new Set([...seen, id]));
+    }
+    if (["TsAsExpression", "TsNonNullExpression", "ParenthesisExpression", "AwaitExpression"].includes(node.type)) return value(node.expression ?? node.argument, env, seen);
+    if (node.type === "MemberExpression") {
+      if (node.object?.type === "MetaProperty") return name(node) === "dirname" ? dirname(join(checkout, suite)) : join(checkout, suite);
+      return value(node.object, env, seen)?.[name(node)];
+    }
+    if (node.type === "TemplateLiteral") {
+      const parts = node.expressions.map((expr) => value(expr, env, seen));
+      if (parts.some((part) => part === undefined)) return undefined;
+      return node.quasis.map((part, i) => part.cooked + (parts[i] ?? "")).join("");
+    }
+    if (node.type === "BinaryExpression" && node.operator === "+") {
+      const left = value(node.left, env, seen), right = value(node.right, env, seen);
+      return left === undefined || right === undefined ? undefined : left + right;
+    }
+    if (!["CallExpression", "NewExpression"].includes(node.type)) return undefined;
+    const callee = name(node.callee);
+    const args = (node.arguments ?? []).map((arg) => value(arg.expression, env, seen));
+    if (callee === "repoRoot" || (callee === "cwd" && node.callee.object?.value === "process")) return checkout;
+    if (callee === "fileURLToPath") return args[0];
+    if (callee === "dirname" && args[0] !== undefined) return dirname(args[0]);
+    if (["join", "resolve"].includes(callee) && args.length > 0 && args.every((arg) => typeof arg === "string")) return join(...args);
+    if (["join", "resolve"].includes(callee) && args.at(-1) === undefined && args.slice(0, -1).every((arg) => typeof arg === "string") &&
+        join(...args.slice(0, -1)) === dirname(target)) return target;
+    if (/^readdir(?:Sync)?$/.test(callee) && args[0] === join(checkout, ".github/workflows")) return ["ci.yml"];
+    if (callee === "URL" && args[0] !== undefined) {
+      if (/^[a-z]+:/i.test(args[0])) return args[0];
+      return args[1] === undefined ? undefined : join(dirname(args[1]), args[0]);
+    }
+    return undefined;
+  };
+  const bind = (pattern, item, env) => {
+    if (!pattern) return;
+    if (pattern.type === "Identifier") env.set(key(pattern), item);
+    if (pattern.type === "ObjectPattern") for (const prop of pattern.properties) {
+      bind(prop.value ?? prop.key, item?.[prop.key.value], env);
+    }
+    if (pattern.type === "ArrayPattern") pattern.elements.forEach((part, i) => { if (part) bind(part, item?.[i], env); });
+  };
+  const scans = new Set();
+  const scan = (body, env) => {
+    let found = false;
+    walk(body, (node) => {
+      if (found) return false;
+      if (node.type === "ForOfStatement") {
+        for (const item of value(node.right, env) ?? []) {
+          const local = new Map(env);
+          bind(node.left.declarations?.[0]?.id ?? node.left, item, local);
+          if (scan(node.body, local)) found = true;
+        }
+      }
+      if (node.type !== "CallExpression") return;
+      if (/^(?:readFile(?:Sync)?|copyFile(?:Sync)?)$/.test(name(node.callee))) {
+        const path = value(node.arguments[0]?.expression, env);
+        if (typeof path === "string" && !/^[a-z]+:/i.test(path) && (path.startsWith("/") ? path : join(checkout, path)) === target) found = true;
+      }
+      if (["map", "forEach", "flatMap"].includes(name(node.callee))) {
+        const callback = node.arguments[0]?.expression;
+        const items = value(node.callee.object, env);
+        if (Array.isArray(items) && callback?.type === "ArrowFunctionExpression") for (const item of items) {
+          const local = new Map(env);
+          bind(callback.params[0], item, local);
+          if (scan(callback.body, local)) found = true;
+        }
+      }
+      const helper = node.callee.type === "Identifier" && helpers.get(key(node.callee));
+      if (!helper || scans.has(helper)) return;
+      const supplied = node.arguments.map((arg) => value(arg.expression, env));
+      if (!supplied.some((arg) => arg !== undefined)) return;
+      const local = new Map(env);
+      helper.params.forEach((param, i) => {
+        const pattern = param.pat ?? param;
+        bind(pattern, supplied[i], local);
+      });
+      scans.add(helper);
+      if (scan(helper.body, local)) found = true;
+      scans.delete(helper);
+    });
+    return found;
+  };
+  return scan(tree, new Map());
 }
 
 /**
