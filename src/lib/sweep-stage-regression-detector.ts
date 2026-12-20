@@ -30,7 +30,7 @@ export const SWEEP_STAGE_POPULATION = "sweep-stage";
 
 // Replay-tuned on the 2026-12 sweep.full_prelude rows: a stage is judged only after 20 earlier passes.
 export const SWEEP_STAGE_MIN_SAMPLES = 20;
-// Replay-tuned on the 2026-12 sweep.full_prelude rows: the bound learns from the stage's last 100 passes.
+// PRIMARY CONTROL, replay-tuned on the 2026-12 sweep.full_prelude rows: the bound learns from the last 100 passes.
 export const SWEEP_STAGE_MAX_SAMPLES = 100;
 // Replay-tuned on the 2026-12 sweep.full_prelude rows: three slow passes in a row (two fired 9 times in that week).
 export const SWEEP_STAGE_SLOW_PASSES = 3;

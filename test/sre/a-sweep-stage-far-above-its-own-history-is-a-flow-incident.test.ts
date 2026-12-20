@@ -165,14 +165,15 @@ test("W1-T17574 the SRE lane turns a sweep-stage finding into one flow incident"
 
   const events = incidentEvents(dir);
   assert.equal(events.length, 1);
+  const { message, fingerprint } = events[0]!;
   assert.deepEqual(events[0], {
     ...events[0], task_id: "INCIDENT", kind: "flow", source: "sre-lane", template_id: "sre-lane.flow-finding",
     name: `${SWEEP_STAGE_DETECTOR_ID}:main_health`, subject: `stage=main_health since=${FIRST_SLOW}`,
     population: "sweep-stage", measured: 1_403_851 - 85_976, ts: THIRD_SLOW,
   });
-  assert.match(String(events[0]!.message),
+  assert.match(String(message),
     /^stage=main_health since=2026-12-20T10:51:02\.123Z measured_ms=1403851 bound_ms=85976 typical_pass_ms=\d+ slow_passes=3 /);
-  assert.equal(result.filed, events[0]!.fingerprint);
+  assert.equal(result.filed, fingerprint);
   assert.deepEqual(seen, [`${SWEEP_STAGE_DETECTOR_ID}:main_health`]);
   assert.equal(listFeedback(dir).length, 1);
 });
