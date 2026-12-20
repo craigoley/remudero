@@ -112,7 +112,7 @@ test("the mention-only suites are dropped from the red corpus and every covered 
   };
   for (const guard of guards) {
     const before = classifyGuard(guard, original, all, run, apply);
-    const after = classifyGuard(guard, original, selected, run, apply);
+    const after: { covered: boolean; by: string | undefined } = classifyGuard(guard, original, selected, run, apply);
     assert.equal(before.covered, true);
     assert.deepEqual(after, before);
   }
