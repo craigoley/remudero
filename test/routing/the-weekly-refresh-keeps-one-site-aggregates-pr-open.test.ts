@@ -5,9 +5,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { parseRefreshSteps, recordFieldTrialsRefresh } from "#src/lib/field-trials-refresh.js";
-import { main as runSiteAggregateRefreshMain, planSiteAggregateRefresh, runSiteAggregateRefresh } from "#src/lib/field-trials-site-aggregates.js";
+import { planSiteAggregateRefresh, runSiteAggregateRefresh, runSiteAggregateRefreshMain } from "#src/lib/field-trials-site-aggregates.js";
 import type { GhApiFetcher } from "#src/lib/open-prs-rest.js";
 import { parseAcceptanceBlock } from "#src/lib/review.js";
+import { ghStubPath, pathWith } from "#test/helpers/gh-stub.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
@@ -251,9 +252,54 @@ test("W1-T14538 criterion 4: consent, parser and GitHub failures reach the refre
   assert.equal(f.requests.filter(request => request.path.endsWith("/git/refs")).length, 1);
 });
 
-test("the weekly child main turns an invalid invocation into an asserted exit result", async () => {
-  const code = await runSiteAggregateRefreshMain([]);
-  assert.equal(code, 1);
+test("the production site runner and site-token read report a missing write grant and a refusing parser", async (t) => {
+  const f = fixture(t);
+  const ghLog = join(f.root, "gh.log");
+  // The shared stub builder writes the recording CLI stand-in; the fixture adds only the npm no-op beside it.
+  const bin = ghStubPath(`#!/bin/sh\nprintf '%s\\n' "GH_TOKEN=$GH_TOKEN $*" >> ${JSON.stringify(ghLog)}\necho '[]'\n`);
+  writeFileSync(join(bin, "npm"), "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+  const saved = { PATH: process.env.PATH, GH_APP_ID: process.env.GH_APP_ID,
+    GH_APP_INSTALLATION_ID: process.env.GH_APP_INSTALLATION_ID, GH_APP_PRIVATE_KEY_PATH: process.env.GH_APP_PRIVATE_KEY_PATH };
+  t.after(() => {
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    rmSync(join(bin, ".."), { recursive: true, force: true });
+  });
+  process.env.PATH = pathWith(bin);
+  for (const key of ["GH_APP_ID", "GH_APP_INSTALLATION_ID", "GH_APP_PRIVATE_KEY_PATH"]) delete process.env[key];
+  const production = { ...f.deps, fetch: undefined, spawn: undefined };
+  const unwritable = await runSiteAggregateRefresh(f.input, production);
+  assert.equal(unwritable.state, "write-failed", JSON.stringify(unwritable));
+  assert.match(JSON.stringify(unwritable), /site write grant/);
+  const ghCalls = readFileSync(ghLog, "utf8");
+  assert.match(ghCalls, /^GH_TOKEN=fixture-token api repos\/craigoley\/remudero-site\/pulls\?head=craigoley:site-aggregates-weekly&state=all/m);
+  f.script("lib/model-call-reliability.ts", `export const parseModelCallReliability = (v) => v.asOf === "${now}" ? null : v;`);
+  const refused = await runSiteAggregateRefresh(f.input, production);
+  assert.equal(refused.state, "refused", JSON.stringify(refused));
+  assert.match(JSON.stringify(refused), /model-call-reliability parser: .*site parser refused the artifact/);
+});
+
+test("the weekly child entry exits 1 on an invalid invocation and 0 with the outcome line on a valid one", async (t) => {
+  const lines: string[] = [];
+  assert.equal(await runSiteAggregateRefreshMain([], {}, line => lines.push(line)), 1);
+  assert.deepEqual(lines, [], "a refused invocation writes no outcome line");
+  const f = fixture(t);
+  const saved = { GH_APP_ID: process.env.GH_APP_ID, GH_APP_INSTALLATION_ID: process.env.GH_APP_INSTALLATION_ID,
+    GH_APP_PRIVATE_KEY_PATH: process.env.GH_APP_PRIVATE_KEY_PATH };
+  t.after(() => {
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  });
+  for (const key of Object.keys(saved)) delete process.env[key];
+  const argv = [now, f.input.checkoutRoot, f.input.ledgers.core, f.input.ledgers.site, f.input.ledgers.console];
+  assert.equal(await runSiteAggregateRefreshMain(argv, {}, line => lines.push(line)), 0);
+  assert.equal(lines.length, 1);
+  assert.ok(lines[0]!.endsWith("\n"));
+  assert.deepEqual(JSON.parse(lines[0]!), { state: "write-failed", week, reason: "site read token: app not configured" });
 });
 
 test("the host wrapper supplies the weekly checkout and both peer ledgers to the real refresh recorder", (t) => {

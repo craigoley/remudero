@@ -1,16 +1,14 @@
-import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
-import type { PreflightSpawn } from "./commit-message.js";
 import type { PreflightFastDeps } from "./ci-parity.js";
 import { clockFromIsoFn, fixedClock, type Clock } from "./clock.js";
 import { appCloneToken, appWriteProof, SITE_IMPORT_BASE, SITE_IMPORT_OWNER, SITE_IMPORT_REPO, siteTokenFetch,
-  type SiteCloneToken, type syncFieldNoteSiteImport } from "./field-trials-site-import.js";
+  type SiteCloneToken } from "./field-trials-site-import.js";
 import type { GhApiFetcher } from "./open-prs-rest.js";
-import { createPlanPrRest, probeExistingPlanPr } from "./plan-pr-emitter.js";
+import { createPlanPrRest, probeExistingPlanPr, ratifyPrCreateRestArgs, ratifyPrProbeRestArgs } from "./plan-pr-emitter.js";
 import { execFileRouted } from "./spawn-helper.js";
 import { hostWorktreeGitEnv, hostWorktreeGitAsync } from "./worktree-git.js";
 
@@ -67,15 +65,25 @@ export function planSiteAggregateRefresh(input: WeeklyRefresh): { week: string; 
   return input.completedWeek === week ? null : { week, closedWeek: fixedClock(start - 7 * DAY).iso() };
 }
 
-// The site's own commands run in the weekly pass's child process (runWeeklySiteRefresh spawns this
-// module's entry), never on the daemon loop; the same blocking runner as the daily site import.
-const spawnSiteCommand: PreflightSpawn = (file, args, opts) => {
-  const result = spawnSync(file, args, { cwd: opts?.cwd, env: opts?.env, encoding: "utf8",
-    timeout: 12 * 60_000, maxBuffer: 128 * 1024 * 1024 });
-  return { status: result.status, stdout: result.stdout ?? "", stderr: result.error ? String(result.error) : result.stderr ?? "" };
+const message = (error: unknown) => error instanceof Error ? error.message : String(error);
+
+type SiteRun = { status: number | null; stdout: string; stderr: string };
+/** The injected `PreflightFastDeps["spawn"]` seam, widened so the production runner below may be awaited. */
+type PreflightSpawn = (file: string, args: string[], opts?: { cwd?: string; env?: NodeJS.ProcessEnv }) => SiteRun | Promise<SiteRun>;
+
+// The site's own commands are awaited children, so the pass never blocks the process that runs it.
+const spawnSiteCommand = async (file: string, args: string[], opts?: { cwd?: string; env?: NodeJS.ProcessEnv }): Promise<SiteRun> => {
+  try {
+    const { stdout, stderr } = await execFileRouted(file, args, { cwd: opts?.cwd, env: opts?.env, encoding: "utf8",
+      timeout: 12 * 60_000, maxBuffer: 128 * 1024 * 1024 });
+    return { status: 0, stdout, stderr };
+  } catch (error) {
+    const rejected = error as { code?: unknown; stdout?: unknown; stderr?: unknown };
+    return { status: typeof rejected.code === "number" ? rejected.code : null, stdout: String(rejected.stdout ?? ""),
+      stderr: typeof rejected.stderr === "string" && rejected.stderr !== "" ? rejected.stderr : message(error) };
+  }
 };
 
-const message = (error: unknown) => error instanceof Error ? error.message : String(error);
 const digest = (bytes: string | Buffer) => createHash("sha256").update(bytes).digest("hex");
 const readJson = (path: string): unknown => JSON.parse(readFileSync(path, "utf8"));
 
@@ -139,7 +147,7 @@ async function checkout(dir: string, token: string, url: string): Promise<SiteBa
 function derivations(input: SiteAggregateInput, dir: string, scratch: string, run: PreflightSpawn, token: SiteCloneToken) {
   const env = { PATH: process.env.PATH, TMPDIR: process.env.TMPDIR };
   const command = async (file: string, args: string[], label: string, extraEnv?: NodeJS.ProcessEnv): Promise<string> => {
-    const result = run(file, args, { cwd: dir, env: { ...env, ...extraEnv } });
+    const result = await run(file, args, { cwd: dir, env: { ...env, ...extraEnv } });
     if (result.status !== 0) throw new Error(`${label}: ${result.stderr.trim() || `exit ${result.status}`}`);
     return result.stdout;
   };
@@ -260,9 +268,9 @@ function derivations(input: SiteAggregateInput, dir: string, scratch: string, ru
 
 const weekMarker = (week: string) => `<!-- field-trials-site-aggregates-week: ${week} -->`;
 
-function publish(fetch: GhApiFetcher, week: string, changes: Candidate[], { baseSha, baseTree }: SiteBase,
-  scratch: string, open: ReturnType<typeof probeExistingPlanPr>): SiteAggregateOutcome {
-  const refs = fetch(["api", `${API}/git/matching-refs/heads/${BRANCH}`]) as { ref: string }[];
+async function publish(fetch: GhApiFetcher, week: string, changes: Candidate[], { baseSha, baseTree }: SiteBase,
+  scratch: string, open: ReturnType<typeof probeExistingPlanPr>): Promise<SiteAggregateOutcome> {
+  const refs = await fetch(["api", `${API}/git/matching-refs/heads/${BRANCH}`]) as { ref: string }[];
   if (!Array.isArray(refs)) throw new Error("site branch lookup returned no ref list");
   const title = `feat(field-trials): refresh weekly site aggregates for ${week}`;
   const files = changes.map(change => artifactPath(change.artifact));
@@ -275,71 +283,68 @@ function publish(fetch: GhApiFetcher, week: string, changes: Candidate[], { base
       `  proof: grep: ${change.proof} in ${artifactPath(change.artifact)}`,
     ]), "",
   ].join("\n");
-  const post = (path: string, object: unknown) => {
+  const post = async (path: string, object: unknown) => {
     const input = join(scratch, "github-request.json");
     writeFileSync(input, JSON.stringify(object), { mode: 0o600 });
-    const row = fetch(["api", "--method", "POST", `${API}/${path}`, "--input", input]) as { sha?: string };
+    const row = await fetch(["api", "--method", "POST", `${API}/${path}`, "--input", input]) as { sha?: string };
     if (typeof row?.sha !== "string" || row.sha.length === 0) throw new Error(`${path} returned no SHA`);
     return row.sha;
   };
-  const tree = post("git/trees", { base_tree: baseTree, tree: changes.map(({ artifact, content }) => ({
+  const tree = await post("git/trees", { base_tree: baseTree, tree: changes.map(({ artifact, content }) => ({
     path: artifactPath(artifact), content, mode: "100644", type: "blob",
   })) });
-  const sha = post("git/commits", { message: title, tree, parents: [baseSha] });
+  const sha = await post("git/commits", { message: title, tree, parents: [baseSha] });
   const ref = `refs/heads/${BRANCH}`;
   const refArgs = refs.some(row => row.ref === ref)
     ? ["--method", "PATCH", `${API}/git/refs/heads/${BRANCH}`, "-F", "force=true"]
     : ["--method", "POST", `${API}/git/refs`, "-f", `ref=${ref}`];
-  const updated = fetch(["api", ...refArgs, "-f", `sha=${sha}`]) as { ref?: string; object?: { sha?: string } };
+  const updated = await fetch(["api", ...refArgs, "-f", `sha=${sha}`]) as { ref?: string; object?: { sha?: string } };
   if (updated?.ref !== ref || updated.object?.sha !== sha) throw new Error("site branch write was not confirmed");
   if (open) {
-    const row = fetch(["api", "--method", "PATCH", `${API}/pulls/${open.prNumber}`, "-f", `title=${title}`, "-f", `body=${body}`]) as
+    const row = await fetch(["api", "--method", "PATCH", `${API}/pulls/${open.prNumber}`, "-f", `title=${title}`, "-f", `body=${body}`]) as
       { number?: number; body?: string; draft?: boolean; state?: string };
     if (row?.number !== open.prNumber || row.body !== body || row.draft !== false || row.state !== "open") {
       throw new Error("site PR update was not confirmed");
     }
     return { state: "staged", week, pr: "updated", prUrl: open.prUrl, files };
   }
-  const created = createPlanPrRest((args) => {
-    const row = fetch([...args, "-F", "draft=false"]) as { body?: string; draft?: boolean; state?: string };
-    if (row?.body !== body || row.draft !== false || row.state !== "open") throw new Error("ready weekly site PR was not confirmed");
-    return row;
-  }, OWNER, REPO, { title, body, head: BRANCH, base: BASE });
+  // The awaited POST is the request createPlanPrRest makes; it then reads its PR reference from that response.
+  const pr = { title, body, head: BRANCH, base: BASE };
+  const row = await fetch([...ratifyPrCreateRestArgs(OWNER, REPO, pr), "-F", "draft=false"]) as { body?: string; draft?: boolean; state?: string };
+  if (row?.body !== body || row.draft !== false || row.state !== "open") throw new Error("ready weekly site PR was not confirmed");
+  const created = createPlanPrRest(() => row, OWNER, REPO, pr);
   return { state: "staged", week, pr: "opened", prUrl: created.prUrl, files };
 }
 
 export async function runSiteAggregateRefresh(input: SiteAggregateInput,
-  deps: Pick<NonNullable<Parameters<typeof syncFieldNoteSiteImport>[1]>, "spawn" | "fetch" | "cloneToken" | "siteUrl">
-    & { checkout?: SiteCheckout } = {}): Promise<SiteAggregateOutcome> {
+  deps: Pick<PreflightFastDeps, "spawn"> & { fetch?: GhApiFetcher; cloneToken?: SiteCloneToken; siteUrl?: string; checkout?: SiteCheckout } = {},
+): Promise<SiteAggregateOutcome> {
   const plan = planSiteAggregateRefresh(input);
   if (!plan) return { state: "unchanged", week: input.completedWeek ?? "", reason: "already-staged" };
   const { week, closedWeek } = plan;
-  const run = deps.spawn ?? spawnSiteCommand;
+  const run: PreflightSpawn = deps.spawn ?? spawnSiteCommand;
   const token = deps.cloneToken ?? appCloneToken();
   let phase: "write-failed" | "refused" = "write-failed";
   let scratch: string | undefined;
   try {
     const grant = await token(SITE);
     if (!grant.ok) throw new Error(`site read token: ${grant.reason}`);
-    let alreadyStaged = false;
     const read = deps.fetch ?? siteTokenFetch(grant.token);
-    const open = probeExistingPlanPr((args) => {
-      // Include closed PRs for crash recovery after a merge but before the local week was saved.
-      const history = args[1]!.replace("state=open", `state=all&base=${BASE}&sort=updated&direction=desc&per_page=100`);
-      const rows = read(["api", history]) as
-        { body?: string; draft?: boolean; state?: string; html_url?: string; number?: number }[];
-      if (!Array.isArray(rows)) throw new Error("site weekly PR lookup returned no PR list");
-      const openRows = rows.filter(row => row.state === "open");
-      if (openRows.length > 1) throw new Error("site weekly PR lookup is ambiguous");
-      const row = openRows[0];
-      if (row) {
-        if (!row.html_url || !Number.isSafeInteger(row.number)) throw new Error("site weekly PR lookup returned no PR reference");
-        if (row.draft !== false) throw new Error("site weekly PR is a draft");
-      }
-      alreadyStaged = rows.some(pr => pr.body?.split("\n").includes(weekMarker(week)));
-      return openRows;
-    }, OWNER, REPO, BRANCH);
-    if (alreadyStaged) return { state: "unchanged", week, reason: "already-staged" };
+    // Include closed PRs for crash recovery after a merge but before the local week was saved.
+    const history = ratifyPrProbeRestArgs(OWNER, REPO, BRANCH)[1]!
+      .replace("state=open", `state=all&base=${BASE}&sort=updated&direction=desc&per_page=100`);
+    const rows = await read(["api", history]) as
+      { body?: string; draft?: boolean; state?: string; html_url?: string; number?: number }[];
+    if (!Array.isArray(rows)) throw new Error("site weekly PR lookup returned no PR list");
+    const openRows = rows.filter(row => row.state === "open");
+    if (openRows.length > 1) throw new Error("site weekly PR lookup is ambiguous");
+    const row = openRows[0];
+    if (row) {
+      if (!row.html_url || !Number.isSafeInteger(row.number)) throw new Error("site weekly PR lookup returned no PR reference");
+      if (row.draft !== false) throw new Error("site weekly PR is a draft");
+    }
+    if (rows.some(pr => pr.body?.split("\n").includes(weekMarker(week)))) return { state: "unchanged", week, reason: "already-staged" };
+    const open = probeExistingPlanPr(() => openRows, OWNER, REPO, BRANCH);
     phase = "refused";
     mkdirSync(input.checkoutRoot, { recursive: true, mode: 0o700 });
     scratch = mkdtempSync(join(input.checkoutRoot, "weekly-"));
@@ -354,7 +359,7 @@ export async function runSiteAggregateRefresh(input: SiteAggregateInput,
       if (!permission.ok) throw new Error(`site write grant: ${permission.reason}`);
       write = siteTokenFetch(permission.token);
     }
-    return publish(write, week, changes, base, scratch, open);
+    return await publish(write, week, changes, base, scratch, open);
   } catch (error) {
     return { state: phase, week, reason: message(error) };
   } finally {
@@ -363,21 +368,18 @@ export async function runSiteAggregateRefresh(input: SiteAggregateInput,
 }
 
 /** The weekly pass's child entry (runWeeklySiteRefresh in field-trials-refresh.ts spawns this module):
- *  argv is `<nowIso> <checkoutRoot> <core> <site> <console>`; the outcome is one JSON line on stdout. */
+ *  argv is `<nowIso> <checkoutRoot> <core> <site> <console>`; the outcome is one JSON line on stdout and the
+ *  result is the child's exit code. It is the module's only entry: a column-0 `main` here would share the CLI's
+ *  name, and the loop and serve censuses walk by name, so they would read this child-only pass as on their path. */
 export async function runSiteAggregateRefreshMain(argv: readonly string[], deps: Pick<PreflightFastDeps, "spawn"> = {},
-  write: (line: string) => void = (line) => { process.stdout.write(line); }): Promise<SiteAggregateOutcome> {
-  const [nowIso, checkoutRoot, core, site, consoleLedger] = argv;
-  if (!nowIso || !checkoutRoot || !core || !site || !consoleLedger) throw new Error("weekly site aggregates require checkout and ledger paths");
-  const outcome = await runSiteAggregateRefresh({
-    nowIso, snapshotOk: true, checkoutRoot, ledgers: { core, site, console: consoleLedger },
-  }, deps);
-  write(JSON.stringify(outcome) + "\n");
-  return outcome;
-}
-
-export async function main(argv: readonly string[], deps: Pick<PreflightFastDeps, "spawn"> = {}): Promise<number> {
+  write: (line: string) => void = (line) => { process.stdout.write(line); }): Promise<number> {
   try {
-    await runSiteAggregateRefreshMain(argv, deps);
+    const [nowIso, checkoutRoot, core, site, consoleLedger] = argv;
+    if (!nowIso || !checkoutRoot || !core || !site || !consoleLedger) throw new Error("weekly site aggregates require checkout and ledger paths");
+    const outcome = await runSiteAggregateRefresh({
+      nowIso, snapshotOk: true, checkoutRoot, ledgers: { core, site, console: consoleLedger },
+    }, deps);
+    write(JSON.stringify(outcome) + "\n");
     return 0;
   } catch (error) {
     process.stderr.write(`${message(error)}\n`);
@@ -385,7 +387,7 @@ export async function main(argv: readonly string[], deps: Pick<PreflightFastDeps
   }
 }
 
-// diff-cov: process-boundary — the direct entry maps the tested main result to this process's exit code.
+// diff-cov: process-boundary — the direct entry hands the tested entry's exit code to this process.
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  void main(process.argv.slice(2)).then((code) => { process.exitCode = code; });
+  void runSiteAggregateRefreshMain(process.argv.slice(2)).then(code => { process.exitCode = code; });
 }
