@@ -3266,6 +3266,13 @@ higher-thinking mount than the coding agents; relative, config-validated, flywhe
     completeness or retrieve the deployment/failure rows behind the earlier page. Host-state
     access is prohibited in this worker. Contract recovery is complete, but the requirement to
     retrieve ledger rows remains unmet. No passing retrieval test is claimed for an empty corpus.
+  - t17219-retrieval-proof: rechecked at `a29e3d0d7fc2fc20a35ecc8561cb1e651c3d90d4`:
+    `ledger-rows-verified-for-W1-T17219-contract-and-permitted-evidence` is absent from
+    tracked tests at that head and cached `origin/main`. The supplied extract is still empty.
+    Reading the pinned contract and merged page again recovers documents, not the ledger rows
+    required by W1-T17465. A test of those documents or of the empty extraction would not prove
+    retrieval. The criterion remains refused pending an authorized, nonempty row extract;
+    neither the recovered contract nor the earlier attribution counts establish that retrieval.
 
 - record-location W1-T16831 (W1-T17403): the follow-up of run `W1-T16831-1797468046094` requested the authoritative record at head `c4a296e829c46261b2eacd28c0267bdd910e0905`. The supplied ledger extract's rows 188 (`report.followups`) and 423 (`followup.harvested`) carry that request; its 452 rows end at 2026-12-18T22:49:55.931Z, with two unread archives reported, so it is bounded context rather than a complete host history.
   - t16831-search-keys: searched from checkout HEAD and cached `origin/main` `e596bcd884c2766d71e1b74cb9db8989347563ea` on 2026-12-20: `git log --all -S'W1-T16831' --oneline`, `git log --all --grep='W1-T16831' --oneline`, and `git log --all --grep='Remudero-Task: W1-T16831' --oneline`. These cover all locally available refs, not inaccessible remote objects. At both cached `origin/main` and originating head `c4a296e829c46261b2eacd28c0267bdd910e0905`, `git ls-tree -r --name-only <ref> -- plan/tasks.yaml plan/tasks.d/` enumerated 5,351 catalog files with no `*T16831*` path; `git grep -n '^- id: W1-T16831$' <ref> -- plan/tasks.yaml plan/tasks.d/` found no record, while the same query for `W1-T2631` matched a shard in each tree as a positive control. Live `git ls-remote origin refs/heads/main` advertised `e8b7b97c770ea9f3af84d35dc10183a8e1065402`, unavailable locally; no fetch was performed, so the cached-tree result does not describe live main.
