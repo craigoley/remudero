@@ -260,22 +260,23 @@ export async function clusterRefusalReasons(opts: {
     if (sizes.length) result.bound = Math.max(3, Math.ceil(quantileOf(sizes, .5)! + quantileOf(sizes, .75)! - quantileOf(sizes, .25)!));
     for (const group of result.clusters) {
       const key = keyOf(group.key), marker = `<!-- refusal-cluster:${key} -->`;
-      if (group.label !== "harness" || group.taskIds.length < result.bound || issues.some(i => i.body?.includes(marker))) continue;
+      if (group.label !== "harness" || group.taskIds.length < result.bound || issues.some(i => i.body && i.body.includes(marker))) continue;
       const detail = `${marker}\nCause key: ${group.key}\nCause: ${group.cause}\nTasks: ${group.taskIds.join(", ")}\n\n` +
         group.taskIds.map(id => `${id}:\n> ${latest.get(id)!.report_excerpt ?? latest.get(id)!.reason ?? "report unavailable"}`.replace(/\n(?!>)/g, "\n> ")).join("\n\n");
       if (await ports.escalate(escalation(key, `shared refusal harness gap: ${group.cause}`, detail))) result.escalatedKeys.push(key);
     }
     for (const measured of result.holdAges) {
-      const overdue = measured.overdue.filter(h => !priorIds.has(h.id) && !issues.some(i => i.body?.includes(`<!-- hold-age:${h.id} -->`)));
+      const overdue = measured.overdue.filter(h => !priorIds.has(h.id) && !issues.some(i => i.body && i.body.includes(`<!-- hold-age:${h.id} -->`)));
       if (!overdue.length) continue;
       const key = keyOf(JSON.stringify([measured.kind, overdue.map(h => h.id).sort()]));
       const detail = `Hold kind: ${measured.kind}; measured-p95-plus-iqr bound ${measured.boundMs}ms (${measured.basis}).\n` +
-        overdue.map(h => `<!-- hold-age:${h.id} -->\n${h.taskId}: age ${h.ageMs}ms, started ${new Date(h.started).toISOString()}`).join("\n");
+        overdue.map(h => `<!-- hold-age:${h.id} -->\n${h.taskId}: age ${h.ageMs}ms, started ${h.started}ms since epoch`).join("\n");
       if (await ports.escalate(escalation(key, `overdue ${measured.kind} holds`, detail))) result.holdEscalatedIds.push(...overdue.map(h => h.id));
     }
   } catch (error) {
     result.status = "refused";
-    result.reason = String((error as Error)?.message ?? error);
+    const reason = String(error instanceof Error ? error.message : error);
+    result.reason = reason;
   }
   return result;
 }
