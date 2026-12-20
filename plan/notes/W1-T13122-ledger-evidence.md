@@ -1,8 +1,10 @@
 # W1-T13122 record and ledger evidence
 
-Verified on 2026-12-20 against checkout HEAD and cached `origin/main`, both
-`40de01f12fcf9fc50966529d85c2b9487f686d1b` (ahead/behind: 0/0).
-No fetch was performed; this does not establish the live remote main.
+Initial evidence verification on 2026-12-20 used checkout HEAD and cached
+`origin/main`, both `40de01f12fcf9fc50966529d85c2b9487f686d1b`
+(ahead/behind at that observation: 0/0). These identities describe the evidence
+base, not the later commit containing this note. No fetch was performed during
+that verification; it does not establish the live remote main.
 
 ## Authoritative record
 
