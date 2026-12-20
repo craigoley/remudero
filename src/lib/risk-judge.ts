@@ -65,9 +65,7 @@ export interface RiskJudgeChangedFile {
   /** W1-T7724: REST patch reused by the diff tier; absent for large/binary omissions.
    *  withoutRiskJudgePatches strips it before tier-1 input; that prompt never renders it. */
   patch?: string;
-  /** W1-T17543: the REST row's `status` (added, removed, modified, renamed…), read for the link facts; never rendered. */
   status?: string;
-  /** W1-T17543: the REST row's `previous_filename` on a rename: the path this change moves away. */
   previousPath?: string;
 }
 
@@ -330,51 +328,34 @@ export interface RiskJudgeInput {
   /** W1-T9799 — {@link riskJudgePlanContextDigest} of the shard `planContext` was built from. Never rendered: it rides
    *  onto the decision and escalated rows so the sweep can tell a changed shard from an unchanged one. */
   planContextDigest?: string;
-  /** W1-T17543 — facts the caller CHECKED rather than the model inferring them (see risk-judge-facts.ts), rendered as
-   *  the COMPUTED FACTS section of both tiers. */
   computedFacts?: RiskJudgeComputedFacts;
 }
 
-/** W1-T17543 — the version of what the risk judge is shown. A head-keyed `risk_judge.escalated` row records it, and the
- *  sweep judges once more a head whose escalation was made under an older version (or none): #22940 sat held for
- *  hours on doubts the computed facts below now answer. Raise it when the input gains a fact that can settle a hold. */
 export const RISK_JUDGE_INPUT_VERSION = 2;
 
-/** W1-T17543 — one relative markdown link an added line of the change makes, and what the repository says of it. */
 export interface RiskJudgeLinkFact {
-  /** The changed file whose added line makes the link. */
   from: string;
-  /** The link target as written. */
   target: string;
-  /** The repository path it resolves to; absent when it resolves outside the repository. */
   path?: string;
-  /** The heading anchor it names, when it names one. */
   anchor?: string;
   pathState: "added" | "deleted" | "present" | "absent" | "outside" | "unreadable";
-  /** Present when the link names an anchor in a file that exists after the change. */
   anchorState?: "found" | "added" | "removed" | "missing" | "unreadable";
-  /** Why a state is `unreadable`. */
   why?: string;
 }
 
-/** W1-T17543 — one `depends_on` task and its merge state, as the merged-task projection credits it. */
 export interface RiskJudgeDependencyFact {
   taskId: string;
   state: "merged" | "unmerged" | "unreadable";
-  /** The credit source that resolved it (trailer, head-branch…), when merged. */
   source?: string;
   prNumber?: number;
   why?: string;
 }
 
-/** W1-T17543 — what the judge is told was checked. `unreadable` names a whole read that failed: no fact is then known. */
 export interface RiskJudgeComputedFacts {
   links: RiskJudgeLinkFact[];
   dependencies: RiskJudgeDependencyFact[];
-  /** `generated_at` of the merged-task projection the dependency states were read from. */
   mergedAsOf?: string;
   unreadable?: string;
-  /** Set by {@link boundRiskJudgeComputedFacts} when the input budget cut facts: `kept of total` per list. */
   cut?: { links?: string; dependencies?: string };
 }
 
@@ -439,11 +420,6 @@ export function boundRiskJudgePlanText(input: RiskJudgeInput, budget: (promptCha
   return { ...input, planContext: { ...bounded, plan_text_cut: cut } as RiskJudgePlanContext };
 }
 
-/**
- * W1-T17543 — bound the computed facts to the room `budget` leaves beside the rest of the prompt (the plan text, which
- * {@link boundRiskJudgePlanText} cuts next, aside). Dependencies are kept first, then links, each list in order; a cut
- * is named on `cut` and in the prompt, never silent. No bound of its own: the mount's input budget decides.
- */
 export function boundRiskJudgeComputedFacts(input: RiskJudgeInput, budget: (promptChars: number) => number): RiskJudgeInput {
   const facts = input.computedFacts;
   if (facts === undefined || facts.links.length + facts.dependencies.length === 0) return input;
@@ -716,7 +692,6 @@ const LINK_ANCHOR_TEXT: Record<Exclude<NonNullable<RiskJudgeLinkFact["anchorStat
   missing: "names NO heading in that file",
 };
 
-/** W1-T17543 — one link fact as the judge reads it. */
 function linkFactLine(fact: RiskJudgeLinkFact): string {
   const path = fact.pathState === "unreadable"
     ? `the path could not be checked (unreadable: ${fact.why ?? "no reason given"})`
@@ -728,7 +703,6 @@ function linkFactLine(fact: RiskJudgeLinkFact): string {
   return `    ${fact.from} links ${fact.target} — ${path}${anchor}`;
 }
 
-/** W1-T17543 — one dependency fact as the judge reads it. */
 function dependencyFactLine(fact: RiskJudgeDependencyFact): string {
   if (fact.state === "merged") {
     const credit = [fact.source === undefined ? undefined : `credited by ${fact.source}`,
@@ -739,7 +713,6 @@ function dependencyFactLine(fact: RiskJudgeDependencyFact): string {
   return `    ${fact.taskId}: merge state could not be read (unreadable: ${fact.why ?? "no reason given"})`;
 }
 
-/** W1-T17543 — the COMPUTED FACTS section: what the caller checked, stated as fact; an unreadable read stated as such. */
 function computedFactsLines(facts: RiskJudgeComputedFacts | undefined): string[] {
   if (facts === undefined) return [];
   if (facts.unreadable !== undefined) {
@@ -1408,12 +1381,9 @@ export interface RiskJudgeOrchestratorDeps extends RiskJudgeDeps {
    *  {@link needsDiffTier} names is judged a second time with the diff in the input, and the second verdict
    *  decides. Omitted (the default), the description-tier verdict stands exactly as before. */
   diffSource?: RiskJudgeDiffSource;
-  /** W1-T17543: what the caller checks for the COMPUTED FACTS section, read once before the first tier. A throw is
-   *  shown as unreadable facts, never as an empty (all-clear) set. Omitted, the prompt has no such section. */
   computedFacts?: () => Promise<RiskJudgeComputedFacts>;
 }
 
-/** W1-T17543 — the caller's computed facts, or the failure stated as unreadable. */
 async function readComputedFacts(read: () => Promise<RiskJudgeComputedFacts>): Promise<RiskJudgeComputedFacts> {
   try {
     return await read();
@@ -1500,7 +1470,6 @@ export async function runRiskJudge(
   const log = deps.log ?? (() => {});
   if (deps.computedFacts !== undefined) input = { ...input, computedFacts: await readComputedFacts(deps.computedFacts) };
   // W1-T9799: the shard's text is bounded by the same mount budget the diff tier reads, before either tier sees it.
-  // W1-T17543: the computed facts are bounded first, by the same budget, so the plan text is cut to the room they leave.
   if (deps.diffSource !== undefined) {
     input = boundRiskJudgePlanText(boundRiskJudgeComputedFacts(input, deps.diffSource.inputBudgetChars), deps.diffSource.inputBudgetChars);
   }
@@ -1593,7 +1562,6 @@ export async function runRiskJudge(
       issue_url: url,
       ...digest,
       ...(input.prNumber === undefined ? {} : { pr_number: input.prNumber }),
-      // W1-T17543: a head-keyed row names the judge input version it was escalated under; the sweep re-judges an older one.
       ...(input.headSha === undefined ? {} : { head_sha: input.headSha, judge_input_version: RISK_JUDGE_INPUT_VERSION }),
     });
     return { verdict, action, escalationUrl: url, evidenceTier };

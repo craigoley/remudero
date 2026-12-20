@@ -1,7 +1,7 @@
 /**
  * W1-T17543 — THE FACTS THE RISK JUDGE IS SHOWN RATHER THAN LEFT TO DOUBT.
  *
- * #22940 added one line to MASTER-PLAN.md, a relative link to a heading in a forensics doc, for a task whose one
+ * #22940 added one line to the master plan, a relative link to a heading in a forensics doc, for a task whose one
  * dependency had merged. The handed-off-head judge escalated it high at 0.60 on two doubts: whether the link target
  * exists and whether the dependency merged. Both are checkable, so this module checks them and the prompt states the
  * answers (risk-judge.ts renders them as COMPUTED FACTS):
@@ -11,8 +11,23 @@
  *   - each `depends_on` task's merge state, from the merged-task projection the dispatcher writes (merged PRs'
  *     `Remudero-Task:` trailers unioned with their `run-<id>-*` branches), never a shard's `status:`.
  *
- * No new GitHub call: the links come from the change view the judge already reads. A fact that cannot be read is
+ * No new GitHub call: the links come from the change view the judge already reads (a changed file's `status` and
+ * `previousPath` are the REST row's `status` and `previous_filename`, never rendered). A fact that cannot be read is
  * stated as unreadable, never as present.
+ *
+ * risk-judge.ts's RISK_JUDGE_INPUT_VERSION is the version of what the judge is shown. A head-keyed
+ * `risk_judge.escalated` row records it, and the sweep judges once more a head escalated under an older version (or
+ * none): #22940 sat held for hours on doubts these facts answer. Raise it when the input gains a fact that can settle
+ * a hold. boundRiskJudgeComputedFacts keeps the facts within the mount's input budget before the plan text is cut,
+ * dependencies first, then links, and names any cut; a throw from the orchestrator's `computedFacts` seam is shown
+ * as unreadable facts, never as an empty (all-clear) set.
+ *
+ * The fact shapes live in risk-judge.ts (RiskJudgeLinkFact, RiskJudgeDependencyFact, RiskJudgeComputedFacts) so this
+ * module only imports from it. A link fact names the changed file whose added line links (`from`), the target as
+ * written, the repository path it resolves to (absent outside the repository) and any anchor; `anchorState` is set
+ * when the link names an anchor in a file that exists after the change, and `why` says why a state is unreadable. A
+ * dependency fact's `source` is the credit that resolved it (trailer, head-branch). `mergedAsOf` is the projection's
+ * `generated_at`; `unreadable` names a whole read that failed; `cut` is `kept of total` per list.
  */
 import { readFile } from "node:fs/promises";
 import { posix } from "node:path";
