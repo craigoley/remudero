@@ -273,6 +273,7 @@ capabilities:
   # passes over a deployment until it is READY (price, temperature and context rows exist, and it has
   # not answered 404 within OPENWEIGHT_ABSENT_TTL_MS), so a live 404 on gpt-6-luna moves to the next
   # candidate of its row for the absence TTL.
+  # Azure retires gpt-5-nano 2027-02-09 (retirement schedule, read 2026-12-19), no replacement named.
   cash:
     # W1-T3614 — THE TWO ROWS LEAD WITH DIFFERENT DEPLOYMENTS, AND THAT IS THE POINT. Neither model
     # wins outright; the winner is decided by the INPUT:OUTPUT ratio of the lane, measured against
@@ -294,9 +295,9 @@ capabilities:
     # trailing gpt-oss there is unreachable for that lane and is kept only for a smaller caller.
     economy:
       # Haiku 5.5 is an economy fallback; per-task trials must earn promotion ahead of these winners.
-      low:    [gpt-oss-120b, gpt-5-nano, gpt-6-luna, claude-haiku-5-5]
-      medium: [gpt-oss-120b, gpt-5-nano, gpt-6-luna, claude-haiku-5-5]
-      high:   [gpt-oss-120b, gpt-5-nano, gpt-6-luna, claude-haiku-5-5]
+      low:    [gpt-oss-120b, gpt-6-luna, claude-haiku-5-5]
+      medium: [gpt-oss-120b, gpt-6-luna, claude-haiku-5-5]
+      high:   [gpt-oss-120b, gpt-6-luna, claude-haiku-5-5]
     # Terra 6.1 precedes Sol 6.1 after the cheap balanced candidates (W1-T10839).
     # NORMAL CASH ORDER STAYS MEASURED: economy/balanced continue to lead with the per-task winners
     # from W1-T3614. Luna is nevertheless a real cash deployment, independently of subscription
@@ -304,9 +305,9 @@ capabilities:
     # selectOpenWeightModel(..., { cashSqueezed: true }) promotes it only when the subscription
     # auction has already blocked and this cash request is the squeeze fallback.
     balanced:
-      low:    [gpt-5-nano, gpt-oss-120b, gpt-6-luna, gpt-6.1-terra, gpt-6.2-sol, gpt-6.1-sol]
-      medium: [gpt-5-nano, gpt-oss-120b, gpt-6-luna, gpt-6.1-terra, gpt-6.2-sol, gpt-6.1-sol]
-      high:   [gpt-5-nano, gpt-oss-120b, gpt-6-luna, gpt-6.1-terra, gpt-6.2-sol, gpt-6.1-sol]
+      low:    [gpt-oss-120b, gpt-6-luna, gpt-6.1-terra, gpt-6.2-sol, gpt-6.1-sol]
+      medium: [gpt-oss-120b, gpt-6-luna, gpt-6.1-terra, gpt-6.2-sol, gpt-6.1-sol]
+      high:   [gpt-oss-120b, gpt-6-luna, gpt-6.1-terra, gpt-6.2-sol, gpt-6.1-sol]
     # LUNA TAKES gpt-5-mini's PLACE; TERRA IS THE ESCALATION BEHIND IT. Luna is cheaper
     # than mini on both axes ($0.20/$1.20 vs $0.25/$2.00) and spent 0 reasoning tokens on an
     # identical trivial prompt where mini spent 64 of 76, so mini was REMOVED rather than demoted.
