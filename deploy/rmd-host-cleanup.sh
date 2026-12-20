@@ -319,7 +319,7 @@ case "$DRY_RUN_RAW:$DRY_RUN_ALIAS" in
   [01]:[01]) ;;
   *) echo "rmd-host-cleanup: FATAL DRY_RUN and RMD_CLEANUP_DRY_RUN must each be 0 or 1" >&2; exit 2 ;;
 esac
-for retain in "$RETAIN_DAYS" "$DUMP_RETAIN_DAYS"; do
+for retain in "$RETAIN_DAYS" "$DUMP_RETAIN_DAYS" "$HELD_WORKTREE_DAYS"; do
   case "$retain" in
     ""|*[!0-9]*|0|0*) echo "rmd-host-cleanup: FATAL retention days must be positive integers" >&2; exit 2 ;;
   esac
@@ -698,6 +698,18 @@ is_worktree_idle() {
   [ -z "$recent" ]
 }
 
+# Cache pruning changes the root's ctime even when its mtime is restored (W1-T15018).
+# Retirement counts payload activity; only the root and its administrative/generated children are omitted.
+is_retirement_payload_idle() {
+  local wt="$1" recent
+  [ -d "$wt" ] || return 1
+  if ! recent="$($FIND_CMD "$wt" -mindepth 1 \( -path "$wt/.git" -o -path "$wt/node_modules" -o -path "$wt/coverage" \) -prune \
+      -o \( -mmin "-$IDLE_MINUTES" -o -cmin "-$IDLE_MINUTES" \) -print -quit 2>/dev/null)"; then
+    return 2
+  fi
+  [ -z "$recent" ]
+}
+
 # ── rule 2 ── ONE snapshot; a held path, or anything under it, is open.
 OPEN_SNAPSHOT=""
 PROCESS_SNAPSHOT=""
@@ -887,7 +899,7 @@ retirement_payload_safe() {
     return 1
   fi
   [ -z "$found" ] || return 1
-  if ! dirs="$(find "$wt" -mindepth 2 -type d -print 2>/dev/null)"; then return 1; fi
+  if ! dirs="$(find "$wt" -mindepth 1 -type d -print 2>/dev/null)"; then return 1; fi
   while IFS= read -r dir; do
     if [ -f "$dir/HEAD" ] && [ -d "$dir/objects" ] && [ -d "$dir/refs" ]; then return 1; fi
   done <<< "$dirs"
@@ -1015,7 +1027,7 @@ keep_declared() {
   return 1
 }
 # W1-T14400: retire_held_worktree <linked worktree> <hold reason>. The Mac's preserve-retire on the Azure host: a
-# linked worktree idle HELD_WORKTREE_DAYS, closed and unmounted, gets its uncommitted patch, an unpublished-commit
+# linked worktree idle HELD_WORKTREE_DAYS, closed and unmounted, gets its working-tree and staged patches, a commit
 # bundle, its untracked files and a MANIFEST written to the state disk's HELD_PRESERVE_ROOT (preserve_repo, the same
 # format as the preserve-then-retire pass), each read back, then leaves through git worktree remove. Its branch stays.
 # INVARIANT nothing-unsaved-is-removed: a failed save or read-back, a locked, open, recent or keep-marked worktree
@@ -1029,7 +1041,7 @@ retire_held_worktree() {
   if ! configured_hand_worktree "$wt"; then log "KEEP $wt: $reason; outside configured hand worktree roots"; return 0; fi
   if keep_declared "$wt"; then log "KEEP $wt: $reason; keep marker $KEEP_DECLARED"; return 0; fi
   if ! retirement_payload_safe "$wt"; then log "KEEP $wt: $reason; nested repository or bundle found, or payload scan failed"; return 0; fi
-  is_worktree_idle "$wt" || return 0
+  is_retirement_payload_idle "$wt" || return 0
   git_head_idle "$wt" || return 0
   if is_open "$wt" || [ "$DOCKER_OK" != 1 ] || is_docker_mount "$wt"; then return 0; fi
   gitdir="$(rgit "$wt" rev-parse --absolute-git-dir 2>/dev/null)" || return 0
@@ -1050,11 +1062,12 @@ retire_held_worktree() {
   if [ ! -s "$copy/MANIFEST.txt" ] || [ ! -s "$copy/refs.txt" ] ||
      { [ -e "$copy/unpublished.bundle" ] && ! rgit "$wt" bundle verify "$copy/unpublished.bundle" >/dev/null 2>&1 </dev/null; } ||
      { [ -e "$copy/uncommitted.patch" ] && ! rgit "$wt" apply --check --reverse --binary "$copy/uncommitted.patch" >/dev/null 2>&1; } ||
+     { [ -e "$copy/staged.patch" ] && ! rgit "$wt" apply --cached --check --reverse --binary "$copy/staged.patch" >/dev/null 2>&1; } ||
      { [ -e "$copy/untracked.tar.gz" ] && ! tar -tzf "$copy/untracked.tar.gz" >/dev/null 2>&1; }; then
     log "KEEP $wt: $reason; the saved copy did not read back (copy kept: $copy)"; return 0
   fi
   snapshot_open; snapshot_docker
-  if ! is_worktree_idle "$wt" || is_open "$wt" || [ "$DOCKER_OK" != 1 ] || is_docker_mount "$wt" || [ -f "$gitdir/locked" ] ||
+  if ! is_retirement_payload_idle "$wt" || is_open "$wt" || [ "$DOCKER_OK" != 1 ] || is_docker_mount "$wt" || [ -f "$gitdir/locked" ] ||
      [ "$(rgit "$wt" rev-parse --verify HEAD 2>/dev/null)" != "$PRESERVED_HEAD" ]; then
     log "KEEP $wt: changed or active before retire (copy kept: $copy)"; return 0
   fi
@@ -2932,6 +2945,8 @@ preserve_write() {
   fi
   rgit "$repo" diff --binary HEAD > "$work/uncommitted.patch" 2>/dev/null || { PRESERVE_REASON="diff-failed"; return 1; }
   [ -s "$work/uncommitted.patch" ] || rm -f -- "$work/uncommitted.patch"
+  rgit "$repo" diff --cached --binary > "$work/staged.patch" 2>/dev/null || { PRESERVE_REASON="staged-diff-failed"; return 1; }
+  [ -s "$work/staged.patch" ] || rm -f -- "$work/staged.patch"
   rgit "$repo" ls-files -z --others > "$work/.untracked" 2>/dev/null || { PRESERVE_REASON="untracked-listing-failed"; return 1; }
   if [ -s "$work/.untracked" ]; then
     tar_excludes=(--exclude=.git)
@@ -2985,6 +3000,7 @@ preserve_write() {
     printf '  git bundle unbundle %s/unpublished.bundle   # if present; restores every unpublished ref object\n' "$final"
     printf '  # refs.txt lists every original ref: git update-ref <ref> <sha> recreates the ones you want\n'
     printf '  git checkout %s\n  git apply --binary %s/uncommitted.patch   # if present\n  tar -xzf %s/untracked.tar.gz              # if present\n' "$head" "$final" "$final"
+    printf '  git apply --cached --binary %s/staged.patch   # if present; restores the index independently\n' "$final"
   } > "$work/MANIFEST.txt" || { PRESERVE_REASON="manifest-write-failed"; return 1; }
 }
 preserve_repo() {
