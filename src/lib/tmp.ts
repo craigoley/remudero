@@ -53,6 +53,42 @@ export function makeTempDir(kind: string): string {
   return fs.mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}${kind}-`));
 }
 
+/** Linux's O_PATH, which Node's fs.constants does not name: the descriptor finds a folder without opening it for
+ * reading, so an owner who lacks read permission on the folder can still take it. */
+const LINUX_O_PATH = 0o10000000;
+
+/**
+ * W1-T17220 — give an owned folder its owner's rwx when the owner cannot read it (mode 000, 100, 311: the reading
+ * open in removeOwnedTree fails EACCES). INVARIANT no-link-followed: the mode change reaches the folder found at
+ * `path`, never the target of a link put in its place. Linux takes an O_PATH | O_NOFOLLOW | O_DIRECTORY descriptor
+ * and changes the mode through /proc/self/fd; macOS uses lchmod, which never follows a link. Returns false when a
+ * link or non-folder is found there (left alone); rethrows `cause` where neither way exists.
+ */
+function makeUnreadableFolderWritable(path: string, cause: unknown): boolean {
+  if (process.platform === "linux") {
+    let fd: number;
+    try {
+      fd = fs.openSync(path, LINUX_O_PATH | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === "ELOOP" || code === "ENOTDIR") return false;
+      throw error;
+    }
+    try {
+      fs.chmodSync(`/proc/self/fd/${fd}`, fs.fstatSync(fd).mode | 0o700);
+    } finally {
+      fs.closeSync(fd);
+    }
+    return true;
+  }
+  const lchmod = (fs as { lchmodSync?: (path: string, mode: number) => void }).lchmodSync;
+  if (typeof lchmod !== "function") throw cause;
+  const found = fs.lstatSync(path);
+  if (!found.isDirectory()) return false;
+  lchmod(path, found.mode | 0o700);
+  return true;
+}
+
 export function removeOwnedTree(dir: string): { ok: true } | { ok: false; reason: string } {
   const failureReason = (error: unknown): string => {
     const err = error as NodeJS.ErrnoException;
@@ -73,7 +109,10 @@ export function removeOwnedTree(dir: string): { ok: true } | { ok: false; reason
       } catch (error) {
         const code = (error as NodeJS.ErrnoException).code;
         if (code === "ELOOP" || code === "ENOTDIR") return;
-        throw error;
+        if (code !== "EACCES") throw error;
+        if (!makeUnreadableFolderWritable(path, error)) return;
+        for (const name of fs.readdirSync(path)) makeWritable(join(path, name));
+        return;
       }
       try {
         fs.fchmodSync(fd, fs.fstatSync(fd).mode | 0o700);
