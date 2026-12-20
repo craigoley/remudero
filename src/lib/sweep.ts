@@ -167,7 +167,7 @@ import {
   capStrikeLadderNote, decideStrikeLadderRung, firstFailingTestTitle, hasUnspentLadderRefresh,
   latestStrikeLadderAttempt, rebuiltOnUtcDay, sloRungHistory, strikeCauseKey,
 } from "./strike-ladder.js";
-import { buildRiskJudgeSpawnArgs, JUDGE_SHADOW_COMPARED_KEY, resolveFixProgressJudgeMount, resolveRiskJudgeMount, runJudgeShadow, scrubRiskJudgeText, runRiskJudge, type RiskJudgeConfig, type RiskJudgeInput, type RiskJudgeOrchestratorDeps } from "./risk-judge.js";
+import { buildRiskJudgeSpawnArgs, JUDGE_SHADOW_COMPARED_KEY, resolveFixProgressJudgeMount, resolveRiskJudgeMount, RISK_JUDGE_INPUT_VERSION, runJudgeShadow, scrubRiskJudgeText, runRiskJudge, type RiskJudgeConfig, type RiskJudgeInput, type RiskJudgeOrchestratorDeps } from "./risk-judge.js";
 import {
   createIncrementalLedgerUnion, createLedgerRotationMemo, createSizedMemo, incrementalLedgerDigestVersion, ledgerLivePath, ledgerRawLineProjection,
   ledgerRotationDigests, ledgerRotationEntries, ledgerRowsFor, ndjsonLines, readLedgerUnionRecordsMemoized, readLedgerUnionRecordsSync, realLedgerFs,
@@ -8267,12 +8267,17 @@ function boundedText(text: string, max: number): string {
   return text.length <= max ? text : `${text.slice(0, max - 1)}…`;
 }
 
+/** W1-T9799, W1-T17543 — why this head's standing escalation is judged once more, through the handed-off judge's path:
+ *  its shard text changed, or it was escalated under an older judge input version than {@link RISK_JUDGE_INPUT_VERSION}
+ *  (a row with none predates the version). A re-judgment that escalates again records both, so it then holds. */
 export function riskEscalationAwaitingRejudge(pr: Pick<OpenPrView, "prNumber" | "headSha">,
-  lines: ReadonlyArray<Record<string, unknown>>, planDigest: string | undefined): "plan_context_changed" | undefined {
+  lines: ReadonlyArray<Record<string, unknown>>, planDigest: string | undefined): "plan_context_changed" | "judge_input_changed" | undefined {
   if (planDigest === undefined) return undefined;
   const latest = latestEscalation(lines, pr);
-  if (latest === undefined || latest.decidedSince !== undefined || latest.row.plan_context_digest === planDigest) return undefined;
-  return "plan_context_changed";
+  if (latest === undefined || latest.decidedSince !== undefined) return undefined;
+  if (latest.row.plan_context_digest !== planDigest) return "plan_context_changed";
+  const version = latest.row.judge_input_version;
+  return typeof version === "number" && version >= RISK_JUDGE_INPUT_VERSION ? undefined : "judge_input_changed";
 }
 
 /** W1-T5911 — the first non-fleet arm or enqueue after this head's latest escalation, or why none counts. */
@@ -33485,6 +33490,7 @@ async function runSweepPinned(
               // W1-T5403: a handed-off head never met the in-run risk judge — judge it once here.
               const planDigest = deps.planContextDigestFor?.(pr);
               const handoff = handedOffHeadAwaitingJudgment(pr, ledgerLines) ?? riskEscalationAwaitingRejudge(pr, ledgerLines, planDigest);
+              // W1-T17543: `judge_input_changed` takes the same path; a judgment this process settled ran on the current input.
               if (handoff === "plan_context_changed") {
                 const key = `${pr.prNumber}@${pr.headSha}`;
                 const settled = judgmentPool.settled.get(key);
