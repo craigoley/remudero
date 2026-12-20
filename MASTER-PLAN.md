@@ -3272,6 +3272,8 @@ higher-thinking mount than the coding agents; relative, config-validated, flywhe
     - `W1-T14257: the selector covers the recorded suite for every recorded edge`
     - `W1-T14257: the shadow record reads the recorded suite as selected for every recorded edge`
     - `W1-T14257: the selector still selects every suite it selected before the repair`
+- t14273-record-location (W1-T17165): the authoritative W1-T14273 task record is the [ops catalog shard on `main`](https://github.com/craigoley/remudero-ops/blob/main/plan/tasks.d/W1-T14273-decide-the-learning-lookup-content-identity-reuse-once-the-helper-lands.yaml), verified as blob `cab6af99d82d6112e7bf82d9d29049af9f382e3e`. The same task ID appears at the head of [ops filing PR #293](https://github.com/craigoley/remudero-ops/pull/293), which merged on 2026-11-22.
+  - The tracked public `plan/` has no exact W1-T14273 match at checkout `2cda39b420`. The resulting learning-lookup decision is recorded separately in [`DECISIONS.md`](DECISIONS.md#2026-12-15--w1-t14273-learning-lookup-retains-its-payload-identity), merged in [public PR #22288](https://github.com/craigoley/remudero/pull/22288).
 - Grill-me protocol as in-harness interactive intake (`rmd chat`) — post-WS-4.
 - Agent Teams as an optional worker sub-mode for parallel exploration inside one task.
 - **Beads import/export adapter** — tasks.yaml stays the schema-tight native substrate; Beads (23k★,
