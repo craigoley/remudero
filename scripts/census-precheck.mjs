@@ -1716,6 +1716,13 @@ const censusFixtureSmokeTrigger = closureImportTrigger("scripts/census-precheck.
 /** Suites a diff joins by path with no npm script of their own (W1-T9565): evaluateAdmittedCensusSuites runs each by
  *  testFile and models it in PRECHECK_PARITY as `modeled`. A row is `{ testFile, trigger, remedy }`. */
 export const PRECHECK_PATH_TRIGGERED_SUITES = [
+  // W1-T17161: the locked-minimatch rule suite reads package-lock.json; run it when the lock, the manifest or it changes.
+  { testFile: "test/rules/the-open-dependency-alerts-stay-cleared.test.ts", gitFree: true,
+    // A fixture tree that never had the suite starts no child.
+    trigger: ({ changed, readHead }) => changed.some((p) => [
+      "package.json", "package-lock.json", "test/rules/the-open-dependency-alerts-stay-cleared.test.ts",
+    ].includes(p)) && readHead?.("test/rules/the-open-dependency-alerts-stay-cleared.test.ts") != null,
+    remedy: "keep every locked minimatch at 7.0.0 or later on 11.0.8 or later" },
   // W1-T17111: run the deny-floor lock and shell-variable regression suite when its rule changes.
   { testFile: "test/rules/a-test-run-behind-a-lock-needs-the-setup-preload.test.ts",
     trigger: ({ changed }) => changed.some((p) => [
