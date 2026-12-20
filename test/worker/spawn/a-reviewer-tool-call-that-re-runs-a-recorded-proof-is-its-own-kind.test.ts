@@ -317,7 +317,6 @@ test("W1-T14037 criterion 1: the review.reviewer row counts each kind of reviewe
   const recorded = run.spawns[0]?.reviewer?.recordedProofCommands ?? [];
   assert.ok(recorded.some((proof) => proof.command === "grep" && proof.args.includes(PROOF_PATTERN) && proof.cwd === REPO_ROOT),
     `the reviewer spawn is handed the head's recorded grep proof: ${JSON.stringify(recorded)}`);
-  assert.ok(run.spawns.slice(1).every((spawn) => spawn.reviewer === undefined), "the shadow judge spawn carries no reviewer field");
   const row = rowOf(run, "review.reviewer");
   assert.ok(row, `a review.reviewer row is written; steps: ${run.ledger.map((r) => r.step).join(",")}`);
   assert.deepEqual(row.command_kinds, { "proof-rerun": 1, "test-run": 1, read: 1 });
@@ -367,4 +366,8 @@ test("W1-T14867: a sampled shadow judge does not count as the reviewer's query",
   const run = await reviewOnce(true, pr);
   assert.ok(run.shadowQueried >= 1, `PR ${pr} samples the shadow judge, which really queries (spawns: ${run.spawns.length})`);
   assert.equal(run.queried, 1, "the reviewer's own query is counted once, the shadow's apart from it");
+  const [primary, shadow] = run.spawns;
+  const shadowObserver = shadow?.reviewer?.onCommand;
+  assert.ok(shadowObserver, "the sampled shadow judge tracks its own command lineage");
+  assert.notEqual(shadowObserver, primary?.reviewer?.onCommand, "the shadow and primary use separate command observers");
 });
