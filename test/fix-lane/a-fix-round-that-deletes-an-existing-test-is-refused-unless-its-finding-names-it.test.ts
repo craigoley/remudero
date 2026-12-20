@@ -119,7 +119,12 @@ async function fixRound(t: TestContext, options: {
     },
   });
   const refusal = rows.find((row) => row.step === "fix.commit_refused");
-  return { refusal, pushes, harnessCommits };
+  return {
+    refusal,
+    pushes,
+    harnessCommits,
+    committedPaths: repo.git("show", "--name-only", "--format=", "HEAD").split("\n").filter(Boolean),
+  };
 }
 
 test("W1-T15091 criterion 1: a round that deletes an unnamed test file is refused and names it", async (t) => {
@@ -144,7 +149,16 @@ test("the deletion lands when a verified finding or an unmet criterion names the
     assert.equal(run.refusal, undefined);
     assert.deepEqual(run.pushes, run.harnessCommits);
     assert.equal(run.pushes.length, 1);
+    assert.deepEqual(run.committedPaths, [FIRST]);
   }
+});
+
+test("W1-T5532: test admission includes a deletion named by an unmet criterion", async (t) => {
+  const run = await fixRound(t, { deleted: [FIRST], criterion: `Retire \`${FIRST}\` with its feature` });
+  assert.equal(run.refusal, undefined);
+  assert.deepEqual(run.pushes, run.harnessCommits);
+  assert.equal(run.pushes.length, 1);
+  assert.deepEqual(run.committedPaths, [FIRST]);
 });
 
 test("a test deleted by main and a non-test fixture deleted by the worker can land together", async (t) => {
