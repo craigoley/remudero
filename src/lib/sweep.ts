@@ -22566,6 +22566,8 @@ export const CODE_SCANNING_CONFIGURATION_WARNING_ESCALATED_STEP = "security.code
 const SECURITY_PRODUCER_REDISPATCHED_STEP = "security.producer_redispatched";
 const CODEQL_RESULT_MISSING = "trusted-exact-head-codeql-result-missing";
 const SECURITY_API_UNAVAILABLE = "security-api-unavailable";
+/** W1-T17505 — the producer's description on a PENDING status that waits for this head's CodeQL result. */
+const CODEQL_RESULT_MISSING_STATUS = `unknown: ${CODEQL_RESULT_MISSING}`;
 const SECURITY_API_UNAVAILABLE_WAIT_REASON = `security-merge-policy unknown at this head: ${SECURITY_API_UNAVAILABLE} — ` +
   "GitHub's API failed while the trusted producer read this head; re-reading, no fix round and no strike";
 const CODEQL_CONFIGURATION_WAIT_REASON = `security-merge-policy unknown at this head: ${CODEQL_CONFIGURATION_NOT_FOUND} — ` +
@@ -22628,9 +22630,11 @@ function codeqlNeverRejudged(body: unknown, headSha: string, standing: number): 
 /** W1-T13787 / W1-T14772 — dispatch the trusted producer once per PR head. Its receipt is written under the ledger lock
  *  BEFORE the dispatch, so a failed send is never repeated at this head. `unrecorded` names a receipt that could not be
  *  written (nothing was dispatched; the next pass tries again); otherwise `note` says what this pass did. It never writes
- *  a status, grants or merges. */
+ *  a status, grants or merges. `posted` is the receipt's reading of the standing status (W1-T17505: a pending one carries
+ *  no refusal on the view). */
 async function redispatchSecurityProducerOnce(deps: SweepDeps, lines: ReadonlyArray<Record<string, unknown>>, pr: OpenPrView,
-  row: { run_id: string; task_id: string; pr_number: number; pr_url: string; head_sha: string }, fresh: string): Promise<{ unrecorded?: string; note: string }> {
+  row: { run_id: string; task_id: string; pr_number: number; pr_url: string; head_sha: string }, fresh: string,
+  posted = `${pr.securityMergePolicy?.state}: ${pr.securityMergePolicy?.reason}`): Promise<{ unrecorded?: string; note: string }> {
   const appendLine = deps.appendLine ?? appendLedger;
   const failed = (error: unknown) => String((error as Error)?.message ?? error);
   const alreadyDispatched = (line: Record<string, unknown>) =>
@@ -22652,8 +22656,7 @@ async function redispatchSecurityProducerOnce(deps: SweepDeps, lines: ReadonlyAr
           recorded = history.rows.some(alreadyDispatched);
         }
         if (!recorded) {
-          appendLine(deps.ledgerPath, { ...row, step: SECURITY_PRODUCER_REDISPATCHED_STEP, decision: fresh,
-            posted_status: `${pr.securityMergePolicy?.state}: ${pr.securityMergePolicy?.reason}` });
+          appendLine(deps.ledgerPath, { ...row, step: SECURITY_PRODUCER_REDISPATCHED_STEP, decision: fresh, posted_status: posted });
           claimed = true;
         }
       } finally {
@@ -22703,6 +22706,78 @@ export async function observeSecurityApiUnavailable(deps: SweepDeps, lines: Read
   const row = { run_id: deps.runId, task_id: pr.taskId ?? "SWEEP", pr_number: pr.prNumber, pr_url: pr.prUrl, head_sha: pr.headSha };
   const dispatched = await redispatchSecurityProducerOnce(deps, lines, pr, row, fresh);
   return `${waitReason} — ${dispatched.unrecorded ?? dispatched.note}`;
+}
+
+/** W1-T17505 — the producer posts security-merge-policy PENDING only while this head's CodeQL run is in flight, and that
+ *  run's completion re-runs it. A re-run that dies on a GitHub transient leaves the pending standing with nothing to
+ *  re-run it. The snapshot never carries a pending status's description (the tick reader's refusal reader reads only error
+ *  and failure) and ci-gate's contract does not list the policy, so this is the snapshot's whole share of the shape:
+ *  checks pending, nothing red, cancelled or failing review, and no ci-gate child pending. */
+export function securityPolicyPendingAfterCodeqlWait(pr: OpenPrView): boolean {
+  if (pr.checksState !== "pending" || pr.reviewState === "failure" || (pr.redRequiredChecks?.length ?? 0) > 0 ||
+    (pr.ciFailures?.length ?? 0) > 0 || (pr.cancelledRequiredChecks?.length ?? 0) > 0) return false;
+  if ((pr.pendingRequiredChecks ?? []).some((name) => name !== SECURITY_MERGE_POLICY_CONTEXT)) return false;
+  return pr.securityMergePolicy === undefined ||
+    (pr.securityMergePolicy.state === "unknown" && pr.securityMergePolicy.reason === CODEQL_RESULT_MISSING);
+}
+
+/** This head's CodeQL workflow runs read whole: at least one, and every one completed; the latest to finish. An unread
+ *  or truncated listing, or any run at this head still queued or in progress, never matches. */
+function codeqlCompletedAtHead(body: unknown, headSha: string): { id: number; updated_at: string } | undefined {
+  const listing = body as { total_count?: unknown; workflow_runs?: unknown } | null;
+  const runs = listing?.workflow_runs;
+  if (!Array.isArray(runs) || (typeof listing?.total_count === "number" && listing.total_count > runs.length)) return undefined;
+  const atHead = runs.filter((run) => run?.head_sha === headSha);
+  if (atHead.length === 0 || atHead.some((run) => run.status !== "completed")) return undefined;
+  return atHead.reduce((a, b) => String(b.updated_at) > String(a.updated_at) ? b : a);
+}
+
+/** A fresh rollup whose only running context is the producer's PENDING wait for this head's CodeQL result. */
+function onlySecurityPolicyPending(rollup: RollupCheckEntry[] | undefined): boolean {
+  const latest = dedupeRollupByLatestAttempt((rollup ?? []).filter((c) => c.name !== REVIEW_CONTEXT && c.context !== REVIEW_CONTEXT));
+  const running = latest.filter((c) => !REQUIRED_CHECK_OK.has(rollupState(c)) && !REQUIRED_CHECK_FAIL.has(rollupState(c)));
+  const policy = running[0] as (RollupCheckEntry & { description?: unknown }) | undefined;
+  return running.length === 1 && policy?.context === SECURITY_MERGE_POLICY_CONTEXT && rollupState(policy) === "PENDING" &&
+    policy.description === CODEQL_RESULT_MISSING_STATUS;
+}
+
+/** W1-T17505 — one full pass over a pending security-merge-policy. Once this head's CodeQL run completed, a fresh rollup
+ *  still shows the producer's pending wait as the only running context, and a fresh decision answers this head, the trusted
+ *  producer is re-run once for the head. CodeQL still running, a status that moved, or a read at another head returns the
+ *  rows' own reason unchanged; a read that throws is named and dispatches nothing. It never writes a status itself. */
+export async function observeSecurityPolicyPendingAfterCodeql(deps: SweepDeps, lines: ReadonlyArray<Record<string, unknown>>,
+  pr: OpenPrView, reason: string): Promise<string> {
+  if (!deps.readCodeqlWorkflowRuns || !deps.readCiGateRollup || !deps.readSecurityMergeObservation ||
+    !deps.dispatchSecurityMergeProducer) return reason;
+  const failed = (what: string, error: unknown) =>
+    `${reason} — the security-merge-policy producer re-run was not judged this pass: ${what} unread (${String((error as Error)?.message ?? error)})`;
+  let run: { id: number; updated_at: string } | undefined;
+  try {
+    run = codeqlCompletedAtHead(await deps.readCodeqlWorkflowRuns(pr), pr.headSha);
+  } catch (error) {
+    // Named in the disposed row; nothing is dispatched, and the next pass reads again.
+    return failed("CodeQL workflow runs", error);
+  }
+  if (run === undefined) return reason;
+  try {
+    if (!onlySecurityPolicyPending(await deps.readCiGateRollup(pr))) return reason;
+  } catch (error) {
+    // Named in the disposed row; nothing is dispatched, and the next pass reads again.
+    return failed("the security-merge-policy status", error);
+  }
+  let observed: SecurityMergeObservation;
+  try {
+    observed = await deps.readSecurityMergeObservation(pr);
+  } catch (error) {
+    // Named in the disposed row; nothing is dispatched, and the next pass reads again.
+    return failed("the security decision", error);
+  }
+  if (observed.headSha !== pr.headSha) return reason;
+  const fresh = `${observed.decision.state}: ${observed.decision.reason}`;
+  const row = { run_id: deps.runId, task_id: pr.taskId ?? "SWEEP", pr_number: pr.prNumber, pr_url: pr.prUrl, head_sha: pr.headSha };
+  const dispatched = await redispatchSecurityProducerOnce(deps, lines, pr, row, fresh, CODEQL_RESULT_MISSING_STATUS);
+  return `${reason} — security-merge-policy still pending (${CODEQL_RESULT_MISSING_STATUS}) after CodeQL workflow run ` +
+    `${run.id} completed at ${run.updated_at}: ${dispatched.unrecorded ?? dispatched.note}`;
 }
 
 /** W1-T13470 — one full pass over a configuration-not-found wait; returns the wait's reason with what this pass did. */
@@ -32627,6 +32702,12 @@ async function runSweepPinned(
       Number.isFinite(heldAgeMs) && heldAgeMs >= HELD_ESCALATION_SLO_MS
       ? { blocker: "escalated", owner: "NONE", ageMs: heldAgeMs, deadlineMs: undefined, noOp: true, strikeOwned: false,
         held: reason } : undefined;
+    // W1-T17505: a full pass re-runs the trusted producer once when security-merge-policy was left pending after this head's
+    // CodeQL run completed. The awaiting-ci rows still decide; only their reason names what the pass did.
+    if (ruleBlockerByIndex.get(prIndex) === "awaiting-ci" && (disposition === "wait" || disposition === "blocked-ambiguous") &&
+      !deps.dryRun && deps.repairAdmissionSurface !== "light" && securityPolicyPendingAfterCodeqlWait(pr)) {
+      reason = await observeSecurityPolicyPendingAfterCodeql(deps, ledgerLines, pr, reason);
+    }
     byDisposition[disposition]++;
     const isContradictory = disposition === "blocked-ambiguous" && reason === CONTRADICTORY_REASON && !strikeLadderDue && !sloLadderDue;
     const contradictionKey = isContradictory ? contradictoryKey(pr, ledgerLines) : undefined;
