@@ -331,6 +331,13 @@ export function procCpuConsumers(pids: readonly number[], proc = "/proc", clockT
 /** W1-T13304: how often the supervisor writes `serve.cpu_budget` (incident-invariants.ts's serve-cpu-budget rule reads it). */
 export const SERVE_CPU_BUDGET_INTERVAL_MS = 60 * 60_000;
 
+/**
+ * W1-T17589: an hour whose steady cores exceed this asks the active generation for a serve.thread_profile. It is
+ * incident-invariants.ts's SERVE_STEADY_CPU_BUDGET_CORES, restated so the supervisor's bundle does not import the
+ * incident rules; test/serve-holds-a-cpu-budget.test.ts holds the two equal.
+ */
+export const SERVE_CPU_PROFILE_OVER_CORES = 0.3;
+
 /** W1-T13441: a consumer under this many cores over the hour is left off serve.cpu_budget's `threads` list. */
 export const SERVE_CPU_BUDGET_THREAD_FLOOR_CORES = 0.005;
 
@@ -841,7 +848,12 @@ function errorText(err: unknown): string {
 
 export function createServeSupervisor(input: ServeSupervisorOptions): ServeSupervisor {
   // W1-T13304: every log line also opens or closes a boot window for the CPU budget; nothing else changes.
-  const budget = createCpuBudgetTracker(input);
+  // W1-T17589: an hour over budget asks the active generation to profile its threads (and its read-model child's).
+  const budget = createCpuBudgetTracker(input, (steady) => {
+    if (active === undefined) return;
+    active.process.send({ type: GENERATION_MESSAGES.threadProfile, reason: "over_budget", steadyCores: steady });
+    input.log("serve.thread_profile_asked", { generation: active.id, steady_cores: steady });
+  });
   const opts: ServeSupervisorOptions = { ...input, log: (step, extra) => { budget.note(step); input.log(step, extra); } };
   const command = opts.command ?? generationCommand(opts.serveArgs ?? ["serve"]);
   const spawn = opts.spawn ?? clusterSpawn;
@@ -1643,7 +1655,8 @@ export function createServeSupervisor(input: ServeSupervisorOptions): ServeSuper
  * W1-T13304: serve's steady CPU. The cgroup's usage is read at each boot's start and end, so the hour's row splits
  * usage exactly into boot and steady parts: steady_cores = (usage outside boots) / (seconds outside boots).
  */
-function createCpuBudgetTracker(opts: ServeSupervisorOptions): { note(step: string): void; start(pids: () => number[]): void; stop(): void } {
+function createCpuBudgetTracker(opts: ServeSupervisorOptions, overBudget: (steadyCores: number) => void = () => {}):
+  { note(step: string): void; start(pids: () => number[]): void; stop(): void } {
   const clock = opts.clock ?? systemClock;
   const seams = opts.cpuBudget ?? {};
   const usage = seams.usageUsec ?? (() => cgroupCpuUsageUsec());
@@ -1695,6 +1708,7 @@ function createCpuBudgetTracker(opts: ServeSupervisorOptions): { note(step: stri
     });
     prevSteady = steady;
     lastConsumers = nextConsumers;
+    if (steady !== null && steady > SERVE_CPU_PROFILE_OVER_CORES) overBudget(steady);
     window = { atMs: now, usage: at, bootMs: 0, bootUsec: 0, bootUnread: false };
     if (reopen) boot = { atMs: now, usage: at };
   };

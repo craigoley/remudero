@@ -87,6 +87,7 @@ import { INBOX_VIEW_NAME, INBOX_QUALIFICATION_ERROR_META, INBOX_QUALIFICATION_PE
 import { effectiveViewMode, oldestAsOf, READ_MODEL_STATUS_VIEW, shadowSampled, shownReadiness, viewEtag, viewKey, type EffectiveViewMode, type ViewBody, type ViewBodyEntry, type ViewSource, type ViewSwitchMode } from "./views.js";
 import { describeSource, judgeLedgerReads, judgeSource, type SourcePhase } from "./view-freshness.js";
 import { forkWorkerEntry, startWorker, type WorkerEntryFork } from "./child-entry-argv.js";
+import { createThreadProfileResponder } from "./serve-thread-profile.js";
 
 const READ_MODEL_WORKER_KIND = "remudero-read-model" as const;
 /** The SSE publisher's cadence (design §1.1). */
@@ -108,6 +109,8 @@ export const READ_MODEL_STOP_WAIT_MS = 2_000;
 export const READ_MODEL_PROCESS_SWITCH = "RMD_READ_MODEL_PROCESS";
 /** W1-T13205: the argv marker the read-model child process starts under. */
 export const READ_MODEL_PROCESS_CHILD_ARG = "--rmd-read-model-process";
+/** W1-T17589: serve -> read-model child, profile your threads (serve-thread-profile.ts). */
+export const READ_MODEL_THREAD_PROFILE_MESSAGE = "thread_profile";
 /**
  * W1-T13205: how long stop() waits for a read-model child's stopped receipt. MEASURED 2026-11-17 on the Azure host at
  * load 25 to 30: a child confirmed in 3.1 s, past the thread's 2 s, because its message is read only between ticks.
@@ -2926,10 +2929,13 @@ export function runReadModelProcessChild(): void {
     if (first?.type !== "init" || !first.data) return void process.exit(1);
     const receipt = first.stopReceipt;
     const listeners: Array<(msg: { type?: string }) => void> = [];
+    const profileChildThreads = createThreadProfileResponder("read-model", (step, extra) => send({ type: "log", step, extra }));
     process.on("message", (raw: unknown) => {
       const msg = catalogReplyFromParent(raw) as { type?: string; GH_TOKEN?: string | null };
       const pinned = planPinFromParent(msg);
       if (pinned) return void acceptForwardedThreadPlan(pinned, (step, extra) => send({ type: "log", step, extra: extra ?? {} }));
+      // W1-T17589: the child's own threads (the heavy view lane, the slow lane) are invisible to the generation's profile.
+      if (msg?.type === READ_MODEL_THREAD_PROFILE_MESSAGE) return void profileChildThreads(String((msg as { reason?: unknown }).reason ?? "over_budget"));
       if (msg?.type === "env") {
         if (typeof msg.GH_TOKEN === "string") process.env.GH_TOKEN = msg.GH_TOKEN;
         else delete process.env.GH_TOKEN;
@@ -3205,6 +3211,8 @@ export interface ReadModelWorkerHandle {
   reload(): number;
   /** Hands one sampled shadow request to the worker, which diffs it off serve's main thread. */
   shadow(request: ShadowRequest): void;
+  /** W1-T17589: asks the read-model child process to profile its threads and log one serve.thread_profile row. */
+  threadProfile?(reason: string): void;
   /** Asks the worker to materialize a key of an on-demand view (view-demand.ts); false when no worker is running to ask. */
   want?(view: string, key: string): boolean;
   /** While started, offers `sample` every key of each view switched `shadow` or `auto` on each switch recheck; its throttle keeps one per sample period. */
@@ -3705,6 +3713,8 @@ export function createReadModelWorker(opts: ReadModelWorkerOptions): ReadModelWo
       return { sharedRequests: true, key: inboxShadowSampleKey(data, new URLSearchParams(key), inboxScope) };
     },
     shadow: (request) => worker?.postMessage({ type: "shadow", ...request }),
+    // W1-T17589: only the child process answers; a worker thread is profiled with the generation that holds it.
+    threadProfile: (reason) => worker?.postMessage({ type: READ_MODEL_THREAD_PROFILE_MESSAGE, reason }),
     want: (view, key) => {
       if (!worker) return false;
       worker.postMessage({ type: "want", view, key });

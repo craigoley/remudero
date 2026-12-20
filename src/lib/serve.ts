@@ -83,6 +83,7 @@ import { projectClassifiedHumanGates } from "./ask-classification.js";
 import { CODE_HEALTH_VIEW_NAME, validateCodeHealthRequest } from "./code-health-view.js";
 import { buildReadModelViewRoutes, oldestAsOf, viewKey, viewMode, type ViewAnswerSource, type ViewBodySource, type ViewProbeReader } from "./views.js";
 import { heldViewKeys, runSwapProbe } from "./serve-swap-probe.js";
+import { createThreadProfileResponder } from "./serve-thread-profile.js";
 import { createViewEvents, VIEW_EVENTS_PATH, type ViewEvents } from "./view-events.js";
 import { analyticsLegacyView, captureHostModelApprovals, type HostModelApprovalConfig } from "./analytics-view.js";
 import { NAV_BADGE_NO_COMPOSITE, navBadgeView, navBadgeWithDecisions, startNavBadgeSourcePublisher, type NavBadgeScope } from "./nav-badge-view.js";
@@ -4268,6 +4269,8 @@ function wireServeServer(deps: ServeDeps, releaseRotationRole: () => void): Serv
     return outcome;
   };
   const swapProbesRun = new Set<string>();
+  // W1-T17589: the supervisor's over-budget ask; the read-model child answers the same ask for its own threads.
+  const profileGenerationThreads = createThreadProfileResponder("generation", (step, extra) => deps.log?.(step, extra));
   // W1-T14986: the supervisor's hook listener answers webhooks off this thread; this generation gives it its config
   // once promoted, and runs each accepted check run it relays.
   const hookChannel = deps.generation && (deps.generation.channel ?? (supervisedRole(process.env) ? processChannel() : undefined));
@@ -4287,6 +4290,10 @@ function wireServeServer(deps: ServeDeps, releaseRotationRole: () => void): Serv
     shed: () => analyticsCache.shed(),
     restore: (reason) => void analyticsCache.restore(reason),
     shedWorkers,
+    threadProfile: (reason) => {
+      readModel?.threadProfile?.(reason);
+      profileGenerationThreads(reason);
+    },
     restoreWorkers: (reason) => {
       readModel?.resume?.();
       deps.boardSnapshotSource?.resume?.();
@@ -4303,6 +4310,8 @@ type ServeGenerationHooks = {
   swapProbe: (request: SwapProbeRequest) => void;
   /** Memory tier 2 (W1-T9508): terminates the rebuildable worker threads, resolving once they exited; `restoreWorkers` starts them again. */
   shedWorkers: () => Promise<WorkerShedOutcome>; restoreWorkers: (reason: string) => void;
+  /** W1-T17589: profile this generation's threads and its read-model child's, each writing a serve.thread_profile row. */
+  threadProfile: (reason: string) => void;
 };
 /** BACKSTOP: a thread whose heap is unread by now is shed unsized; the supervisor waits ~10 s for the whole shed. */
 export const WORKER_SHED_HEAP_READ_MS = 1_000;
