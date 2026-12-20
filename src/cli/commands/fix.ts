@@ -80,7 +80,7 @@ import { recognizeChangesetClaims, acceptanceAuthorTimeCheck, acceptanceBlockReg
 import { repairedProofsAreSafeToPush, diagnoseUnrunnableProofs, renderBodyDefects } from "../../lib/body-repair.js";
 import { recordHeadProviderAfterPush } from "../../lib/review-provider-provenance.js";
 import { ghRequiredStatusCheckContexts, readLedgerLines, taskIdFromRunBranch } from "../../lib/status.js";
-import { withCodeqlAlertEvidence, CODE_SCANNING_FALSE_POSITIVE_STEP, DEFAULT_SWEEP_POLICY, decideRedBaseRefresh, isCiHarnessPath, actionableGateFailuresFromReasons, dispatchFixSpent, fixRoundNotRunReason, checksStateFromRollup, earlyRedEvidenceRollup, checksPendingSinceFromRollup, deriveDisposition, fixRoundTally, buildFixProgressInput, flakeClaimsForHead, isBlockedCi, renderClarificationQuestion, redQualityGateNames, stillRedRequiredNames, terminalStateReason, type ActionableGateFailure, type CiFailure, type RedBaseRefreshFacts, type LiveStateResult, type OpenPrView, type RollupCheckEntry, type ProofDiscriminationEvidence, type SweepDeps, type SweepPolicy, proofDiscriminationEvidenceFromCriteria, REGENERABLE_ARTIFACT_GENERATORS, ADDITIVE_REGISTRATION_SURFACES, type RegistrationChange, hasCapturedMergeConflictEvidence, clearedConflictEscalationCause, withPrAddedVerbs, isVerbRegistrationPath, ownVerbRegistrationPaths, VERB_REGISTRATION_PATHS, COMMAND_REGISTRY, commandVerbsAddedByDiff } from "../../lib/sweep.js";
+import { withCodeqlAlertEvidence, CODE_SCANNING_FALSE_POSITIVE_STEP, DEFAULT_SWEEP_POLICY, decideRedBaseRefresh, isCiHarnessPath, actionableGateFailuresFromReasons, dispatchFixSpent, fixRoundNotRunReason, checksStateFromRollup, earlyRedEvidenceRollup, checksPendingSinceFromRollup, deriveDisposition, fixRoundTally, refusalRecurredAfterRuling, repeatedFixRefusalReason, buildFixProgressInput, flakeClaimsForHead, isBlockedCi, renderClarificationQuestion, redQualityGateNames, stillRedRequiredNames, terminalStateReason, type ActionableGateFailure, type CiFailure, type RedBaseRefreshFacts, type LiveStateResult, type OpenPrView, type RollupCheckEntry, type ProofDiscriminationEvidence, type SweepDeps, type SweepPolicy, proofDiscriminationEvidenceFromCriteria, REGENERABLE_ARTIFACT_GENERATORS, ADDITIVE_REGISTRATION_SURFACES, type RegistrationChange, hasCapturedMergeConflictEvidence, clearedConflictEscalationCause, withPrAddedVerbs, isVerbRegistrationPath, ownVerbRegistrationPaths, VERB_REGISTRATION_PATHS, COMMAND_REGISTRY, commandVerbsAddedByDiff } from "../../lib/sweep.js";
 import { forcedRefreshFields, REFRESH_DECIDED_STEP } from "../../lib/refresh-value.js";
 import { detectReviewFalseBlock, detectCiLogVerdictUnchanged, shouldSelfHealNothingChanged } from "../../lib/fix-rung-classify.js";
 import { censusRefusalRepairable, censusRetryLines } from "../../lib/fix-census-retry.js";
@@ -92,7 +92,7 @@ import { fleetAdmissionHold } from "../../lib/fleet-control.js";
 import { hostWorktreeGit, hostWorktreeGitAsync } from "../../lib/worktree-git.js";
 import { observeComputedPlacement } from "../../lib/test-path-resolver.js";
 import { recordInstrumentGrantShadow } from "../../lib/instrument-grant.js";
-import { gateGrantFile, gateLooseningRefusal, mergedJudgeSettled, readPrConversation, type PrConversation } from "../../lib/fix-round-gate-loosening.js";
+import { gateGrantFile, gateLooseningRefusal, isGateJudgedPath, mergedJudgeSettled, readPrConversation, type PrConversation } from "../../lib/fix-round-gate-loosening.js";
 import type { MergeConflictEvidence } from "../../lib/merge-state.js";
 import { runStepsAsync, runStepsSync, step } from "../../lib/git-push.js";
 import { FIX_CASH_TOOLS, FIX_WORKER_TOOLS, FIX_WORKER_TOOLS_HARNESS_COMMITS, judgeResolutionKeepsThePr, RESOLUTION_EMPTIED_DIFF_REASON } from "../../lib/fix-fence.js";
@@ -2858,6 +2858,15 @@ function protectedPathsStagedFromMain(
   return new Set(paths.filter(path => !otherEdits.has(path)));
 }
 
+/** W1-T17487: the gate paths an ordinary conflict round's harness merge staged from its MERGE_HEAD, as the gate's carry. */
+function conflictMergeMainCarried(worktreePath: string, host: ScopeStatusHost): { main: string; paths: ReadonlySet<string> } | undefined {
+  if (!existsSync(join(worktreePath, ".git"))) return undefined; // no checkout git can pin: the gate judges every path
+  const mergeHead = host.hostWorktreeGitResult(worktreePath, ["rev-parse", "--verify", "MERGE_HEAD"]);
+  const status = mergeHead.status === 0 ? scopeWorktreeStatus(worktreePath, host) : undefined;
+  const main = mergeHead.stdout.trim();
+  return status?.status === 0 ? { main, paths: protectedPathsStagedFromMain(worktreePath, status.stdout, main, isGateJudgedPath, host) } : undefined;
+}
+
 function resolvedScopeRepair(
   worktreePath: string, paths: readonly string[], protectedPath: (path: string) => boolean,
   host: ScopeStatusHost, scopeRecovery?: ScopeMergeRecovery,
@@ -4548,9 +4557,12 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       const persisted = (deps.ledgerLines ?? (() => readLedgerLines(deps.ledgerPath)))();
       const ledger = [...persisted.filter(row => !roundRows.some(local => row.step === local.step &&
         row.round_id === local.round_id && row.head_sha === local.head_sha && row.strike === local.strike)), ...roundRows];
-      const site = retriggers >= retriggerCap ? "fix-retrigger" : "fix-strike";
       const conflictConsultation = currentMergeConflict !== undefined && !judgeIsStandIn;
       const headSha = conflictConsultation ? currentPinnedSha ?? review.headSha : review.headSha;
+      // W1-T17466: a refusal repeated at this head is the judge's parked reason here, as at the sweep's refused-twice site.
+      const refusedTwice = consecutiveMergeRefusalReasons.length === 0
+        ? fixRoundTally(ledger, opts.taskId, headSha).repeatedRefusal : undefined;
+      const site = refusedTwice !== undefined ? "refused-twice" : retriggers >= retriggerCap ? "fix-retrigger" : "fix-strike";
       const currentRed = currentMergeConflict !== undefined
         ? (conflictedFilePaths(currentMergeConflict) ?? []).map(path => `conflict:${path}`)
         : noReviewYet ? (currentCiFailures ?? []).map(f => f.name)
@@ -4567,7 +4579,8 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
             strikeRegimeForDispatch(review.criteria), review.headSha)),
           operatorAnswer: opts.constraint, formerCeiling: retriggers >= retriggerCap ? retriggerCap : opts.strikeCap,
           parkedReason: consecutiveMergeRefusalReasons.length > 0
-            ? `Consecutive merge refusals:\n${consecutiveMergeRefusalReasons.join("\n")}` : progressRoundReason }, readHostedProofs, readProgressHistory);
+            ? `Consecutive merge refusals:\n${consecutiveMergeRefusalReasons.join("\n")}`
+            : refusedTwice !== undefined ? `refused-twice: ${refusedTwice}` : progressRoundReason }, readHostedProofs, readProgressHistory);
         // W1-T15386: a refused answer is asked again in this pass instead of handing the round off until the next one.
         const judged = await resolveFixProgress(input, persisted,
           { judge: progressJudge, firstRound: true, reviewInputDigest: progressReviewInputDigest,
@@ -4639,6 +4652,20 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       priceRound(persisted, ledger, typeof judged?.site === "string" ? judged.site : "fix-strike",
         currentMergeConflict !== undefined ? currentPinnedSha ?? review.headSha : review.headSha,
         conflictRed, judgmentLink, opts.progressDecision.verdict);
+    }
+    // W1-T17466: this run's newest round was refused for a reason an earlier round at this head was refused for, and
+    // the progress judge ruled between them. Another round would meet the same refusal, so the run stands down.
+    const refusalHead = currentMergeConflict !== undefined ? currentPinnedSha ?? review.headSha : review.headSha;
+    if (roundRows.some(row => row.step === "fix.commit_refused" && row.head_sha === refusalHead)) {
+      const recurred = refusalRecurredAfterRuling([...loopLedgerRows.filter(row => !roundRows.some(local => row.step === local.step &&
+        row.round_id === local.round_id && row.head_sha === local.head_sha && row.strike === local.strike)), ...roundRows],
+      opts.taskId, prNumber, refusalHead);
+      if (recurred !== undefined) {
+        const reason = repeatedFixRefusalReason(recurred);
+        deps.log("fix.stood_down", { site: "rung.refused_twice", pr_number: prNumber, head_sha: refusalHead, reason });
+        deps.say(`fix rung: standing down — ${reason}: ${opts.prUrl}`);
+        return finish({ outcome: "stood_down", review, strikes, retriggers, reason, standDownReason: reason });
+      }
     }
 
     // Repair acceptance-author-gate metadata before any commit or strike (W1-T2272). The
@@ -6069,7 +6096,10 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       if (status.status === 0) protectedScopeMerge = { main: conflictRepairMainSha,
         paths: protectedPathsStagedFromMain(opts.worktreePath, status.stdout, conflictRepairMainSha, protectedScopePath, host) };
     }
-    gateMainCarried = protectedScopeMerge;
+    // W1-T17487: HEAD stays the PR head while an ordinary conflict round's merge is in progress, so the gate's round diff
+    // carries main's own edits too; a scope-amendment repair keeps its own carry unchanged.
+    gateMainCarried = conflictRepairMainSha !== undefined ? protectedScopeMerge
+      : merged?.started ? conflictMergeMainCarried(opts.worktreePath, host) : undefined;
     const workerHeadReflogBefore = host.readWorktreeHeadReflog(opts.worktreePath);
     // W1-T4458 (ii): this round's own starting head; whatever lands ahead of it is this round's work.
     let roundStartSha: string | undefined;

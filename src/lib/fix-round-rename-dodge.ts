@@ -4,6 +4,7 @@ import { join, matchesGlob } from "node:path";
 import { parse, tokenizer, tokTypes, type AnyNode, type Pattern, type Program } from "acorn";
 import { createScanner, SyntaxKind } from "typescript/unstable/ast";
 import { CST, Parser } from "yaml";
+import { declaredRemedySwap } from "./census-remedy-swaps.js";
 import { hostWorktreeGitAsync, WorktreePointerRefusedError } from "./worktree-git.js";
 
 /** `localTo` is set only when OLD was a function-local name wherever it was renamed: the repo paths of those files. */
@@ -880,6 +881,19 @@ function readerNamesPath(path: string, source: string, repoPaths: readonly strin
   return false;
 }
 
+/**
+ * Whether `old` → `next` is a swap a census prescribes and the round's tree still exports both functions in the
+ * declaring module, so every unchanged reader of `old` still reads its definition.
+ */
+async function remedySwapStands(old: string, next: string, readFile: RenameDodgeInput["readFile"]): Promise<boolean> {
+  const swap = declaredRemedySwap(old, next);
+  if (!swap) return false;
+  let source: string;
+  try { source = await readFile(swap.definedIn); }
+  catch (error) { return false; /* An unreadable module cannot show the definitions still stand, so the refusal keeps. */ }
+  return [swap.from, swap.to].every((name) => new RegExp(`^export (?:async )?function ${escapeRegex(name)}\\(`, "m").test(source));
+}
+
 export async function renameDodgeRefusal({ pairs, bindingRewrites = [], changedPaths, readFile, listReaders }: RenameDodgeInput): Promise<string | undefined> {
   const locations = new Map<string, Array<{ at: string; source: string; path: string }>>();
   const refusals: string[] = [];
@@ -898,7 +912,9 @@ export async function renameDodgeRefusal({ pairs, bindingRewrites = [], changedP
     }
     // A module specifier reaches exports, while a text path or subject marker can reach function locals.
     const reaching = localTo ? readers.filter(({ path, source }) => readerNamesPath(path, source, localTo)) : readers;
-    if (reaching.length > 0) refusals.push(`${old} → ${next} leaves an unchanged reader at ${reaching.map(({ at }) => at).join(", ")}`);
+    if (reaching.length > 0 && !await remedySwapStands(old, next, readFile)) {
+      refusals.push(`${old} → ${next} leaves an unchanged reader at ${reaching.map(({ at }) => at).join(", ")}`);
+    }
   }
   for (const rewrite of bindingRewrites) {
     const names = rewrite.old.split(/\??\./);
