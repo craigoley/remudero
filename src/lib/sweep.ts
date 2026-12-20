@@ -17143,6 +17143,8 @@ export { distanceRefreshCause, REFRESH_RELEVANT_BASE_PATHS, type BaseChangedFile
 export const MERGEABLE_PLAN_PR_REASON =
   "review success, required checks green — a plan PR is never armed (W1-T5615): merging directly";
 
+export const PLAN_MERGE_DEFERRED_STEP = "sweep.plan_merge.deferred";
+
 function dependabotRouted(pr: OpenPrView, facts: DispositionFacts | undefined): boolean {
   return pr.isDependabot === true && facts?.dependabotReviewRouted === true;
 }
@@ -38486,7 +38488,8 @@ async function runSweepLightPassCore(
   // its light pass and the restart drain stops at that row, so a pass must end, with one merge still running, inside it.
   const passIntervalBudgetMs = measuredIntervalMs === undefined ? undefined
     : Math.min(measuredIntervalMs, Math.floor((policy.sweepWallClockBoundMs ?? POLICY_SWEEP_WALL_CLOCK_BOUND_MS) / 2));
-  const availablePlanMerges = lightPassPlanMergeOwner !== undefined
+  const planMergeClaimHeldElsewhere = lightPassPlanMergeOwner !== undefined;
+  const availablePlanMerges = planMergeClaimHeldElsewhere
     ? []
     : selectLightPassPlanMerges(openPrs, policy, now, selectionLedgerLines, passIntervalBudgetMs !== undefined);
   // Without enough measured cadence, selection already admits at most the first never-held PR
@@ -38785,6 +38788,31 @@ async function runSweepLightPassCore(
         scopedDeps.standDownReasonFor = (d) => d === "mergeable"
           ? planMergeStopReason(undefined, false) ?? "measured plan-merge budget did not admit this PR in the current pass"
           : laneReason?.(d);
+      }
+      if (pr.isPlanFiling === true) {
+        const arm = scopedDeps.arm;
+        const attemptedHeads = new Set<string>();
+        scopedDeps.arm = (...args) => {
+          attemptedHeads.add(args[0].headSha);
+          return arm(...args);
+        };
+        const append = scopedDeps.appendLine ?? appendLedger;
+        const deferredHeads = new Set<unknown>();
+        scopedDeps.appendLine = (path, line) => {
+          append(path, line);
+          if (deps.dryRun || line.step !== "sweep.disposed" || line.pr_number !== pr.prNumber || line.disposition !== "mergeable" ||
+              attemptedHeads.has(String(line.head_sha)) || deferredHeads.has(line.head_sha)) return;
+          deferredHeads.add(line.head_sha);
+          // Keep the disposition's own guard or budget decision; selection facts explain a missing turn.
+          const selectionReason = pr.mergeState === undefined && pr.mergeable !== true ? "mergeability unread this pass"
+            : planMergeTurn !== undefined ? undefined
+            : planMergeClaimHeldElsewhere ? "claim held by another owner" : "not selected this pass";
+          const stop = line.stand_down_reason ?? line.action_error ?? "no plan merge attempt this pass";
+          append(path, { run_id: deps.runId, task_id: line.task_id, step: PLAN_MERGE_DEFERRED_STEP,
+            pr_number: line.pr_number, head_sha: line.head_sha,
+            pass_id: passId, light_pass_scope: passScope,
+            reason: selectionReason === undefined ? String(stop) : `${selectionReason}: ${stop}` });
+        };
       }
       // W1-T9743: every admitted review is detached, plan filings too — the ticker awaits this pass.
       if (releases.has(pr.prNumber)) {
