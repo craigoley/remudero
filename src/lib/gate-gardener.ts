@@ -1120,7 +1120,12 @@ function applyDefuseActions(ws: GardenCheckout, actions: GateGardenAction[], dep
   // W1-T12221: the daemon's checkout lands awaited, so the rows follow the PR url, never a promise or a wait.
   const filed = (result: GardenLandResult): string | undefined => {
     const url = landedPrUrl(result, "gate gardener");
-    if (url) for (const a of actions) {
+    const carried = new Set(paths);
+    if (typeof result === "object" && result !== null && "refused" in result) {
+      for (const refusal of result.refused ?? []) carried.delete(refusal.path);
+    }
+    if (url) for (const [index, a] of actions.entries()) {
+      if (!carried.has(paths[index]!)) continue;
       if (a.edit.kind === "defuse") deps.log("gate_garden.defuse_filed", defuseEvidence(a.edit.finding, a.edit.leadDays));
       if (a.edit.kind === "false-positive") deps.log("gate.false_positive_filed", { gate: a.edit.rule.gate, recognizer: a.file, classification: a.edit.classification });
       if (a.edit.kind === "compress") deps.log("gate_garden.comment_compression_filed", { file: a.edit.finding.file, observed_comments: a.edit.finding.comments, priority: 1, origin: a.target });
