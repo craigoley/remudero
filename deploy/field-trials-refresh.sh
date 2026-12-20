@@ -167,6 +167,11 @@ SCRIPT_BLOB="$( { printf 'blob %s\0' "$(wc -c < "$0" | tr -d '[:space:]')"; cat 
 REFRESH_ARG=(--refresh-step "routing-review=$ROUTING_EXIT" --refresh-step "case-files=$CASE_EXIT" --refresh-script-blob "$SCRIPT_BLOB")
 collect_snapshot() {
 registry_shadow_observe field-trials core craigoley/remudero host "$CORE"
+# W1-T14538: the weekly site pass reads its checkout root and the two peer ledgers (container paths, the
+# mounts below) from the private output directory, which the container sees as its --out-dir. Only the
+# networked pass below hands them over; a stale handoff never reaches the offline fallback.
+WEEKLY_SITE_INPUT="$PRIVATE_OUT/field-trials-weekly-site-input"
+rm -f "$WEEKLY_SITE_INPUT"
 if (( CREDENTIAL_EXIT != 0 )); then
   if (( ${#CONSENT_MOUNT[@]} > 0 )); then
     echo "field-trials-refresh: a consent override outside the core state cannot reach the offline fallback; release withheld" >&2
@@ -177,6 +182,9 @@ if (( CREDENTIAL_EXIT != 0 )); then
     ${CASE_ARG[@]+"${CASE_ARG[@]}"} ${CONSENT_EXEC_ARG[@]+"${CONSENT_EXEC_ARG[@]}"} "${REFRESH_ARG[@]}"
   return $?
 fi
+if ! (set -C; printf '%s\n' /tmp/field-trials-site-aggregates /field-trials/site /field-trials/console > "$WEEKLY_SITE_INPUT"); then
+  echo "field-trials-refresh: could not pass weekly site inputs" >&2
+fi
 docker run --rm --network host --volumes-from remudero-daemon \
   --mount "type=bind,src=$SITE/state,dst=/field-trials/site,readonly" \
   --mount "type=bind,src=$CONSOLE/state,dst=/field-trials/console,readonly" \
@@ -184,9 +192,7 @@ docker run --rm --network host --volumes-from remudero-daemon \
   --env "GH_APP_ID=$APP_ID" --env "GH_APP_INSTALLATION_ID=$INSTALLATION_ID" \
   --env "GH_APP_PRIVATE_KEY_PATH=$KEY_PATH" \
   --workdir /home/node/Remudero/daemon-install --entrypoint /bin/sh "$IMAGE" \
-  -c 'umask 077; (set -C; printf "%s\n" "$1" "$2" "$3" > "${TMPDIR:-/tmp}/field-trials-weekly-site-input") || printf "%s\n" "field-trials-refresh: could not pass weekly site inputs" >&2; shift 3; exec "$@"' \
-  field-trials-refresh /tmp/field-trials-site-aggregates /field-trials/site /field-trials/console \
-  /home/node/Remudero/daemon-install/bin/rmd field-trials \
+  -c 'umask 077; exec "$@"' field-trials-refresh /home/node/Remudero/daemon-install/bin/rmd field-trials \
   --source core=craigoley/remudero --source site=craigoley/remudero-site --source console=craigoley/remudero-console \
   --ledger core=/home/node/Remudero/state --ledger site=/field-trials/site --ledger console=/field-trials/console \
   --out-dir /home/node/Remudero/state/field-trials \

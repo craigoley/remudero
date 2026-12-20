@@ -108,7 +108,7 @@ function fixture(t: TestContext) {
       cpSync(main, dir, { recursive: true });
       return { baseSha: "base-commit", baseTree: "base-tree" };
     },
-    spawn: (file, args, opts) => {
+    run: async (file, args, opts) => {
       if (file === "npm") return { status: 0, stdout: "", stderr: "" };
       const result = spawnSync(file, args, { ...opts, encoding: "utf8" });
       return { status: result.status, stdout: result.stdout ?? "", stderr: result.stderr ?? "" };
@@ -260,7 +260,7 @@ test("the host wrapper supplies the weekly checkout and both peer ledgers to the
   writeFileSync(registry, ledgers.map(([label, path]) => `  ${label}:\n    state_dir: ${path}\n`).join(""));
   const bin = join(f.root, "bin");
   mkdirSync(bin);
-  // Run the container's real shell handoff and substitute the recorder for the collector.
+  // Run the real host wrapper, including its handoff file, and substitute the recorder for the collector.
   writeFileSync(join(bin, "docker"), `#!/bin/bash
 case "$1" in
   inspect) echo test-image; exit 0 ;;
@@ -271,12 +271,13 @@ while [[ "$#" -gt 0 && "$1" != -c ]]; do shift; done
 shift
 launch="$1"
 shift
-exec /bin/sh -c "$launch" "$1" "$2" "$3" "$4" "$TEST_NODE" --import tsx --input-type=module -e '
+# The host wrote the weekly inputs into TEST_OUT, the private directory the container sees as its --out-dir.
+exec /bin/sh -c "$launch" "$1" "$TEST_NODE" --import tsx --input-type=module -e '
   import assert from "node:assert/strict";
   import { readFileSync } from "node:fs";
   import { join } from "node:path";
   import { recordFieldTrialsRefresh, parseRefreshSteps } from "#src/lib/field-trials-refresh.js";
-  assert.equal(readFileSync(join(process.env.TMPDIR, "field-trials-weekly-site-input"), "utf8"),
+  assert.equal(readFileSync(join(process.env.TEST_OUT, "field-trials-weekly-site-input"), "utf8"),
     "/tmp/field-trials-site-aggregates\\n/field-trials/site\\n/field-trials/console\\n");
   recordFieldTrialsRefresh({ outDir: process.env.TEST_OUT, ledgerPath: process.env.TEST_LEDGER,
     asOf: "${now}", snapshotAsOf: "${now}", scriptBlob: "a".repeat(40),

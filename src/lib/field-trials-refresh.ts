@@ -1,7 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { closeSync, constants, fstatSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { appendLedger } from "./ledger.js";
@@ -73,10 +72,10 @@ interface WeeklySiteRefresh {
   run?: typeof runWeeklySiteRefresh;
 }
 
-function readWeeklySitePaths(): WeeklySitePaths | undefined {
+function readWeeklySitePaths(inputPath: string): WeeklySitePaths | undefined {
   let file: number;
   try {
-    file = openSync(join(tmpdir(), "field-trials-weekly-site-input"), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    file = openSync(inputPath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
     throw error;
@@ -90,6 +89,7 @@ function readWeeklySitePaths(): WeeklySitePaths | undefined {
     text = readFileSync(file, "utf8");
   } finally {
     closeSync(file);
+    rmSync(inputPath, { force: true });
   }
   const [checkoutRoot, siteLedger, consoleLedger, ...extra] = text.trimEnd().split("\n");
   if (!checkoutRoot || !siteLedger || !consoleLedger || extra.length > 0
@@ -127,7 +127,7 @@ export function recordFieldTrialsRefresh(input: { outDir: string; ledgerPath: st
     snapshotOk: input.snapshotAsOf !== null && input.steps.some(step => step.name === "snapshot" && step.state === "ok") });
   if (plan) {
     try {
-      const paths = weekly.paths ?? readWeeklySitePaths();
+      const paths = weekly.paths ?? readWeeklySitePaths(join(input.outDir, "field-trials-weekly-site-input"));
       if (paths) {
         result.siteAggregates = (weekly.run ?? runWeeklySiteRefresh)({
           ...paths, week: plan.week, nowIso: input.asOf, coreLedger: dirname(input.ledgerPath),
