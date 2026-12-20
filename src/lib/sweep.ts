@@ -21032,6 +21032,10 @@ export interface SweepDeps {
    *  seed is untouched — only the `await` moves into {@link drainDetachedSweepActions}. NOT AN
    *  ADMISSION CHANGE. A freshness early end awaits this pass's begun fixes before returning. */
   detachFixWait?: boolean;
+  /** A light pass never waits for a base-reproduction probe: an unprobed main sha starts the probe detached, this pass
+   *  stands that pull request down with no fix dispatched and no strike spent, and a later pass acts on the verdict the
+   *  probe wrote to the ledger. The probe queue is host-wide and serial, so awaiting it held a whole batch 20-40 min. */
+  detachBaseProbe?: boolean;
   /** W1-T5491: the light pass owns this review promise and releases its reservation on settlement. The daemon's
    *  full pass sets it too: it then waits for each review's disposition row, never for the review, and pulls the next. */
   detachReviewWait?: (work: Promise<void>) => void;
@@ -24806,6 +24810,13 @@ export async function abandonDetachedSweepAction(descriptor: DetachedSweepAction
 /** W1-T2379: hand a started action to {@link detachedSweepActions} so the caller need not await it.
  *  The stored promise is already settled-safe — its rejection is caught here — so a drain can never
  *  itself reject. */
+/** The base-reproduction probes a light pass started and has not seen settle, keyed by main sha and test files, so a
+ *  pass that comes back before the verdict waits again instead of queueing the same probe twice. */
+const baseProbesInFlight = new Map<string, Promise<unknown>>();
+const baseProbeFlightKey = (mainSha: string, files: readonly string[]) => `${mainSha}\n${[...files].sort().join("\n")}`;
+/** The stand-down a light pass writes while its pull request's base-reproduction probe runs detached. */
+export const BASE_PROBE_RUNNING_REASON = "base reproduction running";
+
 export function detachSweepAction(
   work: Promise<unknown> | ((onPhase: DetachedFixPhaseObserver) => Promise<unknown>),
   action: Omit<DetachedSweepActionRegistration, "startedAtMs" | "phase"> & { phase?: DetachedFixPhase; startedAtMs?: number },
@@ -28756,7 +28767,8 @@ async function runSweepPinned(
         stalledFiles.some(file => !reproductionCache.has(probeCacheKey(mainTipSha, file)))) {
       if (deps.reproduceFailingTestsOnMain) {
         const probe = await probeMain(pr, stalledFiles, mainTipSha, deps.reproduceFailingTestsOnMain);
-        if (probe.verdict === "unrunnable" || probe.files.some(file => file.outcome === "unrunnable")) {
+        if (probe === undefined) diagnoses.push(`main reproduction running at ${mainTipSha}`);
+        else if (probe.verdict === "unrunnable" || probe.files.some(file => file.outcome === "unrunnable")) {
           const reason = probe.setup_error ?? probe.reason ??
             probe.files.filter(file => file.outcome === "unrunnable").map(file => file.reason ?? "probe returned no outcome").join("; ");
           diagnoses.push(`main reproduction unrunnable (${boundedBaseProbeReason(reason)})`);
@@ -29454,9 +29466,35 @@ async function runSweepPinned(
       ...(verdict === "reproduced" ? { state: "red", failing_suites: [...suites] } : { state: "green", suites: [...suites] }),
       pr_number: pr.prNumber, head_sha: pr.headSha });
   };
+  // A light pass starts an unprobed main's probe and returns undefined: the verdict lands in the ledger for a later pass.
   const probeMain = async (pr: OpenPrView, reproductionFiles: readonly string[], mainSha: string,
     reproduce: NonNullable<SweepDeps["reproduceFailingTestsOnMain"]>) => {
     const missing = reproductionFiles.filter((file) => !reproductionCache.has(probeCacheKey(mainSha, file)));
+    if (deps.detachBaseProbe === true && missing.length > 0 && reproductionFiles.length <= BASE_REPRODUCTION_MAX_FILES) {
+      const flightKey = baseProbeFlightKey(mainSha, missing);
+      type ProbeRow = Awaited<ReturnType<typeof probeMainNow>>;
+      let work = baseProbesInFlight.get(flightKey) as Promise<ProbeRow | undefined> | undefined;
+      if (work === undefined) {
+        const started = probeMainNow(pr, reproductionFiles, missing, mainSha, reproduce);
+        work = started.then((row): ProbeRow | undefined => row, (error: unknown) => {
+          deps.log?.("sweep.base_reproduction.queue_failed", { pr_number: pr.prNumber, head_sha: pr.headSha, main_sha: mainSha,
+            reason: boundedBaseProbeReason(error) });
+          return undefined;
+        });
+        baseProbesInFlight.set(flightKey, work);
+        const settledWork = work;
+        void settledWork.then(() => { if (baseProbesInFlight.get(flightKey) === settledWork) baseProbesInFlight.delete(flightKey); });
+        detachSweepAction(settledWork, { actionKind: "light-pass-action", taskId: pr.taskId ?? `PR-${pr.prNumber}` });
+      }
+      // Not a time bound: a probe the host already answered (a cached file) settles before the next macrotask, and this
+      // pass acts on it as before; one that must build a tree and run tests is left running for a later pass.
+      const answered = await Promise.race([work.then((row) => ({ row })), new Promise<undefined>((resolve) => { setImmediate(() => resolve(undefined)); })]);
+      return answered?.row;
+    }
+    return probeMainNow(pr, reproductionFiles, missing, mainSha, reproduce);
+  };
+  const probeMainNow = async (pr: OpenPrView, reproductionFiles: readonly string[], missing: readonly string[], mainSha: string,
+    reproduce: NonNullable<SweepDeps["reproduceFailingTestsOnMain"]>) => {
     let probed: BaseProbeResult = [];
     try {
       if (reproductionFiles.length > BASE_REPRODUCTION_MAX_FILES) probed = Object.assign([], { reason: "too many test files" });
@@ -34500,6 +34538,12 @@ async function runSweepPinned(
               const reproductionFiles = baseReproductionFiles(ciFailuresForFix);
               if (reproductionFiles.length > 0 && mainTipSha !== undefined && deps.reproduceFailingTestsOnMain) {
                 const row = await probeMain(pr, reproductionFiles, mainTipSha, deps.reproduceFailingTestsOnMain);
+                if (row === undefined) {
+                  acted = false;
+                  const reason = `${BASE_PROBE_RUNNING_REASON} at main ${mainTipSha}: ${reproductionFiles.join(", ")} — no fix dispatched or strike spent`;
+                  if (!standDownForPriorRound(roundHold, reason)) standDownReason = reason;
+                  break;
+                }
                 const { verdict } = row;
                 const contradicted = verdict !== "clear" && reproductionFiles.every((file) => ciContradictedProbeFiles([...reproductionHistory, { ...row, step: "sweep.base_reproduction" }]).has(file));
                 // W1-T7848: what this probe saw of main's rule suites, the only observer rule-checks has on main.
@@ -38540,6 +38584,7 @@ async function runSweepLightPassCore(
               sharedMemoryPass: memoryPass,
               stuckStagePeers: openPrs,
               detachFixWait: true,
+              detachBaseProbe: true,
               repairAdmissionSurface: "light",
               repairAdmissionTelemetry: repairAdmission.snapshot,
               beforeLightReviewStart,
@@ -38552,6 +38597,7 @@ async function runSweepLightPassCore(
               sharedMemoryPass: memoryPass,
               stuckStagePeers: openPrs,
               detachFixWait: true,
+              detachBaseProbe: true,
               repairAdmissionSurface: "light",
               repairAdmissionTelemetry: repairAdmission.snapshot,
               selectAdaptiveReviewWidth: undefined,
