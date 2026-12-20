@@ -1115,7 +1115,6 @@
     "sweep.fix.uncreditable_head",
     "sweep.fix.uncreditable_head_escalated",
     "sweep.fold_debt_pull.error",
-    "sweep.full_prelude",
     "sweep.garden_record.read_failed",
     "sweep.head_contract_refresh.unreadable",
     "sweep.head_moved",
