@@ -7047,6 +7047,7 @@ export async function runDaemon(
     };
   };
   const opsDispatchContexts = new WeakMap<Plan, OpsDispatchContext>();
+  let lastComposedOpsPlan: Plan | undefined;
   let lastOpsDispatchHold: string | undefined;
   let opsPendingHold: { sinceMs: number; reported?: "wait" | "expired" } | undefined;
   // W1-T14532: when this process last launched a move tick, and when it last said a tick was still in flight.
@@ -7169,6 +7170,7 @@ export async function runDaemon(
     noteOpsTaskHolds(composition.held);
     opsDispatchContexts.set(composition.plan, { publicPlan: primary, publicCommit: judged.publicCommit,
       source: judged.source, opsIds: composition.secondaryIds });
+    lastComposedOpsPlan = composition.plan;
     return { plan: composition.plan, observation };
   };
   /** W1-T14584: the hold a dispatch tick hands its janitor tick, read fresh from the cached ops snapshot against `primary`:
@@ -9763,6 +9765,8 @@ export async function runDaemon(
     }
     cyclesEntered++;
     const batchOpsPendingHold = opsPendingHold;
+    // A held capture changes dispatch availability, not the contract the operator approved.
+    const releasePlanForBatch = lastOpsDispatchHold === undefined ? planForBatch : lastComposedOpsPlan ?? planForBatch;
     startOpsPullRequestWatch();
     cycleStage("refresh_merged");
     let isMerged = deps.refreshMergedAsync ? await held("refresh_merged_async", deps.refreshMergedAsync(planForBatch)) : deps.refreshMerged(planForBatch);
@@ -10370,7 +10374,7 @@ export async function runDaemon(
           const options: NextRunnableOpts = {
             targetRepo: deps.targetRepo,
             inputAnswer: deps.taskInputAnswer,
-            releasedIds: resolveReleases(deps, planForBatch).ids,
+            releasedIds: resolveReleases(deps, releasePlanForBatch).ids,
             isOpenPr: deps.isOpenPr,
             isCreditIndeterminate: headroomCreditProbe,
             isIndeterminate: deps.isIndeterminate,
@@ -10476,7 +10480,7 @@ export async function runDaemon(
     const readTickLedger = deps.readLedgerLines;
     const tickReleases = tickTiming.probe("resolveReleases", () => resolveReleases({
       readDurableReleases: deps.readDurableReleases, readLedgerLines: readTickLedger && (() => (tickLedgerLines = readTickLedger())),
-    }, planForBatch));
+    }, releasePlanForBatch));
     if (tickLedgerLines !== undefined) {
       const lines = tickLedgerLines;
       indexStarvationLedger(lines, starvationLedger);

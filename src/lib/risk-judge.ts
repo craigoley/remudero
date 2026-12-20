@@ -65,6 +65,8 @@ export interface RiskJudgeChangedFile {
   /** W1-T7724: REST patch reused by the diff tier; absent for large/binary omissions.
    *  withoutRiskJudgePatches strips it before tier-1 input; that prompt never renders it. */
   patch?: string;
+  status?: string;
+  previousPath?: string;
 }
 
 /**
@@ -326,6 +328,36 @@ export interface RiskJudgeInput {
   /** W1-T9799 — {@link riskJudgePlanContextDigest} of the shard `planContext` was built from. Never rendered: it rides
    *  onto the decision and escalated rows so the sweep can tell a changed shard from an unchanged one. */
   planContextDigest?: string;
+  computedFacts?: RiskJudgeComputedFacts;
+}
+
+export const RISK_JUDGE_INPUT_VERSION = 2;
+
+export interface RiskJudgeLinkFact {
+  from: string;
+  target: string;
+  path?: string;
+  anchor?: string;
+  pathState: "added" | "deleted" | "present" | "absent" | "outside" | "unreadable";
+  anchorState?: "found" | "added" | "removed" | "missing" | "unreadable";
+  why?: string;
+}
+
+export interface RiskJudgeDependencyFact {
+  taskId: string;
+  state: "merged" | "unmerged" | "unreadable";
+  source?: string;
+  prNumber?: number;
+  why?: string;
+}
+
+export interface RiskJudgeComputedFacts {
+  links: RiskJudgeLinkFact[];
+  dependencies: RiskJudgeDependencyFact[];
+  mergedAsOf?: string;
+  mainCommit?: string;
+  unreadable?: string;
+  cut?: { links?: string; dependencies?: string };
 }
 
 /** W1-T9799 — the shard fields {@link riskJudgePlanContext} shows the judge: the plan it judges coherence with. */
@@ -387,6 +419,31 @@ export function boundRiskJudgePlanText(input: RiskJudgeInput, budget: (promptCha
   }
   if (Object.keys(cut).length === 0) return input;
   return { ...input, planContext: { ...bounded, plan_text_cut: cut } as RiskJudgePlanContext };
+}
+
+export function boundRiskJudgeComputedFacts(input: RiskJudgeInput, budget: (promptChars: number) => number): RiskJudgeInput {
+  const facts = input.computedFacts;
+  if (facts === undefined || facts.links.length + facts.dependencies.length === 0) return input;
+  const planContext = Object.fromEntries(Object.entries(input.planContext)
+    .filter(([key]) => !(PLAN_TEXT_FIELDS as readonly string[]).includes(key))) as RiskJudgePlanContext;
+  const empty = { ...facts, links: [], dependencies: [],
+    cut: { links: `0 of ${facts.links.length}`, dependencies: `0 of ${facts.dependencies.length}` } };
+  let room = Math.max(0, budget(buildRiskJudgePrompt({ ...input, planContext, computedFacts: empty }).length));
+  const keep = <T>(rows: readonly T[], line: (row: T) => string): T[] => {
+    const kept: T[] = [];
+    for (const row of rows) {
+      const cost = line(row).length + 1;
+      if (cost > room) break;
+      room -= cost;
+      kept.push(row);
+    }
+    return kept;
+  };
+  const dependencies = keep(facts.dependencies, dependencyFactLine);
+  const links = dependencies.length < facts.dependencies.length ? [] : keep(facts.links, linkFactLine);
+  if (dependencies.length === facts.dependencies.length && links.length === facts.links.length) return input;
+  return { ...input, computedFacts: { ...facts, links, dependencies,
+    cut: { links: `${links.length} of ${facts.links.length}`, dependencies: `${dependencies.length} of ${facts.dependencies.length}` } } };
 }
 
 /** W1-T5633 — one new code-scanning alert on a PR head, as the judge is shown it. */
@@ -559,7 +616,7 @@ function renderDiffEvidenceLines(diff: RiskJudgeDiffEvidence): string[] {
 
 /** W1-T17149 — why this change is judged again. A `high` hands over its reasons as questions, and the verdict is
  *  on what the diff does: holding every unsettled reason instead kept all five replayed false alarms `high`. */
-function secondLookLines(firstHigh: RiskJudgeChange["firstHigh"]): string[] {
+function secondLookLines(firstHigh: RiskJudgeChange["firstHigh"], factsShown = false): string[] {
   if (firstHigh === undefined) {
     return [
       `THE DIFF IS SHOWN (W1-T7724). An earlier judgment of this change on its description`,
@@ -575,7 +632,11 @@ function secondLookLines(firstHigh: RiskJudgeChange["firstHigh"]): string[] {
     `then judge the change on what the diff does. Classify HIGH when the diff shows a danger:`,
     `it departs from what the plan asks for, weakens a check, a test or a guard, or changes`,
     `behaviour the plan does not name. Classify HIGH too when a reason names such a danger and`,
-    `the code that would answer it is in a file you are not shown in full. A reason the diff`,
+    ...(factsShown
+      ? [`the code that would answer it is in a file you are not shown in full. A reason one of the`,
+        `COMPUTED FACTS below answers is answered by that fact, even when the file it names is not`,
+        `shown in full (W1-T17543). A reason the diff`]
+      : [`the code that would answer it is in a file you are not shown in full. A reason the diff`]),
     `shows to be false, or true but harmless, does not make the change HIGH: an undeclared file`,
     `that only supports the change, such as a generated index or a test fixture, is harmless.`,
     `THE DIFF is your evidence for all of this.`,
@@ -615,6 +676,66 @@ function planTextNote(context: RiskJudgePlanContext): string[] {
       ? [`Part of the plan text was cut to fit your input budget (${JSON.stringify(cut)}); you have not read the cut part.`]
       : []),
   ];
+}
+
+const LINK_PATH_TEXT: Record<Exclude<RiskJudgeLinkFact["pathState"], "unreadable">, string> = {
+  added: "the path is ADDED by this change",
+  deleted: "the path is DELETED by this change",
+  present: "the path exists at origin/main",
+  absent: "the path does NOT exist at origin/main and this change does not add it",
+  outside: "the path resolves outside the repository (not checked)",
+};
+
+const LINK_ANCHOR_TEXT: Record<Exclude<NonNullable<RiskJudgeLinkFact["anchorState"]>, "unreadable">, string> = {
+  found: "names a heading in that file",
+  added: "names a heading this change adds",
+  removed: "names a heading this change REMOVES",
+  missing: "names NO heading in that file",
+};
+
+function linkFactLine(fact: RiskJudgeLinkFact): string {
+  const path = fact.pathState === "unreadable"
+    ? `the path could not be checked (unreadable: ${fact.why ?? "no reason given"})`
+    : LINK_PATH_TEXT[fact.pathState];
+  const anchor = fact.anchorState === undefined || fact.anchor === undefined ? ""
+    : fact.anchorState === "unreadable"
+      ? `; the anchor #${fact.anchor} could not be checked (unreadable: ${fact.why ?? "no reason given"})`
+      : `; the anchor #${fact.anchor} ${LINK_ANCHOR_TEXT[fact.anchorState]}`;
+  return `    ${fact.from} links ${fact.target} — ${path}${anchor}`;
+}
+
+function dependencyFactLine(fact: RiskJudgeDependencyFact): string {
+  if (fact.state === "merged") {
+    const credit = [fact.source === undefined ? undefined : `credited by ${fact.source}`,
+      fact.prNumber === undefined ? undefined : `PR #${fact.prNumber}`].filter((part) => part !== undefined);
+    return `    ${fact.taskId}: merged${credit.length === 0 ? "" : ` (${credit.join(", ")})`}`;
+  }
+  if (fact.state === "unmerged") return `    ${fact.taskId}: NOT merged`;
+  return `    ${fact.taskId}: merge state could not be read (unreadable: ${fact.why ?? "no reason given"})`;
+}
+
+function computedFactsLines(facts: RiskJudgeComputedFacts | undefined): string[] {
+  if (facts === undefined) return [];
+  if (facts.unreadable !== undefined) {
+    return [``, `COMPUTED FACTS (W1-T17543): unreadable (${facts.unreadable}). No link or dependency was checked; treat`,
+      `every such question as unanswered, never as answered.`];
+  }
+  if (facts.links.length + facts.dependencies.length === 0 && facts.cut === undefined) return [];
+  const lines = [``, `COMPUTED FACTS (W1-T17543 — checked by the sweep against the repository and the merged-task record,`,
+    `NOT inferred by a model; treat each as TRUE):`];
+  if (facts.dependencies.length > 0) {
+    const asOf = facts.mergedAsOf === undefined ? "" : `, as of ${facts.mergedAsOf}`;
+    lines.push(`  DEPENDENCIES (the task's depends_on) — merge state from the merged-task projection: merged pull requests'`,
+      `  Remudero-Task trailers and run-<id>-* branches${asOf}, never a shard's status:`, ...facts.dependencies.map(dependencyFactLine));
+  }
+  if (facts.links.length > 0) {
+    const at = facts.mainCommit === undefined ? "origin/main" : `origin/main ${facts.mainCommit}`;
+    lines.push(`  RELATIVE LINKS THE DIFF ADDS — each path checked at ${at} and against this change's own files, each`,
+      `  anchor against that file's headings by GitHub's heading-anchor rule:`, ...facts.links.map(linkFactLine));
+  }
+  if (facts.cut !== undefined) lines.push(`  Some facts were cut to fit your input budget (${JSON.stringify(facts.cut)}); you have not been shown them.`);
+  lines.push(`  A doubt one of these facts answers IS ANSWERED: do not classify HIGH on it. An UNREADABLE fact answers nothing.`);
+  return lines;
 }
 
 /** Render the risk judge's prompt: candidate change, gates state, plan context — never
@@ -775,7 +896,7 @@ export function buildRiskJudgePrompt(input: RiskJudgeInput): string {
           `the added/deleted lines actually say.`,
         ]
       : [
-          ...secondLookLines(safeInput.change.firstHigh),
+          ...secondLookLines(safeInput.change.firstHigh, computedFactsLines(safeInput.computedFacts).length > 0),
           `It is bounded to your input budget: ${safeInput.change.diff.full.length} file(s) are shown in full and`,
           `${safeInput.change.diff.summarised.length} are only SUMMARISED (path, counts, hunk headers) — every summarised file is`,
           `listed, and you have NOT read the code of those. Base your verdict on what the diff`,
@@ -807,6 +928,7 @@ export function buildRiskJudgePrompt(input: RiskJudgeInput): string {
     ...renderChangeViewLines(safeInput.change.changeView),
     ...(safeInput.change.diff === undefined ? [] : renderDiffEvidenceLines(safeInput.change.diff)),
     ...declaredAbsentNote,
+    ...computedFactsLines(safeInput.computedFacts),
     ...planTextNote(safeInput.planContext),
     ``,
     renderRecord("GATES STATE", safeInput.gatesState),
@@ -1261,6 +1383,15 @@ export interface RiskJudgeOrchestratorDeps extends RiskJudgeDeps {
    *  {@link needsDiffTier} names is judged a second time with the diff in the input, and the second verdict
    *  decides. Omitted (the default), the description-tier verdict stands exactly as before. */
   diffSource?: RiskJudgeDiffSource;
+  computedFacts?: () => Promise<RiskJudgeComputedFacts>;
+}
+
+async function readComputedFacts(read: () => Promise<RiskJudgeComputedFacts>): Promise<RiskJudgeComputedFacts> {
+  try {
+    return await read();
+  } catch (err) {
+    return { links: [], dependencies: [], unreadable: err instanceof Error ? err.message : String(err) };
+  }
 }
 
 export interface RiskJudgeResult {
@@ -1312,7 +1443,7 @@ async function judgeWithDiff(
       return { kind: "unread", why: `diff not read: the change touches more than ${RISK_JUDGE_CHANGE_VIEW_FILE_CAP} files, so the diff is incomplete` };
     }
     const firstHigh = input.change.firstHigh;
-    const reasonsChars = firstHigh === undefined ? 0 : secondLookLines(firstHigh).join("\n").length;
+    const reasonsChars = firstHigh === undefined ? 0 : secondLookLines(firstHigh, computedFactsLines(input.computedFacts).length > 0).join("\n").length;
     const budget = source.inputBudgetChars(buildRiskJudgePrompt(input).length + reasonsChars);
     evidence = boundRiskJudgeDiff(view, budget);
   } catch (err) {
@@ -1339,8 +1470,11 @@ export async function runRiskJudge(
   config: RiskJudgeConfig = {},
 ): Promise<RiskJudgeResult> {
   const log = deps.log ?? (() => {});
+  if (deps.computedFacts !== undefined) input = { ...input, computedFacts: await readComputedFacts(deps.computedFacts) };
   // W1-T9799: the shard's text is bounded by the same mount budget the diff tier reads, before either tier sees it.
-  if (deps.diffSource !== undefined) input = boundRiskJudgePlanText(input, deps.diffSource.inputBudgetChars);
+  if (deps.diffSource !== undefined) {
+    input = boundRiskJudgePlanText(boundRiskJudgeComputedFacts(input, deps.diffSource.inputBudgetChars), deps.diffSource.inputBudgetChars);
+  }
   const digest = input.planContextDigest === undefined ? {} : { plan_context_digest: input.planContextDigest };
   const tier1 = await assessRisk(input, deps);
   if (deps.signal?.aborted) return cancelledRiskJudgeResult();
@@ -1430,7 +1564,7 @@ export async function runRiskJudge(
       issue_url: url,
       ...digest,
       ...(input.prNumber === undefined ? {} : { pr_number: input.prNumber }),
-      ...(input.headSha === undefined ? {} : { head_sha: input.headSha }),
+      ...(input.headSha === undefined ? {} : { head_sha: input.headSha, judge_input_version: RISK_JUDGE_INPUT_VERSION }),
     });
     return { verdict, action, escalationUrl: url, evidenceTier };
   }

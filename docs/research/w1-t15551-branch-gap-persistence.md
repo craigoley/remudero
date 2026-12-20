@@ -104,3 +104,90 @@ window constrain conclusions from unmatched runs.
 research: Repeat against a complete live-host ledger union, including the
 nested superseded archive if it is an authoritative source, to close the
 seven unclassified run sequences and validate snapshot coverage.
+
+## Coverage manifest
+
+The authorized measurement uses the W1-T17559 staged rows and summary. I
+filtered by `ts` to the exact half-open window
+`[2026-12-02T02:04:14.993Z, 2026-12-16T02:04:14.993Z)`.
+
+| Summary field | Staged value |
+| --- | --- |
+| `windowStart` (inclusive) | `2026-11-20T18:43:01.535Z` |
+| `windowEnd` (exclusive) | `2026-12-20T18:43:01.535Z` |
+| `newestTs` among selected rows | `2026-12-20T18:26:42.456Z` |
+| `sourcesRead.live` | 1 |
+| `sourcesRead.plain` | 0 |
+| `sourcesRead.gzip` | 313 |
+| `unreadArchives` count | 0 |
+
+The staged totals come from `summary.byStep` after exact-line deduplication
+by the union reader. I reconciled those totals to the extract before filtering.
+
+| Step | Staged rows (`summary.byStep`) | Rows in the exact window |
+| --- | ---: | ---: |
+| `pr.open_refused` | 136 | 44 |
+| `verdict` | 1,351 | 495 |
+| `implement.preopen_gate` | 1,401 | 519 |
+| `implement.preopen_continued` | 340 | 166 |
+| **Total** | **3,228** | **1,224** |
+
+## Window coverage verdict
+
+**Covered within the authorized staged union.** The staged start precedes the
+target start, `newestTs` extends beyond the target end, and `unreadArchives`
+is empty. The reader counts successful reads by form and reports eligible
+archive read failures. The zero plain count alongside zero unread archives
+means no plain rotation was eligible for this scan. The manifest describes
+the scan's eligible sources. The coverage rule treats a staged start later
+than the target start, any unread archive, or zero reads for a form known to
+be present in the window as insufficient coverage and withholds classification.
+
+## Authorized union positive control
+
+The exact-window cohort selector recovered both rows for
+`W1-T15287-1796758470884` with `refusal_class=branch-gap`. Physical line 1451
+of the staged extract is `pr.open_refused` at `2026-12-08T21:07:17.109Z`.
+Line 1452 is the matching `verdict` with `stage=pr_open.refused` at
+`2026-12-08T21:07:18.967Z`. Both are inside the target window. The measurement
+requires both rows before using the extract.
+
+## Authorized union classification
+
+The 44 in-window `pr.open_refused` rows span all refusal classes. Filtering
+to `refusal_class=branch-gap` yields **13 refusal rows** and **13 matching
+terminal verdict rows** with `stage=pr_open.refused` across **13 distinct
+runs**. The join uses exact `run_id` and the matching refusal class.
+
+The initial gate is `implement.preopen_gate` without `after_repair`. An
+ordered repair sequence requires `implement.preopen_continued` with no
+`continued_by` field, followed by an `implement.preopen_gate` with
+`after_repair=true` before the refusal, all ordered by `ts` within the window.
+
+| Class | Runs | Count |
+| --- | --- | ---: |
+| Ordered after-repair gate passed | `W1-T13973-1796227038505`, `W1-T13973-1796249897800`, `W1-T13973-1796351063369` | 3 |
+| Ordered after-repair gate failed | `W1-T11060-1796351064109`, `W1-T13973-1796321427200` | 2 |
+| Ordered after-repair gate was unmeasured | `W1-T13119-1796436513374` | 1 |
+| Missing an ordered repair sequence | The seven runs below | 7 |
+
+The seven cases left unclassified by the backup still fall in the missing
+sequence class. Each has a matching refusal and terminal verdict. The line
+numbers below refer to supporting rows in the staged extract.
+
+| Run | Initial gate | Continuation present | Missing rows in the window |
+| --- | --- | --- | --- |
+| `W1-T13782-1796951079804` | Pass (1618) | None | Repair continuation and after-repair gate |
+| `W1-T14553-1796377285111` | Pass (1133) | Self-check (1138) | Repair continuation and after-repair gate |
+| `W1-T15287-1796758470884` | Pass (1450) | None | Repair continuation and after-repair gate |
+| `W1-T16028-1796405286868` | Unmeasured (1170) | Self-check (1173) | Repair continuation and after-repair gate |
+| `W1-T16028-1796433926967` | Unmeasured (1215) | Self-check (1217) | Repair continuation and after-repair gate |
+| `W1-T16175-1796551895224` | Unmeasured (1340) | Self-check (1342) | Repair continuation and after-repair gate |
+| `W1-T16449-1797378330439` | Unmeasured (2093) | Self-check (2095) | Repair continuation and after-repair gate |
+
+## Superseded store residual
+
+The union reader enumerates the top-level live ledger and eligible plain and
+gzip rotations. It did not read `ledger-superseded/`. The results establish
+coverage only for the staged union and support no completeness claim about
+that store or about repair events outside the target window.
