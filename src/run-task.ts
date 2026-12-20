@@ -1,5 +1,4 @@
 import { isImprovementBoundProposal, isReviewedImprovementDraft, runImprovementAction, type ImprovementPlanReceipt } from "./lib/improvement-thread.js";
-export { needsDraftBeforeApprove } from "./lib/inbox.js";
 import { compositionHoldEdge, findReleasePlanInCatalogs, findTaskInCatalogs, catalogTaskContract, opsFixTaskContextDigest, loadLocalReleasePlan, readVerifyHumanCadencePlan, type TaskLookupOptions } from "./lib/task-lookup.js";
 import type { OpsCatalogApi, OpsCatalogBoundsIo, OpsCatalogSnapshot } from "./lib/ops-catalog-source.js";
 import { catalogReferentPlan, readEscalationOpsSnapshot } from "./lib/escalation-referent.js";
@@ -1182,6 +1181,7 @@ import {
   type ShardWriteFs,
   writeApprovedSkillFile,
 } from "./lib/inbox.js";
+export { needsDraftBeforeApprove };
 import { declinedWithReceipts } from "./lib/inbox-verdict-receipts.js";
 import { draftAutofixOff } from "./lib/draft-repair.js";
 import { learnedBakeoffLimit, renderBakeoff, runInboxBakeoff, type BakeoffCandidate } from "./lib/inbox-bakeoff.js";
