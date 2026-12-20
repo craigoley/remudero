@@ -417,8 +417,9 @@ test("W1-T14993 criterion 3: a stale-proof drop of a citer also drops the unrese
   assert.deepEqual(copy.files.sort(), [shard("W1-T3")], "only the uncited record is copied");
 });
 
-test("W1-T14982 criterion 1: an open pull request that only edits code a record's files lists does not own it, and the record moves", async t => {
+test("W1-T14982 criterion 1: an open pull request for another task that only edits code a record's files lists does not own it, and the record moves", async t => {
   // OBSERVED 2026-11-26: unrelated open pull requests on shared files (src/lib/review.ts) pinned 30 open core records.
+  // W1-T14796: an overlap owns nothing only when the pull request names another task; an unattributed one still owns.
   const w = moveWorld(t, { "W1-T1": record("W1-T1", "  files:\n    - src/lib/moved-task-code.ts\n") });
   w.openPull("public", { head: "operator-fix-2", body: "fix: something else\n\nRemudero-Task: W1-T77", files: ["src/lib/moved-task-code.ts"] });
   w.openPull("public", { head: "run-W1-T77-1795000000000", body: "Remudero-Task: W1-T77", files: ["src/lib/moved-task-code.ts", shard("W1-T77")] });
