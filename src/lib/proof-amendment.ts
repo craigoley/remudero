@@ -1,3 +1,19 @@
+/* W1-T11038 record lookup at 16488a8327: no record with id W1-T11038 exists in
+ * plan/tasks.yaml or the tasks.d shard directory under plan/; the sole text hit is a citation
+ * in W1-T11097's rationale.
+ * Neither location therefore supplies a record whose files list a widen would edit.
+ * This lookup covers this checkout, not the separate ops catalog.
+ * W1-T11038 drift check: none was found at src/lib/plan.ts:761. At this head that line is:
+ *   if (task.author_class === "machine" && task.verify === "human" && task.status !== "blocked" &&
+ * It belongs to isParkedMachineProposal, not shard-drift validation.
+ * At historical bae8b426d1521e990c9d4aa5b0e9212eddb70125, plan.ts:761 instead reads:
+ *   if (!Array.isArray(raw)) {
+ * That validateAcceptanceShape branch throws "'acceptance' must be a list of criteria".
+ * The historical drift refusal is in proof-amendment.ts:761, not plan.ts:761:
+ *   return refuse("shard-drifted", "the amendment base differs from the observed task shard");
+ * At the lookup head it is in writePublicScopeAmendment, proof-amendment.ts:875.
+ */
+
 // src/lib/proof-amendment.ts — W1-T3434: THE WRITER FOR A CAPPED IMPLEMENTATION PR'S STALE PROOF.
 // #5154's proof-discrimination fix worker was told to "repair the PR BODY's Acceptance block
 // only," but `resolvePlanCriteriaAtHead` (review.ts) reads a trailered PR's criteria from the PLAN
