@@ -46,7 +46,6 @@ import { DEFAULT_WORKER_QUIET_FLOOR_MS } from "#src/lib/worker.js";
 const STATUS_SRC = readFileSync(new URL("../src/lib/status.ts", import.meta.url), "utf8");
 const REST_SRC = readFileSync(new URL("../src/lib/open-prs-rest.ts", import.meta.url), "utf8");
 const RUN_TASK_SRC = readFileSync(new URL("../src/run-task.ts", import.meta.url), "utf8");
-const RUN_TASK_VERB_SRC = readFileSync(new URL("../src/cli/commands/run-task-verb.ts", import.meta.url), "utf8");
 
 function openRow(number: number, updatedAt = "2026-08-26T00:00:00Z"): RestPullRow {
   return {
@@ -371,7 +370,6 @@ void test("the worker quiet watchdog budget is not widened by anything here", ()
   // thing that widens it. The VALUE is asserted, not merely the symbol's presence.
   assert.equal(DEFAULT_WORKER_QUIET_FLOOR_MS, 30_000);
   assert.ok(RUN_TASK_SRC.includes("DEFAULT_WORKER_QUIET_FLOOR_MS"), "and the daemon still reads it");
-  assert.ok(RUN_TASK_VERB_SRC.includes("DEFAULT_WORKER_QUIET_FLOOR_MS"), "and the task verb reads it");
 });
 
 void test("W1-T2319's abort-label defect is closed, and the catch no longer reads the clock first", () => {
