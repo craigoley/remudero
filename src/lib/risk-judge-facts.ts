@@ -113,7 +113,11 @@ export function relativeMarkdownLinksAdded(view: RiskJudgeChangeView): AddedRela
  *  slugs to `recovered-record-4--w1-t16731`: the em dash is dropped and both spaces remain. */
 export function githubHeadingSlug(text: string): string {
   let rendered = text.replace(/!?\[([^\]]*)\]\([^)]*\)/g, "$1");
-  for (let previous = ""; previous !== rendered;) [previous, rendered] = [rendered, rendered.replace(/<[^>]*>/g, "")];
+  let previous: string;
+  do {
+    previous = rendered;
+    rendered = rendered.replace(/<[^>]*>/g, "");
+  } while (rendered !== previous);
   return rendered.trim().toLowerCase().replace(/[^\p{L}\p{M}\p{N}\p{Pc} -]/gu, "").replace(/ /g, "-");
 }
 
