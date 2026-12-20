@@ -3505,7 +3505,7 @@ higher-thinking mount than the coding agents; relative, config-validated, flywhe
   public search is limited to the revisions listed above.
 
 - **W1-T17219 contract and evidence recovery (W1-T17465, 2026-12-20).**
-  Verification used checkout HEAD and cached `origin/main`
+  Initial verification used checkout HEAD and cached `origin/main`
   `170858bb55c2ec9cc52b700fe3af8d9cd117ec0c` (ahead/behind 0/0); this does
   not establish live remote-main freshness. The authoritative
   [ops shard](https://github.com/craigoley/remudero-ops/blob/13052149bc7a156024bc6bf9676d91528d15397a/plan/tasks.d/W1-T17219-attribute-each-observed-sweep-fix-dispatch-failed-row-to-the-deployed-re.yaml)
@@ -3559,6 +3559,24 @@ higher-thinking mount than the coding agents; relative, config-validated, flywhe
     tracked-tree search finds `## Mission` in this file as a positive control.
     W1-T17219's existing grep proofs do not satisfy W1-T17465's ledger-retrieval
     requirement. No passing ledger-verification test is claimed.
+  - **Self-check revalidation (2026-12-20).** At revision
+    `3a24948a8df6f8325e93a51d82ec5609af8bf81a`, the supplied extract remains
+    zero bytes with zero rows. Cached `origin/main` now names
+    `b604ed5d69b1ba1471a89c247f29c7afe351df92`; the checkout is one commit
+    ahead and one behind that ref. The required literal proof title is absent
+    from both test trees, with `## Mission` found in each tracked tree as the
+    search control. The three W1-T17219 grep proofs still match lines 136,
+    181 and 211 of the forensics page; reading merge commit
+    `475b97554e8eee6cb624a3ae75c3863e624e1726` confirms those same matches.
+    This revalidation does not independently re-query GitHub's merge API or
+    the ops catalog. Neither the published table nor a test asserting that
+    the extract is empty would prove retrieval of the requested ledger rows.
+    Criterion (a) therefore remains refused pending an authorized extraction
+    containing W1-T17219's contract and permitted failure evidence, with
+    coverage receipts and a positive row control. Any deployment attribution
+    remeasurement also needs the permitted failure and deployment steps over
+    the investigation's full observation window. The current selection of
+    `taskContract` and `failureEvidence` supplies none of those rows.
 
 - Grill-me protocol as in-harness interactive intake (`rmd chat`) — post-WS-4.
 - Agent Teams as an optional worker sub-mode for parallel exploration inside one task.
