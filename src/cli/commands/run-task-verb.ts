@@ -10,7 +10,7 @@ import { captureSelectedRegistryIntent, qualifySelectedRegistryIntent, selectedR
   copySelectedRegistryIntent, observeSelectedRegistry, selectedRegistryObserverInContext, hasQualifiedSelectedRegistryRunContext,
   type SelectedRegistryIntent } from "../../lib/selected-registry-consumers.js";
 import { recyclePauseDetail } from "../../lib/recycle-yield.js";
-import { execFileSync, spawn, spawnSync, type SpawnSyncOptionsWithStringEncoding, type SpawnSyncReturns } from "node:child_process";
+import { execFileSync, type SpawnSyncOptionsWithStringEncoding, type SpawnSyncReturns } from "node:child_process";
 import { rm as rmAsync } from "node:fs/promises";
 import { RUN_AGENT_WAIT_HEAP_STEP, type AgentWaitHeap } from "../../lib/agent-wait-heap.js";
 import { type FixOutcome as TypedFixOutcome } from "../../lib/fix-outcome.js";
@@ -27,8 +27,8 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "nod
 import { resolveRepoLayout } from "../../lib/repo-layout.js";
 import { fileURLToPath } from "node:url";
 import { fixStrikeCap, globalArtifactPath, enabledWorkerProviders, loadConfig, softBudgetThreshold, userOverallLearningsHome, workerHomeDir, type Config } from "../../lib/config.js";
-import { ledgerPathFor, nextLaneEpochMs } from "../../lib/ledger-path.js";
-import { realArmDepsAsync, isPrMergedNow, armAutoMerge, armAutoMergeAtOpen, armAutoMergeAtOpenAsync, disarmOutcomeWithdrawn, disarmAutoMerge, disarmAutoMergeAsync, armIfVerdictPermits, type ArmOutcome, type DisarmOutcome } from "../../lib/arm-auto-merge.js";
+import { ledgerPathFor } from "../../lib/ledger-path.js";
+import { realArmDepsAsync, isPrMergedNow, armAutoMergeAtOpenAsync, disarmOutcomeWithdrawn, disarmAutoMergeAsync, type ArmOutcome, type DisarmOutcome } from "../../lib/arm-auto-merge.js";
 import { type BoardSnapshotCache } from "../../lib/board-snapshot-cache.js";
 import { recordSkillUsage, skillUsagePath } from "../../lib/knowledge-gardener.js";
 import { learningUsagePath, readLearningUsage, recordLearningUsage, seedOf, type LearningUsage } from "../../lib/knowledge-value.js";
@@ -40,12 +40,11 @@ import { checkpointCommitSubject, checkpointRemaining, classifyRoundTip, isWipSu
 import { hashInstallInputs } from "../../lib/install-hash.js";
 import { PREOPEN_GATE_STEP, preopenGateLedgerFields, renderPreopenGatePrompt, runPreopenGate, updatePreopenGateAlert, withFiledProofCheck, type PreopenGateResult } from "../../lib/preopen-gate.js";
 import { readPreopenGateRows } from "../../lib/preopen-gate-health.js";
-import { implementPromptParts, renderDiagnosePrompt, renderFixPrompt, renderImplementPrompt, renderImplementPromptWithParts, renderPrerequisiteOutcomeBlock, renderReconPrompt, scopeGuardOutOfScopeFiles, withPrerequisiteOutcomes, withProviderRuleHeadlines, type PriorPartialWork } from "../../lib/prompt-render.js";
+import { renderDiagnosePrompt, renderFixPrompt, renderImplementPrompt, renderImplementPromptWithParts, renderPrerequisiteOutcomeBlock, renderReconPrompt, scopeGuardOutOfScopeFiles, withPrerequisiteOutcomes, withProviderRuleHeadlines, type PriorPartialWork } from "../../lib/prompt-render.js";
 import { prepareGithubEvidenceBlock } from "../../lib/github-evidence.js";
 import { prepareLedgerEvidenceBlock } from "../../lib/ledger-evidence.js";
 import type { RunResult } from "../../lib/run-result.js";
 import { dropTierRowsBeforePush, prePushGateRefusal } from "../../lib/pre-push-refusal.js";
-import type { Tier } from "../../lib/tier.js";
 import { routeSpecialists, taskMetadataFromPrinciples } from "../../lib/specialist-panel.js";
 import { EXTERNAL_DATA_REASON, EXTERNAL_DATA_VERDICT, externalDataEscalation, externalDataRunResult, parseExternalDataUnreachable } from "../../lib/block-reason.js";
 import { type DaemonFreshness, type WorkerBoundaryCheckpoint, keptRunHeadRef, pendingWorkerBoundaryHandoffs, unpushedRunHeadKeptRow } from "../../lib/daemon.js";
@@ -67,13 +66,12 @@ import { coverageNarrowSuites, type CoverageRun, type CoverageVerdict, type Suit
 import { buildAffectedSuitesGraph, type AffectedSelection } from "../../lib/affected-suites.js";
 import { consumeSourceSizeFollowup, classifySourceSizeSummary, type ConsumeSourceSizeFollowupArgs, type ConsumeSourceSizeFollowupResult } from "../../lib/source-size-followup.js";
 import { decideGatePosture, type GatePostureDecision, type GatePostureFinding, type GatePostureRuntime } from "../../lib/gate-posture.js";
-import { refusalReason } from "../../lib/inbox.js";
 import { gatherRuns, parseLedger } from "../../lib/retro.js";
 import type { ChildEntryStoreOptions } from "../../lib/child-entry-argv.js";
 import { bindCanonicalCoreCriteria, bindCanonicalOpsCriteria, partitionAcceptanceCriteria, bodyWithInconclusiveProofAtOpen, defaultProofRunnerAsync, openPullRequestCheckedAsync, PrOpenRefusedError, proposeStaleProofReplacement, readOtherOpenPrForTask, recordRefusedPrOpen, type CanonicalOpsCriteriaAtOpen, type AsyncOpenPullRequestProofRunner, type OpenPrJsonReader, type OpenPullRequestProofRunner } from "../../lib/pr-open.js";
 import { createPlanPrRest, probeExistingPlanPr } from "../../lib/plan-pr-emitter.js";
 import { findTaskShard, requestScopeAmendment, readBuildScopeRecovery, saveBuildScopeRecovery, restoreBuildScopeRecovery, type ScopeAmendmentOutcome, type ScopeAmendmentRequest, type ProofAmendmentWritePorts } from "../../lib/proof-amendment.js";
-import { appendLedger, DECISION_RELEVANT_LEDGER_STEPS } from "../../lib/ledger.js";
+import { appendLedger } from "../../lib/ledger.js";
 import { systemClock, type Clock } from "../../lib/clock.js";
 import { resolveReleasedIds, type ReleaseReaders } from "../../lib/drain.js";
 import { cashTrialEligible, cashTrialModelFor, cashTrialModels, cashTrialPolicy, cashTrialSpawnFields, decideCashTrial, readCashTrialReadiness } from "../../lib/cash-trial.js";
@@ -97,8 +95,7 @@ import { defaultOpenFileCountAsync, reapStaleClones, reapStaleClonesAsync, type 
 import { type ObjectReapDeps, type ObjectReapResult } from "../../lib/object-reaper.js";
 import { deriveTaskClass, implementRouteClass } from "../../lib/task-class.js";
 import { decideLunaBuildCanary, LUNA_BUILD_CANARY_ID } from "../../lib/luna-build-canary.js";
-import { readFixRoutingRows } from "../../lib/fix-routing-learner.js";
-import { buildRiskJudgePrompt, DEFAULT_RISK_POLICY, readRiskPolicy, realRiskJudge, resolveRiskJudgeRoleMount, riskJudgeDiffInputBudget, riskJudgePlanContext, riskJudgePlanContextDigest, riskJudgeSpendCollector, runRiskJudge, type RiskJudgeChangeView, type RiskJudgeInput, type RiskJudgeVerdict, withoutRiskJudgePatches } from "../../lib/risk-judge.js";
+import { buildRiskJudgePrompt, readRiskPolicy, realRiskJudge, resolveRiskJudgeRoleMount, riskJudgeDiffInputBudget, riskJudgePlanContext, riskJudgePlanContextDigest, riskJudgeSpendCollector, runRiskJudge, type RiskJudgeChangeView, type RiskJudgeInput, type RiskJudgeVerdict, withoutRiskJudgePatches } from "../../lib/risk-judge.js";
 import { recordRiskReplayPair } from "../../lib/judge-replay-settled-corpus.js";
 import { runShadowJudge, SHADOW_JUDGE_MAX_BUDGET_USD } from "../../lib/shadow-judge.js";
 import { loadInjectableSkills, observeSkillSelection, renderSkillsPart, SKILL_WITHHOLDING_SHARE, skillsInjectedEvent, skillWithheldUnderRetirement, stagedSkillRetirements, type ObservedSkillSelection } from "../../lib/skill-workshop.js";
@@ -113,14 +110,14 @@ import { loadOperatorNotesForTask, operatorNoteStore, renderOperatorNotes } from
 
 import { computeMatchedLearningsForArm, REAL_LEARNINGS_INJECTION_DEPS, resolveWipeTestArmPermission, type MatchedLearningsResult } from "../../lib/wipe-test.js";
 import { loadPlanIndex, renderPlanIndex } from "../../lib/plan-index.js";
-import { bodyContradictsDiff, cappedOverrideFromLedger, decideAutoMergeArm, decideArmFromLedgerVerdict, isTddStrict, judgeRubric, resolveAutoMergeArm, reviewerOutcome, reviewDecisionDigest, type PlanCriteriaAtHeadResult, parseWhitelistedProof, execWhitelistedProof, execWhitelistedProofAsync, type ReviewVerdict, type ReviewEvaluatorProvenance } from "../../lib/review.js";
+import { cappedOverrideFromLedger, isTddStrict, judgeRubric, resolveAutoMergeArm, type PlanCriteriaAtHeadResult, execWhitelistedProofAsync, type ReviewVerdict, type ReviewEvaluatorProvenance } from "../../lib/review.js";
 import { recordHeadProviderAfterPush, type HeadReflogEntry } from "../../lib/review-provider-provenance.js";
-import { decideDispatchClaim, releaseDispatchClaim, releaseDispatchClaimAsync, gitClaimRunnerAsync, dispatchClaimRef, pidIsPresent, readNamespaceBootMs, reclaimSilentDispatchClaim, holdDispatchClaim, type DispatchClaimReserverAsync } from "../../lib/dispatch-claim.js";
+import { decideDispatchClaim, releaseDispatchClaimAsync, gitClaimRunnerAsync, dispatchClaimRef, pidIsPresent, readNamespaceBootMs, reclaimSilentDispatchClaim, holdDispatchClaim, type DispatchClaimReserverAsync } from "../../lib/dispatch-claim.js";
 import { validateWorkerSettingsFile } from "../../lib/settings.js";
-import { buildBatchedGithub, classifyGhFailure, deriveStatus, dispatchesWithoutNewOwnedPr, ghGateway, ghRequiredStatusCheckContexts, projectPlan, readLedgerLines, type GitHub, type GhFailureReason, preferImplementingPr, type PrRef, type BatchedPr, type StatusProjection, persistVerifiedCredit, type ThrownRunVerdictStage, type RefusedRunVerdictStage } from "../../lib/status.js";
+import { classifyGhFailure, ghGateway, ghRequiredStatusCheckContexts, projectPlan, readLedgerLines, type GitHub, type GhFailureReason, preferImplementingPr, type PrRef, type BatchedPr, type StatusProjection, persistVerifiedCredit, type ThrownRunVerdictStage, type RefusedRunVerdictStage } from "../../lib/status.js";
 import { dedupeRollupByLatestAttempt, buildFixProgressInput, terminalStateReason, type ActionableGateFailure, type CiFailure, type FixDispatchSnapshot, type FixSuperseded, type LiveStateResult, type MergeConflictEvidence, type OpenPrView, type RollupCheckEntry, type ProofDiscriminationEvidence, type RedBaseRefreshFacts, type SweepDeps, type RegistrationChange, trackRepairLadder, type FixRoundBranchClaim } from "../../lib/sweep.js";
 import { classifyNoPrShape } from "../../lib/fix-rung-classify.js";
-import { DEFAULT_PRUNE_GRACE_MS, JUDGE_SHADOW_TRIAL_ID, appendQuestion, ghJson, parseDecisionRequest, parseLearningsUsed, parseSkillsUsed, parseWorkerPapercuts, parseQuestion, parseReconReport, parseReport, pruneStaleRuns, reapStaleWorktrees, removeRunLock, renderWorkerSettings, resolveGenericRouteToolBound, harnessOwnsGitFor, IMPLEMENT_CASH_TOOLS, IMPLEMENT_CLAUDE_TOOLS, WORKER_RULE_TOOL_NAME, implementToolBound, resolveDispatchLaneToolBound, cashDivertSpawnFields, cashFallbackRefusal, runAdhocLaneReapRung, runWorktreeReapRung, spawnWorker, cacheTokenLedgerFields, capStderrExcerpt, STDERR_EXCERPT_CAP, noPrReportExcerpt, withoutPapercutDeclarations, listRegisteredWorktrees, readRunLock, workerLedgerFields, workerTranscript, resolveCommitAssignment, linkWorktreeNodeModules, reprovisionWorktreeDependencies, worktreeAdd, worktreeAddAsync, worktreeLockIsPidAlive, worktreeRemove, worktreesDir, writeRunLock, runLockRecord, WorktreeBaseStaleError, WorktreeNodeModulesRefusedError, detectWorktreeBaseUncheckableStreak, WORKTREE_BASE_UNCHECKABLE_STREAK_BOUND, type RunLockInfo, type WorkerRulePullMeta, type SpawnWorkerArgs, type RegisteredWorktree, type WorkerResult, type WorktreeReapSummary, WorkerStateTracker, DEFAULT_WORKER_QUIET_FLOOR_MS, type WorkerState, type WorkerStreamObserver, type WorkerStreamEvent, type WorkerSelectionAssignment, WorkerAbandonedError, deliverOperatorAnswerToRunningWorker, workerContinuation, renderTaskInputAnswer, taskInputAnswerWithLedger } from "../../lib/worker.js";
+import { DEFAULT_PRUNE_GRACE_MS, JUDGE_SHADOW_TRIAL_ID, appendQuestion, ghJson, parseDecisionRequest, parseLearningsUsed, parseSkillsUsed, parseWorkerPapercuts, parseQuestion, parseReconReport, parseReport, pruneStaleRuns, reapStaleWorktrees, removeRunLock, renderWorkerSettings, resolveGenericRouteToolBound, harnessOwnsGitFor, IMPLEMENT_CASH_TOOLS, IMPLEMENT_CLAUDE_TOOLS, WORKER_RULE_TOOL_NAME, implementToolBound, resolveDispatchLaneToolBound, cashDivertSpawnFields, cashFallbackRefusal, runAdhocLaneReapRung, spawnWorker, cacheTokenLedgerFields, capStderrExcerpt, STDERR_EXCERPT_CAP, noPrReportExcerpt, withoutPapercutDeclarations, listRegisteredWorktrees, readRunLock, workerLedgerFields, workerTranscript, resolveCommitAssignment, linkWorktreeNodeModules, reprovisionWorktreeDependencies, worktreeAdd, worktreeAddAsync, worktreeLockIsPidAlive, worktreeRemove, worktreesDir, writeRunLock, runLockRecord, WorktreeBaseStaleError, WorktreeNodeModulesRefusedError, detectWorktreeBaseUncheckableStreak, WORKTREE_BASE_UNCHECKABLE_STREAK_BOUND, type RunLockInfo, type WorkerRulePullMeta, type SpawnWorkerArgs, type RegisteredWorktree, type WorkerResult, type WorktreeReapSummary, WorkerStateTracker, DEFAULT_WORKER_QUIET_FLOOR_MS, type WorkerState, type WorkerStreamObserver, type WorkerStreamEvent, type WorkerSelectionAssignment, WorkerAbandonedError, deliverOperatorAnswerToRunningWorker, workerContinuation, renderTaskInputAnswer, taskInputAnswerWithLedger } from "../../lib/worker.js";
 import { QuietRoundEndedError, createQuietBoundHistory, guardSpawnWithQuietWatchdog, productionQuietWorkerJudge, quietHistoryOptions, runQuietWorkerWatchdog, type QuietBoundHistory, type QuietWorkerJudge } from "../../lib/quiet-worker-watchdog.js";
 import { isCodexWorkerOutputLimitError } from "../../lib/worker-provider.js";
 import { type AddedTestAliasRewrite, type TestAliasRewriter } from "../../lib/added-test-alias-rewrite.js";
@@ -130,7 +127,7 @@ import { loadDefaultCostAnomalyPolicy, type CostAnomalyPolicy } from "../../lib/
 import { hostWorktreeGit, hostWorktreeGitAsync, type HostWorktreeGitOptions } from "../../lib/worktree-git.js";
 import { FIX_SELF_CHECK_TIMEOUT_MS, buildImplementSelfCheckPrompt, runBoundedFixSelfCheck, runImplementSelfCheck, type FixSelfCheckPromptInput, type FixSelfCheckRunArgs, type FixSelfCheckRunResult, type ImplementSelfCheckContinue, type ImplementSelfCheckOutcome } from "../../lib/fix-self-check.js";
 import { observeComputedPlacement } from "../../lib/test-path-resolver.js";
-import { gitPushRunBranch, gitPushRunBranchAsync, LanePushForeignHeadError, step, type PushRunBranchAsyncOpts } from "../../lib/git-push.js";
+import { gitPushRunBranchAsync, type PushRunBranchAsyncOpts } from "../../lib/git-push.js";
 import { sweepStaleWorkerHomes, sweepStaleWorkerHomesAsync } from "../../lib/worker-home.js";
 import { FIX_WORKER_TOOLS, FIX_WORKER_TOOLS_HARNESS_COMMITS } from "../../lib/fix-fence.js";
 import { acquireDrainLock, defaultIsPidAlive, type DrainLockHandle } from "../../lib/drain-lock.js";
@@ -143,13 +140,11 @@ import { assertLiveWriteAllowed } from "../../lib/live-write-guard.js";
 import { runChildCredentialSocket } from "../../lib/secret-boundary.js";
 import { repoRoot, resolveOwnerRepo } from "../../lib/repo-location.js";
 import { resolveOwnerRepoAtAsync } from "../../lib/owner-repo.js";
-import { flagValue } from "../../lib/cli-args.js";
-import { resolveReviewTarget } from "../../lib/report-commands.js";
 import { managedCheckoutInstallEscalation, stagedInstall, type StagedInstallFailure } from "../../lib/staged-install.js";
 import { buildIntoStore, childEntryStoreRoot } from "../../lib/child-entry-store.js";
 import { buildEngineAfterStore } from "../../lib/engine-tree.js";
 import { chainAbortSignal } from "../../lib/run-child.js";
-import { type RollupCheck, fetchCiFailures, fetchCiFailuresAsync, planSyncGitRunnerAsync } from "../../lib/tick-read-worker.js";
+import { type RollupCheck, fetchCiFailuresAsync, planSyncGitRunnerAsync } from "../../lib/tick-read-worker.js";
 
 import { isPapercutRepositoryPath, readPapercutRepositoryPaths, WORKER_PAPERCUT_STEP, workerPapercutRows, type PapercutToolResolver } from "../../lib/papercuts.js";
 import { readWorktreeBase } from "../../lib/worker.js";
@@ -4461,223 +4456,29 @@ export async function runTask(
   }
   const execute = async (): Promise<RunResult> => {
   const {
-    BRANCH_NAME_CONTRACT_PART,
-    syncPlanOrRefuse,
-    lintPlanForReview,
-    proofRepairRoundRefusalInWorktree,
-    startShellLessMergeConflictMerge,
-    terminalVerdictFields,
-    renderReconClaimLines,
-    CENSUS_BASELINE_FILES,
     workerBoundaryStack,
-    buildBaseReproductionProbe,
     writeSyncLine,
-    WORKER_STATE_LEDGER_STEP,
-    capWorkerTailLines,
-    writeWorkerTailBestEffort,
-    attributeWorkerStreamEvent,
-    quietBoundHistory,
-    readWorktreeHeadReflog,
-    workerCreatedCurrentHead,
     syncPlanOrRefuseAsync,
-    isTerminalRed,
-    ghPrCreateFillCommand,
-    withDiagnostics,
-    draftPrCreate,
-    prCreateArgv,
-    runGhPrCreate,
-    lastCommitSubject,
-    appendTaskTrailerToCommit,
     fetchPrBodyViaGh,
-    fetchPrDiffFilesViaGh,
-    changeView,
-    rewriteAcceptanceBlockFromPlan,
-    execGrepProofInWorktree,
-    ensureTaskTrailer,
-    ghPrHeadGateway,
-    checkPrOwnership,
-    scrubGitCredentialText,
     openTaskIdsFromPlan,
-    yieldingSleep,
-    restRollupFor,
-    pollRestTarget,
-    ciGateState,
-    STALL_WINDOW,
-    checkWaitStalled,
-    waitForCiGreen,
     runReview,
-    ghLiveState,
-    ghLiveHead,
-    captureWorktreeSnapshotViaGit,
-    ghUpdateBranch,
-    redBaseRefreshFactsFromRest,
-    fixRebaseMergeFactsFromRest,
-    reclaimAbandonedWorker,
-    fixWorkerRunId,
-    fixWorkerReceipt,
-    spawnFixWorkerBounded,
-    readFixRoundCommitsViaGit,
-    runNpmScriptViaSpawn,
-    commitGeneratorOutputViaGit,
-    readPackageScriptsFor,
-    runFixRung,
-    buildProofAmendmentGitOps,
-    buildProofAmendmentWritePorts,
-    prNumberFromRef,
-    workerSignal,
-    harvestFollowupsFromReport,
-    commitsAhead,
-    sha256Hex,
-    readRuleSourceFileOrUndefined,
     DEFAULT_BUDGET_USD,
-    archiveWorkerTranscript,
-    withPredecessorTranscriptCopies,
     benchmarkRunLedgerLogger,
     recordBenchmarkWorkerAttempt,
     dispatchFallbackObserver,
     withGitCredentialSocket,
-    runErrorCause,
-    censusPushRefusal,
-    CENSUS_PUSH_CHECK,
-    CENSUS_SNAPSHOT_ENV,
-    COVERAGE_PUSH_CHECK,
-    CENSUS_PUSH_NEVER_BYPASS,
-    fixCensusAppliesToRepo,
-    writeFixCensusSnapshot,
-    writeFixCensusSnapshotAsync,
-    checkFixCensusSnapshotAsync,
-    FixRoundPushError,
-    pushFixRound,
-    coveragePrecheck,
-    coveragePushRefusal,
-    pushFixRoundPrechecked,
-    repairRetroAcceptanceBlock,
-    defaultRetroFetchBody,
-    defaultRetroEditBody,
-    prUrlTarget,
-    readHeadShaRest,
-    resolveFixRungTaskContractAtHeadAsync,
-    MERGE_BASE_DIFF_ARGS,
-    hostWorktreeGitResult,
     dispatchClaimReserverAsyncFor,
-    WORKTREE_REAP_BOOT_CONTRACT_VERSION,
-    logCloneReapSurvey,
-    cloneReapPlan,
-    logCloneReapRow,
-    DISK_RECLAIM_DEFAULT_SWEEPS,
     createDaemonGatewayFactory,
-    readRegistrationChanges,
-    commitWorkerEdits,
-    fixRoundGitOwnership,
-    MISSING_COMMIT_MESSAGE_REASON,
-    harnessCommitForShellLessWorker,
-    worktreeHasUncommittedChanges,
-    COMMIT_LINE_RESUME_PROMPT,
-    writerCannotResume,
-    missingCommitLinePrompt,
-    pathIsUnderDeclaredSurface,
-    execFilePromise,
-    AWAITING_EXTERNAL_LEDGER_STEP,
-    readLedgerRawLines,
     releaseReadersFor,
   } = host;
   const {
-    defaultBinaryPinDeps,
-    deriveRunawayTurnBound,
     dispatchStreamObserver,
     watchDispatchSpawn,
-    checkpointUndeclaredFields,
-    commitAndPushRestartCheckpoint,
-    pushRestartCheckpoint,
-    freshnessYieldRows,
-    roundEndedHandoffRows,
-    boundedWorkerTelemetryText,
     buildWorkerStateSensor,
     resolveOwner,
-    shadowLiveWouldHaveDone,
-    resolveShadowInstanceArmPermission,
-    ghPrCreateFillCommandAsync,
-    worktreeHeadOrUndefined,
-    worktreeDiffStat,
-    branchPrTitle,
-    restoreBoundaryCheckpoint,
-    diffFileChangesFromPatch,
-    diffIsClassifiedIrreversible,
-    irreversibleSignalForWorktree,
-    armRunIdFromLedger,
-    mergeShaNow,
-    lostRaceEscalation,
-    riskJudgeDisarm,
-    disposeDisarm,
-    fallbackPushEvidence,
-    fallbackPushCause,
-    rollupCheckSummary,
-    prOpenHandoffDecline,
-    pollToGate,
-    ciGateBlockReason,
-    fixRungTerminationVerdict,
-    workerErrorVerdict,
-    noPrVerdict,
-    parseAlreadySatisfied,
-    resolveAlreadySatisfied,
-    resolveAlreadySatisfiedWithRetry,
-    alreadySatisfiedVerdict,
-    implementAttemptOutcome,
-    finishTransientRetry,
-    workerVisibleRecordPath,
-    taskRecordContextLine,
-    nonEmptyLines,
-    reconObservedToContext,
-    reconDegradedContextNote,
-    reconMaskedContextNote,
-    fileDigestOrAbsent,
-    filesDigest,
-    decideReconArtifactReuse,
-    reconArtifactPath,
-    loadReconArtifact,
-    writeReconArtifact,
-    reconArtifactToContext,
-    buildRuleHeadlinesPart,
-    softBudgetWarning,
-    resolveRunMounts,
-    probeVerdictKey,
-    hookFilesUnder,
-    readProbeKeyInputs,
-    reportWorkerSourceSizeFollowup,
-    isManagedCheckoutLockBusy,
-    refreshManagedCheckout,
-    refreshHeldManagedCheckout,
-    sourceSizeGateFollowupConsumer,
-    buildSourceSizeGatePostureRuntime,
-    sourceSizeFollowupDebtResult,
-    reportWorkerSourceSizeFollowupWithGatePosture,
     withInflightRunLock,
-    endThrownRun,
-    deferOpenToSiblingPr,
-    reclaimRunWorktree,
-    endRefusedRun,
-    endRunOnce,
     boundedVerdictReason,
-    repairCensusRefusedPush,
-    normalizeRunPrAcceptanceFromPlan,
-    recordBakedClosureCatalog,
-    refusedBranchChangedFiles,
-    logCloneReapSurveyAsync,
-    logWorktreeReapBootSurvey,
-    logDiskReclaimRung,
-    logLearningsUsed,
-    logSkillsUsed,
-    fixRungCiFailures,
-    cashContainedRunRefusal,
     forceCashContainedRunSpawn,
-    headProvenanceFields,
-    createHarnessCommitRefusalRecorder,
-    resumeForMissingCommitLine,
-    requiredCompanions,
-    readBuildScopeAmendmentState,
-    askScopeForLeftOutImports,
-    derivedImplementCommit,
-    commitLineResume,
   } = runTaskCommandHelpers(host);
   const config = opts.config ?? loadConfig();
   const rawSpawn = opts.spawn ?? spawnWorker;
@@ -5155,48 +4956,24 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
   }
   const {
     BRANCH_NAME_CONTRACT_PART,
-    syncPlanOrRefuse,
-    lintPlanForReview,
-    proofRepairRoundRefusalInWorktree,
-    startShellLessMergeConflictMerge,
     terminalVerdictFields,
-    renderReconClaimLines,
-    CENSUS_BASELINE_FILES,
     workerBoundaryStack,
     buildBaseReproductionProbe,
-    writeSyncLine,
-    WORKER_STATE_LEDGER_STEP,
-    capWorkerTailLines,
-    writeWorkerTailBestEffort,
-    attributeWorkerStreamEvent,
-    quietBoundHistory,
     readWorktreeHeadReflog,
     workerCreatedCurrentHead,
-    syncPlanOrRefuseAsync,
-    isTerminalRed,
     ghPrCreateFillCommand,
-    withDiagnostics,
-    draftPrCreate,
-    prCreateArgv,
     runGhPrCreate,
     lastCommitSubject,
     appendTaskTrailerToCommit,
     fetchPrBodyViaGh,
     fetchPrDiffFilesViaGh,
     changeView,
-    rewriteAcceptanceBlockFromPlan,
     execGrepProofInWorktree,
     ensureTaskTrailer,
     ghPrHeadGateway,
     checkPrOwnership,
     scrubGitCredentialText,
-    openTaskIdsFromPlan,
-    yieldingSleep,
-    restRollupFor,
-    pollRestTarget,
     ciGateState,
-    STALL_WINDOW,
-    checkWaitStalled,
     waitForCiGreen,
     runReview,
     ghLiveState,
@@ -5206,9 +4983,6 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     redBaseRefreshFactsFromRest,
     fixRebaseMergeFactsFromRest,
     reclaimAbandonedWorker,
-    fixWorkerRunId,
-    fixWorkerReceipt,
-    spawnFixWorkerBounded,
     readFixRoundCommitsViaGit,
     runNpmScriptViaSpawn,
     commitGeneratorOutputViaGit,
@@ -5221,72 +4995,36 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     workerSignal,
     harvestFollowupsFromReport,
     commitsAhead,
-    sha256Hex,
-    readRuleSourceFileOrUndefined,
     DEFAULT_BUDGET_USD,
     archiveWorkerTranscript,
     withPredecessorTranscriptCopies,
-    benchmarkRunLedgerLogger,
-    recordBenchmarkWorkerAttempt,
-    dispatchFallbackObserver,
-    withGitCredentialSocket,
     runErrorCause,
     censusPushRefusal,
-    CENSUS_PUSH_CHECK,
-    CENSUS_SNAPSHOT_ENV,
     COVERAGE_PUSH_CHECK,
-    CENSUS_PUSH_NEVER_BYPASS,
-    fixCensusAppliesToRepo,
-    writeFixCensusSnapshot,
     writeFixCensusSnapshotAsync,
-    checkFixCensusSnapshotAsync,
     FixRoundPushError,
     pushFixRound,
     coveragePrecheck,
     coveragePushRefusal,
     pushFixRoundPrechecked,
-    repairRetroAcceptanceBlock,
-    defaultRetroFetchBody,
-    defaultRetroEditBody,
-    prUrlTarget,
     readHeadShaRest,
     resolveFixRungTaskContractAtHeadAsync,
     MERGE_BASE_DIFF_ARGS,
     hostWorktreeGitResult,
     dispatchClaimReserverAsyncFor,
-    WORKTREE_REAP_BOOT_CONTRACT_VERSION,
-    logCloneReapSurvey,
-    cloneReapPlan,
-    logCloneReapRow,
-    DISK_RECLAIM_DEFAULT_SWEEPS,
-    createDaemonGatewayFactory,
     readRegistrationChanges,
-    commitWorkerEdits,
-    fixRoundGitOwnership,
-    MISSING_COMMIT_MESSAGE_REASON,
     harnessCommitForShellLessWorker,
     worktreeHasUncommittedChanges,
-    COMMIT_LINE_RESUME_PROMPT,
     writerCannotResume,
-    missingCommitLinePrompt,
     pathIsUnderDeclaredSurface,
-    execFilePromise,
-    AWAITING_EXTERNAL_LEDGER_STEP,
     readLedgerRawLines,
   } = host;
   const {
     defaultBinaryPinDeps,
     deriveRunawayTurnBound,
-    dispatchStreamObserver,
-    watchDispatchSpawn,
-    checkpointUndeclaredFields,
     commitAndPushRestartCheckpoint,
-    pushRestartCheckpoint,
     freshnessYieldRows,
     roundEndedHandoffRows,
-    boundedWorkerTelemetryText,
-    buildWorkerStateSensor,
-    resolveOwner,
     shadowLiveWouldHaveDone,
     resolveShadowInstanceArmPermission,
     ghPrCreateFillCommandAsync,
@@ -5294,17 +5032,10 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     worktreeDiffStat,
     branchPrTitle,
     restoreBoundaryCheckpoint,
-    diffFileChangesFromPatch,
-    diffIsClassifiedIrreversible,
     irreversibleSignalForWorktree,
-    armRunIdFromLedger,
-    mergeShaNow,
-    lostRaceEscalation,
     riskJudgeDisarm,
     disposeDisarm,
-    fallbackPushEvidence,
     fallbackPushCause,
-    rollupCheckSummary,
     prOpenHandoffDecline,
     pollToGate,
     ciGateBlockReason,
@@ -5312,21 +5043,17 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     workerErrorVerdict,
     noPrVerdict,
     parseAlreadySatisfied,
-    resolveAlreadySatisfied,
     resolveAlreadySatisfiedWithRetry,
     alreadySatisfiedVerdict,
     implementAttemptOutcome,
     finishTransientRetry,
     workerVisibleRecordPath,
-    taskRecordContextLine,
-    nonEmptyLines,
     reconObservedToContext,
     reconDegradedContextNote,
     reconMaskedContextNote,
     fileDigestOrAbsent,
     filesDigest,
     decideReconArtifactReuse,
-    reconArtifactPath,
     loadReconArtifact,
     writeReconArtifact,
     reconArtifactToContext,
@@ -5334,39 +5061,29 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     softBudgetWarning,
     resolveRunMounts,
     probeVerdictKey,
-    hookFilesUnder,
     readProbeKeyInputs,
-    reportWorkerSourceSizeFollowup,
     isManagedCheckoutLockBusy,
     refreshManagedCheckout,
-    refreshHeldManagedCheckout,
-    sourceSizeGateFollowupConsumer,
     buildSourceSizeGatePostureRuntime,
-    sourceSizeFollowupDebtResult,
     reportWorkerSourceSizeFollowupWithGatePosture,
-    withInflightRunLock,
     endThrownRun,
     deferOpenToSiblingPr,
     reclaimRunWorktree,
     endRefusedRun,
-    endRunOnce,
     boundedVerdictReason,
     repairCensusRefusedPush,
     normalizeRunPrAcceptanceFromPlan,
     recordBakedClosureCatalog,
     refusedBranchChangedFiles,
-    logCloneReapSurveyAsync,
     logWorktreeReapBootSurvey,
     logDiskReclaimRung,
     logLearningsUsed,
     logSkillsUsed,
     fixRungCiFailures,
     cashContainedRunRefusal,
-    forceCashContainedRunSpawn,
     headProvenanceFields,
     createHarnessCommitRefusalRecorder,
     resumeForMissingCommitLine,
-    requiredCompanions,
     readBuildScopeAmendmentState,
     askScopeForLeftOutImports,
     derivedImplementCommit,
