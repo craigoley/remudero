@@ -1610,6 +1610,7 @@ import {
   type RiskPolicy,
   withoutRiskJudgePatches,
 } from "./lib/risk-judge.js";
+import { originMainReader, readMergedTaskProjection, riskJudgeComputedFacts } from "./lib/risk-judge-facts.js";
 import { runShadowJudge, SHADOW_JUDGE_MAX_BUDGET_USD } from "./lib/shadow-judge.js";
 import { evaluateRiskJudgeDisposition } from "./lib/risk-judge-eval.js";
 import { loadSkillRegistry, renderSkillList, skillsDir, SkillError } from "./lib/skill.js";
@@ -2896,6 +2897,14 @@ export function handedOffHeadRiskJudge(
           inputBudgetChars: (tier1Chars) =>
             riskJudgeDiffInputBudget(resolveRiskJudgeRoleMount(loadMounts(mountsPath(repoRoot))))(tier1Chars),
         },
+        // W1-T17543: what the judge would otherwise doubt, checked: the diff's links at origin/main in the code checkout, and
+        // the task's dependencies in the merged-task projection the daemon writes. Same change view; no GitHub call.
+        computedFacts: async () => riskJudgeComputedFacts({
+          view: await readViewOnce(),
+          dependsOn: task?.depends_on ?? [],
+          originMain: originMainReader(repoRoot),
+          mergedTasks: () => readMergedTaskProjection(join(config.root, "state", "status.json")),
+        }),
         judge: async (input) => {
           const settingsFile = renderWorkerSettings({
             templatePath: join(resolveInstallRoot(config), "settings", "worker.json"),
@@ -5454,15 +5463,20 @@ function changeViewFromRows(response: unknown): RiskJudgeChangeView {
     additions?: number;
     deletions?: number;
     patch?: unknown;
+    status?: unknown;
+    previous_filename?: unknown;
   }>;
   // W1-T7724: each row's `patch` rides on the view, so the diff tier needs no second GitHub read.
+  // W1-T17543: its `status` and a rename's `previous_filename` ride too, for the judge's link facts.
   const files: RiskJudgeChangedFile[] = rows
-    .filter((r): r is { filename: string; additions?: number; deletions?: number; patch?: unknown } => typeof r.filename === "string")
+    .filter((r): r is typeof r & { filename: string } => typeof r.filename === "string")
     .map((r) => ({
       path: r.filename,
       additions: r.additions ?? 0,
       deletions: r.deletions ?? 0,
       ...(typeof r.patch === "string" ? { patch: r.patch } : {}),
+      ...(typeof r.status === "string" ? { status: r.status } : {}),
+      ...(typeof r.previous_filename === "string" ? { previousPath: r.previous_filename } : {}),
     }));
   return boundRiskJudgeChangeView(files);
 }
