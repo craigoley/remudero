@@ -902,7 +902,8 @@ export function needsDraftBeforeApprove(proposal: Proposal, classification: Inbo
     classification.reasons.every(reason => reason.predicate === "drafted") &&
     !fleetExecutionEligible(proposal) && proposal.improvement === undefined && !proposal.id.startsWith("improvement:") &&
     !proposal.lifecycleAction && !proposal.skillFile &&
-    deriveTaskReferent(proposal.id) === undefined; // a task ask is released through its task, never a drafted candidate
+    // An unreframed task ask is released through its task; a reframed one waits for its redraft (as classification does).
+    (deriveTaskReferent(proposal.id) === undefined || (proposal.reframeHistory ?? []).some(round => !round.retracted));
 }
 
 export interface ReadinessContext {

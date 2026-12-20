@@ -20,6 +20,7 @@ import { loadPlan } from "#src/lib/plan.js";
 import { proposalFromRefusedRuling } from "#src/lib/ruling-judge.js";
 import { uniqueRunBranch } from "#src/lib/worker.js";
 import { fakeGitHub } from "#test/helpers/fake-github.js";
+import { withGhShim } from "#test/helpers/gh-shim.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 import { approveCommand, needsDraftBeforeApprove, reframeCommand, sweepCommandHost } from "#test/helpers/run-task-test.js";
 import { buildInboxDraftHook } from "#test/helpers/run-task-test.js";
@@ -217,6 +218,41 @@ test("W1-T14312 criterion 2: approve drafts a left-out, undrafted proposal first
   } finally {
     f.cleanup();
   }
+});
+
+test("W1-T14312 criterion 2: a reframed verify-human task ask drafts with its feedback on approve; an unreframed one does not", async () => {
+  const ask: Proposal = { id: "verify-human:W1-T5", summary: "Release W1-T5", evidenceAnchors: [] };
+  const f = root();
+  try {
+    seed(f.state, [ask]);
+    const plan = join(f.config.root, "tasks.yaml");
+    writeFileSync(plan, "- id: W1-T5\n  title: Task five\n  repo: remudero\n  depends_on: []\n  type: implement\n" +
+      "  risk: medium\n  verify: human\n  status: queued\n  attempts: 0\n");
+    const batches: Proposal[][] = [];
+    const { gateway, calls } = gatewayCalls();
+    // The task-merge lookups see W1-T5 unmerged with no open PR; every other gh call would be refused.
+    const unmerged = [{ when: "search/issues", stdout: '{"total_count":0,"items":[]}' }, { when: "pulls?state=open", stdout: "[]" }];
+    const ghCalls = await withGhShim(unmerged, async shim => {
+      assert.equal((await quietly(() => reframeCommand([ask.id, "--feedback", "split the release"], { config: f.config }))).value, 0);
+      await assert.rejects(
+        () => quietly(() => approveCommand([ask.id], { config: f.config, gateway, planPath: plan, draftBatch: fakeDraftBatch(batches) })),
+        /gateway reported success but never created a ratification branch/,
+      );
+      return shim.calls();
+    });
+    assert.ok(ghCalls.length > 0 && ghCalls.every(call => /^api (search\/issues|repos\/[^ ]+\/pulls)\?/.test(call)), JSON.stringify(ghCalls));
+    assert.deepEqual(batches.map(batch => batch.map(p => p.id)), [[ask.id]], "the reframed task ask was drafted once");
+    assert.equal(batches[0][0].reframeHistory?.[0]?.feedback, "split the release");
+    assert.deepEqual(calls, ["branch", "pr"]);
+  } finally {
+    f.cleanup();
+  }
+  const undrafted = { proposalId: ask.id, state: "not_ready" as const, reasons: [{ predicate: "drafted" as const, detail: "not-drafted" }] };
+  const round = { feedback: "split", at: "2026-12-20T00:00:00.000Z" };
+  assert.equal(needsDraftBeforeApprove(ask, undrafted), false, "an unreframed task ask is released through its task");
+  assert.equal(needsDraftBeforeApprove({ ...ask, reframeHistory: [round] as never }, undrafted), true);
+  assert.equal(needsDraftBeforeApprove({ ...ask, reframeHistory: [{ ...round, retracted: true }] as never }, undrafted), false,
+    "a retracted reframe leaves the ask as it was");
 });
 
 test("W1-T14312 criterion 2: approve never drafts a proposal that is ratified, declined, retired, improvement-bound, lifecycle or skill", async () => {
