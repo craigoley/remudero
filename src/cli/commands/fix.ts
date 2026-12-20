@@ -6448,8 +6448,9 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       if (!fetchBody) return undefined;
       try {
         const body = await fetchBody(opts.prUrl);
-        const history = /^Remudero-Task:[ \t]*\S+[ \t]*$/m.test(body) ? []
-          : (await hostWorktreeGitAsync(opts.worktreePath, ["log", "--format=%B%x00", "origin/main..HEAD"])).split("\0");
+        // The branch's own history ends where this round began: the PR's commits, never a later or foreign HEAD.
+        const history = /^Remudero-Task:[ \t]*\S+[ \t]*$/m.test(body) || roundStartSha === undefined ? []
+          : (await hostWorktreeGitAsync(opts.worktreePath, ["log", "--format=%B%x00", `origin/main..${roundStartSha}`])).split("\0");
         return prOwnTaskId(body, history);
       } catch (error) {
         const stderr = String((error as { stderr?: unknown })?.stderr ?? "").trim().split("\n")[0];
