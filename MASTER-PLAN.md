@@ -3504,6 +3504,62 @@ higher-thinking mount than the coding agents; relative, config-validated, flywhe
   artifacts are unknown. The pinned ops shard verifies the filing, while the
   public search is limited to the revisions listed above.
 
+- **W1-T17219 contract and evidence recovery (W1-T17465, 2026-12-20).**
+  Verification used checkout HEAD and cached `origin/main`
+  `170858bb55c2ec9cc52b700fe3af8d9cd117ec0c` (ahead/behind 0/0); this does
+  not establish live remote-main freshness. The authoritative
+  [ops shard](https://github.com/craigoley/remudero-ops/blob/13052149bc7a156024bc6bf9676d91528d15397a/plan/tasks.d/W1-T17219-attribute-each-observed-sweep-fix-dispatch-failed-row-to-the-deployed-re.yaml)
+  was retrieved through the authenticated GitHub connection at pinned ops commit
+  `13052149bc7a156024bc6bf9676d91528d15397a`, blob
+  `7db6f1c909d26bedc2f125ce29a4872f86f280ec`. The recursive tree was not
+  truncated and included the shard. Recovered title and acceptance, verbatim:
+
+  ```yaml
+  title: "Attribute each observed sweep.fix.dispatch_failed row to the deployed revision live when it was written"
+  acceptance:
+    - claim: "Each observed row is attributed a full sha, an ambiguous short revision, or unknown with its reason, or the page states the ledger is unreachable"
+      proof: "grep: Attributed deployed revision in docs/forensics/sweep-fix-dispatch-failed.md"
+    - claim: "The page states how many deploy.ok rows were read and the ledger path read"
+      proof: "grep: deploy.ok rows read in docs/forensics/sweep-fix-dispatch-failed.md"
+    - claim: "A short revision is expanded only when git rev-parse resolves it to exactly one commit; otherwise the row is recorded as ambiguous short revision"
+      proof: "grep: ambiguous short revision in docs/forensics/sweep-fix-dispatch-failed.md"
+  ```
+
+  - **Existing implementation evidence.** GitHub's PR API confirms
+    [PR #22670](https://github.com/craigoley/remudero/pull/22670) merged at
+    `2026-12-17T11:58:50Z`, with body trailer `Remudero-Task: W1-T17219` and
+    merge commit `475b97554e8eee6cb624a3ae75c3863e624e1726`. Reading that
+    commit locally confirms the attribution table was added. The three recovered
+    grep proofs execute successfully against the
+    [forensics page](docs/forensics/sweep-fix-dispatch-failed.md) at the checkout
+    HEAD above: the column is at line 136, the deploy count at line 181, and
+    ambiguous-short-revision bucket at line 211. The page reports 799 failure
+    rows, 130 healthy-deploy rows and 13 rollback rows. These are the published
+    investigation's findings, not raw ledger rows recovered or remeasured here.
+  - **Permitted ledger evidence remains unavailable.** The supplied
+    `.rmd-evidence/W1-T17465.ledger.ndjson` is zero bytes and zero rows, checked
+    directly and against its parsed summary. Its selection covers only
+    `taskContract` and `failureEvidence` in
+    `[2026-11-20T23:16:02.002Z, 2026-12-20T23:16:02.002Z)`.
+    The summary reports sources read by form: live 1, plain 0, gzip 297;
+    unread archives 0; newest selected timestamp null. These are daemon-reported
+    coverage controls, not an independent host-ledger audit. With no selected
+    row there is no positive readability control or timestamp establishing
+    coverage through the window end. This selection does not retrieve the
+    failure/deployment steps used by the published investigation, and does not
+    cover its full November 15–December 15 observation window. Host state is
+    outside this worker's read permission. The empty extract establishes only
+    that no selected rows were supplied; it establishes neither absence of
+    historical failures nor recovery of their ledger evidence. Raw supplied
+    artifacts remain uncommitted.
+  - **W1-T17465 acceptance limit.** The catalog contract is recovered, but
+    criterion (a)'s requested ledger rows are not. Its proof title
+    `ledger-rows-verified-for-W1-T17219-contract-and-permitted-evidence` has no
+    literal hit under `test/` at either HEAD or cached `origin/main`; the same
+    tracked-tree search finds `## Mission` in this file as a positive control.
+    W1-T17219's existing grep proofs do not satisfy W1-T17465's ledger-retrieval
+    requirement. No passing ledger-verification test is claimed.
+
 - Grill-me protocol as in-harness interactive intake (`rmd chat`) — post-WS-4.
 - Agent Teams as an optional worker sub-mode for parallel exploration inside one task.
 - **Beads import/export adapter** — tasks.yaml stays the schema-tight native substrate; Beads (23k★,
