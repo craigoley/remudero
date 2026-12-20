@@ -10,9 +10,9 @@ import {
 /**
  * W1-T17574: a full-sweep stage that stays far above its own history for three passes is a flow incident.
  *
- * MEASURED 2026-12-20: one stage of the full sweep's prelude went from a median of seconds to 15-40 minutes a pass
- * after a merge, light passes queued behind it, and nothing named it for about 12 hours. Every full pass already
- * ledgers its per-stage time (`sweep.full_prelude`'s `stages` map); this detector reads it.
+ * MEASURED 2026-12-20: after a merge, the full sweep's main_health stage took 15-40 minutes a pass instead of seconds.
+ * The fleet's light passes waited on it for hours before a person traced the stall to that stage. Every full pass
+ * already ledgers its per-stage time (`sweep.full_prelude`'s `stages` map); this detector reads it.
  *
  * No fixed millisecond bound. Per stage, a pass is SLOW when its time is above `ownHistoryBound` (p90) over the
  * stage's own trailing passes AND the excess is more than a share of the median elapsed time of those passes, so a
