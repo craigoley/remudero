@@ -6398,7 +6398,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       try {
         const body = await fetchBody(opts.prUrl);
         const history = /^Remudero-Task:[ \t]*\S+[ \t]*$/m.test(body) ? []
-          : hostWorktreeGit(opts.worktreePath, ["log", "--format=%B%x00", "origin/main..HEAD"]).split("\0");
+          : (await hostWorktreeGitAsync(opts.worktreePath, ["log", "--format=%B%x00", "origin/main..HEAD"])).split("\0");
         return prOwnTaskId(body, history);
       } catch (error) {
         const stderr = String((error as { stderr?: unknown })?.stderr ?? "").trim().split("\n")[0];
