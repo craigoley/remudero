@@ -113,7 +113,12 @@ done
 watch_rc=0
 run_bounded node -e '
   const fs = require("node:fs");
-  const [marker, ...watched] = process.argv.slice(1);
+  const [marker, since, restart, ...watched] = process.argv.slice(1);
+  try {
+    if (fs.statSync(restart, { bigint: true }).mtimeNs > BigInt(Date.parse(since)) * 1000000n) process.exit(10);
+  } catch (error) {
+    if (error.code !== "ENOENT") process.exit(2);
+  }
   let baseline;
   try { baseline = fs.statSync(marker, { bigint: true }).mtimeNs; }
   catch { process.exit(2); }
@@ -124,7 +129,7 @@ run_bounded node -e '
       if (error.code !== "ENOENT") process.exit(2);
     }
   }
-' "$marker" "$state/inbox-threads.jsonl" "$state/inbox-proposals.json" >/dev/null || watch_rc=$?
+' "$marker" "$since" "$state/RESTART_REQUESTED" "$state/inbox-threads.jsonl" "$state/inbox-proposals.json" >/dev/null || watch_rc=$?
 if [ "$watch_rc" -eq 10 ]; then exit 10; fi
 [ "$watch_rc" -eq 0 ] || exit 2
 
