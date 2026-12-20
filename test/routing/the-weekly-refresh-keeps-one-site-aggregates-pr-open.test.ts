@@ -284,7 +284,7 @@ test("the production site runner and site-token read report a missing write gran
 test("the weekly child entry exits 1 on an invalid invocation and 0 with the outcome line on a valid one", async (t) => {
   const lines: string[] = [];
   assert.equal(await runSiteAggregateRefreshMain([], {}, line => lines.push(line)), 1);
-  assert.deepEqual(lines, [], "a refused invocation writes no outcome line");
+  assert.equal(lines.length, 0, "a refused invocation writes no outcome line");
   const f = fixture(t);
   const saved = { GH_APP_ID: process.env.GH_APP_ID, GH_APP_INSTALLATION_ID: process.env.GH_APP_INSTALLATION_ID,
     GH_APP_PRIVATE_KEY_PATH: process.env.GH_APP_PRIVATE_KEY_PATH };
