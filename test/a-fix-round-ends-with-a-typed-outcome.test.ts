@@ -231,6 +231,9 @@ test("W1-T5532: test admission includes additions and deletions without staging 
       else writeFileSync(join(f.repo.dir, change === "add" ? "test/new.test.ts" : "test/existing.test.ts"), "edit\n");
       if (change === "mixed") writeFileSync(join(f.repo.dir, "src/other.ts"), "undeclared\n");
     });
+    // W1-T15091: a round may delete a test only when the evidence it answers names that test.
+    if (change === "delete") f.run.initialReview = { ...f.run.initialReview, criteria: f.run.initialReview.criteria
+      .map((c) => ({ ...c, reason: "retire test/existing.test.ts with its feature" })) };
     // W1-T6465: the run-<taskId> head now carries task identity, so the mixed round reaches the
     // amendment writer; a shard-less fixture refuses it offline instead of reaching the real gh.
     if (change === "mixed") f.run.deps.scopeAmendmentWritePorts = { repoDir: f.repo.dir, findShard: () => undefined,
