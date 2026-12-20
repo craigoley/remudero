@@ -7,6 +7,8 @@ import {
 } from "./escalate.js";
 import { prFilesRestArgs, rollupForAsync, type GhApiFetcher } from "./open-prs-rest.js";
 import { appendLedger } from "./ledger.js";
+import { dirname } from "node:path";
+import { ledgerRowsFor } from "./ledger-union.js";
 import { systemClock, type Clock } from "./clock.js";
 import { readLedgerLines } from "./status.js";
 import { closeSync, fstatSync, openSync, readSync } from "node:fs";
@@ -2754,7 +2756,14 @@ export function buildMainHealthRung(
     green: { sha: string; checks: readonly string[] } | undefined,
     redChecksAtHead: readonly string[],
   ): Promise<{ waiting: ReadonlySet<string>; failing: ReadonlySet<string> }> => {
-    const lines = readLedgerLines(deps.ledgerPath); // ledger-read-intent: live
+    const history = await ledgerRowsFor(dirname(deps.ledgerPath), { steps: [
+      MAIN_INHERITED_RED_STEP,
+      "main.repair.located", "main.repair.fix_dispatched", "main.repair.fix_opened", "main.repair.fix_refused",
+      "main.repair.progress_judged", "main.repair.rerouted", "main.repair.revert_opened", "main.repair.revert_refused",
+      "main.repair.revert_withheld", "main.repair.resolved", "sweep.base_reproduction",
+    ] }, { refuseIncomplete: true });
+    if (!history.ok) throw new Error(`main repair history is incomplete: ${history.unread.join(", ")}`);
+    const lines = history.rows;
     const waiting = new Set<string>();
     const failing = new Set<string>();
     let probes: ReturnType<typeof probeCacheFromLedger> | undefined;
