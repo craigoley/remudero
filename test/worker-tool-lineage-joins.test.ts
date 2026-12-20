@@ -85,3 +85,99 @@ test("test/worker-tool-lineage-joins.test.ts an ID reused in explicit provider t
   assert.equal(rows[3].turnId, rows[0].turnId);
   assert.notEqual(rows[2].turnId, rows[3].turnId);
 });
+
+test("test/worker-tool-lineage-joins.test.ts tool error episode shadow requires continuous unique joined error evidence", () => {
+  const options = { provider: "cash-chat", runId: "same-run", sink: () => {} };
+  const first = createWorkerToolLineage(options);
+  const restarted = createWorkerToolLineage(options);
+  const otherProvider = createWorkerToolLineage({ ...options, provider: "cash-responses" });
+  const otherRun = createWorkerToolLineage({ ...options, runId: "other-run" });
+  const call = (observer: typeof first, id: string, name: string, is_error: unknown, turnId = "t") => {
+    observer.observe({ type: "tool_use", turnId, id, name });
+    observer.observe({ type: "tool_result", turnId, tool_use_id: id, is_error });
+  };
+  call(first, "a", "run_check", true);
+  call(restarted, "a", "run_check", true);
+  call(otherProvider, "a", "run_check", true);
+  call(otherRun, "a", "run_check", true);
+  call(first, "b", "read_file", false);
+  call(first, "c", "run_check", true);
+  call(first, "d", "run_check", true);
+  call(first, "e", "run_check", false);
+  call(first, "f", "run_check", true);
+  call(first, "gap", "read_file", "unknown-outcome");
+  call(first, "g", "run_check", true);
+  first.observe({ type: "tool_use", turnId: "t", id: "unfinished", name: "read_file" });
+  call(first, "h", "run_check", true);
+  call(first, "a", "run_check", true, "next-turn");
+  call(first, "i", "run_check", true, "next-turn");
+  const summary = first.finish("stream-ended");
+  assert.ok(summary);
+  assert.equal(summary.eligibleResults, 10);
+  assert.equal(summary.excluded.unknown, 1);
+  assert.equal(summary.excluded.unfinished, 1);
+  assert.deepEqual(summary.byTool, [
+    { tool: "run_check", successes: 1, errors: 8, episodes: 2, episodeErrors: 5, longestEpisode: 3 },
+    { tool: "read_file", successes: 1, errors: 0, episodes: 0, episodeErrors: 0, longestEpisode: 0 },
+  ]);
+  for (const observer of [restarted, otherProvider, otherRun]) {
+    const isolated = observer.finish("stream-ended");
+    assert.ok(isolated);
+    assert.notEqual(isolated.streamId, summary.streamId);
+    assert.equal(isolated.eligibleResults, 1);
+    assert.deepEqual(isolated.byTool, [
+      { tool: "run_check", successes: 0, errors: 1, episodes: 0, episodeErrors: 0, longestEpisode: 0 },
+    ]);
+  }
+});
+
+test("test/worker-tool-lineage-joins.test.ts codex replays and results outside an observed turn are excluded from shadow evidence", () => {
+  const observer = createWorkerToolLineage({ provider: "codex", runId: "r", sink: () => {} });
+  const item = { type: "command_execution", id: "item_0" };
+  const failed = { ...item, status: "failed", exit_code: 1 };
+  observer.observe({ type: "turn.started" });
+  observer.observe({ type: "item.started", item });
+  observer.observe({ type: "item.completed", item: failed });
+  observer.observe({ type: "turn.completed" });
+  observer.observe({ type: "turn.started" });
+  observer.observe({ type: "item.started", item });
+  observer.observe({ type: "item.completed", item: failed });
+  observer.observe({ type: "item.started", item: { ...item, id: "item_1" } });
+  observer.observe({ type: "item.started", item: { ...item, id: "item_2" } });
+  observer.observe({ type: "item.completed", item: { ...failed, id: "item_2", type: "file_change" } });
+  observer.observe({ type: "item.started", item: { ...item, id: "item_3" } });
+  observer.observe({ type: "thread.started", thread_id: "restarted-thread" });
+  observer.observe({ type: "item.completed", item: { ...failed, id: "item_3" } });
+  observer.observe({ type: "turn.completed" });
+  observer.observe({ type: "item.completed", item: { ...failed, id: "item_1" } });
+  const summary = observer.finish("stream-ended");
+  assert.ok(summary);
+  assert.equal(summary.eligibleResults, 1);
+  assert.equal(summary.excluded.replays, 2);
+  assert.equal(summary.excluded.ambiguous, 1);
+  assert.equal(summary.excluded.unknown, 2);
+  assert.equal(summary.completeness, "incomplete");
+});
+
+test("test/worker-tool-lineage-joins.test.ts delayed Claude results cannot start an episode after a turn boundary", () => {
+  const rows: WorkerToolReceipt[] = [];
+  const observer = createWorkerToolLineage({ provider: "claude", runId: "r", sink: row => rows.push(row) });
+  observer.observe({ type: "assistant", message: { id: "first", content: ["a", "b", "c"].map(id => ({
+    type: "tool_use", id, name: "WebFetch",
+  })) } });
+  const result = (id: string) => observer.observe({ type: "user", message: { content: [
+    { type: "tool_result", tool_use_id: id, is_error: true },
+  ] } });
+  result("a");
+  observer.observe({ type: "assistant", message: { id: "next", content: [{ type: "text", text: "the next turn" }] } });
+  result("b");
+  result("c");
+  const summary = observer.finish("stream-ended");
+  assert.ok(summary);
+  assert.equal(rows.filter(row => row.state === "joined" && row.result === "error").length, 3);
+  assert.equal(summary.eligibleResults, 1);
+  assert.equal(summary.excluded.unknown, 2);
+  assert.deepEqual(summary.byTool, [
+    { tool: "WebFetch", successes: 0, errors: 1, episodes: 0, episodeErrors: 0, longestEpisode: 0 },
+  ]);
+});
