@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { defaultRunGate, preopenGateLedgerFields, runPreopenGate } from "#src/lib/preopen-gate.js";
-import { compileCacheSize, createGateSandboxMetrics, parseGateSandboxMeasurement, privateTmpBytes } from "#src/lib/gate-sandbox-metrics.js";
+import { compileCacheSize, createGateSandboxMetrics, parseGateSandboxMeasurement, privateTmpBytes, tsxCacheRoot } from "#src/lib/gate-sandbox-metrics.js";
 import { preflightCommand, preflightSummaryTarget } from "#src/run-task.js";
 import { repoRoot } from "#test/helpers/repo-root.js";
 
@@ -145,6 +145,39 @@ test("W1-T9739: the real cache walker is bounded and never follows a cache symli
     execFileSync("mkfifo", [join(dir, "pipe")]);
     assert.throws(() => compileCacheSize(dir), /non-file/);
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("W1-T17130 criterion 4: the pre-open gate measures whichever of the two tsx cache folders exists", (t) => {
+  if (process.platform !== "linux") return t.skip("cache measurement is Linux-only");
+  const dir = mkdtempSync(join(tmpdir(), "rmd-t17130-default-"));
+  const before = process.env.TMPDIR, uid = process.geteuid!();
+  try {
+    process.env.TMPDIR = dir;
+    // The installed tsx writes its own folder, whichever name it uses; the default root finds it.
+    const entry = join(dir, "entry.ts");
+    writeFileSync(entry, "export const entry: number = 1;\n");
+    execFileSync(process.execPath, ["--import", import.meta.resolve("tsx"), entry],
+      { env: { ...process.env, TMPDIR: dir, NODE_V8_COVERAGE: "", TSX_DISABLE_CACHE: "" } });
+    assert.ok(compileCacheSize().files > 0, "the cache the installed tsx just wrote is measured");
+    // Up to 4.23.15 the cache is tsx-<uid>; after it, tsx-cache-<uid>. Lay out each by hand.
+    rmSync(join(dir, `tsx-cache-${uid}`), { recursive: true, force: true });
+    mkdirSync(join(dir, `tsx-${uid}`), { recursive: true });
+    writeFileSync(join(dir, `tsx-${uid}`, `1-${"a".repeat(40)}`), "old");
+    assert.equal(tsxCacheRoot(), join(dir, `tsx-${uid}`));
+    const old = compileCacheSize();
+    mkdirSync(join(dir, `tsx-cache-${uid}`));
+    writeFileSync(join(dir, `tsx-cache-${uid}`, `1-${"b".repeat(40)}`), "compiled");
+    writeFileSync(join(dir, `tsx-cache-${uid}`, "1-expiry"), "1");
+    assert.equal(tsxCacheRoot(), join(dir, `tsx-cache-${uid}`));
+    assert.deepEqual(compileCacheSize(), { files: 2, bytes: 9 }, "the newer folder is the one measured");
+    assert.notDeepEqual(old, { files: 2, bytes: 9 }, "control: the old folder reads differently");
+    rmSync(join(dir, `tsx-cache-${uid}`), { recursive: true });
+    symlinkSync(join(dir, `tsx-${uid}`), join(dir, `tsx-cache-${uid}`));
+    assert.throws(() => compileCacheSize(), /ELOOP|ENOTDIR/, "a symlinked newer folder is unknown, never the older total");
+  } finally {
+    if (before === undefined) delete process.env.TMPDIR; else process.env.TMPDIR = before;
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("W1-T9739: cache metadata and traversal stay on the same opened directory during replacement", (t) => {
