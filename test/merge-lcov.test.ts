@@ -896,25 +896,29 @@ test('coverage merge CLI names an unreadable raw coverage directory', () => {
   assert.throws(() => runMerger(output, missing), /cannot read raw coverage directory/);
 });
 
-test('coverage merge CLI refuses a Node runtime that differs from the repository pin', (t) => {
-  const { dir } = ownedFixtureDir(t, 'merge-node-version-mismatch-');
+test('coverage merge CLI refuses a Node runtime that differs from the repository pin', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'merge-node-version-mismatch-'));
   const script = join(process.cwd(), 'scripts/coverage-merge-ratchet.mjs');
   const output = join(dir, 'merged.info');
   const expected = readFileSync(join(REPO_ROOT, '.nvmrc'), 'utf8').trim().replace(/^v/, '');
   const mismatch = `${Number(expected.split('.')[0]) + 1}.0.0`;
   const preload = 'data:text/javascript,' + encodeURIComponent(`Object.defineProperty(process, 'version', { value: ${JSON.stringify('v' + mismatch)} });`);
 
-  assert.throws(
-    () => execFileSync(process.execPath, ['--import', preload, '--expose-internals', script, '--output', output, join(dir, 'raw')], {
-      cwd: dir,
-      encoding: 'utf8',
-      stdio: 'pipe',
-    }),
-    (error: unknown) => {
-      const message = String(error);
-      return message.includes(`repository-pinned Node ${expected}; running ${mismatch}`);
-    },
-  );
+  try {
+    assert.throws(
+      () => execFileSync(process.execPath, ['--import', preload, '--expose-internals', script, '--output', output, join(dir, 'raw')], {
+        cwd: dir,
+        encoding: 'utf8',
+        stdio: 'pipe',
+      }),
+      (error: unknown) => {
+        const message = String(error);
+        return message.includes(`repository-pinned Node ${expected}; running ${mismatch}`);
+      },
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('W1-T14119 criterion 4: both direct-loading tests fail on a mismatched runtime before loading coverage internals', () => {
