@@ -284,6 +284,12 @@
       "grepHint": "W1-T16288 task record location"
     },
     {
+      "path": "docs/audits/w1-t16749-authoritative-record.md",
+      "title": "W1-T16749 authoritative record search",
+      "summary": "",
+      "grepHint": "W1-T16749 authoritative record search"
+    },
+    {
       "path": "docs/audits/w1-t17015-authoritative-record.md",
       "title": "W1-T17015 authoritative record search",
       "summary": "authoritative-record-verdict: FOUND `craigoley/remudero-ops@24f75f9da5ad46646901f2027d62e5a7cfd13604` `plan/tasks.d/W1-T17015-ledger-rotation-keeps-the-direct-…",
@@ -1364,6 +1370,12 @@
       "grepHint": "W1-T16916 contract and incident CI recovery"
     },
     {
+      "path": "docs/forensics/w1-t17164-authoritative-record.md",
+      "title": "W1-T17164 task record on origin/main",
+      "summary": "origin/main commit: `8b53587c658f66d0afc0b439e0a00497760c1449`",
+      "grepHint": "W1-T17164 task record on origin/main"
+    },
+    {
       "path": "docs/forensics/w1-t9930-blocked-inflight-attribution.md",
       "title": "W1-T9930: blocked_inflight verdicts versus the lifetime attribution counter",
       "summary": "Evidence: every ledger row with `task_id` W1-T9930, taken from the live `ledger.ndjson` plus all",
@@ -1380,6 +1392,12 @@
       "title": "Why a review refuses head-task-metadata-unavailable",
       "summary": "Partial forensic record for W1-T10346: verified mechanisms and historical reports, with the missing cohort evidence identified explicitly.",
       "grepHint": "Why a review refuses head-task-metadata-unavailable"
+    },
+    {
+      "path": "docs/forensics/wipe-test-harness-dotfiles.md",
+      "title": "Do harness dotfiles make wipe-test trees appear dirty?",
+      "summary": "The observed dotfiles do not establish harness contamination: the candidate root files are tracked and unchanged, while the surviving sandbox's dirt consists o…",
+      "grepHint": "Do harness dotfiles make wipe-test trees appear dirty?"
     },
     {
       "path": "docs/forensics/wipe-test.md",

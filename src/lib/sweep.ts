@@ -1,5 +1,6 @@
 import { hasNonBotAuthor, namePathLanding, type DependencyMainIdentity } from "./dependency-main-identity.js";
 import { FIX_CLAIM_YIELDED_STEP } from "./adaptive-wip.js";
+import { neutralizeFenceMarkers } from "./fix-fence.js";
 import { onlyDurationTailStops } from "./reviewer-duration-tail.js";
 import { registerProcessExitLatch } from "./process-exit-latches.js";
 import { composeSecondaryPlan, findTaskInCatalogs, type TaskLookupOptions, type TaskLookupResult } from "./task-lookup.js";
@@ -113,6 +114,7 @@ import {
   type ArmOutcome,
   type DisarmOutcome,
   type StackPrerequisiteCheck,
+  type RecordCorrection,
 } from "./arm-auto-merge.js";
 import { diagnoseBodyDefects, planFilingAcceptanceCure, type BodyCriterion, type BodyRepairDeps, type PlanFilingDiffAtHead } from "./body-repair.js";
 import { RATCHET_JUDGE_DECIDED_STEP, armedRejudgeHold, judgeMergedRatchets, ratchetJudgeLedgerFields, ratchetReadsAnyPath, withheldRatchetFixRoute, type MergedRatchetJudgement, type SweepFixRoute } from "./merged-ratchet-verdict.js";
@@ -13276,23 +13278,41 @@ export function restMainInheritanceReads(
   };
 }
 
+interface MainRepairRed {
+  offendingSha: string;
+  red: MainRedSignature;
+  key?: string;
+  prs: Map<number, { firstSeen: string; mergeBase?: string }>;
+  resolved: boolean;
+  fixedAt?: string;
+}
+
 /** The handed-over and located reds main repair holds, by offending sha, with the PRs each was handed. */
-export function mainRepairRedsFromLedger(
-  lines: readonly Record<string, unknown>[],
-): Array<{ offendingSha: string; red: MainRedSignature; prs: Map<number, string>; resolved: boolean }> {
-  const bySha = new Map<string, { offendingSha: string; red: MainRedSignature; prs: Map<number, string>; resolved: boolean }>();
+export function mainRepairRedsFromLedger(lines: readonly Record<string, unknown>[]): MainRepairRed[] {
+  const bySha = new Map<string, MainRepairRed>();
   for (const line of lines) {
     const sha = line.offending_sha;
     if (typeof sha !== "string") continue;
     const opens = line.step === "main.repair.located" || (line.step === MAIN_INHERITED_RED_STEP && line.outcome === "opened");
     const red = mainRedOfRow(line);
-    if (opens && red && (!bySha.get(sha) || bySha.get(sha)!.resolved)) bySha.set(sha, { offendingSha: sha, red, prs: new Map(), resolved: false });
+    if (opens && red && (!bySha.get(sha) || bySha.get(sha)!.resolved)) {
+      bySha.set(sha, { offendingSha: sha, red, prs: new Map(), resolved: false,
+        ...(typeof line.record_key === "string" ? { key: line.record_key } : {}) });
+    }
     const record = bySha.get(sha);
     if (!record) continue;
-    if (line.step === "main.repair.resolved") record.resolved = true;
+    if (line.step === "main.repair.resolved") {
+      record.resolved = true;
+      if (typeof line.fixed_at_sha === "string") record.fixedAt = line.fixed_at_sha;
+    }
     if (line.step !== MAIN_INHERITED_RED_STEP || !Array.isArray(line.inherited_prs)) continue;
     for (const pr of line.inherited_prs as Array<Record<string, unknown>>) {
-      if (typeof pr?.pr_number === "number" && !record.prs.has(pr.pr_number)) record.prs.set(pr.pr_number, String(pr.first_seen_at ?? line.ts ?? ""));
+      if (typeof pr?.pr_number !== "number") continue;
+      const prior = record.prs.get(pr.pr_number);
+      record.prs.set(pr.pr_number, {
+        firstSeen: prior?.firstSeen ?? String(pr.first_seen_at ?? line.ts ?? ""),
+        mergeBase: typeof pr.merge_base === "string" ? pr.merge_base : prior?.mergeBase,
+      });
     }
   }
   return [...bySha.values()];
@@ -13646,25 +13666,77 @@ function correctedRecordWaitsForMain(lines: readonly Record<string, unknown>[], 
   return mainTip !== undefined && tips.has(mainTip) && rows.every(row => tips.has(String(row.main_sha))) ? mainTip : undefined;
 }
 
+/** W1-T17248: the ops commit that last changed a task record, or why the host's ops checkout could not name it. */
+type OpsRecordCommit = { commit: string; committedAt: string } | { unread: string };
+/** W1-T17248: W1-T17037's `waiting` correction, as the sweep reads it, beside main's tip commit time. */
+type RecordCorrectionWait = Omit<Extract<RecordCorrection, { state: "waiting" }>, "state" | "files"> & { mainCommittedAt: string };
+type RecordCorrectionRead = { wait?: RecordCorrectionWait; unread?: string };
+
+/** W1-T17248: the newest commit of an ops task record, read in the host's ops checkout at the commit the bound catalog
+ *  snapshot was read at: no fetch and no GitHub read. Undefined (decided as before) for a record core's own plan holds or
+ *  no bound task file; `unread`, in fixed words, when that checkout cannot answer. */
+async function readOpsRecordCommit(taskId: string, stateDir: string): Promise<OpsRecordCommit | undefined> {
+  const readers = sweepTaskReaders.getStore();
+  const publicPlan = readers?.reloadPlanForFixImpl();
+  if (publicPlan === undefined || publicPlan.byId.has(taskId)) return undefined;
+  const snapshot = readBoundOpsCatalog(readers?.opsCatalogForContract, stateDir);
+  const task = snapshot?.plan?.byId.get(taskId);
+  const bound = task && boundOpsShard({ commit: snapshot?.opsCommit, lastGood: snapshot?.lastGood, task });
+  const destination = planDestinationRepository(stateDir);
+  if (bound === undefined || destination.outcome !== "named") return undefined;
+  try {
+    const [commit = "", committedAt = ""] = (await hostWorktreeGitAsync(destination.checkoutDir,
+      ["log", "-1", "--format=%H%x1f%cI", bound.commit, "--", bound.relPath])).trim().split("\x1f");
+    if (/^[0-9a-f]{40}$/.test(commit) && Number.isFinite(Date.parse(committedAt))) return { commit, committedAt };
+  } catch {
+    // Deliberate: git's text can name private catalog paths, so the unread reading below says it in fixed words.
+  }
+  return { unread: "the ops checkout could not read the record's history at the catalog snapshot's commit" };
+}
+
+/** W1-T17248 (W1-T17037's comparison): the record's newest ops commit, when it is newer than main's tip commit, so a merge
+ *  base at that tip still reads the record it replaced. Undefined when it is not, or when either time is unread. */
+function recordCorrectionWaitsForMain(record: OpsRecordCommit | undefined, mainTip: string | undefined,
+  mainCommittedAt: string | undefined): RecordCorrectionWait | undefined {
+  if (record === undefined || "unread" in record || mainTip === undefined || mainCommittedAt === undefined) return undefined;
+  const main = Date.parse(mainCommittedAt);
+  return Number.isFinite(main) && Date.parse(record.committedAt) > main ? { ...record, mainTip, mainCommittedAt } : undefined;
+}
+
+/** W1-T17248: what the refresh and the fix lane both say while the corrected record waits for main, and the row's fields. */
+function recordCorrectionWaitReason(wait: RecordCorrectionWait): { reason: string; fields: Record<string, unknown> } {
+  return {
+    reason: `the corrected task record waits for main: its correction (ops ${wait.commit.slice(0, 12)}, ${wait.committedAt}) ` +
+      `is newer than main's tip ${wait.mainTip.slice(0, 10)} (${wait.mainCommittedAt}), so no merge base can read it yet — ` +
+      "the branch is refreshed once main is newer; no refresh attempt or fix round spent",
+    fields: { record_correction_waits_for_main: wait.mainTip, correction_commit: wait.commit,
+      correction_committed_at: wait.committedAt, main_committed_at: wait.mainCommittedAt },
+  };
+}
+
 /** W1-T17229: the fix lane's stand-down while a corrected record waits for main. Only a green-or-pending head whose every
  *  unmet criterion is the merge-base scope refusal its current ops record answers waits; any other unmet criterion or a
- *  red check gets its fix round. The ledger is read first, so the catalog is read only for a head that answered up-to-date. */
-function correctedRecordWaitStandDown(lines: readonly Record<string, unknown>[], pr: OpenPrView, mainTip: string | undefined,
-  ledgerPath: string): { mainTip: string; reason: string } | undefined {
-  if (mainTip === undefined || pr.checksState === "red" || !lines.some(row => row.step === CONTRACT_AMENDED_REFRESH_STEP &&
-    row.pr_number === pr.prNumber && row.head_sha === pr.headSha && row.main_sha === mainTip && row.outcome === "up-to-date")) {
-    return undefined;
-  }
+ *  red check gets its fix round. It waits while the refresh found nothing to merge at main's tip, or (W1-T17248) while the
+ *  record's correction is newer than that tip; the checkout is read only for a head the current record answers. */
+async function correctedRecordWaitStandDown(lines: readonly Record<string, unknown>[], pr: OpenPrView,
+  mainTip: string | undefined, ledgerPath: string, correctionFor: (pr: OpenPrView) => Promise<RecordCorrectionRead>,
+): Promise<{ mainTip: string; reason: string; fields?: Record<string, unknown> } | undefined> {
+  if (mainTip === undefined || pr.checksState === "red") return undefined;
   const unmet = pr.unmetCriteria.filter(criterion => !criterion.met);
   if (!unmet.every(criterion => typeof criterion.reason === "string" &&
     criterion.reason.startsWith(`${SCOPE_EXCEEDED_GATE_REFUSAL}:`))) return undefined;
   const readers = sweepTaskReaders.getStore();
   const revision = reviewScopeRefusalRevision(pr, () => readBoundOpsCatalog(readers?.opsCatalogForContract, dirname(ledgerPath)),
     readers?.reloadPlanForFixImpl);
-  const waits = revision === undefined ? undefined : correctedRecordWaitsForMain(lines, pr, revision, mainTip);
-  return waits === undefined ? undefined : { mainTip: waits, reason: `the corrected task record waits for main: its refresh ` +
-    `at main ${waits.slice(0, 10)} found nothing to merge, and main has not moved since — the branch is refreshed again ` +
-    "once it does; no fix round" };
+  if (revision === undefined) return undefined;
+  const waits = correctedRecordWaitsForMain(lines, pr, revision, mainTip);
+  if (waits !== undefined) {
+    return { mainTip: waits, reason: `the corrected task record waits for main: its refresh ` +
+      `at main ${waits.slice(0, 10)} found nothing to merge, and main has not moved since — the branch is refreshed again ` +
+      "once it does; no fix round" };
+  }
+  const { wait } = await correctionFor(pr);
+  return wait === undefined ? undefined : { mainTip: wait.mainTip, ...recordCorrectionWaitReason(wait) };
 }
 
 function opsScopeAmendmentRevision(
@@ -15368,7 +15440,10 @@ function describeCiFailures(pr: OpenPrView): string {
       // operator who then discovers the log was never read. Say so in the SAME sentence that names
       // the check, through the one shared renderer.
       const logNote = f.logUnavailable ? ` — ${describeCiLogUnavailable(f.logUnavailable)}` : "";
-      return `${f.name} failed on ${sha}${rangeNote}${logNote}`;
+      const statusNote = f.logUnavailable?.kind === "no-job-id" && f.statusDescription
+        ? `; its commit status description reads '${neutralizeFenceMarkers(f.statusDescription).slice(0, MAX_CI_LOG_FAILURE_DETAIL)}'`
+        : "";
+      return `${f.name} failed on ${sha}${rangeNote}${logNote}${statusNote}`;
     })
     .join("; ");
 }
@@ -20961,6 +21036,10 @@ export interface SweepDeps {
    *  seed is untouched — only the `await` moves into {@link drainDetachedSweepActions}. NOT AN
    *  ADMISSION CHANGE. A freshness early end awaits this pass's begun fixes before returning. */
   detachFixWait?: boolean;
+  /** A light pass never waits for a base-reproduction probe: an unprobed main sha starts the probe detached, this pass
+   *  stands that pull request down with no fix dispatched and no strike spent, and a later pass acts on the verdict the
+   *  probe wrote to the ledger. The probe queue is host-wide and serial, so awaiting it held a whole batch 20-40 min. */
+  detachBaseProbe?: boolean;
   /** W1-T5491: the light pass owns this review promise and releases its reservation on settlement. The daemon's
    *  full pass sets it too: it then waits for each review's disposition row, never for the review, and pulls the next. */
   detachReviewWait?: (work: Promise<void>) => void;
@@ -22509,6 +22588,8 @@ export const CODE_SCANNING_CONFIGURATION_WARNING_ESCALATED_STEP = "security.code
 const SECURITY_PRODUCER_REDISPATCHED_STEP = "security.producer_redispatched";
 const CODEQL_RESULT_MISSING = "trusted-exact-head-codeql-result-missing";
 const SECURITY_API_UNAVAILABLE = "security-api-unavailable";
+/** W1-T17505 — the producer's description on a PENDING status that waits for this head's CodeQL result. */
+const CODEQL_RESULT_MISSING_STATUS = `unknown: ${CODEQL_RESULT_MISSING}`;
 const SECURITY_API_UNAVAILABLE_WAIT_REASON = `security-merge-policy unknown at this head: ${SECURITY_API_UNAVAILABLE} — ` +
   "GitHub's API failed while the trusted producer read this head; re-reading, no fix round and no strike";
 const CODEQL_CONFIGURATION_WAIT_REASON = `security-merge-policy unknown at this head: ${CODEQL_CONFIGURATION_NOT_FOUND} — ` +
@@ -22571,9 +22652,11 @@ function codeqlNeverRejudged(body: unknown, headSha: string, standing: number): 
 /** W1-T13787 / W1-T14772 — dispatch the trusted producer once per PR head. Its receipt is written under the ledger lock
  *  BEFORE the dispatch, so a failed send is never repeated at this head. `unrecorded` names a receipt that could not be
  *  written (nothing was dispatched; the next pass tries again); otherwise `note` says what this pass did. It never writes
- *  a status, grants or merges. */
+ *  a status, grants or merges. `posted` is the receipt's reading of the standing status (W1-T17505: a pending one carries
+ *  no refusal on the view). */
 async function redispatchSecurityProducerOnce(deps: SweepDeps, lines: ReadonlyArray<Record<string, unknown>>, pr: OpenPrView,
-  row: { run_id: string; task_id: string; pr_number: number; pr_url: string; head_sha: string }, fresh: string): Promise<{ unrecorded?: string; note: string }> {
+  row: { run_id: string; task_id: string; pr_number: number; pr_url: string; head_sha: string }, fresh: string,
+  posted = `${pr.securityMergePolicy?.state}: ${pr.securityMergePolicy?.reason}`): Promise<{ unrecorded?: string; note: string }> {
   const appendLine = deps.appendLine ?? appendLedger;
   const failed = (error: unknown) => String((error as Error)?.message ?? error);
   const alreadyDispatched = (line: Record<string, unknown>) =>
@@ -22595,8 +22678,7 @@ async function redispatchSecurityProducerOnce(deps: SweepDeps, lines: ReadonlyAr
           recorded = history.rows.some(alreadyDispatched);
         }
         if (!recorded) {
-          appendLine(deps.ledgerPath, { ...row, step: SECURITY_PRODUCER_REDISPATCHED_STEP, decision: fresh,
-            posted_status: `${pr.securityMergePolicy?.state}: ${pr.securityMergePolicy?.reason}` });
+          appendLine(deps.ledgerPath, { ...row, step: SECURITY_PRODUCER_REDISPATCHED_STEP, decision: fresh, posted_status: posted });
           claimed = true;
         }
       } finally {
@@ -22646,6 +22728,78 @@ export async function observeSecurityApiUnavailable(deps: SweepDeps, lines: Read
   const row = { run_id: deps.runId, task_id: pr.taskId ?? "SWEEP", pr_number: pr.prNumber, pr_url: pr.prUrl, head_sha: pr.headSha };
   const dispatched = await redispatchSecurityProducerOnce(deps, lines, pr, row, fresh);
   return `${waitReason} — ${dispatched.unrecorded ?? dispatched.note}`;
+}
+
+/** W1-T17505 — the producer posts security-merge-policy PENDING only while this head's CodeQL run is in flight, and that
+ *  run's completion re-runs it. A re-run that dies on a GitHub transient leaves the pending standing with nothing to
+ *  re-run it. The snapshot never carries a pending status's description (the tick reader's refusal reader reads only error
+ *  and failure) and ci-gate's contract does not list the policy, so this is the snapshot's whole share of the shape:
+ *  checks pending, nothing red, cancelled or failing review, and no ci-gate child pending. */
+export function securityPolicyPendingAfterCodeqlWait(pr: OpenPrView): boolean {
+  if (pr.checksState !== "pending" || pr.reviewState === "failure" || (pr.redRequiredChecks?.length ?? 0) > 0 ||
+    (pr.ciFailures?.length ?? 0) > 0 || (pr.cancelledRequiredChecks?.length ?? 0) > 0) return false;
+  if ((pr.pendingRequiredChecks ?? []).some((name) => name !== SECURITY_MERGE_POLICY_CONTEXT)) return false;
+  return pr.securityMergePolicy === undefined ||
+    (pr.securityMergePolicy.state === "unknown" && pr.securityMergePolicy.reason === CODEQL_RESULT_MISSING);
+}
+
+/** This head's CodeQL workflow runs read whole: at least one, and every one completed; the latest to finish. An unread
+ *  or truncated listing, or any run at this head still queued or in progress, never matches. */
+function codeqlCompletedAtHead(body: unknown, headSha: string): { id: number; updated_at: string } | undefined {
+  const listing = body as { total_count?: unknown; workflow_runs?: unknown } | null;
+  const runs = listing?.workflow_runs;
+  if (!Array.isArray(runs) || (typeof listing?.total_count === "number" && listing.total_count > runs.length)) return undefined;
+  const atHead = runs.filter((run) => run?.head_sha === headSha);
+  if (atHead.length === 0 || atHead.some((run) => run.status !== "completed")) return undefined;
+  return atHead.reduce((a, b) => String(b.updated_at) > String(a.updated_at) ? b : a);
+}
+
+/** A fresh rollup whose only running context is the producer's PENDING wait for this head's CodeQL result. */
+function onlySecurityPolicyPending(rollup: RollupCheckEntry[] | undefined): boolean {
+  const latest = dedupeRollupByLatestAttempt((rollup ?? []).filter((c) => c.name !== REVIEW_CONTEXT && c.context !== REVIEW_CONTEXT));
+  const running = latest.filter((c) => !REQUIRED_CHECK_OK.has(rollupState(c)) && !REQUIRED_CHECK_FAIL.has(rollupState(c)));
+  const policy = running[0] as (RollupCheckEntry & { description?: unknown }) | undefined;
+  return running.length === 1 && policy?.context === SECURITY_MERGE_POLICY_CONTEXT && rollupState(policy) === "PENDING" &&
+    policy.description === CODEQL_RESULT_MISSING_STATUS;
+}
+
+/** W1-T17505 — one full pass over a pending security-merge-policy. Once this head's CodeQL run completed, a fresh rollup
+ *  still shows the producer's pending wait as the only running context, and a fresh decision answers this head, the trusted
+ *  producer is re-run once for the head. CodeQL still running, a status that moved, or a read at another head returns the
+ *  rows' own reason unchanged; a read that throws is named and dispatches nothing. It never writes a status itself. */
+export async function observeSecurityPolicyPendingAfterCodeql(deps: SweepDeps, lines: ReadonlyArray<Record<string, unknown>>,
+  pr: OpenPrView, reason: string): Promise<string> {
+  if (!deps.readCodeqlWorkflowRuns || !deps.readCiGateRollup || !deps.readSecurityMergeObservation ||
+    !deps.dispatchSecurityMergeProducer) return reason;
+  const failed = (what: string, error: unknown) =>
+    `${reason} — the security-merge-policy producer re-run was not judged this pass: ${what} unread (${String((error as Error)?.message ?? error)})`;
+  let run: { id: number; updated_at: string } | undefined;
+  try {
+    run = codeqlCompletedAtHead(await deps.readCodeqlWorkflowRuns(pr), pr.headSha);
+  } catch (error) {
+    // Named in the disposed row; nothing is dispatched, and the next pass reads again.
+    return failed("CodeQL workflow runs", error);
+  }
+  if (run === undefined) return reason;
+  try {
+    if (!onlySecurityPolicyPending(await deps.readCiGateRollup(pr))) return reason;
+  } catch (error) {
+    // Named in the disposed row; nothing is dispatched, and the next pass reads again.
+    return failed("the security-merge-policy status", error);
+  }
+  let observed: SecurityMergeObservation;
+  try {
+    observed = await deps.readSecurityMergeObservation(pr);
+  } catch (error) {
+    // Named in the disposed row; nothing is dispatched, and the next pass reads again.
+    return failed("the security decision", error);
+  }
+  if (observed.headSha !== pr.headSha) return reason;
+  const fresh = `${observed.decision.state}: ${observed.decision.reason}`;
+  const row = { run_id: deps.runId, task_id: pr.taskId ?? "SWEEP", pr_number: pr.prNumber, pr_url: pr.prUrl, head_sha: pr.headSha };
+  const dispatched = await redispatchSecurityProducerOnce(deps, lines, pr, row, fresh, CODEQL_RESULT_MISSING_STATUS);
+  return `${reason} — security-merge-policy still pending (${CODEQL_RESULT_MISSING_STATUS}) after CodeQL workflow run ` +
+    `${run.id} completed at ${run.updated_at}: ${dispatched.unrecorded ?? dispatched.note}`;
 }
 
 /** W1-T13470 — one full pass over a configuration-not-found wait; returns the wait's reason with what this pass did. */
@@ -24735,6 +24889,13 @@ export async function abandonDetachedSweepAction(descriptor: DetachedSweepAction
 /** W1-T2379: hand a started action to {@link detachedSweepActions} so the caller need not await it.
  *  The stored promise is already settled-safe — its rejection is caught here — so a drain can never
  *  itself reject. */
+/** The base-reproduction probes a light pass started and has not seen settle, keyed by main sha and test files, so a
+ *  pass that comes back before the verdict waits again instead of queueing the same probe twice. */
+const baseProbesInFlight = new Map<string, Promise<unknown>>();
+const baseProbeFlightKey = (mainSha: string, files: readonly string[]) => `${mainSha}\n${[...files].sort().join("\n")}`;
+/** The stand-down a light pass writes while its pull request's base-reproduction probe runs detached. */
+export const BASE_PROBE_RUNNING_REASON = "base reproduction running";
+
 export function detachSweepAction(
   work: Promise<unknown> | ((onPhase: DetachedFixPhaseObserver) => Promise<unknown>),
   action: Omit<DetachedSweepActionRegistration, "startedAtMs" | "phase"> & { phase?: DetachedFixPhase; startedAtMs?: number },
@@ -28685,7 +28846,8 @@ async function runSweepPinned(
         stalledFiles.some(file => !reproductionCache.has(probeCacheKey(mainTipSha, file)))) {
       if (deps.reproduceFailingTestsOnMain) {
         const probe = await probeMain(pr, stalledFiles, mainTipSha, deps.reproduceFailingTestsOnMain);
-        if (probe.verdict === "unrunnable" || probe.files.some(file => file.outcome === "unrunnable")) {
+        if (probe === undefined) diagnoses.push(`main reproduction running at ${mainTipSha}`);
+        else if (probe.verdict === "unrunnable" || probe.files.some(file => file.outcome === "unrunnable")) {
           const reason = probe.setup_error ?? probe.reason ??
             probe.files.filter(file => file.outcome === "unrunnable").map(file => file.reason ?? "probe returned no outcome").join("; ");
           diagnoses.push(`main reproduction unrunnable (${boundedBaseProbeReason(reason)})`);
@@ -29313,6 +29475,17 @@ async function runSweepPinned(
     log("sweep.strike_ladder.main_read_failed", { reason: String(error) });
   }
   const mainTipSha = mainRepair?.sha ?? (deps.readMainTip ? await deps.readMainTip() : undefined);
+  // W1-T17248: main's tip commit time from the pass's one main read, and each ops record's newest commit, read once a pass.
+  const mainTipCommittedAt = mainRepair?.sha === mainTipSha ? mainRepair?.committedAt : undefined;
+  const opsRecordCommits = new Map<string, Promise<OpsRecordCommit | undefined>>();
+  const recordCorrectionFor = async (pr: OpenPrView): Promise<RecordCorrectionRead> => {
+    if (pr.taskId === undefined || mainTipSha === undefined || mainTipCommittedAt === undefined) return {};
+    let read = opsRecordCommits.get(pr.taskId);
+    if (read === undefined) opsRecordCommits.set(pr.taskId, read = readOpsRecordCommit(pr.taskId, dirname(deps.ledgerPath)));
+    const record = await read;
+    return record !== undefined && "unread" in record ? { unread: record.unread }
+      : { wait: recordCorrectionWaitsForMain(record, mainTipSha, mainTipCommittedAt) };
+  };
   // W1-T2620 — AT MOST ONE base-caused PR selected for release THIS pass, oldest activity first,
   // computed ONCE before the walk — the same single-winner shape `selectUpdateBranchTarget` uses.
   const baseCausedReleaseTarget =
@@ -29334,14 +29507,23 @@ async function runSweepPinned(
     const held = mainRepairRedsFromLedger(ledgerLines);
     for (const red of mainInherited.reds) {
       const owner = held.findLast((record) => !record.resolved && mainRedCovers(red.red, record.red));
-      const joined = owner ? red.prs.filter((p) => !owner.prs.has(p.prNumber)) : red.prs;
-      if (owner && joined.length === 0) continue;
+      const fixedAt = held.findLast((record) => record.fixedAt && record.key === red.key)?.fixedAt;
+      if (!owner && fixedAt && mainTipSha) {
+        try {
+          const bases = [...new Set(red.prs.map((pr) => pr.mergeBase))];
+          if ((mainTipSha === fixedAt || await deps.mainInheritance.contains(mainTipSha, fixedAt)) &&
+              (await Promise.all(bases.map((base) => base !== fixedAt && deps.mainInheritance!.contains(fixedAt, base)))).every(Boolean)) continue;
+        } catch (error) {
+          log("sweep.main_inherited.unreadable", { reason: String((error as Error)?.message ?? error) });
+        }
+      }
+      if (owner && red.prs.every((pr) => owner.prs.get(pr.prNumber)?.mergeBase === pr.mergeBase)) continue;
       const seenAt = clockFromMillisFn(() => now).iso();
       appendLine(deps.ledgerPath, { run_id: deps.runId, task_id: "SWEEP", step: MAIN_INHERITED_RED_STEP,
         outcome: owner ? "advanced" : "opened", offending_sha: owner?.offendingSha ?? red.candidateSha,
         candidate_sha: red.candidateSha, record_key: red.key, ...mainRedFields(red.red), test_files: [...red.files],
         inherited_prs: red.prs.map((p) => ({ pr_number: p.prNumber, head_sha: p.headSha, merge_base: p.mergeBase,
-          first_seen_at: owner?.prs.get(p.prNumber) ?? seenAt })),
+          first_seen_at: owner?.prs.get(p.prNumber)?.firstSeen ?? seenAt })),
         log_excerpt: red.logExcerpt });
     }
   }
@@ -29363,9 +29545,35 @@ async function runSweepPinned(
       ...(verdict === "reproduced" ? { state: "red", failing_suites: [...suites] } : { state: "green", suites: [...suites] }),
       pr_number: pr.prNumber, head_sha: pr.headSha });
   };
+  // A light pass starts an unprobed main's probe and returns undefined: the verdict lands in the ledger for a later pass.
   const probeMain = async (pr: OpenPrView, reproductionFiles: readonly string[], mainSha: string,
     reproduce: NonNullable<SweepDeps["reproduceFailingTestsOnMain"]>) => {
     const missing = reproductionFiles.filter((file) => !reproductionCache.has(probeCacheKey(mainSha, file)));
+    if (deps.detachBaseProbe === true && missing.length > 0 && reproductionFiles.length <= BASE_REPRODUCTION_MAX_FILES) {
+      const flightKey = baseProbeFlightKey(mainSha, missing);
+      type ProbeRow = Awaited<ReturnType<typeof probeMainNow>>;
+      let work = baseProbesInFlight.get(flightKey) as Promise<ProbeRow | undefined> | undefined;
+      if (work === undefined) {
+        const started = probeMainNow(pr, reproductionFiles, missing, mainSha, reproduce);
+        work = started.then((row): ProbeRow | undefined => row, (error: unknown) => {
+          deps.log?.("sweep.base_reproduction.queue_failed", { pr_number: pr.prNumber, head_sha: pr.headSha, main_sha: mainSha,
+            reason: boundedBaseProbeReason(error) });
+          return undefined;
+        });
+        baseProbesInFlight.set(flightKey, work);
+        const settledWork = work;
+        void settledWork.then(() => { if (baseProbesInFlight.get(flightKey) === settledWork) baseProbesInFlight.delete(flightKey); });
+        detachSweepAction(settledWork, { actionKind: "light-pass-action", taskId: pr.taskId ?? `PR-${pr.prNumber}` });
+      }
+      // Not a time bound: a probe the host already answered (a cached file) settles before the next macrotask, and this
+      // pass acts on it as before; one that must build a tree and run tests is left running for a later pass.
+      const answered = await Promise.race([work.then((row) => ({ row })), new Promise<undefined>((resolve) => { setImmediate(() => resolve(undefined)); })]);
+      return answered?.row;
+    }
+    return probeMainNow(pr, reproductionFiles, missing, mainSha, reproduce);
+  };
+  const probeMainNow = async (pr: OpenPrView, reproductionFiles: readonly string[], missing: readonly string[], mainSha: string,
+    reproduce: NonNullable<SweepDeps["reproduceFailingTestsOnMain"]>) => {
     let probed: BaseProbeResult = [];
     try {
       if (reproductionFiles.length > BASE_REPRODUCTION_MAX_FILES) probed = Object.assign([], { reason: "too many test files" });
@@ -31217,6 +31425,16 @@ async function runSweepPinned(
         step: CONTRACT_AMENDED_REFRESH_STEP, pr_number: pr.prNumber, head_sha: pr.headSha, ...fields, outcome });
       return outcome;
     };
+    // W1-T17248: asked before main is taken in for an amended record, and before an attempt is written: while the record's
+    // correction is newer than main's tip, the wait's reason. `fields` receives what the disposition row records of it.
+    const correctedRecordWait = async (fields: (fields: Record<string, unknown>) => void): Promise<string | undefined> => {
+      const { wait, unread } = await recordCorrectionFor(pr);
+      if (unread !== undefined) fields({ record_correction_unread: unread });
+      if (wait === undefined) return undefined;
+      const waiting = recordCorrectionWaitReason(wait);
+      fields(waiting.fields);
+      return waiting.reason;
+    };
     // The one release of a hold that waits for its task record to be amended: main is taken into the branch once per head
     // and revision. `row` receives what the caller's own sweep.disposed row says about it.
     const refreshOnAmendment = async (
@@ -31260,6 +31478,8 @@ async function runSweepPinned(
       if (!updateBranch) {
         return "task contract amended since this head was escalated — deferred to full sweep (update-branch not available on this pass)";
       }
+      const waits = await correctedRecordWait(row.fields); // the latch stays on `standingOn`, so a later pass takes main in
+      if (waits !== undefined) return waits;
       const outcome = await updateAmendedContract(updateBranch, { escalated_under: standingOn, contract_revision: current,
         ...(semantic === undefined ? {} : { escalated_under_semantic: semantic.standingOn, task_semantic_revision: currentSemantic }) });
       record(current);
@@ -32513,6 +32733,12 @@ async function runSweepPinned(
       Number.isFinite(heldAgeMs) && heldAgeMs >= HELD_ESCALATION_SLO_MS
       ? { blocker: "escalated", owner: "NONE", ageMs: heldAgeMs, deadlineMs: undefined, noOp: true, strikeOwned: false,
         held: reason } : undefined;
+    // W1-T17505: a full pass re-runs the trusted producer once when security-merge-policy was left pending after this head's
+    // CodeQL run completed. The awaiting-ci rows still decide; only their reason names what the pass did.
+    if (ruleBlockerByIndex.get(prIndex) === "awaiting-ci" && (disposition === "wait" || disposition === "blocked-ambiguous") &&
+      !deps.dryRun && deps.repairAdmissionSurface !== "light" && securityPolicyPendingAfterCodeqlWait(pr)) {
+      reason = await observeSecurityPolicyPendingAfterCodeql(deps, ledgerLines, pr, reason);
+    }
     byDisposition[disposition]++;
     const isContradictory = disposition === "blocked-ambiguous" && reason === CONTRADICTORY_REASON && !strikeLadderDue && !sloLadderDue;
     const contradictionKey = isContradictory ? contradictoryKey(pr, ledgerLines) : undefined;
@@ -33005,6 +33231,9 @@ async function runSweepPinned(
             : "head-contract refresh history unreadable — no refresh or fix admitted";
         }
         if (isCurrent?.() === false) return "ops scope amendment declaration changed before refresh";
+        // W1-T17248: a wait for main is decided before the attempt is written, so it never reads as a spent attempt.
+        const waits = await correctedRecordWait((fields) => { extraDisposedFields = { ...extraDisposedFields, ...fields }; });
+        if (waits !== undefined) return waits;
         appendLine(deps.ledgerPath, { run_id: deps.runId, task_id: fixLedgerTaskIdFor(pr),
           step: HEAD_CONTRACT_REFRESH_ATTEMPT_STEP, pr_number: pr.prNumber, head_sha: pr.headSha,
           contract_revision: revision, ...(mainTipSha === undefined ? {} : { main_sha: mainTipSha }) });
@@ -33050,8 +33279,8 @@ async function runSweepPinned(
       (redCheckNames(pr).includes(CI_GATE_CHECK_NAME) ||
         (pendingAgeMinutes(pr, actNowMs) ?? policy.pendingCeilingMinutes) >= policy.pendingCeilingMinutes);
     const opsScopeRefresh = disposition === "blocked-fixable" ? deps.headContractOpsScopeRefreshFor?.(pr) : undefined;
-    const recordWait = disposition === "blocked-fixable" && opsScopeRefresh === undefined
-      ? correctedRecordWaitStandDown(ledgerLines, pr, mainTipSha, deps.ledgerPath) : undefined;
+    const recordWait = acted && disposition === "blocked-fixable" && opsScopeRefresh === undefined
+      ? await correctedRecordWaitStandDown(ledgerLines, pr, mainTipSha, deps.ledgerPath, recordCorrectionFor) : undefined;
     if (ciHandoff && handoffDisposition && !recoverUnsettledCi && !pr.isDraft && holdToWithdraw === undefined &&
         pr.mergeState !== "dirty" && !stackParentWithdrawal && !pr.planResequenceIneligible &&
         !pr.taskRetirement && queueMembership !== "queued") {
@@ -33078,7 +33307,7 @@ async function runSweepPinned(
       acted = false;
       spent = false;
       standDownReason = recordWait.reason;
-      extraDisposedFields = { ...extraDisposedFields, record_correction_waits_for_main: recordWait.mainTip };
+      extraDisposedFields = { ...extraDisposedFields, record_correction_waits_for_main: recordWait.mainTip, ...recordWait.fields };
     } else if (acted || (opsScopeRefresh !== undefined && !deps.dryRun)) {
       // W1-T254 — LIGHT-SWEEP RESTRICTION. `actionable` defaults to everything, so `rmd sweep` and
       // the full sweep are unchanged. The light ticker passes `d => d === "post-review"`, so every
@@ -34394,6 +34623,12 @@ async function runSweepPinned(
               const reproductionFiles = baseReproductionFiles(ciFailuresForFix);
               if (reproductionFiles.length > 0 && mainTipSha !== undefined && deps.reproduceFailingTestsOnMain) {
                 const row = await probeMain(pr, reproductionFiles, mainTipSha, deps.reproduceFailingTestsOnMain);
+                if (row === undefined) {
+                  acted = false;
+                  const reason = `${BASE_PROBE_RUNNING_REASON} at main ${mainTipSha}: ${reproductionFiles.join(", ")} — no fix dispatched or strike spent`;
+                  if (!standDownForPriorRound(roundHold, reason)) standDownReason = reason;
+                  break;
+                }
                 const { verdict } = row;
                 const contradicted = verdict !== "clear" && reproductionFiles.every((file) => ciContradictedProbeFiles([...reproductionHistory, { ...row, step: "sweep.base_reproduction" }]).has(file));
                 // W1-T7848: what this probe saw of main's rule suites, the only observer rule-checks has on main.
@@ -38434,6 +38669,7 @@ async function runSweepLightPassCore(
               sharedMemoryPass: memoryPass,
               stuckStagePeers: openPrs,
               detachFixWait: true,
+              detachBaseProbe: true,
               repairAdmissionSurface: "light",
               repairAdmissionTelemetry: repairAdmission.snapshot,
               beforeLightReviewStart,
@@ -38446,6 +38682,7 @@ async function runSweepLightPassCore(
               sharedMemoryPass: memoryPass,
               stuckStagePeers: openPrs,
               detachFixWait: true,
+              detachBaseProbe: true,
               repairAdmissionSurface: "light",
               repairAdmissionTelemetry: repairAdmission.snapshot,
               selectAdaptiveReviewWidth: undefined,

@@ -177,6 +177,11 @@ if (( CREDENTIAL_EXIT != 0 )); then
     ${CASE_ARG[@]+"${CASE_ARG[@]}"} ${CONSENT_EXEC_ARG[@]+"${CONSENT_EXEC_ARG[@]}"} "${REFRESH_ARG[@]}"
   return $?
 fi
+# The weekly site pass's container paths (checkout root, site and console ledgers) go into the private
+# output directory, which the container sees as its --out-dir; the container's own arguments are unchanged.
+rm -f "$PRIVATE_OUT/weekly-site-input"
+( set -C; printf '%s\n' /tmp/field-trials-site-aggregates /field-trials/site /field-trials/console \
+  > "$PRIVATE_OUT/weekly-site-input" ) || echo "field-trials-refresh: could not pass weekly site inputs" >&2
 docker run --rm --network host --volumes-from remudero-daemon \
   --mount "type=bind,src=$SITE/state,dst=/field-trials/site,readonly" \
   --mount "type=bind,src=$CONSOLE/state,dst=/field-trials/console,readonly" \
@@ -211,4 +216,5 @@ if (( SNAPSHOT_EXIT != 0 )); then
   fi
   if (( RECORD_EXIT != 0 )); then echo "field-trials-refresh: outcome recording failed ($RECORD_EXIT)" >&2; fi
 fi
+rm -f "$PRIVATE_OUT/weekly-site-input"
 if [[ "$ROUTING_EXIT" != 0 || ( "$CASE_EXIT" != 0 && "$CASE_EXIT" != skipped ) || "$SNAPSHOT_EXIT" != 0 || "$CREDENTIAL_EXIT" != 0 ]]; then exit 1; fi

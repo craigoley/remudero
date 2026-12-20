@@ -318,7 +318,7 @@ test("real cash worker boundary emits a distinct assignment for each walked mode
           : result("cash", selection.model, "pending");
       } },
     } as never);
-    assert.deepEqual(models, ["gpt-5-nano", "gpt-oss-120b"]);
+    assert.deepEqual(models, ["gpt-oss-120b", "gpt-6-luna"]);
     const ledger = rows(root);
     const assignments = ledger.filter((row) => row.step === "worker.assignment");
     const attempts = ledger.filter((row) => row.step === "worker.attempt");
@@ -355,7 +355,7 @@ test("real cash ladder continues when a fallback telemetry callback throws", asy
           : result("cash", selection.model, "pending");
       } },
     } as never);
-    assert.deepEqual(models, ["gpt-5-nano", "gpt-oss-120b"]);
+    assert.deepEqual(models, ["gpt-oss-120b", "gpt-6-luna"]);
     assert.equal(final.isError, false, "the telemetry sink cannot cancel the fallback rung");
     assert.ok(warnings.some((line) => line.includes("worker.openweight.rung_telemetry_unavailable")));
   } finally { clearOpenWeightAbsence(); console.error = originalError;
@@ -434,7 +434,7 @@ test("W1-T10668: outer fallback retains both selection receipts", async () => {
     const ledger = rows(root);
     const selections = ledger.filter(row => row.step === "worker.assignment");
     const attempts = ledger.filter(row => row.step === "worker.attempt");
-    assert.deepEqual(models, ["claude-sonnet-5-5", "gpt-5-nano"]);
+    assert.deepEqual(models, ["claude-sonnet-5-5", "gpt-oss-120b"]);
     assert.equal(returned, successor, "the observer never replaces the actual successor result");
     assert.equal(callbacks.length, 1);
     assert.equal(callbacks[0]!.reason, "cash-sonnet-refused");
@@ -548,7 +548,7 @@ test("W1-T10668: observer failures preserve flow and removal fails", async () =>
           }) : first;
         } },
       });
-      assert.deepEqual(models, ["claude-sonnet-5-5", "gpt-5-nano"], "the successor runs with the same two adapter calls");
+      assert.deepEqual(models, ["claude-sonnet-5-5", "gpt-oss-120b"], "the successor runs with the same two adapter calls");
       assert.equal(final.isError, false);
       assert.equal(final.routedModel, models[1]);
       assert.equal(callbacks, 1, "removing only the outer observer loses this terminal notification, not the successor");

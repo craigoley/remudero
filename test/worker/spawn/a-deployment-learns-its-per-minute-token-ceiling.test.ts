@@ -25,6 +25,7 @@ import {
   spawnOpenWeightWorker,
 } from "#src/lib/worker-provider.js";
 import { runOpenWeightWalkingLadder, spawnWorker, type SpawnWorkerArgs, type WorkerResult } from "#src/lib/worker.js";
+import { loadMounts, mountsPath } from "#src/lib/mounts.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 
@@ -32,6 +33,18 @@ const AT_ISO = "2026-10-27T12:00:00.000Z";
 const DEPLOYMENT = "gpt-5-nano";
 const ENDPOINT = "https://synthwatch-foundry.cognitiveservices.azure.com/";
 const KEY = "fixture-not-a-credential";
+
+/** W1-T17479 took gpt-5-nano off the live cash ladder. These walks still need it to lead balanced
+ * ahead of gpt-oss-120b, so each fixture root carries its own mounts table with nano put back; a
+ * spawn whose cwd is that root reads this table before the install root's. */
+function nanoLedLadder(root: string) {
+  const live = readFileSync(mountsPath(REPO_ROOT), "utf8");
+  const led = live.replaceAll("[gpt-oss-120b, gpt-6-luna, gpt-6.1-terra", `[${DEPLOYMENT}, gpt-oss-120b, gpt-6-luna, gpt-6.1-terra`);
+  assert.notEqual(led, live, "the fixture must put nano back at the head of the balanced rows");
+  mkdirSync(join(root, ".remudero"), { recursive: true });
+  writeFileSync(mountsPath(root), led);
+  return loadMounts(mountsPath(root)).capabilities;
+}
 
 function configFor(root: string): Config {
   return { claudeBin: "/unused", root, dailyCapUsd: 25, workerProviders: { enabled: ["cash"], cashEndpoint: ENDPOINT } } as Config;
@@ -65,6 +78,7 @@ test("W1-T10856: a response teaches the deployment its per-minute token ceiling"
   resetLearnedCashCapacity();
   t.after(resetLearnedCashCapacity);
   const { dir } = ownedFixtureDir(t, "cash-capacity-learn");
+  const ladder = nanoLedLadder(dir);
   assert.equal(learnedCashLimit(DEPLOYMENT, ENDPOINT), undefined, "nothing is declared: a deployment starts with no learned limit");
 
   const first = await spawnCash(dir, "p", async () => completion(limitHeaders("20000")));
@@ -89,7 +103,7 @@ test("W1-T10856: a response teaches the deployment its per-minute token ceiling"
   const moved = configFor(dir);
   moved.workerProviders!.cashDeploymentEndpoints = { [DEPLOYMENT]: { endpoint: movedEndpoint, keyEnv: "RMD_OPENWEIGHT_API_KEY" } };
   assert.equal(learnedCashLimit(DEPLOYMENT, movedEndpoint), undefined);
-  assert.equal(selectOpenWeightModel(undefined, "sonnet", "low", 400_000, { config: moved, ready: () => true }).model, DEPLOYMENT,
+  assert.equal(selectOpenWeightModel(ladder, "sonnet", "low", 400_000, { config: moved, ready: () => true }).model, DEPLOYMENT,
     "the new endpoint cannot inherit the old endpoint's quota");
   await spawnCash(dir, "p", async () => completion(limitHeaders("20000")), 1, moved);
   assert.equal(rows().length, 3);
@@ -98,8 +112,8 @@ test("W1-T10856: a response teaches the deployment its per-minute token ceiling"
   assert.equal(learnedCashLimit(DEPLOYMENT, ENDPOINT), 450000);
   assert.equal(learnedCashLimit(DEPLOYMENT, movedEndpoint), 20000);
   resetLearnedCashCapacity();
-  assert.equal(selectOpenWeightModel(undefined, "sonnet", "low", 400_000, { config: moved, ready: () => true }).model, "gpt-oss-120b");
-  assert.equal(selectOpenWeightModel(undefined, "sonnet", "low", 400_000, { config: configFor(dir), ready: () => true }).model, DEPLOYMENT);
+  assert.equal(selectOpenWeightModel(ladder, "sonnet", "low", 400_000, { config: moved, ready: () => true }).model, "gpt-oss-120b");
+  assert.equal(selectOpenWeightModel(ladder, "sonnet", "low", 400_000, { config: configFor(dir), ready: () => true }).model, DEPLOYMENT);
   assert.equal(Object.keys(JSON.parse(readFileSync(join(dir, "state", CASH_TPM_STATE_FILE), "utf8"))).length, 2);
 
   // A header that is not a bare integer teaches nothing and never reaches the file or the ledger.
@@ -147,6 +161,7 @@ test("W1-T10856: a state file that cannot be read or written never fails the req
   resetLearnedCashCapacity();
   t.after(resetLearnedCashCapacity);
   const { dir } = ownedFixtureDir(t, "cash-capacity-unrecordable");
+  const ladder = nanoLedLadder(dir);
   const logged: string[] = [];
   t.mock.method(console, "error", (line: unknown) => { logged.push(String(line)); });
   // The state path is a directory by the time the response lands (after the pre-spawn hydrate), so
@@ -162,7 +177,7 @@ test("W1-T10856: a state file that cannot be read or written never fails the req
   assert.equal(failures[0]!.deployment, DEPLOYMENT);
   assert.equal(typeof failures[0]!.reason, "string");
   assert.match(String(failures[0]!.reason), /EISDIR/);
-  const selected = selectOpenWeightModel(undefined, "sonnet", "low", 400_000, { config: configFor(dir), ready: () => true });
+  const selected = selectOpenWeightModel(ladder, "sonnet", "low", 400_000, { config: configFor(dir), ready: () => true });
   assert.equal(selected.model, DEPLOYMENT, "unreadable persisted state leaves the context-only gate usable");
   assert.ok(logged.some(line => {
     const row = JSON.parse(line);
@@ -171,7 +186,7 @@ test("W1-T10856: a state file that cannot be read or written never fails the req
   const { dir: corrupt } = ownedFixtureDir(t, "cash-capacity-corrupt");
   mkdirSync(join(corrupt, "state"));
   writeFileSync(join(corrupt, "state", CASH_TPM_STATE_FILE), "{torn");
-  assert.equal(selectOpenWeightModel(undefined, "sonnet", "low", 400_000, { config: configFor(corrupt), ready: () => true }).model, DEPLOYMENT);
+  assert.equal(selectOpenWeightModel(ladder, "sonnet", "low", 400_000, { config: configFor(corrupt), ready: () => true }).model, DEPLOYMENT);
   const repaired = await spawnCash(corrupt, "p", async () => completion(limitHeaders("30000")));
   assert.equal(repaired.isError, false, repaired.stderr);
   assert.equal(learnedCashLimit(DEPLOYMENT, ENDPOINT), 30000);
@@ -200,10 +215,11 @@ test("W1-T10856: a request above the learned ceiling walks the ladder before tra
   resetLearnedCashCapacity();
   t.after(resetLearnedCashCapacity);
   const { dir } = ownedFixtureDir(t, "cash-capacity-walk");
+  const ladder = nanoLedLadder(dir);
   const estimatedTokens = 100_000;
   const prompt = "x".repeat(estimatedTokens * 4);
   const options = { ready: () => true, config: configFor(dir), runId: "capacity-run", taskId: "W1-T10856" };
-  assert.equal(selectOpenWeightModel(undefined, "sonnet", "low", prompt.length, options).model, DEPLOYMENT);
+  assert.equal(selectOpenWeightModel(ladder, "sonnet", "low", prompt.length, options).model, DEPLOYMENT);
   await spawnCash(dir, "p", async () => completion(limitHeaders("20000")));
   resetLearnedCashCapacity();
   const transported: string[] = [];
@@ -229,7 +245,7 @@ test("W1-T10856: a request above the learned ceiling walks the ladder before tra
   const remainingPromptTokens = limit! - OPENWEIGHT_MAX_COMPLETION_TOKENS;
   assert.equal(openWeightDeploymentHolds(DEPLOYMENT, remainingPromptTokens, limit), true, "completion allowance is included exactly");
   assert.equal(openWeightDeploymentHolds(DEPLOYMENT, remainingPromptTokens + 1, limit), false);
-  assert.throws(() => selectOpenWeightModel(undefined, "sonnet", "low", prompt.length, { ...options, only: [DEPLOYMENT] }),
+  assert.throws(() => selectOpenWeightModel(ladder, "sonnet", "low", prompt.length, { ...options, only: [DEPLOYMENT] }),
     (error: unknown) => error instanceof OpenWeightRequestTooLargeError && /learned per-minute limit 20000/.test(error.message));
   assert.deepEqual(cashCapacityReadiness(limit, 108_000),
     { state: "shortfall", limitTokens: 20000, shortfallTokens: 88_000 });
@@ -241,6 +257,7 @@ test("W1-T10856: an oversized 429 is a capacity shortfall and is never retried",
   resetLearnedCashCapacity();
   t.after(resetLearnedCashCapacity);
   const { dir } = ownedFixtureDir(t, "cash-capacity-429");
+  nanoLedLadder(dir);
   const transported: string[] = [];
   const attempts: NonNullable<WorkerResult["openWeightCapacityShortfall"]>[] = [];
   const reasons: string[] = [];

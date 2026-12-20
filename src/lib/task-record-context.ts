@@ -18,8 +18,7 @@ export function taskRecordInBase(worktreePath: string | undefined, recordPath: s
   return existsSync(candidate) ? "present" : "absent";
 }
 
-/** {@link CatalogTaskContract} plus the record fields an implement worker needs and review does not.
- *  `taskFalsifier` renders when supplied; the plan loader does not yet keep a record's `falsifier:`. */
+/** {@link CatalogTaskContract} plus the record fields an implement worker needs and review does not. */
 export type TaskRecordContract = CatalogTaskContract & {
   taskTitle: string;
   taskFalsifier?: string;
@@ -29,7 +28,7 @@ export type TaskRecordContract = CatalogTaskContract & {
 /** The inline contract for an ops-catalog hit; `undefined` (keep the pointer) for every other lookup. */
 export function opsTaskRecordContract(lookup: TaskLookupResult): TaskRecordContract | undefined {
   if (lookup.outcome !== "found" || lookup.catalog !== "ops") return undefined;
-  return { ...catalogTaskContract(lookup), taskTitle: lookup.task.title };
+  return { ...catalogTaskContract(lookup), taskTitle: lookup.task.title, taskFalsifier: lookup.task.falsifier };
 }
 
 export function absentPublicTaskRecordContract(task: Task): TaskRecordContract {

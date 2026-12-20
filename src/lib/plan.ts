@@ -253,6 +253,7 @@ export interface Task {
    *  rendered on the row-click task card (lib/task-card.ts). */
   rationale?: string;
   design?: string;
+  falsifier?: string;
   amendment?: string;
   narrativeUnavailable?: true;
   /** Provenance (Rules 16/17): where this task came from — `architect`, `feedback#…`, `alert#…`,
@@ -1031,6 +1032,7 @@ export function parseTasksFromYaml(
       note: e.note as string | undefined,
       rationale: e.rationale as string | undefined,
       design: typeof e.design === "string" ? e.design : undefined,
+      falsifier: typeof e.falsifier === "string" ? e.falsifier : undefined,
       amendment: typeof e.amendment === "string" ? e.amendment : undefined,
       ...([e.design, e.amendment].some(value => value !== undefined && typeof value !== "string")
         ? { narrativeUnavailable: true as const } : {}),

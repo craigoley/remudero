@@ -46,7 +46,6 @@
     "auto_triage.candidates_fallback",
     "auto_triage.check_failed",
     "auto_triage.detached",
-    "auto_triage.fired",
     "auto_triage.held",
     "auto_triage.refusal_read",
     "auto_triage.repair_priority",
