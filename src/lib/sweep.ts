@@ -1,5 +1,6 @@
 import { hasNonBotAuthor, namePathLanding, type DependencyMainIdentity } from "./dependency-main-identity.js";
 import { FIX_CLAIM_YIELDED_STEP } from "./adaptive-wip.js";
+import { neutralizeFenceMarkers } from "./fix-fence.js";
 import { onlyDurationTailStops } from "./reviewer-duration-tail.js";
 import { registerProcessExitLatch } from "./process-exit-latches.js";
 import { composeSecondaryPlan, findTaskInCatalogs, type TaskLookupOptions, type TaskLookupResult } from "./task-lookup.js";
@@ -15439,7 +15440,10 @@ function describeCiFailures(pr: OpenPrView): string {
       // operator who then discovers the log was never read. Say so in the SAME sentence that names
       // the check, through the one shared renderer.
       const logNote = f.logUnavailable ? ` — ${describeCiLogUnavailable(f.logUnavailable)}` : "";
-      return `${f.name} failed on ${sha}${rangeNote}${logNote}`;
+      const statusNote = f.logUnavailable?.kind === "no-job-id" && f.statusDescription
+        ? `; its commit status description reads '${neutralizeFenceMarkers(f.statusDescription).slice(0, MAX_CI_LOG_FAILURE_DETAIL)}'`
+        : "";
+      return `${f.name} failed on ${sha}${rangeNote}${logNote}${statusNote}`;
     })
     .join("; ");
 }
