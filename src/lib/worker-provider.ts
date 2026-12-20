@@ -1133,17 +1133,16 @@ export function balancedTrialControl(capabilities: CapabilityLadder | undefined,
  * checks parity so missing data cannot silently select a dearer deployment.
  * W1-T3689 (2026-09-16): frontier uses Luna then Terra (10x Luna), avoiding the single-candidate
  * trap seen in codex.balanced.low. Luna replaced mini: cheaper on both axes, 0 versus 64/76 reasoning
- * tokens. Economy/balanced retain W1-T3614's measured OSS/nano leads; promote Luna for cash squeeze
+ * tokens. Economy/balanced lead with gpt-oss-120b (W1-T17479); promote Luna for cash squeeze
  * only after the subscription auction blocks. */
-// W1-T3614: economy leads with gpt-oss-120b and balanced with gpt-5-nano, MIRRORING
-// .remudero/mounts.yaml exactly -- a checkout with no mounts table must not silently prefer a
-// different deployment from one with it, which test/the-trial-deployment-is-the-cheaper-compliant-one
-// asserts directly. The leads differ because the cheaper deployment differs by prompt shape:
-// measured 2026-09-15, a 259,181-token inbox_draft favours nano 2.83x while a 446-token escalation
-// judgement favours gpt-oss 2.40x, since nano spends ~5x the completion tokens on reasoning.
+// W1-T17479: gpt-oss-120b leads economy and balanced, MIRRORING .remudero/mounts.yaml exactly --
+// a checkout with no mounts table must not silently prefer a different deployment from one with
+// it, which test/the-trial-deployment-is-the-cheaper-compliant-one asserts directly. gpt-5-nano
+// (W1-T3614's balanced lead) left both rows before Azure retires it 2027-02-09; its price rows
+// stay so history still prices.
 const FALLBACK_OPENWEIGHT_MODELS: Record<CodexModelTier, string[]> = {
-  economy: ["gpt-oss-120b", "gpt-5-nano", "gpt-6-luna"],
-  balanced: ["gpt-5-nano", "gpt-oss-120b", "gpt-6-luna", "gpt-6.1-terra", "gpt-6.2-sol", "gpt-6.1-sol"],
+  economy: ["gpt-oss-120b", "gpt-6-luna"],
+  balanced: ["gpt-oss-120b", "gpt-6-luna", "gpt-6.1-terra", "gpt-6.2-sol", "gpt-6.1-sol"],
   frontier: ["gpt-6-luna", "gpt-6.1-terra"],
 };
 
