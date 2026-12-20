@@ -68,7 +68,9 @@ function makeUnreadableFolderWritable(path: string, cause: unknown): boolean {
   if (process.platform === "linux") {
     let fd: number;
     try {
-      fd = fs.openSync(path, LINUX_O_PATH | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW);
+      // The mode is ignored without O_CREAT; it is passed, as the reading open below passes it, so the open is never
+      // read as one that could create a file other users can reach (CodeQL js/insecure-temporary-file).
+      fd = fs.openSync(path, LINUX_O_PATH | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW, 0o700);
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
       if (code === "ELOOP" || code === "ENOTDIR") return false;
