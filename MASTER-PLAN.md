@@ -3297,6 +3297,15 @@ higher-thinking mount than the coding agents; relative, config-validated, flywhe
   - The search used run `W1-T16214-1797333872912` and originating head b5d3f8f6123998486d88273ac353d9e60e03c62e. The head resolves locally. GitHub confirms that branch `run-W1-T16214-1797333872912` merged on 2026-12-15 under the `Remudero-Task: W1-T16214` trailer. [Public PR #22323](https://github.com/craigoley/remudero/pull/22323)
   - The record's design exercises the affected-suite selector separately for `src/lib/arm-auto-merge.ts` and `test/github/a-pr-is-not-armed-on-ci-that-missed-mains-change-to-its-own-files.test.ts`. Acceptance requires the narrow selector to include `test/shadow-instance-safety.test.ts` for each input, each replay through `shadowRecord` to report the suite as `selected`, and every prior suite selection for a changed path to be preserved.
   - The public `plan/tasks.yaml` and `plan/tasks.d/` searches found `W1-T13752` as a positive control and no `W1-T16214` match at either the originating head or public `main` at `8b53587c658f66d0afc0b439e0a00497760c1449`. The live remote advertised `main` and returned no matching run or dispatch ref for `W1-T16214`. Host run logs were outside the workspace's read scope. The exact ops shard was readable and supplied the record.
+- record-location W1-T16614 (W1-T17203). The authoritative record lives in `craigoley/remudero-ops`
+  at `plan/tasks.d/W1-T16614-a-capped-pass-hold-escalates-once-instead-of-re-reviewing-forever.yaml`.
+  GitHub reads at `main` and commit `88d5ae622282ba6745167eceba81aa3778382966` returned the same
+  blob `a74354678d7ca59c0cb2fad8432d2b6bb7a3cc2a`, whose YAML declares `id: W1-T16614` and
+  contains both acceptance criteria. [Pinned task record](https://github.com/craigoley/remudero-ops/blob/88d5ae622282ba6745167eceba81aa3778382966/plan/tasks.d/W1-T16614-a-capped-pass-hold-escalates-once-instead-of-re-reviewing-forever.yaml)
+  - In `craigoley/remudero`, the tracked `plan/` and `reports/` searches found no W1-T16614 match
+    at `origin/main` (`16488a8327`) or the cached run head (`9793305195`). The same search found
+    W1-T5726 in 11 files per snapshot. GitHub confirms the implementation merged on 2026-12-15
+    under the `Remudero-Task: W1-T16614` trailer. [Public PR #22358](https://github.com/craigoley/remudero/pull/22358)
 - Grill-me protocol as in-harness interactive intake (`rmd chat`) — post-WS-4.
 - Agent Teams as an optional worker sub-mode for parallel exploration inside one task.
 - **Beads import/export adapter** — tasks.yaml stays the schema-tight native substrate; Beads (23k★,
