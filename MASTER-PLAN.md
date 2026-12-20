@@ -3365,6 +3365,16 @@ higher-thinking mount than the coding agents; relative, config-validated, flywhe
     of ledger rows for the contract and permitted failure evidence, remains unmet;
     its named unit-test proof is absent at verification HEAD. No substitute rows or
     passing proof were fabricated.
+  - Recovery recheck at `9cb69fd917301d6b1583b248adde36d6087b3342`: the extract is still
+    empty and the required proof
+    `ledger-rows-verified-for-W1-T17219-contract-and-permitted-evidence` is absent.
+    The installed `stageLedgerEvidence` in `src/lib/ledger-evidence.ts` compares the
+    selected names literally with `row.step`; `taskContract` and `failureEvidence`
+    are not aliases for contract lookup or dispatch-failure evidence. With no pattern
+    selected, this extract does not query `sweep.fix.dispatch_failed` or `deploy.ok`.
+    Its `newestTs` describes selected rows only, not the newest row in the source union.
+    Thus the zero-row result verifies this selector's empty result within its window;
+    it cannot verify retrieval of the requested contract and permitted failure rows.
 - Grill-me protocol as in-harness interactive intake (`rmd chat`) — post-WS-4.
 - Agent Teams as an optional worker sub-mode for parallel exploration inside one task.
 - **Beads import/export adapter** — tasks.yaml stays the schema-tight native substrate; Beads (23k★,
