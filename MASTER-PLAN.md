@@ -3331,6 +3331,38 @@ higher-thinking mount than the coding agents; relative, config-validated, flywhe
     - Amended acceptance — The forensics page counts the feedback.landing_review.failed rows in the extracted window by exit_code, error and reason, names the window, and states how many rows are dated after 2026-10-27, so the scout symptom task W1-T10232 can say which review failures to fix. The amendment specifies a 75-day extraction.
     - Both versions use the proof `grep: Landing review failures: ledger census in docs/forensics/feedback-landing.md`.
   - PR #22413 merged on 2026-12-16 at 02:09:22 UTC. The [published census](https://github.com/craigoley/remudero/blob/3c0b0aa706fba2d7ff3e7daf9962f1bccd2f6c3b/docs/forensics/feedback-landing.md#L467) reports 163 rows in the half-open window from `2026-10-02T00:38:41.574Z` to `2026-12-16T00:38:41.574Z`, including 134 dated after 2026-10-27.
+- **w1-t16832-authoritative-record (W1-T17423).** Verified on 2026-12-20 through the
+  GitHub connector: the [authoritative W1-T16832 record](https://github.com/craigoley/remudero-ops/blob/main/plan/tasks.d/W1-T16832-recon-the-triage-record-pr-s-live-state-and-its-base-staleness-against-m.yaml)
+  is in `craigoley/remudero-ops`, blob `da5942c6bef911e97d7747c1908501370d3acf9a`,
+  and declares `id: W1-T16832`. Its title is “Recon the triage record PR's live state and
+  its base staleness against main”. [Ops #4107](https://github.com/craigoley/remudero-ops/pull/4107)
+  filed that exact shard: the API's changed-file list contains it, and the PR body names
+  W1-T16832. The API confirms **MERGED**, 2026-12-13T13:29:51Z, into `main`, merge
+  `5383eafaf4f2b6c2f7c410210440ec85f229bc0c`.
+  - The implementation is a separate [core #22641](https://github.com/craigoley/remudero/pull/22641):
+    API-confirmed **MERGED**, 2026-12-17T12:35:49Z, merge
+    `b232bb9d894294de9419c4cfdd88f864adc08d27`, with exact body trailer
+    `Remudero-Task: W1-T16832` and branch `run-W1-T16832-1797484290607`.
+    Its [retained report](docs/recon/triage-record-pr-state-and-base.md) is present at
+    checkout HEAD `c1215368eaace2d83ed9d6f32170ed3b8558d65d`; cached `origin/main`
+    matched HEAD (behind-count: 0). Live remote-main freshness was not measured.
+- **w1-t16832-triage-pr (W1-T17423).** The identified W1-T16628 record filing is
+  [ops #3857](https://github.com/craigoley/remudero-ops/pull/3857), distinct from W1-T16832's
+  filing and implementation above. Its title/body explicitly name W1-T16628, its API
+  changed-file list includes `plan/tasks.d/W1-T16628-a-created-path-is-a-declared-path.yaml`,
+  and [that shard at the merge](https://github.com/craigoley/remudero-ops/blob/2cc8e1f948c4672e28f4bf85aecbe7ae6cc6d82e/plan/tasks.d/W1-T16628-a-created-path-is-a-declared-path.yaml)
+  declares `id: W1-T16628`. The API confirms **MERGED**, 2026-12-11T18:10:25Z,
+  into `main`, merge `2cc8e1f948c4672e28f4bf85aecbe7ae6cc6d82e`; returned base SHA
+  `2d9504a2a2c02b7d82ea7714a201d9241d54a78c` does not establish the triage worktree's base.
+  - This verifies the record filing's identity and state, but not that the historical
+    triage worktree intended to land #3857: the retained report explicitly lacks a run
+    receipt linking them, and host run logs are outside this workspace's read scope.
+    That particular association and worktree base remain unverified.
+  - [Core #3901](https://github.com/craigoley/remudero/pull/3901) is instead the measurement
+    console change: API-confirmed **MERGED**, 2026-09-04T13:21:51Z, merge
+    `923a346b41895926e7bfdd3ce69060bd988579c6`, with body trailer `Remudero-Task: W1-T2660`
+    and branch `run-W1-T2660-1788522282191`. Its state and attribution do not identify a
+    triage record PR or prove that a historical worktree used that commit as its base.
 - Grill-me protocol as in-harness interactive intake (`rmd chat`) — post-WS-4.
 - Agent Teams as an optional worker sub-mode for parallel exploration inside one task.
 - **Beads import/export adapter** — tasks.yaml stays the schema-tight native substrate; Beads (23k★,
