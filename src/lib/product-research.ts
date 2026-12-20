@@ -170,9 +170,7 @@ type Record_ = z.infer<typeof recordSchema>;
 type Draft = { run: Omit<Run, "startedAt" | "finishedAt">; questions: { text: string }[] | undefined };
 
 function nullRecord<T>(entries: Iterable<readonly [string, T]> = []): Record<string, T> {
-  const record = Object.create(null) as Record<string, T>;
-  for (const [key, value] of entries) record[key] = value;
-  return record;
+  return Object.setPrototypeOf(Object.fromEntries(entries), null) as Record<string, T>;
 }
 
 export interface ProductResearchView {
