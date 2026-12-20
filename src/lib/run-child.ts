@@ -46,7 +46,7 @@ import { hostWorktreeGitAsync } from "./worktree-git.js";
 import { INSTALLATION_SHARE_DIVISOR_ENV, runChildInstallationEnv } from "./installation-budget-start.js";
 import { killProcessGroup } from "./worker-containment.js";
 import { execFileRouted } from "./spawn-helper.js";
-import { keptOpsCatalogBlobsForChild } from "./ops-catalog-source.js";
+import { keptOpsCatalogBlobsForChild, opsCatalogHeapByteBound } from "./ops-catalog-source.js";
 import type { ReviewerCodeFreshness } from "./self-sync.js";
 import { workerSpawnRetiredBy } from "./worker.js";
 import { reviewLanePr } from "./review.js";
@@ -927,6 +927,16 @@ const defaultRunChildSpawn: NonNullable<SpawnRunChildPorts["spawn"]> = (command,
 
 export const RUN_CHILD_OPS_BLOBS_UNSENT_STEP = "run_child.ops_blobs_unsent";
 
+function opsCatalogOfferWithinHeap(payload: Buffer, row: { task_id: string; run_id: string }, log: Log): boolean {
+  const bytes = payload.length - payload.indexOf(0x0a) - 1;
+  const allowed = opsCatalogHeapByteBound();
+  if (bytes <= allowed) return true;
+  log(RUN_CHILD_OPS_BLOBS_UNSENT_STEP, { ...row,
+    reason: `heap_bytes: ${bytes} catalog bytes exceed the current ceiling of ${allowed}`,
+    observed_bytes: bytes, allowed_bytes: allowed });
+  return false;
+}
+
 /** W1-T13691: write the offer to the child's fd 3 with the async stream API and end it. A failed write is ledgered once. */
 function offerOpsCatalogBlobs(child: ChildProcess, payload: Buffer, row: { task_id: string; run_id: string }, log: Log): void {
   let recorded = false;
@@ -938,6 +948,11 @@ function offerOpsCatalogBlobs(child: ChildProcess, payload: Buffer, row: { task_
   const pipe = child.stdio?.[3];
   if (!pipe || !("write" in pipe)) return unsent("the child has no fd 3 pipe");
   pipe.on("error", (error: unknown) => unsent(reasonOf(error)));
+  if (!opsCatalogOfferWithinHeap(payload, row, log)) {
+    recorded = true;
+    pipe.end();
+    return;
+  }
   pipe.end(payload);
 }
 
@@ -1001,7 +1016,7 @@ export async function spawnRunChild(input: SpawnRunChildInput, ports: SpawnRunCh
     entryMs = entryResolvedAt - engineResolvedAt;
     const admitted = await input.plan();
     // W1-T13691: a task the public plan holds never reads the ops catalog, so its child is offered nothing.
-    const offer = admitted.plan.tasks.some((task) => (task as { id?: unknown } | null)?.id === input.taskId)
+    let offer = admitted.plan.tasks.some((task) => (task as { id?: unknown } | null)?.id === input.taskId)
       ? undefined : keptOpsCatalogBlobsForChild(input.taskId);
     dir = runDir(input.stateRoot, runId);
     launch = { ...entry, argv: [...entry.argv, "--run-dir", dir] };
@@ -1048,6 +1063,8 @@ export async function spawnRunChild(input: SpawnRunChildInput, ports: SpawnRunCh
     }
     // A held reservation spends any carried wait; a state root that refuses the removal fails the spawn like writeSpec would.
     rmSync(admissionWaitPath(input.stateRoot, input.taskId), { force: true });
+    // The binding passed this bound when read; the admission wait can consume that headroom.
+    if (offer && !opsCatalogOfferWithinHeap(offer, { task_id: input.taskId, run_id: runId }, log)) offer = undefined;
     // Only now, with the reservation held: a waiting run leaves no spec-less directory behind (W1-T10000).
     mkdirSync(dir, { recursive: true });
     // The snapshot and the spec are written back to back, so a prune between them cannot take a snapshot a spec is about to name.
