@@ -134,6 +134,12 @@
       "grepHint": "Live fix preflight head move frequency"
     },
     {
+      "path": "docs/audits/gardener-sealed-landing-last-test-hang-2026-12.md",
+      "title": "Sealed-landing gardener final-test stall audit",
+      "summary": "The final-test stall did not recur in eight matched runs, and its historical cause remains undetermined.",
+      "grepHint": "Sealed-landing gardener final-test stall audit"
+    },
+    {
       "path": "docs/audits/grep-proof-retirements.md",
       "title": "Grep-proof retirements — which commit closed each task",
       "summary": "A read-only replay over origin/main at `828e86e7cb6f2301d470634e1f4adaeaa17f50a7`.",
@@ -777,9 +783,9 @@
     },
     {
       "path": "docs/forensics/heartbeat-shift-control.md",
-      "title": "Shifted heartbeat control: failure not reproduced",
-      "summary": "The heartbeat suite passes at every requested shift on the inspected HEAD; no failing assertion or defect class can be established from these runs.",
-      "grepHint": "Shifted heartbeat control: failure not reproduced"
+      "title": "Shifted heartbeat control and publish failure",
+      "summary": "The heartbeat interval passed at every measured shift. The historical failure occurred at the shell exit assertion in the separate publish subtest.",
+      "grepHint": "Shifted heartbeat control and publish failure"
     },
     {
       "path": "docs/forensics/held-unpublished-retirement-conflict.md",
