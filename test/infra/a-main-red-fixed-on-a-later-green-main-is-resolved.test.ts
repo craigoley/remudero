@@ -44,7 +44,7 @@ function fixture(t: TestContext, local?: Readonly<Record<string, BaseProbeOutcom
   const errors: unknown[] = [];
   const closes: Array<{ url: string; comment: string }> = [];
   const probes: Array<{ sha: string; files: readonly string[] }> = [];
-  const state: { tip: string; green?: string; red?: string; omitShard?: boolean; waitForPrRead?: boolean } = { tip: HEAD };
+  const state: { tip: string; green?: string; red?: string; omitShard?: boolean; waitForPrRead?: boolean; currentLog?: string } = { tip: HEAD };
   const check = (id: number, name: string, green: boolean) =>
     ({ id, name, status: green ? "completed" : "in_progress", conclusion: green ? "success" : null });
   const fetch = async (args: string[]) => {
@@ -97,7 +97,7 @@ function fixture(t: TestContext, local?: Readonly<Record<string, BaseProbeOutcom
   };
   const rung = buildMainHealthRung("o", "r", {
     fetch, ledgerPath, runId: "DAEMON", now: () => NOW, readRequiredChecks: () => ["ci"],
-    readCiFailures: (rollup) => rollup?.map((check) => ({ name: check.name ?? "ci", conclusion: "FAILURE", logTail: LOG })),
+    readCiFailures: (rollup) => rollup?.map((check) => ({ name: check.name ?? "ci", conclusion: "FAILURE", logTail: state.currentLog ?? LOG })),
     issues: { create: () => "https://github.com/o/r/issues/1", listOpen: () => [], closeWithComment: () => {} },
     log: (step, fields) => {
       if (step === "main.health.error") errors.push(fields);
@@ -231,4 +231,19 @@ test("a current CI failure remains live even if the files pass in isolation", as
   assert.equal(f.rows("main.repair.resolved").length, 0);
   assert.equal(f.rows("main.repair.fix_dispatched").length, 1);
   assert.equal(f.fixes[0]?.offendingSha, RED);
+});
+
+test("an unrelated current shard failure does not keep a passing inherited red live", async (t) => {
+  const f = fixture(t, { [FILE]: "passes", [OTHER_FILE]: "passes" });
+  await f.sweep();
+  f.state.red = HEAD;
+  f.state.currentLog = "not ok 1 - test/unrelated.test.ts";
+  await f.observe();
+  await f.observe();
+
+  const resolved = f.rows("main.repair.resolved");
+  assert.equal(resolved.length, 1);
+  assert.equal(resolved[0]?.offending_sha, RED);
+  assert.equal(resolved[0]?.evidence, "base-reproduction");
+  assert.deepEqual(f.fixes, []);
 });

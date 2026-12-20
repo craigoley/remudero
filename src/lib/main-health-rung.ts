@@ -2755,6 +2755,7 @@ export function buildMainHealthRung(
     sha: string,
     green: { sha: string; checks: readonly string[] } | undefined,
     redChecksAtHead: readonly string[],
+    redFilesAtHead: readonly string[] | undefined,
   ): Promise<{ waiting: ReadonlySet<string>; failing: ReadonlySet<string> }> => {
     const history = await ledgerRowsFor(dirname(deps.ledgerPath), { steps: [
       MAIN_INHERITED_RED_STEP,
@@ -2781,8 +2782,12 @@ export function buildMainHealthRung(
     for (const record of mainRepairRecordsFromLedger(lines).values()) {
       const inherited = record.inherited;
       if (record.resolved || !inherited || inherited.testFiles.length === 0) continue;
-      // An isolated reproduction cannot override the same check failing in main CI at this commit.
-      if (record.failingChecks.some((check) => redChecksAtHead.includes(check))) continue;
+      // A check name can group unrelated test files. Only a current failure that names one of
+      // this repair's inherited files means the inherited red is still live on main.
+      const currentRedStillNamesInheritedFiles = redFilesAtHead === undefined
+        ? record.failingChecks.some((check) => redChecksAtHead.includes(check))
+        : inherited.testFiles.some((file) => redFilesAtHead.includes(file));
+      if (redChecksAtHead.length > 0 && currentRedStillNamesInheritedFiles) continue;
       const { testFiles, mergeBases } = inherited;
       const cachedProbes = probes ??= probeCacheFromLedger(lines);
       const laterThanRed = async (tip: string) => (await Promise.all(mergeBases.map((base) => descendsFrom(tip, base)))).every(Boolean);
@@ -3139,7 +3144,24 @@ export function buildMainHealthRung(
         ? { sha: ciSha, checks: mainRedSignature(observedChecks.filter((check) => !everyCheck.failingChecks.includes(check)), undefined).checks }
         : undefined;
       const redChecksAtHead = decidedBySha === sha ? mainRedSignature([...observation.failingChecks, ...advisoryFailing], undefined).checks : [];
-      const inheritedRepairs = deps.repair ? await reconcileInheritedRepairs(sha, green, redChecksAtHead) : undefined;
+      let failures: CiFailure[] | undefined;
+      let ciFailuresUnavailable: string | undefined;
+      let redFilesAtHead: string[] | undefined;
+      if (observation.state === "red" && deps.readCiFailures) {
+        try {
+          const evidenceRequired = required.size > 0 && observation.failingChecks.includes(MAIN_TRIPWIRE_CHECK_NAME)
+            ? new Set([...required, MAIN_TRIPWIRE_CHECK_NAME])
+            : required;
+          failures = await deps.readCiFailures(judgedRollup(evidenceRollup, evidenceRequired));
+          if (failures === undefined) ciFailuresUnavailable = "the CI failure reader returned no evidence";
+          else redFilesAtHead = baseReproductionFiles(failures);
+        } catch (error) {
+          ciFailuresUnavailable = String((error as Error)?.message ?? error);
+          deps.log("main.health.ci_evidence_unreadable", { branch, sha, error: ciFailuresUnavailable });
+        }
+      }
+      if (!deps.readCiFailures && observation.state === "red") ciFailuresUnavailable = "no CI failure reader configured";
+      const inheritedRepairs = deps.repair ? await reconcileInheritedRepairs(sha, green, redChecksAtHead, redFilesAtHead) : undefined;
 
       if (observation.state === "red") {
         resolvedSignature = undefined;
@@ -3164,26 +3186,6 @@ export function buildMainHealthRung(
             return;
           }
           repairedSignature = undefined;
-        }
-        let failures: CiFailure[] | undefined;
-        let ciFailuresUnavailable: string | undefined;
-        // W1-T4472 (ii): include tripwire's job log only when it contributed red and `required`
-        // is non-empty; otherwise it is filtered out, or the empty set already reads every check.
-        const evidenceRequired =
-          required.size > 0 && observation.failingChecks.includes(MAIN_TRIPWIRE_CHECK_NAME)
-            ? new Set([...required, MAIN_TRIPWIRE_CHECK_NAME])
-            : required;
-        try {
-          failures = deps.readCiFailures ? await deps.readCiFailures(judgedRollup(evidenceRollup, evidenceRequired)) : undefined;
-          if (!deps.readCiFailures) ciFailuresUnavailable = "no CI failure reader configured";
-          if (deps.readCiFailures && failures === undefined) ciFailuresUnavailable = "the CI failure reader returned no evidence";
-        } catch (error) {
-          ciFailuresUnavailable = String((error as Error)?.message ?? error);
-          deps.log("main.health.ci_evidence_unreadable", {
-            branch,
-            sha,
-            error: String((error as Error)?.message ?? error),
-          });
         }
         observation = enrichMainHealthObservation(observation, {
           // W1-T9690: always passed, so an empty (unknown) set names no green rather than reading every workflow.
