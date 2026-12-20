@@ -901,7 +901,8 @@ export function needsDraftBeforeApprove(proposal: Proposal, classification: Inbo
   return classification.state === "not_ready" && classification.reasons.length > 0 &&
     classification.reasons.every(reason => reason.predicate === "drafted") &&
     !fleetExecutionEligible(proposal) && proposal.improvement === undefined && !proposal.id.startsWith("improvement:") &&
-    !proposal.lifecycleAction && !proposal.skillFile;
+    !proposal.lifecycleAction && !proposal.skillFile &&
+    deriveTaskReferent(proposal.id) === undefined; // a task ask is released through its task, never a drafted candidate
 }
 
 export interface ReadinessContext {
