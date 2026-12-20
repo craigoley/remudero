@@ -3230,6 +3230,19 @@ higher-thinking mount than the coding agents; relative, config-validated, flywhe
 
 ## Banked queue
 
+- record-location W1-T16831 (W1-T17403): the follow-up of run `W1-T16831-1797468046094` requested the authoritative record at head `c4a296e829c46261b2eacd28c0267bdd910e0905`. The supplied ledger extract's rows 188 (`report.followups`) and 423 (`followup.harvested`) carry that request; its 452 rows end at 2026-12-18T22:49:55.931Z, with two unread archives reported, so it is bounded context rather than a complete host history.
+  - t16831-search-keys: searched from checkout HEAD and cached `origin/main` `e596bcd884c2766d71e1b74cb9db8989347563ea` on 2026-12-20: `git log --all -S'W1-T16831' --oneline`, `git log --all --grep='W1-T16831' --oneline`, and `git log --all --grep='Remudero-Task: W1-T16831' --oneline`. These cover all locally available refs, not inaccessible remote objects. At both cached `origin/main` and originating head `c4a296e829c46261b2eacd28c0267bdd910e0905`, `git ls-tree -r --name-only <ref> -- plan/tasks.yaml plan/tasks.d/` enumerated 5,351 catalog files with no `*T16831*` path; `git grep -n '^- id: W1-T16831$' <ref> -- plan/tasks.yaml plan/tasks.d/` found no record, while the same query for `W1-T2631` matched a shard in each tree as a positive control. Live `git ls-remote origin refs/heads/main` advertised `e8b7b97c770ea9f3af84d35dc10183a8e1065402`, unavailable locally; no fetch was performed, so the cached-tree result does not describe live main.
+  - Local history results: the all-ref pickaxe returned no occurrence-changing commit; the same catalog-history query for `W1-T2631` returned three commits as a positive control. Both message and trailer searches found `302c8a5abfd7b22179603f823f1ef0934a1437ab` and merge `40df4dabdff2d8d8d5332710b9759046be076107` (#22611). Reading their complete bodies found task trailers, not a task record or criteria; the authoritative criteria below come from the ops shard.
+  - t16831-outcome: the record landed in `craigoley/remudero-ops`, at the [immutable catalog shard](https://github.com/craigoley/remudero-ops/blob/598318d5f5878cd8ab28fdc10e8a5bd8d5f98933/plan/tasks.d/W1-T16831-trace-review-finding-identity-and-anchor-category-dedup-across-modules.yaml), commit `598318d5f5878cd8ab28fdc10e8a5bd8d5f98933`, blob `e23a1337cfed32409fda774e44c6b27f95fc5836`. An authenticated read verified `- id: W1-T16831`; the GitHub API confirms [ops PR #4106](https://github.com/craigoley/remudero-ops/pull/4106) merged at that commit on 2026-12-13T13:22:59Z. The shard is also readable on ops `main`. Its acceptance claims and proofs, verbatim from the pinned commit:
+
+    > The recon report maps capture identity, receipt lineage, and cross-task finding-class dedup to their source modules and functions.
+    >
+    > grep: Capture identity: in docs/recon/review-finding-anchor-category-dedup.md
+    >
+    > The report names a source-grounded implementation home and test target, and preserves the telemetry-only, gate-neutral boundary.
+    >
+    > grep: Candidate implementation home: in docs/recon/review-finding-anchor-category-dedup.md
+
 - W1-T9156 reserves space for forthcoming tasks tied to followup W1-T3187-1790474289117,
   ratified via `rmd approve` on 2026-09-27: locate the current product console's escalation
   renderer and disposition state. The original daemon console was retired; this reservation
