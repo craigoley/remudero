@@ -3423,6 +3423,29 @@ higher-thinking mount than the coding agents; relative, config-validated, flywhe
       proof: "unit test: an ops-catalog plan repair opens plan-repair/<task> from origin/main with the same title and body"
   ```
 
+- **t14237-record-location (W1-T17515).** The authoritative W1-T14237 record is the
+  [filed shard in `craigoley/remudero-ops`](https://github.com/craigoley/remudero-ops/blob/7ec99b0efdba1f202887198d6c3fec7caa9c328d/plan/tasks.d/W1-T14237-a-move-copy-verifies-when-the-tracking-ref-lags-the-pinned-main.yaml),
+  added by [ops PR #267](https://github.com/craigoley/remudero-ops/pull/267). The shard
+  declares `id: W1-T14237` and has blob `8529f6d0a9caeda95693c15a1ade25951b734326`
+  both at filing and at ops `main` revision `25290647edccade2e561a6463feb6fc2e313db8e`,
+  the last commit dated before the historical run timestamp. The exact ops revision
+  read by the dispatcher remains unverified. A search of `plan/tasks.yaml` and
+  `plan/tasks.d/` in the public repository found no W1-T14237 record at this checkout's
+  `origin/main` (`e0173b7ca409f3bbaac325d2bca47d8efc1cb358`), the filing's public
+  reproduction revision, or the implementation branch base and PR head. The same
+  search found the W1-T13752 record at all four revisions.
+- **t14237-checkout-revision (W1-T17515).** Use public commit
+  [`76b67bda4faf07bb5b88c8c8a48605d1fecc6143`](https://github.com/craigoley/remudero/commit/76b67bda4faf07bb5b88c8c8a48605d1fecc6143)
+  to reproduce the filing's starting point. The filed shard names `76b67bda4` as
+  the public `origin/main` revision it inspected and the revision of the reported
+  reproduction. The historical implementation branch was based on
+  [`f80a34383bc35adb4921fb8d85d85929ff0bbfd1`](https://github.com/craigoley/remudero/commit/f80a34383bc35adb4921fb8d85d85929ff0bbfd1),
+  the parent of both implementation heads recorded in the remote-tracking reflog.
+  [Public PR #22701](https://github.com/craigoley/remudero/pull/22701) identifies
+  `run-W1-T14237-1797525927336` and head `ad9f5904d575bb6f0240114dd3beffa5685a7c7f`.
+  The surviving reflog records pushes and the original worktree is absent from the
+  worktree list, so the SHA at initial worktree creation remains unverified.
+
 - Grill-me protocol as in-harness interactive intake (`rmd chat`) — post-WS-4.
 - Agent Teams as an optional worker sub-mode for parallel exploration inside one task.
 - **Beads import/export adapter** — tasks.yaml stays the schema-tight native substrate; Beads (23k★,
