@@ -76,7 +76,7 @@ import { loadInjectableSkills, observeSkillSelection, renderSkillsPart, SKILL_FI
 import { SKILL_ARM_EPOCH, TASK_ARM_UNIT, taskArmWithheld } from "../../lib/task-arm.js";
 import { DEFAULT_KNOWLEDGE_BUDGET_CHARS } from "../../lib/learnings.js";
 import { fixLearningsRoundsToGreen, fixLearningsShadowFields, type FixLearningsRound } from "../../lib/fix-learnings-shadow.js";
-import { recognizeChangesetClaims, acceptanceAuthorTimeCheck, acceptanceBlockRegion, extractTaskTrailerId, parseAcceptanceBlock, bodyProofSetDivergence, reviewLedgerKeyFor, UNFILED_RUN_SENTINEL, reviewInputDigest, reviewLedgerReasons, resolvePlanCriteriaAtHeadAsync, type CriterionVerdict } from "../../lib/review.js";
+import { fixHoldFromLedger, describeHoldSetter, recognizeChangesetClaims, acceptanceAuthorTimeCheck, acceptanceBlockRegion, extractTaskTrailerId, parseAcceptanceBlock, bodyProofSetDivergence, reviewLedgerKeyFor, UNFILED_RUN_SENTINEL, reviewInputDigest, reviewLedgerReasons, resolvePlanCriteriaAtHeadAsync, type CriterionVerdict } from "../../lib/review.js";
 import { repairedProofsAreSafeToPush, diagnoseUnrunnableProofs, renderBodyDefects } from "../../lib/body-repair.js";
 import { recordHeadProviderAfterPush } from "../../lib/review-provider-provenance.js";
 import { ghRequiredStatusCheckContexts, readLedgerLines, taskIdFromRunBranch } from "../../lib/status.js";
@@ -3835,6 +3835,19 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
           removed_debt: selfServe.removedDebt, removed_record_only: selfServe.removedRecordOnly, recorded_steps: selfServe.recordedSteps });
       } else if (selfServe.kind === "refused") {
         throw new host.FixRoundPushError("run-error", selfServe.refusal, selfServe.refusal.text);
+      }
+      const hold = prNumber === undefined ? undefined
+        : fixHoldFromLedger((deps.ledgerLines ?? (() => readLedgerLines(deps.ledgerPath)))(), prNumber);
+      if (hold) {
+        const reason = "per-pr-fix-hold";
+        const detail = `fix hold on #${prNumber} by ${describeHoldSetter(hold)}: ${hold.reason}`;
+        roundCommentContext = undefined;
+        roundPushFailure = { landed: false, outcome: "refused", reason };
+        deps.log("fix.commit_refused", { site, head_sha: headSha, pr_number: prNumber,
+          reason, held_by: hold.by, hold_reason: hold.reason });
+        deps.log("fix.stood_down", { site: prePushSite, head_sha: headSha, pr_number: prNumber, reason, detail });
+        deps.say(`fix rung: standing down before push — ${detail}`);
+        return { outcome: "stood_down", review, strikes, retriggers, reason, standDownReason: detail };
       }
       const pushed = await push();
       if (isFixRoundPushReceipt(pushed)) roundPushReceipt = pushed;
