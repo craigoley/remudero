@@ -483,6 +483,7 @@ import {
   extractRefusal,
   holdTaskForRefusal,
   activeNewPathScopeRefusal,
+  commentOnlyStaleProofCandidates,
   newPathScopeRefusalCandidates,
   noPrVerdictRowsFromLedger,
   readTaskShard,
@@ -30109,7 +30110,8 @@ async function runSweepPinned(
   if (deps.draftRefusalAmendments && deps.repairAdmissionSurface !== "light") {
     try {
       const newPathCandidates = newPathScopeRefusalCandidates(ledgerLines, readWitnessContractRevision);
-      const candidates: RefusalCandidate[] = [...newPathCandidates];
+      // W1-T17680: a comment-only stale proof the opener found a verified replacement for is written here, not paged.
+      const candidates: RefusalCandidate[] = [...newPathCandidates, ...commentOnlyStaleProofCandidates(ledgerLines, now)];
       for (const row of noPrVerdictRowsFromLedger(ledgerLines, now, REFUSAL_AMENDMENT_MAX_AGE_MS, mainTipSha)) {
         const refusals = extractRefusal(row.reportExcerpt);
         if (refusals.length > 0) candidates.push({ ...row, refusals });
