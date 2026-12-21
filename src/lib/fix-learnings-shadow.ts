@@ -1,6 +1,6 @@
 import { join } from "node:path";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { hostWorktreeGit } from "./worktree-git.js";
+import { hostWorktreeGitAsync } from "./worktree-git.js";
 import { globalArtifactPath, userOverallLearningsHome, type Config } from "./config.js";
 import { DEFAULT_KNOWLEDGE_BUDGET_CHARS, loadLayeredLearningsForTaskFiles, projectLearningsHome, selectLearnings,
   entryBudgetWeight, learningIdRecord, observeLearningSourceChanges, renderMatchedLearnings, type LearningEntry } from "./learnings.js";
@@ -158,8 +158,8 @@ export function summarizeFixLearningsInjection(rows: readonly Row[], nowMs: numb
       : "per-arm floor unreachable within 28 days at observed match rate" };
 }
 
-function fixLearningsProtocolPath(worktreePath: string): string {
-  const gitDir = hostWorktreeGit(worktreePath, ["rev-parse", "--path-format=absolute", "--git-common-dir"]).trim();
+async function fixLearningsProtocolPath(worktreePath: string): Promise<string> {
+  const gitDir = (await hostWorktreeGitAsync(worktreePath, ["rev-parse", "--path-format=absolute", "--git-common-dir"])).trim();
   return join(gitDir, "fix-learnings-protocol.json");
 }
 
@@ -234,7 +234,7 @@ export async function fixLearningsInjection(input: MatchInput & {
   let reason: string;
   try {
     const stateDir = join(input.config.root, "state");
-    const protocolPath = input.protocolInGitMetadata ? fixLearningsProtocolPath(input.worktreePath) : undefined;
+    const protocolPath = input.protocolInGitMetadata ? await fixLearningsProtocolPath(input.worktreePath) : undefined;
     const trial = registerProtocol(stateDir, nowMs, protocolPath);
     hash = trial.registeredProtocolHash!;
     preRegisteredAt = trial.preRegisteredAt;
