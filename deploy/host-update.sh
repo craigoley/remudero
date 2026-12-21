@@ -1535,6 +1535,31 @@ else
   fi
 fi
 
+# ── 4-0. CODEX THREAD HISTORY, BESIDE LIVE CONTAINERS ──────────────────────────────────────────
+# The rows in the live Codex databases, by deploy/codex-history-live.mjs. Section 4b's age sweep never
+# deletes a database, and the recycle's own prune waits for a moment no container mounts the shared
+# Codex home, which a host with several instances never has. This step takes SQLite's write lock in
+# short turns instead, so it needs no container stopped. Under a test process a Codex home that comes
+# from HOME is skipped, as in section 4b.
+if [ "${RECLAIM_ONLY}" -eq 1 ] && [ -d "${CODEX_DIR}" ] &&
+  { [ -z "${NODE_TEST_CONTEXT:-}" ] || [ -n "${RMD_CODEX_DIR:-}" ]; }; then
+  codex_live_say() { echo "host-update: codex history — ${CODEX_DIR}: deleted nothing — $1"; }
+  codex_live_tool="$(cd "$(dirname "$0")" && pwd)/codex-history-live.mjs"
+  codex_live_args=()
+  [ "${DRY_RUN}" -eq 0 ] || codex_live_args+=(--dry-run)
+  # The script asks Docker for each instance's sessions folder; these two are named here as well, for an
+  # instance whose container does not exist right now.
+  codex_live_dir="${RMD_CODEX_SESSIONS_DIR:-/mnt/rmd/codex-sessions}"
+  [ ! -d "${codex_live_dir}" ] || codex_live_args+=(--sessions "${codex_live_dir}")
+  [ ! -r "${STATE_DIR}/codex-sessions.ready" ] || codex_live_args+=(--sessions "$(head -n 1 "${STATE_DIR}/codex-sessions.ready")")
+  if ! node --no-warnings -e "require('node:sqlite')" >/dev/null 2>&1; then
+    codex_live_say "no node with node:sqlite on this host"
+  else
+    nice -n 19 node --no-warnings "${codex_live_tool}" "${CODEX_DIR}" "${codex_live_args[@]+"${codex_live_args[@]}"}" 2>&1 ||
+      echo "host-update: codex history — ${CODEX_DIR}: the live prune failed; each committed batch stays"
+  fi
+fi
+
 # ── 4a. GIT OBJECT RECLAIM (W1-T3612) — the OTHER filesystem the disk actually fills on ─────────
 # Everything above prunes docker, which lives on `/mnt/rmd`. The checkouts the fleet owns live on the
 # ROOT filesystem and nothing above touches it.
@@ -1651,31 +1676,6 @@ if [ "${RECLAIM_ONLY}" -eq 1 ]; then
       echo "  next auto-gc can retry on its own. ${had_gc_log}" >&2
     fi
   done
-fi
-
-# ── 4a-2. CODEX THREAD HISTORY, BESIDE LIVE CONTAINERS ─────────────────────────────────────────
-# The rows in the live Codex databases, by deploy/codex-history-live.mjs. Section 4b's age sweep never
-# deletes a database, and the recycle's own prune waits for a moment no container mounts the shared
-# Codex home, which a host with several instances never has. This step takes SQLite's write lock in
-# short turns instead, so it needs no container stopped. Under a test process a Codex home that comes
-# from HOME is skipped, as in section 4b.
-if [ "${RECLAIM_ONLY}" -eq 1 ] && [ -d "${CODEX_DIR}" ] &&
-  { [ -z "${NODE_TEST_CONTEXT:-}" ] || [ -n "${RMD_CODEX_DIR:-}" ]; }; then
-  codex_live_say() { echo "host-update: codex history — ${CODEX_DIR}: deleted nothing — $1"; }
-  codex_live_tool="$(cd "$(dirname "$0")" && pwd)/codex-history-live.mjs"
-  codex_live_args=()
-  [ "${DRY_RUN}" -eq 0 ] || codex_live_args+=(--dry-run)
-  # The script asks Docker for each instance's sessions folder; these two are named here as well, for an
-  # instance whose container does not exist right now.
-  codex_live_dir="${RMD_CODEX_SESSIONS_DIR:-/mnt/rmd/codex-sessions}"
-  [ ! -d "${codex_live_dir}" ] || codex_live_args+=(--sessions "${codex_live_dir}")
-  [ ! -r "${STATE_DIR}/codex-sessions.ready" ] || codex_live_args+=(--sessions "$(head -n 1 "${STATE_DIR}/codex-sessions.ready")")
-  if ! node --no-warnings -e "require('node:sqlite')" >/dev/null 2>&1; then
-    codex_live_say "no node with node:sqlite on this host"
-  else
-    nice -n 19 node --no-warnings "${codex_live_tool}" "${CODEX_DIR}" "${codex_live_args[@]+"${codex_live_args[@]}"}" 2>&1 ||
-      echo "host-update: codex history — ${CODEX_DIR}: the live prune failed; each committed batch stays"
-  fi
 fi
 
 # ── 4b. AGENT HISTORY RECLAIM (W1-T3626) — the LARGER share of the disk this host fills on ────────

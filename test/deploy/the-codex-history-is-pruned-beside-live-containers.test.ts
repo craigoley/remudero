@@ -275,7 +275,7 @@ test("the nightly reclaim rung runs the live prune on the Codex home, and a dry 
   containers(h, { "remudero-site-daemon": [{ Source: h.codex, Destination: MOUNT }, { Source: mounted, Destination: `${MOUNT}/sessions` }] });
   // The rung's own step, cut from the script between its heading and the next section's.
   const script = readFileSync(join(REPO_ROOT, "deploy", "host-update.sh"), "utf8");
-  const step = script.slice(script.indexOf("# ── 4a-2. CODEX THREAD HISTORY"), script.indexOf("# ── 4b. AGENT HISTORY RECLAIM"));
+  const step = script.slice(script.indexOf("# ── 4-0. CODEX THREAD HISTORY"), script.indexOf("# ── 4a. GIT OBJECT RECLAIM"));
   const rung = (dry: string) => spawnSync("bash", ["-c", `set -euo pipefail\n${step}`, join(REPO_ROOT, "deploy", "host-update.sh")], { encoding: "utf8",
     env: { ...process.env, PATH: `${h.root}:${join(process.execPath, "..")}:${process.env.PATH}`, RECLAIM_ONLY: "1", DRY_RUN: dry, RMD_CODEX_DIR: h.codex, CODEX_DIR: h.codex,
       STATE_DIR: join(h.root, "state"), RMD_CODEX_SESSIONS_DIR: join(h.root, "none") } });
