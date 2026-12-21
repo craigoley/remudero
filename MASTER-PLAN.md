@@ -3463,6 +3463,47 @@ higher-thinking mount than the coding agents; relative, config-validated, flywhe
   The surviving reflog records pushes and the original worktree is absent from the
   worktree list, so the SHA at initial worktree creation remains unverified.
 
+- **t17219-recovered-contract (W1-T17465).** On 2026-12-21, the authenticated
+  GitHub connection retrieved the [authoritative W1-T17219 shard](https://github.com/craigoley/remudero-ops/blob/f9addf40702379ab2ad624a2c43e7a5a5cd46b1b/plan/tasks.d/W1-T17219-attribute-each-observed-sweep-fix-dispatch-failed-row-to-the-deployed-re.yaml)
+  (blob `7db6f1c909d26bedc2f125ce29a4872f86f280ec`). Its title and acceptance
+  criteria are reproduced below; other task fields remain host-side.
+
+  > Attribute each observed sweep.fix.dispatch_failed row to the deployed revision live when it was written
+  >
+  > - Each observed row is attributed a full sha, an ambiguous short revision, or unknown with its reason, or the page states the ledger is unreachable | grep: Attributed deployed revision in docs/forensics/sweep-fix-dispatch-failed.md
+  > - The page states how many deploy.ok rows were read and the ledger path read | grep: deploy.ok rows read in docs/forensics/sweep-fix-dispatch-failed.md
+  > - A short revision is expanded only when git rev-parse resolves it to exactly one commit; otherwise the row is recorded as ambiguous short revision | grep: ambiguous short revision in docs/forensics/sweep-fix-dispatch-failed.md
+
+  GitHub's PR API confirms [PR #22670](https://github.com/craigoley/remudero/pull/22670)
+  merged at `2026-12-17T11:58:50Z` as
+  `475b97554e8eee6cb624a3ae75c3863e624e1726`. Its stored body carries
+  `Remudero-Task: W1-T17219` and the same title and acceptance criteria.
+  Reading that commit locally confirms the
+  [forensics page](docs/forensics/sweep-fix-dispatch-failed.md#attributed-deployed-revision-for-each-observed-row)
+  records 799 observations across 11 deployed revisions, 130 `deploy.ok` rows
+  and 13 rollback rows. These are published historical measurements, not a
+  fresh read of the underlying ledger. The page leaves the originally requested
+  triple unidentified; recovering the contract does not resolve those identities.
+- **t17219-evidence-boundary (W1-T17465).** At checkout
+  `3eec8729c8d790cd750f9e217e7308a8b744a723`, the supplied ledger extraction
+  contains zero rows. Its receipt covers
+  `[2026-11-21T15:55:48.538Z, 2026-12-21T15:55:48.538Z)` and selects
+  `taskContract` and `failureEvidence`; it reports one live source, zero plain
+  sources, 305 gzip sources, no unread archives and no newest matching timestamp.
+  This establishes an empty supplied selection, not an absence of dispatch
+  failures or deployment records. It contains neither the historical 799 rows
+  nor deployment inputs, and supplies no positive matching-row control.
+  Direct host ledger reads are outside this worker's read authority. Consequently
+  the contract is recovered from the catalog, but contract/failure ledger rows
+  and an independent per-row attribution remain unavailable. No raw extraction
+  is committed and no passing retrieval test is claimed.
+  The registered proof `ledger-rows-verified-for-W1-T17219-contract-and-permitted-evidence`
+  has no literal match under `test/` at cached `origin/main`
+  `e589b12538c327f71771c4340917add7b101741c` (two commits ahead of the checkout).
+  The forensics page and this plan are unchanged between those two trees;
+  W1-T17219's three grep proofs resolve on both, but they do not prove this
+  task's ledger-row retrieval criterion.
+
 - **t16698-search-keys (W1-T17538).** On 2026-12-20, a search for the
   `id: W1-T16698` declaration and shard filenames containing `W1-T16698`
   found no record in the public repository's `plan/tasks.yaml` or `plan/tasks.d/`
