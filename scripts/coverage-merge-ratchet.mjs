@@ -72,16 +72,18 @@ function coverageFilesUnder(directory, includeBundles = false) {
   return files.sort();
 }
 
-function assertPinnedNodeVersion() {
-  const expected = readFileSync('.nvmrc', 'utf8').trim().replace(/^v/, '');
-  if (process.versions.node !== expected) {
+export function assertPinnedNodeVersion() {
+  const expected = readFileSync(new URL('../.nvmrc', import.meta.url), 'utf8').trim().replace(/^v/, '');
+  const running = process.version.replace(/^v/, '');
+  if (running !== expected) {
     throw new Error(
-      `raw coverage merge requires the repository-pinned Node ${expected}; running ${process.versions.node}`,
+      `raw coverage merge requires the repository-pinned Node ${expected}; running ${running}`,
     );
   }
 }
 
 function loadTestCoverage() {
+  assertPinnedNodeVersion();
   try {
     const require = createRequire(import.meta.url);
     return require('internal/test_runner/coverage').TestCoverage;
@@ -1257,6 +1259,7 @@ export async function main(argv) {
   if (lineLcovFiles.length > 0 && (!values.output || lineLcovFiles.length !== positionals.length)) {
     throw new Error('--line-lcov requires --output and exactly one shard lcov per raw shard');
   }
+  if (!values['impact-map']) assertPinnedNodeVersion();
   assertExpectedShardCount(positionals, values['shard-count']);
   if (values['impact-map']) {
     const r = await writeImpactMap(positionals, values['impact-map'], { sha: values.sha, sourceRoot: values['source-root'] });

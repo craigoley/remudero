@@ -1383,6 +1383,7 @@
     "worktree_retire.would_retire"
   ],
   "recordOnly": {
+    "auto_triage.main_fetch_failed": "W1-T17580: names the feedback root whose main could not be fetched before a would-be fire, and why, for the operator; the pass keeps that root's previous view and nothing decides on this row.",
     "cash.reservation.trued_up": "W1-T14519: an audit row preserving each held reservation's original and settled amount after its invoice is reconciled; no production decision reads this receipt.",
     "ci-friction.gardener_failed": "The shadow garden records its unreadable-ledger failure for operator diagnosis and retries on a later pass; nothing reads this diagnostic row.",
     "ci-friction.own_red_dropped": "W1-T13525: records the cause, PRs, and reached paths when every red round was its own PR's change; the decision is complete in the pass and nothing reads this audit receipt.",
@@ -1497,6 +1498,7 @@
     "sweep.fix.handoff_unreadable": "A diagnostic for a hand-off file that could not be parsed; the round treats it as no hand-off and records the error.",
     "sweep.full_tail": "2026-11-29: per-step timings of a full pass from runSweep to the inbox draft rung, for an operator's read of where the pass's end spends its time; no code decides on it.",
     "sweep.plan_lane_diff_unread": "W1-T15331: the evidence that a head diff read failed (a timeout or refusal) and whether admission waited for filing evidence or retained the ordinary review lane; the in-memory reading decides, nothing reads the row.",
+    "sweep.plan_merge.deferred": "W1-T14034: an audit row naming why a mergeable plan PR got no direct merge attempt in this light pass; the pass decides from live mergeability, selection, budget, and claim state, so nothing reads this row.",
     "sweep.repair_superseded": "W1-T14607: records each empty main-repair PR the sweep closed as superseded by main, with its preserved head; the close is complete in the pass and nothing reads this audit receipt.",
     "sweep.resequence_close_dropped": "W1-T15185: the receipt for a kept resequence close the reversal dropped because its task has a newer open pull request; the kept file is removed with it, so nothing re-reads the row.",
     "sweep.review_expedited": "W1-T15195: an audit row for each expedited review admission, recording its reason and share of the live review width.",
