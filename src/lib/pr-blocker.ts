@@ -84,6 +84,20 @@ export function securityArmRefusalAtHead(
   return match ? { state: match[1] as SecurityArmRefusal["state"], reason: match[2]! } : undefined;
 }
 
+/** W1-T17665 — #23069 (2026-12-21) sat green and reviewed for 30+ minutes while each sweep row said "arming
+ *  auto-merge": every direct merge was refused because the older open #23053 held a file it changes. The newest arm
+ *  attempt at this head names that hold: the holding PR and the files, or undefined when it was not an own-file hold. */
+export function ownFilesHoldAtHead(
+  lines: readonly Record<string, unknown>[], prNumber: number, headSha: string,
+): string | undefined {
+  const last = lines.findLast(row => ARM_ATTEMPT_STEPS.has(String(row.step)) &&
+    row.pr_number === prNumber && row.head_sha === headSha);
+  if (last?.outcome !== "direct-merge-preflight-refused" || typeof last.own_files_held_by !== "string") return undefined;
+  const files = Array.isArray(last.own_files_held_files)
+    ? last.own_files_held_files.filter((f): f is string => typeof f === "string") : [];
+  return `${last.own_files_held_by} holds ${files.length > 0 ? files.join(", ") : "files this PR changes"}`;
+}
+
 /** W1-T9731 — a head whose CodeQL check failed (W1-T5633), or whose newest arm the security policy refused on a
  *  new high alert, has its open alerts read. #12088's CodeQL check was green, so its refused head was never read. */
 export function codeqlAlertsReadDue(lines: readonly Record<string, unknown>[], prNumber: number, headSha: string,
