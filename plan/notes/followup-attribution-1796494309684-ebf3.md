@@ -47,6 +47,38 @@ rows-attributed: 0
 This counts identified members of the original 22, not all run-ID matches.
 Matched extract rows: 130. Rows with an explicit `cause`: 20.
 
+### Count verification after the filed-proof refusal
+
+Rechecked at `8940641923ba2f151fa2b92ea81a6729a754a748`: the note is now
+committed, but the evidence still contains the same 130 matches. The local
+`origin/main` is one commit ahead and one commit behind this branch and still
+has no note at this path. The original source citations above describe the
+earlier measurement; this recheck does not claim a fresh host-ledger scan.
+
+The following check reproduces the count and its positive control from the
+authorized extract, without needing host-state access:
+
+```sh
+node --input-type=module <<'JS'
+import { readFileSync } from 'node:fs';
+const rows = readFileSync('.rmd-evidence/W1-T16190.ledger.ndjson', 'utf8')
+  .trim().split('\n').map(line => JSON.parse(line));
+const count = step => rows.filter(row => row.step === step).length;
+console.log({ matches: rows.length,
+  followups: count('report.followups'),
+  escalations: count('gardener_overseer.escalated'),
+  explicitCauses: rows.filter(row => Object.hasOwn(row, 'cause')).length });
+JS
+```
+
+Observed: `matches: 130`, `followups: 1`, `escalations: 0`, `explicitCauses: 20`.
+The follow-up at line 39 supplies the number 22 only in prose; line 40 preserves
+the unresolved cause. Neither supplies a row list. Consequently criterion (b)'s
+fixed-count proof remains unmet. Replacing the measured count with the requested
+count would contradict both the extract and the instruction to never pad or
+drop rows. Criteria (c)–(e) also remain blocked for the original population;
+the emitter and grouping sections below apply only within their stated scope.
+
 ## UNKNOWN
 
 All 22 original row identities remain UNKNOWN: their individual ledger source
