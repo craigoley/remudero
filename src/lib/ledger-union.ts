@@ -32,6 +32,10 @@ import {
 
 const ROTATION_READ_SPAN_START = stackFrames()[1];
 
+function rotationReadSpanHead(): NodeJS.CallSite | undefined {
+  return stackFrames()[1];
+}
+
 type LedgerExactDedupeOptions = import("./ledger-exact-dedupe.js").LedgerExactDedupeOptions & {
   createLedgerExactDedupe: typeof import("./ledger-exact-dedupe.js").createLedgerExactDedupe;
 };
@@ -157,10 +161,8 @@ function stackFrames(): NodeJS.CallSite[] {
 }
 
 function insideLedgerUnion(site: NodeJS.CallSite): boolean {
-  const start = ROTATION_READ_SPAN_START;
-  const end = ROTATION_READ_SPAN_END;
   const line = site.getLineNumber() ?? 0;
-  return site.getFileName() === start?.getFileName() && line >= (start?.getLineNumber() ?? 0) && line <= (end?.getLineNumber() ?? Infinity);
+  return site.getFileName() === ROTATION_READ_SPAN.file && line >= ROTATION_READ_SPAN.first && line <= ROTATION_READ_SPAN.last;
 }
 
 function rotationReadSite(): string | undefined {
@@ -2961,4 +2963,11 @@ export function ledgerRowsForSync(
   return { rows: ok ? read.rows : [], archivesOpened, archivesSkipped: skipped, unindexed, manifestsBuilt: built, unread: [...unread], ok, torn };
 }
 
-const ROTATION_READ_SPAN_END = stackFrames()[1];
+function rotationReadSpanTail(): NodeJS.CallSite | undefined {
+  return stackFrames()[1];
+}
+
+const ROTATION_READ_SPAN = ((marks: Array<NodeJS.CallSite | undefined>) => {
+  const lines = marks.map((mark) => mark?.getLineNumber() ?? 0);
+  return { file: ROTATION_READ_SPAN_START?.getFileName(), first: Math.min(...lines), last: Math.max(...lines) };
+})([ROTATION_READ_SPAN_START, rotationReadSpanHead(), rotationReadSpanTail(), stackFrames()[1]]);

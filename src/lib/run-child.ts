@@ -37,6 +37,7 @@ import {
   type RunChildEntryKind, type RunChildFailureClass, type RunChildProbe, type RunChildSpec, type RunChildSpecOptions, type RunChildStatus,
   type RunDirClassification,
 } from "./run-child-contract.js";
+import { rankTestSlotChildForOutOfMemory, type OutOfMemoryChildKind, type OutOfMemoryPriorityPorts } from "./test-slot.js";
 import { waitingStarts } from "./host-memory-admission.js";
 import { copySelectedRegistryIntent, qualifySelectedRegistryIntent } from "./selected-registry-consumers.js";
 import { adoptRunChildReservation, reserveRunChild, runChildReservationAdoptable } from "./run-child-reservation.js";
@@ -490,6 +491,7 @@ export async function startRunChildProbe(input: RunChildProbeInput, seams: RunCh
     const child = probeChild = (seams.spawn ?? ((command, args, options) => nodeSpawn(command, [...args], { cwd: options.cwd, stdio: ["ignore", "ignore", "pipe"] })))(
       process.execPath, launch.argv, { cwd: launch.cwd },
     );
+    rankChildForOutOfMemory(child.pid, "worker", log);
     if (child.pid !== undefined) reservation.bindRoot(child.pid);
     const ended = await runProbe(child, sampler, seams.timeoutMs ?? PROBE_TIMEOUT_MS, seams.sampleMs ?? PROBE_SAMPLE_MS);
     probeEnded = true;
@@ -717,6 +719,7 @@ export interface SpawnRunChildPorts {
   abort?: Omit<AbortRunChildPorts, "knownPid" | "probe" | "log">;
   /** W1-T13968: the run child's priority seams; default the real renice and IO class change ({@link lowerRunChildPriority}). */
   priority?: RunChildPriorityPorts;
+  outOfMemory?: OutOfMemoryPriorityPorts;
 }
 
 /** W1-T13968: noted once per refusal kind ("nice" | "ionice") when the host will not lower a run child's priority. */
@@ -728,6 +731,15 @@ const RUN_CHILD_IONICE_PATHS = ["/usr/bin/ionice", "/bin/ionice"] as const;
 const RUN_CHILD_IONICE_CLASS = ["-c", "2", "-n", "7"] as const;
 /** The refusal kinds this daemon has already noted, so a host that refuses writes one row per kind, not one per spawn. */
 const notedPriorityRefusals = new Set<string>();
+
+/** The public run-child entry point shares the test wrapper's synchronous procfs operation. */
+export function rankChildForOutOfMemory(
+  pid: number | undefined, kind: OutOfMemoryChildKind, log: Log, ports: OutOfMemoryPriorityPorts = {},
+): string | undefined {
+  return rankTestSlotChildForOutOfMemory(pid, kind, log, ports);
+}
+
+export type { OutOfMemoryChildKind, OutOfMemoryPriorityPorts } from "./test-slot.js";
 
 export interface RunChildPriorityPorts {
   /** Default `os.setPriority`. */
@@ -1102,6 +1114,7 @@ export async function spawnRunChild(input: SpawnRunChildInput, ports: SpawnRunCh
       stderrFd, ...(offer ? { offerPipe: true as const } : {}),
     });
     if (child.pid === undefined) throw new Error("the run child has no pid (spawn failed)");
+    rankChildForOutOfMemory(child.pid, "worker", log, ports.outOfMemory);
     void lowerRunChildPriority(child.pid, log, ports.priority);
     reservation.bindRoot(child.pid);
     if (offer) offerOpsCatalogBlobs(child, offer, { task_id: input.taskId, run_id: runId }, log);
