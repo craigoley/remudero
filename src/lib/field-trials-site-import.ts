@@ -23,7 +23,7 @@
  */
 import { execFileSync, spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import type { PreflightFastDeps } from "./ci-parity.js";
 import { hostWorktreeGitAsync, hostWorktreeGitEnv } from "./worktree-git.js";
 import { ghJson } from "./github-transport.js";
@@ -34,6 +34,7 @@ import { createPlanPrRest, probeExistingPlanPr } from "./plan-pr-emitter.js";
 import type { ModelFieldNoteBody } from "./field-trials-field-note.js";
 import type { DecisionModelsDerivation } from "./field-trials-decision-models.js";
 import type { CrossLabReviewDerivation } from "./field-trials-cross-lab-review.js";
+import type { ModelTrialsDerivation } from "./field-trials-model-trials.js";
 import { fixedClock } from "./clock.js";
 import { namesWithheldModel } from "./withheld-models.js";
 
@@ -50,6 +51,8 @@ export const SITE_CONSENTED_DATA_BRANCH = "consented-field-trials-data/daily";
 export const SITE_CONSENTED_DATA_FILES: ReadonlySet<string> = new Set([
   "data/cross-lab-review.json", "data/decision-models.json", "data/model-field-note.json", "data/model-field-note-history.json",
   "data/model-verified-outcome.json",
+  // Approved on its own card, the same day: the registered trials of one model against another (W1-T17712).
+  "data/model-trials.json",
 ]);
 /** The branch these staged files publish on: the fleet's only when every one of them is approved. */
 export function siteImportBranchFor(files: readonly string[]): string {
@@ -81,15 +84,16 @@ export interface SiteRelease { releaseId: string; windowStart: string; windowEnd
 
 export type SiteImportOutcome =
   | { state: "withheld"; reason: string; verifiedOutcome?: VerifiedOutcomeWrite; decisionModels?: DecisionModelsWrite;
-      crossLabReview?: DecisionModelsWrite }
+      crossLabReview?: DecisionModelsWrite; modelTrials?: DecisionModelsWrite }
   | { state: "refused"; by: "exporter" | "site" | "withheld-models"; reason: string; releaseId?: string }
   | { state: "site-checkout-failed"; reason: string }
   | { state: "site-stage-mode-unavailable"; releaseId: string }
   | { state: "unchanged"; releaseId: string; verifiedOutcome?: VerifiedOutcomeWrite; decisionModels?: DecisionModelsWrite;
-      crossLabReview?: DecisionModelsWrite }
+      crossLabReview?: DecisionModelsWrite; modelTrials?: DecisionModelsWrite }
   | { state: "stage-failed"; releaseId: string; reason: string }
   | { state: "staged"; releaseId: string; pr: "opened" | "updated"; prUrl: string; prNumber: number; files: string[];
-      verifiedOutcome?: VerifiedOutcomeWrite; decisionModels?: DecisionModelsWrite; crossLabReview?: DecisionModelsWrite }
+      verifiedOutcome?: VerifiedOutcomeWrite; decisionModels?: DecisionModelsWrite; crossLabReview?: DecisionModelsWrite;
+      modelTrials?: DecisionModelsWrite }
   | { state: "site-grant-missing"; releaseId: string; reason: string; missing: string[]; grant: string }
   | { state: "publish-failed"; releaseId: string; reason: string; grant: string };
 
@@ -107,6 +111,18 @@ export interface SiteImportInput {
   decisionModels?: SiteDecisionModelsSource;
   /** W1-T16225: the Cross-lab review input (lib/field-trials-cross-lab-review.ts) and the receipts that authorise it. */
   crossLabReview?: SiteCrossLabReviewSource;
+  /** W1-T17712: the registered model trials' input (lib/field-trials-model-trials.ts) and the receipts that authorise it. */
+  modelTrials?: SiteModelTrialsSource;
+}
+
+/** W1-T17712: the site's own derivation of data/model-trials.json (PORTAL-T98). */
+export const SITE_MODEL_TRIALS_SCRIPT = "scripts/derive-model-trials.mjs";
+export const SITE_MODEL_TRIALS_FILE = "data/model-trials.json";
+
+export interface SiteModelTrialsSource {
+  derivation: ModelTrialsDerivation;
+  /** Core's live aggregate receipts: a trial's result rows are core's own. */
+  receipts: readonly string[];
 }
 
 /** W1-T16225: the site's own derivation of data/cross-lab-review.json (PORTAL-T73). */
@@ -224,20 +240,24 @@ function deriveVerifiedOutcome(spawn: NonNullable<PreflightFastDeps["spawn"]>, s
   return { state: "written", consentAt: consent.at };
 }
 
-/** W1-T15907: run the site's derivation over core's aggregate input, so core and site never disagree on the figures. */
-function deriveDecisionModels(spawn: NonNullable<PreflightFastDeps["spawn"]>, siteDir: string, workDir: string,
-  source: SiteDecisionModelsSource, nowIso: string): DecisionModelsWrite {
+/**
+ * W1-T15907: run one of the site's derivations over core's aggregate input, so core and site never disagree on the
+ * figures. The site's script owns the file's shape and every small-count rule.
+ */
+function deriveFromInput(spawn: NonNullable<PreflightFastDeps["spawn"]>, siteDir: string, workDir: string,
+  site: { script: string; file: string }, source: SiteDecisionModelsSource | SiteCrossLabReviewSource | SiteModelTrialsSource,
+  nowIso: string): DecisionModelsWrite {
   if (source.derivation.state !== "derived") return { state: "not-written", reason: source.derivation.reason };
   if (source.receipts.length === 0) return { state: "not-written", reason: "no-aggregate-consent" };
   const consent = consentAtFromReceipts(source.receipts, nowIso);
   if ("reason" in consent) return { state: "not-written", reason: consent.reason };
-  try { readFileSync(join(siteDir, SITE_DECISION_MODELS_SCRIPT), "utf8"); }
+  try { readFileSync(join(siteDir, site.script), "utf8"); }
   catch (error) {
     return { state: "not-written", reason: `site-derive-script-unreadable: ${(error as NodeJS.ErrnoException).code ?? String(error)}` };
   }
-  const inputPath = join(workDir, "decision-models-input.json");
+  const inputPath = join(workDir, `${basename(site.file, ".json")}-input.json`);
   writeFileSync(inputPath, JSON.stringify(source.derivation.input), { mode: 0o600 });
-  const run = spawn(process.execPath, [SITE_DECISION_MODELS_SCRIPT, inputPath, consent.at, SITE_DECISION_MODELS_FILE], { cwd: siteDir });
+  const run = spawn(process.execPath, [site.script, inputPath, consent.at, site.file], { cwd: siteDir });
   if (run.status !== 0) {
     const lines = run.stderr.trim().split("\n");
     const said = lines.find((line) => /^(Uncaught )?\w*Error: /.test(line))?.replace(/^(Uncaught )?\w*Error: /, "")
@@ -247,27 +267,10 @@ function deriveDecisionModels(spawn: NonNullable<PreflightFastDeps["spawn"]>, si
   return { state: "written", consentAt: consent.at, withheldRows: source.derivation.withheldRows };
 }
 
-/** W1-T16225: run the site's cross-lab review derivation over core's aggregate input, as {@link deriveDecisionModels} does. */
-function deriveCrossLabReview(spawn: NonNullable<PreflightFastDeps["spawn"]>, siteDir: string, workDir: string,
-  source: SiteCrossLabReviewSource, nowIso: string): DecisionModelsWrite {
-  if (source.derivation.state !== "derived") return { state: "not-written", reason: source.derivation.reason };
-  if (source.receipts.length === 0) return { state: "not-written", reason: "no-aggregate-consent" };
-  const consent = consentAtFromReceipts(source.receipts, nowIso);
-  if ("reason" in consent) return { state: "not-written", reason: consent.reason };
-  try { readFileSync(join(siteDir, SITE_CROSS_LAB_REVIEW_SCRIPT), "utf8"); }
-  catch (error) {
-    return { state: "not-written", reason: `site-derive-script-unreadable: ${(error as NodeJS.ErrnoException).code ?? String(error)}` };
-  }
-  const inputPath = join(workDir, "cross-lab-review-input.json");
-  writeFileSync(inputPath, JSON.stringify(source.derivation.input), { mode: 0o600 });
-  const run = spawn(process.execPath, [SITE_CROSS_LAB_REVIEW_SCRIPT, inputPath, consent.at, SITE_CROSS_LAB_REVIEW_FILE], { cwd: siteDir });
-  if (run.status !== 0) {
-    const lines = run.stderr.trim().split("\n");
-    const said = lines.find((line) => /^(Uncaught )?\w*Error: /.test(line))?.replace(/^(Uncaught )?\w*Error: /, "")
-      ?? lines.find((line) => /\S/.test(line)) ?? "";
-    return { state: "not-written", reason: `site-derive-exit-${run.status}: ${said}` };
-  }
-  return { state: "written", consentAt: consent.at, withheldRows: source.derivation.withheldRows };
+function modelTrialsLine(write: DecisionModelsWrite): string {
+  return write.state === "written"
+    ? `- Model trials: ${SITE_MODEL_TRIALS_FILE} derived by ${SITE_MODEL_TRIALS_SCRIPT} (consent at ${write.consentAt}).\n`
+    : `- Model trials: not written (${write.reason}).\n`;
 }
 
 function crossLabReviewLine(write: DecisionModelsWrite): string {
@@ -481,19 +484,23 @@ export async function syncFieldNoteSiteImport(input: SiteImportInput,
         : deriveVerifiedOutcome(spawn, siteDir, workDir, withheld, input.verifiedOutcome, input.nowIso);
       // W1-T15907: the Decision models artifact, derived by the site's own script.
       const decisionModels = input.decisionModels === undefined ? undefined
-        : deriveDecisionModels(spawn, siteDir, workDir, input.decisionModels, input.nowIso);
+        : deriveFromInput(spawn, siteDir, workDir, { script: SITE_DECISION_MODELS_SCRIPT, file: SITE_DECISION_MODELS_FILE }, input.decisionModels, input.nowIso);
       // W1-T16225: the Cross-lab review artifact, derived by the site's own script.
       const crossLabReview = input.crossLabReview === undefined ? undefined
-        : deriveCrossLabReview(spawn, siteDir, workDir, input.crossLabReview, input.nowIso);
-      const written = verifiedOutcome?.state === "written" || decisionModels?.state === "written" || crossLabReview?.state === "written";
-      return { written, verifiedOutcome, decisionModels, crossLabReview,
+        : deriveFromInput(spawn, siteDir, workDir, { script: SITE_CROSS_LAB_REVIEW_SCRIPT, file: SITE_CROSS_LAB_REVIEW_FILE }, input.crossLabReview, input.nowIso);
+      // W1-T17712: the registered model trials, derived by the site's own script.
+      const modelTrials = input.modelTrials === undefined ? undefined
+        : deriveFromInput(spawn, siteDir, workDir, { script: SITE_MODEL_TRIALS_SCRIPT, file: SITE_MODEL_TRIALS_FILE }, input.modelTrials, input.nowIso);
+      const written = [verifiedOutcome, decisionModels, crossLabReview, modelTrials].some((write) => write?.state === "written");
+      return { written, verifiedOutcome, decisionModels, crossLabReview, modelTrials,
         fields: { ...(verifiedOutcome === undefined ? {} : { verifiedOutcome }), ...(decisionModels === undefined ? {} : { decisionModels }),
-          ...(crossLabReview === undefined ? {} : { crossLabReview }) } };
+          ...(crossLabReview === undefined ? {} : { crossLabReview }), ...(modelTrials === undefined ? {} : { modelTrials }) } };
     };
     const withAggregateLines = (head: string, aggregates: ReturnType<typeof deriveAggregates>): string => {
       const lines = [aggregates.verifiedOutcome === undefined ? undefined : verifiedOutcomeLine(aggregates.verifiedOutcome),
         aggregates.decisionModels === undefined ? undefined : decisionModelsLine(aggregates.decisionModels),
-        aggregates.crossLabReview === undefined ? undefined : crossLabReviewLine(aggregates.crossLabReview)];
+        aggregates.crossLabReview === undefined ? undefined : crossLabReviewLine(aggregates.crossLabReview),
+        aggregates.modelTrials === undefined ? undefined : modelTrialsLine(aggregates.modelTrials)];
       return lines.reduce<string>((text, line) => line === undefined ? text : `${text.replace(/\n*$/, "\n")}${line}`, head);
     };
     const ship = async (releaseId: string, files: string[], summary: string, fields: object, stagedNote: boolean): Promise<SiteImportOutcome> => {
