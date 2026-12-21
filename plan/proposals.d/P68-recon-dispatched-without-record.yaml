@@ -10,6 +10,9 @@
 # so the brief names an ops-catalog record the worktree never mounts.
 # R126: W1-T16764 reports its task record's path absent from its worktree.
 # R127: W1-T15575, W1-T15293, W1-T16076 (two runs), W1-T13722 and W1-T16778 (for W1-T14908) cannot locate their records.
+# W1-T15245's recon follow-up: the brief's task record is absent from this checkout.
+# Read the absent record from the ops-catalog, then re-dispatch the recon with that record mounted
+# so it can identify the stamp's code from the cited record.
 id: P68
 title: 'Recon and implement workers are dispatched without the task record they exist to scope'
 status: open
