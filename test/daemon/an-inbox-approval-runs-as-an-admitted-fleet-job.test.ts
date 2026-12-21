@@ -170,20 +170,18 @@ test("W1-T17679 invariant: the approve receipt is unchanged and the approval run
 });
 
 test("W1-T17679 invariant: a second approval waits on memory, not a count", async () => {
-  const root = readyRoot(["P-A", "P-B"]);
+  const root = readyRoot(["P-A", "P-B", "P-C"]);
   const { gateway, spawned } = ownedGateway(root, "never");
-  await approveOverHttp(root, gateway, "P-A");
-  await approveOverHttp(root, gateway, "P-B");
+  for (const id of ["P-A", "P-B", "P-C"]) await approveOverHttp(root, gateway, id);
+
+  // A fresh reading before each start, as new builds get: two fit, the third reading is short.
+  const readings = [fits, fits, short];
+  let read = 0;
+  const tick = pumpOnce(root, gateway, () => readings[read++]!());
+  assert.deepEqual(spawned.map((s) => s.args[1]), ["P-A", "P-B"], "every job memory admits starts in the same tick");
+  assert.deepEqual(tick.logged.map((l) => [l.step, l.extra?.task_id]),
+    [["ratify.approval_admitted", "P-A"], ["ratify.approval_admitted", "P-B"], ["ratify.approval_held", "P-C"]]);
 
   pumpOnce(root, gateway, fits);
-  await new Promise((resolve) => setImmediate(resolve));
-  assert.deepEqual(spawned.map((s) => s.args[1]), ["P-A"], "one start per reading, so the next reading sees the first child");
-
-  const heldOnMemory = pumpOnce(root, gateway, short);
-  assert.deepEqual(heldOnMemory.logged.map((l) => [l.step, l.extra?.task_id]), [["ratify.approval_held", "P-B"]]);
-  assert.equal(spawned.length, 1);
-
-  pumpOnce(root, gateway, fits);
-  await new Promise((resolve) => setImmediate(resolve));
-  assert.deepEqual(spawned.map((s) => s.args[1]), ["P-A", "P-B"], "with memory to spare the second starts while the first still runs");
+  assert.deepEqual(spawned.map((s) => s.args[1]), ["P-A", "P-B", "P-C"], "with memory to spare the third starts while two still run");
 });

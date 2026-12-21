@@ -283,16 +283,19 @@ export function admitQueuedApprovalJob(runner: ApprovalJobRunner): { state: "idl
   return { state: "started", proposalId: next.proposalId, settled };
 }
 
-/** The daemon's timer over {@link admitQueuedApprovalJob}: at most one start per tick, so each reading sees the
- *  memory the last started child has taken. A held tick starts nothing; `held()` covers retirement and STOP. */
+/** The daemon's timer over {@link admitQueuedApprovalJob}. Each tick starts queued jobs oldest first, taking a fresh
+ *  memory reading before each, until one is held: the same per-candidate re-check new builds get in runDaemon's
+ *  dispatch loop (lib/daemon.ts, `checkDispatchGovernors` per `dispatchSet` entry). `held()` covers retirement and STOP. */
 export function startApprovalJobPump(runner: ApprovalJobRunner & { held?: () => boolean }, intervalMs: number): { stop(): void; settled(): Promise<void> } {
   const started = new Set<Promise<void>>();
   let stopped = false;
   const tick = () => {
     if (stopped || runner.held?.()) return;
     try {
-      const outcome = admitQueuedApprovalJob(runner);
-      if (outcome.settled) { const s = outcome.settled; started.add(s); void s.finally(() => started.delete(s)); }
+      for (let outcome = admitQueuedApprovalJob(runner); outcome.settled; outcome = admitQueuedApprovalJob(runner)) {
+        const s = outcome.settled; started.add(s); void s.finally(() => started.delete(s));
+        if (stopped || runner.held?.()) break;
+      }
     } catch (error) {
       runner.log("ratify.approval_queue_unreadable", { error: String((error as Error)?.message ?? error) });
     }
