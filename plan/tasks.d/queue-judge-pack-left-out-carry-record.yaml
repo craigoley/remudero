@@ -20,3 +20,5 @@
   rationale: >-
     Criterion 1: a pack left out of one pass is kept in the next pass, and every pack is kept within ceil(packs / kept) passes.
     Invariant a-fitting-queue-is-unchanged: a queue whose packs all fit gets the prompt it got without any carry.
+  note: |
+    reservation hand-off: run-unfiled-1795526155596 -> run-W1-T15360-1797841409947
