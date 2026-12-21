@@ -1,0 +1,450 @@
+/**
+ * lib/model-trial.ts — a registered trial of one Claude model against another of the same capability.
+ *
+ * A trial is a committed record in {@link MODEL_TRIALS_FILE}; no trial id or model id is named in code. The record's merge
+ * fixes the rule before the first assignment exists.
+ *
+ *  1. ASSIGNMENT ({@link routeModelTrial}): a build or fix worker whose requested model is in the trial's capability is
+ *     pinned to an exact model id, drawn from the TASK, so every build, fix round and resume of a task uses one model. The
+ *     draw is written on the `worker.assignment` row before the call starts.
+ *  2. OUTCOME ({@link evaluateModelTrial}): a task succeeds when it merged within `horizonHours` of its first trial spawn
+ *     with no later fix round. A task is scored only once that horizon has passed, so a fast task never counts early.
+ *  3. STAGES: tasks split evenly in `safety`. Once every arm has `minPerArm` settled tasks and the candidate's rate is no
+ *     more than half the margin below the baseline's, at an acceptable cost, the candidate becomes the default and the
+ *     baseline keeps {@link HOLDOUT_BASELINE_SHARE} of tasks (`holdout`). Each stage is compared within itself, so a rate that
+ *     drifts over time never reads as a difference between the models.
+ *  4. DECISION: an asymptotic confidence sequence on the difference in success rates, valid at every daily look. Below
+ *     zero throughout, in either stage: `stopped-harm`, the baseline wins and is the default again. Above minus the
+ *     margin, at an acceptable cost: the candidate wins. Neither by `stopOn`: `underpowered`, with no winner: the candidate
+ *     stays the default only if it still passes the safety test on every task.
+ *  5. EFFECT: `default_arm` on the result row is the model the capability should lead with; moving the mounts table
+ *     there and back is the config gardener's job. A decided trial sends new tasks to its winner. A task keeps the arm it
+ *     entered with, except that a harm stop takes every task off the candidate.
+ */
+import { createHash } from "node:crypto";
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { fixedClock, systemClock } from "./clock.js";
+import { writeAtomic } from "./fs-race-safe.js";
+import { appendLedger } from "./ledger.js";
+import { isMergedLedgerRow } from "./ledger-carry.js";
+import { LEDGER_FILENAME } from "./ledger-path.js";
+import { readLedgerUnionRecordsSync } from "./ledger-union.js";
+import type { CapabilityLadder } from "./mounts.js";
+import { PROMOTION_BARS_ROOT, promotionCeiling } from "./promotion-bars.js";
+import { resolveRepoLayout } from "./repo-layout.js";
+import { experimentTaskIdentity, routingDayValid } from "./routing-experiments.js";
+
+/** The registrations' file, beside the mounts table. */
+export const MODEL_TRIALS_FILE = "model-trials.json";
+export const MODEL_TRIAL_RESULT_STEP = "model_trial.result" as const;
+/** The share of tasks the baseline keeps once the candidate is the default: enough to see harm, and to roll back on it. */
+export const HOLDOUT_BASELINE_SHARE = 0.25;
+/** The hash domain of the arm draw. Changing the formula is a new version, never an edit of this one. */
+const DRAW_DOMAIN = "model-trial/v1";
+const HOUR_MS = 3_600_000;
+const DAY_MS = 24 * HOUR_MS;
+
+type Row = Record<string, unknown>;
+export type ModelTrialArm = "baseline" | "candidate";
+const ARMS: readonly ModelTrialArm[] = ["baseline", "candidate"];
+
+export interface ModelTrialArmSpec {
+  modelId: string;
+  /** Absent: the mount's own effort, the same in both arms. */
+  effort?: string;
+}
+
+export interface ModelTrial {
+  id: string;
+  capability: string;
+  arms: Record<ModelTrialArm, ModelTrialArmSpec>;
+  /** UTC days, inclusive. No spawn is assigned outside them. */
+  startedOn: string;
+  decision: {
+    /** The largest drop in the success rate that still reads as "no worse". */
+    nonInferiorityMargin: number;
+    /** Two-sided confidence of the sequence; each one-sided conclusion errs at most half of the remainder. */
+    confidence: number;
+    minPerArm: number;
+    horizonHours: number;
+    stopOn: string;
+  };
+}
+
+export type ModelTrialStage = "safety" | "holdout";
+const STAGES: readonly ModelTrialStage[] = ["safety", "holdout"];
+export type ModelTrialStatus = "running" | "concluded" | "stopped-harm" | "underpowered";
+
+export interface ModelTrialArmResult {
+  arm: ModelTrialArm;
+  modelId: string;
+  assigned: number;
+  settled: number;
+  successes: number;
+  pending: number;
+  refusals: number;
+  /** Attempts whose served model was read and was not the assigned one. */
+  servedOther: number;
+  /** Attempts with no served-model receipt: never read as served by the assigned model. */
+  servedUnknown: number;
+  /** Notional or billed cost of the settled tasks whose every attempt has one; null when no task does. */
+  costUsd: number | null;
+  costTasks: number;
+  medianMinutes: number | null;
+}
+
+export interface ModelTrialResult {
+  trial_id: string;
+  day: string;
+  status: ModelTrialStatus;
+  stage: ModelTrialStage;
+  /** The arm the capability should lead with now. */
+  default_arm: ModelTrialArm;
+  winner: ModelTrialArm | null;
+  no_worse: boolean | null;
+  baseline_model: string;
+  candidate_model: string;
+  capability: string;
+  decision: ModelTrial["decision"];
+  /** Candidate minus baseline success rate, weighted over the stages, with the sequence's bounds; null before `minPerArm`. */
+  difference: { estimate: number; lower: number; upper: number } | null;
+  /** Candidate mean cost per settled task over the baseline's; null when either arm has none. */
+  cost_ratio: number | null;
+  arms: Record<ModelTrialArm, ModelTrialArmResult>;
+}
+
+/** What a trial writes on a spawn's `worker.assignment` row. */
+export interface ModelTrialAssignment {
+  id: string;
+  arm: ModelTrialArm;
+  stage: ModelTrialStage;
+  probability: number;
+  assignedModel: string;
+  /** False once the trial is decided: the spawn runs the winner and is no longer a drawn unit. */
+  drawn: boolean;
+}
+
+const record = (value: unknown): Row => (value !== null && typeof value === "object" && !Array.isArray(value) ? (value as Row) : {});
+const text = (value: unknown): string | undefined => (typeof value === "string" && value.trim() !== "" ? value : undefined);
+const finite = (value: unknown): number | undefined => (typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined);
+const between = (value: unknown, low: number, high: number): value is number => typeof value === "number" && value > low && value < high;
+
+/** Every registered trial. Throws, naming the trial, on a record that could not decide anything. */
+export function parseModelTrials(source: string): ModelTrial[] {
+  const trials = record(JSON.parse(source)).trials;
+  if (!Array.isArray(trials)) throw new Error(`${MODEL_TRIALS_FILE}: "trials" is not a list`);
+  const seen = new Set<string>();
+  return trials.map((entry) => {
+    const trial = record(entry) as unknown as ModelTrial;
+    const { baseline, candidate } = record(trial.arms) as Partial<ModelTrial["arms"]>;
+    const d = record(trial.decision) as Partial<ModelTrial["decision"]>;
+    const bad = !/^[a-z0-9][a-z0-9.-]*$/.test(text(trial.id) ?? "") ? "id"
+      : seen.has(trial.id) ? "id (already registered)"
+      : !text(trial.capability) ? "capability"
+      : !text(baseline?.modelId) || !text(candidate?.modelId) ? "arms"
+      : baseline!.modelId === candidate!.modelId && baseline!.effort === candidate!.effort ? "arms (identical)"
+      : !routingDayValid(trial.startedOn) ? "startedOn"
+      : !between(d.nonInferiorityMargin, 0, 1) ? "decision.nonInferiorityMargin"
+      : !between(d.confidence, 0.5, 1) ? "decision.confidence"
+      : !Number.isInteger(d.minPerArm) || d.minPerArm! < 1 ? "decision.minPerArm"
+      : !(typeof d.horizonHours === "number" && d.horizonHours > 0) ? "decision.horizonHours"
+      : !routingDayValid(d.stopOn ?? "") || d.stopOn! < trial.startedOn ? "decision.stopOn"
+      : undefined;
+    if (bad) throw new Error(`${MODEL_TRIALS_FILE}: trial ${String(trial.id)} has an invalid ${bad}`);
+    seen.add(trial.id);
+    return trial;
+  });
+}
+
+/** The trials the running checkout registers; none when it has no registration file. */
+export function readModelTrials(root: string = PROMOTION_BARS_ROOT): ModelTrial[] {
+  const path = join(resolveRepoLayout(root).stateDir, MODEL_TRIALS_FILE);
+  return existsSync(path) ? parseModelTrials(readFileSync(path, "utf8")) : [];
+}
+
+const baselineShare = (stage: ModelTrialStage): number => (stage === "safety" ? 0.5 : HOLDOUT_BASELINE_SHARE);
+
+/** The arm a task that enters in `stage` draws, independent of every other trial's draw. */
+export function modelTrialArm(trialId: string, taskId: string, stage: ModelTrialStage = "safety"): ModelTrialArm {
+  const digest = createHash("sha256").update([DRAW_DOMAIN, trialId, taskId].join("\0")).digest();
+  return digest.readUInt32BE(0) / 0x1_0000_0000 < baselineShare(stage) ? "baseline" : "candidate";
+}
+
+export const modelTrialResultPath = (stateDir: string, trialId: string): string => join(stateDir, "model-trials", `${trialId}.result.json`);
+
+/** The trial's latest result, or undefined before the first one. */
+export function readModelTrialResult(stateDir: string, trialId: string): ModelTrialResult | undefined {
+  const path = modelTrialResultPath(stateDir, trialId);
+  return existsSync(path) ? JSON.parse(readFileSync(path, "utf8")) as ModelTrialResult : undefined;
+}
+
+type EnteredTask = Pick<ModelTrialAssignment, "arm" | "stage" | "probability">;
+
+/** The arm `task` entered the trial with, drawing and keeping it on its first spawn: the shares change between stages, and
+ *  a task in flight must not change model with them. */
+function enteredArm(stateDir: string, trialId: string, task: string, stage: ModelTrialStage): EnteredTask {
+  const path = join(stateDir, "model-trials", trialId, `${task}.json`);
+  if (existsSync(path)) return JSON.parse(readFileSync(path, "utf8")) as EnteredTask;
+  const arm = modelTrialArm(trialId, task, stage);
+  const share = baselineShare(stage);
+  const entered: EnteredTask = { arm, stage, probability: arm === "baseline" ? share : 1 - share };
+  writeAtomic(path, JSON.stringify(entered));
+  return entered;
+}
+
+export interface ModelTrialSpawn {
+  taskId?: string;
+  model?: string;
+  effort?: string;
+  workerClass: string;
+  capabilities?: CapabilityLadder;
+  stateDir: string;
+  today?: string;
+  trials?: () => readonly ModelTrial[];
+}
+
+/**
+ * The model a build or fix spawn runs under its capability's trial, or undefined when no trial covers it. A registration
+ * or result that cannot be read leaves the spawn on its mount and says why on stderr: a trial never stops work.
+ */
+export function routeModelTrial(spawn: ModelTrialSpawn): { model: string; effort?: string; assignment: ModelTrialAssignment } | undefined {
+  const task = experimentTaskIdentity(spawn.taskId);
+  const capability = spawn.model ? spawn.capabilities?.claude[spawn.model.toLowerCase()] : undefined;
+  if (!task || !capability || (spawn.workerClass !== "implement" && spawn.workerClass !== "fix")) return undefined;
+  const today = spawn.today ?? systemClock.iso().slice(0, 10);
+  try {
+    for (const trial of (spawn.trials ?? readModelTrials)()) {
+      if (trial.capability !== capability || today < trial.startedOn) continue;
+      // A checkout whose own table does not name both models would route the arms differently, so its tasks stay out.
+      if (ARMS.some((arm) => spawn.capabilities!.claude[trial.arms[arm].modelId] !== capability)) continue;
+      const latest = readModelTrialResult(spawn.stateDir, trial.id);
+      const stage = latest?.stage ?? "safety";
+      if (latest === undefined || latest.status === "running" ? today > trial.decision.stopOn : latest.winner === null) continue;
+      const drawn = !latest?.winner;
+      const entered: EnteredTask = latest?.winner ? { arm: latest.winner, stage, probability: 1 } : enteredArm(spawn.stateDir, trial.id, task, stage);
+      const { modelId, effort } = trial.arms[entered.arm];
+      return { model: modelId, ...(effort === undefined ? {} : { effort }), assignment: { id: trial.id, ...entered, assignedModel: modelId, drawn } };
+    }
+  } catch (error) {
+    console.error(JSON.stringify({ event: "model_trial.unreadable", reason: String((error as Error)?.message ?? error) }));
+  }
+  return undefined;
+}
+
+/** The half-width, at `n` units in total, of a two-sided asymptotic confidence sequence whose estimate has variance
+ *  `variance` (Waudby-Smith et al., 2021, eq. 7), tuned to be tightest near `tunedAt` units. */
+export function confidenceSequenceRadius(variance: number, n: number, alpha: number, tunedAt: number): number {
+  const rho2 = (-2 * Math.log(alpha) + Math.log(-2 * Math.log(alpha) + 1)) / tunedAt;
+  const scaled = n * rho2 + 1;
+  return Math.sqrt(variance * ((2 * scaled) / (n * rho2)) * Math.log(Math.sqrt(scaled) / alpha));
+}
+
+/** The units the sequence is tightest at. A width choice only: coverage holds at any value. */
+const SEQUENCE_TUNED_AT = 400;
+
+interface StageCounts { settled: number; successes: number }
+type StageTable = Record<ModelTrialStage, Record<ModelTrialArm, StageCounts>>;
+
+/** The stages' differences, each weighted by the information its two arms carry (Mantel-Haenszel weights). */
+function difference(table: StageTable, d: ModelTrial["decision"]): ModelTrialResult["difference"] {
+  if (ARMS.some((arm) => STAGES.reduce((sum, stage) => sum + table[stage][arm].settled, 0) < d.minPerArm)) return null;
+  let weights = 0, estimate = 0, variance = 0, n = 0;
+  for (const stage of STAGES) {
+    const { baseline, candidate } = table[stage];
+    if (baseline.settled === 0 || candidate.settled === 0) continue;
+    const spread = ({ settled, successes }: StageCounts): number => {
+      const smoothed = (successes + 1) / (settled + 2);
+      return (smoothed * (1 - smoothed)) / settled;
+    };
+    const units = baseline.settled + candidate.settled;
+    const weight = (baseline.settled * candidate.settled) / units;
+    weights += weight;
+    n += units;
+    estimate += weight * (candidate.successes / candidate.settled - baseline.successes / baseline.settled);
+    variance += weight ** 2 * (spread(candidate) + spread(baseline));
+  }
+  if (weights === 0) return null;
+  estimate /= weights;
+  const radius = confidenceSequenceRadius(variance / weights ** 2, n, 1 - d.confidence, SEQUENCE_TUNED_AT);
+  return { estimate, lower: Math.max(-1, estimate - radius), upper: Math.min(1, estimate + radius) };
+}
+
+interface TrialTask {
+  arm: ModelTrialArm;
+  stage: ModelTrialStage;
+  at: number;
+  mergedAt?: number;
+  refixed: boolean;
+  attempts: Set<string>;
+}
+
+const median = (values: number[]): number | null => {
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length === 0 ? null : sorted.length % 2 ? sorted[mid]! : (sorted[mid - 1]! + sorted[mid]!) / 2;
+};
+
+/** The ledger steps {@link evaluateModelTrial} reads. */
+export const MODEL_TRIAL_STEPS: readonly string[] = ["worker.assignment", "worker.attempt", "fix.dispatch", "fix.retrigger",
+  "pr.opened", "verdict", "verdict.merged", "pr.terminal"];
+
+/** One trial's result as of `nowMs`, over a whole ledger union, from the stage it had reached. Pure: the same inputs give
+ *  the same result. */
+export function evaluateModelTrial(rows: readonly Row[], trial: ModelTrial, nowMs: number, reached: ModelTrialStage = "safety"): ModelTrialResult {
+  const d = trial.decision;
+  const stamp = (row: Row): number => Date.parse(text(row.ts) ?? "");
+  const lastEntry = Date.parse(d.stopOn) + DAY_MS;
+  const ordered = rows.filter((row) => stamp(row) >= Date.parse(trial.startedOn) && stamp(row) <= nowMs).sort((a, b) => stamp(a) - stamp(b));
+  const tasks = new Map<string, TrialTask>();
+  const attempts = new Map<string, Row>();
+  const pullTask = new Map<string, string>();
+  for (const row of ordered) {
+    const task = experimentTaskIdentity(text(row.task_id));
+    const url = text(row.pr_url);
+    if (url && task && !pullTask.has(url)) pullTask.set(url, task);
+    if (row.step === "worker.attempt") {
+      const id = text(row.selection_assignment_id);
+      if (id) attempts.set(id, row);
+      continue;
+    }
+    if (row.step !== "worker.assignment" || !task) continue;
+    const assignment = record(row.worker_assignment);
+    const drawn = record(record(assignment.routing).model_trial);
+    const arm = ARMS.find((name) => name === drawn.arm);
+    if (drawn.id !== trial.id || drawn.drawn !== true || !arm || (!tasks.has(task) && stamp(row) >= lastEntry)) continue;
+    const stage = drawn.stage === "holdout" ? "holdout" : "safety";
+    const entry = tasks.get(task) ?? { arm, stage, at: stamp(row), refixed: false, attempts: new Set<string>() };
+    const id = text(assignment.id);
+    if (id) entry.attempts.add(id);
+    tasks.set(task, entry);
+  }
+  for (const row of ordered) {
+    const entry = tasks.get(pullTask.get(text(row.pr_url) ?? "") ?? text(row.task_id) ?? "");
+    if (!entry) continue;
+    if ((row.step === "fix.dispatch" || row.step === "fix.retrigger") && row.kind !== "proof_amendment" && stamp(row) > entry.at
+      && (entry.mergedAt === undefined || stamp(row) < entry.mergedAt)) entry.refixed = true;
+    if (!isMergedLedgerRow(row)) continue;
+    const named = Date.parse(text(row.merged_at) ?? "");
+    const at = Number.isNaN(named) ? stamp(row) : named;
+    if (at >= entry.at) entry.mergedAt = Math.min(at, entry.mergedAt ?? Infinity);
+  }
+  const horizon = d.horizonHours * HOUR_MS;
+  const isSettled = (task: TrialTask): boolean => task.at + horizon <= nowMs;
+  const succeeded = (task: TrialTask): boolean => task.mergedAt !== undefined && task.mergedAt <= task.at + horizon && !task.refixed;
+  const arms = Object.fromEntries(ARMS.map((arm) => {
+    const own = [...tasks.values()].filter((task) => task.arm === arm);
+    const settled = own.filter(isSettled);
+    const receipts = own.flatMap((task) => [...task.attempts].map((id) => attempts.get(id)).filter((row) => row !== undefined));
+    const served = receipts.map((row) => text(row.served_model));
+    const costs = settled.flatMap((task) => {
+      const spent = [...task.attempts].map((id) => attempts.get(id)).map((row) => finite(row?.notional_cost_usd) ?? finite(row?.total_cost_usd));
+      return spent.length > 0 && spent.every((cost) => cost !== undefined && cost > 0) ? [spent.reduce<number>((sum, cost) => sum + cost!, 0)] : [];
+    });
+    return [arm, {
+      arm, modelId: trial.arms[arm].modelId, assigned: own.length, settled: settled.length,
+      successes: settled.filter(succeeded).length,
+      pending: own.length - settled.length,
+      refusals: receipts.filter((row) => Object.hasOwn(row, "safeguard_refusal_category")).length,
+      servedOther: served.filter((model) => model !== undefined && model !== trial.arms[arm].modelId).length,
+      servedUnknown: served.filter((model) => model === undefined).length,
+      costUsd: costs.length === 0 ? null : costs.reduce((sum, cost) => sum + cost, 0), costTasks: costs.length,
+      medianMinutes: median(receipts.flatMap((row) => finite(row.worker_duration_ms) ?? []).map((ms) => ms / 60_000)),
+    } satisfies ModelTrialArmResult];
+  })) as Record<ModelTrialArm, ModelTrialArmResult>;
+  const table = Object.fromEntries(STAGES.map((stage) => [stage, Object.fromEntries(ARMS.map((arm) => {
+    const settled = [...tasks.values()].filter((task) => task.stage === stage && task.arm === arm && isSettled(task));
+    return [arm, { settled: settled.length, successes: settled.filter(succeeded).length }];
+  }))])) as StageTable;
+  const diff = difference(table, d);
+  const meanCost = (arm: ModelTrialArm): number | null => (arms[arm].costUsd === null ? null : arms[arm].costUsd! / arms[arm].costTasks);
+  const [baselineCost, candidateCost] = [meanCost("baseline"), meanCost("candidate")];
+  const costRatio = baselineCost === null || candidateCost === null ? null : candidateCost / baselineCost;
+  const noWorse = diff === null ? null : diff.lower > -d.nonInferiorityMargin;
+  const harm = diff !== null && diff.upper < 0;
+  const ended = nowMs >= lastEntry + horizon;
+  const affordable = costRatio !== null && costRatio <= promotionCeiling("canaryMaxCostRatio");
+  const promote = noWorse === true && !harm && affordable;
+  const close = diff !== null && diff.estimate >= -d.nonInferiorityMargin / 2 && affordable;
+  const safe = reached === "holdout" || close;
+  const lead = promote || (ended ? close : safe);
+  return {
+    trial_id: trial.id, day: fixedClock(nowMs).iso().slice(0, 10),
+    status: harm ? "stopped-harm" : promote ? "concluded" : ended ? "underpowered" : "running",
+    stage: safe ? "holdout" : "safety", default_arm: !harm && lead ? "candidate" : "baseline",
+    winner: harm ? "baseline" : promote ? "candidate" : null, no_worse: noWorse,
+    baseline_model: trial.arms.baseline.modelId, candidate_model: trial.arms.candidate.modelId, capability: trial.capability,
+    decision: { ...d }, difference: diff, cost_ratio: costRatio, arms,
+  };
+}
+
+/** One result row per trial and UTC day. The latest result is kept beside the ledger, where the next spawn reads its stage
+ *  and winner. A decided one is written again unchanged on later days: a sequence that has stopped is not read again. */
+export function recordModelTrialResults(opts: { stateDir: string; nowMs?: number; trials?: readonly ModelTrial[] }): ModelTrialResult[] {
+  const nowMs = opts.nowMs ?? systemClock.now();
+  const day = fixedClock(nowMs).iso().slice(0, 10);
+  const trials = (opts.trials ?? readModelTrials()).filter((trial) => trial.startedOn <= day);
+  if (trials.length === 0) return [];
+  const read = readLedgerUnionRecordsSync(opts.stateDir, { refuseIncomplete: true, step: [...MODEL_TRIAL_STEPS, MODEL_TRIAL_RESULT_STEP] });
+  if (!read.ok) throw new Error(`model trial ledger unreadable: ${read.unread.join(", ")}`);
+  return trials.flatMap((trial) => {
+    if (read.rows.some((row) => row.step === MODEL_TRIAL_RESULT_STEP && row.trial_id === trial.id && row.day === day)) return [];
+    const latest = readModelTrialResult(opts.stateDir, trial.id);
+    const result = latest && latest.status !== "running" ? { ...latest, day } : evaluateModelTrial(read.rows, trial, nowMs, latest?.stage);
+    writeAtomic(modelTrialResultPath(opts.stateDir, trial.id), `${JSON.stringify(result, null, 2)}\n`);
+    appendLedger(join(opts.stateDir, LEDGER_FILENAME), { run_id: `MODEL-TRIAL-${trial.id}-${day}`, task_id: trial.id, step: MODEL_TRIAL_RESULT_STEP, ...result });
+    return [result];
+  });
+}
+
+/** The counts-only shape the public trial page is derived from: no task, pull request, title or reason leaves with it. */
+export interface ModelTrialPublication {
+  trialId: string;
+  baselineModel: string;
+  candidateModel: string;
+  asOf: string;
+  startedAt: string | null;
+  decidedAt: string | null;
+  status: "collecting" | "promoted" | "stopped-harm" | "stopped-inconclusive";
+  /** `safety`: an even split. `holdout`: the candidate is the default and the baseline keeps a random share. */
+  stage: ModelTrialStage;
+  defaultArm: ModelTrialArm;
+  rule: { registeredAt: string; primaryMetric: string; minPerArm: number; confidence: number; nonInferiorityMargin: number; intervalMethod: string };
+  comparisons: Array<{
+    role: "worker";
+    kind: "concurrent-ab";
+    arms: Record<ModelTrialArm, Omit<ModelTrialArmResult, "arm" | "servedUnknown"> & { effort: string | null; costBasis: "notional" }>;
+    paired: null;
+    decision: { difference: number; lower: number; upper: number; noWorse: boolean } | null;
+  }>;
+}
+
+/** One trial as published: its latest result row, or zeros from its registration until the first one. */
+export function modelTrialPublication(rows: readonly Row[], trial: ModelTrial, asOfMs: number): ModelTrialPublication {
+  const own = rows.filter((row) => row.step === MODEL_TRIAL_RESULT_STEP && row.trial_id === trial.id && Date.parse(text(row.ts) ?? "") <= asOfMs)
+    .sort((a, b) => Date.parse(String(a.ts)) - Date.parse(String(b.ts))) as Array<Row & ModelTrialResult>;
+  const decided = own.find((row) => row.status !== "running");
+  const result = decided ?? own.at(-1) ?? evaluateModelTrial([], trial, asOfMs);
+  const { nonInferiorityMargin, confidence, minPerArm, horizonHours } = trial.decision;
+  const status = { running: "collecting", concluded: "promoted", "stopped-harm": "stopped-harm", underpowered: "stopped-inconclusive" } as const;
+  const started = ARMS.some((arm) => result.arms[arm].assigned > 0);
+  return {
+    trialId: trial.id, baselineModel: result.baseline_model, candidateModel: result.candidate_model, asOf: fixedClock(asOfMs).iso(),
+    startedAt: started ? `${trial.startedOn}T00:00:00.000Z` : null, decidedAt: decided ? String(decided.ts) : null, status: status[result.status],
+    stage: result.stage, defaultArm: result.default_arm,
+    rule: {
+      registeredAt: `${trial.startedOn}T00:00:00.000Z`, minPerArm, confidence, nonInferiorityMargin,
+      primaryMetric: `Tasks merged within ${horizonHours} hours of the model's first work, with no later fix round`,
+      intervalMethod: "Asymptotic confidence sequence on the difference in rates, valid at every daily check",
+    },
+    comparisons: [{
+      role: "worker", kind: "concurrent-ab", paired: null,
+      arms: Object.fromEntries(ARMS.map((arm) => {
+        const { arm: _arm, servedUnknown: _unknown, ...counts } = result.arms[arm];
+        return [arm, { ...counts, effort: trial.arms[arm].effort ?? null, costBasis: "notional" }];
+      })) as ModelTrialPublication["comparisons"][number]["arms"],
+      decision: result.difference === null ? null
+        : { difference: result.difference.estimate, lower: result.difference.lower, upper: result.difference.upper, noWorse: result.no_worse === true },
+    }],
+  };
+}

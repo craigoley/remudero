@@ -148,6 +148,12 @@ const SEED_ROWS: readonly SeedRow[] = [
     outcomes: ["running", "concluded", "underpowered"],
   },
   {
+    step: "model_trial.result",
+    meaning: "The daily result of a registered trial of one Claude model against another: per arm the assigned, settled, successful and pending tasks, refusals, served-model mismatches and cost, and the difference in success rate with bounds that hold at every daily check. stage is safety (an even split) or holdout (the candidate is the default and the baseline keeps a random share); default_arm is the model the capability should lead with. A decided result (concluded, stopped-harm or underpowered) is written again unchanged on later days, and a winner takes every later build and fix spawn the trial covers.",
+    writer: ["recordModelTrialResults"],
+    outcomes: ["running", "concluded", "stopped-harm", "underpowered"],
+  },
+  {
     step: "routing.policy.estimate",
     meaning: "A daily estimate for one routed cell (capability, effort and task class) of how always-Claude, always-Codex and the logged policy would have done in each pipeline, from the probabilities the headroom auction and the fix learner logged. Hajek weights, a 0.05 trim, task-cluster bootstrap intervals and effective sample sizes; excluded rows are counted by reason. It reads concluded only past the experiments' decision rule and floor. One row per cell per day; nothing routes on it.",
     writer: ["recordRoutingPolicyEstimates"],
