@@ -188,6 +188,7 @@ import { runInboxGardener } from "./lib/inbox-gardener.js";
 import { proofDebtPopulationPermit } from "./lib/inbox-retirement.js";
 import { GARDEN_PLAN_FLAG, GARDEN_REPO_FLAG, issueRevalidationPolicyForTarget, registeredGardenEnabled } from "./lib/garden-registry.js";
 import { APPROVE_PUBLIC_REPLAY_FLAG, APPROVE_WORKING_TREE_REPLAY_FLAG, approveInChild, productionStuckStatePorts, readApproveRelease, runStuckStateGardener } from "./lib/stuck-state-gardener.js";
+import { fileEfficiencyVia, runEfficiencyGardener } from "./lib/efficiency-gardener.js";
 import { inboxGardenerMode, inboxRetirementContext } from "./lib/inbox-retirement.js";
 import { createHandWorktree, defaultHandWorktreeParent, renderHandWorktree } from "./lib/hand-worktree.js";
 import { handShipArgs, runHandShip, stopHandShip, waitForHandShipStop, withHandShipRun } from "./lib/hand-ship.js";
@@ -514,7 +515,7 @@ export const RUN_BRANCH_UNFILED_RE = /^run-unfiled-\d+$/;
  *  registered gardeners match, so an arbitrary `*-garden-*` branch is not admitted. */
 export const GARDEN_NAMES = ["knowledge", "plan", "backlog", "gate", "test", "config", "export", "ci-friction", "selector-shadow", "hot-file", "machine-judge", "host-resource", "flow", "flow-remedy", "fix-lane", "scout", "review-replay", "queue-judge", "redesign"] as const;
 // Papercuts needs a scratch checkout but publishes only through the shared task-file landing.
-export type GardenName = (typeof GARDEN_NAMES)[number] | "papercuts";
+export type GardenName = (typeof GARDEN_NAMES)[number] | "papercuts" | "efficiency";
 export const GARDEN_BRANCH_FORM = "<gardener>-garden-<epochMs>";
 export const GARDEN_BRANCH_RE = new RegExp(`^(?:${GARDEN_NAMES.join("|")})-garden-\\d+$`);
 
@@ -28047,7 +28048,7 @@ function gardenTaskDestination(stateRoot: string, repoDir: string, owner: string
  *  the selector-shadow checkout. Not listed: `gate` (it also lands .github/workflows/ci-gate.yml), and the gardens that
  *  edit task files they do not file, reserve no id, or land other files: plan, backlog, redesign, queue-judge, test,
  *  config, export, knowledge, machine-judge, review-replay, fix-lane. */
-const TASK_FILES_ONLY_GARDENS: ReadonlySet<GardenName> = new Set(["ci-friction", "hot-file", "flow-remedy", "scout", "flow", "selector-shadow", "host-resource", "papercuts"]);
+const TASK_FILES_ONLY_GARDENS: ReadonlySet<GardenName> = new Set(["ci-friction", "hot-file", "flow-remedy", "scout", "flow", "selector-shadow", "host-resource", "papercuts", "efficiency"]);
 
 /** One pass of one garden; it logs its own failure under the garden's own step name and never throws. */
 export type RegisteredGardenPass = (() => void | Promise<void>) & { due?: () => boolean | Promise<boolean> };
@@ -28317,6 +28318,29 @@ export function buildRegisteredGarden(name: RegisteredGardenName, ctx: GardenBui
         destinationRead: () => taskIdDestinationSnapshot({ destinationStateDir: () => stateDir }), approve: approveInChild({ publicRoot }),
         gardenNames: REGISTERED_GARDEN_NAMES });
       return () => runStuckStateGardener(ports);
+    }
+    case "efficiency": {
+      const risk = productionMachineFilingJudgePorts({ repoRoot, stateDir, worktreesRoot: worktreesDir(config), owner, repo, log });
+      const mint = ciLearningTaskIdMinter(repoRoot, log, undefined, mintOptions);
+      return () => runEfficiencyGardener({
+        stateDir, log, file: fileEfficiencyVia(daemonGardenWorkspace(ctx, "efficiency"), mint, machineSplitChildJudge(risk), log, stateDir),
+        planOrigins: async () => {
+          const publicPlan = await loadPlanAtRefAsync(repoRoot, relative(repoRoot, resolveRepoLayout(repoRoot).planMonolith), "origin/main");
+          const ops = await readEscalationOpsSnapshot(stateDir);
+          if ((ops !== undefined && (ops.outcome !== "ok" || ops.plan === undefined)) ||
+              (ops === undefined && planDestinationRepository(stateDir).outcome !== "off")) {
+            throw new Error("efficiency filing could not read the ops catalog for origin dedupe");
+          }
+          const origins = new Map<string, string>();
+          for (const task of [...publicPlan.tasks, ...(ops?.plan?.tasks ?? [])]) {
+            if (task.origin && task.retirement === undefined && task.status !== "done" && task.status !== "merged") origins.set(task.origin, task.id);
+          }
+          for (const staged of stagedTaskFileOrigins(config.root)) {
+            if (!origins.has(staged.origin)) origins.set(staged.origin, staged.relPath);
+          }
+          return origins;
+        },
+      });
     }
     // W1-T9925: the queue judge re-ranks queued tasks by measured cost of delay through its own reviewed plan PR.
     case "redesign": {
@@ -28687,7 +28711,8 @@ export function gardenFailureObserver(log: GardenBuildContext["log"]): { log: Ga
       if (step.endsWith(".preflight_refused") && Array.isArray(extra?.failures)) {
         refusedChecks = extra.failures.map((failed: { check?: unknown }) => String(failed?.check ?? "?"));
       }
-      if (kind === "failed" || kind === "filing_failed" || step === "gardener_overseer.overseer_failed") {
+      if (kind === "failed" || kind === "filing_failed" || step === "gardener_overseer.overseer_failed" ||
+          (step === "efficiency.declined" && extra?.failed === true)) {
         cause ??= gardenPassFailureLine(step, extra, refusedChecks);
       }
       log(step, extra);
