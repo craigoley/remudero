@@ -257,7 +257,21 @@ export function ciReadingSuites(root = REPO_ROOT) {
     .split("\n")
     .map((l) => l.trim())
     .filter((l) => l.endsWith(".test.ts") && l !== OWN_SUITE && l !== LINKED_GUARD_SUITE)
-    .filter((suite) => readsCi(readFileSync(join(root, suite), "utf8"), suite));
+    .filter((suite) => {
+      const text = readSuiteText(join(root, suite));
+      return text !== undefined && readsCi(text, suite);
+    });
+}
+
+/** A suite git grep listed can be gone by the read: a concurrent suite's untracked probe (W1-T3220) is removed in
+ * its own `finally`. A vanished file reads nothing, so it is not a reader; any other read error still throws. */
+function readSuiteText(path) {
+  try {
+    return readFileSync(path, "utf8");
+  } catch (error) {
+    if (error?.code === "ENOENT") return undefined;
+    throw error;
+  }
 }
 
 /** Follow path expressions and same-file helper arguments to reads, never stringified fixtures.
