@@ -51,7 +51,7 @@ export const SWEEP_BUDGET_MS = 27 * 60 * 1000;
  * "fails by +N days" rather than only "fails at +400". Only ever run for an already-failing suite,
  * so this costs nothing on a green sweep.
  */
-export const FUSE_LADDER_DAYS = [0, 7, 14, 30, 90, 180, 400];
+export const FUSE_LADDER_DAYS = [0, 1, 7, 14, 30, 90, 180, 400];
 
 /**
  * NEVER RUN. These reach the real worker spawn primitive with no stub.
@@ -417,6 +417,26 @@ function shiftedFailureCause(source, titles, suite) {
   return causes.every(cause => cause === causes[0]) ? causes[0] : undefined;
 }
 
+/**
+ * A suite that already fails ONE day ahead is failing on the probe, not on a date. The shift moves this process's
+ * clock only: a child process, a shell script or a worker thread keeps the real one, so any gap at all looks like
+ * lost time. Measured 2026-12-21 on the suites the sweep had been naming, some for two weeks: all 18 that still
+ * failed at +7 days failed at +1 day too, and every suite that passed at +1 passed at +7. A real date that expires tomorrow says so in its own test
+ * body (`date-literal`) and stays drift; any other one turns main red the next day, which no sweep can beat.
+ */
+export function isProbeArtifact({ fuse, cause }) {
+  return fuse === 1 && cause !== "date-literal";
+}
+
+/** The classification once every failing suite has its fuse: probe artifacts are reported, never counted as drift. */
+export function withoutProbeArtifacts({ newDrift, staleExclusions, ceiling }, rows) {
+  const probe = rows.filter(isProbeArtifact);
+  const names = new Set(probe.map((d) => d.suite));
+  const drift = rows.filter((d) => !names.has(d.suite));
+  const fresh = newDrift.filter((d) => !names.has(d.suite));
+  return { drift, probe, newDrift: fresh, ok: fresh.length === 0 && drift.length <= ceiling && staleExclusions.length === 0 };
+}
+
 /** The report row for one drifting suite: its fuse bound, failing titles and first TAP detail. */
 export function describeDrift(row, run = runSuite, read = readSuiteText) {
   const output = row.output ?? "";
@@ -444,7 +464,7 @@ export function headerLines(candidates, runnable) {
 }
 
 /** The report a single sweep and the W1-T5102 merge both print, as log lines. Pure. */
-export function renderReport({ drift, newDrift, staleExclusions, unreached, browsers = [], ceiling, ok, runnable, artifacts = CLOCK_ARTIFACTS }) {
+export function renderReport({ drift, probe = [], newDrift, staleExclusions, unreached, browsers = [], ceiling, ok, runnable, artifacts = CLOCK_ARTIFACTS }) {
   const out = [""];
   if (unreached.length) {
     out.push(`UNREACHED — ${unreached.length} suite(s) not run inside the ${SWEEP_BUDGET_MS / 60000}-minute budget (oldest-touched last): ${unreached.slice(0, 10).join(", ")}${unreached.length > 10 ? ` + ${unreached.length - 10} more` : ""}`);
@@ -492,6 +512,10 @@ export function renderReport({ drift, newDrift, staleExclusions, unreached, brow
       out.push(`\nAT CEILING — ${drift.length} drifting suite(s) matches the recorded ceiling of ${ceiling} exactly.`);
     }
   }
+  if (probe.length) {
+    out.push(`\nPROBE ARTIFACTS — ${probe.length} suite(s) fail one day ahead, because a child process or script keeps the real clock. Not drift, and no one is paged:`);
+    for (const d of probe) out.push(`  test/${d.suite}.test.ts`);
+  }
   if (staleExclusions.length) {
     out.push(`\nSTALE EXCLUSIONS — ${staleExclusions.length} suite(s) listed as clock artifacts now PASS shifted.`);
     out.push(`Their stated mechanism no longer holds; remove them from CLOCK_ARTIFACTS in scripts/clock-sweep.mjs.`);
@@ -507,9 +531,10 @@ export function renderReport({ drift, newDrift, staleExclusions, unreached, brow
     // Counted from what actually RAN, never `runnable.length - CLOCK_ARTIFACTS.size` (negative under
     // `--only`); drifting suites within the ceiling are not "immune" either (W1-T1128).
     const artifactsRun = runnable.filter((s) => isExcluded(artifacts, s)).length;
-    const immune = runnable.length - artifactsRun - drift.length;
+    const immune = runnable.length - artifactsRun - drift.length - probe.length;
     const notes = [];
     if (artifactsRun) notes.push(`${artifactsRun} known artifact(s) still failing as expected`);
+    if (probe.length) notes.push(`${probe.length} failing only on the probe's own clock`);
     if (drift.length) notes.push(`${drift.length} drifting suite(s) within the ceiling (see above)`);
     out.push(`\nPASS — ${immune} suite(s) immune at +${SWEEP_SHIFT_DAYS}d` + (notes.length ? `; ${notes.join("; ")}.` : "."));
   }
@@ -611,11 +636,12 @@ export function main({
     return unreached.length ? 1 : 0;
   }
 
-  const { drifted, newDrift, staleExclusions, ok: classified } = classifySweep(results, artifacts, ceiling, recorded);
+  const classes = classifySweep(results, artifacts, ceiling, recorded);
+  const { staleExclusions } = classes;
+  const { drift, probe, newDrift, ok: classified } = withoutProbeArtifacts(classes, classes.drifted.map((d) => describeDrift(d, run, readSuite)));
   const browsers = browserSuites(runnable, readSuite);
   const ok = classified && unreached.length === 0 && browsers.length === 0 && problems.ambiguous.length === 0;
-  const drift = drifted.map((d) => describeDrift(d, run, readSuite));
-  for (const line of renderReport({ drift, newDrift, staleExclusions, unreached, browsers, ceiling, ok, runnable, artifacts })) log(line);
+  for (const line of renderReport({ drift, probe, newDrift, staleExclusions, unreached, browsers, ceiling, ok, runnable, artifacts })) log(line);
   return ok ? 0 : 1;
 }
 
