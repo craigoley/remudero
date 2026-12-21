@@ -1,0 +1,58 @@
+import { createHash } from "node:crypto";
+import type { WorkerBoundaryCheckpoint } from "./daemon.js";
+
+/** The row a refused PR open writes for the finished branch it left on origin, with the contract it was refused under. */
+export const REFUSED_HEAD_KEPT_STEP = "implement.refused_head_kept";
+
+export interface RefusedBuildContract {
+  title: string;
+  acceptance?: readonly { claim: string; proof: string; kind?: string }[];
+}
+
+const digest = (value: unknown): string => createHash("sha256").update(JSON.stringify(value)).digest("hex");
+
+/** What the build had to deliver, and separately how it is proven: only a change to the second leaves the build valid.
+ *  A criterion's `kind` is part of the second: `guard` drops the merge-base half of its proof. */
+function contractDigests(task: RefusedBuildContract): { claims_digest: string; proofs_digest: string } {
+  const criteria = task.acceptance ?? [];
+  return {
+    claims_digest: digest([task.title, criteria.map((criterion) => criterion.claim.trim())]),
+    proofs_digest: digest(criteria.map((criterion) => [criterion.proof.trim(), criterion.kind ?? ""])),
+  };
+}
+
+export function refusedHeadKeptRow(taskId: string, task: RefusedBuildContract, branch: string, headSha: string): Record<string, unknown> {
+  return { task_id: taskId, source_branch: branch, head_sha: headSha, ...contractDigests(task) };
+}
+
+/**
+ * The finished build of `taskId` whose PR open was refused and whose record has since had its proofs corrected.
+ * Undefined while the proofs are unchanged (the open would be refused the same way), once the claims change (the
+ * build answers a different contract), and after a later run opened a PR or the head was dropped.
+ */
+export function refusedBuildToReopen(
+  rawLines: readonly string[],
+  taskId: string,
+  task: RefusedBuildContract,
+): WorkerBoundaryCheckpoint | undefined {
+  const needle = JSON.stringify(taskId);
+  let refused: Record<string, unknown> | undefined;
+  for (const raw of rawLines) {
+    if (!raw.includes(needle)) continue;
+    let row: Record<string, unknown>;
+    try { row = JSON.parse(raw); } catch (error) { /* a torn row names no refused build */ continue; }
+    if (row?.task_id !== taskId) continue;
+    if (row.step === REFUSED_HEAD_KEPT_STEP) refused = row;
+    else if (row.step === "implement.checkpoint_dropped") {
+      if (row.source_branch === refused?.source_branch && row.head_sha === refused?.head_sha) refused = undefined;
+    } else if (row.step === "pr.opened" || (row.step === "verdict" && row.pr_url)) refused = undefined;
+  }
+  if (refused === undefined) return undefined;
+  const { source_branch: branch, head_sha: headSha } = refused;
+  if (typeof branch !== "string" || !branch.startsWith(`run-${taskId}-`) || typeof headSha !== "string" || !/^[a-f0-9]{40}$/.test(headSha)) {
+    return undefined;
+  }
+  const now = contractDigests(task);
+  if (refused.claims_digest !== now.claims_digest || refused.proofs_digest === now.proofs_digest) return undefined;
+  return { branch, headSha, resumePhase: "preopen" };
+}
