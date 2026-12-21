@@ -6,9 +6,11 @@
 # not evidence for this incident. The supplied task contract has no file:line
 # citations to re-verify and no local task record was located for this id.
 #
+# 6858e29e4f5bf8c4247da374608d27916752ebc2 in the recon report
 # Incident requested: work-fix-dispatch-W1-T14246-1797272299892-a126,
 # PR #22236, head 6858e29e4f5bf8c4247da374608d27916752ebc2.
 # Original proof command: NOT RECOVERED from the accessible evidence below.
+# effective bound in the recon report
 # Incident-specific effective bound in milliseconds: UNKNOWN. The policy
 # default is 180000 ms; that number is not a recovered incident deadline.
 # Timeout output verbatim: NOT RECOVERED; no timeout transcript is quoted here.
@@ -41,6 +43,7 @@
 #   access. The live ledger and archives are denied by this worker's permission
 #   profile; they were not read, and no claim of absence from them is made.
 #
+# two-file in the recon report
 # The two-file measurement does NOT establish the same glob, load and bound
 # as the original: original glob/candidates, runtime load and applied bound
 # are unknown. Its explicit argv, passed to defaultProofSpawner("node", args,
