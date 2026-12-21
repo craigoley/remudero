@@ -40,14 +40,14 @@ import { watchProviderReadability, withProviderReadabilityWatch, writeProviderRo
 import { readOpsPrJobLog } from "../../lib/ops-pr-watch.js";
 import { readFileIfExists } from "../../lib/fs-race-safe.js";
 import { mergedInLastDayAsync, type FleetLaneDeps } from "../../lib/fleet-lane.js";
-import { startDaemonSreLane, isOpsPullRequestWatchRow, type LightPassScope, type RestartAdmission, type ReviewAdmissionGate, type SweepCycleOutcome } from "../../lib/daemon.js";
+import { DEFAULT_POLL_INTERVAL_MS, startDaemonSreLane, isOpsPullRequestWatchRow, type LightPassScope, type RestartAdmission, type ReviewAdmissionGate, type SweepCycleOutcome } from "../../lib/daemon.js";
 import { REGISTERED_GARDEN_NAMES, createGardenFlightRegistry, gardenAndJudgeUnits, startGardenOffLoop, type GardenPassSpawn, type RegisteredGardenName } from "../../lib/garden-registry.js";
 import { gardenSchedule } from "../../lib/garden-registry.js";
 import { createGardenerRuntimeWriter } from "../../lib/gardener-runtime.js";
 import { daemonSreLaneInput, resolveSreLaneInstance, sreLaneEnabled, sreLaneStartRow, SRE_LANE_FLOW_SLICE, type SreLaneInput } from "../../lib/sre-lane.js";
 import { daemonSreRunbookHost, daemonSreRunbookPass, readRunbookReceipts, sreRunbookCatalog } from "../../lib/sre-runbooks.js";
 import { daemonBreakerRunbookHost } from "../../lib/breaker-release.js";
-import { inboxThreadStorePath, type RatifyCliHandle } from "../../lib/panel-graph.js";
+import { inboxThreadStorePath, startApprovalJobPump, type ApprovalJobAdmission, type RatifyCliHandle } from "../../lib/panel-graph.js";
 import { createThreadEventSync, registryThreadItems, type InboxResponderDeps } from "../../lib/inbox-responder.js";
 import type { InboxCausalScope } from "../../lib/inbox-thread.js";
 import { gitRecommendationEvidence, RECOMMENDATION_SEED_PATH } from "../../lib/inbox-recommendation.js";
@@ -213,6 +213,16 @@ export function daemonImprovementActionDeps(stateDir: string, gateway: RatifyCli
       return gateway.improvement(target);
     },
   };
+}
+
+/** W1-T17679: the daemon runs the Console's queued approvals. Each starts only when the measured-memory gate that holds
+ *  new implement dispatch admits it, from the owned gateway's fresh origin/main tree; no count holds a queued job. */
+export function daemonApprovalJobPump(input: {
+  stateDir: string; gateway: Pick<RatifyCliHandle, "approve">; admit: ApprovalJobAdmission; held: () => boolean;
+  log: (step: string, extra?: Record<string, unknown>) => void; intervalMs: number;
+}): ReturnType<typeof startApprovalJobPump> {
+  return startApprovalJobPump({ stateDir: input.stateDir, admit: input.admit, held: input.held, log: input.log,
+    approve: (proposalId) => input.gateway.approve(proposalId) }, input.intervalMs);
 }
 
 /**
@@ -2299,6 +2309,11 @@ export async function daemonCommand(
     log("dispatch.claim_sweep_failed", { surface: "boot-sweep", error: String((error as Error)?.message ?? error).slice(0, 300) });
   });
   cleanup.push({ resource: "claim_sweep", close: () => claimSweepSettled });
+  // W1-T17679: Console approvals queued by serve start here, one per poll, when measured memory admits them.
+  const approvalJobs = daemonApprovalJobPump({ stateDir: dirname(ledgerPath), gateway: fleetRatify,
+    admit: memoryGovernorGateFor(ledgerPath, runId, undefined, deps.readAvailableMemoryMib),
+    held: () => retirement.retired() || checkStop() !== undefined, log, intervalMs: opts.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS });
+  cleanup.push({ resource: "approval_jobs", close: () => approvalJobs.stop() });
   bootPhases.mark("claim_sweep");
   // Publish only after this process owns the shared daemon/drain lock. Dry-run returned above,
   // and a refused second daemon returned from the catch, so neither can replace material state.
