@@ -492,6 +492,15 @@ test("W1-T17110 criterion 2: sandbox.allowManagedExcludedCommandsOnly is a known
   );
 });
 
+test("sandbox.limits may only be absent or all: network would open the file system to a sandboxed command", () => {
+  const withLimits = (limits: string) => ({ ...GOOD, sandbox: { ...GOOD.sandbox, limits } });
+  assert.throws(
+    () => validateWorkerSettings(withLimits("network")),
+    (e: unknown) => e instanceof WorkerSettingsError && /`sandbox\.limits` must be absent or "all"/.test((e as Error).message),
+  );
+  assert.doesNotThrow(() => validateWorkerSettings(withLimits("all")));
+});
+
 test("W1-T14821 the schema marker follows the SandboxSettings alias to a renamed declaration", () => {
   const renamed = [
     "declare const PublishedSandboxSettingsSchema: () => z.ZodObject<{",
