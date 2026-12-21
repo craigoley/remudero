@@ -10,6 +10,7 @@ type Census = {
   population: number; populationByFile: Record<string, number>;
   reported: Crossing[]; exempt: Crossing[]; alreadyExpired: Crossing[];
 };
+type SuiteRunner = (files: string[], days: number) => Map<string, { passed: boolean; pass: number; tests: number }>;
 // @ts-expect-error The executable JavaScript gate has no declaration file.
 const { censusExpiringFixtures, EXEMPT_MARKER, formatReport, isBlocked, main, RECORDED_POPULATION_BY_FILE } = await import("#scripts/expiring-fixture-census.mjs") as {
   censusExpiringFixtures: (input: {
@@ -26,7 +27,7 @@ const { censusExpiringFixtures, EXEMPT_MARKER, formatReport, isBlocked, main, RE
     listJsonFixtures?: () => string[];
     readFile?: (file: string) => string; assertAged?: () => void; assertComplete?: () => void;
     recordedPopulationByFile?: Record<string, number>;
-    runSuites?: () => never;
+    runSuites?: SuiteRunner;
   }) => Promise<number>;
 };
 
@@ -42,7 +43,7 @@ function census(tree: Record<string, string>, now = NOW): Census {
   return censusExpiringFixtures({ files: Object.keys(tree), readFile: file => tree[file], now, thresholdDays: STALE_DAYS });
 }
 
-async function cli(tree: Record<string, string>, now = NOW) {
+async function cli(tree: Record<string, string>, now = NOW, runSuites?: SuiteRunner) {
   const output: string[] = [];
   const code = await main({
     execFile: (command, args) => {
@@ -56,7 +57,7 @@ async function cli(tree: Record<string, string>, now = NOW) {
     readFile: file => tree[file], now: () => now, log: message => output.push(message),
     assertAged: () => {}, assertComplete: () => {}, recordedPopulationByFile: {},
     env: { CENSUS_MAIN_BRANCH_RUN: "1" },
-    runSuites: () => { throw new Error("a JSON file is not a test suite"); },
+    runSuites: runSuites ?? (() => { throw new Error("a JSON file is not a test suite"); }),
   });
   return { code, report: output.join("\n") };
 }
@@ -99,6 +100,34 @@ test("a JSON fixture stamp inside the margin is refused unless its reading suite
   assert.equal((await cli(tree)).code, 0);
   tree[READER] = reads;
   assert.equal((await cli(tree)).code, 1, "removing either reader's exemption restores refusal");
+});
+
+test("near TypeScript crossings keep their shifted proof while JSON crossings remain refused", async () => {
+  const source = `updated_at: "${freshStamp(0.5)}",\nreadFileSync("${FIXTURE}", "utf8");`;
+  const tree = { [READER]: source, [FIXTURE]: JSON.stringify({ updated_at: freshStamp(0.25) }) };
+  for (const shiftedPasses of [true, false]) {
+    const calls: Array<{ files: string[]; days: number }> = [];
+    const runner: SuiteRunner = (files, days) => {
+      calls.push({ files, days });
+      const passed = days < 1 || shiftedPasses;
+      return new Map(files.map(file => [file, { passed, pass: Number(passed), tests: 1 }]));
+    };
+    const mixed = await cli(tree, NOW, runner);
+    assert.equal(calls.length, 2, "the TypeScript crossing gets a control and a future run");
+    assert.deepEqual(calls.map(call => call.files), [[READER], [READER]], "JSON never enters the suite runner");
+    assert.ok(calls[0].days > 0 && calls[0].days < 1, "the control precedes the crossing");
+    assert.equal(calls[1].days, 2, "the future run crosses the TypeScript fixture's threshold");
+    const proof = shiftedPasses
+      ? /shifted_passed -- 1\/1 pass with Date.now shifted \+2d/
+      : /confirmed -- 0\/1 pass with Date.now shifted \+2d/;
+    assert.match(mixed.report, proof, "main attaches the measured verdict to the TypeScript crossing");
+    assert.match(mixed.report, /pulls-state-closed\.json:1.*sweep\.staleDays/);
+    assert.equal(mixed.code, 1, "the JSON crossing blocks even when the TypeScript proof stays green");
+
+    const suiteOnly = await cli({ [READER]: source }, NOW, runner);
+    assert.match(suiteOnly.report, proof);
+    assert.equal(suiteOnly.code, shiftedPasses ? 0 : 1, "without JSON, the shifted verdict decides refusal");
+  }
 });
 
 test("the recorded fixture population of every test file still matches its measured count", async () => {
