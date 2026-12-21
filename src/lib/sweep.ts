@@ -31052,8 +31052,18 @@ async function runSweepPinned(
     const alertsAtHead = pr.codeqlHeadAlerts?.headSha === pr.headSha ? pr.codeqlHeadAlerts.alerts : undefined;
     const securityText = securityHold && securityHoldReason(securityHold, alertsAtHead, standDownReason ?? actionError);
     // W1-T17665: an older PR's own-file hold refused this head's direct merge; the row names it, never "arming".
-    const ownFilesHold = disposition === "mergeable" && !pr.autoMergeArmed && mergeHold === undefined && securityHold === undefined
-      ? ownFilesHoldAtHead(ledgerLines, pr.prNumber, pr.headSha) : undefined;
+    // The pass's snapshot predates its own arm, so the lookup reads the live tail: a refusal this pass's arm wrote
+    // counts, and a newer attempt this pass wrote (a direct merge) supersedes an older refusal.
+    let ownFilesHold: string | undefined;
+    if (disposition === "mergeable" && !pr.autoMergeArmed && mergeHold === undefined && securityHold === undefined) {
+      let armRows: readonly Record<string, unknown>[] = ledgerLines;
+      try {
+        armRows = readLedger(deps.ledgerPath);
+      } catch {
+        // Carried, not erased: an unreadable tail falls back to the pass snapshot, the reading origin/main had.
+      }
+      ownFilesHold = ownFilesHoldAtHead(armRows, pr.prNumber, pr.headSha);
+    }
     const policyCause = !securityHold && pr.securityMergePolicy?.state === "blocked"
       ? securityPolicyCause(pr.securityMergePolicy, alertsAtHead) : undefined;
     // #10551 (2026-10-10): a fix arm that dispatched nothing must never be ledgered as "dispatching".
