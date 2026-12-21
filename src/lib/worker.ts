@@ -207,6 +207,7 @@ import {
   recordCashCapacityShortfall,
   openWeightUsageUsd,
   OPENWEIGHT_MAX_COMPLETION_TOKENS,
+  foundryClaudeLadder,
   openWeightDeploymentReady,
   openWeightDeploymentHolds,
   openWeightEstimatedTokens,
@@ -3195,7 +3196,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
           cashFallbackRefusal(config, divertTools) ??
           (!env[FOUNDRY_CLAUDE_API_KEY_ENV] || !env[FOUNDRY_CLAUDE_ENDPOINT_ENV]
             ? "Foundry Opus endpoint or daemon key is absent" : undefined) ??
-          allowanceRefusal(["claude-opus-5-5"]);
+          allowanceRefusal(foundryClaudeLadder(args.model, "frontier", capabilities));
         if (refusal === undefined) {
           console.error(JSON.stringify({ event: "worker.provider.cash_opus_fallback", reason: "both subscriptions blocked", requested_model: args.model }));
           return await spawnFallback("cash", {
@@ -3226,7 +3227,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
             // A refused plain ladder does not remove the independently eligible Sonnet arm.
             models = [];
           }
-          if (canTrySonnet) models.push("claude-sonnet-5-5", ...cashSonnetAlternatives(executionFor("cash").prompt, config, args));
+          if (canTrySonnet) models.push(...foundryClaudeLadder(args.model, "balanced", capabilities), ...cashSonnetAlternatives(executionFor("cash").prompt, config, args));
           const candidates = models.filter(model => !avoided.includes(model));
           const eligible = candidates.filter(model => !paidCashDeployments.includes(model));
           const held = checkDraftFit
@@ -3512,11 +3513,12 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
     // body -- the tool schemas and the output contract add a bounded preamble -- and the estimate
     // deliberately OVER-states tokens, so using it rather than the fully serialized body can only
     // make the gate stricter.
+    const [foundryLead, ...foundryNext] = foundryClaudeLadder(args.model, args.cashOpusEmergency === true ? "frontier" : "balanced", capabilities);
     let openWeight: OpenWeightModelSelection = args.cashOpusEmergency === true
-      ? { model: "claude-opus-5-5", effort: args.effort ?? "medium", capability: "frontier", alternatives: [] }
+      ? { model: foundryLead!, effort: args.effort ?? "medium", capability: "frontier", alternatives: foundryNext }
       : args.cashSonnetEmergency === true
-      ? { model: "claude-sonnet-5-5", effort: args.effort ?? "medium", capability: "balanced",
-        alternatives: cashSonnetAlternatives(executionPrompt, config, args) }
+      ? { model: foundryLead!, effort: args.effort ?? "medium", capability: "balanced",
+        alternatives: [...foundryNext, ...cashSonnetAlternatives(executionPrompt, config, args)] }
       : selectOpenWeightModel(
       capabilities,
       args.model,

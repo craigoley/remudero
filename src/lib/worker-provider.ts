@@ -59,7 +59,7 @@ export { routingDrawSeed, routingDrawValue, type RoutingDrawKey, type RoutingDra
 import { withFleetCashAllowanceLock } from "./cash-allowance-lock.js";
 import { resolveHeadroomLimitPct, type HeadroomPolicy, type SdkUsageCase, type UsageSnapshot, type WeeklyWindow } from "./headroom.js";
 import type { Config, WorkerProviderId } from "./config.js";
-import { loadMounts, mountsPath, type CapabilityLadder } from "./mounts.js";
+import { claudeAliasLeadOf, claudeCandidatesFrom, loadMounts, mountsPath, type CapabilityLadder } from "./mounts.js";
 import { ALLOWED_NETWORK_DOMAINS, validateWorkerSettingsFile } from "./settings.js";
 import { makeTempDir, withTempDir } from "./tmp.js";
 import { assertInstanceRegistryRuntimeCurrent, assertInstanceRegistryWorkerEnvironment, runtimeInstanceRegistryPrivateFile, InstanceRegistryRuntimeError } from "./instance-registry-selection.js";
@@ -4793,12 +4793,29 @@ export const FOUNDRY_SONNET_PRICE: OpenWeightPrice = {
  *  not a Foundry Claude deployment, and the adapter refuses it. */
 export const FOUNDRY_CLAUDE_PRICES: Readonly<Record<string, OpenWeightPrice>> = {
   "claude-haiku-5-5": FOUNDRY_HAIKU_PRICE,
+  // 5.6 has 5.5's list price (read 2026-12-21). Until its deployment exists it answers 404 and the ladder walks to 5.5.
+  "claude-opus-5-6": FOUNDRY_OPUS_PRICE,
   "claude-opus-5-5": FOUNDRY_OPUS_PRICE,
+  "claude-sonnet-5-6": FOUNDRY_SONNET_PRICE,
   "claude-sonnet-5-5": FOUNDRY_SONNET_PRICE,
 };
 
 export function isFoundryClaudeDeployment(deployment: string): boolean {
   return Object.hasOwn(FOUNDRY_CLAUDE_PRICES, deployment);
+}
+
+/** The Foundry Claude deployments a squeezed request tries, best first: from the exact model it asked for, or from its
+ *  capability's alias lead. One that answered 404 lately is passed over while another can serve. */
+export function foundryClaudeLadder(
+  requested: string | undefined, capability: "balanced" | "frontier", capabilities: CapabilityLadder | undefined,
+): string[] {
+  const from = (model: string | undefined): string[] =>
+    model ? claudeCandidatesFrom(model, capabilities).filter(isFoundryClaudeDeployment) : [];
+  const asked = requested && capabilities?.claude[requested] === capability ? from(requested) : [];
+  const ladder = asked.length > 0 ? asked : from(claudeAliasLeadOf(capabilities, capability));
+  if (ladder.length === 0) return [capability === "frontier" ? "claude-opus-5-5" : "claude-sonnet-5-5"];
+  const present = ladder.filter((model) => !openWeightDeploymentKnownAbsent(model));
+  return present.length > 0 ? present : ladder;
 }
 
 /** PRIMARY CONTROL: the UTC-day FOUNDRY CLAUDE limit inside the shared cash allowance. ONE cap over
@@ -7049,6 +7066,7 @@ function foundryClaudeEndpoint(env: NodeJS.ProcessEnv, label: string): string {
 
 /** Published cache-read USD per million for legacy flat-rate Foundry Claude deployments. */
 const FOUNDRY_CLAUDE_CACHE_READ_USD_PER_MILLION: Readonly<Record<string, number>> = {
+  "claude-opus-5-6": 0.2,
   "claude-opus-5-5": 0.2,
   "claude-sonnet-5-5": 0.1,
 };
@@ -7120,7 +7138,7 @@ export async function spawnFoundryClaudeWorker(
   selection: Pick<OpenWeightModelSelection, "model" | "effort">,
 ): Promise<OpenWeightWorkerResult> {
   if (runtimeInstanceRegistryPrivateFile() !== undefined) ({ args, config, selection } = await privateRegistryCashInvocation(args, config, selection));
-  const label = selection.model === "claude-haiku-5-5" ? "Haiku" : selection.model === "claude-sonnet-5-5" ? "Sonnet" : "Opus";
+  const label = selection.model.startsWith("claude-haiku-") ? "Haiku" : selection.model.startsWith("claude-sonnet-") ? "Sonnet" : "Opus";
   const toolLineage = createWorkerToolLineage({ provider: "cash-claude", root: config.root, runId: args.runId, taskId: args.taskId });
   let lineageEnd: "stream-ended" | "interrupted" = "interrupted";
   const clock = args.clock ?? systemClock;
