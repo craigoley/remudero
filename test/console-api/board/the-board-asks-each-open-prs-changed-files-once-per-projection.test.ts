@@ -10,6 +10,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { projectPlan, type GitHub, type PrRef } from "#src/lib/status.js";
 import type { Plan, Task } from "#src/lib/plan.js";
+import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import { writeLedger } from "#test/helpers/ledger-fixture.js";
 
 const TASKS = 30;
@@ -24,7 +25,7 @@ const open: PrRef[] = Array.from({ length: OPEN }, (_, j) => ({
 const files = (url: string): string[] => [`src/lib/f${(Number(url.split("/").pop()) - 5000) * 5}.ts`];
 
 function project(): { asked: Map<string, number>; siblings: Record<string, number | undefined> } {
-  const root = mkdtempSync(join(tmpdir(), "sib-once-"));
+  const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}sib-once-`));
   try {
     const asked = new Map<string, number>();
     const github = {
