@@ -15,6 +15,8 @@ import type { Plan, Task } from "../src/lib/plan.js";
 import type { WorkerResult } from "../src/lib/worker.js";
 import { ghShim } from "./helpers/gh-shim.js";
 import { gitRepo } from "./helpers/git-repo.js";
+import { isFleetAppAuthor } from "#src/lib/sweep.js";
+import { ghJson } from "#src/lib/github-transport.js";
 
 const TASK = "W1-T7719";
 const PR = 10551;
@@ -62,6 +64,26 @@ function fixture() {
 }
 type Fixture = ReturnType<typeof fixture>;
 
+function conversationShim(f: Fixture) {
+  return ghShim([
+    { when: `commits/${f.head}/check-runs`, stdout: JSON.stringify({ check_runs: [{ name: "ci", status: "completed", conclusion: "success" }] }) },
+    { when: `commits/${f.head}/statuses`, stdout: "[]" },
+    { when: `commits/${f.head}/status`, stdout: JSON.stringify({ state: "success", statuses: [] }) },
+    { when: "headRefName", stdout: JSON.stringify({ headRefName: BRANCH, headRefOid: f.head, body: "" }) },
+    { when: "--json author,body", stdout: JSON.stringify({ body: "", author: { login: "remudero-fleet[bot]" } }) },
+    { when: "--json body", stdout: JSON.stringify({ body: "" }) },
+    { when: "--json files", stdout: JSON.stringify({ files: [] }) },
+    { when: "--json statusCheckRollup", stdout: JSON.stringify({ statusCheckRollup: [] }) },
+    { when: "issues?labels=needs-human", stdout: "[]" },
+    { when: "branches/main/protection/required_status_checks", stdout: JSON.stringify({ strict: false, contexts: [], checks: [] }) },
+    { when: `pulls/${PR}/reviews`, stdout: "[]" },
+    { when: `pulls/${PR}/comments`, stdout: "[]" },
+    { when: `issues/${PR}/comments`, stdout: "[]" },
+    { when: `pulls/${PR}`, stdout: JSON.stringify({ state: "open", merged: false, head: { sha: f.head, ref: BRANCH }, base: { sha: f.localSha } }) },
+    { when: "", stdout: "{}" },
+  ], { kind: "stale-dirty-owner" });
+}
+
 function capture(f: Fixture, deps: CaptureRegisteredFixOwnerDeps = {}): RegisteredFixOwnerSnapshot {
   return captureRegisteredFixOwnerSnapshot({
     repoDir: f.repo.dir, worktreesRoot: f.worktreesRoot, ownerPath: f.ownerPath,
@@ -82,13 +104,7 @@ async function drive(f: Fixture, opts: {
   const ledgerPath = join(f.root, "ledger.ndjson");
   writeFileSync(ledgerPath, (opts.rounds ?? history(1_000)).map(row => JSON.stringify(row)).join("\n") + "\n");
   const task = { id: TASK, title: TASK, risk: "low", acceptance: [], verify: "auto", files: [], status: "queued" } as unknown as Task;
-  const shim = ghShim([
-    { when: `commits/${f.head}/check-runs`, stdout: JSON.stringify({ check_runs: [{ name: "ci", status: "completed", conclusion: "success" }] }) },
-    { when: `commits/${f.head}/status`, stdout: JSON.stringify({ state: "success", statuses: [] }) },
-    { when: "headRefName", stdout: JSON.stringify({ headRefName: BRANCH, headRefOid: f.head, body: "" }) },
-    { when: `pulls/${PR}`, stdout: JSON.stringify({ state: "open", merged: false, head: { sha: f.head, ref: BRANCH }, base: { sha: f.localSha } }) },
-    { when: "", stdout: "{}" },
-  ], { kind: "stale-dirty-owner" });
+  const shim = conversationShim(f);
   const oldPath = process.env.PATH;
   process.env.PATH = `${shim.dir}:${oldPath}`;
   try {
@@ -128,12 +144,53 @@ async function drive(f: Fixture, opts: {
       taskId: TASK, reviewState: "failure", checksState: "green", unmetCriteria: [], priorStrikes: 0,
       lastActivityAt: new Date().toISOString(),
     } as unknown as OpenPrView as never, { unmetCriteria: [], ciFailures: [{ name: "ci", logTail: "red" }] } as never);
-    return { logs, order, outcome };
+    return { logs, order, outcome, ghCalls: shim.calls() };
   } finally {
     process.env.PATH = oldPath;
     rmSync(shim.dir, { recursive: true, force: true });
   }
 }
+
+test("W1-T7719 the PR review, review-comment and conversation reads are answered with arrays", () => {
+  const f = fixture();
+  const shim = conversationShim(f);
+  const env = { ...process.env, PATH: `${shim.dir}:${process.env.PATH}` };
+  try {
+    for (const path of [`pulls/${PR}/reviews`, `pulls/${PR}/comments`, `issues/${PR}/comments`]) {
+      for (const suffix of ["", "?per_page=100&page=1"]) {
+        const args = ["api", `repos/acme/scratch-fbcs-repo/${path}${suffix}`];
+        assert.deepEqual(ghJson(args, undefined, undefined, env), [], args.join(" "));
+      }
+    }
+    const slurped = ghJson(["api", `repos/acme/scratch-fbcs-repo/issues/${PR}/comments`, "--paginate", "--slurp"], undefined, undefined, env);
+    assert.deepEqual(slurped, []);
+    const pr = ghJson(["api", `repos/acme/scratch-fbcs-repo/pulls/${PR}`], undefined, undefined, env);
+    assert.deepEqual(pr, { state: "open", merged: false, head: { sha: f.head, ref: BRANCH }, base: { sha: f.localSha } });
+  } finally { rmSync(shim.dir, { recursive: true, force: true }); f.cleanup(); }
+});
+
+test("W1-T7719 the PR body and author reads carry their fields", async () => {
+  const f = fixture();
+  const shim = conversationShim(f);
+  const env = { ...process.env, PATH: `${shim.dir}:${process.env.PATH}` };
+  const prUrl = `https://github.com/acme/scratch-fbcs-repo/pull/${PR}`;
+  try {
+    for (const fields of ["body", "author,body"]) {
+      const view = ghJson(["pr", "view", prUrl, "--json", fields], undefined, undefined, env) as {
+        body?: unknown; author?: { login?: string };
+      };
+      assert.equal(typeof view.body, "string");
+      if (fields === "author,body") {
+        assert.equal(typeof view.author?.login, "string");
+        assert.ok(isFleetAppAuthor(view.author?.login));
+      }
+    }
+    const { ghCalls } = await drive(f);
+    assert.ok(ghCalls.includes(`pr view ${prUrl} --json body`));
+    assert.ok(ghCalls.includes(`pr view ${prUrl} --json author,body`));
+    assert.ok(ghCalls.includes(`api repos/acme/scratch-fbcs-repo/issues/${PR}/comments --paginate --slurp`));
+  } finally { rmSync(shim.dir, { recursive: true, force: true }); f.cleanup(); }
+});
 
 test("W1-T7719: a dead dirty owner on a stale head is preserved and reclaimed", async () => {
   const f = fixture();
