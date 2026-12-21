@@ -1724,6 +1724,12 @@
       "grepHint": "Diagnose the missing spawn callback in the shell-less fix-round test"
     },
     {
+      "path": "docs/recon/slo-ladder-replay-over-refused-escalate-and-held-blocked-fixable-prs.md",
+      "title": "SLO ladder replay over refused-escalate and held blocked-fixable PRs",
+      "summary": "Keep the W1-T5690 entry gate at `blocked-ambiguous`. Widening adds no ladder action across 533 PR/head pairs.",
+      "grepHint": "SLO ladder replay over refused-escalate and held blocked-fixable PRs"
+    },
+    {
       "path": "docs/recon/the-polled-404.md",
       "title": "The polled 404 — a real `gh` 404, silently caught, that leaks anyway (W1-T3679)",
       "summary": "METHOD, STATED UP FRONT. This repo (checked out here as a worktree) has no live shell into the",
