@@ -2827,13 +2827,17 @@ function dispatchSelectionTiming(
   let refreshMergedPhases: ProjectPlanPhases | undefined;
   let tickReadStages: Readonly<Record<string, number>> | undefined;
   const elapsed = (since: number) => Math.max(0, clock.now() - since);
+  const noteProbeMs = (name: string, ms: number) => {
+    if (log === undefined) return;
+    probeMs[name] = (probeMs[name] ?? 0) + ms;
+    measuredMs += ms;
+  };
   const probe = <T>(name: string, read: () => T): T => {
     if (log === undefined) return read();
     const started = clock.now();
     const finish = () => {
       const ms = elapsed(started);
-      probeMs[name] = (probeMs[name] ?? 0) + ms;
-      measuredMs += ms;
+      noteProbeMs(name, ms);
     };
     let result: T | undefined;
     try {
@@ -2852,6 +2856,7 @@ function dispatchSelectionTiming(
   return {
     probe,
     wrap,
+    noteProbeMs,
     /** W1-T14644: the refreshMerged probe's phases, written beside its total; undefined adds nothing. */
     noteRefreshMergedPhases(phases: ProjectPlanPhases | undefined) { if (log !== undefined) refreshMergedPhases = phases; },
     noteTickReadStages(stages: Readonly<Record<string, number>> | undefined) { if (log !== undefined) tickReadStages = stages; },
@@ -9769,7 +9774,10 @@ export async function runDaemon(
     const releasePlanForBatch = lastOpsDispatchHold === undefined ? planForBatch : lastComposedOpsPlan ?? planForBatch;
     startOpsPullRequestWatch();
     cycleStage("refresh_merged");
+    const tickRefreshStartedAt = timingSink === undefined ? 0 : selectionTimingClock.now();
     let isMerged = deps.refreshMergedAsync ? await held("refresh_merged_async", deps.refreshMergedAsync(planForBatch)) : deps.refreshMerged(planForBatch);
+    const tickRefreshPhases = deps.takeRefreshMergedPhases?.();
+    const tickRefreshMs = timingSink === undefined ? 0 : Math.max(0, selectionTimingClock.now() - tickRefreshStartedAt);
     cycleStage("boot_review_and_gates");
     for (const taskId of pendingMergedCredit) {
       if (!isMerged(taskId)) continue;
@@ -10474,6 +10482,8 @@ export async function runDaemon(
     // first runnable kick becomes this cycle's task; others wait (fb-1784988460437-9daa9b).
     const mergedTask: MergedResolver = (t) => isMerged(t.id);
     const tickTiming = dispatchSelectionTiming("tick", selectionTimingClock, timingSink);
+    tickTiming.noteProbeMs("refreshMerged", tickRefreshMs);
+    tickTiming.noteRefreshMergedPhases(tickRefreshPhases);
     // W1-T10348: the released set, resolved ONCE per tick by the resolver every admission site shares
     // (ledger rows plus operator-releases.json), and handed to the kick, the tick selection and the refill.
     let tickLedgerLines: readonly string[] | undefined;
