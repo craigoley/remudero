@@ -6,6 +6,11 @@ During validation, local `origin/main` advanced to
 `5c58c79a07657f7de2f282d1fab9965b147e341a` (behind-count: 1);
 the two cited forensic documents and the output path have no changes between
 those commits. The evidence statements below use the initial snapshot.
+Revalidation on 2026-12-21 checked local `origin/main` at
+`3eec8729c8d790cd750f9e217e7308a8b744a723` (four commits beyond the initial
+snapshot). E2 and E3 remain unchanged from that snapshot, and this report's path
+is still absent from that main tree. The original filing was re-read from E1's
+historical commit; its counts still provide no individual row identities.
 This report retains only the permitted filing counts, published census summary,
 source pointers and unresolved dispositions. No raw host ledger was accessed.
 
