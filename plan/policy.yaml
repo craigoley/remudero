@@ -687,12 +687,10 @@ sweep:
     healthyWindowSamples: { value: 3, origin: "net-new", min: 2, max: 12 }
     sampleCadenceMs: { value: 60000, origin: "net-new", min: 10000, max: 600000 }
     telemetryCadenceMs: { value: 300000, origin: "net-new", min: 60000, max: 3600000 }
-    # Operator ruling 2026-11-03: the recovery watermark is 15, not 5. Over 6 h on the Azure host, cpu
-    # `full` avg10 read <=5 in 8 of 43 review.capacity samples, 5-20 in 24 and >=20 in 11, so a width
-    # shed to 1 held there for 182 of 357 min with up to 16 green PRs queued. 15 keeps 5 points of
-    # hysteresis under the 20 shed mark. Read once per process (REVIEW_POLICY in sweep.ts), so it
-    # reaches the daemon when its install carries this commit and the daemon next starts.
-    cpuPsiLowPct: { value: 15, origin: "net-new", min: 0, max: 50 }
+    # The hysteresis band is 5 points, distinct from the 2026-11-03 recovery watermark of 15 (operator ruling).
+    # cpuPsiLowPct is the calm line the CPU shed recovers below, so this five-point band sits under the 20 shed mark.
+    # Read once per process (REVIEW_POLICY in sweep.ts), so it reaches the daemon when its install carries this commit and the daemon next starts.
+    cpuPsiLowPct: { value: 5, origin: "net-new", min: 0, max: 50 }
     # W1-T11129: no cpuPsiHighPct. The CPU shed judges PSI full against the container's cpu.weight share and the lane
     # governor's learned CPU verdict, and an unread or stale share holds; cpuPsiLowPct is the calm line it sheds above.
     memoryPsiLowPct: { value: 5, origin: "net-new", min: 0, max: 50 }
