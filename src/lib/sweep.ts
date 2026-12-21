@@ -20543,11 +20543,12 @@ export interface StrikeLadderEffects {
 /** W1-T9569 — why a light pass is review-only. 487 PAUSE-held deferrals once read as routine light-pass ones. */
 export type LightPassScopeName = "pause" | "drain" | "boot" | "idle" | "interphase-review";
 
-/** W1-T17033 — the wait a running light pass is entering: its open-PR list read, a per-PR walk, a live GitHub read, an
- *  arm or merge call, a plan PR's turn behind the one ahead, a refill, the ready refresh, or its final settle. `settled`
- *  ends a pull request's wait. Evidence only: no step is a ledger row, and none changes what the pass does. */
-export type LightPassWaitStep = "list_read" | "selection" | "ready_refresh" | "walk" | "github_read" | "arm_or_merge" |
-  "plan_merge_turn" | "refill" | "final_settle" | "settled";
+/** W1-T17033 — the wait a running light pass is entering: its open-PR list read, a per-PR walk, a live GitHub read, the
+ *  review selection and its three waits (claim heartbeats, unread head diffs, the reclaim of stuck reviews), an arm or merge
+ *  call, a plan PR's turn behind the one ahead, a refill, the ready refresh, or its final settle. `settled` ends a pull
+ *  request's wait. Evidence only: no step is a ledger row, and none changes what the pass does. */
+export type LightPassWaitStep = "list_read" | "selection" | "claim_heartbeats" | "plan_diff_read" | "review_reclaim" |
+  "ready_refresh" | "walk" | "github_read" | "arm_or_merge" | "plan_merge_turn" | "refill" | "final_settle" | "settled";
 export type LightPassProgress = (event: { readonly step: LightPassWaitStep; readonly prNumber?: number }) => void;
 
 /** W1-T17033 — the progress callback of the light pass started inside {@link withLightPassProgress}. A context, not an
@@ -38499,9 +38500,10 @@ async function runSweepLightPassCore(
   const ownNumbers = new Set(openPrs.map((pr) => pr.prNumber));
   let queuePrs = deps.snapshotOpenPrs === undefined ? openPrs
     : [...openPrs, ...deps.snapshotOpenPrs.filter((pr) => !ownNumbers.has(pr.prNumber))];
-  note({ step: "selection" });
+  note({ step: "claim_heartbeats" });
   const claimHeartbeats = await sweepClaimHeartbeats(queuePrs, deps, selectionLedgerLines, now);
   queuePrs = queuePrs.map(pr => promiseHarvestRetryView(pr, selectionLedgerLines, deps.sampleLoad, now, claimHeartbeats));
+  note({ step: "selection" });
   const selectionPrior = priorActionsFromLedger(selectionLedgerLines, queuePrs, deps.sampleLoad, now);
   queuePrs = queuePrs.map(pr => requeueAdmissionView(completedRefusalRetryView(pr, selectionPrior), selectionLedgerLines, policy, now, deps.ledgerPath));
   openPrs = queuePrs.filter((pr) => ownNumbers.has(pr.prNumber));
@@ -38529,12 +38531,15 @@ async function runSweepLightPassCore(
   };
   observeReviewEligibility(openPrs, deps, policy, now, selectionLedgerLines, outcomes, "light");
   await startEligibilityRefreshes(openPrs, deps, policy, now, selectionLedgerLines, outcomes);
+  note({ step: "plan_diff_read" });
   await resolveUnreadPlanLanes(openPrs.filter((pr) => !reviewAdmissionOutcomeKnown(pr, outcomes, policy, now)), deps, policy, now);
   const ownQueueDepth = reviewAdmissionQueueDepth(openPrs, policy, now, outcomes, selectionLedgerLines);
   const queueDepth = deps.snapshotOpenPrs === undefined ? ownQueueDepth
     : reviewAdmissionQueueDepth(queuePrs, policy, now, outcomes, selectionLedgerLines);
   // W1-T11340: free a head whose in-process review outlived its pending ceiling before reading the reservations.
+  note({ step: "review_reclaim" });
   await reclaimStuckInProcessReviews(openPrs, queuePrs, deps, policy, now);
+  note({ step: "selection" });
   // W1-T7095: candidates for the host-memory demand row, read BEFORE this pass reserves its own spawning heads.
   const demandCandidates = openPrs.filter((pr) => !lightPassReservedHeads.has(lightPassHeadKey(pr)));
   // W1-T7955: the heads an OVERLAPPING pass already holds, keyed by head (`<pr>@<head>`), never by PR number
@@ -39781,7 +39786,14 @@ function planLaneEvidencePending(pr: OpenPrView): boolean {
     (read.planOnly === undefined || read.planOnly === "unread");
 }
 
-/** Likely filings retry missing head evidence on a later pass. Ordinary code retains its one-read budget. */
+/** How long one pass waits for unread head diffs before it admits reviews without them. A read answers in seconds (3.5 s
+ *  measured 2026-10-06); overlapping passes share it, so without a limit one slow read held every pass's reviews. On 2026-12-21
+ *  passes sat in review selection for 535 to 885 s, two of them at once. */
+export const PLAN_LANE_DIFF_WAIT_MS = 5_000;
+
+/** Likely filings retry missing head evidence on a later pass. Ordinary code retains its one-read budget. A read still
+ *  running after {@link PLAN_LANE_DIFF_WAIT_MS} goes on without the pass: a likely filing waits for it, and any other head is
+ *  admitted as it is when the read fails. */
 export async function resolveUnreadPlanLanes(
   openPrs: readonly OpenPrView[],
   deps: Pick<SweepDeps, "readPrHeadDiff"> & Partial<Pick<SweepDeps, "runId" | "ledgerPath" | "appendLine" | "dryRun">>,
@@ -39829,7 +39841,10 @@ export async function resolveUnreadPlanLanes(
     });
     return work;
   });
-  await Promise.all(reads);
+  if (reads.length === 0) return;
+  let limit: ReturnType<typeof setTimeout> | undefined;
+  await Promise.race([Promise.all(reads), new Promise<void>((resolve) => { limit = setTimeout(resolve, PLAN_LANE_DIFF_WAIT_MS); })]);
+  clearTimeout(limit);
 }
 
 /** The evidence row for an unread head diff: what failed, and the lane the PR kept because of it. */
