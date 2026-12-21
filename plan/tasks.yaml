@@ -13633,7 +13633,19 @@
     it pre-dispatch. Rewritten to the pure-path form, which lint-passes AND executes the whole file, plus one grep
     proof for the literal-removal invariant. The per-criterion detail the old proof sentences carried is preserved
     verbatim in each `claim` above and in `design` — the proof names the OBSERVABLE, the claim states what it must
-    show."
+    show.
+
+    RETIRED (completed read-only diagnosis): the base re-run timeout is the head's policy proofTimeoutMs,
+    not a separate value, and ci-parity.ts holds none.
+
+    (BaseRerunSharesHeadProofTimeout) The base re-run is bounded by the same policy field as the head
+    (executeCliProof reads checkProofTimeoutMs for both sides), so no separate base timeout exists to tune.
+
+    (CiParityHoldsNoBaseRerunTimeout) ci-parity.ts holds no base re-run timeout because it runs no proof,
+    so the research's named file is not where this timeout lives.
+
+    (BaseTimeoutDegradesToCouldNotExecute) A base re-run that hits the timeout degrades to COULD NOT EXECUTE
+    and never reads as discrimination."
 
 - id: W1-T256
   title: "blocked_review fix rung heals body-coverage blocks — the re-review judges the FRESH PR BODY the worker was told to substantiate, not its own chat text (the #754 stall)"
