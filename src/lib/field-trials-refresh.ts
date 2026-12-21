@@ -1,9 +1,12 @@
+import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { closeSync, constants, fstatSync, openSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { dirname, isAbsolute, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { appendLedger } from "./ledger.js";
 import { ghIssueGateway, tryEscalate, type IssueGateway } from "./escalate.js";
 import type { SiteImportOutcome } from "./field-trials-site-import.js";
+import { planSiteAggregateRefresh, type SiteAggregateOutcome } from "./field-trials-site-aggregates.js";
 
 export const REFRESH_STEPS = ["routing-review", "case-files", "snapshot"] as const;
 export interface RefreshStep {
@@ -21,6 +24,8 @@ export interface FieldTrialsRefresh {
   alerts: Partial<Record<RefreshStep["name"], string>>;
   alertErrors: string[];
   siteImport?: SiteImportOutcome;
+  siteAggregates?: SiteAggregateOutcome;
+  siteAggregatesCompletedWeek?: string;
 }
 
 export function parseRefreshSteps(values: readonly string[], recordOnly: boolean): RefreshStep[] {
@@ -61,15 +66,81 @@ export function refreshSection(steps: readonly RefreshStep[], scriptBlob: string
     alerts: {}, alertErrors: [] };
 }
 
+interface WeeklySitePaths { checkoutRoot: string; siteLedger: string; consoleLedger: string }
+interface WeeklySiteRefresh {
+  paths?: WeeklySitePaths;
+  run?: typeof runWeeklySiteRefresh;
+}
+
+function readWeeklySitePaths(outDir: string): WeeklySitePaths | undefined {
+  const path = join(outDir, "weekly-site-input");
+  let file: number;
+  try {
+    file = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw error;
+  }
+  let text: string;
+  try {
+    unlinkSync(path);
+    const stat = fstatSync(file);
+    if (!stat.isFile() || stat.uid !== process.getuid?.() || (stat.mode & 0o077) !== 0) {
+      throw new Error("weekly site inputs must be a private file owned by the refresh user");
+    }
+    text = readFileSync(file, "utf8");
+  } finally {
+    closeSync(file);
+  }
+  const [checkoutRoot, siteLedger, consoleLedger, ...extra] = text.trimEnd().split("\n");
+  if (!checkoutRoot || !siteLedger || !consoleLedger || extra.length > 0
+    || ![checkoutRoot, siteLedger, consoleLedger].every(isAbsolute)) {
+    throw new Error("weekly site refresh requires absolute checkout and peer ledger paths");
+  }
+  return { checkoutRoot, siteLedger, consoleLedger };
+}
+
+// Keep the recorder synchronous for its existing callers. The child owns the long-running site
+// pass and returns its outcome before this process records the single refresh row.
+function runWeeklySiteRefresh(input: WeeklySitePaths & { week: string; nowIso: string; coreLedger: string }): SiteAggregateOutcome {
+  const entry = fileURLToPath(new URL("./field-trials-site-aggregates.ts", import.meta.url));
+  const run = spawnSync(process.execPath,
+    ["--import", "tsx", entry, input.nowIso, input.checkoutRoot, input.coreLedger, input.siteLedger, input.consoleLedger],
+    { encoding: "utf8", timeout: 45 * 60_000 });
+  if (run.status !== 0) throw new Error(run.error?.message ?? (run.stderr.trim() || `weekly site refresh exited ${run.status}`));
+  const outcome = JSON.parse(run.stdout) as SiteAggregateOutcome;
+  if (outcome.week !== input.week) throw new Error("weekly site refresh returned a different week");
+  return outcome;
+}
+
 /** One collector outcome, including failed snapshots; alert delivery never erases the outcome. */
 export function recordFieldTrialsRefresh(input: { outDir: string; ledgerPath: string; asOf: string; scriptBlob: string;
   steps: readonly RefreshStep[]; snapshotAsOf: string | null; priorSnapshotAsOf?: string | null; issues?: IssueGateway;
-  caseFilesFallback?: "previous" | "none"; repo?: string; siteImport?: SiteImportOutcome }): FieldTrialsRefresh {
+  caseFilesFallback?: "previous" | "none"; repo?: string; siteImport?: SiteImportOutcome }, weekly: WeeklySiteRefresh = {}): FieldTrialsRefresh {
   const path = join(input.outDir, "field-trials-refresh-v1.json");
   const { prior, error } = previousRefresh(path);
   const lastGood = prior.lastGoodSnapshotAsOf === undefined ? input.priorSnapshotAsOf ?? null : prior.lastGoodSnapshotAsOf;
   const result = refreshSection(input.steps, input.scriptBlob, input.snapshotAsOf, lastGood);
   if (input.siteImport) result.siteImport = input.siteImport;
+  const completedWeek = prior.siteAggregatesCompletedWeek;
+  if (completedWeek) result.siteAggregatesCompletedWeek = completedWeek;
+  const plan = planSiteAggregateRefresh({ nowIso: input.asOf, completedWeek,
+    snapshotOk: input.snapshotAsOf !== null && input.steps.some(step => step.name === "snapshot" && step.state === "ok") });
+  if (plan) {
+    try {
+      const paths = weekly.paths ?? readWeeklySitePaths(input.outDir);
+      if (paths) {
+        result.siteAggregates = (weekly.run ?? runWeeklySiteRefresh)({
+          ...paths, week: plan.week, nowIso: input.asOf, coreLedger: dirname(input.ledgerPath),
+        });
+        if (result.siteAggregates.state === "staged" || result.siteAggregates.state === "unchanged") {
+          result.siteAggregatesCompletedWeek = plan.week;
+        }
+      }
+    } catch (error) {
+      result.siteAggregates = { state: "write-failed", week: plan.week, reason: error instanceof Error ? error.message : String(error) };
+    }
+  }
   if (error) result.alertErrors.push(error);
   if (result.caseFilesFallback === "previous" && input.caseFilesFallback !== undefined) result.caseFilesFallback = input.caseFilesFallback;
   if (result.state === "ok" && input.snapshotAsOf !== null) result.lastGoodSnapshotAsOf = input.snapshotAsOf;

@@ -32,6 +32,8 @@ import { escalate, renderIssueBody, type IssueGateway } from "../src/lib/escalat
 import { withLiveWritesAllowed } from "../src/lib/live-write-guard.js";
 import { workerTranscript, type WorkerResult } from "../src/lib/worker.js";
 import { consoleCorrectionSubmissionKey, type ConsoleCorrection, type CorrectionEvidence, type CorrectionSymptom } from "#src/lib/console-feedback.js";
+import { gitRepo, GIT_REPO_FIXTURE_IDENTITY } from "#test/helpers/git-repo.js";
+import { writeLedger } from "#test/helpers/ledger-fixture.js";
 // W1-T14998: an escalation files in the host's escalation repository; this suite's gh fixture answers for craigoley/remudero.
 process.env.RMD_ESCALATION_REPOSITORY ??= "craigoley/remudero";
 
@@ -1568,21 +1570,21 @@ test("W1-T4203: a refused triage commit is not re-triaged", async () => {
   // (3) THE WIRING: autoTriageCheck never fires on a refused entry and does again once it is cleared.
   const { autoTriageCheck } = await import("../src/run-task.js");
   const { loadPolicy, policyPath } = await import("../src/lib/policy.js");
-  const { triageCandidateReaders } = await import("../src/lib/auto-triage.js");
-  // Production reads the origin/main feedback view. This PR changes a status in the checkout,
-  // so using checkout candidates here omits the still-new base entry from the refusal list.
-  const readers = await triageCandidateReaders(REPO_ROOT);
-  const candidates = readers.newFeedbackIdsOldestFirst(REPO_ROOT);
-  assert.ok(candidates.length >= 1, "origin/main holds at least one status: new entry to exercise");
   const shipped = loadPolicy(policyPath(REPO_ROOT));
   const policy = { ...shipped, values: { ...shipped.values, autoTriage: { enabled: true, minIntervalMinutes: 1, maxPerDay: 50 } } };
   const root = mkdtempSync(join(tmpdir(), "rmd-triage-refused-"));
   mkdirSync(join(root, "state"), { recursive: true });
   try {
+    const feedback = join(root, "plan", "feedback");
+    mkdirSync(feedback, { recursive: true });
+    const head = "fb-refusal-oldest";
+    const next = "fb-refusal-next";
+    writeFileSync(join(feedback, `${head}.yaml`), `id: ${head}\nts: 2026-01-01T00:00:00Z\nstatus: new\n`);
+    writeFileSync(join(feedback, `${next}.yaml`), `id: ${next}\nts: 2026-01-02T00:00:00Z\nstatus: new\n`);
+    const candidates = [head, next];
     const config = { root, claudeBin: "/bin/true" } as unknown as import("../src/lib/config.js").Config;
     const claimReserver = { mintAnchor: () => "a", attempt: () => "created", claimedIds: () => new Map() } as never;
-    const args = { config, policy, now: new Date(), deferralPending: true, dispatchCount: 1, laneBudget: 1, claimReserver };
-    const [head] = candidates;
+    const args = { config, feedbackRoot: root, policy, now: new Date(), deferralPending: true, dispatchCount: 1, laneBudget: 1, claimReserver };
     const before = await autoTriageCheck({ ...args, readRefusalRows: () => [] });
     assert.equal(before.fire && before.feedbackId, head, "unrefused, the oldest entry fires");
     const allRefused = candidates.map((c, i) => refusal(c, `2026-01-01T00:00:0${i % 10}Z`));
@@ -1590,7 +1592,7 @@ test("W1-T4203: a refused triage commit is not re-triaged", async () => {
     assert.equal(blocked.fire, false, "every candidate refused: nothing fires");
     assert.match(blocked.reason, /refused triage commit/);
     const headOnly = await autoTriageCheck({ ...args, readRefusalRows: () => [refusal(head, "2026-01-01")] });
-    assert.notEqual(headOnly.fire && headOnly.feedbackId, head, "the refused head is passed over");
+    assert.equal(headOnly.fire && headOnly.feedbackId, next, "the refused head is passed over");
     const after = await autoTriageCheck({ ...args, readRefusalRows: () => [refusal(head, "2026-01-01"), cleared(head, "2026-01-02")] });
     assert.equal(after.fire && after.feedbackId, head, "a clearing row makes it eligible again");
     // The DEFAULT read: a real ledger on disk, written through the real append path.
@@ -1605,4 +1607,61 @@ test("W1-T4203: a refused triage commit is not re-triaged", async () => {
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("W1-T14905 the auto-triage pass backs off a repeatedly refused entry and names its check once", async (t) => {
+  const { autoTriageCheck, AUTO_TRIAGE_REFUSAL_SLICE } = await import("#src/run-task.js");
+  const { createEscalationTriageHistoryReader } = await import("#src/lib/sweep.js");
+  const { loadPolicy, policyPath } = await import("#src/lib/policy.js");
+  const shipped = loadPolicy(policyPath(REPO_ROOT));
+  const policy = { ...shipped, values: { ...shipped.values, autoTriage: { enabled: true, minIntervalMinutes: 30, maxPerDay: 50 } } };
+  const repo = gitRepo({ scope: t });
+  const config = { root: repo.dir, claudeBin: "/bin/true" };
+  const head = "fb-refusal-oldest";
+  const next = "fb-refusal-next";
+  const path = `plan/feedback/${head}.yaml`;
+  const headYaml = `id: ${head}\nts: 2026-11-25T00:00:00Z\nstatus: new\n`;
+  mkdirSync(join(repo.dir, "plan", "feedback"), { recursive: true });
+  writeFileSync(join(repo.dir, path), headYaml);
+  writeFileSync(join(repo.dir, "plan", "feedback", `${next}.yaml`), `id: ${next}\nts: 2026-11-25T01:00:00Z\nstatus: new\n`);
+  const start = Date.parse("2026-11-26T00:00:00Z");
+  const at = (minutes: number) => new Date(start + minutes * 60_000);
+  const land = (message: string, minutes: number) => {
+    repo.git("add", "plan/feedback");
+    execFileSync("git", ["-C", repo.dir, "-c", `user.name=${GIT_REPO_FIXTURE_IDENTITY.name}`,
+      "-c", `user.email=${GIT_REPO_FIXTURE_IDENTITY.email}`, "commit", "-qm", message], {
+      env: { ...process.env, GIT_COMMITTER_DATE: at(minutes).toISOString(), GIT_AUTHOR_DATE: at(minutes).toISOString() },
+    });
+    repo.git("update-ref", "refs/remotes/origin/main", "HEAD");
+  };
+  land("seed feedback", -60);
+  const check = "design-invariant-proof";
+  const refusal = (minute: number) => ({
+    step: "triage.relint_refused", task_id: `TRIAGE-${head}`, run_id: `TRIAGE-${head}-${at(minute).getTime()}`,
+    ts: at(minute).toISOString(), checks: [check],
+  });
+  const ledger = writeLedger([refusal(180)], {
+    dir: join(repo.dir, "state"),
+    rotations: [{ at: at(90).toISOString(), rows: [refusal(0), refusal(60)], gz: true }],
+  });
+  const receipts = () => readFileSync(ledger.path, "utf8").trim().split("\n")
+    .map((line) => JSON.parse(line)).filter((row) => row.step === "auto_triage.refusal_repeated");
+  const pass = () => autoTriageCheck({
+    config, feedbackRoot: repo.dir, policy, now: at(210), deferralPending: true, dispatchCount: 1, laneBudget: 1,
+    claimReserver: { mintAnchor: () => "a", attempt: () => "created", holder: () => undefined, drop: () => false,
+      claimedIds: () => new Map() },
+    refusalHistory: createEscalationTriageHistoryReader({ slice: AUTO_TRIAGE_REFUSAL_SLICE }),
+  });
+  const yielded = await pass();
+  assert.equal(yielded.fire && yielded.feedbackId, next);
+  assert.deepEqual(receipts().map(({ feedback, check, since }) => ({ feedback, check, since })),
+    [{ feedback: head, check, since: at(0).toISOString() }]);
+  assert.deepEqual(await pass(), yielded);
+  assert.equal(receipts().length, 1);
+
+  writeFileSync(join(repo.dir, path), headYaml + "raw: edited by the operator\n");
+  land("edit the refused feedback", 200);
+  const retried = await pass();
+  assert.equal(retried.fire && retried.feedbackId, head);
+  assert.equal(receipts().length, 1);
 });

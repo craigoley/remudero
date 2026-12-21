@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
-import { writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import type { Config } from "#src/lib/config.js";
+import { mountsPath } from "#src/lib/mounts.js";
 import { chooseDraftDeployment, type DraftStats } from "#src/lib/draft-routing.js";
 import { seededRandom } from "#src/lib/knowledge-value.js";
 import { withTempDir } from "#src/lib/tmp.js";
@@ -49,6 +50,12 @@ test("test/routing/an-inbox-draft-route-that-never-drafts-clean-is-skipped.test.
     await withTempDir("inbox-route-floor-", async (root) => {
       const settingsFile = join(root, "settings.json");
       writeFileSync(settingsFile, JSON.stringify({ sandbox: { enabled: true, failIfUnavailable: true, allowUnsandboxedCommands: false } }));
+      // W1-T17479 took nano off the live economy row; this fixture table, read from the spawn's cwd, puts it back.
+      const live = readFileSync(mountsPath(REPO_ROOT), "utf8");
+      const fixtureMounts = live.replaceAll("[gpt-oss-120b, gpt-6-luna, claude-haiku-5-5]", `[${good}, ${bad}, gpt-6-luna, claude-haiku-5-5]`);
+      assert.notEqual(fixtureMounts, live, "the fixture must put nano back on the economy rows");
+      mkdirSync(join(root, ".remudero"));
+      writeFileSync(mountsPath(root), fixtureMounts);
       const config = { root, workerHomeRoot: join(root, "worker-homes"), claudeBin: "/unused",
         dailyCapUsd: { normal: 10, squeezed: 10 },
         workerProviders: { enabled: ["cash"], cashEndpoint: "https://fixture.invalid/" } } as Config;
@@ -57,7 +64,7 @@ test("test/routing/an-inbox-draft-route-that-never-drafts-clean-is-skipped.test.
       const savedHome = process.env.HOME;
       process.env.HOME = root;
       try {
-        await spawnWorker({ cwd: REPO_ROOT, permissionMode: "bypassPermissions", settingsFile, config,
+        await spawnWorker({ cwd: root, permissionMode: "bypassPermissions", settingsFile, config,
           prompt: "Draft fixture only.", model: "haiku", effort: "low", mountProvider: "cash", maxTurns: 1, tools: [],
           onSelectionAssignment: () => {},
           routingTrial: { id: "clean-rate-floor", arm: "cash", reason: "fixture", models: [bad, good] },

@@ -11,6 +11,7 @@ import { clockFromMillisFn, systemClock, type Clock } from "./clock.js";
 import type { TaskFileInput } from "./feedback-landing.js";
 import { gardenLedgerBucket, type GardenAction, type GardenCheckout, type GardenerDeps, type GardenSpec } from "./gardener.js";
 import { readMainHistory, type MainCommit } from "./hot-file-gardener.js";
+import { gardenLedgerDigests } from "./gardener-runtime.js";
 import { readLedgerUnionRecordsSync } from "./ledger-union.js";
 import { machineShardLandingRefusal, reparkStaleRuling } from "./machine-filing.js";
 import { grepProofHolds, planCheapFingerprint, planInventory, planShards, productionPlanGardenOps, retirementCandidates, type PlanGardenOps, type PlanInventory, type PlanOpsCatalog, type PlanOpsRead, type ProductionPlanGardenOpsOptions } from "./plan-gardener.js";
@@ -25,7 +26,7 @@ export const BACKLOG_CLASSES: readonly BacklogClass[] = ["place", "retire"];
 export type BacklogDisposition = { kind: "band"; band: 2 | 3 | 4 } | { kind: "retire"; retirement: "closed" | "withdrawn" };
 export interface BacklogEvidence {
   fanout: number;
-  symptoms: Array<{ step: string; recent: number; previousDay: number; earlier: number }>;
+  symptoms: Array<{ step: string; recent: number; previousDay: number }>;
   missingFiles: string[];
   presentFiles: string[];
   missingSymbols: string[];
@@ -55,7 +56,7 @@ export interface BacklogSources {
   repoRoot: string;
   plan: () => PlanInventory;
   /** W1-T5363: called with exactly the steps the examined shards' evidence reads, never unfiltered. */
-  ledger: (steps: readonly string[]) => readonly Record<string, unknown>[];
+  ledger: (steps: readonly string[], now: Date) => readonly Record<string, unknown>[];
   history: (sinceIso: string) => readonly MainCommit[];
   mergedLastDay: () => number;
   clock: Clock;
@@ -178,12 +179,29 @@ export function backlogCitedSteps(task: Task): string[] {
   return [...new Set([...(task.title + "\n" + (task.rationale ?? "")).matchAll(STEP)].map((m) => m[0]!).filter((s) => !s.includes(".ts") && !s.includes(".md")))];
 }
 
-/** W1-T5363: the union read is bounded to the steps the evidence reads. No `sinceTs`: the `earlier`
- * window and the latest class value both reach back without limit, so the oldest window is not finite. */
-export function readBacklogLedgerRecords(stateDir: string, steps: readonly string[], reader: typeof readLedgerUnionRecordsSync = readLedgerUnionRecordsSync): readonly Record<string, unknown>[] {
-  const result = reader(stateDir, { step: steps, refuseIncomplete: true });
+/** Cited symptoms compare two days; the two historical facts keep a fixed durable digest. */
+export function readBacklogLedgerRecords(
+  stateDir: string, steps: readonly string[],
+  reader: typeof readLedgerUnionRecordsSync = readLedgerUnionRecordsSync,
+  now: Date = systemClock.date(),
+): readonly Record<string, unknown>[] {
+  const historical = [BACKLOG_CLASS_VALUE_STEP, PR_OPEN_SATISFIED_BY_MAIN_STEP];
+  const cited = steps.filter((step) => !historical.includes(step));
+  const rows: Record<string, unknown>[] = [];
+  if (cited.length > 0) {
+    const result = reader(stateDir, { step: cited, sinceTs: clockFromMillisFn(() => now.getTime() - 48 * 3_600_000).iso(), refuseIncomplete: true });
+    if (!result.ok) throw new Error(`backlog gardener: incomplete ledger union: ${result.unread.join(", ")}`);
+    rows.push(...result.rows);
+  }
+  const asked = historical.filter((step) => steps.includes(step));
+  if (asked.length === 0) return rows;
+  // One durable digest per asked set, so a pass that reads only satisfied-by-main never rebuilds the full set's digest.
+  const holder = asked.length === historical.length ? "backlog-history" : `backlog-history-${asked.join("+")}`;
+  const digests = gardenLedgerDigests(stateDir, { holder, reducerVersion: "1", steps: asked });
+  const result = reader(stateDir, { step: asked, refuseIncomplete: true, rotationRecords: digests.rotationRecords }, digests.fs);
+  digests.done();
   if (!result.ok) throw new Error(`backlog gardener: incomplete ledger union: ${result.unread.join(", ")}`);
-  return result.rows;
+  return [...rows, ...result.rows];
 }
 
 /**
@@ -237,7 +255,6 @@ export function backlogEvidence(
       step,
       recent: hits.filter((r) => Date.parse(r.ts as string) >= since).length,
       previousDay: hits.filter((r) => Date.parse(r.ts as string) >= previousSince && Date.parse(r.ts as string) < since).length,
-      earlier: hits.filter((r) => Date.parse(r.ts as string) < since).length,
     };
   });
   const files = physicalFiles(task);
@@ -306,7 +323,7 @@ export function backlogInventory(sources: BacklogSources, include: (action: Back
     eligible.length > 0 ? [...new Set([BACKLOG_CLASS_VALUE_STEP, PR_OPEN_SATISFIED_BY_MAIN_STEP, ...eligible.flatMap(({ task }) => backlogCitedSteps(task))])].sort()
     : prioritized.length > 0 ? [PR_OPEN_SATISFIED_BY_MAIN_STEP]
     : [];
-  const rows = steps.length === 0 ? [] : sources.ledger(steps);
+  const rows = steps.length === 0 ? [] : sources.ledger(steps, now);
   const satisfied = sources.satisfiedByMain?.() ?? satisfiedByMainFromRows(rows);
   eligible.push(...prioritized.filter(({ task }) => satisfied.has(task.id)));
   const history = sources.history(clockFromMillisFn(() => now.getTime() - 7 * 24 * 3_600_000).iso());
@@ -336,7 +353,7 @@ export function backlogInventory(sources: BacklogSources, include: (action: Back
 }
 
 function describe(e: BacklogEvidence): string {
-  const symptoms = e.symptoms.length ? e.symptoms.map((s) => `${s.step}: ${s.recent} in trailing day, ${s.earlier} earlier`).join("; ") : "no ledger step cited";
+  const symptoms = e.symptoms.length ? e.symptoms.map((s) => `${s.step}: ${s.recent} in trailing day, ${s.previousDay} in previous day`).join("; ") : "no ledger step cited";
   return `fanout=${e.fanout}; symptoms=${symptoms}; files present=${e.presentFiles.join(", ") || "none"}; missing=${e.missingFiles.join(", ") || "none"}; symbols present=${e.presentSymbols.join(", ") || "none"}; missing=${e.missingSymbols.join(", ") || "none"}; merged surface=${e.overtaken?.sha ?? "none"}; proofs=${e.proofsHold ? "hold" : "not proven"}; satisfied by main=${e.satisfiedByMain ? `${e.satisfiedByMain.branch} changed only ${e.satisfiedByMain.files.join(", ")}` : "no"}; class value=${e.classValue ? `${e.classValue.mean} over ${e.classValue.attempts} attempts` : "unavailable"}${e.heldPrs?.length ? `; held open PRs=${e.heldPrs.map((n) => `#${n}`).join(", ")}` : ""}`;
 }
 
@@ -472,7 +489,7 @@ export function backlogGardenSpec(
   const sourcesFor = (opsRead: PlanOpsRead): BacklogSources => ({
     repoRoot: deps.repoRoot,
     plan: () => planInventory(deps.repoRoot, deps.stateDir, opsRead),
-    ledger: (steps) => readBacklogLedgerRecords(deps.stateDir, steps, reader),
+    ledger: (steps, now) => readBacklogLedgerRecords(deps.stateDir, steps, reader, now),
     history: (since) => readMainHistory(deps.repoRoot, since),
     mergedLastDay: () => readMainHistory(deps.repoRoot, clockFromMillisFn(() => clock.now() - 24 * 3_600_000).iso()).filter((c) => /\(#\d+\)$/.test(c.subject)).length,
     clock,

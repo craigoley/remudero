@@ -41,6 +41,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { RMD_TMP_PREFIX } from "../src/lib/tmp.js";
 import { gitRepo } from "./helpers/git-repo.js";
+import { deadHostSwitchEnv } from "#test/setup/no-live-remote.js"; // W1-T14646: host switch seams at dead paths
 
 const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const SCRIPT = join(REPO_ROOT, "deploy", "recycle-container.sh");
@@ -344,7 +345,7 @@ function runRecycleForCapture(opts: {
   const r = spawnSync("bash", [SCRIPT], {
     encoding: "utf8",
     timeout: 60000,
-    env: {
+    env: { ...deadHostSwitchEnv(),
       PATH: `${dir}:${process.env.PATH ?? ""}`,
       HOME: process.env.HOME ?? "/tmp",
       RMD_STATE_DIR: state,

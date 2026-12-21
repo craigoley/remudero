@@ -128,3 +128,15 @@ instances:
     codex_dir: /home/craigoleyagent/.codex
     container_config_dir: /home/craigoleyagent/.config/remudero-container
     image: synthwatcholey0620.azurecr.io/remudero:latest
+  askthebot:
+    repo: askthebot
+    project: remudero
+    github_repo: craigoley/askthebot
+    # W1-T17648 — joins as a shadow instance (operator ask 2026-12-21: "onboard askthebot repo").
+    mode: shadow
+    container_name: remudero-askthebot-daemon
+    state_dir: /mnt/rmd/remudero-askthebot-state
+    claude_dir: /home/craigoleyagent/.claude
+    codex_dir: /home/craigoleyagent/.codex
+    container_config_dir: /home/craigoleyagent/.config/remudero-container
+    image: synthwatcholey0620.azurecr.io/remudero:latest

@@ -78,11 +78,13 @@ function drive(provider: "claude" | "codex", events: unknown[], reviewer?: { rec
   lineage.finish("stream-ended");
   return { receipts, counts: lineage.commandKinds() };
 }
-/** A receipt less its per-stream uuid and its kind: what a reviewer and a non-reviewer run must agree on. */
+/** A receipt less its per-stream uuid and its reviewer-only command fields: what a reviewer and a non-reviewer run must agree on. */
 const withoutStream = (receipts: WorkerToolReceipt[]) => receipts.map((receipt) => {
   const rest: Partial<WorkerToolReceipt> = { ...receipt };
   delete rest.streamId;
   delete rest.commandKind;
+  delete rest.commandDigest; // W1-T14946: the digest and cwd are the other fields a reviewer's command receipt adds
+  delete rest.cwd;
   return rest;
 });
 
@@ -256,9 +258,11 @@ async function reviewOnce(keepReviewer: boolean, pr: number = PR_NUMBER): Promis
       }) };
     }
     spawns.push(args);
-    // The reviewer's own spawn carries the reviewer field; the shadow judge's never does (asserted below).
+    // W1-T14867: the shadow judge is told apart by its Read/Grep/Glob tool surface (W1-T14946 gives it its own reviewer
+    // field, so the field no longer separates the two).
+    const shadowSpawn = JSON.stringify(args.tools) === JSON.stringify(["Read", "Grep", "Glob"]);
     const forwarded: SpawnArgs = { ...args, keychain: { platform: "linux", readCredentialFile: () => "{}" },
-      queryFn: args.reviewer === undefined ? shadowQueryFn : reviewerQueryFn };
+      queryFn: shadowSpawn ? shadowQueryFn : reviewerQueryFn };
     if (!keepReviewer) delete forwarded.reviewer;
     return spawnWorker(forwarded);
   };
@@ -307,13 +311,17 @@ const rowOf = (run: ReviewRun, step: string) => run.ledger.filter((row) => row.s
 const lineageRows = (run: ReviewRun) => run.ledger.filter((row) => row.step === "worker.tool_lineage")
   .map((row) => row.tool_lineage as WorkerToolReceipt);
 
-test("W1-T14037 criterion 1: the review.reviewer row counts each kind of reviewer command call, from the recorded proofs of this head", async () => {
-  const run = await reviewOnce(true);
+/** W1-T17588: the shadow judge is told apart by its Read/Grep/Glob tool surface; since W1-T14946 it carries its own
+ *  reviewer field, so the field cannot separate it from the primary reviewer. */
+const isShadowSpawn = (spawn: SpawnArgs) => JSON.stringify(spawn.tools) === JSON.stringify(["Read", "Grep", "Glob"]);
+
+/** W1-T14037 criterion 1's claims, for a review whether or not its PR samples the shadow judge. */
+function assertReviewerKinds(run: ReviewRun): void {
   assert.equal(run.queried, 1, "the reviewer's query must really be reached");
   const recorded = run.spawns[0]?.reviewer?.recordedProofCommands ?? [];
   assert.ok(recorded.some((proof) => proof.command === "grep" && proof.args.includes(PROOF_PATTERN) && proof.cwd === REPO_ROOT),
     `the reviewer spawn is handed the head's recorded grep proof: ${JSON.stringify(recorded)}`);
-  assert.ok(run.spawns.slice(1).every((spawn) => spawn.reviewer === undefined), "the shadow judge spawn carries no reviewer field");
+  assert.equal(run.spawns.filter((spawn) => !isShadowSpawn(spawn)).length, 1, "only the primary reviewer spawns with the reviewer tools");
   const row = rowOf(run, "review.reviewer");
   assert.ok(row, `a review.reviewer row is written; steps: ${run.ledger.map((r) => r.step).join(",")}`);
   assert.deepEqual(row.command_kinds, { "proof-rerun": 1, "test-run": 1, read: 1 });
@@ -322,6 +330,21 @@ test("W1-T14037 criterion 1: the review.reviewer row counts each kind of reviewe
     `worker.tool_lineage receipts carry the kinds: ${JSON.stringify(kinds)}`);
   const lineageText = JSON.stringify(lineageRows(run));
   for (const fragment of [PROOF_PATTERN, "rev-parse", "some-other.test"]) assert.ok(!lineageText.includes(fragment), fragment);
+}
+
+test("W1-T14037 criterion 1: the review.reviewer row counts each kind of reviewer command call, from the recorded proofs of this head", async () => {
+  assertReviewerKinds(await reviewOnce(true));
+});
+
+test("W1-T17588 criterion 1: with the shadow judge sampled, the reviewer-kind claims still hold and the shadow is told apart by its tools", async () => {
+  // The shadow is sampled by a hash of the PR URL, the head and the decision digest; pick a PR the hash samples.
+  const digest = rowOf(await reviewOnce(true), "review.posted")?.review_decision_digest;
+  assert.equal(typeof digest, "string", "the first review posts its decision digest");
+  let pr = PR_NUMBER + 1;
+  while (!shadowJudgeSampled(`review:${prUrl(pr)}:${HEAD}:${String(digest)}`)) pr++;
+  const run = await reviewOnce(true, pr);
+  assert.ok(run.spawns.some(isShadowSpawn), `positive control: PR ${pr} spawns the shadow judge (spawns: ${run.spawns.length})`);
+  assertReviewerKinds(run);
 });
 
 test("W1-T14037 criterion 2: with and without the reviewer field the verdict, floor, prompt and rmd-review-proofs.json are the same", async () => {

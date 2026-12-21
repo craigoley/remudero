@@ -14,6 +14,7 @@ import { type FleetFlowDetector, type FleetFlowInput } from "./fleet-flow-detect
 import { evaluateForeignPauseDetectors, FOREIGN_PAUSE_DETECTOR_ID, foreignPauseDetector } from "./foreign-pause-detector.js";
 import { evaluateIdleCapacityDetectors, idleCapacityDetector } from "./idle-capacity-detector.js";
 import { evaluateStrandedTaskDetectors, STRANDED_TASK_DETECTOR_ID, strandedTaskDetector } from "./stranded-task-detector.js";
+import { sweepStageRegressionDetector } from "./sweep-stage-regression-detector.js";
 import { assertInstanceRegistryRuntimeCurrent, runtimeInstanceRegistryText, runtimeInstanceRegistryInstanceName, InstanceRegistryRuntimeError } from "./instance-registry-selection.js";
 import { parseInstanceRegistry, type RegistryInstance } from "./instance-registry.js";
 import { observeSelectedRegistrySync, selectedRegistryObserverInContext } from "./selected-registry-consumers.js";
@@ -29,6 +30,7 @@ import { createHash } from "node:crypto";
 import {
   INCIDENT_TEMPLATE_REFUSAL_REASONS,
   isPublishableIncidentFingerprint,
+  incidentTemplateFingerprint,
   laneOwnedIncidentTemplateId,
   renderIncidentPublication,
   resolveIncidentTemplate,
@@ -51,7 +53,9 @@ import {
 export type { IncidentEvidence } from "./sre-runbooks.js";
 
 /** Individual flow detectors register here when their own tasks land. */
-export const SRE_LANE_DETECTORS: readonly FleetFlowDetector[] = [idleCapacityDetector(), strandedTaskDetector(), foreignPauseDetector()];
+export const SRE_LANE_DETECTORS: readonly FleetFlowDetector[] = [
+  idleCapacityDetector(), strandedTaskDetector(), foreignPauseDetector(), sweepStageRegressionDetector(),
+];
 
 /**
  * lib/sre-lane.ts (W1-T4385) — the SRE gardener's phase 3, in its OWN lane, not inside the core
@@ -80,9 +84,10 @@ export const SRE_LANE_DETECTORS: readonly FleetFlowDetector[] = [idleCapacityDet
  * (incident-templates.ts) before it is aggregated, handed to a runbook or published. An unresolved
  * one is refused and counted once per input across passes ({@link admitTemplatedEvents}); the filed
  * body is the template's literal plus named safe fields ({@link renderIncidentPublication}), never a
- * ledgered message, name or route. Producers that write no template id stay refused until converted:
- * ci-incidents.ts (test_failure/flake), cost-anomaly.ts (anomaly) and incident-invariants.ts, and any
- * legacy `incident.event` row. This lane's own flow and intervention producers are bound by kind.
+ * ledgered message, name or route. W1-T14647: every in-process producer now writes a source-literal
+ * template id (ci-incidents.ts, cost-anomaly.ts, incident-invariants.ts, sweep.ts and this lane's own
+ * flow/intervention producers); a legacy `incident.event` row with none stays refused. A row of a
+ * `groupedByTemplate` template is grouped under its template's fingerprint, never its producer's.
  */
 
 // ── evidence ──────────────────────────────────────────────────────────────────────────────────
@@ -494,27 +499,32 @@ export function admitTemplatedEvents(
   input: { stateDir: string; nowMs: number; log: SreLaneInput["log"]; readRefusalRows?: SreLaneInput["readRefusalRows"] },
 ): TemplateAdmission {
   const zero = () => Object.fromEntries(INCIDENT_TEMPLATE_REFUSAL_REASONS.map((r) => [r, 0])) as Record<IncidentTemplateRefusalReason, number>;
+  // W1-T14647: a row an in-process producer templated (groupedByTemplate) keeps its own fingerprint for that producer's
+  // other readers; this lane groups it under the template's, AFTER the template resolved. Every other row (HTTP ingest,
+  // whose fingerprint already is the template's, and this lane's own flow/intervention rows) groups by its own, as before.
   const resolutions = events.map((event) => {
     const templateId = event.templateId !== undefined ? event.templateId : laneOwnedIncidentTemplateId(event.source, event.kind);
     const resolved = resolveIncidentTemplate({ templateId, kind: event.kind, source: event.source });
-    return resolved.ok && !isPublishableIncidentFingerprint(event.fingerprint) ? { ok: false as const, reason: "malformed" as const } : resolved;
+    if (!resolved.ok) return resolved;
+    const group = event.templateId !== undefined && resolved.template.groupedByTemplate
+      ? incidentTemplateFingerprint(resolved.template, event.kind) : event.fingerprint;
+    return isPublishableIncidentFingerprint(group) ? { ...resolved, group } : { ok: false as const, reason: "malformed" as const };
   });
   const templatesOf = new Map<string, Set<string>>();
-  events.forEach((event, i) => {
-    const resolved = resolutions[i];
-    if (resolved.ok) templatesOf.set(event.fingerprint, (templatesOf.get(event.fingerprint) ?? new Set()).add(resolved.template.id));
-  });
+  for (const resolved of resolutions) {
+    if (resolved.ok) templatesOf.set(resolved.group, (templatesOf.get(resolved.group) ?? new Set()).add(resolved.template.id));
+  }
   const admitted = new Map<string, AdmittedIncident>();
   const eligible: IncidentLedgerEvent[] = [];
   const refusals: Array<{ event: IncidentLedgerEvent; reason: IncidentTemplateRefusalReason }> = [];
   events.forEach((event, i) => {
     const resolved = resolutions[i];
     if (!resolved.ok) return void refusals.push({ event, reason: resolved.reason });
-    if (templatesOf.get(event.fingerprint)!.size > 1) return void refusals.push({ event, reason: "mismatched" });
-    const bound = admitted.get(event.fingerprint) ?? { template: resolved.template, sources: new Set<string>() };
+    if (templatesOf.get(resolved.group)!.size > 1) return void refusals.push({ event, reason: "mismatched" });
+    const bound = admitted.get(resolved.group) ?? { template: resolved.template, sources: new Set<string>() };
     if (event.source !== undefined) bound.sources.add(event.source);
-    admitted.set(event.fingerprint, bound);
-    eligible.push(event);
+    admitted.set(resolved.group, bound);
+    eligible.push(resolved.group === event.fingerprint ? event : { ...event, fingerprint: resolved.group });
   });
   const refused = zero();
   for (const { reason } of refusals) refused[reason] += 1;

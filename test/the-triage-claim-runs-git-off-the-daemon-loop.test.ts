@@ -2,16 +2,16 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { join } from "node:path";
 import { test } from "node:test";
+import { REPO_ROOT } from "#test/helpers/repo-root.js";
 // Namespace imports: this file must LOAD on a base without the awaited symbols, so each proof
 // fails there on its own assertion rather than on a missing export.
 import * as triageLib from "../src/lib/auto-triage.js";
 import * as claimLib from "../src/lib/dispatch-claim.js";
 import * as runTaskMod from "../src/run-task.js";
 import type { Config } from "../src/lib/config.js";
-const { claimTriage, gitTriageClaimReserver, newFeedbackIdsOldestFirst, triageClaimRef } = triageLib;
+const { claimTriage, gitTriageClaimReserver, triageClaimRef } = triageLib;
 const { triageClaimReserverFor } = runTaskMod;
 const gitTriageClaimReserverAsync: typeof triageLib.gitTriageClaimReserverAsync = (...a) => triageLib.gitTriageClaimReserverAsync(...a);
 const triageClaimReserverAsyncFor: typeof runTaskMod.triageClaimReserverAsyncFor = (...a) => runTaskMod.triageClaimReserverAsyncFor(...a);
@@ -182,10 +182,8 @@ test("a failed triage anchor mint is refused as unreachable, names the failure, 
 });
 
 test("the auto-triage pass sweeps the claim namespace through awaited git, keeping a timer firing", async () => {
-  const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
-  const candidates = newFeedbackIdsOldestFirst(repoRoot);
-  assert.ok(candidates.length >= 2, `this proof needs two status:new feedback entries in the checkout (${candidates.length})`);
-  const [head] = candidates;
+  const head = "fb-claim-oldest";
+  const next = "fb-claim-next";
   const root = mkdtempSync(join(tmpdir(), "rmd-triage-sweep-root-"));
   mkdirSync(join(root, "state"), { recursive: true });
   mkdirSync(join(root, "repos"), { recursive: true });
@@ -193,18 +191,23 @@ test("the auto-triage pass sweeps the claim namespace through awaited git, keepi
   const f = originAndWork();
   symlinkSync(f.work.dir, join(root, "repos", "sweep-repo"));
   try {
+    const feedback = join(root, "plan", "feedback");
+    mkdirSync(feedback, { recursive: true });
+    writeFileSync(join(feedback, `${head}.yaml`), `id: ${head}\nts: 2026-10-01T00:00:00Z\nstatus: new\n`);
+    writeFileSync(join(feedback, `${next}.yaml`), `id: ${next}\nts: 2026-10-02T00:00:00Z\nstatus: new\n`);
     // A LIVE claim on the head (claimed now, so it is inside the liveness window): the pass must skip it.
     const tree = f.work.git("hash-object", "-t", "tree", "/dev/null").trim();
     const held = f.work.git("commit-tree", tree, "-m", `rmd-triage claim 7@elsewhere ${new Date().toISOString()}`).trim();
     f.work.git("push", "--quiet", "origin", `${held}:${triageClaimRef(head)}`);
     const { loadPolicy, policyPath } = await import("../src/lib/policy.js");
-    const shipped = loadPolicy(policyPath(repoRoot));
+    const shipped = loadPolicy(policyPath(REPO_ROOT));
     const policy = { ...shipped, values: { ...shipped.values, autoTriage: { enabled: true, minIntervalMinutes: 1, maxPerDay: 50 } } };
     const config = { root, claudeBin: "/bin/true" } as unknown as Config;
     const { value, ticks } = await withSlowGit(0.3, () =>
       ticksWhile(async () =>
         runTaskMod.autoTriageCheck({
           config,
+          feedbackRoot: root,
           policy,
           ratifications: new Map(),
           now: new Date(),
@@ -218,7 +221,7 @@ test("the auto-triage pass sweeps the claim namespace through awaited git, keepi
       ),
     );
     assert.equal(value.fire, true, value.reason);
-    assert.notEqual(value.fire && value.feedbackId, head, "the live-held head is passed over: the sweep read the real origin");
+    assert.equal(value.feedbackId, next, "the live-held head is passed over: the sweep read the real origin");
     assert.ok(ticks >= 3, `the loop must keep servicing timers during the sweep's git calls (ticked ${ticks})`);
     assert.equal(f.origin.git("rev-parse", triageClaimRef(head)).trim(), held, "a live claim is never dropped");
   } finally {
