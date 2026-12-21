@@ -1,4 +1,23 @@
 # Remudero — plan/tasks.yaml (schema v1)
+# W1-T15971 amendment — W1-T10249 historical failure:
+# Located on origin/main: 28a75e5ee33aaf9796d0a917c2be93f407598146 (#21591), whose
+# commit body carries Remudero-Task: W1-T10249. The task record is absent here;
+# b822464f4f65a3885152cbf40c399d13d1a48f79 records its move to the ops catalog.
+# Reported-against head: 237683f736b896b2116c0931054e48eb9755cfc0.
+# Reproducible failure: EEXIST (file already exists, symlink) in flattenChildCoverage().
+# Single producing file at that head: test/setup/tmp-hygiene.ts:427-469. It removes
+# childDir at line 454, then tries to symlink it at line 455. A late Node V8 coverage
+# writer recreates that directory between the operations; the fifth collision throws
+# at line 459. The exit handler in the same file (515-524) sets process.exitCode = 1.
+# Focused replay: extract that head's coverage constants, redirectChildCoverage() and
+# flattenChildCoverage() (385-469), retaining their filesystem defaults, and run the
+# committed regression below against those helpers. Its symlink hook schedules real
+# Node V8 reports at each handoff; no error or report bytes are fabricated.
+# Regression: test/console-api/views/check-test-test-every-view-body-matches-its-schema-test-ts-flaky.test.ts
+# Replay result: # tests 1, # pass 0, # fail 1; code EEXIST after five link attempts.
+# Control: the same regression with checkout helpers at 7dfa731cd3f0e0d6ee64b89d5e0f497ac3d3de36
+# reports # tests 1, # pass 1, # fail 0. This is a focused helper replay, not a full
+# historical-tree suite run; the schema assertions themselves are not the failure.
 # ratification-candidate: W1-T5071 — proof-debt:W1-T5071, 2026-10-14 proposal (W1-T9485).
 # The matching candidate is recorded in MASTER-PLAN.md's Banked queue.
 # After operator approval, follow ratification-audit: W1-T9485 there before completing the mapping.
