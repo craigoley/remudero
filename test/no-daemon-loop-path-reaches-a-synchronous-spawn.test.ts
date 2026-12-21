@@ -262,12 +262,16 @@ const SYNC_SPAWN_LOOP_BASELINE: Readonly<Record<string, number>> = {
   writePrBodyRest: 1,
 };
 
-/** W1-T12753: loop-reachable functions that still scan the ledger synchronously (readLedgerUnionRecordsSync,
- *  ledgerRowsForSync, readLedgerLines), with the count recorded at build time (2026-11-15, on c602c5cea). Exact,
+/** W1-T12753: loop-reachable functions that still scan the ledger synchronously, including W1-T13416's
+ *  raw-lines reader, zlib (including the installed nodeGunzipSync alias), and handed-over readers.
+ *  Measured on ff7316ef6f: 137 names / 186 sites, up from 88 / 128; no old row lowered. Exact,
  *  like the table above: a new name or a higher count fails, and a converter lowers its row in the same PR. */
 const SYNC_LEDGER_SCAN_LOOP_BASELINE: Readonly<Record<string, number>> = {
   armIfVerdictPermitsAsync: 1,
   assertConfiguredMergeUnheld: 1,
+  backlogGardenSpec: 1,
+  buildBaseReproductionProbe: 1,
+  buildCreditCandidates: 1,
   buildHeadroomRecoveryCandidates: 1,
   buildInboxDraftHook: 1,
   buildMainHealthRung: 6,
@@ -275,15 +279,24 @@ const SYNC_LEDGER_SCAN_LOOP_BASELINE: Readonly<Record<string, number>> = {
   buildRedesignSources: 1,
   buildSweepEffects: 10,
   buildSweepLightHook: 2,
+  claimLedgerText: 1,
   closeRecoveredEscalation: 1,
+  compactWindow: 1,
+  compareSnapshot: 1,
+  computeBoardSnapshot: 1,
   createIncrementalLedgerUnion: 2,
+  createLedgerProjector: 1,
   createLiveLedgerTail: 3,
+  createRepoLedgerIndex: 1,
+  createTickReadProducer: 1,
   daemonBreakerRunbookHost: 1,
   daemonCommand: 3,
   daemonCrashSentinel: 2,
   daemonDefaultBuildSweepHook: 1,
   daemonEvidenceCoverageInput: 1,
+  decompressedSizeOf: 1,
   depReviewCommand: 1,
+  deriveStatus: 1,
   disposeDisarm: 1,
   escalateCircuitBreak: 1,
   escalateCrashLoop: 1,
@@ -299,61 +312,219 @@ const SYNC_LEDGER_SCAN_LOOP_BASELINE: Readonly<Record<string, number>> = {
   fixCommand: 2,
   fixRoundClaimEnded: 1,
   inboxCommand: 1,
+  inflateAt: 1,
   judgeDispatchBreak: 1,
   ledgerClassTier: 1,
+  ledgerRotationDigests: 1,
+  lightPassHeadContractRefresh: 1,
+  looseObject: 1,
+  measurementCadenceDigestUnion: 1,
   memoryReadTrackerFor: 1,
   mergeAtListHead: 1,
   observeAdmissionFlow: 1,
   openPrViewSteps: 1,
+  planTaskMovePorts: 1,
+  pollAlerts: 1,
   probeOpenPrMerges: 1,
   productionGardenerOverseerPorts: 2,
   productionIssueRevalidationPorts: 1,
   productionMachineFilingJudgePorts: 2,
-  productionMechanicalPort: 1,
+  productionMechanicalPort: 2,
   productionOpportunityOutcomePorts: 1,
+  projectPlan: 1,
   queueGovernorGateFor: 1,
+  readBacklogLedgerRecords: 1,
+  readCiFrictionLedgerRecords: 1,
+  readCompactionBody: 1,
+  readConfigGardenLedgerRows: 1,
+  readDigestWindow: 1,
   readDocketLedgerCorpus: 1,
   readFixRoundArchiveRows: 1,
   readFlakeIncidentRows: 1,
   readFlowLedger: 2,
   readLadderRecords: 1,
   readLedgerUnionBounded: 2,
+  readLedgerUnionRawLinesSync: 1,
   readLedgerUnionRecordsMemoized: 1,
+  readLedgerUnionRecordsSync: 2,
   readLiveLedgerRecords: 1,
+  readLunaBuildCanaryRows: 1,
+  readMeasuredLearningOutcomes: 1,
   readMergeCreditedTaskIds: 2,
   readMergeCreditedTaskIdsAsync: 1,
+  readOnlyInspectionCommand: 1,
   readOperatorAgentUnion: 1,
   readRestartHistoryLines: 1,
+  readReviewReplayLedger: 1,
+  readRunChildModeUnion: 1,
   readSelectorShadowObservations: 1,
   readTargetExecution: 1,
   readTestGardenFlakeRows: 1,
+  realArchiveFs: 1,
   realArmDeps: 1,
+  realDigestFs: 1,
+  realFs: 2,
+  realLedgerFs: 1,
+  realLedgerKeyManifestFs: 1,
   reapBranchesSteps: 1,
+  reappendLostReviewPosted: 2,
   receiptOrphanedAssignments: 1,
   recordRoutingExperimentResults: 1,
   recordWorkerProvidersAtStart: 1,
   registryThreadItems: 1,
   releaseBreaker: 1,
   reportSilentHostLocks: 1,
+  resolveLedgerUnion: 1,
   reviewCommand: 1,
-  runDaemon: 2,
+  rowsToRecarry: 1,
+  runAlertLane: 1,
+  runDaemon: 7,
   runDeploymentBakeoff: 1,
   runDigestCadenceReport: 1,
   runFixRung: 12,
+  runPostFixReverification: 1,
   runReview: 1,
   runTaskBody: 2,
   runWorkerStallDetectorRung: 1,
+  scoutGardenSpec: 1,
+  settleRunChildBacklog: 1,
   stageSkillLifecycleForAction: 1,
   staleBodyFindingsForTick: 1,
+  statusLedgerUnionFsDeps: 1,
   terminalKeysInArchives: 1,
   terminalUncreditableHeads: 1,
   triageClaimSweepForPass: 1,
   triageCommandLocked: 1,
   updatedForWorkflowFromLedger: 1,
   verifyStalledTask: 1,
+  windowedRows: 1,
   withRequeueReceipts: 1,
   withdrawArmIfVerdictRefuses: 1,
   withheldReviewsSince: 1,
+  writeArchive: 1,
+  zipEntryData: 1,
+  zipTextMembers: 1,
+};
+
+/** W1-T13416: whole-corpus union callers, 97 names / 116 sites measured on ff7316ef6f.
+ *  Forwarding wrappers: resolveLedgerUnion, readLedgerUnionRecordsMemoized, readOperatorAgentUnion.
+ *  Direct-read wrappers, derived from their bodies by wholeCorpusCounter:
+ *  auditRuntimeAdoption, buildInboxDraftHook, buildSweepEffects, consequenceRows, contextRows,
+ *  contradictoryPrior, createFollowUpHistoryReader, createIncidentsView, createIncrementalLedgerUnion,
+ *  createLatestMeasurementReader, createNowView, emergencyStopRows, latestMeasurementDetail,
+ *  ledgerClassTier, ledgerGrepCommand, ledgerRowsOver, measureFeedbackAge, measurementCadenceDigestUnion,
+ *  mineAutonomyLedgerLines, mineVerdictRows, observeAdmissionFlow, panelLedgerRows,
+ *  primaryShadowOperatorChannel, productionOpportunityOutcomePorts, proposedRequestDigest, readActionRows,
+ *  readDelegationProfiles, readDispatchHistory, readExperimentRows, readFixRoundArchiveRows, readFlowLedger,
+ *  readFollowUpHistory, readHumanHandoffs, readIntentPlanStates, readLadderRecords, readLockedSkillDraftLedger,
+ *  readMergeCreditedTaskIdsAsync, readOperatorAgentUnionAsync, readOperatorPreferenceStates,
+ *  readProgressWatchdogDrainRows, readPromotionRows, readReportedAnomalies, readRetainedHumanReleases,
+ *  readRetroTriggerLedger, readRows, readSelectorShadowObservations, readSettingsRows, readShadowPairRows,
+ *  readStickyReviewerHistory, readTestGardenFlakeRows, reapBranchesCommand, recordRoutingExperimentResults,
+ *  recordWorkerProvidersAtStart, reservationReapJournal, resolveReceiptLedgerLines, resolveReplayLedgerLines,
+ *  rowsWithArchivedVerifyHumanVerdicts, ruleEfficacyReport, runDeploymentBakeoff, runKnowledgeMeasurement,
+ *  settleRunChildBacklog, stageSkillLifecycleForAction, terminalKeysInArchives, triageOutcomesCommand,
+ *  wipeTestSandboxFetchDurations, withdrawLegacyOutcomeOnlyDrafts.
+ *  A literal call with since, sinceTs, maxRotations, rotationWindowMs or selectRotation leaves this
+ *  table when bounded; nonliteral options remain an upper bound. Every row is exact, as above. */
+const WHOLE_CORPUS_LOOP_BASELINE: Readonly<Record<string, number>> = {
+  accumulateSelectorShadow: 1,
+  buildDaemonInboxDraftHook: 1,
+  buildEscalationTriageRuntime: 2,
+  buildInboxDraftHook: 1,
+  buildMeasurementCadenceDaemonHooks: 1,
+  buildSweepEffects: 2,
+  buildSweepHook: 2,
+  compactRotations: 1,
+  conflictRoundHeldHead: 1,
+  consequenceRows: 1,
+  contradictoryPrior: 1,
+  createEscalationTriageHistoryReader: 1,
+  createHostHeadroomPage: 3,
+  createIncrementalLedgerUnion: 1,
+  createLedgerDayRowsReader: 1,
+  createWipeTestEvidenceReader: 1,
+  daemonCommand: 2,
+  decideCashTrial: 1,
+  evaluateForeignPauseDetectors: 1,
+  evaluateIdleCapacityDetectors: 1,
+  evaluateReviewerHealthNow: 2,
+  evaluateStrandedTaskDetectors: 1,
+  findDelegation: 1,
+  fixCommand: 1,
+  fixCommandHost: 1,
+  fixLaneGardenSpec: 1,
+  flakeEvidence: 1,
+  flowGardenSpec: 3,
+  independentFigures: 3,
+  knowledgeGardenSpec: 1,
+  latestConsequenceRows: 1,
+  ledgerClassTier: 1,
+  ledgerGrepCommand: 1,
+  ledgerTaskMergeStates: 1,
+  liveShadowPairPorts: 1,
+  markArchivedApprovals: 1,
+  measurementCadenceDigestUnion: 1,
+  mineAutonomyLedgerLines: 1,
+  mineVerdictRows: 1,
+  mirrorReviewReasons: 1,
+  observeAdmissionFlow: 1,
+  openOpportunityOutcomePorts: 1,
+  pairLiveReview: 1,
+  primaryShadowOperatorChannel: 1,
+  productionOpportunityOutcomePorts: 2,
+  randomisedRecommendationSource: 1,
+  readActionRows: 1,
+  readDelegationProfiles: 1,
+  readDispatchHistory: 1,
+  readFixRoundArchiveRows: 1,
+  readFixRoutingRows: 1,
+  readFlowLedger: 1,
+  readLadderRecords: 1,
+  readLedgerUnionRecordsMemoized: 1,
+  readMergeCreditedTaskIdsAsync: 1,
+  readOnlyInspectionCommand: 1,
+  readOperatorAgentActions: 1,
+  readOperatorAgentUnion: 1,
+  readReportedAnomalies: 1,
+  readRetroTriggerLedger: 1,
+  readRows: 1,
+  readSelectorShadowObservations: 1,
+  readShadowPairRows: 1,
+  readStickyReviewerHistory: 1,
+  readTestGardenFlakeRows: 1,
+  recentRows: 1,
+  reclaimSilentDispatchClaim: 1,
+  reconcileManagedImprovementEffects: 1,
+  recordRoutingExperimentResults: 1,
+  recordWorkerProvidersAtStart: 1,
+  resolveLedgerUnion: 1,
+  retroTriggerCheck: 1,
+  routeOperatorInterventions: 1,
+  ruleEfficacyReport: 1,
+  runCreditBackfill: 1,
+  runDeploymentBakeoff: 1,
+  runEvidenceCoverageGardener: 1,
+  runFlowGardener: 2,
+  runGardenerOverseer: 1,
+  runKnowledgeMeasurement: 1,
+  runMeasurementCadenceReport: 5,
+  runMeasurementCadenceReportAsync: 1,
+  runPrTerminalReconcile: 1,
+  runPreopenGate: 1,
+  runSweepBakeoff: 1,
+  runSweepPinned: 3,
+  scoreShadowPairs: 1,
+  scoreShadowPairsFromLedger: 1,
+  settleHandoffs: 1,
+  settleRunChildBacklog: 1,
+  stageSkillLifecycleForAction: 1,
+  stuckStatePass: 1,
+  sweepTriageClaims: 1,
+  terminalKeysInArchives: 1,
+  triageRoute: 1,
+  updatePreopenGateAlert: 1,
+  watchDispatchSpawn: 1,
 };
 
 /** A synchronous spawn or block: the node primitives, the sync gh wrappers (`ghJsonAsync`/`ghExecAsync`
@@ -388,18 +559,73 @@ function population(fns: Fn[], count: (fn: Fn) => number = syncSpawnCalls): Map<
 
 /** W1-T12753: a synchronous ledger scan — the whole live file read at once, or a sync union read over the archives.
  *  The async readers (`ledgerRowsFor`, `readLedgerUnionRecords`) do not match: the `(` must follow the name. */
-const SYNC_LEDGER_SCAN_PRIMITIVES = "readLedgerUnionRecordsSync|ledgerRowsForSync|readLedgerLines";
-const SYNC_LEDGER_SCAN_CALL = new RegExp(`\\b(?:${SYNC_LEDGER_SCAN_PRIMITIVES})\\(`, "g");
+const SYNC_LEDGER_SCAN_PRIMITIVES = "readLedgerUnionRecordsSync|readLedgerUnionRawLinesSync|ledgerRowsForSync|readLedgerLines|gunzipSync|gzipSync|inflateSync|deflateSync|inflateRawSync|deflateRawSync|brotliCompressSync|brotliDecompressSync|nodeGunzipSync";
+const SYNC_LEDGER_SCAN_CALL = new RegExp(`\\b(?:${SYNC_LEDGER_SCAN_PRIMITIVES})\\s*\\(`, "g");
+// Keep the spawn literal available to the serve census's parity check, and reuse its handoff shape.
+const SYNC_LEDGER_SCAN_VALUE = new RegExp(SYNC_SPAWN_VALUE.source.replace(
+  "execFileSync|spawnSync|execSync|ghExec|ghExecFile|ghJson|defaultBlockingSleepSync",
+  `(?:[A-Za-z_$][\\w$]*\\.)*(?:${SYNC_LEDGER_SCAN_PRIMITIVES})(?!\\s*[:?=!<>])`,
+), "g");
 
 /** Sync ledger scans in one body; a reader's own definition is not a call site. */
 function syncScanCalls(fn: Fn): number {
-  const defines = new RegExp(`^(?:export\\s+)?function\\s+(?:${SYNC_LEDGER_SCAN_PRIMITIVES})\\(`).test(fn.body) ? 1 : 0;
-  return (fn.body.match(SYNC_LEDGER_SCAN_CALL) ?? []).length - defines;
+  const body = codeOnly(fn.body);
+  const defines = new RegExp(`^(?:export\\s+)?function\\s+(?:${SYNC_LEDGER_SCAN_PRIMITIVES})\\s*\\(`).test(body) ? 1 : 0;
+  return (body.match(SYNC_LEDGER_SCAN_CALL) ?? []).length + (body.match(SYNC_LEDGER_SCAN_VALUE) ?? []).length - defines;
+}
+
+/** Union APIs and the options argument they forward: resolveLedgerUnion forwards argument 4 to the
+ *  raw-lines union; readLedgerUnionRecordsMemoized forwards argument 3 to the synchronous records union.
+ *  readOperatorAgentUnion forwards argument 2. Unknown/nonliteral options stay conservatively whole-corpus.
+ *  ledgerRowsForSync installs selectRotation; readLedgerUnionBounded installs rotationWindowMs, so neither
+ *  is a whole-corpus wrapper. A memo, pattern, step or satisfied predicate is not one of the five bounds. */
+const WHOLE_CORPUS_READERS: Readonly<Record<string, number>> = {
+  readLedgerUnionRecordsSync: 1,
+  readLedgerUnionRawLinesSync: 1,
+  resolveLedgerUnion: 3,
+  readLedgerUnionRecordsMemoized: 2,
+  readOperatorAgentUnion: 1,
+};
+
+/** Split arguments or object members only at their own depth; nested callbacks and options do not
+ *  supply the outer call's bound. Input is codeOnly, so strings cannot open delimiters. */
+function splitAtOwnDepth(text: string): string[] {
+  const parts: string[] = [];
+  let start = 0;
+  let depth = 0;
+  for (let i = 0; i < text.length; i++) {
+    if ("({[".includes(text[i]!)) depth++;
+    else if (")}]".includes(text[i]!)) depth--;
+    else if (text[i] === "," && depth === 0) { parts.push(text.slice(start, i)); start = i + 1; }
+  }
+  parts.push(text.slice(start));
+  return parts;
+}
+
+function wholeCorpusCalls(fn: Fn): number {
+  const body = codeOnly(fn.body);
+  const calls = new RegExp(`\\b(${Object.keys(WHOLE_CORPUS_READERS).join("|")})\\s*\\(`, "g");
+  let count = 0;
+  for (const call of body.matchAll(calls)) {
+    if (/^(?:export\s+)?(?:async\s+)?function\s*$/.test(body.slice(0, call.index))) continue;
+    const start = call.index + call[0].length;
+    let end = start;
+    for (let depth = 1; end < body.length; end++) {
+      if (body[end] === "(") depth++;
+      else if (body[end] === ")" && --depth === 0) break;
+    }
+    const options = splitAtOwnDepth(body.slice(start, end))[WHOLE_CORPUS_READERS[call[1]!]!]?.trim();
+    const bounded = options?.startsWith("{") && options.endsWith("}") &&
+      splitAtOwnDepth(options.slice(1, -1)).some((member) => /^\s*(?:since|sinceTs|maxRotations|rotationWindowMs|selectRotation)\s*(?::|$)/.test(member));
+    if (!bounded) count++;
+  }
+  return count;
 }
 
 /** One exact census: what it counts, the table it is held to, and how its refusals read. */
 interface Census {
   count: (fn: Fn) => number;
+  prepare?: (fns: Fn[]) => (fn: Fn) => number;
   table: string;
   noun: string;
   remedy: string;
@@ -407,6 +633,21 @@ interface Census {
 
 const SPAWN_CENSUS: Census = { count: syncSpawnCalls, table: "SYNC_SPAWN_LOOP_BASELINE", noun: "synchronous spawn call(s)", remedy: "await an async seam instead" };
 const LEDGER_SCAN_CENSUS: Census = { count: syncScanCalls, table: "SYNC_LEDGER_SCAN_LOOP_BASELINE", noun: "synchronous ledger scan(s)", remedy: "await an async ledger reader instead" };
+/** A wrapper is any function making a whole-corpus union read, including a specialised reader such
+ *  as readFlowLedger. Derive this from the same bodies, so bounding its read also retires its callers'
+ *  rows. One wrapper layer: arbitrary transitive callers are reach, not additional reader wrappers. */
+function wholeCorpusCounter(fns: Fn[]): (fn: Fn) => number {
+  const wrappers = new Set(fns.filter((f) => wholeCorpusCalls(f) > 0 && !Object.hasOwn(WHOLE_CORPUS_READERS, f.name)).map((f) => f.name));
+  if (wrappers.size === 0) return wholeCorpusCalls;
+  const calls = new RegExp(`\\b(?:${[...wrappers].map((name) => name.replace(/\$/g, "\\$")).join("|")})\\s*\\(`, "g");
+  return (fn) => {
+    const body = codeOnly(fn.body);
+    const defines = [...body.matchAll(calls)].filter((m) => !/^(?:export\s+)?(?:async\s+)?function\s*$/.test(body.slice(0, m.index)));
+    return wholeCorpusCalls(fn) + defines.length;
+  };
+}
+
+const WHOLE_CORPUS_CENSUS: Census = { count: wholeCorpusCalls, prepare: wholeCorpusCounter, table: "WHOLE_CORPUS_LOOP_BASELINE", noun: "whole-corpus ledger read(s)", remedy: "bound the union read or await an async ledger reader instead" };
 
 /** The file holding SYNC_SPAWN_LOOP_BASELINE, named in every shrink refusal so a converter knows where to edit. */
 const BASELINE_FILE = "test/no-daemon-loop-path-reaches-a-synchronous-spawn.test.ts";
@@ -418,7 +659,7 @@ const BASELINE_FILE = "test/no-daemon-loop-path-reaches-a-synchronous-spawn.test
  *  counts 0. */
 function refusals(fns: Fn[], baseline: Readonly<Record<string, number>>, census: Census = SPAWN_CENSUS): string[] {
   const reach = loopReachable(fns, "daemonCommand");
-  const pop = population(fns, census.count);
+  const pop = population(fns, census.prepare?.(fns) ?? census.count);
   const { table, noun, remedy } = census;
   const names = new Set([...pop.keys()].filter((n) => reach.has(n)));
   for (const n of Object.keys(baseline)) names.add(n);
@@ -437,6 +678,10 @@ function refusals(fns: Fn[], baseline: Readonly<Record<string, number>>, census:
     }
   }
   return out;
+}
+
+function loweredRows(previous: Readonly<Record<string, number>>, next: Readonly<Record<string, number>>): string[] {
+  return Object.keys(previous).filter((name) => !Object.hasOwn(next, name) || next[name]! < previous[name]!);
 }
 
 /** W1-T12791: the functions repairPrMetadata's production plan reader runs, which must await the async git leaf. */
@@ -935,4 +1180,195 @@ test("W1-T12954 criterion 6: the sweep's repair-history read lowers its sync-led
   const sweepNamed = refusals(inSweep, SYNC_LEDGER_SCAN_LOOP_BASELINE, LEDGER_SCAN_CENSUS);
   assert.equal(sweepNamed.length, 1);
   assert.match(sweepNamed[0]!, /^runSweep makes 1 synchronous ledger scan\(s\) and is reachable from the daemon loop/);
+});
+
+test("W1-T13416 criterion 1: raw-lines and synchronous zlib calls count and a new loop scanner is named", () => {
+  const fns = loopCensusFunctions();
+  assert.deepEqual(refusals(fns, SYNC_LEDGER_SCAN_LOOP_BASELINE, LEDGER_SCAN_CENSUS), []);
+  const primitives = ["readLedgerUnionRawLinesSync", "gunzipSync", "gzipSync", "inflateSync", "deflateSync",
+    "brotliCompressSync", "brotliDecompressSync", "nodeGunzipSync", "inflateRawSync", "deflateRawSync"];
+  for (const primitive of primitives) {
+    assert.equal(syncScanCalls({ name: "x", file: "x", body: `${primitive}(input);` }), 1, primitive);
+    const planted: Fn[] = [
+      { name: "daemonCommand", file: "x", body: "newScanner();" },
+      { name: "newScanner", file: "x", body: `fs.${primitive} (input);` },
+    ];
+    assert.deepEqual(refusals(planted, {}, LEDGER_SCAN_CENSUS), [
+      "newScanner makes 1 synchronous ledger scan(s) and is reachable from the daemon loop (daemonCommand), but is not in SYNC_LEDGER_SCAN_LOOP_BASELINE — await an async ledger reader instead",
+    ], primitive);
+  }
+  const pop = population(fns, syncScanCalls);
+  for (const name of ["windowedRows", "resolveLedgerUnion", "readLedgerUnionRawLinesSync", "realLedgerFs", "createLedgerProjector"]) {
+    assert.ok(loopReachable(fns, "daemonCommand").has(name) && pop.get(name)! > 0, `${name} is a real reachable producer`);
+  }
+});
+
+test("W1-T13416 criterion 2: handed-over readers count at the handoff and typeof, strings and comparisons do not", () => {
+  const readers = ["readLedgerUnionRecordsSync", "readLedgerUnionRawLinesSync", "ledgerRowsForSync", "readLedgerLines"];
+  for (const reader of readers) {
+    for (const body of [`function x(read = ${reader}) {}`, `const read = deps.read ?? ${reader};`, `consume(o, ${reader});`,
+      `const deps = { read: ${reader} };`, `const read = deps.read || ${reader};`, `const read = deps.${reader};`]) {
+      assert.equal(syncScanCalls({ name: "x", file: "x", body }), 1, body);
+      assert.deepEqual(refusals([
+        { name: "daemonCommand", file: "x", body: "handoff();" }, { name: "handoff", file: "x", body },
+      ], {}, LEDGER_SCAN_CENSUS), [
+        "handoff makes 1 synchronous ledger scan(s) and is reachable from the daemon loop (daemonCommand), but is not in SYNC_LEDGER_SCAN_LOOP_BASELINE — await an async ledger reader instead",
+      ]);
+    }
+    for (const body of [`type R = typeof ${reader};`, `const text = "${reader}";`, `const text = \`${reader}\`;`,
+      `read === ${reader};`, `read !== ${reader};`, `read <= ${reader};`, `if (${reader} === read) {}`,
+      `const deps = { ${reader}: other };`, `// ${reader}(p)`, `function ${reader}(p) {}`]) {
+      assert.equal(syncScanCalls({ name: reader, file: "x", body }), 0, body);
+    }
+  }
+  const fns = loopCensusFunctions();
+  const reader = fns.find((f) => f.name === "readBacklogLedgerRecords");
+  assert.ok(reader && loopReachable(fns, "daemonCommand").has(reader.name));
+  assert.equal(syncScanCalls(reader), 1, "the production default reader reaches the counter");
+  assert.equal(syncScanCalls({ ...reader, body: reader.body.replace(/readLedgerUnionRecordsSync/g, "readLedgerUnionRecords") }), 0);
+});
+
+test("W1-T13416 criterion 3: whole-corpus callers have an exact table and a new caller is refused by name", () => {
+  const fns = loopCensusFunctions();
+  assert.deepEqual(refusals(fns, WHOLE_CORPUS_LOOP_BASELINE, WHOLE_CORPUS_CENSUS), []);
+  const count = (body: string) => wholeCorpusCalls({ name: "x", file: "x", body });
+  for (const [reader, optionIndex] of Object.entries(WHOLE_CORPUS_READERS)) {
+    const args = Array.from({ length: optionIndex }, () => "input");
+    assert.equal(count(`${reader}(${args.join(", ")});`), 1, `${reader}: no options`);
+    assert.equal(count(`${reader}(${[...args, "opts"].join(", ")});`), 1, `${reader}: nonliteral options`);
+    for (const bound of ["since", "sinceTs", "maxRotations", "rotationWindowMs", "selectRotation"]) {
+      assert.equal(count(`${reader}(${[...args, `{ ${bound}: value }`].join(", ")});`), 0, `${reader}: ${bound}`);
+      assert.equal(count(`${reader}(${[...args, `{ ${bound} }`].join(", ")});`), 0, `${reader}: shorthand ${bound}`);
+      assert.equal(count(`${reader}(${[...args, `{ keep: (row) => test(row, { ${bound}: value }), step: steps }`].join(", ")});`), 1,
+        `${reader}: a nested property is not a bound`);
+    }
+    assert.equal(count(`${reader}(${[...args, "{ pattern, step, satisfied: (seen) => seen.has(step), rotationRecords }"].join(", ")});`), 1);
+    assert.equal(count(`export function ${reader}(input) {}`), 0, "a definition hands nothing over");
+    const planted = fns.map((f) => f.name === "routeAdaptiveLifetimePressure"
+      ? { ...f, body: `${f.body}\n ${reader}(${args.join(", ")});` } : f);
+    const named = refusals(planted, WHOLE_CORPUS_LOOP_BASELINE, WHOLE_CORPUS_CENSUS);
+    assert.ok(named.some((r) => /^routeAdaptiveLifetimePressure makes 1 whole-corpus ledger read\(s\).*not in WHOLE_CORPUS_LOOP_BASELINE/.test(r)), reader);
+  }
+  const viaWrapper = fns.map((f) => f.name === "routeAdaptiveLifetimePressure" ? { ...f, body: `${f.body}\n readFlowLedger(stateDir, since);` } : f);
+  assert.match(refusals(viaWrapper, WHOLE_CORPUS_LOOP_BASELINE, WHOLE_CORPUS_CENSUS).join("\n"), /^routeAdaptiveLifetimePressure makes 1 whole-corpus ledger read\(s\)/);
+  assert.ok(WHOLE_CORPUS_LOOP_BASELINE.readFlowLedger! > 0, "a real unbounded caller holds a row");
+  const bounded = fns.map((f) => f.name === "readFlowLedger" ? { ...f, body: "readLedgerUnionRecordsSync(stateDir, { sinceTs });" } : f);
+  const reach = loopReachable(bounded, "daemonCommand");
+  const lowered = Object.fromEntries([...population(bounded, wholeCorpusCounter(bounded))].filter(([name]) => reach.has(name)));
+  assert.ok(!Object.hasOwn(lowered, "readFlowLedger"), "bounding the wrapper retires its row");
+  assert.equal(lowered.runFlowGardener, WHOLE_CORPUS_LOOP_BASELINE.runFlowGardener! - 1, "its caller loses only that whole-corpus call");
+  assert.deepEqual(refusals(bounded, lowered, WHOLE_CORPUS_CENSUS), [], "bounding the call removes its row in the same change");
+});
+
+test("W1-T13416 criterion 4: measured rows are exact and no build-base row from origin/main is lowered or removed", () => {
+  const fns = loopCensusFunctions();
+  const reach = loopReachable(fns, "daemonCommand");
+  for (const [table, census] of [[SYNC_LEDGER_SCAN_LOOP_BASELINE, LEDGER_SCAN_CENSUS], [WHOLE_CORPUS_LOOP_BASELINE, WHOLE_CORPUS_CENSUS]] as const) {
+    const measured = Object.fromEntries([...population(fns, census.prepare?.(fns) ?? census.count)].filter(([name]) => reach.has(name)));
+    assert.deepEqual(table, measured, `${census.table} starts at today's measured counts`);
+    for (const [name, row] of Object.entries(table)) assert.ok(Number.isInteger(row) && row > 0, name);
+    const [name, row] = Object.entries(table)[0]!;
+    assert.match(refusals(fns, { ...table, [name]: row + 1 }, census).join("\n"), new RegExp(`^${name} makes .* < row ${row + 1}`));
+    assert.match(refusals(fns, { ...table, [name]: row - 1 }, census).join("\n"), new RegExp(`^${name} makes .*above its ${census.table} row`));
+    const { [name]: _removed, ...without } = table;
+    assert.match(refusals(fns, without, census).join("\n"), new RegExp(`^${name} makes .*not in ${census.table}`));
+  }
+  // Preservation fixture copied from origin/main at build base ff7316ef6fa80f1c6f2b55071d61fb8b1c938f55:
+  // 88 names / 128 sites. Frozen evidence avoids depending on a runner's refs or fetch depth.
+  const previous: Readonly<Record<string, number>> = {
+    armIfVerdictPermitsAsync: 1,
+    assertConfiguredMergeUnheld: 1,
+    buildHeadroomRecoveryCandidates: 1,
+    buildInboxDraftHook: 1,
+    buildMainHealthRung: 6,
+    buildQueueJudgeSources: 1,
+    buildRedesignSources: 1,
+    buildSweepEffects: 10,
+    buildSweepLightHook: 2,
+    closeRecoveredEscalation: 1,
+    createIncrementalLedgerUnion: 2,
+    createLiveLedgerTail: 3,
+    daemonBreakerRunbookHost: 1,
+    daemonCommand: 3,
+    daemonCrashSentinel: 2,
+    daemonDefaultBuildSweepHook: 1,
+    daemonEvidenceCoverageInput: 1,
+    depReviewCommand: 1,
+    disposeDisarm: 1,
+    escalateCircuitBreak: 1,
+    escalateCrashLoop: 1,
+    escalateDiskHeadroomBreach: 1,
+    escalateHeadroomParkCeiling: 1,
+    escalateHeadroomReserve: 1,
+    escalatePostReviewStall: 1,
+    escalateQuotaExhaustion: 1,
+    escalateReplayStranded: 1,
+    escalateStarvation: 1,
+    escalateStarvationCleared: 1,
+    evaluateDispatchBreakerDetailed: 1,
+    fixCommand: 2,
+    fixRoundClaimEnded: 1,
+    inboxCommand: 1,
+    judgeDispatchBreak: 1,
+    ledgerClassTier: 1,
+    memoryReadTrackerFor: 1,
+    mergeAtListHead: 1,
+    observeAdmissionFlow: 1,
+    openPrViewSteps: 1,
+    probeOpenPrMerges: 1,
+    productionGardenerOverseerPorts: 2,
+    productionIssueRevalidationPorts: 1,
+    productionMachineFilingJudgePorts: 2,
+    productionMechanicalPort: 1,
+    productionOpportunityOutcomePorts: 1,
+    queueGovernorGateFor: 1,
+    readDocketLedgerCorpus: 1,
+    readFixRoundArchiveRows: 1,
+    readFlakeIncidentRows: 1,
+    readFlowLedger: 2,
+    readLadderRecords: 1,
+    readLedgerUnionBounded: 2,
+    readLedgerUnionRecordsMemoized: 1,
+    readLiveLedgerRecords: 1,
+    readMergeCreditedTaskIds: 2,
+    readMergeCreditedTaskIdsAsync: 1,
+    readOperatorAgentUnion: 1,
+    readRestartHistoryLines: 1,
+    readSelectorShadowObservations: 1,
+    readTargetExecution: 1,
+    readTestGardenFlakeRows: 1,
+    realArmDeps: 1,
+    reapBranchesSteps: 1,
+    receiptOrphanedAssignments: 1,
+    recordRoutingExperimentResults: 1,
+    recordWorkerProvidersAtStart: 1,
+    registryThreadItems: 1,
+    releaseBreaker: 1,
+    reportSilentHostLocks: 1,
+    reviewCommand: 1,
+    runDaemon: 2,
+    runDeploymentBakeoff: 1,
+    runDigestCadenceReport: 1,
+    runFixRung: 12,
+    runReview: 1,
+    runTaskBody: 2,
+    runWorkerStallDetectorRung: 1,
+    stageSkillLifecycleForAction: 1,
+    staleBodyFindingsForTick: 1,
+    terminalKeysInArchives: 1,
+    terminalUncreditableHeads: 1,
+    triageClaimSweepForPass: 1,
+    triageCommandLocked: 1,
+    updatedForWorkflowFromLedger: 1,
+    verifyStalledTask: 1,
+    withRequeueReceipts: 1,
+    withdrawArmIfVerdictRefuses: 1,
+    withheldReviewsSince: 1,
+  };
+  assert.equal(Object.values(previous).reduce((sum, n) => sum + n, 0), 128, "the frozen corpus matches its measured total");
+  assert.deepEqual(loweredRows(previous, SYNC_LEDGER_SCAN_LOOP_BASELINE), [], "every original ledger row is preserved");
+  const first = Object.keys(previous)[0]!;
+  assert.deepEqual(loweredRows(previous, { ...SYNC_LEDGER_SCAN_LOOP_BASELINE, [first]: previous[first]! - 1 }), [first], "a lowered old row fails");
+  const { [first]: _removed, ...without } = SYNC_LEDGER_SCAN_LOOP_BASELINE;
+  assert.deepEqual(loweredRows(previous, without), [first], "a removed old row fails");
 });
