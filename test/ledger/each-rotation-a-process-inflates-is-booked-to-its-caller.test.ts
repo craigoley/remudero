@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { test } from "node:test";
+import { buildSync } from "esbuild";
 import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -91,6 +93,37 @@ test("W1-T17591 criterion 1: each gzip rotation a process inflates is booked to 
       "the next window books only its own inflates");
   } finally {
     sink.restore();
+    cleanup();
+  }
+});
+
+test("W1-T17591 criterion 1: in a keepNames esm bundle, as serve's children run, the inflate is booked to the bundled caller, never unknown", () => {
+  const { dir, gzBytes, bytes, cleanup } = fixture();
+  try {
+    const outfile = join(dir, "read-model-child.mjs");
+    buildSync({
+      stdin: { contents: `
+import { installLedgerRotationReadSink, readLedgerUnionRawLinesSync, readLedgerUnionRecords } from "#src/lib/ledger-union.js";
+const rows = [];
+let now = 0;
+installLedgerRotationReadSink((reads) => rows.push(reads), () => now);
+function bundledSyncCaller() { readLedgerUnionRawLinesSync(process.argv[2], {}); }
+async function bundledTimerCaller() { await new Promise((resolve) => setTimeout(resolve, 1)); await readLedgerUnionRecords(process.argv[2], {}); }
+bundledSyncCaller();
+await bundledTimerCaller();
+now = ${LEDGER_ROTATION_READS_WINDOW_MS};
+bundledSyncCaller();
+console.log(JSON.stringify(rows));
+`, resolveDir: REPO_ROOT, sourcefile: "bundled-rotation-reads-fixture.ts" },
+      outfile, bundle: true, platform: "node", format: "esm", keepNames: true, packages: "external", logLevel: "silent",
+    });
+    const rows = JSON.parse(execFileSync(process.execPath, [outfile, dir], { cwd: REPO_ROOT, env: { ...process.env, NODE_V8_COVERAGE: undefined }, encoding: "utf8" })) as LedgerRotationReads[];
+    assert.equal(rows.length, 1);
+    assert.deepEqual(rows[0]!.sites, [
+      { site: "read-model-child.mjs#bundledSyncCaller", inflates: 2, gzBytes: gzBytes * 2, bytes: bytes * 2 },
+      { site: "read-model-child.mjs#bundledTimerCaller", inflates: 1, gzBytes, bytes },
+    ]);
+  } finally {
     cleanup();
   }
 });

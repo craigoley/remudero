@@ -30,6 +30,8 @@ import {
   type LedgerKeyQuery,
 } from "./ledger-key-manifest.js";
 
+const ROTATION_READ_SPAN_START = stackFrames()[1];
+
 type LedgerExactDedupeOptions = import("./ledger-exact-dedupe.js").LedgerExactDedupeOptions & {
   createLedgerExactDedupe: typeof import("./ledger-exact-dedupe.js").createLedgerExactDedupe;
 };
@@ -139,8 +141,7 @@ export function installLedgerRotationReadSink(sink: LedgerRotationReadSink, cloc
   };
 }
 
-function rotationReadSite(): string | undefined {
-  if (rotationReadSink === undefined) return undefined;
+function stackFrames(): NodeJS.CallSite[] {
   const priorPrepare = Error.prepareStackTrace;
   const priorLimit = Error.stackTraceLimit;
   try {
@@ -148,20 +149,30 @@ function rotationReadSite(): string | undefined {
     Error.prepareStackTrace = (_error, sites) => sites;
     const holder: { stack?: unknown } = {};
     Error.captureStackTrace(holder);
-    const sites = (holder.stack as NodeJS.CallSite[] | undefined) ?? [];
-    const own = sites[0]?.getFileName();
-    const caller = sites.find((site) => {
-      const file = site.getFileName();
-      return typeof file === "string" && file !== own && !file.startsWith("node:");
-    });
-    const file = caller?.getFileName();
-    if (!file) return "unknown";
-    const fn = caller?.getFunctionName();
-    return `${basename(file)}${fn ? `#${fn}` : ""}`;
+    return (holder.stack as NodeJS.CallSite[] | undefined) ?? [];
   } finally {
     Error.prepareStackTrace = priorPrepare;
     Error.stackTraceLimit = priorLimit;
   }
+}
+
+function insideLedgerUnion(site: NodeJS.CallSite): boolean {
+  const start = ROTATION_READ_SPAN_START;
+  const end = ROTATION_READ_SPAN_END;
+  const line = site.getLineNumber() ?? 0;
+  return site.getFileName() === start?.getFileName() && line >= (start?.getLineNumber() ?? 0) && line <= (end?.getLineNumber() ?? Infinity);
+}
+
+function rotationReadSite(): string | undefined {
+  if (rotationReadSink === undefined) return undefined;
+  const caller = stackFrames().find((site) => {
+    const file = site.getFileName();
+    return typeof file === "string" && !file.startsWith("node:") && !insideLedgerUnion(site);
+  });
+  const file = caller?.getFileName();
+  if (!file) return "unknown";
+  const fn = caller?.getFunctionName();
+  return `${basename(file)}${fn ? `#${fn}` : ""}`;
 }
 
 function bookRotationRead(site: string | undefined, gzBytes: number, bytes: number): void {
@@ -2949,3 +2960,5 @@ export function ledgerRowsForSync(
     !(opts.requireArchives && rotations.length === 0);
   return { rows: ok ? read.rows : [], archivesOpened, archivesSkipped: skipped, unindexed, manifestsBuilt: built, unread: [...unread], ok, torn };
 }
+
+const ROTATION_READ_SPAN_END = stackFrames()[1];
