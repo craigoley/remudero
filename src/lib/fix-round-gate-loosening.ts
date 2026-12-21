@@ -16,6 +16,17 @@ const censusMapPath = (path: string) => /^(?:test|scripts)\/.+\.[cm]?[jt]sx?$/.t
 /** Every path {@link gateLooseningRefusal} judges: a gate path, or a test/script file whose census map keys it reads. */
 export const isGateJudgedPath = (path: string): boolean => gatePath(path) || censusMapPath(path);
 
+/** W1-T17632: gate paths a filed task's own `files:` entry never grants. Scanner ignore files, CI workflows and the
+ *  security, merge and review judges keep the required-CI, security and review-PASS gates; a baseline or exemption file
+ *  keeps the operator's yes (W1-T13611). Everything else a filed task declares is the task contract's own grant. */
+const NEVER_DECLARED_GRANT = /(?:^|\/)(?:osv-scanner\.toml|\.semgrepignore|\.gitleaksignore|\.trivyignore)$|^\.github\/|security|secret|code-scanning|merge-queue|ci-gate|^src\/lib\/review\.ts$|baseline|exempt|allow-?list|record-?only/i;
+
+/** W1-T17632: the gate paths a FILED task's declared `files:` grant, read from the task contract the fix round carries.
+ *  A run-unfiled PR's files are its own diff, so callers pass none for it. */
+export function declaredGateGrants(files: readonly string[] | undefined): string[] {
+  return (files ?? []).filter(path => isGateJudgedPath(path) && !NEVER_DECLARED_GRANT.test(path));
+}
+
 export async function readPrConversation(prUrl: string, gh = ghJsonAsync): Promise<PrConversation> {
   try {
     const match = /^https:\/\/github\.com\/([^/]+)\/([^/]+)\/pull\/(\d+)$/.exec(prUrl);
