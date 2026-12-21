@@ -24737,6 +24737,36 @@ export function refusalRecurredAfterRuling(
   return newest?.recurred ? newest.reason : undefined;
 }
 
+/** W1-T17531: when {@link refusalRecurredAfterRuling} names a recurrence at this head, the one further round the run is
+ *  admitted: the newest ruling for the PR at the head is change-approach, no round of the task at the head was briefed
+ *  with its trimmed approach, and no round at the head was already admitted this way. Returns that approach and the
+ *  newest refusal row at the head; undefined when the run stands down. */
+export function refusedTwiceOverride(
+  lines: ReadonlyArray<Record<string, unknown>>,
+  taskId: string | undefined,
+  prNumber: number | undefined,
+  headSha: string,
+): { approach: string; refusal: Record<string, unknown> } | undefined {
+  if (refusalRecurredAfterRuling(lines, taskId, prNumber, headSha) === undefined) return undefined;
+  let ruling: Record<string, unknown> | undefined;
+  let refusal: Record<string, unknown> | undefined;
+  const briefed = new Set<string>();
+  let overridden = false;
+  for (const line of lines) {
+    if (line.head_sha !== headSha) continue;
+    if (line.step === "fix.progress_judged" && line.pr_number === prNumber) ruling = line;
+    else if (line.step === "fix.commit_refused" && line.task_id === taskId && typeof line.reason === "string" &&
+        line.merge_start_failed !== true && line.merge_commit_refused !== true) refusal = line;
+    else if (line.step === "fix.dispatch" && line.task_id === taskId) {
+      if (typeof line.progress_approach === "string") briefed.add(line.progress_approach.trim());
+      if (line.refused_twice_override === true) overridden = true;
+    }
+  }
+  const approach = ruling?.verdict === "change-approach" && typeof ruling.approach === "string" ? ruling.approach.trim() : "";
+  if (overridden || approach === "" || briefed.has(approach) || refusal === undefined) return undefined;
+  return { approach, refusal };
+}
+
 /** W1-T2379 — THE DETACHED-WAIT REGISTRY, module-scoped for the reason {@link inFlightReviewKeys}
  *  is: the ticker awaits the light pass, which awaits every open PR, and `dispatchFix` waits on CI.
  *  NOT FIRE-AND-FORGET, WHICH IS THE WHOLE DIFFICULTY: the dispatch is STARTED and its `acted: true`
