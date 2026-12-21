@@ -186,7 +186,7 @@ const DECLARED: readonly Declared[] = [
       "The first removal is forced to fail under every uid, and teardown restores surviving directory modes.",
   },
   {
-    kind: "chmod", file: "infra/an-owned-tree-with-an-unreadable-folder-is-still-removed.test.ts", key: "0o000", count: 3,
+    kind: "chmod", file: "infra/an-owned-tree-with-an-unreadable-folder-is-still-removed.test.ts", key: "0o000", count: 2,
     reason:
       "W1-T17220: a folder its owner cannot read is the shape under test. The reading open is made to refuse it under " +
       "every uid (EACCES from its mode bits), the first removal is forced to fail, and teardown restores the folder's mode.",

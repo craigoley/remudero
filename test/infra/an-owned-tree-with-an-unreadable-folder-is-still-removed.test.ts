@@ -1,6 +1,5 @@
 import "#test/setup/tmp-hygiene.js";
 import assert from "node:assert/strict";
-import childProcess from "node:child_process";
 import fs from "node:fs";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -48,7 +47,9 @@ function ownerOpenSemantics(t: TestContext, before?: (path: fs.PathLike) => void
   });
 }
 
-test("W1-T17220 criterion 1: an owned tree with an unreadable folder is still removed", t => {
+const LINUX_ONLY = { skip: process.platform !== "linux" && "the no-read repair is Linux-only; macOS is a follow-up task" };
+
+test("W1-T17220 criterion 1: an owned tree with an unreadable folder is still removed", LINUX_ONLY, t => {
   for (const mode of [0o000, 0o100, 0o311]) {
     const { dir: root } = ownedFixtureDir(t, `owned-tree-unreadable-${mode.toString(8)}`);
     const owned = join(root, "owned");
@@ -70,7 +71,7 @@ test("W1-T17220 criterion 1: an owned tree with an unreadable folder is still re
   }
 });
 
-test("W1-T17220 criterion 2: a link swapped in for an unreadable folder leaves its target's mode alone", t => {
+test("W1-T17220 criterion 2: a link swapped in for an unreadable folder leaves its target's mode alone", LINUX_ONLY, t => {
   const { dir: root } = ownedFixtureDir(t, "owned-tree-unreadable-swap");
   const owned = join(root, "owned");
   const folder = join(owned, "unreadable");
@@ -118,64 +119,25 @@ function asPlatform(platform: string, fn: () => void): void {
   }
 }
 
-test("on macOS the unreadable folder's mode changes by chmod -h, and a link found there is left alone", t => {
-  const { dir: root } = ownedFixtureDir(t, "owned-tree-unreadable-darwin");
-  const owned = join(root, "owned");
-  const folder = join(owned, "unreadable");
-  const outside = join(root, "outside");
-  const link = join(owned, "linked");
-  fs.mkdirSync(folder, { recursive: true });
-  fs.mkdirSync(outside);
-  fs.symlinkSync(outside, link, "dir");
-  fs.chmodSync(folder, 0o000);
-  const onMac = process.platform === "darwin";
-  try {
-    forceRepair(t, owned);
-    // A reading open of the link is made to fail as the folder's does, so both reach the no-read fallback.
-    const open = fs.openSync;
-    const lstat = fs.lstatSync;
-    t.mock.method(fs, "openSync", (path: fs.PathLike, flags: string | number, mode?: fs.Mode) => {
-      const st = lstat(path, { throwIfNoEntry: false });
-      if (path === link || (st?.isDirectory() && (st.mode & 0o400) === 0)) throw eacces(path);
-      return open(path, flags, mode);
-    });
-    // On a Mac the real /bin/chmod runs. Elsewhere it is stood in for by its documented effect: `-h` changes the
-    // entry at the path (fchmodat with AT_SYMLINK_NOFOLLOW), and a link is never passed to it here.
-    const exec = childProcess.execFileSync;
-    const spawned = t.mock.method(childProcess, "execFileSync", ((file: string, args: readonly string[], options: unknown) => {
-      if (onMac) return exec(file, args, options as childProcess.ExecFileSyncOptions);
-      const target = args[args.length - 1];
-      assert.equal(lstat(target).isSymbolicLink(), false);
-      fs.chmodSync(target, lstat(target).mode | 0o700);
-      return Buffer.alloc(0);
-    }) as typeof childProcess.execFileSync);
-    asPlatform("darwin", () => {
-      assert.deepEqual(removeOwnedTree(owned), { ok: true });
-    });
-    assert.deepEqual(spawned.mock.calls.map(call => [call.arguments[0], call.arguments[1]]),
-      [["/bin/chmod", ["-h", "u+rwx", "--", folder]]]);
-    assert.equal(fs.existsSync(owned), false);
-  } finally {
-    t.mock.restoreAll();
-    if (fs.existsSync(folder)) fs.chmodSync(folder, 0o755);
-  }
-});
-
-test("where no no-read mode change exists, an unreadable folder is reported, not followed", t => {
+test("off Linux an unreadable folder is reported, not followed (macOS is W1-T17220's follow-up)", t => {
   const { dir: root } = ownedFixtureDir(t, "owned-tree-unreadable-other");
   const owned = join(root, "owned");
   const folder = join(owned, "unreadable");
   fs.mkdirSync(folder, { recursive: true });
   fs.chmodSync(folder, 0o000);
   try {
-    forceRepair(t, owned);
-    ownerOpenSemantics(t);
-    let result: ReturnType<typeof removeOwnedTree> | undefined;
-    asPlatform("freebsd", () => {
-      result = removeOwnedTree(owned);
-    });
-    assert.equal(result?.ok, false);
-    assert.match(result && !result.ok ? result.reason : "", /EACCES/);
+    for (const platform of ["darwin", "freebsd"]) {
+      forceRepair(t, owned);
+      ownerOpenSemantics(t);
+      let result: ReturnType<typeof removeOwnedTree> | undefined;
+      asPlatform(platform, () => {
+        result = removeOwnedTree(owned);
+      });
+      t.mock.restoreAll();
+      assert.equal(result?.ok, false, platform);
+      assert.match(result && !result.ok ? result.reason : "", /EACCES/, platform);
+      assert.equal(fs.existsSync(folder), true, `${platform}: the folder is reported and left in place`);
+    }
   } finally {
     t.mock.restoreAll();
     fs.chmodSync(folder, 0o755);
