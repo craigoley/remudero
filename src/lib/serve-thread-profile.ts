@@ -13,6 +13,8 @@ import { relative } from "node:path";
 
 /** The row a profiled process writes: one per process, each thread's busy time and top frames. */
 export const SERVE_THREAD_PROFILE_STEP = "serve.thread_profile";
+/** W1-T17589: the message serve posts to its read-model child to profile the child's threads. */
+export const READ_MODEL_THREAD_PROFILE_MESSAGE = "thread_profile";
 /** How long each over-budget profile samples: PROFILE CG's window, long enough to see a periodic pass. */
 export const SERVE_THREAD_PROFILE_MS = 60_000;
 /** V8's sampling interval, in microseconds: PROFILE CG's. */
@@ -172,7 +174,9 @@ export async function profileOwnThreads(options: ProfileOwnThreadsOptions = {}):
         // Carried, not erased: a worker that exited mid-profile is absent from `threads`, which names the rest.
       }
     }
-    await post("NodeWorker.disable").catch((_err: unknown) => undefined);
+    await post("NodeWorker.disable").catch((_err: unknown) => {
+      // Carried, not erased: the profile is already taken; a worker list that will not detach costs nothing here.
+    });
     return { ok: true, threads };
   } catch (error) {
     return { ok: false, reason: String((error as Error)?.message ?? error), threads };

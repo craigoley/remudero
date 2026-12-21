@@ -87,8 +87,7 @@ import { INBOX_VIEW_NAME, INBOX_QUALIFICATION_ERROR_META, INBOX_QUALIFICATION_PE
 import { effectiveViewMode, oldestAsOf, READ_MODEL_STATUS_VIEW, shadowSampled, shownReadiness, viewEtag, viewKey, type EffectiveViewMode, type ViewBody, type ViewBodyEntry, type ViewSource, type ViewSwitchMode } from "./views.js";
 import { describeSource, judgeLedgerReads, judgeSource, type SourcePhase } from "./view-freshness.js";
 import { forkWorkerEntry, startWorker, type WorkerEntryFork } from "./child-entry-argv.js";
-import { createThreadProfileResponder } from "./serve-thread-profile.js";
-
+import { createThreadProfileResponder, READ_MODEL_THREAD_PROFILE_MESSAGE } from "./serve-thread-profile.js";
 const READ_MODEL_WORKER_KIND = "remudero-read-model" as const;
 /** The SSE publisher's cadence (design §1.1). */
 export const READ_MODEL_TICK_MS = 250;
@@ -109,8 +108,6 @@ export const READ_MODEL_STOP_WAIT_MS = 2_000;
 export const READ_MODEL_PROCESS_SWITCH = "RMD_READ_MODEL_PROCESS";
 /** W1-T13205: the argv marker the read-model child process starts under. */
 export const READ_MODEL_PROCESS_CHILD_ARG = "--rmd-read-model-process";
-/** W1-T17589: serve -> read-model child, profile your threads (serve-thread-profile.ts). */
-export const READ_MODEL_THREAD_PROFILE_MESSAGE = "thread_profile";
 /**
  * W1-T13205: how long stop() waits for a read-model child's stopped receipt. MEASURED 2026-11-17 on the Azure host at
  * load 25 to 30: a child confirmed in 3.1 s, past the thread's 2 s, because its message is read only between ticks.
