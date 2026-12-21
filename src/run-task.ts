@@ -9269,7 +9269,7 @@ export function workerVisibleRecordPath(
 /**
  * Render one cited CONTEXT bullet for the task record. Pass {@link workerVisibleRecordPath}'s output
  * so a pointer is relative to the worker's tree. An unresolved record yields a cited absence notice
- * with any supplied worker-visible criteria as continuation lines.
+ * with any supplied worker-visible criteria as continuation lines, without guessing a filename.
  */
 export function taskRecordContextLine(
   taskId: string,

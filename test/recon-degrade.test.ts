@@ -14,6 +14,7 @@ import type { SpawnWorkerArgs, WorkerResult, spawnWorker } from "#src/lib/worker
 import type { ProbeExecResult } from "#src/lib/containment.js";
 import type { ProbeExecResult as IsolationProbeExecResult } from "#src/lib/isolation.js";
 import { parseTasksFromYaml } from "#src/lib/plan.js";
+import { assertProvenance, contextBlocks } from "#src/lib/provenance.js";
 import { opsTaskRecordContract, renderTaskRecordContext, taskRecordDelivery } from "#src/lib/task-record-context.js";
 
 // ── W1-T299: a recon worker that runs out of turns must not kill the whole dispatch — a
@@ -506,8 +507,12 @@ test("BEHAVIORAL: the healthy path names the record even when recon's OBSERVED s
 test("the record line says it is absent, not thrown, when the record cannot be resolved", () => {
   // A caller without a full task contract can still render a cited notice and its supplied criteria.
   // mkdtemp-callsite-check counts quotes inside this file's regexes, so the apostrophes must stay paired.
-  const absent = taskRecordContextLine("T-NOT-IN-ANY-PLAN", undefined, [{ claim: "unreachable", proof: "unit test: unreachable" }]);
+  let absent = "";
+  assert.doesNotThrow(() => {
+    absent = taskRecordContextLine("T-NOT-IN-ANY-PLAN", undefined, [{ claim: "unreachable", proof: "unit test: unreachable" }]);
+  });
   assert.match(absent, /^- TASK T-NOT-IN-ANY-PLAN'S OWN RECORD COULD NOT BE LOCATED AT DISPATCH/, "an unresolved record says so, naming the task");
+  assert.match(absent, /unreachable\n {8}proof: unit test: unreachable/);
 
   // AND THE CITED SHAPE, since `assertProvenance` is what a malformed line would kill the run at.
   const line = taskRecordContextLine("T-X", "/plan/tasks.d/T-X.yaml");
@@ -599,30 +604,33 @@ test("W1-T501: an absent worktree shard degrades without naming a foreign path",
   assert.ok(!refused.includes(foreign), "and the refused foreign path is never named");
 });
 
-/** The absence bullet names the task and the two record locations, and no absolute path. */
+/** The absence bullet names the task without guessing a record path. */
 function assertAbsenceNamesNoPath(line: string): void {
   assert.match(line, /^- TASK W1-T501'S OWN RECORD COULD NOT BE LOCATED AT DISPATCH/, "the bullet names the task");
-  assert.ok(line.includes("plan/tasks.yaml") && line.includes("plan/tasks.d/<id>-<slug>.yaml"), "both record locations");
+  assert.doesNotMatch(line, /\.ya?ml|tasks\.d|origin\/main/, "no guessed record location");
   assert.doesNotMatch(line, /(^|\s)\/[\w.-]+\//, "no absolute path is interpolated");
 }
 
-test("W1-T15536 criterion 1: an unresolvable task record renders an explicit absence bullet, never the empty string — an absent task record renders an explicit cited bullet, never the empty string", () => {
+test("W1-T15536 criterion 1: an unresolvable task record renders an explicit absence bullet, never the empty string — an absent task record renders an explicit cited bullet, never the empty string — an unresolvable task record renders an explicit absence bullet naming the task id", () => {
   const line = taskRecordContextLine("W1-T15536", undefined);
   assert.notEqual(line, "");
   assert.equal(line.split("\n").length, 1, "exactly one bullet when no criteria are passed");
   assert.match(line, /^- TASK W1-T15536'S OWN RECORD COULD NOT BE LOCATED AT DISPATCH/);
   assert.match(line, /not in the worker's tree/);
-  assert.match(line, /plan\/tasks\.yaml or plan\/tasks\.d\/<id>-<slug>\.yaml on origin\/main/);
+  assert.doesNotMatch(line, /\.ya?ml|tasks\.d|origin\/main/, "no guessed record location");
   assert.match(line, /\[src: plan#W1-T15536\]$/);
   assert.doesNotMatch(line, /W1-T15536[^\s]*\.ya?ml/);
   assert.doesNotMatch(line, /(^|\s)\/[\w.-]+\//, "never an absolute path");
 });
 
-test("W1-T15536 criterion 2: the absence bullet never throws and carries a citation on its first line — an unresolvable record never throws out of context building", () => {
+test("W1-T15536 criterion 2: the absence bullet never throws and carries a citation on its first line — an unresolvable record never throws out of context building — the absence bullet never throws and interpolates no absolute path", () => {
   for (const criteria of [undefined, [], [{ claim: "c", proof: "unit test: c" }]]) {
     let line = "";
     assert.doesNotThrow(() => { line = taskRecordContextLine("W1-T15536", undefined, criteria); });
     assert.match(line.split("\n")[0], /\[src: plan#W1-T15536\]$/, "cited on the first line");
+    assert.doesNotMatch(line, /(^|\s)\/[\w.-]+\//);
+    assert.doesNotMatch(line, /\.ya?ml|tasks\.d/);
+    assert.doesNotThrow(() => assertProvenance(`# CONTEXT\n${line}\n# TASK\nbuild`));
   }
 });
 
@@ -635,11 +643,11 @@ const ABSENT_PUBLIC_PLAN = FIXTURE_PLAN_WITH_ACCEPTANCE + [
   '',
 ].join("\n");
 
-async function dispatchWithoutRecord(t: import("node:test").TestContext, degrade: boolean) {
+async function dispatchWithoutRecord(t: import("node:test").TestContext, degrade: boolean, workerPlanText = "[]\n") {
   const prompts: string[] = [];
   const spawn: typeof spawnWorker = async ({ cwd, prompt }) => {
     assert.equal(existsSync(join(cwd, "plan", "tasks.yaml")), true);
-    assert.equal(readFileSync(join(cwd, "plan", "tasks.yaml"), "utf8"), "[]\n");
+    assert.equal(readFileSync(join(cwd, "plan", "tasks.yaml"), "utf8"), workerPlanText);
     prompts.push(String(prompt));
     if (prompts.length <= (degrade ? 2 : 1)) {
       return degrade
@@ -648,7 +656,7 @@ async function dispatchWithoutRecord(t: import("node:test").TestContext, degrade
     }
     return result({ subtype: "error_max_budget_usd", isError: true });
   };
-  const { ledger } = await runFixture(t, spawn, ABSENT_PUBLIC_PLAN, {}, undefined, { text: "[]\n" });
+  const { ledger } = await runFixture(t, spawn, ABSENT_PUBLIC_PLAN, {}, undefined, { text: workerPlanText });
   assert.equal(prompts.length, degrade ? 3 : 2);
   assert.equal(ledger.some((row) => row.step === "recon.degraded"), degrade);
   return { prompts, ledger };
@@ -665,6 +673,19 @@ test("an absent public record is delivered inline from the in-memory task contra
     assert.doesNotMatch(prompt, /YOUR TASK'S OWN RECORD IS AT/);
   }
   assert.equal(ledger.find((row) => row.step === "prompt.linted")?.record_delivery, "inline");
+});
+
+test("invariant absent-record-says-so: a task with no resolvable record is told so and still gets its criteria", async (t) => {
+  const { prompts, ledger } = await dispatchWithoutRecord(t, true, "- id: [unparseable\n");
+  for (const prompt of prompts) {
+    const record = prompt.split("\n").find((line) => line.startsWith("- TASK T-RECON-DEGRADE'S OWN RECORD"));
+    assert.ok(record, "both recon and implement receive the absence notice");
+    assert.match(record, /COULD NOT BE LOCATED AT DISPATCH.*\[src: plan#T-RECON-DEGRADE\]/);
+    assert.doesNotMatch(record, /\.ya?ml|tasks\.d|(^|\s)\/[\w.-]+\//);
+    assert.match(prompt, /the widget is load-bearing\n {8}proof: unit test: the widget bears load/);
+    assert.doesNotMatch(prompt, /private fixture claim|private fixture proof/);
+  }
+  assert.equal(ledger.filter((row) => row.step === "task_record.absent").length, 1);
 });
 
 test("an unresolvable task record is ledgered once as task_record.absent", async (t) => {
@@ -795,7 +816,7 @@ test("the ops-catalog inline contract renders byte-identically", () => {
   ].join("\n"));
 });
 
-test("W1-T15536 criterion 3: a holdout criterion never reaches the worker on the absent-pointer path", () => {
+test("W1-T15536 criterion 3: a holdout criterion never reaches the worker on the absent-pointer path — the absent-record bullet carries visible criteria and withholds a holdout criterion", () => {
   const line = taskRecordContextLine("W1-T15536", undefined, [
     { claim: "a visible claim", proof: "unit test: visible" },
     { claim: "a hidden claim", proof: "unit test: hidden", holdout: true },
@@ -803,6 +824,10 @@ test("W1-T15536 criterion 3: a holdout criterion never reaches the worker on the
   assert.match(line, /a visible claim/, "the visible criterion travels");
   assert.match(line, /proof: unit test: visible/);
   assert.doesNotMatch(line, /hidden/, "the holdout criterion does not");
+  assert.doesNotMatch(line, /\.ya?ml|tasks\.d/);
+  const prompt = `# CONTEXT\n${line}\n# TASK\nbuild`;
+  assert.equal(contextBlocks(prompt).length, 1, "criteria remain in the single cited block");
+  assert.doesNotThrow(() => assertProvenance(prompt));
   for (const l of line.split("\n").slice(1)) {
     assert.doesNotMatch(l, /^\s*[-*+]\s/, `continuation must not be a bullet: ${JSON.stringify(l)}`);
   }

@@ -18,7 +18,7 @@ import { type FixRoundReapplyPorts } from "../../lib/fix-round-reapply.js";
 import { fixRoundBranchClaim, productionFixProgressJudge, type JobRequeueOutcome } from "../../lib/sweep.js";
 import { ghExec, ghJsonAsync, ghTextAsync } from "../../lib/github-transport.js";
 import { composeSecondaryPlan, findTaskInCatalogs, isOpsCatalogSourceLabel, opsPlanForLookup } from "../../lib/task-lookup.js";
-import { absentPublicTaskRecordContract, opsTaskRecordContract, renderAbsentTaskRecordContext, renderTaskRecordContext, taskRecordDelivery, taskRecordInBase, type TaskRecordContract } from "../../lib/task-record-context.js";
+import { absentPublicTaskRecordContract, opsTaskRecordContract, renderTaskRecordContext as renderRecordContext, taskRecordDelivery, taskRecordInBase, type TaskRecordContextInput, type TaskRecordContract } from "../../lib/task-record-context.js";
 import { renderAcceptanceBlock } from "../../lib/plan-pr-emitter.js";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmdirSync, writeFileSync } from "node:fs";
@@ -2672,9 +2672,19 @@ function taskRecordContextLine(
   recordPath: string | undefined,
   criteria: ReadonlyArray<AcceptanceCriterion> = [],
 ): string {
-  return recordPath
-    ? renderTaskRecordContext({ taskId, recordPath, criteria })
-    : renderAbsentTaskRecordContext(taskId, criteria);
+  return renderTaskRecordContext({ taskId, recordPath, criteria });
+}
+
+function renderTaskRecordContext(input: TaskRecordContextInput): string {
+  const rendered = renderRecordContext(input);
+  if (input.recordPath || input.contract?.taskCatalog === "ops") return rendered;
+  // Keep the visible criteria and inline contract, without guessing where an absent record lives.
+  const [, ...continuation] = rendered.split("\n");
+  return [
+    `- TASK ${input.taskId}'S OWN RECORD COULD NOT BE LOCATED AT DISPATCH. ` +
+      `The record is not in the worker's tree. ${citation(`plan#${input.taskId}`)}`,
+    ...continuation,
+  ].join("\n");
 }
 
 function nonEmptyLines(s: string): string[] {
