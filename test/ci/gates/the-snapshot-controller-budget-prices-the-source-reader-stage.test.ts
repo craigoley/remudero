@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync, unlinkSync, writeFileSync 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { checkFixCensusSnapshotAsync } from "#src/run-task.js";
+import { checkFixCensusSnapshotAsync } from "#test/helpers/run-task-test.js";
 import { CENSUS_READS_MARKER, SOURCE_TEXT_SUBJECT_MARKER } from "#src/lib/source-text-readers.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 import { finishJudgedRun } from "#test/helpers/judged-pool-run.js";
