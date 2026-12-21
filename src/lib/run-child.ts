@@ -7,7 +7,7 @@
 // it ran as and why. Nothing here touches the run. A probe that fails ledgers why, and `startRunChildProbe` never rejects.
 import { spawn as nodeSpawn, type ChildProcess } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, rmdirSync, rmSync, statSync, truncateSync, writeFileSync, watch as fsWatch, type FSWatcher } from "node:fs";
+import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, rmdirSync, rmSync, statSync, truncateSync, watch as fsWatch, type FSWatcher } from "node:fs";
 import { setPriority as osSetPriority } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -37,6 +37,7 @@ import {
   type RunChildEntryKind, type RunChildFailureClass, type RunChildProbe, type RunChildSpec, type RunChildSpecOptions, type RunChildStatus,
   type RunDirClassification,
 } from "./run-child-contract.js";
+import { rankTestSlotChildForOutOfMemory, type OutOfMemoryChildKind, type OutOfMemoryPriorityPorts } from "./test-slot.js";
 import { waitingStarts } from "./host-memory-admission.js";
 import { copySelectedRegistryIntent, qualifySelectedRegistryIntent } from "./selected-registry-consumers.js";
 import { adoptRunChildReservation, reserveRunChild, runChildReservationAdoptable } from "./run-child-reservation.js";
@@ -731,60 +732,14 @@ const RUN_CHILD_IONICE_CLASS = ["-c", "2", "-n", "7"] as const;
 /** The refusal kinds this daemon has already noted, so a host that refuses writes one row per kind, not one per spawn. */
 const notedPriorityRefusals = new Set<string>();
 
-export type OutOfMemoryChildKind = "worker" | "test" | "typecheck";
-export interface OutOfMemoryPriorityPorts {
-  platform?: NodeJS.Platform;
-  read?: (path: string) => string;
-  write?: (path: string, value: string) => void;
-  noted?: Set<string>;
-}
-
-const outOfMemoryRanks = { daemon: 0, worker: 1, test: 2, typecheck: 3 } as const;
-const notedOutOfMemoryRefusals = new Set<string>();
-
-/** Raise only the child. The kernel's ceiling is 1000; divide the remaining raise range by
- * remaining ranks, from daemon to worker, then from worker to disposable test/typecheck. */
+/** The public run-child entry point shares the test wrapper's synchronous procfs operation. */
 export function rankChildForOutOfMemory(
   pid: number | undefined, kind: OutOfMemoryChildKind, log: Log, ports: OutOfMemoryPriorityPorts = {},
 ): string | undefined {
-  if (pid === undefined || !Number.isSafeInteger(pid) || pid <= 0 || pid === process.pid) return undefined;
-  const refused = (reason: string, detail: { error: string }): string => {
-    const noted = ports.noted ?? notedOutOfMemoryRefusals;
-    if (!noted.has(reason)) {
-      noted.add(reason);
-      try {
-        log(RUN_CHILD_PRIORITY_DEGRADED_STEP, { how: "oom_score_adj", kind, reason, ...detail, child_pid: pid });
-      } catch (logError) {
-        void logError; // A failed ledger must not prevent the already-spawned child from running.
-      }
-    }
-    return reason;
-  };
-  if ((ports.platform ?? process.platform) !== "linux") return refused("unsupported-platform", { error: "oom_score_adj requires Linux" });
-  try {
-    const read = ports.read ?? ((path: string) => readFileSync(path, "utf8"));
-    const score = (path: string): number => {
-      const raw = read(path).trim();
-      const value = Number(raw);
-      if (!/^-?\d+$/.test(raw) || !Number.isInteger(value) || value < -1000 || value > 1000) {
-        throw Object.assign(new Error(`invalid oom_score_adj at ${path}`), { code: "invalid-score" });
-      }
-      return value;
-    };
-    const parent = score(`/proc/${process.pid}/oom_score_adj`);
-    const path = `/proc/${pid}/oom_score_adj`;
-    const inherited = score(path);
-    const parentRank = kind === "worker" ? outOfMemoryRanks.daemon : outOfMemoryRanks.worker;
-    const target = parent + Math.floor((1000 - parent) * (outOfMemoryRanks[kind] - parentRank)
-      / (outOfMemoryRanks.typecheck - parentRank));
-    if (target <= parent) return refused("raise-range-exhausted", { error: "no higher rank fits below the kernel ceiling" });
-    if (target > inherited) (ports.write ?? writeFileSync)(path, String(target));
-    return undefined;
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException | null)?.code;
-    return refused(typeof code === "string" ? code : "unavailable", { error: reasonOf(error) });
-  }
+  return rankTestSlotChildForOutOfMemory(pid, kind, log, ports);
 }
+
+export type { OutOfMemoryChildKind, OutOfMemoryPriorityPorts } from "./test-slot.js";
 
 export interface RunChildPriorityPorts {
   /** Default `os.setPriority`. */

@@ -5,6 +5,8 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
+import { pathToFileURL } from "node:url";
+import { REPO_ROOT } from "#test/helpers/repo-root.js";
 import { childHeapPolicyArgs } from "#src/lib/daemon-memory-policy.js";
 import { GARDEN_CHILD_NICENESS } from "#src/lib/garden-registry.js";
 import type { LearnedReservation } from "#src/lib/host-memory-learning.js";
@@ -26,11 +28,16 @@ const scratch = (t: TestContext) => {
 };
 const noop = () => {};
 
-function memoryPorts(parent = 0, child = parent) {
+function memoryPorts(parent = 0, child = parent, daemon = parent) {
   const writes: Array<[string, string]> = [];
   const ports: OutOfMemoryPriorityPorts = {
     platform: "linux", noted: new Set(),
-    read: path => path === scorePath(process.pid) ? String(parent) : String(child),
+    read: path => {
+      if (path.endsWith("/cmdline")) return daemon === parent ? "node\0caller.mjs\0" : "node\0/engine/run-child.mjs\0--run-dir\0/run\0";
+      if (path.endsWith("/status")) return `PPid:\t${daemon === parent ? 0 : PID - 1}\n`;
+      if (path === scorePath(PID - 1)) return String(daemon);
+      return path === scorePath(process.pid) ? String(parent) : String(child);
+    },
     write: (path, value) => { writes.push([path, value]); },
   };
   return { ports, writes };
@@ -109,7 +116,7 @@ test("W1-T13982 criterion 2: ranks divide the available raise range by redo cost
     const worker = memoryPorts(daemon);
     assert.equal(rankChildForOutOfMemory(PID, "worker", noop, worker.ports), undefined);
     const workerScore = Number(worker.writes[0]![1]);
-    const runner = memoryPorts(workerScore);
+    const runner = memoryPorts(workerScore, workerScore, daemon);
     const typecheck = memoryPorts(workerScore);
     rankChildForOutOfMemory(PID, "test", noop, runner.ports);
     rankChildForOutOfMemory(PID, "typecheck", noop, typecheck.ports);
@@ -121,7 +128,69 @@ test("W1-T13982 criterion 2: ranks divide the available raise range by redo cost
       assert.ok(Math.abs(width - step) <= 1, "integer rounding is the only difference between rank spacings");
     }
     assert.equal(compilerScore, 1000);
+    const nested = memoryPorts(runnerScore, runnerScore, daemon);
+    assert.equal(rankChildForOutOfMemory(PID, "test", noop, nested.ports), undefined);
+    assert.deepEqual(nested.writes, []);
   }
+});
+
+test("W1-T13982 criterion 2: lowPriorityCommand ranks real wrapped and unwrapped spawns from a daemon", async t => {
+  if (process.platform !== "linux") return t.skip("Linux procfs required");
+  const own = readFileSync(scorePath(process.pid), "utf8");
+  if (Number(own) > 997) return t.skip("parent has exhausted the raise range");
+  const args = ["-e", 'process.stdout.write(require("node:fs").readFileSync("/proc/self/oom_score_adj", "utf8")); process.exitCode = 7;'];
+  for (const exists of [() => false, (path: string) => path.endsWith("/nice"), undefined]) {
+    const command = lowPriorityCommand(process.execPath, args, exists);
+    for (let reuse = 0; reuse < 2; reuse++) {
+      const child = spawn(command.file, command.args, { stdio: ["ignore", "pipe", "pipe"] });
+      let output = "";
+      child.stdout.on("data", chunk => { output += chunk; });
+      const [code] = await once(child, "close");
+      assert.equal(code, 7);
+      assert.equal(Number(output), Number(own) + Math.floor((1000 - Number(own)) * 2 / 3));
+      assert.deepEqual(child.spawnargs, [command.file, ...command.args]);
+    }
+  }
+  assert.equal(readFileSync(scorePath(process.pid), "utf8"), own);
+});
+
+test("W1-T13982 criterion 2: a real run-entry ancestor supplies the daemon baseline through CLI descendants", async t => {
+  if (process.platform !== "linux") return t.skip("Linux procfs required");
+  const own = Number(readFileSync(scorePath(process.pid), "utf8"));
+  if (own > 997) return t.skip("parent has exhausted the raise range");
+  const root = scratch(t);
+  const entry = join(root, "run-child.mjs");
+  const slotUrl = pathToFileURL(join(REPO_ROOT, "src/lib/test-slot.ts")).href;
+  writeFileSync(entry, `
+    import { spawn } from 'node:child_process';
+    import { readFileSync } from 'node:fs';
+    import { once } from 'node:events';
+    import { lowPriorityCommand } from ${JSON.stringify(slotUrl)};
+    const worker = Number(readFileSync('/proc/self/oom_score_adj', 'utf8'));
+    const cli = spawn(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', ${JSON.stringify(`
+      import { spawn } from 'node:child_process';
+      import { lowPriorityCommand } from ${JSON.stringify(slotUrl)};
+      const command = lowPriorityCommand(process.execPath, ['-e', 'process.stdout.write(require("node:fs").readFileSync("/proc/self/oom_score_adj", "utf8"))']);
+      const child = spawn(command.file, command.args, { stdio: ['ignore', 'inherit', 'inherit'] });
+      child.on('close', code => { process.exitCode = code; });
+    `)}], { stdio: ['ignore', 'pipe', 'inherit'] });
+    let runner = '';
+    cli.stdout.on('data', chunk => { runner += chunk; });
+    const [code] = await once(cli, 'close');
+    console.log(JSON.stringify({ worker, runner: Number(runner), code }));
+  `);
+  const worker = spawn(process.execPath, ["--import", "tsx", entry, "--run-dir", root], {
+    stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, NODE_V8_COVERAGE: undefined },
+  });
+  assert.equal(rankChildForOutOfMemory(worker.pid, "worker", noop), undefined);
+  let output = "", error = "";
+  worker.stdout.on("data", chunk => { output += chunk; });
+  worker.stderr.on("data", chunk => { error += chunk; });
+  const [code] = await once(worker, "close");
+  assert.equal(code, 0, error);
+  assert.deepEqual(JSON.parse(output), {
+    worker: own + Math.floor((1000 - own) / 3), runner: own + Math.floor((1000 - own) * 2 / 3), code: 0,
+  });
 });
 
 test("W1-T13982 criterion 2: the harness typecheck spawn receives its disposable rank and keeps its result", async t => {
