@@ -1730,6 +1730,12 @@
       "grepHint": "Diagnose the missing spawn callback in the shell-less fix-round test"
     },
     {
+      "path": "docs/recon/source-text-cash-cap-census.md",
+      "title": "Cash-cap source-text census finding",
+      "summary": "Close the finding as stale. The flagged test is absent from `origin/main`, and the source-text census passes.",
+      "grepHint": "Cash-cap source-text census finding"
+    },
+    {
       "path": "docs/recon/the-polled-404.md",
       "title": "The polled 404 — a real `gh` 404, silently caught, that leaks anyway (W1-T3679)",
       "summary": "METHOD, STATED UP FRONT. This repo (checked out here as a worktree) has no live shell into the",
