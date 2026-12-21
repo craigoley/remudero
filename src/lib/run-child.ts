@@ -7,7 +7,7 @@
 // it ran as and why. Nothing here touches the run. A probe that fails ledgers why, and `startRunChildProbe` never rejects.
 import { spawn as nodeSpawn, type ChildProcess } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, rmdirSync, rmSync, statSync, truncateSync, watch as fsWatch, type FSWatcher } from "node:fs";
+import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, rmdirSync, rmSync, statSync, truncateSync, writeFileSync, watch as fsWatch, type FSWatcher } from "node:fs";
 import { setPriority as osSetPriority } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -490,6 +490,7 @@ export async function startRunChildProbe(input: RunChildProbeInput, seams: RunCh
     const child = probeChild = (seams.spawn ?? ((command, args, options) => nodeSpawn(command, [...args], { cwd: options.cwd, stdio: ["ignore", "ignore", "pipe"] })))(
       process.execPath, launch.argv, { cwd: launch.cwd },
     );
+    rankChildForOutOfMemory(child.pid, "worker", log);
     if (child.pid !== undefined) reservation.bindRoot(child.pid);
     const ended = await runProbe(child, sampler, seams.timeoutMs ?? PROBE_TIMEOUT_MS, seams.sampleMs ?? PROBE_SAMPLE_MS);
     probeEnded = true;
@@ -717,6 +718,7 @@ export interface SpawnRunChildPorts {
   abort?: Omit<AbortRunChildPorts, "knownPid" | "probe" | "log">;
   /** W1-T13968: the run child's priority seams; default the real renice and IO class change ({@link lowerRunChildPriority}). */
   priority?: RunChildPriorityPorts;
+  outOfMemory?: OutOfMemoryPriorityPorts;
 }
 
 /** W1-T13968: noted once per refusal kind ("nice" | "ionice") when the host will not lower a run child's priority. */
@@ -728,6 +730,61 @@ const RUN_CHILD_IONICE_PATHS = ["/usr/bin/ionice", "/bin/ionice"] as const;
 const RUN_CHILD_IONICE_CLASS = ["-c", "2", "-n", "7"] as const;
 /** The refusal kinds this daemon has already noted, so a host that refuses writes one row per kind, not one per spawn. */
 const notedPriorityRefusals = new Set<string>();
+
+export type OutOfMemoryChildKind = "worker" | "test" | "typecheck";
+export interface OutOfMemoryPriorityPorts {
+  platform?: NodeJS.Platform;
+  read?: (path: string) => string;
+  write?: (path: string, value: string) => void;
+  noted?: Set<string>;
+}
+
+const outOfMemoryRanks = { daemon: 0, worker: 1, test: 2, typecheck: 3 } as const;
+const notedOutOfMemoryRefusals = new Set<string>();
+
+/** Raise only the child. The kernel's ceiling is 1000; divide the remaining raise range by
+ * remaining ranks, from daemon to worker, then from worker to disposable test/typecheck. */
+export function rankChildForOutOfMemory(
+  pid: number | undefined, kind: OutOfMemoryChildKind, log: Log, ports: OutOfMemoryPriorityPorts = {},
+): string | undefined {
+  if (pid === undefined || !Number.isSafeInteger(pid) || pid <= 0 || pid === process.pid) return undefined;
+  const refused = (reason: string, detail: { error: string }): string => {
+    const noted = ports.noted ?? notedOutOfMemoryRefusals;
+    if (!noted.has(reason)) {
+      noted.add(reason);
+      try {
+        log(RUN_CHILD_PRIORITY_DEGRADED_STEP, { how: "oom_score_adj", kind, reason, ...detail, child_pid: pid });
+      } catch (logError) {
+        void logError; // A failed ledger must not prevent the already-spawned child from running.
+      }
+    }
+    return reason;
+  };
+  if ((ports.platform ?? process.platform) !== "linux") return refused("unsupported-platform", { error: "oom_score_adj requires Linux" });
+  try {
+    const read = ports.read ?? ((path: string) => readFileSync(path, "utf8"));
+    const score = (path: string): number => {
+      const raw = read(path).trim();
+      const value = Number(raw);
+      if (!/^-?\d+$/.test(raw) || !Number.isInteger(value) || value < -1000 || value > 1000) {
+        throw Object.assign(new Error(`invalid oom_score_adj at ${path}`), { code: "invalid-score" });
+      }
+      return value;
+    };
+    const parent = score(`/proc/${process.pid}/oom_score_adj`);
+    const path = `/proc/${pid}/oom_score_adj`;
+    const inherited = score(path);
+    const parentRank = kind === "worker" ? outOfMemoryRanks.daemon : outOfMemoryRanks.worker;
+    const target = parent + Math.floor((1000 - parent) * (outOfMemoryRanks[kind] - parentRank)
+      / (outOfMemoryRanks.typecheck - parentRank));
+    if (target <= parent) return refused("raise-range-exhausted", { error: "no higher rank fits below the kernel ceiling" });
+    if (target > inherited) (ports.write ?? writeFileSync)(path, String(target));
+    return undefined;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | null)?.code;
+    return refused(typeof code === "string" ? code : "unavailable", { error: reasonOf(error) });
+  }
+}
 
 export interface RunChildPriorityPorts {
   /** Default `os.setPriority`. */
@@ -1102,6 +1159,7 @@ export async function spawnRunChild(input: SpawnRunChildInput, ports: SpawnRunCh
       stderrFd, ...(offer ? { offerPipe: true as const } : {}),
     });
     if (child.pid === undefined) throw new Error("the run child has no pid (spawn failed)");
+    rankChildForOutOfMemory(child.pid, "worker", log, ports.outOfMemory);
     void lowerRunChildPriority(child.pid, log, ports.priority);
     reservation.bindRoot(child.pid);
     if (offer) offerOpsCatalogBlobs(child, offer, { task_id: input.taskId, run_id: runId }, log);

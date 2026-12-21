@@ -11,7 +11,8 @@ import {
   typecheckEnv, watchTypecheckRss, type TypecheckPeakRow,
 } from "./typecheck-buildinfo.js";
 import { typecheckAdmissionPeak, typecheckPeakWriter } from "./typecheck-run.js";
-import { acquireTestSlotAsync, admitStaticWorkAsync, readMemoryHeadroom, type TestSlotOptions } from "./test-slot.js";
+import { acquireTestSlotAsync, admitStaticWorkAsync, readMemoryHeadroom, writeTestSlotLedgerRow, type TestSlotOptions } from "./test-slot.js";
+import { rankChildForOutOfMemory } from "./run-child.js";
 import { pinWorktreeGit } from "./worktree-git.js";
 import { RMD_TMP_PREFIX } from "./tmp.js";
 import { hasCapturedMergeConflictEvidence, lastKnownMergeStateFromLedger, mergeInheritanceRefused, type HeadMergeProbe, type OpenPrView } from "./sweep.js";
@@ -300,7 +301,7 @@ export function mergedTypecheckArgv(tsc: string, buildInfo: string, config: stri
   return [tsc, "--noEmit", "--incremental", "--tsBuildInfoFile", buildInfo, "-p", config];
 }
 
-function harnessTypecheck(
+export function harnessTypecheck(
   tsc: string, scratch: string, spawnChild: TypecheckSpawn, state: ProbeBuildInfo,
   writePeak: (row: TypecheckPeakRow) => void, peakOf: (warm: boolean) => number, testSlot?: Omit<TestSlotOptions, "sleep">,
 ): (dir: string, nodeModules: string) => Promise<TypecheckRun> {
@@ -349,6 +350,8 @@ function harnessTypecheck(
           const child = spawnChild(process.execPath, [...mergedTypecheckArgv(tsc, self.buildInfo, config), ...tight], {
             cwd: dir, stdio: ["ignore", "pipe", "pipe"], env: typecheckEnv(proofChildEnv(home), process.env.GOMEMLIMIT),
           });
+          rankChildForOutOfMemory(child.pid, "typecheck", (step, fields) =>
+            (testSlot?.ledger ?? writeTestSlotLedgerRow)({ step, ...fields }));
           stopWatching = watchTypecheckRss(child.pid);
           timer = setTimeout(() => { timedOut = true; child.kill("SIGKILL"); }, MERGED_TYPECHECK_TIMEOUT_MS);
           const take = (chunk: Buffer) => { if (output.length < 1_000_000) output += chunk.toString("utf8"); };
