@@ -1209,7 +1209,9 @@ export function main(argv, { spawn = spawnSync, env = process.env, log = (line) 
     // piped run to TAP. Reporters pair with destinations in order, so the duration reporter follows.
     const testArgs = ["--test", "--import", "tsx", "--import", "./test/setup/tmp-hygiene.ts", "--test-reporter=tap", "--test-reporter-destination=stdout"];
     if (pool) testArgs.push(POOL_ISOLATION_FLAG);
-    if (bounded) testArgs.push(...(bounded === "slow" ? slowTierHangBoundArgs() : fastTierHangBoundArgs(manifest)));
+    // Every bounded run force-exits, so it carries the exit-freeze flags too: a ci-shard file child froze in
+    // process.exit() after its last test had passed and held the shard to its 35-minute cancel (W1-T17702).
+    if (bounded) testArgs.push(...(bounded === "slow" ? slowTierHangBoundArgs() : fastTierHangBoundArgs(manifest)), ...NODE_EXIT_DEADLOCK_WORKAROUND_ARGS);
     const durationOutputRaw = env.RMD_TEST_DURATION_OUTPUT;
     if (durationOutputRaw && !quiet) {
       const resolved = resolve(root, durationOutputRaw);
