@@ -22,7 +22,8 @@ function harness() {
   let next: (() => void) | undefined;
   const handle = runSlowLaneWorker({ on: (_event, run) => (onMessage = run), postMessage: (m) => void posted.push(m as SlowLaneMessage) },
     { accountUsage: { ledgerPath, root, accountFilePath: join(root, "absent.json") }, intervalMs: 60_000 },
-    { clock, threadCpuUs: () => cpuUs, schedule: (run) => { next = run; return () => void (next = undefined); } });
+    // Each CPU read costs 7 ms of thread CPU, so a unit's own reads (one before, one after each run) book it 7 ms a run.
+    { clock, threadCpuUs: () => (cpuUs += 7_000), schedule: (run) => { next = run; return () => void (next = undefined); } });
   const units = (): number => posted.filter((m) => m.type === "unit").length;
   const settle = async (want: number): Promise<void> => {
     const deadline = Date.now() + 5_000;
@@ -48,13 +49,15 @@ test("W1-T17582 criterion 1: once a window has passed, the slow lane writes one 
     await h.settle(2);
     const rows = h.rows();
     assert.equal(rows.length, 1, JSON.stringify(rows));
-    assert.equal(rows[0]!.cpuMs, 250, "the thread's CPU over the window");
+    // Thread CPU from the window's opening read to its closing read: 5 reads after the opening one, plus 250 ms between passes.
+    assert.equal(rows[0]!.cpuMs, 285, "the thread's CPU over the window");
     const units = rows[0]!.units as Array<Record<string, unknown>>;
     assert.equal(units.length, 1);
     assert.equal(units[0]!.unit, "credit-edge");
     assert.equal(units[0]!.runs, 2);
     assert.equal(units[0]!.failed, 0);
-    assert.equal(typeof units[0]!.cpuMs, "number");
+    assert.equal(units[0]!.cpuMs, 14, "the unit's own thread CPU: 7 ms in each of its 2 runs, not the 250 ms spent between passes");
+    assert.equal(typeof units[0]!.ms, "number", "the unit's wall ms is carried");
     assert.deepEqual(rows[0]!.window, [Date.parse("2026-12-20T21:00:00.000Z"), Date.parse("2026-12-20T21:00:00.000Z") + SLOW_LANE_UNITS_ROW_MS]);
   } finally {
     h.cleanup();
