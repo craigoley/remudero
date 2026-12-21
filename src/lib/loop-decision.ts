@@ -55,7 +55,7 @@ function protectedPath(path: string): boolean {
     /(?:^|\/)[^/]*(?:credential|secret|auth|github-app|token|keychain|review|merge|risk|gate|ledger|loop-decision|sweep|policy|classify|pr-blocker)[^/]*\.(?:[cm]?[jt]sx?|json|ya?ml)$/i.test(path);
 }
 
-/** Shadow only (W1-T11076): replay existing receipts; the caller records the result without acting on it. */
+/** Replay fix and review receipts until the sweep has taken a remedy for this PR. */
 export function decideLoopOutcome(input: LoopDecisionInput): LoopDecision | undefined {
   if (input.reviewState !== "failure") return undefined;
   const rows = input.ledger.filter(row => {
@@ -64,7 +64,8 @@ export function decideLoopOutcome(input: LoopDecisionInput): LoopDecision | unde
     const pr = rowPrNumber(row);
     return pr !== undefined ? pr === input.prNumber : input.taskId !== undefined && input.taskId !== "unfiled" && row.task_id === input.taskId;
   });
-  if (rows.some(r => r.step === "loop.decision" || r.step === "sweep.disposed" && r.loop_decision !== undefined)) return undefined;
+  if (rows.some(r => r.step === "loop.decision" && r.shadow !== true ||
+      r.step === "sweep.disposed" && r.loop_decision !== undefined && object(r.loop_decision).shadow !== true)) return undefined;
   const done = new Map<string, number>();
   rows.forEach((r, i) => {
     if (r.step === "fix.done" && typeof r.round_id === "string" && !done.has(r.round_id)) done.set(r.round_id, i);

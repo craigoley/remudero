@@ -7,7 +7,7 @@ import { composeSecondaryPlan, findTaskInCatalogs, type TaskLookupOptions, type 
 import type { OpsCatalogShadowInput } from "./ops-catalog-source.js";
 import { clearanceBound, fixDispatchCauseProbe, fixDispatchRefusalClass } from "./stuck-state-gardener.js";
 import { planDestinationRepository, resolvePlanDestination, type PlanDestinationRepository } from "./plan-destination.js";
-import { decideLoopOutcome } from "./loop-decision.js";
+import { decideLoopOutcome, type LoopDecision } from "./loop-decision.js";
 import { CI_REFRESH_GUARD_VERSION } from "./ci-refresh-prevention.js";
 import { createSelectedModeQualification, observeSelectedMode, readInstanceRegistryText } from "./instance-mode.js";
 import { instanceRegistryRuntimePresent, runtimeInstanceRegistryText, runtimeInstanceRegistryInstanceName,
@@ -28541,10 +28541,12 @@ async function runSweepPinned(
   const repairDemandMark = repairMemoryDemandMark(); // W1-T9706: what this pass did not refuse again, it clears at its end.
   const log = deps.log ?? (() => {});
   let openEscalations: Promise<OpenIssue[]> | undefined;
+  let openEscalationsUnreadable = false;
   const readOpenEscalations = () => openEscalations ??= (async () => {
     try {
       return await deps.readOpenEscalations?.() ?? [];
     } catch (error) {
+      openEscalationsUnreadable = true;
       log("sweep.open_escalations.read_error", { reason: String(error) });
       return []; // The rung retains its live probe when this pass cannot observe open issues.
     }
@@ -29031,6 +29033,25 @@ async function runSweepPinned(
   const buildSweepProgressInput = (facts: Parameters<typeof buildFixProgressInput>[0]) =>
     buildFixProgressInputWithHostedProofs(facts, deps.readHostedProofResults,
       deps.readLedger === undefined ? readRepairHistory : undefined);
+  const loopDecisionFor = (pr: OpenPrView) => decideLoopOutcome({
+    taskId: pr.taskId, prNumber: pr.prNumber, prUrl: pr.prUrl, headSha: pr.headSha,
+    reviewInputDigest: pr.reviewInputDigest,
+    reviewState: pr.reviewState, checksGreen: pr.checksState === "green", mergeClean: pr.mergeState === "clean",
+    changedFiles: pr.changedFiles,
+    pushThroughFollowUp: /(?:^|\n)\s*push-through-follow-up:\s*\S+/i.test(pr.body ?? ""),
+    ciFailures: pr.ciFailures?.map(failure => failure.name), conflictedFiles: pr.mergeConflict?.files.map(file => file.path),
+    ledger: ledgerLines,
+  });
+  const loopRemedyDue = async (pr: OpenPrView, decision: LoopDecision): Promise<boolean> => {
+    if (deps.dryRun || decision.route === "continue" || decision.route === "await-operator" ||
+        (decision.route !== "push-through" && deps.parkedPr === undefined) || pr.progressEscalation !== undefined) return false;
+    const lastJudgment = ledgerLines.findLast(row => row.pr_number === pr.prNumber && row.head_sha === pr.headSha &&
+      (row.step === "fix.progress_judged" || row.step === "fix.progress_reused"));
+    if (lastJudgment?.verdict === "escalate") return false;
+    const key = fixEscalationDedupKey(escalationTaskIdFor(pr), pr.prUrl, pr.headSha, false, isBlockedCi(pr));
+    const issues = await readOpenEscalations();
+    return !openEscalationsUnreadable && matchDuplicateEscalation({ ...key, cause: undefined }, issues) === undefined;
+  };
   // W1-T7096: judge every PR whose rounds reached the former ceiling BEFORE dispositions derive, so an
   // escalate verdict takes main's strikes-exhausted route and a continue verdict takes one more round.
   const judgedContinue = new Map<number, FixProgressVerdict>();
@@ -29125,6 +29146,12 @@ async function runSweepPinned(
           metadataOnlyRed(pr) !== undefined || proofRepairRouteEvidence(pr) !== undefined)) {
         next.push({ ...pr, progressContinue: { reason: "judged on the fixable path with its parked reason" } });
         continue;
+      }
+      // Let the blocked-fixable action take the remedy after its normal hold and live-head checks.
+      if (!deps.dryRun && deriveDisposition(pr, policy, now).disposition === "blocked-fixable" &&
+          (deps.actionable?.("blocked-fixable", pr) ?? true)) {
+        const decision = loopDecisionFor(pr);
+        if (decision && await loopRemedyDue(pr, decision)) { next.push(pr); continue; }
       }
       const parkedReason = pr.repeatedFixRefusal ? `refused-twice: ${pr.repeatedFixRefusal}` :
         (!isFixStrikeExhausted(pr, policy) && pr.reviewState === "failure" && fixRungRepeatsIdenticalFailure(pr)
@@ -30919,10 +30946,18 @@ async function runSweepPinned(
   };
   const quietContradictoryRows = new Set<number>();
   const loopDecisions = new Map<number, unknown>();
+  const loopObservations = new Map<string, LoopDecision>();
   for (const row of ledgerLines) {
     if (row.step === "sweep.disposed" && typeof row.pr_number === "number" && row.loop_decision !== undefined)
       loopDecisions.set(row.pr_number, row.loop_decision);
   }
+  const recordLoopDecision = (pr: OpenPrView, decision: LoopDecision, shadow: boolean) => {
+    const receipt = { ts: clockFromMillisFn(() => now).iso(), step: "loop.decision", run_id: deps.runId, task_id: pr.taskId ?? "SWEEP",
+      pr_number: pr.prNumber, head_sha: pr.headSha, shadow, ...decision };
+    appendLine(deps.ledgerPath, receipt);
+    loopDecisions.set(pr.prNumber, receipt);
+    if (!ledgerLines.includes(receipt)) ledgerLines.push(receipt);
+  };
   // W1-T7734: entries acting on a view read DURING this pass, and when each read happened.
   const rederivedIndices = new Set<number>();
   const freshReadAtMs = new Map<number, number>();
@@ -31082,6 +31117,8 @@ async function runSweepPinned(
       });
     }
 
+    const observation = loopObservations.get(lightPassHeadKey(pr));
+    if (!deps.dryRun && observation && !loopDecisions.has(pr.prNumber)) recordLoopDecision(pr, observation, true);
     // Preview writes nothing; unchanged contradictory reviews checkpoint only when backoff is due.
     if (!deps.dryRun && !quietContradictoryRows.has(index) && !(deduped && gardenRecordRefusals.has(pr.prNumber))) {
       // W1-T2345 — this PASS's own repeat-streak figures, computed once per PR earlier in the walk
@@ -31280,23 +31317,8 @@ async function runSweepPinned(
         continue;
       }
     }
-    const loopDecision = loopDecisions.has(pr.prNumber) ? undefined : decideLoopOutcome({
-      taskId: pr.taskId, prNumber: pr.prNumber, prUrl: pr.prUrl, headSha: pr.headSha,
-      reviewInputDigest: pr.reviewInputDigest,
-      reviewState: pr.reviewState, checksGreen: pr.checksState === "green", mergeClean: pr.mergeState === "clean",
-      changedFiles: pr.changedFiles,
-      pushThroughFollowUp: /(?:^|\n)\s*push-through-follow-up:\s*\S+/i.test(pr.body ?? ""),
-      ciFailures: pr.ciFailures?.map(failure => failure.name), conflictedFiles: pr.mergeConflict?.files.map(file => file.path),
-      ledger: ledgerLines,
-    });
-    if (loopDecision && !deps.dryRun) {
-      const receipt = { ts: clockFromMillisFn(() => now).iso(), step: "loop.decision", run_id: deps.runId, task_id: pr.taskId ?? "SWEEP",
-        pr_number: pr.prNumber, head_sha: pr.headSha, shadow: true, ...loopDecision };
-      appendLine(deps.ledgerPath, receipt);
-      // sweep.disposed is retained by rotation; carry the shadow receipt without a new retention rule.
-      loopDecisions.set(pr.prNumber, receipt);
-      if (!ledgerLines.includes(receipt)) ledgerLines.push(receipt);
-    }
+    const loopDecision = loopDecisionFor(pr);
+    if (loopDecision) loopObservations.set(lightPassHeadKey(pr), loopDecision);
     const priorGardenClose = ledgerLines.findLast(row => row.step === "sweep.disposed" &&
       row.pr_number === pr.prNumber && row.disposition === "stale" && row.acted === true &&
       typeof row.garden_record_refusal === "string");
@@ -33736,6 +33758,7 @@ async function runSweepPinned(
               }
               let progressDecision: FixProgressVerdict | undefined;
               let progressParkedReason: string | undefined;
+              let pushThrough: LoopDecision | undefined;
               // remudero-console #2035: an escalated latch keys on the head and its round history, and a plan
               // amendment on main moves neither, so it held a PR for 30+ hours after its contract was fixed.
               // Each latched pass records the contract revision it stands on; when main's differs, take main
@@ -33789,6 +33812,36 @@ async function runSweepPinned(
                   const amended = await refreshAmendedContract(latched, inputKey);
                   if (amended !== undefined) standDownReason = amended;
                   return false;
+                }
+                if (loopDecision && await loopRemedyDue(pr, loopDecision)) {
+                  const route = loopDecision.route;
+                  const why = `loop decision ${loopDecision.trigger}: ${route}`;
+                  const host = deps.parkedPr;
+                  if ((route === "split" || route === "close-and-rebuild") && host) {
+                    const remedy = route === "split" ? "split-follow-up" : route;
+                    const parkedFacts = await parkedPrFacts(pr, { redChecks: redCheckNames(pr).filter(r => !r.startsWith("review:")),
+                      fixModelOrder: policy.fixModelOrder ?? DEFAULT_FIX_MODEL_ORDER }, ledgerLines, host);
+                    const parked = await actOnParkedPr(pr, { remedy, reason: why, inputCriteria: parkedFacts.unmetCriteria },
+                      parkedFacts, ledgerLines, host, { runId: deps.runId, ledgerTaskId: escalationTaskIdFor(pr),
+                        nowIso: clockFromMillisFn(() => now).iso(), cause: "loop-decision", text: why,
+                        append: row => appendLine(deps.ledgerPath, row), ...parkedPrLiveHead(deps, pr) });
+                    if (parked.liveHeadSha !== undefined || parked.heldTaskId !== undefined && parked.error === undefined) {
+                      acted = parked.liveHeadSha === undefined;
+                      spent = false;
+                      byDisposition[disposition]--;
+                      disposition = "wait";
+                      byDisposition[disposition]++;
+                      ruleBlockerByIndex.set(prIndex, acted && parked.remedy === "split-follow-up" ? "awaiting-review" : "other");
+                      reason = parked.reason;
+                      if (acted) recordLoopDecision(pr, { ...loopDecision, route: parked.remedy === "split-follow-up" ? "split" : "close-and-rebuild" }, false);
+                      return false;
+                    }
+                  } else if (route === "push-through") {
+                    pushThrough = loopDecision;
+                  }
+                  progressDecision = { verdict: "continue", reason: why };
+                  pr.progressContinue = { reason: why };
+                  return true;
                 }
                 const result = await judgeWithMemoryWait<FixProgressReaskResult>(pr, async () => {
                   const { decision: result, receipt } = await resolveFixProgress(input, ledgerLines,
@@ -34893,7 +34946,8 @@ async function runSweepPinned(
               const canRetryScope = retryPaths !== undefined && roundHold?.hold === "NEEDS_SCOPE" && !proofRepairActive;
               if (!planOnlyRoute && !canRetryScope && standDownForPriorRound(roundHold)) break;
               if (!planShardRepairDue && !proofRepairFlagRung && !await askProgress()) break;
-              const stall = planShardRepairDue || proofRepairFlagRung ? undefined : await takeStallRemedy(pr, ledgerLines, policy, deps, readOpenEscalations);
+              const stall = planShardRepairDue || proofRepairFlagRung || pushThrough ? undefined
+                : await takeStallRemedy(pr, ledgerLines, policy, deps, readOpenEscalations);
               if (stall?.kind === "hold") {
                 acted = false;
                 standDownReason = stall.reason;
@@ -34952,6 +35006,7 @@ async function runSweepPinned(
               if (deps.detachFixWait) {
                 const refusal = await detachFixDispatch(pr, (onPhase, decided) => fixClaim.run(() => deps.dispatchFix(pr, decided ?? fixEvidence, onPhase, fixClaim.control)), fixClaim, undefined, fixEvidence);
                 if (refusal) [acted, standDownReason] = [false, refusal];
+                else if (pushThrough) recordLoopDecision(pr, pushThrough, false);
                 const waitingReviewRun = fixWaitReviewRun(refusal);
                 if (waitingReviewRun !== undefined) extraDisposedFields = { ...extraDisposedFields, review_run: waitingReviewRun };
                 break;
@@ -34960,6 +35015,7 @@ async function runSweepPinned(
               if (dispatchOutcome !== undefined) spent = dispatchFixSpent(dispatchOutcome);
               const declinedReason = fixClaimDeclinedReason(dispatchOutcome) ?? fixRoundNotRunReason(dispatchOutcome);
               if (declinedReason) [acted, standDownReason] = [false, declinedReason];
+              else if (pushThrough) recordLoopDecision(pr, pushThrough, false);
               break;
             }
             case "conflicted": {
