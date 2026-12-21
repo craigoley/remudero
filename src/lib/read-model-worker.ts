@@ -29,7 +29,7 @@ import { createInboxThreadView, INBOX_THREAD_VIEW_NAME } from "./inbox-thread-vi
 import { createInboxThreadsView, INBOX_THREADS_VIEW_NAME } from "./inbox-threads-view.js";
 import { createInstancesView, INSTANCES_VIEW_NAME, INSTANCES_QUALIFICATION_GENERATION } from "./instances-view.js";
 import { LEDGER_FILENAME } from "./ledger-path.js";
-import { FUTURE_ROW_TOLERANCE_MS, LEDGER_PROJECTOR_SCHEMA_VERSION, createLedgerProjector, openProjectorReadModel, type LedgerProjector, type ProjectorTickResult } from "./ledger-projector.js";
+import { FUTURE_ROW_TOLERANCE_MS, LEDGER_PROJECTOR_SCHEMA_VERSION, createLedgerProjector, openProjectorReadModel, watchLedgerDir, type LedgerProjector, type ProjectorTickResult } from "./ledger-projector.js";
 import { createNavBadgeReadModelView, NAV_BADGE_VIEW_NAME } from "./nav-badge-view.js";
 import { createNowView, NOW_VIEW_NAME } from "./now-view.js";
 import { BOARD_CATALOG_WIRE_VERSION, createBoardCatalogParentBridge, createWorkerBoardCatalogClient,
@@ -1316,6 +1316,7 @@ export function createReadModelTicker(opts: ReadModelTickerOptions): ReadModelTi
     if (comparator && comparator.db === slot.db) { comparator.shadow.close(); comparator = undefined; }
     slot.db?.close();
     slot.db = undefined;
+    slot.projector?.close();
     slot.projector = undefined;
     slot.lease = undefined;
     slot.ino = undefined;
@@ -1375,7 +1376,7 @@ export function createReadModelTicker(opts: ReadModelTickerOptions): ReadModelTi
       const db = slot.db;
       withWriteTransaction(db, got.lease, () => db.exec(`${VIEW_BODY_DDL} ${SOURCE_SNAPSHOT_DDL}`));
       slot.projector = createLedgerProjector({
-        ledgerDir: slot.instance.ledgerDir, db, lease: got.lease, clock,
+        ledgerDir: slot.instance.ledgerDir, db, lease: got.lease, clock, watch: watchLedgerDir,
         beforeCheckpoint: () => {
           if (stopRequested()) throw new ReadModelStopRequested();
         },
