@@ -21056,7 +21056,7 @@ export interface SweepDeps {
    *  review-eligible, on the context `rmd review` builds (src/cli/commands/review.ts refreshHeadAtEligibility). Absent,
    *  the ask is put only by `rmd review` once a reviewer slot opens, as before. It is handed the pass's own ledger read,
    *  so a daemon-loop pass never scans the ledger again for it. */
-  refreshHeadAtEligibility?: (pr: OpenPrView, ledger: ReadonlyArray<Record<string, unknown>>) => Promise<BeforeReviewRefresh>;
+  refreshHeadAtEligibility?: (pr: OpenPrView, ledger: ReadonlyArray<Record<string, unknown>>, released?: AbortSignal) => Promise<BeforeReviewRefresh>;
   /** W1-T5491: the light pass owns this review promise and releases its reservation on settlement. The daemon's
    *  full pass sets it too: it then waits for each review's disposition row, never for the review, and pulls the next. */
   detachReviewWait?: (work: Promise<void>) => void;
@@ -39465,15 +39465,28 @@ function reviewAdmissionOutcomeKnown(
 
 /** W1-T17608: each open pull request's newest head the sweep put the refresh-before-review ask for, by PR url, and its
  *  ruling once the ask settles. One ask per head per process; a newer head replaces the entry. */
-const eligibilityRefreshes = new Map<string, { headSha: string; ruling?: BeforeReviewRefresh }>();
+const eligibilityRefreshes = new Map<string, EligibilityRefresh>();
+interface EligibilityRefresh { headSha: string; startedAtMs: number; release: AbortController; ruling?: BeforeReviewRefresh }
+
+/** W1-T17750: how long one refresh ask may hold its head's review. The hold only saves a reviewer slot: `rmd review` puts the
+ *  same ask at its own start. On 2026-12-21 the hold had no limit, and #23103, the expedited one, stood down in three passes
+ *  from 22:15:45Z to 22:28:11Z on an ask that never settled. */
+export const ELIGIBILITY_REFRESH_HOLD_MS = 5 * 60_000;
 
 /** W1-T17608: why no review is admitted for this head now, or undefined: the sweep's refresh ask for it still runs (two
  *  writers would race for its branch), or it ruled the head refreshed, so its branch was updated (or already had been) and
- *  its new head is the one reviewed. Every other ruling admits the head as before, and `rmd review` asks again. */
+ *  its new head is the one reviewed. Every other ruling admits the head as before, and `rmd review` asks again. An ask still
+ *  running after {@link ELIGIBILITY_REFRESH_HOLD_MS} is released: it may no longer update the branch, and the head is admitted. */
 export function eligibilityRefreshWait(pr: Pick<OpenPrView, "prUrl" | "headSha">): string | undefined {
   const asked = eligibilityRefreshes.get(pr.prUrl);
   if (asked?.headSha !== pr.headSha) return undefined;
-  if (asked.ruling === undefined) return ELIGIBILITY_REFRESH_RUNNING_REASON;
+  if (asked.ruling === undefined) {
+    const heldMs = systemClock.now() - asked.startedAtMs;
+    if (heldMs < ELIGIBILITY_REFRESH_HOLD_MS) return `${ELIGIBILITY_REFRESH_RUNNING_REASON}, ${Math.round(heldMs / 1000)} s so far`;
+    // W1-T17750: the ask is told first that it may no longer write, so it cannot replace the head under the review.
+    asked.release.abort(new Error(`the refresh ask held its head's review for ${Math.round(heldMs / 1000)} s and was released`));
+    return undefined;
+  }
   return asked.ruling.outcome === "refreshed" ? `${ELIGIBILITY_REFRESHED_REASON} (${asked.ruling.cause ?? "refreshed"})` : undefined;
 }
 /** W1-T17608: the stand-down while the sweep's refresh-before-review ask for the head runs detached. */
@@ -39497,17 +39510,24 @@ function eligibilityRefreshDue(pr: OpenPrView, policy: SweepPolicy, now: number,
  *  one macrotask, so an ask the host already answered settles in it, and a later pass reads any other. Meanwhile the pass
  *  admits every other head. The ruling comes from the review lane's own rule and context: this changes when it is asked,
  *  never what it decides, and `rmd review` still asks at its start as the backstop. */
-export async function startEligibilityRefreshes(prs: readonly OpenPrView[], deps: Pick<SweepDeps, "refreshHeadAtEligibility" | "dryRun">,
+export async function startEligibilityRefreshes(prs: readonly OpenPrView[], deps: Pick<SweepDeps, "refreshHeadAtEligibility" | "dryRun" | "log">,
   policy: SweepPolicy, now: number, lines: ReadonlyArray<Record<string, unknown>>, outcomes: ReviewAdmissionOutcomes): Promise<void> {
   const ask = deps.refreshHeadAtEligibility;
   if (ask === undefined || deps.dryRun) return;
   let started = false;
   for (const pr of prs) {
     if (eligibilityRefreshes.get(pr.prUrl)?.headSha === pr.headSha || !eligibilityRefreshDue(pr, policy, now, lines, outcomes)) continue;
-    const entry: { headSha: string; ruling?: BeforeReviewRefresh } = { headSha: pr.headSha };
+    const entry: EligibilityRefresh = { headSha: pr.headSha, startedAtMs: systemClock.now(), release: new AbortController() };
     eligibilityRefreshes.set(pr.prUrl, entry);
-    const work = Promise.resolve().then(() => ask(pr, lines)).then((ruling) => { entry.ruling = ruling; }, (error: unknown) => {
-      entry.ruling = { outcome: "unread", why: String((error as Error)?.message ?? error) };
+    const named = { pr_number: pr.prNumber, head_sha: pr.headSha };
+    deps.log?.("sweep.eligibility_refresh.started", named);
+    const settle = (ruling: BeforeReviewRefresh) => {
+      entry.ruling = ruling;
+      deps.log?.("sweep.eligibility_refresh.settled", { ...named, outcome: ruling.outcome, ...("why" in ruling ? { reason: ruling.why } : {}),
+        elapsed_ms: systemClock.now() - entry.startedAtMs, released: entry.release.signal.aborted });
+    };
+    const work = Promise.resolve().then(() => ask(pr, lines, entry.release.signal)).then(settle, (error: unknown) => {
+      settle({ outcome: "unread", why: String((error as Error)?.message ?? error) });
     });
     detachSweepAction(work, { actionKind: "light-pass-action", taskId: pr.taskId ?? `PR-${pr.prNumber}` });
     started = true;
