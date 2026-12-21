@@ -147,6 +147,25 @@ test("W1-T17589 criterion 2: invariant:a-failed-profile-is-a-row: a worker that 
   assert.equal(calls.at(-1), "disconnect");
 });
 
+test("W1-T17589 criterion 2: invariant:a-failed-profile-is-a-row: a real worker that exits while sampling, as the heavy lane does when idle, leaves the row to the remaining threads", async () => {
+  const worker = new Worker("setInterval(() => { let x = 0; for (let i = 0; i < 1e5; i++) x += i; }, 1); setTimeout(() => process.exit(0), 200);",
+    { eval: true, name: "rmd-exits-mid-profile" });
+  await new Promise((resolve) => worker.once("online", resolve));
+  const exited = new Promise((resolve) => worker.once("exit", resolve));
+  const rows: Array<Record<string, unknown>> = [];
+  const respond = createThreadProfileResponder("read-model", (_step, extra) => void rows.push(extra), profileOwnThreads, 600);
+  assert.equal(respond("over_budget"), true);
+  await exited;
+  const deadline = Date.now() + 5_000;
+  while (rows.length === 0 && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 25));
+  assert.equal(rows.length, 1, "the profile ends and writes its row although the exited worker never answers its stop");
+  assert.equal(rows[0]!.ok, true);
+  const names = (rows[0]!.threads as Array<{ thread: string }>).map((t) => t.thread);
+  assert.ok(names.includes("MainThread") && !names.includes("rmd-exits-mid-profile"), names.join(","));
+  assert.equal(respond("over_budget"), true, "the responder takes the next ask");
+  await new Promise((resolve) => setTimeout(resolve, 700));
+});
+
 test("W1-T17589 criterion 2: invariant:a-failed-profile-is-a-row: a profile or row write that throws is reported on stderr, never thrown into serve", async () => {
   const unhandled: unknown[] = [];
   const onUnhandled = (reason: unknown): void => void unhandled.push(reason);

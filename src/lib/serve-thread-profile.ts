@@ -133,7 +133,9 @@ export async function profileOwnThreads(options: ProfileOwnThreadsOptions = {}):
       const info = params.workerInfo as { title?: unknown } | undefined;
       workers.push({ sessionId: String(params.sessionId), title: typeof info?.title === "string" ? info.title : "worker", started: false });
     });
+    const detached = new Set<string>();
     live.on("NodeWorker.detachedFromWorker", ({ params }) => {
+      detached.add(String(params.sessionId));
       const prefix = `${String(params.sessionId)}:`;
       for (const [key, waiting] of pending) {
         if (!key.startsWith(prefix)) continue;
@@ -156,6 +158,7 @@ export async function profileOwnThreads(options: ProfileOwnThreadsOptions = {}):
       else waiting.resolve(reply.result);
     });
     const postWorker = (sessionId: string, method: string, params: Record<string, unknown> = {}): Promise<unknown> => new Promise((resolve, reject) => {
+      if (detached.has(sessionId)) return reject(new Error("worker detached"));
       const id = ++next;
       pending.set(`${sessionId}:${id}`, { resolve, reject });
       post("NodeWorker.sendMessageToWorker", { sessionId, message: JSON.stringify({ id, method, params }) }).catch(reject);
