@@ -103,6 +103,8 @@
     own Now tab will consume, fb-1784770111145-cf7c24), and none of the three incidents above was surfaced by
     the console — it has no LIVENESS or LATCHES pane at all."
   design: |
+    NO-INVARIANTS: This closed record's reference correction changes no runtime behavior, output buckets,
+    receipts, defaults, error/unknown paths or public side effects; the existing status implementation is unchanged.
     EXTENDS: src/lib/status-board.ts — the existing StatusBoardModel read model, built by
     buildStatusBoardAsync / buildStatusBoard and projected by renderStatusBoardText or `--json`.
     ONE READ MODEL, TWO RENDERERS. Both project THAT — no second derivation, so the console can never disagree
