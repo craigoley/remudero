@@ -10,6 +10,7 @@
 # so the brief names an ops-catalog record the worktree never mounts.
 # R126: W1-T16764 reports its task record's path absent from its worktree.
 # R127: W1-T15575, W1-T15293, W1-T16076 (two runs), W1-T13722 and W1-T16778 (for W1-T14908) cannot locate their records.
+# W1-T14295 (run W1-T14295-1797299989750): reports its task record absent; no record is invented; searched this checkout's tree only.
 id: P68
 title: 'Recon and implement workers are dispatched without the task record they exist to scope'
 status: open
