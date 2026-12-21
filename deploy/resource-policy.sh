@@ -636,18 +636,18 @@ resource_policy_build_args() {
 # claimant on the same budget as the containers above: RMD_SESSION_MEMORY_WEIGHT against
 # RMD_MEMORY_WEIGHTS. It is rounded to RMD_SESSION_HIGH_STEP_MIB so a MemTotal that moves by a few
 # MiB across kernels never rewrites the file. The container shares are left as they are: memory.high
-# is soft, and on this host their working-set floors already exceed the budget. CPUWeight also goes
-# on user.slice, which competes with system.slice; the UID slice alone has no rival (W1-T12060).
+# is soft, and on this host their working-set floors already exceed the budget.
 RMD_SESSION_MEMORY_WEIGHT="${RMD_SESSION_MEMORY_WEIGHT:-24}"
 RMD_SESSION_CPU_WEIGHT="${RMD_SESSION_CPU_WEIGHT:-30}"
 RMD_SESSION_HIGH_STEP_MIB="${RMD_SESSION_HIGH_STEP_MIB:-256}"
+RESOURCE_POLICY_SYSTEMD_DEFAULT_CPU_WEIGHT=100
 
 # Sets RP_SESSION_HIGH_MIB (empty when MemTotal is unreadable) and RP_SESSION_NOTE.
 resource_policy_session_slice() {
   local total budget sum=0 entry share step="${RMD_SESSION_HIGH_STEP_MIB}"
   RP_SESSION_HIGH_MIB="" RP_SESSION_NOTE=""
   if ! total="$(resource_policy_mem_total_mib)" || [ -z "${total}" ]; then
-    RP_SESSION_NOTE="NO session cap — host MemTotal unreadable at ${RMD_MEMINFO_PATH:-/proc/meminfo}, CPUWeight ${RMD_SESSION_CPU_WEIGHT} on user.slice"
+    RP_SESSION_NOTE="NO session cap — host MemTotal unreadable at ${RMD_MEMINFO_PATH:-/proc/meminfo}"
     return 0
   fi
   budget=$((total - RMD_HOST_RESERVE_MIB))
@@ -657,16 +657,54 @@ resource_policy_session_slice() {
   [ "${step}" -gt 0 ] 2>/dev/null || step=1
   share=$(((share + step / 2) / step * step))
   if [ "${share}" -le 0 ]; then
-    RP_SESSION_NOTE="NO session cap — weight ${RMD_SESSION_MEMORY_WEIGHT}/${sum} of a ${budget} MiB budget rounds to nothing, CPUWeight ${RMD_SESSION_CPU_WEIGHT} on user.slice"
+    RP_SESSION_NOTE="NO session cap — weight ${RMD_SESSION_MEMORY_WEIGHT}/${sum} of a ${budget} MiB budget rounds to nothing"
     return 0
   fi
   RP_SESSION_HIGH_MIB="${share}"
-  RP_SESSION_NOTE="session MemoryHigh ${share} MiB = weight ${RMD_SESSION_MEMORY_WEIGHT}/${sum} of a ${budget} MiB budget (host ${total} - reserve ${RMD_HOST_RESERVE_MIB}), CPUWeight ${RMD_SESSION_CPU_WEIGHT} on user.slice"
+  RP_SESSION_NOTE="session MemoryHigh ${share} MiB = weight ${RMD_SESSION_MEMORY_WEIGHT}/${sum} of a ${budget} MiB budget (host ${total} - reserve ${RMD_HOST_RESERVE_MIB}), CPUWeight ${RMD_SESSION_CPU_WEIGHT} on the UID slice"
+}
+
+resource_policy_session_scope_weight() {
+  local build="$RMD_BUILD_CPU_SHARES" serve="$RMD_SERVE_CPU_SHARES" weight
+  if ! [[ "$build" =~ ^[0-9]+$ && "$serve" =~ ^[0-9]+$ ]] || ((10#$build >= 10#$serve)); then
+    printf 'resource policy: session CPU weight requires 0 <= RMD_BUILD_CPU_SHARES < RMD_SERVE_CPU_SHARES\n' >&2
+    return 1
+  fi
+  weight=$((RESOURCE_POLICY_SYSTEMD_DEFAULT_CPU_WEIGHT * 10#$build / 10#$serve))
+  if [ "$weight" -lt 1 ]; then weight=1; fi
+  printf '%s\n' "$weight"
+}
+
+resource_policy_session_scope_dropin() {
+  local weight
+  weight="$(resource_policy_session_scope_weight)" || return 1
+  printf '# Rendered by deploy/install-host-units.sh from deploy/resource-policy.sh; edits are converged away.\n'
+  printf '# Session CPUWeight %s from default %s times RMD_BUILD_CPU_SHARES=%s / RMD_SERVE_CPU_SHARES=%s.\n' \
+    "$weight" "$RESOURCE_POLICY_SYSTEMD_DEFAULT_CPU_WEIGHT" "$RMD_BUILD_CPU_SHARES" "$RMD_SERVE_CPU_SHARES"
+  printf '[Scope]\nCPUWeight=%s\n' "$weight"
 }
 
 resource_policy_session_cpu_slice_dropin() {
-  printf '# CPUWeight %s on user.slice, the sibling of system.slice (W1-T12060).\n' "${RMD_SESSION_CPU_WEIGHT}"
-  printf '[Slice]\nCPUWeight=%s\n' "${RMD_SESSION_CPU_WEIGHT}"
+  local default="$RESOURCE_POLICY_SYSTEMD_DEFAULT_CPU_WEIGHT" peer="${1:-$RESOURCE_POLICY_SYSTEMD_DEFAULT_CPU_WEIGHT}"
+  local baseline="$RMD_SESSION_CPU_WEIGHT" scope numerator denominator weight
+  scope="$(resource_policy_session_scope_weight)" || return 1
+  if ! [[ "$baseline" =~ ^[0-9]+$ ]] || ((10#$baseline < 1)); then
+    printf 'resource policy: RMD_SESSION_CPU_WEIGHT must be a positive integer\n' >&2
+    return 1
+  fi
+  baseline=$((10#$baseline))
+  # Compare against the old parent weight after the existing cap below system.slice.
+  if [ "$baseline" -ge "$peer" ]; then baseline=$((peer - 1)); fi
+  # Preserving user@'s old host share with one busy session binds. With more sessions,
+  # the smaller session weight only increases the ratio of the new user@ share to the old one.
+  numerator=$((peer * baseline * (default + scope)))
+  denominator=$((2 * default * (baseline + peer) - baseline * (default + scope)))
+  weight=$(((numerator + denominator - 1) / denominator))
+  printf '# user.slice baseline CPUWeight %s, system.slice %s, session scopes %s.\n' "$baseline" "$peer" "$scope"
+  printf '# With both slices contending, user.slice gets %s/(%s+%s) of host CPU, formerly %s/(%s+%s).\n' \
+    "$weight" "$weight" "$peer" "$baseline" "$baseline" "$peer"
+  printf '# With one busy session, user@ gets %s/(%s+%s) of that share, formerly half.\n' "$default" "$default" "$scope"
+  printf '[Slice]\nCPUWeight=%s\n' "$weight"
 }
 
 # The systemd drop-in for user-<uid>.slice, or nothing when no cap can be sized.
