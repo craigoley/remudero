@@ -5,15 +5,15 @@ candidate through a bounded Architect worker, and ratifies an approved draft int
 
 Its comments used to carry 1,537 lines against 1,458 lines of code. A comment-compaction change cut
 them to the plain-language standard and moved the measured forensics — incident counts, spend
-figures, ledger measurements and the design argument behind each remedy — to this page. Every block
-below is reproduced VERBATIM from `src/lib/inbox.ts` at `origin/main` commit `d2a1c77`, as it stood
-before that compaction. Nothing here is a rule: the code and its tests are the authority, and this
-page is only the record of why each mechanism looks the way it does.
+figures, ledger measurements and the design argument behind each remedy — to this page. The archived
+comment blocks reproduce `src/lib/inbox.ts` at `origin/main` commit `d2a1c77`, as it stood before
+that compaction. The code and its tests are the authority for current behavior.
 
 The code keeps a one-line `// Why:` pointer wherever the history mattered.
 
 ## Contents
 
+- [#22428 cash draft diagnostics](#22428-cash-draft-diagnostics)
 - [The module header](#the-module-header) — base lines 36-84
 - [DAEMON_DRAFT_BATCH_CAP](#daemon_draft_batch_cap) — base lines 387-435
 - [evictRefusalPoisonedKeys](#evictrefusalpoisonedkeys) — base lines 454-489
@@ -51,6 +51,91 @@ The code keeps a one-line `// Why:` pointer wherever the history mattered.
 - [approveBatch](#approvebatch) — base lines 2874-2892
 - [materializeDraftTaskIds — the placeholder handoff](#materializedrafttaskids-the-placeholder-handoff) — base lines 2956-2964
 - [reframeProposal](#reframeproposal) — base lines 3110-3127
+
+## #22428 cash draft diagnostics
+
+Source audited at `9ea921d8a1`. #22428 (`e13154d938`) added the empty-reply diagnostic to the
+shared cash worker. The [worker-call failure audit](draft-and-cash-judge-call-failures.md) covers
+transport and launch failures separately.
+
+<!-- 22428_draft_diagnostic_producer -->
+
+[`spawnOpenWeightWorker`](../../src/lib/worker-provider.ts) calls `openWeightEmptyReply` on a
+completed provider turn with no structured tool calls and blank or missing assistant content.
+Missing assistant messages and truncated turns take error paths earlier. The classifier reads
+`reasoning_content` (or `reasoning`) and `usage.completion_tokens_details.reasoning_tokens`.
+A `to=functions.` marker yields `tool-in-reasoning`, other nonblank reasoning or a positive
+reasoning token count yields `reasoning-only`, and the remaining case yields `no-output`.
+
+The terminal result carries `openWeightEmptyReply` on `WorkerResult`. The adapter logs the same
+fields to process stderr under `worker.openweight.empty_reply`, with `deployment` alongside them.
+The fields are `cause`, provider `finishReason` (or `null`), `turn`, that turn's `completionTokens`
+(zero when unavailable), `reasoningTokens` (or `null`), and `reasoningChars`. Since #22614, an
+eligible cash Chat Completions turn with `tool-in-reasoning` or `reasoning-only` and turns left
+gets one follow-up. The adapter logs `worker.openweight.empty_reply_nudged` before asking and
+adds `afterNudge: true` if the terminal reply is still empty. A recovered answer has no terminal
+empty-reply diagnostic. #22724 added reasoning replay in provider requests on eligible follow-up
+and tool-call turns.
+
+The diagnostic exposes metadata about the reply. Reasoning text stays out of the event and the
+draft account, and the adapter's event goes to process stderr outside the returned `stderr` field.
+[`describeDraftParseFailure`](../../src/lib/inbox.ts) also keeps raw draft output out of the
+parse-failure row, which logs fragment and stamp counts, output length, and a derived message.
+Those bounds matter because failed drafts can print credentials.
+
+<!-- 22428_draft_diagnostic_consumers -->
+
+- `draftProposalBatch` forwards a cash worker's fallback result and reason to `runDraftRung`
+  through `onModelFallbackAttempt`. The rung calls `draftContractMissShape` on contract fallbacks
+  and on unparseable final or rescue results without a usage refusal. For a blank transcript
+  without a worker error the helper reads only `openWeightEmptyReply.cause`, yielding
+  `empty-<cause>` when present or `empty` when absent. Blank error results use the worker subtype.
+  `missDraftContract` skips results that did not start or ran no request, then counts
+  `<model>:<shape>`. `draftAccountRow` writes the map as `contract_misses` on the retained
+  `inbox.draft_account` row. [Batch wiring](../../src/run-task.ts) · [Draft rung](../../src/lib/inbox.ts) ·
+  [Draft account](../../src/lib/draft-account.ts) · [Ledger retention](../../src/lib/ledger.ts)
+- `fleet-heartbeat.sh` sums the map across live rows for the newest 100 distinct proposal IDs,
+  or fewer while collecting, and publishes the five largest counts as `draft_quality_contract_misses`.
+  The field is absent if the window has no map and says `none` if the maps are present but empty.
+  The cached 2026-12-19 02:45 UTC heartbeat at `8feb9de1f1` covered 75 proposals and published
+  `gpt-oss-120b:empty-reasoning-only:3,gpt-oss-120b:error-openweight-error:1`. That snapshot counts
+  terminal misses within its window and cannot measure recovery after the follow-up.
+  [Heartbeat reducer](../../scripts/fleet-heartbeat.sh)
+- The live draft evaluator in `buildInboxDraftSpawnArgs` parses the transcript, composes the
+  stamp, and checks lint with repair. A blank cash answer that reaches evaluation fails the
+  fragment contract and can advance the cash ladder. `spawnWorker` records `contract-failed`,
+  `clean`, `contract_failed`, and cost in `draft.routing.outcome` for that case. `draftStatsFromRows`
+  feeds attempts, clean credit, cost, contract failures and recent outcomes to `chooseDraftDeployment`.
+  The contract failure lowers clean yield and adds rescue cost to the routing score. The
+  `contract_misses` map and all empty-reply metadata are outside this input path.
+  [Evaluator wiring](../../src/run-task.ts) · [Cash ladder](../../src/lib/worker.ts) ·
+  [Routing statistics](../../src/lib/draft-routing.ts)
+
+<!-- 22428_draft_diagnostic_judges -->
+
+- `rmd inbox-bakeoff` runs the draft rung for each candidate. `scoreCandidate` uses `lint_clean`,
+  marker counts and the usage-refusal flag to count outcomes, along with spend to rank clean drafts
+  per dollar. A terminal blank can count as a contract error. The captured `inbox.draft_account`
+  map and the adapter's diagnostic fields are unused by the scorer. [Bakeoff scoring](../../src/lib/inbox-bakeoff.ts)
+- A cash risk judge reaches the same adapter. `realRiskJudge` parses `result.text` and retries an
+  unparseable answer up to its attempt bound, then returns the malformed-response outcome.
+  The worker-backed shadow uses capacity and error fields and parses `result.text`. A completed
+  blank yields `unparseable shadow verdict`, with no agreement score. Neither path reads
+  `openWeightEmptyReply` or `contract_misses`. Direct cash judge replay reads the provider envelope
+  itself and uses the reply text and refusal signals, including `finish_reason: content_filter`,
+  without running the adapter's empty-reply classifier. [Risk judge](../../src/lib/risk-judge.ts) ·
+  [Shadow judge](../../src/lib/judge-shadow.ts) · [Judge replay](../../src/lib/judge-replay-batch.ts)
+- `benchmarkNonDispatchSpawn` wraps production drafts and risk judgments. Its terminal
+  `worker.attempt` row can record a completed blank reply as `success: true` because the result
+  carries a success subtype with no worker error or usage refusal. `benchmarkWorkerAttemptResources`
+  keeps aggregate worker token and cost totals when observed, plus terminal evidence and any typed
+  worker error class. It omits all fields of `openWeightEmptyReply`, including the per-turn
+  counts. The attempt receipt describes the call, while the draft and judge parsers determine
+  whether it yielded an answer. [Benchmark receipts](../../src/lib/benchmark-run.ts)
+
+This trace supports no change to routing, judging or scoring. Those decisions already use the
+presence of a usable answer. The published counts establish visibility into terminal draft misses
+and provide no estimate of judge recurrence or follow-up recovery.
 
 ## The module header
 

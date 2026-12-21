@@ -12,7 +12,7 @@ import { closeSync, constants, existsSync, fstatSync, openSync, readdirSync, rea
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { isMainThread, parentPort, SHARE_ENV, Worker, workerData } from "node:worker_threads";
-import { setLedgerMemoRetentionContext } from "./ledger-union.js";
+import { installLedgerRotationReadSink, LEDGER_ROTATION_READS_STEP, setLedgerMemoRetentionContext } from "./ledger-union.js";
 import { fixedClock, systemClock, type Clock } from "./clock.js";
 import { captureSelectedRegistryIntent, copySelectedRegistryIntent, selectedRegistryObserverFromIntent,
   type SelectedRegistryConsumerOptions, type SelectedRegistryIntent } from "./selected-registry-consumers.js";
@@ -29,7 +29,7 @@ import { createInboxThreadView, INBOX_THREAD_VIEW_NAME } from "./inbox-thread-vi
 import { createInboxThreadsView, INBOX_THREADS_VIEW_NAME } from "./inbox-threads-view.js";
 import { createInstancesView, INSTANCES_VIEW_NAME, INSTANCES_QUALIFICATION_GENERATION } from "./instances-view.js";
 import { LEDGER_FILENAME } from "./ledger-path.js";
-import { FUTURE_ROW_TOLERANCE_MS, LEDGER_PROJECTOR_SCHEMA_VERSION, createLedgerProjector, openProjectorReadModel, type LedgerProjector, type ProjectorTickResult } from "./ledger-projector.js";
+import { FUTURE_ROW_TOLERANCE_MS, LEDGER_PROJECTOR_SCHEMA_VERSION, createLedgerProjector, openProjectorReadModel, watchLedgerDir, type LedgerProjector, type ProjectorTickResult } from "./ledger-projector.js";
 import { createNavBadgeReadModelView, NAV_BADGE_VIEW_NAME } from "./nav-badge-view.js";
 import { createNowView, NOW_VIEW_NAME } from "./now-view.js";
 import { BOARD_CATALOG_WIRE_VERSION, createBoardCatalogParentBridge, createWorkerBoardCatalogClient,
@@ -87,7 +87,7 @@ import { INBOX_VIEW_NAME, INBOX_QUALIFICATION_ERROR_META, INBOX_QUALIFICATION_PE
 import { effectiveViewMode, oldestAsOf, READ_MODEL_STATUS_VIEW, shadowSampled, shownReadiness, viewEtag, viewKey, type EffectiveViewMode, type ViewBody, type ViewBodyEntry, type ViewSource, type ViewSwitchMode } from "./views.js";
 import { describeSource, judgeLedgerReads, judgeSource, type SourcePhase } from "./view-freshness.js";
 import { forkWorkerEntry, startWorker, type WorkerEntryFork } from "./child-entry-argv.js";
-
+import { createThreadProfileResponder, READ_MODEL_THREAD_PROFILE_MESSAGE } from "./serve-thread-profile.js";
 const READ_MODEL_WORKER_KIND = "remudero-read-model" as const;
 /** The SSE publisher's cadence (design §1.1). */
 export const READ_MODEL_TICK_MS = 250;
@@ -716,6 +716,8 @@ export interface ReadModelTickerOptions {
   tickMs?: number;
   /** Checked between instances and inside every projector transaction, so a stop lands mid-rebuild. */
   stopRequested?: () => boolean;
+  /** Minimum time between per-instance projector cost rows; defaults to one minute. */
+  projectorCostIntervalMs?: number;
   /** Where the consistency oracle's escalations go; without it drift is still healed and recorded. */
   escalation?: EscalateDeps;
   consistencyWindowMs?: number;
@@ -1174,6 +1176,8 @@ interface Slot {
   db?: ReadModelDb;
   lease?: ReadModelLease;
   projector?: LedgerProjector;
+  projectorCost?: { ticks: number; rows_ingested: number; files_read: number; cpu_ms: number; wall_ms: number };
+  projectorCostLoggedAt?: number;
   /** The inode `db` was opened on: `rmd read-model rebuild` renames a new file over the path. */
   ino?: string;
   renewedAt: number;
@@ -1250,6 +1254,8 @@ export function createReadModelTicker(opts: ReadModelTickerOptions): ReadModelTi
     return { [INBOX_VIEW_NAME]: population };
   } : undefined;
   const tickMs = opts.tickMs ?? READ_MODEL_TICK_MS;
+  const projectorCostIntervalMs = opts.projectorCostIntervalMs ?? 60_000;
+  const projectorCostStartedAt = clock.now();
   const stopRequested = opts.stopRequested ?? (() => false);
   const windowMs = opts.consistencyWindowMs ?? ORACLE_DEFAULT_WINDOW_MS;
   const settleMs = opts.ingestSettleMs ?? ORACLE_INGEST_SETTLE_MS;
@@ -1310,6 +1316,7 @@ export function createReadModelTicker(opts: ReadModelTickerOptions): ReadModelTi
     if (comparator && comparator.db === slot.db) { comparator.shadow.close(); comparator = undefined; }
     slot.db?.close();
     slot.db = undefined;
+    slot.projector?.close();
     slot.projector = undefined;
     slot.lease = undefined;
     slot.ino = undefined;
@@ -1369,7 +1376,7 @@ export function createReadModelTicker(opts: ReadModelTickerOptions): ReadModelTi
       const db = slot.db;
       withWriteTransaction(db, got.lease, () => db.exec(`${VIEW_BODY_DDL} ${SOURCE_SNAPSHOT_DDL}`));
       slot.projector = createLedgerProjector({
-        ledgerDir: slot.instance.ledgerDir, db, lease: got.lease, clock,
+        ledgerDir: slot.instance.ledgerDir, db, lease: got.lease, clock, watch: watchLedgerDir,
         beforeCheckpoint: () => {
           if (stopRequested()) throw new ReadModelStopRequested();
         },
@@ -1411,7 +1418,7 @@ export function createReadModelTicker(opts: ReadModelTickerOptions): ReadModelTi
     try {
       if (!ensureLease(slot, now)) return;
       if (now >= slot.integrity!.at && !slot.integrity!.running) startIntegrity(slot, now);
-      const result = slot.projector!.tick({ budgetMs });
+      const result = projectSlot(slot);
       const db = slot.db!;
       const newest = db.prepare("SELECT max(ts_ms) AS m FROM seen WHERE ts_ms > 0 AND ts_ms <= ?").get(now + FUTURE_ROW_TOLERANCE_MS)?.m;
       // Stamped when the tick COMPLETED: a catch-up tick is judged from its end, not from its start.
@@ -1435,6 +1442,29 @@ export function createReadModelTicker(opts: ReadModelTickerOptions): ReadModelTi
       // failSlot logs it, backs this instance off, and closes the slot on a lost lease.
       failSlot(slot, now, error);
       watchProgress(slot, now, true);
+    }
+  }
+
+  function projectSlot(slot: Slot): ProjectorTickResult {
+    const cost = slot.projectorCost ??= { ticks: 0, rows_ingested: 0, files_read: 0, cpu_ms: 0, wall_ms: 0 };
+    const started = performance.now();
+    const cpu = process.threadCpuUsage();
+    try {
+      const result = slot.projector!.tick({ budgetMs });
+      cost.rows_ingested += result.fresh;
+      cost.files_read += result.archivesRead + Number(result.liveBytes > 0);
+      return result;
+    } finally {
+      const used = process.threadCpuUsage(cpu);
+      cost.ticks++;
+      cost.cpu_ms += (used.user + used.system) / 1_000;
+      cost.wall_ms += performance.now() - started;
+      const ended = clock.now();
+      if (ended - (slot.projectorCostLoggedAt ?? projectorCostStartedAt) >= projectorCostIntervalMs) {
+        log("read_model.projector_cost", { instance: slot.instance.name, ...cost });
+        slot.projectorCostLoggedAt = ended;
+        slot.projectorCost = undefined;
+      }
     }
   }
 
@@ -1839,7 +1869,7 @@ export function createReadModelTicker(opts: ReadModelTickerOptions): ReadModelTi
         const where = `${unit.view.name}@${unit.slot?.instance.name ?? "all"}:${opts.lane ?? (viewsOnly ? "views" : "projector")}`;
         const name = `${UNPUBLISHED_VIEW_INCIDENT}:${where}`;
         log("incident.event", {
-          run_id: `INCIDENT-${UNPUBLISHED_VIEW_INCIDENT}-${where}`, task_id: "INCIDENT", source: "daemon", kind: UNPUBLISHED_VIEW_INCIDENT, name,
+          run_id: `INCIDENT-${UNPUBLISHED_VIEW_INCIDENT}-${where}`, task_id: "INCIDENT", source: "daemon", kind: UNPUBLISHED_VIEW_INCIDENT, name, template_id: "read-model.view-unpublished",
           fingerprint: createHash("sha256").update(`${UNPUBLISHED_VIEW_INCIDENT}\u0000${name}`, "utf8").digest("hex"),
           message: `read-model unit ${where} has worked ${unit.openRun} view_builds windows without a ready build call; its longest healthy run is ${unit.healthyRun}` +
             `${cpuUs === undefined ? "" : `, and this window spent ${Math.round(cpuUs / 1000)} ms of thread CPU`}. Its stepped prepare is not finishing: read its read_model.slow_view stages.`,
@@ -2892,15 +2922,20 @@ function hostOf(slowLane: SlowLaneConfig | undefined): { host?: HostViewConfig }
  */
 export function runReadModelProcessChild(): void {
   const send = (value: unknown): void => { if (process.connected) process.send!(value as never); };
+  // W1-T17591: this process's rotation inflates, booked to the code that asked for each.
+  installLedgerRotationReadSink((reads) => send({ type: "log", step: LEDGER_ROTATION_READS_STEP, extra: { thread: "read-model", pid: process.pid, ...reads } }));
   process.on("disconnect", () => process.exit(0));
   process.once("message", (first: { type?: string; data?: Omit<ReadModelWorkerData, "signal">; stopReceipt?: string }) => {
     if (first?.type !== "init" || !first.data) return void process.exit(1);
     const receipt = first.stopReceipt;
     const listeners: Array<(msg: { type?: string }) => void> = [];
+    const profileChildThreads = createThreadProfileResponder("read-model", (step, extra) => send({ type: "log", step, extra }));
     process.on("message", (raw: unknown) => {
       const msg = catalogReplyFromParent(raw) as { type?: string; GH_TOKEN?: string | null };
       const pinned = planPinFromParent(msg);
       if (pinned) return void acceptForwardedThreadPlan(pinned, (step, extra) => send({ type: "log", step, extra: extra ?? {} }));
+      // W1-T17589: the child's own threads (the heavy view lane, the slow lane) are invisible to the generation's profile.
+      if (msg?.type === READ_MODEL_THREAD_PROFILE_MESSAGE) return void profileChildThreads(String((msg as { reason?: unknown }).reason ?? "over_budget"));
       if (msg?.type === "env") {
         if (typeof msg.GH_TOKEN === "string") process.env.GH_TOKEN = msg.GH_TOKEN;
         else delete process.env.GH_TOKEN;
@@ -3176,6 +3211,8 @@ export interface ReadModelWorkerHandle {
   reload(): number;
   /** Hands one sampled shadow request to the worker, which diffs it off serve's main thread. */
   shadow(request: ShadowRequest): void;
+  /** W1-T17589: asks the read-model child process to profile its threads and log one serve.thread_profile row. */
+  threadProfile?(reason: string): void;
   /** Asks the worker to materialize a key of an on-demand view (view-demand.ts); false when no worker is running to ask. */
   want?(view: string, key: string): boolean;
   /** While started, offers `sample` every key of each view switched `shadow` or `auto` on each switch recheck; its throttle keeps one per sample period. */
@@ -3676,6 +3713,8 @@ export function createReadModelWorker(opts: ReadModelWorkerOptions): ReadModelWo
       return { sharedRequests: true, key: inboxShadowSampleKey(data, new URLSearchParams(key), inboxScope) };
     },
     shadow: (request) => worker?.postMessage({ type: "shadow", ...request }),
+    // W1-T17589: only the child process answers; a worker thread is profiled with the generation that holds it.
+    threadProfile: (reason) => worker?.postMessage({ type: READ_MODEL_THREAD_PROFILE_MESSAGE, reason }),
     want: (view, key) => {
       if (!worker) return false;
       worker.postMessage({ type: "want", view, key });

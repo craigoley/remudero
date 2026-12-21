@@ -43,6 +43,7 @@ export const SITE_IMPORT_BASE = "main";
 export const SITE_IMPORT_GRANT = "GitHub App installation on craigoley/remudero-site with Contents: write and Pull requests: write";
 export const SITE_STAGE_SCRIPT = "scripts/import-model-field-note.mjs";
 export const SITE_STAGE_EXIT = { staged: 0, refused: 1, unchanged: 3 } as const;
+const PUBLICATION_REVIEW_LINE = "- Review: the fleet reviews this PR; the owner merge of this PR is the only publication gate.\n";
 
 /** What the W1-T10831 exporter returns when the pass asks it for a candidate after the released windows. */
 export type FieldNoteExport =
@@ -328,7 +329,7 @@ async function stagedFiles(siteDir: string): Promise<string[] | string> {
 
 /** Write the staged files onto ONE branch over REST and keep ONE ready PR open for it. */
 async function publish(fetch: GhApiFetcher, siteDir: string, workDir: string,
-  releaseId: string, files: string[], summary: string): Promise<Extract<SiteImportOutcome, { state: "staged" }>> {
+  releaseId: string, files: string[], summary: string, stagedNote: boolean): Promise<Extract<SiteImportOutcome, { state: "staged" }>> {
   const head = await runGit(["rev-parse", "HEAD", "HEAD^{tree}"], siteDir);
   const [baseSha, baseTree] = head.stdout.trim().split("\n");
   if (head.status !== 0 || !baseSha || !baseTree) throw new Error(`git-rev-parse-failed: ${head.stderr.trim()}`);
@@ -341,7 +342,8 @@ async function publish(fetch: GhApiFetcher, siteDir: string, workDir: string,
   const tree = post("git/trees", { base_tree: baseTree, tree: files.map((path) => ({ path, mode: "100644", type: "blob",
     content: readFileSync(join(siteDir, path), "utf8") })) });
   if (typeof tree?.sha !== "string") throw new Error("git-tree-write-returned-no-sha");
-  const title = `feat(field-trials): stage daily field note ${releaseId}`;
+  const title = stagedNote ? `feat(field-trials): stage daily field note ${releaseId}`
+    : `feat(field-trials): refresh daily field-trials data ${releaseId}`;
   const commit = post("git/commits", { message: `${title}\n\nStaged by the core field-trials collector; the fleet reviews it and only the owner merges it.`,
     tree: tree.sha, parents: [baseSha] });
   if (typeof commit?.sha !== "string") throw new Error("git-commit-write-returned-no-sha");
@@ -445,12 +447,12 @@ export async function syncFieldNoteSiteImport(input: SiteImportInput,
         aggregates.crossLabReview === undefined ? undefined : crossLabReviewLine(aggregates.crossLabReview)];
       return lines.reduce<string>((text, line) => line === undefined ? text : `${text.replace(/\n*$/, "\n")}${line}`, head);
     };
-    const ship = async (releaseId: string, files: string[], summary: string, fields: object): Promise<SiteImportOutcome> => {
+    const ship = async (releaseId: string, files: string[], summary: string, fields: object, stagedNote: boolean): Promise<SiteImportOutcome> => {
       const proof = await (deps.writeProof ?? appWriteProof())(`${SITE_IMPORT_OWNER}/${SITE_IMPORT_REPO}`);
       if (!proof.ok) return { state: "site-grant-missing", releaseId, reason: proof.reason, missing: proof.missing, grant: SITE_IMPORT_GRANT };
       try {
         const body = aggregateAcceptance(siteDir, files, summary);
-        return { ...await publish(deps.fetch ?? siteTokenFetch(proof.token), siteDir, workDir, releaseId, files, body), ...fields };
+        return { ...await publish(deps.fetch ?? siteTokenFetch(proof.token), siteDir, workDir, releaseId, files, body, stagedNote), ...fields };
       }
       catch (error) {
         const reason = String(error instanceof Error ? error.message : error);
@@ -467,8 +469,8 @@ export async function syncFieldNoteSiteImport(input: SiteImportInput,
       const releaseId = `data-${input.nowIso.slice(0, 10)}`;
       if (typeof files === "string") return { state: "stage-failed", releaseId, reason: files };
       const summary = withAggregateLines(`## Daily field-trials data: ${releaseId}\n\n- No field note this pass (${exported.reason}).\n`
-        + "- Review: the owner merge of this PR is the review.\n", aggregates);
-      return await ship(releaseId, files, summary, aggregates.fields);
+        + PUBLICATION_REVIEW_LINE, aggregates);
+      return await ship(releaseId, files, summary, aggregates.fields, false);
     }
     const releaseId = exported.note.releaseId;
     let script: string;
@@ -508,9 +510,9 @@ export async function syncFieldNoteSiteImport(input: SiteImportInput,
     if (unchanged && files === "stage-reported-staged-but-changed-nothing") return { state: "unchanged", releaseId, ...outcomeFields };
     if (typeof files === "string") return { state: "stage-failed", releaseId, reason: files };
     const staged = unchanged ? `## Daily field-trials data: ${releaseId}\n\n- The field note is unchanged.\n`
-      + "- Review: the owner merge of this PR is the review.\n" : readFileSync(summaryPath, "utf8");
+      + PUBLICATION_REVIEW_LINE : readFileSync(summaryPath, "utf8");
     // Awaited here, so the finally below never removes the checkout under a pending publish.
-    return await ship(releaseId, files, withAggregateLines(staged, aggregates), outcomeFields);
+    return await ship(releaseId, files, withAggregateLines(staged, aggregates), outcomeFields, !unchanged);
   } finally {
     rmSync(workDir, { recursive: true, force: true });
   }

@@ -103,7 +103,7 @@ import {
   type BootSweepInputs, type DispatchClaimReserverAsync,
 } from "../../lib/dispatch-claim.js";
 import { type ProjectPlanPhases, loadCreditStore, saveCreditStore, recordCredit, refusesAsPlanOnly, buildCommitTrailerIndex, planCreditOverridePath, projectPlan, independentBlockReleasesFrom, readLedgerLines, readLedgerSnapshot, buildLedgerIndex, createDispatchBreakerCache, evaluateDispatchBreakerCorroboratedDetailed, hasRepeatedTaskAttributableLifetimeDispatches, type LedgerLines, type LedgerSnapshot, type DispatchBreakerDetail, type GitHub, type PrRef, type StatusProjection, taskIdFromRunBranch } from "../../lib/status.js";
-import { DEFAULT_SWEEP_POLICY, productionFixPressure, readIdleLightCadence, readObservedReviewMedianMs, withSweepTaskReaders, type OpenPrView } from "../../lib/sweep.js";
+import { DEFAULT_SWEEP_POLICY, productionFixPressure, readIdleLightCadence, readObservedReviewMedianMs, wakeOnProceedingHandedOffHeadJudgment, withSweepTaskReaders, type OpenPrView } from "../../lib/sweep.js";
 import { startMainEntryWatch } from "../../lib/main-entry.js";
 import { createLiveSetKeeper, createPlanCopyBook, daemonHolderSource, observedPlanSync, startDaemonMemoryCensus } from "../../lib/daemon-memory-census.js";
 import { startDaemonHeapProfiler } from "../../lib/daemon-heap-profiler.js";
@@ -134,7 +134,7 @@ import { createSlotPreparer } from "../../lib/serve-slots.js";
 import { asyncGit, checkReviewerCodeFreshnessAsync, testRunnerOnItsOwnCheckout } from "../../lib/self-sync.js";
 import { withLiveEditLadders } from "../../lib/live-edit-ladder.js";
 import { checkSharedPause, checkSharedPauseFresh, disposeSharedPauseRefresh, prepareSharedPause, clearKick, consumeDrainNow, consumeRestartInPlace, clearPrAction, consumeStop, isQuietHours, isRecyclePauseDetail, kickFilePath, pauseDetail, pendingKicks, pendingPrActions, stopDetail } from "../../lib/fleet-control.js";
-import { lastClosedWakePath, readSweepWakeMarker, sweepWakeMarkerPath, wireSweepWakeToDaemon } from "../../lib/github-event-wake.js";
+import { lastClosedWakePath, readSweepWakeMarker, sweepWakeMarkerPath, wireSweepWakeToDaemon, type SweepWakeWiring } from "../../lib/github-event-wake.js";
 import { publishOperatorGithubLogins } from "../../lib/operator-github-logins.js";
 import { createLiveMergeHold, createRefillReader, decideRefillRead } from "../../lib/refill-snapshot-reuse.js";
 import { startInstallationTokenRefresh } from "../../lib/github-app.js";
@@ -373,12 +373,66 @@ function previousUnconfirmed(previous: Record<string, unknown> | undefined): str
   return Array.isArray(previous?.cash_unconfirmed_deployments) ? previous.cash_unconfirmed_deployments as string[] : [];
 }
 
+/** W1-T17652: the provider-loss pages this instance opened and has not closed yet, keyed by issue URL. */
+export function providerLossPagesPath(root: string): string {
+  return join(root, "state", "provider-loss-pages.json");
+}
+
+/** Absent, unreadable or malformed reads as no open pages: a lost file leaves a page open for the operator, it never closes one. */
+function readProviderLossPages(root: string): Record<string, string[]> {
+  try {
+    const parsed: unknown = JSON.parse(readFileSync(providerLossPagesPath(root), "utf8"));
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    return Object.fromEntries(Object.entries(parsed as Record<string, unknown>).filter((entry): entry is [string, string[]] =>
+      Array.isArray(entry[1]) && entry[1].every((name) => typeof name === "string")));
+  } catch {
+    // deliberate: no page file means no page this instance owes a close; the escalation stays open for the operator.
+    return {};
+  }
+}
+
+function writeProviderLossPages(root: string, pages: Record<string, string[]>, log: (step: string, extra: Record<string, unknown>) => void): void {
+  try {
+    mkdirSync(dirname(providerLossPagesPath(root)), { recursive: true });
+    writeFileSync(providerLossPagesPath(root), JSON.stringify(pages), { mode: 0o600 });
+  } catch (error) {
+    log("daemon.worker_providers_pages_write_failed", { reason: String((error as Error)?.message ?? error).slice(0, 300) });
+  }
+}
+
+/**
+ * W1-T17652: close each open provider-loss page whose every lost provider reads again at this start. A provider that only
+ * timed out is not present, so it keeps its page; a failed close keeps the page open and the next start retries it.
+ */
+async function closeRestoredProviderLossPages(opts: {
+  root: string; present: ReadonlySet<string>; at: string;
+  close?: (url: string, comment: string) => void | Promise<void>;
+  log: (step: string, extra: Record<string, unknown>) => void;
+}): Promise<void> {
+  const pages = readProviderLossPages(opts.root);
+  const restored = Object.entries(pages).filter(([, lost]) => lost.length > 0 && lost.every((name) => opts.present.has(name)));
+  if (restored.length === 0 || !opts.close) return;
+  for (const [url, lost] of restored) {
+    try {
+      await opts.close(url, `W1-T17652: every provider this page named reads again at the daemon start at ${opts.at} ` +
+        `(${lost.join(", ")}). Closing automatically; a fresh loss opens its own page.`);
+      delete pages[url];
+      opts.log("daemon.worker_providers_page_closed", { issue_url: url, restored_providers: lost });
+    } catch (error) {
+      opts.log("daemon.worker_providers_page_close_failed", { issue_url: url, reason: String((error as Error)?.message ?? error).slice(0, 300) });
+    }
+  }
+  writeProviderLossPages(opts.root, pages, opts.log);
+}
+
 export async function recordWorkerProvidersAtStart(opts: {
   config: Config;
   policy: EffectiveProviderRoutingPolicy;
   at: string;
   log: (step: string, extra: Record<string, unknown>) => void;
   raise: (escalation: Escalation) => string | Promise<string>;
+  /** W1-T17652: closes a provider-loss page once its providers read again; absent, pages stay open as before. */
+  close?: (url: string, comment: string) => void | Promise<void>;
 }): Promise<void> {
   const step = "daemon.worker_providers";
   const enabled = [...new Set(opts.policy.committed.enabledProviders)].sort();
@@ -441,6 +495,8 @@ export async function recordWorkerProvidersAtStart(opts: {
     ...(cashErrors.length ? { cash_read_error: cashErrors.join("; ") } : {}),
     comparison, ...(comparisonReason ? { comparison_reason: comparisonReason } : {}),
   });
+  await closeRestoredProviderLossPages({ root: opts.config.root, at: opts.at, close: opts.close, log: opts.log,
+    present: new Set([...enabled, ...cash.map((name) => `cash:${name}`)]) });
   if (!previous) return;
   const earlier = previous.enabled_providers as string[];
   const lost = lostWorkerProviders(earlier, enabled);
@@ -461,7 +517,7 @@ export async function recordWorkerProvidersAtStart(opts: {
   const key = createHash("sha256").update(JSON.stringify([priorSet, lost.sort()])).digest("hex");
   const restore = "Restore the provider configuration";
   try {
-    await opts.raise({ class: "MANUAL", taskId: `DAEMON-PROVIDERS:${key}`,
+    const url = await opts.raise({ class: "MANUAL", taskId: `DAEMON-PROVIDERS:${key}`,
       summary: `Worker providers lost at startup: ${lost.join(", ")}`,
       detail: `Lost: ${lost.join(", ")}. Config file: ${file}. Last start with these providers: ${previous.ts}. ` +
         (twice.length ? `Unconfirmed at two starts in a row (the startup probe timed out at both): ${twice.join(", ")}. ` : "") +
@@ -473,6 +529,9 @@ export async function recordWorkerProvidersAtStart(opts: {
       recommendation: restore,
       consequence: "The daemon continues with fewer worker providers until configuration or access is restored.",
     });
+    if (typeof url === "string" && url.startsWith("https://")) {
+      writeProviderLossPages(opts.config.root, { ...readProviderLossPages(opts.config.root), [url]: [...lost] }, opts.log);
+    }
   } catch (error) {
     opts.log("daemon.worker_providers_escalation_failed", { reason: String(error), lost_providers: lost });
   }
@@ -1459,6 +1518,12 @@ function warmStandbyRotations(stateDir: string, cache: ReturnType<typeof createL
   readRestartHistoryLines(stateDir, undefined, cache.hook(DAEMON_RESTART_HISTORY_STEPS), OPS_RESTART_HISTORY_STEPS);
 }
 
+/** W1-T17475 — a handed-off head's risk judgment that proceeds wakes the daemon's sleep between passes, so the pass
+ *  that arms its PR runs at once. The pool is the one this daemon's sweep reaches by its ledger path. Returns the unwiring. */
+export function wakeTheSweepOnAProceedingJudgment(ledgerPath: string, wiring: Pick<SweepWakeWiring, "wakeLocal">): () => void {
+  return wakeOnProceedingHandedOffHeadJudgment(ledgerPath, () => wiring.wakeLocal?.());
+}
+
 export async function daemonCommand(
   rest: string[],
   deps: {
@@ -2243,7 +2308,9 @@ export async function daemonCommand(
     log("daemon.provider_routing_policy_fallback", { reason: bootProviderRoutingPolicy.fallback.reason });
   }
   await recordWorkerProvidersAtStart({ config, policy: bootProviderRoutingPolicy,
-    at: clockFromMillisFn(deps.now).iso(), log, raise: raiseDuplicate });
+    at: clockFromMillisFn(deps.now).iso(), log, raise: raiseDuplicate,
+    // An injected raise files nowhere real, so nothing it returned is a page this process may close on GitHub.
+    close: deps.raiseEscalation ? undefined : (url, comment) => ghIssueGateway(target.owner, target.repo).closeWithComment?.(url, comment) });
   try {
     (deps.writeProviderRoutingStatus ?? writeProviderRoutingStatus)(config.root, {
       state: "not-probed",
@@ -2291,6 +2358,7 @@ export async function daemonCommand(
     onCheckBurstSettled: () => void mainHealthRung(),
   });
   cleanup.push({ resource: "github_event_wake", close: () => githubEventWake.close() });
+  cleanup.push({ resource: "risk_judgment_wake", close: wakeTheSweepOnAProceedingJudgment(ledgerPath, githubEventWake) });
   // W1-T15280: serve mounts this state but not this config, so it reads the operator list from here (operator-github-logins.ts).
   publishOperatorGithubLogins(config.root, config.operatorGithubLogins, log);
   const processKill = deps.processKill ?? ((pid: number, signal: NodeJS.Signals) => process.kill(pid, signal));
@@ -2407,8 +2475,6 @@ export async function daemonCommand(
       kill: (pid) => killProcessGroup(pid),
       ledger: orphanWorkerKillLedger(ledgerPath),
     });
-  // Land feedback only in this checkout's plan/feedback/ where captureFeedback writes it (W1-T530). A foreign target
-  // would otherwise open its PR in the wrong repo. The daemon ledger supplies standing holds (W1-T1000002).
   // Opening or reusing a landing PR hands it to review immediately (W1-T3990). Review owns exact-head
   // checks and idempotency. Failed requests leave the PR open for retry. See makeLandingReviewRequest (W1-T3995).
   // W1-T17088: on code behind main no reviewer starts here, since its verdict would be refused; the sweep reviews the PR.
@@ -2429,19 +2495,30 @@ export async function daemonCommand(
     `${target.owner}/${target.repo}`,
   );
   // W1-T5620: the per-poll rung awaits its plan-PR preflight off the loop; W1-T9695: so does the boot pass.
-  const feedbackLandingRungs = target.isSelf
-    ? (deps.feedbackLandingSweepRungs ?? feedbackLandingSweepRungs)(repoRoot, {
-        log,
-        ...(config.contributorAdmission === undefined ? {} : { publication: { mode: "shadow" as const, record: log } }),
-        ledgerLines: () => readLedgerLines(ledgerPath),
-        requestReview: requestLandingReview,
-        // W1-T5460: drain the console decisions `rmd serve` queued under the same state root.
-        stateRoot: config.root,
-        // W1-T12203: each pass also lands in the plan destination checkout while the host file names one.
-        planDestinationStateDir: join(config.root, "state"),
-      })
-    : undefined;
-  const sweepFeedbackLandingRung = feedbackLandingRungs?.perPoll;
+  const { perPoll: sweepFeedbackLandingRung } = (deps.feedbackLandingSweepRungs ?? feedbackLandingSweepRungs)(repoRoot, {
+    log,
+    ...(config.contributorAdmission === undefined ? {} : { publication: { mode: "shadow" as const, record: log } }),
+    ledgerLines: () => readLedgerLines(ledgerPath),
+    // W1-T16840: a foreign daemon can publish its staged captures only in the plan destination.
+    ...(target.isSelf ? { requestReview: requestLandingReview } : { destinationOnlyFor: [target, self] }),
+    stateRoot: config.root,
+    planDestinationStateDir: join(config.root, "state"),
+  });
+  const withDestinationFeedback = (sweep: NonNullable<DaemonDeps["sweep"]>): NonNullable<DaemonDeps["sweep"]> => {
+    if (target.isSelf) return sweep;
+    // The target sweep can queue own-red feedback. Publish it in the destination after reconciliation.
+    return async (continueReviewAdmissions) => {
+      try {
+        return await sweep(continueReviewAdmissions);
+      } finally {
+        try {
+          await sweepFeedbackLandingRung();
+        } catch (error) {
+          log("daemon.feedback_landing_sweep.failed", { error: String((error as Error)?.message ?? error) });
+        }
+      }
+    };
+  };
   // Assert clean ANTHROPIC env in the live process before the loop (W1-T12b). The W1-T115 temp sweep
   // is the ENOSPC backstop and records daemon.tmp_sweep. Injected loops use fixture holds unless checkPause is supplied.
   const checkPause = deps.checkPause ?? (deps.runDaemon ? () => pauseDetail(config.root) : () => checkSharedPause(config.root, realDeps().sharedPauseGit));
@@ -2758,11 +2835,12 @@ export async function daemonCommand(
     const buildSweepHook: DaemonSweepHookBuilder = (...args) => {
       const sweep: (continueReviewAdmissions?: ReviewAdmissionGate) => Promise<SweepCycleOutcome | void> =
         (deps.buildSweepHook ?? daemonDefaultBuildSweepHook)(...args);
-      return retirement.refuse("sweep", withGoalRemeasurement(
+      const reconcile = withGoalRemeasurement(
         withCiJudgeAfterSweep(withSweepTaskReaders(sweepTaskReaders, sweep), retiringCiJudgeKick(retirement, () => target.isSelf ? kickCiJudge?.() : undefined)),
         () => remeasureSettledGoals({ repoRoot: target.isSelf ? effectiveRepoRoot : targetCheckoutRoot, stateDir: join(config.root, "state"),
           tasks: activePlanRef.current.tasks, settled: (id) => lastProj?.get(id)?.indeterminate ? undefined : lastProj?.get(id)?.merged,
-          log }), log));
+          log }), log);
+      return retirement.refuse("sweep", withDestinationFeedback(reconcile));
     };
     const buildSweepLightHook: DaemonSweepLightHookBuilder = (...args) => {
       const light = withSweepTaskReaders(sweepTaskReaders, (deps.buildSweepLightHook ?? daemonDefaultBuildSweepLightHook)(...args));
@@ -3182,7 +3260,8 @@ export async function daemonCommand(
           ? withPendingCommitTasks(daemonFreshnessReads(repoRoot, process.env, { loadedCodeSha: daemonLoadedCodeSha }).checkFreshness, asyncGit(repoRoot))
           : withEscalationSpoolDrain(withLiveEditLadders(withPendingCommitTasks(daemonFreshnessReads(repoRoot, process.env, { loadedCodeSha: daemonLoadedCodeSha }).checkFreshness, asyncGit(repoRoot)), { ...liveEditLadderWiring(config), ...freshnessRestartLadder(policy.values.freshnessRestart) }), spoolDrain ?? escalationSpoolDrainWiring(config)),
           () => watchProviderReadability({ root: config.root, log, home: process.env.HOME ?? homedir(),
-            raise: (due) => raiseDuplicate(providerUnreadableEscalation(due)) }),
+            raise: (due) => raiseDuplicate(providerUnreadableEscalation(due)),
+            close: deps.raiseEscalation ? undefined : (url, comment) => ghIssueGateway(target.owner, target.repo).closeWithComment?.(url, comment) }),
           { clock: clockFromMillisFn(deps.now), onFault: (error) => log("provider.readability_watch_failed", { reason: String((error as Error)?.message ?? error).slice(0, 300) }) }),
         taskExpedite: catalogTaskExpedite(() => activePlanRef.current, currentOpsCatalog),
         taskEndsIncidents: catalogTaskEndsIncidents(() => activePlanRef.current, currentOpsCatalog),
@@ -3448,7 +3527,7 @@ export async function daemonCommand(
         // W1-T530: the per-poll half of the feedback-landing sweep — the SAME options daemonBoot's
         // pass runs with, wired here so an entry captured (or a landing attempt that failed)
         // BETWEEN polls is still found within one cycle; awaited off the loop (W1-T5620).
-        sweepFeedbackLanding: sweepFeedbackLandingRung,
+        sweepFeedbackLanding: target.isSelf ? sweepFeedbackLandingRung : undefined,
         // RETRO CADENCE TRIGGER (W1-T160) — SELF-TARGET ONLY: the retro reads/writes
         // THIS repo's own MASTER-PLAN/LEARNINGS.md/plan/tasks.yaml/state, never a
         // drained target's, so the trigger is wired only when the daemon is draining

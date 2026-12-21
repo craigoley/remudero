@@ -1,4 +1,4 @@
-import { lstatSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { join, posix } from "node:path";
 import type { SelectedModeSettings } from "./config-schema.js";
 export type { SelectedModeSettings } from "./config-schema.js";
@@ -26,36 +26,24 @@ export function instanceMode(ownerRepo: string, registryText: string | undefined
   }
 }
 
-/** W1-T13763: the two reads of the overlay pointer, a seam so a test can stage an EACCES on any uid, root included. */
+/** W1-T13763: the read of the overlay pointer, a seam so a test can stage an EACCES on any uid, root included. */
 export interface OverlayPointerIO {
   readIfExists(path: string): string | undefined;
-  lstat(path: string): unknown;
 }
 
-const OVERLAY_POINTER_FS: OverlayPointerIO = { readIfExists: readFileIfExists, lstat: lstatSync };
+const OVERLAY_POINTER_FS: OverlayPointerIO = { readIfExists: readFileIfExists };
 
+/** W1-T14348: only ENOENT on the pointer and ENOTDIR on `.remudero` mean "no pointer"; any other failure, a denied
+ *  search included, leaves the pointer unobservable and refuses rather than resolving live. */
 function overlayRegistryDeclared(repoRoot: string, io: OverlayPointerIO): boolean {
   try {
     const text = io.readIfExists(join(repoRoot, ".remudero", "overlay-home.json"));
     return text !== undefined
       && parseOverlayHome(text).paths.includes(posix.join(".remudero", DAEMON_INSTANCE_REGISTRY_BASENAME));
   } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    if (code === "ENOTDIR") return false;
-    if ((code === "EACCES" || code === "EPERM") && !overlayPointerPresent(repoRoot, io)) return false;
+    if ((error as NodeJS.ErrnoException).code === "ENOTDIR") return false;
     // The pointer's contents and host path can appear in the underlying error.
     throw new InstanceRegistryRuntimeError("overlay_pointer_unreadable");
-  }
-}
-
-/** True only when the pointer is demonstrably there: a denied search of `.remudero` proves nothing exists to honour. */
-function overlayPointerPresent(repoRoot: string, io: OverlayPointerIO): boolean {
-  try {
-    io.lstat(join(repoRoot, ".remudero", "overlay-home.json"));
-    return true;
-  } catch {
-    // ENOENT/ENOTDIR/EACCES/EPERM on the stat: no pointer can be shown, so the legacy live default stands.
-    return false;
   }
 }
 

@@ -27,7 +27,8 @@ import {
   type WipeTestFactorEffect,
 } from "./measurement-cadence.js";
 import type { WipeTestPair } from "./wipe-test.js";
-import { CHARS_PER_TOKEN, renderTokenWasteReport, reportTokenWaste } from "./token-waste.js";
+import { REVIEW_VERDICT_SETTLED_STEP } from "./review-verdict-settle.js";
+import { CHARS_PER_TOKEN, renderTokenWasteReport, reportTokenWaste, type TokenWasteRun } from "./token-waste.js";
 import { fixedClock, systemClock } from "./clock.js";
 
 /**
@@ -1345,7 +1346,7 @@ export function inboxNotifyChannel(root: string): NotifyChannel {
 const TOKEN_WASTE_INTERVAL_MINUTES = 7 * 24 * 60;
 
 /** The week's runs, newest first, measured from their transcripts and rendered per task class.
- *  Empty when the weekly interval has not passed or no run started in the week. */
+ *  Empty when the weekly interval has not passed or the window has no starts or review settles. */
 function weeklyTokenWasteLines(ledgerPath: string, markerPath: string, now: Date): string[] {
   const due = decideMeasurementCadence({
     policy: { enabled: true, minIntervalMinutes: TOKEN_WASTE_INTERVAL_MINUTES, maxPerDay: 1, escalate: false },
@@ -1354,13 +1355,22 @@ function weeklyTokenWasteLines(ledgerPath: string, markerPath: string, now: Date
   });
   if (!due.fire) return [];
   const sinceIso = fixedClock(now.getTime() - TOKEN_WASTE_INTERVAL_MINUTES * 60 * 1000).iso();
-  const read = readDigestWindow(ledgerPath, sinceIso, { keep: (row) => row.step === "run.start" });
-  const runs = new Map<string, string>();
+  const read = readDigestWindow(ledgerPath, sinceIso, {
+    keep: (row) => row.step === "run.start" || row.step === REVIEW_VERDICT_SETTLED_STEP,
+  });
+  const runs = new Map<string, TokenWasteRun>();
   for (const row of [...read.lines].reverse()) {
-    if (typeof row.run_id === "string") runs.set(row.run_id, typeof row.task_class === "string" ? row.task_class : "unknown");
+    if (typeof row.run_id !== "string") continue;
+    const runId = row.run_id;
+    if (row.step === REVIEW_VERDICT_SETTLED_STEP) {
+      const reviewSessionIds = Array.isArray(row.session_ids) ? row.session_ids.filter((id) => typeof id === "string") : [];
+      runs.set(runId, { runId, taskClass: "review", reviewSessionIds });
+    } else {
+      runs.set(runId, { runId, taskClass: typeof row.task_class === "string" ? row.task_class : "unknown" });
+    }
   }
   if (runs.size === 0) return [];
-  const report = reportTokenWaste([...runs].map(([runId, taskClass]) => ({ runId, taskClass })));
+  const report = reportTokenWaste([...runs.values()]);
   const missing = read.unread.length + read.archivesTruncated + read.rowsTruncated;
   return [
     `token waste by task class, week since ${sinceIso} (estimates, patterns overlap; report only):`,

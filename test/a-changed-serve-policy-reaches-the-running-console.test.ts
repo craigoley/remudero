@@ -27,6 +27,7 @@ import {
   serveHandoffOpen,
 } from "#src/lib/serve-policy-convergence.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
+import { deadHostSwitchEnv } from "#test/setup/no-live-remote.js";
 
 const REPO_ROOT = join(import.meta.dirname, "..");
 const NOW = Date.parse("2026-10-02T12:00:00.000Z");
@@ -187,7 +188,7 @@ function fixture(primary = true): { root: string; env: NodeJS.ProcessEnv } {
     `instances:\n  core:\n    repo: remudero\n${primary ? "    primary: true\n" : ""}    container_name: remudero-daemon\n    state_dir: ${root}\n`,
   );
   // No MemTotal: serve's memory.high (sized from host RAM) stays out of these limits on every runner.
-  return { root, env: { PATH: process.env.PATH, NODE_TEST_CONTEXT: process.env.NODE_TEST_CONTEXT, RMD_MEMINFO_PATH: join(root, "no-meminfo") } };
+  return { root, env: { ...deadHostSwitchEnv(), PATH: process.env.PATH, NODE_TEST_CONTEXT: process.env.NODE_TEST_CONTEXT, RMD_MEMINFO_PATH: join(root, "no-meminfo") } };
 }
 
 test("the shipped serve wiring reads the serve role against remudero-serve and replaces through serve-container.sh", () => {
@@ -369,6 +370,7 @@ function launcherFixture(): { root: string; log: string; proc: string; env: Node
   writeFileSync(join(proc, "vmstat"), "pswpin 100\n");
   writeFileSync(join(proc, "psi"), "some avg10=0.50 avg60=0.10 avg300=0.00 total=1\nfull avg10=0.10 avg60=0.00 avg300=0.00 total=1\n");
   const env: NodeJS.ProcessEnv = {
+    ...deadHostSwitchEnv(),
     PATH: `${join(root, "bin")}:/usr/bin:/bin`, HOME: root, GH_TOKEN: "fixture-token", FAKE_DOCKER_LOG: log,
     RMD_SERVE_REPO_DIR: join(root, "code"), RMD_SERVE_GENS_DIR: join(root, "gens"), RMD_SERVE_DOCKERENV_PATH: join(root, "no-dockerenv"),
     RMD_MEMINFO_PATH: join(root, "no-meminfo"), RMD_SERVE_BANNER_WAIT_S: "1",

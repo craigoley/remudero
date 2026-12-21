@@ -7,11 +7,13 @@ import {
 } from "./escalate.js";
 import { prFilesRestArgs, rollupForAsync, type GhApiFetcher } from "./open-prs-rest.js";
 import { appendLedger } from "./ledger.js";
+import { dirname } from "node:path";
+import { ledgerLineDigests, ledgerRowsFor, type LedgerRotationLineStore } from "./ledger-union.js";
 import { systemClock, type Clock } from "./clock.js";
 import { readLedgerLines } from "./status.js";
 import { closeSync, fstatSync, openSync, readSync } from "node:fs";
 import { StringDecoder } from "node:string_decoder";
-import { baseProbeSetupFailure, baseReproductionFiles, boundedBaseProbeReason, type BaseProbeFile, type BaseProbeOutcome, type BaseProbeResult } from "./base-reproduction.js";
+import { baseProbeSetupFailure, baseReproductionFiles, boundedBaseProbeReason, probeCacheFromLedger, probeCacheKey, type BaseProbeFile, type BaseProbeOutcome, type BaseProbeResult } from "./base-reproduction.js";
 import { selectAffectedSuites, type AffectedSuitesInput } from "./affected-suites.js";
 import { judgeFixProgress, type FixProgressInput, type FixProgressJudge, type FixProgressVerdict } from "./fix-progress-judge.js";
 import {
@@ -45,6 +47,7 @@ import {
   mainRedOfRow,
   mainRedSignature,
   mainRedSignaturesMatch,
+  withoutDownstreamGateFailure,
   type MainRedSignature,
   type MainHealthFirstRedCommit,
   type MainHealthObservation,
@@ -828,7 +831,8 @@ export interface MainRepairRecord {
   bisected?: { parentSha: string; evidence: string; failingChecks: string[]; testFiles: string[]; localRuns?: Array<Record<string, unknown>> };
   /** W1-T8042: set when the sweep handed this red over from open PRs sharing it; `offendingSha` is then
    *  the merge base every affected PR contains and no green one does. */
-  inherited?: { prs: number[]; testFiles: string[]; logExcerpt: string };
+  inherited?: { prs: number[]; mergeBases: string[]; testFiles: string[]; logExcerpt: string };
+  fixedAt?: string;
   resolved: boolean;
 }
 
@@ -839,6 +843,42 @@ export interface MainRepairAttempt {
   /** "lost": the daemon run that dispatched it ended before the run reported (W1-T13134). */
   outcome?: "opened" | "no_pr" | "lost";
   reason?: string;
+}
+
+/** W1-T14416: the steps an inherited repair's history is read from. W1-T17573: the history's line store holds exactly
+ *  these, so the store and the query cannot drift; a stored file written for another step set is a miss. */
+export const MAIN_REPAIR_HISTORY_STEPS: readonly string[] = Object.freeze([
+  MAIN_INHERITED_RED_STEP,
+  "main.repair.located", "main.repair.fix_dispatched", "main.repair.fix_opened", "main.repair.fix_refused",
+  "main.repair.progress_judged", "main.repair.rerouted", "main.repair.revert_opened", "main.repair.revert_refused",
+  "main.repair.revert_withheld", "main.repair.resolved", "sweep.base_reproduction",
+]);
+
+/** W1-T17573: the line store holder of {@link MAIN_REPAIR_HISTORY_STEPS}. */
+export const MAIN_REPAIR_HISTORY_DIGEST_HOLDER = "main-repair-history";
+/** W1-T17573: bump when the stored line form of {@link mainRepairHistoryLineDigests} changes. */
+export const MAIN_REPAIR_HISTORY_DIGEST_VERSION = "1";
+
+/** W1-T17573: an archived rotation never changes, so each one the history read opens keeps its history lines on disk,
+ *  and a later pass (another process) answers it unopened (the W1-T15628 store, as stuck-state-gardener.ts uses it). */
+export function mainRepairHistoryLineDigests(stateDir: string): LedgerRotationLineStore {
+  return ledgerLineDigests(stateDir, {
+    holder: MAIN_REPAIR_HISTORY_DIGEST_HOLDER, version: MAIN_REPAIR_HISTORY_DIGEST_VERSION, steps: MAIN_REPAIR_HISTORY_STEPS,
+  });
+}
+
+/** W1-T14416 — every main-repair history row in the ledger union, archives included. An unread archive, live file or
+ *  directory throws: a partial history could resolve a repair whose fix is still open. W1-T17573: archived rotations
+ *  are answered from {@link mainRepairHistoryLineDigests} unless `rotationLines` is null, which streams every one. */
+export async function readMainRepairHistory(
+  stateDir: string,
+  rotationLines?: LedgerRotationLineStore | null,
+): Promise<Array<Record<string, unknown>>> {
+  const store = rotationLines === undefined ? mainRepairHistoryLineDigests(stateDir) : rotationLines;
+  const history = await ledgerRowsFor(stateDir, { steps: [...MAIN_REPAIR_HISTORY_STEPS] },
+    { refuseIncomplete: true, ...(store === null ? {} : { rotationLines: store }) });
+  if (!history.ok) throw new Error(`main repair history is incomplete: ${history.unread.join(", ")}`);
+  return history.rows;
 }
 
 /** W1-T6403 — every offending merge this lane has acted on, keyed by its sha. The ledger, not
@@ -852,6 +892,9 @@ export function mainRepairRecordsFromLedger(lines: readonly Record<string, unkno
     if (line.step === MAIN_INHERITED_RED_STEP) {
       // W1-T8042: an `advanced` row only adds PRs to the record its `opened` row started.
       if (line.outcome === "opened" && (!record || record.resolved)) records.set(sha, inheritedRecordOf(sha, line));
+      else if (line.outcome === "advanced" && record?.inherited && !record.resolved) {
+        record.inherited.mergeBases = [...new Set([...record.inherited.mergeBases, ...inheritedMergeBases(line)])];
+      }
       continue;
     }
     if (line.step === "main.repair.located") {
@@ -913,7 +956,10 @@ export function mainRepairRecordsFromLedger(lines: readonly Record<string, unkno
     } else if (line.step === "main.repair.revert_opened") record.revertPrUrl = String(line.pr_url);
     else if (line.step === "main.repair.revert_refused") record.revertRefused = String(line.reason);
     else if (line.step === "main.repair.revert_withheld") record.revertWithheld = String(line.reason);
-    else if (line.step === "main.repair.resolved") record.resolved = true;
+    else if (line.step === "main.repair.resolved") {
+      record.resolved = true;
+      if (typeof line.fixed_at_sha === "string") record.fixedAt = line.fixed_at_sha;
+    }
   }
   return records;
 }
@@ -947,6 +993,11 @@ function reusableMainRepairLocation(
   return reuse && { sha: reuse.sha, ...(reuse.pr !== undefined ? { pr: reuse.pr } : {}), ts: reuse.ts };
 }
 
+function inheritedMergeBases(line: Record<string, unknown>): string[] {
+  const rows = Array.isArray(line.inherited_prs) ? (line.inherited_prs as Array<Record<string, unknown>>) : [];
+  return rows.map((row) => row?.merge_base).filter((base): base is string => typeof base === "string");
+}
+
 function inheritedRecordOf(sha: string, line: Record<string, unknown>): MainRepairRecord {
   const red = mainRedOfRow(line);
   const rows = Array.isArray(line.inherited_prs) ? (line.inherited_prs as Array<Record<string, unknown>>) : [];
@@ -958,6 +1009,7 @@ function inheritedRecordOf(sha: string, line: Record<string, unknown>): MainRepa
     attempts: [],
     inherited: {
       prs: rows.map((row) => row?.pr_number).filter((n): n is number => typeof n === "number"),
+      mergeBases: [...new Set([sha, ...inheritedMergeBases(line)])],
       testFiles: Array.isArray(line.test_files) ? line.test_files.map(String) : [],
       logExcerpt: typeof line.log_excerpt === "string" ? line.log_excerpt : "",
     },
@@ -1573,18 +1625,18 @@ export function buildMainHealthRung(
     return { verdict: localProbeVerdict(files, outcomes), files, outcomes };
   };
   /** Run the red's failing test files at the head, never awaited; an unrunnable red is recorded once and stands. */
-  const reproduceRedAtHead = (head: string, decided: string, files: readonly string[]): void => {
+  const reproduceRedAtHead = (head: string, decided: string, files: readonly string[], key = decided): void => {
     const state = headReproFor(head);
     const row = { head_sha: head, decided_by_sha: decided };
     const reproduce = deps.reproduceAt ?? deps.repair?.reproduceAt?.bind(deps.repair);
     const unrunnable = files.length === 0 ? "the red's CI log names no failing test file"
       : reproduce === undefined ? "no local test runner is wired" : undefined;
     if (unrunnable !== undefined) {
-      if (!state.noted.has(decided)) deps.log("main.health.head_reproduction", { ...row, files: [...files], outcomes: [], verdict: "unrunnable", reason: unrunnable });
-      state.noted.add(decided);
+      if (!state.noted.has(key)) deps.log("main.health.head_reproduction", { ...row, files: [...files], outcomes: [], verdict: "unrunnable", reason: unrunnable });
+      state.noted.add(key);
       return;
     }
-    state.filesBy.set(decided, [...files]);
+    state.filesBy.set(key, [...files]);
     const missing = files.filter((file) => !state.outcomes.has(file) && !state.running.has(file));
     if (missing.length === 0) return;
     missing.forEach((file) => state.running.add(file));
@@ -1629,6 +1681,15 @@ export function buildMainHealthRung(
     return jobs;
   };
   const mergeReader = deps.mergeReader ?? restMergeReader(owner, repo, deps.fetch);
+  const isLaterMainCommit = async (tip: string, base: string): Promise<boolean> => {
+    if (tip === base) return false;
+    try {
+      return await mergeReader.mergeBase(base, tip) === base;
+    } catch (error) {
+      deps.log("main.repair.proof_unreadable", { head_sha: tip, base_sha: base, error: String(error) });
+      return false;
+    }
+  };
   const readPrFiles =
     deps.readPrFiles ??
     (async (n: number) => {
@@ -1846,12 +1907,14 @@ export function buildMainHealthRung(
       `the files it names, and ${record.offendingSha.slice(0, 12)} is in every one's merge base and no green PR's (W1-T8042)`,
     mergesSinceGreen: await mergesSinceGreenOf(first, sha, inherited.testFiles),
   });
-  /** W1-T8042 — main's own runs concluded nothing, so a red the sweep handed over is this lane's only
-   *  evidence: dispatch its first fix. Once dispatched, the record advances like any other. */
-  const repairInheritedReds = async (lane: MainRepairLane, observation: MainHealthObservation, sha: string, branch: string): Promise<void> => {
+  /** Dispatch an inherited red while main's verdict is inconclusive or its test files still fail at the tip. */
+  const repairInheritedReds = async (lane: MainRepairLane, observation: MainHealthObservation, sha: string, branch: string,
+    { waiting, failing }: { waiting: ReadonlySet<string>; failing: ReadonlySet<string> }): Promise<void> => {
     for (const record of mainRepairRecordsFromLedger(readLedgerLines(deps.ledgerPath)).values()) {
-      if (record.resolved || !record.inherited || record.fixDispatched || fixInFlight.has(record.offendingSha)) continue;
-      dispatchFix(lane, await inheritedFixRequest(record, record.inherited, sha, branch, observation.reason, observation.firstRedCommit), record.red);
+      if (record.resolved || !record.inherited || record.fixDispatched || waiting.has(record.offendingSha) || fixInFlight.has(record.offendingSha)) continue;
+      if (observation.state === "green" && !failing.has(record.offendingSha)) continue;
+      const reason = failing.has(record.offendingSha) ? `base reproduction still fails at main ${sha}` : observation.reason;
+      dispatchFix(lane, await inheritedFixRequest(record, record.inherited, sha, branch, reason, observation.firstRedCommit), record.red);
     }
   };
   /** A stall reason once the same fix-PR marker has held for the tick and time windows, else undefined. */
@@ -2523,6 +2586,8 @@ export function buildMainHealthRung(
     branch: string,
     failures: readonly CiFailure[],
     atMs: number,
+    decidedBySha: string,
+    waiting: ReadonlySet<string>,
   ): Promise<boolean> => {
     const red = currentRed ?? mainRedSignature(observation.failingChecks, failures);
     const repairLines = readLedgerLines(deps.ledgerPath);
@@ -2531,8 +2596,20 @@ export function buildMainHealthRung(
     const first = observation.firstRedCommit;
     const active = [...records.values()].filter((record) => !record.resolved);
     const owning = active.findLast((r) => r.red !== undefined && (r.inherited ? mainRedCovers(r.red, red) : mainRedSignaturesMatch(r.red, red)));
+    // Walking back to a concluded run can still find an inherited red that main has since cleared.
+    if (!owning && decidedBySha !== sha && headReproductionAt(sha, decidedBySha)?.verdict !== "red") {
+      const files = baseReproductionFiles(failures);
+      const jobs = withoutDownstreamGateFailure(failures);
+      const aggregators = mainRedSignature(failures.filter((failure) => !jobs.includes(failure)).map((failure) => failure.name), undefined).checks;
+      const ownRed = mainRedSignature(red.checks.filter((check) => !aggregators.includes(check)), jobs);
+      const fixed = [...records.values()].findLast((r) => r.fixedAt && r.red && mainRedSignaturesMatch(r.red, ownRed) &&
+        files.length > 0 && files.every((file) => r.inherited?.testFiles.includes(file)));
+      if (fixed?.fixedAt && await isLaterMainCommit(fixed.fixedAt, decidedBySha) &&
+          (fixed.fixedAt === sha || await isLaterMainCommit(sha, fixed.fixedAt))) return true;
+    }
     const record = first ? (active.find((r) => r.offendingSha === first.headSha) ?? owning) : (owning ?? active[active.length - 1]);
     if (record) {
+      if (waiting.has(record.offendingSha)) return true;
       if (first && record.offendingSha !== first.headSha) {
         deps.log("main.repair.same_red", { head_sha: sha, offending_sha: record.offendingSha, located_sha: first.headSha, ...mainRedFields(red) });
       }
@@ -2689,31 +2766,90 @@ export function buildMainHealthRung(
       ratchetOpened.delete(url);
     }
   };
-  /** Main is green on its own head: every open repair is resolved, and its still-open PRs closed. */
+  const resolveRepair = async (record: MainRepairRecord, sha: string, evidence?: { sha: string; method: "ci" | "base-reproduction" }): Promise<boolean> => {
+    if (fixInFlight.has(record.offendingSha)) return false;
+    const fix = record.fixPrUrl ? await readRepairPr(record.fixPrUrl) : undefined;
+    const revert = record.revertPrUrl ? await readRepairPr(record.revertPrUrl) : undefined;
+    if (evidence && ((record.fixPrUrl && !fix) || (record.revertPrUrl && !revert))) return false;
+    const by = revert?.state === "merged" ? "revert" : fix?.state === "merged" ? "fix" : "other";
+    const closed: string[] = [];
+    for (const [url, pr] of [[record.fixPrUrl, fix], [record.revertPrUrl, revert]] as const) {
+      if (!url || pr?.state !== "open") continue;
+      const reason = evidence
+        ? `Superseded by main commit \`${evidence.sha}\`, where ${evidence.method === "ci" ? "main CI passed the repair's checks" : "base reproduction passed the repair's test files"}.`
+        : `\`${owner}/${repo}\` is green on its own head \`${sha}\` again (resolved by ${by}), so this repair of \`${record.offendingSha}\` is redundant.`;
+      await closeRepairPr(url, `Closed by the red-main repair lane (W1-T6403): ${reason}`);
+      closed.push(url);
+    }
+    repairRow("main.repair.resolved", { offending_sha: record.offendingSha, head_sha: sha, by, closed_prs: closed,
+      ...(evidence ? { fixed_at_sha: evidence.sha, evidence: evidence.method, test_files: record.inherited?.testFiles } : {}) });
+    fixProgress.delete(record.offendingSha);
+    return true;
+  };
+  /** Main's green CI or an all-passing probe of its head can supersede an inherited red. */
+  const reconcileInheritedRepairs = async (
+    sha: string,
+    green: { sha: string; checks: readonly string[] } | undefined,
+    redChecksAtHead: readonly string[],
+    redFilesAtHead: readonly string[] | undefined,
+  ): Promise<{ waiting: ReadonlySet<string>; failing: ReadonlySet<string> }> => {
+    const lines = await readMainRepairHistory(dirname(deps.ledgerPath));
+    const waiting = new Set<string>();
+    const failing = new Set<string>();
+    let probes: ReturnType<typeof probeCacheFromLedger> | undefined;
+    const canProbe = deps.reproduceAt !== undefined || deps.repair?.reproduceAt !== undefined;
+    const comparisons = new Map<string, Promise<boolean>>();
+    const descendsFrom = (tip: string, base: string): Promise<boolean> => {
+      const key = `${tip}:${base}`;
+      let read = comparisons.get(key);
+      if (!read) {
+        read = isLaterMainCommit(tip, base);
+        comparisons.set(key, read);
+      }
+      return read;
+    };
+    for (const record of mainRepairRecordsFromLedger(lines).values()) {
+      const inherited = record.inherited;
+      if (record.resolved || !inherited || inherited.testFiles.length === 0) continue;
+      // A check name can group unrelated test files: only current failing-test evidence naming one of this
+      // repair's inherited files vetoes it. Without file evidence, the head probe of those files decides.
+      const currentRedStillNamesInheritedFiles = redFilesAtHead !== undefined &&
+        inherited.testFiles.some((file) => redFilesAtHead.includes(file));
+      if (redChecksAtHead.length > 0 && currentRedStillNamesInheritedFiles) continue;
+      const { testFiles, mergeBases } = inherited;
+      const cachedProbes = probes ??= probeCacheFromLedger(lines);
+      const laterThanRed = async (tip: string) => (await Promise.all(mergeBases.map((base) => descendsFrom(tip, base)))).every(Boolean);
+      const key = `inherited:${record.offendingSha}`;
+      const local = headReproductionAt(sha, key);
+      const outcomes = testFiles.map((file) => cachedProbes.get(probeCacheKey(sha, file)) ??
+        local?.outcomes.find((outcome) => outcome.file === file));
+      const fails = outcomes.some((outcome) => outcome?.outcome === "fails");
+      if (green && (green.sha === sha || !fails) && record.failingChecks.every((check) => green.checks.includes(check)) &&
+          await laterThanRed(green.sha)) {
+        if (!await resolveRepair(record, sha, { sha: green.sha, method: "ci" })) waiting.add(record.offendingSha);
+      } else if (fails) {
+        failing.add(record.offendingSha);
+      } else {
+        const passes = outcomes.every((outcome) => outcome?.outcome === "passes");
+        const needsProbe = canProbe && local === undefined && outcomes.some((outcome) => outcome === undefined);
+        if ((!passes && !needsProbe) || !await laterThanRed(sha)) continue;
+        if (passes) {
+          if (!await resolveRepair(record, sha, { sha, method: "base-reproduction" })) waiting.add(record.offendingSha);
+        } else {
+          reproduceRedAtHead(sha, record.offendingSha, testFiles, key);
+          waiting.add(record.offendingSha);
+        }
+      }
+    }
+    return { waiting, failing };
+  };
+  /** Main is green on its own head: close the repairs that did not come from inherited test failures. */
   const resolveRepairs = async (sha: string): Promise<void> => {
     if (!repairsMayBeActive) return;
     let pending = false;
     for (const record of mainRepairRecordsFromLedger(readLedgerLines(deps.ledgerPath)).values()) {
-      if (record.resolved) continue;
-      if (fixInFlight.has(record.offendingSha)) {
-        pending = true;
-        continue;
-      }
-      const fix = record.fixPrUrl ? await readRepairPr(record.fixPrUrl) : undefined;
-      const revert = record.revertPrUrl ? await readRepairPr(record.revertPrUrl) : undefined;
-      const by = revert?.state === "merged" ? "revert" : fix?.state === "merged" ? "fix" : "other";
-      const closed: string[] = [];
-      for (const [url, pr] of [[record.fixPrUrl, fix], [record.revertPrUrl, revert]] as const) {
-        if (!url || pr?.state !== "open") continue;
-        await closeRepairPr(
-          url,
-          `Closed by the red-main repair lane (W1-T6403): \`${owner}/${repo}\` is green on its own head \`${sha}\` ` +
-            `again (resolved by ${by}), so this repair of \`${record.offendingSha}\` is redundant.`,
-        );
-        closed.push(url);
-      }
-      repairRow("main.repair.resolved", { offending_sha: record.offendingSha, head_sha: sha, by, closed_prs: closed });
-      fixProgress.delete(record.offendingSha);
+      if (record.resolved || record.inherited?.testFiles.length) continue;
+      if (!await resolveRepair(record, sha)) pending = true;
     }
     repairsMayBeActive = pending;
   };
@@ -2777,8 +2913,7 @@ export function buildMainHealthRung(
       // decides instead. `decidedBySha` names which commit's evidence the verdict rests on.
       let decidedBySha = sha;
       // W1-T15908: the commit whose required checks decided, and their own conclusion, before any overlay (a newer
-      // pending commit, staleness, a failed guard workflow, a head re-reading) changes main's state. A record for scoring
-      // post-merge outcomes; nothing here reads it.
+      // pending commit, staleness, a failed guard workflow, a head re-reading) changes main's state.
       let ciSha = sha;
       let ciState: "green" | "red" | undefined = headCiState;
       let evidenceRollup: readonly RollupCheckEntry[] = rollup;
@@ -3033,6 +3168,28 @@ export function buildMainHealthRung(
         ...metPrFields(metLookup),
       });
       if (observation.state !== "red") answerHints(sha, observation.state);
+      const green = ciState === "green" && guardFailures.length === 0
+        ? { sha: ciSha, checks: mainRedSignature(observedChecks.filter((check) => !everyCheck.failingChecks.includes(check)), undefined).checks }
+        : undefined;
+      const redChecksAtHead = decidedBySha === sha ? mainRedSignature([...observation.failingChecks, ...advisoryFailing], undefined).checks : [];
+      let failures: CiFailure[] | undefined;
+      let ciFailuresUnavailable: string | undefined;
+      let redFilesAtHead: string[] | undefined;
+      if (observation.state === "red" && deps.readCiFailures) {
+        try {
+          const evidenceRequired = required.size > 0 && observation.failingChecks.includes(MAIN_TRIPWIRE_CHECK_NAME)
+            ? new Set([...required, MAIN_TRIPWIRE_CHECK_NAME])
+            : required;
+          failures = await deps.readCiFailures(judgedRollup(evidenceRollup, evidenceRequired));
+          if (failures === undefined) ciFailuresUnavailable = "the CI failure reader returned no evidence";
+          else redFilesAtHead = baseReproductionFiles(failures);
+        } catch (error) {
+          ciFailuresUnavailable = String((error as Error)?.message ?? error);
+          deps.log("main.health.ci_evidence_unreadable", { branch, sha, error: ciFailuresUnavailable });
+        }
+      }
+      if (!deps.readCiFailures && observation.state === "red") ciFailuresUnavailable = "no CI failure reader configured";
+      const inheritedRepairs = deps.repair ? await reconcileInheritedRepairs(sha, green, redChecksAtHead, redFilesAtHead) : undefined;
 
       if (observation.state === "red") {
         resolvedSignature = undefined;
@@ -3052,31 +3209,11 @@ export function buildMainHealthRung(
         }
         // W1-T6403: the same red the lane already owns re-reads no CI log; it only advances the repair.
         if (signature === repairedSignature && deps.repair) {
-          if (await repairRedMain(deps.repair, observation, sha, branch, [], startedAtMs)) {
+          if (await repairRedMain(deps.repair, observation, sha, branch, [], startedAtMs, decidedBySha, inheritedRepairs!.waiting)) {
             lastSuccessfulObservationAtMs = startedAtMs;
             return;
           }
           repairedSignature = undefined;
-        }
-        let failures: CiFailure[] | undefined;
-        let ciFailuresUnavailable: string | undefined;
-        // W1-T4472 (ii): include tripwire's job log only when it contributed red and `required`
-        // is non-empty; otherwise it is filtered out, or the empty set already reads every check.
-        const evidenceRequired =
-          required.size > 0 && observation.failingChecks.includes(MAIN_TRIPWIRE_CHECK_NAME)
-            ? new Set([...required, MAIN_TRIPWIRE_CHECK_NAME])
-            : required;
-        try {
-          failures = deps.readCiFailures ? await deps.readCiFailures(judgedRollup(evidenceRollup, evidenceRequired)) : undefined;
-          if (!deps.readCiFailures) ciFailuresUnavailable = "no CI failure reader configured";
-          if (deps.readCiFailures && failures === undefined) ciFailuresUnavailable = "the CI failure reader returned no evidence";
-        } catch (error) {
-          ciFailuresUnavailable = String((error as Error)?.message ?? error);
-          deps.log("main.health.ci_evidence_unreadable", {
-            branch,
-            sha,
-            error: String((error as Error)?.message ?? error),
-          });
         }
         observation = enrichMainHealthObservation(observation, {
           // W1-T9690: always passed, so an empty (unknown) set names no green rather than reading every workflow.
@@ -3186,7 +3323,7 @@ export function buildMainHealthRung(
         }
         if (headReproduction === "pending") reproduceRedAtHead(sha, decidedBySha, baseReproductionFiles(repairFailures));
         answerHints(sha, "red", { signature: mainRedSignature([...observation.failingChecks], repairFailures), failures: repairFailures });
-        if (deps.repair && (await repairRedMain(deps.repair, observation, sha, branch, repairFailures, startedAtMs))) {
+        if (deps.repair && (await repairRedMain(deps.repair, observation, sha, branch, repairFailures, startedAtMs, decidedBySha, inheritedRepairs!.waiting))) {
           repairedSignature = signature;
           lastSuccessfulObservationAtMs = startedAtMs;
           return;
@@ -3213,8 +3350,10 @@ export function buildMainHealthRung(
 
       escalatedSignature = undefined;
       repairedSignature = undefined;
+      if (deps.repair && inheritedRepairs && (observation.state !== "green" || inheritedRepairs.failing.size > 0)) {
+        await repairInheritedReds(deps.repair, observation, sha, branch, inheritedRepairs);
+      }
       if (observation.state !== "green") {
-        if (deps.repair) await repairInheritedReds(deps.repair, observation, sha, branch);
         resolvedSignature = undefined;
         lastSuccessfulObservationAtMs = startedAtMs;
         return;

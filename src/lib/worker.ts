@@ -345,9 +345,12 @@ export interface WorkerResult {
   /** W1-T5629: Codex NOTIONAL price (`codexNotionalCostUsd`), never billed or in costUsd; absent without a Codex price row. */
   notionalCostUsd?: number;
   /** SDK num_turns on success AND error; feeds mounts.yaml calibration (W1-T5), never zeroed for failure.
+   * Check numTurnsAbsent before treating the numeric fallback of 0 as an observed count.
    * TRAP: Options.maxTurns uses different units (failures at cap+1, success at 17 with cap 8).
    * Judge only with the same row's {@link maxTurns} (W1-T303; docs/forensics/worker.md). */
   numTurns: number;
+  /** True when the SDK stream supplied no finite num_turns; omitted by other providers and legacy fixtures. */
+  numTurnsAbsent?: boolean;
   /** Configured maxTurns INPUT, beside numTurns, never replacing it or read from the envelope.
    * Undefined without a cap; moving mounts.yaml cannot explain old rows (RECON_MAX_TURNS moved 8 -> 20; W1-T303). */
   maxTurns?: number;
@@ -776,6 +779,7 @@ export function workerLedgerFields(r: WorkerResult): {
   compaction_configured: boolean;
   compaction_failures: CompactionFailure[];
   max_turns?: number;
+  num_turns_absent?: true;
   stderr_excerpt?: string;
   lost_grants?: string[];
   egress_unenforced?: string;
@@ -848,6 +852,7 @@ export function workerLedgerFields(r: WorkerResult): {
     ...(r.notionalCostUsd === undefined ? {} : { notional_cost_usd: r.notionalCostUsd }),
     billing_mode: r.provider === "cash" ? "api" : billingMode(r.childEnvKeys),
     max_turns: r.maxTurns,
+    ...(r.numTurnsAbsent ? { num_turns_absent: true as const } : {}),
     // Verbatim WorkerResult.accountLabel NAME, never a credential; undefined if unresolved (W1-T268).
     account_label: r.accountLabel,
     // Refusal outranks subtype: SDK writes success before throwing; the old ternary called both arms success.
@@ -1485,6 +1490,7 @@ export interface SpawnWorkerArgs {
    * clock bound uses; one is constructed when only this is set). Omitted leaves behaviour byte-identical. */
   signal?: AbortSignal;
   memoryAdmissionSinceMs?: number;
+  memoryRankAs?: WorkerClass;
   onMemoryAdmissionEnd?: () => void;
   /** Observe the per-spawn worker-home reap this teardown already runs. `reapWorkerHome` ALREADY COMPUTES a {@link
    * WorkerHomeReapResult} naming what it removed and why, and that value was discarded in statement position until this.
@@ -2785,6 +2791,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
     workerClass: workerClassOf(args),
     signal: args.signal,
     sinceMs: args.memoryAdmissionSinceMs,
+    ...(args.memoryRankAs === undefined ? {} : { rankAs: args.memoryRankAs }),
     root: () => (args.config ?? loadConfig()).root,
     ...(args.runId ? { runId: args.runId } : {}),
     ...(args.taskId ? { taskId: args.taskId } : {}),
@@ -4832,6 +4839,7 @@ export async function collectWorkerResult(
   let costUsd = 0;
   let sdkReportedUsageRatedUsd: number | undefined;
   let numTurns = 0;
+  let numTurnsAbsent = true;
   // Independently counted, mid-flight approximation of "turns": one increment per raw assistant message, reported on EVERY
   // observer call including heartbeats, which carry the count without incrementing it. Never asserted to equal the terminal
   // envelope's `numTurns` above (W1-T2557).
@@ -5016,7 +5024,13 @@ export async function collectWorkerResult(
         costUsd = r.total_cost_usd;
         if (typeof r.total_cost_usd === "number" && Number.isFinite(r.total_cost_usd) && r.total_cost_usd >= 0)
           sdkReportedUsageRatedUsd = r.total_cost_usd;
-        numTurns = typeof r.num_turns === "number" ? r.num_turns : 0;
+        if (typeof r.num_turns === "number" && Number.isFinite(r.num_turns)) {
+          numTurns = r.num_turns;
+          numTurnsAbsent = false;
+        } else {
+          numTurns = 0;
+          numTurnsAbsent = true;
+        }
         if (typeof r.stop_reason === "string" && r.stop_reason.length > 0) envelopeStopReason = r.stop_reason;
         permissionDenials = r.permission_denials ?? [];
         tokens = {
@@ -5105,6 +5119,7 @@ export async function collectWorkerResult(
     costUsd,
     ...(sdkReportedUsageRatedUsd === undefined ? {} : { sdkReportedUsageRatedUsd }),
     numTurns,
+    numTurnsAbsent,
     maxTurns: opts.maxTurns,
     text,
     blocks: retainedBlocks.chunks,
@@ -6470,10 +6485,7 @@ function provisionDependencyTree(repoDir: string, worktreePath: string, packageN
   }
 }
 
-/** W1-T4260: the `node_modules` a CROSS-PACKAGE worktree links instead of the install root's, or `undefined` to keep today's
- * link. Only a worktree whose clone has no tree of its own AND whose package name differs from the fallback source's changes
- * behaviour; a core worktree reads two names and returns. Never throws: any failure ledgers `deps.install_failed` and keeps
- * today's link, plus W1-T4193's `worktree.node_modules_cross_package` when the implement lane has not already written it. */
+/** Return the provisioned tree for a cross-package worktree, or preserve the existing source. */
 function satelliteNodeModulesSource(repoDir: string, worktreePath: string, opts: WorktreeAddDepsArg): string | undefined {
   const source = (opts.resolveSource ?? resolveNodeModulesSource)(repoDir);
   if (!source || source === join(repoDir, "node_modules")) return undefined;
@@ -6496,6 +6508,15 @@ function satelliteNodeModulesSource(repoDir: string, worktreePath: string, opts:
     }
     return undefined;
   }
+}
+
+export function linkWorktreeToolchain(
+  repoDir: string,
+  worktreePath: string,
+  deps: Pick<WorktreeAddDepsArg, "resolveSource" | "depsRoot" | "installDependencies" | "renameDir" | "clock" | "sleepMs" | "log" | "warn"> = {},
+): NodeModulesLinkOutcome {
+  const source = satelliteNodeModulesSource(repoDir, worktreePath, deps);
+  return linkWorktreeNodeModules(repoDir, worktreePath, source ? { ...deps, resolveSource: () => source } : deps);
 }
 
 /** W1-T10752: what {@link reprovisionWorktreeDependencies} did. `unchanged` means the linked tree already carries this checkout's
@@ -7352,7 +7373,8 @@ function routeFleetTscEntry(repoDir: string, worktreePath: string, deps: Worktre
   let temporary: string | undefined;
   try {
     const source = join(worktreePath, "node_modules");
-    if (!lstatSync(source).isSymbolicLink()) return;
+    const linked = lstatSync(source, { throwIfNoEntry: false });
+    if (linked === undefined || !linked.isSymbolicLink()) return;
     const modules = realpathSync(source), owner = dirname(modules), root = realpathSync(fleetRoot);
     if (owner !== root && !owner.startsWith(root + sep)) return;
     const harnessModules = realpathSync(join(deps.typecheckInstallRoot ?? installRootDir(), "node_modules"));
@@ -8504,7 +8526,7 @@ function* worktreeReapPass(
   const branchIsLiveUpstream = opts.branchIsLiveUpstream ?? defaultBranchIsLiveUpstream;
   const newestActivity = opts.newestActivity ?? ((d: string) => newestActivityMs(d));
   const processCwdCensus = opts.processCwdCensus
-    ?? ((path: string) => readBoundedProcessCwdCensus(path, { skipNamespaceInit: true }));
+    ?? ((path: string) => readBoundedProcessCwdCensus(path, { skipNamespaceInit: true, readOwnPidNs: () => ownPidNs }));
   const dryRun = opts.dryRun ?? false;
   const reaped: string[] = [];
   const reapedLocks: string[] = [];
@@ -8688,11 +8710,15 @@ export function runWorktreeReapRung(
     configLockRepoDir?: string;
     configLock?: ConfigLockReclaimOpts;
     reclaimConfigLock?: typeof reclaimStaleConfigLock;
+    reap?: (root: string, opts: WorktreeReapOpts) => WorktreeReapSummary;
+    pidNamespace?: () => string | undefined;
   } = {},
 ): WorktreeReapSummary {
   let reapSummary: WorktreeReapSummary = { reaped: [], reapedLocks: [], kept: [] };
   try {
-    reapSummary = reapStaleWorktrees(worktreesDir(config));
+    const reap = deps.reap ?? reapStaleWorktrees;
+    const opts = deps.pidNamespace === undefined ? {} : { pidNamespace: deps.pidNamespace };
+    reapSummary = reap(worktreesDir(config), opts);
     if (reapSummary.reaped.length || reapSummary.reapedLocks.length) log("worktree.reaped", { ...reapSummary });
     // An `activity-unknown` keep is the one outcome needing its own row: the reaper declining to decide, and what bounds disk
     // growth now that an ambiguous signal keeps. Logged even when nothing was reaped, and never for the ordinary keeps, which
@@ -8775,6 +8801,7 @@ export async function runAdhocLaneReapRung(
     enabled?: () => boolean;
     maxAgeMs?: number;
     isPidAlive?: (pid: number, info: RunLockInfo) => boolean;
+    pidNamespace?: () => string | undefined;
     /** W1-T2847 design (vi), the REPORTING half. When given, the parent checkout whose registration is read for lanes outside
      * BOTH managed roots — see {@link unmanagedWorktreeLanes}. Omitted ⇒ that report is skipped entirely. */
     repoDir?: string;
@@ -8812,6 +8839,7 @@ export async function runAdhocLaneReapRung(
       dryRun: !enabled,
       maxAgeMs: graceMs,
       isPidAlive: deps.isPidAlive ?? worktreeLockIsPidAlive,
+      ...(deps.pidNamespace === undefined ? {} : { pidNamespace: deps.pidNamespace }),
       onEnumerationError: (e: unknown): void => {
         // W1-T13789: a lanes root that was never made is a survey of zero lanes.
         if ((e as NodeJS.ErrnoException)?.code === "ENOENT") return;

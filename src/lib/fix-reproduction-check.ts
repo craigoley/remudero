@@ -5,6 +5,7 @@ import {
   type WhitelistedProof,
 } from "./review.js";
 import type { BaseProofDir, buildBaseProofDirAsync } from "./check-proof.js";
+import { BASE_REPRODUCTION_MAX_FILES, baseReproductionFiles } from "./base-reproduction.js";
 
 const SEMANTIC_DOWNGRADE_NOTE = "reviewer judged the proof non-responsive (semantic downgrade)";
 
@@ -257,3 +258,19 @@ export function decideFixReproduction(legs: readonly ReproductionLegs[]) {
 }
 
 export type FixReproductionDecision = ReturnType<typeof decideFixReproduction>;
+
+/** W1-T17241: whether CI's own red can stand in for the reproduction this decision lacks. Each criterion not reproduced
+ *  must pass at both heads and not on the merge base: its test still discriminates, and the finding was about another suite. */
+export function ciRedMayAnswer(decision: FixReproductionDecision): boolean {
+  const missing = decision.criteria.filter((criterion) => criterion.state === "not-reproduced");
+  return missing.length > 0 && missing.every(({ head, reviewed, base }) => head === "pass" && reviewed === "pass" && base !== "pass");
+}
+
+/** W1-T17241: the test files CI failed at the reviewed head, as criteria measured only at the round head. CI's record is
+ *  the red leg. No named file, or more than the base probe's cap, is no evidence. */
+export function ciRedCriteria(failures: Parameters<typeof baseReproductionFiles>[0]): ReproductionCriterion[] {
+  const files = baseReproductionFiles(failures);
+  if (files.length > BASE_REPRODUCTION_MAX_FILES) return [];
+  return files.map((file, position) => ({ index: position + 1, reviewerReason: "failed in CI at the reviewed head",
+    test: { proof: `unit test: ${file}`, title: file, files: [file] }, needsReviewed: false, needsBase: false }));
+}

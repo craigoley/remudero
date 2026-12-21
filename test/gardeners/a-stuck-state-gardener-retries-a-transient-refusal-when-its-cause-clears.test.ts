@@ -381,7 +381,9 @@ test("W1-T13750 criterion 7: the only action on held work is the refused action'
     steps(h.logged, "stuck_state.held").filter(row => row.class === "release-compose").length, "every refusal of the task is cleared by that one release");
   assert.deepEqual(steps(h.ledger, RELEASE_LEDGER_STEP).map(row => row.task_id), ["W1-T13599"], "no id the operator never tried is released");
   assert.ok(h.logged.every(row => /^stuck_state\./.test(String(row.step))), `the gardener writes only its own rows: ${h.logged.map(r => r.step).join(", ")}`);
-  assert.deepEqual(readdirSync(fx.stateDir).sort(), ["plan-destination.json", "stuck-state.json"], "and no file but its own state");
+  assert.deepEqual(readdirSync(fx.stateDir).filter(name => name !== "cache").sort(), ["plan-destination.json", "stuck-state.json"], "and no file but its own state");
+  // W1-T17222: the ops records it read are kept by their sha, and nothing a dispatch reads as a decision is written beside them.
+  assert.deepEqual(readdirSync(join(fx.stateDir, "cache")), ["ops-blobs"], "its cache holds record bytes only, no last good catalog");
 
   // Two refusals of one task with different reasons (before and after W1-T13749's per-task holds) share one retry.
   const twice = opsCatalog(t, shard("W1-T13599", { depends_on: "[W1-T13733]" }));

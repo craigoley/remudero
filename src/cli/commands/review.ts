@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { parse as parseYaml } from "yaml";
 import { findTaskInCatalogs, catalogTaskContract, type TaskLookupOptions, type TaskLookupResult } from "../../lib/task-lookup.js";
+import { TASK_ID_SHAPE } from "../../lib/untasked-review.js";
 import type { WorkerStreamEvent } from "../../lib/worker.js";
 import type { GhApiFetcher } from "../../lib/open-prs-rest.js";
 import { type WorkerStateSensor, type ReviewRunResult, type MaterializationErrorClass, type MaterializationFailure, type CensusChildResult } from "./run-task-verb.js";
@@ -20,15 +21,15 @@ import {
 import { feedbackEntryRepoPath, instanceStateDir } from "../../lib/feedback.js";
 import { liveInlineNotePorts, postInlineNotes, reviewNoteFindings, type InlineNotePorts } from "../../lib/review-inline-notes.js";
 import { ghMirrorApi } from "../../lib/review-reasons-mirror.js";
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { isWorkerProviderId, loadConfig, type Config, type WorkerProviderId } from "../../lib/config.js";
 import { ledgerPathFor } from "../../lib/ledger-path.js";
-import { disarmOutcomeWithdrawn, disarmAutoMerge, disarmAutoMergeAsync, realArmDepsAsync, armIfVerdictPermitsAsync, refreshHeadBeforeReview, type ArmOutcome, type DisarmOutcome, type DisarmRenewal, type RecordCorrection } from "../../lib/arm-auto-merge.js";
+import { disarmOutcomeWithdrawn, disarmAutoMerge, disarmAutoMergeAsync, realArmDepsAsync, armIfVerdictPermitsAsync, refreshHeadBeforeReview, type ArmOutcome, type BeforeReviewRefresh, type DisarmOutcome, type DisarmRenewal, type RecordCorrection } from "../../lib/arm-auto-merge.js";
 import { reviewOwnRunIds } from "../../lib/branch-update.js";
 import { type ComposedRealGraph, type ReviewWorktreeDeps } from "../../lib/composition-root.js";
-import { writeReviewEvidenceRecord } from "../../lib/review-evidence-record.js";
+import { opsPublicUnmetReason, writeReviewEvidenceRecord } from "../../lib/review-evidence-record.js";
 import { SPECIALIST_TOOLS } from "../../lib/specialist-panel.js";
 import { REVIEW_POST_RECORD_FLAG, REVIEW_RECORD_ONLY_FLAG, REVIEW_RECORDED_STEP, readReviewDecisionRecord, recordWithheldReason, recordedDecisionRefusal, recordedReviewerCodeRefusal, reviewDecisionRecord, shadowVerdictWithheld, writeReviewDecisionRecord, type ReviewDecisionRecord, type ReviewDecisionRequest, type ReviewerCodeReading, type ShadowReviewResult } from "../../lib/review-record.js";
 import { REVIEWER_INCIDENT_FLAG, REVIEWER_SHADOW_FLAG, REVIEWER_SHADOW_VERDICT_STEP, loadedReviewerCodeSha, reviewerHealthRowFields, reviewerShadowStep } from "../../lib/reviewer-health.js";
@@ -37,6 +38,7 @@ import { REVIEW_SHADOW_HEAD_MOVED_STEP } from "../../lib/review-shadow-pairs.js"
 import { withTempDir } from "../../lib/tmp.js";
 import { systemClock, type Clock } from "../../lib/clock.js";
 import { reapWorkerScratch } from "../../lib/worker-scratch.js";
+import type { ReviewerCommandCall } from "../../lib/worker-tool-lineage.js";
 import { resolveInstallRoot } from "../../lib/install-root.js";
 import { escalate, ghIssueGatewayAsync, tryEscalateAsync, type AsyncIssueGateway } from "../../lib/escalate.js";
 import { combinedStatusRestArgs, compareRestArgs, mapRestPr, rollupForAsync, tryFetchReviewReuseFacts, type ReviewReuseFacts, type RestPullRow } from "../../lib/open-prs-rest.js";
@@ -67,6 +69,9 @@ import { CI_RISK_SCORED_STEP, ciRiskRowForHead, type CiRiskDiffReader } from "..
 import { ghUnauthorizedError, holdReviewRunLive, renewReviewPublisherToken, reviewClaimTakenOverBy, type ReviewIssueGateway,
   type ReviewTokenRenewal } from "../../lib/review.js";
 import { REVIEW_DECISION_STEP, REVIEWER_CHECKOUT_VANISHED_REASON, reviewHeartbeat, reviewOutboxEntryPath, watchReviewerCheckout } from "../../lib/review.js";
+import { ensureDepsAsync, PROOF_INSTALL_ARGS, proofInstallEnv } from "../../lib/review.js";
+import { execFileRouted } from "../../lib/spawn-helper.js";
+import { targetProfileFor } from "../../lib/target-profiles.js";
 import { isTestRunner } from "../../lib/live-write-guard.js";
 import { REVIEW_CONTEXT, REVIEW_ENGINE_REVISION, settleReviewOutboxEntry, applyVerdictStability, applyReviewStatusHistoryGuard, readReviewStatusHistory, type ReviewStatusHistoryReader, buildReviewPrompt, reviewVisualEvidence, reviewScopeContext, reviewPlacementAdmitted, cappedAnnotation, cappedOverrideFromLedger, UNCERTIFIED_PASS_HELD, cappedWordingApplies, decideAutoMergeArm, fetchPrLifecycle, fetchPrLifecycleAsync, floorDegradedAnnotation, judgeRubric, rubricAdvisorySection, scopeAdvisorySection, inverseScopeAdvisorySection, unwiredExportAdvisorySection, keywordOnlyAnnotation, markUnbackedBodyGuards, parseAcceptanceBlock, parseReviewerUnable, parseReviewerVerdictClauses, parseReviewerVerdicts, postReviewCommentGuarded, postReviewPending, postReviewStatus, postReviewStatusGuarded, postUnreadTaskHoldGuarded, reviewDescriptionWithCodeProvenance, reviewCodeShaFromDescription, semanticJudgementRefusal, reviewPendingDescriptionWithOwner, reviewLiveStatusWriterRun, reviewStatusOwnerRun, reviewFollowUps, followUpFindingsSection, readReviewStatusEntry, reviewStatusEntryFromCombined, priorReviewVerdictFromLedger, priorHeadFindingsFromLedger, priorHeadReviewRows, reviewLedgerKeyFor, UNFILED_RUN_SENTINEL, planOnlyDiff, reviewerOutcome, reviewerRerunDecision, reviewerVerdictContract, reviewEvidenceStrength, claimReviewDecision, preparePromisedReviewDecision, reviewTaskIdEvidenceAsync, satelliteReservationRead, reviewContractDigest, reviewTaskNarrative, type ReviewTaskNarrativeInput, reviewInputDigest, reviewLedgerLegibilityFields, reviewLedgerReasons, unmetReviewCriteria, proofConcludedNothing, releaseWithheldReviewClaim, type ReleaseReviewClaimIo, resolvePlanCriteriaAtHeadAsync, type PlanCriteriaAtHeadDivergence, type CriterionVerdict, type ReviewVerdict, type PlanLintOutcome, type ReviewEvaluatorProvenance, type ReviewStatusHistory, type PriorReproducedReviewFailure, type ReviewAdmission, type PostReviewStatusGuardedOpts } from "../../lib/review.js";
 import { resolveReviewProviderProvenance, reviewProviderProvenanceLedgerFields } from "../../lib/review-provider-provenance.js";
@@ -102,6 +107,7 @@ import { managedCheckoutInstallEscalation, stagedInstall, type StagedInstallFail
 import { UNTASKED_REVIEW_BUDGET_USD, isPlanOnlyFilingPr, resolveReviewTaskId, reviewStateFromRollup, reviewStatusHistoryFromRest, usesUntaskedReviewMetadata } from "../../lib/tick-read-worker.js";
 import { freshPullRowRead, resolvePullRequestTaskSubject, type PullRequestTaskSubject } from "../../lib/task-dispatch-hold.js";
 import { execWhitelistedProofAsync, memoizeAsyncProofExecutor, type WhitelistedProof } from "../../lib/review.js";
+import { admittedOutsideScope } from "../../lib/review-scope-admission.js";
 
 export interface ReviewCommandHost {
   readonly GIT_UNTRACKED_FILES_ALL: string;
@@ -166,6 +172,70 @@ async function refreshHeldAtHead(owner: string, repo: string, sha: string, runId
   if (checksStateFromRollup(rollup, undefined) === "red") return "a check is red at this head";
   const claim = rollup.find((entry) => entry.context === REVIEW_CONTEXT && entry.state === "PENDING");
   return claim === undefined ? undefined : pendingClaimHeldByAnotherRun({ posted: false, reason: claim.description }, runId, ledger, sha);
+}
+
+/** W1-T17608: what the refresh-before-review ask (W1-T17021/W1-T17037) is asked about one head. */
+export type BeforeReviewRefreshContext = Parameters<typeof refreshHeadBeforeReview>[0];
+
+/** W1-T17608 (invariant same-ruling): THE ONE context the refresh-before-review ask runs on. `rmd review` builds it once its
+ *  slot opens, and the sweep builds it through {@link refreshHeadAtEligibility} when it first records the head
+ *  review-eligible, so both put the same question to the same rule. Neither holds a review claim when it asks, so the last
+ *  word before an update is the same: a red check or another reviewer's pending claim at this head (refreshHeldAtHead),
+ *  then a fix round writing the head (headWriteInFlight). */
+export function beforeReviewRefreshContext(at: {
+  owner: string; repo: string; prUrl: string; reviewKey: string; headSha: string; headRefName: string; isDraft: boolean;
+  ledgerPath: string; log: (step: string, extra?: Record<string, unknown>) => void; runId: string; reviewAttemptId?: string;
+  reviewLedger: ReadonlyArray<Record<string, unknown>>; fetchPendingStatus?: GhApiFetcher; readHeadWrite: () => string | undefined;
+  opsRecord?: Extract<TaskLookupResult, { outcome: "found" }>; subjectRepoDir: string; configRoot: string; taskLookupApi?: OpsCatalogApi;
+  onRecordUnread: (what: string) => void;
+}): BeforeReviewRefreshContext {
+  const { owner, repo, prUrl, headSha, runId, opsRecord } = at;
+  return { prUrl, taskId: at.reviewKey, headSha, ledgerPath: at.ledgerPath, log: at.log, headRefName: at.headRefName, isDraft: at.isDraft,
+    repoMode: instanceMode(`${owner}/${repo}`, readInstanceRegistryText(repoRoot)),
+    ownReviewRunIds: reviewOwnRunIds(runId, at.reviewAttemptId),
+    heldBecause: async () => await refreshHeldAtHead(owner, repo, headSha, runId, at.reviewLedger,
+      at.fetchPendingStatus ?? ((args) => ghJsonAsync(args, undefined, undefined, { fresh: true }))) ?? at.readHeadWrite(),
+    recordCorrection: async () => opsRecord === undefined ? undefined : await readRecordCorrection({ record: opsRecord, prUrl,
+      headSha, repoDir: at.subjectRepoDir, configRoot: at.configRoot, api: at.taskLookupApi, unread: at.onRecordUnread }) };
+}
+
+/** W1-T17608 — the refresh-before-review ask, put when the sweep first records a head review-eligible rather than when a
+ *  reviewer slot opens: a head main must refresh is updated while it would have queued for a slot anyway, and its new CI
+ *  runs meanwhile. Same context ({@link beforeReviewRefreshContext}), same rule, same rows (`automerge.direct_merge_updated`
+ *  with before_review), and `rmd review` still asks at its own start as the backstop. Like `rmd review`, it asks only for
+ *  a head that names a task, and reads that task's ops record for the record-correction cause. Any failed read answers
+ *  `unread`, and the head is reviewed as it stands. */
+export async function refreshHeadAtEligibility(host: Pick<ReviewCommandHost, "fixBranchClaimKey">, pr: {
+  prUrl: string; prNumber: number; headSha: string; headRefName: string; isDraft?: boolean; taskId: string;
+}, at: { owner: string; repo: string; ledgerPath: string; runId: string; configRoot: string; subjectRepoDir: string;
+  refreshBeforeReview?: typeof refreshHeadBeforeReview; findTask?: (taskId: string) => Promise<TaskLookupResult>;
+  fetchPendingStatus?: GhApiFetcher; taskLookup?: TaskLookupOptions;
+  /** The calling pass's own ledger read: this ask scans no ledger itself (W1-T12753 daemon-loop census). */
+  reviewLedger: ReadonlyArray<Record<string, unknown>>;
+  appendLine?: (path: string, row: Record<string, unknown>) => void }): Promise<BeforeReviewRefresh> {
+  const reviewKey = reviewLedgerKeyFor(pr.taskId, pr.prNumber);
+  const append = at.appendLine ?? appendLedger;
+  const log = (step: string, extra: Record<string, unknown> = {}) =>
+    append(at.ledgerPath, { run_id: at.runId, task_id: reviewKey, step, lane: "sweep", ...extra });
+  try {
+    const found = await (at.findTask ?? ((taskId: string) => findTaskInCatalogs(taskId,
+      { ...at.taskLookup, stateDir: join(at.configRoot, "state"), byId: new Map() })))(pr.taskId);
+    // `rmd review` reviews nothing for a task whose catalog it cannot read, so it would never ask either.
+    if (found.outcome === "unreadable") return { outcome: "unread", why: `task catalog unreadable (${found.reason})` };
+    const ctx = beforeReviewRefreshContext({ owner: at.owner, repo: at.repo, prUrl: pr.prUrl, reviewKey, headSha: pr.headSha,
+      headRefName: pr.headRefName, isDraft: pr.isDraft === true, ledgerPath: at.ledgerPath, log, runId: at.runId,
+      reviewLedger: at.reviewLedger, fetchPendingStatus: at.fetchPendingStatus,
+      readHeadWrite: () => headWriteInFlight({ inflightDir: join(at.configRoot, "state", "inflight"), owner: at.owner, repo: at.repo,
+        headRefName: pr.headRefName, claimKey: host.fixBranchClaimKey?.bind(host) }),
+      opsRecord: found.outcome === "found" && found.catalog === "ops" ? found : undefined,
+      subjectRepoDir: at.subjectRepoDir, configRoot: at.configRoot, taskLookupApi: at.taskLookup?.api,
+      onRecordUnread: (what) => console.log(`rmd sweep: ${pr.taskId} record correction unread (${what}); PR #${pr.prNumber} is asked without it`) });
+    return await (at.refreshBeforeReview ?? refreshHeadBeforeReview)(ctx);
+  } catch (e) {
+    const why = String((e as Error)?.message ?? e);
+    console.error(`rmd sweep: ${pr.taskId} refresh-before-review ask threw for PR #${pr.prNumber}: ${why}`);
+    return { outcome: "unread", why };
+  }
 }
 
 export const PLAN_LINT_RETRY_FLAG = "--plan-lint-retry";
@@ -482,15 +552,18 @@ function reviewerSemanticVerdicts(
   return parseReviewerVerdicts(workerTranscript(reviewer), criteriaCount);
 }
 
-type ReviewerSnapshotPhase = "materialization" | "integrity";
+/** W1-T14946: `checkout_removed` is its own phase: a checkout the reviewer deleted is not one that could not be read. */
+type ReviewerSnapshotPhase = "materialization" | "integrity" | "checkout_removed";
 
 export class ReviewerSnapshotError extends Error {
   constructor(
     readonly phase: ReviewerSnapshotPhase,
-    readonly reason: "source-unavailable" | "head-mismatch" | "clone-failed" | "unreadable" | "dirty",
+    readonly reason: "source-unavailable" | "head-mismatch" | "clone-failed" | "unreadable" | "dirty" | "checkout-removed",
     message: string,
     /** W1-T14938: why an integrity read failed — the git subcommand, its error and whether the checkout path exists. */
     readonly unreadable?: { gitCommand: string; gitError: string; checkoutExists: boolean },
+    /** W1-T14946: a removed checkout's path and the last command call the reviewer made (none when it made none). */
+    readonly removed?: { checkoutPath: string; lastCall?: ReviewerCommandCall },
   ) {
     super(message);
     this.name = "ReviewerSnapshotError";
@@ -503,21 +576,30 @@ export function reviewerSnapshotErrorRow(e: ReviewerSnapshotError): Record<strin
     reason: e.reason,
     error: e.message,
     ...(e.unreadable ? { git_command: e.unreadable.gitCommand, git_error: e.unreadable.gitError, checkout_exists: e.unreadable.checkoutExists } : {}),
+    ...(e.removed ? { checkout_path: e.removed.checkoutPath, last_tool_call: e.removed.lastCall
+      ? { tool: e.removed.lastCall.tool, command_kind: e.removed.lastCall.commandKind,
+        command_digest: e.removed.lastCall.commandDigest, cwd: e.removed.lastCall.cwd ?? null } : null } : {}),
   };
+}
+
+/** W1-T14946: the ledger step a snapshot refusal is recorded under; a removed checkout is `review.reviewer.checkout_removed`. */
+export function reviewerSnapshotErrorStep(e: ReviewerSnapshotError): string {
+  return e.phase === "checkout_removed" ? "review.reviewer.checkout_removed" : `review.reviewer.${e.phase}_error`;
 }
 
 /** W1-T14938: record the failed git-read phase before runShadowJudge maps the error to shadow_judge.unavailable. */
 export async function assertShadowSnapshotIntegrity(
   host: Pick<ReviewCommandHost, "GIT_UNTRACKED_FILES_ALL">, cwd: string, expectedHeadSha: string,
   log: (step: string, fields: Record<string, unknown>) => void,
+  removal?: ReviewerRemovalContext,
 ): Promise<void> {
   try {
-    await assertReviewerSnapshotIntegrity(host, cwd, expectedHeadSha);
+    await assertReviewerSnapshotIntegrity(host, cwd, expectedHeadSha, removal);
   } catch (e) {
     // The row is diagnostic: a failed append (a full disk) must never replace the checkout refusal, so the original
     // ReviewerSnapshotError is always the one rethrown.
     if (e instanceof ReviewerSnapshotError) {
-      try { log(`review.reviewer.${e.phase}_error`, reviewerSnapshotErrorRow(e)); } catch { /* the refusal below still stands */ }
+      try { log(reviewerSnapshotErrorStep(e), reviewerSnapshotErrorRow(e)); } catch { /* the refusal below still stands */ }
     }
     throw e;
   }
@@ -661,9 +743,18 @@ export async function materializeReviewerSnapshot(
   return { cwd, nodeModules, dependencySource, dependencyReadRoots, originMain };
 }
 
+/** W1-T14946: passed by a review that watches its reviewer, so a checkout the reviewer deleted is named as removed, with the
+ *  last command call the reviewer made. Without it a missing checkout reads as unreadable, as before. */
+export interface ReviewerRemovalContext { lastCall: ReviewerCommandCall | undefined }
+
 /** A semantic result is usable only while the disposable checkout remains exact and clean. */
-export async function assertReviewerSnapshotIntegrity(host: Pick<ReviewCommandHost, "GIT_UNTRACKED_FILES_ALL">, cwd: string, expectedHeadSha: string): Promise<void> {
+export async function assertReviewerSnapshotIntegrity(host: Pick<ReviewCommandHost, "GIT_UNTRACKED_FILES_ALL">, cwd: string, expectedHeadSha: string,
+  removal?: ReviewerRemovalContext): Promise<void> {
   const { GIT_UNTRACKED_FILES_ALL } = host;
+  if (removal !== undefined && !existsSync(cwd)) {
+    throw new ReviewerSnapshotError("checkout_removed", "checkout-removed", "semantic reviewer removed its own checkout", undefined,
+      { checkoutPath: cwd, ...(removal.lastCall === undefined ? {} : { lastCall: removal.lastCall }) });
+  }
   // W1-T14938: each read runs alone, so a refusal names the subcommand that failed, its error and whether the path exists.
   const unreadable = (gitCommand: string, e: unknown) => new ReviewerSnapshotError(
     "integrity", "unreadable", "semantic reviewer checkout integrity is unreadable",
@@ -1402,16 +1493,18 @@ export function catalogReviewPoster(catalog: "public" | "ops" | undefined, post:
 }
 
 /** W1-T14581: the ops-task review comment. Publication permits only acceptance text (W1-T12207), so each visible
- *  claim carries its verdict mark — PASS, FAIL, or UNDETERMINED for a proof that reached no conclusion — and nothing
- *  else: no reason, proof output, path or measurement. A reader of the PR can see WHICH claim failed. */
+ *  claim carries its verdict mark — PASS, FAIL, or UNDETERMINED for a proof that reached no conclusion — and no reason,
+ *  proof output, path or measurement. A reader of the PR can see WHICH claim failed. W1-T14859: a FAIL mark is followed
+ *  by one nested line, its public reason built only from fixed category strings ({@link opsPublicUnmetReason}). */
 export function opsReviewCommentBody(state: string, acceptance: readonly AcceptanceCriterion[],
-  criteria: ReadonlyArray<Pick<CriterionVerdict, "claim" | "met" | "proof_exec">>): string {
+  criteria: ReadonlyArray<Pick<CriterionVerdict, "claim" | "met" | "proof_exec"> &
+    Partial<Pick<CriterionVerdict, "floorMet" | "downgrade_class" | "proof_skip" | "reviewerUnmet">>>): string {
   const marks = visibleCriteria([...acceptance]).map(criterion => {
     const index = acceptance.indexOf(criterion);
     const judged = criteria[index]?.claim === criterion.claim ? criteria[index] : criteria.find(c => c.claim === criterion.claim);
     const mark = judged === undefined || !judged.met && proofConcludedNothing(judged.proof_exec) ? "UNDETERMINED"
       : judged.met ? "PASS" : "FAIL";
-    return `- ${mark}: ${criterion.claim}`;
+    return mark === "FAIL" ? `- ${mark}: ${criterion.claim}\n  - ${opsPublicUnmetReason(judged!)}` : `- ${mark}: ${criterion.claim}`;
   });
   return `**remudero-review=${state}** — detailed evidence retained on host\n\n${marks.join("\n")}`;
 }
@@ -1766,6 +1859,21 @@ async function opsScopeAtPrMergeBase(taskId: string, headSha: string, headChecko
   return hostWorktreeGitAsync(headCheckoutDir, ["merge-base", "origin/main", headSha])
     .then(mergeBase => readOpsScopeForReview(taskId, mergeBase.trim(), headCheckoutDir, join(configRoot, "state"), api))
     .catch(() => /* git and catalog errors can carry private catalog details; unreadable is named by the caller */ ({ outcome: "unreadable" as const }));
+}
+
+/** W1-T17470: the paths of this diff outside the record's plain files: whose edit a merged judge admits, read in the
+ *  head checkout against its merge base with main. An unread merge base admits nothing and says so. */
+async function opsScopeAdmission(files: readonly string[], diffPaths: readonly string[], headSha: string,
+  headCheckoutDir: string | undefined): Promise<{ paths: Set<string>; notes: string[] }> {
+  if (headCheckoutDir === undefined || !diffPaths.some((path) => !files.includes(path))) return { paths: new Set(), notes: [] };
+  const git = (argv: string[], input?: string) => hostWorktreeGitAsync(headCheckoutDir, argv, { input, maxBuffer: 1 << 26 });
+  try {
+    const mergeBase = (await git(["merge-base", "origin/main", headSha])).trim();
+    return await admittedOutsideScope({ files, diffPaths, mergeBase, headSha, git });
+  } catch (error) {
+    // An unread merge base admits nothing: every path is judged by the plain files: filter, as before W1-T17470.
+    return { paths: new Set(), notes: [`scope admission unread: ${String((error as Error)?.message ?? error).slice(0, 200)}`] };
+  }
 }
 
 /** W1-T14974: the gate's refusal of an ops task's diff against `scope`. Only a found record that declares files judges it. */
@@ -2217,7 +2325,13 @@ export async function runReview(host: ReviewCommandHost, args: {
     ? { outcome: "found", files: task.files } : opsScopeAtMergeBase;
   if (opsScope !== opsScopeAtMergeBase) say(`rmd review: ${task.id} ops record absent at the merge base: its diff is bounded by the record this review judges`);
   if (opsScope !== undefined && opsScope.outcome !== "found") say(`rmd review: ${task.id} scope unenforced: ops record ${opsScope.outcome} at the merge base`);
-  const canonicalScopeRefusal = opsScopeRefusal(task.id, opsScope, diffPaths);
+  // W1-T17470: a path outside the plain files: leaves the check only when a merged judge admits its edit; each note says why.
+  const scopeAdmission = opsScope?.outcome === "found" && (opsScope.files?.length ?? 0) > 0
+    ? await decisionStep("ops-scope-admission", () => opsScopeAdmission(opsScope.files!, diffPaths, headSha, args.headCheckoutDir)) : undefined;
+  for (const note of scopeAdmission?.notes ?? []) say(`rmd review: ${task.id} ${note}`);
+  const admittedPaths: ReadonlySet<string> = scopeAdmission?.paths ?? new Set();
+  const judgedPaths = diffPaths.filter((path) => !admittedPaths.has(path));
+  const canonicalScopeRefusal = judgedPaths.length === 0 ? undefined : opsScopeRefusal(task.id, opsScope, judgedPaths);
   const criteria = task.acceptance ?? [];
   const taskIdEvidence = await decisionStep("task-id-evidence", () => reviewTaskIdEvidenceAsync(diff, args.headRefName, args.headCheckoutDir,
     args.reservationHomeDir && args.headCheckoutDir ? satelliteReservationRead(args.headCheckoutDir, args.reservationHomeDir) : undefined));
@@ -2474,6 +2588,8 @@ export async function runReview(host: ReviewCommandHost, args: {
   let reviewerSubtype: string | undefined;
   // W1-T14872: the reviewer checkout disappeared under the judge (watchReviewerCheckout, below).
   let checkoutVanished = false;
+  // W1-T14946: the reviewer's last command call, kept for the row that names a checkout the reviewer removed.
+  const reviewerLast: { call?: ReviewerCommandCall; checkoutPath?: string } = {};
   let reviewerExit: WorkerResult["exit"];
   let reviewerSpawnFailed = false;
   let reviewerTailStop: { assignment: WorkerSelectionAssignment; bound_ms: number; observed_duration_ms: number;
@@ -2504,6 +2620,7 @@ export async function runReview(host: ReviewCommandHost, args: {
       // W1-T115: withTempDir cleans up after throws too. Leaked rmd-review-* dirs drove the ENOSPC incident.
       await withTempDir("review", async (reviewRoot) => {
         const snapshot = await materializeReviewerSnapshot(reviewRoot, args.headCheckoutDir, headSha, { stateDir: dirname(args.ledgerPath) });
+        reviewerLast.checkoutPath = snapshot.cwd;
         log("review.reviewer.materialized", {
           head_sha: headSha,
           node_modules: snapshot.nodeModules,
@@ -2668,11 +2785,11 @@ export async function runReview(host: ReviewCommandHost, args: {
                 heartbeat?.("judge");
                 args.workerTelemetry?.observer(attributeWorkerStreamEvent({ ...event, workerRole: "reviewer", cwd: snapshot.cwd, provider: reviewerSpawnMount!.provider, requestedModel: reviewerSpawnMount!.model }, reviewerAssignment));
               },
-              reviewer: { recordedProofCommands, cwd: snapshot.cwd },
+              reviewer: { recordedProofCommands, cwd: snapshot.cwd, onCommand: (call) => { reviewerLast.call = call; } },
               promptTemplate,
               prompt, // NEVER resumeSessionId, NEVER forkSession — fresh by construction.
             });
-            await assertReviewerSnapshotIntegrity(host, snapshot.cwd, headSha);
+            await assertReviewerSnapshotIntegrity(host, snapshot.cwd, headSha, { lastCall: reviewerLast.call });
             if (priorSignal !== undefined && reviewer.exit?.kind === "signal") {
               log("review.reviewer.signal_ended_twice", {
                 first_signal: priorSignal, second_signal: reviewer.exit.signal,
@@ -2749,6 +2866,9 @@ export async function runReview(host: ReviewCommandHost, args: {
           mounts: () => [args.reviewerMount!, resolveRiskJudgeMount(reviewMounts(repoRoot, resolveInstallRoot(args.config)))],
           log,
           judge: async (mount) => {
+            // W1-T14946: the shadow's own command observer. Its lineage rows carry their digest and cwd, and a shadow that
+            // deletes its checkout is named by ITS last call, never the primary reviewer's.
+            const shadowLast: { call?: ReviewerCommandCall } = {};
             const shadow = args.account(await reviewerSpawnWithReceipt({
               cwd: snapshot.cwd, permissionMode: "bypassPermissions", settingsFile: args.settingsFile,
               model: mount.model, mountProvider: mount.provider, effort: mount.effort,
@@ -2758,10 +2878,11 @@ export async function runReview(host: ReviewCommandHost, args: {
               sandboxReadRoots: snapshot.dependencyReadRoots,
               runId: args.runId, taskId: task.id,
               clockBound: { boundMs: Math.min(reviewerClockBoundMs, 60_000) },
+              reviewer: { recordedProofCommands, cwd: snapshot.cwd, onCommand: (call) => { shadowLast.call = call; } },
               promptTemplate,
               prompt,
             }));
-            await assertShadowSnapshotIntegrity(host, snapshot.cwd, headSha, log);
+            await assertShadowSnapshotIntegrity(host, snapshot.cwd, headSha, log, { lastCall: shadowLast.call });
             return {
               decision: reviewerSemanticVerdicts(shadow, criteria.length),
               servedModel: shadow.servedModel ?? shadow.routedModel ?? null,
@@ -2849,6 +2970,12 @@ export async function runReview(host: ReviewCommandHost, args: {
         // REVIEW_CLAIM_SETTLING_STEPS member), so the next sweep re-runs the head on a fresh checkout.
         await proofReuseRead; // settled first, so no gh read outlives this review (it never rejects)
         const reason = REVIEWER_CHECKOUT_VANISHED_REASON;
+        // W1-T14946: the watcher stopped the reviewer before any result, so the row names the last call its lineage saw.
+        if (reviewerLast.checkoutPath !== undefined) {
+          const removed = new ReviewerSnapshotError("checkout_removed", "checkout-removed", "semantic reviewer removed its own checkout",
+            undefined, { checkoutPath: reviewerLast.checkoutPath, ...(reviewerLast.call === undefined ? {} : { lastCall: reviewerLast.call }) });
+          log(reviewerSnapshotErrorStep(removed), reviewerSnapshotErrorRow(removed));
+        }
         log("review.stood_down", { context: REVIEW_CONTEXT, state: "pending", head_sha: headSha, pr_url: prUrl, reason });
         say(`remudero-review: verdict WITHHELD for ${headSha.slice(0, 7)} — ${reason}`);
         reportPhase("posted");
@@ -2879,7 +3006,7 @@ export async function runReview(host: ReviewCommandHost, args: {
           log("review.reviewer", { stopped_by: "clock-bound", ...reviewerAbandonmentLedgerFields(e) });
         }
         if (e instanceof ReviewerSnapshotError) {
-          log(`review.reviewer.${e.phase}_error`, reviewerSnapshotErrorRow(e));
+          log(reviewerSnapshotErrorStep(e), reviewerSnapshotErrorRow(e));
         }
         log("review.reviewer.error", { error: String((e as Error)?.message ?? e) });
       }
@@ -3520,7 +3647,8 @@ export async function runReview(host: ReviewCommandHost, args: {
   // A holdout criterion's text never reaches a worker-readable surface (W1-T166), so its follow-ups stay host-side.
   const followUpSection = followUpFindingsSection(followUps.filter((f) => verdict.criteria[f.criterion - 1]?.holdout !== true));
   if (followUpSection) parts.push(followUpSection);
-  // Ops publication permits only acceptance text; derived reasons, proof output and scope stay local.
+  // Ops publication permits only acceptance text and fixed-category reasons (W1-T14859); record reasons, proof output and
+  // scope stay local.
   const body = task.catalog === "ops"
     ? opsReviewCommentBody(verdict.state, task.acceptance ?? [], verdict.criteria)
     : `${parts.join("\n\n---\n\n")}\n\n${reviewWriterMarker(args.runId, inputDigest, codeSha)}`;
@@ -3597,6 +3725,54 @@ export async function refreshReviewSubjectInstallAsync(
 export type MaterializeReviewWorktreeResult =
   | { worktreePath: string; failure?: undefined }
   | { worktreePath: undefined; failure: MaterializationFailure };
+
+/** The core Node suite also invokes checkout-local binaries from its tests and npm scripts. */
+const CORE_PROOF_BINS = [".bin/tsx", ".bin/tsc", ".bin/commitlint", ".bin/depcruise"];
+
+async function prepareReviewWorktreeDependencies(
+  cwd: string, criteria: readonly AcceptanceCriterion[], target: { owner: string; repo: string },
+  log: (step: string, fields: Record<string, unknown>) => void, signal?: AbortSignal,
+): Promise<string[]> {
+  if (!existsSync(join(cwd, "package.json"))) return [];
+  const required = new Set<string>();
+  for (const criterion of criteria) {
+    if (criterion.satisfied_by !== undefined) continue;
+    const proof = parseWhitelistedProof(criterion.proof, target);
+    if (proof?.kind !== "test") continue;
+    if (proof.runner === "vitest") required.add("vitest/vitest.mjs");
+    else required.add("tsx/package.json");
+  }
+  if (required.size === 0) return [];
+  if (required.has("tsx/package.json") && targetProfileFor(target.owner, target.repo)?.preflight?.kind === "core") {
+    for (const bin of CORE_PROOF_BINS) required.add(bin);
+  }
+
+  const modules = join(cwd, "node_modules");
+  const missingEntries = () => [...required].filter(entry => !existsSync(join(modules, entry)));
+  // Detached review heads normally start without dependencies. Use the same priming policy as the proof runner
+  // first, then inspect its output as well as any install that was already present on the worktree.
+  const primed = lstatSync(modules, { throwIfNoEntry: false }) !== undefined
+    || await ensureDepsAsync(cwd, undefined, { proofTree: true });
+  signal?.throwIfAborted();
+  const missing = missingEntries();
+  if (!primed || missing.length === 0) return missing;
+
+  let error: string | undefined;
+  try {
+    // A seed generation or canonical install may be shared with other worktrees. Detach only our link.
+    if (lstatSync(modules, { throwIfNoEntry: false })?.isSymbolicLink()) unlinkSync(modules);
+    await execFileRouted("npm", PROOF_INSTALL_ARGS, {
+      cwd, env: proofInstallEnv(), encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL", signal,
+    });
+  } catch (failure) {
+    // A failed installation can leave a partial tree. Keep the error with the reinstall row and check what survived.
+    error = failure instanceof Error ? failure.message.split("\n")[0] : String(failure);
+  }
+  const remaining = missingEntries();
+  log("review.worktree_reinstalled", { missing, remaining, ...(error === undefined ? {} : { error }) });
+  signal?.throwIfAborted();
+  return remaining;
+}
 
 /** Worker-visible publication fields, excluding proofs that reached no conclusion. */
 export function reviewUnmetFields(verdict: ReviewVerdict) {
@@ -4336,12 +4512,12 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
   let criteria: AcceptanceCriterion[] = [];
   let source = "NONE (fail closed — nothing to judge is never a pass)";
   const reviewPlanOnlyFiling = planOnlyFiling ?? isPlanOnlyFilingPr(reviewLedger, view.url);
-  const taskId = resolveReviewTaskId(
+  let taskId = resolveReviewTaskId(
     body,
     view.headRefName,
     reviewPlanOnlyFiling,
   );
-  const reviewKey = reviewLedgerKeyFor(taskId, view.number);
+  let reviewKey = reviewLedgerKeyFor(taskId, view.number);
   // W1-T10269: a shadow review publishes nothing and its rows are renamed; every terminal row names the judging code's sha.
   // W1-T13380: `startFailure` is the reason this run recorded when its reviewer could not start.
   // W1-T16918: `semanticIncomplete` is the reason of this run's newest review.semantic_incomplete row.
@@ -4514,7 +4690,8 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
   // is known, so the hold is unread before anything else runs.
   if (mainPlanDivergence !== undefined) await publishUnreadHoldFor("public plan at origin/main", mainPlanDivergence.reason);
   if (taskId && publicTaskAbsent) {
-    const lookUp = () => findTaskInCatalogs(taskId, { ...deps.taskLookup, stateDir: join(config.root, "state"), byId: new Map() });
+    const catalogTaskId = taskId;
+    const lookUp = () => findTaskInCatalogs(catalogTaskId, { ...deps.taskLookup, stateDir: join(config.root, "state"), byId: new Map() });
     let found = await lookUp();
     // W1-T12226: a push to the ops branch during the read refuses it; the next read sees the new commit. One retry only.
     if (found.outcome === "unreadable" && found.reason === "ops-ref_moved") found = await lookUp();
@@ -4542,6 +4719,13 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
       taskNarrative = contract.taskNarrative ?? {};
       source = contract.source ?? source;
       headTaskResolved = true;
+    }
+    if (found.outcome === "absent" && !reviewTaskIdFromBody(reportBody) && !TASK_ID_SHAPE.test(taskId) &&
+        !usesUntaskedReviewMetadata(taskId, view.headRefName)) {
+      const branchTaskId = taskId;
+      taskId = undefined;
+      reviewKey = reviewLedgerKeyFor(taskId, view.number);
+      log("review.branch_task_id_ignored", { branch_task_id: branchTaskId, reason: "absent-nonminted-branch-id" });
     }
   }
   let criteriaFromBody = false;
@@ -4714,6 +4898,7 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
     host.reviewWorkerLockId(runId), { run_id: runId, reclaim: false });
   // W1-T15804: declared outside the try so the catch below sees whether this command's own claim posted.
   let claimPosted = false;
+  let worktreeAwaitingReview: string | undefined;
   try {
     let claimHeld: string | undefined;
     let headMovedBeforeClaim: string | undefined;
@@ -4739,15 +4924,11 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
       reviewLedger.some((row) => row.step === "review.posted" && row.head_sha === view.headRefOid &&
         row.review_input_digest === inputDigest && reviewRowNamesPr(row, reviewKey, view.url));
     if (refreshBeforeReview && spawnReviewer && !shadow && !reviewPlanOnlyFiling && !ownTaskRecordMissing && !verdictRecorded()) {
-      const refresh = await refreshBeforeReview({ prUrl: view.url, taskId: reviewKey, headSha: view.headRefOid, ledgerPath, log,
-        headRefName: view.headRefName, isDraft: (raw as RestPullRow).draft === true,
-        repoMode: instanceMode(`${owner}/${repo}`, readInstanceRegistryText(repoRoot)),
-        ownReviewRunIds: reviewOwnRunIds(runId, reviewAttemptId),
-        heldBecause: async () => await refreshHeldAtHead(owner, repo, view.headRefOid, runId, reviewLedger,
-          deps.fetchPendingStatus ?? ((args) => ghJsonAsync(args, undefined, undefined, { fresh: true }))) ?? readHeadWrite(),
-        recordCorrection: async () => opsRecord === undefined ? undefined : await readRecordCorrection({ record: opsRecord, prUrl: view.url,
-          headSha: view.headRefOid, repoDir: subjectRepoDir, configRoot: config.root, api: deps.taskLookup?.api,
-          unread: (what) => console.log(`rmd review: ${taskId} record correction unread (${what}); PR #${view.number} is judged without it`) }) });
+      const refresh = await refreshBeforeReview(beforeReviewRefreshContext({ owner, repo, prUrl: view.url, reviewKey,
+        headSha: view.headRefOid, headRefName: view.headRefName, isDraft: (raw as RestPullRow).draft === true, ledgerPath, log,
+        runId, reviewAttemptId, reviewLedger, fetchPendingStatus: deps.fetchPendingStatus, readHeadWrite, opsRecord,
+        subjectRepoDir, configRoot: config.root, taskLookupApi: deps.taskLookup?.api,
+        onRecordUnread: (what) => console.log(`rmd review: ${taskId} record correction unread (${what}); PR #${view.number} is judged without it`) }));
       signal?.throwIfAborted();
       // W1-T17037: the review would fail on paths the current record declares, and a refresh now would read the old record again.
       if (refresh.outcome === "waits-for-main") {
@@ -4853,6 +5034,26 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
       );
     }
     const worktreePath = materialized.worktreePath;
+    worktreeAwaitingReview = worktreePath;
+    if (worktreePath !== undefined && recordedDecision === undefined) {
+      const missing = await prepareReviewWorktreeDependencies(worktreePath, criteria, { owner, repo },
+        (step, fields) => log(step, { pr_number: view.number, head_sha: view.headRefOid, ...fields }), signal);
+      if (missing.length > 0) {
+        const reason = `missing ${missing.join(", ")}`;
+        log("review.reviewer.skipped", { pr_url: view.url, pr_number: view.number, head_sha: view.headRefOid, reason, missing });
+        if (!shadow) {
+          const statusReason = `missing ${missing.map(entry => entry === "tsx/package.json" ? "tsx" : entry).join(",")}`;
+          await postStatusDep({ post: catalogReviewPoster(taskCatalog, postReviewStatus), owner, repo, sha: view.headRefOid,
+            state: "pending", description: noReviewRunningDescription(runId, statusReason),
+            taskId: reviewKey, evidence: "no_evidence", ledgerPath, runId, prUrl: view.url, signal,
+            reviewInputDigest: inputDigest, reviewEngineRevision: REVIEW_ENGINE_REVISION, fetchLifecycle: () => fetchPrLifecycleAsync(view.url),
+            claimLost: () => reviewClaimLost(ledgerPath, runId, view.headRefOid, view.url) });
+        }
+        console.log(`rmd review: PR #${view.number} pending — ${reason} in the proof install`);
+        exit.as("verdict-pending");
+        return 2;
+      }
+    }
 
     // impl-GE/R-11: compare proofs at the merge base so pre-existing passes become executed_stale.
     // The head worktree resolves the base, served by a detached checkout or blob-only tree when available.
@@ -4887,6 +5088,7 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
       }
     }
     exit.step = "review";
+    worktreeAwaitingReview = undefined;
     let verdict = await withMaterialized(
       baseProof?.baseIsCheckout || baseProof?.baseIsGrepTree ? baseProof.baseCheckoutDir : undefined,
       subjectRepoDir,
@@ -5140,7 +5342,11 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
     return endClaimOnThrow(e, claimPosted, { ledgerPath, runId, taskId: reviewKey, prUrl: view.url, headSha: view.headRefOid,
       reviewInputDigest: inputDigest, reviewAttemptId });
   } finally {
-    reviewLock?.release();
+    try {
+      if (worktreeAwaitingReview !== undefined) await withMaterialized(worktreeAwaitingReview, subjectRepoDir, async () => {});
+    } finally {
+      reviewLock?.release();
+    }
   }
 }
 

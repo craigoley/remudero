@@ -166,6 +166,36 @@ const DECLARED: readonly Declared[] = [
       "Parent-denial assertions explicitly skip uid 0, which bypasses permissions; teardown restores modes.",
   },
   {
+    kind: "chmod", file: "infra/a-temp-dir-holding-a-read-only-tree-is-removed-and-never-replaces-its-result.test.ts",
+    key: "0o400", count: 1,
+    reason: "W1-T17356: a real read-only seed file is the tree withTempDir must remove; teardown restores modes.",
+  },
+  {
+    kind: "chmod", file: "infra/a-temp-dir-holding-a-read-only-tree-is-removed-and-never-replaces-its-result.test.ts",
+    key: "0o555", count: 3,
+    reason: "W1-T17356: a read-only seed dir and an unlinkable TMPDIR parent are the cleanup failures under test.",
+  },
+  {
+    kind: "chmod", file: "infra/making-an-owned-tree-writable-never-follows-a-swapped-in-symlink.test.ts", key: "0o444", count: 1,
+    reason: "W1-T13942: read-only seed files reproduce the tree that repair must remove.",
+  },
+  {
+    kind: "chmod", file: "infra/making-an-owned-tree-writable-never-follows-a-swapped-in-symlink.test.ts", key: "0o555", count: 2,
+    reason:
+      "W1-T13942: the symlink target exposes any unintended permission change, and the owned directories need repair. " +
+      "The first removal is forced to fail under every uid, and teardown restores surviving directory modes.",
+  },
+  {
+    kind: "chmod", file: "infra/an-owned-tree-with-an-unreadable-folder-is-still-removed.test.ts", key: "0o000", count: 2,
+    reason:
+      "W1-T17220: a folder its owner cannot read is the shape under test. The reading open is made to refuse it under " +
+      "every uid (EACCES from its mode bits), the first removal is forced to fail, and teardown restores the folder's mode.",
+  },
+  {
+    kind: "chmod", file: "infra/an-owned-tree-with-an-unreadable-folder-is-still-removed.test.ts", key: "0o500", count: 1,
+    reason: "W1-T17220: a link target without owner write exposes any mode change that follows the swapped-in link.",
+  },
+  {
     kind: "chmod", file: "routing/model-canary-private-replay.cli.test.ts", key: "0o600", count: 3,
     reason:
       "The replay fixtures create private JSON/SQLite inputs and restore the supported owner mode " +

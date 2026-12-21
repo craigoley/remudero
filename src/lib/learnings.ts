@@ -2488,8 +2488,9 @@ export function renderDoctrinePreamble(): string {
 /** Render only the task-matched facts (Tier 1, W1-T19/W1-T33), with no doctrine lines. VOLATILE:
  *  the corpus grows every retro, so callers place this LAST in a rendered prompt (cache-aware
  *  ordering, W1-T35), never ahead of {@link renderDoctrinePreamble}. "" when nothing matched. */
-export function renderMatchedLearnings(selected: LearningEntry[], notes?: ReadonlyMap<string, string>): string {
-  return selected.map((entry) => renderLearningLine(entry, notes?.get(entry.id))).join("\n");
+export function renderMatchedLearnings(selected: LearningEntry[], notes?: ReadonlyMap<string, string> | Record<string, number>): string {
+  return selected.map((entry) => renderLearningLine(entry, notes && "get" in notes && typeof notes.get === "function"
+    ? notes.get(entry.id) : notes ? renderFreshnessNote(entry.id, notes as Record<string, number>) : undefined)).join("\n");
 }
 
 export interface LearningSourceChangeSummary {

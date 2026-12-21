@@ -5,6 +5,7 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { promisify } from "node:util";
+import { parse as parseYaml } from "yaml";
 
 import { systemClock, type Clock } from "./clock.js";
 import { GENERIC_EXIT_CODE, RmdError } from "./errors.js";
@@ -488,15 +489,27 @@ export interface MergedPlanLintFailure {
 
 const isPlanShard = (p: string): boolean => p.startsWith("plan/") && (p.endsWith(".yaml") || p.endsWith(".yml"));
 
+/** W1-T17239: the plan files that hold tasks. Every other plan/ yaml (`plan/policy.yaml`, a goal, a feedback entry) is a
+ *  mapping or a list of something else, and reading one as a task list refused every change of it. */
+const isTaskFile = (p: string): boolean => isPlanShard(p) && /^[^/]+\/tasks(?:\.d\/.+)?\.ya?ml$/.test(p);
+
 /** W1-T5457: lint the plan as it would stand once `changes` (path -> merged text) land on `base` (path -> text
  *  of fresh origin/main's plan blobs). Pure. Only plan/ yaml paths are checked: a parse or duplicate-key
- *  error in a changed file, or a task id a changed file now shares with another file, is the first failure. */
+ *  error in a changed file, or a task id a changed task file now shares with another, is the first failure. */
 export function lintMergedPlanChange(input: { base: Record<string, string>; changes: Record<string, string> }): MergedPlanLintFailure | undefined {
   const merged: Record<string, string> = { ...input.base };
   const checked = Object.keys(input.changes).filter((p) => isPlanShard(p));
   for (const p of checked) merged[p] = input.changes[p]!;
+  for (const file of checked.filter((p) => !isTaskFile(p)).sort()) {
+    try {
+      parseYaml(merged[file]!);
+    } catch (e) {
+      // Reported, not swallowed: the caller refuses the landing with this file and the parser's own words.
+      return { file, message: `not valid YAML: ${String((e as Error)?.message ?? e)}` };
+    }
+  }
   const owner = new Map<string, string>();
-  for (const file of Object.keys(merged).filter((p) => isPlanShard(p)).sort()) {
+  for (const file of Object.keys(merged).filter((p) => isTaskFile(p)).sort()) {
     let ids: string[];
     try {
       ids = parseTasksFromYaml(merged[file]!, file).map((t) => t.id);

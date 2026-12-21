@@ -80,6 +80,8 @@ test("W1-T5631: the setup overrides an inherited RMD_SCRATCH and a real switch f
   const host = liveScratchHost(t);
   // A host with a REAL switch file and an operator shell exporting RMD_SCRATCH=on.
   const env: NodeJS.ProcessEnv = {
+    // W1-T14646: the other host switch seams stay dead; this host's own RMD_SCRATCH_SWITCH below wins.
+    ...noLiveRemote.deadHostSwitchEnv(),
     PATH: process.env.PATH,
     HOME: process.env.HOME,
     NODE_TEST_CONTEXT: "child-v8",

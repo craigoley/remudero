@@ -37,6 +37,7 @@ import {
   type RunChildEntryKind, type RunChildFailureClass, type RunChildProbe, type RunChildSpec, type RunChildSpecOptions, type RunChildStatus,
   type RunDirClassification,
 } from "./run-child-contract.js";
+import { rankTestSlotChildForOutOfMemory, type OutOfMemoryChildKind, type OutOfMemoryPriorityPorts } from "./test-slot.js";
 import { waitingStarts } from "./host-memory-admission.js";
 import { copySelectedRegistryIntent, qualifySelectedRegistryIntent } from "./selected-registry-consumers.js";
 import { adoptRunChildReservation, reserveRunChild, runChildReservationAdoptable } from "./run-child-reservation.js";
@@ -490,6 +491,7 @@ export async function startRunChildProbe(input: RunChildProbeInput, seams: RunCh
     const child = probeChild = (seams.spawn ?? ((command, args, options) => nodeSpawn(command, [...args], { cwd: options.cwd, stdio: ["ignore", "ignore", "pipe"] })))(
       process.execPath, launch.argv, { cwd: launch.cwd },
     );
+    rankChildForOutOfMemory(child.pid, "worker", log);
     if (child.pid !== undefined) reservation.bindRoot(child.pid);
     const ended = await runProbe(child, sampler, seams.timeoutMs ?? PROBE_TIMEOUT_MS, seams.sampleMs ?? PROBE_SAMPLE_MS);
     probeEnded = true;
@@ -717,6 +719,7 @@ export interface SpawnRunChildPorts {
   abort?: Omit<AbortRunChildPorts, "knownPid" | "probe" | "log">;
   /** W1-T13968: the run child's priority seams; default the real renice and IO class change ({@link lowerRunChildPriority}). */
   priority?: RunChildPriorityPorts;
+  outOfMemory?: OutOfMemoryPriorityPorts;
 }
 
 /** W1-T13968: noted once per refusal kind ("nice" | "ionice") when the host will not lower a run child's priority. */
@@ -728,6 +731,15 @@ const RUN_CHILD_IONICE_PATHS = ["/usr/bin/ionice", "/bin/ionice"] as const;
 const RUN_CHILD_IONICE_CLASS = ["-c", "2", "-n", "7"] as const;
 /** The refusal kinds this daemon has already noted, so a host that refuses writes one row per kind, not one per spawn. */
 const notedPriorityRefusals = new Set<string>();
+
+/** The public run-child entry point shares the test wrapper's synchronous procfs operation. */
+export function rankChildForOutOfMemory(
+  pid: number | undefined, kind: OutOfMemoryChildKind, log: Log, ports: OutOfMemoryPriorityPorts = {},
+): string | undefined {
+  return rankTestSlotChildForOutOfMemory(pid, kind, log, ports);
+}
+
+export type { OutOfMemoryChildKind, OutOfMemoryPriorityPorts } from "./test-slot.js";
 
 export interface RunChildPriorityPorts {
   /** Default `os.setPriority`. */
@@ -1102,6 +1114,7 @@ export async function spawnRunChild(input: SpawnRunChildInput, ports: SpawnRunCh
       stderrFd, ...(offer ? { offerPipe: true as const } : {}),
     });
     if (child.pid === undefined) throw new Error("the run child has no pid (spawn failed)");
+    rankChildForOutOfMemory(child.pid, "worker", log, ports.outOfMemory);
     void lowerRunChildPriority(child.pid, log, ports.priority);
     reservation.bindRoot(child.pid);
     if (offer) offerOpsCatalogBlobs(child, offer, { task_id: input.taskId, run_id: runId }, log);
@@ -1486,6 +1499,7 @@ export interface DetachedWorkChildHost {
     reviewKey: string;
     reviewAttemptId: string | undefined;
     planLane?: boolean;
+    admittedAtMs?: number;
     beforeLaunch?: SpawnRunChildInput["beforeLaunch"];
   }) => Promise<{ runId: string; pid?: number; reservationId?: string; settled: Promise<unknown>; readPhase?: () => string | undefined; acknowledge?: (outcome: PromiseSettledResult<never>) => void } | undefined>;
   /** Starts a fix child, refuses abandoned admission, or returns `undefined` when it stays in process. */
@@ -1667,7 +1681,7 @@ export async function runDetachedReview(work: DetachedWorkSpec, ctx: { runId: st
     excludeProviders = [...new Set(inputs.excludeProviders as WorkerProviderId[])];
   }
   // W1-T16175: the sweep's admission, so this child's proofs stop waiting for a slot before the review's ceiling.
-  const code = await reviewLanePr.admitted({}, inputs.admittedAtMs, () =>
+  const code = await reviewLanePr.admitted({}, work.admittedAtMs ?? inputs.admittedAtMs, () =>
     review(String(work.prNumber), typeof inputs.repo === "string" ? ["--repo", inputs.repo] : [], {
       executionMode: "semantic",
       ...(typeof inputs.planOnlyFiling === "boolean" ? { planOnlyFiling: inputs.planOnlyFiling } : {}),
@@ -1720,6 +1734,7 @@ export interface DetachedWorkSpec {
   kind: DetachedWorkKind;
   prNumber?: number;
   headSha?: string;
+  admittedAtMs?: number;
   /** The review mutex key the child's review holds; adoption claims it again so the PR is not re-admitted. */
   reviewKey?: string;
   /** The fix-dispatch mutex key the child's fix holds. */
@@ -1744,6 +1759,7 @@ export function readWorkSpec(dir: string): DetachedWorkSpec | "malformed" | unde
   if (kind === undefined) return "malformed";
   const out: DetachedWorkSpec = { kind };
   if (typeof w.prNumber === "number" && Number.isSafeInteger(w.prNumber)) out.prNumber = w.prNumber;
+  if (typeof w.admittedAtMs === "number" && Number.isFinite(w.admittedAtMs)) out.admittedAtMs = w.admittedAtMs;
   for (const key of ["headSha", "reviewKey", "fixKey"] as const) if (typeof w[key] === "string") out[key] = w[key] as string;
   if (typeof w.inputs === "object" && w.inputs !== null && !Array.isArray(w.inputs)) out.inputs = w.inputs as Record<string, unknown>;
   return out;
@@ -1960,17 +1976,17 @@ export function createDetachedWorkHost(input: DetachedWorkHostInput): DetachedWo
   return {
     hosts: HOSTED_DETACHED_WORK_KINDS,
     mode,
-    async spawnReview({ pr, reviewKey, reviewAttemptId, planLane, beforeLaunch }) {
+    async spawnReview({ pr, reviewKey, reviewAttemptId, planLane, admittedAtMs = reviewLanePr.admittedAtMs(), beforeLaunch }) {
       // W1-T11162: a plan-only filing is lint and grep proofs, so it never pays for a run child's start.
       if (pr.isPlanFiling === true) {
         log("review.placement", { pr_number: pr.prNumber, head_sha: pr.headSha, placement: "in-process", reason: "plan-only-filing" });
         return undefined;
       }
       const current = mode();
-      // W1-T16175: the sweep calls this inside the review's lane; the child is another process, so the spec carries it.
-      const admittedAtMs = reviewLanePr.admittedAtMs();
       const work: DetachedWorkSpec = {
         kind: "review", prNumber: pr.prNumber, headSha: pr.headSha, reviewKey,
+        ...(admittedAtMs === undefined ? {} : { admittedAtMs }),
+        // W1-T16175: an older child engine reads the admission from inputs.
         inputs: { repo: input.repo, ...(reviewAttemptId !== undefined ? { reviewAttemptId } : {}),
           ...(admittedAtMs === undefined ? {} : { admittedAtMs }),
           ...(planLane === undefined ? {} : { planLane }),

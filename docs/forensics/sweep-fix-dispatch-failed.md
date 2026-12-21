@@ -110,6 +110,15 @@ result → release claim → direct append at line 29301. It is not a rejected c
 no worker was spawned. Review-in-flight and review-precedence results take earlier
 branches and do not emit this abandonment row.
 
+## Deployed revision attribution rule
+
+Only a deploy.ok row establishes a deployed revision, taken verbatim from its `to` field. For a
+timestamp, the latest deploy.ok at or before it names the revision. If the timestamp is before any
+healthy deploy, the revision is unknown with reason `no-prior-healthy-deploy`. A
+deploy.unhealthy_rollback after the latest deploy.ok makes the revision unknown with reason
+`rolled-back-since-last-healthy-deploy`. The deploy.kickstart and deploy.pulled rows never establish
+a deployed revision. This rule never guesses a revision.
+
 ## Observed rows and attribution limits
 
 The supplied rows partition without overlap as follows:
@@ -124,14 +133,14 @@ The supplied rows partition without overlap as follows:
 
 Concrete row identities and error shapes:
 
-| Timestamp / run | Error and emit-path finding | Transient versus permanent? |
-| --- | --- | --- |
-| `2026-11-16T01:04:04.862Z`, `GARDEN-scout-1794790679949` | Scout task `W1-T9946`; `reason` says sizing spans two concerns (ledger, sweep) at low risk and requires higher risk or decomposition. No `error`, class, stack or cause. No current matching writer in `src/lib/sweep.ts`. | An actionable sizing refusal, not evidence of a transport failure; historical producer remains unverified. |
-| `2026-11-16T01:42:42.459Z`, `GARDEN-scout-1794792877771` | Same sizing reason and absent error metadata; distinct scout pass. No current matching sweep writer. | Same limitation; repetition does not establish a dispatch repair. |
-| `2026-11-16T02:39:18.055Z`, `GARDEN-scout-1794796341553` | Same sizing reason and absent error metadata; third scout pass. No current matching sweep writer. | Same limitation. These are the three scout rows, not a proven identification of the originally requested triple. |
-| `2026-11-16T02:00:01.029Z`, `DAEMON-1794794311545-7`, PR 18689 | Child `work-fix-dispatch-W1-T12527-1794794006515-1128`: `run child … lost: status names container 3d28f50d1b97@proc:3750970, this is 9c1a12e377d0@proc:4063115`. Matches `adoptChildWork`; current producer is container generation comparison → `RunChildLostError` → rejected settlement. Class/stack/cause absent from row. | Identifies a lost child across containers; does not show whether retry succeeded. |
-| `2026-11-20T13:33:31.766Z`, `DAEMON-1795181139281-7`, PR 19812 | Admission `work-fix-dispatch-W1-T13905-1795181601243-b28f`, waited 0 ms; fixed abandonment error and `reason: admission-abandoned`. Matches returned-result append in `hostFixDispatch`; no exception metadata. | Establishes no worker spawned, not why retry would succeed. |
-| `2026-11-18T18:13:08.080Z`, `DAEMON-1795018965355-8`, PR 19362 | `error: task catalog unreadable: ops-unreadable`; no class/stack/cause. No child/admission ID. Message-only in-process shape; cannot uniquely attribute a historical emit site. | Cannot distinguish temporary catalog access failure from persistent configuration failure. |
+| Timestamp / run | Attributed deployed revision | Error and emit-path finding | Transient versus permanent? |
+| --- | --- | --- | --- |
+| `2026-11-16T01:04:04.862Z`, `GARDEN-scout-1794790679949` | `99a71759f21eae38289427f7291592186628d3af` | Scout task `W1-T9946`; `reason` says sizing spans two concerns (ledger, sweep) at low risk and requires higher risk or decomposition. No `error`, class, stack or cause. No current matching writer in `src/lib/sweep.ts`. | An actionable sizing refusal, not evidence of a transport failure; historical producer remains unverified. |
+| `2026-11-16T01:42:42.459Z`, `GARDEN-scout-1794792877771` | `99a71759f21eae38289427f7291592186628d3af` | Same sizing reason and absent error metadata; distinct scout pass. No current matching sweep writer. | Same limitation; repetition does not establish a dispatch repair. |
+| `2026-11-16T02:39:18.055Z`, `GARDEN-scout-1794796341553` | `ceb0914b5aab5a064186d1573da28fb002195e95` | Same sizing reason and absent error metadata; third scout pass. No current matching sweep writer. | Same limitation. These are the three scout rows, not a proven identification of the originally requested triple. |
+| `2026-11-16T02:00:01.029Z`, `DAEMON-1794794311545-7`, PR 18689 | `ceb0914b5aab5a064186d1573da28fb002195e95` | Child `work-fix-dispatch-W1-T12527-1794794006515-1128`: `run child … lost: status names container 3d28f50d1b97@proc:3750970, this is 9c1a12e377d0@proc:4063115`. Matches `adoptChildWork`; current producer is container generation comparison → `RunChildLostError` → rejected settlement. Class/stack/cause absent from row. | Identifies a lost child across containers; does not show whether retry succeeded. |
+| `2026-11-20T13:33:31.766Z`, `DAEMON-1795181139281-7`, PR 19812 | `f176b71eb65088f7de909663997cf47e92ec643e` | Admission `work-fix-dispatch-W1-T13905-1795181601243-b28f`, waited 0 ms; fixed abandonment error and `reason: admission-abandoned`. Matches returned-result append in `hostFixDispatch`; no exception metadata. | Establishes no worker spawned, not why retry would succeed. |
+| `2026-11-18T18:13:08.080Z`, `DAEMON-1795018965355-8`, PR 19362 | `e6154ca40905376ea5593024802468d255cdfe5c` | `error: task catalog unreadable: ops-unreadable`; no class/stack/cause. No child/admission ID. Message-only in-process shape; cannot uniquely attribute a historical emit site. | Cannot distinguish temporary catalog access failure from persistent configuration failure. |
 
 Grouping all 799 observations by their actual message/reason yields:
 
@@ -160,6 +169,52 @@ The frequent CI message has a concrete current producer:
 `fixRoundNotRunReason` path wraps the declined outcome and throws at line 24745.
 It therefore reaches the child-settlement emitter even though its message mentions
 CI. Frequency alone does not prove which earlier producer selected a stale checkout.
+
+## Attributed deployed revision for each observed row
+
+Ledger read: the full ledger union in `/home/node/Remudero/state/`, meaning
+`ledger.ndjson` plus all 449 `ledger.*.ndjson.gz` archives (451 files, 21,329,638 lines).
+The copies under `/home/node/Remudero/state-backups/` were not read. Identical lines
+were counted once (51 duplicate target lines removed). The union was read from the
+full ledger, not from the step-filtered 799-row extraction, which has no `deploy.*` rows.
+
+deploy.ok rows read: **130** (129 distinct `to` values; `193af0ce7` appears on two rows and
+resolves to the same commit). deploy.unhealthy_rollback rows read: **13**, all dated
+2026-10-03 through 2026-11-10, before the first window row. None lies between a window row
+and its latest healthy deploy, so no window row is rolled back.
+
+The window `[2026-11-15T21:12:44.424Z, 2026-12-15T21:12:44.424Z)` contains **799**
+`sweep.fix.dispatch_failed` rows, matching the extraction. The whole union holds 1,764 such
+rows; only the 799 in the window are attributed here.
+
+Each `to` value is a 9-character short revision. It was expanded to a full sha only when
+`git rev-parse --disambiguate=<to>` plus `git cat-file -t` showed exactly one commit.
+All 129 distinct values resolved to one commit, so **no row is recorded as ambiguous short
+revision**. Every window row has a latest prior healthy deploy with no later rollback,
+so none is unknown.
+
+Count of the 799 window rows by attributed deployed revision:
+
+| Attributed revision | Rows |
+| --- | ---: |
+| full `314b4bf3c6ee2294aa5b597cbf34a033d4668ebc` | 370 |
+| full `e6154ca40905376ea5593024802468d255cdfe5c` | 68 |
+| full `4b7ad1ff9a49ae4962d913af56c3370a3081e9ea` | 59 |
+| full `dd829e355cf8f0d40c7ce9c983fab32cdc250a88` | 54 |
+| full `29e5869a0443cfb916773f83237c3e924fcb8a67` | 51 |
+| full `f176b71eb65088f7de909663997cf47e92ec643e` | 46 |
+| full `ceb0914b5aab5a064186d1573da28fb002195e95` | 41 |
+| full `94f3287c560cd15eb0102e59abfb776888cb6ef1` | 38 |
+| full `ba8cf62e373c366d445675851d8200cc9f7ad954` | 36 |
+| full `d96205654c781f11b3759b88309a723e9e1a2d35` | 34 |
+| full `99a71759f21eae38289427f7291592186628d3af` | 2 |
+| ambiguous short revision | 0 |
+| unknown, `no-prior-healthy-deploy` | 0 |
+| unknown, `rolled-back-since-last-healthy-deploy` | 0 |
+| **Total** | **799** |
+
+Attribution is what the ledger's healthy-deploy record says was live at each timestamp.
+It does not show that the row's code ran.
 
 ## Finding before repair
 

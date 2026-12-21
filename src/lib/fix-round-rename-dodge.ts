@@ -1,9 +1,10 @@
 import { readFile as readTextFile } from "node:fs/promises";
 import { stripTypeScriptTypes } from "node:module";
-import { join } from "node:path";
+import { join, matchesGlob } from "node:path";
 import { parse, tokenizer, tokTypes, type AnyNode, type Pattern, type Program } from "acorn";
 import { createScanner, SyntaxKind } from "typescript/unstable/ast";
 import { CST, Parser } from "yaml";
+import { declaredRemedySwap } from "./census-remedy-swaps.js";
 import { hostWorktreeGitAsync, WorktreePointerRefusedError } from "./worktree-git.js";
 
 /** `localTo` is set only when OLD was a function-local name wherever it was renamed: the repo paths of those files. */
@@ -254,12 +255,77 @@ const pairKey = ({ old, next }: RenamePair): string => `${old}\u0000${next}`;
 type SourceHunk = RepairHunk & { file: string };
 type CodeByPath = ReadonlyMap<string, ReadonlyMap<number, NameToken[]>>;
 type ReadSource = (path: string) => Promise<string>;
+type BindingRewrite = { file: string; old: string; next: string; before: string; after: string; line: number };
 
-function sourceHunks(diff: string): SourceHunk[] {
+/** Only simple value bindings: an identifier/member chain, or shorthand members destructured from one. */
+function addedBindings(tokens: readonly NameToken[]): Array<{ next: string; expression: string[] }> {
+  const bindings: Array<{ next: string; expression: string[] }> = [];
+  const isName = (token: NameToken | undefined) => token?.name !== undefined && token.name !== false && !token.typePosition;
+  for (let i = 0; i < tokens.length; i++) {
+    if (!/^(const|let|var)$/.test(tokens[i]!.text)) continue;
+    let at = i + 1;
+    const names: string[] = [];
+    const destructure = tokens[at]?.text === "{";
+    if (destructure) {
+      at++;
+      while (isName(tokens[at])) {
+        names.push(tokens[at++]!.text);
+        if (tokens[at]?.text !== ",") break;
+        at++;
+      }
+      if (tokens[at++]?.text !== "}") continue;
+    } else if (isName(tokens[at])) names.push(tokens[at++]!.text);
+    if (names.length === 0 || tokens[at++]?.text !== "=" ||
+      !(isName(tokens[at]) || /^(this|super)$/.test(tokens[at]?.text ?? ""))) continue;
+    const expression = [tokens[at++]!.text];
+    while (/^(\.|\?\.)$/.test(tokens[at]?.text ?? "") && (isName(tokens[at + 1]) || WORD.test(tokens[at + 1]?.text ?? ""))) {
+      expression.push(tokens[at]!.text, tokens[at + 1]!.text);
+      at += 2;
+    }
+    if (at < tokens.length && !/^[;,]$/.test(tokens[at]!.text)) continue;
+    for (const next of names) bindings.push({ next, expression: destructure ? [...expression, ".", next] : expression });
+  }
+  return bindings;
+}
+
+const bindingKey = ({ file, old, next, before, after }: BindingRewrite): string => JSON.stringify([file, old, next, before, after]);
+
+function bindingsInHunks(hunks: readonly SourceHunk[], before: CodeByPath, after: CodeByPath): BindingRewrite[] {
+  const declarations = new Map<string, ReturnType<typeof addedBindings>>();
+  for (const hunk of hunks) {
+    const found = declarations.get(hunk.file) ?? [];
+    for (const line of hunk.addedLines) found.push(...addedBindings(after.get(hunk.file)?.get(line) ?? []));
+    declarations.set(hunk.file, found);
+  }
+  const rewrites = new Map<string, BindingRewrite>();
+  for (const hunk of hunks) {
+    for (const { next, expression } of declarations.get(hunk.file) ?? []) {
+      for (const [index, line] of hunk.addedLines.entries()) {
+        const tokens = after.get(hunk.file)?.get(line) ?? [];
+        let replaced = false;
+        const expanded = tokens.flatMap((token, i) => {
+          if (token.name === false || token.text !== next || /^(\.|\?\.)$/.test(tokens[i - 1]?.text ?? "")) return [token.text];
+          replaced = true;
+          return expression;
+        });
+        if (!replaced) continue;
+        for (const [removedIndex, removedLine] of hunk.removedLines.entries()) {
+          const oldTokens = before.get(hunk.previousFile ?? hunk.file)?.get(removedLine) ?? [];
+          if (oldTokens.length !== expanded.length || !oldTokens.every((token, i) => token.text === expanded[i])) continue;
+          const rewrite = { file: hunk.file, old: expression.join(""), next, before: hunk.removed[removedIndex]!, after: hunk.added[index]!, line };
+          if (rewrite.before !== rewrite.after) rewrites.set(bindingKey(rewrite), rewrite);
+        }
+      }
+    }
+  }
+  return [...rewrites.values()];
+}
+
+function sourceHunks(diff: string, includeBindings = false): SourceHunk[] {
   // Use the identifier scanner on source code. Bare data values under src/ and scripts/ can look like names.
   return repairHunks(diff, (line) => /^\s*\*/.test(line) ? "" : line).filter((hunk): hunk is SourceHunk =>
     hunk.file !== undefined && /^(?:src|scripts)\/.*\.(?:[cm]?[jt]sx?|pyw?|(?:ba|z|k)?sh)$/i.test(hunk.file) &&
-    hunk.removed.length > 0 && hunk.added.length > 0);
+    (includeBindings || hunk.removed.length > 0) && hunk.added.length > 0);
 }
 
 export function renamePairs(diff: string): RenamePair[] {
@@ -461,13 +527,16 @@ function namesOnLines(path: string, source: string, changed: ReadonlySet<number>
   return result;
 }
 
-async function renamePairsInTrees(diff: string, readBefore: ReadSource, readAfter: ReadSource): Promise<RenamePair[]> {
-  const hunks = sourceHunks(diff);
+async function renamesInTrees(diff: string, readBefore: ReadSource, readAfter: ReadSource): Promise<{
+  pairs: RenamePair[]; bindingRewrites: BindingRewrite[];
+}> {
+  const hunks = sourceHunks(diff, true);
   const before = new Map<string, Set<number>>(), after = new Map<string, Set<number>>();
   for (const hunk of hunks) {
     for (const [side, file, lines] of [
       [before, hunk.previousFile ?? hunk.file, hunk.removedLines], [after, hunk.file, hunk.addedLines],
     ] as const) {
+      if (lines.length === 0) continue;
       const changed = side.get(file) ?? new Set<number>();
       for (const line of lines) changed.add(line);
       side.set(file, changed);
@@ -484,11 +553,12 @@ async function renamePairsInTrees(diff: string, readBefore: ReadSource, readAfte
   };
   // Only the base tree says what scope OLD had.
   const [oldCode, newCode] = await Promise.all([load(before, readBefore, functionLocalOffsets), load(after, readAfter)]);
-  return pairsInHunks(hunks, oldCode, newCode);
+  return { pairs: pairsInHunks(hunks, oldCode, newCode), bindingRewrites: bindingsInHunks(hunks, oldCode, newCode) };
 }
 
 interface RenameDodgeInput {
   pairs: readonly RenamePair[];
+  bindingRewrites?: readonly BindingRewrite[];
   changedPaths: ReadonlySet<string>;
   listReaders(old: string): readonly string[] | Promise<readonly string[]>;
   readFile(path: string): string | Promise<string>;
@@ -510,7 +580,7 @@ function wholeNameAt(text: string, at: number, old: string): boolean {
   return starts && (after === undefined || !NAME_CHAR.test(after));
 }
 
-type ReaderLiteral = { text: string; start: number };
+type ReaderLiteral = { text: string; start: number; kind?: SyntaxKind };
 
 const SHELL_PATH = /\.(?:ba|z|k)?sh$/i;
 const SHELL_BACKTICK = String.fromCharCode(96);
@@ -735,8 +805,8 @@ function literalLines(path: string, source: string, old: string): number[] {
 const escapeRegex = (text: string): string => text.replace(/[\\^$.|?*+()[\]{}]/g, "\\$&");
 
 /**
- * Whether a reader's text names one of these files: by repo path with or without its extension, or by file stem as an
- * import specifier spells it (`./a.js`, `"a.js"`, `./a`). A regex literal's `\/` and `\.` read as `/` and `.`.
+ * Whether a literal names one of these files: by repo path with or without its extension, or by file stem
+ * (`./a.js`, `"a.js"`, `./a`). A regex literal's `\/` and `\.` read as `/` and `.`.
  */
 function namesAnyPath(source: string, repoPaths: readonly string[]): boolean {
   const text = source.replace(/\\+(?=[./])/g, "");
@@ -747,8 +817,85 @@ function namesAnyPath(source: string, repoPaths: readonly string[]): boolean {
   });
 }
 
-export async function renameDodgeRefusal({ pairs, changedPaths, readFile, listReaders }: RenameDodgeInput): Promise<string | undefined> {
-  const locations = new Map<string, Array<{ at: string; source: string }>>();
+/** Only the source literal of a module declaration/expression is a specifier; other arguments stay text. */
+function moduleSpecifierOffsets(path: string, source: string): Set<number> {
+  const values = /\.[cm]?tsx?$/i.test(path) && /!\s*\//.test(source) ? valueSyntax(source) : undefined;
+  const tokens = [...scanSourceTokens(source, values)];
+  const offsets = new Set<number>();
+  for (let i = 0; i < tokens.length; i++) {
+    const token = tokens[i]!;
+    if (token.kind !== SyntaxKind.ImportKeyword && token.kind !== SyntaxKind.ExportKeyword) continue;
+    if (tokens[i - 1]?.text === "." || tokens[i - 1]?.text === "?.") continue;
+    const next = tokens[i + 1];
+    if (token.kind === SyntaxKind.ImportKeyword && next?.kind === SyntaxKind.StringLiteral) {
+      offsets.add(next.start);
+    } else if (token.kind === SyntaxKind.ImportKeyword && next?.text === "(") {
+      let end = i + 2, parentheses = 0;
+      while (tokens[end]?.text === "(") { parentheses++; end++; }
+      const argument = tokens[end];
+      const parts: number[] = [];
+      if (argument?.kind === SyntaxKind.StringLiteral || argument?.kind === SyntaxKind.NoSubstitutionTemplateLiteral) {
+        parts.push(argument.start);
+      } else if (argument?.kind === SyntaxKind.TemplateHead) {
+        let depth = 0;
+        for (; end < tokens.length; end++) {
+          const part = tokens[end]!;
+          if (part.kind === SyntaxKind.TemplateHead) depth++;
+          if (depth === 1 && [SyntaxKind.TemplateHead, SyntaxKind.TemplateMiddle, SyntaxKind.TemplateTail].includes(part.kind)) parts.push(part.start);
+          if (part.kind === SyntaxKind.TemplateTail && --depth === 0) break;
+        }
+      }
+      while (parentheses > 0 && tokens[end + 1]?.text === ")") { parentheses--; end++; }
+      if (parentheses === 0 && /^(?:\)|,)$/.test(tokens[end + 1]?.text ?? "")) {
+        for (const start of parts) offsets.add(start);
+      }
+    } else if (next && (token.kind === SyntaxKind.ImportKeyword && next.text !== "." ||
+        token.kind === SyntaxKind.ExportKeyword && /^(?:\{|\*|type)$/.test(next.text))) {
+      for (let j = i + 1; j < tokens.length; j++) {
+        const part = tokens[j]!;
+        if (part.text === ";" || part.kind === SyntaxKind.ImportKeyword || part.kind === SyntaxKind.ExportKeyword) break;
+        if (part.text === "from" && tokens[j + 1]?.kind === SyntaxKind.StringLiteral) {
+          offsets.add(tokens[j + 1]!.start);
+          break;
+        }
+      }
+    }
+  }
+  return offsets;
+}
+
+function readerNamesPath(path: string, source: string, repoPaths: readonly string[]): boolean {
+  for (const line of source.split("\n")) {
+    const declaration = /^\s*(?:\/\/|\/\*+|\*|#)\s*@source-text-subject\s*[:—-]?\s*(.*)$/.exec(line)?.[1];
+    if (declaration === undefined) continue;
+    for (const token of declaration.split(/\s+/)) {
+      const subject = token.replace(/[,;]$/, "");
+      if (!/^(?:src|scripts)\//.test(subject)) break;
+      if (repoPaths.some((file) => matchesGlob(file, subject) || subject.endsWith("/") && file.startsWith(subject))) return true;
+    }
+  }
+  const specifiers = /\.[cm]?[jt]sx?$/i.test(path) ? moduleSpecifierOffsets(path, source) : new Set<number>();
+  for (const literal of readerLiterals(path, source)) {
+    if (!specifiers.has(literal.start) && namesAnyPath(literal.text, repoPaths)) return true;
+  }
+  return false;
+}
+
+/**
+ * Whether `old` → `next` is a swap a census prescribes and the round's tree still exports both functions in the
+ * declaring module, so every unchanged reader of `old` still reads its definition.
+ */
+async function remedySwapStands(old: string, next: string, readFile: RenameDodgeInput["readFile"]): Promise<boolean> {
+  const swap = declaredRemedySwap(old, next);
+  if (!swap) return false;
+  let source: string;
+  try { source = await readFile(swap.definedIn); }
+  catch (error) { return false; /* An unreadable module cannot show the definitions still stand, so the refusal keeps. */ }
+  return [swap.from, swap.to].every((name) => new RegExp(`^export (?:async )?function ${escapeRegex(name)}\\(`, "m").test(source));
+}
+
+export async function renameDodgeRefusal({ pairs, bindingRewrites = [], changedPaths, readFile, listReaders }: RenameDodgeInput): Promise<string | undefined> {
+  const locations = new Map<string, Array<{ at: string; source: string; path: string }>>();
   const refusals: string[] = [];
   for (const { old, next, localTo } of pairs) {
     let readers = locations.get(old);
@@ -756,14 +903,48 @@ export async function renameDodgeRefusal({ pairs, changedPaths, readFile, listRe
       readers = [];
       for (const path of await listReaders(old)) {
         if (changedPaths.has(path) || !/^(test|scripts)\//.test(path)) continue;
-        const source = await readFile(path);
-        for (const line of literalLines(path, source, old)) readers.push({ at: `${path}:${line}`, source });
+        let source: string;
+        try { source = await readFile(path); }
+        catch (error) { continue; /* An unreadable reader cannot supply evidence for this refusal. */ }
+        for (const line of literalLines(path, source, old)) readers.push({ at: `${path}:${line}`, source, path });
       }
       locations.set(old, readers);
     }
-    // A function-local name is out of reach of a reader that never names its file.
-    const reaching = localTo ? readers.filter(({ source }) => namesAnyPath(source, localTo)) : readers;
-    if (reaching.length > 0) refusals.push(`${old} → ${next} leaves an unchanged reader at ${reaching.map(({ at }) => at).join(", ")}`);
+    // A module specifier reaches exports, while a text path or subject marker can reach function locals.
+    const reaching = localTo ? readers.filter(({ path, source }) => readerNamesPath(path, source, localTo)) : readers;
+    if (reaching.length > 0 && !await remedySwapStands(old, next, readFile)) {
+      refusals.push(`${old} → ${next} leaves an unchanged reader at ${reaching.map(({ at }) => at).join(", ")}`);
+    }
+  }
+  for (const rewrite of bindingRewrites) {
+    const names = rewrite.old.split(/\??\./);
+    const readers = new Set<string>();
+    for (const name of names) for (const path of await listReaders(name)) readers.add(path);
+    for (const path of readers) {
+      if (changedPaths.has(path) || !/^(test|scripts)\//.test(path)) continue;
+      try {
+        const source = await readFile(path);
+        if (!readerNamesPath(path, source, [rewrite.file])) continue;
+        for (const token of readerLiterals(path, source)) {
+          if (token.kind !== SyntaxKind.RegularExpressionLiteral) continue;
+          const end = token.text.lastIndexOf("/");
+          const pattern = token.text.slice(1, end);
+          if (!names.some((name) => [...pattern.matchAll(new RegExp(escapeRegex(name), "g"))]
+            .some((match) => wholeNameAt(pattern, match.index, name)))) continue;
+          let regex: RegExp;
+          try { regex = new RegExp(pattern, token.text.slice(end + 1)); }
+          catch (error) { continue; /* Invalid literals supply no executable census pattern. */ }
+          if (!regex.test(rewrite.before)) continue;
+          regex.lastIndex = 0;
+          if (regex.test(rewrite.after)) continue;
+          const line = source.slice(0, token.start).split(/\r\n|[\n\r\u2028\u2029]/).length;
+          refusals.push(`${rewrite.old} → ${rewrite.next} leaves an unchanged reader at ${path}:${line}; rewritten ${rewrite.file}:${rewrite.line}: ${rewrite.after.trim()}`);
+        }
+      } catch (error) {
+        // A reader that disappeared or cannot be scanned supplies no evidence; keep judging the others.
+        continue;
+      }
+    }
   }
   return refusals.length === 0 ? undefined : `${CENSUS_RENAME_DODGE} ${refusals.join("; ")}`;
 }
@@ -812,29 +993,33 @@ export async function readRenameDodgeRound(worktree: string, base: string, head?
   const readTree = (ref: string, path: string) => git(["show", `${ref}:${path}`]);
   const readAfter = (path: string) => head ? readTree(head, path) : readTextFile(join(worktree, path), "utf8");
   let pairs: RenamePair[];
+  let bindingRewrites: BindingRewrite[];
   try {
     const diff = await git([...DIFF, ...revision, "--", "src/", "scripts/"]);
-    pairs = await renamePairsInTrees(diff, (path) => readTree(base, path), readAfter);
+    ({ pairs, bindingRewrites } = await renamesInTrees(diff, (path) => readTree(base, path), readAfter));
   } catch (error) {
     // A worktree that became unreadable during a worker run is handled by the existing scope and
     // push guards. This check has no tree to inspect in that case.
     if (error instanceof WorktreePointerRefusedError) return undefined;
     throw error;
   }
-  if (pairs.length === 0) return undefined;
+  if (pairs.length === 0 && bindingRewrites.length === 0) return undefined;
   const sides = await mergedInSides(git, base);
   const merged = new Set<string>();
+  const mergedBindings = new Set<string>();
   for (const side of sides) {
     const diff = await git([...DIFF, `${base}...${side}`, "--", "src/", "scripts/"]);
     let mergeBase: string | undefined;
-    const inherited = await renamePairsInTrees(diff, async (path) => {
+    const inherited = await renamesInTrees(diff, async (path) => {
       mergeBase ??= (await git(["merge-base", base, side])).trim();
       return readTree(mergeBase, path);
     }, (path) => readTree(side, path));
-    for (const pair of inherited) merged.add(pairKey(pair));
+    for (const pair of inherited.pairs) merged.add(pairKey(pair));
+    for (const binding of inherited.bindingRewrites) mergedBindings.add(bindingKey(binding));
   }
   pairs = pairs.filter((pair) => !merged.has(pairKey(pair)));
-  if (pairs.length === 0) return undefined;
+  bindingRewrites = bindingRewrites.filter((binding) => !mergedBindings.has(bindingKey(binding)));
+  if (pairs.length === 0 && bindingRewrites.length === 0) return undefined;
   const tree = head === undefined ? [] : [head];
   const changedPaths = new Set(paths(await git(["diff", "--name-only", "--no-renames", "-z", ...revision, "--", "test/", "scripts/"])));
   // A reader a merged side edited and the round left as that side has it is main's change, not the round's.
@@ -847,6 +1032,7 @@ export async function readRenameDodgeRound(worktree: string, base: string, head?
   }
   return {
     pairs,
+    bindingRewrites,
     changedPaths,
     async listReaders(old) {
       try {

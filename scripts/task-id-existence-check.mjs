@@ -19,7 +19,7 @@
 //
 // Usage: node scripts/task-id-existence-check.mjs [--dir <path>]... [--plan-tasks-file <path>]
 //   [--plan-tasks-dir <path>] [--baseline <path>] [--remote <name>] [--base <ref>] [--cwd <path>]
-//   [--code-root <path>] [--owner <name>] [--repo <name>] [--head-ref <ref>] [--require-open-prs]. Defaults: src,deploy,plan; plan/tasks.yaml; plan/tasks.d; origin.
+//   [--code-root <path>] [--public-commit <sha>] [--owner <name>] [--repo <name>] [--head-ref <ref>] [--require-open-prs]. Defaults: src,deploy,plan; plan/tasks.yaml; plan/tasks.d; origin.
 //
 // Exported pure pieces let the fixture test drive each surface independently; main is exported so
 // the CLI itself (spawn + exit code) can be proved too.
@@ -454,14 +454,20 @@ const MOVED_FROM_VALUE_RE = /^[ \t]+moved_from: remudero@([0-9a-f]{40})\n?$/;
 /**
  * Added ids that are a VERIFIED MOVE from the public catalog (`rmd move-task`'s copy step): every file
  * declaring the id carries exactly one `moved_from: remudero@<sha>` line, and with that line removed equals,
- * byte for byte, the file at the same path in a commit reachable from the code root's `refs/remotes/origin/main`.
+ * byte for byte, the file at the same path in a commit reachable from the caller's public pin, or the code root's
+ * `refs/remotes/origin/main` when unpinned. The copy never supplies its own ancestry anchor.
  * That public record already passed the holder check under its own filer. Without proof of the public
  * commit and matching file, the copy keeps the holder check. All Git reads are local to the code root.
  */
-export function verifiedMoveIds(addedIds, occurrencesById, cwd, codeRoot, runGit = git) {
+export function verifiedMoveIds(addedIds, occurrencesById, cwd, codeRoot, runGit = git, publicCommit) {
   const moved = new Map();
   if (codeRoot === undefined) return moved;
   const gitOpts = { cwd: codeRoot, env: { GIT_NO_REPLACE_OBJECTS: "1", GIT_NO_LAZY_FETCH: "1", GIT_ALLOW_PROTOCOL: "" } };
+  if (publicCommit !== undefined) {
+    if (typeof publicCommit !== "string" || !/^[0-9a-f]{40}$/.test(publicCommit)) return moved;
+    const pinType = runGit(["cat-file", "-t", publicCommit], gitOpts);
+    if (pinType.error || pinType.status !== 0 || pinType.stdout.trim() !== "commit") return moved;
+  }
   let publicMain;
   for (const id of addedIds) {
     const files = occurrenceFiles(occurrencesById.get(id) ?? []);
@@ -471,7 +477,9 @@ export function verifiedMoveIds(addedIds, occurrencesById, cwd, codeRoot, runGit
       const lines = text.match(MOVED_FROM_LINE_RE) ?? [];
       const sha = lines.length === 1 ? MOVED_FROM_VALUE_RE.exec(lines[0])?.[1] : undefined;
       if (sha === undefined) return false;
-      publicMain ??= runGit(["show-ref", "--verify", "--hash", "refs/remotes/origin/main"], gitOpts);
+      publicMain ??= publicCommit === undefined
+        ? runGit(["show-ref", "--verify", "--hash", "refs/remotes/origin/main"], gitOpts)
+        : { status: 0, stdout: publicCommit };
       if (publicMain.error || publicMain.status !== 0) return false;
       const type = runGit(["cat-file", "-t", sha], gitOpts);
       if (type.error || type.status !== 0 || type.stdout.trim() !== "commit") return false;
@@ -906,6 +914,7 @@ export function main(argv) {
     options: {
       dir: { type: "string", multiple: true },
       "code-root": { type: "string" },
+      "public-commit": { type: "string" },
       "plan-tasks-file": { type: "string", default: "plan/tasks.yaml" },
       "plan-tasks-dir": { type: "string", default: "plan/tasks.d" },
       baseline: { type: "string", default: "scripts/task-id-existence-baseline.json" },
@@ -1029,7 +1038,7 @@ export function main(argv) {
   }
 
   // A verified move copies a record the public catalog already holds under its own filer: announced, never silent.
-  const movedIds = verifiedMoveIds(addedAtHead.ids, occurrencesById, cwd, codeRoot);
+  const movedIds = verifiedMoveIds(addedAtHead.ids, occurrencesById, cwd, codeRoot, git, values["public-commit"]);
   for (const [id, sha] of movedIds) {
     console.log(`task-id-existence: ${id} is a verified move of the public record at remudero@${sha} -- its reservation holder is the public filer, not this branch.`);
   }

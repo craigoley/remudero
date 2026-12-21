@@ -4,7 +4,7 @@ import { readFile } from "node:fs/promises";
 import { stripTypeScriptTypes } from "node:module";
 import { basename, join as joinPath } from "node:path";
 import { parse, type AnyNode } from "acorn";
-import { ASSERTION_TEST_FILE } from "./fix-round-assertion-drop.js";
+import { ASSERTION_TEST_FILE, replacedPinHeld, type ReplacedPin } from "./fix-round-assertion-drop.js";
 import { systemClock } from "./clock.js";
 import { captureImportedModule, importedModuleOf, type ImportedModuleEvidence } from "./prevention-source-evidence.js";
 import { fileURLToPath } from "node:url";
@@ -360,28 +360,42 @@ const keeps = (after: Expectation, before: Expectation) =>
   after.subject === before.subject && before.values.every((value) => after.values.includes(value));
 const keyOf = (one: Expectation) => JSON.stringify([one.subject, one.values]);
 
+/** Takes one entry of `left` that `one` pairs with: the same assertion in the same test, else (with `anywhere`) in any test. */
+function takePair(left: Expectation[], one: Expectation, anywhere: boolean): boolean {
+  const same = left.findIndex((other) => other.title === one.title && keyOf(other) === keyOf(one));
+  const at = same >= 0 || !anywhere ? same : left.findIndex((other) => keyOf(other) === keyOf(one));
+  if (at >= 0) left.splice(at, 1);
+  return at >= 0;
+}
+
+/** W1-T17274: what main itself changed between its two versions, counted by copies, because two tests can hold one
+ *  assertion and main may change only one of them. Copies in their own test are paired before any other. */
+function mainsChange(oldMain: Expectation[], newMain: Expectation[]): { removed: Expectation[]; added: Expectation[] } {
+  const added = [...newMain];
+  const moved = oldMain.filter((one) => !takePair(added, one, false));
+  return { removed: moved.filter((one) => !takePair(added, one, true)), added };
+}
+
 /** The assertions of `before` that `after` still makes with a different expected value. A deleted or added assertion is
  *  not a changed value. Across a merge (`oldMain`→`newMain`) the change main made is main's, not the round's. */
 function changedExpectations(before: Expectation[], after: Expectation[], oldMain: Expectation[], newMain: Expectation[]): Expectation[] {
-  const was = new Set(oldMain.map(keyOf)), now = new Set(newMain.map(keyOf));
-  const merged = shapeOf([...was]) !== shapeOf([...now]);
-  const held = [...before.filter((one) => !was.has(keyOf(one)) || now.has(keyOf(one))),
-    ...(merged && oldMain.length > 0 ? newMain.filter((one) => !was.has(keyOf(one))) : [])];
+  const { removed, added } = oldMain.length > 0 ? mainsChange(oldMain, newMain) : { removed: [], added: [] };
+  const kept = [...before], startTitles = new Set(before.map((one) => one.title));
+  // Another test's equal copy is main's only when the start no longer has the test main changed.
+  for (const one of removed) takePair(kept, one, !startTitles.has(one.title));
+  const held = [...kept, ...added];
   const left = [...after];
-  const take = (match: (one: Expectation) => boolean): boolean => {
+  const take = (match: (one: Expectation) => boolean): Expectation | undefined => {
     const at = left.findIndex(match);
-    if (at >= 0) left.splice(at, 1);
-    return at >= 0;
+    return at >= 0 ? left.splice(at, 1)[0] : undefined;
   };
   // Unchanged in its own test first, so two tests holding one statement are told apart; then moved to another test.
   const missing = held.filter((one) => !take((other) => other.title === one.title && keeps(other, one)))
     .filter((one) => !take((other) => keeps(other, one)));
   const titles = new Set(after.map((one) => one.title));
-  const rewritten = missing.filter((one) =>
-    take((other) => other.subject === one.subject && (other.title === one.title || !titles.has(one.title))));
-  // A conflict resolved to text one side wrote itself is that side's expectation, not a new one.
-  const sides = new Set([...before, ...newMain].map(keyOf).filter((key) => !was.has(key)));
-  return rewritten.filter((one) => !(merged && after.some((other) => other.subject === one.subject && sides.has(keyOf(other)))));
+  // Both sides' copies are expected, so a conflict resolved to one side's own text leaves nothing over to take here.
+  return missing.filter((one) =>
+    take((other) => other.subject === one.subject && (other.title === one.title || !titles.has(one.title))) !== undefined);
 }
 
 /** The strings the answered review finding is made of. */
@@ -401,12 +415,14 @@ function findingNames(finding: readonly string[], path: string, title: string): 
 /**
  * W1-T15064 INVARIANT a-round-never-rewrites-a-test-expectation-unasked: the refusal for a round that changed an
  * existing test's expected value in a test `answered` (the review finding it answers) does not name, or undefined.
+ * W1-T17631: an old expectation in a file a `replaces_pinned` entry names, holding that entry's value as a whole token, is
+ * named by the task itself and is not refused.
  * The round runs from `base` to `head`, or to the worktree. A diff or file that cannot be read reports to `unread`
  * and lets the round continue; W1-T15067 makes that fail closed.
  */
 export async function readExpectationRewriteRefusal(
   git: (args: string[]) => Promise<string>, worktree: string, base: string, head: "HEAD" | undefined, answered: unknown,
-  unread: (error: string) => void,
+  unread: (error: string) => void, replaced: readonly ReplacedPin[] = [],
 ): Promise<string | undefined> {
   const reason = (error: unknown) => { unread(String(error)); return undefined; };
   const finding = stringsIn(answered);
@@ -438,7 +454,9 @@ export async function readExpectationRewriteRefusal(
         const read = (source: string | undefined, file: string) => source === undefined ? [] : expectationsOf(source, file, mode);
         const [before, oldMain, newMain] = sources.map((source) => read(source, from)) as [Expectation[], Expectation[], Expectation[]];
         const gone = changedExpectations(before, read(afterSource, path), oldMain, newMain)
-          .filter((one) => !findingNames(finding, from, one.title) && !findingNames(finding, path, one.title));
+          .filter((one) => !findingNames(finding, from, one.title) && !findingNames(finding, path, one.title))
+          // W1-T17631: a pinned value the task's replaces_pinned names in this file counts as named.
+          .filter((one) => !replaced.some((pin) => replacedPinHeld(from, one.text, pin) || replacedPinHeld(path, one.text, pin)));
         refused.push(...gone.map((one) => `${from}: "${one.text}"`));
       } catch (error) {
         // An unreadable file is reported through `unread` and the round continues; W1-T15067 makes it fail closed.

@@ -168,7 +168,22 @@ export function parseGhApiRead(args: readonly string[]): GithubHttpReadRequest |
   if (path === undefined || path === "" || /^\/?graphql(?:[?/]|$)/.test(path) || path.includes("://") || /[{}\s]/.test(path)) {
     return undefined;
   }
+  if (encodedSegmentSlash(path)) return undefined;
   return { args, path: path.replace(/^\/+/, ""), include, ...(paginate ? { paginate: true } : {}) };
+}
+
+/**
+ * W1-T17164: true for a path whose only encoded slash sits inside a segment, as callers write an
+ * encodeURIComponent branch or ref name (`branches/release%2F1.0/protection`). This client refuses
+ * every encoded slash, so gh sends these reads, as it sends every form the client does not parse.
+ * A segment that decodes to a `.` or `..` piece stays with this client, whose guard refuses it.
+ */
+function encodedSegmentSlash(path: string): boolean {
+  const part = path.split(/[?#]/, 1)[0]!;
+  // A malformed escape is not a branch name: it stays here, where the guard refuses it.
+  if (!/%2f/i.test(part) || /%(?![0-9a-f]{2})/i.test(part)) return false;
+  const pieces = part.replace(/%2e/gi, ".").replace(/%2f/gi, "/").replace(/%5c/gi, "\\").split(/[/\\]/);
+  return !pieces.some((piece) => piece === "." || piece === "..");
 }
 
 /** An error shaped like the one `execFile("gh", …)` rejects with, which every caller already reads. */
@@ -176,6 +191,28 @@ function ghExecError(args: readonly string[], stdout: string, stderr: string): E
   return Object.assign(new Error(`Command failed: gh ${args.join(" ")}\n${stderr}`), {
     code: 1, killed: false, signal: null, cmd: `gh ${args.join(" ")}`, stdout, stderr,
   });
+}
+
+/** Resolve before sending credentials; check the raw path before URL normalization can erase traversal. */
+function resolveGithubReadUrl(path: string, args: readonly string[], stdout = "", paged = false): URL {
+  const refusal = (reason: string): Error =>
+    Object.assign(ghExecError(args, stdout, `gh: ${reason}\n`), { name: "GithubHttpReadPathError" });
+  const unsafe = "in-process read refused an unsafe API path";
+  // No control character, space or backslash: the URL parser drops tabs and newlines and reads `\` as `/`,
+  // so any of them can hide a `..` or a host from the checks below.
+  if (!/^[\x21-\x5b\x5d-\u{10ffff}]*$/u.test(path)) throw refusal(unsafe);
+  let url: URL;
+  try {
+    url = new URL(path, `${origin}/`);
+  } catch (err) {
+    throw refusal(`${unsafe}: ${(err as Error).message}`);
+  }
+  // A same-origin URL carrying a user or password would also make the next page's path wrong.
+  if (url.origin !== origin || url.username !== "" || url.password !== "") {
+    throw refusal(paged ? `in-process paged read was given a next page on another host: ${url.host}` : unsafe);
+  }
+  if (/^[^/]*@|(?:^|\/)\.\.(?:\/|$)|%(?:2e|2f)/i.test(path.split(/[?#]/, 1)[0]!)) throw refusal(unsafe);
+  return url;
 }
 
 /**
@@ -198,6 +235,7 @@ export async function githubHttpRead(
       `(W1-T4805, W1-T12531: the in-process client cannot reach live GitHub either; point it at a local server with configureGithubHttpRead)`);
   }
   if (token === "") throw new Error(`\`gh ${read.args.slice(0, 2).join(" ")}\`: the in-process client was handed no token (W1-T12531)`);
+  const url = resolveGithubReadUrl(read.path, read.args);
   const timeoutMs = opts.timeoutMs ?? GITHUB_HTTP_READ_TIMEOUT_MS;
   const controller = new AbortController();
   let timedOut = false;
@@ -206,7 +244,7 @@ export async function githubHttpRead(
   const cancel = loopAvailableDeadline(systemClock, timeoutMs, () => { timedOut = true; controller.abort(); });
   if (stored !== undefined) conditionalCounts.sent += 1;
   try {
-    const response = await fetch(`${origin}/${read.path}`, {
+    const response = await fetch(url, {
       method: "GET",
       headers: {
         Accept: "application/vnd.github+json", "User-Agent": "remudero", Authorization: `token ${token}`,
@@ -313,11 +351,7 @@ export async function githubHttpPagedRead(
     }
     const next = nextPageUrl(response);
     if (next === undefined) break;
-    // gh sends its token only to its own host; this client sends it nowhere else either.
-    if (!next.startsWith(`${origin}/`)) {
-      throw ghExecError(read.args, stdout, `gh: in-process paged read was given a next page on another host: ${URL.canParse(next) ? new URL(next).host : "unreadable"}\n`);
-    }
-    path = next.slice(origin.length + 1);
+    path = resolveGithubReadUrl(next, read.args, stdout, true).href.slice(origin.length + 1);
     if (read.include) stdout += "\n";
     await opts.beforePage();
   }

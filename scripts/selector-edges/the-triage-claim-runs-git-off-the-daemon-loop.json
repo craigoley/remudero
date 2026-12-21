@@ -1,0 +1,53 @@
+{
+  "suite": "test/the-triage-claim-runs-git-off-the-daemon-loop.test.ts",
+  "edges": [
+    {
+      "path": "src/cli/commands/sweep.ts",
+      "recordedBy": "coverage run 50341843125"
+    },
+    {
+      "path": "src/lib/branch-reaper.ts",
+      "recordedBy": "coverage run 50334848864"
+    },
+    {
+      "path": "src/lib/daemon.ts",
+      "recordedBy": "coverage run 50341843125"
+    },
+    {
+      "path": "src/lib/parked-pr-remedy.ts",
+      "recordedBy": "coverage run 50335148113"
+    },
+    {
+      "path": "src/lib/sweep.ts",
+      "recordedBy": "coverage run 50341843125"
+    },
+    {
+      "path": "src/lib/task-id-reservation.ts",
+      "recordedBy": "coverage run 50344172989"
+    },
+    {
+      "path": "src/run-task.ts",
+      "recordedBy": "coverage run 50334848864"
+    },
+    {
+      "path": "test/a-remote-task-reservation-never-crosses-the-allocation-ceiling.test.ts",
+      "recordedBy": "coverage run 50344172989"
+    },
+    {
+      "path": "test/daemon/a-light-pass-that-is-still-running-names-what-it-waits-on.test.ts",
+      "recordedBy": "coverage run 50341843125"
+    },
+    {
+      "path": "test/github/a-branch-inside-a-pr-is-reaped-as-that-prs-head.test.ts",
+      "recordedBy": "coverage run 50334848864"
+    },
+    {
+      "path": "test/plan/a-prefixed-w1-mint-ignores-the-burned-sentinel-at-the-allocation-bound.test.ts",
+      "recordedBy": "coverage run 50344172989"
+    },
+    {
+      "path": "test/sweep/a-held-rebuild-landing-claims-only-records-in-its-tree.test.ts",
+      "recordedBy": "coverage run 50335148113"
+    }
+  ]
+}

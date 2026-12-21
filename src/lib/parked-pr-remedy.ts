@@ -1,18 +1,20 @@
 import { createHash, randomUUID } from "node:crypto";
-import { linkSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, linkSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, posix } from "node:path";
 import { isMap, isSeq, parseDocument, Scalar, stringify } from "yaml";
 
 import { stallLadderSpent, stallRemedyRows } from "./fix-progress-judge.js";
+import { readFileIfExists } from "./fs-race-safe.js";
+import { machineShardFilingRefusal, reparkStaleRuling } from "./machine-filing.js";
 import { readOpsCheckoutAtMain, type OpsCheckoutGit } from "./ops-checkout-at-main.js";
 import { isInPlanScope } from "./plan-scope.js";
 import { resolveRepoLayout } from "./repo-layout.js";
 import type { PrBlocker } from "./pr-blocker.js";
 import type { TaskFileInput, TaskFilesLandingResult } from "./feedback-landing.js";
 import type { PlanDestination } from "./plan-destination.js";
-import type { Task } from "./plan.js";
+import { parseTasksFromYaml, type Task } from "./plan.js";
 import { declaresDesignInvariant, designContractChanged, INVARIANT_CLAIM_RE, INVARIANT_DECL_RE, invariantSlugViolations,
-  NO_INVARIANTS_RE } from "./task-linter.js";
+  NO_INVARIANTS_RE, shardSlugFromPath, subsystemsOf } from "./task-linter.js";
 
 /**
  * W1-T12709: an open pull request is never left with "a person must answer" as its only next action. Where the
@@ -203,6 +205,12 @@ export interface ParkedPrHost {
   retryPlanLint?(pr: ParkedPrSubject): Promise<void>;
   /** W1-T13047: the paths the pull request adds or changes, for a plan filing rebuilt from the pull request itself. */
   readPrFiles?(prUrl: string): Promise<readonly string[]>;
+  /**
+   * W1-T14506: the lines the pull request adds, per file path (GitHub's pull files endpoint carries each file's patch). A
+   * file whose patch GitHub withholds is absent or maps to no line. The held plan rebuild proves a plan file with no task
+   * id by one of these lines; a host that cannot read them, or that throws, leaves the `grep: .` proof of W1-T14454.
+   */
+  readPrAddedLines?(prUrl: string): Promise<Readonly<Record<string, readonly string[]>>>;
   /**
    * W1-T13944: the held follow-ups on the plan of origin/main of `target` and in the task-files landing queue; the
    * daemon's own plans add one only for a task and criterion neither of those holds.
@@ -645,6 +653,7 @@ export async function takeParkedPrRemedy(pr: ParkedPrSubject, decision: ParkedPr
   }
   let inputDigest: string | undefined;
   let refusalChecks: string[] | undefined;
+  let landingRebuildId: string | undefined;
   try {
     const closed = decision.remedy === "close-and-rebuild";
     const read = pr.taskId === undefined ? undefined : await host.readTaskShard(pr.taskId);
@@ -712,14 +721,34 @@ export async function takeParkedPrRemedy(pr: ParkedPrSubject, decision: ParkedPr
       return { remedy: decision.remedy, unchanged: true, reason: `the ${decision.remedy} remedy was refused by the plan preflight ` +
         `(${last.refusal_checks.map(String).join(", ")}) at this head, task file and criteria, so it is not tried again (W1-T13830)` };
     }
+    // W1-T14506: the lines the pull request adds, read once per pass; any failure leaves W1-T14454's `grep: .` proof.
+    let addedLines: Readonly<Record<string, readonly string[]>> = {};
+    if (fromPr && host.readPrAddedLines !== undefined) {
+      try { addedLines = await host.readPrAddedLines(pr.prUrl); } catch {
+        // deliberate: an unreadable patch only costs the rebuild its content proof, never the rebuild itself; every plan file
+        // with no task id then keeps the `grep: .` proof of W1-T14454, and the next pass reads the patch again.
+        addedLines = {};
+      }
+    }
+    const draftFiles = (id: string) => read?.outcome === "read" ? heldTaskFiles(read.shard, pr.taskId!, id, moving, pr, ctx)
+      : heldPlanRebuildFiles(id, moving, pr, ctx, addedLines);
+    const drafts = draftFiles(DRAFT_TASK_ID);
     // W1-T14042, invariant:no-refused-draft: the drafts meet the plan linter's invariant rule before an id is reserved.
-    const violations = read?.outcome === "read" ? draftInvariantViolations(read.shard, pr.taskId!, moving, pr, ctx, target.owner) : [];
+    const violations = read?.outcome === "read" ? draftInvariantViolations(drafts, read.shard, pr.taskId!, target.owner) : [];
     if (violations.length > 0) {
       const checks = [...new Set(violations.map(v => v.check))].sort();
       const reason = `the ${decision.remedy} draft fails the plan linter's ${checks.join(", ")} rule, so no id is reserved ` +
         `and nothing lands (W1-T14042): ${violations[0]!.message}`;
       ctx.append({ ...row, outcome: "refused", reason, input_digest: inputDigest, refusal_checks: checks });
       return { remedy: decision.remedy, unchanged: true, reason };
+    }
+    const refusals = await draftMachineFilingRefusals(drafts, target, filingTarget, host);
+    if (refusals.length > 0) {
+      const checks = [...new Set(refusals.flatMap(refusal =>
+        [...refusal.matchAll(/(?:^|; )[\w-]+: ([\w-]+): /g)].map(match => match[1]!)))].sort();
+      const reason = `the ${decision.remedy} draft was refused by the plan preflight: ${refusals.join("; ")}`;
+      ctx.append({ ...row, outcome: "refused", reason, input_digest: inputDigest, refusal_checks: checks });
+      return { remedy: decision.remedy, unchanged: true, reason, refusalChecks: checks };
     }
     const claim = claimRoot === undefined ? undefined
       : takeHeldFollowUpClaims(claimRoot, claimParent, split ? moving.inputCriteria.map(c => c.claim) : claimKeys, checked);
@@ -751,10 +780,10 @@ export async function takeParkedPrRemedy(pr: ParkedPrSubject, decision: ParkedPr
         heldTaskId = adopted ?? await host.reserveTaskId(filingTarget, claim === undefined ? undefined : (taskId, anchor) => {
           recordPendingPush(claim, claimParent, { taskId, anchor, claims: moved });
         });
-        files = read?.outcome === "read" ? heldTaskFiles(read.shard, pr.taskId!, heldTaskId, moving, pr, ctx)
-          : heldPlanRebuildFiles(heldTaskId, moving, pr, ctx);
+        files = draftFiles(heldTaskId);
         if (claim !== undefined) writeHeldFollowUpClaims(claim, claimParent, heldTaskId, files);
       }
+      if (closed) landingRebuildId = heldTaskId;
       landed = await landHeldTaskFiles(host, files, target, filingTarget);
     } catch (error) {
       if (claim !== undefined) finishHeldFollowUpClaims(claim.slots, claimParent);
@@ -770,13 +799,21 @@ export async function takeParkedPrRemedy(pr: ParkedPrSubject, decision: ParkedPr
       finishHeldFollowUpClaims(claim.slots, claimParent, completed ? heldTaskId : undefined);
     }
     const otherRefusals = (landed.refused ?? []).filter(r => r.relPath !== heldFile.relPath).map(r => r.reason);
-    const landingError = landed.error ?? (split ? heldRefusal?.reason : undefined);
+    const landingError = closed && heldRefusal !== undefined ? heldRefusal.reason
+      : landed.error ?? (split ? heldRefusal?.reason : undefined);
     const partial = heldStaged && otherRefusals.length > 0;
     if (landingError !== undefined && !partial) throw new Error(`the task files did not land: ${landingError}`);
+    landingRebuildId = undefined;
     const partialRefusal = partial ? [...new Set([...otherRefusals, ...(landingError === undefined ? [] : [landingError])])].join("; ") : undefined;
+    let landingPrUrl = landed.prUrl;
     if (closed) {
-      const waits = landed.prUrl !== undefined && landed.staged?.includes(heldFile.relPath) === true;
-      const location = waits ? `. Its record waits to land in ${landed.prUrl}. Answer it in the inbox once it lands.`
+      // The result can name a sealed landing while this record waits for a later batch, so the row and reason claim
+      // no landing then. The close comment still names where the staged record waits to land (W1-T15161 criterion 3).
+      const queuedOnly = landingPrUrl !== undefined && fileStaged && claimRoot !== undefined &&
+        heldRebuildQueuedOutsideLanding(claimRoot, heldFile, landingPrUrl);
+      if (queuedOnly) landingPrUrl = undefined;
+      const location = landed.prUrl !== undefined && fileStaged
+        ? `. Its record waits to land in ${landed.prUrl}. Answer it in the inbox once it lands.`
         : `${landed.prUrl === undefined ? "" : `, filed in ${landed.prUrl}`}. Answer it in the inbox and the rebuild runs.`;
       await host.closePr(pr.prUrl, `Closed by the sweep (${pr.isPlanFiling === true ? "W1-T13047" : "W1-T12709"}): ` +
         `${pr.isPlanFiling === true ? "the plan-scoped round on this plan filing is exhausted, so it" : "no part of this pull request"} ` +
@@ -784,19 +821,28 @@ export async function takeParkedPrRemedy(pr: ParkedPrSubject, decision: ParkedPr
         location);
     }
     ctx.append({ ...row, outcome: "taken", reason: decision.reason, held_task_id: heldTaskId,
-      criteria: moving.inputCriteria.map(c => c.claim), ...(landed.prUrl === undefined ? {} : { landing_pr_url: landed.prUrl }),
+      criteria: moving.inputCriteria.map(c => c.claim), ...(landingPrUrl === undefined ? {} : { landing_pr_url: landingPrUrl }),
       ...(closed ? { closed: true } : {}),
       ...(partialRefusal === undefined ? {} : { partial_refusal: partialRefusal, ...(refusalChecks === undefined ? {} : { refusal_checks: refusalChecks }) }) });
     return { remedy: decision.remedy, heldTaskId,
-      reason: `${decision.reason}: held task ${heldTaskId}${landed.prUrl === undefined ? "" : ` (${landed.prUrl})`}` +
+      reason: `${decision.reason}: held task ${heldTaskId}${landingPrUrl === undefined ? "" : ` (${landingPrUrl})`}` +
         `${partialRefusal === undefined ? "" : `; the landing refused the edit of the parent task file: ${partialRefusal}`}` };
   } catch (error) {
     const reason = String((error as Error)?.message ?? error);
     ctx.append({ ...row, outcome: "refused", reason, ...(inputDigest === undefined ? {} : { input_digest: inputDigest }),
+      ...(landingRebuildId === undefined ? {} : { reserved_id: landingRebuildId }),
       ...(refusalChecks === undefined ? {} : { refusal_checks: refusalChecks }) });
     return { remedy: decision.remedy, error: reason, ...(refusalChecks === undefined ? {} : { refusalChecks }),
       reason: `the ${decision.remedy} remedy could not act, and the next pass tries it again: ${reason}` };
   }
+}
+
+/** The landing writes this record with the file's acceptance, and adds its PR URL after publication. */
+function heldRebuildQueuedOutsideLanding(root: string, file: TaskFileInput, prUrl: string): boolean {
+  const text = readFileIfExists(join(root, "state", "task-files-landing-pending", `${file.relPath}.meta.json`));
+  if (text === undefined) return false; // The landing may have merged and cleared the queue.
+  const pending = JSON.parse(text) as { claim?: string; proof?: string; prUrl?: string };
+  return pending.claim === file.claim && pending.proof === file.proof && pending.prUrl !== prUrl;
 }
 
 const sameCatalog = (a: ParkedPrTarget, b: ParkedPrTarget): boolean => a.owner === b.owner && a.repo === b.repo;
@@ -851,19 +897,48 @@ async function landHeldTaskFiles(host: Pick<ParkedPrHost, "landTaskFiles">, file
 
 const DRAFT_TASK_ID = "W1-T0";
 
-function taskOfText(text: string, taskId: string): Task | undefined {
+function tasksOfText(text: string): Array<Task | null> {
   const seq = parseDocument(text).toJSON() as unknown;
-  return Array.isArray(seq) ? seq.find(t => (t as { id?: unknown } | null)?.id === taskId) as Task | undefined : undefined;
+  return Array.isArray(seq) ? seq as Array<Task | null> : [];
+}
+
+function taskOfText(text: string, taskId: string): Task | undefined {
+  return tasksOfText(text).find(task => task?.id === taskId) ?? undefined;
 }
 
 /** W1-T14042: the plan linter's invariant rule on each file the remedy would draft, as the changed-task pass applies it. */
-function draftInvariantViolations(shard: ParkedPrShard, taskId: string, decision: ParkedPrDecision, pr: ParkedPrSubject,
-  ctx: ParkedPrContext, owner: string): ReturnType<typeof invariantSlugViolations> {
+function draftInvariantViolations(drafts: readonly TaskFileInput[], shard: ParkedPrShard, taskId: string,
+  owner: string): ReturnType<typeof invariantSlugViolations> {
   const base = taskOfText(shard.text, taskId);
-  return heldTaskFiles(shard, taskId, DRAFT_TASK_ID, decision, pr, ctx).flatMap(file => {
+  return drafts.flatMap(file => {
     const draft = taskOfText(file.content, file.newFile === true ? DRAFT_TASK_ID : taskId)!;
     const require = designContractChanged(file.newFile === true ? undefined : base, draft) || declaresDesignInvariant(draft);
     return invariantSlugViolations(draft, { requireDesignInvariantDeclaration: require, taskRepoOwner: owner });
+  });
+}
+
+async function draftMachineFilingRefusals(drafts: readonly TaskFileInput[], parent: ParkedPrTarget, filingTarget: ParkedPrTarget,
+  host: ParkedPrHost): Promise<string[]> {
+  const machineFiles = drafts.filter(file => tasksOfText(file.content).some(task => task?.author_class === "machine"));
+  if (machineFiles.length === 0) return [];
+  const records = machineFiles.flatMap(file => parseTasksFromYaml(file.content, file.relPath));
+  const machine = records.filter(task => task.author_class === "machine");
+  const byId = new Map(records.map(task => [task.id, task]));
+  // A split depends on its parent, and a copied task can also depend on records in other shards or catalogs.
+  const missing = new Set(machine.flatMap(task => task.depends_on).filter(id => !byId.has(id)));
+  for (const id of missing) {
+    const read = await host.readTaskShard(id);
+    if (read.outcome === "refused" && read.reason !== "task-absent") throw new Error(read.reason);
+    const task = read.outcome === "read" ? taskOfText(read.shard.text, id) : undefined;
+    if (task !== undefined) byId.set(id, task);
+  }
+  const catalog = { tasks: [...byId.values()], byId };
+  return machineFiles.flatMap(file => {
+    const checkout = file.newFile === true ? filingTarget.checkoutDir : parent.checkoutDir;
+    const codeCheckout = host.planFilingTarget?.checkoutDir ?? checkout;
+    const refused = machineShardFilingRefusal(file.content, file.relPath, { catalog,
+      pathExists: path => existsSync(join(checkout, path)) || existsSync(join(codeCheckout, path)) });
+    return refused === undefined ? [] : [refused];
   });
 }
 
@@ -937,6 +1012,12 @@ function heldTaskFiles(shard: { relPath: string; text: string }, taskId: string,
       `${typeof task.rationale === "string" ? task.rationale : ""}` };
   const dir = shard.relPath.includes("/tasks.d/") ? posix.dirname(shard.relPath) : posix.join(posix.dirname(shard.relPath), "tasks.d");
   const heldRel = `${dir}/${heldTaskId}-${slug(String(task.title))}.yaml`;
+  const concerns = subsystemsOf(held as Task, undefined, undefined, shardSlugFromPath(heldRel)?.text.toLowerCase());
+  if (concerns.size >= 2 && task.risk !== "high") {
+    Object.assign(held, { risk: "high", band_meaning: "span" });
+    held.rationale += `\nRaised risk:${String(task.risk)} to risk:high, band_meaning:span for ${concerns.size} concerns ` +
+      `(${[...concerns].sort().join(", ")}) counted at ${heldRel}.\n`;
+  }
   const files: TaskFileInput[] = [{ relPath: heldRel, content: stringify([held], { lineWidth: 0 }),
     claim: `the held ${split ? "follow-up" : "rebuild"} task ${heldTaskId} for ${pr.prUrl} is filed`, proof: `grep: id: ${heldTaskId} in ${heldRel}`, newFile: true }];
   if (split) {
@@ -948,7 +1029,22 @@ function heldTaskFiles(shard: { relPath: string; text: string }, taskId: string,
     files.push({ relPath: shard.relPath, content: doc.toString({ lineWidth: 0 }),
       claim: `${taskId} no longer carries the criteria moved to ${heldTaskId}`, proof: `grep: MOVED to ${heldTaskId} in ${shard.relPath}` });
   }
-  return files;
+  return files.map(file => ({ ...file, content: reparkStaleRuling(file.content, file.relPath) }));
+}
+
+/**
+ * W1-T14506: the first line a pull request adds to a plan file that can prove the file: not blank, not lone punctuation, and
+ * free of " in " (a proof reads `grep: <pattern> in <path>`), escaped as a basic regular expression. Undefined when the file
+ * adds no such line, and the caller keeps `.`. PURE.
+ */
+export function proofLineOf(added: readonly string[] | undefined): string | undefined {
+  for (const raw of added ?? []) {
+    const line = raw.replace(/\r$/, "").trim();
+    // A line of only YAML or markdown punctuation names nothing the plan file says.
+    if (line === "" || /^[-.[\]{}|>:,?&*!%@`"'#~=]+$/.test(line) ||` ${line} `.includes(" in ") || /[\r\n]/.test(line)) continue;
+    return line.replace(/[\\.[\]*^$]/g, "\\$&");
+  }
+  return undefined;
 }
 
 /**
@@ -957,9 +1053,11 @@ function heldTaskFiles(shard: { relPath: string; text: string }, taskId: string,
  * W1-T14454: the record carries the verify and risk keys the ops gate requires, and every proof is a `grep:` proof. The
  * sweep knows the pull request's plan paths, not their content, so a path with no task id is proven by `grep: .`: the
  * file is there and not empty once the rebuild lands it.
+ * W1-T14506: when the host reads the lines the pull request adds, a path with no task id is proven by one of them instead
+ * (proofLineOf), the line the rebuilt file must carry; `grep: .` stays for a file whose added lines are unread or unusable.
  */
-function heldPlanRebuildFiles(heldTaskId: string, decision: ParkedPrDecision, pr: ParkedPrSubject, ctx: ParkedPrContext):
-  TaskFileInput[] {
+function heldPlanRebuildFiles(heldTaskId: string, decision: ParkedPrDecision, pr: ParkedPrSubject, ctx: ParkedPrContext,
+  addedLines: Readonly<Record<string, readonly string[]>> = {}): TaskFileInput[] {
   const files = [...new Set(pr.planFiles ?? [])].sort();
   const repo = /github\.com\/[^/]+\/([^/]+)\/pull\//.exec(pr.prUrl)?.[1] ?? "remudero";
   const title = `Rebuild the plan filing of pull request ${pr.prNumber}`;
@@ -968,7 +1066,7 @@ function heldPlanRebuildFiles(heldTaskId: string, decision: ParkedPrDecision, pr
   const acceptance = files.map(path => {
     const id = /\/tasks\.d\/(W\d+-T\d+)-/.exec(path)?.[1];
     return { claim: `${path} carries the plan change of ${pr.prUrl}, and the plan gates pass on it`,
-      proof: id === undefined ? `grep: . in ${path}` : `grep: id: ${id} in ${path}` };
+      proof: id !== undefined ? `grep: id: ${id} in ${path}` : `grep: ${proofLineOf(addedLines[path]) ?? "."} in ${path}` };
   });
   // verify: auto releases nothing: the unanswered needs_input question holds the rebuild for the operator.
   const risk = Object.assign(new Scalar("medium"), { comment: " a held rebuild of a plan filing the sweep closed (W1-T13047)" });
@@ -978,7 +1076,7 @@ function heldPlanRebuildFiles(heldTaskId: string, decision: ParkedPrDecision, pr
     rationale: `REBUILD of the plan filing ${pr.prUrl}, filed by the sweep (W1-T13047) at ${pr.headSha}: ${decision.reason}.\n` +
       `RED GATES AND REFUSAL: ${ctx.text}\nPLAN FILES of the pull request:\n${files.map(f => `- ${f}`).join("\n")}\n` };
   const heldRel = posix.join(resolveRepoLayout("", () => undefined).planDir, "tasks.d", `${heldTaskId}-${slug(title)}.yaml`);
-  return [{ relPath: heldRel, content: stringify([held], { lineWidth: 0 }),
+  return [{ relPath: heldRel, content: reparkStaleRuling(stringify([held], { lineWidth: 0 }), heldRel),
     claim: `the held rebuild task ${heldTaskId} for ${pr.prUrl} is filed`, proof: `grep: id: ${heldTaskId} in ${heldRel}`, newFile: true }];
 }
 
@@ -1128,34 +1226,45 @@ export async function actOnParkedPr(pr: ParkedPrSubject, decision: ParkedPrDecis
 }
 
 /**
- * W1-T13361: no remedy is left for a pull request that fix-on-pr left unchanged. One needs-human issue is opened for
+ * W1-T13361: no remedy is left after an unchanged fix-on-pr or an exhausted stall. One needs-human issue is opened for
  * this head and body, through the sweep's escalation, and one row records it. The issue is opened before the row is
  * written, so an escalation that failed is tried again on the next pass. A pass that may not escalate leaves it to one
  * that may. The pull request keeps its wait.
  */
 async function askPerson(pr: ParkedPrSubject, facts: ParkedPrFacts, ledger: readonly Record<string, unknown>[], ctx: ParkedPrContext,
   observed: ParkedPrObserved | undefined, refusedAtInput: readonly ParkedPrRemedy[] = []): Promise<ParkedPrSweepOutcome> {
-  const answer = { remedy: "fix-on-pr" as const, ...parkedPrAnswer("fix-on-pr", facts) };
+  const stalled = ctx.cause.startsWith("stall:");
+  const answer: Pick<ParkedPrSweepOutcome, "remedy" | "disposition" | "blocker"> = { remedy: "fix-on-pr",
+    ...(stalled ? { disposition: "wait", blocker: "escalated" } : parkedPrAnswer("fix-on-pr", facts)) };
   const refused = refusedAtInput.length === 0 ? "" : `; ${refusedAtInput.join(" and ")} was refused by the plan preflight at ` +
     "this same input, so it is not tried again (W1-T13830)";
-  const held = `fix-on-pr was taken at head ${pr.headSha.slice(0, 7)} and left the head, the body and the red checks unchanged, ` +
+  const held = stalled
+    ? `the stall remedies were tried at head ${pr.headSha.slice(0, 7)} (W1-T12710)${refused}, and no remedy is left`
+    : `fix-on-pr was taken at head ${pr.headSha.slice(0, 7)} and left the head, the body and the red checks unchanged, ` +
     `so it is not taken again (W1-T13361)${refused}, and no remedy is left`;
-  if (observed === undefined) return { ...answer, reason: `${held}; the needs-human issue waits for a pass that reads the pull request's state` };
+  const row = { run_id: ctx.runId, task_id: ctx.ledgerTaskId, step: PARKED_PR_REMEDY_STEP, pr_number: pr.prNumber, head_sha: pr.headSha,
+    cause: ctx.cause, remedy: answer.remedy, outcome: "refused", text: ctx.text.slice(0, 2000), ...observedFields(observed) };
+  if (observed === undefined) {
+    const reason = `${held}; the needs-human issue waits for a pass that reads the pull request's state`;
+    if (stalled) ctx.append({ ...row, reason });
+    return { ...answer, reason };
+  }
   if (ledger.some(r => r.step === PARKED_PR_REMEDY_STEP && r.pr_number === pr.prNumber && r.needs_human === true &&
       r.head_sha === pr.headSha && r.body_digest === observed.bodyDigest)) {
     return { ...answer, reason: `${held}; one needs-human issue was opened for this head and body` };
   }
   const escalate = observed.escalate;
   if (escalate === undefined) return { ...answer, reason: `${held}; the needs-human issue waits for a pass that may escalate` };
-  const row = { run_id: ctx.runId, task_id: ctx.ledgerTaskId, step: PARKED_PR_REMEDY_STEP, pr_number: pr.prNumber, head_sha: pr.headSha,
-    cause: ctx.cause, remedy: answer.remedy, outcome: "refused", text: ctx.text.slice(0, 2000), ...observedFields(observed) };
   const counts = new Map<string, number>();
-  for (const r of ledger) {
-    if (r.step === PARKED_PR_REMEDY_STEP && r.pr_number === pr.prNumber && r.outcome === "taken") {
-      counts.set(String(r.remedy), (counts.get(String(r.remedy)) ?? 0) + 1);
+  const remedies = stalled ? stallRemedyRows(ledger, pr.prNumber, ctx.cause.slice("stall:".length))
+    : ledger.filter(r => r.step === PARKED_PR_REMEDY_STEP && r.pr_number === pr.prNumber);
+  for (const r of remedies) {
+    if (r.outcome === "taken") {
+      const remedy = String(r.remedy);
+      counts.set(remedy, (counts.get(remedy) ?? 0) + 1);
     }
   }
-  const tried = [...counts].map(([remedy, count]) => `${count} x ${remedy}`).join(", ");
+  const tried = [...counts].map(([remedy, count]) => `${count} x ${remedy}`).join(", ") || (stalled ? "none recorded" : "");
   const red = observed.redChecks.map(check => {
     const line = observed.refusalLine(check);
     return line === undefined ? check : `${check} (${line})`;
@@ -1186,8 +1295,8 @@ export async function remedyStalledCriterion(pr: ParkedPrSubject, criterion: str
   const facts: ParkedPrFacts = { redChecks: [], isPlanFiling: false,
     unmetCriteria: [{ claim: claim ?? criterion, ...(known?.reason === undefined ? {} : { reason: known.reason }), needsInput: true, ladderSpent: true }],
     ...(claim === undefined ? {} : { taskCriteria: await taskCriteriaCount(host, pr.taskId) }) };
-  // W1-T14042: through actOnParkedPr, so a split refused on its own draft moves the ladder on in the same call.
-  return actOnParkedPr(pr, parkedPrRemedy(facts), facts, ledger, host, { ...ctx, cause: `stall:${criterion}`, text: stalledOn });
+  // The first remedy is a split or rebuild. The stall already exhausted fix rounds on this PR.
+  return actOnParkedPr(pr, parkedPrRemedy(facts), facts, ledger, host, { ...ctx, cause: `stall:${criterion}`, text: stalledOn }, ["fix-on-pr"]);
 }
 
 /** W1-T13047: the cause of the remedy for a plan filing whose plan-scoped round is exhausted. */

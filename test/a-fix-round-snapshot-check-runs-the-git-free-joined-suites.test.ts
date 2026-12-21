@@ -93,6 +93,29 @@ test("W1-T9484: a joined git-free suite runs from the snapshot and its red refus
   }
 });
 
+test("W1-T17263: a snapshot round's check prints each part as it starts, and its merge-base rerun when a suite is red", () => {
+  const f = fixture();
+  const stages = (text: string) => [...text.matchAll(/^census-stage: (.*)$/gm)].map(([, stage]) => JSON.parse(stage!) as Record<string, unknown>);
+  try {
+    writeFileSync(join(f.root, SHARD), "id: W1-T9001\nrationale: |\n  still nothing to cite.\n");
+    const clean = stages(precheck(f).text);
+    assert.deepEqual(clean.map((s) => s.stage), ["counts", "instrument-surface", "admission", "suites", "suites", "end"], JSON.stringify(clean));
+    assert.deepEqual(clean.slice(3, 5).map((s) => [s.suites, s.first]), [[1, SKILL_CENSUS], [1, CITATION]], "each suites part says how many it runs, and the first");
+    const at = clean.map((s) => Number(s.atMs));
+    assert.deepEqual(at, [...at].sort((a, b) => a - b));
+    assert.ok(at[5]! - at[4]! > 50, "the suites part spans the child it ran, so its line was printed before that child");
+
+    rmSync(join(f.root, SHARD));
+    rmSync(join(f.root, "plan/tasks.d/W1-T9001-fixture.yaml"));
+    const red = stages(precheck(f).text);
+    assert.deepEqual(red.map((s) => s.stage), ["counts", "instrument-surface", "admission", "suites", "suites", "merge-base", "end"], JSON.stringify(red));
+    assert.deepEqual([red[5]!.suites, red[5]!.first], [1, CITATION]);
+  } finally {
+    rmSync(f.root, { recursive: true, force: true });
+    rmSync(f.snapshotDir, { recursive: true, force: true });
+  }
+});
+
 test("W1-T9484: a joined suite that needs git stays NOT MEASURED and names itself, beside a measured git-free one", () => {
   const f = fixture();
   try {

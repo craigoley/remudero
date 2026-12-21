@@ -53,6 +53,40 @@ export function makeTempDir(kind: string): string {
   return fs.mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}${kind}-`));
 }
 
+/** Linux's O_PATH, which Node's fs.constants does not name: the descriptor finds a folder without opening it for
+ * reading, so an owner who lacks read permission on the folder can still take it. */
+const LINUX_O_PATH = 0o10000000;
+
+/**
+ * W1-T17220 — give an owned folder its owner's rwx when the owner cannot read it (mode 000, 100, 311: the reading
+ * open in removeOwnedTree fails EACCES). INVARIANT no-link-followed: the mode change reaches the folder found at
+ * `path`, never the target of a link put in its place. Linux takes an O_PATH | O_NOFOLLOW | O_DIRECTORY descriptor
+ * and changes the mode through /proc/self/fd. Elsewhere `cause` is rethrown and the folder is reported: Node has no
+ * fchmodat, its lchmodSync opens O_WRONLY (EISDIR on a folder), and a spawn here would block serve. Returns false when a
+ * link or non-folder is found there (left alone); rethrows `cause` where neither way exists.
+ */
+function makeUnreadableFolderWritable(path: string, cause: unknown): boolean {
+  if (process.platform === "linux") {
+    let fd: number;
+    try {
+      // The mode is ignored without O_CREAT; it is passed, as the reading open below passes it, so the open is never
+      // read as one that could create a file other users can reach (CodeQL js/insecure-temporary-file).
+      fd = fs.openSync(path, LINUX_O_PATH | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW, 0o700);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === "ELOOP" || code === "ENOTDIR") return false;
+      throw error;
+    }
+    try {
+      fs.chmodSync(`/proc/self/fd/${fd}`, fs.fstatSync(fd).mode | 0o700);
+    } finally {
+      fs.closeSync(fd);
+    }
+    return true;
+  }
+  throw cause;
+}
+
 export function removeOwnedTree(dir: string): { ok: true } | { ok: false; reason: string } {
   const failureReason = (error: unknown): string => {
     const err = error as NodeJS.ErrnoException;
@@ -67,9 +101,22 @@ export function removeOwnedTree(dir: string): { ok: true } | { ok: false; reason
   }
   try {
     const makeWritable = (path: string): void => {
-      const st = fs.lstatSync(path);
-      if (!st.isDirectory() || st.isSymbolicLink()) return;
-      fs.chmodSync(path, st.mode | 0o700);
+      let fd: number;
+      try {
+        fd = fs.openSync(path, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW, 0o700);
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code === "ELOOP" || code === "ENOTDIR") return;
+        if (code !== "EACCES") throw error;
+        if (!makeUnreadableFolderWritable(path, error)) return;
+        for (const name of fs.readdirSync(path)) makeWritable(join(path, name));
+        return;
+      }
+      try {
+        fs.fchmodSync(fd, fs.fstatSync(fd).mode | 0o700);
+      } finally {
+        fs.closeSync(fd);
+      }
       for (const name of fs.readdirSync(path)) makeWritable(join(path, name));
     };
     makeWritable(dir);
@@ -94,7 +141,10 @@ export async function withTempDir<T>(kind: string, fn: (dir: string) => T | Prom
   try {
     return await fn(dir);
   } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
+    // Cleanup never replaces the result: removeOwnedTree never throws, and a dir it cannot remove
+    // is reported once and left for sweepStaleTempDirs rather than masking fn's value or error.
+    const removal = removeOwnedTree(dir);
+    if (!removal.ok) process.emitWarning(`withTempDir kept its temp dir for sweepStaleTempDirs: ${removal.reason}`);
   }
 }
 

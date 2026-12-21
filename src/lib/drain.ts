@@ -271,6 +271,10 @@ export interface PriorityReservationRelease {
 export interface NextRunnableOpts extends TaskPreconditionOptions {
   /** W1-T6358: renew the command-owned ledger snapshot before walking any candidates. */
   beginSelectionPass?: () => void;
+  /** W1-T14419: observation ONLY. Runs one inline eligibility guard's boolean predicate under `name` so a caller can
+   *  time it. Omitted, each guard runs as a direct call. It must return `check()`'s value and no decision reads the
+   *  timing it takes; every `onFiltered`/`onSkip` callback stays outside the timed call. */
+  timeGuard?: <T>(name: string, check: () => T) => T;
   onPreconditionUnmet?: (task: Task, unmet: UnmetTaskPrecondition) => void;
   /** W1-T3412: already-proved, pure ranking evidence. Omitted means historic priority/scope/id
    * ordering exactly; neither the selector nor {@link compareDispatch} may read history itself. */
@@ -711,6 +715,7 @@ export function tallyDispatchFilters(): {
   onFiltered: (task: Task, reason: DispatchFilterReason) => void;
   snapshot: () => IdleReasonTally;
   signature: () => string;
+  all: () => Record<DispatchFilterReason, string[]>;
 } {
   const seen: Record<DispatchFilterReason, string[]> = {
     "already-merged": [],
@@ -741,6 +746,8 @@ export function tallyDispatchFilters(): {
     // The CHANGE key: the daemon re-emits only when this differs, so an unchanged picture does not
     // repeat 390 times. Ids are included so a swap of equal-sized buckets still counts as a change.
     signature: () => JSON.stringify(seen),
+    // W1-T17269: every declined id, uncapped, for the daily frontier summary.
+    all: () => Object.fromEntries(Object.entries(seen).map(([r, ids]) => [r, [...ids]])) as Record<DispatchFilterReason, string[]>,
   };
 }
 
@@ -860,29 +867,32 @@ function isDispatchEligible(plan: Plan, t: Task, isMerged: MergedSet, opts: Next
 /** The rest of {@link isDispatchEligible}'s chain, after the credit reads; guard order is load-bearing. */
 function eligibleAfterCredit(plan: Plan, t: Task, isMerged: MergedSet, opts: NextRunnableOpts): boolean {
   const merged: import("./plan.js").MergedResolver = (task) => isMerged(task.id);
+  // W1-T14419: each boolean predicate below runs through `guard` so a caller can time it under its own name. Absent
+  // `opts.timeGuard` it is the direct call, and no callback runs inside the timed call.
+  const guard = <T>(name: string, check: () => T): T => opts.timeGuard === undefined ? check() : opts.timeGuard(name, check);
   // CONTINUED THIS PASS (NON_HALTING_VERDICTS): a continued task is unmerged with an open PR, so
   // every later selection would offer it again — an unbounded re-dispatch inside one drain.
   // `isOpenPr` usually catches it but is optional; this guard needs no reads and cannot be omitted.
-  if (opts.excludeIds?.has(t.id)) {
+  if (guard("guard_exclude_ids", () => opts.excludeIds?.has(t.id))) {
     opts.onFiltered?.(t, "continued-this-pass");
     return false;
   }
-  if (t.dispatch_hold === true) {
+  if (guard("guard_dispatch_hold", () => t.dispatch_hold === true)) {
     opts.onFiltered?.(t, "blocked");
     return false;
   }
-  if (operatorReleaseContractChanged(t)) {
+  if (guard("guard_operator_release_contract_changed", () => operatorReleaseContractChanged(t))) {
     opts.onFiltered?.(t, "verify-not-auto");
     return false;
   }
-  if (t.verify !== "auto" && opts.releasedIds?.has(t.id) !== true) {
+  if (guard("guard_verify", () => t.verify !== "auto" && opts.releasedIds?.has(t.id) !== true)) {
     opts.onFiltered?.(t, "verify-not-auto");
     return false;
   }
   // W1-T4818: a record task (every proof greps its own shard) is never a worker's to build. It is
   // declined under the existing "verify-not-auto" name, the judge path a `verify: human` record
   // takes, so no new filter reason reaches the census tallies.
-  if (t.verify === "auto" && isRecordTask(t)) {
+  if (guard("guard_record_task", () => t.verify === "auto" && isRecordTask(t))) {
     opts.onRecordTaskRouted?.(t);
     opts.onFiltered?.(t, "verify-not-auto");
     return false;
@@ -891,12 +901,12 @@ function eligibleAfterCredit(plan: Plan, t: Task, isMerged: MergedSet, opts: Nex
   // (no `workflows` permission, by operator decision). Not lifted by `releasedIds` — release
   // waives `verify: human`, not the missing permission. LIMIT: detection reads `files:` only, so a
   // task naming its workflow in prose alone (W1-T3720) is still offered until its `files:` says so.
-  if (workflowPaths(t).length > 0) {
+  if (guard("guard_workflow_paths", () => workflowPaths(t).length > 0)) {
     opts.onOperatorBuildRouted?.(t);
     opts.onFiltered?.(t, "operator-build");
     return false;
   }
-  if (t.status === "blocked") {
+  if (guard("guard_status_blocked", () => t.status === "blocked")) {
     // W1-T2474: SPLIT AT THE FILTER, NOT AT THE CENSUS. A `blocked` task carrying a `retirement`
     // ruling (plan.ts's `RETIREMENT_REASONS`, W1-T1287) will never be built, rather than being
     // dependency-stalled. Both refuse identically; only the NAME reported to `onFiltered` differs.
@@ -909,11 +919,11 @@ function eligibleAfterCredit(plan: Plan, t: Task, isMerged: MergedSet, opts: Nex
   }
   // W1-T988: BEFORE the dependency walk, so a task that is not this daemon's is refused without
   // resolving deps. Exactly as inert as every other decline: it stays eligible for another daemon.
-  if (!taskTargetsRepo(t.repo, opts.targetRepo)) {
+  if (guard("guard_foreign_repo", () => !taskTargetsRepo(t.repo, opts.targetRepo))) {
     opts.onFiltered?.(t, "foreign-repo");
     return false;
   }
-  if (unmetDependencies(plan, t, merged).length > 0) {
+  if (guard("guard_unmet_dependencies", () => unmetDependencies(plan, t, merged).length > 0)) {
     opts.onFiltered?.(t, "unmet-deps");
     return false;
   }

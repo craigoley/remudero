@@ -21,6 +21,8 @@
  *  - scratch (W1-T5631): RMD_SCRATCH_SWITCH points at a dead path and RMD_SCRATCH is removed, so
  *    deploy/scratch-mounts.sh never reads the host's real switch file: a recycle fixture plans no
  *    scratch bind and mkdirs nothing under the real /mnt/scratch/rmd.
+ *  - host switches (W1-T14646): every `${RMD_<NAME>:-/etc/remudero/<file>}` seam in deploy/*.sh
+ *    ({@link HOST_SWITCH_SEAMS}) points at a dead path, so no child reads a switch under /etc/remudero.
  * Children inherit all of it (a booted daemon, a spawned `bin/rmd`, a raw `git push`).
  * `RMD_ALLOW_LIVE_WRITES=1` stays the one whole-process opt-out.
  *
@@ -39,6 +41,25 @@ export const DEAD_PUSH_ROOT = "file:///nonexistent/W1-T4805-live-github-push-blo
 
 /** W1-T5631: the scratch switch every test process reads. It does not exist; its NAME is the message. */
 export const DEAD_SCRATCH_SWITCH = "/nonexistent/W1-T5631-scratch-switch-blocked-by-the-test-suite";
+
+/** W1-T14646: each `${RMD_<NAME>:-/etc/remudero/<file>}` default in deploy/*.sh, mapped to a path that
+ *  does not exist and whose NAME says why. test/infra/a-test-never-reads-a-host-switch-under-etc-remudero.test.ts
+ *  fails when a script grows a seam this map lacks. */
+const DEAD_HOST_SWITCHES: Readonly<Record<string, string>> = {
+  RMD_SCRATCH_SWITCH: DEAD_SCRATCH_SWITCH,
+  RMD_SCRATCH_CHECKOUTS_SWITCH: "/nonexistent/W1-T14646-scratch-checkouts-switch-blocked-by-the-test-suite",
+  RMD_SERVE_BLUE_GREEN_SWITCH: "/nonexistent/W1-T14646-serve-blue-green-switch-blocked-by-the-test-suite",
+  RMD_CLOUDFLARED_TOKEN_FILE: "/nonexistent/W1-T14646-cloudflared-token-blocked-by-the-test-suite",
+};
+
+/** W1-T14646: the env names of every host switch seam under /etc/remudero in deploy/*.sh. */
+export const HOST_SWITCH_SEAMS: readonly string[] = Object.keys(DEAD_HOST_SWITCHES);
+
+/** W1-T14646: every host switch seam mapped to its dead path. A test that hands a deploy script an env
+ *  it builds by hand spreads this FIRST, so a seam the test sets to its own fixture file still wins. */
+export function deadHostSwitchEnv(): Record<string, string> {
+  return { ...DEAD_HOST_SWITCHES };
+}
 
 /** The github.com push URL forms the rewrite covers. */
 export const GITHUB_PUSH_PREFIXES: readonly string[] = ["https://github.com/", "git@github.com:", "ssh://git@github.com/"];
@@ -104,7 +125,7 @@ export function installNoLiveRemote(
     // parent's ledger writes (#9160), and a sentinel written over the GH_TOKEN the daemon refreshed
     // would starve the read plane. Only a value the env lacks is filled in.
     env[LIVE_LEDGER_DENY_ROOT_ENV] ??= discoverLiveLedgerRoot(env);
-    env.RMD_SCRATCH_SWITCH ??= DEAD_SCRATCH_SWITCH;
+    for (const [name, dead] of Object.entries(DEAD_HOST_SWITCHES)) env[name] ??= dead;
     env.GIT_TERMINAL_PROMPT ??= "0";
     env.GH_TOKEN ??= LIVE_WRITE_SENTINEL_TOKEN;
     env.GITHUB_TOKEN ??= LIVE_WRITE_SENTINEL_TOKEN;
@@ -112,7 +133,7 @@ export function installNoLiveRemote(
   }
   env[LIVE_LEDGER_DENY_ROOT_ENV] = discoverLiveLedgerRoot(env);
   for (const prefix of GITHUB_PUSH_PREFIXES) appendGitConfigEnv(`url.${DEAD_PUSH_ROOT}.pushInsteadOf`, prefix, env);
-  env.RMD_SCRATCH_SWITCH = DEAD_SCRATCH_SWITCH;
+  Object.assign(env, deadHostSwitchEnv());
   delete env.RMD_SCRATCH;
   env.GIT_TERMINAL_PROMPT = "0";
   env.GH_TOKEN = LIVE_WRITE_SENTINEL_TOKEN;

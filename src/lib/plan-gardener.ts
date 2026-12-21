@@ -99,6 +99,31 @@ export function orphanedHolds(inv: Pick<PlanInventory, "all">): string[] {
   return inv.all.filter((t) => t.status === "blocked" && !t.retirement && t.needs_input === undefined).map((t) => t.id);
 }
 
+/** W1-T16305: classification only; quiet age never supplies retirement evidence. */
+export function quietOpenState(
+  task: Task,
+  facts: {
+    ageDays: number;
+    /** Credited merge from the credit projection, never the task's decorative status. */
+    merged: boolean;
+    /** Files or acceptance amended since filing. */
+    rescoped: boolean;
+    /** A recorded recon finding. */
+    findingRecorded: boolean;
+  },
+  quietAgeDays: number,
+): "quiet-open" | "merged" | "rescoped" | "finding-recorded" | "retired" | "active" {
+  if (facts.merged) return "merged";
+  if (facts.rescoped) return "rescoped";
+  if (facts.findingRecorded) return "finding-recorded";
+  if (task.retirement) return "retired";
+  const testOnly = task.type === "implement" && (task.files?.length ?? 0) > 0
+    && task.files!.every((path) => path.startsWith("test/"));
+  const investigation = task.type === "recon" || task.type === "diagnose";
+  return task.status === "queued" && facts.ageDays > quietAgeDays && (testOnly || investigation)
+    ? "quiet-open" : "active";
+}
+
 /** Title similarity at which two queued tasks are one task. Exact, because templated titles for
  *  different subjects (one ci-learning lesson per gate) score 0.8 against each other. */
 export const DUPLICATE_TITLE_SIMILARITY = 1;
@@ -276,6 +301,21 @@ function rebuiltTaskId(t: Task): string | undefined {
   return /^REBUILD of (?!the plan filing )([^,\s]+),/.exec(t.rationale ?? "")?.[1];
 }
 
+/** The routed follow-up's subject, preserved by ratification in its rationale or origin. */
+export function followupSubject(task: Task): string | undefined {
+  const subject = /— from (\S+) \(run [^()]*\)\s*$/.exec(task.rationale ?? "")?.[1]
+    ?? /^followup:(.+)-\d{13}$/.exec(task.origin ?? "")?.[1];
+  return subject === task.id ? undefined : subject;
+}
+
+function onlyAmendsSubjectRecord(task: Task, subject: string): boolean {
+  const token = new RegExp(`\\b${subject.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`, "i");
+  return (task.files?.length ?? 0) > 0 && task.files!.every((entry) => {
+    const path = entry.split("#", 1)[0]!;
+    return path === "plan/tasks.yaml" || (path.startsWith("plan/") && token.test(path));
+  });
+}
+
 export function retirementCandidates(inv: PlanInventory, repoRoot: string): PlanGardenAction[] {
   // W1-T16794: original id → its held rebuild that merged, in either catalog.
   const rebuilt = new Map<string, Task>();
@@ -306,6 +346,17 @@ export function retirementCandidates(inv: PlanInventory, repoRoot: string): Plan
       out.push({ class: "retire", target: t.id, retirement: "withdrawn",
         reason: `It is a held rebuild of ${built.id}, which is ${built.status}, so the question it holds is moot.` });
       continue;
+    }
+    const subject = followupSubject(t);
+    if (subject !== undefined && t.type !== "recon" && t.type !== "diagnose" && onlyAmendsSubjectRecord(t, subject)) {
+      const record = inv.all.find((o) => o.id === subject);
+      const state = abandoned.has(subject) ? `retired (${record!.retirement})`
+        : record?.status === "merged" || record?.status === "done" ? record.status : rebuilt.get(subject)?.status;
+      if (state !== undefined) {
+        out.push({ class: "retire", target: t.id, retirement: "withdrawn",
+          reason: `It only amends the record of ${subject}, which is ${state}, so the amendment is moot.` });
+        continue;
+      }
     }
     // W1-T16794: an ops-repo task is built in the ops repository, so its trailer on an ops code commit is its landing.
     const landed = opsIds.has(t.id) && t.repo === inv.ops?.repo ? inv.ops?.landed?.get(t.id) : undefined;

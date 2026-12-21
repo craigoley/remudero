@@ -1,26 +1,43 @@
 /**
- * W1-T14795: the task-record line of an implement prompt's CONTEXT block.
- *
- * A public-catalog task's record is in the worker's own tree, so the line points at it (the text
- * `taskRecordContextLine` in run-task-verb always rendered, moved here unchanged). An ops-catalog
- * task's record is not: its path is the ops blob label `tasks.d/<file>`, relative to the PRIVATE
- * repo's plan/, so the pointer named a file the worker could never open and no design, files or
- * proofs reached it. For that task the contract review and fix already inline
- * ({@link catalogTaskContract}) is rendered in place of the pointer.
+ * Task-record delivery for worker prompts. A public record present in the worker's tree
+ * gets a pointer. The dispatcher supplies the selected task's contract for an absent public
+ * record (W1-T16181) or a private ops-catalog record (W1-T14795).
  */
-import { visibleCriteria, type AcceptanceCriterion } from "./plan.js";
+import { existsSync } from "node:fs";
+import { isAbsolute, relative, resolve, sep } from "node:path";
+import { visibleCriteria, type AcceptanceCriterion, type Task } from "./plan.js";
 import { citation } from "./provenance.js";
 import { resolveRepoLayout } from "./repo-layout.js";
 import { catalogTaskContract, type CatalogTaskContract, type TaskLookupResult } from "./task-lookup.js";
 
-/** {@link CatalogTaskContract} plus the record fields an implement worker needs and review does not.
- *  `taskFalsifier` renders when supplied; the plan loader does not yet keep a record's `falsifier:`. */
-export type TaskRecordContract = CatalogTaskContract & { taskTitle: string; taskFalsifier?: string };
+export function taskRecordInBase(worktreePath: string | undefined, recordPath: string | undefined): "present" | "absent" {
+  if (!worktreePath || !recordPath) return "absent";
+  const candidate = resolve(worktreePath, recordPath);
+  const rel = relative(worktreePath, candidate);
+  if (!rel || rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) return "absent";
+  return existsSync(candidate) ? "present" : "absent";
+}
+
+/** {@link CatalogTaskContract} plus the record fields an implement worker needs and review does not. */
+export type TaskRecordContract = CatalogTaskContract & {
+  taskTitle: string;
+  taskFalsifier?: string;
+  absentInWorktree?: true;
+};
 
 /** The inline contract for an ops-catalog hit; `undefined` (keep the pointer) for every other lookup. */
 export function opsTaskRecordContract(lookup: TaskLookupResult): TaskRecordContract | undefined {
   if (lookup.outcome !== "found" || lookup.catalog !== "ops") return undefined;
-  return { ...catalogTaskContract(lookup), taskTitle: lookup.task.title };
+  return { ...catalogTaskContract(lookup), taskTitle: lookup.task.title, taskFalsifier: lookup.task.falsifier };
+}
+
+export function absentPublicTaskRecordContract(task: Task): TaskRecordContract {
+  return {
+    ...catalogTaskContract({ outcome: "found", catalog: "public", task }),
+    taskTitle: task.title,
+    criteria: visibleCriteria(task.acceptance ?? []),
+    absentInWorktree: true,
+  };
 }
 
 export interface TaskRecordContextInput {
@@ -32,21 +49,23 @@ export interface TaskRecordContextInput {
 
 /** Which form {@link renderTaskRecordContext} delivers for this contract (the `prompt.linted` row's `record_delivery`). */
 export function taskRecordDelivery(contract: TaskRecordContract | undefined): "pointer" | "inline" {
-  return contract?.taskCatalog === "ops" ? "inline" : "pointer";
+  return contract?.taskCatalog === "ops" || contract?.absentInWorktree ? "inline" : "pointer";
 }
 
-export function renderTaskRecordContext({ taskId, recordPath, criteria = [], contract }: TaskRecordContextInput): string {
+export function renderTaskRecordContext({ taskId, recordPath, criteria, contract }: TaskRecordContextInput): string {
   if (contract !== undefined && taskRecordDelivery(contract) === "inline") return inlineContract(taskId, contract);
-  if (!recordPath) return absentRecord(taskId, criteria);
-  const rendered = criteria.map(
-    (c, i) => `    (${String.fromCharCode(97 + i)}) ${c.claim}\n        proof: ${c.proof}`,
-  );
+  if (!recordPath) return criteria === undefined ? renderAbsentTaskRecordContext(taskId) : unlocatedRecord(taskId, criteria);
   return (
     `- YOUR TASK'S OWN RECORD IS AT ${recordPath} — READ IT FIRST. It carries the design, ` +
     "rationale and acceptance criteria that recon would otherwise have relayed, and nothing " +
     `else in this prompt contains them. ${citation(`plan#${taskId}`)}` +
-    (rendered.length ? `\n    Acceptance criteria, verbatim from that record:\n${rendered.join("\n")}` : "")
+    renderCriteria(criteria ?? [], "Acceptance criteria, verbatim from that record")
   );
+}
+
+function renderCriteria(criteria: ReadonlyArray<AcceptanceCriterion>, heading: string): string {
+  const rendered = criteria.map((c, i) => `    (${String.fromCharCode(97 + i)}) ${c.claim}\n        proof: ${c.proof}`);
+  return rendered.length ? `\n    ${heading}:\n${rendered.join("\n")}` : "";
 }
 
 // The two tree-relative record locations, named through the house layout (an empty root keeps them
@@ -55,22 +74,24 @@ const HOUSE_LAYOUT = resolveRepoLayout("", () => undefined);
 const MONOLITH_LOCATION = HOUSE_LAYOUT.planMonolith;
 const SHARD_LOCATION = `${HOUSE_LAYOUT.planDir}/tasks.d/<id>-<slug>.yaml`;
 
-/**
- * W1-T15536: the bullet for a record that could not be resolved. Said aloud rather than rendered as
- * the empty string, so a spec-blind worker knows it is spec-blind. It names no path (the resolver
- * refused the only one it had) and guesses no filename; the citation sits on the first line and the
- * criteria, held to the worker-visible ones, follow as non-bullet continuation lines.
- */
-function absentRecord(taskId: string, criteria: ReadonlyArray<AcceptanceCriterion>): string {
-  const rendered = visibleCriteria([...criteria]).map(
-    (c, i) => `    (${String.fromCharCode(97 + i)}) ${c.claim}\n        proof: ${c.proof}`,
-  );
+function absentRecordNotice(taskId: string): string {
+  return `- TASK ${taskId}'S OWN RECORD COULD NOT BE LOCATED AT DISPATCH. The record is not in the worker's tree. ` +
+    `Public task records live in ${MONOLITH_LOCATION} or ${SHARD_LOCATION} on origin/main.`;
+}
+
+export function renderAbsentTaskRecordContext(taskId: string, criteria: ReadonlyArray<AcceptanceCriterion> = []): string {
+  return `${absentRecordNotice(taskId)} ${citation(`plan#${taskId}`)}` +
+    renderCriteria(visibleCriteria([...criteria]), "Acceptance criteria, as dispatched");
+}
+
+// The original criteria-only form for callers without a worker-tree resolution result.
+function unlocatedRecord(taskId: string, criteria: ReadonlyArray<AcceptanceCriterion>): string {
   return (
     `- TASK ${taskId}'S OWN RECORD COULD NOT BE LOCATED AT DISPATCH, so no design, rationale or ` +
     "acceptance criteria from it are in this prompt. Look for it inside your own worktree, in " +
     `${MONOLITH_LOCATION} or in ${SHARD_LOCATION}, and read it before you build. ` +
     `${citation(`plan#${taskId}`)}` +
-    (rendered.length ? `\n    Acceptance criteria, as dispatched:\n${rendered.join("\n")}` : "")
+    renderCriteria(visibleCriteria([...criteria]), "Acceptance criteria, as dispatched")
   );
 }
 
@@ -82,9 +103,12 @@ function gutter(text: string, indent: string): string[] {
 }
 
 function inlineContract(taskId: string, contract: TaskRecordContract): string {
+  const header = contract.taskCatalog === "ops"
+    ? "- YOUR TASK'S OWN CONTRACT, verbatim from its ops-catalog record (that record is not in your " +
+      "worktree; nothing else in this prompt contains it)."
+    : `${absentRecordNotice(taskId)} The task contract used for dispatch follows.`;
   const lines = [
-    `- YOUR TASK'S OWN CONTRACT, verbatim from its ops-catalog record (that record is not in your ` +
-      `worktree; nothing else in this prompt contains it). ${citation(`plan#${taskId}`)}`,
+    `${header} ${citation(`plan#${taskId}`)}`,
     "    Title:",
     ...gutter(contract.taskTitle, "      "),
     "    Files:",
