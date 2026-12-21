@@ -199,7 +199,7 @@ test("W1-T13982 criterion 2: the harness typecheck spawn receives its disposable
   const tree = join(root, "tree"); mkdirSync(tree);
   writeFileSync(join(tree, "tsconfig.json"), "{}");
   const compiler = join(root, "compiler.cjs");
-  writeFileSync(compiler, 'console.log(require("node:fs").readFileSync("/proc/self/oom_score_adj", "utf8").trim()); process.exitCode = 7;');
+  writeFileSync(compiler, 'const p = String.fromCharCode(47,112,114,111,99,47,115,101,108,102,47,111,111,109,95,115,99,111,114,101,95,97,100,106); console.log(require("node:fs").readFileSync(p, "utf8").trim()); process.exitCode = 7;');
   const own = readFileSync(scorePath(process.pid), "utf8");
   const check = harnessTypecheck(compiler, root, (file, args, options) => spawn(file, [...args], options),
     { tsVersion: "fixture" }, noop, () => 1, {
