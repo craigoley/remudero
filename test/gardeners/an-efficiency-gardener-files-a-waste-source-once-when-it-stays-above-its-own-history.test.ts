@@ -8,7 +8,7 @@ import {
   fileEfficiencyVia, runEfficiencyGardener, type EfficiencyFinding, type EfficiencyPorts,
 } from "#src/lib/efficiency-gardener.js";
 import { REGISTERED_GARDEN_NAMES, gardenSchedule } from "#src/lib/garden-registry.js";
-import { GARDEN_LEDGER_BUCKET_MS as HOUR } from "#src/lib/gardener.js";
+import { GARDEN_LEDGER_BUCKET_MS as HOUR, GardenMintTimedOutError } from "#src/lib/gardener.js";
 import { NEAR_PASSES } from "#src/lib/host-resource-gardener.js";
 import { machineSplitChildJudge } from "#src/lib/machine-filing-judge.js";
 import { loadPlanFromYaml } from "#src/lib/plan.js";
@@ -189,6 +189,35 @@ test("a plan landing carries only the judged auto-verification shard and the obs
     since: "2026-01-01T01:00:00Z", through: "2026-01-01T02:00:00Z" });
   assert.ok(landed && disposed);
   assert.equal(ref, "https://github.com/example/project/pull/123");
+});
+
+test("an unavailable filing judgment reports its reason and releases the reservation", async t => {
+  const root = scratch(t);
+  let disposed = false;
+  const file = fileEfficiencyVia(() => ({
+    root, branch: "efficiency-garden-fixture",
+    land: async () => { throw new Error("unavailable judgments must not land"); },
+    dispose: () => { disposed = true; },
+  }), () => "W1-T9000", async task => ({ kind: "unavailable", task, reason: "judge offline" }), () => {}, root);
+  await assert.rejects(file({ source, origin, minutesPerHour: 30, baseline: 12, noise: 1, steps: ["garden.lifecycle"],
+    since: "2026-01-01T01:00:00Z", through: "2026-01-01T02:00:00Z" }), /judge offline/);
+  assert.equal(disposed, true);
+});
+
+test("a filing reservation timeout is recorded and the original error is rethrown", async t => {
+  const root = scratch(t);
+  let disposed = false;
+  const events: Array<{ step: string; fields: Row }> = [];
+  const timeout = new GardenMintTimedOutError(123, 100);
+  const file = fileEfficiencyVia(() => ({
+    root, branch: "efficiency-garden-fixture",
+    land: async () => { throw new Error("timed out reservations must not land"); },
+    dispose: () => { disposed = true; },
+  }), () => "W1-T9000", async () => { throw timeout; }, (step, fields) => events.push({ step, fields }), root);
+  await assert.rejects(file({ source, origin, minutesPerHour: 30, baseline: 12, noise: 1, steps: ["garden.lifecycle"],
+    since: "2026-01-01T01:00:00Z", through: "2026-01-01T02:00:00Z" }), error => error === timeout);
+  assert.deepEqual(events, [{ step: "garden.mint_timed_out", fields: { spec: "efficiency", elapsed_ms: 123, bound_ms: 100 } }]);
+  assert.equal(disposed, true);
 });
 
 test("the efficiency garden is registered with hourly pacing", () => {
