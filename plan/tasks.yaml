@@ -103,10 +103,15 @@
     own Now tab will consume, fb-1784770111145-cf7c24), and none of the three incidents above was surfaced by
     the console — it has no LIVENESS or LATCHES pane at all."
   design: |
-    ONE READ MODEL, TWO RENDERERS. A new `src/lib/status-board.ts` returns a plain data object; the text
-    renderer and `--json` both project THAT — no second derivation, so the console can never disagree with the
-    terminal (the W1-T262 one-coherent-story discipline, applied to a new surface). The CLI verb `rmd status
-    [--json]` in run-task.ts is a thin call site.
+    EXTENDS: src/lib/status-board.ts — the existing StatusBoardModel read model, built by
+    buildStatusBoardAsync / buildStatusBoard and projected by renderStatusBoardText or `--json`.
+    ONE READ MODEL, TWO RENDERERS. Both project THAT — no second derivation, so the console can never disagree
+    with the terminal (the W1-T262 one-coherent-story discipline). The existing `rmd status [--json]` entry
+    in src/run-task.ts calls statusCommand in src/lib/report-commands.ts, defaulting to buildStatusBoardAsync.
+    READERS: readLedgerUnionBounded in src/lib/status.ts supplies the board's live-plus-rotated ledger rows;
+    buildStatusBoard's satisfied predicate seeks daemon.summary, daemon.headroom.degraded and dispatch.indeterminate.
+    src/lib/ledger-steps.ts defines the step registry through LEDGER_STEPS and meaningOfStep;
+    src/lib/sweep.ts separately reads live ledger rows through readLedgerLines.
     LOCAL TRUTH ONLY, OFFLINE-SAFE. This half reads the filesystem + the ledger + process liveness; it makes
     no blocking network call and MUST exit 0 with the daemon down and the network off. Where a fact cannot be
     resolved (origin/main unfetchable, a pid unreadable) the model carries an explicit UNKNOWN and the text
