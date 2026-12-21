@@ -214,7 +214,7 @@ import { composeSecondaryPlan, compositionHoldEdge, type CompositionHold, type C
 import { resolveReleases, closedUnmergedRunBranchRefs, type DispatchFilterReason, type ReleaseResolution } from "./drain.js";
 import { createOpenPrBuildBackoffLogger, type OpenPrBuildBackoffPolicy } from "./open-pr-build-backoff.js";
 import { laneBudgetBackoff } from "./drain.js";
-import { readLedgerUnionMemoized, type ProjectPlanPhases, type StatusProjection } from "./status.js";
+import { readLedgerUnionMemoized, STATUS_BOARD_WINDOW_MS, type ProjectPlanPhases, type StatusProjection } from "./status.js";
 import { ENVIRONMENTAL_BLOCK_COOLDOWN_MS, INDEPENDENT_BLOCK_RELEASED_STEP, isEnvironmentalBlock, PRE_RESTORE_RUN_VERDICT_STAGES, type IndependentBlockRelease } from "./status.js";
 import { explainDispatchScore, openDependentFanout, type DispatchValueContext } from "./dispatch-value.js";
 import {
@@ -1605,8 +1605,9 @@ async function readOpenAlerts(gh: (args: string[]) => Promise<string>, repositor
   }).filter((alert) => alert.state === "open");
 }
 
-/** The two steps the alert poll reads back: the escalations it already opened and the Inbox items it already wrote. */
-const ALERT_POLL_HISTORY_STEPS: readonly string[] = ["escalation.issue_opened", "ops.alert_inbox"];
+const ALERT_INBOX_ADDED_STEP = "ops.alert_inbox";
+const ALERT_INBOX_RETIRED_STEP = "ops.alert_inbox_retired";
+const ALERT_POLL_HISTORY_STEPS: readonly string[] = ["escalation.issue_opened", ALERT_INBOX_ADDED_STEP, ALERT_INBOX_RETIRED_STEP];
 
 /**
  * The alert poll's ledger history, through a rotation memo that keeps only {@link ALERT_POLL_HISTORY_STEPS}. Two
@@ -1617,17 +1618,52 @@ const ALERT_POLL_HISTORY_STEPS: readonly string[] = ["escalation.issue_opened", 
  */
 const alertPollHistory = createLedgerRotationMemo(
   (rows) => rows.filter((row) => typeof row.step === "string" && ALERT_POLL_HISTORY_STEPS.includes(row.step)),
-  { pattern: /"step"\s*:\s*"(?:escalation\.issue_opened|ops\.alert_inbox)"/ },
+  { pattern: /"step"\s*:\s*"(?:escalation\.issue_opened|ops\.alert_inbox(?:_retired)?)"/ },
 );
+const alertInboxRetirementHistory = createLedgerRotationMemo(
+  (rows) => rows.filter((row) => row.step === ALERT_INBOX_RETIRED_STEP),
+  { pattern: /"step"\s*:\s*"ops\.alert_inbox_retired"/ },
+);
+
+function alertInboxId(owner: string, repo: string, alert: Pick<RawAlert, "source" | "id">): string {
+  return `security-alert:${alertFeedbackId(owner, repo, alert).slice("fb-alert-".length)}`;
+}
 
 /** An operator-owned Inbox item per new alert, in host state only. The ledger row keeps a settled item from returning. */
 async function recordAlertInboxItems(
   target: AlertPollTarget, owner: string, repo: string, alerts: RawAlert[], runId: string, history: ReadonlyArray<Record<string, unknown>>,
+  heldOpen: ReadonlySet<string>,
 ): Promise<number> {
-  const recorded = new Set(history.filter((row) => row.step === "ops.alert_inbox").map((row) => row.proposal_id));
-  const fresh = alerts
-    .map((alert) => ({ alert, id: `security-alert:${alertFeedbackId(owner, repo, alert).slice("fb-alert-".length)}` }))
-    .filter((item) => !recorded.has(item.id));
+  if (alerts.length === 0) return 0;
+  const latest = new Map<string, { step: string; ts: string }>();
+  const remember = (row: Record<string, unknown>): void => {
+    if ((row.step !== ALERT_INBOX_ADDED_STEP && row.step !== ALERT_INBOX_RETIRED_STEP) || typeof row.proposal_id !== "string") return;
+    // The union visits the live file before archives. Compare stamps so an older carried row cannot hide a retirement.
+    const ts = typeof row.ts === "string" ? row.ts : "";
+    const previous = latest.get(row.proposal_id);
+    if (!previous || ts >= previous.ts) latest.set(row.proposal_id, { step: row.step, ts });
+  };
+  history.forEach(remember);
+  const items = alerts.map((alert) => ({ alert, id: alertInboxId(owner, repo, alert) }));
+
+  // Rotation can carry an old add in the live file after its newer retirement leaves the board's archive window.
+  const cutoff = fixedClock(systemClock.now() - STATUS_BOARD_WINDOW_MS).iso();
+  const missing = new Set<string>();
+  let sinceTs = cutoff;
+  for (const { id } of items) {
+    const last = latest.get(id);
+    if (heldOpen.has(id) || last?.step !== ALERT_INBOX_ADDED_STEP || !last.ts || last.ts >= cutoff) continue;
+    missing.add(id);
+    if (last.ts < sinceTs) sinceTs = last.ts;
+  }
+  if (missing.size > 0) {
+    const archive = await readLedgerUnionRecordsMemoized(dirname(target.ledgerPath), alertInboxRetirementHistory, {
+      step: ALERT_INBOX_RETIRED_STEP, sinceTs, readLiveRecords: () => [],
+      where: (row) => typeof row.proposal_id === "string" && missing.has(row.proposal_id),
+    });
+    archive.rows.forEach(remember);
+  }
+  const fresh = items.filter((item) => latest.get(item.id)?.step !== ALERT_INBOX_ADDED_STEP);
   if (fresh.length === 0) return 0;
   await updateProposalRegistryAsync(join(target.inboxStateDir, "inbox-proposals.json"), (current) => {
     const held = new Set(current.map((proposal) => proposal.id));
@@ -1636,10 +1672,43 @@ async function recordAlertInboxItems(
     return added.length === 0 ? null : [...current, ...added];
   }, { maxWaitMs: 2_000 });
   for (const { alert, id } of fresh) {
-    appendLedger(target.ledgerPath, { run_id: runId, task_id: "OPS", step: "ops.alert_inbox", proposal_id: id,
+    appendLedger(target.ledgerPath, { run_id: runId, task_id: "OPS", step: ALERT_INBOX_ADDED_STEP, proposal_id: id,
       source: alert.source, alert_id: alert.id, severity: alert.severity });
   }
   return fresh.length;
+}
+
+async function retireClosedAlertInboxItems(
+  target: AlertPollTarget, owner: string, repo: string, open: RawAlert[], counts: AlertPollReport["counts"], runId: string,
+): Promise<ReadonlySet<string>> {
+  const heldOpen = new Set<string>();
+  const readable = new Map(ALERT_SOURCES.filter((source) => counts[source] !== undefined)
+    .map((source) => [alertInboxId(owner, repo, { source, id: "" }), source]));
+  if (readable.size === 0) return heldOpen;
+  const openIds = new Set(open.map((alert) => alertInboxId(owner, repo, alert)));
+  const retired: Array<{ proposal_id: string; source: AlertSource; alert_id: string }> = [];
+  await updateProposalRegistryAsync(join(target.inboxStateDir, "inbox-proposals.json"), (current) => {
+    const remaining = current.filter((proposal) => {
+      const numberStart = proposal.id.lastIndexOf("-") + 1;
+      const source = readable.get(proposal.id.slice(0, numberStart));
+      const alertId = proposal.id.slice(numberStart);
+      if (openIds.has(proposal.id)) {
+        heldOpen.add(proposal.id);
+        return true;
+      }
+      if (!source || !/^(?:\d+|\?)$/.test(alertId)) return true;
+      // Slugging can give two repositories the same prefix. The generated summary retains the original repository.
+      const repository = /^(\S+\/\S+) \S+ alert #/.exec(proposal.summary)?.[1];
+      if (repository && repository.toLowerCase() !== target.repository.toLowerCase()) return true;
+      retired.push({ proposal_id: proposal.id, source, alert_id: alertId });
+      return false;
+    });
+    return retired.length === 0 ? null : remaining;
+  }, { maxWaitMs: 2_000 });
+  for (const fields of retired) {
+    appendLedger(target.ledgerPath, { run_id: runId, task_id: "OPS", step: ALERT_INBOX_RETIRED_STEP, ...fields });
+  }
+  return heldOpen;
 }
 
 /**
@@ -1671,14 +1740,14 @@ export async function runDaemonAlertPoll(target: AlertPollTarget, ports: DaemonA
   } catch (error) {
     unreadable.push({ source: "visibility", reason: codeScanningReadFailureKind(error) });
   }
-  // Read once: this poll writes only escalation rows before the Inbox step reads its own ops.alert_inbox rows.
   const history = await readLedgerUnionMemoized(target.ledgerPath, alertPollHistory);
+  const heldOpen = await retireClosedAlertInboxItems(target, owner, repo, open, counts, runId);
   const newCritical = newCriticalAlerts(open, priorEscalatedAlertIds(history), owner, repo);
   let escalated = 0;
   let captured = 0;
   let inboxAdded = 0;
   if (visibility !== "private") {
-    inboxAdded = await recordAlertInboxItems(target, owner, repo, open, runId, history);
+    inboxAdded = await recordAlertInboxItems(target, owner, repo, open, runId, history, heldOpen);
   } else {
     for (const alert of newCritical) {
       await escalateAsync(buildAlertEscalation(alert, owner, repo), {
@@ -1688,7 +1757,7 @@ export async function runDaemonAlertPoll(target: AlertPollTarget, ports: DaemonA
     }
     const engine = ports.engine();
     if (`${engine.owner}/${engine.repo}`.toLowerCase() !== target.repository.toLowerCase()) {
-      inboxAdded = await recordAlertInboxItems(target, owner, repo, open, runId, history);
+      inboxAdded = await recordAlertInboxItems(target, owner, repo, open, runId, history, heldOpen);
     } else {
       const stateRoot = dirname(target.inboxStateDir);
       for (const alert of open) {
