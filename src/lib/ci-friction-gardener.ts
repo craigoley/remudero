@@ -22,7 +22,7 @@ import { planDestinationRepository } from "./plan-destination.js";
 import { readGardenerOrigin } from "./worker-containment.js";
 import { proofResolvabilityViolations } from "./task-linter.js";
 import { machineShardFilingRefusal, machineShardLandingGuard, machineShardLint, renderMachineShard } from "./machine-filing.js";
-import { retirementReopensAt, type RetirementDated } from "./mechanical-rulings.js";
+import { medianCount, retirementReopensAt, type RetirementDated } from "./mechanical-rulings.js";
 import {
   CI_FRICTION_ESCALATE_RUNG,
   CI_FRICTION_REMEDIES_DOC,
@@ -59,6 +59,27 @@ import type { PreventionSourceRegistration } from "./prevention-source-evidence.
  * Remedies enter the governed plan through the existing ladder, not a direct code-writing path.
  * Unreadable history refuses the pass; unreadable manual evidence is reported independently.
  */
+
+/** A scorecard older than this prices no record: its gardener has stopped, so what a cause costs now is unmeasured. */
+const CI_FRICTION_SCORECARD_FRESH_MS = 24 * 3_600_000;
+
+/**
+ * What the gardener's newest scorecard says one cause costs, beside what a fix costs, for the machine-filing judge.
+ * Undefined whenever either is unmeasured: no fresh scorecard, a scorecard with no floor, or a cause that
+ * {@link ciFrictionPaybackMinutes} left out.
+ */
+export function ciFrictionCostReading(records: readonly LedgerRecord[], key: string, nowMs: number): { minutes: number; floor: number; remedies: number; at: string } | undefined {
+  let newest: LedgerRecord | undefined;
+  for (const row of records) {
+    if (row.step === "ci-friction.scorecard" && !(Date.parse(String(row.ts)) <= Date.parse(String(newest?.ts)))) newest = row;
+  }
+  const at = String(newest?.ts);
+  if (newest === undefined || !(nowMs - Date.parse(at) <= CI_FRICTION_SCORECARD_FRESH_MS)) return undefined;
+  const floor = newest.cost_floor as Partial<CiFrictionPayback> | undefined;
+  const minutes = floor?.causes?.[key];
+  return typeof floor?.minutes === "number" && typeof floor.remedies === "number" && typeof minutes === "number"
+    ? { minutes, floor: floor.minutes, remedies: floor.remedies, at } : undefined;
+}
 
 // ── Pricing: rounds → causes, never fire count ──────────────────────────────────────────────
 
@@ -502,6 +523,28 @@ export interface CiFrictionCausePrice {
    *  falsifier: a frequent one-minute check must never outrank a rare 25-minute one. */
   rounds: number;
   prs: number;
+}
+
+/** A fix is worth building when it repays itself within this long. */
+export const CI_FRICTION_PAYBACK_MS = 90 * 24 * 3_600_000;
+
+/**
+ * PR minutes each cause lost over the last {@link CI_FRICTION_PAYBACK_MS}, at full weight: what a fix would have saved.
+ * A price's `minutes` can't answer that, because its half-life holds a steady cost at about ten days' worth for ever.
+ * A cause the gate report prices is left out, since that report dates no run, and so is a hand fix, which a median
+ * proxy prices: neither is measured. A round with no date counts, so a gap in the ledger never makes a cause look cheap.
+ */
+export function ciFrictionPaybackMinutes(rounds: readonly CiFrictionRound[], gateFireRates: GateFireRateReport | undefined, nowMs: number): Record<string, number> {
+  const undated = new Set(gateFireRates?.status === "measured"
+    ? gateFireRates.gates.filter(gatePricesRedRuns).map((g) => ciFrictionCauseKey({ kind: "check", name: ciCheckFamily(g.gate) })) : []);
+  const minutes = new Map<string, number>();
+  for (const r of rounds) {
+    const key = ciFrictionCauseKey(r.cause);
+    if (r.cause.kind === "hand_fix" || undated.has(key)) continue;
+    const inPeriod = !(nowMs - Date.parse(r.at ?? "") > CI_FRICTION_PAYBACK_MS);
+    minutes.set(key, (minutes.get(key) ?? 0) + (inPeriod ? r.minutes : 0));
+  }
+  return Object.fromEntries([...minutes].map(([key, m]) => [key, Math.round(m * 10) / 10]));
 }
 
 /** Roll up existing prices without changing their pricing or rounding their minutes. */
@@ -2220,7 +2263,8 @@ export interface CiFrictionGardenAction extends GardenAction<CiFrictionGardenCla
 export interface CiFrictionCauseLine {
   cause: string;
   minutes: number;
-  state: CiFrictionCauseState["state"] | "delegated" | "escalated";
+  /** `below_cost`: the cause costs less than one of this gardener's own fixes ({@link ciFrictionRemedyCostFloor}). */
+  state: CiFrictionCauseState["state"] | "delegated" | "escalated" | "below_cost";
   rung?: number;
   task?: string;
   effect?: string;
@@ -2234,6 +2278,8 @@ export interface CiFrictionInventory {
   next?: { price: CiFrictionCausePrice; origin: string; rung: number; decision: CiFrictionGardenAction["decision"] };
   /** Where each of the costliest causes stands. */
   ladder: CiFrictionCauseLine[];
+  /** What one of this gardener's own fixes costs, when enough were built to say. Absent: no cause is held to it. */
+  costFloor?: CiFrictionPayback;
   rounds: CiFrictionRound[];
   degraded?: string;
   handFixState?: { state: "observed" | "unmeasured"; count: number };
@@ -2273,6 +2319,47 @@ export type CiFrictionStage = typeof CI_FRICTION_STAGES[number];
 
 /** How many of the costliest causes the ladder reports and the pass considers. */
 const LADDER_DEPTH = 8;
+
+/** What building one remedy costs, in the unit causes are priced in. */
+export interface CiFrictionCostFloor {
+  /** The median PR minutes a merged remedy's pull request spent open. */
+  minutes: number;
+  /** How many merged remedies that median is over. */
+  remedies: number;
+}
+
+/** That cost beside what each measured cause lost over the payback period ({@link ciFrictionPaybackMinutes}). */
+export interface CiFrictionPayback extends CiFrictionCostFloor {
+  causes: Record<string, number>;
+}
+
+/** Fewer merged remedies than this say nothing about the next one's cost, so no floor applies. */
+export const CI_FRICTION_COST_FLOOR_MIN_REMEDIES = 5;
+
+/**
+ * The PR minutes one remedy costs: the median, over this gardener's merged remedies, of the time from the ledger's first
+ * `pr.opened` for the task to its merge on main. A cause that cost less than this over {@link CI_FRICTION_PAYBACK_MS} is
+ * not worth a fix, so it is neither drafted nor sent to a person; it stays priced in every scorecard, and is drafted as
+ * soon as it has cost more, which a small steady cause reaches too. A remedy with no recorded opening, or fewer remedies than the minimum, is unmeasured: no floor.
+ */
+export function ciFrictionRemedyCostFloor(records: readonly LedgerRecord[], tasks: readonly CiFrictionRemedyTask[]): CiFrictionCostFloor | undefined {
+  const opened = new Map<string, number>();
+  for (const row of records) {
+    if (row.step !== "pr.opened") continue;
+    const id = typeof row.task_id === "string" ? row.task_id : /^(.+)-\d{13}$/.exec(String(row.run_id))?.[1];
+    const at = Date.parse(String(row.ts));
+    if (id === undefined || !Number.isFinite(at)) continue;
+    opened.set(id, Math.min(at, opened.get(id) ?? Infinity));
+  }
+  const minutes = tasks.flatMap((task) => {
+    const from = opened.get(task.id);
+    const to = Date.parse(task.mergedAt ?? "");
+    return parseCiFrictionOrigin(task.origin) !== undefined && from !== undefined && to > from ? [(to - from) / 60_000] : [];
+  });
+  const median = medianCount(minutes);
+  return median === undefined || minutes.length < CI_FRICTION_COST_FLOOR_MIN_REMEDIES ? undefined
+    : { minutes: Math.round(median * 10) / 10, remedies: minutes.length };
+}
 
 /** Rounds in the shape the remedy module reads. */
 export function remedyRoundsOf(rounds: readonly CiFrictionRound[]): GardenRemedyRound[] {
@@ -2361,6 +2448,8 @@ export function ciFrictionLadder(input: {
   holds?: readonly LedgerRecord[];
   ownerSearch: OwnerSearch;
   nowMs: number;
+  /** Absent: every cause is worth a remedy, whatever it costs. */
+  costFloor?: CiFrictionPayback;
 }): Pick<CiFrictionInventory, "next" | "ladder"> {
   const remedyRounds = remedyRoundsOf(input.rounds);
   const ladder: CiFrictionCauseLine[] = [];
@@ -2381,6 +2470,10 @@ export function ciFrictionLadder(input: {
     if ("task" in s) line.task = s.task.id;
     if ("effect" in s) line.effect = s.effect.reason;
     if (s.state !== "draft" && s.state !== "escalate") continue;
+    if (input.costFloor !== undefined && input.costFloor.causes[key]! < input.costFloor.minutes) {
+      line.state = "below_cost";
+      continue;
+    }
     line.rung = s.rung;
     if (s.prior?.effect) line.effect = s.prior.effect.reason;
     const origin = ciFrictionRungOrigin(key, s.rung);
@@ -2535,6 +2628,8 @@ export function ciFrictionGardenSpec(deps: GardenerDeps, sources: CiFrictionGard
     if (plan.degraded) deps.log("ci-friction.origins_degraded", { reason: plan.degraded });
     if (plan.unreadable) deps.log("ci-friction.plan_shard_unreadable", { shards: plan.unreadable });
     if (plan.destination) deps.log("ci-friction.plan_destination", { ...plan.destination });
+    const remedyCost = ciFrictionRemedyCostFloor(records, plan.tasks);
+    const costFloor = remedyCost && { ...remedyCost, causes: ciFrictionPaybackMinutes(rounds, gateFireRates, pricingNow) };
     const ladderRead = ciFrictionLadder({
       priced,
       rounds,
@@ -2544,6 +2639,7 @@ export function ciFrictionGardenSpec(deps: GardenerDeps, sources: CiFrictionGard
       holds: records,
       ownerSearch,
       nowMs: clock.now(),
+      ...(costFloor ? { costFloor } : {}),
     });
     const { ladder } = ladderRead;
     // W1-T13430: an unread destination catalog may hold any cause's task, so the ladder prices and reports, and nothing is drafted.
@@ -2552,7 +2648,7 @@ export function ciFrictionGardenSpec(deps: GardenerDeps, sources: CiFrictionGard
     if (workflowGaps.length > 0) deps.log("ci-friction.workflow_ownership_unresolved", { gaps: workflowGaps });
     const registrations = plan.tasks.flatMap((task) => task.preventionSource && !("state" in task.preventionSource) ? [task.preventionSource] : []).slice(0, 32);
     const preventionSources = { registrations, unavailable: plan.tasks.length - registrations.length };
-    return { priced, rounds, ladder, preventionSources, ...(coverageShards.length > 0 ? { coverageShards } : {}), ...(workflowGaps.length > 0 ? { workflowGaps } : {}), ...(hand ? { handFixState: { state: hand.state, count: hand.fixes.length } } : {}), ...(next ? { next, untracked: next.price } : {}), ...(plan.degraded ? { degraded: plan.degraded } : {}) };
+    return { priced, rounds, ladder, ...(costFloor ? { costFloor } : {}), preventionSources, ...(coverageShards.length > 0 ? { coverageShards } : {}), ...(workflowGaps.length > 0 ? { workflowGaps } : {}), ...(hand ? { handFixState: { state: hand.state, count: hand.fixes.length } } : {}), ...(next ? { next, untracked: next.price } : {}), ...(plan.degraded ? { degraded: plan.degraded } : {}) };
   }
   const spec: GardenSpec<CiFrictionGardenClass, CiFrictionInventory, CiFrictionGardenAction, GardenCheckout> = {
     name: "ci-friction",
@@ -2619,6 +2715,7 @@ export function ciFrictionGardenSpec(deps: GardenerDeps, sources: CiFrictionGard
         ladder: inv.ladder,
         hand_fixes: inv.handFixState ?? { state: "unmeasured", count: null },
         priced: inv.priced,
+        ...(inv.costFloor ? { cost_floor: inv.costFloor } : {}),
         ...(inv.coverageShards ? { coverage_shards: inv.coverageShards } : {}),
         ...(inv.workflowGaps ? { workflow_ownership_unresolved: inv.workflowGaps } : {}),
         ...(inv.degraded ? { degraded: inv.degraded } : {}),
