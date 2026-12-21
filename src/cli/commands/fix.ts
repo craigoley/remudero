@@ -3449,7 +3449,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       ?? await readExpectationRewriteRefusal((args) => hostWorktreeGitAsync(opts.worktreePath, args, { maxBuffer: 1 << 26 }),
         opts.worktreePath, base, head,
         [evidence?.review?.unmetCriteria, evidence?.review?.findings, evidence?.actionableGateFailures, evidence?.proofDiscrimination],
-        (error) => deps.log("fix.gate_read_error", { site: "rung.strike", read: "expectation_diff", error }))
+        (error) => deps.log("fix.gate_read_error", { site: "rung.strike", read: "expectation_diff", error }), opts.task.replaces_pinned)
       // W1-T16295: a round that stops matching a grep proof that matched at its start, without amending it, is refused.
       ?? await readProofAnchorRefusal(opts.worktreePath, base, head,
         (opts.task.acceptance ?? []).flatMap(({ proof }) => typeof proof === "string" ? [proof] : []), report);

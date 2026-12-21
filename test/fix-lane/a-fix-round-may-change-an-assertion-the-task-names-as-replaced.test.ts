@@ -13,6 +13,7 @@ import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 
 import { runFixRung } from "#src/cli/commands/fix.js";
+import { readExpectationRewriteRefusal } from "#src/lib/ci-remedy-execution.js";
 import type { Config } from "#src/lib/config.js";
 import {
   assertionDropRefusal,
@@ -151,18 +152,18 @@ test("W1-T17631 criterion 4: the PR's own acceptance-proof assertions stay exemp
 const MOUNT: Mount = { model: "sonnet", effort: "medium", maxTurns: 20, contextBudget: 120000 };
 type Row = Record<string, unknown> & { step: string };
 
-function review(headSha: string, met: boolean): ReviewVerdict & { headSha: string; reviewerOutcome: string } {
+/** The unmet finding; `namesSuite` makes it name the suite, which W1-T15064's expectation-rewrite guard reads as asked. */
+function review(headSha: string, met: boolean, namesSuite = true): ReviewVerdict & { headSha: string; reviewerOutcome: string } {
   return { headSha, reviewerOutcome: met ? "pass" : "failure", state: met ? "success" : "failure",
     summary: met ? "fixed" : "blocked", testTheater: false, floorDegraded: false, capped: false, keywordOnly: false, planOnly: false,
-    // The finding names the suite, as W1-T15064's expectation-rewrite guard needs before any round may change its expected
-    // value; that guard is unchanged, so only the assertion-drop guard decides these rounds.
-    criteria: [{ claim: `the session weight is derived; the-session-cpu-weight-is-set-where-it-competes-with-the-fleet.test.ts pins 30`,
+    criteria: [{ claim: namesSuite ? `the session weight is derived; the-session-cpu-weight-is-set-where-it-competes-with-the-fleet.test.ts pins 30`
+      : "the session weight is derived",
       proof: "unit test: derived weight", met, reason: "weight",
       proof_exec: "not_executable" }] };
 }
 
 /** One fix rung through the real runFixRung: the worker writes DERIVED and the harness commits it. */
-async function fixRung(t: TestContext, replaces_pinned?: { path: string; value: string }[]) {
+async function fixRung(t: TestContext, replaces_pinned?: { path: string; value: string }[], namesSuite = true) {
   const branch = `run-${TASK}-1`;
   const repo = gitRepo({ scope: t, branch, kind: "replaced-pin-rung" });
   const put = (path: string, text: string) => {
@@ -184,7 +185,7 @@ async function fixRung(t: TestContext, replaces_pinned?: { path: string; value: 
     prUrl: "https://github.com/craigoley/remudero/pull/23016", branch, worktreePath: repo.dir,
     initialSessionId: "initial", mount: MOUNT, settingsFile: join(repo.dir, "settings.json"),
     config: { root: repo.dir, workerProviders: { harnessCommitsFix: true } } as Config,
-    budgetUsd: 10, strikeCap: 2, initialReview: review(base, false),
+    budgetUsd: 10, strikeCap: 2, initialReview: review(base, false, namesSuite),
     reviewBase: { owner: "craigoley", repo: "remudero", headCheckoutDir: repo.dir, reviewerMount: MOUNT },
     deps: {
       spawn: async (args) => {
@@ -249,4 +250,35 @@ test("W1-T17631 criterion 5: the fix rung passes the task's replaces_pinned to t
   assert.equal(assertionDropRefusal([`${CPU}: "x"`], [missed]),
     `fix-round-assertion-drop: the round removes or changes a main-held assertion at ${CPU}: "x"; no dropped assertion matched replaces_pinned ${CPU} (value "CPUWeight=45")`);
   assert.equal(assertionDropRefusal([], [missed]), undefined, "an unmatched entry alone refuses nothing");
+});
+
+test("W1-T17631 criterion 6: a replaces_pinned entry counts as naming its file for the expectation-rewrite guard; every other unnamed rewrite is still refused", async (t) => {
+  const { repo, put, base } = seeded(t, "replaced-pin-expectation");
+  const git = async (args: string[]) => repo.git(...args);
+  const read = (finding: unknown, pins?: { path: string; value: string }[]) =>
+    readExpectationRewriteRefusal(git, repo.dir, base, undefined, finding, (error) => assert.fail(error), pins);
+  const unnamed = [{ claim: "the session weight is derived" }];
+  put(CPU, DERIVED);
+  // POSITIVE CONTROL: as at origin/main, a finding that does not name the suite refuses the rewrite.
+  assert.match(String(await read(unnamed)), /^fix-round-expectation-rewrite: .*CPUWeight=30/);
+  assert.equal(await read(unnamed, [PIN]), undefined, "the entry names the file and the value");
+  for (const pin of [{ path: OTHER, value: "CPUWeight=30" }, { path: CPU, value: "CPUWeight=3" }, { path: CPU, value: "CPUWeight=45" }]) {
+    assert.match(String(await read(unnamed, [pin])), /^fix-round-expectation-rewrite: /, JSON.stringify(pin));
+  }
+  // An entry exempts only expectations holding its value: another rewrite in the same file stays refused.
+  put(CPU, BEFORE.replace(`  ${PINNED}\n`, `  ${PINNED}\n  assert.equal(fx.units, 2);\n`));
+  repo.git("commit", "-q", "-am", "the PR adds a units expectation");
+  const added = repo.git("rev-parse", "HEAD");
+  repo.git("update-ref", "refs/remotes/origin/main", added);
+  put(CPU, BEFORE.replace(`  ${PINNED}\n`, `  ${PINNED}\n  assert.equal(fx.units, 3);\n`));
+  const refusal = await readExpectationRewriteRefusal(git, repo.dir, added, undefined, unnamed, (error) => assert.fail(error), [PIN]);
+  assert.match(String(refusal), /fx\.units, 2/);
+  assert.doesNotMatch(String(refusal), /CPUWeight/);
+  // Through the real rung: an unnamed finding with the entry commits; without it the round is refused.
+  const admitted = await fixRung(t, [PIN], false);
+  assert.equal(admitted.harnessCommits.length, 1,
+    JSON.stringify(admitted.rows.filter((row) => row.step === "fix.commit_refused" || row.step === "fix.rename_dodge_turn")));
+  assert.deepEqual(admitted.pushes, admitted.harnessCommits);
+  const plain = await fixRung(t, undefined, false);
+  assert.deepEqual(plain.pushes, []);
 });
