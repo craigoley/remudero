@@ -17,16 +17,16 @@
   files:
     - scripts/preflight-author.mjs
     - src/lib/scout-gardener.ts
-    - test/gardeners/an-author-preflight-records-its-verdict-where-the-scout-reads-it.test.ts
+    - test/ci/an-author-preflight-records-its-verdict-where-the-scout-reads-it.test.ts
   status: merged
   attempts: 0
   acceptance:
     - claim: "Each author preflight run appends exactly one author_preflight.passed, author_preflight.failed or author_preflight.refused row to the configured ledger, with the head ref, the task id when the branch names one, the first failing or refusing step, the wall time and the time spent waiting for admission"
-      proof: "grep: W1-T12842 criterion 1 in test/gardeners/an-author-preflight-records-its-verdict-where-the-scout-reads-it.test.ts"
+      proof: "grep: W1-T12842 criterion 1 in test/ci/an-author-preflight-records-its-verdict-where-the-scout-reads-it.test.ts"
     - claim: "invariant:the-verdict-never-depends-on-the-ledger — a ledger that is missing, unwritable or slow leaves the verdict text and the exit code unchanged, and the run says on stderr that its row was not written"
-      proof: "grep: W1-T12842 criterion 2 in test/gardeners/an-author-preflight-records-its-verdict-where-the-scout-reads-it.test.ts"
+      proof: "grep: W1-T12842 criterion 2 in test/ci/an-author-preflight-records-its-verdict-where-the-scout-reads-it.test.ts"
     - claim: "A refused or NOT_RUN run carries a refusal class from a closed list (node-version, dependency-precheck, static-wait-bound, test-slot-wait-bound, census-time-bound, lint-plan, affected-tests, other), so equal causes cluster"
-      proof: "grep: W1-T12842 criterion 3 in test/gardeners/an-author-preflight-records-its-verdict-where-the-scout-reads-it.test.ts"
+      proof: "grep: W1-T12842 criterion 3 in test/ci/an-author-preflight-records-its-verdict-where-the-scout-reads-it.test.ts"
     - claim: "The scout's failure-shaped step catalogue includes the refused and failed rows"
       proof: "grep: author_preflight\\.refused in src/lib/scout-gardener.ts"
   rationale: |
