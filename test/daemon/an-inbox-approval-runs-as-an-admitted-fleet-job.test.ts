@@ -57,12 +57,12 @@ function readyRoot(proposalIds: string[]): string {
 }
 
 /** The owned gateway as serve and the daemon build it, with the child spawn recorded instead of run. */
-function ownedGateway(root: string, exitCode: number | "never" = 0) {
+function ownedGateway(root: string, exitCode: number | "never" | Promise<number> = 0) {
   const spawned: Array<{ bin: string; args: string[]; cwd: string }> = [];
   const spawn = ((bin: string, args: string[], options: { cwd: string }) => {
     spawned.push({ bin, args, cwd: options.cwd });
     const child = Object.assign(new EventEmitter(), { pid: 40_000 + spawned.length, unref() {} });
-    if (exitCode !== "never") setImmediate(() => child.emit("exit", exitCode, null));
+    if (exitCode !== "never") setImmediate(async () => child.emit("exit", await exitCode, null));
     return child;
   }) as unknown as RatifyCliTree["spawn"];
   const tree = join(root, "fresh-tree");
@@ -151,7 +151,9 @@ test("W1-T17679 criterion 2: the daemon admits a queued approval on measured mem
 
 test("W1-T17679 invariant: the approve receipt is unchanged and the approval runs once", async () => {
   const root = readyRoot(["P-17679"]);
-  const { gateway, spawned } = ownedGateway(root);
+  const { gateway, spawned: spawnedInServe } = ownedGateway(root);
+  let finish!: (code: number) => void;
+  const { gateway: daemon, spawned } = ownedGateway(root, new Promise<number>((resolve) => { finish = resolve; }));
 
   const first = await approveOverHttp(root, gateway, "P-17679");
   const second = await approveOverHttp(root, gateway, "P-17679");
@@ -162,11 +164,19 @@ test("W1-T17679 invariant: the approve receipt is unchanged and the approval run
   assert.equal(jobFiles(root).length, 1, "a second click does not queue a second job");
   assert.equal(ledgerSteps(root).filter((row) => row.step === "ratify.approval_queued").length, 1);
 
-  await pumpOnce(root, gateway, fits).pump.settled();
-  const again = pumpOnce(root, gateway, fits);
+  const running = pumpOnce(root, daemon, fits);
+  const during = await approveOverHttp(root, gateway, "P-17679");
+  assert.deepEqual(during.body, first.body, "a click while the daemon runs the approval gets the same receipt");
+  pumpOnce(root, daemon, fits);
+  assert.equal(spawned.length, 1, "and starts no second run beside the live one");
+
+  finish(0);
+  await running.pump.settled();
+  const again = pumpOnce(root, daemon, fits);
   await again.pump.settled();
   assert.deepEqual(again.logged, [], "nothing is left to run");
-  assert.equal(spawned.length, 1, "the approval runs exactly once");
+  assert.deepEqual(jobFiles(root), []);
+  assert.deepEqual([spawned.length, spawnedInServe.length], [1, 0], "the approval runs exactly once, in the daemon");
 });
 
 test("W1-T17679 invariant: a second approval waits on memory, not a count", async () => {
