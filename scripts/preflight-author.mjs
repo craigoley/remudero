@@ -267,6 +267,13 @@ export function authorEnvironment(parent) {
   return env;
 }
 
+/** W1-T17547 — the static step's head ref, only when one was declared: worker-branch-shape reads $GITHUB_HEAD_REF before
+ *  the current branch, which a detached checkout does not have. Undeclared adds nothing, so an inherited value stands. */
+export function declaredHeadRefEnvironment(publicationIdentity, declaredHeadRef) {
+  const branch = publicationIdentity?.headRef ?? declaredHeadRef?.replace(/^refs\/heads\//, '');
+  return typeof branch === 'string' && branch !== '' ? { GITHUB_HEAD_REF: branch } : {};
+}
+
 export function verifiedSuites(root, suites) {
   return [...new Set(suites)].sort().map((suite) => {
     const path = resolve(root, suite);
@@ -1336,7 +1343,8 @@ export function main(argv, { root = REPO_ROOT, spawn = spawnSync,
                 join(root, 'src/run-task.ts'), 'preflight', '--from', receipt.baseSha,
                 '--summary-file', staticSummaryPath]);
               const censusAnswer = { RMD_AUTHOR_CENSUS_ANSWERED: `${receipt.headSha}:${censusTimeBound ? 'time-bound' : 'ok'}` };
-              const staticResult = runStep('static-preflight', staticCommand.args, staticCommand.file, { ...(staticAdmission.childEnvironment ?? {}), ...censusAnswer }, AUTHOR_STEP_RUNTIME_MS);
+              const staticResult = runStep('static-preflight', staticCommand.args, staticCommand.file, { ...declaredHeadRefEnvironment(receipt.publicationIdentity, values['head-ref']),
+                ...(staticAdmission.childEnvironment ?? {}), ...censusAnswer }, AUTHOR_STEP_RUNTIME_MS);
               staticOk = staticResult.status === 0 && !staticResult.signal && !staticResult.error;
               report('static-preflight', staticResult, staticOk, { priority: staticCommand.priority,
                 ...(staticResult.status === 1 && !staticResult.signal && !staticResult.error ? staticFailureMetadata(staticSummaryPath) : {}) });
