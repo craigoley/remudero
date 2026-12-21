@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import type { Clock } from "#src/lib/clock.js";
-import { runSlowLaneWorker, SLOW_LANE_UNITS_ROW_MS, type SlowLaneMessage } from "#src/lib/read-model-slow-lane.js";
+import { runSlowLaneWorker, SLOW_LANE_UNITS_ROW_MS, type AnalyticsRefresh, type SlowLaneMessage } from "#src/lib/read-model-slow-lane.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 
 function harness() {
@@ -72,5 +72,57 @@ test("W1-T17582 criterion 2: invariant:passes-unchanged — inside one window th
     assert.deepEqual(h.rows(), []);
   } finally {
     h.cleanup();
+  }
+});
+
+test("W1-T17582 criterion 1: background analytics scans are tallied after completion under their instance", async () => {
+  const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}slow-lane-analytics-tally-`));
+  let nowMs = Date.parse("2026-12-20T21:00:00.000Z");
+  let cpuUs = 1_000_000;
+  const clock: Clock = { now: () => nowMs, date: () => new Date(nowMs), iso: () => new Date(nowMs).toISOString() };
+  let onMessage: ((msg: { type?: string; held?: unknown; modes?: unknown; instances?: unknown }) => void) | undefined;
+  const posted: SlowLaneMessage[] = [];
+  let next: (() => void) | undefined;
+  let finishScan!: () => void;
+  const scanGate = new Promise<void>(resolve => { finishScan = resolve; });
+  const refresh: AnalyticsRefresh = async stateDir => {
+    if (stateDir.endsWith("console")) throw new Error("scan failed");
+    await scanGate;
+    return { progress: {} as never, scan: { mode: "full", rotationsRead: 1, rotationsRemaining: 0 } };
+  };
+  const handle = runSlowLaneWorker({ on: (_event, run) => (onMessage = run), postMessage: m => void posted.push(m as SlowLaneMessage) },
+    { analytics: { instances: ["core", "console"].map(name => ({ name, stateDir: join(root, name) })), intervalMs: 20 * 60_000 }, intervalMs: 60_000 },
+    { clock, threadCpuUs: () => cpuUs, analyticsRefresh: refresh,
+      schedule: run => { next = run; return () => void (next = undefined); } });
+  const settle = async (count: number): Promise<void> => {
+    const deadline = Date.now() + 5_000;
+    while (posted.filter(message => message.type === "unit").length < count && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 5));
+    assert.equal(posted.filter(message => message.type === "unit").length, count, "the pass completed");
+  };
+  const rows = () => posted.flatMap(message => message.type === "log" && message.step === "read_model.slow_lane_units" ? [message.extra] : []);
+  try {
+    onMessage?.({ type: "views", modes: { analytics: "serve" } });
+    onMessage?.({ type: "lease", held: true, instances: ["core", "console"] });
+    await settle(1);
+    assert.deepEqual(rows(), [], "the launcher finishing does not report an unfinished scan");
+    nowMs += 30_000;
+    cpuUs += 125_000;
+    finishScan();
+    await new Promise(resolve => setTimeout(resolve, 10));
+    nowMs += SLOW_LANE_UNITS_ROW_MS - 30_000;
+    cpuUs += 125_000;
+    next?.();
+    await settle(2);
+    const row = rows()[0]!;
+    assert.equal(rows().length, 1);
+    assert.equal(row.cpuMs, 250);
+    assert.deepEqual(row.window, [Date.parse("2026-12-20T21:00:00.000Z"), Date.parse("2026-12-20T21:00:00.000Z") + SLOW_LANE_UNITS_ROW_MS]);
+    assert.deepEqual(row.units, [
+      { unit: "analytics", instance: "core", runs: 1, failed: 0, ms: 30_000, cpuMs: 125 },
+      { unit: "analytics", instance: "console", runs: 1, failed: 1, ms: 0, cpuMs: 0 },
+    ]);
+  } finally {
+    handle.stop();
+    rmSync(root, { recursive: true, force: true });
   }
 });

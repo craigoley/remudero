@@ -296,6 +296,8 @@ function analyticsUnit(
   captureOwnership: () => () => boolean,
   refresh: AnalyticsRefresh,
   ownsInstance: (name: string) => boolean,
+  recordWork: (unit: string, instance: string, started: number, cpuAt: number, failed: boolean) => void,
+  threadCpuUs: () => number,
 ): SlowLaneUnit {
   const intervalMs = config.intervalMs ?? ANALYTICS_REFRESH_INTERVAL_MS;
   const timeoutMs = config.timeoutMs ?? ANALYTICS_REFRESH_TIMEOUT_MS;
@@ -311,6 +313,8 @@ function analyticsUnit(
   let running = false;
   const refreshOne = async (instance: { name: string; stateDir: string; repository?: string }, mayPublish: () => boolean): Promise<void> => {
     const started = clock.now();
+    const cpuAt = threadCpuUs();
+    let failed = false;
     nextDue.set(instance.name, started + intervalMs);
     const controller = new AbortController();
     active = controller;
@@ -349,6 +353,7 @@ function analyticsUnit(
       post({ type: "source_snapshot", snapshot: { instance: instance.name, ok: true, asOf: snapshot.asOf!, bodies: analyticsSourceBodies(snapshot, instance.repository) } });
       log("analytics.source_snapshot_built", { instance: instance.name, ms: clock.now() - started, asOf: snapshot.asOf, ...scanFields(result.scan) });
     } catch (error) {
+      failed = true;
       if (!mayPublish()) {
         log("analytics.source_snapshot_withheld", { instance: instance.name, reason: "ownership-changed" });
         return;
@@ -357,6 +362,7 @@ function analyticsUnit(
       post({ type: "source_snapshot", snapshot: { instance: instance.name, ok: false, names: ANALYTICS_SOURCE_NAMES, error: message, atMs: clock.now() } });
       log("analytics.source_snapshot_failed", { instance: instance.name, ms: clock.now() - started, error: message });
     } finally {
+      recordWork("analytics", instance.name, started, cpuAt, failed);
       active = undefined;
       clearTimeout(timer);
       post({ type: "end", work });
@@ -366,6 +372,8 @@ function analyticsUnit(
     const controller = new AbortController();
     active = controller;
     const started = clock.now();
+    const cpuAt = threadCpuUs();
+    let failed = false;
     gardenerDue.set(instance.name, started + intervalMs);
     const timer = setTimeout(() => controller.abort(new Error(`gardener capture exceeded ${timeoutMs} ms`)), timeoutMs);
     const work = { unit: "gardener-spend", instance: instance.name, phase: "capture" };
@@ -379,11 +387,13 @@ function analyticsUnit(
         bodies: [{ name: GARDENER_SPEND_SOURCE_NAME, body: { repository: instance.repository, source } }] } });
       log("gardener.source_snapshot_built", { instance: instance.name, asOf: source.observedAt, ms: clock.now() - started });
     } catch (error) {
+      failed = true;
       if (!mayPublish() || !ownsInstance(instance.name)) return;
       post({ type: "source_snapshot", snapshot: { instance: instance.name, ok: false, names: [GARDENER_SPEND_SOURCE_NAME],
         error: String((error as Error)?.message ?? error), atMs: clock.now() } });
       log("gardener.source_snapshot_failed", { instance: instance.name, ms: clock.now() - started });
     } finally {
+      recordWork("gardener-spend", instance.name, started, cpuAt, failed);
       active = undefined;
       clearTimeout(timer);
       post({ type: "end", work });
@@ -483,11 +493,21 @@ export function runSlowLaneWorker(
   let codeHealthEpoch = 0;
   const post = (message: SlowLaneMessage): void => port.postMessage(message);
   const catalog = createSlowLaneCatalog(data.catalogBridgeVersion === BOARD_CATALOG_WIRE_VERSION, request => port.postMessage(request), clock);
+  const threadCpuUs = opts.threadCpuUs ?? (() => { const used = process.threadCpuUsage(); return used.user + used.system; });
+  const unitTally = new Map<string, { unit: string; instance?: string; runs: number; failed: number; ms: number; cpuUs: number }>();
   const analytics = data.analytics
     ? [analyticsUnit(data.analytics, clock, post, log, () => BUILT_MODES.has(modes[ANALYTICS_VIEW_NAME]), () => {
       const leaseAtStart = leaseEpoch, viewAtStart = analyticsEpoch;
       return () => !stopped && held && leaseEpoch === leaseAtStart && analyticsEpoch === viewAtStart && BUILT_MODES.has(modes[ANALYTICS_VIEW_NAME]);
-    }, opts.analyticsRefresh ?? scanAnalyticsLedger, name => ownedInstances.has(name))]
+    }, opts.analyticsRefresh ?? scanAnalyticsLedger, name => ownedInstances.has(name), (unit, instance, started, cpuAt, failed) => {
+      const key = `${unit}|${instance}`;
+      const tally = unitTally.get(key) ?? { unit, instance, runs: 0, failed: 0, ms: 0, cpuUs: 0 };
+      tally.runs += 1;
+      if (failed) tally.failed += 1;
+      tally.ms += clock.now() - started;
+      tally.cpuUs += Math.max(0, threadCpuUs() - cpuAt);
+      unitTally.set(key, tally);
+    }, threadCpuUs)]
     : [];
   const daily = data.dailyProgress ? [dailyProgressUnit(data.dailyProgress, clock, post, () => leaseEpoch,
     () => !stopped && held, name => ownedInstances.has(name), log)] : [];
@@ -504,8 +524,6 @@ export function runSlowLaneWorker(
   let cancel: () => void = () => {};
   // W1-T17582: each unit's runs, wall and thread CPU over a window, written as one read_model.slow_lane_units row. OBSERVED
   // 2026-12-20: this thread ran 0.171 cores on the Azure host and no row said which unit spent it.
-  const threadCpuUs = opts.threadCpuUs ?? (() => { const used = process.threadCpuUsage(); return used.user + used.system; });
-  const unitTally = new Map<string, { unit: string; instance?: string; runs: number; failed: number; ms: number; cpuUs: number }>();
   let tallyFrom = clock.now();
   let tallyCpuFrom = threadCpuUs();
   const reportUnits = (): void => {
@@ -540,13 +558,15 @@ export function runSlowLaneWorker(
         }
         port.postMessage({ type: "end", work } satisfies SlowLaneMessage);
         const ms = clock.now() - started;
-        const key = `${unit.name}|${unit.instance ?? ""}`;
-        const tally = unitTally.get(key) ?? { unit: unit.name, ...(unit.instance ? { instance: unit.instance } : {}), runs: 0, failed: 0, ms: 0, cpuUs: 0 };
-        tally.runs += 1;
-        if (!ok) tally.failed += 1;
-        tally.ms += ms;
-        tally.cpuUs += Math.max(0, threadCpuUs() - cpuAt);
-        unitTally.set(key, tally);
+        if (unit.name !== "analytics") {
+          const key = `${unit.name}|${unit.instance ?? ""}`;
+          const tally = unitTally.get(key) ?? { unit: unit.name, ...(unit.instance ? { instance: unit.instance } : {}), runs: 0, failed: 0, ms: 0, cpuUs: 0 };
+          tally.runs += 1;
+          if (!ok) tally.failed += 1;
+          tally.ms += ms;
+          tally.cpuUs += Math.max(0, threadCpuUs() - cpuAt);
+          unitTally.set(key, tally);
+        }
         port.postMessage({ type: "unit", unit: unit.name, ok, ms } satisfies SlowLaneMessage);
       }
       running = false;
