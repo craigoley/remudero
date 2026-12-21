@@ -1628,6 +1628,12 @@
       "grepHint": "One actionable human-gate projection, with the Inbox as its front door (W1-T5021)"
     },
     {
+      "path": "docs/recon/kimi-k3-1-pro-canary-ruling.md",
+      "title": "Kimi-K3.1-Pro canary ruling status",
+      "summary": "Checkout observation at `532a509615539537392e323a567d2d4ed4feb93b`; HEAD and the locally",
+      "grepHint": "Kimi-K3.1-Pro canary ruling status"
+    },
+    {
       "path": "docs/recon/light-pass-review-admission-order-and-width.md",
       "title": "Light-pass review admission: order and width (W1-T10992)",
       "summary": "Recon only. This report changes no code, configuration or ledger. Any change it recommends is a separate filing.",
