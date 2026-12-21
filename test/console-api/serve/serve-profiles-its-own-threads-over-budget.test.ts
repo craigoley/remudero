@@ -101,6 +101,77 @@ test("W1-T17589 criterion 2: invariant:a-failed-profile-is-a-row: a worker that 
   assert.ok(calls.includes("NodeWorker.sendMessageToWorker"), "positive control: the worker was asked");
 });
 
+/** A session double whose worker answers its start, then exits mid-profile: its stop is never answered, only detached. */
+function detachingSession(calls: string[]): InspectorSessionLike {
+  const listeners = new Map<string, (m: { params: Record<string, unknown> }) => void>();
+  return {
+    connect: () => calls.push("connect"),
+    disconnect: () => calls.push("disconnect"),
+    on: (event, listener) => void listeners.set(event, listener),
+    post: (method, params, callback) => {
+      calls.push(method);
+      if (method === "NodeWorker.enable") {
+        listeners.get("NodeWorker.attachedToWorker")?.({ params: { sessionId: "s1", workerInfo: { title: "[worker 1] rmd-gone" } } });
+        listeners.get("NodeWorker.attachedToWorker")?.({ params: { sessionId: "s2", workerInfo: { title: "[worker 2] rmd-stays" } } });
+      }
+      if (method === "NodeWorker.sendMessageToWorker") {
+        const { id, method: inner } = JSON.parse(String(params.message)) as { id: number; method: string };
+        const sessionId = String(params.sessionId);
+        queueMicrotask(() => {
+          const receive = listeners.get("NodeWorker.receivedMessageFromWorker")!;
+          receive({ params: { sessionId, message: "not json" } });
+          if (inner === "Profiler.stop" && sessionId === "s1") {
+            listeners.get("NodeWorker.detachedFromWorker")?.({ params: { sessionId } });
+            return;
+          }
+          const result = inner === "Profiler.stop" ? { profile: { nodes: [{ id: 1, callFrame: frame("(root)") }], samples: [], timeDeltas: [] } } : {};
+          receive({ params: { sessionId, message: JSON.stringify({ id, result }) } });
+        });
+      }
+      if (method === "Profiler.stop") return callback(null, { profile: { nodes: [{ id: 1, callFrame: frame("(root)") }], samples: [], timeDeltas: [] } });
+      callback(null, {});
+    },
+  };
+}
+
+test("W1-T17589 criterion 2: invariant:a-failed-profile-is-a-row: a worker that exits mid-profile, its stop never answered, still yields the row with the remaining threads", async () => {
+  const calls: string[] = [];
+  const outcome = await Promise.race([
+    profileOwnThreads({ ms: 1, mainName: "MainThread", session: () => detachingSession(calls), sleep: async () => {} }),
+    new Promise<"hung">((resolve) => setTimeout(() => resolve("hung"), 2_000).unref()),
+  ]);
+  assert.notEqual(outcome, "hung", "the profile ends although the exited worker never answers its stop");
+  const ended = outcome as ThreadProfileOutcome;
+  assert.equal(ended.ok, true);
+  assert.deepEqual(ended.threads.map((t) => t.thread), ["MainThread", "rmd-stays"], "a reply that is not JSON throws nothing into serve");
+  assert.equal(calls.at(-1), "disconnect");
+});
+
+test("W1-T17589 criterion 2: invariant:a-failed-profile-is-a-row: a profile or row write that throws is reported on stderr, never thrown into serve", async () => {
+  const unhandled: unknown[] = [];
+  const onUnhandled = (reason: unknown): void => void unhandled.push(reason);
+  process.on("unhandledRejection", onUnhandled);
+  const write = process.stderr.write;
+  const written: string[] = [];
+  process.stderr.write = ((chunk: string) => { written.push(String(chunk)); return true; }) as typeof process.stderr.write;
+  try {
+    const throwingLog = createThreadProfileResponder("generation", () => { throw new Error("ledger full"); },
+      async () => ({ ok: true, threads: [] }), 1_000);
+    assert.equal(throwingLog("over_budget"), true);
+    const throwingProfile = createThreadProfileResponder("read-model", () => {}, () => { throw new Error("inspector gone"); }, 1_000);
+    assert.equal(throwingProfile("over_budget"), true);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.deepEqual(unhandled, []);
+    assert.match(written.join(""), /serve\.thread_profile: the generation profile row was not written: ledger full/);
+    assert.match(written.join(""), /serve\.thread_profile: the read-model profile row was not written: inspector gone/);
+    assert.equal(throwingLog("over_budget"), true, "a failed run frees the responder for the next ask");
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  } finally {
+    process.stderr.write = write;
+    process.off("unhandledRejection", onUnhandled);
+  }
+});
+
 test("W1-T17589 criterion 1: a responder runs one profile at a time and logs one serve.thread_profile row per run", async () => {
   const rows: Array<{ step: string; extra: Record<string, unknown> }> = [];
   let finish: (outcome: ThreadProfileOutcome) => void = () => {};

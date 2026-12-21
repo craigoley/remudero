@@ -133,8 +133,22 @@ export async function profileOwnThreads(options: ProfileOwnThreadsOptions = {}):
       const info = params.workerInfo as { title?: unknown } | undefined;
       workers.push({ sessionId: String(params.sessionId), title: typeof info?.title === "string" ? info.title : "worker", started: false });
     });
+    live.on("NodeWorker.detachedFromWorker", ({ params }) => {
+      const prefix = `${String(params.sessionId)}:`;
+      for (const [key, waiting] of pending) {
+        if (!key.startsWith(prefix)) continue;
+        pending.delete(key);
+        waiting.reject(new Error("worker detached"));
+      }
+    });
     live.on("NodeWorker.receivedMessageFromWorker", ({ params }) => {
-      const reply = JSON.parse(String(params.message)) as { id?: number; result?: unknown; error?: { message?: string } };
+      let reply: { id?: number; result?: unknown; error?: { message?: string } };
+      try {
+        reply = JSON.parse(String(params.message)) as typeof reply;
+      } catch (_err) {
+        // Carried, not erased: a reply that is not JSON answers no ask; the ask it was meant for fails on its worker's detach.
+        return;
+      }
       const waiting = reply.id === undefined ? undefined : pending.get(`${String(params.sessionId)}:${reply.id}`);
       if (!waiting) return;
       pending.delete(`${String(params.sessionId)}:${reply.id}`);
@@ -146,7 +160,7 @@ export async function profileOwnThreads(options: ProfileOwnThreadsOptions = {}):
       pending.set(`${sessionId}:${id}`, { resolve, reject });
       post("NodeWorker.sendMessageToWorker", { sessionId, message: JSON.stringify({ id, method, params }) }).catch(reject);
     });
-        await post("NodeWorker.enable", { waitForDebuggerOnStart: false });
+    await post("NodeWorker.enable", { waitForDebuggerOnStart: false });
     // The attach events for the workers already running are delivered just after the reply; let them land.
     await sleep(WORKER_ATTACH_SETTLE_MS);
     await post("Profiler.enable");
@@ -201,8 +215,11 @@ export function createThreadProfileResponder(processName: string, log: (step: st
   return (reason) => {
     if (running) return false;
     running = true;
-    void profile({ ms, mainName: "MainThread" })
+    void new Promise<ThreadProfileOutcome>((resolve) => resolve(profile({ ms, mainName: "MainThread" })))
       .then((outcome) => log(SERVE_THREAD_PROFILE_STEP, { reason, ...threadProfileRow(processName, outcome, ms) }))
+      .catch((error: unknown) => {
+        process.stderr.write(`${SERVE_THREAD_PROFILE_STEP}: the ${processName} profile row was not written: ${String((error as Error)?.message ?? error)}\n`);
+      })
       .finally(() => { running = false; });
     return true;
   };
