@@ -1770,18 +1770,21 @@ export interface CiFrictionIssueComment {
   body: string;
 }
 
-/** The escalation issues the release step closes. Both calls THROW (or reject) on a failed read or write. */
+/** The escalation issues the release step updates. Calls throw (or reject) on a failed read or write. */
 export interface CiFrictionEscalationIssues {
+  /** Comments are in thread order (ascending comment ID in GitHub's REST response). */
   listComments: (issueUrl: string) => CiFrictionIssueComment[] | Promise<CiFrictionIssueComment[]>;
+  comment?: (issueUrl: string, body: string) => void | Promise<void>;
   close: (issueUrl: string, comment: string) => void | Promise<void>;
 }
 
 /** A GitHub issue URL: owner, repository and number. */
 export const CI_FRICTION_ISSUE_URL_RE = /^https:\/\/github\.com\/([^/]+)\/([^/]+)\/issues\/(\d+)$/;
+const RELEASE_ACKNOWLEDGEMENT = "Acknowledged by the ci-friction gardener";
 /** The fleet's own comment text, written under whatever login the daemon's token holds. */
-export const CI_FRICTION_FLEET_COMMENT_RE = /^(?:Another escalation observed the same condition \(|Still open as of \S+ \(issue-revalidation garden, |Closed by the ci-friction gardener)/;
+export const CI_FRICTION_FLEET_COMMENT_RE = new RegExp(String.raw`^(?:Another escalation observed the same condition \(|Still open as of \S+ \(issue-revalidation garden, |Closed by the ci-friction gardener|${RELEASE_ACKNOWLEDGEMENT})`);
 
-/** The escalation issues over the awaited `gh` transport: comments read over REST, the close through the
+/** The escalation issues over the awaited `gh` transport: comments read over REST, writes through the
  *  escalation issue gateway ({@link ghIssueGatewayAsync}), the one audited write path. */
 export function ghCiFrictionEscalationIssues(exec: (args: string[]) => Promise<string> = (args) => ghTextAsync(args)): CiFrictionEscalationIssues {
   const parts = (url: string): RegExpExecArray => {
@@ -1796,6 +1799,10 @@ export function ghCiFrictionEscalationIssues(exec: (args: string[]) => Promise<s
         ".[] | {authorLogin: .user.login, authorType: .user.type, authorAssociation: .author_association, createdAt: .created_at, body: .body} | @json"]);
       return out.split("\n").filter((line) => line.trim() !== "").map((line) => JSON.parse(line) as CiFrictionIssueComment);
     },
+    comment: async (url, body) => {
+      const [, owner, repo] = parts(url);
+      await ghIssueGatewayAsync(owner!, repo!, { exec }).comment!(url, body);
+    },
     close: async (url, comment) => {
       const [, owner, repo] = parts(url);
       await ghIssueGatewayAsync(owner!, repo!, { exec }).closeWithComment!(url, comment);
@@ -1803,19 +1810,34 @@ export function ghCiFrictionEscalationIssues(exec: (args: string[]) => Promise<s
   };
 }
 
-/** Whether a person (the owner or a collaborator, never a bot or the fleet's own text) wrote the newest
- *  comment that is not the fleet's. A person mid-conversation keeps the issue open. */
-export function operatorCommentIsNewest(comments: readonly CiFrictionIssueComment[]): boolean {
+/** The newest operator comment when it follows the fleet's newest comment. */
+function newestUnansweredOperatorComment(comments: readonly CiFrictionIssueComment[]): CiFrictionIssueComment | undefined {
   let person = -Infinity;
   let fleet = -Infinity;
-  for (const c of comments) {
+  let personIndex = -1;
+  let fleetIndex = -1;
+  for (const [index, c] of comments.entries()) {
     const at = Date.parse(c.createdAt);
     if (!Number.isFinite(at)) continue;
     const bot = c.authorType.toLowerCase() === "bot" || /\[bot\]$/i.test(c.authorLogin);
-    if (bot || CI_FRICTION_FLEET_COMMENT_RE.test(c.body.trimStart())) fleet = Math.max(fleet, at);
-    else if (["OWNER", "MEMBER", "COLLABORATOR"].includes(c.authorAssociation)) person = Math.max(person, at);
+    if (bot || CI_FRICTION_FLEET_COMMENT_RE.test(c.body.trimStart())) {
+      if (at >= fleet) {
+        fleet = at;
+        fleetIndex = index;
+      }
+    } else if (at >= person && ["OWNER", "MEMBER", "COLLABORATOR"].includes(c.authorAssociation)) {
+      person = at;
+      personIndex = index;
+    }
   }
-  return person > fleet;
+  // A reply can share its acknowledgement's timestamp. GitHub returns the two in comment ID order.
+  if (person > fleet || (person === fleet && personIndex > fleetIndex &&
+    comments[fleetIndex]?.body.trimStart().startsWith(RELEASE_ACKNOWLEDGEMENT))) return comments[personIndex];
+  return undefined;
+}
+
+export function operatorCommentIsNewest(comments: readonly CiFrictionIssueComment[]): boolean {
+  return newestUnansweredOperatorComment(comments) !== undefined;
 }
 
 /** One escalated cause the pass found due for release: its streak, price and the issue to close. */
@@ -1914,8 +1936,9 @@ export function releaseCiFrictionEscalations(input: {
 
 /**
  * Close each due escalation's issue and ledger `remedy_released`, which drops its origins from the escalated set on
- * the next pass. A person's newer comment, an unreadable thread or a failed close keeps it open (`remedy_release_kept`)
- * and the next pass tries again. Never rejects. Returns the causes released.
+ * the next pass. A person's newer comment gets acknowledged and holds the issue for this pass.
+ * An unreadable thread or a failed write keeps it open (`remedy_release_kept`) and the next pass tries again.
+ * Returns the causes released.
  */
 export async function closeCiFrictionReleases(due: readonly CiFrictionDueRelease[], issues: CiFrictionEscalationIssues,
   log: (step: string, extra?: Record<string, unknown>) => void, fresh?: () => Promise<unknown>): Promise<string[]> {
@@ -1932,8 +1955,23 @@ export async function closeCiFrictionReleases(due: readonly CiFrictionDueRelease
         releaseKept(log, d, `the issue's comments are unreadable: ${String((e as Error)?.message ?? e)}`);
         continue;
       }
-      if (operatorCommentIsNewest(comments)) {
-        releaseKept(log, d, "a person commented after the fleet's newest comment");
+      const operator = newestUnansweredOperatorComment(comments);
+      if (operator !== undefined) {
+        if (!issues.comment) {
+          releaseKept(log, d, "a person commented after the fleet's newest comment");
+          continue;
+        }
+        const firstLine = operator.body.split(/[\r\n]/, 1)[0];
+        try {
+          await issues.comment(d.issueUrl, `${RELEASE_ACKNOWLEDGEMENT}.\n\n> ${firstLine}\n\n` +
+            `The cause has decayed below the top ${LADDER_DEPTH}. This page releases at the next pass unless you reply again.`);
+        } catch (e) {
+          // The issue stays open so a later pass can read the thread and try again.
+          releaseKept(log, d, `acknowledging the person's comment failed: ${String((e as Error)?.message ?? e)}`);
+          continue;
+        }
+        log("ci-friction.remedy_release_acknowledged", { cause: d.cause, origins: d.origins, rank: d.rank,
+          minutes: d.minutes, below_since: d.since, issue_url: d.issueUrl, citation: d.citation });
         continue;
       }
       try {
