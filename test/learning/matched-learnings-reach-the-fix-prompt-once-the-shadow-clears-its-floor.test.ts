@@ -172,6 +172,7 @@ test("W1-T14139 criterion 5: task-keyed quarter remains withheld and eval-card r
   assert.match(first.fields.injection_reason, /waiting for a later round/);
   const protocolText = readFileSync(join(f.repo.dir, "state", "fix-learnings-protocol.json"), "utf8");
   const trial = f.protocol();
+  assert.equal(trial.preRegisteredAt, new Date(f.now - 2000).toISOString());
   assert.equal(trial.randomizationUnit, "task");
   assert.deepEqual(trial.plannedAllocation, { offered: 0.75, withheld: 0.25 });
   assert.equal(trial.registeredProtocolHash, protocolHash(trial.protocolText!));

@@ -6,7 +6,7 @@ import { DEFAULT_KNOWLEDGE_BUDGET_CHARS, loadLayeredLearningsForTaskFiles, proje
 import { protocolHash, twoProportionSampleSize, type EvalCardTrial } from "./eval-card.js";
 import { updateProposalRegistry } from "./inbox.js";
 import { createLedgerRotationMemo, readLedgerUnionRecordsMemoized } from "./ledger-union.js";
-import { systemClock } from "./clock.js";
+import { fixedClock, systemClock } from "./clock.js";
 import { writeAtomic } from "./fs-race-safe.js";
 import type { FixEvidence } from "./prompt-render.js";
 import type { CiFailure } from "./sweep.js";
@@ -160,7 +160,7 @@ export function summarizeFixLearningsInjection(rows: readonly Row[], nowMs: numb
 function registerProtocol(stateDir: string, nowMs: number): EvalCardTrial {
   const path = join(stateDir, "fix-learnings-protocol.json");
   const trial: EvalCardTrial = { trialId: EPOCH, kind: "ab", protocolText: PROTOCOL_TEXT,
-    preRegisteredAt: new Date(nowMs).toISOString(), registeredProtocolHash: protocolHash(PROTOCOL_TEXT),
+    preRegisteredAt: fixedClock(nowMs).iso(), registeredProtocolHash: protocolHash(PROTOCOL_TEXT),
     estimand: ESTIMAND, randomizationUnit: "task", plannedAllocation: { offered: 0.75, withheld: 0.25 },
     power: { baselineRate: 0.5, minimumDetectableEffect: 0.10, alpha: 0.05, power: 0.8 } };
   mkdirSync(stateDir, { recursive: true });
