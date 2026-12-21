@@ -97,10 +97,11 @@ test("an open backlog decision defers the same async proposal despite a new evid
   const first = backlogInventory(f.sources).candidates[0]!;
   assert.ok(first, "a positive candidate proves this is not an empty inventory");
   const decision = first.disposition.kind === "band" ? `band ${first.disposition.band}` : first.disposition.retirement;
-  f.setRows(hits(1, T0 - 48 * HOUR));
+  // W1-T17208: evidence counts two days, so the new row sits in the previous day, not beyond the window.
+  f.setRows(hits(1, T0 - 30 * HOUR));
   const changed = backlogInventory(f.sources).candidates[0]!;
   assert.notEqual(changed.evidence.signature, first.evidence.signature);
-  assert.deepEqual(changed.disposition, first.disposition, "older evidence changes the hash, not the decision");
+  assert.deepEqual(changed.disposition, first.disposition, "previous-day evidence changes the hash, not the decision");
   let open = [{ target: ID, decision, prNumber: 14156, headSha: "a".repeat(40) }];
   const events: Array<{ step: string; extra: unknown }> = [];
   // The pass seeds its class draw from deps.clock (rng = seed ?? clock.now()) and keys its cheap

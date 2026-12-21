@@ -35,6 +35,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { performance } from "node:perf_hooks";
 import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
 import { parse, type AnyNode, type CallExpression, type Expression, type Super } from "acorn";
 import { loadConfig, type Config } from "../../lib/config.js";
 import { prepareGithubEvidenceBlock } from "../../lib/github-evidence.js";
@@ -59,7 +60,7 @@ import { appendLedger, isSpawnInfraBlockedError, LEDGER_COST_TAG_INFRA } from ".
 import { prUrlKey } from "../../lib/ledger-carry.js";
 import { ledgerRowsFor } from "../../lib/ledger-union.js";
 import { setDanglingRefRepairLog } from "../../lib/git-fetch-retry.js";
-import { systemClock } from "../../lib/clock.js";
+import { systemClock, type Clock } from "../../lib/clock.js";
 import { buildFixSelfCheckPrompt, decideFixSelfCheck, fixSelfCheckUnclearedLines, metCriteriaForFix, readSelfCheckBound, runBoundedFixSelfCheck, selfCheckBoundFields, selfCheckStalled, type FixSelfCheckDecision, type FixSelfCheckRunArgs, type FixSelfCheckRunResult } from "../../lib/fix-self-check.js";
 import { observeFeedbackInputs, type AdmissionObserver } from "../../lib/contributor-admission.js";
 import { observeContributorAdmission } from "../../lib/arm-auto-merge.js";
@@ -68,14 +69,20 @@ import { fixLaneBenchmarkWork } from "../../lib/benchmark-run.js";
 import { captureCiRemedyComponent, EXPECTATION_REWRITE, readExpectationRewriteRefusal, recordCiRemedyExecution, skipBaseInheritedRound,
   testSourceAsJs, typeScriptReadMode, type TypeScriptReadMode, upsertCiRemedyRoundComment, type CiRemedyExecution } from "../../lib/ci-remedy-execution.js";
 import { loadPlan, loadPlanAtRefAsync, visibleCriteria, type AcceptanceCriterion, type Plan } from "../../lib/plan.js";
-import { loadMounts, mountsPath, type Mount } from "../../lib/mounts.js";
-import { codexCapabilityBelow, codexCapabilityForRequestedModel } from "../../lib/worker-provider.js";
+import { loadMounts, mountsPath, resolveClaudeModelAlias, type Mount } from "../../lib/mounts.js";
+import { codexCapabilityBelow, codexCapabilityForRequestedModel, spawnCodexWorker, spawnOpenWeightWorker,
+  type ProviderCapacity } from "../../lib/worker-provider.js";
+import { readClaudeModelHealth, resolveClaudeModelHealth } from "../../lib/claude-model-health.js";
+import { assertLiveSpawnAllowed } from "../../lib/spawn-guard.js";
+import { readFileIfExists } from "../../lib/fs-race-safe.js";
+import { FIX_PROMPT_LESSON_ASSIGNMENT, FIX_PROMPT_LESSON_FILE, fixPromptLessonArm, fixPromptLessonForRound,
+  parseFixPromptLessonState, promptWithFixLesson } from "../../lib/experiment-promotion.js";
 import { FIX_MODE_RED_SOURCE, fixArmEvidence, fixRedKindOf, fixStoodAsideContextFields, fixRoutingWeights, invalidateFixRoutingEvidence, readFixRoutingRows, type FixLearnedArms, type FixRoutingContext } from "../../lib/fix-routing-learner.js";
 import { currentStallDepth, economicsGaps, economicsRedSet, fixRoundEconomics, roundEconomicsFields, shadowRowsOfPr } from "../../lib/fix-round-economics.js";
 import { loadInjectableSkills, observeSkillSelection, renderSkillsPart, SKILL_FIX_TASK_TYPE, SKILL_WITHHOLDING_SHARE, skillWithheldUnderRetirement, stagedSkillRetirements } from "../../lib/skill-workshop.js";
 import { SKILL_ARM_EPOCH, TASK_ARM_UNIT, taskArmWithheld } from "../../lib/task-arm.js";
 import { DEFAULT_KNOWLEDGE_BUDGET_CHARS } from "../../lib/learnings.js";
-import { fixLearningsRoundsToGreen, fixLearningsShadowFields, type FixLearningsRound } from "../../lib/fix-learnings-shadow.js";
+import { fixLearningsInjection, fixLearningsRoundsToGreen, type FixLearningsRound } from "../../lib/fix-learnings-shadow.js";
 import { recognizeChangesetClaims, acceptanceAuthorTimeCheck, acceptanceBlockRegion, extractTaskTrailerId, parseAcceptanceBlock, bodyProofSetDivergence, reviewLedgerKeyFor, UNFILED_RUN_SENTINEL, reviewInputDigest, reviewLedgerReasons, resolvePlanCriteriaAtHeadAsync, type CriterionVerdict } from "../../lib/review.js";
 import { repairedProofsAreSafeToPush, diagnoseUnrunnableProofs, renderBodyDefects } from "../../lib/body-repair.js";
 import { recordHeadProviderAfterPush } from "../../lib/review-provider-provenance.js";
@@ -2820,6 +2827,87 @@ export function fixPromptTemplate(evidence: FixEvidence, harnessCommits: boolean
   const placeholder = FIX_TEMPLATE_EVIDENCE[deriveFixMode(evidence)];
   return placeholder === undefined ? undefined : renderFixPrompt({ harnessCommits, round: 1, branch: "${BRANCH}",
     task: { id: "${TASK_ID}", title: "${TASK_TITLE}", files: ["${TASK_FILE}"] }, evidence: placeholder });
+}
+
+/** Route the lesson using the adapter's model, with the existing worker routing and launch guards. */
+export function fixPromptLessonWorkerArgs(args: SpawnWorkerArgs, context: {
+  stateDir: string; repo: string; roundId: string; clock?: Clock;
+  log: (step: string, fields: Record<string, unknown>) => void;
+}): SpawnWorkerArgs {
+  const taskId = args.taskId;
+  if (!taskId) return args;
+  let lessons;
+  try {
+    lessons = parseFixPromptLessonState(readFileIfExists(join(context.stateDir, FIX_PROMPT_LESSON_FILE))).lessons;
+  } catch (error) {
+    context.log(FIX_PROMPT_LESSON_ASSIGNMENT, { round_id: context.roundId, reason: String(error) });
+    return args;
+  }
+  const clock = context.clock ?? systemClock;
+  const repoLessons = lessons.filter(({ promotion }) => promotion.scope.repo === context.repo &&
+    (promotion.state === "promoted" || (["canary", "observing"].includes(promotion.state) && promotion.expiresAt > clock.iso())));
+  if (!repoLessons.length) return args;
+
+  const routing = args.providerRouting;
+  const launchPrompt = (prompt: string, model: string | undefined): string => {
+    const at = clock.iso();
+    const lesson = model && fixPromptLessonForRound(repoLessons, context.repo, model, taskId, at);
+    if (!lesson) return prompt;
+    try {
+      context.log(FIX_PROMPT_LESSON_ASSIGNMENT, { round_id: context.roundId, task_id: taskId, model,
+        protocol_hash: lesson.protocolHash, arm: fixPromptLessonArm(lesson, taskId) });
+    } catch (error) {
+      process.stderr.write(`fix prompt lesson assignment could not be recorded: ${String(error)}\n`);
+      return prompt;
+    }
+    return promptWithFixLesson(prompt, lesson, taskId);
+  };
+
+  let claudeModel: string | undefined;
+  const readClaudeHealth = async () => {
+    let mounts;
+    try { mounts = loadMounts(mountsPath(args.cwd)); }
+    catch (error) {
+      // The worker uses the installed table if its worktree has no readable table.
+      try { mounts = loadMounts(mountsPath(fileURLToPath(new URL("../../../", import.meta.url)))); }
+      catch (installedError) { throw new Error("fix prompt lesson could not read the routing table", { cause: [error, installedError] }); }
+    }
+    const { capabilities } = mounts;
+    const reading = routing?.readClaudeHealth ? await routing.readClaudeHealth()
+      : args.queryFn || !capabilities ? { degradedModels: [], source: "unknown" as const }
+        : await readClaudeModelHealth(capabilities, { now: routing?.now });
+    const route = resolveClaudeModelHealth(args.model, capabilities, reading);
+    claudeModel = route.routedModel && resolveClaudeModelAlias(route.routedModel, capabilities);
+    return reading;
+  };
+  return {
+    ...args,
+    // Claude's health resolver runs before the provider-only renderer. Reuse its exact reading.
+    promptFor: route => {
+      const prompt = args.promptFor?.(route) ?? args.prompt;
+      return route.provider === "claude" ? launchPrompt(prompt, claudeModel) : prompt;
+    },
+    providerRouting: {
+      ...routing,
+      readClaudeHealth,
+      spawnCodex: (request, config, selection) => {
+        if (routing?.spawnCodex === undefined) assertLiveSpawnAllowed(`spawnCodexWorker for task ${taskId}`);
+        const decision = (selection as ProviderCapacity | undefined)?.modelDecision;
+        // A balanced low/medium seat can be redrawn inside the Codex adapter after this hook.
+        const mayRedraw = decision?.requestedCapability === "balanced" &&
+          (selection?.effort === "low" || selection?.effort === "medium") && decision.requestedEffort === selection.effort &&
+          !decision.capabilityFallbackReason && !decision.preferredModel && !decision.switchback &&
+          config.workerProviders?.codexModel === undefined && config.workerProviders?.codexModels?.balanced === undefined;
+        const model = mayRedraw ? undefined : selection?.model ?? config.workerProviders?.codexModel;
+        return (routing?.spawnCodex ?? spawnCodexWorker)({ ...request, prompt: launchPrompt(request.prompt, model) }, config, selection);
+      },
+      spawnOpenWeight: (request, config, selection) => {
+        if (routing?.spawnOpenWeight === undefined) assertLiveSpawnAllowed(`spawnOpenWeightWorker for task ${taskId}`);
+        return (routing?.spawnOpenWeight ?? spawnOpenWeightWorker)(
+          { ...request, prompt: launchPrompt(request.prompt, selection.model) }, config, selection);
+      },
+    },
+  };
 }
 
 /** FixMode's named members: its `(string & {})` escape hatch is not one. */
@@ -6010,6 +6098,10 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     githubEvidenceBlock ??= await prepareGithubEvidenceBlock(opts.task,
       { repo: `${opts.reviewBase.owner}/${opts.reviewBase.repo}` }, deps.log);
     if (conversation === undefined && !noConversationReader) await readGateConversation();
+    const fixSkillsPart = renderSkillsPart(fixSkillSelection.selected);
+    const fixLearnings = await fixLearningsInjection({ taskId: opts.taskId, config: opts.config,
+      repo: opts.reviewBase.repo, failures: priorCiFailures ?? [], review: evidence.review,
+      worktreePath: opts.worktreePath, skillsPart: fixSkillsPart, protocolInGitMetadata: true });
     const prompt = [
       renderFixPrompt({
         harnessCommits: fixHarnessOwnsGit,
@@ -6020,7 +6112,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         evidence,
         ...(noConversationReader ? {} : { ownerInstructions: conversation && "instructions" in conversation ? conversation.instructions : [] }),
         scopeRetryPaths,
-        skillsPart: renderSkillsPart(fixSkillSelection.selected),
+        skillsPart: [fixSkillsPart, fixLearnings.text].filter(Boolean).join("\n\n"),
         // W1-T2607: the SAME baseline captured above (before this invocation's first strike) that
         // fixRungScopeStandDownReason's pre-strike gate already exempts — so the worker is told
         // which of its own branch's out-of-scope paths are inherited, not re-derived a second way.
@@ -6160,9 +6252,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     const shadowRound: FixLearningsRound = { run_id: opts.runId, task_id: opts.taskId, pr_number: prNumber,
       pr_url: opts.prUrl, round_id: roundId, attempt, round, head_sha: null };
     // W1-T14138: only the reds THIS round's prompt carries.
-    const recordFixLearningsShadow = () => deps.log("fix.learnings_shadow", fixLearningsShadowFields(shadowRound, {
-      config: opts.config, repo: opts.reviewBase.repo, failures: priorCiFailures ?? [], review: evidence.review,
-    }));
+    const recordFixLearningsShadow = () => deps.log("fix.learnings_shadow", { ...shadowRound, ...fixLearnings.fields });
     const recordFixLearningsOutcome = (outcome: "green" | "red" | "no_push", pushedHeadSha?: string) =>
       deps.log("fix.learnings_outcome", { ...shadowRound, outcome, pushed_head_sha: pushedHeadSha,
         ...(outcome === "green" ? { rounds_to_green: fixLearningsRoundsToGreen(
@@ -6304,7 +6394,9 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     const pushedByThisRound = (sha: string | undefined): boolean => sha !== undefined && sha !== roundStartHeadSha;
     recordFixLearningsShadow(); // W1-T14138: only now is this iteration a worker round (no adopt, supersede or up-to-date)
     const fixRoundStartedAtMs = systemClock.now();
-    const fixReceipt = host.fixWorkerReceipt(deps.spawn, deps.log, host.fixWorkerRunId(opts.runId, `fix${attempt}`, fixRoundStartedAtMs), fixLaneBenchmarkWork(opts.task, deps.ledgerPath),
+    const fixReceipt = host.fixWorkerReceipt((args) => deps.spawn(fixPromptLessonWorkerArgs(args, {
+      stateDir: dirname(deps.ledgerPath), repo: `${opts.reviewBase.owner}/${opts.reviewBase.repo}`, roundId, log: deps.log,
+    })), deps.log, host.fixWorkerRunId(opts.runId, `fix${attempt}`, fixRoundStartedAtMs), fixLaneBenchmarkWork(opts.task, deps.ledgerPath),
       { prUrl: opts.prUrl, roundId }, { root: opts.config.root }, remedyExecution);
     let fixResult: WorkerResult;
     // W1-T1219: the spawn's elapsed ms on the SUCCESS path, the field `fix.spawn_abandoned` carries
