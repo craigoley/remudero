@@ -3639,6 +3639,9 @@ export async function runReview(host: ReviewCommandHost, args: {
         `\n\nAdd the missing work (or escalate). Do NOT edit the acceptance criteria to match the diff.`,
     );
   }
+  // The standing-FAIL lookup reads a writer's input digest only from a comment that opens as a failure. Without this lead
+  // an advisory section came first, so a body edit that added the criteria never counted as a new input.
+  if (verdict.state === "failure" && verdict.failedOnlyForNoCriteria) parts.push(`**remudero-review=failure** — ${verdict.summary}`);
   if (rubricSection) parts.push(rubricSection);
   if (scopeSection) parts.push(scopeSection);
   if (unwiredSection) parts.push(unwiredSection);

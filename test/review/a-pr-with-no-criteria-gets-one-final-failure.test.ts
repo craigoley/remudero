@@ -12,9 +12,10 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import type { Config } from "#src/lib/config.js";
 import type { ReviewCommandHost } from "#src/cli/commands/review.js";
-import { runReview } from "#src/cli/commands/review.js";
+import { passDisputesStandingFailure, runReview, standingReviewFailureFromHistory } from "#src/cli/commands/review.js";
 import { appendLedger } from "#src/lib/ledger.js";
 import { readLedgerLines } from "#src/lib/status.js";
+import { reviewInputDigest } from "#src/lib/review.js";
 import { classifyReviewOutcome, type ReviewReplayInput } from "#src/lib/review-outcome-class.js";
 import { NO_CRITERIA_FAIL_SUMMARY, NO_CRITERIA_REVIEWER_OUTCOME, requiredSemanticRefusal } from "#src/lib/required-semantic-review.js";
 import { ghShim } from "#test/helpers/gh-shim.js";
@@ -149,4 +150,46 @@ test("W1-T14826 criterion 2: a PR with criteria and a plan-only PR keep the outc
   const plan = await drive(t, PLAN_DIFF, "Revise a filing.\n");
   assert.equal(plan.result.reviewerOutcome, "not_attempted_plan_only", plan.result.summary);
   assert.notEqual(plan.result.summary, NO_CRITERIA_FAIL_SUMMARY);
+});
+
+/** A workflow change with no docs update, so an advisory section is posted beside the failure (oley-arcade#185). */
+const WORKFLOW_DIFF = CODE_DIFF.replaceAll("src/lib/widget.ts", ".github/workflows/claude-review.yml");
+const CRITERION = { claim: "The widget is 2.", proof: "grep: widget = 2 in src/lib/widget.ts", met: true, reason: "ran", proof_exec: "executed_pass" as const };
+
+/** Fail `body` for real, then ask whether a full PASS of `nextBody` on the same head and reviewer code is held. */
+async function passAfterFailure(t: TestContext, body: string, nextBody: string) {
+  const { result, calls } = await drive(t, WORKFLOW_DIFF, body);
+  assert.equal(result.state, "failure", result.summary);
+  // The shim logs one line per newline, so a multi-line comment is read back up to its closing writer marker.
+  const log = calls.join("\n");
+  const from = log.indexOf("**", log.indexOf("pulls/706/reviews -X POST"));
+  const posted = log.slice(from, log.indexOf("-->", from) + "-->".length);
+  assert.match(posted, /<!-- remudero-review writer run=R1 /, log);
+  assert.match(posted, /Rubric \(advisory/, "the advisory section that hid the failure is present");
+  const statuses = [{ context: "remudero-review", state: "failure", description: result.summary }];
+  const standing = standingReviewFailureFromHistory(statuses, [{ commit_id: HEAD, submitted_at: "2026-12-21T21:00:00Z", body: posted }], HEAD);
+  assert.ok(standing);
+  const dispute = passDisputesStandingFailure({ state: "success", criteria: [CRITERION] }, HEAD,
+    { runId: "R2", inputDigest: reviewInputDigest(HEAD, nextBody), ...(standing.codeSha ? { codeSha: standing.codeSha } : {}) },
+    { kind: "readable", failures: [], standingFailure: standing } as never);
+  return { posted, standing, dispute };
+}
+
+test("a review that failed only for missing criteria is settled by a fresh PASS on the body that adds them", async t => {
+  const body = "Fixes the widget.\n";
+  const fixed = `${body}\n## Acceptance\n- claim: The widget is 2.\n  proof: "grep: widget = 2 in src/lib/widget.ts"\n`;
+  const settled = await passAfterFailure(t, body, fixed);
+  assert.match(settled.posted, /^\*\*remudero-review=failure\*\*/);
+  assert.equal(settled.standing.runId, "R1");
+  assert.equal(settled.standing.inputDigest, reviewInputDigest(HEAD, body));
+  assert.equal(settled.dispute, undefined);
+  // The same body judged again adds nothing, so its PASS is still held.
+  assert.ok((await passAfterFailure(t, body, body)).dispute);
+});
+
+test("a missing-criteria failure that carried another finding still holds a later PASS", async t => {
+  const body = "This PR is plan-only and touches no src/ files.\n";
+  const held = await passAfterFailure(t, body, `${body}\n## Acceptance\n- claim: The widget is 2.\n  proof: "grep: widget = 2 in src/lib/widget.ts"\n`);
+  assert.doesNotMatch(held.posted, /^\*\*remudero-review=failure\*\*/);
+  assert.ok(held.dispute);
 });

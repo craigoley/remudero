@@ -969,6 +969,9 @@ export interface ReviewVerdict {
   criteria: CriterionVerdict[];
   /** True when the diff adds tests that assert nothing (a global fail signal). */
   testTheater: boolean;
+  /** Present when a missing acceptance contract is the ONLY reason this review failed. Its comment then opens as a
+   *  failure, so a later review can read which input failed. */
+  failedOnlyForNoCriteria?: true;
   /** One-line human summary, safe to use as the commit-status description. */
   summary: string;
   /** True when NOTHING was observed on the PR head while at least one non-`satisfied_by` proof WAS written in the
@@ -7637,9 +7640,9 @@ export function judgeReview(
   const proofCannotEvaluate = verdicts.some((v) => v.proof_exec === "cannot_evaluate");
   const cannotEvaluate = proofCannotEvaluate || reviewerUnavailable !== undefined;
   const planLintRefusal = planOnly ? planLintRefusalText(evidence.planLint) : undefined;
-  const failsWithoutUnknown =
+  // Every finding that fails a review besides a missing acceptance contract. A new structural finding belongs here.
+  const failsBesideNoCriteria =
     planLintRefusal !== undefined ||
-    noCriteria ||
     unmetForState.length > 0 ||
     testTheater ||
     criteriaTampered ||
@@ -7649,6 +7652,7 @@ export function judgeReview(
     refusalContradictions.length > 0 ||
     unprovenancedDecisionsEntries.length > 0 ||
     weakenedUnexplained.length > 0;
+  const failsWithoutUnknown = noCriteria || failsBesideNoCriteria;
   // W1-T4414: an unreadable reservation is never a pass; alone, it is WITHHELD rather than posted.
   const state: ReviewState = cannotEvaluate ? "pending" : failsWithoutUnknown || idOwnershipUnknown ? "failure"
     : inconclusiveLoad ? "pending" : "success";
@@ -7801,6 +7805,7 @@ export function judgeReview(
     taskIdCollisions: idCollisions,
     taskIdOwnership: idOwnership,
     ...(idOwnershipUnknown && !failsWithoutUnknown ? { taskIdOwnershipWithheld: summary } : {}),
+    ...(state === "failure" && noCriteria && !failsBesideNoCriteria && !idOwnershipUnknown ? { failedOnlyForNoCriteria: true as const } : {}),
     unwiredAdvisories,
     reachabilityScanned,
     rewardHackingGap,
