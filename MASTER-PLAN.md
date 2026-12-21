@@ -1,10 +1,10 @@
-# REMUDERO — Master Plan (v3.14 · synced 2026-12-13)
+# REMUDERO — Master Plan (v3.15 · synced 2026-12-19)
 **FOCUS — TASK RECORDS THAT REACH THEIR WORKERS (P68); COMPLETE-SCOPE REPAIRS (P63/P77); RECONCILED CLOSURE AND FAILURE POPULATIONS (P73/P76); MEASUREMENT BEFORE GOAL REMEDIES (P90).**
 
 **Header discipline (v2.17).** Sync date + current focus, nothing else; the sections are the source of
 truth. A retro that re-inflates this header has failed the HARNESS-COMPRESSION bar.
 
-**Retro ledger — R1–R126 folded by R113–R127.** The SHIPPED log retains cycle ids, dates and PR evidence;
+**Retro ledger — R1–R127 folded by R113–R128.** The SHIPPED log retains cycle ids, dates and PR evidence;
 git retains the per-cycle arguments. R1–R18 seeded calibration and proposal governance. R19–R43
 established the mount freeze, corpus/ownership checks and post-merge reality checks. R44–R58 exposed
 failure/merge joins, credit idempotency and unreachable remedies; the live ranking was retired.
@@ -122,13 +122,29 @@ this block — a generator has no authority over WHY.
 - **ci-gate REQUIRED checks**: 29 — ci, lint-plan, depcruise, containment-probe, coverage-ratchet, mutation-ratchet, jscpd-gate, claims, learnings-budget-ratchet, commitlint, rule-checks, api-client-drift, no-hand-rolled-fetch, prompt-surface-gate, License Review, leak-grep, assertion-discrimination, task-id-existence, acceptance-author-gate, head-identity-gate, proof-discrimination, unwired-gate, comment-load-ratchet, source-size, coverage-session-blanking, baseline-monotonic, test-slow, flake-screen, workflow-guard-mutation — source: `REQUIRED` (.github/workflows/ci-gate.yml, job `ci-gate`)
 <!-- CAPABILITY SNAPSHOT:END -->
 
-★ **CURRENT R127 (RETRO-1797198219870, 2026-12-13): 40 OBSERVED RUNS, 20 OWNERSHIP-ASSERTED SHIPS, 19 OF THEM NEW; R126'S PLAN-SYNC AND NINE TASK MERGES FOUND ONLY IN GIT.** Verdicts read `incomplete`×12, `merged`×12, `handed_off`×9, `blocked`×2, `failed`×2, `no_pr`×2 and `blocked_inflight`×1. All 20 ships are ledger-credit rescues observed `handed_off`, while the census prints `merged`×12 and `handed_off`×9 (**P73**). 1 of 20 union pairs repeats R126's entry (#22147) after R126's 5 of 8; its credit row is dated 05:30Z for a 05:03Z merge, so the key is still absent (**P70**, DR-18(i)). R126's plan-sync [#22157](https://github.com/craigoley/remudero/pull/22157) merged under the orientation-regeneration subject and is in neither list, the ninth in a row (**P69/P86**). Git carries 28 task ids in merge subjects over the window and the gather credits 19, so the 40-run scope reads a lane and no fleet ship count is published (DR-25, **P65**).
+**Restart drain and direct-merge overlap (2026-12-20, W1-T12462)**
 
-★ **CURRENT NET STATE: WS-0 and WS-1 remain shipped; R127 reports a clean open-queue plan-health sweep, and `plan/proposals.d/` holds 59 records (53 open); R127 minted none.** Coherence reads 190 disagreements over 5,350 shards and 269 monolith records, identical a fifth cycle; no writer PR is named (**P83/P85**). SHIPS-UNWIRED finds no unreached named capability, but it only reaches symbols the plan names. Plan-state truth is **UNEXAMINED** a fourteenth time on 4 phrase-bearing lines (**P87**). No replay ran. Containment and isolation each read 0 fires over fourteen quiet markers, and the gather calls both retirement candidates. Read out of band (DR-4), the ledger shows W1-T15347 and W1-T15143 `failed` at stage `preflight.containment` at 09:26–09:27Z on one host, because `git init -q` failed and a codex spawn returned no pid. The probe did not execute, the gather counts neither as a guard fire nor an infrastructure event, and the zero is not a retirement reading (**P52/P48**, DR-19). The two `blocked` runs (wt-sbx-25, wt-sbx-26) correctly stand down on open needs-human escalations (remudero-ops #4085, #4130); wt-sbx-26's harvest asks for a reviewed harness sandbox profile no sandbox worker can write (**P77**). `blocked_inflight`×1 (W1-T16860) is the dedup claim refusal. MAST maps `verification`×2 and `inter-agent`×1 (both ±0), while `blocked`×2, `failed`×2, `handed_off`×9 and `incomplete`×12 stay unmapped (**P42/P76**). Failed-review mining finds no recurring reason; W1-T14053, one of P93's two members, merged out of band as #22135. The goal section prints its heading and no goal, an empty that does not say which empty it is (**P48/P90**). No infrastructure event or degraded-success signal was supplied; one skill draft cleared the floor. LEARNINGS reads 80 with 0 added. Ratification reads 32 approved / 0 reframed over 119,710 rows since 2026-12-11T05:26Z, with 714,243 older rows dropped by the read budget (**P48/P54**). D-10's lifetime count returns to 26 runs (7,904 killed / 1,014 survived) after R126's 5, with no FAILURE conclusion; a lifetime total that moves with the read budget is a window reading (**P54/P73**). Six recon/diagnose runs report their task record absent (W1-T15575, W1-T15293, W1-T16076 twice, W1-T13722, W1-T16778; **P68**), and W1-T13723 asks for a write-enabled session to save its deliverable (**P77**).
+- **Open pull requests.** GitHub REST listed 15 open PRs at 22:26 UTC. Their changed-file lists
+  and source patches showed no edit to `restartDrainInventory`. Head `8210db2fac` overlaps the
+  direct-merge path by changing how `runSweepLightPassCore` records why an eligible plan PR
+  did not get a direct-merge attempt. [PR #22969 files](https://github.com/craigoley/remudero/pull/22969/files)
+- **Published branches.** `git ls-remote --heads origin` listed 116 heads besides main
+  (`3cee9cb6bb`). Local merge-base diffs covered 113 heads, and GitHub REST compare covered
+  the updated #22976 head (`01a5d07da5`), which changed author preflight and its test.
+  The 114 comparable heads showed no edit to the inventory. Direct-merge overlap included
+  #22969's branch, `claude/project-thread-86dd6b` (`8f2d5c88d8`), which adds a task-hold check
+  at the merge write, and `run-W1-T17015-1797374202862` (`3e23f01d65`), which changes how
+  direct-merge refresh receipts are retained for plan merge safety.
+- **Unknown.** Overlap for `heartbeat` and `heartbeat-azure` remains unknown. GitHub REST
+  compare found no common ancestor with main for either published tip.
 
-G-17's **historical** Architect share is 34 rows / $3.91 notional API-equivalent: 3.7% of 264 rows / $104.91, over 2026-12-12T12:15Z → 12-13T21:30Z, a window that starts where R126's did and so contains it (**P54**). Retro prices 1 row ($1.88, `claude-opus-5-5`), while calibration's retro row prints $0.000 over 2 runs (**P72**); `inbox_draft` carries 27 / $1.52 (`haiku`×10, `gpt-6-luna`×7, `gpt-oss-120b`×6, `sonnet`×4), triage 6 / $0.51 (`gpt-6.2-sol`×6), and plan 0. Implement prices 56 verdict rows at $48.28 (`sonnet`×26, `gpt-6.2-sol`×17, `gpt-6.1-sol`×11, `opus`×2; 9 via run join) against calibration's 17 implement runs at $12.507 (**P73**). Reviewer rows are 174 / $52.72 (`gpt-6.1-sol`×90, `sonnet`×84), more than the implement lane. The share measures neither authoring quality nor ratification authority, and `assertArchitectAboveWorker` and the mount tiers keep their contract.
+★ **CURRENT R128 (RETRO-1797656264383, 2026-12-19): 40 OBSERVED RUNS, 26 OWNERSHIP-ASSERTED SHIPS, ALL NEW; THE GATHER READS ONE DAY OF A 5.4-DAY WINDOW, AND R127'S PLAN-SYNC IS FOUND ONLY IN GIT.** Verdicts read `handed_off`×14, `incomplete`×12, `merged`×7, `failed`×4, `no_pr`×2 and `blocked_git_fetch`×1. Seven ships are ledger-credit rescues observed `handed_off` and nineteen are GitHub-derived gate-side merges (sixteen observed `handed_off`, three `incomplete`); the census's `merged`×7 are the seven rescues, not seven runs that recorded their own merge (**P47/P73**). None of the 26 repeats R127's entry, so the idempotency key is untested this cycle, not repaired (**P70**, DR-18(i)). The marker is 2026-12-13T17:51Z but the readable corpus starts 2026-12-18T07:53Z: git carries 472 task-subjected merges since the marker, 415 of them before the corpus starts, and the union credits 26 of the 57 after it, so no fleet ship count is published (**P54/P65**, DR-25). R127's plan-sync [#22211](https://github.com/craigoley/remudero/pull/22211) merged under the orientation-regeneration subject and is in neither list, the tenth in a row (**P69/P86**).
 
-★ **CURRENT CALIBRATION:** implement has 17 runs / 8 merged at $0.736 and 1.118 turns per run ($12.507 total); recon reads 9 / 3 ($0.367, 1.222 turns) and diagnose 2 / 1 ($0.625, 1.5 turns). The turn column fell from R126's 24.278 to 1.118 with no writer change named, so it is not a re-basing input (**P72**, DR-18(i)). Class `docs` reaches 9 runs / 4 merged (44%) at $0.505, above floor 5 for the first time, but its $4.548 total equals recon plus diagnose ($3.299 + $1.249) and its 4 merges equal theirs (3 + 1). The docs population is the read-only lanes, not docs-authoring implement work, so the routing discount is still unmeasured (**P72**, DR-21). `src` holds 16 / 8 (50%) at $0.782 and 1.188 turns ($12.507, the implement total exactly; 155,950 output tokens, 2.375 turns / 19,494 tokens per merge). Class runs (25) are three fewer than the 28 priced type runs (**P72**). Closure prints src 14 of 17 attempts (0.824) at $0.893 per merge over an open stock of 859, and docs 5 of 16 (0.313) at $1.251 beside the class table's 4 of 9 (**P73**). Design, plan-lint and retro are REFUSED below floor 5, and triage reads 0 of 12. Weekly burn is opus 9 runs / 243 turns / 55.9% and sonnet 46 / 192 / 44.1%, with 33 runs unresolved at zero turns (**P72**). Dollars are notional, never weekly-limit burn or billed spend; no routing change follows.
+★ **CURRENT NET STATE: WS-0 and WS-1 remain shipped; R128 reports a clean open-queue plan-health sweep, and `plan/proposals.d/` holds 59 records (53 open); R128 minted none, and no open record's falsifier artifact has landed.** Coherence reads 190 disagreements over 5,350 shards and 269 monolith records, identical a sixth cycle; no writer PR is named (**P83/P85**). SHIPS-UNWIRED finds no unreached named capability, but it only reaches symbols the plan names. Plan-state truth is **UNEXAMINED** a fifteenth time on 4 phrase-bearing lines (**P87**). No replay ran. Containment and isolation read 0 fires over fifteen markers and the gather again calls both retirement candidates, but read out of band (DR-4) W1-T17414's run ended `failed` at `preflight.containment` at 2026-12-19T01:16Z because `git init -q` failed, the non-execution R127 found twice; the probe did not run, so the zero is not a retirement reading (**P52/P48**, DR-19). `blocked_git_fetch`×1 (wt-sbx-28) is the dispatch claim refusing after `git push` to the sandbox origin timed out at 300 s on an SSL timeout: a correct fail-closed refusal that the gather prints as an unmapped verdict class while its infrastructure section reads "None" (**P42/P52**). The four `failed` runs are pre-open proof refusals (`base-proof-refused`): W1-T14439 and W1-T16675 pass on both head and base (`executed_stale`, each a non-regression claim) and W1-T17161's `unit test:` title resolves to no test (**P78**), while W1-T16596's test fails on its own head and W1-T15830's file lacks the 31-row count its criterion names, both correct refusals. MAST maps `verification`×2 (±0) and `inter-agent`×0 (−1), while `blocked_git_fetch`×1, `failed`×4, `handed_off`×5 and `incomplete`×9 stay unmapped (**P42/P76**). Failed-review mining finds one recurring category, `wiring`, over 2 tasks: W1-T14479's proof supplies the `taskLookup`/`stateDir` production never has (**P93**'s second cycle), and W1-T14519 exceeded its canonical scope while its remaining forwarding through `src/run-task.ts` lies outside it (**P63**). Three goals (G-ci-redesign, G-model-evidence, G-pr-flow) read `null` after-values with cost incomplete: a measurement gap, not a failed remedy (**P90/P48**). No infrastructure event or degraded-success signal was supplied, and no skill draft cleared the floor. LEARNINGS reads 86 with 6 added. Ratification reads 20 approved / 0 reframed over 148,038 rows since 2026-12-11T17:51Z, with 3,003,069 older rows dropped by the read budget (**P48/P54**). D-10's lifetime count reads 5 runs (1,520 killed / 195 survived) after R127's 26, with no FAILURE conclusion; a lifetime total that moves with the read budget is a window reading (**P54/P73**). Recon harvests again ask for task records the checkout lacks (W1-T16731, W1-T14477, W1-T16916, W1-T15353; **P68**) and for write-enabled sessions to save read-only findings (W1-T17429, W1-T17420; **P77**).
+
+G-17's **historical** Architect share is 25 rows / $1.11 notional API-equivalent: 2.1% of 128 rows / $53.91, over 2026-12-18T07:53Z → 12-19T04:47Z, a window that starts more than four days after R127's ended (**P54**). Retro and plan price 0 rows; `inbox_draft` carries 20 / $0.61 (`gpt-6-luna`×12, `gpt-oss-120b`×3, `haiku`×3, `gpt-5-nano`×2) and triage 5 / $0.51 (`gpt-6.2-sol`×5), while calibration prints triage at $0.000 (**P72**). Implement prices 46 verdict rows at $42.86 (`gpt-6.2-sol`×21, `gpt-6.1-sol`×19, `sonnet`×2, one each `gpt-6-luna`, `haiku` and `opus`, one unattributed) against calibration's 21 implement runs at $27.971 (**P73**). Reviewer rows are 57 / $9.94 (`sonnet`×52, `gpt-6.1-sol`×5). The share measures neither authoring quality nor ratification authority, and `assertArchitectAboveWorker` and the mount tiers keep their contract.
+
+★ **CURRENT CALIBRATION:** implement has 21 runs / 3 merged at $1.332 and 1.238 turns per run ($27.971 total); recon reads 10 / 4 ($0.307, 1.4 turns) and diagnose 2 / 0 ($0.794, 2 turns). Implement's own-verdict merges fell from R127's 8 of 17 to 3 of 21 while the union credits nineteen gate-side merges the type table cannot see, so the column measures the run's verdict, not shipping (**P47/P73**). Class `docs` reads 13 / 5 (39%) at $0.401 and for the first time holds an implement run ($0.547, 1 merge) beside recon plus diagnose (12 runs, $4.661, 4 merges); a population of one leaves the routing discount unmeasured (**P72**, DR-21). `src` holds 18 / 2 (11%) at $1.524 ($27.424; 472,628 output tokens, 2.875 turns / 59,079 tokens per merge). Class runs (31) are two fewer than the 33 priced type runs, both at $0 (**P72**). Closure prints docs 16 of 23 (0.696) at $0.498 and src 10 of 25 (0.4) at $3.587 over an open stock of 859; its 26 merges equal the union while the class table credits 7 (**P73**). Design and plan-lint are REFUSED below floor 5, and triage reads 0 of 10. Weekly burn is opus 14 runs / 69 turns / 55.6%, sonnet 32 / 49 / 39.5% and haiku 2 / 6 / 4.8%, with 10 runs unresolved at zero turns (**P72**). Dollars are notional, never weekly-limit burn or billed spend; no routing change follows.
 
 ★ **WS-1 COMPLETE + L2 LIVE (2026-07-15).** `rmd daemon` drained SBX-T1/T2/T3 unattended
 (#6/#7/#8); the bounded kill-9/restart drill had no duplicate run (W1-T12d, operator-attested).
@@ -290,16 +306,18 @@ hides: the repair is filed by whoever is blocked, not by whoever broke it.
 Shipped arcs, keyed by Remudero-Task (Standing rule 13: the proof is a MERGED PR, not prose).
 Newest first. Cost/turns from the run ledger.
 
-### RETRO-1797198219870 (2026-12-13, R127) — nineteen new task ships after one repeat of R126, every one a ledger-credit rescue observed `handed_off`; R126's plan-sync and nine task merges found only in git
+### RETRO-1797656264383 (2026-12-19, R128) — twenty-six new task ships, seven ledger-credit rescues and nineteen gate-side merges, all on 12-18 → 12-19; R127's plan-sync found only in git, and 415 earlier task merges sit before the readable corpus
 
-The SHIPPED union lists 20 ships and Merged-since-marker 12, PRs #22137–#22181. Set-difference against R126's entry finds **1 repeat** (W1-T16764 #22147, merged 05:03Z before this marker and re-credited by a 05:30Z ledger row; **P70**), so 19 ships are new. The repeat keeps its price but prints 7t after R126's 16t (**P72**). Fourteen of the new ships print 1–2 turns at $0.421–$1.895, so the turn column is not a cost measure (**P72**).
+The SHIPPED union lists 26 ships and Merged-since-marker 7, PRs #22748–#22823. None repeats R127's entry (#22137–#22181), so all 26 are new; no repeat is no test of the idempotency key (**P70**). Twenty-five print 1–2 turns at $0.057–$3.536, and W1-T16959 prints 50 turns at $2.150, so the turn column is not a cost measure (**P72**).
 
-- **New ledger-credit rescues (19):** **W1-T12890** [#22137](https://github.com/craigoley/remudero/pull/22137) · **W1-T15264** [#22138](https://github.com/craigoley/remudero/pull/22138) · **W1-T13405** [#22139](https://github.com/craigoley/remudero/pull/22139) · **W1-T13398** [#22140](https://github.com/craigoley/remudero/pull/22140) · **W1-T13465** [#22141](https://github.com/craigoley/remudero/pull/22141) · **W1-T13525** [#22145](https://github.com/craigoley/remudero/pull/22145) · **W1-T16777** [#22151](https://github.com/craigoley/remudero/pull/22151) · **W1-T15144** [#22160](https://github.com/craigoley/remudero/pull/22160) · **W1-T13819** [#22161](https://github.com/craigoley/remudero/pull/22161) · **W1-T15249** [#22162](https://github.com/craigoley/remudero/pull/22162) · **W1-T13847** [#22163](https://github.com/craigoley/remudero/pull/22163) · **W1-T13800** [#22164](https://github.com/craigoley/remudero/pull/22164) · **W1-T15684** [#22165](https://github.com/craigoley/remudero/pull/22165) · **W1-T14275** [#22168](https://github.com/craigoley/remudero/pull/22168) · **W1-T14257** [#22169](https://github.com/craigoley/remudero/pull/22169) · **W1-T15143** [#22170](https://github.com/craigoley/remudero/pull/22170) · **W1-T14379** [#22172](https://github.com/craigoley/remudero/pull/22172) · **W1-T14560** [#22174](https://github.com/craigoley/remudero/pull/22174) · **W1-T14792** [#22181](https://github.com/craigoley/remudero/pull/22181). The costliest is W1-T13525 at $7.197·104t; git holds the rest of the prices.
-- **Repeat of R126 (1):** **W1-T16764** [#22147](https://github.com/craigoley/remudero/pull/22147), now a ledger-credit rescue after R126 logged it as GitHub-derived.
-- **Found out of band (DR-4; not in the gather):** R126's plan-sync **RETRO-1797141362511** [#22157](https://github.com/craigoley/remudero/pull/22157) merged 2026-12-13T08:39Z under `chore(plan): regenerate docs/ORIENTATION.md`, the ninth in a row (**P69/P86**). Nine merges carrying a task id in their subject are in neither list: W1-T14053 #22135 · W1-T16797 #22150 · W1-T16813 #22154 · W1-T16788 #22155 · W1-T16812 #22156 · W1-T16815 #22175 · W1-T16849 #22184 · W1-T16853 #22186 · W1-T16852 #22188 (**P65**, DR-25).
-- **Credit limits:** sibling runs of W1-T15143 and W1-T14257 are refused for #22170 and #22169 (**P74/P62**); two retro runs' trailers naming #18670 and a triage run's naming #11574 are refused as foreign (**P61/P69/P74**).
+- **Ledger-credit rescues (7, observed `handed_off`):** **W1-T17386** [#22794](https://github.com/craigoley/remudero/pull/22794) · **W1-T17388** [#22793](https://github.com/craigoley/remudero/pull/22793) · **W1-T17389** [#22795](https://github.com/craigoley/remudero/pull/22795) · **W1-T17378** [#22797](https://github.com/craigoley/remudero/pull/22797) · **W1-T14465** [#22798](https://github.com/craigoley/remudero/pull/22798) · **W1-T14480** [#22800](https://github.com/craigoley/remudero/pull/22800) · **W1-T17409** [#22803](https://github.com/craigoley/remudero/pull/22803). The costliest is W1-T14480 at $3.536; git holds the rest of the prices.
+- **GitHub-derived gate-side merges (19; W1-T15613, W1-T16445 and W1-T14469 observed `incomplete`, the rest `handed_off`):** **W1-T17318** [#22748](https://github.com/craigoley/remudero/pull/22748) · **W1-T17314** [#22752](https://github.com/craigoley/remudero/pull/22752) · **W1-T17323** [#22753](https://github.com/craigoley/remudero/pull/22753) · **W1-T15613** [#22758](https://github.com/craigoley/remudero/pull/22758) · **W1-T16445** [#22759](https://github.com/craigoley/remudero/pull/22759) · **W1-T14469** [#22760](https://github.com/craigoley/remudero/pull/22760) · **W1-T17413** [#22804](https://github.com/craigoley/remudero/pull/22804) · **W1-T17408** [#22805](https://github.com/craigoley/remudero/pull/22805) · **W1-T14509** [#22809](https://github.com/craigoley/remudero/pull/22809) · **W1-T17122** [#22810](https://github.com/craigoley/remudero/pull/22810) · **W1-T17410** [#22811](https://github.com/craigoley/remudero/pull/22811) · **W1-T17113** [#22812](https://github.com/craigoley/remudero/pull/22812) · **W1-T14120** [#22813](https://github.com/craigoley/remudero/pull/22813) · **W1-T17414** [#22815](https://github.com/craigoley/remudero/pull/22815) · **W1-T17419** [#22816](https://github.com/craigoley/remudero/pull/22816) · **W1-T16959** [#22817](https://github.com/craigoley/remudero/pull/22817) · **W1-T17424** [#22820](https://github.com/craigoley/remudero/pull/22820) · **W1-T17429** [#22821](https://github.com/craigoley/remudero/pull/22821) · **W1-T17422** [#22823](https://github.com/craigoley/remudero/pull/22823).
+- **Found out of band (DR-4; not in the gather):** R127's plan-sync **RETRO-1797198219870** [#22211](https://github.com/craigoley/remudero/pull/22211) merged 2026-12-13T23:36Z under `chore(plan): regenerate docs/ORIENTATION.md`, the tenth in a row (**P69/P86**). Git carries 472 task-subjected merges since the 2026-12-13T17:51Z marker: 415 land before the gather's readable corpus starts (2026-12-18T07:53Z), and the union credits 26 of the 57 after it (**P54/P65**, DR-25).
+- **Credit limits:** W1-T17414's `failed` run (-1797642888168, `git init -q` at `preflight.containment`) is refused for #22815, which its sibling run -1797648346542 is credited for (**P74/P62**).
 
-### RETRO-1797141362511 … RETRO-1790196348012 (2026-09-23 → 12-13, R126 … R70) — every task ship, plan-sync, triage close and run-less trailered merge each cycle listed — ★ FIFTY-SEVEN ENTRIES FOLDED INTO ONE BY R73–R127
+### RETRO-1797198219870 … RETRO-1790196348012 (2026-09-23 → 12-13, R127 … R70) — every task ship, plan-sync, triage close and run-less trailered merge each cycle listed — ★ FIFTY-EIGHT ENTRIES FOLDED INTO ONE BY R73–R128
+
+R127 (folded by R128 to ids and links; git holds the prices, turns, observed verdicts and credit notes). **R127** logged nineteen new task ships after one repeat of R126 (**P70**), all observed `handed_off`, and found R126's plan-sync **RETRO-1797141362511** [#22157](https://github.com/craigoley/remudero/pull/22157) only in git (**P69/P86**). Ledger-credit rescues: **W1-T12890** [#22137](https://github.com/craigoley/remudero/pull/22137) · **W1-T15264** [#22138](https://github.com/craigoley/remudero/pull/22138) · **W1-T13405** [#22139](https://github.com/craigoley/remudero/pull/22139) · **W1-T13398** [#22140](https://github.com/craigoley/remudero/pull/22140) · **W1-T13465** [#22141](https://github.com/craigoley/remudero/pull/22141) · **W1-T13525** [#22145](https://github.com/craigoley/remudero/pull/22145) · **W1-T16777** [#22151](https://github.com/craigoley/remudero/pull/22151) · **W1-T15144** [#22160](https://github.com/craigoley/remudero/pull/22160) · **W1-T13819** [#22161](https://github.com/craigoley/remudero/pull/22161) · **W1-T15249** [#22162](https://github.com/craigoley/remudero/pull/22162) · **W1-T13847** [#22163](https://github.com/craigoley/remudero/pull/22163) · **W1-T13800** [#22164](https://github.com/craigoley/remudero/pull/22164) · **W1-T15684** [#22165](https://github.com/craigoley/remudero/pull/22165) · **W1-T14275** [#22168](https://github.com/craigoley/remudero/pull/22168) · **W1-T14257** [#22169](https://github.com/craigoley/remudero/pull/22169) · **W1-T15143** [#22170](https://github.com/craigoley/remudero/pull/22170) · **W1-T14379** [#22172](https://github.com/craigoley/remudero/pull/22172) · **W1-T14560** [#22174](https://github.com/craigoley/remudero/pull/22174) · **W1-T14792** [#22181](https://github.com/craigoley/remudero/pull/22181). Repeat of R126: **W1-T16764** [#22147](https://github.com/craigoley/remudero/pull/22147). Task merges in neither list (**P65**): W1-T14053 #22135 · W1-T16797 #22150 · W1-T16813 #22154 · W1-T16788 #22155 · W1-T16812 #22156 · W1-T16815 #22175 · W1-T16849 #22184 · W1-T16853 #22186 · W1-T16852 #22188.
 
 R126 (folded by R127 to ids and links; git holds the prices, turns, observed verdicts and credit notes). **R126** logged three new task ships after five repeats of R125 (**P70**), all observed `handed_off`, and found R125's plan-sync **RETRO-1797107066061** [#22126](https://github.com/craigoley/remudero/pull/22126) only in git (**P69/P86**). Ledger-credit rescues: **W1-T13382** [#22113](https://github.com/craigoley/remudero/pull/22113) · **W1-T16744** [#22134](https://github.com/craigoley/remudero/pull/22134). GitHub-derived gate-side merge: **W1-T16764** [#22147](https://github.com/craigoley/remudero/pull/22147). Task merges in neither list (**P65**): W1-T15703 #22074 · W1-T11164 #22075 · W1-T16666 #22100 · W1-T16732 #22101 · W1-T16733 #22103 · W1-T16758 #22116 · W1-T13946 #22118 · W1-T16784 #22119 · W1-T15152 #22120 · W1-T16785 #22121 · W1-T16786 #22122 · W1-T16787 #22123 · W1-T16747 #22131 · W1-T16791 #22132.
 
@@ -418,95 +436,11 @@ These windows shipped the CI fast lane, the head-resolved review criteria, the f
 - **RETRO-1787778937848 (08-26):** ledger-credited #2987 · #2990 · #2996 · #2964; union-rescued #3001 · #2979 · #2967 · #2986 · #2977; printed-but-uncredited W1-T2304/#2952, paired with a `DAEMON-*` run rather than its merged branch; deepest straddler W1-T2268/#2895; 0 of 8 guard fires carried T2238/#2794's `(numTurns, maxTurns)` pair.
 - **RETRO-1787749880590 (08-26):** ledger-credited T2286/#2913 · T2302/#2940 · T2283/#2930 · T2301/#2929 · T2287/#2912 · T2274/#2910 · T2284/#2941; union-rescued T2291/#2921 · T2294/#2924 · T2282/#2911 · T2281/#2909 · T2275/#2923; printed-but-uncredited T2292/#2926 · T2295/#2931 · T2288/#2946; straddlers T2272/#2905 · T2244/#2828; absent run T2298/#2942.
 
-### RETRO-1787714349337 / RETRO-1787654213224 (2026-08-25 → 08-26) — the evidence under the verdict, the reaper's scope & the ledger's full corpus, then the probe's own budget, the containment anchors & the recon artifact: W1-T2211–W1-T2279 (14 credited then 18 / 27 + 28 in-window merged) — ★ TWO ENTRIES FOLDED TO ONE BY R31, AND THAT FOLD — 42 LINES — FOLDED TO TWELVE BY R52
+### RETRO-1787714349337 … RETRO-1786867677764 (2026-08-16 → 08-26, ten retros) — the rate-limit floor, the pacer spine, the containment storm, the credit surface and the probe's own budget — ★ FIVE ENTRIES FOLDED INTO ONE BY R128 (every PR span and named ship kept; git holds the prices, peaks, turn coverage, credit ratios and storm counts)
 
-★ 92 runs across both, all `implement`/`src`, over ~16.3 h then ~20.6 h. **$360.491** ($3.92/run). Peaks
-**W1-T2257 $12.083/0t** and **W1-T2213 $11.950/0t**. Credit **14 of 27 (52%) with the union rescuing
-NOTHING — the first such cycle in five** — then **18 of 28 (64%), union 20 (71%)**, both hand-verified over
-REST at the marker (DR-4). **★ THE RESIDUE FIRST INVERTED HERE:** $87.114 credited against $101.172
-uncredited, 54% of the window buying no credited ship. Guard-fired blocks **18** then **16**, all
-`outside-cwd-denial` / `turns-exhausted` across ELEVEN tasks each — ONE host storm per cycle, counted once
-(rule 8), with 9-of-11 then 10-of-11 storm-hit tasks merging anyway, so both fold-line readings are
-**UNCOMPUTABLE without TASK H** rather than estimated (P48). Mutation N=0; replay *no run recorded*.
-**★ THE 53 CREDITED, RESCUED AND PRINTED-BUT-UNCREDITED PRs — #2714–#2898 — ARE PRESERVED AS A SPAN,
-their per-task lines DELETED BY R52** (R13's doctrine). **FIVE ships are named because the DARK roster
-still indicts them:** **T2231/#2801** (`dispatchStarted` populated by test fakes only), **T2235/#2786**
-(third review state, `REVIEW_STATE_LABELS` still has no badge), **T2212/#2730** (bounded-retry risk judge,
-still unwired in live dispatch), **T2216/#2765** (`NETWORK_KEYS`/`FILESYSTEM_KEYS` over-strict by one
-level), **T2238/#2794** (the probe's `(numTurns, maxTurns)` pair, TASK N's subject, still 0 guard rows).
-**Its structural finding survives the fold: 0 foreign trailers over ~66 observations** — the count that
-made R25 strike the word — beside ONE correct sibling rejection that cost nothing.
-
-### RETRO-1787578143187 / RETRO-1787502627029 (2026-08-23 → 08-24) — the credit surface, the ratchets' type discipline & the doctor's sweep-liveness arm, then the containment storm, the ledger's declared intent & the push lease: W1-T1207–W1-T2206 (25 credited then 17 / 31 + 31 in-window merged) — ★ TWO ENTRIES FOLDED TO ONE BY R30, AND THAT FOLD — 45 LINES — FOLDED TO TWELVE BY R52
-
-★ 83 runs across both, all `implement`/`src`. **$377.312** ($4.55/run). Peaks **W1-T1227 $15.623/0t**
-and **W1-T1282 $12.059/0t**. Credit **14 of 31 (45%), union 25 (81%)** then **17 of 31 (55%), union the
-SAME 17 — the first cycle in this log's history in which the union rescued NOTHING**, both hand-verified
-over REST at the marker (DR-4; the first forced onto REST by a GraphQL bucket exhausted at 0 of 5000).
-Guard-fired blocks **0** then **23** — ONE host storm, counted once (rule 8). Mutation N=0 in both;
-replay *no run recorded*. **★ THE 53 CREDITED AND RESCUED PRs — #2376–#2710 — ARE PRESERVED AS A SPAN,
-their per-task lines DELETED BY R52** (R13's doctrine). **FIVE ships are named because later cycles still
-depend on or indict them:** **T1281/#2685** made the containment guard NAME its unproven state — the merge
-that broke R27's *constraint is a law of nature* reading; **T2204/#2691** shipped `mainHealthFromRollup`,
-for three cycles the only line SHIPS-UNWIRED returned; **T1214/#2520** shipped `credit-surface-gate` with
-no CI job step, still; **T1263/#2657** shipped a state-citation gate script never wired into CI, still;
-and **T1249/#2612** shipped the bounded promotion judge — the instrument that ended a six-cycle dark leg,
-itself credited to no cycle. **Its two structural findings survive the fold:** the 08-24 fold-line is
-UNCOMPUTABLE without TASK H (18 of 23 guard rows belong to tasks that merged anyway — ONE event, never 18
-readings, rule 8), and five ABSENT RUNS (#2526, #2529, #2532, #2602, #2604) put P51's quarantine list at 52.
-
-### RETRO-1787290856852 / RETRO-1787419805720 (2026-08-21 → 08-22) — the containment storm + attribution spine + review/proof lane, then the fix rung's park/rebase, the sweep's stand-down vocabulary & the doctor's repair arm: W1-T1016–T1209 (29 credited / 40 merged, then 27 / 33) — ★ TWO ENTRIES FOLDED TO ONE BY R30, AND THAT FOLD — THE LONGEST ENTRY LEFT IN THIS TAIL AT 53 LINES — FOLDED TO TWELVE BY R52
-
-★ 95 runs across both, all `implement`/`src`. **$506.935** ($5.34/run). Credit **29 of 40 (73%)** then
-**21 of 33 (64%), union 27 (82%)** — both all-time highs, hand-verified at the marker (DR-4). Peaks
-**W1-T1044 $37.084/0t** then **W1-T1082 $12.323/0t**; three of the second window's merges are
-**STRADDLERS** whose runs and costs sit in NO window's total, the first time this log carried that class.
-Guard-fired blocks **13**, all `outside-cwd-denial` inside a **41-minute band on one host** — **the event
-that minted DR-8** — then 2 `isolation/inherited-functions`. Rejected trailers 22 then 5, **ZERO foreign in
-both, which fired R24-2 and STRUCK the word `foreign`**. Mutation N=0 in both; replay *no run recorded*.
-**★ THE 56 CREDITED PRs — #2265–#2515 — ARE PRESERVED AS A SPAN, their per-task lines DELETED BY R52**
-(R13's doctrine: ids and PR numbers survive a fold, per-task costs and descriptive prose do not; git holds
-them). **FOUR ships are named because later cycles still depend on or indict them:** **T1202/#2515** moved
-harness PR creation off GraphQL `--fill` onto REST, the transport every later hand-verification uses;
-**T1209/#2511** shipped `judgeRepairStall` with no production reader, so `rmd doctor` still prints
-`repair-stall: OK` unconditionally; **T1038/#2321** shipped the fail-open memory governor UNWIRED by
-design, still without a `DaemonDeps`/`DrainDeps` wire; and **T1085/#2357** carried its trailer in the
-COMMIT MESSAGE ONLY — TASK G(iv)'s origin. **The uncredited-run remainder INVERTED across the pair:**
-$0.87/run against a $4.504 window average (13 of those 25 runs killed by the containment guard — the
-price of a run that could not spend, never thrift: DR-8), then $7.85/run against a $6.432 average.
-
-### RETRO-1787193680272 / RETRO-1787106875391 (2026-08-19 → 08-20) — the pacer spine + credit predicate + diagnose lane, then arm integrity + the id allocator + the self-harness leg (18 credited / 31 merged, then 17 credited / 30 merged) — ★ TWO ENTRIES FOLDED TO ONE BY R28, AND THAT FOLD — 44 LINES — FOLDED TO TWELVE BY R52
-
-★ 63 runs across both, all `implement`/`src`. **$360.029** ($5.71/run). Peaks **W1-T7B $10.593/144t**
-and **W1-T949 $14.890/0t**. Turns 28% then 47%, the dark rows a contiguous PREFIX in BOTH windows — the
-reading that killed R21's gate-side-credit shape. **0 guard-fired blocks in either window**; mutation N=0;
-replay *no run recorded* — the suite shipped in the second window, dark. **★ THE 53 CREDITED, RESCUED AND
-HAND-RECOVERED PRs — #2049–#2263 — ARE PRESERVED AS A SPAN, their per-task lines DELETED BY R52** (R13's
-doctrine). **SIX ships are named because later cycles still depend on or indict them:** **T7B/#2178**
-wired `runDiagnoseThenRetry` into implement dispatch, ending five cycles of zero `diagnose` runs;
-**T1004/#2152** shipped the plan-only merge-credit predicate that makes six of that window's uncredited
-merges CORRECT; **T74/#2186** shipped next-unused proposal ids plus a CI uniqueness gate — the discipline
-every later P-mint is checked by; **T165/#2232** shipped the golden-task replay suite MECHANISM-AND-SEAM
-ONLY, R23's sting and **still dark today**; **T1012/#2240** committed the `Remudero-Task` trailer so
-squash-merge keeps it; and **T71/#2182** — P17's ratified `rmd receipt <pr>` — STRADDLED, belonging to no
-cycle, left uncredited by six consecutive syncs. **Its structural finding survives the fold:** thirteen of
-eighteen PRs merged-but-credited-by-nothing had their URL printed in their OWN gather's follow-up harvest,
-which R21-2 and R22-2 both predicted at zero — the ancestor of R27-1/R28-1.
-
-### RETRO-1786966159317 / RETRO-1786867677764 (2026-08-16 → 08-17) — the rate-limit floor, the sweep transport & the identity seam, then the review three-state, the install root & the retro instrument's own repair: W1-T502–T533 + T901/T903 + T905–T936 (14 credited / 30 merged, then 19 / 31) — ★ TWO ENTRIES FOLDED TO ONE BY R33, AND THAT FOLD FOLDED AGAIN TO TWELVE BY R52
-
-★ 31 runs then 27, all `implement`/`src`. **$198.797** ($6.413/run) then **$182.927** ($6.775/run); peak
-credited runs **W1-T504 $26.380** and **W1-T913 $16.345/195t**. Turns 4 of 14 lit (29%) then **15 of 19
-(79%) — the high-water mark of the whole series.** Mutation-gate N=0 in both. **The 08-16 window is where
-this log first carried ships the instrument never named** — 16 of 30 recovered by hand with
-`gh pr list --state merged` at the marker. **★ THE 61 CREDITED, RESCUED AND HAND-RECOVERED PRs —
-#1856–#2037 — ARE PRESERVED AS A SPAN, their per-task lines DELETED BY R52** (R13's doctrine). **FIVE are
-named because later cycles still turn on them:** **T529/#1933** shipped the `gh` pace FLOOR **DARK**;
-**T531/#1929** the Cloudflare Access identity seam; **T525/#1927** the metered `gh` seam; **T934/#2024**
-the REQUIRED licence gate; and **T513/#1888**, whose branch names the task while its body carries NO
-trailer — a P33 shape, and the ancestor of every later credit-resolver finding. **Its structural finding
-survives the fold:** at least 7 of the first window's 17 uncredited runs own one of the merges above,
-which is why R20's apparent 1-in-13 `blocked_*` ratio was an ARTIFACT and not a failure rate.
+Ten windows, all `implement`/`src`: RETRO-1786867677764, -1786966159317, -1787106875391, -1787193680272, -1787290856852, -1787419805720, -1787502627029, -1787578143187, -1787654213224 and -1787714349337. **Credited, rescued and hand-recovered PRs, preserved as spans (R52, R13's doctrine):** #1856–#2037 (08-16 → 08-17, 61) · #2049–#2263 (08-19 → 08-20, 53) · #2265–#2515 (08-21 → 08-22, 56) · #2376–#2710 (08-23 → 08-24, 53) · #2714–#2898 (08-25 → 08-26, 53).
+**Ships named because later cycles still depend on or indict them:** T513/#1888 (branch names the task, body has no trailer; P33's shape) · T525/#1927 (metered `gh` seam) · T529/#1933 (`gh` pace floor, shipped dark) · T531/#1929 (Cloudflare Access identity seam) · T934/#2024 (required licence gate) · T7B/#2178 (`runDiagnoseThenRetry` into implement dispatch) · T1004/#2152 (plan-only merge-credit predicate) · T74/#2186 (next-unused proposal ids and the uniqueness gate) · T165/#2232 (golden-task replay suite, mechanism and seam only) · T1012/#2240 (`Remudero-Task` trailer committed so squash keeps it) · T71/#2182 (P17's `rmd receipt`, a straddler no cycle credited) · T1202/#2515 (PR creation onto REST) · T1209/#2511 (`judgeRepairStall`, no production reader) · T1038/#2321 (memory governor, unwired by design) · T1085/#2357 (trailer in the commit message only; TASK G(iv)'s origin) · T1281/#2685 (the containment guard names its unproven state) · T2204/#2691 (`mainHealthFromRollup`) · T1214/#2520 (`credit-surface-gate`, no CI step) · T1263/#2657 (state-citation gate never wired into CI) · T1249/#2612 (bounded promotion judge) · T2231/#2801 (`dispatchStarted` fed only by test fakes) · T2235/#2786 (third review state, no badge) · T2212/#2730 (bounded-retry risk judge, unwired in live dispatch) · T2216/#2765 (`NETWORK_KEYS`/`FILESYSTEM_KEYS` one level over-strict) · T2238/#2794 (the probe's `(numTurns, maxTurns)` pair, TASK N's subject).
+**Structural findings that survive the fold:** the 08-16 hand recovery showed R20's 1-in-13 `blocked_*` ratio was an artifact; thirteen of eighteen uncredited 08-19 → 08-20 merges printed their URL in their own gather's harvest (the ancestor of R27-1/R28-1); the 08-21 41-minute `outside-cwd-denial` band on one host minted DR-8, and zero foreign trailers there struck the word `foreign` (R24-2); five absent runs (#2526, #2529, #2532, #2602, #2604) put P51's quarantine list at 52. Each guard storm is one event (rule 8), and every fold-line reading from these windows is UNCOMPUTABLE without TASK H.
 
 ### RETRO-1786799102812 (2026-08-15) — write tiers, sweep integrity & the freshness family: W1-T404–T500 (25 tasks / 25 PRs) — ★ FOLDED TO THREE LINES BY R34
 
@@ -738,80 +672,81 @@ i.e. the plan's OLDEST entries were its most verbose. Ids/PRs/costs/turns preser
 
 ## Calibration (observed — current cycle first; prior-cycle evidence follows)
 
-**RETRO-1797198219870 (2026-12-13): R127 observed task-type calibration for W1-T5.** Dollars are notional API-equivalent, not billed spend, and P65's mount freeze forbids re-basing. The populations are still unreconciled (**P73**): 12 type merges, 12 class merges, 20 closure merges (14 src, 5 docs, 1 design), 20 SHIPPED-union ships (1 repeat of R126) and 12 Merged-since-marker rows. Implement reads 47% merged at 1.118 turns and $0.736 per run after R126's 33% / 24.278 / $1.559. Fourteen ships print 1–2 turns at up to $1.895, so the turn column is never a re-basing input (**P72**, DR-18(i)). Retro and triage rows print a recorded zero price while G-17 prices a retro row at $1.88, which does not prove free work.
+**RETRO-1797656264383 (2026-12-19): R128 observed task-type calibration for W1-T5.** Dollars are notional API-equivalent, not billed spend, and P65's mount freeze forbids re-basing. The populations are still unreconciled (**P73**): 7 type merges, 7 class merges, 26 closure merges (16 docs, 10 src), 26 SHIPPED-union ships and 7 Merged-since-marker rows. Implement reads 14% merged at 1.238 turns and $1.332 per run after R127's 47% / 1.118 / $0.736. Twenty-five ships print 1–2 turns at up to $3.536, so the turn column is never a re-basing input (**P72**, DR-18(i)). Triage rows print a recorded zero price while G-17 prices five triage rows at $0.51, which does not prove free work.
 
 | task_type | runs | merged | avg $ | avg turns | total $ |
 |---|---|---|---|---|---|
-| diagnose | 2 | 1 | $0.625 | 1.5 | $1.249 |
-| implement | 17 | 8 | $0.736 | 1.118 | $12.507 |
-| recon | 9 | 3 | $0.367 | 1.222 | $3.299 |
-| retro | 2 | 0 | $0.000 | 0 | $0.000 |
-| triage | 10 | 0 | $0.000 | 0 | $0.000 |
+| diagnose | 2 | 0 | $0.794 | 2 | $1.587 |
+| implement | 21 | 3 | $1.332 | 1.238 | $27.971 |
+| recon | 10 | 4 | $0.307 | 1.4 | $3.074 |
+| triage | 7 | 0 | $0.000 | 0 | $0.000 |
 
-**Task-class observation (W1-T167):** `docs` (9) and `src` (16) hold 25 of the 28 priced runs, so three runs lack a class (**P72**). `docs` clears floor 5, but its runs, dollars and merges equal recon plus diagnose exactly, so it measures the read-only lanes and not the docs routing discount (DR-21).
+**Task-class observation (W1-T167):** `docs` (13) and `src` (18) hold 31 of the 33 priced runs, and the two runs without a class are both $0 (**P72**). Type and class dollars both total $32.632. `docs` now holds one implement run ($0.547, 1 merge) beside recon plus diagnose, a docs-authoring population of one, so the routing discount is still unmeasured (DR-21).
 
 | task_class | runs | merged | merge rate | avg $ | avg turns | total $ | output tokens | merge source | turns/merge | output tokens/merge |
 |---|---|---|---|---|---|---|---|---|---|---|
-| docs | 9 | 4 | 44% | $0.505 | 1.556 | $4.548 | 102112 | shipped (n=4) | 3.5 | 25528 |
-| retro | 2 | 0 | 0% | $0.000 | 0 | $0.000 | 0 | shipped (n=0) | n/a (0 merges) | n/a (0 merges) |
-| src | 16 | 8 | 50% | $0.782 | 1.188 | $12.507 | 155950 | shipped (n=8) | 2.375 | 19493.75 |
-| triage | 10 | 0 | 0% | $0.000 | 0 | $0.000 | 0 | shipped (n=0) | n/a (0 merges) | n/a (0 merges) |
+| docs | 13 | 5 | 39% | $0.401 | 1.615 | $5.208 | 125290 | shipped (n=11) | 1.909 | 11390 |
+| src | 18 | 2 | 11% | $1.524 | 1.278 | $27.424 | 472628 | shipped (n=8) | 2.875 | 59078.5 |
+| triage | 7 | 0 | 0% | $0.000 | 0 | $0.000 | 0 | shipped (n=0) | n/a (0 merges) | n/a (0 merges) |
 
-**Prior cycles (FOLDED — trend only; ledger-merged first, real ships in parentheses):** **R58–R126 FOLDED TO A BAND BY R94–R127** (per-cycle endpoints and run/merge lists are deleted; git holds them). Implement read 1–40 runs and 0–18 merged per cycle (R111's 18 was a ledger-credit batch, **P70**), at **$0.000–$4.580 per run** and 0.462–67.55 turns, ending at R126's 18 / 6 / $1.559 / 24.278 turns ($28.068 total); the wide band is not a central value (P54) · **R1–R57 FOLDED TO ONE BAND BY R111** (per-segment run/merge totals, turn series and coverage-stamp series deleted; git holds them): **$0.145–$10.650 per run**; turn columns read 0–116.2t but were dark, sub-40% covered or arithmetically wrong across R20–R57, so do not use them. R8 is churn-poisoned by the W1-T1 spin loop and never to be re-based on; R1–R7 is pre-fleet. R44–R57's coverage-stamp series described the SENSOR, not the column: its "full" readings were window coverage, never a repaired writer (DR-18(i)).
+**Prior cycles (FOLDED — trend only; ledger-merged first, real ships in parentheses):** **R58–R127 FOLDED TO A BAND BY R94–R128** (per-cycle endpoints and run/merge lists are deleted; git holds them). Implement read 1–40 runs and 0–18 merged per cycle (R111's 18 was a ledger-credit batch, **P70**), at **$0.000–$4.580 per run** and 0.462–67.55 turns, ending at R127's 17 / 8 / $0.736 / 1.118 turns ($12.507 total); the wide band is not a central value (P54) · **R1–R57 FOLDED TO ONE BAND BY R111** (per-segment run/merge totals, turn series and coverage-stamp series deleted; git holds them): **$0.145–$10.650 per run**; turn columns read 0–116.2t but were dark, sub-40% covered or arithmetically wrong across R20–R57, so do not use them. R8 is churn-poisoned by the W1-T1 spin loop and never to be re-based on; R1–R7 is pre-fleet. R44–R57's coverage-stamp series described the SENSOR, not the column: its "full" readings were window coverage, never a repaired writer (DR-18(i)).
 **Calibration use:** NET STATE's DR rules own corpus, denominator, clock, coverage, ownership and deduplication contracts. P72/P73 require input coverage and reconciled aggregates before a mount change; a quiet window never proves a writer repaired. P29(iii)'s credit-rejection annotation remains held. Correct sibling-run ownership refusals are not task failures.
 
 ## Retro proposals (PROPOSALS ONLY; NOT yet in plan/tasks.yaml)
 
 **★ MIGRATED TO RECORDS BY R123 (W1-T3102 ruling; DECISIONS.md 2026-09-22).** Each live proposal is now one record, `plan/proposals.d/P<N>-<slug>.yaml`, holding its id, title, status, an executable falsifier and its source; `rmd lint-plan` loads every record. R123 moved the 57 `P<N>` bullets this section carried (about 2,600 lines, with the TASK letters and per-cycle mining blocks around them) into those records, keeping every id, and deleted the prose here; git holds it (`git show bf1ba6c83a:MASTER-PLAN.md`). Each falsifier names the artifact whose arrival would discharge its record (DR-26). The identifier is a proposed name, so a remedy that ships under another name must update the record. A record's new evidence goes into its YAML file, never back into this section. The one-line index below keeps the duplicate-id gate (`test/plan-proposals.test.ts`) reading a live list.
 
-**MINT DISCIPLINE (standing).** Before writing an id, take the next unused number across both stores: the highest `P<N>` among the `plan/proposals.d/` records and this index (the #125/#118 P21 collision). A finding earns an id only when no existing record's MECHANISM covers it; otherwise it is ROUTED, and the routing is stated in the cycle's mining block. A harvest item no record owns is NOTED AND NOT ROUTED, because an invented routing is a mint in disguise. A closed id stays closed whether its evidence returns or not. **R127 minted no proposal; the highest id is P93 (records and index), so P94 is next.** TASK letters are proposed tasks under their parent records, and none is filed: A and B (P38), C, F and G (P47), D, H (with E folded in) and K (P40), I (P30's descendant: name the blocking check at block time), J (the R20 plan-health batch), L (retired into P59/P64), M (P50) and N (P52/P50). The next unused letter is O. No ratification this cycle, and no un-park.
+**MINT DISCIPLINE (standing).** Before writing an id, take the next unused number across both stores: the highest `P<N>` among the `plan/proposals.d/` records and this index (the #125/#118 P21 collision). A finding earns an id only when no existing record's MECHANISM covers it; otherwise it is ROUTED, and the routing is stated in the cycle's mining block. A harvest item no record owns is NOTED AND NOT ROUTED, because an invented routing is a mint in disguise. A closed id stays closed whether its evidence returns or not. **R128 minted no proposal; the highest id is P93 (records and index), so P94 is next.** TASK letters are proposed tasks under their parent records, and none is filed: A and B (P38), C, F and G (P47), D, H (with E folded in) and K (P40), I (P30's descendant: name the blocking check at block time), J (the R20 plan-health batch), L (retired into P59/P64), M (P50) and N (P52/P50). The next unused letter is O. No ratification this cycle, and no un-park.
 
 **THE STANDING CREDIT-ARTIFACT FOLD-LINE.** From R8 on, the dominant non-merged verdict classes (`blocked`, `blocked_ci`, `no_pr`, `incomplete`, `pr_attribution_failed`, and now `handed_off`) have been mostly write-side credit artifacts: the work merged gate-side and the run's own verdict did not record it. They are never re-mined as classes; they route to P29/P30/P33/P39/P47/P57, and the reading defect to P38. The union column is non-incremental (**P70**, DR-30), and a rare, clustered defect may not be cited as the cause of an ambient band.
 
-**★ R127 RETRO PROPOSALS — FAILURE MINING (PROPOSALS ONLY; nothing filed). No proposal minted; the highest prior id is P93 across the records and this index.** Every failure below routes to an existing record's mechanism, so none earns an id. The verdict rows were read out of band from the ledger (DR-4), because the gather prints only their counts.
+**★ R128 RETRO PROPOSALS — FAILURE MINING (PROPOSALS ONLY; nothing filed). No proposal minted; the highest prior id is P93 across the records and this index.** Every failure below routes to an existing record's mechanism, so none earns an id. The verdict rows were read out of band from the ledger (DR-4), because the gather prints only their counts.
 
-- Containment probe that never ran (**P52/P48**): W1-T15347 (`git init -q` failed) and W1-T15143 (a codex spawn returned no pid) end `failed` at `preflight.containment` with `cause: run-error` and $0 spent. The guard table reads 0 fires over fourteen markers and calls containment a retirement candidate, but neither crash is counted as a fire or an infrastructure event. W1-T15143 merged later through a sibling run (#22170). Evidence added to P52's record.
-- Stand-down on an open escalation (**P77**): wt-sbx-25 and wt-sbx-26 end `blocked` because their needs-human escalations (remudero-ops #4085, #4130) are still open, which is the correct refusal. wt-sbx-26's harvest names a reviewed harness sandbox profile for wipe-test fast preflight, which no sandbox worker can write. W1-T13723 asks for a write-enabled session to save `docs/forensics/inbox-recommendation-refused.md`. Evidence added to P77's record.
-- Claim refusal (**P76/P42**, DEBT (1)): `blocked_inflight`×1 (W1-T16860) is the dedup guard refusing a second claim. MAST codes `verification`×2 and `inter-agent`×1, and `blocked`×2, `failed`×2, `handed_off`×9 and `incomplete`×12 stay unmapped.
-- Recon without its record (**P68**): W1-T15575, W1-T15293, W1-T16076 (two runs), W1-T13722 and W1-T16778 (for W1-T14908) cannot locate their task records. Evidence added to the record.
-- Credit idempotency (**P70**, DEBT (3)): 1 of 20 union pairs repeats R126 (#22147), re-credited by a ledger row dated after the marker for a merge before it.
-- Retro lane (**P69/P86/P61**, DEBT (4)/(16)): R126's plan-sync #22157 is in neither list, the ninth in a row; two retro runs' trailers naming #18670 are refused as foreign. Evidence added to P86's record.
-- Lane versus fleet (**P65**, DR-25): nine task-subjected merges in the window are in neither ship list.
-- Ownership (**P74/P62**, DEBT (5)): sibling runs of W1-T15143 and W1-T14257 are refused for #22170 and #22169, and a triage run's trailer naming #11574 is refused.
-- Coverage and reconciliation (**P72/P73**): three priced runs lack a class; the `docs` class equals recon plus diagnose; closure's docs 5 of 16 disagrees with the class table's 4 of 9; G-17 prices 56 implement rows against calibration's 17; weekly burn leaves 33 runs unresolved.
-- Window readings (**P54**): D-10 returns from 5 runs to 26 and ratification rises from 18 approvals to 32, each over a read budget that drops older rows.
-- Goals (**P90/P48**, DEBT (20)): the goal section prints a heading and no goal after R126's three `null` after-values.
-- Coherence (**P83/P85**): 190 disagreements over 5,350 shards, identical a fifth cycle; no writer named.
-- Procedural (proposals only): implement `clean_single_strike` 2 (W1-T13800, W1-T13847), with `fully_executed_proof` 3 (W1-T14257, W1-T14560, W1-T14792), `fully_executed_proof` alone 2 (W1-T14275, W1-T14379), and recon `clean_single_strike` 2 (W1-T15144, W1-T15684). All are new ships, but "single strike" is read off a turn column that prints 1 for nearly every run (**P72**). Skill draft `test-test-ts-npm-run-test-tier-check-6543a3d4` is the first to clear the floor and is not ratified.
-- Noted, not routed: W1-T15575's request to capture sandbox refusal and loader parity in an authorized disposable environment.
+- Claim on an unreachable origin (**P52/P42**): `blocked_git_fetch`×1, wt-sbx-28-1797631597574 at `dispatch.claim` (2026-12-18T22:15Z), where `git push` to `remudero-sandbox` timed out at 300 s on an SSL timeout. Refusing is correct, because two hosts once each spent on an unpublished claim, but nothing was observed, so it is a retry. The gather prints it as an unmapped class and its infrastructure section as "None". Evidence added to P52's record.
+- Containment probe that never ran (**P52/P48**): W1-T17414-1797642888168 ended `failed` at `preflight.containment` (`git init -q`, cause `run-error`, $0), and its sibling run merged #22815. It is the third member after R127's two, while the guard table reads zero over fifteen markers. Evidence added to P52's record.
+- Proof refused before PR open (**P78**, DEBT (8)): W1-T14439 and W1-T16675 are `executed_stale`, passing on head and base because each claims non-regression. W1-T17161's `unit test:` title resolves to no candidate file, and its second run ended `no_pr`. Each spent a full implement run before the refusal. Evidence added to P78's record.
+- Correct refusals: W1-T16596's proof fails on its own head. W1-T15830's grep target lacks the 31-row count because the rows could not be recovered, and its harvest asks for an authorized export.
+- Wiring review findings (**P93**, DEBT (23); **P63**): W1-T14479's proof injects `taskLookup`/`stateDir`, and its fix round asks for scope on `.github/workflows/proof-discrimination-gate.yml`. W1-T14519 exceeded its canonical scope, and its fleet-allowance forwarding through `src/run-task.ts` is out of scope. Evidence added to P93's record.
+- Pre-push verbs (**P88**, DEBT (18)): W1-T14465 (`rmd preflight --fast`), W1-T16959 (`preflight-author`, tsx IPC EPERM) and W1-T14183 (loopback) ask for checks to be rerun outside the sandbox. Evidence added to P88's record.
+- Claim and verdict mapping (**P42/P76**, DEBT (1)): `blocked_git_fetch`×1, `failed`×4, `handed_off`×5 and `incomplete`×9 stay unmapped, and `inter-agent` falls to 0. `no_pr`×2 end with the worker's own account; W1-T15250's harvest says its index entry and regeneration check already pass (**P46**).
+- Credit idempotency (**P70**, DEBT (3)): 0 of 26 union pairs repeat R127, and a cycle with no repeat does not test the key.
+- Retro lane (**P69/P86**, DEBT (4)/(16)): R127's plan-sync #22211 is in neither list, the tenth in a row.
+- Receding corpus and lane versus fleet (**P54/P65**, DR-25): 415 task-subjected merges land between the marker and the corpus start unread, and 31 of the 57 after it are in neither ship list.
+- Ownership (**P74/P62**, DEBT (5)): W1-T17414's failed run is refused for #22815, which is credited to its sibling.
+- Coverage and reconciliation (**P72/P73**): two $0 runs lack a class; closure's 26 merges disagree with the class table's 7; G-17 prices 46 implement rows against calibration's 21; triage prints $0 against G-17's $0.51; weekly burn leaves 10 runs unresolved.
+- Window readings (**P54**): D-10 falls from 26 runs to 5 and ratification from 32 approvals to 20, each over a read budget that drops older rows.
+- Goals (**P90/P48**, DEBT (20)): three goals print `null` after-values, not PENDING.
+- Coherence (**P83/P85**): 190 disagreements over 5,350 shards, identical a sixth cycle; no writer named.
+- Procedural (proposals only): implement `clean_single_strike` 2 (W1-T14465, W1-T17378) and recon `clean_single_strike` 3 (W1-T17386, W1-T17388, W1-T17389), all new ships, but "single strike" is read off a turn column that prints 1 for nearly every run (**P72**). No skill draft cleared the floor.
+- Noted, not routed: W1-T14588's harvest says the reach ratchet's "already on main" check matches import sites by line, so a pure line shift is flagged as new; W1-T17410 asks for per-test timings across timed-out and passing shards.
 
-**R127 COMPRESSION:** fold the R126 SHIPPED entry into the R70–R126 index, dropping its prices, turns and credit notes to git (every PR link and out-of-band id kept). Fold the four 2026-08-26 → 08-28 SHIPPED entries (six retros, 90 lines of per-cycle prices, REST censuses, cost brackets, straddler depths and ship descriptions) into one 9-line ids-and-PR-numbers entry, keeping every PR number and the P51, P56 and P57 founding citations and TASK G's retirement. Replace the R126 CURRENT, calibration, failure-mining and compression blocks, and fold R126 into the calibration band. No guard is retired.
+**R128 COMPRESSION:** fold the R127 SHIPPED entry into the R70–R127 index, dropping its prices, turns and credit notes to git (every PR link and out-of-band id kept). Fold the five 2026-08-16 → 08-26 SHIPPED entries (ten retros, about 90 lines of prices, peaks, turn coverage, credit ratios and storm counts) into one ids-and-spans entry, keeping every PR span, all twenty-five named ships and the DR-8, R24-2 and P51 founding facts. Replace the R127 CURRENT, calibration, failure-mining and compression blocks, and fold R127 into the calibration band. No guard is retired.
 
 **(j) THE STANDING DEBT LINE — EACH ENTRY WITH ITS AGE IN CYCLES (R51-5's arm, still firing).** This rung has proposed the same corrective tasks every cycle and filed none; each entry's mechanism lives in the record it names, and opportunity intake reads this line.
-**(1)** `plan/mast-mapping.yaml` (untouched since #1270) needs `incomplete`, `blocked_transient` and `failed` rows, its merge-state join must exclude ledger-credit rescues, and `blocked_inflight` must map to no failure category (P42/P76) — **AGE: 91 cycles; R127 codes `blocked_inflight`×1 as `inter-agent` and leaves `blocked`×2, `failed`×2, `handed_off`×9 and `incomplete`×12 unmapped**.
+**(1)** `plan/mast-mapping.yaml` (untouched since #1270) needs `incomplete`, `blocked_transient` and `failed` rows, its merge-state join must exclude ledger-credit rescues, and `blocked_inflight` must map to no failure category (P42/P76) — **AGE: 92 cycles; R128 leaves `blocked_git_fetch`×1, `failed`×4, `handed_off`×5 and `incomplete`×9 unmapped, and `blocked_git_fetch` is an infrastructure refusal the infrastructure section does not count**.
 **(2)** struck by R69 (W1-T49 retired, #6254).
-**(3)** the credit row needs an idempotency key (P70) — **AGE: 69 cycles; R127 reads 1 of 20 repeats after R126's 5 of 8, and the key is still absent**.
-**(4)** the retro lane needs a per-run key (P69) — **AGE: 71 cycles; R126's plan-sync #22157 is in neither ship list, the ninth in a row**.
-**(5)** the ownership assert must resolve across all runs of a task id (P74) — **AGE: 66 cycles; R127 refuses W1-T15143's and W1-T14257's sibling-run trailers for #22170 and #22169**.
-**(6)** `blocked_budget` rows must carry the limit that fired and the reading it fired at (P44) — **AGE: 64 cycles**.
-**(7)** the id reservation must record a real branch, admit a self-hand-off and survive a mid-session credential expiry, and a PR-body defect must reach a rung holding `gh pr edit` (P77) — **AGE: 63 cycles; R127 adds wt-sbx-26's sandbox profile and W1-T13723's write-enabled session**.
-**(8)** the acceptance dialect needs a non-regression proof form, a `grep:` proof aimed inside the task's own `files:` list, and a check that a `unit test:` bare title resolves to a real test (P78) — **AGE: 62 cycles; no new member in R127**.
-**(9)** the expiring-fixture/shared-counter census must warn and file rather than block unrelated PRs (P79) — **AGE: 61 cycles**.
-**(10)** the `gh` cadence floor must stamp its clock on the ALLOWED call only and count its refusals (P80) — **AGE: 60 cycles**.
-**(11)** a record whose falsifier can close a criterion the same record asserts must be refused at filing time, or the reviewer's input must carry the falsifier (P81) — **AGE: 59 cycles**.
+**(3)** the credit row needs an idempotency key (P70) — **AGE: 70 cycles; R128 reads 0 of 26 repeats, which tests nothing, and the key is still absent**.
+**(4)** the retro lane needs a per-run key (P69) — **AGE: 72 cycles; R127's plan-sync #22211 is in neither ship list, the tenth in a row**.
+**(5)** the ownership assert must resolve across all runs of a task id (P74) — **AGE: 67 cycles; R128 refuses W1-T17414's failed run for #22815, which its sibling run is credited for**.
+**(6)** `blocked_budget` rows must carry the limit that fired and the reading it fired at (P44) — **AGE: 65 cycles**.
+**(7)** the id reservation must record a real branch, admit a self-hand-off and survive a mid-session credential expiry, and a PR-body defect must reach a rung holding `gh pr edit` (P77) — **AGE: 64 cycles; R128 adds W1-T17429's and W1-T17420's requests for a write-enabled session**.
+**(8)** the acceptance dialect needs a non-regression proof form, a `grep:` proof aimed inside the task's own `files:` list, and a check that a `unit test:` bare title resolves to a real test (P78) — **AGE: 63 cycles; R128 adds W1-T14439 and W1-T16675 (`executed_stale` non-regression proofs) and W1-T17161 (an unresolvable title), each refused only after a full implement run**.
+**(9)** the expiring-fixture/shared-counter census must warn and file rather than block unrelated PRs (P79) — **AGE: 62 cycles**.
+**(10)** the `gh` cadence floor must stamp its clock on the ALLOWED call only and count its refusals (P80) — **AGE: 61 cycles**.
+**(11)** a record whose falsifier can close a criterion the same record asserts must be refused at filing time, or the reviewer's input must carry the falsifier (P81) — **AGE: 60 cycles**.
 **(12)** struck by R89 (P82 retired on #7862).
-**(13)** the selector-shadow gardener must file under the id convention and dedupe per edge, not per head (P83) — **AGE: 44 cycles; 190 disagreements over 5,350 shards, identical a fifth cycle**.
+**(13)** the selector-shadow gardener must file under the id convention and dedupe per edge, not per head (P83) — **AGE: 45 cycles; 190 disagreements over 5,350 shards, identical a sixth cycle**.
 **(14)** struck by R93 (P84 retired on its own kill trigger).
-**(15)** `lint-plan` must refuse a new `plan/tasks.d` shard whose filename fails `shardSlugFromPath`, whoever files it (P85) — **AGE: 34 cycles; the four `NEW-1*` filenames and one three-record shard persist**.
-**(16)** the squash subject must come from the task record, and a required check must refuse a `wip` type or scope in a PR title (P86) — **AGE: 33 cycles; R127 adds #22157 to the plan-syncs merged under the orientation-regeneration subject**.
-**(17)** the plan-state truth rung's extractor must end a clause at a sentence boundary (P87) — **AGE: 32 cycles; R127 is UNEXAMINED on 4 lines a fourteenth time**.
-**(18)** the pre-push prompt must prescribe only verbs the worker environment can run, or the harness must run them and inject the result (P88) — **AGE: 29 cycles; no new member in R127**.
-**(19)** the fix round's evidence must carry a failing check's `FAILED` lines wherever the check prints them, or the round must not spend a strike (P89) — **AGE: 28 cycles; no new member in R127**.
-**(20)** a goal's after-window must start at its last task's settlement, and the rung must print PENDING until it fills (P90) — **AGE: 26 cycles; R127's goal section prints a heading and no goal, not PENDING**.
-**(21)** machine plan lanes must not merge two edits to one shard unless one was linted on a base holding the other (P91) — **AGE: 25 cycles; no new member in R127**.
-**(22)** a task's own deliverable path must be in its declared files at filing time, and a push that drops an undeclared file must say so (P92) — **AGE: 4 cycles; no new member in R127**.
-**(23)** a proof must reach the production producer its claim names, or a check must refuse it before review (P93) — **AGE: 2 cycles; no new member in R127, and W1-T14053 merged out of band as #22135**.
-**Twenty entries are open, with a combined dwell of 923 cycles** (**P71**). **Routed with no DEBT line:** the ratification reading (32/0 over 119,710 rows; 714,243 older rows dropped by the read budget) goes to **P48**, and LEARNINGS at 80 (0 added since the marker) remains a historical intake/wiring debt (T420/#1610), not evidence of new learning.
+**(15)** `lint-plan` must refuse a new `plan/tasks.d` shard whose filename fails `shardSlugFromPath`, whoever files it (P85) — **AGE: 35 cycles; the four `NEW-1*` filenames and one three-record shard persist**.
+**(16)** the squash subject must come from the task record, and a required check must refuse a `wip` type or scope in a PR title (P86) — **AGE: 34 cycles; R128 adds #22211 to the plan-syncs merged under the orientation-regeneration subject**.
+**(17)** the plan-state truth rung's extractor must end a clause at a sentence boundary (P87) — **AGE: 33 cycles; R128 is UNEXAMINED on 4 lines a fifteenth time**.
+**(18)** the pre-push prompt must prescribe only verbs the worker environment can run, or the harness must run them and inject the result (P88) — **AGE: 30 cycles; R128 adds W1-T14465, W1-T16959 and W1-T14183**.
+**(19)** the fix round's evidence must carry a failing check's `FAILED` lines wherever the check prints them, or the round must not spend a strike (P89) — **AGE: 29 cycles; no new member in R128**.
+**(20)** a goal's after-window must start at its last task's settlement, and the rung must print PENDING until it fills (P90) — **AGE: 27 cycles; R128's three goals print `null` after-values, not PENDING**.
+**(21)** machine plan lanes must not merge two edits to one shard unless one was linted on a base holding the other (P91) — **AGE: 26 cycles; no new member in R128**.
+**(22)** a task's own deliverable path must be in its declared files at filing time, and a push that drops an undeclared file must say so (P92) — **AGE: 5 cycles; no new member in R128 (W1-T14519's scope refusal routes to P63)**.
+**(23)** a proof must reach the production producer its claim names, or a check must refuse it before review (P93) — **AGE: 3 cycles; R128 adds W1-T14479, whose proof supplies the `taskLookup`/`stateDir` production never has**.
+**Twenty entries are open, with a combined dwell of 943 cycles** (**P71**). **Routed with no DEBT line:** the ratification reading (20/0 over 148,038 rows; 3,003,069 older rows dropped by the read budget) goes to **P48**, and LEARNINGS at 86 (6 added since the marker) remains a historical intake/wiring debt (T420/#1610), not evidence of learning that reached a worker.
 
 **INDEX — one line per record (status in backticks).**
 
@@ -3164,6 +3099,123 @@ Not individually read: the remaining files the grep names (status, daemon, sweep
 rows for state, joins or lifecycle decisions rather than as a rate denominator. They are unclassified here; a later
 pass should confirm that with a per-module read.
 
+#### verdict-row-consumer-src-census remaining-module audit (W1-T17070)
+
+W1-T15224 classifications remain authoritative. The 15 candidates already classified in the two audits above are
+excluded from this pass. At `46c9b473ed`, the W1-T16744 matcher found 58 tracked `src/` paths. Adding the literal
+alternatives `"verdict"` and `'verdict'` found 91 paths in total, leaving 76 candidates below. The sweep includes
+step lists, switch cases, producers and type references. This is a source census, with no live incidence or effect
+size measured. Readers reached only through projections may fall outside the sweep.
+
+The runtime distinction is a terminal dispatch versus an assigned worker attempt. `benchmarkRunLedgerLogger`
+in `src/run-task.ts` stamps `worker_assigned: false` when the run ends without a written `worker.assignment` or
+assignment receipt on the terminal. The boot monitor in `dispatch-claim.ts` also tracks assignment evidence when
+settling orphaned runs. For example, `runTaskBody` can write `failed` through `endThrownRun` when adding its
+worktree throws, and can write `no_pr` when checkpoint restoration fails before assignment. Verdict-name lists
+alone cannot establish worker attribution. `endedBeforeWorkerAssignment` also distinguishes known absence of
+assignment from unseen history when interpreting legacy rows.
+
+**Needs change for worker attribution.** Keep the source terminal rows available to the lifecycle and spend readers.
+
+| Module | Classification and rationale |
+|---|---|
+| `repo-dashboard-route.ts` | Needs change. The seven-day task-attributable failure list accepts `failed` by name, including a pre-assignment worktree error. Keep last-run activity and the later merge-credit supersession logic. |
+| `verify-human-release.ts` | Needs change. A pre-assignment `no_pr` from checkpoint restore enters the baseline failure count or becomes the latest decisive failure after a machine release. Keep merge credit in the audit. |
+| `retro.ts` | Needs change in per-worker calibration. `gatherRuns` creates a summary per start and its type/class aggregators include refusals in run totals, cost/turn averages and merge-rate denominators. Keep the dispatch history and recorded spend available. |
+| `retro-closure.ts` | Needs change only where the fallback denominator treats dispatched runs from `gatherRuns` as worker attempts. The filings-based denominator and the intentional inclusion of refusal spend in cost per merge have separate bases. |
+| `status.ts` | Partial refusal filter. Streak and attributable lifetime counts use `streakRefusal` with run context. A pre-assignment `failed` at `worktree.add` falls outside its named stages. Keep merge evidence and terminal activity. |
+| `stall-verifier.ts` | Partial refusal filter. `dispatchBreakAttempts` takes each terminal after the latest reset and calls `streakRefusal` without run context. Its evidence can include pre-assignment failures such as `worktree.add`. |
+| `reader-agreement.ts` | Partial refusal filter. The independent streak reader excludes via `infrastructureRefusal` only, then counts starts. Its exclusion set does not cover every explicit pre-assignment terminal. |
+| `lifetime-identity-index.ts` | Partial refusal filter inherited from the caller. The index reconciles a start against the terminal's `excluded` input, which `lifetimeAccounting` in `src/run-task.ts` derives from `streakRefusal(row)`. |
+| `breaker-release.ts` | Partial refusal filter. `strikesSinceReset` uses terminal evidence with `nonWorkerVerdictClass` to establish whether all strikes were non-worker. An unrecognized pre-assignment failure can leave a strike without a cause. |
+| `stranded-task-detector.ts` | Partial refusal filter. A terminal outside `nonWorkerVerdictClass` sets `episode.worker`, suppressing stranded/resumable findings even when the run stopped before assignment. Keep the merge and handoff lifecycle evidence. |
+| `queue-judge-gardener.ts` | Partial refusal filter in the judge evidence. It displays raw starts and names a subset of non-worker refusals via `streakRefusal`. Keep all terminal rows for its separate in-flight calculation. |
+
+**Needs an explicit population decision.**
+
+| Module | Classification and rationale |
+|---|---|
+| `daemon.ts` | Decide whether refill and priority-backfill estimates use dispatch elapsed time or assigned worker time. `dispatchRunHistory` samples every positive start-to-verdict interval. Restart history separately needs terminal rows to settle pending phases and handoffs. |
+| `luna-build-canary.ts` | Decide whether first-attempt PR rates cover arm admission or actual implement attempts. Terminal rows complete the denominator, and the control marker in `run-task-verb.ts` is written before preflight can fail. The Luna arm's marker is emitted on the implement path. |
+| `routing-experiments.ts` | Decide whether a later pre-assignment `failed`/`no_pr` settles an already-enrolled task in the Sol comparison. Admission needs a `codex_experiment.assignment`, but its latest verdict/start comparison is keyed by task. The receipt-by-assignment joins are separate. |
+
+**Assignment- or trial-gated.**
+
+| Module | Classification and rationale |
+|---|---|
+| `benchmark-aa-readiness.ts` | Unaffected. Readiness counts stage evidence on admitted task pairs and reports pre-spawn refusals separately. The verified stage requires a labelled pass/fail receipt. |
+| `benchmark-aa.ts` | Unaffected. Verdicts supply terminal evidence for tagged, admitted worker assignments matched by assignment id. |
+| `benchmark-run.ts` | Unaffected. `benchmarkRunTerminalReceipt` requires an observed assignment and its id before accepting a verdict as benchmark terminal evidence. |
+| `benchmark-verified-outcome.ts` | Unaffected. The case-file verdict can establish an ending only after the run id and assignment id match. Completion still requires current PR, merge and head-gate evidence. |
+| `evidence-coverage-gardener.ts` | Unaffected for cohort outcomes. Terminals join to observed assignments by id. Missing or unmatched terminal evidence belongs in the coverage diagnostics. |
+| `field-trials-controlled-release.ts` | Unaffected. A verdict with a receipt id and served model annotates a previously selected assignment's served arm. Assignment rows establish membership. |
+| `field-trials-flow.ts` | Unaffected. The task funnel keeps pre-assignment endings as evidence of unreached stages. Worker-call stages need a success observation, and model-adoption samples start from assignments and join call evidence by receipt id. |
+| `goals.ts` | Unaffected. Terminal coverage compares receipt ids against observed assignments. PR lead time uses PR-open and merge evidence. |
+| `onboarding-golive.ts` | Unaffected. Validated `shadow.verdict` rows define the shadow run population. Ordinary verdicts provide joined cost totals by run id. |
+| `routing-experiment-result.ts` | Unaffected in the worker-receipt path. Build outcomes join to registered worker assignments before entering a cohort. The Sol task-level settlement path delegates to `routing-experiments.ts`. |
+| `usage-telemetry.ts` | Unaffected. `addVerdict` can settle only an existing marked run enrolled by a worker assignment. |
+| `work-integrity.ts` | Unaffected. Verdicts contribute completion evidence for assignment-scoped rates, whose denominator comes from observed assignments. |
+
+**Retain lifecycle, merge, display and spend evidence.**
+
+| Module | Classification and rationale |
+|---|---|
+| `auto-triage.ts` | Lifecycle. A verdict can close the feedback fire's episode for backoff. The failure count comes from `auto_triage.run_failed`. |
+| `board-projection.ts` | Projection. Retains terminal rows for live spend, recent activity and merge-only readers. Filtering upstream would remove evidence from those readers. |
+| `daily-progress-collector.ts` | Display. Labels a terminal ledger event as work status in the daily activity feed. |
+| `deployer.ts` | Lifecycle. A verdict can settle a deploy-drain lock holder even when its run ended before assignment. |
+| `dispatch-claim.ts` | Lifecycle and timing. Terminals settle old claims and supply claim-to-verdict latency to the silence bound. That duration measures how long the claim was held. |
+| `dispatch-starvation.ts` | Merge and dispatch history. Merge verdicts satisfy dependencies, while starts record dispatch activity. |
+| `escalation-catalogue.ts` | Dispatch evidence. Start rows mark dispatch/gap history and claim-silence evidence comes from the claim-to-verdict bound. |
+| `fix-lane-gardener.ts` | Intervention evidence. The prior fleet outcome explains or disqualifies a qualifying human merge. The intervention unit is a GitHub PR. |
+| `glance.ts` | Merge and spend. The verdict-based throughput counter is merge-only, alongside an accounting total for spend. |
+| `ledger-carry.ts` | Retention. Merge verdicts provide PR terminal keys and merge evidence when pruning carried rows. |
+| `ledger-day-rows.ts` | Projection. Retains verdicts and other spend inputs from rotations for downstream daily/weekly accounting. |
+| `ledger.ts` | Retention. Keeps verdict and merge rows in the live retention set for readers after rotation. |
+| `now-view.ts` | Merge and activity. Today's count uses merged verdicts and its existing PR join, while activity timestamps can reflect a refusal. |
+| `product-build.ts` | Lifecycle. A verdict closes the launched build for the surface that reports its state. |
+| `progress-watchdog-drain-memo.ts` | Projection. Memoizes the terminal and handoff inputs to the drain-wait calculation. |
+| `recap.ts` | Display. Emits blocked-outcome events from matching verdicts so operator-visible blocks remain visible. |
+| `recent-projection.ts` | Display. Maps verdict rows to recent task activity with the recorded outcome, cost and PR. |
+| `refusal-amendment.ts` | Lifecycle. Uses the latest verdict to nominate a `no_pr` with a refusal excerpt or supersede a prior candidate. The categorized path also checks the latest start's run id. |
+| `remedy-effect.ts` | Merge evidence. Uses merged verdicts as one source of shipped remedies. |
+| `repo-ledger-index.ts` | Projection. Retains compact verdict rows and earlier starts for repo attribution. The worker-attribution decision belongs to the dashboard consumer, which would need the assignment evidence preserved here. |
+| `report-commands.ts` | Merge evidence. `localMergedProjections` uses verdicts with `merged === true` to supply the stall check's local merged set. |
+| `review.ts` | PR ownership evidence. The start/claim scan identifies live PR ownership. Its quoted verdict type fields describe review decisions. |
+| `status-stream-publisher.ts` | Lifecycle and spend. A verdict finishes the task's current spend display even when the dispatch ends before a worker starts. |
+| `sweep.ts` | Lifecycle and spend. Verdicts can resolve in-flight or handoff state and provide a recorded dollar total per run. Those accounting and settlement paths need the row. |
+| `task-card.ts` | Display. Shows the outcome per run and prefers the terminal's recorded price over earlier costs. |
+| `task-case-file.ts` | Evidence projection. Preserves the run's terminal outcome for downstream joins. Served model, billing and cost are attached only with an assignment receipt matching the run. |
+| `trace.ts` | Display. Attaches the latest terminal verdict to the dispatch history beside PR facts. |
+| `worker-home.ts` | Lifecycle. Uses a run's terminal verdict as evidence that the worker-home lease can be retired. |
+| `workstreams-projection-reuse.ts` | Projection. Start timestamps and cross-task activity invalidate cached status projections as dispatch history changes. Worker attribution is handled by the status reader. |
+| `src/run-task.ts` | Mixed. The logger produces assignment evidence, and activity/credit/report readers retain dispatch and PR facts. The lifetime-accounting caller supplies the narrower `streakRefusal` exclusion to `lifetime-identity-index.ts`. |
+
+**Producers and other meanings of verdict.**
+
+| Module | Classification and rationale |
+|---|---|
+| `src/cli/commands/fix.ts` | Type reference. `FixProgressResult["verdict"]` is a fix-progress decision. |
+| `src/cli/commands/run-task-verb.ts` | Producer. Emits terminal verdicts for both pre-assignment exits and worker outcomes, and recognizes the step to flush a pending start and avoid duplicate terminals. |
+| `benchmark-aa-prospective.ts` | Producer. Writes trial terminal receipts with the assigned unit's receipt id. |
+| `block-reason.ts` | Result classification. Maps `RunResult.verdict` to failure and fixability classes. |
+| `capability-inspection.ts` | Inspection decision. The verdict is a capability allow/refuse/unknown/unavailable result. |
+| `ci-lesson-recurrence.ts` | Lesson outcome. The verdict is derived from gate history as held, recurred or unmeasurable. |
+| `gardener-opportunity-evidence.ts` | Effect outcome. Validates a saved helped/hurt/unchanged/insufficient-evidence finding. |
+| `gate-posture.ts` | Gate decision. The quoted field describes risk-judge output and its gate consequence. |
+| `judge-calibration.ts` | Judge outcome. Samples review and risk-judge decisions against human labels. |
+| `merged-ratchet-verdict.ts` | Ratchet decision. The verdict describes a baseline comparison or verification outcome. |
+| `non-worker-verdict.ts` | Shared predicate and producer support. Interprets supplied terminal rows and generates assignment-marker fields for loggers. Its callers choose their counting populations. |
+| `object-reaper.ts` | Maintenance decision. The quoted verdict field describes the repository maintenance disposition. |
+| `redesign-gardener.ts` | Redesign decision. The verdict describes amend/split/retire/grill decisions and their receipts. |
+| `refresh-value.ts` | Judge response. The quoted verdict is an overlap/independent judgment. |
+| `run-child.ts` | Child result/status. Its verdict category comes from the child's exit code and cause plus the adopted run result. |
+| `selector-shadow-gardener.ts` | Trial report. The quoted field is the selector shadow report's verdict. |
+| `skill-eval-command.ts` | Skill evaluation. Displays the verdict of the held-out skill trial. |
+| `skill-eval.ts` | Skill evaluation. Scores corpus proof outcomes and writes `skill_eval.attempt`/`skill_eval.result` rows. |
+| `triage.ts` | Triage decision. The `verdict` variant is the parsed feedback recommendation. |
+| `wipe-test.ts` | Paired test result. Compares `RunResult.verdict` values and measures paired wipe-test receipts. |
+
 ## 14. Immediate queue
 
 **SETUP COMPLETE (2026-07-14)** — the full inventory (repos, org settings, workspace, auth, deny-floor)
@@ -3194,6 +3246,19 @@ higher-thinking mount than the coding agents; relative, config-validated, flywhe
 
 ## Banked queue
 
+- record-location W1-T16831 (W1-T17403): the follow-up of run `W1-T16831-1797468046094` requested the authoritative record at head `c4a296e829c46261b2eacd28c0267bdd910e0905`. The supplied ledger extract's rows 188 (`report.followups`) and 423 (`followup.harvested`) carry that request; its 452 rows end at 2026-12-18T22:49:55.931Z, with two unread archives reported, so it is bounded context rather than a complete host history.
+  - t16831-search-keys: searched from checkout HEAD and cached `origin/main` `e596bcd884c2766d71e1b74cb9db8989347563ea` on 2026-12-20: `git log --all -S'W1-T16831' --oneline`, `git log --all --grep='W1-T16831' --oneline`, and `git log --all --grep='Remudero-Task: W1-T16831' --oneline`. These cover all locally available refs, not inaccessible remote objects. At both cached `origin/main` and originating head `c4a296e829c46261b2eacd28c0267bdd910e0905`, `git ls-tree -r --name-only <ref> -- plan/tasks.yaml plan/tasks.d/` enumerated 5,351 catalog files with no `*T16831*` path; `git grep -n '^- id: W1-T16831$' <ref> -- plan/tasks.yaml plan/tasks.d/` found no record, while the same query for `W1-T2631` matched a shard in each tree as a positive control. Live `git ls-remote origin refs/heads/main` advertised `e8b7b97c770ea9f3af84d35dc10183a8e1065402`, unavailable locally; no fetch was performed, so the cached-tree result does not describe live main.
+  - Local history results: the all-ref pickaxe returned no occurrence-changing commit; the same catalog-history query for `W1-T2631` returned three commits as a positive control. Both message and trailer searches found `302c8a5abfd7b22179603f823f1ef0934a1437ab` and merge `40df4dabdff2d8d8d5332710b9759046be076107` (#22611). Reading their complete bodies found task trailers, not a task record or criteria; the authoritative criteria below come from the ops shard.
+  - t16831-outcome: the record landed in `craigoley/remudero-ops`, at the [immutable catalog shard](https://github.com/craigoley/remudero-ops/blob/598318d5f5878cd8ab28fdc10e8a5bd8d5f98933/plan/tasks.d/W1-T16831-trace-review-finding-identity-and-anchor-category-dedup-across-modules.yaml), commit `598318d5f5878cd8ab28fdc10e8a5bd8d5f98933`, blob `e23a1337cfed32409fda774e44c6b27f95fc5836`. An authenticated read verified `- id: W1-T16831`; the GitHub API confirms [ops PR #4106](https://github.com/craigoley/remudero-ops/pull/4106) merged at that commit on 2026-12-13T13:22:59Z. The shard is also readable on ops `main`. Its acceptance claims and proofs, verbatim from the pinned commit:
+
+    > The recon report maps capture identity, receipt lineage, and cross-task finding-class dedup to their source modules and functions.
+    >
+    > grep: Capture identity: in docs/recon/review-finding-anchor-category-dedup.md
+    >
+    > The report names a source-grounded implementation home and test target, and preserves the telemetry-only, gate-neutral boundary.
+    >
+    > grep: Candidate implementation home: in docs/recon/review-finding-anchor-category-dedup.md
+
 - W1-T9156 reserves space for forthcoming tasks tied to followup W1-T3187-1790474289117,
   ratified via `rmd approve` on 2026-09-27: locate the current product console's escalation
   renderer and disposition state. The original daemon console was retired; this reservation
@@ -3209,6 +3274,7 @@ higher-thinking mount than the coding agents; relative, config-validated, flywhe
 - P25-RATIFICATION-SCAFFOLD (W1-T15086) — initial plan ratification entry, awaiting operator review.
   It records no approval. Background: P25, the ratification inbox (W1-T110, W1-T111).
   - P25-RATIFICATION-SOURCE: followup:W1-T9267-1795514054103:2026-11-24T10:03:06.744Z:1
+- record-location W1-T16731: see [the recovered task record](docs/forensics/recovered-task-records.md#recovered-record-4--w1-t16731).
 - record-location W1-T14651 (W1-T15149): no task record for W1-T14651 landed. No `plan/tasks.d/*T14651*` file exists at any ref, and `plan/tasks.yaml` has no such `- id:`.
   - task-record-location-is-explicit: the id is carried only by code and fix-up commits (e.g. PR #20737, `src/lib/queue-judge-gardener.ts`); no alternate-named record was found, and none is invented here.
 - record-location W1-T13380 (W1-T14357): the question was raised by the follow-up of run W1-T13380-1795347667660. No task record for W1-T13380 landed: no `plan/tasks.d/*T13380*` file exists at any ref, `plan/tasks.yaml` has no such `- id:`, and `git log --all -S'T13380' -- plan` finds nothing.
@@ -3223,8 +3289,221 @@ higher-thinking mount than the coding agents; relative, config-validated, flywhe
     >   the same head, body and reviewer code twice is held and escalated once as
     >   W1-T13193 does for a setup refusal, never retried without bound.
   - t13380-pr-20750-state (W1-T16777): merged; head sha b5588b920049634d77dcda0ca33c4dd4f5200cf2 (`git ls-remote origin 'refs/pull/20750/*'`, 2026-12-13); merge commit 9c6614b1f67b8e0b377452056cff1cda23153bab is an ancestor of origin/main at 75fb40a2b3, committed 2026-11-24T21:37:33Z. The GitHub pulls API read was refused this run by the gh cadence floor (W1-T3275), so state `merged` rests on the merge commit's ancestry, not on an API response read in this run.
-- record-location W1-T15571 (W1-T16714): unchecked. W1-T15571 ops-catalog read at craigoley/remudero-ops origin/main failed: `git ls-remote https://github.com/craigoley/remudero-ops HEAD` from this host returned "could not read Username" (no credentials), so no commit was read and no blob path is known. Unreadable is not absent: the catalog may well hold the record.
-  - t15571-public-reads: `plan/tasks.d/*T15571*` does not exist and `plan/tasks.yaml` has no such `- id:` at 48d3239ec1; the id is credited gate-side as PR #22013 (banked queue, `docs/ORIENTATION.md`). No record is invented here. `taskRecordPath` reads only the public plan, so it cannot see an ops-only record.
+- record-location W1-T14272: PR #9286 maps to W1-T5726, not W1-T14272. The [stored PR body](https://github.com/craigoley/remudero/pull/9286) carries `Remudero-Task: W1-T5726` and head `run-W1-T5726-1791192375677`; GitHub reports it merged. Its discussion (dependency-review comment and advisory docs-awareness review), read on 2026-12-20, does not establish W1-T14272's intent or explain the root dotfiles added by merge commit `43bf048c36c715aab93a26c2df9fc850e2935fb7`.
+  - Authoritative record recovered: the [pinned ops catalog shard](https://github.com/craigoley/remudero-ops/blob/2006be864d8bf580c597407a9166b6c5b4d22499/plan/tasks.d/W1-T14272-record-whether-root-dotfiles-are-harness-artifacts-and-what-the-empty-gi.yaml), read through the authenticated GitHub connection on 2026-12-20, contains `id: W1-T14272` (blob `08b785d7591af9f612d5d35905e4dc2cdb221983`). Its title and acceptance establish the task's intent: classify root dotfiles as harness-written or repo-owned with evidence, and document whether the empty `.gitmodules` is tracked, read by code, or should be removed in `docs/forensics/worker-home.md`. They do not assign W1-T5726's review-replay intent to W1-T14272.
+  - Task-record sources checked: public `plan/tasks.yaml`, `plan/tasks.d/` and tracked `reports/` at checkout and cached `origin/main` `bc1cd11d1c2b6a74d7288e4f7b6a458d19d95091` have no W1-T14272 match; W1-T5726 matches eleven files as a positive control. Public plan history (`git log --all -S'W1-T14272' -- plan`) also has no match. The ops `main` recursive tree was complete (`truncated: false`) and supplied the shard above; public absence is not catalog absence.
+  - Run-associated sources checked: [PR #22261](https://github.com/craigoley/remudero/pull/22261) is merged and names head `run-W1-T14272-1797289844966`, commit `98f2f2291e666c22a7454ccabafa28f4514c3206`, and trailer `Remudero-Task: W1-T14272`. Its stored acceptance agrees with the recovered record. Local reads of that commit, merge `81adaab6e0ef13ee5c483d7819032da82eef01fe`, and starting head `1981c2121fad7318589409fa8e82aa792dbb3222` distinguish the resulting [`root-dotfiles` report](docs/forensics/worker-home.md#root-dotfiles) from the earlier tree, which lacks that section and a public task record. Live remote listing found no surviving W1-T14272 run branch; `refs/rmd-id/W1-T14272` resolves to an ID reservation, not a task record. Host run logs and inaccessible refs were not searched.
+  - Evidence boundary: W1-T14272 intent remains unresolved after checking task records and run sources only if no authoritative record is recovered; the pinned ops shard resolves that task-intent gap here. The original writer of the empty root dotfiles and the reason for retaining them remain unknown; neither PR #9286's discussion nor the recovered task record establishes those facts.
+- record-location W1-T14259 (W1-T17153): found and read the task record in `craigoley/remudero-ops`, `refs/heads/main` pinned to commit `86347ccbe257280363f226255127928706f604e5`, through the authenticated GitHub connection on 2026-12-20.
+  - t14259-record-path: `plan/tasks.d/W1-T14259-measure-one-full-day-of-attributable-npm-runs-cpu-time-and-lockfile-reus.yaml`, blob `96be210f6bb29e5ad7ea3a2c822e3dd277353a77`, contains `- id: W1-T14259`. The catalog tree listing was complete (`truncated: false`); the file was read at the pinned commit. This is the record location; no record or criteria are reconstructed here.
+  - t14259-plan-search: at checkout HEAD and cached `origin/main` `64272815fa87cf56fd8674b78ac744115dc9b248` (behind-count 0), neither `plan/tasks.yaml` nor `plan/tasks.d/` contains the id or a `*T14259*` path. Across all local refs, `git log --all -S'W1-T14259' -- plan` returns no commits. A case-insensitive content scan of all 18,553 reachable plan blobs also returns zero; positive control `W1-T10000` matches 179 blobs. Extending the scan to every locally readable tip advertised by `git ls-remote origin` covers 18,587 plan blobs, still zero target matches and 179 control matches, with no target-named path.
+  - t14259-originating-run: cached `origin/run-W1-T14259-1797308376353` resolves to `141259b8f417933626528070f73aa4012252f62d`; the named starting head `1f16c2c226a0abc28292f06c5f0678585267dff9` belongs to W1-T16908. Both plan trees and their ancestry were checked: no target path, YAML id, plan-content occurrence or plan pickaxe result. The starting head's ancestry has no W1-T14259 trailer; the cached run's ancestry has the two worker commits below.
+  - t14259-trailer-search: `git log --all --grep='Remudero-Task: W1-T14259'` and the exact anchored trailer search find `8a9b52edf10fa5ae2c0192bb1895eee5cdf8b90d`, `141259b8f417933626528070f73aa4012252f62d` and `a409220016eee522997d3b9b7baea0d48d07d5ff` (#22283); including locally readable advertised remote tips finds the same three. The same trailer query finds W1-T10000 as a positive control. These commits carry the id and forensic report work, not a task-record file or a complete criteria block; the catalog file above supplies the actual record.
+  - t14259-live-remote: the remote was readable and advertised main at the checkout SHA, but no `refs/heads/run-W1-T14259-*`. It advertised `refs/rmd-id/W1-T14259` at `585d1b9a96e3e7a30a4b0b5747fbd2bde466b567`; reading that commit shows an id reservation with an empty tree and no parents, not a task record.
+  - t14259-unchecked: 22,100 distinct advertised remote tip objects were unavailable locally, including historical `refs/pull/*` objects and `refs/heads/heartbeat-azure`; their trees and ancestry remain unchecked, not absent. Unreachable objects and ops-catalog refs/history other than the pinned main tree were not searched. The located catalog record resolves this bounded search without asserting global absence or restoring a shard.
+- record-location W1-T15571 (W1-T16714): W1-T15571 ops-catalog read at `craigoley/remudero-ops`, `refs/heads/main` pinned to commit `4f0c3537f62edf33c20388f42f1f472b22232c72`, succeeded through the authenticated GitHub connection on 2026-12-19.
+  - w1-t15571-record-location-result: found and read `plan/tasks.d/W1-T15571-classify-wipe-test-attempt-branches-against-the-pair-rows-that-name-thei.yaml` at that repository and commit; its record ID is `W1-T15571` (blob `b947e96c436cbc4603e37c29fdf0a326b560ab7f`).
+  - t15571-public-reads: at `craigoley/remudero` commit `5decdaf5976d2ecae195ac9fd28e636a7171534e`, tracked `plan/` has no W1-T15571 occurrence. Local-ref history searches for deleted `plan/tasks.d/*T15571*` shards and occurrence changes in `plan/tasks.yaml` also returned no matches. These bounded public searches do not establish absence from the ops catalog. W1-T16714's earlier credential failure was an access limit; the authenticated catalog read above resolves it without inventing a public record.
+- record-location W1-T14257 (W1-T17094): the authoritative record is the [ops catalog shard](https://github.com/craigoley/remudero-ops/blob/main/plan/tasks.d/w1-t14257-selector-shadow-miss.yaml), read on `main` as blob `9275aed02db174890dab4698b3b8b42ea7d1acdc`. The same record ID was verified at the [original filing](https://github.com/craigoley/remudero-ops/pull/283), commit `393e61d53f455e5bbd4c52a356cf7c459e28ede6`.
+  - Public plan: `plan/tasks.yaml` and `plan/tasks.d/` contain no W1-T14257 entry at checkout `46c9b473ed5c2d047d2f29689edf384302407324` or checked `origin/main` (`3d3e9df84e5f682d8531d9b52169783d430ee4ad`). No public entry was added (no record invented).
+  - Public refs: `git log --all -S'W1-T14257' -- plan/tasks.yaml plan/tasks.d` and the all-ref shard filename search found no local history of the entry. Both searches also found no entry in the 1,866 additional commits reachable from advertised refs with locally readable commit objects. `git ls-remote origin` found `refs/rmd-id/W1-T14257`, whose [commit is an ID reservation](https://github.com/craigoley/remudero/commit/8bd23cdae1325c9d89f1a13673cee62fc1481958). The 22,149 advertised ref rows without locally readable trees are unchecked for plan contents.
+  - Worker run `W1-T14257-1797158406441`: the supplied host-ledger extract `.rmd-evidence/W1-T17094.ledger.ndjson` has 313 exact `run_id` matches in 343 rows. Line 314 records `handed_off` with reason `orphaned-by-restart`. The live host ledger is unchecked because this workspace cannot read host state.
+  - Feedback inbox: the exact run ID had no match in tracked `plan/feedback/`. The extract's line 320 records `inbox.drafted` for proposal `followup:W1-T14257-1797158406441:2026-12-13T10:46:52.673Z:0`. Line 338 links to the [ratification that filed W1-T17094](https://github.com/craigoley/remudero-ops/pull/4533). The live inbox (`state/inbox-proposals.json`, `state/inbox-proposals.d/`, and `state/inbox-drafts.json`) is unchecked because this workspace cannot read host state.
+  - Original CI failure: the shard points to [Actions run 44987567703](https://github.com/craigoley/remudero/actions/runs/44987567703) on [PR #20070](https://github.com/craigoley/remudero/pull/20070) at `9eaae8af032e831e91cb0b15cb498e0bff7e1fc0`. GitHub reports a completed run with conclusion `failure`.
+  - Regression tests from [the merged repair](https://github.com/craigoley/remudero/pull/22169) live in `test/the-affected-suite-selector-runs-in-shadow.test.ts`. They cover selection and shadow reporting for the recorded routing-policy estimate suite and preservation of prior selections. The ops shard remains the authoritative task record.
+    - `W1-T14257: the selector covers the recorded suite for every recorded edge`
+    - `W1-T14257: the shadow record reads the recorded suite as selected for every recorded edge`
+    - `W1-T14257: the selector still selects every suite it selected before the repair`
+- t14273-record-location (W1-T17165): the authoritative W1-T14273 task record is the [ops catalog shard on `main`](https://github.com/craigoley/remudero-ops/blob/main/plan/tasks.d/W1-T14273-decide-the-learning-lookup-content-identity-reuse-once-the-helper-lands.yaml), verified as blob `cab6af99d82d6112e7bf82d9d29049af9f382e3e`. The same task ID appears at the head of [ops filing PR #293](https://github.com/craigoley/remudero-ops/pull/293), which merged on 2026-11-22.
+  - The tracked public `plan/` has no exact W1-T14273 match at checkout `2cda39b420`. The resulting learning-lookup decision is recorded separately in [`DECISIONS.md`](DECISIONS.md#2026-12-15--w1-t14273-learning-lookup-retains-its-payload-identity), merged in [public PR #22288](https://github.com/craigoley/remudero/pull/22288).
+- record-location W1-T15753 (W1-T17173): located the authoritative record in the [pinned ops catalog shard](https://github.com/craigoley/remudero-ops/blob/4bd6296b158772cc30eeeda314f02939a9b61ab8/plan/tasks.d/w1-t15753-selector-shadow-miss.yaml). Reads at commit `4bd6296b158772cc30eeeda314f02939a9b61ab8` and ops `main` returned blob `be3e58f9d33242f55aff2cc77dac3d609dae7eb2` with the ID `W1-T15753`. The [original ops filing, PR #2442](https://github.com/craigoley/remudero-ops/pull/2442), added that shard and merged on 2026-12-02.
+  - Public catalog: `plan/tasks.yaml` and `plan/tasks.d/` contain no `W1-T15753` match at `926ecfda40a8c8246bce5ca2d7047a9d8b34367a`, the checkout and advertised public `main` tip at verification. The same search found the `W1-T13752` record as a positive control.
+  - Coverage evidence: the shard identifies `test/ci/gates/the-mutation-importer-map-sees-package-import-aliases.test.ts` as the missed suite in [Actions run 46850988584](https://github.com/craigoley/remudero/actions/runs/46850988584) for [public PR #21502](https://github.com/craigoley/remudero/pull/21502) at head `b2bba1a32ec5efbc1953e9623894171cc4308cfc`. GitHub reports that the run completed with conclusion `failure`.
+  - Repair provenance: the branch for worker run `W1-T15753-1797315968755` merged via [public PR #22292](https://github.com/craigoley/remudero/pull/22292) on 2026-12-15 at 07:37:23 UTC. Merge commit `900f776afbc6d02b1c85556f6f829b4f01bf37da` carries the `Remudero-Task: W1-T15753` trailer.
+- **W1-T16458-RECORD-LOCATION** — The authoritative record is `craigoley/remudero-ops:plan/tasks.d/w1-t16458-selector-shadow-miss.yaml`. The [pinned ops shard](https://github.com/craigoley/remudero-ops/blob/19285ebeebd4eeebf2cfd40ade60533f18f48d43/plan/tasks.d/w1-t16458-selector-shadow-miss.yaml) contains `id: W1-T16458` and resolves to blob `c62e44e323219c696945ffd04dc2bb82db5b7adf`.
+  - The public catalog and tracked files under `reports/` had no W1-T16458 match at `4a87579ddbe4ec6159750f30c78aec924b5e1036` (checkout and cached `origin/main`). The same search found the W1-T13752 record in the public catalog.
+  - **W1-T16458-CI-EVIDENCE** — GitHub Actions [CI run 48452002243](https://github.com/craigoley/remudero/actions/runs/48452002243) concluded `failure` on 2026-12-10 for [PR #21957](https://github.com/craigoley/remudero/pull/21957) at head `dc45d8a4594b813406635d5de69234fe78d3ef3f`. The [coverage shard job log (148830429934)](https://github.com/craigoley/remudero/actions/runs/48452002243/job/148830429934) identifies `test/worker/run-task/a-hand-filing-follows-the-plan-destination.test.ts` as a failed suite and records `floor=missed`, `narrow=missed`, `impact=missed`, and `retry=failed`. The coverage shard ran the suite and retried it without instrumentation. The shadow selector measured whether the suite would have been selected.
+  - [Repair PR #22421](https://github.com/craigoley/remudero/pull/22421) merged on 2026-12-16 as `ccbf09a07f5d9118d85c283831aae5f8bac794a7`. The merge commit carries the W1-T16458 trailer and adds a selector edge for each of the three paths changed in the failing PR.
+- record-location W1-T16516 (W1-T17175): run `W1-T16516-1797317937133` produced the [W1-T15817 recovered record](https://github.com/craigoley/remudero/blob/93d985e025db3a69f032197ea5a1caaf82a102c8/docs/ORIENTATION.md#w1-t15817-recovered-record) section. Its original task record, `W1-T15817`, was read from the [ops catalog shard at its filing commit](https://github.com/craigoley/remudero-ops/blob/1383695c0889558505c2c42ac231965612931510/plan/tasks.d/W1-T15817-a-runs-token-spend-is-attributed-to-named-waste-patterns.yaml).
+- W1-T16561 custody record path (W1-T17178) is [`docs/forensics/w1-t15495-record-custody.md`](docs/forensics/w1-t15495-record-custody.md). The report was published in merge commit `3c2e9e61a1563dafd47fc81c61312ac93479d49e` by [public PR #22295](https://github.com/craigoley/remudero/pull/22295).
+  - The canonical task record is at `plan/tasks.d/W1-T16561-custody-check-for-a-triage-incident-record-that-exists-only-in-its-workt.yaml` in `craigoley/remudero-ops`. The [pinned shard](https://github.com/craigoley/remudero-ops/blob/1ab97c92c9e1b47f40829192b01f3aadf2af4d8e/plan/tasks.d/W1-T16561-custody-check-for-a-triage-incident-record-that-exists-only-in-its-workt.yaml) contains `id: W1-T16561` and names the report as its deliverable.
+- W1-T16068 selector repair confirmation (W1-T17189). Filed acceptance criteria and proofs, quoted from the [pinned ops catalog record](https://github.com/craigoley/remudero-ops/blob/ecf147026bc495ce0f88807f4146911b65a4a82f/plan/tasks.d/w1-t16068-selector-shadow-miss.yaml).
+
+  > - the narrow selector includes the recorded missed suite when each recorded edge is exercised
+  >   - `unit test: W1-T16068: the selector covers the recorded suite for every recorded edge`
+  > - the shadow record that reported the miss reads the recorded missed suite as selected when each recorded edge is replayed through the selector
+  >   - `unit test: W1-T16068: the shadow record reads the recorded suite as selected for every recorded edge`
+  > - invariant:selector-keeps-its-selections — a suite the selector selected for a changed path before the repair is still selected for that path after it
+  >   - `unit test: W1-T16068: the selector still selects every suite it selected before the repair` (guard)
+
+  - The observed miss was in coverage shard 3/16, attempt 1 of run `47409635816` for PR #21716 at head `e7292f35eb3b85662ae448e0e98077be5bb272b2`. The shard ran `test/review/a-verified-mover-removal-is-admitted-and-every-other-move-shape-fails-closed.test.ts` on its coverage pass and retried the failed file once without instrumentation. The same test failed again. The shard's shadow record reported `floor=selected`, `narrow=missed`, `impact=missed`, and `retry=failed` for the suite. [Original shard log](https://github.com/craigoley/remudero/actions/runs/47409635816/job/145309524551)
+  - The [PR diff](https://github.com/craigoley/remudero/pull/21716/files) changed the three filed candidate edges together: `src/lib/ledger.ts`, `src/lib/plan-task-move.ts`, and `test/plan/an-in-flight-catalog-move-that-stalls-is-reported.test.ts`. The shard observed one miss for that combined change. The regressions isolate each edge.
+  - The `moverRemoval` block in [`src/lib/affected-suites.ts`](src/lib/affected-suites.ts) adds the suite through the existing path-reader selection when any of those paths changes and the suite is present. The first two [regressions](test/the-affected-suite-selector-runs-in-shadow.test.ts) exercise each path independently and check narrow selection and the shadow verdict with `retry=failed`. The preservation guard checks prior floor and narrow selections. A comparison of the selector before and at merge `d414bb55b0` and at checkout `08aea2b2a8` reproduced `missed → selected → selected` on each edge and on all three together, with prior selections retained in the guard fixture. [Merged repair #22310](https://github.com/craigoley/remudero/pull/22310) · [Hosted proof results](https://github.com/craigoley/remudero/pull/22310#issuecomment-7729657265)
+  - **Closed.** The landed repair satisfies all three filed criteria and covers the recorded miss. No follow-up task was filed.
+- **RECON FINDING W1-T16214.** The original record was recovered through the authenticated GitHub connection from `plan/tasks.d/w1-t16214-selector-shadow-miss.yaml` in `craigoley/remudero-ops` at commit `9e3ff814bdaaf722bdee144f7348fc78cef8eb98`, blob `1158923bbf195bf858b58351be332ecfe063e11b`. [Original task record](https://github.com/craigoley/remudero-ops/blob/9e3ff814bdaaf722bdee144f7348fc78cef8eb98/plan/tasks.d/w1-t16214-selector-shadow-miss.yaml)
+  - The search used run `W1-T16214-1797333872912` and originating head b5d3f8f6123998486d88273ac353d9e60e03c62e. The head resolves locally. GitHub confirms that branch `run-W1-T16214-1797333872912` merged on 2026-12-15 under the `Remudero-Task: W1-T16214` trailer. [Public PR #22323](https://github.com/craigoley/remudero/pull/22323)
+  - The record's design exercises the affected-suite selector separately for `src/lib/arm-auto-merge.ts` and `test/github/a-pr-is-not-armed-on-ci-that-missed-mains-change-to-its-own-files.test.ts`. Acceptance requires the narrow selector to include `test/shadow-instance-safety.test.ts` for each input, each replay through `shadowRecord` to report the suite as `selected`, and every prior suite selection for a changed path to be preserved.
+  - The public `plan/tasks.yaml` and `plan/tasks.d/` searches found `W1-T13752` as a positive control and no `W1-T16214` match at either the originating head or public `main` at `8b53587c658f66d0afc0b439e0a00497760c1449`. The live remote advertised `main` and returned no matching run or dispatch ref for `W1-T16214`. Host run logs were outside the workspace's read scope. The exact ops shard was readable and supplied the record.
+- record-location W1-T16614 (W1-T17203). The authoritative record lives in `craigoley/remudero-ops`
+  at `plan/tasks.d/W1-T16614-a-capped-pass-hold-escalates-once-instead-of-re-reviewing-forever.yaml`.
+  GitHub reads at `main` and commit `88d5ae622282ba6745167eceba81aa3778382966` returned the same
+  blob `a74354678d7ca59c0cb2fad8432d2b6bb7a3cc2a`, whose YAML declares `id: W1-T16614` and
+  contains both acceptance criteria. [Pinned task record](https://github.com/craigoley/remudero-ops/blob/88d5ae622282ba6745167eceba81aa3778382966/plan/tasks.d/W1-T16614-a-capped-pass-hold-escalates-once-instead-of-re-reviewing-forever.yaml)
+  - In `craigoley/remudero`, the tracked `plan/` and `reports/` searches found no W1-T16614 match
+    at `origin/main` (`16488a8327`) or the cached run head (`9793305195`). The same search found
+    W1-T5726 in 11 files per snapshot. GitHub confirms the implementation merged on 2026-12-15
+    under the `Remudero-Task: W1-T16614` trailer. [Public PR #22358](https://github.com/craigoley/remudero/pull/22358)
+- **t15051-record-resolution (W1-T17223).** The authoritative W1-T15051 record was recovered through GitHub from `craigoley/remudero-ops`. The [original catalog shard](https://github.com/craigoley/remudero-ops/blob/02d188aac20c1aca1257e7d578bab689839ca86d%5E/plan/tasks.d/W1-T15051-record-the-exit-code-error-and-reason-of-the-six-feedback-landing-review.yaml) (blob `819876cf5d8d5b8b4fe9336779a98d9d4b0ed7fa`) and the [amended shard](https://github.com/craigoley/remudero-ops/blob/02d188aac20c1aca1257e7d578bab689839ca86d/plan/tasks.d/W1-T15051-record-the-exit-code-error-and-reason-of-the-six-feedback-landing-review.yaml) (blob `9d4d4ef443ddfde0b8674e5907790979ba8f712c`) both contain the task ID. The stored body of [public PR #22413](https://github.com/craigoley/remudero/pull/22413) preserves the original title and acceptance.
+  - The public catalog search found W1-T13752 as a positive control and returned no W1-T15051 match in `plan/tasks.yaml` or `plan/tasks.d/` at either the originating head `89dd8e723fe53f4b10dc2293f4959417f1efe6a2` or `origin/main` at `16488a8327d90ed3fa51fee1ad6b8148ff96bcb1`. Host run logs and the live operator ledger were outside the workspace's read scope. The published extract leaves the identities of the original six rows unresolved.
+  - **t15051-criteria-resolution.** The recovered scope was “Record the exit_code, error and reason of the six feedback.landing_review.failed rows and whether any came after 2026-10-27”. Both versions specify `docs/forensics/feedback-landing.md` as the deliverable.
+    - Original acceptance — The forensics page names the exit_code, error or reason of each of the six feedback.landing_review.failed rows, and states whether any row is dated after 2026-10-27, so the scout symptom task W1-T10232 can say which review failures to fix.
+    - Amended acceptance — The forensics page counts the feedback.landing_review.failed rows in the extracted window by exit_code, error and reason, names the window, and states how many rows are dated after 2026-10-27, so the scout symptom task W1-T10232 can say which review failures to fix. The amendment specifies a 75-day extraction.
+    - Both versions use the proof `grep: Landing review failures: ledger census in docs/forensics/feedback-landing.md`.
+  - PR #22413 merged on 2026-12-16 at 02:09:22 UTC. The [published census](https://github.com/craigoley/remudero/blob/3c0b0aa706fba2d7ff3e7daf9962f1bccd2f6c3b/docs/forensics/feedback-landing.md#L467) reports 163 rows in the half-open window from `2026-10-02T00:38:41.574Z` to `2026-12-16T00:38:41.574Z`, including 134 dated after 2026-10-27.
+- **w1-t16832-authoritative-record (W1-T17423).** Verified on 2026-12-20 through the
+  GitHub connector: the [authoritative W1-T16832 record](https://github.com/craigoley/remudero-ops/blob/main/plan/tasks.d/W1-T16832-recon-the-triage-record-pr-s-live-state-and-its-base-staleness-against-m.yaml)
+  is in `craigoley/remudero-ops`, blob `da5942c6bef911e97d7747c1908501370d3acf9a`,
+  and declares `id: W1-T16832`. Its title is “Recon the triage record PR's live state and
+  its base staleness against main”. [Ops #4107](https://github.com/craigoley/remudero-ops/pull/4107)
+  filed that exact shard: the API's changed-file list contains it, and the PR body names
+  W1-T16832. The API confirms **MERGED**, 2026-12-13T13:29:51Z, into `main`, merge
+  `5383eafaf4f2b6c2f7c410210440ec85f229bc0c`.
+  - The implementation is a separate [core #22641](https://github.com/craigoley/remudero/pull/22641):
+    API-confirmed **MERGED**, 2026-12-17T12:35:49Z, merge
+    `b232bb9d894294de9419c4cfdd88f864adc08d27`, with exact body trailer
+    `Remudero-Task: W1-T16832` and branch `run-W1-T16832-1797484290607`.
+    Its [retained report](docs/recon/triage-record-pr-state-and-base.md) is present at
+    checkout HEAD `c1215368eaace2d83ed9d6f32170ed3b8558d65d`; cached `origin/main`
+    matched HEAD (behind-count: 0). Live remote-main freshness was not measured.
+- **w1-t16832-triage-pr (W1-T17423).** The identified W1-T16628 record filing is
+  [ops #3857](https://github.com/craigoley/remudero-ops/pull/3857), distinct from W1-T16832's
+  filing and implementation above. Its title/body explicitly name W1-T16628, its API
+  changed-file list includes `plan/tasks.d/W1-T16628-a-created-path-is-a-declared-path.yaml`,
+  and [that shard at the merge](https://github.com/craigoley/remudero-ops/blob/2cc8e1f948c4672e28f4bf85aecbe7ae6cc6d82e/plan/tasks.d/W1-T16628-a-created-path-is-a-declared-path.yaml)
+  declares `id: W1-T16628`. The API confirms **MERGED**, 2026-12-11T18:10:25Z,
+  into `main`, merge `2cc8e1f948c4672e28f4bf85aecbe7ae6cc6d82e`; returned base SHA
+  `2d9504a2a2c02b7d82ea7714a201d9241d54a78c` does not establish the triage worktree's base.
+  - This verifies the record filing's identity and state, but not that the historical
+    triage worktree intended to land #3857: the retained report explicitly lacks a run
+    receipt linking them, and host run logs are outside this workspace's read scope.
+    That particular association and worktree base remain unverified.
+  - [Core #3901](https://github.com/craigoley/remudero/pull/3901) is instead the measurement
+    console change: API-confirmed **MERGED**, 2026-09-04T13:21:51Z, merge
+    `923a346b41895926e7bfdd3ce69060bd988579c6`, with body trailer `Remudero-Task: W1-T2660`
+    and branch `run-W1-T2660-1788522282191`. Its state and attribution do not identify a
+    triage record PR or prove that a historical worktree used that commit as its base.
+- **t16305-record-location (W1-T17471).** The authoritative record is in the
+  `craigoley/remudero-ops` catalog at
+  `plan/tasks.d/W1-T16305-a-quiet-queued-test-only-draft-or-investigation-is-named-quiet-open-with.yaml`.
+  The [pinned ops shard](https://github.com/craigoley/remudero-ops/blob/eb6c1607759552497cbe5d524f45eb79775f99ad/plan/tasks.d/W1-T16305-a-quiet-queued-test-only-draft-or-investigation-is-named-quiet-open-with.yaml)
+  declares `id: W1-T16305` and resolves to blob `03e413afa45deef9a61fb3cccf1ac9091e7d9723`.
+  Its acceptance criteria say `quietOpenState` classifies queued test-only drafts and
+  investigations past the caller-supplied quiet age as `quiet-open` when none of the
+  `merged`, `rescoped`, or `finding-recorded` exits applies. Quiet age alone never
+  supplies retirement evidence.
+  - [Ops filing PR #3444](https://github.com/craigoley/remudero-ops/pull/3444) merged on
+    2026-12-07 at `b2e66213ab4bfb74988561a937f8ca25f62eb708`. The shard at that commit
+    resolves to blob `62a68c42618518a9b365ead17d9522b4bc525246`. The two copies differ
+    only in the status field, which changed from `queued` to `merged`.
+  - [Public implementation PR #22675](https://github.com/craigoley/remudero/pull/22675)
+    merged on 2026-12-17 at `78a9c3ceb7692cbde9615c61c6cbe2da5aa490be`. GitHub confirms
+    the merge, the body trailer `Remudero-Task: W1-T16305`, and the head branch
+    `run-W1-T16305-1797508278181`.
+  - The public catalog search for `W1-T16305` in `plan/tasks.yaml` and `plan/tasks.d/`
+    found no match at `6c789de8a4483707185d93ec24f55a1d2c3eb747` (checkout HEAD and
+    cached `origin/main`). The same search found the `W1-T13752` shard. The advertised
+    public `main` tip `f55a6684c98d5a9207be0156367f9811188e14a9` was one commit ahead
+    with no catalog changes.
+- **W1-T16411-source-resolution:** The authoritative task source is the
+  `craigoley/remudero-ops` catalog, verified through the GitHub connector on 2026-12-20
+  at full repository revision `c433538f8e5e2deea202bfd309ea17cc97a6c2c5`.
+  The [pinned task shard](https://github.com/craigoley/remudero-ops/blob/c433538f8e5e2deea202bfd309ea17cc97a6c2c5/plan/tasks.d/W1-T16411-plan-repair-reads-an-ops-catalog-shard-at-origin-main-never-from-the-ops.yaml)
+  declares `id: W1-T16411`, titled “Plan repair reads an ops-catalog shard at origin/main,
+  never from the ops working tree”. This is a verified catalog snapshot; the original
+  filing revision and catalog revision consumed by the original run remain unresolved.
+  The public checkout at `34cd951ab0aa01a694864f2ab95c8ff1337ee45d` (also cached
+  `origin/main`, behind-count 0) lacked this source-resolution entry; the same search
+  found the neighboring W1-T16305 record-location entry. Live remote-main freshness
+  was not measured. Recovered acceptance criteria and proofs, verbatim:
+
+  ```yaml
+  acceptance:
+    - claim: "an ops-catalog plan repair reads its task shard at origin/main, never from the ops checkout's working tree"
+      proof: "unit test: an ops-catalog plan repair reads its shard at origin/main, not the ops working tree"
+    - claim: "an ops-catalog plan repair with no shard file falls back to plan/tasks.yaml at origin/main"
+      proof: "unit test: an ops-catalog plan repair falls back to plan/tasks.yaml at origin/main when no shard file exists"
+    - claim: "a git failure in the ops-catalog read logs lookup_unreadable and never throws out of the plan-repair rung"
+      proof: "unit test: a plan repair whose ops-catalog read fails logs lookup_unreadable and does not throw"
+    - claim: "invariant:public-repair-reads-unchanged — a public-catalog plan repair still flags its shard from the public working tree"
+      proof: "unit test: a public-catalog plan repair still flags its shard from the public working tree"
+    - claim: "invariant:plan-repair-branch-unchanged — an ops-catalog plan repair opens plan-repair/<task> from origin/main with the same title and body"
+      proof: "unit test: an ops-catalog plan repair opens plan-repair/<task> from origin/main with the same title and body"
+  ```
+
+- **t14237-record-location (W1-T17515).** The authoritative W1-T14237 record is the
+  [filed shard in `craigoley/remudero-ops`](https://github.com/craigoley/remudero-ops/blob/7ec99b0efdba1f202887198d6c3fec7caa9c328d/plan/tasks.d/W1-T14237-a-move-copy-verifies-when-the-tracking-ref-lags-the-pinned-main.yaml),
+  added by [ops PR #267](https://github.com/craigoley/remudero-ops/pull/267). The shard
+  declares `id: W1-T14237` and has blob `8529f6d0a9caeda95693c15a1ade25951b734326`
+  both at filing and at ops `main` revision `25290647edccade2e561a6463feb6fc2e313db8e`,
+  the last commit dated before the historical run timestamp. The exact ops revision
+  read by the dispatcher remains unverified. A search of `plan/tasks.yaml` and
+  `plan/tasks.d/` in the public repository found no W1-T14237 record at this checkout's
+  `origin/main` (`e0173b7ca409f3bbaac325d2bca47d8efc1cb358`), the filing's public
+  reproduction revision, or the implementation branch base and PR head. The same
+  search found the W1-T13752 record at all four revisions.
+- **t14237-checkout-revision (W1-T17515).** Use public commit
+  [`76b67bda4faf07bb5b88c8c8a48605d1fecc6143`](https://github.com/craigoley/remudero/commit/76b67bda4faf07bb5b88c8c8a48605d1fecc6143)
+  to reproduce the filing's starting point. The filed shard names `76b67bda4` as
+  the public `origin/main` revision it inspected and the revision of the reported
+  reproduction. The historical implementation branch was based on
+  [`f80a34383bc35adb4921fb8d85d85929ff0bbfd1`](https://github.com/craigoley/remudero/commit/f80a34383bc35adb4921fb8d85d85929ff0bbfd1),
+  the parent of both implementation heads recorded in the remote-tracking reflog.
+  [Public PR #22701](https://github.com/craigoley/remudero/pull/22701) identifies
+  `run-W1-T14237-1797525927336` and head `ad9f5904d575bb6f0240114dd3beffa5685a7c7f`.
+  The surviving reflog records pushes and the original worktree is absent from the
+  worktree list, so the SHA at initial worktree creation remains unverified.
+
+- **t16698-search-keys (W1-T17538).** On 2026-12-20, a search for the
+  `id: W1-T16698` declaration and shard filenames containing `W1-T16698`
+  found no record in the public repository's `plan/tasks.yaml` or `plan/tasks.d/`
+  at these revisions:
+
+  | Public ref or revision | Commit |
+  | --- | --- |
+  | Checkout `HEAD` and cached `origin/main`, also advertised by `refs/heads/main` | `2596db40ff3bc0c7bbed1dbf5055bcbefbc59b86` |
+  | Historical recon head | `d1287fce96` |
+  | Implementation commit | `64d54d72a0` |
+  | PR #22716 base | `c1488b3638` |
+  | PR #22716 head and retained `origin/run-W1-T16698-1797540289522` | `581a09ce43` |
+  | PR #22716 squash commit | `0cc8cd80d3` |
+
+  `git ls-tree` listed 5,351 catalog paths at each revision and the same
+  `git grep` query found the W1-T13752 declaration at each as a positive control.
+  The authoritative W1-T16698 record is a
+  [`plan/tasks.d/` shard in `craigoley/remudero-ops`](https://github.com/craigoley/remudero-ops/blob/742fb45290740ca107eaebda9201cf54194deaf3/plan/tasks.d/W1-T16698-a-fix-round-that-rebinds-a-census-matched-expression-is-refused-before-push.yaml),
+  filed by [ops PR #3916](https://github.com/craigoley/remudero-ops/pull/3916)
+  at `ef7de6647a0cb24e87686a68050fa9d6cba5a598`.
+- **t16698-scope-evidence (W1-T17538).** The original filing covers
+  `src/lib/fix-round-rename-dodge.ts` and the regression test linked below.
+  The [scope amendment](https://github.com/craigoley/remudero-ops/commit/f30aaaa6b35fb419de5ba15f19bc8061115b98d2)
+  adds `scripts/census-precheck.mjs`. The filed criteria require (1) refusing a
+  binding rewrite before commit and push when an unchanged census reader that
+  targets the source file has a regex that names the expression and matches only
+  the original line, with a reason identifying the reader's file and line and
+  the rewritten line, and (2) preserving existing behavior when no reader
+  qualifies, including existing identifier-rename behavior.
+  [Public PR #22716](https://github.com/craigoley/remudero/pull/22716) merged with
+  the `Remudero-Task: W1-T16698` trailer. The filed grep patterns
+  `W1-T16698 criterion 1` and `W1-T16698 criterion 2` both match the
+  [regression test](test/fix-lane/a-fix-round-that-rebinds-a-census-matched-expression-is-refused-before-push.test.ts)
+  at `0cc8cd80d3` and at the checkout HEAD listed above. The first covers the
+  `named.checkoutDir` reproduction and refusal before commit and push. The
+  second covers rewrites without a qualifying reader.
+- **t16698-unavailable-sources (W1-T17538).** The exact ops catalog revision
+  read by the December 17 dispatcher and the contents of that run's host-side
+  artifacts are unknown. The pinned ops shard verifies the filing, while the
+  public search is limited to the revisions listed above.
+
 - Grill-me protocol as in-harness interactive intake (`rmd chat`) — post-WS-4.
 - Agent Teams as an optional worker sub-mode for parallel exploration inside one task.
 - **Beads import/export adapter** — tasks.yaml stays the schema-tight native substrate; Beads (23k★,
@@ -3299,6 +3578,9 @@ higher-thinking mount than the coding agents; relative, config-validated, flywhe
 - followup:DAEMON-1789303069637:2026-09-13T13:21:14.481Z:0 (PR #5389's coverage-shard (1/4) and coverage-ratchet failed while shard (4/4) and mutation-ratchet passed on a single-file stryker.conf.json diff — "shouldn't touch coverage shards at all" does not hold: diff-class.mjs classifies it SOURCE so the full instrumented suite ran, and test/mutation-trigger-covers-its-own-command.test.ts parses stryker.conf.json's live commandRunner.command inside that same suite, a named content-sensitive coupling; ratified as a bounded read-only forensic pass that names the actual failing test, reproduces it locally twice, and lands on a discrete flake/regression/undetermined verdict) — RATIFIED 2026-09-13 -> W1-T4347.
 - followup:DAEMON-1789343790915:2026-09-14T00:06:38.084Z:0 (the acceptance-author-gate fallback's proof — `grep: ^export function acceptanceAuthorTimeCheck in src/lib/review.ts` — is present at every merge base for any PR that doesn't touch that file, so it is executable but structurally non-discriminating; every plan-only retro-sync PR opened without a hand-written Acceptance block hits this same `proof-discrimination` failure, as #5455 did) — RATIFIED 2026-09-14 -> W1-T4353.
 - ops:W1-T15656 W1-T14998 inherited fixture rerun #20913 — merged as 3a904f49f1 (2026-11-30, the base fix, merged); W1-T14998 final head 022841d5dc52ae2b04befe13afd1ad6601b20f76 (PR #21041, squashed as e77fb0ed4a); fresh run at main db48fe3bd6, `node --test`, one suite at a time: a-light-pass-decides-from-its-last-good-open-pr-list-when-the-read-fails 6/6 pass, a-light-pass-with-no-scope-decides-from-the-tick-reads-open-pr-views 6/6 pass, an-idle-light-pass-decides-from-the-tick-reads-open-pr-views 8/8 pass — both inherited crossings clear; the earlier census result is not evidence about this head.
-- record-location W1-T14908 (W1-T15973): no task record for W1-T14908 landed. No `plan/tasks.d/*T14908*` file exists at any ref searched (main, and the two run branches below), `plan/tasks.yaml` has no such `- id:`, and `git log --all -S'W1-T14908' -- plan` finds nothing.
-  - t14908-originating-run: the originating run is W1-T14908-1796273346115, whose branch `origin/run-W1-T14908-1796273346115` points at head SHA 41b4d7d21ec409a410318df984da601ff9dc79eb (`chore(test): refresh recorded review inputs (#21547)`), a main commit with no task work and no plan record. A second branch, `origin/run-W1-T14908-1796281861731`, carries 34f26519b4 (`fix(review): decode yaml escapes in quoted acceptance values`).
-  - t14908-source-artifact: the id is carried only by commit bcc5a2d945 (PR #21614, trailer `Remudero-Task: W1-T14908`), which changed `src/lib/review.ts` and `test/review/a-double-quoted-body-proof-decodes-as-its-yaml-record-does.test.ts`. The remote ref `refs/rmd-id/W1-T14908` names an object this clone does not hold, so the record's contents stay unavailable; none is invented here.
+- record-location W1-T14908 (W1-T15973): the original record is in `remudero-ops`. On 2026-12-20, the exact shard path and task ID were absent from the `remudero` plan at `origin/main` (`7cf8b38993`, two commits ahead of this checkout), the originating run head `41b4d7d21e`, and the implementation head `34f26519b4`. This entry originated in [remudero PR #22087](https://github.com/craigoley/remudero/pull/22087).
+  - `t14908-ops-filing` — GitHub records the original filing as merged on 2026-11-26 in `f068ad506414017db2aafdcd8f1ad69b9fd63c9a`. The commit adds `plan/tasks.d/W1-T14908-a-double-quoted-body-proof-decodes-as-its-yaml-record-does.yaml`, whose first task ID is `W1-T14908`. The YAML added in #2763 identifies the first record-location follow-up as `W1-T15973`, and the YAML added in #4893 identifies this follow-up as `W1-T17311`. [Original filing #917](https://github.com/craigoley/remudero-ops/pull/917) · [Filed shard](https://github.com/craigoley/remudero-ops/blob/f068ad506414017db2aafdcd8f1ad69b9fd63c9a/plan/tasks.d/W1-T14908-a-double-quoted-body-proof-decodes-as-its-yaml-record-does.yaml) · [Follow-up filing #2763](https://github.com/craigoley/remudero-ops/pull/2763) · [Follow-up filing #4893](https://github.com/craigoley/remudero-ops/pull/4893)
+  - `t14908-gh-pr-view` (`t14908-pr-evidence`) — The GitHub API query for the source PR #21614 returned `state: closed`, `merged: true` at `2026-12-03T09:34:06Z`, head `34f26519b41fb95bc41ba334155e60884060984b` on `run-W1-T14908-1796281861731`, and merge commit `bcc5a2d9451bd1e322787e0d3d77d71b36b12b30`. The PR body and merge commit carry `Remudero-Task: W1-T14908`. The merge commit changed `src/lib/review.ts` and `test/review/a-double-quoted-body-proof-decodes-as-its-yaml-record-does.test.ts`. [Implementation PR #21614](https://github.com/craigoley/remudero/pull/21614)
+  - `t14908-ledger-check` — The host extract selected rows naming `W1-T14908-1796273346115` or `W1-T16778-1797398602036` from `2026-09-21T12:25:22.277Z` inclusive to `2026-12-20T12:25:22.277Z` exclusive. It returned 391 rows through `2026-12-18T06:45:53.504Z` from one live file and 471 gzip archives, with zero unread archives. The originating run's `report.followups` at `2026-12-03T04:56:37.015Z` reported the local record missing. Its `run.freshness_handoff` at `04:58:41.879Z` records head `41b4d7d21ec409a410318df984da601ff9dc79eb`. The `approve.id_materialized` rows at `2026-12-03T15:32:08.793Z` and `2026-12-18T06:41:36.538Z` link the two runs' follow-ups to `W1-T15973` and `W1-T17311`, respectively. The later run's `verdict` at `2026-12-16T05:30:22.255Z` was `blocked_external_data`. The extract covers those selected runs and their follow-up rows. The original filing is established by the ops-catalog commit above.
+  - `t14908-ledger-search` — The host extract for `2026-11-05T19:20:44.063Z` inclusive through `2026-12-20T19:20:44.063Z` exclusive covered one live file and 390 gzip archives with zero unread archives. All 859 rows contained `W1-T14908`, with the newest match at `2026-12-20T17:45:48.123Z`. In extract order, line 88 (`report.followups`) reports the missing local record, line 725 (`pr.opened`) records #21614, line 822 (`verdict.merged`) records its merge outcome, and line 834 (`approve.shards_written`) names the W1-T15973 follow-up shard. Line 846 mentions the reservation SHA in a prior worker report. The search found zero rows containing the original shard filename or filing merge SHA in this extract.
+  - `t14908-rmd-id-fetch` (`t14908-custom-ref-check`) — On 2026-12-20, a fresh `git ls-remote` and GitHub Git ref API read both resolved `refs/rmd-id/W1-T14908` to `a7831dd84479977e2059af6a6b4d7208c6d21c9c`. The checkout held neither the local ref nor the target object. GitHub's Git commit API returned the target as a parentless reservation commit with Git's empty tree, `4b825dc642cb6eb9a060e54bf8d69288fbee4904`. GitHub holds the reservation object, and the filed YAML is in the ops shard linked above. [GitHub ref](https://api.github.com/repos/craigoley/remudero/git/ref/rmd-id/W1-T14908) · [GitHub commit object](https://api.github.com/repos/craigoley/remudero/git/commits/a7831dd84479977e2059af6a6b4d7208c6d21c9c)

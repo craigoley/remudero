@@ -7,7 +7,6 @@ import type { Config } from "#src/lib/config.js";
 import { loadPolicy, policyPath, type Policy } from "#src/lib/policy.js";
 import type { GitLogCommit, ShippedGithub } from "#src/lib/retro.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
-import { triageCandidateReaders } from "#src/lib/auto-triage.js";
 import { TRIAGE_COMMIT_REFUSED_STEP } from "#src/lib/triage.js";
 // Namespace imports: this file must LOAD on a base without the W1-T10046 symbols, so each proof fails
 // there on its own assertion rather than on a missing export.
@@ -51,6 +50,14 @@ function stateRoot(prefix: string): { root: string; stateDir: string; config: Co
   const stateDir = join(root, "state");
   mkdirSync(stateDir, { recursive: true });
   return { root, stateDir, config: { claudeBin: "/bin/true", root } };
+}
+
+const TRIAGE_CANDIDATE = "fb-digest-candidate";
+
+function seedTriageFeedback(root: string): void {
+  const dir = join(root, "plan", "feedback");
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, `${TRIAGE_CANDIDATE}.yaml`), `id: ${TRIAGE_CANDIDATE}\nts: 2026-10-01T00:00:00Z\nstatus: new\n`);
 }
 
 function archives(stateDir: string): string[] {
@@ -147,22 +154,21 @@ test("W1-T10046: a restarted retro check reads its run slice from digests, not r
 });
 
 test("W1-T10046: a fresh auto-triage check reads its refusal slice from digests off the loop", async () => {
-  const readers = await triageCandidateReaders(REPO_ROOT);
-  const candidates = readers.newFeedbackIdsOldestFirst(REPO_ROOT);
-  assert.ok(candidates.length >= 1, "origin/main holds at least one status: new entry to exercise");
   const { root, stateDir, config } = stateRoot("triage-refusal-digest");
   try {
-    const refusals = candidates.map((id, i) => ({
-      ts: `2026-10-02T00:00:${String(i % 60).padStart(2, "0")}.000Z`, run_id: `TRIAGE-${id}`, task_id: `TRIAGE-${id}`, step: TRIAGE_COMMIT_REFUSED_STEP, feedback_id: id,
-    }));
+    seedTriageFeedback(root);
+    const refusal = {
+      ts: "2026-10-02T00:00:00.000Z", run_id: `TRIAGE-${TRIAGE_CANDIDATE}`, task_id: `TRIAGE-${TRIAGE_CANDIDATE}`,
+      step: TRIAGE_COMMIT_REFUSED_STEP, feedback_id: TRIAGE_CANDIDATE,
+    };
     const bulk = Array.from({ length: 30_000 }, (_, i) => ({ ts: "2026-10-02T01:00:00.000Z", step: "noise.bulk", i }));
     writeLedger([{ ts: "2026-10-05T00:00:00.000Z", step: "noise.live" }], {
-      dir: stateDir, rotations: [{ at: "2026-10-03T00:00:00.000Z", rows: [...refusals, ...bulk], gz: true }],
+      dir: stateDir, rotations: [{ at: "2026-10-03T00:00:00.000Z", rows: [refusal, ...bulk], gz: true }],
     });
     pinMtimes(stateDir);
     const claimReserver = { mintAnchor: () => "a", attempt: () => "created", claimedIds: () => new Map() } as never;
     const check = (refusalHistory: ReturnType<typeof freshRefusalReader>) => turnsWhile(() => runTask.autoTriageCheck({
-      config, policy: TRIAGE_POLICY, now: new Date(), deferralPending: true, dispatchCount: 1, laneBudget: 1, claimReserver, refusalHistory,
+      config, feedbackRoot: root, policy: TRIAGE_POLICY, now: new Date(), deferralPending: true, dispatchCount: 1, laneBudget: 1, claimReserver, refusalHistory,
     }));
 
     const first = await check(freshRefusalReader());
@@ -178,7 +184,7 @@ test("W1-T10046: a fresh auto-triage check reads its refusal slice from digests 
     const row = rowsOfStep(stateDir, "auto_triage.refusal_read").at(-1);
     assert.ok(row, "the refusal read ledgers what it cost");
     assert.equal(row.ok, true);
-    assert.equal(row.rows, candidates.length);
+    assert.equal(row.rows, 1);
     assert.equal(row.digest_hits, 1, "the archive came from its digest");
     assert.equal(row.digest_misses, 0);
 
@@ -220,7 +226,8 @@ test("W1-T10046: the production checks build their own slice readers", async () 
     const union = retro.parseLedger(ledgerUnion.resolveLedgerUnion(stateDir, RUN_PATTERN).matches.join("\n"));
     assert.deepEqual(await runTask.readRetroTriggerRunsAsync(config, freshRunReader()), union);
     const claimReserver = { mintAnchor: () => "a", attempt: () => "created", claimedIds: () => new Map() } as never;
-    await runTask.autoTriageCheck({ config, policy: TRIAGE_POLICY, now: new Date(), deferralPending: true, dispatchCount: 1, laneBudget: 1, claimReserver });
+    seedTriageFeedback(root);
+    await runTask.autoTriageCheck({ config, feedbackRoot: root, policy: TRIAGE_POLICY, now: new Date(), deferralPending: true, dispatchCount: 1, laneBudget: 1, claimReserver });
     assert.equal(rowsOfStep(stateDir, "auto_triage.refusal_read").at(-1)?.ok, true);
   } finally {
     rmSync(root, { recursive: true, force: true });

@@ -4,10 +4,11 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { mock, test } from "node:test";
-import { fileURLToPath } from "node:url";
+import { parseSync, type CallExpression } from "@swc/core";
 import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { opendirWithoutProcessTable } from "#test/helpers/no-process-table.js";
+import { REPO_ROOT } from "#test/helpers/repo-root.js";
 import type { Config } from "#src/lib/config.js";
 import type { WorktreeReapSummary } from "#src/lib/worker.js";
 import {
@@ -16,6 +17,7 @@ import {
   reapStaleWorktrees,
   reapStaleWorktreesAsync,
   runAdhocLaneReapRung,
+  runLockRecord,
   unmanagedWorktreeLanes,
   writeRunLock,
 } from "#src/lib/worker.js";
@@ -44,7 +46,50 @@ import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 mock.method(fs, "opendirSync", opendirWithoutProcessTable);
 syncBuiltinESMExports();
 
-const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
+const fixturePidNamespace = mock.fn(() => "pid:[adhoc-lane-reap-fixture]");
+
+// @source-text-subject: the fixture construction sites must explicitly opt out of the host namespace.
+// @census-reads: test/adhoc-lane-reap.test.ts test/the-lane-reaper-says-why-it-keeps.test.ts src/cli/commands/run-task-verb.ts
+test("every lane-reap fixture passes one explicit pid namespace to its rung and to each lock it writes", () => {
+  for (const file of ["adhoc-lane-reap.test.ts", "the-lane-reaper-says-why-it-keeps.test.ts"]) {
+    const source = parseSync(readFileSync(join(REPO_ROOT, "test", file), "utf8"), { syntax: "typescript" });
+    let rungs = 0;
+    let locks = 0;
+    const visit = (node: unknown): void => {
+      if (!node || typeof node !== "object") return;
+      const call = node as CallExpression;
+      if (call.type === "CallExpression" && call.callee.type === "Identifier") {
+        const name = call.callee.value;
+        if (name === "runAdhocLaneReapRung" || name === "reapStaleWorktrees") {
+          const options = call.arguments[name === "runAdhocLaneReapRung" ? 2 : 1]?.expression;
+          assert.ok(options?.type === "ObjectExpression", `${file}: ${name} needs explicit options`);
+          const namespace = options.properties.find((p) => p.type === "KeyValueProperty" &&
+            p.key.type === "Identifier" && p.key.value === "pidNamespace");
+          assert.ok(namespace?.type === "KeyValueProperty" && namespace.value.type === "Identifier",
+            `${file}: ${name} needs a pid namespace`);
+          assert.equal(namespace.value.value, "fixturePidNamespace");
+          rungs++;
+        }
+        if (name === "writeRunLock") {
+          const record = call.arguments[1]?.expression;
+          assert.ok(record?.type === "CallExpression" && record.callee.type === "Identifier",
+            `${file}: locks must use the record factory`);
+          assert.equal(record.callee.value, "runLockRecord");
+          const namespace = record.arguments[1]?.expression;
+          assert.ok(namespace?.type === "Identifier");
+          assert.equal(namespace.value, "fixturePidNamespace");
+          locks++;
+        }
+      }
+      for (const child of Object.values(node)) {
+        if (Array.isArray(child)) child.forEach(visit);
+        else visit(child);
+      }
+    };
+    visit(source);
+    assert.ok(rungs > 0 && locks > 0, `${file}: the census must see rung and lock construction sites`);
+  }
+});
 
 // Production reaper calls spawn git without an injected env, so isolate their inherited config too.
 process.env.GIT_CONFIG_GLOBAL = "/dev/null";
@@ -114,6 +159,7 @@ test("W1-T2847 (acceptance 2): an armed lane reap removes the worktree THROUGH I
 
   const lines: Array<[string, Record<string, unknown> | undefined]> = [];
   const summary = await runAdhocLaneReapRung(cfg(root), (s, f) => lines.push([s, f]), {
+    pidNamespace: fixturePidNamespace,
     enabled: () => true, // ARMED, deliberately: this is the only test here that deletes
     // The branch is local-only in this fixture, so git's own ls-remote would fail-close to KEEP.
     // Answering "not live upstream" is what makes the removal path reachable at all.
@@ -145,6 +191,7 @@ test("W1-T2847 (acceptance 2): an armed lane reap removes the worktree THROUGH I
 test("W1-T2847 (acceptance 3): a lane whose branch is still live upstream is NEVER reaped, however far past the ceiling it is", async () => {
   const { root, repo, lane } = laneFixture();
   const summary = await runAdhocLaneReapRung(cfg(root), () => {}, {
+    pidNamespace: fixturePidNamespace,
     enabled: () => true, // armed, so a keep here is the doctrine and not the survey
     reap: ((r: string, o: Record<string, unknown>) =>
       reapStaleWorktreesAsync(r, {
@@ -168,6 +215,7 @@ test("W1-T2847 (acceptance 4a): the rung ships DISARMED — the reaper is called
   let sawDryRun: boolean | undefined;
   const lines: Array<[string, Record<string, unknown> | undefined]> = [];
   await runAdhocLaneReapRung(cfg("/nonexistent-root"), (s, f) => lines.push([s, f]), {
+    pidNamespace: fixturePidNamespace,
     root: () => "/fake-lane-root",
     // NO `enabled` supplied — this is the SHIPPED default, which is the claim under test.
     reap: ((_r: string, o: { dryRun?: boolean }) => {
@@ -186,6 +234,7 @@ test("W1-T2847 (acceptance 4a): the rung ships DISARMED — the reaper is called
 test("W1-T2847 (acceptance 4b): a DISARMED pass over a real aged lane deletes nothing while still counting it", async () => {
   const { root, repo, lane } = laneFixture();
   const summary = await runAdhocLaneReapRung(cfg(root), () => {}, {
+    pidNamespace: fixturePidNamespace,
     reap: ((r: string, o: Record<string, unknown>) =>
       reapStaleWorktreesAsync(r, {
         ...o,
@@ -205,6 +254,7 @@ test("W1-T2847: the rung passes adhocLaneRoot and the LANE ceiling — not workt
   let sawRoot: string | undefined;
   let sawOpts: { maxAgeMs?: number } = {};
   await runAdhocLaneReapRung(cfg("/srv/rmd-root"), () => {}, {
+    pidNamespace: fixturePidNamespace,
     // W1-T13789: the made-up root would be measured on `/`; a full disk keeps the unscaled ceiling.
     diskHeadroom: () => ({ freeBytes: 1, totalBytes: 1 }),
     reap: ((r: string, o: typeof sawOpts) => {
@@ -217,7 +267,7 @@ test("W1-T2847: the rung passes adhocLaneRoot and the LANE ceiling — not workt
   assert.equal(sawOpts.maxAgeMs, ADHOC_LANE_REAP_GRACE_MS, "and its own human-scaled ceiling");
 });
 
-test("runAdhocLaneReapRung hands an injected pid namespace to the reaper it runs", async (t) => {
+test("a lane written in another pid namespace is judged foreign on the same fixture; runAdhocLaneReapRung hands an injected pid namespace to the reaper it runs", async (t) => {
   const root = mkdtempSync(join(realpathSync(tmpdir()), `${RMD_TMP_PREFIX}adhoc-lane-pid-ns-`));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const config = cfg(root);
@@ -225,24 +275,37 @@ test("runAdhocLaneReapRung hands an injected pid namespace to the reaper it runs
   mkdirSync(lane, { recursive: true });
   const now = new Date();
   utimesSync(lane, now, now);
-  const pidNs = "pid:[4026531836]";
-  writeRunLock(lane, { pid: 42, run_id: "lane", startedAt: now.toISOString(), pidNs });
-  const pidNamespace = mock.fn(() => pidNs);
+  writeRunLock(lane, runLockRecord({ pid: 42, run_id: "lane", startedAt: now.toISOString() }, fixturePidNamespace));
+  fixturePidNamespace.mock.resetCalls();
 
   const summary = await runAdhocLaneReapRung(config, () => {}, {
-    pidNamespace,
+    pidNamespace: fixturePidNamespace,
     isPidAlive: () => false,
     diskHeadroom: () => ({ freeBytes: 1, totalBytes: 1 }),
     sizeBytes: () => 0,
   });
 
-  assert.equal(pidNamespace.mock.callCount(), 1);
   assert.deepEqual(summary?.reaped, ["namespace-fixture"], "the dead same-namespace pid outranks recent activity");
+  assert.equal(fixturePidNamespace.mock.callCount(), 1);
+
+  writeRunLock(lane, runLockRecord({
+    pid: 42, run_id: "lane", startedAt: now.toISOString(), pidNs: "pid:[another-lane-fixture]",
+  }, fixturePidNamespace));
+  const foreign = await runAdhocLaneReapRung(config, () => {}, {
+    pidNamespace: fixturePidNamespace,
+    isPidAlive: () => false,
+    diskHeadroom: () => ({ freeBytes: 1, totalBytes: 1 }),
+    sizeBytes: () => 0,
+  });
+  assert.deepEqual(foreign?.reaped, []);
+  assert.deepEqual(foreign?.keptReasons, [{ name: "namespace-fixture", reason: "foreign-holder" }]);
+  assert.ok(existsSync(lane));
 });
 
 test("W1-T2847: an unreadable lane root is best-effort — the rung ledgers the error and never throws into the dispatch", async () => {
   const lines: Array<[string, Record<string, unknown> | undefined]> = [];
   const summary = await runAdhocLaneReapRung(cfg("/srv/rmd-root"), (s, f) => lines.push([s, f]), {
+    pidNamespace: fixturePidNamespace,
     reap: (() => {
       throw new Error("boom");
     }) as never,
@@ -256,6 +319,7 @@ test("W1-T2847: an unreadable lane root is best-effort — the rung ledgers the 
 test("W1-T2847: an activity-unknown keep earns its own row — the reaper declining to decide is what bounds growth", async () => {
   const lines: Array<[string, Record<string, unknown> | undefined]> = [];
   await runAdhocLaneReapRung(cfg("/srv/rmd-root"), (s, f) => lines.push([s, f]), {
+    pidNamespace: fixturePidNamespace,
     reap: (() => summaryOf({ kept: ["board"], keptReasons: [{ name: "board", reason: "activity-unknown" }] })) as never,
   });
   const row = lines.find(([s]) => s === "adhoc_lane.reap.undecidable");
@@ -300,6 +364,7 @@ test("W1-T2962: the registration-driven rung ships DISARMED and still counts", a
   let unmanagedDryRun: boolean | undefined;
   let unmanagedCandidates: readonly string[] | undefined;
   const summary = await runAdhocLaneReapRung(cfg("/srv/rmd-root"), (s, f) => lines.push([s, f]), {
+    pidNamespace: fixturePidNamespace,
     repoDir: "/srv/repo",
     reap: ((_root: string, o: { dryRun?: boolean; candidatePaths?: readonly string[] }) => {
       if (o.candidatePaths) {
@@ -326,6 +391,7 @@ test("W1-T2962: the registration-driven rung ships DISARMED and still counts", a
 test("W1-T2847: with NO repoDir the report is skipped entirely rather than guessing a registration", async () => {
   const lines: Array<[string, Record<string, unknown> | undefined]> = [];
   await runAdhocLaneReapRung(cfg("/srv/rmd-root"), (s, f) => lines.push([s, f]), {
+    pidNamespace: fixturePidNamespace,
     reap: (() => summaryOf()) as never,
     listUnmanaged: (() => {
       throw new Error("must not be called without a repoDir");
@@ -343,6 +409,7 @@ test("W1-T2962: an unregistered directory is never a candidate", async () => {
   const porcelain = ["worktree " + repo, "HEAD abc", "branch refs/heads/main", ""].join("\n");
   let candidatePasses = 0;
   await runAdhocLaneReapRung(config, () => {}, {
+    pidNamespace: fixturePidNamespace,
     repoDir: repo,
     root: () => join(config.root, "lanes"),
     reap: ((_root: string, o: { candidatePaths?: readonly string[] }) => {
@@ -376,6 +443,7 @@ function unmanagedLaneFixture(): { root: string; repo: string; lane: string; bra
 test("W1-T2962: a lane with a live upstream branch survives a registration-driven pass", async () => {
   const { root, repo, lane } = unmanagedLaneFixture();
   const summary = await runAdhocLaneReapRung(cfg(root), () => {}, {
+    pidNamespace: fixturePidNamespace,
     repoDir: repo,
     enabled: () => true,
     reap: ((r: string, o: Record<string, unknown>) =>
@@ -440,6 +508,7 @@ test("W1-T2950: a lane reached through a path ALIAS still resolves to its regist
   const { root, repo, realLane } = aliasedLaneFixture();
   let upstreamProbed = false;
   const summary = await runAdhocLaneReapRung(cfg(root), () => {}, {
+    pidNamespace: fixturePidNamespace,
     enabled: () => true, // ARMED: a keep here is the doctrine, not the survey
     reap: ((r: string, o: Record<string, unknown>) =>
       reapStaleWorktreesAsync(r, {
@@ -460,6 +529,7 @@ test("W1-T2950: a lane reached through a path ALIAS still resolves to its regist
 test("W1-T2950: an UNRESOLVABLE canonical path is undecidable — it keeps, and removes and prunes nothing", () => {
   const { root, repo, lane } = laneFixture();
   const summary = reapStaleWorktrees(adhocLaneRoot(cfg(root)), {
+    pidNamespace: fixturePidNamespace,
     now: () => Date.now(),
     isPidAlive: () => false,
     maxAgeMs: 1,
@@ -491,6 +561,7 @@ test("W1-T2950: a canonicalized candidate with NO matching registration is still
   utimesSync(debris, old, old);
 
   const summary = reapStaleWorktrees(laneRoot, {
+    pidNamespace: fixturePidNamespace,
     now: () => Date.now(),
     isPidAlive: () => false,
     branchIsLiveUpstream: () => false,
@@ -510,6 +581,7 @@ test("W1-T2950: canonical paths are ONLY comparison keys — removal and the led
   const { root, repo, realLane } = aliasedLaneFixture();
   const laneRoot = adhocLaneRoot(cfg(root));
   const summary = reapStaleWorktrees(laneRoot, {
+    pidNamespace: fixturePidNamespace,
     now: () => Date.now(),
     isPidAlive: () => false,
     branchIsLiveUpstream: () => false, // branch gone: the lane IS terminal, so removal runs

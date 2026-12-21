@@ -26,7 +26,8 @@
 // them due to flip the next day.
 
 import { execFileSync } from "node:child_process";
-import { appendFileSync, readFileSync } from "node:fs";
+import { appendFileSync, existsSync, readdirSync, readFileSync } from "node:fs";
+import { posix } from "node:path";
 import { parseSync } from "@swc/core";
 import { tsImport } from "tsx/esm/api";
 
@@ -530,7 +531,14 @@ function stampOnLine(line, row, constants, offset) {
   return undefined;
 }
 
-function* fixtureLines(text) {
+function* fixtureLines(text, json = false) {
+  if (json) {
+    // Keep each JSON property visible even when several rows share one physical line.
+    for (const match of text.matchAll(/"(?:updated_at|updatedAt|lastActivityAt)"\s*:\s*"\d{4}-\d{2}-\d{2}T[^"\n]*"/g)) {
+      yield { index: text.slice(0, match.index).split("\n").length - 1, line: match[0], offset: Buffer.byteLength(text.slice(0, match.index)) };
+    }
+    return;
+  }
   let offset = 0;
   for (const [index, line] of text.split("\n").entries()) {
     yield { index, line, offset };
@@ -764,13 +772,18 @@ export function censusExpiringFixtures({ files, readFile, now, thresholdDays, ma
   const alreadyExpired = [];
   const populationByFile = {};
   let population = 0;
+  const testTexts = new Map(files.filter(file => file.endsWith(".test.ts")).map(file => [file, readFile(file)]));
 
   for (const file of files) {
-    const text = readFile(file);
+    const text = testTexts.get(file) ?? readFile(file);
+    const json = file.startsWith("test/fixtures/") && file.endsWith(".json");
+    const readers = json ? [...testTexts].filter(([suite, source]) =>
+      source.includes(file) || source.includes(posix.relative(posix.dirname(suite), file))) : [];
+    const jsonExempt = json && readers.every(([, source]) => source.includes(EXEMPT_MARKER));
     const lines = text.split("\n");
     const constants = fileClockConstants(text);
-    const rows = AGED_FIELDS.filter((row) => rowAppliesTo(row, text));
-    for (const { index, line, offset } of fixtureLines(text)) {
+    const rows = AGED_FIELDS.filter((row) => json ? row.offsetDays === STALE_DAYS_OFFSET : rowAppliesTo(row, text));
+    for (const { index, line, offset } of fixtureLines(text, json)) {
       for (const row of rows) {
         // The stamp as it is actually written in a fixture: `field: "2026-08-26T18:15:00Z"`, or
         // derived from a fixed anchor: `field: new Date(NOW - DAY).toISOString()`.
@@ -790,7 +803,7 @@ export function censusExpiringFixtures({ files, readFile, now, thresholdDays, ma
 
         // The marker may sit on the line itself or on the comment line directly above it.
         const nearby = `${line}\n${index > 0 ? lines[index - 1] : ""}`;
-        if (nearby.includes(EXEMPT_MARKER)) {
+        if (!json && nearby.includes(EXEMPT_MARKER)) {
           exempt.push(record);
           continue;
         }
@@ -798,6 +811,10 @@ export function censusExpiringFixtures({ files, readFile, now, thresholdDays, ma
         // reported as a total, never as a line item -- see the header note on the 83.
         if (daysLeft <= 0) {
           alreadyExpired.push(record);
+          continue;
+        }
+        if (jsonExempt) {
+          exempt.push(record);
           continue;
         }
         if (daysLeft <= marginDays) reported.push(record);
@@ -816,8 +833,9 @@ export function censusExpiringFixtures({ files, readFile, now, thresholdDays, ma
       const baseText = readBaseFile(file);
       if (baseText === undefined) continue; // absent at base ⇒ every stamp in it is this diff's
       const baseConstants = fileClockConstants(baseText);
-      const baseRows = AGED_FIELDS.filter(row => rowAppliesTo(row, baseText));
-      for (const { line, offset } of fixtureLines(baseText)) {
+      const json = file.startsWith("test/fixtures/") && file.endsWith(".json");
+      const baseRows = AGED_FIELDS.filter(row => json ? row.offsetDays === STALE_DAYS_OFFSET : rowAppliesTo(row, baseText));
+      for (const { line, offset } of fixtureLines(baseText, json)) {
         for (const row of baseRows) {
           const match = stampOnLine(line, row, baseConstants, offset);
           if (match) inheritedKeys.add(`${file}\u0000${row.field}\u0000${row.threshold}\u0000${inheritanceStampKey(match.stampText)}`);
@@ -1045,6 +1063,15 @@ function baseFileReader(execFile, baseRef) {
   };
 }
 
+/** Every JSON file under test/fixtures, as repo-relative posix paths in a stable order. */
+export function listJsonFixtureFiles(root = "test/fixtures") {
+  if (!existsSync(root)) return [];
+  return readdirSync(root, { recursive: true, withFileTypes: true })
+    .filter(entry => entry.isFile() && entry.name.endsWith(".json"))
+    .map(entry => posix.join(entry.parentPath.split("\\").join("/"), entry.name))
+    .sort();
+}
+
 let gateGardener;
 
 /** W1-T9565: the gardener loads as ESM, lazily and once. tsx/cjs/api's require compiled it and its src graph
@@ -1060,6 +1087,9 @@ function loadGateGardener() {
 
 export async function main({
   execFile = execFileSync,
+  // Read from disk, not `git ls-files`: a gitFree suite runs main with git absent, and every command main runs
+  // goes through `execFile`, whose exact calls W1-T3272 pins.
+  listJsonFixtures = () => listJsonFixtureFiles(),
   readFile = (p) => readFileSync(p, "utf8"),
   now = () => Date.now(),
   log = (message) => console.log(message),
@@ -1085,7 +1115,8 @@ export async function main({
 } = {}) {
   assertAged();
   assertComplete();
-  const files = execFile("git", ["ls-files", "test/*.test.ts"], { encoding: "utf8" }).split("\n").filter(Boolean);
+  const testFiles = execFile("git", ["ls-files", "test/*.test.ts"], { encoding: "utf8" }).split("\n").filter(Boolean);
+  const files = [...new Set([...testFiles, ...listJsonFixtures()])];
   // The threshold comes from the policy the sweep actually loads, never a copy of the number here.
   const policy = JSON.parse(execFile("node", ["--import", "tsx", "-e", "import {loadDefaultPolicy} from './src/lib/policy.ts'; console.log(JSON.stringify(loadDefaultPolicy().values.sweep));"], { encoding: "utf8" }));
   // Default to origin/main rather than requiring a workflow change to pass it: CI checks out with
@@ -1102,10 +1133,12 @@ export async function main({
     thresholdDays: policy.staleDays,
     readBaseFile,
   });
-  if (result.reported.some(crossingIsNear)) {
+  // JSON exemptions belong to every reading suite; a shifted run of the JSON itself proves nothing.
+  const suiteCrossings = result.reported.filter(row => !row.file.endsWith(".json"));
+  if (suiteCrossings.some(crossingIsNear)) {
     const shared = await loadGateGardener();
     const batched = runSuites ?? (runSuite ? perFileRunSuites(runSuite) : (files, days) => shared.runSuitesShifted(repoRoot, files, days));
-    proveNearCrossings(result.reported, batched, shared.DEFUSE_CONTROL_SHIFT_DAYS);
+    proveNearCrossings(suiteCrossings, batched, shared.DEFUSE_CONTROL_SHIFT_DAYS);
   }
   const populationDrop = refusePopulationDrop(result.populationByFile, recordedPopulationByFile);
   const report = formatReport({ ...result, populationDrop });

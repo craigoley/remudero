@@ -17,6 +17,7 @@ import { ghShim } from "#test/helpers/gh-shim.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 import { hermeticToolPath, registryShellFixture } from "#test/helpers/registry-shell-fixture.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
+import { deadHostSwitchEnv } from "#test/setup/no-live-remote.js"; // W1-T14646: host switch seams at dead paths
 
 type Row = Record<string, unknown>;
 
@@ -862,7 +863,7 @@ test("selected shell defaults and failures remain shadow only without live effec
     assert.deepEqual(github.calls(), [], "no GitHub operation may escape the input matrix");
   }
   const githubControl = spawnSync("sh", ["-c", "gh --version"], {
-    env: { PATH: `${github.dir}:${process.env.PATH ?? ""}` }, encoding: "utf8",
+    env: { ...deadHostSwitchEnv(), PATH: `${github.dir}:${process.env.PATH ?? ""}` }, encoding: "utf8",
   });
   assert.equal(githubControl.status, 97, "the shared GitHub guard must intercept and refuse commands");
   assert.deepEqual(github.calls(), ["--version"], "the empty call census above has a recording control");

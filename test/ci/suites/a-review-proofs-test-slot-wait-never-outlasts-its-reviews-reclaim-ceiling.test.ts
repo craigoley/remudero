@@ -17,6 +17,13 @@ import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 
 const PROOF_TIMEOUT_MS = 180_000;
 
+/** The held-pool clock fixture relies on Linux-only process and slot-poll behavior. */
+function heldPoolNeedsLinux(t: Pick<TestContext, "skip">, platform = process.platform): boolean {
+  if (platform === "linux") return false;
+  t.skip("held-pool fixture requires Linux: the holder's start time is read from /proc, independent of mocked Date; the async slot poll reads no vm_stat between mocked sleeps");
+  return true;
+}
+
 const proofRows = (ledger: string): Array<Record<string, unknown>> =>
   readFileSync(ledger, "utf8").trim().split("\n").map(line => JSON.parse(line) as Record<string, unknown>)
     .filter(row => row.step === "review.proof_execution");
@@ -103,6 +110,7 @@ async function assertSlotWaitEndsAt(t: TestContext, dir: string, waitMs: number)
 }
 
 test("a review proof stops waiting for a test slot before its review's ceiling", async (t) => {
+  if (heldPoolNeedsLinux(t)) return;
   assert.equal(REVIEW_PENDING_CEILING_MINUTES, DEFAULT_SWEEP_POLICY.pendingCeilingMinutes);
   for (const elapsedMinutes of [20, 50, 59]) {
     await t.test(`${elapsedMinutes}m after the review was admitted`, async (t) => {
@@ -209,6 +217,22 @@ test("a review proof stops waiting for a test slot before its review's ceiling",
   });
 });
 
+test("W1-T16914 criterion 1: darwin skips held-pool work with both Linux dependency reasons", () => {
+  const reasons: string[] = [];
+  const skipped = heldPoolNeedsLinux({ skip: (reason?: string) => { reasons.push(reason ?? ""); } }, "darwin");
+  assert.equal(skipped, true);
+  assert.equal(reasons.length, 1);
+  assert.match(reasons[0]!, /holder's start time is read from \/proc, independent of mocked Date/);
+  assert.match(reasons[0]!, /async slot poll reads no vm_stat between mocked sleeps/);
+});
+
+test("W1-T16914 criterion 2: linux does not skip held-pool work", () => {
+  let skipCalls = 0;
+  const skipped = heldPoolNeedsLinux({ skip: () => { skipCalls++; } }, "linux");
+  assert.equal(skipped, false);
+  assert.equal(skipCalls, 0);
+});
+
 test("a missing or unreadable admission is no admission, across either process boundary", () => {
   for (const admittedAtMs of [undefined, null, "", "abc", "-5", "1.5", "1e3", -1, 0, 1.5, Number.NaN, Infinity, {}]) {
     assert.equal(reviewLanePr.admitted({}, admittedAtMs, () => reviewLanePr.admittedAtMs()), undefined);
@@ -242,6 +266,7 @@ test("an errored review proof row says why", async (t) => {
 });
 
 test("W1-T16175 criterion 3: other slot waiters and a review proof with no admission keep the default bound", async (t) => {
+  if (heldPoolNeedsLinux(t)) return;
   const dir = heldPool(t);
   const cpuReached = new Error("CPU admission reached");
   let cpuAdmissions = 0, otherSettled = false, laneSettled = false;

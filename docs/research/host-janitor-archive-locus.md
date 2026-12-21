@@ -1,10 +1,69 @@
 # Host janitor and transcript archive placement
 
-Source inventory read in the W1-T16504 checkout on 2026-12-16. Citations below name
-checkout files and physical lines; they establish source behavior, not deployed
-copies, cron environments, mounts or successful live reclamation. Those live
-properties remain **UNVERIFIED**. Switches use `NAME( ... )` notation for reference;
-this is documentation notation, not shell invocation syntax.
+The 2026-12-18 Azure verification found the worker mount and the checkout defaults.
+Live fleet archive enablement, filesystem placement, and execution remain
+**unknown**. The source inventory below was first read on 2026-12-16.
+Switches use `NAME( ... )` notation for reference.
+
+## Azure archive verification, 2026-12-18 21:10 UTC
+
+**LIVE-ENVIRONMENT: Unknown.** The worker could read the checkout and its own
+mount table. In that namespace, `/mnt/rmd`, `/mnt/scratch`, the default installed
+script, and the default cleanup and audit logs were absent. The documented
+`remudero` SSH alias did not resolve through the worker's name service, and the
+worker had neither an SSH client nor an Azure CLI. No deployed script hash,
+effective schedule or environment, or recent full-run log was available through
+those surfaces. The archive switch, retention days, writer cgroups, most recent
+archive outcome, and whether that run entered archive mode therefore remain
+unknown. No host environment values were collected.
+
+At checkout `c7c1a75278787792cce6eedc233fe1f5fdb8b097`, the installer defaults to
+`/home/craigoleyagent/rmd-host-cleanup.sh` and `7 */6 * * *`. The generated row
+passes worktree settings. The fleet archive switch and writer cgroups would have
+to reach the script through other scheduler configuration. With no overrides,
+`RMD_CLEANUP_CLAUDE_FLEET_TRANSCRIPT_DAYS` is `7` and
+`RMD_CLEANUP_CLAUDE_FLEET_ARCHIVE_ROOT` and `RMD_CLEANUP_CLAUDE_WRITER_CGROUPS`
+are empty. A positive retention value and an empty fleet archive root select the
+fleet deletion branch. [Service user](../../deploy/install-host-units.sh#L183) ·
+[Schedule and script path](../../deploy/install-host-units.sh#L2404) ·
+[Generated cron row](../../deploy/install-host-units.sh#L2470) ·
+[Script defaults](../../deploy/rmd-host-cleanup.sh#L292) ·
+[Mode selection](../../deploy/rmd-host-cleanup.sh#L3819)
+
+**LIVE-FILESYSTEM-IDENTITIES: Unknown for all four Azure paths.** The source
+paths below identify what the host would need to resolve under its effective
+configuration.
+
+| Host path to resolve | Source default | Live mount source, type, and device ID |
+| --- | --- | --- |
+| State disk | `/mnt/rmd` | Unknown |
+| Scratch disk | `/mnt/scratch` | Unknown |
+| Active fleet transcript store | `$CLEAN_HOME/.claude/fleet-auth/claude/projects` | Unknown |
+| Fleet archive destination | Unset | Unknown |
+
+As a control, `findmnt -T .` returned the ext4 worktree bind mount from
+`/dev/nvme1n1` (`259:7`), and `findmnt -T /` returned the worker's overlay root
+(`0:41`). The live off-state-disk finding is **undetermined**. The janitor
+compares device IDs for the destination (or its nearest existing ancestor),
+state disk, and scratch disk, then checks the store's `projects` filesystem
+against the destination. The per-home archive defaults to `/mnt/rmd/host/archive`
+and has its own placement check. [Device ID lookup](../../deploy/rmd-host-cleanup.sh#L1886) ·
+[Fleet root guard](../../deploy/rmd-host-cleanup.sh#L3640) ·
+[Fleet store guard](../../deploy/rmd-host-cleanup.sh#L3784) ·
+[Per-home default](../../deploy/rmd-host-cleanup.sh#L207)
+
+**LIVE-ENABLEMENT-VERDICT: Scheduled enablement unknown. Successful execution unverified.**
+The running configuration must supply a nonempty fleet archive root
+and a positive retention value to select archive mode on a full pass. A refusal,
+hold, or dry-run message can show that the archive path was evaluated. For a
+completed move, correlate the full-run log and `claude-fleet-archive` tally with
+the destination's `MANIFEST` and verify the archived file against its recorded
+digest. The script writes `ARCHIVED` and logs `ARCHIVE` before attempting source
+removal and can then record `RETAINED` and remove the copy. The hourly temp-only
+pass and the separate per-home archive provide evidence about their own work.
+[Fleet move and receipts](../../deploy/rmd-host-cleanup.sh#L3708) ·
+[Temp-only adapter](../../deploy/rmd-tmp-sweep.sh#L14) ·
+[Full-pass transcript calls](../../deploy/rmd-host-cleanup.sh#L4299)
 
 ## Janitor entry points
 
@@ -14,8 +73,9 @@ Its scheduling authority is `deploy/install-host-units.sh`, not the janitor itse
 ([deploy/rmd-host-cleanup.sh:50](../../deploy/rmd-host-cleanup.sh#L50)).
 The installer copies the script to `/home/${SERVICE_USER}/rmd-host-cleanup.sh` in
 the default core host layout and defines `7 */6 * * *`
-([deploy/install-host-units.sh:2374](../../deploy/install-host-units.sh#L2374),
-[deploy/install-host-units.sh:2379](../../deploy/install-host-units.sh#L2379)).
+([deploy/install-host-units.sh:2404](../../deploy/install-host-units.sh#L2404),
+[deploy/install-host-units.sh:2408](../../deploy/install-host-units.sh#L2408),
+[deploy/install-host-units.sh:2532](../../deploy/install-host-units.sh#L2532)).
 The hourly temp adapter delegates to that script with
 `RMD_CLEANUP_ONLY_TMP( 1 )`; it is not a separate transcript archiver
 ([deploy/rmd-tmp-sweep.sh:14](../../deploy/rmd-tmp-sweep.sh#L14),
@@ -123,7 +183,7 @@ private manifests precede source removal
 The installer cron construction carries worktree settings but does not name the
 fleet archive switch or writer cgroups; source support alone therefore does not
 prove scheduled archive enablement
-([deploy/install-host-units.sh:2445](../../deploy/install-host-units.sh#L2445)).
+([deploy/install-host-units.sh:2470](../../deploy/install-host-units.sh#L2470)).
 
 ## Derived worktrees: W1-T13396
 
@@ -135,7 +195,7 @@ through known checkouts and missed by configured-root/home-clone sweeps
 [deploy/rmd-host-cleanup.sh:1670](../../deploy/rmd-host-cleanup.sh#L1670)).
 The production installer propagates 1 into the cron line only when its own
 environment supplies 1
-([deploy/install-host-units.sh:2441](../../deploy/install-host-units.sh#L2441)).
+([deploy/install-host-units.sh:2469](../../deploy/install-host-units.sh#L2469)).
 
 The pinning file is
 `test/deploy/the-host-janitor-reclaims-idle-hand-worktrees-on-the-root-disk.test.ts`:

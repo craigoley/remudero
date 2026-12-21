@@ -138,6 +138,7 @@ import {
   beginFragmentPass,
   cachedAnchorGrep,
   classifyProposal,
+  needsDraftBeforeApprove,
   createAnchorGrepCache,
   gitAnchorChangedFiles,
   createFragmentMemo,
@@ -4515,7 +4516,8 @@ export function buildInboxVerbActions(deps: PanelGraphDeps, causalScope?: InboxC
       }
       const classification = classifications.find((c) => c.proposalId === input.proposalId);
       if (refuseInformationalProposal(proposals, classifications, input.proposalId, respond)) return;
-      if (!classification || classification.state !== "ready") {
+      const classifiedProposal = proposals.find(p => p.id === input.proposalId)!;
+      if (!classification || (classification.state !== "ready" && !needsDraftBeforeApprove(classifiedProposal, classification))) {
         respond(409, {
           error: "not_ready",
           detail: classification ? refusalReason(classification) : `${input.proposalId}: classification unavailable`,

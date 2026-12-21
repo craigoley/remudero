@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { gitRepo, type GitRepo } from "#test/helpers/git-repo.js";
 import { hostWorktreeGitAsync } from "#src/lib/worktree-git.js";
 import {
+  fetchFeedbackMains,
   newFeedbackIdsOldestFirst,
   refreshFeedbackFromMain,
   triageCandidateReaders,
@@ -156,5 +157,41 @@ test("W1-T11374: a feedback root that is not a git checkout spawns no git and ke
     assert.deepEqual(newFeedbackIdsOldestFirst(plain), ["fb-plain"]);
   } finally {
     rmSync(plain, { recursive: true, force: true });
+  }
+});
+
+// W1-T17580: OBSERVED 2026-12-20, fb-1795150517567-134a71 fired again 19 min after its outcome merged on remudero-ops,
+// because nothing fetched the ops checkout's tracking ref before the fire read it.
+test("W1-T17580 criterion 1: an outcome merged on origin but not yet fetched leaves the queue once fetchFeedbackMains runs", async () => {
+  const f = fleet();
+  try {
+    writeFileSync(join(f.seed.dir, "plan", "feedback", "fb-old.yaml"), entry("fb-old", "2026-11-01T00:00:00.000Z", "proposed"));
+    f.seed.git("commit", "-q", "-am", "triage fb-old");
+    f.seed.git("push", "-q", "origin", "HEAD:main");
+    await refreshFeedbackFromMain(f.boot.dir);
+    assert.deepEqual(newFeedbackIdsOldestFirst(f.boot.dir), ["fb-old", "fb-triaged-on-main"], "control: the unfetched ref still reads new");
+    const rows: Array<[string, Record<string, unknown>]> = [];
+    await fetchFeedbackMains(f.boot.dir, (step, extra) => rows.push([step, extra]));
+    assert.deepEqual(newFeedbackIdsOldestFirst(f.boot.dir), ["fb-triaged-on-main"]);
+    assert.deepEqual(rows.filter(([step]) => step === "auto_triage.main_fetch_failed"), []);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("W1-T17580 criterion 2: invariant:fetch-failure-keeps-the-view — a root whose fetch fails keeps the view it had and names the root", async () => {
+  const f = fleet();
+  try {
+    await refreshFeedbackFromMain(f.boot.dir);
+    f.boot.git("remote", "set-url", "origin", join(tmpdir(), "rmd-w1-t17580-no-such-origin"));
+    const rows: Array<[string, Record<string, unknown>]> = [];
+    await fetchFeedbackMains(f.boot.dir, (step, extra) => rows.push([step, extra]));
+    assert.deepEqual(newFeedbackIdsOldestFirst(f.boot.dir), ["fb-old", "fb-triaged-on-main"], "the previous view still governs");
+    const failed = rows.filter(([step]) => step === "auto_triage.main_fetch_failed");
+    assert.equal(failed.length, 1);
+    assert.equal(failed[0]![1].root, f.boot.dir);
+    assert.equal(typeof failed[0]![1].reason, "string");
+  } finally {
+    f.cleanup();
   }
 });

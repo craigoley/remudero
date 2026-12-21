@@ -8,7 +8,7 @@ import { appendLedger, matchesRepoScopedTask, queueDispatchRunStarts } from "./l
 import type { ReplayStranded } from "./inbox-replay.js";
 import type { Task } from "./plan.js";
 import { DEFAULT_MAX_TASK_LIFETIME_DISPATCHES, readLedgerLines } from "./status.js";
-import type { EscalationTriageSlice, PostReviewStallVerdict } from "./sweep.js";
+import type { EscalationTriageSlice, OpenPrView, PostReviewStallVerdict } from "./sweep.js";
 import { randomUUID } from "node:crypto";
 import { dirname } from "node:path";
 import { readFile, readlink } from "node:fs/promises";
@@ -244,6 +244,55 @@ export const DAEMON_CLEAN_EXIT_STEPS: ReadonlySet<string> = new Set([
 export const DAEMON_ABNORMAL_EXIT_STEP = "daemon.crash.abnormal_exit";
 export const DAEMON_CLEAN_EXIT_OBSERVED_STEP = "daemon.clean_exit.observed";
 
+/** W1-T17385: the row a daemon process writes as an exception nothing caught ends it. It sits beside
+ *  `cli.unhandled_rejection` and, like it, carries a `CLI-` run id: the listener cannot know the daemon's own run id, so
+ *  {@link classifyEndedDaemonProcesses} ties the row to its process by the `host` and `actor_pid` every row is stamped with. */
+export const CLI_UNCAUGHT_EXCEPTION_STEP = "cli.uncaught_exception";
+/** Row-size bounds, not gates: the message as an issue title can show it, and the top frames of the stack. */
+export const UNCAUGHT_EXCEPTION_MESSAGE_CHARS = GITHUB_ISSUE_TITLE_LIMIT;
+export const UNCAUGHT_EXCEPTION_STACK_FRAMES = 8;
+export const UNCAUGHT_EXCEPTION_STACK_CHARS = 2_000;
+
+const cut = (text: string, chars: number): string => (text.length > chars ? `${text.slice(0, chars - 1)}…` : text);
+
+/** Pure: the error's message and the top of its stack, each cut to its bound. A thrown non-Error has no stack. */
+export function uncaughtExceptionFields(error: unknown): { error: string; stack: string | null } {
+  const message = error instanceof Error ? error.message : String(error);
+  const stack = error instanceof Error && typeof error.stack === "string" ? error.stack : null;
+  let frames = 0;
+  const top = stack?.split("\n").filter((line) => !/^\s+at /.test(line) || ++frames <= UNCAUGHT_EXCEPTION_STACK_FRAMES).join("\n");
+  return { error: cut(message, UNCAUGHT_EXCEPTION_MESSAGE_CHARS), stack: top === undefined ? null : cut(top, UNCAUGHT_EXCEPTION_STACK_CHARS) };
+}
+
+/** Set once the process carries the listener, so a second install does not write a second row. */
+let uncaughtExceptionLedgered = false;
+
+/**
+ * W1-T17385 — an exception no code catches ends Node with exit code 1 and only a stack on stderr. A fleet daemon's
+ * stderr is the container's, so the next boot's crash row read exit code 1 and stop_detail null with nothing to say why.
+ * This registers an `uncaughtExceptionMonitor` listener on the process, which only OBSERVES: Node still prints the stack
+ * and exits as it did. The listener appends one row, synchronously, naming the error and the top of its stack, and never
+ * the process environment. A row that cannot be written is said on stderr and never replaces the exception being reported.
+ * `step` is the step the row is written under (the daemon's install in src/run-task.ts names it); `ledgerPath` is
+ * resolved when the exception comes.
+ *
+ * @returns whether this call installed the listener — `false` when the process already has it.
+ */
+export function installUncaughtExceptionLedger(row: { step: string; ledgerPath: () => string }): boolean {
+  if (uncaughtExceptionLedgered) return false;
+  uncaughtExceptionLedgered = true;
+  process.on("uncaughtExceptionMonitor", (error: unknown, origin: string) => {
+    try {
+      appendLedger(row.ledgerPath(), {
+        run_id: `CLI-${systemClock.now()}`, task_id: "CLI", step: row.step, verb: process.argv[2] ?? "(none)", origin, ...uncaughtExceptionFields(error),
+      });
+    } catch (failure) {
+      process.stderr.write(`rmd: the uncaught exception was not ledgered -- ${String((failure as Error)?.message ?? failure)}\n`);
+    }
+  });
+  return true;
+}
+
 /** The last `daemon.memory` sample an ended process wrote. */
 export interface DaemonMemoryEvidence {
   ts: string;
@@ -267,7 +316,8 @@ export interface DaemonProcessEnd {
   heapLimitLine?: string;
   exitCode?: number;
   heapLimitBytes?: number;
-  /** W1-T14733: the stopDetail of the process's own daemon.summary, when it wrote one: what it stopped on. */
+  /** W1-T14733: the stopDetail of the process's own daemon.summary, when it wrote one: what it stopped on. W1-T17385:
+   *  without one, the error of the {@link CLI_UNCAUGHT_EXCEPTION_STEP} row the process wrote as it died. */
   stopDetail?: string;
 }
 
@@ -301,8 +351,12 @@ export function classifyEndedDaemonProcesses(
   currentBootTs: string,
 ): DaemonProcessEnd[] {
   const judged = new Set<string>();
-  const boots: { runId: string; ts: string; ms: number }[] = [];
+  const boots: { runId: string; ts: string; ms: number; process?: string }[] = [];
   const perRun = new Map<string, { ms: number; row: Record<string, unknown> }[]>();
+  // W1-T17385: an uncaught-exception row carries a CLI- run id, so it is tied to its process by host and pid.
+  const processKey = (row: Record<string, unknown>): string | undefined =>
+    typeof row.host === "string" && finiteNumber(row.actor_pid) !== undefined ? `${row.host}\u0000${row.actor_pid}` : undefined;
+  const uncaught = new Map<string, { ms: number; error: string }[]>();
   for (const row of rows) {
     const step = row.step;
     if ((step === DAEMON_ABNORMAL_EXIT_STEP || step === DAEMON_CLEAN_EXIT_OBSERVED_STEP) && typeof row.prior_run_id === "string") {
@@ -310,8 +364,12 @@ export function classifyEndedDaemonProcesses(
     }
     const runId = row.run_id;
     const ms = Date.parse(String(row.ts ?? ""));
+    const key = processKey(row);
+    if (step === CLI_UNCAUGHT_EXCEPTION_STEP && key !== undefined && Number.isFinite(ms) && typeof row.error === "string") {
+      uncaught.set(key, [...(uncaught.get(key) ?? []), { ms, error: row.error }]);
+    }
     if (typeof runId !== "string" || !runId.startsWith("DAEMON-") || !Number.isFinite(ms)) continue;
-    if (step === "daemon.boot") boots.push({ runId, ts: String(row.ts), ms });
+    if (step === "daemon.boot") boots.push({ runId, ts: String(row.ts), ms, ...(key === undefined ? {} : { process: key }) });
     const seen = perRun.get(runId) ?? [];
     seen.push({ ms, row });
     perRun.set(runId, seen);
@@ -342,6 +400,9 @@ export function classifyEndedDaemonProcesses(
       .map(({ row }) => heapLimitLineOf(row)).filter(Boolean).at(-1);
     const freshnessMarker = rows.find((r) => r.step === "daemon.boot" && r.run_id === nextBoot?.runId)?.priorExitReason === "freshness";
     const freshness = freshnessMarker && (!exit || exit.clean_exit === true);
+    const died = boot.process === undefined ? undefined
+      : (uncaught.get(boot.process) ?? []).filter((r) => r.ms >= boot.ms && r.ms <= nextMs).at(-1);
+    const stopDetail = typeof summary?.stopDetail === "string" ? summary.stopDetail : died?.error;
     ended.push({
       runId: boot.runId,
       bootTs: boot.ts,
@@ -353,7 +414,7 @@ export function classifyEndedDaemonProcesses(
       ...(heapLine ? { heapLimitLine: heapLine } : {}),
       exitCode: finiteNumber(exit?.exit_code),
       heapLimitBytes: finiteNumber(policy?.heap_size_limit),
-      ...(typeof summary?.stopDetail === "string" ? { stopDetail: summary.stopDetail } : {}),
+      ...(stopDetail === undefined ? {} : { stopDetail }),
     });
   });
   return ended;
@@ -829,6 +890,33 @@ export function escalateCrashLoop(
  * because THIS function reads it back.
  */
 export const POST_REVIEW_STALL_EPISODE_MS = 60 * 60 * 1000;
+
+export async function escalateOwnerMergeWait(
+  pr: Pick<OpenPrView, "prNumber" | "prUrl" | "headSha">,
+  ctx: { owner: string; repo: string; ledgerPath: string; runId: string; issues?: IssueGateway },
+): Promise<void> {
+  const rows = (await ledgerRowsFor(dirname(ctx.ledgerPath), { steps: ["sweep.owner_merge_wait.escalated"] })).rows;
+  const already = rows.some(row =>
+    row.step === "sweep.owner_merge_wait.escalated" && row.pr_url === pr.prUrl &&
+    row.head_sha === pr.headSha && row.delivered === true);
+  if (already) return;
+  const taskId = `PR-${pr.prNumber}`;
+  const issueUrl = tryEscalate({
+    class: "MANUAL", taskId, runId: ctx.runId, headSha: pr.headSha, headDedup: "dependent",
+    summary: `owner merge needed for ${pr.prUrl} at ${pr.headSha}`,
+    detail: `Review passed and checks are green for ${pr.prUrl} at head ${pr.headSha}. ` +
+      "Only the owner can merge this pull request; the sweep is waiting for that decision.",
+    options: [
+      { label: "merge the pull request on GitHub", detail: `The owner can merge ${pr.prUrl} after reading the field note.`,
+        kind: { type: "operator-only" } },
+      { label: "leave it for the next day's import", detail: "Keep the pull request open for the next import to refresh it.",
+        kind: { type: "operator-only" } },
+    ],
+    recommendation: "merge the pull request on GitHub",
+  }, { issues: ctx.issues ?? ghIssueGateway(ctx.owner, ctx.repo), ledgerPath: ctx.ledgerPath, runId: ctx.runId });
+  appendLedger(ctx.ledgerPath, { run_id: ctx.runId, task_id: taskId, step: "sweep.owner_merge_wait.escalated",
+    pr_url: pr.prUrl, head_sha: pr.headSha, issue_url: issueUrl, delivered: issueUrl !== null });
+}
 
 export function escalatePostReviewStall(
   verdict: PostReviewStallVerdict,

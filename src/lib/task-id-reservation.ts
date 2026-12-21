@@ -408,8 +408,10 @@ export interface RemoteRefReserver {
   lastAttemptStderr?(): string | undefined;
   /** OPTIONAL, an optimisation only: the lowest id above every reservation this remote already
    *  holds, so {@link reserveTaskIdRemote} can start there instead of re-probing. Never a
-   *  correctness input — a floor too LOW only costs attempts, one too HIGH only skips burned ids. */
-  reservedFloor?(): number | "unknown";
+   *  correctness input — a floor too LOW only costs attempts, one too HIGH only skips burned ids.
+   *  `refresh` re-reads the namespace instead of answering from the cached read: {@link reserveTaskIdRemote}
+   *  asks for it only after an id came back taken (W1-T17682). */
+  reservedFloor?(refresh?: boolean): number | "unknown";
   /**
    * THE MINTER FIX (W1-T3640): re-records `taskId`'s reservation to name `branch` as its holder,
    * once that branch exists — the ordinary fleet-daemon case is a mint from a detached HEAD, where
@@ -765,7 +767,7 @@ type ReserverProtocolInput = Omit<RemoteReserveDeps, "run" | "policyCurrency"> &
 /** The reserver's methods as protocols; {@link gitRemoteRefReserver} drives them sync, {@link gitRemoteRefReserverAsync} awaited. */
 interface ReserverProtocol {
   filingBranch(): Protocol<string>;
-  reservedFloor(): Protocol<number | "unknown">;
+  reservedFloor(refresh?: boolean): Protocol<number | "unknown">;
   mintAnchor(): Protocol<string>;
   attempt(taskId: string, anchor: string): Protocol<RemoteReserveOutcome>;
   reclaim(taskId: string): Protocol<RemoteReserveOutcome>;
@@ -795,8 +797,8 @@ function reserverProtocol(deps: ReserverProtocolInput): ReserverProtocol {
     lastAttemptStderr() {
       return lastStderr;
     },
-    *reservedFloor() {
-      if (floor === undefined) floor = reservationFloorFrom(yield* remoteReservedTaskIdsSteps(run));
+    *reservedFloor(refresh = false) {
+      if (floor === undefined || refresh) floor = reservationFloorFrom(yield* remoteReservedTaskIdsSteps(run));
       return floor;
     },
     *mintAnchor() {
@@ -945,7 +947,7 @@ export function gitRemoteRefReserver(deps: RemoteReserveDeps): RemoteRefReserver
   return {
     filingBranch: () => driveSync(p.filingBranch()),
     lastAttemptStderr: p.lastAttemptStderr,
-    reservedFloor: () => driveSync(p.reservedFloor()),
+    reservedFloor: (refresh?: boolean) => driveSync(p.reservedFloor(refresh)),
     mintAnchor: () => driveSync(p.mintAnchor()),
     attempt: (taskId, anchor) => driveSync(p.attempt(taskId, anchor)),
     reclaim: (taskId) => driveSync(p.reclaim(taskId)),
@@ -963,7 +965,7 @@ export interface AsyncRemoteRefReserver {
   reclaim?(taskId: string): Promise<RemoteReserveOutcome>;
   takeoverOf?(taskId: string): ReservationTakeover | undefined;
   lastAttemptStderr?(): string | undefined;
-  reservedFloor?(): Promise<number | "unknown">;
+  reservedFloor?(refresh?: boolean): Promise<number | "unknown">;
   recordFilingBranch?(taskId: string, branch: string): Promise<boolean>;
   wonAnchor?(taskId: string): string | undefined;
 }
@@ -985,7 +987,7 @@ export function gitRemoteRefReserverAsync(deps: RemoteReserveAsyncInput): AsyncR
   return {
     filingBranch: () => driveAsync(p.filingBranch()),
     lastAttemptStderr: p.lastAttemptStderr,
-    reservedFloor: () => driveAsync(p.reservedFloor()),
+    reservedFloor: (refresh?: boolean) => driveAsync(p.reservedFloor(refresh)),
     mintAnchor: () => driveAsync(p.mintAnchor()),
     attempt: (taskId, anchor) => driveAsync(p.attempt(taskId, anchor)),
     reclaim: (taskId) => driveAsync(p.reclaim(taskId)),
@@ -1150,9 +1152,14 @@ function* reserveRemoteSteps(
     );
   }
   let attempts = 0;
-  const last = Math.min(MAX_ALLOCATABLE_TASK_ID, from + maxScan - 1);
-  for (let n = from; n <= last; n++) {
+  let last = from;
+  // W1-T17682: `maxScan` bounds ATTEMPTS, not the id span — a taken id re-reads the namespace and the
+  // next attempt jumps above every id it now holds, so under contention the walk stops replaying the
+  // fleet's mints one push at a time. The create-if-absent push stays the one lock: a stale floor
+  // only costs attempts, never a wrong id.
+  for (let n = from; attempts < maxScan && n <= MAX_ALLOCATABLE_TASK_ID; ) {
     attempts++;
+    last = n;
     let outcome = yield* call(() => reserver.attempt(idFor(n), anchor));
     if (outcome === "taken" && reserver.reclaim) outcome = yield* call(() => reserver.reclaim!(idFor(n)));
     if (outcome === "created") {
@@ -1193,10 +1200,13 @@ function* reserveRemoteSteps(
         { taskId: idFor(n), ref: taskIdReservationRef(idFor(n)), outcome: "unknown" },
       );
     }
+    // Taken: only now is a second read worth its cost. Without contention none happens (one read per reserver).
+    const fresh = opts.idFor ? "unknown" : ((yield* call(() => reserver.reservedFloor?.(true))) ?? "unknown");
+    n = fresh === "unknown" ? n + 1 : Math.max(n + 1, fresh);
   }
   throw new TaskIdReservationError(
     `no free task id in ${idFor(from)}..${idFor(last)} — ` +
-      `${attempts} consecutive ids are reserved on origin (attempted ${attempts})`,
+      `every one of ${attempts} attempted ids is reserved on origin (attempted ${attempts})`,
     { taskId: idFor(from), outcome: "exhausted" },
   );
 }
@@ -1306,10 +1316,14 @@ export function parsePrefixedTaskId(id: string): { prefix: string; n: number } |
   return m ? { prefix: m[1], n: Number(m[2]) } : null;
 }
 
-/** Every allocatable `<prefix>-T<n>` the texts mention; `prefix` comes from {@link parsePrefixedTaskId}, so holds no regex metacharacter. */
+/** Mentions strictly below the bound; sentinel prose starts AT the bound.
+ * Keep this exclusion local to mention scanning: reserveRemoteSteps still permits the final
+ * allocatable id and checks collisions against its ref before claiming it.
+ * `prefix` comes from {@link parsePrefixedTaskId}, so holds no regex metacharacter. */
 export function prefixedTaskIdsIn(texts: readonly string[], prefix: string): number[] {
   const re = new RegExp(`(?<![A-Za-z0-9])${prefix}-T([0-9]+)(?![A-Za-z0-9])`, "g");
-  return texts.flatMap((t) => [...t.matchAll(re)].map((m) => Number(m[1]))).filter(isAllocatableTaskId);
+  return texts.flatMap((t) => [...t.matchAll(re)].map((m) => Number(m[1])))
+    .filter((n) => isAllocatableTaskId(n) && n < MAX_ALLOCATABLE_TASK_ID);
 }
 
 /** The walk starts above the target's plan and refs/rmd-id/ texts; `idFor` skips the default reservedFloor. */

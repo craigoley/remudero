@@ -267,6 +267,13 @@ export function authorEnvironment(parent) {
   return env;
 }
 
+/** W1-T17547 — the static step's head ref, only when one was declared: worker-branch-shape reads $GITHUB_HEAD_REF before
+ *  the current branch, which a detached checkout does not have. Undeclared adds nothing, so an inherited value stands. */
+export function declaredHeadRefEnvironment(publicationIdentity, declaredHeadRef) {
+  const branch = publicationIdentity?.headRef ?? declaredHeadRef?.replace(/^refs\/heads\//, '');
+  return typeof branch === 'string' && branch !== '' ? { GITHUB_HEAD_REF: branch } : {};
+}
+
 export function verifiedSuites(root, suites) {
   return [...new Set(suites)].sort().map((suite) => {
     const path = resolve(root, suite);
@@ -372,7 +379,9 @@ export function authorVerdictRow(receipt, { exitCode = null, headRef, refusalCla
       failing_also_at_base: receipt.failureAttribution.counts.alsoFailingAtBase,
       failing_only_at_head: receipt.failureAttribution.counts.failingOnlyAtHead,
       failing_unattributed: receipt.failureAttribution.counts.unattributed,
-      ...(Array.isArray(receipt.failureAttribution.tests) ? { preexisting_reds: preexistingReds(receipt) } : {}) } : {}),
+      ...(Array.isArray(receipt.failureAttribution.tests) ? { preexisting_reds: preexistingReds(receipt) } : {}),
+      ...(receipt.failureAttribution.unattributedByCause ? { failing_unattributed_by_cause: Object.fromEntries(
+        UNATTRIBUTED_CAUSES.map((cause) => [cause.replaceAll('-', '_'), receipt.failureAttribution.unattributedByCause[cause] ?? 0])) } : {}) } : {}),
     wall_ms: receipt.durationMs ?? null,
     admission_wait_ms: waits.reduce((sum, ms) => sum + (Number.isFinite(ms) && ms > 0 ? ms : 0), 0),
     ...(pressureWaits.length > 0 ? { pressure_waits: pressureWaits } : {}),
@@ -702,6 +711,10 @@ export function measureBaseStartMs(durations, stageMs, workers = 1, expectedFile
 
 const ATTRIBUTION_LABELS = Object.freeze({ 'also-red': 'also red at the base on this host', 'only-head': 'red only at the head' });
 const ATTRIBUTION_PRINT_MAX = 200;
+/** W1-T17027: why a failing test is left unattributed; the failure row counts them by these. */
+const UNATTRIBUTED_CAUSES = Object.freeze(['cut-short', 'no-summary', 'lockfile-differs', 'no-merge-base', 'other']);
+// A step that ran out of time reports one of these: the capture's own limit, or spawnSync's.
+const RUN_TIMEOUT_CODES = Object.freeze(['ERR_AUTHOR_STEP_TIMEOUT', 'ETIMEDOUT']);
 
 function linkAttributionDependencies(dir, tmpRoot, nodeModules, mergeBase, probe) {
   const destination = join(dir, 'node_modules');
@@ -733,13 +746,18 @@ function linkAttributionDependencies(dir, tmpRoot, nodeModules, mergeBase, probe
  * reason. Nothing here reads or sets the verdict. `git(args)` and `runBase({ file, args, cwd, boundMs })` are the seams.
  */
 export function attributeFailures({ root, baseSha, headSha, failing, unnamed = 0, headMs, ceilingMs = AUTHOR_STEP_RUNTIME_MS,
-  measured, git, runBase, runnerArgs, tmp = tmpdir, nodeModules = join(root, 'node_modules') }) {
+  measured, git, runBase, runnerArgs, tmp = tmpdir, nodeModules = join(root, 'node_modules'), now = Date.now }) {
   const tests = failing.map((test) => ({ file: test.file, title: test.title }));
   const open = () => tests.filter((test) => test.state === undefined);
-  const mark = (list, state, reason) => { for (const test of list) Object.assign(test, { state, reason }); };
+  const mark = (list, state, reason, cause = 'other') => {
+    for (const test of list) Object.assign(test, { state, reason, ...(state === 'unattributed' ? { cause } : {}) });
+  };
   const settle = (cleanup = { removed: true }, base = {}) => {
     const count = (state) => tests.filter((test) => test.state === state).length + (state === 'unattributed' ? unnamed : 0);
-    return { tests, unnamed, base, cleanup, counts: { failingAtHead: tests.length + unnamed, alsoFailingAtBase: count('also-red'),
+    // W1-T17027: each unattributed test carries one cause, so a reader can tell a cut-short base run from the rest.
+    const byCause = Object.fromEntries(UNATTRIBUTED_CAUSES.map((cause) => [cause,
+      tests.filter((test) => test.state === 'unattributed' && test.cause === cause).length + (cause === 'other' ? unnamed : 0)]));
+    return { tests, unnamed, base, cleanup, byCause, counts: { failingAtHead: tests.length + unnamed, alsoFailingAtBase: count('also-red'),
       failingOnlyAtHead: count('only-head'), unattributed: count('unattributed') } };
   };
   const probe = (args) => { const result = git(args); return result?.error || result?.signal ? undefined : result; };
@@ -747,7 +765,7 @@ export function attributeFailures({ root, baseSha, headSha, failing, unnamed = 0
   const mergeBase = open().length === 0 ? undefined : probe(['merge-base', baseSha, headSha]);
   const mb = String(mergeBase?.stdout ?? '').trim();
   if (open().length > 0 && (mergeBase?.status !== 0 || !mb)) {
-    mark(open(), 'unattributed', 'the merge base of the head and origin/main could not be read');
+    mark(open(), 'unattributed', 'the merge base of the head and origin/main could not be read', 'no-merge-base');
     return settle();
   }
   for (const file of new Set(open().map((test) => test.file))) {
@@ -759,7 +777,7 @@ export function attributeFailures({ root, baseSha, headSha, failing, unnamed = 0
   const lock = probe(['diff', '--quiet', mb, headSha, '--', 'package-lock.json']);
   if (lock?.status !== 0) {
     mark(open(), 'unattributed', lock?.status === 1 ? 'package-lock.json differs between the merge base and the head, so the head\'s dependencies are not the base\'s'
-      : 'the lockfile of the merge base and the head could not be compared');
+      : 'the lockfile of the merge base and the head could not be compared', lock?.status === 1 ? 'lockfile-differs' : 'other');
     return settle();
   }
   const files = [...new Set(open().map((test) => test.file))];
@@ -784,13 +802,28 @@ export function attributeFailures({ root, baseSha, headSha, failing, unnamed = 0
         } else { base.startMs = null; boundMs = Math.ceil(ceilingMs); }
       } else if (headKnown) base.startMs = 0;
       base = { ...base, boundMs };
-      const result = runBase({ file: command.file, args: command.args, cwd: dir, boundMs }) ?? {};
+      const incomplete = (r) => r.error || r.signal || r.status === null || r.status === undefined || r.outputComplete === false;
+      const startedAt = now();
+      let result = runBase({ file: command.file, args: command.args, cwd: dir, boundMs, attempt: 1 }) ?? {};
+      let lastBound = boundMs, retried = false;
+      // W1-T17027: only a timeout at a bound below the ceiling earns one more run, with the time the step has left.
+      if (incomplete(result) && RUN_TIMEOUT_CODES.includes(result.error?.code) && boundMs < ceilingMs) {
+        const retryBoundMs = Math.ceil(ceilingMs - (now() - startedAt));
+        base = { ...base, retryBoundMs: retryBoundMs > 0 ? retryBoundMs : null };
+        if (retryBoundMs > 0) {
+          retried = true;
+          lastBound = retryBoundMs;
+          result = runBase({ file: command.file, args: command.args, cwd: dir, boundMs: retryBoundMs, attempt: 2 }) ?? {};
+        }
+      }
       const summary = testSummary(`${result.stdout ?? ''}\n${result.stderr ?? ''}`);
-      if (result.error || result.signal || result.status === null || result.status === undefined || result.outputComplete === false) {
+      if (incomplete(result)) {
         const cause = result.signal ?? result.error?.code ?? result.error?.message ?? 'no exit status';
-        mark(open(), 'unattributed', `the base run was cut short (${cause}) at its bound of ${boundMs}ms (${base.headMs === null ? 'no head duration' : `head duration ${base.headMs}ms`} + ${
-          base.startMs === null ? 'no measured start cost' : `start cost ${base.startMs}ms`}, capped at ${ceilingMs}ms)`);
-      } else if (summary === null) mark(open(), 'unattributed', 'the base run reported no test summary');
+        mark(open(), 'unattributed', `the base run was cut short (${cause}) at its bound of ${lastBound}ms (${retried
+          ? `the ${ceilingMs}ms ceiling less the ${ceilingMs - lastBound}ms the first run used, after a first run cut short at ${boundMs}ms`
+          : `${base.headMs === null ? 'no head duration' : `head duration ${base.headMs}ms`} + ${
+            base.startMs === null ? 'no measured start cost' : `start cost ${base.startMs}ms`}, capped at ${ceilingMs}ms`})`, 'cut-short');
+      } else if (summary === null) mark(open(), 'unattributed', 'the base run reported no test summary', 'no-summary');
       else {
         const named = failingTestsFromTap(`${result.stdout ?? ''}\n${result.stderr ?? ''}`, dir);
         base = { ...base, summary };
@@ -1310,7 +1343,8 @@ export function main(argv, { root = REPO_ROOT, spawn = spawnSync,
                 join(root, 'src/run-task.ts'), 'preflight', '--from', receipt.baseSha,
                 '--summary-file', staticSummaryPath]);
               const censusAnswer = { RMD_AUTHOR_CENSUS_ANSWERED: `${receipt.headSha}:${censusTimeBound ? 'time-bound' : 'ok'}` };
-              const staticResult = runStep('static-preflight', staticCommand.args, staticCommand.file, { ...(staticAdmission.childEnvironment ?? {}), ...censusAnswer }, AUTHOR_STEP_RUNTIME_MS);
+              const staticResult = runStep('static-preflight', staticCommand.args, staticCommand.file, { ...declaredHeadRefEnvironment(receipt.publicationIdentity, values['head-ref']),
+                ...(staticAdmission.childEnvironment ?? {}), ...censusAnswer }, AUTHOR_STEP_RUNTIME_MS);
               staticOk = staticResult.status === 0 && !staticResult.signal && !staticResult.error;
               report('static-preflight', staticResult, staticOk, { priority: staticCommand.priority,
                 ...(staticResult.status === 1 && !staticResult.signal && !staticResult.error ? staticFailureMetadata(staticSummaryPath) : {}) });
@@ -1453,9 +1487,10 @@ export function main(argv, { root = REPO_ROOT, spawn = spawnSync,
                       '--test-concurrency=1', '--import', 'tsx', ...(existsSync(join(dir, 'test/setup/tmp-hygiene.ts')) ? ['--import', './test/setup/tmp-hygiene.ts'] : []),
                       ...files], files, manifest),
                     measured: measureBaseStartMs(durations, tests.durationMs, executionWorkers, ranSuites) ?? null,
-                    runBase: ({ file, args, cwd, boundMs }) => runStep('affected-tests-base', args, file, {}, boundMs, slot.heartbeat, cwd) });
-                  receipt.failureAttribution = { counts: attribution.counts, base: attribution.base, cleanup: attribution.cleanup,
-                    tests: attribution.tests.map(({ file, title, state, reason }) => ({ file, title, state, reason })) };
+                    runBase: ({ file, args, cwd, boundMs, attempt }) => runStep(attempt === 2 ? 'affected-tests-base-retry' : 'affected-tests-base',
+                      args, file, {}, boundMs, slot.heartbeat, cwd) });
+                  receipt.failureAttribution = { counts: attribution.counts, unattributedByCause: attribution.byCause, base: attribution.base, cleanup: attribution.cleanup,
+                    tests: attribution.tests.map(({ file, title, state, reason, cause }) => ({ file, title, state, reason, ...(cause ? { cause } : {}) })) };
                   for (const line of attributionLines(attribution)) console.log(line);
                 } catch (error) {
                   receipt.failureAttribution = { error: `the attribution could not be made: ${error?.message ?? error}` };

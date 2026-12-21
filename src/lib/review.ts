@@ -536,6 +536,7 @@ export async function claimReviewDecision(opts: {
  * parse error = authoring; prose-no-match = zero candidates (W1-T161/#349); exec-error = throw/timeout;
  * runner-absent = missing local tool; runtime-broken = only failing test is the file (W1-T1077);
  * incomplete-run = results without duration summary (W1-T2740); cwd-missing = deleted checkout (W1-T7822);
+ * node-refused = node rejected the run's argv before any test ran, naming why on stderr (W1-T17454);
  * no-exec-context = no head checkout. Forward references are head-absent shard declarations
  * ({@link shardDeclaredFilesInDiff}), or unchanged filing targets ({@link FILING_FORWARD_ADVISORY}). */
 export type ProofSkipReason =
@@ -546,6 +547,7 @@ export type ProofSkipReason =
   | "runtime-broken"
   | "cannot-load"
   | "incomplete-run"
+  | "node-refused"
   | "runner-absent"
   | "cwd-missing"
   | "no-exec-context"
@@ -1447,6 +1449,8 @@ const TEST_GLOB = "test/**/*.test.ts";
  *  execWhitelistedProof} pins to the PR-head checkout; must sort AFTER `--import tsx`. TRAP: omitted, the executor
  *  leaked one OS-tmpdir dir per fixture and ENOSPC-crash-looped the daemon (plan/feedback/fb-1785807201821-e4c9dc.yaml). */
 const TMP_HYGIENE_IMPORT = "./test/setup/tmp-hygiene.ts";
+/** node's test name filter flag, written by {@link nameFilterArgs}. */
+const NAME_FILTER_FLAG = "--test-name-pattern";
 
 /** True when a proof's TEXT is written in a recognised house dialect — meant to be executed (`grep:`/`unit test:`,
  *  W1-T72) or an on-the-record declaration that no execution will occur (`demonstration:`, W1-T277). Independent of
@@ -2067,8 +2071,7 @@ function parseTestTarget(body: string, target?: SuiteRegistryTarget, encodedFile
         "tsx",
         "--import",
         TMP_HYGIENE_IMPORT,
-        "--test-name-pattern",
-        escapeRegExp(trimmed),
+        ...nameFilterArgs(escapeRegExp(trimmed)),
         TEST_GLOB,
       ],
       label: trimmed,
@@ -2091,6 +2094,22 @@ function parseTestTarget(body: string, target?: SuiteRegistryTarget, encodedFile
   // config: the target's own checkout-local pinned Vitest resolves its config the ordinary way.
   args.push("-t", trimmed, soleRoot.root);
   return { kind: "test", command: "node", args, label: trimmed, runner: "vitest", nameFiltered: true };
+}
+
+/** node's name filter for `pattern`. A pattern starting with a dash rides in ONE argv value (W1-T17454): passed as its
+ *  own value node reads it as an option and refuses the whole run ("node: --test-name-pattern requires an argument",
+ *  exit 9, nothing run, MEASURED on node 24.24.0). Every other pattern keeps the two-value form, so its argv is
+ *  unchanged. */
+function nameFilterArgs(pattern: string): string[] {
+  return pattern.startsWith("-") ? [`${NAME_FILTER_FLAG}=${pattern}`] : [NAME_FILTER_FLAG, pattern];
+}
+
+/** `args` without its node name filter, in either form {@link nameFilterArgs} writes, so a reader of the argv's test
+ *  files never takes the filter's value for a file. */
+function withoutNameFilter(args: readonly string[]): readonly string[] {
+  const at = args.findIndex((arg) => arg === NAME_FILTER_FLAG || arg.startsWith(`${NAME_FILTER_FLAG}=`));
+  if (at < 0) return args;
+  return [...args.slice(0, at), ...args.slice(at + (args[at] === NAME_FILTER_FLAG ? 2 : 1))];
 }
 
 function encodedTestFileProof(path: string): string {
@@ -2470,6 +2489,12 @@ export interface SandboxStartFailure {
   exitCode: number | null;
   signal: string | null;
   bindSources: Array<{ path: string; existed: boolean }>;
+}
+
+/** W1-T14952: bwrap's own stderr and exit status from a failed start check, as a proof's failure excerpt. */
+function startFailureOutput(f: SandboxStartFailure): string {
+  const exit = f.signal ? `signal ${f.signal}` : `exit ${f.exitCode ?? "unknown"}`;
+  return `sandbox start check failed\n${exit}\n${proofFailureTail("", f.stderr) || "(no output)"}`;
 }
 
 /** The {@link SandboxStartFailure} of a start check's spawn error, its bind sources read from the check's own argv. */
@@ -4232,9 +4257,7 @@ function withProofJudge(whitelisted: WhitelistedProof, args: readonly string[], 
   if (whitelisted.kind !== "test" || whitelisted.runner === "vitest" || !args.includes("--test")) return args;
   const judge = loadProofJudge();
   const judged = judge.hasInlineJudge(args) ? [...args] : judge.judgedNodeTestArgs(args, judge.inlineJudgedArgs());
-  const patternAt = judged.indexOf("--test-name-pattern");
-  const fileArgs = patternAt < 0 ? judged : [...judged.slice(0, patternAt), ...judged.slice(patternAt + 2)];
-  const files = resolvedFiles?.length ? resolvedFiles : judge.testFilesInArgv(fileArgs, cwd);
+  const files = resolvedFiles?.length ? resolvedFiles : judge.testFilesInArgv(withoutNameFilter(judged), cwd);
   return proofTestRunnerArgs(judged, cwd, files);
 }
 
@@ -4257,8 +4280,7 @@ function splitProofOutput(args: readonly string[], raw: string): { stdout: strin
 function unfinishedProofRun(args: readonly string[], cwd: string, tallyText: string, expectedFiles?: readonly string[]): string | undefined {
   const judge = loadProofJudge();
   if (!judge.hasInlineJudge(args) || args.includes(TEST_GLOB)) return undefined;
-  const at = args.indexOf("--test-name-pattern");
-  const files = expectedFiles ?? judge.testFilesInArgv(at < 0 ? args : [...args.slice(0, at), ...args.slice(at + 2)], cwd);
+  const files = expectedFiles ?? judge.testFilesInArgv(withoutNameFilter(args), cwd);
   const verdict = judge.judgeRun(files, { status: 0, pool: false, root: cwd, tallyText });
   return verdict.complete ? undefined : judge.describeJudgedRun("proof", verdict, { prefix: "test-judge" });
 }
@@ -4405,6 +4427,11 @@ export function execWhitelistedProof(
     // SIGTERM at `timeoutMs`, but `node --test` TRAPS SIGTERM and shuts down cleanly, so the error carries `status:
     // 1`, `signal: null`, `killed: undefined` — MEASURED — and reads as an ordinary nonzero exit, grading a merely
     // slow proof `executed_fail`. Node sets `code: "ETIMEDOUT"` regardless, so it is checked FIRST.
+    // W1-T14952: the run's own redacted stdout/stderr tail rides the record of a run that concluded nothing too.
+    if (err.code === "ETIMEDOUT" || typeof err.status !== "number") {
+      whitelisted.failureOutput = proofFailureExcerpt(whitelisted.command, shownArgs, typeof err.status === "number" ? err.status : -1,
+        splitProofOutput(args, outputText(err.stdout)).stdout, outputText(err.stderr));
+    }
     if (err.code === "ETIMEDOUT") throw err; // ⇒ exec_error: ran out of time, concluded nothing
     if (typeof err.status !== "number") throw err; // killed by signal (timeout) / spawn error (ENOENT, …) ⇒ exec_error
     // grep exit 2 means it could not even LOOK — a renamed or missing target, a read error — distinct from exit 1's
@@ -4499,7 +4526,7 @@ export function proofFailureExcerpt(command: string, args: readonly string[], st
   const argv = [command, ...args].join(" ");
   const kept = proofFailureTail(stdout, stderr);
   return [
-    `$ ${argv.length > 400 ? `${argv.slice(0, 400)}…` : argv}`,
+    `$ ${argv}`,
     `exit ${status}`,
     kept === "" ? "(no output)" : kept,
   ].join("\n");
@@ -4763,6 +4790,20 @@ class NameFilteredProofIncompleteRunError extends RmdError {
   }
 }
 
+/** A name-filtered run node refused before any test ran (W1-T17454): its stdout is empty and its stderr names why. The
+ *  proof could not start, so it is neither a verdict nor a run cut short under load. */
+class NodeRefusedProofRunError extends RmdError {
+  constructor(readonly nodeMessage: string) {
+    super("usage", GENERIC_EXIT_CODE, `node refused the name-filtered proof run before any test ran: ${nodeMessage}`);
+  }
+}
+
+/** node's own refusal line (`node: <why>`) when the run wrote nothing to stdout, else `undefined`. */
+function nodeRefusal(stdout: string, stderr: string): string | undefined {
+  if (stdout.trim() !== "") return undefined;
+  return stderr.split("\n").find((line) => line.startsWith("node: "))?.trim().slice(0, 240);
+}
+
 /** Read a name-filtered run's TAP stdout for the verdict of the REAL (non-file-wrapper) subtests it matched,
  * independent of the process exit code. Zero real matches on a COMPLETED run ⇒ "fail" (W1-T72's guard: a named test
  * absent from the head is unmet, never a silent pass via the trivial "0 children ⇒ ok" wrapper). Zero real matches on
@@ -4788,6 +4829,8 @@ export function nameFilteredOutcome(stdout: string, stderr = ""): ProofResult {
   }
   if (!matched) {
     if (!hasFinalSummary(stdout)) {
+      const refusal = nodeRefusal(stdout, stderr);
+      if (refusal !== undefined) throw new NodeRefusedProofRunError(refusal);
       throw new NameFilteredProofIncompleteRunError(
         "name-filtered proof run was truncated before its trailing summary (proof timeout) — " +
           "inconclusive, not evidence the named test is missing",
@@ -5402,6 +5445,7 @@ export function judgeCriterion(
         const inconclusiveUnderLoad = (why: string): void => {
           proofExec = "inconclusive_load";
           met = false;
+          if (proofFailureOutput === undefined) proofFailureOutput = whitelisted.failureOutput;
           proofLoad = whitelisted.kind === "test" ? whitelisted.executionLoad : undefined;
           reason = `${reason} — NOTE: proof (${whitelisted.kind}: ${whitelisted.label}) ${why}; inconclusive under ` +
             `host load, not an unmet criterion — the review is pending until a re-review at lower load`;
@@ -5588,6 +5632,7 @@ export function judgeCriterion(
             proofExec = "sandbox_start_failed";
             proofSkip = "runner-absent";
             startFailure = e.startFailure;
+            proofFailureOutput = startFailureOutput(e.startFailure);
             proofLoad = whitelisted.executionLoad;
             met = false;
             const exit = startFailure.signal ? `signal ${startFailure.signal}` : `exit ${startFailure.exitCode ?? "unknown"}`;
@@ -5597,6 +5642,7 @@ export function judgeCriterion(
               `sandbox_start_failed, not an unmet criterion — the next pass re-runs it`;
           } else if (e instanceof ProofSandboxUnavailableError) {
             proofSkip = "runner-absent";
+            if (e.startFailure !== undefined) proofFailureOutput = startFailureOutput(e.startFailure);
             if (whitelisted.kind === "test") {
               inconclusiveUnderLoad(`could not start its sandbox (${e.sandboxReason})`);
             } else {
@@ -5623,6 +5669,12 @@ export function judgeCriterion(
           } else if (e instanceof NameFilteredProofIncompleteRunError) {
             proofSkip = "incomplete-run";
             inconclusiveUnderLoad(e.message);
+          } else if (e instanceof NodeRefusedProofRunError) {
+            // W1-T17454: node refused the argv, so nothing ran and host load explains nothing; met keeps the keyword floor.
+            proofExec = "exec_error";
+            proofSkip = "node-refused";
+            reason = `${reason} — NOTE: proof (${whitelisted.kind}: ${whitelisted.label}) could not start: ${e.message}; ` +
+              "not executed, keyword floor applied";
           } else if (e instanceof PureProofIncompleteRunError) {
             // W1-T2740, the same rule as the sibling arm: record the DISCRIMINATOR, never the stream. The bounded
             // fact is that node's completion signal is absent after N real results.
@@ -5738,7 +5790,8 @@ export function judgeCriterion(
     ...(followUp !== undefined ? { followUp } : {}),
     ...(reviewerUnavailable !== undefined ? { reviewerUnavailable } : {}),
     ...(reviewerOwnSandboxSocket ? { reviewerOwnSandboxSocket: true as const } : {}),
-    ...(proofExec === "executed_fail" && proofFailureOutput ? { proofFailureOutput } : {}),
+    ...((proofExec === "executed_fail" || (proofExec as ProofExecOutcome) === "inconclusive_load" || proofExec === "sandbox_start_failed") && proofFailureOutput
+      ? { proofFailureOutput } : {}),
     ...(proofExec === "executed_fail" || proofExec === "cannot_evaluate"
       ? { failureTail: failureTail || "(the proof printed nothing)" } : {}), floorMet, holdout: !!criterion.holdout,
   };
@@ -7076,7 +7129,7 @@ export function memoizeProofExecutor(exec: ProofExecutor, sample: () => HostLoad
     outcome: ReturnType<ProofExecutor>; failureOutput?: string; failureTail?: string; cancellationOnly?: boolean;
     load: ProofLoadRecord;
   }>();
-  const thrown = new Map<string, { error: unknown; load: ProofLoadRecord }>();
+  const thrown = new Map<string, { error: unknown; failureOutput?: string; failureTail?: string; load: ProofLoadRecord }>();
   let uniqueRuns = 0;
   let reuses = 0;
   const keyOf = (w: WhitelistedProof, cwd: string): string =>
@@ -7089,6 +7142,8 @@ export function memoizeProofExecutor(exec: ProofExecutor, sample: () => HostLoad
         reuses += 1;
         const prior = thrown.get(key)!;
         whitelisted.executionLoad = prior.load;
+        whitelisted.failureOutput = prior.failureOutput;
+        whitelisted.failureTail = prior.failureTail;
         throw prior.error;
       }
       if (returned.has(key)) {
@@ -7113,7 +7168,7 @@ export function memoizeProofExecutor(exec: ProofExecutor, sample: () => HostLoad
       } catch (e) {
         const load = whitelisted.executionLoad ?? { start, end: sample() };
         whitelisted.executionLoad = load;
-        thrown.set(key, { error: e, load });
+        thrown.set(key, { error: e, failureOutput: whitelisted.failureOutput, failureTail: whitelisted.failureTail, load });
         throw e;
       }
     },
@@ -7133,8 +7188,8 @@ interface AsyncProofExecutionObservation {
 export function memoizeAsyncProofExecutor(exec: AsyncProofExecutor, sample: () => HostLoadSample = sampleHostLoad): AsyncProofExecutor &
   Pick<ProofExecutionMemo, "uniqueRuns" | "reuses"> & { observations: () => readonly AsyncProofExecutionObservation[] } {
   type Observation = ({ outcome: ReturnType<ProofExecutor>; matchedLines?: string[];
-    loadError?: string; failureOutput?: string; failureTail?: string; cancellationOnly?: boolean } | { error: unknown }) &
-    { load: ProofLoadRecord };
+    loadError?: string; failureOutput?: string; failureTail?: string; cancellationOnly?: boolean } |
+    { error: unknown; failureOutput?: string; failureTail?: string }) & { load: ProofLoadRecord };
   const observations = new Map<string, Promise<Observation>>();
   const records: AsyncProofExecutionObservation[] = [];
   let uniqueRuns = 0, reuses = 0;
@@ -7154,7 +7209,9 @@ export function memoizeAsyncProofExecutor(exec: AsyncProofExecutor, sample: () =
       } catch (error) {
         record.error = String((error as Error)?.message ?? error).slice(0, STATUS_DESC_MAX);
         record.load = whitelisted.executionLoad ?? { start, end: sample() };
-        return { error: error, load: record.load };
+        // W1-T14952: a run that concluded nothing (a timeout, a signal) still keeps its own output tail.
+        return { error: error, failureOutput: whitelisted.failureOutput, failureTail: whitelisted.failureTail,
+          load: record.load };
       }
     };
     let identity: string;
@@ -7179,7 +7236,11 @@ export function memoizeAsyncProofExecutor(exec: AsyncProofExecutor, sample: () =
     } else reuses++;
     const prior = await observation;
     whitelisted.executionLoad = prior.load;
-    if ("error" in prior) throw prior.error;
+    if ("error" in prior) {
+      whitelisted.failureOutput = prior.failureOutput;
+      whitelisted.failureTail = prior.failureTail;
+      throw prior.error;
+    }
     whitelisted.matchedLines = prior.matchedLines?.slice();
     whitelisted.loadError = prior.loadError;
     whitelisted.failureOutput = prior.failureOutput;
@@ -7770,7 +7831,7 @@ function proofRecordMark(): ProofRecordMark {
 export type ProofObservation =
   | { outcome: ReturnType<ProofExecutor>; matchedLines?: string[]; loadError?: string; failureOutput?: string; failureTail?: string;
       cancellationOnly?: boolean; load?: ProofLoadRecord }
-  | { error: unknown; load?: ProofLoadRecord };
+  | { error: unknown; failureOutput?: string; failureTail?: string; load?: ProofLoadRecord };
 
 /** One settled execution of a fold: what the fold stores under its key, its run time and its install wait. */
 export interface ProofExecutionResult {
@@ -7802,7 +7863,8 @@ export async function runPendingProofExecutions(
         };
       } catch (error) {
         // Preserve this exact proof error for the next deterministic verdict fold.
-        observation = { error, load: whitelisted.executionLoad };
+        observation = { error, failureOutput: whitelisted.failureOutput, failureTail: whitelisted.failureTail,
+          load: whitelisted.executionLoad };
       }
       const installMs = Math.round(whitelisted.dependencyInstallMs ?? 0);
       const runMs = Math.max(0, Math.round(performance.now() - startedMs) - installMs);
@@ -7977,7 +8039,12 @@ export async function judgeReviewAsync(
       const prior = observed.get(key);
       if (prior) {
         whitelisted.executionLoad = prior.load;
-        if ("error" in prior) throw prior.error;
+        if ("error" in prior) {
+          // W1-T14952: restore the run's own output before the replayed throw, as the sync path keeps it.
+          whitelisted.failureOutput = prior.failureOutput;
+          whitelisted.failureTail = prior.failureTail;
+          throw prior.error;
+        }
         whitelisted.matchedLines = prior.matchedLines;
         whitelisted.loadError = prior.loadError;
         whitelisted.failureOutput = prior.failureOutput;
@@ -15117,6 +15184,13 @@ export function reviewLiveStatusWriterRun(description: string | undefined): stri
   return trailing !== undefined && named.size === 1 ? trailing : undefined;
 }
 
+/** W1-T17255: the run whose live status is its own word that its review ended with no review running: the pending the
+ *  review command posts over its own claim opens "pending (owned by run <id>) — no review running" and goes on with "; " or
+ *  ": ". Only that whole opening counts; a hold that carries those words later in its text names no ended review. */
+export function reviewStatusEndedRun(description: string | undefined): string | undefined {
+  return /^pending \(owned by run ([^\s)]+)\) — no review running[;:] /.exec(description ?? "")?.[1];
+}
+
 /** W1-T14035: a pending `remudero-review` description that names the run publishing it, within GitHub's 140 characters.
  *  The text is cut, never the marker: a hold (promise harvest, cannot-evaluate, host load, an ops redaction) names its
  *  run exactly as a claim does, so a reader that proves a run dead can tell that run's status from a newer one. */
@@ -16504,6 +16578,7 @@ export async function postReviewPending(opts: PostReviewPendingOpts): Promise<Po
   let takenOverFrom: PendingReviewStatusRecord | undefined;
   let ownerProvenDead = false;
   let ownerOrphaned = false;
+  let ownerEnded = false;
   let liveStatus: { state?: string; description?: string } = {};
   const assessOwner = opts.assessPendingOwner ??
     ((record: PendingReviewStatusRecord) => assessPendingReviewOwner(record, { isPidAlive: defaultIsPidAlive }));
@@ -16567,9 +16642,14 @@ export async function postReviewPending(opts: PostReviewPendingOpts): Promise<Po
         const foreignPending = foreignLine && pendingReviewStatusRecord(foreignLine);
         ownerProvenDead = Number.isFinite(ageMs) && ageMs < REVIEW_LOCK_TTL_MS &&
           foreignPending !== undefined && assessOwner(foreignPending) === "dead";
-        ownerOrphaned = Number.isFinite(ageMs) && ageMs < REVIEW_LOCK_TTL_MS && !ownerProvenDead &&
+        // W1-T17255: the owner's own status saying its review ended releases the claim on any machine, as an orphaned
+        // owner does; the owner's row, which only its own machine holds, is not needed. A fresh beat still holds below.
+        ownerEnded = Number.isFinite(ageMs) && ageMs < REVIEW_LOCK_TTL_MS && !ownerProvenDead &&
+          reviewStatusEndedRun(status.description) === foreignRun;
+        ownerOrphaned = Number.isFinite(ageMs) && ageMs < REVIEW_LOCK_TTL_MS && !ownerProvenDead && !ownerEnded &&
           reviewOwnerOrphaned(foreignRun, opts.sha, lines, { now: (opts.clock ?? systemClock).now() });
-        if (await heartbeatHolds(foreignRun, !Number.isFinite(ageMs) || (ageMs < REVIEW_LOCK_TTL_MS && !ownerProvenDead && !ownerOrphaned))) {
+        if (await heartbeatHolds(foreignRun, !Number.isFinite(ageMs) ||
+          (ageMs < REVIEW_LOCK_TTL_MS && !ownerProvenDead && !ownerOrphaned && !ownerEnded))) {
           return {
             posted: false,
             reason: `remudero-review is already pending (owned by run ${foreignRun}) — host-independent claim; no-op`,
@@ -16598,6 +16678,8 @@ export async function postReviewPending(opts: PostReviewPendingOpts): Promise<Po
       ? `pending (owned by run ${opts.runId}) — took over run ${takenOverFrom.runId}: ${reviewClaimBeatText(beatRelease)}`
       : takenOverFrom && ownerProvenDead
       ? `pending (owned by run ${opts.runId}) — took over run ${takenOverFrom.runId}: owner proven dead`
+      : takenOverFrom && ownerEnded
+      ? `pending (owned by run ${opts.runId}) — took over run ${takenOverFrom.runId}: its review had ended`
       : takenOverFrom && ownerOrphaned
       ? `pending (owned by run ${opts.runId}) — took over run ${takenOverFrom.runId}: owner orphaned`
       : takenOverFrom

@@ -234,15 +234,19 @@ test("W1-T14632 criterion 7: invariant:other-cost-readers-unchanged", (t) => {
   t.after(() => rmSync(fixture.root, { recursive: true, force: true }));
   const lines = readLedgerLines(fixture.livePath);
   const snapshot = computeBoardSnapshot(boardDeps(fixture));
-  // The week figure is still the live rows' figure.
-  assert.equal(snapshot.spend.spendWeekUsd, deriveWeekCostUsd([...lines], NOW_MS));
-  assert.equal(snapshot.spend.spendWeekUsd, 25);
-  assert.equal(createBoardSnapshotCache().get(boardDeps(fixture)).spend.spendWeekUsd, 25);
+  // W1-T14650: the week figure on the default reader and the live tail is the union's (every rotation of the week:
+  // yesterday, Monday, is in it); the live rows alone give 25.
+  const unionWeekCost = deriveWeekCostUsd(unionRows(fixture.stateDir), NOW_MS);
+  assert.equal(unionWeekCost, 1000 + 500 + 95);
+  assert.equal(deriveWeekCostUsd([...lines], NOW_MS), 25);
+  assert.equal(snapshot.spend.spendWeekUsd, unionWeekCost);
+  assert.equal(createBoardSnapshotCache().get(boardDeps(fixture)).spend.spendWeekUsd, unionWeekCost);
 
-  // A caller injecting readLedger (the now view among them) keeps its own rows' figures.
+  // A caller injecting readLedger (the now view among them) keeps its own rows' figures, the week's among them.
   const injected = computeBoardSnapshot(boardDeps(fixture, { readLedger: () => [...lines] }));
   assert.deepEqual(injected.spend, computeGlanceSpend([...lines], NOW_MS));
   assert.equal(injected.spend.spendTodayUsd, 25);
+  assert.equal(injected.spend.spendWeekUsd, 25);
   assert.equal(createBoardSnapshotCache().get(boardDeps(fixture, { readLedger: () => [...lines] })).spend.spendTodayUsd, 25);
 
   // The glance memo still sums once per generation and window, with or without the day rows.

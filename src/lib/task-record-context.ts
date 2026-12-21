@@ -3,13 +3,22 @@
  * gets a pointer. The dispatcher supplies the selected task's contract for an absent public
  * record (W1-T16181) or a private ops-catalog record (W1-T14795).
  */
+import { existsSync } from "node:fs";
+import { isAbsolute, relative, resolve, sep } from "node:path";
 import { visibleCriteria, type AcceptanceCriterion, type Task } from "./plan.js";
 import { citation } from "./provenance.js";
 import { resolveRepoLayout } from "./repo-layout.js";
 import { catalogTaskContract, type CatalogTaskContract, type TaskLookupResult } from "./task-lookup.js";
 
-/** {@link CatalogTaskContract} plus the record fields an implement worker needs and review does not.
- *  `taskFalsifier` renders when supplied; the plan loader does not yet keep a record's `falsifier:`. */
+export function taskRecordInBase(worktreePath: string | undefined, recordPath: string | undefined): "present" | "absent" {
+  if (!worktreePath || !recordPath) return "absent";
+  const candidate = resolve(worktreePath, recordPath);
+  const rel = relative(worktreePath, candidate);
+  if (!rel || rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) return "absent";
+  return existsSync(candidate) ? "present" : "absent";
+}
+
+/** {@link CatalogTaskContract} plus the record fields an implement worker needs and review does not. */
 export type TaskRecordContract = CatalogTaskContract & {
   taskTitle: string;
   taskFalsifier?: string;
@@ -19,7 +28,7 @@ export type TaskRecordContract = CatalogTaskContract & {
 /** The inline contract for an ops-catalog hit; `undefined` (keep the pointer) for every other lookup. */
 export function opsTaskRecordContract(lookup: TaskLookupResult): TaskRecordContract | undefined {
   if (lookup.outcome !== "found" || lookup.catalog !== "ops") return undefined;
-  return { ...catalogTaskContract(lookup), taskTitle: lookup.task.title };
+  return { ...catalogTaskContract(lookup), taskTitle: lookup.task.title, taskFalsifier: lookup.task.falsifier };
 }
 
 export function absentPublicTaskRecordContract(task: Task): TaskRecordContract {

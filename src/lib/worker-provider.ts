@@ -32,6 +32,7 @@ import {
 import { reconcileExternalEffect, type ExternalEffectRequest, type ExternalEffectResult } from "./action-reconciliation.js";
 import {
   affectedSelectionOrFull,
+  SELECTOR_EDGES_DIR,
   changedSymbols,
   symbollessSourceFiles,
   type AffectedSelection,
@@ -1132,17 +1133,16 @@ export function balancedTrialControl(capabilities: CapabilityLadder | undefined,
  * checks parity so missing data cannot silently select a dearer deployment.
  * W1-T3689 (2026-09-16): frontier uses Luna then Terra (10x Luna), avoiding the single-candidate
  * trap seen in codex.balanced.low. Luna replaced mini: cheaper on both axes, 0 versus 64/76 reasoning
- * tokens. Economy/balanced retain W1-T3614's measured OSS/nano leads; promote Luna for cash squeeze
+ * tokens. Economy/balanced lead with gpt-oss-120b (W1-T17479); promote Luna for cash squeeze
  * only after the subscription auction blocks. */
-// W1-T3614: economy leads with gpt-oss-120b and balanced with gpt-5-nano, MIRRORING
-// .remudero/mounts.yaml exactly -- a checkout with no mounts table must not silently prefer a
-// different deployment from one with it, which test/the-trial-deployment-is-the-cheaper-compliant-one
-// asserts directly. The leads differ because the cheaper deployment differs by prompt shape:
-// measured 2026-09-15, a 259,181-token inbox_draft favours nano 2.83x while a 446-token escalation
-// judgement favours gpt-oss 2.40x, since nano spends ~5x the completion tokens on reasoning.
+// W1-T17479: gpt-oss-120b leads economy and balanced, MIRRORING .remudero/mounts.yaml exactly --
+// a checkout with no mounts table must not silently prefer a different deployment from one with
+// it, which test/the-trial-deployment-is-the-cheaper-compliant-one asserts directly. gpt-5-nano
+// (W1-T3614's balanced lead) left both rows before Azure retires it 2027-02-09; its price rows
+// stay so history still prices.
 const FALLBACK_OPENWEIGHT_MODELS: Record<CodexModelTier, string[]> = {
-  economy: ["gpt-oss-120b", "gpt-5-nano", "gpt-6-luna"],
-  balanced: ["gpt-5-nano", "gpt-oss-120b", "gpt-6-luna", "gpt-6.1-terra", "gpt-6.2-sol", "gpt-6.1-sol"],
+  economy: ["gpt-oss-120b", "gpt-6-luna"],
+  balanced: ["gpt-oss-120b", "gpt-6-luna", "gpt-6.1-terra", "gpt-6.2-sol", "gpt-6.1-sol"],
   frontier: ["gpt-6-luna", "gpt-6.1-terra"],
 };
 
@@ -4545,6 +4545,36 @@ export interface OpenWeightEmptyReply {
 export const OPENWEIGHT_EMPTY_REPLY_NUDGE = "Your last reply held reasoning but no answer. Reply now with the final answer " +
   "the request asks for, in its required format. If you still need a file, call a declared tool through the tools interface.";
 
+const openWeightReasoningRefused = new Set<string>();
+
+export function resetOpenWeightReasoningRefusals(): void {
+  openWeightReasoningRefused.clear();
+}
+
+export function openWeightReasoningField(message: { reasoning?: unknown; reasoning_content?: unknown }): Record<string, string> {
+  if (typeof message.reasoning === "string" && message.reasoning.trim() !== "") return { reasoning: message.reasoning };
+  if (typeof message.reasoning_content === "string" && message.reasoning_content.trim() !== "") {
+    return { reasoning_content: message.reasoning_content };
+  }
+  return {};
+}
+
+export function stripOpenWeightReasoning(messages: Record<string, unknown>[]): boolean {
+  let stripped = false;
+  for (let index = messages.length - 1; index >= 0; index--) {
+    const message = messages[index]!;
+    if (!("reasoning" in message) && !("reasoning_content" in message)) continue;
+    stripped = true;
+    if (message.role === "assistant" && message.tool_calls === undefined && message.content === "") {
+      messages.splice(index, 1);
+      continue;
+    }
+    delete message.reasoning;
+    delete message.reasoning_content;
+  }
+  return stripped;
+}
+
 export function openWeightEmptyReply(message: { content?: unknown; reasoning?: unknown; reasoning_content?: unknown },
   finishReason: unknown, usage: unknown, turn: number, completionTokens: number): OpenWeightEmptyReply | undefined {
   if (typeof message.content === "string" && message.content.trim() !== "") return undefined;
@@ -5920,6 +5950,32 @@ export function settleOpenWeightBudget(
   return settled;
 }
 
+export function trueUpCashReservations(stateDir: string, day: string,
+  verdict: { deployment: string; verdict: string; meters: readonly { meteredUsd: number; billedUsd: number }[] }):
+  Array<{ requestId: string; reservedUsd: number; settledUsd: number }> {
+  const path = join(stateDir, OPENWEIGHT_ALLOWANCE_FILENAME);
+  if (verdict.verdict !== "reconciled" || readFileIfExists(path) === undefined) return [];
+  const meteredUsd = verdict.meters.reduce((sum, meter) => sum + meter.meteredUsd, 0);
+  const billedUsd = verdict.meters.reduce((sum, meter) => sum + meter.billedUsd, 0);
+  if (!Number.isFinite(meteredUsd) || meteredUsd <= 0 || !Number.isFinite(billedUsd) || billedUsd < 0) return [];
+  const ratio = Math.min(1, billedUsd / meteredUsd);
+  return mutateOpenWeightAllowance(path, day, (state) => {
+    const changes: Array<{ requestId: string; reservedUsd: number; settledUsd: number }> = [];
+    if (state.utcDay !== day) return { next: state, result: changes };
+    const reservations = { ...state.reservations };
+    for (const [requestId, row] of Object.entries(reservations)) {
+      if (row.deployment !== verdict.deployment || row.settledUsd !== null) continue;
+      const settledUsd = row.reservedUsd * ratio;
+      reservations[requestId] = { ...row, settledUsd, settledReason: `invoice reconciled for ${day}`,
+        accountingState: undefined, usageEstimateUsd: null, billedUsd: settledUsd, heldUsd: 0 };
+      changes.push({ requestId, reservedUsd: row.reservedUsd, settledUsd });
+    }
+    const summary = changes.some(({ requestId }) => reservations[requestId]!.source === DECISION_MODEL_CASH_SOURCE)
+      ? decisionDaySummary(state, reservations, DECISION_MODEL_CASH_SOURCE) : {};
+    return { next: { ...state, reservations, ...summary }, result: changes };
+  }, undefined, false, false, true);
+}
+
 type CashBudgetAttempt = {
   requestId: string; identity: CashRequestIdentity; atIso: string;
   reservation: ReturnType<typeof reserveOpenWeightBudget>;
@@ -6455,7 +6511,7 @@ export function selectOpenWeightUnitTestSuites(cwd: string, spawn: PreflightSpaw
         fullRun: false, reasons: [CONSUMER_UNIT_TEST_SCOPE_RULE], recentOnly: { floor: [] } };
     }
   } catch (err) {
-    // No readable diff means no narrow answer: a FULL selection naming why, which then refuses.
+    // No diff: refuse a full selection.
     return fullSelection(`the worktree's diff could not be read — ${(err as Error).message}`);
   }
   return affectedSelectionOrFull(changed, (): AffectedSuitesInput => {
@@ -6468,6 +6524,12 @@ export function selectOpenWeightUnitTestSuites(cwd: string, spawn: PreflightSpaw
       if (!/\.(?:ts|mts|mjs|js|cjs)$/.test(path) || !existsSync(join(root, path))) continue;
       files.set(path, readFile(path));
     }
+    // Selector edges from this worktree.
+    const selectorEdges = new Map<string, string>();
+    for (const path of new Set([...tracked, ...changed])) {
+      if (!path.startsWith(`${SELECTOR_EDGES_DIR}/`) || path === `${SELECTOR_EDGES_DIR}/README.md` || !existsSync(join(root, path))) continue;
+      selectorEdges.set(path, readFile(path));
+    }
     const dir = makeTempDir("ow-unit-test");
     try {
       const list = join(dir, "changed.txt");
@@ -6479,6 +6541,7 @@ export function selectOpenWeightUnitTestSuites(cwd: string, spawn: PreflightSpaw
       const pathReaders = [...listing("--list-census-suites"), ...(prose ? listing("--list-plan-reading-suites") : [])];
       return {
         files,
+        selectorEdges,
         pathReaders,
         ...(symbolless.length > 0 ? {} : { symbolSuites: symbols.length === 0 ? [] : callerReachableSuites(symbols, root, spawn).suites }),
       };
@@ -7301,6 +7364,21 @@ export async function spawnOpenWeightWorker(
   let sessionId = "";
   let text = "";
   let nudgedEmpty = false;
+  const settleFailedReservation = (error: unknown): void => {
+    if (pendingReservation === undefined) return;
+    const unbilled = unbilledCashRefusal(error, azureOpenAi429Unbilled);
+    const recorded = pendingReservation.receipt ?? settleOpenWeightBudget(config, { requestId: pendingReservation.requestId, identity: pendingReservation.identity,
+      ...(unbilled ? { actualUsd: 0, unbilled: true } : {}), atIso: pendingReservation.atIso,
+      reason: error instanceof Error ? error.message : String(error) });
+    const chargedUsd = recorded?.settledUsd ?? pendingReservation.reservation.reservedUsd;
+    budgetSettledUsd += chargedUsd;
+    if (recorded?.settledUsd == null) budgetHeldUsd += pendingReservation.reservation.reservedUsd;
+    promptTokens += pendingReservation.tokens?.input ?? 0;
+    completionTokens += pendingReservation.tokens?.output ?? 0;
+    cacheReadTokens += pendingReservation.tokens?.cacheRead ?? 0;
+    cacheCreationTokens += pendingReservation.tokens?.cacheCreation ?? 0;
+    pendingReservation = undefined;
+  };
   const servedModels: Array<string | undefined> = [];
   const requestEfforts: CashRequestEffortCount[] = [];
   let budgetReservedUsd = 0;
@@ -7374,7 +7452,7 @@ export async function spawnOpenWeightWorker(
       const body = openWeightTurnBody(selection.model, selection.effort, messages, tools, args.responseFormat, responses,
         { temperatureField, responseFormatField });
       const requestBodyBytes = Buffer.byteLength(body, "utf8");
-      const { envelope, attempt: { requestId, reservation } } = await cashRequestJson<CashBudgetAttempt>({
+      const request = await cashRequestJson<CashBudgetAttempt>({
         args, deployment: selection.model, source: "openweight", endpoint, body, refuseLaunch: launched ? undefined : () => { refuseRetiredLaunch(); launched = true; },
         headers: { "content-type": "application/json", "api-key": key },
         onEnvelope: (envelope, attempt) => {
@@ -7425,7 +7503,19 @@ export async function spawnOpenWeightWorker(
           recordCashRequestEffort(requestEfforts, body, usesResponses ? "responses" : "chat-completions");
           return pendingReservation;
         },
-      });
+      }).then(sent => ({ sent }), (error: unknown) => ({ error }));
+      if ("error" in request) {
+        const failure = request.error;
+        if (failure instanceof CashHttpFailure && failure.status === 400 && !failure.message.includes("context_too_long")
+          && !openWeightReasoningRefused.has(selection.model) && stripOpenWeightReasoning(messages)) {
+          openWeightReasoningRefused.add(selection.model);
+          settleFailedReservation(failure);
+          console.error(JSON.stringify({ event: "worker.openweight.reasoning_passback_refused", deployment: selection.model, turn: turns }));
+          continue;
+        }
+        throw failure;
+      }
+      const { envelope, attempt: { requestId, reservation } } = request.sent;
       const usage = openWeightEnvelopeUsage(envelope, usesResponses);
       const actualUsd = openWeightReceiptUsd(usage, selection.model, usesResponses);
       // Valid counters remain observable even when an incomplete receipt cannot price the request.
@@ -7448,7 +7538,7 @@ export async function spawnOpenWeightWorker(
       pendingReservation = undefined;
       const payload = (responses ? responses.read(envelope as Parameters<CashResponsesConversation["read"]>[0]) : envelope) as {
         id?: unknown; model?: unknown;
-        choices?: Array<{ message?: { content?: unknown; tool_calls?: unknown }; finish_reason?: unknown }>;
+        choices?: Array<{ message?: { content?: unknown; tool_calls?: unknown; reasoning?: unknown; reasoning_content?: unknown }; finish_reason?: unknown }>;
       };
       sessionId = typeof payload.id === "string" ? payload.id : sessionId;
       const message = payload.choices?.[0]?.message;
@@ -7474,6 +7564,8 @@ export async function spawnOpenWeightWorker(
         if (emptyReply && emptyReply.cause !== "no-output" && !responses && !nudgedEmpty && turns < maxTurns) {
           nudgedEmpty = true;
           console.error(JSON.stringify({ event: "worker.openweight.empty_reply_nudged", deployment: selection.model, ...emptyReply }));
+          const reasoning = openWeightReasoningRefused.has(selection.model) ? {} : openWeightReasoningField(message);
+          if (Object.keys(reasoning).length > 0) messages.push({ role: "assistant", content: "", ...reasoning });
           messages.push({ role: "user", content: OPENWEIGHT_EMPTY_REPLY_NUDGE });
           continue;
         }
@@ -7487,7 +7579,8 @@ export async function spawnOpenWeightWorker(
         return reconcileBoundedProviderAttempt(finished, args.externalEffect);
       }
       if (turns >= maxTurns) throw new Error(`openweight tool loop exceeded maxTurns=${maxTurns}`);
-      messages.push({ role: "assistant", content: message.content ?? null, tool_calls: calls });
+      messages.push({ role: "assistant", content: message.content ?? null, tool_calls: calls,
+        ...(responses || openWeightReasoningRefused.has(selection.model) ? {} : openWeightReasoningField(message)) });
       for (const call of calls) {
         const name = call.function?.name;
         const id = call.id;
@@ -7560,19 +7653,7 @@ export async function spawnOpenWeightWorker(
       reason: "capacity_shortfall", deployment: selection.model,
       estimatedTokens: error.estimatedTokens, limitTokens: error.limitTokens!,
     }, args);
-    if (pendingReservation !== undefined) {
-      const unbilled = unbilledCashRefusal(error, azureOpenAi429Unbilled);
-      const recorded = pendingReservation.receipt ?? settleOpenWeightBudget(config, { requestId: pendingReservation.requestId, identity: pendingReservation.identity,
-        ...(unbilled ? { actualUsd: 0, unbilled: true } : {}), atIso: pendingReservation.atIso,
-        reason: error instanceof Error ? error.message : String(error) });
-      const chargedUsd = recorded?.settledUsd ?? pendingReservation.reservation.reservedUsd;
-      budgetSettledUsd += chargedUsd;
-      if (recorded?.settledUsd == null) budgetHeldUsd += pendingReservation.reservation.reservedUsd;
-      promptTokens += pendingReservation.tokens?.input ?? 0;
-      completionTokens += pendingReservation.tokens?.output ?? 0;
-      cacheReadTokens += pendingReservation.tokens?.cacheRead ?? 0;
-      cacheCreationTokens += pendingReservation.tokens?.cacheCreation ?? 0;
-    }
+    settleFailedReservation(error);
     // Preserve the transport/tool failure in the result's stderr + error flags; a failure must not
     // collapse into an ordinary empty worker response for callers or the catch-erasure census.
     return reconcileBoundedProviderAttempt(

@@ -278,7 +278,8 @@ test("W1-T17021 criterion 2: the early refresh writes the arm step's own row and
   const armFields = (rows: Row[]) => rows.filter((row) => row.step === "automerge.direct_merge_updated")
     .map(({ ts: _ts, run_id: _run, host: _host, actor: _actor, actor_pid: _pid, ...row }) => row);
   assert.equal(armFields(early.rows).length, 1);
-  assert.deepEqual(armFields(early.rows), armFields(after.written));
+  // W1-T17030: the same row, plus the field that says no review ran, which keeps it out of the own-file holds.
+  assert.deepEqual(armFields(early.rows), armFields(after.written).map((row) => ({ ...row, before_review: true })));
   assert.equal(ownFilesRefreshCounts(early.rows).get(PR_URL), 1);
 });
 

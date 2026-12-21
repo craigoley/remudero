@@ -333,9 +333,11 @@ export function cohortOutcome(runs: RunSummary[]): CohortOutcome & { excludedCou
   };
 }
 
-/** The canary cohort's runs and the rest's, per {@link ConfigCohort}, since `exposedAt`; `neverWorked`
- *  runs join neither side and are counted as `excludedCount` (W1-T4726). */
-export function splitCohort(cohort: ConfigCohort, runs: ConfigRun[], exposedAt: string, nowIso: string): { canary: RunSummary[]; rest: RunSummary[]; excludedCount?: number } {
+/** `neverWorked` runs join neither side (W1-T4726). Time-based cohorts share a p90 merge horizon
+ *  and each window ends early enough for every included run to have had that long to merge. */
+export function splitCohort(cohort: ConfigCohort, runs: ConfigRun[], exposedAt: string, nowIso: string): {
+  canary: RunSummary[]; rest: RunSummary[]; excludedCount?: number; horizonMs?: number;
+} {
   const since = Date.parse(exposedAt);
   const at = (r: RunSummary) => Date.parse(r.startTs);
   const inWindow = (canary: RunSummary[], rest: RunSummary[]) => {
@@ -351,9 +353,23 @@ export function splitCohort(cohort: ConfigCohort, runs: ConfigRun[], exposedAt: 
   // A routes row serves the runs that resolved to it: its class is the run's mount class, where the run logged one.
   const inScope = (r: ConfigRun) => cohort.kind === "all" ? r.type === "implement"
     : cells.some((c) => r.type === c.type && r.risk === c.risk && (r.mountClass ?? r.taskClass) === c.taskClass);
-  const before = since - Math.max(0, Date.parse(nowIso) - since);
+  const now = Date.parse(nowIso);
+  const before = since - Math.max(0, now - since);
   const scoped = runs.filter((r) => inScope(r) && r.verdict !== "incomplete");
-  return inWindow(scoped.filter((r) => at(r) >= since), scoped.filter((r) => at(r) >= before && at(r) < since));
+  const mergeDelay = (r: RunSummary) => Date.parse(r.mergeTs ?? "") - at(r);
+  const delays = scoped.filter((r) => !r.neverWorked && r.verdict === "merged" && Date.parse(r.mergeTs ?? "") <= now)
+    .map(mergeDelay).filter((delay) => delay >= 0);
+  const canary = scoped.filter((r) => at(r) >= since && at(r) <= now);
+  const rest = scoped.filter((r) => at(r) >= before && at(r) < since);
+  // Keep the window split available when there is no timing evidence. The judgment then has no mature outcomes.
+  if (delays.length === 0) return inWindow(canary, rest);
+  const horizonMs = nearestRank(delays, 90);
+  const mature = (window: RunSummary[], end: number) => window.filter((r) => at(r) <= end - horizonMs).map((r) => {
+    if (r.verdict !== "merged") return r;
+    const delay = mergeDelay(r);
+    return delay >= 0 && delay <= horizonMs ? r : { ...r, verdict: "unmerged" };
+  });
+  return { ...inWindow(mature(canary, now), mature(rest, since)), horizonMs };
 }
 
 function population(cohort: ConfigCohort): string {
@@ -1737,6 +1753,7 @@ export async function tendConfigCanaries(deps: GardenerDeps, runs: () => Promise
     let exposed = c.promotion.state !== "shadow" && !refusedBeforeExposure;
     let step: CanaryStep;
     let excludedCount: number | undefined;
+    let cohortSample: Record<string, number | null> | undefined;
     if (c.promotion.state === "shadow" || refusedBeforeExposure) {
       const pr: PrState = deps.prState?.(c.prUrl) ?? "unknown";
       if (pr === "closed") step = { state: "rolled_back", verdict: "rolled_back", reason: "its PR was closed unmerged; nothing was exposed" };
@@ -1755,7 +1772,14 @@ export async function tendConfigCanaries(deps: GardenerDeps, runs: () => Promise
       measured ??= await runs();
       const split = splitCohort(c.cohort, measured, c.exposedAt ?? c.promotion.observationWindow.start, nowIso);
       excludedCount = split.excludedCount;
-      step = stepCanary(c.promotion, cohortGuardObservations(cohortOutcome(split.canary), cohortOutcome(split.rest), c.promotion.comparisonPopulation, nowIso), nowIso);
+      const measurable = c.cohort.kind === "tasks" || split.horizonMs !== undefined;
+      const canary = cohortOutcome(measurable ? split.canary : []);
+      const rest = cohortOutcome(measurable ? split.rest : []);
+      if (c.cohort.kind !== "tasks") cohortSample = {
+        canary_tasks: canary.tasks, canary_merged: canary.merged,
+        rest_tasks: rest.tasks, rest_merged: rest.merged, merge_horizon_ms: split.horizonMs ?? null,
+      };
+      step = stepCanary(c.promotion, cohortGuardObservations(canary, rest, c.promotion.comparisonPopulation, nowIso), nowIso);
     }
     c.promotion = { ...c.promotion, state: step.state };
     c.reason = step.reason ?? c.reason;
@@ -1774,7 +1798,10 @@ export async function tendConfigCanaries(deps: GardenerDeps, runs: () => Promise
     if (step.verdict === "rolled_back") settlePending(deps.stateDir, c.prUrl, "debit");
     if (step.verdict === "promoted") settlePending(deps.stateDir, c.prUrl, "credit");
     if (step.verdict === "expired") settlePending(deps.stateDir, c.prUrl, "release");
-    if (step.verdict !== "waiting") deps.log(`${CONFIG_GARDEN_NAME}.canary_${step.verdict}`, { scope: c.promotion.scope.policyScope, pr_url: c.prUrl, state: step.state, reason: step.reason ?? null, rollback_pr_url: c.rollbackPrUrl ?? null, ...(excludedCount ? { excluded_count: excludedCount } : {}) });
+    if (step.verdict !== "waiting" || cohortSample) deps.log(`${CONFIG_GARDEN_NAME}.canary_${step.verdict}`, {
+      scope: c.promotion.scope.policyScope, pr_url: c.prUrl, state: step.state, reason: step.reason ?? null,
+      rollback_pr_url: c.rollbackPrUrl ?? null, ...(excludedCount ? { excluded_count: excludedCount } : {}), ...cohortSample,
+    });
     canaries[i] = c;
     results.push({ canary: c, step });
   }
