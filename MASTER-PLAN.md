@@ -3288,12 +3288,16 @@ higher-thinking mount than the coding agents; relative, config-validated, flywhe
     access is prohibited in this worker; raw supplied artifacts stay uncommitted.
   - **Acceptance remains blocked.** The exact W1-T17465 proof title
     `ledger-rows-verified-for-W1-T17219-contract-and-permitted-evidence` is absent
-    from tracked tests at HEAD and cached `origin/main`
-    `92b0ea50a3dc4ebd18f5654913b6f3858a787f5e` (checkout behind by one commit).
+    from tracked tests at reviewed HEAD
+    `8bc68e613ce9474b1f161a4c197078c5fe6f8d2d` and cached `origin/main`
+    `92b0ea50a3dc4ebd18f5654913b6f3858a787f5e` (one commit on each side).
     The same tracked-tree search finds `## Mission` as a positive control.
     Reading the authoritative catalog recovers the contract, but no ledger rows
     for the contract or permitted failure evidence were retrieved. Criterion (a)
     remains unmet; no passing retrieval test is claimed for an empty corpus.
+    Rechecking after the acceptance review found the same zero-byte, zero-line
+    extract and unchanged receipt. The reviewed commit adds documentary recovery,
+    not retrieved ledger rows; its review rejection therefore remains unresolved.
 
 - record-location W1-T16831 (W1-T17403): the follow-up of run `W1-T16831-1797468046094` requested the authoritative record at head `c4a296e829c46261b2eacd28c0267bdd910e0905`. The supplied ledger extract's rows 188 (`report.followups`) and 423 (`followup.harvested`) carry that request; its 452 rows end at 2026-12-18T22:49:55.931Z, with two unread archives reported, so it is bounded context rather than a complete host history.
   - t16831-search-keys: searched from checkout HEAD and cached `origin/main` `e596bcd884c2766d71e1b74cb9db8989347563ea` on 2026-12-20: `git log --all -S'W1-T16831' --oneline`, `git log --all --grep='W1-T16831' --oneline`, and `git log --all --grep='Remudero-Task: W1-T16831' --oneline`. These cover all locally available refs, not inaccessible remote objects. At both cached `origin/main` and originating head `c4a296e829c46261b2eacd28c0267bdd910e0905`, `git ls-tree -r --name-only <ref> -- plan/tasks.yaml plan/tasks.d/` enumerated 5,351 catalog files with no `*T16831*` path; `git grep -n '^- id: W1-T16831$' <ref> -- plan/tasks.yaml plan/tasks.d/` found no record, while the same query for `W1-T2631` matched a shard in each tree as a positive control. Live `git ls-remote origin refs/heads/main` advertised `e8b7b97c770ea9f3af84d35dc10183a8e1065402`, unavailable locally; no fetch was performed, so the cached-tree result does not describe live main.
