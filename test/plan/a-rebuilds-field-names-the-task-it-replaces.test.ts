@@ -38,48 +38,23 @@ test("a shard without a rebuilds field loads exactly as before", async () => {
   await withTempDir("plan-no-rebuilds", dir => {
     const { path, shardPath } = writeShard(dir, record("TEST-T1"));
     const plan = loadPlan(path);
+    // Only the fields a task sets are pinned, so an unrelated new optional field on Task does not red this guard.
+    const fieldsSet = (task: object) => Object.fromEntries(Object.entries(task).filter(([, value]) => value !== undefined));
     const expected = {
       id: "TEST-T1",
       title: "task TEST-T1",
       repo: "remudero",
       depends_on: [],
-      goal: undefined,
-      symptom_query: undefined,
-      ledger_evidence: undefined,
-      plan_refs: undefined,
-      ci_learning_prs: undefined,
       type: "implement",
       verify: "auto",
       risk: "medium",
-      band_meaning: undefined,
-      priority: undefined,
       status: "queued",
-      dispatch_hold: undefined,
-      new_path_approval_ref: undefined,
-      not_before: undefined,
-      precondition: undefined,
       attempts: 0,
-      principles: undefined,
-      budget_usd: undefined,
-      acceptance: undefined,
-      hand_built: undefined,
-      pr: undefined,
-      note: undefined,
-      rationale: undefined,
-      design: undefined,
-      amendment: undefined,
-      origin: undefined,
-      author_class: undefined,
-      risk_ruling: undefined,
-      prompt: undefined,
-      context: undefined,
-      files: undefined,
-      retirement: undefined,
-      superseded_by: undefined,
       sourcePath: shardPath,
     };
-    assert.deepEqual(plan.tasks, [expected]);
-    assert.deepEqual(plan.byId.get("TEST-T1"), expected);
+    assert.deepEqual(plan.tasks.map(fieldsSet), [expected]);
+    assert.deepEqual(fieldsSet(plan.byId.get("TEST-T1")!), expected);
+    assert.equal(Object.hasOwn(plan.byId.get("TEST-T1")!, "rebuilds"), false, "no rebuilds key appears, not even undefined");
   });
 });
 
