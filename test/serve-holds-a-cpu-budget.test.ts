@@ -154,3 +154,49 @@ test("W1-T13304 criterion 3: an unreadable cgroup writes steady_cores null and n
   mkdirSync(join(dir, "proc"));
   assert.equal(procCpuConsumers([999_999], join(dir, "proc")).size, 0, "a pid that is gone adds no consumer");
 });
+
+// W1-T17581: OBSERVED 2026-12-20, the read-model child (the generation's own child process) ran 0.36 of the serve
+// container's 0.88 cores and serve.cpu_budget's top list never named it.
+function procStat(pid: number, comm: string, utime: number, cutime = 0): string {
+  // Fields 3.. after "(comm) ": state ppid pgrp session tty tpgid flags minflt cminflt majflt cmajflt utime stime cutime cstime
+  return `${pid} (${comm}) S 1 1 1 0 -1 0 0 0 0 0 ${utime} 0 ${cutime} 0 20 0 1 0\n`;
+}
+
+function fakeProcess(proc: string, pid: number, threads: Array<[tid: number, comm: string, utime: number, children?: number[]]>,
+  opts: { cmdline?: string[]; comm?: string; cutime?: number } = {}): void {
+  mkdirSync(join(proc, String(pid), "task"), { recursive: true });
+  writeFileSync(join(proc, String(pid), "stat"), procStat(pid, opts.comm ?? "node", 0, opts.cutime ?? 0));
+  writeFileSync(join(proc, String(pid), "comm"), `${opts.comm ?? "node"}\n`);
+  writeFileSync(join(proc, String(pid), "cmdline"), `${(opts.cmdline ?? ["node"]).join("\0")}\0`);
+  for (const [tid, comm, utime, children] of threads) {
+    mkdirSync(join(proc, String(pid), "task", String(tid)), { recursive: true });
+    writeFileSync(join(proc, String(pid), "task", String(tid), "stat"), procStat(tid, comm, utime));
+    if (children !== undefined) writeFileSync(join(proc, String(pid), "task", String(tid), "children"), children.map((c) => `${c} `).join(""));
+  }
+}
+
+test("W1-T17581 criterion 1: serve.cpu_budget's consumers name a live child of the generation by its process marker, thread by thread", (t) => {
+  const proc = mkdtempSync(join(tmpdir(), "rmd-cpu-budget-children-"));
+  t.after(() => rmSync(proc, { recursive: true, force: true }));
+  fakeProcess(proc, 1, [[1, "node", 10, [10]]], { cutime: 5 });
+  fakeProcess(proc, 10, [[10, "MainThread", 500, [20, 30]], [11, "rmd-board", 60]], { cutime: 40 });
+  fakeProcess(proc, 20, [[20, "MainThread", 300], [21, "rmd-rm-slowlane", 700, [40]]],
+    { cmdline: ["node", "/srv/dist/child-entries/worker-lib-read-model-worker.mjs", "--rmd-read-model-process"] });
+  fakeProcess(proc, 30, [[30, "git", 9]], { comm: "git", cmdline: ["git", "status"] });
+  fakeProcess(proc, 40, [[40, "tsc", 3]], { comm: "tsc" });
+  const consumers = procCpuConsumers([1, 10], proc);
+  assert.equal(consumers.get("read-model/rmd-rm-slowlane"), 7, "the child's slow lane is named under its marker");
+  assert.equal(consumers.get("read-model/MainThread"), 3);
+  assert.equal(consumers.get("git/git"), 0.09, "an unmarked child is named by its comm");
+  assert.equal(consumers.get("tsc/tsc"), 0.03, "a grandchild is walked too");
+  assert.equal(consumers.get("MainThread"), 5, "the generation keeps its own unprefixed names");
+  assert.equal(consumers.get("node/MainThread"), undefined, "a named pid found as a child is not counted twice");
+  assert.equal(consumers.get("children"), 0.45, "reaped children still come from the named pids' own stat");
+});
+
+test("W1-T17581 criterion 2: invariant:named-pids-unchanged — a kernel without task children files gives exactly the named pids' threads", (t) => {
+  const proc = mkdtempSync(join(tmpdir(), "rmd-cpu-budget-nochildren-"));
+  t.after(() => rmSync(proc, { recursive: true, force: true }));
+  fakeProcess(proc, 10, [[10, "MainThread", 500], [11, "rmd-board", 60]], { cutime: 40 });
+  assert.deepEqual([...procCpuConsumers([10, 999_999], proc)].sort(), [["MainThread", 5], ["children", 0.4], ["rmd-board", 0.6]]);
+});
