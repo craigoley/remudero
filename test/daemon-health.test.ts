@@ -79,6 +79,41 @@ test("W1-T159: readDiskFreeBytes returns undefined (never a fake 0) when the inj
   assert.equal(bytes, undefined);
 });
 
+test("shared statfs is read once for both daemon-health disk readers", () => {
+  for (const [reader, blocks] of [[readDiskFreeBytes, 3], [readDiskTotalBytes, 11]] as const) {
+    const calls: Array<{ path: string; stack: string | undefined }> = [];
+    const statfs = (path: string) => {
+      calls.push({ path, stack: new Error().stack });
+      return { bavail: 3n * BigInt(calls.length), blocks: 11n * BigInt(calls.length), bsize: 4096n };
+    };
+    const paths = ["/disk/first", "/disk/second"];
+    for (const [index, path] of paths.entries()) {
+      assert.equal(reader(path, statfs), blocks * (index + 1) * 4096, reader.name);
+      assert.equal(calls.length, index + 1, `${reader.name} makes exactly one statfs call per read`);
+    }
+    assert.deepEqual(calls.map((call) => call.path), paths);
+    for (const call of calls) {
+      assert.ok(call.stack, "the injected statfs records its caller");
+      assert.equal(call.stack.match(/\bat readStatfs \(/g)?.length, 1,
+        `${reader.name} reads through the shared readStatfs site`);
+    }
+  }
+});
+
+test("disk readers in daemon-health return undefined when the statfs read throws", () => {
+  for (const reader of [readDiskFreeBytes, readDiskTotalBytes]) {
+    for (const code of ["ENOENT", "EACCES", "EIO"]) {
+      const paths: string[] = [];
+      const result = reader("/disk/unreadable", (path) => {
+        paths.push(path);
+        throw Object.assign(new Error(code), { code });
+      });
+      assert.equal(result, undefined, `${reader.name} fails soft on ${code}`);
+      assert.deepEqual(paths, ["/disk/unreadable"], "a failed read is attempted exactly once");
+    }
+  }
+});
+
 test("native disk capacity preserves zero and refuses invalid or overflowing block arithmetic", () => {
   assert.equal(readDiskFreeBytes("/", () => ({ bavail: 3n, bsize: 4096n })), 12288);
   assert.equal(readDiskFreeBytes("/", () => ({ bavail: 0n, bsize: 4096n })), 0);
