@@ -40,6 +40,8 @@
     - claim: The status board reads the newest daily row
       proof: "grep: latestSpendPerMergedRow( in src/lib/status-board.ts"
   rationale: |
+    SUPERSEDES: W1-T13862 (no plan/tasks.d shard for W1-T13862 exists at this head; this shard's six criteria are the criteria it carried).
+    SHIPPED: PR #20110 (merged; carries Remudero-Task W1-T13904).
     REBUILD of W1-T13862, filed by the sweep (W1-T12709) from https://github.com/craigoley/remudero/pull/19769 at 32adc5ad94e043619252c68a9f202daa4684e7c5: the design hold covers 1 red checks and no criterion; a red check cannot leave the task, so the pull request is closed and rebuilt as a held task.
     FINDINGS of the pull request:
     - no unmet criterion was recorded
