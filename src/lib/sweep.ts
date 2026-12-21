@@ -134,7 +134,7 @@ import {
   blockerClearedRow, blockerDeadlines, blockerDwellFromLedger, blockerEpisodes, blockerFields, decideSloRung, decideUnansweredEscalationRung,
   judgeSloRebuild, finalBlocker, priorBlockersFromLedger, sloClockFields,
   type BlockerFacts, type PrBlocker, type SloRung,
-  securityArmRefusalAtHead, securityHoldReason, securityPolicyCause, type SecurityArmRefusal,
+  ownFilesHoldAtHead, securityArmRefusalAtHead, securityHoldReason, securityPolicyCause, type SecurityArmRefusal,
 } from "./pr-blocker.js";
 import { clockFromMillisFn, fixedClock, systemClock, type Clock } from "./clock.js";
 import { isWorkerProviderId, type Config, type WorkerProviderId, fixStrikeCap, overflowFallbackRefusal } from "./config.js";
@@ -31051,6 +31051,9 @@ async function runSweepPinned(
       ? securityArmRefusalAtHead(ledgerLines, pr.prNumber, pr.headSha) : undefined;
     const alertsAtHead = pr.codeqlHeadAlerts?.headSha === pr.headSha ? pr.codeqlHeadAlerts.alerts : undefined;
     const securityText = securityHold && securityHoldReason(securityHold, alertsAtHead, standDownReason ?? actionError);
+    // W1-T17665: an older PR's own-file hold refused this head's direct merge; the row names it, never "arming".
+    const ownFilesHold = disposition === "mergeable" && !pr.autoMergeArmed && mergeHold === undefined && securityHold === undefined
+      ? ownFilesHoldAtHead(ledgerLines, pr.prNumber, pr.headSha) : undefined;
     const policyCause = !securityHold && pr.securityMergePolicy?.state === "blocked"
       ? securityPolicyCause(pr.securityMergePolicy, alertsAtHead) : undefined;
     // #10551 (2026-10-10): a fix arm that dispatched nothing must never be ledgered as "dispatching".
@@ -31066,7 +31069,9 @@ async function runSweepPinned(
     const refusedMergeState = withInheritedMergeState(pr, ledgerLines, mainTipSha).refused;
     const shownReason = (mergeHold !== undefined
       ? `held by ${describeHoldSetter(mergeHold)}: ${mergeHold.reason} — auto-merge refused until an operator releases it (rmd merge-hold)`
-      : securityText ? securityText : scannerPreparationReason !== undefined ? scannerPreparationReason : notDispatched !== undefined
+      : securityText ? securityText : ownFilesHold !== undefined
+        ? `review success, required checks green — merge waits: ${ownFilesHold} for its refreshed head; it merges on a later pass`
+      : scannerPreparationReason !== undefined ? scannerPreparationReason : notDispatched !== undefined
         ? `${reason.replace(/\bdispatching\b/g, "would dispatch")} — NOT DISPATCHED this pass: ${notDispatched}`
         : reason) + (policyCause ? `; ${policyCause}` : "") + (refusedMergeState && mainTipSha !== undefined
           ? ` — mergeability unread this pass; last known "${refusedMergeState.state}" for head ${pr.headSha.slice(0, 7)} ` +
