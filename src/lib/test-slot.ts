@@ -20,8 +20,9 @@
  *   wait past bound  → `wait_bound_exceeded`: run UNSLOTTED at concurrency 1 — slow, never deadlocked;
  *   slot dir unusable → `slot_unavailable`: run unslotted at the load-derived concurrency.
  */
-import { execFileSync } from "node:child_process";
+import { execFileSync, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { channel } from "node:diagnostics_channel";
 import { chmodSync, closeSync, constants, existsSync, fchmodSync, fstatSync, ftruncateSync, futimesSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, realpathSync, renameSync, statfsSync, statSync, unlinkSync, utimesSync, writeFileSync, writeSync, type Stats } from "node:fs";
 import { availableParallelism, hostname, loadavg, tmpdir } from "node:os";
 import { join } from "node:path";
@@ -438,6 +439,95 @@ export interface LowPriorityCommand {
   priority: "nice+ionice" | "nice" | "none";
 }
 
+export type OutOfMemoryChildKind = "worker" | "test" | "typecheck";
+export interface OutOfMemoryPriorityPorts {
+  platform?: NodeJS.Platform;
+  read?: (path: string) => string;
+  write?: (path: string, value: string) => void;
+  noted?: Set<string>;
+}
+
+const outOfMemoryRanks = { daemon: 0, worker: 1, test: 2, typecheck: 3 } as const;
+const notedOutOfMemoryRefusals = new Set<string>();
+
+/** Raise only the child, dividing the daemon's remaining kernel raise range evenly by redo cost. */
+export function rankTestSlotChildForOutOfMemory(
+  pid: number | undefined, kind: OutOfMemoryChildKind, log: (step: string, fields?: Record<string, unknown>) => void, ports: OutOfMemoryPriorityPorts = {},
+): string | undefined {
+  if (pid === undefined || !Number.isSafeInteger(pid) || pid <= 0 || pid === process.pid) return undefined;
+  const refused = (reason: string, detail: { error: string }): string => {
+    const noted = ports.noted ?? notedOutOfMemoryRefusals;
+    if (!noted.has(reason)) {
+      noted.add(reason);
+      try {
+        log("run_child.priority_degraded", { how: "oom_score_adj", kind, reason, ...detail, child_pid: pid });
+      } catch (logError) {
+        void logError; // A failed ledger must not prevent the already-spawned child from running.
+      }
+    }
+    return reason;
+  };
+  if ((ports.platform ?? process.platform) !== "linux") return refused("unsupported-platform", { error: "oom_score_adj requires Linux" });
+  try {
+    const read = ports.read ?? ((path: string) => readFileSync(path, "utf8"));
+    const score = (path: string): number => {
+      const raw = read(path).trim();
+      const value = Number(raw);
+      if (!/^-?\d+$/.test(raw) || !Number.isInteger(value) || value < -1000 || value > 1000) {
+        throw Object.assign(new Error(`invalid oom_score_adj at ${path}`), { code: "invalid-score" });
+      }
+      return value;
+    };
+    const parent = score(`/proc/${process.pid}/oom_score_adj`);
+    const path = `/proc/${pid}/oom_score_adj`;
+    const inherited = score(path);
+    if (parent === 1000) return refused("raise-range-exhausted", { error: "no higher rank fits below the kernel ceiling" });
+    let daemon = parent;
+    if (kind === "test") {
+      // CLI wrappers can sit between a run child and this caller. Find the actual run entry,
+      // whose argv is produced by spawnRunChild, rather than assuming this caller is a worker.
+      const seen = new Set<number>();
+      for (let ancestor = process.pid; ancestor > 0 && !seen.has(ancestor);) {
+        seen.add(ancestor);
+        const argv = read(`/proc/${ancestor}/cmdline`).split("\0");
+        const ppid = Number(/^PPid:\s*(\d+)$/m.exec(read(`/proc/${ancestor}/status`))?.[1]);
+        if (!Number.isSafeInteger(ppid) || ppid < 0) throw new Error("unavailable parent identity");
+        if (argv.includes("--run-dir") && argv.some(arg => /(?:^|\/)run-child(?:-main\.ts|\.mjs)$/.test(arg))) {
+          if (ppid === 0) throw new Error("run child's daemon is unavailable");
+          daemon = score(`/proc/${ppid}/oom_score_adj`);
+          break;
+        }
+        ancestor = ppid;
+      }
+    }
+    const target = daemon + Math.floor((1000 - daemon) * outOfMemoryRanks[kind] / outOfMemoryRanks.typecheck);
+    if (target <= daemon) return refused("raise-range-exhausted", { error: "no higher rank fits below the kernel ceiling" });
+    if (target > inherited) (ports.write ?? writeFileSync)(path, String(target));
+    return undefined;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | null)?.code;
+    return refused(typeof code === "string" ? code : "unavailable", { error: String((error as Error | null)?.message ?? error) });
+  }
+}
+
+// Node's constructor notification lets us observe the real spawn without changing any caller's
+// argv, options or spawn implementation. Commands remain reusable; GC retires unused descriptions.
+const testPriorityCommands = new Map<string, number>();
+const retiredTestPriorityCommand = new FinalizationRegistry<string>(key => {
+  const remaining = testPriorityCommands.get(key)! - 1;
+  if (remaining === 0) testPriorityCommands.delete(key);
+  else testPriorityCommands.set(key, remaining);
+});
+channel("child_process").subscribe(message => {
+  const child = (message as { process: ChildProcess }).process;
+  child.once("spawn", () => {
+    const key = JSON.stringify([child.spawnfile, ...child.spawnargs.slice(1)]);
+    if (testPriorityCommands.has(key)) {
+      rankTestSlotChildForOutOfMemory(child.pid, "test", (step, fields) => writeTestSlotLedgerRow({ step, ...fields }));
+    }
+  });
+});
+
 /**
  * `file args` re-spelled to start under `nice -n 10` (and `ionice -c 2 -n 7`, best-effort lowest,
  * where it exists — never the idle class, which can starve a suite into its own timeouts). The
@@ -446,11 +536,17 @@ export interface LowPriorityCommand {
  */
 export function lowPriorityCommand(file: string, args: readonly string[], exists: BinaryProbe = existsSync): LowPriorityCommand {
   const nice = NICE_PATHS.find((path) => exists(path));
-  if (nice === undefined) return { file, args: [...args], priority: "none" };
-  const niced = ["-n", String(TEST_RUN_NICENESS), file, ...args];
-  const ionice = IONICE_PATHS.find((path) => exists(path));
-  if (ionice === undefined) return { file: nice, args: niced, priority: "nice" };
-  return { file: ionice, args: ["-c", "2", "-n", "7", nice, ...niced], priority: "nice+ionice" };
+  let command: LowPriorityCommand = { file, args: [...args], priority: "none" };
+  if (nice !== undefined) {
+    const niced = ["-n", String(TEST_RUN_NICENESS), file, ...args];
+    const ionice = IONICE_PATHS.find((path) => exists(path));
+    command = ionice === undefined ? { file: nice, args: niced, priority: "nice" }
+      : { file: ionice, args: ["-c", "2", "-n", "7", nice, ...niced], priority: "nice+ionice" };
+  }
+  const key = JSON.stringify([command.file, ...command.args]);
+  testPriorityCommands.set(key, (testPriorityCommands.get(key) ?? 0) + 1);
+  retiredTestPriorityCommand.register(command.args, key);
+  return command;
 }
 
 /** The node executable and argv inside a {@link lowPriorityCommand} wrapper (identity when unwrapped). */

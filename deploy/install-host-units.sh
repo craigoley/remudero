@@ -323,18 +323,18 @@ case "$STATE_DIR" in /*) : ;; *) echo "install-host-units: FATAL — RMD_STATE_D
 . "${SCRIPT_DIR}/resource-policy.sh"
 DAEMON_NODE_OPTIONS="$(resource_policy_node_options "--max-old-space-size=${MAX_OLD_SPACE_MB}")"
 
-# SSH sessions and Docker's systemd scopes compete at user.slice vs system.slice. Use the
-# kernel's sibling weight when the CPU controller is active, or its default for a fresh host.
+# SSH sessions and Docker's systemd scopes compete at user.slice vs system.slice. Size that split
+# against the kernel's sibling weight when the CPU controller is active.
 if [ -z "$INSTANCE_NAME" ] || [ "$INSTANCE_NAME" = "core" ]; then
-  system_cpu_weight="$(cat "${RMD_CGROUP_ROOT:-/sys/fs/cgroup}/system.slice/cpu.weight" 2>/dev/null)" || system_cpu_weight=100
+  system_cpu_weight="$(cat "${RMD_CGROUP_ROOT:-/sys/fs/cgroup}/system.slice/cpu.weight" 2>/dev/null)" || system_cpu_weight="$RESOURCE_POLICY_SYSTEMD_DEFAULT_CPU_WEIGHT"
   if [ "$system_cpu_weight" -le 1 ]; then
     echo "install-host-units: FATAL -- system.slice cpu.weight=${system_cpu_weight} leaves no lower numeric session weight" >&2
     exit 2
   fi
-  SESSION_CPU_WEIGHT="$RMD_SESSION_CPU_WEIGHT"
-  if [ "$SESSION_CPU_WEIGHT" -ge "$system_cpu_weight" ] 2>/dev/null; then
-    SESSION_CPU_WEIGHT="$((system_cpu_weight - 1))"
-  fi
+  SESSION_SCOPE_WANT="$(resource_policy_session_scope_dropin)" || exit 2
+  SESSION_CPU_WANT="$(resource_policy_session_cpu_slice_dropin "$system_cpu_weight")" || exit 2
+  SESSION_SCOPE_WEIGHT="$(printf '%s\n' "$SESSION_SCOPE_WANT" | sed -n 's/^CPUWeight=//p')"
+  SESSION_CPU_WEIGHT="$(printf '%s\n' "$SESSION_CPU_WANT" | sed -n 's/^CPUWeight=//p')"
 fi
 
 # The install root installs only what main holds: a hand edit there went live unmerged on 2026-10-01
@@ -965,12 +965,12 @@ hold_revive_on_verdict() {
 PROGRESS_WATCHDOG_LADDER
 }
 
-# tsx caches every transpile under os.tmpdir()/tsx-<uid> and has no cache-dir setting. This
-# launcher's ticks run bin/rmd (tsx) on the HOST: under systemd TMPDIR is unset, so the cache sat
-# in /tmp on the 29 GB root disk -- 2.7 GB on 2026-10-06, ~2 GB/day of fresh entries. Move it to
-# the local scratch disk only when that is a mounted filesystem (a bare /mnt/scratch directory IS
-# the root disk); otherwise, or with TMPDIR already set, leave the default. A cache only: the
-# janitor's /mnt/scratch/tmp root prunes stale tsx entries there too. Literal shell, not expanded.
+# tsx caches every transpile under os.tmpdir()/tsx-<uid> (tsx-cache-<uid> after 4.23.15). This
+# launcher's ticks run bin/rmd (tsx) on the HOST: under systemd TMPDIR is unset, so the cache sat in
+# /tmp on the 29 GB root disk -- 2.7 GB on 2026-10-06, ~2 GB/day of fresh entries. Move it to the
+# local scratch disk only when that is a mounted filesystem (a bare /mnt/scratch directory IS the
+# root disk); otherwise, or with TMPDIR already set, leave the default. A cache only: the janitor's
+# /mnt/scratch/tmp root prunes stale tsx entries there too. Literal shell, not expanded.
 render_host_tmpdir() {
   cat <<'HOST_TMPDIR'
 host_tmpdir_on_scratch() {
@@ -2263,6 +2263,30 @@ as_service_user() {
   else sudo -n -u "$SERVICE_USER" -H -- "$@"; fi
 }
 
+# The launcher mounts these even without engine bootstrap. Leave shared sources untouched.
+provision_instance_mount_sources() {
+  local path
+  for path in "$CLAUDE_DIR" "$CODEX_DIR" "$CONTAINER_CONFIG_DIR"; do
+    if [ -e "$path" ] || [ -L "$path" ]; then
+      echo "install-host-units: ok      $path"
+    elif ! id -u "$SERVICE_USER" >/dev/null 2>&1; then
+      # No such account here, so nothing can own the source: --install leaves it absent, as before
+      # this step, and --check counts no drift an install could never close.
+      echo "install-host-units: absent  $path (service user $SERVICE_USER does not exist on this host)" >&2
+    elif [ "$MODE" = check ]; then
+      echo "install-host-units: MISSING $path"
+      drift=$(( drift + 1 ))
+    else
+      if [ "$(id -u)" = 0 ]; then
+        install -d -m 0700 -o "$SERVICE_USER" -g "$SERVICE_USER" "$path"
+      else
+        as_service_user mkdir -m 0700 "$path"
+      fi
+      echo "install-host-units: created $path"
+    fi
+  done
+}
+
 # W1-T14582: what a NEW instance needs before one launcher run can boot it. Only an ABSENT state
 # directory or engine checkout is created; an existing one is never replaced, reset or re-primed.
 provision_instance_engine() {
@@ -2328,6 +2352,7 @@ if [ -n "$registry_shadow_session" ]; then
   fi
 fi
 registry_shadow_observe install "$INSTANCE_NAME" "${github_repo:-}" host "$STATE_DIR|$CONTAINER_NAME"
+if [ -n "$INSTANCE_NAME" ]; then provision_instance_mount_sources; fi
 converge_host_node
 # After the Node converge (the prime runs on it) and before any timer is enabled. Managed only where
 # real: the default host layout, or an explicit RMD_ENGINE_BOOTSTRAP=1.
@@ -2729,11 +2754,10 @@ SESSION_SLICE_DROPIN=""
 SESSION_SLICE_WANT=""
 SESSION_SLICE_WRITTEN=0
 SESSION_CPU_DROPIN=""
+SESSION_SCOPE_DROPIN=""
 if [ -z "$INSTANCE_NAME" ] || [ "$INSTANCE_NAME" = "core" ]; then
-  # shellcheck source=deploy/resource-policy.sh
-  . "${SCRIPT_DIR}/resource-policy.sh"
   SESSION_CPU_DROPIN="${UNIT_DIR}/user.slice.d/50-rmd-cap.conf"
-  SESSION_CPU_WANT="$(RMD_SESSION_CPU_WEIGHT="$SESSION_CPU_WEIGHT" resource_policy_session_cpu_slice_dropin)"
+  SESSION_SCOPE_DROPIN="${UNIT_DIR}/session-.scope.d/50-rmd-cap.conf"
   SESSION_UID="${RMD_SERVICE_UID:-$(id -u "$SERVICE_USER" 2>/dev/null || true)}"
   case "$SESSION_UID" in
     ''|*[!0-9]*) echo "install-host-units: skipped session slice cap -- no uid for service user '${SERVICE_USER}'" ;;
@@ -2769,26 +2793,29 @@ if [ -n "$SESSION_SLICE_DROPIN" ]; then
   fi
 fi
 
-# The parent CPU weight is independent of the UID slice's memory sizing (W1-T12060).
-if [ -n "$SESSION_CPU_DROPIN" ]; then
-  if [ -e "$SESSION_CPU_DROPIN" ] && [ "$(effective_directives "$SESSION_CPU_WANT")" = "$(effective_directives "$(cat "$SESSION_CPU_DROPIN" 2>/dev/null)")" ]; then
-    echo "install-host-units: ok      $SESSION_CPU_DROPIN"
+converge_session_cpu_dropin() {
+  local path="$1" want="$2" weight="$3" tmp="$1.tmp.$$"
+  if [ -e "$path" ] && [ "$(effective_directives "$want")" = "$(effective_directives "$(cat "$path" 2>/dev/null)")" ]; then
+    echo "install-host-units: ok      $path"
   elif [ "$MODE" = "check" ]; then
-    if [ -e "$SESSION_CPU_DROPIN" ]; then
-      echo "install-host-units: DRIFTED $SESSION_CPU_DROPIN (want: CPUWeight=${SESSION_CPU_WEIGHT})"
+    if [ -e "$path" ]; then
+      echo "install-host-units: DRIFTED $path (want: CPUWeight=${weight})"
     else
-      echo "install-host-units: MISSING $SESSION_CPU_DROPIN"
+      echo "install-host-units: MISSING $path"
     fi
     drift=$(( drift + 1 ))
   else
-    mkdir -p "$(dirname "$SESSION_CPU_DROPIN")"
-    tmp="${SESSION_CPU_DROPIN}.tmp.$$"
-    printf '%s\n' "$SESSION_CPU_WANT" > "$tmp"
+    mkdir -p "$(dirname "$path")"
+    printf '%s\n' "$want" > "$tmp"
     chmod 0644 "$tmp"
-    mv -f "$tmp" "$SESSION_CPU_DROPIN"
+    mv -f "$tmp" "$path"
     UNIT_CHANGED=1
-    echo "install-host-units: wrote   $SESSION_CPU_DROPIN (CPUWeight ${SESSION_CPU_WEIGHT} on user.slice)"
+    echo "install-host-units: wrote   $path (CPUWeight ${weight})"
   fi
+}
+if [ -n "$SESSION_CPU_DROPIN" ]; then
+  converge_session_cpu_dropin "$SESSION_CPU_DROPIN" "$SESSION_CPU_WANT" "$SESSION_CPU_WEIGHT"
+  converge_session_cpu_dropin "$SESSION_SCOPE_DROPIN" "$SESSION_SCOPE_WANT" "$SESSION_SCOPE_WEIGHT"
 fi
 
 # W1-T5518 — the retired host-only user janitor (in no repo; 569 false EMERGENCY runs) is drift while
@@ -2862,6 +2889,23 @@ if [ "$SYSTEMD_LIVE" = 1 ]; then
     echo "install-host-units: ${reload_note}; ${SERVICE_UNIT_NAME}, ${WATCHDOG_TIMER_NAME} are enabled"
   fi
   echo "install-host-units: NOTE — the daemon itself was not started or stopped; run ${LAUNCHER} to bring it up."
+fi
+
+if [ -n "$SESSION_SCOPE_DROPIN" ] && [ "$SYSTEMD_LIVE" = 1 ]; then
+  # The prefix drop-in covers new logins. Lower the weights of the live scopes before
+  # reducing their parent's weight, so the user manager gains its relative weight first.
+  if live_sessions="$("$SYSTEMCTL" list-units --type=scope --state=active --plain --no-legend --no-pager 'session-*.scope' 2>/dev/null)"; then
+    while read -r scope _; do
+      case "$scope" in
+        session-*.scope)
+          if ! "$SYSTEMCTL" set-property --runtime "$scope" "CPUWeight=${SESSION_SCOPE_WEIGHT}" 2>/dev/null; then
+            echo "install-host-units: WARNING could not apply CPUWeight=${SESSION_SCOPE_WEIGHT} to ${scope}" >&2
+          fi ;;
+      esac
+    done <<<"$live_sessions"
+  else
+    echo "install-host-units: WARNING could not list active session scopes to apply CPUWeight=${SESSION_SCOPE_WEIGHT}" >&2
+  fi
 fi
 
 if [ -n "$SESSION_CPU_DROPIN" ] && [ "$SYSTEMD_LIVE" = 1 ]; then

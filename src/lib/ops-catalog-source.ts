@@ -104,6 +104,8 @@ export interface OpsCatalogBoundsIo {
 /**
  * The most catalog bytes a snapshot may hold now: the heap left below the share of V8's limit at which the daemon
  * leaves (HEAP_LIMIT_EXIT_FRACTION), over the measured heap cost of one catalog byte.
+ * max(0, floor((0.75 * heap_size_limit - used_heap_size) / (3.88 + 10.38))); nonfinite headroom admits no bytes.
+ * The production reading comes from V8; readLimits re-reads it after at most one full collection on refusal.
  */
 export function opsCatalogHeapByteBound(heap: { used_heap_size: number; heap_size_limit: number } = getHeapStatistics()): number {
   const headroom = HEAP_LIMIT_EXIT_FRACTION * heap.heap_size_limit - heap.used_heap_size;
@@ -525,14 +527,16 @@ function checkBytes(pass: Pass): void {
 }
 
 /**
- * The blob GETs this pass needs, counted before any is spent: a catalog whose uncached blobs exceed what the GitHub
- * budget allows now is refused, rather than spending the budget and failing part way.
+ * Distinct uncached blob SHAs, not paths: readBlob keeps each verified fetch for subsequent paths in this pass.
+ * The production allowance comes from githubInstallationBudget: max(0, floor((remaining - ceil(limit * reserve)) /
+ * consumers)), using the transport's current core rate-limit headers. With no current reading/limit it is undefined.
+ * Refuse before fetching blobs when that allowance is insufficient; cached blobs still count toward the heap bound.
  */
 function checkBlobReads(api: OpsCatalogApi, pass: Pass, entries: readonly TreeEntry[]): void {
   const allowance = pass.limits.allowance();
   if (allowance === undefined) return;
-  const needed = entries.filter((e) => knownBlobText(api, pass.repositoryId, e.sha) === undefined && !pass.kept.blobs.has(e.sha)
-    && !(pass.blobFiles && fs.existsSync(join(pass.blobFiles.dir, e.sha)))).length;
+  const needed = new Set(entries.filter((e) => knownBlobText(api, pass.repositoryId, e.sha) === undefined && !pass.kept.blobs.has(e.sha)
+    && !(pass.blobFiles && fs.existsSync(join(pass.blobFiles.dir, e.sha)))).map((e) => e.sha)).size;
   if (needed > allowance) throw new Refusal("unreadable", undefined, { reason: "blob_read_budget", observed: needed, allowed: allowance });
 }
 

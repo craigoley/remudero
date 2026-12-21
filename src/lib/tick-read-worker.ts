@@ -2887,7 +2887,10 @@ export function* openPrViewSteps(
     const liveReviewStatusId = (pr.statusCheckRollup ?? []).find((c) => c.context === REVIEW_CTX || c.name === REVIEW_CTX)?.statusId;
     const statusConflict = liveReviewStatusId === null || (statusHistory !== undefined &&
       statusHistory[0]?.id !== liveReviewStatusId);
+    const reviewPendingStatusId = reviewState === "pending" && typeof liveReviewStatusId === "number" &&
+      statusHistory?.[0]?.id === liveReviewStatusId ? liveReviewStatusId : undefined;
     const reviewPendingOwnerDead = currentPendingRecord && statusRunId !== undefined && statusRunId === currentPendingRecord.runId &&
+      (checksState !== "green" || reviewPendingStatusId !== undefined) &&
       assessPendingOwner(currentPendingRecord) === "dead" ? true : undefined;
     // W1-T923 (design note ii): the SAME synthetic `PR-<n>` fallback {@link escalationTaskIdFor}
     // already mints, but WITH NO `isPlanOnlyFilingPr` restriction — that restriction is what
@@ -2912,8 +2915,7 @@ export function* openPrViewSteps(
       reviewPendingOwnerGoneReason: undefined,
       reviewPendingOwnerRunId: currentPendingRecord?.runId ? currentPendingRecord.runId : undefined,
       reviewPendingStatusRunId: statusRunId,
-      reviewPendingStatusId: reviewState === "pending" && typeof liveReviewStatusId === "number" &&
-        statusHistory?.[0]?.id === liveReviewStatusId ? liveReviewStatusId : undefined,
+      reviewPendingStatusId,
       reviewPendingStatusConflict: reviewState === "pending" && statusConflict ? true : undefined,
       reviewVerdictPostedAt,
       checksState,

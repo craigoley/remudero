@@ -1,0 +1,17 @@
+id: coverage-ratchet-pr21137-conclusion
+ts: 2026-12-21T04:34:41.000Z
+raw: |
+  The coverage-ratchet job succeeded for PR #21137 at post-push head
+  03cc7b7098602bbbbf65b90117260963c2368790 on 2026-11-27.
+
+  The job log reports 93.54% branch coverage, 3.54 percentage points above
+  the 90% pass threshold, and 99.86% line coverage against a 0.00% baseline.
+  The ratchet classified the result as healthy and at or above baseline.
+
+  Job log: https://github.com/craigoley/remudero/actions/runs/46078725630/job/140782940296#step:12:1
+attachments: []
+origin: cli
+status: rejected
+proposal_pr: null
+summary: null
+answered_by: null

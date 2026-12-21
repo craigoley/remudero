@@ -86,9 +86,13 @@ test("the-backlog-gardener-reads-only-the-ledger-steps-its-shards-cite.test.ts: 
 
   const rec = recordingReader();
   const filtered = backlog.backlogGardenSpec(f.garden, f.overrides, rec.reader).inventory();
-  assert.equal(rec.calls.length, 1, "one bounded union read per pass");
-  assert.deepEqual([...(rec.calls[0]?.step ?? [])].sort(), [CLASS_VALUE_STEP, "merge.refused", "pr.open_satisfied_by_main", "pr.opened"]);
-  assert.equal(rec.calls[0]?.refuseIncomplete, true, "a bounded read still refuses an incomplete union");
+  // W1-T17208: the cited steps are read over two days, the two historical steps over the whole history.
+  assert.equal(rec.calls.length, 2, "one windowed cited read and one historical read per pass");
+  assert.deepEqual([...(rec.calls[0]?.step ?? [])].sort(), ["merge.refused", "pr.opened"]);
+  assert.ok(rec.calls[0]?.sinceTs, "the cited read is windowed");
+  assert.deepEqual([...(rec.calls[1]?.step ?? [])].sort(), [CLASS_VALUE_STEP, "pr.open_satisfied_by_main"]);
+  assert.equal(rec.calls[1]?.sinceTs, undefined, "the historical read keeps the whole history");
+  for (const call of rec.calls) assert.equal(call?.refuseIncomplete, true, "a bounded read still refuses an incomplete union");
   const kept = new Set(rec.returned.map((r) => r.step));
   assert.deepEqual([...kept].sort(), [CLASS_VALUE_STEP, "merge.refused", "pr.opened"], "rows of uncited steps are never materialised");
 
@@ -98,7 +102,7 @@ test("the-backlog-gardener-reads-only-the-ledger-steps-its-shards-cite.test.ts: 
   });
   assert.ok(filtered.candidates.length === 2, "positive control: both unowned shards are proposed");
   const first = filtered.candidates.find((c) => c.target === "W1-T1")!;
-  assert.deepEqual(first.evidence.symptoms, [{ step: "merge.refused", recent: 2, previousDay: 0, earlier: 1 }]);
+  assert.deepEqual(first.evidence.symptoms, [{ step: "merge.refused", recent: 2, previousDay: 0 }]);
   assert.deepEqual(first.evidence.classValue, { mean: 0.7, attempts: 9 }, "the class-value step survives the filter");
   assert.deepEqual(filtered.candidates, unfiltered.candidates);
 });

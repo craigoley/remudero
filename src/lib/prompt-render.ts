@@ -20,6 +20,7 @@ import { isInPlanScope, outOfPlanScopeFiles } from "./plan-architect.js";
 import { visibleCriteria, type AcceptanceCriterion, type Task } from "./plan.js";
 import { taskSemanticRevision } from "./escalate.js";
 import { citation } from "./provenance.js";
+import { renderTaskRecordContext, type TaskRecordContract } from "./task-record-context.js";
 import {
   COUNTEREXAMPLE_PRODUCER_RULE, REFUSAL_REASON_CLASSES, REVIEW_PRESERVATION_LINES, REVIEW_PRODUCER_TRACE_LINES,
   workerProofTitles, type CriterionVerdict,
@@ -466,6 +467,7 @@ export function renderFixPrompt(opts: {
   // never a guessed remedy.
   reachableRemedyFiles?: readonly RemedyFileForGate[];
   scopeRetryPaths?: readonly string[];
+  ownerInstructions?: readonly string[];
   /** `renderSkillsPart` of the fix lane's selected skills; "", omitted, or a plan-gate round renders nothing. */
   skillsPart?: string;
 }): string {
@@ -483,7 +485,16 @@ export function renderFixPrompt(opts: {
       ]
     : [];
   // W1-T6434: a preserved dead-owner patch rides the same mode-agnostic slot.
-  const constraintBlock = [...operatorConstraintBlock, ...priorPartialWorkLines(opts.evidence.priorPartialWork),
+  const constraintBlock = [...operatorConstraintBlock,
+    ...(opts.ownerInstructions === undefined ? [] : [
+      "Never add a gate exclusion or baseline entry without the operator's explicit yes naming the exact path.",
+      "Except: a recordOnly row with a reason for a step this PR adds needs no operator yes.",
+      "For a census map key, request exact file#key scope with FIX_OUTCOME: NEEDS_SCOPE file#key; a file grant alone does not grant a key.",
+      "A keyed grant admits only an edit confined to that key: its one element, and no other line of the file.",
+      ...(opts.ownerInstructions.length === 0 ? [] : ["", "OWNER INSTRUCTIONS (from the PR conversation; override the task design):",
+        CI_LOG_FENCE_OPEN, ...opts.ownerInstructions.map(neutralizeFenceMarkers), CI_LOG_FENCE_CLOSE]),
+    ]),
+    ...priorPartialWorkLines(opts.evidence.priorPartialWork),
     ...(taskSemanticRevision(opts.task) === undefined ? [] : [
       ...(opts.task.design ? ["", "AUTHORITATIVE TASK DESIGN:", opts.task.design] : []),
       ...(opts.task.amendment ? ["", "AUTHORITATIVE TASK AMENDMENT:", opts.task.amendment] : []),
@@ -1220,17 +1231,19 @@ export function withPrerequisiteOutcomes(reconPrompt: string, prerequisiteOutcom
 
 /**
  * Render the RECON worker's prompt (W1-T37, W1-T2632): fixed read-only instructions, optional
- * task identity, optional task-record pointer, the generated PLAN INDEX, and operator notes.
+ * task identity, optional task-record context, the generated PLAN INDEX, and operator notes.
  *
  * The plan body is not shipped to workers; `planIndexBlock` names retrievable headings. `task` and
  * `recordPath` default to absent so older callers stay byte-identical, and an unresolvable record
- * path omits only the pointer.
+ * path omits only the pointer. An ops-catalog task gets a held-record notice instead of a path
+ * or inline record body.
  */
 export function renderReconPrompt(
   planIndexBlock: string,
   operatorNotesBlock = "",
-  task?: Pick<Task, "id" | "title">,
+  task?: Pick<Task, "id" | "title"> & { catalog?: "public" | "ops" },
   recordPath?: string,
+  contract?: TaskRecordContract,
 ): string {
   return [
     // W1-T3656: NAME WHAT TO OBSERVE, NEVER WHICH BINARY TO RUN. This used to say "git remote
@@ -1251,7 +1264,12 @@ export function renderReconPrompt(
       "per line, its own one-line why inline: `research: <what, why>` | `task: <what, why>` |\n" +
       "`action: <what, why>` — for anything discovered that is out of THIS recon's scope.",
     task ? `TASK: ${task.id} — ${task.title}` : "",
-    task && recordPath
+    task?.catalog === "ops"
+      ? "YOUR TASK'S RECORD IS HELD IN THE PRIVATE OPS CATALOG, NOT IN THIS WORKTREE — " +
+        "there is no file for it here, so a search of plan/ will not find it; say so in COULDN'T-VERIFY."
+      : task && contract?.taskCatalog === "ops"
+      ? renderTaskRecordContext({ taskId: task.id, recordPath, contract })
+      : task && recordPath
       ? `YOUR TASK'S OWN RECORD IS AT ${recordPath} — the design, rationale and acceptance ` +
         "criteria for the task above live there, one `Read` away; this recon need not guess them."
       : "",

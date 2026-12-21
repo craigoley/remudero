@@ -144,11 +144,15 @@ import type { HeadroomPolicy, UsageSnapshot } from "./headroom.js";
 // Type-only: daemon-health.ts imports a value from here; a value edge would cycle (W1-T372).
 // This module never shells GitHub itself.
 import type { GhRateLimitBuckets } from "./daemon-health.js";
-import type { CostGovernorResult, LightPassScopeName, MemoryGovernorResult, QueueGovernorResult, SweepConflictGarden } from "./sweep.js";
+import type {
+  CostGovernorResult, LightPassProgress, LightPassScopeName, LightPassWaitStep, MemoryGovernorResult, QueueGovernorResult,
+  SweepConflictGarden,
+} from "./sweep.js";
 // Value imports are cycle-free: sweep.ts imports nothing from here (W1-T3691, W1-T2744).
 import {
   DEFAULT_SWEEP_POLICY,
   closeLightPassRefills,
+  withLightPassProgress,
   readSweepFlowPlan,
   readPendingSweepFlowClaims,
   countPendingSweepFlowWorkers,
@@ -210,7 +214,7 @@ import { composeSecondaryPlan, compositionHoldEdge, type CompositionHold, type C
 import { resolveReleases, closedUnmergedRunBranchRefs, type DispatchFilterReason, type ReleaseResolution } from "./drain.js";
 import { createOpenPrBuildBackoffLogger, type OpenPrBuildBackoffPolicy } from "./open-pr-build-backoff.js";
 import { laneBudgetBackoff } from "./drain.js";
-import { readLedgerUnionMemoized, type ProjectPlanPhases, type StatusProjection } from "./status.js";
+import { readLedgerUnionMemoized, STATUS_BOARD_WINDOW_MS, type ProjectPlanPhases, type StatusProjection } from "./status.js";
 import { ENVIRONMENTAL_BLOCK_COOLDOWN_MS, INDEPENDENT_BLOCK_RELEASED_STEP, isEnvironmentalBlock, PRE_RESTORE_RUN_VERDICT_STAGES, type IndependentBlockRelease } from "./status.js";
 import { explainDispatchScore, openDependentFanout, type DispatchValueContext } from "./dispatch-value.js";
 import {
@@ -1601,8 +1605,9 @@ async function readOpenAlerts(gh: (args: string[]) => Promise<string>, repositor
   }).filter((alert) => alert.state === "open");
 }
 
-/** The two steps the alert poll reads back: the escalations it already opened and the Inbox items it already wrote. */
-const ALERT_POLL_HISTORY_STEPS: readonly string[] = ["escalation.issue_opened", "ops.alert_inbox"];
+const ALERT_INBOX_ADDED_STEP = "ops.alert_inbox";
+const ALERT_INBOX_RETIRED_STEP = "ops.alert_inbox_retired";
+const ALERT_POLL_HISTORY_STEPS: readonly string[] = ["escalation.issue_opened", ALERT_INBOX_ADDED_STEP, ALERT_INBOX_RETIRED_STEP];
 
 /**
  * The alert poll's ledger history, through a rotation memo that keeps only {@link ALERT_POLL_HISTORY_STEPS}. Two
@@ -1613,17 +1618,52 @@ const ALERT_POLL_HISTORY_STEPS: readonly string[] = ["escalation.issue_opened", 
  */
 const alertPollHistory = createLedgerRotationMemo(
   (rows) => rows.filter((row) => typeof row.step === "string" && ALERT_POLL_HISTORY_STEPS.includes(row.step)),
-  { pattern: /"step"\s*:\s*"(?:escalation\.issue_opened|ops\.alert_inbox)"/ },
+  { pattern: /"step"\s*:\s*"(?:escalation\.issue_opened|ops\.alert_inbox(?:_retired)?)"/ },
 );
+const alertInboxRetirementHistory = createLedgerRotationMemo(
+  (rows) => rows.filter((row) => row.step === ALERT_INBOX_RETIRED_STEP),
+  { pattern: /"step"\s*:\s*"ops\.alert_inbox_retired"/ },
+);
+
+function alertInboxId(owner: string, repo: string, alert: Pick<RawAlert, "source" | "id">): string {
+  return `security-alert:${alertFeedbackId(owner, repo, alert).slice("fb-alert-".length)}`;
+}
 
 /** An operator-owned Inbox item per new alert, in host state only. The ledger row keeps a settled item from returning. */
 async function recordAlertInboxItems(
   target: AlertPollTarget, owner: string, repo: string, alerts: RawAlert[], runId: string, history: ReadonlyArray<Record<string, unknown>>,
+  heldOpen: ReadonlySet<string>,
 ): Promise<number> {
-  const recorded = new Set(history.filter((row) => row.step === "ops.alert_inbox").map((row) => row.proposal_id));
-  const fresh = alerts
-    .map((alert) => ({ alert, id: `security-alert:${alertFeedbackId(owner, repo, alert).slice("fb-alert-".length)}` }))
-    .filter((item) => !recorded.has(item.id));
+  if (alerts.length === 0) return 0;
+  const latest = new Map<string, { step: string; ts: string }>();
+  const remember = (row: Record<string, unknown>): void => {
+    if ((row.step !== ALERT_INBOX_ADDED_STEP && row.step !== ALERT_INBOX_RETIRED_STEP) || typeof row.proposal_id !== "string") return;
+    // The union visits the live file before archives. Compare stamps so an older carried row cannot hide a retirement.
+    const ts = typeof row.ts === "string" ? row.ts : "";
+    const previous = latest.get(row.proposal_id);
+    if (!previous || ts >= previous.ts) latest.set(row.proposal_id, { step: row.step, ts });
+  };
+  history.forEach(remember);
+  const items = alerts.map((alert) => ({ alert, id: alertInboxId(owner, repo, alert) }));
+
+  // Rotation can carry an old add in the live file after its newer retirement leaves the board's archive window.
+  const cutoff = fixedClock(systemClock.now() - STATUS_BOARD_WINDOW_MS).iso();
+  const missing = new Set<string>();
+  let sinceTs = cutoff;
+  for (const { id } of items) {
+    const last = latest.get(id);
+    if (heldOpen.has(id) || last?.step !== ALERT_INBOX_ADDED_STEP || !last.ts || last.ts >= cutoff) continue;
+    missing.add(id);
+    if (last.ts < sinceTs) sinceTs = last.ts;
+  }
+  if (missing.size > 0) {
+    const archive = await readLedgerUnionRecordsMemoized(dirname(target.ledgerPath), alertInboxRetirementHistory, {
+      step: ALERT_INBOX_RETIRED_STEP, sinceTs, readLiveRecords: () => [],
+      where: (row) => typeof row.proposal_id === "string" && missing.has(row.proposal_id),
+    });
+    archive.rows.forEach(remember);
+  }
+  const fresh = items.filter((item) => latest.get(item.id)?.step !== ALERT_INBOX_ADDED_STEP);
   if (fresh.length === 0) return 0;
   await updateProposalRegistryAsync(join(target.inboxStateDir, "inbox-proposals.json"), (current) => {
     const held = new Set(current.map((proposal) => proposal.id));
@@ -1632,10 +1672,43 @@ async function recordAlertInboxItems(
     return added.length === 0 ? null : [...current, ...added];
   }, { maxWaitMs: 2_000 });
   for (const { alert, id } of fresh) {
-    appendLedger(target.ledgerPath, { run_id: runId, task_id: "OPS", step: "ops.alert_inbox", proposal_id: id,
+    appendLedger(target.ledgerPath, { run_id: runId, task_id: "OPS", step: ALERT_INBOX_ADDED_STEP, proposal_id: id,
       source: alert.source, alert_id: alert.id, severity: alert.severity });
   }
   return fresh.length;
+}
+
+async function retireClosedAlertInboxItems(
+  target: AlertPollTarget, owner: string, repo: string, open: RawAlert[], counts: AlertPollReport["counts"], runId: string,
+): Promise<ReadonlySet<string>> {
+  const heldOpen = new Set<string>();
+  const readable = new Map(ALERT_SOURCES.filter((source) => counts[source] !== undefined)
+    .map((source) => [alertInboxId(owner, repo, { source, id: "" }), source]));
+  if (readable.size === 0) return heldOpen;
+  const openIds = new Set(open.map((alert) => alertInboxId(owner, repo, alert)));
+  const retired: Array<{ proposal_id: string; source: AlertSource; alert_id: string }> = [];
+  await updateProposalRegistryAsync(join(target.inboxStateDir, "inbox-proposals.json"), (current) => {
+    const remaining = current.filter((proposal) => {
+      const numberStart = proposal.id.lastIndexOf("-") + 1;
+      const source = readable.get(proposal.id.slice(0, numberStart));
+      const alertId = proposal.id.slice(numberStart);
+      if (openIds.has(proposal.id)) {
+        heldOpen.add(proposal.id);
+        return true;
+      }
+      if (!source || !/^(?:\d+|\?)$/.test(alertId)) return true;
+      // Slugging can give two repositories the same prefix. The generated summary retains the original repository.
+      const repository = /^(\S+\/\S+) \S+ alert #/.exec(proposal.summary)?.[1];
+      if (repository && repository.toLowerCase() !== target.repository.toLowerCase()) return true;
+      retired.push({ proposal_id: proposal.id, source, alert_id: alertId });
+      return false;
+    });
+    return retired.length === 0 ? null : remaining;
+  }, { maxWaitMs: 2_000 });
+  for (const fields of retired) {
+    appendLedger(target.ledgerPath, { run_id: runId, task_id: "OPS", step: ALERT_INBOX_RETIRED_STEP, ...fields });
+  }
+  return heldOpen;
 }
 
 /**
@@ -1667,14 +1740,14 @@ export async function runDaemonAlertPoll(target: AlertPollTarget, ports: DaemonA
   } catch (error) {
     unreadable.push({ source: "visibility", reason: codeScanningReadFailureKind(error) });
   }
-  // Read once: this poll writes only escalation rows before the Inbox step reads its own ops.alert_inbox rows.
   const history = await readLedgerUnionMemoized(target.ledgerPath, alertPollHistory);
+  const heldOpen = await retireClosedAlertInboxItems(target, owner, repo, open, counts, runId);
   const newCritical = newCriticalAlerts(open, priorEscalatedAlertIds(history), owner, repo);
   let escalated = 0;
   let captured = 0;
   let inboxAdded = 0;
   if (visibility !== "private") {
-    inboxAdded = await recordAlertInboxItems(target, owner, repo, open, runId, history);
+    inboxAdded = await recordAlertInboxItems(target, owner, repo, open, runId, history, heldOpen);
   } else {
     for (const alert of newCritical) {
       await escalateAsync(buildAlertEscalation(alert, owner, repo), {
@@ -1684,7 +1757,7 @@ export async function runDaemonAlertPoll(target: AlertPollTarget, ports: DaemonA
     }
     const engine = ports.engine();
     if (`${engine.owner}/${engine.repo}`.toLowerCase() !== target.repository.toLowerCase()) {
-      inboxAdded = await recordAlertInboxItems(target, owner, repo, open, runId, history);
+      inboxAdded = await recordAlertInboxItems(target, owner, repo, open, runId, history, heldOpen);
     } else {
       const stateRoot = dirname(target.inboxStateDir);
       for (const alert of open) {
@@ -1804,6 +1877,45 @@ export function isOpsPullRequestWatchRow(line: string): boolean {
     const step = (JSON.parse(line) as { step?: unknown }).step;
     return step === OPS_PR_RED_STALLED_STEP || step === OPS_PR_WATCH_UNREADABLE_STEP;
   } catch (error) { void error; return false; /* a torn line is not the watch's row */ }
+}
+
+/**
+ * W1-T17058: what `runLedgerCompaction` returns for a pass whose report had `sourceCount` 0. It is a
+ * `LedgerCompactionOutcome` (all zero/empty) so existing callers read it unchanged, plus the report's own
+ * reason and counts for the `ledger_compaction.nothing_eligible` row. `reportReason` is the REPORT's
+ * no-reduction/unprofitable reason, kept apart from the firing `reason` the row already carries.
+ */
+export interface LedgerCompactionNothingCompacted extends LedgerCompactionOutcome {
+  sourceCount: 0;
+  reportReason?: string;
+  eligibleCount?: number;
+  sizeSkippedCount?: number;
+  retiredBytes?: number;
+  rereadBytes?: number;
+  digestHolders?: number;
+}
+
+/**
+ * W1-T17058: the zero-source outcome for a valid `rmd ledger-compact` report (already checked by the caller to carry
+ * integer `rowsWritten`/`duplicatesCollapsed`, a string `archiveName` and `sourceCount` 0). Each optional field is kept
+ * only when the report holds it as a valid count, so a report that omits one adds nothing to the row.
+ */
+export function ledgerCompactionNothingCompacted(report: Record<string, unknown>): LedgerCompactionNothingCompacted {
+  const count = (value: unknown): value is number => Number.isSafeInteger(value) && (value as number) >= 0;
+  const nothing: LedgerCompactionNothingCompacted = {
+    sourceCount: 0,
+    rowsWritten: report.rowsWritten as number,
+    duplicatesCollapsed: report.duplicatesCollapsed as number,
+    archiveName: report.archiveName as string,
+    // reportFor omits sizeSkippedCount at 0, exactly as ledgerCompactionNothingEligible reads it.
+    sizeSkippedCount: count(report.sizeSkippedCount) ? report.sizeSkippedCount : 0,
+  };
+  if (count(report.eligibleCount)) nothing.eligibleCount = report.eligibleCount;
+  if (typeof report.reason === "string") nothing.reportReason = report.reason;
+  if (count(report.retiredBytes)) nothing.retiredBytes = report.retiredBytes;
+  if (count(report.rereadBytes)) nothing.rereadBytes = report.rereadBytes;
+  if (count(report.digestHolders)) nothing.digestHolders = report.digestHolders;
+  return nothing;
 }
 
 export interface DaemonDeps {
@@ -2416,7 +2528,9 @@ export interface DaemonDeps {
    *  remaining duration — #707 swept at 13:12 and never swept the new head again (W1-T254). Trap: the
    *  real wiring restricts it to the sha-pinned, mutex-serialized post-review re-post only; every other
    *  lane must stay single-threaded and never runs from here. Forensics: docs/forensics/daemon.md.
-   *  W1-T4053: only a freshness drain passes a {@link LightPassScope}; every other caller passes nothing. */
+   *  W1-T4053: only a freshness drain passes a {@link LightPassScope}; every other caller passes nothing.
+   *  W1-T17033: every call runs inside `withLightPassProgress` (src/lib/sweep.ts), so the pass can tell the daemon each
+   *  wait it enters and a held row names what a running pass waits on. */
   sweepLight?: (scope?: LightPassScope) => Promise<void> | void;
   /** W1-T7734 — eligible review demand the last passes left waiting, and the light-pass interval derived
    *  from observed review duration and head churn. Memory only, never a ledger read. `undefined` or
@@ -2782,13 +2896,17 @@ function dispatchSelectionTiming(
   let refreshMergedPhases: ProjectPlanPhases | undefined;
   let tickReadStages: Readonly<Record<string, number>> | undefined;
   const elapsed = (since: number) => Math.max(0, clock.now() - since);
+  const noteProbeMs = (name: string, ms: number) => {
+    if (log === undefined) return;
+    probeMs[name] = (probeMs[name] ?? 0) + ms;
+    measuredMs += ms;
+  };
   const probe = <T>(name: string, read: () => T): T => {
     if (log === undefined) return read();
     const started = clock.now();
     const finish = () => {
       const ms = elapsed(started);
-      probeMs[name] = (probeMs[name] ?? 0) + ms;
-      measuredMs += ms;
+      noteProbeMs(name, ms);
     };
     let result: T | undefined;
     try {
@@ -2807,6 +2925,7 @@ function dispatchSelectionTiming(
   return {
     probe,
     wrap,
+    noteProbeMs,
     /** W1-T14644: the refreshMerged probe's phases, written beside its total; undefined adds nothing. */
     noteRefreshMergedPhases(phases: ProjectPlanPhases | undefined) { if (log !== undefined) refreshMergedPhases = phases; },
     noteTickReadStages(stages: Readonly<Record<string, number>> | undefined) { if (log !== undefined) tickReadStages = stages; },
@@ -2814,11 +2933,26 @@ function dispatchSelectionTiming(
       if (log === undefined || limit <= 0) return { isMerged, opts, finish: () => {} };
       const started = clock.now();
       const before = measuredMs;
+      // W1-T14419: an inline eligibility guard is timed under its own name. A wrapped probe that runs INSIDE it (the
+      // dependency walk reads `isMerged`) is already in `measuredMs`, so it is taken out of the guard's own ms and no
+      // time is counted twice. Observation only: the guard's value is returned untouched.
+      const guard = <T>(name: string, check: () => T): T => {
+        const guardStarted = clock.now();
+        const nestedBefore = measuredMs;
+        try {
+          return check();
+        } finally {
+          const ms = Math.max(0, elapsed(guardStarted) - (measuredMs - nestedBefore));
+          probeMs[name] = (probeMs[name] ?? 0) + ms;
+          measuredMs += ms;
+        }
+      };
       return {
         isMerged: (id: string) => probe("isMerged", () => isMerged(id)),
         opts: {
           ...opts,
           beginSelectionPass: wrap("beginSelectionPass", opts.beginSelectionPass),
+          timeGuard: guard,
           isCreditIndeterminate: wrap("isCreditIndeterminate", opts.isCreditIndeterminate),
           isIndependentFailureBlocked: wrap("isIndependentFailureBlocked", opts.isIndependentFailureBlocked),
           inputAnswer: wrap("inputAnswer", opts.inputAnswer),
@@ -2835,7 +2969,7 @@ function dispatchSelectionTiming(
         finish() {
           // A positive-limit walk checks every plan task, including those declined or already merged.
           candidatesExamined = plan.tasks.length;
-          // The shared selector's inline guards and packing have no probe hook at the daemon boundary.
+          // W1-T14419: the named inline guards are in `measuredMs`; packing (packDisjointFirst) has no probe and stays here.
           probeMs.selector_unattributed = Math.max(0, elapsed(started) - (measuredMs - before));
         },
       };
@@ -3538,6 +3672,7 @@ export function startInterphaseReviewClock(
           }
           passes += 1;
           const startedAtMs = interphaseClock.now();
+          const waits = new LightPassWaits();
           const pass = (async () => {
             try {
               const observe = scope !== undefined ? undefined : handoff ? observeHandoff : requestRepairTurn;
@@ -3545,8 +3680,9 @@ export function startInterphaseReviewClock(
                 ...(observe ? { observeRepairTurn: observe } : {}) } as const;
               const ordinary: LightPassScope | undefined = handoff
                 ? { reviewOnly: false, ...(passAdmit ? { admit: passAdmit } : {}), observeRepairTurn: observeHandoff } : undefined;
-              await (reviewOnly ? deps.sweepLight!(heapHeldLightPass(deps, log, passAdmit ? { ...named, admit: passAdmit } : named))
-                : deps.sweepLight!(heapHeldLightPass(deps, log, ordinary)));
+              await withLightPassProgress(waits.report, () => (reviewOnly
+                ? deps.sweepLight!(heapHeldLightPass(deps, log, passAdmit ? { ...named, admit: passAdmit } : named))
+                : deps.sweepLight!(heapHeldLightPass(deps, log, ordinary))));
               if (reviewOnly) log("daemon.review_clock.pass", { trigger, ...scopeTag, review_only: true });
               if (trigger === "github-event") log("daemon.review_clock.wake_consumed", { trigger, ...scopeTag });
             } catch (e) {
@@ -3561,7 +3697,7 @@ export function startInterphaseReviewClock(
           })();
           activePasses.set(pass, { pass: passes, trigger, review_only: reviewOnly, started_at_ms: startedAtMs });
           void pass.finally(() => activePasses.delete(pass));
-          trackLightPass(deps, `review_clock:${phase}`, pass, startedAtMs);
+          trackLightPass(deps, `review_clock:${phase}`, pass, startedAtMs, waits);
         }
       })()
     : undefined;
@@ -3810,28 +3946,65 @@ const LIGHT_PASSES_ALIVE = 2;
  *  running, and the next clock started with an empty count, as did the ticker, the paused pass and the idle pass:
  *  on 2026-12-15 the core daemon peaked at 2-5 light passes at once on most boots, and 24 clock stops left 40 running.
  *  Every launcher now adds its pass here and starts none while {@link LIGHT_PASSES_ALIVE} run. */
-const runningLightPasses = new WeakMap<DaemonDeps, Map<Promise<void>, { launcher: string; started_at_ms: number }>>();
+const runningLightPasses = new WeakMap<DaemonDeps, Map<Promise<void>, RunningLightPass>>();
 
-function daemonLightPasses(deps: DaemonDeps): Map<Promise<void>, { launcher: string; started_at_ms: number }> {
+interface RunningLightPass { launcher: string; started_at_ms: number; waits: LightPassWaits }
+
+/** W1-T17033 — at most this many of one pass's unsettled pull requests are named on a held row; the rest are counted. */
+export const LIGHT_PASS_WAITS_NAMED = 8;
+
+/** W1-T17033 — WHAT A RUNNING LIGHT PASS WAITS ON. Two passes that never settled held both slots, and the held row named
+ *  only their launchers. The pass now tells {@link report} each wait it enters; this keeps the newest, and each pull
+ *  request it still waits on with that request's own newest step, longest unchanged first. Evidence only. */
+export class LightPassWaits {
+  last: { readonly step: LightPassWaitStep; readonly prNumber?: number } | undefined;
+  readonly unsettled = new Map<number, LightPassWaitStep>();
+  readonly report: LightPassProgress = (event) => {
+    this.last = event;
+    if (event.prNumber === undefined) return;
+    this.unsettled.delete(event.prNumber);
+    if (event.step !== "settled") this.unsettled.set(event.prNumber, event.step);
+  };
+
+  /** The held row's entry for a pass that `launcher` started at `startedAtMs`. */
+  describe(launcher: string, startedAtMs: number, nowMs: number): Record<string, unknown> {
+    const unsettled = [...this.unsettled];
+    const last = this.last;
+    return { launcher, age_ms: Math.max(0, nowMs - startedAtMs),
+      ...(last === undefined ? {} : { step: last.step, ...(last.prNumber === undefined ? {} : { pr_number: last.prNumber }) }),
+      unsettled: unsettled.slice(0, LIGHT_PASS_WAITS_NAMED).map(([prNumber, step]) => ({ pr_number: prNumber, step })),
+      ...(unsettled.length > LIGHT_PASS_WAITS_NAMED ? { unsettled_more: unsettled.length - LIGHT_PASS_WAITS_NAMED } : {}) };
+  }
+}
+
+function daemonLightPasses(deps: DaemonDeps): Map<Promise<void>, RunningLightPass> {
   let passes = runningLightPasses.get(deps);
   if (passes === undefined) runningLightPasses.set(deps, passes = new Map());
   return passes;
 }
 
-/** Counts `pass` against the daemon's light-pass slots until it settles. */
-function trackLightPass(deps: DaemonDeps, launcher: string, pass: Promise<void>, startedAtMs: number): Promise<void> {
+/** Counts `pass` against the daemon's light-pass slots until it settles; `waits` is what its held rows print. */
+function trackLightPass(
+  deps: DaemonDeps, launcher: string, pass: Promise<void>, startedAtMs: number, waits = new LightPassWaits(),
+): Promise<void> {
   const passes = daemonLightPasses(deps);
-  passes.set(pass, { launcher, started_at_ms: startedAtMs });
+  passes.set(pass, { launcher, started_at_ms: startedAtMs, waits });
   // The caller awaits `pass` and handles its error; both arms only free the slot, so this chain never rejects.
   const free = (): void => { passes.delete(pass); };
   void pass.then(free, free);
   return pass;
 }
 
-/** The launchers of the light passes filling every slot, for the held row; undefined while a slot is free. */
-function lightPassSlotsFull(deps: DaemonDeps): string[] | undefined {
+/** The light passes filling every slot, for the held row; undefined while a slot is free. */
+function lightPassSlotsFull(deps: DaemonDeps): RunningLightPass[] | undefined {
   const passes = daemonLightPasses(deps);
-  return passes.size >= LIGHT_PASSES_ALIVE ? [...passes.values()].map((pass) => pass.launcher) : undefined;
+  return passes.size >= LIGHT_PASSES_ALIVE ? [...passes.values()] : undefined;
+}
+
+/** W1-T17033: the held row's fields for `passes`: their launchers, as before, and each one's age and newest wait. */
+function heldLightPassFields(passes: readonly RunningLightPass[], nowMs: number): { running: string[]; passes: Array<Record<string, unknown>> } {
+  return { running: passes.map((pass) => pass.launcher),
+    passes: passes.map((pass) => pass.waits.describe(pass.launcher, pass.started_at_ms, nowMs)) };
 }
 
 /** BACKSTOP: refresh account headroom after 300s; policy data (rule 2).
@@ -4252,20 +4425,24 @@ function startInFlightTicker(
                       ? "no_lane"
                       : undefined;
             if (heldBy) {
-              log("daemon.sweep_light.held", { phase: owner.phase, detail: stopped ?? lightHalt, reason: heldBy });
+              const full = heldBy === "passes_in_flight" ? lightPassSlotsFull(deps) : undefined;
+              log("daemon.sweep_light.held", { phase: owner.phase, detail: stopped ?? lightHalt, reason: heldBy,
+                ...(full ? heldLightPassFields(full, daemonClock.now()) : {}) });
               continue;
             }
             log("daemon.sweep_light.review_only", { phase: owner.phase, detail: lightHalt });
+            const waits = new LightPassWaits();
             const pass = (async () => {
               try {
                 const passAdmit = recycleAdmit ?? admit;
-                await deps.sweepLight!(heapHeldLightPass(deps, log, passAdmit ? { reviewOnly: true, scope: "pause", admit: passAdmit } : { reviewOnly: true, scope: "pause" }));
+                await withLightPassProgress(waits.report, () => deps.sweepLight!(heapHeldLightPass(deps, log,
+                  passAdmit ? { reviewOnly: true, scope: "pause", admit: passAdmit } : { reviewOnly: true, scope: "pause" })));
               } catch (e) {
                 log("daemon.sweep_light.failed", { phase: owner.phase, review_only: true, error: String((e as Error)?.message ?? e) });
               }
             })();
             pausedReviewPass = pass;
-            trackLightPass(deps, "pause", pass, daemonClock.now());
+            trackLightPass(deps, "pause", pass, daemonClock.now(), waits);
             void pass.finally(() => {
               if (pausedReviewPass === pass) pausedReviewPass = undefined;
             });
@@ -4278,25 +4455,33 @@ function startInFlightTicker(
           }
           const running = owner.lightPass;
           if (running) {
-            log("daemon.sweep_light.held", { phase: owner.phase, reason: "pass_in_flight" });
+            // W1-T17033: include every pass when this ticker's pass fills the last slot. The clock can
+            // already own another pass, so describing only `running` would hide the pass that occupied
+            // the first slot and leave the full-slot hold unexplained.
+            const own = daemonLightPasses(deps).get(running);
+            const full = lightPassSlotsFull(deps);
+            const held = full ?? (own ? [own] : undefined);
+            log("daemon.sweep_light.held", { phase: owner.phase, reason: "pass_in_flight",
+              ...(held ? heldLightPassFields(held, daemonClock.now()) : {}) });
             await Promise.race([running, new Promise<void>((resolve) => setImmediate(resolve))]);
             continue;
           }
           const full = lightPassSlotsFull(deps);
           if (full) {
-            log("daemon.sweep_light.held", { phase: owner.phase, reason: "passes_in_flight", running: full });
+            log("daemon.sweep_light.held", { phase: owner.phase, reason: "passes_in_flight", ...heldLightPassFields(full, daemonClock.now()) });
             await new Promise<void>((resolve) => setImmediate(resolve));
             continue;
           }
+          const waits = new LightPassWaits();
           const pass = (async () => {
             try {
-              await deps.sweepLight!(heapHeldLightPass(deps, log, admit ? { reviewOnly: false, admit } : undefined));
+              await withLightPassProgress(waits.report, () => deps.sweepLight!(heapHeldLightPass(deps, log, admit ? { reviewOnly: false, admit } : undefined)));
             } catch (e) {
               log("daemon.sweep_light.failed", { error: String((e as Error)?.message ?? e) });
             }
           })();
           owner.lightPass = pass;
-          trackLightPass(deps, `ticker:${owner.phase}`, pass, daemonClock.now());
+          trackLightPass(deps, `ticker:${owner.phase}`, pass, daemonClock.now(), waits);
           void pass.finally(() => {
             if (owner.lightPass === pass) owner.lightPass = undefined;
           });
@@ -4423,9 +4608,20 @@ async function runGatedSweep(
     if (!recyclePause) continueReviewAdmissions.conflictGarden = liveness?.conflictGarden;
     let endedEarly = false;
     if (restartDecided) continueReviewAdmissions.restartDecided = () => (endedEarly ||= restartDecided());
-    const startedAtMs = Date.now();
-    const elapsedSinceStart = (): number => Date.now() - startedAtMs;
+    const startedAtMs = performance.now();
+    const elapsedSinceStart = (): number => performance.now() - startedAtMs;
     let abandoned = false;
+    let overdueReported = false;
+    const reportOverdue = (elapsedMs: number): void => {
+      if (overdueReported) return;
+      overdueReported = true;
+      log("daemon.sweep_overdue", { elapsed_ms: elapsedMs, bound_ms: bound.boundMs,
+        last_step: deps.lastStepBeforeBlock?.() ?? "daemon.sweep.started" });
+    };
+    // A synchronous stall can delay the timer until after the pass settles.
+    const reportLateSettlement = (elapsedMs: number): void => {
+      if (elapsedMs > bound.boundMs) reportOverdue(elapsedMs);
+    };
     const sweepPromise: Promise<SweepCycleOutcome | void | undefined> = Promise.resolve().then(() => deps.sweep!(continueReviewAdmissions));
     // Cleared on settle, never on abandon. Attaching this to the pass promise itself, rather than to the
     // `finally` below, which runs when the await ends, is what keeps the flag true through the
@@ -4437,19 +4633,32 @@ async function runGatedSweep(
         if (!endedEarly) liveness.lastCompletedAtMs = clockFromDateFn(deps.now).now();
       }
       const elapsedMs = elapsedSinceStart();
+      reportLateSettlement(elapsedMs);
       if (!endedEarly) recordSettledSweep(sweepBound, elapsedMs); // W1-T9563: a pass past its bound is still a healthy sample
       log("daemon.sweep.settled", { elapsed_ms: elapsedMs, abandoned, bound_ms: bound.boundMs, bound_basis: bound.basis,
         ...(endedEarly ? { ended_early: true } : {}) });
-    }, () => { if (liveness) liveness.inFlight = false; });
+    }, () => {
+      if (liveness) liveness.inFlight = false;
+      reportLateSettlement(elapsedSinceStart());
+    });
     let timer: ReturnType<typeof setTimeout> | undefined;
     const boundTimer = new Promise<"abandoned">((resolve) => {
-      timer = setTimeout(() => resolve("abandoned"), bound.boundMs);
+      const armBound = (delayMs: number): void => {
+        timer = setTimeout(() => {
+          // A timer can wake before the elapsed clock reaches the bound.
+          const remainingMs = bound.boundMs - elapsedSinceStart();
+          if (remainingMs > 0) armBound(remainingMs);
+          else resolve("abandoned");
+        }, Math.min(2 ** 31 - 1, Math.ceil(delayMs)));
+      };
+      armBound(bound.boundMs);
     });
     try {
       const winner = await Promise.race([sweepPromise, boundTimer]);
       if (winner === "abandoned") {
         abandoned = true;
         const elapsedMs = elapsedSinceStart();
+        reportOverdue(elapsedMs);
         log("daemon.sweep.abandoned", { elapsed_ms: elapsedMs, bound_ms: bound.boundMs, bound_basis: bound.basis, samples: bound.samples });
         // Never leave the real pass's eventual outcome unhandled — it may resolve or throw well after this
         // call has moved on, which the reconciler's shared mutex is what makes safe.
@@ -6912,6 +7121,7 @@ export async function runDaemon(
     };
   };
   const opsDispatchContexts = new WeakMap<Plan, OpsDispatchContext>();
+  let lastComposedOpsPlan: Plan | undefined;
   let lastOpsDispatchHold: string | undefined;
   let opsPendingHold: { sinceMs: number; reported?: "wait" | "expired" } | undefined;
   // W1-T14532: when this process last launched a move tick, and when it last said a tick was still in flight.
@@ -7034,6 +7244,7 @@ export async function runDaemon(
     noteOpsTaskHolds(composition.held);
     opsDispatchContexts.set(composition.plan, { publicPlan: primary, publicCommit: judged.publicCommit,
       source: judged.source, opsIds: composition.secondaryIds });
+    lastComposedOpsPlan = composition.plan;
     return { plan: composition.plan, observation };
   };
   /** W1-T14584: the hold a dispatch tick hands its janitor tick, read fresh from the cached ops snapshot against `primary`:
@@ -8490,7 +8701,7 @@ export async function runDaemon(
 
   // W1-T7690: an independent timer prevents due rungs waiting behind dispatch (18+ minutes observed 2026-10-10).
   // The outer call order stays intact; timer and cycle share one single-flight slot per rung.
-  let ledgerCompactionDecision: LedgerCompactionDecision | undefined;
+  let ledgerCompaction: Promise<void> | undefined;
   type RungSteps<R> = Generator<unknown, R, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
   /** Yielded promises preserve outer-cycle await timing; the independent timer drives the same steps. */
   const driveRungSteps = async <R>(steps: RungSteps<R>): Promise<R> => {
@@ -8608,41 +8819,54 @@ export async function runDaemon(
       }
     }
 
-    // W1-T3368: bounded, best-effort corpus-pressure repair; sizing is in `ledger-compaction-rung.ts`.
-    // Preserve the reason from the firing decision; never re-derive it here.
-    ledgerCompactionDecision = undefined;
-    if (deps.checkLedgerCompaction) {
+    // The worker owns the archive pass. Keep its report off the sweep's iteration path and
+    // skip pressure checks while it runs so the hook retains the firing check's corpus key.
+    if (deps.checkLedgerCompaction && !ledgerCompaction) {
+      let decision: LedgerCompactionDecision | undefined;
       try {
-        ledgerCompactionDecision = deps.checkLedgerCompaction();
+        decision = deps.checkLedgerCompaction();
       } catch (e) {
         log("ledger_compaction.check_failed", { error: String((e as Error)?.message ?? e) });
       }
-      if (ledgerCompactionDecision?.fire) {
-        log("ledger_compaction.fired", { reason: ledgerCompactionDecision.reason });
-        if (deps.runLedgerCompaction) {
-          try {
-            const outcome = (yield deps.runLedgerCompaction()) as Awaited<ReturnType<NonNullable<typeof deps.runLedgerCompaction>>>;
-            if (outcome === undefined) {
-              // No eligible archive is a result, not a failure; keep it distinct from a broken run.
-              log("ledger_compaction.nothing_eligible", { reason: ledgerCompactionDecision.reason });
-            } else {
-              log("ledger_compaction.ran", {
-                reason: ledgerCompactionDecision.reason,
-                source_count: outcome.sourceCount,
-                rows_written: outcome.rowsWritten,
-                duplicates_collapsed: outcome.duplicatesCollapsed,
-                archive_name: outcome.archiveName,
-              });
+      if (decision?.fire) {
+        const { reason } = decision;
+        log("ledger_compaction.fired", { reason });
+        const compact = deps.runLedgerCompaction;
+        if (compact) {
+          ledgerCompaction = (async () => {
+            try {
+              const outcome = await compact();
+              if (outcome === undefined || outcome.sourceCount === 0) {
+                // W1-T17058: the zero-source report's own reason and counts ride beside the firing reason.
+                const report = outcome as LedgerCompactionNothingCompacted | undefined;
+                log("ledger_compaction.nothing_eligible", {
+                  reason,
+                  ...(report?.reportReason === undefined ? {} : { reportReason: report.reportReason }),
+                  ...(report?.eligibleCount === undefined ? {} : { eligibleCount: report.eligibleCount }),
+                  ...(report?.sizeSkippedCount === undefined ? {} : { sizeSkippedCount: report.sizeSkippedCount }),
+                  ...(report?.retiredBytes === undefined ? {} : { retiredBytes: report.retiredBytes }),
+                  ...(report?.rereadBytes === undefined ? {} : { rereadBytes: report.rereadBytes }),
+                  ...(report?.digestHolders === undefined ? {} : { digestHolders: report.digestHolders }),
+                });
+              } else {
+                log("ledger_compaction.ran", {
+                  reason,
+                  source_count: outcome.sourceCount,
+                  rows_written: outcome.rowsWritten,
+                  duplicates_collapsed: outcome.duplicatesCollapsed,
+                  archive_name: outcome.archiveName,
+                });
+              }
+            } catch (e) {
+              log("ledger_compaction.run_failed", { reason, error: String((e as Error)?.message ?? e) });
             }
-          } catch (e) {
-            log("ledger_compaction.run_failed", {
-              reason: ledgerCompactionDecision.reason,
-              error: String((e as Error)?.message ?? e),
-            });
-          }
+          })();
+          const clear = (): void => { ledgerCompaction = undefined; };
+          void ledgerCompaction.then(clear, clear);
+          if (!deps.sweep) yield ledgerCompaction;
         }
-      } else if (ledgerCompactionDecision) {
-        log("ledger_compaction.skipped", { reason: ledgerCompactionDecision.reason });
+      } else if (decision) {
+        log("ledger_compaction.skipped", { reason: decision.reason });
       }
     }
 
@@ -9258,9 +9482,8 @@ export async function runDaemon(
     daemonClock.now() - lastAutoTriageRunAtMs >= autoTriageRearmMs ? lastAutoTriageSignals : undefined;
   // Timer starts spending rungs only after this cycle passes headroom, cost, and WIP governors.
   let spendGatesOpen = false;
-  /** W1-T9321: the debts a gated tick left. The sweeps read nothing the rungs decide; the retro and auto-triage spend,
-   *  so they wait for the spend gates, and the retro follows this firing's read-only rungs, whose compaction decision
-   *  carries the ledger-pressure deferral it honours. */
+  /** W1-T9321: the debts a gated tick left. Retro and auto-triage wait for the spend gates, and the retro follows
+   *  this firing's read-only rungs. */
   const payOwedCadences = (readOnly: Promise<unknown>): Promise<unknown>[] => {
     const paid: Promise<unknown>[] = [];
     if (tickSweeps.owed()) paid.push(tickSweeps.run());
@@ -9616,9 +9839,14 @@ export async function runDaemon(
     }
     cyclesEntered++;
     const batchOpsPendingHold = opsPendingHold;
+    // A held capture changes dispatch availability, not the contract the operator approved.
+    const releasePlanForBatch = lastOpsDispatchHold === undefined ? planForBatch : lastComposedOpsPlan ?? planForBatch;
     startOpsPullRequestWatch();
     cycleStage("refresh_merged");
+    const tickRefreshStartedAt = timingSink === undefined ? 0 : selectionTimingClock.now();
     let isMerged = deps.refreshMergedAsync ? await held("refresh_merged_async", deps.refreshMergedAsync(planForBatch)) : deps.refreshMerged(planForBatch);
+    const tickRefreshPhases = deps.takeRefreshMergedPhases?.();
+    const tickRefreshMs = timingSink === undefined ? 0 : Math.max(0, selectionTimingClock.now() - tickRefreshStartedAt);
     cycleStage("boot_review_and_gates");
     for (const taskId of pendingMergedCredit) {
       if (!isMerged(taskId)) continue;
@@ -9686,10 +9914,11 @@ export async function runDaemon(
       void deps.claimSweepSettled?.then(claimSweepDone, claimSweepDone);
       const claimSweepWait = deps.claimSweepSettled?.then(claimSweepDone, claimSweepDone);
       const waitForClaimSweep = async () => { await claimSweepWait; };
+      const bootWaits = new LightPassWaits();
       const bootPass = (async () => {
         try {
-          await deps.sweepLight?.(heapHeldLightPass(deps, log,
-            { reviewOnly: true, scope: "boot", claimSweepPending: () => claimSweepPending, waitForClaimSweep }));
+          await withLightPassProgress(bootWaits.report, () => deps.sweepLight?.(heapHeldLightPass(deps, log,
+            { reviewOnly: true, scope: "boot", claimSweepPending: () => claimSweepPending, waitForClaimSweep })));
         } catch (e) {
           log("daemon.sweep_light.failed", { phase: "boot", error: String((e as Error)?.message ?? e) });
         } finally {
@@ -9698,7 +9927,7 @@ export async function runDaemon(
         }
       })();
       // W1-T17016: the boot review pass holds one of the daemon's light-pass slots while it runs.
-      if (deps.sweepLight) trackLightPass(deps, "boot", bootPass, daemonClock.now());
+      if (deps.sweepLight) trackLightPass(deps, "boot", bootPass, daemonClock.now(), bootWaits);
     }
 
     // The level-triggered PR-pipeline reconciler, once per iteration: re-derive every open PR's disposition
@@ -9859,13 +10088,14 @@ export async function runDaemon(
         });
         const full = lightPassSlotsFull(deps);
         if (full) {
-          log("daemon.sweep_light.held", { phase: "idle", reason: "passes_in_flight", running: full });
+          log("daemon.sweep_light.held", { phase: "idle", reason: "passes_in_flight", ...heldLightPassFields(full, daemonClock.now()) });
         } else {
           try {
             await pulseStage.during("idle_light_pass", daemonClock.now(), async () => {
+              const waits = new LightPassWaits();
               await trackLightPass(deps, "idle", (async () => {
-                await deps.sweepLight!(heapHeldLightPass(deps, log, { reviewOnly: true, scope: "idle" }));
-              })(), daemonClock.now());
+                await withLightPassProgress(waits.report, () => deps.sweepLight!(heapHeldLightPass(deps, log, { reviewOnly: true, scope: "idle" })));
+              })(), daemonClock.now(), waits);
             });
           } catch (e) {
             log("daemon.sweep_light.failed", { phase: "idle", error: String((e as Error)?.message ?? e) });
@@ -10221,7 +10451,7 @@ export async function runDaemon(
           const options: NextRunnableOpts = {
             targetRepo: deps.targetRepo,
             inputAnswer: deps.taskInputAnswer,
-            releasedIds: resolveReleases(deps, planForBatch).ids,
+            releasedIds: resolveReleases(deps, releasePlanForBatch).ids,
             isOpenPr: deps.isOpenPr,
             isCreditIndeterminate: headroomCreditProbe,
             isIndeterminate: deps.isIndeterminate,
@@ -10321,13 +10551,15 @@ export async function runDaemon(
     // first runnable kick becomes this cycle's task; others wait (fb-1784988460437-9daa9b).
     const mergedTask: MergedResolver = (t) => isMerged(t.id);
     const tickTiming = dispatchSelectionTiming("tick", selectionTimingClock, timingSink);
+    tickTiming.noteProbeMs("refreshMerged", tickRefreshMs);
+    tickTiming.noteRefreshMergedPhases(tickRefreshPhases);
     // W1-T10348: the released set, resolved ONCE per tick by the resolver every admission site shares
     // (ledger rows plus operator-releases.json), and handed to the kick, the tick selection and the refill.
     let tickLedgerLines: readonly string[] | undefined;
     const readTickLedger = deps.readLedgerLines;
     const tickReleases = tickTiming.probe("resolveReleases", () => resolveReleases({
       readDurableReleases: deps.readDurableReleases, readLedgerLines: readTickLedger && (() => (tickLedgerLines = readTickLedger())),
-    }, planForBatch));
+    }, releasePlanForBatch));
     if (tickLedgerLines !== undefined) {
       const lines = tickLedgerLines;
       indexStarvationLedger(lines, starvationLedger);

@@ -1,0 +1,393 @@
+import { createHash } from "node:crypto";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { isDeepStrictEqual } from "node:util";
+import type { PreflightFastDeps } from "./ci-parity.js";
+import { clockFromIsoFn, fixedClock, type Clock } from "./clock.js";
+import { appCloneToken, appWriteProof, SITE_IMPORT_BASE, SITE_IMPORT_OWNER, SITE_IMPORT_REPO, siteTokenFetch,
+  type SiteCloneToken } from "./field-trials-site-import.js";
+import type { GhApiFetcher } from "./open-prs-rest.js";
+import { createPlanPrRest, probeExistingPlanPr, ratifyPrCreateRestArgs, ratifyPrProbeRestArgs } from "./plan-pr-emitter.js";
+import { execFileRouted } from "./spawn-helper.js";
+import { hostWorktreeGitEnv, hostWorktreeGitAsync } from "./worktree-git.js";
+
+const OWNER = SITE_IMPORT_OWNER;
+const REPO = SITE_IMPORT_REPO;
+const BASE = SITE_IMPORT_BASE;
+const SITE = `${OWNER}/${REPO}`;
+const API = `repos/${SITE}`;
+const BRANCH = "site-aggregates-weekly";
+const DAY = 86_400_000;
+const FLEET_SCRIPT = "scripts/generate-fleet-activity.mjs";
+const RECON_SCRIPT = "scripts/recon-task-merges.mjs";
+const MERGES_SCRIPT = "scripts/list-merged-task-prs.mjs";
+const CALLS_JQ = ".lastGood.cohorts | group_by(.dimensions.model) | map({modelId:.[0].dimensions.model, assignments:(map(.assignments)|add), workerCallsOk:(map(.workerCallSuccess)|add), workerCallsFailed:(map(.workerCallFailure)|add), apiCostUsd:(map(.apiCostUsd)|add), subscriptionNotionalUsd:(map(.subscriptionNotionalUsd)|add), servedModelObserved:(map(.servedModelObserved)|add)})";
+const CALLS_DERIVATION = `jq '${CALLS_JQ}' state/benchmark-cohort-index.json; rows with fewer than 100 calls withheld; USD rounded to cents`;
+const MERGE_DERIVATION = "Tasks whose first implement run started in the cohort window, across the core, Console and site fleets "
+  + "(scripts/recon-task-merges.mjs over the host ledgers). A task's first build is its first implement run that reached a worker "
+  + "assignment (a run blocked at dispatch before any worker is skipped), and its model is the model selected for that assignment. "
+  + "Merged means a pull request carrying the task (a run-<task>- head branch or a Remudero-Task trailer, "
+  + "scripts/list-merged-task-prs.mjs) merged into main on or after that run began and no later than asOf; hours to merge run from "
+  + "that start to the first such merge. Stepped up means the fleet moved the task to a stronger model at least once. Models with "
+  + "fewer than 20 tasks and risk or fleet cells with fewer than 10 tasks are withheld; hours to merge need 10 merged tasks.";
+
+const FLEET = { name: "fleet-activity", parser: "parseFleetActivity" } as const;
+const CALLS = { name: "model-call-reliability", parser: "parseModelCallReliability" } as const;
+const MERGE = { name: "model-task-merge-rate", parser: "parseModelTaskMergeRate" } as const;
+type Artifact = typeof FLEET | typeof CALLS | typeof MERGE;
+const artifactPath = ({ name }: Artifact) => `data/${name}.json`;
+const byFleet = { core: `${OWNER}/remudero`, console: `${OWNER}/remudero-console`, site: SITE } as const;
+
+interface WeeklyRefresh {
+  nowIso: string;
+  snapshotOk: boolean;
+  completedWeek?: string;
+  clock?: Clock;
+}
+
+export interface SiteAggregateInput extends WeeklyRefresh {
+  checkoutRoot: string;
+  ledgers: Record<keyof typeof byFleet, string>;
+}
+
+export type SiteAggregateOutcome =
+  | { state: "unchanged"; week: string; reason: "already-staged" | "no-changes" }
+  | { state: "staged"; week: string; pr: "opened" | "updated"; prUrl: string; files: string[] }
+  | { state: "refused" | "write-failed"; week: string; reason: string };
+
+export function planSiteAggregateRefresh(input: WeeklyRefresh): { week: string; closedWeek: string } | null {
+  if (!input.snapshotOk) return null;
+  const clock = input.clock ?? clockFromIsoFn(() => input.nowIso);
+  const now = clock.date();
+  const start = Date.parse(`${now.toISOString().slice(0, 10)}T00:00:00.000Z`) - ((now.getUTCDay() + 6) % 7) * DAY;
+  const week = fixedClock(start).iso().slice(0, 10);
+  return input.completedWeek === week ? null : { week, closedWeek: fixedClock(start - 7 * DAY).iso() };
+}
+
+const message = (error: unknown) => error instanceof Error ? error.message : String(error);
+
+type SiteRun = { status: number | null; stdout: string; stderr: string };
+/** The injected `PreflightFastDeps["spawn"]` seam, widened so the production runner below may be awaited. */
+type PreflightSpawn = (file: string, args: string[], opts?: { cwd?: string; env?: NodeJS.ProcessEnv }) => SiteRun | Promise<SiteRun>;
+
+// The site's own commands are awaited children, so the pass never blocks the process that runs it.
+const spawnSiteCommand = async (file: string, args: string[], opts?: { cwd?: string; env?: NodeJS.ProcessEnv }): Promise<SiteRun> => {
+  try {
+    const { stdout, stderr } = await execFileRouted(file, args, { cwd: opts?.cwd, env: opts?.env, encoding: "utf8",
+      timeout: 12 * 60_000, maxBuffer: 128 * 1024 * 1024 });
+    return { status: 0, stdout, stderr };
+  } catch (error) {
+    const rejected = error as { code?: unknown; stdout?: unknown; stderr?: unknown };
+    return { status: typeof rejected.code === "number" ? rejected.code : null, stdout: String(rejected.stdout ?? ""),
+      stderr: typeof rejected.stderr === "string" && rejected.stderr !== "" ? rejected.stderr : message(error) };
+  }
+};
+
+const digest = (bytes: string | Buffer) => createHash("sha256").update(bytes).digest("hex");
+const readJson = (path: string): unknown => JSON.parse(readFileSync(path, "utf8"));
+
+interface PublishedArtifact {
+  asOf: string;
+  derivation: string;
+  consent: { by: "owner"; at: string };
+}
+interface PublishedFleet { generatedAt: string; weeks: { weekStart: string }[] }
+interface PublishedMerge extends PublishedArtifact { cohortStart: string; cohortEnd: string; settleDays: number }
+interface Candidate { artifact: Artifact; content: string; asOf: string; sha256: string; derivation: string; proof: string }
+
+// The site uses extensionless sibling imports in its Next.js build. Use Node's same resolution
+// bridge as its standalone merge-rate generator when loading the parser in the scratch checkout.
+const siteModule = `
+  import { readFileSync } from "node:fs";
+  import { registerHooks } from "node:module";
+  registerHooks({ resolve(specifier, context, next) {
+    try { return next(specifier, context); }
+    catch (error) {
+      if (error.code !== "ERR_MODULE_NOT_FOUND" || !specifier.startsWith("./") || specifier.endsWith(".ts")) throw error;
+      return next(specifier + ".ts", context);
+    }
+  } });
+  const [name, method, ...inputs] = process.argv.slice(1);
+  const lib = await import("./lib/" + name + ".ts");
+  const result = lib[method](...inputs.map(path => JSON.parse(readFileSync(path, "utf8"))));
+  if (!result) throw new Error("site parser refused the artifact");
+  process.stdout.write(JSON.stringify(result));
+`;
+
+interface SiteBase { baseSha: string; baseTree: string }
+type SiteCheckout = (dir: string, token: string, url: string) => SiteBase | Promise<SiteBase>;
+/** Clone site main into fresh scratch (no tree exists yet to pin, so the leaf's env is applied by hand, as
+ *  the daily import's siteClone does), then read its commit and tree through the async worktree leaf.
+ *  Both git steps are awaited: neither blocks the process that runs the pass. */
+async function checkout(dir: string, token: string, url: string): Promise<SiteBase> {
+  const { GIT_DIR: _dir, GIT_WORK_TREE: _tree, ...env } = hostWorktreeGitEnv({
+    worktree: dir, gitDir: join(dir, ".git"), source: "git-directory",
+  });
+  const index = Number(env.GIT_CONFIG_COUNT ?? 0);
+  env.GIT_CONFIG_COUNT = String(index + 1);
+  env[`GIT_CONFIG_KEY_${index}`] = "http.https://github.com/.extraheader";
+  const auth = Buffer.from(`x-access-token:${token}`).toString("base64");
+  env[`GIT_CONFIG_VALUE_${index}`] = `AUTHORIZATION: basic ${auth}`;
+  env.GIT_TERMINAL_PROMPT = "0";
+  try {
+    await execFileRouted("git", ["clone", "--quiet", "--single-branch", "--branch", BASE, url, dir],
+      { env, encoding: "utf8", timeout: 12 * 60_000 });
+  } catch (error) {
+    const stderr = (error as { stderr?: unknown }).stderr;
+    const reason = (typeof stderr === "string" ? stderr.trim() : "") || (error as Error).message || "clone failed";
+    throw new Error(`site checkout: ${reason.replaceAll(token, "<token>").replaceAll(auth, "<token>")}`);
+  }
+  const head = await hostWorktreeGitAsync(dir, ["rev-parse", "HEAD", "HEAD^{tree}"], { timeout: 30_000 });
+  const [baseSha, baseTree] = head.trim().split("\n");
+  if (!baseSha || !baseTree) throw new Error("site checkout: missing commit or tree SHA");
+  return { baseSha, baseTree };
+}
+
+function derivations(input: SiteAggregateInput, dir: string, scratch: string, run: PreflightSpawn, token: SiteCloneToken) {
+  const env = { PATH: process.env.PATH, TMPDIR: process.env.TMPDIR };
+  const command = async (file: string, args: string[], label: string, extraEnv?: NodeJS.ProcessEnv): Promise<string> => {
+    const result = await run(file, args, { cwd: dir, env: { ...env, ...extraEnv } });
+    if (result.status !== 0) throw new Error(`${label}: ${result.stderr.trim() || `exit ${result.status}`}`);
+    return result.stdout;
+  };
+  const node = (args: string[], label: string, githubToken?: string) =>
+    command(process.execPath, args, label, { GITHUB_TOKEN: githubToken });
+  const module = (artifact: Artifact, method: string, paths: string[], label: string) =>
+    node(["--experimental-strip-types", "--input-type=module", "-e", siteModule, artifact.name, method, ...paths], label);
+  const check = (artifact: Artifact, path: string) => module(artifact, artifact.parser, [path], `${artifact.name} parser`);
+  const save = (file: string, bytes: string | Buffer): string => {
+    const path = join(scratch, file);
+    writeFileSync(path, bytes, { mode: 0o600 });
+    return path;
+  };
+  const readToken = async (repo: string): Promise<string> => {
+    const grant = await token(repo);
+    if (!grant.ok) throw new Error(`${repo} read token: ${grant.reason}`);
+    return grant.token;
+  };
+  async function published<T>(artifact: Artifact, derivation: string): Promise<T> {
+    const path = join(dir, artifactPath(artifact));
+    const value = readJson(path) as PublishedArtifact | null;
+    if (value?.consent?.by !== "owner" || typeof value.consent.at !== "string" || value.consent.at === "") {
+      throw new Error(`${artifact.name}: missing consent stamp`);
+    }
+    if (value.derivation !== derivation) throw new Error(`${artifact.name}: unsupported recorded derivation`);
+    await check(artifact, path);
+    return value as T;
+  }
+
+  async function candidate(artifact: Artifact, previous: unknown, value: object, asOf: string, sha256: string, derivation: string,
+    field: "asOf" | "weekStart", stamp: string): Promise<Candidate | undefined> {
+    const content = JSON.stringify(value, null, 2) + "\n";
+    await check(artifact, save(`${artifact.name}-candidate.json`, content));
+    if (isDeepStrictEqual(previous, value)) return undefined;
+    if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z$/.test(stamp)
+      || JSON.stringify(previous).includes(JSON.stringify(stamp))) {
+      throw new Error(`${artifact.name}: source did not provide a new ${field}`);
+    }
+    const proof = `"${field}": "${stamp.replaceAll(".", "\\.")}"`;
+    return { artifact, content, asOf, sha256, derivation, proof };
+  }
+
+  return async (closedWeek: string) => {
+    const calls = await published<PublishedArtifact>(CALLS, CALLS_DERIVATION);
+    const merge = await published<PublishedMerge>(MERGE, MERGE_DERIVATION);
+    const { dependencies } = readJson(join(dir, "package.json")) as { dependencies?: { commonmark?: string } };
+    const commonmark = dependencies?.commonmark;
+    if (!commonmark || !/^\d+\.\d+\.\d+$/.test(commonmark)) throw new Error("site fleet-activity commonmark version is not pinned");
+    await command("npm", ["install", "--ignore-scripts", "--no-audit", "--no-fund", "--no-save", "--package-lock=false",
+      "--prefix", scratch, "--cache", join(scratch, "npm-cache"), `commonmark@${commonmark}`], "site fleet-activity dependency");
+    const fleetPath = join(dir, artifactPath(FLEET));
+    const fleet = JSON.parse(await check(FLEET, fleetPath)) as PublishedFleet;
+    const changes: Candidate[] = [];
+    if (fleet.weeks.at(-1)!.weekStart < closedWeek) {
+      const path = join(scratch, "fleet.json");
+      await node(["--experimental-strip-types", FLEET_SCRIPT, "--now", input.nowIso, "--weeks", String(fleet.weeks.length), "--out", path],
+        FLEET.name, await readToken(byFleet.core));
+      const raw = readFileSync(path);
+      const next = JSON.parse(raw.toString("utf8")) as PublishedFleet;
+      if (next.weeks.at(-1)?.weekStart !== closedWeek) throw new Error("fleet-activity: generator omitted the latest closed week");
+      const changed = await candidate(FLEET, fleet, next, next.generatedAt, digest(raw), FLEET_SCRIPT, "weekStart", closedWeek);
+      if (changed) changes.push(changed);
+    }
+
+    const rawIndex = readFileSync(join(input.ledgers.core, "benchmark-cohort-index.json"));
+    const { lastGood } = JSON.parse(rawIndex.toString("utf8")) as
+      { lastGood?: { asOf: string; cohorts: { dimensions: { day: string | null } }[] } };
+    if (typeof lastGood?.asOf !== "string") throw new Error("model-call-reliability: cohort index has no lastGood snapshot");
+    if (lastGood.asOf > calls.asOf) {
+      const indexPath = save("cohort-index.json", rawIndex);
+      const summed = JSON.parse(await command("jq", ["-c", CALLS_JQ, indexPath], CALLS.name)) as {
+        modelId: string; assignments: number; workerCallsOk: number; workerCallsFailed: number;
+        servedModelObserved: number; apiCostUsd: number; subscriptionNotionalUsd: number;
+      }[];
+      const cents = (amount: number) => Math.round(amount * 100) / 100;
+      const rows = summed.filter(row => row.workerCallsOk + row.workerCallsFailed >= 100).map(row => ({
+        modelId: row.modelId, assignments: row.assignments, callsOk: row.workerCallsOk, callsFailed: row.workerCallsFailed,
+        apiCostUsd: cents(row.apiCostUsd), subscriptionNotionalUsd: cents(row.subscriptionNotionalUsd), servedObserved: row.servedModelObserved,
+      })).sort((a, b) => b.callsOk + b.callsFailed - a.callsOk - a.callsFailed);
+      const days = lastGood.cohorts.flatMap(row => row.dimensions.day === null ? [] : [row.dimensions.day]).sort();
+      const next = { ...calls, asOf: lastGood.asOf, firstDay: days[0], lastDay: days.at(-1), sourceSha256: digest(rawIndex), rows };
+      const changed = await candidate(CALLS, calls, next, next.asOf, next.sourceSha256, calls.derivation, "asOf", next.asOf);
+      if (changed) changes.push(changed);
+    }
+
+    // First implement means the first one in retained history, including runs before the rolling cohort.
+    const labels = Object.keys(byFleet) as (keyof typeof byFleet)[];
+    const daysSinceEpoch = Math.ceil(Date.parse(input.nowIso) / DAY) + 1;
+    const rawRecon = await node([RECON_SCRIPT, String(daysSinceEpoch), ...labels.map(label => `${label}=${input.ledgers[label]}`)], MERGE.name);
+    const recon = JSON.parse(rawRecon) as { asOf: string; sources: { label: string; files: number; newestTs: string }[] };
+    const missing = labels.filter(label => recon.sources?.some(source => source.label === label && source.files > 0 && source.newestTs) !== true);
+    if (missing.length > 0) throw new Error(`model-task-merge-rate: recon did not observe these ledgers: ${missing.join(", ")}`);
+    if (recon.asOf > merge.asOf) {
+      const span = Date.parse(merge.cohortEnd) - Date.parse(merge.cohortStart);
+      const end = Date.parse(recon.asOf.slice(0, 10)) - merge.settleDays * DAY;
+      const cohortStart = fixedClock(end - span).iso().slice(0, 10);
+      const cohortEnd = fixedClock(end).iso().slice(0, 10);
+      const prs: unknown[] = [];
+      for (const label of labels) {
+        const repo = byFleet[label];
+        const list = await node([MERGES_SCRIPT, `${cohortStart}T00:00:00Z`, repo], MERGE.name, await readToken(repo));
+        prs.push(...JSON.parse(list) as unknown[]);
+      }
+      const sourceSha256 = digest(rawRecon);
+      const options = { cohortStart, cohortEnd, sourceSha256, derivation: merge.derivation, consentAt: merge.consent.at };
+      const value = JSON.parse(await module(MERGE, "deriveModelTaskMergeRate",
+        [save("recon.json", rawRecon), save("merges.json", JSON.stringify(prs)), save("merge-options.json", JSON.stringify(options))],
+        `${MERGE.name} derivation`)) as PublishedMerge;
+      if (!isDeepStrictEqual(value.consent, merge.consent) || value.settleDays !== merge.settleDays || value.derivation !== merge.derivation) {
+        throw new Error("model-task-merge-rate: derivation changed the published consent, settlement or provenance");
+      }
+      const changed = await candidate(MERGE, merge, value, recon.asOf, sourceSha256, merge.derivation, "asOf", recon.asOf);
+      if (changed) changes.push(changed);
+    }
+    return changes;
+  };
+}
+
+const weekMarker = (week: string) => `<!-- field-trials-site-aggregates-week: ${week} -->`;
+
+async function publish(fetch: GhApiFetcher, week: string, changes: Candidate[], { baseSha, baseTree }: SiteBase,
+  scratch: string, open: ReturnType<typeof probeExistingPlanPr>): Promise<SiteAggregateOutcome> {
+  const refs = await fetch(["api", `${API}/git/matching-refs/heads/${BRANCH}`]) as { ref: string }[];
+  if (!Array.isArray(refs)) throw new Error("site branch lookup returned no ref list");
+  const title = `feat(field-trials): refresh weekly site aggregates for ${week}`;
+  const files = changes.map(change => artifactPath(change.artifact));
+  const body = [
+    weekMarker(week), "", "Regenerated from the fleet's recorded sources.", "",
+    ...changes.map(change => `- \`${artifactPath(change.artifact)}\` · source asOf \`${change.asOf}\` · source SHA-256 \`${change.sha256}\` · ${change.derivation}`),
+    "", "## Acceptance", "",
+    ...changes.flatMap(change => [
+      `- claim: ${artifactPath(change.artifact)} contains this pass's source timestamp or closed week`,
+      `  proof: grep: ${change.proof} in ${artifactPath(change.artifact)}`,
+    ]), "",
+  ].join("\n");
+  const post = async (path: string, object: unknown) => {
+    const input = join(scratch, "github-request.json");
+    writeFileSync(input, JSON.stringify(object), { mode: 0o600 });
+    const row = await fetch(["api", "--method", "POST", `${API}/${path}`, "--input", input]) as { sha?: string };
+    if (typeof row?.sha !== "string" || row.sha.length === 0) throw new Error(`${path} returned no SHA`);
+    return row.sha;
+  };
+  const tree = await post("git/trees", { base_tree: baseTree, tree: changes.map(({ artifact, content }) => ({
+    path: artifactPath(artifact), content, mode: "100644", type: "blob",
+  })) });
+  const sha = await post("git/commits", { message: title, tree, parents: [baseSha] });
+  const ref = `refs/heads/${BRANCH}`;
+  const refArgs = refs.some(row => row.ref === ref)
+    ? ["--method", "PATCH", `${API}/git/refs/heads/${BRANCH}`, "-F", "force=true"]
+    : ["--method", "POST", `${API}/git/refs`, "-f", `ref=${ref}`];
+  const updated = await fetch(["api", ...refArgs, "-f", `sha=${sha}`]) as { ref?: string; object?: { sha?: string } };
+  if (updated?.ref !== ref || updated.object?.sha !== sha) throw new Error("site branch write was not confirmed");
+  if (open) {
+    const row = await fetch(["api", "--method", "PATCH", `${API}/pulls/${open.prNumber}`, "-f", `title=${title}`, "-f", `body=${body}`]) as
+      { number?: number; body?: string; draft?: boolean; state?: string };
+    if (row?.number !== open.prNumber || row.body !== body || row.draft !== false || row.state !== "open") {
+      throw new Error("site PR update was not confirmed");
+    }
+    return { state: "staged", week, pr: "updated", prUrl: open.prUrl, files };
+  }
+  // The awaited POST is the request createPlanPrRest makes; it then reads its PR reference from that response.
+  const pr = { title, body, head: BRANCH, base: BASE };
+  const row = await fetch([...ratifyPrCreateRestArgs(OWNER, REPO, pr), "-F", "draft=false"]) as { body?: string; draft?: boolean; state?: string };
+  if (row?.body !== body || row.draft !== false || row.state !== "open") throw new Error("ready weekly site PR was not confirmed");
+  const created = createPlanPrRest(() => row, OWNER, REPO, pr);
+  return { state: "staged", week, pr: "opened", prUrl: created.prUrl, files };
+}
+
+export async function runSiteAggregateRefresh(input: SiteAggregateInput,
+  deps: Pick<PreflightFastDeps, "spawn"> & { fetch?: GhApiFetcher; cloneToken?: SiteCloneToken; siteUrl?: string; checkout?: SiteCheckout } = {},
+): Promise<SiteAggregateOutcome> {
+  const plan = planSiteAggregateRefresh(input);
+  if (!plan) return { state: "unchanged", week: input.completedWeek ?? "", reason: "already-staged" };
+  const { week, closedWeek } = plan;
+  const run: PreflightSpawn = deps.spawn ?? spawnSiteCommand;
+  const token = deps.cloneToken ?? appCloneToken();
+  let phase: "write-failed" | "refused" = "write-failed";
+  let scratch: string | undefined;
+  try {
+    const grant = await token(SITE);
+    if (!grant.ok) throw new Error(`site read token: ${grant.reason}`);
+    const read = deps.fetch ?? siteTokenFetch(grant.token);
+    // Include closed PRs for crash recovery after a merge but before the local week was saved.
+    const history = ratifyPrProbeRestArgs(OWNER, REPO, BRANCH)[1]!
+      .replace("state=open", `state=all&base=${BASE}&sort=updated&direction=desc&per_page=100`);
+    const rows = await read(["api", history]) as
+      { body?: string; draft?: boolean; state?: string; html_url?: string; number?: number }[];
+    if (!Array.isArray(rows)) throw new Error("site weekly PR lookup returned no PR list");
+    const openRows = rows.filter(row => row.state === "open");
+    if (openRows.length > 1) throw new Error("site weekly PR lookup is ambiguous");
+    const row = openRows[0];
+    if (row) {
+      if (!row.html_url || !Number.isSafeInteger(row.number)) throw new Error("site weekly PR lookup returned no PR reference");
+      if (row.draft !== false) throw new Error("site weekly PR is a draft");
+    }
+    if (rows.some(pr => pr.body?.split("\n").includes(weekMarker(week)))) return { state: "unchanged", week, reason: "already-staged" };
+    const open = probeExistingPlanPr(() => openRows, OWNER, REPO, BRANCH);
+    phase = "refused";
+    mkdirSync(input.checkoutRoot, { recursive: true, mode: 0o700 });
+    scratch = mkdtempSync(join(input.checkoutRoot, "weekly-"));
+    const dir = join(scratch, "site");
+    const base = await (deps.checkout ?? checkout)(dir, grant.token, deps.siteUrl ?? `https://github.com/${SITE}.git`);
+    const changes = await derivations(input, dir, scratch, run, token)(closedWeek);
+    if (changes.length === 0) return { state: "unchanged", week, reason: "no-changes" };
+    phase = "write-failed";
+    let write = deps.fetch;
+    if (!write) {
+      const permission = await appWriteProof()(SITE);
+      if (!permission.ok) throw new Error(`site write grant: ${permission.reason}`);
+      write = siteTokenFetch(permission.token);
+    }
+    return await publish(write, week, changes, base, scratch, open);
+  } catch (error) {
+    return { state: phase, week, reason: message(error) };
+  } finally {
+    if (scratch !== undefined) rmSync(scratch, { recursive: true, force: true });
+  }
+}
+
+/** The weekly pass's child entry (runWeeklySiteRefresh in field-trials-refresh.ts spawns this module):
+ *  argv is `<nowIso> <checkoutRoot> <core> <site> <console>`; the outcome is one JSON line on stdout and the
+ *  result is the child's exit code. It is the module's only entry: a column-0 `main` here would share the CLI's
+ *  name, and the loop and serve censuses walk by name, so they would read this child-only pass as on their path. */
+export async function runSiteAggregateRefreshMain(argv: readonly string[], deps: Pick<PreflightFastDeps, "spawn"> = {},
+  write: (line: string) => void = (line) => { process.stdout.write(line); }): Promise<number> {
+  try {
+    const [nowIso, checkoutRoot, core, site, consoleLedger] = argv;
+    if (!nowIso || !checkoutRoot || !core || !site || !consoleLedger) throw new Error("weekly site aggregates require checkout and ledger paths");
+    const outcome = await runSiteAggregateRefresh({
+      nowIso, snapshotOk: true, checkoutRoot, ledgers: { core, site, console: consoleLedger },
+    }, deps);
+    write(JSON.stringify(outcome) + "\n");
+    return 0;
+  } catch (error) {
+    process.stderr.write(`${message(error)}\n`);
+    return 1;
+  }
+}
+
+// diff-cov: process-boundary — the direct entry hands the tested entry's exit code to this process.
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  void runSiteAggregateRefreshMain(process.argv.slice(2)).then(code => { process.exitCode = code; });
+}

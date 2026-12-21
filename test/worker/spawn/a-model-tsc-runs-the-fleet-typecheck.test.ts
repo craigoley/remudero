@@ -195,3 +195,16 @@ test("W1-T9405: a failed atomic repoint cleans its temporary link and names an u
   assert.equal(realpathSync(missing.bin), missing.original);
   assert.ok(missing.rows.some(r => r.extra?.cleanup === true && String(r.extra?.error).includes("ENOENT")), "the real unlink failure is named, not reported as successful installation");
 });
+
+test("W1-T17587 criterion 1: a managed worktree cut with no node_modules writes no typecheck_entry_failed row", (t) => {
+  // A tree whose dependencies resolve nowhere (the shape every triage worktree has) carries no node_modules at the route.
+  const bare = managed(t);
+  const path = join(bare.root.dir, "worktrees", "no-modules");
+  mkdirSync(dirname(path), { recursive: true });
+  const rows: Array<{ step: string; extra?: Record<string, unknown> }> = [];
+  worktreeAdd(bare.repo, path, "no-modules", "origin/main", { typecheckInstallRoot: join(bare.root.dir, "install"),
+    resolveSource: () => undefined, log: (step, extra) => { rows.push({ step, extra }); } });
+  assert.equal(existsSync(join(path, "node_modules")), false, "positive control: the cut tree links no node_modules");
+  assert.deepEqual(rows.filter(r => r.step.startsWith("worktree.typecheck_entry")), [], "an absent install is not a failed route");
+  assert.equal(realpathSync(bare.bin), bare.original, "the shared install is untouched");
+});

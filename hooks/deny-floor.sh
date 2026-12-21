@@ -641,20 +641,26 @@ fi
 # 13) W1-T4915: hand-run coverage requires --enable-source-maps for TypeScript line attribution.
 # Check the program position per segment, after recognized prefixes. Script wrappers and prose
 # mentioning the flag are allowed.
-cov_segments() {  # stdin: a command -> one simple command per line; heredoc bodies and comments dropped
+cov_segments() {  # emits one simple command per line, with a unit separator between words
   awk '
-    function flush() { print seg; seg = "" }
-    BEGIN { q = ""; seg = ""; hd = 0 }
+    function space() { if (seg != "" && seg !~ /\037$/) seg = seg US }
+    function flush() { if (seg != "") print seg; seg = "" }
+    BEGIN { US = "\037"; q = ""; seg = ""; hd = 0 }
     {
       if (hd) { line = $0; if (hdtab) sub(/^\t+/, "", line); if (line == hdword) hd = 0; next }
       n = length($0); cont = 0; pend = 0
       for (i = 1; i <= n; i++) {
         c = substr($0, i, 1)
         if (q == "\047") { if (c == "\047") q = ""; seg = seg c; continue }
-        if (c == "\\") { if (i == n) { cont = 1; seg = seg " " } else { seg = seg c substr($0, i + 1, 1) }; i++; continue }
+        if (c == "\\") {
+          if (i == n) { cont = 1; if (q == "") space(); else seg = seg " " }
+          else seg = seg c substr($0, i + 1, 1)
+          i++; continue
+        }
         if (q == "\"") { if (c == "\"") q = ""; seg = seg c; continue }
         if (c == "\047" || c == "\"") { q = c; seg = seg c; continue }
-        if (c == "#" && (seg == "" || seg ~ /[ \t]$/)) break
+        if (c == "#" && (seg == "" || seg ~ /\037$/)) break
+        if (c == " " || c == "\t") { space(); continue }
         if (c == "<" && substr($0, i, 2) == "<<" && substr($0, i, 3) != "<<<") {
           j = i + 2; tab = 0
           if (substr($0, j, 1) == "-") { tab = 1; j++ }
@@ -676,34 +682,52 @@ cov_segments() {  # stdin: a command -> one simple command per line; heredoc bod
     }
     END { flush() }'
 }
+cov_find_program() {  # sets cov_program to the index after assignments and command wrappers
+  local word lock="" skip=0 duration=0
+  cov_program=0
+  for word in "$@"; do
+    word="${word//[\"\']/}"
+    cov_program=$((cov_program + 1))
+    if [ "$skip" -eq 1 ]; then skip=0; continue; fi
+    if [ -n "$lock" ]; then
+      case "$lock:$word" in
+        flock:-c|flock:--command|flock:--command=*) return 1 ;;
+        lockf:-[!-]*t|lockf:-t|flock:-[!-]*[wE]|flock:-[wE]|flock:--timeout|flock:--conflict-exit-code) skip=1 ;;
+        *:--) lock=""; skip=1 ;;  # the next word is the lock path, even if it starts with a dash
+        *:-*) ;;
+        *) lock="" ;;  # the lock path
+      esac
+      continue
+    fi
+    if [ "$duration" -eq 1 ]; then
+      case "$word" in -k|-s|--signal|--kill-after) skip=1; continue ;; -*) continue ;; esac
+      duration=0
+      continue
+    fi
+    case "$word" in
+      [A-Za-z_]*=*|do|then|else|elif|if|while|until|"!"|"{"|time|nohup|exec|command|env|nice) ;;
+      timeout) duration=1 ;;
+      lockf|*/lockf|flock|*/flock) lock="${word##*/}" ;;
+      function|-n|-u|-C|-S) skip=1 ;;
+      -*) ;;
+      *) cov_program=$((cov_program - 1)); return 0 ;;
+    esac
+  done
+  return 1
+}
 case "$cmd" in *--experimental-test-coverage*) cov_scan=1 ;; *) cov_scan=0 ;; esac
 if [ "$cov_scan" -eq 1 ]; then
   cov_sm=0
-  while IFS= read -r cov_seg; do
+  while IFS=$'\037' read -r -a cov_words; do
+    cov_seg="${cov_words[*]}"
     case "$cov_seg" in *NODE_OPTIONS=*--enable-source-maps*) cov_sm=1 ;; esac
-    cov_state=pre cov_skip=0 cov_dur=0 cov_flag=0
-    set -f
-    for cov_tok in $cov_seg; do
-      if [ "$cov_state" = pre ]; then
-        if [ "$cov_skip" -gt 0 ]; then cov_skip=$((cov_skip - 1)); continue; fi
-        if [ "$cov_dur" -eq 1 ]; then
-          case "$cov_tok" in -k|-s|--signal|--kill-after) cov_skip=1; continue ;; -*) continue ;; esac
-          cov_dur=0; continue
-        fi
-        case "$cov_tok" in
-          [A-Za-z_]*=*|do|then|else|elif|if|while|until|"!"|"{"|time|nohup|exec|command|env|nice) continue ;;
-          timeout) cov_dur=1 ;;
-          -n|-u|-C|-S) cov_skip=1 ;;
-          -*) ;;
-          node|*/node|nodejs) cov_state=node ;;
-          *) break ;;
-        esac
-      elif [ "$cov_tok" = "--experimental-test-coverage" ]; then
-        cov_flag=1
-      fi
+    cov_find_program "${cov_words[@]}" || continue
+    case "${cov_words[$cov_program]}" in node|*/node|nodejs) ;; *) continue ;; esac
+    cov_flag=0
+    for cov_tok in "${cov_words[@]:cov_program+1}"; do
+      [ "$cov_tok" = "--experimental-test-coverage" ] && cov_flag=1
     done
-    set +f
-    [ "$cov_state" = node ] && [ "$cov_flag" -eq 1 ] || continue
+    [ "$cov_flag" -eq 1 ] || continue
     case "$cov_seg" in *--enable-source-maps*) continue ;; esac
     [ "$cov_sm" -eq 1 ] && continue
     deny "a coverage run without --enable-source-maps (W1-T4915) — its \`DA:\` lines are located against the tsx-transpiled JS, so every changed line reads uncovered. Run \`npm run diff-coverage:local -- <test files>\`, which spawns CI's own invocation (flags read out of ci.yml)"
@@ -717,28 +741,22 @@ pl_has_preload() { case "$1" in *test/setup/tmp-hygiene.ts) return 0 ;; esac; re
 case "$cmd" in *node*--test*) pl_scan=1 ;; *) pl_scan=0 ;; esac
 if [ "$pl_scan" -eq 1 ]; then
   pl_dir="${hook_cwd%/}" pl_env=0
-  while IFS= read -r pl_seg; do
+  pl_variable='^"?\$(\{[^}]+\}|[A-Za-z_][A-Za-z_0-9]*|[0-9@*])"?$'
+  pl_redirect='^([0-9]*[<>]+|&>{1,2})$'
+  while IFS=$'\037' read -r -a cov_words; do
+    pl_seg="${cov_words[*]}"
     case "$pl_seg" in *NODE_OPTIONS=*test/setup/tmp-hygiene.ts*) pl_env=1 ;; esac
-    pl_state=pre pl_skip=0 pl_dur=0 pl_test=0 pl_names=0 pl_pre=0 pl_val=0 pl_cd=0
-    set -f
-    for pl_tok in $pl_seg; do
+    cov_find_program "${cov_words[@]}" || continue
+    pl_t="${cov_words[$cov_program]}"
+    case "${pl_t//[\"\']/}" in
+      cd) pl_state=cd ;;
+      node|*/node|nodejs) pl_state=node ;;
+      *) continue ;;
+    esac
+    pl_skip=0 pl_test=0 pl_names=0 pl_pre=0 pl_val=0 pl_cd=0 pl_script=0
+    for pl_tok in "${cov_words[@]:cov_program+1}"; do
       pl_t="${pl_tok//[\"\']/}"
-      if [ "$pl_state" = pre ]; then
-        if [ "$pl_skip" -gt 0 ]; then pl_skip=$((pl_skip - 1)); continue; fi
-        if [ "$pl_dur" -eq 1 ]; then
-          case "$pl_t" in -k|-s|--signal|--kill-after) pl_skip=1; continue ;; -*) continue ;; esac
-          pl_dur=0; continue
-        fi
-        case "$pl_t" in
-          [A-Za-z_]*=*|do|then|else|elif|if|while|until|"!"|"{"|time|nohup|exec|command|env|nice) continue ;;
-          timeout) pl_dur=1 ;;
-          -n|-u|-C|-S) pl_skip=1 ;;
-          -*) ;;
-          cd) pl_state=cd ;;
-          node|*/node|nodejs) pl_state=node ;;
-          *) break ;;
-        esac
-      elif [ "$pl_state" = cd ]; then
+      if [ "$pl_state" = cd ]; then
         case "$pl_t" in -L|-P|-e|-@) continue ;; esac
         pl_cd=1
         case "$pl_t" in
@@ -761,14 +779,20 @@ if [ "$pl_scan" -eq 1 ]; then
           --import=*) pl_has_preload "${pl_t#--import=}" && pl_pre=1 ;;
           --require|-r|--loader|--experimental-loader|--test-reporter|--test-reporter-destination|\
           --test-name-pattern|--test-skip-pattern|--test-concurrency|--test-shard|--test-timeout|\
-          --test-coverage-include|--test-coverage-exclude|--env-file|--conditions|-C) pl_skip=1 ;;
+          --test-coverage-include|--test-coverage-exclude|--test-coverage-lines|--test-coverage-branches|\
+          --test-coverage-functions|--test-global-setup|--test-rerun-failures|--test-random-seed|\
+          --test-isolation|--experimental-test-isolation|--env-file|--env-file-if-exists|--conditions|-C) pl_skip=1 ;;
           -*) ;;
+          [0-9]*[\>\<]|[\>\<]*) [[ "$pl_t" =~ $pl_redirect ]] && pl_skip=1 ;;
           *\>*|*\<*) ;;
-          test/*|./test/*|*/test/*) pl_names=1 ;;
+          test/*|./test/*|*/test/*) pl_names=1; [ "$pl_test" -eq 1 ] || pl_script=1 ;;
+          *)
+            if [ "$pl_test" -eq 0 ]; then pl_script=1
+            elif [ "$pl_script" -eq 0 ] && [[ "$pl_tok" =~ $pl_variable ]]; then pl_names=1
+            fi ;;
         esac
       fi
     done
-    set +f
     [ "$pl_state" = cd ] && [ "$pl_cd" -eq 0 ] && pl_dir="$HOME"
     [ "$pl_state" = node ] && [ "$pl_test" -eq 1 ] && [ "$pl_names" -eq 1 ] || continue
     [ "$pl_pre" -eq 1 ] || [ "$pl_env" -eq 1 ] && continue

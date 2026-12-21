@@ -345,9 +345,12 @@ export interface WorkerResult {
   /** W1-T5629: Codex NOTIONAL price (`codexNotionalCostUsd`), never billed or in costUsd; absent without a Codex price row. */
   notionalCostUsd?: number;
   /** SDK num_turns on success AND error; feeds mounts.yaml calibration (W1-T5), never zeroed for failure.
+   * Check numTurnsAbsent before treating the numeric fallback of 0 as an observed count.
    * TRAP: Options.maxTurns uses different units (failures at cap+1, success at 17 with cap 8).
    * Judge only with the same row's {@link maxTurns} (W1-T303; docs/forensics/worker.md). */
   numTurns: number;
+  /** True when the SDK stream supplied no finite num_turns; omitted by other providers and legacy fixtures. */
+  numTurnsAbsent?: boolean;
   /** Configured maxTurns INPUT, beside numTurns, never replacing it or read from the envelope.
    * Undefined without a cap; moving mounts.yaml cannot explain old rows (RECON_MAX_TURNS moved 8 -> 20; W1-T303). */
   maxTurns?: number;
@@ -776,6 +779,7 @@ export function workerLedgerFields(r: WorkerResult): {
   compaction_configured: boolean;
   compaction_failures: CompactionFailure[];
   max_turns?: number;
+  num_turns_absent?: true;
   stderr_excerpt?: string;
   lost_grants?: string[];
   egress_unenforced?: string;
@@ -848,6 +852,7 @@ export function workerLedgerFields(r: WorkerResult): {
     ...(r.notionalCostUsd === undefined ? {} : { notional_cost_usd: r.notionalCostUsd }),
     billing_mode: r.provider === "cash" ? "api" : billingMode(r.childEnvKeys),
     max_turns: r.maxTurns,
+    ...(r.numTurnsAbsent ? { num_turns_absent: true as const } : {}),
     // Verbatim WorkerResult.accountLabel NAME, never a credential; undefined if unresolved (W1-T268).
     account_label: r.accountLabel,
     // Refusal outranks subtype: SDK writes success before throwing; the old ternary called both arms success.
@@ -4834,6 +4839,7 @@ export async function collectWorkerResult(
   let costUsd = 0;
   let sdkReportedUsageRatedUsd: number | undefined;
   let numTurns = 0;
+  let numTurnsAbsent = true;
   // Independently counted, mid-flight approximation of "turns": one increment per raw assistant message, reported on EVERY
   // observer call including heartbeats, which carry the count without incrementing it. Never asserted to equal the terminal
   // envelope's `numTurns` above (W1-T2557).
@@ -5018,7 +5024,13 @@ export async function collectWorkerResult(
         costUsd = r.total_cost_usd;
         if (typeof r.total_cost_usd === "number" && Number.isFinite(r.total_cost_usd) && r.total_cost_usd >= 0)
           sdkReportedUsageRatedUsd = r.total_cost_usd;
-        numTurns = typeof r.num_turns === "number" ? r.num_turns : 0;
+        if (typeof r.num_turns === "number" && Number.isFinite(r.num_turns)) {
+          numTurns = r.num_turns;
+          numTurnsAbsent = false;
+        } else {
+          numTurns = 0;
+          numTurnsAbsent = true;
+        }
         if (typeof r.stop_reason === "string" && r.stop_reason.length > 0) envelopeStopReason = r.stop_reason;
         permissionDenials = r.permission_denials ?? [];
         tokens = {
@@ -5107,6 +5119,7 @@ export async function collectWorkerResult(
     costUsd,
     ...(sdkReportedUsageRatedUsd === undefined ? {} : { sdkReportedUsageRatedUsd }),
     numTurns,
+    numTurnsAbsent,
     maxTurns: opts.maxTurns,
     text,
     blocks: retainedBlocks.chunks,
@@ -7360,7 +7373,8 @@ function routeFleetTscEntry(repoDir: string, worktreePath: string, deps: Worktre
   let temporary: string | undefined;
   try {
     const source = join(worktreePath, "node_modules");
-    if (!lstatSync(source).isSymbolicLink()) return;
+    const linked = lstatSync(source, { throwIfNoEntry: false });
+    if (linked === undefined || !linked.isSymbolicLink()) return;
     const modules = realpathSync(source), owner = dirname(modules), root = realpathSync(fleetRoot);
     if (owner !== root && !owner.startsWith(root + sep)) return;
     const harnessModules = realpathSync(join(deps.typecheckInstallRoot ?? installRootDir(), "node_modules"));
@@ -8512,7 +8526,7 @@ function* worktreeReapPass(
   const branchIsLiveUpstream = opts.branchIsLiveUpstream ?? defaultBranchIsLiveUpstream;
   const newestActivity = opts.newestActivity ?? ((d: string) => newestActivityMs(d));
   const processCwdCensus = opts.processCwdCensus
-    ?? ((path: string) => readBoundedProcessCwdCensus(path, { skipNamespaceInit: true }));
+    ?? ((path: string) => readBoundedProcessCwdCensus(path, { skipNamespaceInit: true, readOwnPidNs: () => ownPidNs }));
   const dryRun = opts.dryRun ?? false;
   const reaped: string[] = [];
   const reapedLocks: string[] = [];

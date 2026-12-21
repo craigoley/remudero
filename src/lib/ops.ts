@@ -3,12 +3,14 @@ import { createHash } from "node:crypto";
 import { fixedClock } from "./clock.js";
 import { createGhCallPacer, ghExec, ghTextAsync, paceGhEntry } from "./github-transport.js";
 import { join } from "node:path";
+import { parse as parseYaml } from "yaml";
 import { appendLedger } from "./ledger.js";
 import { escalate, NEEDS_HUMAN_LABEL, splitConcatenatedJsonPages, type Escalation, type IssueGateway } from "./escalate.js";
 import type { LandFeedbackOpts } from "./feedback-landing.js";
 import { classifyGhFailure, isGhRateLimitError, readLedgerLines } from "./status.js";
 import { feedbackCaptured, feedbackDir, setFeedbackStatus, stageFeedbackCapture, type FeedbackEntry, type FeedbackOrigin } from "./feedback.js";
 import { isTestRunner } from "./live-write-guard.js";
+import { resolveRepoLayout } from "./repo-layout.js";
 
 /**
  * Alert intake v0+v1 (W1-T55 / W1-T56, MASTER-PLAN §5D lane 2, §7B).
@@ -26,12 +28,10 @@ import { isTestRunner } from "./live-write-guard.js";
  * v1 (W1-T56, §7B): "an alert is MACHINE-ORIGIN FEEDBACK — it flows through
  * the §7B inbox, not a parallel loop." SURFACING (v0) becomes ACTING — the
  * SAME poll that already fetches every open alert now ALSO writes a
- * `plan/feedback/<id>.yaml` entry (origin: `alert#<source>-<id>`, ANY
- * severity, not just critical/high) for each open alert not already
- * captured, so `rmd triage` (W1-T41) can ground it and propose a corrective
- * task citing the alert id. One fetch drives both effects (escalate the
- * criticals, capture everything) — deliberately
- * NOT a second poller re-hitting the same three `gh api` endpoints.
+ * `plan/feedback/<id>.yaml` entry (origin: `alert#<source>-<id>`) for each
+ * uncaptured open alert eligible under the repository's capture policy.
+ * `rmd triage` (W1-T41) can then ground it and propose a corrective task
+ * citing the alert id. One fetch drives escalation, capture, and the digest.
  *
  * SCOPE FENCE (P20, MASTER-PLAN.md:466 — "the alert loop reviews and triages
  * but never fixes without a human per alert"): this module only reads GitHub,
@@ -61,7 +61,8 @@ import { isTestRunner } from "./live-write-guard.js";
 export type AlertSource = "code-scanning" | "dependabot" | "secret-scanning";
 
 /** low < medium < high < critical, the same total order risk-score.ts's RiskBand uses. */
-export type AlertSeverity = "critical" | "high" | "medium" | "low" | "unknown";
+const ALERT_SEVERITIES = ["critical", "high", "medium", "low", "unknown"] as const;
+export type AlertSeverity = typeof ALERT_SEVERITIES[number];
 
 export const ALERT_SOURCES: readonly AlertSource[] = ["code-scanning", "dependabot", "secret-scanning"];
 
@@ -445,7 +446,7 @@ export function renderAlertsSummary(s: AlertsPollSummary): string {
   return ALERT_SOURCES.map((src) => {
     const b = s.bySource[src];
     if (b.total === 0) return `${src} (none open)`;
-    const bands = (["critical", "high", "medium", "low", "unknown"] as const)
+    const bands = ALERT_SEVERITIES
       .filter((sev) => b.counts[sev] > 0)
       .map((sev) => `${b.counts[sev]} ${sev}`)
       .join(", ");
@@ -683,16 +684,34 @@ export interface OpsPollResult {
   escalated: Array<{ alert: RawAlert; issueUrl: string }>;
   /**
    * `plan/feedback/` entries created this poll (origin: `alert#<source>-<id>`), ONE per open
-   * alert not already captured, ANY severity — W1-T56. Always `[]` under --dry-run.
+   * alert eligible under the capture policy and not already captured. Always `[]` under --dry-run.
    */
   feedbackCreated: FeedbackEntry[];
+}
+
+function loadFeedbackCaptureSeverities(root: string): ReadonlySet<AlertSeverity> | undefined {
+  try {
+    const path = resolveRepoLayout(root).alertPolicy;
+    if (!existsSync(path)) return undefined;
+    const policy = parseYaml(readFileSync(path, "utf8")) as { feedback_capture_severities?: unknown } | null;
+    const severities = policy?.feedback_capture_severities;
+    if (Array.isArray(severities) && severities.every(
+      (severity: unknown): severity is AlertSeverity => ALERT_SEVERITIES.some((known) => known === severity),
+    )) {
+      return new Set(severities);
+    }
+    return undefined;
+  } catch (error) {
+    console.warn("ops: could not load alert feedback capture policy; capturing every severity", error);
+    return undefined;
+  }
 }
 
 /**
  * Fetch all three alert sources for `owner/repo`, fold them into the digest block, escalate
  * every NEW critical/high alert exactly once (v0, W1-T55), and capture a `plan/feedback/` entry
- * (origin: `alert#<source>-<id>`) for every open alert not already captured, ANY severity (v1,
- * W1-T56) — one `rmd triage` inbox for the whole alert stream, not just the escalated slice.
+ * (origin: `alert#<source>-<id>`) for every uncaptured open alert eligible under the capture
+ * policy. A missing or invalid capture list allows every severity (v1, W1-T56).
  * Ledgers ONE `ops.alerts_polled` line (digest.ts reads the latest such line inside its window)
  * carrying the full {@link AlertsPollSummary} plus counts of both effects — skipped under
  * `dryRun`, matching sweep.ts's "a preview must leave no trace" discipline (a real poll
@@ -736,7 +755,9 @@ export async function pollAlerts(owner: string, repo: string, deps: OpsPollDeps)
       escalated.push({ alert, issueUrl });
     }
     await retireAlertEscalations(owner, repo, deps, lines, open, readFailures);
+    const captureSeverities = loadFeedbackCaptureSeverities(deps.root);
     for (const alert of open) {
+      if (captureSeverities && !captureSeverities.has(alert.severity)) continue;
       const id = alertFeedbackId(owner, repo, alert);
       if (feedbackCaptured(deps.root, id, deps.landingStateRoot)) continue;
       const capture = { id, raw: renderAlertRaw(owner, repo, alert), origin: `alert#${alertOriginId(alert)}` as const };

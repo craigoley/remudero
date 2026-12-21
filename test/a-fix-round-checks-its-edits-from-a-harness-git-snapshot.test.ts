@@ -131,7 +131,7 @@ test("test/a-fix-round-checks-its-edits-from-a-harness-git-snapshot.test.ts: no 
   const reachArgs = ["--test", "--test-reporter=tap", "--import", "tsx"];
   const clean = run(REACH, reachArgs, f.env);
   assert.equal(clean.status, 0, clean.text);
-  assert.match(clean.text, /^# tests 6$/m);
+  assert.match(clean.text, /^# tests 10$/m);
   writeFileSync(join(f.root, "test/new.test.ts"), IMPORT_CLI);
   const refused = run(REACH, reachArgs, f.env);
   assert.equal(refused.status, 1, refused.text);
