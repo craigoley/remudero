@@ -1,5 +1,6 @@
 import { join } from "node:path";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { hostWorktreeGit } from "./worktree-git.js";
 import { globalArtifactPath, userOverallLearningsHome, type Config } from "./config.js";
 import { DEFAULT_KNOWLEDGE_BUDGET_CHARS, loadLayeredLearningsForTaskFiles, projectLearningsHome, selectLearnings,
   entryBudgetWeight, learningIdRecord, observeLearningSourceChanges, renderMatchedLearnings, type LearningEntry } from "./learnings.js";
@@ -157,8 +158,13 @@ export function summarizeFixLearningsInjection(rows: readonly Row[], nowMs: numb
       : "per-arm floor unreachable within 28 days at observed match rate" };
 }
 
-function registerProtocol(stateDir: string, nowMs: number): EvalCardTrial {
-  const path = join(stateDir, "fix-learnings-protocol.json");
+function fixLearningsProtocolPath(worktreePath: string): string {
+  const gitDir = hostWorktreeGit(worktreePath, ["rev-parse", "--path-format=absolute", "--git-common-dir"]).trim();
+  return join(gitDir, "fix-learnings-protocol.json");
+}
+
+function registerProtocol(stateDir: string, nowMs: number, protocolPath?: string): EvalCardTrial {
+  const path = protocolPath ?? join(stateDir, "fix-learnings-protocol.json");
   const trial: EvalCardTrial = { trialId: EPOCH, kind: "ab", protocolText: PROTOCOL_TEXT,
     preRegisteredAt: fixedClock(nowMs).iso(), registeredProtocolHash: protocolHash(PROTOCOL_TEXT),
     estimand: ESTIMAND, randomizationUnit: "task", plannedAllocation: { offered: 0.75, withheld: 0.25 },
@@ -214,7 +220,7 @@ function harmReason(rows: readonly Row[], hash: string): string | undefined {
 
 /** The fix lane consumes this decision and records precisely the selection it rendered. */
 export async function fixLearningsInjection(input: MatchInput & {
-  taskId: string; worktreePath: string; skillsPart: string; rows?: readonly Row[]; nowMs?: number;
+  taskId: string; worktreePath: string; skillsPart: string; rows?: readonly Row[]; nowMs?: number; protocolInGitMetadata?: boolean;
 }) {
   const nowMs = input.nowMs ?? systemClock.now();
   const budget = Math.max(0, DEFAULT_KNOWLEDGE_BUDGET_CHARS - input.skillsPart.length);
@@ -228,7 +234,8 @@ export async function fixLearningsInjection(input: MatchInput & {
   let reason: string;
   try {
     const stateDir = join(input.config.root, "state");
-    const trial = registerProtocol(stateDir, nowMs);
+    const protocolPath = input.protocolInGitMetadata ? fixLearningsProtocolPath(input.worktreePath) : undefined;
+    const trial = registerProtocol(stateDir, nowMs, protocolPath);
     hash = trial.registeredProtocolHash!;
     preRegisteredAt = trial.preRegisteredAt;
     const history = input.rows === undefined

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { chmodSync, mkdirSync, readFileSync, rmdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, rmdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { stringify } from "yaml";
@@ -208,6 +208,9 @@ test("the production fix lane delivers the selected facts after skills and recor
   writeFileSync(join(skillsDir, skillName, "SKILL.md"),
     `---\nname: ${skillName}\ndescription: inspect schemas\napplies-to: fix\n---\nInspect the current schema.\n`);
   const rows = [...f.input.rows];
+  mkdirSync(join(f.repo.dir, "state"), { recursive: true });
+  writeFileSync(join(f.repo.dir, "state", "ledger.ndjson"), rows.map(row => JSON.stringify(row)).join("\n") + "\n");
+  await fixLearningsInjection({ ...f.input, nowMs: f.now - 2000, protocolInGitMetadata: true });
   const mount = { model: "sonnet", effort: "medium" as const, maxTurns: 20, contextBudget: 120000 };
   const head = f.repo.git("rev-parse", "HEAD");
   const pushed = "b".repeat(40);
@@ -272,13 +275,11 @@ test("unreadable registration, incomplete history and an unreadable harm latch w
   assert.equal(missingRoot.fields.injection_enabled, false);
   assert.match(missingRoot.fields.injection_reason, /injection unavailable:/);
   const state = join(locked.repo.dir, "state");
-  mkdirSync(state);
-  chmodSync(state, 0o500);
-  try {
-    const refused = await fixLearningsInjection(locked.input);
-    assert.equal(refused.fields.injection_enabled, false);
-    assert.match(refused.fields.injection_reason, /injection unavailable:.*EACCES/);
-  } finally { chmodSync(state, 0o700); }
+  mkdirSync(state, { recursive: true });
+  symlinkSync("/proc/kcore", join(state, "fix-learnings-protocol.json"));
+  const refused = await fixLearningsInjection(locked.input);
+  assert.equal(refused.fields.injection_enabled, false);
+  assert.match(refused.fields.injection_reason, /injection unavailable:.*EACCES/);
   const torn = fixture(t);
   await torn.prepare();
   writeFileSync(join(torn.repo.dir, "state", "ledger.ndjson"), '{"step":"fix.learnings_shadow"\n');

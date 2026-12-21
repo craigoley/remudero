@@ -6013,7 +6013,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     const fixSkillsPart = renderSkillsPart(fixSkillSelection.selected);
     const fixLearnings = await fixLearningsInjection({ taskId: opts.taskId, config: opts.config,
       repo: opts.reviewBase.repo, failures: priorCiFailures ?? [], review: evidence.review,
-      worktreePath: opts.worktreePath, skillsPart: fixSkillsPart });
+      worktreePath: opts.worktreePath, skillsPart: fixSkillsPart, protocolInGitMetadata: true });
     const prompt = [
       renderFixPrompt({
         harnessCommits: fixHarnessOwnsGit,
