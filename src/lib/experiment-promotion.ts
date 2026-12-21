@@ -806,12 +806,15 @@ export function fixPromptLessonObservations(
   const done = new Map<string, Record<string, unknown>>();
   const outcomes = new Map<string, Record<string, unknown>>();
   const refused = new Set<string>();
-  const assignments: Array<{ at: string; round: string; task: string }> = [];
+  const assignments: Array<{ at: number; round: string; task: string }> = [];
   const { promotion } = lesson;
+  const createdAt = Date.parse(promotion.createdAt);
+  const expiresAt = Date.parse(promotion.expiresAt);
+  const observedAt = Date.parse(now);
   for (const row of records) {
-    if (typeof row.round_id !== "string" || !iso(row.ts)) continue;
-    const at = new Date(row.ts).toISOString();
-    if (at <= promotion.createdAt || at > now || at >= promotion.expiresAt) continue;
+    if (typeof row.round_id !== "string" || typeof row.ts !== "string") continue;
+    const at = Date.parse(row.ts);
+    if (!Number.isFinite(at) || at <= createdAt || at > observedAt || at >= expiresAt) continue;
     const round = row.round_id;
     if (row.step === "fix.done" && typeof row.selected_model === "string") done.set(round, row);
     if (row.step === "fix.learnings_outcome") outcomes.set(round, row);
@@ -822,7 +825,7 @@ export function fixPromptLessonObservations(
   }
   const seen = new Set<string>();
   const counts = { control: { total: 0, green: 0, refused: 0 }, lesson: { total: 0, green: 0, refused: 0 } };
-  for (const { round, task } of assignments.sort((a, b) => a.at.localeCompare(b.at))) {
+  for (const { round, task } of assignments.sort((a, b) => a.at - b.at)) {
     const completion = done.get(round);
     const observed = outcomes.get(round);
     const pushed = completion?.pushed_head_sha;
