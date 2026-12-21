@@ -13751,3 +13751,5 @@
 # (plan/tasks.d/W1-T3764-*.yaml) is already `retirement: closed`; #6029 made the control accept
 # /^(?:hooks\/pre-push:)?1:#!\/bin\/sh$/m and test/a-proof-can-name-an-extensionless-file.test.ts
 # passes (6/6) on main. Nothing left to change; W1-T5973 (scope update) is therefore moot.
+# followup-locate-result: No remudero ref holds the W1-T15591 task record. remudero-ops/main added it in 68c3235c854012c2a1183d8b1edca7c838752f42.
+# followup-locate-refs: Searched origin/main at 937280d979262d41fd73e649248277c948774cd5 and the history of all local and origin-advertised refs for the shard path and task ID in plan/tasks.yaml and plan/tasks.d.
