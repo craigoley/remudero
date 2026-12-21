@@ -484,6 +484,7 @@ import {
   holdTaskForRefusal,
   activeNewPathScopeRefusal,
   commentOnlyStaleProofCandidates,
+  STALE_PROOF_AMENDMENT_STEP,
   newPathScopeRefusalCandidates,
   noPrVerdictRowsFromLedger,
   readTaskShard,
@@ -7276,7 +7277,8 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
         const why = preflightRefused.get(c.runId) ??
           (outcome === "text_drift" ? "the record no longer holds that proof on exactly one line" :
             outcome === "no_shard" ? "the task's record was not found" : undefined);
-        if (!c.proofReplacement || why === undefined) continue;
+        // W1-T17657: the triage's own replacement already has an issue, which its declined receipt leaves open.
+        if (!c.proofReplacement?.commentOnly || why === undefined) continue;
         await tryEscalateAsync(unwrittenStaleProofEscalation(c.taskId, c.runId, c.proofReplacement, why),
           { issues: openEscalationIssues, ledgerPath, runId });
       }
@@ -42148,8 +42150,9 @@ export const ESCALATION_TRIAGE_HISTORY_SLICE: EscalationTriageSlice = {
 export const ESCALATION_TRIAGE_EVIDENCE_SLICE: EscalationTriageSlice = {
   holder: "run-task.escalation-triage-evidence",
   sharedSnapshot: true,
+  // W1-T17657: the opener's verified proof proposal, which the plan_amendment_pr action writes as a replacement.
   steps: ["fix.dispatch", "escalation.auto_resolve_attempted", ...ESCALATION_TRIAGE_BIRTH_STEPS, "panel.escalation_marked_handled",
-    UNSTICK_ANSWERED_STEP],
+    UNSTICK_ANSWERED_STEP, STALE_PROOF_AMENDMENT_STEP],
 };
 
 /**
