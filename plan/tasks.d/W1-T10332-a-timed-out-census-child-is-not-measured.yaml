@@ -45,6 +45,8 @@
     harness check. Swept origin/main plan/tasks.d and every open PR head's plan tree for fixCensusSnapshotSteps,
     census_check and the reach-suite path: no shard covers it.
   design: |
+    NO-INVARIANTS: this record is merged and only its wording changes; the kept behaviour, that a census child that runs and
+       fails still refuses, is acceptance claim 3.
     1. In `fixCensusSnapshotSteps`, a child killed by its bound is a TIMEOUT only when its result carries the
        bound's timeout error: `LoopBoundedChildTimeout` on the async runner or an error with code `ETIMEDOUT` on
        the sync runner, as checked by `timedOut()`. a bare signal is not a timeout: without a timeout error, a
