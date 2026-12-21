@@ -3503,6 +3503,16 @@ higher-thinking mount than the coding agents; relative, config-validated, flywhe
   The forensics page and this plan are unchanged between those two trees;
   W1-T17219's three grep proofs resolve on both, but they do not prove this
   task's ledger-row retrieval criterion.
+  Rechecking review head `15400c10eb43558bece70e6c9a23d7c7dcf4ad1c`
+  confirms that the retrieval proof is absent. The supplied NDJSON remains
+  exactly zero bytes; its receipt still reports zero rows and `newestTs: null`.
+  The historical page's attribution inputs have steps
+  `sweep.fix.dispatch_failed`, `deploy.ok` and `deploy.unhealthy_rollback`,
+  which the supplied two-step selection does not include. Thus this selection
+  cannot independently verify the published attribution, even within its window.
+  Catalog retrieval and a test of an empty extraction would not establish that
+  contract and permitted failure ledger rows were retrieved. Acceptance remains
+  blocked on permitted row data; adding the proof title alone would not resolve it.
 
 - **t16698-search-keys (W1-T17538).** On 2026-12-20, a search for the
   `id: W1-T16698` declaration and shard filenames containing `W1-T16698`
