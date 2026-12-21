@@ -3501,6 +3501,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     opts.failedApproaches?.length ? `Approaches that did not work (earlier rounds on this criterion):\n${opts.failedApproaches.map(a => `- ${a}`).join("\n")}` : undefined,
     needsDesignNote,
     scopeCorrection?.note,
+    untouchedInstrumentNote,
   ].filter(Boolean).join("\n\n") || undefined;
   // W1-T3579: computed ONCE, from the live task this rung was dispatched against — never
   // recomputed per round (a task's own contract cannot change mid-rung; only a FRESH `runFixRung`
@@ -3581,6 +3582,8 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
   let needsDesignRefunds = 0;
   let needsDesignNote: string | undefined;
   let scopeCorrection: { paths: string[]; note: string } | undefined;
+  // W1-T17641: an instrument scope request whose round never edited the path is retried once with this note, not escalated.
+  let untouchedInstrumentNote: string | undefined;
   const roundDeclaredFiles = () => scopeCorrection
     ? [...new Set([...(opts.task.files ?? []), ...scopeCorrection.paths])] : opts.task.files;
   const branchClaimLost = (): FixRungOutcome | undefined => {
@@ -7801,6 +7804,17 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         return { reason, issueUrl };
       };
       const finishScopeRound = () => logFixDone(landing?.landed ? landing.remoteHead ?? expectedHeadShaForPush : undefined, undefined, landing);
+      // W1-T17641: a request for an instrument the round never edited has nothing to escalate. It runs once more with a
+      // note; it grants nothing, and a second untouched request or any real instrument edit escalates as before.
+      if (workflowPaths.length === 0 && instrumentPaths.length > 0 && staleRemoval === undefined &&
+          untouchedInstrumentNote === undefined && roundStartSha !== undefined &&
+          await instrumentPathsUntouched(opts.worktreePath, roundStartSha, instrumentPaths, deps.scopeAmendmentGit)) {
+        untouchedInstrumentNote = untouchedInstrumentRetryNote(instrumentPaths);
+        deps.log("fix.scope_amendment", { outcome: "instrument-untouched-retry", paths: instrumentPaths,
+          head_sha: priorHeadSha, pr_number: prNumber, round_id: roundId });
+        logFixDone(undefined, "instrument_untouched_retry");
+        continue;
+      }
       if (workflowPaths.length > 0 || instrumentPaths.length > 0 || unfiledScope) {
         const scopeKind = workflowPaths.length > 0 ? "workflow" : instrumentPaths.length > 0 ? "instrument" : "unfiled";
         const repairedHead = await pushScopeRepair();
@@ -9043,4 +9057,25 @@ export async function fixCommand(
   }
   console.error(`### rmd fix — PR #${prNumber} is not fixable: ${reason}. No spawn.`);
   return 1;
+}
+
+/** W1-T17641: the note for the one retry of an instrument scope request whose round left the path unedited. */
+export function untouchedInstrumentRetryNote(paths: readonly string[]): string {
+  return `The last round asked for scope on ${paths.join(", ")} but did not edit ${paths.length === 1 ? "it" : "them"}. ` +
+    "Fix this head without that path, or make the edit, leave it saved and uncommitted, and report " +
+    `FIX_OUTCOME: NEEDS_SCOPE ${paths.join(",")} again.`;
+}
+
+/** W1-T17641: true only when the worktree (commits since the round started, edits and new files) leaves every path as it
+ *  was. An unreadable worktree is not untouched: the caller escalates exactly as before. */
+export async function instrumentPathsUntouched(worktree: string, roundStartSha: string, paths: readonly string[],
+  git: (cwd: string, args: string[], options?: { maxBuffer?: number }) => Promise<string> = hostWorktreeGitAsync): Promise<boolean> {
+  try {
+    const changed = await git(worktree, ["diff", "--name-only", "--no-renames", "-z", roundStartSha, "--", ...paths], { maxBuffer: 1 << 26 });
+    const added = await git(worktree, ["ls-files", "--others", "--exclude-standard", "-z", "--", ...paths], { maxBuffer: 1 << 26 });
+    return `${changed}${added}`.split("\0").every((path) => path === "");
+  } catch {
+    // An unread worktree proves nothing about the edit, so the request keeps today's escalation.
+    return false;
+  }
 }
