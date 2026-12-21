@@ -7,7 +7,7 @@ import { test } from "node:test";
 import * as blockers from "#src/lib/pr-blocker.js";
 import { readLiveLedgerRows, runSweep, type ArmOutcomeName, type OpenPrView, type SweepDeps } from "#src/lib/sweep.js";
 import { readLedgerLines } from "#src/lib/status.js";
-import { appendLedger } from "#src/lib/ledger.js";
+import { appendLedger, type LedgerLine } from "#src/lib/ledger.js";
 import { writeLedger } from "#test/helpers/ledger-fixture.js";
 
 const NOW = Date.UTC(2026, 11, 21, 17, 20);
@@ -39,11 +39,11 @@ async function disposedRow(rows: Record<string, unknown>[], during: Record<strin
   const ledger = writeLedger([posted, ...rows]);
   let armed = false;
   const deps: SweepDeps = { ledgerPath: ledger.path, runId: "w1-t17665", now: () => NOW,
-    arm: () => { for (const row of during) appendLedger(ledger.path, row); armed = true; return outcome; },
+    arm: () => { for (const row of during) appendLedger(ledger.path, row as LedgerLine); armed = true; return outcome; },
     close: () => {}, dispatchFix: () => {}, postReview: () => {}, escalate: () => {},
     ...(tailFails ? { readLedger: (path: string) => {
       if (armed) throw new Error("ledger tail unreadable");
-      return readLiveLedgerRows(path);
+      return [...readLiveLedgerRows(path)];
     } } : {}) };
   await runSweep([pr()], deps);
   return readLedgerLines(ledger.path).filter(row => row.step === "sweep.disposed").at(-1);
