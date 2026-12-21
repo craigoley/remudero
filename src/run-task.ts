@@ -1793,7 +1793,7 @@ import {
   parseHeadReflog,
   type HeadReflogEntry,
 } from "./lib/review-provider-provenance.js";
-import { decideAutoTriage, failedFireBackoff, fetchFeedbackMains, feedbackChangedAtOnMain, AUTO_TRIAGE_FAILURE_STEPS, AUTO_TRIAGE_REFUSAL_REPEATED_STEP, triageCandidateReaders, readAutoTriageMarker, recordAutoTriageFire, autoTriageMarkerPath, triageLockPath, claimTriageWithLogging, releaseTriageClaimWithLogging, gitTriageClaimReserver, gitTriageClaimReserverAsync, sweepTriageClaims, type AutoTriageDecision, type AutoTriageInputs, type TriageClaimReserver, type TriageClaimReserverAsync, type TriageClaimResult } from "./lib/auto-triage.js";
+import { decideAutoTriage, failedFireBackoff, feedbackClassOf, feedbackWaitingByClass, orderFeedbackByClass, feedbackChangedAtOnMain, AUTO_TRIAGE_FAILURE_STEPS, AUTO_TRIAGE_REFUSAL_REPEATED_STEP, triageCandidateReaders, readAutoTriageMarker, recordAutoTriageFire, autoTriageMarkerPath, triageLockPath, claimTriageWithLogging, releaseTriageClaimWithLogging, gitTriageClaimReserver, gitTriageClaimReserverAsync, sweepTriageClaims, type AutoTriageDecision, type AutoTriageInputs, type TriageClaimReserver, type TriageClaimReserverAsync, type TriageClaimResult, fetchFeedbackMains } from "./lib/auto-triage.js";
 import { decideDispatchClaim, gitDispatchClaimReserver, gitDispatchClaimReserverAsync, gitClaimRunnerAsync, dispatchClaimRef, claimDropRefusal, renewDispatchClaim, DISPATCH_CLAIM_RENEW_INTERVAL_MS, type DispatchClaimRenewal, type DispatchClaimReserver, type DispatchClaimReserverAsync } from "./lib/dispatch-claim.js";
 import {
   checkGithubPosture,
@@ -21349,7 +21349,7 @@ function retroTriggerDecide(now: Date, ctx: RetroTriggerContext, shipped: Shippe
 // throttle, so "refuse ⇒ behave as disabled" would WIDEN what dispatch may do — backwards for
 // design (v)'s "can only refuse" invariant. Wiring a rung whose refusal direction is inverted is
 // this task's own follow-up, not a call this diff makes for it.
-export const AUTO_TRIAGE_CONTRACT_VERSION = "v2-aged-dependency-repair-priority";
+export const AUTO_TRIAGE_CONTRACT_VERSION = "v3-operator-feedback-class-order";
 export const MEASUREMENT_CADENCE_CONTRACT_VERSION = "v1";
 export const DIGEST_CADENCE_CONTRACT_VERSION = "v1";
 export const INTAKE_CADENCE_CONTRACT_VERSION = "v1";
@@ -21617,13 +21617,19 @@ export async function autoTriageCheck(
     }
   }
   const sweep = await triageClaimSweepForPass(config, now, candidates, opts);
-  const ordered = await prioritizeDepReviewRepairs(candidates, join(config.root, "state"), opts.repairSnapshot?.(), now.getTime(),
+  const repairFirst = await prioritizeDepReviewRepairs(candidates, join(config.root, "state"), opts.repairSnapshot?.(), now.getTime(),
     (step, extra) => appendProducerLedger(ledgerPathFor(config), "daemon", { run_id: "AUTO-TRIAGE", step, ...extra }));
+  // W1-T17575: a verified repair the ordering above moved forward stays first; every other entry goes in class order
+  // (operator feedback ahead of machine-filed follow-ups), oldest first within a class.
+  const repairs = repairFirst.filter((id) => repairFirst.indexOf(id) < candidates.indexOf(id));
+  const ordered = [...repairs, ...orderFeedbackByClass(repairFirst.filter((id) => !repairs.includes(id)))];
   const decision = decideAutoTriage({ ...passInputs, candidates: ordered, backedOffCandidates,
     ...(sweep === undefined ? {} : { heldCandidates: sweep }) });
-  return decision.fire && ordered.indexOf(decision.feedbackId) < candidates.indexOf(decision.feedbackId)
-    ? { ...decision, reason: `verified aged dependency repair precedes ordinary FIFO feedback; ${decision.reason}` }
-    : decision;
+  if (!decision.fire) return decision;
+  const id = decision.feedbackId;
+  const why = repairs.includes(id) ? "verified aged dependency repair precedes ordinary FIFO feedback; "
+    : ordered.indexOf(id) < candidates.indexOf(id) ? `${feedbackClassOf(id)} feedback precedes later classes; ` : "";
+  return { ...decision, reason: `${why}${decision.reason}; waiting by class ${feedbackWaitingByClass(candidates)}` };
 }
 
 /**

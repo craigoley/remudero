@@ -8,7 +8,7 @@ import {
 import { prFilesRestArgs, rollupForAsync, type GhApiFetcher } from "./open-prs-rest.js";
 import { appendLedger } from "./ledger.js";
 import { dirname } from "node:path";
-import { ledgerRowsFor } from "./ledger-union.js";
+import { ledgerLineDigests, ledgerRowsFor, type LedgerRotationLineStore } from "./ledger-union.js";
 import { systemClock, type Clock } from "./clock.js";
 import { readLedgerLines } from "./status.js";
 import { closeSync, fstatSync, openSync, readSync } from "node:fs";
@@ -843,6 +843,42 @@ export interface MainRepairAttempt {
   /** "lost": the daemon run that dispatched it ended before the run reported (W1-T13134). */
   outcome?: "opened" | "no_pr" | "lost";
   reason?: string;
+}
+
+/** W1-T14416: the steps an inherited repair's history is read from. W1-T17573: the history's line store holds exactly
+ *  these, so the store and the query cannot drift; a stored file written for another step set is a miss. */
+export const MAIN_REPAIR_HISTORY_STEPS: readonly string[] = Object.freeze([
+  MAIN_INHERITED_RED_STEP,
+  "main.repair.located", "main.repair.fix_dispatched", "main.repair.fix_opened", "main.repair.fix_refused",
+  "main.repair.progress_judged", "main.repair.rerouted", "main.repair.revert_opened", "main.repair.revert_refused",
+  "main.repair.revert_withheld", "main.repair.resolved", "sweep.base_reproduction",
+]);
+
+/** W1-T17573: the line store holder of {@link MAIN_REPAIR_HISTORY_STEPS}. */
+export const MAIN_REPAIR_HISTORY_DIGEST_HOLDER = "main-repair-history";
+/** W1-T17573: bump when the stored line form of {@link mainRepairHistoryLineDigests} changes. */
+export const MAIN_REPAIR_HISTORY_DIGEST_VERSION = "1";
+
+/** W1-T17573: an archived rotation never changes, so each one the history read opens keeps its history lines on disk,
+ *  and a later pass (another process) answers it unopened (the W1-T15628 store, as stuck-state-gardener.ts uses it). */
+export function mainRepairHistoryLineDigests(stateDir: string): LedgerRotationLineStore {
+  return ledgerLineDigests(stateDir, {
+    holder: MAIN_REPAIR_HISTORY_DIGEST_HOLDER, version: MAIN_REPAIR_HISTORY_DIGEST_VERSION, steps: MAIN_REPAIR_HISTORY_STEPS,
+  });
+}
+
+/** W1-T14416 — every main-repair history row in the ledger union, archives included. An unread archive, live file or
+ *  directory throws: a partial history could resolve a repair whose fix is still open. W1-T17573: archived rotations
+ *  are answered from {@link mainRepairHistoryLineDigests} unless `rotationLines` is null, which streams every one. */
+export async function readMainRepairHistory(
+  stateDir: string,
+  rotationLines?: LedgerRotationLineStore | null,
+): Promise<Array<Record<string, unknown>>> {
+  const store = rotationLines === undefined ? mainRepairHistoryLineDigests(stateDir) : rotationLines;
+  const history = await ledgerRowsFor(stateDir, { steps: [...MAIN_REPAIR_HISTORY_STEPS] },
+    { refuseIncomplete: true, ...(store === null ? {} : { rotationLines: store }) });
+  if (!history.ok) throw new Error(`main repair history is incomplete: ${history.unread.join(", ")}`);
+  return history.rows;
 }
 
 /** W1-T6403 — every offending merge this lane has acted on, keyed by its sha. The ledger, not
@@ -2757,14 +2793,7 @@ export function buildMainHealthRung(
     redChecksAtHead: readonly string[],
     redFilesAtHead: readonly string[] | undefined,
   ): Promise<{ waiting: ReadonlySet<string>; failing: ReadonlySet<string> }> => {
-    const history = await ledgerRowsFor(dirname(deps.ledgerPath), { steps: [
-      MAIN_INHERITED_RED_STEP,
-      "main.repair.located", "main.repair.fix_dispatched", "main.repair.fix_opened", "main.repair.fix_refused",
-      "main.repair.progress_judged", "main.repair.rerouted", "main.repair.revert_opened", "main.repair.revert_refused",
-      "main.repair.revert_withheld", "main.repair.resolved", "sweep.base_reproduction",
-    ] }, { refuseIncomplete: true });
-    if (!history.ok) throw new Error(`main repair history is incomplete: ${history.unread.join(", ")}`);
-    const lines = history.rows;
+    const lines = await readMainRepairHistory(dirname(deps.ledgerPath));
     const waiting = new Set<string>();
     const failing = new Set<string>();
     let probes: ReturnType<typeof probeCacheFromLedger> | undefined;

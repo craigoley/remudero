@@ -1938,7 +1938,7 @@
     "test/ci/suites/affected-suites-selects-no-daemon-loop-path-calls-the-synchronous-worktree-git-leaf.test.ts": 460,
     "test/ci/suites/affected-suites-selects-no-daemon-loop-path-reaches-a-synchronous-spawn.test.ts": 2900,
     "test/ci/suites/affected-suites-selects-the-prerequisite-split-contract-has-no-optional-seam.test.ts": 800,
-    "test/ci/suites/an-aged-foreign-test-slot-whose-owner-start-time-no-process-has-is-reclaimed.test.ts": 280,
+    "test/ci/suites/an-aged-foreign-test-slot-whose-owner-start-time-no-process-has-is-reclaimed.test.ts": 5000,
     "test/ci/suites/an-initial-namespace-waiter-proves-a-dead-owner-gone-while-its-namespace-lives.test.ts": 310,
     "test/ci/suites/an-owner-lane-releases-its-own-test-slot-by-exact-identity.test.ts": 1500,
     "test/ci/suites/an-unchanged-file-is-parsed-once-across-selector-graph-builds.test.ts": 230,

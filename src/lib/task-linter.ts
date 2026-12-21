@@ -437,15 +437,30 @@ export function ownFalsifierRenameCandidates(
   return out;
 }
 
+/** The suite path a candidate would take so its stem equals the shard's slug: same folder, same
+ *  final extension, stem `<slug>.test`. Undefined without a slug or a folder. */
+export function ownFalsifierSuiteRename(candidate: string, ownFalsifierSlug: string | undefined): string | undefined {
+  if (!ownFalsifierSlug) return undefined;
+  const m = /^(.*)\/[^/]+\.([A-Za-z0-9]+)$/.exec(candidate);
+  return m ? `${m[1]}/${ownFalsifierSlug}.test.${m[2]}` : undefined;
+}
+
 /** Offer a rename only when {@link ownFalsifierRenameCandidates} proves it resolves the span.
- *  State the discount's condition: renaming must not hide two genuine concerns. */
-export function ownFalsifierRenameExit(candidates: readonly string[]): string {
+ *  State the discount's condition: renaming must not hide two genuine concerns. With the shard's
+ *  slug known, name the suite rename first: an ops record can take it, while the ops gate counts a
+ *  shard rename as a deletion (W1-T17546). */
+export function ownFalsifierRenameExit(candidates: readonly string[], ownFalsifierSlug?: string): string {
   if (candidates.length === 0) return "";
   const named = candidates.map((c) => `\`${c}\``).join(", ");
   const id = moduleIdFromPath(candidates[0]);
+  const suite = ownFalsifierSuiteRename(candidates[0], ownFalsifierSlug);
+  const suiteExit = suite === undefined
+    ? ""
+    : `rename that suite to \`${suite}\` so its stem is this shard's filename slug (the rename an ops-catalog ` +
+      `record can take: the ops gate counts a renamed shard as a deletion), or, for a public-plan record, `;
   return (
     ` — or, ONLY IF ${named} is THIS task's own falsifier (the suite written to prove THESE ` +
-    `acceptance criteria, not a suite that already exists for another concern), rename this shard ` +
+    `acceptance criteria, not a suite that already exists for another concern), ${suiteExit}rename this shard ` +
     `so its filename slug is \`${id}\` and the two match: the span here exists solely because those ` +
     `two names differ, and W1-T2525's own-falsifier discount then applies. If the suite is not this ` +
     `task's own falsifier, the span is REAL and renaming to silence it is gaming Rule 19, not ` +
@@ -495,7 +510,7 @@ function sizingVerdict(task: Task, opts: LintOpts): LintViolation | undefined {
       message:
         `spans ${subsystems.size} distinct subsystems/concerns (${[...subsystems].sort().join(", ")}) ` +
         `at risk:${task.risk} — Rule 19: raise to risk:high or decompose into one task per concern` +
-        ownFalsifierRenameExit(ownFalsifierRenameCandidates(task, ownFalsifierSlug)),
+        ownFalsifierRenameExit(ownFalsifierRenameCandidates(task, ownFalsifierSlug), ownFalsifierSlug),
     };
   }
 

@@ -1197,6 +1197,38 @@ export function newFeedbackIdsOldestFirst(root: string, admission?: FeedbackAdmi
 }
 
 /**
+ * The classes auto-triage takes feedback in, first to last. An id matching no machine filer's prefix is an
+ * operator's (`fb-*`, `host-*`, ...), so an unrecognised capture is never demoted.
+ *
+ * OBSERVED 2026-12-20 (remudero-ops origin/main): 750 of 791 ops records at status: new, 552 of them
+ * `review-follow-up-*` (W1-T15491, ~30/day since 12-13) in one oldest-first queue drained ~17-19/day, so the
+ * serve CPU incident filed 12-19 sat ~697th. Accept rates on main: operator `fb-*` 157 of 309, `incident-*` 5 of 430.
+ */
+export const FEEDBACK_CLASS_ORDER = ["operator", "evidence", "incident", "review-follow-up"] as const;
+export type FeedbackClass = (typeof FEEDBACK_CLASS_ORDER)[number];
+
+export function feedbackClassOf(id: string): FeedbackClass {
+  if (id.startsWith("review-follow-up-")) return "review-follow-up";
+  if (id.startsWith("incident-")) return "incident";
+  if (id.startsWith("evidence-")) return "evidence";
+  return "operator";
+}
+
+/** Reorders, never admits or drops: class first ({@link FEEDBACK_CLASS_ORDER}), the given order within a class. */
+export function orderFeedbackByClass(candidates: readonly string[]): string[] {
+  const rank = (id: string): number => FEEDBACK_CLASS_ORDER.indexOf(feedbackClassOf(id));
+  return candidates.map((id, at) => ({ id, at, rank: rank(id) }))
+    .sort((a, b) => a.rank - b.rank || a.at - b.at).map((e) => e.id);
+}
+
+/** How many candidates wait in each class, in class order: `operator=2 evidence=0 incident=9 review-follow-up=40`. */
+export function feedbackWaitingByClass(candidates: readonly string[]): string {
+  const counts = new Map<FeedbackClass, number>(FEEDBACK_CLASS_ORDER.map((c) => [c, 0]));
+  for (const id of candidates) counts.set(feedbackClassOf(id), counts.get(feedbackClassOf(id))! + 1);
+  return FEEDBACK_CLASS_ORDER.map((c) => `${c}=${counts.get(c)}`).join(" ");
+}
+
+/**
  * Age of the oldest `status: new` feedback entry, in ms — kept separate from
  * {@link newFeedbackIdsOldestFirst}'s count. Zero when the queue is empty, or when the oldest
  * entry's `ts` fails to parse — fail-soft: a bad timestamp never drops the entry.
