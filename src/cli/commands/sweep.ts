@@ -51,7 +51,7 @@ import { failureRecordingPoster, refreshHeadAtEligibility, reviewedHeadArmContex
 import { runFixRung as runFixRungFromModule, type FixCommandHost } from "./fix.js";
 import type { RunTaskCommandHost } from "./run-task-verb.js";
 import { upsertFixRoundComment, type FixRoundCommentWriter } from "../../lib/fix-round-comment.js";
-import { liveShadowPairPorts, shadowPairHook } from "../../lib/review-shadow-pairs.js";
+import { liveReviewPairHook } from "../../lib/review-trial-pairs.js";
 
 type HostFn = (...args: any[]) => any;
 
@@ -726,10 +726,9 @@ export function buildSweepEffects(
     reviewCommandImpl: reviewGateCall,
     // W1-T15448: a settled full review is paired with one shadow on the other provider; none under test.
     ...(deriveLedgerActor() === "test" ? {} : {
-      pairAfterLiveReviewImpl: shadowPairHook(liveShadowPairPorts({
-        config: deps.config, ledgerPath: deps.ledgerPath, owner: deps.owner, repo: deps.repo, runId: deps.runId,
-        reviewCommand: reviewGateCall,
-      })),
+      pairAfterLiveReviewImpl: liveReviewPairHook({
+        config: deps.config, ledgerPath: deps.ledgerPath, owner: deps.owner, repo: deps.repo, runId: deps.runId, reviewCommand: reviewGateCall,
+      }),
     }),
     reviewReuseRunner,
     reviewerCodeStaleThisPassImpl: reviewerCodeGate.staleThisPass,
