@@ -5,6 +5,7 @@ import { test } from "node:test";
 import type { Config } from "#src/lib/config.js";
 import type { WorkerResult } from "#src/lib/worker.js";
 import { isUngrantableInstrumentPath } from "#src/lib/proof-amendment.js";
+import { instrumentPathsUntouched } from "#src/cli/commands/fix.js";
 import { DEFAULT_SWEEP_POLICY, runSweep, runSweepLightPass, type OpenPrView, type SweepDeps } from "#src/lib/sweep.js";
 import { runFixRung } from "#test/helpers/run-task-test.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
@@ -139,6 +140,12 @@ test("W1-T17641 criterion 2: a second untouched request or a real instrument edi
   assert.equal(edited.issues.length, 1);
   assert.ok(!edited.rows.some((row) => row.outcome === "instrument-untouched-retry"));
   assert.equal(edited.counts().pushes, 0, "nothing is granted or pushed for the instrument");
+});
+
+test("W1-T17641: an unreadable worktree is never read as an untouched instrument request", async () => {
+  const unreadable = async (): Promise<string> => { throw new Error("fatal: not a git repository"); };
+  assert.equal(await instrumentPathsUntouched("/nonexistent", "HEAD", [instrument], unreadable), false);
+  assert.equal(await instrumentPathsUntouched("/nonexistent", "HEAD", [instrument], async () => ""), true, "positive control: an empty read is untouched");
 });
 
 test("PR 13223: a scope need with no instrument still goes to the scope amendment", async () => {
