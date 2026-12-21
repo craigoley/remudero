@@ -1684,6 +1684,54 @@ test("W1-T17013: the fix run path reads the head's workflow runs fresh before a 
   }
 });
 
+test("W1-T17633: the fix run path admits a round while only the run that produced the red still runs", async () => {
+  const f = fixture();
+  const argv = [...process.argv];
+  process.argv.push("--repo-root", REPO_ROOT);
+  try {
+    const { runDetachedWork } = await import("#src/run-task.js");
+    const planPath = join(f.root, "tasks.yaml");
+    writeFileSync(planPath, JSON.stringify([{ id: FIX_TASK, title: "fix child fixture", repo: "remudero", type: "implement",
+      verify: "auto", depends_on: [], status: "queued", files: ["src/lib/sweep.ts"], design: "the original canonical design" }]));
+    const red = "2026-12-21T05:50:00Z";
+    const envelope = buildFixDispatchEnvelope(fixPr(), { unmetCriteria: [],
+      ciFailures: [{ name: "ci-shard (1/8)", conclusion: "FAILURE", logTail: "not ok 1", completedAt: "2026-12-21T05:41:00Z" },
+        { name: "ci-shard (2/8)", conclusion: "FAILURE", logTail: "not ok 2", completedAt: red }] }, {
+      fixKey: `${FIX_TASK}@${FIX_HEAD}`, decidedAtMs: 1,
+      planContextDigest: riskJudgePlanContextDigestFor(loadPlan(planPath))({ taskId: FIX_TASK }),
+    });
+    const work: DetachedWorkSpec = { kind: "fix-dispatch", prNumber: envelope.pr.prNumber, headSha: envelope.pr.headSha,
+      fixKey: envelope.fixKey, inputs: { envelope } };
+    const ctx = { taskId: FIX_TASK, runId: "work-fix-first-red-1" };
+    const dispatched: OpenPrView[] = [];
+    const live = (started?: string) => ({ workflow_runs: [{ path: ".github/workflows/ci.yml", head_sha: FIX_HEAD, status: "in_progress",
+      ...(started === undefined ? {} : { run_started_at: started }) }] });
+    let runs: unknown = live("2026-12-21T05:30:00Z");
+    const github = fakeGitHub({ findMergedByTrailer: () => null, listMergedHeadBranches: () => [], listOpenHeadBranches: () => [] });
+    const ports = {
+      planPath, planSnapshot: () => ({ plan: loadPlan(planPath), staleDispatch: false }),
+      config: { root: f.root, claudeBin: "/bin/true" } as Config, github, hold: () => undefined, log: f.log,
+      claimFixAdmission: () => ({ admitted: true as const }),
+      readPr: async () => ({ state: "OPEN", mergedAt: null, headRefOid: FIX_HEAD }),
+      readCiRuns: async () => runs,
+      dispatcher: () => ({ dispatchFix: async (pr: OpenPrView) => { dispatched.push(pr); } }),
+    };
+    // The run that produced the red began before its newest failure completed: its other jobs decide nothing about those.
+    await runDetachedWork(work, ctx, ports);
+    assert.deepEqual(dispatched, [envelope.pr], "the first red admits the round");
+    // The remaining refusals still fire: a rerun (its attempt restarts run_started_at after the red), a run started at
+    // the red's own second is not, and a live run with no readable start time counts as live.
+    for (const later of [live("2026-12-21T05:52:00Z"), live(undefined), live("not a time")]) {
+      runs = later;
+      await assert.rejects(runDetachedWork(work, ctx, ports), /a CI run for 9c0fa1b0aa is queued or in progress/);
+    }
+    assert.equal(dispatched.length, 1, "no round while a later run is live");
+  } finally {
+    process.argv.splice(0, process.argv.length, ...argv);
+    f.cleanup();
+  }
+});
+
 test("W1-T9114: the fix run path reads real fleet holds and ledgers each refusal", async () => {
   const f = fixture();
   const savedHome = process.env.HOME;

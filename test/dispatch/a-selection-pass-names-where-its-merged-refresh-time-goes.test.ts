@@ -94,7 +94,7 @@ const refreshPhases: ProjectPlanPhases = {
   github_reads: { ms: 23, records: 9 },
 };
 
-async function dispatch(phases: ProjectPlanPhases | undefined, selectionTiming?: boolean) {
+async function dispatch(phases: ProjectPlanPhases | undefined | ((read: number) => ProjectPlanPhases | undefined), selectionTiming?: boolean) {
   const rows: Array<{ step: string; fields: Record<string, unknown> }> = [];
   const started: string[] = [];
   const finished = new Set<string>();
@@ -104,6 +104,8 @@ async function dispatch(phases: ProjectPlanPhases | undefined, selectionTiming?:
   let ms = Date.parse("2026-11-25T12:00:00Z");
   let stopped = false;
   let pending: ProjectPlanPhases | undefined;
+  let refreshReads = 0;
+  const phaseEvents: string[] = [];
   const isMerged = (id: string) => finished.has(id);
   const summary = await runDaemon(plan, {
     ...hostIndependentDaemonDeps(),
@@ -113,8 +115,18 @@ async function dispatch(phases: ProjectPlanPhases | undefined, selectionTiming?:
     checkStop: () => stopped ? "fixture finished" : undefined,
     refreshMerged: () => isMerged,
     // The refresh reports its phases the way the daemon's refresher does: held once, taken once.
-    refreshMergedAsync: async () => { await Promise.resolve(); ms += 47; pending = phases; return isMerged; },
-    takeRefreshMergedPhases: () => { const taken = pending; pending = undefined; return taken; },
+    refreshMergedAsync: async () => {
+      await Promise.resolve();
+      ms += 47;
+      refreshReads++;
+      pending = typeof phases === "function" ? phases(refreshReads) : phases;
+      phaseEvents.push(`read:${refreshReads}`);
+      return isMerged;
+    },
+    takeRefreshMergedPhases: () => {
+      phaseEvents.push(pending ? `take:${refreshReads}` : "take:empty");
+      const taken = pending; pending = undefined; return taken;
+    },
     reloadPlan: async () => null,
     log: (step, fields = {}) => {
       rows.push({ step, fields });
@@ -133,7 +145,7 @@ async function dispatch(phases: ProjectPlanPhases | undefined, selectionTiming?:
       return outcome;
     },
   }, { laneCount: 2, selectionTiming });
-  return { rows, started, stopReason: summary.stopReason };
+  return { rows, started, merged: summary.merged, stopReason: summary.stopReason, refreshReads, phaseEvents };
 }
 
 test("W1-T14644 criterion 1: a refill's timing row splits the refreshMerged probe into its four phases", async () => {
@@ -145,8 +157,35 @@ test("W1-T14644 criterion 1: a refill's timing row splits the refreshMerged prob
     assert.deepEqual(row.refresh_merged_phases, refreshPhases);
     assert.equal((row.probe_ms as Record<string, number>).refreshMerged, 47, "the probe's own total is unchanged");
   }
-  assert.ok(timings.filter(({ site }) => site === "tick").every((row) => !("refresh_merged_phases" in row)),
-    "a pass that ran no refreshMerged probe names no phases");
+});
+
+test("W1-T14644 criterion 3: the tick's own refresh names its probe and phases on the tick's selection row, and a tick whose refresh measured nothing names none", async () => {
+  for (const phases of [refreshPhases, undefined]) {
+    const { rows, refreshReads } = await dispatch(phases);
+    const ticks = rows.filter(({ step, fields }) => step === timingStep && fields.site === "tick");
+    assert.equal(ticks.length, 1);
+    const row = ticks[0]!.fields;
+    assert.equal((row.probe_ms as Record<string, number>).refreshMerged, 47);
+    if (phases) assert.deepEqual(row.refresh_merged_phases, phases);
+    else assert.equal("refresh_merged_phases" in row, false);
+    assert.equal(refreshReads, 3, "one shared tick read and the two existing refill reads");
+  }
+});
+
+test("W1-T14644 criterion 3: the tick's phases and the lane refill's phases are each their own read's, neither dropped", async () => {
+  const phasesFor = (read: number): ProjectPlanPhases => ({
+    ...refreshPhases, ledger_credit_reads: { ms: read, records: read * 10 },
+  });
+  const { rows, refreshReads, phaseEvents } = await dispatch(phasesFor);
+  const timings = rows.filter(({ step }) => step === timingStep).map(({ fields }) => fields);
+  assert.deepEqual(timings.map(({ site }) => site), ["tick", "lane-refill", "lane-refill"]);
+  for (const [index, row] of timings.entries()) {
+    assert.deepEqual(row.refresh_merged_phases, phasesFor(index + 1));
+    assert.equal((row.probe_ms as Record<string, number>).refreshMerged, 47);
+  }
+  assert.equal(refreshReads, 3);
+  assert.deepEqual(phaseEvents, ["read:1", "take:1", "take:empty", "read:2", "take:2", "take:empty", "read:3", "take:3"],
+    "each completed read is taken once before the next read; a refill's initial take cannot discard tick phases");
 });
 
 test("W1-T14644 criterion 1: a refresh that measured nothing adds no phases to the row", async () => {
@@ -156,13 +195,21 @@ test("W1-T14644 criterion 1: a refresh that measured nothing adds no phases to t
   assert.ok(timings.every((row) => !("refresh_merged_phases" in row)));
 });
 
-test("W1-T14644 invariant measuring-changes-no-decision: the same picks, holds and merged set with and without the phases", async () => {
+test("W1-T14644 invariant measuring-changes-no-decision: the tick's attribution changes no pick, hold or merged set", async () => {
   const withoutTiming = await dispatch(refreshPhases, false);
   assert.deepEqual(withoutTiming.started, [first, sibling, next]);
   assert.equal(withoutTiming.rows.filter(({ step }) => step === timingStep).length, 0);
   const unmeasured = await dispatch(undefined, true);
   const measured = await dispatch(refreshPhases, true);
-  const decisions = (run: typeof measured) => ({ ...run, rows: run.rows.filter(({ step }) => step !== timingStep) });
+  const tick = measured.rows.find(({ step, fields }) => step === timingStep && fields.site === "tick")!.fields;
+  assert.deepEqual(tick.refresh_merged_phases, refreshPhases, "the comparison exercises tick attribution");
+  assert.equal((tick.probe_ms as Record<string, number>).refreshMerged, 47);
+  assert.equal(measured.refreshReads, withoutTiming.refreshReads, "attribution adds no refresh/projection pass");
+  assert.deepEqual(measured.merged, [...ids]);
+  const decisions = (run: typeof measured) => ({
+    started: run.started, merged: run.merged, stopReason: run.stopReason,
+    rows: run.rows.filter(({ step }) => step !== timingStep),
+  });
   assert.deepEqual(decisions(measured), decisions(withoutTiming));
   assert.deepEqual(decisions(unmeasured), decisions(withoutTiming));
 });
