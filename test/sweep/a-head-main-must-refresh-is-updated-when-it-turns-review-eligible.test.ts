@@ -158,6 +158,28 @@ test("W1-T17608 criterion 1: the sweep updates a review-eligible head main chang
   });
 });
 
+test("W1-T17608 criterion 1: a full pass that first sees the head eligible updates it the same way and admits no review", async (t) => {
+  const { root, ledgerPath, rows } = instance(t);
+  await withGhShim(routes({}), async (shim: GhShim) => {
+    const asked: string[] = [], reviewed: string[] = [];
+    const deps: SweepDeps = {
+      log: () => {}, arm: () => "armed", close: () => {}, dispatchFix: () => {}, escalate: () => {},
+      postReview: async (pr) => { reviewed.push(`${pr.prNumber}@${pr.headSha}`); },
+      ledgerPath, runId: "SWEEP-T17608-FULL", now: () => NOW, refreshHeadAtEligibility: productionAsk(root, ledgerPath, asked),
+    };
+    // A one-shot `rmd sweep` full pass, not the daemon's light pass, is the first to see the head eligible.
+    await sweep.runSweep([view()], deps, DEFAULT_SWEEP_POLICY);
+    await settle();
+    assert.deepEqual(asked, [`${PR}@${HEAD}`], "THE CLAIM: the full pass put the ask");
+    assert.deepEqual(reviewed, [], "THE CLAIM: the full pass admitted no review for the head while its refresh ran");
+    assert.equal(shim.calls().filter((call) => call.includes("/update-branch")).length, 1, "the full pass's ask updated the branch once");
+    assert.equal(updated(rows())[0]?.before_review, true);
+    await sweep.runSweep([view()], deps, DEFAULT_SWEEP_POLICY);
+    await settle();
+    assert.deepEqual(reviewed, [], "a later full pass reads the ruling and still admits no review for the refreshed head");
+  });
+});
+
 test("W1-T17608 criterion 1: a head main holds a correction of its task record for is held the same way", async (t) => {
   const { root, ledgerPath } = instance(t);
   const reviewed: string[] = [];

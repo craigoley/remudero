@@ -29254,13 +29254,16 @@ async function runSweepPinned(
     return reviewerCodeFreshnessBackoffReason(refusals, key, policy, now, recovery);
   };
   if (deps.repairAdmissionSurface !== "light") {
-    observeReviewEligibility(openPrs, deps, policy, now, ledgerLines, {
+    const eligibilityOutcomes: ReviewAdmissionOutcomes = {
       delivered: prior.reviewDelivered,
       pendingProofHolds: prior.reviewPendingProofHolds,
       refused: prior.reviewRefused,
       retryableThrows: prior.reviewRetryableThrows,
       retryableThrowCounts: prior.reviewRetryableThrowCounts,
-    }, "full");
+    };
+    observeReviewEligibility(openPrs, deps, policy, now, ledgerLines, eligibilityOutcomes, "full");
+    // W1-T17608: a full pass that first sees a head eligible puts the same ask; its claim then waits on the ruling.
+    await startEligibilityRefreshes(openPrs, deps, policy, now, ledgerLines, eligibilityOutcomes);
   }
   // Rotation retains arm_skipped receipts; sweep.disposed may prefer an older acted:true row.
   const idleHeads = new Map<number, string>();
