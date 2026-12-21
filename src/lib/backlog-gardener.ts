@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 
 import { ghJsonAsync } from "./github-transport.js";
 import { hostWorktreeGitAsync } from "./worktree-git.js";
@@ -11,8 +11,8 @@ import { clockFromMillisFn, systemClock, type Clock } from "./clock.js";
 import type { TaskFileInput } from "./feedback-landing.js";
 import { gardenLedgerBucket, type GardenAction, type GardenCheckout, type GardenerDeps, type GardenSpec } from "./gardener.js";
 import { readMainHistory, type MainCommit } from "./hot-file-gardener.js";
-import { gardenLedgerDigests } from "./gardener-runtime.js";
-import { readLedgerUnionRecordsSync } from "./ledger-union.js";
+import { reportGardenLedgerRead } from "./gardener-runtime.js";
+import { ledgerRotationDigests, readLedgerUnionRecordsSync, realLedgerFs, rotationStampIso, rotationStatKey, type LedgerRotationHook } from "./ledger-union.js";
 import { machineShardLandingRefusal, reparkStaleRuling } from "./machine-filing.js";
 import { grepProofHolds, planCheapFingerprint, planInventory, planShards, productionPlanGardenOps, retirementCandidates, type PlanGardenOps, type PlanInventory, type PlanOpsCatalog, type PlanOpsRead, type ProductionPlanGardenOpsOptions } from "./plan-gardener.js";
 import { PR_OPEN_SATISFIED_BY_MAIN_STEP } from "./pr-open.js";
@@ -26,7 +26,8 @@ export const BACKLOG_CLASSES: readonly BacklogClass[] = ["place", "retire"];
 export type BacklogDisposition = { kind: "band"; band: 2 | 3 | 4 } | { kind: "retire"; retirement: "closed" | "withdrawn" };
 export interface BacklogEvidence {
   fanout: number;
-  symptoms: Array<{ step: string; recent: number; previousDay: number }>;
+  /** `earlier`: the whole history before the previous day, the positive control that a cited step ever fired. */
+  symptoms: Array<{ step: string; recent: number; previousDay: number; earlier: number }>;
   missingFiles: string[];
   presentFiles: string[];
   missingSymbols: string[];
@@ -179,25 +180,53 @@ export function backlogCitedSteps(task: Task): string[] {
   return [...new Set([...(task.title + "\n" + (task.rationale ?? "")).matchAll(STEP)].map((m) => m[0]!).filter((s) => !s.includes(".ts") && !s.includes(".md")))];
 }
 
-/** Cited symptoms compare two days; the two historical facts keep a fixed durable digest. */
+/** On a row folded from an archive cut before the two days: how many rows of its step it stands for. */
+export const BACKLOG_FOLDED_COUNT = "backlog_folded_count";
+const HISTORICAL_STEPS = [BACKLOG_CLASS_VALUE_STEP, PR_OPEN_SATISFIED_BY_MAIN_STEP];
+
+/** An old archive whatever a pass cites: the two historical steps whole, any other step one row of its count and newest `ts`. */
+function foldOldRotation(rows: Array<Record<string, unknown>>): Array<Record<string, unknown>> {
+  const kept: Array<Record<string, unknown>> = [];
+  const folded = new Map<string, { ts: string; count: number }>();
+  for (const row of rows) {
+    if (typeof row.step !== "string") continue;
+    if (HISTORICAL_STEPS.includes(row.step)) { kept.push(row); continue; }
+    if (typeof row.ts !== "string" || !Number.isFinite(Date.parse(row.ts))) continue;
+    const prior = folded.get(row.step);
+    folded.set(row.step, { ts: prior && Date.parse(prior.ts) > Date.parse(row.ts) ? prior.ts : row.ts, count: (prior?.count ?? 0) + 1 });
+  }
+  return [...kept, ...[...folded].map(([step, f]) => ({ step, ts: f.ts, [BACKLOG_FOLDED_COUNT]: f.count }))];
+}
+
+/**
+ * One read of the cited steps over the whole history. An archive cut within the two days `judgeBacklog` compares is
+ * read whole; an older one is answered from its step-agnostic durable digest, so a changed citation never reopens it.
+ */
 export function readBacklogLedgerRecords(
   stateDir: string, steps: readonly string[],
   reader: typeof readLedgerUnionRecordsSync = readLedgerUnionRecordsSync,
   now: Date = systemClock.date(),
 ): readonly Record<string, unknown>[] {
-  const historical = [BACKLOG_CLASS_VALUE_STEP, PR_OPEN_SATISFIED_BY_MAIN_STEP];
-  const cited = steps.filter((step) => !historical.includes(step));
-  const rows: Record<string, unknown>[] = [];
-  if (cited.length > 0) {
-    const result = reader(stateDir, { step: cited, sinceTs: clockFromMillisFn(() => now.getTime() - 48 * 3_600_000).iso(), refuseIncomplete: true });
-    if (!result.ok) throw new Error(`backlog gardener: incomplete ledger union: ${result.unread.join(", ")}`);
-    rows.push(...result.rows);
-  }
-  const digests = gardenLedgerDigests(stateDir, { holder: "backlog-history", reducerVersion: "1", steps: historical });
-  const result = reader(stateDir, { step: historical, refuseIncomplete: true, rotationRecords: digests.rotationRecords }, digests.fs);
-  digests.done();
+  let bytes = 0;
+  const fs = { ...realLedgerFs, readFileSync(path: string): Buffer {
+    const content = realLedgerFs.readFileSync(path);
+    bytes += content.length;
+    return content;
+  } };
+  const digests = ledgerRotationDigests(stateDir, foldOldRotation, { holder: "backlog-history", reducerVersion: "folded-1",
+    statKey: (path) => rotationStatKey(fs.statSync(path), true) }, fs);
+  const windowStart = now.getTime() - 48 * 3_600_000;
+  let parsedInWindow = 0;
+  const rotationRecords: LedgerRotationHook = (entry, parse) => {
+    const stamp = Date.parse(rotationStampIso(basename(entry.path)) ?? "");
+    if (Number.isFinite(stamp) && stamp < windowStart) return digests.rotationRecords(entry, parse);
+    parsedInWindow += 1;
+    return parse();
+  };
+  const result = reader(stateDir, { step: [...steps], refuseIncomplete: true, rotationRecords }, fs);
+  reportGardenLedgerRead(stateDir, { ledger_bytes_read: bytes, ledger_rotations_parsed: digests.counts().parsed + parsedInWindow });
   if (!result.ok) throw new Error(`backlog gardener: incomplete ledger union: ${result.unread.join(", ")}`);
-  return [...rows, ...result.rows];
+  return result.rows;
 }
 
 /**
@@ -247,10 +276,14 @@ export function backlogEvidence(
   const mentioned = backlogCitedSteps(task);
   const symptoms = mentioned.map((step) => {
     const hits = rows.filter((r) => r.step === step && typeof r.ts === "string" && Number.isFinite(Date.parse(r.ts)));
+    // A row folded from an old archive stands for every row of its step there.
+    const count = (keep: (ms: number) => boolean) => hits.filter((r) => keep(Date.parse(r.ts as string)))
+      .reduce((n, r) => n + (typeof r[BACKLOG_FOLDED_COUNT] === "number" ? r[BACKLOG_FOLDED_COUNT] as number : 1), 0);
     return {
       step,
-      recent: hits.filter((r) => Date.parse(r.ts as string) >= since).length,
-      previousDay: hits.filter((r) => Date.parse(r.ts as string) >= previousSince && Date.parse(r.ts as string) < since).length,
+      recent: count((ms) => ms >= since),
+      previousDay: count((ms) => ms >= previousSince && ms < since),
+      earlier: count((ms) => ms < previousSince),
     };
   });
   const files = physicalFiles(task);
@@ -349,7 +382,7 @@ export function backlogInventory(sources: BacklogSources, include: (action: Back
 }
 
 function describe(e: BacklogEvidence): string {
-  const symptoms = e.symptoms.length ? e.symptoms.map((s) => `${s.step}: ${s.recent} in trailing day, ${s.previousDay} in previous day`).join("; ") : "no ledger step cited";
+  const symptoms = e.symptoms.length ? e.symptoms.map((s) => `${s.step}: ${s.recent} in trailing day, ${s.previousDay} in previous day, ${s.earlier} before that`).join("; ") : "no ledger step cited";
   return `fanout=${e.fanout}; symptoms=${symptoms}; files present=${e.presentFiles.join(", ") || "none"}; missing=${e.missingFiles.join(", ") || "none"}; symbols present=${e.presentSymbols.join(", ") || "none"}; missing=${e.missingSymbols.join(", ") || "none"}; merged surface=${e.overtaken?.sha ?? "none"}; proofs=${e.proofsHold ? "hold" : "not proven"}; satisfied by main=${e.satisfiedByMain ? `${e.satisfiedByMain.branch} changed only ${e.satisfiedByMain.files.join(", ")}` : "no"}; class value=${e.classValue ? `${e.classValue.mean} over ${e.classValue.attempts} attempts` : "unavailable"}${e.heldPrs?.length ? `; held open PRs=${e.heldPrs.map((n) => `#${n}`).join(", ")}` : ""}`;
 }
 
