@@ -373,12 +373,66 @@ function previousUnconfirmed(previous: Record<string, unknown> | undefined): str
   return Array.isArray(previous?.cash_unconfirmed_deployments) ? previous.cash_unconfirmed_deployments as string[] : [];
 }
 
+/** W1-T17652: the provider-loss pages this instance opened and has not closed yet, keyed by issue URL. */
+export function providerLossPagesPath(root: string): string {
+  return join(root, "state", "provider-loss-pages.json");
+}
+
+/** Absent, unreadable or malformed reads as no open pages: a lost file leaves a page open for the operator, it never closes one. */
+function readProviderLossPages(root: string): Record<string, string[]> {
+  try {
+    const parsed: unknown = JSON.parse(readFileSync(providerLossPagesPath(root), "utf8"));
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    return Object.fromEntries(Object.entries(parsed as Record<string, unknown>).filter((entry): entry is [string, string[]] =>
+      Array.isArray(entry[1]) && entry[1].every((name) => typeof name === "string")));
+  } catch {
+    // deliberate: no page file means no page this instance owes a close; the escalation stays open for the operator.
+    return {};
+  }
+}
+
+function writeProviderLossPages(root: string, pages: Record<string, string[]>, log: (step: string, extra: Record<string, unknown>) => void): void {
+  try {
+    mkdirSync(dirname(providerLossPagesPath(root)), { recursive: true });
+    writeFileSync(providerLossPagesPath(root), JSON.stringify(pages), { mode: 0o600 });
+  } catch (error) {
+    log("daemon.worker_providers_pages_write_failed", { reason: String((error as Error)?.message ?? error).slice(0, 300) });
+  }
+}
+
+/**
+ * W1-T17652: close each open provider-loss page whose every lost provider reads again at this start. A provider that only
+ * timed out is not present, so it keeps its page; a failed close keeps the page open and the next start retries it.
+ */
+async function closeRestoredProviderLossPages(opts: {
+  root: string; present: ReadonlySet<string>; at: string;
+  close?: (url: string, comment: string) => void | Promise<void>;
+  log: (step: string, extra: Record<string, unknown>) => void;
+}): Promise<void> {
+  const pages = readProviderLossPages(opts.root);
+  const restored = Object.entries(pages).filter(([, lost]) => lost.length > 0 && lost.every((name) => opts.present.has(name)));
+  if (restored.length === 0 || !opts.close) return;
+  for (const [url, lost] of restored) {
+    try {
+      await opts.close(url, `W1-T17652: every provider this page named reads again at the daemon start at ${opts.at} ` +
+        `(${lost.join(", ")}). Closing automatically; a fresh loss opens its own page.`);
+      delete pages[url];
+      opts.log("daemon.worker_providers_page_closed", { issue_url: url, restored_providers: lost });
+    } catch (error) {
+      opts.log("daemon.worker_providers_page_close_failed", { issue_url: url, reason: String((error as Error)?.message ?? error).slice(0, 300) });
+    }
+  }
+  writeProviderLossPages(opts.root, pages, opts.log);
+}
+
 export async function recordWorkerProvidersAtStart(opts: {
   config: Config;
   policy: EffectiveProviderRoutingPolicy;
   at: string;
   log: (step: string, extra: Record<string, unknown>) => void;
   raise: (escalation: Escalation) => string | Promise<string>;
+  /** W1-T17652: closes a provider-loss page once its providers read again; absent, pages stay open as before. */
+  close?: (url: string, comment: string) => void | Promise<void>;
 }): Promise<void> {
   const step = "daemon.worker_providers";
   const enabled = [...new Set(opts.policy.committed.enabledProviders)].sort();
@@ -441,6 +495,8 @@ export async function recordWorkerProvidersAtStart(opts: {
     ...(cashErrors.length ? { cash_read_error: cashErrors.join("; ") } : {}),
     comparison, ...(comparisonReason ? { comparison_reason: comparisonReason } : {}),
   });
+  await closeRestoredProviderLossPages({ root: opts.config.root, at: opts.at, close: opts.close, log: opts.log,
+    present: new Set([...enabled, ...cash.map((name) => `cash:${name}`)]) });
   if (!previous) return;
   const earlier = previous.enabled_providers as string[];
   const lost = lostWorkerProviders(earlier, enabled);
@@ -461,7 +517,7 @@ export async function recordWorkerProvidersAtStart(opts: {
   const key = createHash("sha256").update(JSON.stringify([priorSet, lost.sort()])).digest("hex");
   const restore = "Restore the provider configuration";
   try {
-    await opts.raise({ class: "MANUAL", taskId: `DAEMON-PROVIDERS:${key}`,
+    const url = await opts.raise({ class: "MANUAL", taskId: `DAEMON-PROVIDERS:${key}`,
       summary: `Worker providers lost at startup: ${lost.join(", ")}`,
       detail: `Lost: ${lost.join(", ")}. Config file: ${file}. Last start with these providers: ${previous.ts}. ` +
         (twice.length ? `Unconfirmed at two starts in a row (the startup probe timed out at both): ${twice.join(", ")}. ` : "") +
@@ -473,6 +529,9 @@ export async function recordWorkerProvidersAtStart(opts: {
       recommendation: restore,
       consequence: "The daemon continues with fewer worker providers until configuration or access is restored.",
     });
+    if (typeof url === "string" && url.startsWith("https://")) {
+      writeProviderLossPages(opts.config.root, { ...readProviderLossPages(opts.config.root), [url]: [...lost] }, opts.log);
+    }
   } catch (error) {
     opts.log("daemon.worker_providers_escalation_failed", { reason: String(error), lost_providers: lost });
   }
@@ -2249,7 +2308,9 @@ export async function daemonCommand(
     log("daemon.provider_routing_policy_fallback", { reason: bootProviderRoutingPolicy.fallback.reason });
   }
   await recordWorkerProvidersAtStart({ config, policy: bootProviderRoutingPolicy,
-    at: clockFromMillisFn(deps.now).iso(), log, raise: raiseDuplicate });
+    at: clockFromMillisFn(deps.now).iso(), log, raise: raiseDuplicate,
+    // An injected raise files nowhere real, so nothing it returned is a page this process may close on GitHub.
+    close: deps.raiseEscalation ? undefined : (url, comment) => ghIssueGateway(target.owner, target.repo).closeWithComment?.(url, comment) });
   try {
     (deps.writeProviderRoutingStatus ?? writeProviderRoutingStatus)(config.root, {
       state: "not-probed",
@@ -3199,7 +3260,8 @@ export async function daemonCommand(
           ? withPendingCommitTasks(daemonFreshnessReads(repoRoot, process.env, { loadedCodeSha: daemonLoadedCodeSha }).checkFreshness, asyncGit(repoRoot))
           : withEscalationSpoolDrain(withLiveEditLadders(withPendingCommitTasks(daemonFreshnessReads(repoRoot, process.env, { loadedCodeSha: daemonLoadedCodeSha }).checkFreshness, asyncGit(repoRoot)), { ...liveEditLadderWiring(config), ...freshnessRestartLadder(policy.values.freshnessRestart) }), spoolDrain ?? escalationSpoolDrainWiring(config)),
           () => watchProviderReadability({ root: config.root, log, home: process.env.HOME ?? homedir(),
-            raise: (due) => raiseDuplicate(providerUnreadableEscalation(due)) }),
+            raise: (due) => raiseDuplicate(providerUnreadableEscalation(due)),
+            close: deps.raiseEscalation ? undefined : (url, comment) => ghIssueGateway(target.owner, target.repo).closeWithComment?.(url, comment) }),
           { clock: clockFromMillisFn(deps.now), onFault: (error) => log("provider.readability_watch_failed", { reason: String((error as Error)?.message ?? error).slice(0, 300) }) }),
         taskExpedite: catalogTaskExpedite(() => activePlanRef.current, currentOpsCatalog),
         taskEndsIncidents: catalogTaskEndsIncidents(() => activePlanRef.current, currentOpsCatalog),
