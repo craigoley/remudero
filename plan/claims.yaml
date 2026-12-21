@@ -240,3 +240,38 @@
   plan_section: "CLAUDE.md — the 'Maintaining this file' paragraph"
   assertion: 'grep -q "settingSources: \[\]," src/lib/worker.ts && grep -q "Must include .*project.* to load CLAUDE.md files" node_modules/@anthropic-ai/claude-agent-sdk/sdk.d.ts'
   precondition_paths: ["src/lib/worker.ts", "node_modules/@anthropic-ai/claude-agent-sdk/sdk.d.ts"]
+
+# Claims step log for head db99118cdb240e41ca0a438191a15405289c0cae (PR #21922).
+# https://github.com/craigoley/remudero/actions/runs/48200411302/job/147950990565#step:13:1
+# All 18 claims passed in this run.
+# 2026-12-09T01:01:48.9481216Z ##[group]Run npm run --silent claims
+# 2026-12-09T01:01:48.9481351Z npm run --silent claims
+# 2026-12-09T01:01:48.9507435Z shell: /usr/bin/bash -e {0}
+# 2026-12-09T01:01:48.9507495Z env:
+# 2026-12-09T01:01:48.9507558Z   RMD_AFFECTED_SUITE_LIVE: 0
+# 2026-12-09T01:01:48.9507689Z   BASH32_SHA256: 26c99025b59e30779300b68adb764f824974d267a4d7cc1b347d14a2393f9fb4
+# 2026-12-09T01:01:48.9507740Z   GATE_BASE:
+# 2026-12-09T01:01:48.9507909Z   RMD_CI_DEPENDENCY_EVIDENCE: /home/runner/work/_temp/rmd-ci-dependency-evidence-dsTePn/evidence.json
+# 2026-12-09T01:01:48.9508048Z   RMD_CI_DEPENDENCY_DIGEST: 4d16586504c2c4901f3b8f2986a7f3f025d33b29d2e64626fb16363b1aa39a1f
+# 2026-12-09T01:01:48.9508150Z   RMD_CI_DEPENDENCY_PRODUCER_SHA: 2ccf44448f26ea36c26c8068a77049dd7e12f009
+# 2026-12-09T01:01:48.9508203Z ##[endgroup]
+# 2026-12-09T01:02:10.0011954Z PASS  worker-no-mcp-config -- Workers get NO MCP config (MCP auto-approves under bypass, so the surface stays zero) — the worker settings template carries no MCP field, spawnWorker reads no MCP config file, and the only server it may pass the SDK is the in-process, read-only `knowledge` server built with createSdkMcpServer (operator ruling 2026-09-24: allowlisted in-process servers only).
+# 2026-12-09T01:02:10.0014448Z PASS  worker-env-strips-anthropic -- buildWorkerEnv strips every ANTHROPIC_* env var from the child process — a worker never inherits the operator's API key and always falls back to subscription OAuth.
+# 2026-12-09T01:02:10.0015529Z PASS  tasks-yaml-never-machine-written -- plan/tasks.yaml is never machine-written — no writeFileSync/writeFile call anywhere in src/ or bin/ targets it; merge-state is DERIVED FROM GITHUB and only the Architect edits the file, via a plan-only human PR.
+# 2026-12-09T01:02:10.0016775Z PASS  default-budget-usd-100 -- DEFAULT_BUDGET_USD is 100 — the runaway tripwire, not a work allowance.
+# 2026-12-09T01:02:10.0017817Z PASS  containment-fails-closed -- Containment fails closed: an unproven or silently-dropped sandbox BLOCKS the run (throws ContainmentError before any worker writes a byte) rather than allowing it — absence of an outside-cwd write is not itself proof; an OS denial must be OBSERVED.
+# 2026-12-09T01:02:10.0018941Z PASS  merge-gate-required-contexts -- The merge gate's required status checks are [ci-gate, remudero-review] — the ci-gate aggregator (W1-T24) replaced the standalone ci context, so a skipped granular job can never deadlock a merge.
+# 2026-12-09T01:02:10.0019879Z PASS  docs-ws-stage-not-ws0-spike -- README.md does not claim the repo is still the WS-0 spike, or that run-task.ts becomes real in WS-1 -- WS-1 closed 2026-07-15 and run-task.ts is real, dispatched code today.
+# 2026-12-09T01:02:10.0023248Z PASS  docs-required-check-name -- CONTRIBUTING.md names ci-gate, not bare ci, as the required aggregator status check -- matching docs/review-gate.md and live branch protection.
+# 2026-12-09T01:02:10.0024046Z PASS  docs-repo-flag-coverage -- docs/operator-guide.md documents the --repo flag, a real flag parsed by run-task.ts (resolveReviewTarget and the drain/daemon/sweep/fix call sites).
+# 2026-12-09T01:02:10.0025006Z PASS  docs-verb-coverage -- docs/operator-guide.md's command table names every verb in the COMMANDS registry (src/run-task.ts, W1-T47) -- derived from the registry so a verb added later is caught automatically instead of needing this task done again.
+# 2026-12-09T01:02:10.0025985Z PASS  docs-ci-gate-md-removed -- docs/ci-gate.md does not exist as a one-line CI-probe artifact masquerading as documentation -- its real content (the ci-gate aggregator mechanics) lives in docs/review-gate.md.
+# 2026-12-09T01:02:10.0027301Z PASS  check-proof-collapsed-onto-review-executor -- rmd check-proof judges a proof's verdict by calling execWhitelistedProof, the SAME executor the reviewer runs at PR time -- not a second, hand-rolled exit-code check of its own -- so a name-filtered proof that resolves to a file but matches no real test title can no longer read GREEN locally while the reviewer judges it no-match.
+# 2026-12-09T01:02:10.0028910Z PASS  local-gate-invocation-parity -- CLAUDE.md's 'Before you push' section documents the shipped `rmd preflight --ci-parity` entry point as the local pre-push check -- not a hand-rolled scoped-lcov + `git diff --cached` recipe that approximates CI rather than running it.
+# 2026-12-09T01:02:10.0030456Z PASS  docs-fast-forward-escape-hatch -- docs/operator-guide.md names the CLI entry point's checkCliFreshness fast-forward (git merge --ff-only origin/main, before almost any verb's own body runs) and documents RMD_SELF_SYNC_DONE=1 as the idiom that keeps a verb the guide calls read-only provably so -- derived from every COMMANDS registry verb that itself claims read-only-ness, so a verb added later is covered without redoing this task.
+# 2026-12-09T01:02:10.0032396Z PASS  retro-proposal-id-doc-form -- CLAUDE.md's decoding row states the LITERAL retro-proposal form every live citation and every live parser uses ("P48", plus the P29a / P40(i) variants retro.ts:4336's own parser accepts), not the hyphenated "P-N" metavariable notation that no live citation or parser recognizes -- while the G-N and DR-N clauses keep their own, literal and correct, hyphens.
+# 2026-12-09T01:02:10.0034191Z PASS  plan-format-covers-shards -- MASTER-PLAN.md §2 documents BOTH plan-record surfaces -- the plan/tasks.yaml monolith and the plan/tasks.d/<id>-<kebab-slug>.yaml shard a NEW task must use -- states that appending a new task to the monolith is refused, and records that loadPlan merges both surfaces and fails loud on a duplicate task id across them.
+# 2026-12-09T01:02:10.0035934Z PASS  plan-state-claims-self-consistent -- MASTER-PLAN.md does not assert a task id BOTH shipped (the '## SHIPPED log' section, in either its long-form W<n>-T<n> or house-style compressed-pair T<n>/#<pr> notation) AND not-shipped (a 'not shipped'/'unbuilt'/'did not ship' line elsewhere) -- scripts/plan-state- claims.mjs names the id and both lines when it finds one.
+# 2026-12-09T01:02:10.0037515Z PASS  worker-loads-no-claude-md -- A dispatched worker never loads CLAUDE.md. spawnWorker passes the SDK's isolation option `settingSources: []`, which the installed SDK documents as the option that must include 'project' to load CLAUDE.md files — so the file is a context tax on INTERACTIVE sessions in this checkout, never on the fleet's own workers (W1-T2759).
+# 2026-12-09T01:02:10.0038174Z
+# 2026-12-09T01:02:10.0038276Z claims-check: OK -- all 18 claim(s) hold.
