@@ -12,7 +12,7 @@ import { closeSync, constants, existsSync, fstatSync, openSync, readdirSync, rea
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { isMainThread, parentPort, SHARE_ENV, Worker, workerData } from "node:worker_threads";
-import { setLedgerMemoRetentionContext } from "./ledger-union.js";
+import { installLedgerRotationReadSink, LEDGER_ROTATION_READS_STEP, setLedgerMemoRetentionContext } from "./ledger-union.js";
 import { fixedClock, systemClock, type Clock } from "./clock.js";
 import { captureSelectedRegistryIntent, copySelectedRegistryIntent, selectedRegistryObserverFromIntent,
   type SelectedRegistryConsumerOptions, type SelectedRegistryIntent } from "./selected-registry-consumers.js";
@@ -2921,6 +2921,8 @@ function hostOf(slowLane: SlowLaneConfig | undefined): { host?: HostViewConfig }
  */
 export function runReadModelProcessChild(): void {
   const send = (value: unknown): void => { if (process.connected) process.send!(value as never); };
+  // W1-T17591: this process's rotation inflates, booked to the code that asked for each.
+  installLedgerRotationReadSink((reads) => send({ type: "log", step: LEDGER_ROTATION_READS_STEP, extra: { thread: "read-model", pid: process.pid, ...reads } }));
   process.on("disconnect", () => process.exit(0));
   process.once("message", (first: { type?: string; data?: Omit<ReadModelWorkerData, "signal">; stopReceipt?: string }) => {
     if (first?.type !== "init" || !first.data) return void process.exit(1);
