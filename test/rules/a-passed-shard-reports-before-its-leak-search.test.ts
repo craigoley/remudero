@@ -9,6 +9,7 @@
  * failed shard, still runs in place; a search that cannot run is a red, never silence.
  */
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -130,6 +131,10 @@ test("W1-T17701 a search that cannot be handed off, or belongs to a failed shard
 });
 
 test("W1-T17701 a handed-off search that cannot run is red and says so", () => {
+  // As the workflow runs it: plain node, and the process exits with the refusal.
+  const child = spawnSync(process.execPath, [join(REPO_ROOT, "scripts/pool-leak-search.mjs")], { cwd: REPO_ROOT, encoding: "utf8" });
+  assert.equal(child.status, 1, child.stderr);
+  assert.match(child.stdout, /^::error::pool-leak-search: --record <record\.json> is required/m);
   withShard(({ root, spawn, calls, log }) => {
     const run = (argv: string[]) => search(argv, { root, spawn, env: {}, log: (line) => log.push(line) });
     const record = join(root, "record.json");
