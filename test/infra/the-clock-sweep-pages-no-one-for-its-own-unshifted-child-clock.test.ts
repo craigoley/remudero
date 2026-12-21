@@ -1,15 +1,16 @@
 import assert from "node:assert/strict";
-import { join } from "node:path";
 import { test } from "node:test";
-import { pathToFileURL } from "node:url";
-import { REPO_ROOT } from "#test/helpers/repo-root.js";
+// @ts-expect-error untyped .mjs script
+import * as aggregateScript from "#scripts/clock-sweep-aggregate.mjs";
+// @ts-expect-error untyped .mjs script
+import * as deliverScript from "#scripts/clock-sweep-deliver.mjs";
+// @ts-expect-error untyped .mjs script
+import * as sweepScript from "#scripts/clock-sweep.mjs";
 
 type Main = (deps: Record<string, unknown>) => number;
-// A static import of an untyped .mjs script is a TS7016.
-const script = (name: string): Promise<unknown> => import(pathToFileURL(join(REPO_ROOT, "scripts", name)).href);
-const { main: aggregate } = (await script("clock-sweep-aggregate.mjs")) as { main: Main };
-const { parseNewDrift } = (await script("clock-sweep-deliver.mjs")) as { parseNewDrift: (report: string) => { suite: string; fuse: number | null }[] };
-const { isProbeArtifact, main: sweep, SWEEP_SHIFT_DAYS } = (await script("clock-sweep.mjs")) as {
+const { main: aggregate } = aggregateScript as unknown as { main: Main };
+const { parseNewDrift } = deliverScript as unknown as { parseNewDrift: (report: string) => { suite: string; fuse: number | null }[] };
+const { isProbeArtifact, main: sweep, SWEEP_SHIFT_DAYS } = sweepScript as unknown as {
   isProbeArtifact: (row: { fuse: number | null; cause: string | undefined }) => boolean; main: Main; SWEEP_SHIFT_DAYS: number;
 };
 
