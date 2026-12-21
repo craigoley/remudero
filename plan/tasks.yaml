@@ -13751,3 +13751,13 @@
 # (plan/tasks.d/W1-T3764-*.yaml) is already `retirement: closed`; #6029 made the control accept
 # /^(?:hooks\/pre-push:)?1:#!\/bin\/sh$/m and test/a-proof-can-name-an-extensionless-file.test.ts
 # passes (6/6) on main. Nothing left to change; W1-T5973 (scope update) is therefore moot.
+
+# W1-T15030 — A review run renews its GitHub App token before it publishes, retries once on 401,
+# posts only while it holds its claim, and a run that dies leaves no pending status the sweep cannot re-admit
+# Source: https://github.com/craigoley/remudero/pull/21071 (merged).
+# Criterion 3
+# claim: A remudero-review status 'pending (owned by run X)' whose run X has no live process and no ledger row for 30 minutes is treated as unowned, so the sweep re-admits the PR at that head
+# proof: unit test: W1-T15030 criterion 3: an orphaned pending owner does not block re-admission
+# Criterion 4
+# claim: A review run whose claim another run took over (review.pending_posted with took_over_run naming it) posts no status, disarms nothing and opens no escalation; it records review.post_refused with reason claim_lost
+# proof: unit test: W1-T15030 criterion 4: a run that lost its claim cannot post
