@@ -25606,8 +25606,11 @@ export interface FixDispatchChildPorts {
    *  The child reads it before any network read and again when its recheck refuses. A read that throws refuses the child. */
   reviewInFlight?: (pr: Pick<OpenPrView, "headSha" | "prUrl">) => string | undefined;
   /** W1-T17013: whether a ci.yml run for `headSha` is queued or in progress NOW, read at act time: `undefined` when it
-   *  cannot be read. Absent, the recheck reads nothing (a test or a caller with no GitHub). */
-  readLiveCiRun?: (headSha: string) => Promise<boolean | undefined>;
+   *  cannot be read. Absent, the recheck reads nothing (a test or a caller with no GitHub).
+   *  `startedAfter` (an ISO time, the newest failure's completion): only a live run whose current attempt started AFTER
+   *  it counts, so the run that produced the red, still running its other jobs, does not. A live run with no readable
+   *  start time counts. */
+  readLiveCiRun?: (headSha: string, startedAfter?: string) => Promise<boolean | undefined>;
 }
 
 export type FixDispatchRecheckPorts = Pick<FixDispatchChildPorts,
@@ -25662,6 +25665,18 @@ export async function childMergeFacts(
   };
 }
 
+/** The newest completion time across the red's failures, or `undefined` when any failure carries none (then every live run
+ *  counts, as before W1-T17633). */
+export function newestFailureCompletion(failures: readonly Pick<CiFailure, "completedAt">[]): string | undefined {
+  let newest: { at: number; text: string } | undefined;
+  for (const failure of failures) {
+    const at = failure.completedAt === undefined ? NaN : Date.parse(failure.completedAt);
+    if (!Number.isFinite(at)) return undefined;
+    if (newest === undefined || at > newest.at) newest = { at, text: failure.completedAt! };
+  }
+  return newest?.text;
+}
+
 /**
  * W1-T9114 — THE CHILD'S RECHECK, run before it takes its own claim: the fleet hold, the PR's current state and head, and the
  * canonical task (merged, retired, or its context changed since the sweep decided). A port that throws or cannot answer refuses:
@@ -25690,9 +25705,12 @@ export async function recheckFixDispatch(
     // W1-T17013: a CI-red round was decided on a view that can be older than a CI run started since (core #22327: a light
     // pass decided at 15:36, re-ran jobs itself, and dispatched at 16:28 while that rerun was live). At act time, a live run
     // for the head decides the red, not this round; an unreadable answer is not permission to spend one.
+    // W1-T17633: only a run started after the red decides it. The run that produced the red, still running its other jobs,
+    // decides nothing more about the failed ones, so the fix is admitted on the first red; a rerun or a new run still waits.
     const ciHead = (adopted ?? envelope).pr.headSha;
     if (ports.readLiveCiRun && (envelope.evidence.ciFailures?.length ?? 0) > 0 && !envelope.evidence.resumeCi && ciHead) {
-      const liveRun = await timed("child-live-ci", () => ports.readLiveCiRun!(ciHead));
+      const redDecidedAt = newestFailureCompletion(envelope.evidence.ciFailures ?? []);
+      const liveRun = await timed("child-live-ci", () => ports.readLiveCiRun!(ciHead, redDecidedAt));
       if (liveRun === undefined) return refuse(`whether a CI run for ${ciHead} is live could not be read`);
       if (liveRun) return refuse(`a CI run for ${ciHead} is queued or in progress — its result decides this red, not a round decided before it`);
     }
