@@ -1441,6 +1441,7 @@
     "memory.shed_held": "W1-T15181: an audit row for the operator, at most one per shed episode, naming the condition missing; nothing decides on it.",
     "memory_budget.distance_rank_shadow": "W1-T15397: a shadow row naming where the distance-to-merge order would have put a different start at the head of a process's memory admission queue; nothing decides on it until 24 h of rows are compared (W1-T15398).",
     "object_reaper.gc_log_cleared": "An operator-facing record that the reaper removed a stale gc.log after a clean full pass, with its age and first line; the following repository_maintenance.complete row carries the gc.log verdict every reader uses, so nothing re-reads it.",
+    "ops.alert_inbox_retired": "W1-T17660: an audit receipt that a closed security-alert ask was removed from the Inbox; the proposal registry carries the current state, so nothing needs to read this row.",
     "plan.not_run": "W1-T15068: the receipt that a plan worker never started (a fleet hold or a retired daemon withheld it), so the lane filed nothing and released its ids. Nothing decides on the row; the next run plans again.",
     "plan.ops_checkout_unreadable": "W1-T14642: a diagnostic that the ops catalog checkout could not be read; the pass leaves the ops catalog alone and the next pass reads again, so nothing re-reads the row.",
     "plan.ops_landing": "W1-T14642: an audit row for the operator naming the ops landing PR and how many records landed, waited or were refused; the PR carries the state, so nothing re-reads the row.",
