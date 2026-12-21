@@ -861,7 +861,7 @@ export async function unclassifiedHoldRecorded(ledgerPath: string | undefined, h
 
 /** W1-T16994: the {@link armIfVerdictPermitsAsync} context of one reviewed head, the same for a fresh verdict and a replayed one.
  *  The arm itself reads this head's `review.posted` row, refuses a capped or non-success verdict, and re-reads the live head. */
-function reviewedHeadArmContext({ owner, repo, runId, reviewAttemptId, ...head }: {
+export function reviewedHeadArmContext({ owner, repo, runId, reviewAttemptId, ...head }: {
   owner: string; repo: string; prUrl: string; taskId: string; headSha: string; ledgerPath: string; headRefName?: string;
   log: (step: string, extra?: Record<string, unknown>) => void; runId: string; reviewAttemptId?: string; repoMode?: "shadow" | "live";
 }): Parameters<typeof armIfVerdictPermitsAsync>[1] {
