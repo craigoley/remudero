@@ -128,6 +128,18 @@
       "grepHint": "W1-T15539 live origin state"
     },
     {
+      "path": "docs/audits/followup-w1-t16663-live-frequency.md",
+      "title": "Live fix preflight head move frequency",
+      "summary": "The supplied ledger records **0 `head-moved` outcomes among 48 `fix.done` rows",
+      "grepHint": "Live fix preflight head move frequency"
+    },
+    {
+      "path": "docs/audits/gardener-sealed-landing-last-test-hang-2026-12.md",
+      "title": "Sealed-landing gardener final-test stall audit",
+      "summary": "The final-test stall did not recur in eight matched runs, and its historical cause remains undetermined.",
+      "grepHint": "Sealed-landing gardener final-test stall audit"
+    },
+    {
       "path": "docs/audits/grep-proof-retirements.md",
       "title": "Grep-proof retirements — which commit closed each task",
       "summary": "A read-only replay over origin/main at `828e86e7cb6f2301d470634e1f4adaeaa17f50a7`.",
@@ -278,10 +290,34 @@
       "grepHint": "W1-T16288 task record location"
     },
     {
+      "path": "docs/audits/w1-t16749-authoritative-record.md",
+      "title": "W1-T16749 authoritative record search",
+      "summary": "",
+      "grepHint": "W1-T16749 authoritative record search"
+    },
+    {
       "path": "docs/audits/w1-t17015-authoritative-record.md",
       "title": "W1-T17015 authoritative record search",
       "summary": "authoritative-record-verdict: FOUND `craigoley/remudero-ops@24f75f9da5ad46646901f2027d62e5a7cfd13604` `plan/tasks.d/W1-T17015-ledger-rotation-keeps-the-direct-…",
       "grepHint": "W1-T17015 authoritative record search"
+    },
+    {
+      "path": "docs/audits/w1-t17298-ci-log-retrieval.md",
+      "title": "Retrieve the CI logs the committed forensic account cites and record the outcome of each run",
+      "summary": "GitHub records both cited Actions runs for PR #21229 as failures.",
+      "grepHint": "Retrieve the CI logs the committed forensic account cites and record the outcome of each run"
+    },
+    {
+      "path": "docs/audits/w1-t17298-scope-reconciliation.md",
+      "title": "Reconcile the forensic account's scope claims against the retrieved spec and CI evidence",
+      "summary": "Two inherited fix-lane fixtures account for the wall-clock abandonment failures in the two cited CI runs.",
+      "grepHint": "Reconcile the forensic account's scope claims against the retrieved spec and CI evidence"
+    },
+    {
+      "path": "docs/audits/w1-t17298-task-spec-lookup.md",
+      "title": "W1-T17298 task record lookup",
+      "summary": "The original task record for source run `W1-T17298-1797568433714` was found",
+      "grepHint": "W1-T17298 task record lookup"
     },
     {
       "path": "docs/audits/wider-gate-stall-outcomes.md",
@@ -478,7 +514,7 @@
     {
       "path": "docs/forensics/check-proof-executor-parity-timeout.md",
       "title": "Check-proof executor parity timeout",
-      "summary": "Measurements at `0c6054132a0879b6696b38eec78e78da08c49933` on Node v24.23.0, Linux.",
+      "summary": "Focused December 20 reruns isolate the 60000 ms baseline timeout; the 180000 ms controls complete.",
       "grepHint": "Check-proof executor parity timeout"
     },
     {
@@ -765,9 +801,9 @@
     },
     {
       "path": "docs/forensics/heartbeat-shift-control.md",
-      "title": "Shifted heartbeat control: failure not reproduced",
-      "summary": "The heartbeat suite passes at every requested shift on the inspected HEAD; no failing assertion or defect class can be established from these runs.",
-      "grepHint": "Shifted heartbeat control: failure not reproduced"
+      "title": "Shifted heartbeat control and publish failure",
+      "summary": "The heartbeat interval passed at every measured shift. The historical failure occurred at the shell exit assertion in the separate publish subtest.",
+      "grepHint": "Shifted heartbeat control and publish failure"
     },
     {
       "path": "docs/forensics/held-unpublished-retirement-conflict.md",
@@ -1256,6 +1292,12 @@
       "grepHint": "W1-T15495 record custody"
     },
     {
+      "path": "docs/forensics/w1-t15532-authoritative-record.md",
+      "title": "W1-T15532 authoritative record",
+      "summary": "Canonical record: not present in the public plan. The task contract lives in the private ops task catalog, which this checkout does not carry; its locator and…",
+      "grepHint": "W1-T15532 authoritative record"
+    },
+    {
       "path": "docs/forensics/w1-t15590-record-location.md",
       "title": "W1-T15590 task record location",
       "summary": "record-verdict: found",
@@ -1352,6 +1394,12 @@
       "grepHint": "W1-T16916 contract and incident CI recovery"
     },
     {
+      "path": "docs/forensics/w1-t17164-authoritative-record.md",
+      "title": "W1-T17164 task record on origin/main",
+      "summary": "origin/main commit: `8b53587c658f66d0afc0b439e0a00497760c1449`",
+      "grepHint": "W1-T17164 task record on origin/main"
+    },
+    {
       "path": "docs/forensics/w1-t9930-blocked-inflight-attribution.md",
       "title": "W1-T9930: blocked_inflight verdicts versus the lifetime attribution counter",
       "summary": "Evidence: every ledger row with `task_id` W1-T9930, taken from the live `ledger.ndjson` plus all",
@@ -1368,6 +1416,12 @@
       "title": "Why a review refuses head-task-metadata-unavailable",
       "summary": "Partial forensic record for W1-T10346: verified mechanisms and historical reports, with the missing cohort evidence identified explicitly.",
       "grepHint": "Why a review refuses head-task-metadata-unavailable"
+    },
+    {
+      "path": "docs/forensics/wipe-test-harness-dotfiles.md",
+      "title": "Do harness dotfiles make wipe-test trees appear dirty?",
+      "summary": "The observed dotfiles do not establish harness contamination: the candidate root files are tracked and unchanged, while the surviving sandbox's dirt consists o…",
+      "grepHint": "Do harness dotfiles make wipe-test trees appear dirty?"
     },
     {
       "path": "docs/forensics/wipe-test.md",
@@ -1574,6 +1628,12 @@
       "grepHint": "One actionable human-gate projection, with the Inbox as its front door (W1-T5021)"
     },
     {
+      "path": "docs/recon/kimi-k3-1-pro-canary-ruling.md",
+      "title": "Kimi-K3.1-Pro canary ruling status",
+      "summary": "Checkout observation at `532a509615539537392e323a567d2d4ed4feb93b`; HEAD and the locally",
+      "grepHint": "Kimi-K3.1-Pro canary ruling status"
+    },
+    {
       "path": "docs/recon/light-pass-review-admission-order-and-width.md",
       "title": "Light-pass review admission: order and width (W1-T10992)",
       "summary": "Recon only. This report changes no code, configuration or ledger. Any change it recommends is a separate filing.",
@@ -1674,6 +1734,12 @@
       "title": "Diagnose the missing spawn callback in the shell-less fix-round test",
       "summary": "The writable Codex retry reaches the real provider adapter, then native-cache ancestor validation throws before argv construction or the fixture's child-proces…",
       "grepHint": "Diagnose the missing spawn callback in the shell-less fix-round test"
+    },
+    {
+      "path": "docs/recon/source-text-cash-cap-census.md",
+      "title": "Cash-cap source-text census finding",
+      "summary": "Close the finding as stale. The flagged test is absent from `origin/main`, and the source-text census passes.",
+      "grepHint": "Cash-cap source-text census finding"
     },
     {
       "path": "docs/recon/the-polled-404.md",

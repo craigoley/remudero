@@ -873,6 +873,9 @@ export interface MachineJudgeComposedPlan {
   refusal?: string;
   /** Public records the composition holds (a duplicate id, or a public record naming an ops id), as the dispatch tick holds them. */
   heldPublic: number;
+  /** W1-T17635: the ops checkout each ops-only record's `sourcePath` is anchored in. Absent: no checkout is known, so each
+   *  ops-only record carries no `sourcePath` and the caller holds it out of judgement (W1-T15246). */
+  opsCheckoutDir?: string;
 }
 
 /**
@@ -883,31 +886,41 @@ export interface MachineJudgeComposedPlan {
  * public plan itself with a refusal code. `opsSnapshot` is the producer: absent, the named destination's snapshot is read.
  */
 export async function machineJudgeComposedPlan(
-  publicPlan: Plan, sources: { stateDir?: string; opsSnapshot?: () => Promise<OpsCatalogSnapshot | undefined> | OpsCatalogSnapshot | undefined } = {},
+  publicPlan: Plan, sources: {
+    stateDir?: string;
+    opsSnapshot?: () => Promise<OpsCatalogSnapshot | undefined> | OpsCatalogSnapshot | undefined;
+    /** W1-T17635: the ops checkout to anchor ops-only records in when `opsSnapshot` is given; a named destination's own
+     *  checkout is used when the snapshot is read from it. */
+    opsCheckoutDir?: string;
+  } = {},
 ): Promise<MachineJudgeComposedPlan> {
   const publicOnly = (refusal?: string): MachineJudgeComposedPlan =>
     ({ plan: publicPlan, opsIds: new Set(), heldPublic: 0, ...(refusal === undefined ? {} : { refusal }) });
   let snapshot: OpsCatalogSnapshot | undefined;
+  let opsCheckoutDir = sources.opsCheckoutDir;
   if (sources.opsSnapshot !== undefined) snapshot = await sources.opsSnapshot();
   else {
     const destination = planDestinationRepository(sources.stateDir);
     if (destination.outcome === "off") return publicOnly();
     if (destination.outcome === "unreadable") return publicOnly("destination-unreadable");
     snapshot = await readOpsCatalogSnapshotAsync({ repository: `${destination.owner}/${destination.repo}` });
+    opsCheckoutDir = destination.checkoutDir;
   }
   if (snapshot === undefined) return publicOnly("absent");
   if (snapshot.outcome !== "ok" || snapshot.plan === undefined) return publicOnly(snapshot.outcome === "ok" ? "unreadable" : snapshot.outcome);
   const composition = composeSecondaryPlan(publicPlan, snapshot.plan);
   if (composition.outcome !== "ok") return publicOnly(`compose-${composition.outcome}`);
+  // W1-T17635: with a known ops checkout an ops-only record is anchored there (`<checkout>/<plan>/tasks.d/<file>`), the
+  // shape W1-T14656's ops landing addresses a record by, so the judge rules on it and lands its rewrite in the ops repo.
+  const opsPlanDir = opsCheckoutDir === undefined ? undefined : resolveRepoLayout(opsCheckoutDir).planDir;
   const tasks = composition.plan.tasks.map((task) => {
     if (!composition.secondaryIds.has(task.id)) return task;
-    const { sourcePath: _held, ...rest } = task;
-    void _held;
-    return rest as Task;
+    const { sourcePath, ...rest } = task;
+    return (opsPlanDir !== undefined && sourcePath !== undefined ? { ...rest, sourcePath: join(opsPlanDir, sourcePath) } : rest) as Task;
   });
   const publicKept = tasks.length - composition.secondaryIds.size;
   return { plan: { tasks, byId: new Map(tasks.map((task) => [task.id, task])) }, opsIds: composition.secondaryIds,
-    heldPublic: publicPlan.tasks.length - publicKept };
+    heldPublic: publicPlan.tasks.length - publicKept, ...(opsPlanDir === undefined ? {} : { opsCheckoutDir: opsCheckoutDir! }) };
 }
 
 /** What the machine judge reads that a pass can change: the plan tree it judges (and its risk policy, which
@@ -1632,7 +1645,13 @@ export async function runMachineFilingJudge(ports: MachineJudgePorts): Promise<M
       ports.log("machine_judge.reused", { task_id: task.id, action: judged.ruling.action, pin: cached.pin });
       continue;
     }
-    if (!judged.byOperator) state.rulings[task.id] = { pin: taskRulingPin(task), ruling: judged.ruling, bar: judged.bar };
+    if (!judged.byOperator) {
+      state.rulings[task.id] = { pin: taskRulingPin(task), ruling: judged.ruling, bar: judged.bar };
+      // W1-T17676: saved as it is made. A pass is a model call per record and can outlast a daemon handoff, which ends
+      // it before landing (2026-12-21: two passes of ~11 min died at the 15:42Z and 16:37Z handoffs, no ruling saved).
+      // The next pass reuses each saved ruling whose pin still matches (machine_judge.reused) and reaches landing.
+      writeAtomic(statePath, JSON.stringify(state) + "\n");
+    }
     ports.log("machine_judge.ruled", {
       task_id: task.id,
       action: judged.ruling.action,

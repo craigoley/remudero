@@ -590,8 +590,9 @@ export function main({
   const started = now();
   for (const suite of ordered) {
     if (now() - started >= SWEEP_BUDGET_MS) break;
+    const suiteStarted = sharded ? now() : undefined;
     const r = run(suite, SWEEP_SHIFT_DAYS);
-    results.set(suite, r);
+    results.set(suite, sharded ? { ...r, ms: now() - suiteStarted } : r);
     done++;
     const verdict = r.failed ? (isExcluded(artifacts, suite) ? "fail (known artifact)" : "FAIL") : "ok";
     write(`  [${String(done).padStart(3)}/${slice.length}] ${verdict.padEnd(21)} ${suite}\n`);
@@ -603,7 +604,7 @@ export function main({
     writeJson(resultsOut, {
       version: 1, shard: shard.i, of: shard.n, candidates: candidates.length, runnable: runnable.length, order,
       elapsedMs: now() - started, ran: [...results.keys()], unreached,
-      results: [...results].map(([suite, r]) => ({ suite, failed: r.failed })), drift,
+      results: [...results].map(([suite, r]) => ({ suite, failed: r.failed, ms: r.ms })), drift,
     });
     if (unreached.length) log(`\nUNREACHED — ${unreached.length} suite(s) not run inside the ${SWEEP_BUDGET_MS / 60000}-minute budget: ${unreached.slice(0, 10).join(", ")}${unreached.length > 10 ? ` + ${unreached.length - 10} more` : ""}`);
     log(`\nshard ${shard.i}/${shard.n} wrote ${resultsOut}: ${results.size} run, ${drift.length} failing; the merge classifies them.`);

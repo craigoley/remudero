@@ -289,6 +289,7 @@ test("the committed registry parses and puts core, site and console in the remud
       ["ops", "remudero", "craigoley/remudero-ops", true],
       ["oleyarcade", "remudero", "craigoley/oley-arcade", true],
       ["wreckterra", "remudero", "craigoley/wreckterra", true],
+      ["askthebot", "remudero", "craigoley/askthebot", true],
     ],
   );
 });
@@ -300,7 +301,8 @@ test("W1-T13700: the committed registry runs remudero-ops live, and every other 
     parsed.instances.map((i) => [i.name, i.mode ?? "live"]),
     // W1-T14552: oleyarcade, added after this ruling, is the one shadow row; the four before it stay live.
     // W1-T14594: wreckterra joins as a second shadow row; W1-T14794 promotes it to live; W1-T15682 promotes oleyarcade.
-    [["core", "live"], ["site", "live"], ["console", "live"], ["ops", "live"], ["oleyarcade", "live"], ["wreckterra", "live"]],
+    // W1-T17648: askthebot joins as a shadow row.
+    [["core", "live"], ["site", "live"], ["console", "live"], ["ops", "live"], ["oleyarcade", "live"], ["wreckterra", "live"], ["askthebot", "shadow"]],
   );
   // The ruling is written out: an absent mode also reads live, so only the ops block's own key tells
   // the promotion from a dropped one.
@@ -322,7 +324,8 @@ test("W1-T14794 every other registry row keeps its mode", () => {
   assert.deepEqual(
     parseInstanceRegistry(text).instances.filter((i) => i.name !== "wreckterra").map((i) => [i.name, i.mode ?? "live"]),
     // W1-T15682: oleyarcade has since been promoted to live by operator ruling.
-    [["core", "live"], ["site", "live"], ["console", "live"], ["ops", "live"], ["oleyarcade", "live"]],
+    // W1-T17648: askthebot joins in shadow mode.
+    [["core", "live"], ["site", "live"], ["console", "live"], ["ops", "live"], ["oleyarcade", "live"], ["askthebot", "shadow"]],
   );
 });
 
@@ -338,11 +341,12 @@ test("W1-T15682 every other registry row keeps its mode", () => {
   const text = readFileSync(join(REPO_ROOT, ".remudero", "daemon-instances.yaml"), "utf8");
   assert.deepEqual(
     parseInstanceRegistry(text).instances.filter((i) => i.name !== "oleyarcade").map((i) => [i.name, i.mode ?? "live"]),
-    [["core", "live"], ["site", "live"], ["console", "live"], ["ops", "live"], ["wreckterra", "live"]],
+    [["core", "live"], ["site", "live"], ["console", "live"], ["ops", "live"], ["wreckterra", "live"], ["askthebot", "shadow"]],
   );
-  // Every row other than oleyarcade is byte-identical: the text before the oleyarcade row, and the wreckterra row onward.
+  // Every row other than oleyarcade is byte-identical: the text before the oleyarcade row, and the wreckterra row up to
+  // the askthebot row that W1-T17648 appends after it.
   const head = text.slice(0, text.indexOf("\n  oleyarcade:") + 1);
-  const tail = text.slice(text.indexOf("\n  wreckterra:"));
+  const tail = text.slice(text.indexOf("\n  wreckterra:"), text.indexOf("\n  askthebot:") + 1);
   assert.equal(createHash("sha256").update(head).digest("hex"), "ba8ce534178d7f2d3fd039a1b197a2f4502a29528eeca6a321024f0304b4cd9a");
   assert.equal(createHash("sha256").update(tail).digest("hex"), "0e3cc2f3a97d8bd1fc3119be03e02b255b8f4cf3dcd3c5d750ad598ebe437300");
 });
@@ -356,6 +360,17 @@ test("W1-T14594: wreckterra joins in shadow mode and the five rows before it sta
   // W1-T15682: re-pinned for the oleyarcade row's promotion to live; the four rows before it are unchanged.
   const before = text.slice(0, text.indexOf("\n  wreckterra:") + 1);
   assert.equal(createHash("sha256").update(before).digest("hex"), "93d0823c3231ff142171a85590bbb2629510e485dd36adfe615cbb1ad107c2b2");
+});
+
+test("W1-T17648: askthebot joins in shadow mode and every row before it stays byte-identical", () => {
+  const text = readFileSync(join(REPO_ROOT, ".remudero", "daemon-instances.yaml"), "utf8");
+  const askthebot = parseInstanceRegistry(text).instances.find((i) => i.name === "askthebot");
+  assert.deepEqual([askthebot?.mode, askthebot?.project, askthebot?.repo, askthebot?.live], ["shadow", "remudero", "craigoley/askthebot", true]);
+  // Written out: an absent mode reads live, so only the row's own key keeps it in shadow.
+  assert.match(text.slice(text.indexOf("\n  askthebot:")), /^ {4}mode: shadow$/m);
+  // The registry as it stood before this row, byte for byte: re-pin it only when an existing row truly changes.
+  const before = text.slice(0, text.indexOf("\n  askthebot:") + 1);
+  assert.equal(createHash("sha256").update(before).digest("hex"), "73c6eb49d155809b29f071582d89cf511cd887c4561e4f4dcb8a736a38162f2a");
 });
 
 // The two shell readers REFUSE an unknown field, so the project layer is only safe to add because

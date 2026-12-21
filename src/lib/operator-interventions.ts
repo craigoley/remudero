@@ -329,6 +329,8 @@ export function interventionIncidentEvent(row: OperatorInterventionRow, nowMs: n
     step: "incident.event",
     source: "sre-lane",
     kind: INTERVENTION_INCIDENT_KIND,
+    // W1-T14647: the lane-owned intervention template (incident-templates.ts); the row keeps its own fingerprint.
+    template_id: "sre-lane.intervention",
     name: row.cause_class,
     fingerprint: interventionFingerprint(row.cause_class, file),
     subject: file === undefined ? `cause=${row.cause_class}` : `cause=${row.cause_class} file=${file}`,

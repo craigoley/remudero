@@ -26,7 +26,7 @@ import { CHILD_ENTRY_SPAWNED_STEP, childEntryArgv, childEntrySpawnedRow } from "
 import { checkoutHeadStamp } from "./checkout-head.js";
 import { CI_FRICTION_LEDGER_STEPS, ciFrictionRoundsFromLedger, ciFrictionShadowJournalName, gitCiFrictionOwnerSearch, journaledAddedByPr, priceCiFrictionCauses, readCiFrictionLedgerRecords, readGateFireRateReport, withoutBirthRounds, type CiFrictionGit } from "./ci-friction-gardener.js";
 import { fixedClock, systemClock, type Clock } from "./clock.js";
-import { gardenLedgerBucket, type GardenerDeps } from "./gardener.js";
+import { GARDEN_LEDGER_BUCKET_MS, gardenLedgerBucket, type GardenerDeps } from "./gardener.js";
 import { ghJsonAsync, ghTextAsync } from "./github-transport.js";
 import { runFlakeIncidentGardener } from "./flake-incident-gardener.js";
 import { FLOW_GARDENER_FAILED_STEP, FLOW_WOULD_FILE_STEP, flowCiGateReader, flowCiReader, flowOpenQueueReader, flowPassDue, runFlowGardener, type AdmissionFlowInput } from "./flow-gardener.js";
@@ -91,6 +91,7 @@ export const REGISTERED_GARDEN_NAMES = [
   // W1-T13750: work held by a known transient refusal is re-probed on the events that can clear it, then re-run
   // through its own path (the operator's own refused `rmd approve`, or the action's own next pass).
   "stuck-state",
+  "efficiency",
   "papercuts",
 ] as const;
 
@@ -323,7 +324,24 @@ const sameInterval = (intervalMs: number) => intervalMs;
 const FLOW_DUE_PROBE_INTERVAL_MS = 60 * 60 * 1000;
 const PAPERCUTS_DEFERRAL_RETRY_MS = 5 * 60_000;
 
+/** Recover the efficiency pass's measured history and filings if its local state is lost. */
+export function efficiencyReceipts(rows: readonly Record<string, unknown>[]) {
+  const samples: Array<{ source: string; at: number; minutes: number; steps: string[] }> = [];
+  const filed = new Map<string, string>();
+  for (const row of rows) {
+    if (typeof row.source !== "string") continue;
+    if (row.step === "efficiency.filed" && typeof row.filing === "string") filed.set(row.source, row.filing);
+    if (row.step !== "efficiency.sample" || typeof row.since !== "string" || typeof row.waste_minutes !== "number" ||
+        !Number.isFinite(row.waste_minutes) || row.waste_minutes < 0 || !Array.isArray(row.steps)) continue;
+    const at = Date.parse(row.since);
+    if (Number.isFinite(at)) samples.push({ source: row.source, at, minutes: row.waste_minutes,
+      steps: row.steps.filter((step): step is string => typeof step === "string") });
+  }
+  return { samples, filed };
+}
+
 export function gardenSchedule(name: RegisteredGardenName): GardenSchedule {
+  if (name === "efficiency") return { intervalFor: i => Math.max(i, GARDEN_LEDGER_BUCKET_MS), minIntervalMs: GARDEN_LEDGER_BUCKET_MS, hourly: false };
   if (name === "inbox") return { intervalFor: i => Math.max(i, 15 * 60_000), minIntervalMs: 15 * 60_000, hourly: false };
   if (name === "host-resource") {
     return { intervalFor: (i) => Math.max(1_000, Math.min(i, HOST_RESOURCE_MIN_INTERVAL_MS)), minIntervalMs: HOST_RESOURCE_MIN_INTERVAL_MS, hourly: false };

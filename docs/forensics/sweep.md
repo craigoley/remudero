@@ -11630,3 +11630,20 @@ Measurement: re-run the W1-T10653 cost query, `review-failed:<n> unmet criterion
 cause, over equal 14-day windows before and after the merge. It moved if the cause's share of
 total PR-hours falls below the 1.3% pre-T7091 baseline and the maximum single-PR open-escalation
 stand-down age stays under `HELD_ESCALATION_SLO_MS`.
+
+## restartAdmission: W1-T12160 and W1-T12228 are both merged
+
+Both tasks are merged on origin/main: W1-T12160 as 728b3c1015 (#17890, 2026-11-11) and
+W1-T12228 as 63ca4d72d8 (#18003, 2026-11-12).
+
+- W1-T12160 edits the body of `restartAdmission` in `src/lib/daemon.ts`: past the drain
+  deadline, with the exit drain not begun, a review is admitted once (`daemon.restart_hold_ended`),
+  and no review is admitted after the exit drain has begun.
+- W1-T12228 does not edit that body. Its edit sits in `runDaemon` in `src/lib/daemon.ts`, where the
+  four freshness constants become policy rows read through `restartBounds()` and daemon options
+  such as `freshnessLikelyFraction` and `freshnessMaxDrainWaitMs`. `restartAdmission` reaches them
+  through `likelyRestartAdmission` when no restart window is latched.
+
+The two edits do not conflict: they touch different lines of `runDaemon`, and W1-T12228 merged
+after W1-T12160 with no overlap to resolve, so no resolving commit was needed. On origin/main
+`restartAdmission` carries W1-T12160's guard and takes W1-T12228's values.

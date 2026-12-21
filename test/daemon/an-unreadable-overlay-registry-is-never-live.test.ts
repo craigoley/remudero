@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { lstatSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -30,12 +30,15 @@ test("W1-T13763 criterion 1: an unreadable overlay registry refuses mode resolut
   );
 });
 
-test("W1-T13763 criterion 2: a missing registry without a pointer still resolves live", (t) => {
+test("W1-T13763 criterion 2: a missing pointer (ENOENT) still resolves live", (t) => {
   const { root } = fixture(t);
   const text = readInstanceRegistryText(root);
   assert.equal(text, undefined);
   assert.equal(instanceMode(ownerRepo, text), "live");
+});
 
+test("W1-T14348 criterion 2: a non-directory .remudero (ENOTDIR) still resolves live", (t) => {
+  const { root } = fixture(t);
   const stateDir = join(root, ".remudero");
   rmSync(stateDir, { recursive: true });
   writeFileSync(stateDir, "");
@@ -47,26 +50,24 @@ function denied(code: "EACCES" | "EPERM", path: string): NodeJS.ErrnoException {
   return Object.assign(new Error(`${code}: permission denied, open '${path}'`), { code });
 }
 
-/** The real reads, with the pointer read (and, when `searchDenied`, its stat) replaced by a staged denial. Uid-independent. */
-function deniedPointerIO(code: "EACCES" | "EPERM", searchDenied: boolean): OverlayPointerIO {
-  return {
-    readIfExists: (path) => { throw denied(code, path); },
-    lstat: (path) => { if (searchDenied) throw denied(code, path); return lstatSync(path); },
-  };
+/** The real pointer read replaced by a staged denial. Uid-independent. */
+function deniedPointerIO(code: "EACCES" | "EPERM"): OverlayPointerIO {
+  return { readIfExists: (path) => { throw denied(code, path); } };
 }
 
 for (const code of ["EACCES", "EPERM"] as const) {
-  test(`W1-T13763 criterion 2: a denied search of .remudero with no pointer still resolves live (${code})`, (t) => {
+  test(`W1-T14348 criterion 1: a denied search of .remudero with no pointer refuses (${code})`, (t) => {
     const { root } = fixture(t);
-    const text = readInstanceRegistryText(root, deniedPointerIO(code, true));
-    assert.equal(text, undefined);
-    assert.equal(instanceMode(ownerRepo, text), "live");
+    assert.throws(() => readInstanceRegistryText(root, deniedPointerIO(code)),
+      new InstanceRegistryRuntimeError("overlay_pointer_unreadable"));
+    assert.throws(() => instanceMode(ownerRepo, readInstanceRegistryText(root, deniedPointerIO(code))),
+      new InstanceRegistryRuntimeError("overlay_pointer_unreadable"));
   });
 
-  test(`an unreadable pointer file that is present still refuses even though its directory is searchable (${code})`, (t) => {
+  test(`an unreadable pointer file that is present still refuses (${code})`, (t) => {
     const { root, pointer: pointerPath } = fixture(t);
     writeFileSync(pointerPath, pointer([registryPath]));
-    assert.throws(() => readInstanceRegistryText(root, deniedPointerIO(code, false)),
+    assert.throws(() => readInstanceRegistryText(root, deniedPointerIO(code)),
       new InstanceRegistryRuntimeError("overlay_pointer_unreadable"));
   });
 }
@@ -74,7 +75,7 @@ for (const code of ["EACCES", "EPERM"] as const) {
 test("the real pointer reads are the default seam", (t) => {
   const { root, pointer: pointerPath } = fixture(t);
   writeFileSync(pointerPath, pointer([registryPath]));
-  const real: OverlayPointerIO = { readIfExists: readFileIfExists, lstat: lstatSync };
+  const real: OverlayPointerIO = { readIfExists: readFileIfExists };
   assert.throws(() => readInstanceRegistryText(root, real), new InstanceRegistryRuntimeError("overlay_registry_unreadable"));
   assert.throws(() => readInstanceRegistryText(root), new InstanceRegistryRuntimeError("overlay_registry_unreadable"));
 });

@@ -1142,18 +1142,29 @@ function discriminationReading(red: string[], unreadable: string[], timeouts: Pr
   return unreadable.length > 0 ? { status: null, output: unreadable.join("\n") } : { status: 0, output: "" };
 }
 
+/** W1-T17661: where a PR-body proof runs. A caller's bodyProofRoot decides; with none, a `grep:` proof whose target is a
+ *  plan record (`plan/...`) runs in the plan tree that holds it. Before, a landing whose code root was derived (the
+ *  feedback landing on the ops checkout) ran it in the code root, where the record does not exist: check-proof exited 4
+ *  (path-absent) and the preflight logged it unreadable, about 40 times a day (RECON ED, 2026-12-21). */
+export function bodyProofCwdFor(input: Pick<PlanPrPreflightInput, "cwd" | "bodyProofRoot">, codeRoot: string | undefined, proof: string): string {
+  if (codeRoot === undefined || input.bodyProofRoot === "plan") return input.cwd;
+  if (input.bodyProofRoot === "code") return codeRoot;
+  const parsed = parseWhitelistedProof(proof);
+  const target = parsed?.kind === "grep" && parsed.fileState === undefined ? parsed.args[parsed.args.length - 1] : undefined;
+  return target !== undefined && target.startsWith("plan/") ? input.cwd : codeRoot;
+}
 /** A PR-body proof is red on any non-pass; a shard's only when it passes at origin/main (a filed task fails at head). */
 function proofDiscrimination(
   cwd: string,
   body: string,
   checkProof: (cwd: string, proof: string) => ProofCheckStatus,
-  bodyProofCwd = cwd,
+  bodyProofCwd: (proof: string) => string = () => cwd,
   shardProofCwd = cwd,
 ): PlanPrPreflightReading {
   const red: string[] = [];
   const unreadable: string[] = [];
   const timeouts: ProofTimeouts = { lines: [] };
-  for (const proof of bodyProofsOf(body)) sortBodyProof(proof, checkProof(bodyProofCwd, proof), red, unreadable, timeouts);
+  for (const proof of bodyProofsOf(body)) sortBodyProof(proof, checkProof(bodyProofCwd(proof), proof), red, unreadable, timeouts);
   const shardProofList = changedShardProofs(cwd);
   for (const proof of new Set(shardProofList ?? [])) sortShardProof(proof, checkProof(shardProofCwd, proof), red, timeouts);
   return discriminationReading(red, unreadable, timeouts, shardProofList);
@@ -1162,14 +1173,14 @@ async function proofDiscriminationAsync(
   cwd: string,
   body: string,
   checkProof: (cwd: string, proof: string) => Promise<ProofCheckStatus>,
-  bodyProofCwd = cwd,
+  bodyProofCwd: (proof: string) => string = () => cwd,
   shardProofCwd = cwd,
   codeRoot?: string,
 ): Promise<PlanPrPreflightReading> {
   const red: string[] = [];
   const unreadable: string[] = [];
   const timeouts: ProofTimeouts = { lines: [] };
-  for (const proof of bodyProofsOf(body)) sortBodyProof(proof, await checkProof(bodyProofCwd, proof), red, unreadable, timeouts);
+  for (const proof of bodyProofsOf(body)) sortBodyProof(proof, await checkProof(bodyProofCwd(proof), proof), red, unreadable, timeouts);
   const shardProofList = await changedShardProofsAsync(cwd, codeRoot);
   for (const proof of new Set(shardProofList ?? [])) sortShardProof(proof, await checkProof(shardProofCwd, proof), red, timeouts);
   return discriminationReading(red, unreadable, timeouts, shardProofList);
@@ -1253,7 +1264,7 @@ export function planPrPreflight(input: PlanPrPreflightInput, checks: PlanPrPrefl
     input.cwd,
     input.body,
     (cwd, proof) => d.checkProof(cwd, proof, budgetMs(), checks.log, checks.storeRoot, codeRoot),
-    input.bodyProofRoot === "plan" ? input.cwd : codeRoot ?? input.cwd,
+    (proof) => bodyProofCwdFor(input, codeRoot, proof),
     codeRoot ?? input.cwd,
   ));
   read("pr-title", () => prTitleReading(input.title));
@@ -1293,7 +1304,7 @@ export async function planPrPreflightAsync(
     input.cwd,
     input.body,
     (cwd, proof) => d.checkProof(cwd, proof, budgetMs(), checks.log, checks.storeRoot, codeRoot),
-    input.bodyProofRoot === "plan" ? input.cwd : codeRoot ?? input.cwd,
+    (proof) => bodyProofCwdFor(input, codeRoot, proof),
     codeRoot ?? input.cwd,
     codeRoot,
   ));

@@ -75,8 +75,8 @@ test("W1-T12422 criterion 1: `shadow: auto` pools every decision model and every
   const replayed = record("verify-human", ["decisions:decisions-eastus", "cash:gpt-oss-120b", "cash:claude-haiku-5-5"]);
   const pool = judgeShadowPool("verify-human", { decisionModels: DECISIONS, cashDeployments: cash, record: replayed });
   assert.deepEqual(pool.members.map((m) => m.key), ["decisions:decisions-eastus", "cash:gpt-oss-120b"]);
-  assert.deepEqual(pool.excluded.map((e) => [e.key, e.reason]), [["decisions:systemone-eastus2", "no judge replay for this role"],
-    ["decisions:systemone-1-1-eastus2", "no judge replay for this role"], ["cash:Kimi-K2.6", "no judge replay for this role"]], "a member with no replay row stays out; a Foundry Claude deployment is never a candidate");
+  assert.deepEqual(pool.excluded.map((e) => [e.key, e.reason]), [["decisions:systemone-1-1-eastus2", "no judge replay for this role"],
+    ["cash:Kimi-K2.6", "no judge replay for this role"]], "a member with no replay row stays out; a Foundry Claude deployment is never a candidate");
   assert.deepEqual(judgeShadowPool("refresh-value", { decisionModels: DECISIONS, cashDeployments: cash, record: replayed }).members, [],
     "a replay for one role admits nobody to another role's pool");
 
@@ -84,16 +84,16 @@ test("W1-T12422 criterion 1: `shadow: auto` pools every decision model and every
   const auto = call("verify-human", autoMount, pool.members);
   await shadowJudgeCall(auto.shadow);
   assert.equal(auto.asked.length + auto.spawned.length, 1, "one paid shadow call, whatever the pool's size");
-  const named = call("verify-human", { ...autoMount, shadow: { provider: "decisions", deployment: DECISIONS["systemone-eastus2"]!.deployment, candidate: DECISIONS["systemone-eastus2"]! } }, pool.members);
+  const named = call("verify-human", { ...autoMount, shadow: { provider: "decisions", deployment: DECISIONS["systemone-1-1-eastus2"]!.deployment, candidate: DECISIONS["systemone-1-1-eastus2"]! } }, pool.members);
   await shadowJudgeCall(named.shadow);
-  assert.equal(named.asked[0]!.candidate.name, "systemone-eastus2");
+  assert.equal(named.asked[0]!.candidate.name, "systemone-1-1-eastus2");
   // The production pool: the mounts table the judge runs from and the replay record under the host's state directory.
   const { dir: root } = ownedFixtureDir(t, "judge-pool-production");
-  recordJudgeReplayFigures(join(root, "state"), "verify-human", "decisions:systemone-eastus2", passing());
+  recordJudgeReplayFigures(join(root, "state"), "verify-human", "decisions:systemone-1-1-eastus2", passing());
   const production = call("verify-human", autoMount, []);
   production.shadow.decisions = { ...production.shadow.decisions, pool: undefined, config: () => ({ claudeBin: "/unused", root }) as Config };
   await shadowJudgeCall(production.shadow);
-  assert.deepEqual(production.asked.map((a) => a.candidate.name), ["systemone-eastus2"]);
+  assert.deepEqual(production.asked.map((a) => a.candidate.name), ["systemone-1-1-eastus2"]);
   // A pool that cannot be read writes one skipped row.
   const unreadable = call("verify-human", autoMount, []);
   unreadable.shadow.decisions = { ...unreadable.shadow.decisions, pool: () => { throw new Error("record unreadable"); } };
@@ -107,7 +107,7 @@ test("W1-T12422 criterion 1: `shadow: auto` pools every decision model and every
 
 test("W1-T12422 criterion 2: the shadow draws one member by a seeded draw on the role and the input digest: the same input, the same member, and about equal shares", async () => {
   const pool = judgeShadowPool("verify-human", { decisionModels: DECISIONS, cashDeployments: ["gpt-oss-120b", "Kimi-K2.6"],
-    record: record("verify-human", ["decisions:decisions-eastus", "decisions:systemone-eastus2", "cash:gpt-oss-120b", "cash:Kimi-K2.6"]) }).members;
+    record: record("verify-human", ["decisions:decisions-eastus", "decisions:systemone-1-1-eastus2", "cash:gpt-oss-120b", "cash:Kimi-K2.6"]) }).members;
   assert.equal(pool.length, 4);
   const first = shadowPoolMember("verify-human", "digest-1", pool)!;
   for (let i = 0; i < 5; i++) assert.equal(shadowPoolMember("verify-human", "digest-1", [...pool].reverse())!.key, first.key, "order of the pool does not matter");
@@ -225,5 +225,5 @@ test("W1-T12422 criterion 6: with today's price rows and both decision models, a
   const names = pool.members.map((m) => m.name);
   for (const name of [...Object.keys(DECISIONS), "gpt-oss-120b", "DeepSeek-V4-Flash", "Kimi-K2.6"]) assert.ok(names.includes(name), name);
   assert.ok(!names.some(isFoundryClaudeDeployment), "no Foundry Claude deployment");
-  assert.ok(Object.keys(DECISIONS).length === 3, "decision-1, decision-1-1 (W1-T14520) and the Luna decisions surface");
+  assert.ok(Object.keys(DECISIONS).length === 2, "decision-1-1 (W1-T14520; decision-1 left the config, W1-T17480) and the Luna decisions surface");
 });
