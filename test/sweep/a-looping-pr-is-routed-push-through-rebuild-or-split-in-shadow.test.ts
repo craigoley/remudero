@@ -155,7 +155,7 @@ test("test/sweep/a-looping-pr-is-routed-push-through-rebuild-or-split-in-shadow.
     const delayed = round();
     assert.equal(decideLoopOutcome(input([review(), delayed[1], delayed[0], review()]))?.trigger, "repeated-claim", "dispatch is written at round end");
   });
-  await t.test("the sweep records one shadow receipt across passes and heads without taking its route", async () => {
+  await t.test("a read-only pass records one shadow receipt and a later fix pass can push through", async () => {
     const rows: Record<string, unknown>[] = input().ledger.map(r => ({ ...r }));
     const actions: string[] = [];
     const pr: OpenPrView = { prNumber: 42, prUrl: URL, taskId: TASK, headSha: HEAD,
@@ -197,5 +197,9 @@ test("test/sweep/a-looping-pr-is-routed-push-through-rebuild-or-split-in-shadow.
       assert.equal(routeRows.find(r => r.step === "loop.decision")?.route, route);
       assert.deepEqual(actions, [], `${route} is also only recorded`);
     }
+    await runSweep([pr], { ...deps, actionable: () => true,
+      fixProgressJudge: async () => assert.fail("the live decision admits the fix without asking the judge") });
+    assert.deepEqual(actions, ["fix"]);
+    assert.deepEqual(rows.filter(r => r.step === "loop.decision").map(r => [r.route, r.shadow]), [["push-through", false]]);
   });
 });
