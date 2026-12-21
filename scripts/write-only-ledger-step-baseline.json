@@ -1455,6 +1455,8 @@
     "provider.readability_watch_failed": "W1-T15495: a diagnostic that the daemon's readability watch threw; the next pass watches again and no routing input changes, so nothing re-reads the row.",
     "provider.readable_restored": "W1-T15495: an audit row for the operator that a provider read again after its unreadable page; the state file clears on the same observation, so nothing re-reads the row.",
     "provider.unreadable_escalation_failed": "W1-T15495: a diagnostic that the hour-unreadable page could not be filed; the outage stays unpaged in the state file and the next pass retries, so nothing re-reads the row.",
+    "provider.unreadable_page_close_failed": "W1-T17652: an audit row that a provider-unreadable page could not be closed; the page stays open for the operator, so nothing re-reads the row.",
+    "provider.unreadable_page_closed": "W1-T17652: an audit row that a provider-unreadable page closed itself when its provider read again; the GitHub issue is the record, so nothing re-reads the row.",
     "queue_judge.escalation_close_failed": "W1-T14651: a diagnostic for a failed close of a floor escalation; it records the error and the next pass retries the close, so nothing re-reads the row.",
     "queue_judge.escalation_closed": "W1-T14651: an audit row for the operator that the judge closed one of its own floor escalations the corrected rule admits; the closed issue carries the state, so nothing re-reads the row.",
     "queue_judge.noop_skipped": "A receipt that the queue judge dropped an action whose base shard already carries its priority and exact marker; nothing decides from it, and the next pass judges the task afresh.",
