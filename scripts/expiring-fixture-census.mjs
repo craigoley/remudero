@@ -1078,6 +1078,7 @@ function loadGateGardener() {
 
 export async function main({
   execFile = execFileSync,
+  listJsonFixtures = () => execFileSync("git", ["ls-files", "test/fixtures/*.json"], { encoding: "utf8" }).split("\n").filter(Boolean),
   readFile = (p) => readFileSync(p, "utf8"),
   now = () => Date.now(),
   log = (message) => console.log(message),
@@ -1103,7 +1104,8 @@ export async function main({
 } = {}) {
   assertAged();
   assertComplete();
-  const files = execFile("git", ["ls-files", "test/*.test.ts", "test/fixtures/*.json"], { encoding: "utf8" }).split("\n").filter(Boolean);
+  const testFiles = execFile("git", ["ls-files", "test/*.test.ts"], { encoding: "utf8" }).split("\n").filter(Boolean);
+  const files = [...new Set([...testFiles, ...listJsonFixtures()])];
   // The threshold comes from the policy the sweep actually loads, never a copy of the number here.
   const policy = JSON.parse(execFile("node", ["--import", "tsx", "-e", "import {loadDefaultPolicy} from './src/lib/policy.ts'; console.log(JSON.stringify(loadDefaultPolicy().values.sweep));"], { encoding: "utf8" }));
   // Default to origin/main rather than requiring a workflow change to pass it: CI checks out with

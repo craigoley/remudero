@@ -23,6 +23,7 @@ const { censusExpiringFixtures, EXEMPT_MARKER, formatReport, isBlocked, main, RE
   main: (options: {
     now: () => number; log: (message: string) => void; env: NodeJS.ProcessEnv;
     execFile?: (command: string, args: string[]) => string;
+    listJsonFixtures?: () => string[];
     readFile?: (file: string) => string; assertAged?: () => void; assertComplete?: () => void;
     recordedPopulationByFile?: Record<string, number>;
     runSuites?: () => never;
@@ -48,8 +49,10 @@ async function cli(tree: Record<string, string>, now = NOW) {
       if (command === "node") return JSON.stringify({ staleDays: STALE_DAYS });
       assert.equal(command, "git");
       assert.equal(args[0], "ls-files");
-      return Object.keys(tree).filter(file => file.endsWith(".test.ts") || args.includes("test/fixtures/*.json")).join("\n");
+      assert.deepEqual(args, ["ls-files", "test/*.test.ts"]);
+      return Object.keys(tree).filter(file => file.endsWith(".test.ts")).join("\n");
     },
+    listJsonFixtures: () => Object.keys(tree).filter(file => file.startsWith("test/fixtures/") && file.endsWith(".json")),
     readFile: file => tree[file], now: () => now, log: message => output.push(message),
     assertAged: () => {}, assertComplete: () => {}, recordedPopulationByFile: {},
     env: { CENSUS_MAIN_BRANCH_RUN: "1" },
