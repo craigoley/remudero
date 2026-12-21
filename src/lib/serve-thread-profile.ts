@@ -21,6 +21,10 @@ export const SERVE_THREAD_PROFILE_MS = 60_000;
 export const SERVE_THREAD_PROFILE_INTERVAL_US = 1_000;
 /** How many self and inclusive frames each thread's summary keeps. */
 export const SERVE_THREAD_PROFILE_FRAMES = 12;
+/** How many frames above a self frame each of its caller chains names: enough to leave Node's internals. */
+export const SERVE_THREAD_PROFILE_CALLER_DEPTH = 6;
+/** How many of a self frame's heaviest caller chains its summary keeps. */
+export const SERVE_THREAD_PROFILE_CALLER_CHAINS = 2;
 /** How long the attach events of already-running workers take to arrive after NodeWorker.enable answers. */
 const WORKER_ATTACH_SETTLE_MS = 250;
 
@@ -36,6 +40,8 @@ export interface ProfileFrame {
   module: string;
   line: number;
   ms: number;
+  /** A self frame's heaviest caller chains, nearest caller first, each as `function@module:line`. */
+  callers?: Array<{ chain: string[]; ms: number }>;
 }
 
 export interface ThreadProfileSummary {
@@ -70,11 +76,20 @@ export function summarizeCpuProfile(thread: string, profile: CpuProfile, frames 
     return `${frame.functionName || "(anonymous)"}\u0000${moduleOf(frame.url)}\u0000${frame.lineNumber + 1}`;
   };
   const self = new Map<string, number>(), inclusive = new Map<string, number>();
+  const callers = new Map<string, Map<string, number>>();
+  const label = (k: string): string => { const [fn, module, line] = k.split("\u0000"); return `${fn}@${module}:${line}`; };
   let sampledMs = 0, idleMs = 0;
   for (const [id, ms] of msOf) {
     sampledMs += ms;
     if (nodes.get(id)?.callFrame.functionName === "(idle)") { idleMs += ms; continue; }
     self.set(key(id), (self.get(key(id)) ?? 0) + ms);
+    const chain: string[] = [];
+    for (let cur = parent.get(id); cur !== undefined && chain.length < SERVE_THREAD_PROFILE_CALLER_DEPTH; cur = parent.get(cur)) {
+      if (nodes.get(cur)!.callFrame.functionName !== "(root)") chain.push(label(key(cur)));
+    }
+    const chains = callers.get(key(id)) ?? new Map<string, number>();
+    chains.set(chain.join("\u0000"), (chains.get(chain.join("\u0000")) ?? 0) + ms);
+    callers.set(key(id), chains);
     const seen = new Set<string>();
     for (let cur: number | undefined = id; cur !== undefined; cur = parent.get(cur)) {
       const k = key(cur);
@@ -87,7 +102,13 @@ export function summarizeCpuProfile(thread: string, profile: CpuProfile, frames 
     .filter(([k]) => !PSEUDO_FRAMES.has(k.split("\u0000")[0]!))
     .sort((a, b) => b[1] - a[1]).slice(0, frames)
     .map(([k, ms]) => { const [fn, module, line] = k.split("\u0000"); return { function: fn!, module: module!, line: Number(line), ms: Math.round(ms) }; });
-  return { thread, sampledMs: Math.round(sampledMs), idleMs: Math.round(idleMs), busyMs: Math.round(sampledMs - idleMs), self: top(self), inclusive: top(inclusive) };
+  const withCallers = (f: ProfileFrame): ProfileFrame => {
+    const chains = [...callers.get(`${f.function}\u0000${f.module}\u0000${f.line}`) ?? []].filter(([chain]) => chain !== "");
+    if (chains.length === 0) return f;
+    return { ...f, callers: chains.sort((a, b) => b[1] - a[1]).slice(0, SERVE_THREAD_PROFILE_CALLER_CHAINS)
+      .map(([chain, ms]) => ({ chain: chain.split("\u0000"), ms: Math.round(ms) })) };
+  };
+  return { thread, sampledMs: Math.round(sampledMs), idleMs: Math.round(idleMs), busyMs: Math.round(sampledMs - idleMs), self: top(self).map(withCallers), inclusive: top(inclusive) };
 }
 
 /** The inspector calls the profiler makes: `node:inspector`'s Session in production, a fake in tests. */

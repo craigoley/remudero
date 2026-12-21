@@ -1448,14 +1448,14 @@ export function createReadModelTicker(opts: ReadModelTickerOptions): ReadModelTi
   function projectSlot(slot: Slot): ProjectorTickResult {
     const cost = slot.projectorCost ??= { ticks: 0, rows_ingested: 0, files_read: 0, cpu_ms: 0, wall_ms: 0 };
     const started = performance.now();
-    const cpu = process.cpuUsage();
+    const cpu = process.threadCpuUsage();
     try {
       const result = slot.projector!.tick({ budgetMs });
       cost.rows_ingested += result.fresh;
       cost.files_read += result.archivesRead + Number(result.liveBytes > 0);
       return result;
     } finally {
-      const used = process.cpuUsage(cpu);
+      const used = process.threadCpuUsage(cpu);
       cost.ticks++;
       cost.cpu_ms += (used.user + used.system) / 1_000;
       cost.wall_ms += performance.now() - started;
