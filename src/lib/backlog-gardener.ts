@@ -193,8 +193,12 @@ export function readBacklogLedgerRecords(
     if (!result.ok) throw new Error(`backlog gardener: incomplete ledger union: ${result.unread.join(", ")}`);
     rows.push(...result.rows);
   }
-  const digests = gardenLedgerDigests(stateDir, { holder: "backlog-history", reducerVersion: "1", steps: historical });
-  const result = reader(stateDir, { step: historical, refuseIncomplete: true, rotationRecords: digests.rotationRecords }, digests.fs);
+  const asked = historical.filter((step) => steps.includes(step));
+  if (asked.length === 0) return rows;
+  // One durable digest per asked set, so a pass that reads only satisfied-by-main never rebuilds the full set's digest.
+  const holder = asked.length === historical.length ? "backlog-history" : `backlog-history-${asked.join("+")}`;
+  const digests = gardenLedgerDigests(stateDir, { holder, reducerVersion: "1", steps: asked });
+  const result = reader(stateDir, { step: asked, refuseIncomplete: true, rotationRecords: digests.rotationRecords }, digests.fs);
   digests.done();
   if (!result.ok) throw new Error(`backlog gardener: incomplete ledger union: ${result.unread.join(", ")}`);
   return [...rows, ...result.rows];
