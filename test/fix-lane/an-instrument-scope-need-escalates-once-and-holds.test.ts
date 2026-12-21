@@ -23,7 +23,7 @@ const docs = "docs/operator-guide.md";
 const signature = "comment-load-ratchet: console-parity UNMAPPED keep, reply";
 const mount = { model: "sonnet", effort: "medium", maxTurns: 20, contextBudget: 120000 } as const;
 
-function rung(requested: string[], edited: string[]) {
+function rung(requested: string[] | ((round: number) => string[]), edited: string[] | ((round: number) => string[])) {
   const repo = gitRepo({ kind: "instrument-scope" });
   repo.git("config", "user.name", "fixture");
   repo.git("config", "user.email", "fixture@example.invalid");
@@ -45,6 +45,7 @@ function rung(requested: string[], edited: string[]) {
   const issues: Array<{ title: string; body: string }> = [];
   let pushes = 0;
   let shardReads = 0;
+  const prompts: string[] = [];
   const review = {
     state: "failure", criteria: [{ claim: "ci green", proof: "unit test: ci", met: false,
       reason: signature, proof_exec: "not_executable" }], testTheater: false, summary: signature,
@@ -63,9 +64,11 @@ function rung(requested: string[], edited: string[]) {
     reviewBase: { owner: "acme", repo: "remudero", headCheckoutDir: repo.dir, reviewerMount: mount },
     escalationJudge: async () => ({ decision: "deliver", reason: "only the operator can grant an instrument" }),
     deps: {
-      spawn: async () => {
-        for (const path of edited) put(path, "export const value = 3;\n");
-        return { text: `REPORT\nkeep and reply need ROUTE_MATCH rows.\nFIX_OUTCOME: NEEDS_SCOPE ${requested.join(",")}\n` +
+      spawn: async (args) => {
+        prompts.push(args.prompt);
+        for (const path of typeof edited === "function" ? edited(prompts.length) : edited) put(path, "export const value = 3;\n");
+        const asked = typeof requested === "function" ? requested(prompts.length) : requested;
+        return { text: `REPORT\nkeep and reply need ROUTE_MATCH rows.\n${asked.length > 0 ? `FIX_OUTCOME: NEEDS_SCOPE ${asked.join(",")}` : "FIX_OUTCOME: FIXED"}\n` +
             "COMMIT_MESSAGE: fix(console): map keep and reply", blocks: [], sessionId: "scope",
           costUsd: 1, numTurns: 1, subtype: "success", isError: false, apiError: false,
           permissionDenials: [], childEnvKeys: [], tokens: { input: 1, output: 1, cacheRead: 0, cacheCreation: 0 },
@@ -87,7 +90,7 @@ function rung(requested: string[], edited: string[]) {
       say: () => {}, account: (r) => r,
     },
   };
-  return { repo, run, rows, issues, headSha, counts: () => ({ pushes, shardReads }) };
+  return { repo, run, rows, issues, headSha, prompts, counts: () => ({ pushes, shardReads }) };
 }
 
 test("PR 13223: an instrument scope need escalates once with the exact paths instead of a refused amendment", async () => {
@@ -108,6 +111,34 @@ test("PR 13223: an instrument scope need escalates once with the exact paths ins
   assert.deepEqual(f.counts(), { pushes: 0, shardReads: 0 }, "no amendment is attempted for a path it always refuses");
   await runFixRung(f.run);
   assert.equal(f.issues.length, 1, "the same instrument need at the same head is delivered once");
+});
+
+test("W1-T17641 criterion 1: an instrument scope request whose round never edited the path retries once with a note", async () => {
+  const f = rung((round) => round === 1 ? [instrument] : [docs], (round) => round === 1 ? [] : [docs]);
+  await runFixRung(f.run);
+  const retry = f.rows.find((row) => row.step === "fix.scope_amendment" && row.outcome === "instrument-untouched-retry");
+  assert.deepEqual(retry?.paths, [instrument], JSON.stringify(f.rows.map((row) => [row.step, row.outcome, row.reason])));
+  assert.ok(f.prompts.length >= 2, `a second round runs: ${f.prompts.length}`);
+  assert.ok(!f.prompts[0].includes("did not edit"), "the first round carries no retry note");
+  assert.ok(f.prompts[1].includes(`asked for scope on ${instrument} but did not edit it`), f.prompts[1].slice(-2000));
+  assert.ok(!f.rows.some((row) => row.outcome === "instrument-escalated"), "the untouched request is not escalated");
+  assert.equal(f.issues.length, 0);
+});
+
+test("W1-T17641 criterion 2: a second untouched request or a real instrument edit still escalates to the operator", async () => {
+  const again = rung([instrument], []);
+  const result = await runFixRung(again.run);
+  assert.equal(again.rows.filter((row) => row.outcome === "instrument-untouched-retry").length, 1, "one retry only");
+  assert.equal(again.prompts.length, 2);
+  assert.equal(again.issues.length, 1);
+  assert.equal(again.rows.find((row) => row.step === "fix.scope_amendment" && row.outcome === "instrument-escalated")?.head_sha, again.headSha);
+  assert.equal(result.outcome, "stood_down");
+  const edited = rung([instrument], [instrument]);
+  await runFixRung(edited.run);
+  assert.equal(edited.prompts.length, 1, "a real instrument edit escalates on its first round");
+  assert.equal(edited.issues.length, 1);
+  assert.ok(!edited.rows.some((row) => row.outcome === "instrument-untouched-retry"));
+  assert.equal(edited.counts().pushes, 0, "nothing is granted or pushed for the instrument");
 });
 
 test("PR 13223: a scope need with no instrument still goes to the scope amendment", async () => {
