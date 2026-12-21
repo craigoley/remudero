@@ -147,26 +147,42 @@ test("W1-T13977 criterion 1: install converges the prefix drop-in and applies it
 
 test("W1-T13977 criterion 2: the smallest whole parent weight preserves the user manager's contended share", (t) => {
   const fx = fixture(t);
-  const weight = cpuWeight(fx.policy("resource_policy_session_cpu_slice_dropin"));
-  const scope = cpuWeight(fx.policy("resource_policy_session_scope_dropin"));
-  const userShare = (parent: number, child: number, count: number) =>
-    parent / (parent + defaultWeight) * defaultWeight / (defaultWeight + count * child);
-  const sessionsShare = (parent: number, child: number, count: number) =>
-    parent / (parent + defaultWeight) * (count * child) / (defaultWeight + count * child);
+  for (const [configured, peer, expected] of [
+    [baselineUserWeight, defaultWeight, 15],
+    [20, defaultWeight, 11],
+    [100, defaultWeight, 39],
+    [baselineUserWeight, 20, 8],
+  ] as const) {
+    writeFileSync(fx.systemWeight, `${peer}\n`);
+    const installed = fx.run("--install", { RMD_SESSION_CPU_WEIGHT: String(configured) });
+    assert.equal(installed.status, 0, installed.stderr);
+    const weight = cpuWeight(readFileSync(fx.parent, "utf8"));
+    const scope = cpuWeight(readFileSync(fx.scope, "utf8"));
+    const baseline = Math.min(configured, peer - 1);
+    const userShare = (parent: number, child: number, count: number) =>
+      parent / (parent + peer) * defaultWeight / (defaultWeight + count * child);
+    const sessionsShare = (parent: number, child: number, count: number) =>
+      parent / (parent + peer) * (count * child) / (defaultWeight + count * child);
 
-  assert.equal(weight, 15);
-  assert.ok(userShare(weight - 1, scope, 1) < userShare(baselineUserWeight, defaultWeight, 1));
-  // One session binds. As count grows, the new-to-old ratio for the manager increases.
-  for (let count = 1; count <= 100; count++) {
-    assert.ok(userShare(weight, scope, count) >= userShare(baselineUserWeight, defaultWeight, count), `manager at ${count}`);
-    assert.ok(sessionsShare(weight, scope, count) < sessionsShare(baselineUserWeight, defaultWeight, count), `sessions at ${count}`);
+    const scenario = `configured weight ${configured}, system.slice weight ${peer}`;
+    assert.ok(
+      userShare(weight - 1, scope, 1) < userShare(baseline, defaultWeight, 1),
+      `one less is too low (${scenario})`,
+    );
+    // One session binds. As count grows, the new-to-old ratio for the manager increases.
+    for (let count = 1; count <= 100; count++) {
+      assert.ok(
+        userShare(weight, scope, count) >= userShare(baseline, defaultWeight, count),
+        `manager share with ${count} busy session(s) (${scenario})`,
+      );
+      assert.ok(
+        sessionsShare(weight, scope, count) < sessionsShare(baseline, defaultWeight, count),
+        `combined share of ${count} busy session(s) (${scenario})`,
+      );
+    }
+    assert.equal(weight, expected, scenario);
+    assert.ok(installed.calls.includes(`set-property --runtime user.slice CPUWeight=${expected}`));
   }
-
-  writeFileSync(fx.systemWeight, "20\n");
-  const installed = fx.run("--install");
-  assert.equal(installed.status, 0, installed.stderr);
-  assert.equal(cpuWeight(readFileSync(fx.parent, "utf8")), 8, "the kernel's peer weight and the base cap both enter the split");
-  assert.ok(installed.calls.includes("set-property --runtime user.slice CPUWeight=8"));
 });
 
 test("W1-T13977 criterion 3: keep UID slice directives and fleet CPU and memory limits", (t) => {
