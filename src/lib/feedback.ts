@@ -589,6 +589,7 @@ export type FeedbackCatalogRead =
 
 const PUBLIC_FEEDBACK_CATALOG = "the public catalog";
 const DESTINATION_FEEDBACK_CATALOG = "the plan destination catalog";
+const CORE_FEEDBACK_CATALOG = "the core public catalog";
 
 function catalogReadOf(catalog: string, text: string | undefined, id: string): FeedbackCatalogRead {
   if (text === undefined) return { outcome: "absent", catalog };
@@ -652,6 +653,35 @@ export function readFeedbackByCatalog(root: string, homeId: string, id: string):
     }
   }
   return homeIsPublic ? { home: publicRead, siblings: [opsRead] } : { home: opsRead, siblings: [publicRead] };
+}
+
+const isHttpNotFound = (error: unknown): boolean =>
+  /\bHTTP 404\b/.test(`${String((error as { stderr?: unknown } | null)?.stderr ?? "")}\n${String((error as Error)?.message ?? error)}`);
+
+/**
+ * W1-T17653: entry `id` on the core repository's main, for a lane whose own root is another repository. Read through
+ * the paced GitHub transport, so no checkout is made or moved. GitHub also answers 404 for a repository this token
+ * cannot see, so a missing entry is "absent" only once the same repository's plan directory has been read.
+ */
+export async function readCoreFeedbackCatalog(coreRepository: () => string, id: string,
+  gh: (args: string[]) => Promise<string> = (args) => ghTextAsync(args, { timeout: 10_000, maxBuffer: 1024 * 1024 })): Promise<FeedbackCatalogRead> {
+  const catalog = CORE_FEEDBACK_CATALOG;
+  try {
+    const contents = `repos/${coreRepository()}/contents`;
+    let text: string | undefined;
+    try {
+      const file = JSON.parse(await gh(["api", `${contents}/plan/feedback/${encodeURIComponent(id)}.yaml?ref=main`])) as { encoding?: unknown; content?: unknown } | null;
+      if (file?.encoding !== "base64" || typeof file.content !== "string") throw new Error(`feedback#${id} has no readable content`);
+      text = Buffer.from(file.content, "base64").toString("utf8");
+    } catch (error) {
+      if (!isHttpNotFound(error)) throw error;
+      await gh(["api", `${contents}/plan?ref=main`]);
+    }
+    return catalogReadOf(catalog, text, id);
+  } catch (error) {
+    // deliberate: a failed read is its own outcome, never "absent", so no caller rejects on it.
+    return { outcome: "unreadable", catalog, reason: String((error as Error)?.message ?? error) };
+  }
 }
 
 /** W1-T14617: whether any feedback root holds entry `id`: the public file, or the destination by the ops-main rule. */

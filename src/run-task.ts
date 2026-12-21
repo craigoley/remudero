@@ -35130,6 +35130,18 @@ async function landTriageStatusOutcome(i: {
   return 0;
 }
 
+/** W1-T17653: the core repository's name for a triage lane in any other repository; undefined for a core lane, whose
+ *  own root is that catalog. An unreadable install origin stays a function that throws, so the catalog reads unreadable. */
+function coreFeedbackSibling(owner: string, repo: string): (() => string) | undefined {
+  const name = (at: { owner: string; repo: string }): string => `${at.owner}/${at.repo}`;
+  const core = (): string => name(resolveOwnerRepoAt(PUBLIC_CHECKOUT));
+  try {
+    return core().toLowerCase() === name({ owner, repo }).toLowerCase() ? undefined : core;
+  } catch {
+    return core;
+  }
+}
+
 async function triageCommandLocked(
   rest: string[],
   opts: { spawn?: typeof spawnWorker; config?: Config; overlap?: OverlapWarningDeps; lintPlanForReviewFn?: typeof lintPlanForReview } = {},
@@ -35308,7 +35320,7 @@ async function triageCommandLocked(
     // W1-T17653: a reply whose parent this lane's worker cannot see is settled here, before any id is minted or worker
     // spawned. OBSERVED 2026-12-21: 34 ops answers to core incidents were grilled AMBIGUOUS, and each answer grilled again.
     if (publication === undefined) {
-      const replyParent = resolveReplyParent(entryRoot, entry);
+      const replyParent = await resolveReplyParent(entryRoot, entry, coreFeedbackSibling(owner, repo));
       if (replyParent.action === "defer") {
         log(replyParent.step, { feedback_id: feedbackId, parent: replyParent.parent, reason: replyParent.reason });
         say(`feedback#${feedbackId} answers feedback#${replyParent.parent}, but ${replyParent.reason}; left for a later pass`);

@@ -7,7 +7,7 @@ import { shapeCommitMessage } from "./commit-message.js";
 import { loadPlan } from "./plan.js";
 import { ACCEPTANCE_PROOF_GRAMMAR } from "./proof-grammar.js";
 import { diffEmptyAgainstScope } from "./review.js";
-import { feedbackEntryRepoPath, feedbackEntryPath, feedbackReadRoots, instanceStateDir, readFeedbackByCatalog, readFeedbackEntry, type FeedbackCatalogRead } from "./feedback.js";
+import { feedbackEntryRepoPath, feedbackEntryPath, feedbackReadRoots, instanceStateDir, readCoreFeedbackCatalog, readFeedbackByCatalog, readFeedbackEntry, type FeedbackCatalogRead } from "./feedback.js";
 import { planDestinationRepository, type PlanDestinationRepository } from "./plan-destination.js";
 import { readLastGoodOpsCatalogSnapshot, readOpsCatalogSnapshotAsync, type OpsCatalogSnapshot } from "./ops-catalog-source.js";
 import { findTaskInCatalogs } from "./task-lookup.js";
@@ -626,10 +626,18 @@ export function decideReplyParent(
     decision: { action: "no_task", status: "rejected", detail: `orphaned reply: feedback#${replyTo} is in no catalog` } };
 }
 
-/** W1-T17653: {@link decideReplyParent} over the catalogs this host reads, from `root` (the lane's public view). */
-export function resolveReplyParent(root: string, entry: Pick<FeedbackEntry, "id" | "reply_to">): ReplyParentDisposition {
+/**
+ * W1-T17653: {@link decideReplyParent} over the catalogs this host reads, from `root` (the lane's public view).
+ * `coreRepository` names the core repository when the lane's own root is another one, such as ops: its catalog is then
+ * a sibling too, read only when this host's own catalogs leave the parent unsettled.
+ */
+export async function resolveReplyParent(root: string, entry: Pick<FeedbackEntry, "id" | "reply_to">,
+  coreRepository?: () => string): Promise<ReplyParentDisposition> {
   if (typeof entry.reply_to !== "string" || entry.reply_to === "") return { action: "triage", reason: "not a reply" };
-  return decideReplyParent(entry.reply_to, readFeedbackByCatalog(root, entry.id, entry.reply_to));
+  const reads = readFeedbackByCatalog(root, entry.id, entry.reply_to);
+  const local = decideReplyParent(entry.reply_to, reads);
+  if (coreRepository === undefined || reads.home.outcome !== "absent" || reads.siblings.some((read) => read.outcome === "found")) return local;
+  return decideReplyParent(entry.reply_to, { home: reads.home, siblings: [...reads.siblings, await readCoreFeedbackCatalog(coreRepository, entry.reply_to)] });
 }
 
 // W1-T2212: the retry RE-REQUESTS `deps.spawnAttempt` with the SAME `prompt` every time, never
