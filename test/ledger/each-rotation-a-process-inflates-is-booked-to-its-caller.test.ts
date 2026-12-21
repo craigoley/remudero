@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { gzipSync } from "node:zlib";
@@ -9,12 +9,15 @@ import {
   createLedgerRotationMemo,
   installLedgerRotationReadSink,
   LEDGER_ROTATION_READS_WINDOW_MS,
+  ledgerRotationDigests,
   ledgerRotationEntries,
+  LEDGER_ROTATION_READS_STEP,
   readLedgerUnionRawLinesSync,
   readLedgerUnionRecords,
   type LedgerRotationReads,
 } from "#src/lib/ledger-union.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
+import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 // W1-T17591: OBSERVED 2026-12-20, a 60 s V8 profile of serve on the Azure host showed its main thread and the read-model
 // slow lane spending most of their CPU inflating gzip ledger rotations, and named only ledger-union's own frames. Each
@@ -58,6 +61,11 @@ test("W1-T17591 criterion 1: each gzip rotation a process inflates is booked to 
     await askedByAsyncCaller(dir);
     const memo = createLedgerRotationMemo((rows) => rows, { holder: "rotation-reads-test" });
     await memo.load(ledgerRotationEntries([ARCHIVE], dir));
+    const { rotationRecords, counts } = ledgerRotationDigests(dir, (rows) => rows, { holder: "rotation-reads-digest", reducerVersion: "1" });
+    const [entry] = ledgerRotationEntries([ARCHIVE], dir);
+    rotationRecords(entry!, () => undefined as never);
+    rotationRecords(entry!, () => undefined as never);
+    assert.deepEqual({ parsed: counts().parsed, hits: counts().hits }, { parsed: 1, hits: 1 }, "the digest inflated once, then answered from its cache");
     assert.equal(sink.rows.length, 0, "no row is written before the window has elapsed");
 
     sink.clock.now = 1_000 + LEDGER_ROTATION_READS_WINDOW_MS;
@@ -70,6 +78,9 @@ test("W1-T17591 criterion 1: each gzip rotation a process inflates is booked to 
     assert.deepEqual(bySite.get(`${THIS_FILE}#askedByAsyncCaller`), { site: `${THIS_FILE}#askedByAsyncCaller`, inflates: 1, gzBytes, bytes },
       `an async caller is named through its awaits; sites: ${[...bySite.keys()].join(", ")}`);
     assert.deepEqual(bySite.get("memo:rotation-reads-test"), { site: "memo:rotation-reads-test", inflates: 1, gzBytes, bytes });
+    assert.deepEqual(bySite.get("digest:rotation-reads-digest"), { site: "digest:rotation-reads-digest", inflates: 1, gzBytes, bytes },
+      "a digest holder's parse is booked to the holder; its cache hit inflates nothing");
+    assert.equal(row!.sites.length, 4, `exactly the four askers are booked; sites: ${[...bySite.keys()].join(", ")}`);
     assert.ok(row!.sites.every((site) => !site.site.startsWith("ledger-union.")), "no inflate is booked to ledger-union itself");
 
     askedBySyncCaller(dir);
@@ -81,6 +92,18 @@ test("W1-T17591 criterion 1: each gzip rotation a process inflates is booked to 
   } finally {
     sink.restore();
     cleanup();
+  }
+});
+
+test("W1-T17591 criterion 1: every serve process that inflates rotations installs a sink writing ledger.rotation_reads", () => {
+  assert.equal(LEDGER_ROTATION_READS_STEP, "ledger.rotation_reads");
+  const processes: Array<[string, RegExp]> = [
+    ["src/run-task.ts", /installLedgerRotationReadSink\(\(reads\) => appendLedger\([^]*?step: LEDGER_ROTATION_READS_STEP/],
+    ["src/lib/read-model-worker.ts", /installLedgerRotationReadSink\(\(reads\) => send\(\{ type: "log", step: LEDGER_ROTATION_READS_STEP/],
+    ["src/lib/read-model-slow-lane.ts", /installLedgerRotationReadSink\(\(reads\) => port\.postMessage\(\{ type: "log", step: LEDGER_ROTATION_READS_STEP/],
+  ];
+  for (const [path, sink] of processes) {
+    assert.match(readFileSync(`${REPO_ROOT}/${path}`, "utf8"), sink, `${path} installs the rotation-read sink`);
   }
 });
 
