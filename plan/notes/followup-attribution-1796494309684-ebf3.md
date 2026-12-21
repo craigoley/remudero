@@ -9,9 +9,13 @@ Extract line 39 is the `report.followups` requesting attribution of â€œ22 rowsâ€
 is `fix.needs_design`, explicitly saying their production cause is unidentified.
 Line 42 records `fix_outcome: NEEDS_DESIGN` despite a successful worker exit.
 
-Inspected source at `d1094f2a6fba71c236e7479301432e6ab5f72f1b` (HEAD and local
-`origin/main`; behind-count 0). The required note is absent on local `origin/main`,
-so none of its five grep proofs already passes. The supplied task contract is the
+Initial inspection used source at `d1094f2a6fba71c236e7479301432e6ab5f72f1b`
+(then HEAD and local `origin/main`; behind-count 0). Rechecked the reviewed note
+at `3433f522202e15dae9885658ede55b8444e3d074`: its source tree has no `src/`
+changes from that initial inspection. The current local `origin/main` comparison
+is 2 commits unique to HEAD and 3 unique to `origin/main`; remote freshness is
+unmeasured. The required note remains absent on local `origin/main`, so none of
+its five grep proofs already passes there. The supplied task contract is the
 available task record; no W1-T16190 record exists in the checkout's `plan/` tree.
 `src/lib/ledger-path.ts:27` defines `ledgerPathFor`; line 28 joins the configured
 root with `state` and `LEDGER_FILENAME` (defined at line 7).
@@ -50,9 +54,20 @@ not the unlocated original cohort. It is intentionally not reported as 22.
 
 ### Count proof remains blocked
 
-Rechecking the supplied extract after the filed-proof refusal reproduces 131
-parseable rows, 131 literal source-run matches, zero escalation events and the
-SHA-256 above. Criterion (b)'s fixed-count grep therefore remains unproven: its
+Rechecking the supplied extract at the reviewed commit reproduces the SHA-256
+above and these distinct populations:
+
+| Population / selector | Measured count | Meaning |
+| --- | ---: | --- |
+| All parseable extract records | 131 | Positive control: the supplied corpus was read |
+| Literal source-run occurrence anywhere in the serialized row | 131 | Located workflow records, all inventoried below |
+| Exact `step == "gardener_overseer.escalated"` | 0 | No original escalation event is available for attribution |
+| Original rows named only by the follow-up's aggregate | 22 unlocated | Reported count at line 39, not a measured set of identities |
+
+The 131 inventory entries were compared against their extract lines for timestamp,
+task ID, step and recorded cause: 131 distinct line numbers, no mismatches and no
+omitted extract rows. This verifies the inventory, not membership in the original
+cohort. Criterion (b)'s fixed-count grep therefore remains unproven: its
 expected count differs from the measured selection. Changing the count to 22,
 or quoting the expected proof text solely to make grep succeed, would not
 attribute the missing events. The UNKNOWN cohort below must remain unresolved
@@ -351,6 +366,21 @@ failure, after the source follow-up already existed. These patterns cannot be
 promoted into causes for the original 22.
 
 ## Recommended source fix
+
+The alternatives can be assessed only as explanations for the original cohort;
+the later workflow failures retain their own dispositions:
+
+| Candidate source fix | Row-level evidence against selecting it for this cohort | What remains unknown |
+| --- | --- | --- |
+| Repair close-and-rebuild plan lint failures | Lines 47, 55, 59, 61, 71, 73, 81, 84 and 93 are later `parked_pr.remedy` refusals with `cause: needs-design`; line 40 already records the unidentified cause before any of them | Whether any original gardener failed for a related lint reason |
+| Repair concurrent task-files writer handling | Line 52 records contention during later task filing, after the research request at line 39 | Whether any original gardener encountered contention |
+| Increase the follow-up draft bound | Line 90 refuses filing the already-harvested follow-up from lines 39 and 89; that refusal cannot have caused the earlier cohort | The original cohort's observation window and causes |
+| Suppress overseer escalations by gardener or time window | Line 37 requires a cause fix rather than hidden rows; line 40 explicitly warns that suppression could hide a genuine relapse | Which gardeners emitted the 22 events and whether any was a false escalation |
+| Repair one specific underlying gardener | Line 39 supplies no gardener identities, and line 40 explicitly leaves the production cause unidentified | Every original row's gardener, failure pattern and linked pass/failure evidence |
+
+These rows rule out using downstream remedies as evidence for choosing a fix to
+the original cohort. They do not prove that the corresponding modules are free
+of defects, or distinguish one underlying gardener repair from another.
 
 No source fix can be recommended from this evidence. Selecting exactly one would
 invent the causal attribution this investigation was meant to establish. The
