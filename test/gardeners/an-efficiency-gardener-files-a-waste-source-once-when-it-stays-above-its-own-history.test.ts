@@ -196,10 +196,10 @@ test("an unavailable filing judgment reports its reason and releases the reserva
   let disposed = false;
   const file = fileEfficiencyVia(() => ({
     root, branch: "efficiency-garden-fixture",
-    land: async () => { throw new Error("unavailable judgments must not land"); },
+    land: () => { throw new Error("unavailable judgments must not land"); },
     dispose: () => { disposed = true; },
   }), () => "W1-T9000", async task => ({ kind: "unavailable", task, reason: "judge offline" }), () => {}, root);
-  await assert.rejects(file({ source, origin, minutesPerHour: 30, baseline: 12, noise: 1, steps: ["garden.lifecycle"],
+  await assert.rejects(async () => file({ source, origin, minutesPerHour: 30, baseline: 12, noise: 1, steps: ["garden.lifecycle"],
     since: "2026-01-01T01:00:00Z", through: "2026-01-01T02:00:00Z" }), /judge offline/);
   assert.equal(disposed, true);
 });
@@ -211,11 +211,11 @@ test("a filing reservation timeout is recorded and the original error is rethrow
   const timeout = new GardenMintTimedOutError(123, 100);
   const file = fileEfficiencyVia(() => ({
     root, branch: "efficiency-garden-fixture",
-    land: async () => { throw new Error("timed out reservations must not land"); },
+    land: () => { throw new Error("timed out reservations must not land"); },
     dispose: () => { disposed = true; },
-  }), () => "W1-T9000", async () => { throw timeout; }, (step, fields) => events.push({ step, fields }), root);
-  await assert.rejects(file({ source, origin, minutesPerHour: 30, baseline: 12, noise: 1, steps: ["garden.lifecycle"],
-    since: "2026-01-01T01:00:00Z", through: "2026-01-01T02:00:00Z" }), error => error === timeout);
+  }), () => "W1-T9000", async () => { throw timeout; }, (step, fields) => { events.push({ step, fields }); }, root);
+  await assert.rejects(async () => file({ source, origin, minutesPerHour: 30, baseline: 12, noise: 1, steps: ["garden.lifecycle"],
+    since: "2026-01-01T01:00:00Z", through: "2026-01-01T02:00:00Z" }), (error: unknown) => error === timeout);
   assert.deepEqual(events, [{ step: "garden.mint_timed_out", fields: { spec: "efficiency", elapsed_ms: 123, bound_ms: 100 } }]);
   assert.equal(disposed, true);
 });
