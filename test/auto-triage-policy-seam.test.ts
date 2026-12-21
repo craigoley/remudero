@@ -112,7 +112,7 @@ test("the wired triage check chooses a verified repair through its real default 
   const feedbackRoot = join(config.root, "feedback-repo");
   const feedbackDir = join(feedbackRoot, "plan", "feedback");
   const dir = join(config.root, "state", "dep-review-holds", "craigoley", "remudero");
-  const repair = "fb-repair", incident = "incident-old", head = "a".repeat(40);
+  const repair = "fb-repair", incident = "fb-older" /* W1-T17575: same class as the repair, so only the repair ordering can move it */, head = "a".repeat(40);
   mkdirSync(feedbackDir, { recursive: true }); mkdirSync(dir, { recursive: true });
   writeFileSync(join(feedbackDir, `${incident}.yaml`), "status: new\nts: 2026-10-15T00:00:00Z\n");
   writeFileSync(join(feedbackDir, `${repair}.yaml`), "status: new\nts: 2026-10-21T16:00:00Z\n");
@@ -424,4 +424,56 @@ test("W1-T475: the deleted curve rows are absent from BOTH the policy file and t
     assert.equal(kept in autoTriageRaw, true, `plan/policy.yaml lost autoTriage.${kept}`);
     assert.equal(kept in SHIPPED.values.autoTriage, true, `the loaded policy lost ${kept}`);
   }
+});
+
+// ── W1-T17575: operator feedback goes ahead of machine-filed follow-ups ─────────────────────────────
+// OBSERVED 2026-12-20 on remudero-ops main: 750 of 791 feedback records at status: new, 552 of them
+// review-follow-up-* in ONE oldest-first queue drained ~17-19/day, so the serve CPU incident filed 12-19 sat ~697th.
+
+function w1t17575Root(entries: Array<[id: string, ts: string]>): { root: string; config: Config } {
+  const root = mkdtempSync(join(tmpdir(), "rmd-w1-t17575-"));
+  mkdirSync(join(root, "state"), { recursive: true });
+  const dir = join(root, "plan", "feedback");
+  mkdirSync(dir, { recursive: true });
+  for (const [id, ts] of entries) writeFileSync(join(dir, `${id}.yaml`), `id: ${id}\nts: ${ts}\nstatus: new\n`);
+  return { root, config: { claudeBin: "/bin/true", root } as Config };
+}
+
+async function w1t17575Decide(entries: Array<[id: string, ts: string]>) {
+  const { root, config } = w1t17575Root(entries);
+  const claimReserver = { mintAnchor: () => "a", attempt: () => "created", claimedIds: () => new Map() } as never;
+  try {
+    return await autoTriageCheck({ config, feedbackRoot: root, now: new Date("2026-12-20T21:00:00.000Z"),
+      policy: policyFixture({ enabled: true, minIntervalMinutes: 1, maxPerDay: 50 }),
+      deferralPending: true, dispatchCount: 1, laneBudget: 1, claimReserver, readRefusalRows: () => [] });
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+test("W1-T17575 criterion 1: an operator fb- entry filed after older review follow-ups and incidents is fired on first, and the fire reason names the waiting count per class", async () => {
+  const d = await w1t17575Decide([
+    ["review-follow-up-craigoley-remudero-pr22001-c1", "2026-12-01T00:00:00.000Z"],
+    ["incident-aaaaaaaaaaaaaaaa", "2026-12-02T00:00:00.000Z"],
+    ["review-follow-up-craigoley-remudero-pr22002-c1", "2026-12-03T00:00:00.000Z"],
+    ["fb-1797000000000-abcdef", "2026-12-19T00:00:00.000Z"],
+  ]);
+  assert.equal(d.fire, true, d.reason);
+  assert.equal(d.fire && d.feedbackId, "fb-1797000000000-abcdef", "operator feedback precedes the older machine-filed entries");
+  assert.match(d.reason, /operator feedback precedes later classes/);
+  assert.match(d.reason, /waiting by class operator=1 evidence=0 incident=1 review-follow-up=2/);
+  const incident = await w1t17575Decide([
+    ["review-follow-up-craigoley-remudero-pr22001-c1", "2026-12-01T00:00:00.000Z"],
+    ["incident-45b54cb7b5419dea", "2026-12-19T13:38:52.535Z"],
+  ]);
+  assert.equal(incident.fire && incident.feedbackId, "incident-45b54cb7b5419dea", incident.reason);
+});
+
+test("W1-T17575 criterion 2: an all-same-class queue fires on its oldest entry with no class reason", async () => {
+  const d = await w1t17575Decide([
+    ["review-follow-up-craigoley-remudero-pr22002-c1", "2026-12-03T00:00:00.000Z"],
+    ["review-follow-up-craigoley-remudero-pr22001-c1", "2026-12-01T00:00:00.000Z"],
+  ]);
+  assert.equal(d.fire && d.feedbackId, "review-follow-up-craigoley-remudero-pr22001-c1", d.reason);
+  assert.doesNotMatch(d.reason, /precedes later classes/);
 });

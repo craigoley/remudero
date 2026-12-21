@@ -1,6 +1,6 @@
 import { buildFixProgressInput, rowPrNumber } from "./fix-progress-judge.js";
 import { spendRoleOf } from "./spend-rows.js";
-import { currentStallDepth, economicsRedSet, fixRoundEconomics, shadowRowsOfPr } from "./fix-round-economics.js";
+import { currentStallDepth, economicsRedSet, fixRoundEconomics, rowsOfPr, shadowRowsOfPr } from "./fix-round-economics.js";
 import { dropDerivativeAggregateCiFailure } from "./derivative-ci-failure.js";
 
 type Row = Record<string, unknown>;
@@ -24,10 +24,10 @@ export interface LoopDecisionInput {
 }
 export interface LoopDecision {
   trigger: "repeated-claim" | "needs-scope-or-design" | "economics-restructure" | "repeated-change-approach";
-  route: "push-through" | "split" | "close-and-rebuild";
+  route: "continue" | "await-operator" | "push-through" | "split" | "close-and-rebuild";
   unmet_classes: string[];
   tokens_spent: number;
-  /** W1-T15403: with the economics trigger, the expected worker time to merge by another round and by a rebuild. */
+  /** When measured, the expected worker time to merge by another round and by a rebuild. */
   expected_fix_ms?: number;
   expected_restructure_ms?: number;
   /** W1-T16368: the red the PR's next round would be dispatched against, in the fix rung's red format, and the PR's
@@ -113,19 +113,29 @@ export function decideLoopOutcome(input: LoopDecisionInput): LoopDecision | unde
       if (seen.size >= 2) trigger ??= "repeated-change-approach";
     }
   }
-  // W1-T15403: no fixed round count. Once the other triggers are silent, the PR loops when another fix round is
-  // expected to cost more worker time to merge than rebuilding the task (W1-T15388), over the whole lane's ledger.
-  // W1-T16368: the red and stall depth are computed once, for every decision, so the shadow row names what it priced.
+  // Price the next round's red and stall depth against the whole lane's ledger, even when a rule already triggered.
   const priced = prPricedRed(input, currentCriteria === undefined ? failedClaims : new Set(currentCriteria.filter(c => !c.met).map(c => c.claim)),
     reviewFailing);
-  const economics = trigger === undefined && completed.size > 0
+  const economics = completed.size > 0
     ? fixRoundEconomics(input.ledger, { completedRounds: completed.size, stallDepth: priced.stallDepth })
     : undefined;
-  if (economics?.decision === "restructure") trigger = "economics-restructure";
+  if (economics?.decision === "restructure") trigger ??= "economics-restructure";
+  const amendments = new Set(rows.filter(row => row.step === "fix.scope_amendment"));
+  const scopeOutcome = amendments.size > 0
+    ? rowsOfPr(input.ledger, input.prUrl).findLast(row => amendments.has(row))?.outcome
+    : undefined;
+  const awaitsOperator = scopeOutcome === "instrument-escalated" || scopeOutcome === "workflow-escalated";
+  if (awaitsOperator) trigger ??= "needs-scope-or-design";
   if (!trigger) return undefined;
   const unmet = (currentCriteria ?? []).filter(c => !c.met);
   const unmetClasses = [...new Set(unmet.map(c => c.proof_exec === "executed_pass" ? "semantic-downgrade" : c.proof_exec || "unobserved-proof"))].sort();
   if (!currentCriteria) unmetClasses.push("unavailable-review");
+  const decision = {
+    trigger, unmet_classes: unmetClasses, tokens_spent: tokens, priced_red: priced.red, stall_depth: priced.stallDepth,
+    ...(economics ? { expected_fix_ms: economics.expectedFixMs, expected_restructure_ms: economics.expectedRestructureMs } : {}),
+  };
+  if (awaitsOperator) return { ...decision, route: "await-operator" };
+  if (economics?.decision !== "restructure") return { ...decision, route: "continue" };
   const flagsClear = verdict.testTheater === false && verdict.criteriaTampered !== true && verdict.instrumentEntangled !== true &&
     !(Array.isArray(verdict.changesetContradictions) && verdict.changesetContradictions.length > 0) &&
     !(typeof verdict.rewardHackingGap === "number" && verdict.rewardHackingGap > 0);
@@ -136,10 +146,7 @@ export function decideLoopOutcome(input: LoopDecisionInput): LoopDecision | unde
     unmet.every(c => c.proof_exec === "executed_pass") && input.checksGreen && input.mergeClean && flagsClear && !reproduced &&
     paths !== undefined && paths.length > 0 && paths.every(p => !protectedPath(p)) && input.pushThroughFollowUp !== true;
   const split = new Set(unmet.map(c => c.claim)).size >= 2 && (currentCriteria?.length ?? 0) >= 4 && new Set(paths).size >= 4;
-  return { trigger, route: pushThrough ? "push-through" : split ? "split" : "close-and-rebuild",
-    unmet_classes: unmetClasses, tokens_spent: tokens, priced_red: priced.red, stall_depth: priced.stallDepth,
-    ...(trigger === "economics-restructure" && economics ? { expected_fix_ms: economics.expectedFixMs,
-      expected_restructure_ms: economics.expectedRestructureMs } : {}) };
+  return { ...decision, route: pushThrough ? "push-through" : split ? "split" : "close-and-rebuild" };
 }
 
 /**
