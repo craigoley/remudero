@@ -22578,7 +22578,10 @@ export function withCodeqlAlertEvidence(pr: Pick<OpenPrView, "headSha" | "codeql
     const why = observed === undefined
       ? "no open high-severity alert was read for this head (none is open, the read was not due, or it failed)"
       : `alerts were read at head ${observed.headSha.slice(0, 7)}, not at this head ${pr.headSha.slice(0, 7)}`;
-    const what = policy ? `security-merge-policy failed at this head (${verdict})` : "CodeQL failed at this head";
+    const statusVerdict = policy && !pr.securityMergePolicy && failure.statusDescription?.trim()
+      ? `${failure.statusDescription.slice(0, 400)} (${(failure.conclusion ?? "unknown").toLowerCase()})`
+      : verdict;
+    const what = policy ? `security-merge-policy failed at this head (${statusVerdict})` : "CodeQL failed at this head";
     return [{ ...failure, logTail: `${what}; its alerts were not read: ${why}` }];
   });
 }
