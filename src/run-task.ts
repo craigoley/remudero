@@ -1793,7 +1793,7 @@ import {
   parseHeadReflog,
   type HeadReflogEntry,
 } from "./lib/review-provider-provenance.js";
-import { decideAutoTriage, failedFireBackoff, feedbackClassOf, feedbackWaitingByClass, orderFeedbackByClass, feedbackChangedAtOnMain, AUTO_TRIAGE_FAILURE_STEPS, AUTO_TRIAGE_REFUSAL_REPEATED_STEP, triageCandidateReaders, readAutoTriageMarker, recordAutoTriageFire, autoTriageMarkerPath, triageLockPath, claimTriageWithLogging, releaseTriageClaimWithLogging, gitTriageClaimReserver, gitTriageClaimReserverAsync, sweepTriageClaims, type AutoTriageDecision, type AutoTriageInputs, type TriageClaimReserver, type TriageClaimReserverAsync, type TriageClaimResult } from "./lib/auto-triage.js";
+import { decideAutoTriage, failedFireBackoff, feedbackClassOf, feedbackWaitingByClass, orderFeedbackByClass, feedbackChangedAtOnMain, AUTO_TRIAGE_FAILURE_STEPS, AUTO_TRIAGE_REFUSAL_REPEATED_STEP, triageCandidateReaders, readAutoTriageMarker, recordAutoTriageFire, autoTriageMarkerPath, triageLockPath, claimTriageWithLogging, releaseTriageClaimWithLogging, gitTriageClaimReserver, gitTriageClaimReserverAsync, sweepTriageClaims, type AutoTriageDecision, type AutoTriageInputs, type TriageClaimReserver, type TriageClaimReserverAsync, type TriageClaimResult, fetchFeedbackMains } from "./lib/auto-triage.js";
 import { decideDispatchClaim, gitDispatchClaimReserver, gitDispatchClaimReserverAsync, gitClaimRunnerAsync, dispatchClaimRef, claimDropRefusal, renewDispatchClaim, DISPATCH_CLAIM_RENEW_INTERVAL_MS, type DispatchClaimRenewal, type DispatchClaimReserver, type DispatchClaimReserverAsync } from "./lib/dispatch-claim.js";
 import {
   checkGithubPosture,
@@ -21585,23 +21585,31 @@ export async function autoTriageCheck(
   // entry is claimed returns here with no git or ledger I/O. Only a would-be fire pays for the sweep.
   const first = decideAutoTriage(inputs);
   if (!first.fire) return first;
+  // W1-T17580: a would-be fire fetches each feedback root's main first and re-reads the queue from it. The tracking ref
+  // otherwise moves only when some other path fetches, so an outcome that already landed still read `new`: OBSERVED
+  // 2026-12-20, fb-1795150517567-134a71 fired again at 21:06Z, 19 min after its outcome merged (remudero-ops #5404).
+  await fetchFeedbackMains(feedbackRoot, (step, extra) =>
+    appendProducerLedger(ledgerPathFor(config), "daemon", { run_id: "AUTO-TRIAGE", step, ...extra }));
+  const fresh = newFeedbackIdsOldestFirst(feedbackRoot);
+  if (fresh.length === 0) return { fire: false, reason: "no feedback at status: new once each feedback root's main was fetched" };
+  const live: AutoTriageInputs = { ...inputs, candidates: fresh, oldestCandidateAgeMs: oldestFeedbackAgeMs(feedbackRoot, now) };
   // W1-T4203: an entry whose triage commit was REFUSED is terminal until cleared. An unreadable
   // ledger reads as no refusals (the entry is retried, today's behaviour) rather than starving the rung. W1-T10046: off the loop.
   const rows = await (opts.readRefusalRows ??
     (() => readAutoTriageRefusalRowsAsync(config, opts.refusalHistory ?? autoTriageRefusalHistory())))() ?? [];
   const refused = refusedTriageIds(rows);
-  const candidates = inputs.candidates.filter((c) => !refused.has(c));
+  const candidates = live.candidates.filter((c) => !refused.has(c));
   if (candidates.length === 0) {
-    return { fire: false, reason: `every one of the ${inputs.candidates.length} candidate(s) at status: new has a refused triage commit — cleared by a ${TRIAGE_REFUSAL_CLEARED_STEP} row` };
+    return { fire: false, reason: `every one of the ${live.candidates.length} candidate(s) at status: new has a refused triage commit — cleared by a ${TRIAGE_REFUSAL_CLEARED_STEP} row` };
   }
-  const passInputs = { ...inputs, candidates };
+  const passInputs = { ...live, candidates };
   const backedOffCandidates = new Map<string, number>();
   const readChangedAt = opts.readFeedbackChangedAt ?? ((id) => feedbackChangedAtOnMain(feedbackRoot, id));
   for (const id of candidates) {
-    const prior = failedFireBackoff(rows, id, inputs.policy.minIntervalMinutes, now);
+    const prior = failedFireBackoff(rows, id, live.policy.minIntervalMinutes, now);
     if (!prior.backedOff && prior.repeatedRefusal === undefined) continue;
     const changedAt = await readChangedAt(id);
-    const backoff = failedFireBackoff(rows, id, inputs.policy.minIntervalMinutes, now, changedAt);
+    const backoff = failedFireBackoff(rows, id, live.policy.minIntervalMinutes, now, changedAt);
     if (backoff.backedOff && backoff.retryAtMs !== undefined) backedOffCandidates.set(id, backoff.retryAtMs);
     if (backoff.repeatedRefusal !== undefined) {
       appendProducerLedger(ledgerPathFor(config), "daemon", { run_id: "AUTO-TRIAGE",

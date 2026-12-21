@@ -302,6 +302,18 @@
       "grepHint": "W1-T17015 authoritative record search"
     },
     {
+      "path": "docs/audits/w1-t17298-ci-log-retrieval.md",
+      "title": "Retrieve the CI logs the committed forensic account cites and record the outcome of each run",
+      "summary": "GitHub records both cited Actions runs for PR #21229 as failures.",
+      "grepHint": "Retrieve the CI logs the committed forensic account cites and record the outcome of each run"
+    },
+    {
+      "path": "docs/audits/w1-t17298-scope-reconciliation.md",
+      "title": "Reconcile the forensic account's scope claims against the retrieved spec and CI evidence",
+      "summary": "Two inherited fix-lane fixtures account for the wall-clock abandonment failures in the two cited CI runs.",
+      "grepHint": "Reconcile the forensic account's scope claims against the retrieved spec and CI evidence"
+    },
+    {
       "path": "docs/audits/w1-t17298-task-spec-lookup.md",
       "title": "W1-T17298 task record lookup",
       "summary": "The original task record for source run `W1-T17298-1797568433714` was found",
