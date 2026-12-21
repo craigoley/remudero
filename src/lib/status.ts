@@ -4464,6 +4464,11 @@ export function projectPlan(
     openForSiblings = allOpen ?? undefined;
   }
   const byId = new Map<string, StatusProjection>();
+  // W1-T17686: the open-sibling check asks every open PR's changed files for every task, so one pass asked
+  // tasks x open PRs times (169,280 calls for 2,800 tasks and 40 open PRs, each a cross-thread round trip in
+  // the board worker). The answer is a property of the PR, not the task: held per url for this pass, as
+  // deriveStatus's changedFilesByPr is, and asked again by the next pass.
+  const passChangedFiles = siblingChangedFilesOf(effectiveDeps.github);
   const creditedMergedPhase: ProjectPlanPhase = { ms: 0, records: 0 };
   const openPhase: ProjectPlanPhase = { ms: 0, records: 0 };
   for (const task of plan.tasks) {
@@ -4480,7 +4485,7 @@ export function projectPlan(
     // W1-T2397: computed HERE rather than inside `deriveStatus` so it can never be mistaken for a precedence
     // input — attached after the projection is decided, and read only by a log.
     if (!p.merged && p.prState !== "OPEN") {
-      const sib = openSiblingBuild(task.id, task.files, openForSiblings, effectiveDeps.github.changedFiles?.bind(effectiveDeps.github));
+      const sib = openSiblingBuild(task.id, task.files, openForSiblings, passChangedFiles);
       if (sib) p.openSiblingBuild = sib;
     }
     effectiveDeps.afterProjectTask?.(task, p);
@@ -6337,6 +6342,16 @@ export interface OpenSiblingBuild {
   headRefName?: string;
   /** The declared paths this open PR touches — the discriminator, not the prose. */
   overlappingPaths: string[];
+}
+
+/** W1-T17686: one projection's `changedFiles`, asked once per PR url; undefined when the gateway has none. */
+export function siblingChangedFilesOf(github: Pick<GitHub, "changedFiles">): ((prUrl: string) => string[] | undefined) | undefined {
+  if (!github.changedFiles) return undefined;
+  const held = new Map<string, string[] | undefined>();
+  return (prUrl) => {
+    if (!held.has(prUrl)) held.set(prUrl, github.changedFiles?.(prUrl));
+    return held.get(prUrl);
+  };
 }
 
 /**
