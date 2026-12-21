@@ -38278,10 +38278,16 @@ export function productionMachineFilingJudgePorts(opts: {
         ...task, sourcePath: join(opts.repoRoot, task.sourcePath!.slice(mainSha.length + 1)),
       }));
       // W1-T15246: the dispatch composition's plan; its ops-only records are held, never ruled on, and carry no sourcePath.
+      // W1-T17635: the named destination's checkout anchors the ops records, also when the snapshot is handed in.
+      const destination = planDestinationRepository(opts.stateDir);
       const source = await machineJudgeComposedPlan({ tasks, byId: new Map(tasks.map(task => [task.id, task])) },
-        { stateDir: opts.stateDir, ...(opts.opsSnapshot === undefined ? {} : { opsSnapshot: opts.opsSnapshot }) });
-      held = source.opsIds;
-      ops = { ids: new Set(), ...(source.refusal === undefined ? {} : { refusal: source.refusal }) };
+        { stateDir: opts.stateDir, ...(opts.opsSnapshot === undefined ? {} : { opsSnapshot: opts.opsSnapshot }),
+          ...(destination.outcome === "named" ? { opsCheckoutDir: destination.checkoutDir } : {}) });
+      // W1-T17635: an ops-only record anchored in the ops checkout is judged and lands through openOpsWorkspace (W1-T14656);
+      // only one with no known checkout is held. Every machine filing lands in ops since core's catalog closed (W1-T14343).
+      const judgeOps = source.opsCheckoutDir !== undefined;
+      held = judgeOps ? new Set() : source.opsIds;
+      ops = { ids: judgeOps ? source.opsIds : new Set(), ...(source.refusal === undefined ? {} : { refusal: source.refusal }) };
       // One row per change of refusal, carrying the outcome code alone: never a title, path or id.
       if (source.refusal !== refusalLogged) {
         refusalLogged = source.refusal;

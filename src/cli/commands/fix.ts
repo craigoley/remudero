@@ -6702,9 +6702,16 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         ? changedPathsOutsideDeclaredFiles(paths, declaredFiles) : paths;
       const hasInScopeEdits = attribution?.kind === "diff-cannot-reach" &&
         (await readWorkerPaths())?.some((path) => fixDeclaredPaths.includes(path)) === true;
-      return admitUnfiledOwnDiff(admitOwnVerbRows(decideFixOutcomeAction(outcome, {
+      const action = decideFixOutcomeAction(outcome, {
         admitTests: admitFixTests, attribution, declaredAtMain, outsideRoundContract, hasInScopeEdits,
-      })));
+        hasWorktreeEdits: outcome?.kind === "NEEDS_SCOPE" && paths.length === 0 ? fixLeftEdits() : undefined,
+      });
+      if (action.kind === "tests-admitted") {
+        const correctedPaths = scopeCorrection?.paths;
+        return correctedPaths && action.paths.every(path => correctedPaths.includes(path))
+          ? { kind: "scope-needed", paths: action.paths, testPaths: [] } : action;
+      }
+      return admitUnfiledOwnDiff(admitOwnVerbRows(action));
     };
     let fixAction = await decideRoundAction();
     let censusRetry: "cleared" | "still-refused" | "not-spawned" | undefined;
@@ -6999,7 +7006,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     } else {
       // A newly corrected scope instruction still needs a worker round. Repeating it uses normal strike accounting.
       const scopeWithoutStrike = fixAction.kind === "scope-needed" ||
-        (fixAction.kind === "scope-declared" && scopeCorrection === undefined);
+        ((fixAction.kind === "scope-declared" || fixAction.kind === "tests-admitted") && scopeCorrection === undefined);
       if (retryRefusal || renameRefusal || (fixAction.kind !== "scope-contract-moved" && !scopeWithoutStrike &&
           (!harnessCommitRefused || mergeCommitRefused || markerCommitRefused || censusCheck?.refusal !== undefined))) strikes = attempt;
       logFixDispatch({
@@ -7632,6 +7639,16 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         return false;
       }
     };
+    if (fixAction.kind === "tests-admitted") {
+      const { paths } = fixAction;
+      if (scopeCorrection === undefined) lastGateSnapshot = undefined;
+      scopeCorrection = { paths, note: `${paths.join(", ")} are admitted test paths in scope. ` +
+        "Edit them, do not report NEEDS_SCOPE for them." };
+      deps.log("fix.scope_amendment", { outcome: "tests-admitted", paths,
+        head_sha: priorHeadSha, pr_number: prNumber, round_id: roundId });
+      logFixDone(undefined, "scope_already_declared");
+      continue;
+    }
     if (fixAction.kind === "scope-contract-moved" || fixAction.kind === "scope-declared") {
       const { paths, commit } = fixAction;
       const fields = { paths, record_commit: commit, catalog: opsTask ? "ops" : "public",
