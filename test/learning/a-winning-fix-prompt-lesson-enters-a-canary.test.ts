@@ -86,8 +86,21 @@ function fixture(t: TestContext, reason = "fix-round-test-deletion: the round de
     return result.text;
   };
   return { pass, send, records, events, state: (): FixPromptLessonState => JSON.parse(readFileSync(path, "utf8")),
+    breakLessonState: () => writeFileSync(path, "{ invalid", "utf8"),
     advance: (ms = DAY) => { now += ms; } };
 }
+
+test("a malformed lesson state is logged and does not stop the gardener pass", async t => {
+  const f = fixture(t);
+  f.breakLessonState();
+
+  const inventory = await f.pass();
+
+  assert.ok(inventory);
+  const failure = f.events.find(row => row.step === "prompt_evolution.shadow" && row.assessment === "promotion");
+  assert.equal(typeof failure?.reason, "string");
+  assert.match(String(failure?.reason), /JSON/);
+});
 
 test("W1-T14151 criterion 1: a held-out winner gets a task-keyed canary for its own model", async t => {
   const f = fixture(t);
