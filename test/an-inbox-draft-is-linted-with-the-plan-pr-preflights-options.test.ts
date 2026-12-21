@@ -58,6 +58,8 @@ const INVARIANT_DESIGN = "INVARIANT a-valid-input-parses-as-before: every non-em
 const INVARIANT_CLAIM = [
   '    - claim: "invariant:a-valid-input-parses-as-before — every non-empty input parses as before"',
   '      proof: "unit test: parseTasksFromYaml parses a non-empty input to the same tasks"',
+  // W1-T14817: a preservation invariant proved by a unit test is filed as a guard, or the plan-only gate blocks it.
+  "      kind: guard",
 ];
 const NO_INVARIANTS_DESIGN = "NO-INVARIANTS: only a new guard on the empty input is added; no prior behaviour changes.";
 

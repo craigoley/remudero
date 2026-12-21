@@ -135,7 +135,7 @@ test("W1-T4381: the default git seam really answers the merge-base", () => {
   assert.equal(lintScopeMergeBase(repo.dir, "main"), repo.git("merge-base", "main", "HEAD"));
 });
 
-const invariantRecord = (id: string, note: string, design?: string): string =>
+const invariantRecord = (id: string, note: string, design?: string, kind?: string): string =>
   [
     `- id: ${id}`, `  title: "invariant pass fixture ${id}"`, "  repo: remudero", "  depends_on: []",
     "  type: implement", "  verify: human", "  risk: high", "  status: queued", '  origin: "W1-T11746 test fixture"',
@@ -143,6 +143,7 @@ const invariantRecord = (id: string, note: string, design?: string): string =>
     ...(design === undefined ? [] : [`  design: ${JSON.stringify(design)}`]),
     "  acceptance:",
     '    - claim: "invariant:keep-a — a stays"', '      proof: "unit test: test/w1-t11746-fixture.test.ts"',
+    ...(kind === undefined ? [] : [`      kind: ${kind}`]),
     "",
   ].join("\n");
 
@@ -159,7 +160,12 @@ test("unit test: the changed-task lint refuses an unmapped design and leaves an 
   assert.match(refused.out.join("\n"), /\[design-invariant-proof\] task ZZ-Edit: design declares neither/);
   assert.ok(!refused.out.some((l) => l.includes("ZZ-Old")), `unchanged history must not be named:\n${refused.out.join("\n")}`);
 
+  // W1-T14817: a changed shard's invariant proved by a unit test is blocked until it is filed as a guard.
   commitPlan(repo, [invariantRecord("ZZ-Old", "old"), invariantRecord("ZZ-Edit", "after", "INVARIANT keep-a: a stays")], "declare it");
+  const unguarded = await lint(repo, ["--base", "main"]);
+  assert.equal(unguarded.code, 1, unguarded.out.join("\n"));
+  assert.match(unguarded.out.join("\n"), /\[invariant-unguarded\] task ZZ-Edit: .* introduced by this plan-only shard/);
+  commitPlan(repo, [invariantRecord("ZZ-Old", "old"), invariantRecord("ZZ-Edit", "after", "INVARIANT keep-a: a stays", "guard")], "guard it");
   const accepted = await lint(repo, ["--base", "main"]);
   assert.equal(accepted.code, 0, accepted.out.join("\n"));
 });
