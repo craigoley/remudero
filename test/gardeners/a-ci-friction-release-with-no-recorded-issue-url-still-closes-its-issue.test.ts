@@ -166,11 +166,22 @@ test("W1-T13400 criterion 3: recovered and recorded URLs share the existing comm
   }
 });
 
-test("an unavailable lookup, route or malformed issue read keeps the escalation held", async () => {
-  const unsupported: CiFrictionEscalationIssues = { listComments: () => [], close: () => assert.fail("no issue was found") };
-  const out = await pass(unsupported);
-  assert.deepEqual(out.released, []);
-  assert.match(String(out.rows[0]?.fields?.reason), /does not support lookup/);
+test("legacy injected gateways without lookup retain their URL-less release without claiming a lookup ran", async () => {
+  const legacy: CiFrictionEscalationIssues = {
+    listComments: () => assert.fail("no recorded URL to read"),
+    close: () => assert.fail("no recorded URL to close"),
+  };
+  const out = await pass(legacy, records(), async () => assert.fail("no issue read needs a token"));
+  assert.deepEqual(out.released, [cause]);
+  assert.deepEqual(out.rows, [{ step: "ci-friction.remedy_released", fields: {
+    cause, origins: [origin, `${origin}#r2`], rank: null, minutes: 0, below_since: since,
+    issue_url: null, citation: out.due[0]!.citation,
+    reason: "no escalation row recorded an issue URL; nothing to close",
+  } }]);
+  assert.deepEqual(escalatedCiFrictionOrigins(append(records(), out.rows)), []);
+});
+
+test("an unavailable route or malformed issue read keeps the escalation held", async () => {
   const port = ghCiFrictionEscalationIssues(async () => "{}");
   const malformed = await pass(port);
   assert.deepEqual(malformed.released, []);

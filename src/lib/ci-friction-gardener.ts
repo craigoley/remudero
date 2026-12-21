@@ -1772,7 +1772,7 @@ export interface CiFrictionIssueComment {
 
 /** The escalation issues the release step updates. Calls throw (or reject) on a failed read or write. */
 export interface CiFrictionEscalationIssues {
-  /** Missing lookup support keeps a URL-less escalation held, like an unreadable lookup. */
+  /** The production gateway supplies lookup; older injected gateways retain their release behavior. */
   findOpen?: (taskKey: string) => string | undefined | Promise<string | undefined>;
   /** Comments are in thread order (ascending comment ID in GitHub's REST response). */
   listComments: (issueUrl: string) => CiFrictionIssueComment[] | Promise<CiFrictionIssueComment[]>;
@@ -1956,10 +1956,9 @@ export async function closeCiFrictionReleases(due: readonly CiFrictionDueRelease
   const released: string[] = [];
   for (const d of due) {
     let issueUrl = d.issueUrl;
-    if (issueUrl === undefined) {
+    if (issueUrl === undefined && issues.findOpen) {
       await fresh?.();
       try {
-        if (!issues.findOpen) throw new Error("the issue gateway does not support lookup");
         issueUrl = await issues.findOpen(ciFrictionEscalationTaskKey(d.cause));
       } catch (e) {
         releaseKept(log, d, `looking up the escalation issue failed: ${String((e as Error)?.message ?? e)}`);
@@ -2006,7 +2005,8 @@ export async function closeCiFrictionReleases(due: readonly CiFrictionDueRelease
       }
     }
     log("ci-friction.remedy_released", { cause: d.cause, origins: d.origins, rank: d.rank, minutes: d.minutes, below_since: d.since,
-      issue_url: issueUrl ?? null, citation: d.citation, ...(issueUrl === undefined ? { reason: "looked up the escalation task key; no open issue found" } : {}) });
+      issue_url: issueUrl ?? null, citation: d.citation, ...(issueUrl === undefined ? { reason: issues.findOpen
+        ? "looked up the escalation task key; no open issue found" : "no escalation row recorded an issue URL; nothing to close" } : {}) });
     released.push(d.cause);
   }
   return released;
