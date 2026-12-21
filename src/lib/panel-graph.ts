@@ -4243,7 +4243,8 @@ export function admitQueuedApprovalJob(runner: ApprovalJobRunner): { state: "idl
   runner.log("ratify.approval_admitted", { task_id: next.proposalId, queued_at: next.queuedAt });
   const settled = (async () => {
     try { await runner.approve(next.proposalId); } catch (error) {
-      runner.log("ratify.approval_failed", { task_id: next.proposalId, error: String((error as Error)?.message ?? error) });
+      // The owned gateway's approve never rejects; were one to, its fate is the hand-off failure the fleet lane reads.
+      runner.log("ratify.handoff_failed", { task_id: next.proposalId, verb: "approve", reason: String((error as Error)?.message ?? error) });
     } finally {
       try { unlinkSync(claim); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") runner.log("ratify.approval_claim_unremoved", { task_id: next.proposalId, error: String(error) }); }
     }

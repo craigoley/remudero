@@ -7,11 +7,9 @@
  * admits it. The fixtures drive the real route over HTTP, the real gateway, the real job store and the daemon's pump.
  */
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import type { AddressInfo } from "node:net";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 
@@ -19,6 +17,7 @@ import { daemonApprovalJobPump } from "#src/cli/commands/daemon.js";
 import { APPROVAL_JOBS_DIR, buildPanelGraphRoutes, ratifyCliGateway, type ApprovalJobAdmission, type PanelGraphDeps, type RatifyCliTree } from "#src/lib/panel-graph.js";
 import { createService } from "#src/lib/service.js";
 import type { GitHub } from "#src/lib/status.js";
+import { gitRepo } from "#test/helpers/git-repo.js";
 
 const READ_TOKEN = "approval-job-read";
 const WRITE_TOKEN = "approval-job-write";
@@ -42,21 +41,18 @@ const READY_FRAGMENT = `
       proof: "unit test: fixture X -> observable Y"
 `;
 
-/** A control root that is a git repo with one READY proposal committed, as the approve route reads it. */
+/** A control root that is a git repo with READY proposals committed, as the approve route reads it. */
 function readyRoot(proposalIds: string[]): string {
-  const root = mkdtempSync(join(tmpdir(), "rmd-w17679-"));
-  const git = (...args: string[]) => execFileSync("git", args, { cwd: root, stdio: "pipe" });
-  git("init", "--quiet", "-b", "main");
-  git("config", "user.email", "test@example.invalid");
-  git("config", "user.name", "Test");
+  const repo = gitRepo({ kind: "w17679-control-root" });
+  const root = repo.dir;
   mkdirSync(join(root, "plan"), { recursive: true });
   writeFileSync(join(root, "plan", "tasks.yaml"), "[]\n");
   mkdirSync(join(root, "state"), { recursive: true });
   writeFileSync(join(root, "state", "inbox-proposals.json"), JSON.stringify({ proposals: proposalIds.map((id) => ({ id, summary: "a ready proposal", evidenceAnchors: [] })) }));
   writeFileSync(join(root, "state", "inbox-drafts.json"), JSON.stringify(Object.fromEntries(proposalIds.map((id) => [id,
     { proposalId: id, fragmentYaml: READY_FRAGMENT, stampLine: `- ${id} (plan) — RATIFIED 2026-07-21 -> W1-T900.`, anchorFingerprint: "" }]))));
-  git("add", "-A");
-  git("commit", "--quiet", "-m", "fixture");
+  repo.git("add", "-A");
+  repo.git("commit", "--quiet", "-m", "fixture");
   return root;
 }
 
