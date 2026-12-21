@@ -1,5 +1,7 @@
 # Historical now-view failure row accounting
 
+row-accounting total: 25 historical rows claimed in the filing; individual identities and dispositions remain unverified because the original extraction is unavailable.
+
 row-accounting conclusion: UNKNOWN — the reproduced plan failures have not been shown to account for the historical 25-row population; its row identities and exact errors are unavailable here.
 
 This is an evidence-boundary report, not a completed row-by-row attribution.
