@@ -12,6 +12,10 @@
  * where main changed the statement, lands exactly as before.
  * EXEMPT: the PR's own acceptance-proof tests ({@link proofHeldAssertions}). The reviewer judges those proofs every
  * round, and a fix round may sharpen them (W1-T15206); every other main-held assertion, such as #21343's, stays refused.
+ * EXEMPT (W1-T17631, operator approved 2026-12-21): an assertion in a file a task's `replaces_pinned` entry names, when the
+ * statement holds that entry's value as a whole token ({@link replacedPinHeld}). The task's contract says that pinned
+ * value is replaced (#23016: "the derived user.slice weight replaces the literal 30 these suites pin"). An amendment that
+ * only adds a file to `files:` declares no entry, so its assertions stay refused.
  */
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -169,10 +173,27 @@ export function proofHeldAssertions(path: string, text: string, targets: ProofTa
   return held;
 }
 
+/** A `replaces_pinned` entry of a task record (plan.ts `ReplacedPin`): a test file and the pinned value replaced in it. */
+export interface ReplacedPin { readonly path: string; readonly value: string }
+
+/** True when `statement`, in the file at `path`, holds `pin`'s value bounded by non-word characters on both sides: value
+ *  `30` names `CPUWeight=30` but not `CPUWeight=300`. */
+export function replacedPinHeld(path: string, statement: string, pin: ReplacedPin): boolean {
+  if (pin.path !== path) return false;
+  const value = pin.value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`(?<!\\w)${value}(?!\\w)`).test(statement);
+}
+
+/** The round's dropped main-held assertions, and the `replaces_pinned` entries that exempted none of them. */
+export interface AssertionDropVerdict { dropped: string[]; unmatched: ReplacedPin[] }
+
 /** Every assertion the round's start and origin/main both hold that the round's tree no longer holds, outside the
- *  PR's own acceptance-proof tests. */
-export function droppedAssertions(files: readonly AssertionDropFile[], proofs: readonly string[] = []): string[] {
+ *  PR's own acceptance-proof tests and the pinned values the task replaces. */
+export function assertionDropVerdict(
+  files: readonly AssertionDropFile[], proofs: readonly string[] = [], replaced: readonly ReplacedPin[] = [],
+): AssertionDropVerdict {
   const dropped: string[] = [];
+  const matched = new Set<ReplacedPin>();
   const targets = acceptanceProofTargets(proofs);
   for (const file of files) {
     if (file.start === undefined || file.main === undefined) continue;
@@ -180,15 +201,29 @@ export function droppedAssertions(files: readonly AssertionDropFile[], proofs: r
     const onMain = assertionStatements(file.main);
     const remaining = assertionStatements(file.after ?? "");
     for (const statement of assertionStatements(file.start)) {
-      if (onMain.has(statement) && !remaining.has(statement) && !exempt.has(statement)) dropped.push(`${file.path}: "${statement}"`);
+      if (!onMain.has(statement) || remaining.has(statement) || exempt.has(statement)) continue;
+      const pins = replaced.filter((pin) => replacedPinHeld(file.path, statement, pin));
+      if (pins.length === 0) dropped.push(`${file.path}: "${statement}"`);
+      for (const pin of pins) matched.add(pin);
     }
   }
-  return dropped;
+  return { dropped, unmatched: replaced.filter((pin) => !matched.has(pin)) };
 }
 
-export function assertionDropRefusal(dropped: readonly string[]): string | undefined {
+/** {@link assertionDropVerdict}'s dropped assertions alone. */
+export function droppedAssertions(
+  files: readonly AssertionDropFile[], proofs: readonly string[] = [], replaced: readonly ReplacedPin[] = [],
+): string[] {
+  return assertionDropVerdict(files, proofs, replaced).dropped;
+}
+
+/** The refusal for `dropped`, or undefined; it names each `replaces_pinned` entry that exempted nothing, so an author
+ *  whose entry missed sees which one. */
+export function assertionDropRefusal(dropped: readonly string[], unmatched: readonly ReplacedPin[] = []): string | undefined {
   if (dropped.length === 0) return undefined;
-  return `${ASSERTION_DROP} the round removes or changes a main-held assertion at ${dropped.join("; ")}`;
+  const missed = unmatched.length === 0 ? "" : `; no dropped assertion matched replaces_pinned ${
+    unmatched.map((pin) => `${pin.path} (value ${JSON.stringify(pin.value)})`).join(", ")}`;
+  return `${ASSERTION_DROP} the round removes or changes a main-held assertion at ${dropped.join("; ")}${missed}`;
 }
 
 const ORIGIN_MAIN = "refs/remotes/origin/main";
@@ -198,7 +233,7 @@ const ORIGIN_MAIN = "refs/remotes/origin/main";
  * files are read. A worktree without origin/main holds no main-held assertion, so nothing is refused there.
  */
 export async function readAssertionDropRefusal(
-  worktree: string, base: string, head?: "HEAD", proofs: readonly string[] = [],
+  worktree: string, base: string, head?: "HEAD", proofs: readonly string[] = [], replaced: readonly ReplacedPin[] = [],
 ): Promise<string | undefined> {
   if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(base)) return undefined;
   const run = (args: string[]) => hostWorktreeGitAsync(worktree, args, { maxBuffer: 1 << 26 });
@@ -217,7 +252,8 @@ export async function readAssertionDropRefusal(
         : await readFile(join(worktree, path), "utf8").then((text) => text, () => undefined /* deliberate: the round deleted it */);
       files.push({ path, start: await blob(base, path), main: await blob(ORIGIN_MAIN, path), after });
     }
-    return assertionDropRefusal(droppedAssertions(files, proofs));
+    const { dropped, unmatched } = assertionDropVerdict(files, proofs, replaced);
+    return assertionDropRefusal(dropped, unmatched);
   } catch (error) {
     // A worktree that became unreadable during a worker run is handled by the existing scope and push guards.
     if (error instanceof WorktreePointerRefusedError) return undefined;
