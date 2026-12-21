@@ -9,7 +9,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import {
-  closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync,
+  closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, rmSync,
   symlinkSync, utimesSync, writeFileSync,
 } from "node:fs";
 import { tmpdir, userInfo } from "node:os";
@@ -291,6 +291,38 @@ exit "$status"
     ].sort(), r.out);
     assert.match(r.out, /^tsx files pruned: 4, skipped caches=0;/m, r.out);
     assert.doesNotMatch(r.out, /KEEP RISKY \(TSX cache/, r.out);
+  } finally { rmSync(fx.base, { recursive: true, force: true }); }
+});
+
+test("W1-T17130 criterion 1: a tsx-cache-<uid> cache and its expiry marker are recognized and trimmed, in the user temp folder and in a job folder", () => {
+  const fx = fixture();
+  try {
+    const uid = userInfo().uid;
+    const job = join(fx.root, "historical-ci"), stray = join(fx.root, "stray-ci");
+    mkdirSync(job, { recursive: true });
+    mkdirSync(stray, { recursive: true });
+    // tsx 4.23.15 is installed, so this lays out by hand what a later release writes: hashed
+    // entries and one <number>-expiry marker under tsx-cache-<uid>. The old tsx-<uid> sits beside it.
+    const caches = [join(fx.user, `tsx-cache-${uid}`), join(job, `tsx-cache-${uid}`), join(job, `tsx-${uid}`)];
+    for (const cache of caches) {
+      mkdirSync(cache, { recursive: true });
+      oldFiles(cache, "ab");
+      writeFileSync(join(cache, "17920-expiry"), "1781000000000");
+      age(join(cache, "17920-expiry"), 8);
+      writeFileSync(join(cache, hash("f")), "compiled just now");
+    }
+    // A file tsx never writes still holds the whole cache, under the new name as under the old.
+    const held = join(stray, `tsx-cache-${uid}`);
+    mkdirSync(held);
+    const heldFiles = [...oldFiles(held, "ab"), join(held, "17920-expired")];
+    writeFileSync(heldFiles[2]!, "1");
+    age(heldFiles[2]!, 8);
+    const r = pass(fx, "--apply");
+    assert.equal(r.status, 0, r.err);
+    for (const cache of caches) assert.deepEqual(readdirSync(cache), [hash("f")], `${cache}\n${r.out}`);
+    assert.equal(lines(r.out, /^KEEP RISKY \(TSX/).length, 1, r.out);
+    assert.match(r.out, new RegExp(`^KEEP RISKY \\(TSX discovery contains unrecognized or special data\\): .*stray-ci/tsx-cache-${uid}`, "m"), r.out);
+    for (const file of heldFiles) assert.ok(existsSync(file), `${file}\n${r.out}`);
   } finally { rmSync(fx.base, { recursive: true, force: true }); }
 });
 

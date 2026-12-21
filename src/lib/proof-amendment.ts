@@ -31,10 +31,13 @@ import { RMD_TMP_PREFIX } from "./tmp.js";
 import { hostWorktreeGit, hostWorktreeGitAsync } from "./worktree-git.js";
 import { execWhitelistedProof, INSTRUMENT_SURFACE, matchedLinesAreAllComments, parseWhitelistedProof, type WhitelistedProof } from "./review.js";
 import { quotedProofValue, shardProofLineCarries, type ProofDiscriminationEvidence } from "./sweep.js";
-import { renderAcceptanceBlock } from "./plan-pr-emitter.js";
-import { loadPlanForLayout, parseTasksFromYaml, type MachineFilingAdmissionContext, type Task } from "./plan.js";
+import { escapeGrepLiteral, parseDiffLines, renderAcceptanceBlock } from "./plan-pr-emitter.js";
+import { loadPlanForLayout, parseTasksFromYaml, readBlobsAtRefAsync, type AcceptanceCriterion, type MachineFilingAdmissionContext, type Task } from "./plan.js";
 import { machineFamily } from "./machine-filing-judge.js";
-import { lintTask, type LintViolation } from "./task-linter.js";
+import { declaresDesignInvariant, designContractChanged, lintTask, promoteIntroducedPlanOnlyDiagnostics, type LintOpts, type LintViolation } from "./task-linter.js";
+import { ghJsonAsync } from "./github-transport.js";
+import { prStateFromRest, singlePrRestArgs, type GhApiFetcher, type RestPullRow } from "./open-prs-rest.js";
+import { maskLiterals, stripComments } from "./test-impact-map.js";
 import { taskIdFromRunBranch } from "./status.js";
 import { isTaskShardName } from "./task-shard-name.js";
 import { mergeTargetFromPrUrl } from "./arm-auto-merge.js";
@@ -382,6 +385,7 @@ export interface ProofAmendmentWritePorts {
   /** #15766: the machine-filing admission context hosted lint-plan judges a changed machine task under, read
    *  from the amendment's own main checkout (production: {@link checkoutAdmission}). Absent ⇒ not judged. */
   readonly machineFilingAdmission?: (checkoutRoot: string) => MachineFilingAdmissionContext | undefined;
+  readonly readTargetPr?: GhApiFetcher;
 }
 
 /** #15766: lint-plan --base's machine-filing admission facts for a checkout of main, as the amendment PR's
@@ -544,14 +548,13 @@ export function addedFilesEntryPattern(path: string, flow: boolean, singleLineFl
   return singleLineFlow ? `^ *files: \\[.*${quoted}` : `, ${quoted}`;
 }
 
-/** W1-T7959: the blocking lint violations an amended shard introduces for `taskId`, judged the way
- *  lint-plan's diff-scoped run judges them (the base task is the `riskTransition` base). A violation
- *  is NEW when it blocks on the amended task and the base task has no counterpart (same check and
- *  message). `undefined` means no verdict: the base shard does not load as a plan, so there is no
- *  baseline to attribute a violation against and the lint stays silent, as it does everywhere a fact
- *  is absent. */
+type ScopeLintTree = Required<Pick<LintOpts, "moduleExists">> & Pick<LintOpts, "readGrepProofFile" | "localRepoName">;
+
+/** With a source tree, use hosted plan-only promotion and require the result to be free of blockers.
+ *  A caller without tree facts gets the original differential check for newly introduced blockers.
+ *  `undefined` means the base task could not be loaded. */
 export function newAmendedBlockers(baseText: string, amendedText: string, label: string, taskId: string,
-  admission?: MachineFilingAdmissionContext): { blockers: LintViolation[]; task: Task | undefined } | undefined {
+  admission?: MachineFilingAdmissionContext, tree?: ScopeLintTree): { blockers: LintViolation[]; task: Task | undefined } | undefined {
   const load = (text: string): { task?: Task; error?: string } => {
     try { return { task: parseTasksFromYaml(text, label).find((t) => t.id === taskId) }; }
     catch (e) { return { error: (e as Error).message }; }
@@ -563,10 +566,16 @@ export function newAmendedBlockers(baseText: string, amendedText: string, label:
     return { task, blockers: [{ check: "shard-shape", severity: "block",
       message: `the amended shard no longer loads as a plan task${error ? `: ${error}` : ""}` }] };
   }
-  const had = new Set(lintTask(baseTask).violations.filter((v) => v.severity === "block").map((v) => `${v.check}\0${v.message}`));
+  const base = lintTask(baseTask, { moduleExists: tree?.moduleExists, localRepoName: tree?.localRepoName }).violations;
+  const had = new Set(base.filter((v) => v.severity === "block").map((v) => `${v.check}\0${v.message}`));
   // #15766: the admission is never subtracted against base — hosted lint-plan fails a changed task on it either way.
-  const blockers = lintTask(task, { riskTransition: { baseTask }, ...(admission ? { machineFilingAdmission: admission } : {}) }).violations
-    .filter((v) => v.severity === "block" && !had.has(`${v.check}\0${v.message}`));
+  const head = lintTask(task, { riskTransition: { baseTask }, machineFilingAdmission: admission, ...tree,
+    ...(tree ? { planOnlyFiling: true, baseAcceptance: baseTask.acceptance ?? [],
+      proofSelfPath: "block", blockedDisposition: { baseTask },
+      requireDesignInvariantDeclaration: designContractChanged(baseTask, task) || declaresDesignInvariant(task) } : {}),
+  }).violations;
+  const violations = tree ? promoteIntroducedPlanOnlyDiagnostics(head, base, false) : head;
+  const blockers = violations.filter((v) => v.severity === "block" && (tree || !had.has(`${v.check}\0${v.message}`)));
   return { task, blockers };
 }
 
@@ -634,7 +643,8 @@ export type ScopeAmendmentOutcome = Exclude<ProofAmendmentOutcome, { kind: "inel
   { kind: "refused"; reason: string; detail: string };
 
 /** W1-T12543: scope-amendment refusals a fresh read can clear. The fix lane asks once more before it refuses the commit. */
-export const SCOPE_AMENDMENT_RETRYABLE_REFUSALS: ReadonlySet<string> = new Set(["scope-amendment-error", "worker-diff-unreadable", "shard-drifted"]);
+export const SCOPE_AMENDMENT_RETRYABLE_REFUSALS: ReadonlySet<string> =
+  new Set(["scope-amendment-error", "worker-diff-unreadable", "shard-drifted", "target-pr-unreadable"]);
 
 /** W1-T2891's two Stryker registration files. Review admits them beside the product change they register, because a
  *  new suite cannot be registered before it exists; refusing them as scope left a task that adds a classify.ts suite
@@ -679,6 +689,94 @@ function refuseScope(reason: string, detail: string): Extract<ScopeAmendmentOutc
 
 type ScopeShard = NonNullable<ReturnType<ProofAmendmentWritePorts["findShard"]>>;
 type ScopeIdentityPorts = Pick<ProofAmendmentWritePorts, "lookupIdentity" | "recordIdentity">;
+type ScopeRefusal = Extract<ScopeAmendmentOutcome, { kind: "refused" }>;
+
+async function hasHostedScopeOrigin(dir: string): Promise<boolean> {
+  if (!existsSync(join(dir, ".git"))) return false;
+  return /^origin\s+(?:https:\/\/(?:[^/@\s]+@)?github\.com\/|(?:ssh:\/\/)?git@github\.com[:/])/m
+    .test(await hostWorktreeGitAsync(dir, ["remote", "-v"]));
+}
+
+async function readScopeTarget(request: ScopeAmendmentRequest, read: GhApiFetcher = readFreshScopeTarget): Promise<ScopeRefusal | undefined> {
+  const target = mergeTargetFromPrUrl(request.prUrl);
+  if (!target || target.prNumber !== request.prNumber) return refuseScope("invalid-pr", request.prUrl);
+  try {
+    const row = await read(singlePrRestArgs(target.owner, target.repo, target.prNumber)) as RestPullRow;
+    const state = prStateFromRest(row);
+    if (state !== "OPEN") return refuseScope("target-pr-not-open", `#${request.prNumber} is ${state.toLowerCase()}`);
+  } catch (error) {
+    return { kind: "refused", reason: "target-pr-unreadable", detail: String(error) };
+  }
+  return undefined;
+}
+
+const readFreshScopeTarget = (args: string[]) => ghJsonAsync(args, undefined, undefined, { fresh: true });
+
+interface ScopeSource {
+  tree: ScopeLintTree;
+  diff: string;
+}
+
+async function scopeSource(dir: string, baseRef: string, request: ScopeAmendmentRequest, additions: readonly string[]): Promise<ScopeSource> {
+  const git = (args: string[], input?: string, opts?: { maxBuffer?: number }) =>
+    hostWorktreeGitAsync(dir, args, { input, maxBuffer: opts?.maxBuffer ?? 1 << 26 });
+  const base = (await git(["rev-parse", "--verify", baseRef])).trim();
+  const paths = new Set((await git(["ls-tree", "-rz", "--name-only", base])).split("\0"));
+  const diff = additions.some((path) => isScopeModule(path) && !paths.has(path))
+    ? await git(["diff", "--no-color", "--unified=0", `${base}...${request.headSha}`, "--", "src/"])
+    : "";
+  const proofPaths = [...new Set(parseDiffLines(diff).added.map(({ path }) => path))]
+    .filter((path) => isScopeModule(path) && paths.has(path));
+  const blobs = await readBlobsAtRefAsync(git, base, proofPaths);
+  const proofFiles = new Map(proofPaths.map((path, i) => [path, blobs[i]!]));
+  return {
+    tree: {
+      moduleExists: (path) => paths.has(path),
+      readGrepProofFile: (path) => proofFiles.get(path),
+      localRepoName: mergeTargetFromPrUrl(request.prUrl)?.repo,
+    },
+    diff,
+  };
+}
+
+const isScopeModule = (path: string) => /^src\/.*\.tsx?$/.test(path) && !path.includes("*");
+
+function scopeCallSites(modules: readonly string[], declared: ReadonlySet<string>, diff: string, tree: ScopeLintTree) {
+  const { added } = parseDiffLines(diff);
+  const callers = new Map<string, Set<string>>();
+  const criteria = new Map<string, AcceptanceCriterion>();
+  const missing: string[] = [];
+  for (const { path, line } of added) {
+    if (!isScopeModule(path) || !declared.has(path)) continue;
+    const code = maskLiterals(stripComments(line)).replace(/\bfunction\s+[$\w]+(?=\()/g, "function ");
+    for (const [symbol] of code.matchAll(/(?<![\w$])[A-Za-z_$][\w$]*(?=\()/g)) {
+      const paths = callers.get(symbol) ?? new Set<string>();
+      paths.add(path);
+      callers.set(symbol, paths);
+    }
+  }
+  for (const module of modules) {
+    const code = maskLiterals(stripComments(added.filter(({ path }) => path === module).map(({ line }) => line).join("\n")));
+    const exports = [...code.matchAll(/^export\s+(?:default\s+)?(?:async\s+)?(?:function\s*\*?|(?:abstract\s+)?class|const|let|var)\s+([A-Za-z_$][\w$]*)/gm)]
+      .map((match) => match[1]!);
+    for (const [, names] of code.matchAll(/^export\s*\{([^}]+)\}/gm)) {
+      for (const binding of names!.split(",")) {
+        const name = /^\s*(?!type\s)[\w$]+(?:\s+as\s+([\w$]+))?\s*$/.exec(binding);
+        if (name) exports.push(name[1] ?? name[0].trim());
+      }
+    }
+    const candidates = exports.flatMap((symbol) => [...(callers.get(symbol) ?? [])]
+      .filter((path) => path !== module).map((path) => ({ symbol, path })));
+    const call = candidates.find(({ path }) => tree.moduleExists(path)) ?? candidates[0];
+    if (!call) {
+      missing.push(module);
+      continue;
+    }
+    const proof = `grep: ${escapeGrepLiteral(call.symbol)}( in ${call.path}`;
+    criteria.set(proof, { claim: `${call.path} calls ${call.symbol}`, proof });
+  }
+  return { criteria: [...criteria.values()], missing };
+}
 
 function prepareScopeRequest(request: ScopeAmendmentRequest, deps: Pick<ProofAmendmentWritePorts, "lookupIdentity">,
   readBuildShard?: () => ScopeShard | undefined,
@@ -738,7 +836,8 @@ function preparePublicScopeRequest(request: ScopeAmendmentRequest, deps: ProofAm
   return { ...prepared, branch };
 }
 
-function amendScopeShard(shard: ScopeShard, request: ScopeAmendmentRequest, paths: readonly string[], soleRecord = false) {
+function amendScopeShard(shard: ScopeShard, request: ScopeAmendmentRequest, paths: readonly string[], soleRecord = false,
+  source?: ScopeSource) {
   const refuse = refuseScope;
   const doc = parseDocument(shard.text);
   const tasks = isSeq(doc.contents) ? doc.contents.items : [];
@@ -788,23 +887,38 @@ function amendScopeShard(shard: ScopeShard, request: ScopeAmendmentRequest, path
     extra = `${shard.text[insert - 1] === "\n" ? "" : "\n"}${additions.map((path) => `${indent}- ${JSON.stringify(path)}\n`).join("")}`;
   }
   let text = shard.text.slice(0, insert) + extra + shard.text.slice(insert);
-  if (parseDocument(text).errors.length > 0) return refuse("shard-drifted", "appending paths would invalidate the files sequence");
+  const amended = parseDocument(text);
+  if (amended.errors.length > 0) return refuse("shard-drifted", "appending paths would invalidate the files sequence");
+  const newModules = source ? additions.filter((path) => isScopeModule(path) && !source.tree.moduleExists(path)) : [];
+  const callSites = source && newModules.length > 0
+    ? scopeCallSites(newModules, new Set([...files.toJSON(), ...additions]), source.diff, source.tree)
+    : { criteria: [], missing: [] };
   const reparked = isMap(task) && String(task.get("author_class")) === "machine";
   // #15855: a second amendment of a task an earlier one already reparked set nothing new, so its
   // `verify: human` proof matched base too and proof-discrimination refused the writer's own PR.
   const newlyReparked = reparked && String(task.get("verify")) !== "human";
-  if (reparked) {
-    const amended = parseDocument(text);
-    const index = (isSeq(amended.contents) ? amended.contents.items : []).findIndex(item => isMap(item) && String(item.get("id")) === request.taskId);
-    amended.setIn([index, "verify"], "human");
-    amended.deleteIn([index, "risk_ruling"]);
+  const index = tasks.indexOf(task);
+  const acceptance = amended.getIn([index, "acceptance"], true);
+  const existingProofs = isSeq(acceptance)
+    ? new Set(acceptance.items.map((entry) => isMap(entry) ? entry.get("proof") : undefined))
+    : new Set();
+  const addedCallSites = callSites.criteria.filter((criterion) => !existingProofs.has(criterion.proof));
+  if (reparked || addedCallSites.length > 0) {
+    if (reparked) {
+      amended.setIn([index, "verify"], "human");
+      amended.deleteIn([index, "risk_ruling"]);
+    }
+    for (const criterion of addedCallSites) {
+      amended.addIn([index, "acceptance"], criterion);
+    }
     text = amended.toString({ lineWidth: 0 });
   }
   // W1-T7959: lint what this writer writes BEFORE any worktree exists. Widening files: is the edit that
   // adds a subsystem, so Rule 19 sizing is the violation it produces by construction, and the linter's
   // own remedy for it (raise to risk:high) is applied; anything else new that blocks is refused.
   let riskRaise: { subsystems: string } | undefined;
-  let verdict = newAmendedBlockers(shard.text, text, shard.path, request.taskId);
+  let verdict = newAmendedBlockers(shard.text, text, shard.path, request.taskId, undefined, source?.tree);
+  if (source && !verdict) return refuse("amended-shard-lint", "the base shard does not load as a plan task");
   if (verdict && verdict.blockers.length > 0) {
     const sizing = verdict.blockers.filter((v) => v.check === "sizing" && verdict!.task !== undefined && verdict!.task.risk !== "high");
     if (sizing.length === verdict.blockers.length) {
@@ -813,16 +927,23 @@ function amendScopeShard(shard: ScopeShard, request: ScopeAmendmentRequest, path
       if (raised !== undefined && parseDocument(raised).errors.length === 0) {
         text = raised;
         riskRaise = { subsystems };
-        verdict = newAmendedBlockers(shard.text, text, shard.path, request.taskId);
+        verdict = newAmendedBlockers(shard.text, text, shard.path, request.taskId, undefined, source?.tree);
       }
     }
   }
   if (verdict && verdict.blockers.length > 0) {
     return refuse("amended-shard-lint", verdict.blockers.map((v) => `${v.check}: ${v.message}`).join("; "));
   }
+  // Hosted lint accepts one qualifying proof for the set of new modules. A proof for one
+  // module must not hide a second module that has no caller in the target diff.
+  const hasCallProof = callSites.criteria.length > 0 || [...existingProofs].some((proof) =>
+    typeof proof === "string" && /^grep:\s*.*\(.*\s+in\s+src\//i.test(proof));
+  if (hasCallProof && callSites.missing.length > 0) {
+    return refuse("amended-shard-lint", `call-site: no caller in the target PR diff for ${callSites.missing.join(", ")}`);
+  }
   const fileCriteria = additions.map((path) => ({ claim: `files includes ${path}`,
     proof: `grep: ${addedFilesEntryPattern(path, files.flow === true, !shard.text.slice(start, end).includes("\n"))} in ${shard.path}` }));
-  return { text, riskRaise, reparked, newlyReparked, fileCriteria };
+  return { text, riskRaise, reparked, newlyReparked, fileCriteria, callSites: addedCallSites };
 }
 
 /** W1-T11038: the one drift between the observed shard and the amendment base that an amendment absorbs is a
@@ -848,19 +969,50 @@ function onlyTaskFilesGrew(observed: string, base: string, taskId: string): bool
 
 export function requestScopeAmendment(request: ScopeAmendmentRequest, deps: ProofAmendmentWritePorts): ScopeAmendmentOutcome {
   const prepared = preparePublicScopeRequest(request, deps);
-  return "kind" in prepared ? prepared : writePublicScopeAmendment(request, deps, prepared, deps.findShard(deps.repoDir, request.taskId));
+  if ("kind" in prepared) return prepared;
+  const worktree = startPublicScopeAmendment(request, deps, prepared, deps.findShard(deps.repoDir, request.taskId));
+  if ("kind" in worktree) return worktree;
+  try {
+    const staged = worktree.stage();
+    if ("kind" in staged) return staged;
+    staged.push();
+    return staged.open();
+  } finally {
+    deps.worktreeRemove(deps.repoDir, worktree.wp);
+  }
 }
 
 export async function requestScopeAmendmentAtMain(request: ScopeAmendmentRequest, deps: ProofAmendmentWritePorts,
   readShard: () => Promise<ScopeShard | undefined>,
 ): Promise<ScopeAmendmentOutcome> {
   const prepared = preparePublicScopeRequest(request, deps);
-  return "kind" in prepared ? prepared : writePublicScopeAmendment(request, deps, prepared, await readShard());
+  if ("kind" in prepared) return prepared;
+  const worktree = startPublicScopeAmendment(request, deps, prepared, await readShard());
+  if ("kind" in worktree) return worktree;
+  try {
+    const hosted = request.kind !== "build" && await hasHostedScopeOrigin(deps.repoDir);
+    const source = hosted ? await scopeSource(worktree.wp, "HEAD", request, prepared.paths) : undefined;
+    const staged = worktree.stage(source);
+    if ("kind" in staged) return staged;
+    if (hosted) {
+      const refusal = await readScopeTarget(request, deps.readTargetPr);
+      if (refusal) return refusal;
+    }
+    staged.push();
+    // The push can run pre-push gates while the target is still free to close or merge.
+    if (hosted) {
+      const refusal = await readScopeTarget(request, deps.readTargetPr);
+      if (refusal) return refusal;
+    }
+    return staged.open();
+  } finally {
+    deps.worktreeRemove(deps.repoDir, worktree.wp);
+  }
 }
 
-function writePublicScopeAmendment(request: ScopeAmendmentRequest, deps: ProofAmendmentWritePorts,
+function startPublicScopeAmendment(request: ScopeAmendmentRequest, deps: ProofAmendmentWritePorts,
   { key, digest, paths, branch }: { key: string; digest: string; paths: string[]; branch: string }, shard: ScopeShard | undefined,
-): ScopeAmendmentOutcome {
+) {
   const refuse = refuseScope;
   if (!shard || !shard.path.startsWith("plan/")) return refuse("shard-not-found", request.taskId);
   const observed = amendScopeShard(shard, request, paths);
@@ -868,7 +1020,7 @@ function writePublicScopeAmendment(request: ScopeAmendmentRequest, deps: ProofAm
   const build = request.kind === "build";
   const wp = deps.worktreePathFor(build ? `${request.taskId}-build-${digest}` : request.taskId, request.prNumber);
   deps.worktreeAdd(deps.repoDir, wp, branch);
-  try {
+  const stage = (source?: ScopeSource): ScopeAmendmentOutcome | { push: () => void; open: () => ScopeAmendmentOutcome } => {
     const currentShard = deps.findShard(wp, request.taskId);
     if (!currentShard || currentShard.path !== shard.path ||
         (currentShard.text !== shard.text && !onlyTaskFilesGrew(shard.text, currentShard.text, request.taskId))) {
@@ -876,12 +1028,12 @@ function writePublicScopeAmendment(request: ScopeAmendmentRequest, deps: ProofAm
     }
     // W1-T11038: a grant merged to this task between the read and the cut is kept: re-amend the base's own record.
     const base = currentShard;
-    const amended = base.text === shard.text ? observed : amendScopeShard(base, request, paths);
-    if ("kind" in amended) return amended;
-    const { text, riskRaise, reparked, newlyReparked, fileCriteria } = amended;
     // #15766: judged here, in the main checkout the amendment PR's hosted lint-plan reads, never the implementation's.
     const admission = deps.machineFilingAdmission?.(wp);
-    const admitted = admission ? newAmendedBlockers(base.text, text, base.path, request.taskId, admission) : undefined;
+    const amended = base.text === shard.text && !source ? observed : amendScopeShard(base, request, paths, false, source);
+    if ("kind" in amended) return amended;
+    const { text, riskRaise, reparked, newlyReparked, fileCriteria, callSites } = amended;
+    const admitted = admission ? newAmendedBlockers(base.text, text, base.path, request.taskId, admission, source?.tree) : undefined;
     if (admitted && admitted.blockers.length > 0) {
       return refuse("amended-shard-lint", admitted.blockers.map((v) => `${v.check}: ${v.message}`).join("; "));
     }
@@ -890,31 +1042,37 @@ function writePublicScopeAmendment(request: ScopeAmendmentRequest, deps: ProofAm
     const target = build ? "its build" : `#${request.prNumber}`;
     const title = `fix(plan): extend ${request.taskId.toLowerCase()}'s files for ${target}`;
     const reparkNote = newlyReparked ? "\n\nSet verify: human and remove the stale risk ruling so the amended machine task returns to the judge." : "";
+    const callerNote = callSites.length > 0 ? "\n\nAdd call-site criteria from the target PR diff." : "";
     const sha = deps.gitCommit(wp, (riskRaise
       ? `${title}\n\nAppend validated worker paths to files and raise risk to high: the task linter counted ` +
         `${riskRaise.subsystems} (Rule 19 sizing). band_meaning: span is added only when none was declared.`
-      : `${title}\n\nAppend validated worker paths to files.`) + reparkNote);
-    deps.gitPush(wp, branch, sha);
-    const created = deps.createPr({ title, head: branch, base: "main",
-      body: (riskRaise
+      : `${title}\n\nAppend validated worker paths to files.`) + callerNote + reparkNote);
+    const body = (riskRaise
         ? `Scope amendment for ${target}. ${shard.path}'s files list changes and its risk is raised to high ` +
           `because the task linter counted ${riskRaise.subsystems} (Rule 19 sizing); band_meaning: span is added only when none was declared.\n\n`
-        : `Scope amendment for ${target}. ${reparked ? shard.path + "'s files list changes" : "Only " + shard.path + "'s files list changes"}.\n\n`) +
+        : `Scope amendment for ${target}. ${reparked || callSites.length > 0 ? shard.path + "'s files list changes" : "Only " + shard.path + "'s files list changes"}.\n\n`) +
+        (callSites.length > 0 ? "Add call-site criteria from the target PR diff.\n\n" : "") +
         (newlyReparked ? "Set verify: human and remove the stale risk ruling so the amended machine task returns to the judge.\n\n" : "") +
         renderAcceptanceBlock([...fileCriteria,
           ...(riskRaise ? [{ claim: `risk is raised to high for ${riskRaise.subsystems}`, proof: `grep: ^ *risk: high in ${shard.path}` }] : []),
-          ...(newlyReparked ? [{ claim: "the amended machine task returns to the judge", proof: `grep: ^ *verify: human in ${shard.path}` }] : [])]) });
-    deps.recordIdentity(key, { amendmentUrl: created.prUrl, amendmentNumber: created.prNumber, merged: false });
-    return { kind: "created", amendmentUrl: created.prUrl, amendmentNumber: created.prNumber };
-  } finally {
-    deps.worktreeRemove(deps.repoDir, wp);
-  }
+          ...(newlyReparked ? [{ claim: "the amended machine task returns to the judge", proof: `grep: ^ *verify: human in ${shard.path}` }] : [])]);
+    return {
+      push: () => deps.gitPush(wp, branch, sha),
+      open: () => {
+        const created = deps.createPr({ title, head: branch, base: "main", body });
+        deps.recordIdentity(key, { amendmentUrl: created.prUrl, amendmentNumber: created.prNumber, merged: false });
+        return { kind: "created", amendmentUrl: created.prUrl, amendmentNumber: created.prNumber };
+      },
+    };
+  };
+  return { wp, stage };
 }
 
 export interface OpsScopeAmendmentIo {
   destination: () => PlanDestinationRepositoryRead;
   readRecord: (at: PlanDestinationRepository, sourcePath: string | undefined) => Promise<(ScopeShard & { pin: string }) | undefined>;
   land: (at: PlanDestinationRepository, input: TaskFileInput, pin: string) => Promise<TaskFilesLandingResult>;
+  readTargetPr?: GhApiFetcher;
 }
 
 export async function requestOpsScopeAmendment(request: ScopeAmendmentRequest, sourcePath: string | undefined,
@@ -932,12 +1090,23 @@ export async function requestOpsScopeAmendment(request: ScopeAmendmentRequest, s
     return { kind: "refused", reason: "ops-record-unreadable", detail: String(error) };
   }
   if (shard === undefined) return refuse("ops-record-unreadable", `no record at ops main for ${request.taskId}`);
-  const amended = amendScopeShard(shard, request, prepared.paths, true);
+  const targetPr = mergeTargetFromPrUrl(request.prUrl);
+  const hosted = await hasHostedScopeOrigin(at.checkoutDir);
+  if (hosted && (!targetPr || !/^[A-Za-z0-9_.-]+$/.test(targetPr.repo) || /^\.+$/.test(targetPr.repo))) {
+    return refuse("invalid-pr", request.prUrl);
+  }
+  const source = hosted && targetPr ? await scopeSource(join(at.checkoutDir, "..", targetPr.repo), "refs/remotes/origin/main", request, prepared.paths)
+    : undefined;
+  const amended = amendScopeShard(shard, request, prepared.paths, true, source);
   if ("kind" in amended) return amended;
   const [first, ...rest] = amended.fileCriteria;
   // The landing accepts one file input. Its PR body renders the first bullet and the continuation carries the rest.
   const proof = rest.length === 0 ? first!.proof
     : `${first!.proof}\n${renderAcceptanceBlock(rest).slice("Acceptance:\n".length)}`;
+  if (hosted) {
+    const refusal = await readScopeTarget(request, ports.readTargetPr);
+    if (refusal) return refusal;
+  }
   let result: TaskFilesLandingResult;
   try {
     result = await ports.land(at, { relPath: shard.path, content: amended.text, claim: first!.claim, proof }, shard.pin);

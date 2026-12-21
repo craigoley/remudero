@@ -270,6 +270,22 @@ function lineBuffer(value: unknown, maxLineBytes: number): Buffer {
 }
 
 /** W1-T11266: two flat rows that serialize to the same bytes: the same keys, in order, with equal primitive values. */
+/**
+ * W1-T17584: whether two rows hold the same own keys with the same primitive values, without allocating: an object value
+ * (an auto-merge request) never counts as the same, so such a row takes the full check.
+ */
+function sameScalarFields(a: object, b: object): boolean {
+  let count = 0;
+  for (const key in a) {
+    if (!Object.hasOwn(a, key)) continue;
+    const value = (a as Record<string, unknown>)[key];
+    if (!Object.hasOwn(b, key) || value !== (b as Record<string, unknown>)[key] || (value !== null && typeof value === "object")) return false;
+    count++;
+  }
+  for (const key in b) if (Object.hasOwn(b, key)) count--;
+  return count === 0;
+}
+
 function sameFlatRow(a: object, b: object): boolean {
   const keys = Object.keys(a);
   const other = Object.keys(b);
@@ -321,14 +337,20 @@ export interface BoardClosedCollectionReceipt {
  * hashes each row's number and the sha256 of its disk JSON, so a digest after a few changed rows hashes only those
  * rows' text, not all ~50 MB of it again.
  */
-export function boardClosedRowsDigest(rows: Iterable<BoardPrRest>, memo?: Map<number, { row: ClosedDiskRow; hash: string }>): string {
+export function boardClosedRowsDigest(rows: Iterable<BoardPrRest>, memo?: Map<number, { row: ClosedDiskRow; hash: string; source?: BoardPrRest }>): string {
   const digest = createHash("sha256");
   for (const row of [...rows].sort((a, b) => a.number - b.number)) {
+    const held = memo?.get(row.number);
+    // W1-T17584: the very row object the last digest took (a commit keeps each unchanged row's object) reuses its hash
+    // without projecting the row again.
+    if (held !== undefined && held.source === row) {
+      digest.update(`${row.number}:${held.hash}\n`);
+      continue;
+    }
     const disk = closedForDisk(row);
     // W1-T13616: a row unchanged since the last digest reuses its hash; the row's JSON text is the same.
-    const held = memo?.get(row.number);
     const hash = held && sameFlatRow(held.row, disk) ? held.hash : createHash("sha256").update(JSON.stringify(disk)).digest("hex");
-    memo?.set(row.number, { row: disk, hash });
+    memo?.set(row.number, { row: disk, hash, source: row });
     digest.update(`${row.number}:${hash}\n`);
   }
   return digest.digest("hex");
@@ -767,7 +789,18 @@ export function createBoardSnapshotCache(root: string, owner: string, repo: stri
       if (rows.length + (retained?.size ?? 0) > maxRows) throw new SnapshotRefusal("row_limit");
       if (channel === "closed") {
         const closed = rows as readonly BoardPrRest[];
+        const heldRows = state.closed;
+        const next = new Map<number, BoardPrRest>();
         for (const row of closed) {
+          // W1-T17584: a row equal, field for field, to the row this cache holds keeps the held object and its line, so an
+          // unchanged row is neither projected, compared on disk, nor copied again.
+          const current = heldRows?.get(row.number);
+          if (current !== undefined && sameScalarFields(current, row) && rowLines.closed.has(row.number)) {
+            kept.add(row.number);
+            next.set(row.number, current);
+            continue;
+          }
+          next.set(row.number, { ...row });
           const disk = closedForDisk(row);
           // W1-T13616: a row whose disk form equals the one last committed was validated then; check only what changed.
           const held = rowLines.closed.get(row.number);
@@ -775,7 +808,7 @@ export function createBoardSnapshotCache(root: string, owner: string, repo: stri
           if (!isClosedDiskRow(disk, maxStringBytes)) throw new SnapshotRefusal("invalid_row");
           changed.set(row.number, disk);
         }
-        nextRows = new Map(closed.map((row) => [row.number, { ...row }]));
+        nextRows = next;
       } else {
         const issues = rows as readonly BoardIssueRest[];
         for (const row of issues) {

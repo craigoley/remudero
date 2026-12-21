@@ -1,3 +1,4 @@
+import { clusterRefusalReasons, type RefusalClusterPorts, type RefusalClusterResult } from "./refusal-clusters.js";
 import { inboxMechanicalProposalDigest, inboxSemanticDigest, mechanicalAskPurpose, stampMechanicalAsk } from "./inbox-retirement.js";
 import { composeRecordStatuses, reconcilePlanByFile, requeueRevertedShard, type RevertedRequeue } from "./plan-reconcile.js";
 import { PLAN_RECONCILE_LANDING_BODY_BUDGET, PLAN_RECONCILE_LANDING_RECORD_LIMIT, takePlanReconcileBatch } from "./plan-reconcile-batch.js";
@@ -1997,6 +1998,7 @@ export async function verifyHumanCadence(opts: VerifyHumanCadenceOpts): Promise<
 }
 
 export interface MeasurementCadenceRunResult {
+  refusalClusters?: RefusalClusterResult;
   ruleEfficacy: RuleEfficacyCadenceResult;
   verdictCalibration: VerdictCalibrationCadenceResult;
   autonomyRate: AutonomyRateCadenceResult;
@@ -2050,6 +2052,7 @@ export function defaultMeasurementCadenceGitLog(cwd: string): { dump: string; re
 }
 
 export interface MeasurementCadenceReportOpts {
+  refusalClusters?: Partial<RefusalClusterPorts>;
   /** `<root>/state`, the ledger union's root. */
   stateDir: string;
   landingStateRoot?: string;
@@ -3056,6 +3059,10 @@ export async function runMeasurementCadenceReportAsync(opts: MeasurementCadenceR
     ...opts,
     ...(digests ? readsThroughDigests(opts, digests.ledgerUnion) : {}),
     shipDateFor: (c, file, needle) => resolved.get(keyOf(file, needle)) ?? fallback(c, file, needle),
+  });
+  if (opts.escalate) result.refusalClusters = await clusterRefusalReasons({
+    cwd: opts.cwd, stateDir: opts.stateDir, now: opts.now ?? systemClock.date(),
+    windowMs: DAY_MS, ports: opts.refusalClusters,
   });
   shipDates?.finish();
   noteMeasurementCadencePhase("spend_per_merged");

@@ -55,6 +55,11 @@
         "coverage": { "replaces": "test", "script": "test:coverage" },
         "tools": ["tsc", "vitest", "vite"]
       }
+    },
+    {
+      "owner": "craigoley",
+      "repo": "askthebot",
+      "suiteRoots": [{ "root": "__tests__/", "runner": "vitest" }]
     }
   ]
 }

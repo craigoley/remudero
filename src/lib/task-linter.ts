@@ -36,7 +36,7 @@ import {
 } from "./knowledge-dedup.js";
 import { BRE_CONSTRUCT_AFTER_BACKSLASH, breMetacharsIn } from "./bre-metachars.js";
 export { breMetacharsIn };
-import { classifyGrepZeroHit } from "./grep-zero-cause.js";
+import { classifyGrepZeroHit, type GrepZeroCause } from "./grep-zero-cause.js";
 import { isRuleSuitePath } from "./rule-suites.js";
 import { unresolvedDoctrineCitations, type DoctrineCitationFacts } from "./doctrine-citations.js";
 
@@ -437,15 +437,30 @@ export function ownFalsifierRenameCandidates(
   return out;
 }
 
+/** The suite path a candidate would take so its stem equals the shard's slug: same folder, same
+ *  final extension, stem `<slug>.test`. Undefined without a slug or a folder. */
+export function ownFalsifierSuiteRename(candidate: string, ownFalsifierSlug: string | undefined): string | undefined {
+  if (!ownFalsifierSlug) return undefined;
+  const m = /^(.*)\/[^/]+\.([A-Za-z0-9]+)$/.exec(candidate);
+  return m ? `${m[1]}/${ownFalsifierSlug}.test.${m[2]}` : undefined;
+}
+
 /** Offer a rename only when {@link ownFalsifierRenameCandidates} proves it resolves the span.
- *  State the discount's condition: renaming must not hide two genuine concerns. */
-export function ownFalsifierRenameExit(candidates: readonly string[]): string {
+ *  State the discount's condition: renaming must not hide two genuine concerns. With the shard's
+ *  slug known, name the suite rename first: an ops record can take it, while the ops gate counts a
+ *  shard rename as a deletion (W1-T17546). */
+export function ownFalsifierRenameExit(candidates: readonly string[], ownFalsifierSlug?: string): string {
   if (candidates.length === 0) return "";
   const named = candidates.map((c) => `\`${c}\``).join(", ");
   const id = moduleIdFromPath(candidates[0]);
+  const suite = ownFalsifierSuiteRename(candidates[0], ownFalsifierSlug);
+  const suiteExit = suite === undefined
+    ? ""
+    : `rename that suite to \`${suite}\` so its stem is this shard's filename slug (the rename an ops-catalog ` +
+      `record can take: the ops gate counts a renamed shard as a deletion), or, for a public-plan record, `;
   return (
     ` — or, ONLY IF ${named} is THIS task's own falsifier (the suite written to prove THESE ` +
-    `acceptance criteria, not a suite that already exists for another concern), rename this shard ` +
+    `acceptance criteria, not a suite that already exists for another concern), ${suiteExit}rename this shard ` +
     `so its filename slug is \`${id}\` and the two match: the span here exists solely because those ` +
     `two names differ, and W1-T2525's own-falsifier discount then applies. If the suite is not this ` +
     `task's own falsifier, the span is REAL and renaming to silence it is gaming Rule 19, not ` +
@@ -495,7 +510,7 @@ function sizingVerdict(task: Task, opts: LintOpts): LintViolation | undefined {
       message:
         `spans ${subsystems.size} distinct subsystems/concerns (${[...subsystems].sort().join(", ")}) ` +
         `at risk:${task.risk} — Rule 19: raise to risk:high or decompose into one task per concern` +
-        ownFalsifierRenameExit(ownFalsifierRenameCandidates(task, ownFalsifierSlug)),
+        ownFalsifierRenameExit(ownFalsifierRenameCandidates(task, ownFalsifierSlug), ownFalsifierSlug),
     };
   }
 
@@ -959,6 +974,7 @@ export const GREP_TARGET_EXTENSIONLESS = "grep-target-extensionless-heuristic";
 /** Every criterion whose `grep:` proof carries an unescaped BRE metacharacter. */
 export function proofGrepSafetyViolations(task: Task, opts: LintOpts = {}): LintViolation[] {
   const violations: LintViolation[] = [];
+  const declaredFiles = task.files ?? [];
   for (const [i, c] of (task.acceptance ?? []).entries()) {
     const proof = typeof c.proof === "string" ? c.proof : "";
     const m = proof.trim().match(/^grep(?:-absent)?:\s*([\s\S]*)$/i);
@@ -968,13 +984,17 @@ export function proofGrepSafetyViolations(task: Task, opts: LintOpts = {}): Lint
     const pathClause = opts.grepProofTargetKind ? /^([\s\S]*?)\s+in\s+(\S+)\s*$/i : /^([\s\S]*?)\s+in\s+(\S*[./]\S*)\s*$/i;
     const split = m[1].match(pathClause);
     if (!split) continue;
-    if (opts.grepProofTargetKind && (split[2].includes("..") || split[2].includes("*") || posix.isAbsolute(split[2]))) continue;
+    const path = split[2];
+    if (opts.grepProofTargetKind && (path.includes("..") || path.includes("*") || posix.isAbsolute(path))) continue;
     const pattern = split[1].trim();
     if (!pattern) continue;
+    const kind = opts.grepProofTargetKind?.(path);
+    // An absent bare word may be trailing prose. Let proof-resolvability handle it unless the task names it as a file.
+    if (kind === "absent" && !/[./]/.test(path) && !declaredFiles.includes(path)) continue;
     const where = `criterion ${i + 1} ("${(c.claim ?? "").slice(0, 56)}")`;
     // R-12/W1-T3653: checkout facts distinguish extensionless files, directories and typos;
     // without them, GREP_TARGET_EXTENSIONLESS keeps parseDialectGrep's heuristic and wording.
-    const noFile = grepProofTargetRefusal(split[2], opts.grepProofTargetKind);
+    const noFile = grepProofTargetRefusal(path, () => kind);
     if (noFile !== undefined) {
       violations.push({
         check: "proof-grep-safety",
@@ -1106,6 +1126,40 @@ function ownPlanRecordOutsideAcceptance(taskId: string, path: string, fileText: 
   return stripped ? kept.join("\n") : undefined;
 }
 
+/**
+ * W1-T17645: the grep-proof verdicts below are pure in their pattern and file text, and an inbox reclassification
+ * asks them again for every proposal whenever its key moves (OBSERVED 2026-12-21, RECON DN3: 4.8 s of every 15 s
+ * busy minute of serve's slow lane). Each verdict is held per target slot (a path, or a path read as one task's
+ * own record) under the digest of the text it was judged on; a slot whose text changed is judged afresh.
+ */
+const grepVerdicts = new Map<string, { digest: string; verdicts: Map<string, unknown> }>();
+let grepJudgements = 0;
+
+/** How many grep-proof verdicts were judged rather than read back held, since this module loaded. */
+export function grepVerdictsJudged(): number {
+  return grepJudgements;
+}
+
+function heldGrepVerdict<T>(slot: string, fileText: string, question: string, judge: () => T): T {
+  const digest = createHash("sha1").update(fileText).digest("hex");
+  let held = grepVerdicts.get(slot);
+  if (held?.digest !== digest) grepVerdicts.set(slot, held = { digest, verdicts: new Map() });
+  if (held.verdicts.has(question)) return held.verdicts.get(question) as T;
+  const verdict = judge();
+  grepJudgements++;
+  held.verdicts.set(question, verdict);
+  return verdict;
+}
+
+function grepZeroHitIn(slot: string, pattern: string, fileText: string): GrepZeroCause {
+  return heldGrepVerdict(slot, fileText, `zero\u0000${pattern}`, () => classifyGrepZeroHit(pattern, fileText));
+}
+
+/** The slot a proof's text is held under: its path, or its path as `taskId`'s own record when that is what was read. */
+function grepSlot(path: string, taskId: string, rawFileText: string, fileText: string): string {
+  return fileText === rawFileText ? path : `${path}\u0000${taskId}`;
+}
+
 /** Every `grep:` proof aimed at the task's OWN plan record whose pattern finds nothing there but the
  *  criterion carrying it. A pattern is everything before `" in <path>"` (`parseDialectGrep`,
  *  review.ts), so such a proof matches its own `proof:` line BY CONSTRUCTION and certifies its own
@@ -1126,8 +1180,8 @@ export function proofGrepSelfCertifyingViolations(task: Task, opts: LintOpts = {
     if (fileText === undefined) return; // not on disk yet — a legitimate forward reference
     const outside = ownPlanRecordOutsideAcceptance(task.id, target.path, fileText);
     if (outside === undefined) return; // not this task's own record
-    if (classifyGrepZeroHit(target.pattern, fileText) !== "matched") return; // absent, or the sibling's
-    if (classifyGrepZeroHit(target.pattern, outside) !== "absent") return; // real evidence, or the sibling's
+    if (grepZeroHitIn(target.path, target.pattern, fileText) !== "matched") return; // absent, or the sibling's
+    if (grepZeroHitIn(grepSlot(target.path, task.id, fileText, outside), target.pattern, outside) !== "absent") return; // real evidence, or the sibling's
     const claimHead = (c.claim ?? "").slice(0, 60);
     const patternHead = target.pattern.slice(0, 70);
     violations.push({
@@ -1162,7 +1216,7 @@ export function proofGrepAlreadyTrueViolations(task: Task, opts: LintOpts = {}):
     const rawFileText = readGrepProofFile(target.path);
     if (rawFileText === undefined) return;
     const fileText = ownPlanRecordOutsideAcceptance(task.id, target.path, rawFileText) ?? rawFileText;
-    if (classifyGrepZeroHit(target.pattern, fileText) !== "matched") return;
+    if (grepZeroHitIn(grepSlot(target.path, task.id, rawFileText, fileText), target.pattern, fileText) !== "matched") return;
     violations.push({
       check: "proof-grep-already-true",
       severity: "warn",
@@ -1198,7 +1252,11 @@ export function proofGrepCommentOnlyViolations(task: Task, opts: LintOpts = {}):
     if (!target) return;
     const rawFileText = readGrepProofFile?.(target.path);
     const fileText = rawFileText === undefined ? undefined : (ownPlanRecordOutsideAcceptance(task.id, target.path, rawFileText) ?? rawFileText);
-    if (!grepProofCanOnlyCertifyComments(target.pattern, target.path, fileText)) return;
+    const commentOnly = fileText === undefined || rawFileText === undefined
+      ? grepProofCanOnlyCertifyComments(target.pattern, target.path, fileText)
+      : heldGrepVerdict(grepSlot(target.path, task.id, rawFileText, fileText), fileText, `comment\u0000${target.pattern}`,
+        () => grepProofCanOnlyCertifyComments(target.pattern, target.path, fileText));
+    if (!commentOnly) return;
     violations.push({
       check: "proof-grep-comment-only",
       severity: "block",
@@ -1286,7 +1344,7 @@ export function proofGrepUnmatchableViolations(task: Task, opts: LintOpts = {}):
     // family read "matched" here and this check stayed silent about it. Judge such a proof against
     // the record MINUS its own acceptance block; every other target is unchanged.
     const fileText = ownPlanRecordOutsideAcceptance(task.id, target.path, rawFileText) ?? rawFileText;
-    const cause = classifyGrepZeroHit(target.pattern, fileText);
+    const cause = grepZeroHitIn(grepSlot(target.path, task.id, rawFileText, fileText), target.pattern, fileText);
     if (cause !== "line-seam" && cause !== "case-only") return; // matched / absent: both silent
     const claimHead = (c.claim ?? "").slice(0, 60);
     const where = `criterion ${i + 1} ("${claimHead}")`;

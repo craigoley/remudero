@@ -3061,6 +3061,20 @@ function* landingCheckTiming(
   }
 }
 
+/** How a task file's refusal by the plan preflight begins: a landing result's reason names its findings after it. */
+export const PLAN_PREFLIGHT_REFUSED = "the plan preflight refused it: ";
+
+/**
+ * W1-T17534: one preflight finding in a refusal: its first line, then each further line it kept (the bounded detail
+ * redFinding already holds, which starts at that first line). A lint refusal then names every violation it reported,
+ * not only the `N violation(s)` row, so whoever redrafts the record can read which rule refused it.
+ */
+function preflightFindingRefusal(f: PlanPrPreflightResult["failures"][number]): string {
+  const lines = f.lines ?? [];
+  const detail = lines[0] === f.firstLine ? lines.slice(1) : lines;
+  return [`[${f.check}] ${f.firstLine}`, ...detail.map((line) => `  ${line}`)].join("\n");
+}
+
 /** W1-T13210: whether `state` differs from the last waiting state recorded for `branch`, recording it when it does. */
 function landingWaitChanged(stateRoot: string, branch: string, state: Record<string, unknown>): boolean {
   const path = join(stateRoot, TASK_FILES_WAITING_REL_PATH);
@@ -3474,7 +3488,7 @@ function* taskFilesLandingSteps(
       return mainRedProbeError === undefined ? { mainRed } : { mainRed, mainRedProbeError };
     };
     const refusalText = (failures: PlanPrPreflightResult["failures"]): string =>
-      `the plan preflight refused it: ${failures.map((f) => `[${f.check}] ${f.firstLine}`).join("; ")}`;
+      `${PLAN_PREFLIGHT_REFUSED}${failures.map(preflightFindingRefusal).join("; ")}`;
     const setAside = function* (
       file: StagedTaskFile | { relPath: string; content: string }, refusal: Omit<TaskFileRefusal, "path">, mainBlob: string | null,
     ): Generator<LandingAsk, void, AskReply> {

@@ -163,8 +163,7 @@ function seedReadyProposal(root: string, proposalId: string, summary: string): v
   );
 }
 
-/** Seeds a proposal with no cached draft -- classifies not_ready ("no drafted candidate
- *  available yet"), the ordinary not-drafted case (mirrors test/panel-graph.test.ts). */
+/** Seeds an undrafted proposal; fleet-owned ids cannot use operator approval as a draft request. */
 function seedNotReadyProposal(root: string, proposalId: string, summary: string): void {
   mkdirSync(join(root, "state"), { recursive: true });
   writeFileSync(
@@ -282,11 +281,11 @@ test("GET /v1/inbox: a not-ready proposal rides along in `notReady`, naming the 
 test("POST /v1/inbox/approve on a not-ready proposal still refuses 409 naming the SAME failing predicate (unchanged, still not a bare not_ready)", async () => {
   const root = gitTmpRoot();
   const planPath = emptyPlanPath(root);
-  seedNotReadyProposal(root, "P904", "no draft yet");
+  seedNotReadyProposal(root, "followup:P904", "no draft yet");
   commitAll(root);
 
   await withService(depsFor(root, planPath), async (base) => {
-    const res = await post(base, "/v1/inbox/approve", WRITE_TOKEN, { proposalId: "P904" });
+    const res = await post(base, "/v1/inbox/approve", WRITE_TOKEN, { proposalId: "followup:P904" });
     assert.equal(res.status, 409);
     const body = (await res.json()) as { error: string; detail: string };
     assert.equal(body.error, "not_ready");
