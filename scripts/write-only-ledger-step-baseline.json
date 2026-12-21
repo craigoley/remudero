@@ -1115,7 +1115,6 @@
     "sweep.fix.uncreditable_head",
     "sweep.fix.uncreditable_head_escalated",
     "sweep.fold_debt_pull.error",
-    "sweep.full_prelude",
     "sweep.garden_record.read_failed",
     "sweep.head_contract_refresh.unreadable",
     "sweep.head_moved",
@@ -1384,6 +1383,7 @@
     "worktree_retire.would_retire"
   ],
   "recordOnly": {
+    "auto_triage.main_fetch_failed": "W1-T17580: names the feedback root whose main could not be fetched before a would-be fire, and why, for the operator; the pass keeps that root's previous view and nothing decides on this row.",
     "cash.reservation.trued_up": "W1-T14519: an audit row preserving each held reservation's original and settled amount after its invoice is reconciled; no production decision reads this receipt.",
     "ci-friction.gardener_failed": "The shadow garden records its unreadable-ledger failure for operator diagnosis and retries on a later pass; nothing reads this diagnostic row.",
     "ci-friction.own_red_dropped": "W1-T13525: records the cause, PRs, and reached paths when every red round was its own PR's change; the decision is complete in the pass and nothing reads this audit receipt.",
@@ -1459,6 +1459,7 @@
     "queue_judge.noop_skipped": "A receipt that the queue judge dropped an action whose base shard already carries its priority and exact marker; nothing decides from it, and the next pass judges the task afresh.",
     "read_model.now_view_recovered": "Observability for W1-T14586: closes a read_model.now_view_failed episode with its failure count and duration; the now view's own map holds the back-off and no decision reads the row.",
     "read_model.projector_cost": "W1-T16795: one per-instance rollup measures projector CPU, wall time, ingested rows and files read so fleet cost can be attributed before choosing an efficiency fix; nothing needs to read this measurement yet.",
+    "read_model.slow_lane_units": "W1-T17582: each slow-lane unit's runs, wall and thread CPU over ten minutes, beside the thread's whole CPU, for the operator measuring serve's CPU; nothing decides on it.",
     "redesign.ops_landing_result": "W1-T14882: each submitted ops record's own outcome from the sealed landing, held or released; only its own garden reads it back (redesignOpsHeld), to release a record the landing never judged.",
     "redesign.ops_landing_submitted": "W1-T14882: the record of each ops record the redesign garden handed to the ops plan landing, with its signatures; only its own garden reads it back (redesignOpsHeld), to hold those signatures while the landing's own outcome holds them.",
     "remote_review.candidates_unread": "W1-T15440: the remote review runner's own evidence log (~/Remudero/state/remote-review.ndjson on the host without the App key); one row per tick whose candidate read failed; the tick starts nothing.",
@@ -1498,6 +1499,7 @@
     "sweep.fix.handoff_unreadable": "A diagnostic for a hand-off file that could not be parsed; the round treats it as no hand-off and records the error.",
     "sweep.full_tail": "2026-11-29: per-step timings of a full pass from runSweep to the inbox draft rung, for an operator's read of where the pass's end spends its time; no code decides on it.",
     "sweep.plan_lane_diff_unread": "W1-T15331: the evidence that a head diff read failed (a timeout or refusal) and whether admission waited for filing evidence or retained the ordinary review lane; the in-memory reading decides, nothing reads the row.",
+    "sweep.plan_merge.deferred": "W1-T14034: an audit row naming why a mergeable plan PR got no direct merge attempt in this light pass; the pass decides from live mergeability, selection, budget, and claim state, so nothing reads this row.",
     "sweep.repair_superseded": "W1-T14607: records each empty main-repair PR the sweep closed as superseded by main, with its preserved head; the close is complete in the pass and nothing reads this audit receipt.",
     "sweep.resequence_close_dropped": "W1-T15185: the receipt for a kept resequence close the reversal dropped because its task has a newer open pull request; the kept file is removed with it, so nothing re-reads the row.",
     "sweep.review_expedited": "W1-T15195: an audit row for each expedited review admission, recording its reason and share of the live review width.",

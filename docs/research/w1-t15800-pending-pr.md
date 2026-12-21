@@ -94,3 +94,80 @@ differs from its recommended future independent scheduling. The recovered accept
 not make that difference an implementation failure of W1-T15800. Its recommendation retains
 public serialization, one shared Architect budget, destination/pin safeguards, and separate
 ops outcome and signature tracking, as detailed in the accepted report's preservation table.
+
+## W1-T15800 ops-catalog record
+
+Rechecked on 2026-12-21. The private catalog `craigoley/remudero-ops` was read
+through the connected GitHub service, read-only. Its `refs/heads/main` (the
+catalog's origin/main) resolved to commit
+`46daca5d6240e0d5632a2cb4c87c80cb33c270ce`. A recursive Git tree read at that
+commit was not truncated and located the task record:
+
+- Path: `plan/tasks.d/W1-T15800-report-whether-ops-landings-should-run-while-a-public-redesign-pr-is-pen.yaml`
+- Blob SHA: `b07062d9a08c99b0731f1a91ba58f60ba8cb5f96`
+
+The record was fetched by that pinned commit, and the returned blob SHA matched
+the tree entry. Only its acceptance block is reproduced below. The earlier
+retrieval-gap section remains the historical finding from 2026-12-18.
+
+## W1-T15800 acceptance comparison
+
+The catalog record's acceptance block, verbatim (including YAML indentation):
+
+```yaml
+  acceptance:
+    - claim: "the report states whether a pending public redesign PR or waiting public landing holds ops landings today, with file and line for each read on that path"
+      proof: "grep: ops-landing-current-behavior in docs/research/ops-landing-independence-while-public-redesign-pr-pending.md"
+    - claim: "the report states how long such a hold can last and whether the Architect is asked again for work that is discarded during it"
+      proof: "grep: ops-landing-hold-cost in docs/research/ops-landing-independence-while-public-redesign-pr-pending.md"
+    - claim: "the report gives one recommendation, independent or coupled, with its reason, and for independent names the files and behaviors a later change must keep"
+      proof: "grep: ops-landing-independence-verdict in docs/research/ops-landing-independence-while-public-redesign-pr-pending.md"
+```
+
+Each catalog claim and proof was compared as an exact string with the three
+criteria transcribed in Acceptance provenance above and with the freshly read
+GitHub stored body of [PR #22450](https://github.com/craigoley/remudero/pull/22450).
+
+| Criterion | Claim difference | Proof difference |
+| --- | --- | --- |
+| 1: current behavior | None; identical text. | None; identical pattern and report path. |
+| 2: hold cost | None; identical text. | None; identical pattern and report path. |
+| 3: recommendation and preservation | None; identical text. | None; identical pattern and report path. |
+
+The only representation difference is formatting: the catalog uses YAML
+`claim`/`proof` mappings with quoted strings; the PR body uses one bullet per
+criterion with ` | ` between claim and proof; this note uses numbered criteria
+with nested proof bullets. No acceptance wording, proof, order, or additional
+criterion differs. This closes the original record-comparison gap.
+
+## W1-T15800 stored-proof re-run
+
+Re-run on 2026-12-21 against the accepted report at local `origin/main`, commit
+`76b06acedc9148b175dbe506e1c04e0e5f806f53`. HEAD matched that ref
+(ahead/behind: 0/0). This identifies the measured repository snapshot;
+the public remote's current main was not refreshed.
+
+Report: `docs/research/ops-landing-independence-while-public-redesign-pr-pending.md`.
+Its blob SHA at that ref is `745fce19f6d8219998690329c263ec8536854a03`.
+
+The exact bytes from `git show origin/main:<report>` were materialized under the
+same relative report path in a temporary directory. Each stored proof was run
+there with the executor's basic-regex invocation, independently of the stored
+review results:
+
+```sh
+grep -arn -- 'ops-landing-current-behavior' docs/research/ops-landing-independence-while-public-redesign-pr-pending.md
+grep -arn -- 'ops-landing-hold-cost' docs/research/ops-landing-independence-while-public-redesign-pr-pending.md
+grep -arn -- 'ops-landing-independence-verdict' docs/research/ops-landing-independence-while-public-redesign-pr-pending.md
+```
+
+| Stored proof | Result | Exit status | Matching output |
+| --- | --- | --- | --- |
+| `ops-landing-current-behavior` | PASS | 0 | `9:## ops-landing-current-behavior` |
+| `ops-landing-hold-cost` | PASS | 0 | `49:## ops-landing-hold-cost` |
+| `ops-landing-independence-verdict` | PASS | 0 | `94:## ops-landing-independence-verdict` |
+
+All three stored proofs pass on the named repository blob. These grep results
+establish the stored report acceptance proofs, not implementation of the report's
+recommended scheduling change. Temporary proof files were removed after execution;
+no ledger evidence was needed.
