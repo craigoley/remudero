@@ -18,7 +18,7 @@ import { productionDispatchBreakJudge, productionFixProgressJudge } from "../../
 import { ghExec, ghJsonAsync, ghTextAsync, githubInstallationBudget, takeGithubBudgetThrottles } from "../../lib/github-transport.js";
 import type { InstallationBudgetThreadInput } from "../../lib/github-installation-budget.js";
 import { daemonInstallationRegistry, startProcessInstallationBudget } from "../../lib/installation-budget-start.js";
-import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { parseInstanceRegistry } from "../../lib/instance-registry.js";
 import { isTestRunner } from "../../lib/live-write-guard.js";
@@ -47,7 +47,7 @@ import { createGardenerRuntimeWriter } from "../../lib/gardener-runtime.js";
 import { daemonSreLaneInput, resolveSreLaneInstance, sreLaneEnabled, sreLaneStartRow, SRE_LANE_FLOW_SLICE, type SreLaneInput } from "../../lib/sre-lane.js";
 import { daemonSreRunbookHost, daemonSreRunbookPass, readRunbookReceipts, sreRunbookCatalog } from "../../lib/sre-runbooks.js";
 import { daemonBreakerRunbookHost } from "../../lib/breaker-release.js";
-import { inboxThreadStorePath, startApprovalJobPump, type ApprovalJobAdmission, type RatifyCliHandle } from "../../lib/panel-graph.js";
+import { APPROVAL_JOBS_DIR, inboxThreadStorePath, pidAlive, publishApprovalJob, queuedJobPath, readApprovalJob, runningJobPath, type ApprovalJob, type RatifyCliHandle } from "../../lib/panel-graph.js";
 import { createThreadEventSync, registryThreadItems, type InboxResponderDeps } from "../../lib/inbox-responder.js";
 import type { InboxCausalScope } from "../../lib/inbox-thread.js";
 import { gitRecommendationEvidence, RECOMMENDATION_SEED_PATH } from "../../lib/inbox-recommendation.js";
@@ -213,6 +213,92 @@ export function daemonImprovementActionDeps(stateDir: string, gateway: RatifyCli
       return gateway.improvement(target);
     },
   };
+}
+
+// ── W1-T17679: an Inbox approval is a fleet job, admitted by the daemon on measured memory ──
+// Two Console approvals on 2026-12-21 each ran a ~1 GB plan-PR preflight as a child of the serve container, which reached
+// 7.3 of 7.5 GiB while every view timed out. Serve now only queues the job (panel-graph.ts queueApprovalJob); it runs here.
+
+/** The daemon's measured-memory reading: `memoryGovernorGateFor`'s shape, `undefined` when a new run fits. */
+export type ApprovalJobAdmission = () => { deferred: boolean; observedAvailableMib: number; floorMib: number; tier?: string } | undefined;
+
+export interface ApprovalJobRunner {
+  stateDir: string;
+  /** Measured memory, read fresh at each admission. There is no count: running jobs never hold a queued one. */
+  admit: ApprovalJobAdmission;
+  /** The owned gateway's approve: one `bin/rmd approve` from a fresh origin/main tree, its fate on `ratify.cli_*` rows. */
+  approve: (proposalId: string) => Promise<void> | void;
+  log: (step: string, extra?: Record<string, unknown>) => void;
+  clock?: Clock;
+  pid?: number;
+  alive?: (pid: number | undefined) => boolean;
+}
+
+/** One admission: the oldest queued job is claimed and started when measured memory fits, and held otherwise.
+ *  Resolves once the start is decided; the started approval settles on its own and then clears its claim.
+ *  A claim whose runner died is cleared, never run again: its child may already have opened the plan PR. */
+export function admitQueuedApprovalJob(runner: ApprovalJobRunner): { state: "idle" | "held" | "started"; proposalId?: string; settled?: Promise<void> } {
+  const dir = join(runner.stateDir, APPROVAL_JOBS_DIR);
+  let names: string[];
+  try { names = readdirSync(dir); } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return { state: "idle" };
+    throw error;
+  }
+  const alive = runner.alive ?? pidAlive;
+  const queued: ApprovalJob[] = [];
+  for (const name of names) {
+    if (!/^[a-f0-9]{64}(?:\.running)?\.json$/.test(name)) continue;
+    const job = readApprovalJob(join(dir, name));
+    if (!job) continue;
+    if (!name.endsWith(".running.json")) { queued.push(job); continue; }
+    if (alive(job.runnerPid)) continue;
+    try { unlinkSync(join(dir, name)); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+    runner.log("ratify.approval_abandoned", { task_id: job.proposalId, runner_pid: job.runnerPid ?? null });
+  }
+  const next = queued.sort((a, b) => a.queuedAt.localeCompare(b.queuedAt))[0];
+  if (!next) return { state: "idle" };
+  const held = runner.admit();
+  if (held?.deferred) {
+    runner.log("ratify.approval_held", { task_id: next.proposalId, observed_available_mib: held.observedAvailableMib,
+      memory_floor_mib: held.floorMib, ...(held.tier ? { tier: held.tier } : {}) });
+    return { state: "held", proposalId: next.proposalId };
+  }
+  const from = queuedJobPath(runner.stateDir, next.proposalId), claim = runningJobPath(runner.stateDir, next.proposalId);
+  try { renameSync(from, claim); } catch (error) {
+    // Another runner claimed it between the read and the rename: it runs there, once.
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return { state: "idle" };
+    throw error;
+  }
+  const clock = runner.clock ?? systemClock;
+  publishApprovalJob(claim, { ...next, runnerPid: runner.pid ?? process.pid, startedAt: clock.iso() }, false);
+  runner.log("ratify.approval_admitted", { task_id: next.proposalId, queued_at: next.queuedAt });
+  const settled = (async () => {
+    try { await runner.approve(next.proposalId); } catch (error) {
+      // The owned gateway's approve never rejects; were one to, its fate is the hand-off failure the fleet lane reads.
+      runner.log("ratify.handoff_failed", { task_id: next.proposalId, verb: "approve", reason: String((error as Error)?.message ?? error) });
+    } finally {
+      try { unlinkSync(claim); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") runner.log("ratify.approval_claim_unremoved", { task_id: next.proposalId, error: String(error) }); }
+    }
+  })();
+  return { state: "started", proposalId: next.proposalId, settled };
+}
+
+/** The daemon's timer over {@link admitQueuedApprovalJob}: at most one start per tick, so each reading sees the
+ *  memory the last started child has taken. A held tick starts nothing; `held()` covers retirement and STOP. */
+export function startApprovalJobPump(runner: ApprovalJobRunner & { held?: () => boolean }, intervalMs: number): { stop(): void; settled(): Promise<void> } {
+  const started = new Set<Promise<void>>();
+  let stopped = false;
+  const tick = () => {
+    if (stopped || runner.held?.()) return;
+    try {
+      const outcome = admitQueuedApprovalJob(runner);
+      if (outcome.settled) { const s = outcome.settled; started.add(s); void s.finally(() => started.delete(s)); }
+    } catch (error) {
+      runner.log("ratify.approval_queue_unreadable", { error: String((error as Error)?.message ?? error) });
+    }
+  };
+  const timer = setInterval(tick, Math.max(1, intervalMs)); timer.unref?.(); tick();
+  return { stop: () => { stopped = true; clearInterval(timer); }, settled: async () => { await Promise.all([...started]); } };
 }
 
 /** W1-T17679: the daemon runs the Console's queued approvals. Each starts only when the measured-memory gate that holds

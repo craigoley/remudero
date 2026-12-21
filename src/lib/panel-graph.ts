@@ -3993,8 +3993,7 @@ export interface RatifyCliGateway {
   /** W1-T10823: ONE typed `rmd plan` run against a verified managed target checkout (`--repo-root`). Same owned runner. */
   productPlan?(target: RatifyProductPlanTarget): Promise<RatifyCliHandoff>;
   approve(proposalId: string): void;
-  /** W1-T17679: with the owned runner, the approve ROUTE records a queued fleet job instead of spawning `bin/rmd` in the
-   *  serving process; the daemon admits it on measured memory ({@link admitQueuedApprovalJob}) and calls `approve`. */
+  /** W1-T17679: the approve route queues a daemon job; serve spawns nothing. */
   queueApproval?(proposalId: string): ApprovalJobQueued;
   reframe(proposalId: string, feedback: string, input?: InboxInputReference): void;
 }
@@ -4118,26 +4117,21 @@ export function ratifyCliGateway(repoRoot: string, logDir: string, seams?: Ratif
       return undefined;
     },
     ...(seams ? { queueApproval: (proposalId: string) => queueApprovalJob(dirname(seams.ledgerPath), seams.ledgerPath, proposalId) } : {}),
-    // A queued or running approval job is in flight too, so the fleet lane never approves what the Console queued.
     inFlight: (proposalId) => running.has(proposalId) || (seams !== undefined && approvalJobInFlight(dirname(seams.ledgerPath), proposalId)),
   };
 }
 
-// ── W1-T17679: an Inbox approval is a fleet job, admitted by the daemon on measured memory ──
-// Two Console approvals on 2026-12-21 each ran a ~1 GB plan-PR preflight as a child of the serve container, which reached
-// 7.3 of 7.5 GiB while every view timed out. The route now only records the job; the daemon runs it like other fleet work.
-
-/** The job store, under the control root's state dir beside the ledger: `<sha256(proposal)>.json` queued, `.running.json` claimed. */
+// W1-T17679: the approval job store; `<sha256>.json` is queued, `.running.json` claimed.
 export const APPROVAL_JOBS_DIR = "approval-jobs";
 
 export interface ApprovalJob { version: "approval-job-v1"; proposalId: string; queuedAt: string; runnerPid?: number; startedAt?: string }
 export type ApprovalJobQueued = { outcome: "queued" | "already_queued" };
 
 const approvalJobKey = (proposalId: string) => createHash("sha256").update(proposalId).digest("hex");
-const queuedJobPath = (stateDir: string, proposalId: string) => join(stateDir, APPROVAL_JOBS_DIR, `${approvalJobKey(proposalId)}.json`);
-const runningJobPath = (stateDir: string, proposalId: string) => join(stateDir, APPROVAL_JOBS_DIR, `${approvalJobKey(proposalId)}.running.json`);
+export const queuedJobPath = (stateDir: string, proposalId: string) => join(stateDir, APPROVAL_JOBS_DIR, `${approvalJobKey(proposalId)}.json`);
+export const runningJobPath = (stateDir: string, proposalId: string) => join(stateDir, APPROVAL_JOBS_DIR, `${approvalJobKey(proposalId)}.running.json`);
 
-function readApprovalJob(path: string): ApprovalJob | undefined {
+export function readApprovalJob(path: string): ApprovalJob | undefined {
   let text: string;
   try { text = readFileSync(path, "utf8"); } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
@@ -4148,8 +4142,7 @@ function readApprovalJob(path: string): ApprovalJob | undefined {
   return job;
 }
 
-/** Publish a whole record at `path` in one step: written aside, then linked (exclusive) or renamed (replace) into place. */
-function publishApprovalJob(path: string, job: ApprovalJob, exclusive: boolean): boolean {
+export function publishApprovalJob(path: string, job: ApprovalJob, exclusive: boolean): boolean {
   mkdirSync(dirname(path), { recursive: true });
   const aside = `${path}.${process.pid}.${randomUUID()}.tmp`;
   writeFileSync(aside, `${JSON.stringify(job)}\n`);
@@ -4166,20 +4159,17 @@ function publishApprovalJob(path: string, job: ApprovalJob, exclusive: boolean):
   }
 }
 
-const pidAlive = (pid: number | undefined): boolean => {
+export const pidAlive = (pid: number | undefined): boolean => {
   if (pid === undefined) return false;
   try { process.kill(pid, 0); return true; } catch (error) { return (error as NodeJS.ErrnoException).code === "EPERM"; }
 };
 
-/** True while `proposalId` has a queued job, or a running one whose runner is alive. */
 export function approvalJobInFlight(stateDir: string, proposalId: string, alive: (pid: number | undefined) => boolean = pidAlive): boolean {
   if (existsSync(queuedJobPath(stateDir, proposalId))) return true;
   const running = readApprovalJob(runningJobPath(stateDir, proposalId));
   return running !== undefined && alive(running.runnerPid);
 }
 
-/** Record one approval as a queued fleet job and ledger `ratify.approval_queued`. Spawns nothing. A proposal already
- *  queued or running is not queued again, so a double click still runs the approval once. */
 export function queueApprovalJob(stateDir: string, ledgerPath: string, proposalId: string, clock: Clock = systemClock): ApprovalJobQueued {
   if (approvalJobInFlight(stateDir, proposalId)) return { outcome: "already_queued" };
   const queued = publishApprovalJob(queuedJobPath(stateDir, proposalId), { version: "approval-job-v1", proposalId, queuedAt: clock.iso() }, true);
@@ -4188,87 +4178,6 @@ export function queueApprovalJob(stateDir: string, ledgerPath: string, proposalI
   return { outcome: "queued" };
 }
 
-/** The daemon's measured-memory reading: `memoryGovernorGateFor`'s shape, `undefined` when a new run fits. */
-export type ApprovalJobAdmission = () => { deferred: boolean; observedAvailableMib: number; floorMib: number; tier?: string } | undefined;
-
-export interface ApprovalJobRunner {
-  stateDir: string;
-  /** Measured memory, read fresh at each admission. There is no count: running jobs never hold a queued one. */
-  admit: ApprovalJobAdmission;
-  /** The owned gateway's approve: one `bin/rmd approve` from a fresh origin/main tree, its fate on `ratify.cli_*` rows. */
-  approve: (proposalId: string) => Promise<void> | void;
-  log: (step: string, extra?: Record<string, unknown>) => void;
-  clock?: Clock;
-  pid?: number;
-  alive?: (pid: number | undefined) => boolean;
-}
-
-/** One admission: the oldest queued job is claimed and started when measured memory fits, and held otherwise.
- *  Resolves once the start is decided; the started approval settles on its own and then clears its claim.
- *  A claim whose runner died is cleared, never run again: its child may already have opened the plan PR. */
-export function admitQueuedApprovalJob(runner: ApprovalJobRunner): { state: "idle" | "held" | "started"; proposalId?: string; settled?: Promise<void> } {
-  const dir = join(runner.stateDir, APPROVAL_JOBS_DIR);
-  let names: string[];
-  try { names = readdirSync(dir); } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return { state: "idle" };
-    throw error;
-  }
-  const alive = runner.alive ?? pidAlive;
-  const queued: ApprovalJob[] = [];
-  for (const name of names) {
-    if (!/^[a-f0-9]{64}(?:\.running)?\.json$/.test(name)) continue;
-    const job = readApprovalJob(join(dir, name));
-    if (!job) continue;
-    if (!name.endsWith(".running.json")) { queued.push(job); continue; }
-    if (alive(job.runnerPid)) continue;
-    try { unlinkSync(join(dir, name)); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
-    runner.log("ratify.approval_abandoned", { task_id: job.proposalId, runner_pid: job.runnerPid ?? null });
-  }
-  const next = queued.sort((a, b) => a.queuedAt.localeCompare(b.queuedAt))[0];
-  if (!next) return { state: "idle" };
-  const held = runner.admit();
-  if (held?.deferred) {
-    runner.log("ratify.approval_held", { task_id: next.proposalId, observed_available_mib: held.observedAvailableMib,
-      memory_floor_mib: held.floorMib, ...(held.tier ? { tier: held.tier } : {}) });
-    return { state: "held", proposalId: next.proposalId };
-  }
-  const from = queuedJobPath(runner.stateDir, next.proposalId), claim = runningJobPath(runner.stateDir, next.proposalId);
-  try { renameSync(from, claim); } catch (error) {
-    // Another runner claimed it between the read and the rename: it runs there, once.
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return { state: "idle" };
-    throw error;
-  }
-  const clock = runner.clock ?? systemClock;
-  publishApprovalJob(claim, { ...next, runnerPid: runner.pid ?? process.pid, startedAt: clock.iso() }, false);
-  runner.log("ratify.approval_admitted", { task_id: next.proposalId, queued_at: next.queuedAt });
-  const settled = (async () => {
-    try { await runner.approve(next.proposalId); } catch (error) {
-      // The owned gateway's approve never rejects; were one to, its fate is the hand-off failure the fleet lane reads.
-      runner.log("ratify.handoff_failed", { task_id: next.proposalId, verb: "approve", reason: String((error as Error)?.message ?? error) });
-    } finally {
-      try { unlinkSync(claim); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") runner.log("ratify.approval_claim_unremoved", { task_id: next.proposalId, error: String(error) }); }
-    }
-  })();
-  return { state: "started", proposalId: next.proposalId, settled };
-}
-
-/** The daemon's timer over {@link admitQueuedApprovalJob}: at most one start per tick, so each reading sees the
- *  memory the last started child has taken. A held tick starts nothing; `held()` covers retirement and STOP. */
-export function startApprovalJobPump(runner: ApprovalJobRunner & { held?: () => boolean }, intervalMs: number): { stop(): void; settled(): Promise<void> } {
-  const started = new Set<Promise<void>>();
-  let stopped = false;
-  const tick = () => {
-    if (stopped || runner.held?.()) return;
-    try {
-      const outcome = admitQueuedApprovalJob(runner);
-      if (outcome.settled) { const s = outcome.settled; started.add(s); void s.finally(() => started.delete(s)); }
-    } catch (error) {
-      runner.log("ratify.approval_queue_unreadable", { error: String((error as Error)?.message ?? error) });
-    }
-  };
-  const timer = setInterval(tick, Math.max(1, intervalMs)); timer.unref?.(); tick();
-  return { stop: () => { stopped = true; clearInterval(timer); }, settled: async () => { await Promise.all([...started]); } };
-}
 
 interface ApproveProposalInput {
   proposalId: string;
@@ -4679,7 +4588,6 @@ export function buildInboxVerbActions(deps: PanelGraphDeps, causalScope?: InboxC
       const origin = actor.origin;
       clearInboxArchive(join(deps.inboxRoot, "state"), input.proposalId);
       appendPanelLedger(deps.ledgerPath, "panel.proposal_approve_requested", input.proposalId, origin, {});
-      // W1-T17679: the owned gateway queues a fleet job; the serving process never spawns the approval's plan-PR run.
       if (deps.ratify.queueApproval) deps.ratify.queueApproval(input.proposalId);
       else deps.ratify.approve(input.proposalId);
       respond(200, { ok: true, proposalId: input.proposalId, started: true });

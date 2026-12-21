@@ -13,8 +13,8 @@ import type { AddressInfo } from "node:net";
 import { join } from "node:path";
 import { test } from "node:test";
 
-import { daemonApprovalJobPump } from "#src/cli/commands/daemon.js";
-import { APPROVAL_JOBS_DIR, buildPanelGraphRoutes, ratifyCliGateway, type ApprovalJobAdmission, type PanelGraphDeps, type RatifyCliTree } from "#src/lib/panel-graph.js";
+import { daemonApprovalJobPump, type ApprovalJobAdmission } from "#src/cli/commands/daemon.js";
+import { APPROVAL_JOBS_DIR, buildPanelGraphRoutes, ratifyCliGateway, type PanelGraphDeps, type RatifyCliTree } from "#src/lib/panel-graph.js";
 import { createService } from "#src/lib/service.js";
 import type { GitHub } from "#src/lib/status.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
