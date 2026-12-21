@@ -974,6 +974,7 @@ export const GREP_TARGET_EXTENSIONLESS = "grep-target-extensionless-heuristic";
 /** Every criterion whose `grep:` proof carries an unescaped BRE metacharacter. */
 export function proofGrepSafetyViolations(task: Task, opts: LintOpts = {}): LintViolation[] {
   const violations: LintViolation[] = [];
+  const declaredFiles = task.files ?? [];
   for (const [i, c] of (task.acceptance ?? []).entries()) {
     const proof = typeof c.proof === "string" ? c.proof : "";
     const m = proof.trim().match(/^grep(?:-absent)?:\s*([\s\S]*)$/i);
@@ -983,13 +984,17 @@ export function proofGrepSafetyViolations(task: Task, opts: LintOpts = {}): Lint
     const pathClause = opts.grepProofTargetKind ? /^([\s\S]*?)\s+in\s+(\S+)\s*$/i : /^([\s\S]*?)\s+in\s+(\S*[./]\S*)\s*$/i;
     const split = m[1].match(pathClause);
     if (!split) continue;
-    if (opts.grepProofTargetKind && (split[2].includes("..") || split[2].includes("*") || posix.isAbsolute(split[2]))) continue;
+    const path = split[2];
+    if (opts.grepProofTargetKind && (path.includes("..") || path.includes("*") || posix.isAbsolute(path))) continue;
     const pattern = split[1].trim();
     if (!pattern) continue;
+    const kind = opts.grepProofTargetKind?.(path);
+    // An absent bare word may be trailing prose. Let proof-resolvability handle it unless the task names it as a file.
+    if (kind === "absent" && !/[./]/.test(path) && !declaredFiles.includes(path)) continue;
     const where = `criterion ${i + 1} ("${(c.claim ?? "").slice(0, 56)}")`;
     // R-12/W1-T3653: checkout facts distinguish extensionless files, directories and typos;
     // without them, GREP_TARGET_EXTENSIONLESS keeps parseDialectGrep's heuristic and wording.
-    const noFile = grepProofTargetRefusal(split[2], opts.grepProofTargetKind);
+    const noFile = grepProofTargetRefusal(path, () => kind);
     if (noFile !== undefined) {
       violations.push({
         check: "proof-grep-safety",

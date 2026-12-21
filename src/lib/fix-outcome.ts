@@ -24,6 +24,7 @@ export type FixOutcomeAction =
   | { kind: "legacy" | "commit" | "verify-base" }
   | { kind: "rerun-once"; rerouted?: ScopeReroute }
   | { kind: "scope-needed"; testPaths: string[]; paths: string[]; attribution?: RedAttribution }
+  | { kind: "tests-admitted"; paths: string[] }
   | { kind: "scope-declared" | "scope-contract-moved"; paths: string[]; commit: string }
   | { kind: "hand-off"; reason: string };
 
@@ -59,6 +60,7 @@ export function decideFixOutcomeAction(outcome: FixOutcome | undefined, facts: {
   declaredAtMain?: ScopeAtCatalogMain;
   outsideRoundContract?: readonly string[];
   hasInScopeEdits?: boolean;
+  hasWorktreeEdits?: boolean;
 }): FixOutcomeAction {
   if (!outcome) return { kind: "legacy" };
   switch (outcome.kind) {
@@ -69,7 +71,8 @@ export function decideFixOutcomeAction(outcome: FixOutcome | undefined, facts: {
     case "NEEDS_SCOPE": {
       const testPaths = facts.admitTests ? outcome.paths.filter((path) => path.startsWith("test/")) : [];
       let paths = outcome.paths.filter((path) => !testPaths.includes(path));
-      if (paths.length === 0) return { kind: "commit" };
+      if (paths.length === 0) return testPaths.length > 0 && facts.hasWorktreeEdits === false
+        ? { kind: "tests-admitted", paths: testPaths } : { kind: "commit" };
       const atMain = facts.declaredAtMain;
       const outsideRound = facts.outsideRoundContract;
       if (atMain && "declared" in atMain && outsideRound !== undefined) {
