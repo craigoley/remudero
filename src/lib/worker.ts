@@ -7373,7 +7373,8 @@ function routeFleetTscEntry(repoDir: string, worktreePath: string, deps: Worktre
   let temporary: string | undefined;
   try {
     const source = join(worktreePath, "node_modules");
-    if (!lstatSync(source).isSymbolicLink()) return;
+    const linked = lstatSync(source, { throwIfNoEntry: false });
+    if (linked === undefined || !linked.isSymbolicLink()) return;
     const modules = realpathSync(source), owner = dirname(modules), root = realpathSync(fleetRoot);
     if (owner !== root && !owner.startsWith(root + sep)) return;
     const harnessModules = realpathSync(join(deps.typecheckInstallRoot ?? installRootDir(), "node_modules"));
