@@ -205,17 +205,17 @@ test("the sequence's width shrinks with the sample and is wider than a single lo
   assert.ok(at(400) > 1.645 * Math.sqrt(0.5 / 400));
 });
 
-test("a decided trial is kept, repeated each day, and routes every later spawn to its winner", (t) => {
+test("a decided trial is kept, repeated each day, and routes every later spawn to its winner", async (t) => {
   const stateDir = join(scratch(t), "state");
   const ledger = join(stateDir, "ledger.ndjson");
   const rows = [...cohort("baseline", 300, 240), ...cohort("candidate", 300, 249)].sort((a, b) => String(a.ts).localeCompare(String(b.ts)));
   writeFileSync(ledger, rows.map((row) => JSON.stringify(row)).join("\n") + "\n");
   const day = (n: number): number => START + n * 24 * HOUR;
-  assert.equal(recordModelTrialResults({ stateDir, nowMs: day(1), trials: [TRIAL] })[0]?.status, "running");
+  assert.equal((await recordModelTrialResults({ stateDir, nowMs: day(1), trials: [TRIAL] }))[0]?.status, "running");
   assert.equal(spawnOf(stateDir)?.assignment.drawn, true, "a running result decides nothing");
-  assert.equal(recordModelTrialResults({ stateDir, nowMs: day(10), trials: [TRIAL] })[0]?.status, "concluded");
-  assert.deepEqual(recordModelTrialResults({ stateDir, nowMs: day(10), trials: [TRIAL] }), [], "one row a day");
-  assert.equal(recordModelTrialResults({ stateDir, nowMs: day(11), trials: [TRIAL] })[0]?.winner, "candidate");
+  assert.equal((await recordModelTrialResults({ stateDir, nowMs: day(10), trials: [TRIAL] }))[0]?.status, "concluded");
+  assert.deepEqual(await recordModelTrialResults({ stateDir, nowMs: day(10), trials: [TRIAL] }), [], "one row a day");
+  assert.equal((await recordModelTrialResults({ stateDir, nowMs: day(11), trials: [TRIAL] }))[0]?.winner, "candidate");
   const written = readFileSync(ledger, "utf8").trim().split("\n").map((line) => JSON.parse(line)).filter((row) => row.step === MODEL_TRIAL_RESULT_STEP);
   assert.deepEqual(written.map((row) => [row.day, row.status]), [["2026-03-02", "running"], ["2026-03-11", "concluded"], ["2026-03-12", "concluded"]]);
   for (const taskId of ["W1-T1", "W1-T2", "W1-T3", "W1-T4"]) {
@@ -226,12 +226,12 @@ test("a decided trial is kept, repeated each day, and routes every later spawn t
   assert.equal(spawnOf(stateDir), undefined, "an undecided end returns every spawn to its mount");
 });
 
-test("a trial that has not started, or a ledger that cannot be read whole, records nothing", (t) => {
+test("a trial that has not started, or a ledger that cannot be read whole, records nothing", async (t) => {
   const stateDir = join(scratch(t), "state");
-  assert.deepEqual(recordModelTrialResults({ stateDir, nowMs: START - HOUR, trials: [TRIAL] }), []);
-  assert.deepEqual(recordModelTrialResults({ stateDir, nowMs: START - HOUR, trials: [] }), []);
+  assert.deepEqual(await recordModelTrialResults({ stateDir, nowMs: START - HOUR, trials: [TRIAL] }), []);
+  assert.deepEqual(await recordModelTrialResults({ stateDir, nowMs: START - HOUR, trials: [] }), []);
   mkdirSync(join(stateDir, "ledger.ndjson"));
-  assert.throws(() => recordModelTrialResults({ stateDir, nowMs: START + HOUR, trials: [TRIAL] }), /model trial ledger unreadable/);
+  await assert.rejects(recordModelTrialResults({ stateDir, nowMs: START + HOUR, trials: [TRIAL] }), /model trial ledger unreadable/);
 });
 
 test("a registration that could not decide anything is refused by name", (t) => {

@@ -29,7 +29,7 @@ import { writeAtomic } from "./fs-race-safe.js";
 import { appendLedger } from "./ledger.js";
 import { isMergedLedgerRow } from "./ledger-carry.js";
 import { LEDGER_FILENAME } from "./ledger-path.js";
-import { readLedgerUnionRecordsSync } from "./ledger-union.js";
+import { readLedgerUnionRecords } from "./ledger-union.js";
 import type { CapabilityLadder } from "./mounts.js";
 import { PROMOTION_BARS_ROOT, promotionCeiling } from "./promotion-bars.js";
 import { resolveRepoLayout } from "./repo-layout.js";
@@ -380,17 +380,20 @@ export function evaluateModelTrial(rows: readonly Row[], trial: ModelTrial, nowM
 
 /** One result row per trial and UTC day. The latest result is kept beside the ledger, where the next spawn reads its stage
  *  and winner. A decided one is written again unchanged on later days: a sequence that has stopped is not read again. */
-export function recordModelTrialResults(opts: { stateDir: string; nowMs?: number; trials?: readonly ModelTrial[] }): ModelTrialResult[] {
+export async function recordModelTrialResults(opts: { stateDir: string; nowMs?: number; trials?: readonly ModelTrial[] }): Promise<ModelTrialResult[]> {
   const nowMs = opts.nowMs ?? systemClock.now();
   const day = fixedClock(nowMs).iso().slice(0, 10);
   const trials = (opts.trials ?? readModelTrials()).filter((trial) => trial.startedOn <= day);
   if (trials.length === 0) return [];
-  const read = readLedgerUnionRecordsSync(opts.stateDir, { refuseIncomplete: true, step: [...MODEL_TRIAL_STEPS, MODEL_TRIAL_RESULT_STEP] });
-  if (!read.ok) throw new Error(`model trial ledger unreadable: ${read.unread.join(", ")}`);
+  const unread: string[] = [];
+  const rows = await readLedgerUnionRecords(opts.stateDir, { step: [...MODEL_TRIAL_STEPS, MODEL_TRIAL_RESULT_STEP],
+    since: `${trials.map((trial) => trial.startedOn).sort()[0]}T00:00:00.000Z`,
+    onUnreadArchive: (path) => unread.push(path), onUnreadLive: (path) => unread.push(path), onUnreadDirectory: (path) => unread.push(path) });
+  if (unread.length > 0) throw new Error(`model trial ledger unreadable: ${unread.join(", ")}`);
   return trials.flatMap((trial) => {
-    if (read.rows.some((row) => row.step === MODEL_TRIAL_RESULT_STEP && row.trial_id === trial.id && row.day === day)) return [];
+    if (rows.some((row) => row.step === MODEL_TRIAL_RESULT_STEP && row.trial_id === trial.id && row.day === day)) return [];
     const latest = readModelTrialResult(opts.stateDir, trial.id);
-    const result = latest && latest.status !== "running" ? { ...latest, day } : evaluateModelTrial(read.rows, trial, nowMs, latest?.stage);
+    const result = latest && latest.status !== "running" ? { ...latest, day } : evaluateModelTrial(rows, trial, nowMs, latest?.stage);
     writeAtomic(modelTrialResultPath(opts.stateDir, trial.id), `${JSON.stringify(result, null, 2)}\n`);
     appendLedger(join(opts.stateDir, LEDGER_FILENAME), { run_id: `MODEL-TRIAL-${trial.id}-${day}`, task_id: trial.id, step: MODEL_TRIAL_RESULT_STEP, ...result });
     return [result];
