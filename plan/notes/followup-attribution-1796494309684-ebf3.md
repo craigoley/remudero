@@ -48,6 +48,18 @@ original-cohort-unlocated: 22
 The attributed count refers to the literal run-matched set, whose size is 131,
 not the unlocated original cohort. It is intentionally not reported as 22.
 
+### Count proof remains blocked
+
+Rechecking the supplied extract after the filed-proof refusal reproduces 131
+parseable rows, 131 literal source-run matches, zero escalation events and the
+SHA-256 above. Criterion (b)'s fixed-count grep therefore remains unproven: its
+expected count differs from the measured selection. Changing the count to 22,
+or quoting the expected proof text solely to make grep succeed, would not
+attribute the missing events. The UNKNOWN cohort below must remain unresolved
+until an authorized extract supplies its event identities. Emitter and cause
+groupings of the 131 workflow records cannot satisfy criteria (c) and (d) for
+the original cohort, or justify the source-fix choice required by criterion (e).
+
 ## UNKNOWN
 
 The complete original 22-row cohort remains unlocated. Individual original ledger
