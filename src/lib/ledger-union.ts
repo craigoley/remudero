@@ -113,26 +113,18 @@ function reportArchiveTruncation(stateDir: string, archivePath: string, row: Led
   }
 }
 
-/** W1-T17591: the ledger row naming, per process, which code inflated gzip ledger rotations over one window. */
 export const LEDGER_ROTATION_READS_STEP = "ledger.rotation_reads";
-/** W1-T17591: the span one {@link LEDGER_ROTATION_READS_STEP} row covers, the ten minutes serve's other CPU rows cover. */
 export const LEDGER_ROTATION_READS_WINDOW_MS = 10 * 60_000;
 
-/** One calling site's inflates in a window: how many rotations, their compressed and their inflated bytes. */
 export interface LedgerRotationReadSite { site: string; inflates: number; gzBytes: number; bytes: number }
 export interface LedgerRotationReads { window: [number, number]; sites: LedgerRotationReadSite[] }
 type LedgerRotationReadSink = (reads: LedgerRotationReads) => void;
 
-// W1-T17591: OBSERVED 2026-12-20 (60 s V8 profile of serve on the Azure host) serve's main thread and the read-model slow
-// lane spent most of their CPU inflating gzip rotations here, and the profile named only this module's frames: the code
-// that asked for each union read was an async caller no profile shows. Each inflate is booked to that caller instead.
 let rotationReadSink: LedgerRotationReadSink | undefined;
 let rotationReadClock: () => number = Date.now;
 let rotationReadBook = new Map<string, LedgerRotationReadSite>();
 let rotationReadFrom = 0;
 
-/** Books every gzip rotation this isolate inflates to the code outside this module that asked for it, and hands the
- *  sink one {@link LedgerRotationReads} per window. With no sink installed no stack is read and nothing is booked. */
 export function installLedgerRotationReadSink(sink: LedgerRotationReadSink, clock: () => number = Date.now): () => void {
   const previous = { sink: rotationReadSink, clock: rotationReadClock, book: rotationReadBook, from: rotationReadFrom };
   rotationReadSink = sink;
@@ -147,7 +139,6 @@ export function installLedgerRotationReadSink(sink: LedgerRotationReadSink, cloc
   };
 }
 
-/** The first frame outside this module, async frames included (`file#function`); undefined while no sink listens. */
 function rotationReadSite(): string | undefined {
   if (rotationReadSink === undefined) return undefined;
   const priorPrepare = Error.prepareStackTrace;
@@ -189,13 +180,11 @@ function bookRotationRead(site: string | undefined, gzBytes: number, bytes: numb
   try {
     sink(reads);
   } catch (error) {
-    // Carried, not erased: a throwing sink costs this window's row, never the read that closed the window.
     process.stderr.write(`${LEDGER_ROTATION_READS_STEP}: the row for ${reads.sites.length} site(s) was not written: ${
       error instanceof Error ? error.message : String(error)}\n`);
   }
 }
 
-/** A synchronous inflate, booked to `site`. */
 function inflateBooked(gunzip: (buf: Buffer) => Buffer, buf: Buffer, site: string | undefined): Buffer {
   const out = gunzip(buf);
   bookRotationRead(site, buf.length, out.length);
@@ -1777,7 +1766,6 @@ export function createLedgerRotationMemo(
     throw new Error("rotation digests require a holder and reducer version");
   }
   const memoName = io.holder ?? memoCreationSite();
-  // W1-T17591: a memo's inflates are booked to the memo, named as the memo book names it, whoever asks it to load.
   const memoReadSite = `memo:${memoName}`;
   const statKey = io.statKey ?? ((path: string) => {
     const stat = nodeStatSync(path);
@@ -2304,7 +2292,6 @@ export function ledgerRotationDigests(
 ): { rotationRecords: LedgerRotationHook; counts: () => LedgerRotationDigestCounts } {
   if (!opts.holder || !opts.reducerVersion) throw new Error("rotation digests require a holder and reducer version");
   const counts: LedgerRotationDigestCounts = { hits: 0, parsed: 0, writeFailed: 0, pruned: 0 };
-  // W1-T17591: a digest holder's parses are booked to the holder, whoever asks it for a rotation.
   const readSite = `digest:${opts.holder}`;
   const directory = join(stateDir, "cache", "rotation-digests", encodeURIComponent(opts.holder).replaceAll(".", "%2E"));
   const pathOf = (entry: LedgerCorpusEntry): string => join(directory, `${basename(entry.path)}.json`);
