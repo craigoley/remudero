@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { appendFileSync, copyFileSync, fstatSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, truncateSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { gunzipSync, gzipSync } from 'node:zlib';
+import { REPO_ROOT } from '#test/helpers/repo-root.js';
+import { ownedFixtureDir } from '#test/helpers/owned-fixture-dir.js';
 
 // @ts-expect-error The production coverage merger is an executable .mjs module outside tsconfig.
 import { renderCoverageSummary, stageRawCoverageFile } from '#scripts/coverage-merge-ratchet.mjs';
@@ -230,7 +232,8 @@ function pinnedNodeControl(root: string, rawDirectories: string[], corrected = f
   execFileSync(process.execPath, ['--expose-internals', '--input-type=module', '-e', `
     import { createRequire } from 'node:module';
     import { readFileSync, writeFileSync } from 'node:fs';
-    import { newTestCoverage, renderCoverageSummary, withoutCompilerStaticBlocks } from './scripts/coverage-merge-ratchet.mjs';
+    import { assertPinnedNodeVersion, newTestCoverage, renderCoverageSummary, withoutCompilerStaticBlocks } from '#scripts/coverage-merge-ratchet.mjs';
+    assertPinnedNodeVersion();
     const { TestCoverage } = createRequire(import.meta.url)('internal/test_runner/coverage');
     const collector = newTestCoverage(TestCoverage, { cwd: process.cwd(), excludeGlobs: ['test/**'], includeGlobs: undefined, sourceMaps: true });
     const merged = new Map();
@@ -298,6 +301,12 @@ function realMappedProfile(root: string): { result: Array<{ scriptId: string; ur
   assert.ok(profile['source-map-cache'][result[0].url], 'real Node output must include the source-map topology');
   return { result, 'source-map-cache': { [result[0].url]: profile['source-map-cache'][result[0].url] } };
 }
+
+test('W1-T14119 direct loader: native coverage control runs on the pin', (t) => {
+  const { dir } = ownedFixtureDir(t, 'w1-t14119-native-control-');
+  const control = pinnedNodeControl(dir, []);
+  assert.equal(control.lcov, 'TN:\n');
+});
 
 test('bounded compact coverage shares source maps and preserves every native LCOV field past chunk ten', () => {
   const root = mkdtempSync(join(tmpdir(), 'rmd-bounded-corpus-'));
@@ -891,16 +900,54 @@ test('coverage merge CLI refuses a Node runtime that differs from the repository
   const dir = mkdtempSync(join(tmpdir(), 'merge-node-version-mismatch-'));
   const script = join(process.cwd(), 'scripts/coverage-merge-ratchet.mjs');
   const output = join(dir, 'merged.info');
-  writeFileSync(join(dir, '.nvmrc'), '0.0.0\n');
+  const expected = readFileSync(join(REPO_ROOT, '.nvmrc'), 'utf8').trim().replace(/^v/, '');
+  const mismatch = `${Number(expected.split('.')[0]) + 1}.0.0`;
+  const preload = 'data:text/javascript,' + encodeURIComponent(`Object.defineProperty(process, 'version', { value: ${JSON.stringify('v' + mismatch)} });`);
 
-  assert.throws(
-    () => execFileSync(process.execPath, ['--expose-internals', script, '--output', output, join(dir, 'raw')], {
-      cwd: dir,
-      encoding: 'utf8',
-      stdio: 'pipe',
-    }),
-    /raw coverage merge requires the repository-pinned Node 0\.0\.0/,
-  );
+  try {
+    assert.throws(
+      () => execFileSync(process.execPath, ['--import', preload, '--expose-internals', script, '--output', output, join(dir, 'raw')], {
+        cwd: dir,
+        encoding: 'utf8',
+        stdio: 'pipe',
+      }),
+      (error: unknown) => {
+        const message = String(error);
+        return message.includes(`repository-pinned Node ${expected}; running ${mismatch}`);
+      },
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('W1-T14119 criterion 4: both direct-loading tests fail on a mismatched runtime before loading coverage internals', () => {
+  const expected = readFileSync(join(REPO_ROOT, '.nvmrc'), 'utf8').trim().replace(/^v/, '');
+  const mismatch = `${Number(expected.split('.')[0]) + 1}.0.0`;
+  const preload = 'data:text/javascript,' + encodeURIComponent(`
+    import Module from 'node:module';
+    Object.defineProperty(process, 'version', { value: ${JSON.stringify('v' + mismatch)} });
+    Object.defineProperty(process.versions, 'node', { value: ${JSON.stringify(mismatch)} });
+    const load = Module._load;
+    Module._load = function(id, ...args) {
+      if (id === 'internal/test_runner/coverage') console.error('UNGUARDED_COVERAGE_LOAD');
+      return load.call(this, id, ...args);
+    };
+  `);
+  for (const file of ['test/merge-lcov.test.ts', 'test/node-24-runtime-compatibility.test.ts']) {
+    const child = spawnSync(process.execPath, ['--test', '--test-reporter=tap', '--import', 'tsx',
+      '--test-name-pattern', 'W1-T14119 direct loader', file], {
+      cwd: REPO_ROOT, encoding: 'utf8',
+      env: { ...process.env, NODE_OPTIONS: `--import=${preload}`, NODE_TEST_CONTEXT: undefined, NODE_V8_COVERAGE: '' },
+    });
+    const output = child.stdout + child.stderr;
+    assert.equal(child.status, 1, `${file}: ${output}`);
+    assert.ok(output.includes(`repository-pinned Node ${expected}; running ${mismatch}`), output);
+    assert.match(output, /^# fail 1$/m);
+    assert.match(output, /^# cancelled 0$/m);
+    assert.match(output, /^# skipped 0$/m);
+    assert.ok(!output.includes('UNGUARDED_COVERAGE_LOAD'), output);
+  }
 });
 
 test('coverage merge CLI names the required expose-internals process capability', () => {
