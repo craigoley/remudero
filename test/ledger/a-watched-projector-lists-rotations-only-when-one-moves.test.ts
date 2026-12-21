@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
-import { renameSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { renameSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { gzipSync } from "node:zlib";
 import type { Clock } from "#src/lib/clock.js";
 import { createLedgerProjector, DIR_GATE_RELIST_MS, DIR_GATE_SETTLE_MS, openProjectorReadModel, watchLedgerDir, type LedgerDirWatch } from "#src/lib/ledger-projector.js";
 import { acquireLease } from "#src/lib/read-model-db.js";
-import { makeTempDir } from "#src/lib/tmp.js";
+import { closeReadModelFixture, readModelFixtureDir } from "#test/helpers/read-model-fixture.js";
 
 const T0 = Date.parse("2026-09-30T12:00:00.000Z");
 const line = (ms: number, run: string): string => `${JSON.stringify({ ts: new Date(ms).toISOString(), host: "h1", step: "run.start", run_id: run })}\n`;
@@ -14,8 +14,8 @@ const archiveName = (ms: number): string => `ledger.${new Date(ms).toISOString()
 
 /** A state dir as the host's is: a sidecar moves its mtime every tick, so the directory-mtime gate never closes. */
 function busyDir(t: TestContext, watch: LedgerDirWatch | undefined, archives = 8) {
-  const ledgerDir = makeTempDir("projector-watch");
-  const stateDir = makeTempDir("projector-watch-state");
+  const ledgerDir = readModelFixtureDir(t, "projector-watch");
+  const stateDir = readModelFixtureDir(t, "projector-watch-state");
   for (let i = 0; i < archives; i++) writeFileSync(join(ledgerDir, archiveName(T0 + i * 1_000)), gzipSync(line(T0 + i * 1_000, `r${i}`)));
   writeFileSync(join(ledgerDir, "ledger.ndjson"), line(T0 + archives * 1_000, "live"));
   let ms = Date.now();
@@ -24,7 +24,7 @@ function busyDir(t: TestContext, watch: LedgerDirWatch | undefined, archives = 8
   const got = acquireLease(db, { clock });
   if (!got.ok) throw new Error("lease");
   const projector = createLedgerProjector({ ledgerDir, db, lease: got.lease, clock, ...(watch ? { watch } : {}) });
-  t.after(() => { projector.close(); db.close(); rmSync(ledgerDir, { recursive: true, force: true }); rmSync(stateDir, { recursive: true, force: true }); });
+  closeReadModelFixture(t, () => { projector.close(); db.close(); });
   const tick = () => {
     ms += 250;
     writeFileSync(join(ledgerDir, "inbox-proposals.json"), String(ms)); // a sidecar, not a rotation
