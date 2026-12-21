@@ -1,0 +1,22 @@
+- id: W1-T14652
+  title: Restore queue-judge pack-carry record as plan data
+  repo: remudero
+  depends_on: []
+  type: implement
+  verify: auto
+  risk: low
+  status: queued
+  attempts: 0
+  files:
+    - src/lib/queue-judge-gardener.ts
+    - test/gardeners/a-queue-judge-pack-left-out-goes-first-next-pass.test.ts
+  acceptance:
+    - claim: a pack left out of one pass is kept in the next pass
+      proof: "grep: a pack left out of one pass is kept in the next pass in plan/tasks.d/queue-judge-pack-left-out-carry-record.yaml"
+    - claim: a-fitting-queue-is-unchanged
+      proof: "grep: a-fitting-queue-is-unchanged in plan/tasks.d/queue-judge-pack-left-out-carry-record.yaml"
+  origin: architect
+
+  rationale: >-
+    Criterion 1: a pack left out of one pass is kept in the next pass, and every pack is kept within ceil(packs / kept) passes.
+    Invariant a-fitting-queue-is-unchanged: a queue whose packs all fit gets the prompt it got without any carry.
