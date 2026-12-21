@@ -1,3 +1,4 @@
+// @census-reads: .github/workflows/ci.yml .github/workflows/pool-leak-search.yml .github/workflows/ci-gate.yml scripts/pool-leak-search.mjs scripts/pure-test-pool.mjs scripts/test-tier-manifest.mjs — the handoff's two workflows, the gate that must not require it, and the runner on both sides.
 /**
  * W1-T17701: a ci-shard whose pool failed while every pooled file passes isolated has passed. Naming the
  * leaking file held that result for up to ~20 minutes (2026-12-21, main run 50893292809, shards 3/8 and
