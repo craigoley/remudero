@@ -117,7 +117,9 @@ export function newMonolithIdsAgainstBase(worktreeRoot: string, baseRef = "origi
 }
 
 /** W1-T17655: the plan-only checks a filed shard's self-lint blocks, as the plan PR's gate does. */
-export const FILED_SHARD_PROMOTED_CHECKS: ReadonlySet<string> = new Set(["shared-proof", "call-site", "proof-scope"]);
+export const FILED_SHARD_PROMOTED_CHECKS: ReadonlySet<string> = new Set(["shared-proof", "call-site", "proof-scope",
+  // W1-T14817: a filed invariant proved by a unit test needs `kind: guard`, and a source task needs one judged criterion.
+  "invariant-unguarded", "guards-only"]);
 
 /**
  * Lint the tasks THIS RUN filed, exactly as `rmd lint-plan` would, and return every BLOCKING

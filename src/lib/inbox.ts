@@ -2040,6 +2040,7 @@ export function inboxDraftExampleFragmentYaml(): string {
     '      proof: "unit test: NEW-1 criterion 1: an empty input is rejected, not a TypeError"',
     '    - claim: "invariant:a-valid-input-parses-as-before — every non-empty input parses as before"',
     '      proof: "unit test: NEW-1 criterion 2: a non-empty input parses as before"',
+    "      kind: guard",
     '  origin: "architect"',
   ].join("\n");
 }
@@ -2126,7 +2127,12 @@ export function inboxDraftPrompt(proposal: Proposal, currentPlanText: DraftPlan,
     "read the ledger, and gets only the rows named there. `run_ids: [<run or task id>]` selects the rows that name an id instead.",
     "Every files: path must exist in this checkout or origin/main: confirm with Glob before listing it.",
     "A new file is either test/<folder>/<task-title-slug>.test.ts, where <folder> is the folder placeTest computes from the src modules in files: (see `rmd test-place`; never directly under test/), or declared in design on its own CREATES: <path> line.",
-    "A CREATES path is new-file scope only, never the call site of a call-site proof. Every proof must fail on main.",
+    "A CREATES path is new-file scope only, never the call site of a call-site proof. Every proof must fail on main, except a guard's.",
+    // W1-T14817: 6 of 8 builds refused as stale-proof (12-21) were refused on an unmarked preservation criterion.
+    "A GUARD is a criterion whose proof passes on main by design, because it claims behaviour main already has: mark it",
+    "`kind: guard` on the line after its proof (JSON: \"kind\": \"guard\"). Every `invariant:<slug>` claim proved by a",
+    "`unit test:` is one, and so is any other criterion that only keeps existing behaviour, labelled `invariant:` or not.",
+    "Never mark a criterion that claims what the task adds: a source task whose every criterion is a guard is refused.",
     "Title every `unit test:` proof `NEW-<n> criterion <k>: <what it proves>` (n: the task's placeholder, k: the criterion's position), invariant and kind: guard criteria included: a title an existing test already carries passes on main, and the draft is refused.",
     'Every acceptance `proof:` value MUST be double-quoted (for example, `proof: "grep: symbol in src/file.ts"`): a proof contains a colon and unquoted YAML is invalid.',
     "RAW YAML ONLY between the FRAGMENT markers — do NOT wrap it in a markdown code fence",
@@ -2343,7 +2349,9 @@ export const INBOX_DRAFT_FRAGMENT_SCHEMA = {
       acceptance: {
         type: "array",
         minItems: 1,
-        items: { type: "object", required: ["claim", "proof"], properties: { claim: { type: "string", minLength: 1 }, proof: { type: "string", minLength: 1 } } },
+        items: { type: "object", required: ["claim", "proof"], properties: { claim: { type: "string", minLength: 1 }, proof: { type: "string", minLength: 1 },
+          // W1-T14817: a criterion that passes on main by design (an invariant proved by a unit test) carries this.
+          kind: { const: "guard" } } },
       },
       origin: { type: "string", minLength: 1 },
       design: { type: "string", minLength: 1 },
@@ -2393,6 +2401,7 @@ export function validateDraftFragmentData(data: unknown): string[] {
       t.acceptance.forEach((c, j) => {
         const rec = typeof c === "object" && c !== null ? (c as Record<string, unknown>) : undefined;
         if (!rec || !isNonEmptyString(rec.claim) || !isNonEmptyString(rec.proof)) errors.push(`${at}.acceptance[${j}] must carry a non-empty string claim and proof`);
+        else if (rec.kind !== undefined && rec.kind !== "guard") errors.push(`${at}.acceptance[${j}].kind must be "guard" when present`);
       });
     }
   });

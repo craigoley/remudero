@@ -109,6 +109,7 @@ export type LintCheck =
   | "doctrine-citation-unresolved"
   | "design-invariant-proof"
   | "invariant-unguarded"
+  | "guards-only"
   | "needs-input"
   | "production-caller"
   | "verb-registry-files";
@@ -3744,6 +3745,9 @@ export const PLAN_ONLY_NEW_TASK_DIAGNOSTIC_CHECKS: ReadonlySet<LintCheck> = new 
   "shard-shape",
   "proof-grep-already-true",
   "proof-test-only-discrimination",
+  // W1-T14817: 6 of 8 builds refused as stale-proof (12-21) carried an unguarded unit-test invariant; filing blocks it.
+  "invariant-unguarded",
+  "guards-only",
 ]);
 
 /** W1-T4700 (#7608): verify in the enum, a known repo, criteria unless human. WARN; promoted above when introduced. */
@@ -4171,8 +4175,9 @@ export function invariantSlugViolations(task: Task, opts: LintOpts = {}): LintVi
 
 /** W1-T14915 — an `invariant:<slug>` claim proved by a unit test usually passes at the merge base by design, so
  *  proof-discrimination refuses it unless the criterion declares `kind: guard` or carries `satisfied_by`. Three filed
- *  tasks needed a guard amendment after filing (W1-T14876, W1-T14877, W1-T14913). WARN only: an invariant can be new
- *  behaviour that does fail at base. Runs on the changed-task pass, as {@link invariantSlugViolations} does. */
+ *  tasks needed a guard amendment after filing (W1-T14876, W1-T14877, W1-T14913). WARN here: an invariant can be new
+ *  behaviour that does fail at base. A new or changed shard is blocked by {@link PLAN_ONLY_NEW_TASK_DIAGNOSTIC_CHECKS}
+ *  (W1-T14817). Runs on the changed-task pass, as {@link invariantSlugViolations} does. */
 function unguardedInvariantViolations(task: Task, opts: LintOpts = {}): LintViolation[] {
   if (opts.requireDesignInvariantDeclaration !== true) return [];
   const out: LintViolation[] = [];
@@ -4189,11 +4194,31 @@ function unguardedInvariantViolations(task: Task, opts: LintOpts = {}): LintViol
       check: "invariant-unguarded",
       severity: "warn",
       message: `task ${task.id}: acceptance claim ${index + 1} is an invariant proved by a unit test with no kind and no ` +
-        "satisfied_by; this invariant probably passes at the merge base by design; declare `kind: guard` or prove it " +
-        "with a grep on text the build adds",
+        "satisfied_by; this invariant probably passes at the merge base by design, and proof-discrimination refuses a " +
+        "proof that passes there. Either declare `kind: guard` on it (a guard is only for behaviour that already holds " +
+        "on main) or, if the build adds this behaviour, prove it with a grep on text the build adds",
     });
   });
   return out;
+}
+
+/** W1-T14817 — a guard is never judged at the merge base, so an implement task that changes source and marks every
+ *  judged criterion `kind: guard` has nothing that must fail on main: its new behaviour goes unproved. WARN here, and
+ *  {@link PLAN_ONLY_NEW_TASK_DIAGNOSTIC_CHECKS} blocks it on a new or changed shard. The kind is read as declared,
+ *  never inferred from an `invariant:` label. */
+export function guardsOnlyViolations(task: Task): LintViolation[] {
+  if (task.type !== "implement") return [];
+  const source = (task.files ?? []).filter((f) => !f.startsWith("plan/") && CODE_PATH.test(f) && !isTestPath(f));
+  if (source.length === 0) return [];
+  const judged = (task.acceptance ?? []).filter((c) => !c.satisfied_by);
+  if (judged.length === 0 || judged.some((c) => (c as { kind?: unknown }).kind !== "guard")) return [];
+  return [{
+    check: "guards-only",
+    severity: "warn",
+    message: `task ${task.id} changes source (${source.join(", ")}) but marks every judged criterion \`kind: guard\`, so ` +
+      "no proof has to fail on main and its new behaviour is never proved. A guard is only for behaviour that already " +
+      "holds on main: drop `kind: guard` from each criterion that claims what the build adds.",
+  }];
 }
 
 /** W1-T12832 — does the design carry a declaration {@link invariantSlugViolations} reads, in either form? */
@@ -4262,6 +4287,7 @@ export function lintTask(task: Task, opts: LintOpts = {}): LintResult {
   violations.push(...needsInputViolations(task));
   violations.push(...invariantSlugViolations(task, opts));
   violations.push(...unguardedInvariantViolations(task, opts));
+  violations.push(...guardsOnlyViolations(task));
   violations.push(...blockedRecordUnruledViolations(task));
   violations.push(...callSiteViolations(task, opts));
   violations.push(...monolithFilingViolations(task, opts));

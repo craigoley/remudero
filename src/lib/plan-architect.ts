@@ -265,6 +265,12 @@ export const PLAN_FILING_RULES: readonly string[] = [
   "per prior behavior it keeps, or else the single line `NO-INVARIANTS: <reason>`. Each invariant claim needs its own distinct",
   "executable proof: map each slug with exactly ONE acceptance claim containing `invariant:<slug>`, and never share one proof",
   "between two invariants.",
+  // W1-T14817: the kind is declared, never inferred from the label; the lint blocks both ways of getting it wrong.
+  "GUARDS: a criterion whose proof passes on main by design, because it claims behaviour main already has, carries",
+  "`kind: guard` on the line after its proof; review does not require a guard to fail at the merge base. Every",
+  "`invariant:<slug>` claim proved by a `unit test:` is a guard, and so is any other criterion that only keeps existing",
+  "behaviour, labelled or not. Never mark a criterion that claims what the task adds: a task that changes source and",
+  "marks every criterion a guard is refused, and so is an unmarked `invariant:` claim proved by a unit test.",
   "PROOF DIALECT BY REPOSITORY: in remudero (core), whose suite root is `test/` (node), the whole-file form",
   "`unit test: test/<folder>/<name>.test.ts` works. In ANY OTHER repository (the product repos, whose suites live under",
   "`tests/` and run on Vitest) a `unit test:` proof is a test TITLE, never a file path: write `unit test: <the exact title",
