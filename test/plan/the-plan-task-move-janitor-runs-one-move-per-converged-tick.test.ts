@@ -37,14 +37,14 @@ interface Model {
   merge(pr: ModelPull): string;
   /** Hold every apply at its start until `release`; `entered` settles when the first one starts. */
   hold(): { entered: Promise<void>; release(): void };
-  set(over: Partial<{ sw: PlanTaskMoveSwitch; catalog: string | undefined; lag: boolean; onMain: boolean; failApply: boolean; apiDown: boolean }>): void;
+  set(over: Partial<{ sw: PlanTaskMoveSwitch; catalog: string | undefined; lag: boolean; onMain: boolean; failApply: boolean; apiDown: boolean; bodyLimit: number }>): void;
 }
 
 /** The janitor's ports over one move world: each move is the real verb at both current mains. */
 function janitorModel(w: MoveWorld): Model {
   const merges = new Map<number, string>();
   const calls = { switch: 0, heads: 0, dry: 0, apply: 0, pulls: 0 };
-  let sw = ON, catalog: string | undefined = "ok", lag = false, mainOverride: boolean | undefined, failApply = false, apiDown = false;
+  let sw = ON, catalog: string | undefined = "ok", lag = false, mainOverride: boolean | undefined, failApply = false, apiDown = false, bodyLimit: number | undefined;
   const readsWrote: string[] = [];
   let held: { gate: Promise<void>; enter: () => void } | undefined;
   const refsOf = (side: "public" | "ops") => w.sides[side].origin.git("for-each-ref", "--format=%(refname) %(objectname)");
@@ -66,11 +66,11 @@ function janitorModel(w: MoveWorld): Model {
       if (apply && failApply) { failApply = false; throw new Error("mover child killed"); }
       if (apiDown) return { status: 1, out: (await w.run(apply, { graphql: async () => ({ errors: [{ message: "rate limited" }] }) })).out };
       // GitHub's search can lag a pull request just opened: the model hides open mover pull requests from it.
-      const run = await w.run(apply, lag ? { graphql: async query => {
+      const run = await w.run(apply, { ...(bodyLimit === undefined ? {} : { bodyLimit }), ...(lag ? { graphql: async query => {
         const answer = w.answer(query) as { data: Json };
         const none = { issueCount: 0, pageInfo: { hasNextPage: false }, nodes: [] };
         return { data: { ...answer.data, publicMoves: none, opsMoves: none } };
-      } } : {});
+      } } : {}) });
       return { status: run.status, out: run.out };
     },
     readPull: async (_pin, _side, number) => reading("readPull", async () => {
@@ -99,6 +99,7 @@ function janitorModel(w: MoveWorld): Model {
       if (over.sw) sw = over.sw; if ("catalog" in over) catalog = over.catalog; if (over.lag !== undefined) lag = over.lag;
       if ("onMain" in over) mainOverride = over.onMain; if (over.failApply !== undefined) failApply = over.failApply;
       if (over.apiDown !== undefined) apiDown = over.apiDown;
+      if (over.bodyLimit !== undefined) bodyLimit = over.bodyLimit;
     },
   };
 }
@@ -262,9 +263,9 @@ test("W1-T13681 criterion 2: no new pick while a move is pending (only its conve
 });
 
 test("W1-T14414 criterion 1: after a batch converges, the next pick waits for a fresh ops catalog read and then resumes into a COPY of the record left behind", async t => {
-  const w = moveWorld(t, { [A]: record(A, `  # ${"x".repeat(1500)}\n`), [B]: record(B), [LEFT]: record(LEFT), [LEFT_2]: record(LEFT_2) });
+  const w = moveWorld(t, { [A]: record(A), [B]: record(B), [LEFT]: record(LEFT), [LEFT_2]: record(LEFT_2) });
   const m = janitorModel(w);
-  m.ports.bodyLimit = 300;
+  m.set({ bodyLimit: 300 });
   const mover: PlanTaskMover = { ports: m.ports, memory: {} };
   const rows: Row[] = [];
 
@@ -280,6 +281,7 @@ test("W1-T14414 criterion 1: after a batch converges, the next pick waits for a 
   assert.deepEqual(await tick(mover, rows), { outcome: "stand_down", reason: "ops_catalog_unavailable", detail: "stale" },
     "the post-converge pick waits for the catalog to be read again");
   m.set({ catalog: "ok" });
+  m.set({ bodyLimit: 1000 });
   assert.deepEqual(await tick(mover, rows), { outcome: "step", step: "copy" },
     "the first tick after the fresh ops catalog read resumes into a COPY");
   const [, , resumedCopy] = w.pulls;
