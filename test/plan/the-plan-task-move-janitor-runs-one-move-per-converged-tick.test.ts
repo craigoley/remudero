@@ -22,6 +22,7 @@ type Json = Record<string, unknown>;
 type Row = { step: string; data: Json };
 const A = "W1-T1", B = "W1-T2";
 const LEFT = "W1-T3";
+const LEFT_2 = "W1-T4";
 const ON: PlanTaskMoveSwitch = { move: { outcome: "on", repository: OPS, checkoutDir: "" }, dispatch: { outcome: "on", repository: OPS, checkoutDir: "" } };
 
 /** Loaded at call time, so on a tree without the janitor the daemon-loop claim above still reads red for its own reason. */
@@ -261,15 +262,15 @@ test("W1-T13681 criterion 2: no new pick while a move is pending (only its conve
 });
 
 test("W1-T14414 criterion 1: after a batch converges, the next pick waits for a fresh ops catalog read and then resumes into a COPY of the record left behind", async t => {
-  const w = moveWorld(t, { [A]: record(A), [B]: record(B), [LEFT]: record(LEFT) });
+  const w = moveWorld(t, { [A]: record(A, `  # ${"x".repeat(1500)}\n`), [B]: record(B), [LEFT]: record(LEFT), [LEFT_2]: record(LEFT_2) });
   const m = janitorModel(w);
-  m.ports.bodyLimit = 4000;
+  m.ports.bodyLimit = 300;
   const mover: PlanTaskMover = { ports: m.ports, memory: {} };
   const rows: Row[] = [];
 
   assert.deepEqual(await tick(mover, rows), { outcome: "step", step: "copy" });
   const [copy] = w.pulls;
-  assert.deepEqual(copy!.files, [shard(A), shard(B), shard(LEFT)]);
+  assert.deepEqual(copy!.files, [shard(A)]);
   m.merge(copy!);
   assert.deepEqual(await tick(mover, rows), { outcome: "step", step: "remove" });
   const [, removal] = w.pulls;
@@ -282,7 +283,7 @@ test("W1-T14414 criterion 1: after a batch converges, the next pick waits for a 
   assert.deepEqual(await tick(mover, rows), { outcome: "step", step: "copy" },
     "the first tick after the fresh ops catalog read resumes into a COPY");
   const [, , resumedCopy] = w.pulls;
-  assert.deepEqual(resumedCopy!.files, [shard(LEFT)], "the batch left this record behind for the resumed COPY");
+  assert.deepEqual(resumedCopy!.files, [shard(B), shard(LEFT), shard(LEFT_2)], "the batch left these records behind for the resumed COPY");
 });
 
 test("W1-T14414 criterion 2: every W1-T13681 criterion title in the suite is unchanged and still passes", async () => {
