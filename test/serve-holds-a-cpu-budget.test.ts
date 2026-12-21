@@ -11,8 +11,9 @@ import { test } from "node:test";
 import {
   evaluateIncidentInvariants, SERVE_CPU_BUDGET_RULE_ID, SERVE_CPU_BUDGET_STEP, SERVE_STEADY_CPU_BUDGET_CORES,
 } from "#src/lib/incident-invariants.js";
-import { cgroupCpuUsageUsec, createServeSupervisor, procCpuConsumers, type GenerationProcess, type PreparedSlot, type ServeSupervisorOptions } from "#src/lib/serve-supervisor.js";
-import type { GenerationMessage } from "#src/lib/serve-generation.js";
+import { cgroupCpuUsageUsec, createServeSupervisor, procCpuConsumers, SERVE_CPU_PROFILE_OVER_CORES, type GenerationProcess, type PreparedSlot, type ServeSupervisorOptions } from "#src/lib/serve-supervisor.js";
+import { GENERATION_MESSAGES, type GenerationMessage } from "#src/lib/serve-generation.js";
+import { SERVE_THREAD_PROFILE_STEP } from "#src/lib/serve-thread-profile.js";
 
 const MIN = 60_000;
 const CORE_USEC_PER_MIN = 60 * 1e6;
@@ -22,6 +23,7 @@ function world(blind = false, shares: Array<[string, number]> = [["node", 0.5], 
   const state = { now: 0, usec: 0, boot: { ms: 0, usec: 0 } };
   const slots = new Map<string, PreparedSlot>();
   let forks = 0;
+  const sent: GenerationMessage[] = [];
   const spawn: ServeSupervisorOptions["spawn"] = (command, env) => {
     slots.set(env.RMD_SERVE_READY_SOCKET!, JSON.parse(command.args[0]!) as PreparedSlot);
     forks += 1;
@@ -30,6 +32,7 @@ function world(blind = false, shares: Array<[string, number]> = [["node", 0.5], 
     const generation: GenerationProcess = {
       pid: 1_000_000 + forks,
       send(message) {
+        sent.push(message);
         if (message.type === "rmd.promote") queueMicrotask(() => onMessage.forEach((l) => l({ type: "rmd.promoted" })));
         if (message.type === "rmd.drain") queueMicrotask(() => onExit.forEach((l) => l(0, null)));
       },
@@ -72,7 +75,7 @@ function world(blind = false, shares: Array<[string, number]> = [["node", 0.5], 
     },
   });
   const rows = () => logs.filter((l) => l.step === SERVE_CPU_BUDGET_STEP).map((l) => l.extra!);
-  return { supervisor, state, ticks, rows, logs };
+  return { supervisor, state, ticks, rows, logs, sent };
 }
 
 test("W1-T13304 criterion 1: the hourly row leaves boots out: steady_cores is usage outside boots over seconds outside boots", async () => {
@@ -153,6 +156,43 @@ test("W1-T13304 criterion 3: an unreadable cgroup writes steady_cores null and n
   assert.equal(fired([budgetRow(1, null, null), budgetRow(2, null, null)], 2).length, 0);
   mkdirSync(join(dir, "proc"));
   assert.equal(procCpuConsumers([999_999], join(dir, "proc")).size, 0, "a pid that is gone adds no consumer");
+});
+
+test("W1-T17589 criterion 1: an hour over budget asks the active generation for a thread profile; an hour under it does not", async () => {
+  const w = world();
+  await w.supervisor.start();
+  const asks = () => w.sent.filter((m) => m.type === GENERATION_MESSAGES.threadProfile);
+  w.state.now += 60 * MIN;
+  w.state.usec += 60 * 0.2 * CORE_USEC_PER_MIN;
+  w.ticks[0]!();
+  assert.equal(w.rows()[0]!.steady_cores, 0.2, "positive control: the hour was read");
+  assert.equal(asks().length, 0, "an hour under budget asks for nothing");
+  w.state.now += 60 * MIN;
+  w.state.usec += 60 * 0.8 * CORE_USEC_PER_MIN;
+  w.ticks[0]!();
+  assert.equal(asks().length, 1, "an hour over budget asks once");
+  assert.equal(asks()[0]!.reason, "over_budget");
+  assert.equal(asks()[0]!.steadyCores, 0.8);
+  assert.ok(w.logs.some((l) => l.step === "serve.thread_profile_asked" && l.extra?.steady_cores === 0.8), "the ask is ledgered");
+});
+
+test("W1-T17589 criterion 2: invariant:one-budget: the supervisor's profile threshold is the incident rule's budget", () => {
+  assert.equal(SERVE_CPU_PROFILE_OVER_CORES, SERVE_STEADY_CPU_BUDGET_CORES);
+});
+
+test("W1-T17589 criterion 1: the serve-cpu-budget incident quotes each process's newest thread profile", () => {
+  const profile = (hour: number, processName: string, thread: string, fn: string) => ({
+    ts: at(hour * 60 * MIN + 30_000), step: SERVE_THREAD_PROFILE_STEP, process: processName, ok: true, ms: 60_000,
+    threads: [{ thread, sampledMs: 60_000, idleMs: 9_000, busyMs: 51_000, self: [{ function: fn, module: "src/lib/board-projection.ts", line: 1252, ms: 22_000 }], inclusive: [] }],
+  });
+  const rows = [budgetRow(1, 0.8, 0.7), profile(1, "read-model", "rmd-rm-heavy-vw", "ingest"), budgetRow(2, 0.9, 0.8),
+    profile(2, "generation", "MainThread", "ndjsonLines")];
+  const [finding] = fired(rows, 2);
+  assert.ok(finding, "positive control: two hours over budget fire");
+  assert.match(finding.message, /read-model @[^:]+:\d\d:\d\d\.\d+Z: rmd-rm-heavy-vw 85% busy \[ingest src\/lib\/board-projection\.ts:1252 22000ms\]/);
+  assert.match(finding.message, /generation @.*MainThread 85% busy \[ndjsonLines/);
+  const [bare] = fired([budgetRow(1, 0.8, 0.7), budgetRow(2, 0.9, 0.8)], 2);
+  assert.doesNotMatch(bare!.message, /profile:/, "with no profile row the message is as before");
 });
 
 // W1-T17581: OBSERVED 2026-12-20, the read-model child (the generation's own child process) ran 0.36 of the serve
