@@ -3266,10 +3266,12 @@ function* refreshBeforeReviewSteps(ctx: BeforeReviewCtx, deps: ArmDeps<true>): S
   // A refresh while the correction waits for main would need a second one to bring it, so a wait reads no file list.
   const readings = waits ? {} : yield* readOwnFilesOrError(prUrl, deps);
   const changed = waits ? undefined : mainChangedOwnFiles(readings);
+  const cutShort = readings.error === undefined && readings.prFiles !== undefined && readings.mainFiles?.truncated === true;
   if (correction === undefined) {
     if (changed === undefined) return reviewed("not-due", "main changed none of its own files and no refresh-relevant path");
-    // The arm refreshes on an unread list, because a PASS is at stake there; here the review simply runs.
-    if (changed.cause === "unread") return reviewed("unread", readings.error ?? "a file list was unread or cut short");
+    // A failed read may answer next time, so the review simply runs. A list GitHub cut short stays short until main is
+    // merged in, so the arm would certainly replace this head after a PASS (#23100, #23101): that one is refreshed now.
+    if (changed.cause === "unread" && !cutShort) return reviewed("unread", readings.error ?? "a file list was unread or cut short");
   }
   // Only where the arm step reaches its own-files rule: each refusal below stops an arm before it.
   const refusal = (yield* shadowInstanceRefusalSteps(prUrl, deps)) ?? (yield* taskHoldRefusalSteps(prUrl, deps)) ??
@@ -3286,7 +3288,7 @@ function* refreshBeforeReviewSteps(ctx: BeforeReviewCtx, deps: ArmDeps<true>): S
   const baseEvidence = { priorHeadSha: headSha, behindBy: facts.behindBy, ...(facts.mergeable !== undefined ? { mergeable: facts.mergeable } : {}) };
   // With both causes due, the own-files rule makes the one update and it counts toward that rule's bound.
   let ruled: OwnFilesDecision = { proceed: true };
-  if (changed !== undefined && changed.cause !== "unread") ruled = yield* ownFilesRefreshSteps(prUrl, deps, baseEvidence, {}, {}, readings);
+  if (changed !== undefined && (changed.cause !== "unread" || cutShort)) ruled = yield* ownFilesRefreshSteps(prUrl, deps, baseEvidence, {}, {}, readings);
   if (ruled.proceed && correction !== undefined) {
     ruled = yield* updateBehindBranchSteps(prUrl, deps, baseEvidence, { reason: "task_record_corrected" }, {});
   }
@@ -3312,7 +3314,9 @@ export async function refreshHeadBeforeReview(ctx: BeforeReviewCtx, base: () => 
     const { ruling, result } = await runStepsAsync(refreshBeforeReviewSteps(ctx, verdictArmDeps(ctx, base, exec, ctx.headSha)));
     // W1-T17030: the row says by its own field that no review ran, so the own-files hold never reads its prose.
     if (ruling.outcome === "refreshed" && ruling.updated && result) logVerdictArmResult(ctx, ruling.files.length > 0
-      ? "no review ran: main changed this head's files first" : "no review ran: main holds a correction of this task's record first",
+      ? "no review ran: main changed this head's files first" : ruling.cause === "unread"
+      ? "no review ran: main changed more files than GitHub lists since this head's base"
+      : "no review ran: main holds a correction of this task's record first",
       { ...result, directMergePreflight: { remedy: "update-branch", ...result.directMergePreflight, beforeReview: true } });
     return ruling;
   } catch (e) {

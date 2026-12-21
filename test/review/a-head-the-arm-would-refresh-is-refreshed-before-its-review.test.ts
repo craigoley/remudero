@@ -368,7 +368,7 @@ test("W1-T17021 criterion 3: a read or an update that fails leaves the review to
     ["no distance in the compare", { behindBy: null }],
     ["the head compare fails", fail(`/compare/main...${HEAD}`)],
     ["main's own changes are unread", fail(`/compare/${MERGE_BASE}...${MAIN_TIP}`)],
-    ["main's file list is cut short", { mainFiles: Array.from({ length: 300 }, (_, i) => `docs/page-${i}.md`) }],
+    ["this pull request's own file list is cut short", { prFiles: Array.from({ length: 300 }, (_, i) => `docs/page-${i}.md`) }],
     ["the check runs are unread", fail(`/commits/${HEAD}/check-runs`)],
   ];
   for (const [label, world] of unread) {

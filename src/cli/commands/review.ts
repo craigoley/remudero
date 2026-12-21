@@ -4945,7 +4945,7 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
           cause: refresh.cause, main_changed_files: refresh.files, branch_updated: refresh.updated,
           ...(refresh.correctedFiles === undefined ? {} : { corrected_files: refresh.correctedFiles }) });
         console.log(`rmd review: PR #${view.number} not reviewed — ${refresh.files.length > 0 ? `main already changed ${refresh.files.join(", ")}`
-          : `main now holds ${taskId}'s corrected record for ${refresh.correctedFiles?.join(", ")}`} (${refresh.cause}); ` +
+          : refresh.cause === "unread" ? "main changed more files than GitHub lists since this head's base" : `main now holds ${taskId}'s corrected record for ${refresh.correctedFiles?.join(", ")}`} (${refresh.cause}); ` +
           `${refresh.updated ? "branch updated" : "this head was already refreshed"}, its new head is reviewed instead`);
         exit.as("review-claim-held");
         return 2;
