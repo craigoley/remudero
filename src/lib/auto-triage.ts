@@ -1016,6 +1016,32 @@ export async function refreshFeedbackFromMain(
   for (const r of triageFeedbackRoots(root)) await refreshOneFeedbackRoot(r, log, git);
 }
 
+/** W1-T17580: the refspec a would-be fire fetches into each feedback root's tracking ref. */
+export const FEEDBACK_MAIN_FETCH_ARGS = ["fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "origin", "+refs/heads/main:refs/remotes/origin/main"] as const;
+
+/**
+ * W1-T17580: fetch each feedback root's main, then refresh its view, so a would-be fire reads every outcome that has
+ * landed. Called once per would-be fire, never per tick. A root whose fetch fails keeps the view it had (the read
+ * before this task) and writes `auto_triage.main_fetch_failed` naming the root and why.
+ */
+export async function fetchFeedbackMains(
+  root: string,
+  log?: (step: string, extra: Record<string, unknown>) => void,
+  git: MainFeedbackGit = hostWorktreeGitAsync,
+): Promise<void> {
+  for (const r of triageFeedbackRoots(root)) {
+    if (gitDirsOf(r) === undefined) continue;
+    try {
+      await git(r, FEEDBACK_MAIN_FETCH_ARGS, { timeout: 60_000 });
+    } catch (error) {
+      if (error === null || typeof error !== "object" || !("status" in error || "code" in error)) throw error;
+      log?.("auto_triage.main_fetch_failed", { root: r, reason: String(error instanceof Error ? error.message : error).split("\n")[0] });
+      continue;
+    }
+    await refreshOneFeedbackRoot(r, log, git);
+  }
+}
+
 async function refreshOneFeedbackRoot(
   root: string,
   log: ((step: string, extra: Record<string, unknown>) => void) | undefined,
