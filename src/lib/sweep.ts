@@ -37915,8 +37915,8 @@ const reclaimedOffListReviews = new Map<Promise<void>, ReviewRegistration>();
 /**
  * W1-T16880 — A STUCK REVIEW OF A MERGED OR CLOSED PULL REQUEST IS RECLAIMED TOO. The open-PR walk above never visits a
  * review whose PR merged or closed while it hung (#22201's landing review, 2026-12-13), so it stayed registered: counted
- * by the restart drain, a running review lane, and its head held. A review past the pending ceiling whose PR is missing
- * from the pass's open list is read live at act time; only a read naming it merged or closed aborts it. An open,
+ * by the restart drain, a running review lane, and its head held. A review whose PR is missing from the pass's open list
+ * is read live at act time (a landing review only past the pending ceiling); only a read naming it merged or closed aborts it. An open,
  * unreadable or unwired read leaves it. Aborted, it releases as the open-PR walk does: its head when it settles, and
  * the registration itself on the next pass if it never does.
  */
@@ -37949,7 +37949,9 @@ async function reclaimStuckOffListReviews(queuePrs: readonly OpenPrView[], deps:
     const prNumber = review.prNumber;
     if (prNumber === undefined || listed.has(prNumber) || abortedOnList.has(settled) || reclaimedOffListReviews.has(settled)) continue;
     const ageMs = now - review.admittedAtMs;
-    if (ageMs < ceilingMs) continue;
+    // A lane's review of a pull request that merged or closed can post nothing, so it ends at once. A landing review
+    // expects its pull request to merge, so it keeps the ceiling.
+    if (review.kind === LANDING_REVIEW_KIND && ageMs < ceilingMs) continue;
     const view: OpenPrView = { ...listedPr, prNumber, prUrl: listedPr.prUrl.replace(/\d+\/?$/, `${prNumber}`),
       headSha: review.headSha ?? "", taskId: review.taskId };
     const live = await Promise.resolve().then(() => read(view)).catch((): LiveStateResult => ({ ok: false }));
