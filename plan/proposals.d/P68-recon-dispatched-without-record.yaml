@@ -10,6 +10,10 @@
 # so the brief names an ops-catalog record the worktree never mounts.
 # R126: W1-T16764 reports its task record's path absent from its worktree.
 # R127: W1-T15575, W1-T15293, W1-T16076 (two runs), W1-T13722 and W1-T16778 (for W1-T14908) cannot locate their records.
+# R127 W1-T16764 record-location: found in craigoley/remudero-ops at 25d9ad8825b46d1c791a82c77db091d8641a4b71;
+# canonical path: plan/tasks.d/W1-T16764-worker-home-tests-pin-the-platform-whose-store-shape-they-assert.yaml.
+# Evidence and missing-worktree-path explanation: plan/notes/w1-t16764-task-record-location.md.
+# The original run's catalog revision remains unverified; this finding does not discharge P68.
 id: P68
 title: 'Recon and implement workers are dispatched without the task record they exist to scope'
 status: open
