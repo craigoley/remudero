@@ -47,7 +47,7 @@ import { buildBehindMainByPr, buildBehindMainByPrAsync, createDistanceProbeSeque
 import { DEFAULT_SWEEP_POLICY, FULL_REVIEW_FALLBACK_PHASE, REVIEW_STATUS_RESTORED_STEP, restorableDeliveredVerdict, buildSweepEffects as buildSweepEffectsFromLib, dispatchFixCatchOutcome, fixRungTaskFor, sweepPlanContext, discriminateReviewReuseAsync, projectMergedTaskCandidates, runSweep, runSweepLightPass, runCreditBackfill, renderSweepSummary, planOnlyRunBranchReceipts, withFullSweepRepairAdmission, createEscalationTriageHistoryReader, ESCALATION_TRIAGE_EVIDENCE_SLICE, createFullPreludeTimer, type FullPreludeTimer, LightPassPreReviewTiming, observeLightPassReviewEligibility, runLightPassReadyRefresh, selectLightPassReadyOverlap, refreshAdmissionWaiters, runLightPassRefreshAdmission, lightPassHeadContractRefresh, runArmedRatchetRejudge, isReviewLaneDisposition, deriveDisposition, lightPassEarlyReviewBatch, currentLightPassProgress, lightPassProgressNotifier, type BuildSweepEffectsDeps, type ReviewerCodeAdvance, type SweepDeps, type OpenPrView, type ReviewDispatchMode, type ReviewReuseInputs, type BaseChangedFiles, type Disposition } from "../../lib/sweep.js";
 import { missingReviewReuseFact, priorPostedReviewRow, reviewLedgerKeyFor, semanticJudgementRefusal, REVIEW_ENGINE_REVISION, REVIEW_CONTEXT, reviewEvidenceStrength, UNFILED_RUN_SENTINEL, type ProofExecutor, type ReviewVerdict } from "../../lib/review.js";
 import { resolveReviewProviderProvenance, reviewProviderProvenanceLedgerFields } from "../../lib/review-provider-provenance.js";
-import { failureRecordingPoster, reviewCommand as reviewCommandFromModule, runReview as runReviewFromModule, type ReviewCommandDeps, type ReviewCommandHost } from "./review.js";
+import { failureRecordingPoster, refreshHeadAtEligibility, reviewCommand as reviewCommandFromModule, runReview as runReviewFromModule, type ReviewCommandDeps, type ReviewCommandHost } from "./review.js";
 import { runFixRung as runFixRungFromModule, type FixCommandHost } from "./fix.js";
 import type { RunTaskCommandHost } from "./run-task-verb.js";
 import { upsertFixRoundComment, type FixRoundCommentWriter } from "../../lib/fix-round-comment.js";
@@ -688,6 +688,12 @@ export function buildSweepEffects(
   const effects = buildSweepEffectsFromLib({
     reproduceFailingTestsOnMainImpl: buildBaseReproductionProbe(deps.config, reviewRepoDir, deps.ledgerPath, deps.log),
     readTestImportClosureImpl: buildImportClosureRead(reviewRepoDir, deps.log),
+    // W1-T17608: the review command's own refresh-before-review ask, put when a head turns review-eligible; none under test.
+    ...(deriveLedgerActor() === "test" ? {} : { refreshHeadAtEligibilityImpl: (pr: OpenPrView, ledger: ReadonlyArray<Record<string, unknown>>) => pr.taskId === undefined || pr.headRefName === undefined
+      ? Promise.resolve({ outcome: "not-due" as const, why: "the head names no task or branch" })
+      : refreshHeadAtEligibility(host.reviewCommandHost(), { prUrl: pr.prUrl, prNumber: pr.prNumber, headSha: pr.headSha,
+        headRefName: pr.headRefName, isDraft: pr.isDraft, taskId: pr.taskId }, { owner: deps.owner, repo: deps.repo,
+        ledgerPath: deps.ledgerPath, runId: deps.runId, configRoot: deps.config.root, subjectRepoDir: reviewRepoDir, reviewLedger: ledger }) }),
     reproduceFailingTestsOnMergeImpl: buildBaseReproductionProbe(deps.config, reviewRepoDir, deps.ledgerPath, deps.log, { merge: true }),
     repoRoot,
     localRepoName: deps.localRepoName ?? resolveOwnerRepo().repo,

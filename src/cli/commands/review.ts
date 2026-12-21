@@ -26,7 +26,7 @@ import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { isWorkerProviderId, loadConfig, type Config, type WorkerProviderId } from "../../lib/config.js";
 import { ledgerPathFor } from "../../lib/ledger-path.js";
-import { disarmOutcomeWithdrawn, disarmAutoMerge, disarmAutoMergeAsync, realArmDepsAsync, armIfVerdictPermitsAsync, refreshHeadBeforeReview, type ArmOutcome, type DisarmOutcome, type DisarmRenewal, type RecordCorrection } from "../../lib/arm-auto-merge.js";
+import { disarmOutcomeWithdrawn, disarmAutoMerge, disarmAutoMergeAsync, realArmDepsAsync, armIfVerdictPermitsAsync, refreshHeadBeforeReview, type ArmOutcome, type BeforeReviewRefresh, type DisarmOutcome, type DisarmRenewal, type RecordCorrection } from "../../lib/arm-auto-merge.js";
 import { reviewOwnRunIds } from "../../lib/branch-update.js";
 import { type ComposedRealGraph, type ReviewWorktreeDeps } from "../../lib/composition-root.js";
 import { opsPublicUnmetReason, writeReviewEvidenceRecord } from "../../lib/review-evidence-record.js";
@@ -172,6 +172,70 @@ async function refreshHeldAtHead(owner: string, repo: string, sha: string, runId
   if (checksStateFromRollup(rollup, undefined) === "red") return "a check is red at this head";
   const claim = rollup.find((entry) => entry.context === REVIEW_CONTEXT && entry.state === "PENDING");
   return claim === undefined ? undefined : pendingClaimHeldByAnotherRun({ posted: false, reason: claim.description }, runId, ledger, sha);
+}
+
+/** W1-T17608: what the refresh-before-review ask (W1-T17021/W1-T17037) is asked about one head. */
+export type BeforeReviewRefreshContext = Parameters<typeof refreshHeadBeforeReview>[0];
+
+/** W1-T17608 (invariant same-ruling): THE ONE context the refresh-before-review ask runs on. `rmd review` builds it once its
+ *  slot opens, and the sweep builds it through {@link refreshHeadAtEligibility} when it first records the head
+ *  review-eligible, so both put the same question to the same rule. Neither holds a review claim when it asks, so the last
+ *  word before an update is the same: a red check or another reviewer's pending claim at this head (refreshHeldAtHead),
+ *  then a fix round writing the head (headWriteInFlight). */
+export function beforeReviewRefreshContext(at: {
+  owner: string; repo: string; prUrl: string; reviewKey: string; headSha: string; headRefName: string; isDraft: boolean;
+  ledgerPath: string; log: (step: string, extra?: Record<string, unknown>) => void; runId: string; reviewAttemptId?: string;
+  reviewLedger: ReadonlyArray<Record<string, unknown>>; fetchPendingStatus?: GhApiFetcher; readHeadWrite: () => string | undefined;
+  opsRecord?: Extract<TaskLookupResult, { outcome: "found" }>; subjectRepoDir: string; configRoot: string; taskLookupApi?: OpsCatalogApi;
+  onRecordUnread: (what: string) => void;
+}): BeforeReviewRefreshContext {
+  const { owner, repo, prUrl, headSha, runId, opsRecord } = at;
+  return { prUrl, taskId: at.reviewKey, headSha, ledgerPath: at.ledgerPath, log: at.log, headRefName: at.headRefName, isDraft: at.isDraft,
+    repoMode: instanceMode(`${owner}/${repo}`, readInstanceRegistryText(repoRoot)),
+    ownReviewRunIds: reviewOwnRunIds(runId, at.reviewAttemptId),
+    heldBecause: async () => await refreshHeldAtHead(owner, repo, headSha, runId, at.reviewLedger,
+      at.fetchPendingStatus ?? ((args) => ghJsonAsync(args, undefined, undefined, { fresh: true }))) ?? at.readHeadWrite(),
+    recordCorrection: async () => opsRecord === undefined ? undefined : await readRecordCorrection({ record: opsRecord, prUrl,
+      headSha, repoDir: at.subjectRepoDir, configRoot: at.configRoot, api: at.taskLookupApi, unread: at.onRecordUnread }) };
+}
+
+/** W1-T17608 — the refresh-before-review ask, put when the sweep first records a head review-eligible rather than when a
+ *  reviewer slot opens: a head main must refresh is updated while it would have queued for a slot anyway, and its new CI
+ *  runs meanwhile. Same context ({@link beforeReviewRefreshContext}), same rule, same rows (`automerge.direct_merge_updated`
+ *  with before_review), and `rmd review` still asks at its own start as the backstop. Like `rmd review`, it asks only for
+ *  a head that names a task, and reads that task's ops record for the record-correction cause. Any failed read answers
+ *  `unread`, and the head is reviewed as it stands. */
+export async function refreshHeadAtEligibility(host: Pick<ReviewCommandHost, "fixBranchClaimKey">, pr: {
+  prUrl: string; prNumber: number; headSha: string; headRefName: string; isDraft?: boolean; taskId: string;
+}, at: { owner: string; repo: string; ledgerPath: string; runId: string; configRoot: string; subjectRepoDir: string;
+  refreshBeforeReview?: typeof refreshHeadBeforeReview; findTask?: (taskId: string) => Promise<TaskLookupResult>;
+  fetchPendingStatus?: GhApiFetcher; taskLookup?: TaskLookupOptions;
+  /** The calling pass's own ledger read: this ask scans no ledger itself (W1-T12753 daemon-loop census). */
+  reviewLedger: ReadonlyArray<Record<string, unknown>>;
+  appendLine?: (path: string, row: Record<string, unknown>) => void }): Promise<BeforeReviewRefresh> {
+  const reviewKey = reviewLedgerKeyFor(pr.taskId, pr.prNumber);
+  const append = at.appendLine ?? appendLedger;
+  const log = (step: string, extra: Record<string, unknown> = {}) =>
+    append(at.ledgerPath, { run_id: at.runId, task_id: reviewKey, step, lane: "sweep", ...extra });
+  try {
+    const found = await (at.findTask ?? ((taskId: string) => findTaskInCatalogs(taskId,
+      { ...at.taskLookup, stateDir: join(at.configRoot, "state"), byId: new Map() })))(pr.taskId);
+    // `rmd review` reviews nothing for a task whose catalog it cannot read, so it would never ask either.
+    if (found.outcome === "unreadable") return { outcome: "unread", why: `task catalog unreadable (${found.reason})` };
+    const ctx = beforeReviewRefreshContext({ owner: at.owner, repo: at.repo, prUrl: pr.prUrl, reviewKey, headSha: pr.headSha,
+      headRefName: pr.headRefName, isDraft: pr.isDraft === true, ledgerPath: at.ledgerPath, log, runId: at.runId,
+      reviewLedger: at.reviewLedger, fetchPendingStatus: at.fetchPendingStatus,
+      readHeadWrite: () => headWriteInFlight({ inflightDir: join(at.configRoot, "state", "inflight"), owner: at.owner, repo: at.repo,
+        headRefName: pr.headRefName, claimKey: host.fixBranchClaimKey?.bind(host) }),
+      opsRecord: found.outcome === "found" && found.catalog === "ops" ? found : undefined,
+      subjectRepoDir: at.subjectRepoDir, configRoot: at.configRoot, taskLookupApi: at.taskLookup?.api,
+      onRecordUnread: (what) => console.log(`rmd sweep: ${pr.taskId} record correction unread (${what}); PR #${pr.prNumber} is asked without it`) });
+    return await (at.refreshBeforeReview ?? refreshHeadBeforeReview)(ctx);
+  } catch (e) {
+    const why = String((e as Error)?.message ?? e);
+    console.error(`rmd sweep: ${pr.taskId} refresh-before-review ask threw for PR #${pr.prNumber}: ${why}`);
+    return { outcome: "unread", why };
+  }
 }
 
 export const PLAN_LINT_RETRY_FLAG = "--plan-lint-retry";
@@ -4860,15 +4924,11 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
       reviewLedger.some((row) => row.step === "review.posted" && row.head_sha === view.headRefOid &&
         row.review_input_digest === inputDigest && reviewRowNamesPr(row, reviewKey, view.url));
     if (refreshBeforeReview && spawnReviewer && !shadow && !reviewPlanOnlyFiling && !ownTaskRecordMissing && !verdictRecorded()) {
-      const refresh = await refreshBeforeReview({ prUrl: view.url, taskId: reviewKey, headSha: view.headRefOid, ledgerPath, log,
-        headRefName: view.headRefName, isDraft: (raw as RestPullRow).draft === true,
-        repoMode: instanceMode(`${owner}/${repo}`, readInstanceRegistryText(repoRoot)),
-        ownReviewRunIds: reviewOwnRunIds(runId, reviewAttemptId),
-        heldBecause: async () => await refreshHeldAtHead(owner, repo, view.headRefOid, runId, reviewLedger,
-          deps.fetchPendingStatus ?? ((args) => ghJsonAsync(args, undefined, undefined, { fresh: true }))) ?? readHeadWrite(),
-        recordCorrection: async () => opsRecord === undefined ? undefined : await readRecordCorrection({ record: opsRecord, prUrl: view.url,
-          headSha: view.headRefOid, repoDir: subjectRepoDir, configRoot: config.root, api: deps.taskLookup?.api,
-          unread: (what) => console.log(`rmd review: ${taskId} record correction unread (${what}); PR #${view.number} is judged without it`) }) });
+      const refresh = await refreshBeforeReview(beforeReviewRefreshContext({ owner, repo, prUrl: view.url, reviewKey,
+        headSha: view.headRefOid, headRefName: view.headRefName, isDraft: (raw as RestPullRow).draft === true, ledgerPath, log,
+        runId, reviewAttemptId, reviewLedger, fetchPendingStatus: deps.fetchPendingStatus, readHeadWrite, opsRecord,
+        subjectRepoDir, configRoot: config.root, taskLookupApi: deps.taskLookup?.api,
+        onRecordUnread: (what) => console.log(`rmd review: ${taskId} record correction unread (${what}); PR #${view.number} is judged without it`) }));
       signal?.throwIfAborted();
       // W1-T17037: the review would fail on paths the current record declares, and a refresh now would read the old record again.
       if (refresh.outcome === "waits-for-main") {

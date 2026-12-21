@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
@@ -684,6 +685,71 @@ test("a resolvable task record writes no task_record.absent row", async (t) => {
   const { ledger } = await runFixture(t, spawn, FIXTURE_PLAN_WITH_ACCEPTANCE);
   assert.equal(ledger.some((row) => row.step === "prompt.linted" && row.record_delivery === "pointer"), true, "CONTROL: the record resolved as a pointer");
   assert.equal(ledger.filter((row) => row.step === "task_record.absent").length, 0);
+});
+
+test("every implement dispatch appends one dispatch.task_record row naming its record state", async (t) => {
+  for (const { state, delivery, workerPlan } of [
+    { state: "present", delivery: "pointer", workerPlan: FIXTURE_PLAN_WITH_ACCEPTANCE },
+    { state: "absent", delivery: "inline", workerPlan: "[]\n" },
+  ]) {
+    let calls = 0;
+    const { ledger, res } = await runFixture(t, async () => {
+      if (++calls === 1) return result({ text: "RECON REPORT\nOBSERVED: fixture checkout\n" });
+      return result({ subtype: "error_max_budget_usd", isError: true });
+    }, FIXTURE_PLAN_WITH_ACCEPTANCE, {}, undefined, { text: workerPlan });
+    assert.equal(calls, 2);
+    const rows = ledger.filter((row) => row.step === "dispatch.task_record");
+    assert.deepEqual(rows.map(({ task_id, run_id, state, delivery }) => ({ task_id, run_id, state, delivery })), [
+      { task_id: "T-RECON-DEGRADE", run_id: res.runId, state, delivery },
+    ]);
+  }
+});
+
+test("an absent record is ledgered absent with the inline delivery it received", async (t) => {
+  const { prompts, ledger } = await dispatchWithoutRecord(t, false);
+  assert.equal(ledger.find((row) => row.step === "run.start")?.task_record_in_base, "present", "the plan file exists");
+  assert.match(prompts[1]!, /Design:\n {6}\| Deliver the fixture design from the dispatch plan\./);
+  assert.doesNotMatch(prompts[1]!, /YOUR TASK'S OWN RECORD IS AT/);
+  const rows = ledger.filter((row) => row.step === "dispatch.task_record");
+  assert.deepEqual(rows.map(({ state, delivery }) => ({ state, delivery })), [{ state: "absent", delivery: "inline" }]);
+});
+
+test("the dispatch.task_record row adds no prompt text", async (t) => {
+  const { prompts, ledger } = await dispatchWithoutRecord(t, false);
+  assert.ok(ledger.some((row) => row.step === "dispatch.task_record"));
+  const recordBlock = /- TASK T-RECON-DEGRADE'S OWN RECORD COULD NOT BE LOCATED AT DISPATCH[^\n]*\n(?:    [^\n]+\n?)+/;
+  const reconRecord = prompts[0]!.match(recordBlock)?.[0].trimEnd();
+  assert.ok(reconRecord);
+  assert.equal(prompts[1]!.match(recordBlock)?.[0].trimEnd(), reconRecord);
+  for (const prompt of prompts) assert.doesNotMatch(prompt, /dispatch\.task_record/);
+});
+
+test("the existing dispatch ledger rows keep their step names and fields", async (t) => {
+  const { prompts, ledger } = await dispatchWithoutRecord(t, false);
+  const steps = ["task_record.absent", "prompt.linted", "dispatch.task_record"];
+  const rows = ledger.filter((row) => steps.includes(String(row.step)));
+  assert.deepEqual(rows.map(({ ts, host, actor_pid, actor, gardener_origin, run_id, lane, ...fields }) => fields), [
+    { step: "task_record.absent", task_id: "T-RECON-DEGRADE", resolver: "taskRecordPath" },
+    {
+      step: "prompt.linted", task_id: "T-RECON-DEGRADE", provenance: "clean", record_delivery: "inline",
+      prompt_template_hash: createHash("sha256").update(prompts[1]!).digest("hex"),
+    },
+    { step: "dispatch.task_record", task_id: "T-RECON-DEGRADE", state: "absent", delivery: "inline" },
+  ]);
+});
+
+test("a context build appends at most one dispatch.task_record row", async (t) => {
+  let calls = 0;
+  const implementPrompts: string[] = [];
+  const { ledger } = await runFixture(t, async ({ prompt }) => {
+    if (++calls === 1) return result({ text: "RECON REPORT\nOBSERVED: fixture checkout\n" });
+    implementPrompts.push(String(prompt));
+    return result({ subtype: implementPrompts.length === 1 ? "error_max_turns" : "error_max_budget_usd", isError: true });
+  });
+  assert.equal(ledger.filter((row) => row.step === "implement.done").length, 2);
+  assert.equal(implementPrompts.length, 2);
+  assert.equal(implementPrompts[1], implementPrompts[0]);
+  assert.equal(ledger.filter((row) => row.step === "dispatch.task_record").length, 1);
 });
 
 test("the task_record.absent row names no absolute path or guessed filename", async (t) => {

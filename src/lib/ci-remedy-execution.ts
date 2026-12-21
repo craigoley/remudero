@@ -4,7 +4,7 @@ import { readFile } from "node:fs/promises";
 import { stripTypeScriptTypes } from "node:module";
 import { basename, join as joinPath } from "node:path";
 import { parse, type AnyNode } from "acorn";
-import { ASSERTION_TEST_FILE } from "./fix-round-assertion-drop.js";
+import { ASSERTION_TEST_FILE, replacedPinHeld, type ReplacedPin } from "./fix-round-assertion-drop.js";
 import { systemClock } from "./clock.js";
 import { captureImportedModule, importedModuleOf, type ImportedModuleEvidence } from "./prevention-source-evidence.js";
 import { fileURLToPath } from "node:url";
@@ -415,12 +415,14 @@ function findingNames(finding: readonly string[], path: string, title: string): 
 /**
  * W1-T15064 INVARIANT a-round-never-rewrites-a-test-expectation-unasked: the refusal for a round that changed an
  * existing test's expected value in a test `answered` (the review finding it answers) does not name, or undefined.
+ * W1-T17631: an old expectation in a file a `replaces_pinned` entry names, holding that entry's value as a whole token, is
+ * named by the task itself and is not refused.
  * The round runs from `base` to `head`, or to the worktree. A diff or file that cannot be read reports to `unread`
  * and lets the round continue; W1-T15067 makes that fail closed.
  */
 export async function readExpectationRewriteRefusal(
   git: (args: string[]) => Promise<string>, worktree: string, base: string, head: "HEAD" | undefined, answered: unknown,
-  unread: (error: string) => void,
+  unread: (error: string) => void, replaced: readonly ReplacedPin[] = [],
 ): Promise<string | undefined> {
   const reason = (error: unknown) => { unread(String(error)); return undefined; };
   const finding = stringsIn(answered);
@@ -452,7 +454,9 @@ export async function readExpectationRewriteRefusal(
         const read = (source: string | undefined, file: string) => source === undefined ? [] : expectationsOf(source, file, mode);
         const [before, oldMain, newMain] = sources.map((source) => read(source, from)) as [Expectation[], Expectation[], Expectation[]];
         const gone = changedExpectations(before, read(afterSource, path), oldMain, newMain)
-          .filter((one) => !findingNames(finding, from, one.title) && !findingNames(finding, path, one.title));
+          .filter((one) => !findingNames(finding, from, one.title) && !findingNames(finding, path, one.title))
+          // W1-T17631: a pinned value the task's replaces_pinned names in this file counts as named.
+          .filter((one) => !replaced.some((pin) => replacedPinHeld(from, one.text, pin) || replacedPinHeld(path, one.text, pin)));
         refused.push(...gone.map((one) => `${from}: "${one.text}"`));
       } catch (error) {
         // An unreadable file is reported through `unread` and the round continues; W1-T15067 makes it fail closed.
