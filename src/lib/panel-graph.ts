@@ -4161,7 +4161,10 @@ export function publishApprovalJob(path: string, job: ApprovalJob, exclusive: bo
 
 export const pidAlive = (pid: number | undefined): boolean => {
   if (pid === undefined) return false;
-  try { process.kill(pid, 0); return true; } catch (error) { return (error as NodeJS.ErrnoException).code === "EPERM"; }
+  try { process.kill(pid, 0); return true; } catch (error) {
+    // deliberate: signal 0 probes only; EPERM means the pid exists under another user.
+    return (error as NodeJS.ErrnoException).code === "EPERM";
+  }
 };
 
 export function approvalJobInFlight(stateDir: string, proposalId: string, alive: (pid: number | undefined) => boolean = pidAlive): boolean {
