@@ -74,6 +74,12 @@ function spawnFixture(label: string, makeChild: () => ChildProcess = () => new F
   const base = {
     mainSha: async () => SHA, engine: { isCurrent: () => true }, watch: false, pollMs: 60_000, reserve: async () => handle, env,
     workerAdmissionHold: () => undefined,
+    // This suite uses a synthetic child pid. Keep the OOM writer synthetic too, so the
+    // priority assertion measures only the injected niceness and IO-class seams.
+    outOfMemory: {
+      platform: "linux" as const, noted: new Set<string>(),
+      read: () => "0", write: () => {},
+    },
     launch: () => ({ argv: [...LAUNCH_ARGV], cwd: engine, engineRoot: engine, kind: "bundle", reason: "test" }) as never,
     spawn: (command: string, args: readonly string[], options: SpawnCall["options"]) => { calls.push({ command, args, options }); return makeChild(); },
   };

@@ -82,6 +82,24 @@ type SeedRow = Omit<LedgerStepRow, "family">;
 // `src/lib/review.ts`, `src/lib/sweep.ts` and `src/lib/panel-actions.ts` at 2026-09-07.
 const SEED_ROWS: readonly SeedRow[] = [
   {
+    step: "efficiency.sample",
+    meaning: "One source's measured waste minutes for the closed hour and the ledger steps used to price it.",
+    writer: ["measurePass"],
+    outcomes: ["recorded"],
+  },
+  {
+    step: "efficiency.filed",
+    meaning: "The machine filing accepted a plan shard for a source whose waste stayed above its fitted history.",
+    writer: ["measurePass"],
+    outcomes: ["filed"],
+  },
+  {
+    step: "efficiency.declined",
+    meaning: "The efficiency pass observed its off switch, could not obtain reliable inputs or land its proposal, or found a task carrying the source origin.",
+    writer: ["measurePass", "runEfficiencyGardener"],
+    outcomes: ["off", "unavailable", "duplicate"],
+  },
+  {
     step: "inbox.draft_cache_missing",
     meaning: "The daemon skipped a proposal because its current input already has a lint-clean draft receipt, and the cache has no draft for that input. Recorded once per proposal and input.",
     writer: ["buildInboxDraftHook"],
