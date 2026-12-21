@@ -4,7 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { renderReconPrompt, workerVisibleRecordPath } from "#src/run-task.js";
-import { taskRecordPath } from "#src/lib/plan.js";
+import { parseTasksFromYaml, taskRecordPath } from "#src/lib/plan.js";
+import { opsTaskRecordContract } from "#src/lib/task-record-context.js";
 
 /**
  * W1-T2632 — RECON IS NOW TOLD WHICH TASK IT IS RECONNING.
@@ -22,6 +23,59 @@ import { taskRecordPath } from "#src/lib/plan.js";
  */
 
 const TASK = { id: "W1-T9001", title: "a task recon is now told about" };
+const OPS_TASK = { ...TASK, catalog: "ops" as const };
+const HELD_RECORD_LINE = "YOUR TASK'S RECORD IS HELD IN THE PRIVATE OPS CATALOG, NOT IN THIS WORKTREE — " +
+  "there is no file for it here, so a search of plan/ will not find it; say so in COULDN'T-VERIFY.";
+
+test("renderReconPrompt ignores its recordPath argument for an ops-catalog task", () => {
+  const withoutPath = renderReconPrompt("(plan index)", "(operator notes)", OPS_TASK, undefined);
+  assert.ok(withoutPath.includes(HELD_RECORD_LINE));
+  for (const path of ["tasks.d/W1-T9001-fixture.yaml", "plan/tasks.d/W1-T9001-fixture.yaml"]) {
+    assert.equal(renderReconPrompt("(plan index)", "(operator notes)", OPS_TASK, path), withoutPath);
+  }
+});
+
+test("an ops-catalog task recon prompt names no file path for its record", () => {
+  for (const path of ["tasks.d/W1-T9001-fixture.yaml", "/private/ops/tasks.d/W1-T9001-fixture.yaml"]) {
+    const prompt = renderReconPrompt("", "", OPS_TASK, path);
+    assert.ok(!prompt.includes(path));
+    assert.ok(!prompt.includes("RECORD IS AT"));
+    assert.ok(!prompt.includes("tasks.d/"));
+    assert.ok(prompt.includes(`TASK: ${TASK.id} — ${TASK.title}`));
+  }
+});
+
+test("an ops-catalog task recon prompt says its record is held privately", () => {
+  const prompt = renderReconPrompt("(plan index)", "(operator notes)", OPS_TASK);
+  assert.equal(prompt.split("\n").filter((line) => line === HELD_RECORD_LINE).length, 1);
+  assert.ok(prompt.endsWith("(plan index)\n\n(operator notes)"));
+});
+
+test("the held-record line carries no ops path and no record body", () => {
+  const path = "/private/ops/tasks.d/W1-T9001-fixture.yaml";
+  const [parsed] = parseTasksFromYaml(minimalTaskYaml(TASK.id, TASK.title,
+    "  files: [src/private-record-fixture.ts]\n" +
+    "  acceptance:\n    - claim: private-claim-sentinel\n      proof: 'unit test: private-proof-sentinel'\n" +
+    "  design: private-design-sentinel\n"), path);
+  assert.ok(parsed);
+  const task = { ...parsed, catalog: "ops" as const };
+  const contract = opsTaskRecordContract({ outcome: "found", catalog: "ops", task });
+  assert.ok(contract);
+  const expected = renderReconPrompt("", "", TASK) + "\n\n" + HELD_RECORD_LINE;
+  for (const recordPath of [undefined, path]) {
+    assert.equal(renderReconPrompt("", "", task, recordPath, contract), expected);
+    assert.equal(renderReconPrompt("", "", task, recordPath), expected);
+  }
+});
+
+test("an explicit public catalog keeps the existing recon prompt bytes", () => {
+  for (const path of [undefined, "plan/tasks.d/W1-T9001-fixture.yaml"]) {
+    assert.equal(
+      renderReconPrompt("(plan index)", "(operator notes)", { ...TASK, catalog: "public" }, path),
+      renderReconPrompt("(plan index)", "(operator notes)", TASK, path),
+    );
+  }
+});
 
 test("the recon prompt names the task it is reconning", () => {
   const prompt = renderReconPrompt("(plan index)", "", TASK, undefined);

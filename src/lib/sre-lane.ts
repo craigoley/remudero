@@ -14,6 +14,7 @@ import { type FleetFlowDetector, type FleetFlowInput } from "./fleet-flow-detect
 import { evaluateForeignPauseDetectors, FOREIGN_PAUSE_DETECTOR_ID, foreignPauseDetector } from "./foreign-pause-detector.js";
 import { evaluateIdleCapacityDetectors, idleCapacityDetector } from "./idle-capacity-detector.js";
 import { evaluateStrandedTaskDetectors, STRANDED_TASK_DETECTOR_ID, strandedTaskDetector } from "./stranded-task-detector.js";
+import { sweepStageRegressionDetector } from "./sweep-stage-regression-detector.js";
 import { assertInstanceRegistryRuntimeCurrent, runtimeInstanceRegistryText, runtimeInstanceRegistryInstanceName, InstanceRegistryRuntimeError } from "./instance-registry-selection.js";
 import { parseInstanceRegistry, type RegistryInstance } from "./instance-registry.js";
 import { observeSelectedRegistrySync, selectedRegistryObserverInContext } from "./selected-registry-consumers.js";
@@ -52,7 +53,9 @@ import {
 export type { IncidentEvidence } from "./sre-runbooks.js";
 
 /** Individual flow detectors register here when their own tasks land. */
-export const SRE_LANE_DETECTORS: readonly FleetFlowDetector[] = [idleCapacityDetector(), strandedTaskDetector(), foreignPauseDetector()];
+export const SRE_LANE_DETECTORS: readonly FleetFlowDetector[] = [
+  idleCapacityDetector(), strandedTaskDetector(), foreignPauseDetector(), sweepStageRegressionDetector(),
+];
 
 /**
  * lib/sre-lane.ts (W1-T4385) — the SRE gardener's phase 3, in its OWN lane, not inside the core
