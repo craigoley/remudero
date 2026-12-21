@@ -13758,3 +13758,7 @@
 # (plan/tasks.d/W1-T3764-*.yaml) is already `retirement: closed`; #6029 made the control accept
 # /^(?:hooks\/pre-push:)?1:#!\/bin\/sh$/m and test/a-proof-can-name-an-extensionless-file.test.ts
 # passes (6/6) on main. Nothing left to change; W1-T5973 (scope update) is therefore moot.
+
+# RECON-W1-T11776-STATE: This checkout has no entry in plan/tasks.yaml or shard in plan/tasks.d. The W1-T13787 and W1-T13426 notes name it as queued. The shard moved to remudero-ops in #20671, where it is queued and still declares `depends_on: [W1-T10976]`.
+# RECON-W1-T13470-STATE: No shard exists in this checkout. W1-T13470 landed in #19290 (`04f6dd8235`), as recorded in the W1-T13787 and W1-T13663 notes. `observeCodeqlConfigurationWarning` in src/lib/sweep.ts uses `CODEQL_CONFIGURATION_NOT_FOUND` from src/lib/code-scanning-merge-policy.mjs.
+# RECON-W1-T10976-SATISFACTION: Yes. The W1-T10976 shard in plan/tasks.d records `status: blocked`, `retirement: retired`, and `verify: human` (closed unbuilt), and its note names W1-T11776 as a dependent. `unmetDependencies` in src/lib/plan.ts skips retired dependencies. Removing `retirement` makes the recorded edge unmet unless the merge resolver credits W1-T10976 with a merged PR.
