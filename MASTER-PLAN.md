@@ -151,6 +151,14 @@ requires a host-authorized extraction of the contract and permitted evidence row
 with row identities, selection coverage, a positive control and corpus freshness.
 Raw extracts remain uncommitted.
 
+The self-check at `37f7ed0c6dcc2ba918570a25518ef7de67a0d28e` rejected criterion
+(a): neither the requested rows nor the named unit test were delivered. Rechecking
+the supplied receipt and extract leaves that finding unresolved. The original
+catalog title and acceptance criteria were re-read through GitHub, but they are
+not ledger rows. A test asserting that the extraction is empty would prove the
+evidence gap, not the required retrieval. Criterion (a) remains unmet pending an
+authorized, nonempty extraction; repository consistency checks cannot clear it.
+
 Offline validation of recovery commit `c0eb34fcaf9847d130d97e47431430435b3ae681`
 passed all 18 assertions in `npm run --silent claims`. This checks repository
 consistency, not ledger retrieval. The subsequent `rmd preflight --fast` run
