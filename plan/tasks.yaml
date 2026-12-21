@@ -1,4 +1,66 @@
 # Remudero — plan/tasks.yaml (schema v1)
+# W1-T17136 recon report — original proof timeout evidence and comparison
+# Inspected 2026-12-21 at HEAD 7633f0d58ee71f3d1b42bf2ff720e5d4fcb95691;
+# cached origin/main was one commit ahead. Its plan/tasks.yaml has no incident
+# SHA or effective-bound report; its unrelated "two-file atomicity" prose is
+# not evidence for this incident. The supplied task contract has no file:line
+# citations to re-verify and no local task record was located for this id.
+#
+# Incident requested: work-fix-dispatch-W1-T14246-1797272299892-a126,
+# PR #22236, head 6858e29e4f5bf8c4247da374608d27916752ebc2.
+# Original proof command: NOT RECOVERED from the accessible evidence below.
+# Incident-specific effective bound in milliseconds: UNKNOWN. The policy
+# default is 180000 ms; that number is not a recovered incident deadline.
+# Timeout output verbatim: NOT RECOVERED; no timeout transcript is quoted here.
+# Signal, stderr tail, elapsed time and terminating phase remain unknown.
+#
+# Evidence actually read (historical source references are pinned to that head):
+# - git show 6858e29e4f5bf8c4247da374608d27916752ebc2:docs/forensics/review.md
+#   records passing isolated files and a passing two-file production spawn,
+#   and explicitly says the historical proof command/output were not found.
+# - At that head, src/lib/review.ts:2362 defaultProofTimeoutMs reads policy;
+#   plan/policy.yaml:49 defines proofTimeoutMs.value as 180000. The synchronous
+#   spawn at src/lib/review.ts:3032 passes timeoutMs and SIGKILL to execFileSync.
+#   These definitions establish defaults, not which path/deadline this run used.
+#   proofRunEndCause at src/lib/review.ts:639 prefers the error's recorded
+#   proofRunEnd.limitMs over its fixed-limit fallback. Its formatter cannot
+#   reconstruct the missing runtime error or serve as a verbatim transcript.
+# - https://github.com/craigoley/remudero/pull/22236 and all six returned
+#   discussion entries were read through the GitHub connector. The body has
+#   grep proofs against docs/forensics/review.md, not the missing test command.
+#   The head-specific review evidence is preserved at:
+#   https://github.com/craigoley/remudero/pull/22236#issuecomment-7708535441
+#   It records a failed cause criterion, with no proof argv or timeout output.
+# - The commit status API for that SHA reports remudero-review failure with
+#   the verbatim description: "remudero-review: failure — detailed evidence retained on host [review code c7470c81b040d874b7a13ff7b92ff93be878be62]".
+#   The 88 returned check runs are GitHub Actions checks; their enumeration
+#   does not recover the host fix-run transcript. The status and review comment
+#   positively identify this SHA, rather than relying on an empty search.
+# - Current docs/forensics/review.md, "Reassessment from captured timeout
+#   evidence", also records cause still unestablished and unavailable ledger
+#   access. The live ledger and archives are denied by this worker's permission
+#   profile; they were not read, and no claim of absence from them is made.
+#
+# The two-file measurement does NOT establish the same glob, load and bound
+# as the original: original glob/candidates, runtime load and applied bound
+# are unknown. Its explicit argv, passed to defaultProofSpawner("node", args,
+# process.cwd(), defaultProofTimeoutMs()), was:
+# ["--test", "--test-reporter=tap", "--import", "tsx", "--import", "./test/setup/tmp-hygiene.ts", "test/sweep/one-held-follow-up-per-task-and-criterion.test.ts", "test/sweep/a-parked-pr-remedy-files-in-the-catalog-that-holds-the-task.test.ts"]
+# That command uses two literal paths, no glob and no name filter. It bypasses
+# proof-text resolution and dependency preparation. Recorded effective bound
+# for THIS measurement: 180000 ms; elapsedMs: 55866.608864; exit: 0; TAP:
+# 46 tests, 46 passes, zero failures, duration 55687.675 ms. Near-run load was
+# 16.29 / 18.05 / 19.62, versus an earlier 17.77 / 18.99 / 20.05 sample;
+# these are observations, not a reconstruction of original incident load.
+# It did not reproduce a timeout because it completed within its own bound.
+# The cause of its difference from the original incident is UNKNOWN: neither
+# identical inputs nor identical load/deadline has been demonstrated. A later
+# successful PR review does not supply the missing runtime measurements.
+# No incident suite was rerun: another two-file pass cannot recover
+# historical argv or output. No timeout or implementation change is justified
+# by this comparison. Criteria (a) and (b) require operator-held evidence;
+# criterion (c) is answered with the explicit unknowns above.
+#
 # ratification-candidate: W1-T5071 — proof-debt:W1-T5071, 2026-10-14 proposal (W1-T9485).
 # The matching candidate is recorded in MASTER-PLAN.md's Banked queue.
 # After operator approval, follow ratification-audit: W1-T9485 there before completing the mapping.
