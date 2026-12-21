@@ -1,4 +1,28 @@
 # Remudero — plan/tasks.yaml (schema v1)
+#
+# W1-T17207 declaration lookup. The supplied task-record ledger extract contained zero rows.
+# The authoritative declaration is in craigoley/remudero-ops at 359e743bb3ade4763c8edf610efbc63e93c0176c,
+# plan/tasks.d/W1-T17207-recover-the-pending-owner-task-declaration-and-confirm-its-scope-amendme.yaml
+# (blob 5a346ece7688cdf8a5d6b713928e8a1dd73bb465). Its sole declared path is
+# docs/research/recon-review-owner-lifecycle.md. Core PR #22652 merged that document at
+# 4358840e337ac3a3665e7b8dbd94df4724301a09 with the W1-T17207 task trailer.
+#
+# Confirmed pending-owner repair declarations, each scoped to its own task:
+# - W1-T15005 is the owning fix-lane repair (core PR #21047). The original ops declaration
+#   listed src/lib/sweep.ts and test/sweep/the-fix-lane-waits-while-a-review-of-the-head-is-in-flight.test.ts.
+#   The declaration at the ops revision above also lists src/lib/board.ts,
+#   test/console-api/board/the-console-shows-a-fix-waiting-on-a-review.test.ts,
+#   src/cli/commands/review.ts, src/lib/run-child.ts, and src/lib/ledger.ts.
+#   Ops amendment c63cf3f2f343094a90fd957fb2cdf5f0a8bcd9b7 added the CLI path so it
+#   could acquire the review-worker lock before posting its pending claim.
+# - W1-T14177 (plan/tasks.d/) declares src/cli/commands/review.ts and
+#   test/review/a-dead-owner-proof-holds-only-against-a-live-replacement.test.ts for dead-owner re-admission.
+# - W1-T15111 (ops catalog at the revision above) declares src/lib/review.ts for cross-process fix-child admission.
+# The proposed pending-owner lifecycle repair covers src/lib/review.ts, src/cli/commands/review.ts,
+# and test/review/a-dead-owner-proof-holds-only-against-a-live-replacement.test.ts.
+# docs/research/recon-review-owner-lifecycle.md records this as a recommendation. No declaration
+# approving that combined scope was found in the pinned catalog.
+#
 # ratification-candidate: W1-T5071 — proof-debt:W1-T5071, 2026-10-14 proposal (W1-T9485).
 # The matching candidate is recorded in MASTER-PLAN.md's Banked queue.
 # After operator approval, follow ratification-audit: W1-T9485 there before completing the mapping.
