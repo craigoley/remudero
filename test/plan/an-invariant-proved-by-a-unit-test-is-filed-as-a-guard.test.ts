@@ -25,7 +25,6 @@ import {
   lintTask,
   PLAN_ONLY_NEW_TASK_DIAGNOSTIC_CHECKS,
   promoteIntroducedPlanOnlyDiagnostics,
-  type LintViolation,
 } from "#src/lib/task-linter.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 
@@ -77,7 +76,7 @@ function planWith(t: TestContext, shards: Record<string, string>): string {
   return root;
 }
 
-const only = (violations: readonly LintViolation[], check: string): LintViolation[] => violations.filter((v) => v.check === check);
+const only = <V extends { check: string }>(violations: readonly V[], check: string): V[] => violations.filter((v) => v.check === check);
 const taskOf = (text: string) => parseTasksFromYaml(text, "fixture.yaml")[0]!;
 const ON = { requireDesignInvariantDeclaration: true } as const;
 
