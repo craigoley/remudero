@@ -19,6 +19,9 @@ raw: >-
     (none found)
 attachments: []
 origin: incident#253a2362e906bab7cad51048bb71aa9dc53332f6d56e91c4d7834d601a1c04a9
+# Triage: already covered by the stranded-task detector class (W1-T8240), per the MASTER-PLAN.md
+# "Incident coverage boundaries" paragraph. This sample reports a harness-only interruption with
+# a clear breaker, as W1-T8240 specifies; it supplies no new root-cause evidence warranting another task.
 status: rejected
 reply_to: null
 proposal_pr: null
