@@ -36,6 +36,7 @@ import {
   writePriorRefusal,
 } from "./dispatch-repair.js";
 import type { Task } from "./plan.js";
+import type { Escalation } from "./escalate.js";
 import { escapeGrepLiteral, type PlanPrPreflightCheck, type PlanPrPreflightFinding } from "./plan-pr-emitter.js";
 import { parseCriterionRefusals, REFUSAL_AMENDMENT_MARKER, type CriterionRefusalClass } from "./review.js";
 import { isTaskShardName } from "./task-shard-name.js";
@@ -197,6 +198,29 @@ export function commentOnlyStaleProofCandidates(
       refusals: [{ criterion: 1, refusalClass: "proof-unexecutable-at-head", detail }], proofReplacement: replacement });
   }
   return candidates;
+}
+
+/**
+ * W1-T17680: the page a replacement raises when the pass could NOT write it. The opener stayed quiet because the harness
+ * would make the change, and the hold keeps the task from dispatch, so a silent failure here would strand the task.
+ */
+export function unwrittenStaleProofEscalation(taskId: string, runId: string, r: StaleProofReplacement, why: string): Escalation {
+  return {
+    class: "BLOCKED",
+    taskId,
+    runId,
+    headSha: r.headSha,
+    headDedup: "independent",
+    summary: `${taskId}: a filed proof already passes at the merge base, and its verified replacement could not be written`,
+    detail: `${staleProofReplacementEvidence(taskId, r)}\n\nThe refusal-amendment pass could not write it: ${why}. ` +
+      "The task is held from dispatch until its record changes.",
+    options: [
+      { label: "amend-proof", detail: `amend ${taskId}'s proof \`${r.oldProof}\` to \`${r.newProof}\` in a plan-only PR.` },
+      { label: "retire-task", detail: `retire ${taskId} if the proof shows the work is already on main.` },
+    ],
+    recommendation: "amend-proof",
+    consequence: `${taskId} stays held and ${r.branch} stays PR-less.`,
+  };
 }
 
 function staleProofReplacementEvidence(taskId: string, r: StaleProofReplacement): string {

@@ -4,12 +4,16 @@
 // opener correction against a real git history with the REAL `rmd check-proof --base` runner, the REAL refusal record,
 // and the REAL refusal-amendment candidate reader and writer.
 import assert from "node:assert/strict";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { COMMENT_ONLY_DISCRIMINATION_LINE } from "#src/lib/check-proof.js";
 import type { EscalateDeps } from "#src/lib/escalate.js";
+import type { Config } from "#src/lib/config.js";
+import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
+import type { Plan, Task } from "#src/lib/plan.js";
+import type { PlanPrPreflightResult } from "#src/lib/plan-pr-emitter.js";
 import * as prOpen from "#src/lib/pr-open.js";
 import {
   commentOnlyStaleProofCandidates,
@@ -19,6 +23,8 @@ import {
   type RefusalAmendmentIo,
 } from "#src/lib/refusal-amendment.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
+import { buildFixturePlanPrBody } from "#test/helpers/plan-pr-body-fixture.js";
+import { buildSweepEffects } from "#test/helpers/sweep-test.js";
 
 const TASK_ID = "W1-T9917680";
 const STALE_PROOF = `grep: ${TASK_ID} in plan/tasks.yaml`;
@@ -195,4 +201,52 @@ test("W1-T17680 invariant: the amended proof fails at base and passes at head", 
   // The writer refuses to guess: a record whose proof drifted is left alone.
   assert.equal(replaceRecordProof(SHARD, TASK_ID, "grep: something else in x", NEW_PROOF), undefined);
   assert.equal(replaceRecordProof(SHARD.replace(TASK_ID, "W1-T1"), TASK_ID, STALE_PROOF, NEW_PROOF), undefined);
+});
+
+/** The real refusal-amendment effect over fake git, gh and preflight: the issues it raised for one ledgered replacement. */
+async function sweepRaises(shard: string, preflight: PlanPrPreflightResult): Promise<string[]> {
+  const root = mkdtempSync(join(tmpdir(), "rmd-w1-t17680-"));
+  mkdirSync(join(root, "plan", "tasks.d"), { recursive: true });
+  writeFileSync(join(root, "plan", "tasks.d", `${TASK_ID}-fixture.yaml`), shard);
+  const task = { id: TASK_ID, repo: "remudero", status: "queued", attempts: 0, title: "fixture" } as unknown as Task;
+  const now = Date.parse("2026-12-21T20:00:00.000Z");
+  const raised: string[] = [];
+  const prs: string[] = [];
+  const sha = (args: readonly string[]) => args.at(-1) === "origin/main" ? "a".repeat(40) : args.at(-1)!.includes(":") ? "b".repeat(40) : "c".repeat(40);
+  const effects = buildSweepEffects({
+    owner: "acme", repo: "remudero", config: { root, claudeBin: "/bin/true" } as Config,
+    ledgerPath: join(root, "state", "ledger.ndjson"), runId: "SWEEP",
+    plan: { tasks: [task], byId: new Map([[TASK_ID, task]]) } as unknown as Plan,
+    log: () => undefined, nowMsImpl: () => now,
+    issuesImpl: { create: (_title: string, body: string) => (raised.push(body), "https://example.invalid/issues/3"), listOpen: () => [], ensureLabel: () => true },
+    planRepairGitImpl: (_file, args) => args.includes("rev-parse") ? `${sha(args)}\n`
+      : args.includes("hash-object") ? `${"d".repeat(40)}\n` : args.includes("write-tree") ? `tree-of-${root}\n`
+        : args.includes("commit-tree") ? `${"c".repeat(40)}\n` : "",
+    worktreeAddImpl: (_repo, path) => { mkdirSync(join(path, "plan", "tasks.d"), { recursive: true }); },
+    gitPushRunBranchImpl: () => {}, worktreeRemoveImpl: () => {},
+    ghJsonImpl: (args) => {
+      if (args[0] === "pr" && args[1] === "list") return prs.map((url) => ({ url }));
+      if (args[0] === "pr" && args[1] === "create") return (prs.push("https://github.com/acme/remudero/pull/9"), prs[0]);
+      return [];
+    },
+    buildPlanPrBodyImpl: buildFixturePlanPrBody, reloadPlanForFixImpl: () => undefined,
+    planPrPreflightImpl: (_dir: string, at: string) => at === "c".repeat(40) ? preflight : { ok: true, failures: [], unreadable: [] },
+  });
+  const row = { ts: "2026-12-21T19:59:00.000Z", run_id: `${TASK_ID}-1`, step: prOpen.PR_OPEN_STALE_PROOF_AMENDMENT_STEP, task_id: TASK_ID,
+    branch: AT.branch, head_sha: AT.headSha, proof: STALE_PROOF, proposed_proof: NEW_PROOF, comment_only: true };
+  await withLiveWritesAllowed(() => effects.draftRefusalAmendments!(commentOnlyStaleProofCandidates([row], now)));
+  return raised;
+}
+
+test("W1-T17680: a verified replacement the pass cannot write pages instead of stranding the held task", async () => {
+  const green: PlanPrPreflightResult = { ok: true, failures: [], unreadable: [] };
+  assert.deepEqual(await sweepRaises(SHARD, green), [], "a written replacement pages no one");
+
+  const drifted = await sweepRaises(SHARD.replace(STALE_PROOF, "grep: something else in x"), green);
+  assert.equal(drifted.length, 1);
+  assert.match(drifted[0]!, /no longer holds that proof on exactly one line/);
+
+  const red = await sweepRaises(SHARD, { ok: false, failures: [{ check: "lint-plan", firstLine: "lint-plan: refused" }], unreadable: [] });
+  assert.equal(red.length, 1);
+  assert.match(red[0]!, /lint-plan: refused/);
 });
