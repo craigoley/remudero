@@ -82,14 +82,38 @@ jobs:
           RMD_JOB_STARTED_MS: ${{ steps.stamp.outputs.started_ms }}
           RMD_JOB_TIMEOUT_MINUTES: 35
           SHARD: ${{ matrix.shard }}
+          CI_HEAD: ${{ github.event.workflow_run.head_sha }}
         run: |
           node scripts/pool-leak-search.mjs --record "$RUNNER_TEMP/pool-leak/record.json" \
-            --label "ci-shard ${SHARD}/8" --output "$RUNNER_TEMP/pool-leak-finding/finding.json"
+            --label "ci-shard ${SHARD}/8" --head "$CI_HEAD" --output "$RUNNER_TEMP/pool-leak-finding/finding-${SHARD}.json"
       - name: Upload the finding
         if: ${{ always() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: pool-leak-finding-${{ matrix.shard }}
           path: ${{ runner.temp }}/pool-leak-finding
+          retention-days: 14
+          if-no-files-found: ignore
+
+  # W1-T17737: the CI-friction gardener reads one artifact name an hour (src/lib/pool-leak-findings.ts), so a
+  # run's findings travel as one artifact. A shard whose search could not run is red above and absent here.
+  collect:
+    name: pool-leak-search collect
+    needs: [find, search]
+    if: ${{ always() && needs.find.outputs.shards != '' && needs.find.outputs.shards != '[]' }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: pool-leak-finding-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/pool-leak-findings
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pool-leak-findings
+          path: ${{ runner.temp }}/pool-leak-findings
           retention-days: 14
           if-no-files-found: ignore

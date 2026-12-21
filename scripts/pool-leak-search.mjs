@@ -9,7 +9,7 @@
 // Exit 0 means the search ran and its finding was reported. Exit 1 means it could NOT run, so a lost
 // finding is a red run and never silence.
 //
-//   node scripts/pool-leak-search.mjs --record <record.json> [--output <finding.json>] [--label <name>]
+//   node scripts/pool-leak-search.mjs --record <record.json> [--output <finding.json>] [--label <name>] [--head <sha>]
 //
 // Plain .mjs on purpose, like the pool it serves: CI runs it under plain node, with no tsx.
 
@@ -92,7 +92,7 @@ export function main(argv, { root = process.cwd(), env = process.env, spawn = (c
   if (output) {
     const path = resolve(root, output);
     mkdirSync(dirname(path), { recursive: true });
-    writeFileSync(path, `${JSON.stringify({ label, ...finding }, null, 2)}\n`);
+    writeFileSync(path, `${JSON.stringify({ label, headSha: flagValue(argv, "--head") ?? null, poolMs: record.poolMs, ...finding }, null, 2)}\n`);
   }
   return 0;
 }

@@ -36,6 +36,8 @@ import {
   scannerWarningWithoutMechanism,
   censusRefusalWithoutMechanism,
   parseCiFrictionOrigin,
+  POOL_LEAK_CAUSE,
+  poolLeakLeaker,
   type CiFrictionCauseState,
   type CiFrictionOwner,
   type CiFrictionOwnershipEvidence,
@@ -49,6 +51,7 @@ import { slug as kebabSlug } from "./feedback-docket.js";
 import { redAttribution } from "./fix-outcome.js";
 import { testSourcePaths } from "./flake-incident-gardener.js";
 import { trailerTaskIds } from "./field-trials-github.js";
+import { POOL_LEAK_READ_STEP, poolLeakCosts } from "./pool-leak-findings.js";
 import type { LedgerRecord } from "./retro.js";
 import type { PreventionSourceRegistration } from "./prevention-source-evidence.js";
 
@@ -358,11 +361,13 @@ export const CI_FRICTION_LEDGER_STEPS: readonly string[] = [
   "ci-friction.own_red_dropped",
   // W1-T13219: the release step's own streak and release rows.
   "ci-friction.remedy_below_ladder", "ci-friction.remedy_in_ladder", "ci-friction.remedy_released",
+  // W1-T17737: the leaks a passed shard's search named, and which search runs were read.
+  POOL_LEAK_READ_STEP,
 ];
 
 /** Bump whenever {@link CI_FRICTION_LEDGER_STEPS} or {@link ciFrictionHeadWitnesses} changes: each keys a durable
  *  per-rotation digest ({@link ledgerRotationDigests}), and a stale one must not answer for the new reduction. */
-export const CI_FRICTION_DIGEST_VERSION = "3";
+export const CI_FRICTION_DIGEST_VERSION = "4";
 
 /** One rotation's head-to-PR witnesses, reduced the way the association recovery below reads them: the first
  *  row per head sha that names a pull request, as `{ step, head_sha, pr_number }`. */
@@ -1260,6 +1265,11 @@ export function ciFrictionRoundsFromLedger(records: readonly LedgerRecord[]): Ci
       prevTs = boundary.ts;
     }
   }
+  // W1-T17737: a passed shard's leak spends no fix round, so its cost is the failed pooled run itself.
+  for (const { pr, at, leak } of poolLeakCosts(records)) {
+    rounds.push({ pr, cause: { kind: "check", name: `${POOL_LEAK_CAUSE}${leak.leaker}` }, minutes: leak.minutes, at,
+      detail: `${leak.shard} passed after its test pool failed: ${leak.leaker} ${leak.leaker === leak.victim ? "fails without process isolation" : `leaks into ${leak.victim} when they share one process`}` });
+  }
   return rounds;
 }
 
@@ -2133,6 +2143,7 @@ export function ciFrictionShardYaml(draft: CiFrictionDraft, taskId: string, pric
   const origin = ciFrictionRungOrigin(key, rung);
   const testPath = newTestPath(ciFrictionShardStem(key), [owner.files[0]!], "ci-friction-gardener");
   const census = key === "fix_refusal:census-precheck";
+  const leaker = poolLeakLeaker(key);
   // The shared machine-filing path (operator ruling 2026-09-29): the header, verify and risk are its.
   return renderMachineShard({
     taskId,
@@ -2147,12 +2158,20 @@ export function ciFrictionShardYaml(draft: CiFrictionDraft, taskId: string, pric
       // A claim a review can judge from the diff: one recorded round through the owner path. "No longer spends a
       // fix round" promised the after-window outcome, which only the gardener's measurement can show, so reviews
       // judged every proof of it non-responsive and the fleet parked the PR on a design question.
-      { claim: census
+      { claim: leaker !== undefined
+        ? `the pool census in ${owner.files[0]!} no longer admits ${leaker} to the shared process, for the reason in its source that makes it leak`
+        : census
         ? `the diagnosed census runner failure owned by ${owner.files[0]!} is prevented or self-healed while healthy branch findings still refuse publication`
         : `a recorded ${key} round, replayed through the real code path in ${owner.files[0]!}, is prevented or self-healed without dispatching a fix round`,
         proof: `unit test: ${ciFrictionRemedyTestTitle(taskId, key)}` },
     ],
-    invariants: { declared: [census ? {
+    invariants: { declared: [leaker !== undefined ? {
+      slug: "a-file-that-does-not-leak-stays-pooled",
+      statement: "a test file that does not do what makes this one leak is still admitted to the pool; the census names the leak and never empties the pool.",
+      claim: "a test file without the leaking construct is still admitted to the shared process",
+      proof: `unit test: ${taskId}: a test file without the leaking construct stays pooled`,
+      guard: true, // W1-T17737: the census admits such a file today
+    } : census ? {
       slug: "healthy-findings-still-refused",
       statement: "a finding a healthy census run reports is still refused by the existing predicate; only the diagnosed runner failure is prevented.",
       claim: "a branch finding from a healthy census run is still refused publication by the existing predicate",
@@ -2166,9 +2185,14 @@ export function ciFrictionShardYaml(draft: CiFrictionDraft, taskId: string, pric
       guard: true, // W1-T14924: an unhealed failure dispatches its fix round today
     }] },
     note: `Filed by the ci-friction gardener (W1-T4435) at rung ${rung}. MACHINE-AUTHORED — the machine-filing judge releases it or escalates it to a person. After its build merges, the gardener measures ${key}'s share of all fix rounds in equal windows before and after; a share that does not fall reopens the cause at rung ${rung + 1}.` +
-      (census ? " The regression must execute the diagnosed failure through the real owner path and retain a control that a healthy branch finding is still refused; class-wide cost observations and after-window measurement remain unchanged."
+      (leaker !== undefined ? " No fix round is spent on this cause: the shard passes, and the cost is the pooled run it repeats isolated."
+        : census ? " The regression must execute the diagnosed failure through the real owner path and retain a control that a healthy branch finding is still refused; class-wide cost observations and after-window measurement remain unchanged."
         : " The regression must replay one recorded round of this cause through the real owner path; the after-window measurement, not the regression, shows the cause's share fell."),
-    rationale: [...ciFrictionDraftRationale(draft, key), "", ...(census ? [
+    rationale: [...ciFrictionDraftRationale(draft, key), "", ...(leaker !== undefined ? [
+      `Find what makes ${leaker} unsafe to share a process first: run it with the file it leaks into under --experimental-test-isolation=none, then alone.`,
+      "Teach the census the construct that leaks, not this file's name, so the next test that does the same is refused too.",
+      "Do not skip or weaken either test: both still run, the leaking one in its own process.",
+    ] : census ? [
       "The regression must execute the diagnosed failure through the real owner path, not assert a reporter label or text.",
       "It must retain a control that a healthy branch finding is still refused by the existing predicate.",
       "The class-wide cost observations and after-window measurement remain unchanged; the healthy predicate is not a repair target.",
@@ -2269,6 +2293,8 @@ export interface CiFrictionGardenSources {
   /** The ledger union's own records — read once per pass, never parsed twice for one tick. */
   ledgerRecords: () => readonly LedgerRecord[];
   handFixes?: () => CiFrictionHandFixRead;
+  /** W1-T17737: reads the leak searches no record names yet and returns their new rows ({@link readPoolLeakFindings}). */
+  poolLeaks?: (records: readonly LedgerRecord[]) => readonly LedgerRecord[];
   gateFireRates?: () => GateFireRateReport | undefined;
   /** Every ci-friction task on fetched main, with when its build merged ({@link readCiFrictionPlanState}). */
   planState: () => CiFrictionPlanState;
@@ -2290,7 +2316,7 @@ export interface CiFrictionGardenSources {
 /** W1-T14677: one row per inventory stage, so a long pass says where its time went. */
 export const CI_FRICTION_STAGE_STEP = "ci-friction.stage";
 /** W1-T14677: the stages of a ci-friction inventory, in pass order. */
-export const CI_FRICTION_STAGES = ["unit_collection", "unit_scoring", "hand_fix_read", "release_decisions", "scorecard"] as const;
+export const CI_FRICTION_STAGES = ["unit_collection", "unit_scoring", "pool_leak_read", "hand_fix_read", "release_decisions", "scorecard"] as const;
 export type CiFrictionStage = typeof CI_FRICTION_STAGES[number];
 
 /** How many of the costliest causes the ladder reports and the pass considers. */
@@ -2514,6 +2540,8 @@ export function ciFrictionGardenSpec(deps: GardenerDeps, sources: CiFrictionGard
   // W1-T14624: this pass's release I/O. A garden child exits when its pass returns, so the awaited path waits for it.
   let releasing: Promise<unknown> = Promise.resolve();
   const freshToken = sources.freshToken ?? (() => ensureHeldTokenFresh());
+  // W1-T17737: this pass's own leak rows, which the ledger read made before them does not hold.
+  let leakRows: readonly LedgerRecord[] = [];
   /** W1-T14677: the inventory in stages. It yields before each stage that reads GitHub, so the awaited path renews a
    *  token near expiry there, and it logs each stage's duration. The sync path runs it straight through and keeps
    *  W1-T14623's refusal of an expired token; only an `awaited` pass renews. */
@@ -2534,8 +2562,9 @@ export function ciFrictionGardenSpec(deps: GardenerDeps, sources: CiFrictionGard
       return { records, plan, ownerSearch, collected: ciFrictionRoundsFromLedger(records) };
     });
     const ownRed = timed("unit_scoring", () => journaledOwnRedRounds(collected, ownerSearch, deps));
-    const ledgerRounds = ownRed.kept;
     yield "github_read";
+    leakRows = timed("pool_leak_read", () => sources.poolLeaks?.(records) ?? []);
+    const ledgerRounds = [...ownRed.kept, ...ciFrictionRoundsFromLedger(leakRows)];
     const hand = timed("hand_fix_read", () => sources.handFixes?.());
     if (hand?.state === "unmeasured") deps.log("ci-friction.hand_fixes_unmeasured", { reason: hand.reason });
     const gateFireRates = sources.gateFireRates?.();
@@ -2670,7 +2699,7 @@ export function ciFrictionGardenSpec(deps: GardenerDeps, sources: CiFrictionGard
       }
       if (!ws.branch) throw new Error("ci-friction gardener: filing workspace has no branch for task-id reservation");
       const taskId = (heldIds ?? prepareGardenTaskIds(ws, 1, sources.mintTaskId) as string[])[0]!;
-      const records = sources.ledgerRecords();
+      const records = [...sources.ledgerRecords(), ...leakRows];
       const ledgerRounds = withoutOwnRedRounds(ciFrictionRoundsFromLedger(records), { ...sources.ownerSearch,
         addedByPr: journaledAddedByPr(sources.ownerSearch, deps.stateDir, "ci-friction", deps.log).addedByPr }).kept;
       const contents = (sources.draftShard ?? ciFrictionShardYaml)(

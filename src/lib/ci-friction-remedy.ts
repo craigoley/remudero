@@ -364,8 +364,25 @@ export function censusRefusalWithoutMechanism(key: string, details: readonly str
  * scripts and source that name it; a main-merge cause by the file it conflicts on. `undefined` when
  * nothing can be located — the cause then goes to a person, never to a docs-only record.
  */
+/** W1-T17737: a leak found in a shard that PASSED, as `check:pool-leak:<leaking test file>`. */
+export const POOL_LEAK_CAUSE = "pool-leak:";
+/** The file whose census decides what shares the pool's process: the owner of every pool leak. */
+export const POOL_CENSUS_SOURCE = "scripts/pure-test-pool.mjs";
+
+/** The leaking test file a pool-leak cause names, or undefined for any other cause. */
+export function poolLeakLeaker(key: string): string | undefined {
+  const file = key.startsWith(`check:${POOL_LEAK_CAUSE}`) ? key.slice(`check:${POOL_LEAK_CAUSE}`.length) : undefined;
+  return file !== undefined && /^test\/[\w./-]+\.test\.ts$/.test(file) && !file.split("/").includes("..") ? file : undefined;
+}
+
 export function locateCiFrictionOwner(key: string, details: readonly string[], search: OwnerSearch): CiFrictionOwner | undefined {
   if (scannerWarningWithoutMechanism(key, details)) return undefined;
+  const leaker = poolLeakLeaker(key);
+  // What may share the pool's process is the census's decision, whatever the leaking test imports.
+  if (leaker !== undefined) {
+    return search.fileExists(leaker) && search.fileExists(POOL_CENSUS_SOURCE)
+      ? { files: [POOL_CENSUS_SOURCE], why: [`${POOL_CENSUS_SOURCE}: its census admitted ${leaker} to the shared process`], failingTest: leaker } : undefined;
+  }
   if (key === "fix_refusal:census-precheck") {
     details = details.filter(detail => !censusRefusalWithoutMechanism(key, [detail]));
     if (details.length === 0) return undefined;

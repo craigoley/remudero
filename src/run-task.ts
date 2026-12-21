@@ -429,6 +429,7 @@ import {
 } from "./lib/machine-filing-judge.js";
 import { countRounds, countStepRows, filingEvidenceOf, type SymptomReading } from "./lib/mechanical-rulings.js";
 import { parseCiFrictionOrigin } from "./lib/ci-friction-remedy.js";
+import { readPoolLeakFindings } from "./lib/pool-leak-findings.js";
 import type { LedgerRecord } from "./lib/retro.js";
 import { daemonEvidenceCoverageInput, evidenceCoveragePassDue, runEvidenceCoverageGardener } from "./lib/evidence-coverage-gardener.js";
 import { openIncidentFeedbackOrigins } from "./lib/sre-lane.js";
@@ -28488,6 +28489,7 @@ export function buildRegisteredGarden(name: RegisteredGardenName, ctx: GardenBui
       const sources: CiFrictionGardenSources = {
         ledgerRecords: () => readCiFrictionLedgerRecords(stateDir),
         handFixes: () => handFixes ??= readCiFrictionHandFixes(repoRoot, stateDir, owner, repo),
+        poolLeaks: (records) => readPoolLeakFindings({ owner, repo, records, log, read: (args) => ghExec(args, { cwd: repoRoot, maxBuffer: 1 << 26 }) }) as unknown as LedgerRecord[],
         gateFireRates: () => readGateFireRateReport(stateDir),
         planState: () => readCiFrictionPlanState(repoRoot),
         ownerSearch: gitCiFrictionOwnerSearch(gitAt(repoRoot)),

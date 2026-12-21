@@ -92,7 +92,7 @@ test("W1-T17701 a passed shard reports before its leak search and hands the sear
     assert.match(found.join("\n"), /pure-test-pool: POOL DEFECT .*leaking file: test\/b\.test\.ts \(first failing alongside it: test\/d\.test\.ts\)/);
     assert.match(found.join("\n"), /^::warning title=Test pool leak::ci-shard 3\/8: test\/b\.test\.ts leaks into test\/d\.test\.ts/m);
     assert.match(readFileSync(summary, "utf8"), /test\/b\.test\.ts leaks into test\/d\.test\.ts/);
-    assert.deepEqual(JSON.parse(readFileSync(join(root, "out", "finding.json"), "utf8")), { label: "ci-shard 3/8", leaker: LEAKER, victim: VICTIM });
+    assert.deepEqual(JSON.parse(readFileSync(join(root, "out", "finding.json"), "utf8")), { label: "ci-shard 3/8", headSha: null, poolMs: 60_000, leaker: LEAKER, victim: VICTIM });
   });
 });
 

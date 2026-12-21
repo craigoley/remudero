@@ -6,6 +6,7 @@ import { test } from "node:test";
 import { ciFrictionGardenLogPath } from "#src/lib/ci-friction-gardener.js";
 import { PER_TARGET_GARDEN_NAMES, registeredGardenEnabled, registeredGardenTargetArgs } from "#src/lib/garden-registry.js";
 import { gardenStatePath } from "#src/lib/gardener.js";
+import { ghShim } from "#test/helpers/gh-shim.js";
 import { gitRepo, originWithClone } from "#test/helpers/git-repo.js";
 import { writeLedger } from "#test/helpers/ledger-fixture.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
@@ -122,6 +123,10 @@ test("W1-T13689 criterion 3: the self pass keeps its ledger, checkout and filing
     state: "observed", repository: "acme/remudero", fixes: [], mainSha: clone.git("rev-parse", "HEAD"), asOf: at, cursor: at,
   }));
   writeFileSync(join(root, "worktrees"), "fixture refuses the filing checkout\n");
+  const gh = ghShim([{ when: "actions/artifacts?name=pool-leak-findings", stdout: JSON.stringify({ artifacts: [] }) }]);
+  const originalPath = process.env.PATH;
+  process.env.PATH = `${gh.dir}:${originalPath}`;
+  t.after(() => { process.env.PATH = originalPath; });
   const events = new Map<string, Record<string, unknown>>();
   const pass = await buildRegisteredGarden(name, {
     config: { root, claudeBin: "/bin/true" }, repoRoot: clone.dir, ...self,
@@ -132,6 +137,7 @@ test("W1-T13689 criterion 3: the self pass keeps its ledger, checkout and filing
   const scorecard = events.get("ci-friction.scorecard");
   assert.deepEqual(scorecard?.priced, [{ cause: { kind: "main_merge", name: changedFile }, minutes: 5, rounds: 1, prs: 1 }]);
   assert.deepEqual(scorecard?.hand_fixes, { state: "observed", count: 0 });
+  assert.equal(gh.calls().length, 1, "W1-T17737: the self pass lists the leaks passed shards found");
   assert.deepEqual(scorecard?.next, { origin: `ci-friction:main_merge:${changedFile}`, rung: 1, decision: "draft" });
   assert.equal(scorecard?.actions, 1);
   assert.equal(events.get("ci-friction.garden_filing_failed")?.attempt, 1);
