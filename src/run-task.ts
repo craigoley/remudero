@@ -951,6 +951,7 @@ import { assertProposedPlanLoads,
   stampTriagedIncidentFixes,
   buildGrillEscalation,
   decideTriage,
+  resolveReplyParent,
   diffCitesFeedback,
   missingFeedbackMessage,
   nonPlanFilesInDiff,
@@ -21012,7 +21013,7 @@ function readRetroTriggerLedger(config: Config): string {
 export const RETRO_TRIGGER_RUN_SLICE: EscalationTriageSlice = { holder: "run-task.retro-trigger-runs", steps: RETRO_TRIGGER_RUN_STEPS, version: "1" };
 export const AUTO_TRIAGE_REFUSAL_SLICE: EscalationTriageSlice = {
   holder: "run-task.auto-triage-refusals",
-  steps: [TRIAGE_COMMIT_REFUSED_STEP, TRIAGE_REFUSAL_CLEARED_STEP, ...AUTO_TRIAGE_FAILURE_STEPS], version: "3",
+  steps: [TRIAGE_COMMIT_REFUSED_STEP, TRIAGE_REFUSAL_CLEARED_STEP, ...AUTO_TRIAGE_FAILURE_STEPS], version: "4",
 };
 
 let retroTriggerRunReader: EscalationTriageHistoryReader | undefined;
@@ -35302,6 +35303,29 @@ async function triageCommandLocked(
       say(`REFUSED — ${triageClaim.reason}`);
       removeLane();
       return 2;
+    }
+
+    // W1-T17653: a reply whose parent this lane's worker cannot see is settled here, before any id is minted or worker
+    // spawned. OBSERVED 2026-12-21: 34 ops answers to core incidents were grilled AMBIGUOUS, and each answer grilled again.
+    if (publication === undefined) {
+      const replyParent = resolveReplyParent(entryRoot, entry);
+      if (replyParent.action === "defer") {
+        log(replyParent.step, { feedback_id: feedbackId, parent: replyParent.parent, reason: replyParent.reason });
+        say(`feedback#${feedbackId} answers feedback#${replyParent.parent}, but ${replyParent.reason}; left for a later pass`);
+        triageEnding = "reply parent unreadable";
+        removeLane();
+        return 1;
+      }
+      if (replyParent.action === "settle") {
+        log(replyParent.step, { feedback_id: feedbackId, parent: replyParent.parent, catalog: replyParent.catalog ?? null,
+          detail: replyParent.decision.detail });
+        triageEnding = `reply settled: ${replyParent.step}`;
+        const landed = await landTriageStatusOutcome({ worktreePath: entryRoot, repoDir, feedbackId, entry, decision: replyParent.decision,
+          grillIssueUrl: undefined, repository: `${owner}/${repo}`, threadStorePath: inboxThreadStorePath(config.root),
+          stateRoot: join(config.root, "state"), log, say });
+        if (view !== undefined) removeLane();
+        return landed;
+      }
     }
 
     // Both first publication and recovery converge on the unchanged gate below. Recovery must

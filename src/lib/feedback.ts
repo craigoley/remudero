@@ -581,6 +581,79 @@ function opsFeedbackEntry(opsRoot: string, id: string): { path: string; text: st
   return { path: file.source === "main" ? `${opsRoot} origin/main:${rel}` : feedbackEntryPath(opsRoot, id), text: file.text };
 }
 
+/** W1-T17653: what one feedback catalog says about an entry: held with its status, not held, or not readable. */
+export type FeedbackCatalogRead =
+  | { outcome: "found"; catalog: string; status: FeedbackStatus }
+  | { outcome: "absent"; catalog: string }
+  | { outcome: "unreadable"; catalog: string; reason: string };
+
+const PUBLIC_FEEDBACK_CATALOG = "the public catalog";
+const DESTINATION_FEEDBACK_CATALOG = "the plan destination catalog";
+
+function catalogReadOf(catalog: string, text: string | undefined, id: string): FeedbackCatalogRead {
+  if (text === undefined) return { outcome: "absent", catalog };
+  let parsed: unknown;
+  try {
+    parsed = parseYaml(text);
+  } catch (error) {
+    return { outcome: "unreadable", catalog, reason: `feedback#${id} does not parse: ${String((error as Error)?.message ?? error)}` };
+  }
+  const status = (parsed as { status?: unknown } | null)?.status;
+  return typeof status === "string" && (FEEDBACK_STATUSES as readonly string[]).includes(status)
+    ? { outcome: "found", catalog, status: status as FeedbackStatus }
+    : { outcome: "unreadable", catalog, reason: `feedback#${id} has no known status` };
+}
+
+function readPublicCatalog(publicRoot: string, id: string): FeedbackCatalogRead {
+  const path = feedbackEntryPath(publicRoot, id);
+  if (!existsSync(path)) return { outcome: "absent", catalog: PUBLIC_FEEDBACK_CATALOG };
+  try {
+    return catalogReadOf(PUBLIC_FEEDBACK_CATALOG, readFileSync(path, "utf8"), id);
+  } catch (error) {
+    return { outcome: "unreadable", catalog: PUBLIC_FEEDBACK_CATALOG, reason: String((error as Error)?.message ?? error) };
+  }
+}
+
+function readDestinationCatalog(opsRoot: string, id: string): FeedbackCatalogRead {
+  try {
+    return catalogReadOf(DESTINATION_FEEDBACK_CATALOG, opsFeedbackEntry(opsRoot, id)?.text, id);
+  } catch (error) {
+    // deliberate: an unreadable ops main is its own outcome, never "absent", so no caller rejects on a read failure.
+    return { outcome: "unreadable", catalog: DESTINATION_FEEDBACK_CATALOG, reason: String((error as Error)?.message ?? error) };
+  }
+}
+
+/**
+ * W1-T17653: entry `id` as each feedback catalog this host reads holds it, split into the catalog that holds entry
+ * `homeId` (the public root unless only the destination holds it, as {@link feedbackRecordHome} decides) and the
+ * others. The public catalog is the root's own tree; the destination is read by the ops-main rule, never a new
+ * checkout. A destination that cannot be named or read is an unreadable sibling, never an absent one.
+ */
+export function readFeedbackByCatalog(root: string, homeId: string, id: string): { home: FeedbackCatalogRead; siblings: FeedbackCatalogRead[] } {
+  const named = planDestinationRepository(instanceStateDir());
+  let opsRoot: string | undefined;
+  try {
+    opsRoot = feedbackReadRoots(root, named)[1];
+  } catch (error) {
+    // deliberate: the destination's own read failed; the public catalog still answers and the sibling is unreadable.
+    const unreadable: FeedbackCatalogRead = { outcome: "unreadable", catalog: DESTINATION_FEEDBACK_CATALOG, reason: String((error as Error)?.message ?? error) };
+    return { home: readPublicCatalog(root, id), siblings: [unreadable] };
+  }
+  const publicRead = readPublicCatalog(root, id);
+  if (opsRoot === undefined) return { home: publicRead, siblings: [] };
+  const opsRead = readDestinationCatalog(opsRoot, id);
+  let homeIsPublic = existsSync(feedbackEntryPath(root, homeId));
+  if (!homeIsPublic) {
+    try {
+      homeIsPublic = opsFeedbackEntry(opsRoot, homeId) === undefined;
+    } catch {
+      // deliberate: the destination is unreadable, so its own read above already says so; the entry stays there.
+      homeIsPublic = false;
+    }
+  }
+  return homeIsPublic ? { home: publicRead, siblings: [opsRead] } : { home: opsRead, siblings: [publicRead] };
+}
+
 /** W1-T14617: whether any feedback root holds entry `id`: the public file, or the destination by the ops-main rule. */
 function feedbackHeld(root: string, id: string): boolean {
   const [publicRoot, opsRoot] = hostFeedbackRoots(root);
