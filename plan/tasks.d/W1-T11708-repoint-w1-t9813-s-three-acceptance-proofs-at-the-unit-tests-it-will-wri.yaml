@@ -14,11 +14,11 @@
     - plan/tasks.yaml
   acceptance:
     - claim: "W1-T9813's first acceptance proof is a unit test proof naming its stop-after-latch test title"
-      proof: "grep: proof: 'unit test: W1-T9813: a stop after the latch closes the latch drain in plan/tasks.yaml"
+      proof: "grep: W1-T9813 in plan/tasks.yaml.*proof: 'unit test: W1-T9813: a stop after the latch closes the latch drain in plan/tasks.yaml"
     - claim: "W1-T9813 declares its test under test/daemon/ instead of directly under test/"
-      proof: "grep: test/daemon/an-abandoned-restart-closes-its-latch-drain.test.ts in plan/tasks.yaml"
+      proof: "grep: W1-T9813 in plan/tasks.yaml.*test/daemon/an-abandoned-restart-closes-its-latch-drain.test.ts in plan/tasks.yaml"
     - claim: "W1-T9813 no longer carries a grep proof at the test file it has not yet written"
-      proof: "grep: -c 'grep: test(' in plan/tasks.yaml"
+      proof: "grep: W1-T9813 in plan/tasks.yaml.*-c 'grep: test(' in plan/tasks.yaml"
   origin: "architect"
   rationale: >-
     From the 2026-11-08 proposal on proof-debt:W1-T9813, ratified via rmd approve:
