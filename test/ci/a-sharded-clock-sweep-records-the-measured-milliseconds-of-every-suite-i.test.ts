@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 
+// @ts-ignore executable sweep module has no declaration file.
 import { main, SWEEP_SHIFT_DAYS } from "#scripts/clock-sweep.mjs";
 
 function measuredShard(durations: number[]) {
