@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { GENERIC_EXIT_CODE, RmdError } from "./errors.js";
 import { tryEscalate, type EscalateDeps, type Escalation } from "./escalate.js";
 import { GIT_FETCH_KILL_GRACE_MS } from "./git-fetch-retry.js";
+import { classifyGrepZeroHit } from "./grep-zero-cause.js";
 import { hostWorktreeGitAsync } from "./worktree-git.js";
 import { openPrsRestArgs, prFilesRestArgs, type RestPullRow } from "./open-prs-rest.js";
 import { runnerConfigDigest } from "./dispatch-repair.js";
@@ -20,6 +21,7 @@ import {
   acceptanceBlockDiagnostics,
   bodyProofsAgainstRecord,
   extractTaskTrailerId,
+  grepProofCanOnlyCertifyComments,
   parseAcceptanceBlock,
   parseWhitelistedProof,
   type SuiteRegistryTarget,
@@ -355,7 +357,7 @@ export function recordRefusedPrOpen(
     });
     return null;
   }
-  const commentOnlyNote = commentOnlyStaleGrep(err) === undefined ? "" :
+  const commentOnlyNote = at.proofCorrection?.commentOnly !== true ? "" :
     `\n\nEvery line the proof matched at head is a comment, and no non-comment line was found: none of ${at.taskId}'s ` +
     "declared files that this branch changed holds a non-comment line for the same pattern that fails at the merge base " +
     `and passes at head (W1-T17680${at.proofCorrection?.outcome ? `, ${at.proofCorrection.outcome}` : ""}).`;
@@ -479,10 +481,14 @@ export async function proposeStaleProofReplacement(
   target?: SuiteRegistryTarget,
 ): Promise<StaleProofCorrection | undefined> {
   if (err.refusalClass !== "stale-proof" || isTestOnlyDiff(at.declaredFiles) || isTestOnlyDiff(at.changedFiles)) return undefined;
-  const commentOnly = commentOnlyStaleGrep(err);
+  const headCommentOnly = commentOnlyStaleGrep(err);
   const base = await gitAt(repoRoot, ["merge-base", baseRef, "HEAD"]);
   const mergeBase = base.status === 0 ? base.stdout.trim() : "";
-  if (!mergeBase) return { outcome: "unreadable", candidates: [], ...(commentOnly ? { commentOnly: true as const } : {}) };
+  if (!mergeBase) return { outcome: "unreadable", candidates: [], ...(headCommentOnly ? { commentOnly: true as const } : {}) };
+  const baseHolds = headCommentOnly && (await baseMatchKind(headCommentOnly, repoRoot, mergeBase));
+  if (baseHolds === "unreadable") return { outcome: "unreadable", candidates: [], commentOnly: true };
+  // A code match at the merge base means the proof was stale for a real reason: it escalates like any other stale proof.
+  const commentOnly = baseHolds === "code" ? undefined : headCommentOnly;
   if (commentOnly) return proposeCommentOnlyReplacement(commentOnly, at, repoRoot, mergeBase, runProofAsync, target);
   const titles = new Set<string>();
   for (const file of (at.declaredFiles ?? []).filter((f) => TEST_FILE.test(f))) {
@@ -518,6 +524,25 @@ export function commentOnlyStaleGrep(err: PrOpenRefusedError): { pattern: string
   const w = parseWhitelistedProof(refused.proof.trim());
   if (w === null || !isHouseGrep(w)) return undefined;
   return { pattern: w.args[2]!, path: w.args[3]! };
+}
+
+/**
+ * What the refused `grep:` proof matches at the merge base. `rmd check-proof` reports a comment-only head match before it
+ * compares against base, so a build that moved the code and left a pointer comment reads the same as one whose proof only
+ * ever matched comments. `code` is the first case. A file or match missing at base is `no-code`; a git failure is `unreadable`.
+ */
+async function baseMatchKind(
+  { pattern, path }: { pattern: string; path: string },
+  repoRoot: string,
+  mergeBase: string,
+): Promise<"code" | "no-code" | "unreadable"> {
+  const listed = await gitAt(repoRoot, ["ls-tree", "--name-only", mergeBase, "--", path]);
+  if (listed.status !== 0) return "unreadable";
+  if (listed.stdout.trim() === "") return "no-code";
+  const blob = await gitAt(repoRoot, ["show", `${mergeBase}:${path}`]);
+  if (blob.status !== 0) return "unreadable";
+  if (classifyGrepZeroHit(pattern, blob.stdout) !== "matched") return "no-code";
+  return grepProofCanOnlyCertifyComments(pattern, path, blob.stdout) ? "no-code" : "code";
 }
 
 const isHouseGrep = (w: NonNullable<ReturnType<typeof parseWhitelistedProof>>): boolean =>

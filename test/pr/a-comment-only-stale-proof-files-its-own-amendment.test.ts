@@ -35,7 +35,7 @@ const COMMENT_ONLY_OUTPUT = `hits:       1\nverdict:    pass\n${COMMENT_ONLY_DIS
 type Row = Record<string, unknown>;
 
 /** A checkout whose origin/main holds `base`, and whose HEAD adds `head` on top. */
-function history(t: TestContext, head: Record<string, string>): { dir: string; mergeBase: string } {
+function history(t: TestContext, head: Record<string, string>, basePlan = `# ${TASK_ID} moved to the ops catalog\n`): { dir: string; mergeBase: string } {
   const repo = gitRepo({ kind: "comment-only-stale-proof", scope: t });
   const write = (files: Record<string, string>) => {
     for (const [rel, content] of Object.entries(files)) {
@@ -46,7 +46,7 @@ function history(t: TestContext, head: Record<string, string>): { dir: string; m
     repo.git("commit", "-q", "-m", "fixture");
   };
   // The base's only match is core's pointer comment, as for the 12-21 pages.
-  write({ "plan/tasks.yaml": `# ${TASK_ID} moved to the ops catalog\n`, "src/feature.ts": "export const READY = false;\n" });
+  write({ "plan/tasks.yaml": basePlan, "src/feature.ts": "export const READY = false;\n" });
   const mergeBase = repo.git("rev-parse", "HEAD").trim();
   repo.git("update-ref", "refs/remotes/origin/main", mergeBase);
   write(head);
@@ -175,6 +175,25 @@ test("W1-T17680 invariant: a non-comment stale proof still escalates", async (t)
   assert.ok(rows.some((r) => r.step === "pr.open_refused.escalated"));
   assert.ok(!rows.some((r) => r.extra?.comment_only === true));
 
+  // The build moved the code and left a pointer comment. check-proof grades the head match comment-only before it reads
+  // base, but base holds the pattern on a code line, so this is not a comment-only proof and it still pages.
+  const moved = history(t, {
+    "plan/tasks.yaml": `# ${TASK_ID} moved to src/feature.ts\n`,
+    "src/feature.ts": `export const READY = true;\nexport const TASK = "${TASK_ID}";\n`,
+  }, `- id: ${TASK_ID}\n`);
+  const graded = await prOpen.defaultProofRunnerAsync(STALE_PROOF, moved.mergeBase, moved.dir);
+  assert.ok(graded.stdout?.includes(COMMENT_ONLY_DISCRIMINATION_LINE), "check-proof reports the moved code as comment-only");
+  const movedRefusal = refusal(graded.stdout!);
+  const movedCorrection = await prOpen.proposeStaleProofReplacement(movedRefusal, AT, moved.dir, realRunner().run);
+  assert.equal(movedCorrection?.commentOnly, undefined);
+  assert.equal(movedCorrection?.proposedProof, undefined);
+  const movedRows: Array<{ step: string; extra?: Row }> = [];
+  const movedRaised: Array<{ title: string; body: string }> = [];
+  prOpen.recordRefusedPrOpen(movedRefusal, { ...AT, proofCorrection: movedCorrection }, (step, extra) => movedRows.push({ step, extra }), escalation(movedRaised));
+  assert.equal(movedRaised.length, 1, "a non-comment match at the merge base still pages");
+  assert.doesNotMatch(movedRaised[0]!.body, /no non-comment line was found/);
+  assert.ok(!movedRows.some((r) => r.extra?.comment_only === true));
+
   // A comment-only refusal whose correction was not derived as comment-only (an older caller) escalates too.
   const legacy: Array<{ title: string; body: string }> = [];
   prOpen.recordRefusedPrOpen(refusal(), { ...AT, proofCorrection: { outcome: "proposed", proposedProof: "unit test: x", candidates: ["x"] } },
@@ -249,4 +268,15 @@ test("W1-T17680: a verified replacement the pass cannot write pages instead of s
   const red = await sweepRaises(SHARD, { ok: false, failures: [{ check: "lint-plan", firstLine: "lint-plan: refused" }], unreadable: [] });
   assert.equal(red.length, 1);
   assert.match(red[0]!, /lint-plan: refused/);
+});
+
+test("W1-T17680: a refused path missing at the merge base is still a comment-only proof", async (t) => {
+  const { dir } = history(t, {
+    "docs/note.yaml": `# ${TASK_ID}\n`,
+    "src/feature.ts": `export const READY = true;\nexport const TASK = "${TASK_ID}";\n`,
+  });
+  const correction = await prOpen.proposeStaleProofReplacement(
+    refusal(COMMENT_ONLY_OUTPUT, `grep: ${TASK_ID} in docs/note.yaml`), AT, dir, realRunner().run);
+  assert.equal(correction?.commentOnly, true);
+  assert.equal(correction?.proposedProof, NEW_PROOF);
 });
