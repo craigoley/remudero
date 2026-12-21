@@ -21054,8 +21054,9 @@ export interface SweepDeps {
   detachBaseProbe?: boolean;
   /** W1-T17608: the refresh-before-review ask (W1-T17021/W1-T17037) put when the sweep first records a head
    *  review-eligible, on the context `rmd review` builds (src/cli/commands/review.ts refreshHeadAtEligibility). Absent,
-   *  the ask is put only by `rmd review` once a reviewer slot opens, as before. */
-  refreshHeadAtEligibility?: (pr: OpenPrView) => Promise<BeforeReviewRefresh>;
+   *  the ask is put only by `rmd review` once a reviewer slot opens, as before. It is handed the pass's own ledger read,
+   *  so a daemon-loop pass never scans the ledger again for it. */
+  refreshHeadAtEligibility?: (pr: OpenPrView, ledger: ReadonlyArray<Record<string, unknown>>) => Promise<BeforeReviewRefresh>;
   /** W1-T5491: the light pass owns this review promise and releases its reservation on settlement. The daemon's
    *  full pass sets it too: it then waits for each review's disposition row, never for the review, and pulls the next. */
   detachReviewWait?: (work: Promise<void>) => void;
@@ -39406,7 +39407,7 @@ export async function startEligibilityRefreshes(prs: readonly OpenPrView[], deps
     if (eligibilityRefreshes.get(pr.prUrl)?.headSha === pr.headSha || !eligibilityRefreshDue(pr, policy, now, lines, outcomes)) continue;
     const entry: { headSha: string; ruling?: BeforeReviewRefresh } = { headSha: pr.headSha };
     eligibilityRefreshes.set(pr.prUrl, entry);
-    const work = Promise.resolve().then(() => ask(pr)).then((ruling) => { entry.ruling = ruling; }, (error: unknown) => {
+    const work = Promise.resolve().then(() => ask(pr, lines)).then((ruling) => { entry.ruling = ruling; }, (error: unknown) => {
       entry.ruling = { outcome: "unread", why: String((error as Error)?.message ?? error) };
     });
     detachSweepAction(work, { actionKind: "light-pass-action", taskId: pr.taskId ?? `PR-${pr.prNumber}` });

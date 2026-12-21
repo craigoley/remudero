@@ -105,12 +105,13 @@ function instance(t: TestContext) {
 
 /** The ask the production sweep effects hand the light pass (src/cli/commands/sweep.ts), over this instance. */
 function productionAsk(root: string, ledgerPath: string, asked: string[], over: Partial<Parameters<typeof refreshHeadAtEligibility>[2]> = {}) {
-  return (pr: OpenPrView) => {
+  return (pr: OpenPrView, ledger: ReadonlyArray<Record<string, unknown>>) => {
     asked.push(`${pr.prNumber}@${pr.headSha}`);
     // The ask runs detached from the pass, so its own containment is scoped here, around the stubbed gh it writes through.
     return withLiveWritesAllowed(() => refreshHeadAtEligibility(host, { prUrl: pr.prUrl, prNumber: pr.prNumber, headSha: pr.headSha, headRefName: pr.headRefName!,
       isDraft: pr.isDraft, taskId: pr.taskId! }, { owner: OWNER, repo: REPO, ledgerPath, runId: "SWEEP-T17608", configRoot: root,
-      subjectRepoDir: REPO_ROOT, findTask: async () => ({ outcome: "absent" }), ...over }));
+      subjectRepoDir: REPO_ROOT, findTask: async () => ({ outcome: "absent" }), ...over,
+      reviewLedger: over.reviewLedger ?? ledger }));
   };
 }
 
@@ -204,7 +205,7 @@ test("W1-T17608 criterion 2: the sweep-time ask and rmd review's ask put the sam
       const { root, ledgerPath, rows } = instance(t);
       let ctx: BeforeReviewRefreshContext | undefined;
       const ruling = await withGhShim(routes(world), () => withLiveWritesAllowed(() => productionAsk(root, ledgerPath, [], {
-        refreshBeforeReview: (given) => { ctx = given; return arm.refreshHeadBeforeReview(given); } })(view())));
+        refreshBeforeReview: (given) => { ctx = given; return arm.refreshHeadBeforeReview(given); } })(view(), rows())));
       return { ruling, ctx: ctx!, rows: updated(rows()) };
     })();
     const atReview = await (async () => {
@@ -315,7 +316,7 @@ test("W1-T17608: an ask that throws reads unread, names why, and records the thr
   const { root, ledgerPath } = instance(t);
   const logged: string[] = [];
   t.mock.method(console, "error", (line: string) => { logged.push(line); });
-  const ruling = await productionAsk(root, ledgerPath, [], { refreshBeforeReview: async () => { throw new Error("ask exploded"); } })(view());
+  const ruling = await productionAsk(root, ledgerPath, [], { refreshBeforeReview: async () => { throw new Error("ask exploded"); } })(view(), []);
   assert.deepEqual(ruling, { outcome: "unread", why: "ask exploded" });
   assert.equal(logged.filter((line) => line.includes("ask threw") && line.includes("ask exploded")).length, 1, "the throw is recorded");
 });

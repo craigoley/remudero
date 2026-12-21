@@ -209,7 +209,9 @@ export async function refreshHeadAtEligibility(host: Pick<ReviewCommandHost, "fi
   prUrl: string; prNumber: number; headSha: string; headRefName: string; isDraft?: boolean; taskId: string;
 }, at: { owner: string; repo: string; ledgerPath: string; runId: string; configRoot: string; subjectRepoDir: string;
   refreshBeforeReview?: typeof refreshHeadBeforeReview; findTask?: (taskId: string) => Promise<TaskLookupResult>;
-  fetchPendingStatus?: GhApiFetcher; taskLookup?: TaskLookupOptions; readLedger?: (path: string) => ReadonlyArray<Record<string, unknown>>;
+  fetchPendingStatus?: GhApiFetcher; taskLookup?: TaskLookupOptions;
+  /** The calling pass's own ledger read: this ask scans no ledger itself (W1-T12753 daemon-loop census). */
+  reviewLedger: ReadonlyArray<Record<string, unknown>>;
   appendLine?: (path: string, row: Record<string, unknown>) => void }): Promise<BeforeReviewRefresh> {
   const reviewKey = reviewLedgerKeyFor(pr.taskId, pr.prNumber);
   const append = at.appendLine ?? appendLedger;
@@ -222,7 +224,7 @@ export async function refreshHeadAtEligibility(host: Pick<ReviewCommandHost, "fi
     if (found.outcome === "unreadable") return { outcome: "unread", why: `task catalog unreadable (${found.reason})` };
     const ctx = beforeReviewRefreshContext({ owner: at.owner, repo: at.repo, prUrl: pr.prUrl, reviewKey, headSha: pr.headSha,
       headRefName: pr.headRefName, isDraft: pr.isDraft === true, ledgerPath: at.ledgerPath, log, runId: at.runId,
-      reviewLedger: (at.readLedger ?? readLedgerLines)(at.ledgerPath), fetchPendingStatus: at.fetchPendingStatus,
+      reviewLedger: at.reviewLedger, fetchPendingStatus: at.fetchPendingStatus,
       readHeadWrite: () => headWriteInFlight({ inflightDir: join(at.configRoot, "state", "inflight"), owner: at.owner, repo: at.repo,
         headRefName: pr.headRefName, claimKey: host.fixBranchClaimKey?.bind(host) }),
       opsRecord: found.outcome === "found" && found.catalog === "ops" ? found : undefined,
