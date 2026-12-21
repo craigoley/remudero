@@ -1,8 +1,23 @@
 # Historical now-view failure cause comparison
 
-Cause comparison conclusion: The two repairs explain only part of the observed history. Of 33,448 distinct failure rows across the available evidence, 3,254 match the strict foreign-dependency parse failure and 30,194 are unmatched by either cause. The malformed question-store match count is zero and the overlap is zero. The specific 25-row population remains unidentified, so its counts and conclusion are unknown.
+Cause comparison conclusion: The two repairs explain part of the available November evidence. Of 33,448 distinct failure rows, 3,254 match the strict foreign-dependency parse failure, 0 match the malformed question-store failure, 0 match both, and 30,194 are unmatched. The corresponding counts and whether the two repairs explain the original October set of 25 remain unknown.
 
-## Evidence and row accounting
+## The original 25 rows
+
+The [original scout filing](https://github.com/craigoley/remudero/blob/c8c24a64ef0e4d11da7bdccceb60efebe9c84761/plan/tasks.d/W1-T9519-scout-read-model-now-view-failed.yaml#L19-L22)
+records 10 failures in the older half of its trailing seven days and 15 in the
+newer half. The [filing PR](https://github.com/craigoley/remudero/pull/11778)
+opened on October 14, 2026. The [scout implementation at filing](https://github.com/craigoley/remudero/blob/c8c24a64ef0e4d11da7bdccceb60efebe9c84761/src/lib/scout-gardener.ts#L120-L141)
+uses the scan time to set the cutoff and midpoint. The filing preserves the
+counts. The scan timestamp, row IDs, and error strings are absent from it.
+
+Original rows available for comparison: **0 of 25**. Both available extracts
+begin in November. A host extract of `read_model.now_view_failed` for the
+scout's original October window, with the scan cutoff, individual timestamps
+and exact `error` values, would let the row accounting reconcile against the
+scout's 10 and 15 counts.
+
+## November evidence and row accounting
 
 The supplied host extract selects `read_model.now_view_failed` from
 `2026-11-21T02:37:50.617Z` inclusive to `2026-12-21T02:37:50.617Z` exclusive.
@@ -16,8 +31,8 @@ The [earlier forensic inventory](../../docs/forensics/now-view-failed-episodes.m
 lists each row by timestamp with a key for its verbatim error. Its 30,194
 `oleyarcade` timestamps match the extract one for one. Its additional 3,254
 `ops` timestamps all precede the extract's start. The combined count includes
-each row once. Neither source identifies a set of 25. Counts below describe
-the observed rows and count repeated emissions as rows.
+each row once. Counts below describe the observed November rows and count
+repeated emissions as rows.
 
 | Error key | Instance | Serve run | First and last row (UTC) | Rows | Disposition for every row |
 | --- | --- | --- | --- | ---: | --- |
@@ -46,24 +61,29 @@ cannot read plan file (/home/node/rmd-instances/oleyarcade/repos/oley-arcade/pla
   [W1-T13826 criteria 1–3](../../test/serve-reads-an-instance-plan-whose-other-repository-tasks-name-unseen-dependencies.test.ts#L24)
   recreate the `ops` case with the E1 task and dependency IDs, show the strict
   rejection, and verify both readers retain the foreign dependency while still
-  rejecting an unresolved own-repository dependency.
-- **Malformed question store.** [PR #8273](https://github.com/craigoley/remudero/pull/8273)
-  introduced the tolerant [`plan/questions.ndjson` reader](../../src/lib/now-decisions.ts#L186).
-  [PR #19873](https://github.com/craigoley/remudero/pull/19873) adds a skipped-line
-  count and uses it to mark the now view's `task-questions` source partial.
-  The [reader regression](../../test/now-decisions.test.ts#L105) verifies a torn
-  line leaves the valid question readable. [W1-T13940 criterion 3](../../test/plan/an-answer-posted-through-the-console-releases-the-held-task.test.ts#L685)
-  verifies a torn line leaves the view available with a partial source and a
-  lower-bound Inbox count. The source reports `the question store has 1 malformed line(s)`
-  for one skipped line. This is source status, and the observed errors record
-  a dependency-validation failure or an unsuccessful `stat` of `plan/tasks.yaml`.
-- **Unmatched plan access error.** [`readMergedPlan`](../../src/lib/plan.ts#L1413)
+  rejecting an unresolved own-repository dependency. The [scout repair branch](https://github.com/craigoley/remudero/blob/4d002893ea5f424598942dd77185466d1c49a7ca/src/lib/now-view.ts#L1178-L1185)
+  also tried the target-aware reader after a strict shared-plan parse threw.
+- **Malformed question store.** A syntactically valid JSON `null` entry can
+  reach [question projection](../../src/lib/now-decisions.ts#L99). Calling that
+  function with the entry reproduces `Cannot read properties of null (reading 'question')`.
+  The [scout repair branch](https://github.com/craigoley/remudero/blob/4d002893ea5f424598942dd77185466d1c49a7ca/src/lib/now-view.ts#L1369-L1381)
+  validates the parsed records before projection and counts rejected entries.
+  Its [regression fixture](https://github.com/craigoley/remudero/blob/4d002893ea5f424598942dd77185466d1c49a7ca/test/scout-read-model-now-view-failed.test.ts#L13-L72)
+  supplies `null` and other invalid entries alongside valid questions. It
+  asserts that the view keeps the open question, marks the source partial,
+  and emits no failure. [PR #21139 closed without merging](https://github.com/craigoley/remudero/pull/21139#issuecomment-7240382557).
+  On main, [PR #19873](https://github.com/craigoley/remudero/pull/19873) covers
+  syntactically invalid JSON. Its [reader test](../../test/now-decisions.test.ts#L105)
+  and [Inbox test](../../test/plan/an-answer-posted-through-the-console-releases-the-held-task.test.ts#L685)
+  cover skipping a torn line and reporting a partial source with a lower-bound
+  count. Both observed November errors arise in plan reading or validation.
+- **Unmatched plan access error.** [`readMergedPlan`](../../src/lib/plan.ts#L1425)
   wraps a monolith read failure in the E2 message before YAML parsing or
   dependency validation. The error establishes that the plan path could not be
   found at that read. The records lack evidence about the underlying checkout
   or mount. [PR #20600](https://github.com/craigoley/remudero/pull/20600) adds
   failure classification, retry backoff, duplicate suppression and recovery
-  logging. Its [regression coverage](../../test/serve-backs-off-an-instance-it-cannot-read.test.ts#L95)
+  logging. Its [regression coverage](../../test/serve-backs-off-an-instance-it-cannot-read.test.ts#L103)
   exercises unreadable-plan classification and retry behavior. The earlier
   inventory places both groups before that merge. The supplied extract selects
   only failures, so it cannot verify deployment or recovery.
