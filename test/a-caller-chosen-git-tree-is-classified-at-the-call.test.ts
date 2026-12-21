@@ -74,7 +74,7 @@ const RECORDS: readonly CallerRecord[] = [
   },
   {
     file: "src/lib/paired-trial.ts", helper: "gitProbe", via: ["sealedPairedAttemptDispatcher", "probeSealedIsolation"],
-    callers: ["src/cli/commands/run-task-verb.ts", "src/lib/replay-harness.ts", "src/lib/skill-eval-command.ts", "src/run-task.ts"],
+    callers: ["src/cli/commands/run-task-verb.ts", "src/lib/model-trial-builds.ts", "src/lib/replay-harness.ts", "src/lib/skill-eval-command.ts", "src/run-task.ts"],
     tree: "WORKTREE: the worker's sealed attempt tree and its fleet clone at <root>/repos/<repo>; golden replay cuts the attempt at the recorded base SHA",
     decision: "leaf",
   },
