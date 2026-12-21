@@ -142,7 +142,7 @@ export function parseModelTrials(source: string): ModelTrial[] {
     const bad = !/^[a-z0-9][a-z0-9.-]*$/.test(text(trial.id) ?? "") ? "id"
       : seen.has(trial.id) ? "id (already registered)"
       : !text(trial.capability) ? "capability"
-      : !text(baseline?.modelId) || !text(candidate?.modelId) ? "arms"
+      : ARMS.some((arm) => !text(record(record(trial.arms)[arm]).modelId)) ? "arms"
       : baseline!.modelId === candidate!.modelId && baseline!.effort === candidate!.effort ? "arms (identical)"
       : !routingDayValid(trial.startedOn) ? "startedOn"
       : !between(d.nonInferiorityMargin, 0, 1) ? "decision.nonInferiorityMargin"
@@ -221,7 +221,7 @@ export function routeModelTrial(spawn: ModelTrialSpawn): { model: string; effort
       const latest = readModelTrialResult(spawn.stateDir, trial.id);
       const stage = latest?.stage ?? "safety";
       if (latest === undefined || latest.status === "running" ? today > trial.decision.stopOn : latest.winner === null) continue;
-      const drawn = !latest?.winner;
+      const drawn = latest === undefined || latest.winner === null;
       const entered: EnteredTask = latest?.winner ? { arm: latest.winner, stage, probability: 1 } : enteredArm(spawn.stateDir, trial.id, task, stage);
       const { modelId, effort } = trial.arms[entered.arm];
       return { model: modelId, ...(effort === undefined ? {} : { effort }), assignment: { id: trial.id, ...entered, assignedModel: modelId, drawn } };
