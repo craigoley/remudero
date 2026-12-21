@@ -1,16 +1,16 @@
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, relative } from "node:path";
 import { stringify } from "yaml";
-import { systemClock, type Clock } from "./clock.js";
+import { clockFromMillisFn, systemClock, type Clock } from "./clock.js";
 import { acquireDrainLock, DrainLockError } from "./drain-lock.js";
 import { isRecyclePauseDetail } from "./fleet-control.js";
 import { writeAtomic } from "./fs-race-safe.js";
 import { efficiencyReceipts } from "./garden-registry.js";
 import { GARDEN_LEDGER_BUCKET_MS as HOUR_MS, landedPrUrl, prepareGardenTaskIds, recordGardenMintTimeout, releaseGardenTaskIds, type GardenTaskIdMinter, type GardenWorkspacePort } from "./gardener.js";
-import { reportGardenLedgerRead } from "./gardener-runtime.js";
 import { slug as kebabSlug } from "./feedback-docket.js";
 import { median, NEAR_PASSES, SAMPLE_RETENTION_MS, SIGNAL_SIGMAS, theilSen, type Point } from "./host-resource-gardener.js";
 import { ledgerRowsFor } from "./ledger-union.js";
+import { LEDGER_FILENAME } from "./ledger-path.js";
 import { renderRuledShard, type MachineJudgement } from "./machine-filing-judge.js";
 import { costPriority, machineShardLandingRefusal, machineShardLintRefusal, machineShardRisk } from "./machine-filing.js";
 import { loadPlanFromYaml, type Plan, type Task } from "./plan.js";
@@ -59,7 +59,7 @@ const timeOf = (row: Row): number => Date.parse(typeof row.ts === "string" ? row
 const stringOf = (value: unknown): string | undefined => typeof value === "string" && value.length > 0 ? value : undefined;
 const duration = (value: unknown): number => typeof value === "number" && Number.isFinite(value) && value > 0 ? value : 0;
 const hour = (ms: number): number => Math.floor(ms / HOUR_MS) * HOUR_MS;
-const iso = (ms: number): string => new Date(ms).toISOString();
+const iso = (ms: number): string => clockFromMillisFn(() => ms).iso();
 
 function directReading(row: Row, at: number): SourceReading | undefined {
   const step = row.step;
@@ -177,13 +177,12 @@ function fileBytes(path: string): number {
 }
 
 async function readPass(ports: EfficiencyPorts, start: number, recover: boolean) {
-  const liveBytes = fileBytes(join(ports.stateDir, "ledger.ndjson"));
+  const liveBytes = fileBytes(join(ports.stateDir, LEDGER_FILENAME));
   const steps = recover ? [...SOURCE_STEPS, "efficiency.sample", "efficiency.filed"] : SOURCE_STEPS;
   const result = await (ports.rows ?? ledgerRowsFor)(ports.stateDir, { steps, since: iso(start) }, { refuseIncomplete: true });
   // Source sizes account for the live snapshot and compressed archives opened for the keyed query.
   const bytes = liveBytes + result.archivesOpened.reduce((sum, path) => sum + fileBytes(path), 0);
-  reportGardenLedgerRead(ports.stateDir, { ledger_bytes_read: bytes, ledger_rotations_parsed: result.archivesOpened.length });
-  return result;
+  return { result, bytes };
 }
 
 async function measurePass(ports: EfficiencyPorts): Promise<void> {
@@ -196,7 +195,7 @@ async function measurePass(ports: EfficiencyPorts): Promise<void> {
   const persist = () => writeAtomic(statePath, JSON.stringify(state) + "\n");
   const latest = end - HOUR_MS;
   const start = seeded ? latest : state.end;
-  const result = await readPass(ports, start - HOUR_MS, !seeded);
+  const { result, bytes } = await readPass(ports, start - HOUR_MS, !seeded);
   if (!result.ok) {
     ports.log("efficiency.declined", { reason: "ledger read incomplete", unread: result.unread.length, failed: true });
     return;
@@ -244,7 +243,7 @@ async function measurePass(ports: EfficiencyPorts): Promise<void> {
     const minutes = history.samples.at(-1)!.y;
     const signal = sourceSignal(history.samples);
     ports.log("efficiency.sample", { source, waste_minutes: minutes, minutes_per_hour: minutes, since: iso(latest),
-      through: iso(end), steps: history.steps, ...(signal ?? {}) });
+      through: iso(end), steps: history.steps, ledger_bytes_read: bytes, ...(signal ?? {}) });
     if (history.filed === undefined && signal?.sustained) {
       filings.push({ source, origin: `efficiency:${source}`, minutesPerHour: minutes, baseline: signal.baseline, noise: signal.noise,
         steps: history.steps, since: iso(latest), through: iso(end) });
