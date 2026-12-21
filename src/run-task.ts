@@ -417,7 +417,7 @@ import { papercutGardenSpec, papercutToolResolver, readPapercutRepositoryPaths, 
 import { GENERIC_ROUTE_TOOL_BOUNDS, withoutPapercutDeclarations } from "./lib/worker.js";
 import { SCOUT_WINDOW_MS, scoutGardenSpec } from "./lib/scout-gardener.js";
 import { gateGardenSpec, loadGateProbes } from "./lib/gate-gardener.js";
-import { CONFIG_GARDEN_NAME, configCanariesDue, configGardenSpec, mountRecommendationSource, randomisedRecommendationSource, runConfigGarden } from "./lib/config-gardener.js";
+import { CONFIG_GARDEN_NAME, configCanariesDue, configGardenSpec, mountRecommendationSource, randomisedRecommendationSource, readConfigGardenLedgerRows, runConfigGarden } from "./lib/config-gardener.js";
 import { loadTestManifestProbe, refreshTestManifestProposalAsync, testGardenSpec, testManifestProposalPath, type TestProposalFeed } from "./lib/test-gardener.js";
 import { exportGardenSpec } from "./lib/export-gardener.js";
 import { CI_FRICTION_HALF_LIFE_MS, ciFrictionCauseKey, ciFrictionRoundMatchesCause, ciFrictionCostReading, ciFrictionRoundsFromLedger, ciFrictionGardenSpec, readCiFrictionHandFixes, readCiFrictionLedgerRecords, readGateFireRateReport, gitCiFrictionOwnerSearch, readCiFrictionPlanState, readCiFrictionPlanTimeline, renderCiFrictionReplay, replayCiFriction, type CiFrictionGardenSources, type CiFrictionGit } from "./lib/ci-friction-gardener.js";
@@ -514,7 +514,7 @@ export const RUN_BRANCH_UNFILED_RE = /^run-unfiled-\d+$/;
  *  schedule and builds no filed task, and it is not a fleet run either — so it has its own form rather
  *  than borrowing {@link RUN_BRANCH_UNFILED_FORM}, which the sweep treats as a fleet worker's. Only the
  *  registered gardeners match, so an arbitrary `*-garden-*` branch is not admitted. */
-export const GARDEN_NAMES = ["knowledge", "plan", "backlog", "gate", "test", "config", "export", "ci-friction", "selector-shadow", "hot-file", "machine-judge", "host-resource", "flow", "flow-remedy", "fix-lane", "scout", "review-replay", "queue-judge", "redesign"] as const;
+export const GARDEN_NAMES = ["knowledge", "plan", "backlog", "gate", "test", "config", "export", "ci-friction", "selector-shadow", "hot-file", "machine-judge", "host-resource", "flow", "flow-remedy", "fix-lane", "scout", "review-replay", "queue-judge", "redesign", "model-adoption"] as const;
 // Papercuts needs a scratch checkout but publishes only through the shared task-file landing.
 export type GardenName = (typeof GARDEN_NAMES)[number] | "papercuts" | "efficiency";
 export const GARDEN_BRANCH_FORM = "<gardener>-garden-<epochMs>";
@@ -1331,7 +1331,7 @@ import {
 import { routingAbCommand } from "./lib/routing-experiments.js";
 import { attributeAttemptOutcome } from "./lib/attempt-outcome-attribution.js";
 import { recordRoutingExperimentResults } from "./lib/routing-experiment-result.js";
-import { recordModelTrialResults } from "./lib/model-trial.js";
+import { MODEL_TRIAL_RESULT_STEP, recordModelTrialResults } from "./lib/model-trial.js";
 import { recordRoutingPolicyEstimates } from "./lib/routing-policy-estimate.js";
 import { cashInvoiceAccounts, costExportDigest, newestCostExportAsync, readCashInvoiceReceipts, readCashInvoiceReceiptsAsync, reconcileCashInvoice, recordCashInvoiceFailure,
   recordCashInvoiceVerdicts, type CashInvoiceReconciliation, type CostExportSource } from "./lib/cash-invoice-reconcile.js";
@@ -1424,6 +1424,7 @@ import { mineVerdictRows, verdictCalibrationReport, VERDICT_OUTCOME_STEP, type U
 import { mineAutonomyLedgerLines, parseTrailerMerges, zeroTouchMergeRate } from "./lib/autonomy.js";
 import { decideMeasurementCadence, measurementCadenceCheck, ciLearningCadenceCheck, CI_LEARNING_MINT_CEILING, ciLearningHandFixInput, ciLearningLookbackDays, type HandFixInput, type CiLearningCadencePolicy, type CiLearningCadenceRunResult, measurementCadenceMarkerPath, ciLearningRecordVerdict, ciLearningShardYaml, fileCiLearningShards, mintCiLearningFromPlan, readMeasurementCadenceMarker, recordCiLearningAttempt, recordCiLearningCadenceFire, recordMeasurementCadenceFire, readMeasurementCadenceCompletions, createWipeTestEvidenceReader, wipeTestSlotDraw, recordWipeTestCadenceFire, scheduleWipeTestAblation, renderVerbCensusDigestLine, priorVerifyHumanAgeBandKeys, parkedVerifyHumanCandidateTasks, planTaskLanded, verifyHumanFilingHistories, type VerifyHumanOpsRecords, runMeasurementCadenceReportAsync, runVerbCensus, verifyHumanCadence, wipeTestCadenceCheck, wipeTestCadenceMarkerPath, type MeasurementCadenceDecision, buildPlanReconcileCadenceInput, type CreditedMergedIds, type PlanReconcileHeld, type PlanReconcileCadenceOpts, type PlanReconcileCadenceInputOptions, type MeasurementCadenceReportOpts, type MeasurementCadenceRunResult, type VerifyHumanCadenceResult, type WipeTestCadenceDecision, type WipeTestCadencePolicy, type WipeTestCadenceRunResult } from "./lib/measurement-cadence.js";
 import { buildModelReleaseWatch } from "./lib/claude-release-watch.js";
+import { modelAdoptionGardenSpec, probeServedModel } from "./lib/model-adoption-gardener.js";
 import {
   routedModelIdsFromCheckout,
   type SuccessorAlert,
@@ -28501,6 +28502,13 @@ export function buildRegisteredGarden(name: RegisteredGardenName, ctx: GardenBui
           return noPass;
         },
       );
+    }
+    case "model-adoption": {
+      const d = deps("model-adoption");
+      return gardenPass(modelAdoptionGardenSpec(d, {
+        probe: (model) => probeServedModel(model, { repoRoot, spawn: benchmarkNonDispatchSpawn("model-adoption") }),
+        ledgerRows: () => readConfigGardenLedgerRows(stateDir, undefined, [MODEL_TRIAL_RESULT_STEP]),
+      }), d);
     }
     // W1-T4117: an export the adoption scan reported unreferenced twice, and that grep
     // finds named nowhere else, is deleted in a small batch.

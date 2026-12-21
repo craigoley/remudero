@@ -1,6 +1,6 @@
 /** A release ahead of `claude_alias_lead` is served only by its exact id; the aliases move when the lead's line moves. */
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import test from "node:test";
@@ -9,23 +9,29 @@ import { resolveClaudeModelHealth, type ClaudeModelHealthReading } from "#src/li
 import { claudeCandidatesFrom, loadMounts, MountsError, mountsPath, resolveClaudeModelAlias, type CapabilityLadder } from "#src/lib/mounts.js";
 import { createClaudeExecutableCache, spawnWorker, type SpawnWorkerArgs } from "#src/lib/worker.js";
 import { gitWorkTreeAncestor } from "#src/lib/worker-home.js";
+import { withClaudeLead } from "#test/helpers/claude-ladder.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 const NOW = Date.parse("2026-12-21T21:00:00.000Z");
-const TABLE_TEXT = readFileSync(mountsPath(REPO_ROOT), "utf8");
-const TABLE = loadMounts(mountsPath(REPO_ROOT)).capabilities as CapabilityLadder;
 const PAIRS = [
   { alias: "sonnet", capability: "balanced", release: "claude-sonnet-5-6", previous: "claude-sonnet-5-5" },
   { alias: "opus", capability: "frontier", release: "claude-opus-5-6", previous: "claude-opus-5-5" },
 ];
+/** The committed table with each release on trial ahead of its lead, whichever model leads the committed one. */
+const TABLE_TEXT = PAIRS.reduce((text, { capability, release, previous }) => withClaudeLead(text, capability, previous, [release]),
+  readFileSync(mountsPath(REPO_ROOT), "utf8"));
+const TABLE = parsedTable(TABLE_TEXT);
 const reading = (degradedModels: string[], source: ClaudeModelHealthReading["source"] = "fresh"): ClaudeModelHealthReading =>
   ({ degradedModels, source, observedAtMs: NOW });
 
 function tableWith(edit: (text: string) => string): CapabilityLadder {
+  const text = edit(TABLE_TEXT);
+  assert.notEqual(text, TABLE_TEXT, "the positive control: the edit found its line");
+  return parsedTable(text);
+}
+function parsedTable(text: string): CapabilityLadder {
   const dir = mkdtempSync(join(tmpdir(), "rmd-alias-lead-"));
   try {
-    const text = edit(TABLE_TEXT);
-    assert.notEqual(text, TABLE_TEXT, "the positive control: the edit found its line");
     writeFileSync(join(dir, "mounts.yaml"), text);
     return loadMounts(join(dir, "mounts.yaml")).capabilities as CapabilityLadder;
   } finally {
@@ -51,11 +57,10 @@ test("an alias starts at its lead, so an incident on the lead never moves it up 
   for (const { alias, capability, release, previous } of PAIRS) {
     const held = withLead(capability, release);
     assert.equal(resolveClaudeModelAlias(alias, held), release, "promotion is the lead's one line");
-    const lead = TABLE.claudeAliasLead?.[capability] === release ? withLead(capability, previous) : TABLE;
-    assert.equal(resolveClaudeModelAlias(alias, lead), previous);
-    assert.equal(resolveClaudeModelHealth(alias, lead, reading([])).routedModel, previous);
-    const incident = resolveClaudeModelHealth(alias, lead, reading([previous])).routedModel;
-    assert.equal(incident, claudeCandidatesFrom(previous, lead)[1]);
+    assert.equal(resolveClaudeModelAlias(alias, TABLE), previous);
+    assert.equal(resolveClaudeModelHealth(alias, TABLE, reading([])).routedModel, previous);
+    const incident = resolveClaudeModelHealth(alias, TABLE, reading([previous])).routedModel;
+    assert.equal(incident, claudeCandidatesFrom(previous, TABLE)[1]);
     assert.notEqual(incident, release);
   }
 });
@@ -82,6 +87,8 @@ test("a Claude spawn hands the CLI the next candidate, so an unavailable release
   const last = TABLE.claudeCandidates!.balanced!.at(-1)!;
   for (const [model, expected] of [...PAIRS.map(({ release, previous }) => [release, previous] as const), [last, undefined] as const]) {
     const root = mkdtempSync(join(parent, "rmd-claude-next-"));
+    mkdirSync(dirname(mountsPath(root)), { recursive: true });
+    writeFileSync(mountsPath(root), TABLE_TEXT);
     let options: { model?: string; fallbackModel?: string } | undefined;
     try {
       const result = await spawnWorker({

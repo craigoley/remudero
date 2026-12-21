@@ -57,6 +57,7 @@ import { experimentArmForTask, routingExperimentFor, ROUTING_EXPERIMENTS, type R
 import { recordRoutingPolicyEstimates, routingPolicyFloor, ROUTING_POLICY_ESTIMATE_STEP, type RoutingPolicyEstimate } from "#src/lib/routing-policy-estimate.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import { ROUTING_DRAW_METHOD } from "#src/lib/worker-provider.js";
+import { withClaudeLead } from "#test/helpers/claude-ladder.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 type Row = Record<string, unknown>;
@@ -707,9 +708,10 @@ test("W1-T12143 criterion 4: a routing.policy.estimate cell the producer leaves 
 
 // ── Round 1 (review 6010388498): each finding reproduced on the production path ──────────────────────────────
 
-/** The production mounts table, copied into `h`'s repo, and as the loader reads it. */
+/** The production mounts table, copied into `h`'s repo with the experiments' own Claude arms leading, and as the loader reads it. */
 function productionTable(h: ReturnType<typeof harness>) {
-  const text = readFileSync(join(REPO_ROOT, MOUNTS), "utf8");
+  const text = withClaudeLead(withClaudeLead(readFileSync(join(REPO_ROOT, MOUNTS), "utf8"), "economy", "claude-haiku-5-5"),
+    "balanced", "claude-sonnet-5-5");
   writeFileSync(join(h.root, MOUNTS), text);
   return { text, mounts: loadMounts(join(h.root, MOUNTS)) };
 }

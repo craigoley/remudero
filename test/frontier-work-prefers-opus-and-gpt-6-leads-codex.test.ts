@@ -277,14 +277,15 @@ async function spawnFrontier(root: string, claudeUsed: number, model = "opus") {
   return { result, assignments, claudeModel, codexSpawned };
 }
 
-test("an opus lane with Claude headroom runs on claude-opus-5-5 and its assignment names the preference", async () => {
+test("an opus lane with Claude headroom runs on the frontier lead and its assignment names the preference", async () => {
   const root = workerFixtureRoot("rmd-frontier-claude-");
   try {
-    for (const model of ["opus", "claude-opus-5-5"]) {
+    const lead = resolveClaudeModelAlias("opus", loadMounts(mountsPath(REPO_ROOT)).capabilities);
+    for (const model of ["opus", lead]) {
       const run = await spawnFrontier(root, 80, model);
       assert.equal(run.codexSpawned, 0, "Codex has 95% headroom and still must not take frontier work");
       assert.equal(run.result.provider, "claude");
-      assert.equal(run.claudeModel, "claude-opus-5-5");
+      assert.equal(run.claudeModel, lead);
       const assignment = run.assignments.at(-1);
       assert.equal(assignment?.selected.provider, "claude");
       assert.deepEqual(assignment?.routing.capabilityPreference, { capability: "frontier", provider: "claude" });

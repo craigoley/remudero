@@ -32,6 +32,7 @@ import {
   type WorkerSelectionAssignment,
 } from "../src/lib/worker.js";
 import { gitWorkTreeAncestor } from "../src/lib/worker-home.js";
+import { withClaudeLead } from "#test/helpers/claude-ladder.js";
 
 // W1-T5535: the fix lane's auction learns from whether an arm's fix rounds COMMIT. Measured over
 // 2026-09-26..10-03, codex/gpt-6.1-sol was refused on 23 of 37 rounds and claude-opus-5-5 on 1 of 8.
@@ -294,7 +295,7 @@ function mountWithoutBalancedPreference(root: string): void {
   const table = readFileSync(join(REPO_ROOT, ".remudero", "mounts.yaml"), "utf8");
   assert.ok(table.includes("    balanced: codex\n"), "the committed table carries the W1-T14297 row stripped here");
   mkdirSync(join(root, ".remudero"), { recursive: true });
-  writeFileSync(join(root, ".remudero", "mounts.yaml"), table.replace("    balanced: codex\n", ""));
+  writeFileSync(join(root, ".remudero", "mounts.yaml"), withClaudeLead(table.replace("    balanced: codex\n", ""), "balanced", "claude-sonnet-5-5"));
 }
 
 function fixtureRoot(prefix: string): string {

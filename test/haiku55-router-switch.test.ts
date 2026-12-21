@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { loadMounts, mountsPath } from "../src/lib/mounts.js";
+import { claudeCandidatesFrom, loadMounts, mountsPath } from "../src/lib/mounts.js";
 import { resolveClaudeModelHealth } from "../src/lib/claude-model-health.js";
 import { ROUTING_EXPERIMENTS, routingExperimentFor } from "../src/lib/routing-experiments.js";
 import { openWeightDeploymentReady, selectOpenWeightModel } from "../src/lib/worker-provider.js";
@@ -8,11 +8,11 @@ import { openWeightDeploymentReady, selectOpenWeightModel } from "../src/lib/wor
 const MODEL = "claude-haiku-5-5";
 const table = loadMounts(mountsPath(new URL("..", import.meta.url).pathname)).capabilities!;
 
-test("Haiku 5.5 leads Claude economy with a same-capability legacy fallback and preserves cheap cash ordering", () => {
+test("Haiku 5.5 is an economy candidate with a same-capability legacy fallback and preserves cheap cash ordering", () => {
   assert.equal(table.claude[MODEL], "economy");
-  assert.deepEqual(table.claudeCandidates!.economy, [MODEL, "claude-haiku-4-5-20251001"]);
-  assert.equal(resolveClaudeModelHealth("haiku", table, { source: "fresh", degradedModels: [] }).routedModel, MODEL);
-  assert.equal(resolveClaudeModelHealth("haiku", table, { source: "fresh", degradedModels: [MODEL] }).routedModel,
+  assert.deepEqual(claudeCandidatesFrom(MODEL, table), [MODEL, "claude-haiku-4-5-20251001"]);
+  assert.equal(resolveClaudeModelHealth(MODEL, table, { source: "fresh", degradedModels: [] }).routedModel, MODEL);
+  assert.equal(resolveClaudeModelHealth(MODEL, table, { source: "fresh", degradedModels: [MODEL] }).routedModel,
     "claude-haiku-4-5-20251001");
   assert.equal(resolveClaudeModelHealth("claude-haiku-4-5-20251001", table, { source: "fresh", degradedModels: [] }).routedModel,
     "claude-haiku-4-5-20251001");

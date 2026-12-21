@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
-import { loadMounts, mountsPath, resolveMountForClass, validateMounts, TierInvariantError, MountsError } from "#src/lib/mounts.js";
+import { claudeAliasLeadOf, loadMounts, mountsPath, resolveMountForClass, validateMounts, TierInvariantError, MountsError } from "#src/lib/mounts.js";
 import { DESIGN_RECORD_GLOB_RE, deriveTaskClass, implementRouteClass } from "#src/lib/task-class.js";
 import { resolveRunMounts } from "#src/run-task.js";
 import type { ProviderCapacity } from "#src/lib/worker-provider.js";
@@ -103,10 +103,7 @@ test("the loader refuses a frontier mount pinned to cash", () => {
   const raw = readFileSync(mountsPath(REPO_ROOT), "utf8");
   const root = mkdtempSync(join(tmpdir(), "rmd-subscription-only-"));
   try {
-    const pinned = raw.replace(
-      "retro:       { model: claude-opus-5-5, effort: high, max_turns: 400, context_budget: 180000 }",
-      "retro:       { model: claude-opus-5-5, effort: high, max_turns: 400, context_budget: 180000, provider: cash }",
-    );
+    const pinned = raw.replace(/^( *retro: *\{ model: claude-opus-[^}]*?) \}/m, "$1, provider: cash }");
     assert.notEqual(pinned, raw, "the fixture edit must land");
     writeFileSync(join(root, "pinned.yaml"), pinned);
     assert.throws(() => loadMounts(join(root, "pinned.yaml")), /synthesis\.retro.*subscription-only/);
@@ -196,7 +193,8 @@ test("a blocked auction holds frontier work instead of diverting it to cash or A
 test("a frontier spawn pinned to cash is refused by name", async () => {
   const root = fixtureRoot("rmd-opus-cash-");
   try {
-    const opus = await spawnAs(root, "claude-opus-5-5", { mountProvider: "cash", env: {
+    const lead = claudeAliasLeadOf(loadMounts(mountsPath(REPO_ROOT)).capabilities!, "frontier")!;
+    const opus = await spawnAs(root, lead, { mountProvider: "cash", env: {
       RMD_FOUNDRY_CLAUDE_API_KEY: "test-only", RMD_FOUNDRY_CLAUDE_ENDPOINT: "https://example.test/anthropic",
     } });
     assert.ok(opus.outcome instanceof SubscriptionOnlyRefusedError);

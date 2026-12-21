@@ -13,7 +13,7 @@ import {
   resolveClaudeModelHealth,
   type ClaudeModelHealthReading,
 } from "../src/lib/claude-model-health.js";
-import { loadMounts, MountsError, mountsPath, resolveClaudeModelAlias, type CapabilityLadder } from "../src/lib/mounts.js";
+import { claudeAliasLeadOf, claudeCandidatesFrom, loadMounts, MountsError, mountsPath, resolveClaudeModelAlias, type CapabilityLadder } from "../src/lib/mounts.js";
 import { ProviderCapacityBlockedError, type ProviderCapacity } from "../src/lib/worker-provider.js";
 import { readProviderRoutingStatus } from "../src/lib/provider-routing-status.js";
 import { createClaudeExecutableCache, spawnWorker, workerLedgerFields, type WorkerResult } from "../src/lib/worker.js";
@@ -32,10 +32,22 @@ function workerFixtureRoot(prefix: string): string {
   return mkdtempSync(join(parent, prefix));
 }
 
-function capabilities(): CapabilityLadder {
+function committedCapabilities(): CapabilityLadder {
   const value = loadMounts(mountsPath(REPO_ROOT)).capabilities;
   assert.ok(value);
   return value;
+}
+
+/** The committed ladder with the frontier models the recorded incident is told against, so a later release or retirement does not change it. */
+const INCIDENT_FRONTIER = ["claude-opus-5-5", "claude-opus-5", "claude-opus-4-8", "claude-opus-4-7", "claude-opus-4-6"];
+function capabilities(): CapabilityLadder {
+  const value = committedCapabilities();
+  return {
+    ...value,
+    claude: { ...value.claude, ...Object.fromEntries(INCIDENT_FRONTIER.map((model) => [model, "frontier"])) },
+    claudeCandidates: { ...value.claudeCandidates, frontier: INCIDENT_FRONTIER },
+    claudeAliasLead: { ...value.claudeAliasLead, frontier: INCIDENT_FRONTIER[0]! },
+  };
 }
 
 function reading(degradedModels: string[], source: ClaudeModelHealthReading["source"] = "fresh"): ClaudeModelHealthReading {
@@ -92,15 +104,11 @@ test("a newer explicit incident scope removes recovered models instead of unioni
 
 test("candidate ladders are complete same-capability policy and an explicit pin never upgrades", () => {
   const ladder = capabilities();
-  assert.deepEqual(ladder.claudeCandidates?.frontier, [
-    "claude-opus-5-6",
-    "claude-opus-5-5",
-    "claude-opus-5",
-    "claude-opus-4-8",
-    "claude-opus-4-7",
-    "claude-opus-4-6",
-    "claude-opus-4-5-20251101",
-  ]);
+  const committed = committedCapabilities();
+  for (const [capability, models] of Object.entries(committed.claudeCandidates ?? {})) {
+    assert.deepEqual(models.filter((model) => committed.claude[model] !== capability), [], `every ${capability} candidate is declared ${capability}`);
+    assert.ok(models.includes(claudeAliasLeadOf(committed, capability)!));
+  }
   assert.equal(resolveClaudeModelHealth("claude-opus-4-7", ladder, reading([])).routedModel, "claude-opus-4-7");
   assert.equal(
     resolveClaudeModelHealth("claude-opus-4-7", ladder, reading(["claude-opus-4-7"])).routedModel,
@@ -110,21 +118,16 @@ test("candidate ladders are complete same-capability policy and an explicit pin 
   const raw = readFileSync(mountsPath(REPO_ROOT), "utf8");
   const root = mkdtempSync(join(tmpdir(), "rmd-health-mounts-"));
   try {
-    const duplicate = raw.replace(
-      "[claude-haiku-5-5, claude-haiku-4-5-20251001]",
-      "[claude-haiku-5-5, claude-haiku-5-5]",
-    );
+    const economyRow = /^( {4}economy: *)\[[^\]]*\]/m;
+    const duplicate = raw.replace(economyRow, "$1[claude-haiku-5-5, claude-haiku-5-5]");
     writeFileSync(join(root, "duplicate.yaml"), duplicate);
     assert.throws(() => loadMounts(join(root, "duplicate.yaml")), MountsError);
 
-    const aliasCandidate = raw.replace("[claude-haiku-5-5, claude-haiku-4-5-20251001]", "[haiku]");
+    const aliasCandidate = raw.replace(economyRow, "$1[haiku]");
     writeFileSync(join(root, "alias.yaml"), aliasCandidate);
     assert.throws(() => loadMounts(join(root, "alias.yaml")), /supported concrete Claude model id/);
 
-    const wrongCapability = raw.replace(
-      "claude-opus-4-7: frontier",
-      "claude-opus-4-7: balanced",
-    );
+    const wrongCapability = raw.replace(/^( {4}claude-opus-[\w-]+: )frontier$/m, "$1balanced");
     writeFileSync(join(root, "wrong.yaml"), wrongCapability);
     assert.throws(() => loadMounts(join(root, "wrong.yaml")), MountsError);
   } finally {
@@ -281,22 +284,24 @@ function workerArgs(
   };
 }
 
-test("the Claude SDK receives Opus 4.7 while durable evidence keeps requested, routed, and served identities distinct", async () => {
+test("the Claude SDK receives the fallback while durable evidence keeps requested, routed, and served identities distinct", async () => {
   const root = workerFixtureRoot("rmd-health-claude-worker-");
   let spawnedModel: string | undefined;
+  const [lead, fallback] = claudeCandidatesFrom("opus", committedCapabilities());
+  assert.ok(lead && fallback);
   try {
     const result = await spawnWorker(workerArgs(root, {
-      readClaudeHealth: async () => reading(["claude-opus-5-5", "claude-opus-5", "claude-opus-4-8", "claude-opus-4-6"]),
+      readClaudeHealth: async () => reading([lead]),
       now: () => NOW,
     }, ["claude"], (model) => { spawnedModel = model; }));
-    assert.equal(spawnedModel, "claude-opus-4-7");
+    assert.equal(spawnedModel, fallback);
     assert.equal(result.model, "opus");
-    assert.equal(result.routedModel, "claude-opus-4-7");
+    assert.equal(result.routedModel, fallback);
     assert.equal(result.modelHealthState, "degraded");
     assert.equal(result.modelHealthSource, "fresh");
     const fields = workerLedgerFields(result);
     assert.equal(fields.model, "opus");
-    assert.equal(fields.routed_model, "claude-opus-4-7");
+    assert.equal(fields.routed_model, fallback);
     assert.equal(fields.served_model, null);
     assert.equal(fields.model_health_state, "degraded");
     assert.equal(fields.model_health_source, "fresh");
@@ -304,7 +309,7 @@ test("the Claude SDK receives Opus 4.7 while durable evidence keeps requested, r
     assert.equal(status.state, "not-probed", "Claude-only capacity remains unprobed");
     assert.deepEqual(status.modelHealth, {
       requestedModel: "opus",
-      routedModel: "claude-opus-4-7",
+      routedModel: fallback,
       state: "degraded",
       source: "fresh",
       eligible: true,
@@ -316,7 +321,7 @@ test("the Claude SDK receives Opus 4.7 while durable evidence keeps requested, r
 
 test("all degraded Claude candidates admit only an enabled assigned Codex subscription above reserve", async () => {
   const root = workerFixtureRoot("rmd-health-codex-worker-");
-  const allFrontier = [...(capabilities().claudeCandidates?.frontier ?? [])];
+  const allFrontier = [...(committedCapabilities().claudeCandidates?.frontier ?? [])];
   assert.ok(allFrontier.length > 0);
   let codexSpawned = 0;
   type ProviderRouting = NonNullable<Parameters<typeof spawnWorker>[0]["providerRouting"]>;
@@ -374,7 +379,7 @@ test("an alias requested while the status feed is unreadable reaches the SDK as 
         readClaudeHealth: async () => ({ degradedModels: [], source: "unknown", detail: "status unavailable" }),
         now: () => NOW,
       }, ["claude"], (model) => { spawnedModel = model; }), model: alias });
-      const exact = resolveClaudeModelAlias(alias, capabilities());
+      const exact = resolveClaudeModelAlias(alias, committedCapabilities());
       assert.match(exact, /^claude-/, "the positive control: the table names an exact id for the alias");
       assert.equal(spawnedModel, exact);
       assert.equal(result.routedModel, exact, "the row names the model that was asked for, not the alias");
@@ -393,7 +398,7 @@ test("unknown advisory health preserves a Claude-only request and Codex-only ins
       readClaudeHealth: async () => ({ degradedModels: [], source: "unknown", detail: "status unavailable" }),
       now: () => NOW,
     }, ["claude"], (model) => { spawnedModel = model; }));
-    assert.equal(spawnedModel, resolveClaudeModelAlias("opus", capabilities()), "the table names the model, not the CLI's alias");
+    assert.equal(spawnedModel, resolveClaudeModelAlias("opus", committedCapabilities()), "the table names the model, not the CLI's alias");
     assert.equal(claude.modelHealthState, "unknown");
 
     let healthReads = 0;

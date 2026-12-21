@@ -31,6 +31,7 @@ import {
   type WorkerSelectionAssignment,
 } from "../src/lib/worker.js";
 import { gitWorkTreeAncestor } from "../src/lib/worker-home.js";
+import { withClaudeLead } from "#test/helpers/claude-ladder.js";
 
 // W1-T4617: every routed assignment records each candidate's selection probability, the draw and
 // its seed, and an experiment keeps ONE arm per task across retries and fix rungs.
@@ -300,7 +301,7 @@ function mountWithoutBalancedPreference(root: string): void {
   const table = readFileSync(join(REPO_ROOT, ".remudero", "mounts.yaml"), "utf8");
   assert.ok(table.includes("    balanced: codex\n"), "the committed table carries the W1-T14297 row stripped here");
   mkdirSync(join(root, ".remudero"), { recursive: true });
-  writeFileSync(join(root, ".remudero", "mounts.yaml"), table.replace("    balanced: codex\n", ""));
+  writeFileSync(join(root, ".remudero", "mounts.yaml"), withClaudeLead(table.replace("    balanced: codex\n", ""), "balanced", "claude-sonnet-5-5"));
 }
 
 function fixtureRoot(prefix: string): string {

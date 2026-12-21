@@ -52,6 +52,23 @@ names each routed candidate Anthropic has retired. The rows are `model.successor
 either page has no row for a routed lead, the whole reading is refused: a moved table never reads as
 "nothing new". Astra and Fable stay human-gated and are never reported as a release to trial.
 
+**A same-price Claude release is adopted by the fleet itself.** The `model-adoption` garden
+(`src/lib/model-adoption-gardener.ts`) reconciles `.remudero/mounts.yaml` and
+`.remudero/model-trials.json` with settled evidence, one reviewed PR at a time:
+
+| Step | When | Change |
+| --- | --- | --- |
+| `start-trial` | the watch cleared the model, and one short call answered under its own name | its ladder rows and a trial record that copies the capability's latest rules and length, placed first in the file because the router takes the first match; the alias lead stays on the incumbent, so no traffic moves |
+| `adopt` | its trial makes it the default arm, which can come while a holdout of tasks still runs the incumbent | `claude_alias_lead` and every exact pin of the incumbent move to it |
+| `roll-back` | the trial returns the default to the incumbent | the same rows move back |
+| `prune` | Anthropic retired the model, or its trial ended against it | its ladder rows leave, and its trial record stays with `closed: true` so a release that lost is not tried again; never while a pin or a running trial names it |
+
+The balanced capability also carries the reviews, so it adopts only on a trial record with
+`reviews: true`. A release the installed CLI does not know yet simply waits: the call is tried again
+in each six-hour read bucket, and the trial starts once the CLI update lands. A dearer release never
+reaches this garden. To stop one step, create `state/MODEL-ADOPTION_OFF-<step>`; to decline one change,
+close its PR.
+
 **2026-10-07 Haiku 5.5 switch.** Claude subscription economy aliases resolve to
 `claude-haiku-5-5`, with Haiku 4.5 retained as the same-capability health fallback. Cash economy
 retains OSS 120B, nano and both Luna generations ahead of Haiku; balanced and frontier ordering

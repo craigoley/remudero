@@ -1,0 +1,428 @@
+/**
+ * lib/model-adoption-gardener.ts: what a Claude release does next, with no person in the chain.
+ *
+ * The release watch (claude-release-watch.ts) says which models are new, what they cost and which are gone. The trial
+ * (model-trial.ts) says which of two models did better. This garden turns both into changes of two committed files:
+ *   - `start-trial`: a successor at the incumbent's price that the fleet's own CLI and subscription really serve gets its
+ *     mounts rows and its trial record in one PR. The aliases stay on the incumbent, so the merge moves no traffic.
+ *   - `adopt`: the candidate's trial makes it the default arm. That can come before the final verdict, while a holdout of
+ *     tasks still runs the incumbent. The alias lead and every exact pin of the incumbent move to it, and the incumbent
+ *     stays as the next candidate.
+ *   - `roll-back`: the trial returns the default to the incumbent while the candidate leads. The same rows move back.
+ *   - `prune`: a model the vendor retired, or one whose trial ended against it, leaves the table.
+ * A dearer successor never reaches this garden's candidates: the watch asks the operator instead.
+ *
+ * Every action is a reconciliation of the committed files with settled evidence, not a preference, so none waits on the
+ * garden's class draw (`preempt`), and each class is judged by its PR: a merge credits it, and closing one declines it.
+ */
+import { existsSync, readFileSync, statSync } from "node:fs";
+import { dirname, join, relative } from "node:path";
+import { CLAUDE_RELEASE_STATE_FILENAME, readClaudeReleaseState, type ClaudeRelease, type RetiredClaudeCandidate } from "./claude-release-watch.js";
+import { withReceiptIdentity } from "./benchmark-run.js";
+import { fixedClock, systemClock } from "./clock.js";
+import { writeAtomic } from "./fs-race-safe.js";
+import type { DeclinedGardenTarget, GardenAction, GardenCheckout, GardenerDeps, GardenSpec } from "./gardener.js";
+import { loadMounts, mountsPath } from "./mounts.js";
+import { MODEL_TRIALS_FILE, MODEL_TRIAL_RESULT_STEP, parseModelTrials, type ModelTrial } from "./model-trial.js";
+import { escapeGrepLiteral, renderAcceptanceBlock } from "./plan-pr-emitter.js";
+import type { spawnWorker } from "./worker.js";
+
+export const MODEL_ADOPTION_GARDEN_NAME = "model-adoption";
+export type ModelAdoptionClass = "roll-back" | "adopt" | "start-trial" | "prune";
+export const MODEL_ADOPTION_CLASSES: readonly ModelAdoptionClass[] = ["roll-back", "adopt", "start-trial", "prune"];
+
+/** The two files this garden changes, as paths inside any checkout. */
+const MOUNTS_FILE = relative("/", mountsPath("/"));
+const TRIALS_PATH = join(dirname(MOUNTS_FILE), MODEL_TRIALS_FILE);
+/** The same read bucket as the config garden: a pass with no changed file still looks at new verdicts this often. */
+const MODEL_ADOPTION_BUCKET_MS = 6 * 3_600_000;
+
+/** A committed trial, newest first in its file. A new one copies every other field from the record it follows. */
+export type ModelTrialRecord = ModelTrial & {
+  /** True when the trial's winner also had to review no worse than the baseline. */
+  reviews?: boolean;
+  /** True once a model it names has left the table. The record stays: it is why a lost release is not tried again. */
+  closed?: boolean;
+};
+
+type Arm = "candidate" | "baseline";
+const armOf = (value: unknown): Arm | null => (value === "candidate" || value === "baseline" ? value : null);
+
+/** A trial's last ledger row, reduced to what promotion needs. */
+export interface ModelTrialVerdict {
+  status: string;
+  winner: Arm | null;
+  /** The arm new tasks should run by default now; it may name the candidate before the trial has ended. */
+  defaultArm: Arm | null;
+}
+
+export interface ServedProbe {
+  served: boolean;
+  detail: string;
+}
+
+export interface ModelAdoptionInventory {
+  releases: ClaudeRelease[];
+  retired: RetiredClaudeCandidate[];
+  mounts: string;
+  trials: ModelTrialRecord[];
+  verdicts: ReadonlyMap<string, ModelTrialVerdict>;
+  /** Whether the fleet's CLI and subscription answered as each unregistered release, by model id. */
+  probes: ReadonlyMap<string, ServedProbe>;
+}
+
+/** The `sonnet` alias also carries the reviews, so its trial must compare reviews too (`reviews: true`) before it adopts. */
+const REVIEWING_CAPABILITY = "balanced";
+
+export interface ModelAdoptionAction extends GardenAction<ModelAdoptionClass> {
+  capability: string;
+  /** The model the action adds, moves to or removes. */
+  model: string;
+  /** The model it is measured against or moves from; absent for a retired one. */
+  other?: string;
+}
+
+// The table's own text.
+// Edits keep every comment and every untouched line, so a reviewer sees only the rows that moved.
+
+/** The lines of the block that `key:` opens under `parent`, as [first, end) line indexes, or undefined. */
+function blockRange(lines: readonly string[], path: readonly string[]): { start: number; end: number; indent: number } | undefined {
+  let start = 0;
+  let end = lines.length;
+  let indent = -1;
+  for (const key of path) {
+    const at = lines.findIndex((line, i) => i >= start && i < end && new RegExp(`^ *${key}:\\s*(?:#.*)?$`).test(line) && line.search(/\S/) > indent);
+    if (at < 0) return undefined;
+    indent = lines[at]!.search(/\S/);
+    start = at + 1;
+    const next = lines.findIndex((line, i) => i >= start && i < end && line.trim() !== "" && !line.trimStart().startsWith("#") && line.search(/\S/) <= indent);
+    if (next >= 0) end = next;
+  }
+  return { start, end, indent };
+}
+
+const rowKey = (line: string): string | undefined => /^ *([A-Za-z0-9._-]+):/.exec(line)?.[1];
+
+function rowIndex(lines: readonly string[], path: readonly string[], key: string): number {
+  const range = blockRange(lines, path);
+  return range === undefined ? -1 : lines.findIndex((line, i) => i >= range.start && i < range.end && rowKey(line) === key);
+}
+
+const CANDIDATES = ["capabilities", "claude_candidates"] as const;
+const ALIAS_LEAD = ["capabilities", "claude_alias_lead"] as const;
+const MODEL_ROWS = ["capabilities", "claude"] as const;
+
+function requireRow(lines: readonly string[], path: readonly string[], key: string): number {
+  const at = rowIndex(lines, path, key);
+  if (at < 0) throw new Error(`model adoption: ${MOUNTS_FILE} has no ${[...path, key].join(".")} row`);
+  return at;
+}
+
+/** Rewrite one capability's flow list, keeping its spacing and any trailing comment. */
+function withCandidates(line: string, change: (models: string[]) => string[]): string {
+  const match = /^(.*?\[)([^\]]*)(\].*)$/.exec(line);
+  if (!match) throw new Error(`model adoption: a claude_candidates row is not a one-line list: ${line.trim()}`);
+  return `${match[1]}${change(match[2]!.split(",").map((model) => model.trim()).filter(Boolean)).join(", ")}${match[3]}`;
+}
+
+/** The table with `model` servable one place ahead of `incumbent`, and every alias still starting where it did. A listed model keeps its rows. */
+export function withTrialCandidate(text: string, capability: string, model: string, incumbent: string): string {
+  const lines = text.split("\n");
+  const listed = requireRow(lines, CANDIDATES, capability);
+  const known = candidatesOf(text, capability).includes(model);
+  if (!known) lines[listed] = withCandidates(lines[listed]!, (models) => models.flatMap((id) => (id === incumbent ? [model, id] : [id])));
+  if (rowIndex(lines, ALIAS_LEAD, capability) < 0) {
+    const block = blockRange(lines, ALIAS_LEAD);
+    const at = block?.start ?? blockRange(lines, CANDIDATES)!.end;
+    lines.splice(at, 0, ...(block ? [] : ["  claude_alias_lead:"]), `    ${capability}: ${incumbent}`);
+  }
+  for (const path of [MODEL_ROWS, ["tiers"]] as const) {
+    const at = rowIndex(lines, path, incumbent);
+    if (at >= 0 && !known) lines.splice(at, 0, lines[at]!.replace(incumbent, model));
+  }
+  return lines.join("\n");
+}
+
+/** The table with the capability's alias lead, and every exact `model:` pin outside the ladder, moved `from` -> `to`. */
+export function withLeadMoved(text: string, capability: string, from: string, to: string): string {
+  const lines = text.split("\n");
+  const lead = requireRow(lines, ALIAS_LEAD, capability);
+  lines[lead] = lines[lead]!.replace(from, to);
+  const ladder = blockRange(lines, ["capabilities"])!;
+  const pin = new RegExp(`(\\bmodel: *)${from}(?![A-Za-z0-9._-])`);
+  return lines.map((line, i) => (i >= ladder.start && i < ladder.end) || line.trimStart().startsWith("#") ? line : line.replace(pin, `$1${to}`)).join("\n");
+}
+
+/** The table without `model`: its place in the list, its ladder row and its tier row. */
+export function withoutModel(text: string, capability: string, model: string): string {
+  const lines = text.split("\n");
+  const listed = requireRow(lines, CANDIDATES, capability);
+  lines[listed] = withCandidates(lines[listed]!, (models) => models.filter((id) => id !== model));
+  for (const path of [MODEL_ROWS, ["tiers"]] as const) {
+    const at = rowIndex(lines, path, model);
+    if (at >= 0) lines.splice(at, 1);
+  }
+  return lines.join("\n");
+}
+
+/** Where a capability's aliases start: its lead row, else the head of its list. */
+export function aliasLeadInTable(text: string, capability: string): string | undefined {
+  const lines = text.split("\n");
+  const lead = rowIndex(lines, ALIAS_LEAD, capability);
+  if (lead >= 0) return /: *([A-Za-z0-9._-]+)/.exec(lines[lead]!)?.[1];
+  const listed = rowIndex(lines, CANDIDATES, capability);
+  return listed < 0 ? undefined : /\[ *([A-Za-z0-9._-]+)/.exec(lines[listed]!)?.[1];
+}
+
+function candidatesOf(text: string, capability: string): string[] {
+  const lines = text.split("\n");
+  const listed = rowIndex(lines, CANDIDATES, capability);
+  return listed < 0 ? [] : (/\[([^\]]*)\]/.exec(lines[listed]!)?.[1] ?? "").split(",").map((id) => id.trim()).filter(Boolean);
+}
+
+/** True when a row outside the Claude ladder still names `model`: a pin, or a pay-per-token list. */
+function namedElsewhere(text: string, model: string): boolean {
+  return withoutModelRows(text, model).some((line) => new RegExp(`(?<![A-Za-z0-9._-])${model}(?![A-Za-z0-9._-])`).test(line));
+}
+
+function withoutModelRows(text: string, model: string): string[] {
+  const lines = text.split("\n");
+  const skip = new Set([rowIndex(lines, MODEL_ROWS, model), rowIndex(lines, ["tiers"], model)]);
+  const list = blockRange(lines, CANDIDATES);
+  return lines.filter((line, i) => !skip.has(i) && !(list && i >= list.start && i < list.end) && !line.trimStart().startsWith("#")).map((line) => line.replace(/\s#.*$/, ""));
+}
+
+// What the evidence says.
+
+const TERMINAL_STATUSES: ReadonlySet<string> = new Set(["concluded", "underpowered", "stopped-harm"]);
+
+/** What a candidate's newest trial in one capability says now. */
+interface CandidateEvidence {
+  capability: string;
+  candidate: string;
+  baseline: string;
+  /** The model the aliases should start at; undefined when the trial has not said, or may not say for this capability. */
+  lead?: string;
+  /** False while the trial still needs both models in the table. */
+  ended: boolean;
+  /** True once the trial ended against the candidate. */
+  lost: boolean;
+  why: string;
+}
+
+export function candidateEvidence(trials: readonly ModelTrialRecord[], verdicts: ReadonlyMap<string, ModelTrialVerdict>): CandidateEvidence[] {
+  const newest = trials.filter((trial, i) => trials.findIndex((other) =>
+    other.capability === trial.capability && other.arms.candidate.modelId === trial.arms.candidate.modelId) === i);
+  return newest.map((trial) => {
+    const verdict = verdicts.get(trial.id);
+    const candidate = trial.arms.candidate.modelId;
+    const baseline = trial.arms.baseline.modelId;
+    const unreviewed = trial.capability === REVIEWING_CAPABILITY && trial.reviews !== true;
+    const lead = verdict?.defaultArm === "baseline" ? baseline : verdict?.defaultArm === "candidate" && !unreviewed ? candidate : undefined;
+    const ended = verdict !== undefined && TERMINAL_STATUSES.has(verdict.status);
+    return { capability: trial.capability, candidate, baseline, ended, ...(lead === undefined ? {} : { lead }),
+      lost: ended && (verdict.winner === "baseline" || verdict.status === "stopped-harm"),
+      why: `${trial.id} ${verdict === undefined ? "has no result yet"
+        : `is ${verdict.status}: default ${verdict.defaultArm ?? "unset"}, winner ${verdict.winner ?? "none"}`}${unreviewed ? "; it compared no reviews" : ""}` };
+  });
+}
+
+/** A new trial's record: the newest one's rules, taken from this capability when it has had a trial before, and as many days to decide. */
+export function trialRecordFor(release: Pick<ClaudeRelease, "model" | "incumbent" | "capability">, trials: readonly ModelTrialRecord[], today: string): ModelTrialRecord {
+  const template = trials.find((trial) => trial.capability === release.capability) ?? trials[0];
+  if (template === undefined) throw new Error(`model adoption: ${TRIALS_PATH} holds no record whose rules a new trial can follow`);
+  const { reviews, closed: _closed, ...rules } = template;
+  return { ...rules, ...(release.capability === REVIEWING_CAPABILITY && reviews ? { reviews } : {}), id: `${release.model}-vs-${release.incumbent}`, capability: release.capability, startedOn: today,
+    decision: { ...template.decision, stopOn: fixedClock(Date.parse(today) + Date.parse(template.decision.stopOn) - Date.parse(template.startedOn)).iso().slice(0, 10) },
+    arms: { baseline: { ...template.arms.baseline, modelId: release.incumbent }, candidate: { ...template.arms.candidate, modelId: release.model } } };
+}
+
+/** Every reconciliation the committed files still need, the ones that protect the fleet first. */
+export function modelAdoptionCandidates(inv: ModelAdoptionInventory, declined: readonly DeclinedGardenTarget<string>[] = []): ModelAdoptionAction[] {
+  const evidence = candidateEvidence(inv.trials, inv.verdicts);
+  const lead = (capability: string) => aliasLeadInTable(inv.mounts, capability);
+  const actions: ModelAdoptionAction[] = [];
+  for (const e of evidence) {
+    const row = { capability: e.capability, model: e.candidate, other: e.baseline, reason: e.why };
+    if (e.lead === e.baseline && lead(e.capability) === e.candidate) {
+      actions.push({ ...row, class: "roll-back", target: `${e.capability}:${e.candidate}->${e.baseline}` });
+    }
+    if (e.lead === e.candidate && lead(e.capability) === e.baseline) {
+      actions.push({ ...row, class: "adopt", target: `${e.capability}:${e.baseline}->${e.candidate}` });
+    }
+  }
+  // One trial at a time in a capability: a second would split the same tasks and slow both answers.
+  const busy = new Set(evidence.filter((e) => !e.ended).map((e) => e.capability));
+  for (const release of inv.releases) {
+    if (busy.has(release.capability) || release.decision !== "trial" || inv.probes.get(release.model)?.served !== true || inv.trials.length === 0) continue;
+    if (inv.trials.some((trial) => trial.arms.candidate.modelId === release.model) || lead(release.capability) !== release.incumbent) continue;
+    actions.push({ class: "start-trial", target: `${release.capability}:${release.model}`, capability: release.capability,
+      model: release.model, other: release.incumbent, reason: release.reason });
+  }
+  const inTrial = new Set(evidence.filter((e) => !e.ended).flatMap((e) => [e.candidate, e.baseline]));
+  const gone = [
+    ...inv.retired.map((r) => ({ capability: r.capability, model: r.model, reason: r.retiredOn ? `Anthropic retired it on ${r.retiredOn}` : "Anthropic lists it as retired" })),
+    ...evidence.filter((e) => e.lost && lead(e.capability) !== e.candidate).map((e) => ({ capability: e.capability, model: e.candidate, reason: `it lost its trial: ${e.why}` })),
+  ];
+  for (const { capability, model, reason } of gone) {
+    if (inTrial.has(model) || !candidatesOf(inv.mounts, capability).includes(model) || namedElsewhere(inv.mounts, model)) continue;
+    actions.push({ class: "prune", target: `${capability}:${model}`, capability, model, reason });
+  }
+  return actions.filter((action, i) => !declined.some((d) => d.class === action.class && d.target === action.target) &&
+    actions.findIndex((other) => other.class === action.class && other.target === action.target) === i);
+}
+
+// The files.
+
+const readTrials = (root: string): ModelTrialRecord[] => {
+  const path = join(root, TRIALS_PATH);
+  return existsSync(path) ? parseModelTrials(readFileSync(path, "utf8")) : [];
+};
+
+/** The last result row of each trial, in ledger order. */
+export function trialVerdicts(rows: ReadonlyArray<Record<string, unknown>>): Map<string, ModelTrialVerdict> {
+  const verdicts = new Map<string, ModelTrialVerdict>();
+  for (const row of rows) {
+    if (row.step !== MODEL_TRIAL_RESULT_STEP || typeof row.trial_id !== "string" || typeof row.status !== "string") continue;
+    verdicts.set(row.trial_id, { status: row.status, winner: armOf(row.winner), defaultArm: armOf(row.default_arm) });
+  }
+  return verdicts;
+}
+
+export interface ModelAdoptionPorts {
+  /** Ask the fleet's own CLI and subscription for one short answer from exactly `model`. */
+  probe: (model: string) => Promise<ServedProbe>;
+  /** The ledger's `model_trial.result` rows, oldest first. The caller reads them, because importing the config garden's
+   *  reader here would add this module to the source tree's import ring. */
+  ledgerRows: () => ReadonlyArray<Record<string, unknown>>;
+}
+
+/** One short answer from exactly `model`, on the fleet's own CLI and subscription. The router may fall back to an older
+ *  model when the CLI or the plan does not know this one, so only the served model's own name counts. */
+export async function probeServedModel(model: string, opts: { repoRoot: string; spawn: typeof spawnWorker }): Promise<ServedProbe> {
+  try {
+    const result = await opts.spawn(withReceiptIdentity({ cwd: opts.repoRoot, settingsFile: join(opts.repoRoot, "settings", "worker.json"),
+      permissionMode: "bypassPermissions", prompt: "Reply with the single word OK.", model, effort: "low", maxTurns: 1, tools: [], mountProvider: "claude" },
+    { taskId: "MODEL-ADOPTION", runId: `model-adoption-probe-${model}` }));
+    if (result.isError) return { served: false, detail: result.text.slice(0, 200) || "the call failed with no text" };
+    if (!result.servedModel) return { served: false, detail: result.servedModelReason ?? "no served model was reported" };
+    const served = result.servedModel === model || result.servedModel.replace(/-\d{8}$/, "") === model;
+    return { served, detail: `answered as ${result.servedModel}` };
+  } catch (error) {
+    // Not served yet, for the reason the scorecard shows; the next read bucket asks again.
+    return { served: false, detail: String((error as Error)?.message ?? error).slice(0, 200) };
+  }
+}
+
+/** Apply `actions` to the checkout's two files, refusing a table the loader would refuse. Returns the paths changed. */
+export function applyModelAdoption(root: string, actions: readonly ModelAdoptionAction[], today: string): string[] {
+  const path = mountsPath(root);
+  const before = readFileSync(path, "utf8");
+  let text = before;
+  const trials = readTrials(root);
+  const added: ModelTrialRecord[] = [];
+  const pruned = new Set<string>();
+  for (const { class: actionClass, capability, model, other } of actions) {
+    if (actionClass === "start-trial") {
+      text = withTrialCandidate(text, capability, model, other!);
+      added.push(trialRecordFor({ model, incumbent: other!, capability }, trials, today));
+    } else if (actionClass === "adopt") text = withLeadMoved(text, capability, other!, model);
+    else if (actionClass === "roll-back") text = withLeadMoved(text, capability, model, other!);
+    else {
+      text = withoutModel(text, capability, model);
+      pruned.add(model);
+    }
+  }
+  const paths: string[] = [];
+  if (text !== before) {
+    writeAtomic(path, text);
+    loadMounts(path);
+    paths.push(MOUNTS_FILE);
+  }
+  const kept = trials.map((trial) => (pruned.has(trial.arms.candidate.modelId) || pruned.has(trial.arms.baseline.modelId) ? { ...trial, closed: true } : trial));
+  if (added.length > 0 || kept.some((trial, i) => trial !== trials[i] && !trials[i]!.closed)) {
+    // Newest first: the router sends a task to the first trial that covers it, and a decided trial still covers its capability.
+    const file = join(root, TRIALS_PATH);
+    const document = existsSync(file) ? (JSON.parse(readFileSync(file, "utf8")) as Record<string, unknown>) : {};
+    const registered = JSON.stringify({ ...document, trials: [...added, ...kept] }, null, 2) + "\n";
+    parseModelTrials(registered);
+    writeAtomic(file, registered);
+    paths.push(TRIALS_PATH);
+  }
+  return paths;
+}
+
+const TITLES: Record<ModelAdoptionClass, string> = {
+  "start-trial": "feat(mounts): the model adoption gardener starts a trial of a same-price release",
+  adopt: "feat(mounts): the model adoption gardener adopts a trial's winner",
+  "roll-back": "fix(mounts): the model adoption gardener returns to the model that won",
+  prune: "chore(mounts): the model adoption gardener removes models that are gone",
+};
+
+const CLAIMS: Record<ModelAdoptionClass, (action: ModelAdoptionAction) => string> = {
+  "start-trial": (a) => `${a.model} is on trial against ${a.other}, where the ${a.capability} aliases still start`,
+  adopt: (a) => `the ${a.capability} aliases start at ${a.model}`,
+  "roll-back": (a) => `the ${a.capability} aliases start at ${a.other} again`,
+  prune: (a) => `the ${a.capability} candidates no longer hold ${a.model}`,
+};
+
+/** The `grep:` proof that `path` holds `line` as one whole line. */
+const exactLineProof = (path: string, line: string): string => `grep: ^${escapeGrepLiteral(line)}$ in ${path}`;
+
+/** One proof per action: the line that action wrote, as it now reads. A listed model starts its trial with no new table row. */
+function prBody(root: string, actions: readonly ModelAdoptionAction[]): string {
+  const lines = readFileSync(mountsPath(root), "utf8").split("\n");
+  const trials = readTrials(root);
+  const proofOf = (a: ModelAdoptionAction): string => a.class === "start-trial"
+    ? exactLineProof(TRIALS_PATH, `      "id": ${JSON.stringify(trials.find((trial) => trial.arms.candidate.modelId === a.model)!.id)},`)
+    : exactLineProof(MOUNTS_FILE, lines[requireRow(lines, a.class === "prune" ? CANDIDATES : ALIAS_LEAD, a.capability)]!);
+  return [
+    "The model adoption gardener reconciles the mounts table with settled evidence.",
+    "",
+    ...actions.map((a) => `- **${a.class}** \`${a.model}\` (${a.capability}): ${a.reason}`),
+    "",
+    renderAcceptanceBlock(actions.map((a) => ({ claim: CLAIMS[a.class](a), proof: proofOf(a) }))),
+  ].join("\n");
+}
+
+const mtime = (path: string): number => statSync(path, { throwIfNoEntry: false })?.mtimeMs ?? 0;
+
+export function modelAdoptionGardenSpec(deps: GardenerDeps, ports: ModelAdoptionPorts): GardenSpec<ModelAdoptionClass, ModelAdoptionInventory, ModelAdoptionAction, GardenCheckout> {
+  const clock = deps.clock ?? systemClock;
+  const releasePath = join(deps.stateDir, CLAUDE_RELEASE_STATE_FILENAME);
+  return {
+    name: MODEL_ADOPTION_GARDEN_NAME,
+    classes: MODEL_ADOPTION_CLASSES,
+    decision: MODEL_ADOPTION_CLASSES,
+    preempt: () => true,
+    cheapFingerprint: () => [mtime(releasePath), mtime(mountsPath(deps.repoRoot)), mtime(join(deps.repoRoot, TRIALS_PATH)),
+      Math.floor(clock.now() / MODEL_ADOPTION_BUCKET_MS)].join(","),
+    inventory: () => { throw new Error("model adoption: the release probe needs the awaited inventory"); },
+    inventoryAsync: async () => {
+      const reading = readClaudeReleaseState(releasePath);
+      const trials = readTrials(deps.repoRoot);
+      const releases = reading?.releases ?? [];
+      const probes = new Map<string, ServedProbe>();
+      for (const release of releases) {
+        if (release.decision !== "trial" || trials.length === 0 || trials.some((trial) => trial.arms.candidate.modelId === release.model)) continue;
+        probes.set(release.model, await ports.probe(release.model));
+      }
+      return { releases, retired: reading?.retired ?? [], mounts: readFileSync(mountsPath(deps.repoRoot), "utf8"), trials, probes,
+        verdicts: trialVerdicts(ports.ledgerRows()) };
+    },
+    fingerprint: (inv) => JSON.stringify(modelAdoptionCandidates(inv).map((a) => [a.class, a.target])),
+    candidates: (inv, _rng, declined) => modelAdoptionCandidates(inv, declined),
+    pendingTargets: (plan) => plan.actions.map((a) => ({ class: a.class, target: a.target })),
+    scorecard: (inv, plan) => ({
+      releases: inv.releases.map((r) => ({ model: r.model, decision: r.decision, ...(inv.probes.has(r.model) ? inv.probes.get(r.model) : {}) })),
+      trials: candidateEvidence(inv.trials, inv.verdicts).map(({ candidate, why }) => ({ candidate, why })),
+      retired: inv.retired.map((r) => r.model), proposed: plan.actions.map((a) => `${a.class} ${a.target}`),
+    }),
+    apply: (ws, plan) => {
+      const acting = plan.actions[0];
+      if (!acting) return undefined;
+      const paths = applyModelAdoption(ws.root, plan.actions, clock.iso().slice(0, 10));
+      return paths.length === 0 ? undefined : { paths, title: TITLES[acting.class], body: prBody(ws.root, plan.actions) };
+    },
+  };
+}
