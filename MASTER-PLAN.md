@@ -107,6 +107,50 @@ claimed by this research.
 
 ## NET STATE
 
+### W1-T17219 contract recovery (2026-12-21, W1-T17465)
+
+The authoritative title and acceptance criteria were recovered from the
+[original filed shard](https://github.com/craigoley/remudero-ops/blob/47bb8703e66ebaea7296047ddc753392f54397f7/plan/tasks.d/W1-T17219-attribute-each-observed-sweep-fix-dispatch-failed-row-to-the-deployed-re.yaml).
+GitHub confirms that [filing PR #4736](https://github.com/craigoley/remudero-ops/pull/4736)
+merged at `47bb8703e66ebaea7296047ddc753392f54397f7`. Only the title and acceptance
+criteria are reproduced here; other task fields remain in the source catalog.
+
+**Title:** Attribute each observed sweep.fix.dispatch_failed row to the deployed revision live when it was written
+
+| Acceptance criterion | Proof |
+| --- | --- |
+| Each observed row is attributed a full sha, an ambiguous short revision, or unknown with its reason, or the page states the ledger is unreachable | `grep: Attributed deployed revision in docs/forensics/sweep-fix-dispatch-failed.md` |
+| The page states how many deploy.ok rows were read and the ledger path read | `grep: deploy.ok rows read in docs/forensics/sweep-fix-dispatch-failed.md` |
+| A short revision is expanded only when git rev-parse resolves it to exactly one commit; otherwise the row is recorded as ambiguous short revision | `grep: ambiguous short revision in docs/forensics/sweep-fix-dispatch-failed.md` |
+
+GitHub confirms that [implementation PR #22670](https://github.com/craigoley/remudero/pull/22670)
+merged on 2026-12-17 at `475b97554e8eee6cb624a3ae75c3863e624e1726`; its body and merge
+commit carry `Remudero-Task: W1-T17219`. That commit was read locally and is present
+in this checkout. The [attribution section](docs/forensics/sweep-fix-dispatch-failed.md#attributed-deployed-revision-for-each-observed-row)
+survives at lines 173–217 of checkout `7dfa731cd3f0e0d6ee64b89d5e0f497ac3d3de36`.
+Its reported 799 failure rows, 130 healthy-deploy rows and 13 rollback rows are
+historical documentation, not independently reproduced ledger measurements in this run.
+
+**Ledger recovery remains blocked.** The supplied host extraction for W1-T17465
+covers `[2026-11-21T10:08:06.705Z, 2026-12-21T10:08:06.705Z)` and selects
+`taskContract` and `failureEvidence`. Its NDJSON is empty; the receipt reports zero
+rows, one live source, zero plain archives, 302 gzip archives, zero unread archives
+and no newest matching timestamp. This establishes an empty supplied selection in
+that window. It does not establish absence of W1-T17219 evidence under other steps
+or outside the window, or reproduce the earlier attribution window. Source counts
+are the receipt's coverage statement; no matching-row positive control or corpus
+freshness timestamp was supplied, so no broader absence claim follows.
+
+Host ledger access is denied by this session's permission profile. No host ledger,
+backup, or alternate state copy was read. Contract recovery through GitHub does not
+substitute for retrieving the requested ledger rows. W1-T17465's required
+`unit test: ledger-rows-verified-for-W1-T17219-contract-and-permitted-evidence`
+has no matching test on cached `origin/main` (`36b79848bfb756659aed0c6ca6f69d339154673c`,
+one commit ahead of the checkout); it is not claimed as passing here. Completion
+requires a host-authorized extraction of the contract and permitted evidence rows,
+with row identities, selection coverage, a positive control and corpus freshness.
+Raw extracts remain uncommitted.
+
 ### CAPABILITY SNAPSHOT
 
 Derived present-tense capability facts (lane count, cost ceiling, recon cap, ci-gate roster),
