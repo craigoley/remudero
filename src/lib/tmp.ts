@@ -36,6 +36,7 @@
 // invocation creates/removes exactly the dirs it should" without this module's
 // own fixtures — can actually observe create/remove calls instead of the mock
 // setup itself throwing.
+import childProcess from "node:child_process";
 import fs from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -61,7 +62,8 @@ const LINUX_O_PATH = 0o10000000;
  * W1-T17220 — give an owned folder its owner's rwx when the owner cannot read it (mode 000, 100, 311: the reading
  * open in removeOwnedTree fails EACCES). INVARIANT no-link-followed: the mode change reaches the folder found at
  * `path`, never the target of a link put in its place. Linux takes an O_PATH | O_NOFOLLOW | O_DIRECTORY descriptor
- * and changes the mode through /proc/self/fd; macOS uses lchmod, which never follows a link. Returns false when a
+ * and changes the mode through /proc/self/fd; macOS runs `/bin/chmod -h`, which changes the mode by
+ * fchmodat(AT_SYMLINK_NOFOLLOW) and so never follows a link. Returns false when a
  * link or non-folder is found there (left alone); rethrows `cause` where neither way exists.
  */
 function makeUnreadableFolderWritable(path: string, cause: unknown): boolean {
@@ -83,11 +85,11 @@ function makeUnreadableFolderWritable(path: string, cause: unknown): boolean {
     }
     return true;
   }
-  const lchmod = (fs as { lchmodSync?: (path: string, mode: number) => void }).lchmodSync;
-  if (typeof lchmod !== "function") throw cause;
+  if (process.platform !== "darwin") throw cause;
   const found = fs.lstatSync(path);
   if (!found.isDirectory()) return false;
-  lchmod(path, found.mode | 0o700);
+  // Not fs.lchmodSync: Node opens O_WRONLY | O_SYMLINK for it, and a folder refuses that open (EISDIR).
+  childProcess.execFileSync("/bin/chmod", ["-h", "u+rwx", "--", path], { stdio: ["ignore", "ignore", "pipe"] });
   return true;
 }
 

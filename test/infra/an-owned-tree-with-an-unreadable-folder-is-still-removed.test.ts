@@ -1,5 +1,6 @@
 import "#test/setup/tmp-hygiene.js";
 import assert from "node:assert/strict";
+import childProcess from "node:child_process";
 import fs from "node:fs";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -106,24 +107,18 @@ test("W1-T17220 criterion 2: a link swapped in for an unreadable folder leaves i
   }
 });
 
-/** Run `fn` with process.platform reading `platform`, and fs.lchmodSync (macOS only in Node) set to `lchmod`. */
-function asPlatform(platform: string, lchmod: ((path: fs.PathLike, mode: fs.Mode) => void) | undefined, fn: () => void): void {
+/** Run `fn` with process.platform reading `platform`. */
+function asPlatform(platform: string, fn: () => void): void {
   const saved = Object.getOwnPropertyDescriptor(process, "platform")!;
-  const fsSlots = fs as unknown as { lchmodSync?: (path: fs.PathLike, mode: fs.Mode) => void };
-  const savedLchmod = Object.getOwnPropertyDescriptor(fsSlots, "lchmodSync");
   Object.defineProperty(process, "platform", { ...saved, value: platform });
-  if (lchmod) fsSlots.lchmodSync = lchmod;
-  else delete fsSlots.lchmodSync;
   try {
     fn();
   } finally {
     Object.defineProperty(process, "platform", saved);
-    if (savedLchmod) Object.defineProperty(fsSlots, "lchmodSync", savedLchmod);
-    else delete fsSlots.lchmodSync;
   }
 }
 
-test("on macOS the unreadable folder's mode changes by lchmod, and a link found there is left alone", t => {
+test("on macOS the unreadable folder's mode changes by chmod -h, and a link found there is left alone", t => {
   const { dir: root } = ownedFixtureDir(t, "owned-tree-unreadable-darwin");
   const owned = join(root, "owned");
   const folder = join(owned, "unreadable");
@@ -133,7 +128,7 @@ test("on macOS the unreadable folder's mode changes by lchmod, and a link found 
   fs.mkdirSync(outside);
   fs.symlinkSync(outside, link, "dir");
   fs.chmodSync(folder, 0o000);
-  const lchmodCalls: string[] = [];
+  const onMac = process.platform === "darwin";
   try {
     forceRepair(t, owned);
     // A reading open of the link is made to fail as the folder's does, so both reach the no-read fallback.
@@ -144,15 +139,21 @@ test("on macOS the unreadable folder's mode changes by lchmod, and a link found 
       if (path === link || (st?.isDirectory() && (st.mode & 0o400) === 0)) throw eacces(path);
       return open(path, flags, mode);
     });
-    // lchmod changes the entry at the path, never a link's target; a link here is never passed to it.
-    asPlatform("darwin", (path, mode) => {
-      lchmodCalls.push(String(path));
-      assert.equal(lstat(path).isSymbolicLink(), false);
-      fs.chmodSync(path, mode);
-    }, () => {
+    // On a Mac the real /bin/chmod runs. Elsewhere it is stood in for by its documented effect: `-h` changes the
+    // entry at the path (fchmodat with AT_SYMLINK_NOFOLLOW), and a link is never passed to it here.
+    const exec = childProcess.execFileSync;
+    const spawned = t.mock.method(childProcess, "execFileSync", ((file: string, args: readonly string[], options: unknown) => {
+      if (onMac) return exec(file, args, options as childProcess.ExecFileSyncOptions);
+      const target = args[args.length - 1];
+      assert.equal(lstat(target).isSymbolicLink(), false);
+      fs.chmodSync(target, lstat(target).mode | 0o700);
+      return Buffer.alloc(0);
+    }) as typeof childProcess.execFileSync);
+    asPlatform("darwin", () => {
       assert.deepEqual(removeOwnedTree(owned), { ok: true });
     });
-    assert.deepEqual(lchmodCalls, [folder]);
+    assert.deepEqual(spawned.mock.calls.map(call => [call.arguments[0], call.arguments[1]]),
+      [["/bin/chmod", ["-h", "u+rwx", "--", folder]]]);
     assert.equal(fs.existsSync(owned), false);
   } finally {
     t.mock.restoreAll();
@@ -170,7 +171,7 @@ test("where no no-read mode change exists, an unreadable folder is reported, not
     forceRepair(t, owned);
     ownerOpenSemantics(t);
     let result: ReturnType<typeof removeOwnedTree> | undefined;
-    asPlatform("freebsd", undefined, () => {
+    asPlatform("freebsd", () => {
       result = removeOwnedTree(owned);
     });
     assert.equal(result?.ok, false);
