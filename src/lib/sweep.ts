@@ -145,7 +145,7 @@ import { ghExec, ghJson, ghJsonAsync, ghLinesAsync, ghTextAsync, GhPaceWouldBloc
 import { readReviewEvidenceRecord } from "./review-evidence-record.js";
 import { withdrawStaleConflictedJudgePr } from "./machine-filing-judge.js";
 import type { AdmissionObserver, AdmissionSettings, AdmissionRead } from "./contributor-admission.js";
-import { isOwnerMergeOnlyHead, observeContributorAdmission } from "./arm-auto-merge.js";
+import { isOwnerMergeOnlyHead, observeContributorAdmission, type BeforeReviewRefresh } from "./arm-auto-merge.js";
 // @ts-expect-error — pure ESM policy constant shared with the dependency-free producer; tsconfig includes TS only.
 import { CODEQL_CONFIGURATION_NOT_FOUND } from "./code-scanning-merge-policy.mjs";
 // @ts-expect-error — pure ESM read-only adapter, the read path security-merge-admission.ts already uses.
@@ -1725,6 +1725,8 @@ export interface BuildSweepEffectsDeps {
   landFeedbackImpl?: (root: string) => { landed: boolean; error?: string } | Promise<{ landed: boolean; error?: string }>;
   /** W1-T8396: the failing tests' import closure and the trial-merge probe a refresh arm decides from. */
   readTestImportClosureImpl?: SweepDeps["readTestImportClosure"];
+  /** W1-T17608: the review command's refresh-before-review ask, put at eligibility; unset leaves it to `rmd review`. */
+  refreshHeadAtEligibilityImpl?: SweepDeps["refreshHeadAtEligibility"];
   reproduceFailingTestsOnMergeImpl?: SweepDeps["reproduceFailingTestsOnMerge"];
   /** W1-T4415 — marks one draft PR ready for review; the entrypoint adapter supplies the write. */
   readyDraftImpl?: (pr: OpenPrView) => void | Promise<void>;
@@ -2639,6 +2641,7 @@ export const SWEEP_EFFECT_SURFACE = [
   "readHostedProofResults",
   "reproduceFailingTestsOnMain",
   "readTestImportClosure", // W1-T8396
+  "refreshHeadAtEligibility", // W1-T17608
   "readReviewReuseReach", // W1-T9047
   "reproduceFailingTestsOnMerge", // W1-T8396
   "arm",
@@ -3348,6 +3351,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
   | "readHostedProofResults"
   | "reproduceFailingTestsOnMain"
   | "readTestImportClosure"
+  | "refreshHeadAtEligibility"
   | "readReviewReuseReach"
   | "reproduceFailingTestsOnMerge"
   | "arm"
@@ -6941,6 +6945,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
     readRedBaseRefreshFacts: (pr) => redBaseRefreshFactsFromRest(owner, repo, pr.prNumber),
     reproduceFailingTestsOnMain: deps.reproduceFailingTestsOnMainImpl,
     readTestImportClosure: deps.readTestImportClosureImpl,
+    refreshHeadAtEligibility: deps.refreshHeadAtEligibilityImpl,
     // W1-T9047 — two paced compares plus the proof tests' import closure. The compares are awaited: a
     // synchronous read here held the daemon loop for every refreshed PR's two GitHub round trips.
     readReviewReuseReach: reviewReuseReachReader({
@@ -21047,6 +21052,11 @@ export interface SweepDeps {
    *  stands that pull request down with no fix dispatched and no strike spent, and a later pass acts on the verdict the
    *  probe wrote to the ledger. The probe queue is host-wide and serial, so awaiting it held a whole batch 20-40 min. */
   detachBaseProbe?: boolean;
+  /** W1-T17608: the refresh-before-review ask (W1-T17021/W1-T17037) put when the sweep first records a head
+   *  review-eligible, on the context `rmd review` builds (src/cli/commands/review.ts refreshHeadAtEligibility). Absent,
+   *  the ask is put only by `rmd review` once a reviewer slot opens, as before. It is handed the pass's own ledger read,
+   *  so a daemon-loop pass never scans the ledger again for it. */
+  refreshHeadAtEligibility?: (pr: OpenPrView, ledger: ReadonlyArray<Record<string, unknown>>) => Promise<BeforeReviewRefresh>;
   /** W1-T5491: the light pass owns this review promise and releases its reservation on settlement. The daemon's
    *  full pass sets it too: it then waits for each review's disposition row, never for the review, and pulls the next. */
   detachReviewWait?: (work: Promise<void>) => void;
@@ -25284,7 +25294,11 @@ export async function drainInFlightReviews(opts: {
   closeRefills?: boolean;
 }): Promise<number> {
   // A drain is an exit: a freed lane must not refill behind it. The next light pass reopens refills.
-  if (opts.closeRefills !== false) closeLightPassRefills();
+  if (opts.closeRefills !== false) {
+    closeLightPassRefills();
+    // W1-T17646: a lost start's turn is this run's; the run after the exit starts from the review order alone.
+    lightPassReturnedHeads.clear();
+  }
   const running = [...inFlightReviewRuns.keys()];
   for (const work of running) opts.onWait?.(reviewRestartItem(work, inFlightReviewRuns.get(work)!));
   if (running.length === 0) return 0;
@@ -29263,13 +29277,16 @@ async function runSweepPinned(
     return reviewerCodeFreshnessBackoffReason(refusals, key, policy, now, recovery);
   };
   if (deps.repairAdmissionSurface !== "light") {
-    observeReviewEligibility(openPrs, deps, policy, now, ledgerLines, {
+    const eligibilityOutcomes: ReviewAdmissionOutcomes = {
       delivered: prior.reviewDelivered,
       pendingProofHolds: prior.reviewPendingProofHolds,
       refused: prior.reviewRefused,
       retryableThrows: prior.reviewRetryableThrows,
       retryableThrowCounts: prior.reviewRetryableThrowCounts,
-    }, "full");
+    };
+    observeReviewEligibility(openPrs, deps, policy, now, ledgerLines, eligibilityOutcomes, "full");
+    // W1-T17608: a full pass that first sees a head eligible puts the same ask; its claim then waits on the ruling.
+    await startEligibilityRefreshes(openPrs, deps, policy, now, ledgerLines, eligibilityOutcomes);
   }
   // Rotation retains arm_skipped receipts; sweep.disposed may prefer an older acted:true row.
   const idleHeads = new Map<number, string>();
@@ -30370,6 +30387,9 @@ async function runSweepPinned(
     if (reviewsInPlanLane(pr) && planReviewInFlight(pr)) {
       return { ok: false, deduped: false, wait: true, reason: "a plan filing review is already running for this head" };
     }
+    // W1-T17608: whichever pass selected it, no review starts on a head the sweep's refresh ask is updating or updated.
+    const refreshWait = eligibilityRefreshWait(pr);
+    if (refreshWait !== undefined) return { ok: false, deduped: false, wait: true, reason: refreshWait };
     if (claimedReviewKeys.has(reviewKey)) {
       return {
         ok: false,
@@ -37725,6 +37745,53 @@ function markUnstartedReview(key: string): () => void {
 }
 const expeditedReviewReservations = new Map<symbol, string>();
 
+/** W1-T17646 — every light-pass and refill pick, in pick order, until it starts, is released or is refused at its start check.
+ *  A pick charges no slot before its start (W1-T16878), so a later pick whose walk ends first takes the room an earlier,
+ *  slower pick was chosen for. OBSERVED 2026-12-21 on core #23051: picked first at 14:40, 15:08 and 15:39Z and refused at
+ *  start 12 times while 13 later picks started. Only a pick of a head that already lost its start once (`returned`) holds a
+ *  turn, so W1-T16878's case, picks that never reached their start, still leaves the next pass its room. */
+let lightPassPickSequence = 0;
+const lightPassUnstartedPicks = new Map<string, { seq: number; prNumber: number; pickedAtMs: number; returned: boolean }>();
+/** W1-T17646: heads (by head key) refused at their start check for want of room, until one of their picks starts. */
+const lightPassReturnedHeads = new Set<string>();
+
+/** W1-T17646: records a pick; the returned call ends it (`started` true when it passed its start check), once, and only its own. */
+function recordLightPassPick(key: string, prNumber: number, pickedAtMs: number): (outcome?: "started" | "refused") => void {
+  const seq = ++lightPassPickSequence;
+  lightPassUnstartedPicks.set(key, { seq, prNumber, pickedAtMs, returned: lightPassReturnedHeads.has(key) });
+  return (outcome) => {
+    if (outcome === "started") lightPassReturnedHeads.delete(key);
+    if (outcome === "refused") lightPassReturnedHeads.add(key);
+    if (lightPassUnstartedPicks.get(key)?.seq === seq) lightPassUnstartedPicks.delete(key);
+  };
+}
+
+/** W1-T17646: how long an unstarted pick holds its turn — the p95 of measured reservation-to-start waits (W1-T16879's
+ *  `reserved_to_start_ms` on `sweep.review_admitted`). With fewer than three samples no pick holds a turn, as before. */
+export function lightPassPickTurnMs(lines: ReadonlyArray<Record<string, unknown>>): number | undefined {
+  const waits = lines.flatMap((row) => row.step === "sweep.review_admitted" && typeof row.reserved_to_start_ms === "number" &&
+    Number.isFinite(row.reserved_to_start_ms) ? [row.reserved_to_start_ms] : []);
+  return waits.length < 3 ? undefined : quantile(waits, 0.95);
+}
+
+/** W1-T17646: the earlier unstarted picks still holding their turn ahead of `key`'s own pick, in pick order. */
+function earlierUnstartedPicks(key: string, nowMs: number, turnMs: number | undefined): number[] {
+  if (turnMs === undefined) return [];
+  const own = lightPassUnstartedPicks.get(key)?.seq ?? Infinity;
+  return [...lightPassUnstartedPicks].filter(([other, pick]) =>
+    other !== key && pick.returned && pick.seq < own && nowMs - pick.pickedAtMs <= turnMs)
+    .sort(([, a], [, b]) => a.seq - b.seq).map(([, pick]) => pick.prNumber);
+}
+
+/** W1-T17646: the start-check refusal for a pick whose room is held by earlier unstarted picks, or undefined to go on. */
+function earlierPicksHoldTheRoom(key: string, room: { bound: number; inFlight: number }, nowMs: number,
+  turnMs: number | undefined): string | undefined {
+  const earlier = earlierUnstartedPicks(key, nowMs, turnMs);
+  if (earlier.length === 0 || room.bound > earlier.length) return undefined;
+  return `not admitted this pass: semantic post-review admission bound ${room.bound}${inFlightNote(room.inFlight)}` +
+    `; held for earlier picks ${earlier.map((n) => `#${n}`).join(", ")}`;
+}
+
 function reserveExpeditedReview(pr: OpenPrView): () => void {
   const token = Symbol();
   expeditedReviewReservations.set(token, lightPassHeadKey(pr));
@@ -38446,6 +38513,7 @@ async function runSweepLightPassCore(
     freshnessBackoffs,
   };
   observeReviewEligibility(openPrs, deps, policy, now, selectionLedgerLines, outcomes, "light");
+  await startEligibilityRefreshes(openPrs, deps, policy, now, selectionLedgerLines, outcomes);
   await resolveUnreadPlanLanes(openPrs.filter((pr) => !reviewAdmissionOutcomeKnown(pr, outcomes, policy, now)), deps, policy, now);
   const ownQueueDepth = reviewAdmissionQueueDepth(openPrs, policy, now, outcomes, selectionLedgerLines);
   const queueDepth = deps.snapshotOpenPrs === undefined ? ownQueueDepth
@@ -38473,7 +38541,8 @@ async function runSweepLightPassCore(
     flowShares === undefined ? lightPassUnstartedReviews.size : 0);
   const expediteShare = reviewExpediteShare(policySemanticBound);
   let expeditedInFlight = expeditedReviewsInFlight();
-  const unreserved = openPrs.filter((pr) => !lightPassReservedHeads.has(lightPassHeadKey(pr)));
+  // W1-T17608: a head the sweep's refresh ask holds takes no review slot this pass.
+  const unreserved = openPrs.filter((pr) => !lightPassReservedHeads.has(lightPassHeadKey(pr)) && eligibilityRefreshWait(pr) === undefined);
   // W1-T14903: every admission in this pass yields re-reviews by the pass's ONE pinned snapshot, and (W1-T17054) by the
   // one build hold pinned with it.
   const yieldsToBuild = reReviewYieldToBuild(
@@ -38505,13 +38574,18 @@ async function runSweepLightPassCore(
   // W1-T16878: each head's start (or release) clears its unstarted mark, set only when no flow plan governs the pass.
   const unstartedMarks = new Map<number, () => void>(flowShares !== undefined ? []
     : spawning.map((pr) => [pr.prNumber, markUnstartedReview(lightPassHeadKey(pr))]));
+  // W1-T17646: each pick holds its turn at the start checks of later picks, here and in every overlapping pass and refill.
+  const pickTurnMs = lightPassPickTurnMs(selectionLedgerLines);
+  const pickEnds = new Map(spawning.map((pr) =>
+    [pr.prNumber, recordLightPassPick(lightPassHeadKey(pr), pr.prNumber, deps.now ? deps.now() : systemClock.now())]));
   // W1-T16879: each reserved head times its way from this reservation to its review's start.
   const reviewStartTimers = new Map(spawning.map((pr) =>
     [pr.prNumber, openReviewStartTimer(() => (deps.now ? deps.now() : systemClock.now()))]));
   // The eligible spawning-lane PRs this pass could not admit, in review order. A lane this pass frees
   // admits the next of them at once (`refillFreedLanes` below) instead of idling until another pass.
   const refillTail = selectReviewAdmissions(
-    openPrs.filter((pr) => !spawningHeads.has(pr.prNumber) && !lightPassReservedHeads.has(lightPassHeadKey(pr))),
+    openPrs.filter((pr) => !spawningHeads.has(pr.prNumber) && !lightPassReservedHeads.has(lightPassHeadKey(pr)) &&
+      eligibilityRefreshWait(pr) === undefined),
     policy, now, outcomes, openPrs.length, undefined, needsPerson, queuedAt, yieldsToBuild, selectionLedgerLines,
     reviewIsExpedited, Infinity,
   ).spawning;
@@ -38636,11 +38710,15 @@ async function runSweepLightPassCore(
   const beforeLightReviewStart = (pr: OpenPrView, sharedSlot: boolean): string | undefined => {
     if (!spawningHeads.has(pr.prNumber)) return undefined;
     const room = sharedSlot ? undefined : flowShares !== undefined ? ordinaryReviewRoom() : startRoom();
-    if (room !== undefined && room.bound === 0) {
+    const heldForEarlier = room === undefined || room.bound === 0 ? undefined
+      : earlierPicksHoldTheRoom(lightPassHeadKey(pr), room, deps.now ? deps.now() : systemClock.now(), pickTurnMs);
+    const lostRoom = room !== undefined && (room.bound === 0 || heldForEarlier !== undefined);
+    pickEnds.get(pr.prNumber)?.(lostRoom ? "refused" : "started");
+    if (room !== undefined && lostRoom) {
       // Keep the previous review order when a slot opens during this pass.
       const firstUnselected = refillTail.findIndex(head => !spawningHeads.has(head.prNumber));
       refillTail.splice(firstUnselected === -1 ? refillTail.length : firstUnselected, 0, pr);
-      return `not admitted this pass: semantic post-review admission bound 0${inFlightNote(room.inFlight)}`;
+      return heldForEarlier ?? `not admitted this pass: semantic post-review admission bound 0${inFlightNote(room.inFlight)}`;
     }
     startedSpawning.add(pr.prNumber);
     unstartedMarks.get(pr.prNumber)?.();
@@ -38659,6 +38737,7 @@ async function runSweepLightPassCore(
         unsettledSpawning--;
         startedSpawning.delete(pr.prNumber);
         unstartedMarks.get(pr.prNumber)?.();
+        pickEnds.get(pr.prNumber)?.();
       } else planLaneReviewsInFlight--;
       lightPassReservedHeads.delete(headKey);
       releaseReviewSlot();
@@ -38786,6 +38865,8 @@ async function runSweepLightPassCore(
                       : heldElsewhere.has(lightPassHeadKey(pr))
                       // W1-T7955: the review is running, admitted by an overlapping pass — not a lost admission.
                       ? "review already in flight for this head (admitted by an overlapping light pass)"
+                      : eligibilityRefreshWait(pr) !== undefined
+                      ? eligibilityRefreshWait(pr)!
                       : (pr as SweepPrView).requeueHoldUnread !== undefined
                       ? `not admitted this pass: review holds unreadable (${(pr as SweepPrView).requeueHoldUnread})`
                       : planLaneEvidencePending(pr)
@@ -39148,6 +39229,7 @@ async function runSweepLightPassCore(
     lightPassReservedHeads.add(key);
     refillTurn.add(key);
     const markStarted = refillAllocation === undefined ? markUnstartedReview(key) : undefined;
+    const endPick = recordLightPassPick(key, next.prNumber, nowMs);
     // W1-T16879: the refilled review times its way from this reservation to its start, its live head read first.
     const startTimer = openReviewStartTimer(() => (deps.now ? deps.now() : systemClock.now()));
     const reason = reviewExpediteReason(next);
@@ -39160,6 +39242,7 @@ async function runSweepLightPassCore(
       if (lightPassHeadReleases.get(key) === release) lightPassHeadReleases.delete(key);
       lightPassSpawningReservations--;
       markStarted?.();
+      endPick();
       lightPassReservedHeads.delete(key);
       releaseReviewSlot();
       return true;
@@ -39219,13 +39302,17 @@ async function runSweepLightPassCore(
     };
     const recheckOrdinaryRoom: SweepDeps["beforeLightReviewStart"] = (_pr, sharedSlot) => {
       if (!sharedSlot) {
-        const { bound, inFlight } = ordinaryRoomAtStart();
-        if (bound === 0) {
+        const room = ordinaryRoomAtStart();
+        const heldForEarlier = room.bound === 0 ? undefined
+          : earlierPicksHoldTheRoom(key, room, deps.now ? deps.now() : systemClock.now(), pickTurnMs);
+        if (room.bound === 0 || heldForEarlier !== undefined) {
+          endPick("refused");
           refilledHeads.delete(key);
           refillTail.splice(index, 0, next);
-          return `not admitted this pass: semantic post-review admission bound 0${inFlightNote(inFlight)}`;
+          return heldForEarlier ?? `not admitted this pass: semantic post-review admission bound 0${inFlightNote(room.inFlight)}`;
         }
       }
+      endPick("started");
       markStarted?.();
       return undefined;
     };
@@ -39359,6 +39446,64 @@ function reviewAdmissionOutcomeKnown(
     retryableReviewThrowBackoffReason(outcomes.retryableThrows ?? EMPTY_RETRYABLE_REVIEW_THROWS, key, policy, now, outcomes.retryableThrowCounts) !==
       undefined
   );
+}
+
+/** W1-T17608: each open pull request's newest head the sweep put the refresh-before-review ask for, by PR url, and its
+ *  ruling once the ask settles. One ask per head per process; a newer head replaces the entry. */
+const eligibilityRefreshes = new Map<string, { headSha: string; ruling?: BeforeReviewRefresh }>();
+
+/** W1-T17608: why no review is admitted for this head now, or undefined: the sweep's refresh ask for it still runs (two
+ *  writers would race for its branch), or it ruled the head refreshed, so its branch was updated (or already had been) and
+ *  its new head is the one reviewed. Every other ruling admits the head as before, and `rmd review` asks again. */
+export function eligibilityRefreshWait(pr: Pick<OpenPrView, "prUrl" | "headSha">): string | undefined {
+  const asked = eligibilityRefreshes.get(pr.prUrl);
+  if (asked?.headSha !== pr.headSha) return undefined;
+  if (asked.ruling === undefined) return ELIGIBILITY_REFRESH_RUNNING_REASON;
+  return asked.ruling.outcome === "refreshed" ? `${ELIGIBILITY_REFRESHED_REASON} (${asked.ruling.cause ?? "refreshed"})` : undefined;
+}
+/** W1-T17608: the stand-down while the sweep's refresh-before-review ask for the head runs detached. */
+export const ELIGIBILITY_REFRESH_RUNNING_REASON = "refresh-before-review ask running for this head";
+/** W1-T17608: the stand-down of a head the sweep's ask ruled refreshed. */
+export const ELIGIBILITY_REFRESHED_REASON = "refreshed before review at eligibility; its new head is reviewed instead";
+
+/** W1-T17608 (invariant no-writer-race): a head the sweep may ask about — one naming a task, out of the plan lane, not a
+ *  draft, with no red check and no pending review status, that the review lane would admit now. The ask's own last word
+ *  (a red check or another reviewer's claim read fresh, a fix round writing the head) and its once-per-head check still run. */
+function eligibilityRefreshDue(pr: OpenPrView, policy: SweepPolicy, now: number, lines: ReadonlyArray<Record<string, unknown>>,
+  outcomes: ReviewAdmissionOutcomes): boolean {
+  return pr.taskId !== undefined && pr.headRefName !== undefined && pr.isDraft !== true && pr.checksState !== "red" && pr.reviewState !== "pending" &&
+    !reviewsInPlanLane(pr) && !planLaneEvidencePending(pr) && reviewerCodeAdmissionDue(pr, policy, now, lines) &&
+    !reviewAdmissionOutcomeKnown(pr, outcomes, policy, now);
+}
+
+/** W1-T17608 — PUT THE REFRESH-BEFORE-REVIEW ASK WHEN A HEAD TURNS REVIEW-ELIGIBLE, NOT WHEN A REVIEWER SLOT OPENS. Asked
+ *  only inside `rmd review`, every refresh cost one wait for a slot and a second after the new CI (85 stand-downs in 7 days,
+ *  about 1,267 minutes). Each due head's ask starts here and runs detached, as W1-T17501 runs a base probe: the pass waits
+ *  one macrotask, so an ask the host already answered settles in it, and a later pass reads any other. Meanwhile the pass
+ *  admits every other head. The ruling comes from the review lane's own rule and context: this changes when it is asked,
+ *  never what it decides, and `rmd review` still asks at its start as the backstop. */
+export async function startEligibilityRefreshes(prs: readonly OpenPrView[], deps: Pick<SweepDeps, "refreshHeadAtEligibility" | "dryRun">,
+  policy: SweepPolicy, now: number, lines: ReadonlyArray<Record<string, unknown>>, outcomes: ReviewAdmissionOutcomes): Promise<void> {
+  const ask = deps.refreshHeadAtEligibility;
+  if (ask === undefined || deps.dryRun) return;
+  let started = false;
+  for (const pr of prs) {
+    if (eligibilityRefreshes.get(pr.prUrl)?.headSha === pr.headSha || !eligibilityRefreshDue(pr, policy, now, lines, outcomes)) continue;
+    const entry: { headSha: string; ruling?: BeforeReviewRefresh } = { headSha: pr.headSha };
+    eligibilityRefreshes.set(pr.prUrl, entry);
+    const work = Promise.resolve().then(() => ask(pr, lines)).then((ruling) => { entry.ruling = ruling; }, (error: unknown) => {
+      entry.ruling = { outcome: "unread", why: String((error as Error)?.message ?? error) };
+    });
+    detachSweepAction(work, { actionKind: "light-pass-action", taskId: pr.taskId ?? `PR-${pr.prNumber}` });
+    started = true;
+  }
+  // Not a time bound: one macrotask lets an ask that needed no read settle before this pass selects.
+  if (started) await new Promise<void>((resolve) => { setImmediate(resolve); });
+}
+
+/** W1-T17608 test seam: forget every eligibility ask this process made. */
+export function resetEligibilityRefreshes(): void {
+  eligibilityRefreshes.clear();
 }
 
 /** Record observed eligibility before either admission bound. It is not PR creation time or

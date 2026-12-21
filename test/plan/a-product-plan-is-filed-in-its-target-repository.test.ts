@@ -107,8 +107,9 @@ function fixture(t: TestContext, opts: { productPlan?: string } = {}) {
     const observed={};
     let filedId="W1-T5";
     const task=(origin)=>["- id: "+filedId,"  title: a new filing","  repo: remudero","  origin: "+origin,"  depends_on: []","  type: implement",
+      // W1-T17655: the proof names a path in files:, since a filed shard's self-lint now blocks proof-scope as its gate does.
       "  verify: auto","  status: queued","  attempts: 0","  design: 'NO-INVARIANTS: a fixture filing with no prior behavior'","  files: [test/fixture.test.ts]","  acceptance:","    - claim: fixture",
-      "      proof: 'grep: seed in plan/tasks.yaml'",""].join("\n");
+      "      proof: 'grep: fixture in test/fixture.test.ts'",""].join("\n");
     const result=(text)=>({sessionId:"fixture",costUsd:0,text,blocks:[text],stderr:"",subtype:"success",isError:false,apiError:false,
       numTurns:1,model:"fixture",effort:"high",tokens:{input:0,output:0,cacheRead:0,cacheCreation:0},totalCostUsd:0,
       billingMode:"subscription",verdict:"success",qualitySuspect:false,compactionEvents:[],childEnvKeys:[]});

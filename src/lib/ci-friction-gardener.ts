@@ -504,6 +504,29 @@ export interface CiFrictionCausePrice {
   prs: number;
 }
 
+/** Roll up existing prices without changing their pricing or rounding their minutes. */
+export function ciFrictionClassSplit(prices: readonly CiFrictionCausePrice[]): {
+  perClassMinutes: Record<CiFrictionTestClass, number>;
+  totalMinutes: number;
+  dominantClass: CiFrictionTestClass | undefined;
+  dominantShare: number;
+} {
+  const perClassMinutes: Record<CiFrictionTestClass, number> = { "docs-index": 0, ratchet: 0, census: 0, other: 0 };
+  let totalMinutes = 0;
+  for (const price of prices) {
+    perClassMinutes[ciFrictionTestClass(price.cause.name)] += price.minutes;
+    totalMinutes += price.minutes;
+  }
+  let dominantClass: CiFrictionTestClass | undefined;
+  if (totalMinutes > 0) {
+    for (const cls of Object.keys(perClassMinutes) as CiFrictionTestClass[]) {
+      if (dominantClass === undefined || perClassMinutes[cls] > perClassMinutes[dominantClass]) dominantClass = cls;
+    }
+  }
+  return { perClassMinutes, totalMinutes, dominantClass,
+    dominantShare: dominantClass === undefined ? 0 : perClassMinutes[dominantClass] / totalMinutes };
+}
+
 /** A gate prices friction only on red runs that cost minutes; {@link priceCiFrictionCauses} and
  *  {@link ciFrictionGatePricedPrs} share this rule so a PR is never charged by one and missed by the other. */
 const gatePricesRedRuns = (g: GateFireRate): g is GateFireRate & { redMinutes: number } => g.redMinutes !== undefined && g.redMinutes > 0;
