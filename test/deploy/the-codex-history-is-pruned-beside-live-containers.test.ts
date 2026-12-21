@@ -2,7 +2,7 @@
 // databases open. Drives the real script against real WAL databases with a second connection held open.
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { chmodSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, readFileSync, statSync, writeFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
@@ -37,8 +37,8 @@ function home(t: TestContext, opts: { autoVacuum?: number; indexed?: boolean } =
 
 /** A `docker` that lists these containers (stopped ones only under `ps -a`) with these mounts. */
 function containers(h: Home, all: Record<string, Array<{ Source: string; Destination: string }>>): void {
-  const cases = Object.entries(all).map(([name, mounts]) => `  *" ${name}") echo '${JSON.stringify(mounts)}' ;;`);
-  writeFileSync(h.docker, ["#!/usr/bin/env bash", `if [ "$1" = ps ]; then [ "$2" = -a ] && printf '%s\\n' ${Object.keys(all).join(" ")}; exit 0; fi`,
+  const cases = Object.entries(all).map(([name, mounts]) => `  *" id-${name}") echo '${JSON.stringify(mounts)}' ;;`);
+  writeFileSync(h.docker, ["#!/usr/bin/env bash", `if [ "$1" = ps ]; then [ "$2" = -a ] && printf '%s\\n' ${Object.keys(all).map((name) => `"id-${name} ${name}"`).join(" ")}; exit 0; fi`,
     'case "$*" in', ...cases, "  *) exit 1 ;;", "esac", ""].join("\n"));
   chmodSync(h.docker, 0o755);
 }
@@ -223,6 +223,39 @@ test("a thread whose rollout file is in any container's sessions folder is kept,
   const r = prune(h);
   assert.equal(r.status, 0, r.stdout + r.stderr);
   assert.deepEqual(ids(h), ["in-running", "in-stopped"]);
+});
+
+test("a container that is gone before its inspect does not stop the prune, and one Docker keeps listing does", (t) => {
+  const h = home(t);
+  thread(h, "gone", 30);
+  thread(h, "in-late", 30);
+  const late = join(h.root, "late");
+  mkdirSync(late);
+  writeFileSync(join(late, "in-late.jsonl"), "{}\n");
+  const seen = join(h.root, "listed-once");
+  /** Lists `first`, then `rest` from the second listing on. Only `id-late` can be inspected. */
+  const docker = (first: string[], rest: string[], error = "Error: No such object: x") => {
+    const print = (lines: string[]) => `printf '%s\\n' ${lines.map((l) => `"${l}"`).join(" ")}`;
+    const mounts = JSON.stringify([{ Source: h.codex, Destination: MOUNT }, { Source: late, Destination: `${MOUNT}/sessions` }]);
+    rmSync(seen, { force: true });
+    writeFileSync(h.docker, ["#!/usr/bin/env bash",
+      `if [ "$1" = ps ]; then if [ -e ${seen} ]; then ${print(rest)}; else touch ${seen}; ${print(first)}; fi; exit 0; fi`,
+      `case "$*" in *" id-late") echo '${mounts}' ;; *) echo '${error}' >&2; exit 1 ;; esac`, ""].join("\n"));
+  };
+  for (const [first, rest, error] of [
+    [["id-late late", "id-stuck stuck"], ["id-late late", "id-stuck stuck"], undefined],
+    [["id-late late", "id-brief brief"], ["id-late late"], "Error: permission denied"],
+    [["id-late late", "id-nameless "], ["id-late late"], "Error: permission denied"],
+  ] as const) {
+    docker([...first], [...rest], error);
+    assert.match(prune(h).stdout, /deleted nothing — docker could not be read/);
+    assert.equal(ids(h).length, 2);
+  }
+  // The first listing names a brief container and one being removed; the second also sees the container that replaced it.
+  docker(["id-brief brief", "id-nameless "], ["id-nameless ", "id-late late"]);
+  const r = prune(h);
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.deepEqual(ids(h), ["in-late"], "the replacement's sessions folder was found");
 });
 
 test("a Codex home with no state database is left alone", (t) => {

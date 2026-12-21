@@ -66,19 +66,35 @@ const files = (re) => fs.readdirSync(tree).filter((n) => re.test(n)).sort().map(
 function present(p) {
   try { fs.statSync(p); return true; } catch (e) { return !(e?.code === "ENOENT" || e?.code === "ENOTDIR"); }
 }
-/** The sessions folder of every container, running or stopped, that mounts this Codex home. */
+/** The sessions folder of every container, running or stopped, that mounts this Codex home. Short-lived containers
+ *  come and go all day, so one that Docker no longer knows between the listing and its inspect is gone: the listing is
+ *  read again, which also sees whatever replaced it. Docker lists a container it is removing without its name, and that
+ *  one is skipped. A named container that stays listed and unknown is an error, like every other Docker error. */
 function containerSessions() {
+  for (let pass = 1; ; pass++) {
+    try { return listedSessions(); } catch (e) {
+      if (!/no such (?:object|container)/i.test(String(e?.stderr ?? "")) || pass === 5) throw e;
+      sleep(200);
+    }
+  }
+}
+function listedSessions() {
   const docker = (...a) => execFileSync(process.env.RMD_CODEX_HISTORY_DOCKER || "docker", a, { encoding: "utf8", maxBuffer: 64 * 1024 * 1024, stdio: ["ignore", "pipe", "pipe"] });
   const real = (p) => { try { return fs.realpathSync(p); } catch { return path.resolve(p); } };
   const home = real(tree);
   const found = [];
-  for (const name of docker("ps", "-a", "--format", "{{.Names}}").split("\n").filter(Boolean)) {
-    const mounts = JSON.parse(docker("inspect", "--format", "{{json .Mounts}}", name)) ?? [];
+  for (const line of docker("ps", "-a", "--no-trunc", "--format", "{{.ID}} {{.Names}}").split("\n").filter(Boolean)) {
+    const [id, name] = line.split(" ");
+    let mounts;
+    try { mounts = JSON.parse(docker("inspect", "--format", "{{json .Mounts}}", id)) ?? []; } catch (e) {
+      if (!name && /no such (?:object|container)/i.test(String(e?.stderr ?? ""))) continue;
+      throw e;
+    }
     for (const m of mounts) {
       const source = real(m.Source ?? "");
       if (home !== source && !home.startsWith(source === "/" ? "/" : `${source}/`)) continue;
       const inside = path.posix.join(m.Destination, path.relative(source, home), "sessions");
-      found.push({ name, dir: mounts.find((x) => path.posix.normalize(x.Destination) === inside)?.Source ?? path.join(tree, "sessions") });
+      found.push({ name: name || id, dir: mounts.find((x) => path.posix.normalize(x.Destination) === inside)?.Source ?? path.join(tree, "sessions") });
     }
   }
   return found;
