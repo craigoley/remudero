@@ -4124,7 +4124,7 @@ export function ratifyCliGateway(repoRoot: string, logDir: string, seams?: Ratif
 // W1-T17679: the approval job store; `<sha256>.json` is queued, `.running.json` claimed.
 export const APPROVAL_JOBS_DIR = "approval-jobs";
 
-export interface ApprovalJob { version: "approval-job-v1"; proposalId: string; queuedAt: string; runnerPid?: number; startedAt?: string }
+export interface ApprovalJob { version: "approval-job-v1"; proposalId: string; queuedAt: string; runner?: string; startedAt?: string }
 export type ApprovalJobQueued = { outcome: "queued" | "already_queued" };
 
 const approvalJobKey = (proposalId: string) => createHash("sha256").update(proposalId).digest("hex");
@@ -4159,18 +4159,9 @@ export function publishApprovalJob(path: string, job: ApprovalJob, exclusive: bo
   }
 }
 
-export const pidAlive = (pid: number | undefined): boolean => {
-  if (pid === undefined) return false;
-  try { process.kill(pid, 0); return true; } catch (error) {
-    // deliberate: signal 0 probes only; EPERM means the pid exists under another user.
-    return (error as NodeJS.ErrnoException).code === "EPERM";
-  }
-};
-
-export function approvalJobInFlight(stateDir: string, proposalId: string, alive: (pid: number | undefined) => boolean = pidAlive): boolean {
-  if (existsSync(queuedJobPath(stateDir, proposalId))) return true;
-  const running = readApprovalJob(runningJobPath(stateDir, proposalId));
-  return running !== undefined && alive(running.runnerPid);
+// A claim counts while its file stands: serve cannot probe a pid in the daemon's container. The daemon clears a dead one.
+export function approvalJobInFlight(stateDir: string, proposalId: string): boolean {
+  return existsSync(queuedJobPath(stateDir, proposalId)) || existsSync(runningJobPath(stateDir, proposalId));
 }
 
 export function queueApprovalJob(stateDir: string, ledgerPath: string, proposalId: string, clock: Clock = systemClock): ApprovalJobQueued {
@@ -4180,7 +4171,6 @@ export function queueApprovalJob(stateDir: string, ledgerPath: string, proposalI
   appendPanelLedger(ledgerPath, "ratify.approval_queued", proposalId, "ratify-gateway", { verb: "approve" }, clock);
   return { outcome: "queued" };
 }
-
 
 interface ApproveProposalInput {
   proposalId: string;

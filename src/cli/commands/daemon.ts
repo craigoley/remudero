@@ -47,7 +47,7 @@ import { createGardenerRuntimeWriter } from "../../lib/gardener-runtime.js";
 import { daemonSreLaneInput, resolveSreLaneInstance, sreLaneEnabled, sreLaneStartRow, SRE_LANE_FLOW_SLICE, type SreLaneInput } from "../../lib/sre-lane.js";
 import { daemonSreRunbookHost, daemonSreRunbookPass, readRunbookReceipts, sreRunbookCatalog } from "../../lib/sre-runbooks.js";
 import { daemonBreakerRunbookHost } from "../../lib/breaker-release.js";
-import { APPROVAL_JOBS_DIR, inboxThreadStorePath, pidAlive, publishApprovalJob, queuedJobPath, readApprovalJob, runningJobPath, type ApprovalJob, type RatifyCliHandle } from "../../lib/panel-graph.js";
+import { APPROVAL_JOBS_DIR, inboxThreadStorePath, publishApprovalJob, queuedJobPath, readApprovalJob, runningJobPath, type ApprovalJob, type RatifyCliHandle } from "../../lib/panel-graph.js";
 import { createThreadEventSync, registryThreadItems, type InboxResponderDeps } from "../../lib/inbox-responder.js";
 import type { InboxCausalScope } from "../../lib/inbox-thread.js";
 import { gitRecommendationEvidence, RECOMMENDATION_SEED_PATH } from "../../lib/inbox-recommendation.js";
@@ -230,13 +230,14 @@ export interface ApprovalJobRunner {
   approve: (proposalId: string) => Promise<void> | void;
   log: (step: string, extra?: Record<string, unknown>) => void;
   clock?: Clock;
-  pid?: number;
-  alive?: (pid: number | undefined) => boolean;
+  /** This daemon process, stamped on each claim. A pid cannot say it: a new container reuses the last one's. */
+  runner: string;
 }
 
 /** One admission: the oldest queued job is claimed and started when measured memory fits, and held otherwise.
  *  Resolves once the start is decided; the started approval settles on its own and then clears its claim.
- *  A claim whose runner died is cleared, never run again: its child may already have opened the plan PR. */
+ *  The caller holds the drain lock, so another runner's claim is a former daemon's. It is cleared, never run again: its
+ *  child may already have opened the plan PR. */
 export function admitQueuedApprovalJob(runner: ApprovalJobRunner): { state: "idle" | "held" | "started"; proposalId?: string; settled?: Promise<void> } {
   const dir = join(runner.stateDir, APPROVAL_JOBS_DIR);
   let names: string[];
@@ -244,16 +245,15 @@ export function admitQueuedApprovalJob(runner: ApprovalJobRunner): { state: "idl
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return { state: "idle" };
     throw error;
   }
-  const alive = runner.alive ?? pidAlive;
   const queued: ApprovalJob[] = [];
   for (const name of names) {
     if (!/^[a-f0-9]{64}(?:\.running)?\.json$/.test(name)) continue;
     const job = readApprovalJob(join(dir, name));
     if (!job) continue;
     if (!name.endsWith(".running.json")) { queued.push(job); continue; }
-    if (alive(job.runnerPid)) continue;
+    if (job.runner === runner.runner) continue;
     try { unlinkSync(join(dir, name)); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
-    runner.log("ratify.approval_abandoned", { task_id: job.proposalId, runner_pid: job.runnerPid ?? null });
+    runner.log("ratify.approval_abandoned", { task_id: job.proposalId, runner: job.runner ?? null });
   }
   const next = queued.sort((a, b) => a.queuedAt.localeCompare(b.queuedAt))[0];
   if (!next) return { state: "idle" };
@@ -270,14 +270,15 @@ export function admitQueuedApprovalJob(runner: ApprovalJobRunner): { state: "idl
     throw error;
   }
   const clock = runner.clock ?? systemClock;
-  publishApprovalJob(claim, { ...next, runnerPid: runner.pid ?? process.pid, startedAt: clock.iso() }, false);
+  publishApprovalJob(claim, { ...next, runner: runner.runner, startedAt: clock.iso() }, false);
   runner.log("ratify.approval_admitted", { task_id: next.proposalId, queued_at: next.queuedAt });
   const settled = (async () => {
     try { await runner.approve(next.proposalId); } catch (error) {
       // The owned gateway's approve never rejects; were one to, its fate is the hand-off failure the fleet lane reads.
       runner.log("ratify.handoff_failed", { task_id: next.proposalId, verb: "approve", reason: String((error as Error)?.message ?? error) });
     } finally {
-      try { unlinkSync(claim); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") runner.log("ratify.approval_claim_unremoved", { task_id: next.proposalId, error: String(error) }); }
+      // A successor may have cleared this claim and started a newer approval of the same proposal: leave that one.
+      try { if (readApprovalJob(claim)?.runner === runner.runner) unlinkSync(claim); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") runner.log("ratify.approval_claim_unremoved", { task_id: next.proposalId, error: String(error) }); }
     }
   })();
   return { state: "started", proposalId: next.proposalId, settled };
@@ -309,8 +310,9 @@ export function startApprovalJobPump(runner: ApprovalJobRunner & { held?: () => 
 export function daemonApprovalJobPump(input: {
   stateDir: string; gateway: Pick<RatifyCliHandle, "approve">; admit: ApprovalJobAdmission; held: () => boolean;
   log: (step: string, extra?: Record<string, unknown>) => void; intervalMs: number;
+  runner?: string;
 }): ReturnType<typeof startApprovalJobPump> {
-  return startApprovalJobPump({ stateDir: input.stateDir, admit: input.admit, held: input.held, log: input.log,
+  return startApprovalJobPump({ stateDir: input.stateDir, runner: input.runner ?? randomUUID(), admit: input.admit, held: input.held, log: input.log,
     approve: (proposalId) => input.gateway.approve(proposalId) }, input.intervalMs);
 }
 
@@ -2398,7 +2400,7 @@ export async function daemonCommand(
     log("dispatch.claim_sweep_failed", { surface: "boot-sweep", error: String((error as Error)?.message ?? error).slice(0, 300) });
   });
   cleanup.push({ resource: "claim_sweep", close: () => claimSweepSettled });
-  // W1-T17679: Console approvals queued by serve start here, one per poll, when measured memory admits them.
+  // W1-T17679: Console approvals queued by serve start here, as many as measured memory admits.
   const approvalJobs = daemonApprovalJobPump({ stateDir: dirname(ledgerPath), gateway: fleetRatify,
     admit: memoryGovernorGateFor(ledgerPath, runId, undefined, deps.readAvailableMemoryMib),
     held: () => retirement.retired() || checkStop() !== undefined, log, intervalMs: opts.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS });

@@ -8,13 +8,13 @@
  */
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
 import { test } from "node:test";
 
 import { daemonApprovalJobPump, type ApprovalJobAdmission } from "#src/cli/commands/daemon.js";
-import { APPROVAL_JOBS_DIR, buildPanelGraphRoutes, ratifyCliGateway, type PanelGraphDeps, type RatifyCliTree } from "#src/lib/panel-graph.js";
+import { APPROVAL_JOBS_DIR, buildPanelGraphRoutes, publishApprovalJob, queuedJobPath, ratifyCliGateway, readApprovalJob, runningJobPath, type PanelGraphDeps, type RatifyCliTree } from "#src/lib/panel-graph.js";
 import { createService } from "#src/lib/service.js";
 import type { GitHub } from "#src/lib/status.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
@@ -100,9 +100,9 @@ const fits: ApprovalJobAdmission = () => undefined;
 const short: ApprovalJobAdmission = () => ({ deferred: true, observedAvailableMib: 900, floorMib: 1536, tier: "container-short" });
 
 /** One daemon pump tick: started on a long interval so the test alone decides when the next reading is taken. */
-function pumpOnce(root: string, gateway: ReturnType<typeof ownedGateway>["gateway"], admit: ApprovalJobAdmission) {
+function pumpOnce(root: string, gateway: Pick<ReturnType<typeof ownedGateway>["gateway"], "approve">, admit: ApprovalJobAdmission, runner = "daemon-1") {
   const logged: Array<{ step: string; extra?: Record<string, unknown> }> = [];
-  const pump = daemonApprovalJobPump({ stateDir: join(root, "state"), gateway, admit, held: () => false, intervalMs: 3_600_000,
+  const pump = daemonApprovalJobPump({ stateDir: join(root, "state"), gateway, admit, runner, held: () => false, intervalMs: 3_600_000,
     log: (step, extra) => { logged.push({ step, extra }); } });
   pump.stop();
   return { pump, logged };
@@ -184,4 +184,59 @@ test("W1-T17679 invariant: a second approval waits on memory, not a count", asyn
 
   pumpOnce(root, gateway, fits);
   assert.deepEqual(spawned.map((s) => s.args[1]), ["P-A", "P-B", "P-C"], "with memory to spare the third starts while two still run");
+});
+
+test("W1-T17679: an approval is never queued beside its running claim, and a new daemon clears a dead one without a second run", async () => {
+  const root = readyRoot(["P-17679"]);
+  const { gateway, spawned } = ownedGateway(root, "never");
+  await approveOverHttp(root, gateway, "P-17679");
+  pumpOnce(root, gateway, fits);
+  assert.equal(spawned.length, 1);
+
+  // Serve runs in another container with its own gateway, so only the claim file can tell it the approval is running.
+  const serve = ownedGateway(root);
+  await approveOverHttp(root, serve.gateway, "P-17679");
+  assert.equal(serve.gateway.inFlight("P-17679"), true);
+  assert.match(jobFiles(root).join(), /^[a-f0-9]{64}\.running\.json$/, "a click on a running approval queues nothing");
+
+  const successor = pumpOnce(root, serve.gateway, fits, "daemon-2");
+  assert.deepEqual(successor.logged.map((l) => [l.step, l.extra?.runner]), [["ratify.approval_abandoned", "daemon-1"]]);
+  assert.deepEqual(jobFiles(root), []);
+  assert.equal(serve.spawned.length, 0, "the dead daemon's approval is not run again");
+  assert.equal(serve.gateway.inFlight("P-17679"), false, "the proposal can be approved again");
+});
+
+test("W1-T17679: an empty, damaged or raced job store is named or skipped, and a failed start is a hand-off failure", async () => {
+  const root = readyRoot(["P-17679"]);
+  const state = join(root, "state"), store = join(state, APPROVAL_JOBS_DIR);
+  const { gateway, spawned } = ownedGateway(root);
+  const steps = (pumped: ReturnType<typeof pumpOnce>) => pumped.logged.map((l) => l.step);
+  const queued = queuedJobPath(state, "P-17679"), claim = runningJobPath(state, "P-17679");
+  const job = { version: "approval-job-v1" as const, proposalId: "P-17679", queuedAt: "2026-12-21T18:00:00.000Z" };
+
+  assert.deepEqual(steps(pumpOnce(root, gateway, fits)), [], "no store yet is an empty queue");
+  writeFileSync(store, "not a directory");
+  assert.deepEqual(steps(pumpOnce(root, gateway, fits)), ["ratify.approval_queue_unreadable"]);
+  rmSync(store);
+
+  assert.equal(readApprovalJob(queued), undefined);
+  assert.equal(publishApprovalJob(queued, job, true), true);
+  assert.equal(publishApprovalJob(queued, job, true), false, "an exclusive publish never replaces a queued job");
+  assert.deepEqual(jobFiles(root).length, 1, "and leaves no partial file");
+  assert.throws(() => readApprovalJob(store), { code: "EISDIR" });
+
+  const raced = pumpOnce(root, gateway, () => { rmSync(queued); return undefined; });
+  assert.deepEqual(steps(raced), [], "a job claimed elsewhere between the read and the claim is not started here");
+
+  publishApprovalJob(queued, job, true);
+  const blocked = pumpOnce(root, gateway, () => { mkdirSync(claim); return undefined; });
+  assert.deepEqual(steps(blocked), ["ratify.approval_queue_unreadable"]);
+  assert.throws(() => publishApprovalJob(claim, job, false), "a publish that cannot be placed says so");
+  rmSync(claim, { recursive: true });
+  assert.equal(spawned.length, 0);
+
+  const failing = pumpOnce(root, { approve: () => Promise.reject(new Error("no tree")) }, fits);
+  await failing.pump.settled();
+  assert.deepEqual(failing.logged.at(-1), { step: "ratify.handoff_failed", extra: { task_id: "P-17679", verb: "approve", reason: "no tree" } });
+  assert.deepEqual(jobFiles(root), []);
 });
