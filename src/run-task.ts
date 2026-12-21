@@ -1349,7 +1349,7 @@ import { readProgressWatchdogDrainRows } from "./lib/progress-watchdog-drain-mem
 import { impossibleCanaryCommand, runImpossibleCanary } from "./lib/impossible-canary.js";
 import { buildFieldTrialsFlowSnapshot, fieldTrialsCommand } from "./lib/field-trials-flow.js";
 import { foldTriageLaneOutcomes, triageOutcomesCommand } from "./lib/triage-lane-outcomes.js";
-import { benchmarkNonDispatchSpawn, benchmarkResourceGapFields, benchmarkRunAssignmentReceipt, benchmarkRunAttemptReceipt, benchmarkRunTerminalReceipt, benchmarkWorkerAttemptResources, executingHarnessRevision, withCallerOwnedReceipt, withReceiptIdentity, type BenchmarkStackEvidence, attemptAssignmentJoin, recordBenchmarkWorkerAttempt, benchmarkEvidenceLedgerPath, nonDispatchBenchmarkWork, observeBenchmarkWork, receiptOrphanedAssignments, sweepInflightLocksWithReceipts, type BenchmarkWorkInput, terminalVerdictFields, namedTaskWork, planTaskBenchmarkWork, type BenchmarkTaskWorkReader } from "./lib/benchmark-run.js";
+import { benchmarkNonDispatchSpawn, benchmarkRunAssignmentReceipt, benchmarkRunAttemptReceipt, benchmarkRunTerminalReceipt, benchmarkWorkerAttemptResources, executingHarnessRevision, withCallerOwnedReceipt, withReceiptIdentity, type BenchmarkStackEvidence, attemptAssignmentJoin, dispatchFallbackObserver, recordBenchmarkWorkerAttempt, benchmarkEvidenceLedgerPath, nonDispatchBenchmarkWork, observeBenchmarkWork, receiptOrphanedAssignments, sweepInflightLocksWithReceipts, type BenchmarkWorkInput, terminalVerdictFields, namedTaskWork, planTaskBenchmarkWork, type BenchmarkTaskWorkReader } from "./lib/benchmark-run.js";
 export { planTaskBenchmarkWork };
 import { repairReceiptFields, type RepairReceiptContext } from "./lib/repair-cost-evidence.js";
 
@@ -10169,7 +10169,7 @@ export function benchmarkRunLedgerLogger(write: (step: string, fields: Record<st
 
 /** Owns the one worker-attempt receipt on every dispatch path through the shared spawn wrapper (W1-T13868: it lives
  * beside the non-dispatch receipt writer it shares the per-call served-model table with). */
-export { recordBenchmarkWorkerAttempt };
+export { dispatchFallbackObserver, recordBenchmarkWorkerAttempt };
 
 /** Ledger non-dispatch assignments before execution; the worker catches sink failures. */
 function ledgerNonDispatchAssignment(
@@ -10203,32 +10203,6 @@ export function ledgeredNonDispatchSpawn(lane: string, raw: typeof spawnWorker =
 
 /** A failed fallback call is a worker attempt, not a second task outcome. Telemetry and caller
  * hooks are both best-effort so a faulty observer never changes the worker's retry path. */
-export function dispatchFallbackObserver(
-  log: (step: string, fields: Record<string, unknown>) => void,
-  caller?: SpawnWorkerArgs["onModelFallbackAttempt"],
-): NonNullable<SpawnWorkerArgs["onModelFallbackAttempt"]> {
-  return (attempt) => {
-    let resources: Record<string, unknown> = {
-      served_model_reason: "worker-result-not-reported",
-      terminal_evidence: { state: "unavailable", reason: "worker-result-not-reported" },
-    };
-    try { if (attempt.result) resources = benchmarkWorkerAttemptResources(attempt.result); }
-    catch (error) {
-      const reason = "worker-result-fields-unavailable";
-      resources = { benchmark_run_unavailable_reason: reason, ...benchmarkResourceGapFields(reason) };
-      console.error(JSON.stringify({ event: "benchmark.dispatch_fallback_resource_unavailable", reason,
-        error_class: error instanceof TypeError ? "TypeError" : error instanceof Error ? "Error" : "non-error" }));
-    }
-    try { log("worker.attempt", { ...attemptAssignmentJoin(attempt.selectionAssignmentId, false),
-      attempted_model: attempt.model, success: false, worker_failure: attempt.reason, ...resources }); }
-    catch { console.error(JSON.stringify({ event: "benchmark.dispatch_fallback_attempt_unavailable",
-      reason: "ledger-write-failed" })); }
-    try { caller?.(attempt); }
-    catch { console.error(JSON.stringify({ event: "benchmark.dispatch_fallback_hook_unavailable",
-      reason: "caller-hook-failed" })); }
-  };
-}
-
 export function unwireOwnCheckoutCredentialHelper(
   checkout: string,
   log: (step: string, extra?: Record<string, unknown>) => unknown,

@@ -895,6 +895,33 @@ export function attemptAssignmentJoin(assignmentId: string | undefined, threw: b
   return { selection_assignment_unavailable_reason: threw ? "spawn-threw-before-assignment" : "assignment-not-observed" };
 }
 
+/** The dispatch lane's model-fallback observer: one `worker.attempt` row per failed attempt. */
+export function dispatchFallbackObserver(
+  log: (step: string, fields: Record<string, unknown>) => void,
+  caller?: SpawnWorkerArgs["onModelFallbackAttempt"],
+): NonNullable<SpawnWorkerArgs["onModelFallbackAttempt"]> {
+  return (attempt) => {
+    let resources: Record<string, unknown> = {
+      served_model_reason: "worker-result-not-reported",
+      terminal_evidence: { state: "unavailable", reason: "worker-result-not-reported" },
+    };
+    try { if (attempt.result) resources = benchmarkWorkerAttemptResources(attempt.result); }
+    catch (error) {
+      const reason = "worker-result-fields-unavailable";
+      resources = { benchmark_run_unavailable_reason: reason, ...benchmarkResourceGapFields(reason) };
+      console.error(JSON.stringify({ event: "benchmark.dispatch_fallback_resource_unavailable", reason,
+        error_class: error instanceof TypeError ? "TypeError" : error instanceof Error ? "Error" : "non-error" }));
+    }
+    try { log("worker.attempt", { ...attemptAssignmentJoin(attempt.selectionAssignmentId, false),
+      attempted_model: attempt.model, success: false, worker_failure: attempt.reason, ...resources }); }
+    catch { console.error(JSON.stringify({ event: "benchmark.dispatch_fallback_attempt_unavailable",
+      reason: "ledger-write-failed" })); }
+    try { caller?.(attempt); }
+    catch { console.error(JSON.stringify({ event: "benchmark.dispatch_fallback_hook_unavailable",
+      reason: "caller-hook-failed" })); }
+  };
+}
+
 /** Terminal status and reported reservation facts survive independently of fallible usage reads.
  * These are neither a transport counter nor a second accounting authority. In particular, a
  * budget refusal or missing price cannot establish whether the provider was invoked. */

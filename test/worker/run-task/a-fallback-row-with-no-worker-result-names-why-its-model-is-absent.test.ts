@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
-import { dispatchFallbackObserver } from "#src/run-task.js";
+import { dispatchFallbackObserver } from "#src/lib/benchmark-run.js";
 
 function fallbackWithoutResult() {
   const rows: Record<string, unknown>[] = [];
