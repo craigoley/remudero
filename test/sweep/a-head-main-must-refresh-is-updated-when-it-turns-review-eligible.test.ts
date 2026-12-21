@@ -288,3 +288,12 @@ test("W1-T17608 criterion 4: the pass starts the ask and does not wait on it; a 
   await settle();
   assert.deepEqual(reviewed, [`${other.prNumber}@${other.headSha}`, `${PR}@${HEAD}`], "THE CLAIM: a later pass reads the ruling and admits the head");
 });
+
+test("W1-T17608: an ask that throws reads unread, names why, and records the throw rather than erasing it", async (t) => {
+  const { root, ledgerPath } = instance(t);
+  const logged: string[] = [];
+  t.mock.method(console, "error", (line: string) => { logged.push(line); });
+  const ruling = await productionAsk(root, ledgerPath, [], { refreshBeforeReview: async () => { throw new Error("ask exploded"); } })(view());
+  assert.deepEqual(ruling, { outcome: "unread", why: "ask exploded" });
+  assert.equal(logged.filter((line) => line.includes("ask threw") && line.includes("ask exploded")).length, 1, "the throw is recorded");
+});

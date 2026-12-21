@@ -230,7 +230,9 @@ export async function refreshHeadAtEligibility(host: Pick<ReviewCommandHost, "fi
       onRecordUnread: (what) => console.log(`rmd sweep: ${pr.taskId} record correction unread (${what}); PR #${pr.prNumber} is asked without it`) });
     return await (at.refreshBeforeReview ?? refreshHeadBeforeReview)(ctx);
   } catch (e) {
-    return { outcome: "unread", why: String((e as Error)?.message ?? e) };
+    const why = String((e as Error)?.message ?? e);
+    console.error(`rmd sweep: ${pr.taskId} refresh-before-review ask threw for PR #${pr.prNumber}: ${why}`);
+    return { outcome: "unread", why };
   }
 }
 
