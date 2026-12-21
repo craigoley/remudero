@@ -1,7 +1,8 @@
 import type { LifetimeIndexFailure } from "../../lib/lifetime-identity-index.js";
 import { createTargetWipMemory } from "../../lib/target-wip-ownership.js";
 import { pendingImprovementActions } from "../../lib/improvement-thread.js";
-import type { RatifyCliGateway } from "../../lib/panel-graph.js";
+import { inboxApprovalQueueDir, type RatifyCliGateway } from "../../lib/panel-graph.js";
+import { awaitMemoryAdmission, type AdmissionPorts } from "../../lib/host-memory-admission.js";
 /** The daemon CLI handler moved from src/run-task.ts (W1-T9333). The wrapper supplies DaemonCommandHost. */
 import type { DispatchReadPurpose, tickReadProducer, TickReadFacts, TickReadInput, TickReadRequest } from "../../lib/tick-read-worker.js";
 import { endLiveGardenPasses, registeredGardenEnabled, registeredGardenTargetArgs } from "../../lib/garden-registry.js";
@@ -18,8 +19,8 @@ import { productionDispatchBreakJudge, productionFixProgressJudge } from "../../
 import { ghExec, ghJsonAsync, ghTextAsync, githubInstallationBudget, takeGithubBudgetThrottles } from "../../lib/github-transport.js";
 import type { InstallationBudgetThreadInput } from "../../lib/github-installation-budget.js";
 import { daemonInstallationRegistry, startProcessInstallationBudget } from "../../lib/installation-budget-start.js";
-import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
-import { readFile } from "node:fs/promises";
+import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { readdir, readFile } from "node:fs/promises";
 import { parseInstanceRegistry } from "../../lib/instance-registry.js";
 import { isTestRunner } from "../../lib/live-write-guard.js";
 import { homedir, hostname, tmpdir } from "node:os";
@@ -205,13 +206,114 @@ export function daemonDrainedQueueDeps(ctx: {
   };
 }
 
-export function daemonImprovementActionDeps(stateDir: string, gateway: RatifyCliGateway) {
+export function daemonImprovementActionDeps(stateDir: string, gateway: RatifyCliGateway, approvals?: {
+  log: (step: string, extra: Record<string, unknown>) => void;
+  held: () => boolean;
+  memory?: Partial<AdmissionPorts>;
+}) {
   return {
     pendingImprovementActions: () => pendingImprovementActions(stateDir),
     handOffImprovementAction: async (target: { operationId: string; stateDir: string; repoRoot: string }) => {
       if (!gateway.improvement) throw new Error("The daemon's fresh-source improvement gateway is unavailable.");
       return gateway.improvement(target);
     },
+    inboxApprovals: approvals && gateway.handOffInboxApproval
+      ? daemonInboxApprovalQueue(stateDir, gateway.handOffInboxApproval, approvals) : undefined,
+  };
+}
+
+function daemonInboxApprovalQueue(
+  stateDir: string,
+  handOff: NonNullable<RatifyCliGateway["handOffInboxApproval"]>,
+  { log, held, memory }: { log: (step: string, extra: Record<string, unknown>) => void; held: () => boolean; memory?: Partial<AdmissionPorts> },
+) {
+  const dir = inboxApprovalQueueDir(stateDir);
+  const stop = new AbortController();
+  const paused = () => stop.signal.aborted || held();
+  let pass: Promise<void> | undefined;
+  const record = (step: string, extra: Record<string, unknown>) => {
+    try {
+      log(step, extra);
+    } catch (error) {
+      process.stderr.write(`${JSON.stringify({ step, ...extra, ledger_error: String(error) })}\n`);
+    }
+  };
+  async function scan() {
+    if (paused()) return;
+    let names: string[];
+    try {
+      names = await readdir(dir);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+      throw error;
+    }
+    for (const name of names) {
+      if (paused()) break;
+      if (!/^[a-f0-9-]{36}\.json$/.test(name)) continue;
+      const jobId = name.slice(0, -5);
+      const pending = join(dir, name);
+      const claim = join(dir, `${jobId}.claimed`);
+      let proposalId: string;
+      try {
+        const job = JSON.parse(await readFile(pending, "utf8"));
+        if (typeof job?.proposalId !== "string" || !job.proposalId.trim()) throw new Error("invalid approval job");
+        proposalId = job.proposalId;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") record("ratify.approval_queue_unreadable", { job_id: jobId, reason: String(error) });
+        continue;
+      }
+      const job = { job_id: jobId, proposal_id: proposalId };
+      // Approval preflight is fleet background work, charged like a garden child for its whole run.
+      const admission = await awaitMemoryAdmission({
+        workerClass: "garden", root: dirname(stateDir), taskId: proposalId, runId: `inbox-approval-${jobId}`,
+        onShortfall: "defer", signal: stop.signal,
+      }, memory);
+      const reservation = "reservation" in admission ? admission.reservation : undefined;
+      const release = () => {
+        if (admission.kind === "admitted") admission.endAged?.();
+        reservation?.releaseOccupancy();
+      };
+      if (admission.kind !== "admitted" || paused()) {
+        release();
+        const reason = admission.kind === "deferred" ? admission.basis ?? admission.reasons.join(", ")
+          : admission.kind === "not-enforced" ? admission.why
+            : admission.kind === "admitted" ? "fleet admissions paused" : admission.reason;
+        record("ratify.approval_held", { ...job, reason });
+        continue;
+      }
+      try {
+        // Only the process that moves this entry may launch it. An interrupted claim stays out
+        // of the pending queue because replay could open a second PR after an uncertain launch.
+        renameSync(pending, claim);
+      } catch (error) {
+        release();
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") record("ratify.approval_queue_unreadable", { ...job, reason: String(error) });
+        continue;
+      }
+      record("ratify.approval_admitted", { ...job, tier: admission.tier });
+      // Continue asking for measured admissions while previously admitted children are running.
+      void (async () => {
+        try {
+          const result = await handOff(proposalId, pid => reservation?.bindRoot(pid));
+          if (result.outcome === "unknown") record("ratify.approval_abandoned", { ...job, reason: "CLI handoff could not be confirmed" });
+        } catch (error) {
+          record("ratify.approval_abandoned", { ...job, reason: String(error) });
+        } finally {
+          release();
+          try {
+            unlinkSync(claim);
+          } catch (error) {
+            record("ratify.approval_claim_unremoved", { ...job, reason: String(error) });
+          }
+        }
+      })();
+    }
+  }
+  return {
+    poll: () => pass ??= scan()
+      .catch((error: unknown) => record("ratify.approval_queue_unreadable", { reason: String(error) }))
+      .finally(() => { pass = undefined; }),
+    close: async () => { stop.abort(); await pass; },
   };
 }
 
@@ -2912,6 +3014,15 @@ export async function daemonCommand(
     // longer holds a host-side alert undelivered (host-escalation-spool.ts singleFlightSpoolDrain).
     const spoolDrain = testRunnerOnItsOwnCheckout(repoRoot) ? undefined : singleFlightSpoolDrain(escalationSpoolDrainWiring(config));
     if (spoolDrain) cleanup.push({ resource: "escalation_spool_drain_timer", close: startSpoolDrainTimer(spoolDrain, opts.pollIntervalMs ?? 60_000) });
+    const { inboxApprovals, ...improvementActions } = daemonImprovementActionDeps(join(config.root, "state"), fleetRatify, target.isSelf ? {
+      log, held: () => signalExit !== undefined || retirement.retired() || resolveFleetControlHold({ checkStop, checkPause }) !== undefined,
+    } : undefined);
+    if (inboxApprovals) {
+      const timer = setInterval(() => void inboxApprovals.poll(), opts.pollIntervalMs ?? 60_000);
+      timer.unref();
+      cleanup.push({ resource: "inbox_approvals", close: () => { clearInterval(timer); return inboxApprovals.close(); } });
+      void inboxApprovals.poll();
+    }
     const summary = await runDaemonFn(
       plan,
       {
@@ -3342,7 +3453,7 @@ export async function daemonCommand(
         // commands. Their own disposition, strike, worktree and review-lock gates remain the
         // authority -- an action request is never a bypass.
         pendingPrActions: () => pendingPrActions(config.root),
-        ...daemonImprovementActionDeps(join(config.root, "state"), fleetRatify),
+        ...improvementActions,
         livenessPulse: true,
         ...(target.isSelf
           ? {

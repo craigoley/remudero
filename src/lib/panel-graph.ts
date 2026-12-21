@@ -3992,11 +3992,15 @@ export interface RatifyCliGateway {
   improvement?(target: { operationId: string; stateDir: string; repoRoot: string }): Promise<RatifyCliHandoff>;
   /** W1-T10823: ONE typed `rmd plan` run against a verified managed target checkout (`--repo-root`). Same owned runner. */
   productPlan?(target: RatifyProductPlanTarget): Promise<RatifyCliHandoff>;
+  queueInboxApproval?(proposalId: string): void;
+  handOffInboxApproval?(proposalId: string, bindChild: (pid: number) => void): Promise<RatifyCliHandoff>;
   approve(proposalId: string): void;
   reframe(proposalId: string, feedback: string, input?: InboxInputReference): void;
 }
 
 export type RatifyCliHandoff = { outcome: "queued" | "refused" | "unknown" };
+
+export const inboxApprovalQueueDir = (stateDir: string) => join(stateDir, "inbox-approval-jobs");
 
 /** The ledger task id of a product plan hand-off: its `ratify.cli_*` rows carry exactly this, so the durable operation correlates. */
 export const ratifyProductPlanTaskId = (operationId: string) => `product-plan:${operationId}`;
@@ -4049,7 +4053,7 @@ export function ratifyCliGateway(repoRoot: string, logDir: string, seams?: Ratif
     }
   };
   const running = new Map<string, number>();
-  const handOff = (s: RatifyCliTree, proposalId: string, args: string[], label: string): Promise<RatifyCliHandoff> => {
+  const handOff = (s: RatifyCliTree, proposalId: string, args: string[], label: string, bindChild?: (pid: number) => void): Promise<RatifyCliHandoff> => {
     running.set(proposalId, (running.get(proposalId) ?? 0) + 1);
     const record = (step: string, extra: Record<string, unknown>) => {
       try {
@@ -4073,7 +4077,10 @@ export function ratifyCliGateway(repoRoot: string, logDir: string, seams?: Ratif
         record("ratify.cli_exited", { code, signal, log: log.name, sha: tree.sha });
         resolve({ outcome: code === 0 && !signal ? "queued" : "refused" });
       });
-      if (child.pid !== undefined) record("ratify.cli_started", { pid: child.pid, log: log.name, sha: tree.sha });
+      if (child.pid !== undefined) {
+        record("ratify.cli_started", { pid: child.pid, log: log.name, sha: tree.sha });
+        bindChild?.(child.pid);
+      }
       child.unref();
     });
     return s.freshTree(runChild)
@@ -4088,6 +4095,21 @@ export function ratifyCliGateway(repoRoot: string, logDir: string, seams?: Ratif
       });
   };
   return {
+    ...(seams ? {
+      queueInboxApproval(proposalId: string) {
+        const jobId = randomUUID();
+        writeAtomic(join(inboxApprovalQueueDir(dirname(seams.ledgerPath)), `${jobId}.json`), JSON.stringify({ proposalId }), { mode: 0o600 });
+        try {
+          appendPanelLedger(seams.ledgerPath, "ratify.approval_queued", proposalId, "ratify-gateway", { job_id: jobId });
+        } catch (error) {
+          // The published job is already eligible. A diagnostic failure must not invite another submission.
+          process.stderr.write(`${JSON.stringify({ step: "ratify.approval_queued", task_id: proposalId, job_id: jobId, ledger_error: String(error) })}\n`);
+        }
+      },
+      handOffInboxApproval(proposalId: string, bindChild: (pid: number) => void) {
+        return handOff(seams, proposalId, ["approve", proposalId], `approve-${proposalId}`, bindChild);
+      },
+    } : {}),
     ...(seams ? { improvement(target: { operationId: string; stateDir: string; repoRoot: string }) {
       if (!/^[a-f0-9]{64}$/.test(target.operationId) || !isAbsolute(target.stateDir) || !isAbsolute(target.repoRoot)) return Promise.resolve<RatifyCliHandoff>({ outcome: "refused" });
       return handOff(seams, `improvement-action:${target.operationId}`, ["improvement-action", target.operationId, "--state-dir", target.stateDir, "--repo-root", target.repoRoot], `improvement-${target.operationId}`);
@@ -4501,8 +4523,7 @@ export function buildInboxVerbActions(deps: PanelGraphDeps, causalScope?: InboxC
         respond(409, { error: "not_ready", detail: `${input.proposalId} was already released; ${receipt}` });
         return;
       }
-      // The one call site among classifyAllProposals's consumers that hands off to an
-      // irreversible spawn, so it alone reads via loadPlanAtRef, "cannot be partial" (W1-T2220).
+      // The approval handoff reads via loadPlanAtRef so its plan cannot be partial (W1-T2220).
       // W1-T13605: like every other write, it classifies only the proposal it names. The full pass ran every
       // anchor's git grep on serve's main thread after a cold start: a 123 s loop stall on 2026-11-18.
       const plan = approvePlanReader(deps)(deps.planPath);
@@ -4527,7 +4548,8 @@ export function buildInboxVerbActions(deps: PanelGraphDeps, causalScope?: InboxC
       const origin = actor.origin;
       clearInboxArchive(join(deps.inboxRoot, "state"), input.proposalId);
       appendPanelLedger(deps.ledgerPath, "panel.proposal_approve_requested", input.proposalId, origin, {});
-      deps.ratify.approve(input.proposalId);
+      if (deps.ratify.queueInboxApproval) deps.ratify.queueInboxApproval(input.proposalId);
+      else deps.ratify.approve(input.proposalId);
       respond(200, { ok: true, proposalId: input.proposalId, started: true });
     }),
     reframe: validatedInboxAction(validateReframeProposal, (input, actor, respond) =>
