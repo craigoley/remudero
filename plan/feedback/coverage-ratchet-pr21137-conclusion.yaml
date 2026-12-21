@@ -11,5 +11,7 @@ raw: |
   Job log: https://github.com/craigoley/remudero/actions/runs/46078725630/job/140782940296#step:12:1
 attachments: []
 origin: cli
-status: new
+status: rejected
 proposal_pr: null
+summary: null
+answered_by: null

@@ -25294,7 +25294,11 @@ export async function drainInFlightReviews(opts: {
   closeRefills?: boolean;
 }): Promise<number> {
   // A drain is an exit: a freed lane must not refill behind it. The next light pass reopens refills.
-  if (opts.closeRefills !== false) closeLightPassRefills();
+  if (opts.closeRefills !== false) {
+    closeLightPassRefills();
+    // W1-T17646: a lost start's turn is this run's; the run after the exit starts from the review order alone.
+    lightPassReturnedHeads.clear();
+  }
   const running = [...inFlightReviewRuns.keys()];
   for (const work of running) opts.onWait?.(reviewRestartItem(work, inFlightReviewRuns.get(work)!));
   if (running.length === 0) return 0;
@@ -37741,6 +37745,53 @@ function markUnstartedReview(key: string): () => void {
 }
 const expeditedReviewReservations = new Map<symbol, string>();
 
+/** W1-T17646 — every light-pass and refill pick, in pick order, until it starts, is released or is refused at its start check.
+ *  A pick charges no slot before its start (W1-T16878), so a later pick whose walk ends first takes the room an earlier,
+ *  slower pick was chosen for. OBSERVED 2026-12-21 on core #23051: picked first at 14:40, 15:08 and 15:39Z and refused at
+ *  start 12 times while 13 later picks started. Only a pick of a head that already lost its start once (`returned`) holds a
+ *  turn, so W1-T16878's case, picks that never reached their start, still leaves the next pass its room. */
+let lightPassPickSequence = 0;
+const lightPassUnstartedPicks = new Map<string, { seq: number; prNumber: number; pickedAtMs: number; returned: boolean }>();
+/** W1-T17646: heads (by head key) refused at their start check for want of room, until one of their picks starts. */
+const lightPassReturnedHeads = new Set<string>();
+
+/** W1-T17646: records a pick; the returned call ends it (`started` true when it passed its start check), once, and only its own. */
+function recordLightPassPick(key: string, prNumber: number, pickedAtMs: number): (outcome?: "started" | "refused") => void {
+  const seq = ++lightPassPickSequence;
+  lightPassUnstartedPicks.set(key, { seq, prNumber, pickedAtMs, returned: lightPassReturnedHeads.has(key) });
+  return (outcome) => {
+    if (outcome === "started") lightPassReturnedHeads.delete(key);
+    if (outcome === "refused") lightPassReturnedHeads.add(key);
+    if (lightPassUnstartedPicks.get(key)?.seq === seq) lightPassUnstartedPicks.delete(key);
+  };
+}
+
+/** W1-T17646: how long an unstarted pick holds its turn — the p95 of measured reservation-to-start waits (W1-T16879's
+ *  `reserved_to_start_ms` on `sweep.review_admitted`). With fewer than three samples no pick holds a turn, as before. */
+export function lightPassPickTurnMs(lines: ReadonlyArray<Record<string, unknown>>): number | undefined {
+  const waits = lines.flatMap((row) => row.step === "sweep.review_admitted" && typeof row.reserved_to_start_ms === "number" &&
+    Number.isFinite(row.reserved_to_start_ms) ? [row.reserved_to_start_ms] : []);
+  return waits.length < 3 ? undefined : quantile(waits, 0.95);
+}
+
+/** W1-T17646: the earlier unstarted picks still holding their turn ahead of `key`'s own pick, in pick order. */
+function earlierUnstartedPicks(key: string, nowMs: number, turnMs: number | undefined): number[] {
+  if (turnMs === undefined) return [];
+  const own = lightPassUnstartedPicks.get(key)?.seq ?? Infinity;
+  return [...lightPassUnstartedPicks].filter(([other, pick]) =>
+    other !== key && pick.returned && pick.seq < own && nowMs - pick.pickedAtMs <= turnMs)
+    .sort(([, a], [, b]) => a.seq - b.seq).map(([, pick]) => pick.prNumber);
+}
+
+/** W1-T17646: the start-check refusal for a pick whose room is held by earlier unstarted picks, or undefined to go on. */
+function earlierPicksHoldTheRoom(key: string, room: { bound: number; inFlight: number }, nowMs: number,
+  turnMs: number | undefined): string | undefined {
+  const earlier = earlierUnstartedPicks(key, nowMs, turnMs);
+  if (earlier.length === 0 || room.bound > earlier.length) return undefined;
+  return `not admitted this pass: semantic post-review admission bound ${room.bound}${inFlightNote(room.inFlight)}` +
+    `; held for earlier picks ${earlier.map((n) => `#${n}`).join(", ")}`;
+}
+
 function reserveExpeditedReview(pr: OpenPrView): () => void {
   const token = Symbol();
   expeditedReviewReservations.set(token, lightPassHeadKey(pr));
@@ -38523,6 +38574,10 @@ async function runSweepLightPassCore(
   // W1-T16878: each head's start (or release) clears its unstarted mark, set only when no flow plan governs the pass.
   const unstartedMarks = new Map<number, () => void>(flowShares !== undefined ? []
     : spawning.map((pr) => [pr.prNumber, markUnstartedReview(lightPassHeadKey(pr))]));
+  // W1-T17646: each pick holds its turn at the start checks of later picks, here and in every overlapping pass and refill.
+  const pickTurnMs = lightPassPickTurnMs(selectionLedgerLines);
+  const pickEnds = new Map(spawning.map((pr) =>
+    [pr.prNumber, recordLightPassPick(lightPassHeadKey(pr), pr.prNumber, deps.now ? deps.now() : systemClock.now())]));
   // W1-T16879: each reserved head times its way from this reservation to its review's start.
   const reviewStartTimers = new Map(spawning.map((pr) =>
     [pr.prNumber, openReviewStartTimer(() => (deps.now ? deps.now() : systemClock.now()))]));
@@ -38655,11 +38710,15 @@ async function runSweepLightPassCore(
   const beforeLightReviewStart = (pr: OpenPrView, sharedSlot: boolean): string | undefined => {
     if (!spawningHeads.has(pr.prNumber)) return undefined;
     const room = sharedSlot ? undefined : flowShares !== undefined ? ordinaryReviewRoom() : startRoom();
-    if (room !== undefined && room.bound === 0) {
+    const heldForEarlier = room === undefined || room.bound === 0 ? undefined
+      : earlierPicksHoldTheRoom(lightPassHeadKey(pr), room, deps.now ? deps.now() : systemClock.now(), pickTurnMs);
+    const lostRoom = room !== undefined && (room.bound === 0 || heldForEarlier !== undefined);
+    pickEnds.get(pr.prNumber)?.(lostRoom ? "refused" : "started");
+    if (room !== undefined && lostRoom) {
       // Keep the previous review order when a slot opens during this pass.
       const firstUnselected = refillTail.findIndex(head => !spawningHeads.has(head.prNumber));
       refillTail.splice(firstUnselected === -1 ? refillTail.length : firstUnselected, 0, pr);
-      return `not admitted this pass: semantic post-review admission bound 0${inFlightNote(room.inFlight)}`;
+      return heldForEarlier ?? `not admitted this pass: semantic post-review admission bound 0${inFlightNote(room.inFlight)}`;
     }
     startedSpawning.add(pr.prNumber);
     unstartedMarks.get(pr.prNumber)?.();
@@ -38678,6 +38737,7 @@ async function runSweepLightPassCore(
         unsettledSpawning--;
         startedSpawning.delete(pr.prNumber);
         unstartedMarks.get(pr.prNumber)?.();
+        pickEnds.get(pr.prNumber)?.();
       } else planLaneReviewsInFlight--;
       lightPassReservedHeads.delete(headKey);
       releaseReviewSlot();
@@ -39169,6 +39229,7 @@ async function runSweepLightPassCore(
     lightPassReservedHeads.add(key);
     refillTurn.add(key);
     const markStarted = refillAllocation === undefined ? markUnstartedReview(key) : undefined;
+    const endPick = recordLightPassPick(key, next.prNumber, nowMs);
     // W1-T16879: the refilled review times its way from this reservation to its start, its live head read first.
     const startTimer = openReviewStartTimer(() => (deps.now ? deps.now() : systemClock.now()));
     const reason = reviewExpediteReason(next);
@@ -39181,6 +39242,7 @@ async function runSweepLightPassCore(
       if (lightPassHeadReleases.get(key) === release) lightPassHeadReleases.delete(key);
       lightPassSpawningReservations--;
       markStarted?.();
+      endPick();
       lightPassReservedHeads.delete(key);
       releaseReviewSlot();
       return true;
@@ -39240,13 +39302,17 @@ async function runSweepLightPassCore(
     };
     const recheckOrdinaryRoom: SweepDeps["beforeLightReviewStart"] = (_pr, sharedSlot) => {
       if (!sharedSlot) {
-        const { bound, inFlight } = ordinaryRoomAtStart();
-        if (bound === 0) {
+        const room = ordinaryRoomAtStart();
+        const heldForEarlier = room.bound === 0 ? undefined
+          : earlierPicksHoldTheRoom(key, room, deps.now ? deps.now() : systemClock.now(), pickTurnMs);
+        if (room.bound === 0 || heldForEarlier !== undefined) {
+          endPick("refused");
           refilledHeads.delete(key);
           refillTail.splice(index, 0, next);
-          return `not admitted this pass: semantic post-review admission bound 0${inFlightNote(inFlight)}`;
+          return heldForEarlier ?? `not admitted this pass: semantic post-review admission bound 0${inFlightNote(room.inFlight)}`;
         }
       }
+      endPick("started");
       markStarted?.();
       return undefined;
     };
