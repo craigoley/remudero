@@ -38278,10 +38278,16 @@ export function productionMachineFilingJudgePorts(opts: {
         ...task, sourcePath: join(opts.repoRoot, task.sourcePath!.slice(mainSha.length + 1)),
       }));
       // W1-T15246: the dispatch composition's plan; its ops-only records are held, never ruled on, and carry no sourcePath.
+      // W1-T17635: the named destination's checkout anchors the ops records, also when the snapshot is handed in.
+      const destination = planDestinationRepository(opts.stateDir);
       const source = await machineJudgeComposedPlan({ tasks, byId: new Map(tasks.map(task => [task.id, task])) },
-        { stateDir: opts.stateDir, ...(opts.opsSnapshot === undefined ? {} : { opsSnapshot: opts.opsSnapshot }) });
-      held = source.opsIds;
-      ops = { ids: new Set(), ...(source.refusal === undefined ? {} : { refusal: source.refusal }) };
+        { stateDir: opts.stateDir, ...(opts.opsSnapshot === undefined ? {} : { opsSnapshot: opts.opsSnapshot }),
+          ...(destination.outcome === "named" ? { opsCheckoutDir: destination.checkoutDir } : {}) });
+      // W1-T17635: an ops-only record anchored in the ops checkout is judged and lands through openOpsWorkspace (W1-T14656);
+      // only one with no known checkout is held. Every machine filing lands in ops since core's catalog closed (W1-T14343).
+      const judgeOps = source.opsCheckoutDir !== undefined;
+      held = judgeOps ? new Set() : source.opsIds;
+      ops = { ids: judgeOps ? source.opsIds : new Set(), ...(source.refusal === undefined ? {} : { refusal: source.refusal }) };
       // One row per change of refusal, carrying the outcome code alone: never a title, path or id.
       if (source.refusal !== refusalLogged) {
         refusalLogged = source.refusal;
@@ -45281,18 +45287,24 @@ async function runFixDispatchWork(work: DetachedWorkSpec, ctx: { runId: string; 
         ...(typeof live.headRefOid === "string" ? { headSha: live.headRefOid } : {}) };
     },
     // W1-T17013: read fresh at act time, every page, so a run started after the sweep's view is seen.
-    readLiveCiRun: async (headSha) => {
+    readLiveCiRun: async (headSha, startedAfter) => {
+      const after = startedAfter === undefined ? NaN : Date.parse(startedAfter);
       // W1-T17013: a malformed answer throws with its cause; recheckFixDispatch refuses with that reason.
       for (let page = 1; ; page++) {
         const body = await (ports.readCiRuns ?? ((args: string[]) => ghJsonAsync(args, undefined, undefined, { fresh: true })))(["api",
           `repos/${ownerName()}/${repoName()}/actions/runs?head_sha=${headSha}&per_page=100&page=${page}`]) as
-          { workflow_runs?: Array<{ path?: unknown; status?: unknown; head_sha?: unknown }> } | undefined;
+          { workflow_runs?: Array<{ path?: unknown; status?: unknown; head_sha?: unknown; run_started_at?: unknown }> } | undefined;
         const runs = body === undefined || body === null ? undefined : body.workflow_runs;
         if (runs === undefined || !Array.isArray(runs)) throw new Error(`workflow runs page ${page} for ${headSha} names no workflow_runs list`);
         for (const run of runs) {
           if (run.path !== ".github/workflows/ci.yml" || run.head_sha !== headSha) continue;
           if (typeof run.status !== "string") throw new Error(`a ci.yml run for ${headSha} has no readable status`);
-          if (run.status !== "completed") return true;
+          if (run.status === "completed") continue;
+          // W1-T17633: the run that produced the red (its current attempt began before the red's newest failure completed)
+          // is not a later verdict; a rerun restarts run_started_at, so it still counts. An unreadable start counts.
+          const started = typeof run.run_started_at === "string" ? Date.parse(run.run_started_at) : NaN;
+          if (Number.isFinite(after) && Number.isFinite(started) && started <= after) continue;
+          return true;
         }
         if (runs.length < 100) return false;
       }
