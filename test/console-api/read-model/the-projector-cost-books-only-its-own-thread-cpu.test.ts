@@ -36,17 +36,18 @@ test("W1-T17628 criterion 1: a sibling thread burning CPU during a tick is not b
   t.after(() => { Atomics.store(new Int32Array(flag), 0, 1); return spinner.terminate(); });
   await new Promise<void>(resolve => spinner.once("message", () => resolve()));
 
+  const ms = ({ user, system }: NodeJS.CpuUsage): number => (user + system) / 1_000;
   const processBefore = process.cpuUsage();
-  const wallBefore = performance.now();
+  const threadBefore = process.threadCpuUsage();
   now += 10;
   ticker.tick();
-  const processMs = (({ user, system }) => (user + system) / 1_000)(process.cpuUsage(processBefore));
-  const wallMs = performance.now() - wallBefore;
+  const threadMs = ms(process.threadCpuUsage(threadBefore));
+  const processMs = ms(process.cpuUsage(processBefore));
   Atomics.store(new Int32Array(flag), 0, 1);
 
   const cost = messages.flatMap(message => message.type === "log" && message.step === "read_model.projector_cost" ? [message.extra] : []).at(-1);
   assert.ok(cost, "the tick ledgered its cost");
   assert.ok(Number(cost.rows_ingested) > 0, "the tick did real projector work");
-  assert.ok(processMs > wallMs * 1.3, `control: the sibling burned CPU during the tick (process ${processMs.toFixed(1)} ms over ${wallMs.toFixed(1)} ms wall)`);
-  assert.ok(Number(cost.cpu_ms) <= Number(cost.wall_ms) + 5, `one thread's CPU never exceeds its wall time: cpu ${cost.cpu_ms} ms, wall ${cost.wall_ms} ms`);
+  assert.ok(processMs - threadMs > 50, `control: the sibling burned CPU during the tick (process ${processMs.toFixed(1)} ms, this thread ${threadMs.toFixed(1)} ms)`);
+  assert.ok(Number(cost.cpu_ms) <= threadMs + 1, `the tick books no more than this thread spent around it: booked ${cost.cpu_ms} ms, thread ${threadMs.toFixed(1)} ms, process ${processMs.toFixed(1)} ms`);
 });
