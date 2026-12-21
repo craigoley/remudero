@@ -1,4 +1,23 @@
 # Remudero — plan/tasks.yaml (schema v1)
+# Ops-catalog recon: W1-T15125 — outcome: found (record id confirmed).
+# Authorized reader: GitHub connector fetch_file; repository: craigoley/remudero-ops.
+# pinned commit: 4eefcf3da3c57fbd474a0e5d8b64317321aa09ab
+# Record path: plan/tasks.d/W1-T15125-locate-the-ops-catalog-record-behind-a-follow-up-and-document-how-the-op.yaml
+# Verified blob sha: ca2327162efee59d63c2b3b53983981588fce105
+# Reproduce: fetch_file(repository_full_name="craigoley/remudero-ops", ref=<pinned commit>, path=<Record path>).
+# Actual contract title: Locate the ops-catalog record behind a follow-up and document how the ops main is read
+# Contract files: [docs/forensics/ops-catalog-w1-t13525-record.md]; depends_on: [].
+# Deliverable: document the W1-T13525 record, the ops-main reader and reproducible call,
+# and that record's acceptance criteria verbatim; explain any read failure.
+# Acceptance criteria and proofs (verbatim from the pinned record):
+# 1. The findings page names the W1-T13525 record it was asked to locate
+#    grep: W1-T13525 in docs/forensics/ops-catalog-w1-t13525-record.md
+# 2. The findings page names the ops main read path that W1-T14617 uses to resolve the ops catalog
+#    grep: readOpsCheckoutAtMainSync in docs/forensics/ops-catalog-w1-t13525-record.md
+# 3. The findings page states the acceptance criteria of the W1-T13525 record, or states plainly that the record could not be read and why
+#    grep: Acceptance criteria in docs/forensics/ops-catalog-w1-t13525-record.md
+# This lookup establishes the contract, not its completion or a PR's merge state.
+#
 # ratification-candidate: W1-T5071 — proof-debt:W1-T5071, 2026-10-14 proposal (W1-T9485).
 # The matching candidate is recorded in MASTER-PLAN.md's Banked queue.
 # After operator approval, follow ratification-audit: W1-T9485 there before completing the mapping.
