@@ -63,7 +63,7 @@ async function cli(tree: Record<string, string>, now = NOW, runSuites?: SuiteRun
 }
 
 test("the census measures a dated updated_at stamp inside a JSON fixture", async () => {
-  const tree = {
+  const tree: Record<string, string> = {
     [FIXTURE]: JSON.stringify([{ updated_at: freshStamp(2) }]),
     [READER]: 'JSON.parse(readFileSync(new URL("./fixtures/rest-pulls-list/pulls-state-closed.json", import.meta.url), "utf8"));',
   };
