@@ -14,7 +14,7 @@ const tests = ["test/admitted.test.ts", "test/another.test.ts"];
 const mount = { model: "sonnet", effort: "medium", maxTurns: 20, contextBudget: 120000 } as const;
 type Row = Record<string, unknown> & { step: string };
 
-async function round(t: TestContext, reports: string[], files = [kept], editOnRetry = false) {
+async function round(t: TestContext, reports: string[], files = [kept], editOnDispatch = 0) {
   const repo = gitRepo({ scope: t, kind: "admitted-tests" });
   repo.git("config", "user.name", GIT_REPO_FIXTURE_IDENTITY.name);
   repo.git("config", "user.email", GIT_REPO_FIXTURE_IDENTITY.email);
@@ -55,7 +55,7 @@ async function round(t: TestContext, reports: string[], files = [kept], editOnRe
         const text = reports[prompts.length];
         assert.ok(text, "unexpected worker dispatch");
         prompts.push(prompt);
-        if (editOnRetry && prompts.length === 2) {
+        if (prompts.length === editOnDispatch) {
           for (const path of tests) put(path, "import { test } from 'node:test';\ntest('repaired', () => {});\n");
         }
         return {
@@ -91,7 +91,7 @@ async function round(t: TestContext, reports: string[], files = [kept], editOnRe
 
 test("W1-T17615 criterion 1: admitted test paths get a scope correction and the next worker edits them", async t => {
   for (const paths of [[tests[0]!], tests]) {
-    const f = await round(t, [`FIX_OUTCOME: NEEDS_SCOPE ${paths.join(",")}`, "FIX_OUTCOME: FIXED"], [kept], true);
+    const f = await round(t, [`FIX_OUTCOME: NEEDS_SCOPE ${paths.join(",")}`, "FIX_OUTCOME: FIXED"], [kept], 2);
     assert.deepEqual(f.rows.filter(row => row.step === "fix.scope_amendment").map(row => [row.outcome, row.paths]),
       [["tests-admitted", paths]], JSON.stringify(f.rows.filter(row => row.step === "fix.commit_refused")));
     assert.equal(f.prompts.length, 2);
@@ -130,5 +130,16 @@ test("W1-T17615 criterion 3: other scope requests and FIXED with no edit keep th
   assert.equal(fixed.rows.find(row => row.step === "fix.commit_refused")?.reason, "the worker changed nothing");
   assert.deepEqual(fixed.rows.filter(row => row.step === "fix.scope_amendment"), []);
   assert.deepEqual(decideFixOutcomeAction(anchoredFixOutcome(`FIX_OUTCOME: NEEDS_SCOPE ${tests[0]}`), { admitTests: true }),
-    { kind: "tests-admitted", paths: [tests[0]] });
+    { kind: "commit" });
+  for (const editOnDispatch of [1, 2]) {
+    const report = `FIX_OUTCOME: NEEDS_SCOPE ${tests.join(",")}`;
+    const edited = await round(t, Array(editOnDispatch).fill(report), [kept], editOnDispatch);
+    assert.equal(edited.result.outcome, "fixed");
+    assert.equal(edited.prompts.length, editOnDispatch);
+    assert.equal(edited.rows.filter(row => row.step === "fix.scope_amendment" && row.outcome === "tests-admitted").length,
+      editOnDispatch - 1);
+    assert.deepEqual(edited.rows.filter(row => row.step === "fix.commit_refused"), []);
+    assert.equal(edited.pushes.length, 1);
+    for (const path of tests) assert.match(edited.repo.git("show", `HEAD:${path}`), /test\('repaired'/);
+  }
 });

@@ -6702,6 +6702,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         (await readWorkerPaths())?.some((path) => fixDeclaredPaths.includes(path)) === true;
       const action = decideFixOutcomeAction(outcome, {
         admitTests: admitFixTests, attribution, declaredAtMain, outsideRoundContract, hasInScopeEdits,
+        hasWorktreeEdits: outcome?.kind === "NEEDS_SCOPE" && paths.length === 0 ? fixLeftEdits() : undefined,
       });
       if (action.kind === "tests-admitted") {
         const correctedPaths = scopeCorrection?.paths;
