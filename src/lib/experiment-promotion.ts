@@ -22,9 +22,10 @@
  * promoted state machine with rollback, exactly like any other promotion.
  */
 
-import { normalQuantile } from "./eval-card.js";
+import { normalQuantile, protocolHash } from "./eval-card.js";
 import { seedOf, seededRandom } from "./knowledge-value.js";
 import { promotionCeiling } from "./promotion-bars.js";
+import { taskArmWithheld } from "./task-arm.js";
 import {
   paretoFront,
   proposePromptCandidates,
@@ -248,8 +249,10 @@ export interface PromptEvolutionPromotionInput {
    *  transcripts are left out, and the promotion is scoped to this model. */
   model: string;
   /** Re-runs the fix rung for one candidate against one held-out failure (W1-T9639). Absent means
-   *  nothing was scored, so nothing may be proposed. */
+   *  the caller may supply a deterministic replay score instead. */
   runFixRung?: (candidate: PromptCandidate, transcript: FixTranscript) => FixRungOutcome;
+  /** Scores a held-out case from retained evidence, without spawning a worker. */
+  scoreHeldOut?: (candidate: PromptCandidate, transcript: FixTranscript) => FixRungOutcome;
 }
 
 export interface PromptEvolutionPromotionOutcome {
@@ -266,14 +269,14 @@ export interface PromptEvolutionPromotionOutcome {
 /**
  * The ONLY route a fix-rung prompt candidate may take toward production: propose candidates from
  * recorded fix transcripts (`proposePromptCandidates`), score every one on the HELD-OUT half through
- * the caller's `runFixRung` (`scoreCandidatesOnHeldOut`), keep the Pareto front (`paretoFront`), and
+ * the caller's held-out scorer (`scoreCandidatesOnHeldOut`), keep the Pareto front (`paretoFront`), and
  * wrap the held-out winner as a `proposed` `PromotionRecord` — validated by the exact same
  * `validatePromotionRecord` every other candidate must pass — so it still has to clear this module's
  * replayPromotion -> approved -> shadow -> canary -> observing -> promoted path with rollback.
  *
  * The unmodified base prompt (`candidates[0]`) is the baseline, never a candidate: only a non-base
  * front member whose overall held-out pass rate is strictly above the base's can win (ties break by
- * higher pass rate, then candidate id). With no `runFixRung`, nothing is scored and nothing is
+ * higher pass rate, then candidate id). With no scorer, nothing is scored and nothing is
  * proposed (`reason: "unscored"`). This function performs no I/O itself and returns
  * `promotion: null` with a `reason` whenever no candidate beat the base or the wrapped record fails
  * validation, rather than a partial or unguarded promotion.
@@ -284,11 +287,11 @@ export function proposePromptEvolutionPromotion(input: PromptEvolutionPromotionI
   // W1-T9640: one model's rounds teach and score its own candidates; another arm's refusals never reach them.
   const transcripts = input.transcripts.filter((value) => validateFixTranscript(value)?.model === model);
   const candidates = proposePromptCandidates(input.basePrompt, transcripts, input.seed);
-  const runFixRung = input.runFixRung;
-  if (!runFixRung) return { candidates, winner: undefined, promotion: null, scores: [], reason: "unscored" };
+  const score = input.runFixRung ?? input.scoreHeldOut;
+  if (!score) return { candidates, winner: undefined, promotion: null, scores: [], reason: "unscored" };
   const base = candidates[0];
   if (!base) return { candidates, winner: undefined, promotion: null, scores: [], reason: "no-candidates" };
-  const scores = scoreCandidatesOnHeldOut(candidates, transcripts, input.seed, runFixRung);
+  const scores = scoreCandidatesOnHeldOut(candidates, transcripts, input.seed, score);
   const baseScore = scores.find((score) => score.candidateId === base.id);
   if (!baseScore || baseScore.overall.scored === 0) {
     return { candidates, winner: undefined, promotion: null, scores, reason: "no-held-out-cases" };
@@ -702,6 +705,145 @@ export function stepCanary(record: CanaryRecord, observations: GuardObservation[
     return rolled.ok ? { state: rolled.state, verdict: "rolled_back", reason: next.reason } : { state: "regressed", verdict: "refused", reason: rolled.error };
   }
   return { state: next.state, verdict: next.state === "promoted" ? "promoted" : "advanced", reason: next.reason };
+}
+
+export const FIX_PROMPT_LESSON_FILE = "fix-prompt-lessons.json";
+export const FIX_PROMPT_LESSON_UNIT = "fix-prompt-lesson";
+export const FIX_PROMPT_LESSON_ASSIGNMENT = "fix.prompt_lesson_assignment";
+export const FIX_PROMPT_LESSON_FLOOR = MIN_DENOMINATOR_FLOOR;
+export const FIX_PROMPT_LESSON_SHARE = 0.5;
+const FIX_PROMPT_LESSON_EPOCH = "fix-prompt-lesson-v1";
+const FIX_PROMPT_SHADOW_GUARD: PromotionGuardMetric = {
+  metricName: "held_out_refusal_coverage_gain", unit: "fraction", direction: "min", abortThreshold: 0,
+};
+export const FIX_PROMPT_LESSON_GUARDS: PromotionGuardMetric[] = [
+  { metricName: "next_head_green_rate_difference", unit: "fraction", direction: "min", abortThreshold: 0 },
+  { metricName: "commit_refused_rate_difference", unit: "fraction", direction: "max", abortThreshold: 0 },
+];
+
+export interface FixPromptLesson {
+  promotion: PromotionRecord;
+  lesson: string;
+  protocolHash: string;
+}
+
+export interface FixPromptLessonState {
+  lastScoredAt: string | null;
+  lessons: FixPromptLesson[];
+}
+
+/** The registration binds the population, stopping rule, lesson and draw before the first exposure. */
+function fixPromptLessonProtocolHash(promotion: PromotionRecord, lesson: string): string {
+  return protocolHash(JSON.stringify({
+    ...promotion, state: "proposed", lesson,
+    shadowGuard: FIX_PROMPT_SHADOW_GUARD,
+    assignment: { unit: FIX_PROMPT_LESSON_UNIT, share: FIX_PROMPT_LESSON_SHARE, epoch: FIX_PROMPT_LESSON_EPOCH },
+    analysis: "first settled round per task; treatment minus control; stepCanary",
+  }));
+}
+
+export function registerFixPromptLesson(result: PromptEvolutionPromotionOutcome, lesson: string): FixPromptLesson | undefined {
+  const { promotion, scores } = result;
+  const baseline = scores[0]?.overall;
+  const winner = scores.find(score => score.candidateId === promotion?.candidate)?.overall;
+  if (!promotion || !baseline || !winner || winner.passRate <= baseline.passRate) return undefined;
+  const decision = enterCanary({ ...promotion, state: "approved" }, [FIX_PROMPT_SHADOW_GUARD], [{
+    metricName: FIX_PROMPT_SHADOW_GUARD.metricName, value: winner.passRate - baseline.passRate,
+    denominator: Math.min(winner.scored, baseline.scored), freshness: "verified",
+    comparisonPopulation: promotion.comparisonPopulation, observedAt: promotion.createdAt,
+  }], promotion.createdAt);
+  return decision.state === "canary" ? {
+    promotion: { ...promotion, state: decision.state }, lesson, protocolHash: fixPromptLessonProtocolHash(promotion, lesson),
+  } : undefined;
+}
+
+export function parseFixPromptLessonState(raw: string | undefined): FixPromptLessonState {
+  if (raw === undefined) return { lastScoredAt: null, lessons: [] };
+  const state: unknown = JSON.parse(raw);
+  if (!isRecord(state) || !Array.isArray(state.lessons) || (state.lastScoredAt !== null && !iso(state.lastScoredAt))) {
+    throw new Error("invalid fix prompt lesson state");
+  }
+  const lessons = state.lessons.map((entry: unknown): FixPromptLesson => {
+    if (!isRecord(entry) || !isRecord(entry.promotion) || !boundedString(entry.lesson, MAX_TEXT)) {
+      throw new Error("invalid fix prompt lesson");
+    }
+    const promotion = validatePromotionRecord({ ...entry.promotion, state: "proposed" });
+    const current = entry.promotion.state;
+    if (promotion === null || promotion.scope.model === undefined ||
+        !["canary", "observing", "promoted", "expired", "rolled_back"].includes(String(current))) {
+      throw new Error("invalid fix prompt lesson promotion");
+    }
+    const hash = fixPromptLessonProtocolHash(promotion, entry.lesson);
+    if (hash !== entry.protocolHash) throw new Error("fix prompt lesson protocol hash mismatch");
+    return { lesson: entry.lesson, protocolHash: hash, promotion: { ...promotion, state: current as ExperimentPromotionState } };
+  });
+  return { lastScoredAt: state.lastScoredAt, lessons };
+}
+
+export function fixPromptLessonArm(lesson: FixPromptLesson, taskId: string): "control" | "lesson" {
+  return lesson.promotion.state !== "promoted" && taskArmWithheld({
+    taskId, unit: FIX_PROMPT_LESSON_UNIT, share: FIX_PROMPT_LESSON_SHARE, epoch: FIX_PROMPT_LESSON_EPOCH,
+  }) ? "control" : "lesson";
+}
+
+export function fixPromptLessonForRound(
+  lessons: readonly FixPromptLesson[], repo: string, model: string, taskId: string, now: string,
+): FixPromptLesson | undefined {
+  if (!taskId || taskId === "unknown") return undefined;
+  return lessons.find(({ promotion }) => promotion.scope.repo === repo && promotion.scope.model === model &&
+    promotion.createdAt < now && (promotion.state === "promoted" ||
+      ((promotion.state === "canary" || promotion.state === "observing") && promotion.expiresAt > now)));
+}
+
+export function promptWithFixLesson(prompt: string, lesson: FixPromptLesson | undefined, taskId: string): string {
+  return lesson && fixPromptLessonArm(lesson, taskId) === "lesson"
+    ? `${prompt}\n\n# Fix-round lesson\n${lesson.lesson}` : prompt;
+}
+
+export function fixPromptLessonObservations(
+  lesson: FixPromptLesson, records: readonly Record<string, unknown>[], now: string,
+): GuardObservation[] {
+  const done = new Map<string, Record<string, unknown>>();
+  const outcomes = new Map<string, Record<string, unknown>>();
+  const refused = new Set<string>();
+  const assignments: Array<{ at: string; round: string; task: string }> = [];
+  const { promotion } = lesson;
+  for (const row of records) {
+    if (typeof row.round_id !== "string" || !iso(row.ts)) continue;
+    const at = new Date(row.ts).toISOString();
+    if (at <= promotion.createdAt || at > now || at >= promotion.expiresAt) continue;
+    const round = row.round_id;
+    if (row.step === "fix.done" && typeof row.selected_model === "string") done.set(round, row);
+    if (row.step === "fix.learnings_outcome") outcomes.set(round, row);
+    if (row.step === "fix.commit_refused") refused.add(round);
+    if (row.step === FIX_PROMPT_LESSON_ASSIGNMENT && row.protocol_hash === lesson.protocolHash &&
+        row.model === promotion.scope.model && typeof row.task_id === "string" &&
+        row.arm === fixPromptLessonArm(lesson, row.task_id)) assignments.push({ at, round, task: row.task_id });
+  }
+  const seen = new Set<string>();
+  const counts = { control: { total: 0, green: 0, refused: 0 }, lesson: { total: 0, green: 0, refused: 0 } };
+  for (const { round, task } of assignments.sort((a, b) => a.at.localeCompare(b.at))) {
+    const completion = done.get(round);
+    const observed = outcomes.get(round);
+    const pushed = completion?.pushed_head_sha;
+    const outcome = pushed === undefined
+      ? observed?.outcome === "no_push" ? "no_push" : undefined
+      : observed?.pushed_head_sha === pushed ? observed?.outcome : undefined;
+    const commitRefused = refused.has(round) || completion?.subtype === "commit_refused";
+    if (seen.has(task) || completion?.selected_model !== promotion.scope.model ||
+        (outcome === undefined && (!commitRefused || pushed !== undefined))) continue;
+    seen.add(task);
+    const arm = counts[fixPromptLessonArm(lesson, task)];
+    arm.total += 1;
+    arm.green += Number(outcome === "green");
+    arm.refused += Number(commitRefused);
+  }
+  const denominator = Math.min(counts.lesson.total, counts.control.total);
+  return (["green", "refused"] as const).map((metric, index) => ({
+    metricName: FIX_PROMPT_LESSON_GUARDS[index]!.metricName,
+    value: denominator ? counts.lesson[metric] / counts.lesson.total - counts.control[metric] / counts.control.total : 0,
+    denominator, freshness: "verified", comparisonPopulation: promotion.comparisonPopulation, observedAt: now,
+  }));
 }
 
 // --- Assistant trust evaluation (W1-T3882) ------------------------------------------------------
