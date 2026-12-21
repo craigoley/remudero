@@ -12,21 +12,23 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { pathToFileURL } from "node:url";
 import { parse } from "yaml";
 
+// @ts-ignore the executable .mjs module has no declaration file.
+import * as leakSearch from "#scripts/pool-leak-search.mjs";
+// @ts-ignore the executable .mjs module has no declaration file.
+import * as pool from "#scripts/pure-test-pool.mjs";
+// @ts-ignore the executable .mjs module has no declaration file.
+import { main as tierMain } from "#scripts/test-tier-manifest.mjs";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import { finishJudgedRun } from "#test/helpers/judged-pool-run.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 type Spawn = (cmd: string, args: string[], options?: unknown) => { status: number | null };
 type Main = (argv: string[], opts: { root?: string; spawn: Spawn; env: NodeJS.ProcessEnv; log: (line: string) => void }) => number;
-const load = async (name: string) => (await import(pathToFileURL(join(REPO_ROOT, "scripts", name)).href)) as Record<string, unknown>;
-const pool = await load("pure-test-pool.mjs");
 const HANDOFF = pool.LEAK_HANDOFF_ENV as string;
 const ISOLATION = pool.POOL_ISOLATION_FLAG as string;
-const runShard = (await load("test-tier-manifest.mjs")).main as Main;
-const leakSearch = await load("pool-leak-search.mjs");
+const runShard = tierMain as Main;
 const search = leakSearch.main as Main;
 const parseLeakRecord = leakSearch.parseLeakRecord as (text: string) => { poolMs: number; pooled: string[] };
 const describeFinding = leakSearch.describeFinding as (label: string, finding: object) => string;
