@@ -95,7 +95,8 @@ import { readOperatorReleaseRecords } from "../../lib/machine-filing-judge.js";
 import { readReleaseLedgerLines } from "../../lib/operator-release.js";
 import { runnerConfigDigest, terminalPreDispatchRefusalRevisions } from "../../lib/dispatch-repair.js";
 import { loadMounts, mountsPath } from "../../lib/mounts.js";
-import { loadPolicy, policyPath, type FreshnessRestartValues } from "../../lib/policy.js";
+import { DEFAULT_RESTART_BOUND_CAPS } from "../../lib/deploy-judge.js";
+import { loadPolicy, policyPath, type FreshnessRestartValues, type Policy } from "../../lib/policy.js";
 import { refreshReviewPublisherToken as refreshInstallationToken } from "../../lib/review.js";
 import { feedbackStatusOnMain } from "../../lib/auto-triage.js";
 import {
@@ -1428,12 +1429,19 @@ function startBootPhases(clock: Pick<Clock, "now">, uptimeMs: number): BootPhase
 }
 
 /** W1-T12228: `plan/policy.yaml`'s `freshnessRestart` rows as the daemon's options, beside `sweepWallClockBoundMs`. */
-export function freshnessRestartOpts(rows: FreshnessRestartValues): Pick<DaemonOpts, "freshnessScoreLimit" | "freshnessStalenessHorizonMs" | "freshnessQuietWindowMs" | "freshnessMinLifetimeMs" | "freshnessLikelyFraction" | "freshnessMaxDrainWaitMs" | "freshnessLoopOnlyHorizonMs"> {
+export function freshnessRestartOpts(rows: FreshnessRestartValues, bounds: Policy["bounds"] = {}): Pick<DaemonOpts,
+  "freshnessScoreLimit" | "freshnessStalenessHorizonMs" | "freshnessQuietWindowMs" | "freshnessMinLifetimeMs" |
+  "freshnessLikelyFraction" | "freshnessMaxDrainWaitMs" | "freshnessLoopOnlyHorizonMs" | "freshnessRestartCaps"> {
   return {
     freshnessScoreLimit: rows.scoreLimit,
     freshnessStalenessHorizonMs: rows.stalenessHorizonMs,
     freshnessQuietWindowMs: rows.quietWindowMs,
     freshnessMinLifetimeMs: rows.minLifetimeMs,
+    freshnessRestartCaps: {
+      minLifetimeMs: bounds["freshnessRestart.minLifetimeMs"]?.max ?? DEFAULT_RESTART_BOUND_CAPS.minLifetimeMs,
+      scoreLimit: bounds["freshnessRestart.scoreLimit"]?.max ?? DEFAULT_RESTART_BOUND_CAPS.scoreLimit,
+      loopOnlyHorizonMs: bounds["freshnessRestart.loopOnlyHorizonMs"]?.max ?? DEFAULT_RESTART_BOUND_CAPS.loopOnlyHorizonMs,
+    },
     ...(rows.likelyFraction === undefined ? {} : { freshnessLikelyFraction: rows.likelyFraction }),
     ...(rows.maxDrainWaitMs === undefined ? {} : { freshnessMaxDrainWaitMs: rows.maxDrainWaitMs }),
     // W1-T12230: the loop-only horizon reaches the daemon; absent, it keeps one horizon for both classes.
@@ -1753,7 +1761,7 @@ export async function daemonCommand(
     // This bounds the awaited sweep (W1-T1044). Fix-worker spawns have their own policy row (W1-T1219).
     sweepWallClockBoundMs: policy.values.sweepWallClockBoundMs,
     // W1-T12228: the four freshnessRestart rows (plan/policy.yaml); read at start, so an edit applies after the next restart.
-    ...freshnessRestartOpts(policy.values.freshnessRestart),
+    ...freshnessRestartOpts(policy.values.freshnessRestart, policy.bounds),
   };
   const config = deps.config ?? loadConfig();
   // Resolve the live headroom switch here. It defaults on since 2026-07-25, after ruling fb-1784894405468-a4153e.
