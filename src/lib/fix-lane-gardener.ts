@@ -60,6 +60,18 @@ export const FIX_LANE_CODE: readonly string[] = [
  */
 export const OPERATOR_INTERVENTION_HOURS = 4;
 
+/**
+ * W1-T17728: the class of a refusal or stand-down is the rule that made it, never the line it refused or the worker's own
+ * prose. OBSERVED 2026-12-21: two pull requests refused by one guard were two classes (W1-T17488, W1-T17517), each filed
+ * and priced alone, because the key carried the refused test path and assertion. A key already in this form is unchanged.
+ */
+export function fixLaneClassKey(key: string): string {
+  return key
+    .replace(/^(commit-refused:fix-round-[a-z-]+):.*$/s, "$1")
+    .replace(/^(commit-refused:non-test paths need scope \([a-z-]+):.*\)$/s, "$1)")
+    .replace(/^(stood-down:rung\.needs_design):.*$/s, "$1");
+}
+
 export const FIX_LANE_LADDER: LadderKind = {
   name: "fix-lane", prefix: "fix-lane", receiptStep: "fix-lane.scorecard", escalatedStep: "fixlane.remedy_escalated", stem: "fix-lane",
   title: a => `THE FIX-LANE GARDENER'S COSTLIEST DEFECT CLASS — ${a.price.key} cost ${a.price.hours.toFixed(2)} PR-hours`,
@@ -70,6 +82,7 @@ export const FIX_LANE_LADDER: LadderKind = {
   escalationSummary: cause => `Fix-lane defect: ${cause} still costs PR-hours`,
   fallbackFiles: FIX_LANE_CODE,
   ownModules: ["src/lib/fix-lane-gardener.ts"],
+  classKey: fixLaneClassKey,
 };
 
 export type InterventionKind = "push" | "close" | "unfiled-pr" | "update-branch" | "merge" | typeof HAND_BUILD_ACTION;
@@ -374,7 +387,7 @@ export function defectEventsOf(records: readonly LedgerRecord[], now: number, so
   for (const r of rows) if (r.step === "fix.done" && typeof r.round_id === "string") doneByRound.set(r.round_id, r);
   const events: DefectEvent[] = [];
   const add = (r: LedgerRecord, key: string, evidence: string, pr = prOfRow(r, byHead, byRound), elapsedMs?: number) =>
-    events.push({ pr, at: tsOf(r), key, evidence, elapsedMs: elapsedMs ?? (typeof r.elapsed_ms === "number" ? r.elapsed_ms : undefined) });
+    events.push({ pr, at: tsOf(r), key: fixLaneClassKey(key), evidence, elapsedMs: elapsedMs ?? (typeof r.elapsed_ms === "number" ? r.elapsed_ms : undefined) });
   const pushed = new Map<string, { pr: number; done: LedgerRecord }>();
   const adoptions = new Map<string, { ownHead: string; adoptedHead: string }>();
   const previousRound = new Map<number, LedgerRecord>();
