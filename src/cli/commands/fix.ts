@@ -19,7 +19,7 @@ import { assessRefreshClearance, failingRuleSuitesFromCiFailures, mainPathsReach
 import { anchoredFixOutcome, decideFixOutcomeAction, fixRoundFlakeRetryRows, readRedAttribution, scopeReroutedFields, type FixOutcome as TypedFixOutcome, type ScopeAtCatalogMain, SCOPE_CONTRACT_MOVED_SUBTYPE } from "../../lib/fix-outcome.js";
 import { fixRoundBaseHead, publishedAdvanceDecision } from "../../lib/fix-round-base.js";
 import { readRenameDodgeRound, renameDodgeRefusal } from "../../lib/fix-round-rename-dodge.js";
-import { ASSERTION_DROP, ASSERTION_TEST_FILE, readAssertionDropRefusal } from "../../lib/fix-round-assertion-drop.js";
+import { ASSERTION_DROP, ASSERTION_TEST_FILE, readAssertionDropRefusal, type ReplacedPin } from "../../lib/fix-round-assertion-drop.js";
 import { PROOF_ANCHOR_LOST, readProofAnchorRefusal } from "../../lib/fix-round-proof-anchor.js";
 import { INVARIANT_DROP, readInvariantDropRefusal } from "../../lib/fix-round-invariant-drop.js";
 import { typecheckPartialRepair, type PartialRepairTypecheck, type MergedTypecheckPorts } from "../../lib/merge-probe.js";
@@ -2695,7 +2695,9 @@ export function withoutOpsCatalogSource<T extends object>(task: T): T {
 }
 
 export type FixRungOptions = Parameters<RunTaskCommandHost["runFixRung"]>[0] & {
-  task: Parameters<RunTaskCommandHost["runFixRung"]>[0]["task"] & { catalog?: "public" | "ops"; sourcePath?: string };
+  task: Parameters<RunTaskCommandHost["runFixRung"]>[0]["task"] & { catalog?: "public" | "ops"; sourcePath?: string;
+    /** W1-T17631: the plan Task's pinned values its contract replaces; the dispatch carries the whole plan record. */
+    replaces_pinned?: readonly ReplacedPin[] };
   deps: {
     readPrConversation?: typeof readPrConversation;
     /** W1-T14449: the gate guard's own git reads (its round start and diff), apart from the scope-amendment seam. */
@@ -3439,8 +3441,9 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     const input = await readRenameDodgeRound(opts.worktreePath, base, head);
     // W1-T15553: a round that removes or changes a main-held assertion is refused by the same commit and push hook.
     // The PR's own acceptance proof files are exempt: the reviewer judges them, and a round may sharpen them (W1-T15206).
+    // W1-T17631: so is a change to a pinned value the task's replaces_pinned names in that file.
     return (input && await renameDodgeRefusal(input)) ?? await readAssertionDropRefusal(opts.worktreePath, base, head,
-      (opts.task.acceptance ?? []).flatMap(({ proof }) => typeof proof === "string" ? [proof] : []))
+      (opts.task.acceptance ?? []).flatMap(({ proof }) => typeof proof === "string" ? [proof] : []), opts.task.replaces_pinned)
       ?? await readInvariantDropRefusal(opts.worktreePath, base, head)
       // W1-T15064: no round rewrites a test expectation unless the review finding it answers names that test.
       ?? await readExpectationRewriteRefusal((args) => hostWorktreeGitAsync(opts.worktreePath, args, { maxBuffer: 1 << 26 }),
