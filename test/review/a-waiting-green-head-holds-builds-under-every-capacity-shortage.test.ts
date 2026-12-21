@@ -4,15 +4,13 @@
  * sweep's own pace says the reading stands. On 2026-12-21 builds kept starting past 10 to 17 waiting pull requests.
  */
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
 import { test } from "node:test";
 
 import { DEFAULT_POLL_INTERVAL_MS } from "#src/lib/poll-interval.js";
+import type { ReviewCapacityReason } from "#src/lib/review-capacity.js";
 import {
   recordChildAdmissionReading, reviewPrecedence, reviewPrecedenceHold, WIDTH_REASON_YIELDS, yieldingFixClaim,
 } from "#src/lib/review-precedence.js";
-import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 const CADENCE = DEFAULT_POLL_INTERVAL_MS;
 const HOUR = 3_600_000;
@@ -70,14 +68,20 @@ test("W1-T17747 a width held by other work's CPU makes new work yield", () => {
   yields("cpu-pressure-not-review");
 });
 
+// Typed as total, as the source map is: a reason added to ReviewCapacityReason compiles in neither until someone decides it.
+const YIELDS: Record<ReviewCapacityReason, boolean> = {
+  "host-worker-budget": true, "cpu-pressure": true, "cpu-pressure-not-review": true, "memory-pressure": true, "memory-reserve": true,
+  "flow-allocation": false, "provider-refused": false, "provider-headroom": false, "provider-telemetry-unavailable": false,
+  "telemetry-unavailable": false, "review-unhealthy": false, "review-latency-expanded": false, "review-latency-uncorroborated": false,
+  "review-history-insufficient": false, "backlog-not-sustained": false, "healthy-window": false,
+};
+
 test("W1-T17747 every width reason has a stated precedence", () => {
-  const source = readFileSync(join(REPO_ROOT, "src/lib/review-capacity.ts"), "utf8");
-  const union = /export type ReviewCapacityReason =([\s\S]*?);\n/.exec(source)?.[1] ?? "";
-  const reasons = [...union.matchAll(/^ {2}\| "([a-z-]+)"/gm)].map((match) => match[1]!);
-  assert.ok(reasons.length >= 16, `the union was read: ${reasons.length}`);
-  assert.deepEqual(Object.keys(WIDTH_REASON_YIELDS).sort(), [...reasons].sort());
-  assert.deepEqual(reasons.filter((reason) => WIDTH_REASON_YIELDS[reason as keyof typeof WIDTH_REASON_YIELDS]).sort(),
-    ["cpu-pressure", "cpu-pressure-not-review", "host-worker-budget", "memory-pressure", "memory-reserve"]);
+  assert.deepEqual(WIDTH_REASON_YIELDS, YIELDS);
+  const waitingGreenHeads = [{ prNumber: 7, sinceMs: 0 }];
+  for (const [widthReason, held] of Object.entries(YIELDS)) {
+    assert.equal(reviewPrecedence({ waitingGreenHeads, cadenceMs: CADENCE, nowMs: 2 * CADENCE, widthReason }), held ? "yield" : "proceed", widthReason);
+  }
 });
 
 test("W1-T17747 a batch of fixes alone does not hide the waiting queue from the build dispatch", () => {
