@@ -3,6 +3,7 @@ import { test } from "node:test";
 import { runDaemon } from "#src/lib/daemon.js";
 import type { Plan } from "#src/lib/plan.js";
 import { restartCycleRow } from "#src/lib/restart-cycle.js";
+import { hostIndependentDaemonDeps } from "#test/helpers/daemon-host-pins.js";
 
 const epoch = Date.now();
 const at = (ms: number) => new Date(epoch + ms).toISOString();
@@ -55,6 +56,7 @@ test("a restart cycle row states the dispatch pause it cost", async () => {
     let ticks = 0;
     const empty: Plan = { tasks: [], byId: new Map() };
     await runDaemon(empty, {
+      ...hostIndependentDaemonDeps(),
       now: () => new Date(epoch + 400 + ticks * 100),
       readLedgerLines: () => rows.map(r => JSON.stringify(r)),
       refreshMerged: () => () => false,
