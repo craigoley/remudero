@@ -151,6 +151,12 @@ requires a host-authorized extraction of the contract and permitted evidence row
 with row identities, selection coverage, a positive control and corpus freshness.
 Raw extracts remain uncommitted.
 
+Offline validation of recovery commit `c0eb34fcaf9847d130d97e47431430435b3ae681`
+passed all 18 assertions in `npm run --silent claims`. This checks repository
+consistency, not ledger retrieval. The subsequent `rmd preflight --fast` run
+produced no verdict: the sandbox terminated it on a blocked localhost connection,
+and the request to retry outside the sandbox was rejected.
+
 ### CAPABILITY SNAPSHOT
 
 Derived present-tense capability facts (lane count, cost ceiling, recon cap, ci-gate roster),
