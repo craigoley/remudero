@@ -13770,3 +13770,10 @@
 # (plan/tasks.d/W1-T3764-*.yaml) is already `retirement: closed`; #6029 made the control accept
 # /^(?:hooks\/pre-push:)?1:#!\/bin\/sh$/m and test/a-proof-can-name-an-extensionless-file.test.ts
 # passes (6/6) on main. Nothing left to change; W1-T5973 (scope update) is therefore moot.
+
+# The available sources remain insufficient to recover the three original row identities for
+# sweep.fix.dispatch_failed. The October 16 scout filing (PR #12446) gives only aggregate counts:
+# one row in the older half and two in the newer half of its trailing seven-day window. It gives
+# neither row timestamps nor run IDs. The 799-row extract discussed in PRs #22401 and #22659 starts
+# on November 15, after the original filing. Its three November scout rows fall outside the
+# original window. Recovery requires a source that identifies the rows from the original window.
