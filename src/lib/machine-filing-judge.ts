@@ -1645,7 +1645,13 @@ export async function runMachineFilingJudge(ports: MachineJudgePorts): Promise<M
       ports.log("machine_judge.reused", { task_id: task.id, action: judged.ruling.action, pin: cached.pin });
       continue;
     }
-    if (!judged.byOperator) state.rulings[task.id] = { pin: taskRulingPin(task), ruling: judged.ruling, bar: judged.bar };
+    if (!judged.byOperator) {
+      state.rulings[task.id] = { pin: taskRulingPin(task), ruling: judged.ruling, bar: judged.bar };
+      // W1-T17676: saved as it is made. A pass is a model call per record and can outlast a daemon handoff, which ends
+      // it before landing (2026-12-21: two passes of ~11 min died at the 15:42Z and 16:37Z handoffs, no ruling saved).
+      // The next pass reuses each saved ruling whose pin still matches (machine_judge.reused) and reaches landing.
+      writeAtomic(statePath, JSON.stringify(state) + "\n");
+    }
     ports.log("machine_judge.ruled", {
       task_id: task.id,
       action: judged.ruling.action,
