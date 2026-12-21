@@ -49,7 +49,7 @@ function dismissalAudit(classified: ClassifiedInbox, deps: PanelGraphDeps, now: 
       passed: heldTask?.dispatch_hold === true && Boolean(heldAsk && heldAsk.state !== "retired" && heldAsk.state !== "ratified" && heldAsk.state !== "declined") },
       terminalMechanical: { observed: terminal, passed: terminal } },
     receipts: [...inboxDismissalReceipts(classified.ledgerLines), ...(scope && lifecycle.state === "observed" ? lifecycle.store.events.map(e => e.receipt) : [])] } as const;
-  const stamps = [deps.planPath, deps.ledgerPath, join(deps.inboxRoot, "state", "inbox-proposals.json")].map(path => {
+  const stamps = [deps.planPath, join(deps.inboxRoot, "state", "inbox-proposals.json")].map(path => {
     const stat = statSync(path, { throwIfNoEntry: false });
     return [path, stat ? [stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs] : "absent"];
   });
