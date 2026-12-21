@@ -9,7 +9,7 @@
  * crash at any point resumes to exactly what a clean rebuild produces.
  */
 import { createHash } from "node:crypto";
-import { closeSync, fstatSync, openSync, readFileSync, readSync, readdirSync, statSync, type BigIntStats } from "node:fs";
+import { closeSync, fstatSync, openSync, readFileSync, readSync, readdirSync, statSync, watch as watchDir, type BigIntStats } from "node:fs";
 import { basename, join } from "node:path";
 import { gunzipSync } from "node:zlib";
 import { systemClock, type Clock } from "./clock.js";
@@ -366,7 +366,23 @@ export interface LedgerProjectorOptions {
   projections?: readonly LedgerRowProjection[];
   /** Runs after each committed transaction: the worker's heartbeat, so a long catch-up is never read as silence. */
   onCommit?: (source: string, lines: number) => void;
+  /**
+   * W1-T17630: watches the ledger dir for entry names; absent, the directory-mtime gate alone decides each listing. A
+   * busy state dir moves its mtime several times a second for files that are not rotations, so a watched projector lists
+   * only when a `ledger.*` name other than the live file moved, and still every {@link DIR_GATE_RELIST_MS}.
+   */
+  watch?: LedgerDirWatch;
 }
+
+/** Calls `onName` for each entry event in `dir` (null when the platform names none) and `onError` once it stops. */
+export type LedgerDirWatch = (dir: string, onName: (name: string | null) => void, onError: (error: Error) => void) => { close(): void };
+
+/** The production {@link LedgerDirWatch}: `fs.watch` (inotify on Linux), unref'd so it never holds a process open. */
+export const watchLedgerDir: LedgerDirWatch = (dir, onName, onError) => {
+  const watcher = watchDir(dir, { persistent: false }, (_event, name) => onName(name === null ? null : String(name)));
+  watcher.on("error", onError);
+  return watcher;
+};
 
 export interface ProjectorTickResult {
   /** False when the directory-mtime gate skipped the rotation listing. */
@@ -400,6 +416,8 @@ export interface LedgerProjector {
    * ms to fit what is left, so a backlog becomes many short ticks. Without it, everything is applied.
    */
   tick(budget?: { budgetMs: number }): ProjectorTickResult;
+  /** Stops the ledger dir watch, if any; the projector still ticks on the directory-mtime gate. */
+  close(): void;
 }
 
 /** A read archive whose checkpoint predates heads, given its head without re-reading it. */
@@ -483,6 +501,10 @@ export function createLedgerProjector(opts: LedgerProjectorOptions): LedgerProje
   /** When every archive's head was last re-read regardless of its stat ({@link DIR_GATE_RELIST_MS}). */
   let verifiedAt = Number.NEGATIVE_INFINITY;
   const applied = new Map<string, AppliedArchive>();
+  let watcher: { close(): void } | undefined;
+  let watchState: "unstarted" | "watching" | "stopped" = opts.watch ? "unstarted" : "stopped";
+  /** Whether a rotation name moved since the last complete listing: true until a watch has seen one. */
+  let rotationsMoved = true;
   /** Rows applied per ms in the last timed transaction; unknown until one took measurable time. */
   let linesPerMs: number | undefined;
   let deadline = Number.POSITIVE_INFINITY;
@@ -691,9 +713,35 @@ export function createLedgerProjector(opts: LedgerProjectorOptions): LedgerProje
     }
   }
 
+  function stopWatch(): void {
+    watchState = "stopped";
+    watcher?.close();
+    watcher = undefined;
+  }
+
+  function startWatch(): void {
+    if (watchState !== "unstarted") return;
+    try {
+      watcher = opts.watch!(ledgerDir, (name) => {
+        if (name === null || (name.startsWith("ledger.") && name !== LEDGER_FILENAME)) rotationsMoved = true;
+      }, () => {
+        rotationsMoved = true;
+        stopWatch();
+      });
+      watchState = "watching";
+    } catch {
+      // Carried, not erased: an unwatchable dir keeps today's directory-mtime gate, which lists on every move.
+      stopWatch();
+    }
+  }
+
   function listRotations(known: Map<string, Checkpoint>, now: number, c: ProjectorTickResult): void {
+    startWatch();
+    const watching = watchState === "watching";
+    if (watching && !rotationsMoved && now - listedAt < DIR_GATE_RELIST_MS) return;
     const dirMtimeMs = statSync(ledgerDir).mtimeMs;
-    if (gateMtimeMs !== undefined && dirMtimeMs === gateMtimeMs && now - listedAt < DIR_GATE_RELIST_MS) return;
+    if (!watching && gateMtimeMs !== undefined && dirMtimeMs === gateMtimeMs && now - listedAt < DIR_GATE_RELIST_MS) return;
+    rotationsMoved = false;
     c.listed = true;
     listedAt = now;
     if (now - verifiedAt >= DIR_GATE_RELIST_MS) {
@@ -718,6 +766,7 @@ export function createLedgerProjector(opts: LedgerProjectorOptions): LedgerProje
     }
     // Close the gate only on a settled mtime: a change inside the same timestamp tick would not move it.
     gateMtimeMs = complete && now - dirMtimeMs > DIR_GATE_SETTLE_MS ? dirMtimeMs : undefined;
+    if (!complete) rotationsMoved = true;
   }
 
   function tailLive(known: Map<string, Checkpoint>, now: number, c: ProjectorTickResult): void {
@@ -783,6 +832,7 @@ export function createLedgerProjector(opts: LedgerProjectorOptions): LedgerProje
       tailLive(known, now, c);
       return c;
     },
+    close: stopWatch,
   };
 }
 

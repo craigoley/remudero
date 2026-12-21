@@ -62,6 +62,7 @@
     Existing rung-1 ci-friction origin is retained for before/after attribution. This clarification is plan-only;
     verify: human and the recorded high/escalate ruling remain holds. It grants no waiver, server-protection
     activation or autonomous release. Implementation and its security-policy diff still require human review.
+    pre-retirement-source: c287903b20^ status=queued verify=auto retirement=absent; retirement changed fields: verify, priority, status, retirement, note, risk_ruling.operator_release_pin.
   rationale: |
     MEASURED by the ci-friction gardener: check:ci-log:security-merge-policy:security-merge-policy-failed-at-this-head-unknown-security-a cost 14.4 PR minute(s) (seven-day half-life) across 4 fix round(s) on 3 pull request(s).
 

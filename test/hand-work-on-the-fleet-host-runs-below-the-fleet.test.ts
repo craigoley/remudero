@@ -55,12 +55,13 @@ function fixture(t: TestContext) {
 test("W1-T13355 criterion 1: the ssh session slice stays below the fleet branch", (t) => {
   const fx = fixture(t);
   fx.install();
-  assert.match(fx.readSessionDropin(), /^CPUWeight=30$/m);
+  // W1-T13977 criterion 2: user.slice carries the weight derived from the baseline 30, not the baseline itself.
+  assert.match(fx.readSessionDropin(), /^CPUWeight=15$/m);
   const fleet = fx.readFleet();
 
   writeFileSync(fx.systemWeight, "100\n");
   fx.install("100");
-  assert.match(fx.readSessionDropin(), /^CPUWeight=99$/m);
+  assert.match(fx.readSessionDropin(), /^CPUWeight=39$/m);
   assert.deepEqual(fx.readFleet(), fleet);
   assert.equal(readFileSync(fx.systemWeight, "utf8"), "100\n");
   assert.equal(fx.run("--check", "100").status, 0);
@@ -79,7 +80,7 @@ test("W1-T13355 criterion 3: session CPU policy uses only a relative weight", (t
   writeFileSync(fx.systemWeight, "20\n");
   fx.install();
   const directives = fx.readSessionDropin().split("\n").filter((line) => line && !line.startsWith("#"));
-  assert.deepEqual(directives, ["[Slice]", "CPUWeight=19"]);
+  assert.deepEqual(directives, ["[Slice]", "CPUWeight=8"]);
 });
 
 test("the installer reports when no lower numeric weight is available", (t) => {
