@@ -1235,13 +1235,13 @@ export function withPrerequisiteOutcomes(reconPrompt: string, prerequisiteOutcom
  *
  * The plan body is not shipped to workers; `planIndexBlock` names retrievable headings. `task` and
  * `recordPath` default to absent so older callers stay byte-identical, and an unresolvable record
- * path omits only the pointer. Ops contracts use the shared inline renderer because their records
- * are absent from the worker's tree.
+ * path omits only the pointer. An ops-catalog task gets a held-record notice instead of a path
+ * or inline record body.
  */
 export function renderReconPrompt(
   planIndexBlock: string,
   operatorNotesBlock = "",
-  task?: Pick<Task, "id" | "title">,
+  task?: Pick<Task, "id" | "title"> & { catalog?: "public" | "ops" },
   recordPath?: string,
   contract?: TaskRecordContract,
 ): string {
@@ -1264,7 +1264,10 @@ export function renderReconPrompt(
       "per line, its own one-line why inline: `research: <what, why>` | `task: <what, why>` |\n" +
       "`action: <what, why>` — for anything discovered that is out of THIS recon's scope.",
     task ? `TASK: ${task.id} — ${task.title}` : "",
-    task && contract?.taskCatalog === "ops"
+    task?.catalog === "ops"
+      ? "YOUR TASK'S RECORD IS HELD IN THE PRIVATE OPS CATALOG, NOT IN THIS WORKTREE — " +
+        "there is no file for it here, so a search of plan/ will not find it; say so in COULDN'T-VERIFY."
+      : task && contract?.taskCatalog === "ops"
       ? renderTaskRecordContext({ taskId: task.id, recordPath, contract })
       : task && recordPath
       ? `YOUR TASK'S OWN RECORD IS AT ${recordPath} — the design, rationale and acceptance ` +
