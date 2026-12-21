@@ -10,7 +10,7 @@
  *  2. OUTCOME ({@link evaluateModelTrial}): a task succeeds when it merged within `horizonHours` of its first trial spawn
  *     with no later fix round. A task is scored only once that horizon has passed, so a fast task never counts early.
  *  3. STAGES: tasks split evenly in `safety`. Once every arm has `minPerArm` settled tasks and the candidate's rate is no
- *     more than half the margin below the baseline's, at an acceptable cost, the candidate becomes the default and the
+ *     more than half the margin below the baseline's, at an acceptable cost and on its own model's work, the candidate becomes the default and the
  *     baseline keeps {@link HOLDOUT_BASELINE_SHARE} of tasks (`holdout`). Each stage is compared within itself, so a rate that
  *     drifts over time never reads as a difference between the models.
  *  4. DECISION: an asymptotic confidence sequence on the difference in success rates, valid at every daily look. Below
@@ -40,6 +40,10 @@ export const MODEL_TRIALS_FILE = "model-trials.json";
 export const MODEL_TRIAL_RESULT_STEP = "model_trial.result" as const;
 /** The share of tasks the baseline keeps once the candidate is the default: enough to see harm, and to roll back on it. */
 export const HOLDOUT_BASELINE_SHARE = 0.25;
+/** The most of an arm's work another model may have answered, and the least whose served model must be known, for the trial to
+ *  promote. A provider fallback that answers for the candidate makes the two arms look alike. */
+const MAX_SERVED_OTHER_SHARE = 0.1;
+const MIN_SERVED_KNOWN_SHARE = 0.5;
 /** The hash domain of the arm draw. Changing the formula is a new version, never an edit of this one. */
 const DRAW_DOMAIN = "model-trial/v1";
 const HOUR_MS = 3_600_000;
@@ -59,6 +63,10 @@ export interface ModelTrial {
   id: string;
   capability: string;
   arms: Record<ModelTrialArm, ModelTrialArmSpec>;
+  /** One of its models left the capability's ladder: the record stays, so the pair is not tried again, and routes nothing. */
+  closed?: boolean;
+  /** The capability's models review pull requests too, so the candidate leads or wins only once its reviews are compared. */
+  reviews?: boolean;
   /** UTC days, inclusive. No spawn is assigned outside them. */
   startedOn: string;
   decision: {
@@ -144,6 +152,8 @@ export function parseModelTrials(source: string): ModelTrial[] {
       : !text(trial.capability) ? "capability"
       : ARMS.some((arm) => !text(record(record(trial.arms)[arm]).modelId)) ? "arms"
       : baseline!.modelId === candidate!.modelId && baseline!.effort === candidate!.effort ? "arms (identical)"
+      : trial.closed !== undefined && typeof trial.closed !== "boolean" ? "closed"
+      : trial.reviews !== undefined && typeof trial.reviews !== "boolean" ? "reviews"
       : !routingDayValid(trial.startedOn) ? "startedOn"
       : !between(d.nonInferiorityMargin, 0, 1) ? "decision.nonInferiorityMargin"
       : !between(d.confidence, 0.5, 1) ? "decision.confidence"
@@ -215,7 +225,7 @@ export function routeModelTrial(spawn: ModelTrialSpawn): { model: string; effort
   const today = spawn.today ?? systemClock.iso().slice(0, 10);
   try {
     for (const trial of (spawn.trials ?? readModelTrials)()) {
-      if (trial.capability !== capability || today < trial.startedOn) continue;
+      if (trial.closed === true || trial.capability !== capability || today < trial.startedOn) continue;
       // A checkout whose own table does not name both models would route the arms differently, so its tasks stay out.
       if (ARMS.some((arm) => spawn.capabilities!.claude[trial.arms[arm].modelId] !== capability)) continue;
       const latest = readModelTrialResult(spawn.stateDir, trial.id);
@@ -363,9 +373,19 @@ export function evaluateModelTrial(rows: readonly Row[], trial: ModelTrial, nowM
   const noWorse = diff === null ? null : diff.lower > -d.nonInferiorityMargin;
   const harm = diff !== null && diff.upper < 0;
   const ended = nowMs >= lastEntry + horizon;
+  const served = ARMS.map((arm) => {
+    const { servedOther, servedUnknown } = arms[arm];
+    const attempted = [...tasks.values()].filter((task) => task.arm === arm).reduce((sum, task) => sum + [...task.attempts].filter((id) => attempts.has(id)).length, 0);
+    const known = attempted - servedUnknown;
+    return { ownModel: servedOther <= known * MAX_SERVED_OTHER_SHARE, recorded: known > 0 && known >= attempted * MIN_SERVED_KNOWN_SHARE };
+  });
+  const ownModels = served.every((arm) => arm.ownModel);
+  const delivered = ownModels && served.every((arm) => arm.recorded);
   const affordable = costRatio !== null && costRatio <= promotionCeiling("canaryMaxCostRatio");
-  const promote = noWorse === true && !harm && affordable;
-  const close = diff !== null && diff.estimate >= -d.nonInferiorityMargin / 2 && affordable;
+  // Nothing compares the two models' reviews yet, so a trial that asks for that can stop on harm but not promote.
+  const compared = trial.reviews !== true;
+  const promote = noWorse === true && !harm && affordable && delivered && compared;
+  const close = diff !== null && diff.estimate >= -d.nonInferiorityMargin / 2 && affordable && delivered && compared;
   const safe = reached === "holdout" || close;
   const lead = promote || (ended ? close : safe);
   return {

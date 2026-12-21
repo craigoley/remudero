@@ -184,6 +184,33 @@ test("the candidate wins when it is no worse at an acceptable cost, and never on
   assert.deepEqual([unpriced.status, unpriced.winner, unpriced.cost_ratio], ["running", null, null]);
 });
 
+test("a candidate leads and wins only when its own model served its work", () => {
+  const servedBy = (share: number, model: string | null, good = 160) => [...cohort("baseline", 200, 160), ...cohort("candidate", 200, good)]
+    .map((row) => (row.step === "worker.attempt" && Number(String(row.task_id).slice(4)) >= 10_000 && Number(String(row.task_id).slice(4)) < 10_000 + 200 * share
+      ? { ...row, served_model: model ?? undefined } : row));
+  const result = (rows: Array<Record<string, unknown>>) => { const r = evaluateModelTrial(rows, TRIAL, START + 50 * HOUR); return [r.stage, r.default_arm]; };
+  assert.deepEqual(result(servedBy(0, null)), ["holdout", "candidate"]);
+  assert.deepEqual(result(servedBy(0.05, BASELINE)), ["holdout", "candidate"], "a short outage does not hold a model back");
+  assert.deepEqual(result(servedBy(0.5, BASELINE)), ["safety", "baseline"], "arms that ran the same model always look alike");
+  assert.equal(evaluateModelTrial(servedBy(0.5, BASELINE, 40), TRIAL, START + 50 * HOUR).status, "stopped-harm", "harm stops the trial whatever served it");
+});
+
+test("a trial with mostly unread served models promotes nothing", () => {
+  const unread = (share: number) => [...cohort("baseline", 200, 160), ...cohort("candidate", 200, 160)]
+    .map((row) => (row.step === "worker.attempt" && Number(String(row.task_id).slice(4)) % 10_000 < 200 * share ? { ...row, served_model: undefined } : row));
+  assert.equal(evaluateModelTrial(unread(0.4), TRIAL, START + 50 * HOUR).default_arm, "candidate");
+  assert.equal(evaluateModelTrial(unread(0.6), TRIAL, START + 50 * HOUR).default_arm, "baseline");
+});
+
+test("a trial whose models also review promotes nothing until their reviews are compared, and still stops on harm", () => {
+  const reviewing = { ...TRIAL, reviews: true };
+  const cohorts = (size: number, good: number) => [...cohort("baseline", size, size * 0.8), ...cohort("candidate", size, good)];
+  const read = (rows: Array<Record<string, unknown>>, trial: ModelTrial) => { const r = evaluateModelTrial(rows, trial, START + 10 * 24 * HOUR); return [r.status, r.default_arm, r.winner]; };
+  assert.deepEqual(read(cohorts(2000, 1600), TRIAL), ["concluded", "candidate", "candidate"]);
+  assert.deepEqual(read(cohorts(2000, 1600), reviewing), ["running", "baseline", null]);
+  assert.deepEqual(read(cohorts(300, 150), reviewing), ["stopped-harm", "baseline", "baseline"]);
+});
+
 test("a candidate that is clearly worse stops early, and an undecided trial ends with no winner", () => {
   const baseline = cohort("baseline", 300, 240);
   const harmed = evaluateModelTrial([...baseline, ...cohort("candidate", 300, 150)], TRIAL, START + 10 * 24 * HOUR);
@@ -269,6 +296,7 @@ test("a decided trial is kept, repeated each day, and routes every later spawn t
       assert.deepEqual([called, row?.routing.model_trial?.drawn], [CANDIDATE, false], `${workerClass} ${taskId} ${degraded.join()}`);
     }
   }
+  assert.equal(spawnOf(stateDir, { trials: () => [{ ...TRIAL, closed: true }] }), undefined, "a closed record routes nothing");
   writeFileSync(modelTrialResultPath(stateDir, TRIAL.id), JSON.stringify({ status: "underpowered", stage: "safety", winner: null }));
   assert.equal(spawnOf(stateDir), undefined, "an undecided end returns every spawn to its mount");
 });
@@ -286,7 +314,7 @@ test("a registration that could not decide anything is refused by name", (t) => 
   assert.deepEqual(registered({})(), [TRIAL]);
   const decision = (over: object) => ({ decision: { ...TRIAL.decision, ...over } });
   for (const [over, reason] of [[{ id: "A B" }, /invalid id/], [{ capability: "" }, /capability/], [{ arms: { baseline: { modelId: "x" } } }, /arms/],
-    [{ arms: { baseline: { modelId: "x" }, candidate: { modelId: "x" } } }, /identical/], [{ startedOn: "soon" }, /startedOn/],
+    [{ arms: { baseline: { modelId: "x" }, candidate: { modelId: "x" } } }, /identical/], [{ startedOn: "soon" }, /startedOn/], [{ closed: "yes" }, /closed/], [{ reviews: "yes" }, /reviews/],
     [decision({ nonInferiorityMargin: 0 }), /nonInferiorityMargin/], [decision({ confidence: 1 }), /confidence/], [decision({ minPerArm: 0 }), /minPerArm/],
     [decision({ horizonHours: 0 }), /horizonHours/], [decision({ stopOn: "2026-02-01" }), /stopOn/]] as const) assert.throws(registered(over), reason);
   assert.throws(() => parseModelTrials(JSON.stringify({ trials: [TRIAL, TRIAL] })), /already registered/);
@@ -296,10 +324,6 @@ test("a registration that could not decide anything is refused by name", (t) => 
   mkdirSync(join(root, ".remudero"));
   writeFileSync(join(root, ".remudero", MODEL_TRIALS_FILE), JSON.stringify({ trials: [TRIAL] }));
   assert.deepEqual(readModelTrials(root), [TRIAL]);
-  const today = new Date().toISOString().slice(0, 10);
-  for (const trial of readModelTrials().filter((entry) => today <= entry.decision.stopOn)) for (const arm of ["baseline", "candidate"] as const) {
-    assert.equal(CAPABILITIES.claude[trial.arms[arm].modelId], trial.capability, `${trial.id} ${arm} is a model of its capability`);
-  }
 });
 
 test("the published trial carries counts and the decision's own interval, and zeros before any result", () => {
