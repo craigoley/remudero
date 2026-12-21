@@ -35137,7 +35137,8 @@ function coreFeedbackSibling(owner: string, repo: string): (() => string) | unde
   const core = (): string => name(resolveOwnerRepoAt(PUBLIC_CHECKOUT));
   try {
     return core().toLowerCase() === name({ owner, repo }).toLowerCase() ? undefined : core;
-  } catch {
+  } catch (error) {
+    void error; // The same read throws again inside the catalog read, which records it as the unreadable reason.
     return core;
   }
 }
