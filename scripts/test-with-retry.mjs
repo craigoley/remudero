@@ -58,7 +58,7 @@ import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { gitOrThrow } from "./lib/git.mjs";
-import { newTestCoverage, renderCoverageSummary } from "./coverage-merge-ratchet.mjs";
+import { assertPinnedNodeVersion, newTestCoverage, renderCoverageSummary } from "./coverage-merge-ratchet.mjs";
 import { topLevelTapFailures } from "../src/lib/base-reproduction.ts";
 import { closeJudgedRun, judgedNodeTestArgs, POOL_ISOLATION_FLAG, prepareJudgedRun, testFilesInArgv, unreportedFilesIn } from "./pure-test-pool.mjs";
 import { boundedNodeTestArgs, COVERAGE_HANG_MANIFEST_ENV, NODE_EXIT_DEADLOCK_WORKAROUND_ARGS, withCoverageHangBound } from "./test-tier-manifest.mjs";
@@ -558,6 +558,7 @@ export function rebuildCoverageChildArgs(rawDir, args) {
 
 function rebuildCoverage(rawDir, args) {
   try {
+    assertPinnedNodeVersion();
     const { output, ...options } = coverageOptions(args);
     const { TestCoverage } = createRequire(import.meta.url)("internal/test_runner/coverage");
     const collector = newTestCoverage(TestCoverage, { cwd: process.cwd(), ...options });
