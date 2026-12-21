@@ -49,9 +49,9 @@ Matched extract rows: 130. Rows with an explicit `cause`: 20.
 
 ### Count verification after the filed-proof refusal
 
-Rechecked at `8940641923ba2f151fa2b92ea81a6729a754a748`: the note is now
+Rechecked at `288a3966fc4f5f106056ffb9409b1a6464996b1f`: the note is now
 committed, but the evidence still contains the same 130 matches. The local
-`origin/main` is one commit ahead and one commit behind this branch and still
+`origin/main` is one commit ahead and two commits behind this branch and still
 has no note at this path. The original source citations above describe the
 earlier measurement; this recheck does not claim a fresh host-ledger scan.
 
@@ -61,9 +61,29 @@ authorized extract, without needing host-state access:
 ```sh
 node --input-type=module <<'JS'
 import { readFileSync } from 'node:fs';
+import assert from 'node:assert/strict';
 const rows = readFileSync('.rmd-evidence/W1-T16190.ledger.ndjson', 'utf8')
   .trim().split('\n').map(line => JSON.parse(line));
+const summary = JSON.parse(readFileSync('.rmd-evidence/W1-T16190.summary.json', 'utf8'));
+const run = 'work-fix-dispatch-W1-T12435-1796494309684-ebf3';
+assert.equal(rows.length, summary.rows);
+assert(rows.every(row => JSON.stringify(row).includes(run)));
+assert.deepEqual(rows.reduce((counts, row) => {
+  counts[row.step] = (counts[row.step] ?? 0) + 1;
+  return counts;
+}, {}), summary.byStep);
+const note = readFileSync('plan/notes/followup-attribution-1796494309684-ebf3.md', 'utf8');
+const inventory = note.split('\n').filter(line => /^\| [0-9]+ \|/.test(line));
+assert.equal(inventory.length, rows.length);
+inventory.forEach((line, i) => {
+  const cells = line.split('|').slice(1, -1).map(cell => cell.trim().replaceAll('`', ''));
+  const row = rows[i];
+  assert.deepEqual(cells, [String(i + 1), row.ts, row.step, row.task_id,
+    Object.hasOwn(row, 'cause') ? row.cause : '—']);
+});
 const count = step => rows.filter(row => row.step === step).length;
+assert.equal(count('report.followups'), 1);
+assert.equal(count('gardener_overseer.escalated'), 0);
 console.log({ matches: rows.length,
   followups: count('report.followups'),
   escalations: count('gardener_overseer.escalated'),
@@ -72,6 +92,9 @@ JS
 ```
 
 Observed: `matches: 130`, `followups: 1`, `escalations: 0`, `explicitCauses: 20`.
+The check also verifies all 130 inventory entries against their extract lines
+and the measured step counts against the supplied summary. Thus the matched
+set is 130, not 22; the identified original-population subset remains zero.
 The follow-up at line 39 supplies the number 22 only in prose; line 40 preserves
 the unresolved cause. Neither supplies a row list. Consequently criterion (b)'s
 fixed-count proof remains unmet. Replacing the measured count with the requested
@@ -105,7 +128,7 @@ its `gardener` payload names the gardener being monitored.
 | `followup.harvested` | `src/lib/retro.ts:3076` creates the harvest record from `report.followups` entries read at line 3043. | Extract line 89, linking the later proposal to line 39. |
 
 For the parked rows, the cause is produced by `src/lib/sweep.ts:32691` from an
-observed design question. Lines 32703–32704 pass that cause and reason to
+observed design question. Lines 32701–32702 pass that cause and reason to
 `actOnParkedPr` with a real ledger append callback. The remedy emitter copies
 `ctx.cause` at `src/lib/parked-pr-remedy.ts:603`. This traces the runtime value
 rather than treating the word `needs-design` as the original failure diagnosis.
