@@ -4,8 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 
-const sweepModule = "#scripts/clock-sweep.mjs";
-const { main, SWEEP_SHIFT_DAYS } = await import(sweepModule);
+import { main, SWEEP_SHIFT_DAYS } from "#scripts/clock-sweep.mjs";
 
 function measuredShard(durations: number[]) {
   const dir = mkdtempSync(join(tmpdir(), "rmd-shard-measurement-"));
