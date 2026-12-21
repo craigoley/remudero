@@ -171,10 +171,13 @@ function boundOne(stateDb, historyDbs) {
         .flatMap((row) => (/^SCAN "?([^" ]+)/.exec(String(row.detail)) ?? []).slice(1)).map((name) => `${t.split(".")[0]}."${name.split(".").pop()}"`));
     const counts = [...new Set(scans)].map((t) => ({ t, read: db.prepare(`SELECT count(*) AS n FROM (SELECT 1 FROM ${t} LIMIT ${SCAN_MAX_ROWS + 1})`) }));
     const large = () => counts.find((c) => Number(c.read.get().n) > SCAN_MAX_ROWS)?.t;
-    for (const c of counts) say(`a delete reads all of ${c.t}, which has no index for it: ${Number(c.read.get().n)} row(s), up to ${SCAN_MAX_ROWS} allowed`);
-    if (large() !== undefined) {
-      if (!dryRun) throw new Error(`refused: a delete would scan ${large()}, which has more than ${SCAN_MAX_ROWS} rows`);
-      say(`a real run would refuse: ${large()} has more than ${SCAN_MAX_ROWS} rows`);
+    // One reading decides here, so the row count in the report is the one that was judged; each batch reads again.
+    const found = counts.map((c) => ({ t: c.t, n: Number(c.read.get().n) }));
+    for (const c of found) say(`a delete reads all of ${c.t}, which has no index for it: ${c.n} row(s), up to ${SCAN_MAX_ROWS} allowed`);
+    const over = found.find((c) => c.n > SCAN_MAX_ROWS)?.t;
+    if (over !== undefined) {
+      if (!dryRun) throw new Error(`refused: a delete would scan ${over}, which has more than ${SCAN_MAX_ROWS} rows`);
+      say(`a real run would refuse: ${over} has more than ${SCAN_MAX_ROWS} rows`);
     }
     if (dryRun) return;
 
