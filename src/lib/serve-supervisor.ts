@@ -303,7 +303,12 @@ export function cgroupCpuUsageUsec(path = "/sys/fs/cgroup/cpu.stat"): number | u
 }
 
 /** W1-T13304: the CPU seconds each thread name of `pids` has used, plus their reaped children under "children".
- *  Totals are cumulative; the budget row takes the hour's delta. A pid that cannot be read adds nothing. */
+ *  Totals are cumulative; the budget row takes the hour's delta. A pid that cannot be read adds nothing.
+ *  W1-T17581: a LIVE descendant's threads count too, as `<label>/<thread>`: the label is `<name>` for a child started
+ *  with an `--rmd-<name>-process` argv marker (the read-model child), else its process comm. OBSERVED 2026-12-20: the
+ *  read-model child ran 0.36 of the container's 0.88 cores and the row's top list never named it, because it is the
+ *  generation's child; it reached the row only as "children" in an hour it exited. In that hour a child's CPU can
+ *  appear both under its label and under "children". */
 export function procCpuConsumers(pids: readonly number[], proc = "/proc", clockTicks = 100): Map<string, number> {
   const out = new Map<string, number>();
   const add = (name: string, ticks: number): void => void out.set(name, (out.get(name) ?? 0) + ticks / clockTicks);
@@ -312,20 +317,53 @@ export function procCpuConsumers(pids: readonly number[], proc = "/proc", clockT
     if (close < 0) return undefined;
     return { comm: text.slice(text.indexOf("(") + 1, close), rest: text.slice(close + 2).split(" ") };
   };
-  for (const pid of pids) {
+  const seen = new Set<number>();
+  const roots = new Set(pids);
+  /** Adds `pid`'s threads under `prefix`, then each live child's under its own label; returns nothing, adds what it can read. */
+  const walk = (pid: number, prefix: string): void => {
+    if (seen.has(pid)) return;
+    seen.add(pid);
+    const children: number[] = [];
     try {
       const own = fields(readFileSync(`${proc}/${pid}/stat`, "utf8"));
-      if (own) add("children", Number(own.rest[13]) + Number(own.rest[14]));
+      if (own && prefix === "") add("children", Number(own.rest[13]) + Number(own.rest[14]));
       for (const tid of readdirSync(`${proc}/${pid}/task`)) {
         const thread = fields(readFileSync(`${proc}/${pid}/task/${tid}/stat`, "utf8"));
-        if (thread) add(thread.comm, Number(thread.rest[11]) + Number(thread.rest[12]));
+        if (thread) add(`${prefix}${thread.comm}`, Number(thread.rest[11]) + Number(thread.rest[12]));
+        try {
+          for (const child of readFileSync(`${proc}/${pid}/task/${tid}/children`, "utf8").split(/\s+/)) if (/^\d+$/.test(child)) children.push(Number(child));
+        } catch (_err) {
+          // Carried, not erased: a kernel without task children lists only the named pids, as before W1-T17581.
+        }
       }
     } catch (_err) {
       // Carried, not erased: a pid that exited mid-read only leaves the consumer list shorter.
-      continue;
+      return;
     }
-  }
+    // A named pid is its own root, so the supervisor's generation keeps its unprefixed thread names.
+    for (const child of children) if (!roots.has(child)) walk(child, `${descendantLabel(child, proc)}/`);
+  };
+  for (const pid of pids) walk(pid, "");
   return out;
+}
+
+/** W1-T17581: a live descendant's label in serve.cpu_budget: its `--rmd-<name>-process` marker's name, else its comm. */
+function descendantLabel(pid: number, proc: string): string {
+  try {
+    const argv = readFileSync(`${proc}/${pid}/cmdline`, "utf8").split("\0");
+    for (const arg of argv) {
+      const marker = /^--rmd-([a-z0-9-]+)-process$/.exec(arg);
+      if (marker) return marker[1];
+    }
+  } catch (_err) {
+    // Carried, not erased: an unreadable cmdline names the child by its comm below.
+  }
+  try {
+    return readFileSync(`${proc}/${pid}/comm`, "utf8").trim() || `pid-${pid}`;
+  } catch (_err) {
+    // Carried, not erased: a child gone before its comm was read still has its CPU named, by pid.
+    return `pid-${pid}`;
+  }
 }
 
 /** W1-T13304: how often the supervisor writes `serve.cpu_budget` (incident-invariants.ts's serve-cpu-budget rule reads it). */
