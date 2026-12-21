@@ -45,8 +45,11 @@
     harness check. Swept origin/main plan/tasks.d and every open PR head's plan tree for fixCensusSnapshotSteps,
     census_check and the reach-suite path: no shard covers it.
   design: |
-    1. In `fixCensusSnapshotSteps`, a child killed by its bound (a `signal`, or the bound's timeout `error`) is a
-       TIMEOUT. It sets `unmeasured` to a line naming the child and its bound, for example
+    1. In `fixCensusSnapshotSteps`, a child killed by its bound is a TIMEOUT only when its result carries the
+       bound's timeout error: `LoopBoundedChildTimeout` on the async runner or an error with code `ETIMEDOUT` on
+       the sync runner, as checked by `timedOut()`. A bare signal is not a timeout: without a timeout error, a
+       precheck or reach-suite signal refuses as NOT MEASURED through `unavailable()`, so the round's commit is
+       refused. It sets `unmeasured` to a line naming the child and its bound, for example
        "census-precheck: not measured — scripts/census-precheck.mjs timed out at <derived bound> s (SIGTERM); CI and pre-push still
        measure". It never sets `refusal`. (The bound's value is the derived `controllerTimeBoundMs`, see item 6.)
     2. A precheck timeout does not stop the reach suite from running; the reach suite's own result is judged alone. A
