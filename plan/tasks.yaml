@@ -1479,6 +1479,27 @@
 # W1-T9159 validation record — its shard declares `files:` and an executable `acceptance` proof.
 # The matching validation note is plan/notes/ratification-W1-T9159.md.
 
+# P25-OPEN-GAP-CRITERIA — open-task gaps for operator review.
+# Scope: MASTER-PLAN.md's P25-RATIFICATION-SCAFFOLD is pending. The original P25 inbox,
+# approve/reframe, and daemon-side redrafting shipped through W1-T110, W1-T111, and W1-T192.
+# 1. Scope: the W1-T9158 anchor leaves the P25 follow-up undefined. Its ratification note
+#    describes a daemon-scheduling rationale that needs an operator disposition.
+# 2. Evidence: the pending scaffold links to a scout filing follow-up. The coverage review
+#    in plan/recon/w1-t15131-contract-evidence.md identifies existing coverage and leaves
+#    run-level filing evidence unresolved. Its verdict calls for evidence from observed
+#    filing attempts before reconsidering coverage.
+# 3. Verification: W1-T9159 proves the validation record is discoverable. Future follow-up
+#    records still need their own scope, files, and acceptance review.
+#
+# P25-ACCEPTANCE-DRAFT — proposed criteria pending operator review.
+# 1. Record the operator's decision on the scope mismatch and the evidence for each retained
+#    item. Give each deferred or closed item a reason.
+# 2. For a scout filing item, cite observed filing attempts joined to scorecards and landing
+#    outcomes by garden run ID. Group refusals by recorded reason and show the gap in current coverage.
+# 3. For each approved item, record the approval reference and map the item to a real plan task
+#    with declared files and at least one executable proof of its claim. Verify the proof with
+#    the review executor and check that the plan index and task record agree on the mapping.
+
 - id: W1-T110
   title: "rmd inbox — the ratification inbox's deterministic core: Architect-drafted candidates + a rule-2 readiness predicate; deferred-with-trigger is never recommended (ratifies P25 i)"
   repo: remudero
