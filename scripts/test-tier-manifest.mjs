@@ -143,9 +143,11 @@ export function boundedNodeTestArgs(args, root = ".", manifest, resolvedFiles) {
  */
 export const SLOW_TIER_TEST_TIMEOUT_MS = 180_000;
 
-/** The node flags that bound a slow-tier run: a fixed per-test timeout and an exit once every test has finished. */
+/** Bound a slow-tier run and its forced exit. On #23083 the citation census's file process outlived
+ *  every other file child until the shard deadline. The coverage runner's V8 workaround applies here too. */
 export function slowTierHangBoundArgs() {
-  return [`--test-timeout=${SLOW_TIER_TEST_TIMEOUT_MS}`, "--test-force-exit", forceExitChildStdoutSetupArg()];
+  return [`--test-timeout=${SLOW_TIER_TEST_TIMEOUT_MS}`, "--test-force-exit", forceExitChildStdoutSetupArg(),
+    ...NODE_EXIT_DEADLOCK_WORKAROUND_ARGS];
 }
 
 /**
@@ -189,8 +191,7 @@ export const NODE_EXIT_DEADLOCK_WORKAROUND_ARGS = Object.freeze(["--no-concurren
  *  and {@link NODE_EXIT_DEADLOCK_WORKAROUND_ARGS}, so that exit cannot hang. */
 export function coverageShardHangBoundArgs(files, manifest, root = ".") {
   const timeout = Math.min(derivedNodeTestTimeoutMs(files, manifest, root), COVERAGE_SHARD_TEST_TIMEOUT_CAP_MS);
-  return [`--test-timeout=${timeout}`, ...slowTierHangBoundArgs().filter((arg) => !arg.startsWith("--test-timeout=")),
-    ...NODE_EXIT_DEADLOCK_WORKAROUND_ARGS];
+  return [`--test-timeout=${timeout}`, ...slowTierHangBoundArgs().filter((arg) => !arg.startsWith("--test-timeout="))];
 }
 
 /** W1-T12415 — ci.yml's coverage shard sets this on scripts/test-with-retry.mjs to the instrumented

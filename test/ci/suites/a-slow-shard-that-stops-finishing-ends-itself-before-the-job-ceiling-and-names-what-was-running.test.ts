@@ -8,7 +8,7 @@ import { setTimeout as delay } from "node:timers/promises";
 // @ts-expect-error — plain .mjs, no declaration file.
 import * as pool from "#scripts/pure-test-pool.mjs";
 // @ts-expect-error — plain .mjs, no declaration file.
-import { main, SLOW_TIER_JOB_CEILING_MS } from "#scripts/test-tier-manifest.mjs";
+import { main, NODE_EXIT_DEADLOCK_WORKAROUND_ARGS, SLOW_TIER_JOB_CEILING_MS } from "#scripts/test-tier-manifest.mjs";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
@@ -145,6 +145,19 @@ test("W1-T17034 criterion 3: a run that finishes keeps its verdict and output an
   const unknown = repo.run({ budget: -1000, env: { GITHUB_EVENT_PATH: join(repo.dir, "missing.json") } });
   assert.equal(unknown.status, 0, unknown.evidence);
   assert.equal(unknown.stderr.match(/slow-tier deadline unavailable/g)?.length, 1, unknown.evidence);
+});
+
+test("the slow push shard disables concurrent compilation in its force-exited test children", (t) => {
+  const repo = fixture(t, {
+    "test/child.test.ts": `import { writeFileSync } from "node:fs";
+test("records the child's Node flags", () => writeFileSync("child-argv.json", JSON.stringify(process.execArgv)));`,
+  });
+  const run = repo.run({ budget: 20_000, retry: true });
+  assert.equal(run.status, 0, run.evidence);
+  assert.match(run.stdout, /^# tests 1$/m);
+  const argv = JSON.parse(readFileSync(join(repo.dir, "child-argv.json"), "utf8")) as string[];
+  assert.ok(argv.includes("--test-force-exit"));
+  assert.deepEqual(argv.filter(arg => NODE_EXIT_DEADLOCK_WORKAROUND_ARGS.includes(arg)), NODE_EXIT_DEADLOCK_WORKAROUND_ARGS);
 });
 
 test("W1-T17034 criterion 3: rewriting the event payload cannot reset the job's start", { skip: process.platform !== "linux" }, (t) => {

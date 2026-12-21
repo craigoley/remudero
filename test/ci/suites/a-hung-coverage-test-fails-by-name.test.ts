@@ -329,9 +329,9 @@ test("the coverage shard's runner and each file child run without concurrent Spa
   const coverageManifest = JSON.parse(readFileSync(join(REPO_ROOT, "scripts/test-tier-coverage-manifest.json"), "utf8")) as Manifest;
   const file = "test/operator-agent-gets-read-the-read-model.test.ts";
   for (const flag of workaround) {
-    assert.ok(boundArgs([file], coverageManifest).includes(flag), `the coverage bound carries ${flag}`);
-    assert.ok(withBound(["--test", file], "scripts/test-tier-coverage-manifest.json", REPO_ROOT).includes(flag), `and the shard command gets ${flag}`);
-    assert.ok(!(tier.slowTierHangBoundArgs as () => string[])().includes(flag), "the slow tier, which never reached this exit, is unchanged");
+    assert.equal(boundArgs([file], coverageManifest).filter(arg => arg === flag).length, 1, `the coverage bound carries ${flag} once`);
+    assert.equal(withBound(["--test", file], "scripts/test-tier-coverage-manifest.json", REPO_ROOT).filter(arg => arg === flag).length,
+      1, `the shard command gets ${flag} once`);
   }
   // NODE_OPTIONS refuses these V8 flags, which is why the bound puts them on the runner's command line.
   const viaEnv = spawnSync(process.execPath, ["-e", "0"], { encoding: "utf8", env: childEnv({ NODE_OPTIONS: workaround[0]! }) });
