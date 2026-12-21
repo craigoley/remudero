@@ -1,0 +1,44 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { ciFrictionRecordVerdict, ciFrictionShardStem, ciFrictionShardYaml, type CiFrictionDraft } from "#src/lib/ci-friction-gardener.js";
+import { loadPlanFromYaml } from "#src/lib/plan.js";
+import { sizingViolation } from "#src/lib/task-linter.js";
+
+const ID = "W1-T17731";
+const KEY = "ci-log:coverage-shard:no-daemon-loop-path-arms-a-wall-clock";
+
+function drafted(name: string, rung: number): { contents: string; path: string } {
+  const draft = {
+    price: { cause: { kind: "check", name }, minutes: 12, rounds: 31, prs: 24 },
+    rung, owner: { files: ["src/lib/worker.ts"], why: ["src/lib/worker.ts: imported by the failing test"] }, rounds: [], prior: undefined,
+  } as unknown as CiFrictionDraft;
+  return { contents: ciFrictionShardYaml(draft, ID), path: `plan/tasks.d/${ID}-${ciFrictionShardStem(`check:${name}`)}.yaml` };
+}
+
+for (const rung of [1, 3]) {
+  test(`${ID}: a rung ${rung} record whose cause key names the daemon passes its own lint`, () => {
+    const { contents, path } = drafted(KEY, rung);
+    assert.match(contents, /no-daemon-loop-path/, "the fixture quotes the cause key");
+    assert.deepEqual(ciFrictionRecordVerdict(contents, path), { ok: true, reason: "" });
+  });
+}
+
+test(`${ID}: a cause key a proof title reworded is still masked`, () => {
+  const { contents, path } = drafted("ci-log:coverage-shard:a red in the daemon loop", 1);
+  assert.match(contents, /a red within the daemon loop/, "the title writes in as within");
+  assert.deepEqual(ciFrictionRecordVerdict(contents, path), { ok: true, reason: "" });
+});
+
+test(`${ID}: a machine record whose own claim names a second concern is still refused`, () => {
+  const { contents, path } = drafted(KEY, 1);
+  const widened = contents.replace("is prevented or self-healed", "is prevented by restarting the daemon, or self-healed");
+  assert.notEqual(widened, contents);
+  assert.match(ciFrictionRecordVerdict(widened, path).reason, /block:sizing/);
+});
+
+test(`${ID}: an operator record is read as written`, () => {
+  const { contents, path } = drafted(KEY, 1);
+  const operator = contents.replace("  author_class: machine\n", "");
+  assert.notEqual(operator, contents);
+  assert.equal(sizingViolation(loadPlanFromYaml(operator, path).tasks[0]!)?.severity, "block");
+});
