@@ -2714,12 +2714,21 @@ function runSnapshotSuites(snapshot, files, root) {
   return { failing, notMeasured };
 }
 
-/** The fixed stages of snapshot controller work include setup, admission, and head/base children
- * for reach, the joined git-free group and each static structural git-free suite. */
-export function snapshotControllerBudget({ suiteHistory } = {}) {
+/** Snapshot controller work includes the fixed stages and two backstop children per admitted source reader. */
+export function snapshotControllerBudget({ root, suiteHistory } = {}) {
   const gitFree = [...PRECHECK_TRIGGERED_SUITES, ...PRECHECK_PATH_TRIGGERED_SUITES].filter(member => member.gitFree === true);
   const structural = new Set(gitFree.filter(member => member.structural === true).map(member => member.testFile));
-  const stages = { setup: 1, admission: 1, reach: 2, joinedGitFree: 2, structuralGitFree: structural.size * 2 };
+  let readers = 0;
+  if (root !== undefined && existsSync(join(root, ADMISSION_TABLE))) {
+    const snapshot = readCensusSnapshot();
+    if (snapshot && resolve(snapshot.root) !== resolve(root)) throw new Error("census snapshot belongs to another worktree");
+    const members = withoutTriggerJoinedSuites(snapshot
+      ? listAdmittedCensusMembers(root, undefined, { snapshotPaths: censusSnapshotListedPaths(snapshot) })
+      : listAdmittedCensusMembers(root));
+    readers = new Set(members.filter(member => member.readerRuntimePolicy !== undefined).map(member => member.testFile)).size;
+  }
+  const stages = { setup: 1, admission: 1, reach: 2, joinedGitFree: 2, structuralGitFree: structural.size * 2,
+    ...(readers === 0 ? {} : { readers: readers * 2 }) };
   // W1-T13146: each stage is priced by the bound of the suites its child runs, asked of censusSuiteChildBound with the
   // history the snapshot children are started with (the CLI passes none: a snapshot-mode child is bounded by the
   // backstop, which src/run-task.ts's pin multiplies). A caller that gives its children a history gives it here too.
@@ -2728,7 +2737,7 @@ export function snapshotControllerBudget({ suiteHistory } = {}) {
   const stageMs = { setup: boundOf([]), admission: boundOf([]), reach: boundOf([SNAPSHOT_REACH]), joinedGitFree: boundOf(joined),
     structuralGitFree: [...structural].reduce((sum, file) => sum + boundOf([file]), 0) };
   const timeoutMs = stageMs.setup * stages.setup + stageMs.admission * stages.admission + stageMs.reach * stages.reach +
-    stageMs.joinedGitFree * stages.joinedGitFree + stageMs.structuralGitFree * 2;
+    stageMs.joinedGitFree * stages.joinedGitFree + stageMs.structuralGitFree * 2 + readers * 2 * censusSuiteChildBound().ms;
   return { version: 1, childTimeBoundMs: censusSuiteChildBound().ms, stages, timeoutMs };
 }
 
@@ -2932,18 +2941,14 @@ export function main(argv, { measure = measureViaChild, admitted = listAdmittedC
   try {
     ({ values } = parseArgs({
       args: argv,
-      options: { root: { type: "string", default: "." }, base: { type: "string", default: "origin/main" }, "snapshot-budget": { type: "boolean", default: false },
+      options: { root: { type: "string" }, base: { type: "string", default: "origin/main" }, "snapshot-budget": { type: "boolean", default: false },
         "counts-only": { type: "boolean", default: false }, "skip-when-unread": { type: "boolean", default: false } },
     }));
   } catch (e) {
     console.error(`census-precheck: could not measure — ${String(e.message ?? e)}`);
     return 2;
   }
-  if (values["snapshot-budget"]) {
-    console.log(JSON.stringify(snapshotControllerBudget()));
-    return 0;
-  }
-  const root = resolve(values.root);
+  const root = resolve(values.root ?? ".");
   let violations;
   let changed;
   const unmeasured = [];
@@ -2951,6 +2956,10 @@ export function main(argv, { measure = measureViaChild, admitted = listAdmittedC
   const suiteErrors = [];
   const countsStartedAt = performance.now();
   try {
+    if (values["snapshot-budget"]) {
+      console.log(JSON.stringify(snapshotControllerBudget({ root: values.root === undefined ? undefined : root })));
+      return 0;
+    }
     const snapshot = readCensusSnapshot();
     if (snapshot && resolve(snapshot.root) !== root) throw new Error("census snapshot belongs to another worktree");
     if (snapshot) censusStage("counts");

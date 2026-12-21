@@ -10626,8 +10626,8 @@ function* fixCensusSnapshotSteps(
   const scriptsRoot = repoRoot;
   // Pinned to scripts/census-precheck.mjs's CENSUS_SUITE_CHILD_TIME_BOUND_MS: a budget reporting any other value refuses.
   const childTimeBoundMs = 120_000;
-  // The trusted controller reports its own fixed stage inventory; no worker code/table is loaded here.
-  const budgetRead = yield* step(() => run(process.execPath, [join(scriptsRoot, "scripts/census-precheck.mjs"), "--snapshot-budget"],
+  // The trusted inspector adds the round's admitted source readers to its fixed stage inventory.
+  const budgetRead = yield* step(() => run(process.execPath, [join(scriptsRoot, "scripts/census-precheck.mjs"), "--snapshot-budget", "--root", root],
     { cwd: scriptsRoot, env, encoding: "utf8", timeout: childTimeBoundMs, maxBuffer: 64 * 1024 * 1024 }));
   let controllerTimeBoundMs: number;
   try {
@@ -10635,10 +10635,11 @@ function* fixCensusSnapshotSteps(
     const budget = JSON.parse(String(budgetRead.stdout)) as { version?: number; childTimeBoundMs?: number;
       stages?: Record<string, number>; timeoutMs?: number };
     const stages = budget.stages;
-    const keys = ["setup", "admission", "reach", "joinedGitFree", "structuralGitFree"];
+    const keys = ["setup", "admission", "reach", "joinedGitFree", "structuralGitFree", ...(stages?.readers === undefined ? [] : ["readers"])];
     if (budget.version !== 1 || budget.childTimeBoundMs !== childTimeBoundMs || !stages || Array.isArray(stages) ||
         Object.keys(stages).length !== keys.length || keys.some(key => !Number.isSafeInteger(stages[key]) || stages[key]! < 0) ||
-        stages.setup !== 1 || stages.admission !== 1 || stages.reach !== 2 || stages.joinedGitFree !== 2 || stages.structuralGitFree! % 2 !== 0) {
+        stages.setup !== 1 || stages.admission !== 1 || stages.reach !== 2 || stages.joinedGitFree !== 2 || stages.structuralGitFree! % 2 !== 0 ||
+        (stages.readers !== undefined && stages.readers % 2 !== 0)) {
       throw new Error("unsupported controller stage inventory");
     }
     const derived = keys.reduce((sum, key) => sum + stages[key]!, 0) * childTimeBoundMs;
