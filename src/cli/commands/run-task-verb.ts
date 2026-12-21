@@ -6317,7 +6317,8 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     // run is about to spawn with, so `rmd receipt <pr>` (src/lib/receipt.ts's buildReceipt) has a
     // ground-truth field to read instead of a fabricated one. Rides the SAME `prompt.linted` line
     // (a one-line addition, per the task's own design), never a second ledger step.
-    log("prompt.linted", { provenance: "clean", prompt_template_hash: createHash("sha256").update(prompt).digest("hex"), record_delivery: taskRecordDelivery(recordContract) });
+    const recordDelivery = taskRecordDelivery(recordContract);
+    log("prompt.linted", { provenance: "clean", prompt_template_hash: createHash("sha256").update(prompt).digest("hex"), record_delivery: recordDelivery });
     say("prompt provenance-linted: clean");
     // W1-T2297: ledger the exact parts returned by the render, including skills.
     // A second manifest calculation once marked a supplied skill absent. Record hashes and bytes,
@@ -6333,6 +6334,9 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     // ── Implement + DIAGNOSE-THEN-RETRY (W1-T7B, Standing rule 14): drive every implement attempt here.
     // W1-T7/#48 shipped the helper without a caller. Transients retry within their own cap without strikes.
     // After two strikes, run an evidence-only diagnosis on the higher mount (§9) and pass its findings verbatim.
+    if (!resumeAtPreopen && task.type === "implement") {
+      log("dispatch.task_record", { state: recordPath === undefined ? "absent" : "present", delivery: recordDelivery });
+    }
     if (!resumeAtPreopen) {
       noteRestartPhase("implementing");
       say("implement worker");
