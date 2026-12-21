@@ -1273,25 +1273,20 @@ export function planPrPreflight(input: PlanPrPreflightInput, checks: PlanPrPrefl
 }
 
 /** W1-T14187: the task-id-existence reading of the first parent of `cwd`'s HEAD, taken in a second detached tree. A
- *  parent it cannot materialize or read has no verdict, so the commit's red stands. */
+ *  parent it cannot materialize or read has no verdict, so the commit's red stands. `cwd` can be a garden's worktree, so
+ *  its git runs through the hardened leaf, which stops the whole process group at the budget. */
 async function firstParentTaskIds(cwd: string, budgetMs: number, read: (tree: string) => Promise<PlanPrPreflightReading>): Promise<PlanPrPreflightReading> {
   const parent = await mkdtemp(join(tmpdir(), `${RMD_TMP_PREFIX}plan-pr-first-parent-`));
   const tree = join(parent, "tree");
-  let leaveForSafety = false;
-  const add = execFileAsync("git", ["-C", cwd, "worktree", "add", "--detach", "--quiet", tree, "HEAD^1"], budgetedSpawn(budgetMs));
   try {
-    await add;
+    await hostWorktreeGitAsync(cwd, ["worktree", "add", "--detach", "--quiet", tree, "HEAD^1"], { timeout: budgetMs, killSignal: "SIGKILL", processGroup: true });
     borrowNodeModules(cwd, tree);
     return await read(tree);
   } catch (e) {
-    const result = treeNotMaterialized("HEAD^1", e, budgetMs, add.child.pid);
-    if (result.timedOut !== undefined && !(await waitForProcessGroupExit(add.child.pid))) leaveForSafety = true;
     return { status: null, output: errorText(e) };
   } finally {
-    if (!leaveForSafety) {
-      await removeTemporaryWorktree(cwd, tree);
-      await rm(parent, { recursive: true, force: true });
-    }
+    await removeTemporaryWorktree(cwd, tree);
+    await rm(parent, { recursive: true, force: true });
   }
 }
 
