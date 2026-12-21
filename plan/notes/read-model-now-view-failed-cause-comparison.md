@@ -1,6 +1,6 @@
 # Historical now-view failure cause comparison
 
-Cause comparison conclusion: The two repairs explain part of the available November evidence. Of 33,448 distinct failure rows, 3,254 match the strict foreign-dependency parse failure, 0 match the malformed question-store failure, 0 match both, and 30,194 are unmatched. The corresponding counts and whether the two repairs explain the original October set of 25 remain unknown.
+Cause comparison conclusion: Whether the two causes explain the original 25 October failures is unknown. The filing preserves their count, but the available ledger evidence starts in November. Among the 33,448 November failures, 3,254 match the reproduced strict foreign-dependency error, 0 match the malformed question-store error, 0 match both, and 30,194 are unmatched.
 
 ## The original 25 rows
 
@@ -8,14 +8,22 @@ The [original scout filing](https://github.com/craigoley/remudero/blob/c8c24a64e
 records 10 failures in the older half of its trailing seven days and 15 in the
 newer half. The [filing PR](https://github.com/craigoley/remudero/pull/11778)
 opened on October 14, 2026. The [scout implementation at filing](https://github.com/craigoley/remudero/blob/c8c24a64ef0e4d11da7bdccceb60efebe9c84761/src/lib/scout-gardener.ts#L120-L141)
-uses the scan time to set the cutoff and midpoint. The filing preserves the
-counts. The scan timestamp, row IDs, and error strings are absent from it.
+selects a closed interval from seven days before the scan through the scan time,
+with the midpoint assigned to the newer half. The filing commit was created on
+October 14 at `19:44:23Z`, after the scan. The commit timestamp bounds the scan
+from above. The filing contains neither the scan timestamp nor the row payloads.
 
-Original rows available for comparison: **0 of 25**. Both available extracts
-begin in November. A host extract of `read_model.now_view_failed` for the
-scout's original October window, with the scan cutoff, individual timestamps
-and exact `error` values, would let the row accounting reconcile against the
-scout's 10 and 15 counts.
+| October window | Rows recorded by the filing | Row payloads available | Cause disposition |
+| --- | ---: | ---: | --- |
+| Older half | 10 | 0 | Unknown for all 10 |
+| Newer half | 15 | 0 | Unknown for all 15 |
+| Total | 25 | 0 | Both cause counts, overlap, and unmatched count unknown |
+
+Completion requires the original scout scan timestamp and a host export of
+`read_model.now_view_failed` across that interval. Preserve each event's `ts`,
+`run_id`, `instance` and verbatim `error`, plus the file counts and unread-source
+summary for the live, plain and gzip ledgers. Reconcile the export to 10 older
+and 15 newer rows before applying the two error comparisons below.
 
 ## November evidence and row accounting
 
@@ -28,8 +36,9 @@ timestamp. Every row has the same instance, run and exact error, and none
 carries a `class` field.
 
 The [earlier forensic inventory](../../docs/forensics/now-view-failed-episodes.md#complete-failure-row-inventory)
-lists each row by timestamp with a key for its verbatim error. Its 30,194
-`oleyarcade` timestamps match the extract one for one. Its additional 3,254
+covers `2026-11-16T09:27:44.063Z` through `2026-12-16T09:27:44.063Z`, exclusive
+of the end, and lists each failure with its timestamp and verbatim error key.
+Its 30,194 `oleyarcade` timestamps match the extract one for one. Its additional 3,254
 `ops` timestamps all precede the extract's start. The combined count includes
 each row once. Counts below describe the observed November rows and count
 repeated emissions as rows.
@@ -61,12 +70,15 @@ cannot read plan file (/home/node/rmd-instances/oleyarcade/repos/oley-arcade/pla
   [W1-T13826 criteria 1–3](../../test/serve-reads-an-instance-plan-whose-other-repository-tasks-name-unseen-dependencies.test.ts#L24)
   recreate the `ops` case with the E1 task and dependency IDs, show the strict
   rejection, and verify both readers retain the foreign dependency while still
-  rejecting an unresolved own-repository dependency. The [scout repair branch](https://github.com/craigoley/remudero/blob/4d002893ea5f424598942dd77185466d1c49a7ca/src/lib/now-view.ts#L1178-L1185)
+  rejecting an unresolved own-repository dependency. For other task or
+  dependency IDs, verify the task's repository and the dependency's absence
+  in that instance plan before assigning the error to this cause. The [scout repair branch](https://github.com/craigoley/remudero/blob/4d002893ea5f424598942dd77185466d1c49a7ca/src/lib/now-view.ts#L1178-L1185)
   also tried the target-aware reader after a strict shared-plan parse threw.
-- **Malformed question store.** A syntactically valid JSON `null` entry can
-  reach [question projection](../../src/lib/now-decisions.ts#L99). Calling that
-  function with the entry reproduces `Cannot read properties of null (reading 'question')`.
-  The [scout repair branch](https://github.com/craigoley/remudero/blob/4d002893ea5f424598942dd77185466d1c49a7ca/src/lib/now-view.ts#L1369-L1381)
+- **Malformed question store.** The [reader](../../src/lib/now-decisions.ts#L190)
+  parses `plan/questions.ndjson` one line at a time. It accepts a syntactically
+  valid JSON `null` and passes it on to [question projection](../../src/lib/now-decisions.ts#L99),
+  which throws `Cannot read properties of null (reading 'question')`.
+  The [question-store fix on the scout branch](https://github.com/craigoley/remudero/commit/3265c2949261422131b419ee59fea2306d75dfdc)
   validates the parsed records before projection and counts rejected entries.
   Its [regression fixture](https://github.com/craigoley/remudero/blob/4d002893ea5f424598942dd77185466d1c49a7ca/test/scout-read-model-now-view-failed.test.ts#L13-L72)
   supplies `null` and other invalid entries alongside valid questions. It
