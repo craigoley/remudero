@@ -106,7 +106,7 @@ import {
   type ClaudeModelHealthSource,
   type ClaudeModelHealthState,
 } from "./claude-model-health.js";
-import { loadMounts, mountsPath, resolveClaudeModelAlias, subscriptionOnlyModel, type CapabilityLadder, type Mount } from "./mounts.js";
+import { claudeCandidatesFrom, loadMounts, mountsPath, resolveClaudeModelAlias, subscriptionOnlyModel, type CapabilityLadder, type Mount } from "./mounts.js";
 import {
   experimentDrawSeed,
   experimentIntentionToTreat,
@@ -3896,6 +3896,8 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
     const routedClaudeModel = claudeHealthRoute?.routedModel ?? args.model ?? workerModel(config);
     assertModelAllowed(routedClaudeModel, config);
     options.model = routedClaudeModel;
+    const nextClaudeModel = claudeCandidatesFrom(routedClaudeModel, capabilities)[1]; // for an overloaded or unavailable model
+    if (nextClaudeModel) options.fallbackModel = nextClaudeModel;
     if (args.effort) options.effort = args.effort as Options["effort"];
     if (typeof args.maxTurns === "number") options.maxTurns = args.maxTurns;
     if (typeof args.maxBudgetUsd === "number") options.maxBudgetUsd = args.maxBudgetUsd;
