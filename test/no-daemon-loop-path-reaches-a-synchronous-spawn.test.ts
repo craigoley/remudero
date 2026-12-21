@@ -406,12 +406,12 @@ const SYNC_LEDGER_SCAN_LOOP_BASELINE: Readonly<Record<string, number>> = {
   zipTextMembers: 1,
 };
 
-/** W1-T13416: whole-corpus union callers, 97 names / 116 sites measured on ff7316ef6f.
+/** W1-T13416: whole-corpus union callers, 99 names / 118 sites measured on ecf0f0aac6a.
  *  Forwarding wrappers: resolveLedgerUnion, readLedgerUnionRecordsMemoized, readOperatorAgentUnion.
  *  Direct-read wrappers, derived from their bodies by wholeCorpusCounter:
  *  auditRuntimeAdoption, buildInboxDraftHook, buildSweepEffects, consequenceRows, contextRows,
  *  contradictoryPrior, createFollowUpHistoryReader, createIncidentsView, createIncrementalLedgerUnion,
- *  createLatestMeasurementReader, createNowView, emergencyStopRows, latestMeasurementDetail,
+ *  createLatestMeasurementReader, createNowView, emergencyStopRows, fixLearningsInjection, latestMeasurementDetail,
  *  ledgerClassTier, ledgerGrepCommand, ledgerRowsOver, measureFeedbackAge, measurementCadenceDigestUnion,
  *  mineAutonomyLedgerLines, mineVerdictRows, observeAdmissionFlow, panelLedgerRows,
  *  primaryShadowOperatorChannel, productionOpportunityOutcomePorts, proposedRequestDigest, readActionRows,
@@ -454,6 +454,7 @@ const WHOLE_CORPUS_LOOP_BASELINE: Readonly<Record<string, number>> = {
   fixCommand: 1,
   fixCommandHost: 1,
   fixLaneGardenSpec: 1,
+  fixLearningsInjection: 1,
   flakeEvidence: 1,
   flowGardenSpec: 3,
   independentFigures: 3,
@@ -505,6 +506,7 @@ const WHOLE_CORPUS_LOOP_BASELINE: Readonly<Record<string, number>> = {
   runCreditBackfill: 1,
   runDeploymentBakeoff: 1,
   runEvidenceCoverageGardener: 1,
+  runFixRung: 1,
   runFlowGardener: 2,
   runGardenerOverseer: 1,
   runKnowledgeMeasurement: 1,
