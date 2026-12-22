@@ -14,7 +14,7 @@ import { resolveCiGateRequiredSource, type CiGateRequiredSource } from "../../li
 import { resolveTargetOwnerRepo } from "../../lib/onboard/inventory.js";
 import { flagValue, unknownArgError } from "../../lib/cli-args.js";
 import { instanceMode, readInstanceRegistryText } from "../../lib/instance-mode.js";
-import { checkReviewerCodeFreshnessAsync, keptPassReviewerCode, reviewerCodeJudge, type ReviewerCodeFreshness } from "../../lib/self-sync.js";
+import { keptPassReviewerCode, reviewerCodeJudge, type ReviewerCodeFreshness } from "../../lib/self-sync.js";
 import { buildBaseProofDir, releaseBaseProofDir, type BaseProofDir } from "../../lib/check-proof.js";
 import { ghJsonAsync } from "../../lib/github-transport.js";
 import { readLedgerLines, buildBatchedGithub, planCreditOverridePath, readRequiredStatusCheckContextsAsync, type GitHub } from "../../lib/status.js";
@@ -47,7 +47,7 @@ import { buildBehindMainByPr, buildBehindMainByPrAsync, createDistanceProbeSeque
 import { DEFAULT_SWEEP_POLICY, FULL_REVIEW_FALLBACK_PHASE, REVIEW_STATUS_RESTORED_STEP, restorableDeliveredVerdict, buildSweepEffects as buildSweepEffectsFromLib, dispatchFixCatchOutcome, fixRungTaskFor, sweepPlanContext, discriminateReviewReuseAsync, projectMergedTaskCandidates, runSweep, runSweepLightPass, runCreditBackfill, renderSweepSummary, planOnlyRunBranchReceipts, withFullSweepRepairAdmission, createEscalationTriageHistoryReader, ESCALATION_TRIAGE_EVIDENCE_SLICE, createFullPreludeTimer, type FullPreludeTimer, LightPassPreReviewTiming, observeLightPassReviewEligibility, runLightPassReadyRefresh, selectLightPassReadyOverlap, refreshAdmissionWaiters, runLightPassRefreshAdmission, lightPassHeadContractRefresh, runArmedRatchetRejudge, isReviewLaneDisposition, deriveDisposition, lightPassEarlyReviewBatch, currentLightPassProgress, lightPassProgressNotifier, type BuildSweepEffectsDeps, type ReviewerCodeAdvance, type SweepDeps, type OpenPrView, type ReviewDispatchMode, type ReviewReuseInputs, type BaseChangedFiles, type Disposition } from "../../lib/sweep.js";
 import { missingReviewReuseFact, priorPostedReviewRow, reviewLedgerKeyFor, semanticJudgementRefusal, REVIEW_ENGINE_REVISION, REVIEW_CONTEXT, reviewEvidenceStrength, UNFILED_RUN_SENTINEL, type ProofExecutor, type ReviewVerdict } from "../../lib/review.js";
 import { resolveReviewProviderProvenance, reviewProviderProvenanceLedgerFields } from "../../lib/review-provider-provenance.js";
-import { failureRecordingPoster, refreshHeadAtEligibility, reviewedHeadArmContext, reviewCommand as reviewCommandFromModule, runReview as runReviewFromModule, type ReviewCommandDeps, type ReviewCommandHost } from "./review.js";
+import { failureRecordingPoster, refreshHeadAtEligibility, reviewedHeadArmContext, reviewerCodeFreshnessAtHarness, reviewCommand as reviewCommandFromModule, runReview as runReviewFromModule, type ReviewCommandDeps, type ReviewCommandHost } from "./review.js";
 import { runFixRung as runFixRungFromModule, type FixCommandHost } from "./fix.js";
 import type { RunTaskCommandHost } from "./run-task-verb.js";
 import { upsertFixRoundComment, type FixRoundCommentWriter } from "../../lib/fix-round-comment.js";
@@ -198,8 +198,8 @@ export function buildSweepEffects(
   host: SweepCommandHost & Required<Pick<SweepCommandHost, "freshTreeGit">>,
   deps: BuildSweepEffectsDeps & {
     /** W1-T3618 test seam: override the reviewer-code freshness read the review gate below uses.
-     *  Omitted ⇒ the real `checkReviewerCodeFreshnessAsync(repoRoot, process.env)`, exactly the
-     *  production wiring. Destructured out before the rest of `deps` reaches
+     *  Omitted ⇒ the real `reviewerCodeFreshnessAtHarness()`, which judges the code this process
+     *  loaded (W1-T17931). Destructured out before the rest of `deps` reaches
      *  `buildSweepEffectsFromLib`, so `sweep.ts`'s own `BuildSweepEffectsDeps` never has to know
      *  this field exists. */
     reviewerCodeFreshnessImpl?: () => ReviewerCodeFreshness | Promise<ReviewerCodeFreshness>;
@@ -344,7 +344,7 @@ export function buildSweepEffects(
     spawnReview: spawnRmdReviewForFreshTree,
     storeFill: { log: deps.log },
   };
-  const readReviewerCodeFreshness = reviewerCodeFreshnessImpl ?? (() => checkReviewerCodeFreshnessAsync(repoRoot, process.env));
+  const readReviewerCodeFreshness = reviewerCodeFreshnessImpl ?? (() => reviewerCodeFreshnessAtHarness());
   const judgeReviewerCode = judgeReviewerCodeImpl ?? reviewerCodeJudge(readReviewerCodeFreshness, repoRoot);
   const reviewerCodeGate = buildReviewerCodeFreshnessGate(
     readReviewerCodeFreshness,

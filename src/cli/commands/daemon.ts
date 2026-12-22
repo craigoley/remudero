@@ -2609,7 +2609,7 @@ export async function daemonCommand(
   const requestLandingReview: LandingReviewRequest = makeLandingReviewRequest(
     log,
     (prArg: string, rest: string[], opts: Record<string, unknown>) =>
-      decideReviewPath(() => checkReviewerCodeFreshnessAsync(effectiveRepoRoot, process.env),
+      decideReviewPath(() => checkReviewerCodeFreshnessAsync(effectiveRepoRoot, process.env, { loadedCodeSha: daemonLoadedCodeSha ?? null }),
         (reviewStartFreshness) => (deps.reviewCommand ?? reviewCommand)(prArg, rest, { ...opts, reviewStartFreshness }),
         async (stale) => {
           const key = `${prArg}@${stale.originMainSha}`;
