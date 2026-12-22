@@ -18,7 +18,7 @@ async function run(over: Partial<OpenPrView>) {
   const ledgerPath = join(makeTempDir("t16499-sweep"), "ledger.ndjson");
   if (over.redRequiredChecks?.length === 0) appendLedger(ledgerPath, {
     ts: new Date(NOW - 3_600_000).toISOString(), run_id: "review-original", task_id: "W1-T16499", step: "review.posted",
-    state: "success", pr_url: URL, head_sha: HEAD, review_input_digest: DIGEST, reviewer_code_sha: CODE,
+    state: over.reviewState ?? "success", pr_url: URL, head_sha: HEAD, review_input_digest: DIGEST, reviewer_code_sha: CODE,
   });
   const pr: OpenPrView = {
     prNumber: 16499, prUrl: URL, taskId: "W1-T16499", headSha: HEAD, reviewInputDigest: DIGEST,
@@ -56,7 +56,8 @@ test("W1-T16499: flow-own-red-flake-screen-failed-on-sha clears without a person
 
 test("W1-T16499: flow-own-red-flake-screen-failed-on-sha leaves other blockers held", async () => {
   const { row, reruns, fixes, posts } = await run({
-    checksState: "pending", redRequiredChecks: [], ciFailures: [], reviewState: "success",
+    checksState: "pending", redRequiredChecks: [], ciFailures: [], reviewState: "failure",
+    unmetCriteria: [{ claim: "the change works", proof: "grep: t in src/x.ts", met: false, reason: "not shown", proof_exec: "executed_fail" }],
   });
   assert.deepEqual(reruns, [], "a non-red blocker does not enter the flake-screen owner path");
   assert.equal(row?.disposition, "post-review");

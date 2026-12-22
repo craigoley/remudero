@@ -19,7 +19,7 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { pathToFileURL } from "node:url";
 import {
-  consentAtFromReceipts, coreVerifiedOutcomeReceipts, SITE_IMPORT_BRANCH, SITE_VERIFIED_OUTCOME_FILE, SITE_VERIFIED_OUTCOME_SCRIPT, syncFieldNoteSiteImport,
+  consentAtFromReceipts, coreVerifiedOutcomeReceipts, SITE_CONSENTED_DATA_BRANCH, SITE_VERIFIED_OUTCOME_FILE, SITE_VERIFIED_OUTCOME_SCRIPT, syncFieldNoteSiteImport,
 } from "#src/lib/field-trials-site-import.js";
 import type { ModelFieldNoteBody } from "#src/lib/field-trials-field-note.js";
 import type { GhApiFetcher } from "#src/lib/open-prs-rest.js";
@@ -95,7 +95,7 @@ function siteRest() {
     const input = args.includes("--input") ? JSON.parse(readFileSync(args[args.indexOf("--input") + 1]!, "utf8")) : undefined;
     if (method === "POST" && path.endsWith("/git/trees")) { state.trees.push(input); return { sha: `tree-${state.trees.length}` }; }
     if (method === "POST" && path.endsWith("/git/commits")) return { sha: "commit-1" };
-    if (method === "PATCH" && path.endsWith(`/git/refs/heads/${SITE_IMPORT_BRANCH}`)) throw new Error("gh: Reference does not exist (HTTP 422)");
+    if (method === "PATCH" && path.endsWith(`/git/refs/heads/${SITE_CONSENTED_DATA_BRANCH}`)) throw new Error("gh: Reference does not exist (HTTP 422)");
     if (method === "POST" && path.endsWith("/git/refs")) return {};
     if (method === "GET" && path.includes("/pulls?head=")) return [];
     if (method === "POST" && path.endsWith("/pulls")) {
