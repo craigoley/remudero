@@ -923,10 +923,21 @@ export async function machineJudgeComposedPlan(
     heldPublic: publicPlan.tasks.length - publicKept, ...(opsPlanDir === undefined ? {} : { opsCheckoutDir: opsCheckoutDir! }) };
 }
 
+type MachineJudgeOpsGetter = () => { outcome: string; opsCommit?: string; identityDigest?: string } | undefined;
+
+function machineJudgeOpsStamp(ops?: MachineJudgeOpsGetter): string {
+  if (ops === undefined) return "";
+  const snapshot = ops();
+  return snapshot === undefined ? ":ops=pending"
+    : `:ops=${snapshot.outcome}:${snapshot.opsCommit ?? "-"}:${snapshot.identityDigest ?? "-"}`;
+}
+
 /** What the machine judge reads that a pass can change: the plan tree it judges (and its risk policy, which
  *  lives in it) and the operator's releases. A plan that cannot be resolved stamps as unreadable, so it
- *  differs from any recorded tree and the pass runs and reports the failure. */
-export function machineJudgeInputs(repoRoot: string, stateDir: string, ref = "HEAD"): string {
+ *  differs from any recorded tree and the pass runs and reports the failure. An optional ops getter
+ *  supplies the cached catalog identity synchronously, without another process or network read. */
+export function machineJudgeInputs(repoRoot: string, stateDir: string, ref = "HEAD", ops?: MachineJudgeOpsGetter): string {
+  const opsStamp = machineJudgeOpsStamp(ops);
   let plan: string;
   try {
     plan = hostWorktreeGit(repoRoot, ["rev-parse", `${ref}:${relative(repoRoot, resolveRepoLayout(repoRoot).planDir)}`], { stdio: "pipe" }).trim();
@@ -935,10 +946,11 @@ export function machineJudgeInputs(repoRoot: string, stateDir: string, ref = "HE
     plan = "unreadable";
   }
   const releases = statSync(join(stateDir, OPERATOR_RELEASES_FILE), { throwIfNoEntry: false });
-  return `${plan}:${releases ? `${releases.size}:${releases.mtimeMs}` : "absent"}`;
+  return `${plan}:${releases ? `${releases.size}:${releases.mtimeMs}` : "absent"}${opsStamp}`;
 }
 
-export async function machineJudgeInputsAsync(repoRoot: string, stateDir: string, ref = "HEAD"): Promise<string> {
+export async function machineJudgeInputsAsync(repoRoot: string, stateDir: string, ref = "HEAD", ops?: MachineJudgeOpsGetter): Promise<string> {
+  const opsStamp = machineJudgeOpsStamp(ops);
   let plan: string;
   try {
     plan = (await hostWorktreeGitAsync(repoRoot, ["rev-parse", `${ref}:${relative(repoRoot, resolveRepoLayout(repoRoot).planDir)}`], { stdio: "pipe" })).trim();
@@ -947,7 +959,7 @@ export async function machineJudgeInputsAsync(repoRoot: string, stateDir: string
     plan = "unreadable";
   }
   const releases = statSync(join(stateDir, OPERATOR_RELEASES_FILE), { throwIfNoEntry: false });
-  return `${plan}:${releases ? `${releases.size}:${releases.mtimeMs}` : "absent"}`;
+  return `${plan}:${releases ? `${releases.size}:${releases.mtimeMs}` : "absent"}${opsStamp}`;
 }
 
 /** Whether a pass moved anything: a ruling proceeded, escalated, refused or settled, or a PR opened. Waiting
@@ -1645,7 +1657,13 @@ export async function runMachineFilingJudge(ports: MachineJudgePorts): Promise<M
       ports.log("machine_judge.reused", { task_id: task.id, action: judged.ruling.action, pin: cached.pin });
       continue;
     }
-    if (!judged.byOperator) state.rulings[task.id] = { pin: taskRulingPin(task), ruling: judged.ruling, bar: judged.bar };
+    if (!judged.byOperator) {
+      state.rulings[task.id] = { pin: taskRulingPin(task), ruling: judged.ruling, bar: judged.bar };
+      // W1-T17676: saved as it is made. A pass is a model call per record and can outlast a daemon handoff, which ends
+      // it before landing (2026-12-21: two passes of ~11 min died at the 15:42Z and 16:37Z handoffs, no ruling saved).
+      // The next pass reuses each saved ruling whose pin still matches (machine_judge.reused) and reaches landing.
+      writeAtomic(statePath, JSON.stringify(state) + "\n");
+    }
     ports.log("machine_judge.ruled", {
       task_id: task.id,
       action: judged.ruling.action,

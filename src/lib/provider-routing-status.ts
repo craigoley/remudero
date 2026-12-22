@@ -925,6 +925,8 @@ export interface ProviderOutage {
   firstUnreadableAt: string;
   reason: ProviderUnreadableReason;
   paged: boolean;
+  /** W1-T17652: the page's issue URL, kept so the stretch's end can close it. */
+  issueUrl?: string;
 }
 export type ProviderOutages = Partial<Record<WorkerProviderId, ProviderOutage>>;
 
@@ -942,6 +944,8 @@ export interface ProviderReadabilityRestored {
   firstUnreadableAt: string;
   restoredAt: string;
   outageMs: number;
+  /** W1-T17652: the page this stretch opened, when one was recorded. */
+  issueUrl?: string;
 }
 
 /** What the operator does about each reason class. A credential reason names re-signing in the daemon's home. */
@@ -990,6 +994,7 @@ export function stepProviderReadability(
           provider: row.provider, reason: open.reason, firstUnreadableAt: open.firstUnreadableAt,
           restoredAt: fixedClock(observedMs).iso(),
           outageMs: Math.max(0, observedMs - Date.parse(open.firstUnreadableAt)),
+          ...(open.issueUrl === undefined ? {} : { issueUrl: open.issueUrl }),
         });
       }
       delete outages[row.provider];
@@ -1028,7 +1033,8 @@ function readOutages(root: string): { outages: ProviderOutages; reason?: string 
     if (!provider || !row || typeof row !== "object") continue;
     if (typeof row.firstUnreadableAt !== "string" || !Number.isFinite(Date.parse(row.firstUnreadableAt))) continue;
     const reason = row.reason === "authentication-unavailable" || row.reason === "capacity-unavailable" ? row.reason : "capacity-unreadable";
-    outages[provider] = { firstUnreadableAt: row.firstUnreadableAt, reason, paged: row.paged === true };
+    outages[provider] = { firstUnreadableAt: row.firstUnreadableAt, reason, paged: row.paged === true,
+      ...(typeof row.issueUrl === "string" && row.issueUrl.startsWith("https://") ? { issueUrl: row.issueUrl } : {}) };
   }
   return { outages };
 }
@@ -1045,6 +1051,8 @@ export interface ProviderReadabilityWatchPorts {
   root: string;
   /** Opens the escalation; a throw leaves the stretch unpaged so the next look retries it. */
   raise: (due: ProviderReadabilityDue) => unknown | Promise<unknown>;
+  /** W1-T17652: closes a recorded page once its provider reads again; absent, pages stay open as before. */
+  close?: (url: string, comment: string) => void | Promise<void>;
   log: (step: string, fields: Record<string, unknown>) => void;
   home?: string;
   read?: (root: string) => ProviderRoutingStatus;
@@ -1061,8 +1069,9 @@ export async function watchProviderReadability(ports: ProviderReadabilityWatchPo
   const { outages, due, restored } = stepProviderReadability(before, status, ports.home);
   for (const item of due) {
     try {
-      await ports.raise(item);
-      outages[item.provider] = { firstUnreadableAt: item.firstUnreadableAt, reason: item.reason, paged: true };
+      const url = await ports.raise(item);
+      outages[item.provider] = { firstUnreadableAt: item.firstUnreadableAt, reason: item.reason, paged: true,
+        ...(typeof url === "string" && url.startsWith("https://") ? { issueUrl: url } : {}) };
     } catch (error) {
       ports.log("provider.unreadable_escalation_failed", { provider: item.provider, reason: String((error as Error)?.message ?? error).slice(0, 300) });
     }
@@ -1072,6 +1081,16 @@ export async function watchProviderReadability(ports: ProviderReadabilityWatchPo
       provider: item.provider, reason_class: item.reason, first_unreadable_at: item.firstUnreadableAt,
       restored_at: item.restoredAt, outage_ms: item.outageMs,
     });
+    if (item.issueUrl === undefined || !ports.close) continue;
+    try {
+      await ports.close(item.issueUrl, `W1-T17652: ${item.provider} reads again at ${item.restoredAt} after ` +
+        `${Math.round(item.outageMs / 60_000)} min. Closing automatically; a fresh outage opens its own page.`);
+      ports.log("provider.unreadable_page_closed", { provider: item.provider, issue_url: item.issueUrl });
+    } catch (error) {
+      // deliberate: a failed close leaves the page for the operator; the stretch is over either way.
+      ports.log("provider.unreadable_page_close_failed", { provider: item.provider, issue_url: item.issueUrl,
+        reason: String((error as Error)?.message ?? error).slice(0, 300) });
+    }
   }
   if (JSON.stringify(outages) === JSON.stringify(before)) return;
   try {

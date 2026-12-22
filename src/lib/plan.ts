@@ -229,6 +229,10 @@ export interface Task {
   /** W1-T15462: the incident fingerprints this task's fix ends (the full sha256 hex or the 16-hex feedback id). The
    *  daemon reads them for a pending commit's tasks and records each recurrence it sees before loading the fix. */
   ends_incidents?: readonly string[];
+  /** W1-T17631: the main-held pinned values this task's contract replaces, each with the test file that pins it. A scope
+   *  amendment or a criterion writes an entry; the assertion-drop guard then admits a fix round's change to an assertion
+   *  in that file that names the value. Absent when the record declares none. */
+  replaces_pinned?: readonly ReplacedPin[];
   /** Decorative/initial-state only — real merge state is derived from GitHub (`deriveStatus` in
    *  lib/status.ts) and never written back here; see CLAUDE.md on why this is not a completion signal. */
   status: TaskStatus;
@@ -278,12 +282,28 @@ export interface Task {
   retirement?: RetirementReason;
   /** W1-T9729: the task a retirement hands its origin to; the origin stays held until that task lands. */
   superseded_by?: string;
+  /** The task this one replaces; its record may live in another catalog. */
+  rebuilds?: string;
   /** W1-T13680: the public commit an ops copy was moved from, as `remudero@<40-hex sha>` on one line of its own
    *  (the ops gate's shape). Present only on an ops copy; a shared id carrying it is a pending move. */
   moved_from?: string;
   /** W1-T2920: {@link parseTasksFromYaml}'s `sourceLabel` enables constant-time {@link taskRecordPath}.
    *  Monolith/shard path or git-ref label; optional for hand-built tasks that were never parsed. */
   sourcePath?: string;
+}
+
+/** W1-T17631: one `replaces_pinned` entry: a test file and the pinned value the task replaces in it. */
+export interface ReplacedPin { path: string; value: string }
+
+/** The valid `replaces_pinned` entries; one whose path or value is not a non-empty string is dropped. */
+function readReplacedPins(raw: unknown): ReplacedPin[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  return raw.flatMap((entry): ReplacedPin[] => {
+    if (typeof entry !== "object" || entry === null) return [];
+    const { path, value } = entry as Record<string, unknown>;
+    return typeof path === "string" && path.length > 0 && typeof value === "string" && value.length > 0
+      ? [{ path, value }] : [];
+  });
 }
 
 export interface TaskPrecondition {
@@ -979,6 +999,10 @@ export function parseTasksFromYaml(
     if (supersededBy !== undefined && (typeof supersededBy !== "string" || !TASK_ID_SHAPE.test(supersededBy))) {
       throw new PlanError(`task ${id}: superseded_by must be a task id, got '${String(supersededBy)}'`);
     }
+    const rebuilds = e.rebuilds;
+    if (rebuilds !== undefined && (typeof rebuilds !== "string" || !TASK_ID_SHAPE.test(rebuilds))) {
+      throw new PlanError(`task ${id}: rebuilds must be a task id`);
+    }
     const bandMeaning = e.band_meaning as BandMeaning | undefined;
     if (bandMeaning !== undefined && !BAND_MEANINGS.includes(bandMeaning)) {
       throw new PlanError(`task ${id}: invalid band_meaning '${String(bandMeaning)}' (must be ${BAND_MEANINGS.join("|")})`);
@@ -997,6 +1021,7 @@ export function parseTasksFromYaml(
       throw new PlanError(`task ${id}: invalid type '${type}' (must be ${TASK_TYPES.join("|")})`);
     }
     const expediteFields = taskExpediteFields(e.expedite, e.origin);
+    const replacedPins = readReplacedPins(e.replaces_pinned);
     const task: Task = {
       id,
       title: req(e.title as string, "title", id),
@@ -1018,6 +1043,8 @@ export function parseTasksFromYaml(
       ...(expediteFields.expedite !== undefined ? { expedite: expediteFields.expedite } : {}),
       // W1-T15462: absent stays absent, so a record that declares none hashes as before.
       ...(e.ends_incidents !== undefined ? { ends_incidents: e.ends_incidents as string[] } : {}),
+      // W1-T17631: absent stays absent, so a record that declares none hashes as before.
+      ...(replacedPins !== undefined ? { replaces_pinned: replacedPins } : {}),
       status,
       dispatch_hold: e.dispatch_hold as boolean | undefined,
       new_path_approval_ref: e.new_path_approval_ref as string | undefined,
@@ -1046,6 +1073,7 @@ export function parseTasksFromYaml(
       files: Array.isArray(e.files) ? (e.files as string[]) : undefined,
       retirement,
       superseded_by: supersededBy,
+      ...(rebuilds !== undefined ? { rebuilds } : {}),
       ...(typeof e.moved_from === "string" ? { moved_from: e.moved_from } : {}),
       // W1-T2920: capture provenance once so taskRecordPath needs no reread (see Task.sourcePath).
       sourcePath: sourceLabel,

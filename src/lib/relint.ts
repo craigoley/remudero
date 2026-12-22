@@ -4,7 +4,7 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 
 import { loadPlanKeepingUnseenDependencies, parseTasksFromYaml } from "./plan.js";
-import { lintTask, type LintOpts } from "./task-linter.js";
+import { lintTask, promoteIntroducedPlanOnlyDiagnostics, type LintOpts } from "./task-linter.js";
 import { resolveOwnerRepoAt } from "./owner-repo.js";
 
 /**
@@ -116,6 +116,10 @@ export function newMonolithIdsAgainstBase(worktreeRoot: string, baseRef = "origi
   }
 }
 
+/** W1-T17655: the plan-only checks a filed shard's self-lint blocks, as the plan PR's gate does. */
+export const FILED_SHARD_PROMOTED_CHECKS: ReadonlySet<string> = new Set(["shared-proof", "call-site", "proof-scope",
+  "invariant-unguarded", "guards-only"]); // W1-T14817
+
 /**
  * Lint the tasks THIS RUN filed, exactly as `rmd lint-plan` would, and return every BLOCKING
  * violation.
@@ -169,9 +173,17 @@ export function lintFiledTasks(
           pathExists: (repoRelPath: string) => existsSync(join(worktreeRoot, repoRelPath)),
         },
       };
+  // W1-T17655: a filed id is a new plan-only shard, and its plan PR's gate promotes shared-proof, call-site and
+  // proof-scope warnings to blocks. Promote those here too, so a redraft fixes the record before the PR opens
+  // rather than after it reds (ops #5585, 2026-12-21). The other promoted checks stay as they were.
   for (const task of plan.tasks) {
     if (!wanted.has(task.id)) continue;
-    for (const v of lintTask(task, { ...taskLintOpts, ...admissionOpts, localRepoName }).violations) if (v.severity === "block") out.push(v);
+    const raw = lintTask(task, { ...taskLintOpts, ...admissionOpts, localRepoName }).violations;
+    const promoted = promoteIntroducedPlanOnlyDiagnostics(raw, undefined, true);
+    raw.forEach((v, i) => {
+      const filed = FILED_SHARD_PROMOTED_CHECKS.has(v.check) ? promoted[i]! : v;
+      if (filed.severity === "block") out.push(filed);
+    });
   }
   return out;
 }
