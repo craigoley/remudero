@@ -4,10 +4,11 @@
  * each answer to such a grill was grilled again.
  */
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
+import { promisify } from "node:util";
 import {
   decideReplyParent, resolveReplyParent, TRIAGE_REPLY_ORPHANED_STEP, TRIAGE_REPLY_PARENT_SETTLED_ELSEWHERE_STEP,
   TRIAGE_REPLY_PARENT_UNREADABLE_STEP,
@@ -15,10 +16,17 @@ import {
 import { failedFireBackoff } from "#src/lib/auto-triage.js";
 import { readCoreFeedbackCatalog, readFeedbackByCatalog } from "#src/lib/feedback.js";
 import { LANDING_BRANCH } from "#src/lib/feedback-landing.js";
+import { resolveOwnerRepoAt } from "#src/lib/owner-repo.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
 import { ghShim, type GhShimRoute } from "#test/helpers/gh-shim.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
+
+const execFileAsync = promisify(execFile);
+/** The process environment before any fixture, so a test that builds two hosts still restores the real one. */
+const ORIGINAL = { home: process.env.HOME, path: process.env.PATH };
+/** The lane finds its clone under the name this checkout's own origin gives it, which a review checkout may change. */
+const PUBLIC_REPO = resolveOwnerRepoAt(REPO_ROOT).repo;
 
 const REPLY = "fb-1797871298492-256121";
 const PARENT = "incident-21bb8b6adf12d785";
@@ -73,17 +81,16 @@ function host(t: TestContext, catalogs: Catalogs) {
     "- id: W1-T4\n  title: seed\n  repo: remudero\n  depends_on: []\n  type: implement\n  verify: auto\n  status: queued\n  attempts: 0\n");
   const ops = seedRepo(catalogs.ops ?? {}, "[]\n");
   mkdirSync(join(root, "repos"), { recursive: true });
-  pub.clone.git("worktree", "add", "--detach", join(root, "repos", "remudero"), "main");
+  pub.clone.git("worktree", "add", "--detach", join(root, "repos", PUBLIC_REPO), "main");
   // The clone's origin path names the ops repository, as its URL does on the host.
   const opsUrl = join(root, "origins", "fixture", "private-ops");
   mkdirSync(join(root, "origins", "fixture"), { recursive: true });
   symlinkSync(ops.origin.dir, opsUrl);
   ops.clone.git("remote", "set-url", "origin", opsUrl);
   ops.clone.git("worktree", "add", "--detach", join(root, "repos", "private-ops"), "main");
-  const saved = { home: process.env.HOME, path: process.env.PATH };
   process.env.HOME = home;
-  t.after(() => { if (saved.home === undefined) delete process.env.HOME; else process.env.HOME = saved.home; process.env.PATH = saved.path; });
-  return { root, home, saved, publicRoot: join(root, "repos", "remudero"), publicOrigin: pub.origin, opsOrigin: ops.origin };
+  t.after(() => { if (ORIGINAL.home === undefined) delete process.env.HOME; else process.env.HOME = ORIGINAL.home; });
+  return { root, home, publicRoot: join(root, "repos", PUBLIC_REPO), publicOrigin: pub.origin, opsOrigin: ops.origin };
 }
 
 /** The real `rmd triage` lane in its own Node context (it reads process-global HOME). Only the paid worker and gh are
@@ -125,11 +132,11 @@ function lane(t: TestContext, catalogs: Catalogs, opsRoot?: { gh: GhShimRoute[] 
     }catch(error){outcome={error:String(error)};}
     writeFileSync(outcomePath,JSON.stringify(outcome));
   `;
-  const run = (): { code?: number; error?: string } => {
+  const run = async (): Promise<{ code?: number; error?: string }> => {
     try {
-      execFileSync(process.execPath, ["--import", loader, "--input-type=module", "-e", child, "lane", "--repo-root", laneRoot], {
+      await execFileAsync(process.execPath, ["--import", loader, "--input-type=module", "-e", child, "lane", "--repo-root", laneRoot], {
         cwd: REPO_ROOT, encoding: "utf8", timeout: 120000, maxBuffer: 16 * 1024 * 1024,
-        env: { ...process.env, HOME: h.home, PATH: `${shim.dir}:${h.saved.path}`,
+        env: { ...process.env, HOME: h.home, PATH: `${shim.dir}:${ORIGINAL.path}`,
           TRIAGE_CASE_INPUT: JSON.stringify({ root: h.root, REPO_ROOT, ID: REPLY, workerCalls, modelCalls, outcomePath }) },
       });
       return JSON.parse(readFileSync(outcomePath, "utf8"));
@@ -146,9 +153,13 @@ function lane(t: TestContext, catalogs: Catalogs, opsRoot?: { gh: GhShimRoute[] 
     issueCreates: () => shim.calls().filter((call) => call.includes("issue create")).length };
 }
 
-test("W1-T17653 criterion 1: a reply whose parent is answered in the other catalog settles without a grill", (t) => {
+test("W1-T17653 criterion 1: a reply whose parent is answered in the other catalog settles without a grill", async (t) => {
   const f = lane(t, { public: { [PARENT_REL]: entry(PARENT, "answered") }, ops: { [REPLY_REL]: entry(REPLY, "new", PARENT) } });
-  const result = f.run();
+  // The other direction: a lane whose own root is ops finds the same parent on core's main, through GitHub.
+  const fromOps = lane(t, { ops: { [REPLY_REL]: entry(REPLY, "new", PARENT) } },
+    { gh: [{ when: CORE_PARENT_ROUTE, stdout: contentsJson(entry(PARENT, "answered")) }] });
+  // Two separate hosts, so their lanes run side by side.
+  const [result, opsResult] = await Promise.all([f.run(), fromOps.run()]);
   assert.equal(result.error, undefined);
   assert.equal(result.code, 0);
   assert.equal(f.modelCalls(), 0, "no model call for a reply whose parent is settled elsewhere");
@@ -161,10 +172,7 @@ test("W1-T17653 criterion 1: a reply whose parent is answered in the other catal
   assert.equal(rows[0]!.detail, `answer already applied to feedback#${PARENT} in the public catalog (status answered)`);
   assert.equal(f.ledger().filter((row) => row.step === "triage.grill_opened").length, 0);
 
-  // The other direction: a lane whose own root is ops finds the same parent on core's main, through GitHub.
-  const fromOps = lane(t, { ops: { [REPLY_REL]: entry(REPLY, "new", PARENT) } },
-    { gh: [{ when: CORE_PARENT_ROUTE, stdout: contentsJson(entry(PARENT, "answered")) }] });
-  assert.deepEqual(fromOps.run(), { code: 0 });
+  assert.deepEqual(opsResult, { code: 0 });
   assert.equal(fromOps.modelCalls(), 0, "no model call from an ops root either");
   assert.equal(fromOps.issueCreates(), 0);
   assert.match(fromOps.opsOrigin.git("show", `${LANDING_BRANCH}:${REPLY_REL}`), /status: rejected/);
@@ -178,9 +186,9 @@ test("W1-T17653 criterion 1: a reply whose parent is answered in the other catal
   assert.equal(waiting.action, "triage");
 });
 
-test("W1-T17653 criterion 2: a reply whose parent is in no catalog is rejected as orphaned", (t) => {
+test("W1-T17653 criterion 2: a reply whose parent is in no catalog is rejected as orphaned", async (t) => {
   const f = lane(t, { ops: { [REPLY_REL]: entry(REPLY, "new", PARENT) } });
-  const result = f.run();
+  const result = await f.run();
   assert.equal(result.error, undefined);
   assert.equal(result.code, 0);
   assert.equal(f.modelCalls(), 0, "no model call for an orphaned reply");
@@ -219,7 +227,7 @@ test("W1-T17653 criterion 3: an unreadable sibling catalog leaves the reply untr
   assert.equal((await coreRead(async () => "[]", () => { throw new Error("no origin"); })).outcome, "unreadable");
   const failed = lane(t, { ops: { [REPLY_REL]: entry(REPLY, "new", PARENT) } },
     { gh: [{ when: CORE_PARENT_ROUTE, stderr: "gh: Server Error (HTTP 502)", exit: 1 }] });
-  assert.deepEqual(failed.run(), { code: 1 });
+  assert.deepEqual(await failed.run(), { code: 1 });
   assert.ok(failed.ghCalls().some((call) => call.includes(CORE_PARENT_ROUTE)), "the core read was made");
   assert.equal(failed.modelCalls(), 0);
   assert.equal(failed.issueCreates(), 0);
@@ -234,9 +242,9 @@ test("W1-T17653 criterion 3: an unreadable sibling catalog leaves the reply untr
   assert.equal(failedFireBackoff([], REPLY, 30, now).backedOff, false, "positive control: no row, no backoff");
 });
 
-test("W1-T17653 invariant: a reply whose parent is local triages as before", (t) => {
+test("W1-T17653 invariant: a reply whose parent is local triages as before", async (t) => {
   const f = lane(t, { ops: { [PARENT_REL]: entry(PARENT, "answered"), [REPLY_REL]: entry(REPLY, "new", PARENT) } });
-  const result = f.run();
+  const result = await f.run();
   assert.equal(result.error, undefined);
   assert.equal(result.code, 0);
   assert.equal(f.spawns(), 1, "the triage worker runs as it does today");
