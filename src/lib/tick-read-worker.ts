@@ -56,6 +56,7 @@ import { isFleetAuthoredText } from "./escalation-answers.js";
 import { catalogReferentPlan, readEscalationOpsSnapshot } from "./escalation-referent.js";
 import type { OpsCatalogSnapshot } from "./ops-catalog-source.js";
 import { isPlanOnlyFilingPr, PR_PENDING_PLACEHOLDER, resolveReviewTaskId, usesUntaskedReviewMetadata } from "./untasked-review.js";
+import { unfinishedTestFileReader } from "./unfinished-test-file.js";
 
 /** REST rollups preserve check-run order: retain external_id and the exact head/constituent
  * outcome beside each row without changing the shared REST mapper's unrelated callers. */
@@ -1240,12 +1241,14 @@ export function extractCiFailureRegion(log: string, tailLines: number): string {
   const pool = poolVerdictRetention();
   const rule = ruleSuitesRetention();
   const summary = testSummaryRetention();
+  const unfinished = unfinishedFileRetention();
   for (const line of log.split("\n")) {
+    unfinished.push(line);
     pool.push(line);
     rule.push(line);
     summary.push(line);
   }
-  return rule.wrap(pool.wrap(summary.wrap(extractCiFailureRegionBase(log, tailLines))));
+  return unfinished.wrap(rule.wrap(pool.wrap(summary.wrap(extractCiFailureRegionBase(log, tailLines)))));
 }
 
 function extractCiFailureRegionBase(log: string, tailLines: number): string {
@@ -1367,6 +1370,24 @@ export function poolVerdictRetention(): { push(line: string): void; wrap(region:
   };
 }
 
+export const RETAINED_UNFINISHED_FILE_HEADER = "--- test file started and never finished, retained from earlier in this job ---";
+
+/** W1-T17782: a file whose process never exits is started thousands of lines above the runner's cancel marker, so
+ *  its line rides along like the pool's verdicts. */
+export function unfinishedFileRetention(): { push(line: string): void; wrap(region: string): string } {
+  const reader = unfinishedTestFileReader();
+  return {
+    push(line) {
+      reader.push(line.replace(ACTIONS_LOG_TIMESTAMP, "").trim());
+    },
+    wrap(region) {
+      const line = reader.only()?.line;
+      return line === undefined || region.split("\n").some((l) => l.trim() === line) ? region
+        : [RETAINED_UNFINISHED_FILE_HEADER, line, "", region].join("\n");
+    },
+  };
+}
+
 /** W1-T7848: the rule-checks runner's closing line naming every suite it failed. Under node 24's spec reporter
  *  the region is the first `failing tests:` block, far above it, so it rides along like the pool's verdicts. */
 const CI_RULE_SUITES_FAILED_LINE = /^rule-checks: failed suites: \S/;
@@ -1446,6 +1467,7 @@ export function ciFailureRegionReducer(tailLines: number): { push(rawLine: strin
   const pool = poolVerdictRetention();
   const rule = ruleSuitesRetention();
   const summary = testSummaryRetention();
+  const unfinished = unfinishedFileRetention();
   const select = (at: number, line: string): void => {
     let slot = selected.length;
     while (slot > 0 && selected[slot - 1].index >= at) {
@@ -1463,6 +1485,7 @@ export function ciFailureRegionReducer(tailLines: number): { push(rawLine: strin
       pool.push(line);
       rule.push(line);
       summary.push(line);
+      unfinished.push(line);
       const trimmedRaw = rawLine.trim();
       if (remedies.length < remedyCap && remedyGeneratorNamedInLog(rawLine) !== undefined && !remedies.includes(trimmedRaw)) {
         remedies.push(trimmedRaw);
@@ -1498,7 +1521,7 @@ export function ciFailureRegionReducer(tailLines: number): { push(rawLine: strin
             : tail.join("\n").trim());
       const seen = new Set(region.split("\n").map((l) => l.trim()).filter((l) => remedyGeneratorNamedInLog(l) !== undefined));
       const retained = remedies.filter((l) => !seen.has(l)).slice(0, MAX_RETAINED_REMEDY_LINES);
-      return verdict.wrap(rule.wrap(pool.wrap(retained.length === 0 ? region : [RETAINED_REMEDY_HEADER, ...retained, "", region].join("\n"))));
+      return unfinished.wrap(verdict.wrap(rule.wrap(pool.wrap(retained.length === 0 ? region : [RETAINED_REMEDY_HEADER, ...retained, "", region].join("\n")))));
     },
   };
 }

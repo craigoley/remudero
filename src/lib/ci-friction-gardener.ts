@@ -51,6 +51,7 @@ import { testSourcePaths } from "./flake-incident-gardener.js";
 import { trailerTaskIds } from "./field-trials-github.js";
 import type { LedgerRecord } from "./retro.js";
 import type { PreventionSourceRegistration } from "./prevention-source-evidence.js";
+import { unfinishedTestFileReader } from "./unfinished-test-file.js";
 
 /**
  * CI friction is ranked by recency-weighted PR minutes, never fire count.
@@ -852,6 +853,11 @@ export function poolOrTimeoutSignature(lines: readonly string[]): string | undef
   if (!bodies.some((b) => CI_RUNNER_TIMEOUT_LINE.test(b))) return undefined;
   const runner = testRunnerFailureSignature(lines);
   if (runner !== undefined && runner !== RED_WITH_NO_FAILING_TEST) return runner;
+  // W1-T17782: an earlier pool's passing summary says nothing about the one file still running at the cancel.
+  const unfinishedFile = unfinishedTestFileReader();
+  for (const b of bodies) unfinishedFile.push(b);
+  const hung = unfinishedFile.only()?.file;
+  if (hung !== undefined) return `timed out during ${hung}`;
   const failZero = bodies.some((b) => /^(?:#|ℹ) fail 0\b/.test(b) || /^pure-test-pool: \w+ run complete\b.*# fail 0\b/.test(b));
   const ran = bodies.some((b) => /^(?:#|ℹ) (?:tests|pass) [1-9]/.test(b) || /^pure-test-pool: \w+ run complete\b/.test(b));
   if (failZero && ran) return "timed out after a passing summary";
