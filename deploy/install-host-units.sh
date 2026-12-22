@@ -782,6 +782,7 @@ read_progress_verdict() {
   rmd="$code/bin/rmd"
   PROGRESS_VERDICT=""; PROGRESS_STATE=""; PROGRESS_ACTION=""
   [ -x "$rmd" ] || return 0
+  if declare -F build_host_entries >/dev/null; then build_host_entries; fi
   command -v timeout >/dev/null 2>&1 && tmo=(timeout 120)
   # W1-T14732: the verb's stderr is kept so an unreadable verdict can name why (exit code, last line).
   errfile="$(mktemp 2>/dev/null)" || errfile=/dev/null
@@ -1010,6 +1011,35 @@ daemon_code_resolve() {
   [ -r "$lib" ] || return 0
   live="$(. "$lib" && scratch_live_checkout "$STATE_DIR" "$DAEMON_CODE_CONTAINER" 2>/dev/null)" || return 0
   [ -z "$live" ] || DAEMON_CODE="$live"
+  return 0
+}
+
+# W1-T17861 -- BUILD THE CLI ONCE PER COMMIT, NOT ONCE PER TICK. MEASURED 2026-12-22: in 6 of 7 checkouts no
+# bundle was current, so every watchdog verb compiled the whole CLI (about 10 s of CPU a call, 0.5 cores in all).
+# A daemon bundles its checkout only when it boots from it, and this tick moves the code between boots. So the tick
+# builds its own copy when the checkout's commit changed. bin/rmd still matches the source hash, so an old copy
+# never runs, and any failure here leaves the verb compiling as before. One builder at a time: a second tick skips,
+# and the kernel drops a killed builder's lock. A checkout from before the flag would build into the daemon's own
+# bundle, so it is never asked.
+build_host_entries() {
+  local code head script tmo=()
+  daemon_code_resolve 2>/dev/null || :
+  code="${DAEMON_CODE:-$STATE_DIR/remudero}"
+  script="$code/scripts/build-child-entries.mjs"
+  grep -q -e '--host-entries' "$script" 2>/dev/null || return 0
+  command -v flock >/dev/null 2>&1 || return 0
+  head="$(git -C "$code" rev-parse HEAD 2>/dev/null)" && [ -n "$head" ] || return 0
+  if [ "$(cat "$code/dist/host-entries.head" 2>/dev/null)" = "$head" ] &&
+     { [ -f "$code/dist/host-entries/manifest.json" ] || [ -f "$code/dist/child-entries/manifest.json" ]; }; then return 0; fi
+  mkdir -p "$code/dist" 2>/dev/null || return 0
+  command -v timeout >/dev/null 2>&1 && tmo=(timeout 120)
+  if flock -n -E 75 "$code/dist/host-entries.lock" ${tmo[@]+"${tmo[@]}"} node "$script" --root "$code" --host-entries; then
+    printf '%s\n' "$head" > "$code/dist/host-entries.head" 2>/dev/null || true
+  elif [ "$?" -eq 75 ]; then
+    echo "rmd-relaunch: host entries -- another tick is building them; compiling this time."
+  else
+    echo "rmd-relaunch: host entries -- build failed; compiling as before." >&2
+  fi
   return 0
 }
 DAEMON_CODE
@@ -1710,6 +1740,7 @@ $(render_serve_memory_tuning)
     else
       echo "rmd-relaunch: ${CONTAINER_NAME} \${PROGRESS_STATE:-UNKNOWN} action=\${PROGRESS_ACTION:-none} -- \$(verdict_field reason)"
     fi
+    build_host_entries
     DEPLOY_SHADOW_ARGS=()
     if [ -n "\${registry_shadow_session:-}" ] && [ -r "\$DAEMON_CODE/src/run-task.ts" ] && \\
         grep -F -- 'selectedRegistryLifecycleExec(' "\$DAEMON_CODE/src/run-task.ts" >/dev/null; then

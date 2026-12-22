@@ -1164,7 +1164,7 @@ function readerPlatformGates({ root, file, stdout, skippedCount, platform }) {
  * signal, no `# tests` summary, zero tests, a non-zero exit its TAP does not explain): never `[]` for those.
  */
 export function runCensusSuitesViaChild({ root, files, run = runCensusChild, priority = TEST_PRIORITY, snapshotPath, pathOverride, timeoutMs,
-  readerRuntimePolicy, now = () => performance.now(), readContext = defaultReaderContext, load1 = () => loadavg()[0],
+  readerRuntimePolicy, judgeRuntime = true, now = () => performance.now(), readContext = defaultReaderContext, load1 = () => loadavg()[0],
   platform = process.platform, observe,
   history = { path: censusReaderHistoryPath(), mode: process.env[CENSUS_READER_HISTORY_ENV] === "act" ? "act" : "shadow" }, suiteHistory }) {
   const args = ["--test", "--test-reporter=tap", "--import", import.meta.resolve("tsx"), "--import", TMP_HYGIENE_URL, ...files];
@@ -1295,6 +1295,20 @@ export function runCensusSuitesViaChild({ root, files, run = runCensusChild, pri
       throw Object.assign(new Error(`platform-gated on ${platform} - ${files[0]}`), { censusPlatformDeferred: true });
     };
     const platformEvidence = ({ gated }) => gated.length === 0 ? {} : { platformGated: { platform, cases: gated } };
+    if (!judgeRuntime) {
+      // W1-T17814: one run under the backstop; the assertions are its verdict and its duration is judged by no one here.
+      const single = once();
+      if (single.failing.length > 0) {
+        finish(single, false, "failed single-run assertions");
+        return single.failing;
+      }
+      if (!single.passed) throw new Error("source-reader result is UNKNOWN: its one run has no complete unskipped pass");
+      if (single.gated.length === single.tests) deferToCi(single, "deferred single run");
+      finish(single, true, "accepted single run");
+      console.log(`census-reader-single-run: ${JSON.stringify({ file: files[0], tests: single.tests - single.gated.length,
+        cases: single.identities, measuredMs: Math.ceil(single.elapsedMs), ...platformEvidence(single) })}`);
+      return single.failing;
+    }
     const context = readContext(root, child, options);
     const historyKey = censusReaderHistoryKey(files[0], history?.runtime);
     const known = history?.path ? readCensusReaderHistory(history.path) : { runs: {}, reason: "history off" };
@@ -1716,6 +1730,15 @@ const censusFixtureSmokeTrigger = closureImportTrigger("scripts/census-precheck.
 /** Suites a diff joins by path with no npm script of their own (W1-T9565): evaluateAdmittedCensusSuites runs each by
  *  testFile and models it in PRECHECK_PARITY as `modeled`. A row is `{ testFile, trigger, remedy }`. */
 export const PRECHECK_PATH_TRIGGERED_SUITES = [
+  // W1-T17701: the leak-search handoff spans the pool runner and two workflows; run its suite when any of them changes.
+  { testFile: "test/rules/a-passed-shard-reports-before-its-leak-search.test.ts",
+    // A fixture tree that never had the suite starts no child.
+    trigger: ({ changed, readHead }) => changed.some((p) => [
+      ".github/workflows/ci.yml", ".github/workflows/pool-leak-search.yml", "scripts/pool-leak-search.mjs",
+      "scripts/pure-test-pool.mjs", "scripts/test-tier-manifest.mjs",
+      "test/rules/a-passed-shard-reports-before-its-leak-search.test.ts",
+    ].includes(p)) && readHead?.("test/rules/a-passed-shard-reports-before-its-leak-search.test.ts") != null,
+    remedy: "keep a passed shard's leak search handed off, with the pooled run's own node arguments" },
   // W1-T17161: the locked-minimatch rule suite reads package-lock.json; run it when the lock, the manifest or it changes.
   { testFile: "test/rules/the-open-dependency-alerts-stay-cleared.test.ts", gitFree: true,
     // A fixture tree that never had the suite starts no child.
@@ -2617,7 +2640,8 @@ function withSnapshotGitFreeBase(snapshot, root, useBase) {
 const GIT_ABSENT_OUTPUT_RE = /\bspawn(?:Sync)?\s+git\s+ENOENT\b|\bgit: (?:command )?not found\b|\bENOENT\b[^\n]*\bgit\b/;
 const GIT_SPAWN_SOURCE_RE = /\b(?:spawnSync|execFileSync|execSync|spawn|execFile|exec)\s*\(\s*(["'`])git\b|helpers\/git-repo\b/;
 
-// Record direct Node spawns even if the reader catches ENOENT and exits green.
+// Record direct Node spawns even if the reader catches ENOENT and exits green. W1-T17814: the first attempt also ends the
+// test file, because whatever it would go on to print, its result is already NOT MEASURED.
 function snapshotReaderPriority(attempt) {
   const preload = `
     import childProcess from "node:child_process";
@@ -2625,7 +2649,9 @@ function snapshotReaderPriority(attempt) {
     import { syncBuiltinESMExports } from "node:module";
     import { basename } from "node:path";
     const record = (file) => {
-      if (typeof file === "string" && ${GIT_NAME_RE}.test(basename(file))) writeFileSync(${JSON.stringify(attempt)}, "");
+      if (typeof file !== "string" || !${GIT_NAME_RE}.test(basename(file))) return;
+      writeFileSync(${JSON.stringify(attempt)}, "");
+      process.exit(1);
     };
     const wrap = (target, name, fileOf) => {
       const spawn = target[name];
@@ -2644,9 +2670,14 @@ function snapshotReaderPriority(attempt) {
   return { wrap: (file, args) => ({ file, args: ["--import", url, ...args] }) };
 }
 
-/** W1-T16147: price each reader on the round's tree and compare a measured failure to the frozen base. */
+/**
+ * W1-T16147: run each reader on the round's tree and compare a measured failure to the frozen base.
+ * W1-T17814: each reader runs once. The runtime verdict of a second run could only ever make a reader NOT MEASURED here,
+ * which stops no fix round. A reader whose source spawns git is not started: its red is never a refusal, so a run of it
+ * cannot change what the round does.
+ */
 export function runSnapshotReaders({ files, root, readerRuntimePolicy, snapshotPath, snapshot = readCensusSnapshot(snapshotPath),
-  platform = process.platform, history, run = runCensusSuitesViaChild }) {
+  platform = process.platform, run = runCensusSuitesViaChild }) {
   if (!existsSync(join(root, "node_modules"))) throw new Error(`${root} has no node_modules, so ${files.join(", ")} cannot run from it`);
   const noGit = makeGitAbsentBin();
   const failing = [];
@@ -2654,23 +2685,22 @@ export function runSnapshotReaders({ files, root, readerRuntimePolicy, snapshotP
   try {
     for (const file of files) {
       const unavailable = (reason) => new Error(`git-free snapshot cannot tell its red from git's absence (${reason})`);
+      const refuseGitSource = (dir) => {
+        if (GIT_SPAWN_SOURCE_RE.test(readFileSync(join(dir, file), "utf8"))) throw unavailable("its source spawns git");
+      };
       const measure = (dir, path) => {
         const attempt = join(dirname(noGit.bin), randomUUID());
-        const red = run({ root: dir, files: [file], readerRuntimePolicy, snapshotPath: path, platform, history, pathOverride: noGit.bin,
-          priority: snapshotReaderPriority(attempt),
-          readContext: censusSnapshotReaderContext,
+        return run({ root: dir, files: [file], readerRuntimePolicy, judgeRuntime: false, snapshotPath: path, platform,
+          pathOverride: noGit.bin, priority: snapshotReaderPriority(attempt),
           observe: (res) => {
             if (existsSync(attempt)) throw unavailable("its child attempted to spawn git");
             if (GIT_ABSENT_OUTPUT_RE.test(`${res.stdout ?? ""}\n${res.stderr ?? ""}`)) {
               throw unavailable("its output reports a git spawn that failed");
             }
           } });
-        if (red.length > 0 && GIT_SPAWN_SOURCE_RE.test(readFileSync(join(dir, file), "utf8"))) {
-          throw unavailable("its source spawns git");
-        }
-        return red;
       };
       try {
+        refuseGitSource(root);
         if (measure(root, snapshotPath).length === 0) continue;
         if (!snapshot.basePaths.includes(file)) throw new Error(`merge-base suite ${file} is absent`);
         censusStage("merge-base", [file]);
@@ -2679,7 +2709,9 @@ export function runSnapshotReaders({ files, root, readerRuntimePolicy, snapshotP
           mkdirSync(state);
           const path = join(state, "snapshot.json");
           writeFileSync(path, JSON.stringify({ ...snapshot, root: temporary, headPaths: snapshot.basePaths }), { mode: 0o444 });
-          return measure(temporary, path);
+          const red = measure(temporary, path);
+          if (red.length > 0) refuseGitSource(temporary);
+          return red;
         });
         if (baseRed.length === 0) failing.push(file);
       } catch (e) {
@@ -3047,8 +3079,7 @@ export function main(argv, { measure = measureViaChild, admitted = listAdmittedC
         censusStage("suites", files);
         if (options.readerRuntimePolicy !== undefined) {
           const readers = runSnapshotReaders({ files, root, snapshot, readerRuntimePolicy: options.readerRuntimePolicy,
-            snapshotPath: process.env[CENSUS_SNAPSHOT_ENV], platform,
-            history: { path: suiteHistoryPath, mode: process.env[CENSUS_READER_HISTORY_ENV] === "act" ? "act" : "shadow" } });
+            snapshotPath: process.env[CENSUS_SNAPSHOT_ENV], platform });
           snapshotUnmeasured.push(...readers.notMeasured);
           return readers.failing;
         }

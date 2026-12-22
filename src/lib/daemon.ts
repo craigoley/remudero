@@ -70,7 +70,7 @@ import {
 import type { RunResult } from "./run-result.js";
 import { assertCleanBoot, type BootAssertion } from "./env.js";
 import { classifyFailure } from "./classify.js";
-import { changesInstallInputs, coalesceFreshnessRestart, decideFreshnessRestart, freshnessHandover, HANDOVER_DRAINED_BUSY_REASONS, DEPLOY_RESTART_RATE_CEILING_MS, deriveRestartBounds, DEPLOY_RESTART_SCORE_THRESHOLD, EXPEDITE_RELEASE, FRESHNESS_COALESCE_WINDOW_MS, FRESHNESS_DECISION_STEP, FRESHNESS_LIKELY_FRACTION, FRESHNESS_MAX_DRAIN_WAIT_MS, FRESHNESS_MIN_LIFETIME_MS, freshnessMinLifetimeForStall, INSTALL_INPUTS_RELEASE, LOOP_STALL_RELEASE, measuredRestarts, MIN_LIFETIME_HOLD, pendingExpedite, timeToLikelyFreshnessRestart, type DeployRestartPressureState, type DeployWorthChange, type RestartBounds } from "./deploy-judge.js";
+import { changesInstallInputs, coalesceFreshnessRestart, decideFreshnessRestart, DEFAULT_RESTART_BOUND_CAPS, freshnessHandover, HANDOVER_DRAINED_BUSY_REASONS, DEPLOY_RESTART_RATE_CEILING_MS, deriveRestartBounds, DEPLOY_RESTART_SCORE_THRESHOLD, EXPEDITE_RELEASE, FRESHNESS_COALESCE_WINDOW_MS, FRESHNESS_DECISION_STEP, FRESHNESS_LIKELY_FRACTION, FRESHNESS_MAX_DRAIN_WAIT_MS, FRESHNESS_MIN_LIFETIME_MS, freshnessMinLifetimeForStall, INSTALL_INPUTS_RELEASE, LOOP_STALL_RELEASE, measuredRestarts, MIN_LIFETIME_HOLD, pendingExpedite, timeToLikelyFreshnessRestart, type DeployRestartPressureState, type DeployWorthChange, type RestartBoundCaps, type RestartBounds } from "./deploy-judge.js";
 import { INITIAL_RETRY_STATE, reasonAboutBlock, type RetryState } from "./block-reason.js";
 import {
   nextRunnable,
@@ -178,6 +178,7 @@ import { PLAN_TASK_MOVE_ACTION, planTaskMoveTickPhase, runPlanTaskMoveTick, type
 import {
   adoptChildWork,
   installedDetachedWorkHost,
+  childWorkCount,
   childWorkLeftRunning,
   detachSweepAction,
   detachedActionInFlight,
@@ -283,7 +284,7 @@ import {
   type IdleLaneCause,
   type IdleLaneHold,
 } from "./idle-lane-accounting.js";
-import { recordBuildDemandSince, recordDaemonPrecedenceCadence, reviewPrecedenceHold } from "./review-precedence.js";
+import { greenHeadsWaitingForReview, recordBuildDemandSince, recordDaemonPrecedenceCadence, reviewPrecedenceHold } from "./review-precedence.js";
 import { OPS_CATALOG_HELD_STEP, OPS_CATALOG_HOLD_CLEARED_STEP, opsPendingHoldSpans, opsPendingWaitDecision } from "./ops-pending-wait.js";
 
 export { OPS_CATALOG_HOLD_CLEARED_STEP } from "./ops-pending-wait.js";
@@ -1295,6 +1296,7 @@ export interface DaemonOpts {
   freshnessMaxDrainWaitMs?: number;
   /** W1-T12230: `freshnessRestart.loopOnlyHorizonMs` (default `freshnessStalenessHorizonMs`, one horizon for both). */
   freshnessLoopOnlyHorizonMs?: number;
+  freshnessRestartCaps?: RestartBoundCaps;
 }
 
 /** A non-stale freshness verdict must name the decision arm that produced it. `unassessed` deliberately retains the
@@ -5635,6 +5637,11 @@ export async function runDaemon(
     : { value: opts.freshnessQuietWindowMs, reason: "plan/policy.yaml freshnessRestart.quietWindowMs" };
   const freshnessLikelyFraction = opts.freshnessLikelyFraction ?? FRESHNESS_LIKELY_FRACTION;
   const freshnessMaxDrainWaitMs = opts.freshnessMaxDrainWaitMs ?? FRESHNESS_MAX_DRAIN_WAIT_MS;
+  const caps = {
+    minLifetimeMs: opts.freshnessRestartCaps?.minLifetimeMs ?? DEFAULT_RESTART_BOUND_CAPS.minLifetimeMs,
+    scoreLimit: opts.freshnessRestartCaps?.scoreLimit ?? DEFAULT_RESTART_BOUND_CAPS.scoreLimit,
+    loopOnlyHorizonMs: opts.freshnessRestartCaps?.loopOnlyHorizonMs ?? DEFAULT_RESTART_BOUND_CAPS.loopOnlyHorizonMs,
+  };
   // W1-T14663: the hold, the score limit and the horizons above are the FALLBACK. Once enough of this daemon's own
   // restart cycles are measured for the kind the next restart will be, `restartBounds` derives them from that cost.
   const measuredCycleRows: Array<Record<string, unknown>> = [];
@@ -5642,9 +5649,19 @@ export async function runDaemon(
   const restartBounds = (): RestartBounds => {
     const handsOff = deps.handoff?.enabled() === true;
     if (boundsMemo?.rows === measuredCycleRows.length && boundsMemo.handsOff === handsOff) return boundsMemo.bounds;
-    const bounds = deriveRestartBounds({ cycles: measuredRestarts(measuredCycleRows), handsOff, fallback: {
+    const bounds = deriveRestartBounds({ cycles: measuredRestarts(measuredCycleRows), handsOff, caps, fallback: {
       minLifetimeMs: freshnessMinLifetimeMs, threshold: freshnessThreshold, stalenessHorizonMs: freshnessStalenessHorizonMs,
       ...(opts.freshnessLoopOnlyHorizonMs === undefined ? {} : { loopOnlyHorizonMs: opts.freshnessLoopOnlyHorizonMs }) } });
+    if (bounds.source === "measured") {
+      // The judge can lift a cap to a fixed value or the reviewer horizon. Loaded row maxima are independent.
+      bounds.minLifetimeMs = Math.min(bounds.minLifetimeMs, caps.minLifetimeMs);
+      bounds.threshold.value = Math.min(bounds.threshold.value, caps.scoreLimit);
+      bounds.stalenessHorizonMs = Math.min(bounds.stalenessHorizonMs, caps.minLifetimeMs);
+      if (bounds.loopOnlyHorizonMs !== undefined) {
+        bounds.loopOnlyHorizonMs = Math.min(bounds.loopOnlyHorizonMs, caps.loopOnlyHorizonMs);
+        bounds.stalenessHorizonMs = Math.min(bounds.stalenessHorizonMs, bounds.loopOnlyHorizonMs);
+      }
+    }
     boundsMemo = { rows: measuredCycleRows.length, handsOff, bounds };
     return bounds;
   };
@@ -7532,12 +7549,14 @@ export async function runDaemon(
     noteBlockedOnLoadedCode(freshness, ledgerRead);
     freshnessOutlook = { weight: decision.weight, staleSinceMs: staleAtMs };
     const expedite = deps.taskExpedite ? pendingExpedite(freshness.changes, deps.taskExpedite) : undefined;
+    const reviewsWaiting = greenHeadsWaitingForReview(nowMs, pollIntervalMs);
+    const reviewsRunning = childWorkCount("review");
     const coalesced = coalesceFreshnessRestart({
       decision, newSha: freshness.newSha, lastAdvanceAtMs: lastAdvanceAtMs!,
       staleSinceMs: staleAtMs, nowMs, window: freshnessQuietWindow, installInputsChanged: changesInstallInputs(freshness.changes),
       threshold: bounds.threshold, ageHorizonMs: decision.horizonMs ?? bounds.stalenessHorizonMs,
       lifetimeStartedAtMs: bootGateStartedAtMs, minLifetimeMs: bounds.minLifetimeMs, stallShare: stall.share,
-      ...(expedite ? { expedite } : {}),
+      ...(expedite ? { expedite } : {}), ...(reviewsWaiting === undefined ? {} : { reviewsWaiting }), reviewsRunning,
     });
     const lifetimeEvidence = {
       lifetime_ms: Math.max(0, nowMs - bootGateStartedAtMs), min_lifetime_ms: bounds.minLifetimeMs,
@@ -7545,7 +7564,10 @@ export async function runDaemon(
       // W1-T14663: where the three bounds came from: the measured restarts, or the fallback and why.
       restart_bounds: bounds.evidence,
       stall_ms: stall.blockedMs, stall_window_ms: stall.windowMs, stall_pressure: decision.stallPressure ?? 0,
-      ...(coalesced.reason === MIN_LIFETIME_HOLD ? { held_by: MIN_LIFETIME_HOLD } : {}),
+      ...(coalesced.reason === MIN_LIFETIME_HOLD ? { held_by: MIN_LIFETIME_HOLD } : coalesced.heldBy ? { held_by: coalesced.heldBy } : {}),
+      // W1-T17764: the queue the idle release was judged on; absent when no reading was current.
+      ...(reviewsWaiting === undefined ? {} : { reviews_waiting: reviewsWaiting }),
+      reviews_running: reviewsRunning,
       // W1-T14360: the expedite fast path names the task and its declared reason on both rows.
       ...(coalesced.expedite
         ? { fast_path: EXPEDITE_RELEASE, expedite_task_id: coalesced.expedite.taskId, expedite_reason: coalesced.expedite.reason }

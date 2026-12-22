@@ -837,6 +837,11 @@ export interface ReviewEvidence {
   /** W1-T11132 arm (b), filled by W1-T11200: per `unit test:` proof file, whether hosted CI concluded `passed` or
    *  `failed` at THIS head. ABSENT (the field, or a file) switches the arm off: a proof that fails stays `executed_fail`. */
   hostedCiFilePassed?: ReadonlyMap<string, "passed" | "failed">;
+  /** W1-T17819: reads that map from hosted CI's job logs. {@link judgeReviewAsync} calls it only once a failed or timed-out
+   *  proof asks for the map, so a review whose proofs pass downloads no log. */
+  readHostedCiFiles?: () => Promise<ReadonlyMap<string, "passed" | "failed"> | undefined>;
+  /** W1-T17819: the fold sets this to learn that the judge asked for a map it does not hold yet. */
+  hostedCiFilesAsked?: () => void;
   /** W1-T11132: the recorded load of a prior `inconclusive_load` review of this head. A failure that reproduces while the
    *  proof starts BELOW it is conclusive (`executed_fail`) rather than load-attributed again. */
   priorInconclusiveLoad1?: number;
@@ -3893,9 +3898,13 @@ function loadRoseDuring(load: ProofLoadRecord | undefined): boolean {
 
 /** Hosted CI must cover every file a named proof can run; a title is never a CI file key. */
 function hostedCiPassedProofFiles(
-  proof: WhitelistedProof, cwd: string, hosted: ReviewEvidence["hostedCiFilePassed"],
+  proof: WhitelistedProof, { cwd, hostedCiFilePassed: hosted, hostedCiFilesAsked }: ProofExecContext,
 ): boolean {
-  if (proof.kind !== "test" || !hosted) return false;
+  if (proof.kind !== "test") return false;
+  if (!hosted) {
+    hostedCiFilesAsked?.();
+    return false;
+  }
   if (!proof.nameFiltered) return hosted.get(proof.label) === "passed";
   const resolution = proof.runner === "vitest"
     ? { status: "resolved" as const, files: vitestNameFilterScope(proof, cwd) }
@@ -4910,6 +4919,8 @@ export interface ProofExecContext {
   /** W1-T11132 — see {@link ReviewEvidence.hostedCiFilePassed}, {@link ReviewEvidence.priorInconclusiveLoad1} and
    *  {@link ReviewEvidence.sampleLoad}. */
   hostedCiFilePassed?: ReadonlyMap<string, "passed" | "failed">;
+  /** See {@link ReviewEvidence.hostedCiFilesAsked}. */
+  hostedCiFilesAsked?: () => void;
   priorInconclusiveLoad1?: number;
   /** W1-T13945: the load1 the prior pending review of this head started this proof at; see rung 3 in {@link judgeCriterion}. */
   priorInconclusiveStartLoad1?: number;
@@ -5590,14 +5601,14 @@ export function judgeCriterion(
             proofSkip = "forward-reference";
             reason = filingForwardReason(reason, whitelisted, filingTarget);
           } else if (
-            hostedCiPassedProofFiles(whitelisted, execCtx.cwd, execCtx.hostedCiFilePassed) &&
+            hostedCiPassedProofFiles(whitelisted, execCtx) &&
             whitelisted.cancellationOnly === true && loadRoseDuring(proofLoad)
           ) {
             // W1-T15302: a run that only TIMED OUT while load and CPU pressure both rose concluded nothing, however low it
             // started; an assertion failure still falls to the arm below.
             inconclusiveUnderLoad(risingLoadTimeoutReason);
           } else if (
-            hostedCiPassedProofFiles(whitelisted, execCtx.cwd, execCtx.hostedCiFilePassed) &&
+            hostedCiPassedProofFiles(whitelisted, execCtx) &&
             // A failure that REPRODUCES with the proof starting below the load the prior review recorded is conclusive.
             !(priorLoad !== undefined && (proofLoad?.start.load1 ?? Infinity) < priorLoad)
           ) {
@@ -5699,7 +5710,7 @@ export function judgeCriterion(
                 `(${cause}); the prior attempt started at load1 ${priorStart} and this one at load1 ${ranAt}, so host load ` +
                 "does not explain it — fix the slow or broken proof";
             } else if (e instanceof ProofPerTestTimeoutError && loadRoseDuring(whitelisted.executionLoad) &&
-              hostedCiPassedProofFiles(whitelisted, execCtx.cwd, execCtx.hostedCiFilePassed)) {
+              hostedCiPassedProofFiles(whitelisted, execCtx)) {
               inconclusiveUnderLoad(`${risingLoadTimeoutReason} (${cause})`);
             } else inconclusiveUnderLoad(`could not complete (${cause})`);
           } else {
@@ -7483,6 +7494,7 @@ export function judgeReview(
         proofFormCorrections: evidence.proofFormCorrections,
         missingExportNotes: evidence.missingExportNotes,
         hostedCiFilePassed: evidence.hostedCiFilePassed,
+        hostedCiFilesAsked: evidence.hostedCiFilesAsked,
         priorInconclusiveLoad1: evidence.priorInconclusiveLoad1,
         sampleLoad: evidence.sampleLoad,
         executionLoadsRecorded: true,
@@ -8029,10 +8041,12 @@ export async function judgeReviewAsync(
     (evidence.execProof ? async (w, cwd) => evidence.execProof!(w, cwd) : execWhitelistedProofAsync), evidence.sampleLoad);
   // The first fold requests head runs. A passing head may request a base run in the next fold.
   // No proof is launched until the existing judge asks for it, preserving filing carve-outs.
-  // W1-T15100: each start-check re-run takes one more pass, so the bound counts them.
-  for (let pass = 0; pass <= criteria.length * 3 + 1 + startRetried.size; pass++) {
+  // W1-T15100: each start-check re-run takes one more pass, so the bound counts them, and W1-T17819's one hosted CI read.
+  let hostedCi = { files: evidence.hostedCiFilePassed, read: evidence.readHostedCiFiles === undefined };
+  for (let pass = 0; pass <= criteria.length * 3 + 1 + startRetried.size + Number(hostedCi.read); pass++) {
     checkAbort();
     folds++;
+    let hostedCiAsked = false;
     const pending = new Map<string, { whitelisted: WhitelistedProof; cwd: string }>();
     const replay: ProofExecutor = (whitelisted, cwd) => {
       const key = keyOf(whitelisted, cwd);
@@ -8056,7 +8070,12 @@ export async function judgeReviewAsync(
       throw new Error("async proof observation pending");
     };
     const verdict = judgeReview(criteria, { ...evidence, execProof: replay, proofFormCorrections, missingExportNotes,
-      sampleLoad: () => ({}) });
+      sampleLoad: () => ({}), hostedCiFilePassed: hostedCi.files, hostedCiFilesAsked: () => { hostedCiAsked = true; } });
+    if (hostedCiAsked && !hostedCi.read) {
+      // W1-T17819: this fold judged a failed proof without hosted CI's word, so read it and fold again.
+      hostedCi = { files: await evidence.readHostedCiFiles!(), read: true };
+      continue;
+    }
     const pendingForms = verdict.criteria.filter(c => c.proof_exec === "executed_fail" && !proofFormCorrections.has(c.proof));
     if (pending.size === 0 && pendingForms.length === 0) {
       await basePriming;
@@ -12364,6 +12383,9 @@ export const INSTRUMENT_SURFACE_EXCLUSIONS: Readonly<Record<string, string>> = {
   "scripts/clock-sweep-aggregate.mjs": "clock-drift ops tool for clock-sweep.yml, not a quality gate",
   "scripts/clock-sweep-deliver.mjs": "clock-drift ops tool for clock-sweep.yml, not a quality gate",
   "scripts/clock-sweep.mjs": "clock-drift ops tool for clock-sweep.yml, not a quality gate",
+  "scripts/pool-leak-search.mjs":
+    "VERIFIED NON-INSTRUMENT (W1-T17701) — names the file that leaks in a pool whose ci-shard already passed. Only " +
+    "pool-leak-search.yml runs it, after main's CI has completed, and it gates nothing.",
   "scripts/flake-retry-aggregate.mjs":
     "VERIFIED NON-INSTRUMENT (W1-T2904) — reads scripts/test-with-retry.mjs's own FLAKE-RETRY lines and " +
     "prints a per-test count. The only ci.yml job that runs it is flake-retry-aggregate, registered " +
