@@ -3244,6 +3244,31 @@ default path ⇒ **imessage-local reference adapter** (WS-1) · **G-16** first p
 onboarding = **Setup Agent** (WS-4) · **G-17** **Tier Invariant** — the main agent always rides a
 higher-thinking mount than the coding agents; relative, config-validated, flywheel-constrained (§9).
 
+### W1-T17033 acceptance criteria
+
+**A light pass that is still running names the pull request and the step it waits on, so two stuck passes that hold every slot can be traced to a cause.**
+The four claims and proofs below are preserved verbatim in the W1-T17033 record in
+[`plan/tasks.yaml`](plan/tasks.yaml), recovered from the
+[pinned catalog acceptance](https://github.com/craigoley/remudero-ops/blob/418220b29f88c0b0c55884ab2e83ef4f8ba3c189/plan/tasks.d/W1-T17033-a-light-pass-that-is-still-running-names-what-it-waits-on.yaml)
+and corroborated by the Acceptance block of [merged PR #22776](https://github.com/craigoley/remudero/pull/22776).
+That PR merged as `60ad9904037d012d94b83c1559d7e30925ee79a4` on 2026-12-18.
+References to `origin/main` inside these historical claims mean the original implementation's
+baseline. All four proofs resolve in
+[`test/daemon/a-light-pass-that-is-still-running-names-what-it-waits-on.test.ts`](test/daemon/a-light-pass-that-is-still-running-names-what-it-waits-on.test.ts):
+
+1. When every light-pass slot is taken, the daemon.sweep_light.held row lists each running pass with its launcher, its age, and the pull request and step it last entered. On origin/main the row lists launchers only
+   - `grep: W1-T17033 criterion 1: in test/daemon/a-light-pass-that-is-still-running-names-what-it-waits-on.test.ts`
+   - Three tests cover full-slot rows, bounded unsettled-PR lists with overflow counts, and a ticker pass sharing the slots with a lingering clock pass.
+2. The row written while the ticker's own pass is still running carries the same fields, so a single stuck pass is named too
+   - `grep: W1-T17033 criterion 2: in test/daemon/a-light-pass-that-is-still-running-names-what-it-waits-on.test.ts`
+   - One test covers the ticker's own running pass.
+3. A pass driven through the real light-pass entry whose GitHub read, merge call or wait on another plan merge never settles is named with that step and that pull request
+   - `grep: W1-T17033 criterion 3: in test/daemon/a-light-pass-that-is-still-running-names-what-it-waits-on.test.ts`
+   - Two tests cover an unsettled GitHub read through the production retirement guard, and an unsettled merge with another plan PR waiting its turn.
+4. invariant:naming-changes-no-pass — the slot count, which passes start, when they are held, and what each does to a pull request are as on origin/main, and a progress callback that throws ends no pass
+   - `grep: W1-T17033 criterion 4: in test/daemon/a-light-pass-that-is-still-running-names-what-it-waits-on.test.ts`
+   - Guard (`kind: guard` in the recovered acceptance): two tests cover throwing progress callbacks with unchanged PR outcomes, and the two-slot limit with a freed slot admitting the next pass.
+
 ## Banked queue
 
 - record-location W1-T16831 (W1-T17403): the follow-up of run `W1-T16831-1797468046094` requested the authoritative record at head `c4a296e829c46261b2eacd28c0267bdd910e0905`. The supplied ledger extract's rows 188 (`report.followups`) and 423 (`followup.harvested`) carry that request; its 452 rows end at 2026-12-18T22:49:55.931Z, with two unread archives reported, so it is bounded context rather than a complete host history.
