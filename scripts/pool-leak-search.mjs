@@ -51,6 +51,9 @@ export function poolProbeArgs(manifest) {
 /** One sentence on what the search found, for the run's annotation and step summary. */
 export function describeFinding(label, finding, failed = []) {
   if (finding.stopped) return `${label}: the search stopped early; the leak lies among ${finding.narrowed.length} file(s): ${finding.narrowed.join(" ")}`;
+  if (finding.leaker === null && finding.victim !== null) {
+    return `${label}: ${finding.victim} fails in the shared pool and no single file breaks it; look for a time it fixes when it loads, or for state that several files change`;
+  }
   if (finding.leaker === null) {
     const seen = failed.length > 0 ? ` (failed in the shard: ${failed.join(" ")})` : "";
     return `${label}: the pool failure did not reproduce, so no leaking file is named${seen}`;

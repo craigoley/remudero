@@ -5,7 +5,7 @@
  * as long as the shard's own run had, on a slower machine, and was killed as hung.
  *
  * Pinned here: the search follows a file that failed in the shard, wherever its leaker sits in the pool, and names
- * nobody when that file does not fail again.
+ * nobody when that file does not fail again or when no single file breaks it.
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
@@ -52,7 +52,7 @@ test("W1-T17916 criterion 1: the search names the file that breaks the shard's f
   const runs: string[][] = [];
   const found = searchLeak(POOLED, { poolMs: 60_000, failed: [at(150)], log: quiet, run: runner([[at(37), at(150)]], runs) });
   assert.deepEqual(found, { leaker: at(37), victim: at(150) });
-  assert.ok(runs.length <= Math.ceil(Math.log2(POOLED.length)) + 2, `${runs.length} probes`);
+  assert.ok(runs.length <= Math.ceil(Math.log2(POOLED.length)) + 3, `${runs.length} probes`);
   for (const files of runs) assert.deepEqual(files, POOLED.filter((file) => files.includes(file)), "a probe keeps the pool's order");
 
   // A pooled run loads every file before its first test, so a later file can break an earlier one.
@@ -146,4 +146,17 @@ test("W1-T17916 criterion 5: a real pooled run names its failing files, and the 
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("W1-T17916 criterion 7: a test that fails only in a long run is reported on its own, and no other file is blamed", () => {
+  // The case on main: a grant that expires 60 s after its file loads, in a pool that reaches its test minutes later.
+  const late = at(150);
+  const longRun: Run = (files, { onVerdict }) => {
+    const failedFiles = files.length > 80 && files.includes(late) ? [late] : [];
+    onVerdict?.({ failedFiles, tests: files.length });
+    return failedFiles.length;
+  };
+  const found = searchLeak(POOLED, { poolMs: 60_000, failed: [late], log: quiet, run: longRun });
+  assert.deepEqual(found, { leaker: null, victim: late });
+  assert.match(describeFinding("ci-shard 4/8", found), /f150\.test\.ts fails in the shared pool and no single file breaks it/);
 });

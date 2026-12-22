@@ -282,7 +282,8 @@ const HUNG_PROBE_FACTOR = 2;
  *
  * The first probe runs the whole pool here and picks the first suspect that fails again. A pooled run loads every
  * file before it runs a test, so the leaker may come after its victim: the search halves all the other files, in
- * the pool's order, and keeps the victim in its own place.
+ * the pool's order, and keeps the victim in its own place. A victim that no single file breaks is returned with no
+ * leaker.
  */
 export function locateLeaker(pooled, suspects, probe) {
   const nobody = { leaker: null, victim: null };
@@ -314,7 +315,12 @@ export function locateLeaker(pooled, suspects, probe) {
     if (failsHere) high = mid;
     else low = mid + 1;
   }
-  return { leaker: others[high - 1], victim };
+  // The halving proves only that the victim fails in a run this long. A test that is late, or that needs several other
+  // files, lands on an arbitrary file, so the pair must fail on its own before that file is named.
+  const leaker = others[high - 1];
+  const pair = probe(pooled.filter((file) => file === leaker || file === victim));
+  if (pair === null || (pair.status !== 0 && !pair.finished)) return { ...nobody, stopped: true, narrowed: withFirst(high) };
+  return { leaker: pair.failedFiles.includes(victim) ? leaker : null, victim };
 }
 
 /**
