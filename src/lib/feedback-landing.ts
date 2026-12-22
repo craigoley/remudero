@@ -33,6 +33,7 @@ import { budgetedSpawn, killBudgetLeftovers } from "./in-tree-budget.js";
 import { releaseTaskIdReservationAsync, type ReservationReleaseOutcome } from "./task-id-release.js";
 import { reservationHolderBranch, taskIdReservationRef } from "./task-id-reservation.js";
 import { loadPlanFromYaml } from "./plan.js";
+import { readFileIfExists } from "./fs-race-safe.js";
 import { planDestinationRepository, type PlanDestination, type PlanDestinationRepository, type PlanDestinationRepositoryRead } from "./plan-destination.js";
 import { PLAN_RECONCILE_LANDING_RECORD_LIMIT, planReconcilePrBody, planReconcileProofFor, planReconcileStatusCountProof } from "./plan-reconcile-batch.js";
 import { reconcileShardStatus, requeueShardStatusText } from "./plan-reconcile.js";
@@ -194,6 +195,8 @@ export interface LandFeedbackOpts {
   planPrPreflight?: (commitSha: string, pr: { title: string; body: string }) => PlanPrPreflightResult;
   /** W1-T5460: daemon state root. Set, a status write QUEUES there and `landFeedback` lands nothing; {@link sweepFeedbackLanding} lands it. */
   stateRoot?: string;
+  /** W1-T17973: {@link feedbackRecordDigest} of the record a queued write was decided from; the sweep lands it on nothing newer. */
+  basis?: string;
   /** W1-T12203: a landing into the plan destination leaves out each file its gate's leak scan refuses. */
   screenForDestinationGate?: boolean;
   /** W1-T12201: the answer of `resolvePlanDestination("decision", ...)`. Only the decision writers read it. */
@@ -1430,8 +1433,10 @@ function* landPendingSteps(root: string, landing: LandingKind | DeferredLandingK
   const queueRoot = opts.drainQueue ? opts.stateRoot : undefined;
   let keptForCheckout = queueRoot === undefined ? undefined : 0;
   let checkoutFollow: CheckoutFollow | undefined;
+  const setAside: FeedbackRefusal[] = [];
   const withAcknowledgement = (result: LandFeedbackResult): LandFeedbackResult => ({
     ...result,
+    ...(setAside.length === 0 ? {} : { refused: [...setAside, ...(result.refused ?? [])] }),
     ...(keptForCheckout === undefined ? {} : { keptForCheckout }),
     ...(checkoutFollow === undefined ? {} : { checkoutFollow }),
     ...(acknowledgement && opts.reportAcknowledgement ? { acknowledgement } : {}),
@@ -1455,7 +1460,7 @@ function* landPendingSteps(root: string, landing: LandingKind | DeferredLandingK
     acknowledgement = yield* acknowledgeLandedQueueCopies(root, kind, net);
     // W1-T16839: after the copies main already holds are gone, so none of them blocks the move.
     if (opts.followMain) checkoutFollow = yield* followOriginMain(net);
-    if (queueRoot) keptForCheckout = yield* acknowledgeLandedFeedbackQueue(opts.servedRoot ?? root, queueRoot, net, opts.queueScope);
+    if (queueRoot) keptForCheckout = yield* acknowledgeLandedFeedbackQueue(opts.servedRoot ?? root, queueRoot, net, opts.queueScope, setAside);
 
     // W1-T3561: new blobs stage, identical blobs skip; changed feedback records use the shared
     // §7B merge predicate and report backward-copy refusals. Other paths retain byte inequality.
@@ -1500,6 +1505,9 @@ function* landPendingSteps(root: string, landing: LandingKind | DeferredLandingK
           if (!(yield* hasFeedbackLineage(net, remoteSha))) remoteSha = mainSha;
         }
         if (remoteSha !== null && isFeedbackRecordPath(kind, rel)) {
+          // Main can move between the acknowledgement above and a rebuild of this tree.
+          const moved = mainSha === null ? undefined : yield* movedSinceDecided(net, rel, abs);
+          if (moved !== undefined) { refused.push({ path: rel, reason: moved }); continue; }
           const decision = yield* decideFeedbackStage(net, remoteSha, readFileSync(abs, "utf8"));
           if (decision.kind === "refuse") {
             refused.push({ path: rel, reason: decision.reason });
@@ -2326,7 +2334,7 @@ export function landFeedbackStatusContent(
   content: string,
   opts: LandFeedbackOpts = {},
 ): LandFeedbackResult {
-  if (opts.stateRoot !== undefined) return queueFeedbackLanding(opts.stateRoot, relPath, content);
+  if (opts.stateRoot !== undefined) return queueFeedbackLanding(opts.stateRoot, relPath, content, opts.basis);
   const git = opts.git ?? defaultGit(root);
   return landContent(root, landingKind(FEEDBACK_LANDING_KIND, root, opts, git), [{ relPath, content }], { ...opts, git });
 }
@@ -2338,7 +2346,7 @@ export function landFeedbackStatusContentAsync(
   content: string,
   opts: LandFeedbackAsyncOpts = {},
 ): Promise<LandFeedbackResult> {
-  if (opts.stateRoot !== undefined) return Promise.resolve(queueFeedbackLanding(opts.stateRoot, relPath, content));
+  if (opts.stateRoot !== undefined) return Promise.resolve(queueFeedbackLanding(opts.stateRoot, relPath, content, opts.basis));
   const { planPrPreflight: _preflight, ...kindOpts } = opts;
   return landContentAsync(root, (net) => landingKindSteps(FEEDBACK_LANDING_KIND, root, kindOpts, net), [{ relPath, content }], opts);
 }
@@ -2349,13 +2357,50 @@ function feedbackPendingRoot(stateRoot: string): string {
   return join(stateRoot, FEEDBACK_PENDING_REL_DIR);
 }
 
+/** W1-T17973: what names one version of a feedback record, whether it was read from a file or from git. */
+export function feedbackRecordDigest(content: string): string {
+  return createHash("sha256").update(content.trimEnd()).digest("hex");
+}
+
+/** W1-T17973: beside a queued record: the version it was decided from. `saved` ties it to those queued bytes, so a later
+ *  write of the same record (a console answer) is never judged by an earlier write's basis. */
+const basisPath = (abs: string): string => `${abs}.basis.json`;
+
+function queuedFeedbackBasis(abs: string): string | undefined {
+  const text = readFileIfExists(basisPath(abs));
+  if (text === undefined) return undefined;
+  const { saved, basis } = JSON.parse(text) as { saved: string; basis: string };
+  return saved === feedbackRecordDigest(readFileSync(abs, "utf8")) ? basis : undefined;
+}
+
+/** W1-T17973: why a queued record may not land: main's copy is neither the version it was decided from nor the record itself. */
+function* movedSinceDecided(net: LandingNet, rel: string, abs: string): Generator<LandingAsk, string | undefined, AskReply> {
+  const basis = queuedFeedbackBasis(abs);
+  if (basis === undefined) return undefined;
+  const onMain = feedbackRecordDigest(yield* net.git(["show", `origin/main:${rel}`]));
+  return onMain === basis || onMain === feedbackRecordDigest(readFileSync(abs, "utf8")) ? undefined
+    : "the record on main changed after this result was decided, so the saved result does not land";
+}
+
+/** W1-T17973: drop a queued record that its own writer has since landed. Newer bytes at the path belong to another writer. */
+export function releaseQueuedFeedback(stateRoot: string, relPath: string, content: string): void {
+  const abs = join(feedbackPendingRoot(stateRoot), relPath);
+  if (readFileIfExists(abs) !== content) return;
+  rmSync(abs, { force: true });
+  rmSync(basisPath(abs), { force: true });
+}
+
 /** W1-T5460: the request path's landing — the bytes, staged atomically outside the checkout. */
-function queueFeedbackLanding(stateRoot: string, relPath: string, content: string): LandFeedbackResult {
+function queueFeedbackLanding(stateRoot: string, relPath: string, content: string, basis?: string): LandFeedbackResult {
   if (!QUEUED_FEEDBACK_RECORD.test(relPath)) return { landed: false, files: [], error: `refusing to queue ${relPath}: not a ${FEEDBACK_REL_DIR}/<id>.yaml record` };
   const abs = join(feedbackPendingRoot(stateRoot), relPath);
   const staging = `${abs}.${process.pid}.tmp`;
   try {
     mkdirSync(dirname(abs), { recursive: true });
+    if (basis !== undefined) {
+      writeFileSync(staging, JSON.stringify({ saved: feedbackRecordDigest(content), basis }), "utf8");
+      renameSync(staging, basisPath(abs));
+    }
     writeFileSync(staging, content, "utf8");
     renameSync(staging, abs);
     return { landed: false, files: [], queued: [relPath] };
@@ -2473,16 +2518,25 @@ function firstLine(e: unknown): string {
 
 /** Drop a landed queued record only once the served checkout holds the upstream bytes. */
 function* acknowledgeLandedFeedbackQueue(
-  root: string, stateRoot: string, net: LandingNet, scope: ReadonlySet<string> | undefined,
+  root: string, stateRoot: string, net: LandingNet, scope: ReadonlySet<string> | undefined, setAside: FeedbackRefusal[],
 ): Generator<LandingAsk, number, AskReply> {
   let keptForCheckout = 0;
   for (const [rel, abs] of queuedFeedbackSources(stateRoot, scope)) {
     try {
+      const moved = yield* movedSinceDecided(net, rel, abs);
+      if (moved !== undefined) {
+        // W1-T17973: kept for a person under a name the queue does not list; readers stop showing it over main's record.
+        renameSync(abs, `${abs}.superseded`);
+        rmSync(basisPath(abs), { force: true });
+        setAside.push({ path: rel, reason: moved });
+        continue;
+      }
       const remoteSha = (yield* net.git(["rev-parse", `origin/main:${rel}`])).trim();
       if ((yield* decideFeedbackStage(net, remoteSha, readFileSync(abs, "utf8"))).kind !== "keep-upstream") continue;
       keptForCheckout++;
       if ((yield* net.git(["hash-object", join(root, rel)])).trim() !== remoteSha) continue;
       unlinkSync(abs);
+      rmSync(basisPath(abs), { force: true });
       keptForCheckout--;
     } catch {
       // Unproved upstream or checkout bytes never authorize discarding the queued record.

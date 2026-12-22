@@ -171,6 +171,9 @@ async function proposeFrom(scenario: Scenario) {
     mkdirSync(join(target, ".remudero"));
     cpSync(join(REPO_ROOT, ".remudero", "mounts.yaml"), join(target, ".remudero", "mounts.yaml"));
     writeFileSync(join(target, "plan", "tasks.yaml"), SEED_PLAN);
+    // The filed task changes a module the target already has, so its filing owes no call-site proof.
+    mkdirSync(join(target, "src"), { recursive: true });
+    writeFileSync(join(target, "src", "retry.ts"), "export const retries = Infinity;\n");
     writeFileSync(join(target, "MASTER-PLAN.md"), "# Target plan\n"); // planCommand stages plan/ and MASTER-PLAN.md
     git(target, "add", "-A");
     git(target, "commit", "-qm", "seed the target plan");
@@ -211,7 +214,7 @@ async function proposeFrom(scenario: Scenario) {
       rule15.architect = await runScript(inspect, "rule15-precheck.mjs", ["--base", "origin/main"]);
       git(inspect, "checkout", "-q", "-b", "worker-edits-its-own-criteria", "origin/main");
       writeFileSync(join(inspect, "plan", "tasks.yaml"), `${SEED_PLAN}  acceptance:\n    - claim: the seeded task is done\n      proof: "grep: seeded in plan/tasks.yaml"\n`);
-      mkdirSync(join(inspect, "src"));
+      mkdirSync(join(inspect, "src"), { recursive: true });
       writeFileSync(join(inspect, "src", "retry.ts"), "export const retries = 3;\n");
       git(inspect, "add", "-A");
       git(inspect, "commit", "-qm", "worker edit");
