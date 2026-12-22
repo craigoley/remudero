@@ -158,8 +158,8 @@ test("W1-T4102, W1-T12532 criterion 2, W1-T13293 criterion 1: serve is launched 
   const build = recycle(HOST_MIB).args;
   assert.ok(shares(serveArgs) >= shares(build), `serve ${shares(serveArgs)} is never below a build daemon ${shares(build)}`);
   assert.ok(shares(serveArgs) >= shares(build), "serve's weight is never below a build daemon's");
-  assert.equal(shares(serveArgs), 4096, "W1-T13293 criterion 1: by default serve's weight is 4096, 8x a build daemon's 512");
-  assert.equal(shares(build), 512);
+  assert.equal(shares(serveArgs), 4096, "W1-T13293 criterion 1: by default serve's weight is 4096");
+  assert.equal(shares(build), 2800, "W1-T17897: core's own share, under serve's");
 });
 
 test("W1-T12532 criterion 3: an operator-set RMD_SERVE_CPU_SHARES still sets serve's --cpu-shares", () => {
@@ -263,7 +263,7 @@ test("operator ruling 2026-10-19: the rollback lever — emptied ruled values ad
   // W1-T17097: the heap ceiling is not a ruled flag, so the lever leaves it and nothing else.
   assert.match(r.stdout, /^serve=--cpu-shares=4096 --memory=7680m --memory-swap=9728m -e NODE_OPTIONS=--max-old-space-size=3072$/m, "no ruled flag, no glibc -e");
   assert.match(r.stdout, /^note=serve: cpu-shares 4096, no memory\.low, NODE_OPTIONS --max-old-space-size=3072, GLIBC_TUNABLES none/m);
-  assert.match(r.stdout, /^build=--cpu-shares=512$/m);
+  assert.match(r.stdout, /^build=--cpu-shares=2800$/m);
 });
 
 test("operator ruling 2026-10-19: every build daemon launch carries the glibc malloc tuning", () => {
@@ -293,8 +293,8 @@ test("W1-T4102: every build daemon is launched with a memory ceiling that leaves
   const ceiling = CORE_KEPT_MIB; // an overcommitted host: core keeps its own peak, here its floor (W1-T11130)
   assert.ok(args.includes(`--memory=${ceiling}m`), `ceiling = core's own peak, the formula being below it:\n${args.join(" ")}`);
   assert.ok(args.includes(`--memory-swap=${ceiling + 4096}m`), "swap is bounded, so the container pages its own memory");
-  assert.ok(args.includes("--cpu-shares=512"));
-  assert.match(output, /resource policy — build: cpu-shares 512; memory ceiling/);
+  assert.ok(args.includes("--cpu-shares=2800"));
+  assert.match(output, /resource policy — build: cpu-shares 2800; memory ceiling/);
 });
 
 test("W1-T4102: the resource policy derives its ceiling from the host's memory and prints its inputs", () => {
@@ -305,7 +305,7 @@ test("W1-T4102: the resource policy derives its ceiling from the host's memory a
 
   const unreadable = recycle(undefined);
   assert.ok(!unreadable.args.some((a) => a.startsWith("--memory=")), "no guessed ceiling when the host's memory is unknown");
-  assert.ok(unreadable.args.includes("--cpu-shares=512"), "the CPU weight still applies");
+  assert.ok(unreadable.args.includes("--cpu-shares=2800"), "the CPU weight still applies");
   assert.match(unreadable.output, /NO memory ceiling — host MemTotal unreadable/);
 
   // A host far too small for the floors is overcommitted: core keeps its own peak (its floor, nothing being
