@@ -57,9 +57,12 @@ test("W1-T17923 criterion 1: a file in a shared process does not read the state 
 });
 
 test("W1-T17923 criterion 2: state set by a file's first test is still there for its second", () => {
-  const keeps = `${LEAVES}test("still reads it", () => { assert.equal(greenHeadsWaitingForReview(1_000, 60_000), 0); });\n`;
-  const { status, output } = pooled({ "a.test.mts": keeps });
+  const keeps = `${WAITING}test("starts clean, then sets it", () => { assert.equal(greenHeadsWaitingForReview(1_000, 60_000), undefined);
+  recordChildAdmissionReading(1_000, [], []); });
+test("still reads it", () => { assert.equal(greenHeadsWaitingForReview(1_000, 60_000), 0); });\n`;
+  const { status, output } = pooled({ "a.test.mts": LEAVES, "b.test.mts": keeps });
   assert.equal(status, 0, output);
+  assert.match(output, /# pass 3/);
 });
 
 test("W1-T17923 criterion 3: a pool of files that load without tsx runs as before, and every listed reset exists", async () => {
