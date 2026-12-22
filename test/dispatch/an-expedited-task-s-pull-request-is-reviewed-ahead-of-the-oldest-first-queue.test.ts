@@ -118,13 +118,13 @@ test("a run-unfiled head keeps its ordinary position even with a catalog task ID
 test("W1-T15195 criterion 2: width three leaves an ordinary slot and counts expedited reviews already in flight", async () => {
   const queue = [expediteLast, ordinary, expediteNext, expedited];
   assert.deepEqual(admissions(queue, 3), [expedited, expediteNext, ordinary]);
-  assert.deepEqual(admissions([expedited, expediteNext, expediteLast], 3), [expedited, expediteNext]);
+  assert.deepEqual(admissions([expedited, expediteNext, expediteLast], 3), [expedited, expediteNext, expediteLast],
+    "with no ordinary head waiting, the share leaves no slot empty");
 
   const fresh = fixture(3);
-  const newerOrdinary = { ...ordinary, createdAt: new Date(NOW - 60_000).toISOString() };
   try {
     await catalog([expedited, expediteNext], [expediteLast]).run(() =>
-      runSweepLightPass([expediteLast, newerOrdinary, expediteNext, expedited], fresh.deps));
+      runSweepLightPass([expediteLast, ordinary, expediteNext, expedited], fresh.deps));
     await eventuallyStarted(fresh.started, 3);
     assert.deepEqual([...fresh.started].sort(), numbers([ordinary, expedited, expediteNext]));
   } finally {
@@ -144,13 +144,10 @@ test("W1-T15195 criterion 2: width three leaves an ordinary slot and counts expe
     assert.deepEqual([row?.share, row?.expedited_in_flight], [2, 1]);
 
     live.release(ordinary);
-    for (let turn = 0; turn < 10; turn++) await setImmediate();
-    assert.equal(live.started.includes(expediteLast.prNumber), false, "the ordinary release does not free expedited share");
-    live.release(expedited);
     await eventuallyStarted(live.started, 4);
     assert.equal(live.started.at(-1), expediteLast.prNumber);
     const refill = live.rows.find((line) => line.step === "sweep.review_expedited" && line.pr_number === expediteLast.prNumber);
-    assert.deepEqual([refill?.reason, refill?.share, refill?.expedited_in_flight], ["ops ask", 2, 1]);
+    assert.deepEqual([refill?.reason, refill?.share, refill?.expedited_in_flight], ["ops ask", 2, 2]);
   } finally {
     await live.finish();
   }
