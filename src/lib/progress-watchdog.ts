@@ -35,10 +35,12 @@ export type ProgressWatchdogVerdictAction = ProgressWatchdogAction | typeof REST
 /** bound kind: calibrated — a restart request with no newer generation boot this long after it is recycled
  *  (the shard's starting value; a request consumed mid full pass exits when that pass settles). */
 export const RESTART_REQUEST_GRACE_MS = 15 * 60_000;
+/** W1-T17910: the rows of a parked daemon, whose supervisor writes a pulse every five minutes in place of a loop. */
+export const PARKED_STEPS: readonly string[] = ["daemon.idle_starved.enter", "daemon.idle_starved.pulse"];
 /** Steps the verb must read from the ledger union to feed the verdict. */
 export const PROGRESS_WATCHDOG_READ_STEPS: readonly string[] =
   [...PROGRESS_STEPS, "daemon.paths", "daemon.boot", "daemon.freshness_exit", "daemon.stop", "daemon.pause",
-    ...PASS_MARKER_STEPS, LOOP_RESUME_STEP, RESTART_REQUESTED_STEP];
+    ...PASS_MARKER_STEPS, ...PARKED_STEPS, LOOP_RESUME_STEP, RESTART_REQUESTED_STEP];
 
 /** bound kind: calibrated — W1-T12161: allow five minutes for the entrypoint to restart after a freshness exit. */
 export const FRESHNESS_EXIT_GRACE_MS = 5 * 60_000;
@@ -402,6 +404,11 @@ export function decideProgressWatchdog(input: ProgressWatchdogInput): ProgressWa
   if (openPrCount === undefined) return verdict("UNKNOWN", "none", "the open-PR count is unknown (no sweep.pass row with an enumerated count)");
   const counted = openPrCountSource ? ` (count: ${openPrCountSource})` : "";
   if (openPrCount === 0) return verdict("IDLE", "none", `no open PRs${counted}, so no progress is owed`);
+  // The last pass can have counted a PR that merged before the park, so a parked daemon is judged by its supervisor's pulse.
+  // A wake writes a newer daemon row, and a pulse older than the diagnose bound vouches for nothing.
+  if (newestDaemon && PARKED_STEPS.includes(newestDaemon.step) && nowMs - newestDaemon.ms <= STALL_DIAGNOSE_AFTER_MS) {
+    return verdict("IDLE", "none", `the daemon is parked and its supervisor pulsed at ${fixedClock(newestDaemon.ms).iso()}, so no progress is owed`);
+  }
   if (generationBootMs !== null) {
     // Bounded startup allowance: the existing STALL_* bounds, run from this generation's own boot.
     const bootAgeMs = Math.max(0, nowMs - generationBootMs);
