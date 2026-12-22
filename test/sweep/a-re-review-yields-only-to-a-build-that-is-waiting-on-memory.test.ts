@@ -145,8 +145,8 @@ async function buildLane(t: TestContext, startMs: number, tasks: readonly string
 
 let nextPr = 95_400;
 
-/** A passed head, judged ninety minutes before `base`, whose verdict the sweep's own reviewer-code requeue withdrew at `base`. */
-function passedHead() {
+/** A failed head, judged ninety minutes before `base`, whose verdict the sweep's own reviewer-code requeue withdrew at `base`. */
+function failedHead() {
   const prNumber = nextPr++;
   const prUrl = `https://github.com/${OWNER}/${REPO}/pull/${prNumber}`;
   const taskId = `W1-T${prNumber}`;
@@ -158,7 +158,7 @@ function passedHead() {
   const base = Date.now();
   const iso = (ms: number) => new Date(ms).toISOString();
   gh.addRoute({ when: `commits/${headSha}/status`, stdout: JSON.stringify({ sha: headSha, statuses: [
-    { context: "remudero-review", state: "success", description: "remudero-review: PASS" }] }) + "\n" });
+    { context: "remudero-review", state: "failure", description: "remudero-review: FAIL" }] }) + "\n" });
   gh.addRoute({ when: `pulls/${prNumber}`, stdout: JSON.stringify({ state: "open", merged: false, head: { sha: headSha } }) + "\n" });
   const judged = judgeReview([{ claim: "the change works", proof: "grep: t17054 in src/x.ts" }], {
     diff: "diff --git a/src/x.ts b/src/x.ts\n+t17054\n", report: "the change works.", headCheckoutDir: "/head", execProof: () => "pass" });
@@ -168,11 +168,11 @@ function passedHead() {
   const verdictAt = base - 90 * MINUTE_MS;
   write({ ts: iso(verdictAt - 5 * MINUTE_MS), run_id: firstRun, step: "review.pending_posted", owner_pid: process.pid,
     owner_started_at: iso(verdictAt - 5 * MINUTE_MS), head_hold: true });
-  write({ ts: iso(verdictAt), run_id: firstRun, step: "review.posted", state: "success", reviewer_code_sha: CODE, reviewer_outcome: "success",
-    decision_verdict: { ...judged, state: "success" } });
+  write({ ts: iso(verdictAt), run_id: firstRun, step: "review.posted", state: "failure", reviewer_code_sha: CODE, reviewer_outcome: "failure",
+    decision_verdict: { ...judged, state: "failure" } });
   const view: OpenPrView = {
-    prNumber, prUrl, taskId, headSha, reviewInputDigest, reviewState: "success", reviewedHeadSha: headSha, checksState: "green",
-    reviewVerdictPostedAt: iso(verdictAt), unmetCriteria: [], priorStrikes: 0, autoMergeArmed: true,
+    prNumber, prUrl, taskId, headSha, reviewInputDigest, reviewState: "failure", reviewedHeadSha: headSha, checksState: "green",
+    reviewVerdictPostedAt: iso(verdictAt), unmetCriteria: [{ claim: "the change works", proof: "grep: t in src/x.ts", met: false, reason: "not shown", proof_exec: "executed_fail" }], priorStrikes: 0, autoMergeArmed: true,
     headRefName: `run-${taskId}-1797356075613`, createdAt: iso(base - 200 * MINUTE_MS), lastActivityAt: iso(verdictAt),
   };
   const started: number[] = [];
@@ -215,7 +215,7 @@ function passedHead() {
       assert.equal(claim.run_id, DAEMON);
       assert.match(String(rows("sweep.disposed").at(-1)?.stand_down_reason), /gh budget at or below the stand-down floor/,
         "the admitted review stood down after its pending was posted");
-      return { ...view, reviewState: "pending", reviewPendingSince: String(claim.ts), reviewVerdictPostedAt: String(claim.ts),
+      return { ...view, reviewState: "pending", unmetCriteria: [], reviewPendingSince: String(claim.ts), reviewVerdictPostedAt: String(claim.ts),
         reviewPendingOwnerRunId: DAEMON, reviewPendingStatusRunId: DAEMON };
     },
     /** The newest pass's audit row, and the newest disposition of this head. */
@@ -225,7 +225,7 @@ function passedHead() {
 }
 
 /** A head no review has judged yet. */
-function unjudged(f: ReturnType<typeof passedHead>, createdMsAgo: number): OpenPrView {
+function unjudged(f: ReturnType<typeof failedHead>, createdMsAgo: number): OpenPrView {
   const prNumber = nextPr++;
   return { prNumber, prUrl: `https://github.com/${OWNER}/${REPO}/pull/${prNumber}`, taskId: `W1-T${prNumber}`, headSha: String(prNumber).padEnd(40, "b"),
     reviewInputDigest: `v2:first-${prNumber}`, reviewState: "none", checksState: "green", unmetCriteria: [], priorStrikes: 0, autoMergeArmed: false,
@@ -233,7 +233,7 @@ function unjudged(f: ReturnType<typeof passedHead>, createdMsAgo: number): OpenP
 }
 
 test("W1-T17054 criterion 1: short of memory with no runnable build, the light pass admits a withdrawn head to a free slot", async (t) => {
-  const f = passedHead();
+  const f = failedHead();
   const pending = await f.requeue();
   const lane = await buildLane(t, f.base - 20 * MINUTE_MS, ["A"]);
   await lane.runTo(f.base + 6 * MINUTE_MS);
@@ -246,7 +246,7 @@ test("W1-T17054 criterion 1: short of memory with no runnable build, the light p
 });
 
 test("W1-T17054 criterion 1: short of memory with no runnable build, the full pass admits a withdrawn head to a free slot", async (t) => {
-  const f = passedHead();
+  const f = failedHead();
   const lane = await buildLane(t, f.base - 20 * MINUTE_MS, ["A"]);
   await lane.runTo(f.base);
   await f.full([f.view], f.base);
@@ -257,7 +257,7 @@ test("W1-T17054 criterion 1: short of memory with no runnable build, the full pa
 });
 
 test("W1-T17054 criterion 1: short of memory with no runnable build, a freed lane's refill admits a withdrawn head", async (t) => {
-  const f = passedHead();
+  const f = failedHead();
   const pending = await f.requeue();
   const first = unjudged(f, 900 * MINUTE_MS);
   const lane = await buildLane(t, f.base - 20 * MINUTE_MS, ["A"]);
@@ -306,7 +306,7 @@ const ENDS: ReadonlyArray<[string, (lane: Lane) => Promise<void>]> = [
 ];
 for (const [cause, change] of ENDS) {
   test(`W1-T17054 criterion 1: a head held for a build is admitted once ${cause}`, async (t) => {
-    const f = passedHead();
+    const f = failedHead();
     const pending = await f.requeue();
     const lane = await buildLane(t, f.base - 20 * MINUTE_MS);
     await lane.runTo(f.base + 2 * MINUTE_MS);
@@ -322,7 +322,7 @@ for (const [cause, change] of ENDS) {
 
 test("W1-T17054 criterion 1: a head held for a build is admitted once the daemon cannot read whether a build could start", async (t) => {
   for (const unread of ["openPrCount", "isIndependentFailureBlocked"] as const) {
-    const f = passedHead();
+    const f = failedHead();
     const pending = await f.requeue();
     let board = true;
     const read = (): never => { throw new Error(`${unread} unread`); };
@@ -355,7 +355,7 @@ for (const binding of ["host", "container"] as const) {
     test(`W1-T17054 criterion ${criterion}: the ${name}'s refusal on ${binding} memory ${binding === "host" ? "holds" : "does not hold"} a head that came due later`, async (t) => {
       // Refused at the tick's own gate, then only as the chosen build is about to start.
       for (const refuses of [() => () => true, () => { let asks = 0; return () => asks++ % 2 === 1; }]) {
-        const f = passedHead();
+        const f = failedHead();
         const pending = await f.requeue();
         const lane = await buildLane(t, f.base - 20 * MINUTE_MS, ["A"], refusing(refuses()), []);
         await lane.runTo(f.base + 2 * MINUTE_MS);
@@ -376,7 +376,7 @@ const HOLDS = [
 for (const { name, startsAt, waits } of HOLDS) {
   for (const pass of ["light", "full"] as const) {
     test(`W1-T17054 criterion 2: the ${pass} pass ${waits ? "holds" : "admits"} the head when host memory refused the build ${name}`, async (t) => {
-      const f = passedHead();
+      const f = failedHead();
       const pending = pass === "light" ? await f.requeue() : undefined;
       if (pending === undefined) await f.withdraw();
       const lane = await buildLane(t, f.base + startsAt * MINUTE_MS);
@@ -401,7 +401,7 @@ for (const { name, startsAt, waits } of HOLDS) {
 }
 
 test("W1-T17054 criterion 2: a freed lane's refill holds a head behind a build that has waited longer", async (t) => {
-  const f = passedHead();
+  const f = failedHead();
   const pending = await f.requeue();
   const first = unjudged(f, 900 * MINUTE_MS);
   const last = unjudged(f, -3 * MINUTE_MS); // queued after the held head, so only the hold lets it go first
@@ -419,7 +419,7 @@ test("W1-T17054 criterion 2: a freed lane's refill holds a head behind a build t
 });
 
 test("W1-T17054 criterion 2: a restarted daemon's build has waited since the restart, and the head since its ledger row", async (t) => {
-  const f = passedHead();
+  const f = failedHead();
   const pending = await f.requeue();
   const before = await buildLane(t, f.base - 20 * MINUTE_MS);
   await before.runTo(f.base + 2 * MINUTE_MS);
@@ -436,7 +436,7 @@ test("W1-T17054 criterion 2: a restarted daemon's build has waited since the res
 
 test("W1-T17054 criterion 2: a head due again for an edited body waits from when that input was first eligible", async (t) => {
   for (const [eligibleAt, waits] of [[-10, true], [-30, false]] as const) {
-    const f = passedHead();
+    const f = failedHead();
     const edited: OpenPrView = { ...f.view, reviewInputDigest: `v2:edited-${f.prNumber}`, reviewState: "none" };
     // The row the sweep's own eligibility observation writes for the edited input.
     f.write({ ts: f.iso(f.base + eligibleAt * MINUTE_MS), run_id: DAEMON, step: "sweep.review_eligible", pr_number: f.prNumber,
@@ -451,10 +451,10 @@ test("W1-T17054 criterion 2: a head due again for an edited body waits from when
 });
 
 test("W1-T17054 criterion 3: a held head's light-pass row says it is held for a build, and that time is the fleet's", async (t) => {
-  const f = passedHead();
+  const f = failedHead();
   const pending = await f.requeue();
   // A head that really lost the one slot is requeued before any build waits on memory, so its review is admitted.
-  const g = passedHead();
+  const g = failedHead();
   const loser = await g.requeue();
   const lane = await buildLane(t, f.base - 20 * MINUTE_MS);
   await lane.runTo(f.base + 6 * MINUTE_MS);
@@ -476,7 +476,7 @@ test("W1-T17054 criterion 3: a held head's light-pass row says it is held for a 
 });
 
 test("W1-T17054 criterion 4: a waiting build raises no review width and no build target, and holds no first review", async (t) => {
-  const f = passedHead();
+  const f = failedHead();
   // What origin/main computes for these readings, with or without a build waiting: review width, then build target.
   const MAIN_COMPUTES: ReadonlyArray<[number, number, number]> = [[900, 2, 1], [SHORT_MIB, 3, 1], [ONE_BUILD_MIB, 3, 2], [ROOMY_MIB, 3, 8]];
   const computed = (nowMs: number): Array<[number, number, number]> => MAIN_COMPUTES.map(([mib]) => {

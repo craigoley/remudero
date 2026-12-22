@@ -28,8 +28,14 @@ RMD_SERVE_MEMORY_LIMIT_MIB="${RMD_SERVE_MEMORY_LIMIT_MIB:-}"         # empty = t
 RMD_SITE_MEMORY_LIMIT_MIB="${RMD_SITE_MEMORY_LIMIT_MIB:-}"           # a positive integer = operator override of the site daemon's ceiling
 RMD_SERVE_SWAP_MIB="${RMD_SERVE_SWAP_MIB:-2048}"                     # operator ruling 2026-10-19 (was 1024: 95% full)
 RMD_SERVE_CPUS="${RMD_SERVE_CPUS:-}"                                 # empty = no CPU quota, weight only
-RMD_SERVE_CPU_SHARES="${RMD_SERVE_CPU_SHARES:-4096}"        # W1-T13293: 8x a build daemon (operator ruling 2026-11-17), never lower
-RMD_BUILD_CPU_SHARES="${RMD_BUILD_CPU_SHARES:-512}"
+RMD_SERVE_CPU_SHARES="${RMD_SERVE_CPU_SHARES:-4096}"        # W1-T13293: operator ruling 2026-11-17, never lower
+# W1-T17897: THE CORE FLEET GETS CPU BEFORE THE QUIET ONES (operator ruling 2026-12-22). MEASURED that day: every daemon
+# held 59 of 816 (7%); core waited for a CPU 82% of the time and the six others 5-16%. 2800 is cpu.weight 223 and 232 is
+# 32 (runc 1.3), about 27% and 4% of a full host. The daemons' total and serve's 303 stay as they were. A weight is a
+# share, not a cap: an idle core is still anyone's. An explicit RMD_BUILD_CPU_SHARES still gives every daemon that weight.
+RMD_CORE_CPU_SHARES="${RMD_CORE_CPU_SHARES:-${RMD_BUILD_CPU_SHARES:-2800}}"
+RMD_QUIET_CPU_SHARES="${RMD_QUIET_CPU_SHARES:-${RMD_BUILD_CPU_SHARES:-232}}"
+RMD_BUILD_CPU_SHARES="${RMD_BUILD_CPU_SHARES:-512}" # the operator session's weight is derived from this one
 
 # ── memory.high: A SOFT CEILING SIZED FROM ONE HOST BUDGET (2026-10-09) ─────────────────────────
 # OBSERVED 2026-10-09 on the 15.6 GiB fleet host: three build daemons at memory.max 8.6 GiB + 4 GiB
@@ -571,28 +577,30 @@ resource_policy_serve_args() {
   fi
 }
 
-# A build daemon gets a low CPU weight and a memory ceiling from the shared budget, which leaves
+# A build daemon gets a CPU weight under serve's and a memory ceiling from the shared budget, which leaves
 # room for the other containers' peaks. At the ceiling it swaps its own pages, then the kernel
 # OOM-kills inside THAT container (its largest process, a test runner) — never serve.
 # $1 names the container (default the core daemon): its memory.high is its own share, not a shared one.
 resource_policy_build_args() {
+  local total ceiling container="${1:-remudero-daemon}" shares="${RMD_QUIET_CPU_SHARES}"
+  # NOT RMD_DAEMON_CONTAINER: every quiet fleet's launch sets that to its own name, so each would read as core.
+  if [ "${container}" = "${RMD_CORE_CONTAINER_NAME:-remudero-daemon}" ]; then shares="${RMD_CORE_CPU_SHARES}"; fi
   resource_policy_glibc_args
-  RESOURCE_POLICY_BUILD_ARGS=("--cpu-shares=${RMD_BUILD_CPU_SHARES}" "${RP_GLIBC_ARGS[@]+"${RP_GLIBC_ARGS[@]}"}")
-  local total ceiling container="${1:-remudero-daemon}"
+  RESOURCE_POLICY_BUILD_ARGS=("--cpu-shares=${shares}" "${RP_GLIBC_ARGS[@]+"${RP_GLIBC_ARGS[@]}"}")
   # shellcheck disable=SC2034 # RP_HIGH_POLICY is read by the tuner and the drift check
   RP_HIGH="" RP_HIGH_POLICY="" RP_HIGH_LEARNED=""
   # W1-T15298: the operator override replaces the shared budget for the site daemon alone, as serve's does.
   if [ "${container}" = "${RMD_SITE_CONTAINER_NAME:-remudero-site-daemon}" ] && [[ "${RMD_SITE_MEMORY_LIMIT_MIB}" =~ ^[1-9][0-9]*$ ]]; then
     ceiling="${RMD_SITE_MEMORY_LIMIT_MIB}"
     RESOURCE_POLICY_BUILD_ARGS+=("--memory=${ceiling}m" "--memory-swap=$((ceiling + RMD_BUILD_SWAP_MIB))m")
-    RESOURCE_POLICY_NOTE="build: cpu-shares ${RMD_BUILD_CPU_SHARES}; memory ceiling ${ceiling} MiB (+${RMD_BUILD_SWAP_MIB} MiB swap) from operator override RMD_SITE_MEMORY_LIMIT_MIB=${ceiling}"
+    RESOURCE_POLICY_NOTE="build: cpu-shares ${shares}; memory ceiling ${ceiling} MiB (+${RMD_BUILD_SWAP_MIB} MiB swap) from operator override RMD_SITE_MEMORY_LIMIT_MIB=${ceiling}"
     resource_policy_memory_high "${container}" "${ceiling}"
     [ -n "${RP_HIGH}" ] && RESOURCE_POLICY_BUILD_ARGS+=("$(resource_policy_memory_high_arg "${RP_HIGH}")")
     RESOURCE_POLICY_NOTE="${RESOURCE_POLICY_NOTE}; ${container} ${RP_HIGH_NOTE}"
     return 0
   fi
   if ! total="$(resource_policy_mem_total_mib)" || [ -z "${total}" ]; then
-    RESOURCE_POLICY_NOTE="build: cpu-shares ${RMD_BUILD_CPU_SHARES}; NO memory ceiling — host MemTotal unreadable at ${RMD_MEMINFO_PATH:-/proc/meminfo}"
+    RESOURCE_POLICY_NOTE="build: cpu-shares ${shares}; NO memory ceiling — host MemTotal unreadable at ${RMD_MEMINFO_PATH:-/proc/meminfo}"
     return 0
   fi
   # W1-T11130: this container's memory.max from resource_policy_shared_memory_max: the formula, or today's
@@ -602,7 +610,7 @@ resource_policy_build_args() {
   # is still sized then (it has no memory.max to stay under).
   resource_policy_shared_memory_max "${container}"
   if [ -n "${RP_MAX_UNLIMITED:-}" ]; then
-    RESOURCE_POLICY_NOTE="build: cpu-shares ${RMD_BUILD_CPU_SHARES}; ${RP_MAX_NOTE}"
+    RESOURCE_POLICY_NOTE="build: cpu-shares ${shares}; ${RP_MAX_NOTE}"
     resource_policy_memory_high "${container}" ""
     [ -n "${RP_HIGH}" ] && RESOURCE_POLICY_BUILD_ARGS+=("$(resource_policy_memory_high_arg "${RP_HIGH}")")
     RESOURCE_POLICY_NOTE="${RESOURCE_POLICY_NOTE}; ${container} ${RP_HIGH_NOTE}"
@@ -612,14 +620,14 @@ resource_policy_build_args() {
   local build_floor="${RMD_MIN_BUILD_CEILING_MIB}"
   [ -z "${RP_MAX_OWN:-}" ] || build_floor=1
   if [ "${ceiling}" -lt "${build_floor}" ]; then
-    RESOURCE_POLICY_NOTE="build: cpu-shares ${RMD_BUILD_CPU_SHARES}; NO memory ceiling — ${RP_MAX_NOTE}, under the ${build_floor} MiB floor"
+    RESOURCE_POLICY_NOTE="build: cpu-shares ${shares}; NO memory ceiling — ${RP_MAX_NOTE}, under the ${build_floor} MiB floor"
     resource_policy_memory_high "${container}" ""
     [ -n "${RP_HIGH}" ] && RESOURCE_POLICY_BUILD_ARGS+=("$(resource_policy_memory_high_arg "${RP_HIGH}")")
     RESOURCE_POLICY_NOTE="${RESOURCE_POLICY_NOTE}; ${container} ${RP_HIGH_NOTE}"
     return 0
   fi
   RESOURCE_POLICY_BUILD_ARGS+=("--memory=${ceiling}m" "--memory-swap=$((ceiling + RMD_BUILD_SWAP_MIB))m")
-  RESOURCE_POLICY_NOTE="build: cpu-shares ${RMD_BUILD_CPU_SHARES}; memory ceiling ${ceiling} MiB (+${RMD_BUILD_SWAP_MIB} MiB swap), ${RP_MAX_NOTE}"
+  RESOURCE_POLICY_NOTE="build: cpu-shares ${shares}; memory ceiling ${ceiling} MiB (+${RMD_BUILD_SWAP_MIB} MiB swap), ${RP_MAX_NOTE}"
   resource_policy_memory_high "${container}" "${ceiling}"
   [ -n "${RP_HIGH}" ] && RESOURCE_POLICY_BUILD_ARGS+=("$(resource_policy_memory_high_arg "${RP_HIGH}")")
   RESOURCE_POLICY_NOTE="${RESOURCE_POLICY_NOTE}; ${container} ${RP_HIGH_NOTE}"
