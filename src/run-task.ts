@@ -10316,15 +10316,15 @@ function consoleParityPrOpenGuard(opts: NonNullable<Parameters<typeof runTaskFro
     return { options: opts, host };
   }
 
-  const gate = opts.preopenGate ?? ((cwd: string) => {
+  const gate = opts.preopenGate ?? ((cwd: string, signal?: AbortSignal) => {
     const stateDir = dirname(ledgerPathFor(opts.config ?? loadConfig()));
-    return runPreopenGate(cwd, { history: { stateDir, readRows: () => readPreopenGateRows(stateDir) } });
+    return runPreopenGate(cwd, { history: { stateDir, readRows: () => readPreopenGateRows(stateDir) }, signal });
   });
   let parityRefusal: { cwd: string; detail: string } | undefined;
   const options: typeof opts = {
     ...opts,
-    preopenGate: async cwd => {
-      const result = await gate(cwd);
+    preopenGate: async (cwd, signal) => {
+      const result = await gate(cwd, signal);
       const detail = result.kind === "fail" && result.failedSteps.includes("ci-checks:console-parity")
         ? result.failedDetail?.["ci-checks:console-parity"] : undefined;
       parityRefusal = detail && /^UNMAPPED — neither a console route nor a CLI_ONLY reason /m.test(detail)
