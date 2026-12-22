@@ -3282,7 +3282,9 @@ function* refreshBeforeReviewSteps(ctx: BeforeReviewCtx, deps: ArmDeps<true>): S
   // every proof run again there, and the pass is kept only while the PR's own diff is unchanged (W1-T15392). Asked of every head,
   // each merge to a busy file or to package.json sent every green PR behind it back through CI, 72 times in 7 days.
   // W1-T17850: a head next in line is refreshed here, once, because its PASS would lead to the same refresh and a second slot.
-  const nextInLine = ctx.nextInLine === true && !refreshedNextInLine(deps.ledgerLines?.() ?? [], prUrl);
+  // With no ledger to say whether this pull request had its one refresh, it gets none.
+  const refreshLines = deps.ledgerLines?.();
+  const nextInLine = ctx.nextInLine === true && refreshLines !== undefined && !refreshedNextInLine(refreshLines, prUrl);
   if (correction === undefined && !nextInLine) return reviewed("not-due", "the head is reviewed as it stands; the arm refreshes it after a pass if main changed its files");
   // A refresh while the correction waits for main would need a second one to bring it, so a wait reads no file list.
   const readings = waits ? {} : yield* readOwnFilesOrError(prUrl, deps);
