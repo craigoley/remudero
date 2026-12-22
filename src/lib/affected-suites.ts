@@ -571,14 +571,14 @@ export function recordSelectorEdges(root: string, suite: string, edges: readonly
 /** A call that lists files: a directory read, a glob, or a git child (counted only when it runs `ls-files`). */
 const LISTING_CALL = /\b(readdirSync|readdir|opendirSync|globSync|execFileSync|execFile|spawnSync|spawn|git\w*)\s*\(/g;
 /** A directory of src/ as a literal (`"src"`, `"src/lib/"`, `"src/**\/*.ts"`), and the segments joined after it. */
-const SRC_DIRECTORY = /["'`](src(?:\/[\w-]+)*)\/?(?:\/\*[*/.\w]*)?["'`]((?:\s*,\s*["'][\w-]+["'])*)/g;
+const SRC_DIRECTORY = /["'`](?:\.{1,2}\/)*(src(?:\/[\w-]+)*)\/?(?:\/\*[*/.\w]*)?["'`]((?:\s*,\s*["'][\w-]+["'])*)/g;
 /** What a scratch tree is made from, what points a git child at a tree by name, and how this tree is named. */
 const SCRATCH_TREE = /\bmkdtemp|\btmpdir\b/;
 const OTHER_TREE = /\bcwd\b(?!\()|["']-C["']/;
 const THIS_TREE = /\b(?:REPO_ROOT|ROOT|repoRoot|process\.cwd|import\.meta)\b/;
 const LISTS_FILES = /["']ls-files["']/;
-/** An `ls-files` with flags and no path: it lists every tracked file, src/ included. */
-const LISTS_WHOLE_TREE = /["']ls-files["'](?:\s*,\s*["']-[\w-]*["'])*\s*(?:\]|$)/m;
+/** An `ls-files` with flags and no folder, or an ending such as `*.ts`, which git matches in every folder, src/ included. */
+const LISTS_WHOLE_TREE = /["']ls-files["'](?:\s*,\s*["']-[\w-]*["'])*(?:(?:\s*,\s*["']\*\.\w+["'])*\s*,\s*["']\*\.[cm]?[jt]sx?["'](?:\s*,\s*["']\*\.\w+["'])*)?\s*(?:\]|$)/m;
 /** A named function, up to its parameter list; an arrow function is told from a call by what follows the list. */
 const FUNCTION_DECLARATION = /\bfunction\s*\*?\s*([\w$]+)\s*(?:<[^(]*>)?\(|\bconst\s+([\w$]+)\b[^=\n]*=\s*(?:async\s*)?\(/g;
 /** What a constant holding a path or a git argument list starts with; a fixture object is neither. */
@@ -635,6 +635,15 @@ function sourceWalks(raw: string): SourceWalks {
   });
   const functionOf = (at: number) => functions.findLast((f) => f.at <= at && at <= f.end);
   type Range = readonly [number, number];
+  const argumentsOf = (open: number): Range[] => {
+    const close = closeOf(open);
+    const found: Range[] = [];
+    for (let from = open + 1, end: number; from < close; from = end + 1) {
+      for (end = from; end < close && code[end] !== ","; end++) if ("([{".includes(code[end]!)) end = closeOf(end);
+      if (code.slice(from, end).trim() !== "") found.push([from, end]);
+    }
+    return found;
+  };
   const constants = new Map<string, Range>();
   for (const m of code.matchAll(/\bconst ([\w$]+)[^=\n]*=(?!>)/g)) {
     const range: Range = [m.index + m[0].length, code.indexOf(";", m.index)];
@@ -645,10 +654,10 @@ function sourceWalks(raw: string): SourceWalks {
   const defaults = new Map(functions.map((f) => {
     // A parameter with no default hides a constant of the same name: only the caller knows what it holds.
     const found = new Map<string, Range | undefined>();
-    for (let from = f.open + 1, end: number; from < f.close; from = end + 1) {
-      for (end = from; end < f.close && code[end] !== ","; end++) if ("([{".includes(code[end]!)) end = closeOf(end);
+    for (const [from, end] of argumentsOf(f.open)) {
       const [head, name] = /^[\s.]*([\w$]+)[^=]*(?:=(?!>)|$)/.exec(code.slice(from, end)) ?? [];
-      if (name !== undefined) found.set(name, head!.endsWith("=") ? [from + head!.length, end] : undefined);
+      // A destructured parameter has no name to follow, but it still holds its place in the list.
+      found.set(name ?? `{${from}`, name !== undefined && head!.endsWith("=") ? [from + head!.length, end] : undefined);
     }
     return [f, found];
   }));
@@ -672,6 +681,8 @@ function sourceWalks(raw: string): SourceWalks {
     if (LISTS_WHOLE_TREE.test(listing) && (THIS_TREE.test(listing) || /["']git["']/.test(listing))) return ["src"];
     // In a call the segments after the directory extend it, to a folder or to one file; in a list they are other entries.
     return [...listing.matchAll(SRC_DIRECTORY)].flatMap((m) => {
+      // Joined onto a folder nobody names, it is that folder's src/: a fixture's, as far as this file says.
+      if (!THIS_TREE.test(listing) && /\b(?:join|resolve)\([^()]*,\s*$/.test(listing.slice(0, m.index))) return [];
       if (/\[[^[\]()]*$/.test(listing.slice(0, m.index).replace(/\([^()]*\)/g, ""))) return [m[1]!];
       if (/^\s*,\s*["'][\w-]*\./.test(listing.slice(m.index + m[0].length))) return [];
       return [[m[1]!, ...(m[2]!.match(/[\w-]+/g) ?? [])].join("/")];
@@ -747,11 +758,18 @@ function sourceWalks(raw: string): SourceWalks {
       byFunction.get(ownerOf(at) ?? "")?.add(root);
     }
     if (roots.length > 0 || hops === 0 || lister === undefined || SCRATCH_TREE.test(listing)) return;
-    if (![...defaults.get(lister)!.keys()].some((name) => new RegExp(`(?<![\\w$])${literalPattern(name)}(?![\\w$])`).test(handed))) return;
+    // Only the arguments that reach the listing say what it lists; the rest of a call is the caller's own data.
+    const reaching = [...defaults.get(lister)!.keys()].flatMap((name, i) => new RegExp(`(?<![\\w$])${literalPattern(name)}(?![\\w$])`).test(handed) ? [i] : []);
+    if (reaching.length === 0) return;
+    const rest = argumentsOf(lister.open).findIndex(([from]) => /^\s*\.\.\./.test(code.slice(from, from + 40)));
     for (const call of code.matchAll(new RegExp(`(?<!function\\*? )(?<![\\w$]|(?<!\\.\\.)\\.)${literalPattern(lister.name)}\\(`, "g"))) {
       if (functionOf(call.index) === lister && call.index <= lister.end) continue;
       const open = call.index + call[0].length - 1;
-      settle(call.index, resolved(open + 1, closeOf(open)), listing, hops - 1, program);
+      const given = argumentsOf(open);
+      // A spread argument may land on any parameter, and a rest parameter takes every argument from its place on.
+      const spread = given.some(([from]) => /^\s*\.\.\./.test(code.slice(from, from + 40)));
+      const passed = given.filter((_, i) => spread || reaching.includes(i) || (rest >= 0 && i >= rest && reaching.includes(rest)));
+      if (passed.length > 0) settle(call.index, passed.map((range) => resolved(...range)).join(", "), listing, hops - 1, program);
     }
   };
   for (const call of code.matchAll(LISTING_CALL)) {

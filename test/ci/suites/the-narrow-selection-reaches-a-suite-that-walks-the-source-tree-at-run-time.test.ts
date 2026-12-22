@@ -14,11 +14,13 @@ const ROUTE_CENSUS = "test/route-registration.test.ts";
 const REAL_CENSUSES = [
   "test/ledger-literal-census.test.ts", "test/plan/an-overlay-home-pointer-parses-and-nothing-reads-it.test.ts",
   "test/no-consumer-resolves-a-base-from-the-local-main-ref.test.ts", "test/a-suite-is-not-a-second-concern.test.ts", "test/no-raw-nul.test.ts",
+  "test/a-spent-check-requeue-survives-ledger-rotation.test.ts", "test/rule-citation-gate-engine-portable.test.ts",
 ];
 /** Suites of this tree that name src/ in a run's data or a scratch repository, or list the whole tree and keep none of src/. */
 const REAL_NON_READERS = [
   "test/mount-headroom-sweep.test.ts", "test/mint-open-pr-surface-is-rest.test.ts", "test/a-count-assertion-names-its-members.test.ts",
-  "test/licence-boundary.test.ts", "test/review/a-review-reuses-cis-proof-discrimination-result.test.ts",
+  "test/licence-boundary.test.ts", "test/every-test-finds-the-repo-root-through-one-helper.test.ts",
+  "test/review/a-review-reuses-cis-proof-discrimination-result.test.ts",
 ];
 const TEXT_HELPER_ONLY = "test/rest-merge-fallback.test.ts";
 const real = (file: string): [string, string] => [file, readFileSync(join(REPO_ROOT, file), "utf8")];
@@ -51,6 +53,9 @@ const OWN_WALKS: Record<string, string> = {
   "a walk spread into a list": 'function walk(dir: string): string[] {\n  return readdirSync(dir);\n}\nconst all = [...walk(join(REPO_ROOT, "src"))];\n',
   "a git runner handed the listing": `const list = (args: string[]) => execFileSync("git", ["-C", REPO_ROOT, ...args], { encoding: "utf8" });\nlist(["${LIST}", "src/*.ts"]);\n`,
   "a git listing of the whole tree": `const listing = (root: string) => execFileSync("git", ["-C", root, "${LIST}", "-z"], { encoding: "utf8" });\nlisting(REPO_ROOT); // src\n`,
+  "a path beside the test folder": 'const SRC = fileURLToPath(new URL("../src", import.meta.url));\nconst walk = (dir: string): string[] => readdirSync(dir);\nwalk(SRC);\n',
+  "a git listing by file ending": `const out = execFileSync("git", ["${LIST}", "--", "*.ts", "*.sh"], { cwd: REPO_ROOT, encoding: "utf8" }); // src\n`,
+  "a git runner that takes its arguments one by one": `const git = (...args: string[]) => execFileSync("git", args, { cwd: REPO_ROOT, encoding: "utf8" });\ngit("${LIST}", "--", "src");\n`,
   "a path from the working directory": 'const lib = join(process.cwd(), "src", "lib");\nconst names = readdirSync(lib);\n',
   "a program handed the directory": 'const out = spawnSync(process.execPath, [cruise, "src", "--config", config], { encoding: "utf8" });\nreaddirSync("plan");\n',
   "a git child given no tree": `const names = execFileSync("git", ["${LIST}"], { encoding: "utf8" }).split("\\n"); // src\n`,
@@ -91,6 +96,10 @@ test("W1-T11916 criterion 2: a suite that walks nothing under the changed root i
     "a walk its callers point elsewhere": 'const dir = join(REPO_ROOT, "src");\nfunction walk(dir: string): string[] {\n  return readdirSync(dir);\n}\nwalk(join(REPO_ROOT, "deploy"));\n',
     "a program run from one source file": 'const out = spawnSync(process.execPath, ["--import", join(REPO_ROOT, "src", "run-task.ts")], { encoding: "utf8" });\nreaddirSync("plan");\n',
     "a program whose later run is handed no source folder": 'function archive(dir: string, lines: string[]): void {\n  write(dir, lines);\n}\nconst out = spawnSync(process.execPath, [SCRIPT, "--state-dir", dir]);\narchive(dir, [row({ taskClass: "src" })]);\nreaddirSync("plan");\n',
+    "a walk whose caller names src/ in another argument": 'function names(dir: string, row: object): string[] {\n  return readdirSync(dir);\n}\nnames(join(REPO_ROOT, "plan"), { taskClass: "src" });\n',
+    "a walk of a fixture's own src/": 'function walk(dir: string): string[] {\n  return readdirSync(dir);\n}\nwalk(join(fixture.dir, "src"));\n',
+    "a git runner handed another folder one by one": `const git = (...args: string[]) => execFileSync("git", args, { cwd: REPO_ROOT, encoding: "utf8" });\ngit("${LIST}", "--others", "--", "test"); // src\n`,
+    "a git listing by another file ending": `const out = execFileSync("git", ["${LIST}", "--", "*.md"], { cwd: REPO_ROOT, encoding: "utf8" }); // src\n`,
     "a program run in a scratch repository": 'function check(cwd: string) {\n  return spawnSync(process.execPath, [SCRIPT, "--dir", "src", join(REPO_ROOT, "scripts", "x.json")], { cwd });\n}\ncheck(repo.dir);\nreaddirSync("plan");\n',
     "a whole listing filtered to another folder": `const TESTS = /^test\\//;\nfunction suites(root: string): string[] {\n  const out = execFileSync("git", ["-C", root, "${LIST}"], { encoding: "utf8" });\n  return out.split("\\n").filter(Boolean).filter((p) => TESTS.test(p));\n}\nsuites(REPO_ROOT); // src\n`,
     "a whole listing filtered to the root folder": `const git = (args: string[]) => execFileSync("git", args, { cwd: REPO_ROOT, encoding: "utf8" });\nconst top = git(["${LIST}"]).split("\\n").filter((f) => !f.includes("/")); // src\n`,
