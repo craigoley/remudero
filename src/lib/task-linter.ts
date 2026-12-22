@@ -109,6 +109,7 @@ export type LintCheck =
   | "doctrine-citation-unresolved"
   | "design-invariant-proof"
   | "invariant-unguarded"
+  | "guards-only"
   | "needs-input"
   | "production-caller"
   | "verb-registry-files";
@@ -3758,6 +3759,8 @@ export const PLAN_ONLY_NEW_TASK_DIAGNOSTIC_CHECKS: ReadonlySet<LintCheck> = new 
   "shard-shape",
   "proof-grep-already-true",
   "proof-test-only-discrimination",
+  "invariant-unguarded",
+  "guards-only",
 ]);
 
 /** W1-T4700 (#7608): verify in the enum, a known repo, criteria unless human. WARN; promoted above when introduced. */
@@ -4185,8 +4188,10 @@ export function invariantSlugViolations(task: Task, opts: LintOpts = {}): LintVi
 
 /** W1-T14915 — an `invariant:<slug>` claim proved by a unit test usually passes at the merge base by design, so
  *  proof-discrimination refuses it unless the criterion declares `kind: guard` or carries `satisfied_by`. Three filed
- *  tasks needed a guard amendment after filing (W1-T14876, W1-T14877, W1-T14913). WARN only: an invariant can be new
- *  behaviour that does fail at base. Runs on the changed-task pass, as {@link invariantSlugViolations} does. */
+ *  tasks needed a guard amendment after filing (W1-T14876, W1-T14877, W1-T14913). W1-T14817: PLAN_ONLY_NEW_TASK_DIAGNOSTIC_CHECKS
+ *  promotes it to BLOCK on a new or changed shard, because the warn left six finished builds without a pull request. The kind
+ *  is never inferred from the label: the filer says whether the behaviour holds on main or the build creates it.
+ *  Runs on the changed-task pass, as {@link invariantSlugViolations} does. */
 function unguardedInvariantViolations(task: Task, opts: LintOpts = {}): LintViolation[] {
   if (opts.requireDesignInvariantDeclaration !== true) return [];
   const out: LintViolation[] = [];
@@ -4204,10 +4209,27 @@ function unguardedInvariantViolations(task: Task, opts: LintOpts = {}): LintViol
       severity: "warn",
       message: `task ${task.id}: acceptance claim ${index + 1} is an invariant proved by a unit test with no kind and no ` +
         "satisfied_by; this invariant probably passes at the merge base by design; declare `kind: guard` or prove it " +
-        "with a grep on text the build adds",
+        "with a grep on text the build adds. Declare the guard only when the behaviour already holds on main: a behaviour " +
+        "this build creates is not a guard",
     });
   });
   return out;
+}
+
+/** W1-T14817 — a guard skips the head-vs-base comparison, so an implement task that changes source and marks EVERY judged
+ *  criterion `kind: guard` could merge with nothing that fails on main. A test-only task is exempt: its regression test is
+ *  the deliverable (#13796). WARN; PLAN_ONLY_NEW_TASK_DIAGNOSTIC_CHECKS promotes a new or changed shard to BLOCK. */
+function guardsOnlyViolations(task: Task): LintViolation[] {
+  if (task.type !== "implement") return [];
+  if (!(task.files ?? []).some((f) => !f.startsWith("plan/") && !isTestPath(f))) return [];
+  const judged = (task.acceptance ?? []).filter((c) => !c.satisfied_by);
+  if (judged.length === 0 || judged.some((c) => (c as { kind?: unknown }).kind !== "guard")) return [];
+  return [{
+    check: "guards-only",
+    severity: "warn",
+    message: `task ${task.id}: every judged criterion is \`kind: guard\`, so none has to fail on main and the build could change ` +
+      "nothing; add a criterion for what the build changes, with a proof that fails on main",
+  }];
 }
 
 /** W1-T12832 — does the design carry a declaration {@link invariantSlugViolations} reads, in either form? */
@@ -4276,6 +4298,7 @@ export function lintTask(task: Task, opts: LintOpts = {}): LintResult {
   violations.push(...needsInputViolations(task));
   violations.push(...invariantSlugViolations(task, opts));
   violations.push(...unguardedInvariantViolations(task, opts));
+  violations.push(...guardsOnlyViolations(task));
   violations.push(...blockedRecordUnruledViolations(task));
   violations.push(...callSiteViolations(task, opts));
   violations.push(...monolithFilingViolations(task, opts));
