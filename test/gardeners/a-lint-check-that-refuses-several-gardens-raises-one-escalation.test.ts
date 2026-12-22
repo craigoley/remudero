@@ -12,6 +12,7 @@ import { fixedClock } from "#src/lib/clock.js";
 import type { Escalation } from "#src/lib/escalate.js";
 import { gardenStatePath, prepareGardenTaskIds, runGarden, runGardenAsync, type GardenAction, type GardenCheckout, type GardenSpec, type GardenTaskIdMinter } from "#src/lib/gardener.js";
 import { OVERSEER_STEP_PATTERN, runGardenerOverseer, type GardenerOverseerPorts } from "#src/lib/gardener-overseer.js";
+import type { RememberedTaskId } from "#src/lib/task-id-release.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 
 const HOUR = 3_600_000;
@@ -142,7 +143,7 @@ test("W1-T12834 criterion 3: a check refusing two gardens keeps the per-garden n
 type Action = GardenAction<"file"> & { origin: string };
 
 /** A garden that files one task per finding through the shared preparation, over a landing the preflight refuses. */
-function filingGarden(opts: { async?: boolean; releaseThrows?: boolean } = {}) {
+function filingGarden(opts: { async?: boolean; releaseThrows?: boolean; retake?: (kept: RememberedTaskId) => boolean } = {}) {
   const dir = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}w1-t12834-garden-`));
   const minted: string[] = [];
   const released: string[] = [];
@@ -158,7 +159,10 @@ function filingGarden(opts: { async?: boolean; releaseThrows?: boolean } = {}) {
     const id = `W1-T${99101 + minted.length}`;
     minted.push(id);
     return id;
-  }, opts.async ? { releaseAsync: async (id: string) => release(id) } : { release }) as GardenTaskIdMinter;
+  }, opts.async ? { releaseAsync: async (id: string) => release(id) } : { release }, opts.retake && {
+    heldSha: (id: string) => `sha-of-${id}`,
+    ...(opts.async ? { retakeAsync: async (kept: RememberedTaskId) => opts.retake!(kept) } : { retake: opts.retake }),
+  }) as GardenTaskIdMinter;
   const spec: GardenSpec<"file", string[], Action, GardenCheckout> = {
     name: "fixture", classes: ["file"],
     cheapFingerprint: () => `${world.findings.join()}:${world.note}`,
@@ -240,6 +244,22 @@ test("W1-T12834 criterion 4: a refused finding retries under the task id it alre
     assert.deepEqual(g.minted, ["W1-T99101", "W1-T99102"]);
     assert.deepEqual(g.released, ["W1-T99102"], "the opened landing's id is never given back");
   } finally { g.dispose(); }
+});
+
+test("W1-T17987: a retry files under the remembered id only when the minter confirms it, and mints another when it does not", async () => {
+  for (const async of [false, true]) {
+    const asked: RememberedTaskId[] = [];
+    const g = filingGarden({ async, retake: (kept) => (asked.push(kept), kept.taskId !== "W1-T99102") });
+    try {
+      await g.run();
+      assert.deepEqual(asked, [], "a first filing remembers no id");
+      g.world.note = 1;
+      await g.run();
+      assert.deepEqual(asked, ["W1-T99101", "W1-T99102"].map((taskId) => ({ taskId, sha: `sha-of-${taskId}` })), "the state file keeps the sha the retry is judged by");
+      assert.deepEqual(g.filed.at(-1), { "scout:step-a": "W1-T99101", "scout:step-b": "W1-T99103" });
+      assert.equal(g.state().refusedFindingIds?.["scout:step-b"]?.id, "W1-T99103", "the finding holds its new id from here");
+    } finally { g.dispose(); }
+  }
 });
 
 test("a refused finding's id goes back through an awaited release, a release that throws stops no other, and a new branch mints anew", async () => {

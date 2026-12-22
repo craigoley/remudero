@@ -684,9 +684,9 @@ export const AUTHORITY_TABLE: readonly AuthorityRow[] = [
     symbol: "releaseTaskIdReservation",
     boundary: "git-push",
     gate: "always",
-    ledgerSteps: ["task_id.reservation_released", "task_id.reservation_release_skipped"],
-    verb: "garden filings, rmd approve",
-    note: "Leased on the sha the run pushed (--force-with-lease=<ref>:<sha>), so another writer's claim is never deleted. Each push passes assertClaimRefPushAllowed.",
+    ledgerSteps: ["task_id.reservation_releasing", "task_id.reservation_released", "task_id.reservation_release_skipped"],
+    verb: "garden filings, rmd triage, rmd plan, rmd approve",
+    note: "Leased on the sha the run pushed (--force-with-lease=<ref>:<sha>), so another writer's claim is never deleted. W1-T17987: an id a task file names keeps its ref, and the releasing row is written before the push. Each push passes assertClaimRefPushAllowed.",
   },
   // ── src/lib/branch-reaper.ts ─────────────────────────────────────────────────────────────
   {

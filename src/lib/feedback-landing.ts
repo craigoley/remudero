@@ -30,6 +30,7 @@ import { assertLiveWriteAllowed } from "./live-write-guard.js";
 import { childEntryArgv } from "./child-entry-argv.js";
 import { systemClock, type Clock } from "./clock.js";
 import { budgetedSpawn, killBudgetLeftovers } from "./in-tree-budget.js";
+import { failedGitAnswer, filedTaskIdAsync, type FiledIdPlace } from "./filed-task-ids.js";
 import { releaseTaskIdReservationAsync, type ReservationReleaseOutcome } from "./task-id-release.js";
 import { reservationHolderBranch, taskIdReservationRef } from "./task-id-reservation.js";
 import { loadPlanFromYaml } from "./plan.js";
@@ -2901,6 +2902,11 @@ export function stagedTaskFiles(stateRoot: string): Array<{ relPath: string; prU
   return readStagedTaskFiles(stateRoot).map(({ relPath, prUrl }) => ({ relPath, ...(prUrl ? { prUrl } : {}) }));
 }
 
+/** W1-T17987: the task id each waiting file names, so no lane gives back an id a file in the queue still needs. */
+export function stagedTaskFileIds(stateRoot: string): string[] {
+  return readStagedTaskFiles(stateRoot).flatMap(({ abs }) => (existsSync(abs) ? taskIdOfTaskFileText(readFileSync(abs, "utf8")) : undefined) ?? []);
+}
+
 /**
  * W1-T12222: the `origin:` each waiting task file records. A file that waits for the landing PR holds its
  * finding though no plan holds it yet, so a gardener that looks for a finding already filed reads these too.
@@ -3340,19 +3346,19 @@ export function taskIdOfTaskFileText(text: string): string | undefined {
  * `refs/rmd-id`; undefined means the caller has none, so nothing is read and nothing is recorded as released.
  */
 async function releaseSetAsideTaskIdAsync(
-  gitAsync: GitExecAsync | undefined, text: string, landingBranch: string, reason: string, lane: string, log: LandTaskFilesOpts["log"],
+  gitAsync: GitExecAsync | undefined, target: { git: GitExecAsync; planDir: string }, text: string, landingBranch: string, reason: string, lane: string, log: LandTaskFilesOpts["log"],
 ): Promise<SetAsideIdRelease> {
   const taskId = taskIdOfTaskFileText(text);
   if (taskId === undefined) return { id_release: "no_id" };
   if (gitAsync === undefined) return { reserved_id: taskId, id_release: "unreadable", id_release_detail: NO_RESERVATION_REPOSITORY };
-  const run = async (args: string[]) => {
+  const answering = (git: GitExecAsync) => async (args: string[]) => {
     try {
-      return { status: 0, stdout: await gitAsync(args), stderr: "" };
+      return { status: 0, stdout: await git(args), stderr: "" };
     } catch (e) {
-      const err = e as { code?: unknown; stdout?: unknown; stderr?: unknown; message?: unknown };
-      return { status: typeof err.code === "number" ? err.code : 1, stdout: String(err.stdout ?? ""), stderr: String(err.stderr || err.message || e) };
+      return failedGitAnswer(e);
     }
   };
+  const run = answering(gitAsync);
   const ref = taskIdReservationRef(taskId);
   const listed = await run(["ls-remote", "origin", ref]);
   const sha = listed.stdout.split("\n").map((l) => l.trim().split(/\s+/)).find(([, name]) => name === ref)?.[0];
@@ -3362,7 +3368,13 @@ async function releaseSetAsideTaskIdAsync(
   const message = fetched.status === 0 ? await run(["log", "-1", "--format=%B", sha]) : fetched;
   if (message.status !== 0) return { reserved_id: taskId, id_release: "unreadable" };
   if (reservationHolderBranch(message.stdout) !== landingBranch) return { reserved_id: taskId, id_release: "kept_other_holder" };
-  const outcome = await releaseTaskIdReservationAsync(run, { taskId, sha }, { reason, lane, ...(log ? { log: (step, fields) => log(step, fields) } : {}) });
+  // W1-T17987: another branch of the target may file the id; the landing's own branch is what this refusal judged.
+  const places: FiledIdPlace[] = [{ name: "the landing target", run: answering(target.git), branches: "all", except: landingBranch, planDir: target.planDir }];
+  if (target.git !== gitAsync) places.push({ name: "the public repository", run, branches: "main" });
+  if (log === undefined) return { reserved_id: taskId, id_release: "failed", id_release_detail: "no log was given, and a release is never unrecorded" };
+  const outcome = await releaseTaskIdReservationAsync(run, { taskId, sha }, {
+    reason, lane, log: (step, fields) => log(step, fields), filed: (id) => filedTaskIdAsync(id, { places: () => places }),
+  });
   return { reserved_id: taskId, id_release: outcome };
 }
 
@@ -3456,7 +3468,8 @@ function* taskFilesLandingSteps(
       }
       return JSON.parse((yield {
         run: () => { throw new Error("the task-file landing releases an id only under the async driver"); },
-        runAsync: async () => JSON.stringify(await releaseSetAsideTaskIdAsync(reservationGit, text, kind.branch, reason, lane, opts.log)),
+        runAsync: async () => JSON.stringify(await releaseSetAsideTaskIdAsync(
+          reservationGit, { git: opts.gitAsync!, planDir: relative(root, resolveRepoLayout(root).planDir) }, text, kind.branch, reason, lane, opts.log)),
       }) as string) as SetAsideIdRelease;
     };
     const treeOf = function* (files: ReadonlyArray<{ relPath: string; blob: string }>): Generator<LandingAsk, string, AskReply> {
