@@ -16,11 +16,7 @@ const { countCommentLines } = await import(COMMENT_LOAD_SCRIPT) as {
   countCommentLines: (text: string, path: string) => { comments: number; code: number };
 };
 
-// Snapshot: ccdae0c920e7b6fbfeb01e72bbd69e802f5ddcae:src/lib/learnings.ts (499 comment lines).
 // Fingerprint token kinds, raw literal contents and preceding line breaks (ASI), including types.
-// Intentional future code edits must review this pre-compression fingerprint.
-const BEFORE_COMMENT_LINES = 499;
-
 function executableTokens(source: string): Array<[SyntaxKind, string, boolean]> {
   const scanner = createScanner(true, undefined, source);
   const tokens: Array<[SyntaxKind, string, boolean]> = [];
@@ -59,10 +55,9 @@ test("W1-T11055: comment compression preserves executable code", () => {
       "all pre-compression executable tokens, literals and line-break boundaries must remain unchanged");
     assert.equal(emittedDigest(source), emittedDigest(before),
       "emitted JavaScript must preserve newline-sensitive behavior");
+    assert.ok(countCommentLines(source, "src/lib/learnings.ts").comments < countCommentLines(before, "src/lib/learnings.ts").comments,
+      "comment lines decrease from the PR base");
   }
-  const { comments } = countCommentLines(source, "src/lib/learnings.ts");
-  assert.ok(comments < BEFORE_COMMENT_LINES,
-    `expected a real reduction from ${BEFORE_COMMENT_LINES} comment lines, observed ${comments}`);
 });
 
 test("learnings compression fingerprint distinguishes comments from executable literals", () => {
