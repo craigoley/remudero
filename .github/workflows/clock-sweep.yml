@@ -38,13 +38,13 @@ permissions:
 
 jobs:
   # W1-T5102: ONE serial job no longer fits. Run 38209034486 (2026-10-12) reached 287 of 720 suites
-  # inside the 27-minute budget, 5.7 s a suite: about 70 serial minutes at 733 suites. Ten shards
-  # average ~7 minutes plus ~1 of setup, a third of the cap; the heaviest suites land in different
-  # shards. Each shard is its own runner (no shared filesystem, port or clock); the merge job below
-  # classifies the union once. N appears in the matrix, each --shard denominator and --shards; a
+  # inside the 27-minute budget, 5.7 s a suite: about 70 serial minutes at 733 suites. Run
+  # 50927139270 (2026-12-21) had 2,474 suites, and ten shards took 22 to 29 minutes with 168 suites
+  # unreached. Sixteen shards bring that to about 19 minutes each. Each shard is its own
+  # runner (no shared filesystem, port or clock); the merge job below classifies the union once. N appears in the matrix, each --shard denominator and --shards; a
   # test pins them equal. The report's SHARD NEAR CAP line says when to raise it.
   clock-sweep:
-    name: clock-sweep shard (${{ matrix.shard }}/10)
+    name: clock-sweep shard (${{ matrix.shard }}/16)
     runs-on: ubuntu-26.04
     # R-50 backstop; the script's own 27-minute budget is the primary control.
     timeout-minutes: 30
@@ -52,7 +52,7 @@ jobs:
       # Load-bearing: one cancelled shard must not cancel its siblings and take their results with it.
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
     permissions:
       contents: read
     env:
@@ -91,7 +91,7 @@ jobs:
       # spawn-reaching suites are subtracted before the run loop (scripts/clock-sweep.mjs's
       # SPAWN_REACHING); a shifted clock does not make a paid spawn cheaper.
       - name: What this sweep will run (and what it will never run)
-        run: node scripts/clock-sweep.mjs --list --shard "${SHARD}/10"
+        run: node scripts/clock-sweep.mjs --list --shard "${SHARD}/16"
 
       # `set -o pipefail` is load-bearing and is NOT redundant with the runner default: a `run:`
       # block with no explicit `shell:` executes under `bash -e {0}`, which does not set pipefail
@@ -100,7 +100,7 @@ jobs:
       - name: Sweep this shard at +400d
         run: |
           set -o pipefail
-          node scripts/clock-sweep.mjs --shard "${SHARD}/10" --results-out "clock-sweep-shard-${SHARD}.json" | tee "clock-sweep-shard-${SHARD}.txt"
+          node scripts/clock-sweep.mjs --shard "${SHARD}/16" --results-out "clock-sweep-shard-${SHARD}.json" | tee "clock-sweep-shard-${SHARD}.txt"
 
       # always(): a shard cut off by its budget still hands the merge what it ran; one killed by the
       # job timeout uploads its progress log, and the merge names its suites as never reported.
@@ -145,7 +145,7 @@ jobs:
         id: sweep
         run: |
           set -o pipefail
-          node scripts/clock-sweep-aggregate.mjs --dir shards --shards 10 | tee sweep-report.txt
+          node scripts/clock-sweep-aggregate.mjs --dir shards --shards 16 | tee sweep-report.txt
 
       # Delivery goes through the shared scripts/needs-human-issue.mjs rather than an inline `gh`
       # block, so this job and mutation-nightly cannot drift apart -- and so the idempotency rule
