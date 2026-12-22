@@ -222,8 +222,9 @@ test("the default retro daemon hook persists its attempt before spawning the sub
   try {
     const hooks = buildRetroDaemonHooks({
       config,
-      runSubprocess: async (actual) => {
+      runSubprocess: async (actual, deps) => {
         spawned = true;
+        assert.equal(deps?.outputDir, join(config.root, "state"), "W1-T17959: the retro's output goes to files, not to a pipe a restart closes");
         assert.deepEqual(actual, decision);
         const attempt = JSON.parse(readFileSync(join(config.root, "state", "last-retro-attempt.json"), "utf8")) as { at: string; markerTs: string };
         assert.equal(attempt.markerTs, markerTs);
