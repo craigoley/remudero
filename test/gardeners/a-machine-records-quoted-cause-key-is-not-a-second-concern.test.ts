@@ -27,9 +27,11 @@ test("W1-T17731: a rung 1 record whose cause key names the daemon passes its own
 test("W1-T17731: a rung 3 record whose cause key names the daemon passes its own lint", () => assertPassesItsOwnLint(3));
 
 test("W1-T17731: a cause key a proof title reworded is still masked", () => {
-  const { contents, path } = drafted("ci-log:coverage-shard:a red in the daemon loop", 1);
-  assert.match(contents, /a red within the daemon loop/, "the title writes in as within");
-  assert.deepEqual(ciFrictionRecordVerdict(contents, path), { ok: true, reason: "" });
+  for (const key of ["a red in the daemon loop", "a red within the daemon loop", "a red in one pass within the daemon loop"]) {
+    const { contents, path } = drafted(`ci-log:coverage-shard:${key}`, 1);
+    assert.match(contents, /within the daemon loop/, "the title writes in as within");
+    assert.deepEqual(ciFrictionRecordVerdict(contents, path), { ok: true, reason: "" }, key);
+  }
 });
 
 test("W1-T17731: a machine record whose own claim names a second concern is still refused", () => {

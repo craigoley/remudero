@@ -386,7 +386,8 @@ export function withoutOwnCauseKey(text: string, task: { origin?: string; author
  *  daemon concern. The key is quoted without its origin's `#r<n>` rung, and a proof title writes its " in " as " within ". */
 export function sizedCriteriaText(task: Task): string {
   const criteria = (task.acceptance ?? []).map((c) => `${c.claim ?? ""} ${c.proof ?? ""}`).join("\n");
-  let text = withoutOwnCauseKey(criteria.replace(/ within /g, " in "), { ...task, origin: task.origin?.replace(/#r\d+$/, "") });
+  const plainIn = (value: string): string => value.replace(/ within /g, " in ");
+  let text = withoutOwnCauseKey(plainIn(criteria), { ...task, origin: task.origin && plainIn(task.origin).replace(/#r\d+$/, "") });
   const paths = [...new Set([...(task.files ?? []), ...proofTargetPaths(task)])].filter((p) => p.includes("/"));
   for (const path of paths.sort((a, b) => b.length - a.length)) {
     const source = [...path].map((ch) => (/[A-Za-z0-9_-]/.test(ch) ? ch : `\\\\?${ch.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&")}`)).join("");
