@@ -4085,7 +4085,7 @@ export function recycleWaitAdmission(
       surface, kind, ...(admitted ? {} : { reason: "recycle_pause" }),
       ...(lengthMs === undefined ? {} : { review_length_ms: lengthMs }),
       ...(soonest === undefined ? {} : { predicted_left_ms: soonest.predictedLeftMs, run_id: soonest.runId, run_kind: soonest.kind }),
-      runs_in_flight: current.runs.length,
+      runs_in_flight: current.runs.length, runs_beyond_history: current.runs.filter((run) => run.beyondHistory).length,
     });
     return admitted;
   };
