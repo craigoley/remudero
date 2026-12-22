@@ -8,6 +8,7 @@ import { fixedClock } from "#src/lib/clock.js";
 import { hostResourceStatePath, runHostResourcePassAsync, type HostResourcePorts } from "#src/lib/host-resource-gardener.js";
 import { LEDGER_FILENAME } from "#src/lib/ledger-path.js";
 import { readLedgerUnionRecordsSync } from "#src/lib/ledger-union.js";
+import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 
 const firstNight = "2026-10-21T00:00:00Z";
 const recoveredNight = "2026-10-22T00:00:00Z";
@@ -22,7 +23,7 @@ const clearedStep = "host_resource.state_backup_cleared";
 const clearFailedStep = "host_resource.state_backup_clear_failed";
 
 function fixture(t: TestContext) {
-  const stateDir = mkdtempSync(join(tmpdir(), "backup-recovery-"));
+  const stateDir = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}backup-recovery-`));
   t.after(() => rmSync(stateDir, { recursive: true, force: true }));
   const path = hostResourceStatePath(stateDir);
   const ledger = join(stateDir, LEDGER_FILENAME);
