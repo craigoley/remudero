@@ -31683,6 +31683,7 @@ async function runSweepPinned(
       try {
         outcome = await deps.withdrawUnreviewedAutoMerge(pr);
       } catch (error) {
+        // A call that threw is a withdrawal that did not happen: the row below says so and carries its error.
         outcome = "failed";
         withdrawalError = String((error as Error)?.message ?? error);
       }
