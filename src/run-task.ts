@@ -21897,7 +21897,7 @@ export function buildRetroDaemonHooks(deps: {
       if (deps.runRetro) await deps.runRetro([], { automated: decision });
       else {
         recordRetroAttempt((deps.config ?? loadConfig()).root, systemClock.date(), decision.mergesSinceMarker);
-        await (deps.runSubprocess ?? runAutomatedRetroSubprocess)(decision, { log });
+        await (deps.runSubprocess ?? runAutomatedRetroSubprocess)(decision, { log, outputDir: join((deps.config ?? loadConfig()).root, "state") });
       }
     },
   };
