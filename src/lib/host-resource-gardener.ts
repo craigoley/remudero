@@ -11,6 +11,7 @@ import { gitDirOf } from "./typecheck-buildinfo.js";
 import { landedPrUrl, prepareGardenTaskIds, recordGardenMintTimeout, releaseGardenTaskIds, type GardenTaskIdMinter, runStepsEager, runStepsSyncOnly, type GardenCheckout, type GardenCheckoutAsync, type GardenWorkspacePort } from "./gardener.js";
 import { runStepsAsync, step, type Steps } from "./git-push.js";
 import { LEDGER_FILENAME } from "./ledger-path.js";
+import { readLedgerUnionRecordsSync } from "./ledger-union.js";
 import { createLiveLedgerTail } from "./live-ledger-tail.js";
 import { machineShardLandingRefusal, renderMachineShard, type MachineShardSpec } from "./machine-filing.js";
 import { resolveRepoLayout } from "./repo-layout.js";
@@ -879,6 +880,7 @@ export interface HostResourcePorts {
   /** The `incident#…` origins with open feedback, so an incident is never handed over twice. */
   openIncidentOrigins?: () => ReadonlySet<string>;
   escalate?: (e: Escalation) => string;
+  closeIssue?: (url: string, comment: string) => void | Promise<void>;
   /** Every `origin:` the plan already holds. */
   planOrigins: () => readonly string[];
   /** File a plan-only task for one persistent grower; returns the PR url. */
@@ -906,7 +908,7 @@ interface FiledRecord {
 interface GardenState {
   episodes: Record<string, Episode>;
   filed: Record<string, FiledRecord>;
-  acrLogin: Record<string, { ts: string; result: "ok" | "failed"; escalatedAt?: string }>;
+  acrLogin: Record<string, { ts: string; result: "ok" | "failed"; escalatedAt?: string; issueUrl?: string }>;
   stateBackup: Record<string, { ts: string; verdict: string; escalatedAt?: string }>;
   cloneHealth: Record<string, CloneEpisode>;
   janitorPasses: Record<string, string>;
@@ -1193,6 +1195,16 @@ function recoverJanitorPasses(stateDir: string, passes: Map<string, string>, now
   }
 }
 
+function escalationIssueUrl(stateDir: string, host: string, failedStep: string, episode: { ts: string; issueUrl?: string }): string {
+  if (episode.issueUrl?.trim()) return episode.issueUrl;
+  const read = readLedgerUnionRecordsSync(stateDir, { step: failedStep, refuseIncomplete: true });
+  if (!read.ok || read.torn > 0) throw new Error("escalation ledger could not be read completely");
+  const row = read.rows.filter(row => row.host === host && typeof row.ts === "string" && Date.parse(row.ts) <= Date.parse(episode.ts))
+    .sort((a, b) => Date.parse(String(b.ts)) - Date.parse(String(a.ts)))[0];
+  if (typeof row?.issue_url !== "string" || !row.issue_url.trim()) throw new Error("escalation issue URL is unreadable");
+  return row.issue_url;
+}
+
 function* hostResourcePassSteps(ports: HostResourcePorts): Steps<PassResult> {
   const clock = ports.clock ?? systemClock;
   if (existsSync(hostResourceOffPath(ports.stateDir))) return { ran: false, appended: 0, findings: [] };
@@ -1210,8 +1222,24 @@ function* hostResourcePassSteps(ports: HostResourcePorts): Steps<PassResult> {
     const currentRefresh = !episode || refreshMs > previousMs || (refreshMs === previousMs && (result === "ok" || episode.result === result));
     if ((result === "failed" || result === "ok") && ts && Number.isFinite(refreshMs) && currentRefresh) {
       if (result === "ok") {
-        if (episode?.escalatedAt) ports.log(`${HOST_RESOURCE}.acr_login_recovered`, { host: beat.host, ts });
-        state.acrLogin[beat.host] = { ts, result };
+        let cleared = episode?.escalatedAt === undefined;
+        if (episode?.escalatedAt && refreshMs > previousMs) {
+          const registry = payload["acr_login_registry"] || "synthwatcholey0620";
+          let issueUrl: string | undefined;
+          try {
+            const closeIssue = ports.closeIssue;
+            if (!closeIssue) throw new Error("issue close port is unavailable");
+            const url = escalationIssueUrl(ports.stateDir, beat.host, `${HOST_RESOURCE}.acr_login_failed`, episode);
+            issueUrl = url;
+            yield* step(() => closeIssue(url, `Host ${beat.host} recovered its registry login: acr_login_ts=${ts}, registry=${registry}.`));
+            ports.log(`${HOST_RESOURCE}.acr_login_cleared`, { host: beat.host, ts, registry, issue_url: issueUrl });
+            ports.log(`${HOST_RESOURCE}.acr_login_recovered`, { host: beat.host, ts });
+            cleared = true;
+          } catch (error) {
+            ports.log(`${HOST_RESOURCE}.acr_login_clear_failed`, { host: beat.host, ts, registry, issue_url: issueUrl, error: String(error) });
+          }
+        }
+        if (cleared) state.acrLogin[beat.host] = { ts, result };
       } else {
         const current = (state.acrLogin[beat.host] ??= { ts, result });
         current.ts = ts;
@@ -1229,6 +1257,7 @@ function* hostResourcePassSteps(ports: HostResourcePorts): Steps<PassResult> {
             headDedup: "independent",
           });
           current.escalatedAt = clock.iso();
+          current.issueUrl = issueUrl;
           ports.log(`${HOST_RESOURCE}.acr_login_failed`, { host: beat.host, ts, reason, issue_url: issueUrl });
         }
       }
