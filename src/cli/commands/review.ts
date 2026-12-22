@@ -29,7 +29,7 @@ import { ledgerPathFor } from "../../lib/ledger-path.js";
 import { disarmOutcomeWithdrawn, disarmAutoMerge, disarmAutoMergeAsync, realArmDepsAsync, armIfVerdictPermitsAsync, refreshHeadBeforeReview, type ArmOutcome, type BeforeReviewRefresh, type DisarmOutcome, type DisarmRenewal, type RecordCorrection } from "../../lib/arm-auto-merge.js";
 import { reviewOwnRunIds } from "../../lib/branch-update.js";
 import { type ComposedRealGraph, type ReviewWorktreeDeps } from "../../lib/composition-root.js";
-import { opsPublicUnmetReason, writeReviewEvidenceRecord } from "../../lib/review-evidence-record.js";
+import { opsPublicUnmetReason, readReviewEvidenceRecord, writeReviewEvidenceRecord } from "../../lib/review-evidence-record.js";
 import { SPECIALIST_TOOLS } from "../../lib/specialist-panel.js";
 import { REVIEW_POST_RECORD_FLAG, REVIEW_RECORD_ONLY_FLAG, REVIEW_RECORDED_STEP, readReviewDecisionRecord, recordWithheldReason, recordedDecisionRefusal, recordedReviewerCodeRefusal, reviewDecisionRecord, shadowVerdictWithheld, writeReviewDecisionRecord, type ReviewDecisionRecord, type ReviewDecisionRequest, type ReviewerCodeReading, type ShadowReviewResult } from "../../lib/review-record.js";
 import { REVIEWER_INCIDENT_FLAG, REVIEWER_SHADOW_FLAG, REVIEWER_SHADOW_VERDICT_STEP, loadedReviewerCodeSha, reviewerHealthRowFields, reviewerShadowStep } from "../../lib/reviewer-health.js";
@@ -387,6 +387,18 @@ export async function claimProofRecheck(at: ProofRecheckAt): Promise<ProofRechec
       }
     },
   };
+}
+
+/** W1-T17997: did a reviewer the fleet trusts record a pass for this exact head and input? It is the read the sweep adopts a
+ *  posted verdict by. A read that fails trusts nobody, so this review goes on. */
+async function passRecordedOnGitHub(prUrl: string, headSha: string, reviewInputDigest: string,
+  read: typeof readReviewEvidenceRecord = readReviewEvidenceRecord): Promise<boolean> {
+  try {
+    return await read({ prUrl, headSha, reviewInputDigest, reviewState: "success" }) !== undefined;
+  } catch (error) {
+    console.error(`rmd review: the posted pass's record was not read: ${String((error as Error)?.message ?? error)}`);
+    return false;
+  }
 }
 
 /** W1-T14177: check the current post against history before invoking the takeover publisher. */
@@ -4067,6 +4079,8 @@ export interface ReviewCommandDeps {
   /** W1-T913: injectable so a test can observe the pending post without a real `gh` spawn — see
    *  `postReviewPending`'s call site below. Defaults to the real {@link postReviewPending}. */
   postReviewPending?: typeof postReviewPending;
+  /** W1-T17997 test seam: the trusted read of a posted verdict's record. Default {@link readReviewEvidenceRecord}. */
+  readReviewEvidenceRecord?: typeof readReviewEvidenceRecord;
   /** REST reader for the pending claim's combined status and newest history entry. */
   fetchPendingStatus?: GhApiFetcher;
   /** W1-T2511: fetch before criteria resolution. {@link ReviewWorktreeDeps.fetch} uses the same
@@ -4557,7 +4571,8 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
   };
   let body = view.body ?? "";
   const reportBody = body;
-  const runId = `review-PR${view.number}-${Date.now()}`;
+  const reviewBeganMs = Date.now();
+  const runId = `review-PR${view.number}-${reviewBeganMs}`;
   // W1-T15030: while this command runs, its run is live in this process, so its claim is never read as orphaned.
   exit.release?.();
   exit.release = holdReviewRunLive(runId);
@@ -5114,6 +5129,7 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
         reviewEngineRevision: REVIEW_ENGINE_REVISION,
         fetchLifecycle: () => fetchPrLifecycleAsync(view.url),
         standDownOnMovedHead: true,
+        keepPassPosted: { sinceMs: reviewBeganMs, trusted: () => passRecordedOnGitHub(view.url, view.headRefOid, inputDigest, deps.readReviewEvidenceRecord) },
         fetchStatus: checkedStatus === undefined ? undefined : () => checkedStatus.combined,
       });
       claimPosted = claim?.posted === true;
@@ -5121,7 +5137,7 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
       if (claimPosted) log("review.heartbeat", { pr_number: view.number, head_sha: view.headRefOid, phase: "materialize" });
       // The live sha comes from GitHub: keep only hex digits before it reaches a log line.
       if (claim?.headMoved !== undefined) headMovedBeforeClaim = `the head moved from ${view.headRefOid.replace(/[^0-9a-f]/gi, "")} to ${claim.headMoved.replace(/[^0-9a-f]/gi, "")}`;
-      else if (claim !== undefined) claimHeld = pendingClaimHeldByAnotherRun(claim, runId, claimLedger, view.headRefOid);
+      else if (claim !== undefined) claimHeld = claim.passKept ? claim.reason : pendingClaimHeldByAnotherRun(claim, runId, claimLedger, view.headRefOid);
     } catch (e) {
       signal?.throwIfAborted();
       log("review.pending_post.error", { error: String((e as Error)?.message ?? e) });

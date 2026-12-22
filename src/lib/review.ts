@@ -16494,6 +16494,11 @@ export interface PostReviewPendingOpts {
    * command; the read is the one this function already makes, so it costs no GitHub call.
    */
   standDownOnMovedHead?: boolean;
+  /**
+   * W1-T17997: a pass another reviewer posted since `sinceMs`, when this review began, stays. `trusted` settles its author,
+   * head and input; anything else is replaced as before. It is asked only for a success that is newer than this review.
+   */
+  keepPassPosted?: { sinceMs: number; trusted: () => Promise<boolean> };
   /** Combined commit-status reader; the default observes claims from every host. */
   fetchStatus?: GhApiFetcher;
   /** Injected raw poster (tests) — forwarded to {@link postReviewStatusGuarded} unchanged. */
@@ -16524,6 +16529,8 @@ export interface PostReviewPendingResult {
   outbox?: "posted" | "held";
   /** W1-T15389: the live head the lifecycle read found, when `standDownOnMovedHead` refused a moved head. */
   headMoved?: string;
+  /** W1-T17997: a trusted pass for this exact input was posted after this review began, so nothing was posted. */
+  passKept?: true;
   /** W1-T14872: the run whose live claim made this post a no-op; the caller's own run when it already holds the claim. */
   heldByRun?: string;
 }
@@ -16658,6 +16665,10 @@ export async function postReviewPending(opts: PostReviewPendingOpts): Promise<Po
       throw new Error("unrecognized remudero-review state");
     }
     if (status) liveStatus = { state: status.state === "error" ? "failure" : status.state, description: status.description };
+    if (status?.state === "success" && opts.keepPassPosted !== undefined &&
+        Date.parse(status.created_at ?? "") >= Math.floor(opts.keepPassPosted.sinceMs / 1000) * 1000 && await opts.keepPassPosted.trusted()) {
+      return { posted: false, passKept: true, reason: `another reviewer posted a pass for this exact head and input at ${status.created_at}, after this review began` };
+    }
     if (status?.state === "pending") {
       // W1-T14035: only the status's own writer is assessed; a run its text quotes is never taken over.
       const foreignRun = reviewLiveStatusWriterRun(status.description);
