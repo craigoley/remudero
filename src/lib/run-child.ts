@@ -1563,6 +1563,7 @@ export type FreshTreeReview = (
   onFailure?: (failure: string) => void,
   onEntry?: (entry: FreshTreeEntry) => void,
   onExit?: (exit: FreshTreeExit) => void,
+  onPhase?: (phase: string) => void,
 ) => Promise<number | undefined>;
 
 export type ReviewerCodeStartGate<D> = {
@@ -1604,6 +1605,8 @@ export function reviewerCodeStartGate<D extends object>(
   next: (prArg: string, rest: string[], deps: D & { reviewStartFreshness?: ReviewerCodeFreshness }) => Promise<number>,
   childFlags: (deps: D) => string[],
   reviewFromFreshTree?: FreshTreeReview,
+  /** W1-T17843: the caller's phase observer, so a review in a fresh tree reports to it as one in this process does. */
+  phaseObserver: (deps: D) => ((phase: string) => void) | undefined = () => undefined,
 ): ReviewerCodeStartGate<D> {
   let firstStale: { oldSha: string; newSha: string } | undefined;
   const fromFreshTree: ReviewerCodeStartGate<D>["fromFreshTree"] = async (prArg, rest, reviewDeps, freshness) => {
@@ -1623,7 +1626,7 @@ export function reviewerCodeStartGate<D extends object>(
         let failure: string | undefined;
         let entry: FreshTreeEntry = { kind: "unknown", reason: "launcher-did-not-report" };
         let exit: FreshTreeExit = { cause: "not-reported" };
-        const code = await reviewFromFreshTree(prArg, childArgs, read, (why) => { failure = why; }, (choice) => { entry = choice; }, (ended) => { exit = ended; });
+        const code = await reviewFromFreshTree(prArg, childArgs, read, (why) => { failure = why; }, (choice) => { entry = choice; }, (ended) => { exit = ended; }, phaseObserver(reviewDeps));
         return { code, failure, entry, exit, stale: staleFields(read) };
       };
       let ran = await attempt(freshness);
