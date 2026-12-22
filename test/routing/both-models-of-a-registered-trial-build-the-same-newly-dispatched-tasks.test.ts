@@ -11,11 +11,11 @@ import { fixedClock } from "#src/lib/clock.js";
 import type { Config } from "#src/lib/config.js";
 import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
 import { evaluateModelTrial, modelTrialPublication, MODEL_TRIAL_BUILD_STEP, MODEL_TRIAL_RESULT_STEP, parseModelTrials, type ModelTrial } from "#src/lib/model-trial.js";
-import { buildingTrial, runTrialBuildPair, trialBuildDispatcher, trialBuildOrder, trialBuildSettings, type TrialBuildInput } from "#src/lib/model-trial-builds.js";
+import { availableMemoryMib, buildingTrial, runTrialBuildPair, trialBuildDispatcher, trialBuildOrder, trialBuildSettings, type TrialBuildInput } from "#src/lib/model-trial-builds.js";
 import { gradeHeadOffLoop, type PairedAttemptRequest, type PairedAttemptResult } from "#src/lib/paired-trial.js";
 import type { AcceptanceCriterion, Task } from "#src/lib/plan.js";
-import type { ProviderCapacity } from "#src/lib/worker-provider.js";
-import { startWorkerEgressProxy, CONSOLE_HOST, type SpawnWorkerArgs, type WorkerResult } from "#src/lib/worker.js";
+import { providerEligibility, type ProviderCapacity } from "#src/lib/worker-provider.js";
+import { startWorkerEgressProxy, CONSOLE_HOST, workerHeadroomTiming, type SpawnWorkerArgs, type WorkerResult } from "#src/lib/worker.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
@@ -75,7 +75,15 @@ test("a pair waits for headroom and for memory beyond the next live start, and n
   const refused = async (over: Partial<TrialBuildInput>) => { const p = ports(t, over); return [await p.run(), p.asked.length]; };
   assert.deepEqual(await refused({ capacity: async () => undefined }), ["refused", 0]);
   assert.deepEqual(await refused({ capacity: async () => ({ ...READY, windows: [{ name: "weekly", usedPercent: 99 }] }) }), ["refused", 0]);
+  // An hour before its reset a window's reserve opens to live work, and stays closed to a pair.
+  const nearReset = (usedPercent: number): ProviderCapacity => ({ ...READY, windows: [{ name: "weekly", usedPercent, resetsAt: new Date(START + 2 * HOUR).toISOString() }] });
+  assert.equal(providerEligibility(nearReset(99), 5, workerHeadroomTiming(START + HOUR)).eligible, true, "setup: live work may spend it");
+  assert.deepEqual(await refused({ capacity: async () => nearReset(99) }), ["refused", 0]);
+  assert.deepEqual(await refused({ capacity: async () => nearReset(94) }), ["paired", 2]);
   assert.deepEqual(await refused({ availableMib: () => 1999 }), ["refused", 0]);
+  const container = (headroomMib: number) => ({ headroomMib, ceilingMib: 8000, workingSetMib: 8000 - headroomMib });
+  assert.deepEqual([availableMemoryMib(9000, container(1999)), availableMemoryMib(1500, container(7000)), availableMemoryMib(9000, { unbounded: true }),
+    availableMemoryMib(9000, { unread: "no cgroup" })], [1999, 1500, 9000, 0], "the pool with less room decides, and an unread one has none");
   assert.deepEqual(await refused({ dispatchAttempt: undefined }), ["inert", 0]);
   assert.deepEqual(await refused({ trials: () => [{ ...TRIAL, pairedBuilds: false }] }), ["inert", 0]);
   assert.deepEqual(await refused({ task: { id: "W1-T7", type: "recon", acceptance: CRITERIA } }), ["inert", 0]);

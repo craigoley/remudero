@@ -7,7 +7,8 @@
  * holds no GitHub token, and is never pushed, reviewed or merged (paired-trial.ts's seal). The task's own proofs grade it.
  *
  * Normal dispatch never waits for it and reads nothing back. There is no count limit: a pair starts when Claude's
- * subscription headroom is above the reserve and the host has memory for it AND for the next live start, which comes first.
+ * subscription headroom is above the whole reserve, also in the last day before a reset when live work may spend it, and
+ * the host and this container each have memory for it AND for the next live start, which comes first.
  */
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
@@ -18,6 +19,7 @@ import { readMemoryHeadroomFraction } from "./adaptive-wip.js";
 import { systemClock, type Clock } from "./clock.js";
 import { workerHomeDir, type Config } from "./config.js";
 import { writeAtomic } from "./fs-race-safe.js";
+import { readContainerMemoryHeadroom } from "./host-memory-shadow.js";
 import { resolveInstallRoot } from "./install-root.js";
 import { runtimeInstanceRegistryPrivateFile } from "./instance-registry-selection.js";
 import { MODEL_TRIAL_BUILD_STEP, modelTrialActive, readModelTrialResult, readModelTrials, type ModelTrial, type ModelTrialArm } from "./model-trial.js";
@@ -29,7 +31,7 @@ import { resolveProviderRoutingPolicy } from "./provider-routing-policy.js";
 import { experimentTaskIdentity } from "./routing-experiments.js";
 import { deriveTaskClass, implementRouteClass } from "./task-class.js";
 import { providerEligibility, type ProviderCapacity } from "./worker-provider.js";
-import { CONSOLE_HOST, workerHeadroomTiming, type spawnWorker } from "./worker.js";
+import { CONSOLE_HOST, type spawnWorker } from "./worker.js";
 
 const draw = (...parts: string[]): number => createHash("sha256").update(parts.join("\0")).digest().readUInt32BE(0) / 0x1_0000_0000;
 
@@ -89,8 +91,12 @@ export function trialBuildDispatcher(options: SealedPairedAttemptOptions & { spa
     spawn: sealedFromLiveBuild(options.spawn, [...new Set(hidden)], join(options.config.root, "tmp")) });
 }
 
-/** The memory available on this host now, in MiB. */
-const availableMemoryMib = (): number => readMemoryHeadroomFraction() * totalmem() / 1024 ** 2;
+/** The memory a worker started now can draw on, in MiB: the smaller of the host's and this container's, as normal dispatch
+ *  reads it. A container that cannot be read leaves no room: a pair is optional. */
+export function availableMemoryMib(hostMib = readMemoryHeadroomFraction() * totalmem() / 1024 ** 2, container = readContainerMemoryHeadroom()): number {
+  if ("unread" in container) return 0;
+  return "unbounded" in container ? hostMib : Math.min(hostMib, container.headroomMib);
+}
 
 export interface TrialBuildSettings {
   /** The effort the task's own mount names: the same for both models. */
@@ -176,7 +182,8 @@ export async function runTrialBuildPair(input: TrialBuildInput): Promise<TrialBu
     if (existsSync(taken)) return "refused"; // a task dispatched again already has its pair, and may by now have an answer to read
     const settings = input.settings();
     const capacity = await input.capacity();
-    const room = capacity === undefined ? undefined : providerEligibility(capacity, settings.reservePercent, workerHeadroomTiming(clock.now()));
+    const room = capacity === undefined ? undefined : providerEligibility(capacity, settings.reservePercent);
+    // No reset timing here: the reserve that live work may spend near a reset is never a pair's.
     if (room === undefined || !room.eligible || room.lane !== undefined) return "refused";
     if ((input.availableMib ?? availableMemoryMib)() < 2 * settings.memoryFloorMib) return "refused";
     writeAtomic(taken, JSON.stringify({ at: clock.iso() }));
