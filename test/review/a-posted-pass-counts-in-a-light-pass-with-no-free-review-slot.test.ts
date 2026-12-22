@@ -5,6 +5,7 @@ import { readLedgerLines } from "#src/lib/status.js";
 import { readReviewEvidenceRecord, renderReviewEvidenceRecord } from "#src/lib/review-evidence-record.js";
 import { reviewInputDigest } from "#src/lib/review.js";
 import { DEFAULT_SWEEP_POLICY, runSweepLightPass, type OpenPrView, type SweepDeps } from "#test/helpers/sweep-test.js";
+import { withGhShim, type GhShim, type GhShimRoute } from "#test/helpers/gh-shim.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 
 const NOW_MS = Date.now();
@@ -28,29 +29,24 @@ const pull = (over: Partial<OpenPrView> = {}): OpenPrView => ({
   autoMergeArmed: false, lastActivityAt: at(5), ...over,
 });
 
-interface Posted { body?: string; author?: { login: string; type: string }; statusBy?: string; state?: string; edited?: boolean; permission?: string; statusShape?: unknown; oid?: string }
+interface Posted { body?: string; author?: { login: string; type: string }; statusBy?: string; state?: string; edited?: boolean; permission?: string; statusShape?: unknown; oid?: string; delaySeconds?: number }
 
-/** The three GitHub reads behind the real evidence reader, with a count of the comment reads. */
-function github(posted: Posted, gate: Promise<void> = Promise.resolve()) {
+/** Answers the real evidence reader's three GitHub reads from the shared `gh` shim. */
+function answers(posted: Posted = {}): GhShimRoute[] {
   const { body = renderReviewEvidenceRecord(ROW), author = ADMIN, edited = false } = posted;
-  const calls = { comments: 0 };
-  const read = async (args: string[]): Promise<unknown> => {
-    const call = args.join(" ");
-    if (call.includes("/comments")) {
-      calls.comments++;
-      await gate;
-      return [[{ id: 7, body, user: author, created_at: at(5), updated_at: edited ? at(4) : at(5) }]];
-    }
-    if (call.includes("/permission")) return { permission: posted.permission ?? "admin" };
-    return posted.statusShape ?? { data: { repository: { nameWithOwner: "acme/remudero", object: { oid: posted.oid ?? HEAD, status: { context: {
-      context: "remudero-review", state: "SUCCESS", createdAt: at(6), description: `Verdict [review code ${CODE}]`,
-      creator: { login: posted.statusBy ?? author.login, __typename: author.type } } } } } } };
-  };
-  const reader: SweepDeps["readReviewEvidenceRecord"] = (pr, _read, onReject) => readReviewEvidenceRecord(pr, read, onReject);
-  return { calls, reader };
+  return [
+    { when: "issues/42/comments", delaySeconds: posted.delaySeconds, stdout: JSON.stringify([[{ id: 7, body, user: author, created_at: at(5),
+      updated_at: edited ? at(4) : at(5) }]]) },
+    { when: "/comments", stdout: "[[]]" },
+    { when: "/permission", stdout: JSON.stringify({ permission: posted.permission ?? "admin" }) },
+    { when: "api graphql", stdout: JSON.stringify(posted.statusShape ?? { data: { repository: { nameWithOwner: "acme/remudero",
+      object: { oid: posted.oid ?? HEAD, status: { context: { context: "remudero-review", state: "SUCCESS", createdAt: at(6),
+        description: `Verdict [review code ${CODE}]`, creator: { login: posted.statusBy ?? author.login, __typename: author.type } } } } } } }) },
+  ];
 }
+const commentReads = (shim: GhShim): number => shim.calls().filter((call) => call.includes("issues/42/comments")).length;
 
-function fixture(t: TestContext, reader: SweepDeps["readReviewEvidenceRecord"]) {
+function fixture(t: TestContext, reader: SweepDeps["readReviewEvidenceRecord"] = readReviewEvidenceRecord) {
   const ledgerPath = join(ownedFixtureDir(t, "t17950").dir, "ledger.ndjson");
   const reviewed: number[] = [];
   const deps: SweepDeps = {
@@ -62,13 +58,16 @@ function fixture(t: TestContext, reader: SweepDeps["readReviewEvidenceRecord"]) 
   return { deps, reviewed, rows };
 }
 
+const rejections = (rows: ReturnType<typeof fixture>["rows"]) =>
+  rows("sweep.review_evidence_recovery_failed").filter((row) => row.outcome === "rejected");
+
 /** Runs `body` while another pull request's review holds the only review lane. */
 async function withNoRoom(t: TestContext, body: () => Promise<void>): Promise<void> {
   let release!: () => void;
   const gate = new Promise<void>((resolve) => { release = resolve; });
   let started!: () => void;
   const running = new Promise<void>((resolve) => { started = resolve; });
-  const { deps } = fixture(t, undefined);
+  const { deps } = fixture(t);
   const holder = runSweepLightPass([pull({ prNumber: 9, prUrl: "https://github.com/acme/remudero/pull/9", taskId: "W1-T9",
     headSha: "9".repeat(40), reviewInputDigest: undefined, reviewState: "none" })],
   { ...deps, postReview: async () => { started(); await gate; } }, ONE_LANE);
@@ -77,9 +76,8 @@ async function withNoRoom(t: TestContext, body: () => Promise<void>): Promise<vo
 }
 
 test("W1-T17950 criterion 1: a light pass with no free review slot records a matching administrator pass and starts no reviewer", async (t) => {
-  const { reader } = github({});
-  const { deps, reviewed, rows } = fixture(t, reader);
-  await withNoRoom(t, async () => { await runSweepLightPass([pull()], deps, ONE_LANE); });
+  const { deps, reviewed, rows } = fixture(t);
+  await withGhShim(answers(), () => withNoRoom(t, async () => { await runSweepLightPass([pull()], deps, ONE_LANE); }));
   assert.deepEqual(reviewed, []);
   const posted = rows("review.posted");
   assert.equal(posted.length, 1);
@@ -91,12 +89,11 @@ test("W1-T17950 criterion 1: a light pass with no free review slot records a mat
 });
 
 test("W1-T17950 criterion 2: an adopted pass takes no review slot from the next pull request in the queue", async (t) => {
-  const { reader } = github({});
-  const { deps, reviewed, rows } = fixture(t, reader);
+  const { deps, reviewed, rows } = fixture(t);
   const next = pull({ prNumber: 43, prUrl: "https://github.com/acme/remudero/pull/43", taskId: "W1-T43", headSha: "b".repeat(40),
     reviewInputDigest: reviewInputDigest("b".repeat(40), "Another change."), lastActivityAt: at(1) });
   // Both wait for the same kind of review, and #42 has waited longer, so an unread pass would give it the one slot.
-  await runSweepLightPass([pull(), next], deps, ONE_LANE);
+  await withGhShim(answers(), () => runSweepLightPass([pull(), next], deps, ONE_LANE));
   assert.deepEqual(reviewed, [43]);
   assert.equal(rows("review.posted").length, 1);
   const queued = readLedgerLines(deps.ledgerPath).filter((row) => row.step === "sweep.disposed" && row.pr_number === 43);
@@ -105,33 +102,26 @@ test("W1-T17950 criterion 2: an adopted pass takes no review slot from the next 
 });
 
 test("W1-T17950 criterion 3: a posted pass that is not accepted is recorded with its reason once per head and is not read again until the pull request changes", async (t) => {
-  const { reader, calls } = github({ edited: true });
-  const { deps, rows } = fixture(t, reader);
-  await withNoRoom(t, async () => {
+  const { deps, rows } = fixture(t);
+  await withGhShim(answers({ edited: true }), (shim) => withNoRoom(t, async () => {
     await runSweepLightPass([pull()], deps, ONE_LANE);
     await runSweepLightPass([pull()], deps, ONE_LANE);
-    assert.equal(calls.comments, 1);
+    assert.equal(commentReads(shim), 1);
     await runSweepLightPass([pull({ lastActivityAt: at(0) })], deps, ONE_LANE);
-    assert.equal(calls.comments, 2);
-  });
-  assert.deepEqual(rows("sweep.review_evidence_rejected").map((row) => [row.head_sha, row.reason]),
+    assert.equal(commentReads(shim), 2);
+  }));
+  assert.deepEqual(rejections(rows).map((row) => [row.head_sha, row.reason]),
     [[HEAD, "the record was edited after it was posted"]]);
 });
 
 test("W1-T17950 criterion 4: two overlapping light passes record one posted pass once", async (t) => {
-  let release!: () => void;
-  const gate = new Promise<void>((resolve) => { release = resolve; });
-  const { reader, calls } = github({}, gate);
-  const { deps, reviewed, rows } = fixture(t, reader);
-  await withNoRoom(t, async () => {
-    const passes = [runSweepLightPass([pull()], deps, ONE_LANE), runSweepLightPass([pull()], deps, ONE_LANE)];
-    let settled = false;
-    const all = Promise.all(passes).finally(() => { settled = true; });
-    while (calls.comments < 2 && !settled) await new Promise((resolve) => setImmediate(resolve));
-    release();
-    await all;
-    assert.equal(calls.comments, 2);
-  });
+  let reads = 0;
+  const { deps, reviewed, rows } = fixture(t, (pr, _read, onReject) => { reads++; return readReviewEvidenceRecord(pr, undefined, onReject); });
+  // The slow comment read keeps both passes between their first ledger read and their write.
+  await withGhShim(answers({ delaySeconds: 1 }), () => withNoRoom(t, async () => {
+    await Promise.all([runSweepLightPass([pull()], deps, ONE_LANE), runSweepLightPass([pull()], deps, ONE_LANE)]);
+  }));
+  assert.equal(reads, 2);
   assert.deepEqual(reviewed, []);
   assert.equal(rows("review.posted").length, 1);
 });
@@ -153,14 +143,13 @@ test("W1-T17950 criterion 5: invariant:unmatched-pass-waits-for-the-fleet — a 
   };
   for (const [name, [posted, reason]] of Object.entries(cases)) {
     await t.test(name, async (t) => {
-      const { reader } = github(posted);
-      const { deps, reviewed, rows } = fixture(t, reader);
-      await withNoRoom(t, async () => { await runSweepLightPass([pull()], deps, ONE_LANE); });
+      const { deps, reviewed, rows } = fixture(t);
+      await withGhShim(answers(posted), () => withNoRoom(t, async () => { await runSweepLightPass([pull()], deps, ONE_LANE); }));
       assert.deepEqual(rows("review.posted"), []);
-      assert.deepEqual(rows("sweep.review_evidence_rejected").map((row) => row.reason), [reason]);
+      assert.deepEqual(rejections(rows).map((row) => row.reason), [reason]);
       const disposed = readLedgerLines(deps.ledgerPath).filter((row) => row.step === "sweep.disposed" && row.pr_number === 42);
       assert.match(String(disposed.at(-1)?.stand_down_reason), NO_ROOM);
-      await runSweepLightPass([pull()], deps, ONE_LANE);
+      await withGhShim(answers(posted), () => runSweepLightPass([pull()], deps, ONE_LANE));
       assert.deepEqual(reviewed, [42]);
     });
   }
@@ -174,5 +163,5 @@ test("W1-T17950 criterion 6: a failed evidence read adopts nothing and is tried 
     await runSweepLightPass([pull()], deps, ONE_LANE);
   });
   assert.equal(reads, 2);
-  assert.deepEqual([rows("review.posted"), rows("sweep.review_evidence_rejected")], [[], []]);
+  assert.deepEqual([rows("review.posted"), rejections(rows)], [[], []]);
 });

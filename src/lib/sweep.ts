@@ -38657,9 +38657,6 @@ function nameLightPassWaits(deps: SweepDeps, prNumber: number, note: LightPassPr
   if (rereadPrAtAct) deps.rereadPrAtAct = during("github_read", rereadPrAtAct);
 }
 
-/** W1-T17950: why a posted verdict was not adopted. Its reader is the once-per-head check in {@link adoptPostedReview}. */
-const REVIEW_EVIDENCE_REJECTED_STEP = "sweep.review_evidence_rejected";
-
 /** W1-T17950: per ledger and PR, the exact reading whose posted verdict was not adopted. A new comment moves the PR's
  *  activity time, so it is read again; the full pass reads without this memory. */
 const unadoptedPostedReviews = new Map<string, string>();
@@ -38686,10 +38683,10 @@ async function adoptPostedReview(pr: OpenPrView, mode: ReviewDispatchMode, hostG
     if (postedRowsForInput(pr, lines).length > 0) return "a review row for the exact input arrived during the evidence read";
     if (record === undefined) {
       unadoptedPostedReviews.set(memoryKey, postedReviewReading(pr));
-      if (rejection !== undefined && !lines.some((row) => row.step === REVIEW_EVIDENCE_REJECTED_STEP &&
+      if (rejection !== undefined && !lines.some((row) => row.step === "sweep.review_evidence_recovery_failed" &&
           row.pr_url === pr.prUrl && row.head_sha === pr.headSha && row.reason === rejection)) {
-        appendLine(deps.ledgerPath, { run_id: deps.runId, task_id: reviewOutcomeTaskIdFor(pr), step: REVIEW_EVIDENCE_REJECTED_STEP,
-          pr_number: pr.prNumber, pr_url: pr.prUrl, head_sha: pr.headSha, reason: rejection });
+        appendLine(deps.ledgerPath, { run_id: deps.runId, task_id: reviewOutcomeTaskIdFor(pr), step: "sweep.review_evidence_recovery_failed",
+          outcome: "rejected", pr_number: pr.prNumber, pr_url: pr.prUrl, head_sha: pr.headSha, reason: rejection });
       }
       return undefined;
     }
