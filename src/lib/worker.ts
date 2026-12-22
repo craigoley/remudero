@@ -542,7 +542,13 @@ export function selectWorkerProviderWithExclusions(
 ): ReturnType<typeof selectWorkerProviderForPolicy> & Omit<ProviderExclusionCandidateResult, "capacities"> {
   const candidates = providerExclusionCandidates(capacities, policy.reservePercent, excludeProviders, policy.routableProviders, timing,
     crossLabExclusion);
-  return { ...selectWorkerProviderForPolicy(candidates.capacities, policy, draw, timing),
+  const routed = selectWorkerProviderForPolicy(candidates.capacities, policy, draw, timing);
+  // W1-T17796: a provider the exclusion removed was never judged, so its bypass names the exclusion, not its capacity.
+  const bypass = routed.preferenceBypass;
+  const removed = bypass !== undefined && candidates.excludeProviders.includes(bypass.provider) &&
+    candidates.capacities.every((capacity) => capacity.provider !== bypass.provider);
+  return { ...routed,
+    ...(removed ? { preferenceBypass: { provider: bypass.provider, reason: "excluded" as const } } : {}),
     excludeProviders: candidates.excludeProviders,
     ...(candidates.exclusion_unhonoured ? { exclusion_unhonoured: candidates.exclusion_unhonoured } : {}) };
 }

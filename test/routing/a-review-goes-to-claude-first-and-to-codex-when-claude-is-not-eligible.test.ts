@@ -264,6 +264,7 @@ test("W1-T12172 criterion 3: when Claude is not eligible the reviewer goes to Co
       assert.deepEqual(excluded.routing.excludeProviders, ["claude"]);
       assert.equal(excluded.routing.exclusion_unhonoured, undefined, "Codex was an eligible alternative");
       assert.equal(excluded.routing.decision?.rule, "preference-bypassed");
+      assert.deepEqual(excluded.routing.preferenceBypass, { provider: "claude", reason: "excluded" });
     }
     // An exclusion of Codex leaves the preference in force.
     const codexExcluded = await route(root, { role: "reviewer", taskId: "W1-T12172", excludeProviders: ["codex"] });
