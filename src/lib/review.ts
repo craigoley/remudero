@@ -12364,6 +12364,9 @@ export const INSTRUMENT_SURFACE_EXCLUSIONS: Readonly<Record<string, string>> = {
   "scripts/clock-sweep-aggregate.mjs": "clock-drift ops tool for clock-sweep.yml, not a quality gate",
   "scripts/clock-sweep-deliver.mjs": "clock-drift ops tool for clock-sweep.yml, not a quality gate",
   "scripts/clock-sweep.mjs": "clock-drift ops tool for clock-sweep.yml, not a quality gate",
+  "scripts/pool-leak-search.mjs":
+    "VERIFIED NON-INSTRUMENT (W1-T17701) — names the file that leaks in a pool whose ci-shard already passed. Only " +
+    "pool-leak-search.yml runs it, after main's CI has completed, and it gates nothing.",
   "scripts/flake-retry-aggregate.mjs":
     "VERIFIED NON-INSTRUMENT (W1-T2904) — reads scripts/test-with-retry.mjs's own FLAKE-RETRY lines and " +
     "prints a per-test count. The only ci.yml job that runs it is flake-retry-aggregate, registered " +
