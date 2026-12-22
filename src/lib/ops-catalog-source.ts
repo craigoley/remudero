@@ -582,6 +582,26 @@ function nextTurn(): Promise<void> {
   return new Promise((resolve) => setImmediate(resolve));
 }
 
+/** The most blobs, and the longest time, one catalog pass reads between two turns of the event loop. */
+const BLOBS_PER_TURN = 64;
+const BLOB_TURN_MS = 10;
+
+/**
+ * Gives the event loop a turn after each slice of blob reads, never after each blob: on a busy loop a turn costs whatever
+ * else is due, so one per blob made the read's time the catalog's size times that. MEASURED 2026-12-21 on 3,358 cached
+ * shards: 0.3 s on a quiet loop, 68 s with 20 ms of other work in each turn.
+ */
+function turnGiver(): () => Promise<void> {
+  let blobs = 0;
+  let sliceStartedAt = performance.now();
+  return async () => {
+    if (++blobs < BLOBS_PER_TURN && performance.now() - sliceStartedAt < BLOB_TURN_MS) return;
+    await nextTurn();
+    blobs = 0;
+    sliceStartedAt = performance.now();
+  };
+}
+
 /** The checks every kept blob passes, from GitHub or from a parent: git's blob SHA-1 and strict UTF-8. */
 function verifiedBlob(blobSha: string, bytes: Uint8Array): KeptBlob {
   if (createHash("sha1").update(`blob ${bytes.length}\0`).update(bytes).digest("hex") !== blobSha) throw new Refusal("malformed");
@@ -647,10 +667,11 @@ async function readPass(
   const blobs: Array<{ label: string; text: string }> = [
     { label: "tasks.yaml", text: await readBlob(api, repo, monolith.sha, pass) },
   ];
+  // W1-T14876: a cached blob answers with no I/O wait, so without a turn a pass over thousands of blob files ran as one
+  // synchronous chain and held serve's event loop for 10 s and more (webhooks timed out).
+  const giveTurn = turnGiver();
   for (const e of shardEntries) {
-    // W1-T14876: a cached blob answers with no I/O wait, so without this a pass over thousands of blob files ran as one
-    // synchronous chain and held serve's event loop for 10 s and more (webhooks timed out). One turn per blob.
-    await nextTurn();
+    await giveTurn();
     blobs.push({ label: `tasks.d/${e.path}`, text: await readBlob(api, repo, e.sha, pass) });
   }
   return { monolith, shardDir, shardEntries, blobs };
@@ -827,17 +848,34 @@ export function acceptOfferedOpsCatalogBlobs(
   return { offered, kept, refused: offered - kept };
 }
 
+/** The default reads in flight, by repository and state dir, that a new caller may still share. */
+const joinableReads = new WeakMap<OpsCatalogApi, Map<string, Promise<OpsCatalogSnapshot>>>();
+
 /**
  * Read the target's catalog at one pinned commit: the newest one whose pass finished with the branch still naming it.
  * Never throws and never returns a partial Plan: every failure is one outcome code plus counts, with the transport
- * error's message dropped.
+ * error's message dropped. Callers that overlap share one read: 24 refresh asks at once made 24 whole-catalog reads. A read
+ * is shared only until it starts its closing ref read, so a caller never gets a commit confirmed before it asked.
  */
 export async function readOpsCatalogSnapshotAsync(
   target: OpsCatalogTarget,
   api: OpsCatalogApi = sharedDefaultOpsCatalogApi(),
   opts: OpsCatalogReadOptions = {},
 ): Promise<OpsCatalogSnapshot> {
-  return readSnapshot(target, api, snapshotStore, undefined, blobStateDir(api, opts), opts.bounds, opts.blobsOnly === true);
+  const stateDir = blobStateDir(api, opts);
+  if (opts.bounds !== undefined || opts.blobsOnly === true) {
+    return readSnapshot(target, api, snapshotStore, undefined, stateDir, opts.bounds, opts.blobsOnly === true);
+  }
+  const reads = joinableReads.get(api) ?? new Map<string, Promise<OpsCatalogSnapshot>>();
+  joinableReads.set(api, reads);
+  const key = JSON.stringify([target.repository, stateDir]);
+  const shared = reads.get(key);
+  if (shared !== undefined) return shared;
+  const close = (): void => { if (reads.get(key) === own) reads.delete(key); };
+  const own: Promise<OpsCatalogSnapshot> = readSnapshot(target, api, snapshotStore, undefined, stateDir, undefined, false,
+    (stage) => { if (stage === "final_ref") close(); }).finally(close);
+  reads.set(key, own);
+  return own;
 }
 
 /**
@@ -861,12 +899,12 @@ function blobStateDir(api: OpsCatalogApi, opts: OpsCatalogReadOptions): string |
 
 async function readSnapshot(
   target: OpsCatalogTarget, api: OpsCatalogApi, store: PlanRevisionStore, treeCache?: ShadowTreeCache, stateDir?: string,
-  io?: OpsCatalogBoundsIo, blobsOnly = false,
+  io?: OpsCatalogBoundsIo, blobsOnly = false, onStage: (stage: OpsCatalogRefusalStage) => void = () => {},
 ): Promise<OpsCatalogSnapshot> {
   const counts: OpsCatalogCounts = { treeEntries: 0, shards: 0, bytes: 0, passes: 0, fetchedObjects: [], cachedObjects: 0 };
   let refusalStage: OpsCatalogRefusalStage = "repository_identity";
   try {
-    const snapshot = await read(target, api, counts, store, stage => { refusalStage = stage; }, treeCache, stateDir, io, blobsOnly);
+    const snapshot = await read(target, api, counts, store, stage => { refusalStage = stage; onStage(stage); }, treeCache, stateDir, io, blobsOnly);
     // W1-T14564: an accepted binding is what a later refused read falls back to. Writing it never throws.
     if (stateDir !== undefined && !blobsOnly && snapshot.outcome === "ok" && snapshot.binding) {
       writeLastGoodBinding(stateDir, target.repository, snapshot.binding, (io?.clock ?? systemClock).now());
