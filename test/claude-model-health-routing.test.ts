@@ -13,7 +13,7 @@ import {
   resolveClaudeModelHealth,
   type ClaudeModelHealthReading,
 } from "../src/lib/claude-model-health.js";
-import { loadMounts, MountsError, mountsPath, type CapabilityLadder } from "../src/lib/mounts.js";
+import { loadMounts, MountsError, mountsPath, resolveClaudeModelAlias, type CapabilityLadder } from "../src/lib/mounts.js";
 import { ProviderCapacityBlockedError, type ProviderCapacity } from "../src/lib/worker-provider.js";
 import { readProviderRoutingStatus } from "../src/lib/provider-routing-status.js";
 import { createClaudeExecutableCache, spawnWorker, workerLedgerFields, type WorkerResult } from "../src/lib/worker.js";
@@ -365,6 +365,26 @@ test("all degraded Claude candidates admit only an enabled assigned Codex subscr
   }
 });
 
+test("an alias requested while the status feed is unreadable reaches the SDK as the exact model the table names", async () => {
+  for (const alias of ["opus", "sonnet"]) {
+    const root = workerFixtureRoot("rmd-health-alias-worker-");
+    let spawnedModel: string | undefined;
+    try {
+      const result = await spawnWorker({ ...workerArgs(root, {
+        readClaudeHealth: async () => ({ degradedModels: [], source: "unknown", detail: "status unavailable" }),
+        now: () => NOW,
+      }, ["claude"], (model) => { spawnedModel = model; }), model: alias });
+      const exact = resolveClaudeModelAlias(alias, capabilities());
+      assert.match(exact, /^claude-/, "the positive control: the table names an exact id for the alias");
+      assert.equal(spawnedModel, exact);
+      assert.equal(result.routedModel, exact, "the row names the model that was asked for, not the alias");
+      assert.equal(result.model, alias);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }
+});
+
 test("unknown advisory health preserves a Claude-only request and Codex-only installs never call Anthropic status", async () => {
   const root = workerFixtureRoot("rmd-health-unknown-worker-");
   let spawnedModel: string | undefined;
@@ -373,7 +393,7 @@ test("unknown advisory health preserves a Claude-only request and Codex-only ins
       readClaudeHealth: async () => ({ degradedModels: [], source: "unknown", detail: "status unavailable" }),
       now: () => NOW,
     }, ["claude"], (model) => { spawnedModel = model; }));
-    assert.equal(spawnedModel, "opus");
+    assert.equal(spawnedModel, resolveClaudeModelAlias("opus", capabilities()), "the table names the model, not the CLI's alias");
     assert.equal(claude.modelHealthState, "unknown");
 
     let healthReads = 0;
