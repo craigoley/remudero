@@ -1,6 +1,7 @@
 /**
  * W1-T17764 — an idle daemon inside its minimum lifetime holds its freshness restart while green pull requests wait for
- * review, for at most 30 minutes past the quiet window. On 2026-12-21 an idle daemon restarted past about 20 of them.
+ * review, or while reviews run in their own children, for at most 30 minutes past the quiet window. On 2026-12-21 an idle
+ * daemon restarted past about 20 waiting heads; on 2026-12-22 one restarted 16 seconds after it started its fourth review.
  */
 import assert from "node:assert/strict";
 import { mkdtempSync, writeFileSync } from "node:fs";
@@ -13,6 +14,7 @@ import { runDaemon, type DaemonFreshness } from "#src/lib/daemon.js";
 import * as judge from "#src/lib/deploy-judge.js";
 import { loadPlan } from "#src/lib/plan.js";
 import * as precedence from "#src/lib/review-precedence.js";
+import { registerChildWork, resetChildWork, settleChildWork } from "#src/lib/sweep.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 
 const MINUTE = 60_000;
@@ -38,9 +40,11 @@ function record(nowMs: number, prs: readonly number[]): void {
     prs.map((pr) => ({ prNumber: pr, headSha: `h${pr}`, checksState: "green" })), [], { reason: "backlog-not-sustained" });
 }
 
-/** An idle daemon that main moved past ten minutes after its boot; each sweep reads the queue `waitingAt` gives. */
-async function idleDaemon(waitingAt: (minute: number) => readonly number[]) {
+/** An idle daemon that main moved past ten minutes after its boot; each sweep reads the queue `waitingAt` gives, or none.
+ *  `onSweep` starts and settles review children as a sweep does. */
+async function idleDaemon(waitingAt: (minute: number) => readonly number[] | undefined, onSweep: (minute: number) => void = () => {}) {
   precedence.resetPrecedenceReadings();
+  resetChildWork();
   const plan = join(mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}idle-restart-reviews-`)), "tasks.yaml");
   writeFileSync(plan, "- id: A\n  title: a\n  repo: remudero\n  type: implement\n  depends_on: []\n  status: queued\n");
   let nowMs = START;
@@ -51,13 +55,19 @@ async function idleDaemon(waitingAt: (minute: number) => readonly number[]) {
     runOne: async (taskId) => ({ taskId, runId: "unused", merged: true, costUsd: 0, verdict: "merged" }),
     now: () => new Date(nowMs),
     sleep: async () => { nowMs += MINUTE; },
-    sweep: async () => { record(nowMs, waitingAt(minute())); return {}; },
+    sweep: async () => {
+      const waiting = waitingAt(minute());
+      if (waiting !== undefined) record(nowMs, waiting);
+      onSweep(minute());
+      return {};
+    },
     checkStop: () => (minute() >= 80 ? "80 minutes replayed" : undefined),
     checkFreshness: (): DaemonFreshness => minute() < 10 ? { stale: false } : { stale: true, oldSha: "a0", newSha: "a1", changes: change() },
     readLedgerLines: () => [],
     log: (step, extra = {}) => rows.push({ step, minute: minute(), extra }),
   }, { sweepWallClockBoundMs: 24 * 60 * MINUTE });
   precedence.resetPrecedenceReadings();
+  resetChildWork();
   return { summary, minute: minute(), decisions: rows.filter((row) => row.step === "daemon.freshness_decision"),
     quietEndsAt: rows.find((row) => row.step === "daemon.freshness_decision")!.minute + QUIET_MS / MINUTE };
 }
@@ -121,4 +131,59 @@ test("W1-T17764 criterion 3: every other release restarts exactly as before whil
   // Inside the quiet window, and for a busy daemon, the minimum lifetime holds under its own name as before.
   assert.deepEqual(at(now - 1, 20), at(now - 1, undefined));
   assert.equal(at(now, 20, { decision: decide({ busy: true }) }).reason, judge.MIN_LIFETIME_HOLD);
+});
+
+/** The fleet reviews running in their own children at 2026-12-22T05:31:56Z. */
+const RUNNING = [23125, 23154, 23137, 23148];
+const startReviews = () => {
+  for (const prNumber of RUNNING) registerChildWork({ runId: `review-${prNumber}`, kind: "review", taskId: `PR-${prNumber}`, prNumber, headSha: `h${prNumber}` });
+};
+
+test("W1-T17764 criterion 4: a daemon whose reviews run in their own children holds its idle restart", async () => {
+  // 2026-12-22T05:31:56.945Z: 19.3 minutes old, nothing busy in process, four review children running, and restarted.
+  const nowMs = Date.parse("2026-12-22T05:31:56.945Z");
+  const lifetimeStartedAtMs = nowMs - 1_159_767;
+  const stallShare = 1 - 7_911_705 / 10_800_000;
+  const staleSinceMs = nowMs - 11 * MINUTE;
+  const decision = judge.decideFreshnessRestart({ changes: [...change(), { sha: "a2", files: ["src/lib/sweep.ts"] }], busy: false, staleSinceMs, nowMs,
+    state: { total: 0, scoredShas: [] }, threshold, ageHorizonMs: 240 * MINUTE, stallShare });
+  const observed = (reviewsRunning: number) => judge.coalesceFreshnessRestart({ decision, newSha: "05294c7d", lastAdvanceAtMs: staleSinceMs, staleSinceMs,
+    nowMs, window: { value: 10 * MINUTE, reason: "test quiet window" }, threshold, lifetimeStartedAtMs, minLifetimeMs: 180 * MINUTE, stallShare, reviewsRunning });
+  assert.match(decision.reason, /^idle: nothing in flight/);
+  assert.equal(observed(0).reason, judge.IDLE_RELEASE, "the control: with no review running it restarts here");
+  assert.equal(observed(RUNNING.length).action, "hold");
+  assert.match(observed(RUNNING.length).reason, /\b4 review\(s\) run/);
+
+  // The daemon counts its own children, with no reading of the queue; the hold ends with the last of them, or at its limit.
+  const live = await idleDaemon(() => undefined, (minute) => {
+    if (minute === 0) startReviews();
+    if (minute === 35) for (const pr of RUNNING) settleChildWork(`review-${pr}`);
+  });
+  const held = live.decisions.filter((row) => row.extra.held_by === "review_queue");
+  assert.ok(held.length > 0, "the daemon held its restart for the running reviews");
+  for (const row of held) {
+    assert.equal(row.extra.action, "defer");
+    assert.equal(row.extra.reviews_running, 4);
+    assert.ok(!("reviews_waiting" in row.extra), "no reading was current");
+    assert.deepEqual(row.extra.busy_reasons, [], "a review child is not work a restart interrupts");
+  }
+  assert.equal(live.summary.stopReason, "stale");
+  assert.ok(live.minute >= 35 && live.minute < live.quietEndsAt + 30, `restarted at minute ${live.minute}, once the reviews ended`);
+  const unending = await idleDaemon(() => undefined, (minute) => { if (minute === 0) startReviews(); });
+  assert.equal(unending.summary.stopReason, "stale");
+  assert.equal(unending.minute, unending.quietEndsAt + 30);
+});
+
+test("W1-T17764 criterion 5: a daemon that always has reviews restarts at its normal minimum life", () => {
+  // The advance lands late, so the hold's own limit would end after the minimum life does.
+  for (const stallShare of [0, 0.25]) {
+    const floorMs = judge.freshnessMinLifetimeForStall(180 * MINUTE, stallShare);
+    const late = { lastAdvanceAtMs: floorMs - 15 * MINUTE, staleSinceMs: floorMs - 15 * MINUTE, stallShare };
+    const always = { ...late, reviewsWaiting: 40, reviewsRunning: 4 };
+    assert.equal(at(floorMs - 1, undefined, late).action, "restart", "the control: the idle release fires inside the minimum life");
+    assert.equal(at(floorMs - 1, undefined, always).action, "hold");
+    const normal = at(floorMs, undefined, late);
+    assert.equal(normal.action, "restart");
+    assert.deepEqual(at(floorMs, undefined, always), normal, `stall share ${stallShare}`);
+  }
 });
