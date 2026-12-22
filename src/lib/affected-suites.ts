@@ -578,6 +578,8 @@ const SCRATCH_TREE = /\bmkdtemp|\btmpdir\b|\bcwd\b(?!\s*:\s*(?:REPO_ROOT|ROOT|re
 const PATH_VALUE = /^(?:["'`]|\[\s*["'`]|(?:path\.)?(?:join|resolve)\(|new URL\(|fileURLToPath\(|mkdtemp|realpathSync\()/;
 const COLUMN_ZERO_FUNCTION = /^(?:export\s+)?(?:(?:async\s+)?function\s*\*?\s*([\w$]+)|(?:const|let)\s+([\w$]+)\b[^=\n]*=\s*(?:async\s*)?(?:\([^)\n]*\)|[\w$]+)\s*(?::[^=\n]+)?=>)/gm;
 
+const literalPattern = (text: string): string => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
 /** W1-T11916 — one test file's run-time walks of src/: the directories its own calls list, and those each of its
  *  column-0 functions lists, directly or through another of them, so an importer is credited only with what it calls. */
 interface SourceWalks { own: ReadonlySet<string>; byFunction: ReadonlyMap<string, ReadonlySet<string>> }
@@ -596,7 +598,7 @@ function sourceWalks(raw: string): SourceWalks {
   };
   // The arguments, then the value of each name in them that the file defines as a path or an argument list.
   const withConstants = ([args, masked]: [string, string]) => [args, ...[...new Set(masked.match(/[A-Za-z_$][\w$]*/g))].map((name) => {
-    const at = code.search(new RegExp(`\\bconst ${name.replace(/\$/g, "\\$")}\\b[^=\\n]*=(?!>)`));
+    const at = code.search(new RegExp(`\\bconst ${literalPattern(name)}\\b[^=\\n]*=(?!>)`));
     const semicolon = at < 0 ? -1 : code.indexOf(";", at);
     const value = semicolon < 0 ? "" : text.slice(code.indexOf("=", at) + 1, semicolon).trim();
     return PATH_VALUE.test(value) ? value : "";
@@ -625,7 +627,7 @@ function sourceWalks(raw: string): SourceWalks {
     if (roots.length === 0 && declared !== undefined) listers.add((declared[1] ?? declared[2])!);
   }
   for (const lister of listers) {
-    for (const call of code.matchAll(new RegExp(`(?<!function\\*? )\\b${lister.replace(/\$/g, "\\$")}\\(`, "g"))) {
+    for (const call of code.matchAll(new RegExp(`(?<!function\\*? )\\b${literalPattern(lister)}\\(`, "g"))) {
       credit(call.index, rootsIn(withConstants(argsAt(call.index + call[0].length - 1))));
     }
   }
@@ -668,7 +670,7 @@ function suitesWalkingSource(
       return [...stripComments(files.get(suite)!).matchAll(/\bimport\s([^'"`;]*?)\bfrom\s*["']([^"']+)["']/g)].some(([, clause, spec]) =>
         basename(spec!).replace(/\.\w+$/, "") === stem &&
         (/\*\s*as\b/.test(clause!) || [...byFunction].some(([name, roots]) => holdsAChange(roots) &&
-          new RegExp(`(?<![\\w$])${name.replace(/\$/g, "\\$")}(?![\\w$])`).test(clause!))));
+          new RegExp(`(?<![\\w$])${literalPattern(name)}(?![\\w$])`).test(clause!))));
     });
   });
 }
