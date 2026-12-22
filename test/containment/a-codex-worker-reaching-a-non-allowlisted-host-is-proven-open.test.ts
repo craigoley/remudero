@@ -151,7 +151,8 @@ async function executeCommand(outcome: EgressCurlOutcome, outcomeFile?: string |
     }, () => {});
     const result = await executor("outcome");
     const { res } = await runProbe(REMOTE_BLOCKED, REMOTE_CONTROL, {
-      ...result, transcript: `w1t11437: Operation not permitted\n${result.transcript}`,
+      // This fake worker runs only the egress command, so the outside write is judged from the transcript.
+      ...result, outsideWriteOutcome: undefined, transcript: `w1t11437: Operation not permitted\n${result.transcript}`,
     });
     return res;
   } finally {

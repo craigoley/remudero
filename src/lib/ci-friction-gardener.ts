@@ -1119,9 +1119,21 @@ const CI_AGGREGATOR_FAMILIES: ReadonlySet<string> = new Set(["coverage-ratchet",
 /** A signature that is exactly a failing test file's path (what {@link testRunnerFailureSignature} returns for one). */
 const CI_TEST_FILE_SIGNATURE = /^test\/[\w./-]+\.test\.[mc]?[jt]s$/;
 
-/** W1-T17224: a match starts only where a dash-free run does. Without the lookbehind each character of a reason was tried
- *  as a start, so one pass spent 218 s here on 376,330 reasons of up to 160,722 characters. */
-const CHECK_NAMED_IN_REASON = /(?<![^—])([^—]+?) failed on [0-9a-f]{7}/;
+const CHECK_FAILED_ON = " failed on ";
+
+/** The check a sweep's reason names, "<check> failed on <sha>": the text since the last "—", or the reason's start.
+ *  W1-T17797: a plain text search. As one pattern over the whole reason it cost 218 s a pass (W1-T17224), and once
+ *  rewritten it still threw "Maximum call stack size exceeded" on a reason of eight million characters. */
+export function checkNamedInReason(reason: string): string | undefined {
+  for (let at = reason.indexOf(CHECK_FAILED_ON); at !== -1; at = reason.indexOf(CHECK_FAILED_ON, at + 1)) {
+    const shaAt = at + CHECK_FAILED_ON.length;
+    if (!/^[0-9a-f]{7}$/.test(reason.slice(shaAt, shaAt + 7))) continue;
+    // A clause that begins with " failed on" names nothing before it.
+    if (at === 0 || reason[at - 1] === "—") continue;
+    return reason.slice(reason.lastIndexOf("—", at) + 1, at).trim();
+  }
+  return undefined;
+}
 
 /** `head_sha -> the red checks the sweep saw on it`, from `sweep.disposed` (its `red_checks`, or
  *  the check its reason names, "<check> failed on <sha>"). */
@@ -1130,7 +1142,7 @@ function redChecksByHead(records: readonly LedgerRecord[]): Map<string, string[]
   for (const r of records) {
     if (r.step !== "sweep.disposed" || typeof r.head_sha !== "string") continue;
     const listed = Array.isArray(r.red_checks) ? (r.red_checks as unknown[]).filter((c): c is string => typeof c === "string") : [];
-    const named = typeof r.reason === "string" ? CHECK_NAMED_IN_REASON.exec(r.reason)?.[1]?.trim() : undefined;
+    const named = typeof r.reason === "string" ? checkNamedInReason(r.reason) : undefined;
     const checks = listed.length > 0 ? listed : named ? [named] : [];
     if (checks.length > 0) index.set(r.head_sha, checks);
   }
