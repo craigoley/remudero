@@ -11,6 +11,7 @@ import { test, type TestContext } from "node:test";
 
 import { stagedTaskFileIds } from "#src/lib/feedback-landing.js";
 import { failedGitAnswer, filedTaskId, filedTaskIdAsync, filedTaskIds, hostFiledIdSources, hostFiledIdSourcesAsync } from "#src/lib/filed-task-ids.js";
+import { GardenMintBudget } from "#src/lib/gardener.js";
 import { planDestinationPath } from "#src/lib/plan-destination.js";
 import {
   releaseTaskIdReservation, releaseTaskIdReservationAsync, RESERVATION_RELEASED_STEP, RESERVATION_RELEASE_SKIPPED_STEP,
@@ -177,7 +178,11 @@ test("every deletion of a reservation is recorded before it is pushed, and one t
 test("a retry whose id another writer now holds files under a new id, and the other writer's failure deletes nothing", async (t) => {
   for (const awaited of [false, true]) {
     const w = world(t);
-    const mint = ciLearningTaskIdMinter(w.pub.clone.dir, w.log, undefined, { destinationSnapshot: null, destinationStateDir: () => w.stateDir });
+    // The minter bounds each later git call by three times this mint's own duration, under two seconds here, and a call
+    // cut off there keeps the id by design. A loaded runner must not decide which of the two this test sees.
+    const budget = new GardenMintBudget(() => 600_000);
+    budget.observe = () => {};
+    const mint = ciLearningTaskIdMinter(w.pub.clone.dir, w.log, undefined, { budget, destinationSnapshot: null, destinationStateDir: () => w.stateDir });
     const retake = async (kept: { taskId: string; sha?: string }) => (awaited ? mint.retakeAsync!(kept, LANDING) : mint.retake!(kept, LANDING));
     const id = mint(LANDING);
     const kept = { taskId: id, sha: mint.heldSha(id) };
@@ -186,7 +191,7 @@ test("a retry whose id another writer now holds files under a new id, and the ot
     // The landing refused the file and gave the id back; nobody took it, so the retry reserves it again.
     if (awaited) await mint.releaseAsync!(id, "refused"); else mint.release!(id, "refused");
     assert.equal(w.refSha(id), "");
-    assert.equal(await retake(kept), true);
+    assert.equal(await retake(kept), true, JSON.stringify(w.rows));
     const again = mint.heldSha(id)!;
     assert.equal(w.refSha(id), again, "the retry holds a real reservation, not a memory of one");
 
