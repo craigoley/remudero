@@ -12,7 +12,8 @@
  * no other one is open, about 1.2 s per GB, inside the stall being recorded. So the first stall of a boot also opens
  * a HELD profile, and the sampler then STAYS ON between stalls: every later start finds it open and skips the walk.
  * The held profile is replaced every {@link LOOP_STALL_HELD_PROFILE_MS}, the new one opened before the old one closes,
- * so its samples stay bounded and no walk returns. Nothing reads it.
+ * so its samples stay bounded and no walk returns. That goes on inside a stall, which can outlast the period: only a
+ * single native call that holds the main thread delays it, as it delays every inspector command. Nothing reads it.
  *
  * THE BOUND IS DERIVED, NOT PICKED ({@link loopStallBoundMs}): the daemon's interval plus a quantile of the
  * lags it has observed in this process. Before the daemon's first tick there is no bound and no watchdog.
@@ -500,6 +501,7 @@ const tick = () => {
   const bound = Atomics.load(shared, ${BOUND});
   const onset = Atomics.load(shared, ${ONSET});
   if (!stall && onset > 0 && now - lastChangeAt > onset) run(() => begin(beat, now));
+  else if (stall && now - heldAt >= heldMs) run(hold);
   else if (stall && now - stall.chunkAt >= bound) run(rotate);
 };
 tick();

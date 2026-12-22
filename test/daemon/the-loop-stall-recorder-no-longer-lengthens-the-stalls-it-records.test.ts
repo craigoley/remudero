@@ -68,11 +68,14 @@ function arm(prelude: string, heldMs?: number) {
     eval: true, workerData: { ...workerData, ...(heldMs === undefined ? {} : { heldMs }), probe: probe.buffer } }) });
   profiler.observe({ lagMs: 1, intervalMs: 100 }, (step, extra) => rows.push({ step, ...extra }));
   const count = (step: string) => rows.filter((row) => row.step === step).length;
-  return { probe, rows, profiler, count, async stall(ms: number) {
+  return { probe, rows, profiler, count, /** Resolves with the held profiles replaced while the loop was blocked. */ async stall(ms: number): Promise<number> {
     const seen = count(PROFILE_STEP);
+    const closed = Atomics.load(probe, HELD_CLOSED);
     const end = performance.now() + ms;
     while (performance.now() < end) Array.from({ length: 1000 }, (_, i) => i * 31);
+    const replaced = Atomics.load(probe, HELD_CLOSED) - closed;
     await waitFor(() => count(PROFILE_STEP) > seen || count(FAILED_STEP) > 0, "the stall's row");
+    return replaced;
   } };
 }
 
@@ -97,9 +100,11 @@ test("W1-T17770 criterion 2: the held profile is replaced while another is open,
     await sleep(60);
     await stall(400);
     await waitFor(() => Atomics.load(probe, HELD_CLOSED) >= 3, "three replacements");
-    await stall(400);
+    // One stall many periods long: no beat changes inside it, and the held profile is still replaced.
+    const replaced = await stall(1_500);
+    assert.ok(replaced >= 3, `replaced ${replaced} times inside one stall`);
     assert.equal(probe[WALKS], 1);
-    assert.equal(probe[MOST_OPEN], 2, "one held profile, and one more while it is replaced or a stall is recorded");
+    assert.equal(probe[MOST_OPEN], 3, "one held profile, one for the stall, and one more while the held one is replaced");
   } finally {
     profiler.stop();
   }
@@ -128,7 +133,8 @@ test("W1-T17770 criterion 4: V8 itself holds and replaces the profile between tw
     await sleep(60);
     await stall(400);
     await waitFor(() => Atomics.load(probe, HELD_CLOSED) >= 2, "V8 to report two held profiles closed");
-    await stall(400);
+    const replaced = await stall(1_500);
+    assert.ok(replaced >= 3, `V8 reported ${replaced} held profiles closed inside one stall`);
     assert.equal(count(PROFILE_STEP), 2);
     assert.equal(count(FAILED_STEP), 0);
   } finally {
