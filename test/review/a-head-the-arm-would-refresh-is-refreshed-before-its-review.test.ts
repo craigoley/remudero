@@ -203,13 +203,12 @@ test("W1-T17021 criterion 1: a head whose own file main already changed is refre
   assert.deepEqual(update.map((row) => [row.outcome, row.expected_head_sha]), [["updated", HEAD]]);
 });
 
-test("W1-T17021 criterion 1: a refresh-relevant path main changed refreshes the head too", async (t) => {
-  const run = await review(t, { world: { mainFiles: ["package.json", "docs/reviews.md"] } });
-  assert.equal(run.reviews, 0);
-  assert.equal(run.updates.length, 1);
-  const [stood] = steps(run, "review.stood_down");
-  assert.equal(stood?.cause, "baseline");
-  assert.deepEqual(stood.main_changed_files, ["package.json"]);
+// W1-T17774 reverses W1-T17021's answer here: one package bump on main refreshed 13 open heads in a night, before any review.
+const SHARED = ["package.json", "package-lock.json", "scripts/write-only-ledger-step-baseline.json"];
+
+test("W1-T17774 criterion 1: a head is reviewed as it stands when main changed only shared refresh paths and none of its files", async (t) => {
+  for (const path of SHARED) assertReviewed(await review(t, { world: { mainFiles: [path, "docs/reviews.md"] } }), path);
+  assertReviewed(await review(t, { world: { mainFiles: SHARED } }), "all of them");
 });
 
 test("W1-T17021 criterion 1: the model reviewer is queried for an untouched head and never for a refreshed one", async (t) => {
@@ -452,4 +451,24 @@ test("W1-T17021 criterion 4: a file main changes while the review runs is still 
   assert.deepEqual(armed, [], "the stale head is not armed");
   assert.deepEqual(run.updates, [PUT], "the arm step's own request, unchanged");
   assert.deepEqual(steps(run, "automerge.direct_merge_updated").map((row) => [row.prior_head_sha, row.main_changed_own_files]), [[HEAD, [OWN]]]);
+});
+
+test("W1-T17774 criterion 2: invariant:arm-still-refreshes — after a pass, the arm refreshes that head for main's shared change before it merges", async (t) => {
+  for (const path of SHARED) {
+    const after = await armStep(t, { mainFiles: [path, "docs/reviews.md"] }, []);
+    assert.equal(after.outcome, "direct-merge-updated", path);
+    assert.deepEqual(after.updates, [PUT], path);
+    assert.deepEqual(after.written.filter((row) => row.step === "automerge.direct_merge_updated")
+      .map((row) => [row.own_files_cause, row.main_changed_own_files]), [["baseline", [path]]], path);
+  }
+});
+
+test("W1-T17774 criterion 3: invariant:own-files-still-refresh — main's change to one of the head's own files still refreshes it before its review", async (t) => {
+  // A shared path beside the head's own file, and a shared path that IS one of the head's own files.
+  for (const world of [{ mainFiles: [OWN, "package.json"] }, { prFiles: [OWN, "package.json"], mainFiles: ["package.json"] }]) {
+    const run = await review(t, { world });
+    assert.equal(run.reviews, 0, "no reviewer is spent");
+    assert.equal(run.updates.length, 1);
+    assert.equal(steps(run, "review.stood_down")[0]?.cause, "overlap");
+  }
 });
