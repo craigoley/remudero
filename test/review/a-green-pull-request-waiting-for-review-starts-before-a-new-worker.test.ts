@@ -16,7 +16,7 @@ import { appendLedger } from "#src/lib/ledger.js";
 import { loadPlan } from "#src/lib/plan.js";
 import { DEFAULT_POLL_INTERVAL_MS } from "#src/lib/poll-interval.js";
 import {
-  PRECEDENCE_WIDTH_REASON, reviewPrecedence, reviewPrecedenceHold, waitingGreenHeadsFromLedger, yieldingFixClaim,
+  PRECEDENCE_WIDTH_REASON, reviewPrecedence, reviewPrecedenceHold, waitingGreenHeadsFromLedger, yieldingFixClaim, resetPrecedenceReadings,
 } from "#src/lib/review-precedence.js";
 import { readLedgerLines } from "#src/lib/status.js";
 import {
@@ -83,6 +83,7 @@ function fixture(t: TestContext) {
 
 /** Ends any held spell this process carries from an earlier test, through the public entry points. */
 function endSpells(): void {
+  resetPrecedenceReadings();
   yieldingFixClaim("light", () => ({ admitted: true }), [], T0, undefined, [])({ prNumber: 1 });
   reviewPrecedenceHold("dispatch", T0, CADENCE);
 }
@@ -94,7 +95,7 @@ test("W1-T12712 criterion 1 reviewPrecedence yields only for a green head past o
   assert.equal(reviewPrecedence({ ...at, waitingGreenHeads: [{ prNumber: 7, sinceMs: T0 - CADENCE }] }), "proceed",
     "a wait of exactly one cadence is not longer than it");
   assert.equal(reviewPrecedence({ ...at, waitingGreenHeads: [] }), "proceed");
-  for (const widthReason of ["backlog-not-sustained", "memory-reserve", "healthy-window", undefined]) {
+  for (const widthReason of ["backlog-not-sustained", "provider-headroom", "healthy-window", undefined]) {
     assert.equal(reviewPrecedence({ ...at, widthReason, waitingGreenHeads: [head] }), "proceed", String(widthReason));
   }
   assert.equal(reviewPrecedence({ ...at, cadenceMs: 0, waitingGreenHeads: [head] }), "proceed");
