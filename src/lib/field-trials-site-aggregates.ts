@@ -10,6 +10,7 @@ import { appCloneToken, appWriteProof, SITE_IMPORT_BASE, SITE_IMPORT_OWNER, SITE
 import type { GhApiFetcher } from "./open-prs-rest.js";
 import { createPlanPrRest, probeExistingPlanPr, ratifyPrCreateRestArgs, ratifyPrProbeRestArgs } from "./plan-pr-emitter.js";
 import { execFileRouted } from "./spawn-helper.js";
+import { namesWithheldModel } from "./withheld-models.js";
 import { hostWorktreeGitEnv, hostWorktreeGitAsync } from "./worktree-git.js";
 
 const OWNER = SITE_IMPORT_OWNER;
@@ -144,7 +145,8 @@ async function checkout(dir: string, token: string, url: string): Promise<SiteBa
   return { baseSha, baseTree };
 }
 
-function derivations(input: SiteAggregateInput, dir: string, scratch: string, run: PreflightSpawn, token: SiteCloneToken) {
+function derivations(input: SiteAggregateInput, dir: string, scratch: string, run: PreflightSpawn, token: SiteCloneToken,
+  withheld: (text: string) => boolean) {
   const env = { PATH: process.env.PATH, TMPDIR: process.env.TMPDIR };
   const command = async (file: string, args: string[], label: string, extraEnv?: NodeJS.ProcessEnv): Promise<string> => {
     const result = await run(file, args, { cwd: dir, env: { ...env, ...extraEnv } });
@@ -180,6 +182,7 @@ function derivations(input: SiteAggregateInput, dir: string, scratch: string, ru
   async function candidate(artifact: Artifact, previous: unknown, value: object, asOf: string, sha256: string, derivation: string,
     field: "asOf" | "weekStart", stamp: string): Promise<Candidate | undefined> {
     const content = JSON.stringify(value, null, 2) + "\n";
+    if (withheld(content)) throw new Error(`${artifact.name}: names a model whose results may not be published yet`);
     await check(artifact, save(`${artifact.name}-candidate.json`, content));
     if (isDeepStrictEqual(previous, value)) return undefined;
     if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z$/.test(stamp)
@@ -223,7 +226,7 @@ function derivations(input: SiteAggregateInput, dir: string, scratch: string, ru
         servedModelObserved: number; apiCostUsd: number; subscriptionNotionalUsd: number;
       }[];
       const cents = (amount: number) => Math.round(amount * 100) / 100;
-      const rows = summed.filter(row => row.workerCallsOk + row.workerCallsFailed >= 100).map(row => ({
+      const rows = summed.filter(row => row.workerCallsOk + row.workerCallsFailed >= 100 && !withheld(String(row.modelId))).map(row => ({
         modelId: row.modelId, assignments: row.assignments, callsOk: row.workerCallsOk, callsFailed: row.workerCallsFailed,
         apiCostUsd: cents(row.apiCostUsd), subscriptionNotionalUsd: cents(row.subscriptionNotionalUsd), servedObserved: row.servedModelObserved,
       })).sort((a, b) => b.callsOk + b.callsFailed - a.callsOk - a.callsFailed);
@@ -237,7 +240,8 @@ function derivations(input: SiteAggregateInput, dir: string, scratch: string, ru
     const labels = Object.keys(byFleet) as (keyof typeof byFleet)[];
     const daysSinceEpoch = Math.ceil(Date.parse(input.nowIso) / DAY) + 1;
     const rawRecon = await node([RECON_SCRIPT, String(daysSinceEpoch), ...labels.map(label => `${label}=${input.ledgers[label]}`)], MERGE.name);
-    const recon = JSON.parse(rawRecon) as { asOf: string; sources: { label: string; files: number; newestTs: string }[] };
+    const recon = JSON.parse(rawRecon) as { asOf: string; sources: { label: string; files: number; newestTs: string }[];
+      tasks?: { firstModel?: string | null }[] };
     const missing = labels.filter(label => recon.sources?.some(source => source.label === label && source.files > 0 && source.newestTs) !== true);
     if (missing.length > 0) throw new Error(`model-task-merge-rate: recon did not observe these ledgers: ${missing.join(", ")}`);
     if (recon.asOf > merge.asOf) {
@@ -254,7 +258,7 @@ function derivations(input: SiteAggregateInput, dir: string, scratch: string, ru
       const sourceSha256 = digest(rawRecon);
       const options = { cohortStart, cohortEnd, sourceSha256, derivation: merge.derivation, consentAt: merge.consent.at };
       const value = JSON.parse(await module(MERGE, "deriveModelTaskMergeRate",
-        [save("recon.json", rawRecon), save("merges.json", JSON.stringify(prs)), save("merge-options.json", JSON.stringify(options))],
+        [save("recon.json", JSON.stringify({ ...recon, tasks: (recon.tasks ?? []).filter(task => !withheld(task.firstModel ?? "")) })), save("merges.json", JSON.stringify(prs)), save("merge-options.json", JSON.stringify(options))],
         `${MERGE.name} derivation`)) as PublishedMerge;
       if (!isDeepStrictEqual(value.consent, merge.consent) || value.settleDays !== merge.settleDays || value.derivation !== merge.derivation) {
         throw new Error("model-task-merge-rate: derivation changed the published consent, settlement or provenance");
@@ -317,7 +321,7 @@ async function publish(fetch: GhApiFetcher, week: string, changes: Candidate[], 
 }
 
 export async function runSiteAggregateRefresh(input: SiteAggregateInput,
-  deps: Pick<PreflightFastDeps, "spawn"> & { fetch?: GhApiFetcher; cloneToken?: SiteCloneToken; siteUrl?: string; checkout?: SiteCheckout } = {},
+  deps: Pick<PreflightFastDeps, "spawn"> & { fetch?: GhApiFetcher; cloneToken?: SiteCloneToken; siteUrl?: string; checkout?: SiteCheckout; withheld?: (text: string) => boolean } = {},
 ): Promise<SiteAggregateOutcome> {
   const plan = planSiteAggregateRefresh(input);
   if (!plan) return { state: "unchanged", week: input.completedWeek ?? "", reason: "already-staged" };
@@ -350,7 +354,7 @@ export async function runSiteAggregateRefresh(input: SiteAggregateInput,
     scratch = mkdtempSync(join(input.checkoutRoot, "weekly-"));
     const dir = join(scratch, "site");
     const base = await (deps.checkout ?? checkout)(dir, grant.token, deps.siteUrl ?? `https://github.com/${SITE}.git`);
-    const changes = await derivations(input, dir, scratch, run, token)(closedWeek);
+    const changes = await derivations(input, dir, scratch, run, token, deps.withheld ?? namesWithheldModel)(closedWeek);
     if (changes.length === 0) return { state: "unchanged", week, reason: "no-changes" };
     phase = "write-failed";
     let write = deps.fetch;

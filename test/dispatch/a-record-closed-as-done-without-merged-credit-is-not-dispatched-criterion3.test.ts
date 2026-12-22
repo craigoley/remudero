@@ -41,7 +41,7 @@ test("W1-T16030 criterion 3: queued and credited records keep their existing fil
   assert.deepEqual([...reads].sort(), plan.tasks.map(({ id }) => id).sort());
   const reasons = filtered.snapshot();
   assert.deepEqual(reasons["already-merged"].ids, [...credited]);
-  assert.deepEqual(reasons.blocked.ids, ["W1-T2"]);
+  assert.deepEqual(reasons.held.ids, ["W1-T2"]);
   assert.deepEqual(reasons["credit-indeterminate"].ids, ["W1-T6"]);
 });
 

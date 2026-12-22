@@ -1,6 +1,6 @@
 /**
- * W1-T17747 — a green pull request that waits for review holds a new build and a new fix round while any shortage of host
- * workers, CPU or memory keeps the review width down, and the build dispatch reads the whole queue for as long as the
+ * W1-T17747 — a green pull request that waits for review holds a new build while any shortage of host workers, CPU or memory
+ * keeps the review width down (W1-T17761: a fix round for a queued pull request starts as it did before), and the build dispatch reads the whole queue for as long as the
  * sweep's own pace says the reading stands. On 2026-12-21 builds kept starting past 10 to 17 waiting pull requests.
  */
 import assert from "node:assert/strict";
@@ -44,13 +44,6 @@ function yields(reason: string): void {
   const now = start();
   const waitingGreenHeads = [{ prNumber: 7, sinceMs: now - 2 * CADENCE }];
   assert.equal(reviewPrecedence({ waitingGreenHeads, cadenceMs: CADENCE, nowMs: now, widthReason: reason }), "yield");
-  let claimed = 0;
-  const claim = yieldingFixClaim("light", () => { claimed += 1; return { admitted: true } as const; },
-    rows(reason, 7, now - 2 * CADENCE), now, undefined, [head(7)]);
-  const refused = claim({ prNumber: 9 });
-  assert.equal(refused.admitted, false);
-  assert.match(refused.admitted ? "" : refused.reason, new RegExp(`#7\\) and the review width is held by ${reason} `));
-  assert.equal(claimed, 0, "the held round never reaches the claim");
   pass(now, reason);
   for (const surface of ["dispatch", "lane-refill"]) {
     const hold = reviewPrecedenceHold(surface, now, CADENCE);
