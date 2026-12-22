@@ -143,6 +143,38 @@ test("free pages are given back in steps where the database is in incremental au
   assert.ok(statSync(file).size < before / 10, `${before} -> ${statSync(file).size}`);
 });
 
+/** `count` old threads with one small history row each: a batch waits 20 ms at least, so 20,000 outlast 4 seconds. */
+function backlog(h: Home, count: number): void {
+  h.state.exec("BEGIN"); h.history.exec("BEGIN");
+  const row = h.state.prepare("INSERT INTO threads VALUES (?, ?, ?)");
+  const item = h.history.prepare("INSERT INTO thread_items VALUES (?, 0, ?)");
+  for (let i = 0; i < count; i++) { row.run(`gone-${i}`, `${MOUNT}/sessions/gone-${i}.jsonl`, nowS() - 30 * DAY); item.run(`gone-${i}`, "x".repeat(2048)); }
+  h.state.exec("COMMIT"); h.history.exec("COMMIT");
+  h.history.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+}
+
+test("a run too short for the whole backlog still hands back the space of what it deleted", (t) => {
+  const h = home(t, { autoVacuum: 2 });
+  backlog(h, 20_000);
+  const file = join(h.codex, "thread_history_1.sqlite");
+  const before = statSync(file).size;
+  const r = prune(h, [], { RMD_CODEX_HISTORY_LIVE_BUDGET_S: "7" });
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  const left = ids(h).length;
+  assert.ok(left > 0 && left < 20_000, `${left} thread(s) left`);
+  assert.match(r.stdout, new RegExp(`stopped early — .*; ${left} thread\\(s\\) wait for the next night`));
+  h.history.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+  assert.ok(statSync(file).size < before, `${before} -> ${statSync(file).size}`);
+});
+
+test("where no space can be handed back, deleting uses the whole time budget", (t) => {
+  const h = home(t);
+  backlog(h, 20_000);
+  const r = prune(h, [], { RMD_CODEX_HISTORY_LIVE_BUDGET_S: "4" });
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.match(r.stdout, /stopped early — the time budget is spent; \d+ thread\(s\) wait for the next night/);
+});
+
 test("a run whose time is spent, and one a writer blocks, stop early and leave the rest for the next night", (t) => {
   const h = home(t);
   for (let i = 0; i < 4; i++) thread(h, `gone-${i}`, 30);
