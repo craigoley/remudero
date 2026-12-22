@@ -78,6 +78,7 @@ import {
   workerShell,
   workerZdotdir,
   workerModel,
+  isWorkerProviderId,
   type Config,
   type WorkerProviderId,
 } from "./config.js";
@@ -747,21 +748,50 @@ export function noPrReportExcerpt(r: Pick<WorkerResult, "text" | "blocks">): str
   return trimmed ? capStderrExcerpt(trimmed, REPORT_EXCERPT_CAP) : undefined;
 }
 
+/** W1-T18003: the providers the router found eligible for the call this evidence describes, or undefined when it names none.
+ *  Reads a live result's evidence and the copy an older ledger row holds alike. */
+export function eligibleProvidersOf(evidence: unknown): WorkerProviderId[] | undefined {
+  const considered = (evidence as { assignment?: { value?: { routing?: { decision?: { considered?: unknown } } } } } |
+    undefined)?.assignment?.value?.routing?.decision?.considered;
+  if (!Array.isArray(considered)) return undefined;
+  const eligible = [...new Set(considered.filter((entry): entry is { provider: WorkerProviderId; eligible: true } =>
+    entry !== null && typeof entry === "object" && (entry as { eligible?: unknown }).eligible === true &&
+    isWorkerProviderId((entry as { provider?: unknown }).provider)).map((entry) => entry.provider))];
+  return eligible.length > 0 ? eligible : undefined;
+}
+
+/** W1-T18003: the full evidence of one worker call, written once, on its `worker.attempt` row. The rows that report the
+ *  call's result carry {@link workerLedgerFields}, whose `execution_attempt_id` names this evidence's `attemptId`. A
+ *  rotation keeps result rows in the live file and archives attempt rows, so a copy on both filled the live file. */
+export function workerEvidenceFields(r: WorkerResult): {
+  execution_evidence?: WorkerExecutionEvidenceV1;
+  capability_contract?: WorkerCapabilityContract;
+  mcp_boundary?: typeof WORKER_MCP_STRICT;
+  sdk_init_summary: WorkerInitSummary;
+  plugin_inventory: WorkerPluginInventory;
+} {
+  return {
+    ...(r.executionEvidence ? { execution_evidence: r.executionEvidence } : {}),
+    ...(r.capabilityContract ? { capability_contract: r.capabilityContract } : {}),
+    ...(r.mcpBoundary ? { mcp_boundary: r.mcpBoundary } : {}),
+    sdk_init_summary: r.initSummary ?? unavailableWorkerInitSummary(r.provider !== undefined && r.provider !== "claude"),
+    plugin_inventory: workerPluginInventory(r.initSummary),
+  };
+}
+
 /** Shared worker/brain-plane per-call telemetry prevents lane drift; verdict is CALL-, not RUN-level.
  * Keep interpretation on one row: quality_suspect/compaction_events establish trust;
  * compaction_configured/compaction_failures distinguish DISABLED, NEVER-NEEDED and FAILED;
  * max_turns records the cap; stderr_excerpt requires r.isError. Always emit served_model,
  * null when unknown; unreportable models never fail runs (W1-T6, W1-T36, W1-T2245, W1-T303, W1-T238, W1-T2572). */
 export function workerLedgerFields(r: WorkerResult): {
-  capability_contract?: WorkerCapabilityContract;
+  execution_attempt_id?: string;
+  eligible_providers?: string[];
   output_retention?: WorkerResult["outputRetention"];
   continuation?: WorkerContinuationReceipt;
-  execution_evidence?: WorkerExecutionEvidenceV1;
   mcp_isolation?: WorkerMcpIsolationEvidence;
   mcp_boundary?: typeof WORKER_MCP_STRICT;
   mcp_exposure?: WorkerMcpExposure;
-  sdk_init_summary: WorkerInitSummary;
-  plugin_inventory: WorkerPluginInventory;
   worker_exit?: WorkerExit["kind"];
   worker_exit_signal?: string;
   worker_exit_code?: number;
@@ -815,15 +845,15 @@ export function workerLedgerFields(r: WorkerResult): {
   };
 } {
   const stderrExcerpt = workerFailureExcerpt(r);
+  const eligibleProviders = eligibleProvidersOf(r.executionEvidence);
   return {
-    ...(r.capabilityContract ? { capability_contract: r.capabilityContract } : {}),
+    ...(r.executionEvidence ? { execution_attempt_id: r.executionEvidence.attemptId } : {}),
+    ...(eligibleProviders ? { eligible_providers: eligibleProviders } : {}),
     ...(r.outputRetention && Object.values(r.outputRetention)
       .some((output) => typeof output === "object" && output.state !== "complete") ? { output_retention: r.outputRetention } : {}),
     ...(r.mcpIsolation ? { mcp_isolation: r.mcpIsolation } : {}),
     ...(r.mcpBoundary ? { mcp_boundary: r.mcpBoundary } : {}),
     ...(r.mcpExposure ? { mcp_exposure: r.mcpExposure } : {}),
-    sdk_init_summary: r.initSummary ?? unavailableWorkerInitSummary(r.provider !== undefined && r.provider !== "claude"),
-    plugin_inventory: workerPluginInventory(r.initSummary),
     ...(r.exit ? { worker_exit: r.exit.kind } : {}),
     ...(r.exit?.kind === "signal" ? { worker_exit_signal: r.exit.signal } : {}),
     ...(r.exit?.kind === "exit" ? { worker_exit_code: r.exit.code } : {}),
@@ -841,7 +871,6 @@ export function workerLedgerFields(r: WorkerResult): {
     ...(r.egressUnenforced ? { egress_unenforced: r.egressUnenforced } : {}),
     ...(r.provider ? { provider: r.provider } : {}),
     ...(r.continuation ? { continuation: r.continuation } : {}),
-    ...(r.executionEvidence ? { execution_evidence: r.executionEvidence } : {}),
     model: r.model,
     ...(r.routedModel ? { routed_model: r.routedModel } : {}),
     ...(r.modelHealthState ? { model_health_state: r.modelHealthState } : {}),

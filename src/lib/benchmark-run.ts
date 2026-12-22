@@ -21,7 +21,7 @@ import { HOST_LOCK_SILENT_STEP, hostLockSilence, isHostWrittenLock, readInflight
 import { readLedgerUnionRecordsSync } from "./ledger-union.js";
 import type { Config } from "./config.js";
 import { workerClassOfLane } from "./host-memory-learning.js";
-import { spawnWorker, workerLedgerFields, type SpawnWorkerArgs, type WorkerResult, type WorkerSelectionAssignment } from "./worker.js";
+import { spawnWorker, workerEvidenceFields, workerLedgerFields, type SpawnWorkerArgs, type WorkerResult, type WorkerSelectionAssignment } from "./worker.js";
 import { OPENWEIGHT_TEMPERATURE, observeServedModelsPerCall, observedServedModelOf, returnedServedModelOf, thrownInCallServedModelOf, unscopedObservedServedModelOf } from "./worker-provider.js";
 import type { ExperimentIntentionToTreat } from "./routing-experiments.js";
 
@@ -604,8 +604,9 @@ export function benchmarkWorkerAttemptResources(result: WorkerResult) {
     })) : undefined;
   const servedModelSource = (result as { servedModelSource?: unknown }).servedModelSource;
   return {
-    // The private ledger row owns attempt identity; the public-safe benchmark envelope below does not.
-    ...(fields.execution_evidence === undefined ? {} : { execution_evidence: fields.execution_evidence }),
+    // The private ledger row owns attempt identity and the call's one full copy of its evidence (W1-T18003); the
+    // public-safe benchmark envelope below holds neither.
+    ...workerEvidenceFields(result),
     served_model: fields.served_model,
     // W1-T12151: the source the Codex command wrote that named the served model.
     ...(fields.served_model !== null && result.provider === "codex" && typeof servedModelSource === "string"
