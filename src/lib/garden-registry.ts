@@ -1113,7 +1113,7 @@ export function selectorShadowGardenPass(
     try {
       await runRefreshShortRunMisses({ owner, repo, stateDir: d.stateDir, log: d.log, mainFailures, readJson: io.readJson, readZip: io.readZip, clock: d.clock });
     } catch (e) {
-      d.log("refresh_short_run.read_failed", { error: String((e as Error)?.message ?? e) });
+      d.log("refresh_short_run.gardener_failed", { error: String((e as Error)?.message ?? e) });
     }
     try {
       recordGardenPacing(d.stateDir, "selector-shadow", found, { clock: d.clock });

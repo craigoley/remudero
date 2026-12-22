@@ -20,7 +20,7 @@ import type { SelectorShadowMainFailures } from "./selector-shadow-gardener.js";
 
 export const REFRESH_SHORT_RUN_ARTIFACT = "refresh-short-run";
 export const REFRESH_SHORT_RUN_MISS_STEP = "refresh_short_run.miss";
-export const REFRESH_SHORT_RUN_REPORT_STEP = "refresh_short_run.report";
+export const REFRESH_SHORT_RUN_REPORT_STEP = "refresh_short_run.scorecard";
 export const REFRESH_SHORT_RUN_STATE_FILE = "refresh-short-run-misses.json";
 /** The artifact's own retention in ci.yml, and one week more for a merge that comes late. */
 const KEEP_MS = 21 * 24 * 60 * 60 * 1000;
