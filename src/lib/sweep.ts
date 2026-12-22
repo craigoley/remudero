@@ -21814,7 +21814,7 @@ export function orphanedOwnerRetryView<T extends Pick<SweepPrView, "reviewState"
  *  held pass of the head. OBSERVED 2026-12-22: #23126, #23182 and #23174 each passed, met one failed read, and stayed pending
  *  for hours, because the finished run's claim refused every re-run. */
 export const UNREAD_HOLD_RETRY_MS = 10 * 60_000;
-/** bound kind: calibrated — the longest that wait grows, so a read that fails all day costs at most one review an hour. */
+/** BACKSTOP, bound kind: calibrated — the longest that wait grows, so a read that fails all day costs at most one review an hour. */
 export const UNREAD_HOLD_RETRY_MAX_MS = 60 * 60_000;
 
 /** A pending status whose own run ended by holding its pass on a task hold it could not read owns nothing. The head is
