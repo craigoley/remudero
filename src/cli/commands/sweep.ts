@@ -14,7 +14,7 @@ import { resolveCiGateRequiredSource, type CiGateRequiredSource } from "../../li
 import { resolveTargetOwnerRepo } from "../../lib/onboard/inventory.js";
 import { flagValue, unknownArgError } from "../../lib/cli-args.js";
 import { instanceMode, readInstanceRegistryText } from "../../lib/instance-mode.js";
-import { checkReviewerCodeFreshnessAsync, keptPassReviewerCode, reviewerCodeJudge, type ReviewerCodeFreshness } from "../../lib/self-sync.js";
+import { keptPassReviewerCode, reviewerCodeJudge, type ReviewerCodeFreshness, type ReviewerCodeFreshnessOptions } from "../../lib/self-sync.js";
 import { buildBaseProofDir, releaseBaseProofDir, type BaseProofDir } from "../../lib/check-proof.js";
 import { ghJsonAsync } from "../../lib/github-transport.js";
 import { readLedgerLines, buildBatchedGithub, planCreditOverridePath, readRequiredStatusCheckContextsAsync, type GitHub } from "../../lib/status.js";
@@ -42,12 +42,12 @@ import type { ComposedRealGraph } from "../../lib/composition-root.js";
 import type { EscalationAnswerGateway } from "../../lib/escalation-answers.js";
 import { readEscalationAnswers } from "../../lib/escalation-answers.js";
 import type { FullPassServe } from "../../lib/read-plane.js";
-import { createLightPassOpenPrList, headReadOrStandDown, LIGHT_PASS_VIEWS_DEADLINE_MS, LIGHT_PASS_VIEWS_FALLBACK_MAX_AGE_MS, mergeAtListHead } from "../../lib/light-pass-open-pr-list.js";
+import { createLightPassOpenPrList, headReadOrStandDown, LIGHT_PASS_VIEWS_DEADLINE_MS, LIGHT_PASS_VIEWS_FALLBACK_MAX_AGE_MS, mergeAtListHead, withoutMergedPrs } from "../../lib/light-pass-open-pr-list.js";
 import { buildBehindMainByPr, buildBehindMainByPrAsync, createDistanceProbeSequence, buildCreditCandidates, buildOpenPrViewsAsync, buildStaleGateWorkflowsByPr, createOpenPrStageReuse, fetchCiFailuresAsync, openPrListReadStart, type TickReadFacts } from "../../lib/tick-read-worker.js";
 import { DEFAULT_SWEEP_POLICY, FULL_REVIEW_FALLBACK_PHASE, REVIEW_STATUS_RESTORED_STEP, restorableDeliveredVerdict, buildSweepEffects as buildSweepEffectsFromLib, dispatchFixCatchOutcome, fixRungTaskFor, sweepPlanContext, discriminateReviewReuseAsync, projectMergedTaskCandidates, runSweep, runSweepLightPass, runCreditBackfill, renderSweepSummary, planOnlyRunBranchReceipts, withFullSweepRepairAdmission, createEscalationTriageHistoryReader, ESCALATION_TRIAGE_EVIDENCE_SLICE, createFullPreludeTimer, type FullPreludeTimer, LightPassPreReviewTiming, observeLightPassReviewEligibility, runLightPassReadyRefresh, selectLightPassReadyOverlap, refreshAdmissionWaiters, runLightPassRefreshAdmission, lightPassHeadContractRefresh, runArmedRatchetRejudge, isReviewLaneDisposition, deriveDisposition, lightPassEarlyReviewBatch, currentLightPassProgress, lightPassProgressNotifier, type BuildSweepEffectsDeps, type ReviewerCodeAdvance, type SweepDeps, type OpenPrView, type ReviewDispatchMode, type ReviewReuseInputs, type BaseChangedFiles, type Disposition } from "../../lib/sweep.js";
 import { missingReviewReuseFact, priorPostedReviewRow, reviewLedgerKeyFor, semanticJudgementRefusal, REVIEW_ENGINE_REVISION, REVIEW_CONTEXT, reviewEvidenceStrength, UNFILED_RUN_SENTINEL, type ProofExecutor, type ReviewVerdict } from "../../lib/review.js";
 import { resolveReviewProviderProvenance, reviewProviderProvenanceLedgerFields } from "../../lib/review-provider-provenance.js";
-import { failureRecordingPoster, refreshHeadAtEligibility, reviewedHeadArmContext, reviewCommand as reviewCommandFromModule, runReview as runReviewFromModule, type ReviewCommandDeps, type ReviewCommandHost } from "./review.js";
+import { failureRecordingPoster, refreshHeadAtEligibility, reviewedHeadArmContext, reviewerCodeFreshnessAtHarness, reviewCommand as reviewCommandFromModule, runReview as runReviewFromModule, type ReviewCommandDeps, type ReviewCommandHost } from "./review.js";
 import { runFixRung as runFixRungFromModule, type FixCommandHost } from "./fix.js";
 import type { RunTaskCommandHost } from "./run-task-verb.js";
 import { upsertFixRoundComment, type FixRoundCommentWriter } from "../../lib/fix-round-comment.js";
@@ -198,11 +198,13 @@ export function buildSweepEffects(
   host: SweepCommandHost & Required<Pick<SweepCommandHost, "freshTreeGit">>,
   deps: BuildSweepEffectsDeps & {
     /** W1-T3618 test seam: override the reviewer-code freshness read the review gate below uses.
-     *  Omitted ⇒ the real `checkReviewerCodeFreshnessAsync(repoRoot, process.env)`, exactly the
-     *  production wiring. Destructured out before the rest of `deps` reaches
+     *  Omitted ⇒ the real `reviewerCodeFreshnessAtHarness()`, which judges the code this process
+     *  loaded (W1-T17931). Destructured out before the rest of `deps` reaches
      *  `buildSweepEffectsFromLib`, so `sweep.ts`'s own `BuildSweepEffectsDeps` never has to know
      *  this field exists. */
     reviewerCodeFreshnessImpl?: () => ReviewerCodeFreshness | Promise<ReviewerCodeFreshness>;
+    /** W1-T17931 test seam: the reads under the real reviewer-code reading. Omitted ⇒ the real git reads. */
+    reviewerCodeFreshnessReads?: Pick<ReviewerCodeFreshnessOptions, "checkServiceFreshnessAsync">;
     /** Test seam: how old the code behind a recorded verdict is. Omitted: judged from this checkout's own history. */
     judgeReviewerCodeImpl?: (codeSha: unknown) => Promise<ReviewerCodeFreshness>;
     instanceRegistryTextImpl?: () => string | undefined;
@@ -331,7 +333,7 @@ export function buildSweepEffects(
 
   export function fixRungTaskFor(
   */
-  const { reviewerCodeFreshnessImpl, judgeReviewerCodeImpl, instanceRegistryTextImpl, feedbackLandingStateRoot, reviewerHealthRouteImpl, targetCheckoutRoot, ...libDeps } = deps;
+  const { reviewerCodeFreshnessImpl, reviewerCodeFreshnessReads, judgeReviewerCodeImpl, instanceRegistryTextImpl, feedbackLandingStateRoot, reviewerHealthRouteImpl, targetCheckoutRoot, ...libDeps } = deps;
   // W1-T3723: WIRED, not merely exported. A fresh-tree runner nothing passes is the
   // shipped-unwired shape this repo refuses, and the whole point is that a stale reviewer stops
   // needing a restart — which only happens if production actually gets one.
@@ -344,7 +346,7 @@ export function buildSweepEffects(
     spawnReview: spawnRmdReviewForFreshTree,
     storeFill: { log: deps.log },
   };
-  const readReviewerCodeFreshness = reviewerCodeFreshnessImpl ?? (() => checkReviewerCodeFreshnessAsync(repoRoot, process.env));
+  const readReviewerCodeFreshness = reviewerCodeFreshnessImpl ?? (() => reviewerCodeFreshnessAtHarness(reviewerCodeFreshnessReads));
   const judgeReviewerCode = judgeReviewerCodeImpl ?? reviewerCodeJudge(readReviewerCodeFreshness, repoRoot);
   const reviewerCodeGate = buildReviewerCodeFreshnessGate(
     readReviewerCodeFreshness,
@@ -1641,7 +1643,7 @@ export function buildSweepLightHook(
           viewsSource = read.fallback ? "fallback" : read.source;
           viewsAgeMs = Math.max(0, (io.clock ?? systemClock).now() - read.readStartedAtMs);
         }
-        return read;
+        return { ...read, views: await withoutMergedPrs(read.views, ledgerPath, read.readStartedAtMs) };
       };
       note({ step: "list_read" });
       const first = await timing.run(() => timing.measure("open_pr_views", () => readViews("pass", scope, true)));
