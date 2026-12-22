@@ -329,12 +329,8 @@ export function refreshCanonicalSeed(root: string): SeedOutcome {
 
 /** The buildinfos of a check that runs in parts, in one git directory (W1-T17963). */
 function partBuildInfoNames(gitDir: string): string[] {
-  try {
-    return readdirSync(gitDir).filter((name) => /^rmd-typecheck\.\d+of\d+\.tsbuildinfo$/.test(name)).sort();
-  } catch {
-    // No readable git directory holds no seed; the whole check's own path answers the same.
-    return [];
-  }
+  const names = existsSync(gitDir) ? readdirSync(gitDir) : [];
+  return names.filter((name) => /^rmd-typecheck\.\d+of\d+\.tsbuildinfo$/.test(name)).sort();
 }
 
 function refreshSeed(donor: { root: string; buildInfo: string }, seed: { root: string; buildInfo: string }, version: string | undefined): SeedOutcome {
