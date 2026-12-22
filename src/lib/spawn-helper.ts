@@ -32,6 +32,15 @@ export interface SpawnRequest {
   timeoutMs?: number;
   killSignal?: NodeJS.Signals;
   maxBuffer?: number;
+  /** W1-T17788: once this aborts the child is sent SIGTERM; the request still settles only when the child has exited. */
+  stop?: AbortSignal;
+}
+
+/** Call `send` once `stop` aborts, or now when it already has. Returns the release for a child that has settled. */
+function onStop(stop: AbortSignal | undefined, send: () => void): () => void {
+  if (stop?.aborted) send();
+  else stop?.addEventListener("abort", send, { once: true });
+  return () => stop?.removeEventListener("abort", send);
 }
 
 export interface SpawnResult {
@@ -75,17 +84,20 @@ export interface SpawnHelperOptions {
 export const HELPER_SOURCE = String.raw`
 const cp = require("node:child_process");
 const rl = require("node:readline").createInterface({ input: process.stdin });
+const running = new Map();
 const b64 = (v) => Buffer.isBuffer(v) ? v.toString("base64") : Buffer.from(String(v ?? "")).toString("base64");
 rl.on("line", (line) => {
   let req;
   try { req = JSON.parse(line); } catch (error) {
     return; /* Reason: the parent writes only JSON lines; a line with no id has no request to answer. */
   }
+  if (req.stop) return void running.get(req.id)?.kill("SIGTERM");
   let child;
   let timer;
   let timedOut = false;
   const answer = (err, stdout, stderr) => {
     clearTimeout(timer);
+    running.delete(req.id);
     process.stdout.write(JSON.stringify({ id: req.id, code: err ? err.code : 0, signal: err ? err.signal ?? null : null,
       timedOut, stdout: b64(stdout), stderr: b64(stderr) }) + "\n");
   };
@@ -95,6 +107,7 @@ rl.on("line", (line) => {
     answer(error, "", ""); /* Reason: a spawn that throws settles as that error, as execFile's own does. */
   }
   if (!child) return;
+  running.set(req.id, child);
   if (req.timeoutMs > 0) {
     // This loop is never held, so a plain timer is the budget; the kill is child.kill, which keeps the unread stdout.
     timer = setTimeout(() => {
@@ -129,8 +142,10 @@ export function runDirect(request: SpawnRequest, clock: Clock = monotonicClock()
   let syncMs = 0;
   return new Promise((resolve) => {
     let bound: LoopBound | undefined;
+    let release = (): void => {};
     const answer = (err: (Error & { code?: unknown; signal?: unknown }) | null, stdout: unknown, stderr: unknown): void => {
       bound?.cancel();
+      release();
       resolve({ ...settled(err?.code, err?.signal, String(stdout ?? ""), String(stderr ?? "")), via: "direct",
         ...(bound?.timedOut ? { timedOut: true } : {}),
         ...(reason === undefined ? {} : { reason }), sync_ms: syncMs });
@@ -151,6 +166,7 @@ export function runDirect(request: SpawnRequest, clock: Clock = monotonicClock()
     }
     child.stdin?.on("error", () => { /* Reason: a child that exits before reading its input settles by its exit. */ });
     child.stdin?.end(request.input);
+    release = onStop(request.stop, () => { child.kill("SIGTERM"); });
     syncMs = now() - began;
   });
 }
@@ -233,10 +249,12 @@ export function startSpawnHelper(options: SpawnHelperOptions = {}): SpawnHelper 
         maxBuffer: request.maxBuffer === Infinity ? Number.MAX_SAFE_INTEGER : request.maxBuffer,
         input: request.input === undefined ? undefined : Buffer.from(request.input).toString("base64") });
       return routed(new Promise<SpawnResult>((resolve) => {
-        const waiting: Pending = { resolve, syncMs: 0 };
+        let release = (): void => {};
+        const waiting: Pending = { resolve: (result) => { release(); resolve(result); }, syncMs: 0 };
         pending.set(id, waiting);
         refs();
         child.stdin?.write(`${line}\n`);
+        release = onStop(request.stop, () => { child.stdin?.write(`${JSON.stringify({ id, stop: true })}\n`); });
         waiting.syncMs = now() - began;
       }), request.file);
     },
@@ -308,10 +326,10 @@ export function runRouted(request: SpawnRequest): Promise<SpawnResult> {
   return installed ? installed.run(request) : runDirect(request, undefined, "helper_not_installed");
 }
 
-/** `input` is the child's whole stdin, carried as {@link SpawnRequest.input} (W1-T13434). */
-export type ExecFileRoutedOptions = ExecFileOptionsWithStringEncoding & { escalateAfterMs?: number; input?: string };
+/** `input` is the child's whole stdin, carried as {@link SpawnRequest.input} (W1-T13434); `stop` is {@link SpawnRequest.stop}. */
+export type ExecFileRoutedOptions = ExecFileOptionsWithStringEncoding & { escalateAfterMs?: number; input?: string; stop?: AbortSignal };
 
-const ROUTABLE_OPTIONS = new Set(["cwd", "env", "encoding", "maxBuffer", "timeout", "killSignal", "escalateAfterMs", "input"]);
+const ROUTABLE_OPTIONS = new Set(["cwd", "env", "encoding", "maxBuffer", "timeout", "killSignal", "escalateAfterMs", "input", "stop"]);
 
 /** Why an execFile call's options cannot be carried over the helper's pipe; undefined when they can. */
 function unroutable(options: ExecFileRoutedOptions): string | undefined {
@@ -330,14 +348,15 @@ export function spawnRoute(options: ExecFileRoutedOptions): { helper: SpawnHelpe
 }
 
 /** The direct fallback: `execFileLoopBounded`, with any `input` written to the child's stdin as runDirect does. */
-function loopBoundedDirect(file: string, args: readonly string[], { input, ...options }: ExecFileRoutedOptions):
+function loopBoundedDirect(file: string, args: readonly string[], { input, stop, ...options }: ExecFileRoutedOptions):
   Promise<{ stdout: string; stderr: string }> {
   const command = execFileLoopBounded(file, args, options);
   if (input !== undefined) {
     command.child.stdin?.on("error", () => { /* Reason: a child that exits before reading its input settles by its exit. */ });
     command.child.stdin?.end(input);
   }
-  return command;
+  if (stop === undefined) return command;
+  return command.finally(onStop(stop, () => { command.child.kill("SIGTERM"); }));
 }
 
 /** What a failed routed spawn rejects with: `execFile`'s own shape (`code`, `signal`, `stdout`, `stderr`), or the
@@ -381,7 +400,7 @@ export function execFileRouted(file: string, args: readonly string[], options: E
   }
   return helper.run({ file, args, cwd: options.cwd === undefined ? undefined : String(options.cwd), env: options.env,
     timeoutMs: options.timeout, killSignal: typeof options.killSignal === "string" ? options.killSignal : undefined,
-    maxBuffer: options.maxBuffer, input: options.input }).then((result) => {
+    maxBuffer: options.maxBuffer, input: options.input, stop: options.stop }).then((result) => {
     if (result.exitCode === 0 && result.error === undefined && !result.timedOut) return { stdout: result.stdout, stderr: result.stderr };
     throw failure(file, args, result, options);
   });

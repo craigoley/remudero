@@ -9,7 +9,7 @@ import { retryPollRead } from "../../lib/poll-read-retry.js";
 import { captureSelectedRegistryIntent, qualifySelectedRegistryIntent, selectedRegistryObserverFromIntent, withSelectedRegistryContext,
   copySelectedRegistryIntent, observeSelectedRegistry, selectedRegistryObserverInContext, hasQualifiedSelectedRegistryRunContext,
   type SelectedRegistryIntent } from "../../lib/selected-registry-consumers.js";
-import { recyclePauseDetail } from "../../lib/recycle-yield.js";
+import { recyclePauseDetail, recycleYieldSignal } from "../../lib/recycle-yield.js";
 import { execFileSync, type SpawnSyncOptionsWithStringEncoding, type SpawnSyncReturns } from "node:child_process";
 import { rm as rmAsync } from "node:fs/promises";
 import { RUN_AGENT_WAIT_HEAP_STEP, type AgentWaitHeap } from "../../lib/agent-wait-heap.js";
@@ -1036,7 +1036,7 @@ export interface RunTaskBodyOptions extends ProbeAdmissionOptions {
   /** W1-T7096: set only by the drain and the CLI — the fix rung then asks the production judge. */
   productionProgressJudge?: boolean;
   /** Test seam for the pre-open fast gate; production runs `runPreopenGate`, an injected spawn skips it. */
-  preopenGate?: (worktreePath: string) => Promise<PreopenGateResult>;
+  preopenGate?: (worktreePath: string, signal?: AbortSignal) => Promise<PreopenGateResult>;
   /** W1-T15527 test seam for the pre-open reviewer self-check; production uses the host's review-lane spawn. */
   implementSelfCheck?: (args: FixSelfCheckRunArgs) => Promise<FixSelfCheckRunResult>;
   instanceRegistryTextImpl?: (repoRoot: string) => string | undefined;
@@ -6408,7 +6408,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     // Intake reads the original report. Diagnostic views omit papercut prose.
     const fullText = (r: WorkerResult) => withoutPapercutDeclarations(workerTranscript(r));
     // W1-T7697: retain disk work before releasing a lane; a failed checkpoint is never a handoff.
-    const yieldAtWorkerBoundary = async (waitingOn: string, phase = waitingOn): Promise<RunResult | undefined> => {
+    const yieldAtWorkerBoundary = async (waitingOn: string, phase = waitingOn, atPreopen = resumeAtPreopen): Promise<RunResult | undefined> => {
       noteRestartPhase(phase === "checkpoint" ? "checkpointed" : phase === "decision" ? "implementing" : phase);
       const freshness = await opts.externalWaitFreshness?.();
       const recycle = freshness ? undefined : (opts.externalWaitRecycle ?? (() => recyclePauseDetail(config.root)))();
@@ -6424,7 +6424,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       const headSha = hostWorktreeGit(worktreePath, ["rev-parse", "HEAD"]).trim();
       for (const row of freshnessYieldRows({ waitingOn, branch, headSha, undeclared,
         ...(freshness ? { freshness: { oldSha: freshness.oldSha, newSha: freshness.newSha } } : { recycle }) })) {
-        const fields = { ...row.fields, ...(resumeAtPreopen ? { resume_phase: "preopen" } : {}) };
+        const fields = { ...row.fields, ...(atPreopen ? { resume_phase: "preopen" } : {}) };
         log(row.step, row.step === "verdict" ? { ...fields, cost_usd: costUsd, ...terminalVerdictFields(impl) } : fields);
       }
       return { taskId, runId, merged: false, costUsd, verdict: "handed_off" };
@@ -6994,14 +6994,14 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
 
     // The harness runs the fast gate itself before opening the PR; a failing step goes back to the worker once.
     const gateHistory = { stateDir: dirname(ledgerPath), readRows: () => readPreopenGateRows(dirname(ledgerPath)) };
-    const baseGate = opts.preopenGate ?? (spawnInjected ? undefined : (path: string) => runPreopenGate(path, { history: gateHistory }));
+    const baseGate = opts.preopenGate ?? (spawnInjected ? undefined : (path: string, signal?: AbortSignal) => runPreopenGate(path, { history: gateHistory, signal }));
     // W1-T10752: while main's merge into the restored checkpoint is open, the gate also refuses a tree that still holds unmerged
     // index entries or conflict markers in a conflicted path, as an ordinary repair round naming each path.
     const reconcilePaths = restoredReconcile?.paths ?? [];
-    const reconciledGate = reconcilePaths.length === 0 ? baseGate : async (path: string): Promise<PreopenGateResult> => {
+    const reconciledGate = reconcilePaths.length === 0 ? baseGate : async (path: string, signal?: AbortSignal): Promise<PreopenGateResult> => {
       const unresolved = unresolvedMainConflicts(path, reconcilePaths);
       if (unresolved.length > 0) return { kind: "fail", failedSteps: unresolved.map((p) => `main-merge-conflict: ${p} still has unresolved conflict markers or unmerged entries`), durationMs: 0 };
-      return baseGate ? baseGate(path) : { kind: "pass", durationMs: 0 };
+      return baseGate ? baseGate(path, signal) : { kind: "pass", durationMs: 0 };
     };
     // The task's own filed `grep:` proofs, at the worker's head: a miss is a named step in this repair round, not a terminal pr_open.refused.
     const preopenGate = reconciledGate === undefined ? undefined : withFiledProofCheck(
@@ -7010,6 +7010,21 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       opts.prOpenProofRunner ?? ((proof, base, root, target) => defaultProofRunnerAsync(proof, base, root, target, { store: { log } })),
       { owner, repo: task.repo },
     );
+    // A recycle waits for this run, and holds every new review while it waits. A gate still running when one is asked for
+    // is stopped, and the run hands off its committed tree; the next run starts again at this gate, with no new worker.
+    const gateOrYield = async (gate: NonNullable<typeof preopenGate>): Promise<{ result: PreopenGateResult } | { yielded: RunResult }> => {
+      const settled = new AbortController();
+      const pending = opts.externalWaitRecycle;
+      const recycle = recycleYieldSignal(config.root, { release: settled.signal, ...(pending ? { readDetail: () => pending() } : {}) });
+      try {
+        const result = await gate(worktreePath, recycle);
+        const stopped = recycle.aborted && result.kind === "unmeasured";
+        const yielded = stopped ? await yieldAtWorkerBoundary("worker", "preopen_gate", true) : undefined;
+        return yielded ? { yielded } : { result };
+      } finally {
+        settled.abort();
+      }
+    };
     const gateDue = preopenGate !== undefined && !parseReport(fullText(impl))?.prUrl;
     if (gateDue) {
       const workerYield = await yieldAtWorkerBoundary("worker", "preopen_gate");
@@ -7020,7 +7035,9 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     }
     const gateRan = gateDue && !harnessCommitRefusedNow();
     if (preopenGate !== undefined && gateRan) {
-      const gate = await preopenGate(worktreePath);
+      const gated = await gateOrYield(preopenGate);
+      if ("yielded" in gated) return gated.yielded;
+      const gate = gated.result;
       const { failed_detail: failedDetail, backstop_ms, backstop_basis, ...gateFields } = preopenGateLedgerFields(gate);
       log(PREOPEN_GATE_STEP, { result: gate.kind, failed: gate.kind === "fail" ? gate.failedSteps : [], duration_ms: gate.durationMs,
         backstop_ms, backstop_basis, ...await treeCommittedField(),
@@ -7055,7 +7072,9 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
         const gateFail = failOnWorkerError(impl, "implement.preopen_continued");
         if (gateFail) return gateFail;
         await commitShellLessEditsAgain();
-        const repairedGate = await preopenGate(worktreePath);
+        const regated = await gateOrYield(preopenGate);
+        if ("yielded" in regated) return regated.yielded;
+        const repairedGate = regated.result;
         const { failed_detail: repairedFailedDetail, ...repairedGateFields } = preopenGateLedgerFields(repairedGate);
         log(PREOPEN_GATE_STEP, { after_repair: true, result: repairedGate.kind, ...await treeCommittedField(),
           failed: repairedGate.kind === "fail" ? repairedGate.failedSteps : [], duration_ms: repairedGate.durationMs,
