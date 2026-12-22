@@ -10,6 +10,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { parse, type AnyNode, type Program } from "acorn";
+// @ts-expect-error The JavaScript loader has no declaration file.
+import { loadOpsScopeReaderModules } from "#scripts/lib/ops-scope-tsx-modules.mjs";
 import * as review from "#src/lib/review.js";
 import { appendLedger } from "#src/lib/ledger.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
@@ -36,6 +38,14 @@ test("review links the author gate library and never its CLI entry", async () =>
   assert.equal(imports.some((entry) => entry.path === "scripts/lib/ops-scope-tsx-modules.mjs"), false);
   assert.ok(imports.some(
     (entry) => entry.path === "scripts/lib/acceptance-author-gate-core.mjs"), "the production caller imports the core");
+});
+
+test("the gate entry's loader returns the ops scope readers the source modules export", async () => {
+  const modules = await loadOpsScopeReaderModules(REPO_ROOT);
+  assert.deepEqual(Object.keys(modules).sort(),
+    ["defaultOpsCatalogApi", "findTaskInCatalogs", "instanceStateDir", "planDestinationRepository"]);
+  for (const [name, reader] of Object.entries(modules)) assert.equal(typeof reader, "function", name);
+  await assert.rejects(loadOpsScopeReaderModules(join(REPO_ROOT, "no-such-checkout")), { code: "ERR_MODULE_NOT_FOUND" });
 });
 
 test("no child-entry bundle links the author gate entry", async () => {
