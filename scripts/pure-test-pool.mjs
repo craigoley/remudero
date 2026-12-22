@@ -342,6 +342,7 @@ export const POOL_RUN_MARKER_ENV = "RMD_POOL_RUN_MARKER";
 const MARKER_MODULE = fileURLToPath(new URL("./pool-run-marker.mjs", import.meta.url));
 /** Puts the modules' shared state back between the files of one process (scripts/pool-state-resets.mjs). */
 const STATE_RESETS_MODULE = new URL("./pool-state-resets.mjs", import.meta.url).href;
+const CHECKOUT = fileURLToPath(new URL("..", import.meta.url)).replace(/[\\/]$/, "");
 const TALLY_REPORTER = fileURLToPath(new URL("./pool-run-tally.mjs", import.meta.url));
 
 /** The extra `node --test` arguments and env one judged run needs, and how to read what it left. */
@@ -584,8 +585,9 @@ export function spawnWithinTestDeadline(spawn, args, options, { deadlineMs, pool
  */
 export function spawnJudgedRun(files, { spawn, cwd, args, pool, quiet = false, role, prefix = "pure-test-pool", log = (line) => console.error(line), env = process.env, deadlineMs }) {
   const judged = prepareJudgedRun({ files, root: cwd });
-  // The resets are TypeScript modules, so they load only in a run that loads tsx, as every pool of this repository does.
-  const resets = pool && args.includes("tsx") ? ["--import", STATE_RESETS_MODULE] : [];
+  // The resets put THIS checkout's TypeScript modules back: they load only in its own pools, which all load tsx.
+  // A pool of another folder's files (a test's fixture) shares none of those modules.
+  const resets = pool && args.includes("tsx") && resolve(cwd) === CHECKOUT ? ["--import", STATE_RESETS_MODULE] : [];
   try {
     const result = spawnWithinTestDeadline(spawn, [...args, ...resets, ...judged.args, ...files], {
       cwd,
