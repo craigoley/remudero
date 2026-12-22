@@ -1320,6 +1320,8 @@ export interface WhitelistedProof {
   executionDurationMs?: number;
   /** W1-T14036: milliseconds this run waited on a dependency install; absent when it waited on none. */
   dependencyInstallMs?: number;
+  /** W1-T17820: whether a proof that could not load was run again or not; absent when it loaded. */
+  loadRerun?: "ran" | "skipped";
 }
 
 const TEST_PATH_RE = /\btest\/[\w./-]+\.(?:test|spec)\.[cm]?[jt]sx?\b/;
@@ -3602,6 +3604,25 @@ export function refreshProofToolchain(
   }
 }
 
+/** W1-T17820: what identifies the shared install a proof run loads from, when {@link refreshProofToolchain} would leave it
+ *  alone: a borrowed dependency generation, or an install whose marker matches its own lockfile. Undefined when a refresh
+ *  could change the install, or when that cannot be told. */
+function settledToolchain(cwd: string): string | undefined {
+  if (!reviewerOwnedCheckouts.has(resolve(cwd))) return undefined;
+  try {
+    const link = join(cwd, "node_modules");
+    if (!lstatSync(link).isSymbolicLink()) return undefined;
+    const modules = realpathSync(link), root = dirname(modules);
+    const identity = `${modules}\0${statSync(modules).ino}`;
+    if (existsSync(join(root, "ready.json"))) return identity;
+    const hash = hashInstallInputs(root);
+    return readFileSync(installHashMarkerPath(root), "utf8").trim() === hash ? `${identity}\0${hash}` : undefined;
+  } catch (error) {
+    // Carried, not erased: an unreadable install answers "cannot be told", and the caller runs the proof again.
+    return undefined;
+  }
+}
+
 /** Async staged refresh keeps the same swap and rollback rules as the synchronous audit path. */
 export async function refreshProofToolchainAsync(
   cwd: string,
@@ -4627,6 +4648,8 @@ export async function execWhitelistedProofAsync(
   delete whitelisted.proofCacheRelease;
   const cache = ownedVitestCache(whitelisted, cwd, args);
   if (cache !== undefined) args = argsWithOwnedCache(args, cache);
+  if (!deps.loadRetried) delete whitelisted.loadRerun;
+  const installBefore = whitelisted.nameFiltered && !deps.loadRetried ? settledToolchain(cwd) : undefined;
   let output: string | undefined;
   let failure: unknown;
   try {
@@ -4651,6 +4674,12 @@ export async function execWhitelistedProofAsync(
     });
   } catch (error) {
     if (!(error instanceof ProofCannotLoadError) || deps.loadRetried) throw error;
+    if (installBefore !== undefined && MISSING_IMPORT_RE.test(error.loadOutput ?? "") && settledToolchain(cwd) === installBefore) {
+      // W1-T17820: the refresh would change nothing, so a second run would miss the same import.
+      whitelisted.loadRerun = "skipped";
+      throw error;
+    }
+    whitelisted.loadRerun = "ran";
     if (deps.refreshToolchain) deps.refreshToolchain(cwd);
     else await refreshProofToolchainAsync(cwd);
     return execWhitelistedProofAsync(whitelisted, cwd, timeoutMs, spawn, { ...deps, loadRetried: true });
@@ -4768,6 +4797,8 @@ function nodeTestTimedOutOnly(stdout: string): string | undefined {
 }
 
 export const MODULE_LOAD_ERROR_RE = /Cannot find (?:package|module)|ERR_MODULE_NOT_FOUND/i;
+/** W1-T17820: a file, package or export the checkout does not have. It stays missing while the files and install do. */
+const MISSING_IMPORT_RE = /Cannot find (?:package|module)|ERR_MODULE_NOT_FOUND|does not provide an export named/i;
 function recordLoadError(w: WhitelistedProof, output: string): void {
   w.loadError = output.split("\n").find((line) => MODULE_LOAD_ERROR_RE.test(line))?.trim().slice(0, 180) ?? "test files failed to load";
 }
@@ -7983,6 +8014,7 @@ function proofPhaseRecorder(evidence: ReviewEvidence, ledger: string | undefined
         ...(whitelisted.executionDurationMs === undefined ? {} : {
           repository, proof_text: whitelisted.proofText, duration_ms: whitelisted.executionDurationMs,
         }),
+        ...(whitelisted.loadRerun === undefined ? {} : { load_rerun: whitelisted.loadRerun }),
         slots, ...proofExecutionRowOutcome(observation),
       });
     },
