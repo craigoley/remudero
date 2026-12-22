@@ -13,10 +13,12 @@ export const SHAPES = ["join/resolve(dirname(fileURLToPath(import.meta.url)), pa
   "join/resolve(__dirname, parents)", "join/resolve(import.meta.dirname, parents)",
   "fileURLToPath(new URL(parents, import.meta.url))"];
 
-export function testFiles(root) {
-  const walk = (directory) => readdirSync(directory, { withFileTypes: true }).flatMap((entry) => {
+// A `mutants-*` directory is test/helpers/mutant-module.ts's shadow checkout: it holds copies, not suites, and a
+// concurrently-run suite removes it mid-walk (ENOENT on #23088, 2026-12-22), so the walk never enters one.
+export function testFiles(root, readDirectory = readdirSync) {
+  const walk = (directory) => readDirectory(directory, { withFileTypes: true }).flatMap((entry) => {
     const path = join(directory, entry.name);
-    if (entry.isDirectory()) return walk(path);
+    if (entry.isDirectory()) return entry.name.startsWith("mutants-") ? [] : walk(path);
     return entry.isFile() && entry.name.endsWith(".test.ts") ? [relative(root, path).split("\\").join("/")] : [];
   });
   return walk(join(root, "test")).filter((p) => !/^test\/(helpers|setup|lib|fixtures)\//.test(p)).sort();
