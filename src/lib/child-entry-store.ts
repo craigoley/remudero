@@ -8,7 +8,7 @@
 // scripts/build-child-entries.mjs's own childEntryIsCurrent, never by a second guard here.
 import { execFileRouted } from "./spawn-helper.js";
 import {
-  constants, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, utimesSync,
+  constants, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statfsSync, statSync, utimesSync,
 } from "node:fs";
 import { createRequire } from "node:module";
 import { homedir, hostname } from "node:os";
@@ -35,8 +35,39 @@ const SHA256_HEX = /^[0-9a-f]{64}$/;
 const BUILD_SCRIPT = join("scripts", "build-child-entries.mjs");
 /** Reflink when the filesystem can, an ordinary copy when it cannot; never onto an existing file. Never a hardlink. */
 export const MATERIALIZE_COPY_MODE = constants.COPYFILE_FICLONE | constants.COPYFILE_EXCL;
-/** Retention window: a stored hash no main revision of the last day and no live worktree uses is dropped. */
-export const STORE_IDLE_MS = 24 * 60 * 60 * 1000;
+/**
+ * W1-T17929: retention window. A stored hash that nothing has used for three hours, and that no live worktree runs, is
+ * dropped. A process never runs a build from the store, only its own tree's copy, so dropping one stops nothing.
+ */
+export const STORE_IDLE_MS = 3 * 60 * 60 * 1000;
+/** The window while less than 20% of the store's disk is free: the host's janitor fails past 85% used. */
+export const STORE_IDLE_LOW_DISK_MS = 60 * 60 * 1000;
+/** The window below 5% free, for a burst of merges whose builds are minutes old (2026-12-22: 2.7 GiB in 17 minutes). */
+export const STORE_IDLE_SHORT_DISK_MS = 15 * 60 * 1000;
+export const STORE_LOW_FREE_SHARE = 0.2;
+export const STORE_SHORT_FREE_SHARE = 0.05;
+
+/** The keep time for a store whose disk has `freeShare` (0..1) free, and the reason that names it. */
+export function storeKeepWindow(freeShare: number | undefined): { keepMs: number; reason: string } {
+  if (freeShare === undefined) return { keepMs: STORE_IDLE_MS, reason: "disk-unread" };
+  if (freeShare < STORE_SHORT_FREE_SHARE) return { keepMs: STORE_IDLE_SHORT_DISK_MS, reason: "disk-free-below-5pct" };
+  if (freeShare < STORE_LOW_FREE_SHARE) return { keepMs: STORE_IDLE_LOW_DISK_MS, reason: "disk-free-below-20pct" };
+  return { keepMs: STORE_IDLE_MS, reason: "disk-roomy" };
+}
+
+/** Reads the share (0..1) of `path`'s filesystem an unprivileged writer can still use. */
+export type DiskFreeRead = (path: string) => number | undefined;
+export const readDiskFreeShare: DiskFreeRead = (path) => {
+  let stats: ReturnType<typeof statfsSync>;
+  try {
+    stats = statfsSync(path);
+  } catch (err) {
+    // Reason: no store directory yet means no build to keep or drop, so no disk to judge; any other error is the caller's.
+    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") return undefined;
+    throw err;
+  }
+  return stats.blocks > 0 ? stats.bavail / stats.blocks : undefined;
+};
 
 const errorText = (err: unknown): string => String((err as NodeJS.ErrnoException)?.code ?? (err as Error)?.message ?? err).slice(0, 120);
 
@@ -215,6 +246,8 @@ export interface BuildIntoStoreOptions {
   /** Seam for the child process; the default spawns plain node on the tree's own build script. */
   runScript?: RunBuildScript;
   clock?: Clock;
+  /** W1-T17929: reads the store disk's free share after each build. Default: {@link readDiskFreeShare} (statfs). */
+  diskFree?: DiskFreeRead;
 }
 
 /**
@@ -300,6 +333,8 @@ async function buildIntoStoreUnlogged(treeRoot: string, opts: BuildIntoStoreOpti
     const refusal = storedBuildRefusal(validator, temp, treeRoot, hash);
     if (refusal) return { kind: "failed", reason: `built-${refusal}`, hash };
     publishStored(validator, temp, stored, treeRoot, hash);
+    // The folder's time is its last use: a build counts as one, whoever published the folder.
+    touch(stored);
     return { kind: "built", hash, ms: clock.now() - started, bytes: dirBytes(stored) };
   } finally {
     rmSync(temp, { recursive: true, force: true });
@@ -312,13 +347,23 @@ function publishStored(script: BuildScript, temp: string, stored: string, treeRo
   publishDir(temp, stored, `${temp}-invalid`);
 }
 
-/** Retention after a build; a failure to prune is ledgered and changes nothing else. */
+/**
+ * Retention after a build; a failure to prune is ledgered and changes nothing else. W1-T17929: the pass reads the
+ * store disk's free share first, applies the window it names, and records that window whether or not it removed anything.
+ */
 function prune(opts: BuildIntoStoreOptions, log: StoreLog): void {
   try {
     const bytes = { removed: 0 };
-    const removed = pruneChildEntryStore(opts.storeRoot, { liveTrees: opts.liveTrees?.() ?? [], now: (opts.clock ?? systemClock).now(), bytes });
-    // The bytes are named when any were counted; a pass that removed only empty leftovers keeps its old shape.
-    if (removed.length) log("child_entry.store_pruned", { removed, ...(bytes.removed > 0 ? { bytes: bytes.removed } : {}) });
+    const freeShare = (opts.diskFree ?? readDiskFreeShare)(opts.storeRoot);
+    const { keepMs, reason } = storeKeepWindow(freeShare);
+    const removed = pruneChildEntryStore(opts.storeRoot, {
+      liveTrees: opts.liveTrees?.() ?? [], now: (opts.clock ?? systemClock).now(), idleMs: keepMs, bytes,
+    });
+    log("child_entry.store_pruned", {
+      reason, keepMs, freeShare: freeShare === undefined ? null : Math.round(freeShare * 1000) / 1000, removed,
+      // The bytes are named when any were counted; a pass that removed only empty leftovers names none.
+      ...(bytes.removed > 0 ? { bytes: bytes.removed } : {}),
+    });
   } catch (err) {
     log("child_entry.store_prune_failed", { reason: errorText(err) });
   }
@@ -383,7 +428,8 @@ export function fillStoreForOwnTree(treeRoot: string, hash: string | undefined, 
   if (seen !== undefined) return seen === "settled" ? "already-tried" : "joined";
   opts.log?.("child_entry.store_build_requested", { source: opts.source, tree, hash: hash ?? null });
   const build = opts.build ?? buildIntoStore;
-  const buildOpts: BuildIntoStoreOptions = { storeRoot: opts.storeRoot, log: opts.log, runScript: opts.runScript, clock: opts.clock, liveTrees: () => [tree] };
+  const buildOpts: BuildIntoStoreOptions = { storeRoot: opts.storeRoot, log: opts.log, runScript: opts.runScript, clock: opts.clock, diskFree: opts.diskFree,
+    liveTrees: () => [tree] };
   const pass = build(tree, buildOpts).then((result) => {
     ownTreeFills.set(key, "settled");
     if ("hash" in result && result.hash !== undefined) ownTreeFills.set(base + result.hash, "settled");
@@ -406,10 +452,11 @@ function liveTreeHash(tree: string): string | undefined {
 }
 
 /**
- * Drop each stored hash that no main revision of the last day and no live worktree uses: its directory's mtime
- * is refreshed whenever the daemon confirms it for main (`built`/`present`) or a tree materializes it, so a stale
- * mtime means no main revision of the window holds it. Never a fixed count. Abandoned build and staging leftovers
- * older than the window go too. Returns the names removed.
+ * Drop each stored hash that nothing has used within `idleMs` and no live worktree runs: its directory's mtime is
+ * its last use, refreshed when it is built, when a later request finds it (`present`) and after each copy into a
+ * tree. Never a fixed count. INVARIANT build-in-use-kept: a hash a live worktree's manifest names stays whatever its
+ * age, and a tree that copied a build runs its own copy, so a drop never stops it. Abandoned build and staging
+ * leftovers older than the window go too. Returns the names removed.
  */
 export function pruneChildEntryStore(
   storeRoot: string,

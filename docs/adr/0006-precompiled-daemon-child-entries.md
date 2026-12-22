@@ -186,11 +186,30 @@ The parts of the decision:
     passes a `log` ledgers `child_entry.store_hit` / `child_entry.store_miss`.
     The check-proof callers pass none, so the hit rate reads from the
     plan-PR preflight's existing `plan_pr.check_proof_child` reason.
-  - **Retention.** A stored hash is dropped once no main revision of the
-    last day and no live worktree uses it. "Used by main" means its
-    directory's mtime is refreshed by each `built`/`present`/hit.
-    "Used by a live worktree" means the source hash a registered
-    worktree's own manifest names. There is no fixed count.
+  - **Retention.** A stored hash is dropped once nothing has used it for
+    the keep time and no live worktree runs it. Its directory's mtime is
+    its last use: it is set when the build is made, when a later request
+    finds it (`present`), and after each copy into a tree (a hit). "Run
+    by a live worktree" means the source hash a registered worktree's own
+    manifest names; such a hash stays whatever its age. There is no fixed
+    count.
+  - **Keep time (W1-T17929).** It was one day; it is now 3 hours, 1 hour
+    while less than 20% of the store's disk is free, and 15 minutes below
+    5%. The host's janitor fails past 85% used, so the first step starts
+    before that. The last step is for a burst: on 2026-12-22, 12 merges in
+    17 minutes took 2.7 GiB, in builds and checkouts minutes old. The
+    free share is read with `statfs` after every build, and each pass
+    records the keep time it applied, the free share and the reason on
+    `child_entry.store_pruned`, whether or not it removed anything. A
+    dropped build that is asked for again is built again, about 22
+    CPU-seconds.
+  - **Dropping a build stops nothing (invariant build-in-use-kept).** A
+    process never runs a build from the store. It runs the copy in its own
+    tree, so a daemon older than the keep time still starts children and
+    workers after its build leaves the store.
+  - **One store per instance.** A single store shared by all instances was
+    considered and left out: a container could then change code that
+    another one runs.
   - **Not proven.** The receipt proves isolation, not that blocks are
     physically shared. Whether a reflink happens depends on the host
     filesystem.

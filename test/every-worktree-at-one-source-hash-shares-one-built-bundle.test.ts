@@ -217,7 +217,8 @@ test("W1-T8776: a source hash already stored is not rebuilt", async () => {
     assert.equal(first.kind, "built");
     const { hash, bytes, ms } = first as { hash: string; bytes: number; ms: number };
     assert.ok(bytes > 0 && ms >= 0);
-    assert.deepEqual(steps, [["child_entry.store_built", { reason: "new-build", hash, ms, bytes }]]);
+    assert.deepEqual(steps[0], ["child_entry.store_built", { reason: "new-build", hash, ms, bytes }]);
+    assert.deepEqual(steps.map(([s]) => s), ["child_entry.store_built", "child_entry.store_pruned"], "the retention pass after it records itself");
     assert.equal(existsSync(join(main, OUT)), false, "the build wrote into the store, not into the tree it read");
     assert.deepEqual(calls.map((a) => a.at(-1) === "--hash" ? "hash" : a.at(-2)), ["hash", "--out"]);
     const bundle = join(store, hash, `${NAME}.mjs`);
@@ -346,7 +347,9 @@ test("W1-T8776: a build that fails or a tree without the build script leaves the
     assert.equal(steps[0]?.[0], "child_entry.store_build_failed");
     assert.deepEqual(readdirSync(store), [], "no stored hash and no temporary directory");
     assert.deepEqual(await buildIntoStore(bare, { storeRoot: store, log }), { kind: "skipped", reason: "tree-has-no-build-script" });
-    assert.deepEqual(steps[1], ["child_entry.store_build_skipped", { reason: "tree-has-no-build-script" }]);
+    assert.equal(steps[1]?.[0], "child_entry.store_pruned", "a failed build is followed by a retention pass");
+    assert.deepEqual(steps[2], ["child_entry.store_build_skipped", { reason: "tree-has-no-build-script" }]);
+    assert.equal(steps.length, 3, "a skipped build runs no retention pass");
     const silent = await buildIntoStore(broken, { storeRoot: store, runScript: async () => "no hash here\n" });
     assert.deepEqual(silent, { kind: "failed", reason: "hash-unreadable" });
     const [h1, h2] = ["1".repeat(64), "2".repeat(64)];
@@ -398,10 +401,10 @@ test("W1-T8776: retention drops a stored hash no recent main revision and no liv
     mkdirSync(join(store, idle));
     utimesSync(join(store, idle), old, old);
     steps.length = 0;
-    assert.equal((await buildIntoStore(cleanup[0], { storeRoot: store, log })).kind, "present");
+    assert.equal((await buildIntoStore(cleanup[0], { storeRoot: store, log, diskFree: () => 0.5 })).kind, "present");
     assert.deepEqual(steps, [
       ["child_entry.store_present", { reason: "source-hash-already-present", hash }],
-      ["child_entry.store_pruned", { removed: [idle] }],
+      ["child_entry.store_pruned", { reason: "disk-roomy", keepMs: 3 * 60 * 60 * 1000, freeShare: 0.5, removed: [idle] }],
     ]);
   } finally {
     clean(cleanup);
