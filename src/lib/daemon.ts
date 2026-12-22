@@ -1962,6 +1962,8 @@ export interface DaemonDeps {
   recordIdleBoundary?: (readSinceMs: number) => void;
   /** Complete, readable target-repo PR board count; undefined or throw means unknown, never empty. */
   confirmedOpenPrCount?: () => number | undefined;
+  /** The titles of that board's open pull requests, so a plan does not ask for work already in progress. */
+  openPrTitles?: () => readonly string[];
   buildDispatchValueContext?: (plan: Plan, isMerged: MergedSet) => DispatchValueContext | undefined;
   /** W1-T3216 — the ledger's RAW lines, for {@link resolveReleasedIds}: a console KICK for an
    *  operator-released `verify: human` task must be admitted here too, or the release works from
@@ -5583,16 +5585,20 @@ export async function runDaemon(
     const signature = JSON.stringify(row);
     if (signature === drainedQueueSignature) return;
     drainedQueueSignature = signature;
-    log("product_plan.drained_queue", { ...row, dispatchable: 0, open_prs: 0 });
+    log("product_plan.drained_queue", { ...row, dispatchable: 0, open_prs: deps.confirmedOpenPrCount?.() ?? null });
   };
-  /** Called with nothing dispatchable. True while its plan run is live or due, so the idle exit waits for it. */
+  /**
+   * Called with no task left to start. True while its plan run is live or due, so the idle exit waits for it.
+   * W1-T17979: open pull requests do not stop it. One that waits for a person held a product's planner for a day, and a
+   * plan asked for only after the last merge leaves the product idle for the whole time the plan takes.
+   */
   const planDrainedQueue = async (planned: Plan, isMerged: MergedSet, admissionHold: () => string | undefined): Promise<boolean> => {
     try {
       // An unknown PR board or merge credit is not a drained queue.
-      if (deps.confirmedOpenPrCount?.() !== 0 || deps.pendingKicks?.().length || deps.pendingPrActions?.().length) return false;
+      if (deps.confirmedOpenPrCount?.() === undefined || deps.pendingKicks?.().length || deps.pendingPrActions?.().length) return false;
       if (planned.tasks.some((task) => deps.isCreditIndeterminate?.(task.id))) return false;
       const merged = planned.tasks.filter((task) => isMerged(task.id)).map(({ id, title }) => ({ id, title }));
-      const { hold, repeat, ...row } = await deps.drainedQueuePlan!({ merged, admissionHold });
+      const { hold, repeat, ...row } = await deps.drainedQueuePlan!({ merged, openPrTitles: deps.openPrTitles?.() ?? [], admissionHold });
       if (repeat) drainedQueueSignature = JSON.stringify(row);
       else logDrainedQueue(row);
       return hold;
@@ -11288,10 +11294,12 @@ export async function runDaemon(
         await held("stop_interphase_review_clock", stopInterphaseReviewClock());
         return held("stop_for_freshness", stopForFreshness(staleReviewerIdleFreshness));
       }
-      const drainedPlanHolds = deps.drainedQueuePlan !== undefined && dispatchableNow === 0 && await held("drained_queue_plan", planDrainedQueue(planForBatch, isMerged, () => {
+      const drainedPlanHolds = deps.drainedQueuePlan !== undefined && dispatchableNow <= tickOpenPr.size && await held("drained_queue_plan", planDrainedQueue(planForBatch, isMerged, () => {
         if (!spendThisTick) return "boot_cadences_deferred";
         const admission = holdWorkerAdmission("drained_queue_plan");
         if (admission) return admission.reason;
+        // More tasks would only wait while the open pull requests already hold builds back.
+        if ((laneBudgetBackoff({ laneCount, openPrBackoff: openPrBackoff() })?.tier ?? "full") !== "full") return "open_prs_hold_builds";
         const verdict = checkDispatchGovernors(deps, dailyCostCeilingUsd);
         return verdict && `governor:${verdict.kind}`;
       }));
