@@ -5554,7 +5554,9 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
         const filedCandidate = filedPlanTaskReady(filed) && live.head.ref === pr.headRefName &&
           filedTaskPlanRepairCandidate({ ...pr, headRefName: live.head.ref,
           changedFiles: paths, taskExistsOnMain: filed !== undefined, taskDeclaredFiles: filed?.files });
-        if (!isMachineLanePlanHead(live.head.ref) && !filedCandidate) {
+        const proofFiling = planProofRoundCandidate({ ...pr, headRefName: live.head.ref, body: live.body }) &&
+          live.head.ref === pr.headRefName && paths.length > 0 && paths.every((path: string) => isInPlanScope(path) && !path.split("/").includes(".."));
+        if (!isMachineLanePlanHead(live.head.ref) && !filedCandidate && !proofFiling) {
           return { outcome: "refused", reason: "the filing head or author changed" };
         }
         const resolved = fixRungTaskForForBuild(plan, { prNumber: pr.prNumber,
@@ -5580,6 +5582,10 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
         const settingsFile = renderWorkerSettings({ templatePath: join(repoRoot, "settings", "worker.json"),
           hooksDir: join(repoRoot, "hooks"), outPath: join(config.root, "tmp", `plan-round-${pr.prNumber}.json`) });
         const ciFailures = await fetchCiFailures(owner, repo, await restRollupFor(owner, repo, pr.headSha, readJsonImpl));
+        if (proofFiling && !isMachineLanePlanHead(live.head.ref) && !filedCandidate &&
+            !planProofRoundCandidate({ ...pr, headRefName: live.head.ref, body: live.body, ciFailures })) {
+          return { outcome: "refused", reason: "the filing's stale-proof failure is no longer current" };
+        }
         const roundEffects: PlanScopedFixRoundInput["deps"] = {
           preflight: planPrPreflightImpl,
           spawn: async (prompt: string) => {
@@ -14225,6 +14231,16 @@ export function filedTaskPlanRepairCandidate(pr: OpenPrView): boolean {
     pr.taskId !== undefined && TASK_ID_TRAILER_RE.test(pr.taskId) && taskIdFromRunBranch(pr.headRefName) === pr.taskId &&
     files !== undefined && files.length > 0 && files.every(path => isInPlanScope(path) && !path.split("/").includes("..")) &&
     pr.changedFiles !== undefined && pr.changedFiles.length > 0 && pr.changedFiles.every(path => files.includes(path));
+}
+
+// W1-T16582: expand-planner filings use run-PLAN heads, outside the gardener branch family.
+// Only their own stale body proofs belong to this round; task contracts retain their exact grant.
+function planProofRoundCandidate(pr: OpenPrView): boolean {
+  return pr.isPlanFiling === true && isPlanFilingHead(pr.headRefName) &&
+    extractTaskTrailerId(pr.body ?? "") === undefined &&
+    pr.reviewState !== "failure" && (pr.cancelledRequiredChecks?.length ?? 0) === 0 &&
+    (pr.redRequiredChecks ?? []).every(name => name === "proof-discrimination" || name === "ci-gate") &&
+    proofDiscriminationEvidenceFromCheckLog(withoutDownstreamGateFailure(pr.ciFailures ?? [])) !== undefined;
 }
 
 /** W1-T9289 — a DIRTY plan filing on a machine-lane head whose captured conflict evidence names only
@@ -29930,7 +29946,7 @@ async function runSweepPinned(
       !(now < (planHandoffRetryAtMs(planRepairHistory, head) ?? -Infinity))
       ? pr.ciFailures?.find((f) => f.name === "task-id-existence" && /^\d+$/.test(f.jobId ?? ""))?.jobId
       : undefined;
-    if (handoffJobId || isMachineLanePlanHead(pr.headRefName) || filedTaskPlanRepairCandidate(pr)) {
+    if (handoffJobId || isMachineLanePlanHead(pr.headRefName) || filedTaskPlanRepairCandidate(pr) || planProofRoundCandidate(pr)) {
       try {
         const cached = planRoundFacts.get(pr.prNumber);
         facts = (handoffJobId && cached?.handoffs === undefined ? undefined : cached) ?? await deps.readPlanRepairFacts(pr, handoffJobId);
@@ -32390,7 +32406,8 @@ async function runSweepPinned(
       // W1-T13047: why the plan-scoped round is exhausted, for the held rebuild's question.
       let exhaustedRefusal = "";
       if (!repair.repaired && deps.dispatchPlanGateRound && isFleetAppAuthor(facts?.authorLogin) &&
-          (isMachineLanePlanHead(pr.headRefName) || facts?.filedTaskRepairReady === true && filedTaskPlanRepairCandidate(pr))) {
+          (isMachineLanePlanHead(pr.headRefName) || planProofRoundCandidate(pr) ||
+            facts?.filedTaskRepairReady === true && filedTaskPlanRepairCandidate(pr))) {
         const row = { pr_number: pr.prNumber, head_sha: pr.headSha, lane_head: pr.headRefName,
           checks: (pr.ciFailures ?? []).map((f) => f.name), run_id: deps.runId, task_id: pr.taskId ?? "SWEEP" };
         repair.repaired = true;
