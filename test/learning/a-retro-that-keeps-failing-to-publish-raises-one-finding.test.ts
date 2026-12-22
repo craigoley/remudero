@@ -116,7 +116,10 @@ test("W1-T17949: a streak the retro's own notice already raised is not raised ag
 });
 
 test("W1-T17949: an absent, damaged, future or outdated attempt record raises nothing", () => {
-  const records: Array<[string, string | undefined]> = [["absent", undefined], ["damaged", "{"],
+  const records: Array<[string, string | undefined]> = [
+    // The control: the same record, readable and recent, IS noticed. Without it the zeros below would hold with no reader at all.
+    ["readable", JSON.stringify({ retroAttemptAt: new Date(T0 - HOUR).toISOString(), markerTs: null, mergesSinceMarker: 0, streak: 9 })],
+    ["absent", undefined], ["damaged", "{"],
     ["no date", JSON.stringify({ retroAttemptAt: "soon", markerTs: null, mergesSinceMarker: 0, streak: 9 })],
     ["future", JSON.stringify({ retroAttemptAt: new Date(T0 + 30 * DAY).toISOString(), markerTs: null, mergesSinceMarker: 0, streak: 9 })],
     ["older than the ledger window", JSON.stringify({ retroAttemptAt: new Date(T0 - 15 * DAY).toISOString(), markerTs: null, mergesSinceMarker: 0, streak: 9 })]];
@@ -125,7 +128,7 @@ test("W1-T17949: an absent, damaged, future or outdated attempt record raises no
     try {
       if (text !== undefined) writeFileSync(join(h.dir, "last-retro-attempt.json"), text);
       h.pass(T0);
-      assert.equal(h.events("noticed").length, 0, name);
+      assert.equal(h.events("noticed").length, name === "readable" ? 1 : 0, name);
     } finally { rmSync(h.dir, { recursive: true, force: true }); }
   }
 });
