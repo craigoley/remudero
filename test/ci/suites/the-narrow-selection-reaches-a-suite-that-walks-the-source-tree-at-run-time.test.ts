@@ -15,6 +15,11 @@ const REAL_CENSUSES = [
   "test/ledger-literal-census.test.ts", "test/plan/an-overlay-home-pointer-parses-and-nothing-reads-it.test.ts",
   "test/no-consumer-resolves-a-base-from-the-local-main-ref.test.ts", "test/a-suite-is-not-a-second-concern.test.ts", "test/no-raw-nul.test.ts",
 ];
+/** Suites of this tree that name src/ in a run's data or a scratch repository, or list the whole tree and keep none of src/. */
+const REAL_NON_READERS = [
+  "test/mount-headroom-sweep.test.ts", "test/mint-open-pr-surface-is-rest.test.ts", "test/a-count-assertion-names-its-members.test.ts",
+  "test/licence-boundary.test.ts", "test/review/a-review-reuses-cis-proof-discrimination-result.test.ts",
+];
 const TEXT_HELPER_ONLY = "test/rest-merge-fallback.test.ts";
 const real = (file: string): [string, string] => [file, readFileSync(join(REPO_ROOT, file), "utf8")];
 
@@ -48,6 +53,9 @@ const OWN_WALKS: Record<string, string> = {
   "a git listing of the whole tree": `const listing = (root: string) => execFileSync("git", ["-C", root, "${LIST}", "-z"], { encoding: "utf8" });\nlisting(REPO_ROOT); // src\n`,
   "a path from the working directory": 'const lib = join(process.cwd(), "src", "lib");\nconst names = readdirSync(lib);\n',
   "a program handed the directory": 'const out = spawnSync(process.execPath, [cruise, "src", "--config", config], { encoding: "utf8" });\nreaddirSync("plan");\n',
+  "a git child given no tree": `const names = execFileSync("git", ["${LIST}"], { encoding: "utf8" }).split("\\n"); // src\n`,
+  "a whole listing kept by a filter": `const TS = /\\.ts$/;\nfunction tracked(root: string): string[] {\n  const out = execFileSync("git", ["-C", root, "${LIST}"], { encoding: "utf8" });\n  return out.split("\\n").filter((p) => p.startsWith("src/") && TS.test(p));\n}\ntracked(REPO_ROOT);\n`,
+  "a program run in a tree its caller names": 'function scan(root: string) {\n  return spawnSync(process.execPath, [cruise, "src"], { cwd: root });\n}\nscan(REPO_ROOT);\nreaddirSync("plan");\n',
   "a glob": 'const all = globSync("src/lib/*.ts", { cwd: REPO_ROOT });\n',
 };
 
@@ -69,6 +77,9 @@ test("W1-T11916 criterion 1: a suite that walks a source root is selected by any
 test("W1-T11916 criterion 2: a suite that walks nothing under the changed root is not added", () => {
   assert.deepEqual(narrow(["src/lib/fleet-digest.ts"], [real(TEXT_HELPER_ONLY)]), ["test/plain.test.ts"],
     "it imports only a text function from the helper that also holds the walk");
+  for (const suite of REAL_NON_READERS) {
+    assert.deepEqual(narrow(["src/cli/verb.ts"], [real(suite)]), ["test/plain.test.ts"], suite);
+  }
   const others: Record<string, string> = {
     "another area": 'const names = readdirSync(join(REPO_ROOT, "deploy"));\n',
     "one source file": 'const text = readFileSync(join(REPO_ROOT, "src/lib/fleet-digest.ts"), "utf8");\nreaddirSync("plan");\n',
@@ -79,6 +90,10 @@ test("W1-T11916 criterion 2: a suite that walks nothing under the changed root i
     "a git listing in a repository its callers make": `function tracked(root: string): string {\n  return execFileSync("git", ["-C", root, "${LIST}", "src"], { encoding: "utf8" });\n}\ntracked(fixture.dir);\n`,
     "a walk its callers point elsewhere": 'const dir = join(REPO_ROOT, "src");\nfunction walk(dir: string): string[] {\n  return readdirSync(dir);\n}\nwalk(join(REPO_ROOT, "deploy"));\n',
     "a program run from one source file": 'const out = spawnSync(process.execPath, ["--import", join(REPO_ROOT, "src", "run-task.ts")], { encoding: "utf8" });\nreaddirSync("plan");\n',
+    "a program whose later run is handed no source folder": 'function archive(dir: string, lines: string[]): void {\n  write(dir, lines);\n}\nconst out = spawnSync(process.execPath, [SCRIPT, "--state-dir", dir]);\narchive(dir, [row({ taskClass: "src" })]);\nreaddirSync("plan");\n',
+    "a program run in a scratch repository": 'function check(cwd: string) {\n  return spawnSync(process.execPath, [SCRIPT, "--dir", "src", join(REPO_ROOT, "scripts", "x.json")], { cwd });\n}\ncheck(repo.dir);\nreaddirSync("plan");\n',
+    "a whole listing filtered to another folder": `const TESTS = /^test\\//;\nfunction suites(root: string): string[] {\n  const out = execFileSync("git", ["-C", root, "${LIST}"], { encoding: "utf8" });\n  return out.split("\\n").filter(Boolean).filter((p) => TESTS.test(p));\n}\nsuites(REPO_ROOT); // src\n`,
+    "a whole listing filtered to the root folder": `const git = (args: string[]) => execFileSync("git", args, { cwd: REPO_ROOT, encoding: "utf8" });\nconst top = git(["${LIST}"]).split("\\n").filter((f) => !f.includes("/")); // src\n`,
     "a fixture object": 'const fixture = make({ task_class: "src" });\nconst names = readdirSync(fixture.dir);\n',
   };
   for (const [form, text] of Object.entries(others)) {
