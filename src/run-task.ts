@@ -15789,7 +15789,7 @@ export function ciLearningTaskIdMinter(root: string, log?: (step: string, fields
       const r = gitAt(args, timeoutMs);
       return { ...r, stderr: r.stderr || String(r.error ?? "") };
     });
-    const sources = hostFiledIdSources(gardenFiledIds(run, timeoutMs));
+    const sources = hostFiledIdSources(gardenFiledIds(run, timeoutMs), hostWorktreeGitResult);
     return { run, filed: (taskId: string) => filedTaskId(taskId, sources) };
   };
   const boundedGitAsync = () => {
@@ -16661,9 +16661,9 @@ export function refusedBranchChangedFiles(worktreePath: string): string[] | unde
   return runTaskCommandHelpers(runTaskCommandHost()).refusedBranchChangedFiles(worktreePath);
 }
 
-export function hostWorktreeGitResult(worktreePath: string, args: string[]): { status: number | null; stdout: string; stderr: string } {
+export function hostWorktreeGitResult(worktreePath: string, args: string[], opts: HostWorktreeGitOptions = {}): { status: number | null; stdout: string; stderr: string } {
   try {
-    return { status: 0, stdout: hostWorktreeGit(worktreePath, args), stderr: "" };
+    return { status: 0, stdout: hostWorktreeGit(worktreePath, args, opts), stderr: "" };
   } catch (error) {
     if (error instanceof WorktreePointerRefusedError) throw error;
     const failed = error as { status?: number | null; stdout?: unknown; stderr?: unknown };
@@ -16750,7 +16750,7 @@ function laneFiledIds(stateDir: string | undefined, publicRun: HostFiledIds["pub
 
 /** The synchronous lanes' {@link ReservationReleaseOptions}.filed over {@link laneFiledIds}. */
 const laneFiledId = (stateDir: string, publicRun: (args: string[]) => { status: number; stdout: string; stderr: string }) =>
-  (taskId: string) => filedTaskId(taskId, hostFiledIdSources(laneFiledIds(stateDir, publicRun)));
+  (taskId: string) => filedTaskId(taskId, hostFiledIdSources(laneFiledIds(stateDir, publicRun), hostWorktreeGitResult));
 
 /** The release reason: the run's outcome, then what its push left on the remote. */
 export function laneReleaseReason(prefix: string, ending: string, pushed: LanePushedIds): string {
@@ -17553,7 +17553,7 @@ function applyReservationReap(report: ReservationAuditReport, apply: boolean, de
     // W1-T17987: the report is a snapshot, so ask again, right before the delete, whether a task file names an id.
     let filed: Map<string, string>;
     try {
-      filed = filedTaskIds(entries.map(e => e.reserved_id), hostFiledIdSources(laneFiledIds((deps.destinationStateDir ?? instanceStateDirIfConfigured)(), run)));
+      filed = filedTaskIds(entries.map(e => e.reserved_id), hostFiledIdSources(laneFiledIds((deps.destinationStateDir ?? instanceStateDirIfConfigured)(), run), hostWorktreeGitResult));
     } catch (error) {
       console.error(`reservation reap UNKNOWN: cannot tell which ids are filed, so nothing is deleted: ${String((error as Error).message)}`);
       return 2;

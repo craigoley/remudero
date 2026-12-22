@@ -12,7 +12,7 @@
  * remote-tracking ref. A reason names the repository's role, never the private repository, branch or path.
  */
 import { planDestinationRepository } from "./plan-destination.js";
-import { hostWorktreeGit, hostWorktreeGitAsync } from "./worktree-git.js";
+import { hostWorktreeGitAsync } from "./worktree-git.js";
 import { call, driveAsync, driveSync, type AnyGitRun, type GitAnswer, type Protocol } from "./task-id-reservation.js";
 
 /** One repository that may hold a task file: `all` reads every live branch, `main` its main branch alone. */
@@ -140,15 +140,14 @@ export interface HostFiledIds {
 }
 const MAX_LISTING_BYTES = 1 << 26;
 
-/** This host's sources read with synchronous git: the command line only. */
-export function hostFiledIdSources(host: HostFiledIds): FiledIdSources {
+/** One synchronous git command in a checkout, its failure an answer and not a throw. */
+export type GitIn = (dir: string, args: string[], opts: { timeout?: number; maxBuffer: number }) => { status: number | null; stdout: string; stderr: string };
+
+/** This host's sources read with synchronous git, which the caller gives: the command line only. */
+export function hostFiledIdSources(host: HostFiledIds, gitIn: GitIn): FiledIdSources {
   const runIn = (dir: string) => (args: string[]): GitAnswer => {
-    try {
-      return { status: 0, stdout: hostWorktreeGit(dir, args, { timeout: host.timeoutMs, maxBuffer: MAX_LISTING_BYTES }), stderr: "" };
-    } catch (error) {
-      // the protocol reads the exit status and stderr this carries, and refuses to call it "no file"
-      return failedGitAnswer(error);
-    }
+    const answer = gitIn(dir, args, { timeout: host.timeoutMs, maxBuffer: MAX_LISTING_BYTES });
+    return { ...answer, status: answer.status ?? 1 };
   };
   return { places: () => hostFiledIdPlaces(host.stateDir(), host.publicRun, runIn), waiting: host.waiting };
 }

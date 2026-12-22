@@ -20,7 +20,7 @@ import {
 import { gitRemoteRefReserver, gitRemoteRefReserverAsync, taskIdReservationRef } from "#src/lib/task-id-reservation.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import { GIT_REPO_FIXTURE_IDENTITY, originWithClone, type GitRepo } from "#test/helpers/git-repo.js";
-import { ciLearningTaskIdMinter } from "#test/helpers/run-task-test.js";
+import { ciLearningTaskIdMinter, hostWorktreeGitResult } from "#test/helpers/run-task-test.js";
 
 type Row = Record<string, unknown> & { step: string };
 const LANDING = "rmd-task-files-landing";
@@ -54,7 +54,7 @@ function world(t: TestContext) {
   return {
     root, stateDir, pub, ops, rows, log, run, host,
     /** What the landing queue, the reap and each lane ask, sync and awaited. */
-    filed: (id: string) => filedTaskId(id, hostFiledIdSources(host)),
+    filed: (id: string) => filedTaskId(id, hostFiledIdSources(host, hostWorktreeGitResult)),
     filedAsync: (id: string) => filedTaskIdAsync(id, hostFiledIdSourcesAsync(host)),
     refSha: (id: string) => pub.origin.git("for-each-ref", "--format=%(objectname)", taskIdReservationRef(id)),
     /** Another writer's own claim: a create-if-absent push, as every lane makes it. */
@@ -145,7 +145,7 @@ test("an id stays reserved when a place that may hold its file does not answer",
 
 test("with no plan destination every live branch of the public repository counts, and an empty repository holds no file", (t) => {
   const w = world(t);
-  const sources = hostFiledIdSources({ stateDir: () => undefined, publicRun: w.run });
+  const sources = hostFiledIdSources({ stateDir: () => undefined, publicRun: w.run }, hostWorktreeGitResult);
   w.file(w.pub, "W1-T91021", "open-pull-request");
   assert.deepEqual([...filedTaskIds(["W1-T91021", "W1-T90001", "W1-T91022"], sources).keys()].sort(), ["W1-T90001", "W1-T91021"]);
   assert.equal(filedTaskIds([], sources).size, 0);
