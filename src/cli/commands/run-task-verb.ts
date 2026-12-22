@@ -5531,26 +5531,6 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
   let isolationProven: string | undefined;
   let containmentProvider: WorkerProviderId | undefined;
   let isolationProvider: WorkerProviderId | undefined;
-  /** The one terminal row for a refused proof, wherever in the run it was refused. */
-  const endOnRefusedProof = (e: ContainmentError | IsolationError): RunResult => {
-    const verdict = e instanceof ContainmentError ? "blocked_containment" as const : "blocked_isolation" as const;
-    log("verdict", {
-      verdict,
-      reason: e.message,
-      // W1-T91/P23 (i): structured guard-cause alongside the prose reason — a
-      // guard-fired block reads as INFRASTRUCTURE at retro-read time without
-      // parsing prose (plan/mast-mapping.yaml's infrastructure row).
-      guard: e.guard,
-      check: e.check,
-      observed: e.observed,
-      cost_usd: costUsd,
-      billing_mode: billingMode(e.childEnvKeys),
-      account_label: e.accountLabel,
-      ...terminalVerdictFields(null),
-    });
-    say(`verdict: ${verdict} — ${e.message}`);
-    return { taskId, runId, merged: false, costUsd, verdict };
-  };
 
   // ── Post-spawn CONTAINMENT PREFLIGHT (W1-T2 #2 / WS-0 verdict 7 / Standing rule 11). Validation
   // proves the file WELL-FORMED, not that the sandbox ENGAGED (`-p` silently runs unsandboxed — FF10a).
@@ -5593,7 +5573,24 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
         );
       }
     }
-    if (e instanceof ContainmentError) return endOnRefusedProof(e);
+    if (e instanceof ContainmentError) {
+      log("verdict", {
+        verdict: "blocked_containment",
+        reason: e.message,
+        // W1-T91/P23 (i): structured guard-cause alongside the prose reason — a
+        // guard-fired block reads as INFRASTRUCTURE at retro-read time without
+        // parsing prose (plan/mast-mapping.yaml's infrastructure row).
+        guard: e.guard,
+        check: e.check,
+        observed: e.observed,
+        cost_usd: costUsd,
+        billing_mode: billingMode(e.childEnvKeys),
+        account_label: e.accountLabel,
+        ...terminalVerdictFields(null),
+      });
+      say(`verdict: blocked_containment — ${e.message}`);
+      return { taskId, runId, merged: false, costUsd, verdict: "blocked_containment" };
+    }
     if (e !== undefined) {
       // W1-T4701: a capacity block is a deferral daemon.ts backs off on; the run still ends here.
       endThrownRun(log, verdictWritten, "preflight.containment", e, costUsd);
@@ -5651,7 +5648,23 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
         );
       }
     }
-    if (e instanceof IsolationError) return endOnRefusedProof(e);
+    if (e instanceof IsolationError) {
+      log("verdict", {
+        verdict: "blocked_isolation",
+        reason: e.message,
+        // W1-T91/P23 (i): structured guard-cause alongside the prose reason — see
+        // the identical comment on the ContainmentError branch above.
+        guard: e.guard,
+        check: e.check,
+        observed: e.observed,
+        cost_usd: costUsd,
+        billing_mode: billingMode(e.childEnvKeys),
+        account_label: e.accountLabel,
+        ...terminalVerdictFields(null),
+      });
+      say(`verdict: blocked_isolation — ${e.message}`);
+      return { taskId, runId, merged: false, costUsd, verdict: "blocked_isolation" };
+    }
     if (e !== undefined) {
       endThrownRun(log, verdictWritten, "preflight.isolation", e, costUsd);
       throw e;
@@ -5670,6 +5683,23 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     providerProof.markProven(provenProvider);
     if (cachedProof === undefined) recordProof(provenProvider, containmentProven, isolationProven, probeTicket);
   }
+  /** The preflight's own terminal row, for a provider refused after the preflight passed another one. */
+  const endOnRefusedProof = (e: ContainmentError | IsolationError): RunResult => {
+    const verdict = e instanceof ContainmentError ? "blocked_containment" as const : "blocked_isolation" as const;
+    log("verdict", {
+      verdict,
+      reason: e.message,
+      guard: e.guard,
+      check: e.check,
+      observed: e.observed,
+      cost_usd: costUsd,
+      billing_mode: billingMode(e.childEnvKeys),
+      account_label: e.accountLabel,
+      ...terminalVerdictFields(null),
+    });
+    say(`verdict: ${verdict} — ${e.message}`);
+    return { taskId, runId, merged: false, costUsd, verdict };
+  };
   // The preflight proved the provider the router chose THEN. A later worker may be routed to the other one, whose sandbox
   // is a different program: prove it before that worker starts, by the same two probes and the same fail-closed rule.
   providerProof.proveWith(async (provider) => {
