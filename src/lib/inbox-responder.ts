@@ -9,7 +9,7 @@ import { writeAtomic } from "./fs-race-safe.js";
 import { acquireInflightLock, InflightLockError } from "./inflight-lock.js";
 import { proposalVerdictsWithReceipts, readVerdictReceipts } from "./inbox-verdict-receipts.js";
 import { deriveTaskReferent, parseProposalRegistry, recordRowThreadEvents, THREAD_EVENT_STEPS, type Proposal } from "./inbox.js";
-import { readLedgerUnionRecords } from "./ledger-union.js";
+import { ledgerLineDigests, readLedgerUnionRecords } from "./ledger-union.js";
 import { inboxKind, inboxOwner, isAgeOnlyInboxInformation } from "./inbox-owner.js";
 import type { InboxClassification } from "./inbox.js";
 import type { VerifyHumanRuling } from "./verify-human-judge.js";
@@ -806,7 +806,9 @@ export function createThreadEventSync(opts: {
     backfill: async () => {
       booted = true;
       offset = liveSize();
-      const rows = await readLedgerUnionRecords(stateDir, { step: [...THREAD_EVENT_STEPS] });
+      const rows = await readLedgerUnionRecords(stateDir, { step: [...THREAD_EVENT_STEPS],
+        // W1-T18008: each archive's rows are kept beside the ledger, so a boot unpacks only an archive it has not seen.
+        rotationLines: ledgerLineDigests(stateDir, { holder: "inbox-thread-events", version: "1", steps: THREAD_EVENT_STEPS }) });
       rows.sort((a, b) => String(a.ts).localeCompare(String(b.ts)));
       return mirror(rows);
     },

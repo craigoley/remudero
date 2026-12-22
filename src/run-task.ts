@@ -433,7 +433,8 @@ import { parseCiFrictionOrigin } from "./lib/ci-friction-remedy.js";
 import type { LedgerRecord } from "./lib/retro.js";
 import { daemonEvidenceCoverageInput, evidenceCoveragePassDue, runEvidenceCoverageGardener } from "./lib/evidence-coverage-gardener.js";
 import { openIncidentFeedbackOrigins } from "./lib/sre-lane.js";
-import { ACR_LOGIN_CLEARED_STEP, ACR_LOGIN_CLEAR_FAILED_STEP, ACR_LOGIN_FAILED_STEP, BACKUP_CLEARED_STEP, BACKUP_CLEAR_FAILED_STEP, BACKUP_FAILED_STEP, fileConsumerVia, gitHeartbeatSource, hostResourceInputStamp, HOST_RESOURCE, runHostResourcePassAsync } from "./lib/host-resource-gardener.js";
+import { hostAlarmRowReaders } from "./lib/host-alarm-rows.js";
+import { fileConsumerVia, gitHeartbeatSource, hostResourceInputStamp, HOST_RESOURCE, runHostResourcePassAsync } from "./lib/host-resource-gardener.js";
 import { sreOperatorEscalation } from "./lib/sre-runbooks.js";
 import { releaseBreaker } from "./lib/breaker-release.js";
 import { fixMemoryDir, lintMemoryDir, mergeMemoryDirs, renderMemoryLint, type KnowledgeText } from "./lib/memory-lint.js";
@@ -1678,6 +1679,7 @@ import {
   resolveWipeTestTarget,
   runWipeTestPair,
   type WipeTestRunTask,
+  readWipeTestPairRowsAsync,
   WIPE_TEST_PAIR_STEP,
   classifyWipeTestAttemptRefs,
   type WipeTestMergedState,
@@ -14192,7 +14194,7 @@ export function reapBranchesCommand(rest: string[], opts: ReapBranchesOpts = {})
 export function reapBranchesCommandAsync(rest: string[], opts: ReapBranchesOpts = {}): Promise<number> {
   return runStepsAsync(reapBranchesSteps(rest, {
     ...opts,
-    readWipeTestPairRows: opts.readWipeTestPairRows ?? ((dir) => readLedgerUnionRecords(dir, { step: WIPE_TEST_PAIR_STEP })),
+    readWipeTestPairRows: opts.readWipeTestPairRows ?? readWipeTestPairRowsAsync,
   }, hostWorktreeGitAsync, branchReapExec(opts.root ?? repoRoot)));
 }
 
@@ -28712,12 +28714,7 @@ export function buildRegisteredGarden(name: RegisteredGardenName, ctx: GardenBui
         openIncidentOrigins: () => openIncidentFeedbackOrigins(repoRoot, config.root),
         escalate: raiseDuplicate,
         closeIssue: buildEscalationCloserAsync(owner, repo),
-        readBackupRows: (since: string | undefined) => readLedgerUnionRawLinesAsync(stateDir, {
-          step: [BACKUP_FAILED_STEP, BACKUP_CLEARED_STEP, BACKUP_CLEAR_FAILED_STEP], since, refuseIncomplete: true,
-        }),
-        readAcrLoginRows: (since: string | undefined) => readLedgerUnionRawLinesAsync(stateDir, {
-          step: [ACR_LOGIN_FAILED_STEP, ACR_LOGIN_CLEARED_STEP, ACR_LOGIN_CLEAR_FAILED_STEP], since, refuseIncomplete: true,
-        }),
+        ...hostAlarmRowReaders(stateDir),
         // W1-T14833: both catalogs' origins; the ops snapshot is read once per pass that runs, before the port is called.
         planOrigins: () => gardenPlanOrigins(repoRoot, config.root, () => opsSnapshot),
         fileConsumer: fileConsumerVia(daemonGardenWorkspace(ctx, "host-resource"), mintTaskId, log),
@@ -33634,7 +33631,7 @@ function* automaticBranchReapSteps(
       // W1-T13325: the scan that keeps durable digests and loads rotations off the loop.
       readMergeCreditedTaskIds: readMergeCreditedTaskIdsAsync,
       // W1-T15571: the wipe-test attempt shadow reads pair rows off the loop too.
-      readWipeTestPairRows: (dir) => readLedgerUnionRecords(dir, { step: WIPE_TEST_PAIR_STEP }),
+      readWipeTestPairRows: readWipeTestPairRowsAsync,
       ...(opts.clock ? { clock: opts.clock } : {}),
       ...(opts.armStaleBranchArchive !== undefined ? { armStaleBranchArchive: opts.armStaleBranchArchive } : {}),
       // W1-T4476 design (iii)/(iv): the cache this state carries in from the LAST pass, and the

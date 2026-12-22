@@ -104,7 +104,7 @@ import {
   type Policy,
 } from "./policy.js";
 import { buildActionResultsRoute } from "./action-results.js";
-import { createLedgerRotationMemo, readLedgerUnionRecordsMemoized, readLedgerUnionRecordsSync, rotationStampIso } from "./ledger-union.js";
+import { createLedgerRotationMemo, incrementalLedgerDigestVersion, readLedgerUnionRecordsMemoized, readLedgerUnionRecordsSync, rotationStampIso } from "./ledger-union.js";
 import { LEDGER_FILENAME } from "./ledger-path.js";
 import { inboxFirstSeenPath, readInboxFirstSeen, withSkillDraftVerdictLock } from "./skill-workshop.js";
 import { InflightLockError, withInflightLock } from "./inflight-lock.js";
@@ -3203,7 +3203,12 @@ export function attentionLedgerMemo(deps: PanelGraphDeps) {
       if (row.step === "ratify.approved" || row.step === "verify_human.judged") return [row];
       const receipt = verdictReceiptOf(row);
       return receipt ? [{ ...receipt }] : [];
-    }), { pattern: ATTENTION_LEDGER_LINE });
+    }), {
+      // W1-T18008: each archive's rows are kept beside the ledger, so a restart unpacks only an archive it has not seen.
+      // Bump the version when the reducer keeps other fields; a changed step list changes it by itself.
+      pattern: ATTENTION_LEDGER_LINE, holder: "inbox-attention",
+      durableDigest: { reducerVersion: incrementalLedgerDigestVersion("1", ATTENTION_LEDGER_STEPS, ATTENTION_LEDGER_LINE) },
+    });
     attentionLedgerMemos.set(deps, memo);
   }
   return memo;

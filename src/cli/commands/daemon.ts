@@ -37,10 +37,10 @@ import {
   OPENWEIGHT_PRICES,
 } from "../../lib/worker-provider.js";
 import { watchProviderReadability, withProviderReadabilityWatch, writeProviderRoutingStatus, type ProviderReadabilityDue, type ProviderRoutingWriteInput } from "../../lib/provider-routing-status.js";
-import { readOpsPrJobLog } from "../../lib/ops-pr-watch.js";
+import { readOpsPrJobLog, readOpsPullRequestWatchLines } from "../../lib/ops-pr-watch.js";
 import { readFileIfExists } from "../../lib/fs-race-safe.js";
 import { mergedInLastDayAsync, type FleetLaneDeps } from "../../lib/fleet-lane.js";
-import { DEFAULT_POLL_INTERVAL_MS, startDaemonSreLane, isOpsPullRequestWatchRow, type LightPassScope, type RestartAdmission, type ReviewAdmissionGate, type SweepCycleOutcome } from "../../lib/daemon.js";
+import { DEFAULT_POLL_INTERVAL_MS, startDaemonSreLane, type LightPassScope, type RestartAdmission, type ReviewAdmissionGate, type SweepCycleOutcome } from "../../lib/daemon.js";
 import { REGISTERED_GARDEN_NAMES, createGardenFlightRegistry, gardenAndJudgeUnits, startGardenOffLoop, type GardenPassSpawn, type RegisteredGardenName } from "../../lib/garden-registry.js";
 import { gardenSchedule } from "../../lib/garden-registry.js";
 import { createGardenerRuntimeWriter } from "../../lib/gardener-runtime.js";
@@ -3088,9 +3088,7 @@ export async function daemonCommand(
           // Read this decision's rows from the live ledger and rotations. If an archive cannot
           // be read, refuse the watch pass instead of forgetting a prior escalation.
           ledgerLines: async () => {
-            const read = await readLedgerUnionRawLinesAsync(dirname(ledgerPathFor(config)), {
-              keep: isOpsPullRequestWatchRow, refuseIncomplete: true,
-            });
+            const read = await readOpsPullRequestWatchLines(dirname(ledgerPathFor(config)));
             if (!read.ok) throw new Error(`ops pull request ledger history unreadable: ${read.unread.join(", ") || "incomplete"}`);
             return read.rawLines;
           },
