@@ -49,7 +49,7 @@ function* filedInPlace(ids: readonly string[], place: FiledIdPlace): Protocol<Ma
   const listed = yield* answered(place, ["ls-remote", "--heads", "origin"]);
   const heads = listed.stdout.split("\n").filter(Boolean).map((line) => line.trim().split(/\s+/) as [string, string]);
   if (heads.length === 0) return found; // a repository with no branch holds no file
-  if (heads.some(([sha, ref]) => !SHA.test(sha) || !ref?.startsWith(HEADS))) throw new Error(`${place.name}: the branch listing is malformed`);
+  if (heads.some(([sha, ref]) => !SHA.test(sha) || ref === undefined || !ref.startsWith(HEADS))) throw new Error(`${place.name}: the branch listing is malformed`);
   const main = heads.find(([, ref]) => ref === `${HEADS}main`);
   if (!main) throw new Error(`${place.name}: it has branches but no main`);
   const read = place.branches === "main" ? [main] : heads.filter(([, ref]) => ref !== `${HEADS}${place.except}`);
@@ -95,6 +95,7 @@ export function filedTaskId(taskId: string, sources: FiledIdSources): FiledIdVer
   try {
     return verdictOf(taskId, filedTaskIds([taskId], sources));
   } catch (error) {
+    // the third value: a source that did not answer is never "not filed"
     return unreadable(error);
   }
 }
@@ -104,6 +105,7 @@ export async function filedTaskIdAsync(taskId: string, sources: FiledIdSources):
   try {
     return verdictOf(taskId, await driveAsync(filedTaskIdsSteps([taskId], sources)));
   } catch (error) {
+    // the third value: a source that did not answer is never "not filed"
     return unreadable(error);
   }
 }
@@ -144,6 +146,7 @@ export function hostFiledIdSources(host: HostFiledIds): FiledIdSources {
     try {
       return { status: 0, stdout: hostWorktreeGit(dir, args, { timeout: host.timeoutMs, maxBuffer: MAX_LISTING_BYTES }), stderr: "" };
     } catch (error) {
+      // the protocol reads the exit status and stderr this carries, and refuses to call it "no file"
       return failedGitAnswer(error);
     }
   };
@@ -156,6 +159,7 @@ export function hostFiledIdSourcesAsync(host: HostFiledIds): FiledIdSources {
     try {
       return { status: 0, stdout: await hostWorktreeGitAsync(dir, args, { timeout: host.timeoutMs, maxBuffer: MAX_LISTING_BYTES }), stderr: "" };
     } catch (error) {
+      // the protocol reads the exit status and stderr this carries, and refuses to call it "no file"
       return failedGitAnswer(error);
     }
   };

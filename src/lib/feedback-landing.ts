@@ -3355,6 +3355,7 @@ async function releaseSetAsideTaskIdAsync(
     try {
       return { status: 0, stdout: await git(args), stderr: "" };
     } catch (e) {
+      // the release protocol reads the exit status and stderr this carries, and keeps the id
       return failedGitAnswer(e);
     }
   };

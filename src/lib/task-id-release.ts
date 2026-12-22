@@ -103,6 +103,7 @@ export function releaseTaskIdReservation(
   try {
     verdict = driveSync(releaseSteps(run, held, (ref) => assertClaimRefPushAllowed(run, ref), opts));
   } catch (e) {
+    // a failed release keeps the ref; record() below writes the reason
     verdict = threw(e);
   }
   return record(held, opts, verdict);
@@ -116,6 +117,7 @@ export async function releaseTaskIdReservationAsync(
   try {
     verdict = await driveAsync(releaseSteps(run, held, (ref) => assertClaimRefPushAllowedAsync(run, ref), opts));
   } catch (e) {
+    // a failed release keeps the ref; record() below writes the reason
     verdict = threw(e);
   }
   return record(held, opts, verdict);
@@ -174,6 +176,7 @@ export function retakeTaskIdReservation(
   try {
     taken = driveSync(retakeSteps(kept, opts));
   } catch (e) {
+    // a failed read is not a held id; recordRetake() below writes the reason
     taken = retakeFailed(e);
   }
   return recordRetake(kept, opts, taken);
@@ -187,6 +190,7 @@ export async function retakeTaskIdReservationAsync(
   try {
     taken = await driveAsync(retakeSteps(kept, opts));
   } catch (e) {
+    // a failed read is not a held id; recordRetake() below writes the reason
     taken = retakeFailed(e);
   }
   return recordRetake(kept, opts, taken);
