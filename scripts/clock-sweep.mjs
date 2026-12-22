@@ -296,9 +296,11 @@ export function bisectFuse(suite, run = runSuite) {
   return null;
 }
 
+const everyFailingTitle = (output) => [...output.matchAll(/^not ok \d+ - (.+)$/gm)].map((m) => m[1].trim());
+
 /** The failing test titles, so the report names them rather than saying "a suite failed". */
 export function failingTitles(output) {
-  return [...output.matchAll(/^not ok \d+ - (.+)$/gm)].map((m) => m[1].trim()).slice(0, 5);
+  return everyFailingTitle(output).slice(0, 5);
 }
 
 /** W1-T1104: the first raw TAP diagnostic block under the first `not ok`, so a report read where nobody can log in carries WHY, not only the title. */
@@ -352,16 +354,20 @@ function* syntaxNodes(node) {
 const callName = (callee) => callee.type === "MemberExpression" ? callee.property.value : callee.value;
 const bindingKey = (node) => `${node.ctxt}:${node.value}`;
 
-function failingTestBodies(source, titles) {
-  if (parseSync === undefined || !source) return [];
-  const wanted = new Set(titles.filter(title => !title.endsWith(".test.ts")));
-  const found = new Map();
-  let file;
-  try { file = parseSync(source, { syntax: "typescript", target: "es2022", decorators: true }); }
+function parseSuite(source) {
+  if (parseSync === undefined || !source) return undefined;
+  try { return parseSync(source, { syntax: "typescript", target: "es2022", decorators: true }); }
   catch (error) {
     if (error.code !== "GenericFailure") throw error;
-    return [];
+    return undefined;
   }
+}
+
+function failingTestBodies(source, titles) {
+  const file = parseSuite(source);
+  if (!file) return [];
+  const wanted = new Set(titles.filter(title => !title.endsWith(".test.ts")));
+  const found = new Map();
   for (const node of syntaxNodes(file)) {
     if (node.type !== "CallExpression") continue;
     const name = callName(node.callee);
@@ -393,19 +399,26 @@ function comparisonInputs(node, constants, seen = new Set()) {
   return inputs;
 }
 
-function testClockCause(body, source, suite) {
-  const nodes = [...syntaxNodes(body)];
-  const constants = new Map();
+function expiringFixtures(text, suite) {
+  return fixtureCensus.censusExpiringFixtures({
+    files: [`test/${suite}.test.ts`], readFile: () => text, now: 0, thresholdDays: 0, marginDays: Infinity,
+  }).reported.length > 0;
+}
+
+function constantBindings(nodes, constants = new Map()) {
   for (const node of nodes) {
     if (node.type !== "VariableDeclaration" || node.kind !== "const") continue;
     for (const { id, init } of node.declarations) if (id.type === "Identifier" && init) constants.set(bindingKey(id), init);
   }
+  return constants;
+}
+
+function testClockCause(body, source, suite) {
+  const nodes = [...syntaxNodes(body)];
+  const constants = constantBindings(nodes);
   const comparesLiteral = nodes.some(node => node.type === "BinaryExpression" && CLOCK_COMPARISON.test(node.operator) && comparisonInputs(node, constants) === 3);
   const clockBoundary = nodes.some(node => node.type === "CallExpression" && CLOCK_BOUNDARY.test(callName(node.callee)));
-  const dateLiteral = comparesLiteral || fixtureCensus.censusExpiringFixtures({
-    files: [`test/${suite}.test.ts`], readFile: () => source.subarray(body.span.start - 1, body.span.end - 1).toString(),
-    now: 0, thresholdDays: 0, marginDays: Infinity,
-  }).reported.length > 0;
+  const dateLiteral = comparesLiteral || expiringFixtures(source.subarray(body.span.start - 1, body.span.end - 1).toString(), suite);
   if (dateLiteral && !clockBoundary) return "date-literal";
   if (clockBoundary && !dateLiteral) return "clock-mismatch";
   return undefined;
@@ -418,14 +431,30 @@ function shiftedFailureCause(source, titles, suite) {
 }
 
 /**
+ * True when a failing test compares a date literal with a real clock, whatever else that test does. A failing test
+ * that cannot be found in the source (a computed or repeated title) is answered from the whole file. Undefined when the
+ * source cannot be parsed: that suite stays drift, because nothing shows it holds no date.
+ */
+function failsOnDateLiteral(source, titles, suite) {
+  const file = parseSuite(source);
+  if (!file) return undefined;
+  const bodies = failingTestBodies(source, titles);
+  const constants = constantBindings(syntaxNodes(file));
+  const bytes = Buffer.from(source);
+  return (bodies.length ? bodies : [file]).some(body =>
+    [...syntaxNodes(body)].some(node => node.type === "BinaryExpression" && CLOCK_COMPARISON.test(node.operator) && comparisonInputs(node, constants) === 3)
+    || expiringFixtures(body === file ? source : bytes.subarray(body.span.start - 1, body.span.end - 1).toString(), suite));
+}
+
+/**
  * A suite that already fails ONE day ahead is failing on the probe, not on a date. The shift moves this process's
  * clock only: a child process, a shell script or a worker thread keeps the real one, so any gap at all looks like
  * lost time. Measured 2026-12-21 on the suites the sweep had been naming, some for two weeks: all 18 that still
  * failed at +7 days failed at +1 day too, and every suite that passed at +1 passed at +7. A real date that expires tomorrow says so in its own test
- * body (`date-literal`) and stays drift; any other one turns main red the next day, which no sweep can beat.
+ * body (`dateLiteral`), beside a child process or not, and stays drift; any other one turns main red the next day, which no sweep can beat.
  */
-export function isProbeArtifact({ fuse, cause }) {
-  return fuse === 1 && cause !== "date-literal";
+export function isProbeArtifact({ fuse, dateLiteral }) {
+  return fuse === 1 && dateLiteral === false;
 }
 
 /** The classification once every failing suite has its fuse: probe artifacts are reported, never counted as drift. */
@@ -443,7 +472,8 @@ export function describeDrift(row, run = runSuite, read = readSuiteText) {
   const fuse = bisectFuse(row.suite, run);
   const titles = failingTitles(output);
   const cause = fuse === 0 ? undefined : shiftedFailureCause(read(row.suite), titles, row.suite);
-  return { suite: row.suite, fuse, titles, detail: firstFailureDetail(output), cause };
+  const dateLiteral = fuse === 1 ? failsOnDateLiteral(read(row.suite), everyFailingTitle(output), row.suite) : undefined;
+  return { suite: row.suite, fuse, titles, detail: firstFailureDetail(output), cause, dateLiteral };
 }
 
 function likelyFix({ fuse, cause }) {
