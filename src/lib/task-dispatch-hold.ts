@@ -1,5 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { defaultGitRunnerAsync, loadPlanAtRefAsync, type KeepsUnseenDependency } from "./plan.js";
 import { readOpsCatalogSnapshotAsync } from "./ops-catalog-source.js";
@@ -40,7 +41,13 @@ export interface TaskDispatchHoldSources {
    *  of a generated lane's shape; a throw reads unread. Omitted: only a branch-free untasked id (`PR-<n>`, `unfiled`,
    *  none) reads clear, and any other id is read as a task. */
   headRefName?: string | (() => Promise<string | undefined>);
+  /** The wait before an unread hold's second read. Default: {@link UNREAD_HOLD_REREAD_MS}. */
+  pause?: () => Promise<unknown>;
 }
+
+/** bound kind: calibrated — how long an unread hold waits for its one second read. A dropped socket or a refused ops read
+ *  passes in seconds; the hold it would leave lasts hours, because the pass's pending claim admits no other review. */
+export const UNREAD_HOLD_REREAD_MS = 5_000;
 
 /** W1-T14902: what the caller read of the named task's `dispatch_hold`. */
 export type TaskHoldReading =
@@ -60,6 +67,11 @@ export function taskHoldRefusal(reading: TaskHoldReading | undefined): string | 
     : `held: ${reading.taskId}'s dispatch_hold is unreadable (${reading.reason})`;
 }
 
+/** Whether a refusal ({@link taskHoldRefusal}) names a hold nobody could read, rather than one that is set. */
+export function isUnreadHoldRefusal(refusal: string): boolean {
+  return /\bheld: .+?'s dispatch_hold is unreadable\b/.test(refusal);
+}
+
 /** W1-T14902: the public-safe form of a hold a pending description names, for a status projection that withholds a
  *  private task's detail (the ops catalog's): it names the hold, never the reason a read failed. */
 export function publicTaskHoldDescription(description: string | undefined): string | undefined {
@@ -67,7 +79,7 @@ export function publicTaskHoldDescription(description: string | undefined): stri
   if (/\bheld: \S+ carries dispatch_hold\b/.test(description)) {
     return "remudero-review: pending — held: the named task carries dispatch_hold; it merges after the operator releases the hold";
   }
-  if (/\bheld: \S+'s dispatch_hold is unreadable\b/.test(description)) {
+  if (isUnreadHoldRefusal(description)) {
     return "remudero-review: pending — held: the named task's dispatch_hold is unreadable, so nothing merges until it reads";
   }
   return undefined;
@@ -331,10 +343,18 @@ export interface PullRequestTaskHold {
 }
 
 /** W1-T14902: THE hold lookup for a pull request: the task the live PR names, read fresh at act time, through the one
- *  hold reader. An unreadable pull row reads unread (an unread hold holds); an untasked PR reads clear. W1-T16664: so
+ *  hold reader. An unreadable pull row reads unread (an unread hold holds, once a second read answers unread too); an untasked PR reads clear. W1-T16664: so
  *  does one whose only id is its run branch's, not minted-shaped and held by no catalog: the review judged it untasked. */
 export async function readPullRequestNamedTaskHold(prUrl: string | undefined, sources: Omit<TaskDispatchHoldSources, "headRefName" | "repository">,
   read: PullRowRead = freshPullRowRead, planOnlyFiling: PlanOnlyFilingRead): Promise<PullRequestTaskHold> {
+  const first = await readNamedTaskHoldOnce(prUrl, sources, read, planOnlyFiling);
+  if (first.reading.outcome !== "unread") return first;
+  await (sources.pause ?? (() => delay(UNREAD_HOLD_REREAD_MS)))();
+  return readNamedTaskHoldOnce(prUrl, sources, read, planOnlyFiling);
+}
+
+async function readNamedTaskHoldOnce(prUrl: string | undefined, sources: Omit<TaskDispatchHoldSources, "headRefName" | "repository">,
+  read: PullRowRead, planOnlyFiling: PlanOnlyFilingRead): Promise<PullRequestTaskHold> {
   let subject: PullRequestTaskSubject;
   try {
     subject = await resolvePullRequestTaskSubject(prUrl, read, planOnlyFiling);

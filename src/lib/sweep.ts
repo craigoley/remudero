@@ -5,6 +5,7 @@ import { onlyDurationTailStops } from "./reviewer-duration-tail.js";
 import { registerProcessExitLatch } from "./process-exit-latches.js";
 import { composeSecondaryPlan, findTaskInCatalogs, type TaskLookupOptions, type TaskLookupResult } from "./task-lookup.js";
 import type { OpsCatalogShadowInput } from "./ops-catalog-source.js";
+import { isUnreadHoldRefusal } from "./task-dispatch-hold.js";
 import { clearanceBound, fixDispatchCauseProbe, fixDispatchRefusalClass } from "./stuck-state-gardener.js";
 import { planDestinationRepository, resolvePlanDestination, type PlanDestinationRepository } from "./plan-destination.js";
 import { decideLoopOutcome, type LoopDecision } from "./loop-decision.js";
@@ -10570,7 +10571,8 @@ export interface OpenPrView {
   reviewPendingOwnerDead?: boolean;
   reviewPendingOwnerGone?: "owner-pid-dead" | "refused-after-pending" | "promise-harvest-incomplete" | "inconclusive-load" |
     "proof-withheld-exhausted" |
-    "sandbox-start-failed" | "start-failed" | "owner-orphaned" | "heartbeat-silent" | "reviewer-checkout-vanished";
+    "sandbox-start-failed" | "start-failed" | "owner-orphaned" | "heartbeat-silent" | "reviewer-checkout-vanished" |
+    "hold-unread";
   reviewPendingOwnerGoneReason?: string;
   /** W1-T14035 — the `run_id` of the current head's `review.pending_posted` row the producer judged. Evidence only. */
   reviewPendingOwnerRunId?: string;
@@ -16909,6 +16911,10 @@ export const DISPOSITION_RULES: readonly DispositionRule[] = [
             return `checks green, the pending review's claim is orphaned (${pr.reviewPendingOwnerGoneReason}) — re-running the review ` +
               `lane on #${pr.prNumber}`;
           }
+          if (pr.reviewPendingOwnerGone === "hold-unread") {
+            return `checks green, the review passed but its task's hold could not be read (${pr.reviewPendingOwnerGoneReason}) — ` +
+              `re-running the review lane on #${pr.prNumber}`;
+          }
           const withheldLadder = withheldLadderOf(pr);
           if (withheldLadder?.rung === 2) {
             return `checks green, remudero-review owner proven dead and ${withheldLadder.reason} —re-running the review lane on #${pr.prNumber}`;
@@ -21804,6 +21810,33 @@ export function orphanedOwnerRetryView<T extends Pick<SweepPrView, "reviewState"
   return { ...pr, reviewPendingOwnerDead: true, reviewPendingOwnerGone: "owner-orphaned", reviewPendingOwnerGoneReason: run };
 }
 
+/** bound kind: calibrated — the first wait before a pass held on an unread task hold is reviewed again; it doubles with every
+ *  held pass of the head. OBSERVED 2026-12-22: #23126, #23182 and #23174 each passed, met one failed read, and stayed pending
+ *  for hours, because the finished run's claim refused every re-run. */
+export const UNREAD_HOLD_RETRY_MS = 10 * 60_000;
+/** bound kind: calibrated — the longest that wait grows, so a read that fails all day costs at most one review an hour. */
+export const UNREAD_HOLD_RETRY_MAX_MS = 60 * 60_000;
+
+/** A pending status whose own run ended by holding its pass on a task hold it could not read owns nothing. The head is
+ *  reviewed again after a wait, and the hold is read again before anything posts. A hold that was read and is set stays. */
+export function unreadHoldRetryView<T extends Pick<SweepPrView, "reviewState" | "headSha" | "prNumber" | "prUrl" | "taskId" |
+  "reviewPendingOwnerDead" | "reviewPendingOwnerGone" | "reviewPendingOwnerGoneReason" | "reviewPendingStatusRunId" |
+  "reviewPendingOwnerRunId" | "reviewPendingHeartbeatFresh">>(pr: T, lines: ReadonlyArray<Record<string, unknown>>, now: number): T {
+  if (pr.reviewState !== "pending" || pr.reviewPendingOwnerDead === true) return pr;
+  const key = reviewLedgerKeyFor(pr.taskId, pr.prNumber);
+  const rows = lines.filter((row) => row.head_sha === pr.headSha && reviewRowNamesPr(row, key, pr.prUrl));
+  const newest = rows.findLast((row) => row.step === "review.pending_posted" || row.step === "review.dispatch_hold_held");
+  if (newest?.step !== "review.dispatch_hold_held" || newest.outcome !== "pending" ||
+      !isUnreadHoldRefusal(String(newest.reason ?? ""))) return pr;
+  const run = pr.reviewPendingStatusRunId ?? pr.reviewPendingOwnerRunId;
+  if (run !== undefined && run !== newest.run_id) return pr;
+  const held = rows.filter((row) => row.step === "review.dispatch_hold_held").length;
+  const wait = Math.min(UNREAD_HOLD_RETRY_MS * 2 ** (held - 1), UNREAD_HOLD_RETRY_MAX_MS);
+  if (!(now - Date.parse(String(newest.ts)) >= wait)) return pr;
+  return { ...pr, reviewPendingOwnerDead: true, reviewPendingOwnerGone: "hold-unread", reviewPendingHeartbeatFresh: undefined,
+    reviewPendingOwnerGoneReason: `held pass ${held} on this head, retried after ${wait / 60_000}m` };
+}
+
 /** W1-T14872 — the pending claim read against its reviewer's heartbeat ({@link reviewClaimHeartbeat}): a silent or vanished
  *  reviewer orphans the claim as a derived cause (no proof of death, so the alongside-CI row never reads it); a fresh one
  *  marks the claim live, which no ceiling releases. */
@@ -21859,7 +21892,8 @@ function promiseHarvestRetryView(
       (pr.reviewPendingStatusRunId === undefined || pr.reviewPendingStatusRunId === pr.reviewPendingOwnerRunId)
     ? { ...pr, ...proven, reviewPendingOwnerDead: true, reviewPendingOwnerGone: "start-failed", reviewPendingOwnerGoneReason: started.standing }
     : pr.reviewPendingOwnerDead === true && pr.reviewPendingOwnerGone === undefined
-      ? { ...pr, reviewPendingOwnerGone: "owner-pid-dead" } : orphanedOwnerRetryView(heartbeatRetryView(pr, heartbeats, now), lines, { now });
+      ? { ...pr, reviewPendingOwnerGone: "owner-pid-dead" }
+      : unreadHoldRetryView(orphanedOwnerRetryView(heartbeatRetryView(pr, heartbeats, now), lines, { now }), lines, now);
   // W1-T13945: a pending status with no live owner and a repeated withheld verdict at this input climbs the ladder.
   const ladder = result.reviewState === "pending" ? reviewWithheldLadder(result, lines) : undefined;
   return ladder === undefined ? result : { ...result, reviewWithheld: ladder };
