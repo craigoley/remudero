@@ -27421,6 +27421,31 @@ export function orderPendingReviews<T extends { pr: Pick<OpenPrView, "createdAt"
   return orderPendingReviewsNeedsPersonLast(jobs);
 }
 
+/** W1-T17848 — A PULL REQUEST WHOSE PASS CARRIES OVER GOES BEFORE EVERY FULL REVIEW. After a pass the arm may merge main into
+ *  the head. While {@link reviewReuseVerdict} keeps that verdict, the new head needs only a short re-check before it merges, so
+ *  it turns a review slot into a merge soonest. A kept failure merges nothing and waits its turn. So does a head already judged
+ *  at this exact input: a re-check that settles nothing cannot hold the front of the queue. */
+export type PassCarriesOver = (pr: OpenPrView) => boolean;
+export function passCarriesOverPredicate(ledgerLines: ReadonlyArray<Record<string, unknown>>): PassCarriesOver {
+  const memo = new WeakMap<OpenPrView, boolean>();
+  return (pr) => {
+    let carries = memo.get(pr);
+    if (carries === undefined) {
+      const key = reviewLedgerKeyFor(pr.taskId, pr.prNumber);
+      carries = (pr.priorReviewAttemptsForInput ?? 0) === 0 && reviewReuseVerdict(reviewReuseInputsFrom(pr)).kind !== "full-review" &&
+        ledgerLines.findLast((row) => row.step === "review.posted" && row.head_sha === pr.reviewedHeadSha &&
+          (row.state === "success" || row.state === "failure") && reviewRowNamesPr(row, key, pr.prUrl))?.state === "success";
+      memo.set(pr, carries);
+    }
+    return carries;
+  };
+}
+
+/** The heads of `prs` whose pass carries over. Their re-checks take no expedite share: it belongs to the full reviews. */
+function carriedHeadKeys(prs: readonly OpenPrView[], carriesOver: PassCarriesOver): Set<string> {
+  return new Set(prs.filter(carriesOver).map(lightPassHeadKey));
+}
+
 /** W1-T11153 — {@link orderPendingReviews} with a review that needs a person to merge placed after every one that
  *  does not; oldest-first within each group. Without a predicate it IS the oldest-first order. */
 export function orderPendingReviewsNeedsPersonLast<T extends { pr: Pick<OpenPrView, "createdAt" | "prNumber"> }>(
@@ -27429,6 +27454,7 @@ export function orderPendingReviewsNeedsPersonLast<T extends { pr: Pick<OpenPrVi
   queuedAt?: (pr: T["pr"]) => string | undefined,
   expedited?: (pr: T["pr"]) => boolean,
   now: number = systemClock.now(),
+  carriesOver?: (pr: T["pr"]) => boolean,
 ): T[] {
   // W1-T14073: the same eligibility key the light pass ranks on, so both passes pick the same first PR.
   const createdMs = (job: T): number | undefined => {
@@ -27443,6 +27469,8 @@ export function orderPendingReviewsNeedsPersonLast<T extends { pr: Pick<OpenPrVi
     const la = last(a);
     const lb = last(b);
     if (la !== lb) return la - lb;
+    const carried = Number(carriesOver?.(b.pr) === true) - Number(carriesOver?.(a.pr) === true);
+    if (carried !== 0) return carried;
     const ta = createdMs(a);
     const tb = createdMs(b);
     if (ta !== undefined && tb !== undefined) {
@@ -27476,9 +27504,12 @@ function reviewExpediteShare(width: number): number {
 }
 
 /** The expedited heads, in `ordered`'s order, that fit the `available` expedite share. A head past the share stays in the
- *  queue and ranks by its plain wait: skipped, it waited behind every ordinary head while one expedited review ran. */
-function expeditedWithinShare(ordered: readonly OpenPrView[], expedited: ReviewExpedited | undefined, available: number): ReviewExpedited {
-  const favoured = new Set(ordered.filter((pr) => expedited?.(pr) === true).slice(0, Math.max(0, available)));
+ *  queue and ranks by its plain wait: skipped, it waited behind every ordinary head while one expedited review ran.
+ *  W1-T17848: a head whose pass carries over keeps its preference and spends none of the share. */
+function expeditedWithinShare(ordered: readonly OpenPrView[], expedited: ReviewExpedited | undefined, available: number,
+  carriesOver: PassCarriesOver): ReviewExpedited {
+  const preferred = ordered.filter((pr) => expedited?.(pr) === true);
+  const favoured = new Set([...preferred.filter(carriesOver), ...preferred.filter((pr) => !carriesOver(pr)).slice(0, Math.max(0, available))]);
   return (pr) => favoured.has(pr);
 }
 
@@ -29427,13 +29458,15 @@ async function runSweepPinned(
     return Number.isNaN(at) ? now : at;
   };
   const fullNeedsPerson = needsPersonPredicate(ledgerLines);
+  const fullCarriesOver = passCarriesOverPredicate(ledgerLines);
+  const fullCarriedHeads = carriedHeadKeys(openPrs, fullCarriesOver);
   const fullQueuedAt = reviewInputQueuedAt(ledgerLines, now);
   const orderedFullReviews = orderPendingReviewsNeedsPersonLast((fullReviewCandidates ?? []).map((candidate) => ({ pr: candidate })),
-    fullNeedsPerson, fullQueuedAt, reviewIsExpedited, now);
+    fullNeedsPerson, fullQueuedAt, reviewIsExpedited, now, fullCarriesOver);
   const reviewsAtWidth = (width: number) => {
     const favoured = expeditedWithinShare(orderedFullReviews.map(({ pr }) => pr), reviewIsExpedited,
-      reviewExpediteShare(width) - expeditedReviewsInFlight());
-    return orderPendingReviewsNeedsPersonLast(orderedFullReviews, fullNeedsPerson, fullQueuedAt, favoured, now)
+      reviewExpediteShare(width) - expeditedReviewsInFlight(fullCarriedHeads), fullCarriesOver);
+    return orderPendingReviewsNeedsPersonLast(orderedFullReviews, fullNeedsPerson, fullQueuedAt, favoured, now, fullCarriesOver)
       .slice(0, plannedFullReviews(width))
       .map(({ pr }) => ({ prNumber: pr.prNumber, sinceMs: waitSinceMs(pr, true) }));
   };
@@ -36075,7 +36108,7 @@ async function runSweepPinned(
   const overtakenReviews = fullRepairAdmission?.overtaken() ?? new Set<number>(); // W1-T9582
   const overtakenJobs = pendingReviews.filter((job) => overtakenReviews.has(job.pr.prNumber));
   const orderedReviews = orderPendingReviewsNeedsPersonLast(pendingReviews.filter((job) => !overtakenReviews.has(job.pr.prNumber)), fullNeedsPerson,
-    fullQueuedAt, reviewIsExpedited, now);
+    fullQueuedAt, reviewIsExpedited, now, fullCarriesOver);
   type ReviewLane = { jobs: typeof orderedReviews; next: number; stop?: string; cls: ReviewLaneClass };
   // W1-T14903: while the pass's pinned snapshot has no room for a build and this review, a re-review of an
   // already-judged head waits behind a build that has waited on memory longer (W1-T17054); a first review never does.
@@ -36579,11 +36612,11 @@ async function runSweepPinned(
         const first = codeLane.jobs[codeLane.next];
         if (first === undefined) return;
         const expediteShare = reviewExpediteShare(width);
-        const expeditedInFlight = fullSurface ? expeditedReviewsInFlight() : 0;
+        const expeditedInFlight = fullSurface ? expeditedReviewsInFlight(fullCarriedHeads) : 0;
         let index = codeLane.next;
         if (fullSurface && expeditedInFlight >= expediteShare && reviewIsExpedited(first.pr)) {
           // The share is spent, so the next review is the one that has waited longest, expedited or not.
-          const byWait = orderPendingReviewsNeedsPersonLast(codeLane.jobs.slice(codeLane.next), fullNeedsPerson, fullQueuedAt, undefined, now);
+          const byWait = orderPendingReviewsNeedsPersonLast(codeLane.jobs.slice(codeLane.next), fullNeedsPerson, fullQueuedAt, undefined, now, fullCarriesOver);
           index = codeLane.jobs.indexOf(byWait[0] ?? first);
         }
         const job = takeNextReview(codeLane, index);
@@ -37873,7 +37906,7 @@ function reserveExpeditedReview(pr: OpenPrView): () => void {
   return () => { expeditedReviewReservations.delete(token); };
 }
 
-function expeditedReviewsInFlight(): number {
+function expeditedReviewsInFlight(carried: ReadonlySet<string>): number {
   const heads = new Set(expeditedReviewReservations.values());
   for (const work of childWork.values()) {
     if (work.kind !== "review" || work.planLane === true || work.releasedAtPost !== undefined ||
@@ -37881,7 +37914,7 @@ function expeditedReviewsInFlight(): number {
     heads.add(work.prNumber !== undefined && work.headSha !== undefined
       ? `${work.prNumber}@${work.headSha}` : work.runId);
   }
-  return heads.size;
+  return [...heads].filter((head) => !carried.has(head)).length;
 }
 
 function recordExpeditedReview(
@@ -38687,7 +38720,9 @@ async function runSweepLightPassCore(
   const { bound: semanticBound, inFlight: reviewsInFlight } = reviewAdmissionBound(policySemanticBound, flowShares,
     flowShares === undefined ? lightPassUnstartedReviews.size : 0);
   const expediteShare = reviewExpediteShare(policySemanticBound);
-  let expeditedInFlight = expeditedReviewsInFlight();
+  const carriesOver = passCarriesOverPredicate(selectionLedgerLines);
+  const carriedHeads = carriedHeadKeys(openPrs, carriesOver);
+  let expeditedInFlight = expeditedReviewsInFlight(carriedHeads);
   // W1-T17608: a head the sweep's refresh ask holds takes no review slot this pass.
   const unreserved = openPrs.filter((pr) => !lightPassReservedHeads.has(lightPassHeadKey(pr)) && eligibilityRefreshWait(pr) === undefined);
   // W1-T14903: every admission in this pass yields re-reviews by the pass's ONE pinned snapshot, and (W1-T17054) by the
@@ -39334,7 +39369,7 @@ async function runSweepLightPassCore(
       if (at !== -1) refillTail.splice(at, 1);
     },
     compare: (heads) => reviewAdmissionOrder(deps.now ? deps.now() : systemClock.now(), needsPerson, queuedAt,
-      expeditedWithinShare(heads, reviewIsExpedited, expediteShare - expeditedReviewsInFlight())) };
+      expeditedWithinShare(heads, reviewIsExpedited, expediteShare - expeditedReviewsInFlight(carriedHeads), carriesOver), carriesOver) };
   const waitForAnyLane = (): void => {
     if (hasWaited && lightPassRefillWaits.has(refillWait)) return;
     hasWaited = true;
@@ -39394,14 +39429,15 @@ async function runSweepLightPassCore(
       return false;
     }
     const share = reviewExpediteShare(width);
-    const expeditedInFlight = expeditedReviewsInFlight();
+    for (const head of carriedHeadKeys(refillTail, carriesOver)) carriedHeads.add(head);
+    const expeditedInFlight = expeditedReviewsInFlight(carriedHeads);
     const reservable = refillTail.filter((pr) => !lightPassReservedHeads.has(lightPassHeadKey(pr)));
     if (reservable.length === 0) {
       waitForAnyLane();
       return false;
     }
-    const favoured = expeditedWithinShare(reservable, reviewIsExpedited, share - expeditedInFlight);
-    const index = refillTail.indexOf(reservable.sort(reviewAdmissionOrder(nowMs, needsPerson, queuedAt, favoured))[0]!);
+    const favoured = expeditedWithinShare(reservable, reviewIsExpedited, share - expeditedInFlight, carriesOver);
+    const index = refillTail.indexOf(reservable.sort(reviewAdmissionOrder(nowMs, needsPerson, queuedAt, favoured, carriesOver))[0]!);
     const next = refillTail.splice(index, 1)[0]!;
     const key = lightPassHeadKey(next);
     refilledHeads.add(key);
@@ -40193,7 +40229,7 @@ export const RE_REVIEW_HELD_FOR_BUILD_REASON =
 /** W1-T15565: within the needs-person split, an expedited head outranks by REVIEW_EXPEDITE_WEIGHT times its aged wait,
  *  never absolutely, so a stream of fresher expedited heads cannot starve an older ordinary one. */
 function reviewAdmissionOrder(now: number, needsPerson?: (pr: OpenPrView) => boolean, queuedAt?: ReviewQueuedAt,
-  expedited?: ReviewExpedited): (a: OpenPrView, b: OpenPrView) => number {
+  expedited?: ReviewExpedited, carriesOver?: PassCarriesOver): (a: OpenPrView, b: OpenPrView) => number {
   const rank = (pr: OpenPrView): { waited: number; score: number } => {
     const key = Date.parse(queuedAt?.(pr) ?? reviewAdmissionKey(pr));
     const expedite = expedited?.(pr) === true;
@@ -40203,6 +40239,8 @@ function reviewAdmissionOrder(now: number, needsPerson?: (pr: OpenPrView) => boo
   return (a, b) => {
     const last = (needsPerson?.(a) ? 1 : 0) - (needsPerson?.(b) ? 1 : 0);
     if (last !== 0) return last;
+    const carried = Number(carriesOver?.(b) === true) - Number(carriesOver?.(a) === true);
+    if (carried !== 0) return carried;
     const ra = rank(a), rb = rank(b);
     return rb.score - ra.score || (rb.waited !== ra.waited ? rb.waited - ra.waited : a.prNumber - b.prNumber);
   };
@@ -40241,8 +40279,9 @@ export function selectReviewAdmissions(
   const rest = eligible.filter((pr) => !reviewsInPlanLane(pr) && !planLaneEvidencePending(pr) && !yieldsToBuild(pr));
 
   const planFilings = filings.sort(reviewAdmissionOrder(now, needsPerson, queuedAt)).slice(0, Math.max(0, planLaneWidth));
-  const favoured = expeditedWithinShare(rest.sort(reviewAdmissionOrder(now, needsPerson, queuedAt, expedited)), expedited, expeditedSlots);
-  const spawning = rest.sort(reviewAdmissionOrder(now, needsPerson, queuedAt, favoured)).slice(0, Math.max(0, reviewWidth));
+  const carriesOver = passCarriesOverPredicate(ledgerLines);
+  const favoured = expeditedWithinShare(rest.sort(reviewAdmissionOrder(now, needsPerson, queuedAt, expedited, carriesOver)), expedited, expeditedSlots, carriesOver);
+  const spawning = rest.sort(reviewAdmissionOrder(now, needsPerson, queuedAt, favoured, carriesOver)).slice(0, Math.max(0, reviewWidth));
   return { spawning, planFilings };
 }
 
@@ -40271,8 +40310,9 @@ export function lightPassEarlyReviewBatch(
   const lines = (deps.readLedger ?? readLiveLedgerRows)(deps.ledgerPath);
   const queuedAt = reviewInputQueuedAt(lines, now);
   const needsPerson = hasExpedite ? needsPersonPredicate(lines) : undefined;
+  const carriesOver = passCarriesOverPredicate(lines);
   const inQueueOrder = (prs: readonly OpenPrView[]): OpenPrView[] =>
-    orderPendingReviewsNeedsPersonLast(prs.map((pr) => ({ pr })), needsPerson, queuedAt, reviewIsExpedited, now).map(({ pr }) => pr);
+    orderPendingReviewsNeedsPersonLast(prs.map((pr) => ({ pr })), needsPerson, queuedAt, reviewIsExpedited, now, carriesOver).map(({ pr }) => pr);
   if (delayed.length === 0) return inQueueOrder(earlyCandidates);
   const oldestDelayed = inQueueOrder(delayed)[0]!;
   return (hasExpedite ? inQueueOrder(earlyCandidates) : earlyCandidates)
