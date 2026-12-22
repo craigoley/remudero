@@ -26,12 +26,12 @@ import { greenHeadsWaitingForReview, recordChildAdmissionReading } from ${PRECED
 
 /** Runs `files` (name to source) as one real shard pool of this repository; returns its status and output. The names end
  *  in .mts: outside a package a .ts file loads as CommonJS, which gives it its own copy of the module. */
-function pooled(files: Record<string, string>): { status: number; output: string } {
+function pooled(files: Record<string, string>, then: string[] = []): { status: number; output: string } {
   const dir = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}pool-resets-`));
   let output = "";
   try {
     const paths = Object.entries(files).map(([name, source]) => { const path = join(dir, name); writeFileSync(path, source); return path; });
-    const status = spawnJudgedRun(paths, {
+    const status = spawnJudgedRun([...paths, ...then], {
       cwd: REPO_ROOT, pool: true, role: "pool", log: () => {}, args: poolProbeArgs(loadManifest(join(REPO_ROOT, DEFAULT_MANIFEST_RELATIVE_PATH))),
       spawn: (command: string, args: string[], options: { env: NodeJS.ProcessEnv }) => {
         // This suite runs inside node's own runner, whose marker would make the child answer in that runner's format.
@@ -90,4 +90,15 @@ test("W1-T17923 criterion 4: the grant tests pass when the pool reaches them fiv
     "test/consequence-policy-classification.test.ts"], { cwd: REPO_ROOT, env, encoding: "utf8" });
   assert.equal(result.status, 0, result.stdout.split("\n").filter((line) => /not ok|error:/.test(line)).join("\n"));
   assert.match(result.stdout, /# pass [1-9]/, "control: the files ran");
+});
+
+test("W1-T17923 criterion 5: the blob-reuse suite passes after another file listed a tree with the usual fixture text", () => {
+  const url = (path: string) => JSON.stringify(pathToFileURL(join(REPO_ROOT, path)).href);
+  const lists = `import { test } from "node:test"; import { mkdirSync, writeFileSync } from "node:fs";
+import { readAffectedSuitesInput } from ${url("src/lib/affected-suites.ts")}; import { gitRepo } from ${url("test/helpers/git-repo.ts")};
+test("lists a tree", () => { const repo = gitRepo({ kind: "usual-text", seedCommit: false }); try {
+  mkdirSync(repo.dir + "/src"); writeFileSync(repo.dir + "/src/a.ts", "export const a = 1;\\n"); repo.git("add", "-A");
+  repo.git("commit", "-q", "-m", "x"); readAffectedSuitesInput(repo.dir, []); } finally { repo.cleanup(); } });\n`;
+  const { status, output } = pooled({ "a.test.mts": lists }, ["test/ci/suites/affected-suite-selection-reads-each-blob-once.test.ts"]);
+  assert.equal(status, 0, output.split("\n").filter((line) => /not ok|error:|!==/.test(line)).join("\n"));
 });
