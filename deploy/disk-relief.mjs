@@ -36,7 +36,6 @@ export const RETRY_IDLE_MS = 60 * 60 * 1000;
 export const WORTHWHILE_BYTES = 1024 ** 3;
 const CODEX_BUDGET_S = 600;
 const STEP_TIMEOUT_MS = 30 * 60 * 1000;
-const SHA256_HEX = /^[0-9a-f]{64}$/;
 
 const repo = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const list = (dir) => {
