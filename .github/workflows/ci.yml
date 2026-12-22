@@ -1915,7 +1915,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          # Decided once, before any shard starts, so all sixteen shards act on one answer. Every doubt is `full`.
+          # Decided once, before any shard starts, so every shard acts on one answer. Every doubt is `full`.
           # BACKSTOP: 20s against about 3s measured, so a slow read costs a full run and never this job's 1m ceiling.
           if [ "${GITHUB_EVENT_NAME}" = "pull_request" ]; then
             timeout 20s node scripts/refresh-short-run.mjs decide --github-output "$GITHUB_OUTPUT" || {
