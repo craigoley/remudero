@@ -26,8 +26,10 @@
 //
 // THE SPACE. No VACUUM: it copies the whole file and holds the write lock throughout. Deleted rows leave
 // free pages that Codex fills before the file grows again. Where the database is in incremental
-// auto-vacuum mode, free pages at the end of the file are given back in small steps; otherwise the
-// report says how much is free for reuse.
+// auto-vacuum mode, they are given back to the disk in small steps, after each batch and not at the end:
+// SQLite searches the whole list of free pages for each page it gives back, so on a copy of the fleet's
+// 16 GiB, with 13 GiB free, that ran at 1 MiB/s and one step held the lock for 2 s. Otherwise the report
+// says how much is free for reuse.
 //
 // It opens only state_<n>.sqlite and thread_history_<n>.sqlite, never a login or config file.
 //
@@ -45,7 +47,7 @@ const BATCH_MAX = 100;
 const LOCK_WAIT_MS = 1000;
 const LOCK_TRIES = 30;
 const WAL_LIMIT_BYTES = 256 * 1024 * 1024;
-const VACUUM_PAGES = 500;
+const VACUUM_MAX_PAGES = 4000;
 const SCAN_MAX_ROWS = 1000;
 
 const args = process.argv.slice(2);
@@ -184,8 +186,22 @@ function boundOne(stateDb, historyDbs) {
     const read = db.prepare("SELECT rollout_path FROM main.threads WHERE id = ? AND updated_at < ?");
     const drop = [...history.map((t) => db.prepare(`DELETE FROM ${t} WHERE thread_id = ?`))];
     const dropThread = db.prepare("DELETE FROM main.threads WHERE id = ? AND updated_at < ?");
-    let batch = 5, next = 0, threads = 0, rows = 0, kept = 0, longest = 0, why = "";
+    const shrinks = schemas.map(([schema]) => schema).filter((schema) => pragma(db, schema, "auto_vacuum") === 2);
+    let batch = 5, pages = 50, next = 0, threads = 0, rows = 0, kept = 0, longest = 0, why = "";
+    const giveBack = () => {
+      for (const schema of shrinks) {
+        for (let free = pragma(db, schema, "freelist_count"), before = Infinity; free > 0 && free < before; before = free, free = pragma(db, schema, "freelist_count")) {
+          if (Date.now() >= deadline) throw new Stop("the time budget is spent");
+          const { heldMs } = locked(db, () => db.prepare(`PRAGMA ${schema}.incremental_vacuum(${pages})`).all());
+          longest = Math.max(longest, heldMs);
+          pages = Math.max(10, Math.min(VACUUM_MAX_PAGES, heldMs > BATCH_TARGET_MS ? Math.floor(pages / 2) : pages * 2));
+          checkpoint(db, schemas);
+          sleep(Math.max(20, heldMs));
+        }
+      }
+    };
     try {
+      giveBack();
       while (next < gone.length) {
         if (Date.now() >= deadline) throw new Stop("the time budget is spent");
         const ids = gone.slice(next, next + batch);
@@ -207,15 +223,7 @@ function boundOne(stateDb, historyDbs) {
         batch = Math.max(1, Math.min(BATCH_MAX, heldMs > BATCH_TARGET_MS ? Math.floor(batch / 2) : batch * 2));
         checkpoint(db, schemas);
         sleep(Math.max(20, heldMs));
-      }
-      for (const [schema] of schemas) {
-        while (pragma(db, schema, "auto_vacuum") === 2 && pragma(db, schema, "freelist_count") > 0) {
-          if (Date.now() >= deadline) throw new Stop("the time budget is spent");
-          const { heldMs } = locked(db, () => db.prepare(`PRAGMA ${schema}.incremental_vacuum(${VACUUM_PAGES})`).all());
-          longest = Math.max(longest, heldMs);
-          checkpoint(db, schemas);
-          sleep(Math.max(20, heldMs));
-        }
+        giveBack();
       }
     } catch (e) {
       if (!(e instanceof Stop)) throw e;

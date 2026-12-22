@@ -12,7 +12,7 @@ import { COVERAGE_SHARD_WORKERS, DEFAULT_CI_SHARD_COUNT, instrumentedManifest, l
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 // W1-T14648: the screen spends the time a pull request already waits for its slowest coverage
-// shard. Coverage runs CI_COVERAGE_SHARD_COUNT (16) shards, but the budget packed the ci lane's
+// shard. Coverage runs CI_COVERAGE_SHARD_COUNT (24) shards, but the budget packed the ci lane's
 // DEFAULT_CI_SHARD_COUNT (8), predicting a window about twice the one the pull request really waits.
 
 /** The slowest shard's predicted wall time when `root`'s files pack into `shardCount` shards. */
@@ -26,10 +26,10 @@ function packedMakespanMs(root: string, shardCount: number): number {
 }
 
 test("W1-T14648: the screen budget packs with the coverage shard count", () => {
-  assert.equal(CI_COVERAGE_SHARD_COUNT, 16, "coverage-floor.mjs CI_COVERAGE_SHARD_COUNT");
+  assert.equal(CI_COVERAGE_SHARD_COUNT, 24, "coverage-floor.mjs CI_COVERAGE_SHARD_COUNT");
   assert.notEqual(CI_COVERAGE_SHARD_COUNT, DEFAULT_CI_SHARD_COUNT, "the two lanes differ, so the choice is observable");
 
-  // 48 equal files on 3 workers per shard: 16 shards hold 3 each (one round), 8 hold 6 (two rounds).
+  // 48 equal files on 3 workers per shard: 24 shards hold 2 each (one round), 8 hold 6 (two rounds).
   const dir = mkdtempSync(join(tmpdir(), "rmd-flake-budget-shards-"));
   try {
     mkdirSync(join(dir, "test"));
@@ -43,12 +43,12 @@ test("W1-T14648: the screen budget packs with the coverage shard count", () => {
     writeFileSync(join(dir, "scripts", "test-tier-coverage-manifest.json"), JSON.stringify({ files }));
     assert.equal(packedMakespanMs(dir, CI_COVERAGE_SHARD_COUNT), 10_000);
     assert.equal(packedMakespanMs(dir, DEFAULT_CI_SHARD_COUNT), 20_000);
-    assert.equal(screenBudgetMs(dir), 10_000, "the budget is one 16-shard round, not the 8-shard two");
+    assert.equal(screenBudgetMs(dir), 10_000, "the budget is one 24-shard round, not the 8-shard two");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 
-  // The repository's own ledgers: the budget is the 16-shard predicted makespan.
+  // The repository's own ledgers: the budget is the 24-shard predicted makespan.
   assert.equal(screenBudgetMs(REPO_ROOT), packedMakespanMs(REPO_ROOT, CI_COVERAGE_SHARD_COUNT));
 
   // Never a literal: the shard count comes from coverage-floor.mjs.
