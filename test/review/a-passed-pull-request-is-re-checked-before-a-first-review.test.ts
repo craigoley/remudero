@@ -53,7 +53,7 @@ function withExpedited<T>(start: () => T): T {
 }
 
 /** A pass at a review width of `width`, whose reviews each run until `finish`; `one` ends only the first. */
-function start(prs: OpenPrView[], pass: "light" | "full", ledger: Row[], width = 1) {
+function start(prs: OpenPrView[], pass: "light" | "full", ledger: Row[], width = 1, over: Partial<SweepDeps> = {}) {
   const started: number[] = [];
   const holds: Array<() => void> = [];
   let finishing = false;
@@ -66,6 +66,7 @@ function start(prs: OpenPrView[], pass: "light" | "full", ledger: Row[], width =
       started.push(candidate.prNumber);
       if (!finishing) await new Promise<void>((resolve) => holds.push(resolve));
     },
+    ...over,
   };
   const running = withExpedited(() => pass === "light" ? runSweepLightPass(prs, deps)
     : runSweep(prs, { ...deps, repairAdmissionSurface: "full" }));
@@ -116,6 +117,26 @@ test("W1-T17848 criterion 2: a freed review slot goes to a head whose pass carri
     assert.deepEqual(run.started, [passed.prNumber, second.prNumber], "THE CLAIM: the freed slot goes to the other passed head");
   } finally {
     await run.finish();
+  }
+});
+
+test("W1-T17848: when several passes wait for one lane, the pass holding the carried pass gets it", async () => {
+  for (const [ledger, first, why] of [[PASS, passed, "THE CLAIM"], [[], older, "control: with no recorded pass the order is today's"]] as const) {
+    const wait = (prs: OpenPrView[]) => start(prs, "light", [...ledger], 1, { readOpenPrsForRefill: async () => prs });
+    const busy = start([pr(23140, 500)], "light", [...ledger]);
+    await busy.until(1);
+    // The older head's pass waits last, so a tie between passes would hand the lane to it.
+    const runs = [wait([passed]), wait([older])];
+    try {
+      for (let turn = 0; turn < 200; turn++) await setImmediate();
+      const started = () => runs.flatMap((run) => run.started);
+      assert.deepEqual(started(), [], "control: the only lane is taken");
+      busy.one();
+      for (let turn = 0; turn < 200 && started().length === 0; turn++) await setImmediate();
+      assert.deepEqual(started(), [first.prNumber], why);
+    } finally {
+      for (const run of [...runs, busy]) await run.finish();
+    }
   }
 });
 
