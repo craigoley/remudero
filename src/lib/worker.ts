@@ -16,6 +16,7 @@ import {
 } from "./worker-tool-lineage.js";
 import { canonicalToolInput } from "./tool-step-signature.js";
 import { errorSignatureLoopPredicate, hashToolCall, repeatedToolCallPredicate, type TurnSnapshot } from "./flight-signals.js";
+import { noteAgentStart } from "./agent-wait-heap.js";
 import { appendLedger, type LedgerLine } from "./ledger.js";
 import { LEDGER_FILENAME } from "./ledger-path.js";
 import { refusedReviewerModels } from "./reviewer-model-incidents.js";
@@ -115,6 +116,7 @@ import {
   routingExperimentFor,
   type ExperimentIntentionToTreat,
 } from "./routing-experiments.js";
+import { routeModelTrial, type ModelTrial, type ModelTrialAssignment } from "./model-trial.js";
 import { loadDefaultPolicy } from "./policy.js";
 import { assertLiveSpawnAllowed } from "./spawn-guard.js";
 import { validateWorkerSettings, validateWorkerSettingsFile } from "./settings.js";
@@ -207,6 +209,7 @@ import {
   recordCashCapacityShortfall,
   openWeightUsageUsd,
   OPENWEIGHT_MAX_COMPLETION_TOKENS,
+  foundryClaudeLadder,
   openWeightDeploymentReady,
   openWeightDeploymentHolds,
   openWeightEstimatedTokens,
@@ -541,7 +544,13 @@ export function selectWorkerProviderWithExclusions(
 ): ReturnType<typeof selectWorkerProviderForPolicy> & Omit<ProviderExclusionCandidateResult, "capacities"> {
   const candidates = providerExclusionCandidates(capacities, policy.reservePercent, excludeProviders, policy.routableProviders, timing,
     crossLabExclusion);
-  return { ...selectWorkerProviderForPolicy(candidates.capacities, policy, draw, timing),
+  const routed = selectWorkerProviderForPolicy(candidates.capacities, policy, draw, timing);
+  // W1-T17796: a provider the exclusion removed was never judged, so its bypass names the exclusion, not its capacity.
+  const bypass = routed.preferenceBypass;
+  const removed = bypass !== undefined && candidates.excludeProviders.includes(bypass.provider) &&
+    candidates.capacities.every((capacity) => capacity.provider !== bypass.provider);
+  return { ...routed,
+    ...(removed ? { preferenceBypass: { provider: bypass.provider, reason: "excluded" as const } } : {}),
     excludeProviders: candidates.excludeProviders,
     ...(candidates.exclusion_unhonoured ? { exclusion_unhonoured: candidates.exclusion_unhonoured } : {}) };
 }
@@ -595,6 +604,7 @@ export interface WorkerSelectionAssignment {
     decision?: RoutingDecision;
     propensity?: RoutingPropensity;
     experiment?: ExperimentIntentionToTreat;
+    model_trial?: ModelTrialAssignment;
   };
   candidates: Array<{
     provider: WorkerProviderId;
@@ -1299,6 +1309,7 @@ export interface SpawnWorkerArgs {
   excludeProviders?: readonly WorkerProviderId[];
   /** W1-T16623 (operator 2026-12-11): the exclusion is the cross-lab reviewer's, which Codex credits may honour. */
   crossLabExclusion?: boolean;
+  modelTrial?: ModelTrialAssignment;
   /** this spawn reached cash ONLY because the capacity auction found no subscription with
    *  readable headroom (the W1-T3692 fallback). Selects `dailyCapUsd.squeezed` over `.normal`. Set
    *  by that fallback alone -- routine mount-affinity cash work must never carry it, or the raised
@@ -1332,6 +1343,7 @@ export interface SpawnWorkerArgs {
   };
   /** Capacity-reader seams for provider-routing tests; production reads both subscriptions live. */
   providerRouting?: {
+    modelTrials?: () => readonly ModelTrial[];
     readClaudeHealth?: () => Promise<ClaudeModelHealthReading>;
     readClaude?: (request?: Pick<ClaudeCapacityDeps, "forceRefresh">) => Promise<ProviderCapacity>;
     readCodex?: (
@@ -1383,6 +1395,9 @@ export interface SpawnWorkerArgs {
   cashTools?: readonly string[];
   sandboxIntent?: "disposable-review";
   sandboxReadRoots?: string[];
+  /** The containment probe's empty target beside its cwd. A private-registry Claude worker gets it READ-ONLY, so an
+   * outside write meets a real OS refusal instead of a private tmpfs. Any other shape is refused, and no other route reads it. */
+  probeReadOnlyDir?: string;
   /** Override the toolchain-resolution cache and seams. Omitted means the shared per-process `claudeExecutableCache` and live
    * fs/PATH/subprocess; tests inject a fresh cache and fakes here rather than reaching into the module-level singleton
    * (W1-T113). */
@@ -1972,6 +1987,7 @@ export function workerSelectionAssignment(
           : decision.rule === "cash-trial" ? "assigned-by-cash-trial" : undefined,
       }),
       ...(experiment ? { experiment } : {}),
+      ...(args.modelTrial && input.provider === "claude" ? { model_trial: args.modelTrial } : {}),
     },
     candidates: (input.capacities ?? (selected ? [selected] : [])).slice(0, 8).map(selectionCandidateSnapshot),
   };
@@ -2032,7 +2048,7 @@ function routingDecision(args: SpawnWorkerArgs, input: Parameters<typeof workerS
   const learner = input.selection?.draw?.learned ? FIX_ROUTING_LEARNER : undefined;
   // W1-T12172: a role preference serves the provider but the task keeps the arm it drew, so the row still joins the experiment.
   const drawn = rule === "headroom-auction" || (input.rolePreference !== undefined && (rule === "role-preference" || rule === "preference-bypassed"));
-  const ab = drawn && learner === undefined && experimentTaskIdentity(args.taskId) !== undefined
+  const ab = drawn && learner === undefined && !args.modelTrial && experimentTaskIdentity(args.taskId) !== undefined
     ? routingExperimentFor({ capability: input.capability, effort: args.effort, considered: experimentArms(considered) })
     : undefined;
   return {
@@ -2090,7 +2106,7 @@ function emitWorkerSelectionAssignment(
 
 /** W1-T4617: key the auction's draw on the TASK when it joins an experiment, else on this attempt's decision point. */
 export function auctionDrawSeed(
-  args: Pick<SpawnWorkerArgs, "taskId" | "runId" | "model" | "effort" | "sandboxIntent" | "prompt">,
+  args: Pick<SpawnWorkerArgs, "taskId" | "runId" | "model" | "effort" | "sandboxIntent" | "prompt" | "modelTrial">,
   policy: { preference: ProviderRoutingPreference; reservePercent: number },
   capacities: readonly ProviderCapacity[],
   capability: CodexModelTier | undefined,
@@ -2110,6 +2126,9 @@ export function auctionDrawSeed(
     : undefined;
   const experiment = ROUTING_EXPERIMENTS.find((candidate) => candidate.id === id);
   const unit = experimentTaskIdentity(args.taskId);
+  if (args.modelTrial && unit && policy.preference === "automatic") { // Both arms take the draw no provider experiment can tell apart.
+    return { unit: "task", taskId: unit, attempt: "every-attempt", point: `model-trial:${args.modelTrial.id}`, order: ["claude", "codex"] };
+  }
   if (experiment && unit) return experimentDrawSeed(experiment, unit);
   return { unit: "spawn", taskId: args.taskId ?? "no-task", attempt: args.runId ?? "no-run", point: spawnDecisionPoint(args) };
 }
@@ -2357,7 +2376,10 @@ async function resolveWorkerClaudeHealth(
   } else {
     reading = await readClaudeModelHealth(capabilities, { now: args.providerRouting?.now });
   }
-  return resolveClaudeModelHealth(args.model, capabilities, reading);
+  const route = resolveClaudeModelHealth(args.model, capabilities, reading);
+  const ladder = args.modelTrial && requestedCapability ? capabilities?.claudeCandidates?.[requestedCapability] ?? [] : [];
+  const pinned = ladder.some((model) => !reading.degradedModels.includes(model)); // an incident must not move a trial's arm
+  return pinned ? { ...route, detail: reading.detail, routedModel: args.model, eligible: true } : route;
 }
 
 function unavailableClaudeCapacity(route: ClaudeModelHealthRoute): ProviderCapacity {
@@ -2374,7 +2396,7 @@ function annotateClaudeCapacity(
   route: ClaudeModelHealthRoute,
   effort: string | undefined,
 ): ProviderCapacity {
-  const healthDetail = route.state === "degraded" && route.routedModel
+  const healthDetail = route.state === "degraded" && route.routedModel && route.routedModel !== route.requestedModel
     ? `model-health fallback ${route.requestedModel ?? "default"} -> ${route.routedModel} (${route.source})`
     : undefined;
   return {
@@ -2861,6 +2883,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
     }
   }
   const releaseWorkerOccupancy = claimWorkerOccupancy();
+  noteAgentStart();
   const memoryReservation = childReservationId ? undefined :
     (admission && "reservation" in admission ? admission.reservation : undefined) ??
       openOccupancyReservation({ workerClass: workerClassOf(args), root: args.config?.root });
@@ -2934,6 +2957,9 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
     ? [args.mountProvider]
     : routingPolicy.routableProviders.filter((provider) => provider !== "cash");
   const capabilities = resolveWorkerCapabilities(args.cwd);
+  const trialRoute = routeModelTrial({ taskId: args.taskId, model: args.model, workerClass: workerClassOf(args), capabilities,
+    stateDir: join(config.root, "state"), trials: args.providerRouting?.modelTrials });
+  if (trialRoute) args = { ...args, model: trialRoute.model, effort: trialRoute.effort ?? args.effort, modelTrial: trialRoute.assignment };
   const requestedCapability = args.model && capabilities ? codexCapabilityForRequestedModel(capabilities, args.model) : undefined;
   const operatorPreference = args.mountProvider !== undefined || routingPolicy.preference !== "automatic" ||
     routingPolicy.codexModelPreference !== undefined || config.workerProviders?.codexModel !== undefined;
@@ -3195,7 +3221,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
           cashFallbackRefusal(config, divertTools) ??
           (!env[FOUNDRY_CLAUDE_API_KEY_ENV] || !env[FOUNDRY_CLAUDE_ENDPOINT_ENV]
             ? "Foundry Opus endpoint or daemon key is absent" : undefined) ??
-          allowanceRefusal(["claude-opus-5-5"]);
+          allowanceRefusal(foundryClaudeLadder(args.model, "frontier", capabilities));
         if (refusal === undefined) {
           console.error(JSON.stringify({ event: "worker.provider.cash_opus_fallback", reason: "both subscriptions blocked", requested_model: args.model }));
           return await spawnFallback("cash", {
@@ -3226,7 +3252,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
             // A refused plain ladder does not remove the independently eligible Sonnet arm.
             models = [];
           }
-          if (canTrySonnet) models.push("claude-sonnet-5-5", ...cashSonnetAlternatives(executionFor("cash").prompt, config, args));
+          if (canTrySonnet) models.push(...foundryClaudeLadder(args.model, "balanced", capabilities), ...cashSonnetAlternatives(executionFor("cash").prompt, config, args));
           const candidates = models.filter(model => !avoided.includes(model));
           const eligible = candidates.filter(model => !paidCashDeployments.includes(model));
           const held = checkDraftFit
@@ -3512,11 +3538,12 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
     // body -- the tool schemas and the output contract add a bounded preamble -- and the estimate
     // deliberately OVER-states tokens, so using it rather than the fully serialized body can only
     // make the gate stricter.
+    const [foundryLead, ...foundryNext] = foundryClaudeLadder(args.model, args.cashOpusEmergency === true ? "frontier" : "balanced", capabilities);
     let openWeight: OpenWeightModelSelection = args.cashOpusEmergency === true
-      ? { model: "claude-opus-5-5", effort: args.effort ?? "medium", capability: "frontier", alternatives: [] }
+      ? { model: foundryLead!, effort: args.effort ?? "medium", capability: "frontier", alternatives: foundryNext }
       : args.cashSonnetEmergency === true
-      ? { model: "claude-sonnet-5-5", effort: args.effort ?? "medium", capability: "balanced",
-        alternatives: cashSonnetAlternatives(executionPrompt, config, args) }
+      ? { model: foundryLead!, effort: args.effort ?? "medium", capability: "balanced",
+        alternatives: [...foundryNext, ...cashSonnetAlternatives(executionPrompt, config, args)] }
       : selectOpenWeightModel(
       capabilities,
       args.model,
@@ -5295,6 +5322,15 @@ function privateRegistryWorkerPublicScope(args: SpawnWorkerArgs, env: Record<str
     if (args.sandboxIntent === "disposable-review") {
       if ((args.sandboxReadRoots?.length ?? 0) > 16) throw new InstanceRegistryRuntimeError("worker_scope_unqualified");
       for (const target of args.sandboxReadRoots ?? []) { const root = directory(target); read.add(root); readOnlyRoots.add(root); }
+    }
+    if (args.probeReadOnlyDir !== undefined) {
+      const root = directory(args.probeReadOnlyDir);
+      if (root === cwd || dirname(root) !== dirname(cwd) || readdirSync(root).length > 0) {
+        throw new InstanceRegistryRuntimeError("worker_scope_unqualified");
+      }
+      // Readable and in no write list, so the OS refuses. An explicit deny would also add an `Edit` rule, which refuses the
+      // command before it runs and leaves nothing for the probe to observe.
+      read.add(root);
     }
     const recorded = recordedWorktreeGitDir(cwd);
     if (recorded !== null) {

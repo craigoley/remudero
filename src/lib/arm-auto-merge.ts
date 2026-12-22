@@ -1721,6 +1721,11 @@ function* ownFilesRefreshSteps(
       `passes its gate merged with main ${baseline.mainSha} — not updated: ${prUrl}`);
     return { proceed: true, ...(bound !== undefined ? { bound } : {}), writeOnlyBaseline: baseline };
   }
+  if (baseline?.mainOutran) {
+    deps.say(`automerge.direct_merge_preflight_refused (W1-T17751): ${baseline.reason} — not updated, asked again on a later pass: ${prUrl}`);
+    return { proceed: false, result: { outcome: "direct-merge-preflight-refused", ...context,
+      directMergePreflight: { ...baseEvidence, ...evidence, ...ownFilesEvidence(own, ownReadings?.prFiles), writeOnlyBaseline: baseline, remedy: "retry-later" } } };
+  }
   return yield* updateBehindBranchSteps(prUrl, deps, baseEvidence,
     { ...evidence, ...ownFilesEvidence(own, ownReadings?.prFiles), ...(baseline !== undefined ? { writeOnlyBaseline: baseline } : {}) }, context);
 }
@@ -1783,6 +1788,13 @@ function* ownFilesBeforeArmSteps(
   let facts: ArmMergeFacts;
   try {
     facts = yield* step(() => deps.readMergeFacts!(prUrl));
+    // W1-T17812: a read GitHub dropped answers with no behind_by at all. The refusal below costs a passed PR its turn, and main
+    // can advance before the next pass, so it is read again on the preflight's own bound and interval first.
+    for (let reread = 1; facts.behindBy === undefined && reread <= PLAN_PR_UNKNOWN_MAX_REREADS; reread++) {
+      deps.say(`automerge.direct_merge_preflight_reread (W1-T17812): behind_by unread; re-read ${reread}/${PLAN_PR_UNKNOWN_MAX_REREADS} in this pass: ${prUrl}`);
+      yield* step(() => (deps.sleep ?? deps.sleepSync)?.(REST_MERGE_UNSETTLED_RETRY_INTERVAL_MS));
+      facts = yield* step(() => deps.readMergeFacts!(prUrl));
+    }
   } catch (e) {
     const failedRead = { error: String((e as Error)?.message ?? e) };
     deps.say(`automerge.direct_merge_preflight_refused (W1-T16152): ${failedRead.error} — arm withheld for a later pass: ${prUrl}`);
@@ -3296,6 +3308,8 @@ function* refreshBeforeReviewSteps(ctx: BeforeReviewCtx, deps: ArmDeps<true>): S
   if (ruled.proceed) return reviewed("not-due", "past the own-files refresh bound");
   const { outcome, directMergePreflight: evidence } = ruled.result;
   const updated = outcome === "direct-merge-updated";
+  // W1-T17751: main outran the baseline gate, so nothing was updated and no new head is on the way to wait for.
+  if (evidence?.writeOnlyBaseline?.mainOutran) return reviewed("unread", evidence.writeOnlyBaseline.reason ?? outcome);
   // The only other wait this rule answers: the same head was refreshed before and its new head is on the way.
   if (!updated && outcome !== "direct-merge-preflight-refused") return reviewed("unread", evidence?.error ?? outcome);
   return { ruling: { outcome: "refreshed", updated, cause: evidence?.ownFilesCause ?? evidence?.reason, files: evidence?.mainChangedOwnFiles ?? [],
