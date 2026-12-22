@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { test } from "node:test";
-import { DEFAULT_SWEEP_POLICY, PLAN_REPAIR_DISPATCH_STEP,
+import { DEFAULT_SWEEP_POLICY,
   runSweep, type OpenPrView, type SweepDeps } from "#src/lib/sweep.js";
 import { incidentEventFromLedgerRow } from "#src/lib/sre-lane.js";
 
@@ -24,6 +24,13 @@ function history(view: OpenPrView, count: number, reason: (i: number) => string)
     ts: ago(150 - i), step: "sweep.disposed", pr_number: view.prNumber, task_id: view.taskId,
     head_sha: view.headSha, blocker: "awaiting-review", blocker_since: ago(150),
     disposition: "post-review", acted: false, reason: reason(i),
+  }));
+}
+
+function dispatchFailures(view: OpenPrView): Row[] {
+  return Array.from({ length: 3 }, () => ({
+    task_id: view.taskId, step: "sweep.fix.dispatch_failed", pr_number: view.prNumber,
+    head_sha: view.headSha, error: "worker launch failed", ts: ago(0),
   }));
 }
 
@@ -61,19 +68,20 @@ test("W1-T8267: a stalled stage names the reason it kept repeating", async () =>
 });
 
 test("W1-T8267: an ownerless blocker is stalled at once", async () => {
-  const view = pr(10842, { isPlanFiling: true, checksState: "red", reviewState: "pending",
-    ciFailures: [{ name: "lint-plan", conclusion: "FAILURE", logTail: "plan proof cannot run" }] });
-  const f = fixture();
+  const view = pr(10842, { checksState: "red", reviewState: "pending",
+    ciFailures: [{ name: "ci", logTail: "test failed" }] });
+  const f = fixture(dispatchFailures(view));
   await runSweep([view], f.deps);
   const disposed = f.rows("sweep.disposed").find(row => row.pr_number === view.prNumber);
-  assert.equal(disposed?.blocker, "plan-proof-unrunnable");
+  // blocker, escalated: a held dispatch still has no lane that can act.
+  assert.equal(disposed?.blocker, "escalated");
   assert.equal(disposed.blocker_owner, "NONE");
   assert.equal(disposed.stage_stuck, true);
   assert.equal(f.rows("pr.stuck").length, 1);
   const stalled = f.rows("pr.stuck")[0];
   assert.equal(stalled.blocker_age_ms, 0);
   assert.equal(stalled.owner, "none");
-  assert.equal(stalled.diagnosis, "unknown signature");
+  assert.match(String(stalled.diagnosis), /worker launch failed/);
   assert.equal(f.escalations.length, 1);
   assert.match(f.escalations[0].reason, /owner: none/);
   assert.equal(f.rows("incident.event").length, 1);
@@ -125,17 +133,19 @@ test("W1-T8267: an owned stage keeps its backstop and previews write nothing", a
   await runSweep([view], young.deps, DEFAULT_SWEEP_POLICY);
   assert.equal(young.rows("pr.stuck").length, 0);
   assert.equal(young.rows("incident.event").length, 0);
-  const preview = fixture([], { dryRun: true });
-  await runSweep([pr(10842, { isPlanFiling: true, checksState: "red" })], preview.deps);
+  const ownerless = pr(10842, { checksState: "red", reviewState: "pending" });
+  const preview = fixture(dispatchFailures(ownerless), { dryRun: true });
+  await runSweep([ownerless], preview.deps);
   assert.equal(preview.rows("pr.stuck").length, 0);
   assert.equal(preview.rows("incident.event").length, 0);
   assert.equal(preview.escalations.length, 0);
 });
 
 test("W1-T8267: an ownerless stage reuses an escalation made by its disposition", async () => {
-  const view = pr(10842, { isPlanFiling: true, checksState: "red", reviewState: "pending",
-    ciFailures: [{ name: "lint-plan", conclusion: "FAILURE", logTail: "plan proof cannot run" }] });
-  const f = fixture([], { actionable: () => true });
+  const view = pr(10842, { checksState: "red", reviewState: "pending",
+    ciFailures: [{ name: "ci", logTail: "test failed" }] });
+  const f = fixture(dispatchFailures(view), { actionable: () => true,
+    fixProgressJudge: async () => ({ verdict: "escalate", loop: "worker launch", reason: "launch still fails" }) });
   await runSweep([view], f.deps);
   assert.equal(f.escalations.length, 1);
   assert.equal(f.rows("pr.stuck").length, 1);
@@ -158,29 +168,27 @@ test("W1-T8267: a PR closed by its disposition has no stalled stage", async () =
 });
 
 test("W1-T8267: an ownerless stage preserves a repair judge's wait and recovery", async () => {
-  const view = pr(7243, { reviewState: "success", priorStrikes: DEFAULT_SWEEP_POLICY.strikeCap });
-  const proof = { claim: "a repair discriminates", proof: "unit test: a repair discriminates",
-    met: true, reason: "keyword floor", proof_exec: "not_executable" };
-  let recovered = false;
+  const view = pr(7243, { checksState: "red", reviewState: "pending",
+    ciFailures: [{ name: "ci", logTail: "test failed" }] });
+  let now = NOW;
   let repairs = 0;
-  const f = fixture([
-    { task_id: view.taskId, step: "review.posted", pr_url: view.prUrl, head_sha: view.headSha,
-      state: "success", capped: true, plan_only: false,
-      decision_verdict: { state: "success", capped: true, planOnly: false, criteria: [proof] } },
-    ...Array.from({ length: 2 }, () => ({ task_id: view.taskId, step: PLAN_REPAIR_DISPATCH_STEP,
-      pr_number: view.prNumber, outcome: "dispatched" })),
-  ], {
-    actionable: () => true,
-    fixProgressJudge: async () => recovered ? { verdict: "continue", reason: "new proof evidence" } : undefined,
-    dispatchPlanOnlyRepair: () => { repairs++; return true; },
+  const f = fixture(dispatchFailures(view), {
+    actionable: () => true, now: () => now,
+    fixProgressJudge: async () => undefined,
+    dispatchFix: () => { repairs++; },
   });
   const held = await runSweep([view], f.deps);
-  assert.equal(held.actions[0].disposition, "wait");
+  assert.equal(held.actions[0].disposition, "blocked-fixable");
+  assert.equal(held.actions[0].acted, false);
+  const [row] = f.rows("sweep.disposed");
+  assert.equal(row.blocker, "escalated");
+  assert.equal(row.blocker_owner, "NONE");
+  assert.equal(row.judge_verdict, "unavailable");
   assert.equal(repairs, 0);
   assert.equal(f.escalations.length, 0);
   assert.equal(f.rows("pr.stuck")[0].owner, "none");
   assert.equal(f.rows("incident.event").length, 1);
-  recovered = true;
+  now = Date.parse(String(row.next_retry_at)) + 1;
   await runSweep([view], f.deps);
   assert.equal(repairs, 1);
   assert.equal(f.escalations.length, 0);
