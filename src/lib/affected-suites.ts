@@ -620,7 +620,7 @@ function sourceWalks(raw: string): SourceWalks {
   const defaults = new Map(functions.map((f) => {
     // A parameter with no default hides a constant of the same name: only the caller knows what it holds.
     const found = new Map<string, Range | undefined>();
-    for (let from = f.open + 1, end = from; from < f.close; from = end + 1) {
+    for (let from = f.open + 1, end: number; from < f.close; from = end + 1) {
       for (end = from; end < f.close && code[end] !== ","; end++) if ("([{".includes(code[end]!)) end = closeOf(end);
       const [head, name] = /^[\s.]*([\w$]+)[^=]*(?:=(?!>)|$)/.exec(code.slice(from, end)) ?? [];
       if (name !== undefined) found.set(name, head!.endsWith("=") ? [from + head!.length, end] : undefined);
