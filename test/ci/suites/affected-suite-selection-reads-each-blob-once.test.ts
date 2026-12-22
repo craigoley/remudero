@@ -27,9 +27,10 @@ function fixture(): { main: string; second: string; commit: (...args: string[]) 
   const main = repo.dir;
   mkdirSync(join(main, "src"), { recursive: true });
   mkdirSync(join(main, "test"), { recursive: true });
-  writeFileSync(join(main, "src", "a.ts"), "export const a = 1;\n");
-  writeFileSync(join(main, "src", "b.ts"), "export const b = 2;\n");
-  writeFileSync(join(main, "test", "a.test.ts"), "import { a } from \"#src/a.js\";\n");
+  // Text no other fixture has: blobs are held process-wide by content, so a shared test process may hold a common one.
+  writeFileSync(join(main, "src", "a.ts"), "export const a = 1; // blob-once\n");
+  writeFileSync(join(main, "src", "b.ts"), "export const b = 2; // blob-once\n");
+  writeFileSync(join(main, "test", "a.test.ts"), "import { a } from \"#src/a.js\"; // blob-once\n");
   writeFileSync(join(main, "src", "notes.md"), "not code\n");
   repo.git("add", "-A");
   repo.git("commit", "-q", "-m", "fixture");
