@@ -3726,7 +3726,8 @@ export function independentFailureLatch(
         failureLatch = { runId: line.run_id, ts: line.ts, ms: refusedMs, verdict: line.verdict };
       }
     } else if (line.step === "verdict") {
-      if (!harnessRefusalRuns.has(typeof line.run_id === "string" ? line.run_id : "")) harnessRefusalRun = undefined;
+      // Only a row that names its run can show that a LATER run ended.
+      if (typeof line.run_id === "string" && !harnessRefusalRuns.has(line.run_id)) harnessRefusalRun = undefined;
     } else if (line.step === "dispatch.blocked_independent") {
       const runId = typeof line.run_id === "string" ? line.run_id : "";
       const exactHarnessRefusal =

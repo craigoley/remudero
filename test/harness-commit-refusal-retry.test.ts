@@ -214,6 +214,12 @@ test("W1-T17841: a run the released block allowed clears the refusal even when a
 test("W1-T17841: a refusal with no later run still blocks, and a second refusal is not retried at once", () => {
   assert.equal(latestIndependentFailureBlock(refusedRun(0, "refused"), TASK_ID, undefined, hoursOn(48)), true,
     "time alone does not release a refusal");
+  const unnamed = [...refusedRun(0, "refused"), at(1, { step: "verdict", verdict: "failed" })];
+  assert.equal(latestIndependentFailureBlock(unnamed, TASK_ID, undefined, hoursOn(48)), true,
+    "a verdict that names no run does not show that a later run ended");
+  const repeated = [...refusedRun(0, "refused"), at(1, { step: "verdict", verdict: "failed", run_id: "refused" })];
+  assert.equal(latestIndependentFailureBlock(repeated, TASK_ID, undefined, hoursOn(48)), true,
+    "nor does a second verdict of the refused run itself");
   const marker = (runId: string) => at(1, { step: "dispatch.harness_commit_retry", original_run_id: runId, original_verdict: "no_pr",
     original_refusal: "harness_commit_refused", harness_commit_refused: true });
   const twice = [...refusedRun(0, "refused"), marker("refused"), ...refusedRun(2, "retry"), marker("retry")];
