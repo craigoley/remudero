@@ -24,8 +24,9 @@ const REPO_ROOT = join(import.meta.dirname, "..");
 const NOW = Date.parse("2026-09-25T12:00:00.000Z");
 const POLICY = { preference: "automatic" as const, reservePercent: 5, provenance: "default" as const };
 const CAPABILITIES = loadMounts(mountsPath(REPO_ROOT)).capabilities;
-/** The id `sonnet` starts at: the first `claude_candidates` entry of its capability, read from the shipped table. */
-const CANONICAL_SONNET = CAPABILITIES?.claudeCandidates?.[CAPABILITIES.claude.sonnet]?.[0];
+/** The id `sonnet` starts at: its capability's `claude_alias_lead`, or the first candidate where the table names none. */
+const CANONICAL_SONNET = CAPABILITIES?.claudeAliasLead?.[CAPABILITIES.claude.sonnet]
+  ?? CAPABILITIES?.claudeCandidates?.[CAPABILITIES.claude.sonnet]?.[0];
 
 function claudeCapacity(usedPercent: number): ProviderCapacity {
   return { provider: "claude", readable: true, windows: [{ name: "claude weekly", usedPercent, resetsAt: NOW / 1000 + 3600 }] };

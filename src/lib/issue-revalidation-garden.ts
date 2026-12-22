@@ -10,9 +10,9 @@
  *   convert-to-task the issue names work no plan task owns
  *   unknown         the evidence could not be read, or does not decide it
  *
- * SHADOW FIRST. `issueRevalidation.mode` (plan/policy.yaml) ships as "shadow": every verdict and the
- * action it WOULD take is ledgered as {@link ISSUE_REVALIDATION_VERDICT_STEP}, and nothing is written to
- * GitHub. The operator flips it to "act" once the shadow table is right (operator ruling 2026-10-13).
+ * `issueRevalidation.mode` (plan/policy.yaml) controls writes. Every verdict and its proposed action
+ * is ledgered as {@link ISSUE_REVALIDATION_VERDICT_STEP} in both shadow and act mode.
+ * On a managed daemon, act permits its own no-start recovery while the rest of its pass runs in shadow.
  *
  * GUARDRAILS, held in both modes so the shadow table shows exactly what act would do:
  *   - only a `resolved` verdict with a citation can close an issue;
@@ -32,10 +32,11 @@ import { loadConfig, type Config, type WorkerProviderId } from "./config.js";
 import { GENERIC_EXIT_CODE, RmdError } from "./errors.js";
 import { fixedClock, systemClock, type Clock } from "./clock.js";
 import {
-  escalationBodyInLegacyOrder, escalationHeadSha, escalationIssueRepository, ghIssueGatewayAsync, hostEscalationDestination, pooledIssueIsCodeRepositorys, prReferentFromIssueText, recordsAnotherCodeRepository, splitConcatenatedJsonPages,
+  escalationBodyInLegacyOrder, escalationHeadSha, escalationIssueRepository, ghIssueGatewayAsync, hostEscalationDestination, issueUrlRepository, pooledIssueIsCodeRepositorys, prReferentFromIssueText, recordsAnotherCodeRepository, splitConcatenatedJsonPages,
   type AsyncIssueGateway,
 } from "./escalate.js";
 import { feedbackCaptured, stageFeedbackCapture } from "./feedback.js";
+import { readFileIfExists } from "./fs-race-safe.js";
 import { overseerStatePath } from "./gardener-overseer.js";
 import { resolveRepoLayout } from "./repo-layout.js";
 import { ghTextAsync } from "./github-transport.js";
@@ -83,6 +84,8 @@ export const ISSUE_REVALIDATION_MODES: readonly IssueRevalidationMode[] = ["off"
 export interface IssueRevalidationPolicy {
   mode: IssueRevalidationMode;
   maxClosesPerPass: number;
+  /** The managed daemon may finish its own no-start recovery while its general issue pass runs in shadow. */
+  closeRecoveredNoStartPages?: boolean;
 }
 
 function mapping(path: string, raw: unknown): Record<string, unknown> {
@@ -754,12 +757,19 @@ export interface QueueDispatchStart {
   ts: string;
 }
 
+function isNoStartPage(issue: Pick<RevalidationIssue, "title" | "body">): boolean {
+  return issueEscalationClass(issue) === "BLOCKED" && issueTaskId(issue) === "daemon" && /fleet has started no task/.test(issue.title);
+}
+
+function newestStartInNoStartBody(body: string): string | undefined {
+  const at = /the newest task started at (\d{4}-\d{2}-\d{2}T[0-9:.]+Z)/.exec(body)?.[1];
+  return at !== undefined && Number.isFinite(Date.parse(at)) ? at : undefined;
+}
+
 /** W1-T16311: the newest-start timestamp a W1-T14608 no-start page names, or `undefined` for any other issue: BLOCKED,
  *  task key `daemon`, the "fleet has started no task" summary, and a parseable "the newest task started at <ISO>". PURE. */
 export function noStartPageNewestStart(issue: Pick<RevalidationIssue, "title" | "body">): string | undefined {
-  if (issueEscalationClass(issue) !== "BLOCKED" || issueTaskId(issue) !== "daemon" || !/fleet has started no task/.test(issue.title)) return undefined;
-  const at = /the newest task started at (\d{4}-\d{2}-\d{2}T[0-9:.]+Z)/.exec(issue.body)?.[1];
-  return at !== undefined && Number.isFinite(Date.parse(at)) ? at : undefined;
+  return isNoStartPage(issue) ? newestStartInNoStartBody(issue.body) : undefined;
 }
 
 /** W1-T16311: the newest queue dispatch in `rows` that started after `afterIso`, through {@link queueDispatchRunStarts}
@@ -795,10 +805,10 @@ export interface JudgeEvidence {
 export interface IssueRevalidationPorts {
   policy: () => IssueRevalidationPolicy;
   listOpenIssues: () => Promise<RevalidationIssue[]>;
-  listComments: (issueNumber: number) => Promise<RevalidationComment[]>;
+  listComments: (issueNumber: number, issueUrl?: string) => Promise<RevalidationComment[]>;
   operatorLogins?: readonly string[];
   /** Admin permission on the repository that houses the issue. Throws on an unreadable permission. */
-  isRepoAdmin?: (login: string) => Promise<boolean>;
+  isRepoAdmin?: (login: string, issueUrl?: string) => Promise<boolean>;
   /** The reconciler's referent derivation for the given issues: a verdict per issue number it could
    *  derive. Issues it cannot derive are absent (unknown). */
   referentVerdicts: (issues: readonly RevalidationIssue[]) => Promise<ReadonlyMap<number, RevalidationVerdict>>;
@@ -814,6 +824,8 @@ export interface IssueRevalidationPorts {
   judge: (issue: RevalidationIssue, issueClass: IssueClass, evidence: JudgeEvidence) => Promise<RevalidationVerdict>;
   /** Each issue's newest verdict row from earlier passes, by issue number. */
   priorVerdicts: () => ReadonlyMap<number, PriorVerdict>;
+  /** Repository-aware history when the pass lists a pool and legacy no-start pages. */
+  priorVerdictForIssue?: (issue: RevalidationIssue) => PriorVerdict | undefined;
   /** W1-T13220: one pull request's state and when it ended, in this repository. THROWS on a failed read.
    *  Absent, no terminal-PR rule runs. */
   pullState?: (prNumber: number) => Promise<PullStateFact>;
@@ -934,9 +946,10 @@ export async function runIssueRevalidationGarden(ports: IssueRevalidationPorts):
   }
 
   const prior = ports.priorVerdicts();
-  const classes = new Map<number, IssueClass>(issues.map((i) => [i.number, classifyIssue(i, ports.hasReferent)]));
+  const priorFor = ports.priorVerdictForIssue ?? ((issue: RevalidationIssue) => prior.get(issue.number));
+  const classes = new Map(issues.map((i) => [i, classifyIssue(i, ports.hasReferent)]));
   let referents: ReadonlyMap<number, RevalidationVerdict> = new Map();
-  const referentIssues = issues.filter((i) => classes.get(i.number) === "referent");
+  const referentIssues = issues.filter((i) => classes.get(i) === "referent");
   if (referentIssues.length > 0) {
     try {
       referents = await ports.referentVerdicts(referentIssues);
@@ -946,7 +959,7 @@ export async function runIssueRevalidationGarden(ports: IssueRevalidationPorts):
   }
 
   // W1-T13221: read comments once for each member of a duplicate group, to rank it by its last observation.
-  const commentsByIssue = new Map<number, RevalidationComment[]>();
+  const commentsByIssue = new Map<RevalidationIssue, RevalidationComment[]>();
   const keyed = issues.filter((i) => duplicateEscalationKey(i) !== undefined);
   const keyCounts = new Map<string, number>();
   for (const i of keyed) keyCounts.set(duplicateEscalationKey(i)!, (keyCounts.get(duplicateEscalationKey(i)!) ?? 0) + 1);
@@ -954,7 +967,7 @@ export async function runIssueRevalidationGarden(ports: IssueRevalidationPorts):
   const unreadGroupMember = new Set<number>();
   for (const i of grouped) {
     try {
-      commentsByIssue.set(i.number, await ports.listComments(i.number));
+      commentsByIssue.set(i, await ports.listComments(i.number, i.url));
     } catch (e) {
       unreadGroupMember.add(i.number);
       ports.log(ISSUE_REVALIDATION_FAILED_STEP, { stage: "comments", issue_number: i.number, error: String((e as Error)?.message ?? e) });
@@ -962,11 +975,12 @@ export async function runIssueRevalidationGarden(ports: IssueRevalidationPorts):
   }
   // A group with an unreadable member is not ranked this pass: its newest observation is unknown.
   const readable = grouped.filter((i) => !grouped.some((o) => unreadGroupMember.has(o.number) && duplicateEscalationKey(o) === duplicateEscalationKey(i)));
-  const superseded = supersededDuplicates(readable, (i) => lastObservedMs(i, commentsByIssue.get(i.number) ?? []));
+  const superseded = supersededDuplicates(readable, (i) => lastObservedMs(i, commentsByIssue.get(i) ?? []));
 
   const nowMs = clock.now();
   let judges = 0;
   let closes = 0;
+  let recoveryCloses = 0;
   let pullReads = 0;
   /** W1-T13220: a deterministic terminal-referent resolution, or `undefined` when no rule decides the issue.
    *  A failed read decides nothing, so the issue takes the path it took before. */
@@ -1000,21 +1014,24 @@ export async function runIssueRevalidationGarden(ports: IssueRevalidationPorts):
     }
   }
   const answeredIssues = answeredIssueNumbers(answered);
-  /** W1-T16311: a no-start page's deterministic resolution, or `undefined`. An unreadable ledger decides nothing. */
-  const noStartPage = (issue: RevalidationIssue): RevalidationVerdict | undefined => {
-    const newestStartAt = ports.queueDispatchStartAfter ? noStartPageNewestStart(issue) : undefined;
-    if (newestStartAt === undefined) return undefined;
+  const noStartPage = (issue: RevalidationIssue): { started: QueueDispatchStart; verdict: RevalidationVerdict } | { keepReason: string } | undefined => {
+    if (!ports.queueDispatchStartAfter || !isNoStartPage(issue)) return undefined;
+    const newestStartAt = newestStartInNoStartBody(issue.body);
+    if (newestStartAt === undefined) return { keepReason: "the no-start page has no parseable newest-start timestamp" };
     try {
-      const started = ports.queueDispatchStartAfter!(newestStartAt);
-      return started === undefined ? undefined : noStartResolution(newestStartAt, started);
+      const started = ports.queueDispatchStartAfter(newestStartAt);
+      const repository = ports.codeRepository ? ` for ${ports.codeRepository}` : "";
+      return started === undefined ? { keepReason: `no queue-dispatch start after ${newestStartAt}${repository}` }
+        : { started, verdict: noStartResolution(newestStartAt, started) };
     } catch (e) {
-      ports.log(ISSUE_REVALIDATION_FAILED_STEP, { stage: "no-start-ledger", issue_number: issue.number, error: String((e as Error)?.message ?? e) });
-      return undefined;
+      const error = String((e as Error)?.message ?? e);
+      ports.log(ISSUE_REVALIDATION_FAILED_STEP, { stage: "no-start-ledger", issue_number: issue.number, issue_url: issue.url, error });
+      return { keepReason: `the no-start ledger could not be read (${error})` };
     }
   };
   // W1-T14014: the judge slots go to the issues judged longest ago, never-judged first; ties keep the listed order.
   const lastJudged = (i: RevalidationIssue): number => {
-    const at = Date.parse(prior.get(i.number)?.lastJudgedAt ?? "");
+    const at = Date.parse(priorFor(i)?.lastJudgedAt ?? "");
     return Number.isFinite(at) ? at : -Infinity;
   };
   const walk = issues.map((issue, index) => ({ issue, index }))
@@ -1022,27 +1039,28 @@ export async function runIssueRevalidationGarden(ports: IssueRevalidationPorts):
   let found = false;
   const rows: IssueRevalidationRow[] = [];
   for (const issue of walk) {
-    const issueClass = classes.get(issue.number)!;
+    const issueClass = classes.get(issue)!;
     const escalationClass = issueEscalationClass(issue);
-    const before = prior.get(issue.number);
+    const before = priorFor(issue);
     let verdict: RevalidationVerdict;
     let judged = false;
     let receiptSource: JudgeReceipt["source"] = "deterministic";
     let stageStallResolved = false;
     let headMovedTo: string | undefined;
-    const keptBy = superseded.get(issue.number);
+    const stall = noStartPage(issue);
+    const noStart = stall && "started" in stall ? stall : undefined;
+    const keptBy = stall === undefined ? superseded.get(issue.number) : undefined;
     let answer: RevalidationVerdict | undefined;
     if (keptBy === undefined && escalationClass !== undefined && OPERATOR_OWNED_CLASSES.has(escalationClass) && answeredIssues.has(issue.number)) {
       try {
-        const comments = commentsByIssue.get(issue.number) ?? await ports.listComments(issue.number);
-        commentsByIssue.set(issue.number, comments);
+        const comments = commentsByIssue.get(issue) ?? await ports.listComments(issue.number, issue.url);
+        commentsByIssue.set(issue, comments);
         answer = answeredEscalationResolution(issue, comments, answered);
       } catch (e) {
         ports.log(ISSUE_REVALIDATION_FAILED_STEP, { stage: "comments", issue_number: issue.number, error: String((e as Error)?.message ?? e) });
       }
     }
-    const terminal = keptBy === undefined && answer === undefined ? await terminalReferent(issue) : undefined;
-    const noStart = keptBy === undefined && answer === undefined && terminal === undefined ? noStartPage(issue) : undefined;
+    const terminal = stall === undefined && keptBy === undefined && answer === undefined ? await terminalReferent(issue) : undefined;
     if (keptBy !== undefined) {
       verdict = {
         verdict: "resolved",
@@ -1054,7 +1072,7 @@ export async function runIssueRevalidationGarden(ports: IssueRevalidationPorts):
     } else if (terminal !== undefined) {
       verdict = terminal;
     } else if (noStart !== undefined) {
-      verdict = noStart;
+      verdict = noStart.verdict;
     } else if (issueClass === "referent") {
       verdict = referents.get(issue.number) ?? { verdict: "unknown", reason: "the referent could not be derived this pass" };
       // A terminal referent resolves a stall report by its PR's state alone; an open or unread one may still be
@@ -1095,42 +1113,54 @@ export async function runIssueRevalidationGarden(ports: IssueRevalidationPorts):
     }
     const receipt = judgeReceipt(verdict, receiptSource);
     verdict = normalise(verdict);
+    const keepReason = stall && "keepReason" in stall ? stall.keepReason : undefined;
+    if (keepReason !== undefined) {
+      verdict = { verdict: verdict.verdict === "still-true" ? "still-true" : "unknown", reason: keepReason };
+    }
 
     let spokeLast: boolean | undefined;
     let reobserved = false;
-    if (verdict.verdict !== "unknown") {
+    if (keepReason === undefined && verdict.verdict !== "unknown") {
       try {
-        const comments = commentsByIssue.get(issue.number) ?? await ports.listComments(issue.number);
+        const comments = commentsByIssue.get(issue) ?? await ports.listComments(issue.number, issue.url);
         let admins: Set<string> | undefined;
         if (ports.operatorLogins === undefined && ports.isRepoAdmin) {
           admins = new Set();
           for (const c of comments) {
             if (!ANSWER_AUTHOR_ASSOCIATIONS.has(c.authorAssociation) || !isHumanSpeech(c) || !c.authorLogin) continue;
-            if (await ports.isRepoAdmin(c.authorLogin)) admins.add(c.authorLogin.toLowerCase());
+            if (await ports.isRepoAdmin(c.authorLogin, issue.url)) admins.add(c.authorLogin.toLowerCase());
           }
         }
         spokeLast = operatorSpokeLast(comments, ports.operatorLogins, admins);
-        reobserved = escalationClass !== undefined && (headMovedTo !== undefined
-          ? conditionReobservedAtHead(comments, headMovedTo, nowMs) : conditionReobserved(issue, comments, nowMs));
+        // The page's creation or an edit to an older observation can lag the start it reports.
+        reobserved = noStart !== undefined
+          ? comments.some(c => /observed the same condition/i.test(c.body ?? "") &&
+            Date.parse(newestStartInNoStartBody(c.body ?? "") ?? (c.updatedAt || c.createdAt)) >= Date.parse(noStart.started.ts))
+          : escalationClass !== undefined && (headMovedTo !== undefined
+            ? conditionReobservedAtHead(comments, headMovedTo, nowMs) : conditionReobserved(issue, comments, nowMs));
       } catch (e) {
         ports.log(ISSUE_REVALIDATION_FAILED_STEP, { stage: "comments", issue_number: issue.number, error: String((e as Error)?.message ?? e) });
       }
     }
     // A superseded duplicate closes past the class and re-observed guards (the kept issue carries the live
     // question), never past an unread or operator-last comment thread, and counts toward the close cap.
-    let { action, guard } = keptBy !== undefined
+    let { action, guard } = keepReason !== undefined ? { action: "keep" as const, guard: undefined } : keptBy !== undefined
       ? spokeLast === undefined ? { action: "keep" as const, guard: "comments-unread" as const }
         : spokeLast ? { action: "keep" as const, guard: "newer-operator-comment" as const } : { action: "close" as const }
       : decideAction({ verdict, escalationClass, operatorSpokeLast: spokeLast, reobserved, stageStallResolved,
         terminalReferentResolved: terminal !== undefined, answerResolved: answer !== undefined, prior: before, nowMs });
-    if (action === "close" && closes >= policy.maxClosesPerPass) {
-      action = "keep";
-      guard = "close-cap";
+    // Shadow previews must not spend the managed daemon's live recovery budget.
+    const actOnRecovery = policy.mode === "shadow" && noStart !== undefined && policy.closeRecoveredNoStartPages === true;
+    if (action === "close") {
+      if ((actOnRecovery ? recoveryCloses : closes) >= policy.maxClosesPerPass) {
+        action = "keep";
+        guard = "close-cap";
+      } else if (actOnRecovery) recoveryCloses++;
+      else closes++;
     }
-    if (action === "close") closes++;
 
     let acted = false;
-    if (policy.mode === "act" && action !== "keep") {
+    if ((policy.mode === "act" && action !== "keep") || (actOnRecovery && action === "close")) {
       try {
         if (action === "close" && keptBy !== undefined) await ports.close(issue.url, supersededComment(keptBy, issue), "not planned");
         else if (action === "close" && answer !== undefined) await ports.close(issue.url, answeredCloseComment({ verdict, issueClass }));
@@ -1416,8 +1446,11 @@ export function productionIssueRevalidationPorts(opts: ProductionIssueRevalidati
   const readText = opts.readText ?? ((args: string[]) => ghTextAsync(args));
   const issues = opts.issues ?? ghIssueGatewayAsync(opts.owner, opts.repo);
   const runGit = opts.runGit ?? ((args: string[]) => hostWorktreeGit(opts.repoRoot, args, { timeout: 60_000, maxBuffer: 16 * 1024 * 1024 }));
-  const readLedgerRows = opts.readLedgerRows ?? ((steps: readonly string[], since: string) => {
-    const read = readLedgerUnionRecordsSync(opts.stateDir, { step: steps, since, rotationWindowMs: ISSUE_REVALIDATION_LEDGER_WINDOW_MS, minRotations: 1 });
+  const readLedgerRows = opts.readLedgerRows ?? ((steps: readonly string[], since: string, recovery = false) => {
+    const rotationWindowMs = recovery ? Math.max(ISSUE_REVALIDATION_LEDGER_WINDOW_MS, clock.now() - Date.parse(since))
+      : ISSUE_REVALIDATION_LEDGER_WINDOW_MS;
+    const read = readLedgerUnionRecordsSync(opts.stateDir, { step: steps, since, rotationWindowMs, minRotations: 1,
+      refuseIncomplete: recovery });
     if (!read.ok) throw new Error(`issue-revalidation ledger union unreadable: ${read.unread.join(", ") || "incomplete"}`);
     return read.rows;
   });
@@ -1425,39 +1458,82 @@ export function productionIssueRevalidationPorts(opts: ProductionIssueRevalidati
   // W1-T14998: escalation issues are listed and read where they are filed; pull requests stay on the code repository.
   const destination = hostEscalationDestination();
   const [issueOwner, issueRepo] = escalationIssueRepository(opts.owner, opts.repo, () => destination);
+  const issueRepository = `${issueOwner}/${issueRepo}`;
+  const routedElsewhere = issueRepository.toLowerCase() !== repoArg.toLowerCase();
+  const issueRepoFor = (url?: string) => routedElsewhere && url && issueUrlRepository(url)?.toLowerCase() === repoArg.toLowerCase()
+    ? repoArg : issueRepository;
+  const ownsTarget = () => {
+    // The daemon writes its target beside the ledger before launching the garden child.
+    try {
+      const raw = readFileIfExists(join(opts.stateDir, "daemon-target.json"));
+      if (raw === undefined) return false;
+      const target = JSON.parse(raw) as { owner?: unknown; repo?: unknown; isSelf?: unknown; checkoutRoot?: unknown } | null;
+      return typeof target?.owner === "string" && typeof target.repo === "string" && typeof target.isSelf === "boolean" &&
+        typeof target.checkoutRoot === "string" && target.checkoutRoot !== "" &&
+        `${target.owner}/${target.repo}`.toLowerCase() === repoArg.toLowerCase();
+    } catch (e) {
+      opts.log(ISSUE_REVALIDATION_FAILED_STEP, { stage: "daemon-target", repository: repoArg, error: String((e as Error)?.message ?? e) });
+      return false;
+    }
+  };
   const adminReads = new Map<string, Promise<boolean>>();
   // A configured escalation repository is a pool other code repositories file in, even when it is this one.
   const pooled = destination.outcome === "named";
   const sinceIso = () => fixedClock(clock.now() - ISSUE_REVALIDATION_LEDGER_WINDOW_MS).iso();
   let ownRows: Array<Record<string, unknown>> | undefined;
   const rows = () => (ownRows ??= readLedgerRows([ISSUE_REVALIDATION_VERDICT_STEP, "read_model.consistency"], sinceIso()));
+  const histories = new Map<string, ReadonlyMap<number, PriorVerdict>>();
+  const history = (repository: string) => {
+    let prior = histories.get(repository);
+    if (prior === undefined) {
+      prior = priorVerdictsFromRows(rows().filter(r => verdictRowNamesRepository(r, repository, opts.managedTarget === true || routedElsewhere && repository === repoArg)));
+      histories.set(repository, prior);
+    }
+    return prior;
+  };
   let listed: RevalidationIssue[] = [];
   let stepRows: Array<Record<string, unknown>> | undefined;
   let commits: MainCommit[] | undefined;
   let shardList: string | undefined;
   return {
-    policy: opts.policy ?? (() => loadIssueRevalidationPolicy()),
+    policy: () => {
+      const policy = (opts.policy ?? loadIssueRevalidationPolicy)();
+      if (policy.mode !== "shadow" || !opts.managedTarget || !ownsTarget()) return policy;
+      return { ...policy, closeRecoveredNoStartPages: loadIssueRevalidationPolicy().mode === "act" };
+    },
     operatorLogins: opts.operatorLogins,
     clock,
     log: opts.log,
     listOpenIssues: async () => {
       adminReads.clear();
+      histories.clear();
+      ownRows = undefined;
       // W1-T14998: from a pool this garden judges (and closes) only the issues that record this code repository, or
       // record none and live in it; unrouted, its own repository's issues as before, less another's recorded ones.
       listed = parseOpenIssuesRest(await readText(openIssuesRestArgs(issueOwner, issueRepo)))
-        .filter((issue) => pooled ? pooledIssueIsCodeRepositorys(issue, repoArg, `${issueOwner}/${issueRepo}`)
+        .filter((issue) => pooled || routedElsewhere && isNoStartPage(issue) ? pooledIssueIsCodeRepositorys(issue, repoArg, issueRepository)
           : !recordsAnotherCodeRepository(issue.body, repoArg));
+      if (routedElsewhere && ownsTarget()) {
+        try {
+          const legacy = parseOpenIssuesRest(await readText(openIssuesRestArgs(opts.owner, opts.repo)));
+          listed.push(...legacy.filter(issue => issueRepoFor(issue.url) === repoArg && isNoStartPage(issue) &&
+            !recordsAnotherCodeRepository(issue.body, repoArg)));
+        } catch (e) {
+          opts.log(ISSUE_REVALIDATION_FAILED_STEP, { stage: "list-legacy-no-start", repository: repoArg, error: String((e as Error)?.message ?? e) });
+        }
+      }
       stepRows = undefined;
       commits = undefined;
       shardList = undefined;
       return listed;
     },
-    listComments: async (n) => parseIssueCommentsRest(await readText(["api", `repos/${issueOwner}/${issueRepo}/issues/${n}/comments?per_page=100`, "--paginate"])),
-    isRepoAdmin(login) {
-      const key = login.toLowerCase();
+    listComments: async (n, url) => parseIssueCommentsRest(await readText(["api", `repos/${issueRepoFor(url)}/issues/${n}/comments?per_page=100`, "--paginate"])),
+    isRepoAdmin(login, url) {
+      const repository = issueRepoFor(url);
+      const key = `${repository}/${login.toLowerCase()}`;
       let read = adminReads.get(key);
       if (read === undefined) {
-        read = readText(["api", `repos/${issueOwner}/${issueRepo}/collaborators/${encodeURIComponent(login)}/permission`]).then(raw => {
+        read = readText(["api", `repos/${repository}/collaborators/${encodeURIComponent(login)}/permission`]).then(raw => {
           const permission = (JSON.parse(raw) as { permission?: unknown } | null)?.permission;
           if (permission === "admin") return true;
           if (permission === "write" || permission === "read" || permission === "none") return false;
@@ -1469,7 +1545,12 @@ export function productionIssueRevalidationPorts(opts: ProductionIssueRevalidati
     },
     answeredOrigins: () => readAnsweredCommentOrigins(opts.repoRoot),
     // W1-T16311: run.start and dispatch.claim rows since the page's newest start, through the garden's own ledger read.
-    queueDispatchStartAfter: (afterIso) => newestQueueDispatchStartAfter(readLedgerRows(["run.start", "dispatch.claim"], afterIso), afterIso),
+    queueDispatchStartAfter: (afterIso) => newestQueueDispatchStartAfter(
+      readLedgerRows(["run.start", "dispatch.claim"], afterIso, true).filter(row => {
+        if (row.step !== "run.start" || typeof row.repo !== "string") return true;
+        const repo = row.repo.trim().replace(/\/+$/, "").toLowerCase();
+        return repo === opts.repo.toLowerCase() || repo === repoArg.toLowerCase();
+      }), afterIso),
     codeRepository: repoArg,
     pullState: async (n) => pullStateFromRest(await readText(["api", `repos/${repoArg}/pulls/${n}`, "--jq", "{state: .state, merged_at: .merged_at, closed_at: .closed_at}"])),
     // One tree listing per pass, however many BLOCKED issues ask for a shard.
@@ -1494,7 +1575,8 @@ export function productionIssueRevalidationPorts(opts: ProductionIssueRevalidati
       }
     },
     readModelVerdict: (taskId) => readModelVerdictFromRows(taskId, rows()),
-    priorVerdicts: () => priorVerdictsFromRows(rows().filter((r) => verdictRowNamesRepository(r, `${issueOwner}/${issueRepo}`, opts.managedTarget === true))),
+    priorVerdicts: () => history(issueRepository),
+    priorVerdictForIssue: (issue) => history(issueRepoFor(issue.url)).get(issue.number),
     evidence: (issue) => {
       const facts: string[] = [];
       for (const name of evidenceNames(issue)) {
@@ -1550,8 +1632,10 @@ export function productionIssueRevalidationPorts(opts: ProductionIssueRevalidati
         parser_state: parsed.parser_state, ...(parsed.parsed_verdict ? { parsed_verdict: parsed.parsed_verdict } : {}), evidence_state: parsed.evidence_state } };
     },
     close: async (url, comment, reason) => {
-      if (!issues.closeWithComment) throw new Error("the issue gateway cannot close");
-      await issues.closeWithComment(url, comment, ...(reason ? [reason] as const : []));
+      const gateway = opts.issues === undefined && routedElsewhere && issueRepoFor(url) === repoArg
+        ? ghIssueGatewayAsync(opts.owner, opts.repo, { destination: () => ({ outcome: "named", repository: repoArg }) }) : issues;
+      if (!gateway.closeWithComment) throw new Error("the issue gateway cannot close");
+      await gateway.closeWithComment(url, comment, ...(reason ? [reason] as const : []));
     },
     comment: async (url, body) => {
       if (!issues.comment) throw new Error("the issue gateway cannot comment");
