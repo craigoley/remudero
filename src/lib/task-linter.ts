@@ -4225,15 +4225,16 @@ export function declaresDesignInvariant(task: Pick<Task, "design">): boolean {
 }
 
 /** W1-T12832 — was this task's contract text authored in the diff? True for a task absent at the base, a design
- *  that differs by a byte, or acceptance that differs in length or in any claim or proof. Bookkeeping (priority,
- *  verify, risk_ruling, status, attempts, note, depends_on) is not contract text, so a machine lane's edit to a
- *  task filed before W1-T11746 is not asked for a declaration its edit never touched. */
+ *  that differs by a byte, or acceptance that differs in length or in any claim. Bookkeeping (priority, verify,
+ *  risk_ruling, status, attempts, note, depends_on) is not contract text, and neither is a proof: re-pointing one
+ *  promises nothing new, and the proof checks judge it. So an edit to a task filed before W1-T11746 is not asked for
+ *  a declaration it never touched. A task that already declares is always checked ({@link declaresDesignInvariant}). */
 export function designContractChanged(base: Task | undefined, task: Task): boolean {
   if (base === undefined) return true;
   if ((base.design ?? "") !== (task.design ?? "")) return true;
   const before = base.acceptance ?? [];
   const after = task.acceptance ?? [];
-  return before.length !== after.length || before.some((c, i) => c.claim !== after[i]!.claim || c.proof !== after[i]!.proof);
+  return before.length !== after.length || before.some((c, i) => c.claim !== after[i]!.claim);
 }
 
 /** W1-T16030: a done record with no retirement warns unless the injected merged credit says its id merged.
