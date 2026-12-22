@@ -727,7 +727,8 @@ export function buildSweepEffects(
     // W1-T15448: a settled full review is paired with one shadow on the other provider; none under test.
     ...(deriveLedgerActor() === "test" ? {} : {
       pairAfterLiveReviewImpl: shadowPairHook(liveShadowPairPorts({
-        config: deps.config, ledgerPath: deps.ledgerPath, repo: deps.repo, runId: deps.runId, reviewCommand: reviewGateCall,
+        config: deps.config, ledgerPath: deps.ledgerPath, owner: deps.owner, repo: deps.repo, runId: deps.runId,
+        reviewCommand: reviewGateCall,
       })),
     }),
     reviewReuseRunner,

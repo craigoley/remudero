@@ -8,6 +8,7 @@ import { parseRefreshSteps, recordFieldTrialsRefresh } from "#src/lib/field-tria
 import { planSiteAggregateRefresh, runSiteAggregateRefresh, runSiteAggregateRefreshMain } from "#src/lib/field-trials-site-aggregates.js";
 import type { GhApiFetcher } from "#src/lib/open-prs-rest.js";
 import { parseAcceptanceBlock } from "#src/lib/review.js";
+import { namesWithheldModel, withheldModelDigest } from "#src/lib/withheld-models.js";
 import { ghStubPath, pathWith } from "#test/helpers/gh-stub.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
@@ -250,6 +251,31 @@ test("W1-T14538 criterion 4: consent, parser and GitHub failures reach the refre
   const retry = await runSiteAggregateRefresh(f.input, f.deps);
   assert.equal(retry.state, "staged", JSON.stringify(retry));
   assert.equal(f.requests.filter(request => request.path.endsWith("/git/refs")).length, 1);
+});
+
+test("W1-T17697 criterion 5: the weekly update leaves out a withheld model and refuses a file that still names one", async (t) => {
+  const f = fixture(t);
+  const withheld = (text: string) => namesWithheldModel(text, [withheldModelDigest("second")]);
+  f.script("scripts/recon-task-merges.mjs", `console.log(JSON.stringify({ asOf: "${now}",
+    tasks: [{ task: "a", firstModel: "second-2026-12" }, { task: "b", firstModel: "first" }, { task: "c", firstModel: null }],
+    sources: process.argv.slice(3).map(arg => ({ label: arg.split("=")[0], files: 1, newestTs: "${now}" })) }));`);
+  const derive = (rows: string) => f.script("lib/model-task-merge-rate.ts", `
+    export const parseModelTaskMergeRate = (v) => v;
+    export function deriveModelTaskMergeRate(recon, prs, options) {
+      return { asOf: recon.asOf, ...options, settleDays: 3, consent: { by: "owner", at: options.consentAt }, rows: ${rows} };
+    }`);
+  derive("recon.tasks.map(task => task.task)");
+  const staged = await runSiteAggregateRefresh(f.input, { ...f.deps, withheld });
+  assert.equal(staged.state, "staged", JSON.stringify(staged));
+  const rowsOf = (path: string) => JSON.parse(f.state.files.find(file => file.path === path)!.content).rows;
+  assert.deepEqual(rowsOf(callsPath).map((row: { modelId: string }) => row.modelId), ["first"]);
+  assert.deepEqual(rowsOf(mergePath), ["b", "c"]);
+  f.state.open = false;
+  f.state.files = [];
+  derive(`["second-large"]`);
+  const refused = await runSiteAggregateRefresh(f.input, { ...f.deps, withheld });
+  assert.deepEqual(refused, { state: "refused", week, reason: "model-task-merge-rate: names a model whose results may not be published yet" });
+  assert.deepEqual(f.state.files, []);
 });
 
 test("the production site runner and site-token read report a missing write grant and a refusing parser", async (t) => {
