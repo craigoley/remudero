@@ -36066,6 +36066,39 @@ async function runSweepPinned(
   // the two ceilings ADD with nothing naming their sum. Floored at 1. A CEILING, NOT A TARGET.
   // W1-T1218/W1-T2584: ORDER BEFORE THE PULL — GitHub answers newest-first, so slicing by position
   // deferred the same oldest tail every pass.
+  // W1-T17913: a verdict already posted for the exact input is adopted before any review slot is asked for: it runs no
+  // reviewer, so a pass with no free slot still takes it.
+  const recoverPostedReview = async (job: (typeof pendingReviews)[number]): Promise<string | undefined> => {
+    if (job.mode.kind !== "full-review" || job.pr.priorReviewAttemptsForInput !== 0 ||
+        job.pr.checksState !== "green" || job.pr.requiredContextsUnreadable === true || job.pr.reviewPostRefused === true ||
+        hostGapReviews.has(job.reviewKey) ||
+        job.pr.reviewInputDigest === undefined || (job.pr.reviewState !== "success" && job.pr.reviewState !== "failure") ||
+        (job.pr.reviewState === "failure" && reviewVerdictOvertakenByActivity(job.pr)) ||
+        !deps.readReviewEvidenceRecord || postedRowsForInput(job.pr, ledgerLines).length > 0) return undefined;
+    try {
+      const record = await deps.readReviewEvidenceRecord(job.pr);
+      // Check for a local verdict before appending: a review may have settled during the GitHub read.
+      if (postedRowsForInput(job.pr, readLedger(deps.ledgerPath)).length > 0) {
+        return "a review row for the exact input arrived during the evidence read";
+      }
+      if (record === undefined) return undefined;
+      appendLine(deps.ledgerPath, {
+        ...record.row, step: "review.posted", run_id: deps.runId, task_id: reviewOutcomeTaskIdFor(job.pr),
+        review_source: "github-comment", review_evidence_comment_id: record.commentId,
+      });
+      return `recovered the exact-input verdict from GitHub comment ${record.commentId}`;
+    } catch (error) {
+      log("sweep.review_evidence_recovery_failed", { pr_number: job.pr.prNumber, head_sha: job.pr.headSha, reason: String(error) });
+      return undefined;
+    }
+  };
+  for (const job of [...pendingReviews]) {
+    const recovered = await recoverPostedReview(job);
+    if (recovered === undefined) continue;
+    pendingReviews.splice(pendingReviews.indexOf(job), 1);
+    await finalizeDisposition(job.index, job.pr, "post-review", recovered, job.question,
+      false, false, undefined, recovered, undefined, undefined, undefined);
+  }
   const overtakenReviews = fullRepairAdmission?.overtaken() ?? new Set<number>(); // W1-T9582
   const overtakenJobs = pendingReviews.filter((job) => overtakenReviews.has(job.pr.prNumber));
   const orderedReviews = orderPendingReviewsNeedsPersonLast(pendingReviews.filter((job) => !overtakenReviews.has(job.pr.prNumber)), fullNeedsPerson,
@@ -36206,35 +36239,6 @@ async function runSweepPinned(
         undefined,
       );
       return;
-    }
-    if (jobDisposition === "post-review" && reviewMode.kind === "full-review" && job.pr.priorReviewAttemptsForInput === 0 &&
-        job.pr.checksState === "green" && job.pr.requiredContextsUnreadable !== true && job.pr.reviewPostRefused !== true &&
-        !hostGapReviews.has(job.reviewKey) &&
-        job.pr.reviewInputDigest !== undefined && (job.pr.reviewState === "success" || job.pr.reviewState === "failure") &&
-        !(job.pr.reviewState === "failure" && reviewVerdictOvertakenByActivity(job.pr)) &&
-        deps.readReviewEvidenceRecord && postedRowsForInput(job.pr, ledgerLines).length === 0) {
-      // Keep the claim across the GitHub read, and check for a local verdict before appending.
-      let recovered: string | undefined;
-      try {
-        const record = await deps.readReviewEvidenceRecord(job.pr);
-        if (postedRowsForInput(job.pr, readLedger(deps.ledgerPath)).length > 0) {
-          recovered = "a review row for the exact input arrived during the evidence read";
-        } else if (record !== undefined) {
-          appendLine(deps.ledgerPath, {
-            ...record.row, step: "review.posted", run_id: deps.runId, task_id: reviewOutcomeTaskIdFor(job.pr),
-            review_source: "github-comment", review_evidence_comment_id: record.commentId,
-          });
-          recovered = `recovered the exact-input verdict from GitHub comment ${record.commentId}`;
-        }
-      } catch (error) {
-        log("sweep.review_evidence_recovery_failed", { pr_number: job.pr.prNumber, head_sha: job.pr.headSha, reason: String(error) });
-      }
-      if (recovered !== undefined) {
-        claim.release();
-        await finalizeDisposition(job.index, job.pr, jobDisposition, recovered, job.question,
-          false, false, undefined, recovered, undefined, undefined, undefined);
-        return;
-      }
     }
     // W1-T16959: a live fix round's branch admits no review of its head — the round will move it, and a review admitted
     // under it only stands down again. A restore takes no slot and keeps its path.
