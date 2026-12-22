@@ -7,7 +7,7 @@
  * These tests drive the pulse's own tick through an hour of that shape and hand its rows to the watchdog.
  */
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 
 import { fixedClock, type Clock } from "#src/lib/clock.js";
 import {
@@ -42,13 +42,15 @@ function busyHour(frozenAtMs = Infinity): Row[] {
 const decide = (rows: Row[], nowMs: number) =>
   decideProgressWatchdog({ rows, nowMs, openPrCount: 9, openPrCountSource: "full_pass", revivalLog: "" });
 
-test("W1-T17790: a daemon whose other rows never stop still writes a pulse every five minutes", () => {
+test("W1-T17790: a daemon whose other rows never stop still writes a pulse every five minutes", (t) => {
   const rows = busyHour();
   const pulses = rows.filter((r) => r.step === LIVENESS_PULSE_STEP);
   assert.equal(PULSE_MAX_GAP_MS, 5 * MIN);
   assert.deepEqual(pulses.map((r) => (Date.parse(String(r.ts)) - BOOT) / MIN), [5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55, 60]);
   assert.ok(pulses.every((r) => (r.quiet_ms as number) < POLL_MS), "quiet_ms still says the daemon was busy");
   assert.ok(3 * PULSE_MAX_GAP_MS <= STALL_DIAGNOSE_AFTER_MS, "two late pulses still leave one inside the watchdog's window");
+  // The same holds for the daemon's real timer when the operator polls every ten minutes.
+  assert.deepEqual(timerPulses(t, 10 * MIN, 60), pulses.map((r) => (Date.parse(String(r.ts)) - BOOT) / MIN));
 });
 
 test("W1-T17790: the watchdog restarts a busy daemon in place, not by a container recycle", () => {
@@ -65,21 +67,31 @@ test("W1-T17790: a daemon whose loop has stopped is still recycled while its hel
   assert.match(verdict.reason, /its loop is frozen/);
 });
 
-test("W1-T17790: the daemon's own pulse timer keeps the five-minute limit", async () => {
-  let minutes = 0;
-  const clock: Clock = { ...fixedClock(BOOT), now: () => BOOT + minutes * MIN };
+/** The minutes at which the daemon's real pulse timer writes, over `minutes` of a daemon that writes a work row every
+ *  20 s, at one configured poll interval. The timer and the clock are the test's; the timer's period is the daemon's. */
+function timerPulses(t: TestContext, pollMs: number, minutes: number): number[] {
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  let nowMs = BOOT;
+  const clock: Clock = { ...fixedClock(BOOT), now: () => nowMs };
   const written: number[] = [];
-  let finished = (): void => {};
-  const done = new Promise<void>((resolve) => { finished = resolve; });
-  const pulse = startLivenessPulse(5, clock, (step) => { if (step === LIVENESS_PULSE_STEP) written.push(minutes); }, () => {});
-  // One turn stands for one minute: a work row lands, then the pulse's timer ticks at least once before the next.
-  const minute = setInterval(() => {
-    if (minutes === 11) return finished();
-    minutes += 1;
-    pulse.note("daemon.alive");
-  }, 40);
-  await done;
-  clearInterval(minute);
+  const pulse = startLivenessPulse(pollMs, clock, (step) => {
+    if (step === LIVENESS_PULSE_STEP) written.push((nowMs - BOOT) / MIN);
+  }, () => {});
+  while (nowMs < BOOT + minutes * MIN) {
+    nowMs += 1_000;
+    if ((nowMs - BOOT) % 20_000 === 0) pulse.note("daemon.alive");
+    t.mock.timers.tick(1_000);
+  }
   pulse.stop();
-  assert.deepEqual(written, [5, 10]);
+  t.mock.timers.reset();
+  return written;
+}
+
+test("W1-T17790: the daemon's own pulse timer keeps the five-minute limit", (t) => {
+  // The shipped one-minute poll, one that does not divide five minutes, the limit itself, and the slow polls `--poll-ms` admits.
+  assert.deepEqual(timerPulses(t, MIN, 20), [5, 10, 15, 20]);
+  assert.deepEqual(timerPulses(t, 2 * MIN, 20), [4, 8, 12, 16, 20]);
+  assert.deepEqual(timerPulses(t, 5 * MIN, 20), [5, 10, 15, 20]);
+  assert.deepEqual(timerPulses(t, 10 * MIN, 20), [5, 10, 15, 20]);
+  assert.deepEqual(timerPulses(t, 60 * MIN, 20), [5, 10, 15, 20]);
 });

@@ -9,7 +9,8 @@
  *
  * THE PULSE: one timer for the daemon's life. A timer fires only on a free loop, so a dead process or
  * a blocked loop still reads silent. It writes after one poll interval with no other `daemon.*` row,
- * and at least every PULSE_MAX_GAP_MS however busy the daemon is. It is not progress: `quiet_ms` grows while no work row lands, so a wedged await stays visible.
+ * and at least every PULSE_MAX_GAP_MS however busy the daemon is, or slow its poll. It is not progress:
+ * `quiet_ms` grows while no work row lands, so a wedged await stays visible.
  * Each tick also reports its own lateness as `daemon.loop_lag` (phase `pulse`), naming stalls in
  * phases that had no sampler — the 12 unattributable gaps.
  */
@@ -128,18 +129,19 @@ export function noteDaemonRow(state: LivenessPulseState, step: string, nowMs: nu
 }
 
 /** One pulse tick: report this tick's lateness, then write a pulse if the prefix has been quiet a full
- *  interval or no pulse has landed for PULSE_MAX_GAP_MS. */
+ *  interval, or if waiting one more tick would leave more than PULSE_MAX_GAP_MS between pulses. */
 export function livenessPulseTick(
   state: LivenessPulseState,
   nowMs: number,
   intervalMs: number,
   log: PulseLog,
   reportLag: PulseLagReport,
+  tickMs: number = intervalMs,
 ): void {
-  reportLag({ phase: "pulse", dueAtMs: state.lastTickAtMs + intervalMs, observedAtMs: nowMs, intervalMs });
+  reportLag({ phase: "pulse", dueAtMs: state.lastTickAtMs + tickMs, observedAtMs: nowMs, intervalMs: tickMs });
   state.lastTickAtMs = nowMs;
   const quietMs = nowMs - state.lastWorkRowAtMs;
-  const pulseDue = state.lastPulseAtMs !== undefined && nowMs - state.lastPulseAtMs >= PULSE_MAX_GAP_MS;
+  const pulseDue = state.lastPulseAtMs !== undefined && nowMs + tickMs - state.lastPulseAtMs > PULSE_MAX_GAP_MS;
   if (quietMs < intervalMs && !pulseDue) return;
   state.lastPulseAtMs = nowMs;
   log(LIVENESS_PULSE_STEP, { poll_interval_ms: intervalMs, quiet_ms: Math.round(quietMs) });
@@ -156,11 +158,13 @@ export function startLivenessPulse(
   const startedAtMs = clock.now();
   const state: LivenessPulseState = { lastWorkRowAtMs: startedAtMs, lastTickAtMs: startedAtMs, lastPulseAtMs: startedAtMs };
   const heldMemo: CycleStageHeldMemo = {};
-  const period = Math.max(1, intervalMs);
+  const interval = Math.max(1, intervalMs);
+  // A poll set slower than the limit (`--poll-ms 600000`) must not slow the pulse with it.
+  const period = Math.min(interval, PULSE_MAX_GAP_MS);
   const timer = setInterval(() => {
     try {
-      livenessPulseTick(state, clock.now(), period, log, reportLag);
-      if (heldStage) cycleStageHeldTick(heldMemo, heldStage(), clock.now(), period, log);
+      livenessPulseTick(state, clock.now(), interval, log, reportLag, period);
+      if (heldStage) cycleStageHeldTick(heldMemo, heldStage(), clock.now(), interval, log);
     } catch {
       // Reason: a throwing logger must cost one pulse, never the daemon.
     }
