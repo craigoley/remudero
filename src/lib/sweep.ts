@@ -91,6 +91,10 @@ import {
   armFailureIsRateLimited,
   baseBranchRequiresMergeQueueAsync,
   disarmAutoMerge,
+  disarmOutcomeWithdrawn,
+  updateArmedBranch,
+  withdrawUnreviewedArm,
+  type UnreviewedArmWithdrawal,
   logArmAttribution,
   mergeDirectViaRestAsync,
   mergeTargetFromPrUrl,
@@ -1785,7 +1789,8 @@ export interface BuildSweepEffectsDeps {
   ) => void;
   armImpl?: (prUrl: string, taskId: string | undefined, deps?: ArmDeps<true>, isDraft?: boolean) => ArmOutcome | ArmAttemptResult | Promise<ArmOutcome | ArmAttemptResult>;
   armSessionPrsOverride?: boolean;
-  updateBranchImpl?: (pr: ArmedStalledPr, onFailure?: (error: string) => void) => Promise<UpdateBranchOutcome>;
+  updateBranchImpl?: (pr: ArmedStalledPr, onFailure?: (error: string) => void,
+    withdrawArm?: () => Promise<UnreviewedArmWithdrawal>) => Promise<UpdateBranchOutcome>;
   rebaseDirtyFleetBranchImpl?: (pr: OpenPrView) => DirtyFleetRebaseOutcome | Promise<DirtyFleetRebaseOutcome>;
   captureRepairFeedbackImpl?: (filing: RepairFilingCapture) => void | Promise<void>;
   ghRunImpl?: (file: string, args: readonly string[]) => void;
@@ -2679,6 +2684,7 @@ export const SWEEP_EFFECT_SURFACE = [
   "disarmAutoMerge",
   "stackPrerequisite",
   "withdrawStackAutoMerge",
+  "withdrawUnreviewedAutoMerge", // W1-T17999
   "requeueCheck", "rerunRunFailedJobs", // W1-T17350: the run re-run beside the job re-run
   "escalateCancelledCheck",
   "escalateInfrastructureCheck",
@@ -3395,6 +3401,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
   | "disarmAutoMerge"
   | "stackPrerequisite"
   | "withdrawStackAutoMerge"
+  | "withdrawUnreviewedAutoMerge"
   | "requeueCheck" | "rerunRunFailedJobs"
   | "rerunFailedChecks"
   | "readCoverageLedgerChoice"
@@ -4427,6 +4434,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
           return fresh;
         }),
         armAuto: () => { throw new Error("Pull request is in clean status"); },
+        updateBranch: updateArmedBranch, // W1-T17999: askthebot #172 took its new head here, under a live arm
         armStanding: true, // W1-T5615: already armed, so a plan PR is not held here.
         mergeQueue: (prUrl) => baseBranchRequiresMergeQueueAsync(prUrl, readJsonImpl),
         mergeDirect: async (prUrl) => {
@@ -4546,6 +4554,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
     // W1-T4581 — a pre-existing GitHub auto-merge request can land without another arm attempt.
     stackPrerequisite: (pr) => stackPrerequisiteFromRest(pr.prUrl, ghJsonForBuild, pr.body),
     withdrawStackAutoMerge: (pr) => disarmImpl(pr.prUrl),
+    withdrawUnreviewedAutoMerge: (pr) => withdrawUnreviewedArm(pr.prUrl),
 
     readPlanFilingDiffAtHead: deps.readPlanFilingDiffAtHead,
     repairMissingTaskTrailer: async (pr, repair) => {
@@ -6995,7 +7004,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
           ),
 
     // W1-T528 — the action half of W1-T520; see `SweepDeps.updateBranch`'s own doc.
-    updateBranch: (pr, onFailure) => updateBranchImpl(pr, onFailure),
+    updateBranch: (pr, onFailure) => updateBranchImpl(pr, onFailure, () => withdrawUnreviewedArm(pr.prUrl)), // W1-T17999
     readMergedRatchets: (pr) => readMergedRatchetsAsync(pr.prUrl, () => config),
     readMainChangedPaths: () => mainChangedPathsReader(() => config),
 
@@ -17187,6 +17196,14 @@ export function decideSweepArm(
   );
 }
 
+/** W1-T17999 — the fleet's newest arm of this PR names another head, and no review passed the current one. PURE. */
+export function fleetArmIsForAnotherHead(pr: Pick<OpenPrView, "prNumber" | "prUrl" | "headSha" | "reviewState">,
+  ledgerLines: ReadonlyArray<Record<string, unknown>>): boolean {
+  if (pr.reviewState === "success") return false;
+  const arm = ledgerLines.findLast((row) => row.step === "automerge.armed" && row.pr_url === pr.prUrl);
+  return arm !== undefined && typeof arm.head_sha === "string" && arm.head_sha !== pr.headSha;
+}
+
 /** One armed-and-stalled PR: both facts that make it stalled, carried together. */
 export interface ArmedStalledPr {
   prNumber: number;
@@ -20801,6 +20818,8 @@ export interface SweepDeps {
   stackPrerequisite?: (pr: OpenPrView) => StackPrerequisiteCheck;
   /** W1-T4581 — withdraw an already-armed PR whose declared parent chain is not fully merged. */
   withdrawStackAutoMerge?: (pr: OpenPrView) => DisarmOutcome | void | Promise<DisarmOutcome | void>;
+  /** W1-T17999 — withdraw the fleet's own arm from a head no review passed, unless GitHub itself requires that review. */
+  withdrawUnreviewedAutoMerge?: (pr: OpenPrView) => UnreviewedArmWithdrawal | Promise<UnreviewedArmWithdrawal>;
   /** W1-T4415 — mark one open draft PR ready for review. Called for EVERY draft, whatever its checks. */
   readyDraft?: (pr: OpenPrView) => void | Promise<void>;
   /** W1-T4838 — for each task whose latest `no_pr` verdict carries a CATEGORIZED worker refusal:
@@ -31652,6 +31671,28 @@ async function runSweepPinned(
           withdrawal: error ? "error" : outcome ?? "unknown",
           ...(error ? { withdrawal_error: error } : {}),
         });
+      }
+    }
+    // W1-T17999 — an arm the fleet took for one head stays live when any writer pushes another. Where GitHub does not
+    // require the review, it would merge that head on CI alone. An arm no fleet row made (an operator's own, or
+    // Dependabot's workflow) is not the fleet's to withdraw, and an operator hold owns its own withdrawal.
+    if (deps.dryRun !== true && pr.autoMergeArmed === true && deps.withdrawUnreviewedAutoMerge && stackParentWithdrawal === undefined &&
+        automergeHoldFromLedger(ledgerLines, pr.prNumber) === undefined && fleetArmIsForAnotherHead(pr, ledgerLines)) {
+      let outcome: UnreviewedArmWithdrawal;
+      let withdrawalError: string | undefined;
+      try {
+        outcome = await deps.withdrawUnreviewedAutoMerge(pr);
+      } catch (error) {
+        outcome = "failed";
+        withdrawalError = String((error as Error)?.message ?? error);
+      }
+      if (outcome !== "review-required") {
+        log(disarmOutcomeWithdrawn(outcome) ? "automerge.disarmed" : "automerge.disarm_skipped", {
+          task_id: pr.taskId ?? "SWEEP", pr_number: pr.prNumber, pr_url: pr.prUrl, head_sha: pr.headSha, outcome,
+          reason: `the fleet armed another head and review is ${pr.reviewState} at this one, which GitHub does not require`,
+          ...(withdrawalError === undefined ? {} : { error: withdrawalError }),
+        });
+        if (disarmOutcomeWithdrawn(outcome)) pr = { ...pr, autoMergeArmed: false };
       }
     }
     // W1-T4633 — an unmet-dependency close withheld on an indeterminate credit read is recorded,
