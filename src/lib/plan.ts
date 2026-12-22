@@ -966,6 +966,15 @@ export function parseTasksFromYaml(
   return parsedTasks(raw, sourceLabel, onDuplicate, dependencyMode, verifyReading);
 }
 
+/** Sets `expedite_invalid` where no spread, clone or hash sees it. A copy of a task needs it set again from the original. */
+function markInvalidExpedite(task: Task, invalid: string | undefined): Task {
+  return invalid === undefined ? task : Object.defineProperty(task, "expedite_invalid", { value: invalid, enumerable: false });
+}
+
+const malformedDependencyText = (id: string): string => `task ${id}: depends_on must be an array of task identifiers`;
+/** W1-T17906: the tasks a strict parse accepted whose depends_on the ops reader refuses, so that one parse serves both. */
+const tasksWithMalformedDependency = new WeakSet<Task>();
+
 /** {@link parseTasksFromYaml}'s field checks over tasks this process serialized with JSON.stringify. JSON is read by its own
  *  parser: the YAML reader took 6 s and 1.3 GB to re-read the core and ops plans (MEASURED 2026-12-22, W1-T17786). */
 export function parseTasksFromJson(text: string, sourceLabel: string): Task[] {
@@ -1030,10 +1039,9 @@ function parsedTasks(
       throw new PlanError(`task ${id}: invalid band_meaning '${String(bandMeaning)}' (must be ${BAND_MEANINGS.join("|")})`);
     }
     // The ops reader defers edge resolution, so malformed dependency evidence must refuse here.
-    if (dependencyMode === "preserve-external" && e.depends_on !== undefined &&
-      (!Array.isArray(e.depends_on) || e.depends_on.some(dep => typeof dep !== "string" || !TASK_ID_SHAPE.test(dep)))) {
-      throw new PlanError(`task ${id}: depends_on must be an array of task identifiers`);
-    }
+    const malformedDependency = e.depends_on !== undefined &&
+      (!Array.isArray(e.depends_on) || e.depends_on.some(dep => typeof dep !== "string" || !TASK_ID_SHAPE.test(dep)));
+    if (dependencyMode === "preserve-external" && malformedDependency) throw new PlanError(malformedDependencyText(id));
     if (e.ends_incidents !== undefined && (!Array.isArray(e.ends_incidents) ||
       e.ends_incidents.some(f => typeof f !== "string" || !INCIDENT_FINGERPRINT_SHAPE.test(f)))) {
       throw new PlanError(`task ${id}: ends_incidents must be a list of incident fingerprints (16 or 64 lowercase hex)`);
@@ -1103,12 +1111,8 @@ function parsedTasks(
     };
     // Invalid expedite metadata is for linting only. Keep it off enumerable contract fields so
     // operatorReleasePin's structural hash cannot treat an invalid scheduling value as a term.
-    if (expediteFields.expedite_invalid !== undefined) {
-      Object.defineProperty(task, "expedite_invalid", {
-        value: expediteFields.expedite_invalid,
-        enumerable: false,
-      });
-    }
+    markInvalidExpedite(task, expediteFields.expedite_invalid);
+    if (malformedDependency) tasksWithMalformedDependency.add(task);
     byId.set(id, task);
     return task;
   });
@@ -1254,13 +1258,17 @@ export function planFileParseCountsForTests(): { parsedBlobs: number; reusedBlob
  * 5-15 s per call, nearly all YAML parsing; triage's filed-files and citation reads were its main callers. Locally a
  * read and hash of all 5,350 shards takes about 134 ms and a full parse about 3.4 s.
  */
-function readMergedPlanReusingParses(path: string, io: FileIntegrityIO, shardDir: string): Plan {
+function readMergedPlanReusingParses(path: string, io: FileIntegrityIO, shardDir: string, keepsUnseenDependency?: KeepsUnseenDependency): Plan {
   const cache = planAtRefParseCache(posix.join(basename(dirname(path)), basename(path)));
   const used = new Map<string, CachedPlanBlob>();
   const reuse = cachedBlobParser(cache, used, planFileParseCounts, (label) => label, true);
   try {
-    return readMergedPlan(path, io, shardDir, undefined, undefined,
-      (text, label, onDuplicate) => structuredClone(reuse(text, label, onDuplicate)));
+    return readMergedPlan(path, io, shardDir, undefined, undefined, (text, label, onDuplicate) => {
+      const tasks = reuse(text, label, onDuplicate);
+      const malformed = keepsUnseenDependency && used.get(label)?.malformedDependency;
+      if (malformed) throw new PlanError(malformedDependencyText(malformed));
+      return structuredClone(tasks).map((copy, at) => markInvalidExpedite(copy, tasks[at]!.expedite_invalid));
+    }, keepsUnseenDependency && ((tasks) => validatedPlan(tasks, "strict", keepsUnseenDependency)));
   } finally {
     // As mergePlanBlobsReusingParses does: a refused plan's parses are as reusable as an accepted one's.
     retainParsedBlobs(cache, used, used.size);
@@ -1282,6 +1290,13 @@ export function loadPlanKeepingUnseenDependencies(
     parseTasksFromYaml(text, label, onDuplicate, {}, "preserve-external", "refuse");
   return readMergedPlan(path, io, shardDir, undefined, undefined, parse,
     (tasks) => validatedPlan(tasks, "strict", keepsUnseenDependency));
+}
+
+/** W1-T17906 — {@link loadPlanKeepingUnseenDependencies} for a daemon that reads its target's plan again and again: a file
+ *  whose content an earlier load parsed is answered from that parse, as {@link loadPlan} does. The plan and every refusal
+ *  are the same. */
+export function reloadPlanKeepingUnseenDependencies(path: string, keepsUnseenDependency: KeepsUnseenDependency): Plan {
+  return readMergedPlanReusingParses(path, defaultIntegrityIO, join(dirname(path), "tasks.d"), keepsUnseenDependency);
 }
 
 /** W1-T13669 — {@link loadPlan} that reuses `cache`'s parse of each file whose content is unchanged. */
@@ -1328,6 +1343,8 @@ type CachedPlanBlob = {
   tasks: Task[];
   duplicates: string[];
   error?: { prefix: "yaml" | "task" | "plain"; message: string };
+  /** The first task whose depends_on is no list of task ids, which only {@link reloadPlanKeepingUnseenDependencies} refuses. */
+  malformedDependency?: string;
 };
 
 /** One path's current pin only. A merge replaces the entries after validation succeeds. */
@@ -1357,12 +1374,13 @@ function cachedBlobParser(
     if (entry?.hash !== hash && acrossRefs) entry = cache.retained.get(hash);
     if (entry?.hash === hash) {
       counts.reusedBlobs++;
-      if (entry.label !== label) entry = { ...entry, label, tasks: entry.tasks.map((task) => ({ ...task, sourcePath: label })) };
+      if (entry.label !== label) entry = { ...entry, label, tasks: entry.tasks.map((task) => markInvalidExpedite({ ...task, sourcePath: label }, task.expedite_invalid)) };
     } else {
       counts.parsedBlobs++;
       entry = { hash, label, tasks: [], duplicates: [] };
       try {
         entry.tasks = parse(text, label, onDuplicate && ((id) => entry!.duplicates.push(id)));
+        entry.malformedDependency = entry.tasks.find((task) => tasksWithMalformedDependency.has(task))?.id;
       } catch (err) {
         if (!(err instanceof PlanError)) throw err;
         // Strip only the diagnostic's generated prefix, never occurrences in the author's YAML.

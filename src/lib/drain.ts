@@ -13,7 +13,7 @@ import { headroomExhausted, UNREADABLE_DEGRADED_LIMIT } from "./headroom.js";
 import type { UsageSnapshot } from "./headroom.js";
 import { expeditePastWipInFlight, EXPEDITE_PAST_WIP, EXPEDITE_PAST_WIP_SETTLED, queueGovernorDeferralFields, type CostGovernorResult, type MemoryGovernorResult, type QueueGovernorResult } from "./sweep.js";
 import { checkDispatchGovernors, checkNewBuildReservation, consultMemoryReads, governorDeferPayload, newBuildReservationPayload, type DispatchGovernorDeps, type DispatchGovernorVerdict, type MemoryReadHold, type MemoryReadTracker, type NewBuildReservationVerdict } from "./dispatch-governor.js";
-import { loadPlanKeepingUnseenDependencies, loadPlanQuarantiningDuplicates, unmetDependencies, unmetTaskPrecondition, type KeepsUnseenDependency, type Plan, type Task, type TaskPreconditionOptions, type UnmetTaskPrecondition } from "./plan.js";
+import { loadPlanQuarantiningDuplicates, reloadPlanKeepingUnseenDependencies, unmetDependencies, unmetTaskPrecondition, type KeepsUnseenDependency, type Plan, type Task, type TaskPreconditionOptions, type UnmetTaskPrecondition } from "./plan.js";
 import { createPlanRevisionStore, type PlanRevisionStore } from "./plan-revision-store.js";
 import {
   NO_OBSERVED_SCOPE,
@@ -824,7 +824,7 @@ export function targetPlanRevisionStore(foreignTargetRepo: string | undefined): 
 /** W1-T14712 — a foreign target's plan reload: loadPlan's strict read, keeping another repository's unseen dependency
  *  as its boot read does, so a changed ops catalog reloads instead of failing every reload. */
 export function loadTargetPlanForReload(path: string, targetRepo: string): Plan {
-  return loadPlanKeepingUnseenDependencies(path, keepsForeignTaskUnseenDependency(targetRepo));
+  return reloadPlanKeepingUnseenDependencies(path, keepsForeignTaskUnseenDependency(targetRepo));
 }
 
 /** W1-T14575 — true only when stat answers ENOENT for BOTH the monolith and its sibling `tasks.d`: the shape of a
