@@ -952,7 +952,6 @@ import { assertProposedPlanLoads,
   stampTriagedIncidentFixes,
   buildGrillEscalation,
   decideTriage,
-  resolveReplyParent,
   diffCitesFeedback,
   missingFeedbackMessage,
   nonPlanFilesInDiff,
@@ -10316,15 +10315,15 @@ function consoleParityPrOpenGuard(opts: NonNullable<Parameters<typeof runTaskFro
     return { options: opts, host };
   }
 
-  const gate = opts.preopenGate ?? ((cwd: string) => {
+  const gate = opts.preopenGate ?? ((cwd: string, signal?: AbortSignal) => {
     const stateDir = dirname(ledgerPathFor(opts.config ?? loadConfig()));
-    return runPreopenGate(cwd, { history: { stateDir, readRows: () => readPreopenGateRows(stateDir) } });
+    return runPreopenGate(cwd, { history: { stateDir, readRows: () => readPreopenGateRows(stateDir) }, signal });
   });
   let parityRefusal: { cwd: string; detail: string } | undefined;
   const options: typeof opts = {
     ...opts,
-    preopenGate: async cwd => {
-      const result = await gate(cwd);
+    preopenGate: async (cwd, signal) => {
+      const result = await gate(cwd, signal);
       const detail = result.kind === "fail" && result.failedSteps.includes("ci-checks:console-parity")
         ? result.failedDetail?.["ci-checks:console-parity"] : undefined;
       parityRefusal = detail && /^UNMAPPED — neither a console route nor a CLI_ONLY reason /m.test(detail)
@@ -21053,7 +21052,7 @@ function readRetroTriggerLedger(config: Config): string {
 export const RETRO_TRIGGER_RUN_SLICE: EscalationTriageSlice = { holder: "run-task.retro-trigger-runs", steps: RETRO_TRIGGER_RUN_STEPS, version: "1" };
 export const AUTO_TRIAGE_REFUSAL_SLICE: EscalationTriageSlice = {
   holder: "run-task.auto-triage-refusals",
-  steps: [TRIAGE_COMMIT_REFUSED_STEP, TRIAGE_REFUSAL_CLEARED_STEP, ...AUTO_TRIAGE_FAILURE_STEPS], version: "4",
+  steps: [TRIAGE_COMMIT_REFUSED_STEP, TRIAGE_REFUSAL_CLEARED_STEP, ...AUTO_TRIAGE_FAILURE_STEPS], version: "3",
 };
 
 let retroTriggerRunReader: EscalationTriageHistoryReader | undefined;
@@ -35171,19 +35170,6 @@ async function landTriageStatusOutcome(i: {
   return 0;
 }
 
-/** W1-T17653: the core repository's name for a triage lane in any other repository; undefined for a core lane, whose
- *  own root is that catalog. An unreadable install origin stays a function that throws, so the catalog reads unreadable. */
-function coreFeedbackSibling(owner: string, repo: string): (() => string) | undefined {
-  const name = (at: { owner: string; repo: string }): string => `${at.owner}/${at.repo}`;
-  const core = (): string => name(resolveOwnerRepoAt(PUBLIC_CHECKOUT));
-  try {
-    return core().toLowerCase() === name({ owner, repo }).toLowerCase() ? undefined : core;
-  } catch (error) {
-    void error; // The same read throws again inside the catalog read, which records it as the unreadable reason.
-    return core;
-  }
-}
-
 async function triageCommandLocked(
   rest: string[],
   opts: { spawn?: typeof spawnWorker; config?: Config; overlap?: OverlapWarningDeps; lintPlanForReviewFn?: typeof lintPlanForReview } = {},
@@ -35357,29 +35343,6 @@ async function triageCommandLocked(
       say(`REFUSED — ${triageClaim.reason}`);
       removeLane();
       return 2;
-    }
-
-    // W1-T17653: a reply whose parent this lane's worker cannot see is settled here, before any id is minted or worker
-    // spawned. OBSERVED 2026-12-21: 34 ops answers to core incidents were grilled AMBIGUOUS, and each answer grilled again.
-    if (publication === undefined) {
-      const replyParent = await resolveReplyParent(entryRoot, entry, coreFeedbackSibling(owner, repo));
-      if (replyParent.action === "defer") {
-        log(replyParent.step, { feedback_id: feedbackId, parent: replyParent.parent, reason: replyParent.reason });
-        say(`feedback#${feedbackId} answers feedback#${replyParent.parent}, but ${replyParent.reason}; left for a later pass`);
-        triageEnding = "reply parent unreadable";
-        removeLane();
-        return 1;
-      }
-      if (replyParent.action === "settle") {
-        log(replyParent.step, { feedback_id: feedbackId, parent: replyParent.parent, catalog: replyParent.catalog ?? null,
-          detail: replyParent.decision.detail });
-        triageEnding = `reply settled: ${replyParent.step}`;
-        const landed = await landTriageStatusOutcome({ worktreePath: entryRoot, repoDir, feedbackId, entry, decision: replyParent.decision,
-          grillIssueUrl: undefined, repository: `${owner}/${repo}`, threadStorePath: inboxThreadStorePath(config.root),
-          stateRoot: join(config.root, "state"), log, say });
-        if (view !== undefined) removeLane();
-        return landed;
-      }
     }
 
     // Both first publication and recovery converge on the unchanged gate below. Recovery must
@@ -43553,7 +43516,7 @@ const COMMANDS: readonly CommandSpec[] = [
     name: "field-trials",
     syntax: "rmd field-trials [--source <label>=<owner/repo>]... [--ledger <label>=<state-dir>]... [--out-dir <dir>] [--consent <file>] [--case-files <file>] [--max-pages <n>] [--offline] [--revoke <release-id>] [--field-note <out> [--site-registry <file>]] [--json] [--refresh-step <name>=<exit-code|skipped>]... [--refresh-script-blob <sha1>] [--refresh-record-only]",
     summary: "Join the ledger union and GitHub history into observational field-trials aggregates.",
-    detail: "W1-T4574: one operator-invoked, resumable snapshot pass. For each source repository (default config.fleetRepos as core, site and console; only core's ledger is on this host unless --ledger names another) it reads the audited three-form ledger union and GitHub pull requests, main commits, deployments and per-PR reviews, commits and first-commit check runs until the pass's work is done, waiting out the installation rate limit and checkpointing as it goes (W1-T14778; --max-pages is an optional operator override with no built-in maximum); an interrupted sweep resumes from its stored page and only a completed sweep advances its watermark. PRs link to plan tasks by the trailer, branch and ledger credit paths separately; unmatched and ambiguous links are counted. It derives five observational families by source, week and task class: model adoption (requested, selected and served models apart; source merge, runtime boot and first exposure apart), the automation funnel with missing-join and human-touch counts per stage, PR repair and correctness signals with an unknown bucket, flow and recovery times with open work censored (Kaplan-Meier) and DORA commit-to-deploy lead time, and learning-loop yield. A merge is never a deployment and a green check is never correctness. The snapshot is private under --out-dir (default <root>/state/field-trials). With --consent it writes a dated, pseudonymised candidate release that withholds small cells and is refused if any private join key appears; --revoke withdraws one. W1-T10831: --field-note <out> reads the latest private snapshot without refreshing it and writes a candidate-unreviewed envelope for the site's model-field-note-v1 importer: rows per selected model and task class over whole UTC days from the end of the last exported window, under the site's own disclosure rule and row limit, from sources with a live --consent receipt that are active aggregate-public in the pinned site registry (--site-registry names a newer revision); it never stamps a review. A failed refresh keeps the last known good release. W1-T10830: --refresh-step carries routing-review, case-files and snapshot exit states; --refresh-script-blob identifies the running collector. Refresh metadata appends one field-trials.refresh outcome through recordFieldTrialsRefresh; --refresh-record-only records a failed snapshot without rebuilding it. Consecutive step failures raise deduplicated alerts and recovery resolves them. W1-T10832: after a good refresh pass with --consent and online, it exports the field-note candidate and runs the site's own --daily-stage importer in a fresh checkout of craigoley/remudero-site main; on staged, once a token scoped to the site proves the App installation holds Contents and Pull requests write (else site-grant-missing names the grant), it keeps ONE ready import PR open on branch field-trials/daily-field-note over REST (opened, or updated in place), on unchanged or refused it opens nothing, and every outcome is carried in the field-trials.refresh row. Core never stamps reviewedBy or reviewedAt and never arms, approves or merges, and the sweep holds every field-trials/ head for its owner: the owner's merge is the review. It gates no PR, changes no routing and spends nothing.",
+    detail: "W1-T4574: one operator-invoked, resumable snapshot pass. For each source repository (default config.fleetRepos as core, site and console; only core's ledger is on this host unless --ledger names another) it reads the audited three-form ledger union and GitHub pull requests, main commits, deployments and per-PR reviews, commits and first-commit check runs until the pass's work is done, waiting out the installation rate limit and checkpointing as it goes (W1-T14778; --max-pages is an optional operator override with no built-in maximum); an interrupted sweep resumes from its stored page and only a completed sweep advances its watermark. PRs link to plan tasks by the trailer, branch and ledger credit paths separately; unmatched and ambiguous links are counted. It derives five observational families by source, week and task class: model adoption (requested, selected and served models apart; source merge, runtime boot and first exposure apart), the automation funnel with missing-join and human-touch counts per stage, PR repair and correctness signals with an unknown bucket, flow and recovery times with open work censored (Kaplan-Meier) and DORA commit-to-deploy lead time, and learning-loop yield. A merge is never a deployment and a green check is never correctness. The snapshot is private under --out-dir (default <root>/state/field-trials). With --consent it writes a dated, pseudonymised candidate release that withholds small cells and is refused if any private join key appears; --revoke withdraws one. W1-T10831: --field-note <out> reads the latest private snapshot without refreshing it and writes a candidate-unreviewed envelope for the site's model-field-note-v1 importer: rows per selected model and task class over whole UTC days from the end of the last exported window, under the site's own disclosure rule and row limit, from sources with a live --consent receipt that are active aggregate-public in the pinned site registry (--site-registry names a newer revision); it never stamps a review. A failed refresh keeps the last known good release. W1-T10830: --refresh-step carries routing-review, case-files and snapshot exit states; --refresh-script-blob identifies the running collector. Refresh metadata appends one field-trials.refresh outcome through recordFieldTrialsRefresh; --refresh-record-only records a failed snapshot without rebuilding it. Consecutive step failures raise deduplicated alerts and recovery resolves them. W1-T10832: after a good refresh pass with --consent and online, it exports the field-note candidate and runs the site's own --daily-stage importer in a fresh checkout of craigoley/remudero-site main; on staged, once a token scoped to the site proves the App installation holds Contents and Pull requests write (else site-grant-missing names the grant), it keeps ONE ready import PR open over REST, on branch consented-field-trials-data/daily when every staged file is a kind of data the owner approved for standing publication, else on field-trials/daily-field-note (opened, or updated in place), on unchanged or refused it opens nothing, and every outcome is carried in the field-trials.refresh row. Core never stamps reviewedBy or reviewedAt and never arms, approves or merges, and the sweep holds every field-trials/ head for its owner's merge, while the fleet merges the approved-data branch once its checks and review pass. It gates no PR, changes no routing and spends nothing.",
   },
   {
     name: "ci-failures",
