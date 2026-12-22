@@ -7,8 +7,6 @@ import { acquireTestSlotAsync, lowPriorityCommand, startTestSlotHeartbeat, testS
 import { hostWorktreeGitAsync } from "./worktree-git.js";
 import { killProcessGroup } from "./worker-containment.js";
 import { fixedClock } from "./clock.js";
-// @ts-expect-error a plain .mjs script with no declaration file, as src/run-task.ts imports it.
-import { DEFAULT_MANIFEST_RELATIVE_PATH, loadManifest, medianMeasuredDurationMs, weightedDurationMs } from "../../scripts/test-tier-manifest.mjs";
 
 /** True only when a `ps` scan reads and lists group `pgid` with every row a zombie (`stat` starting `Z`). */
 export function groupHoldsOnlyZombies(pgid: number, listFn: () => string = () => execFileSync("ps", ["-eo", "pid=,pgid=,stat="], { encoding: "utf8" })): boolean {
@@ -86,7 +84,10 @@ const RETRO_BATCH_SHARE = 2 / 3;
 interface PricedSuite { suite: string; priceMs: number }
 
 /** The suites, cheapest first, `runFirst` ahead of the rest. `undefined` when no price list is readable. */
-function pricedSuites(worktreePath: string, suites: readonly string[], runFirst: readonly string[]): PricedSuite[] | undefined {
+async function pricedSuites(worktreePath: string, suites: readonly string[], runFirst: readonly string[]): Promise<PricedSuite[] | undefined> {
+  // Loaded here, not at the top: this module's importers also run where only `src/` is present.
+  // @ts-expect-error a plain .mjs script with no declaration file, as src/run-task.ts imports it.
+  const { DEFAULT_MANIFEST_RELATIVE_PATH, loadManifest, medianMeasuredDurationMs, weightedDurationMs } = await import("../../scripts/test-tier-manifest.mjs");
   let manifest: unknown;
   try {
     manifest = loadManifest(join(worktreePath, DEFAULT_MANIFEST_RELATIVE_PATH));
@@ -741,7 +742,7 @@ async function runAttempt(
       return run(child.file, child.args, { ...options, totalBackstopMs, env: { ...options.env, ...slot.childEnvironment },
         ...(signal ? { signal } : {}) });
     };
-    let waiting = pricedSuites(worktreePath, enumeration.suites, runFirst);
+    let waiting = await pricedSuites(worktreePath, enumeration.suites, runFirst);
     if (waiting === undefined) {
       batches.count = 1;
       batches.lastBatch = enumeration.suites;
