@@ -322,20 +322,16 @@ function passesAtSite(root: string, site: BuildInfoSite, partBytes?: number): Pr
   const scratch = site.where === "worktree" && existsSync(tsc) ? mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}typecheck-parts-`)) : undefined;
   const dir = site.where === "git-dir" && existsSync(tsc) ? dirname(site.buildInfo) : scratch;
   const release = (): void => { if (scratch !== undefined) rmSync(scratch, { recursive: true, force: true }); };
-  try {
-    const parts = dir === undefined ? undefined
-      : planTypecheckParts(root, { file: tsc, args: [] }, "tsconfig.json", dir, { ...process.env, RMD_TSC_ENTRY: "1" }, partBytes);
-    const prepared = (parts ?? [undefined]).map((part) => prepareAtSite(root, site, part));
-    const version = installedTypescriptVersion(root);
-    return {
-      passes: prepared.map(({ args, buildInfo }) => ({ args, buildInfo })), where: site.where,
-      seed: (prepared.find(({ seed }) => seed !== "kept" && seed !== "seeded") ?? prepared[0]!).seed,
-      warm: prepared.every(({ buildInfo }) => hasUsableTypecheckBuildInfo(buildInfo, version)), release,
-    };
-  } catch (error) {
-    release();
-    throw error;
-  }
+  // Each step below answers a failure with a value, never a throw, so `release` always reaches the caller.
+  const parts = dir === undefined ? undefined
+    : planTypecheckParts(root, { file: tsc, args: [] }, "tsconfig.json", dir, { ...process.env, RMD_TSC_ENTRY: "1" }, partBytes);
+  const prepared = (parts ?? [undefined]).map((part) => prepareAtSite(root, site, part));
+  const version = installedTypescriptVersion(root);
+  return {
+    passes: prepared.map(({ args, buildInfo }) => ({ args, buildInfo })), where: site.where,
+    seed: (prepared.find(({ seed }) => seed !== "kept" && seed !== "seeded") ?? prepared[0]!).seed,
+    warm: prepared.every(({ buildInfo }) => hasUsableTypecheckBuildInfo(buildInfo, version)), release,
+  };
 }
 
 /** Run the incremental full typecheck of the checkout at `root`, warm or cold, inside an admission sized by its peak. */
