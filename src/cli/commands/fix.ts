@@ -87,7 +87,7 @@ import { recognizeChangesetClaims, acceptanceAuthorTimeCheck, acceptanceBlockReg
 import { repairedProofsAreSafeToPush, diagnoseUnrunnableProofs, renderBodyDefects } from "../../lib/body-repair.js";
 import { recordHeadProviderAfterPush } from "../../lib/review-provider-provenance.js";
 import { ghRequiredStatusCheckContexts, readLedgerLines, taskIdFromRunBranch } from "../../lib/status.js";
-import { withCodeqlAlertEvidence, CODE_SCANNING_FALSE_POSITIVE_STEP, DEFAULT_SWEEP_POLICY, decideRedBaseRefresh, isCiHarnessPath, actionableGateFailuresFromReasons, dispatchFixSpent, fixRoundNotRunReason, checksStateFromRollup, earlyRedEvidenceRollup, checksPendingSinceFromRollup, deriveDisposition, fixRoundTally, refusalRecurredAfterRuling, repeatedFixRefusalReason, buildFixProgressInput, flakeClaimsForHead, isBlockedCi, renderClarificationQuestion, redQualityGateNames, stillRedRequiredNames, terminalStateReason, type ActionableGateFailure, type CiFailure, type RedBaseRefreshFacts, type LiveStateResult, type OpenPrView, type RollupCheckEntry, type ProofDiscriminationEvidence, type SweepDeps, type SweepPolicy, proofDiscriminationEvidenceFromCriteria, REGENERABLE_ARTIFACT_GENERATORS, ADDITIVE_REGISTRATION_SURFACES, type RegistrationChange, hasCapturedMergeConflictEvidence, clearedConflictEscalationCause, withPrAddedVerbs, isVerbRegistrationPath, ownVerbRegistrationPaths, VERB_REGISTRATION_PATHS, COMMAND_REGISTRY, commandVerbsAddedByDiff } from "../../lib/sweep.js";
+import { withCodeqlAlertEvidence, CODE_SCANNING_FALSE_POSITIVE_STEP, DEFAULT_SWEEP_POLICY, decideRedBaseRefresh, isCiHarnessPath, actionableGateFailuresFromReasons, dispatchFixSpent, fixRoundNotRunReason, checksStateFromRollup, earlyRedEvidenceRollup, checksPendingSinceFromRollup, deriveDisposition, fixRoundTally, refusalRecurredAfterRuling, refusedTwiceOverride, repeatedFixRefusalReason, buildFixProgressInput, flakeClaimsForHead, isBlockedCi, renderClarificationQuestion, redQualityGateNames, stillRedRequiredNames, terminalStateReason, type ActionableGateFailure, type CiFailure, type RedBaseRefreshFacts, type LiveStateResult, type OpenPrView, type RollupCheckEntry, type ProofDiscriminationEvidence, type SweepDeps, type SweepPolicy, proofDiscriminationEvidenceFromCriteria, REGENERABLE_ARTIFACT_GENERATORS, ADDITIVE_REGISTRATION_SURFACES, type RegistrationChange, hasCapturedMergeConflictEvidence, clearedConflictEscalationCause, withPrAddedVerbs, isVerbRegistrationPath, ownVerbRegistrationPaths, VERB_REGISTRATION_PATHS, COMMAND_REGISTRY, commandVerbsAddedByDiff } from "../../lib/sweep.js";
 import { forcedRefreshFields, REFRESH_DECIDED_STEP } from "../../lib/refresh-value.js";
 import { detectReviewFalseBlock, detectCiLogVerdictUnchanged, shouldSelfHealNothingChanged } from "../../lib/fix-rung-classify.js";
 import { censusRefusalRepairable, censusRetryLines } from "../../lib/fix-census-retry.js";
@@ -3041,6 +3041,17 @@ function changeRefusalInstruction(reason: string): string | undefined {
 
 const TEST_DELETION = "fix-round-test-deletion:";
 
+/** W1-T17531: the hard constraint of the one round admitted past a recurred refusal, built from the newest refusal row. */
+function refusedTwiceConstraint(refusal: Record<string, unknown>): string {
+  const head = String(refusal.head_sha);
+  const file = typeof refusal.file === "string" ? refusal.file : undefined;
+  const title = typeof refusal.test_title === "string" ? refusal.test_title : undefined;
+  return `HARD CONSTRAINT — rounds at this head were refused twice for: ${String(refusal.reason)}` +
+    (file ? `\nRefused file: ${file}` : "") + (title ? `\nRefused test: "${title}"` : "") +
+    `\nThe original text is at ${head}: git show ${head}:${file ?? "<the file named above>"}` +
+    "\nEdit no existing assertion it names; take the approach above instead.";
+}
+
 /** INVARIANT a-round-never-deletes-a-test-unasked: each test file removed by the round needs a review reference. */
 async function readTestDeletionRefusal(
   worktree: string, base: string, head: "HEAD" | undefined, review: FixEvidence["review"], say: (line: string) => void,
@@ -3497,7 +3508,10 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
   let progressRoundReason: string | undefined;
   let pendingReproduction: { reviewedHead: string; decision: FixReproductionDecision;
     criteria: Awaited<ReturnType<typeof reproductionCriteria>> } | undefined;
+  // W1-T17531: the one round admitted past a recurred refusal at a head, and the refusal row it must not repeat.
+  let refusedTwiceRound: { refusal: Record<string, unknown> } | undefined;
   const progressConstraint = () => [opts.constraint, progressApproach && `Progress judge approach: ${progressApproach}`,
+    refusedTwiceRound && refusedTwiceConstraint(refusedTwiceRound.refusal),
     opts.failedApproaches?.length ? `Approaches that did not work (earlier rounds on this criterion):\n${opts.failedApproaches.map(a => `- ${a}`).join("\n")}` : undefined,
     needsDesignNote,
     scopeCorrection?.note,
@@ -4860,11 +4874,18 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     // W1-T17466: this run's newest round was refused for a reason an earlier round at this head was refused for, and
     // the progress judge ruled between them. Another round would meet the same refusal, so the run stands down.
     const refusalHead = currentMergeConflict !== undefined ? currentPinnedSha ?? review.headSha : review.headSha;
+    refusedTwiceRound = undefined;
     if (roundRows.some(row => row.step === "fix.commit_refused" && row.head_sha === refusalHead)) {
-      const recurred = refusalRecurredAfterRuling([...loopLedgerRows.filter(row => !roundRows.some(local => row.step === local.step &&
-        row.round_id === local.round_id && row.head_sha === local.head_sha && row.strike === local.strike)), ...roundRows],
-      opts.taskId, prNumber, refusalHead);
-      if (recurred !== undefined) {
+      const rows = [...loopLedgerRows.filter(row => !roundRows.some(local => row.step === local.step &&
+        row.round_id === local.round_id && row.head_sha === local.head_sha && row.strike === local.strike)), ...roundRows];
+      const recurred = refusalRecurredAfterRuling(rows, opts.taskId, prNumber, refusalHead);
+      // W1-T17531: the judge has just named an approach no round at this head was briefed with: one more round, once.
+      const override = recurred === undefined ? undefined : refusedTwiceOverride(rows, opts.taskId, prNumber, refusalHead);
+      if (override !== undefined) {
+        refusedTwiceRound = { refusal: override.refusal };
+        progressApproach = override.approach;
+        deps.say(`fix rung: refusal recurred at ${refusalHead}, the judge named a new approach — one more round: ${opts.prUrl}`);
+      } else if (recurred !== undefined) {
         const reason = repeatedFixRefusalReason(recurred);
         deps.log("fix.stood_down", { site: "rung.refused_twice", pr_number: prNumber, head_sha: refusalHead, reason });
         deps.say(`fix rung: standing down — ${reason}: ${opts.prUrl}`);
@@ -7034,6 +7055,9 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         ...roundDiffEvidence,
         // W1-T1219: the spawn's own elapsed milliseconds — see spawnFixWorkerBounded's own doc.
         elapsed_ms: spawnElapsedMs,
+        // W1-T17531: the approach this round was briefed with, and whether it was the round admitted past a recurred refusal.
+        ...(progressApproach ? { progress_approach: progressApproach } : {}),
+        ...(refusedTwiceRound ? { refused_twice_override: true } : {}),
         // The ci-friction gardener prices a ci-log round against each check and failing test.
         // W1-T9057: plus the failing titles, a bounded excerpt and where the tail came from, so the filing
         // the gardener drafts can show the rounds it priced instead of "(none recorded)".
