@@ -330,6 +330,23 @@ export function operatorReviewArgs(rest: string[]): string[] {
 }
 
 export const REVIEW_EXIT_CAUSE_FLAG = "--exit-cause-file";
+/** W1-T17843: the file beside the exit cause where a fresh-tree review child writes its current phase, one whole line at a time. */
+export const reviewPhaseFileFor = (exitCauseFile: string): string => `${exitCauseFile}.phase`;
+
+/** W1-T17843: a fresh-tree child has no observer in its own process, so its phases go to its parent's file. No flag, no writer. */
+function reviewPhaseFileWriter(rest: string[]): ((phase: string) => void) | undefined {
+  const exitCauseFile = flagValue(rest, REVIEW_EXIT_CAUSE_FLAG);
+  if (exitCauseFile === undefined) return undefined;
+  return (phase) => {
+    try {
+      writeFileSync(reviewPhaseFileFor(exitCauseFile), `${phase}\n`);
+    } catch (e) {
+      // The parent keeps the last phase it read, which holds the slot until this process ends, as before.
+      console.error(`rmd review: phase ${phase} was not written: ${String((e as Error)?.message ?? e)}`);
+    }
+  };
+}
+
 const REVIEW_EXIT_STEPS = ["view", "setup", "materialize", "review", "publish"] as const;
 export const REVIEW_EXIT_CAUSES = [
   "repo-unresolvable", "closed-before-review", "subject-refused", "task-narrative-unavailable",
@@ -4358,6 +4375,8 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
     if (error !== undefined) startPhases[`${name}_error`] = error instanceof Error ? error.constructor.name : typeof error;
   };
   deps = { ...reviewOptionsFromFlags(host, rest), ...deps };
+  const phaseFileWriter = deps.onPhase === undefined ? reviewPhaseFileWriter(rest) : undefined;
+  if (phaseFileWriter !== undefined) deps = { ...deps, onPhase: phaseFileWriter };
   const {
     fetchView,
     loadConfig: loadConfigDep,
