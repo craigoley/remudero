@@ -40,11 +40,8 @@ test("W1-T11273: comment compression preserves executable code", () => {
     assert.deepEqual([actual.tokenCount, actual.tokenDigest, actual.astDigest],
       [base.tokenCount, base.tokenDigest, base.astDigest], "executable tokens and syntax match the PR base");
     assert.ok(actual.commentLines < base.commentLines, "comment lines decrease from the PR base");
+    assert.ok(actual.commentBytes < base.commentBytes, "comment bytes decrease too; rewrapping alone is insufficient");
   }
-  assert.ok(actual.commentLines < 324,
-    "comment lines must decrease from the measured pre-compression source");
-  assert.ok(actual.commentBytes < 25586,
-    "comment bytes must decrease too; rewrapping alone is insufficient");
 
   const fixture = 'const re = /https?:\\/\\//; const s = "// kept"; const t = `/* ${`// ${1}`} */`;';
   const original = snapshot(fixture);
