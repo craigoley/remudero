@@ -2916,16 +2916,49 @@ export function stagedTaskFileOrigins(stateRoot: string): Array<{ relPath: strin
   return held;
 }
 
+/** The record a parked-PR rebuild files, or undefined for any other task file. */
+function rebuildRecordOf(text: string): { rationale: string; needs_input?: { source_pr?: unknown; asked_at?: unknown } } | undefined {
+  if (!/^\s*rationale:/m.test(text) || !text.includes("REBUILD of ")) return undefined;
+  const records = parseDocument(text).toJSON() as unknown;
+  const record = (Array.isArray(records) ? records[0] : undefined) as { rationale?: unknown } | undefined;
+  return typeof record?.rationale === "string" && record.rationale.startsWith("REBUILD of ") ? record as { rationale: string } : undefined;
+}
+
 /**
  * W1-T17803: the pull request a held rebuild was filed to replace, from the record the parked-PR remedy writes. A held
  * follow-up names a pull request too, but it carries the criteria that pull request left out, so its merge answers nothing.
  */
 export function rebuiltPrOfTaskFileText(text: string): string | undefined {
-  if (!/^\s*rationale:/m.test(text) || !text.includes("REBUILD of ")) return undefined;
-  const records = parseDocument(text).toJSON() as unknown;
-  const record = (Array.isArray(records) ? records[0] : undefined) as { rationale?: unknown; needs_input?: { source_pr?: unknown } } | undefined;
-  const source = record?.needs_input?.source_pr;
-  return typeof source === "string" && typeof record?.rationale === "string" && record.rationale.startsWith("REBUILD of ") ? source : undefined;
+  const source = rebuildRecordOf(text)?.needs_input?.source_pr;
+  return typeof source === "string" ? source : undefined;
+}
+
+/** W1-T17875: a task whose merge after `sinceMs` leaves a queued task file with nothing to ask. */
+export interface TaskFileSubject { taskId: string; sinceMs: number }
+
+function subjectOf(taskId: string | undefined, since: unknown): TaskFileSubject | undefined {
+  const sinceMs = typeof since === "string" ? Date.parse(since) : NaN;
+  return taskId === undefined || !/^[A-Z][A-Z0-9]*-T\d+[A-Za-z]?$/.test(taskId) || Number.isNaN(sinceMs) ? undefined : { taskId, sinceMs };
+}
+
+/** W1-T17875: the task a held rebuild rebuilds, and when it was filed. A rebuild of a plan filing names no task. */
+export function rebuiltTaskOfTaskFileText(text: string): TaskFileSubject | undefined {
+  const record = rebuildRecordOf(text);
+  return subjectOf(/^REBUILD of (?!the plan filing )([^,\s]+),/.exec(record?.rationale ?? "")?.[1], record?.needs_input?.asked_at);
+}
+
+/**
+ * W1-T17875: the task whose refusal the staged edit records, and when the newest note was written. Undefined when the edit
+ * changes anything but comments, or when its new notes name more than one task: such an edit says more than the refusal.
+ */
+export function refusalNotedInTaskFileText(text: string, base: string): TaskFileSubject | undefined {
+  if (!text.includes("refusal-amendment (")) return undefined;
+  const held = new Set(base.split("\n"));
+  const notes = text.split("\n").filter((line) => !held.has(line))
+    .flatMap((line) => [...line.matchAll(/^\s*#.*?refusal-amendment \(([^,\s]+), run .*?, (\d{4}-\d\d-\d\dT[^)\s]+)\):/g)]);
+  if (notes.length === 0 || new Set(notes.map((note) => note[1])).size > 1) return undefined;
+  if (!isDeepStrictEqual(parseYaml(text), parseYaml(base))) return undefined;
+  return subjectOf(notes[0]![1], notes.map((note) => note[2]!).sort().at(-1));
 }
 
 /** W1-T12222: the `origin:` line of a task file's text, unquoted; empty when it has none. */
@@ -3771,16 +3804,37 @@ function* taskFilesLandingSteps(
     // W1-T17803: a held rebuild whose pull request has merged has nothing left to rebuild, so it leaves the queue, and an
     // open landing pull request that carries it is rebuilt without it. The review does not count as a red check here, so
     // a record only the review refuses would otherwise wait behind its own pull request for good.
-    const answered = new Map<string, string>();
+    // W1-T17875: the same holds when the task itself merged after the file was written, through any pull request. The review
+    // refuses a rebuild of work main holds, so the file would keep the landing pull request red for good.
+    const answered = new Map<string, string>(); // path -> why nothing is left to ask
+    /** The newest commit on main that built `subject` after its file was written. A plan-only commit builds nothing. */
+    const builtSince = function* (subject: TaskFileSubject): Generator<LandingAsk, string | undefined, AskReply> {
+      const newest = (yield* net.git(["log", "-1", "--format=%H %cI", "-E", `--grep=^Remudero-Task:[[:space:]]*${subject.taskId}[[:space:]]*$`,
+        yield* freshMain(), "--", ".", ":(exclude)plan"])).trim();
+      const [sha, at] = newest.split(" ");
+      return at !== undefined && Date.parse(at) > subject.sinceMs ? sha : undefined;
+    };
     for (const file of staged) {
-      const source = file.baseBlob === null ? rebuiltPrOfTaskFileText(readFileSync(file.abs, "utf8")) : undefined;
-      if (source === undefined) continue;
+      const text = readFileSync(file.abs, "utf8");
+      const source = file.baseBlob === null ? rebuiltPrOfTaskFileText(text) : undefined;
+      let reading = source === undefined ? "the task it asks about" : `the pull request it rebuilds, ${source},`;
       try {
-        const { state } = JSON.parse(yield* net.gh(["pr", "view", source, "--json", "state"])) as { state: string };
-        if (state === "MERGED") answered.set(file.relPath, source);
+        if (source !== undefined) {
+          const { state } = JSON.parse(yield* net.gh(["pr", "view", source, "--json", "state"])) as { state: string };
+          if (state === "MERGED") {
+            answered.set(file.relPath, `the pull request it rebuilds, ${source}, has merged, so nothing is left to rebuild`);
+            continue;
+          }
+        }
+        const subject = file.baseBlob === null ? rebuiltTaskOfTaskFileText(text)
+          : text.includes("refusal-amendment (") ? refusalNotedInTaskFileText(text, yield* net.git(["cat-file", "blob", file.baseBlob])) : undefined;
+        if (subject === undefined) continue;
+        reading = `whether ${subject.taskId} has merged`;
+        const sha = yield* builtSince(subject);
+        if (sha !== undefined) answered.set(file.relPath, `${subject.taskId} has merged since this file was written (${sha}), so nothing is left to ask`);
       } catch (e) {
-        // Not rethrown: a pull request that cannot be read is not known to have merged, so its rebuild stays queued.
-        const unread = { branch: kind.branch, reason: `the pull request it rebuilds, ${source}, cannot be read: ${String((e as Error)?.message ?? e)}`, files: [file.relPath] };
+        // Not rethrown: work that cannot be read is not known to have merged, so its file stays queued.
+        const unread = { branch: kind.branch, reason: `${reading} cannot be read: ${String((e as Error)?.message ?? e)}`, files: [file.relPath] };
         if (landingWaitChanged(stateRoot, `${kind.branch}#source_pr_unread:${file.relPath}`, unread)) opts.log?.("task_files_landing.waiting", unread);
       }
     }
@@ -3866,9 +3920,9 @@ function* taskFilesLandingSteps(
         rmSync(`${file.abs}${TASK_FILE_META_SUFFIX}`, { force: true });
         continue; // main holds the edit: it landed
       }
-      const source = answered.get(file.relPath);
-      if (source !== undefined) {
-        yield* setAside(file, { reason: `the pull request it rebuilds, ${source}, has merged, so nothing is left to rebuild` }, mainBlob);
+      const answer = answered.get(file.relPath);
+      if (answer !== undefined) {
+        yield* setAside(file, { reason: answer }, mainBlob);
         continue;
       }
       // W1-T13210: the pull request a rebuild replaces is open, so its own files are never read as closed.

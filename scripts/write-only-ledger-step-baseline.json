@@ -485,7 +485,6 @@
     "host_resource.projected",
     "host_resource.recovered",
     "host_resource.sampled",
-    "host_resource.state_backup_failed",
     "host_resource.state_backup_recovered",
     "implement.checkpoint_branch_recreated",
     "implement.checkpoint_judged",
@@ -576,7 +575,6 @@
     "ledger.rotation_deferred",
     "ledger.rotation_headroom",
     "ledger.rotation_sealed",
-    "ledger.rotation_shed",
     "ledger_compaction.check_failed",
     "ledger_compaction.nothing_eligible",
     "ledger_compaction.ran",
@@ -1519,6 +1517,7 @@
     "sweep.review_expedited": "W1-T15195: an audit row for each expedited review admission, recording its reason and share of the live review width.",
     "sweep.superseded_red_refresh": "W1-T14053: an audit row naming a blocked head whose newest required checks passed despite an older failed run, before its one update-branch request; the decision is made from the current rollup and nothing reads this row.",
     "sweep.update_branch.skipped_fix_round": "A diagnostic (W1-T16666): a refresh the sweep chose but held because a live fix round holds that branch, once per pull request and head, naming the round. The sweep acts on fixRoundHoldsBranch itself and refreshes on a later pass once the round ends; the row only lets an operator see why a refresh waited.",
+    "sweep_light.head_contract_refresh.unreadable": "W1-T17738: a diagnostic that the light pass could not read contract-refresh history, with the error for the operator; the affected batch reports the read failure and the next pass retries, so nothing re-reads this row.",
     "target_job.stall_escalated": "W1-T14600: the operator page for a target job the core daemon deferred past its bound; the catalogue's own dedup reads the escalated row",
     "target_job.stalled": "W1-T14600: the operator page for a target job the core daemon deferred past its bound; the catalogue's own dedup reads the escalated row",
     "task_files_landing.gate_findings_unread": "A receipt that the landing held on an unread destination-gate log and escalated once for that head; the once-per-head record is the landing's state file, never this row.",
@@ -1534,6 +1533,7 @@
     "wipetest.child_priority_degraded": "The daemon writes this stderr diagnostic when lowering the wipe-test child priority fails. The child still starts, and no controller reads the warning.",
     "worker.flight_signal.error": "W1-T4049: a diagnostic that a live flight-signal predicate threw; the stream loop carries on, so nothing re-reads the row.",
     "worker.flight_signal.tripped": "W1-T4049: an observe-only mid-run trip of the repetition or error-loop predicate, once per run per predicate; nothing halts or decides on it until its trip precision is measured.",
+    "worker.tool_lineage_shadow": "W1-T11114: one fixed-schema shadow summary per worker closure of bounded tool-error episodes, for the flywheel and retro to price a later remedy; nothing decides on it and no scheduler, retry or policy reads it yet.",
     "worktree.node_modules_skipped": "W1-T15903: an audit row that a product lane's worktree got no node_modules link because its target checkout has none (never core's tree); the worktree on disk is the state, and nothing decides on the row."
   }
 }

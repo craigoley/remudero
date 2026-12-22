@@ -370,9 +370,24 @@ export function proofTargetPaths(task: Task): string[] {
   return out;
 }
 
-/** Criteria text with each declared or proof-target path blanked (plain or escaped): the files: tally counts that file. */
+/** A machine filing's text with its own `origin:` cause key masked out. A filer quotes the key it measured
+ *  (W1-T9042, 2026-10-13: W1-T5984's `own-red:required checks red`), which names an observed symptom, not
+ *  what the record will do. Only a machine record is masked; an operator record is read as written. */
+export function withoutOwnCauseKey(text: string, task: { origin?: string; author_class?: string }): string {
+  const origin = task.origin?.trim() ?? "";
+  if (task.author_class !== "machine" || origin === "") return text;
+  const colon = origin.indexOf(":");
+  const keys = [origin, colon < 0 ? "" : origin.slice(colon + 1).trim()].filter((k) => k !== "");
+  return keys.reduce((t, k) => t.replace(new RegExp(k.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "gi"), "<cause key>"), text);
+}
+
+/** Criteria text with each declared or proof-target path blanked (plain or escaped): the files: tally counts that file.
+ *  A machine record's own cause key is masked first: a red named `no-daemon-loop-path` is a quoted symptom, not a
+ *  daemon concern. The key is quoted without its origin's `#r<n>` rung, and a proof title writes its " in " as " within ". */
 export function sizedCriteriaText(task: Task): string {
-  let text = (task.acceptance ?? []).map((c) => `${c.claim ?? ""} ${c.proof ?? ""}`).join("\n");
+  const criteria = (task.acceptance ?? []).map((c) => `${c.claim ?? ""} ${c.proof ?? ""}`).join("\n");
+  const plainIn = (value: string): string => value.replace(/ within /g, " in ");
+  let text = withoutOwnCauseKey(plainIn(criteria), { ...task, origin: task.origin && plainIn(task.origin).replace(/#r\d+$/, "") });
   const paths = [...new Set([...(task.files ?? []), ...proofTargetPaths(task)])].filter((p) => p.includes("/"));
   for (const path of paths.sort((a, b) => b.length - a.length)) {
     const source = [...path].map((ch) => (/[A-Za-z0-9_-]/.test(ch) ? ch : `\\\\?${ch.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&")}`)).join("");
