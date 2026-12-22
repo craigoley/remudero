@@ -50,16 +50,18 @@ function smoke(root: string, dir: string, over: { lint?: (root: string) => strin
 }
 
 /** The real recycle script against a docker shim. The two smokes are told apart by the module each loads. */
-function recycle(t: TestContext, over: { repo?: string; checkoutAt?: string; workerFails?: boolean; repoOutput?: string; repoExit?: number } = {}) {
+function recycle(t: TestContext, over: { repo?: string; checkoutAt?: string; boundFrom?: string; workerFails?: boolean; repoOutput?: string; repoExit?: number } = {}) {
   const root = tmp(t);
-  for (const dir of ["state", "tmp", "home", "claude", ...(over.checkoutAt ? [over.checkoutAt] : [])]) mkdirSync(join(root, dir), { recursive: true });
+  for (const dir of ["state", "tmp", "home", "claude", ...(over.checkoutAt ? [join(over.checkoutAt, ".git")] : []), ...(over.boundFrom ? [over.boundFrom] : [])]) mkdirSync(join(root, dir), { recursive: true });
   writeFileSync(join(root, "key"), "fixture-key\n", { mode: 0o600 });
   const docker = ghShim([
     { when: ENTRY, stdout: over.repoOutput ?? "INSTANCE-REPO-SMOKE PASS plan: 1 task(s)", exit: over.repoExit ?? 0 },
     { when: "container run", stdout: over.workerFails ? "WORKER-SMOKE FAIL fixture" : "WORKER-SMOKE PASS fixture", exit: over.workerFails ? 1 : 0 },
     { when: "ps -a --filter", stdout: "" },
     { when: "Config.Env", stdout: "GH_TOKEN=fixture-token" },
-    { when: "Mounts", stdout: `${root}\t/home/node/Remudero\ttrue\n${join(root, "claude")}\t/home/node/.claude\ttrue` },
+    { when: "Mounts", stdout: `${root}\t/home/node/Remudero\ttrue\n${join(root, "claude")}\t/home/node/.claude\ttrue`
+      // The scratch disk's own bind over the state mount, as the live build daemons have it.
+      + (over.boundFrom ? `\n${join(root, over.boundFrom)}\t/home/node/Remudero/${over.repo === "remudero" ? "remudero" : "repos"}\ttrue` : "") },
     { when: "Config.Image", stdout: "fixture/remudero:old" },
     { when: "{{.Id}}", stdout: IMAGE },
     { when: "State.Running", stdout: "true" },
@@ -82,7 +84,7 @@ function recycle(t: TestContext, over: { repo?: string; checkoutAt?: string; wor
   const calls = docker.calls();
   const rows = readFileSync(join(root, "state/ledger.ndjson"), "utf8").trim().split("\n").map((line) => JSON.parse(line) as Record<string, unknown>);
   return {
-    status: result.status, output: result.stdout + result.stderr, calls, ended: rows.find((r) => r.step === "recycle.ended"),
+    root, status: result.status, output: result.stdout + result.stderr, calls, ended: rows.find((r) => r.step === "recycle.ended"),
     repoSmokes: calls.filter((c) => c.includes(ENTRY)), workerSmokes: calls.filter((c) => c.includes("workerSmokeMain")),
     replaced: calls.some((c) => c === `stop ${DAEMON}` || c.startsWith("run -d ")), paused: existsSync(join(root, "state/PAUSE")),
   };
@@ -142,20 +144,28 @@ test("W1-T17898 criterion 3: a healthy instance repository passes with one row p
   assert.equal(instanceRepoSmokeMain(root, "product", { config: { get root(): string { throw new Error("no config"); } } as Config, lint: LINT_STUB, print: (line) => { said.push(line); } }), 1);
   assert.match(said.join("\n"), /^INSTANCE-REPO-SMOKE FAIL setup: /);
 
-  // The recycle checks the checkout the daemon serves: repos/<name>, or the boot tree for core.
-  for (const [repo, at] of [["product", "repos/product"], ["remudero", "remudero"]] as const) {
-    const r = recycle(t, { repo, checkoutAt: at });
+  // The recycle checks the checkout the daemon serves: repos/<name>, or the boot tree for core. Where the running
+  // container binds that directory from another disk, the state dir holds no usable copy and the bind is what counts.
+  for (const [repo, at, boundFrom] of [
+    ["product", "repos/product", undefined], ["remudero", "remudero", undefined],
+    ["product", "scratch/repos/product", "scratch/repos"], ["remudero", "scratch/remudero", "scratch/remudero"],
+  ] as const) {
+    const r = recycle(t, { repo, checkoutAt: at, boundFrom });
     assert.equal(r.status, 0, r.output);
-    assert.equal(r.repoSmokes.length, 1);
-    assert.ok(r.repoSmokes[0]!.endsWith(` /home/node/Remudero/${at} ${repo}`), r.repoSmokes[0]);
+    assert.equal(r.repoSmokes.length, 1, r.output);
+    assert.ok(r.repoSmokes[0]!.includes(` -v ${r.root}/${at}:/rmd-instance-repo:ro `), r.repoSmokes[0]);
+    assert.ok(r.repoSmokes[0]!.endsWith(` /rmd-instance-repo ${repo}`), r.repoSmokes[0]);
     assert.ok(r.repoSmokes[0]!.includes(` ${IMAGE} node `), "on the pulled image");
     assert.ok(r.calls.indexOf(r.repoSmokes[0]!) > r.calls.indexOf(r.workerSmokes[0]!), "after the worker smoke");
     assert.ok(r.output.indexOf("instance repository smoke PASSED") < r.output.indexOf("PAUSE engaged"), "before the pause");
   }
-  const first = recycle(t, { repo: "product" });
-  assert.equal(first.status, 0, first.output);
-  assert.equal(first.repoSmokes.length, 0);
-  assert.match(first.output, /instance repository smoke SKIPPED/, "a first boot has no checkout and says so");
+  // A first boot has no checkout, and a deallocate leaves an empty bound one that the entrypoint clones into again.
+  for (const over of [{ repo: "product" }, { repo: "remudero", boundFrom: "scratch/remudero" }]) {
+    const r = recycle(t, over);
+    assert.equal(r.status, 0, r.output);
+    assert.equal(r.repoSmokes.length, 0);
+    assert.match(r.output, /instance repository smoke SKIPPED/);
+  }
 });
 
 test("W1-T17898 invariant: the worker smoke still refuses as before", (t) => {
