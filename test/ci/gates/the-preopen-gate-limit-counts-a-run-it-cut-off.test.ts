@@ -53,7 +53,8 @@ test("W1-T17893 criterion 4: the limit is learned from what the ledger keeps, an
   const stateDir = mkdtempSync(join(tmpdir(), "rmd-w17893-"));
   try {
     const rows = [...finished, ...cut(4, 545, 540)];
-    for (const { step, ts: _ts, ...row } of rows) appendLedger(join(stateDir, LEDGER_FILENAME), { step: String(step), run_id: "r", task_id: "T", ...row });
+    // One run id each, as real gates have: the ledger reader keeps one of two identical rows written in the same millisecond.
+    rows.forEach(({ step, ts: _ts, ...row }, i) => appendLedger(join(stateDir, LEDGER_FILENAME), { step: String(step), run_id: `r${i}`, task_id: "T", ...row }));
     assert.equal(preopenGateHealth(readPreopenGateRows(stateDir), Date.now() + 60_000).backstopMs, 551_000);
   } finally {
     rmSync(stateDir, { recursive: true, force: true });
