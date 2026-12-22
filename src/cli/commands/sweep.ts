@@ -1776,7 +1776,9 @@ export function buildSweepLightHook(
         const contractRefresh: Promise<HeadContractRefresh> = reviewOnly || !fixAdmitted ? Promise.resolve({})
           : timing.measure("head_contract_refresh", () => lightPassHeadContractRefresh(openPrs, { ...effects, ledgerPath }));
         // The other heads' batch reports a failed read; until it waits here, the rejection has no other handler.
-        void contractRefresh.catch(() => {});
+        void contractRefresh.catch((error) => {
+          log("sweep_light.head_contract_refresh.unreadable", { error: String((error as Error)?.message ?? error) });
+        });
         return { prs: readyPrs.filter((pr) => pr.prNumber !== readyRefreshed &&
           !admitted.includes(pr.prNumber) && !ratchetRefreshed.includes(pr.prNumber)),
           measured: new Set(measuredReadyPrs.map((pr) => pr.prNumber)), refreshHeld, contractRefresh };

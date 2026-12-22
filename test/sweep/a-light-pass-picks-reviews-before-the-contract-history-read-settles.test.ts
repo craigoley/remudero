@@ -33,7 +33,7 @@ const host = {
 } as unknown as SweepCommandHost;
 
 /** A pass over `prs` whose contract-history read stays open until `release` is called. */
-function heldPass(prs: OpenPrView[]) {
+function heldPass(prs: OpenPrView[], contractFailure?: Error) {
   const root = mkdtempSync(join(tmpdir(), "rmd-t17738-"));
   const shim = ghShim([{ when: "", stdout: "[]" }]);
   const env = { PATH: `${shim.dir}:${process.env.PATH}`, RMD_GH_CACHE_HOME: join(root, "gh-cache"),
@@ -50,8 +50,13 @@ function heldPass(prs: OpenPrView[]) {
   const reading = new Promise<void>((resolve) => { entered = resolve; });
   const effects: SweepDeps = {
     ledgerPath: join(root, "ledger.ndjson"), runId: "T17738", readLedger: () => rows,
+    log: (step, extra) => { logs.push({ step, ...extra }); },
     appendLine: (_path, row) => { rows.push(row); }, readLedgerUnion: () => ({ complete: true, lines: rows }),
-    readHeadContractRefreshHistory: async () => { entered(); await gate; return { complete: true, lines: rows }; },
+    readHeadContractRefreshHistory: async () => {
+      entered(); await gate;
+      if (contractFailure) throw contractFailure;
+      return { complete: true, lines: rows };
+    },
     readActiveWorkerCount: () => 0, close: () => assert.fail("unexpected close"), escalate: () => {},
     arm: (p) => { acted.push(`merge ${p.prNumber}`); return "armed"; },
     postReview: (p) => { acted.push(`review ${p.prNumber}`); },
@@ -117,4 +122,16 @@ test("W1-T17738 criterion 3: the pass's timing row names how long the contract h
   const [row] = f.logs.filter((entry) => entry.step === "sweep_light.pre_review_timing");
   assert.ok(row);
   assert.ok((row.phase_ms as Record<string, number>).head_contract_refresh! >= 50, JSON.stringify(row.phase_ms));
+});
+
+test("W1-T17738: a failed contract history read records the error reason", { timeout: 30_000 }, async () => {
+  const f = heldPass([
+    pr(1773841, { checksState: "red", failedChecks: ["ci"] } as Partial<OpenPrView>),
+    pr(1773842, { autoMergeArmed: true }),
+  ], new Error("history unavailable"));
+  try {
+    await f.reading;
+  } finally { await f.finish(); }
+  assert.ok(f.logs.some((row) => row.step === "sweep.head_contract_refresh.unreadable" &&
+    String(row.reason).includes("history unavailable")), JSON.stringify(f.logs));
 });
