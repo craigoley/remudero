@@ -200,18 +200,21 @@ const TS_DIAGNOSTIC = /\berror TS\d+:/;
 /** The step producers' own did-not-run markers (commit-message.ts typecheckStep / spawnFailureDetail, ci-parity's NOT_RUN). */
 // runPreflightFast prefixes spawnFailureDetail with the step and command; script names can contain colons too.
 const DID_NOT_RUN = /^[^\n]+: (?:NOT_RUN\b|SPAWN FAILURE — [^\n]+; the check did NOT run, so this is not a result about the code(?:\n|$))/;
+/** scripts/claims-check.mjs's own line: claims ran out of time and none failed (W1-T17894). It never prints it beside a failure. */
+const CLAIMS_NOT_RUN = /^claims-check: NOT_RUN -- /m;
 const SANDBOX_START = /^bwrap: /m;
 const SANDBOX_ERRNO = /\b(?:EPERM|EACCES|EROFS|ENOENT)\b/;
 const SANDBOX_PATH = /(?:^|\/)(?:node_modules|\.cache|cache|\.swc|\.npm)(?:\/|$)/;
 
 /**
- * W1-T10920 — a failed step its sandbox broke, not the build: a did-not-run marker on its first line, a bwrap error, or a
+ * W1-T10920 — a failed step its sandbox broke, not the build: a did-not-run marker on its first line, a claims check that
+ * only ran out of time, a bwrap error, or a
  * path-qualified sandbox errno with no compiler diagnostic. The worker is never handed such a step to fix: it cannot, and since
  * 2026-10-19 every gate's typecheck failed this way while the worker's own `tsc` and CI's passed.
  */
 export function gateStepIsEnvironment(detail: string): boolean {
   if (TS_DIAGNOSTIC.test(detail)) return false;
-  if (DID_NOT_RUN.test(detail) || SANDBOX_START.test(detail)) return true;
+  if (DID_NOT_RUN.test(detail) || CLAIMS_NOT_RUN.test(detail) || SANDBOX_START.test(detail)) return true;
   return detail.split("\n").some((line) => {
     const paths = line.match(/(?:\/|(?:\.\/)?node_modules\/)[^\s'"`,;:)\]}]+/g) ?? [];
     const sandboxPath = paths.some((path) => within(path, HARNESS_ROOT.replace(/\/$/, "")) || within(path, "/tmp") || SANDBOX_PATH.test(path));
