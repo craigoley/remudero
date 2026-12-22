@@ -203,13 +203,28 @@ test("W1-T17021 criterion 1: a head whose own file main already changed is refre
   assert.deepEqual(update.map((row) => [row.outcome, row.expected_head_sha]), [["updated", HEAD]]);
 });
 
-test("W1-T17021 criterion 1: a refresh-relevant path main changed refreshes the head too", async (t) => {
-  const run = await review(t, { world: { mainFiles: ["package.json", "docs/reviews.md"] } });
+// One package change on main (#23103) replaced the head of every green PR behind it, #23123 and #23129 among them, though
+// main had changed none of their files.
+const SHARED_ONLY: World = { mainFiles: ["package.json", "scripts/slow-test-baseline.json", "docs/reviews.md"] };
+
+test("W1-T17774 criterion 1: a head is reviewed as it stands when main changed only shared refresh paths and none of its files", async (t) => {
+  assertReviewed(await review(t, { world: SHARED_ONLY }), "shared paths only");
+});
+
+test("W1-T17774 criterion 2: invariant:arm-still-refreshes — after a pass, the arm refreshes that head for main's shared change before it merges", async (t) => {
+  const after = await armStep(t, SHARED_ONLY, []);
+  assert.equal(after.outcome, "direct-merge-updated");
+  assert.equal(after.updates.length, 1);
+  const [row] = after.written.filter((written) => written.step === "automerge.direct_merge_updated");
+  assert.equal(row?.own_files_cause, "baseline");
+  assert.deepEqual(row?.main_changed_own_files, ["package.json", "scripts/slow-test-baseline.json"]);
+});
+
+test("W1-T17774 criterion 3: invariant:own-files-still-refresh — main's change to one of the head's own files still refreshes it before its review", async (t) => {
+  const run = await review(t, { world: { mainFiles: [OWN, "package.json"] } });
   assert.equal(run.reviews, 0);
   assert.equal(run.updates.length, 1);
-  const [stood] = steps(run, "review.stood_down");
-  assert.equal(stood?.cause, "baseline");
-  assert.deepEqual(stood.main_changed_files, ["package.json"]);
+  assert.equal(steps(run, "review.stood_down")[0]?.cause, "overlap");
 });
 
 test("W1-T17021 criterion 1: the model reviewer is queried for an untouched head and never for a refreshed one", async (t) => {

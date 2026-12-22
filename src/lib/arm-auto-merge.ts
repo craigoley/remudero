@@ -3270,6 +3270,9 @@ function* refreshBeforeReviewSteps(ctx: BeforeReviewCtx, deps: ArmDeps<true>): S
     if (changed === undefined) return reviewed("not-due", "main changed none of its own files and no refresh-relevant path");
     // The arm refreshes on an unread list, because a PASS is at stake there; here the review simply runs.
     if (changed.cause === "unread") return reviewed("unread", readings.error ?? "a file list was unread or cut short");
+    // Main changed none of this head's files, so its review reads the same code either way. The arm still refreshes it once
+    // after a PASS and the pass carries over. Refreshed here, one package change re-ran CI on every green PR at once.
+    if (changed.cause === "baseline") return reviewed("not-due", `main changed no file of its own; the arm refreshes it for ${changed.files.join(", ")} after a pass`);
   }
   // Only where the arm step reaches its own-files rule: each refusal below stops an arm before it.
   const refusal = (yield* shadowInstanceRefusalSteps(prUrl, deps)) ?? (yield* taskHoldRefusalSteps(prUrl, deps)) ??
