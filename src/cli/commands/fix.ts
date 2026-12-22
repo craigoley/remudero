@@ -611,6 +611,46 @@ export interface GeneratorFixResult {
  */
 export const CI_LOG_LINE_PREFIX_RE = /^[^\t\n]*\t[^\t\n]*\t\S+ ?/;
 
+function serverCloseTypeError(failures: readonly CiFailure[], head: string) {
+  const [failure] = failures;
+  if (failures.length !== 1 || !/^ci-shard \(1\/\d+\)$/.test(failure.name) ||
+      failure.outsidePrRange || (failure.sha && failure.sha !== head)) return undefined;
+  const output = failure.logTail.replace(/\x1b\[[0-9;]*m/g, "");
+  if (/\bnot ok \d+\s*-|# fail [1-9]/.test(output)) return undefined;
+  const diagnostics = output.split("\n").filter(line => /\berror TS\d+:/.test(line));
+  if (diagnostics.length !== 1) return undefined;
+  const diagnostic = diagnostics[0].replace(CI_LOG_LINE_PREFIX_RE, "").trim().replace(/^##\[error\]/, "");
+  const match = /^(test\/[\w/-]+(?:\.[\w-]+)*\.test\.ts)\((\d+),(\d+)\): error TS2345: Argument of type '\(value: void \| PromiseLike<void>\) => void' is not assignable to parameter of type '\(err\?: Error \| undefined\) => void'\.$/.exec(diagnostic);
+  return match && { path: match[1], line: Number(match[2]), column: Number(match[3]) };
+}
+
+/** Build an isolated candidate for the Node close callback error. The Promise resolves on close and rejects on error. */
+async function serverCloseRepairCommit(worktree: string, head: string, error: NonNullable<ReturnType<typeof serverCloseTypeError>>) {
+  const git = (args: string[]) => hostWorktreeGitAsync(worktree, args);
+  const { path, line, column } = error;
+  const changed = await git(["diff", "--name-only", "--no-renames", "-z", `origin/main...${head}`, "--", path]);
+  if (changed !== `${path}\0` || !(await git(["ls-tree", head, "--", path])).startsWith("100644 blob ")) return undefined;
+  const source = await git(["show", `${head}:${path}`]);
+  const lines = source.split("\n");
+  const original = lines[line - 1];
+  const callback = /^(\s+stop: \(\) => new Promise(?:<void>)?\()\(resolve\)( => )([a-zA-Z_$][\w$]*)\.close\(resolve\)(\),\r?)$/.exec(original ?? "");
+  if (!callback || original.indexOf(".close(resolve)") + ".close(".length + 1 !== column ||
+      !/^import \{ createServer(?:, type Server)? \} from ["']node:http["'];$/m.test(source) ||
+      !lines.slice(0, line - 1).some(text => text.trimStart().startsWith(`const ${callback[3]} = createServer(`))) return undefined;
+  lines[line - 1] = `${callback[1]}(resolve, reject)${callback[2]}${callback[3]}.close(error => error ? reject(error) : resolve())${callback[4]}`;
+  const scratch = await mkdtemp(join(tmpdir(), "rmd-fix-close-callback-"));
+  try {
+    const blob = (await hostWorktreeGitAsync(worktree, ["hash-object", "-w", "--stdin"], { input: lines.join("\n") })).trim();
+    const indexGit = (args: string[]) => hostWorktreeGitAsync(worktree, args, { env: { GIT_INDEX_FILE: join(scratch, "index") } });
+    await indexGit(["read-tree", head]);
+    await indexGit(["update-index", "--cacheinfo", `100644,${blob},${path}`]);
+    const tree = (await indexGit(["write-tree"])).trim();
+    return (await git(["commit-tree", tree, "-p", head, "-m", "fix(test): handle server close errors in the callback"])).trim();
+  } finally {
+    await rm(scratch, { recursive: true, force: true });
+  }
+}
+
 export const CI_LOG_BANNER_RE = /^(##\[(group|endgroup)\]|-{3,})/;
 
 export const CI_LOG_BARE_TIMESTAMP_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?$/;
@@ -3666,6 +3706,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
   // persistent CI/local environment mismatch (never observed, guarded anyway) can spend spinning
   // this rung without ever reaching a worker that could actually diagnose it.
   let generatorFixAttempts = 0;
+  let triedServerCloseRepair = false;
   let evidenceHeadAdopted = false; // W1-T12546: one published-head adoption per rung invocation.
   const GENERATOR_FIX_ATTEMPT_CAP = 2;
   // W1-T1279: every check name EVER observed red across this rung's strikes — the trajectory
@@ -6016,6 +6057,62 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         ? { ...evidenceBase, priorPartialWork: opts.priorPartialWork }
         : evidenceBase;
     const fixMode = deriveFixMode(evidence, PROOF_REPAIR_FIX_MODE_RULES);
+    if (fixMode === "ci-log" && !evidence.review && !triedServerCloseRepair && !ownedSessionPushGuard) {
+      const error = serverCloseTypeError(currentCiFailures ?? [], priorHeadSha);
+      if (error) {
+        triedServerCloseRepair = true;
+        const site = "rung.server_close_typecheck";
+        const worktree = opts.worktreePath;
+        const git = (args: string[]) => hostWorktreeGitAsync(worktree, args);
+        const onOriginalHead = async () =>
+          (await git(["symbolic-ref", "-q", "HEAD"])).trim() === `refs/heads/${opts.branch}` &&
+          (await git(["rev-parse", "HEAD"])).trim() === priorHeadSha &&
+          (await git(["status", "--porcelain", "--untracked-files=all"])).length === 0 &&
+          await (deps.readRemoteBranchHead ?? lsRemoteBranchHead)(worktree, opts.branch) === priorHeadSha &&
+          deps.branchClaim?.verify?.() === undefined;
+        let repairedHead: string | undefined;
+        try {
+          const candidate = await onOriginalHead() ? await serverCloseRepairCommit(worktree, priorHeadSha, error) : undefined;
+          if (candidate) {
+            const checked = await checkFixRoundPreflight(worktree, priorHeadSha, candidate, () => {},
+              { branch: opts.branch, startHead: priorHeadSha,
+                unread: reason => deps.log("fix.gate_read_error", { site, reason }) },
+              opts.fixPreflightBudgetMs, undefined, opts.partialRepairTypecheck);
+            if (checked.outcome === "passed" && await onOriginalHead()) {
+              await git(["merge", "--ff-only", "--no-edit", candidate]);
+              repairedHead = candidate;
+            }
+          }
+        } catch (error) {
+          deps.log("fix.gate_read_error", { site, reason: String(error).slice(0, 500) });
+        }
+        if (repairedHead) {
+          const head = repairedHead;
+          gateRoundStartSha = priorHeadSha;
+          const pushed = await landRoundPush(() => deps.push(worktree, opts.branch, head, priorHeadSha), head, site);
+          if (pushed === "refused") continue;
+          if (pushed) return finish(pushed);
+          const landing = await roundLanding(head);
+          if (landing.landed) {
+            const headSha = landing.remoteHead ?? head;
+            const roundId = `${opts.runId}:server-close:${headSha}`;
+            deps.say(`fix rung: repaired the server close callback in ${error.path} without spending a strike`);
+            if (opts.handOffCiWait) return handOffCi({ roundId, headSha, priorHeadSha, strikes, retriggers,
+              generatorAttempts: generatorFixAttempts, mode: fixMode });
+            const ci = await deps.waitForCiGreen(opts.prUrl, deps.log);
+            const handoff = ciHandoff(ci);
+            if (handoff) return finish(handoff);
+            const claimLost = branchClaimLost();
+            if (claimLost) return finish(claimLost);
+            noteCiWait(ci);
+            const outcome = await completeCi(ci, { roundId, priorHeadSha, pushedHeadSha: headSha, fixMode,
+              transcript: "", priorUnmetClaims: new Set() });
+            if (outcome) return outcome;
+            continue;
+          }
+        }
+      }
+    }
     if (fixMode === "ci-log" && !evidence.review) {
       let mainSha: string | undefined;
       const inherited = await ciShardInheritedTscPrevention(currentCiFailures ?? [],
