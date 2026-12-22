@@ -106,7 +106,7 @@ test("W1-T12843 criterion 2: every step main classifies keeps its kind, and no o
   const kept: ReadonlyArray<readonly [string, string, string]> = [
     ["evidence_coverage.pass", "evidence_coverage", "pass"], ["selector-shadow.report", "selector-shadow", "pass"], ["flow.report", "flow", "pass"],
     ["machine_judge.failed", "machine_judge", "failed"], ["host_resource.failed", "host_resource", "failed"],
-    ["retro.synthesized", "retro", "pass"], ["retro.no_op", "retro", "pass"], ["retro.error", "retro", "failed"], ["retro_aborted_integrity", "retro", "failed"],
+    ["retro.marker.advanced", "retro", "pass"], ["retro.no_op", "retro", "pass"], ["retro.error", "retro", "failed"], ["retro_aborted_integrity", "retro", "failed"],
     ["config.scorecard", "config", "pass"], ["config.gardener_failed", "config", "failed"], ["gate.garden_filing_failed", "gate", "filing_failed"],
     ["gate.garden_filing_escalated", "gate", "filing_escalated"], ["gate.gardener_judged", "gate", "judged"],
   ];
