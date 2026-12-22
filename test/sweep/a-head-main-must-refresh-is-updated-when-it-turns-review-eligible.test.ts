@@ -103,6 +103,10 @@ function instance(t: TestContext) {
   return made;
 }
 
+/** W1-T17798: main also holds a correction of the head's task record, the one cause left that refreshes a head before its review. */
+const CORRECTED: Partial<Parameters<typeof refreshHeadAtEligibility>[2]> = { refreshBeforeReview: (ctx) =>
+  arm.refreshHeadBeforeReview({ ...ctx, recordCorrection: async () => ({ state: "due", files: [OWN] }) }) };
+
 /** The ask the production sweep effects hand the light pass (src/cli/commands/sweep.ts), over this instance. */
 function productionAsk(root: string, ledgerPath: string, asked: string[], over: Partial<Parameters<typeof refreshHeadAtEligibility>[2]> = {}) {
   return (pr: OpenPrView, ledger: ReadonlyArray<Record<string, unknown>>) => {
@@ -133,7 +137,7 @@ test("W1-T17608 criterion 1: the sweep updates a review-eligible head main chang
   const { root, ledgerPath, rows } = instance(t);
   await withGhShim(routes({}), async (shim: GhShim) => {
     const asked: string[] = [], reviewed: string[] = [];
-    const ask = productionAsk(root, ledgerPath, asked);
+    const ask = productionAsk(root, ledgerPath, asked, CORRECTED);
     await lightPass(t, ledgerPath, [view()], ask, reviewed);
     assert.deepEqual(reviewed, [], "THE CLAIM: no review is admitted for the head while its refresh runs");
     await settle();
@@ -166,7 +170,7 @@ test("W1-T17608 criterion 1: a full pass that first sees the head eligible updat
     const deps: SweepDeps = {
       log: () => {}, arm: () => "armed", close: () => {}, dispatchFix: () => {}, escalate: () => {},
       postReview: async (pr) => { reviewed.push(`${pr.prNumber}@${pr.headSha}`); },
-      ledgerPath, runId: "SWEEP-T17608-FULL", now: () => NOW, refreshHeadAtEligibility: productionAsk(root, ledgerPath, asked),
+      ledgerPath, runId: "SWEEP-T17608-FULL", now: () => NOW, refreshHeadAtEligibility: productionAsk(root, ledgerPath, asked, CORRECTED),
     };
     // A one-shot `rmd sweep` full pass, not the daemon's light pass, is the first to see the head eligible.
     await sweep.runSweep([view()], deps, DEFAULT_SWEEP_POLICY);
@@ -250,7 +254,7 @@ test("W1-T17608 criterion 3: no update for a head a fix round is writing, one wi
     seed(ledgerPath, root);
     const asked: string[] = [];
     return withGhShim(routes(world), async (shim) => {
-      await lightPass(t, ledgerPath, prs, productionAsk(root, ledgerPath, asked), []);
+      await lightPass(t, ledgerPath, prs, productionAsk(root, ledgerPath, asked, CORRECTED), []);
       await settle();
       assert.deepEqual(shim.calls().filter((call) => call.includes("/update-branch")), [], `${label}: THE CLAIM: no update`);
       return { asked, rows: updated(rows()) };
@@ -260,7 +264,7 @@ test("W1-T17608 criterion 3: no update for a head a fix round is writing, one wi
   const control = await (async () => {
     const { root, ledgerPath } = instance(t);
     return withGhShim(routes({}), async (shim) => {
-      await lightPass(t, ledgerPath, [view()], productionAsk(root, ledgerPath, []), []);
+      await lightPass(t, ledgerPath, [view()], productionAsk(root, ledgerPath, [], CORRECTED), []);
       await settle();
       return shim.calls().filter((call) => call.includes("/update-branch")).length;
     });
