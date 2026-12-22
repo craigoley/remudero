@@ -39572,7 +39572,8 @@ export async function startEligibilityRefreshes(prs: readonly OpenPrView[], deps
 /** W1-T17850 — THE HEADS NEXT IN LINE FOR A REVIEW: the first {@link SweepPolicy.reviewLanes} waiting heads, in admission order.
  *  A PASS on a head whose files main already changed leads to a refresh, new CI and a second review slot for its proofs (486
  *  refreshes after a pass in 14 days), so the refresh is asked for just before the review, for these heads only. A head
- *  refreshed this way holds its place in the count until its verdict, so later passes never walk the refresh down the line. */
+ *  refreshed this way holds its place until its verdict, whether it waits, is under review or has a red check, so later
+ *  passes never walk the refresh down the line. */
 export function headsNextInLine(prs: readonly OpenPrView[], policy: SweepPolicy, now: number, lines: ReadonlyArray<Record<string, unknown>>,
   outcomes: ReviewAdmissionOutcomes, needsPerson?: (pr: OpenPrView) => boolean, queuedAt?: ReviewQueuedAt): ReadonlySet<string> {
   const refreshed = new Set(lines.filter((row) => row.step === "automerge.direct_merge_updated" && row.next_in_line === true)
@@ -39580,7 +39581,8 @@ export function headsNextInLine(prs: readonly OpenPrView[], policy: SweepPolicy,
   const waiting = prs.filter((pr) => !lightPassReservedHeads.has(lightPassHeadKey(pr)));
   const inLine = selectReviewAdmissions(waiting, policy, now, outcomes, waiting.length, 0, needsPerson, queuedAt, false, lines,
     reviewIsExpedited, reviewExpediteShare(policy.reviewLanes)).spawning;
-  const places = Math.max(0, policy.reviewLanes - inLine.filter((pr) => refreshed.has(pr.prUrl)).length);
+  const judged = (pr: OpenPrView): boolean => pr.reviewState === "success" || pr.reviewState === "failure" || outcomes.delivered.has(reviewOutcomeKeyForPr(pr));
+  const places = Math.max(0, policy.reviewLanes - prs.filter((pr) => refreshed.has(pr.prUrl) && !judged(pr)).length);
   return new Set(inLine.filter((pr) => !refreshed.has(pr.prUrl)).slice(0, places).map(lightPassHeadKey));
 }
 

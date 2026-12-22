@@ -107,10 +107,11 @@ function productionAsk(root: string, ledgerPath: string, rulings: Array<[number,
 }
 
 /** A light pass over `prs`; `reviewed` collects every head it admitted a review for. */
-async function lightPass(ledgerPath: string, prs: OpenPrView[], ask: Ask, reviewed: string[] = []) {
+async function lightPass(ledgerPath: string, prs: OpenPrView[], ask: Ask, reviewed: string[] = [],
+  during: () => Promise<void> = async () => {}) {
   const deps: SweepDeps = {
     log: () => {}, arm: () => "armed", close: () => {}, dispatchFix: () => {}, escalate: () => {},
-    postReview: async (pr) => { reviewed.push(`${pr.prNumber}@${pr.headSha}`); },
+    postReview: async (pr) => { reviewed.push(`${pr.prNumber}@${pr.headSha}`); await during(); },
     ledgerPath, runId: "SWEEP-T17850", now: () => NOW, refreshHeadAtEligibility: ask,
   };
   // Several asks run at once, detached from the pass, and each writes only through the stubbed gh.
@@ -163,20 +164,31 @@ test("W1-T17850 criterion 3: only the first heads in line are refreshed, and the
     const front = numbers(prs).slice(0, LANES);
     assert.deepEqual(rulings.filter(([, r]) => r.outcome === "refreshed").map(([n]) => n).sort(), front, "THE CLAIM: the oldest heads, one per review lane");
     assert.equal(updateCalls(shim).length, LANES);
-    // The refreshed heads are still in line: later passes flag no other head.
-    const flagged: number[] = [];
+    // Each refreshed head keeps its place until its verdict, so later passes flag no other head.
     const moved = prs.map((pr) => front.includes(pr.prNumber) ? { ...pr, headSha: "5e".repeat(20), reviewInputDigest: `v2:${pr.prNumber}` } : pr);
-    await lightPass(ledgerPath, moved, async (pr, _ledger, _released, next) => {
-      if (next === true) flagged.push(pr.prNumber);
-      return { outcome: "not-due", why: "stub" };
-    });
-    assert.equal(flagged.length, 0, "THE CLAIM: no further head is refreshed while the refreshed ones wait");
-    // One is reviewed and leaves the line, so one more head comes next, though it was asked about while it was far back.
-    await lightPass(ledgerPath, moved.slice(1), async (pr, _ledger, _released, next) => {
-      if (next === true) flagged.push(pr.prNumber);
-      return { outcome: "not-due", why: "stub" };
-    });
-    assert.deepEqual(flagged, [prs[LANES]!.prNumber], "THE CLAIM: the next head is asked about again once it is next in line");
+    const frontAs = (over: Partial<OpenPrView>) => moved.map((pr) => front.includes(pr.prNumber) ? { ...pr, ...over } : pr);
+    const flaggedBy = async (views: OpenPrView[], during?: () => Promise<void>): Promise<number[]> => {
+      const flagged: number[] = [];
+      await lightPass(ledgerPath, views, async (pr, _ledger, _released, next) => {
+        if (next === true) flagged.push(pr.prNumber);
+        return { outcome: "not-due", why: "stub" };
+      }, [], during);
+      return flagged;
+    };
+    assert.deepEqual(await flaggedBy(frontAs({ checksState: "red" })), [], "THE CLAIM: a red check frees no place");
+    assert.deepEqual(await flaggedBy(frontAs({ reviewState: "pending" })), [], "THE CLAIM: a review running elsewhere frees no place");
+    let endReviews = (): void => {};
+    const reviewing = new Promise<void>((resolve) => { endReviews = resolve; });
+    const underReview: string[] = [];
+    const held = lightPass(ledgerPath, moved.slice(0, LANES), async () => ({ outcome: "not-due", why: "stub" }), underReview, () => reviewing);
+    await settle();
+    assert.ok(underReview.length > 0, "positive control: this process is reviewing refreshed heads");
+    assert.deepEqual(await flaggedBy(moved, () => reviewing), [], "THE CLAIM: a refreshed head under review keeps its place");
+    endReviews();
+    await held;
+    // One has its verdict, so one more head comes next, though it was asked about while it was far back.
+    const judged = moved.map((pr, i) => i === 0 ? { ...pr, reviewState: "success" as const } : pr);
+    assert.deepEqual(await flaggedBy(judged), [prs[LANES]!.prNumber], "THE CLAIM: the next head is asked about again once it is next in line");
     assert.equal(updated(rows()).length, LANES);
   });
 });
