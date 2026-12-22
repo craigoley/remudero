@@ -21524,8 +21524,9 @@ function repeatedInconclusiveProofAtInput(
     if ((row.state === "success" || row.state === "failure") && verdict?.cannotEvaluate !== true) byProof.clear();
     if (row.state !== "pending" || typeof row.run_id !== "string") continue;
     const seen = new Set<string>();
-    for (const { proof, proof_exec, load } of verdict?.criteria ?? []) {
-      if (proof_exec !== "inconclusive_load" || typeof proof !== "string" || seen.has(proof)) continue;
+    for (const { proof, proof_exec, load, slotWaitMs } of verdict?.criteria ?? []) {
+      // W1-T18020: a proof that only waited for a test slot never ran, so its wait says nothing about running it again.
+      if (proof_exec !== "inconclusive_load" || slotWaitMs !== undefined || typeof proof !== "string" || seen.has(proof)) continue;
       const recorded = recordedLoad1(load);
       if (recorded === undefined) continue;
       seen.add(proof);
@@ -21715,8 +21716,11 @@ function pendingProofRetryDecision(
     }
   }
 
-  const recorded = inconclusive.map(criterion => recordedLoad1(criterion.load)).filter((n): n is number => n !== undefined);
-  if (recorded.length !== inconclusive.length) return undefined;
+  // W1-T18020: a proof that never got a test slot met no load, so it has no load to fall below: it waits again.
+  const ran = inconclusive.filter(criterion => criterion.slotWaitMs === undefined);
+  if (ran.length === 0) return { cause: "inconclusive-load" };
+  const recorded = ran.map(criterion => recordedLoad1(criterion.load)).filter((n): n is number => n !== undefined);
+  if (recorded.length !== ran.length) return undefined;
   const currentLoad = sample().load1;
   const recordedLoad = Math.min(...recorded);
   if (currentLoad !== undefined && currentLoad < recordedLoad) return { cause: "inconclusive-load" };

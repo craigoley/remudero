@@ -2279,6 +2279,16 @@ function darwinHeadroom(opts: TestSlotOptions): { active: boolean; opts: TestSlo
 /** A ticket with the suite work its run was priced at; the queue module writes and reads back every field it is handed. */
 export type PricedTestSlotTicket = TestSlotTicket & { costMs?: number };
 
+/** The label a review proof takes its slot under (review.ts); its waiter goes ahead of other work (W1-T18020). */
+export const REVIEW_PROOF_SLOT_LABEL = "review-vitest-proof";
+
+/**
+ * W1-T18020: how long work that is not a review waits before reviews stop going ahead of it: two thirds of the wait
+ * bound. Past that bound the run starts with NO slot, on top of the slot holder, so its turn has to come first. The last
+ * third is room for the review proof then running (three minutes at most) several times over.
+ */
+const REVIEWS_FIRST_UNTIL_WAITED_MS = TEST_SLOT_WAIT_BOUND_MS * 2 / 3;
+
 /** The price a ticket carries: a finite positive number of ms, or nothing. An unpriced run is never handed a number here. */
 function ticketPrice(costMs: unknown): { costMs?: number } {
   return typeof costMs === "number" && Number.isFinite(costMs) && costMs > 0 ? { costMs } : {};
@@ -2298,14 +2308,22 @@ function ticketPrice(costMs: unknown): { costMs?: number } {
  * ceiling is involved. A ticket with no price is ordered as the median of the prices the live tickets carry; when none
  * carries one every cost is the same whichever number stands for it, and the order is the waits alone, which is
  * arrival order. Equal scores keep arrival order (the ticket names').
+ *
+ * REVIEWS FIRST (W1-T18020): a review proof goes ahead of every other waiter that has waited less than
+ * {@link REVIEWS_FIRST_UNTIL_WAITED_MS}; the rule above orders each group, and the whole line when no review waits.
+ * OBSERVED 2026-12-22: four review proofs, none priced, stood behind one background check that holds its slot for up to
+ * an hour, while the 13 newest review proofs held theirs for 32 seconds at most.
  */
 export function testSlotAdmissionOrder(live: readonly QueuedTicket[], now: number): QueuedTicket[] {
   const price = (t: QueuedTicket): number | undefined => ticketPrice((t.ticket as PricedTestSlotTicket).costMs).costMs;
   const priced = live.map(price).filter((ms): ms is number => ms !== undefined).sort((a, b) => a - b);
   const mid = priced.length >> 1;
   const median = priced.length === 0 ? 1 : priced.length % 2 === 1 ? priced[mid]! : (priced[mid - 1]! + priced[mid]!) / 2;
-  return live.map(t => ({ t, score: (price(t) ?? median) / (1 + Math.max(0, now - Date.parse(t.ticket.arrivedAt))) }))
-    .sort((a, b) => a.score - b.score || (a.t.name < b.t.name ? -1 : a.t.name > b.t.name ? 1 : 0)).map(scored => scored.t);
+  const reviewWaits = live.some(t => t.ticket.reviewProof === true);
+  const waitedMs = (t: QueuedTicket): number => Math.max(0, now - Date.parse(t.ticket.arrivedAt));
+  return live.map(t => ({ t, score: (price(t) ?? median) / (1 + waitedMs(t)),
+    yields: reviewWaits && t.ticket.reviewProof !== true && waitedMs(t) < REVIEWS_FIRST_UNTIL_WAITED_MS }))
+    .sort((a, b) => Number(a.yields) - Number(b.yields) || a.score - b.score || (a.t.name < b.t.name ? -1 : a.t.name > b.t.name ? 1 : 0)).map(scored => scored.t);
 }
 
 /** A suite ticket taken ahead of its admission (W1-T9951): its wait counts from here while other work runs. */
@@ -2660,7 +2678,8 @@ function* testSlotPolls(label: string, opts: TestSlotOptions, maximum: number,
     if (!queueing || ticket) return;
     try {
       ticket = takeTestSlotTicket(dir, { pid: opts.pid ?? process.pid, host: host(), bootId: bootId(), pidNs: pidNamespace(), processStart,
-        label, arrivedAt: startedIso, heartbeatAt: clock.iso(), heartbeatIntervalMs: pollMs, ...ticketPrice(opts.costMs) });
+        label, arrivedAt: startedIso, heartbeatAt: clock.iso(), heartbeatIntervalMs: pollMs, ...ticketPrice(opts.costMs),
+        ...(label === REVIEW_PROOF_SLOT_LABEL ? { reviewProof: true as const } : {}) });
     } catch (error) {
       // Collapses "cannot queue" into today's unqueued polling — never a refusal; queueFailed logs the reason.
       queueFailed(error);
