@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Config, WorkerProviderId } from "./config.js";
-import type { Mount, Mounts } from "./mounts.js";
+import { claudeAliasLeadOf, type Mount, type Mounts } from "./mounts.js";
 import type { MountHeadroomArm, MountHeadroomCell } from "./mount-recommender.js";
 import { systemClock, type Clock } from "./clock.js";
 import { GENERIC_EXIT_CODE, RmdError } from "./errors.js";
@@ -153,7 +153,7 @@ function expressArm(mounts: Mounts, currentMount: Mount, arm: MountExplorationAr
     return { arm, mount: { ...currentMount, model: arm.servedModel, effort: arm.effort } };
   }
   const capability = codexCapabilityForArm(mounts, arm);
-  const requestedModel = claudeCandidatesFor(mounts, capability)[0];
+  const requestedModel = claudeAliasLeadOf(mounts.capabilities, capability);
   if (!capability || !requestedModel) return undefined;
   if (!atOrBelowCurrentMount(mounts, currentMount, requestedModel)) return undefined;
   return {
