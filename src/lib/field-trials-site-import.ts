@@ -33,6 +33,7 @@ import type { ModelFieldNoteBody } from "./field-trials-field-note.js";
 import type { DecisionModelsDerivation } from "./field-trials-decision-models.js";
 import type { CrossLabReviewDerivation } from "./field-trials-cross-lab-review.js";
 import { fixedClock } from "./clock.js";
+import { namesWithheldModel } from "./withheld-models.js";
 
 export const SITE_IMPORT_OWNER = "craigoley";
 export const SITE_IMPORT_REPO = "remudero-site";
@@ -55,7 +56,7 @@ export interface SiteRelease { releaseId: string; windowStart: string; windowEnd
 export type SiteImportOutcome =
   | { state: "withheld"; reason: string; verifiedOutcome?: VerifiedOutcomeWrite; decisionModels?: DecisionModelsWrite;
       crossLabReview?: DecisionModelsWrite }
-  | { state: "refused"; by: "exporter" | "site"; reason: string; releaseId?: string }
+  | { state: "refused"; by: "exporter" | "site" | "withheld-models"; reason: string; releaseId?: string }
   | { state: "site-checkout-failed"; reason: string }
   | { state: "site-stage-mode-unavailable"; releaseId: string }
   | { state: "unchanged"; releaseId: string; verifiedOutcome?: VerifiedOutcomeWrite; decisionModels?: DecisionModelsWrite;
@@ -156,8 +157,24 @@ export function consentAtFromReceipts(receipts: readonly string[], nowIso: strin
   return { at: fixedClock(Math.min(end, Date.parse(nowIso))).iso() };
 }
 
+/**
+ * The cohort index the site's script may read. The script publishes every model it finds, so an index that names a
+ * withheld model is copied without that model's cohorts; any other index is passed as it is.
+ */
+function publishableCohortIndex(path: string, workDir: string, withheld: (text: string) => boolean): string {
+  const index = JSON.parse(readFileSync(path, "utf8")) as { lastGood?: { cohorts?: { dimensions?: { model?: unknown } }[] } };
+  const cohorts = index.lastGood?.cohorts;
+  if (!Array.isArray(cohorts)) return path;
+  const kept = cohorts.filter((cohort) => typeof cohort.dimensions?.model !== "string" || !withheld(cohort.dimensions.model));
+  if (kept.length === cohorts.length) return path;
+  const copy = join(workDir, "publishable-cohort-index.json");
+  writeFileSync(copy, JSON.stringify({ ...index, lastGood: { ...index.lastGood, cohorts: kept } }), { mode: 0o600 });
+  return copy;
+}
+
 /** Run the site's own derivation in the site checkout, so core and site can never disagree on the figures. */
-function deriveVerifiedOutcome(spawn: NonNullable<PreflightFastDeps["spawn"]>, siteDir: string,
+function deriveVerifiedOutcome(spawn: NonNullable<PreflightFastDeps["spawn"]>, siteDir: string, workDir: string,
+  withheld: (text: string) => boolean,
   source: SiteVerifiedOutcomeSource, nowIso: string): VerifiedOutcomeWrite {
   if (source.receipts.length === 0) return { state: "not-written", reason: "no-core-aggregate-consent" };
   const consent = consentAtFromReceipts(source.receipts, nowIso);
@@ -166,7 +183,10 @@ function deriveVerifiedOutcome(spawn: NonNullable<PreflightFastDeps["spawn"]>, s
   catch (error) {
     return { state: "not-written", reason: `site-derive-script-unreadable: ${(error as NodeJS.ErrnoException).code ?? String(error)}` };
   }
-  const run = spawn(process.execPath, [SITE_VERIFIED_OUTCOME_SCRIPT, source.cohortIndexPath, consent.at, SITE_VERIFIED_OUTCOME_FILE],
+  let indexPath: string;
+  try { indexPath = publishableCohortIndex(source.cohortIndexPath, workDir, withheld); }
+  catch (error) { return { state: "not-written", reason: `cohort-index-unreadable: ${(error as NodeJS.ErrnoException).code ?? String(error)}` }; }
+  const run = spawn(process.execPath, [SITE_VERIFIED_OUTCOME_SCRIPT, indexPath, consent.at, SITE_VERIFIED_OUTCOME_FILE],
     { cwd: siteDir });
   if (run.status !== 0) {
     // Node prints the throw site and a caret before the error itself; the reason is the error's own message.
@@ -408,7 +428,9 @@ export function aggregateAcceptance(siteDir: string, files: readonly string[], s
  * own stage mode, and — only on `staged` — one open import PR. Every outcome is a value, never a throw.
  */
 export async function syncFieldNoteSiteImport(input: SiteImportInput,
-  deps: Pick<PreflightFastDeps, "spawn"> & { fetch?: GhApiFetcher; siteUrl?: string; writeProof?: SiteWriteProof; cloneToken?: SiteCloneToken } = {}): Promise<SiteImportOutcome> {
+  deps: Pick<PreflightFastDeps, "spawn"> & { fetch?: GhApiFetcher; siteUrl?: string; writeProof?: SiteWriteProof; cloneToken?: SiteCloneToken;
+    withheld?: (text: string) => boolean } = {}): Promise<SiteImportOutcome> {
+  const withheld = deps.withheld ?? namesWithheldModel;
   const spawn = deps.spawn ?? defaultStageSpawn;
   mkdirSync(input.workRoot, { recursive: true, mode: 0o700 });
   const workDir = mkdtempSync(join(input.workRoot, "site-import-"));
@@ -429,7 +451,7 @@ export async function syncFieldNoteSiteImport(input: SiteImportInput,
     const deriveAggregates = () => {
       // W1-T14985: the verified outcome, derived by the site's own script.
       const verifiedOutcome = input.verifiedOutcome === undefined ? undefined
-        : deriveVerifiedOutcome(spawn, siteDir, input.verifiedOutcome, input.nowIso);
+        : deriveVerifiedOutcome(spawn, siteDir, workDir, withheld, input.verifiedOutcome, input.nowIso);
       // W1-T15907: the Decision models artifact, derived by the site's own script.
       const decisionModels = input.decisionModels === undefined ? undefined
         : deriveDecisionModels(spawn, siteDir, workDir, input.decisionModels, input.nowIso);
@@ -448,6 +470,12 @@ export async function syncFieldNoteSiteImport(input: SiteImportInput,
       return lines.reduce<string>((text, line) => line === undefined ? text : `${text.replace(/\n*$/, "\n")}${line}`, head);
     };
     const ship = async (releaseId: string, files: string[], summary: string, fields: object, stagedNote: boolean): Promise<SiteImportOutcome> => {
+      // The last check before anything leaves the host: the finished files and the PR text, whatever wrote them.
+      const named = files.filter((file) => withheld(readFileSync(join(siteDir, file), "utf8")));
+      if (withheld(summary)) named.push("the PR text");
+      if (named.length > 0) {
+        return { state: "refused", by: "withheld-models", releaseId, reason: `names a model whose results may not be published yet: ${named.join(", ")}` };
+      }
       const proof = await (deps.writeProof ?? appWriteProof())(`${SITE_IMPORT_OWNER}/${SITE_IMPORT_REPO}`);
       if (!proof.ok) return { state: "site-grant-missing", releaseId, reason: proof.reason, missing: proof.missing, grant: SITE_IMPORT_GRANT };
       try {

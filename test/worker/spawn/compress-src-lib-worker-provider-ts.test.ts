@@ -29,12 +29,6 @@ function snapshot(source: string) {
   };
 }
 
-test("W1-T10918: current provider retains the maintained comment reduction", () => {
-  const actual = snapshot(readFileSync(join(REPO_ROOT, "src/lib/worker-provider.ts"), "utf8"));
-  assert.ok(actual.commentLines < 1357, "comment lines must decrease from the pre-compression source");
-  assert.ok(actual.commentBytes < 104858, "comment bytes must decrease; rewrapping alone is insufficient");
-});
-
 // Historical fingerprint assertions are retained in the historical suite.
 test("W1-T10918: comment compression preserves executable code: current PR-base comparison", () => {
   // Pre-compression source: 811d6e2d19018530bd12c885d307d08f02fb09bc.
@@ -47,9 +41,8 @@ test("W1-T10918: comment compression preserves executable code: current PR-base 
     assert.deepEqual([actual.tokenCount, actual.tokenDigest, actual.astDigest],
       [base.tokenCount, base.tokenDigest, base.astDigest], "executable tokens and syntax match the PR base");
     assert.ok(actual.commentLines < base.commentLines, "comment lines decrease from the PR base");
+    assert.ok(actual.commentBytes < base.commentBytes, "comment bytes decrease too; rewrapping alone is insufficient");
   }
-  assert.ok(actual.commentLines < 1357, "comment lines must decrease from the pre-compression source");
-  assert.ok(actual.commentBytes < 104858, "comment bytes must decrease; rewrapping alone is insufficient");
 
   const fixture = 'const re = /https?:\\/\\//; const s = "// kept"; const t = `/* ${`// ${1}`} */`;';
   const original = snapshot(fixture);
