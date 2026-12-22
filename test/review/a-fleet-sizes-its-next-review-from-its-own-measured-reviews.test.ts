@@ -1,5 +1,5 @@
 /**
- * test/memory/a-fleet-sizes-its-next-review-from-its-own-measured-reviews.test.ts — W1-T17835.
+ * test/review/a-fleet-sizes-its-next-review-from-its-own-measured-reviews.test.ts — W1-T17835.
  *
  * THE DEFECT. MEASURED 2026-12-22: the ops daemon sat idle at 1,273 MiB under a 2,942 MiB memory.high, and each review
  * was charged the 1,820 MiB learned from every instance's reviews. 3,093 MiB never fits, so no ops review could start,
