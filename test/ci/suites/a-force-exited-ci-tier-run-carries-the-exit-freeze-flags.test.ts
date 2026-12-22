@@ -67,14 +67,22 @@ function runTier(dir: string, name: "fast" | "slow"): { runner: string[]; child:
   return { runner: runs[0]!, child: JSON.parse(readFileSync(report, "utf8")) as string[] };
 }
 
-for (const [criterion, name] of [[1, "fast"], [2, "slow"]] as const) {
-  test(`W1-T17702 criterion ${criterion}: a ${name}-tier run and its test file's own child carry both exit-freeze flags once`, (t) => {
-    assert.deepEqual([...FLAGS], ["--no-concurrent-sparkplug", "--no-concurrent-recompilation"], "the coverage shards' own flags");
-    const { runner, child } = runTier(tierFixture(t), name);
-    assert.ok(runner.includes("--test-force-exit"), "the run force-exits, which is what can freeze");
-    for (const flag of FLAGS) {
-      assert.equal(runner.filter((arg) => arg === flag).length, 1, `the runner carries ${flag} once: ${runner.join(" ")}`);
-      assert.equal(child.filter((arg) => arg === flag).length, 1, `the file child carries ${flag} once: ${child.join(" ")}`);
-    }
-  });
+/** Both the runner and the test-file child carry each flag exactly once. */
+function assertFlagsOnce(t: TestContext, name: "fast" | "slow"): void {
+  assert.deepEqual([...FLAGS], ["--no-concurrent-sparkplug", "--no-concurrent-recompilation"], "the coverage shards' own flags");
+  const { runner, child } = runTier(tierFixture(t), name);
+  assert.ok(runner.includes("--test-force-exit"), "the run force-exits, which is what can freeze");
+  for (const flag of FLAGS) {
+    assert.equal(runner.filter((arg) => arg === flag).length, 1, `the runner carries ${flag} once: ${runner.join(" ")}`);
+    assert.equal(child.filter((arg) => arg === flag).length, 1, `the file child carries ${flag} once: ${child.join(" ")}`);
+  }
 }
+
+// Each title is a literal: the reviewer finds a proof's file by its title, and runs the whole suite when a template built it.
+test("W1-T17702 criterion 1: a fast-tier run and its test file's own child carry both exit-freeze flags once", (t) => {
+  assertFlagsOnce(t, "fast");
+});
+
+test("W1-T17702 criterion 2: a slow-tier run and its test file's own child carry both exit-freeze flags once", (t) => {
+  assertFlagsOnce(t, "slow");
+});
