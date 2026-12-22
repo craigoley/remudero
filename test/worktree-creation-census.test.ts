@@ -241,6 +241,7 @@ test("the real registry declares EXACTLY the five exempt raw sites — the two t
     "src/lib/hand-ship.ts::hosts",
     "src/lib/paired-trial.ts::cutSealedAttemptTree",
     "src/lib/plan-pr-emitter.ts::firstParentTaskIds",
+    "src/lib/plan-pr-emitter.ts::firstParentTaskIdsSync",
     "src/lib/plan-pr-emitter.ts::planPrPreflightAtCommit",
     "src/lib/plan-pr-emitter.ts::planPrPreflightAtCommitAsync",
     "src/lib/serve-slots.ts::createSlotPreparer",
@@ -323,6 +324,7 @@ test("findRawWorktreeAddSites finds every real raw site, including both canonica
       "src/lib/hand-ship.ts::hosts", // W1-T12169: unchanged main on the hand-ship preflight host, possibly over ssh
       "src/lib/paired-trial.ts::cutSealedAttemptTree",
       "src/lib/plan-pr-emitter.ts::firstParentTaskIds",
+      "src/lib/plan-pr-emitter.ts::firstParentTaskIdsSync",
       "src/lib/plan-pr-emitter.ts::planPrPreflightAtCommit",
       "src/lib/plan-pr-emitter.ts::planPrPreflightAtCommitAsync",
       "src/lib/serve-slots.ts::createSlotPreparer",

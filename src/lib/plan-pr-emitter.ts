@@ -1272,6 +1272,38 @@ export function planPrPreflight(input: PlanPrPreflightInput, checks: PlanPrPrefl
   return tally.result();
 }
 
+/** W1-T18001: {@link planPrPreflight} for `rmd approve`, a process of its own whose filing steps are sync. As in
+ *  {@link planPrPreflightAsync}, an ops commit is refused only for the unresolved ids it adds (W1-T14187). It is a form of
+ *  its own because the daemon loop reaches the plain sync one, and may gain no synchronous spawn. */
+export function approvePlanPrPreflight(input: PlanPrPreflightInput, checks: PlanPrPreflightChecks = {}): PlanPrPreflightResult {
+  const taskIdExistence = checks.taskIdExistence ?? defaultPreflightChecks.taskIdExistence;
+  return planPrPreflight(input, {
+    ...checks,
+    taskIdExistence: (cwd, headRef, budgetMs, codeRoot, publicCommit) => {
+      const taskIds = (tree: string) => taskIdExistence(tree, headRef, budgetMs, codeRoot, publicCommit);
+      const reading = taskIds(cwd);
+      if (codeRoot === undefined || reading.status !== 1 || unresolvedIdBlock(reading.output) === undefined) return reading;
+      return withoutInheritedIds(reading, firstParentTaskIdsSync(cwd, budgetMs, taskIds));
+    },
+  });
+}
+
+/** {@link firstParentTaskIds} for {@link approvePlanPrPreflight}. */
+function firstParentTaskIdsSync(cwd: string, budgetMs: number, read: (tree: string) => PlanPrPreflightReading): PlanPrPreflightReading {
+  const parent = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}plan-pr-first-parent-`));
+  const tree = join(parent, "tree");
+  const realTree = join(realpathSync(parent), "tree");
+  try {
+    execFileSync("git", ["-C", cwd, "worktree", "add", "--detach", "--quiet", tree, "HEAD^1"], { stdio: "pipe", ...budgetedSpawn(budgetMs) });
+    borrowNodeModules(cwd, tree);
+    return read(tree);
+  } catch (e) {
+    return { status: null, output: errorText(e) };
+  } finally {
+    removeTemporaryWorktreeSync(cwd, parent, tree, realTree);
+  }
+}
+
 /** W1-T14187: the task-id-existence reading of the first parent of `cwd`'s HEAD, taken in a second detached tree. A
  *  parent it cannot materialize or read has no verdict, so the commit's red stands. `cwd` can be a garden's worktree, so
  *  its git runs through the hardened leaf, which stops the whole process group at the budget. */
@@ -1416,18 +1448,22 @@ export function planPrPreflightAtCommit(
     borrowNodeModules(repoDir, tree);
     return planPrPreflight({ cwd: tree, ...pr, ...(codeRoot === undefined ? {} : { codeRoot }) }, checks);
   } finally {
-    let removed = true;
-    try {
-      hostWorktreeGit(repoDir, ["worktree", "remove", "--force", "--force", realTree]); // twice: a killed add leaves it locked
-    } catch {
-      removed = false; // the orphaned-admin fallback below decides what is left
-    }
-    if (!removed && existsSync(join(tree, ".git"))) {
-      const common = hostWorktreeGit(repoDir, ["rev-parse", "--path-format=absolute", "--git-common-dir"]).trim();
-      dropOrphanedWorktreeAdmin(tree, realTree, common);
-    }
-    rmSync(parent, { recursive: true, force: true });
+    removeTemporaryWorktreeSync(repoDir, parent, tree, realTree);
   }
+}
+
+function removeTemporaryWorktreeSync(repoDir: string, parent: string, tree: string, realTree: string): void {
+  let removed = true;
+  try {
+    hostWorktreeGit(repoDir, ["worktree", "remove", "--force", "--force", realTree]); // twice: a killed add leaves it locked
+  } catch {
+    removed = false; // the orphaned-admin fallback below decides what is left
+  }
+  if (!removed && existsSync(join(tree, ".git"))) {
+    const common = hostWorktreeGit(repoDir, ["rev-parse", "--path-format=absolute", "--git-common-dir"]).trim();
+    dropOrphanedWorktreeAdmin(tree, realTree, common);
+  }
+  rmSync(parent, { recursive: true, force: true });
 }
 
 /** {@link planPrPreflightAtCommit} for a daemon lane (W1-T5521): the tree's add and removal are awaited too. */
