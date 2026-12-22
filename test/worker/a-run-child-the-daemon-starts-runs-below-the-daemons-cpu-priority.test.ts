@@ -20,6 +20,7 @@ import { INSTALLATION_SHARE_DIVISOR_ENV, runChildInstallationEnv } from "#src/li
 import * as runChild from "#src/lib/run-child.js";
 import { RUN_CHILD_STDERR_FILE } from "#src/lib/run-child.js";
 import { runDir } from "#src/lib/run-child-contract.js";
+import { childMeasurementCadenceSpawn } from "#src/lib/measurement-cadence.js";
 import { lowPriorityCommand, TEST_RUN_NICENESS } from "#src/lib/test-slot.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 
@@ -409,7 +410,7 @@ test("W1-T13968 criterion 3: a test child keeps its relative nice -n of TEST_RUN
   assert.deepEqual(wrapped.args, ["-c", "2", "-n", "7", "/usr/bin/nice", "-n", String(TEST_RUN_NICENESS), "node", "--test", "x.test.ts"],
     "nice -n is relative to its parent, so a test under a run child runs at or below the run child's priority");
   assert.equal(TEST_RUN_NICENESS, 10);
-  assert.equal(GARDEN_CHILD_NICENESS, 10);
+  assert.equal(GARDEN_CHILD_NICENESS, 19);
 
   const dir = tmp("garden");
   t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -428,6 +429,46 @@ test("W1-T13968 criterion 3: a test child keeps its relative nice -n of TEST_RUN
   assert.equal(priorities.length, 1);
   assert.equal(priorities[0]![1], GARDEN_CHILD_NICENESS, "a garden child keeps its niceness");
   assert.equal(readFileSync(ioniceArgs, "utf8").trim(), `-c 3 -p ${priorities[0]![0]}`, "a garden child keeps the idle IO class");
+});
+
+test("W1-T17888 criterion 1: the daemon starts a run child, a garden child and a cadence child at the lowest CPU priority", async (t) => {
+  const dir = tmp("lowest");
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const lowest = 19; // the kernel's own bound: setPriority refuses anything lower
+  const seams = prioritySeams();
+  await launched(spawnFixture("lowest-run"), { priority: seams.ports });
+  assert.deepEqual(seams.niced, [[FAKE_PID, lowest]], "the run child");
+
+  const entry = join(dir, "pass.mjs");
+  writeFileSync(entry, "\n");
+  const gardens: number[] = [], cadences: number[] = [];
+  const pass = childGardenPassSpawn({
+    execPath: process.execPath, execArgv: [], entry, root: dir, reserve: () => undefined,
+    setPriority: (_pid, priority) => void gardens.push(priority), ionice: "/nonexistent-ionice", log: () => {},
+  });
+  assert.equal(await pass("plan", [], { stopped: false }), 0);
+  assert.deepEqual(gardens, [lowest], "the garden child");
+
+  const cadence = childMeasurementCadenceSpawn({
+    entry, execArgv: [], setPriority: (_pid, priority) => void cadences.push(priority),
+    spawnChild: (() => ({ pid: FAKE_PID, unref: () => {} })) as unknown as typeof nodeSpawn,
+  });
+  assert.equal(cadence("RUN-1", join(dir, "cadence.json")), FAKE_PID);
+  assert.deepEqual(cadences, [lowest], "the cadence child");
+});
+
+test("W1-T17888 criterion 2: a real test command under a run child's niceness still starts and stays at the lowest priority", async () => {
+  const wrapped = lowPriorityCommand(process.execPath, ["-e", "process.stdout.write(String(os.getPriority()))"]);
+  assert.notEqual(wrapped.priority, "none", "this host has nice");
+  const read = async (file: string, args: readonly string[]): Promise<string> => {
+    const child = nodeSpawn(file, args, { stdio: ["ignore", "pipe", "inherit"] });
+    let out = "";
+    child.stdout!.on("data", (chunk) => { out += String(chunk); });
+    const [code] = await once(child, "close");
+    assert.equal(code, 0, "nice does not refuse to go past the lowest priority");
+    return out;
+  };
+  assert.equal(await read("nice", ["-n", String(GARDEN_CHILD_NICENESS), wrapped.file, ...wrapped.args]), "19");
 });
 
 test("W1-T13968 criterion 3: a run child whose pid is the daemon's own is never lowered, through any seam", async () => {

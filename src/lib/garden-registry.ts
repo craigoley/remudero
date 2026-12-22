@@ -735,8 +735,11 @@ function priorGardenRuntime(stateDir: string): Map<string, { completedMs?: numbe
  */
 export const GARDEN_CHILD_HEAP_LIMIT_MB = 2048;
 
-/** A garden child's CPU niceness: a heavy pass yields the CPU to the daemon instead of competing on equal terms. */
-export const GARDEN_CHILD_NICENESS = 10;
+/** The CPU niceness of a garden child and of a run child: the lowest there is, so the daemon's one-threaded loop gets a core
+ *  first. The kernel spreads a container's cpu.weight over the CPUs its threads use, in proportion to their weight, so a dozen
+ *  busy children at nice 10 took most of the loop's share with them: on 2026-12-22 it waited for a core 45-48% of the time.
+ *  Not a cap: an idle CPU is still the child's. */
+export const GARDEN_CHILD_NICENESS = 19;
 
 /** Noted once per refusal kind ("nice" | "ionice") when the host will not lower a garden child's priority. */
 export const GARDEN_PRIORITY_DEGRADED_STEP = "garden.priority_degraded";

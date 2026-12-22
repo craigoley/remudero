@@ -768,8 +768,9 @@ const ioniceNoSuchProcess = (error: unknown): boolean => {
 /**
  * W1-T13968: lowers a run child the daemon just started to a garden child's niceness ({@link GARDEN_CHILD_NICENESS}) and a test
  * child's IO class, so the builds, fixes and reviews it starts never compete with the daemon's one-threaded loop on equal terms.
- * Its descendants (worker CLIs, git, tests) inherit both, and a test child's own `nice -n` still lowers it further, relative to
- * this. Nice, not a cap: an idle CPU is still the child's. NEVER throws and never delays the spawn: the IO class change runs
+ * Its descendants (worker CLIs, git, tests) inherit both. That niceness is the lowest there is (W1-T17888), so a test child's own
+ * relative `nice -n` leaves it there: a run child and its tests share alike. Nice, not a cap: an idle CPU is still the child's.
+ * NEVER throws and never delays the spawn: the IO class change runs
  * beside it, and a refusal is logged once per kind as {@link RUN_CHILD_PRIORITY_DEGRADED_STEP}, written on a later turn of the loop
  * (the returned promise settles once it is), and a log that throws is dropped. Each refusal is classed by its own
  * error: only "no such process" (ESRCH, a child already gone) is silent; EPERM, EACCES and any other refusal are noted, even when
