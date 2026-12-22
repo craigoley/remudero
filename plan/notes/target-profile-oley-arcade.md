@@ -1,10 +1,11 @@
 # oley-arcade target profile evidence
 
-Measured on 2026-12-22 against `craigoley/oley-arcade` origin/main, resolved
-through GitHub's main branch API to commit
+Reverified on 2026-12-22 against `craigoley/oley-arcade` origin/main, resolved
+through [GitHub's main branch API](https://api.github.com/repos/craigoley/oley-arcade/branches/main) to commit
 `77c67008f4383400a67ca3a9f8bb15618003dc33`. All target evidence below uses that
-same commit. The local checkout is Remudero, whose HEAD and local origin/main
-both resolve to `5d8d53a7ece4ff4790b9611a48847d4bdeb0b088`.
+same commit. The branch, recursive tree, package.json and ci.yml reads succeeded
+through the GitHub connector. The source census and declaration inventories are
+included below so they can also be reviewed without another remote read.
 
 ## suite roots and runner
 
@@ -24,8 +25,87 @@ Test script: ABSENT. Test-runner dependency: ABSENT. CI test command: ABSENT.
 The package declares neither a test script nor a test-runner dependency;
 `ci.yml` lines 9–12 explicitly explain that the test step is omitted because
 there is no test script. No runner is inferred from the presence of Node.
-Remudero's `contracts/target-profiles.json` at the local origin/main SHA above
+Remudero's `contracts/target-profiles.json` at local origin/main
+`af1548c0619914d7afb913781bbce79391159995`
 also has no `oley-arcade` row or registered suite root/runner.
+
+### Complete source path census
+
+The recursive tree response above contains exactly these 68 paths, in API order;
+a trailing slash denotes one of its 10 directory entries. All other entries are
+files. This includes application sources as a positive control, rather than
+only a filtered search for test names.
+
+```text
+.github/
+.github/dependabot.yml
+.github/workflows/
+.github/workflows/ci.yml
+.github/workflows/claude-review.yml
+.github/workflows/codeql.yml
+.github/workflows/dependabot-auto-merge.yml
+.github/workflows/dependency-review.yml
+.github/workflows/osv-scanner.yml
+.gitignore
+README.md
+SECURITY.md
+app/
+app/apple-icon.tsx
+app/globals.css
+app/icon-192/
+app/icon-192/route.tsx
+app/icon-512/
+app/icon-512/route.tsx
+app/icon.tsx
+app/layout.tsx
+app/manifest.ts
+app/opengraph-image.tsx
+app/page.tsx
+app/robots.ts
+app/sitemap.ts
+components.json
+components/
+components/footer.tsx
+components/game-card.tsx
+components/game-carousel.tsx
+components/hero-section.tsx
+components/navbar.tsx
+components/theme-provider.tsx
+eslint.config.mjs
+lib/
+lib/gamepad-icon.tsx
+next-env.d.ts
+next.config.ts
+package.json
+plan/
+plan/tasks.d/
+plan/tasks.d/OLEYARCADE-T1-navbar-mobile-menu-disclosure-a11y.yaml
+plan/tasks.d/OLEYARCADE-T10-delete-unused-v0-placeholder-user.yaml
+plan/tasks.d/OLEYARCADE-T11-rename-v0-package-name.yaml
+plan/tasks.d/OLEYARCADE-T12-delete-dead-cn-helper-and-deps.yaml
+plan/tasks.d/OLEYARCADE-T13-carousel-active-page-aria-current.yaml
+plan/tasks.d/OLEYARCADE-T14-game-card-play-link-unique-name-new-tab-warning.yaml
+plan/tasks.d/OLEYARCADE-T15-carousel-region-roledescription-live-slides.yaml
+plan/tasks.d/OLEYARCADE-T16-globals-css-prefers-reduced-motion.yaml
+plan/tasks.d/OLEYARCADE-T17-hero-reduced-motion-bounce-fade-scroll.yaml
+plan/tasks.d/OLEYARCADE-T18-game-card-hover-motion-safe.yaml
+plan/tasks.d/OLEYARCADE-T2-hero-scroll-button-focus-visible.yaml
+plan/tasks.d/OLEYARCADE-T3-remove-unused-v0-scaffold-dependencies.yaml
+plan/tasks.d/OLEYARCADE-T4-pin-next-themes-version.yaml
+plan/tasks.d/OLEYARCADE-T5-vitest-suite-and-ci-test-gate.yaml
+plan/tasks.d/OLEYARCADE-T6-remove-v0-debug-console-logs-game-card.yaml
+plan/tasks.d/OLEYARCADE-T7-delete-dead-styles-globals-css.yaml
+plan/tasks.d/OLEYARCADE-T8-delete-unused-v0-placeholder-assets.yaml
+plan/tasks.d/OLEYARCADE-T9-delete-unused-v0-placeholder-logo.yaml
+plan/tasks.yaml
+pnpm-lock.yaml
+postcss.config.mjs
+public/
+public/icon.svg
+public/placeholder.svg
+tailwind.config.ts
+tsconfig.json
+```
 
 ## package.json scripts
 
@@ -43,6 +123,33 @@ in declaration order:
 
 The package declares Node `24.x` and `packageManager: pnpm@10.34.4`.
 
+The complete dependency declarations from the same package blob are reproduced
+here to make the absence of a declared test runner inspectable:
+
+```json
+{
+  "dependencies": {
+    "lucide-react": "^1.94.0",
+    "next": "16.5.3",
+    "next-themes": "0.4.6",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "tailwindcss-animate": "^1.0.7"
+  },
+  "devDependencies": {
+    "@tailwindcss/postcss": "^4.3.5",
+    "@types/node": "^26",
+    "@types/react": "19.3.4",
+    "@types/react-dom": "19.3.0",
+    "eslint": "^9.39.4",
+    "eslint-config-next": "^16.5.3",
+    "postcss": "^8.5.35",
+    "tailwindcss": "^4.3.5",
+    "typescript": "^6"
+  }
+}
+```
+
 ## CI declaration: every ci.yml run line
 
 Source: [.github/workflows/ci.yml](https://github.com/craigoley/oley-arcade/blob/77c67008f4383400a67ca3a9f8bb15618003dc33/.github/workflows/ci.yml),
@@ -59,6 +166,15 @@ lines, in execution order, in the `verify` job on `ubuntu-latest`:
 The workflow triggers on pushes to main and pull requests targeting main.
 Before these commands, it uses checkout, pnpm/action-setup (version from the
 packageManager declaration), and setup-node (Node 24, pnpm cache).
+
+The same workflow's lines 9–12 state:
+
+```yaml
+# Adapted from the v0-word-archipelago sibling ci.yml. One deliberate divergence:
+#   - NO test step: oley-arcade has no `test` script in package.json. A fabricated
+#     green test is worse than none, so the test gate is dropped (add it here when a
+#     real suite exists).
+```
 
 ## Tools required under node_modules/.bin
 
