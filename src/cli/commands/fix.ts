@@ -87,7 +87,7 @@ import { recognizeChangesetClaims, acceptanceAuthorTimeCheck, acceptanceBlockReg
 import { repairedProofsAreSafeToPush, diagnoseUnrunnableProofs, renderBodyDefects } from "../../lib/body-repair.js";
 import { recordHeadProviderAfterPush } from "../../lib/review-provider-provenance.js";
 import { ghRequiredStatusCheckContexts, readLedgerLines, taskIdFromRunBranch } from "../../lib/status.js";
-import { withCodeqlAlertEvidence, CODE_SCANNING_FALSE_POSITIVE_STEP, DEFAULT_SWEEP_POLICY, decideRedBaseRefresh, isCiHarnessPath, actionableGateFailuresFromReasons, dispatchFixSpent, fixRoundNotRunReason, checksStateFromRollup, earlyRedEvidenceRollup, checksPendingSinceFromRollup, deriveDisposition, fixRoundTally, refusalRecurredAfterRuling, repeatedFixRefusalReason, buildFixProgressInput, flakeClaimsForHead, isBlockedCi, renderClarificationQuestion, redQualityGateNames, stillRedRequiredNames, terminalStateReason, type ActionableGateFailure, type CiFailure, type RedBaseRefreshFacts, type LiveStateResult, type OpenPrView, type RollupCheckEntry, type ProofDiscriminationEvidence, type SweepDeps, type SweepPolicy, proofDiscriminationEvidenceFromCriteria, REGENERABLE_ARTIFACT_GENERATORS, ADDITIVE_REGISTRATION_SURFACES, type RegistrationChange, hasCapturedMergeConflictEvidence, clearedConflictEscalationCause, withPrAddedVerbs, isVerbRegistrationPath, ownVerbRegistrationPaths, VERB_REGISTRATION_PATHS, COMMAND_REGISTRY, commandVerbsAddedByDiff } from "../../lib/sweep.js";
+import { withCodeqlAlertEvidence, CODE_SCANNING_FALSE_POSITIVE_STEP, DEFAULT_SWEEP_POLICY, decideRedBaseRefresh, isCiHarnessPath, actionableGateFailuresFromReasons, dispatchFixSpent, fixRoundNotRunReason, checksStateFromRollup, earlyRedEvidenceRollup, checksPendingSinceFromRollup, deriveDisposition, fixRoundTally, refusalRecurredAfterRuling, refusedTwiceOverride, repeatedFixRefusalReason, buildFixProgressInput, flakeClaimsForHead, isBlockedCi, renderClarificationQuestion, redQualityGateNames, stillRedRequiredNames, terminalStateReason, type ActionableGateFailure, type CiFailure, type RedBaseRefreshFacts, type LiveStateResult, type OpenPrView, type RollupCheckEntry, type ProofDiscriminationEvidence, type SweepDeps, type SweepPolicy, proofDiscriminationEvidenceFromCriteria, REGENERABLE_ARTIFACT_GENERATORS, ADDITIVE_REGISTRATION_SURFACES, type RegistrationChange, hasCapturedMergeConflictEvidence, clearedConflictEscalationCause, withPrAddedVerbs, isVerbRegistrationPath, ownVerbRegistrationPaths, VERB_REGISTRATION_PATHS, COMMAND_REGISTRY, commandVerbsAddedByDiff } from "../../lib/sweep.js";
 import { forcedRefreshFields, REFRESH_DECIDED_STEP } from "../../lib/refresh-value.js";
 import { detectReviewFalseBlock, detectCiLogVerdictUnchanged, shouldSelfHealNothingChanged } from "../../lib/fix-rung-classify.js";
 import { censusRefusalRepairable, censusRetryLines } from "../../lib/fix-census-retry.js";
@@ -610,6 +610,46 @@ export interface GeneratorFixResult {
  * so W1-T487's empty-evidence message still means the log was empty (W1-T138, #303/#305/#292/#315).
  */
 export const CI_LOG_LINE_PREFIX_RE = /^[^\t\n]*\t[^\t\n]*\t\S+ ?/;
+
+function serverCloseTypeError(failures: readonly CiFailure[], head: string) {
+  const [failure] = failures;
+  if (failures.length !== 1 || !/^ci-shard \(1\/\d+\)$/.test(failure.name) ||
+      failure.outsidePrRange || (failure.sha && failure.sha !== head)) return undefined;
+  const output = failure.logTail.replace(/\x1b\[[0-9;]*m/g, "");
+  if (/\bnot ok \d+\s*-|# fail [1-9]/.test(output)) return undefined;
+  const diagnostics = output.split("\n").filter(line => /\berror TS\d+:/.test(line));
+  if (diagnostics.length !== 1) return undefined;
+  const diagnostic = diagnostics[0].replace(CI_LOG_LINE_PREFIX_RE, "").trim().replace(/^##\[error\]/, "");
+  const match = /^(test\/[\w/-]+(?:\.[\w-]+)*\.test\.ts)\((\d+),(\d+)\): error TS2345: Argument of type '\(value: void \| PromiseLike<void>\) => void' is not assignable to parameter of type '\(err\?: Error \| undefined\) => void'\.$/.exec(diagnostic);
+  return match && { path: match[1], line: Number(match[2]), column: Number(match[3]) };
+}
+
+/** Build an isolated candidate for the Node close callback error. The Promise resolves on close and rejects on error. */
+async function serverCloseRepairCommit(worktree: string, head: string, error: NonNullable<ReturnType<typeof serverCloseTypeError>>) {
+  const git = (args: string[]) => hostWorktreeGitAsync(worktree, args);
+  const { path, line, column } = error;
+  const changed = await git(["diff", "--name-only", "--no-renames", "-z", `origin/main...${head}`, "--", path]);
+  if (changed !== `${path}\0` || !(await git(["ls-tree", head, "--", path])).startsWith("100644 blob ")) return undefined;
+  const source = await git(["show", `${head}:${path}`]);
+  const lines = source.split("\n");
+  const original = lines[line - 1];
+  const callback = /^(\s+stop: \(\) => new Promise(?:<void>)?\()\(resolve\)( => )([a-zA-Z_$][\w$]*)\.close\(resolve\)(\),\r?)$/.exec(original ?? "");
+  if (!callback || original.indexOf(".close(resolve)") + ".close(".length + 1 !== column ||
+      !/^import \{ createServer(?:, type Server)? \} from ["']node:http["'];$/m.test(source) ||
+      !lines.slice(0, line - 1).some(text => text.trimStart().startsWith(`const ${callback[3]} = createServer(`))) return undefined;
+  lines[line - 1] = `${callback[1]}(resolve, reject)${callback[2]}${callback[3]}.close(error => error ? reject(error) : resolve())${callback[4]}`;
+  const scratch = await mkdtemp(join(tmpdir(), "rmd-fix-close-callback-"));
+  try {
+    const blob = (await hostWorktreeGitAsync(worktree, ["hash-object", "-w", "--stdin"], { input: lines.join("\n") })).trim();
+    const indexGit = (args: string[]) => hostWorktreeGitAsync(worktree, args, { env: { GIT_INDEX_FILE: join(scratch, "index") } });
+    await indexGit(["read-tree", head]);
+    await indexGit(["update-index", "--cacheinfo", `100644,${blob},${path}`]);
+    const tree = (await indexGit(["write-tree"])).trim();
+    return (await git(["commit-tree", tree, "-p", head, "-m", "fix(test): handle server close errors in the callback"])).trim();
+  } finally {
+    await rm(scratch, { recursive: true, force: true });
+  }
+}
 
 export const CI_LOG_BANNER_RE = /^(##\[(group|endgroup)\]|-{3,})/;
 
@@ -3041,6 +3081,17 @@ function changeRefusalInstruction(reason: string): string | undefined {
 
 const TEST_DELETION = "fix-round-test-deletion:";
 
+/** W1-T17531: the hard constraint of the one round admitted past a recurred refusal, built from the newest refusal row. */
+function refusedTwiceConstraint(refusal: Record<string, unknown>): string {
+  const head = String(refusal.head_sha);
+  const file = typeof refusal.file === "string" ? refusal.file : undefined;
+  const title = typeof refusal.test_title === "string" ? refusal.test_title : undefined;
+  return `HARD CONSTRAINT — rounds at this head were refused twice for: ${String(refusal.reason)}` +
+    (file ? `\nRefused file: ${file}` : "") + (title ? `\nRefused test: "${title}"` : "") +
+    `\nThe original text is at ${head}: git show ${head}:${file ?? "<the file named above>"}` +
+    "\nEdit no existing assertion it names; take the approach above instead.";
+}
+
 /** INVARIANT a-round-never-deletes-a-test-unasked: each test file removed by the round needs a review reference. */
 async function readTestDeletionRefusal(
   worktree: string, base: string, head: "HEAD" | undefined, review: FixEvidence["review"], say: (line: string) => void,
@@ -3497,7 +3548,10 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
   let progressRoundReason: string | undefined;
   let pendingReproduction: { reviewedHead: string; decision: FixReproductionDecision;
     criteria: Awaited<ReturnType<typeof reproductionCriteria>> } | undefined;
+  // W1-T17531: the one round admitted past a recurred refusal at a head, and the refusal row it must not repeat.
+  let refusedTwiceRound: { refusal: Record<string, unknown> } | undefined;
   const progressConstraint = () => [opts.constraint, progressApproach && `Progress judge approach: ${progressApproach}`,
+    refusedTwiceRound && refusedTwiceConstraint(refusedTwiceRound.refusal),
     opts.failedApproaches?.length ? `Approaches that did not work (earlier rounds on this criterion):\n${opts.failedApproaches.map(a => `- ${a}`).join("\n")}` : undefined,
     needsDesignNote,
     scopeCorrection?.note,
@@ -3652,6 +3706,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
   // persistent CI/local environment mismatch (never observed, guarded anyway) can spend spinning
   // this rung without ever reaching a worker that could actually diagnose it.
   let generatorFixAttempts = 0;
+  let triedServerCloseRepair = false;
   let evidenceHeadAdopted = false; // W1-T12546: one published-head adoption per rung invocation.
   const GENERATOR_FIX_ATTEMPT_CAP = 2;
   // W1-T1279: every check name EVER observed red across this rung's strikes — the trajectory
@@ -4860,11 +4915,18 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     // W1-T17466: this run's newest round was refused for a reason an earlier round at this head was refused for, and
     // the progress judge ruled between them. Another round would meet the same refusal, so the run stands down.
     const refusalHead = currentMergeConflict !== undefined ? currentPinnedSha ?? review.headSha : review.headSha;
+    refusedTwiceRound = undefined;
     if (roundRows.some(row => row.step === "fix.commit_refused" && row.head_sha === refusalHead)) {
-      const recurred = refusalRecurredAfterRuling([...loopLedgerRows.filter(row => !roundRows.some(local => row.step === local.step &&
-        row.round_id === local.round_id && row.head_sha === local.head_sha && row.strike === local.strike)), ...roundRows],
-      opts.taskId, prNumber, refusalHead);
-      if (recurred !== undefined) {
+      const rows = [...loopLedgerRows.filter(row => !roundRows.some(local => row.step === local.step &&
+        row.round_id === local.round_id && row.head_sha === local.head_sha && row.strike === local.strike)), ...roundRows];
+      const recurred = refusalRecurredAfterRuling(rows, opts.taskId, prNumber, refusalHead);
+      // W1-T17531: the judge has just named an approach no round at this head was briefed with: one more round, once.
+      const override = recurred === undefined ? undefined : refusedTwiceOverride(rows, opts.taskId, prNumber, refusalHead);
+      if (override !== undefined) {
+        refusedTwiceRound = { refusal: override.refusal };
+        progressApproach = override.approach;
+        deps.say(`fix rung: refusal recurred at ${refusalHead}, the judge named a new approach — one more round: ${opts.prUrl}`);
+      } else if (recurred !== undefined) {
         const reason = repeatedFixRefusalReason(recurred);
         deps.log("fix.stood_down", { site: "rung.refused_twice", pr_number: prNumber, head_sha: refusalHead, reason });
         deps.say(`fix rung: standing down — ${reason}: ${opts.prUrl}`);
@@ -5995,6 +6057,62 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         ? { ...evidenceBase, priorPartialWork: opts.priorPartialWork }
         : evidenceBase;
     const fixMode = deriveFixMode(evidence, PROOF_REPAIR_FIX_MODE_RULES);
+    if (fixMode === "ci-log" && !evidence.review && !triedServerCloseRepair && !ownedSessionPushGuard) {
+      const error = serverCloseTypeError(currentCiFailures ?? [], priorHeadSha);
+      if (error) {
+        triedServerCloseRepair = true;
+        const site = "rung.server_close_typecheck";
+        const worktree = opts.worktreePath;
+        const git = (args: string[]) => hostWorktreeGitAsync(worktree, args);
+        const onOriginalHead = async () =>
+          (await git(["symbolic-ref", "-q", "HEAD"])).trim() === `refs/heads/${opts.branch}` &&
+          (await git(["rev-parse", "HEAD"])).trim() === priorHeadSha &&
+          (await git(["status", "--porcelain", "--untracked-files=all"])).length === 0 &&
+          await (deps.readRemoteBranchHead ?? lsRemoteBranchHead)(worktree, opts.branch) === priorHeadSha &&
+          deps.branchClaim?.verify?.() === undefined;
+        let repairedHead: string | undefined;
+        try {
+          const candidate = await onOriginalHead() ? await serverCloseRepairCommit(worktree, priorHeadSha, error) : undefined;
+          if (candidate) {
+            const checked = await checkFixRoundPreflight(worktree, priorHeadSha, candidate, () => {},
+              { branch: opts.branch, startHead: priorHeadSha,
+                unread: reason => deps.log("fix.gate_read_error", { site, reason }) },
+              opts.fixPreflightBudgetMs, undefined, opts.partialRepairTypecheck);
+            if (checked.outcome === "passed" && await onOriginalHead()) {
+              await git(["merge", "--ff-only", "--no-edit", candidate]);
+              repairedHead = candidate;
+            }
+          }
+        } catch (error) {
+          deps.log("fix.gate_read_error", { site, reason: String(error).slice(0, 500) });
+        }
+        if (repairedHead) {
+          const head = repairedHead;
+          gateRoundStartSha = priorHeadSha;
+          const pushed = await landRoundPush(() => deps.push(worktree, opts.branch, head, priorHeadSha), head, site);
+          if (pushed === "refused") continue;
+          if (pushed) return finish(pushed);
+          const landing = await roundLanding(head);
+          if (landing.landed) {
+            const headSha = landing.remoteHead ?? head;
+            const roundId = `${opts.runId}:server-close:${headSha}`;
+            deps.say(`fix rung: repaired the server close callback in ${error.path} without spending a strike`);
+            if (opts.handOffCiWait) return handOffCi({ roundId, headSha, priorHeadSha, strikes, retriggers,
+              generatorAttempts: generatorFixAttempts, mode: fixMode });
+            const ci = await deps.waitForCiGreen(opts.prUrl, deps.log);
+            const handoff = ciHandoff(ci);
+            if (handoff) return finish(handoff);
+            const claimLost = branchClaimLost();
+            if (claimLost) return finish(claimLost);
+            noteCiWait(ci);
+            const outcome = await completeCi(ci, { roundId, priorHeadSha, pushedHeadSha: headSha, fixMode,
+              transcript: "", priorUnmetClaims: new Set() });
+            if (outcome) return outcome;
+            continue;
+          }
+        }
+      }
+    }
     if (fixMode === "ci-log" && !evidence.review) {
       let mainSha: string | undefined;
       const inherited = await ciShardInheritedTscPrevention(currentCiFailures ?? [],
@@ -7034,6 +7152,9 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         ...roundDiffEvidence,
         // W1-T1219: the spawn's own elapsed milliseconds — see spawnFixWorkerBounded's own doc.
         elapsed_ms: spawnElapsedMs,
+        // W1-T17531: the approach this round was briefed with, and whether it was the round admitted past a recurred refusal.
+        ...(progressApproach ? { progress_approach: progressApproach } : {}),
+        ...(refusedTwiceRound ? { refused_twice_override: true } : {}),
         // The ci-friction gardener prices a ci-log round against each check and failing test.
         // W1-T9057: plus the failing titles, a bounded excerpt and where the tail came from, so the filing
         // the gardener drafts can show the rounds it priced instead of "(none recorded)".
