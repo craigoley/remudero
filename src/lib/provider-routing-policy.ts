@@ -105,9 +105,12 @@ export interface ProviderRoutingPolicyReadDeps {
   readFile?: (path: string, encoding: BufferEncoding) => string;
 }
 
+/** W1-T17796: `excluded` means the caller left the provider out on purpose, so its capacity was never judged. */
+export type ProviderPreferenceBypassReason = "unreadable" | "below-reserve" | "excluded";
+
 export interface ProviderRoutingPolicySelection {
   selection: ProviderSelection;
-  preferenceBypass?: { provider: WorkerProviderId; reason: "unreadable" | "below-reserve" };
+  preferenceBypass?: { provider: WorkerProviderId; reason: ProviderPreferenceBypassReason };
 }
 
 export class ProviderRoutingPolicyError extends Error {
