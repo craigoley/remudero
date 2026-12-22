@@ -5,7 +5,7 @@ import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { defaultRunGate, preopenGateLedgerFields, runPreopenGate } from "#src/lib/preopen-gate.js";
+import { defaultRunGate, gateProgress, preopenGateLedgerFields, readPreflightStepLog, runPreopenGate } from "#src/lib/preopen-gate.js";
 import { compileCacheSize, createGateSandboxMetrics, parseGateSandboxMeasurement, privateTmpBytes, tsxCacheRoot } from "#src/lib/gate-sandbox-metrics.js";
 import { preflightCommand, preflightSummaryTarget } from "#src/run-task.js";
 import { repoRoot } from "#test/helpers/repo-root.js";
@@ -263,4 +263,21 @@ test("W1-T9739: observing preflight preserves its check commands and verdict", a
   assert.equal(plain.exit, 0);
   assert.ok(plain.calls.length > 0);
   assert.deepEqual(observed, plain);
+});
+
+test("W1-T17901 criterion 2: rmd preflight writes each step it begins and ends to its step log, jobs of the fast tier included", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "rmd-w17901-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = join(dir, "steps.ndjson"), said: string[] = [];
+  t.mock.method(process.stderr, "write", (chunk: unknown) => { said.push(String(chunk)); return true; });
+  t.mock.method(console, "log", () => {});
+  t.mock.method(console, "error", () => {});
+  await preflightCommand(["--light", "--step-log", path], { spawn: () => ({ status: 0, stdout: "", stderr: "" }), projectRoot: repoRoot() });
+  const log = readPreflightStepLog(path);
+  assert.ok(Array.isArray(log));
+  const units = log.flatMap((line) => (typeof line.started === "string" ? [line.started] : []));
+  for (const unit of ["default", "typecheck", "fast", "claims", "fast-coverage"]) assert.ok(units.includes(unit), `${unit} in ${units.join(", ")}`);
+  assert.ok(!units.includes("rule-checks"), "a job the light gate skips never begins");
+  assert.equal(gateProgress(log, 0)!.runningUnits, undefined, "everything that began also ended");
+  assert.ok(said.some((line) => line.includes('"preflight.phase"')), "the phase lines still go to stderr");
 });

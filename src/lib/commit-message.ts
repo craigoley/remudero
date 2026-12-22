@@ -707,6 +707,8 @@ export interface PreflightDeps {
   range?: PreflightRange;
   spawn?: PreflightSpawn;
   onPhase?: PreflightPhaseReporter;
+  /** Receives the typecheck's test-slot log lines in place of stderr. */
+  slotLog?: (line: string) => void;
 }
 
 /**
@@ -720,7 +722,7 @@ export function runPreflight(repoRoot: string, deps: PreflightDeps = {}): Prefli
   const spawn = deps.spawn ?? defaultPreflightSpawn;
   const steps: PreflightStepResult[] = [
     observeSynchronousPreflightPhase("commitlint", () => commitlintStep(repoRoot, range, spawn), deps.onPhase),
-    observeSynchronousPreflightPhase("typecheck", () => typecheckStep(repoRoot, spawn), deps.onPhase),
+    observeSynchronousPreflightPhase("typecheck", () => typecheckStep(repoRoot, spawn, deps.slotLog ? { log: deps.slotLog } : {}), deps.onPhase),
     observeSynchronousPreflightPhase("emitter-checks", () => emitterChecksStep(repoRoot, range, spawn), deps.onPhase),
   ];
   return { steps, ok: steps.every((s) => s.ok) };

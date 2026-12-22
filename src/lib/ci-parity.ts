@@ -3544,6 +3544,10 @@ export interface PreflightStepLog {
   plan(phases: readonly string[], fastJobs: readonly string[], lightSkipped?: readonly string[]): void;
   phase(name: string, value: unknown, ms: number): void;
   job(job: string, ok: boolean, ms: number): void;
+  /** W1-T17901: a phase, step or job began or ended, so a killed gate names what it was in. */
+  running(unit: string, now: boolean): void;
+  /** W1-T17901: one test-slot log line; a wait for host memory and its end are kept, every other line is not. */
+  slotLine(line: string): void;
 }
 
 export function createPreflightStepLog(path: string): PreflightStepLog {
@@ -3573,6 +3577,15 @@ export function createPreflightStepLog(path: string): PreflightStepLog {
       });
     },
     job: (job, ok, ms) => write({ job, ok, ms: Math.round(ms) }),
+    running: (unit, now) => write({ [now ? "started" : "ended"]: unit, at: systemClock.now() }),
+    slotLine: (line) => {
+      const waiting = line.includes('"test_slot.static_waiting"');
+      if (!waiting && !/"test_slot\.static_(?:admitted|wait_bound_exceeded|exceeds_host)"/.test(line)) return;
+      const { label, headroomMiB, needMiB, holders } = JSON.parse(line) as Record<string, unknown>;
+      write(waiting
+        ? { memory_wait: { label, headroom_mib: headroomMiB, need_mib: needMiB, holders: Array.isArray(holders) ? holders.length : 0 }, at: systemClock.now() }
+        : { memory_wait: null, at: systemClock.now() });
+    },
   };
 }
 
@@ -3730,11 +3743,15 @@ export function runPreflightFast(repoRoot: string, deps: PreflightFastDeps = {})
   const lightSkips = (job: string) => deps.light === true && LIGHT_GATE_SKIPPED_JOBS.includes(job);
   const logged = (i: number, step: CiParityStepResult) => {
     // A job the light gate skips names no unit of it, so it leaves no record.
-    if (!lightSkips(gateSteps[i].job)) deps.stepLog?.job(gateSteps[i].job, step.ok, timings[i].snapshot().durationMs ?? 0);
+    if (!lightSkips(gateSteps[i].job)) {
+      deps.stepLog?.job(gateSteps[i].job, step.ok, timings[i].snapshot().durationMs ?? 0);
+      deps.stepLog?.running(gateSteps[i].job, false);
+    }
     return step;
   };
   const steps = gateSteps.map(({ job, script, runner, boundMs, retainSuccessOutput, skipWhenAbsent }, i) => {
     const spawn = timings[i].wrap("initial");
+    if (!lightSkips(job)) deps.stepLog?.running(job, true);
     return logged(i, runStep(job, () => {
       if (skipWhenAbsent !== undefined && !existsSync(join(repoRoot, skipWhenAbsent))) {
         return { ok: true, detail: `SKIPPED — no ${skipWhenAbsent}/ directory in this checkout; nothing for ${job} to check here` };

@@ -224,7 +224,7 @@ test("W1-T11105 criterion 2: a gate the backstop ended still records what the li
   const withLog = await gate(killed(stepLog({ "census-precheck": null })));
   const without = await gate(killed(undefined));
   assert.equal(withLog.kind, "unmeasured");
-  assert.deepEqual({ ...withLog, light: undefined, durationMs: 0 }, { ...without, light: undefined, durationMs: 0 }, "the full gate decides exactly as before");
+  assert.deepEqual({ ...withLog, light: undefined, progress: undefined, durationMs: 0 }, { ...without, light: undefined, progress: undefined, durationMs: 0 }, "the full gate decides exactly as before");
   const fields = preopenGateLedgerFields(withLog);
   assert.equal(fields.light_result, "pass", "every light unit finished green before the kill");
   assert.deepEqual(fields.light_failed, []);

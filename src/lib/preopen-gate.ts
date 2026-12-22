@@ -139,6 +139,8 @@ export type PreopenGateResult = (
   | ({ kind: "unmeasured"; reason: string; durationMs: number; deadlineEnforcedBy?: GateDeadlineEnforcer; containment?: GateContainmentMode } & GateStepDetail)
   | { kind: "skipped"; reason: "gate-unhealthy"; durationMs: number }
 ) & { sandboxMetrics?: GateSandboxMeasurement; containment?: GateContainmentMode; backstopMs?: number; backstopBasis?: PreopenGateHealth["backstopBasis"]; canary?: boolean; light?: LightGateShadow; gateMode?: "light";
+  /** W1-T17901: what the gate was in and what it waited for, from its step log. */
+  progress?: GateProgress;
   /** W1-T11257: the shadow producer audit of a measured tree; it never changes the kind or the steps. */
   producerAudit?: ProducerAudit };
 
@@ -566,6 +568,44 @@ export function readPreflightStepLog(
   return records;
 }
 
+/** W1-T17901: how long a gate waited for host memory, and, when it was cut off, what it was in and what it waited for. */
+export interface GateProgress {
+  memoryWaitedMs: number;
+  /** The units begun and not ended, outermost first; absent once every one ended. */
+  runningUnits?: string[];
+  /** The wait still open when the gate ended. */
+  waitingFor?: Record<string, unknown> & { for_ms: number };
+}
+
+/** What a step log says a gate was doing when it ended at `endedAt`; an unreadable log says nothing. */
+export function gateProgress(log: PreflightStepRecord[] | { unreadable: string }, endedAt: number): GateProgress | undefined {
+  if (!Array.isArray(log)) return undefined;
+  const running: string[] = [];
+  let memoryWaitedMs = 0;
+  let open: { at: number; wait: Record<string, unknown> } | undefined;
+  for (const record of log) {
+    if (typeof record.started === "string") running.push(record.started);
+    const ended = typeof record.ended === "string" ? running.lastIndexOf(record.ended) : -1;
+    if (ended >= 0) running.splice(ended, 1);
+    if (record.memory_wait === undefined || typeof record.at !== "number") continue;
+    if (open !== undefined) memoryWaitedMs += Math.max(0, record.at - open.at);
+    open = record.memory_wait !== null && typeof record.memory_wait === "object"
+      ? { at: record.at, wait: record.memory_wait as Record<string, unknown> } : undefined;
+  }
+  const waitingFor = open === undefined ? undefined : { ...open.wait, for_ms: Math.max(0, endedAt - open.at) };
+  return { memoryWaitedMs: memoryWaitedMs + (waitingFor?.for_ms ?? 0), ...(running.length > 0 ? { runningUnits: running } : {}), ...(waitingFor ? { waitingFor } : {}) };
+}
+
+/** W1-T17901: the progress fields on the `implement.preopen_gate` row. They decide nothing. */
+function gateProgressLedgerFields(progress: GateProgress | undefined): Record<string, unknown> {
+  if (progress === undefined) return {};
+  return {
+    memory_waited_ms: progress.memoryWaitedMs,
+    ...(progress.runningUnits ? { ended_in: progress.runningUnits } : {}),
+    ...(progress.waitingFor ? { ended_waiting_for_memory: progress.waitingFor } : {}),
+  };
+}
+
 /**
  * W1-T11105: the light gate's verdict from the full run's step log. Its units are every planned phase but "fast",
  * every fast-gate job but {@link LIGHT_GATE_SKIPPED_JOBS}, and the census counts. Any failed unit fails it; a unit
@@ -797,14 +837,16 @@ export async function runPreopenGate(worktreePath: string, deps: PreopenGateOpti
 async function measurePreopenGate(worktreePath: string, deps: PreopenGateOptions, backstopMs: number, startedAt: number): Promise<PreopenGateResult> {
   const now = () => (deps.clock ?? systemClock).now();
   const run = await (deps.runGate ?? ((cwd) => defaultRunGate(cwd, undefined, deps.log, { backstopMs, clock: deps.clock }, { contain: deps.contain, readFile: deps.readFile })))(worktreePath);
-  const classified = classifyGateRun(run, now() - startedAt);
+  const endedAt = now();
+  const classified = classifyGateRun(run, endedAt - startedAt);
   // W1-T11105: the light gate's shadow is judged against the fast gate alone, before procfs or the push gate add steps.
   const derived = run.stepLog === undefined ? undefined : deriveLightGate(run.stepLog, classified);
   // W1-T11818: when the child ran the light job set, that run is the gate and the step log decides whether it passed.
   const lightMode = run.gateMode === "light";
   const fast = lightMode ? lightGateVerdict(classified, derived) : classified;
   const light = lightMode ? lightModeShadow(derived) : derived;
-  const lightShadow = <R extends PreopenGateResult>(result: R): R => (light === undefined && !lightMode ? result : { ...result, ...(light === undefined ? {} : { light }), ...(lightMode ? { gateMode: "light" as const } : {}) });
+  const progress = run.stepLog === undefined ? undefined : gateProgress(run.stepLog, endedAt);
+  const lightShadow = <R extends PreopenGateResult>(result: R): R => (light === undefined && !lightMode && progress === undefined ? result : { ...result, ...(light === undefined ? {} : { light }), ...(lightMode ? { gateMode: "light" as const } : {}), ...(progress === undefined ? {} : { progress }) });
   if (fast.kind === "unmeasured") return lightShadow(fast);
   // W1-T11257: in shadow, recorded beside the gate's own verdict and never handed to the worker.
   const audited = await shadowProducerAudit(worktreePath, deps);
@@ -915,6 +957,7 @@ export function preopenGateLedgerFields(result: PreopenGateResult): Record<strin
     ...containment,
     ...(result.sandboxMetrics ?? (result.containment === "sandboxed" ? { sandbox_unmeasured: "the child wrote no sandbox measurement" } : {})),
     ...lightGateLedgerFields(result.light),
+    ...gateProgressLedgerFields(result.progress),
     ...(result.gateMode === "light" ? { gate_mode: "light", light_skipped_jobs: [...LIGHT_GATE_SKIPPED_JOBS] } : {}),
     ...(result.producerAudit ? { producer_audit: producerAuditLedgerField(result.producerAudit) } : {}),
     ...(push ? {
