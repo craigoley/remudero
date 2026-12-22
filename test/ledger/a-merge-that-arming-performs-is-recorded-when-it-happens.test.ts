@@ -104,13 +104,16 @@ test("W1-T17885 criterion 4: a light pass on an old list leaves out a pull reque
   const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}t17885-`));
   try {
     const ledgerPath = join(root, "ledger.ndjson");
-    const terminal = (prNumber: number, state: string, repo = "r") =>
-      ({ ts: new Date().toISOString(), run_id: "T17885", task_id: "SWEEP", step: PR_TERMINAL_STEP, pr_number: prNumber, pr_url: `https://github.com/o/${repo}/pull/${prNumber}`, state });
+    const terminal = (prNumber: number, state: string, repo = "r", atMs = Date.now()) =>
+      ({ ts: new Date(atMs).toISOString(), run_id: "T17885", task_id: "SWEEP", step: PR_TERMINAL_STEP, pr_number: prNumber, pr_url: `https://github.com/o/${repo}/pull/${prNumber}`, state });
     const readStartedAtMs = Date.now() - 60_000;
-    writeFileSync(ledgerPath, [terminal(1, "merged"), terminal(2, "closed"), terminal(3, "merged", "other")]
+    writeFileSync(ledgerPath, [terminal(1, "merged"), terminal(2, "closed"), terminal(3, "merged", "other"),
+      terminal(4, "merged", "r", readStartedAtMs - 45_000)]
       .map((row) => JSON.stringify(row)).join("\n") + "\n");
     assert.deepEqual((await withoutMergedPrs([view(1), view(2), view(3)], ledgerPath, readStartedAtMs)).map((pr) => pr.prNumber), [2, 3],
       "a closed pull request can reopen, and another repository's number is another pull request");
+    assert.deepEqual(await withoutMergedPrs([view(4)], ledgerPath, readStartedAtMs), [],
+      "a list answered from the broker's cache can hold a pull request that merged before the read began");
 
     const posted: number[] = [];
     const plan: Plan = { tasks: [], byId: new Map() };
