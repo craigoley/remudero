@@ -8983,6 +8983,23 @@ export function reviewViewSettledFromDeliveredFailure(
   return settled === undefined ? undefined : { view: settled.view, basis: "verdict-without-status", deliveredAt: String(settled.row.ts) };
 }
 
+/** W1-T17754 — a passed view whose exact-input attempt count was read before the pass's own success row. The count is taken
+ *  when the open-PR list is read, and passes reuse a list for minutes, so a review posted since still counts as none and
+ *  the pass asks for it again. Only the newest full verdict of the same head and input, a success, moves the count.
+ *  OBSERVED 2026-12-21 on #23093: posted 22:46:35Z, held as "no matching completed review.posted evidence" at 22:54:33Z
+ *  from a list read at 22:42:32Z, while the same pass deduped the review as already DELIVERED. */
+export function reviewAttemptsSettledFromDeliveredSuccess(
+  pr: OpenPrView,
+  delivered: boolean,
+  lines: ReadonlyArray<Record<string, unknown>>,
+): OpenPrView | undefined {
+  if (!delivered || pr.reviewState !== "success" || pr.priorReviewAttemptsForInput !== 0) return undefined;
+  const posted = postedRowsForInput(pr, lines);
+  const row = newestFullVerdictRow(posted);
+  if (row?.state !== "success" || typeof row.ts !== "string") return undefined;
+  return { ...pr, priorReviewAttemptsForInput: posted.length, reviewInputLastAttemptAt: row.ts };
+}
+
 function deliveredFailureView(
   pr: OpenPrView,
   lines: ReadonlyArray<Record<string, unknown>>,
@@ -16021,12 +16038,22 @@ export function fleetAnswerWouldRearm(pr: OpenPrView, policy: SweepPolicy, now: 
   return selectDispositionRule(probe, policy, now).rule === ANSWER_REARM_RULE;
 }
 
-/** Read unread rollups and CI waits once more before deriving the pass's actions.
+/** W1-T17754 — did the fleet's own full success for this exact head and input land after the open-PR list was read? The list
+ *  then predates the verdict, so its checks, review state and attempt count may all be old: the PR is read once more. */
+export function passedSinceListRead(
+  pr: OpenPrView, listReadStartedAtMs: number | undefined, lines: ReadonlyArray<Record<string, unknown>>,
+): boolean {
+  if (listReadStartedAtMs === undefined) return false;
+  const row = newestFullVerdictRow(postedRowsForInput(pr, lines));
+  return row?.state === "success" && Date.parse(String(row.ts)) > listReadStartedAtMs;
+}
+
+/** Read unread rollups, CI waits and PRs passed since the list once more before deriving the pass's actions.
  *  A failed read keeps the original view. A rate-limit refusal ends the re-reads:
  *  every later one would spend the same exhausted budget. */
 async function rereadWaitingRollups(
   openPrs: OpenPrView[], reread: SweepDeps["rereadPrAtAct"], stop: () => boolean,
-  policy: SweepPolicy, now: number,
+  policy: SweepPolicy, now: number, passedSinceList: (pr: OpenPrView) => boolean,
 ): Promise<{ openPrs: OpenPrView[]; rowFields: Map<number, Record<string, unknown>> }> {
   const views = [...openPrs];
   const rowFields = new Map<number, Record<string, unknown>>();
@@ -16036,14 +16063,16 @@ async function rereadWaitingRollups(
     const pendingCi = pr.checksState === "pending" && pr.isDraft !== true &&
       (pr.reviewState === "success" || pr.reviewState === "pending") &&
       disposition.disposition === "wait" && disposition.blocker === "awaiting-ci";
-    if (pr.rollupUnreadable !== true && !pendingCi) continue;
+    const passedSince = passedSinceList(pr);
+    if (pr.rollupUnreadable !== true && !pendingCi && !passedSince) continue;
     if (stop()) break;
     try {
       const fresh = await reread(pr);
       if (fresh === undefined) rowFields.set(pr.prNumber, { rollup_reread_error: "the re-read found the PR no longer open" });
       else if (fresh.rollupUnreadable !== true) {
         views[index] = fresh;
-        rowFields.set(pr.prNumber, { rollup_reread: true, ...(pendingCi ? { pending_ci_reread: true } : {}) });
+        rowFields.set(pr.prNumber, { rollup_reread: true, ...(pendingCi ? { pending_ci_reread: true } : {}),
+          ...(passedSince ? { passed_since_list_reread: true } : {}) });
       }
     } catch (error) {
       // The reason rides this PR's disposed row; the original view keeps it waiting.
@@ -24936,6 +24965,10 @@ export interface DetachedSweepActionDescriptor {
 }
 
 const detachedSweepActions = new Map<Promise<void>, DetachedSweepActionRegistration>();
+const lightPassActionLengths: number[] = [];
+/** W1-T17813: how long each light-pass action this process finished took, one number per action. The restart drain predicts
+ *  the actions in flight from them; with none finished, or one older than all of them, the wait stays unmeasured. */
+export function lightPassActionLengthsMs(): readonly number[] { return lightPassActionLengths; }
 const detachedPhaseListeners = new Set<() => void>();
 const detachedDescriptors = new WeakMap<DetachedSweepActionDescriptor, Promise<void>>();
 const fixAdmissionSince = new Map<string, number>();
@@ -25031,7 +25064,10 @@ export function detachSweepAction(
     () => undefined,
   );
   detachedSweepActions.set(held, registration);
-  void held.finally(() => detachedSweepActions.delete(held));
+  void held.finally(() => {
+    detachedSweepActions.delete(held);
+    if (registration.actionKind === "light-pass-action") lightPassActionLengths.push(Math.max(1, systemClock.now() - registration.startedAtMs));
+  });
   return onPhase;
 }
 
@@ -28715,8 +28751,11 @@ async function runSweepPinned(
   // W1-T7736: the sweep never disposes, reviews, fixes or refreshes a merge-queue rehearsal's replay PR.
   for (const pr of openPrs.filter(isMergeQueueReplayPr)) log("sweep.replay_pr_excluded", { pr_number: pr.prNumber, head_ref: pr.headRefName });
   openPrs = openPrs.filter((pr) => !isMergeQueueReplayPr(pr));
+  let rowsAtStart: ReadonlyArray<Record<string, unknown>> | undefined;
   const rollupRereads = await rereadWaitingRollups(openPrs, deps.dryRun ? undefined : deps.rereadPrAtAct,
-    () => deps.continueReviewAdmissions?.restartDecided?.() === true, policy, now);
+    () => deps.continueReviewAdmissions?.restartDecided?.() === true, policy, now,
+    (pr) => deps.listReadStartedAtMs !== undefined &&
+      passedSinceListRead(pr, deps.listReadStartedAtMs, rowsAtStart ??= readLedger(deps.ledgerPath)));
   openPrs = rollupRereads.openPrs;
   const mergeBaseKey = (pr: OpenPrView) => `${pr.prNumber}@${pr.headSha}`;
   const judgmentPool = sweepJudgmentPool(deps);
@@ -29204,8 +29243,9 @@ async function runSweepPinned(
     ledger: ledgerLines,
   });
   const loopRemedyDue = async (pr: OpenPrView, decision: LoopDecision): Promise<boolean> => {
-    if (deps.dryRun || decision.route === "continue" || decision.route === "await-operator" ||
-        (decision.route !== "push-through" && deps.parkedPr === undefined) || pr.progressEscalation !== undefined) return false;
+    // W1-T17912: a split or a rebuild is recorded only, because 10 of the 11 PRs the price chose for one went on to merge.
+    // It may act again when, of at least 20 settled PRs whose loop.decision row recorded one, 80% closed unmerged.
+    if (deps.dryRun || decision.route !== "push-through" || pr.progressEscalation !== undefined) return false;
     const lastJudgment = ledgerLines.findLast(row => row.pr_number === pr.prNumber && row.head_sha === pr.headSha &&
       (row.step === "fix.progress_judged" || row.step === "fix.progress_reused"));
     if (lastJudgment?.verdict === "escalate") return false;
@@ -31123,6 +31163,12 @@ async function runSweepPinned(
     if (row.step === "sweep.disposed" && typeof row.pr_number === "number" && row.loop_decision !== undefined)
       loopDecisions.set(row.pr_number, row.loop_decision);
   }
+  // W1-T17912: a PR is recorded once, and once more when a PR first recorded with no remedy reaches one.
+  const takesNoRemedy = (route: unknown): boolean => route === "continue" || route === "await-operator";
+  const loopRouteUnrecorded = (prNumber: number, decision: LoopDecision): boolean => {
+    const last = loopDecisions.get(prNumber) as { route?: unknown } | undefined;
+    return last === undefined || (takesNoRemedy(last.route) && !takesNoRemedy(decision.route));
+  };
   const recordLoopDecision = (pr: OpenPrView, decision: LoopDecision, shadow: boolean) => {
     const receipt = { ts: clockFromMillisFn(() => now).iso(), step: "loop.decision", run_id: deps.runId, task_id: pr.taskId ?? "SWEEP",
       pr_number: pr.prNumber, head_sha: pr.headSha, shadow, ...decision };
@@ -31305,7 +31351,7 @@ async function runSweepPinned(
     }
 
     const observation = loopObservations.get(lightPassHeadKey(pr));
-    if (!deps.dryRun && observation && !loopDecisions.has(pr.prNumber)) recordLoopDecision(pr, observation, true);
+    if (!deps.dryRun && observation && loopRouteUnrecorded(pr.prNumber, observation)) recordLoopDecision(pr, observation, true);
     // Preview writes nothing; unchanged contradictory reviews checkpoint only when backoff is due.
     if (!deps.dryRun && !quietContradictoryRows.has(index) && !(deduped && gardenRecordRefusals.has(pr.prNumber))) {
       // W1-T2345 — this PASS's own repeat-streak figures, computed once per PR earlier in the walk
@@ -31598,6 +31644,7 @@ async function runSweepPinned(
     const settledView = reviewViewSettledFromDeliveredFailure(pr, prior.reviewDelivered.has(reviewOutcomeKeyForPr(pr)),
       ledgerLines, reviewOutcomeKeyForPr(pr));
     if (settledView !== undefined) pr = settledView.view;
+    pr = reviewAttemptsSettledFromDeliveredSuccess(pr, prior.reviewDelivered.has(reviewOutcomeKeyForPr(pr)), ledgerLines) ?? pr;
     const hostGapRefusal = prior.reviewHostGapRefusals.get(reviewOutcomeKeyForPr(pr));
     const dispositionView = promiseHarvestRetryView(completedRefusalRetryView(pr, prior), ledgerLines, deps.sampleLoad, now,
       claimHeartbeats);
@@ -34002,31 +34049,8 @@ async function runSweepPinned(
                   return false;
                 }
                 if (loopDecision && await loopRemedyDue(pr, loopDecision)) {
-                  const route = loopDecision.route;
-                  const why = `loop decision ${loopDecision.trigger}: ${route}`;
-                  const host = deps.parkedPr;
-                  if ((route === "split" || route === "close-and-rebuild") && host) {
-                    const remedy = route === "split" ? "split-follow-up" : route;
-                    const parkedFacts = await parkedPrFacts(pr, { redChecks: redCheckNames(pr).filter(r => !r.startsWith("review:")),
-                      fixModelOrder: policy.fixModelOrder ?? DEFAULT_FIX_MODEL_ORDER }, ledgerLines, host);
-                    const parked = await actOnParkedPr(pr, { remedy, reason: why, inputCriteria: parkedFacts.unmetCriteria },
-                      parkedFacts, ledgerLines, host, { runId: deps.runId, ledgerTaskId: escalationTaskIdFor(pr),
-                        nowIso: clockFromMillisFn(() => now).iso(), cause: "loop-decision", text: why,
-                        append: row => appendLine(deps.ledgerPath, row), ...parkedPrLiveHead(deps, pr) });
-                    if (parked.liveHeadSha !== undefined || parked.heldTaskId !== undefined && parked.error === undefined) {
-                      acted = parked.liveHeadSha === undefined;
-                      spent = false;
-                      byDisposition[disposition]--;
-                      disposition = "wait";
-                      byDisposition[disposition]++;
-                      ruleBlockerByIndex.set(prIndex, acted && parked.remedy === "split-follow-up" ? "awaiting-review" : "other");
-                      reason = parked.reason;
-                      if (acted) recordLoopDecision(pr, { ...loopDecision, route: parked.remedy === "split-follow-up" ? "split" : "close-and-rebuild" }, false);
-                      return false;
-                    }
-                  } else if (route === "push-through") {
-                    pushThrough = loopDecision;
-                  }
+                  const why = `loop decision ${loopDecision.trigger}: ${loopDecision.route}`;
+                  pushThrough = loopDecision;
                   progressDecision = { verdict: "continue", reason: why };
                   pr.progressContinue = { reason: why };
                   return true;
@@ -40575,8 +40599,14 @@ function reviewAdmissionQueueDepth(
  *  it posted itself. Every other blocker keeps its own lane. */
 function reviewerCodeAdmissionDue(pr: OpenPrView, policy: SweepPolicy, now: number,
   lines: ReadonlyArray<Record<string, unknown>>): boolean {
-  const disposition = deriveDisposition(pr, policy, now).disposition;
+  const derived = deriveDisposition(pr, policy, now);
+  const disposition = derived.disposition;
   if (isReviewLaneDisposition(disposition)) return true;
+  // W1-T16930: the parked-PR remedy hands this contradictory failure to review. Count it before the light pass
+  // selects its batch, too; otherwise only a full sweep can reach that remedy. Outcome dedup still gates admission.
+  if (derived.reason === CONTRADICTORY_REASON && pr.checksState === "green" &&
+      pr.requiredContextsUnreadable !== true && pr.isPlanFiling !== true && pr.isDraft !== true &&
+      (pr.unmetCriteria?.length ?? 0) === 0) return true;
   if (disposition === "wait") return (pr as SweepPrView).requeuePendingUnreviewed === true;
   return disposition === "mergeable" && reviewerCodeRequeueStanding(pr, lines).queued;
 }

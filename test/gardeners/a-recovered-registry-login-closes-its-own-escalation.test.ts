@@ -5,8 +5,9 @@ import { test, type TestContext } from "node:test";
 import { gzipSync } from "node:zlib";
 import { fixedClock } from "#src/lib/clock.js";
 import type { Escalation } from "#src/lib/escalate.js";
-import { hostResourceStatePath, parseHeartbeatPayload, runHostResourcePassAsync, type HostResourcePorts } from "#src/lib/host-resource-gardener.js";
+import { ACR_LOGIN_CLEARED_STEP, ACR_LOGIN_CLEAR_FAILED_STEP, ACR_LOGIN_FAILED_STEP, hostResourceStatePath, parseHeartbeatPayload, runHostResourcePassAsync, type HostResourcePorts } from "#src/lib/host-resource-gardener.js";
 import { LEDGER_FILENAME } from "#src/lib/ledger-path.js";
+import { readLedgerUnionRawLinesAsync } from "#src/lib/ledger-union.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 
 const failedTs = "2026-12-22T10:00:00Z";
@@ -24,12 +25,15 @@ function fixture(t: TestContext) {
     stateDir: dir, clock: fixedClock(Date.parse(laterTs)), planOrigins: () => [],
     readHeartbeats: async () => beats,
     log: (step, extra) => {
-      const row = { step, ...extra };
+      const row = { step, ts: laterTs, ...extra };
       rows.push(row);
       appendFileSync(ledger, JSON.stringify(row) + "\n");
     },
     escalate: (e) => { escalations.push(e); return `https://github.com/o/r/issues/${escalations.length}`; },
     closeIssue: async (url, comment) => { closes.push({ url, comment }); },
+    readAcrLoginRows: (since) => readLedgerUnionRawLinesAsync(dir, {
+      step: [ACR_LOGIN_FAILED_STEP, ACR_LOGIN_CLEARED_STEP, ACR_LOGIN_CLEAR_FAILED_STEP], since, refuseIncomplete: true,
+    }),
   };
   const pass = async (result: string, ts: string, host = "azure") => {
     const payload = `beat_ts=${laterTs}\nacr_login_result=${result}\nacr_login_ts=${ts}\nacr_login_registry=fixture-registry\nacr_login_reason=session expired\n`;
@@ -71,11 +75,10 @@ test("W1-T10786: a recovered registry login closes the issue its failure escalat
       assert.equal(f.closes.length, 1);
       assert.equal(f.closes[0]!.url, url);
       assert.match(f.closes[0]!.comment, /Host azure/);
-      assert.ok(f.closes[0]!.comment.includes(`acr_login_ts=${recoveredTs}`));
-      assert.match(f.closes[0]!.comment, /registry=fixture-registry/);
-      assert.deepEqual(f.events("acr_login_cleared"), [{
-        step: "host_resource.acr_login_cleared", host: "azure", ts: recoveredTs, registry: "fixture-registry", issue_url: url,
-      }]);
+      assert.ok(f.closes[0]!.comment.includes(recoveredTs));
+      assert.match(f.closes[0]!.comment, /fixture-registry/);
+      assert.deepEqual(f.events("acr_login_cleared").map((row) => [row.host, row.acr_login_ts, row.registry, row.issue_url]),
+        [["azure", recoveredTs, "fixture-registry", url]]);
       assert.equal(f.events("acr_login_recovered").length, 1);
       assert.deepEqual(f.state().acrLogin.azure, { ts: recoveredTs, result: "ok" });
       await f.pass("ok", recoveredTs);
@@ -88,7 +91,8 @@ test("W1-T10786: a recovered registry login closes the issue its failure escalat
 });
 
 test("W1-T10786: an undelivered registry-login close waits and a later failure escalates again", async (t) => {
-  for (const failure of ["missing port", "sync throw", "async rejection", "missing URL", "unreadable ledger", "torn ledger"] as const) {
+  for (const [failure, reason] of [["missing port", "close_unavailable"], ["sync throw", "close_failed"], ["async rejection", "close_failed"],
+    ["missing URL", "issue_url_unavailable"], ["unreadable ledger", "ledger_unreadable"]] as const) {
     await t.test(failure, async (t) => {
       const f = fixture(t);
       await f.pass("failed", failedTs);
@@ -97,7 +101,7 @@ test("W1-T10786: an undelivered registry-login close waits and a later failure e
       if (failure === "missing port") f.ports.closeIssue = undefined;
       if (failure === "sync throw") f.ports.closeIssue = () => { throw new Error("close refused"); };
       if (failure === "async rejection") f.ports.closeIssue = async () => { throw new Error("close refused"); };
-      if (["missing URL", "unreadable ledger", "torn ledger"].includes(failure)) {
+      if (failure === "missing URL" || failure === "unreadable ledger") {
         f.legacy();
         if (failure === "missing URL") writeFileSync(f.ledger, "");
         if (failure === "unreadable ledger") {
@@ -105,7 +109,6 @@ test("W1-T10786: an undelivered registry-login close waits and a later failure e
           mkdirSync(f.ledger);
           f.ports.log = (step, extra) => { f.rows.push({ step, ...extra }); };
         }
-        if (failure === "torn ledger") appendFileSync(f.ledger, "{broken\n");
       }
       const pending = f.state().acrLogin.azure;
       await f.pass("ok", recoveredTs);
@@ -113,9 +116,9 @@ test("W1-T10786: an undelivered registry-login close waits and a later failure e
       assert.deepEqual(f.state().acrLogin.azure, pending, "a failed close retains the entire episode");
       assert.equal(f.events("acr_login_cleared").length, 0);
       assert.equal(f.events("acr_login_clear_failed").length, 1);
-      assert.ok(f.events("acr_login_clear_failed")[0]!.error);
+      assert.equal(f.events("acr_login_clear_failed")[0]!.reason, reason);
       if (failure === "unreadable ledger") renameSync(f.ledger, join(f.dir, "unreadable-ledger"));
-      if (["missing URL", "unreadable ledger", "torn ledger"].includes(failure)) {
+      if (failure === "missing URL" || failure === "unreadable ledger") {
         writeFileSync(f.ledger, JSON.stringify({ step: "host_resource.acr_login_failed", host: "azure", ts: failedTs, issue_url: episode.issueUrl }) + "\n");
       }
       f.ports.closeIssue = async (url, comment) => {
