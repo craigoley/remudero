@@ -20,7 +20,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 
-import { triageCommand } from "#src/run-task.js";
+import { buildAutoTriageDaemonHooks, triageCommand } from "#src/run-task.js";
 import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
 import type { WorkerResult } from "#src/lib/worker.js";
 import { loadPlanFromYaml } from "#src/lib/plan.js";
@@ -97,7 +97,7 @@ interface RunResult {
 
 /** Drive the real `triageCommand` once. `fileAs` decides which id the fake worker files under,
  *  given the id the prompt actually named. */
-async function runTriage(heldIds: string[], fileAs: (promptedId: string) => string | null): Promise<RunResult> {
+async function runTriage(heldIds: string[], fileAs: (promptedId: string) => string | null, opts: Parameters<typeof triageCommand>[1] = {}): Promise<RunResult> {
   const feedbackId = `fb-t2326-${Date.now()}-${Math.floor(process.hrtime()[1] / 1000)}`;
   const bare = makeOrigin(feedbackId, heldIds);
   const home = mkdtempSync(join(tmpdir(), "t2326-home-"));
@@ -134,6 +134,7 @@ async function runTriage(heldIds: string[], fileAs: (promptedId: string) => stri
 
     await withLiveWritesAllowed(() =>
       triageCommand([feedbackId], {
+        ...opts,
         spawn: async (args: { cwd: string; prompt: string; tools?: string[] }) => {
           if ((args.tools ?? []).length === 0) return fakeWorker("{}");
           prompts.push(args.prompt);
@@ -284,6 +285,43 @@ test("criterion 3/4: no identifier is named as though it were reserved while bou
   // The spend gate is unchanged and still pre-spawn.
   assert.match(src, /localIdBlock = reserveTaskIdBlock\(mint\.n, TRIAGE_MAX_NEW_TASKS, taskIdReservationsDir\(config\.root\)/, "the local block is still taken from the advisory, before spawn");
   assert.match(src, /localIdBlock\?\.releaseAll\(\);/, "and still released in the finally");
+});
+
+// ── W1-T17886: the daemon's own filing skips the overlap note ─────────────────────────────────
+// It lives here for the same reason as the W1-T15471 test below: this suite already drives the real triageCommand.
+
+/** Files one task through the real command; returns how often the note read the open PRs, and the ledger's step names. */
+async function overlapReads(opts: { overlapNote?: boolean }): Promise<{ scopes: number; steps: unknown[] }> {
+  let scopes = 0;
+  const r = await runTriage([], (prompted) => prompted, { ...opts, overlap: { scopes: () => { scopes++; return []; } } });
+  try {
+    return { scopes, steps: r.ledger.map((l) => l.step) };
+  } finally {
+    r.cleanup();
+  }
+}
+
+test("W1-T17886 criterion 1: the daemon's auto-triage reads no open pull request for the overlap note", async () => {
+  const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}w1t17886-`));
+  try {
+    const calls: Array<Parameters<typeof triageCommand>> = [];
+    const hooks = buildAutoTriageDaemonHooks({ config: { root } as never, triage: async (...args) => { calls.push(args); return 0; } });
+    await hooks.runAutoTriage("fb-x");
+    assert.equal(calls.length, 1, "control: the daemon's hook reached the command");
+    assert.deepEqual(calls[0]![0], ["fb-x"]);
+    const daemon = await overlapReads(calls[0]![1] as { overlapNote?: boolean });
+    assert.ok(daemon.steps.includes("triage.id_check"), "control: the run passed the point where the note prints");
+    assert.equal(daemon.scopes, 0, "the options the daemon passes read no open pull request");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("W1-T17886 criterion 2: a hand-run rmd triage still prints the overlap note, and both runs file the same way", async () => {
+  const hand = await overlapReads({});
+  assert.equal(hand.scopes, 1, "a person who types the command still gets the check");
+  const daemon = await overlapReads({ overlapNote: false });
+  assert.deepEqual(daemon.steps, hand.steps, "skipping the note changes no step of the filing");
 });
 
 // ── W1-T15471 criterion 2: an incident entry's proposed task declares the incident it ends ────
