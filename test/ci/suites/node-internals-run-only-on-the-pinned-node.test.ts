@@ -47,6 +47,7 @@ const internalReferences = [
   'test/ci/coverage/a-coverage-shard-packs-its-reports-on-every-core.test.ts',
   'test/ci/coverage/a-line-above-a-class-is-covered-only-if-a-process-ran-it.test.ts',
   'test/ci/coverage/nightly-artifact-chunks.test.ts',
+  'test/ci/coverage/packing-coverage-reports-searches-bytes.test.ts',
   'test/ci/suites/node-internals-run-only-on-the-pinned-node.test.ts',
   'test/ci/suites/the-coverage-repair-child-runs-without-concurrent-compilation.test.ts',
   'test/ci/the-nightly-coverage-merge-reads-premapped-shards.test.ts',
