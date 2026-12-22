@@ -54,13 +54,15 @@ const SAMPLE: Record<string, string> = {
   "an option called repoRoot": `gardener({ repoRoot: dir, files: ["${CHANGED}"] });\n`,
   "a child in a scratch tree": `execFileSync("git", ["add", "${CHANGED}"], { cwd: dir });\n`,
 };
+/** Two folders up, kept out of the samples so this file itself holds no relative import. */
+const UP = "../".repeat(2);
 /** Tests that read, import or list the path, or may do so. */
 const READING: Record<string, string> = {
   "a read of the exact file": `${ROOT_IMPORT}const text = ${READ}(join(${ROOT_NAME}, "src", "lib", "sweep.ts"), "utf8"); // ${CHANGED}\n`,
   "a read from the working directory": `const text = ${READ}("${CHANGED}", "utf8");\n`,
   "a read of a joined relative path": `const text = ${READ}(join("src/lib", "sweep.ts"), "utf8");\n`,
   "a read below a folder held by a constant": `const LIB = "src/lib";\nconst text = ${READ}(join(LIB, name), "utf8");\n`,
-  "an import": `import { runSweep } from "../../src/lib/sweep.js"; // ${CHANGED}\n`,
+  "an import": `import { runSweep } from "${UP}src/lib/sweep.js"; // ${CHANGED}\n`,
   "an import by alias": `import { runSweep } from "#src/lib/sweep.js"; // ${CHANGED}\n`,
   "a listing": `${ROOT_IMPORT}for (const name of ${LIST}(join(${ROOT_NAME}, "src/lib"))) check(name);\n`,
   "a listing from the working directory": `for (const name of ${LIST}("src/lib")) check(name);\n`,
