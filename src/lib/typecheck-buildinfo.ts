@@ -17,7 +17,7 @@
  * Node builtins only, so it loads directly under Node's type stripping.
  */
 import type { SpawnSyncOptionsWithStringEncoding, SpawnSyncReturns } from "node:child_process";
-import { closeSync, existsSync, fstatSync, openSync, readFileSync, readSync, realpathSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, fstatSync, openSync, readFileSync, readSync, readdirSync, realpathSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
 /** The buildinfo's file name inside a checkout's git directory. */
@@ -121,9 +121,20 @@ export function lowMemoryTypecheckArgs(headroom: number | undefined, peakBytes: 
   return checkers >= TSC_DEFAULT_CHECKERS ? [] : ["--checkers", String(checkers)];
 }
 
+/** Which part of a check that runs in parts (W1-T17963, lib/typecheck-parts.ts). */
+export interface TypecheckPartNumber {
+  index: number;
+  count: number;
+}
+
+/** Where `part` keeps its incremental state, beside the whole check's. A whole check keeps `buildInfo` itself. */
+export function partBuildInfo(buildInfo: string, part: TypecheckPartNumber | undefined): string {
+  return part === undefined ? buildInfo : buildInfo.replace(/(?:\.tsbuildinfo)?$/, `.${part.index}of${part.count}.tsbuildinfo`);
+}
+
 /** The argv tail of the fleet's full type-check. `buildInfo` undefined is the plain, non-incremental check. */
-export function typecheckArgs(buildInfo: string | undefined): string[] {
-  const base = ["-p", "tsconfig.json", "--noEmit"];
+export function typecheckArgs(buildInfo: string | undefined, config = "tsconfig.json"): string[] {
+  const base = ["-p", config, "--noEmit"];
   return buildInfo === undefined ? base : [...base, "--incremental", "--tsBuildInfoFile", buildInfo];
 }
 
@@ -309,22 +320,41 @@ export function refreshCanonicalSeed(root: string): SeedOutcome {
   const owner = modulesOwnerRoot(root);
   const donor = owner === undefined ? undefined : worktreeBuildInfoPath(owner);
   if (canonical === undefined || owner === undefined || donor === undefined || resolve(donor) === resolve(canonical.buildInfo)) return "no-seed";
+  const version = installedTypescriptVersion(root), donorDir = dirname(donor), seedDir = dirname(canonical.buildInfo);
+  const outcomes = [basename(donor), ...partBuildInfoNames(donorDir)].map((name) =>
+    refreshSeed({ root: owner, buildInfo: join(donorDir, name) }, { root: canonical.root, buildInfo: join(seedDir, name) }, version));
+  return outcomes.find((outcome) => outcome === "mismatch" || outcome === "unwritable")
+    ?? outcomes.find((outcome) => outcome === "published" || outcome === "kept") ?? "no-seed";
+}
+
+/** The buildinfos of a check that runs in parts, in one git directory (W1-T17963). */
+function partBuildInfoNames(gitDir: string): string[] {
   try {
-    if (statSync(canonical.buildInfo).mtimeMs >= statSync(donor).mtimeMs) return "kept";
+    return readdirSync(gitDir).filter((name) => /^rmd-typecheck\.\d+of\d+\.tsbuildinfo$/.test(name)).sort();
+  } catch {
+    // No readable git directory holds no seed; the whole check's own path answers the same.
+    return [];
+  }
+}
+
+function refreshSeed(donor: { root: string; buildInfo: string }, seed: { root: string; buildInfo: string }, version: string | undefined): SeedOutcome {
+  try {
+    if (statSync(seed.buildInfo).mtimeMs >= statSync(donor.buildInfo).mtimeMs) return "kept";
   } catch {
     // One side is absent: a missing seed is published below, a missing donor answers "no-seed" there.
   }
-  return publishBuildInfo({ root: owner, buildInfo: donor }, canonical, installedTypescriptVersion(root));
+  return publishBuildInfo(donor, seed, version);
 }
 
 /**
  * Seed `buildInfo` — the check of the tree at `root` — from the canonical checkout behind `root`, when it has none yet.
  * The canonical checkout's own check needs no seed: its buildinfo IS the seed.
  */
-export function seedFromCanonical(root: string, buildInfo: string): SeedOutcome {
+export function seedFromCanonical(root: string, buildInfo: string, part?: TypecheckPartNumber): SeedOutcome {
   const canonical = canonicalBuildInfo(root);
-  if (canonical === undefined || resolve(canonical.buildInfo) === resolve(buildInfo)) return "no-seed";
-  return seedBuildInfo(canonical, { root, buildInfo }, installedTypescriptVersion(root));
+  const seed = canonical && { root: canonical.root, buildInfo: partBuildInfo(canonical.buildInfo, part) };
+  if (seed === undefined || resolve(seed.buildInfo) === resolve(buildInfo)) return "no-seed";
+  return seedBuildInfo(seed, { root, buildInfo }, installedTypescriptVersion(root));
 }
 
 /**
@@ -353,6 +383,8 @@ export interface TypecheckPeakRow {
   rechecked_files?: number;
   /** W1-T14145: how long the check's memory admission waited before tsc started. */
   waited_ms?: number;
+  /** W1-T17963: how many parts the check ran in; absent for one whole program. */
+  parts?: number;
 }
 
 const RECHECKED_FILES = /^(?:Files rechecked|Rechecked files):[ \t]*(\d+)[ \t]*\r?$/im;
@@ -360,7 +392,7 @@ const TYPECHECK_PEAK_MARKER = "\nrmd-typecheck-observation:";
 
 export function recordTypecheckPeak(
   write: (row: TypecheckPeakRow) => void, entry: TypecheckEntry, warm: boolean,
-  observation?: TypecheckObservation, output = "", waitedMs?: number,
+  observation?: TypecheckObservation, output = "", waitedMs?: number, parts = 1,
 ): void {
   const peak = observation?.peak;
   const rechecked = observation?.rechecked ?? Number(RECHECKED_FILES.exec(output)?.[1]);
@@ -370,6 +402,7 @@ export function recordTypecheckPeak(
     peak_rss_bytes: peak !== undefined && Number.isSafeInteger(peak) && peak > 0 ? peak : "unknown",
     ...(Number.isSafeInteger(rechecked) && rechecked >= 0 ? { rechecked_files: rechecked } : {}),
     ...(Number.isSafeInteger(waited) && waited >= 0 ? { waited_ms: waited } : {}),
+    ...(parts > 1 ? { parts } : {}),
   };
   try {
     write(row);
