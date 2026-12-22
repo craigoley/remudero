@@ -285,7 +285,7 @@ import {
   type IdleLaneCause,
   type IdleLaneHold,
 } from "./idle-lane-accounting.js";
-import { greenHeadsWaitingForReview, recordBuildDemandSince, recordDaemonPrecedenceCadence, reviewPrecedenceHold } from "./review-precedence.js";
+import { greenHeadsWaitingForReview, recordBuildDemandSince, recordDaemonPrecedenceCadence, reviewPrecedenceHold, reviewRoomHold } from "./review-precedence.js";
 import { OPS_CATALOG_HELD_STEP, OPS_CATALOG_HOLD_CLEARED_STEP, opsPendingHoldSpans, opsPendingWaitDecision } from "./ops-pending-wait.js";
 
 export { OPS_CATALOG_HOLD_CLEARED_STEP } from "./ops-pending-wait.js";
@@ -2295,6 +2295,9 @@ export interface DaemonDeps {
   clearPauseHold?: () => void | Promise<void>;
   onPauseNeedsHuman?: (info: { holdId: string; owner: PauseHoldOwner; expiresAt: string | null }) => void | Promise<void>;
   workerAdmissionHold?: () => WorkerAdmissionHold | undefined;
+  /** W1-T17943: the workers running now, and how many are reviews. A new build is held while it would take a worker a waiting
+   *  review wants ({@link reviewRoomHold}). Absent, no room is kept. */
+  readWorkerPlaces?: () => { active: number; reviews: number };
   /** Reads freshness between iterations and on the dispatch ticker's cadence. A restart-worthy advance
    *  closes admission; admitted lanes settle before the existing drain and stale exit (W1-T5308). A
    *  promise is awaited at the tick's own boundaries; a lane's sync refill reads the latest settled one (W1-T5282). */
@@ -8648,8 +8651,17 @@ export async function runDaemon(
 
   let activeRetroCrossingKey: string | undefined;
 
+  // W1-T17943: the host's shortage hold first, then the room the waiting reviews want. `startingBuilds` are builds this tick let in.
+  const holdReviewRoom = (surface: string, startingBuilds = 0) => {
+    const { readWorkerPlaces } = deps;
+    if (readWorkerPlaces === undefined) return undefined;
+    return reviewRoomHold(surface, daemonClock.now(), pollIntervalMs, deps.sweep === undefined ? undefined : bootGateStartedAtMs, () => ({
+      ...readWorkerPlaces(), budget: DEFAULT_SWEEP_POLICY.reviewCapacity.hostWorkerBudget, reviewLanes: DEFAULT_SWEEP_POLICY.reviewLanes,
+      startingBuilds: startingBuilds + pendingChildren.size,
+    }), log);
+  };
   const holdReviewPrecedence = (surface: string) =>
-    reviewPrecedenceHold(surface, () => daemonClock.now(), pollIntervalMs, log, buildDemandSinceMs);
+    reviewPrecedenceHold(surface, () => daemonClock.now(), pollIntervalMs, log, buildDemandSinceMs) ?? holdReviewRoom(surface);
   // W1-T15291: the lane refill asks REVIEW precedence after its selection (`review: false` here), so a held one can stamp.
   const holdWorkerAdmission = (surface: string, review = true):
     ((WorkerAdmissionHold | { control: "SIGNAL"; detail: string }) & { reason: string }) | undefined => {
@@ -11490,6 +11502,14 @@ export async function runDaemon(
         withheldByOps = true;
         if (noStart) noStart.tick = undefined;
         continue;
+      }
+      // W1-T17943: each build of a batch leaves room for the waiting reviews beside the builds let in before it. The admission
+      // hold above asked for the first one.
+      const startingBuilds = admitted.filter((task) => !hasChildTask(task.id)).length;
+      const room = startingBuilds > 0 ? holdReviewRoom("dispatch", startingBuilds) : undefined;
+      if (room) {
+        log("dispatch.lane_governed", { task: t.id, admitted: admitted.length, of: dispatchSet.length, lane_count: laneCount, reason: room.reason });
+        break;
       }
       if (start?.governor) expeditePastWip = { task: t, governor: start.governor };
       admitted.push(t);
