@@ -18,6 +18,10 @@ export interface ProviderProofGate {
   proveWith(prove: (provider: WorkerProviderId) => Promise<void>): void;
   /** Given to every spawn; the router calls it with the provider it chose, before it launches anything. */
   assertProven(provider: WorkerProviderId): void;
+  /** A sandbox failed its proof: from here on this run starts no worker on any provider. */
+  refuse(reason: Error): void;
+  /** Throws the refusal. For a caller whose worker helper may have turned the thrown refusal into an ordinary outcome. */
+  assertNotRefused(): void;
   /**
    * Run `start`, and when it stops at {@link assertProven}, prove that provider and start again. The
    * refused start has already returned its memory and its slot, so the probe never waits on them.
@@ -29,12 +33,17 @@ export interface ProviderProofGate {
 export function createProviderProofGate(): ProviderProofGate {
   const proven = new Set<WorkerProviderId>();
   let prove: ((provider: WorkerProviderId) => Promise<void>) | undefined;
+  let refusal: Error | undefined;
+  const assertNotRefused = (): void => { if (refusal !== undefined) throw refusal; };
   return {
     markProven: (provider) => { if (provider !== undefined) proven.add(provider); },
     proveWith: (next) => { prove = next; },
     assertProven: (provider) => { if (!proven.has(provider)) throw new UnprovenProviderError(provider); },
+    refuse: (reason) => { refusal ??= reason; },
+    assertNotRefused,
     launch: async (start) => {
       for (;;) {
+        assertNotRefused();
         try {
           return await start();
         } catch (error) {

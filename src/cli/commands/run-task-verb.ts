@@ -5132,6 +5132,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
   // W1-T4655: set BEFORE the write, so no thrown-run exit (endThrownRun) writes a second verdict.
   let verdictWritten = false;
   let prOpened = false;
+  let openedPrUrl: string | undefined;
   let plannerRecordPath: string | undefined;
   let pendingRunStart: Record<string, unknown> | undefined;
   const writeRunStart = (worktreePath?: string): void => {
@@ -5150,7 +5151,10 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       writeRunStart();
       verdictWritten = true;
     }
-    if (step === "pr.opened") prOpened = true;
+    if (step === "pr.opened") {
+      prOpened = true;
+      if (typeof extra?.pr_url === "string") openedPrUrl = extra.pr_url;
+    }
     ctxLog(step, extra);
   };
   const restartPhase = ctx.restartPhase ?? { current: "recon" };
@@ -5690,6 +5694,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     const verdict = e instanceof ContainmentError ? "blocked_containment" as const : "blocked_isolation" as const;
     log("verdict", {
       verdict,
+      ...(openedPrUrl === undefined ? {} : { pr_url: openedPrUrl }),
       reason: e.message,
       guard: e.guard,
       check: e.check,
@@ -5700,7 +5705,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       ...terminalVerdictFields(null),
     });
     say(`verdict: ${verdict} — ${e.message}`);
-    return { taskId, runId, merged: false, costUsd, verdict };
+    return { taskId, runId, ...(openedPrUrl === undefined ? {} : { prUrl: openedPrUrl }), merged: false, costUsd, verdict };
   };
   // The preflight proved the provider the router chose THEN. A later worker may be routed to the other one, whose sandbox
   // is a different program: prove it before that worker starts, by the same two probes and the same fail-closed rule.
@@ -5727,6 +5732,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       say(`${provider} proven before its first worker — ${containment.reason}; ${isolation.reason}`);
     } catch (error) {
       probeCache.hold(`${provider}: ${String((error as Error)?.message ?? error).slice(0, 300)}`);
+      if (error instanceof ContainmentError || error instanceof IsolationError) providerProof.refuse(error);
       throw error;
     }
   });
@@ -6720,6 +6726,8 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       const detail = String((error as Error)?.message ?? error).replace(/[\r\n\t]+/g, " ").slice(0, 512);
       log("source_size.followup.noop", { reason: "head_unreadable", detail });
     }
+    // Each caller of a helper that turns a worker's error into an ordinary outcome asks here whether a sandbox was refused.
+    providerProof.assertNotRefused();
 
     const implFail = failOnWorkerError(impl, "implement", driverResult.reason);
     if (implFail) return implFail;
@@ -6969,6 +6977,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
           ...cashTrialSpawn,
         }, { provider: impl.provider ?? implementMount.provider, title: task.title, report: fullText(impl), declaredPaths: task.files ?? [] }),
       });
+      providerProof.assertNotRefused();
       commitCount = commitLineRecovery.commitCount;
       harnessCommitRefusalState.reason = commitLineRecovery.refusalReason;
       if (harnessCommitted !== undefined) {
@@ -7189,6 +7198,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
         return selfCheckWorkerFail === undefined;
       },
     });
+    providerProof.assertNotRefused();
     if (selfCheckWorkerFail) return selfCheckWorkerFail;
     const dataUnreachableAfterSelfCheck = await endIfDataUnreachable();
     if (dataUnreachableAfterSelfCheck) return dataUnreachableAfterSelfCheck;
@@ -7461,6 +7471,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
           settingsFile, config: { ...config, fixStrikeCap: 1 }, budgetUsd, ledgerPath, spawnWallClockBoundMs: fixSpawnWallClockBoundMs(),
           spawn: trackRepairLadder(spawn, { config, log }), account, log, say, recheck: async () => undefined,
         }).catch((error: unknown) => ({ outcome: "error", reason: String((error as Error)?.message ?? error) }));
+        providerProof.assertNotRefused();
         say(`coverage: one advisory repair for an uncovered-narrow head ended ${advisory.outcome}; pushing as before`);
       }
       // W1-T16405: a suite of the diff's own that fails at this head, uninstrumented too, and passes at its merge base
@@ -7472,6 +7483,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
           settingsFile, config: { ...config, fixStrikeCap: 1 }, budgetUsd, ledgerPath, spawnWallClockBoundMs: fixSpawnWallClockBoundMs(),
           spawn: trackRepairLadder(spawn, { config, log }), account, log, say, recheck: async () => undefined,
         }).catch((error: unknown) => ({ outcome: "error", reason: String((error as Error)?.message ?? error) }));
+        providerProof.assertNotRefused();
         say(`coverage: one advisory repair for a failing selected suite ended ${advisory.outcome}; pushing as before`);
       }
       try {
@@ -7492,6 +7504,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
             ? { recheck: async () => coveragePushRefusal(await coveragePrecheck(worktreePath, { ...opts.coveragePrecheckPorts, repo: task.repo }), log, "fallback_push.repair") }
             : {}),
         });
+        providerProof.assertNotRefused();
         if (rung.outcome === "refused") {
           if (bakedClosureCatalogFiles(rung.refusal.text).length > 0) {
             try {
@@ -7945,6 +7958,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
           packageScripts: readPackageScriptsFor(worktreePath),
         },
       }).finally(() => branchClaim.release());
+      providerProof.assertNotRefused();
       review = rung.review;
       if (rung.outcome === "spawn_abandoned") {
         // W1-T1044: the worker never demonstrably returned — never a strike (see
@@ -8200,6 +8214,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       confidenceThreshold: riskPolicy.confidenceThreshold,
       borderlineBand: riskPolicy.borderlineBand,
     });
+    providerProof.assertNotRefused();
     if (riskJudgeResult.verdict.availability !== "unavailable") {
       await runShadowJudge({
         surface: "risk", key: `${task.id}:${review.headSha}`,
@@ -8225,6 +8240,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
           return { decision: shadow.verdict, servedModel: shadowServedModel };
         },
       });
+      providerProof.assertNotRefused();
     }
     if (riskJudgeResult.action.kind === "escalate") {
       log("verdict", {
@@ -8387,8 +8403,9 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       }
       return { taskId, runId, merged: false, costUsd, verdict: "failed" };
     }
-    // A provider refused its proof before its first worker: the run stops as the preflight would have stopped it.
-    if ((err instanceof ContainmentError || err instanceof IsolationError) && !verdictWritten && !prOpened) {
+    // A provider refused its proof before its first worker: the run stops as the preflight would have stopped it. An open
+    // pull request changes nothing but the row, which names it.
+    if ((err instanceof ContainmentError || err instanceof IsolationError) && !verdictWritten) {
       const refused = endOnRefusedProof(err);
       keepCheckpointOnFailedExit("provider.unproven", { failed_cause: err.name });
       try {

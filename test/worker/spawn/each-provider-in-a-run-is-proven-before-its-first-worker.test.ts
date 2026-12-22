@@ -44,6 +44,12 @@ const PLAN = [`- id: ${TASK}`, "  title: prove each provider", "  repo: remudero
   "  files: [src/lib/target.ts]", "  origin: test", "  status: queued", ""].join("\n");
 const GITHUB: GitHub = { prByRef: () => null, findMergedByTrailer: () => null, headRefName: () => undefined, prBody: () => undefined };
 const NOW = 1785200000000;
+const PR_URL = "https://github.com/acme/remudero/pull/1";
+
+const reviewed = (state: "success" | "failure") => ({
+  state, headSha: "deadbee", criteria: [{ claim: "it works", proof: "unit test: it works", met: state === "success", reason: state }],
+  testTheater: false, summary: state, floorDegraded: false, capped: false, keywordOnly: false, planOnly: false, reviewerOutcome: "success",
+}) as never;
 
 interface Scenario {
   /** The provider the router picks for each worker, in order; the last one repeats. */
@@ -56,6 +62,8 @@ interface Scenario {
   containmentRanOn?: Provider[];
   /** The same for each isolation probe. */
   isolationRanOn?: Provider[];
+  /** CI passes and the open pull request gets this review: a failure starts a fix worker, a pass the risk judge. */
+  review?: "success" | "failure";
   cache?: ReturnType<typeof createProbeVerdictCache>;
   /** A second run in the same instance needs its own start time, which names it. */
   root?: string;
@@ -79,12 +87,15 @@ function instance(): string {
   return root;
 }
 
-async function runScenario(t: TestContext, { workers, open, leaky, containmentRanOn, isolationRanOn, cache, root = instance(), now = NOW }: Scenario) {
+async function runScenario(t: TestContext, { workers, open, leaky, containmentRanOn, isolationRanOn, review, cache, root = instance(), now = NOW }: Scenario) {
+  const ci = review ? "success" : "failure";
   const shim = ghShim([
     { when: "headRefName", stdout: JSON.stringify({ headRefName: `run-${TASK}-${now}` }) },
-    { when: "statusCheckRollup", stdout: '{"statusCheckRollup":[{"name":"ci","conclusion":"FAILURE"}]}' },
-    { when: "/check-runs", stdout: '{"check_runs":[{"name":"ci","status":"completed","conclusion":"failure"}]}' },
-    { when: "/status", stdout: '{"state":"failure","statuses":[]}' },
+    { when: "statusCheckRollup", stdout: JSON.stringify({ statusCheckRollup: [{ name: "ci", conclusion: ci.toUpperCase() }] }) },
+    { when: "/check-runs", stdout: JSON.stringify({ check_runs: [{ name: "ci", status: "completed", conclusion: ci }] }) },
+    { when: "/status", stdout: JSON.stringify({ state: ci, statuses: [] }) },
+    { when: "--json files", stdout: '{"files":[{"path":"src/lib/target.ts"}]}' },
+    { when: "/pulls/1/files", stdout: '[{"filename":"src/lib/target.ts","status":"modified","additions":1,"deletions":0,"patch":"+x"}]' },
     { when: "/pulls/", stdout: JSON.stringify({ number: 1, state: "open", merged: false, head: { sha: "deadbee", ref: `run-${TASK}-${now}` } }) },
     { when: "body", stdout: '{"body":""}' },
   ], { kind: "provider-proof-gh" });
@@ -121,12 +132,12 @@ async function runScenario(t: TestContext, { workers, open, leaky, containmentRa
     args.assertProviderProven(asked);
     started += 1;
     events.push(`worker ${asked}`);
-    return { ...RESULT, text: started === 1 ? "RECON REPORT\nOBSERVED: -\nINFERRED: -\nCOULDN'T-VERIFY: -\n" : "REPORT\nPR_URL: https://github.com/acme/remudero/pull/1\n" };
+    return { ...RESULT, text: started === 1 ? "RECON REPORT\nOBSERVED: -\nINFERRED: -\nCOULDN'T-VERIFY: -\n" : `REPORT\nPR_URL: ${PR_URL}\n` };
   };
   try {
     const result = await withLiveWritesAllowed(() => runTask(TASK, {
       skipGitSync: true, planPath: join(root, "tasks.yaml"), config: { claudeBin: "/bin/true", root, installRoot: process.cwd() } as Config,
-      github: GITHUB, spawn, containmentExec, isolationExec, ...(cache ? { probeVerdictCache: cache } : {}),
+      github: GITHUB, spawn, containmentExec, isolationExec, ...(review ? { runReview: async () => reviewed(review) } : {}), ...(cache ? { probeVerdictCache: cache } : {}),
       probeKeySources: { imageBuildShaPath: join(root, "absent"), harnessRevision: "harness-a" },
     }));
     const ledger = readFileSync(join(root, "state", "ledger.ndjson"), "utf8").trim().split("\n").map((l) => JSON.parse(l) as Record<string, unknown>);
@@ -167,6 +178,37 @@ test("a provider whose sandbox lets the write land starts no worker and ends the
   assert.equal(leaked.result.verdict, "blocked_isolation", "the other half refuses with the preflight's own verdict");
   assert.deepEqual(leaked.events.filter((event) => event.startsWith("worker")), ["worker claude"]);
   assert.equal(leaked.ledger.filter((row) => row.step === "verdict").length, 1);
+
+  // The refused provider's first worker may come after the pull request opened. A failed review starts a fix worker, whose
+  // error reaches the run; a passed one starts the risk judge, which reads any error as "no judgment" and lets the merge go on.
+  for (const review of ["failure", "success"] as const) {
+    for (const [half, verdict, guard] of [
+      [{ open: "codex" }, "blocked_containment", "containment"], [{ leaky: "codex" }, "blocked_isolation", "isolation"],
+    ] as const) {
+      const opened = await runScenario(t, { workers: ["claude", "claude", "codex"], review, ...half });
+      const label = `${guard}, review ${review}`;
+      assert.equal(opened.ledger.filter((row) => row.step === "pr.opened").length, 1, label);
+      assert.deepEqual([opened.result.verdict, opened.result.prUrl], [verdict, PR_URL], label);
+      assert.deepEqual(opened.events.filter((event) => event.startsWith("worker")), ["worker claude", "worker claude"], label);
+      assert.deepEqual(opened.ledger.filter((row) => row.step === "verdict").map((row) => [row.verdict, row.guard, row.pr_url]),
+        [[verdict, guard, PR_URL]], `${label}: one terminal row, naming the open pull request`);
+      assert.ok(!opened.ledger.some((row) => row.step === "automerge.armed"), `${label}: nothing is armed`);
+    }
+  }
+});
+
+test("a refusal a helper has swallowed still stops the run and every later worker", async () => {
+  const gate = createProviderProofGate();
+  const refusal = new Error("sandbox did not engage");
+  gate.proveWith(async () => { gate.refuse(refusal); throw refusal; });
+  gate.markProven("claude");
+  assert.doesNotThrow(() => gate.assertNotRefused(), "nothing is refused yet");
+  await gate.launch(async () => { gate.assertProven("codex"); return RESULT; }).catch(() => undefined);
+  gate.refuse(new Error("a later reason"));
+  assert.throws(() => gate.assertNotRefused(), refusal, "the first refusal stands");
+  let started = 0;
+  await assert.rejects(gate.launch(async () => { gate.assertProven("claude"); started += 1; return RESULT; }), refusal);
+  assert.equal(started, 0, "not even on the provider that passed");
 });
 
 test("a probe that ran on another provider proves nothing for the one asked", async (t) => {
