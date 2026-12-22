@@ -1880,6 +1880,12 @@
       "grepHint": "Host janitor and transcript archive placement"
     },
     {
+      "path": "docs/research/ledger-reader-board-glance-intervening-commits.md",
+      "title": "Compare intervening commits for ledger reader and board glance conflicts",
+      "summary": "The endpoint trees leave the ledger reader and board glance unchanged, but the requested range points backwards in history.",
+      "grepHint": "Compare intervening commits for ledger reader and board glance conflicts"
+    },
+    {
       "path": "docs/research/model-evidence-program.md",
       "title": "Model evidence program: from fleet work to field trials",
       "summary": "Status: design, 2026-09-25. No trial result, public data transfer, new routing policy, paid call, or merge gate is authorized by this document. The site's `/fi…",
