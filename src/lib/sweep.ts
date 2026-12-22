@@ -7278,7 +7278,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
           (outcome === "text_drift" ? "the record no longer holds that proof on exactly one line" :
             outcome === "no_shard" ? "the task's record was not found" : undefined);
         // W1-T17657: the triage's own replacement already has an issue, which its declined receipt leaves open.
-        if (!c.proofReplacement?.commentOnly || why === undefined) continue;
+        if (c.proofReplacement === undefined || c.proofReplacement.commentOnly !== true || why === undefined) continue;
         await tryEscalateAsync(unwrittenStaleProofEscalation(c.taskId, c.runId, c.proofReplacement, why),
           { issues: openEscalationIssues, ledgerPath, runId });
       }
