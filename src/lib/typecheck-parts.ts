@@ -90,11 +90,9 @@ function* planning(root: string, tsc: Command, config: string, dir: string, part
   });
 }
 
-function wholeProgram(error: unknown): undefined {
-  // Not a verdict: the caller runs the whole check, as before parts existed. Said once per check.
-  process.stderr.write(`typecheck: checking the whole program, not its parts: ${String(error).slice(0, 300)}\n`);
-  return undefined;
-}
+/** What a check that cannot be planned in parts says, once, before its caller runs the whole program as it did before. */
+const wholeProgramNote = (error: unknown): string =>
+  `typecheck: checking the whole program, not its parts: ${String(error).slice(0, 300)}\n`;
 
 /** The parts of the check of `config` in the tree at `root`, with their configs written in `dir`; undefined when the
  *  tree fits one part or cannot be split. Blocks: for a process of its own, never a shared event loop. */
@@ -110,7 +108,8 @@ export function planTypecheckParts(
     }
     return step.value;
   } catch (error) {
-    return wholeProgram(error);
+    process.stderr.write(wholeProgramNote(error));
+    return undefined;
   }
 }
 
@@ -132,7 +131,8 @@ export async function planTypecheckPartsAsync(
     }
     return step.value;
   } catch (error) {
-    return wholeProgram(error);
+    process.stderr.write(wholeProgramNote(error));
+    return undefined;
   }
 }
 
