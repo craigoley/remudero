@@ -237,23 +237,19 @@ test("W1-T15505 criterion 1: one arm's second question reuses its pass only whil
   });
 });
 
-test("W1-T15505 criterion 1: an unreviewed head whose only cause passes the gate is reviewed, and the reason names the gate", { timeout: 240_000 }, async (t) => {
-  for (const [label, options, refreshed] of [["pass", {}, false], ["refused", { main: ORPHANING_MAIN, pr: ORPHANED_PR }, true]] as const) {
+test("W1-T15505 criterion 1: an unreviewed head whose only cause is the baseline is reviewed as it stands, whatever its gate would say", { timeout: 240_000 }, async (t) => {
+  // W1-T17798: the gate is the arm's question, after a PASS. Criterion 2 pins that a refused head is still updated there.
+  for (const [label, options] of [["pass", {}], ["refused", { main: ORPHANING_MAIN, pr: ORPHANED_PR }]] as const) {
     const w = world(t, options);
     await insideWorld(w, async (shim) => {
       const logged: Row[] = [];
       const ruling = await arm.refreshHeadBeforeReview({ prUrl: PR_URL, taskId: TASK, headSha: w.headSha, lane: "review",
         log: (step: string, extra?: Row) => { logged.push({ step, ...extra }); }, heldBecause: async () => undefined,
       } as unknown as Parameters<typeof arm.refreshHeadBeforeReview>[0], () => arm.realArmDepsAsync(w.config));
-      assert.equal(shim.calls().filter((c) => c.includes("/update-branch")).length, refreshed ? 1 : 0, `${label}: ${JSON.stringify(ruling)}`);
-      if (refreshed) {
-        assert.deepEqual(ruling, { outcome: "refreshed", updated: true, cause: "overlap", files: [BASELINE] });
-        return;
-      }
-      assert.equal(ruling.outcome, "not-due");
-      const why = (ruling as { why: string }).why;
-      assert.ok(why.includes(BASELINE) && why.includes(w.mainSha), why);
-      assert.doesNotMatch(why, /bound/, "the bound of own-file refreshes had no part in it");
+      assert.deepEqual(shim.calls().filter((c) => c.includes("/update-branch")), [], `${label}: ${JSON.stringify(ruling)}`);
+      assert.equal(ruling.outcome, "not-due", label);
+      assert.match((ruling as { why: string }).why, /reviewed as it stands/, label);
+      assert.ok(!shim.calls().some((c) => c.includes(`/pulls/${PR}/files`)), `${label}: no file list is read, so no gate runs before the review`);
     });
   }
 });
@@ -403,7 +399,7 @@ test("W1-T15505 criterion 3: a gate that throws, times out or finds no emitted s
   await refuses("another version of the gate", /runs another version/, { start: { ...START, [GATE_SCRIPT]: "// older\n" } });
 });
 
-test("W1-T15505 criterion 3: a conflicting merge, an unread list, and a head or main that moved update the branch", { timeout: 240_000 }, async (t) => {
+test("W1-T15505 criterion 3: a conflicting merge, an unread list, and a head that moved update the branch", { timeout: 240_000 }, async (t) => {
   const conflict = await armOnce(t, { pr: { ...PR_RECORDS, [BASELINE]: baseline({ recordOnly: ["a.pr_step", ...MAIN_RECORDS] }) } });
   assertUpdated(conflict, "conflict");
   assert.match(String(conflict.judged?.reason), /conflicts/);
@@ -433,7 +429,8 @@ test("W1-T15505 criterion 3: a conflicting merge, an unread list, and a head or 
       return judged;
     }));
   const mainDuring = await armOnce(t, { judge: during((w) => { commitFiles(w.origin, { "docs/note.md": "x\n" }, "main moved during the gate"); }) });
-  assertUpdated(mainDuring, "main moved during the gate");
+  assert.deepEqual([mainDuring.outcome, mainDuring.updates, mainDuring.armed, mainDuring.merged], ["direct-merge-preflight-refused", [], [], []],
+    "main moved during both gates (W1-T17751): asked again later, never updated");
   assert.match(String(mainDuring.judged?.reason), /main moved from .* during the gate/);
   const headDuring = await armOnce(t, { judge: during((w) => { w.origin.git("update-ref", `refs/pull/${PR}/head`, w.mainSha); }) });
   assertUpdated(headDuring, "head moved during the gate");
@@ -486,4 +483,62 @@ test("W1-T15505 criterion 4: every other cause updates the branch, alone and bes
       { reachesMergeStep: () => true } as Parameters<typeof openPrsBehindMain>[5]);
     assert.equal(picked.length, 1, path);
   }
+});
+
+/** The production judge in this process, with main advanced by `move` after each of its first `times` passes. */
+const outrun = (times: number, judged: string[], move: (w: World, n: number) => void) => (w: World): Judge => (_url, head) =>
+  runStepsAsync(verdicts.writeOnlyBaselineOnMergeSteps({ owner: OWNER, repo: REPO, prNumber: PR }, head, ghJsonAsync, planSafetyGitAsync(w.clone.dir),
+    async (input) => {
+      const answer = await verdicts.judgeWriteOnlyBaseline(input);
+      judged.push(input.mainSha);
+      if (judged.length <= times) move(w, judged.length);
+      return answer;
+    }));
+
+test("W1-T17751 criterion 1: a passed head main outran once is judged at the new main and armed, with no branch update", { timeout: 240_000 }, async (t) => {
+  const judged: string[] = [];
+  let moved = "";
+  // Main records another step while the gate runs, as e9acbf52a did under #23093 on 2026-12-21.
+  const run = await armOnce(t, { judge: outrun(1, judged, (w) => { moved = commitFiles(w.origin, { "src/lib/theirs.ts": emits("theirs", "a.main_step", "a.next_step"),
+    [BASELINE]: baseline({ recordOnly: ["a.main_step", "a.next_step", ...MAIN_RECORDS] }) }, "main moved during the gate"); }) });
+  assert.deepEqual([run.outcome, run.updates, run.armed.length], ["armed", [], 1], run.said.join(" | "));
+  assert.deepEqual(judged, [run.world.mainSha, moved], "the gate ran at the main it read, then at the main that outran it");
+  assert.deepEqual([run.judged?.verdict, run.judged?.main_sha], ["pass", moved], "the row names the newer main");
+});
+
+test("W1-T17751 criterion 2: a passed head main outran twice is left for a later pass, neither updated nor merged", { timeout: 240_000 }, async (t) => {
+  const judged: string[] = [];
+  const run = await armOnce(t, { cleanStatus: true, judge: outrun(2, judged, (w, n) => { commitFiles(w.origin, { "docs/note.md": `${n}\n` }, `main moved ${n}`); }) });
+  assert.equal(judged.length, 2, "judged twice, never without end");
+  assert.deepEqual([run.outcome, run.updates, run.armed, run.merged], ["direct-merge-preflight-refused", [], [], []]);
+  assert.deepEqual([run.row.remedy, run.judged?.verdict], ["retry-later", "cannot-run"]);
+  assert.match(String(run.judged?.reason), /and once before that/);
+});
+
+test("W1-T17751 criterion 3: a main that outran the gate with another refresh cause still updates the branch", { timeout: 240_000 }, async (t) => {
+  const run = await armOnce(t, { judge: outrun(1, [], (w) => { commitFiles(w.origin, { "package.json": '{ "type": "module" }\n' }, "another cause"); }) });
+  assertUpdated(run, "package.json changed during the gate");
+  assert.match(String(run.judged?.reason), /not the only refresh cause/);
+
+  // The other cause arrives with the second move, after the last judgement.
+  const judged: string[] = [];
+  const late = await armOnce(t, { judge: outrun(2, judged, (w, n) => {
+    commitFiles(w.origin, n === 1 ? { "docs/note.md": "1\n" } : { "package.json": '{ "type": "module" }\n' }, `main moved ${n}`);
+  }) });
+  assert.equal(judged.length, 2, "both gates ran");
+  assertUpdated(late, "package.json changed during the second gate");
+  assert.match(String(late.judged?.reason), /not the only refresh cause/);
+});
+
+test("W1-T17751 criterion 4: an unreviewed head main outran twice is reviewed as it stands, not held for a new head", { timeout: 240_000 }, async (t) => {
+  const w = world(t);
+  await insideWorld(w, async (shim) => {
+    const deps = { ...arm.realArmDepsAsync(w.config), say: () => {},
+      judgeWriteOnlyBaseline: outrun(2, [], (at, n) => { commitFiles(at.origin, { "docs/note.md": `${n}\n` }, `main moved ${n}`); })(w) };
+    const ruling = await arm.refreshHeadBeforeReview({ prUrl: PR_URL, taskId: TASK, headSha: w.headSha, ledgerPath: w.ledgerPath, log: () => {},
+      headRefName: `run-${TASK}-1797378521395`, heldBecause: async () => undefined }, () => deps);
+    // Either answer reviews the head as it stands: "unread" while the gate is asked before a review, "not-due" once it is the arm's (W1-T17798).
+    assert.ok(ruling.outcome === "unread" || ruling.outcome === "not-due", JSON.stringify(ruling));
+    assert.deepEqual(shim.calls().filter((call) => call.includes("/update-branch")), []);
+  });
 });

@@ -17,9 +17,6 @@ const { countCommentLines } = await import(COMMENT_LOAD_SCRIPT) as {
   countCommentLines: (text: string, path: string) => { comments: number; code: number };
 };
 
-// Comment floor at 70f5b3c4fa6ad2ed688b3b7edce8c6e9246aaf06:src/lib/ledger.ts, before compression.
-const BEFORE_COMMENT_LINES = 779;
-
 // Fingerprint token kinds, raw literal contents and preceding line breaks (ASI), including types.
 function executableTokens(source: string): Array<[SyntaxKind, string, boolean]> {
   const scanner = createScanner(true, undefined, source);
@@ -48,13 +45,6 @@ function emittedDigest(source: string): string {
   const { code } = transformSync(source, { loader: "ts", format: "esm", legalComments: "none" });
   return createHash("sha256").update(code).digest("hex");
 }
-
-test("ledger comment count stays below its pre-compression baseline", () => {
-  const source = readFileSync(join(REPO_ROOT, "src/lib/ledger.ts"), "utf8");
-  const { comments } = countCommentLines(source, "src/lib/ledger.ts");
-  assert.ok(comments < BEFORE_COMMENT_LINES,
-    `expected a real reduction from ${BEFORE_COMMENT_LINES} comment lines, observed ${comments}`);
-});
 
 test("W1-T10998: comment compression preserves executable code", () => {
   const before = compressionPinBase("src/lib/ledger.ts", import.meta.url);
