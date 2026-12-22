@@ -10555,6 +10555,9 @@ export interface OpenPrView {
    *  stale-pending rows never match, failing toward the catch-all escalate rather than an
    *  indefinite silent wait on state we cannot date. */
   checksPendingSince?: string;
+  /** ISO-8601 time the last required check passed on this head ({@link checksGreenSinceFromRollup}); set only when
+   *  `checksState` is `green` and every required check names its time. Review precedence dates the wait from it. */
+  checksGreenSince?: string;
   /** W1-T16911 — ISO-8601 start of the EARLIEST non-review check or status on this head ({@link ciStartedAtFromRollup}),
    *  whatever its state. The refresh admission reads it as proof a refreshed head's CI has started while no required
    *  check is yet pending. Absent means nothing but the review has registered on the head. */
@@ -11187,6 +11190,22 @@ export function checksPendingSinceFromRollup(
   const unresolved = (context.workflowRuns ?? []).filter((run) => !run.conclusion);
   const evidence = unresolved.length === 1 ? unresolved[0]?.activeCiRerun : undefined;
   return evidence?.headSha === context.headSha ? evidence.startedAt : undefined;
+}
+
+/** When this head turned green: the latest finish among its required checks. A check that is pending, failed or missing, or
+ *  that names no time, dates nothing. The rollup is the head's own, so a push starts again from its new checks. */
+export function checksGreenSinceFromRollup(rollup: RollupCheckEntry[] | undefined, requiredContexts: Iterable<string> | undefined): string | undefined {
+  const required = requiredContexts === undefined ? undefined : [...requiredContexts];
+  // Without the required list, "green" only means that what has registered so far passed.
+  if (required === undefined || required.length === 0 || checksStateFromRollup(rollup, required) !== "green") return undefined;
+  let latest: number | undefined;
+  for (const check of requiredCheckGate(rollup, required).gate) {
+    // A commit status finishes the moment it is posted, and its post time is its `startedAt`.
+    const finished = Date.parse(check.completedAt ?? (check.state === undefined ? "" : check.startedAt ?? ""));
+    if (Number.isNaN(finished)) return undefined;
+    latest = Math.max(latest ?? finished, finished);
+  }
+  return latest === undefined ? undefined : clockFromMillisFn(() => latest).iso();
 }
 
 /** W1-T16911 — the earliest start among the head's non-review entries, check runs and statuses alike, latest attempt
