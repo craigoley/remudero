@@ -3251,9 +3251,9 @@ The four claims and proofs below are preserved verbatim from the
 [pinned catalog acceptance](https://github.com/craigoley/remudero-ops/blob/418220b29f88c0b0c55884ab2e83ef4f8ba3c189/plan/tasks.d/W1-T17033-a-light-pass-that-is-still-running-names-what-it-waits-on.yaml)
 and corroborated by the Acceptance block of [merged PR #22776](https://github.com/craigoley/remudero/pull/22776).
 That PR merged as `60ad9904037d012d94b83c1559d7e30925ee79a4` on 2026-12-18.
-[`plan/tasks.yaml`](plan/tasks.yaml) points here; it does not contain this task record.
-The authoritative record remains in the plan destination: `plan/policy.yaml` closes this
-public catalog to new records, and `lint-plan` refuses adding this ID to it.
+The historical W1-T17033 record in [`plan/tasks.yaml`](plan/tasks.yaml) preserves these four
+acceptance claims and proofs, including the fourth criterion's `kind: guard`.
+The pinned catalog remains the authoritative source; this copy provides local traceability.
 References to `origin/main` inside these historical claims mean the original implementation's
 baseline. All four proofs resolve in
 [`test/daemon/a-light-pass-that-is-still-running-names-what-it-waits-on.test.ts`](test/daemon/a-light-pass-that-is-still-running-names-what-it-waits-on.test.ts):
