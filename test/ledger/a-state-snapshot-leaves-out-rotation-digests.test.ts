@@ -53,6 +53,7 @@ test("a state restored without the digests answers the same rows and digests the
   const { archiveDir } = snapshotState(state, join(root, "backups"));
   const restored = join(root, "restored");
   restoreState(archiveDir, restored);
+  assert.equal(fs.existsSync(join(restored, DIGESTS)), false, "the archive holds no digests");
   const first = read(restored);
   assert.deepEqual(first.rows, before);
   assert.deepEqual([first.hits, first.parsed, first.writeFailed], [0, 1, 0], "the archive is read, and its digest is written");
