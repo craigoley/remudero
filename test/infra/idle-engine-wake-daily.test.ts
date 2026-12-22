@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { gzipSync } from "node:zlib";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
+import { PARK_ALERT_READ_MINUTES } from "#src/lib/daemon.js";
 import { ghShim } from "#test/helpers/gh-shim.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
@@ -18,7 +19,7 @@ type Row = Record<string, unknown>;
 function probe(t: TestContext) {
   const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}idle-probe-`));
   t.after(() => rmSync(root, { recursive: true, force: true }));
-  const github = ghShim([{ when: "api", stdoutEnv: "FIXTURE_BOARD" }]);
+  const github = ghShim([{ when: "/pulls?", stdoutEnv: "FIXTURE_BOARD" }, { when: "/actions/runs?", stdoutEnv: "FIXTURE_RUNS" }, { when: "/alerts?", stdoutEnv: "FIXTURE_ALERTS" }]);
   t.after(() => rmSync(github.dir, { recursive: true, force: true }));
   const state = join(root, "state");
   const stubs = join(root, "stubs");
@@ -34,8 +35,9 @@ function probe(t: TestContext) {
   return {
     state, ledger, marker,
     rows: (): Row[] => readFileSync(ledger, "utf8").split("\n").filter(Boolean).map((line): Row => JSON.parse(line)),
+    ghCalls: () => github.calls(),
     gitCalls: () => existsSync(join(root, "git-calls")) ? readFileSync(join(root, "git-calls"), "utf8") : "",
-    run: (elapsed: number, opts: { mode?: string; board?: string; target?: string } = {}) => {
+    run: (elapsed: number, opts: { mode?: string; board?: string; target?: string; runs?: string; alerts?: string } = {}) => {
       const now = START + elapsed;
       const result = spawnSync("bash", [join(REPO_ROOT, "deploy", "idle-starved-probe.sh"), "fake/arcade", root, BASE, state, SINCE, marker, root, opts.mode ?? "full"], {
         encoding: "utf8", timeout: 10_000,
@@ -43,6 +45,7 @@ function probe(t: TestContext) {
           ...ambient, PATH: `${stubs}:${github.dir}:${process.env.PATH ?? ""}`, GH_TOKEN: "fixture",
           FIXTURE_NOW: String(now), FIXTURE_ISO: new Date(now * 1000).toISOString(), FIXTURE_GIT_CALLS: join(root, "git-calls"),
           FIXTURE_TARGET: opts.target ?? BASE, FIXTURE_BOARD: opts.board ?? "[]",
+          FIXTURE_RUNS: opts.runs ?? '{"workflow_runs":[]}', FIXTURE_ALERTS: opts.alerts ?? "[]",
         },
       });
       assert.equal(result.signal, null, result.stderr);
@@ -107,4 +110,47 @@ test("W1-T17909: a release written to a file rotated since parking wakes it, and
   assert.equal(p.run(1).status, 0);
   writeFileSync(join(p.state, "ledger.rotated.ndjson.gz"), gzipSync(release));
   assert.equal(p.run(1).status, 10);
+});
+
+test("W1-T17910: a red main or a new security alert after the park wakes it, an older one does not", (t) => {
+  const before = "2026-11-23T11:59:59Z", after = "2026-11-23T12:00:01Z", long = "2026-11-23T11:30:00Z";
+  const p = probe(t);
+  const runs = (at: string) => JSON.stringify({ total_count: 1, workflow_runs: [{ updated_at: at }] });
+  const alerts = (at: string) => JSON.stringify([{ created_at: at }]);
+  assert.equal(p.run(60, { runs: runs(before), alerts: alerts(long) }).status, 0);
+  assert.equal(p.run(60, { mode: "pr-board", runs: runs(after) }).status, 10);
+  assert.equal(p.run(60, { mode: "full", alerts: alerts(after) }).status, 10);
+  // Parking accepts an alert read of this age, so an alert from just after such a read still wakes it.
+  const unread = new Date(Date.parse(before) - PARK_ALERT_READ_MINUTES * 60_000).toISOString().replace(".000Z", "Z");
+  assert.equal(p.run(60, { mode: "full", alerts: alerts(unread) }).status, 10);
+  const calls = p.ghCalls().join("\n");
+  for (const source of ["dependabot", "code-scanning", "secret-scanning"]) assert.match(calls, new RegExp(`${source}/alerts\\?state=open&sort=created&direction=desc`));
+});
+
+test("W1-T17910: an alert or run read the repository refuses is no wake", (t) => {
+  const p = probe(t);
+  assert.equal(p.run(60, { runs: '{"message":"Not Found"}', alerts: '{"message":"Dependabot alerts are disabled"}' }).status, 0);
+});
+
+test("W1-T17910: the local look reads no network and tells a pull request event from a check event", (t) => {
+  const p = probe(t);
+  const event = join(p.state, "SWEEP_WAKE_REQUESTED");
+  const deliver = (name: string, atMs: number) => {
+    writeFileSync(event, JSON.stringify({ deliveryId: name, event: name, action: "completed" }));
+    utimesSync(event, atMs / 1000, atMs / 1000);
+  };
+  const local = () => p.run(60, { mode: "local" }).status;
+  assert.equal(local(), 0, "nothing arrived");
+  const now = Date.now();
+  deliver("pull_request", now - 3_600_000);
+  assert.equal(local(), 0, "an event older than the park was the daemon's own");
+  deliver("check_run", now + 1_000);
+  assert.equal(local(), 0, "the regular reads judge a finished check");
+  deliver("pull_request", now + 2_000);
+  assert.equal(local(), 20, "a pull request event needs a look at GitHub");
+  assert.equal(local(), 0, "one look per event");
+  deliver("issue_comment", now + 3_000);
+  assert.equal(local(), 10, "an operator's answer is work by itself");
+  assert.deepEqual(p.ghCalls(), []);
+  assert.equal(p.gitCalls(), "");
 });

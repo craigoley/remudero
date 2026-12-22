@@ -1116,7 +1116,7 @@ console.log('RMD_STATE_SNAPSHOT', s.archiveDir.split('/').pop(), s.entries.lengt
   # proof-dependency-seeds, which PR #21603 had taken out of the copy, and refused a backup that fit.
   # test/a-failed-nightly-backup-alarms-the-fleet.test.ts walks the TypeScript set, so a path added
   # there and not here fails CI instead of a night.
-  STATE_BACKUP_EXCLUDED_RELPATHS="status.json engines/worktrees daemon-slots proof-dependency-seeds"
+  STATE_BACKUP_EXCLUDED_RELPATHS="status.json engines/worktrees daemon-slots proof-dependency-seeds cache/rotation-digests"
   # W1-T14396: the bytes one snapshot of <state> into <backups> needs. Every regular file the
   # snapshot copies (every path above is left out, as a file or as a directory), minus each file the
   # newest archive already holds at the same path, size and modification second (snapshotState
@@ -1263,8 +1263,18 @@ console.log('RMD_STATE_SNAPSHOT', s.archiveDir.split('/').pop(), s.entries.lengt
     # The snapshot child is launched after earlier Docker and filesystem work. Its own
     # boundary must recheck the startup pin, even if the selected file changed meanwhile.
     registry_shadow_observe host-update "" "" host "$snap_root|$STATE_SNAPSHOT_IMAGE"
+    # The copy runs the cached image's own snapshotState, which may predate a path added to the list above:
+    # the estimate would leave the path out and the copy would still write it. An empty tmpfs over each
+    # listed directory hides it from any image. The mount point exists, so the read-only bind allows it.
+    snap_hide=()
+    for rel in ${STATE_BACKUP_EXCLUDED_RELPATHS}; do
+      if [ -d "${snap_state}/${rel}" ] && [ ! -L "${snap_state}/${rel}" ]; then
+        snap_hide+=(--tmpfs "${SNAP_IN_STATE}/${rel}:ro,size=64k,mode=0555")
+      fi
+    done
     snap_out="$(docker run --rm --pull never --network none --entrypoint node -w /app \
       -v "${snap_state}:${SNAP_IN_STATE}:ro" -v "${snap_backups}:${SNAP_IN_BACKUPS}" \
+      "${snap_hide[@]+"${snap_hide[@]}"}" \
       "${STATE_SNAPSHOT_IMAGE}" --import tsx --input-type=module -e "${SNAP_JS}" 2>&1 </dev/null)" && snap_rc=0 || snap_rc=$?
     snap_line="$(printf '%s\n' "${snap_out}" | awk '$1 == "RMD_STATE_SNAPSHOT" { l = $0 } END { print l }')"
     read -r _snap_tag snap_name snap_files snap_linked snap_vanished snap_trimmed <<<"${snap_line}" || true

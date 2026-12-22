@@ -1557,6 +1557,8 @@ export function decideAlertPoll(i: AlertPollInputs): AlertPollDecision {
 
 export const ALERT_POLL_STEP = "ops.alert_poll";
 export const ALERT_POLL_MIN_INTERVAL_MINUTES = 360;
+/** How old the last alert read may be when a product daemon parks. `deploy/idle-starved-probe.sh` looks back further than this. */
+export const PARK_ALERT_READ_MINUTES = 10;
 
 /** The daemon's own target, as its inbox responder already binds it. */
 export interface AlertPollTarget {
@@ -5555,7 +5557,7 @@ export async function runDaemon(
   const alertPollFailed = (error: unknown): void => {
     log(ALERT_POLL_STEP, { repo: repository, state: "failed", error: String((error as Error)?.message ?? error) });
   };
-  const pollAlertsWhenDue = (): Promise<void> | undefined => {
+  const pollAlertsWhenDue = (minIntervalMinutes = ALERT_POLL_MIN_INTERVAL_MINUTES): Promise<void> | undefined => {
     if (!alertPoll || !inbox || !repository) return undefined;
     try {
       const now = clockFromDateFn(deps.now).date();
@@ -5568,7 +5570,7 @@ export async function runDaemon(
         idle: true,
         now,
         lastPollIso: alertPollAttemptIso,
-        minIntervalMinutes: ALERT_POLL_MIN_INTERVAL_MINUTES,
+        minIntervalMinutes,
       });
       if (!decision.fire) return undefined;
       alertPollAttemptIso = now.toISOString();
@@ -11356,6 +11358,13 @@ export async function runDaemon(
               !prActionPumpRef.isBusy() && !improvementActionPumpRef.isBusy() && (!plainBackfill || !plainBackfill.isBusy()) && (!recommendationBackfill || !recommendationBackfill.isBusy()) &&
               (!inboxResponder || !inboxResponder.isBusy()) &&
               !deps.pendingKicks?.().length && !deps.pendingPrActions?.().length) {
+              // The parked probe wakes only for alerts about as new as the park, so read the older ones now. What this read files is
+              // work or this process's own write, so the next tick decides again.
+              const alertsRead = pollAlertsWhenDue(PARK_ALERT_READ_MINUTES);
+              if (alertsRead) {
+                await held("alert_poll", alertsRead);
+                continue dispatchCycle;
+              }
               deps.recordIdleBoundary?.(tickStartedAtMs);
               log("daemon.idle_starved.enter", { repo: deps.targetRepo, open_prs: 0, plan_tasks: planForBatch.tasks.length });
               return held("summary", summary("idle_starved", "confirmed empty PR board and no unblocked task"));

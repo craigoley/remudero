@@ -886,6 +886,7 @@ test("idle_starved: an empty PR board stays quiet, then a new PR wakes within tw
       sleep: "#!/usr/bin/env bash\nexit 0\n",
       gh: [
         "#!/usr/bin/env bash",
+        'case "$*" in *pulls*) ;; *) printf "[]"; exit 0 ;; esac',
         'state="$HOME/Remudero/state"',
         'if [ ! -e "$state/first-probe" ]; then touch "$state/first-probe"; printf "[]"; else printf "[{\\"number\\":1}]"; fi',
         "",
@@ -926,6 +927,7 @@ test("idle_starved: six empty PR checks still run the full-state probe before th
       sleep: "#!/usr/bin/env bash\nexit 0\n",
       gh: [
         "#!/usr/bin/env bash",
+        'case "$*" in *pulls*) ;; *) printf "[]"; exit 0 ;; esac',
         'state="$HOME/Remudero/state"',
         'n=$(wc -l < "$state/pr-probes" 2>/dev/null || echo 0)',
         'printf "probe\\n" >> "$state/pr-probes"',
@@ -973,8 +975,10 @@ test("idle_starved: the pulse sleeps the cadence the silence readers take from I
   const ledger = readFileSync(join(home, "Remudero", "state", "ledger.ndjson"), "utf8");
   assert.equal(ledger.split(IDLE_STARVED_PULSE_STEP).length - 1, 1, "positive control: one pulse ran before the PR woke it");
   const sleeps = readFileSync(join(home, "Remudero", "state", "pulse-sleeps"), "utf8").trim().split("\n").map(Number);
-  // The loop sleeps the cadence less its cohort pass, which the entrypoint bounds at 120 s.
-  for (const s of sleeps) assert.ok(s <= IDLE_STARVED_PULSE_MS / 1000 && s > IDLE_STARVED_PULSE_MS / 1000 - 120, `pulse slept ${s}s`);
+  // The loop sleeps the cadence less its cohort pass, which the entrypoint bounds at 120 s, in short naps that look for local requests.
+  const slept = sleeps.reduce((sum, s) => sum + s, 0);
+  assert.ok(slept <= IDLE_STARVED_PULSE_MS / 1000 && slept > IDLE_STARVED_PULSE_MS / 1000 - 120, `pulse slept ${slept}s`);
+  assert.ok(Math.max(...sleeps) <= 5, "a request waits seconds, not a pulse");
 });
 
 test("idle_starved: an inbox reply between the Node decision and quiet sleep still wakes the daemon", () => {
@@ -1008,9 +1012,51 @@ test("idle_starved: an inbox reply between the Node decision and quiet sleep sti
   });
   assert.equal(run.status, 0, run.stderr);
   assert.ok(existsSync(join(home, "Remudero", "state", "woke-for-inbox")));
-  assert.match(run.stderr, /idle_starved: wake .*probe exit 10/);
+  assert.match(run.stderr, /idle_starved: wake .*local request/);
   assert.equal(existsSync(join(home, "Remudero", "state", "gh-consulted")), false,
     "the changed inbox must wake before an unchanged GitHub board is consulted");
+});
+
+test("W1-T17910: a GitHub event ends a parked daemon's wait at once, and a reply in the Inbox needs no GitHub read", () => {
+  for (const kind of ["pull request", "inbox"] as const) {
+    const origin = makeOrigin();
+    mkdirSync(join(origin, "deploy"), { recursive: true });
+    writeFileSync(join(origin, "deploy", "idle-starved-probe.sh"), readFileSync(join(REPO_ROOT, "deploy", "idle-starved-probe.sh")));
+    writeFileSync(join(origin, "bin", "rmd"), [
+      "#!/usr/bin/env bash",
+      'state="$HOME/Remudero/state"',
+      'mkdir -p "$state" "$HOME/Remudero/repos"',
+      'if [ ! -e "$state/first-run" ]; then',
+      '  touch "$state/first-run"',
+      '  git clone -q "$RMD_REPO_URL" "$HOME/Remudero/repos/remudero-site"',
+      `  exit ${DAEMON_EXIT_IDLE_STARVED}`,
+      "fi",
+      'touch "$state/woke"',
+      "exit 0",
+      "",
+    ].join("\n"), { mode: 0o755 });
+    git(origin, ["add", "-A"]);
+    commit(origin, "event wake fixture");
+    const home = freshHome();
+    const arrives = kind === "inbox"
+      ? 'printf "reply\\n" > "$state/inbox-threads.jsonl"'
+      : 'printf \'{"deliveryId":"d1","event":"pull_request","action":"opened"}\' > "$state/SWEEP_WAKE_REQUESTED"';
+    const run = boot(home, origin, {
+      cmd: ["./bin/rmd", "daemon", "--repo", "fake/remudero-site"],
+      env: { RMD_RESTART_THROTTLE_S: "1", GH_TOKEN: "fixture-token" },
+      stubs: {
+        // It arrives during the third nap.
+        sleep: `#!/usr/bin/env bash\nstate="$HOME/Remudero/state"\nprintf x >> "$state/naps"\nif [ "$(wc -c < "$state/naps")" -eq 3 ]; then ${arrives}; fi\nexit 0\n`,
+        gh: '#!/usr/bin/env bash\ntouch "$HOME/Remudero/state/gh-consulted"\ncase "$*" in *pulls*) printf \'[{"number":1}]\' ;; *) printf "[]" ;; esac\n',
+      },
+    });
+    assert.equal(run.status, 0, run.stderr);
+    const state = join(home, "Remudero", "state");
+    assert.ok(existsSync(join(state, "woke")), kind);
+    assert.equal(readFileSync(join(state, "naps"), "utf8"), "xxx", `${kind}: it woke on the nap it arrived in`);
+    assert.equal(existsSync(join(state, "gh-consulted")), kind === "pull request", kind);
+    assert.match(run.stderr, kind === "inbox" ? /wake .*local request/ : /wake .*full probe exit 10/);
+  }
 });
 
 test("idle_starved: an unreadable quick PR board wakes after one pulse without disabling quiet mode", () => {
@@ -1129,7 +1175,7 @@ test("idle_starved: a parked daemon sleeps through a core merge and starts on th
     stubs: {
       sleep: "#!/usr/bin/env bash\nexit 0\n",
       // Empty for three checks after the merge, then a PR opens.
-      gh: '#!/usr/bin/env bash\nprintf x >> "$HOME/Remudero/state/gh-calls"\nif [ "$(wc -c < "$HOME/Remudero/state/gh-calls")" -ge 4 ]; then printf \'[{"number":7}]\'; else printf "[]"; fi\n',
+      gh: '#!/usr/bin/env bash\ncase "$*" in *pulls*) ;; *) printf "[]"; exit 0 ;; esac\nprintf x >> "$HOME/Remudero/state/gh-calls"\nif [ "$(wc -c < "$HOME/Remudero/state/gh-calls")" -ge 4 ]; then printf \'[{"number":7}]\'; else printf "[]"; fi\n',
     },
   });
   assert.equal(result.status, 0, result.stderr);
