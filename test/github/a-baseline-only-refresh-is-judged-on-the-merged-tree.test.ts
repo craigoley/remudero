@@ -237,23 +237,19 @@ test("W1-T15505 criterion 1: one arm's second question reuses its pass only whil
   });
 });
 
-test("W1-T15505 criterion 1: an unreviewed head whose only cause passes the gate is reviewed, and the reason names the gate", { timeout: 240_000 }, async (t) => {
-  for (const [label, options, refreshed] of [["pass", {}, false], ["refused", { main: ORPHANING_MAIN, pr: ORPHANED_PR }, true]] as const) {
+test("W1-T15505 criterion 1: an unreviewed head whose only cause is the baseline is reviewed as it stands, whatever its gate would say", { timeout: 240_000 }, async (t) => {
+  // W1-T17798: the gate is the arm's question, after a PASS. Criterion 2 pins that a refused head is still updated there.
+  for (const [label, options] of [["pass", {}], ["refused", { main: ORPHANING_MAIN, pr: ORPHANED_PR }]] as const) {
     const w = world(t, options);
     await insideWorld(w, async (shim) => {
       const logged: Row[] = [];
       const ruling = await arm.refreshHeadBeforeReview({ prUrl: PR_URL, taskId: TASK, headSha: w.headSha, lane: "review",
         log: (step: string, extra?: Row) => { logged.push({ step, ...extra }); }, heldBecause: async () => undefined,
       } as unknown as Parameters<typeof arm.refreshHeadBeforeReview>[0], () => arm.realArmDepsAsync(w.config));
-      assert.equal(shim.calls().filter((c) => c.includes("/update-branch")).length, refreshed ? 1 : 0, `${label}: ${JSON.stringify(ruling)}`);
-      if (refreshed) {
-        assert.deepEqual(ruling, { outcome: "refreshed", updated: true, cause: "overlap", files: [BASELINE] });
-        return;
-      }
-      assert.equal(ruling.outcome, "not-due");
-      const why = (ruling as { why: string }).why;
-      assert.ok(why.includes(BASELINE) && why.includes(w.mainSha), why);
-      assert.doesNotMatch(why, /bound/, "the bound of own-file refreshes had no part in it");
+      assert.deepEqual(shim.calls().filter((c) => c.includes("/update-branch")), [], `${label}: ${JSON.stringify(ruling)}`);
+      assert.equal(ruling.outcome, "not-due", label);
+      assert.match((ruling as { why: string }).why, /reviewed as it stands/, label);
+      assert.ok(!shim.calls().some((c) => c.includes(`/pulls/${PR}/files`)), `${label}: no file list is read, so no gate runs before the review`);
     });
   }
 });
