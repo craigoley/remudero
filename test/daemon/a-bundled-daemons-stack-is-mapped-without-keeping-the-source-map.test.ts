@@ -39,7 +39,7 @@ import { queryObjects } from "node:v8";
 import { spawn } from "node:child_process";
 import { installOwnBundleStackMap } from ${src("bundle-stack-map.ts")};
 import { installSourceMapCount, sourceMapsParsed } from ${src("source-map-count.ts")};
-import { coded, empty, mapped, outer, renamed, Thing } from "./shapes.js";
+import { coded, empty, mapped, outer, renamed, Thing } from ${JSON.stringify(join(dir, "shapes.ts"))};
 const installed = process.argv[2] === "index" && installOwnBundleStackMap(true);
 installSourceMapCount();
 async function run(): Promise<void> {
