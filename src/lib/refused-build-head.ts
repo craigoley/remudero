@@ -6,18 +6,19 @@ export const REFUSED_HEAD_KEPT_STEP = "implement.refused_head_kept";
 
 export interface RefusedBuildContract {
   title: string;
-  acceptance?: readonly { claim: string; proof: string; kind?: string }[];
+  /** A criterion credited to an earlier PR carries `satisfied_by` and may carry no proof at all. */
+  acceptance?: readonly { claim: string; proof?: string; kind?: string; satisfied_by?: string }[];
 }
 
 const digest = (value: unknown): string => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 
 /** What the build had to deliver, and separately how it is proven: only a change to the second leaves the build valid.
- *  A criterion's `kind` is part of the second: `guard` drops the merge-base half of its proof. */
+ *  A criterion's `kind` is part of the second, as `guard` drops the merge-base half of its proof, and so is `satisfied_by`. */
 function contractDigests(task: RefusedBuildContract): { claims_digest: string; proofs_digest: string } {
   const criteria = task.acceptance ?? [];
   return {
     claims_digest: digest([task.title, criteria.map((criterion) => criterion.claim.trim())]),
-    proofs_digest: digest(criteria.map((criterion) => [criterion.proof.trim(), criterion.kind ?? ""])),
+    proofs_digest: digest(criteria.map((criterion) => [(criterion.proof ?? "").trim(), criterion.kind ?? "", (criterion.satisfied_by ?? "").trim()])),
   };
 }
 

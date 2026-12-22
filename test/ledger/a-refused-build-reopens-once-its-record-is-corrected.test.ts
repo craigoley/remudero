@@ -15,6 +15,7 @@ test("only corrected proofs reopen a refused build", () => {
   assert.deepEqual(reopen(["{torn " + JSON.stringify(TASK_ID), kept]), { branch, headSha: head, resumePhase: "preopen" });
   assert.equal(reopen([kept], task("c", "p1")), undefined, "the same proofs would be refused the same way");
   assert.ok(reopen([kept], { title: "t", acceptance: [{ claim: "c", proof: "p1", kind: "guard" }] }), "marking a proof a guard is a correction");
+  assert.ok(reopen([kept], { title: "t", acceptance: [{ claim: "c", satisfied_by: "#1" }] }), "crediting an earlier pull request is a correction");
   assert.equal(reopen([kept], task("another claim", "p2")), undefined, "a changed claim needs a new build");
   assert.equal(reopen([kept, row({ step: "pr.opened" })]), undefined);
   assert.equal(reopen([kept, row({ step: "verdict", pr_url: "https://github.com/acme/remudero/pull/1" })]), undefined);
