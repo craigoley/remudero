@@ -568,6 +568,111 @@ export function recordSelectorEdges(root: string, suite: string, edges: readonly
   return { path, changed: true };
 }
 
+/** A call that lists files: a directory read, a glob, or a git child (counted only when it runs `ls-files`). */
+const LISTING_CALL = /\b(readdirSync|readdir|opendirSync|globSync|execFileSync|execFile|spawnSync|spawn|git\w*)\s*\(/g;
+/** A directory of src/ as a literal (`"src"`, `"src/lib/"`, `"src/**\/*.ts"`), and the segments joined after it. */
+const SRC_DIRECTORY = /["'`](src(?:\/[\w-]+)*)\/?(?:\/\*[*/.\w]*)?["'`]((?:\s*,\s*["'][\w-]+["'])*)/g;
+/** A listing pointed at a scratch tree reads that tree, never this one. */
+const SCRATCH_TREE = /\bmkdtemp|\btmpdir\b|\bcwd\b(?!\s*:\s*(?:REPO_ROOT|ROOT|repoRoot|process\.cwd|new URL)\b)/;
+/** What a constant holding a path or a git argument list starts with; a fixture object is neither. */
+const PATH_VALUE = /^(?:["'`]|\[\s*["'`]|(?:path\.)?(?:join|resolve)\(|new URL\(|fileURLToPath\(|mkdtemp|realpathSync\()/;
+const COLUMN_ZERO_FUNCTION = /^(?:export\s+)?(?:(?:async\s+)?function\s*\*?\s*([\w$]+)|(?:const|let)\s+([\w$]+)\b[^=\n]*=\s*(?:async\s*)?(?:\([^)\n]*\)|[\w$]+)\s*(?::[^=\n]+)?=>)/gm;
+
+/** W1-T11916 — one test file's run-time walks of src/: the directories its own calls list, and those each of its
+ *  column-0 functions lists, directly or through another of them, so an importer is credited only with what it calls. */
+interface SourceWalks { own: ReadonlySet<string>; byFunction: ReadonlyMap<string, ReadonlySet<string>> }
+
+function sourceWalks(raw: string): SourceWalks {
+  // `"ls" + "-files"` is one literal split so that a census of ls-files callers does not count the file itself.
+  const text = stripComments(raw).replace(/(["'])\s*\+\s*\1/g, "");
+  const code = maskLiterals(text);
+  const argsAt = (open: number): [string, string] => {
+    let end = open;
+    for (let depth = 0; end < code.length; end++) {
+      if ("([{".includes(code[end]!)) depth++;
+      else if (")]}".includes(code[end]!) && --depth === 0) break;
+    }
+    return [text.slice(open + 1, end), code.slice(open + 1, end)];
+  };
+  // The arguments, then the value of each name in them that the file defines as a path or an argument list.
+  const withConstants = ([args, masked]: [string, string]) => [args, ...[...new Set(masked.match(/[A-Za-z_$][\w$]*/g))].map((name) => {
+    const at = code.search(new RegExp(`\\bconst ${name.replace(/\$/g, "\\$")}\\b[^=\\n]*=(?!>)`));
+    const semicolon = at < 0 ? -1 : code.indexOf(";", at);
+    const value = semicolon < 0 ? "" : text.slice(code.indexOf("=", at) + 1, semicolon).trim();
+    return PATH_VALUE.test(value) ? value : "";
+  })].join("\n");
+  const rootsIn = (args: string) => SCRATCH_TREE.test(args) ? [] : [...args.matchAll(SRC_DIRECTORY)]
+    .map((m) => [m[1]!, ...(m[2]!.match(/[\w-]+/g) ?? [])].join("/"));
+
+  const starts = [...code.matchAll(COLUMN_ZERO_FUNCTION)].map((m) => ({ name: (m[1] ?? m[2])!, at: m.index }));
+  const ownerOf = (at: number) => starts.findLast((s) => s.at <= at)?.name;
+  const own = new Set<string>();
+  const byFunction = new Map(starts.map((s) => [s.name, new Set<string>()]));
+  const credit = (at: number, roots: Iterable<string>) => {
+    for (const root of roots) {
+      own.add(root);
+      byFunction.get(ownerOf(at) ?? "")?.add(root);
+    }
+  };
+  // A function that lists a directory it is handed: its callers name the root.
+  const listers = new Set<string>();
+  for (const call of code.matchAll(LISTING_CALL)) {
+    const args = withConstants(argsAt(call.index + call[0].length - 1));
+    if (!/^(?:readdir|opendir|glob)/.test(call[1]!) && !/["']ls-files["']/.test(args)) continue;
+    const roots = rootsIn(args);
+    credit(call.index, roots);
+    const declared = [...code.slice(0, call.index).matchAll(/\bfunction\s*\*?\s*([\w$]+)|\bconst\s+([\w$]+)\b[^=\n]*=\s*(?:async\s*)?\(/g)].at(-1);
+    if (roots.length === 0 && declared !== undefined) listers.add((declared[1] ?? declared[2])!);
+  }
+  for (const lister of listers) {
+    for (const call of code.matchAll(new RegExp(`(?<!function\\*? )\\b${lister.replace(/\$/g, "\\$")}\\(`, "g"))) {
+      credit(call.index, rootsIn(withConstants(argsAt(call.index + call[0].length - 1))));
+    }
+  }
+  for (let grew = own.size > 0; grew;) {
+    grew = false;
+    for (const { name, at } of starts) {
+      for (const call of code.slice(at, starts.find((s) => s.at > at)?.at).matchAll(/([\w$]+)\s*\(/g)) {
+        for (const root of byFunction.get(call[1]!) ?? []) {
+          if (byFunction.get(name)!.has(root)) continue;
+          byFunction.get(name)!.add(root);
+          grew = true;
+        }
+      }
+    }
+  }
+  return { own, byFunction };
+}
+
+/** W1-T11916 — the suites that list a directory of src/ holding a changed file: in their own code, or by a name they
+ *  import from a test/ helper that does. No import edge and no symbol connects such a census to what it reads. */
+function suitesWalkingSource(
+  changed: readonly string[], files: ReadonlyMap<string, string>, directImports: ReadonlyMap<string, ReadonlySet<string>>,
+): string[] {
+  const source = changed.filter((f) => f.startsWith("src/"));
+  if (source.length === 0) return [];
+  const walks = new Map<string, SourceWalks>();
+  for (const [file, text] of files) {
+    if (!file.startsWith("test/") || !/readdir|opendir|globSync|-files/.test(text) || !text.includes("src")) continue;
+    const found = sourceWalks(text);
+    if (found.own.size > 0) walks.set(file, found);
+  }
+  const holdsAChange = (roots: Iterable<string>) => [...roots].some((root) => source.some((f) => f.startsWith(`${root}/`)));
+  const helpers = [...walks].filter(([file, { own }]) => !SUITE.test(file) && holdsAChange(own));
+  return [...files.keys()].filter((suite) => {
+    if (!SUITE.test(suite)) return false;
+    if (holdsAChange(walks.get(suite)?.own ?? [])) return true;
+    return helpers.some(([helper, { byFunction }]) => {
+      if (directImports.get(suite)?.has(helper) !== true) return false;
+      const stem = basename(helper).replace(/\.\w+$/, "");
+      return [...stripComments(files.get(suite)!).matchAll(/\bimport\s([^'"`;]*?)\bfrom\s*["']([^"']+)["']/g)].some(([, clause, spec]) =>
+        basename(spec!).replace(/\.\w+$/, "") === stem &&
+        (/\*\s*as\b/.test(clause!) || [...byFunction].some(([name, roots]) => holdsAChange(roots) &&
+          new RegExp(`(?<![\\w$])${name.replace(/\$/g, "\\$")}(?![\\w$])`).test(clause!))));
+    });
+  });
+}
+
 /** THE SELECTOR — see the file header. Pure: it decides from `input` alone. */
 export function selectAffectedSuites(changed: readonly string[], input: AffectedSuitesInput): AffectedSelection {
   const files = changed.filter((f) => f.length > 0);
@@ -1569,7 +1674,8 @@ export function selectAffectedSuites(changed: readonly string[], input: Affected
   };
   if (input.symbolSuites) {
     const changedTests = files.filter((f) => SUITE.test(f));
-    const narrowStructural = new Set([...changedTests, ...input.symbolSuites, ...pathReaders, ...pathNamers, ...observed]);
+    const walkers = suitesWalkingSource(files, input.files, directImports);
+    const narrowStructural = new Set([...changedTests, ...input.symbolSuites, ...pathReaders, ...pathNamers, ...observed, ...walkers]);
     const narrow = new Set([...narrowStructural, ...recent]);
     selection.narrow = [...narrow].filter((s) => SUITE.test(s)).sort();
     selection.recentOnly.narrow = selection.narrow.filter((s) => !narrowStructural.has(s));
