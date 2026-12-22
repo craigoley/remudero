@@ -13766,25 +13766,9 @@
     ci-gate as the newest run, which reads as a hard red. The guards in design (ii)/(iii) are load-bearing
     criteria, not defensive extras."
 
-- id: W1-T17033
-  title: "A light pass that is still running names the pull request and the step it waits on, so two stuck passes that hold every slot can be traced to a cause"
-  repo: remudero
-  type: implement
-  verify: auto
-  status: merged
-  pr: 22776
-  # Historical acceptance, verbatim from the catalog and merged PR #22776's Acceptance block.
-  # The claims' origin/main baseline is the original implementation's baseline, not today's tree.
-  acceptance:
-    - claim: "When every light-pass slot is taken, the daemon.sweep_light.held row lists each running pass with its launcher, its age, and the pull request and step it last entered. On origin/main the row lists launchers only"
-      proof: "grep: W1-T17033 criterion 1: in test/daemon/a-light-pass-that-is-still-running-names-what-it-waits-on.test.ts"
-    - claim: "The row written while the ticker's own pass is still running carries the same fields, so a single stuck pass is named too"
-      proof: "grep: W1-T17033 criterion 2: in test/daemon/a-light-pass-that-is-still-running-names-what-it-waits-on.test.ts"
-    - claim: "A pass driven through the real light-pass entry whose GitHub read, merge call or wait on another plan merge never settles is named with that step and that pull request"
-      proof: "grep: W1-T17033 criterion 3: in test/daemon/a-light-pass-that-is-still-running-names-what-it-waits-on.test.ts"
-    - claim: "invariant:naming-changes-no-pass — the slot count, which passes start, when they are held, and what each does to a pull request are as on origin/main, and a progress callback that throws ends no pass"
-      proof: "grep: W1-T17033 criterion 4: in test/daemon/a-light-pass-that-is-still-running-names-what-it-waits-on.test.ts"
-      kind: guard
+# W1-T17033 acceptance criteria are documented in MASTER-PLAN.md under that heading.
+# Its authoritative task record remains in the plan destination: this catalog is closed
+# to new records (plan/policy.yaml catalog.newTasks); see the pinned source in MASTER-PLAN.md.
 
 # W1-T5972 assessment: W1-T3764 is ELIGIBLE FOR RETIREMENT, no scope update needed. Its record
 # (plan/tasks.d/W1-T3764-*.yaml) is already `retirement: closed`; #6029 made the control accept
