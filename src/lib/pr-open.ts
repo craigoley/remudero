@@ -1,4 +1,4 @@
-import { CHECK_PROOF_CHILD_ENTRY } from "./check-proof.js";
+import { CHECK_PROOF_CHILD_ENTRY, COMMENT_ONLY_DISCRIMINATION_LINE } from "./check-proof.js";
 import { childEntryArgv, type ChildEntryStoreOptions } from "./child-entry-argv.js";
 import { fileURLToPath } from "node:url";
 import { execFile, spawnSync, type ExecFileException } from "node:child_process";
@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { GENERIC_EXIT_CODE, RmdError } from "./errors.js";
 import { tryEscalate, type EscalateDeps, type Escalation } from "./escalate.js";
 import { GIT_FETCH_KILL_GRACE_MS } from "./git-fetch-retry.js";
+import { classifyGrepZeroHit } from "./grep-zero-cause.js";
 import { hostWorktreeGitAsync } from "./worktree-git.js";
 import { openPrsRestArgs, prFilesRestArgs, type RestPullRow } from "./open-prs-rest.js";
 import { runnerConfigDigest } from "./dispatch-repair.js";
@@ -14,11 +15,13 @@ import { loadPlan, type AcceptanceCriterion } from "./plan.js";
 import { renderAcceptanceBlock } from "./plan-pr-emitter.js";
 import { SELF_SYNC_GUARD_ENV } from "./self-sync.js";
 import { taskIdFromRunBranch } from "./status.js";
+import { STALE_PROOF_AMENDMENT_STEP } from "./refusal-amendment.js";
 import {
   acceptanceAuthorTimeCheck,
   acceptanceBlockDiagnostics,
   bodyProofsAgainstRecord,
   extractTaskTrailerId,
+  grepProofCanOnlyCertifyComments,
   parseAcceptanceBlock,
   parseWhitelistedProof,
   type SuiteRegistryTarget,
@@ -341,6 +344,23 @@ export function recordRefusedPrOpen(
     return null;
   }
   const proposed = at.proofCorrection?.proposedProof;
+  // W1-T17680: a comment-only stale proof whose replacement the opener verified is written by the refusal-amendment pass
+  // from this row (commentOnlyStaleProofCandidates), so nobody is paged for an amendment the harness can make itself.
+  if (at.proofCorrection?.commentOnly === true && proposed !== undefined && err.refusedProof !== undefined) {
+    log(PR_OPEN_STALE_PROOF_AMENDMENT_STEP, {
+      task_id: at.taskId,
+      branch: at.branch,
+      head_sha: at.headSha,
+      proof: err.refusedProof.proof,
+      proposed_proof: proposed,
+      comment_only: true,
+    });
+    return null;
+  }
+  const commentOnlyNote = at.proofCorrection?.commentOnly !== true ? "" :
+    `\n\nEvery line the proof matched at head is a comment, and no non-comment line was found: none of ${at.taskId}'s ` +
+    "declared files that this branch changed holds a non-comment line for the same pattern that fails at the merge base " +
+    `and passes at head (W1-T17680${at.proofCorrection?.outcome ? `, ${at.proofCorrection.outcome}` : ""}).`;
   const amendDetail = proposed === undefined
     ? `amend ${at.taskId}'s proof in a plan-only PR so it fails at the merge base, then open a PR from ${at.branch}.`
     : `amend ${at.taskId}'s proof \`${err.refusedProof?.proof ?? "(the stale proof)"}\` to \`${proposed}\` in a plan-only PR ` +
@@ -359,7 +379,7 @@ export function recordRefusedPrOpen(
     detail:
       `The run pushed branch \`${at.branch}\` (head ${at.headSha}), then the PR opener refused it:\n\n${err.message}\n\n` +
       "The branch is kept on origin. The worker cannot edit its own task's proof (Rule 15), so a rebuild would be refused the same way." +
-      proposalNote,
+      commentOnlyNote + proposalNote,
     options: [
       { label: "amend-proof", detail: amendDetail },
       { label: "retire-task", detail: `retire ${at.taskId} if the proof shows the work is already on main.` },
@@ -393,8 +413,9 @@ export function recordRefusedPrOpen(
   return issueUrl;
 }
 
-/** W1-T10355: the step naming a harness-derived replacement for a stale proof, beside its BLOCKED amend-proof escalation. */
-export const PR_OPEN_STALE_PROOF_AMENDMENT_STEP = "pr.open_stale_proof_amendment";
+/** W1-T10355: the step naming a harness-derived replacement for a stale proof, beside its BLOCKED amend-proof escalation.
+ *  W1-T17680: with `comment_only: true` it is the replacement the refusal-amendment pass writes, and no escalation is raised. */
+export const PR_OPEN_STALE_PROOF_AMENDMENT_STEP = STALE_PROOF_AMENDMENT_STEP;
 
 /** BACKSTOP: at most this many qualifying titles are re-checked, since each `rmd check-proof --base` runs its test at head and at
  *  base; past it the correction proposes nothing and the escalation stays as it was before W1-T10355. */
@@ -406,6 +427,9 @@ export type StaleProofCorrectionOutcome = "proposed" | "no-candidate" | "several
 export interface StaleProofCorrection {
   outcome: StaleProofCorrectionOutcome;
   proposedProof?: string;
+  /** W1-T17680: the refused proof was a `grep:` whose every head match is a comment, so the candidates are the same
+   *  pattern scoped to declared files the branch changed, not test titles. */
+  commentOnly?: true;
   /** The qualifying titles: literal, unique at head, absent at the merge base. */
   candidates: readonly string[];
 }
@@ -457,9 +481,15 @@ export async function proposeStaleProofReplacement(
   target?: SuiteRegistryTarget,
 ): Promise<StaleProofCorrection | undefined> {
   if (err.refusalClass !== "stale-proof" || isTestOnlyDiff(at.declaredFiles) || isTestOnlyDiff(at.changedFiles)) return undefined;
+  const headCommentOnly = commentOnlyStaleGrep(err);
   const base = await gitAt(repoRoot, ["merge-base", baseRef, "HEAD"]);
   const mergeBase = base.status === 0 ? base.stdout.trim() : "";
-  if (!mergeBase) return { outcome: "unreadable", candidates: [] };
+  if (!mergeBase) return { outcome: "unreadable", candidates: [], ...(headCommentOnly ? { commentOnly: true as const } : {}) };
+  const baseHolds = headCommentOnly && (await baseMatchKind(headCommentOnly, repoRoot, mergeBase));
+  if (baseHolds === "unreadable") return { outcome: "unreadable", candidates: [], commentOnly: true };
+  // A code match at the merge base means the proof was stale for a real reason: it escalates like any other stale proof.
+  const commentOnly = baseHolds === "code" ? undefined : headCommentOnly;
+  if (commentOnly) return proposeCommentOnlyReplacement(commentOnly, at, repoRoot, mergeBase, runProofAsync, target);
   const titles = new Set<string>();
   for (const file of (at.declaredFiles ?? []).filter((f) => TEST_FILE.test(f))) {
     const blob = await gitAt(repoRoot, ["show", `HEAD:${file}`]);
@@ -481,6 +511,86 @@ export async function proposeStaleProofReplacement(
   return passing.length === 1
     ? { outcome: "proposed", proposedProof: `unit test: ${passing[0]}`, candidates }
     : { outcome: "no-candidate", candidates };
+}
+
+/**
+ * W1-T17680: the refused proof's `grep:` pattern when the refusal is a stale `grep:` proof whose check-proof output says
+ * every matching line is a comment (COMMENT_ONLY_DISCRIMINATION_LINE); undefined for every other refusal. PURE.
+ */
+export function commentOnlyStaleGrep(err: PrOpenRefusedError): { pattern: string; path: string } | undefined {
+  const refused = err.refusedProof;
+  if (err.refusalClass !== "stale-proof" || refused === undefined) return undefined;
+  if (!refused.detail.split("\n").some((line) => line.trim() === COMMENT_ONLY_DISCRIMINATION_LINE)) return undefined;
+  const w = parseWhitelistedProof(refused.proof.trim());
+  if (w === null || !isHouseGrep(w)) return undefined;
+  return { pattern: w.args[2]!, path: w.args[3]! };
+}
+
+/**
+ * What the refused `grep:` proof matches at the merge base. `rmd check-proof` reports a comment-only head match before it
+ * compares against base, so a build that moved the code and left a pointer comment reads the same as one whose proof only
+ * ever matched comments. `code` is the first case. A file or match missing at base is `no-code`; a git failure is `unreadable`.
+ */
+async function baseMatchKind(
+  { pattern, path }: { pattern: string; path: string },
+  repoRoot: string,
+  mergeBase: string,
+): Promise<"code" | "no-code" | "unreadable"> {
+  const listed = await gitAt(repoRoot, ["ls-tree", "--name-only", mergeBase, "--", path]);
+  if (listed.status !== 0) return "unreadable";
+  if (listed.stdout.trim() === "") return "no-code";
+  const blob = await gitAt(repoRoot, ["show", `${mergeBase}:${path}`]);
+  if (blob.status !== 0) return "unreadable";
+  if (classifyGrepZeroHit(pattern, blob.stdout) !== "matched") return "no-code";
+  return grepProofCanOnlyCertifyComments(pattern, path, blob.stdout) ? "no-code" : "code";
+}
+
+const isHouseGrep = (w: NonNullable<ReturnType<typeof parseWhitelistedProof>>): boolean =>
+  w.kind === "grep" && !w.fileState && w.absent !== true && w.authorSelectedArgv !== true &&
+  w.args.length === 4 && w.args[0] === "-arn" && w.args[1] === "--";
+
+/** W1-T17680: `grep: <pattern> in <file>` when it parses back to exactly that pattern and file, else undefined. PURE. */
+export function scopedGrepProof(pattern: string, file: string): string | undefined {
+  const proof = `grep: ${pattern} in ${file}`;
+  const w = parseWhitelistedProof(proof);
+  return w !== null && isHouseGrep(w) && w.args[2] === pattern && w.args[3] === file ? proof : undefined;
+}
+
+/**
+ * W1-T17680: the replacement for a comment-only stale `grep:` proof. A candidate is the same pattern scoped to one declared
+ * file this branch changed whose head blob matches it. Each candidate runs through the same `rmd check-proof --base
+ * <merge-base>` the opener uses, which grades a comment-only head match `executed_stale` and a base match stale, so only
+ * a proof that matches a non-comment line at head and fails at the merge base passes. The first passing candidate, in
+ * declared order, is proposed. At most {@link STALE_PROOF_CANDIDATE_LIMIT} candidates run, as for unit-test titles.
+ */
+async function proposeCommentOnlyReplacement(
+  { pattern, path: refusedPath }: { pattern: string; path: string },
+  at: Pick<RefusedPrOpenBranch, "changedFiles" | "declaredFiles">,
+  repoRoot: string,
+  mergeBase: string,
+  runProofAsync: AsyncOpenPullRequestProofRunner,
+  target?: SuiteRegistryTarget,
+): Promise<StaleProofCorrection> {
+  const changed = new Set(at.changedFiles ?? []);
+  const candidates: string[] = [];
+  for (const file of at.declaredFiles ?? []) {
+    // The refused proof's own file matched only comments: it is the stale proof, never its replacement.
+    if (!changed.has(file) || file === refusedPath) continue;
+    const proof = scopedGrepProof(pattern, file);
+    if (proof === undefined || candidates.includes(proof)) continue;
+    // git grep's default is a basic regex, as the house `grep -arn` is; the check-proof run below is the authority.
+    const hit = await gitAt(repoRoot, ["grep", "-q", "-e", pattern, "HEAD", "--", file]);
+    if (hit.status === 0) candidates.push(proof);
+  }
+  const commentOnly = true as const;
+  if (candidates.length === 0) return { outcome: "no-candidate", candidates, commentOnly };
+  if (candidates.length > STALE_PROOF_CANDIDATE_LIMIT) return { outcome: "too-many-candidates", candidates, commentOnly };
+  for (const proof of candidates) {
+    if (!proofFailed(await runProofAsync(proof, mergeBase, repoRoot, target))) {
+      return { outcome: "proposed", proposedProof: proof, candidates, commentOnly };
+    }
+  }
+  return { outcome: "no-candidate", candidates, commentOnly };
 }
 
 function sameCriteria(

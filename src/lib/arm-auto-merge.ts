@@ -3275,6 +3275,9 @@ function* refreshBeforeReviewSteps(ctx: BeforeReviewCtx, deps: ArmDeps<true>): S
     if (changed === undefined) return reviewed("not-due", "main changed none of its own files and no refresh-relevant path");
     // The arm refreshes on an unread list, because a PASS is at stake there; here the review simply runs.
     if (changed.cause === "unread") return reviewed("unread", readings.error ?? "a file list was unread or cut short");
+    // W1-T17774: one shared change (a package bump) is due on every open head at once, and each update voids that head's
+    // finished CI. The arm takes main in once after a PASS, which carries over because the PR's own diff is the same.
+    if (changed.cause === "baseline") return reviewed("not-due", `main changed only shared refresh paths (${changed.files.join(", ")}), none of its own files`);
   }
   // Only where the arm step reaches its own-files rule: each refusal below stops an arm before it.
   const refusal = (yield* shadowInstanceRefusalSteps(prUrl, deps)) ?? (yield* taskHoldRefusalSteps(prUrl, deps)) ??
@@ -3309,7 +3312,8 @@ function* refreshBeforeReviewSteps(ctx: BeforeReviewCtx, deps: ArmDeps<true>): S
 
 /** W1-T17021 — the arm step's own-files refresh, asked BEFORE a reviewer is spent on a head whose PASS could only lead
  *  to it. Same readers, rule, per-PR bound, once-per-head check and ledger rows as the arm after a PASS, which still
- *  runs. A failed read or update answers `unread`, and the caller reviews the head as it stands. */
+ *  runs. A failed read or update answers `unread`, and the caller reviews the head as it stands. W1-T17774: so is a head
+ *  for which main changed only shared refresh paths; the arm step alone refreshes it, after its PASS. */
 export async function refreshHeadBeforeReview(ctx: BeforeReviewCtx, base: () => ArmDeps<true> = realArmDepsAsync,
   exec: RestReader = ghTextAsync): Promise<BeforeReviewRefresh> {
   if (ctx.repoMode === "shadow" || ctx.isDraft === true || ctx.headRefName?.startsWith("dependabot/") || isOwnerMergeOnlyHead(ctx.headRefName)) {
