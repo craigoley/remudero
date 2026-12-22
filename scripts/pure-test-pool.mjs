@@ -12,10 +12,10 @@
 //
 // Plain .mjs on purpose: ci runs scripts/test-tier-manifest.mjs under plain node, with no tsx.
 
-import { appendFileSync, globSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, globSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { randomUUID } from "node:crypto";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 /** The node flag that makes `node --test` run every file in the runner's own process. */
@@ -148,7 +148,10 @@ export function partitionPool(files, { fast, root = ".", readFile } = {}) {
  * the budget cannot fit, ends location at once: the leak is reported not isolated, with the files the
  * search had narrowed to, and the shard's final status is returned unchanged.
  *
- * @returns {{ status: number, poolDefect: null | { leaker: string | null, victim: string | null, stopped?: true, narrowed?: string[] } }}
+ * A PASSED shard given {@link LEAK_HANDOFF_ENV} does not search at all: it hands the search to another
+ * job ({@link handOffLeakSearch}) and returns, so its result is never held by a diagnostic.
+ *
+ * @returns {{ status: number, poolDefect: null | { leaker: string | null, victim: string | null, stopped?: true, narrowed?: string[], handedOff?: true } }}
  */
 export function runShardWithPool(files, { fast, root = ".", readFile, run, log = (line) => console.error(line), now = Date.now, env = process.env }) {
   const { pooled, isolated } = partitionPool(files, { fast, root, readFile });
@@ -175,48 +178,82 @@ export function runShardWithPool(files, { fast, root = ".", readFile, run, log =
   }
   let poolDefect = null;
   if (leaked) {
+    if (status === 0 && handOffLeakSearch(pooled, { poolMs, env, log })) {
+      return { status, poolDefect: { leaker: null, victim: null, handedOff: true } };
+    }
     log(`pure-test-pool: every pooled file passes isolated; locating the leak among ${pooled.length} file(s) (shard status ${status} is already final).`);
-    const cancelAtMs = jobCancelAtMs(env);
-    const seconds = (ms) => Math.round(ms / 1000);
-    let probes = 0;
-    let probeMsTotal = 0;
-    poolDefect = locateLeak(pooled, (subset) => {
-      const ending = `${subset.length} file(s) ending ${subset.at(-1)}`;
-      const averageMs = probes > 0 ? probeMsTotal / probes : poolMs;
-      const leftMs = cancelAtMs === undefined ? Infinity : cancelAtMs - now();
-      const deadlineMs = Math.min(poolMs, leftMs - averageMs);
-      if (deadlineMs < averageMs) {
-        log(
-          `pure-test-pool: locate probe ${probes + 1} NOT STARTED (${ending}): the job has ${seconds(leftMs)}s left, ` +
-            `and a probe needs ~${seconds(averageMs)}s plus as much again for the job to finish — location stops.`,
-        );
-        return null;
-      }
-      probes += 1;
-      const started = now();
-      const probeStatus = run(subset, { pool: true, quiet: true, role: "locate", deadlineMs: Math.ceil(deadlineMs) });
-      probeMsTotal += now() - started;
-      if (probeStatus === RUN_PAST_DEADLINE) {
-        log(
-          `pure-test-pool: locate probe ${probes} HUNG (${ending}): killed at its ${seconds(deadlineMs)}s deadline ` +
-            `(the full pool run took ${seconds(poolMs)}s) — location stops.`,
-        );
-        return null;
-      }
-      log(`pure-test-pool: locate probe ${probes}: ${ending} -> status ${probeStatus}`);
-      return probeStatus;
-    });
-    const narrowed = poolDefect.narrowed
-      ? `; location stopped, the leak lies among these ${poolDefect.narrowed.length} file(s): ${poolDefect.narrowed.join(" ")}`
-      : "";
-    log(
-      `pure-test-pool: POOL DEFECT — every pooled file passes isolated but the pool failed; ` +
-        `leaking file: ${poolDefect.leaker ?? "not isolated to one file"}` +
-        (poolDefect.victim ? ` (first failing alongside it: ${poolDefect.victim})` : "") +
-        ` after ${probes} probe(s)${narrowed}. Add the leak to the census in scripts/pure-test-pool.mjs.`,
-    );
+    poolDefect = searchLeak(pooled, { poolMs, run, log, now, cancelAtMs: jobCancelAtMs(env) });
   }
   return { status, poolDefect };
+}
+
+/** Where a PASSED shard writes its leak search for the job that runs it later (.github/workflows/pool-leak-search.yml). */
+export const LEAK_HANDOFF_ENV = "RMD_POOL_LEAK_HANDOFF";
+
+/**
+ * Write the search a passed shard still owes to {@link LEAK_HANDOFF_ENV}, so its result is reported now
+ * and not after up to ~18 minutes of probes (2026-12-21 #23087: 4/8 and 8/8 were held 19 and 18 minutes).
+ * Returns false when no path is set or the write fails: the caller then searches in place, so a search
+ * is never dropped. A FAILED shard always searches in place — its log is what the fix lane reads.
+ */
+export function handOffLeakSearch(pooled, { poolMs, env = process.env, log }) {
+  const path = env[LEAK_HANDOFF_ENV];
+  if (!path) return false;
+  try {
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, `${JSON.stringify({ version: 1, poolMs, pooled })}\n`);
+  } catch (error) {
+    log(`pure-test-pool: the leak search could not be handed off (${error.message}); it runs here.`);
+    return false;
+  }
+  log(
+    `pure-test-pool: every pooled file passes isolated; this shard passed, so its result is reported now and ` +
+      `the leak search among ${pooled.length} file(s) is handed to ${path}.`,
+  );
+  return true;
+}
+
+/** Search `pooled` for the leaking file under the bounds {@link runShardWithPool} states, and log the POOL DEFECT line. */
+export function searchLeak(pooled, { poolMs, run, log, now = Date.now, cancelAtMs }) {
+  const seconds = (ms) => Math.round(ms / 1000);
+  let probes = 0;
+  let probeMsTotal = 0;
+  const poolDefect = locateLeak(pooled, (subset) => {
+    const ending = `${subset.length} file(s) ending ${subset.at(-1)}`;
+    const averageMs = probes > 0 ? probeMsTotal / probes : poolMs;
+    const leftMs = cancelAtMs === undefined ? Infinity : cancelAtMs - now();
+    const deadlineMs = Math.min(poolMs, leftMs - averageMs);
+    if (deadlineMs < averageMs) {
+      log(
+        `pure-test-pool: locate probe ${probes + 1} NOT STARTED (${ending}): the job has ${seconds(leftMs)}s left, ` +
+          `and a probe needs ~${seconds(averageMs)}s plus as much again for the job to finish — location stops.`,
+      );
+      return null;
+    }
+    probes += 1;
+    const started = now();
+    const probeStatus = run(subset, { pool: true, quiet: true, role: "locate", deadlineMs: Math.ceil(deadlineMs) });
+    probeMsTotal += now() - started;
+    if (probeStatus === RUN_PAST_DEADLINE) {
+      log(
+        `pure-test-pool: locate probe ${probes} HUNG (${ending}): killed at its ${seconds(deadlineMs)}s deadline ` +
+          `(the full pool run took ${seconds(poolMs)}s) — location stops.`,
+      );
+      return null;
+    }
+    log(`pure-test-pool: locate probe ${probes}: ${ending} -> status ${probeStatus}`);
+    return probeStatus;
+  });
+  const narrowed = poolDefect.narrowed
+    ? `; location stopped, the leak lies among these ${poolDefect.narrowed.length} file(s): ${poolDefect.narrowed.join(" ")}`
+    : "";
+  log(
+    `pure-test-pool: POOL DEFECT — every pooled file passes isolated but the pool failed; ` +
+      `leaking file: ${poolDefect.leaker ?? "not isolated to one file"}` +
+      (poolDefect.victim ? ` (first failing alongside it: ${poolDefect.victim})` : "") +
+      ` after ${probes} probe(s)${narrowed}. Add the leak to the census in scripts/pure-test-pool.mjs.`,
+  );
+  return poolDefect;
 }
 
 /**
@@ -549,7 +586,8 @@ export function spawnJudgedRun(files, { spawn, cwd, args, pool, quiet = false, r
     const result = spawnWithinTestDeadline(spawn, [...args, ...judged.args, ...files], {
       cwd,
       stdio: quiet ? "ignore" : "inherit",
-      env: { ...env, ...judged.env },
+      // A test that drives runShardWithPool itself must never write this shard's handoff.
+      env: { ...env, ...judged.env, [LEAK_HANDOFF_ENV]: undefined },
     }, { deadlineMs, pool, log });
     const pastDeadline = deadlineMs > 0 && result.error?.code === "ETIMEDOUT";
     if (pastDeadline && !pool) return RUN_PAST_DEADLINE;
