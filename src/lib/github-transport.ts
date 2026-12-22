@@ -982,12 +982,15 @@ function ghCallSiteOutsideTransport(frames = Infinity): string {
 /** W1-T14807: the first repository frame outside the transport; node:, node_modules and outside-root frames skipped. */
 export function ghCallSiteFromStack(stack: string, transportFile: string, repoRoot: string): string {
   for (const line of stack.split("\n")) {
+    const functionName = /\bat\s+(?:async\s+)?([^ (]+)\s+\(/.exec(line)?.[1];
     const frame = /(?:^|[\s(])((?:file:\/\/)?\/[^\s()]+):(\d+):\d+\)?$/.exec(line);
     if (!frame) continue;
     const file = frame[1].startsWith("file://") ? fileURLToPath(frame[1]) : frame[1];
     if (file === transportFile) continue;
     const fromRoot = relative(repoRoot, file);
     if (fromRoot.startsWith("..") || isAbsolute(fromRoot) || fromRoot.split(sep).includes("node_modules")) continue;
+    if (fromRoot === "src/lib/git-push.ts" && functionName !== undefined &&
+        /^(?:runStepsAsync|runStepsSync|driveSteps|driveStepsAsync|driveIterator|driveIteratorAsync)$/.test(functionName)) continue;
     return `${fromRoot}:${frame[2]}`;
   }
   return "unknown";
