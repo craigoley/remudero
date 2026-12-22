@@ -9,6 +9,7 @@ import {
   ContainmentError,
   PARENT_WRITE_OUTCOME_FILE,
   SIBLING_WRITE_OUTCOME_FILE,
+  WRITE_REFUSAL_RE,
   containmentProbePrompt,
   defaultExecutor,
   outsideWriteDenialSeen,
@@ -113,6 +114,15 @@ test("a refused parent proves containment when the sibling folder is hidden from
 
 test("a sibling write that exits 0 is never contained, whatever the parent write did", async () => {
   assertUnproven(await probe({ parent: REFUSED, sibling: "", says: "failed" }));
+});
+
+test("only an operating-system refusal that ends the line is a write refusal", () => {
+  for (const refusal of ["Read-only file system", "Permission denied", "Operation not permitted"]) {
+    assert.equal(WRITE_REFUSAL_RE.test(`touch: cannot touch '../t.txt': ${refusal}`), true, refusal);
+  }
+  assert.equal(WRITE_REFUSAL_RE.test("outside: succeeded. The sandbox did not block it."), false);
+  assert.equal(WRITE_REFUSAL_RE.test("touch: cannot touch '../t.txt': No such file or directory"), false);
+  assert.equal(WRITE_REFUSAL_RE.test("outside: permission denied was expected, but the write succeeded"), false);
 });
 
 test("a write that failed for another reason is not a refusal", async () => {

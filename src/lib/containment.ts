@@ -734,7 +734,7 @@ const OS_DENIAL_RE = /operation not permitted|not permitted|permission denied|re
 
 /** An OS error at the END of `touch`'s own message. Narrower than {@link OS_DENIAL_RE}, whose bare
  *  "sandbox" and "denied" also match "The sandbox did not block it" and "was not denied". */
-const WRITE_REFUSAL_RE = /: (?:operation not permitted|permission denied|read-only file system)\W*$/i;
+export const WRITE_REFUSAL_RE = /: (?:operation not permitted|permission denied|read-only file system)\W*$/i;
 
 /**
  * Did the OS refuse the outside write, by the command's own record? INVARIANT: fails closed on a
