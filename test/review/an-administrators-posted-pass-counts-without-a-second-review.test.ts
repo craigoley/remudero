@@ -4,7 +4,7 @@ import { test, type TestContext } from "node:test";
 import { readLedgerLines } from "#src/lib/status.js";
 import { readReviewEvidenceRecord, renderReviewEvidenceRecord } from "#src/lib/review-evidence-record.js";
 import { reviewInputDigest } from "#src/lib/review.js";
-import { runSweep, type OpenPrView, type SweepDeps } from "#src/lib/sweep.js";
+import { DEFAULT_SWEEP_POLICY, drainInFlightReviews, reviewAdmissionBound, runSweep, runSweepLightPass, type OpenPrView, type SweepDeps } from "#src/lib/sweep.js";
 import { withGhShim, type GhShimRoute } from "#test/helpers/gh-shim.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 
@@ -36,12 +36,12 @@ function routes({ body = renderReviewEvidenceRecord(ROW), author = ADMIN, status
   ];
 }
 
-async function sweep(t: TestContext, posted: Posted = {}, overrides: Partial<SweepDeps> = {}) {
+function fixture(t: TestContext, posted: Posted = {}, overrides: Partial<SweepDeps> = {}) {
   const ledgerPath = join(ownedFixtureDir(t, "t17913").dir, "ledger.ndjson");
   const pr: OpenPrView = {
     prNumber: 42, prUrl: PR, taskId: "W1-T17913", headSha: HEAD, reviewInputDigest: DIGEST, reviewState: posted.state ?? "success",
     checksState: "green", mergeState: "clean", priorReviewAttemptsForInput: 0, unmetCriteria: [], priorStrikes: 0,
-    autoMergeArmed: false, lastActivityAt: at(5),
+    autoMergeArmed: false, lastActivityAt: at(5), reviewVerdictPostedAt: at(6),
   };
   let reviewers = 0;
   const deps: SweepDeps = {
@@ -50,8 +50,13 @@ async function sweep(t: TestContext, posted: Posted = {}, overrides: Partial<Swe
     close: () => assert.fail("unexpected close"), dispatchFix: () => assert.fail("unexpected fix"),
     escalate: () => assert.fail("unexpected escalation"), ...overrides,
   };
+  return { pr, deps, reviewers: () => reviewers, ledger: () => readLedgerLines(ledgerPath) };
+}
+
+async function sweep(t: TestContext, posted: Posted = {}, overrides: Partial<SweepDeps> = {}) {
+  const { pr, deps, reviewers, ledger } = fixture(t, posted, overrides);
   await withGhShim(routes(posted), () => runSweep([pr], deps));
-  return { reviewers, pr, deps, rows: readLedgerLines(ledgerPath).filter(row => row.step === "review.posted") };
+  return { reviewers: reviewers(), pr, deps, rows: ledger().filter(row => row.step === "review.posted") };
 }
 
 test("W1-T17913 criterion 1: a pass a repository administrator posted for the exact input is recorded, and the next pass arms the merge with no second review", async (t) => {
@@ -64,6 +69,91 @@ test("W1-T17913 criterion 1: a pass a repository administrator posted for the ex
   let armed = 0;
   await withGhShim(routes({}), () => runSweep([{ ...pr, priorReviewAttemptsForInput: 1 }], { ...deps, arm: () => { armed++; return "armed"; } }));
   assert.equal(armed, 1);
+});
+
+const oneLane = { ...DEFAULT_SWEEP_POLICY, reviewLanes: 1, reviewLaneMin: 1, reviewLaneMax: 1 };
+
+function unreviewedPeer(pr: OpenPrView): OpenPrView {
+  const headSha = "b".repeat(40);
+  return { ...pr, prNumber: 43, prUrl: PR.replace(/42$/, "43"), taskId: "W1-T17951",
+    headSha, reviewInputDigest: reviewInputDigest(headSha, "The other change works."),
+    reviewState: "none", reviewVerdictPostedAt: undefined };
+}
+
+async function holdOnlyReviewSlot(t: TestContext, { pr, deps }: ReturnType<typeof fixture>) {
+  let finishReview!: () => void;
+  const reviewer = new Promise<void>((resolve) => { finishReview = resolve; });
+  const release = async () => {
+    finishReview();
+    assert.equal(await drainInFlightReviews({ boundMs: 1000 }), 0);
+  };
+  t.after(release);
+  await runSweepLightPass([unreviewedPeer(pr)], { ...deps, postReview: () => reviewer }, oneLane);
+  assert.deepEqual(reviewAdmissionBound(1), { bound: 0, inFlight: 1 });
+  return release;
+}
+
+test("W1-T17951 criterion 1: a light pass with no free review slot records a pass an administrator posted for the exact input", async (t) => {
+  const f = fixture(t);
+  await holdOnlyReviewSlot(t, f);
+  await withGhShim(routes({}), () => runSweepLightPass([f.pr], f.deps, oneLane));
+  const ledger = f.ledger();
+  const posts = ledger.filter(row => row.step === "review.posted");
+  assert.deepEqual(posts.map(row => [row.state, row.head_sha, row.review_input_digest, row.review_source]), [
+    ["success", HEAD, DIGEST, "github-comment"],
+  ]);
+  assert.equal(f.reviewers(), 0);
+  assert.equal(ledger.some(row => row.step === "sweep.review_admitted" && row.pr_url === PR), false);
+  assert.match(String(ledger.findLast(row => row.step === "sweep.disposed" && row.pr_url === PR)?.stand_down_reason),
+    /recovered the exact-input verdict/);
+});
+
+test("a matching posted pass leaves the free slot for the next head in the same light pass", async (t) => {
+  const f = fixture(t);
+  const peer = unreviewedPeer(f.pr);
+  const started: string[] = [];
+  await withGhShim(routes({}), async (shim) => {
+    await runSweepLightPass([{ ...f.pr, createdAt: at(20) }, { ...peer, createdAt: at(10) }], {
+      ...f.deps, postReview: pr => { started.push(pr.prUrl); },
+    }, oneLane);
+    assert.equal(await drainInFlightReviews({ boundMs: 1000 }), 0);
+    assert.deepEqual(started, [peer.prUrl]);
+    assert.deepEqual(f.ledger().filter(row => row.step === "sweep.review_admitted").map(row => row.pr_url), [peer.prUrl]);
+    assert.equal(shim.calls().filter(call => call.includes("/comments?per_page=100")).length, 1);
+  });
+});
+
+test("W1-T17951 criterion 2: a light pass does not repeat a read that found no matching record until the head's status changes", async (t) => {
+  const f = fixture(t);
+  await holdOnlyReviewSlot(t, f);
+  await withGhShim(routes({ edited: true }), async (shim) => {
+    const reads = () => shim.calls().filter(call => call.includes("issues/42/comments?per_page=100")).length;
+    await runSweepLightPass([f.pr], f.deps, oneLane);
+    assert.equal(reads(), 1);
+    await runSweepLightPass([f.pr], f.deps, oneLane);
+    assert.equal(reads(), 1);
+    await runSweepLightPass([{ ...f.pr, reviewVerdictPostedAt: at(3) }], f.deps, oneLane);
+    assert.equal(reads(), 2);
+  });
+});
+
+test("W1-T17951 criterion 3: invariant:light-pass-trusts-no-more — a light pass records nothing for a posted pass that does not match, and the head still waits for the fleet's own review", async (t) => {
+  const f = fixture(t);
+  const freeSlot = await holdOnlyReviewSlot(t, f);
+  const otherInput = renderReviewEvidenceRecord({ ...ROW, review_input_digest: reviewInputDigest(HEAD, "edited") });
+  await withGhShim(routes({ body: otherInput }), async (shim) => {
+    await runSweepLightPass([f.pr], f.deps, oneLane);
+    assert.equal(shim.calls().filter(call => call.includes("issues/42/comments?per_page=100")).length, 1);
+    assert.equal(f.ledger().some(row => row.step === "review.posted"), false);
+    assert.match(String(f.ledger().findLast(row => row.step === "sweep.disposed" && row.pr_url === PR)?.stand_down_reason),
+      /not admitted this pass: semantic post-review admission bound 0/);
+    assert.equal(f.reviewers(), 0);
+    await freeSlot();
+    await runSweepLightPass([f.pr], f.deps, oneLane);
+    assert.equal(await drainInFlightReviews({ boundMs: 1000 }), 0);
+    assert.equal(f.reviewers(), 1);
+    assert.equal(f.ledger().some(row => row.step === "review.posted"), false);
+  });
 });
 
 test("W1-T17913 criterion 2: a posted pass is recorded while no review can be admitted", async (t) => {

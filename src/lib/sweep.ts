@@ -20695,6 +20695,8 @@ export interface SweepDeps {
     reverted: (pr: OpenPrView, pushedHead: string) => Promise<boolean>;
   };
   readReviewEvidenceRecord?: typeof readReviewEvidenceRecord;
+  /** This head was offered evidence recovery before selection and holds no review admission. */
+  lightReviewRecoveryOnly?: true;
   /** Awaited once per effects instance; unknown selection never closes a shadow notice. */
   reconcilePrimaryShadowAlert?: () => Promise<void>;
   reviewProductPlanPulls?: (mayStart: () => boolean) => Promise<void>;
@@ -28638,6 +28640,37 @@ export function reconcileUnreadableIncidentRow(input: { reason: string; fingerpr
   };
 }
 
+async function recoverPostedReview(
+  pr: OpenPrView,
+  deps: SweepDeps,
+  ledgerLines: ReadonlyArray<Record<string, unknown>>,
+  appendLine?: NonNullable<SweepDeps["appendLine"]>,
+): Promise<string | undefined> {
+  if (pr.priorReviewAttemptsForInput !== 0 || pr.checksState !== "green" ||
+      pr.requiredContextsUnreadable === true || pr.reviewPostRefused === true ||
+      pr.reviewInputDigest === undefined || (pr.reviewState !== "success" && pr.reviewState !== "failure") ||
+      (pr.reviewState === "failure" && reviewVerdictOvertakenByActivity(pr)) ||
+      !deps.readReviewEvidenceRecord || postedRowsForInput(pr, ledgerLines).length > 0) return undefined;
+  try {
+    const record = await deps.readReviewEvidenceRecord(pr);
+    // Only the guarded walk can append. Recheck the live ledger in case a review settled during the read.
+    if (appendLine !== undefined) {
+      // ledger-read-intent: live — this checks for a concurrent write to the live ledger.
+      if (postedRowsForInput(pr, (deps.readLedger ?? readLiveLedgerRows)(deps.ledgerPath)).length > 0) {
+        return "a review row for the exact input arrived during the evidence read";
+      }
+      if (record !== undefined) appendLine(deps.ledgerPath, {
+        ...record.row, step: "review.posted", run_id: deps.runId, task_id: reviewOutcomeTaskIdFor(pr),
+        review_source: "github-comment", review_evidence_comment_id: record.commentId,
+      });
+    }
+    return record === undefined ? undefined : `recovered the exact-input verdict from GitHub comment ${record.commentId}`;
+  } catch (error) {
+    deps.log?.("sweep.review_evidence_recovery_failed", { pr_number: pr.prNumber, head_sha: pr.headSha, reason: String(error) });
+    return undefined;
+  }
+}
+
 export async function runSweep(
   openPrs: OpenPrView[],
   sweepDeps: SweepDeps,
@@ -36169,36 +36202,13 @@ async function runSweepPinned(
   // deferred the same oldest tail every pass.
   // W1-T17913: a verdict already posted for the exact input is adopted before any review slot is asked for: it runs no
   // reviewer, so a pass with no free slot still takes it.
-  const recoverPostedReview = async (job: (typeof pendingReviews)[number]): Promise<string | undefined> => {
-    if (job.mode.kind !== "full-review" || job.pr.priorReviewAttemptsForInput !== 0 ||
-        job.pr.checksState !== "green" || job.pr.requiredContextsUnreadable === true || job.pr.reviewPostRefused === true ||
-        hostGapReviews.has(job.reviewKey) ||
-        job.pr.reviewInputDigest === undefined || (job.pr.reviewState !== "success" && job.pr.reviewState !== "failure") ||
-        (job.pr.reviewState === "failure" && reviewVerdictOvertakenByActivity(job.pr)) ||
-        !deps.readReviewEvidenceRecord || postedRowsForInput(job.pr, ledgerLines).length > 0) return undefined;
-    try {
-      const record = await deps.readReviewEvidenceRecord(job.pr);
-      // Check for a local verdict before appending: a review may have settled during the GitHub read.
-      if (postedRowsForInput(job.pr, readLedger(deps.ledgerPath)).length > 0) {
-        return "a review row for the exact input arrived during the evidence read";
-      }
-      if (record === undefined) return undefined;
-      appendLine(deps.ledgerPath, {
-        ...record.row, step: "review.posted", run_id: deps.runId, task_id: reviewOutcomeTaskIdFor(job.pr),
-        review_source: "github-comment", review_evidence_comment_id: record.commentId,
-      });
-      return `recovered the exact-input verdict from GitHub comment ${record.commentId}`;
-    } catch (error) {
-      log("sweep.review_evidence_recovery_failed", { pr_number: job.pr.prNumber, head_sha: job.pr.headSha, reason: String(error) });
-      return undefined;
-    }
-  };
   for (const job of [...pendingReviews]) {
-    const recovered = await recoverPostedReview(job);
-    if (recovered === undefined) continue;
+    const recovered = job.mode.kind === "full-review" && !hostGapReviews.has(job.reviewKey)
+      ? await recoverPostedReview(job.pr, deps, ledgerLines, appendLine) : undefined;
+    if (recovered === undefined && !deps.lightReviewRecoveryOnly) continue;
     pendingReviews.splice(pendingReviews.indexOf(job), 1);
-    await finalizeDisposition(job.index, job.pr, "post-review", recovered, job.question,
-      false, false, undefined, recovered, undefined, undefined, undefined);
+    await finalizeDisposition(job.index, job.pr, "post-review", recovered ?? job.reason, job.question,
+      false, false, undefined, recovered ?? "the review waits for bounded admission", undefined, undefined, undefined);
   }
   const overtakenReviews = fullRepairAdmission?.overtaken() ?? new Set<number>(); // W1-T9582
   const overtakenJobs = pendingReviews.filter((job) => overtakenReviews.has(job.pr.prNumber));
@@ -38681,6 +38691,37 @@ function nameLightPassWaits(deps: SweepDeps, prNumber: number, note: LightPassPr
   if (rereadPrAtAct) deps.rereadPrAtAct = during("github_read", rereadPrAtAct);
 }
 
+type ReviewEvidenceReader = typeof readReviewEvidenceRecord;
+type ReviewEvidenceStatus = Parameters<ReviewEvidenceReader>[0] & Pick<OpenPrView, "reviewVerdictPostedAt">;
+const lightReviewEvidenceReads = new Map<string, { statusKey: string; result: ReturnType<ReviewEvidenceReader> }>();
+
+function reviewEvidenceStatusKey(pr: ReviewEvidenceStatus): string {
+  return JSON.stringify([pr.prUrl, pr.headSha, pr.reviewInputDigest, pr.reviewState, pr.reviewVerdictPostedAt]);
+}
+
+function lightReviewEvidenceReader(ledgerPath: string, read: ReviewEvidenceReader): ReviewEvidenceReader {
+  const passReads = new Map<string, ReturnType<ReviewEvidenceReader>>();
+  return (pr: ReviewEvidenceStatus, readJson) => {
+    const statusKey = reviewEvidenceStatusKey(pr);
+    const alreadyRead = passReads.get(statusKey);
+    if (alreadyRead !== undefined) return alreadyRead;
+    const scope = `${ledgerPath}\0${pr.prUrl}`;
+    let entry = lightReviewEvidenceReads.get(scope);
+    if (entry?.statusKey !== statusKey) {
+      const latest = { statusKey, result: Promise.resolve().then(() => read(pr, readJson)) };
+      lightReviewEvidenceReads.set(scope, latest);
+      entry = latest;
+      const forget = () => {
+        if (lightReviewEvidenceReads.get(scope) === latest) lightReviewEvidenceReads.delete(scope);
+      };
+      // A miss can wait for a new status. A failed read or matching record is only reused within this pass.
+      void latest.result.then(record => { if (record !== undefined) forget(); }, forget);
+    }
+    passReads.set(statusKey, entry.result);
+    return entry.result;
+  };
+}
+
 async function runSweepLightPassCore(
   openPrs: OpenPrView[],
   deps: SweepDeps,
@@ -38747,6 +38788,7 @@ async function runSweepLightPassCore(
     if (!probeDue && reviewerCodeFreshnessBackoffReason(selectionPrior.reviewFreshnessRefusals,
       key, policy, now, deps.reviewerCodeRecovery) !== undefined) freshnessBackoffs.add(key);
   }
+  const recoverable = new Set<string>();
   const outcomes: ReviewAdmissionOutcomes = {
     delivered: selectionPrior.reviewDelivered,
     pendingProofHolds: selectionPrior.reviewPendingProofHolds,
@@ -38754,6 +38796,7 @@ async function runSweepLightPassCore(
     retryableThrows: selectionPrior.reviewRetryableThrows,
     retryableThrowCounts: selectionPrior.reviewRetryableThrowCounts,
     freshnessBackoffs,
+    recoverable,
   };
   observeReviewEligibility(openPrs, deps, policy, now, selectionLedgerLines, outcomes, "light");
   const needsPerson = needsPersonPredicate(selectionLedgerLines);
@@ -38762,6 +38805,19 @@ async function runSweepLightPassCore(
   void startUpdateHeadConfirmations(queuePrs, deps, selectionLedgerLines);
   note({ step: "plan_diff_read" });
   await resolveUnreadPlanLanes(openPrs.filter((pr) => !reviewAdmissionOutcomeKnown(pr, outcomes, policy, now)), deps, policy, now);
+  if (!deps.dryRun && deps.postReview && deps.readReviewEvidenceRecord) {
+    deps = { ...deps, readReviewEvidenceRecord: lightReviewEvidenceReader(deps.ledgerPath, deps.readReviewEvidenceRecord) };
+    // A match stays outside the bounds and reaches the usual walk for its ledger write.
+    note({ step: "github_read" });
+    await Promise.all(openPrs.map(async pr => {
+      const key = reviewOutcomeKeyForPr(pr);
+      const { disposition } = deriveDisposition(pr, policy, now);
+      if (!isReviewLaneDisposition(disposition) || reviewDispatchModeFor(pr, disposition).kind !== "full-review" ||
+          planLaneEvidencePending(pr) || selectionPrior.reviewHostGapRefusals.has(key) ||
+          reviewAdmissionOutcomeKnown(pr, outcomes, policy, now) || deps.actionable?.(disposition, pr) === false) return;
+      if (await recoverPostedReview(pr, deps, selectionLedgerLines) !== undefined) recoverable.add(reviewEvidenceStatusKey(pr));
+    }));
+  }
   note({ step: "selection" });
   const ownQueueDepth = reviewAdmissionQueueDepth(openPrs, policy, now, outcomes, selectionLedgerLines);
   const queueDepth = deps.snapshotOpenPrs === undefined ? ownQueueDepth
@@ -39077,7 +39133,10 @@ async function runSweepLightPassCore(
   let fanOutRunning = true;
   const fanOut = Promise.all(
     openPrs.map((pr) => {
+      const statusKey = reviewEvidenceStatusKey(pr);
+      const recoveryOnly = recoverable.has(statusKey);
       const baseActionable: NonNullable<SweepDeps["actionable"]> = (d, current = pr) => {
+        if (recoveryOnly && isReviewLaneDisposition(d) && reviewEvidenceStatusKey(current) !== statusKey) return false;
         if (d !== "dep-review") return deps.actionable?.(d, current) ?? true;
         const lines = readLedger(deps.ledgerPath);
         return depReviewLightPassActionable(d, current, lines) || dependabotArmRetryTask(current, lines) !== undefined;
@@ -39089,6 +39148,7 @@ async function runSweepLightPassCore(
         selectedNumbers.has(pr.prNumber) || outcomeDedupedNumbers.has(pr.prNumber)
           ? {
               ...deps,
+              ...(recoveryOnly ? { lightReviewRecoveryOnly: true } : {}),
               actionable: baseActionable,
               sharedMemoryPass: memoryPass,
               stuckStagePeers: openPrs,
@@ -39728,6 +39788,8 @@ export function selectLightPassPlanMerges(
 /** Outcome keys already known, before admission, to make the action-time review guard stand down. */
 export interface ReviewAdmissionOutcomes {
   delivered: ReadonlySet<string>;
+  /** Exact terminal status and input with evidence awaiting the guarded walk. */
+  recoverable?: ReadonlySet<string>;
   pendingProofHolds?: ReadonlySet<string>;
   refused: ReadonlySet<string>;
   /** W1-T2753: optional for compatibility with callers predating timed throw backoff. */
@@ -39754,6 +39816,7 @@ function reviewAdmissionOutcomeKnown(
   const key = reviewOutcomeKeyForPr(pr);
   return (
     outcomes.delivered.has(key) ||
+    (outcomes.recoverable?.has(reviewEvidenceStatusKey(pr)) === true) ||
     (pr.reviewState === "pending" && outcomes.pendingProofHolds?.has(key) === true) ||
     outcomes.refused.has(key) ||
     outcomes.freshnessBackoffs?.has(key) === true ||
