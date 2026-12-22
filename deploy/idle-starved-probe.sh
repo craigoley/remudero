@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Exit 0 when the target is still empty and any pending engine wake is not due.
-# Engine backoff comes from empty boots in this instance's ledger. Uncertainty wakes Node.
+# Exit 0 when the target is still empty and today's upkeep wake is not due, 10 when there is work.
+# Uncertainty wakes Node. A new engine revision is not work: every wake re-syncs the tree, so the next one starts on it.
 set -euo pipefail
 
 repo="${1:?owner/repo required}"
@@ -11,9 +11,6 @@ since="${5:?entry timestamp required}"
 marker="${6:?entry marker required}"
 engine="${7:?engine checkout required}"
 mode="${8:-full}"
-engine_base_sha="${9:-}"
-# Runtime helpers still use arg 7; the host supervisor advances this separate checkout.
-engine_observer="${10-$engine}"
 [[ "$repo" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || exit 2
 [[ "$base_sha" =~ ^[0-9a-f]{40}$ ]] || exit 2
 [[ "$since" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.000Z$ ]] || exit 2
@@ -25,91 +22,25 @@ run_bounded() {
   if command -v timeout >/dev/null 2>&1; then timeout 45 "$@"; else "$@"; fi
 }
 
-deferral_s=0
-empty_wake_run=0
-engine_wake() {
-  local reason="$1" observed="${2:-unknown}" baseline="$engine_base_sha"
-  [[ "$baseline" =~ ^[0-9a-f]{40}$ ]] || baseline=unknown
-  printf '{"ts":"%s","run_id":"IDLE-ENGINE","task_id":"DAEMON","step":"daemon.idle_starved.engine_wake","lane":"daemon","reason":"%s","engine_base_sha":"%s","engine_head_sha":"%s","deferral_s":%s,"empty_wake_run":%s}\n' \
-    "$(date -u +%Y-%m-%dT%H:%M:%S.000Z)" "$reason" "$baseline" "$observed" "$deferral_s" "$empty_wake_run" >> "$state/ledger.ndjson" || exit 2
-  printf 'idle_starved: %s; waking the full daemon\n' "$reason" >&2
-}
-
-# The recycler waits for fresh running code. Quiet mode must therefore observe its
-# installed engine, even when the runtime and target checkouts are unchanged.
-# Legacy callers without a
-# captured launch revision wake once to regain the ordinary freshness path.
-if ! [[ "$engine_base_sha" =~ ^[0-9a-f]{40}$ ]]; then
-  engine_wake engine_baseline_unavailable
-  exit 2
-fi
-engine_head=""
-if [ -z "$engine_observer" ] || ! engine_head="$(run_bounded git -C "$engine_observer" rev-parse --verify HEAD 2>/dev/null)" || ! [[ "$engine_head" =~ ^[0-9a-f]{40}$ ]]; then
-  engine_wake engine_head_unavailable
-  exit 2
-fi
-
-# A wake/boot/empty-entry sequence earns its measured boot time as the next delay.
-# Read the rotation union in timestamp order: a boot and its entry can straddle files.
-# Rotation can also leave the same row in live and archived files; count it once.
-engine_history() {
-  local file rc
-  for file in "$state"/ledger.ndjson "$state"/ledger.*.ndjson "$state"/ledger.*.ndjson.gz; do
-    [ -f "$file" ] || continue
-    rc=0
-    zgrep -ahE '"step"[[:space:]]*:[[:space:]]*"(daemon\.boot|dispatch\.claim|daemon\.idle_starved\.(engine_wake|engine_deferred|enter))"' "$file" || rc=$?
-    [ "$rc" -le 1 ] || return 2
-  done
-}
+# One wake a day after parking keeps the daemon's own upkeep (security alerts, gardens, clean-up) on newest code.
+UPKEEP_WAKE_S=86400
 now="$(date +%s)" || exit 2
-engine_schedule="$(engine_history | run_bounded jq -sr --arg since "$since" --arg baseline "$engine_base_sha" --argjson now "$now" '
-  def epoch:
-    (sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601)
-    + ((capture("\\.(?<fraction>[0-9]+)Z$").fraction? // "0") | ("0." + .) | tonumber);
-  reduce .[] as $row ({seen: {}, rows: []};
-    ($row | tojson) as $key |
-    if .seen[$key] then . else .seen[$key] = true | .rows += [$row] end
-  ) | .rows | map(. + {at: (.ts | epoch)}) | sort_by(.at) |
-  reduce .[] as $row (
-    {deferral_s: 0, empty_wake_run: 0, armed: false, boot: null, pending: null, empty_boot: null};
-    if $row.step == "daemon.idle_starved.engine_wake" then
-      .armed = ($row.reason == "engine_revision_changed") | .boot = null
-    elif $row.step == "daemon.boot" then
-      .boot = (if .armed then $row.at else null end) | .armed = false
-    elif $row.step == "dispatch.claim" then
-      .deferral_s = 0 | .empty_wake_run = 0 | .boot = null | .armed = false | .pending = null | .empty_boot = null
-    elif $row.step == "daemon.idle_starved.enter" then
-      if .boot != null and $row.at > .boot then
-        .deferral_s += ($row.at - .boot) | .empty_wake_run += 1 | .empty_boot = .boot
-      else . end | .boot = null | .armed = false
-    elif $row.step == "daemon.idle_starved.engine_deferred"
-      and $row.idle_since == $since and $row.engine_base_sha == $baseline then
-      .pending = (.pending // $row)
-    else . end
-  ) |
-  [(.deferral_s | ceil), .empty_wake_run, (.pending.deferred_at_s // $now), (.pending.engine_head_sha // "none"), (if .empty_boot == null then "none" else (.empty_boot | floor) end)] | @tsv
-')" || exit 2
-IFS=$'\t' read -r deferral_s empty_wake_run deferred_at_s pending_head empty_boot_at <<< "$engine_schedule"
-# After an engine wake that found no work, an engine change alone waits a day from that wake's
-# boot: a quiet site daemon spent 53 of 60 weekly wakes on engine changes (2026-11-23). Any real
-# work (PR board, main, kicks, inbox, approvals) still wakes at once and re-syncs the tree.
-ENGINE_DAY_S=86400
-engine_due_s=$((deferred_at_s + deferral_s))
-if [ "$empty_boot_at" != none ] && [ "$((empty_boot_at + ENGINE_DAY_S))" -gt "$engine_due_s" ]; then
-  engine_due_s=$((empty_boot_at + ENGINE_DAY_S))
-fi
-if [ "$engine_head" != "$engine_base_sha" ] || [ "$pending_head" != none ]; then
-  if { [ "$deferral_s" -eq 0 ] && [ "$empty_boot_at" = none ]; } || [ "$now" -ge "$engine_due_s" ]; then
-    engine_wake engine_revision_changed "$engine_head"
-    exit 10
-  fi
+since_s="$(jq -nr --arg since "$since" '$since | sub("\\.000Z$"; "Z") | fromdateiso8601')" || exit 2
+if [ "$((now - since_s))" -ge "$UPKEEP_WAKE_S" ]; then
+  printf '{"ts":"%s","run_id":"IDLE-UPKEEP","task_id":"DAEMON","step":"daemon.idle_starved.upkeep_wake","lane":"daemon","repo":"%s","idle_since":"%s"}\n' \
+    "$(date -u +%Y-%m-%dT%H:%M:%S.000Z)" "$repo" "$since" >> "$state/ledger.ndjson" || exit 2
+  exit 10
 fi
 
-# Console controls and inbox replies are work even when the GitHub board is still empty.
+# Console controls, inbox replies and a restart request are work even when the GitHub board is still empty.
 for pattern in "$state"/KICK_REQUESTED-* "$state"/PR_ACTION_REQUESTED-*; do
   if [ -e "$pattern" ]; then exit 10; fi
 done
 [ ! -e "$state/DRAIN_REQUESTED" ] || exit 10
+# The daemon parks only with no approval queued or claimed, so any job here arrived since.
+for pattern in "$state"/approval-jobs/*.json; do
+  if [ -e "$pattern" ]; then exit 10; fi
+done
 watch_rc=0
 run_bounded node -e '
   const fs = require("node:fs");
@@ -124,16 +55,17 @@ run_bounded node -e '
       if (error.code !== "ENOENT") process.exit(2);
     }
   }
-' "$marker" "$state/inbox-threads.jsonl" "$state/inbox-proposals.json" >/dev/null || watch_rc=$?
+' "$marker" "$state/inbox-threads.jsonl" "$state/inbox-proposals.json" "$state/RESTART_REQUESTED" >/dev/null || watch_rc=$?
 if [ "$watch_rc" -eq 10 ]; then exit 10; fi
 [ "$watch_rc" -eq 0 ] || exit 2
 
 if [ "$mode" = full ]; then
-  # A human-task release is a ledger event, not a plan commit. Scan all three rotation forms;
-  # only approvals after this sleep began can create newly eligible work.
+  # A human-task release is a ledger event, not a plan commit. Read all three rotation forms, but
+  # only files written since this sleep began: an older archive cannot hold a newer approval.
   approvals=""
   for file in "$state"/ledger.ndjson "$state"/ledger.*.ndjson "$state"/ledger.*.ndjson.gz; do
     [ -f "$file" ] || continue
+    if [ "$file" -ot "$marker" ]; then continue; fi
     rc=0
     part="$(zgrep -hF '"step":"ratify.approved"' "$file" 2>/dev/null)" || rc=$?
     [ "$rc" -le 1 ] || exit 2
@@ -162,9 +94,5 @@ if [ "$mode" = full ]; then
   remote_sha="${remote_line%%[[:space:]]*}"
   [[ "$remote_sha" =~ ^[0-9a-f]{40}$ ]] || exit 2
   if [ "$remote_sha" != "$base_sha" ]; then exit 10; fi
-fi
-if [ "$engine_head" != "$engine_base_sha" ] || [ "$pending_head" != none ]; then
-  printf '{"ts":"%s","run_id":"IDLE-ENGINE","task_id":"DAEMON","step":"daemon.idle_starved.engine_deferred","lane":"daemon","engine_base_sha":"%s","engine_head_sha":"%s","deferral_s":%s,"empty_wake_run":%s,"idle_since":"%s","deferred_at_s":%s}\n' \
-    "$(date -u +%Y-%m-%dT%H:%M:%S.000Z)" "$engine_base_sha" "$engine_head" "$deferral_s" "$empty_wake_run" "$since" "$deferred_at_s" >> "$state/ledger.ndjson" || exit 2
 fi
 exit 0
