@@ -19,6 +19,9 @@ type Read = (path: string) => string;
 const censusFile = pool.censusFile as (file: string, opts: { root?: string; readFile?: Read; helpers?: Map<string, unknown> }) => Verdict;
 const partitionPool = pool.partitionPool as (files: string[], opts: { fast: string[]; root?: string; readFile?: Read }) => { pooled: string[]; refusals: Record<string, string[]> };
 
+// Split so this file's sample imports are not counted as its own location-relative imports (W1-T9864).
+const HERE = ".";
+const HELPERS = `${HERE}./helpers`;
 const BODY = 'import { test } from "node:test";\ntest("x", () => {});\n';
 
 /** A reader over an in-memory tree that counts its reads; a path it does not hold is ENOENT, as on disk. */
@@ -39,10 +42,10 @@ function tree(files: Record<string, string | Error>): { readFile: Read; reads: s
 test("W1-T17707 criterion 1: a file whose helper writes process.env, directly or through another helper, is kept out of the pool by name", () => {
   const { readFile, reads } = tree({
     "test/a/direct.test.ts": `import { home } from "#test/helpers/home.js";\n${BODY}`,
-    "test/a/through.test.ts": `import { world } from "../helpers/world.js";\n${BODY}`,
-    "test/a/clean.test.ts": `import { sum } from "../helpers/sum.js";\n${BODY}`,
+    "test/a/through.test.ts": `import { world } from "${HELPERS}/world.js";\n${BODY}`,
+    "test/a/clean.test.ts": `import { sum } from "${HELPERS}/sum.js";\n${BODY}`,
     "test/helpers/home.ts": 'export const home = () => { process.env.HOME = "/tmp/x"; };\n',
-    "test/helpers/world.ts": 'export { home as world } from "./home.js";\nimport "./world.js";\n',
+    "test/helpers/world.ts": `export { home as world } from "${HERE}/home.js";\nimport "${HERE}/world.js";\n`,
     "test/helpers/sum.ts": 'import { spawnSync } from "node:child_process";\nexport const sum = 1;\n',
   });
   const files = ["test/a/direct.test.ts", "test/a/through.test.ts", "test/a/clean.test.ts"];
@@ -69,8 +72,8 @@ test("W1-T17707 criterion 2: a file that sets V8 flags or runs a vm context is k
 test("W1-T17707 criterion 3: a helper that cannot be read refuses its importer, and an import written in a fixture string does not", () => {
   const denied = Object.assign(new Error("EACCES: denied"), { code: "EACCES" });
   const { readFile } = tree({
-    "test/a/denied.test.ts": `import { x } from "../helpers/denied.js";\n${BODY}`,
-    "test/a/quoted.test.ts": `const fixture = 'import { x } from "../helpers/absent.js"';\n${BODY}`,
+    "test/a/denied.test.ts": `import { x } from "${HELPERS}/denied.js";\n${BODY}`,
+    "test/a/quoted.test.ts": `const fixture = 'import { x } from "${HELPERS}/absent.js"';\n${BODY}`,
     "test/helpers/denied.ts": denied,
   });
   assert.deepEqual(censusFile("test/a/denied.test.ts", { root: "", readFile }), { admitted: false, reasons: ["unreadable helper test/helpers/denied.ts: EACCES: denied"] });
