@@ -576,7 +576,6 @@
     "ledger.rotation_deferred",
     "ledger.rotation_headroom",
     "ledger.rotation_sealed",
-    "ledger.rotation_shed",
     "ledger_compaction.check_failed",
     "ledger_compaction.nothing_eligible",
     "ledger_compaction.ran",
