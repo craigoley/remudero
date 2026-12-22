@@ -224,7 +224,7 @@ test("W1-T10348: a released task dispatch filters out is named with its reason",
   }, 4);
   assert.deepEqual(spawned, [], "a release lifts verify:human only: holds, workflow paths, deps and escalations still stand");
   const byTask = (id: string) => named.filter((n) => n.task === id);
-  assert.deepEqual(byTask("W1-T20"), [{ task: "W1-T20", reason: "blocked", release_author: "operator" }], "a dispatch_hold, named once over four ticks");
+  assert.deepEqual(byTask("W1-T20"), [{ task: "W1-T20", reason: "held", release_author: "operator" }], "a dispatch_hold, named once over four ticks");
   assert.deepEqual(byTask("W1-T21"), [{ task: "W1-T21", reason: "operator-build", release_author: "operator" }], "a workflow path still routes to operator-build (W1-T5351)");
   assert.deepEqual(byTask("W1-T22"), [{ task: "W1-T22", reason: "unmet-deps", release_author: "operator" }]);
   assert.deepEqual(byTask("W1-T23"), [{
