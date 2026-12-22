@@ -88,7 +88,8 @@ function heldPass(prs: OpenPrView[], contractFailure?: Error, effectsLogFailure?
 
 test("W1-T17738 criterion 1: a review starts and a reviewed head merges while the contract history is still being read", { timeout: 30_000 }, async () => {
   // An armed head without a review joins the later review batch, not the early one.
-  const f = heldPass([pr(1773811, { autoMergeArmed: true }), pr(1773812, { reviewState: "success" })]);
+  const f = heldPass([pr(1773811, { autoMergeArmed: true }), pr(1773812, { reviewState: "success" }),
+    pr(1773813, { checksState: "red", failedChecks: ["ci"] } as Partial<OpenPrView>)]);
   let whileHeld: string[];
   try {
     await f.reading;
@@ -117,7 +118,7 @@ test("W1-T17738 criterion 2: a red head's batch still waits for the contract his
 });
 
 test("W1-T17738 criterion 3: the pass's timing row names how long the contract history took", { timeout: 30_000 }, async () => {
-  const f = heldPass([pr(1773831)]);
+  const f = heldPass([pr(1773831, { checksState: "red", failedChecks: ["ci"] } as Partial<OpenPrView>)]);
   try {
     await f.reading;
     await new Promise((resolve) => setTimeout(resolve, 60));
@@ -125,6 +126,19 @@ test("W1-T17738 criterion 3: the pass's timing row names how long the contract h
   const [row] = f.logs.filter((entry) => entry.step === "sweep_light.pre_review_timing");
   assert.ok(row);
   assert.ok((row.phase_ms as Record<string, number>).head_contract_refresh! >= 50, JSON.stringify(row.phase_ms));
+});
+
+test("W1-T17738: a pass with no head that uses the contract history does not read it, and names zero", { timeout: 30_000 }, async () => {
+  const f = heldPass([pr(1773861, { reviewState: "success" })]);
+  let read = false;
+  void f.reading.then(() => { read = true; });
+  try {
+    await f.until(() => f.logs.some((row) => row.step === "sweep_light.pre_review_timing"));
+  } finally { await f.finish(); }
+  assert.deepEqual(f.acted, ["merge 1773861"]);
+  assert.equal(read, false, "a read nobody waits for would end after the timing row that names it");
+  const row = f.logs.find((entry) => entry.step === "sweep_light.pre_review_timing");
+  assert.equal((row?.phase_ms as Record<string, number>).head_contract_refresh, 0);
 });
 
 test("W1-T17738: a failed contract history read records the error reason", { timeout: 30_000 }, async () => {

@@ -1774,7 +1774,8 @@ export function buildSweepLightHook(
         const ratchetRefreshed = reviewOnly ? [] : await timing.measure("armed_ratchet_rejudge", () =>
           runArmedRatchetRejudge(openPrs, { ...effects, ledgerPath, runId }));
         // W1-T9595's admission above decides first; this selection reads the same ledger after it.
-        const contractRefresh: Promise<HeadContractRefresh> = reviewOnly || !fixAdmitted ? Promise.resolve({})
+        // With no other head in the pass nothing waits for the read, so it is not started and the timing row's zero is true.
+        const contractRefresh: Promise<HeadContractRefresh> = reviewOnly || !fixAdmitted || laterNonReviewPrs.length === 0 ? Promise.resolve({})
           : timing.measure("head_contract_refresh", () => lightPassHeadContractRefresh(openPrs, { ...effects, ledgerPath }));
         // The other heads' batch reports a failed read; until it waits here, the rejection has no other handler.
         void contractRefresh.catch((error) => {
