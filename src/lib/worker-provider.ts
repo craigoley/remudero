@@ -4793,7 +4793,6 @@ export const FOUNDRY_SONNET_PRICE: OpenWeightPrice = {
  *  not a Foundry Claude deployment, and the adapter refuses it. */
 export const FOUNDRY_CLAUDE_PRICES: Readonly<Record<string, OpenWeightPrice>> = {
   "claude-haiku-5-5": FOUNDRY_HAIKU_PRICE,
-  // 5.6 has 5.5's list price (read 2026-12-21). Until its deployment exists it answers 404 and the ladder walks to 5.5.
   "claude-opus-5-6": FOUNDRY_OPUS_PRICE,
   "claude-opus-5-5": FOUNDRY_OPUS_PRICE,
   "claude-sonnet-5-6": FOUNDRY_SONNET_PRICE,
@@ -4804,8 +4803,7 @@ export function isFoundryClaudeDeployment(deployment: string): boolean {
   return Object.hasOwn(FOUNDRY_CLAUDE_PRICES, deployment);
 }
 
-/** The Foundry Claude deployments a squeezed request tries, best first: from the exact model it asked for, or from its
- *  capability's alias lead. One that answered 404 lately is passed over while another can serve. */
+/** Deployments a squeezed request tries, best first; one lately 404 waits while another can serve. */
 export function foundryClaudeLadder(
   requested: string | undefined, capability: "balanced" | "frontier", capabilities: CapabilityLadder | undefined,
 ): string[] {
