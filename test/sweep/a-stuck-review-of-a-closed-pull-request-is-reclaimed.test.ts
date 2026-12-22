@@ -157,7 +157,8 @@ test("W1-T16880 criterion 1: a light pass's review that ignores its abort releas
     assert.deepEqual(reclaimed(second).map((r) => [r.outcome, r.pr_number, r.head_sha]),
       [["released-unsettled", 22202, closed.headSha]]);
     assert.equal(drainLists(22202), false);
-    assert.deepEqual(second.admitted, [22251], "the released head frees its lane for the next PR");
+    // W1-T17809: the first pass still waits for the lane, so whichever of the two is woken first admits the head, once.
+    assert.deepEqual([...first.admitted, ...second.admitted], [22251], "the released head frees its lane for the next PR");
   } finally {
     await held.finish();
   }
