@@ -122,7 +122,7 @@ import { MAX_PLAN_REPAIR_STRIKES, planCappedRepair, judgeCappedRepair } from "./
 import { DEFAULT_ESTIMATE_MIB, defaultGeneration, defaultInstance, defaultMemoryLedgerLocation, defaultProbe as probeProcess,
   MEMORY_ADMISSION_LOCK_BUSY, memoryLedgerGenerationEnded, readMemoryLedger, withFlowWorkerClaim, withMemoryAdmissionLock,
   type ContainerGeneration, type FlowWorkerLaunchCheck, type HostMemoryReading, type LedgerInstance } from "./host-memory-ledger.js";
-import { ESTIMATE_LEARNING, classEstimate, classSurvival, classTypical, type LearnedEstimate, type Survival } from "./host-memory-learning.js";
+import { ESTIMATE_LEARNING, classEstimate, classSurvival, classTypical, ownInstanceClassEstimate, type LearnedEstimate, type PeakStoreOptions, type Survival } from "./host-memory-learning.js";
 import { currentRunChildReservationId } from "./run-child-reservation.js";
 import {
   loadHostMemoryBudgetPolicy, ownContainerWorkLive, readContainerMemoryHeadroom, residentsOf, type ContainerMemoryHeadroom,
@@ -26440,9 +26440,10 @@ export interface ReviewMemoryHighReaders {
  *  that injects nothing reads no host cgroup. Each review child's RSS is read from its own launched pid, so it is
  *  attributed to that admitted review alone. */
 export function productionReviewMemoryHighReaders(deps: Pick<SweepDeps, "fixProgressJudge" | "ledgerPath">,
-  live = deps.fixProgressJudge !== undefined): ReviewMemoryHighReaders | undefined {
+  live = deps.fixProgressJudge !== undefined, store: PeakStoreOptions = {}): ReviewMemoryHighReaders | undefined {
   if (!live) return undefined;
-  return { read: () => readDaemonCgroupMemory(), estimateMib: () => classEstimate("review").estimateMib,
+  // W1-T17835: one container's memory.high is judged with that instance's own measured reviews, not every instance's.
+  return { read: () => readDaemonCgroupMemory(), estimateMib: () => ownInstanceClassEstimate("review", store).estimateMib,
     residents: (pids) => readReviewTreeResidents(pids) };
 }
 

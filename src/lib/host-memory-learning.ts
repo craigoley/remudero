@@ -208,6 +208,8 @@ export interface PeakStoreOptions {
   location?: () => { dir: string; scope?: "host" | "local" };
   root?: string;
   instance?: (root: string) => { name: string };
+  /** W1-T17835: read this instance's own store file alone, not every instance's. */
+  ownInstance?: boolean;
   clock?: Clock;
   append?: (path: string, line: string) => void;
   readTail?: (path: string, maxBytes: number) => string;
@@ -388,7 +390,8 @@ export function recordPeak(workerClass: WorkerClass, peakMib: number, opts: Peak
     const write = () => {
       if (opts.append) opts.append(path, line);
       else appendFileSync(path, line, { mode: 0o600 });
-      cachedEstimates.delete(workerClass);
+      cachedEstimates.delete(`${workerClass}:pooled`);
+      cachedEstimates.delete(`${workerClass}:own`);
       const text = readCompactionSnapshot(path, opts);
       if (text !== undefined) {
         (opts.rewrite ?? ((target: string, content: string) => void writeAtomic(target, content, { mode: 0o600 })))(path, compactStore(text));
@@ -439,7 +442,9 @@ function readClassSamples(workerClass: WorkerClass, opts: PeakStoreOptions, file
   samplesOf: (path: string, bytes: number) => PeakSample[]): PeakSample[] {
   let names: string[];
   try {
-    names = (opts.list ?? ((dir: string) => readdirSync(dir)))(storeDir(opts)).filter((name) => name.endsWith(".ndjson"));
+    const own = opts.ownInstance ? basename(instanceFile(opts)) : undefined;
+    names = (opts.list ?? ((dir: string) => readdirSync(dir)))(storeDir(opts))
+      .filter((name) => own === undefined ? name.endsWith(".ndjson") : name === own);
   } catch (error) {
     if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") recordError(opts, "list", error);
     return [];
@@ -490,7 +495,8 @@ export function testFileEstimates(selection: readonly string[], opts: PeakStoreO
 }
 
 type LearnedClass = { estimate: LearnedEstimate; typical: LearnedEstimate; timeToPeak: PeakSample[] };
-const cachedEstimates = new Map<WorkerClass, { at: number } & LearnedClass>();
+type EstimateScope = "pooled" | "own";
+const cachedEstimates = new Map<`${WorkerClass}:${EstimateScope}`, { at: number } & LearnedClass>();
 
 export function resetLearnedEstimateCacheForTests(): void {
   cachedEstimates.clear();
@@ -499,7 +505,8 @@ export function resetLearnedEstimateCacheForTests(): void {
 
 function learnedClass(workerClass: WorkerClass, opts: PeakStoreOptions): LearnedClass {
   const now = (opts.clock ?? systemClock).now();
-  const cached = cachedEstimates.get(workerClass);
+  const cacheKey = `${workerClass}:${opts.ownInstance ? "own" : "pooled"}` as const;
+  const cached = cachedEstimates.get(cacheKey);
   if (cached && now - cached.at < ESTIMATE_CACHE_MS) return cached;
   const raw = readPeakSamples(workerClass, opts);
   const concurrentFirst = CONCURRENT_FIRST_CLASSES.has(workerClass);
@@ -515,13 +522,23 @@ function learnedClass(workerClass: WorkerClass, opts: PeakStoreOptions): Learned
     typical: learnEstimate(samples, prior, now, { ...ESTIMATE_LEARNING, quantile: ESTIMATE_LEARNING.typicalQuantile }),
     timeToPeak: raw.filter((s) => s.peakAgeMs !== undefined),
   };
-  cachedEstimates.set(workerClass, { at: now, ...learned });
+  cachedEstimates.set(cacheKey, { at: now, ...learned });
   return learned;
 }
 
 /** The class estimate a reservation claims: learned from every instance's peaks, the class default as its prior. */
 export function classEstimate(workerClass: WorkerClass, opts: PeakStoreOptions = {}): LearnedEstimate {
   return learnedClass(workerClass, opts).estimate;
+}
+
+/**
+ * W1-T17835: the class estimate learned from this instance's own trees, for a check against this instance's own container.
+ * The pooled estimate charged the ops fleet's reviews (largest 632 MiB) the core fleet's 1,820 MiB, which alone passed its
+ * memory.high beside an idle daemon. An instance that has measured no such tree keeps the pooled estimate.
+ */
+export function ownInstanceClassEstimate(workerClass: WorkerClass, opts: PeakStoreOptions = {}): LearnedEstimate {
+  const own = learnedClass(workerClass, { ...opts, ownInstance: true }).estimate;
+  return own.samples > 0 ? own : classEstimate(workerClass, opts);
 }
 
 /** The class's TYPICAL peak, the median of the same samples and prior. With no samples it is the prior, so an unmeasured
