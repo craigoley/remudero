@@ -169,3 +169,65 @@ test("the refusal and retry marker are retained decision evidence", () => {
   assert.equal(DECISION_RELEVANT_LEDGER_STEPS.has("implement.harness_commit_refused"), true);
   assert.equal(DECISION_RELEVANT_LEDGER_STEPS.has("dispatch.harness_commit_retry"), true);
 });
+
+const REFUSAL_AT = Date.parse("2026-12-20T00:00:00.000Z");
+const hoursOn = (hours: number): number => REFUSAL_AT + hours * 3_600_000;
+const at = (hours: number, row: Record<string, unknown>): Record<string, unknown> =>
+  ({ ts: new Date(hoursOn(hours)).toISOString(), task_id: TASK_ID, ...row });
+const refusedRun = (hours: number, runId: string): Record<string, unknown>[] => [
+  at(hours, { step: "run.start", run_id: runId }),
+  at(hours, { step: "verdict", verdict: "no_pr", terminal_class: "harness_commit_refused", run_id: runId }),
+  at(hours, { step: "dispatch.blocked_independent", verdict: "no_pr", terminal_class: "harness_commit_refused", run_id: runId }),
+];
+
+test("W1-T17841: a refusal stops blocking its task once a later run has ended", () => {
+  const laterRun = [
+    ...refusedRun(0, "refused"),
+    at(10, { step: "run.start", run_id: "later" }),
+    at(11, { step: "verdict", verdict: "failed", run_id: "later" }),
+  ];
+  assert.equal(latestIndependentFailureBlock(laterRun, TASK_ID, undefined, hoursOn(12)), false,
+    "the later run wrote no block row, so nothing blocks the task");
+
+  const environmental = [
+    ...laterRun,
+    at(20, { step: "run.start", run_id: "probe" }),
+    at(20, { step: "verdict", verdict: "blocked_containment", run_id: "probe" }),
+    at(20, { step: "dispatch.blocked_independent", verdict: "blocked_containment", run_id: "probe" }),
+  ];
+  assert.equal(latestIndependentFailureBlock(environmental, TASK_ID, undefined, hoursOn(21)), true, "the new block holds first");
+  assert.equal(latestIndependentFailureBlock(environmental, TASK_ID, undefined, hoursOn(27)), false,
+    "the old refusal does not stop the environmental block from ending after its wait");
+});
+
+test("W1-T17841: a run the released block allowed clears the refusal even when a restart kills it", () => {
+  const killed = (released: boolean) => [
+    ...refusedRun(0, "refused"),
+    ...(released ? [at(9, { step: "dispatch.independent_block_released", blocking_run_id: "refused" })] : []),
+    at(10, { step: "run.start", run_id: "killed" }),
+  ];
+  assert.equal(latestIndependentFailureBlock(killed(true), TASK_ID, undefined, hoursOn(48)), false);
+  assert.equal(latestIndependentFailureBlock(killed(false), TASK_ID, undefined, hoursOn(48)), true,
+    "a start that no release explains does not judge the refusal");
+});
+
+test("W1-T17841: a refusal with no later run still blocks, and a second refusal is not retried at once", () => {
+  assert.equal(latestIndependentFailureBlock(refusedRun(0, "refused"), TASK_ID, undefined, hoursOn(48)), true,
+    "time alone does not release a refusal");
+  const marker = (runId: string) => at(1, { step: "dispatch.harness_commit_retry", original_run_id: runId, original_verdict: "no_pr",
+    original_refusal: "harness_commit_refused", harness_commit_refused: true });
+  const twice = [...refusedRun(0, "refused"), marker("refused"), ...refusedRun(2, "retry"), marker("retry")];
+  assert.equal(latestIndependentFailureBlock(twice, TASK_ID, undefined, hoursOn(3)), true, "the one retry is spent");
+});
+
+test("W1-T17841: a refusal whose block row was never written is released like one that has it", () => {
+  const merge = at(5, { step: "verdict.merged", task_id: "W1-T-OTHER", run_id: "other", pr_url: "https://example.test/pull/1" });
+  const revised = (rows: Record<string, unknown>[], hours: number) =>
+    latestIndependentFailureBlock([...rows, merge], TASK_ID, undefined, hoursOn(hours), undefined, "revision-2");
+  const [start, verdict, block] = refusedRun(0, "refused");
+  const seen = { ...verdict, pre_dispatch_contract_revision: "revision-1" };
+  for (const rows of [[start!, seen, block!], [start!, seen]]) {
+    assert.equal(revised(rows, 0.1), true, "the block holds until its back-off has passed");
+    assert.equal(revised(rows, 24), false, "then the changed contract releases it");
+  }
+});

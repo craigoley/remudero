@@ -3669,7 +3669,9 @@ export function independentFailureLatch(
   const environmentalRuns = new Set<string>();
   let environmentalBlockMs: number | undefined;
   let environmentalBlockHost: string | undefined;
-  let harnessRefusal = false;
+  // W1-T17841: the run whose refusal still blocks. A later run that ends another way clears it, and so does
+  // the start of a run that the released latch allowed. A re-offer's start alone does not: it is spent, not judged.
+  let harnessRefusalRun: string | undefined;
   let retryPending = false;
   let retrySpent = false;
   const harnessRefusalRuns = new Set<string>();
@@ -3708,20 +3710,30 @@ export function independentFailureLatch(
     if (line.step === "run.start") {
       if (retryPending) retrySpent = true;
       retryPending = false;
+      if (harnessRefusalRun !== undefined && releasedRuns.has(harnessRefusalRun)) harnessRefusalRun = undefined;
       last = "run";
     } else if (line.step === "implement.harness_commit_refused") {
       harnessRefusalRuns.add(typeof line.run_id === "string" ? line.run_id : "");
     } else if (line.step === "verdict" && line.verdict === "no_pr" && line.terminal_class === "harness_commit_refused") {
-      harnessRefusal = true;
+      harnessRefusalRun = typeof line.run_id === "string" ? line.run_id : "";
       if (typeof line.run_id === "string") harnessRefusalRuns.add(line.run_id);
       last = "blocked";
+      // A daemon that stops before it writes the block row leaves this verdict as the only record, so it latches too.
+      const refusedMs = typeof line.ts === "string" ? Date.parse(line.ts) : Number.NaN;
+      if (typeof line.run_id === "string" && typeof line.ts === "string" && Number.isFinite(refusedMs)) {
+        if (!runLatched) failureStreak += 1;
+        runLatched = true;
+        failureLatch = { runId: line.run_id, ts: line.ts, ms: refusedMs, verdict: line.verdict };
+      }
+    } else if (line.step === "verdict") {
+      if (!harnessRefusalRuns.has(typeof line.run_id === "string" ? line.run_id : "")) harnessRefusalRun = undefined;
     } else if (line.step === "dispatch.blocked_independent") {
       const runId = typeof line.run_id === "string" ? line.run_id : "";
       const exactHarnessRefusal =
         line.verdict === "no_pr" &&
         (line.terminal_class === "harness_commit_refused" || harnessRefusalRuns.has(runId));
       if (exactHarnessRefusal) {
-        harnessRefusal = true;
+        harnessRefusalRun = runId;
         if (runId) harnessRefusalRuns.add(runId);
       }
       last =
@@ -3792,7 +3804,7 @@ export function independentFailureLatch(
       }
     }
   }
-  if (harnessRefusal) return { blocked: true };
+  if (harnessRefusalRun !== undefined) return { blocked: true };
   if (last === "blocked" && environmentalBlockMs !== undefined) {
     const now = nowMs ?? (index?.rows === lines ? index.latestTsMs : latestLedgerTsMs(lines)) ?? environmentalBlockMs;
     const past = environmentalRuns.size - MAX_ENVIRONMENTAL_REOFFERS;
