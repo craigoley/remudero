@@ -2867,7 +2867,6 @@ interface CodexJsonEvent {
   error?: { message?: string };
   item?: {
     type?: string; text?: string; command?: string; aggregated_output?: string;
-    /** A command's exit status, or null when it never ran to an exit. */
     exit_code?: unknown;
     /** An `error` item's text; a model reroute is reported this way (see {@link CODEX_REROUTE_RE}). */
     message?: string;
@@ -3715,7 +3714,7 @@ export class CodexJsonlAccumulator {
   private observeToolCalls(item: CodexJsonEvent["item"]): void {
     if (!this.observeToolCall) return;
     if (item?.type === "command_execution" && typeof item.command === "string") {
-      // Codex reports a command once it has ended, so this one event carries both the call and how it ended.
+      // Reported when it ends.
       const outcome = typeof item.exit_code !== "number" ? undefined : item.exit_code === 0 ? "success" : "error";
       this.observeToolCall("Bash", { command: codexCommandScript(item.command) }, this.nowMs, outcome);
     }
