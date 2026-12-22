@@ -130,14 +130,23 @@ export function main({
     return 1;
   }
   const code = deliverNewDrift({ reportText, deliverFn, env, log, error });
-  if (isWorkflowAlertDelivery(env)) return code;
   try {
     const recovered = recoveredSuites(reportText);
     if (recovered.size === 0) return code;
+    const body = `The sweep reached this suite and found it free of wall-clock drift.\n\nRecovering sweep: ${env.RUN_URL || values.report}`;
+    if (isWorkflowAlertDelivery(env)) {
+      const artifactEnv = { ...env, GITHUB_STEP_SUMMARY: undefined };
+      for (const suite of recovered) {
+        const source = `${SOURCE}:${suite}`;
+        stageWorkflowAlert({ source, action: "resolve", title: `${source} recovered`, body: `${markerFor(source)}\n${body}` }, artifactEnv);
+      }
+      log(`clock-sweep-deliver: queued recovery for ${recovered.size} reached suite(s)`);
+      return code;
+    }
     const numbers = resolveIssueFamily({
       source: SOURCE,
       shouldClose: (suite) => recovered.has(suite),
-      body: `The sweep reached this suite and found it free of wall-clock drift.\n\nRecovering sweep: ${env.RUN_URL || values.report}`,
+      body,
     });
     for (const number of numbers) log(`clock-sweep-deliver: closed recovered issue #${number}`);
     return code;

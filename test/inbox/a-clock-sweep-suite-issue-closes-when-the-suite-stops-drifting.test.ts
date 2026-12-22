@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { ghShim, type GhShimRoute } from "#test/helpers/gh-shim.js";
@@ -80,6 +80,35 @@ function failingAggregate() {
   return { green, red, skipped, report: report.join("\n") };
 }
 
+function runHosted(t: TestContext, report: string) {
+  const { dir } = ownedFixtureDir(t, "hosted-sweep-recovery");
+  const reportPath = join(dir, "sweep-report.txt");
+  const artifact = join(dir, "rmd-workflow-alerts.jsonl");
+  writeFileSync(reportPath, report);
+  const shim = ghShim([{ when: "issue", exit: 1, stderr: "hosted delivery has no issue token" }], { parent: dir });
+  const result = spawnSync(process.execPath, [join(REPO_ROOT, "scripts", "clock-sweep-deliver.mjs"), "--report", reportPath], {
+    cwd: REPO_ROOT,
+    encoding: "utf8",
+    env: {
+      ...process.env,
+      PATH: `${shim.dir}:${process.env.PATH}`,
+      GH_TOKEN: undefined,
+      GITHUB_TOKEN: undefined,
+      GITHUB_ACTIONS: "true",
+      GITHUB_RUN_ID: "123",
+      GITHUB_RUN_ATTEMPT: "1",
+      GITHUB_STEP_SUMMARY: join(dir, "summary"),
+      RMD_WORKFLOW_ALERT_FILE: artifact,
+      RUN_URL,
+      RUN_WHEN: "schedule",
+    },
+  });
+  assert.ifError(result.error);
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(shim.calls(), []);
+  return readFileSync(artifact, "utf8").trimEnd().split("\n").map((line) => JSON.parse(line));
+}
+
 test("W1-T13403 criterion 1: a red sweep closes issues for suites it reached and found green", (t) => {
   const open = list([
     issue(1, "clock-sweep:recovered"),
@@ -104,10 +133,26 @@ test("W1-T13403 criterion 1: a red sweep closes issues for suites it reached and
   assert.equal(truncated.status, 0, truncated.stderr);
   assert.deepEqual(closes(truncated.calls), []);
 
-  const { green, skipped, report } = failingAggregate();
+  const { green, red, skipped, report } = failingAggregate();
   const merged = run(t, [], list([issue(1, `clock-sweep:${green}`), issue(2, `clock-sweep:${skipped}`)]), report);
   assert.equal(merged.status, 0, merged.stderr);
   assert.deepEqual(closes(merged.calls), ["issue close 1"]);
+
+  const alerts = runHosted(t, report);
+  const recovery = alerts.find((alert) => alert.source === `clock-sweep:${green}`);
+  assert.equal(recovery?.action, "resolve");
+  assert.ok(recovery.body.startsWith(`${markerFor(recovery.source)}\n`));
+  assert.ok(recovery.body.includes(RUN_URL));
+  assert.ok(!alerts.some((alert) => ["clock-sweep", `clock-sweep:${red}`, `clock-sweep:${skipped}`].includes(alert.source)));
+
+  const hosted = runHosted(t, failingReport());
+  assert.deepEqual(hosted.map(({ source, action }) => [source, action]), [
+    ["clock-sweep:new-drift", "raise"],
+    ["clock-sweep:recovered", "resolve"],
+    ["clock-sweep:also-recovered", "resolve"],
+  ]);
+  const shortReport = runHosted(t, failingReport(Array.from({ length: 11 }, (_, i) => `unreached-${i}`)));
+  assert.deepEqual(shortReport.map(({ action }) => action), ["raise"]);
 });
 
 test("W1-T13403 criterion 2: a green sweep closes the root issue and every suite issue", (t) => {
