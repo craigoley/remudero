@@ -765,7 +765,7 @@ const SEED_ROWS: readonly SeedRow[] = [
     step: "sweep.budget_yield",
     meaning:
       "A new fix round (lane \"fix\") or build lane (lane \"build\") did not start, because the review width " +
-      "was held at host-worker-budget and a green head had waited for review longer than one sweep cadence. " +
+      "was held by a shortage of host workers, CPU or memory (`width_reason`) and a green head had waited for review longer than one sweep cadence. " +
       "One row per held spell: `waiting_heads` names the heads that waited and `oldest_wait_ms` the longest wait. " +
       "No running worker is stopped and the budget is unchanged; the held work starts once no such head waits.",
     writer: ["decideReviewPrecedence"],
