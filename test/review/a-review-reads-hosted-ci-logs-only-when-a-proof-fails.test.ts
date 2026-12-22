@@ -79,7 +79,7 @@ async function judged(t: TestContext, files: readonly string[], exec: AsyncProof
   return { state: verdict.state, order, criteria: verdict.criteria.map(c => ({ exec: c.proof_exec, met: c.met, reason: c.reason })) };
 }
 
-test("W1-T17819 criterion 1: a review whose proofs all pass reads no hosted CI job", async t => {
+test("W1-T17819 criterion 1: a review whose proofs all pass never asks hosted CI whether the proof files passed", async t => {
   const { verdict, jobReads } = await reviewed(t, "assert.equal(2, 2)");
   assert.equal(verdict.criteria[0]?.proof_exec, "executed_pass", verdict.criteria[0]?.reason);
   assert.equal(jobReads.length, 1, jobReads.join("\n"));
