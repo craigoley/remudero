@@ -2301,9 +2301,10 @@ export interface DaemonDeps {
   clearPauseHold?: () => void | Promise<void>;
   onPauseNeedsHuman?: (info: { holdId: string; owner: PauseHoldOwner; expiresAt: string | null }) => void | Promise<void>;
   workerAdmissionHold?: () => WorkerAdmissionHold | undefined;
-  /** W1-T17943: the workers running now, how many of them are reviews, and the reviews running with or without a worker. A new
-   *  build is held while it would take a worker a waiting review wants ({@link reviewRoomHold}). Absent, no room is kept. */
-  readWorkerPlaces?: () => { active: number; reviewWorkers: number; reviewRuns: number };
+  /** W1-T17943: the workers running now, how many of them are reviews, the reviews running with or without a worker, and the
+   *  tasks whose worker runs in this process. A new build is held while it would take a worker a waiting review wants
+   *  ({@link reviewRoomHold}). Absent, no room is kept. */
+  readWorkerPlaces?: () => { active: number; reviewWorkers: number; reviewRuns: number; workerTasks: ReadonlySet<string> };
   /** Reads freshness between iterations and on the dispatch ticker's cadence. A restart-worthy advance
    *  closes admission; admitted lanes settle before the existing drain and stale exit (W1-T5308). A
    *  promise is awaited at the tick's own boundaries; a lane's sync refill reads the latest settled one (W1-T5282). */
@@ -8658,17 +8659,19 @@ export async function runDaemon(
   let activeRetroCrossingKey: string | undefined;
 
   // W1-T17943: the host's shortage hold first, then the room the waiting reviews want. `startingBuilds` are builds this tick let in.
-  // `refillBuilds` are the lanes a refill already started or offered: one that has no worker yet still takes a place.
-  const holdReviewRoom = (surface: string, startingBuilds = 0, refillBuilds = 0) => {
+  // `lanes` are the builds a refill finds started or offered: each takes a place, also while it sets up and has no worker yet.
+  const holdReviewRoom = (surface: string, startingBuilds = 0, lanes: Iterable<Task> = []) => {
     const { readWorkerPlaces } = deps;
     if (readWorkerPlaces === undefined) return undefined;
-    return reviewRoomHold(surface, daemonClock.now(), pollIntervalMs, deps.sweep === undefined ? undefined : bootGateStartedAtMs, () => ({
-      ...readWorkerPlaces(), budget: DEFAULT_SWEEP_POLICY.reviewCapacity.hostWorkerBudget, reviewLanes: DEFAULT_SWEEP_POLICY.reviewLanes,
-      startingBuilds: startingBuilds + pendingChildren.size, refillBuilds,
-    }), log);
+    return reviewRoomHold(surface, daemonClock.now(), pollIntervalMs, deps.sweep === undefined ? undefined : bootGateStartedAtMs, () => {
+      const { workerTasks, ...places } = readWorkerPlaces();
+      const settingUp = [...lanes].filter(({ id }) => !outOfProcess(id) && !workerTasks.has(id)).length;
+      return { ...places, budget: DEFAULT_SWEEP_POLICY.reviewCapacity.hostWorkerBudget, reviewLanes: DEFAULT_SWEEP_POLICY.reviewLanes,
+        startingBuilds: startingBuilds + pendingChildren.size + settingUp };
+    }, log);
   };
-  const holdReviewPrecedence = (surface: string, refillBuilds = 0) =>
-    reviewPrecedenceHold(surface, () => daemonClock.now(), pollIntervalMs, log, buildDemandSinceMs) ?? holdReviewRoom(surface, 0, refillBuilds);
+  const holdReviewPrecedence = (surface: string, lanes: Iterable<Task> = []) =>
+    reviewPrecedenceHold(surface, () => daemonClock.now(), pollIntervalMs, log, buildDemandSinceMs) ?? holdReviewRoom(surface, 0, lanes);
   // W1-T15291: the lane refill asks REVIEW precedence after its selection (`review: false` here), so a held one can stamp.
   const holdWorkerAdmission = (surface: string, review = true):
     ((WorkerAdmissionHold | { control: "SIGNAL"; detail: string }) & { reason: string }) | undefined => {
@@ -11840,7 +11843,7 @@ export async function runDaemon(
         governorReason ??
         (enforcedLaneTarget(inFlightTasks.size, timing.probe("readQueueAdmission", () => deps.readQueueAdmission?.())?.wipLimit) <= inFlightTasks.size ? "lane target" : undefined);
       const reviewAfterSelection = held === undefined;
-      reason ??= held === undefined ? undefined : holdReviewPrecedence("lane-refill", inFlightTasks.size + refillProposals.size)?.reason ?? held;
+      reason ??= held === undefined ? undefined : holdReviewPrecedence("lane-refill", [...inFlightTasks, ...refillProposals])?.reason ?? held;
       if (reason !== undefined) {
         const gate = reason === governorReason ? hostHeadroomGate(governed, daemonClock.now())
           : reason === "lane target" ? laneTargetHeadroom(inFlightTasks.size, inFlightTasks.size) : undefined;
@@ -11979,7 +11982,7 @@ export async function runDaemon(
             refillReselectionPlan = undefined;
             return decideFromPlan(latest);
           }
-          const review = reviewAfterSelection ? holdReviewPrecedence("lane-refill", inFlightTasks.size + refillProposals.size) : undefined;
+          const review = reviewAfterSelection ? holdReviewPrecedence("lane-refill", [...inFlightTasks, ...refillProposals]) : undefined;
           // A review hold may take precedence over an empty expedite refill, but that selection still
           // represents the WIP-held path and must not erase ordinary build demand.
           if (expediteSelecting && !next) offered = undefined;

@@ -339,9 +339,8 @@ export function reviewPrecedenceHold(surface: string, now: number | (() => numbe
 
 /** The shared worker pool as a build start sees it: its size, the review lanes in it, the workers running now, how many of
  *  those are reviews (`reviewWorkers`), the reviews running with or without a worker (`reviewRuns`: one that still sets up or
- *  runs its proofs has none yet), the builds already let in that are not running yet, and the builds a refill found started or
- *  offered (`refillBuilds`: some have no worker yet, so they are the least that other work takes). */
-export interface WorkerPlaces { budget: number; reviewLanes: number; active: number; reviewWorkers: number; reviewRuns: number; startingBuilds: number; refillBuilds?: number }
+ *  runs its proofs has none yet), and the builds already let in that have no worker yet (`startingBuilds`). */
+export interface WorkerPlaces { budget: number; reviewLanes: number; active: number; reviewWorkers: number; reviewRuns: number; startingBuilds: number }
 
 /** W1-T17943 (operator 2026-12-16: "Reviews first, same bound"): a `REVIEW` hold when one more build would take a worker that a
  *  review wants. The reviews that want one are those running and those waiting in the newest sweep reading, up to the review
@@ -368,7 +367,7 @@ export function reviewRoomHold(surface: string, nowMs: number, cadenceMs: number
   const places = readPlaces();
   const reviewWorkers = Math.min(places.active, places.reviewWorkers);
   const reviews = Math.max(reviewWorkers, places.reviewRuns);
-  const others = Math.max(places.active - reviewWorkers + places.startingBuilds, places.refillBuilds ?? 0);
+  const others = places.active - reviewWorkers + places.startingBuilds;
   const wanted = unread ? places.reviewLanes : Math.min(places.reviewLanes, reviews + counted!.heads.length);
   if (others + 1 + wanted <= places.budget) {
     heldSpells.delete("build-room");

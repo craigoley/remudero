@@ -116,7 +116,7 @@ import { readHeapAdmissionHoldMode } from "../../lib/daemon-heap-admission-hold.
 import { applyDaemonMemoryPolicy, createDaemonMemoryGovernor, createDaemonSlackReclaimer, installDaemonSlackReclaimer, readDaemonMemoryPolicy } from "../../lib/daemon-memory-policy.js";
 import { workerThreads } from "../../lib/worker-heaps.js";
 import { readCiGateRequiredChecks } from "../../lib/ci-gate-required.js";
-import { activeInProcessReviewWorkerCount, activeWorkerCount, resolveClaudeExecutable, claudeExecutableCache, taskInputAnswerWithLedger, currentWorkerSpawnScope, runInWorkerSpawnScope, type WorkerSpawnScope } from "../../lib/worker.js";
+import { activeWorkerCount, inProcessWorkerOwners, resolveClaudeExecutable, claudeExecutableCache, taskInputAnswerWithLedger, currentWorkerSpawnScope, runInWorkerSpawnScope, type WorkerSpawnScope } from "../../lib/worker.js";
 import { defaultInstance, memoryStoreReadFailure, readMemoryLedger, sweepMemoryReservations } from "../../lib/host-memory-ledger.js";
 import { type DispatchGovernorDeps } from "../../lib/dispatch-governor.js";
 import { focusGateFor } from "../../lib/focus-gardener.js";
@@ -3381,8 +3381,11 @@ export async function daemonCommand(
         workerAdmissionHold: () => retirement.admissionHold(() => resolveFleetControlHold({ checkStop, checkPause })),
         // W1-T17943: the count review admission reads and the reviews in it. A review child is a worker from its start; a review
         // in this process is one only while its reviewer runs, and until then it still wants a place.
-        readWorkerPlaces: () => ({ active: activeWorkerCount(join(config.root, "state")),
-          reviewWorkers: childWorkCount("review") + activeInProcessReviewWorkerCount(), reviewRuns: childWorkCount("review") + inFlightReviewCount() }),
+        readWorkerPlaces: () => {
+          const own = inProcessWorkerOwners(), reviewChildren = childWorkCount("review");
+          return { active: activeWorkerCount(join(config.root, "state")), reviewWorkers: reviewChildren + own.reviewWorkers,
+            reviewRuns: reviewChildren + inFlightReviewCount(), workerTasks: own.tasks };
+        },
         heapAdmissionHoldMode: heapHoldMode.mode,
         ...(heapHoldMode.error ? { heapAdmissionHoldModeError: heapHoldMode.error } : {}),
         // W1-T126's freshness hook had no producer, leaving Azure on stale code and selecting stale tasks.

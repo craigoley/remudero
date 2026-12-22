@@ -46,7 +46,8 @@ async function daemon(over: Partial<DaemonDeps>, onSweep: (nowMs: number) => voi
   const path = join(mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}review-room-`)), "tasks.yaml");
   writeFileSync(path, ids.map((id) =>
     `- id: ${id}\n  title: ${id}\n  repo: remudero\n  type: implement\n  depends_on: []\n  status: queued\n  files: [src/${id}.ts]\n`).join(""));
-  let nowMs = NOW, sleeps = 0, running = 0, most = 0, firstStartMs: number | undefined;
+  const running = new Set<string>();
+  let nowMs = NOW, sleeps = 0, most = 0, firstStartMs: number | undefined;
   const finished = new Set<string>();
   const besideAtStart: Record<string, number> = {};
   const rows: { step: string; extra: Record<string, unknown> }[] = [];
@@ -55,11 +56,11 @@ async function daemon(over: Partial<DaemonDeps>, onSweep: (nowMs: number) => voi
     refreshMerged: () => (id) => finished.has(id),
     runOne: async (taskId) => {
       firstStartMs ??= nowMs;
-      besideAtStart[taskId] = running;
-      most = Math.max(most, ++running);
+      besideAtStart[taskId] = running.size;
+      most = Math.max(most, running.add(taskId).size);
       onStart(nowMs);
       await new Promise((done) => setTimeout(done, taskId === "A" ? 20 : 80));
-      running--;
+      running.delete(taskId);
       finished.add(taskId);
       return { taskId, runId: `${taskId}-run`, merged: true, costUsd: 0, verdict: "merged" };
     },
@@ -73,7 +74,7 @@ async function daemon(over: Partial<DaemonDeps>, onSweep: (nowMs: number) => voi
     checkStop: () => (finished.size === ids.length || sleeps > 60 ? "replayed" : undefined),
     readLedgerLines: () => [],
     log: (step, extra = {}) => rows.push({ step, extra }),
-    readWorkerPlaces: () => ({ active: running, reviewWorkers: 0, reviewRuns: 0 }),
+    readWorkerPlaces: () => ({ active: running.size, reviewWorkers: 0, reviewRuns: 0, workerTasks: running }),
     ...over,
   }, { laneCount: lanes, pollIntervalMs: MINUTE });
   precedence.resetPrecedenceReadings();
@@ -96,7 +97,8 @@ test("W1-T17943 criterion 1: a new build waits when it would take a worker that 
   queue(1);
   assert.equal(held({ active: BUDGET - 3, reviewRuns: 1 }), undefined);
   assert.equal(held({ active: BUDGET - 2, reviewRuns: 1 })?.control, "REVIEW", "the running review and the waiting one want two places");
-  assert.equal(held({ active: 1, refillBuilds: BUDGET - 1 })?.control, "REVIEW", "refills that have no worker yet take places too");
+  assert.equal(held({ active: 2, startingBuilds: 4 }), undefined);
+  assert.equal(held({ active: 2, startingBuilds: BUDGET - 3 })?.control, "REVIEW", "builds with no worker yet take places beside the running workers");
   queue(1);
   assert.equal(held({ active: BUDGET - 2 }), undefined, "one waiting review wants one place");
   assert.equal(held({ active: BUDGET - 1 })?.control, "REVIEW");
@@ -115,15 +117,20 @@ test("W1-T17943 criterion 2: a batch lets in only the builds that leave the wait
   const waiting = await daemon({}, (nowMs) => queue(16, nowMs));
   assert.deepEqual([waiting.first.length, waiting.most, waiting.finished], [BUDGET - LANES, BUDGET - LANES, 6]);
   // Four fix rounds already run: no build starts until the queue is empty, five minutes later.
-  const full = await daemon({ readWorkerPlaces: () => ({ active: 4, reviewWorkers: 0, reviewRuns: 0 }) }, (nowMs) => queue(nowMs < NOW + 5 * MINUTE ? 16 : 0, nowMs));
+  const full = await daemon({ readWorkerPlaces: () => ({ active: 4, reviewWorkers: 0, reviewRuns: 0, workerTasks: new Set() }) }, (nowMs) => queue(nowMs < NOW + 5 * MINUTE ? 16 : 0, nowMs));
   assert.ok(full.firstStartMs! >= NOW + 5 * MINUTE, "a full pool holds the first build of a tick too");
   assert.equal(full.finished, 6);
   // Five builds start on an empty queue, none has a worker yet, and pull requests come to wait: the lane that frees first counts
   // the four builds still in flight, so the sixth waits for one of them.
-  const setup = await daemon({ readWorkerPlaces: () => ({ active: 0, reviewWorkers: 0, reviewRuns: 0 }) }, (nowMs) => queue(0, nowMs),
+  const setup = await daemon({ readWorkerPlaces: () => ({ active: 0, reviewWorkers: 0, reviewRuns: 0, workerTasks: new Set() }) }, (nowMs) => queue(0, nowMs),
     { lanes: 5, onStart: (nowMs) => queue(16, nowMs) });
   assert.deepEqual([setup.most, setup.finished], [5, 6]);
   assert.ok(setup.besideAtStart.F! < BUDGET - LANES, "one of the four ends before the sixth starts");
+  // Two fix rounds run beside four builds that still set up. A build that has no worker is added to the fix workers.
+  const mixed = await daemon({ readWorkerPlaces: () => ({ active: 2, reviewWorkers: 0, reviewRuns: 0, workerTasks: new Set() }) }, (nowMs) => queue(0, nowMs),
+    { lanes: 4, onStart: (nowMs) => queue(16, nowMs) });
+  assert.deepEqual([mixed.most, mixed.finished], [4, 6]);
+  assert.ok(mixed.besideAtStart.E! <= BUDGET - LANES - 3, "two fix rounds and one build leave the last free place");
   const empty = await daemon({}, (nowMs) => queue(0, nowMs));
   assert.deepEqual([empty.first.length, empty.finished], [6, 6], "with no review waiting the whole batch starts");
 });

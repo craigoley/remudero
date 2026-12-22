@@ -265,23 +265,23 @@ test("W1-T17943: the daemon construction counts its live workers, and tells the 
     const deps = await captureDeps(planPath);
     resetChildWork();
     try {
-      const none = { active: 0, reviewWorkers: 0, reviewRuns: 0 };
+      const none = { active: 0, reviewWorkers: 0, reviewRuns: 0, workerTasks: new Set() };
       assert.deepEqual(deps.readWorkerPlaces?.(), none);
       // A review in this process runs its proofs before it has a worker; its own worker is then one of the active ones.
       await trackInFlightReview(async () => {
         await Promise.resolve();
-        assert.deepEqual(deps.readWorkerPlaces?.(), { active: 0, reviewWorkers: 0, reviewRuns: 1 }, "no worker yet");
+        assert.deepEqual(deps.readWorkerPlaces?.(), { ...none, reviewRuns: 1 }, "no worker yet");
         await withWorkerOccupancy(async () => {
-          assert.deepEqual(deps.readWorkerPlaces?.(), { active: 1, reviewWorkers: 1, reviewRuns: 1 });
+          assert.deepEqual(deps.readWorkerPlaces?.(), { ...none, active: 1, reviewWorkers: 1, reviewRuns: 1 });
           await withWorkerOccupancy(async () => {
-            assert.deepEqual(deps.readWorkerPlaces?.(), { active: 2, reviewWorkers: 1, reviewRuns: 1 }, "a build's worker is not a review's");
-          }, { runId: "W1-T1-1797960000000" });
-        }, { runId: "review-PR1-1797960000000" });
+            assert.deepEqual(deps.readWorkerPlaces?.(), { active: 2, reviewWorkers: 1, reviewRuns: 1, workerTasks: new Set(["W1-T1"]) }, "a build's worker is not a review's");
+          }, { runId: "W1-T1-1797960000000", taskId: "W1-T1" });
+        }, { runId: "review-PR1-1797960000000", taskId: "W1-T2" });
       });
       await Promise.resolve();
       assert.deepEqual(deps.readWorkerPlaces?.(), none, "each count ends with its work");
       registerChildWork({ runId: "review-1", taskId: "W1-T1", kind: "review" });
-      assert.deepEqual(deps.readWorkerPlaces?.(), { active: 0, reviewWorkers: 1, reviewRuns: 1 }, "only a live run directory is an active worker");
+      assert.deepEqual(deps.readWorkerPlaces?.(), { ...none, reviewWorkers: 1, reviewRuns: 1 }, "only a live run directory is an active worker");
     } finally {
       resetChildWork();
     }
