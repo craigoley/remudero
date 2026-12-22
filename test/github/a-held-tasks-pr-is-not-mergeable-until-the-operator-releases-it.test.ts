@@ -489,7 +489,8 @@ test("W1-T14902: every guarded post reads the hold itself when its caller suppli
   process.env.NODE_TEST_CONTEXT = previous ?? "child-v8";
   await post("W1-T10732");
   assert.deepEqual(posts, ["W1-T10732:pending", "W1-T10732:pending", "W1-T10732:success"]);
-  assert.equal(shim.calls().filter((c) => c.includes("pulls/911")).length, 2, "positive control: each held post read the live PR");
+  assert.equal(shim.calls().filter((c) => c.includes("pulls/911")).length, 3,
+    "positive control: each held post read the live PR, and the unread hold read it twice (W1-T17940)");
   // Round-9 C1: the caller's verdict started from a body whose trailer was since edited to a held task. The live PR's
   // digest no longer matches the caller's, so a pending carrying the caller's digest would be refused and leave the
   // success; the hold's write names the body it read, and lands.
@@ -537,7 +538,7 @@ test("W1-T14902: the production reader's defaults read the body through gh and t
   // No plan destination and no acme/remudero-ops checkout: no catalog holds the named task, so it reads unread.
   const reading = await readPullRequestTaskHold(PR_URL, (() => ({ root })) as unknown as Parameters<typeof readPullRequestTaskHold>[1]);
   assert.deepEqual(reading, { outcome: "unread", taskId: TASK, reason: "no plan at origin/main and no ops catalog holds it" });
-  assert.equal(shim.calls().filter((c) => c.includes("pulls/910")).length, 1, "positive control: the body was read through gh");
+  assert.equal(shim.calls().filter((c) => c.includes("pulls/910")).length, 2, "positive control: the body was read through gh, once per hold read");
 });
 
 // ── the run's own review, end to end ─────────────────────────────────────────────────────────────────────────────
@@ -834,7 +835,7 @@ test("W1-T14902: the hold lookup judges the task the live PR names NOW, never a 
   // Round-8 C1 and C2: a trailer edited to a held task after a fix round (or a broker cache) read the old body.
   let body = "Remudero-Task: W1-T10732\n";
   const read = async () => ({ body, head: { ref: "feature/x" } });
-  const sources = { stateDir: "/nonexistent/state", lookup: async () => ({ outcome: "absent" }) as never,
+  const sources = { pause: async () => {}, stateDir: "/nonexistent/state", lookup: async () => ({ outcome: "absent" }) as never,
     readMainPlan: async () => ({ byId: new Map([["W1-T10732", {}], [TASK, { dispatch_hold: true }]]) }) };
   const noFiling = () => false;
   assert.deepEqual((await readPullRequestNamedTaskHold(PR_URL, sources, read, noFiling)).reading, { outcome: "clear" });
