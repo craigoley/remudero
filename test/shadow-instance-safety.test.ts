@@ -2051,7 +2051,8 @@ test(selectedContract
       }
     } else {
       assert.deepEqual(observed, [], "unknown/absent child intent never qualifies using current global defaults");
-      assert.ok(rows.some(row => row.step === "automerge.armed" && row.outcome === "armed"), "legacy effect remains exact");
+      assert.ok(rows.some(row => row.step === "automerge.armed" && row.outcome === "direct-merged"),
+        "legacy effect remains exact: the arm runs, and this fixture's pull request reads merged after it (W1-T17885)");
       if (contract === "unsupported") {
         assert.ok(inheritedRows.length > 0);
         assert.ok(inheritedRows.every(row => row.selected_state === "unknown"));
