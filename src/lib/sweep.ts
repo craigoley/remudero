@@ -40608,8 +40608,14 @@ function reviewAdmissionQueueDepth(
  *  it posted itself. Every other blocker keeps its own lane. */
 function reviewerCodeAdmissionDue(pr: OpenPrView, policy: SweepPolicy, now: number,
   lines: ReadonlyArray<Record<string, unknown>>): boolean {
-  const disposition = deriveDisposition(pr, policy, now).disposition;
+  const derived = deriveDisposition(pr, policy, now);
+  const disposition = derived.disposition;
   if (isReviewLaneDisposition(disposition)) return true;
+  // W1-T16930: the parked-PR remedy hands this contradictory failure to review. Count it before the light pass
+  // selects its batch, too; otherwise only a full sweep can reach that remedy. Outcome dedup still gates admission.
+  if (derived.reason === CONTRADICTORY_REASON && pr.checksState === "green" &&
+      pr.requiredContextsUnreadable !== true && pr.isPlanFiling !== true && pr.isDraft !== true &&
+      (pr.unmetCriteria?.length ?? 0) === 0) return true;
   if (disposition === "wait") return (pr as SweepPrView).requeuePendingUnreviewed === true;
   return disposition === "mergeable" && reviewerCodeRequeueStanding(pr, lines).queued;
 }
