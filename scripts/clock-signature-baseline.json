@@ -131,7 +131,7 @@
   },
   "src/lib/daemon.ts": {
     "legacy": 2,
-    "dateNow": 2,
+    "dateNow": 0,
     "newDate": 10
   },
   "src/lib/deployer.ts": {
@@ -247,7 +247,7 @@
   "src/lib/ledger.ts": {
     "legacy": 2,
     "dateNow": 0,
-    "newDate": 5
+    "newDate": 3
   },
   "src/lib/main-health-rung.ts": {
     "legacy": 1,
@@ -302,7 +302,7 @@
   "src/lib/panel-actions.ts": {
     "legacy": 2,
     "dateNow": 0,
-    "newDate": 1
+    "newDate": 0
   },
   "src/lib/panel-graph.ts": {
     "legacy": 2,
@@ -417,7 +417,7 @@
   "src/lib/verdict-calibration.ts": {
     "legacy": 0,
     "dateNow": 0,
-    "newDate": 6
+    "newDate": 2
   },
   "src/lib/wipe-test.ts": {
     "legacy": 1,
@@ -441,13 +441,13 @@
   },
   "src/lib/worker.ts": {
     "legacy": 8,
-    "dateNow": 7,
+    "dateNow": 5,
     "newDate": 1
   },
   "src/run-task.ts": {
     "legacy": 20,
     "dateNow": 44,
-    "newDate": 32
+    "newDate": 31
   },
   "src/spike.ts": {
     "legacy": 0,
