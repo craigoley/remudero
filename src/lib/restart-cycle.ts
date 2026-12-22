@@ -28,6 +28,10 @@ export interface RestartCycleRow {
   gave_up_age_ms: number | null;
   verdicts_posted: number;
   verdict_gap_ms: number | null;
+  /** Dispatch pause: yield to first tick on a handoff, exit to start on a cold cycle. */
+  pause_ms: number | null;
+  /** Dispatch pause plus verdict gap; unknown when either part is missing. */
+  cost_ms: number | null;
   review_wait_ms: number | null;
   waiting_cost_ms: number | null;
   restart_cost_ms: number | null;
@@ -345,6 +349,7 @@ export function restartCycleRow(rows: readonly Row[], startAtMs: number): Restar
     (!nextBoot || r.ms < nextBoot.ms));
   const handoff = yielded && promoted ? { handed_off: true, standby_ready_ms: finite(promoted.row.prepare_ms) ? promoted.row.prepare_ms : null,
     yield_to_first_tick_ms: firstTick ? firstTick.ms - yielded.ms : null } : { handed_off: false };
+  const pauseMs = handoff.handed_off ? handoff.yield_to_first_tick_ms ?? null : startAtMs - exit.ms;
   const missing: string[] = [];
   for (const [name, value] of Object.entries({ first_material_change_at: materialMs, decided_at: decision?.ms,
     first_verdict_at: first?.ms, refused_review_ms: refusedMs, review_wait_ms: waitMs, gave_up_age_ms: gaveUpMs, verdict_gap_ms: gapMs })) {
@@ -362,6 +367,7 @@ export function restartCycleRow(rows: readonly Row[], startAtMs: number): Restar
       (r.row.reason === "restart latched" || r.row.reason === "restart decided")).length,
     gave_up: { reviews, fix_rounds: fixes }, gave_up_age_ms: gaveUpMs,
     verdicts_posted: window.filter(r => r.row.step === "review.posted").length, verdict_gap_ms: gapMs, review_wait_ms: waitMs,
+    pause_ms: pauseMs, cost_ms: sum([pauseMs, gapMs]),
     waiting_cost_ms: sum([refusedMs, waitMs]), restart_cost_ms: sum([gapMs, gaveUpMs]), missing_parts: missing, ...handoff,
     blocked_on_loaded_code_ms: blockedOnLoadedCodeMs(before.map(r => r.row), windowStart, startAtMs),
   };

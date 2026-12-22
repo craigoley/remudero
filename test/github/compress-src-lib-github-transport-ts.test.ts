@@ -44,11 +44,9 @@ test("W1-T11059: comment compression preserves executable code", () => {
       [base.tokenCount, base.tokenDigest, base.astDigest],
       "removing only this task's fresh-read behavior restores the PR base executable code",
     );
+    assert.ok(actual.commentLines < base.commentLines, "comment lines decrease from the PR base");
+    assert.ok(actual.commentBytes < base.commentBytes, "comment bytes decrease too; rewrapping alone is insufficient");
   }
-  assert.ok(actual.commentLines > 0 && actual.commentLines < 439,
-    `comment lines must decrease from 439, found ${actual.commentLines}`);
-  assert.ok(actual.commentBytes > 0 && actual.commentBytes < 35881,
-    "comment bytes must decrease; rewrapping alone is insufficient");
 
   const fixture = 'const re = /https?:\\/\\//; const s = "// kept"; const t = `/* ${`// ${1}`} */`;';
   const original = snapshot(fixture);
