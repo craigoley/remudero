@@ -165,6 +165,48 @@ test("a task counts as a success only when it merged inside the horizon with no 
   assert.equal(difference, null, "no comparison below the registered minimum");
 });
 
+/** A build or fix call for `id` that another provider took, `hours` after a task's usual entry; `recorded` is false for a row from before the field existed. */
+const elsewhereRow = (id: string, arm: ModelTrialArm, hours: number, recorded = true, trialId = TRIAL.id): Record<string, unknown> => ({
+  ts: iso(START + hours * HOUR), step: "worker.assignment", task_id: id, worker_assignment: { id: `away-${id}`, requested: { model: TRIAL.arms[arm].modelId },
+    selected: { provider: "codex", model: "gpt-6.2-sol" }, routing: recorded
+      ? { model_trial_elsewhere: { id: trialId, arm, stage: "safety", probability: 0.5, assignedModel: TRIAL.arms[arm].modelId, drawn: true } } : {} } });
+const ARM_NAMES = ["baseline", "candidate"] as const;
+/** The first task id that draws `arm`: a row without the field is known only by its model, so its task must draw that arm. */
+const drawing = (arm: ModelTrialArm): string => Array.from({ length: 60 }, (_, i) => `W1-T${100 + i}`).find((id) => modelTrialArm(TRIAL.id, id) === arm)!;
+
+test("a task that another provider then builds or fixes is not a success, in either arm", () => {
+  for (const arm of ARM_NAMES) for (const recorded of [true, false]) {
+    const id = drawing(arm);
+    const after = (extra: Array<Record<string, unknown>>) => evaluateModelTrial([...taskRows(id, arm, { merged: 5 }), ...extra], TRIAL, START + 60 * HOUR).arms[arm];
+    assert.equal(after([]).successes, 1, "the control: without that call it is a success");
+    const result = after([elsewhereRow(id, arm, 2, recorded)]);
+    assert.deepEqual([result.assigned, result.settled, result.successes, result.elsewhere], [1, 1, 0, 0], `${arm} ${recorded}`);
+  }
+});
+
+test("each arm counts the drawn tasks that only another provider worked on, and they enter neither arm", () => {
+  for (const arm of ARM_NAMES) {
+    const result = evaluateModelTrial([...taskRows("W1-T1", arm, { merged: 5 }), elsewhereRow("W1-T6", arm, 1), elsewhereRow("W1-T6", arm, 3),
+      elsewhereRow(drawing(arm), arm, 1, false)], TRIAL, START + 60 * HOUR).arms;
+    const other = arm === "baseline" ? "candidate" : "baseline";
+    assert.deepEqual([result[arm].assigned, result[arm].elsewhere], [1, 2], arm);
+    assert.deepEqual([result[other].assigned, result[other].elsewhere], [0, 0], arm);
+  }
+});
+
+test("another provider's call outside the trial, before a task entered or after it merged changes no count", () => {
+  for (const arm of ARM_NAMES) {
+    const own = taskRows("W1-T1", arm, { merged: 5 });
+    const plain = evaluateModelTrial(own, TRIAL, START + 60 * HOUR).arms;
+    const undrawn = drawing(arm === "baseline" ? "candidate" : "baseline");
+    const retros = [1, 2, 3, 4, 5, 6].map((n) => elsewhereRow(`RETRO-${n}`, arm, 1, false));
+    assert.ok(retros.some((row) => modelTrialArm(TRIAL.id, String(row.task_id)) === arm), "the control: a retro's id draws this arm");
+    const rows = [...own, elsewhereRow("W1-T1", arm, 6), elsewhereRow("W1-T1", arm, -1), elsewhereRow("W1-T1", arm, 2, true, "another-trial"),
+      elsewhereRow(undrawn, arm, 1, false), ...retros];
+    assert.deepEqual(evaluateModelTrial(rows, TRIAL, START + 60 * HOUR).arms, plain, arm);
+  }
+});
+
 test("a merge named only by its pull request credits the task that opened it", () => {
   const rows = [...taskRows("W1-T1", "candidate"),
     { ts: iso(START + HOUR), step: "pr.opened", task_id: "W1-T1", pr_url: "https://x/9" },
@@ -429,6 +471,8 @@ test("both arms of a trial choose their provider by the same draw, on every atte
         } });
       const routing = rows[0]!.routing;
       assert.equal(routing.decision?.ab, undefined, "a trial task joins no provider experiment");
+      const [marked, unmarked] = rows[0]!.selected.provider === "claude" ? [routing.model_trial, routing.model_trial_elsewhere] : [routing.model_trial_elsewhere, routing.model_trial];
+      assert.deepEqual([marked?.id, marked?.arm, unmarked], [trial.id, modelTrialArm(trial.id, taskId), undefined], "the row says whether the trial's model or another provider took the call");
       drawn.push({ provider: rows[0]!.selected.provider, propensity: routing.propensity, learned: decisions });
     }
     for (const other of drawn.slice(1)) assert.deepEqual(other, drawn[0], taskId);
