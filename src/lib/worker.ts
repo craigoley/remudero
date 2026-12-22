@@ -16,6 +16,7 @@ import {
 } from "./worker-tool-lineage.js";
 import { canonicalToolInput } from "./tool-step-signature.js";
 import { errorSignatureLoopPredicate, hashToolCall, repeatedToolCallPredicate, type TurnSnapshot } from "./flight-signals.js";
+import { noteAgentStart } from "./agent-wait-heap.js";
 import { appendLedger, type LedgerLine } from "./ledger.js";
 import { LEDGER_FILENAME } from "./ledger-path.js";
 import { refusedReviewerModels } from "./reviewer-model-incidents.js";
@@ -208,6 +209,7 @@ import {
   recordCashCapacityShortfall,
   openWeightUsageUsd,
   OPENWEIGHT_MAX_COMPLETION_TOKENS,
+  foundryClaudeLadder,
   openWeightDeploymentReady,
   openWeightDeploymentHolds,
   openWeightEstimatedTokens,
@@ -2046,7 +2048,7 @@ function routingDecision(args: SpawnWorkerArgs, input: Parameters<typeof workerS
   const learner = input.selection?.draw?.learned ? FIX_ROUTING_LEARNER : undefined;
   // W1-T12172: a role preference serves the provider but the task keeps the arm it drew, so the row still joins the experiment.
   const drawn = rule === "headroom-auction" || (input.rolePreference !== undefined && (rule === "role-preference" || rule === "preference-bypassed"));
-  const ab = drawn && learner === undefined && experimentTaskIdentity(args.taskId) !== undefined
+  const ab = drawn && learner === undefined && !args.modelTrial && experimentTaskIdentity(args.taskId) !== undefined
     ? routingExperimentFor({ capability: input.capability, effort: args.effort, considered: experimentArms(considered) })
     : undefined;
   return {
@@ -2104,7 +2106,7 @@ function emitWorkerSelectionAssignment(
 
 /** W1-T4617: key the auction's draw on the TASK when it joins an experiment, else on this attempt's decision point. */
 export function auctionDrawSeed(
-  args: Pick<SpawnWorkerArgs, "taskId" | "runId" | "model" | "effort" | "sandboxIntent" | "prompt">,
+  args: Pick<SpawnWorkerArgs, "taskId" | "runId" | "model" | "effort" | "sandboxIntent" | "prompt" | "modelTrial">,
   policy: { preference: ProviderRoutingPreference; reservePercent: number },
   capacities: readonly ProviderCapacity[],
   capability: CodexModelTier | undefined,
@@ -2124,6 +2126,9 @@ export function auctionDrawSeed(
     : undefined;
   const experiment = ROUTING_EXPERIMENTS.find((candidate) => candidate.id === id);
   const unit = experimentTaskIdentity(args.taskId);
+  if (args.modelTrial && unit && policy.preference === "automatic") { // Both arms take the draw no provider experiment can tell apart.
+    return { unit: "task", taskId: unit, attempt: "every-attempt", point: `model-trial:${args.modelTrial.id}`, order: ["claude", "codex"] };
+  }
   if (experiment && unit) return experimentDrawSeed(experiment, unit);
   return { unit: "spawn", taskId: args.taskId ?? "no-task", attempt: args.runId ?? "no-run", point: spawnDecisionPoint(args) };
 }
@@ -2878,6 +2883,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
     }
   }
   const releaseWorkerOccupancy = claimWorkerOccupancy();
+  noteAgentStart();
   const memoryReservation = childReservationId ? undefined :
     (admission && "reservation" in admission ? admission.reservation : undefined) ??
       openOccupancyReservation({ workerClass: workerClassOf(args), root: args.config?.root });
@@ -3215,7 +3221,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
           cashFallbackRefusal(config, divertTools) ??
           (!env[FOUNDRY_CLAUDE_API_KEY_ENV] || !env[FOUNDRY_CLAUDE_ENDPOINT_ENV]
             ? "Foundry Opus endpoint or daemon key is absent" : undefined) ??
-          allowanceRefusal(["claude-opus-5-5"]);
+          allowanceRefusal(foundryClaudeLadder(args.model, "frontier", capabilities));
         if (refusal === undefined) {
           console.error(JSON.stringify({ event: "worker.provider.cash_opus_fallback", reason: "both subscriptions blocked", requested_model: args.model }));
           return await spawnFallback("cash", {
@@ -3246,7 +3252,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
             // A refused plain ladder does not remove the independently eligible Sonnet arm.
             models = [];
           }
-          if (canTrySonnet) models.push("claude-sonnet-5-5", ...cashSonnetAlternatives(executionFor("cash").prompt, config, args));
+          if (canTrySonnet) models.push(...foundryClaudeLadder(args.model, "balanced", capabilities), ...cashSonnetAlternatives(executionFor("cash").prompt, config, args));
           const candidates = models.filter(model => !avoided.includes(model));
           const eligible = candidates.filter(model => !paidCashDeployments.includes(model));
           const held = checkDraftFit
@@ -3532,11 +3538,12 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
     // body -- the tool schemas and the output contract add a bounded preamble -- and the estimate
     // deliberately OVER-states tokens, so using it rather than the fully serialized body can only
     // make the gate stricter.
+    const [foundryLead, ...foundryNext] = foundryClaudeLadder(args.model, args.cashOpusEmergency === true ? "frontier" : "balanced", capabilities);
     let openWeight: OpenWeightModelSelection = args.cashOpusEmergency === true
-      ? { model: "claude-opus-5-5", effort: args.effort ?? "medium", capability: "frontier", alternatives: [] }
+      ? { model: foundryLead!, effort: args.effort ?? "medium", capability: "frontier", alternatives: foundryNext }
       : args.cashSonnetEmergency === true
-      ? { model: "claude-sonnet-5-5", effort: args.effort ?? "medium", capability: "balanced",
-        alternatives: cashSonnetAlternatives(executionPrompt, config, args) }
+      ? { model: foundryLead!, effort: args.effort ?? "medium", capability: "balanced",
+        alternatives: [...foundryNext, ...cashSonnetAlternatives(executionPrompt, config, args)] }
       : selectOpenWeightModel(
       capabilities,
       args.model,
