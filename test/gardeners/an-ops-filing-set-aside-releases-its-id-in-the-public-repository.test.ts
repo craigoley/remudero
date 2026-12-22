@@ -66,8 +66,11 @@ function world(t: TestContext) {
     return "[]";
   };
   const red = new Set<string>();
-  const planPrPreflight = async (_sha: string, pr: { body: string }): Promise<PlanPrPreflightResult> =>
-    [...red].some((id) => pr.body.includes(`id: ${id} in`)) ? RED : GREEN;
+  let duringPreflight = (): void => {};
+  const planPrPreflight = async (_sha: string, pr: { body: string }): Promise<PlanPrPreflightResult> => {
+    duringPreflight();
+    return [...red].some((id) => pr.body.includes(`id: ${id} in`)) ? RED : GREEN;
+  };
   const calls: Call[] = [];
   const gitIn = (at: Call["at"], dir: string) => async (args: string[], o?: { env?: NodeJS.ProcessEnv }): Promise<string> => {
     calls.push({ at, args });
@@ -90,6 +93,7 @@ function world(t: TestContext) {
   });
   return {
     root, stateDir, pub, ops, rows, gh, red, calls, anchor, refSha, opsRefs, landingGh, planPrPreflight,
+    duringPreflight: (act: () => void) => void (duringPreflight = act),
     steps: (step: string) => rows.filter((r) => r.step === step),
     seal: (target: typeof PUBLIC) => void gh.open.set(`${target.owner}/${target.repo}`, [{ url: `https://github.com/${target.owner}/${target.repo}/pull/8000` }]),
     unseal: (target: typeof PUBLIC) => void gh.open.set(`${target.owner}/${target.repo}`, []),
@@ -269,4 +273,36 @@ test("W1-T13169 criterion 5: a landing into the public repository releases as be
   await onMain.land(PUBLIC, [], false);
   assert.equal(asideRow(onMain, landed)?.id_release, "kept_main_holds_path");
   assert.equal(onMain.refSha(landed), sha);
+});
+
+test("W1-T17987: a record that merges while the landing's preflight runs keeps its reservation when that landing refuses it", async (t) => {
+  // W1-T17977 on 2026-12-22: the landing read main at its start, its own pull request merged seven minutes before the
+  // refusal ("passes at origin/main too"), and the release judged the merged record by the main read at the start.
+  const w = world(t);
+  const id = "W1-T95601";
+  const sha = w.anchor(id, await taskFilesLandingBranchAsync(OPS));
+  w.seal(OPS);
+  assert.deepEqual((await w.land(OPS, [input(id)])).waiting, [pathOf(id)]);
+  w.unseal(OPS);
+  w.moveOpsMain();
+  w.red.add(id);
+  let merged = false;
+  w.duringPreflight(() => {
+    if (merged) return;
+    merged = true;
+    // Another clone, so the landing's own origin/main stays where it was until the landing fetches again.
+    const other = join(w.root, "merger");
+    execFileSync("git", ["clone", "--quiet", w.ops.origin.dir, other], { stdio: "pipe" });
+    const git = (...args: string[]) => execFileSync("git", ["-C", other, "-c", `user.name=${GIT_REPO_FIXTURE_IDENTITY.name}`, "-c", `user.email=${GIT_REPO_FIXTURE_IDENTITY.email}`, ...args], { stdio: "pipe" });
+    writeFileSync(join(other, pathOf(id)), shard(id));
+    git("add", "-A");
+    git("commit", "--quiet", "-m", "merge the landing");
+    git("push", "--quiet", "origin", "HEAD:main");
+  });
+  const batch = await w.land(OPS, []);
+  assert.equal(merged, true, "the record merged while the landing was running");
+  assert.deepEqual(batch.setAside.map((r) => r.path), [pathOf(id)]);
+  assert.equal(w.refSha(id), sha, "the merged record keeps its reservation");
+  assert.equal(asideRow(w, id)?.id_release, "kept_filed");
+  assert.deepEqual(w.steps("task_id.reservation_released"), []);
 });
