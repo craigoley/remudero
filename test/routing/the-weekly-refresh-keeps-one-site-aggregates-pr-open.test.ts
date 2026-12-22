@@ -8,6 +8,7 @@ import { parseRefreshSteps, recordFieldTrialsRefresh } from "#src/lib/field-tria
 import { planSiteAggregateRefresh, runSiteAggregateRefresh, runSiteAggregateRefreshMain } from "#src/lib/field-trials-site-aggregates.js";
 import type { GhApiFetcher } from "#src/lib/open-prs-rest.js";
 import { parseAcceptanceBlock } from "#src/lib/review.js";
+import { namesWithheldModel, withheldModelDigest } from "#src/lib/withheld-models.js";
 import { ghStubPath, pathWith } from "#test/helpers/gh-stub.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
@@ -16,6 +17,7 @@ const now = "2026-12-21T04:30:00.000Z";
 const week = "2026-12-21";
 const consent = { by: "owner", at: "2026-11-19T19:24:49.000Z" };
 const callsDerivation = "jq '.lastGood.cohorts | group_by(.dimensions.model) | map({modelId:.[0].dimensions.model, assignments:(map(.assignments)|add), workerCallsOk:(map(.workerCallSuccess)|add), workerCallsFailed:(map(.workerCallFailure)|add), apiCostUsd:(map(.apiCostUsd)|add), subscriptionNotionalUsd:(map(.subscriptionNotionalUsd)|add), servedModelObserved:(map(.servedModelObserved)|add)})' state/benchmark-cohort-index.json; rows with fewer than 100 calls withheld; USD rounded to cents";
+const callsDerivationNow = `${callsDerivation}; a row the site's reader refuses withheld`;
 const mergeDerivation = "Tasks whose first implement run started in the cohort window, across the core, Console and site fleets (scripts/recon-task-merges.mjs over the host ledgers). A task's first build is its first implement run that reached a worker assignment (a run blocked at dispatch before any worker is skipped), and its model is the model selected for that assignment. Merged means a pull request carrying the task (a run-<task>- head branch or a Remudero-Task trailer, scripts/list-merged-task-prs.mjs) merged into main on or after that run began and no later than asOf; hours to merge run from that start to the first such merge. Stepped up means the fleet moved the task to a stronger model at least once. Models with fewer than 20 tasks and risk or fleet cells with fewer than 10 tasks are withheld; hours to merge need 10 merged tasks.";
 const prUrl = "https://github.com/craigoley/remudero-site/pull/17";
 const fleetPath = "data/fleet-activity.json";
@@ -117,7 +119,12 @@ function fixture(t: TestContext) {
   };
   const input = { nowIso: now, snapshotOk: true, checkoutRoot: join(root, "checkouts"), ledgers };
   const paths = { checkoutRoot: input.checkoutRoot, siteLedger: ledgers.site, consoleLedger: ledgers.console };
-  return { root, input, paths, deps, state, requests, write, script, main };
+  /** The other two files already carry this week, so the call reliability file alone decides the outcome. */
+  const othersCurrent = () => {
+    write(fleetPath, { generatedAt: now, weeks: [{ weekStart: "2026-12-14T00:00:00.000Z" }] });
+    write(mergePath, { asOf: now, derivation: mergeDerivation, consent, rows: [], cohortStart: "2026-11-18", cohortEnd: "2026-12-18", settleDays: 3 });
+  };
+  return { root, input, paths, deps, state, requests, write, script, main, othersCurrent };
 }
 
 test("W1-T14538 criterion 1: the recorded derivations preserve consent and the site parser can refuse the pass", async (t) => {
@@ -131,7 +138,7 @@ test("W1-T14538 criterion 1: the recorded derivations preserve consent and the s
   assert.equal(f.state.baseTree, site.git("rev-parse", "HEAD^{tree}"));
   assert.deepEqual(f.state.files.map(file => file.path), [fleetPath, callsPath, mergePath]);
   const calls = JSON.parse(f.state.files[1]!.content);
-  assert.equal(calls.derivation, callsDerivation);
+  assert.equal(calls.derivation, callsDerivationNow);
   assert.deepEqual(calls.consent, consent);
   assert.deepEqual(calls.rows.map((row: { modelId: string }) => row.modelId), ["second", "first"]);
   assert.equal(calls.rows[1].apiCostUsd, 1.23);
@@ -142,10 +149,11 @@ test("W1-T14538 criterion 1: the recorded derivations preserve consent and the s
   assert.equal(merged.cohortEnd, "2026-12-18");
   f.state.open = false;
   f.script("lib/model-call-reliability.ts", `export const parseModelCallReliability = (v) => v.asOf === "${now}" ? null : v;`);
+  f.othersCurrent();
   f.requests.length = 0;
   const result = await runSiteAggregateRefresh(f.input, f.deps);
   assert.equal(result.state, "refused");
-  assert.match(JSON.stringify(result), /model-call-reliability.*parser/);
+  assert.match(JSON.stringify(result), /model-call-reliability: the site refuses every row/);
   assert.ok(f.requests.every(request => request.method === "GET"));
   assert.equal(JSON.parse(readFileSync(join(f.main, callsPath), "utf8")).rows.length, 0);
 });
@@ -217,12 +225,13 @@ test("W1-T14538 criterion 4: consent, parser and GitHub failures reach the refre
     { prepare: () => {
       f.write(callsPath, { asOf: "2026-12-14T04:30:00.000Z", derivation: callsDerivation, consent });
       f.script("lib/model-call-reliability.ts", "export const parseModelCallReliability = () => null;");
-    }, reason: /parser/, state: "refused" },
+    }, reason: /parser|refuses/, state: "refused" },
     { prepare: () => {
       f.script("lib/model-call-reliability.ts", "export const parseModelCallReliability = v => v;");
       f.state.fail = "/pulls";
     }, reason: /GitHub rejected the write/, state: "write-failed" },
   ];
+  f.othersCurrent();
   const steps = parseRefreshSteps(["routing-review=7", "case-files=skipped"], false);
   const ledgerPath = join(f.input.ledgers.core, "ledger.ndjson");
   const refresh = { outDir: f.root, ledgerPath, asOf: now, scriptBlob: "a".repeat(40), steps, snapshotAsOf: now,
@@ -252,6 +261,67 @@ test("W1-T14538 criterion 4: consent, parser and GitHub failures reach the refre
   assert.equal(f.requests.filter(request => request.path.endsWith("/git/refs")).length, 1);
 });
 
+test("W1-T17697 criterion 5: the weekly update leaves out a withheld model and refuses a file that still names one", async (t) => {
+  const f = fixture(t);
+  const withheld = (text: string) => namesWithheldModel(text, [withheldModelDigest("second")]);
+  f.script("scripts/recon-task-merges.mjs", `console.log(JSON.stringify({ asOf: "${now}",
+    tasks: [{ task: "a", firstModel: "second-2026-12" }, { task: "b", firstModel: "first" }, { task: "c", firstModel: null }],
+    sources: process.argv.slice(3).map(arg => ({ label: arg.split("=")[0], files: 1, newestTs: "${now}" })) }));`);
+  const derive = (rows: string) => f.script("lib/model-task-merge-rate.ts", `
+    export const parseModelTaskMergeRate = (v) => v;
+    export function deriveModelTaskMergeRate(recon, prs, options) {
+      return { asOf: recon.asOf, ...options, settleDays: 3, consent: { by: "owner", at: options.consentAt }, rows: ${rows} };
+    }`);
+  derive("recon.tasks.map(task => task.task)");
+  const staged = await runSiteAggregateRefresh(f.input, { ...f.deps, withheld });
+  assert.equal(staged.state, "staged", JSON.stringify(staged));
+  const rowsOf = (path: string) => JSON.parse(f.state.files.find(file => file.path === path)!.content).rows;
+  assert.deepEqual(rowsOf(callsPath).map((row: { modelId: string }) => row.modelId), ["first"]);
+  assert.deepEqual(rowsOf(mergePath), ["b", "c"]);
+  f.state.open = false;
+  f.state.files = [];
+  derive(`["second-large"]`);
+  const refused = await runSiteAggregateRefresh(f.input, { ...f.deps, withheld });
+  assert.deepEqual(refused.state === "staged" && refused.notRefreshed, ["model-task-merge-rate: names a model whose results may not be published yet"]);
+  assert.deepEqual(f.state.files.map(file => file.path), [fleetPath, callsPath], "the file that names the model is never written");
+});
+
+test("W1-T17709 criterion 1: one file the site refuses never holds back the other weekly files, and the refresh row says why", async (t) => {
+  const f = fixture(t);
+  f.write(callsPath, { derivation: callsDerivation });
+  const outcome = await runSiteAggregateRefresh(f.input, f.deps);
+  assert.equal(outcome.state, "staged", JSON.stringify(outcome));
+  assert.deepEqual(f.state.files.map(file => file.path), [fleetPath, mergePath]);
+  assert.deepEqual(outcome.state === "staged" && outcome.notRefreshed, ["model-call-reliability: missing consent stamp"]);
+});
+
+test("W1-T17709 criterion 2: a row the site refuses is left out by itself, with its model and rule in the refresh row", async (t) => {
+  const f = fixture(t);
+  // The live site's own row rules: calls within assignments, no count from 1 to 9.
+  f.script("lib/model-call-reliability.ts", `export const parseModelCallReliability = (v) => v.rows.every(row => row.modelId !== "odd"
+    && row.callsOk + row.callsFailed <= row.assignments && row.servedObserved <= row.assignments
+    && [row.callsOk, row.callsFailed].every(value => value === 0 || value >= 10)) ? v : null;`);
+  const cohort = (model: string, assignments: number, ok: number, failed: number, served = 0) => ({ dimensions: { model, day: "2026-12-20" }, assignments,
+    workerCallSuccess: ok, workerCallFailure: failed, servedModelObserved: served, apiCostUsd: 0, subscriptionNotionalUsd: 0 });
+  writeFileSync(join(f.input.ledgers.core, "benchmark-cohort-index.json"), json({ lastGood: { asOf: now, cohorts: [
+    cohort("good", 400, 300, 20), cohort("few-failures", 300, 200, 4), cohort("over", 150, 160, 0), cohort("served-over", 140, 120, 0, 141), cohort("odd", 110, 110, 0)] } }));
+  const outcome = await runSiteAggregateRefresh(f.input, f.deps);
+  assert.equal(outcome.state, "staged", JSON.stringify(outcome));
+  const calls = JSON.parse(f.state.files.find(file => file.path === callsPath)!.content);
+  assert.deepEqual(calls.rows.map((row: { modelId: string }) => row.modelId), ["good"]);
+  assert.equal(calls.derivation, callsDerivationNow, "the published file says such rows are left out");
+  assert.deepEqual(outcome.state === "staged" && outcome.withheldRows, ["few-failures: a count from 1 to 9", "over: 160 calls exceed 150 assignments",
+    "served-over: 141 served calls exceed 140 assignments", "odd: refused by the site reader"].map(line => `model-call-reliability: ${line}`));
+  // Only the private refresh row names a left-out model: the reason beside a name would publish the count the site hides.
+  for (const text of [f.state.body, ...f.state.files.map(file => file.content)]) {
+    for (const left of ["few-failures", "served-over", "a count from 1 to 9"]) assert.ok(!text.includes(left), `public text names ${left}`);
+  }
+  // Next week's pass accepts the wording it wrote itself.
+  for (const item of f.state.files) writeFileSync(join(f.main, item.path), item.content);
+  f.state.open = false;
+  assert.deepEqual(await runSiteAggregateRefresh(f.input, f.deps), { state: "unchanged", week, reason: "no-changes" });
+});
+
 test("the production site runner and site-token read report a missing write grant and a refusing parser", async (t) => {
   const f = fixture(t);
   const ghLog = join(f.root, "gh.log");
@@ -276,9 +346,13 @@ test("the production site runner and site-token read report a missing write gran
   const ghCalls = readFileSync(ghLog, "utf8");
   assert.match(ghCalls, /^GH_TOKEN=fixture-token api repos\/craigoley\/remudero-site\/pulls\?head=craigoley:site-aggregates-weekly&state=all/m);
   f.script("lib/model-call-reliability.ts", `export const parseModelCallReliability = (v) => v.asOf === "${now}" ? null : v;`);
+  f.othersCurrent();
   const refused = await runSiteAggregateRefresh(f.input, production);
   assert.equal(refused.state, "refused", JSON.stringify(refused));
-  assert.match(JSON.stringify(refused), /model-call-reliability parser: .*site parser refused the artifact/);
+  assert.match(JSON.stringify(refused), /model-call-reliability: the site refuses every row/);
+  f.script("lib/model-call-reliability.ts", "export const parseModelCallReliability = (v) => null;");
+  const unreadable = await runSiteAggregateRefresh(f.input, production);
+  assert.match(JSON.stringify(unreadable), /model-call-reliability parser: .*site parser refused the artifact/);
 });
 
 test("the weekly child entry exits 1 on an invalid invocation and 0 with the outcome line on a valid one", async (t) => {
