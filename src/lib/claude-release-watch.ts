@@ -19,7 +19,7 @@ import { systemClock, type Clock } from "./clock.js";
 import { writeAtomic } from "./fs-race-safe.js";
 import { watchSuccessorModels, type SuccessorAlert, type SuccessorWatchOptions, type SuccessorWatchReading } from "./model-availability.js";
 import { humanGatedFamily } from "./model-gate.js";
-import { claudeModelDisplayName, loadMounts, mountsPath, type CapabilityLadder } from "./mounts.js";
+import { claudeAliasLeadOf, claudeModelDisplayName, loadMounts, mountsPath, type CapabilityLadder } from "./mounts.js";
 
 export const CLAUDE_PRICING_URL = "https://platform.claude.com/docs/en/about-claude/pricing.md";
 export const CLAUDE_LIFECYCLE_URL = "https://platform.claude.com/docs/en/about-claude/model-deprecations.md";
@@ -49,7 +49,7 @@ export type ClaudeReleaseDecision = "trial" | "operator" | "wait";
 export interface ClaudeRelease {
   model: string;
   capability: string;
-  /** The lead of the same family in `claude_candidates`: the model a trial compares with. */
+  /** The model the capability's aliases start at, which a listed release under trial can precede: the model a trial compares with. */
   incumbent: string;
   decision: ClaudeReleaseDecision;
   reason: string;
@@ -154,7 +154,7 @@ function noDearer(price: readonly ClaudePriceTier[], incumbent: readonly ClaudeP
 
 /** Compare the vendor's two tables with the routed candidates. Throws when the pages fail their positive control. */
 export function classifyClaudeReleases(
-  capabilities: Pick<CapabilityLadder, "claudeCandidates">,
+  capabilities: Pick<CapabilityLadder, "claudeCandidates" | "claudeAliasLead">,
   pages: { pricing: string; lifecycle: string },
   today: string,
 ): Pick<ClaudeReleaseReading, "releases" | "retired"> {
@@ -163,7 +163,7 @@ export function classifyClaudeReleases(
   const releases: ClaudeRelease[] = [];
   const retired: RetiredClaudeCandidate[] = [];
   for (const [capability, candidates] of Object.entries(capabilities.claudeCandidates ?? {})) {
-    const incumbent = candidates[0];
+    const incumbent = claudeAliasLeadOf(capabilities as CapabilityLadder, capability);
     const lead = incumbent === undefined ? undefined : familyVersion(incumbent);
     if (incumbent === undefined || lead === undefined) continue;
     const incumbentPrice = prices.get(claudeModelDisplayName(incumbent)!);

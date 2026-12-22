@@ -17,7 +17,7 @@ import {
 import { fixedClock } from "#src/lib/clock.js";
 import type { Config } from "#src/lib/config.js";
 import type { SuccessorAlert } from "#src/lib/model-availability.js";
-import { claudeModelDisplayName, loadMounts, mountsPath } from "#src/lib/mounts.js";
+import { claudeAliasLeadOf, claudeModelDisplayName, loadMounts, mountsPath } from "#src/lib/mounts.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
@@ -62,6 +62,13 @@ test("a Claude successor at the lead's price is cleared for a trial and a dearer
     { model: "claude-opus-6", incumbent: "claude-opus-5-5", capability: "frontier", decision: "trial" },
   ]);
   assert.match(releases[1]!.reason, /claude-sonnet-6 costs \$3 in \/ \$10 out per 1M; claude-sonnet-5-5 costs \$2 in \/ \$10 out per 1M/);
+
+  // The table lists a release under trial ahead of the lead its aliases still start at: the lead is what the release is compared with.
+  const pages = { pricing: pricing("| Claude Opus 6 | $4 / MTok | $5 / MTok | $20 / MTok |"), lifecycle: lifecycle("| claude-opus-6 | Active | N/A | To be announced |") };
+  const listedFirst = (lead: string) => classifyClaudeReleases({ claudeCandidates: { frontier: ["claude-opus-6", "claude-opus-5-5"] }, claudeAliasLead: { frontier: lead } },
+    pages, "2026-12-21").releases.map(({ model, incumbent, decision }) => ({ model, incumbent, decision }));
+  assert.deepEqual(listedFirst("claude-opus-5-5"), [{ model: "claude-opus-6", incumbent: "claude-opus-5-5", decision: "trial" }]);
+  assert.deepEqual(listedFirst("claude-opus-6"), [], "it stops being a release once the aliases start at it");
 });
 
 test("a successor with one dearer tier, or a different number of tiers, is not the same price", () => {
@@ -95,6 +102,13 @@ test("a page whose table moved refuses the reading instead of saying nothing is 
   const pages = { pricing: pricing(), lifecycle: lifecycle() };
   assert.throws(() => classifyClaudeReleases({ claudeCandidates: LEADS }, { ...pages, pricing: "# Pricing\n" }, "2026-12-21"), /pricing page has no row for claude-haiku-5-5/);
   assert.throws(() => classifyClaudeReleases({ claudeCandidates: LEADS }, { ...pages, lifecycle: "## Model status\n" }, "2026-12-21"), /lifecycle page has no row for claude-haiku-5-5/);
+  // A page that keeps a listed newer release but drops the lead the aliases start at is refused too.
+  const newerFirst = { claudeCandidates: { frontier: ["claude-opus-6", "claude-opus-5-5"] }, claudeAliasLead: { frontier: "claude-opus-5-5" } };
+  const both = { pricing: pricing("| Claude Opus 6 | $4 / MTok | $5 / MTok | $20 / MTok |"), lifecycle: lifecycle("| claude-opus-6 | Active | N/A | To be announced |") };
+  const without = (page: string, row: string) => page.split("\n").filter((line) => !line.startsWith(row)).join("\n");
+  assert.equal(classifyClaudeReleases(newerFirst, both, "2026-12-21").releases.length, 1, "the positive control: with both rows the page reads");
+  assert.throws(() => classifyClaudeReleases(newerFirst, { ...both, pricing: without(both.pricing, "| Claude Opus 5.5 |") }, "2026-12-21"), /pricing page has no row for claude-opus-5-5/);
+  assert.throws(() => classifyClaudeReleases(newerFirst, { ...both, lifecycle: without(both.lifecycle, "| claude-opus-5-5 |") }, "2026-12-21"), /lifecycle page has no row for claude-opus-5-5/);
   assert.equal(parseClaudePricing(pages.pricing.replace("Output tokens", "Generated")).size, 0, "a renamed column is not read as a price");
   assert.equal(parseClaudePricing(pages.pricing).has("Opus 9.9"), false, "a later table is not the model table");
   assert.deepEqual(parseClaudeLifecycle("## Model status\n| a | b |\n| - | - |\n| claude-opus-6 | Paused | N/A | N/A |"), []);
@@ -110,7 +124,8 @@ function checkout(t: TestContext): { root: string; stateDir: string } {
 
 /** Both pages for the checkout's real leads, plus one made-up frontier successor at `inputUsd`. */
 function vendorPages(root: string, inputUsd: number): (url: string) => Promise<string> {
-  const leads = Object.values(loadMounts(mountsPath(root)).capabilities!.claudeCandidates!).map((candidates) => candidates[0]!);
+  const ladder = loadMounts(mountsPath(root)).capabilities!;
+  const leads = Object.keys(ladder.claudeCandidates!).map((capability) => claudeAliasLeadOf(ladder, capability)!);
   const row = (name: string, input: number) => `| Claude ${name} | $${input} / MTok | $20 / MTok |`;
   const prices = ["## Model pricing", "| Model | Base input tokens | Output tokens |", "| - | - | - |",
     ...leads.map((id) => row(claudeModelDisplayName(id)!, 4)), row("Opus 998", inputUsd)].join("\n");
