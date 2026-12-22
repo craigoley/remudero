@@ -56,6 +56,7 @@ tiers:
   opus: 3
   claude-opus-5: 4
   claude-opus-5-5: 4
+  claude-opus-5-6: 4
   # THE TOP TIER IS NO LONGER CLAUDE-ONLY. An Architect that exists only while the Claude
   # subscription has headroom is a single point of failure, not a fleet -- so the two Azure
   # deployments the fleet already trusts are rankable here and may hold a top-tier seat when
@@ -90,7 +91,7 @@ efforts:
 #               only route by accident (it silently fell through to "balanced"); here it resolves
 #               by its DECLARED capability instead.
 #   `claude_candidates` — capability -> ordered concrete Claude model ids. Aliases start at the
-#               best entry; an explicit concrete pin starts at its own position and therefore can
+#               `claude_alias_lead` entry; an explicit concrete pin starts at its own position and therefore can
 #               remain in place or move downward during an incident, never silently upgrade.
 #   `codex`   — capability -> effort -> ordered (most-preferred-first) Codex candidate models.
 #               Keyed on (capability, effort) so effort genuinely crosses the provider boundary:
@@ -116,21 +117,28 @@ capabilities:
     # terra answers for a frontier seat under squeeze; luna is a balanced peer of sonnet.
     gpt-5.6-terra: frontier
     gpt-5.6-luna: balanced
+    claude-opus-5-6: frontier
     claude-opus-5-5: frontier
     claude-opus-5: frontier
     claude-opus-4-8: frontier
     claude-opus-4-7: frontier
     claude-opus-4-6: frontier
     claude-opus-4-5-20251101: frontier
+    claude-sonnet-5-6: balanced
     claude-sonnet-5-5: balanced
     claude-sonnet-5: balanced
     claude-sonnet-4-6: balanced
-    claude-sonnet-4-5-20250929: balanced
     claude-haiku-4-5-20251001: economy
   claude_candidates:
     economy:  [claude-haiku-5-5, claude-haiku-4-5-20251001]
-    balanced: [claude-sonnet-5-5, claude-sonnet-5, claude-sonnet-4-6, claude-sonnet-4-5-20250929]
-    frontier: [claude-opus-5-5, claude-opus-5, claude-opus-4-8, claude-opus-4-7, claude-opus-4-6, claude-opus-4-5-20251101]
+    balanced: [claude-sonnet-5-6, claude-sonnet-5-5, claude-sonnet-5, claude-sonnet-4-6]
+    frontier: [claude-opus-5-6, claude-opus-5-5, claude-opus-5, claude-opus-4-8, claude-opus-4-7, claude-opus-4-6, claude-opus-4-5-20251101]
+  # Where the `sonnet` and `opus` aliases start. A model ahead of its lead is served only when a request names its
+  # exact id, as a trial arm does. Promote or roll back a release by changing its one line here.
+  # Sonnet 4.5 left the balanced list on 2026-12-21: Anthropic retired it on 2026-11-30.
+  claude_alias_lead:
+    balanced: claude-sonnet-5-5
+    frontier: claude-opus-5-5
   # gpt-5.5 IS BEING DECOMMISSIONED (operator notice, 2026-09-14), so it is demoted to a TRAILING
   # fallback in every row it appears in rather than deleted: while it still answers it remains a
   # last resort, and once it stops being offered the eligibility filter drops it with no further

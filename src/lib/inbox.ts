@@ -2040,6 +2040,7 @@ export function inboxDraftExampleFragmentYaml(): string {
     '      proof: "unit test: NEW-1 criterion 1: an empty input is rejected, not a TypeError"',
     '    - claim: "invariant:a-valid-input-parses-as-before — every non-empty input parses as before"',
     '      proof: "unit test: NEW-1 criterion 2: a non-empty input parses as before"',
+    "      kind: guard",
     '  origin: "architect"',
   ].join("\n");
 }
@@ -2126,7 +2127,10 @@ export function inboxDraftPrompt(proposal: Proposal, currentPlanText: DraftPlan,
     "read the ledger, and gets only the rows named there. `run_ids: [<run or task id>]` selects the rows that name an id instead.",
     "Every files: path must exist in this checkout or origin/main: confirm with Glob before listing it.",
     "A new file is either test/<folder>/<task-title-slug>.test.ts, where <folder> is the folder placeTest computes from the src modules in files: (see `rmd test-place`; never directly under test/), or declared in design on its own CREATES: <path> line.",
-    "A CREATES path is new-file scope only, never the call site of a call-site proof. Every proof must fail on main.",
+    "A CREATES path is new-file scope only, never the call site of a call-site proof. Every proof must fail on main, except a `kind: guard` criterion's.",
+    "A criterion that says something main ALREADY does still holds after the change MUST carry `kind: guard`: every such `invariant:` claim, and any",
+    "other claim of that sort (\"still refuses X\", \"never writes Y\", \"parses as before\"). Behaviour the task creates is never a guard, whatever its label,",
+    "and at least one criterion of a task that changes source must not be a guard.",
     "Title every `unit test:` proof `NEW-<n> criterion <k>: <what it proves>` (n: the task's placeholder, k: the criterion's position), invariant and kind: guard criteria included: a title an existing test already carries passes on main, and the draft is refused.",
     'Every acceptance `proof:` value MUST be double-quoted (for example, `proof: "grep: symbol in src/file.ts"`): a proof contains a colon and unquoted YAML is invalid.',
     "RAW YAML ONLY between the FRAGMENT markers — do NOT wrap it in a markdown code fence",
@@ -2343,7 +2347,8 @@ export const INBOX_DRAFT_FRAGMENT_SCHEMA = {
       acceptance: {
         type: "array",
         minItems: 1,
-        items: { type: "object", required: ["claim", "proof"], properties: { claim: { type: "string", minLength: 1 }, proof: { type: "string", minLength: 1 } } },
+        items: { type: "object", required: ["claim", "proof"], properties: { claim: { type: "string", minLength: 1 }, proof: { type: "string", minLength: 1 },
+          kind: { enum: ["guard"] } } },
       },
       origin: { type: "string", minLength: 1 },
       design: { type: "string", minLength: 1 },
@@ -2393,6 +2398,7 @@ export function validateDraftFragmentData(data: unknown): string[] {
       t.acceptance.forEach((c, j) => {
         const rec = typeof c === "object" && c !== null ? (c as Record<string, unknown>) : undefined;
         if (!rec || !isNonEmptyString(rec.claim) || !isNonEmptyString(rec.proof)) errors.push(`${at}.acceptance[${j}] must carry a non-empty string claim and proof`);
+        else if (rec.kind !== undefined && rec.kind !== "guard") errors.push(`${at}.acceptance[${j}].kind must be "guard" or absent`);
       });
     }
   });
