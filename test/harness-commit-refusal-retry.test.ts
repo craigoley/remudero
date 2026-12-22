@@ -3,7 +3,7 @@ import { test } from "node:test";
 
 import { runDaemon } from "../src/lib/daemon.js";
 import { DECISION_RELEVANT_LEDGER_STEPS } from "../src/lib/ledger.js";
-import { latestIndependentFailureBlock } from "../src/lib/status.js";
+import { independentFailureLatch, latestIndependentFailureBlock } from "../src/lib/status.js";
 import type { Plan, Task } from "../src/lib/plan.js";
 import {
   createHarnessCommitRefusalRecorder,
@@ -200,6 +200,27 @@ test("W1-T17841: a refusal stops blocking its task once a later run has ended", 
     "the old refusal does not stop the environmental block from ending after its wait");
 });
 
+test("W1-T17841: a later run clears the refusal however it ended, even after a refused commit of its own", () => {
+  const refusedCommit = at(2, { step: "implement.harness_commit_refused", run_id: "later" });
+  const refusedVerdict = at(3, { step: "verdict", verdict: "no_pr", terminal_class: "harness_commit_refused", run_id: "later" });
+  const verdict = (name: string) => at(3, { step: "verdict", verdict: name, run_id: "later" });
+  const block = (name: string) => at(3, { step: "dispatch.blocked_independent", verdict: name, run_id: "later" });
+  const after = (...rows: Record<string, unknown>[]) => independentFailureLatch(
+    [...refusedRun(0, "refused"), at(1, { step: "run.start", run_id: "later" }), ...rows], TASK_ID, undefined, hoursOn(4)).blocked;
+
+  assert.equal(after(refusedCommit, verdict("handed_off")), false, "it asked for the missing subject, committed and handed off");
+  assert.equal(after(refusedCommit, verdict("failed")), false);
+  assert.equal(after(refusedCommit, verdict("no_pr")), false, "a verdict that does not say refused is another ending");
+  assert.equal(after(refusedCommit, verdict("handed_off"), refusedCommit), false, "a late row of an ended run changes nothing");
+  assert.equal(after(refusedCommit, refusedVerdict), true, "it ended as refused");
+  assert.equal(after(refusedCommit, block("no_pr")), true, "with no verdict, the refused commit explains the block");
+
+  // A run that a stopped daemon left with a block row and no verdict ended too, so only its own block remains.
+  const blocked = [...refusedRun(0, "refused"), at(1, { step: "run.start", run_id: "later" }), block("blocked_containment")];
+  assert.equal(latestIndependentFailureBlock(blocked, TASK_ID, undefined, hoursOn(3.5)), true);
+  assert.equal(latestIndependentFailureBlock(blocked, TASK_ID, undefined, hoursOn(12)), false);
+});
+
 test("W1-T17841: a run the released block allowed clears the refusal even when a restart kills it", () => {
   const killed = (released: boolean) => [
     ...refusedRun(0, "refused"),
@@ -214,12 +235,18 @@ test("W1-T17841: a run the released block allowed clears the refusal even when a
 test("W1-T17841: a refusal with no later run still blocks, and a second refusal is not retried at once", () => {
   assert.equal(latestIndependentFailureBlock(refusedRun(0, "refused"), TASK_ID, undefined, hoursOn(48)), true,
     "time alone does not release a refusal");
-  const unnamed = [...refusedRun(0, "refused"), at(1, { step: "verdict", verdict: "failed" })];
-  assert.equal(latestIndependentFailureBlock(unnamed, TASK_ID, undefined, hoursOn(48)), true,
-    "a verdict that names no run does not show that a later run ended");
-  const repeated = [...refusedRun(0, "refused"), at(1, { step: "verdict", verdict: "failed", run_id: "refused" })];
-  assert.equal(latestIndependentFailureBlock(repeated, TASK_ID, undefined, hoursOn(48)), true,
-    "nor does a second verdict of the refused run itself");
+  // A re-offer that a restart kills follows each row, so only the refusal itself can still hold the task.
+  const unjudged = at(5, { step: "run.start", run_id: "killed" });
+  const heldAfter = (...rows: Record<string, unknown>[]) =>
+    latestIndependentFailureBlock([...rows, unjudged], TASK_ID, undefined, hoursOn(48));
+  const failed = (runId?: string) => at(1, { step: "verdict", verdict: "failed", ...(runId === undefined ? {} : { run_id: runId }) });
+  assert.equal(heldAfter(...refusedRun(0, "refused"), failed()), true, "a verdict that names no run does not show that a later run ended");
+  assert.equal(heldAfter(...refusedRun(0, "refused"), failed("refused")), true, "nor does a second verdict of the refused run itself");
+  assert.equal(heldAfter(...refusedRun(0, "refused"), failed("unstarted")), true, "nor does a run that never started");
+  assert.equal(heldAfter(at(-2, { step: "run.start", run_id: "first" }), ...refusedRun(0, "refused"), failed("first")), true,
+    "nor does a run that started before the refusal");
+  assert.equal(heldAfter(...refusedRun(0, "refused"), at(1, { step: "run.start", run_id: "later" }), failed("later")), false,
+    "a later run that ended does");
   const marker = (runId: string) => at(1, { step: "dispatch.harness_commit_retry", original_run_id: runId, original_verdict: "no_pr",
     original_refusal: "harness_commit_refused", harness_commit_refused: true });
   const twice = [...refusedRun(0, "refused"), marker("refused"), ...refusedRun(2, "retry"), marker("retry")];

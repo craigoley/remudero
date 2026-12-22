@@ -3672,6 +3672,14 @@ export function independentFailureLatch(
   // W1-T17841: the run whose refusal still blocks. A later run that ends another way clears it, and so does
   // the start of a run that the released latch allowed. A re-offer's start alone does not: it is spent, not judged.
   let harnessRefusalRun: string | undefined;
+  const startedSinceRefusal = new Set<string>();
+  const refusedBy = (runId: string): void => {
+    harnessRefusalRun = runId;
+    startedSinceRefusal.clear();
+  };
+  const endedAnotherWay = (runId: unknown): void => {
+    if (typeof runId === "string" && startedSinceRefusal.has(runId)) harnessRefusalRun = undefined;
+  };
   let retryPending = false;
   let retrySpent = false;
   const harnessRefusalRuns = new Set<string>();
@@ -3711,11 +3719,12 @@ export function independentFailureLatch(
       if (retryPending) retrySpent = true;
       retryPending = false;
       if (harnessRefusalRun !== undefined && releasedRuns.has(harnessRefusalRun)) harnessRefusalRun = undefined;
+      if (typeof line.run_id === "string") startedSinceRefusal.add(line.run_id);
       last = "run";
     } else if (line.step === "implement.harness_commit_refused") {
       harnessRefusalRuns.add(typeof line.run_id === "string" ? line.run_id : "");
     } else if (line.step === "verdict" && line.verdict === "no_pr" && line.terminal_class === "harness_commit_refused") {
-      harnessRefusalRun = typeof line.run_id === "string" ? line.run_id : "";
+      refusedBy(typeof line.run_id === "string" ? line.run_id : "");
       if (typeof line.run_id === "string") harnessRefusalRuns.add(line.run_id);
       last = "blocked";
       // A daemon that stops before it writes the block row leaves this verdict as the only record, so it latches too.
@@ -3726,16 +3735,20 @@ export function independentFailureLatch(
         failureLatch = { runId: line.run_id, ts: line.ts, ms: refusedMs, verdict: line.verdict };
       }
     } else if (line.step === "verdict") {
-      // Only a row that names its run can show that a LATER run ended.
-      if (typeof line.run_id === "string" && !harnessRefusalRuns.has(line.run_id)) harnessRefusalRun = undefined;
+      // A run can recover from a refused commit: the harness asks for the missing subject and commits. A run that ends as
+      // refused says so in its verdict (above), so any other verdict means the refusal inside that run did not stand.
+      if (typeof line.run_id === "string" && startedSinceRefusal.has(line.run_id)) harnessRefusalRuns.delete(line.run_id);
+      endedAnotherWay(line.run_id);
     } else if (line.step === "dispatch.blocked_independent") {
       const runId = typeof line.run_id === "string" ? line.run_id : "";
       const exactHarnessRefusal =
         line.verdict === "no_pr" &&
         (line.terminal_class === "harness_commit_refused" || harnessRefusalRuns.has(runId));
       if (exactHarnessRefusal) {
-        harnessRefusalRun = runId;
+        refusedBy(runId);
         if (runId) harnessRefusalRuns.add(runId);
+      } else {
+        endedAnotherWay(runId);
       }
       last =
         line.verdict === "blocked_illformed"
