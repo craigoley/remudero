@@ -15,6 +15,10 @@
  * so its samples stay bounded and no walk returns. That goes on inside a stall, which can outlast the period: only a
  * single native call that holds the main thread delays it, as it delays every inspector command. Nothing reads it.
  *
+ * A STUCK SAMPLER IS LET GO (W1-T17892): V8's sampler thread can find a sample ordered after a code event it never got.
+ * It then spins on that sample, a whole core, and every later profile is empty. It ends only when no profile is open,
+ * so a stall whose last chunk came back without one sample closes the held profile too. The next stall opens both anew.
+ *
  * THE BOUND IS DERIVED, NOT PICKED ({@link loopStallBoundMs}): the daemon's interval plus a quantile of the
  * lags it has observed in this process. Before the daemon's first tick there is no bound and no watchdog.
  * MEMORY STAYS BOUNDED: a stall that never ends is profiled in chunks one bound long. W1-T9361: each chunk is
@@ -413,6 +417,7 @@ let enabled = false;
 let busy = false;
 let stall;
 let held = 0;
+let holding = false;
 let heldAt = 0;
 let lastBeat = Atomics.load(shared, ${BEAT});
 let lastChangeAt = performance.now();
@@ -450,13 +455,22 @@ const post = (method, params) => new Promise((resolve, reject) =>
   session.post(method, params || {}, (error, result) => (error ? reject(error) : resolve(result))));
 const run = (step) => { busy = true; step().then(() => { busy = false; }, fail); };
 // W1-T17770: Profiler.start opens only one profile per session, so the held one is a console profile of the same session.
-const hold = async () => {
-  const title = (n) => "'rmd-loop-stall-held-" + n + "'";
-  const close = held > 0 ? "console.profileEnd(" + title(held) + ");" : "";
-  held += 1;
-  const { exceptionDetails } = await post("Runtime.evaluate", { expression: "console.profile(" + title(held) + ");" + close });
+const title = (n) => "'rmd-loop-stall-held-" + n + "'";
+const evaluate = async (expression) => {
+  const { exceptionDetails } = await post("Runtime.evaluate", { expression });
   if (exceptionDetails) throw new Error("held profile: " + exceptionDetails.text);
+};
+const hold = async () => {
+  const close = holding ? "console.profileEnd(" + title(held) + ");" : "";
+  held += 1;
+  await evaluate("console.profile(" + title(held) + ");" + close);
+  holding = true;
   heldAt = performance.now();
+};
+// W1-T17892: called with no stall profile open, so this closes the last one and V8 ends its sampler thread.
+const letGo = async () => {
+  holding = false;
+  await evaluate("console.profileEnd(" + title(held) + ");");
 };
 const begin = async (beat, now) => {
   stall = { beat, startedAt: lastChangeAt, chunkAt: now, fold: undefined, unprofiledMs: 0 };
@@ -464,8 +478,8 @@ const begin = async (beat, now) => {
     await post("Profiler.enable");
     await post("Profiler.setSamplingInterval", { interval: ${SAMPLING_INTERVAL_US} });
     enabled = true;
-    await hold();
   }
+  if (!holding) await hold();
   await post("Profiler.start");
   stall.unprofiledMs = performance.now() - stall.startedAt;
 };
@@ -481,10 +495,13 @@ const finish = async (recoveredAt) => {
   const { profile } = await post("Profiler.stop");
   const done = stall;
   stall = undefined;
+  // A chunk shorter than one interval may hold no sample from a healthy sampler, so it says nothing.
+  const stuck = (profile.samples || []).length === 0 && profile.endTime - profile.startTime >= ${SAMPLING_INTERVAL_US};
   parentPort.postMessage({ kind: "profile", beat: done.beat, recoveredAtMs: Math.round(performance.timeOrigin + recoveredAt),
     silent_ms: Math.round(recoveredAt - done.startedAt),
     unprofiled_ms: Math.round(done.unprofiledMs), fold: foldStallChunk(done.fold, profile, forwarding, sourceOf),
-    bundle_unreadable: bundleUnreadable });
+    bundle_unreadable: bundleUnreadable, ...(stuck ? { sampler_reset: true } : {}) });
+  if (stuck) await letGo();
 };
 const tick = () => {
   timer = setTimeout(tick, Math.max(1, Atomics.load(shared, ${PERIOD})));
@@ -495,7 +512,7 @@ const tick = () => {
     lastBeat = beat;
     lastChangeAt = now;
     if (stall) run(() => finish(now));
-    else if (held > 0 && now - heldAt >= heldMs) run(hold);
+    else if (holding && now - heldAt >= heldMs) run(hold);
     return;
   }
   const bound = Atomics.load(shared, ${BOUND});
@@ -558,6 +575,8 @@ interface ProfileMessage {
   fold: StallFold;
   /** Why the bundle these frames ran in could not be read, so they carry no {@link StallFrameRef.module}. */
   bundle_unreadable?: string;
+  /** W1-T17892: the sampler returned no sample for a whole chunk, so every profile was closed to end its thread. */
+  sampler_reset?: true;
 }
 type WatchdogMessage = { kind: "ready" } | { kind: "failed"; reason: string } | ProfileMessage;
 
@@ -630,6 +649,7 @@ export function startLoopStallProfiler(options: LoopStallProfilerOptions = {}): 
       bound_ms: Atomics.load(shared, BOUND),
       unprofiled_ms: message.unprofiled_ms,
       ...(message.bundle_unreadable === undefined ? {} : { bundle_unreadable: message.bundle_unreadable }),
+      ...(message.sampler_reset === undefined ? {} : { sampler_reset: true }),
       ...summary,
     }, closing?.recoveredAtMs ?? message.recoveredAtMs);
   };

@@ -88,10 +88,11 @@ function headline(source: string, text: string): string {
   return `${source}: ${text}`.replace(/["\\\s]+/g, " ").trim().slice(0, HEADLINE_CHARS);
 }
 
-function readJson<T>(path: string): T | undefined {
+function readJson<T>(path: string, requireReadable = false): T | undefined {
   try {
     return JSON.parse(readFileSync(path, "utf8")) as T;
-  } catch {
+  } catch (error) {
+    if (requireReadable && (error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     return undefined; // absent; a torn write cannot exist (every write is a rename)
   }
 }
@@ -132,8 +133,8 @@ interface Delivered {
   detail?: string;
 }
 
-function delivered(stateDir: string, e: Pick<Escalation, "taskId" | "summary">): Delivered {
-  return readJson<Delivered>(join(escalationSpoolDir(stateDir), DELIVERED_DIRNAME, `${escalationSpoolKey(e)}.json`)) ?? {};
+function delivered(stateDir: string, e: Pick<Escalation, "taskId" | "summary">, requireReadable = false): Delivered {
+  return readJson<Delivered>(join(escalationSpoolDir(stateDir), DELIVERED_DIRNAME, `${escalationSpoolKey(e)}.json`), requireReadable) ?? {};
 }
 
 /** The issue the daemon opened for this condition, once it has: `""` while it is still spooled. */
@@ -160,10 +161,19 @@ export function spoolEscalation(stateDir: string, e: Escalation, meta: SpoolMeta
  */
 export function spoolingStarvationAlert(meta: Omit<SpoolMeta, "directError">): (root: string, e: Escalation) => void {
   return (root, e) => {
-    const stateDir = join(root, "state");
-    if (!existsSync(stateDir)) throw Object.assign(new Error(`ENOENT: ${stateDir}`), { code: "ENOENT" });
-    spoolEscalation(stateDir, e, meta);
+    spoolEscalation(starvationStateDir(root), e, meta);
   };
+}
+
+export function spoolingStarvationClear(meta: Omit<SpoolMeta, "directError">):
+  (root: string, e: Pick<Escalation, "taskId" | "summary">, comment: string) => void {
+  return (root, e, comment) => withdrawSpooledEscalation(starvationStateDir(root), e, comment, meta);
+}
+
+function starvationStateDir(root: string): string {
+  const stateDir = join(root, "state");
+  if (!existsSync(stateDir)) throw Object.assign(new Error(`ENOENT: ${stateDir}`), { code: "ENOENT" });
+  return stateDir;
 }
 
 /**
@@ -185,6 +195,10 @@ export function recordHostDeliveredEscalation(stateDir: string, e: Escalation, u
 /** Queue a close or a comment on an issue the host cannot reach. A close also drops any still-spooled
  *  observation of that issue's condition: posted after the close, it would only reopen it. */
 export function spoolIssueAction(stateDir: string, action: { kind: SpoolActionKind; url: string; body: string; key?: string }, meta: SpoolMeta): void {
+  const { key: given, ...rest } = action;
+  const key = given ?? actionKey(action.kind, action.url, action.body);
+  // Keep the delivered URL available for retry until the close is durable.
+  upsert(stateDir, { ...base(key, meta, `${action.kind} ${action.url}`), ...rest }, "HOST-ESCALATION");
   const dir = escalationSpoolDir(stateDir);
   if (action.kind === "close") {
     for (const name of deliveredNamesFor(dir, action.url)) {
@@ -193,9 +207,6 @@ export function spoolIssueAction(stateDir: string, action: { kind: SpoolActionKi
       ledger(stateDir, "HOST-ESCALATION", HOST_ESCALATION_STEPS.withdrawn, { key: name.replace(/\.json$/, ""), closed: action.url });
     }
   }
-  const { key: given, ...rest } = action;
-  const key = given ?? actionKey(action.kind, action.url, action.body);
-  upsert(stateDir, { ...base(key, meta, `${action.kind} ${action.url}`), ...rest }, "HOST-ESCALATION");
 }
 
 /**
@@ -221,11 +232,11 @@ export function withdrawSpooledIssueAction(stateDir: string, key: string): void 
 export function withdrawSpooledEscalation(stateDir: string, e: Pick<Escalation, "taskId" | "summary">, comment: string, meta: SpoolMeta): void {
   const key = escalationSpoolKey(e);
   const pending = join(escalationSpoolDir(stateDir), `${key}.json`);
-  if (readJson(pending)) {
+  if (readJson(pending, true)) {
     rmSync(pending, { force: true });
     ledger(stateDir, e.taskId, HOST_ESCALATION_STEPS.withdrawn, { key });
   }
-  const url = deliveredEscalationUrl(stateDir, e);
+  const url = delivered(stateDir, e, true).url;
   if (url) spoolIssueAction(stateDir, { kind: "close", url, body: comment }, meta);
 }
 
