@@ -38684,9 +38684,9 @@ async function adoptPostedReview(pr: OpenPrView, mode: ReviewDispatchMode, hostG
     if (record === undefined) {
       unadoptedPostedReviews.set(memoryKey, postedReviewReading(pr));
       if (rejection !== undefined && !lines.some((row) => row.step === "sweep.review_evidence_recovery_failed" &&
-          row.pr_url === pr.prUrl && row.head_sha === pr.headSha && row.reason === rejection)) {
+          row.pr_number === pr.prNumber && row.head_sha === pr.headSha && row.reason === rejection)) {
         appendLine(deps.ledgerPath, { run_id: deps.runId, task_id: reviewOutcomeTaskIdFor(pr), step: "sweep.review_evidence_recovery_failed",
-          outcome: "rejected", pr_number: pr.prNumber, pr_url: pr.prUrl, head_sha: pr.headSha, reason: rejection });
+          outcome: "rejected", pr_number: pr.prNumber, head_sha: pr.headSha, reason: rejection });
       }
       return undefined;
     }

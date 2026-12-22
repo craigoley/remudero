@@ -54,7 +54,7 @@ function fixture(t: TestContext, reader: SweepDeps["readReviewEvidenceRecord"] =
     postReview: (pr) => { reviewed.push(pr.prNumber); }, arm: () => "armed", close: () => assert.fail("unexpected close"),
     dispatchFix: () => assert.fail("unexpected fix"), escalate: () => assert.fail("unexpected escalation"),
   };
-  const rows = (step: string) => readLedgerLines(ledgerPath).filter((row) => row.step === step && row.pr_url === PR);
+  const rows = (step: string) => readLedgerLines(ledgerPath).filter((row) => row.step === step && (row.pr_url === PR || row.pr_number === 42));
   return { deps, reviewed, rows };
 }
 
