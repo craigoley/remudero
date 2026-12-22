@@ -77,7 +77,10 @@ export function decide({ repo, base = "main", run = spawnSync }) {
     git("fetch", "--quiet", "--no-tags", "--depth=1", "--filter=blob:none", "origin", from, taken, previous);
 
     // A conflict exits 1 and throws; a hand edit inside the merge gives another tree.
-    const merged = git("merge-tree", "--write-tree", `--merge-base=${from}`, previous, taken).split("\n", 1)[0];
+    // `merge-tree --merge-base` needs git 2.40 and the fleet's reviewers run 2.39, so each side becomes a commit on `from`.
+    const onFrom = (sha) => git("-c", "user.name=refresh-short-run", "-c", "user.email=refresh-short-run@example.invalid",
+      "commit-tree", `${sha}^{tree}`, "-p", from, "-m", "one side of the merge").trim();
+    const merged = git("merge-tree", "--write-tree", onFrom(previous), onFrom(taken)).split("\n", 1)[0];
     if (merged !== git("rev-parse", `${head}^{tree}`).trim()) return full("the head differs from the automatic merge, so it holds an edit of its own");
 
     // Up to the main this run tests against, which may be newer than the one the branch took in.
