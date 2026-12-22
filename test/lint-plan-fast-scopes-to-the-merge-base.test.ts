@@ -142,7 +142,7 @@ const invariantRecord = (id: string, note: string, design?: string): string =>
     `  note: "${note}"`,
     ...(design === undefined ? [] : [`  design: ${JSON.stringify(design)}`]),
     "  acceptance:",
-    '    - claim: "invariant:keep-a — a stays"', '      proof: "unit test: test/w1-t11746-fixture.test.ts"',
+    '    - claim: "invariant:keep-a — a stays"', '      proof: "unit test: test/w1-t11746-fixture.test.ts"', "      kind: guard",
     "",
   ].join("\n");
 

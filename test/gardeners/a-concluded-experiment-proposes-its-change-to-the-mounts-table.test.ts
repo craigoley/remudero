@@ -50,7 +50,7 @@ import {
   type MountHeadroomCell,
   type RandomisedMountRecommendation,
 } from "#src/lib/mount-recommender.js";
-import { loadMounts, mountsPath } from "#src/lib/mounts.js";
+import { loadMounts, mountsPath, resolveClaudeModelAlias } from "#src/lib/mounts.js";
 import { parseAcceptanceBlock, parseWhitelistedProof } from "#src/lib/review.js";
 import { recordRoutingExperimentResults, type RoutingExperimentResult } from "#src/lib/routing-experiment-result.js";
 import { experimentArmForTask, routingExperimentFor, ROUTING_EXPERIMENTS, type RoutingExperiment } from "#src/lib/routing-experiments.js";
@@ -449,7 +449,7 @@ test("W1-T12143 criterion 2: on the production mounts table every covered row is
   const realText = readFileSync(realPath, "utf8");
   const real = loadMounts(realPath);
   // The same arms and cell, the treatments set to whatever the production table serves first today.
-  const experiment = { ...small("sol62-vs-sonnet55"), claudeModel: exact(real.capabilities!.claudeCandidates!.balanced![0]!),
+  const experiment = { ...small("sol62-vs-sonnet55"), claudeModel: exact(resolveClaudeModelAlias("sonnet", real.capabilities)),
     codexModel: exact(real.capabilities!.codex.balanced!.high![0]!) };
   writeFileSync(join(h.root, MOUNTS), realText);
   const [rec] = randomisedMountRecommendations(h.evidence(), real, [experiment], HOST).recommendations;

@@ -87,9 +87,9 @@ test("W1-T12833 criterion 1: the shared writer lints with the changed-task optio
 
 test("W1-T12833 criterion 2: a spec's required invariants field renders one design line and one mapped claim per slug, or the one reason", () => {
   const kept = { slug: "old-rows-still-read", statement: "a row written before the change is still read.",
-    claim: "a row in the old shape reads to the same value as before", proof: "unit test: W1-T998330: an old row still reads" };
+    claim: "a row in the old shape reads to the same value as before", proof: "unit test: W1-T998330: an old row still reads", guard: true };
   const other = { slug: "unknown-rows-are-kept", statement: "a row of an unknown shape is kept, not dropped.",
-    claim: "a row of an unknown shape is still returned", proof: "unit test: W1-T998330: an unknown row is kept" };
+    claim: "a row of an unknown shape is still returned", proof: "unit test: W1-T998330: an unknown row is kept", guard: true };
   const one = renderMachineShard({ ...SPEC, design: "Widen the reader.", invariants: { declared: [kept] } });
   const task = loadPlanFromYaml(one.text, "W1-T998330.yaml").tasks[0]!;
   assert.equal(task.design, "Widen the reader.\nINVARIANT old-rows-still-read: a row written before the change is still read.");
