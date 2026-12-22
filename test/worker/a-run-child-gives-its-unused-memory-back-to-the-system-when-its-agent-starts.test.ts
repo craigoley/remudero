@@ -33,7 +33,7 @@ async function startAgent(root: string, order: string[]): Promise<void> {
     cwd: root, permissionMode: "bypassPermissions", settingsFile: join(REPO_ROOT, "settings/worker.json"),
     config: { root, claudeBin: "/bin/bash" }, model: "haiku", effort: "low", tools: ["Read"], workerClass: "review",
     prompt: "wait", taskId: "T-HEAP", admitWorkerMemory: async () => ({ kind: "admitted", tier: "fits", waitedMs: 0, attempts: 1 }),
-    mountProvider: "claude", keychain: { platform: "linux", readCredentialFile: () => CREDENTIAL },
+    claudeExecutable: { cache: { resolved: "/bin/bash" } }, mountProvider: "claude", keychain: { platform: "linux", readCredentialFile: () => CREDENTIAL },
     queryFn: (() => { order.push("agent"); throw new Error("the agent started"); }) as never,
   }), /the agent started/);
 }
