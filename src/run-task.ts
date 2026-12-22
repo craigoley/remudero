@@ -1296,7 +1296,7 @@ import { type ReviewReplayInput } from "./lib/review-outcome-class.js";
 import { refreshReviewReplaySample, reviewReplayGardenSpec } from "./lib/review-replay-sample.js";
 import { feedbackLineagePayload, feedbackLineageSnapshot, observeFeedbackInputs, observeFeedbackPublication, type AdmissionObserver, type FeedbackAdmissionContext } from "./lib/contributor-admission.js";
 import { envelope as feedbackLineageEnvelope } from "./lib/untrusted-envelope.js";
-import { observeContributorAdmission, readHeadShaRestAsync } from "./lib/arm-auto-merge.js";
+import { ARM_NOT_WITHDRAWN, armMayStillStand, observeContributorAdmission, readHeadShaRestAsync, type UnreviewedArmWithdrawal } from "./lib/arm-auto-merge.js";
 import { observeAdmissionDisposition } from "./lib/action-executor.js";
 import {
   VERIFY_HUMAN_JUDGED_STEP,
@@ -2757,6 +2757,7 @@ export function buildSweepEffects(
   | "disarmAutoMerge"
   | "stackPrerequisite"
   | "withdrawStackAutoMerge"
+  | "withdrawUnreviewedAutoMerge"
   | "requeueCheck"
   | "escalateCancelledCheck"
   | "escalateInfrastructureCheck"
@@ -5436,6 +5437,7 @@ function ownerRepoFromPrUrl(prUrl: string): { owner: string; repo: string } | un
  */
 export async function updateBranchViaGh(
   pr: ArmedStalledPr, record?: BranchUpdateRecorder, onFailure?: (error: string) => void,
+  withdrawArm?: () => Promise<UnreviewedArmWithdrawal>, // W1-T17999: the sweep's, asked once no live review holds the head
 ): Promise<UpdateBranchOutcome> {
   assertLiveWriteAllowed("gh-pr-merge", `requesting the update-branch REST endpoint on ${pr.prUrl}`);
   const ownerRepo = ownerRepoFromPrUrl(pr.prUrl);
@@ -5445,14 +5447,20 @@ export async function updateBranchViaGh(
   // W1-T15389: a live review of this head would be voided by the merge commit; wait for its verdict, no GitHub call.
   if (headWriteHeldByReview({ headSha: pr.headSha }, { via: fields.via, record,
     fields: { repo: fields.repo, pr_number: pr.prNumber, pr_url: pr.prUrl } })) return UPDATE_BRANCH_HELD_BY_REVIEW;
+  const arm = await withdrawArm?.();
+  if (arm !== undefined && armMayStillStand(arm)) {
+    recordBranchUpdate({ ...fields, outcome: "error", error: ARM_NOT_WITHDRAWN, arm }, record);
+    onFailure?.(ARM_NOT_WITHDRAWN);
+    return "error";
+  }
   try {
     await ghTextAsync(ghUpdateBranchArgv(ownerRepo.owner, ownerRepo.repo, pr.prNumber, pr.headSha));
-    recordBranchUpdate({ ...fields, outcome: "updated" }, record);
+    recordBranchUpdate({ ...fields, outcome: "updated", arm }, record);
     return "updated";
   } catch (e) {
     const msg = String((e as { stderr?: unknown })?.stderr ?? (e as Error)?.message ?? e);
     const outcome = classifyUpdateBranchFailure(msg);
-    recordBranchUpdate({ ...fields, outcome, error: msg }, record);
+    recordBranchUpdate({ ...fields, outcome, error: msg, arm }, record);
     onFailure?.(msg);
     return outcome;
   }

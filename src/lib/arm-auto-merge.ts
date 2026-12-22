@@ -59,7 +59,7 @@ import {
   type PlanMergeSafetyReadings,
 } from "./plan-pr-merge-safety.js";
 import { WRITE_ONLY_LEDGER_BASELINE } from "./baseline-self-serve.js";
-import { readLedgerLines } from "./status.js";
+import { readLedgerLines, readRequiredStatusCheckContextsAsync } from "./status.js";
 import { appendLedger } from "./ledger.js";
 import {
   SHARED_COMMITS_DETAIL_PREFIX,
@@ -103,6 +103,7 @@ import {
 import {
   automergeHoldFromLedger,
   planFilingFromChangedFiles,
+  REVIEW_CONTEXT,
   taskHoldRefusal,
   type TaskHoldReading,
   cappedOverrideFromLedger,
@@ -440,7 +441,8 @@ export function ghUpdateBranch(
 }
 
 function* updateBranchSteps(owner: string, repo: string, prNumber: number, exec: RestReader, record?: BranchUpdateRecorder,
-  ownReviewRunIds?: readonly string[], expectedHeadSha?: string): Steps<{ ok: boolean; error?: string; heldByReview?: true }> {
+  ownReviewRunIds?: readonly string[], expectedHeadSha?: string,
+  withdrawArm?: () => Promise<UnreviewedArmWithdrawal>): Steps<{ ok: boolean; error?: string; heldByReview?: true }> {
   assertLiveWriteAllowed("gh-pr-update-branch", `updating the base of ${owner}/${repo}#${prNumber}`);
   const fields = { repo: `${owner}/${repo}`, prNumber, via: "arm-direct-merge-preflight",
     ...(expectedHeadSha ? { expectedHeadSha } : {}) };
@@ -448,13 +450,18 @@ function* updateBranchSteps(owner: string, repo: string, prNumber: number, exec:
   const held = headWriteHeldByReview({ owner, repo, prNumber }, { via: fields.via, record, fields: { repo: fields.repo, pr_number: prNumber },
     ...(ownReviewRunIds === undefined ? {} : { ownReviewRunIds }) });
   if (held) return { ok: false, heldByReview: true, error: headWriteHoldMessage(held) };
+  const arm = withdrawArm === undefined ? undefined : yield* step(withdrawArm);
+  if (arm !== undefined && armMayStillStand(arm)) {
+    recordBranchUpdate({ ...fields, outcome: "error", error: ARM_NOT_WITHDRAWN, arm }, record);
+    return { ok: false, error: ARM_NOT_WITHDRAWN };
+  }
   try {
     yield* step(() => exec(ghUpdateBranchArgv(owner, repo, prNumber, expectedHeadSha)));
-    recordBranchUpdate({ ...fields, outcome: "updated" }, record);
+    recordBranchUpdate({ ...fields, outcome: "updated", arm }, record);
     return { ok: true };
   } catch (e) {
     const error = String((e as Error)?.message ?? e);
-    recordBranchUpdate({ ...fields, outcome: "error", error }, record);
+    recordBranchUpdate({ ...fields, outcome: "error", error, arm }, record);
     return { ok: false, error };
   }
 }
@@ -3017,6 +3024,57 @@ export async function disarmAutoMergeAsync(
 ): Promise<DisarmOutcome> {
   requireExplicitArmSeam("disarmAutoMergeAsync", !isRealArmDepsObject(deps));
   return runStepsAsync(disarmSteps(prUrl, deps, renewal));
+}
+
+/** What {@link withdrawUnreviewedArm} did: GitHub itself waits for the review, or the disarm's own outcome. */
+export type UnreviewedArmWithdrawal = "review-required" | DisarmOutcome;
+
+/** The refusal a branch update answers when the arm it would carry to an unreviewed head could not be withdrawn. */
+export const ARM_NOT_WITHDRAWN = "auto-merge could not be withdrawn, and this repository does not require remudero-review: the head stays as it is";
+
+/** True when an arm may still be live after a withdrawal: only then is it unsafe to put a new head under it. */
+export function armMayStillStand(outcome: UnreviewedArmWithdrawal): boolean {
+  return outcome === "failed" || outcome === "token_unrenewable";
+}
+
+const REVIEW_REQUIRED_TTL_MS = 10 * 60_000;
+const reviewRequiredReads = new Map<string, number>();
+
+/**
+ * W1-T17999 — AN ARM STANDS ONLY OVER A REVIEWED HEAD. GitHub keeps auto-merge on when a PR takes a new head, and merges
+ * once the REQUIRED checks pass. Where a branch requires remudero-review, GitHub waits for the new head's verdict. Where
+ * it does not, nothing does: askthebot #172 merged 20 s after its refreshed head failed review (2026-12-22T21:14:09Z).
+ * So on such a repository the arm is withdrawn before the head changes, and the new head's own pass arms again.
+ *
+ * Only a positive read keeps the arm, and only that read is remembered. An unreadable one withdraws: a needless
+ * withdrawal costs one re-arm, a missed one merges an unreviewed head.
+ */
+export async function withdrawUnreviewedArm(prUrl: string, io: {
+  readText?: (args: string[]) => Promise<string>;
+  disarm?: (prUrl: string) => DisarmOutcome | Promise<DisarmOutcome>;
+  clock?: Clock;
+} = {}): Promise<UnreviewedArmWithdrawal> {
+  const target = mergeTargetFromPrUrl(prUrl);
+  const now = (io.clock ?? systemClock).now();
+  if (target) {
+    const key = `${target.owner}/${target.repo}`;
+    if (now - (reviewRequiredReads.get(key) ?? -Infinity) < REVIEW_REQUIRED_TTL_MS) return "review-required";
+    const required = await readRequiredStatusCheckContextsAsync(target.owner, target.repo, "main", io.readText);
+    if (required.kind === "contexts" && required.contexts.includes(REVIEW_CONTEXT)) {
+      reviewRequiredReads.set(key, now);
+      return "review-required";
+    }
+    reviewRequiredReads.delete(key);
+  }
+  return (io.disarm ?? ((url: string) => disarmAutoMergeAsync(url)))(prUrl);
+}
+
+/** W1-T17999: the branch update of a PR GitHub already holds an arm on, with that arm withdrawn first where it must be. */
+export async function updateArmedBranch(prUrl: string): Promise<{ ok: boolean; error?: string }> {
+  const target = mergeTargetFromPrUrl(prUrl);
+  if (!target) return { ok: false, error: `cannot resolve update-branch target from ${prUrl}` };
+  return runStepsAsync(updateBranchSteps(target.owner, target.repo, target.prNumber, ghTextAsync, undefined, undefined, undefined,
+    () => withdrawUnreviewedArm(prUrl)));
 }
 
 /** Whether the arm that just succeeded merged the PR. An unread answer is an arm, as before: a later pass records the merge. */
