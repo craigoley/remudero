@@ -2408,10 +2408,17 @@ function annotateClaudeCapacity(
 }
 
 let activeWorkerSpawns = 0;
+let activeReviewSpawns = 0;
 
 /** In-process worker occupancy plus live run children. Builds and reviews share this count. */
 export function activeWorkerCount(stateRoot?: string, probe?: RunChildProbe): number {
   return activeWorkerSpawns + liveRunChildCount(stateRoot, probe);
+}
+
+/** W1-T17943: how many of this process's own workers belong to a review run (`review-PR<n>-…`). A review that runs in this
+ *  process has none while it sets up or runs its proofs, so the count of its reviews is not the count of these. */
+export function activeInProcessReviewWorkerCount(): number {
+  return activeReviewSpawns;
 }
 
 /** What a claim records in the host memory ledger (W1-T7093). Bookkeeping only: nothing reads it to admit work. */
@@ -2421,15 +2428,20 @@ export interface WorkerOccupancyReservation {
   ledger?: HostMemoryLedgerOptions;
   /** The learned-estimate store and the tree sampler (host-memory-learning.ts). Default: the shared ones. */
   learning?: Omit<LearnedReservationOptions, "ledger">;
+  /** The run the worker belongs to; see {@link activeInProcessReviewWorkerCount}. */
+  runId?: string;
 }
 
-function claimWorkerOccupancy(): () => void {
+function claimWorkerOccupancy(runId: string | undefined): () => void {
+  const review = runId?.startsWith("review-PR") === true;
   activeWorkerSpawns += 1;
+  if (review) activeReviewSpawns += 1;
   let released = false;
   return () => {
     if (released) return;
     released = true;
     activeWorkerSpawns = Math.max(0, activeWorkerSpawns - 1);
+    if (review) activeReviewSpawns -= 1;
   };
 }
 
@@ -2489,7 +2501,7 @@ export async function withWorkerOccupancy<T>(
   operation: () => Promise<T>,
   reservation: WorkerOccupancyReservation = {},
 ): Promise<T> {
-  const release = claimWorkerOccupancy();
+  const release = claimWorkerOccupancy(reservation.runId);
   const memory = currentRunChildReservationId() ? undefined : openOccupancyReservation(reservation);
   try {
     return await operation();
@@ -2882,7 +2894,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
       return notStartedResult(hold);
     }
   }
-  const releaseWorkerOccupancy = claimWorkerOccupancy();
+  const releaseWorkerOccupancy = claimWorkerOccupancy(args.runId);
   noteAgentStart();
   const memoryReservation = childReservationId ? undefined :
     (admission && "reservation" in admission ? admission.reservation : undefined) ??

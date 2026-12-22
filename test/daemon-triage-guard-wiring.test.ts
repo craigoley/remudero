@@ -9,7 +9,8 @@ import { buildBatchedGithub, type BatchedPr, type GitHub } from "../src/lib/stat
 import { runDaemon } from "../src/lib/daemon.js";
 import type { DaemonDeps, DaemonSummary } from "../src/lib/daemon.js";
 import { loadPlan } from "../src/lib/plan.js";
-import { registerChildWork, resetChildWork } from "#src/lib/sweep.js";
+import { registerChildWork, resetChildWork, trackInFlightReview } from "#src/lib/sweep.js";
+import { withWorkerOccupancy } from "#src/lib/worker.js";
 
 // W1-T1019 (the guard W1-T300 shipped but never wired): daemon.ts's `deps.isFeedbackOpenPr` /
 // `deps.readFeedbackLiveState` were declared and CONSUMED (`deps.isFeedbackOpenPr?.(...)`, no `??`
@@ -259,14 +260,28 @@ test("W1-T1019: a stale cached in flight read stands the guard down", async () =
   });
 });
 
-test("W1-T17943: the daemon construction counts its live workers, and the reviews that run as children", async () => {
+test("W1-T17943: the daemon construction counts its live workers, and tells the reviews with a worker from those without one", async () => {
   await withFixture(async ({ planPath }) => {
     const deps = await captureDeps(planPath);
     resetChildWork();
     try {
-      assert.deepEqual(deps.readWorkerPlaces?.(), { active: 0, reviews: 0 });
+      const none = { active: 0, reviewWorkers: 0, reviewRuns: 0 };
+      assert.deepEqual(deps.readWorkerPlaces?.(), none);
+      // A review in this process runs its proofs before it has a worker; its own worker is then one of the active ones.
+      await trackInFlightReview(async () => {
+        await Promise.resolve();
+        assert.deepEqual(deps.readWorkerPlaces?.(), { active: 0, reviewWorkers: 0, reviewRuns: 1 }, "no worker yet");
+        await withWorkerOccupancy(async () => {
+          assert.deepEqual(deps.readWorkerPlaces?.(), { active: 1, reviewWorkers: 1, reviewRuns: 1 });
+          await withWorkerOccupancy(async () => {
+            assert.deepEqual(deps.readWorkerPlaces?.(), { active: 2, reviewWorkers: 1, reviewRuns: 1 }, "a build's worker is not a review's");
+          }, { runId: "W1-T1-1797960000000" });
+        }, { runId: "review-PR1-1797960000000" });
+      });
+      await Promise.resolve();
+      assert.deepEqual(deps.readWorkerPlaces?.(), none, "each count ends with its work");
       registerChildWork({ runId: "review-1", taskId: "W1-T1", kind: "review" });
-      assert.deepEqual(deps.readWorkerPlaces?.(), { active: 0, reviews: 1 }, "only a live run directory is an active worker");
+      assert.deepEqual(deps.readWorkerPlaces?.(), { active: 0, reviewWorkers: 1, reviewRuns: 1 }, "only a live run directory is an active worker");
     } finally {
       resetChildWork();
     }

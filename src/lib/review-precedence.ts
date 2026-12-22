@@ -334,8 +334,10 @@ export function reviewPrecedenceHold(surface: string, now: number | (() => numbe
 }
 
 /** The shared worker pool as a build start sees it: its size, the review lanes in it, the workers running now, how many of
- *  those are reviews, and the builds already let in that are not running yet. */
-export interface WorkerPlaces { budget: number; reviewLanes: number; active: number; reviews: number; startingBuilds: number }
+ *  those are reviews (`reviewWorkers`), the reviews running with or without a worker (`reviewRuns`: one that still sets up or
+ *  runs its proofs has none yet), the builds already let in that are not running yet, and the builds a refill found started or
+ *  offered (`refillBuilds`: some have no worker yet, so they are the least that other work takes). */
+export interface WorkerPlaces { budget: number; reviewLanes: number; active: number; reviewWorkers: number; reviewRuns: number; startingBuilds: number; refillBuilds?: number }
 
 /** W1-T17943 (operator 2026-12-16: "Reviews first, same bound"): a `REVIEW` hold when one more build would take a worker that a
  *  review wants. The reviews that want one are those running and those waiting in the newest sweep reading, up to the review
@@ -348,6 +350,8 @@ export interface WorkerPlaces { budget: number; reviewLanes: number; active: num
  *  `readPlaces` is asked only when a review may want a worker. */
 export function reviewRoomHold(surface: string, nowMs: number, cadenceMs: number, startedAtMs: number | undefined,
   readPlaces: () => WorkerPlaces, log?: Log): { control: "REVIEW"; detail: string; reason: string } | undefined {
+  // Only a build start keeps room: intake, the retro and the daemon's other admissions are held as before.
+  if (surface !== "dispatch" && surface !== "lane-refill") return undefined;
   const newest = newestQueueReading();
   const counted = newest !== undefined && nowMs - newest.reading.atMs <= newest.validMs(cadenceMs) ? newest.reading : undefined;
   const unread = newest === undefined && startedAtMs !== undefined && nowMs - startedAtMs <= BUILD_HOLD_MAX_READING_AGE_MS;
@@ -358,8 +362,9 @@ export function reviewRoomHold(surface: string, nowMs: number, cadenceMs: number
     return undefined;
   }
   const places = readPlaces();
-  const reviews = Math.min(places.active, places.reviews);
-  const others = places.active - reviews + places.startingBuilds;
+  const reviewWorkers = Math.min(places.active, places.reviewWorkers);
+  const reviews = Math.max(reviewWorkers, places.reviewRuns);
+  const others = Math.max(places.active - reviewWorkers + places.startingBuilds, places.refillBuilds ?? 0);
   const wanted = unread ? places.reviewLanes : Math.min(places.reviewLanes, reviews + counted!.heads.length);
   if (others + 1 + wanted <= places.budget) {
     heldSpells.delete("build-room");
