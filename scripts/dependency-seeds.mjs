@@ -90,7 +90,28 @@ export function seedIsOpen(seed, uid = process.getuid?.(), exec = execFileSync, 
   // stderr is captured, never inherited: macOS lsof warns on several lines about another account's private disk
   // image, and a failed scan reaches its caller only as this error's message (W1-T16224).
   try { return exec(platform === 'darwin' ? '/usr/sbin/lsof' : 'lsof', ['-nP', '+D', seed], { encoding: 'utf8', timeout: 30_000, stdio: ['ignore', 'pipe', 'pipe'] }).trim().length > 0; }
-  catch (error) { if (error.status === 1 && !error.stdout?.length && !error.stderr?.length) return false; throw error; }
+  catch (error) { if (error.status === 1 && !error.stdout?.length && warnsOnlyElsewhere(String(error.stderr ?? ''), seed)) return false; throw error; }
+}
+
+const LSOF_UNREAD_MOUNT = /^lsof: WARNING: can't stat\(\) \S+ file system (\/[^\\]*)$/;
+const LSOF_INCOMPLETE = /^\s+Output information may be incomplete\.$/;
+
+/** True when all lsof wrote to stderr is its warning about a mount it may not read, for mounts that neither hold the
+ * seed's store nor lie inside it. W1-T17937: an unprivileged lsof on a Docker host prints that pair of lines for each
+ * running container's root and network namespace, so every sweep of such a host kept every unused seed. An escaped
+ * path, or a second line that follows no accepted warning, proves nothing and is refused. */
+export function warnsOnlyElsewhere(stderr, seed) {
+  const store = dirname(resolve(seed)), stores = [store];
+  try { stores.push(realpathSync(store)); } catch { return stderr.length === 0; }
+  const under = (path, dir) => path === dir || path.startsWith(dir.endsWith('/') ? dir : dir + '/');
+  let warned = false;
+  for (const line of stderr.split('\n').filter(line => line !== '')) {
+    if (warned && LSOF_INCOMPLETE.test(line)) { warned = false; continue; }
+    const mount = LSOF_UNREAD_MOUNT.exec(line)?.[1];
+    if (mount === undefined || stores.some(dir => under(dir, mount) || under(mount, dir))) return false;
+    warned = true;
+  }
+  return true;
 }
 
 const OWNED_SCRATCH = '.rmd-owned-disposable.json';

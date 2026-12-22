@@ -9,13 +9,14 @@
 // THE CENSUS IS STATIC AND CONSERVATIVE: a file is admitted only when its source is READABLE and
 // matches none of the {@link POOL_REFUSALS}. Anything the census cannot read is refused, never
 // admitted — a false refusal costs one process start, a false admission costs a cross-file leak.
+// It follows the test helpers a file imports: a helper that writes process.env writes it for the pool too.
 //
 // Plain .mjs on purpose: ci runs scripts/test-tier-manifest.mjs under plain node, with no tsx.
 
 import { appendFileSync, globSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { randomUUID } from "node:crypto";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, posix, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 /** The node flag that makes `node --test` run every file in the runner's own process. */
@@ -67,11 +68,16 @@ export const POOL_REFUSALS = [
     pattern:
       /\bprocess\s*\.\s*(?:on|once|off|addListener|prependListener|prependOnceListener|removeListener|removeAllListeners|setUncaughtExceptionCaptureCallback|setSourceMapsEnabled|umask|exit|abort|kill|emitWarning)\s*\(/,
   },
+  // W1-T17707: these two failed only when pooled, in 22 of the 28 ci-shards that took ~30 minutes instead of ~8 on
+  // 12 green main runs of 2026-12-21. V8 flags are the whole process's, and so are the heap and stack state they read.
+  { name: "V8 flags", pattern: /\bsetFlagsFromString\b/ },
+  { name: "vm context", pattern: /\brunIn(?:New|This)?Context\s*\(/ },
   {
     // runDaemon's in-flight ticker is process-wide. Keep the integration that also drives the
     // worker-heap book in its own test process so the full suite cannot inherit or contend for it.
     name: "daemon heartbeat worker-heap integration",
-    pattern: /(?=[\s\S]*\brunDaemon\s*\()(?=[\s\S]*\bworkerHeapReadings\s*\()/,
+    // Anchored: unanchored, a source without both words was rescanned from every character (up to 2 s a file).
+    pattern: /^(?=[\s\S]*\brunDaemon\s*\()(?=[\s\S]*\bworkerHeapReadings\s*\()/,
   },
 ];
 
@@ -87,15 +93,65 @@ export function censusSource(source) {
   return { admitted: reasons.length === 0, reasons };
 }
 
-/** Read `file` under `root` and judge it. A read error is a refusal, never an admission. */
-export function censusFile(file, { root = ".", readFile = (path) => readFileSync(path, "utf8") } = {}) {
+/** The refusals a helper passes on to every test file that imports it: what it does to the process outlives its own call. */
+const HELPER_REFUSALS = POOL_REFUSALS.filter(({ name }) =>
+  ["process.env write", "process.chdir", "global or prototype assignment", "module mock", "timer fake", "V8 flags"].includes(name));
+
+const IMPORT_SPECIFIER = /(?:\bfrom|\bimport)\s*\(?\s*["']([^"'\n]+)["']/g;
+
+/** The files under test/ that `source` (the text of `file`) imports, by `#test/` alias or relative path. */
+function testImports(file, source) {
+  const found = [];
+  for (const [, specifier] of source.matchAll(IMPORT_SPECIFIER)) {
+    const path = specifier.startsWith("#test/") ? posix.join("test", specifier.slice("#test/".length))
+      : specifier.startsWith(".") ? posix.join(posix.dirname(file), specifier) : "";
+    if (path.startsWith("test/") && /\.[cm]?[jt]s$/.test(path)) found.push(path.replace(/\.js$/, ".ts"));
+  }
+  return found;
+}
+
+/** Why the helpers `source` imports, directly or through another helper, keep `file` out of the pool.
+ *  `helpers` holds what each helper was read as, so a shard reads each one once. */
+function helperReasons(file, source, readHelper, helpers) {
+  const reasons = [];
+  const seen = new Set([file]);
+  const queue = testImports(file, source);
+  while (queue.length > 0) {
+    const helper = queue.pop();
+    if (seen.has(helper)) continue;
+    seen.add(helper);
+    if (!helpers.has(helper)) {
+      try {
+        const text = readHelper(helper);
+        helpers.set(helper, {
+          reasons: HELPER_REFUSALS.filter(({ pattern }) => pattern.test(text)).map(({ name }) => `${name} in ${helper}`),
+          imports: testImports(helper, text),
+        });
+      } catch (error) {
+        // A path that does not exist is an import written inside a fixture string: a real one would fail the file itself.
+        const absent = error?.code === "ENOENT";
+        helpers.set(helper, { reasons: absent ? [] : [`unreadable helper ${helper}: ${error?.message ?? error}`], imports: [] });
+      }
+    }
+    const read = helpers.get(helper);
+    reasons.push(...read.reasons);
+    queue.push(...read.imports);
+  }
+  return reasons;
+}
+
+/** Read `file` under `root` and judge it with the test helpers it imports. A read error is a refusal, never an admission. */
+export function censusFile(file, { root = ".", readFile = (path) => readFileSync(path, "utf8"), helpers = new Map() } = {}) {
   let source;
   try {
     source = readFile(join(root, file));
   } catch (error) {
     return { admitted: false, reasons: [`unreadable: ${error && error.message ? error.message : String(error)}`] };
   }
-  return censusSource(source);
+  const own = censusSource(source);
+  if (!own.admitted) return own;
+  const reasons = helperReasons(file, source, (helper) => readFile(join(root, helper)), helpers);
+  return { admitted: reasons.length === 0, reasons };
 }
 
 /**
@@ -108,13 +164,14 @@ export function partitionPool(files, { fast, root = ".", readFile } = {}) {
   const pooled = [];
   const isolated = [];
   const refusals = {};
+  const helpers = new Map();
   for (const file of files) {
     if (!fastSet.has(file)) {
       isolated.push(file);
       refusals[file] = ["not in the fast tier"];
       continue;
     }
-    const verdict = censusFile(file, { root, readFile });
+    const verdict = censusFile(file, { root, readFile, helpers });
     if (verdict.admitted) pooled.push(file);
     else {
       isolated.push(file);
