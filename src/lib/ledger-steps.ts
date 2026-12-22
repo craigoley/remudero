@@ -154,6 +154,12 @@ const SEED_ROWS: readonly SeedRow[] = [
     outcomes: ["running", "concluded", "stopped-harm", "underpowered"],
   },
   {
+    step: "model_trial.review",
+    meaning: "Two shadow reviews of a sampled live head under a registered model trial. The start row reserves the head for the trial. Paired rows carry each arm's verdict and criteria, their order, the live verdict, and the sampling share. Skipped, unmeasured and unread rows explain missing evidence.",
+    writer: ["reviewTrialPair", "reviewTrialHook", "liveReviewTrialPorts"],
+    outcomes: ["started", "paired", "skipped", "unmeasured", "unread"],
+  },
+  {
     step: "routing.policy.estimate",
     meaning: "A daily estimate for one routed cell (capability, effort and task class) of how always-Claude, always-Codex and the logged policy would have done in each pipeline, from the probabilities the headroom auction and the fix learner logged. Hajek weights, a 0.05 trim, task-cluster bootstrap intervals and effective sample sizes; excluded rows are counted by reason. It reads concluded only past the experiments' decision rule and floor. One row per cell per day; nothing routes on it.",
     writer: ["recordRoutingPolicyEstimates"],

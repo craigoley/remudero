@@ -8,7 +8,10 @@ import test, { type TestContext } from "node:test";
 import { confidenceSequenceRadius, evaluateModelTrial, MODEL_TRIAL_RESULT_STEP, modelTrialArm, modelTrialPublication, modelTrialResultPath,
   MODEL_TRIALS_FILE, parseModelTrials, readModelTrials, recordModelTrialResults, routeModelTrial, type ModelTrial, type ModelTrialArm } from "#src/lib/model-trial.js";
 import { fixArmEvidence, fixRoutingWeights } from "#src/lib/fix-routing-learner.js";
+import { LEDGER_FILENAME } from "#src/lib/ledger-path.js";
+import { MODEL_TRIAL_REVIEW_STEP } from "#src/lib/model-trial-reviews.js";
 import { loadMounts, mountsPath } from "#src/lib/mounts.js";
+import { VERDICT_OUTCOME_STEP } from "#src/lib/verdict-calibration.js";
 import { ProviderCapacityBlockedError } from "#src/lib/worker-provider.js";
 import { createClaudeExecutableCache, spawnWorker, type SpawnWorkerArgs, type WorkerSelectionAssignment } from "#src/lib/worker.js";
 import { gitWorkTreeAncestor } from "#src/lib/worker-home.js";
@@ -242,6 +245,49 @@ test("a trial whose models also review promotes nothing until their reviews are 
   assert.deepEqual(read(cohorts(2000, 1600), TRIAL), ["concluded", "candidate", "candidate"]);
   assert.deepEqual(read(cohorts(2000, 1600), reviewing), ["running", "baseline", null]);
   assert.deepEqual(read(cohorts(300, 150), reviewing), ["stopped-harm", "baseline", "baseline"]);
+});
+
+test("a reviewing trial's candidate leads and wins only when it also reviews no worse", async (t) => {
+  const trial = { ...TRIAL, reviews: true };
+  const now = START + 10 * 24 * HOUR;
+  const at = iso(START + HOUR);
+  const head = (id: number) => id.toString(16).padStart(40, "0");
+  const claim = "the changed path preserves the result";
+  const review = (met: boolean) => ({ verdict: met ? "PASS" : "FAIL", criteria: [{ claim, met }] });
+  const pair = (id: number, met: boolean, candidateMet: boolean) => ({
+    step: MODEL_TRIAL_REVIEW_STEP, outcome: "paired", trial_id: trial.id, ts: at, live_reviewed_at: at,
+    pr_url: `https://github.com/acme/remudero/pull/${id}`, head_sha: head(id), sample_share: met ? 1 / 16 : 1 / 4,
+    live: review(met), baseline: { ...review(met), model: BASELINE }, candidate: { ...review(candidateMet), model: CANDIDATE },
+  });
+  const reviews = (missedDefect: boolean, falseFail = false) => [
+    ...[1, 2, 3].flatMap((id) => {
+      const row = pair(id, false, missedDefect && id === 3);
+      return [row, { step: "review.posted", state: "success", ts: iso(START + 2 * HOUR),
+        pr_url: row.pr_url, head_sha: head(10 + id), decision_verdict: { criteria: review(true).criteria } }];
+    }),
+    pair(4, true, !falseFail),
+    { step: VERDICT_OUTCOME_STEP, ts: iso(START + 5 * HOUR), head_sha: head(4), outcome: "clean" },
+  ];
+  const small = [...cohort("baseline", 50, 40), ...cohort("candidate", 50, 40)];
+  const large = [...cohort("baseline", 300, 240), ...cohort("candidate", 300, 249)];
+  const leading = evaluateModelTrial([...small, ...reviews(false)], trial, now);
+  assert.deepEqual([leading.status, leading.stage, leading.default_arm, leading.winner], ["running", "holdout", "candidate", null]);
+  for (const sample of [reviews(true), reviews(false, true)]) {
+    const behind = evaluateModelTrial([...large, ...sample], trial, now, "holdout");
+    assert.deepEqual([behind.no_worse, behind.review_comparison?.noWorse, behind.stage, behind.default_arm, behind.winner],
+      [true, false, "safety", "baseline", null]);
+  }
+  const won = evaluateModelTrial([...large, ...reviews(false)], trial, now);
+  assert.deepEqual([won.review_comparison?.noWorse, won.status, won.default_arm, won.winner], [true, "concluded", "candidate", "candidate"]);
+  assert.equal(evaluateModelTrial([...large, ...reviews(false).slice(0, -1)], trial, now).default_arm, "baseline",
+    "the live pass is a control only after its clean outcome arrives");
+
+  const stateDir = join(scratch(t), "state");
+  writeFileSync(join(stateDir, LEDGER_FILENAME), [...large, ...reviews(true)].map((row) => JSON.stringify(row)).join("\n") + "\n");
+  const [result] = await recordModelTrialResults({ stateDir, nowMs: now, trials: [trial] });
+  assert.equal(result?.review_comparison?.arms.candidate.detected, 2);
+  assert.equal(result?.review_comparison?.confirmedDefects, 3);
+  assert.equal(result?.winner, null);
 });
 
 test("a candidate that is clearly worse stops early, and an undecided trial ends with no winner", () => {

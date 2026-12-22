@@ -52,6 +52,7 @@ import { runFixRung as runFixRungFromModule, type FixCommandHost } from "./fix.j
 import type { RunTaskCommandHost } from "./run-task-verb.js";
 import { upsertFixRoundComment, type FixRoundCommentWriter } from "../../lib/fix-round-comment.js";
 import { liveShadowPairPorts, shadowPairHook } from "../../lib/review-shadow-pairs.js";
+import { liveReviewTrialPorts, reviewTrialHook } from "../../lib/review-trial-pairs.js";
 
 type HostFn = (...args: any[]) => any;
 
@@ -355,6 +356,18 @@ export function buildSweepEffects(
     (deriveLedgerActor() === "test" ? undefined : buildReviewerHealthRoute(repoRoot, deps.config, deps.ledgerPath, deps.log, freshTreeSeams));
   const reviewGateCall = (prArg: string, rest: string[], opts: ReviewCommandDeps): Promise<number> =>
     reviewerHealthRoute ? reviewerHealthRoute(prArg, rest, opts, () => reviewerCodeGate.call(prArg, rest, opts)) : reviewerCodeGate.call(prArg, rest, opts);
+  const pairAfterLiveReview = deriveLedgerActor() === "test" ? undefined : (() => {
+    const wiring = { config: deps.config, ledgerPath: deps.ledgerPath, owner: deps.owner, repo: deps.repo, runId: deps.runId };
+    const compareProviders = shadowPairHook(liveShadowPairPorts({ ...wiring, reviewCommand: reviewGateCall }));
+    // A pinned trial arm uses the freshness gate. The health incident route can itself start a comparison review.
+    const compareModels = reviewTrialHook(liveReviewTrialPorts({
+      ...wiring, registrationRoot: repoRoot, reviewCommand: (pr, args, opts) => reviewerCodeGate.call(pr, args, opts),
+    }));
+    return (head: Parameters<typeof compareModels>[0]) => {
+      compareProviders(head);
+      compareModels(head);
+    };
+  })();
   const reviewFallbackRunner =
     deps.reviewRunner ??
     ((_prNumber: number, isPlanFiling?: boolean, reviewAttemptId?: string, onPhase?: (phase: string) => void,
@@ -724,13 +737,7 @@ export function buildSweepEffects(
     reclaimWorkerImpl: (info) => reclaimAbandonedWorker(info, { log: deps.log }),
     registeredWorktreeOwnerImpl: registeredFixWorktreeOwner,
     reviewCommandImpl: reviewGateCall,
-    // W1-T15448: a settled full review is paired with one shadow on the other provider; none under test.
-    ...(deriveLedgerActor() === "test" ? {} : {
-      pairAfterLiveReviewImpl: shadowPairHook(liveShadowPairPorts({
-        config: deps.config, ledgerPath: deps.ledgerPath, owner: deps.owner, repo: deps.repo, runId: deps.runId,
-        reviewCommand: reviewGateCall,
-      })),
-    }),
+    pairAfterLiveReviewImpl: pairAfterLiveReview,
     reviewReuseRunner,
     reviewerCodeStaleThisPassImpl: reviewerCodeGate.staleThisPass,
     reviewerCodeAdvanceImpl: withReviewerCodeMergeProbe(deriveLedgerActor() === "test" ? undefined

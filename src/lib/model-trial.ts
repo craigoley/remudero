@@ -30,6 +30,7 @@ import { appendLedger } from "./ledger.js";
 import { isMergedLedgerRow } from "./ledger-carry.js";
 import { LEDGER_FILENAME } from "./ledger-path.js";
 import { readLedgerUnionRecords } from "./ledger-union.js";
+import { compareModelTrialReviews, MODEL_TRIAL_REVIEW_STEPS, type ModelTrialReviewComparison } from "./model-trial-reviews.js";
 import type { CapabilityLadder } from "./mounts.js";
 import { PROMOTION_BARS_ROOT, promotionCeiling } from "./promotion-bars.js";
 import { resolveRepoLayout } from "./repo-layout.js";
@@ -119,6 +120,7 @@ export interface ModelTrialResult {
   difference: { estimate: number; lower: number; upper: number } | null;
   /** Candidate mean cost per settled task over the baseline's; null when either arm has none. */
   cost_ratio: number | null;
+  review_comparison?: ModelTrialReviewComparison;
   arms: Record<ModelTrialArm, ModelTrialArmResult>;
 }
 
@@ -298,6 +300,7 @@ const median = (values: number[]): number | null => {
 /** The ledger steps {@link evaluateModelTrial} reads. */
 export const MODEL_TRIAL_STEPS: readonly string[] = ["worker.assignment", "worker.attempt", "fix.dispatch", "fix.retrigger",
   "pr.opened", "verdict", "verdict.merged", "pr.terminal"];
+const reviewSteps = new Set<string>(MODEL_TRIAL_REVIEW_STEPS);
 
 /** One trial's result as of `nowMs`, over a whole ledger union, from the stage it had reached. Pure: the same inputs give
  *  the same result. */
@@ -305,7 +308,9 @@ export function evaluateModelTrial(rows: readonly Row[], trial: ModelTrial, nowM
   const d = trial.decision;
   const stamp = (row: Row): number => Date.parse(text(row.ts) ?? "");
   const lastEntry = Date.parse(d.stopOn) + DAY_MS;
-  const ordered = rows.filter((row) => stamp(row) >= Date.parse(trial.startedOn) && stamp(row) <= nowMs).sort((a, b) => stamp(a) - stamp(b));
+  const start = Date.parse(trial.startedOn);
+  const inWindow = (row: Row): boolean => stamp(row) >= start && stamp(row) <= nowMs;
+  const ordered = rows.filter((row) => !reviewSteps.has(String(row.step)) && inWindow(row)).sort((a, b) => stamp(a) - stamp(b));
   const tasks = new Map<string, TrialTask>();
   const attempts = new Map<string, Row>();
   const pullTask = new Map<string, string>();
@@ -384,8 +389,8 @@ export function evaluateModelTrial(rows: readonly Row[], trial: ModelTrial, nowM
   const ownModels = served.every((arm) => arm.ownModel);
   const delivered = ownModels && served.every((arm) => arm.recorded);
   const affordable = costRatio !== null && costRatio <= promotionCeiling("canaryMaxCostRatio");
-  // Nothing compares the two models' reviews yet, so a trial that asks for that can stop on harm but not promote.
-  const compared = trial.reviews !== true;
+  const reviewComparison = trial.reviews === true ? compareModelTrialReviews(rows.filter(inWindow), trial) : undefined;
+  const compared = reviewComparison === undefined || reviewComparison.noWorse === true;
   const promote = noWorse === true && !harm && affordable && delivered && compared;
   const close = diff !== null && diff.estimate >= -d.nonInferiorityMargin / 2 && affordable && delivered && compared;
   // A noisy rate does not end the holdout; a candidate whose own model no longer does its work does, and tasks split evenly again.
@@ -398,6 +403,7 @@ export function evaluateModelTrial(rows: readonly Row[], trial: ModelTrial, nowM
     winner: harm ? "baseline" : promote ? "candidate" : null, no_worse: noWorse,
     baseline_model: trial.arms.baseline.modelId, candidate_model: trial.arms.candidate.modelId, capability: trial.capability,
     decision: { ...d }, difference: diff, cost_ratio: costRatio, arms,
+    ...(reviewComparison === undefined ? {} : { review_comparison: reviewComparison }),
   };
 }
 
@@ -409,7 +415,8 @@ export async function recordModelTrialResults(opts: { stateDir: string; nowMs?: 
   const trials = (opts.trials ?? readModelTrials()).filter((trial) => trial.startedOn <= day);
   if (trials.length === 0) return [];
   const unread: string[] = [];
-  const rows = await readLedgerUnionRecords(opts.stateDir, { step: [...MODEL_TRIAL_STEPS, MODEL_TRIAL_RESULT_STEP],
+  const steps = trials.some((trial) => trial.reviews === true) ? [...MODEL_TRIAL_STEPS, ...MODEL_TRIAL_REVIEW_STEPS] : MODEL_TRIAL_STEPS;
+  const rows = await readLedgerUnionRecords(opts.stateDir, { step: [...steps, MODEL_TRIAL_RESULT_STEP],
     since: `${trials.map((trial) => trial.startedOn).sort()[0]}T00:00:00.000Z`,
     onUnreadArchive: (path) => unread.push(path), onUnreadLive: (path) => unread.push(path), onUnreadDirectory: (path) => unread.push(path) });
   if (unread.length > 0) throw new Error(`model trial ledger unreadable: ${unread.join(", ")}`);

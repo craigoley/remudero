@@ -69,6 +69,7 @@ const EXEMPT: Readonly<Record<string, string>> = {
   "review.calibration.result": A_LANE_RUN_ID,
   "review.shadow_pair": A_LANE_RUN_ID, // W1-T15448: written under the sweep lane's run_id after a settled full review
   "review.shadow_pair.scored": A_LANE_RUN_ID, // W1-T15448: written under the sweep lane's run_id
+  "model_trial.review": A_LANE_RUN_ID, // The sweep writes the trial's shadow comparison under its own run_id.
   "review.status_restored": A_LANE_RUN_ID, // W1-T11729: written under the review lane run_id, after the status post succeeded
   "review.lane_aborted": A_LANE_RUN_ID, // W1-T13151: written under the review lane's own run_id when its signal aborted
   "main-repair.ratchet_pr_opened": A_LANE_RUN_ID,
