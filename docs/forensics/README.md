@@ -6,6 +6,11 @@ incident, measurement or design argument is lost when the code's own comments ar
 source file keeps a one-line `// Why:` pointer wherever that history mattered, and those pointers
 cite the page here.
 
+## Staged ledger reports
+
+- [Daily stall ranking](daily-stall-ranking.md): recorded flow regressions ranked by count
+  over the December 15–22, 2026 extraction window, with staged coverage and producer attribution.
+
 ## PR 20124 main repair
 
 **Keep PR 20124 closed as redundant.** Main reverted `3a6fe5dd57cf` in `b17638178d`,

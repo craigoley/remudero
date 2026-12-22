@@ -85,7 +85,7 @@ const RECORDS: readonly CallerRecord[] = [
   },
   {
     file: "src/lib/plan-pr-merge-safety.ts", helper: "planSafetyGitSync", via: ["planSafetyGitSync", "planSafetyGitAsync"],
-    callers: ["src/lib/arm-auto-merge.ts"],
+    callers: ["src/lib/arm-auto-merge.ts", "src/lib/merged-head-check.ts"],
     tree: "CHECKOUT: arm-auto-merge.ts planMergeSafetyInClone binds them to <root>/repos/<repo>", decision: "CHECKOUT",
   },
   {
