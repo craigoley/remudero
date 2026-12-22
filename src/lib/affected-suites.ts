@@ -572,8 +572,15 @@ export function recordSelectorEdges(root: string, suite: string, edges: readonly
 const LISTING_CALL = /\b(readdirSync|readdir|opendirSync|globSync|execFileSync|execFile|spawnSync|spawn|git\w*)\s*\(/g;
 /** A directory of src/ as a literal (`"src"`, `"src/lib/"`, `"src/**\/*.ts"`), and the segments joined after it. */
 const SRC_DIRECTORY = /["'`](src(?:\/[\w-]+)*)\/?(?:\/\*[*/.\w]*)?["'`]((?:\s*,\s*["'][\w-]+["'])*)/g;
-/** A listing pointed at a scratch tree reads that tree, never this one. */
-const SCRATCH_TREE = /\bmkdtemp|\btmpdir\b|\bcwd\b(?!\s*:\s*(?:REPO_ROOT|ROOT|repoRoot|process\.cwd|new URL)\b)/;
+/** What a scratch tree is made from, what points a git child at a tree by name, and how this tree is named. */
+const SCRATCH_TREE = /\bmkdtemp|\btmpdir\b/;
+const OTHER_TREE = /\bcwd\b(?!\()|["']-C["']/;
+const THIS_TREE = /\b(?:REPO_ROOT|ROOT|repoRoot|process\.cwd|import\.meta)\b/;
+const LISTS_FILES = /["']ls-files["']/;
+/** An `ls-files` with flags and no path: it lists every tracked file, src/ included. */
+const LISTS_WHOLE_TREE = /["']ls-files["'](?:\s*,\s*["']-[\w-]*["'])*\s*(?:\]|$)/m;
+/** A named function, up to its parameter list; an arrow function is told from a call by what follows the list. */
+const FUNCTION_DECLARATION = /\bfunction\s*\*?\s*([\w$]+)\s*(?:<[^(]*>)?\(|\bconst\s+([\w$]+)\b[^=\n]*=\s*(?:async\s*)?\(/g;
 /** What a constant holding a path or a git argument list starts with; a fixture object is neither. */
 const PATH_VALUE = /^(?:["'`]|\[\s*["'`]|(?:path\.)?(?:join|resolve)\(|new URL\(|fileURLToPath\(|mkdtemp|realpathSync\()/;
 const COLUMN_ZERO_FUNCTION = /^(?:export\s+)?(?:(?:async\s+)?function\s*\*?\s*([\w$]+)|(?:const|let)\s+([\w$]+)\b[^=\n]*=\s*(?:async\s*)?(?:\([^)\n]*\)|[\w$]+)\s*(?::[^=\n]+)?=>)/gm;
@@ -588,48 +595,96 @@ function sourceWalks(raw: string): SourceWalks {
   // `"ls" + "-files"` is one literal split so that a census of ls-files callers does not count the file itself.
   const text = stripComments(raw).replace(/(["'])\s*\+\s*\1/g, "");
   const code = maskLiterals(text);
-  const argsAt = (open: number): [string, string] => {
+  const closeOf = (open: number): number => {
     let end = open;
     for (let depth = 0; end < code.length; end++) {
       if ("([{".includes(code[end]!)) depth++;
       else if (")]}".includes(code[end]!) && --depth === 0) break;
     }
-    return [text.slice(open + 1, end), code.slice(open + 1, end)];
+    return end;
   };
-  // The arguments, then the value of each name in them that the file defines as a path or an argument list.
-  const withConstants = ([args, masked]: [string, string]) => [args, ...[...new Set(masked.match(/[A-Za-z_$][\w$]*/g))].map((name) => {
-    const at = code.search(new RegExp(`\\bconst ${literalPattern(name)}\\b[^=\\n]*=(?!>)`));
-    const semicolon = at < 0 ? -1 : code.indexOf(";", at);
-    const value = semicolon < 0 ? "" : text.slice(code.indexOf("=", at) + 1, semicolon).trim();
-    return PATH_VALUE.test(value) ? value : "";
-  })].join("\n");
-  const rootsIn = (args: string) => SCRATCH_TREE.test(args) ? [] : [...args.matchAll(SRC_DIRECTORY)]
-    .map((m) => [m[1]!, ...(m[2]!.match(/[\w-]+/g) ?? [])].join("/"));
+  const functions = [...code.matchAll(FUNCTION_DECLARATION)].flatMap((m) => {
+    const open = m.index + m[0].length - 1;
+    const close = closeOf(open);
+    return m[1] === undefined && !/^\)\s*(?::[^=]+)?=>/.test(code.slice(close, close + 200)) ? [] : [{ name: (m[1] ?? m[2])!, at: m.index, open, close }];
+  });
+  const functionOf = (at: number) => functions.findLast((f) => f.at <= at);
+  type Range = readonly [number, number];
+  const constants = new Map<string, Range>();
+  for (const m of code.matchAll(/\bconst ([\w$]+)[^=\n]*=(?!>)/g)) {
+    const range: Range = [m.index + m[0].length, code.indexOf(";", m.index)];
+    if (!constants.has(m[1]!) && PATH_VALUE.test(text.slice(...range).trim())) constants.set(m[1]!, range);
+  }
+  const loops = [...code.matchAll(/\bfor \((?:const|let) ([\w$]+) of /g)]
+    .map((m): { name: string; over: Range } => ({ name: m[1]!, over: [m.index + m[0].length, closeOf(m.index + "for ".length)] }));
+  const defaults = new Map(functions.map((f) => {
+    // A parameter with no default hides a constant of the same name: only the caller knows what it holds.
+    const found = new Map<string, Range | undefined>();
+    for (let from = f.open + 1, end = from; from < f.close; from = end + 1) {
+      for (end = from; end < f.close && code[end] !== ","; end++) if ("([{".includes(code[end]!)) end = closeOf(end);
+      const [head, name] = /^[\s.]*([\w$]+)[^=]*(?:=(?!>)|$)/.exec(code.slice(from, end)) ?? [];
+      if (name !== undefined) found.set(name, head!.endsWith("=") ? [from + head!.length, end] : undefined);
+    }
+    return [f, found];
+  }));
+  // What a name holds where it is used: its parameter's default, what a loop runs over, or a constant path or list.
+  const valueOf = (name: string, at: number): Range | undefined => {
+    const inside = functionOf(at);
+    const parameters = inside === undefined ? undefined : defaults.get(inside);
+    if (parameters?.has(name)) return parameters.get(name);
+    return loops.findLast((l) => l.name === name && l.over[0] <= at)?.over ?? constants.get(name);
+  };
+  // The text of a range, then the value of each name in it, followed through `hops` more names.
+  const resolved = (from: number, to: number, hops = 3): string => [text.slice(from, to), ...(hops === 0 ? [] :
+    [...new Set(code.slice(from, to).match(/(?<![\w$]|(?<!\.\.)\.)[A-Za-z_$][\w$]*/g))].map((name) => {
+      const value = valueOf(name, from);
+      return value === undefined || (value[0] <= from && from <= value[1]) ? "" : resolved(...value, hops - 1);
+    }))].join("\n");
+  // A listing pointed at a scratch tree, or at a tree nobody names, reads that tree and never this one.
+  const rootsIn = (listing: string): string[] => {
+    if (SCRATCH_TREE.test(listing) || (OTHER_TREE.test(listing) && !THIS_TREE.test(listing))) return [];
+    if (LISTS_WHOLE_TREE.test(listing) && THIS_TREE.test(listing)) return ["src"];
+    // In a call the segments after the directory extend it, to a folder or to one file; in a list they are other entries.
+    return [...listing.matchAll(SRC_DIRECTORY)].flatMap((m) => {
+      if (/\[[^[\]()]*$/.test(listing.slice(0, m.index).replace(/\([^()]*\)/g, ""))) return [m[1]!];
+      if (/^\s*,\s*["'][\w-]*\./.test(listing.slice(m.index + m[0].length))) return [];
+      return [[m[1]!, ...(m[2]!.match(/[\w-]+/g) ?? [])].join("/")];
+    });
+  };
 
   const starts = [...code.matchAll(COLUMN_ZERO_FUNCTION)].map((m) => ({ name: (m[1] ?? m[2])!, at: m.index }));
   const ownerOf = (at: number) => starts.findLast((s) => s.at <= at)?.name;
   const own = new Set<string>();
   const byFunction = new Map(starts.map((s) => [s.name, new Set<string>()]));
-  const credit = (at: number, roots: Iterable<string>) => {
+  // A listing whose directory its function is handed is known where that function is called, or one caller further out.
+  const settled = new Set<string>();
+  const settle = (at: number, handed: string, before: string, hops: number): void => {
+    const listing = `${before}\n${handed}`;
+    const lister = functionOf(at);
+    const key = [lister?.at, ownerOf(at), hops, listing].join("\0");
+    if (settled.has(key)) return;
+    settled.add(key);
+    const roots = /^git/.test(listing) && !LISTS_FILES.test(listing) ? [] : rootsIn(listing);
     for (const root of roots) {
       own.add(root);
       byFunction.get(ownerOf(at) ?? "")?.add(root);
     }
-  };
-  // A function that lists a directory it is handed: its callers name the root.
-  const listers = new Set<string>();
-  for (const call of code.matchAll(LISTING_CALL)) {
-    const args = withConstants(argsAt(call.index + call[0].length - 1));
-    if (!/^(?:readdir|opendir|glob)/.test(call[1]!) && !/["']ls-files["']/.test(args)) continue;
-    const roots = rootsIn(args);
-    credit(call.index, roots);
-    const declared = [...code.slice(0, call.index).matchAll(/\bfunction\s*\*?\s*([\w$]+)|\bconst\s+([\w$]+)\b[^=\n]*=\s*(?:async\s*)?\(/g)].at(-1);
-    if (roots.length === 0 && declared !== undefined) listers.add((declared[1] ?? declared[2])!);
-  }
-  for (const lister of listers) {
-    for (const call of code.matchAll(new RegExp(`(?<!function\\*? )\\b${literalPattern(lister)}\\(`, "g"))) {
-      credit(call.index, rootsIn(withConstants(argsAt(call.index + call[0].length - 1))));
+    if (roots.length > 0 || hops === 0 || lister === undefined || SCRATCH_TREE.test(listing)) return;
+    if (![...defaults.get(lister)!.keys()].some((name) => new RegExp(`(?<![\\w$])${literalPattern(name)}(?![\\w$])`).test(handed))) return;
+    const body = closeOf(code.indexOf("{", lister.close));
+    for (const call of code.matchAll(new RegExp(`(?<!function\\*? )(?<![\\w$]|(?<!\\.\\.)\\.)${literalPattern(lister.name)}\\(`, "g"))) {
+      if (functionOf(call.index) === lister && call.index <= body) continue;
+      const open = call.index + call[0].length - 1;
+      settle(call.index, resolved(open + 1, closeOf(open)), listing, hops - 1);
     }
+  };
+  for (const call of code.matchAll(LISTING_CALL)) {
+    const open = call.index + call[0].length - 1;
+    const listing = resolved(open + 1, closeOf(open));
+    const child = !/^(?:readdir|opendir|glob|git)/.test(call[1]!) && !/["']git["']/.test(listing);
+    if (/^(?:readdir|opendir|glob)/.test(call[1]!) || child) settle(call.index, listing, "", 3);
+    // A child process that is no git listing yet may still be the runner its callers hand `ls-files` to.
+    else if (LISTS_FILES.test(listing) || (!call[1]!.startsWith("git") && /["']git["']/.test(listing))) settle(call.index, listing, "git", 3);
   }
   for (let grew = own.size > 0; grew;) {
     grew = false;
