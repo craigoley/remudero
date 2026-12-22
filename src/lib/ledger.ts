@@ -2433,10 +2433,11 @@ function rotateLedgerLocked(
   const sample = prefixBytes !== undefined && elapsedMs >= LEDGER_ROTATION_MIN_RATE_SAMPLE_MS
     ? (size0 - prefixBytes) * 3_600_000 / elapsedMs : 0;
   const priorRate = previous?.rateBytesPerHour;
+  const keptRate = typeof priorRate === "number" && Number.isFinite(priorRate) && priorRate > 0 ? priorRate : undefined;
+  // W1-T17992: with no sample the last measured rate stands; read as zero, the shed below cut decision rows by age.
   const rateBytesPerHour = sample > 0 && Number.isFinite(sample)
-    ? typeof priorRate === "number" && Number.isFinite(priorRate) && priorRate > 0
-      ? priorRate / 2 + sample / 2 : sample
-    : 0;
+    ? keptRate === undefined ? sample : keptRate / 2 + sample / 2
+    : keptRate ?? 0;
   const lastArchiveMs = reconcileArchiveStamps(dir, archiveFsDeps);
   let requestedMs = now ? now().getTime() : systemClock.now();
   if (lastArchiveMs !== undefined && requestedMs <= lastArchiveMs) requestedMs = lastArchiveMs + 1;
