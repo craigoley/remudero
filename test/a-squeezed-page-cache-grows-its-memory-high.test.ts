@@ -311,7 +311,7 @@ test("the drift check treats a learned memory.high as current, and a recycle sta
     const env = { PATH: process.env.PATH, RMD_MEMINFO_PATH: join(root, "meminfo"), ...hostIndependentPolicyEnv(root) };
     // Console's limit is the host less the reserve less the others' peaks: 13940 - (2048 + 2048 + 1024) = 8820.
     seedPeaks(join(root, "cfg"), { "remudero-daemon": 2048, "remudero-serve": 2048, "remudero-site-daemon": 1024 });
-    const limits = { Memory: CONSOLE_MAX_MIB * MIB, MemorySwap: (CONSOLE_MAX_MIB + 4096) * MIB, CpuShares: 512, MemoryReservation: 0 };
+    const limits = { Memory: CONSOLE_MAX_MIB * MIB, MemorySwap: (CONSOLE_MAX_MIB + 4096) * MIB, CpuShares: 232, MemoryReservation: 0 };
     const driftAt = (annotation: number | null): ResourcePolicyDrift[] | undefined =>
       readResourcePolicyDrift(
         (cmd, args) =>
@@ -585,7 +585,7 @@ test("W1-T9629: test/a-squeezed-page-cache-grows-its-memory-high.test.ts stays d
       writeFileSync(join(root, "meminfo"), `MemTotal:       ${HOST_KB} kB\n`);
       const env = { PATH: process.env.PATH, RMD_MEMINFO_PATH: join(root, "meminfo"), ...hostIndependentPolicyEnv(root) };
       seedPeaks(join(root, "cfg"), { "remudero-daemon": 2048, "remudero-serve": 2048, "remudero-site-daemon": 1024 });
-      const limits = { Memory: CONSOLE_MAX_MIB * MIB, MemorySwap: (CONSOLE_MAX_MIB + 4096) * MIB, CpuShares: 512, MemoryReservation: 0 };
+      const limits = { Memory: CONSOLE_MAX_MIB * MIB, MemorySwap: (CONSOLE_MAX_MIB + 4096) * MIB, CpuShares: 232, MemoryReservation: 0 };
       const record = tunedRecord(clock);
       assert.equal(JSON.parse(record).updated_at, new Date(clock).toISOString());
       writeFileSync(join(root, "cfg", "state", `memory-high-tuned-${CONSOLE}.json`), record);

@@ -663,7 +663,7 @@ import { makeTempDir, removeOwnedTree, sweepStaleTempDirs, sweepStaleTempDirsAsy
 import { DAEMON_LABEL, generateLaunchdPlist, generateServeLaunchdPlist, generateSupervisorLaunchdPlist, launchctlGuiTarget, launchdPlistPath, SERVE_LABEL, serveLogPaths, SUPERVISOR_LABEL } from "./lib/launchd.js";
 import { daemonInstanceRegistryPath, deriveDrainWait, readDrainWaitLanes, readImplementDurationsMs, requestDeploy, runDeployCycle } from "./lib/deployer.js";
 import { refusalEscalationOrNone } from "./lib/deploy-refusal-escalation.js";
-import { escalationSpoolDrain, spoolingIssueVoice, spoolingStarvationAlert } from "./lib/host-escalation-spool.js";
+import { escalationSpoolDrain, spoolingIssueVoice, spoolingStarvationAlert, spoolingStarvationClear } from "./lib/host-escalation-spool.js";
 import { hostAlertCommandResult } from "./lib/launcher-host-alerts.js";
 import { testPlaceOutcome } from "./lib/test-placement.js";
 import { createAssignmentHistoryReader, expiringBudgetAdmission } from "./lib/expiring-budget.js";
@@ -1423,9 +1423,9 @@ import { scoreShadowPairsFromLedger } from "./lib/review-shadow-pairs.js";
 import { mineVerdictRows, verdictCalibrationReport, VERDICT_OUTCOME_STEP, type UnmeasurableCause } from "./lib/verdict-calibration.js";
 import { mineAutonomyLedgerLines, parseTrailerMerges, zeroTouchMergeRate } from "./lib/autonomy.js";
 import { decideMeasurementCadence, measurementCadenceCheck, ciLearningCadenceCheck, CI_LEARNING_MINT_CEILING, ciLearningHandFixInput, ciLearningLookbackDays, type HandFixInput, type CiLearningCadencePolicy, type CiLearningCadenceRunResult, measurementCadenceMarkerPath, ciLearningRecordVerdict, ciLearningShardYaml, fileCiLearningShards, mintCiLearningFromPlan, readMeasurementCadenceMarker, recordCiLearningAttempt, recordCiLearningCadenceFire, recordMeasurementCadenceFire, readMeasurementCadenceCompletions, createWipeTestEvidenceReader, wipeTestSlotDraw, recordWipeTestCadenceFire, scheduleWipeTestAblation, renderVerbCensusDigestLine, priorVerifyHumanAgeBandKeys, parkedVerifyHumanCandidateTasks, planTaskLanded, verifyHumanFilingHistories, type VerifyHumanOpsRecords, runMeasurementCadenceReportAsync, runVerbCensus, verifyHumanCadence, wipeTestCadenceCheck, wipeTestCadenceMarkerPath, type MeasurementCadenceDecision, buildPlanReconcileCadenceInput, type CreditedMergedIds, type PlanReconcileHeld, type PlanReconcileCadenceOpts, type PlanReconcileCadenceInputOptions, type MeasurementCadenceReportOpts, type MeasurementCadenceRunResult, type VerifyHumanCadenceResult, type WipeTestCadenceDecision, type WipeTestCadencePolicy, type WipeTestCadenceRunResult } from "./lib/measurement-cadence.js";
+import { buildModelReleaseWatch } from "./lib/claude-release-watch.js";
 import {
   routedModelIdsFromCheckout,
-  watchSuccessorModels,
   type SuccessorAlert,
   type SuccessorWatchOptions,
   type SuccessorWatchReading,
@@ -3091,7 +3091,7 @@ import { branchCitationPattern, branchNamesFingerprint, containingPullState, dec
 import { repoRoot, resolveOwnerRepo, resolveRepoRoot } from "./lib/repo-location.js";
 import { daemonTargetRecordPath, readDaemonTargetRecord, resolveVerbPlanRoot, type VerbPlanRoot } from "./lib/repo-location.js";
 import { catalogTasksForVerb, resolveVerbTask } from "./lib/verb-task-lookup.js";
-import { planAmendmentReceipt, taskAwaitsAmendment } from "./lib/refusal-amendment.js";
+import { planAmendmentReceipt, taskAwaitsAmendment, triageAmendmentCandidate, verifiedProofProposal } from "./lib/refusal-amendment.js";
 import { boundGitCall, fetchOriginRetryingRefLock, fetchOriginRetryingRefLockAsync, GIT_FETCH_KILL_GRACE_MS, killAfterGrace, type AsyncGitRunner } from "./lib/git-fetch-retry.js";
 import { resolveOwnerRepoAt, resolveOwnerRepoAtAsync } from "./lib/owner-repo.js";
 import { resolveRepoLayout } from "./lib/repo-layout.js";
@@ -3141,6 +3141,7 @@ export function buildEscalationTriageRuntime(
     judge?: (e: Escalation) => Promise<EscalationJudgeVerdict>;
     spawnJudge?: typeof spawnWorker;
     amend?: (e: Escalation, deps: EscalateDeps<AsyncIssueGateway>) => Promise<string>;
+    draftAmendments?: SweepDeps["draftRefusalAmendments"];
     kick?: (e: Escalation) => void;
   } = {},
 ): ((deps: EscalateDeps<AsyncIssueGateway>) => EscalateTriageSettings) & { refresh(ledgerPath: string): Promise<void> } {
@@ -3189,6 +3190,8 @@ export function buildEscalationTriageRuntime(
     const policy = parseEscalationTriagePolicy((io.readPolicy ?? (() => readEscalationTriagePolicySource(root)))());
     pass ??= newTriagePass();
     const receipts = new Map<string, string>();
+    // W1-T17657: what `evidence` found for each task, so the amendment executor makes no ledger read of its own.
+    const proofProposals = new Map<string, ReturnType<typeof verifiedProofProposal>>();
     return {
       mode: policy.mode, pass, asyncExecutors: true,
       evidence: (e) => {
@@ -3208,6 +3211,7 @@ export function buildEscalationTriageRuntime(
           }
         }
         if (tornHandled && e.class !== "MANUAL" && e.class !== "HARD_STOP") throw new Error("escalation precision history is unreadable");
+        proofProposals.set(e.taskId, verifiedProofProposal(history, e.taskId, e.headSha));
         const strike = [...history].reverse().find((row) => row.step === "fix.dispatch" && row.task_id === e.taskId &&
           row.head_sha === e.headSha && row.kind !== "proof_amendment");
         const previousCause = strike?.mode === "ci-log" ? "ci" : strike?.mode === "merge-conflict" ? "conflict" :
@@ -3251,12 +3255,14 @@ export function buildEscalationTriageRuntime(
         },
         plan_amendment_pr: async (e) => {
           if (io.amend) return io.amend(e, deps);
-          const plan = loadPlan(join(root, "plan", "tasks.yaml"));
-          const effects = buildSweepEffects({ owner, repo, config, ledgerPath: deps.ledgerPath, runId: deps.runId,
-            plan, policy: DEFAULT_SWEEP_POLICY, log: (step, extra = {}) => appendLedger(deps.ledgerPath,
-              { run_id: deps.runId, task_id: e.taskId, step, ...extra }) });
-          const [result] = await effects.draftRefusalAmendments!([{ taskId: e.taskId, runId: e.runId ?? deps.runId,
-            reportExcerpt: e.detail, refusals: [{ criterion: 1, refusalClass: "proof-unexecutable-at-head", detail: e.summary }] }]);
+          const draft = io.draftAmendments ?? buildSweepEffects({ owner, repo, config, ledgerPath: deps.ledgerPath, runId: deps.runId,
+            plan: loadPlan(join(root, "plan", "tasks.yaml")), policy: DEFAULT_SWEEP_POLICY,
+            log: (step, extra = {}) => appendLedger(deps.ledgerPath, { run_id: deps.runId, task_id: e.taskId, step, ...extra }),
+          }).draftRefusalAmendments!;
+          // W1-T17657: a verified proposal for this head is written as the proof itself (and expedited), not as a pointer.
+          const [result] = await draft([triageAmendmentCandidate(
+            { taskId: e.taskId, runId: e.runId ?? deps.runId, summary: e.summary, detail: e.detail },
+            proofProposals.get(e.taskId))]);
           return planAmendmentReceipt(e.taskId, result);
         },
         rekick_once: (e) => {
@@ -10310,15 +10316,15 @@ function consoleParityPrOpenGuard(opts: NonNullable<Parameters<typeof runTaskFro
     return { options: opts, host };
   }
 
-  const gate = opts.preopenGate ?? ((cwd: string) => {
+  const gate = opts.preopenGate ?? ((cwd: string, signal?: AbortSignal) => {
     const stateDir = dirname(ledgerPathFor(opts.config ?? loadConfig()));
-    return runPreopenGate(cwd, { history: { stateDir, readRows: () => readPreopenGateRows(stateDir) } });
+    return runPreopenGate(cwd, { history: { stateDir, readRows: () => readPreopenGateRows(stateDir) }, signal });
   });
   let parityRefusal: { cwd: string; detail: string } | undefined;
   const options: typeof opts = {
     ...opts,
-    preopenGate: async cwd => {
-      const result = await gate(cwd);
+    preopenGate: async (cwd, signal) => {
+      const result = await gate(cwd, signal);
       const detail = result.kind === "fail" && result.failedSteps.includes("ci-checks:console-parity")
         ? result.failedDetail?.["ci-checks:console-parity"] : undefined;
       parityRefusal = detail && /^UNMAPPED — neither a console route nor a CLI_ONLY reason /m.test(detail)
@@ -22307,7 +22313,7 @@ export function buildMeasurementCadenceDaemonHooks(deps: {
       );
       const successorRunId = `MODEL-SUCCESSOR-CADENCE-${cadenceClock.now()}`;
       const successorLedgerPath = ledgerPathFor(configFor());
-      const successorWatch = deps.successorWatch ?? ((opts: SuccessorWatchOptions) => watchSuccessorModels(opts));
+      const successorWatch = deps.successorWatch ?? buildModelReleaseWatch({ checkoutRoot: repoRoot, stateDir: join(root, "state"), clock: cadenceClock });
       const successorWatchReading = await successorWatch({
         config: configFor(),
         routedModels: routedModelIdsFromCheckout(repoRoot),
@@ -43547,7 +43553,7 @@ const COMMANDS: readonly CommandSpec[] = [
     name: "field-trials",
     syntax: "rmd field-trials [--source <label>=<owner/repo>]... [--ledger <label>=<state-dir>]... [--out-dir <dir>] [--consent <file>] [--case-files <file>] [--max-pages <n>] [--offline] [--revoke <release-id>] [--field-note <out> [--site-registry <file>]] [--json] [--refresh-step <name>=<exit-code|skipped>]... [--refresh-script-blob <sha1>] [--refresh-record-only]",
     summary: "Join the ledger union and GitHub history into observational field-trials aggregates.",
-    detail: "W1-T4574: one operator-invoked, resumable snapshot pass. For each source repository (default config.fleetRepos as core, site and console; only core's ledger is on this host unless --ledger names another) it reads the audited three-form ledger union and GitHub pull requests, main commits, deployments and per-PR reviews, commits and first-commit check runs until the pass's work is done, waiting out the installation rate limit and checkpointing as it goes (W1-T14778; --max-pages is an optional operator override with no built-in maximum); an interrupted sweep resumes from its stored page and only a completed sweep advances its watermark. PRs link to plan tasks by the trailer, branch and ledger credit paths separately; unmatched and ambiguous links are counted. It derives five observational families by source, week and task class: model adoption (requested, selected and served models apart; source merge, runtime boot and first exposure apart), the automation funnel with missing-join and human-touch counts per stage, PR repair and correctness signals with an unknown bucket, flow and recovery times with open work censored (Kaplan-Meier) and DORA commit-to-deploy lead time, and learning-loop yield. A merge is never a deployment and a green check is never correctness. The snapshot is private under --out-dir (default <root>/state/field-trials). With --consent it writes a dated, pseudonymised candidate release that withholds small cells and is refused if any private join key appears; --revoke withdraws one. W1-T10831: --field-note <out> reads the latest private snapshot without refreshing it and writes a candidate-unreviewed envelope for the site's model-field-note-v1 importer: rows per selected model and task class over whole UTC days from the end of the last exported window, under the site's own disclosure rule and row limit, from sources with a live --consent receipt that are active aggregate-public in the pinned site registry (--site-registry names a newer revision); it never stamps a review. A failed refresh keeps the last known good release. W1-T10830: --refresh-step carries routing-review, case-files and snapshot exit states; --refresh-script-blob identifies the running collector. Refresh metadata appends one field-trials.refresh outcome through recordFieldTrialsRefresh; --refresh-record-only records a failed snapshot without rebuilding it. Consecutive step failures raise deduplicated alerts and recovery resolves them. W1-T10832: after a good refresh pass with --consent and online, it exports the field-note candidate and runs the site's own --daily-stage importer in a fresh checkout of craigoley/remudero-site main; on staged, once a token scoped to the site proves the App installation holds Contents and Pull requests write (else site-grant-missing names the grant), it keeps ONE ready import PR open on branch field-trials/daily-field-note over REST (opened, or updated in place), on unchanged or refused it opens nothing, and every outcome is carried in the field-trials.refresh row. Core never stamps reviewedBy or reviewedAt and never arms, approves or merges, and the sweep holds every field-trials/ head for its owner: the owner's merge is the review. It gates no PR, changes no routing and spends nothing.",
+    detail: "W1-T4574: one operator-invoked, resumable snapshot pass. For each source repository (default config.fleetRepos as core, site and console; only core's ledger is on this host unless --ledger names another) it reads the audited three-form ledger union and GitHub pull requests, main commits, deployments and per-PR reviews, commits and first-commit check runs until the pass's work is done, waiting out the installation rate limit and checkpointing as it goes (W1-T14778; --max-pages is an optional operator override with no built-in maximum); an interrupted sweep resumes from its stored page and only a completed sweep advances its watermark. PRs link to plan tasks by the trailer, branch and ledger credit paths separately; unmatched and ambiguous links are counted. It derives five observational families by source, week and task class: model adoption (requested, selected and served models apart; source merge, runtime boot and first exposure apart), the automation funnel with missing-join and human-touch counts per stage, PR repair and correctness signals with an unknown bucket, flow and recovery times with open work censored (Kaplan-Meier) and DORA commit-to-deploy lead time, and learning-loop yield. A merge is never a deployment and a green check is never correctness. The snapshot is private under --out-dir (default <root>/state/field-trials). With --consent it writes a dated, pseudonymised candidate release that withholds small cells and is refused if any private join key appears; --revoke withdraws one. W1-T10831: --field-note <out> reads the latest private snapshot without refreshing it and writes a candidate-unreviewed envelope for the site's model-field-note-v1 importer: rows per selected model and task class over whole UTC days from the end of the last exported window, under the site's own disclosure rule and row limit, from sources with a live --consent receipt that are active aggregate-public in the pinned site registry (--site-registry names a newer revision); it never stamps a review. A failed refresh keeps the last known good release. W1-T10830: --refresh-step carries routing-review, case-files and snapshot exit states; --refresh-script-blob identifies the running collector. Refresh metadata appends one field-trials.refresh outcome through recordFieldTrialsRefresh; --refresh-record-only records a failed snapshot without rebuilding it. Consecutive step failures raise deduplicated alerts and recovery resolves them. W1-T10832: after a good refresh pass with --consent and online, it exports the field-note candidate and runs the site's own --daily-stage importer in a fresh checkout of craigoley/remudero-site main; on staged, once a token scoped to the site proves the App installation holds Contents and Pull requests write (else site-grant-missing names the grant), it keeps ONE ready import PR open over REST, on branch consented-field-trials-data/daily when every staged file is a kind of data the owner approved for standing publication, else on field-trials/daily-field-note (opened, or updated in place), on unchanged or refused it opens nothing, and every outcome is carried in the field-trials.refresh row. Core never stamps reviewedBy or reviewedAt and never arms, approves or merges, and the sweep holds every field-trials/ head for its owner's merge, while the fleet merges the approved-data branch once its checks and review pass. It gates no PR, changes no routing and spends nothing.",
   },
   {
     name: "ci-failures",
@@ -45057,7 +45063,8 @@ async function main(
   // W1-T17591: one row per ten minutes naming the code that inflated this process's gzip ledger rotations.
   installLedgerRotationReadSink((reads) => appendLedger(ledgerPathFor(loadConfig()),
     { run_id: "ledger-union", task_id: "_ledger", step: LEDGER_ROTATION_READS_STEP, host: hostname(), pid: process.pid, verb: process.argv[2] ?? "", ...reads }));
-  installStarvationAlertSink(spoolingStarvationAlert({ source: "memory-budget", host: hostname(), clock: systemClock }));
+  const starvationSpool = { source: "memory-budget", host: hostname(), clock: systemClock };
+  installStarvationAlertSink(spoolingStarvationAlert(starvationSpool), spoolingStarvationClear(starvationSpool));
   // W1-T2893: `arg` (== rest[0]) is no longer read here — each HANDLERS entry that needs it
   // (registry.ts's REGISTRY, built above) derives its own from `rest`, since the old flat
   // if-ladder this replaced is gone and this was its only remaining reader in main() itself.

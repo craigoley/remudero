@@ -830,6 +830,124 @@ function suitesWalkingSource(
   });
 }
 
+/** A name for this repository's own tree in a test's text; a `repoRoot:` option is the caller's tree, not this one. */
+const NAMES_THIS_TREE = /\b(?:REPO_ROOT|ROOT|__dirname|__filename)\b|\brepoRoot\s*\(|\bprocess\.cwd\b|\bimport\.meta\b/;
+/** A child process: with neither a `cwd` nor `-C` it runs in this tree. */
+const CHILD_CALL = /(?<![.\w])(?:execFileSync|execFile|execSync|exec|spawnSync|spawn|fork)\s*\(/g;
+/** A child or a file read handed on as a value, so its arguments are given where this file does not show them. */
+const RUNNER_HANDED_ON = /\bpromisify\s*\(|[(,]\s*(?:execFileSync|execFile|execSync|spawnSync|readFileSync)\s*[,)]/;
+const FILE_READ_CALL = /(?<!\w)(?:readFileSync|readFile|createReadStream|existsSync|statSync|lstatSync|readdirSync|readdir|opendirSync|globSync|cpSync|copyFileSync|openSync)\s*\(/g;
+/** A repository path written out whole: joined onto this tree's root, or a URL beside the test. */
+const WHOLE_TREE_PATH = /\b(?:path\.)?(?:join|resolve)\(\s*(?:REPO_ROOT|ROOT|repoRoot\(\))((?:\s*,\s*["'][^"'\n]+["'])+)\s*,?\s*\)/g;
+/** The declaration or import that gives this tree's root its name; it reads nothing by itself. */
+const ROOT_DECLARATION = /\bimport\s[^;]*?\bfrom\s*["'][^"']*["']\s*;|\bconst\s+(?:REPO_ROOT|ROOT)\s*=\s*[^;\n]*\bimport\.meta\b[^;\n]*;/g;
+
+/** The text of a call's arguments, from the offset after its opening bracket to the bracket that closes it. */
+function argumentsOfCall(code: string, text: string, from: number): string {
+  let end = from;
+  for (let depth = 1; end < code.length; end++) {
+    if ("([{".includes(code[end]!)) depth++;
+    else if (")]}".includes(code[end]!) && --depth === 0) break;
+  }
+  return text.slice(from, end);
+}
+
+/** W1-T17853 — what a test text reads of the tree it runs in: `paths` it writes out whole, or `built` when it may read
+ *  any path, because the name is put together, handed on, or read in a way this cannot follow. */
+function treeReads(raw: string): { paths: ReadonlySet<string>; built: boolean } {
+  const paths = new Set<string>();
+  const text = stripComments(raw).replace(ROOT_DECLARATION, " ").replace(WHOLE_TREE_PATH, (_, parts: string) => {
+    paths.add(normalize([...parts.matchAll(/["']([^"'\n]+)["']/g)].map((m) => m[1]!).join("/")).replace(/\/$/, ""));
+    return '""';
+  });
+  if (NAMES_THIS_TREE.test(text) || RUNNER_HANDED_ON.test(text)) return { paths, built: true };
+  const code = maskLiterals(text);
+  const argumentsAt = (call: RegExpMatchArray): string => argumentsOfCall(code, text, call.index! + call[0].length);
+  for (const call of code.matchAll(CHILD_CALL)) {
+    if (!/\bcwd\b|["']-C["']/.test(argumentsAt(call))) return { paths, built: true };
+  }
+  for (const call of code.matchAll(FILE_READ_CALL)) {
+    // A path with no folder before it is read from the tree the test runs in; a name may hold one.
+    const given = argumentsAt(call).trim();
+    const [, joined, literal, name] = /^((?:path\.)?(?:join|resolve)\(\s*|`\$\{)?(?:["'`]([^"'`]*)|([\w$]+)\s*(?:[,)}]|$))/.exec(given) ?? [];
+    if (literal !== undefined && !/^(?:\/|\$\{)/.test(literal)) {
+      if (joined !== undefined || literal.includes("${")) return { paths, built: true };
+      paths.add(normalize(literal).replace(/\/$/, ""));
+    } else if (name !== undefined && !holdsAnotherTree(code, text, name, joined !== undefined)) return { paths, built: true };
+  }
+  return { paths, built: false };
+}
+
+/** Whether a name holds a path in another tree: each value it is given in this file is joined onto a folder or made as a
+ *  scratch one. A `folder` others are joined onto is taken for one unless this file gives it a relative path. */
+function holdsAnotherTree(code: string, text: string, name: string, folder: boolean): boolean {
+  const given = [...code.matchAll(new RegExp(`\\b(?:const|let)\\s+${literalPattern(name)}\\b[^=\\n]*=(?![=>])`, "g"))]
+    .map((m) => text.slice(m.index + m[0].length, code.indexOf(";", m.index)).trim());
+  if (folder) return !given.some((value) => /^(?:(?:path\.)?(?:join|resolve)\(\s*)?["'`](?!\/|\$\{)/.test(value));
+  return given.length > 0 && given.every((value) => {
+    const base = /^(?:(?:path\.)?(?:join|resolve)\(\s*|`\$\{)([\w$]+)/.exec(value)?.[1];
+    return base === undefined ? /^mkdtempSync\(/.test(value) : base === name || holdsAnotherTree(code, text, base, true);
+  });
+}
+
+/** Whether a test hands a src/ path to what it takes from the helper at `spec`: in a call's arguments, in a value those name,
+ *  through what such a call gave back, or by handing the helper's function on. */
+function handsHelperASourcePath(raw: string, spec: string): boolean {
+  const text = stripComments(raw);
+  const code = maskLiterals(text);
+  const imported = [...text.matchAll(/\bimport\s([^'"`;]*?)\bfrom\s*["']([^"']+)["']/g)].filter((m) => m[2] === spec)
+    .flatMap((m) => [...m[1]!.matchAll(/(?<!\btype\s+)\b(?!type\b|as\b)([\w$]+)\b(?!\s+as\b)/g)].map((n) => n[1]!));
+  const valueOf = (name: string): string => [...code.matchAll(new RegExp(`\\b(?:const|let)\\s+${literalPattern(name)}\\b[^=\\n]*=(?![=>])|\\bfor \\((?:const|let) ${literalPattern(name)} of `, "g"))]
+    .map((m) => text.slice(m.index + m[0].length, code.indexOf(m[0].startsWith("for") ? "{" : ";", m.index + m[0].length))).join("\n");
+  const namesSource = (given: string, hops: number): boolean => /["'`\s](?:\.{1,2}\/)*src(?:\/|["'`])/.test(` ${given}`) ||
+    (hops > 0 && [...new Set(given.match(/(?<![\w$.])[A-Za-z_$][\w$]*/g))].some((name) => namesSource(valueOf(name), hops - 1)));
+  return imported.some((name) => {
+    const taken = literalPattern(name);
+    if (new RegExp(`[(,]\\s*${taken}\\s*[,)]`).test(code.replace(/\bimport\s[^;]*;/g, ""))) return true;
+    const gaveBack = [...code.matchAll(new RegExp(`\\bconst\\s+([\\w$]+)[^=;\\n]*=\\s*(?:await\\s+)?${taken}\\(`, "g"))].map((m) => literalPattern(m[1]!));
+    return [...code.matchAll(new RegExp(`(?<![\\w$.])(?:${[taken, ...gaveBack].join("|")})(?:\\.[\\w$]+)*\\(`, "g"))]
+      .some((call) => namesSource(argumentsOfCall(code, text, call.index + call[0].length), 2));
+  });
+}
+
+/** W1-T17853 — the `named` src/ files a test reads, imports or lists, out of those its text names. A test that reads this
+ *  tree by a name it builds keeps them all, as does one that hands a src/ path to a helper that does, or whose helper
+ *  cannot be read: only a name shown to be unread is left out. `readSource` answers a test/ helper's text at the same commit. */
+export function sourceFilesATestReads(
+  suite: string, text: string, named: readonly string[], readSource: (path: string) => string | undefined,
+): string[] {
+  const own = treeReads(text);
+  if (own.built) return [...named];
+  const resolveHere = (spec: string): string | undefined => spec.startsWith(".")
+    ? normalize(join(dirname(suite), spec)) : /^#(?:src|scripts|test)\//.test(spec) ? spec.slice(1) : undefined;
+  const bases = new Map(specifiers(stripComments(text)).flatMap((spec): Array<[string, string]> => {
+    const base = resolveHere(spec);
+    return base === undefined ? [] : [[base, spec]];
+  }));
+  const imported = new Set([...bases.keys()].map((base) => resolveBase(base, new Set(named))));
+  const reads = (paths: ReadonlySet<string>, file: string): boolean => [...paths].some((p) => file === p || file.startsWith(`${p}/`));
+  const left = named.filter((file) => !imported.has(file) && !reads(own.paths, file));
+  if (left.length === 0) return [...named];
+  const files = new Map([[suite, text]]);
+  const helpers = new Map<string, string>();
+  for (const [base, spec] of bases) {
+    // The root helper gives only the root itself, and treeReads follows every use of that name.
+    if (!base.startsWith("test/") || base === "test/helpers/repo-root.js") continue;
+    const helper = base.replace(/\.([cm]?)js$/, ".$1ts");
+    const source = readSource(helper);
+    if (source === undefined) return [...named];
+    files.set(helper, source);
+    helpers.set(helper, spec);
+  }
+  const held = new Set([...helpers].flatMap(([helper, spec]) => {
+    const theirs = treeReads(files.get(helper)!);
+    return theirs.built && handsHelperASourcePath(text, spec) ? left : left.filter((file) => reads(theirs.paths, file));
+  }));
+  const lists = (changed: readonly string[]): boolean => suitesWalkingSource(changed, files, new Map([[suite, new Set(helpers.keys())]])).includes(suite);
+  const listsAny = lists(left);
+  return named.filter((file) => !left.includes(file) || held.has(file) || (listsAny && lists([file])));
+}
+
 /** THE SELECTOR — see the file header. Pure: it decides from `input` alone. */
 export function selectAffectedSuites(changed: readonly string[], input: AffectedSuitesInput): AffectedSelection {
   const files = changed.filter((f) => f.length > 0);
