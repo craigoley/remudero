@@ -1697,6 +1697,7 @@ import {
   postReviewStatusGuarded,
   refreshReviewPublisherToken as refreshInstallationToken,
   planOnlyDiff,
+  planOnlyPaths,
   type ReviewTaskNarrativeInput,
   reviewInputDigest,
   cappedReason,
@@ -19627,9 +19628,10 @@ export async function lintPlanCommand(rest: string[], deps: LintPlanStatusDeps =
       // behaviour: this only ever ADMITS a forward reference, never refuses one.
       if (planOnlyFilingDiff === undefined) {
         try {
-          planOnlyFilingDiff = planOnlyDiff(
-            hostWorktreeGit(checkoutRoot, ["diff", "--no-ext-diff", `${scopeBase}...HEAD`], { maxBuffer: 1 << 26 }),
-          );
+          const committed = hostWorktreeGit(checkoutRoot, ["diff", "--no-ext-diff", `${scopeBase}...HEAD`], { maxBuffer: 1 << 26 });
+          // W1-T17981: a planning run lints its filing BEFORE it commits. With no commit to read, the uncommitted paths are the
+          // filing; classified as nothing, its findings only warned here and then blocked the pull request's own review.
+          planOnlyFilingDiff = committed.trim() === "" ? planOnlyPaths(uncommittedPaths(checkoutRoot)) : planOnlyDiff(committed);
         } catch (error) {
           // NOT A BARE CATCH, and not only to satisfy the census: an unreadable diff here silently
           // widens what the linter admits (a forward reference is ADMITTED, never refused), so the one thing a reader needs is WHY it could not be read.
@@ -34966,6 +34968,12 @@ export const TRIAGE_CASH_TOOLS: readonly string[] = TRIAGE_WORKER_TOOLS.filter((
  */
 function worktreeMergeBase(worktreePath: string): string {
   return hostWorktreeGit(worktreePath, ["merge-base", "origin/main", "HEAD"]).trim();
+}
+
+/** Paths that differ from HEAD, untracked ones included. Reads HEAD, not a base, so a moved origin/main adds nothing. */
+function uncommittedPaths(checkoutRoot: string): string[] {
+  return [["diff", "--name-only", "HEAD"], ["ls-files", "--others", "--exclude-standard"]]
+    .flatMap((args) => hostWorktreeGit(checkoutRoot, args).split("\n")).filter(Boolean);
 }
 
 export function worktreeChangedFiles(worktreePath: string): string[] {

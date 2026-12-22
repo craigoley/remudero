@@ -7109,6 +7109,11 @@ export function planOnlyDiff(diff: string): boolean {
   return planOnlyFromFiles(diffFiles, enforcementDataInDiff(diffFiles));
 }
 
+/** {@link planOnlyDiff} for a caller that holds changed paths and no diff: a filing whose files are not committed yet. */
+export function planOnlyPaths(paths: string[]): boolean {
+  return planOnlyFromFiles(paths, enforcementDataInDiff(paths));
+}
+
 /** Include header paths for mode-only/rename-only diffs, which have no added or removed body lines. */
 function planClassificationFiles(diff: string): string[] {
   const files = new Set(changedFiles(walkDiff(diff)));
