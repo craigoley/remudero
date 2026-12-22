@@ -7624,7 +7624,8 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         if (remedy === "id-reservation") {
           let reservedTaskId: string;
           try {
-            reservedTaskId = reservePlanRepairTaskId(opts.worktreePath, opts.branch, undefined, deps.log);
+            reservedTaskId = reservePlanRepairTaskId(opts.worktreePath, opts.branch, undefined, deps.log,
+              { owner: opts.reviewBase.owner, repo: opts.reviewBase.repo, stateDir: join(opts.config.root, "state") });
           } catch (error) {
             const reason = `needs-design task id reservation failed: ${String(error)}`;
             deps.log("fix.needs_design_routed", { ...routed, outcome: "refused", reason });

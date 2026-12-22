@@ -5648,8 +5648,9 @@ export interface DraftTaskIdMintDeps {
    *  placeholder count is known, before anything is reserved. */
   mint(): { n: number; degraded: { source: string; reason: string }[] };
   /** Reserve `count` ids at or above `startId` as a block; THROWS on a non-contention failure, such as an unwritable
-   *  state dir. */
-  reserveBlock(startId: number, count: number): { ids: number[] };
+   *  state dir. `taskIds` are the ids as reserved: a product repository's carry its own prefix (W1-T18017). Without it
+   *  they are W1 ids. */
+  reserveBlock(startId: number, count: number): { ids: number[]; taskIds?: string[] };
 }
 
 export type DraftTaskIdMaterialization =
@@ -5670,7 +5671,7 @@ function undeclaredInvariantRefusals(fragmentYaml: string, proposalId: string): 
   return out.length > 0 ? { ok: false, reason: out.join("; ") } : { ok: true };
 }
 
-/** Materialize `NEW-…` placeholders into concrete, RESERVED `W1-Tnnn` ids. DEGRADE HONESTLY, NEVER GUESS: a degraded
+/** Materialize `NEW-…` placeholders into concrete, RESERVED ids. DEGRADE HONESTLY, NEVER GUESS: a degraded
  *  mint, a reservation failing for anything but contention, or an id that would land unminted (W1-T9292, #11402)
  *  REFUSES, and the caller must treat `{ ok: false }` as "write nothing, open no PR" (it releases what was reserved). */
 export function materializeDraftTaskIds(
@@ -5696,14 +5697,14 @@ export function materializeDraftTaskIds(
     return { ok: false, reason: `task-id mint degraded — refusing rather than risk a collision: ${sources}` };
   }
 
-  let block: { ids: number[] };
+  let block: { ids: number[]; taskIds?: string[] };
   try {
     block = deps.reserveBlock(mint.n, placeholders.length);
   } catch (e) {
     return { ok: false, reason: `task-id reservation failed: ${String((e as Error)?.message ?? e)}` };
   }
 
-  const mapping = new Map<string, string>(placeholders.map((placeholder, i) => [placeholder, `W1-T${block.ids[i]}`]));
+  const mapping = new Map<string, string>(placeholders.map((placeholder, i) => [placeholder, block.taskIds?.[i] ?? `W1-T${block.ids[i]}`]));
   const fragmentYaml = substitutePlaceholderIds(payload.fragmentYaml, mapping);
   const stampLine = substitutePlaceholderIds(payload.stampLine, mapping);
   const residue = unmintedDraftResidue(fragmentYaml, stampLine, new Set());
