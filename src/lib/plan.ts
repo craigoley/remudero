@@ -713,7 +713,6 @@ function isFlowBlockerRemedyShape(task: Task): boolean {
   return (
     task.author_class === "machine" &&
     task.status !== "blocked" &&
-    (task.depends_on ?? []).length === 0 &&
     LADDER_REMEDY_ORIGINS.some((prefix) => task.origin?.startsWith(prefix) === true) &&
     files.some((f) => /^(src|scripts)\//.test(f)) &&
     files.every((f) => /^(src|scripts)\//.test(f) || NEW_TEST_FILE.test(f))
@@ -772,19 +771,20 @@ function isCiLearningProposalShape(files: readonly string[]): boolean {
   return files.length === 2 && slug !== undefined && fixture === `test/fixtures/golden-verdicts/${slug}/criteria.yaml`;
 }
 
+/** W1-T17792: a dependency does not end the wait: a parked draft cannot dispatch, so its dependency holds nothing back
+ *  yet. A ci-learning record alone still needs an empty depends_on (W1-T10027). */
 function isParkedMachineProposal(task: Task): boolean {
   if (isFlowBlockerRemedyProposal(task)) return true;
   if (task.author_class === "machine" && task.verify === "human" && task.status !== "blocked" &&
-      (task.depends_on ?? []).length === 0 && (isExpiringFixtureDefuseShape(task) || isScoutDraftShape(task) || isCommentCompressionShape(task) || isRatchetHeadroomShape(task))) return true;
+      (isExpiringFixtureDefuseShape(task) || isScoutDraftShape(task) || isCommentCompressionShape(task) || isRatchetHeadroomShape(task))) return true;
   if (task.author_class === "machine" && task.verify === "human" && task.status !== "blocked" &&
-      (task.depends_on ?? []).length === 0 && (isCiFrictionRemedyProposal(task) || isHotFileRemedyProposal(task) || isPapercutRemedyShape(task))) return true;
+      (isCiFrictionRemedyProposal(task) || isHotFileRemedyProposal(task) || isPapercutRemedyShape(task))) return true;
   return (
     task.author_class === "machine" &&
     task.verify === "human" &&
     task.status !== "blocked" &&
-    (task.depends_on ?? []).length === 0 &&
     (isSelectorShadowEdgeShape(task) || isFlakeIncidentShape(task) ||
-      (task.origin?.startsWith("ci-learning:") === true && isCiLearningProposalShape(task.files ?? [])) ||
+      (task.origin?.startsWith("ci-learning:") === true && (task.depends_on ?? []).length === 0 && isCiLearningProposalShape(task.files ?? [])) ||
       (task.files?.length === 1 &&
         ((task.origin?.startsWith("ci-friction:") === true && task.files[0] === "docs/ci-friction-remedies.md") ||
           (task.origin?.startsWith("host-resource:") === true && task.files[0] === "deploy/rmd-host-cleanup.sh"))))
@@ -2218,6 +2218,9 @@ export function machineFilingAdmissionViolations(
       `task ${task.id} is not selectable by runnableCandidates under the current releasedIds: ` +
         `task ${task.id} is verify:human — not auto-runnable by the proto-runner`,
     );
+  } else if (!context.releasedIds.has(task.id) && isParkedMachineProposal(task)) {
+    const absent = task.depends_on.filter(id => !context.plan.byId.has(id));
+    if (absent.length > 0) reasons.push(`task ${task.id} depends on task(s) missing from the plan: ${absent.join(", ")}`);
   } else {
     const unknown = new Map<string, string>();
     const unmet = unmetDependencies(context.plan, task, candidate => {

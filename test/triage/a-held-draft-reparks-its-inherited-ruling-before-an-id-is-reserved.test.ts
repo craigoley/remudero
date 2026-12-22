@@ -94,12 +94,13 @@ test("W1-T14204 criterion 1: the rebuild and follow-up drop the parent ruling be
 test("W1-T14204 criterion 2: a refused draft records every blocking check before reserving or landing", async () => {
   // W1-T16843 raises a held draft that spans several concerns to risk:high, so sizing no longer refuses the rebuild
   // itself. The rebuild still blocks on a declared path that exists nowhere; the split rewrites a parent still queued
-  // at risk:low across two concerns, which blocks on sizing as well as admission.
+  // at risk:low across two concerns, which blocks on sizing as well as admission. W1-T17792: the parent's new dependency
+  // on its child no longer blocks it, so the split names the missing path too.
   const missing = "src/lib/fix-lane-gardener-outcome-store.ts";
   for (const [decision, text, checks, cause] of [
     [CLOSE, judgedParent({ status: "merged", files: [FILE, missing] }), ["machine-filing-admission"],
       /exist in neither the checkout nor the base tree: src\/lib\/fix-lane-gardener-outcome-store\.ts/],
-    [SPLIT, judgedParent({ files: [FILE, "test/gardeners/fix-lane-same-red-set.test.ts"] }),
+    [SPLIT, judgedParent({ files: [FILE, missing] }),
       ["machine-filing-admission", "sizing"], /spans 2 distinct subsystems/],
   ] as const) {
     const w = fixture(text);
