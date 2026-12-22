@@ -2,7 +2,7 @@
 // Record and ratchet the clock-signature census without hand-editing its JSON ledger.
 // Use --fix <src path> before pushing to migrate supported ISO conversions onto the Clock port.
 
-import { mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, ftruncateSync, openSync, readFileSync, readdirSync, statSync, writeFileSync, writeSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { parseArgs } from "node:util";
@@ -238,18 +238,6 @@ function migrateIsoConversions(root, key, source) {
   return Buffer.concat(parts).toString();
 }
 
-function replaceSource(path, before, after) {
-  const temp = mkdtempSync(join(dirname(path), ".clock-repair-"));
-  try {
-    const staged = join(temp, "source");
-    writeFileSync(staged, after, { encoding: "utf8", mode: statSync(path).mode });
-    if (readFileSync(path, "utf8") !== before) throw new Error("the source changed during repair");
-    renameSync(staged, path);
-  } finally {
-    rmSync(temp, { recursive: true, force: true });
-  }
-}
-
 export function main(argv, deps = {}) {
   const { values } = parseArgs({
     args: argv,
@@ -281,18 +269,24 @@ export function main(argv, deps = {}) {
   if (values.check || values["no-record"] || fix !== undefined) {
     const grown = growthRows(current, baseline);
     if (fix !== undefined && grown.length === 1 && grown[0].key === fix) {
+      let fd;
       try {
-        const path = join(root, fix);
-        const source = readFileSync(path, "utf8");
+        // One descriptor for the read and the write, so the file repaired is the file that was measured.
+        fd = openSync(join(root, fix), "r+");
+        const source = readFileSync(fd, "utf8");
         const repaired = migrateIsoConversions(root, fix, source);
         if (repaired !== source && growthRows({ [fix]: scanClockSignaturesFromText(repaired) }, baseline).length === 0) {
-          replaceSource(path, source, repaired);
+          const bytes = Buffer.from(repaired);
+          ftruncateSync(fd, 0);
+          for (let at = 0; at < bytes.length; ) at += writeSync(fd, bytes, at, bytes.length - at, at);
           console.log(`clock-signature-ratchet: repaired ${fix}`);
           return 0;
         }
       } catch (error) {
         console.error(`clock-signature-ratchet: could not repair ${fix}: ${String(error?.message ?? error)}`);
         return 2;
+      } finally {
+        if (fd !== undefined) closeSync(fd);
       }
     }
     if (grown.length > 0) {
