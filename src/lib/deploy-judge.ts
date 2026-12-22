@@ -620,6 +620,12 @@ export const LOOP_STALL_RELEASE = "loop_stall";
  * the floor.
  */
 export const IDLE_RELEASE = "idle_release";
+/** W1-T17764: the ledger's `held_by` for an idle release held because green heads wait for review: the boot would stop
+ *  every review start. */
+export const REVIEW_QUEUE_HOLD = "review_queue";
+/** bound kind: calibrated — W1-T17764: how long past the quiet window waiting reviews may hold the idle release. A review
+ *  lane that is itself stuck needs the restart, so the hold always ends. */
+export const IDLE_REVIEW_HOLD_MS = 30 * 60_000;
 
 /**
  * W1-T14360 — the expedite fast path. 2026-11-22: #20230, a fix for a live cost leak, merged nine minutes into a
@@ -677,7 +683,9 @@ export function coalesceFreshnessRestart(input: {
   stallShare?: number;
   /** W1-T14360: the pending commit's declared expedite ({@link pendingExpedite}); absent, the floor holds as before. */
   expedite?: FreshnessExpedite;
-}): { action: "restart" | "hold" | "defer"; reason: string; heldMs?: number; windowEndsAtMs?: number; expedite?: FreshnessExpedite } {
+  /** W1-T17764: the green heads waiting for review in the newest queue reading; undefined (no current reading) holds nothing. */
+  reviewsWaiting?: number;
+}): { action: "restart" | "hold" | "defer"; reason: string; heldMs?: number; windowEndsAtMs?: number; expedite?: FreshnessExpedite; heldBy?: string } {
   const { decision } = input;
   if (decision.action === "defer") return decision;
   const windowEndsAtMs = input.lastAdvanceAtMs + input.window.value;
@@ -699,6 +707,10 @@ export function coalesceFreshnessRestart(input: {
     }
     // A weight-0 advance (tests only) changes no code this daemon runs, so it gives an idle daemon nothing to restart for.
     if (decision.idle === true && decision.weight > 0 && input.nowMs >= windowEndsAtMs) {
+      const waiting = input.reviewsWaiting ?? 0;
+      if (waiting > 0 && input.nowMs < windowEndsAtMs + IDLE_REVIEW_HOLD_MS) {
+        return { action: "hold", reason: `idle, but ${waiting} green head(s) wait for review`, heldMs, windowEndsAtMs, heldBy: REVIEW_QUEUE_HOLD };
+      }
       return { action: "restart", reason: IDLE_RELEASE, heldMs, windowEndsAtMs };
     }
     return { action: "hold", reason: MIN_LIFETIME_HOLD, heldMs, windowEndsAtMs };
