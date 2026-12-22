@@ -1329,6 +1329,7 @@ import {
 import { routingAbCommand } from "./lib/routing-experiments.js";
 import { attributeAttemptOutcome } from "./lib/attempt-outcome-attribution.js";
 import { recordRoutingExperimentResults } from "./lib/routing-experiment-result.js";
+import { recordModelTrialResults } from "./lib/model-trial.js";
 import { recordRoutingPolicyEstimates } from "./lib/routing-policy-estimate.js";
 import { cashInvoiceAccounts, costExportDigest, newestCostExportAsync, readCashInvoiceReceipts, readCashInvoiceReceiptsAsync, reconcileCashInvoice, recordCashInvoiceFailure,
   recordCashInvoiceVerdicts, type CashInvoiceReconciliation, type CostExportSource } from "./lib/cash-invoice-reconcile.js";
@@ -1521,7 +1522,7 @@ import { findBuilderTranscript, fixLineageReplayCommand, LINEAGE_ARM_TOOLS, line
   type FixLineageCase, type FixLineagePorts } from "./lib/fix-lineage-replay.js";
 import { judgeInstanceLiveness, readLivenessRows, LIVENESS_WINDOW_MS } from "./lib/fleet-liveness.js";
 import { SEEDED_GOLDENS, replayGoldens, replayPassRate, recordReplayResults, type GoldenTask } from "./lib/replay.js";
-import { loadMounts, loadMountsWithFallback, mountsPath, resolveMount, type Mount, type Mounts } from "./lib/mounts.js";
+import { loadMounts, loadMountsWithFallback, mountsPath, resolveClaudeModelAlias, resolveMount, type Mount, type Mounts } from "./lib/mounts.js";
 import { runFixSelfCheckWith, type FixSelfCheckRunArgs } from "./lib/fix-self-check.js";
 import { loadMountHeadroomCells, MountSweepChildError } from "./lib/mount-exploration.js";
 import {
@@ -22260,6 +22261,7 @@ export function buildMeasurementCadenceDaemonHooks(deps: {
       if (deps.recordFire !== false) recordMeasurementCadenceFire(measurementCadenceMarkerPath(root), cadenceClock.date(), 24 * 60 * 60 * 1000);
       const coverageRunId = `MEASUREMENT-CADENCE-${cadenceClock.now()}`;
       await recordRoutingExperimentResults({ stateDir: join(root, "state"), today: cadenceClock.iso().slice(0, 10) });
+      await recordModelTrialResults({ stateDir: join(root, "state"), nowMs: cadenceClock.now() });
       // W1-T14146: the same provider choice, estimated from the auction's logged probabilities over all routed traffic.
       await recordRoutingPolicyEstimates({ stateDir: join(root, "state"), today: cadenceClock.iso().slice(0, 10) });
       await reconcileNewestCostExport(config, cadenceClock);
@@ -36926,8 +36928,11 @@ function createInboxBakeoffReplay(
             if (error instanceof OpenWeightAllowanceExhaustedError) refusals.set(candidate.id, error.limit);
             throw error;
           }
-          if (result.budgetRefused) {
-            const reason = result.cashAllowanceLimit ?? "fleet";
+          // The CLI answers from the next model when it cannot serve this one: that sample measures the other model.
+          const exact = resolveClaudeModelAlias(candidate.model, mounts.capabilities);
+          const answeredBy = !cash && result.servedModel && !result.servedModel.startsWith(exact) ? result.servedModel : undefined;
+          if (result.budgetRefused || answeredBy) {
+            const reason = answeredBy ? `answered by ${answeredBy}` : result.cashAllowanceLimit ?? "fleet";
             refusals.set(candidate.id, reason);
             return { ...result, text: "", blocks: [], usageRefusal: { matched: reason } };
           }

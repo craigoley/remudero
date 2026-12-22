@@ -93,6 +93,7 @@ test("a newer explicit incident scope removes recovered models instead of unioni
 test("candidate ladders are complete same-capability policy and an explicit pin never upgrades", () => {
   const ladder = capabilities();
   assert.deepEqual(ladder.claudeCandidates?.frontier, [
+    "claude-opus-5-6",
     "claude-opus-5-5",
     "claude-opus-5",
     "claude-opus-4-8",

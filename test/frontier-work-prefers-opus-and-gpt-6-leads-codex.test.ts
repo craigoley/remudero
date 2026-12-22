@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
-import { loadMounts, MountsError, mountsPath, type CapabilityLadder } from "#src/lib/mounts.js";
+import { loadMounts, MountsError, mountsPath, claudeCandidatesFrom, resolveClaudeModelAlias, type CapabilityLadder } from "#src/lib/mounts.js";
 import {
   policyForCapability,
   selectWorkerProviderForPolicy,
@@ -77,13 +77,13 @@ const LIVE_MODELS: CodexModelInfo[] = [
 // One shared bucket for every model, as measured: headroom ties, so row order decides.
 const LIVE_LIMITS = { rateLimitsByLimitId: { codex: { limitId: "codex", primary: { usedPercent: 71, windowDurationMins: 10080 } } } };
 
-test("Opus 5.5 leads the frontier Claude candidates and the Architect and retro ride it", () => {
+test("the Architect and retro ride the model the opus alias leads with", () => {
   const table = mounts();
-  assert.equal(table.capabilities?.claudeCandidates?.frontier[0], "claude-opus-5-5");
-  assert.equal(table.capabilities?.claudeCandidates?.frontier[1], "claude-opus-5", "Opus 5 trails as a same-capability fallback");
-  assert.equal(table.architect.model, "claude-opus-5-5");
-  assert.equal(table.synthesis.retro.model, "claude-opus-5-5");
-  assert.equal(table.capabilities?.claude["claude-opus-5-5"], "frontier");
+  const lead = resolveClaudeModelAlias("opus", table.capabilities);
+  assert.equal(table.capabilities?.claude[lead], "frontier");
+  assert.ok(claudeCandidatesFrom("opus", table.capabilities!).length > 1, "older frontier models trail as same-capability fallbacks");
+  assert.equal(table.architect.model, lead);
+  assert.equal(table.synthesis.retro.model, lead);
 });
 
 test("GPT-6 Luna leads economy, Sol leads balanced and frontier, and Terra is in no Codex row", () => {
