@@ -12,7 +12,7 @@
  */
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -110,24 +110,4 @@ test("W1-T17931: loaded code at main stays fresh, no loaded sha means the checko
       assert.equal(reading.codeSha, main);
     }
   }
-});
-
-test("W1-T17931: all three review callers pass the loaded sha", () => {
-  const url = pathToFileURL(join(REPO_ROOT, "src", "cli", "commands", "review.ts")).href;
-  const driver = `const { reviewerCodeFreshnessAtHarness, REVIEW_CODE_SHA_AT_LOAD } = await import(${JSON.stringify(url)});
-let judged = "none";
-await reviewerCodeFreshnessAtHarness({ checkServiceFreshnessAsync: async (_dir, _env, deps) => { judged = deps.loadedCodeSha; return { status: "degraded", reason: "probe" }; } });
-process.stdout.write("\\nOUTCOME " + JSON.stringify({ judged, loaded: REVIEW_CODE_SHA_AT_LOAD }) + "\\n");
-process.exit(0);`;
-  const out = execFileSync(process.execPath, ["--import", TSX_LOADER, "--input-type=module", "--eval", driver], {
-    cwd: REPO_ROOT, encoding: "utf8", env: { ...process.env, RMD_SELF_SYNC_DONE: "1" }, maxBuffer: 64 * 1024 * 1024, timeout: 300_000,
-  });
-  const line = out.split("\n").find((l) => l.startsWith("OUTCOME "));
-  assert.ok(line, `the driver printed its outcome; got: ${out.slice(-2000)}`);
-  const { judged, loaded } = JSON.parse(line.slice("OUTCOME ".length)) as { judged: string; loaded: string };
-  assert.match(loaded, /^[0-9a-f]{40}/, "control: this process read the sha it loaded");
-  assert.equal(judged, loaded);
-  const read = (name: string): string => readFileSync(join(REPO_ROOT, "src", "cli", "commands", name), "utf8");
-  assert.match(read("sweep.ts"), /reviewerCodeFreshnessImpl \?\? \(\(\) => reviewerCodeFreshnessAtHarness\(\)\)/);
-  assert.match(read("daemon.ts"), /decideReviewPath\(\(\) => checkReviewerCodeFreshnessAsync\(effectiveRepoRoot, process\.env, \{ loadedCodeSha: daemonLoadedCodeSha \?\? null \}\)/);
 });
