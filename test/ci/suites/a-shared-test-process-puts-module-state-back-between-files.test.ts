@@ -1,0 +1,81 @@
+/**
+ * 2026-12-22: test files that share one process share each module's own state. A queue reading left in
+ * review-precedence.ts by one file failed five tests of three other files on most main runs, because each file had to
+ * remember the reset. The pool now calls every listed reset before a file's first test.
+ */
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+import { test } from "node:test";
+
+// @ts-ignore the executable .mjs module has no declaration file.
+import { poolProbeArgs } from "#scripts/pool-leak-search.mjs";
+// @ts-ignore the executable .mjs module has no declaration file.
+import { spawnJudgedRun } from "#scripts/pure-test-pool.mjs";
+// @ts-ignore the executable .mjs module has no declaration file.
+import { DEFAULT_MANIFEST_RELATIVE_PATH, loadManifest } from "#scripts/test-tier-manifest.mjs";
+import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
+import { REPO_ROOT } from "#test/helpers/repo-root.js";
+
+const PRECEDENCE = JSON.stringify(pathToFileURL(join(REPO_ROOT, "src/lib/review-precedence.ts")).href);
+const WAITING = `import { test } from "node:test"; import assert from "node:assert/strict";
+import { greenHeadsWaitingForReview, recordChildAdmissionReading } from ${PRECEDENCE};\n`;
+
+/** Runs `files` (name to source) as one real shard pool of this repository; returns its status and output. The names end
+ *  in .mts: outside a package a .ts file loads as CommonJS, which gives it its own copy of the module. */
+function pooled(files: Record<string, string>): { status: number; output: string } {
+  const dir = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}pool-resets-`));
+  let output = "";
+  try {
+    const paths = Object.entries(files).map(([name, source]) => { const path = join(dir, name); writeFileSync(path, source); return path; });
+    const status = spawnJudgedRun(paths, {
+      cwd: REPO_ROOT, pool: true, role: "pool", log: () => {}, args: poolProbeArgs(loadManifest(join(REPO_ROOT, DEFAULT_MANIFEST_RELATIVE_PATH))),
+      spawn: (command: string, args: string[], options: { env: NodeJS.ProcessEnv }) => {
+        // This suite runs inside node's own runner, whose marker would make the child answer in that runner's format.
+        const { NODE_TEST_CONTEXT: _nested, ...env } = options.env;
+        const result = spawnSync(command, args, { ...options, env, stdio: "pipe", encoding: "utf8" });
+        output = `${result.stdout}${result.stderr}`;
+        return result;
+      },
+    }) as number;
+    return { status, output };
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+const LEAVES = `${WAITING}test("leaves a reading", () => { recordChildAdmissionReading(1_000, [], []); assert.equal(greenHeadsWaitingForReview(1_000, 60_000), 0); });\n`;
+
+test("W1-T17923 criterion 1: a file in a shared process does not read the state an earlier file left", () => {
+  const reads = `${WAITING}test("starts clean", () => { assert.equal(greenHeadsWaitingForReview(1_000, 60_000), undefined); });\n`;
+  const { status, output } = pooled({ "a.test.mts": LEAVES, "b.test.mts": reads });
+  assert.equal(status, 0, output);
+  assert.match(output, /# pass 2/);
+});
+
+test("W1-T17923 criterion 2: state set by a file's first test is still there for its second", () => {
+  const keeps = `${LEAVES}test("still reads it", () => { assert.equal(greenHeadsWaitingForReview(1_000, 60_000), 0); });\n`;
+  const { status, output } = pooled({ "a.test.mts": keeps });
+  assert.equal(status, 0, output);
+});
+
+test("W1-T17923 criterion 3: a pool of files that load without tsx runs as before, and every listed reset exists", async () => {
+  const { SHARED_STATE_RESETS } = await import("#scripts/pool-state-resets.mjs" as string) as { SHARED_STATE_RESETS: Array<[string, string]> };
+  assert.ok(SHARED_STATE_RESETS.length > 0);
+  for (const [path, name] of SHARED_STATE_RESETS) {
+    const module = await import(pathToFileURL(join(REPO_ROOT, path)).href) as Record<string, unknown>;
+    assert.equal(typeof module[name], "function", `${path} exports ${name}`);
+    assert.equal((module[name] as () => void).length, 0, `${name} takes no argument`);
+  }
+  const argvOf = (args: string[], pool: boolean) => {
+    let argv: string[] = [];
+    spawnJudgedRun(["x.test.mjs"], { cwd: REPO_ROOT, pool, role: "pool", log: () => {}, args, spawn: (_command: string, given: string[]) => { argv = given; return { status: 1 }; } });
+    return argv.filter((arg) => arg.includes("pool-state-resets.mjs")).length;
+  };
+  assert.equal(argvOf(["--test", "--import", "tsx"], true), 1, "control: a pool with tsx loads the resets");
+  assert.equal(argvOf(["--test"], true), 0);
+  assert.equal(argvOf(["--test", "--import", "tsx"], false), 0, "an isolated run needs no reset");
+});
