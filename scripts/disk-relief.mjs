@@ -110,9 +110,9 @@ async function childEntryStore() {
   return import(pathToFileURL(path.join(repo, "src/lib/child-entry-store.ts")).href);
 }
 
-const node = (script, args, extra = {}) =>
+const node = (script, args, env) =>
   execFileSync(process.execPath, ["--no-warnings", path.join(repo, script), ...args], {
-    encoding: "utf8", env: { ...process.env, ...extra }, maxBuffer: 64 * 1024 * 1024, stdio: ["ignore", "pipe", "pipe"], timeout: STEP_TIMEOUT_MS,
+    encoding: "utf8", env: { ...process.env, ...env }, maxBuffer: 64 * 1024 * 1024, stdio: ["ignore", "pipe", "pipe"], timeout: STEP_TIMEOUT_MS,
   });
 
 /** The cleanups, in order of what they cost to undo. `at` names the folders a step cleans; `run` returns how many entries went. */
@@ -144,7 +144,7 @@ export function reliefSteps({ base, home, root, scratch, now = Date.now(), env =
     {
       name: "package_store",
       at: [seeds],
-      run: () => JSON.parse(node("scripts/dependency-seeds.mjs", ["sweep", "--apply"])).filter(({ action }) => action !== "keep").length,
+      run: () => JSON.parse(node("scripts/dependency-seeds.mjs", ["sweep", "--root", seeds, "--apply"], env)).filter(({ action }) => action !== "keep").length,
     },
     {
       name: "rotation_digests",
@@ -166,7 +166,7 @@ export function reliefSteps({ base, home, root, scratch, now = Date.now(), env =
         const ready = path.join(root, "codex-sessions.ready");
         if (fs.existsSync(ready)) known.push(fs.readFileSync(ready, "utf8").split("\n")[0]);
         const sessions = known.filter((at) => fs.existsSync(at)).flatMap((at) => ["--sessions", at]);
-        node("deploy/codex-history-live.mjs", [dir, ...sessions], { RMD_CODEX_HISTORY_LIVE_BUDGET_S: String(CODEX_BUDGET_S) });
+        node("deploy/codex-history-live.mjs", [dir, ...sessions], { ...env, RMD_CODEX_HISTORY_LIVE_BUDGET_S: String(CODEX_BUDGET_S) });
       },
     },
   ];

@@ -1,7 +1,7 @@
 /** W1-T17939: a short disk starts every store's own cleanup by itself (scripts/disk-relief.mjs, from the heartbeat). */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -121,8 +121,8 @@ test("W1-T17939: no cleanup starts on a disk with room or beside a running one",
   assert.equal(ran, 2);
 });
 
-test("W1-T17939: two prunes of the Codex history never overlap", (t) => {
-  const { dir } = bed(t);
+/** A Codex home with one 1970 thread, and a stand-in Docker that lists one container mounting it. */
+function codexHome(t: TestContext, dir: string) {
   const codex = join(dir, "codex");
   mkdirSync(join(codex, "sessions"), { recursive: true });
   const state = new DatabaseSync(join(codex, "state_5.sqlite"));
@@ -131,10 +131,41 @@ test("W1-T17939: two prunes of the Codex history never overlap", (t) => {
   state.exec("INSERT INTO threads VALUES ('old', '/home/node/.codex/sessions/old.jsonl', 1000)");
   const docker = join(dir, "docker");
   writeFileSync(docker, `#!/bin/sh\n[ "$1" = ps ] && echo "id-1 remudero-daemon" || echo '${JSON.stringify([{ Source: codex, Destination: "/home/node/.codex" }])}'\n`, { mode: 0o755 });
+  return { codex, docker, threads: (): number => state.prepare("SELECT id FROM threads").all().length };
+}
+
+test("W1-T17939: a short disk prunes the Codex history even when a store before it can't be cleaned", async (t) => {
+  const { dir, root, base, env, rows } = bed(t);
+  const { codex, docker, threads } = codexHome(t, dir);
+  // A build that vanishes while its store is read, as when that store's own daemon prunes it at the same time.
+  mkdirSync(join(base, "one", "child-entries"), { recursive: true });
+  symlinkSync(join(dir, "gone"), join(base, "one", "child-entries", "d".repeat(64)));
+  const other = dirname(put(join(base, "two", "child-entries", "e".repeat(64), "manifest.json")));
+  age(other, 30);
+  put(join(root, "codex-sessions.ready"), `${join(codex, "sessions")}\n`);
+  put(join(env.HOME, ".local/share/remudero/dependencies/.rmd-dependency-seed-root.json"), "{}");
+  const unreadable = join(dir, "x".repeat(300));
+
+  const status = await relief.main({
+    env: { ...env, RMD_CODEX_DIR: codex, RMD_CODEX_HISTORY_DOCKER: docker, RMD_DISK_RELIEF_SCRATCH: unreadable }, argv: [],
+    read: () => ({ usedPct: 90, freeBytes: GIB }),
+  });
+
+  const [row] = rows();
+  assert.equal(status, 1);
+  assert.deepEqual(Object.keys(row!.failed ?? {}), ["compiled_builds"]);
+  assert.match(row!.failed!["compiled_builds"]!, /ENOENT/);
+  assert.equal(existsSync(other), false, "the store after the failing one is still cleaned");
+  assert.deepEqual(Object.keys(row!.freed), ["package_store", "codex_history"]);
+  assert.equal(threads(), 0);
+});
+
+test("W1-T17939: two prunes of the Codex history never overlap", (t) => {
+  const { dir } = bed(t);
+  const { codex, docker, threads } = codexHome(t, dir);
   const prune = () => spawnSync(process.execPath, ["--no-warnings", join(REPO_ROOT, "deploy", "codex-history-live.mjs"), codex, "--sessions", join(codex, "sessions")], {
     encoding: "utf8", env: { ...process.env, RMD_CODEX_HISTORY_DOCKER: docker },
   });
-  const threads = (): number => state.prepare("SELECT id FROM threads").all().length;
   const lock = join(codex, ".codex-history-live.lock");
 
   assert.equal(relief.takeLock(lock), true);
