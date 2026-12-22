@@ -1716,6 +1716,15 @@ const censusFixtureSmokeTrigger = closureImportTrigger("scripts/census-precheck.
 /** Suites a diff joins by path with no npm script of their own (W1-T9565): evaluateAdmittedCensusSuites runs each by
  *  testFile and models it in PRECHECK_PARITY as `modeled`. A row is `{ testFile, trigger, remedy }`. */
 export const PRECHECK_PATH_TRIGGERED_SUITES = [
+  // W1-T17701: the leak-search handoff spans the pool runner and two workflows; run its suite when any of them changes.
+  { testFile: "test/rules/a-passed-shard-reports-before-its-leak-search.test.ts",
+    // A fixture tree that never had the suite starts no child.
+    trigger: ({ changed, readHead }) => changed.some((p) => [
+      ".github/workflows/ci.yml", ".github/workflows/pool-leak-search.yml", "scripts/pool-leak-search.mjs",
+      "scripts/pure-test-pool.mjs", "scripts/test-tier-manifest.mjs",
+      "test/rules/a-passed-shard-reports-before-its-leak-search.test.ts",
+    ].includes(p)) && readHead?.("test/rules/a-passed-shard-reports-before-its-leak-search.test.ts") != null,
+    remedy: "keep a passed shard's leak search handed off, with the pooled run's own node arguments" },
   // W1-T17161: the locked-minimatch rule suite reads package-lock.json; run it when the lock, the manifest or it changes.
   { testFile: "test/rules/the-open-dependency-alerts-stay-cleared.test.ts", gitFree: true,
     // A fixture tree that never had the suite starts no child.
