@@ -9,6 +9,7 @@ import { buildBatchedGithub, type BatchedPr, type GitHub } from "../src/lib/stat
 import { runDaemon } from "../src/lib/daemon.js";
 import type { DaemonDeps, DaemonSummary } from "../src/lib/daemon.js";
 import { loadPlan } from "../src/lib/plan.js";
+import { registerChildWork, resetChildWork } from "#src/lib/sweep.js";
 
 // W1-T1019 (the guard W1-T300 shipped but never wired): daemon.ts's `deps.isFeedbackOpenPr` /
 // `deps.readFeedbackLiveState` were declared and CONSUMED (`deps.isFeedbackOpenPr?.(...)`, no `??`
@@ -255,5 +256,19 @@ test("W1-T1019: a stale cached in flight read stands the guard down", async () =
     assert.equal(stoodDown[0].extra.feedback, feedbackId);
     assert.equal(stoodDown[0].extra.pr_number, 1184);
     assert.equal(stoodDown[0].extra.state, "MERGED");
+  });
+});
+
+test("W1-T17943: the daemon construction counts its live workers, and the reviews that run as children", async () => {
+  await withFixture(async ({ planPath }) => {
+    const deps = await captureDeps(planPath);
+    resetChildWork();
+    try {
+      assert.deepEqual(deps.readWorkerPlaces?.(), { active: 0, reviews: 0 });
+      registerChildWork({ runId: "review-1", taskId: "W1-T1", kind: "review" });
+      assert.deepEqual(deps.readWorkerPlaces?.(), { active: 0, reviews: 1 }, "only a live run directory is an active worker");
+    } finally {
+      resetChildWork();
+    }
   });
 });

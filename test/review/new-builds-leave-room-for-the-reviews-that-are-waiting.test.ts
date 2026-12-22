@@ -4,19 +4,17 @@
  * three fix rounds joined them and reviews ran one at a time from then on.
  */
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 
-import { runDaemon, type DaemonDeps, type DaemonSummary } from "#src/lib/daemon.js";
+import { runDaemon, type DaemonDeps } from "#src/lib/daemon.js";
 import { loadPlan } from "#src/lib/plan.js";
 // A namespace import: the new exports do not exist at the merge base, and a named import would fail the file at load.
 import * as precedence from "#src/lib/review-precedence.js";
-import { buildBatchedGithub } from "#src/lib/status.js";
-import { DEFAULT_SWEEP_POLICY, registerChildWork, resetChildWork } from "#src/lib/sweep.js";
+import { DEFAULT_SWEEP_POLICY } from "#src/lib/sweep.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
-import { daemonCommand } from "#src/run-task.js";
 import { hostIndependentDaemonDeps } from "#test/helpers/daemon-host-pins.js";
 
 const MINUTE = 60_000;
@@ -150,35 +148,4 @@ test("W1-T17943 one row marks each held spell, with the counts it was held on", 
   held({ active: 0 }, NOW, undefined, log);
   held({ active: 7 }, NOW, undefined, log);
   assert.equal(rows.length, 2, "a new spell writes a new row");
-});
-
-test("W1-T17943 the production daemon counts its live workers, and the reviews that run as children", async () => {
-  const home = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}review-room-home-`)), oldHome = process.env.HOME;
-  mkdirSync(join(home, ".config", "remudero"), { recursive: true });
-  mkdirSync(join(home, "Remudero", "state"), { recursive: true });
-  writeFileSync(join(home, ".config", "remudero", "config.json"), JSON.stringify({ claudeBin: "/bin/true", root: join(home, "Remudero") }));
-  const plan = join(home, "tasks.yaml");
-  writeFileSync(plan, "[]\n");
-  // The daemon's boot sweep removes old temp directories by age, so the fixture is stamped from the running clock.
-  utimesSync(home, new Date(), new Date());
-  process.env.HOME = home;
-  resetChildWork();
-  try {
-    let deps: DaemonDeps | undefined;
-    const code = await daemonCommand(["--allow-self-target", "--plan", plan, "--max", "0"], {
-      githubFactory: (owner, repo) => buildBatchedGithub(owner, repo, { fetchAll: () => [] }),
-      runDaemon: async (_plan, given): Promise<DaemonSummary> => {
-        deps = given;
-        return { attempted: [], merged: [], stopReason: "stopped", costUsd: 0, ticks: 0 };
-      },
-    });
-    assert.equal(code, 0);
-    assert.deepEqual(deps?.readWorkerPlaces?.(), { active: 0, reviews: 0 });
-    registerChildWork({ runId: "review-1", taskId: "W1-T1", kind: "review" });
-    assert.deepEqual(deps?.readWorkerPlaces?.(), { active: 0, reviews: 1 }, "a registered review child is a review; only a live run directory is active");
-  } finally {
-    resetChildWork();
-    if (oldHome === undefined) delete process.env.HOME; else process.env.HOME = oldHome;
-    rmSync(home, { recursive: true, force: true });
-  }
 });
