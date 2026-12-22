@@ -595,8 +595,8 @@ export async function ensureProductPlanCheckout(root: string, working: string, r
 }
 
 const runnerConfigRefusal = {
-  absent: "runner_config_missing", invalid: "runner_config_invalid", unreadable: "target_unreadable",
-} as const satisfies Record<Exclude<TargetRunnerConfig["state"], "present">, ProductPlanOperationCode>;
+  invalid: "runner_config_invalid", unreadable: "target_unreadable",
+} as const satisfies Record<Exclude<TargetRunnerConfig["state"], "present" | "absent">, ProductPlanOperationCode>;
 const errno = (error: unknown, code: string) => (error as NodeJS.ErrnoException | undefined)?.code === code;
 const processAlive = (pid: number) => {
   try { process.kill(pid, 0); return true; } catch (error) {
@@ -721,10 +721,11 @@ export class ProductPlanOperationService {
         if (Object.keys(journal.operations).length >= PRODUCT_PLAN_OPERATION_LIMITS.operations) throw new Fault("capacity");
         const checkout = await this.options.checkout(subject, head);
         if (checkout === undefined || !isAbsolute(checkout)) throw new Fault("target_unreadable");
-        // A target with no valid runner configuration can only fail its native plan: refuse before anything is frozen.
+        // A target whose own runner configuration is broken can only fail its native plan: refuse before anything is frozen.
+        // A target that commits none plans on this install's table (loadMountsWithFallback), so absence is not a refusal.
         const config = this.options.runnerConfig === undefined ? await readTargetRunnerConfig(checkout, head)
           : await this.options.runnerConfig(checkout, head);
-        if (config.state !== "present") throw new Fault(runnerConfigRefusal[config.state]);
+        if (config.state !== "present" && config.state !== "absent") throw new Fault(runnerConfigRefusal[config.state]);
         const mode = nextTasks !== undefined ? "create" : productPlanModeFor(product, await this.planMode(subject, head) === "clarify");
         const planEvidenceId = `pplan-${operationId.slice(0, 24)}`;
         const brief = this.briefArgument(product, planEvidenceId, operationId, head, nextTasks);
