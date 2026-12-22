@@ -5,9 +5,10 @@ import { test } from "node:test";
 
 // @ts-ignore the executable .mjs module has no declaration file.
 import { growthRows, scanClockSignatures } from "#scripts/clock-signature-ratchet.mjs";
+import { runFixRung } from "#src/cli/commands/fix.js";
 import type { Config } from "#src/lib/config.js";
-import { runFixRung } from "#src/run-task.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
+import { fixCommandHost } from "#test/helpers/run-task-test.js";
 
 test("W1-T16948: a failure the remedy does not heal still gets its fix round", async (t) => {
   const taskId = "W1-T16948";
@@ -62,7 +63,7 @@ test("W1-T16948: a failure the remedy does not heal still gets its fix round", a
       log: (step, fields) => { if (step === "fix.dispatch") dispatches.push({ ...fields }); },
       say: () => {}, account: (result) => result,
     },
-  });
+  }, fixCommandHost());
   assert.equal(workers, 1);
   assert.equal(outcome.strikes, 1);
   assert.deepEqual(dispatches.map(({ mode, head_sha }) => ({ mode, head_sha })), [{ mode: "ci-log", head_sha: headSha }]);
