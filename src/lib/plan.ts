@@ -963,6 +963,28 @@ export function parseTasksFromYaml(
   } catch (err) {
     throw new PlanError(`plan is not valid YAML (${sourceLabel}): ${String(err)}`);
   }
+  return parsedTasks(raw, sourceLabel, onDuplicate, dependencyMode, verifyReading);
+}
+
+/** {@link parseTasksFromYaml}'s field checks over tasks this process serialized with JSON.stringify. JSON is read by its own
+ *  parser: the YAML reader took 6 s and 1.3 GB to re-read the core and ops plans (MEASURED 2026-12-22, W1-T17786). */
+export function parseTasksFromJson(text: string, sourceLabel: string): Task[] {
+  let raw: unknown;
+  try {
+    raw = JSON.parse(text);
+  } catch (err) {
+    throw new PlanError(`plan is not valid JSON (${sourceLabel}): ${String(err)}`);
+  }
+  return parsedTasks(raw, sourceLabel);
+}
+
+function parsedTasks(
+  raw: unknown,
+  sourceLabel: string,
+  onDuplicate?: (id: string) => void,
+  dependencyMode: "strict" | "preserve-external" = "strict",
+  verifyReading: VerifyReading = "keep-raw",
+): Task[] {
   if (!Array.isArray(raw)) throw new PlanError("plan must be a YAML list of task entries (schema v1).");
   detachStrings(raw);
 

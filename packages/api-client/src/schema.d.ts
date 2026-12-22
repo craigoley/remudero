@@ -4069,7 +4069,7 @@ export interface components {
     };
     ProviderRoutingPreferenceBypass: {
       provider: "claude" | "codex" | "cash" | "openweight";
-      reason: "unreadable" | "below-reserve";
+      reason: "unreadable" | "below-reserve" | "excluded";
     };
     /** GET /v1/provider-routing's body: the daemon's last provider-routing decision as the daemon wrote it to `state/provider-routing-status.json` (src/lib/provider-routing-status.ts's `ProviderRoutingStatus`, projected field by field by `readProviderRoutingStatus`), with `policy` overlaid by a live resolution. The console process never probes a provider. */
     ProviderRoutingStatus: {

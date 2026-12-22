@@ -32,7 +32,7 @@ import {
 import { readFileIfExists, writeAtomic } from "./fs-race-safe.js";
 import { ghExec, ghJsonAsync, ghTextAsync } from "./github-transport.js";
 import {
-  episodesOf, ladderGardenSpec, ladderOf, markEligibility, readLadderPlan, readLadderRecords, readOutcomes, reasonClass,
+  episodesOf, ladderGardenSpec, ladderOf, ladderOpsReader, markEligibility, readLadderPlan, readLadderRecords, readOutcomes, reasonClass,
   type Charge, type Episode, type FlowAction, type Inventory, type LadderKind, type PrOutcome,
 } from "./flow-remedy-gardener.js";
 import type { LedgerRecord } from "./retro.js";
@@ -60,6 +60,19 @@ export const FIX_LANE_CODE: readonly string[] = [
  */
 export const OPERATOR_INTERVENTION_HOURS = 4;
 
+/**
+ * W1-T17728: the class of a refusal or stand-down is the rule that made it, never the line it refused or the worker's own
+ * prose. OBSERVED 2026-12-21: two pull requests refused by one guard were two classes (W1-T17488, W1-T17517), each filed
+ * and priced alone, because the key carried the refused test path and assertion. A key already in this form is unchanged.
+ */
+export function fixLaneClassKey(key: string): string {
+  return key
+    .replace(/^(commit-refused:fix-round-[a-z-]+):.*$/s, "$1")
+    // The refusal can carry more text after its bracket, such as the repairs a partial round pushed.
+    .replace(/^(commit-refused:non-test paths need scope \([a-z-]+):.*$/s, "$1)")
+    .replace(/^(stood-down:rung\.needs_design):.*$/s, "$1");
+}
+
 export const FIX_LANE_LADDER: LadderKind = {
   name: "fix-lane", prefix: "fix-lane", receiptStep: "fix-lane.scorecard", escalatedStep: "fixlane.remedy_escalated", stem: "fix-lane",
   title: a => `THE FIX-LANE GARDENER'S COSTLIEST DEFECT CLASS — ${a.price.key} cost ${a.price.hours.toFixed(2)} PR-hours`,
@@ -70,6 +83,7 @@ export const FIX_LANE_LADDER: LadderKind = {
   escalationSummary: cause => `Fix-lane defect: ${cause} still costs PR-hours`,
   fallbackFiles: FIX_LANE_CODE,
   ownModules: ["src/lib/fix-lane-gardener.ts"],
+  classKey: fixLaneClassKey,
 };
 
 export type InterventionKind = "push" | "close" | "unfiled-pr" | "update-branch" | "merge" | typeof HAND_BUILD_ACTION;
@@ -374,7 +388,7 @@ export function defectEventsOf(records: readonly LedgerRecord[], now: number, so
   for (const r of rows) if (r.step === "fix.done" && typeof r.round_id === "string") doneByRound.set(r.round_id, r);
   const events: DefectEvent[] = [];
   const add = (r: LedgerRecord, key: string, evidence: string, pr = prOfRow(r, byHead, byRound), elapsedMs?: number) =>
-    events.push({ pr, at: tsOf(r), key, evidence, elapsedMs: elapsedMs ?? (typeof r.elapsed_ms === "number" ? r.elapsed_ms : undefined) });
+    events.push({ pr, at: tsOf(r), key: fixLaneClassKey(key), evidence, elapsedMs: elapsedMs ?? (typeof r.elapsed_ms === "number" ? r.elapsed_ms : undefined) });
   const pushed = new Map<string, { pr: number; done: LedgerRecord }>();
   const adoptions = new Map<string, { ownHead: string; adoptedHead: string }>();
   const previousRound = new Map<number, LedgerRecord>();
@@ -825,7 +839,9 @@ function promptLessonsShadow(deps: GardenerDeps, readTranscripts: PromptLessonRe
 export function fixLaneGardenSpec(deps: GardenerDeps, sources: FixLaneSources) {
   const clock = deps.clock ?? systemClock;
   const shadowInputs = new WeakMap<Inventory, PromptLessonRead>();
-  const readInputs = () => {
+  // W1-T17719: new remedies are filed in the ops catalog, so a plan read of this repository alone misses them all.
+  const ops = ladderOpsReader(deps, FIX_LANE_LADDER, sources);
+  const readInputs = (opsRead?: CiFrictionPlanState) => {
     const now = clock.now();
     const records = sources.ledgerRecords ? sources.ledgerRecords() : readLadderRecords(deps.stateDir, FIX_LANE_LADDER, STEPS);
     let transcripts: ReturnType<PromptLessonRead> | undefined;
@@ -835,7 +851,7 @@ export function fixLaneGardenSpec(deps: GardenerDeps, sources: FixLaneSources) {
     catch (error) {
       deps.log("prompt_evolution.shadow", { assessment: "promotion", reason: String(error).slice(0, 320) });
     }
-    const plan = sources.planState ? sources.planState() : readLadderPlan(deps.repoRoot, FIX_LANE_LADDER);
+    const plan = opsRead ?? (sources.planState ? sources.planState() : readLadderPlan(deps.repoRoot, FIX_LANE_LADDER));
     if (plan.degraded) deps.log("fix-lane.origins_degraded", { reason: plan.degraded });
     if (plan.unreadable?.length) throw new Error(`fix-lane plan shards unreadable: ${plan.unreadable.join(", ")}`);
     return { now, records, plan, readTranscripts };
@@ -858,6 +874,7 @@ export function fixLaneGardenSpec(deps: GardenerDeps, sources: FixLaneSources) {
   return ladderGardenSpec(deps, {
     kind: FIX_LANE_LADDER, sources, bucket: c => Math.floor(c.now() / DAY),
     inventory: () => {
+      if (ops.needed()) return ops.unavailable("ops-async-read-required");
       const { now, records, plan, readTranscripts } = readInputs();
       const coverageRows = records.filter(row => row.step === "fix.dispatch" && failuresOf(row).some(isCoverage));
       if (coverageRows.length && (!sources.readHeadSource ||
@@ -879,7 +896,7 @@ export function fixLaneGardenSpec(deps: GardenerDeps, sources: FixLaneSources) {
       return inventoryOf(now, records, plan, evidence, readsOf(now, records, evidence), readTranscripts);
     },
     inventoryAsync: async () => {
-      const { now, records, plan, readTranscripts } = readInputs();
+      const { now, records, plan, readTranscripts } = readInputs((await ops.read())?.plan);
       const evidence = await readFixLaneEvidence(sources, records, deps.log);
       const reads = readsOf(now, records, evidence);
       return inventoryOf(now, records, plan, evidence, { ...reads, read: await withHandCommitFiles(sources, reads.read, records) }, readTranscripts);
