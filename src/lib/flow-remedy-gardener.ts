@@ -869,39 +869,34 @@ async function lookupMergedPrCredits(owner: string, repo: string, ids: readonly 
   return credits;
 }
 
-/** W1-T5538: prices observed PR waits and files one admitted remedy for an unowned or uncleared cause. */
-export function flowGardenSpec(deps: GardenerDeps, sources: FlowGardenSources): GardenSpec<"draft", Inventory, FlowAction, GardenCheckout> {
-  const clock = deps.clock ?? systemClock;
-  const inventory = (fileable?: LadderFileable, opsPlan?: Plan, opsRead?: CiFrictionPlanState): Inventory => {
-    const records = sources.ledgerRecords ? sources.ledgerRecords()
-      : readLadderRecords(deps.stateDir, FLOW_LADDER, ["sweep.disposed", CI_LESSON_HANDOFF_STEP, ...FLOW_ROUND_STEPS]);
-    const plan = opsRead ?? (sources.planState ? sources.planState() : readLadderPlan(deps.repoRoot, FLOW_LADDER, opsPlan));
-    if (plan.degraded) deps.log("flow.origins_degraded", { reason: plan.degraded });
-    if (plan.unreadable?.length) throw new Error(`flow plan shards unreadable: ${plan.unreadable.join(", ")}`);
-    // W1-T13524 criterion 2: an unowned PR's rows after its merge or close charge nothing, so its outcome is read too.
-    const prs = [...new Set(episodesOf(records, new Map(), clock.now()).filter(e => e.outcome === "open").map(e => e.pr))];
-    const outcomes = sources.prOutcomes ? sources.prOutcomes(prs) : readOutcomes(prs, sources);
-    return inventoryOf(records, plan.tasks, outcomes, clock.now(), fileable);
+/** A ladder's read of the remedies it filed in the ops catalog. */
+export interface LadderOpsReader {
+  /** True while a plan destination is configured, so a plan read that skips ops would miss this ladder's own remedies. */
+  needed: () => boolean;
+  /** The public and ops remedies as one plan, merges credited; undefined when no destination is configured. Unreadable throws. */
+  read: () => Promise<{ opsPlan: Plan; plan: CiFrictionPlanState } | undefined>;
+  unavailable: (reason: string) => never;
+}
+
+/** W1-T16234 for the flow ladder, W1-T17719 for the fix-lane ladder: one ops read for every ladder that files there. */
+export function ladderOpsReader(deps: GardenerDeps, kind: LadderKind, sources: Pick<FlowGardenSources, "owner" | "repo" | "planState">): LadderOpsReader {
+  const degradedStep = `${kind.stem}.origins_degraded`;
+  const unavailable = (reason: string): never => {
+    deps.log(degradedStep, { reason });
+    throw new Error(`${kind.stem} ops catalog unreadable: ${reason}`);
   };
-  const admission = sources.admission;
-  const enabled = admission?.settings?.mode === "shadow" && admission.settings.disposition === "shadow";
-  const opsUnavailable = (reason: string): never => {
-    deps.log("flow.origins_degraded", { reason });
-    throw new Error(`flow ops catalog unreadable: ${reason}`);
-  };
-  const needsOpsRead = () => !sources.planState && planDestinationRepository(deps.stateDir).outcome !== "off";
   const readOpsPlan = async (): Promise<Plan | undefined> => {
     if (sources.planState) return;
     const destination = planDestinationRepository(deps.stateDir);
     if (destination.outcome === "off") return;
-    if (destination.outcome === "unreadable") return opsUnavailable("destination-unreadable");
+    if (destination.outcome === "unreadable") return unavailable("destination-unreadable");
     const target = { repository: `${destination.owner}/${destination.repo}` };
     const options = { stateDir: deps.stateDir };
     const live = await readOpsCatalogSnapshotAsync(target, undefined, options);
     if (live.outcome === "ok" && live.plan) return live.plan;
     const kept = await readLastGoodOpsCatalogSnapshot(target, undefined, options);
-    if (kept.outcome !== "ok" || !kept.plan) return opsUnavailable(`ops-${live.outcome}`);
-    deps.log("flow.origins_degraded", { reason: `ops-${live.outcome}; using last good snapshot` });
+    if (kept.outcome !== "ok" || !kept.plan) return unavailable(`ops-${live.outcome}`);
+    deps.log(degradedStep, { reason: `ops-${live.outcome}; using last good snapshot` });
     return kept.plan;
   };
   // An ops remedy's build lands in this public repository. A merge its squash body does not credit is looked up by the
@@ -918,16 +913,42 @@ export function flowGardenSpec(deps: GardenerDeps, sources: FlowGardenSources): 
         if (at) task.mergedAt = at;
       }
     } catch (error) {
-      deps.log("flow.origins_degraded", { reason: "ops-merge-credit-unreadable", error: String(error) });
+      deps.log(degradedStep, { reason: "ops-merge-credit-unreadable", error: String(error) });
     }
     return plan;
   };
+  return {
+    needed: () => !sources.planState && planDestinationRepository(deps.stateDir).outcome !== "off",
+    read: async () => {
+      const opsPlan = await readOpsPlan();
+      return opsPlan ? { opsPlan, plan: await creditOpsMerges(readLadderPlan(deps.repoRoot, kind, opsPlan), opsPlan) } : undefined;
+    },
+    unavailable,
+  };
+}
+
+/** W1-T5538: prices observed PR waits and files one admitted remedy for an unowned or uncleared cause. */
+export function flowGardenSpec(deps: GardenerDeps, sources: FlowGardenSources): GardenSpec<"draft", Inventory, FlowAction, GardenCheckout> {
+  const clock = deps.clock ?? systemClock;
+  const inventory = (fileable?: LadderFileable, opsPlan?: Plan, opsRead?: CiFrictionPlanState): Inventory => {
+    const records = sources.ledgerRecords ? sources.ledgerRecords()
+      : readLadderRecords(deps.stateDir, FLOW_LADDER, ["sweep.disposed", CI_LESSON_HANDOFF_STEP, ...FLOW_ROUND_STEPS]);
+    const plan = opsRead ?? (sources.planState ? sources.planState() : readLadderPlan(deps.repoRoot, FLOW_LADDER, opsPlan));
+    if (plan.degraded) deps.log("flow.origins_degraded", { reason: plan.degraded });
+    if (plan.unreadable?.length) throw new Error(`flow plan shards unreadable: ${plan.unreadable.join(", ")}`);
+    // W1-T13524 criterion 2: an unowned PR's rows after its merge or close charge nothing, so its outcome is read too.
+    const prs = [...new Set(episodesOf(records, new Map(), clock.now()).filter(e => e.outcome === "open").map(e => e.pr))];
+    const outcomes = sources.prOutcomes ? sources.prOutcomes(prs) : readOutcomes(prs, sources);
+    return inventoryOf(records, plan.tasks, outcomes, clock.now(), fileable);
+  };
+  const admission = sources.admission;
+  const enabled = admission?.settings?.mode === "shadow" && admission.settings.disposition === "shadow";
+  const ops = ladderOpsReader(deps, FLOW_LADDER, sources);
   const spec = ladderGardenSpec(deps, {
     kind: FLOW_LADDER, sources,
-    inventory: fileable => needsOpsRead() ? opsUnavailable("ops-async-read-required") : inventory(fileable),
+    inventory: fileable => ops.needed() ? ops.unavailable("ops-async-read-required") : inventory(fileable),
     inventoryAsync: async fileable => {
-      const opsPlan = await readOpsPlan();
-      const opsRead = opsPlan ? await creditOpsMerges(readLadderPlan(deps.repoRoot, FLOW_LADDER, opsPlan), opsPlan) : undefined;
+      const { opsPlan, plan: opsRead } = await ops.read() ?? {};
       const ordinary = inventory(fileable, opsPlan, opsRead);
       if (!enabled) return ordinary;
       try {
@@ -954,5 +975,5 @@ export function flowGardenSpec(deps: GardenerDeps, sources: FlowGardenSources): 
       }
     },
   });
-  return { ...spec, get inventoryAsync() { return enabled || needsOpsRead() ? spec.inventoryAsync : undefined; } };
+  return { ...spec, get inventoryAsync() { return enabled || ops.needed() ? spec.inventoryAsync : undefined; } };
 }

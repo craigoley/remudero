@@ -70,7 +70,7 @@ import {
 import type { RunResult } from "./run-result.js";
 import { assertCleanBoot, type BootAssertion } from "./env.js";
 import { classifyFailure } from "./classify.js";
-import { changesInstallInputs, coalesceFreshnessRestart, decideFreshnessRestart, freshnessHandover, HANDOVER_DRAINED_BUSY_REASONS, DEPLOY_RESTART_RATE_CEILING_MS, deriveRestartBounds, DEPLOY_RESTART_SCORE_THRESHOLD, EXPEDITE_RELEASE, FRESHNESS_COALESCE_WINDOW_MS, FRESHNESS_DECISION_STEP, FRESHNESS_LIKELY_FRACTION, FRESHNESS_MAX_DRAIN_WAIT_MS, FRESHNESS_MIN_LIFETIME_MS, freshnessMinLifetimeForStall, INSTALL_INPUTS_RELEASE, LOOP_STALL_RELEASE, measuredRestarts, MIN_LIFETIME_HOLD, pendingExpedite, timeToLikelyFreshnessRestart, type DeployRestartPressureState, type DeployWorthChange, type RestartBounds } from "./deploy-judge.js";
+import { changesInstallInputs, coalesceFreshnessRestart, decideFreshnessRestart, DEFAULT_RESTART_BOUND_CAPS, freshnessHandover, HANDOVER_DRAINED_BUSY_REASONS, DEPLOY_RESTART_RATE_CEILING_MS, deriveRestartBounds, DEPLOY_RESTART_SCORE_THRESHOLD, EXPEDITE_RELEASE, FRESHNESS_COALESCE_WINDOW_MS, FRESHNESS_DECISION_STEP, FRESHNESS_LIKELY_FRACTION, FRESHNESS_MAX_DRAIN_WAIT_MS, FRESHNESS_MIN_LIFETIME_MS, freshnessMinLifetimeForStall, INSTALL_INPUTS_RELEASE, LOOP_STALL_RELEASE, measuredRestarts, MIN_LIFETIME_HOLD, pendingExpedite, timeToLikelyFreshnessRestart, type DeployRestartPressureState, type DeployWorthChange, type RestartBoundCaps, type RestartBounds } from "./deploy-judge.js";
 import { INITIAL_RETRY_STATE, reasonAboutBlock, type RetryState } from "./block-reason.js";
 import {
   nextRunnable,
@@ -1296,6 +1296,7 @@ export interface DaemonOpts {
   freshnessMaxDrainWaitMs?: number;
   /** W1-T12230: `freshnessRestart.loopOnlyHorizonMs` (default `freshnessStalenessHorizonMs`, one horizon for both). */
   freshnessLoopOnlyHorizonMs?: number;
+  freshnessRestartCaps?: RestartBoundCaps;
 }
 
 /** A non-stale freshness verdict must name the decision arm that produced it. `unassessed` deliberately retains the
@@ -5636,6 +5637,11 @@ export async function runDaemon(
     : { value: opts.freshnessQuietWindowMs, reason: "plan/policy.yaml freshnessRestart.quietWindowMs" };
   const freshnessLikelyFraction = opts.freshnessLikelyFraction ?? FRESHNESS_LIKELY_FRACTION;
   const freshnessMaxDrainWaitMs = opts.freshnessMaxDrainWaitMs ?? FRESHNESS_MAX_DRAIN_WAIT_MS;
+  const caps = {
+    minLifetimeMs: opts.freshnessRestartCaps?.minLifetimeMs ?? DEFAULT_RESTART_BOUND_CAPS.minLifetimeMs,
+    scoreLimit: opts.freshnessRestartCaps?.scoreLimit ?? DEFAULT_RESTART_BOUND_CAPS.scoreLimit,
+    loopOnlyHorizonMs: opts.freshnessRestartCaps?.loopOnlyHorizonMs ?? DEFAULT_RESTART_BOUND_CAPS.loopOnlyHorizonMs,
+  };
   // W1-T14663: the hold, the score limit and the horizons above are the FALLBACK. Once enough of this daemon's own
   // restart cycles are measured for the kind the next restart will be, `restartBounds` derives them from that cost.
   const measuredCycleRows: Array<Record<string, unknown>> = [];
@@ -5643,9 +5649,19 @@ export async function runDaemon(
   const restartBounds = (): RestartBounds => {
     const handsOff = deps.handoff?.enabled() === true;
     if (boundsMemo?.rows === measuredCycleRows.length && boundsMemo.handsOff === handsOff) return boundsMemo.bounds;
-    const bounds = deriveRestartBounds({ cycles: measuredRestarts(measuredCycleRows), handsOff, fallback: {
+    const bounds = deriveRestartBounds({ cycles: measuredRestarts(measuredCycleRows), handsOff, caps, fallback: {
       minLifetimeMs: freshnessMinLifetimeMs, threshold: freshnessThreshold, stalenessHorizonMs: freshnessStalenessHorizonMs,
       ...(opts.freshnessLoopOnlyHorizonMs === undefined ? {} : { loopOnlyHorizonMs: opts.freshnessLoopOnlyHorizonMs }) } });
+    if (bounds.source === "measured") {
+      // The judge can lift a cap to a fixed value or the reviewer horizon. Loaded row maxima are independent.
+      bounds.minLifetimeMs = Math.min(bounds.minLifetimeMs, caps.minLifetimeMs);
+      bounds.threshold.value = Math.min(bounds.threshold.value, caps.scoreLimit);
+      bounds.stalenessHorizonMs = Math.min(bounds.stalenessHorizonMs, caps.minLifetimeMs);
+      if (bounds.loopOnlyHorizonMs !== undefined) {
+        bounds.loopOnlyHorizonMs = Math.min(bounds.loopOnlyHorizonMs, caps.loopOnlyHorizonMs);
+        bounds.stalenessHorizonMs = Math.min(bounds.stalenessHorizonMs, bounds.loopOnlyHorizonMs);
+      }
+    }
     boundsMemo = { rows: measuredCycleRows.length, handsOff, bounds };
     return bounds;
   };
