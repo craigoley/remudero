@@ -15,6 +15,7 @@
 import { decisionModelsSiteId } from "./field-trials-decision-models.js";
 import { openLedgerUnion } from "./ledger-union.js";
 import { CROSS_LAB_REVIEWER_STEP, labOfProvider, type ModelLab } from "./review-cross-lab.js";
+import { namesWithheldModel } from "./withheld-models.js";
 
 /** The site withholds a row under this many first reviews (remudero-site lib/cross-lab-review.ts MIN_FIRST_REVIEWS). */
 export const CROSS_LAB_REVIEW_MIN_FIRST_REVIEWS = 10;
@@ -108,7 +109,8 @@ const sessionOf = (row: Record<string, unknown>): string | undefined =>
  * the evidence filter uses. One evidence cutoff, the newest counted first review, bounds
  * the steering and is reported as asOf, so the same evidence derives the same bytes.
  */
-export function deriveCrossLabReviewInput(lines: readonly Record<string, unknown>[]): CrossLabReviewDerivation {
+export function deriveCrossLabReviewInput(lines: readonly Record<string, unknown>[],
+  withheld: (model: string) => boolean = namesWithheldModel): CrossLabReviewDerivation {
   const posted = lines.filter(isJudgedReview).sort((a, b) => String(a.ts).localeCompare(String(b.ts)));
   const firstByPr = new Map<string, Record<string, unknown>>();
   for (const row of posted) {
@@ -149,6 +151,8 @@ export function deriveCrossLabReviewInput(lines: readonly Record<string, unknown
     const provenance = (row.evaluator_provenance ?? {}) as Record<string, unknown>;
     const served = str(provenance.servedModel) ?? str(provenance.routedModel) ?? str(provenance.requestedModel);
     if (served === undefined) continue;
+    // Any of the three names counts: a served alias must not publish a withheld model the route named.
+    if ([provenance.servedModel, provenance.routedModel, provenance.requestedModel].some((name) => withheld(str(name) ?? ""))) continue;
     const reviewerModel = decisionModelsSiteId(served);
     const key = `${writerLab}|${reviewerModel}`;
     const pool = pools.get(key) ?? { writerLab, reviewerLab: reviewerLabOf(provenance.provider), reviewerModel, firstReviews: 0,
