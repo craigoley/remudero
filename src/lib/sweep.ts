@@ -38657,9 +38657,9 @@ function nameLightPassWaits(deps: SweepDeps, prNumber: number, note: LightPassPr
   if (rereadPrAtAct) deps.rereadPrAtAct = during("github_read", rereadPrAtAct);
 }
 
-/** W1-T17950: per ledger and PR, the exact reading whose posted verdict was not adopted. A new comment moves the PR's
- *  activity time, so it is read again; the full pass reads without this memory. */
-const unadoptedPostedReviews = new Map<string, string>();
+/** W1-T17950: per ledger and PR, the exact reading whose posted verdict was not adopted, and the reasons its head already
+ *  recorded. A new comment moves the PR's activity time, so it is read again; the full pass reads without this memory. */
+const unadoptedPostedReviews = new Map<string, { reading: string; headSha: string; reasons: Set<string> }>();
 const postedReviewReading = (pr: OpenPrView): string => [pr.headSha, pr.reviewInputDigest, pr.reviewState, pr.lastActivityAt].join("|");
 
 /** W1-T12159, W1-T17913: records the verdict already posted on GitHub for this exact head and input, which runs no
@@ -38672,19 +38672,20 @@ async function adoptPostedReview(pr: OpenPrView, mode: ReviewDispatchMode, hostG
       (pr.reviewState === "failure" && reviewVerdictOvertakenByActivity(pr)) ||
       !deps.readReviewEvidenceRecord || postedRowsForInput(pr, ledgerLines).length > 0) return undefined;
   const memoryKey = `${deps.ledgerPath}|${pr.prUrl}`;
-  if (skipKnownReading && unadoptedPostedReviews.get(memoryKey) === postedReviewReading(pr)) return undefined;
+  if (skipKnownReading && unadoptedPostedReviews.get(memoryKey)?.reading === postedReviewReading(pr)) return undefined;
   const readLedger = () => (deps.readLedger ?? readLiveLedgerRows)(deps.ledgerPath);
   const appendLine = deps.appendLine ?? appendLedger;
   try {
     let rejection: string | undefined;
     const record = await deps.readReviewEvidenceRecord(pr, undefined, (reason) => { rejection = reason; });
     // Check for a local verdict before appending: a review may have settled during the GitHub read.
-    const lines = readLedger();
-    if (postedRowsForInput(pr, lines).length > 0) return "a review row for the exact input arrived during the evidence read";
+    if (postedRowsForInput(pr, readLedger()).length > 0) return "a review row for the exact input arrived during the evidence read";
     if (record === undefined) {
-      unadoptedPostedReviews.set(memoryKey, postedReviewReading(pr));
-      if (rejection !== undefined && !lines.some((row) => row.step === "sweep.review_evidence_recovery_failed" &&
-          row.pr_number === pr.prNumber && row.head_sha === pr.headSha && row.reason === rejection)) {
+      const known = unadoptedPostedReviews.get(memoryKey);
+      const reasons = known?.headSha === pr.headSha ? known.reasons : new Set<string>();
+      unadoptedPostedReviews.set(memoryKey, { reading: postedReviewReading(pr), headSha: pr.headSha, reasons });
+      if (rejection !== undefined && !reasons.has(rejection)) {
+        reasons.add(rejection);
         appendLine(deps.ledgerPath, { run_id: deps.runId, task_id: reviewOutcomeTaskIdFor(pr), step: "sweep.review_evidence_recovery_failed",
           outcome: "rejected", pr_number: pr.prNumber, head_sha: pr.headSha, reason: rejection });
       }
