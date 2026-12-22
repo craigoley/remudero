@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
@@ -23,9 +23,14 @@ const DAY = 86_400_000;
 const FLEET_SCRIPT = "scripts/generate-fleet-activity.mjs";
 const RECON_SCRIPT = "scripts/recon-task-merges.mjs";
 const MERGES_SCRIPT = "scripts/list-merged-task-prs.mjs";
+const CALLS_SCRIPT = "scripts/derive-model-call-reliability.mjs";
 const CALLS_JQ = ".lastGood.cohorts | group_by(.dimensions.model) | map({modelId:.[0].dimensions.model, assignments:(map(.assignments)|add), workerCallsOk:(map(.workerCallSuccess)|add), workerCallsFailed:(map(.workerCallFailure)|add), apiCostUsd:(map(.apiCostUsd)|add), subscriptionNotionalUsd:(map(.subscriptionNotionalUsd)|add), servedModelObserved:(map(.servedModelObserved)|add)})";
 const CALLS_DERIVATION_BEFORE = `jq '${CALLS_JQ}' state/benchmark-cohort-index.json; rows with fewer than 100 calls withheld; USD rounded to cents`;
 const CALLS_DERIVATION = `${CALLS_DERIVATION_BEFORE}; a row the site's reader refuses withheld`;
+// What the site's own script records (PORTAL-T100). A file with any other text is refused, so the two repositories cannot drift silently.
+const CALLS_SCRIPT_DERIVATION = "scripts/derive-model-call-reliability.mjs over state/benchmark-cohort-index.json: the last good snapshot's cohorts "
+  + "summed by model; rows with fewer than 100 calls withheld; a failed count of 1 to 9 published as null, with the assignment and served "
+  + "counts beside it; a row the site's reader refuses withheld; USD rounded to cents.";
 const MERGE_DERIVATION = "Tasks whose first implement run started in the cohort window, across the core, Console and site fleets "
   + "(scripts/recon-task-merges.mjs over the host ledgers). A task's first build is its first implement run that reached a worker "
   + "assignment (a run blocked at dispatch before any worker is skipped), and its model is the model selected for that assignment. "
@@ -246,11 +251,34 @@ function derivations(input: SiteAggregateInput, dir: string, scratch: string, ru
     });
 
     await refresh(CALLS, async () => {
-      const calls = await published<PublishedArtifact>(CALLS, CALLS_DERIVATION, CALLS_DERIVATION_BEFORE);
+      const calls = await published<PublishedArtifact>(CALLS, CALLS_SCRIPT_DERIVATION, CALLS_DERIVATION, CALLS_DERIVATION_BEFORE);
       const rawIndex = readFileSync(join(input.ledgers.core, "benchmark-cohort-index.json"));
       const { lastGood } = JSON.parse(rawIndex.toString("utf8")) as
-        { lastGood?: { asOf: string; cohorts: { dimensions: { day: string | null } }[] } };
+        { lastGood?: { asOf: string; cohorts: { dimensions: { model: string | null; day: string | null }; assignments: number;
+          workerCallSuccess: number; workerCallFailure: number; servedModelObserved: number }[] } };
       if (typeof lastGood?.asOf !== "string") throw new Error("model-call-reliability: cohort index has no lastGood snapshot");
+      if (lastGood.asOf > calls.asOf && existsSync(join(dir, CALLS_SCRIPT))) {
+        // W1-T17742: the site's own script hides small counts and leaves out the rows its reader refuses, so one rule decides
+        // what is published. A withheld model is gone before the script sees the index. A site without the script yet keeps
+        // the step below, so the two repositories can land in either order.
+        const cohorts = lastGood.cohorts.filter(({ dimensions }) => !withheld(String(dimensions.model)));
+        const source = cohorts.length === lastGood.cohorts.length ? rawIndex : JSON.stringify({ lastGood: { ...lastGood, cohorts } });
+        const out = join(scratch, "calls-derived.json");
+        const { leftOut } = JSON.parse(await node(["--experimental-strip-types", CALLS_SCRIPT, save("cohort-index.json", source), calls.consent.at, out],
+          CALLS.name)) as { leftOut: { modelId: string }[] };
+        const next = readJson(out) as PublishedArtifact;
+        if (!isDeepStrictEqual(next.consent, calls.consent) || next.derivation !== CALLS_SCRIPT_DERIVATION || next.asOf !== lastGood.asOf) {
+          throw new Error("model-call-reliability: derivation changed the published consent, source time or provenance");
+        }
+        // The script names every model it left out and gives no reason. A model under the site's 100-call floor is routine.
+        for (const { modelId } of leftOut) {
+          const own = cohorts.filter(({ dimensions }) => dimensions.model === modelId);
+          const sum = (key: "assignments" | "workerCallSuccess" | "workerCallFailure" | "servedModelObserved") => own.reduce((total, cohort) => total + cohort[key], 0);
+          const row = { assignments: sum("assignments"), callsOk: sum("workerCallSuccess"), callsFailed: sum("workerCallFailure"), servedObserved: sum("servedModelObserved") };
+          if (row.callsOk + row.callsFailed >= 100) withheldRows.push(`${CALLS.name}: ${modelId}: ${refusedCallsRule(row)}`);
+        }
+        return candidate(CALLS, calls, next, next.asOf, digest(source), next.derivation, "asOf", next.asOf);
+      }
       if (lastGood.asOf > calls.asOf) {
         const indexPath = save("cohort-index.json", rawIndex);
         const summed = JSON.parse(await command("jq", ["-c", CALLS_JQ, indexPath], CALLS.name)) as {

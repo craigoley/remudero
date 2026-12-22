@@ -21,7 +21,7 @@ import {
 import { decisionModelsSource, type FieldTrialsConsent } from "#src/lib/field-trials-flow.js";
 import type { ModelFieldNoteBody } from "#src/lib/field-trials-field-note.js";
 import type { JudgeSettledFigures, JudgeTrialCell } from "#src/lib/field-trials-judges.js";
-import { SITE_DECISION_MODELS_FILE, SITE_DECISION_MODELS_SCRIPT, SITE_IMPORT_BRANCH, syncFieldNoteSiteImport } from "#src/lib/field-trials-site-import.js";
+import { SITE_DECISION_MODELS_FILE, SITE_DECISION_MODELS_SCRIPT, SITE_CONSENTED_DATA_BRANCH, syncFieldNoteSiteImport } from "#src/lib/field-trials-site-import.js";
 import type { GhApiFetcher } from "#src/lib/open-prs-rest.js";
 import type { ReviewTriageScoreGroup } from "#src/lib/review-triage.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
@@ -128,7 +128,7 @@ function siteRest() {
     const input = args.includes("--input") ? JSON.parse(readFileSync(args[args.indexOf("--input") + 1]!, "utf8")) : undefined;
     if (method === "POST" && path.endsWith("/git/trees")) { state.trees.push(input); return { sha: `tree-${state.trees.length}` }; }
     if (method === "POST" && path.endsWith("/git/commits")) return { sha: "commit-1" };
-    if (method === "PATCH" && path.endsWith(`/git/refs/heads/${SITE_IMPORT_BRANCH}`)) throw new Error("gh: Reference does not exist (HTTP 422)");
+    if (method === "PATCH" && path.endsWith(`/git/refs/heads/${SITE_CONSENTED_DATA_BRANCH}`)) throw new Error("gh: Reference does not exist (HTTP 422)");
     if (method === "POST" && path.endsWith("/git/refs")) return {};
     if (method === "GET" && path.includes("/pulls?head=")) return [];
     if (method === "POST" && path.endsWith("/pulls")) {
