@@ -1,3 +1,4 @@
+// @not-a-rule-suite: it tests the order the light gate runs its jobs in, on stubbed children; it counts nothing in the tree.
 import assert from "node:assert/strict";
 import { appendFileSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
