@@ -118,7 +118,7 @@ test("W1-T14148 criterion 3: the tree at the registering repo's origin/main is k
 test("W1-T14148 criterion 4: a tree touched within the worktree-reaper grace is kept as recent activity", async (t) => {
   const f = fixture(t);
   const tree = cut(f.repo, f.trees, `reviewer-${sha12(f.oldSha)}`, f.oldSha);
-  age(tree, DEFAULT_WORKTREE_REAP_GRACE_MS / 2);
+  age(tree, 9 * 60_000);
   const summary = await reap(f.config, f.log);
   assert.deepEqual(summary.kept, [{ name: `reviewer-${sha12(f.oldSha)}`, reason: "recent-activity" }]);
   assert.equal(existsSync(tree), true);
@@ -272,4 +272,26 @@ test("W1-T14886 the reaper walks the directory a reviewer tree is cut in", async
   const summary = await reap(f.config, f.log, { codeRoot: f.codeRoot });
   assert.equal(summary.roots[0], resolve(reviewerTreeCutRoot(f.codeRoot)), "the cut directory is the first root walked");
   assert.ok(summary.roots.includes(resolve(f.trees)), "the legacy engines/worktrees root is walked as well");
+});
+
+test("W1-T17932 a tree of a past main commit is removed 11 minutes after its last touch", async (t) => {
+  const f = fixture(t);
+  const name = `reviewer-${sha12(f.oldSha)}`;
+  const tree = cut(f.repo, f.trees, name, f.oldSha); age(tree, 11 * 60_000);
+  const during = await withReviewerWorktreeLease(tree, () => reap(f.config, f.log));
+  assert.deepEqual(during.kept, [{ name, reason: "leased" }], "a review still using the tree keeps it");
+  const summary = await reap(f.config, f.log);
+  assert.deepEqual(summary.removed.map((r) => r.name), [name]);
+  assert.equal(existsSync(tree), false, "the tree's disk space is free again");
+});
+
+test("W1-T17932 a leased tree and the current main's tree are kept past the shorter grace", async (t) => {
+  const f = fixture(t);
+  const current = cut(f.repo, f.trees, `reviewer-${sha12(f.mainSha)}`, f.mainSha); age(current, 11 * 60_000);
+  const used = cut(f.repo, f.trees, `reviewer-${sha12(f.oldSha)}`, f.oldSha); age(used, 11 * 60_000);
+  const during = await withReviewerWorktreeLease(used, () => reap(f.config, f.log));
+  assert.deepEqual(during.removed, []);
+  assert.deepEqual(during.kept.map((k) => k.name).sort(), [sha12(f.mainSha), sha12(f.oldSha)].map((sha) => `reviewer-${sha}`).sort());
+  assert.equal(readFileSync(join(used, "a.txt"), "utf8").startsWith("one"), true, "the review still reads its own commit");
+  assert.equal(existsSync(current), true);
 });

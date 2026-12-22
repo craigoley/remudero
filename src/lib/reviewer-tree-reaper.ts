@@ -5,8 +5,8 @@
  *
  * Every stale-code review cuts `reviewer-<sha12>` (or a per-attempt `reviewer-<sha12>-<pid>-<8hex>`)
  * at the origin/main sha of that moment, and nothing else removes it. Keep rules only: keep the tree
- * at the registering repository's origin/main, keep a leased tree, keep a tree touched within the
- * worktree-reaper grace, and remove the rest under the tree's own lease.
+ * at the registering repository's origin/main, keep a leased tree, keep a tree touched within
+ * {@link RETIRED_REVIEWER_TREE_GRACE_MS}, and remove the rest under the tree's own lease.
  */
 import { lstat, readdir, readFile } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
@@ -15,8 +15,17 @@ import { systemClock, type Clock } from "./clock.js";
 import type { Config } from "./config.js";
 import { engineTreesRoot } from "./engine-paths.js";
 import { removeUnderReviewerLease } from "./reviewer-worktree-lease.js";
-import { DEFAULT_WORKTREE_REAP_GRACE_MS, worktreeRemoveAsync } from "./worker.js";
+import { worktreeRemoveAsync } from "./worker.js";
 import { hostWorktreeGitAsync } from "./worktree-git.js";
+
+/**
+ * W1-T17932: how long a tree of a past main commit is kept after it was last touched. No new review picks it: a review
+ * asks for the tree of the main commit it just read. So this covers only the moment between the cut and the lease, and
+ * the bundle build a review starts in its tree and does not wait for, which its runner ends after 10 minutes
+ * (runBuildScriptInChild in child-entry-store.ts). It was the 30-minute builder-worktree grace, which covers a quiet
+ * run; a quiet review holds its lease instead. On 2026-12-22 that kept 9 trees, 2.66 GiB, on a disk with 3 GiB free.
+ */
+export const RETIRED_REVIEWER_TREE_GRACE_MS = 10 * 60_000;
 
 const REVIEWER_TREE_NAME = /^reviewer-([0-9a-f]{12})(-\d+-[0-9a-f]{8})?$/;
 
@@ -71,7 +80,7 @@ async function reapPass(config: Config, log: (step: string, extra?: Record<strin
   const readOriginMain = opts.readOriginMain ?? defaultReadOriginMain;
   const removeWorktree = opts.removeWorktree ?? worktreeRemoveAsync;
   const clock = opts.clock ?? systemClock;
-  const graceMs = opts.graceMs ?? DEFAULT_WORKTREE_REAP_GRACE_MS;
+  const graceMs = opts.graceMs ?? RETIRED_REVIEWER_TREE_GRACE_MS;
   const summary: ReviewerTreeReapSummary = { roots, unreadable_roots: [], removed: [], bytes_freed: 0, kept: [] };
   const mains = new Map<string, Promise<string | undefined>>();
   for (const root of roots) await reapRoot(root);
