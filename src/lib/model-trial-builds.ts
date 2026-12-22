@@ -182,8 +182,9 @@ export async function runTrialBuildPair(input: TrialBuildInput): Promise<TrialBu
     if (existsSync(taken)) return "refused"; // a task dispatched again already has its pair, and may by now have an answer to read
     const settings = input.settings();
     const capacity = await input.capacity();
-    const room = capacity === undefined ? undefined : providerEligibility(capacity, settings.reservePercent);
-    // No reset timing here: the reserve that live work may spend near a reset is never a pair's.
+    // One rung whatever the reset: the reserve that live work may spend in a window's last day is never a pair's.
+    const wholeReserve = { nowMs: clock.now(), policy: [{ maxHoursToReset: Infinity, limitPct: 100 - settings.reservePercent }] };
+    const room = capacity === undefined ? undefined : providerEligibility(capacity, settings.reservePercent, wholeReserve);
     if (room === undefined || !room.eligible || room.lane !== undefined) return "refused";
     if ((input.availableMib ?? availableMemoryMib)() < 2 * settings.memoryFloorMib) return "refused";
     writeAtomic(taken, JSON.stringify({ at: clock.iso() }));
