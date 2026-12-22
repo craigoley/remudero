@@ -179,8 +179,8 @@ const SEED_ROWS: readonly SeedRow[] = [
   },
   {
     step: "host_cleanup.disk_relief",
-    meaning: "A watched host disk was at least 80% used, so deploy/disk-relief.mjs ran each store's own cleanup on it until the disk was below 75% or the steps ended. The row gives the bytes each step freed, any step that failed, and whether every short disk was relieved.",
-    writer: ["deploy/disk-relief.mjs main"],
+    meaning: "A watched host disk was at least 80% used, so scripts/disk-relief.mjs ran each store's own cleanup on it until the disk was below 75% or the steps ended. The row gives the bytes each step freed, any step that failed, and whether every short disk was relieved.",
+    writer: ["scripts/disk-relief.mjs main"],
     outcomes: ["relieved", "still-short"],
   },
   {

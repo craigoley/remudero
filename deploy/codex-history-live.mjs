@@ -31,7 +31,7 @@
 // 16 GiB, with 13 GiB free, that ran at 1 MiB/s and one step held the lock for 2 s. Otherwise the report
 // says how much is free for reuse.
 //
-// ONE AT A TIME. The nightly rung and deploy/disk-relief.mjs both run it, so a run that finds another one's lock deletes
+// ONE AT A TIME. The nightly rung and scripts/disk-relief.mjs both run it, so a run that finds another one's lock deletes
 // nothing and says so. A lock whose owner is gone is taken over.
 //
 // It opens only state_<n>.sqlite and thread_history_<n>.sqlite, never a login or config file.
@@ -42,7 +42,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { takeLock } from "./disk-relief.mjs";
+import { takeLock } from "../scripts/disk-relief.mjs";
 
 const MOUNT = "/home/node/.codex";
 const HISTORY_TABLES = ["thread_items", "thread_turns", "thread_realtime_items", "thread_history_projection_state"];
