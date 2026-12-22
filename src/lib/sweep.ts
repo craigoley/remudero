@@ -37997,11 +37997,76 @@ export function reportReviewPhase(phase: string): void {
   reviewPhaseObserver.getStore()?.(phase);
 }
 const reviewSlotWaiters = new Set<() => void>();
+/** Counts every release, so a light pass can tell that a slot freed between its selection and the arming of its refill. */
+let reviewSlotReleases = 0;
 const releaseReviewSlot = (): void => {
+  reviewSlotReleases++;
   const waiters = [...reviewSlotWaiters];
   reviewSlotWaiters.clear();
   for (const wake of waiters) wake();
+  offerFreedLane();
 };
+/** W1-T17809: how long a light pass's fan-out runs before its refill is armed beside it. The longest fan-outs ran 109 to 251 s on
+ *  2026-12-22 while their freed lanes stood empty. A fan-out shorter than this arms its refill as it ends, so nothing waits
+ *  longer than this. bound kind: calibrated. */
+export const LIGHT_PASS_REFILL_GRACE_MS = 1_000;
+/** A light pass's refill tail waiting for any review slot to free. */
+interface LightPassRefillWait {
+  /** The order the passes made their waits in. */
+  readonly order: number;
+  readonly heads: () => readonly OpenPrView[];
+  /** Forgets a head some pass has just reserved, so a wait is never chosen for a head that no longer waits. */
+  readonly forget: (key: string) => void;
+  /** The review order as this wait's pass reads it. */
+  readonly compare: (heads: readonly OpenPrView[]) => (a: OpenPrView, b: OpenPrView) => number;
+  /** Starts the pass's refill. False when the wait is over and nothing ran. */
+  readonly wake: () => boolean;
+  /** The last offer this wait answered, so one offer asks each wait at most once. */
+  offered?: number;
+}
+let lightPassRefillWaitOrder = 0;
+const lightPassRefillWaits = new Set<LightPassRefillWait>();
+let refillOffer = 0;
+let refillOfferQueued = false;
+function reserveLightPassHead(key: string): void {
+  lightPassReservedHeads.add(key);
+  for (const wait of lightPassRefillWaits) wait.forget(key);
+}
+/** Offers a freed slot to the waiting tails after the releasing call has returned its reservation too. A release that comes
+ *  before the lane is really free finds no room, reads nothing and waits again. */
+function offerFreedLane(): void {
+  if (refillOfferQueued || lightPassRefillWaits.size === 0) return;
+  refillOfferQueued = true;
+  queueMicrotask(() => {
+    refillOfferQueued = false;
+    refillOffer++;
+    wakeNextRefillWait();
+  });
+}
+/** Every waiting head and the wait that holds it. A head that several waits hold belongs to the newest, and a wait left with
+ *  no head of its own is dropped, so the waits stay one per queued head however many passes ran while the lanes were full. */
+function refillHeadOwners(): Array<{ head: OpenPrView; wait: LightPassRefillWait }> {
+  const owners = new Map<string, { head: OpenPrView; wait: LightPassRefillWait }>();
+  for (const wait of [...lightPassRefillWaits].sort((a, b) => b.order - a.order)) {
+    const owned = wait.heads().filter((head) => !owners.has(lightPassHeadKey(head)));
+    if (owned.length === 0) lightPassRefillWaits.delete(wait);
+    for (const head of owned) owners.set(lightPassHeadKey(head), { head, wait });
+  }
+  return [...owners.values()];
+}
+/** Wakes ONE wait: the one that holds the head first in the review order. A refill that ends with the slot still free hands
+ *  the same offer to the next wait. */
+function wakeNextRefillWait(): void {
+  const offered = refillHeadOwners().filter(({ wait }) => wait.offered !== refillOffer);
+  if (offered.length === 0) return;
+  // The first entry is the newest wait's, whose pass read the queue last.
+  const compare = offered[0]!.wait.compare(offered.map(({ head }) => head));
+  for (const { wait } of offered.sort((a, b) => compare(a.head, b.head))) {
+    if (!lightPassRefillWaits.delete(wait)) continue;
+    wait.offered = refillOffer;
+    if (wait.wake()) return;
+  }
+}
 const inFlightNote = (inFlight: number): string => (inFlight > 0 ? `, in-flight ${inFlight}` : "");
 // Closed by `drainInFlightReviews` (an exit), reopened by the next light pass.
 let lightPassRefillsClosed = false;
@@ -38577,6 +38642,7 @@ async function runSweepLightPassCore(
   // host-worker-budget, or the reverse). With no adaptive selector, the ledger's row decides. The claim gate is unchanged.
   let passWidth: PassWidthDecision | undefined = deps.selectAdaptiveReviewWidth === undefined ? undefined : { reason: undefined };
   let ordinaryLightWidth: number | undefined;
+  const releasesAtSelection = reviewSlotReleases;
   const policySemanticBound = effectiveReviewWidth(deps, policy, queueDepth, now, selectionLedgerLines, activeWorkers, memoryPass,
     flowShares?.review, width => { ordinaryLightWidth = width; }, (reason) => { passWidth = { reason }; });
   // W1-T16878: with no flow plan, a reservation charges its CPU slot from its start check, not from its selection.
@@ -38612,7 +38678,7 @@ async function runSweepLightPassCore(
   noteIdleReviewDemand(Math.max(0, ownQueueDepth - spawning.length), openPrs.length, now);
   lightPassSpawningReservations += spawning.length;
   planLaneReviewsInFlight += planFilings.length;
-  for (const pr of [...spawning, ...planFilings]) lightPassReservedHeads.add(lightPassHeadKey(pr));
+  for (const pr of [...spawning, ...planFilings]) reserveLightPassHead(lightPassHeadKey(pr));
   const spawningHeads = new Map(spawning.map((pr) => [pr.prNumber, lightPassHeadKey(pr)]));
   // W1-T16878: each head's start (or release) clears its unstarted mark, set only when no flow plan governs the pass.
   const unstartedMarks = new Map<number, () => void>(flowShares !== undefined ? []
@@ -38668,8 +38734,10 @@ async function runSweepLightPassCore(
   // Assigned once the fan-out's own controller exists.
   let refillFreedLanes: () => Promise<void> = async () => {};
   // Releases during fan-out are picked up once refill setup completes; later releases refill directly.
+  // One release runs one refill: `releaseReviewSlot` has already offered the lane to the waits when this pass holds one.
+  let waitsForAnyLane = (): boolean => false;
   const onOwnLaneFreed = (): void => {
-    if (refillArmed) void refillFreedLanes();
+    if (refillArmed && !waitsForAnyLane()) void refillFreedLanes();
   };
   // W1-T5901: ONE ready plan PR per light pass (and per overlapping pass) takes the direct-merge path.
   const planMergeToken = Symbol("light-pass-plan-merge");
@@ -38738,6 +38806,8 @@ async function runSweepLightPassCore(
   // W1-T9498: this pass's spawning reviews not yet settled; the repair admission reads it live.
   let unsettledSpawning = spawning.length;
   const startedSpawning = new Set<number>();
+  // This pass's picks refused at their start check for want of room: no review of them ran, so a refill may take them.
+  const refusedAtStart = new Set<string>();
   const readOrdinaryLightWidth = () => ordinaryLightWidth ??=
     effectiveReviewWidth(deps, policy, queueDepth, now, selectionLedgerLines, activeWorkers, memoryPass);
   const readOrdinaryReviewWidthAtLaunch = () => effectiveReviewWidth(deps, policy, queueDepth, deps.now?.() ?? systemClock.now(),
@@ -38758,6 +38828,7 @@ async function runSweepLightPassCore(
     const lostRoom = room !== undefined && (room.bound === 0 || heldForEarlier !== undefined);
     pickEnds.get(pr.prNumber)?.(lostRoom ? "refused" : "started");
     if (room !== undefined && lostRoom) {
+      refusedAtStart.add(lightPassHeadKey(pr));
       // Keep the previous review order when a slot opens during this pass.
       const firstUnselected = refillTail.findIndex(head => !spawningHeads.has(head.prNumber));
       refillTail.splice(firstUnselected === -1 ? refillTail.length : firstUnselected, 0, pr);
@@ -38797,7 +38868,7 @@ async function runSweepLightPassCore(
   for (const pr of carryOvers) {
     refillTail.splice(refillTail.indexOf(pr), 1);
     const headKey = lightPassHeadKey(pr);
-    lightPassReservedHeads.add(headKey);
+    reserveLightPassHead(headKey);
     let released = false;
     const release = (): void => {
       if (released) return;
@@ -38859,7 +38930,9 @@ async function runSweepLightPassCore(
   );
   const admittedNumbers = spawning.map((p) => `#${p.prNumber}`).join(", ");
   stageTiming?.mark("fan_out_start");
-  const summaries = await Promise.all(
+  // Started here and awaited below, once this pass's refill is armed: a slot freed while a slow walk runs is refilled then.
+  let fanOutRunning = true;
+  const fanOut = Promise.all(
     openPrs.map((pr) => {
       const baseActionable: NonNullable<SweepDeps["actionable"]> = (d, current = pr) => {
         if (d !== "dep-review") return deps.actionable?.(d, current) ?? true;
@@ -39078,7 +39151,6 @@ async function runSweepLightPassCore(
       });
     }),
   );
-  stageTiming?.mark("fan_out_end");
   // THE REFILL. Measured 2026-10-10 on the core daemon: light passes ran 5-12 min apart, a review
   // took a median 2.2 min, and armed green PRs sat 10-16 min on an absent remudero-review while the
   // lanes their reviews had held stood empty. A lane this pass frees now admits the next PR of this
@@ -39145,15 +39217,17 @@ async function runSweepLightPassCore(
     const freshViews = fresh.map(pr => requeueAdmissionView(completedRefusalRetryView(
       promiseHarvestRetryView(pr, selectionLedgerLines, deps.sampleLoad, refillViewReadAtMs, claimHeartbeats), selectionPrior),
       selectionLedgerLines, policy, refillViewReadAtMs, deps.ledgerPath));
-    const refillCandidates = freshViews.filter((pr) => {
+    const unheld = freshViews.filter((pr) => {
       const key = lightPassHeadKey(pr);
       if (refilledHeads.has(key) || lightPassReservedHeads.has(key)) return false;
       const admittedHead = spawningHeads.get(pr.prNumber);
-      if (admittedHead === undefined) return true;
+      if (admittedHead === undefined || refusedAtStart.has(key)) return true;
       // Once the earlier head releases its slot, the normal selector can consider its green successor.
       return admittedHead !== key && !lightPassReservedHeads.has(admittedHead) &&
         pr.checksState === "green" && pr.reviewState === "none" && pr.reviewOrphanedByPush === true;
     });
+    // A head whose refresh ask still runs is not picked here, as the pass's own selection does not pick it.
+    const refillCandidates = unheld.filter((pr) => eligibilityRefreshWait(pr) === undefined);
     // W1-T14903: the pass's pinned snapshot and build hold, re-pinned once expired (a late refill), decide the yield; the
     // held re-reviews are recorded on that snapshot's row, exactly as the pass's own admission records them.
     const refillYields = reReviewYieldToBuild(
@@ -39202,19 +39276,36 @@ async function runSweepLightPassCore(
     return true;
   };
   let boundZeroHeld = false;
-  let boundZeroWaiting = false;
   let boundZeroEpoch = lightPassRefillEpoch;
-  const retryOnAnyLane = (): void => {
-    boundZeroWaiting = false;
-    if (refillTail.length > 0 && !lightPassRefillsClosed && boundZeroEpoch === lightPassRefillEpoch) void refillFreedLanes();
+  // A wait dropped because newer waits hold all its heads leaves a lane this pass frees to them, while any wait remains.
+  let hasWaited = false;
+  waitsForAnyLane = () => hasWaited && lightPassRefillWaits.size > 0 && refillTail.length > 0 && boundZeroEpoch === lightPassRefillEpoch;
+  // Set while a refill answers an offered lane: a run that leaves the lane free then offers it to the next wait.
+  let answersOffer = false;
+  let laneLeftFree = false;
+  const retryOnAnyLane = (): boolean => {
+    hasWaited = false;
+    if (refillTail.length === 0 || lightPassRefillsClosed || boundZeroEpoch !== lightPassRefillEpoch) return false;
+    answersOffer = true;
+    void refillFreedLanes();
+    return true;
   };
+  const refillWait: LightPassRefillWait = { order: ++lightPassRefillWaitOrder, heads: () => refillTail, wake: retryOnAnyLane,
+    forget: (key) => {
+      const at = refillTail.findIndex((head) => lightPassHeadKey(head) === key);
+      if (at !== -1) refillTail.splice(at, 1);
+    },
+    compare: (heads) => reviewAdmissionOrder(deps.now ? deps.now() : systemClock.now(), needsPerson, queuedAt,
+      expeditedWithinShare(heads, reviewIsExpedited, expediteShare - expeditedReviewsInFlight())) };
   const waitForAnyLane = (): void => {
-    if (boundZeroWaiting) return;
-    boundZeroWaiting = true;
+    if (hasWaited && lightPassRefillWaits.has(refillWait)) return;
+    hasWaited = true;
     boundZeroEpoch = lightPassRefillEpoch;
-    reviewSlotWaiters.add(retryOnAnyLane);
+    lightPassRefillWaits.add(refillWait);
+    refillHeadOwners();
   };
   const holdAtBoundZero = (width: number, inFlight: number, activeWorkers: number): false => {
+    laneLeftFree = false;
     if (refillTail.length === 0 || lightPassRefillsClosed) return false;
     if (!boundZeroHeld && !deps.dryRun) {
       append(deps.ledgerPath, { run_id: deps.runId, task_id: "SWEEP", step: "sweep.review_refill.bound_zero",
@@ -39227,9 +39318,11 @@ async function runSweepLightPassCore(
   // W1-T16878: the heads this refill turn reserved. They stay charged against the room the turn read, so one freed lane
   // reserves at most its free slots, never the whole tail; other unstarted reservations hold no slot.
   const refillTurn = new Set<string>();
+  // While the fan-out runs, this pass's own picks are still on their way to a start, so its refill leaves them their slots.
+  const ownPicks = new Set(spawningHeads.values());
   const unstartedOutsideTurn = (): number => {
     let count = 0;
-    for (const key of lightPassUnstartedReviews.keys()) if (!refillTurn.has(key)) count++;
+    for (const key of lightPassUnstartedReviews.keys()) if (!refillTurn.has(key) && !(fanOutRunning && ownPicks.has(key))) count++;
     return count;
   };
   const admitOneRefill = async (): Promise<boolean> => {
@@ -39256,17 +39349,27 @@ async function runSweepLightPassCore(
     const width = effectiveReviewWidth(deps, policy, refillTail.length, nowMs, selectionLedgerLines, activeWorkers, memoryPass, refillShare);
     const { bound, inFlight } = reviewAdmissionBound(width, refillAllocation, refillAllocation === undefined ? unstartedOutsideTurn() : 0);
     if (bound === 0) return holdAtBoundZero(width, inFlight, activeWorkers);
+    // The start check refuses a head while earlier picks hold this room; reserving one here would only repeat that refusal.
+    if (earlierPicksHoldTheRoom("", { bound, inFlight }, nowMs, pickTurnMs) !== undefined) {
+      laneLeftFree = false;
+      waitForAnyLane();
+      return false;
+    }
     const share = reviewExpediteShare(width);
     const expeditedInFlight = expeditedReviewsInFlight();
-    const favoured = expeditedWithinShare(refillTail, reviewIsExpedited, share - expeditedInFlight);
-    const index = refillTail.indexOf([...refillTail].sort(reviewAdmissionOrder(nowMs, needsPerson, queuedAt, favoured))[0]!);
+    const reservable = refillTail.filter((pr) => !lightPassReservedHeads.has(lightPassHeadKey(pr)));
+    if (reservable.length === 0) {
+      waitForAnyLane();
+      return false;
+    }
+    const favoured = expeditedWithinShare(reservable, reviewIsExpedited, share - expeditedInFlight);
+    const index = refillTail.indexOf(reservable.sort(reviewAdmissionOrder(nowMs, needsPerson, queuedAt, favoured))[0]!);
     const next = refillTail.splice(index, 1)[0]!;
     const key = lightPassHeadKey(next);
-    if (lightPassReservedHeads.has(key)) return true;
     refilledHeads.add(key);
     // Reserve before the first await, exactly as selection does, so no overlapping pass can race it.
     lightPassSpawningReservations++;
-    lightPassReservedHeads.add(key);
+    reserveLightPassHead(key);
     refillTurn.add(key);
     const markStarted = refillAllocation === undefined ? markUnstartedReview(key) : undefined;
     const endPick = recordLightPassPick(key, next.prNumber, nowMs);
@@ -39379,10 +39482,13 @@ async function runSweepLightPassCore(
       return;
     }
     refillRunning = true;
+    // Cleared once per run, not per round: a lane freed mid-run starts another round, which must still charge the head the
+    // round before reserved.
+    refillTurn.clear();
     try {
       do {
         refillAgain = false;
-        refillTurn.clear();
+        laneLeftFree = true;
         while (!lightPassRefillsClosed && await admitOneRefill());
       } while (refillAgain);
     } catch (error) {
@@ -39391,18 +39497,42 @@ async function runSweepLightPassCore(
       deps.log?.("sweep.review_refill.failed", { error: String((error as Error)?.message ?? error) });
     } finally {
       refillRunning = false;
+      if (answersOffer && laneLeftFree) wakeNextRefillWait();
+      answersOffer = false;
       // W1-T14903: a refill chain that ran past the pin's stale bound re-pinned; that late segment writes its own row.
       flushLateSharedHostMemoryPass(memoryPass);
     }
   });
+  // W1-T17809: any lane that frees wakes a waiting tail, whichever pass holds it: a pass that found every lane busy owns no
+  // review, so no lane of its own could ever wake it. The wake can come long after the pass ended, so only a pass that reads
+  // its open pull requests again before it refills may wait: an old list must never start a review.
+  const waitForFreedLane = (): void => {
+    if (refillTail.length > 0 && deps.readOpenPrsForRefill !== undefined) waitForAnyLane();
+  };
+  // W1-T17809: a fan-out that outlasts the grace refills freed lanes while it runs. A shorter one arms below, once it ended.
+  const armRefill = (): void => {
+    refillArmed = true;
+    waitForFreedLane();
+    // A lane any pass freed since this pass measured its room came before the wait above, so it is offered now.
+    if (waitsForAnyLane()) {
+      if (reviewSlotReleases !== releasesAtSelection) offerFreedLane();
+    } else if (unsettledSpawning < spawning.length) setImmediate(() => { void refillFreedLanes(); });
+  };
+  const armDuringFanOut = setTimeout(armRefill, LIGHT_PASS_REFILL_GRACE_MS);
+  let summaries: SweepSummary[];
+  try {
+    summaries = await fanOut;
+  } finally {
+    clearTimeout(armDuringFanOut);
+    fanOutRunning = false;
+  }
+  stageTiming?.mark("fan_out_end");
   // Let completed effects release their capacity before a caller starts the next pass.
   note({ step: "final_settle" });
   if (detachedNumbers.size > 0) await new Promise<void>((resolve) => setImmediate(resolve));
-  refillArmed = true;
   // W1-T9904: a review may have settled before its release callback could reach this controller.
-  if (unsettledSpawning < spawning.length || (refillTail.length > 0 && returnedToOrdinaryWidth())) {
-    setImmediate(() => { void refillFreedLanes(); });
-  }
+  armRefill();
+  if (refillTail.length > 0 && returnedToOrdinaryWidth()) setImmediate(() => { void refillFreedLanes(); });
   if (!deps.dryRun) await deps.reconcilePrimaryShadowAlert?.();
   return summaries;
   } finally {
