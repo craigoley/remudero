@@ -73,9 +73,11 @@ function arm(url: string, ledger: Array<Record<string, unknown>>, prFiles: strin
   return { result: attemptArm(url, deps, HEAD), calls, said };
 }
 
-test("a passed PR waits to merge while another refreshed passed PR holds a file it touches", (t) => {
+test("a passed PR waits to merge while the holder's refreshed head already passed review", (t) => {
   t.mock.timers.enable({ apis: ["Date"], now: NOW });
-  const ledger = [...laps(OWN_FILES_HOLD_MIN_LAPS), hold(HOLDER, NOW - 30 * MIN, HOLDER_FILES)];
+  const ledger = [...laps(OWN_FILES_HOLD_MIN_LAPS), hold(HOLDER, NOW - 30 * MIN, HOLDER_FILES),
+    { ts: iso(NOW - 10 * MIN), step: "review.posted", pr_url: HOLDER, head_sha: HEAD, state: "success" },
+    { ts: iso(NOW - 5 * MIN), step: "review.posted", pr_url: OTHER, head_sha: HEAD, state: "success" }];
   const { result, calls } = arm(OTHER, ledger, OTHER_FILES);
   assert.ok(!calls.includes("mergeDirect") && !calls.includes("armAuto"), `held: ${JSON.stringify(result)}`);
   assert.equal(result.outcome, "direct-merge-preflight-refused");

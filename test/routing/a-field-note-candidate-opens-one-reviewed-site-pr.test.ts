@@ -15,7 +15,7 @@ import { test, type TestContext } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { spawnSync } from "node:child_process";
 import { buildFieldTrialsFlowSnapshot, fieldTrialsCommand, readFieldTrialsLedger } from "#src/lib/field-trials-flow.js";
-import { appWriteProof, SITE_IMPORT_BRANCH, SITE_IMPORT_GRANT, syncFieldNoteSiteImport, type FieldNoteExport, type SiteWriteProof }
+import { appWriteProof, SITE_CONSENTED_DATA_BRANCH, SITE_IMPORT_BRANCH, SITE_IMPORT_GRANT, syncFieldNoteSiteImport, type FieldNoteExport, type SiteWriteProof }
   from "#src/lib/field-trials-site-import.js";
 import type { ModelFieldNoteBody } from "#src/lib/field-trials-field-note.js";
 import { taskIdFromHeadRef } from "#src/lib/body-repair.js";
@@ -125,7 +125,7 @@ function siteRest(opts: { failWrites?: boolean; failRefCreation?: boolean; noSha
     if (method === "POST" && path.endsWith("/git/commits")) {
       state.commits.push(input); return opts.noSha === "commit" ? {} : { sha: `commit-${state.commits.length}` };
     }
-    if (method === "PATCH" && path.endsWith(`/git/refs/heads/${SITE_IMPORT_BRANCH}`)) {
+    if (method === "PATCH" && path.endsWith(`/git/refs/heads/${SITE_CONSENTED_DATA_BRANCH}`)) {
       if (!state.branch) throw new Error("gh: Reference does not exist (HTTP 422)");
       state.head = field(args, "sha")!; return {};
     }
@@ -249,7 +249,7 @@ const seenCandidates = (seen: string) => existsSync(seen)
 const tempRoot = (name: string) => mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}site-import-${name}-`));
 const MERGE_SHAPED = /merge|auto_merge|automerge|enablePullRequestAutoMerge|\/reviews|graphql|draft=true|ready_for_review/i;
 const ALLOWED_ENDPOINT = new RegExp("^(POST repos/craigoley/remudero-site/git/(trees|commits|refs)"
-  + `|PATCH repos/craigoley/remudero-site/git/refs/heads/${SITE_IMPORT_BRANCH}`
+  + `|PATCH repos/craigoley/remudero-site/git/refs/heads/${SITE_CONSENTED_DATA_BRANCH}`
   + "|GET repos/craigoley/remudero-site/pulls\\?head=craigoley:[^&]+&state=open"
   + "|POST repos/craigoley/remudero-site/pulls|PATCH repos/craigoley/remudero-site/pulls/\\d+)$");
 
@@ -273,7 +273,7 @@ test("W1-T10832: a field-note candidate keeps exactly one site import PR open", 
       crossLabReview: { state: "not-written", reason: "no-row-reaches-the-first-review-minimum" } }, "the refresh row records the opened PR");
     assert.equal(github.state.prs.length, 1);
     const [pr] = github.state.prs;
-    assert.deepEqual([pr!.head, pr!.base, pr!.draft, pr!.open], [SITE_IMPORT_BRANCH, "main", false, true], "one READY PR from the import branch");
+    assert.deepEqual([pr!.head, pr!.base, pr!.draft, pr!.open], [SITE_CONSENTED_DATA_BRANCH, "main", false, true], "one READY PR from the import branch");
     assert.ok(github.calls.some((call) => call.includes("repos/craigoley/remudero-site/pulls") && call.includes("POST")),
       "opened through createPlanPrRest's REST argv");
     assert.equal(first.row.prUrl, pr!.html_url);
@@ -284,11 +284,11 @@ test("W1-T10832: a field-note candidate keeps exactly one site import PR open", 
     assert.equal(github.state.commits[0]!.tree, "tree-1");
     assert.equal(github.state.head, "commit-1", "the branch points at the staged commit");
     // The branch is outside every fleet shape, so no sweep can resolve a task for it and arm it.
-    assert.equal(taskIdFromRunBranch(SITE_IMPORT_BRANCH), undefined);
-    assert.equal(taskIdFromHeadRef(SITE_IMPORT_BRANCH), undefined);
-    assert.equal(taskIdFromSlugBranch(SITE_IMPORT_BRANCH, ["PORTAL-T41", "PORTAL-T37", "W1-T10832"]), undefined);
-    assert.equal(isDispatchedRunBranch(SITE_IMPORT_BRANCH), false);
-    assert.doesNotMatch(SITE_IMPORT_BRANCH, /^(run-|plan-file-|codex\/|claude\/|dependabot\/)/);
+    assert.equal(taskIdFromRunBranch(SITE_CONSENTED_DATA_BRANCH), undefined);
+    assert.equal(taskIdFromHeadRef(SITE_CONSENTED_DATA_BRANCH), undefined);
+    assert.equal(taskIdFromSlugBranch(SITE_CONSENTED_DATA_BRANCH, ["PORTAL-T41", "PORTAL-T37", "W1-T10832"]), undefined);
+    assert.equal(isDispatchedRunBranch(SITE_CONSENTED_DATA_BRANCH), false);
+    assert.doesNotMatch(SITE_CONSENTED_DATA_BRANCH, /^(run-|plan-file-|codex\/|claude\/|dependabot\/)/);
 
     // Day two, the PR still unmerged: the replacement covers ONE window from the last RELEASED end
     // (none yet), and the open PR is updated in place — never a second one.
