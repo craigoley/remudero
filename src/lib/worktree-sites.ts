@@ -198,6 +198,17 @@ export const WORKTREE_SITE_REGISTRY: WorktreeSiteRow[] = [
     },
   },
   {
+    file: "src/lib/merged-head-check.ts",
+    site: "checkMergedHead",
+    creates: "a throwaway DETACHED worktree at a passed PR's exact head, moved to its merge with main and removed after the check",
+    disposition: {
+      kind: "exempt",
+      because:
+        "it tests one exact merge (W1-T17930), so worktreeAdd's fresh branch off origin/main would be another tree. Main's tip " +
+        "is read from origin before the check and again before the merge, and a moved head or main voids the answer.",
+    },
+  },
+  {
     file: "src/lib/composition-root.ts",
     site: "addWorktree",
     creates:

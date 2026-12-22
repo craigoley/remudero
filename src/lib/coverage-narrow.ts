@@ -34,6 +34,9 @@ export interface NarrowGroups {
   readers?: ReadonlyMap<string, readonly string[]>;
 }
 
+/** PRIMARY CONTROL (W1-T4108): the suites one scoped local run may hold; a wider listing is cut or not run. */
+export const SCOPED_COVERAGE_SUITE_CEILING = 40;
+
 const NARROW_GROUPS = new WeakMap<readonly string[], NarrowGroups>();
 
 /** The narrow listing {@link coverageNarrowSuites} returns: the union of `groups`, sorted, carrying its groups. */
@@ -121,6 +124,21 @@ function narrowRun(narrow: readonly string[], ceiling: number): NarrowRun | unde
     if (suites.size <= ceiling) return { suites: withReaders(suites, groups, ceiling), measured };
   }
   return undefined;
+}
+
+/** W1-T17930 — the listing cut to `ceiling` without dropping a file whose importers do not fit: every changed test, then the
+ *  suites nearest the changed sources. A suite scores 1/n for each changed file it imports or reads, n being the suites that
+ *  do, so one written for a changed file goes ahead of one that shares a hub with thousands. `cut` names the files whose
+ *  suites did not all fit. Undefined: the changed tests alone are over the ceiling, or there is nothing to run. */
+export function nearestSuites(narrow: readonly string[], ceiling: number): { suites: string[]; cut: string[] } | undefined {
+  const groups = NARROW_GROUPS.get(narrow);
+  if (groups === undefined || narrow.length === 0 || groups.own.length > ceiling) return undefined;
+  const byFile = [...groups.importers.keys()].map((f) => [f, [...new Set([...groups.importers.get(f)!, ...(groups.readers?.get(f) ?? [])])]] as const);
+  const score = new Map<string, number>();
+  for (const [, suites] of byFile) for (const s of suites) score.set(s, (score.get(s) ?? 0) + 1 / suites.length);
+  const ranked = [...score.keys()].sort((a, b) => score.get(b)! - score.get(a)! || a.localeCompare(b));
+  const suites = new Set([...groups.own, ...ranked.filter((s) => !groups.own.includes(s)).slice(0, ceiling - groups.own.length)]);
+  return { suites: [...suites].sort(), cut: byFile.filter(([, all]) => all.some((s) => !suites.has(s))).map(([f]) => f) };
 }
 
 /** W1-T16406: a cut run adds each changed file's whole reader group that still fits, smallest first. A reader never

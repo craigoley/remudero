@@ -34,7 +34,8 @@ import { opsFixTaskContextDigest } from "../../lib/task-lookup.js";
 import { usesUntaskedReviewMetadata } from "../../lib/untasked-review.js";
 import { armIfVerdictPermitsAsync, fixRebaseMergeFactsFromRest, ghUpdateBranch, logArmAttribution, readHeadShaRest } from "../../lib/arm-auto-merge.js";
 import { reviewLedgerLegibilityFields, fetchPrLifecycle, fetchPrLifecycleAsync, postReviewPending, postReviewStatusGuarded } from "../../lib/review.js";
-import { applyMergeProbeEvidence, defaultMergeProbeGit, probeHeadAgainstMain, probeOpenPrMerges, type MergeProbeGit } from "../../lib/merge-probe.js";
+import { applyMergeProbeEvidence, defaultMergeProbeGit, mergedHeadTypechecks, probeHeadAgainstMain, probeOpenPrMerges, type MergeProbeGit } from "../../lib/merge-probe.js";
+import { registerMergedTreeTypecheck } from "../../lib/merged-head-check.js";
 import { completeCutBaseFiles } from "../../lib/local-base-delta.js";
 import type { PlanFilingDiffAtHead } from "../../lib/body-repair.js";
 import { execFileRouted } from "../../lib/spawn-helper.js";
@@ -52,6 +53,9 @@ import { runFixRung as runFixRungFromModule, type FixCommandHost } from "./fix.j
 import type { RunTaskCommandHost } from "./run-task-verb.js";
 import { upsertFixRoundComment, type FixRoundCommentWriter } from "../../lib/fix-round-comment.js";
 import { liveReviewPairHook } from "../../lib/review-trial-pairs.js";
+
+// Every rmd process loads this module through run-task.ts, so the arm's merged head check always has its type check.
+registerMergedTreeTypecheck(mergedHeadTypechecks);
 
 type HostFn = (...args: any[]) => any;
 

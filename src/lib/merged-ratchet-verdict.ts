@@ -848,11 +848,11 @@ export async function judgeWriteOnlyBaseline(input: WriteOnlyBaselineInputs): Pr
   return { verdict: "refused", ...shas, refusedSteps };
 }
 
-type OriginTips = { mainSha: string; headSha: string } | { error: string };
+export type OriginTips = { mainSha: string; headSha: string } | { error: string };
 
 /** The base branch's tip and the PR's head as origin holds them now, each read by name: FETCH_HEAD is shared by every
  *  fetch in the clone. */
-function* originTipsSteps(run: PlanSafetyGit, baseRef: string, prNumber: number): Steps<OriginTips> {
+export function* originTipsSteps(run: PlanSafetyGit, baseRef: string, prNumber: number): Steps<OriginTips> {
   const refs = [`refs/heads/${baseRef}`, `refs/pull/${prNumber}/head`] as const;
   const listed = yield* git(run, ["ls-remote", "origin", ...refs]);
   if (listed.status !== 0) return { error: failed("git ls-remote", listed) };
