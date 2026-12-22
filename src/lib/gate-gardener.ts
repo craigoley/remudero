@@ -768,7 +768,10 @@ function defuseCandidates(
 }
 
 /** Reuse the gate gardener's normal reservation, admission, plan-PR and decision path. */
-export function commentCompressionCandidates(deps: GardenerDeps, probes: GateProbes, sources: GateDefuseSources = {}): GateGardenAction[] {
+export function commentCompressionCandidates(deps: GardenerDeps, probes: GateProbes, sources: GateDefuseSources = {},
+  opsOutcome: DefuseCatalogOutcome | undefined = sources.opsSnapshot?.outcome): GateGardenAction[] {
+  // Its filings land in the ops catalog, so a pass that cannot read that catalog cannot tell what is already filed.
+  if (opsOutcome !== undefined && opsOutcome !== "ok") return [];
   const findings = probes.cl.listMeasuredFiles(deps.repoRoot).map(file => ({ file,
     comments: probes.cl.countCommentLines(readFileSync(join(deps.repoRoot, file), "utf8"), file).comments }));
   if (!nextCommentCompression(findings, new Set())) return [];
@@ -776,7 +779,8 @@ export function commentCompressionCandidates(deps: GardenerDeps, probes: GatePro
   if (!existsSync(layout.planMonolith)) throw new Error("comment compression plan context is unreadable");
   const shardDir = join(layout.planDir, "tasks.d");
   if (lstatSync(shardDir, { throwIfNoEntry: false })) readdirSync(shardDir);
-  const tasks = loadPlanForLayout(layout).tasks;
+  // Both catalogs under one status rule: a merged compression holds nothing, so a file that grew again is filed again.
+  const tasks = [...loadPlanForLayout(layout).tasks, ...(sources.opsSnapshot?.plan?.tasks ?? [])];
   const held = new Set<string>();
   // An unresolved retirement stays held; this nomination makes no claim that a task shipped.
   for (const task of tasks) {
@@ -1292,7 +1296,7 @@ export function gateGardenSpec(deps: GardenerDeps, probes: GateProbes, sources: 
   const localInventory = (input: GateDefuseSources, opsOutcome?: DefuseCatalogOutcome): GateInventory => {
     const inv = gateInventory(deps.repoRoot, deps.stateDir, probes);
     if (!existsSync(join(deps.stateDir, "GATE_OFF-defuse"))) inv.candidates.push(...defuseCandidates(deps, probes, input, opsOutcome));
-    if (!existsSync(join(deps.stateDir, "GATE_OFF-compress"))) inv.candidates.push(...commentCompressionCandidates(deps, probes, input));
+    if (!existsSync(join(deps.stateDir, "GATE_OFF-compress"))) inv.candidates.push(...commentCompressionCandidates(deps, probes, input, opsOutcome));
     return inv;
   };
   const falsePositiveOff = (): boolean => existsSync(join(deps.stateDir, "GATE_OFF-false-positive"));
@@ -1326,7 +1330,7 @@ export function gateGardenSpec(deps: GardenerDeps, probes: GateProbes, sources: 
       const read = { ...sources, opsSnapshot };
       let input = read;
       if (!sources.openOrigins && !existsSync(join(deps.stateDir, "GATE_OFF-compress")) &&
-          commentCompressionCandidates(deps, probes, { ...sources, openOrigins: () => [] }).length > 0) {
+          commentCompressionCandidates(deps, probes, { ...read, openOrigins: () => [] }, opsOutcome).length > 0) {
         const origins = await readGateFollowupOrigins(deps.repoRoot);
         input = { ...read, openOrigins: () => origins };
       }

@@ -3487,11 +3487,11 @@ function* taskFilesLandingSteps(
      * file in the plan folder on the target's main declares it at any path; undefined when none does. A gate reads
      * that reservation for every record on main. No id, or a search that cannot be read, keeps it.
      */
-    const mainDeclaresId = function* (text: string): Generator<LandingAsk, string | undefined, AskReply> {
+    const mainDeclaresId = function* (text: string, main: string): Generator<LandingAsk, string | undefined, AskReply> {
       const id = taskIdOfTaskFileText(text);
       if (id === undefined) return "the file names no id";
       try {
-        const hits = yield* net.git(["grep", "-l", "-E", `^[[:space:]]*(-[[:space:]]+)?id:[[:space:]]*["']?${id}["']?[[:space:]]*$`, yield* freshMain(), "--", relative(root, resolveRepoLayout(root).planDir)]);
+        const hits = yield* net.git(["grep", "-l", "-E", `^[[:space:]]*(-[[:space:]]+)?id:[[:space:]]*["']?${id}["']?[[:space:]]*$`, main, "--", relative(root, resolveRepoLayout(root).planDir)]);
         const paths = hits.split("\n").map((l) => l.trim()).filter((l) => l !== "").map((l) => l.slice(l.indexOf(":") + 1));
         return paths.length === 0 ? undefined : `a task file on origin/main declares ${id}: ${paths.join(", ")}`;
       } catch (e) {
@@ -3503,7 +3503,20 @@ function* taskFilesLandingSteps(
     };
     /** W1-T13429: release the id of a new file `reason` refused only when main holds no file at `relPath` and declares it nowhere. */
     const releaseUnlessMainDeclares = function* (text: string, relPath: string, mainBlob: string | null, reason: string): Generator<LandingAsk, SetAsideIdRelease, AskReply> {
-      const kept = mainBlob !== null ? `origin/main holds ${relPath}` : yield* mainDeclaresId(text);
+      let kept = mainBlob !== null ? `origin/main holds ${relPath}` : yield* mainDeclaresId(text, yield* freshMain());
+      if (kept === undefined) {
+        // W1-T17989: only release checks main again; the landing's tree and preflight keep mainSha.
+        try {
+          yield* net.git(["fetch", "origin", "--quiet"]);
+          const latest = (yield* net.git(["rev-parse", "origin/main"])).trim();
+          const path = (yield* net.git(["ls-tree", "--name-only", latest, "--", relPath])).trim();
+          if (path !== "") kept = `origin/main holds ${relPath}`;
+          else if (latest !== mainSha) kept = yield* mainDeclaresId(text, latest);
+        } catch (e) {
+          const reason = `origin/main could not be read again before releasing the id: ${String((e as Error)?.message ?? e)}`;
+          return { reserved_id: taskIdOfTaskFileText(text), id_release: "unreadable", id_release_detail: reason };
+        }
+      }
       if (kept !== undefined) {
         const id = taskIdOfTaskFileText(text);
         return id === undefined ? { id_release: "no_id" } : { reserved_id: id, id_release: "kept_main_holds_path", id_release_detail: kept };
