@@ -283,6 +283,11 @@ function composeBoardCatalog(primary: Plan, ops: Plan, observedAt: string): Boar
   return catalogContext({ outcome: "ok", observedAt, taskCount: ops.tasks.length }, publicView, combined, opsIds);
 }
 
+/** Whether two contexts hold the same tasks, whenever each was read: only then may a projection made with one serve the other. */
+export function sameBoardCatalogTasks(a: BoardCatalogContext | undefined, b: BoardCatalogContext | undefined): boolean {
+  return a === b || (a !== undefined && b !== undefined && a.outcome === b.outcome && a.plan === b.plan && a.publicPlan === b.publicPlan && a.opsIds === b.opsIds);
+}
+
 /** Private composite for the scoped board only. Legacy task-card/graph readers retain the public plan. */
 export function serveBoardCatalogs(holder: PlanSourceHolder): BoardCatalogContext | undefined {
   return holder.ledgerPath === undefined ? undefined : boardCatalogs.get(holder.plan)?.get(dirname(holder.ledgerPath));
@@ -299,6 +304,11 @@ export function adoptBoardCatalogs(holder: PlanSourceHolder, context: BoardCatal
 
 /** Existing plan refresh cadence, not a deadline for reading an entire private catalog. */
 export const BOARD_CATALOG_REFRESH_MS = 120_000;
+/**
+ * W1-T17873: a child asks for the next read this long before the one it holds expires, so the answer is there first and
+ * no projection runs without a catalog. Two idle board intervals: a thread that projects every 15 s asks in time.
+ */
+export const BOARD_CATALOG_RENEW_LEAD_MS = 30_000;
 export const BOARD_CATALOG_WIRE_VERSION = 1;
 export type BoardCatalogRequest = { type: "ops_catalog_read"; version: 1; root: string };
 export type BoardCatalogReply = { type: "ops_catalog_snapshot"; version: 1; root: string; selection: string;
@@ -356,7 +366,7 @@ export function createBoardCatalogParentBridge(roots: readonly string[], post: (
     if (entry.pending || entry.clients.size === 0) return;
     const selection = catalogSelection(root);
     if (selection === "off") return;
-    if (selection === entry.selection && clock.now() - entry.attemptedAt < BOARD_CATALOG_REFRESH_MS) return;
+    if (selection === entry.selection && clock.now() - entry.attemptedAt < BOARD_CATALOG_REFRESH_MS - BOARD_CATALOG_RENEW_LEAD_MS) return;
     // A changed selection never revives an earlier observation, even if it changes back.
     if (entry.kept?.selection !== selection) entry.kept = undefined;
     entry.selection = selection;
@@ -454,22 +464,27 @@ export interface BoardCatalogClient {
  * explicitly selected catalog then stays UNKNOWN, while an unconfigured legacy producer is unchanged. */
 export function createWorkerBoardCatalogClient(enabled: boolean, post: (request: BoardCatalogRequest) => void,
   clock: Clock = systemClock): BoardCatalogClient {
-  type Held = { selection: string; requestedAt: number; sequence: number; payload?: CatalogPayload;
-    contexts: WeakMap<Plan, BoardCatalogContext> };
+  type Held = { selection: string; requestedAt: number; expiresAt: number; sequence: number; payload?: CatalogPayload;
+    /** The digest of the held payload's plan, and the last context composed from it for each public plan. */
+    planDigest?: string; composed: WeakMap<Plan, BoardCatalogContext>; contexts: WeakMap<Plan, BoardCatalogContext> };
   const held = new Map<string, Held>();
   const inspect = (root: string): Held | undefined => {
     const selection = catalogSelection(root);
     if (selection === "off") { held.delete(root); return undefined; }
     let entry = held.get(root);
     if (!entry || entry.selection !== selection) {
-      entry = { selection, requestedAt: Number.NEGATIVE_INFINITY, sequence: 0, contexts: new WeakMap() };
+      entry = { selection, requestedAt: Number.NEGATIVE_INFINITY, expiresAt: Number.NEGATIVE_INFINITY, sequence: 0,
+        composed: new WeakMap(), contexts: new WeakMap() };
       held.set(root, entry);
     }
-    if (enabled && clock.now() - entry.requestedAt >= BOARD_CATALOG_REFRESH_MS) {
-      entry.requestedAt = clock.now();
-      entry.contexts = new WeakMap();
+    const now = clock.now();
+    if (enabled && entry.payload !== undefined && now >= entry.expiresAt) {
       // Expired evidence cannot look like a healthy empty catalog while its successor is pending.
       entry.payload = undefined;
+      entry.contexts = new WeakMap();
+    }
+    if (enabled && now - entry.requestedAt >= BOARD_CATALOG_REFRESH_MS - BOARD_CATALOG_RENEW_LEAD_MS) {
+      entry.requestedAt = now;
       post({ type: "ops_catalog_read", version: 1, root });
     }
     return entry;
@@ -481,10 +496,15 @@ export function createWorkerBoardCatalogClient(enabled: boolean, post: (request:
       const prior = entry.contexts.get(plan);
       if (prior) return prior;
       const payload = entry.payload;
-      const context = payload?.plan ? composeBoardCatalog(plan, payload.plan, payload.observedAt)
+      // The same tasks read again: the plan objects stay, so what a consumer derived from them still holds, and only the date moves.
+      const composed = payload?.plan ? entry.composed.get(plan) : undefined;
+      const context = composed?.outcome === "ok" ? catalogContext({ outcome: "ok", observedAt: payload!.observedAt, taskCount: composed.taskCount },
+        composed.publicPlan, composed.plan, composed.opsIds)
+        : payload?.plan ? composeBoardCatalog(plan, payload.plan, payload.observedAt)
         : catalogContext({ outcome: "unreadable", observedAt: payload?.observedAt ?? clock.iso(),
           reason: payload?.reason ?? (enabled ? "catalog-pending" : "catalog-bridge-unavailable") }, plan);
       entry.contexts.set(plan, context);
+      if (context.outcome === "ok") entry.composed.set(plan, context);
       return context;
     },
     revision(root) {
@@ -501,6 +521,9 @@ export function createWorkerBoardCatalogClient(enabled: boolean, post: (request:
         const age = clock.now() - Date.parse(payload.observedAt);
         if (!Number.isFinite(age) || age < 0 || age >= BOARD_CATALOG_REFRESH_MS || (payload.plan !== undefined &&
           (!Array.isArray(payload.plan.tasks) || !(payload.plan.byId instanceof Map)))) throw new Error("catalog shape");
+        const planDigest = payload.plan && createHash("sha256").update(serialize(payload.plan)).digest("hex");
+        if (planDigest !== entry.planDigest) entry.composed = new WeakMap();
+        entry.planDigest = planDigest;
         entry.payload = payload;
       } catch (error) {
         // Integrity/shape failures discard the private handle and preserve an explicit public-safe
@@ -508,6 +531,8 @@ export function createWorkerBoardCatalogClient(enabled: boolean, post: (request:
         void error;
         entry.payload = { observedAt: clock.iso(), reason: "catalog-packet-unreadable" };
       }
+      // The parent answers a renewal with the read it still holds before the new one: that must not lengthen its life.
+      if (reply.sequence !== entry.sequence || entry.expiresAt <= clock.now()) entry.expiresAt = entry.requestedAt + BOARD_CATALOG_REFRESH_MS;
       entry.sequence = reply.sequence;
       entry.contexts = new WeakMap();
     },

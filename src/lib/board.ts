@@ -41,7 +41,7 @@ import {
 import { REVIEW_LANE_ABORTED_STEP } from "./ledger.js";
 import { deriveBlockedPrSections, type BlockedPrBlocker, type MergeHeldRow } from "./status-board.js";
 import { liveRunSpendByTask, subscribeStatusStream } from "./status-stream-publisher.js";
-import { serveBoardCatalogs, publicOpsTaskFields, type BoardCatalogContext, type BoardCatalogSummary } from "./serve-plan-reload.js";
+import { sameBoardCatalogTasks, serveBoardCatalogs, publicOpsTaskFields, type BoardCatalogContext, type BoardCatalogSummary } from "./serve-plan-reload.js";
 import type { AcceptanceCriterion } from "./plan.js";
 
 // Keep the live consumer's boundary visible to the ledger render-retention census.
@@ -802,7 +802,7 @@ export function createBoardSnapshotCache(): BoardSnapshotCache {
       // Index, health or truncation changes re-derive the whole plan.
       const gatewayKey = prQueueIndexKey + "|" + ghFailed + "|" + ghTruncated;
       taskFingerprints = foldTaskFingerprints(lines, taskFingerprints);
-      if (heldGatewayKey !== gatewayKey || cached?.plan !== deps.plan || cached?.catalog !== catalog) {
+      if (heldGatewayKey !== gatewayKey || cached?.plan !== deps.plan || !sameBoardCatalogTasks(cached?.catalog, catalog)) {
         // A new gateway key or plan invalidates every held projection.
         projectionByTask.clear();
         heldGatewayKey = gatewayKey;
