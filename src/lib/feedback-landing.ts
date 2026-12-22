@@ -3456,7 +3456,8 @@ function* taskFilesLandingSteps(
           yield* net.git(["fetch", "origin", "--quiet"]);
           const latest = (yield* net.git(["rev-parse", "origin/main"])).trim();
           const path = (yield* net.git(["ls-tree", "--name-only", latest, "--", relPath])).trim();
-          kept = path !== "" ? `origin/main holds ${relPath}` : yield* mainDeclaresId(text, latest);
+          if (path !== "") kept = `origin/main holds ${relPath}`;
+          else if (latest !== mainSha) kept = yield* mainDeclaresId(text, latest);
         } catch (e) {
           const reason = `origin/main could not be read again before releasing the id: ${String((e as Error)?.message ?? e)}`;
           return { reserved_id: taskIdOfTaskFileText(text), id_release: "unreadable", id_release_detail: reason };

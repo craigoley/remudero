@@ -107,7 +107,10 @@ test("W1-T17989 criterion 1: a new task file that merges while a landing is runn
 test("W1-T17989 criterion 2: a second read of main that fails keeps the reservation and says so", async t => {
   for (const operation of ["fetch", "rev-parse", "ls-tree", "grep"]) await t.test(operation, async t => {
     const w = await world(t);
-    w.refuse(() => w.fail(args => args[0] === operation && (operation === "fetch" || w.reads >= 2)));
+    w.refuse(() => {
+      w.merge({ "world.txt": "main moved before the failed read\n" });
+      w.fail(args => args[0] === operation && (operation === "fetch" || w.reads >= 2));
+    });
     const result = await w.land([input()]);
     assert.equal(result.refused.length, 1);
     assert.equal(result.refused[0]?.reserved_id, ID);
@@ -119,13 +122,18 @@ test("W1-T17989 criterion 2: a second read of main that fails keeps the reservat
 });
 
 test("W1-T17989 criterion 3: invariant:unlanded-id-still-released — a refused new file that the newest main does not hold still releases its id", async t => {
-  const w = await world(t);
-  w.refuse(() => w.merge({ "world.txt": "main moved without the refused task\n" }));
-  const result = await w.land([input()]);
-  assert.equal(result.refused[0]?.id_release, "released");
-  assert.equal(w.ref(), "");
-  assert.deepEqual(w.rows.filter(r => r.step === "task_id.reservation_released").map(r => r.reserved_id), [ID]);
-  assert.ok(w.calls.some(args => args[0] === "grep" && args.includes(w.newestMain)));
+  for (const advances of [false, true]) await t.test(advances ? "main advances" : "main is unchanged", async t => {
+    const w = await world(t);
+    w.refuse(advances ? () => w.merge({ "world.txt": "main moved without the refused task\n" }) : undefined);
+    const result = await w.land([input()]);
+    assert.equal(result.refused[0]?.id_release, "released");
+    assert.equal(w.ref(), "");
+    assert.deepEqual(w.rows.filter(r => r.step === "task_id.reservation_released").map(r => r.reserved_id), [ID]);
+    assert.equal(w.reads, 2, "release resolves main again even when it has not advanced");
+    assert.equal(w.calls.filter(args => args[0] === "fetch").length, 2);
+    const searches = w.calls.filter(args => args[0] === "grep").map(args => args[4]);
+    assert.deepEqual(searches, advances ? [w.firstMain, w.newestMain] : [w.firstMain]);
+  });
 });
 
 test("W1-T17989 criterion 4: invariant:landing-keeps-one-main — the landing's tree and preflight still use the main it resolved first", async t => {
