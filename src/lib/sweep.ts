@@ -38551,6 +38551,7 @@ async function runSweepLightPassCore(
   };
   observeReviewEligibility(openPrs, deps, policy, now, selectionLedgerLines, outcomes, "light");
   await startEligibilityRefreshes(openPrs, deps, policy, now, selectionLedgerLines, outcomes);
+  void startUpdateHeadConfirmations(queuePrs, deps, selectionLedgerLines);
   note({ step: "plan_diff_read" });
   await resolveUnreadPlanLanes(openPrs.filter((pr) => !reviewAdmissionOutcomeKnown(pr, outcomes, policy, now)), deps, policy, now);
   note({ step: "selection" });
@@ -39559,6 +39560,58 @@ export async function startEligibilityRefreshes(prs: readonly OpenPrView[], deps
   if (started) await new Promise<void>((resolve) => { setImmediate(resolve); });
 }
 
+/** W1-T17804: the updated heads this process already checked, by `<pr>@<replaced head>@<next head>`. A thrown read leaves none. */
+const checkedUpdateHeads = new Set<string>();
+let updateHeadChecks: Promise<void> | undefined;
+
+/** W1-T17804 — PROVE WHICH HEAD A REFRESH MADE, so the queue can give it the place of the head it replaced. From each unreviewed
+ *  open head back through the updates that led to it, every update whose next eligible head is unproven has that commit's
+ *  parents read once; a two-parent merge on the replaced head is recorded, and any other commit is left as new work. It works
+ *  from rows, so it covers heads refreshed before this code ran. One detached reader at a time, one read per refreshed head:
+ *  the pass never waits, and a later pass ranks on the recorded row. */
+export function startUpdateHeadConfirmations(prs: readonly OpenPrView[],
+  deps: Pick<SweepDeps, "readCommitParents" | "dryRun" | "ledgerPath" | "runId" | "appendLine">,
+  lines: ReadonlyArray<Record<string, unknown>>): Promise<void> | undefined {
+  const parentsOf = deps.readCommitParents;
+  if (parentsOf === undefined || deps.dryRun || updateHeadChecks !== undefined) return updateHeadChecks;
+  const { sweepUpdates, judgedHeads } = foldReviewQueueRows(lines);
+  const due: Array<{ pr: OpenPrView; from: string; to: string; key: string }> = [];
+  for (const pr of prs) {
+    const updates = sweepUpdates.get(String(pr.prNumber)) ?? [];
+    let head: string | undefined = pr.headSha;
+    for (let depth = 0; head !== undefined && depth < 32 && !judgedHeads.has(head); depth++) {
+      const update: BranchUpdateRow | undefined = updates.findLast((u) => u.from !== head && (u.to ?? u.next) === head);
+      if (update === undefined) break;
+      const key = `${pr.prNumber}@${update.from}@${head}`;
+      if (update.to === undefined && !judgedHeads.has(update.from) && !checkedUpdateHeads.has(key)) due.push({ pr, from: update.from, to: head, key });
+      head = update.from;
+    }
+  }
+  if (due.length === 0) return undefined;
+  const append = deps.appendLine ?? appendLedger;
+  const work = (async () => {
+    let failure: { error: unknown } | undefined;
+    for (const { pr, from, to, key } of due) {
+      let parents: readonly string[] | undefined;
+      try {
+        parents = await parentsOf(pr, to);
+      } catch (error) {
+        failure ??= { error }; // Thrown after the other heads are read; this one is asked for again by a later pass.
+      }
+      if (parents === undefined) continue;
+      if (parents.length === 2 && parents[0] === from) {
+        append(deps.ledgerPath, { run_id: deps.runId, task_id: pr.taskId ?? "SWEEP", step: UPDATE_HEAD_CONFIRMED_STEP,
+          pr_number: pr.prNumber, head_sha: from, new_head_sha: to });
+      }
+      checkedUpdateHeads.add(key);
+    }
+    if (failure !== undefined) throw failure.error;
+  })().finally(() => { updateHeadChecks = undefined; });
+  updateHeadChecks = work;
+  detachSweepAction(work, { actionKind: "light-pass-action", taskId: "SWEEP" });
+  return work;
+}
+
 /** W1-T17608 test seam: forget every eligibility ask this process made. */
 export function resetEligibilityRefreshes(): void {
   eligibilityRefreshes.clear();
@@ -40098,26 +40151,24 @@ async function confirmedUpdateHead(
   }
 }
 
-/** W1-T14073 — A RE-ENTERED REVIEW INPUT QUEUES FROM WHEN IT BECAME ELIGIBLE, NOT FROM ITS PR'S AGE. Generalizes
- *  W1-T12534's absent-repush map, folded from the ledger view the pass already holds (no second scan). A head
- *  absent-repush minted keeps W1-T12534's key (its first eligible ts, else its mint ts). A PR that was eligible at an
- *  earlier head is keyed by the first `sweep.review_eligible` ts of its current review key (the key carries the head
- *  sha, so a fix head is a new key), else `now`: this pass writes that key's first row. A PR's first head keeps its
- *  createdAt (W1-T12534 criteria 2 and 3), which is never later than its first eligibility.
- *  W1-T15162 — A HEAD THE SWEEP'S OWN BRANCH UPDATE MADE KEEPS THE QUEUE PLACE OF THE HEAD IT REPLACED. A branch update
- *  adds no new work to review, so the head a `sweep.update_branch.updated` row of an unreviewed earlier head confirms
- *  ({@link confirmedUpdateHead}) inherits that head's key. INVARIANT a-new-head-of-new-work-requeues: a head with no such update before
- *  it, a head after a fix dispatch or another new head, and a head whose earlier head has a verdict keep the key above.
- *  W1-T16896 — A HEAD WITH NO NEW WORK SINCE ITS VERDICT KEEPS THE JUDGED HEAD'S PLACE: when {@link reviewReuseVerdict} reuses
- *  or re-discriminates (own diff and contract unchanged), the head queues at its judged head's key, whoever moved it. */
-function reviewInputQueuedAt(ledgerLines: ReadonlyArray<Record<string, unknown>>, now: number): ReviewQueuedAt {
+/** W1-T17804 — the row that names the head an update-branch produced, when the row of the update itself could not: the refresh
+ *  before a review and the direct-merge preflight record only the head they replaced (`automerge.direct_merge_updated`). */
+export const UPDATE_HEAD_CONFIRMED_STEP = "sweep.update_head_confirmed";
+
+/** One branch update the fleet made: the head it replaced, the head proven to be its merge, and the next eligible head seen. */
+interface BranchUpdateRow { from: string; to?: string; next?: string; at: number; rowIndex: number }
+
+/** The ledger rows the review queue's key is folded from, read once for {@link reviewInputQueuedAt} and
+ *  {@link startUpdateHeadConfirmations}. */
+function foldReviewQueueRows(ledgerLines: ReadonlyArray<Record<string, unknown>>) {
   const byKey = new Map<string, string>();
   const minted = new Map<string, string>();
   const eligible = new Map<string, string>();
   const eligibleHeads = new Map<string, Set<string>>();
-  const sweepUpdates = new Map<string, Array<{ from: string; to?: string; at: number; rowIndex: number }>>();
+  const sweepUpdates = new Map<string, BranchUpdateRow[]>();
   const eligibleEvents = new Map<string, Array<{ head: string; rowIndex: number }>>();
   const judgedHeads = new Set<string>();
+  const confirmed = new Map<string, string>();
   const isTime = (value: unknown): value is string => typeof value === "string" && Number.isFinite(Date.parse(value));
   const first = (values: Map<string, string>, key: string, ts: string): void => {
     if (!values.has(key)) values.set(key, ts);
@@ -40130,6 +40181,14 @@ function reviewInputQueuedAt(ledgerLines: ReadonlyArray<Record<string, unknown>>
         from: row.head_sha, ...(typeof row.new_head_sha === "string" ? { to: row.new_head_sha } : {}),
         at: Date.parse(row.ts), rowIndex,
       }]);
+      continue;
+    }
+    if (row.step === "automerge.direct_merge_updated" && typeof row.prior_head_sha === "string" && row.pr_number !== undefined) {
+      sweepUpdates.set(prKey, [...(sweepUpdates.get(prKey) ?? []), { from: row.prior_head_sha, at: Date.parse(row.ts), rowIndex }]);
+      continue;
+    }
+    if (row.step === UPDATE_HEAD_CONFIRMED_STEP && typeof row.head_sha === "string" && typeof row.new_head_sha === "string") {
+      confirmed.set(`${prKey}@${row.head_sha}`, row.new_head_sha);
       continue;
     }
     if (row.step === "review.posted" && (row.state === "success" || row.state === "failure") &&
@@ -40156,10 +40215,31 @@ function reviewInputQueuedAt(ledgerLines: ReadonlyArray<Record<string, unknown>>
   for (const [prKey, updates] of sweepUpdates) {
     const events = eligibleEvents.get(prKey) ?? [];
     for (const update of updates) {
+      update.to ??= confirmed.get(`${prKey}@${update.from}`);
       const next = events.find((event) => event.rowIndex > update.rowIndex && event.head !== update.from)?.head;
       if (update.to !== undefined && next !== undefined && next !== update.to) update.to = undefined;
+      update.next = next;
     }
   }
+  return { byKey, minted, eligible, eligibleHeads, sweepUpdates, judgedHeads };
+}
+
+/** W1-T14073 — A RE-ENTERED REVIEW INPUT QUEUES FROM WHEN IT BECAME ELIGIBLE, NOT FROM ITS PR'S AGE. Generalizes
+ *  W1-T12534's absent-repush map, folded from the ledger view the pass already holds (no second scan). A head
+ *  absent-repush minted keeps W1-T12534's key (its first eligible ts, else its mint ts). A PR that was eligible at an
+ *  earlier head is keyed by the first `sweep.review_eligible` ts of its current review key (the key carries the head
+ *  sha, so a fix head is a new key), else `now`: this pass writes that key's first row. A PR's first head keeps its
+ *  createdAt (W1-T12534 criteria 2 and 3), which is never later than its first eligibility.
+ *  W1-T15162 — A HEAD THE SWEEP'S OWN BRANCH UPDATE MADE KEEPS THE QUEUE PLACE OF THE HEAD IT REPLACED. A branch update
+ *  adds no new work to review, so the head a `sweep.update_branch.updated` row of an unreviewed earlier head confirms
+ *  ({@link confirmedUpdateHead}) inherits that head's key. INVARIANT a-new-head-of-new-work-requeues: a head with no such update before
+ *  it, a head after a fix dispatch or another new head, and a head whose earlier head has a verdict keep the key above.
+ *  W1-T16896 — A HEAD WITH NO NEW WORK SINCE ITS VERDICT KEEPS THE JUDGED HEAD'S PLACE: when {@link reviewReuseVerdict} reuses
+ *  or re-discriminates (own diff and contract unchanged), the head queues at its judged head's key, whoever moved it.
+ *  W1-T17804 — A REFRESH BEFORE A REVIEW KEEPS THE PLACE TOO: its row names no new head, so {@link startUpdateHeadConfirmations}
+ *  proves the next eligible head is its merge and records it; until then the new head keeps the key above. */
+function reviewInputQueuedAt(ledgerLines: ReadonlyArray<Record<string, unknown>>, now: number): ReviewQueuedAt {
+  const { byKey, minted, eligible, eligibleHeads, sweepUpdates, judgedHeads } = foldReviewQueueRows(ledgerLines);
   const nowIso = clockFromMillisFn(() => now).iso();
   /** W1-T15162: the unreviewed head a sweep branch update replaced with `head`, or undefined when `head` is new work. */
   const sweepMadeFrom = (prKey: string, head: string): string | undefined => {
