@@ -8,6 +8,7 @@ import test, { type TestContext } from "node:test";
 import { confidenceSequenceRadius, evaluateModelTrial, MODEL_TRIAL_RESULT_STEP, modelTrialArm, modelTrialPublication, modelTrialResultPath,
   MODEL_TRIALS_FILE, parseModelTrials, readModelTrials, recordModelTrialResults, routeModelTrial, type ModelTrial, type ModelTrialArm } from "#src/lib/model-trial.js";
 import { loadMounts, mountsPath } from "#src/lib/mounts.js";
+import { ProviderCapacityBlockedError } from "#src/lib/worker-provider.js";
 import { createClaudeExecutableCache, spawnWorker, type SpawnWorkerArgs, type WorkerSelectionAssignment } from "#src/lib/worker.js";
 import { gitWorkTreeAncestor } from "#src/lib/worker-home.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
@@ -60,7 +61,38 @@ function cohort(arm: ModelTrialArm, n: number, good: number, cost = 2, stage: "s
   return Array.from({ length: n }, (_, i) => taskRows(`W1-T${offset + i}`, arm, i < good ? { merged: 5, cost, stage } : { merged: 20, refixed: 6, cost, stage })).flat();
 }
 
-test("a task keeps one model for its builds, fixes and resumes, and about half of all tasks draw each", (t) => {
+/** One real spawn, up to a stubbed SDK call: the model that call asked for, and the assignment recorded before it. */
+async function spawnModel(root: string, trial: ModelTrial, over: Partial<SpawnWorkerArgs> = {}, degraded?: string[]) {
+  const now = Date.parse("2026-03-05T12:00:00.000Z");
+  const assignments: WorkerSelectionAssignment[] = [];
+  let called: string | undefined, recorded: WorkerSelectionAssignment | undefined;
+  const ended: unknown = await spawnWorker({
+    cwd: root, permissionMode: "bypassPermissions" as const, settingsFile: join(REPO_ROOT, "settings", "worker.json"), prompt: "work",
+    model: "opus", effort: "high", taskId: "W1-T1", workerClass: "implement", config: { claudeBin: "/unused", root, dailyCapUsd: 20 } as never,
+    providerRouting: {
+      modelTrials: () => [trial],
+      readClaudeHealth: async () => (degraded ? { degradedModels: degraded, source: "fresh" } : { degradedModels: [], source: "unknown", detail: "unreadable" }),
+      readClaude: async () => ({ provider: "claude", readable: true, windows: [{ name: "claude weekly", usedPercent: 40, resetsAt: now / 1000 + 3600 }] }),
+      writeStatus: () => {}, now: () => now,
+    },
+    onSelectionAssignment: (assignment) => assignments.push(assignment),
+    claudeExecutable: { cache: createClaudeExecutableCache(), deps: { env: { RMD_CLAUDE_BIN: "/fake/claude" }, home: root, exists: () => true,
+      which: () => "/fake/claude", canExecute: () => true, locations: [] } },
+    keychain: { platform: "linux" as const, readCredentialFile: () => JSON.stringify({ claudeAiOauth: { accessToken: "stub", expiresAt: 4_102_444_800_000 } }) },
+    queryFn: ((input: { options?: { model?: string } }) => (async function* () {
+      called = input.options?.model;
+      recorded = assignments.at(-1);
+      yield { type: "result", subtype: "success", is_error: false, result: "done", session_id: "s", total_cost_usd: 0, num_turns: 1 };
+    })()) as never,
+    ...over,
+  } as SpawnWorkerArgs).catch((error: unknown) => error);
+  return { called, row: recorded, ended };
+}
+
+/** The trial as it runs today, which is the day a real spawn draws by. */
+const openTrial = (): ModelTrial => ({ ...TRIAL, startedOn: new Date().toISOString().slice(0, 10), decision: { ...TRIAL.decision, stopOn: "2999-01-01" } });
+
+test("a task keeps one model for its builds, fixes and resumes, and about half of all tasks draw each", async (t) => {
   const stateDir = join(scratch(t), "state");
   const arms = Array.from({ length: 2000 }, (_, i) => modelTrialArm(TRIAL.id, `W1-T${i}`));
   const share = arms.filter((arm) => arm === "candidate").length / arms.length;
@@ -71,6 +103,15 @@ test("a task keeps one model for its builds, fixes and resumes, and about half o
       const route = spawnOf(stateDir, { taskId, ...over });
       assert.equal(route?.model, TRIAL.arms[arm].modelId);
       assert.deepEqual(route?.assignment, { id: TRIAL.id, arm, stage: "safety", probability: 0.5, assignedModel: TRIAL.arms[arm].modelId, drawn: true });
+    }
+  }
+  const root = scratch(t);
+  const [older, newer] = (["baseline", "candidate"] as const).map((arm) => ["W1-T1", "W1-T2", "W1-T3", "W1-T4"].find((id) => modelTrialArm(TRIAL.id, id) === arm)!);
+  for (const [taskId, model] of [[older, BASELINE], [newer, CANDIDATE]] as const) {
+    // An incident that opens or closes between a task's attempts must not move it to the other arm's model.
+    for (const [over, degraded] of [[{}, []], [{ workerClass: "fix" }, [model]], [{ workerClass: "fix", resumeSessionId: "s", continuation: { provider: "claude", contextPrompt: "so far" } }, [model]],
+      [{ resumeSessionId: "s", continuation: { provider: "claude", contextPrompt: "so far" } }, []]] as Array<[Partial<SpawnWorkerArgs>, string[]]>) {
+      assert.equal((await spawnModel(root, openTrial(), { taskId, ...over }, degraded)).called, model, `${taskId} ${JSON.stringify(over)}`);
     }
   }
 });
@@ -222,6 +263,12 @@ test("a decided trial is kept, repeated each day, and routes every later spawn t
     const route = spawnOf(stateDir, { taskId, today: "2026-06-01" });
     assert.deepEqual([route?.model, route?.assignment.drawn], [CANDIDATE, false]);
   }
+  for (const [workerClass, degraded] of [["implement", []], ["fix", []], ["implement", [CANDIDATE]], ["fix", [CANDIDATE]]] as const) {
+    for (const taskId of ["W1-T1", "W1-T2", "W1-T3", "W1-T4"]) {
+      const { called, row } = await spawnModel(dirname(stateDir), TRIAL, { taskId, workerClass }, [...degraded]);
+      assert.deepEqual([called, row?.routing.model_trial?.drawn], [CANDIDATE, false], `${workerClass} ${taskId} ${degraded.join()}`);
+    }
+  }
   writeFileSync(modelTrialResultPath(stateDir, TRIAL.id), JSON.stringify({ status: "underpowered", stage: "safety", winner: null }));
   assert.equal(spawnOf(stateDir), undefined, "an undecided end returns every spawn to its mount");
 });
@@ -271,39 +318,21 @@ test("the published trial carries counts and the decision's own interval, and ze
 
 test("a build spawn runs its arm's exact model and records the draw before the call", async (t) => {
   const root = scratch(t);
-  const now = Date.parse("2026-03-05T12:00:00.000Z");
-  const today = new Date().toISOString().slice(0, 10);
-  const trial = { ...TRIAL, startedOn: today, decision: { ...TRIAL.decision, stopOn: "2999-01-01" } };
-  const run = async (workerClass: "implement" | "review") => {
-    const assignments: WorkerSelectionAssignment[] = [];
-    let called: string | undefined;
-    await spawnWorker({
-      cwd: root, permissionMode: "bypassPermissions" as const, settingsFile: join(REPO_ROOT, "settings", "worker.json"), prompt: "work",
-      model: "opus", effort: "high", taskId: "W1-T1", workerClass, config: { claudeBin: "/unused", root, dailyCapUsd: 20 } as never,
-      providerRouting: {
-        modelTrials: () => [trial],
-        readClaudeHealth: async () => ({ degradedModels: [], source: "unknown", detail: "unreadable" }),
-        readClaude: async () => ({ provider: "claude", readable: true, windows: [{ name: "claude weekly", usedPercent: 40, resetsAt: now / 1000 + 3600 }] }),
-        writeStatus: () => {}, now: () => now,
-      },
-      onSelectionAssignment: (assignment) => assignments.push(assignment),
-      claudeExecutable: { cache: createClaudeExecutableCache(), deps: { env: { RMD_CLAUDE_BIN: "/fake/claude" }, home: root, exists: () => true,
-        which: () => "/fake/claude", canExecute: () => true, locations: [] } },
-      keychain: { platform: "linux" as const, readCredentialFile: () => JSON.stringify({ claudeAiOauth: { accessToken: "stub", expiresAt: 4_102_444_800_000 } }) },
-      queryFn: ((input: { options?: { model?: string } }) => (async function* () {
-        called = input.options?.model;
-        yield { type: "result", subtype: "success", is_error: false, result: "done", session_id: "s", total_cost_usd: 0, num_turns: 1 };
-      })()) as never,
-    } as SpawnWorkerArgs).catch((error: unknown) => error);
-    return { called, row: assignments.at(-1) };
-  };
-  const arm = modelTrialArm(TRIAL.id, "W1-T1");
-  const built = await run("implement");
-  assert.equal(built.called, TRIAL.arms[arm].modelId);
-  assert.equal(built.row?.selected.model, TRIAL.arms[arm].modelId);
-  assert.deepEqual(built.row?.routing.model_trial, { id: TRIAL.id, arm, stage: "safety", probability: 0.5, assignedModel: TRIAL.arms[arm].modelId, drawn: true });
-  const reviewed = await run("review");
-  assert.ok(reviewed.row, "the review spawned");
-  assert.equal(reviewed.row.routing.model_trial, undefined);
-  assert.equal(reviewed.row.requested.model, "opus");
+  for (const taskId of ["W1-T1", "W1-T2", "W1-T3", "W1-T4"]) for (const workerClass of ["implement", "fix"] as const) {
+    const arm = modelTrialArm(TRIAL.id, taskId);
+    const model = TRIAL.arms[arm].modelId;
+    for (const degraded of [undefined, [], [BASELINE], [CANDIDATE]]) {
+      const { called, row } = await spawnModel(root, openTrial(), { taskId, workerClass }, degraded);
+      assert.deepEqual([called, row?.selected.model], [model, model], `${workerClass} ${taskId} with ${degraded} in an incident`);
+      assert.deepEqual(row?.routing.model_trial, { id: TRIAL.id, arm, stage: "safety", probability: 0.5, assignedModel: model, drawn: true });
+    }
+  }
+  const outage = await spawnModel(root, openTrial(), {}, [...CAPABILITIES.claudeCandidates!.frontier!]);
+  assert.deepEqual([outage.called, outage.ended instanceof ProviderCapacityBlockedError], [undefined, true], "an incident on every model still holds the spawn");
+  const untried = await spawnModel(root, { ...openTrial(), startedOn: "2999-01-01" }, { model: CANDIDATE }, [CANDIDATE]);
+  assert.equal(untried.called, BASELINE, "outside a trial an incident still moves the spawn to the next model");
+  const { row: reviewed } = await spawnModel(root, openTrial(), { workerClass: "review" });
+  assert.ok(reviewed, "the review spawned");
+  assert.equal(reviewed.routing.model_trial, undefined);
+  assert.equal(reviewed.requested.model, "opus");
 });

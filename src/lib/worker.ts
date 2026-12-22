@@ -2362,7 +2362,10 @@ async function resolveWorkerClaudeHealth(
   } else {
     reading = await readClaudeModelHealth(capabilities, { now: args.providerRouting?.now });
   }
-  return resolveClaudeModelHealth(args.model, capabilities, reading);
+  const route = resolveClaudeModelHealth(args.model, capabilities, reading);
+  const ladder = args.modelTrial && requestedCapability ? capabilities?.claudeCandidates?.[requestedCapability] ?? [] : [];
+  const pinned = ladder.some((model) => !reading.degradedModels.includes(model)); // an incident must not move a trial's arm
+  return pinned ? { ...route, detail: reading.detail, routedModel: args.model, eligible: true } : route;
 }
 
 function unavailableClaudeCapacity(route: ClaudeModelHealthRoute): ProviderCapacity {
@@ -2379,7 +2382,7 @@ function annotateClaudeCapacity(
   route: ClaudeModelHealthRoute,
   effort: string | undefined,
 ): ProviderCapacity {
-  const healthDetail = route.state === "degraded" && route.routedModel
+  const healthDetail = route.state === "degraded" && route.routedModel && route.routedModel !== route.requestedModel
     ? `model-health fallback ${route.requestedModel ?? "default"} -> ${route.routedModel} (${route.source})`
     : undefined;
   return {
