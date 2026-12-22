@@ -483,11 +483,13 @@ import {
   extractRefusal,
   holdTaskForRefusal,
   activeNewPathScopeRefusal,
+  commentOnlyStaleProofCandidates,
   newPathScopeRefusalCandidates,
   noPrVerdictRowsFromLedger,
   readTaskShard,
   readTaskShardAtMain,
   taskAwaitsAmendment,
+  unwrittenStaleProofEscalation,
   type RefusalAmendmentResult,
   type RefusalCandidate,
 } from "./refusal-amendment.js";
@@ -7180,6 +7182,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
       const targets = new Map([[`${owner}/${repo}`, publicTaskRepository]]);
       const destination = planDestinationRepository(join(config.root, "state"));
       if (destination.outcome === "named") targets.set(`${destination.owner}/${destination.repo}`, destination);
+      const preflightRefused = new Map<string, string>();
       const stagedFor = new Map<string, { relPath: string; repository: string }>();
       const currentPlan = candidates.length > 0 ? reloadPlanForFix() ?? plan : plan;
       for (const c of candidates) {
@@ -7255,7 +7258,9 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
                   main_red: refusal.mainRed ?? false,
                   ...(refusal.mainRedProbeError !== undefined ? { main_red_probe_error: refusal.mainRedProbeError } : {}),
                 });
-                throw new PlanPrPreflightRefusedError("refusal_amendment", refusal.failures);
+                const refused = new PlanPrPreflightRefusedError("refusal_amendment", refusal.failures);
+                preflightRefused.set(c.runId, refused.message);
+                throw refused;
               }
               if (refusal) throw new Error(refusal.reason);
               if (landing.error) throw new Error(landing.error);
@@ -7264,6 +7269,16 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
             },
           }),
         );
+      }
+      // W1-T17680: the opener paged nobody for these, so a replacement this pass cannot write pages here instead.
+      for (const c of candidates) {
+        const outcome = c.proofReplacement && results.find((r) => r.taskId === c.taskId && r.sourceRunId === c.runId)?.outcome;
+        const why = preflightRefused.get(c.runId) ??
+          (outcome === "text_drift" ? "the record no longer holds that proof on exactly one line" :
+            outcome === "no_shard" ? "the task's record was not found" : undefined);
+        if (!c.proofReplacement || why === undefined) continue;
+        await tryEscalateAsync(unwrittenStaleProofEscalation(c.taskId, c.runId, c.proofReplacement, why),
+          { issues: openEscalationIssues, ledgerPath, runId });
       }
       // One landing call per repository: its amendments share one pull request, and a file that
       // waited behind a merged landing goes into the next one with no new refusal.
@@ -30114,7 +30129,8 @@ async function runSweepPinned(
   if (deps.draftRefusalAmendments && deps.repairAdmissionSurface !== "light") {
     try {
       const newPathCandidates = newPathScopeRefusalCandidates(ledgerLines, readWitnessContractRevision);
-      const candidates: RefusalCandidate[] = [...newPathCandidates];
+      // W1-T17680: a comment-only stale proof the opener found a verified replacement for is written here, not paged.
+      const candidates: RefusalCandidate[] = [...newPathCandidates, ...commentOnlyStaleProofCandidates(ledgerLines, now)];
       for (const row of noPrVerdictRowsFromLedger(ledgerLines, now, REFUSAL_AMENDMENT_MAX_AGE_MS, mainTipSha)) {
         const refusals = extractRefusal(row.reportExcerpt);
         if (refusals.length > 0) candidates.push({ ...row, refusals });
