@@ -31,8 +31,8 @@ export const CYCLE_STAGE_HELD_STEP = "daemon.cycle_stage_held";
  * 2026-12-21 23:34Z to 00:34Z: a daemon wrote 1,232 `daemon.*` rows and no pulse, because no poll interval passed without
  * one. The progress watchdog trusts only a pulse or `daemon.loop_lag` as proof of a live loop (other rows may come from a
  * helper process), so it read that daemon as frozen and paused the fleet for a recycle.
- * bound kind: calibrated: a third of the watchdog's own STALL_DIAGNOSE_AFTER_MS, so two late pulses still leave one inside it.
  */
+/** PRIMARY CONTROL. bound kind: calibrated — a third of the watchdog's own STALL_DIAGNOSE_AFTER_MS, so two late pulses still leave one inside it. */
 export const PULSE_MAX_GAP_MS = 5 * 60_000;
 
 /** Rows that report on the loop rather than on work, so they never reset `quiet_ms`. */
