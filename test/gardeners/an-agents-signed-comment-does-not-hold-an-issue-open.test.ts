@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { AGENT_SESSION_URL_RE, AGENT_SIGNATURE_RE, buildIssueRevalidationPrompt, decideAction, FILE_PRESENT_CITATION_RE,
+import { AGENT_SESSION_URL_RE, AGENT_SIGNATURE_RE, buildIssueRevalidationPrompt, decideAction, NAME_PRESENT_FACT_RE,
   isAgentSignedComment, operatorSpokeLast, parseIssueRevalidationVerdict,
   type RevalidationComment } from "#src/lib/issue-revalidation-garden.js";
 
@@ -40,10 +40,22 @@ const judged = (kind: string, citation: string) =>
 
 test("a still-true verdict that cites only a file present on main is unknown", () => {
   for (const citation of ["`test/a.test.ts` appears on origin/main in 6 file(s): scripts/census.json, test/a.test.ts", "test/a.test.ts appears on origin/main in 1 file(s): x.ts",
-    "`test/a.test.ts` still appears on main."]) {
+    "`test/a.test.ts` still appears on main.",
+    // The pack searches for any name an issue gives, so its line takes any of them.
+    "`deploy/Dockerfile` appears on origin/main in 12 file(s): deploy/Dockerfile, deploy/entrypoint.sh, src/lib/deploy.ts",
+    "`deploy/codex-requirements.toml` appears on origin/main in 3 file(s): deploy/Dockerfile, deploy/codex-requirements.toml",
+    "`.github/workflows/ci.yml` is present on main", "`dispatchUrgency` appears on origin/main in 2 file(s): src/lib/drain.ts",
+    "`test/a.test.ts` appears on origin/main in 1 file(s): x.ts; `deploy/Dockerfile` appears on origin/main in 2 file(s): a, b",
+    "`test/a.test.ts` appears on origin/main and `deploy/Dockerfile` appears on origin/main",
+    "`npm run build; npm test` appears on origin/main in 1 file(s): app/[slug]/page.tsx", "`a.ts` appears on origin/main; `b.ts` does not appear on origin/main"]) {
     assert.equal(judged("still-true", citation).verdict, "unknown", citation);
   }
   assert.equal(judged("still-true", "ledger step ci-friction.round: 4 row(s) in the last 48 h, newest 2026-12-21T09:00:00Z").verdict, "still-true");
+  for (const citation of ["`deploy/Dockerfile` appears on origin/main in 2 file(s): a, b; ledger step deploy.failed: 4 row(s) in the last 48 h",
+    "`deploy/Dockerfile` appears on origin/main and its build failed 3 times since yesterday", "`deploy/Dockerfile` on origin/main still pins node 22",
+    "W1-T8707 appears on origin/main"]) {
+    assert.equal(judged("still-true", citation).verdict, "still-true", `it cites more than a file's presence: ${citation}`);
+  }
   assert.equal(judged("resolved", "`src/lib/fix.ts` appears on origin/main in 1 file(s): src/lib/fix.ts").verdict, "resolved");
   assert.match(buildIssueRevalidationPrompt({ number: 1, url: "u", title: "t", body: "b", labels: [], createdAt: LATER, updatedAt: LATER },
     "escalation" as Parameters<typeof buildIssueRevalidationPrompt>[1], { facts: [] }), /exists on main is not evidence that the trouble/);
@@ -59,6 +71,6 @@ test("each pattern takes its own line whole, and refuses the same text quoted, e
   assert.equal(AGENT_SESSION_URL_RE.test(`${session} was wrong`), false);
 
   const present = "`test/a.test.ts` appears on origin/main in 6 file(s): x.ts";
-  assert.equal(FILE_PRESENT_CITATION_RE.test(present), true);
-  assert.equal(FILE_PRESENT_CITATION_RE.test("ledger step ci-friction.round: 4 row(s) in the last 48 h"), false);
+  assert.equal(NAME_PRESENT_FACT_RE.test(present), true);
+  assert.equal(NAME_PRESENT_FACT_RE.test("ledger step ci-friction.round: 4 row(s) in the last 48 h"), false);
 });

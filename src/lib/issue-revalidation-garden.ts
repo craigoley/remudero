@@ -874,8 +874,19 @@ export interface IssueRevalidationSummary {
   found: boolean;
 }
 
-/** The evidence pack's own line for a FILE found in the tree (see `evidence` below), whole and alone. */
-export const FILE_PRESENT_CITATION_RE = /^`?[\w./-]+\.(?:[cm]?[jt]sx?|sh|py|json|ya?ml|md)`? (?:still )?appears on (?:origin\/)?main(?: in \d+ file\(s\)(?::.*)?)?\.?$/i;
+/** One evidence-pack fact that a NAME is in the tree (see `evidence` below), with the files it lists. The name is
+ *  whatever the pack searched for, so an extensionless `deploy/Dockerfile` or a `.toml` reads like a test.
+ *  A judge that drops the pack's backticks must still give a path, not a bare word such as a task id. */
+export const NAME_PRESENT_FACT_RE = /^(?:`[^`]+`|[\w@-]*[./][\w@./-]+) (?:(?:still )?(?:appears|exists|remains)|is (?:still )?present) (?:on|in) (?:origin\/)?main(?: in \d+ file\(s\)(?:: [^\s,;]+(?:, [^\s,;]+)*)?)?\.?$/i;
+
+/** Every fact the citation joins only says that a name is in the tree, or that something is missing. */
+export function citesOnlyPresenceOrAbsence(citation: string): boolean {
+  // A searched name may itself hold a `;` or an "and", so each is masked before the facts are split.
+  const facts = citation.replace(/`[^`]+`/g, "`name`")
+    .split(/\n|;|,?\s+and\s+(?=`|\S+ (?:still |is )?(?:appears|exists|remains|present)\b)/)
+    .map((f) => f.trim().replace(/^[-*]\s+/, "")).filter((f) => f !== "");
+  return facts.length > 0 && facts.every((f) => NAME_PRESENT_FACT_RE.test(f) || isAbsenceOnlyCitation(f));
+}
 
 /** Neither an uncited resolution nor absence-only evidence of a live problem decides the issue. Nor does a
  *  file that is merely present: a test stays in the tree after the friction it caused has ended. */
@@ -883,8 +894,8 @@ function normalise(v: RevalidationVerdict): RevalidationVerdict {
   if (v.verdict === "still-true" && v.citation && isAbsenceOnlyCitation(v.citation)) {
     return { verdict: "unknown", reason: `still-true with an absence-only citation (${v.reason})` };
   }
-  if (v.verdict === "still-true" && FILE_PRESENT_CITATION_RE.test((v.citation ?? "").trim())) {
-    return { verdict: "unknown", reason: `still-true cites only that a file is in the tree (${v.reason})` };
+  if (v.verdict === "still-true" && citesOnlyPresenceOrAbsence(v.citation ?? "")) {
+    return { verdict: "unknown", reason: `still-true cites only that something is in the tree (${v.reason})` };
   }
   return v.verdict === "resolved" && (v.citation ?? "").trim() === ""
     ? { verdict: "unknown", reason: `resolved without a citation (${v.reason})` }
