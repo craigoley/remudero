@@ -942,7 +942,12 @@ export function* writeOnlyBaselineOnMergeSteps(
       if ("error" in after) return cannotRun(after.error);
       if (after.headSha !== headSha) return cannotRun(`the head moved from ${headSha} to ${after.headSha} during the gate`);
       if (after.mainSha === mainSha) return judged;
-      if (retried) return { ...cannotRun(`main moved from ${mainSha} to ${after.mainSha} during the gate, and once before that`), mainOutran: true };
+      if (retried) {
+        // A later pass is only for a main that moved with no other refresh cause; another cause still updates the branch.
+        const newer = yield* readWriteOnlyBaselineInputsSteps(run, after, baseRef, target.prNumber);
+        if ("error" in newer) return cannotRun(newer.error);
+        return { ...cannotRun(`main moved from ${mainSha} to ${after.mainSha} during the gate, and once before that`), mainOutran: true };
+      }
       tips = after;
     }
   } catch (e) {

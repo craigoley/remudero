@@ -519,6 +519,15 @@ test("W1-T17751 criterion 3: a main that outran the gate with another refresh ca
   const run = await armOnce(t, { judge: outrun(1, [], (w) => { commitFiles(w.origin, { "package.json": '{ "type": "module" }\n' }, "another cause"); }) });
   assertUpdated(run, "package.json changed during the gate");
   assert.match(String(run.judged?.reason), /not the only refresh cause/);
+
+  // The other cause arrives with the second move, after the last judgement.
+  const judged: string[] = [];
+  const late = await armOnce(t, { judge: outrun(2, judged, (w, n) => {
+    commitFiles(w.origin, n === 1 ? { "docs/note.md": "1\n" } : { "package.json": '{ "type": "module" }\n' }, `main moved ${n}`);
+  }) });
+  assert.equal(judged.length, 2, "both gates ran");
+  assertUpdated(late, "package.json changed during the second gate");
+  assert.match(String(late.judged?.reason), /not the only refresh cause/);
 });
 
 test("W1-T17751 criterion 4: an unreviewed head main outran twice is reviewed as it stands, not held for a new head", { timeout: 240_000 }, async (t) => {
