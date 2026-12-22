@@ -214,6 +214,8 @@ export async function refreshHeadAtEligibility(host: Pick<ReviewCommandHost, "fi
   reviewLedger: ReadonlyArray<Record<string, unknown>>;
   /** W1-T17750: aborted once the sweep stops holding the head's review for this ask, which may then no longer write. */
   released?: AbortSignal;
+  /** W1-T17850: the sweep ranks this head among the next to be reviewed. */
+  nextInLine?: boolean;
   appendLine?: (path: string, row: Record<string, unknown>) => void }): Promise<BeforeReviewRefresh> {
   const reviewKey = reviewLedgerKeyFor(pr.taskId, pr.prNumber);
   const append = at.appendLine ?? appendLedger;
@@ -233,7 +235,7 @@ export async function refreshHeadAtEligibility(host: Pick<ReviewCommandHost, "fi
       subjectRepoDir: at.subjectRepoDir, configRoot: at.configRoot, taskLookupApi: at.taskLookup?.api,
       onRecordUnread: (what) => console.log(`rmd sweep: ${pr.taskId} record correction unread (${what}); PR #${pr.prNumber} is asked without it`) });
     // Checked at the update request itself: the checks before it can take minutes, and a review may have started since.
-    return await (at.refreshBeforeReview ?? refreshHeadBeforeReview)(ctx, undefined, async (args) => {
+    return await (at.refreshBeforeReview ?? refreshHeadBeforeReview)(at.nextInLine === true ? { ...ctx, nextInLine: true } : ctx, undefined, async (args) => {
       at.released?.throwIfAborted();
       return await ghTextAsync(args);
     });
@@ -1903,12 +1905,14 @@ export async function opsScopeAtPrMergeBase(taskId: string, headSha: string, hea
 /** W1-T17470: the paths of this diff outside the record's plain files: whose edit a merged judge admits, read in the
  *  head checkout against its merge base with main. An unread merge base admits nothing and says so. */
 async function opsScopeAdmission(files: readonly string[], diffPaths: readonly string[], headSha: string,
-  headCheckoutDir: string | undefined): Promise<{ paths: Set<string>; notes: string[] }> {
+  headCheckoutDir: string | undefined, diff: string, criteria: readonly AcceptanceCriterion[]): Promise<{ paths: Set<string>; notes: string[] }> {
   if (headCheckoutDir === undefined || !diffPaths.some((path) => !files.includes(path))) return { paths: new Set(), notes: [] };
   const git = (argv: string[], input?: string) => hostWorktreeGitAsync(headCheckoutDir, argv, { input, maxBuffer: 1 << 26 });
   try {
     const mergeBase = (await git(["merge-base", "origin/main", headSha])).trim();
-    return await admittedOutsideScope({ files, diffPaths, mergeBase, headSha, git });
+    // W1-T17883: the placement rule reads the files: that bound this diff, never the current record's; a failed read admits no test.
+    const placedTests = reviewPlacementAdmitted(diff, headCheckoutDir, files, criteria);
+    return await admittedOutsideScope({ files, diffPaths, mergeBase, headSha, git, placedTests });
   } catch (error) {
     // An unread merge base admits nothing: every path is judged by the plain files: filter, as before W1-T17470.
     return { paths: new Set(), notes: [`scope admission unread: ${String((error as Error)?.message ?? error).slice(0, 200)}`] };
@@ -2366,7 +2370,7 @@ export async function runReview(host: ReviewCommandHost, args: {
   if (opsScope !== undefined && opsScope.outcome !== "found") say(`rmd review: ${task.id} scope unenforced: ops record ${opsScope.outcome} at the merge base`);
   // W1-T17470: a path outside the plain files: leaves the check only when a merged judge admits its edit; each note says why.
   const scopeAdmission = opsScope?.outcome === "found" && (opsScope.files?.length ?? 0) > 0
-    ? await decisionStep("ops-scope-admission", () => opsScopeAdmission(opsScope.files!, diffPaths, headSha, args.headCheckoutDir)) : undefined;
+    ? await decisionStep("ops-scope-admission", () => opsScopeAdmission(opsScope.files!, diffPaths, headSha, args.headCheckoutDir, diff, task.acceptance ?? [])) : undefined;
   for (const note of scopeAdmission?.notes ?? []) say(`rmd review: ${task.id} ${note}`);
   const admittedPaths: ReadonlySet<string> = scopeAdmission?.paths ?? new Set();
   const judgedPaths = diffPaths.filter((path) => !admittedPaths.has(path));
@@ -2586,11 +2590,13 @@ export async function runReview(host: ReviewCommandHost, args: {
   let reviewerServedModelReason: string | undefined;
   const attemptReviewer = recorded === undefined && args.spawnReviewer !== false && reviewerSpawnMount !== undefined &&
     criteria.length > 0 && !planOnlySkip;
-  const hostedCiFilePassed = await reviewHostedCiFileEvidence({ owner, repo, headSha, criteria,
+  // W1-T17819: every later decision fold shares the one read, and a review whose proofs all pass never starts it.
+  let hostedCiFiles: ReturnType<typeof reviewHostedCiFileEvidence> | undefined;
+  const readHostedCiFiles = () => hostedCiFiles ??= reviewHostedCiFileEvidence({ owner, repo, headSha, criteria,
     headCheckoutDir: args.headCheckoutDir, log });
   const proofEvidence: Parameters<typeof preparedDecision.judge>[0] = {
     signal,
-    hostedCiFilePassed,
+    readHostedCiFiles,
     diff,
     report,
     headRefName: args.headRefName,
@@ -3678,10 +3684,15 @@ export async function runReview(host: ReviewCommandHost, args: {
         `\n\nAdd the missing work (or escalate). Do NOT edit the acceptance criteria to match the diff.`,
     );
   }
+  // The standing-FAIL lookup reads only a comment that opens as a failure, so every failure opens as one. Behind an
+  // advisory section it was skipped, and the lookup answered from an older failure's input instead.
+  const failsWithoutCriterion = verdict.state === "failure" && !hasUnmet;
+  if (failsWithoutCriterion) parts.push(`**remudero-review=failure** — ${verdict.summary}`);
   if (rubricSection) parts.push(rubricSection);
   if (scopeSection) parts.push(scopeSection);
   if (unwiredSection) parts.push(unwiredSection);
   if (inverseScopeSection) parts.push(inverseScopeSection);
+  const hasAdvisory = parts.length > 1;
   if (parts.length === 0) parts.push(`**remudero-review=${verdict.state}** — ${verdict.summary}`);
   // A holdout criterion's text never reaches a worker-readable surface (W1-T166), so its follow-ups stay host-side.
   const followUpSection = followUpFindingsSection(followUps.filter((f) => verdict.criteria[f.criterion - 1]?.holdout !== true));
@@ -3690,7 +3701,11 @@ export async function runReview(host: ReviewCommandHost, args: {
   // scope stay local.
   const body = task.catalog === "ops"
     ? opsReviewCommentBody(verdict.state, task.acceptance ?? [], verdict.criteria)
-    : `${parts.join("\n\n---\n\n")}\n\n${reviewWriterMarker(args.runId, inputDigest, codeSha)}`;
+    : `${parts.join("\n\n---\n\n")}\n\n${reviewWriterMarker(args.runId,
+      // An edited body answers missing criteria, never another finding, so a failure carrying one names no input to move
+      // past. Any other failure behind an advisory section named none that the lookup could read, and still names none.
+      verdict.noCriteriaFailure === "with_other_findings" ||
+        (failsWithoutCriterion && hasAdvisory && verdict.noCriteriaFailure !== "alone") ? undefined : inputDigest, codeSha)}`;
   postReviewCommentGuarded(prUrl, body, { commitSha: headSha });
   // W1-T63/P10-a and W1-T65/P15: show reviewer completion and proof execution separately from keyword judging.
   const executed = proofExec.filter((p) => p === "executed_pass" || p === "executed_fail").length;

@@ -128,8 +128,11 @@ async function spawn(f: ReturnType<typeof fixture>, taskId = paidTask, servedMod
   return { result, requested };
 }
 
-function audit(f: ReturnType<typeof fixture>): Record<string, unknown>[] {
-  return readFileSync(ledgerPathFor(f.config), "utf8").trim().split("\n").map(line => JSON.parse(line));
+// Every worker closure adds one tool-lineage summary; only that step is outside the experiment audit.
+// `shadow` selects those summaries instead.
+function audit(f: ReturnType<typeof fixture>, shadow = false): Record<string, unknown>[] {
+  return readFileSync(ledgerPathFor(f.config), "utf8").trim().split("\n").map(line => JSON.parse(line))
+    .filter(row => (row.step === "worker.tool_lineage_shadow") === shadow);
 }
 
 test("W1-T10842: a Codex-vs-Codex epoch compares two concrete Codex models", t => {
@@ -251,6 +254,8 @@ test("W1-T10842: the audit pairs assignment and observed served model through th
   assert.equal(receipt.served_model, CONTROL);
   assert.equal(receipt.served_model_source, "codex-session-file");
   assert.equal(receipt.crossover, true);
+  assert.equal(audit(f).length, 2);
+  assert.equal(audit(f, true).length, 1);
   const printed: string[] = [];
   await routingAbCommand(["--json"], { stateDir: f.stateDir, classifyAttempt: () => ({ outcome: "model", signal: "fixture" }),
     print: line => printed.push(line) });

@@ -27,7 +27,7 @@ export interface SuccessorModel {
   family: string;
   generation: number;
   state: SuccessorState;
-  sources: readonly ("cash" | "codex")[];
+  sources: readonly (ModelCatalog["source"] | "claude-docs")[];
   gated: boolean;
   nextStep: string;
   actionable: boolean;

@@ -837,6 +837,11 @@ export interface ReviewEvidence {
   /** W1-T11132 arm (b), filled by W1-T11200: per `unit test:` proof file, whether hosted CI concluded `passed` or
    *  `failed` at THIS head. ABSENT (the field, or a file) switches the arm off: a proof that fails stays `executed_fail`. */
   hostedCiFilePassed?: ReadonlyMap<string, "passed" | "failed">;
+  /** W1-T17819: reads that map from hosted CI's job logs. {@link judgeReviewAsync} calls it only once a failed or timed-out
+   *  proof asks for the map, so a review whose proofs pass downloads no log. */
+  readHostedCiFiles?: () => Promise<ReadonlyMap<string, "passed" | "failed"> | undefined>;
+  /** W1-T17819: the fold sets this to learn that the judge asked for a map it does not hold yet. */
+  hostedCiFilesAsked?: () => void;
   /** W1-T11132: the recorded load of a prior `inconclusive_load` review of this head. A failure that reproduces while the
    *  proof starts BELOW it is conclusive (`executed_fail`) rather than load-attributed again. */
   priorInconclusiveLoad1?: number;
@@ -969,6 +974,9 @@ export interface ReviewVerdict {
   criteria: CriterionVerdict[];
   /** True when the diff adds tests that assert nothing (a global fail signal). */
   testTheater: boolean;
+  /** Present when this review failed for a missing acceptance contract. `alone`: nothing else failed, so its comment names
+   *  the failed input and an edited body settles it. `with_other_findings`: its comment names no input, so none does. */
+  noCriteriaFailure?: "alone" | "with_other_findings";
   /** One-line human summary, safe to use as the commit-status description. */
   summary: string;
   /** True when NOTHING was observed on the PR head while at least one non-`satisfied_by` proof WAS written in the
@@ -3893,9 +3901,13 @@ function loadRoseDuring(load: ProofLoadRecord | undefined): boolean {
 
 /** Hosted CI must cover every file a named proof can run; a title is never a CI file key. */
 function hostedCiPassedProofFiles(
-  proof: WhitelistedProof, cwd: string, hosted: ReviewEvidence["hostedCiFilePassed"],
+  proof: WhitelistedProof, { cwd, hostedCiFilePassed: hosted, hostedCiFilesAsked }: ProofExecContext,
 ): boolean {
-  if (proof.kind !== "test" || !hosted) return false;
+  if (proof.kind !== "test") return false;
+  if (!hosted) {
+    hostedCiFilesAsked?.();
+    return false;
+  }
   if (!proof.nameFiltered) return hosted.get(proof.label) === "passed";
   const resolution = proof.runner === "vitest"
     ? { status: "resolved" as const, files: vitestNameFilterScope(proof, cwd) }
@@ -4910,6 +4922,8 @@ export interface ProofExecContext {
   /** W1-T11132 — see {@link ReviewEvidence.hostedCiFilePassed}, {@link ReviewEvidence.priorInconclusiveLoad1} and
    *  {@link ReviewEvidence.sampleLoad}. */
   hostedCiFilePassed?: ReadonlyMap<string, "passed" | "failed">;
+  /** See {@link ReviewEvidence.hostedCiFilesAsked}. */
+  hostedCiFilesAsked?: () => void;
   priorInconclusiveLoad1?: number;
   /** W1-T13945: the load1 the prior pending review of this head started this proof at; see rung 3 in {@link judgeCriterion}. */
   priorInconclusiveStartLoad1?: number;
@@ -5590,14 +5604,14 @@ export function judgeCriterion(
             proofSkip = "forward-reference";
             reason = filingForwardReason(reason, whitelisted, filingTarget);
           } else if (
-            hostedCiPassedProofFiles(whitelisted, execCtx.cwd, execCtx.hostedCiFilePassed) &&
+            hostedCiPassedProofFiles(whitelisted, execCtx) &&
             whitelisted.cancellationOnly === true && loadRoseDuring(proofLoad)
           ) {
             // W1-T15302: a run that only TIMED OUT while load and CPU pressure both rose concluded nothing, however low it
             // started; an assertion failure still falls to the arm below.
             inconclusiveUnderLoad(risingLoadTimeoutReason);
           } else if (
-            hostedCiPassedProofFiles(whitelisted, execCtx.cwd, execCtx.hostedCiFilePassed) &&
+            hostedCiPassedProofFiles(whitelisted, execCtx) &&
             // A failure that REPRODUCES with the proof starting below the load the prior review recorded is conclusive.
             !(priorLoad !== undefined && (proofLoad?.start.load1 ?? Infinity) < priorLoad)
           ) {
@@ -5699,7 +5713,7 @@ export function judgeCriterion(
                 `(${cause}); the prior attempt started at load1 ${priorStart} and this one at load1 ${ranAt}, so host load ` +
                 "does not explain it — fix the slow or broken proof";
             } else if (e instanceof ProofPerTestTimeoutError && loadRoseDuring(whitelisted.executionLoad) &&
-              hostedCiPassedProofFiles(whitelisted, execCtx.cwd, execCtx.hostedCiFilePassed)) {
+              hostedCiPassedProofFiles(whitelisted, execCtx)) {
               inconclusiveUnderLoad(`${risingLoadTimeoutReason} (${cause})`);
             } else inconclusiveUnderLoad(`could not complete (${cause})`);
           } else {
@@ -7483,6 +7497,7 @@ export function judgeReview(
         proofFormCorrections: evidence.proofFormCorrections,
         missingExportNotes: evidence.missingExportNotes,
         hostedCiFilePassed: evidence.hostedCiFilePassed,
+        hostedCiFilesAsked: evidence.hostedCiFilesAsked,
         priorInconclusiveLoad1: evidence.priorInconclusiveLoad1,
         sampleLoad: evidence.sampleLoad,
         executionLoadsRecorded: true,
@@ -7637,9 +7652,9 @@ export function judgeReview(
   const proofCannotEvaluate = verdicts.some((v) => v.proof_exec === "cannot_evaluate");
   const cannotEvaluate = proofCannotEvaluate || reviewerUnavailable !== undefined;
   const planLintRefusal = planOnly ? planLintRefusalText(evidence.planLint) : undefined;
-  const failsWithoutUnknown =
+  // Every finding that fails a review besides a missing acceptance contract. A new structural finding belongs here.
+  const failsBesideNoCriteria =
     planLintRefusal !== undefined ||
-    noCriteria ||
     unmetForState.length > 0 ||
     testTheater ||
     criteriaTampered ||
@@ -7649,6 +7664,7 @@ export function judgeReview(
     refusalContradictions.length > 0 ||
     unprovenancedDecisionsEntries.length > 0 ||
     weakenedUnexplained.length > 0;
+  const failsWithoutUnknown = noCriteria || failsBesideNoCriteria;
   // W1-T4414: an unreadable reservation is never a pass; alone, it is WITHHELD rather than posted.
   const state: ReviewState = cannotEvaluate ? "pending" : failsWithoutUnknown || idOwnershipUnknown ? "failure"
     : inconclusiveLoad ? "pending" : "success";
@@ -7801,6 +7817,8 @@ export function judgeReview(
     taskIdCollisions: idCollisions,
     taskIdOwnership: idOwnership,
     ...(idOwnershipUnknown && !failsWithoutUnknown ? { taskIdOwnershipWithheld: summary } : {}),
+    ...(state === "failure" && noCriteria
+      ? { noCriteriaFailure: failsBesideNoCriteria || idOwnershipUnknown ? "with_other_findings" as const : "alone" as const } : {}),
     unwiredAdvisories,
     reachabilityScanned,
     rewardHackingGap,
@@ -8029,10 +8047,12 @@ export async function judgeReviewAsync(
     (evidence.execProof ? async (w, cwd) => evidence.execProof!(w, cwd) : execWhitelistedProofAsync), evidence.sampleLoad);
   // The first fold requests head runs. A passing head may request a base run in the next fold.
   // No proof is launched until the existing judge asks for it, preserving filing carve-outs.
-  // W1-T15100: each start-check re-run takes one more pass, so the bound counts them.
-  for (let pass = 0; pass <= criteria.length * 3 + 1 + startRetried.size; pass++) {
+  // W1-T15100: each start-check re-run takes one more pass, so the bound counts them, and W1-T17819's one hosted CI read.
+  let hostedCi = { files: evidence.hostedCiFilePassed, read: evidence.readHostedCiFiles === undefined };
+  for (let pass = 0; pass <= criteria.length * 3 + 1 + startRetried.size + Number(hostedCi.read); pass++) {
     checkAbort();
     folds++;
+    let hostedCiAsked = false;
     const pending = new Map<string, { whitelisted: WhitelistedProof; cwd: string }>();
     const replay: ProofExecutor = (whitelisted, cwd) => {
       const key = keyOf(whitelisted, cwd);
@@ -8056,7 +8076,12 @@ export async function judgeReviewAsync(
       throw new Error("async proof observation pending");
     };
     const verdict = judgeReview(criteria, { ...evidence, execProof: replay, proofFormCorrections, missingExportNotes,
-      sampleLoad: () => ({}) });
+      sampleLoad: () => ({}), hostedCiFilePassed: hostedCi.files, hostedCiFilesAsked: () => { hostedCiAsked = true; } });
+    if (hostedCiAsked && !hostedCi.read) {
+      // W1-T17819: this fold judged a failed proof without hosted CI's word, so read it and fold again.
+      hostedCi = { files: await evidence.readHostedCiFiles!(), read: true };
+      continue;
+    }
     const pendingForms = verdict.criteria.filter(c => c.proof_exec === "executed_fail" && !proofFormCorrections.has(c.proof));
     if (pending.size === 0 && pendingForms.length === 0) {
       await basePriming;
@@ -15137,7 +15162,7 @@ export interface PostReviewStatusGuardedOpts {
 }
 
 type ReviewerCodeFreshness =
-  | { status: "fresh"; codeSha: string; originMainSha: string; advance: "none" | "immaterial" }
+  | { status: "fresh"; codeSha: string; originMainSha: string; advance: "none" | "immaterial" | "kept-pass" }
   | { status: "stale"; codeSha: string; originMainSha: string; changedPaths?: string[]; diffUnreadable?: string }
   | { status: "unreadable"; reason: string; hostGap?: "cwd-missing" };
 
@@ -16016,7 +16041,7 @@ function reviewOutboxCommentBody(verdict: PostReviewStatusGuardedOpts["verdict"]
         (verdict.testTheater ? `\n\n_Also: test theater — added tests assert nothing._` : "") +
         `\n\nAdd the missing work (or escalate). Do NOT edit the acceptance criteria to match the diff.`,
     );
-  }
+  } else if (verdict.state === "failure") parts.push(`**remudero-review=failure** — ${verdict.summary}`);
   for (const section of [
     scopeAdvisorySection(verdict.unwiredAdvisories), unwiredExportAdvisorySection(verdict.unwiredAdvisories),
     inverseScopeAdvisorySection(verdict.unwiredAdvisories),

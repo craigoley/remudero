@@ -945,10 +945,18 @@ export function sweepDependencySeeds(root: string, opts: { apply?: boolean; now?
   for (const key of readdirSync(root).filter(name => /^[a-f0-9]{64}$/.test(name))) {
     const seed = join(root, key), lock = join(root, `${key}.lock`);
     let reason = "";
+    // The sweep names itself in its lock as a prime does, so a sweep that died no longer locks its seed for good.
+    const owner = lockOwner(), ownerToken = lockOwnerToken(owner);
     try {
-      mkdirSync(lock, { mode: 0o700 });
+      try { mkdirSync(lock, { mode: 0o700 }); }
+      catch (error) {
+        const dead = deadLockOwner(lock);
+        if (dead === undefined || !reclaimLock(lock, dead, ownerToken)) throw error;
+        mkdirSync(lock, { mode: 0o700 });
+      }
     } catch { results.push({ seed, action: "keep", reason: "installer or sweeper lock" }); continue; }
     try {
+      writeJsonAtomic(join(lock, ownerToken), owner);
       ownedDirectory(seed);
       const meta = JSON.parse(readFileSync(join(seed, "ready.json"), "utf8")) as SeedMetadata;
       if (meta.key !== key || meta.version !== VERSION || !Number.isFinite(meta.lastUsed)) throw new Error("invalid readiness metadata");

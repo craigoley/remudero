@@ -13,6 +13,9 @@
  * reference): three mapped modules formatted, Node parsed 3 and the count read 3. Formatting them again, or formatting
  * frames in node: builtins, moved neither.
  *
+ * A bundled daemon's own frames are read by bundle-stack-map.ts (W1-T17903), which parses no map, so its bundle is never
+ * looked up here: that lookup would be the parse.
+ *
  * WHAT IT CANNOT SEE, so the count is a LOWER bound (`basis: "formatted-frames"`): maps parsed before the install, by a
  * direct findSourceMap caller, or by another context's formatter. A raw-call-site scope (read-plane.ts rawCallSites,
  * ledger-union.ts) formats nothing and parses nothing, and is correctly not counted. Once something other than
@@ -23,6 +26,7 @@
  */
 
 import { findSourceMap as nodeFindSourceMap } from "node:module";
+import { readsOwnSourceMap } from "./bundle-stack-map.js";
 
 /** How the count was taken: the distinct mapped script files whose frames the wrapped formatter formatted. */
 export const SOURCE_MAP_PARSED_BASIS = "formatted-frames";
@@ -53,7 +57,7 @@ export interface SourceMapCount {
 
 export function createSourceMapCount(io: SourceMapCountIo = {}): SourceMapCount {
   const target = io.target ?? (Error as { prepareStackTrace?: PrepareStackTrace });
-  const findSourceMap = io.findSourceMap ?? nodeFindSourceMap;
+  const findSourceMap = io.findSourceMap ?? ((file: string) => (readsOwnSourceMap(file) ? undefined : nodeFindSourceMap(file)));
   const enabled = io.enabled ?? (() => process.sourceMapsEnabled);
   const seen = new Set<string>();
   const mapped = new Set<string>();
