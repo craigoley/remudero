@@ -119,6 +119,7 @@ export default async function* poolRunTally(source) {
   const diagnostics = fileDiagnostics();
   let summary = null;
   const testFiles = new Set();
+  const failedFiles = new Set();
   const fileSummaries = new Set();
   for await (const event of source) {
     diagnostics?.event(event);
@@ -129,8 +130,9 @@ export default async function* poolRunTally(source) {
       else summary = data.counts ?? null;
     } else if ((event?.type === "test:pass" || event?.type === "test:fail") && typeof data.file === "string") {
       testFiles.add(data.file);
+      if (event.type === "test:fail" && data.todo === undefined) failedFiles.add(data.file);
     }
   }
   diagnostics?.end();
-  yield `${JSON.stringify({ version: 1, summary, testFiles: [...testFiles].sort(), fileSummaries: [...fileSummaries].sort() })}\n`;
+  yield `${JSON.stringify({ version: 1, summary, testFiles: [...testFiles].sort(), failedFiles: [...failedFiles].sort(), fileSummaries: [...fileSummaries].sort() })}\n`;
 }

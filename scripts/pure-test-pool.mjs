@@ -160,7 +160,8 @@ export function runShardWithPool(files, { fast, root = ".", readFile, run, log =
   let status = 0;
   let leaked = false;
   const poolStarted = now();
-  const poolStatus = run(pooled, { pool: true, role: "pool" });
+  let failed = [];
+  const poolStatus = run(pooled, { pool: true, role: "pool", onVerdict: (verdict) => (failed = verdict.failedFiles) });
   const poolMs = Math.max(1, now() - poolStarted);
   if (poolStatus !== 0) {
     log(`pure-test-pool: the pool of ${pooled.length} file(s) failed (status ${poolStatus}); re-running them isolated once.`);
@@ -178,11 +179,11 @@ export function runShardWithPool(files, { fast, root = ".", readFile, run, log =
   }
   let poolDefect = null;
   if (leaked) {
-    if (status === 0 && handOffLeakSearch(pooled, { poolMs, env, log })) {
+    if (status === 0 && handOffLeakSearch(pooled, { poolMs, failed, env, log })) {
       return { status, poolDefect: { leaker: null, victim: null, handedOff: true } };
     }
     log(`pure-test-pool: every pooled file passes isolated; locating the leak among ${pooled.length} file(s) (shard status ${status} is already final).`);
-    poolDefect = searchLeak(pooled, { poolMs, run, log, now, cancelAtMs: jobCancelAtMs(env) });
+    poolDefect = searchLeak(pooled, { poolMs, failed, run, log, now, cancelAtMs: jobCancelAtMs(env) });
   }
   return { status, poolDefect };
 }
@@ -196,12 +197,12 @@ export const LEAK_HANDOFF_ENV = "RMD_POOL_LEAK_HANDOFF";
  * Returns false when no path is set or the write fails: the caller then searches in place, so a search
  * is never dropped. A FAILED shard always searches in place — its log is what the fix lane reads.
  */
-export function handOffLeakSearch(pooled, { poolMs, env = process.env, log }) {
+export function handOffLeakSearch(pooled, { poolMs, failed = [], env = process.env, log }) {
   const path = env[LEAK_HANDOFF_ENV];
   if (!path) return false;
   try {
     mkdirSync(dirname(path), { recursive: true });
-    writeFileSync(path, `${JSON.stringify({ version: 1, poolMs, pooled })}\n`);
+    writeFileSync(path, `${JSON.stringify({ version: 1, poolMs, pooled, failed })}\n`);
   } catch (error) {
     log(`pure-test-pool: the leak search could not be handed off (${error.message}); it runs here.`);
     return false;
@@ -213,16 +214,24 @@ export function handOffLeakSearch(pooled, { poolMs, env = process.env, log }) {
   return true;
 }
 
-/** Search `pooled` for the leaking file under the bounds {@link runShardWithPool} states, and log the POOL DEFECT line. */
-export function searchLeak(pooled, { poolMs, run, log, now = Date.now, cancelAtMs }) {
+/**
+ * Search `pooled` for the leaking file under the bounds {@link runShardWithPool} states, and log the POOL DEFECT line.
+ *
+ * `failed` names the files whose tests failed in the shard's own pool. With it the search follows one of them
+ * ({@link locateLeaker}); any other file that fails in a probe says nothing about this leak. Without it (a pool that
+ * ended before its summary) every failure counts, as before.
+ */
+export function searchLeak(pooled, { poolMs, failed = [], run, log, now = Date.now, cancelAtMs }) {
   const seconds = (ms) => Math.round(ms / 1000);
   let probes = 0;
   let probeMsTotal = 0;
-  const poolDefect = locateLeak(pooled, (subset) => {
+  let longestMs = poolMs;
+  /** One bounded probe: its verdict, or null when it was not started or was killed as hung. */
+  const probe = (subset) => {
     const ending = `${subset.length} file(s) ending ${subset.at(-1)}`;
     const averageMs = probes > 0 ? probeMsTotal / probes : poolMs;
     const leftMs = cancelAtMs === undefined ? Infinity : cancelAtMs - now();
-    const deadlineMs = Math.min(poolMs, leftMs - averageMs);
+    const deadlineMs = Math.min(HUNG_PROBE_FACTOR * longestMs, leftMs - averageMs);
     if (deadlineMs < averageMs) {
       log(
         `pure-test-pool: locate probe ${probes + 1} NOT STARTED (${ending}): the job has ${seconds(leftMs)}s left, ` +
@@ -232,18 +241,25 @@ export function searchLeak(pooled, { poolMs, run, log, now = Date.now, cancelAtM
     }
     probes += 1;
     const started = now();
-    const probeStatus = run(subset, { pool: true, quiet: true, role: "locate", deadlineMs: Math.ceil(deadlineMs) });
-    probeMsTotal += now() - started;
-    if (probeStatus === RUN_PAST_DEADLINE) {
+    let verdict = {};
+    const status = run(subset, { pool: true, quiet: true, role: "locate", deadlineMs: Math.ceil(deadlineMs), onVerdict: (v) => (verdict = v) });
+    const tookMs = now() - started;
+    probeMsTotal += tookMs;
+    if (status === RUN_PAST_DEADLINE) {
       log(
         `pure-test-pool: locate probe ${probes} HUNG (${ending}): killed at its ${seconds(deadlineMs)}s deadline ` +
-          `(the full pool run took ${seconds(poolMs)}s) — location stops.`,
+          `(the longest full run took ${seconds(longestMs)}s) — location stops.`,
       );
       return null;
     }
-    log(`pure-test-pool: locate probe ${probes}: ${ending} -> status ${probeStatus}`);
-    return probeStatus;
-  });
+    longestMs = Math.max(longestMs, tookMs);
+    log(`pure-test-pool: locate probe ${probes}: ${ending} -> status ${status}`);
+    return { status, failedFiles: verdict.failedFiles ?? [], finished: verdict.tests != null };
+  };
+  const suspects = failed.filter((file) => pooled.includes(file));
+  const poolDefect = suspects.length > 0
+    ? locateLeaker(pooled, suspects, probe)
+    : locateLeak(pooled, (subset) => probe(subset)?.status ?? null);
   const narrowed = poolDefect.narrowed
     ? `; location stopped, the leak lies among these ${poolDefect.narrowed.length} file(s): ${poolDefect.narrowed.join(" ")}`
     : "";
@@ -254,6 +270,51 @@ export function searchLeak(pooled, { poolMs, run, log, now = Date.now, cancelAtM
       ` after ${probes} probe(s)${narrowed}. Add the leak to the census in scripts/pure-test-pool.mjs.`,
   );
   return poolDefect;
+}
+
+/** A probe is hung past this many times the longest full run seen: the same files took 118 s on one runner and
+ *  longer on the next, and a deadline of one run's time ended searches that were only on a slower machine. */
+const HUNG_PROBE_FACTOR = 2;
+
+/**
+ * Name the file that leaks into one of `suspects`, the files that failed in the shard's pool. `probe(files)` returns
+ * `{ status, failedFiles, finished }`, or `null` when it was stopped.
+ *
+ * The first probe runs the whole pool here and picks the first suspect that fails again. A pooled run loads every
+ * file before it runs a test, so the leaker may come after its victim: the search halves all the other files, in
+ * the pool's order, and keeps the victim in its own place.
+ */
+export function locateLeaker(pooled, suspects, probe) {
+  const nobody = { leaker: null, victim: null };
+  const all = probe(pooled);
+  if (all === null || (all.status !== 0 && !all.finished)) return { ...nobody, stopped: true, narrowed: pooled };
+  const victim = pooled.find((file) => suspects.includes(file) && all.failedFiles.includes(file));
+  if (victim === undefined) return nobody; // no test that failed in the shard fails here
+  const others = pooled.filter((file) => file !== victim);
+  const withFirst = (count) => {
+    const kept = new Set([victim, ...others.slice(0, count)]);
+    return pooled.filter((file) => kept.has(file));
+  };
+  /** true or false when the victim's tests ran, null when the probe cannot say. */
+  const fails = (count) => {
+    const seen = probe(withFirst(count));
+    if (seen === null) return null;
+    if (seen.failedFiles.includes(victim)) return true;
+    return seen.status !== 0 && !seen.finished ? null : false;
+  };
+  const alone = fails(0);
+  if (alone === null) return { ...nobody, stopped: true, narrowed: pooled };
+  if (alone) return { leaker: victim, victim };
+  let low = 1;
+  let high = others.length;
+  while (low < high) {
+    const mid = Math.floor((low + high) / 2);
+    const failsHere = fails(mid);
+    if (failsHere === null) return { ...nobody, stopped: true, narrowed: withFirst(high) };
+    if (failsHere) high = mid;
+    else low = mid + 1;
+  }
+  return { leaker: others[high - 1], victim };
 }
 
 /**
@@ -444,6 +505,7 @@ export function judgeRun(files, { status, pool, root = ".", tallyText = "", mark
   const seen = new Set(
     (pool ? [...(tally?.testFiles ?? []), ...started] : tally?.fileSummaries ?? []).map(realOrResolved),
   );
+  const failing = new Set((tally?.failedFiles ?? []).map(realOrResolved));
   const missing = files.filter((file) => !seen.has(realOrResolved(resolve(root, file))));
   // Isolated, every file has its own child, so the useful "where" is the first unreported file's own
   // last test and exit, not whichever child happened to write last.
@@ -477,6 +539,7 @@ export function judgeRun(files, { status, pool, root = ".", tallyText = "", mark
     given: files.length,
     reported: files.length - missing.length,
     missing,
+    failedFiles: files.filter((file) => failing.has(realOrResolved(resolve(root, file)))),
     tests,
     failed,
     lastStarted: whereStart ? `${rel(whereStart.file)} > ${whereStart.name}` : null,
@@ -580,7 +643,7 @@ export function spawnWithinTestDeadline(spawn, args, options, { deadlineMs, pool
  * for a child that exited 0 without completing every file. Given `deadlineMs`, a child still running
  * then is SIGKILLed and the run returns {@link RUN_PAST_DEADLINE}.
  */
-export function spawnJudgedRun(files, { spawn, cwd, args, pool, quiet = false, role, prefix = "pure-test-pool", log = (line) => console.error(line), env = process.env, deadlineMs }) {
+export function spawnJudgedRun(files, { spawn, cwd, args, pool, quiet = false, role, prefix = "pure-test-pool", log = (line) => console.error(line), env = process.env, deadlineMs, onVerdict }) {
   const judged = prepareJudgedRun({ files, root: cwd });
   try {
     const result = spawnWithinTestDeadline(spawn, [...args, ...judged.args, ...files], {
@@ -594,6 +657,7 @@ export function spawnJudgedRun(files, { spawn, cwd, args, pool, quiet = false, r
     const status = result.status ?? (result.signal ? 1 : 0);
     const verdict = judgeRun(files, { status, pool, root: cwd, ...judged.read() });
     log(describeJudgedRun(role, verdict, { prefix, pool }));
+    onVerdict?.(verdict);
     if (pastDeadline) return RUN_PAST_DEADLINE;
     return verdict.status;
   } finally {

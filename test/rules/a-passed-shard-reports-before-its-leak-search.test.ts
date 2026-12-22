@@ -185,3 +185,14 @@ test("W1-T17701 the workflow runs main's handed-off searches and gates nothing",
   assert.ok(leak.jobs.search!.steps.some((step) => step.run?.includes("scripts/pool-leak-search.mjs --record")));
   assert.ok(!workflow("ci-gate.yml").includes("pool-leak-search"), "the search is no required check");
 });
+
+test("W1-T17916 criterion 6: the search job installs the browser its shard had before it runs a probe", () => {
+  const stepsOf = (name: string, job: string) =>
+    (parse(readFileSync(join(REPO_ROOT, ".github", "workflows", name), "utf8")) as { jobs: Record<string, { steps: Array<{ run?: string }> }> }).jobs[job]!.steps;
+  const at = (steps: Array<{ run?: string }>, command: string) => steps.findIndex((step) => step.run?.includes(command));
+  const install = "npx playwright install chromium";
+  assert.ok(at(stepsOf("ci.yml", "ci"), install) > 0, "control: the shard installs a browser");
+  const search = stepsOf("pool-leak-search.yml", "search");
+  const browser = at(search, install);
+  assert.ok(browser > at(search, "npm ci") && browser < at(search, "scripts/pool-leak-search.mjs --record"), "one browser suite's failed set-up fails every test of the pool");
+});

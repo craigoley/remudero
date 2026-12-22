@@ -29,9 +29,11 @@ export function parseLeakRecord(text) {
   if (record?.version !== 1) throw new Error(`unknown record version ${JSON.stringify(record?.version)}`);
   if (!Number.isFinite(record.poolMs) || record.poolMs <= 0) throw new Error("poolMs is not a positive number");
   if (!Array.isArray(record.pooled) || record.pooled.length === 0) throw new Error("no pooled files are named");
-  const foreign = record.pooled.find((file) => typeof file !== "string" || !TEST_FILE.test(file) || file.includes(".."));
+  const failed = record.failed ?? []; // absent from a record written before the shard named its failing files
+  if (!Array.isArray(failed)) throw new Error("the failing files are not a list");
+  const foreign = [...record.pooled, ...failed].find((file) => typeof file !== "string" || !TEST_FILE.test(file) || file.includes(".."));
   if (foreign !== undefined) throw new Error(`${JSON.stringify(foreign)} is not a test file path`);
-  return { poolMs: record.poolMs, pooled: record.pooled };
+  return { poolMs: record.poolMs, pooled: record.pooled, failed };
 }
 
 /** The node arguments of the shard's own pooled run, so a probe fails for the reason the pool did, with the
@@ -47,9 +49,13 @@ export function poolProbeArgs(manifest) {
 }
 
 /** One sentence on what the search found, for the run's annotation and step summary. */
-export function describeFinding(label, finding) {
+export function describeFinding(label, finding, failed = []) {
   if (finding.stopped) return `${label}: the search stopped early; the leak lies among ${finding.narrowed.length} file(s): ${finding.narrowed.join(" ")}`;
-  if (finding.leaker === null) return `${label}: the pool failure did not reproduce, so no leaking file is named`;
+  if (finding.leaker === null) {
+    const seen = failed.length > 0 ? ` (failed in the shard: ${failed.join(" ")})` : "";
+    return `${label}: the pool failure did not reproduce, so no leaking file is named${seen}`;
+  }
+  if (finding.leaker === finding.victim) return `${label}: ${finding.victim} fails without process isolation even alone`;
   return `${label}: ${finding.leaker} leaks into ${finding.victim} when they share one process`;
 }
 
@@ -81,11 +87,11 @@ export function main(argv, { root = process.cwd(), env = process.env, spawn = (c
     return 1;
   }
   const args = poolProbeArgs(loadManifest(resolve(root, DEFAULT_MANIFEST_RELATIVE_PATH)));
-  const run = (files, { pool, quiet, role, deadlineMs }) =>
-    spawnJudgedRun(files, { spawn, cwd: root, args, pool, quiet, role, log, env, deadlineMs });
-  const finding = searchLeak(pooled, { poolMs: record.poolMs, run, log, cancelAtMs: jobCancelAtMs(env) });
+  const run = (files, { pool, quiet, role, deadlineMs, onVerdict }) =>
+    spawnJudgedRun(files, { spawn, cwd: root, args, pool, quiet, role, log, env, deadlineMs, onVerdict });
+  const finding = searchLeak(pooled, { poolMs: record.poolMs, failed: record.failed, run, log, cancelAtMs: jobCancelAtMs(env) });
 
-  const sentence = describeFinding(label, finding);
+  const sentence = describeFinding(label, finding, record.failed);
   log(`::warning title=Test pool leak::${sentence}`);
   if (env.GITHUB_STEP_SUMMARY) appendFileSync(env.GITHUB_STEP_SUMMARY, `- ${sentence}\n`);
   const output = flagValue(argv, "--output");
