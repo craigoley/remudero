@@ -93,6 +93,16 @@ export function missingPreconditionPaths(claimRecord, cwd) {
 }
 
 /**
+ * W1-T17894: did a failed claim fail only because the proof it runs inside itself was stopped at its time limit? check-proof
+ * prints that as `verdict: exec_error — spawnSync <file> ETIMEDOUT`. Exactly one test may have failed: a second failed test
+ * is evidence of its own, so the claim then reads as false.
+ */
+export function nestedProofRanOutOfTime(output) {
+  const failures = [...output.matchAll(/^(?:#|\u2139) fail (\d+)\s*$/gm)];
+  return failures.length === 1 && failures[0][1] === "1" && /verdict:\s+exec_error \u2014 spawnSync \S+ ETIMEDOUT/.test(output);
+}
+
+/**
  * Run one claim's assertion as a shell command from `cwd` (repo root by default). The assertion
  * is executed via `sh -c` (not parsed as argv) so it can use pipes/negation/redirection, same as
  * a human would run it at a terminal to check the claim by hand.
@@ -105,6 +115,7 @@ export function missingPreconditionPaths(claimRecord, cwd) {
  * a script this repo owns or a third-party binary (`grep`, `test`, `node --test`) whose exit
  * codes it does not. Otherwise `state` is `"pass"` or `"fail"` from the assertion's own exit code,
  * exactly as before -- a genuinely false claim is reported false exactly as it was previously.
+ * W1-T17894 adds `"out-of-time"`: see {@link nestedProofRanOutOfTime}.
  */
 export function runClaim(claimRecord, opts = {}) {
   const cwd = opts.cwd ?? process.cwd();
@@ -126,9 +137,10 @@ export function runClaim(claimRecord, opts = {}) {
     encoding: "utf8",
     maxBuffer: 16 * 1024 * 1024,
   });
+  const ranOutOfTime = result.status !== 0 && nestedProofRanOutOfTime(`${result.stdout ?? ""}\n${result.stderr ?? ""}`);
   return {
     ...base,
-    state: result.status === 0 ? "pass" : "fail",
+    state: result.status === 0 ? "pass" : ranOutOfTime ? "out-of-time" : "fail",
     ok: result.status === 0,
     status: result.status,
     missing: [],
@@ -164,6 +176,16 @@ export function formatCouldNotRun(r) {
   return lines.join("\n");
 }
 
+/** Render one OUT-OF-TIME claim: it was started, and its nested proof was stopped before it could answer. */
+export function formatOutOfTime(r) {
+  return [
+    `  OUT OF TIME -- the proof this claim runs was stopped at its time limit`,
+    `  [${r.id}] ${r.claim}`,
+    `  plan_section: ${r.plan_section}`,
+    `  assertion:    ${r.assertion}`,
+  ].join("\n");
+}
+
 function main(argv) {
   const { values } = parseArgs({
     args: argv,
@@ -189,13 +211,14 @@ function main(argv) {
   }
 
   const results = claims.map((c) => runClaim(c, { cwd: values.cwd }));
-  const STATE_LABEL = { pass: "PASS", fail: "FAIL", "could-not-run": "COULD-NOT-RUN" };
+  const STATE_LABEL = { pass: "PASS", fail: "FAIL", "could-not-run": "COULD-NOT-RUN", "out-of-time": "OUT-OF-TIME" };
   for (const r of results) {
     console.log(`${STATE_LABEL[r.state]}  ${r.id} -- ${r.claim}`);
   }
 
   const couldNotRun = results.filter((r) => r.state === "could-not-run");
   const failed = results.filter((r) => r.state === "fail");
+  const outOfTime = results.filter((r) => r.state === "out-of-time");
 
   // Design (vi), W1-T2215: the gate STAYS REQUIRED and a could-not-run claim STILL turns the
   // whole run red -- the fix corrects what a red run is NAMED, never how many reds there are. A
@@ -214,7 +237,17 @@ function main(argv) {
     console.error(failed.map(formatFailure).join("\n\n"));
   }
 
-  if (couldNotRun.length > 0 || failed.length > 0) {
+  // W1-T17894: still red, so CI refuses it as before. The NOT_RUN line is printed only when no claim failed or lacked an
+  // input; the pre-open gate reads it (src/lib/preopen-gate.ts gateStepIsEnvironment) and records the step as unmeasured.
+  if (outOfTime.length > 0) {
+    if (couldNotRun.length === 0 && failed.length === 0) {
+      console.error(`\nclaims-check: NOT_RUN -- ${outOfTime.length} claim(s) ran out of time and every other claim holds`);
+    }
+    console.error(`\nclaims-check: SOME CLAIM(S) RAN OUT OF TIME -- they neither confirm nor refute the plan:\n`);
+    console.error(outOfTime.map(formatOutOfTime).join("\n\n"));
+  }
+
+  if (couldNotRun.length > 0 || failed.length > 0 || outOfTime.length > 0) {
     process.exitCode = 1;
     return;
   }

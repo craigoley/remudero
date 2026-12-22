@@ -33,8 +33,9 @@ const REPO_ROOT = join(__dirname, "..");
 // `resolveNameFilteredCandidates` greps SOURCE with a FIXED STRING, so if this file's own bytes
 // spelled the name out verbatim, THIS FILE would become a second candidate the moment it exists —
 // exactly the kind of self-reference the fixed-string search is blind to. Splitting it here keeps
-// the fixture's resolution at exactly the one file the rationale measured against.
-const NAME_FILTERED_FIXTURE = ["fixHead", "Acceptable"].join("");
+// the fixture's resolution at exactly the one file pinned below. W1-T17894: that file is small on purpose. The symbol used
+// until then was named by two suites that load most of src/, and under load the proof ran past its 180 s limit.
+const NAME_FILTERED_FIXTURE = ["symbolNo", "TitleHolds"].join("");
 const NO_MATCH_PROOF = `unit test: ${NAME_FILTERED_FIXTURE}`;
 
 // ── W1-T2706: THE CANDIDATE SET IS A DEPENDENCY ON THE WHOLE REPO, SO IT SAYS SO OUT LOUD ───────
@@ -57,8 +58,7 @@ const NO_MATCH_PROOF = `unit test: ${NAME_FILTERED_FIXTURE}`;
 /** The files expected to name the fixture's symbol, pinned. Re-derive with the command in
  *  {@link candidateSetDiagnosis}'s remedy when a legitimate new namer appears. */
 const PINNED_NAMING_FILES = [
-  "test/fix-branch-checkout-serialization.test.ts",
-  "test/fix-rung-no-task.test.ts",
+  "test/infra/a-proof-resolves-to-this-small-file-and-matches-no-title.test.ts",
 ] as const;
 
 /**
@@ -86,7 +86,7 @@ export function candidateSetDiagnosis(actual: readonly string[]): string | null 
     "  THE REMEDY, either one:",
     "    (1) stop naming the symbol in that file (assemble it, as this suite does for its own copy), or",
     "    (2) re-derive the pinned set here, if the new file names it for a real reason:",
-    "        git grep -lF -- \"$(node -e 'process.stdout.write([\"fixHead\",\"Acceptable\"].join(\"\"))')\" test/",
+    "        git grep -lF -- \"$(node -e 'process.stdout.write([\"symbolNo\",\"TitleHolds\"].join(\"\"))')\" test/",
   ]
     .filter(Boolean)
     .join("\n");
@@ -167,15 +167,10 @@ test("ACCEPTANCE #1: check-proof reports the SAME no-match verdict as the review
   // The trap this whole task exists to close: the RAW child process genuinely exits 0 and prints
   // real output (the file's own trivial TAP wrapper line among others) — an exit-code-only check
   // reads this as green. check-proof must not be that check any more.
-  // W1-T2609: the resolved SET grew to two files and the fixture's property is unchanged.
-  // `resolveNameFilteredCandidates` greps test SOURCES for the literal, so any file that merely
-  // NAMES the fixture's symbol — even inside a doc comment — becomes a candidate. THIS FILE MUST
-  // THEREFORE NEVER SPELL THAT SYMBOL OUTSIDE THE FIXTURE CONSTANT: writing it in a comment here
-  // makes this suite its own third candidate and the assertion below can never match. Still pinned
-  // EXACTLY, both files named: grep does not promise traversal order, so compare the candidate SET
-  // while still pinning both paths and the count. The invariant is the three assertions below — the
-  // raw child still exits 0 (the historical false-green) and the collapsed verdict must still read
-  // no-match. Measured at this head: candidates 2, exit 0, hits 24, verdict no-match.
+  // `resolveNameFilteredCandidates` greps test SOURCES for the literal, so any file that merely NAMES the symbol, even
+  // in a doc comment, becomes a candidate. THIS FILE MUST THEREFORE NEVER SPELL THAT SYMBOL OUTSIDE THE FIXTURE CONSTANT:
+  // it would become its own second candidate. The set stays pinned EXACTLY; the invariant is the three assertions below:
+  // the raw child still exits 0 (the historical false-green) and the collapsed verdict must still read no-match.
   assert.equal(candidateSetDiagnosis(resolvedCandidateFiles(out)), null);
   assert.match(out, /^exit:\s+0\s*$/m, "the RAW child process exit code is genuinely 0 — the historical false-green");
   assert.match(out, /^verdict:\s+no-match\s*$/m, "the collapsed verdict must read no-match, not pass");
@@ -291,9 +286,9 @@ test("W1-T2706: a NEW file naming the symbol fails with THAT FILE NAMED and the 
   assert.match(msg, /git grep -lF/, "including the command that re-derives the pinned set");
 
   // The other direction: a file that STOPS naming it is reported too, not silently tolerated.
-  const shrunk = candidateSetDiagnosis([PINNED_NAMING_FILES[0]]);
+  const shrunk = candidateSetDiagnosis([]);
   assert.ok(shrunk, "a shrinking set is also a changed set");
-  assert.match(shrunk, /NO LONGER NAMES IT: test\/fix-rung-no-task\.test\.ts/);
+  assert.match(shrunk, /NO LONGER NAMES IT: test\/infra\/a-proof-resolves-to-this-small-file-and-matches-no-title\.test\.ts/);
 
   // And the healthy case stays silent, in either order — grep promises no traversal order.
   assert.equal(candidateSetDiagnosis([...PINNED_NAMING_FILES]), null);
@@ -304,10 +299,10 @@ test("W1-T2706: the fixture stays ASSEMBLED, so this suite can never become its 
   // Asserted over this file's own bytes. The literal is assembled here too — spelling it out to
   // check for its absence would be the very defect under test.
   const own = readFileSync(join(__dirname, "check-proof-executor-parity.test.ts"), "utf8");
-  const literal = ["fixHead", "Acceptable"].join("");
+  const literal = ["symbolNo", "TitleHolds"].join("");
   const spelled = own.split(literal).length - 1;
   assert.equal(spelled, 0, `this suite must never spell the fixture's symbol verbatim (found ${spelled}) — doing so makes it its own candidate`);
-  assert.match(own, /\["fixHead", "Acceptable"\]\.join\(""\)/, "and it stays assembled, which is what keeps that true");
+  assert.match(own, /\["symbolNo", "TitleHolds"\]\.join\(""\)/, "and it stays assembled, which is what keeps that true");
   // The control that makes the zero above a measurement rather than a typo: the assembled value is
   // really the symbol the fixture proof carries.
   assert.equal(NO_MATCH_PROOF, `unit test: ${literal}`);
