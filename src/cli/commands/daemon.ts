@@ -18,7 +18,7 @@ import { productionDispatchBreakJudge, productionFixProgressJudge } from "../../
 import { ghExec, ghJsonAsync, ghTextAsync, githubInstallationBudget, takeGithubBudgetThrottles } from "../../lib/github-transport.js";
 import type { InstallationBudgetThreadInput } from "../../lib/github-installation-budget.js";
 import { daemonInstallationRegistry, startProcessInstallationBudget } from "../../lib/installation-budget-start.js";
-import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { parseInstanceRegistry } from "../../lib/instance-registry.js";
 import { isTestRunner } from "../../lib/live-write-guard.js";
@@ -47,7 +47,7 @@ import { createGardenerRuntimeWriter } from "../../lib/gardener-runtime.js";
 import { daemonSreLaneInput, resolveSreLaneInstance, sreLaneEnabled, sreLaneStartRow, SRE_LANE_FLOW_SLICE, type SreLaneInput } from "../../lib/sre-lane.js";
 import { daemonSreRunbookHost, daemonSreRunbookPass, readRunbookReceipts, sreRunbookCatalog } from "../../lib/sre-runbooks.js";
 import { daemonBreakerRunbookHost } from "../../lib/breaker-release.js";
-import { APPROVAL_JOBS_DIR, inboxThreadStorePath, publishApprovalJob, queuedJobPath, readApprovalJob, runningJobPath, type ApprovalJob, type RatifyCliHandle } from "../../lib/panel-graph.js";
+import { APPROVAL_JOBS_DIR, approvalJobsWaiting, inboxThreadStorePath, publishApprovalJob, queuedJobPath, readApprovalJob, runningJobPath, type ApprovalJob, type RatifyCliHandle } from "../../lib/panel-graph.js";
 import { createThreadEventSync, registryThreadItems, type InboxResponderDeps } from "../../lib/inbox-responder.js";
 import type { InboxCausalScope } from "../../lib/inbox-thread.js";
 import { gitRecommendationEvidence, RECOMMENDATION_SEED_PATH } from "../../lib/inbox-recommendation.js";
@@ -233,6 +233,14 @@ export interface ApprovalJobRunner {
   clock?: Clock;
   /** This daemon process, stamped on each claim. A pid cannot say it: a new container reuses the last one's. */
   runner: string;
+}
+
+/** Moves the supervisor's quiet-mode marker (deploy/entrypoint-supervise.sh) to the start of the tick that found nothing:
+ *  that tick read every older input, so the daemon's own earlier writes cannot wake it. Whole seconds, as the shell writes it. */
+export function recordIdleBoundary(stateDir: string, readSinceMs: number): void {
+  const atS = Math.floor(readSinceMs / 1000), path = join(stateDir, "idle-starved.marker");
+  writeFileSync(path, `${fixedClock(atS * 1000).iso()}\n`);
+  utimesSync(path, atS, atS);
 }
 
 /** One admission: the oldest queued job is claimed and started when measured memory fits, and held otherwise.
@@ -3050,6 +3058,8 @@ export async function daemonCommand(
         memoryGovernor: daemonMemoryGovernor,
         lastStepBeforeBlock: () => lastReadPlaneStep,
         idleStarvedSupervised: process.env.RMD_IDLE_STARVED_SUPERVISED === "1" && !target.isSelf && !flagValue(rest, "--plan"),
+        approvalJobsWaiting: () => approvalJobsWaiting(dirname(ledgerPath)),
+        recordIdleBoundary: (readSinceMs) => recordIdleBoundary(dirname(ledgerPath), readSinceMs),
         confirmedOpenPrCount: boardOpenPrCount.readConfirmed,
         onPlanReload: (fresh) => {
           activePlanRef.current = fresh;
