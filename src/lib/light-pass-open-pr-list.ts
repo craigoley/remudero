@@ -152,7 +152,8 @@ export function createLightPassOpenPrList<V>(opts: {
 }
 
 /** The list without PRs whose merge the ledger holds: a merged PR never reopens. The read's start is not the list's age,
- *  because the GitHub broker can answer it from its cache, so the ledger is read from the oldest list a pass may use. An unread ledger file only leaves a PR in the list, where the act-time reads still guard it. */
+ *  because the GitHub broker can answer it from its cache, so the ledger is read from the oldest list a pass may use.
+ *  An unread ledger file only leaves a PR in the list, where the act-time reads still guard it. */
 export async function withoutMergedPrs<V extends { prNumber: number; prUrl: string }>(views: V[], ledgerPath: string, readStartedAtMs: number): Promise<V[]> {
   if (views.length === 0) return views;
   const { rows } = await ledgerRowsFor(dirname(ledgerPath), { steps: [PR_TERMINAL_STEP, "verdict.merged", "verdict"],
