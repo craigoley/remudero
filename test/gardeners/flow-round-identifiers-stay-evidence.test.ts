@@ -30,7 +30,9 @@ test("a flow round identifier remains evidence without becoming a second accepta
     pathExists: path => path === "src/lib/sweep.ts", pathExistsAtBase: path => path === "src/lib/sweep.ts",
   }), undefined);
   const originalClaim = { ...task, acceptance: [{ ...task.acceptance![0]!, claim: `${observed} is cleared by its owner without manual intervention` }] };
-  assert.ok(lintTask(originalClaim).violations.some(v => v.check === "sizing" && v.severity === "block"));
+  assert.deepEqual(lintTask(originalClaim).violations, [], "a machine record's own quoted cause key is a symptom, not a daemon concern");
+  const operatorClaim = { ...originalClaim, author_class: undefined };
+  assert.ok(lintTask(operatorClaim).violations.some(v => v.check === "sizing" && v.severity === "block"), "an operator record is read as written");
 });
 
 test("the flow filing path admits the round-labelled remedy with its own matching falsifier slug", t => {

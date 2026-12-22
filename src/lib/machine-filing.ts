@@ -17,7 +17,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { loadPlanFromYaml, machineFilingAdmissionViolations, parseTasksFromYaml, type NewPathApprovalFacts, type Plan, type Task, type TaskRisk } from "./plan.js";
-import { lintTask, promoteIntroducedPlanOnlyDiagnostics, taskRulingPin, type LintOpts, type LintViolation } from "./task-linter.js";
+import { lintTask, promoteIntroducedPlanOnlyDiagnostics, taskRulingPin, withoutOwnCauseKey, type LintOpts, type LintViolation } from "./task-linter.js";
 
 /** Paths whose change is dangerous whoever makes it: secrets and credentials, auth and permissions,
  *  CI and deploy machinery, the worker settings, and the operator's own policy and rulings. */
@@ -350,17 +350,6 @@ const BACKSTOP_TEXT: readonly (readonly [why: string, re: RegExp, soft?: true])[
   ["changes merge, deploy or branch-protection policy",
     /\b(auto-?merge|branch[- ]protection|merge[- ]queue|required (status )?checks?|rulesets?|(merge|deploy(ment)?|review) policy|(bypass\w*|disabl\w*)\b[^.;\n]{0,40}\b(reviews?|gates?|checks?))\b/i, true],
 ];
-
-/** A machine filing's text with its own `origin:` cause key masked out. A filer quotes the key it measured
- *  (W1-T9042, 2026-10-13: W1-T5984's `own-red:required checks red`), which names an observed symptom, not
- *  what the record will do. Only a machine record is masked; an operator record is read as written. */
-function withoutOwnCauseKey(text: string, task: { origin?: string; author_class?: string }): string {
-  const origin = task.origin?.trim() ?? "";
-  if (task.author_class !== "machine" || origin === "") return text;
-  const colon = origin.indexOf(":");
-  const keys = [origin, colon < 0 ? "" : origin.slice(colon + 1).trim()].filter((k) => k !== "");
-  return keys.reduce((t, k) => t.replace(new RegExp(k.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "gi"), "<cause key>"), text);
-}
 
 /** True when the record declares paths and every one is a test or prose file. */
 function declaresOnlyTestsOrProse(files: readonly string[] | undefined): boolean {
