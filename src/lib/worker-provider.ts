@@ -4857,8 +4857,10 @@ export const OPENWEIGHT_RESPONSE_FORMATS: Readonly<Record<string, readonly strin
 export const OPENWEIGHT_REASONING_EFFORTS: Readonly<Record<string, readonly string[]>> = {
   "DeepSeek-V4-Flash": ["low", "medium", "high"],
   "Kimi-K2.6": [],
-  // Measured 2026-12-01: the Responses route refuses every reasoning.effort, as for K2.6.
-  "Kimi-K3.1-Pro": [],
+  // Measured 2026-12-02 on the chat route the cash adapter uses (api-version 2024-10-21, top-level
+  // reasoning_effort): low, medium, high and max each returned 200 and finish "stop". Thinking is always on,
+  // so an omitted effort means max.
+  "Kimi-K3.1-Pro": ["low", "medium", "high", "max"],
 };
 
 /** Raised INSTEAD of sending a structured-output request a deployment cannot honour. Thrown before
