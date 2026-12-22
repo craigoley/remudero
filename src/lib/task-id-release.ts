@@ -135,61 +135,59 @@ export interface RememberedTaskId {
  */
 export type ReservationRetakeOutcome = "held" | "retaken" | "taken" | "filed" | "unreadable";
 
-interface RetakeDeps<Run, Reserver, Filed> {
+/** A retake asks what a release asks, over the same git; it deletes nothing, so its log may be absent. */
+interface RetakeOptions<Run, Reserver, Filed> extends Pick<ReleaseOptions<Filed>, "filed" | "lane">, Partial<Pick<ReleaseOptions<Filed>, "log">> {
   run: Run;
   reserver: Reserver;
-  filed: (taskId: string) => Filed;
-  lane: string;
-  log?: ReleaseLog;
 }
 
 function* retakeSteps(
-  kept: RememberedTaskId, deps: RetakeDeps<AnyGitRun, RemoteRefReserver | AsyncRemoteRefReserver, FiledIdVerdict | Promise<FiledIdVerdict>>,
+  kept: RememberedTaskId, opts: RetakeOptions<AnyGitRun, RemoteRefReserver | AsyncRemoteRefReserver, FiledIdVerdict | Promise<FiledIdVerdict>>,
 ): Protocol<{ outcome: ReservationRetakeOutcome; sha?: string; detail?: string }> {
-  const at = yield* refAt(deps.run, taskIdReservationRef(kept.taskId));
+  const at = yield* refAt(opts.run, taskIdReservationRef(kept.taskId));
   if ("unread" in at) return { outcome: "unreadable", detail: at.unread };
   if (at.sha !== undefined) return at.sha === kept.sha ? { outcome: "held", sha: at.sha } : { outcome: "taken", detail: `the ref is at ${at.sha}` };
-  const filed = yield* call(() => deps.filed(kept.taskId));
+  const filed = yield* call(() => opts.filed(kept.taskId));
   if (filed.filed === true) return { outcome: "filed", detail: filed.where };
   if (filed.filed !== false) return { outcome: "unreadable", detail: filed.reason };
-  const anchor = yield* call(() => deps.reserver.mintAnchor());
-  const pushed = yield* call(() => deps.reserver.attempt(kept.taskId, anchor));
+  const anchor = yield* call(() => opts.reserver.mintAnchor());
+  const pushed = yield* call(() => opts.reserver.attempt(kept.taskId, anchor));
   if (pushed === "created") return { outcome: "retaken", sha: anchor };
-  return { outcome: pushed === "taken" ? "taken" : "unreadable", detail: deps.reserver.lastAttemptStderr?.() ?? `the reservation push answered ${pushed}` };
+  return { outcome: pushed === "taken" ? "taken" : "unreadable", detail: opts.reserver.lastAttemptStderr?.() ?? `the reservation push answered ${pushed}` };
 }
 
 type Retake = { outcome: ReservationRetakeOutcome; sha?: string; detail?: string };
 const retakeFailed = (e: unknown): Retake => ({ outcome: "unreadable", detail: String((e as Error)?.message ?? e) });
 
 /** The sha that now holds the id, or undefined when the caller must mint another. */
-function recordRetake(kept: RememberedTaskId, deps: { lane: string; log?: ReleaseLog }, taken: Retake): string | undefined {
-  deps.log?.(RESERVATION_RETAKE_STEP, {
-    reserved_id: kept.taskId, ref: taskIdReservationRef(kept.taskId), lane: deps.lane, ...taken,
+function recordRetake(kept: RememberedTaskId, opts: Pick<RetakeOptions<unknown, unknown, unknown>, "lane" | "log">, taken: Retake): string | undefined {
+  opts.log?.(RESERVATION_RETAKE_STEP, {
+    reserved_id: kept.taskId, ref: taskIdReservationRef(kept.taskId), lane: opts.lane, ...taken,
   });
   return taken.sha;
 }
 
 export function retakeTaskIdReservation(
-  kept: RememberedTaskId, deps: RetakeDeps<(args: string[]) => GitAnswer, RemoteRefReserver, FiledIdVerdict>,
+  kept: RememberedTaskId, opts: RetakeOptions<(args: string[]) => GitAnswer, RemoteRefReserver, FiledIdVerdict>,
 ): string | undefined {
   let taken: Retake;
   try {
-    taken = driveSync(retakeSteps(kept, deps));
+    taken = driveSync(retakeSteps(kept, opts));
   } catch (e) {
     taken = retakeFailed(e);
   }
-  return recordRetake(kept, deps, taken);
+  return recordRetake(kept, opts, taken);
 }
 
 /** {@link retakeTaskIdReservation} with its git awaited, for the daemon loop. */
 export async function retakeTaskIdReservationAsync(
-  kept: RememberedTaskId, deps: RetakeDeps<(args: string[]) => Promise<GitAnswer>, AsyncRemoteRefReserver, Promise<FiledIdVerdict>>,
+  kept: RememberedTaskId, opts: RetakeOptions<(args: string[]) => Promise<GitAnswer>, AsyncRemoteRefReserver, Promise<FiledIdVerdict>>,
 ): Promise<string | undefined> {
   let taken: Retake;
   try {
-    taken = await driveAsync(retakeSteps(kept, deps));
+    taken = await driveAsync(retakeSteps(kept, opts));
   } catch (e) {
     taken = retakeFailed(e);
   }
-  return recordRetake(kept, deps, taken);
+  return recordRetake(kept, opts, taken);
 }
