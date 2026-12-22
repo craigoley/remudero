@@ -2432,16 +2432,25 @@ export interface WorkerOccupancyReservation {
   runId?: string;
 }
 
-function claimWorkerOccupancy(runId: string | undefined): () => void {
-  const review = runId?.startsWith("review-PR") === true;
+function claimWorkerOccupancy(): () => void {
   activeWorkerSpawns += 1;
-  if (review) activeReviewSpawns += 1;
   let released = false;
   return () => {
     if (released) return;
     released = true;
     activeWorkerSpawns = Math.max(0, activeWorkerSpawns - 1);
-    if (review) activeReviewSpawns -= 1;
+  };
+}
+
+/** Counts one worker of a review run beside {@link claimWorkerOccupancy}; any other run's worker counts nothing here. */
+function claimReviewWorker(runId: string | undefined): () => void {
+  if (runId?.startsWith("review-PR") !== true) return () => {};
+  activeReviewSpawns += 1;
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    activeReviewSpawns -= 1;
   };
 }
 
@@ -2501,12 +2510,14 @@ export async function withWorkerOccupancy<T>(
   operation: () => Promise<T>,
   reservation: WorkerOccupancyReservation = {},
 ): Promise<T> {
-  const release = claimWorkerOccupancy(reservation.runId);
+  const release = claimWorkerOccupancy();
+  const releaseReviewWorker = claimReviewWorker(reservation.runId);
   const memory = currentRunChildReservationId() ? undefined : openOccupancyReservation(reservation);
   try {
     return await operation();
   } finally {
     release();
+    releaseReviewWorker();
     memory?.releaseOccupancy();
   }
 }
@@ -2894,7 +2905,8 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
       return notStartedResult(hold);
     }
   }
-  const releaseWorkerOccupancy = claimWorkerOccupancy(args.runId);
+  const releaseWorkerOccupancy = claimWorkerOccupancy();
+  const releaseReviewWorker = claimReviewWorker(args.runId);
   noteAgentStart();
   const memoryReservation = childReservationId ? undefined :
     (admission && "reservation" in admission ? admission.reservation : undefined) ??
@@ -4178,6 +4190,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
   }
   } finally {
     releaseWorkerOccupancy();
+    releaseReviewWorker();
     memoryReservation?.releaseOccupancy();
   }
 }
