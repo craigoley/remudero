@@ -21,7 +21,7 @@ import type { GitHub } from "#src/lib/status.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import type { SpawnWorkerArgs, WorkerResult, spawnWorker } from "#src/lib/worker.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
-import { ghShim } from "#test/helpers/gh-shim.js";
+import { ghShim, withGhShim } from "#test/helpers/gh-shim.js";
 
 const PR_URL = "https://github.com/acme/remudero/pull/1";
 
@@ -298,4 +298,39 @@ test("W1-T14711 a producer identity still unreadable after every wait throws wit
     (error: Error & { code?: string }) => error.code === GH_CHECK_IDENTITY_UNREADABLE
       && error.message === "workflow producer identity incomplete for independent check runs");
   assert.deepEqual(sleeps.filter((ms) => ms >= 5_000), [5_000, 10_000, 20_000, 30_000, 60_000], "every wait was spent first");
+});
+
+// W1-T17879 — OBSERVED 2026-12-21 on a product repo whose main is protected only by a ruleset: the wait read classic
+// protection alone, counted every check, and booked four finished builds blocked_ci on the optional job `review`.
+const RULES = JSON.stringify([
+  { type: "deletion" },
+  { type: "required_status_checks", parameters: { required_status_checks: [{ context: "ci" }, { context: "eslint" }] } },
+]);
+
+/** The wait on its default protection read, through the PATH `gh`: classic protection is absent and `rules` answers the rest. */
+const waitOnRuleset = (rules: { stdout?: string; stderr?: string; exit?: number }, checks: Record<string, string>) =>
+  withGhShim([
+    { when: "protection/required_status_checks", stderr: "gh: Branch not protected (HTTP 404)", exit: 1 },
+    { when: "rules/branches/", ...rules },
+  ], () => waitForCiGreen(PR_URL, () => {}, 0, {
+    ...pollDeps(Object.entries(checks).map(([name, conclusion]) => ({ name, conclusion }))),
+    requiredContexts: undefined,
+  }));
+
+test("a ruleset-only repo's CI wait is green when only an optional check is red", async () => {
+  const outcome = await waitOnRuleset({ stdout: RULES }, { ci: "SUCCESS", eslint: "SUCCESS", review: "FAILURE" });
+  assert.equal(ciGateState(outcome), "green");
+});
+
+test("a ruleset-only repo's red required check still stops the run and is the only check named", async () => {
+  const outcome = await waitOnRuleset({ stdout: RULES }, { ci: "SUCCESS", eslint: "FAILURE", review: "FAILURE" });
+  assert.equal(ciGateState(outcome), "red");
+  assert.match(ciGateBlockReason(outcome), /red checks: eslint \(1 total\)/);
+});
+
+test("a failed or empty ruleset read never narrows the wait: every red check still counts", async () => {
+  for (const rules of [{ stderr: "gh: HTTP 502", exit: 1 }, { stdout: "not json" }, { stdout: "[]" }]) {
+    const outcome = await waitOnRuleset(rules, { ci: "SUCCESS", eslint: "SUCCESS", review: "FAILURE" });
+    assert.equal(ciGateState(outcome), "red", JSON.stringify(rules));
+  }
 });

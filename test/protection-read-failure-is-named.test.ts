@@ -39,6 +39,7 @@ import { ghRequiredStatusCheckContexts, readRequiredStatusCheckContexts } from "
 import { chmodSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { withGhShim } from "#test/helpers/gh-shim.js";
 
 const NOW = Date.parse("2026-08-27T19:00:00Z");
 const RECENT = "2026-08-27T18:30:00.000Z";
@@ -243,18 +244,13 @@ test("W1-T2399: a gh that ANSWERS but not with JSON is unreadable-with-a-reason,
   if (ok.kind === "contexts") assert.deepEqual(ok.contexts, ["ci"]);
 });
 
-test("W1-T2399: the thin wrapper keeps the pre-existing string[] | undefined contract on all three readings", () => {
+test("W1-T2399: the thin wrapper keeps the pre-existing string[] | undefined contract on all three readings", async () => {
+  const read = (route: { stdout?: string; stderr?: string; exit?: number }) =>
+    withGhShim([{ when: "", ...route }], () => ghRequiredStatusCheckContexts("o", "r", "main"));
   // contexts -> the array, unwrapped
-  assert.deepEqual(
-    withPath(fakeGhPrinting('{"contexts":["ci","lint-plan"]}'), () => ghRequiredStatusCheckContexts("o", "r", "main")),
-    ["ci", "lint-plan"],
-  );
+  assert.deepEqual(await read({ stdout: '{"contexts":["ci","lint-plan"]}' }), ["ci", "lint-plan"]);
   // a readable NONE and an UNREADABLE read both answer undefined — the documented collapse the
   // classified form exists to let a caller avoid, asserted here so the wrapper's contract is pinned.
-  assert.equal(withPath(fakeGhPrinting('{"contexts":[]}'), () => ghRequiredStatusCheckContexts("o", "r", "main")), undefined);
-  assert.equal(
-    withPath(failingGh(), () => ghRequiredStatusCheckContexts("nope", "nope", "no-such-branch")), // W1-T4226: own failing gh
-    undefined,
-    "no gh reachable -> undefined",
-  );
+  assert.equal(await read({ stdout: '{"contexts":[]}' }), undefined);
+  assert.equal(await read({ stderr: "gh: HTTP 502", exit: 1 }), undefined, "no gh reachable -> undefined");
 });

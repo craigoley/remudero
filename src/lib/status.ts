@@ -4739,11 +4739,18 @@ function firstLine(msg: string | undefined): string {
   return line.trim().slice(0, 160);
 }
 
-export function ghRequiredStatusCheckContexts(owner: string, repo: string, branch = "main"): string[] | undefined {
-  // W1-T2399: a THIN WRAPPER over the classified read above, so every pre-existing caller keeps the exact
-  // `string[] | undefined` contract. `none` and `unreadable` both answer `undefined` here — precisely the
+/** The required-context names for a caller that only needs the list. It reads through the same async reader as the
+ *  sweep, so a branch protected only by a ruleset names its checks here too. */
+export async function ghRequiredStatusCheckContexts(
+  owner: string,
+  repo: string,
+  branch = "main",
+  readText?: (args: string[]) => Promise<string>,
+): Promise<string[] | undefined> {
+  // W1-T2399: a THIN WRAPPER over the classified read, so every pre-existing caller keeps the
+  // `string[] | undefined` answer. `none` and `unreadable` both answer `undefined` here — precisely the
   // collapse the classified form avoids, so a caller needing them apart calls that directly.
-  const read = readRequiredStatusCheckContexts(owner, repo, branch);
+  const read = await readRequiredStatusCheckContextsAsync(owner, repo, branch, readText);
   return read.kind === "contexts" ? read.contexts : undefined;
 }
 

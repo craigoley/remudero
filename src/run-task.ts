@@ -7112,7 +7112,7 @@ async function waitForCiGreen(
   // mid-wait, and a repeated read is only a repeated chance for a rate-limited or 403'd token to
   // flip an already-resolved answer under the SAME wait. Passed to EVERY poll's verdict below
   // (`ciGateFromRollup`) and to the pre-review view fed to `checkWaitStalled`, so the two never judge against a different notion of "required" mid-wait.
-  const requiredContexts = (deps.requiredContexts ?? ghRequiredStatusCheckContexts)(owner, repo);
+  const requiredContexts = await (deps.requiredContexts ?? ghRequiredStatusCheckContexts)(owner, repo);
   const readings: (RollupEntry[] | undefined)[] = [];
   let sha = "";
   for (let i = 0; ; i++) {

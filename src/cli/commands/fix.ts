@@ -3689,7 +3689,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     try {
       const rollup = await deps.readCiRollup(opts.prUrl);
       const { owner, repo } = opts.reviewBase;
-      const required = opts.requiredContexts ?? ghRequiredStatusCheckContexts(owner, repo);
+      const required = opts.requiredContexts ?? await ghRequiredStatusCheckContexts(owner, repo);
       const source = resolveCiGateRequiredSource({ owner, repo },
         { self: resolveOwnerRepo(), selfRoot: repoRoot, configRoot: opts.config.root });
       return { checksState: checksStateFromRollup(rollup, required),
@@ -6491,7 +6491,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
           : priorCiFailures === undefined || publishedHead !== roundBase.baseSha ? { declined: "not_ci_evidence" }
           : await adoptableEvidenceHead(opts.prUrl, publishedHead,
             () => (deps.readRemoteBranchHead ?? lsRemoteBranchHead)(opts.worktreePath, opts.branch),
-            opts.requiredContexts ?? ghRequiredStatusCheckContexts(opts.reviewBase.owner, opts.reviewBase.repo), deps);
+            opts.requiredContexts ?? await ghRequiredStatusCheckContexts(opts.reviewBase.owner, opts.reviewBase.repo), deps);
         if ("failures" in adoption) {
           const { failures } = adoption;
           evidenceHeadAdopted = true;
@@ -8984,7 +8984,7 @@ export async function fixCommand(
   //
   // `self` is the checkout's owner/repo, otherwise read from `origin`. A sandboxed checkout has no
   // origin remote, so a test that drives this verb end to end must be able to name the slug itself.
-  deps: { config?: Config; fetch?: GhApiFetcher; route?: ReturnType<typeof fixCommandHelpers>["routeFix"]; self?: { owner: string; repo: string }; contributorAdmission?: AdmissionObserver; taskLookup?: TaskLookupOptions; readRequiredContexts?: typeof ghRequiredStatusCheckContexts } = {},
+  deps: { config?: Config; fetch?: GhApiFetcher; route?: ReturnType<typeof fixCommandHelpers>["routeFix"]; self?: { owner: string; repo: string }; contributorAdmission?: AdmissionObserver; taskLookup?: TaskLookupOptions; readRequiredContexts?: (owner: string, repo: string) => string[] | undefined | Promise<string[] | undefined> } = {},
 
   host: FixCommandHost,
 ): Promise<number> {
@@ -9048,7 +9048,7 @@ export async function fixCommand(
   const reviewVerdictPostedAt = reviewVerdictPostedAtFromRollup(raw.statusCheckRollup);
   // W1-T103: same required-contexts gate as buildOpenPrViews — see
   // checksStateFromRollup's doc.
-  const requiredContexts = (deps.readRequiredContexts ?? ghRequiredStatusCheckContexts)(owner, repo);
+  const requiredContexts = await (deps.readRequiredContexts ?? ghRequiredStatusCheckContexts)(owner, repo);
   const checksState = checksStateFromRollup(raw.statusCheckRollup, requiredContexts);
   const ciGateSource = resolveCiGateRequiredSource({ owner, repo }, { self, selfRoot: repoRoot, configRoot: config.root });
   const ciGateRequired = readCiGateRequiredNames(ciGateSource, log);

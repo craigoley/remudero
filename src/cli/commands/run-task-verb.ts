@@ -756,7 +756,7 @@ export interface PollDeps {
   sleep?: (ms: number) => Promise<void>;
   /** W1-T3584: read the target's required contexts once per wait via {@link ghRequiredStatusCheckContexts}.
    * Unreadable or absent protection leaves `ciGateFromRollup` on its fail-closed fallback. */
-  requiredContexts?: (owner: string, repo: string) => string[] | undefined;
+  requiredContexts?: (owner: string, repo: string) => string[] | undefined | Promise<string[] | undefined>;
   externalWaitFreshness?: ExternalWaitFreshness;
   externalWaitRecycle?: () => string | undefined;
   /**
