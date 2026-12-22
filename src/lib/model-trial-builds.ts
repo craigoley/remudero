@@ -11,8 +11,8 @@
  */
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
-import { rm } from "node:fs/promises";
-import { totalmem } from "node:os";
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { homedir, tmpdir, totalmem } from "node:os";
 import { dirname, join } from "node:path";
 import { readMemoryHeadroomFraction } from "./adaptive-wip.js";
 import { systemClock, type Clock } from "./clock.js";
@@ -43,36 +43,50 @@ export function buildingTrial(taskId: string, stateDir: string, today: string, t
   return open[Math.floor(draw("build-trial/v1", taskId) * open.length)];
 }
 
+/** The operator's `.gitconfig` is hidden from a copy with the rest of their home, so its commits are named here. */
+const SEALED_IDENTITY = { GIT_AUTHOR_NAME: "remudero paired attempt", GIT_AUTHOR_EMAIL: "paired-attempt@remudero.invalid",
+  GIT_COMMITTER_NAME: "remudero paired attempt", GIT_COMMITTER_EMAIL: "paired-attempt@remudero.invalid" };
+
 /** The one host a copy may reach: to install what its own change adds. */
 const SEALED_HOSTS: readonly string[] = ["registry.npmjs.org"];
 
 /**
  * `spawn` for a sealed copy. The live build of the same task is its answer, and it is in the fleet's clone and worktrees,
- * the live worker's own transcript, the console and GitHub, some of them before any push. So a copy's shell reads nothing
- * under `hidden` but its own checkout and home, its egress is the package registry alone, and it holds no web tool and no
- * GitHub credential. The file tools are already confined to the checkout by the worker hook. The settings file belongs to
- * this one attempt. `hidden` paths are literal directories: a `/**` pattern would also hide the paths reopened inside it.
+ * the live worker's own transcript and temporary files, the console and GitHub, some of them before any push. So a copy's
+ * shell reads nothing under `hidden` but its own checkout, home and temporary directory, its egress is the package registry
+ * alone, whatever the fleet's own egress mode is, and it holds no web tool and no GitHub credential. The worker hook already confines the file tools to the checkout
+ * and TMPDIR, so that is a directory of the copy's own too, made under `scratchRoot`. The settings file belongs to this one
+ * attempt. `hidden` paths are literal directories: a `/**` pattern would also hide the paths reopened inside it.
  */
-export function sealedFromLiveBuild(spawn: typeof spawnWorker, hidden: readonly string[]): typeof spawnWorker {
+export function sealedFromLiveBuild(spawn: typeof spawnWorker, hidden: readonly string[], scratchRoot: string): typeof spawnWorker {
   return async (args) => {
     const settings = JSON.parse(readFileSync(args.settingsFile, "utf8"));
     const { network, filesystem } = settings.sandbox;
+    await mkdir(scratchRoot, { recursive: true });
+    const scratch = await mkdtemp(join(scratchRoot, "s-")); // short: the CLI binds its sandbox's sockets in here
     network.allowedDomains = SEALED_HOSTS;
     network.deniedDomains = [CONSOLE_HOST];
     filesystem.denyRead.push(...hidden);
     // Under a private instance registry spawnWorker reopens this same checkout and home itself, and refuses a caller's list.
-    if (runtimeInstanceRegistryPrivateFile() === undefined) filesystem.allowRead = [args.cwd, "~"];
+    if (runtimeInstanceRegistryPrivateFile() === undefined) filesystem.allowRead = [args.cwd, "~", scratch, dirname(dirname(process.execPath))];
     settings.permissions.deny.push("WebFetch", "WebSearch");
     writeFileSync(args.settingsFile, JSON.stringify(settings));
-    return spawn({ ...args, env: { ...args.env, GH_TOKEN: "", GITHUB_TOKEN: "", SSH_AUTH_SOCK: "" } });
+    try {
+      return await spawn({ ...args, egress: { ...args.egress, mode: "enforce" }, env: { ...args.env, ...SEALED_IDENTITY, TMPDIR: scratch, CLAUDE_CODE_TMPDIR: scratch,
+        GH_TOKEN: "", GITHUB_TOKEN: "", SSH_AUTH_SOCK: "" } });
+    } finally {
+      await rm(scratch, { recursive: true, force: true });
+    }
   };
 }
 
 /** The sealed copies' dispatcher: each copy is a repository of its own, with everything else the fleet holds hidden. */
 export function trialBuildDispatcher(options: SealedPairedAttemptOptions & { spawn: typeof spawnWorker }): PairedAttemptDispatch<string> {
-  const hidden = [options.config.root, dirname(workerHomeDir(options.config)), join(resolveInstallRoot(options.config), ".git")];
+  // The host's home holds every Claude and Codex worker's transcript, and its temporary directories what a live build leaves there.
+  const hidden = [options.config.root, dirname(workerHomeDir(options.config)), join(resolveInstallRoot(options.config), ".git"),
+    process.env.HOME ?? homedir(), tmpdir(), "/tmp"];
   return sealedPairedAttemptDispatcher({ ...options, cutTree: cutStandaloneAttemptTree, removeTree: (_repoDir, dir) => rm(dir, { recursive: true, force: true }),
-    spawn: sealedFromLiveBuild(options.spawn, [...new Set(hidden)]) });
+    spawn: sealedFromLiveBuild(options.spawn, [...new Set(hidden)], join(options.config.root, "tmp")) });
 }
 
 /** The memory available on this host now, in MiB. */

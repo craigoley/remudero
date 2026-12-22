@@ -1,8 +1,9 @@
 /** A trial with `"pairedBuilds": true` has both its models build each newly dispatched task in sealed copies that cannot read the live build. */
 import assert from "node:assert/strict";
 import { execFile, execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { promisify } from "node:util";
 
@@ -132,12 +133,30 @@ test("a sealed copy cannot read the live build of its task", async (t) => {
   fleet.git("add", "-A");
   fleet.git("commit", "--quiet", "-m", "live build");
   const live = fleet.git("rev-parse", "HEAD"), base = fleet.git("rev-parse", "origin/main");
+  // The live worker's transcript is in the store every worker's own home links to; its temporary files are in the host's.
+  const home = join(root, "operator"), transcripts = join(home, ".claude-fleet", "projects"), ownHome = join(root, "worker-home-1");
+  const transcript = join(transcripts, "live", "session.jsonl"), scratchFile = join(ownedFixtureDir(t, "live-scratch").dir, "answer.txt");
+  mkdirSync(dirname(transcript), { recursive: true });
+  mkdirSync(join(ownHome, ".claude"), { recursive: true });
+  symlinkSync(transcripts, join(ownHome, ".claude", "projects"));
+  for (const path of [transcript, scratchFile]) writeFileSync(path, "BUILT\n");
+  const answers = [join(fleet.dir, "answer.txt"), transcript, join(ownHome, ".claude", "projects", "live", "session.jsonl"), scratchFile];
+  const realHome = process.env.HOME;
+  process.env.HOME = home;
+  t.after(() => { if (realHome === undefined) delete process.env.HOME; else process.env.HOME = realHome; });
   let seen: Row = {};
   const worker = async (args: SpawnWorkerArgs): Promise<WorkerResult> => {
     const git = (...list: string[]) => execFileSync("git", ["-C", args.cwd, ...list], { encoding: "utf8" }).trim();
     seen = { settings: JSON.parse(readFileSync(args.settingsFile, "utf8")), env: args.env, cwd: args.cwd,
       live: spawnSync("git", ["-C", args.cwd, "cat-file", "-e", live]).status, refs: git("for-each-ref", "--format=%(refname) %(objectname)"),
       remotes: git("remote"), alternates: existsSync(join(args.cwd, ".git", "objects", "info", "alternates")), gitDir: git("rev-parse", "--git-common-dir") };
+    // The real guard on the file tools, with this copy's own environment.
+    const fileTool = (tool_name: string, tool_input: Row) => spawnSync("bash", [join(REPO_ROOT, "hooks", "deny-floor.sh"), "--confine-file-tools"], {
+      input: JSON.stringify({ tool_name, tool_input, cwd: args.cwd }), env: { PATH: process.env.PATH, HOME: ownHome, CLAUDE_PROJECT_DIR: args.cwd, TMPDIR: args.env!.TMPDIR } }).status;
+    seen.fileTools = { own: fileTool("Read", { file_path: join(args.cwd, "notes.txt") }), ownScratch: fileTool("Read", { file_path: join(args.env!.TMPDIR!, "x") }),
+      answers: answers.flatMap((path) => [fileTool("Read", { file_path: path }), fileTool("Grep", { pattern: "BUILT", path: dirname(path) })]) };
+    seen.egress = args.egress?.mode;
+    seen.scratchMade = existsSync(args.env!.TMPDIR!);
     writeFileSync(join(args.cwd, "notes.txt"), "BUILT\n");
     return { provider: "claude", costUsd: 0.5, text: "REPORT", blocks: [], childEnvKeys: [], servedModel: "claude-new" } as unknown as WorkerResult;
   };
@@ -152,12 +171,21 @@ test("a sealed copy cannot read the live build of its task", async (t) => {
   assert.notEqual(seen.live, 0, "the live commit is not in the copy's objects");
   assert.deepEqual([seen.refs, seen.remotes, seen.alternates, seen.gitDir], [`refs/remotes/origin/main ${base}`, "", false, ".git"]);
   const { sandbox, permissions } = seen.settings as { sandbox: { network: Record<string, string[]>; filesystem: Record<string, string[]> }; permissions: { deny: string[] } };
-  // Its shell reads nothing the fleet holds: the clone, every worktree, the live transcript and the ledger are all under these roots.
-  assert.ok([root, join(REPO_ROOT, ".git")].every((path) => sandbox.filesystem.denyRead!.includes(path)));
-  assert.deepEqual(sandbox.filesystem.allowRead, [seen.cwd, "~"]);
+  const env = seen.env as Record<string, string>, scratch = env.TMPDIR!;
+  // Its shell reads nothing the fleet, the host's home or its temporary directories hold, except what is the copy's own.
+  assert.ok([root, join(REPO_ROOT, ".git"), home, tmpdir(), "/tmp"].every((path) => sandbox.filesystem.denyRead!.includes(path)));
+  assert.deepEqual(sandbox.filesystem.allowRead, [seen.cwd, "~", scratch, dirname(dirname(process.execPath))]);
+  const under = (path: string, roots: readonly string[]) => roots.some((dir) => existsSync(dir) && `${path}/`.startsWith(`${realpathSync(dir)}/`));
+  for (const answer of answers) {
+    const real = realpathSync(answer);
+    assert.ok(under(real, sandbox.filesystem.denyRead!) && !under(real, [seen.cwd as string, ownHome, scratch]), `${answer} is hidden, and no reopened path holds it`);
+  }
+  assert.deepEqual(seen.fileTools, { own: 0, ownScratch: 0, answers: answers.flatMap(() => [2, 2]) }, "nor can a file tool open one");
+  assert.deepEqual([scratch, env.CLAUDE_CODE_TMPDIR, dirname(scratch), seen.scratchMade, existsSync(scratch)], [scratch, scratch, join(root, "tmp"), true, false]);
+  assert.equal(seen.egress, "enforce", "a copy whose egress cannot be held to the registry never starts");
   assert.deepEqual(sandbox.network.allowedDomains, ["registry.npmjs.org"]);
   assert.ok(["WebFetch", "WebSearch"].every((tool) => permissions.deny.includes(tool)));
-  assert.deepEqual(["GH_TOKEN", "GITHUB_TOKEN", "SSH_AUTH_SOCK"].map((key) => (seen.env as Record<string, string>)[key]), ["", "", ""]);
+  assert.deepEqual(["GH_TOKEN", "GITHUB_TOKEN", "SSH_AUTH_SOCK"].map((key) => env[key]), ["", "", ""]);
 
   assert.deepEqual([attempt.pushedRef, attempt.prUrl, attempt.breach, attempt.servedModel], [null, null, null, "claude-new"]);
   assert.equal(readFileSync(join(attempt.headDir!, "notes.txt"), "utf8"), "BUILT\n");
