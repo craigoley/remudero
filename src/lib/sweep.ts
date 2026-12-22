@@ -37083,7 +37083,7 @@ let lightPassReadyRefreshInFlight = false;
 export class LightPassPreReviewTiming {
   readonly phaseMs: Record<string, number> = Object.fromEntries([
     "open_pr_views", "review_eligibility", "main_tip", "compare", "ready_ledger", "ready_actions", "ready_value_gate",
-    "ready_update", "refresh_admission", "armed_ratchet_rejudge",
+    "ready_update", "refresh_admission", "armed_ratchet_rejudge", "head_contract_refresh",
   ].map((phase) => [phase, 0]));
   readonly compareReads: Array<Record<string, unknown>> = [];
   /** W1-T12530: the wall time of each open-PR views stage, so the row names the slow one. */
