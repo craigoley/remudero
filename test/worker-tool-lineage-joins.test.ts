@@ -85,3 +85,31 @@ test("test/worker-tool-lineage-joins.test.ts an ID reused in explicit provider t
   assert.equal(rows[3].turnId, rows[0].turnId);
   assert.notEqual(rows[2].turnId, rows[3].turnId);
 });
+
+test("tool error episode shadow requires continuous unique joined error evidence across isolated streams", () => {
+  const options = { provider: "cash-chat", runId: "same-run", sink: () => {} };
+  const first = createWorkerToolLineage(options);
+  const restarted = createWorkerToolLineage(options);
+  const otherProvider = createWorkerToolLineage({ ...options, provider: "cash-responses" });
+  const otherRun = createWorkerToolLineage({ ...options, runId: "other-run" });
+  for (const observer of [first, restarted, otherProvider, otherRun]) {
+    observer.observe({ type: "tool_use", id: "same-call", turnId: "t", name: "read_file" });
+  }
+  for (const observer of [otherRun, restarted, otherProvider, first]) {
+    observer.observe({ type: "tool_result", tool_use_id: "same-call", turnId: "t", is_error: true });
+  }
+  const summaries = [first, restarted, otherProvider, otherRun].map(observer => {
+    const summary = observer.finish("stream-ended");
+    assert.ok(summary);
+    return summary;
+  });
+  assert.equal(new Set(summaries.map(summary => summary.streamId)).size, 4);
+  assert.equal(summaries[0].runId, summaries[1].runId);
+  assert.notEqual(summaries[0].runId, summaries[3].runId);
+  assert.equal(summaries[2].provider, "cash-responses");
+  for (const summary of summaries) {
+    assert.deepEqual(summary.tools, [
+      { tool: "read_file", eligibleResults: 1, successes: 0, errors: 1, episodes: 0, longestEpisode: 0 },
+    ]);
+  }
+});

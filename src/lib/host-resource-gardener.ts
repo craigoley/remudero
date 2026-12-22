@@ -11,8 +11,10 @@ import { gitDirOf } from "./typecheck-buildinfo.js";
 import { landedPrUrl, prepareGardenTaskIds, recordGardenMintTimeout, releaseGardenTaskIds, type GardenTaskIdMinter, runStepsEager, runStepsSyncOnly, type GardenCheckout, type GardenCheckoutAsync, type GardenWorkspacePort } from "./gardener.js";
 import { runStepsAsync, step, type Steps } from "./git-push.js";
 import { LEDGER_FILENAME } from "./ledger-path.js";
+import type { LedgerUnionRawRead } from "./ledger-union.js";
 import { createLiveLedgerTail } from "./live-ledger-tail.js";
 import { machineShardLandingRefusal, renderMachineShard, type MachineShardSpec } from "./machine-filing.js";
+import { parseLedger } from "./retro.js";
 import { resolveRepoLayout } from "./repo-layout.js";
 
 /**
@@ -868,6 +870,8 @@ export interface IncidentHandoff {
   raw: string;
 }
 
+type EscalationRowsRead = (since: string | undefined) => Promise<Pick<LedgerUnionRawRead, "ok" | "unread" | "coldExcluded" | "rawLines">>;
+
 export interface HostResourcePorts {
   stateDir: string;
   clock?: Clock;
@@ -879,6 +883,12 @@ export interface HostResourcePorts {
   /** The `incident#…` origins with open feedback, so an incident is never handed over twice. */
   openIncidentOrigins?: () => ReadonlySet<string>;
   escalate?: (e: Escalation) => string;
+  closeIssue?: (url: string, comment: string) => void | Promise<void>;
+  /** The backup failure and close rows a corpus cut since `since` holds; it skips rotations, never a row,
+   *  because a failure row is stamped with its receipt's time and that can be days older. */
+  readBackupRows?: EscalationRowsRead;
+  /** The registry-login failure and close rows, read the same way as {@link readBackupRows}. */
+  readAcrLoginRows?: EscalationRowsRead;
   /** Every `origin:` the plan already holds. */
   planOrigins: () => readonly string[];
   /** File a plan-only task for one persistent grower; returns the PR url. */
@@ -903,11 +913,17 @@ interface FiledRecord {
   judgedAt?: string;
 }
 
+interface EscalatedEpisode {
+  ts: string;
+  escalatedAt?: string;
+  issueUrl?: string;
+}
+
 interface GardenState {
   episodes: Record<string, Episode>;
   filed: Record<string, FiledRecord>;
-  acrLogin: Record<string, { ts: string; result: "ok" | "failed"; escalatedAt?: string }>;
-  stateBackup: Record<string, { ts: string; verdict: string; escalatedAt?: string }>;
+  acrLogin: Record<string, EscalatedEpisode & { result: "ok" | "failed" }>;
+  stateBackup: Record<string, EscalatedEpisode & { verdict: string }>;
   cloneHealth: Record<string, CloneEpisode>;
   janitorPasses: Record<string, string>;
 }
@@ -943,6 +959,10 @@ function readState(stateDir: string): GardenState {
     void error;
     return empty;
   }
+}
+
+function saveState(stateDir: string, state: GardenState): void {
+  writeAtomic(hostResourceStatePath(stateDir), JSON.stringify(state, null, 2) + "\n");
 }
 
 /** The origin a filed consumer task carries, and the one the gardener looks for in the plan. */
@@ -1161,12 +1181,12 @@ export interface PassResult {
   findings: Finding[];
 }
 
-/** One pass: sample new beats, evaluate every host, act once per episode. */
+/** Synchronous pass retaining the receipt observation and escalation behavior of existing callers. */
 export function runHostResourcePass(ports: HostResourcePorts): PassResult {
-  return runStepsSyncOnly(hostResourcePassSteps(ports));
+  return runStepsSyncOnly(hostResourcePassSteps(ports, false));
 }
 
-/** {@link runHostResourcePass} with heartbeat reads and filing awaited, for the daemon's async ports. */
+/** Daemon pass with heartbeat reads, issue closes and filing awaited. */
 export function runHostResourcePassAsync(ports: HostResourcePorts): Promise<PassResult> {
   return runStepsAsync(hostResourcePassSteps(ports));
 }
@@ -1193,7 +1213,84 @@ function recoverJanitorPasses(stateDir: string, passes: Map<string, string>, now
   }
 }
 
-function* hostResourcePassSteps(ports: HostResourcePorts): Steps<PassResult> {
+/** The registry a heartbeat that names none logs in to, as deploy/acr-login.sh has it. */
+const DEFAULT_ACR_REGISTRY = "synthwatcholey0620";
+
+export const BACKUP_FAILED_STEP = `${HOST_RESOURCE}.state_backup_failed`;
+export const BACKUP_CLEARED_STEP = `${HOST_RESOURCE}.state_backup_cleared`;
+export const BACKUP_CLEAR_FAILED_STEP = `${HOST_RESOURCE}.state_backup_clear_failed`;
+
+export const ACR_LOGIN_FAILED_STEP = `${HOST_RESOURCE}.acr_login_failed`;
+export const ACR_LOGIN_CLEARED_STEP = `${HOST_RESOURCE}.acr_login_cleared`;
+export const ACR_LOGIN_CLEAR_FAILED_STEP = `${HOST_RESOURCE}.acr_login_clear_failed`;
+
+/** One alarm whose recovery closes the issue it raised: its ledger steps, the read of their rows, and the log of each
+ *  outcome under its own constant, because the step censuses read a step name only where it is logged. */
+interface RecoverableAlarm {
+  steps: { failed: string; cleared: string; clearFailed: string };
+  readAlarmRows?: EscalationRowsRead;
+  logCleared: (extra: Record<string, unknown>) => void;
+  logClearFailed: (extra: Record<string, unknown>) => void;
+}
+
+function acrLoginAlarm(ports: HostResourcePorts): RecoverableAlarm {
+  return {
+    steps: { failed: ACR_LOGIN_FAILED_STEP, cleared: ACR_LOGIN_CLEARED_STEP, clearFailed: ACR_LOGIN_CLEAR_FAILED_STEP },
+    readAlarmRows: ports.readAcrLoginRows,
+    logCleared: (extra) => ports.log(ACR_LOGIN_CLEARED_STEP, extra),
+    logClearFailed: (extra) => ports.log(ACR_LOGIN_CLEAR_FAILED_STEP, extra),
+  };
+}
+
+function backupAlarm(ports: HostResourcePorts): RecoverableAlarm {
+  return {
+    steps: { failed: BACKUP_FAILED_STEP, cleared: BACKUP_CLEARED_STEP, clearFailed: BACKUP_CLEAR_FAILED_STEP },
+    readAlarmRows: ports.readBackupRows,
+    logCleared: (extra) => ports.log(BACKUP_CLEARED_STEP, extra),
+    logClearFailed: (extra) => ports.log(BACKUP_CLEAR_FAILED_STEP, extra),
+  };
+}
+
+/** Closes the issue `episode` escalated to. True only when the close is ledgered, now or by an earlier pass. */
+function* closeRecoveredAlarm(
+  ports: HostResourcePorts, alarm: RecoverableAlarm, host: string, observed: Record<string, unknown>, episode: EscalatedEpisode, comment: string,
+): Steps<boolean> {
+  const evidence = { host, ...observed, escalated_at: episode.escalatedAt };
+  const { closeIssue: close } = ports;
+  const { readAlarmRows } = alarm;
+  if (!close || !readAlarmRows) {
+    alarm.logClearFailed({ ...evidence, reason: "close_unavailable" });
+    return false;
+  }
+
+  const history = yield* step(() => readAlarmRows(episode.escalatedAt));
+  if (!history.ok || history.coldExcluded) {
+    alarm.logClearFailed({ ...evidence, reason: "ledger_unreadable", unread: history.unread, cold_excluded: history.coldExcluded });
+    return false;
+  }
+  const rows = parseLedger(history.rawLines.join("\n")).filter((row) => row.host === host);
+  // An episode saved before its URL was kept names its issue only on the failure row.
+  const issueUrl: unknown = episode.issueUrl ?? rows.findLast((row) => row.step === alarm.steps.failed)?.issue_url;
+  if (typeof issueUrl !== "string" || !issueUrl.trim()) {
+    alarm.logClearFailed({ ...evidence, reason: "issue_url_unavailable" });
+    return false;
+  }
+  // A close row can survive a stop before the state file records the reset.
+  const lastAttempt = rows.findLast((row) => row.escalated_at === episode.escalatedAt &&
+    row.issue_url === issueUrl && (row.step === alarm.steps.cleared || row.step === alarm.steps.clearFailed));
+  if (lastAttempt?.step === alarm.steps.cleared) return true;
+
+  try {
+    yield* step(() => close(issueUrl, comment));
+  } catch (error) {
+    alarm.logClearFailed({ ...evidence, issue_url: issueUrl, reason: "close_failed", error: String((error as Error)?.message ?? error) });
+    return false;
+  }
+  alarm.logCleared({ ...evidence, issue_url: issueUrl });
+  return true;
+}
+
+function* hostResourcePassSteps(ports: HostResourcePorts, closeRecovered = true): Steps<PassResult> {
   const clock = ports.clock ?? systemClock;
   if (existsSync(hostResourceOffPath(ports.stateDir))) return { ran: false, appended: 0, findings: [] };
   const nowMs = clock.now();
@@ -1210,15 +1307,24 @@ function* hostResourcePassSteps(ports: HostResourcePorts): Steps<PassResult> {
     const currentRefresh = !episode || refreshMs > previousMs || (refreshMs === previousMs && (result === "ok" || episode.result === result));
     if ((result === "failed" || result === "ok") && ts && Number.isFinite(refreshMs) && currentRefresh) {
       if (result === "ok") {
-        if (episode?.escalatedAt) ports.log(`${HOST_RESOURCE}.acr_login_recovered`, { host: beat.host, ts });
-        state.acrLogin[beat.host] = { ts, result };
+        const registry = payload["acr_login_registry"] || DEFAULT_ACR_REGISTRY;
+        const canReset = episode?.escalatedAt === undefined || !closeRecovered || (refreshMs > previousMs &&
+          (yield* closeRecoveredAlarm(ports, acrLoginAlarm(ports), beat.host, { acr_login_ts: ts, registry }, episode,
+            `Host ${beat.host} refreshed its registry login at ${ts} for ${registry}. Reopen this issue if the login fails again.`)));
+        if (canReset) {
+          state.acrLogin[beat.host] = { ts, result };
+          if (episode?.escalatedAt) {
+            if (closeRecovered) saveState(ports.stateDir, state);
+            ports.log(`${HOST_RESOURCE}.acr_login_recovered`, { host: beat.host, ts });
+          }
+        }
       } else {
         const current = (state.acrLogin[beat.host] ??= { ts, result });
         current.ts = ts;
         current.result = result;
         if (!current.escalatedAt && ports.escalate) {
           const reason = payload["acr_login_reason"] || "registry refresh failed without a reason";
-          const command = `az login && az acr login -n ${payload["acr_login_registry"] || "synthwatcholey0620"}`;
+          const command = `az login && az acr login -n ${payload["acr_login_registry"] || DEFAULT_ACR_REGISTRY}`;
           const issueUrl = ports.escalate({
             class: "MANUAL",
             taskId: `host-acr-login-${beat.host}`,
@@ -1229,7 +1335,8 @@ function* hostResourcePassSteps(ports: HostResourcePorts): Steps<PassResult> {
             headDedup: "independent",
           });
           current.escalatedAt = clock.iso();
-          ports.log(`${HOST_RESOURCE}.acr_login_failed`, { host: beat.host, ts, reason, issue_url: issueUrl });
+          current.issueUrl = issueUrl;
+          ports.log(ACR_LOGIN_FAILED_STEP, { host: beat.host, ts, reason, issue_url: issueUrl });
         }
       }
     }
@@ -1239,8 +1346,20 @@ function* hostResourcePassSteps(ports: HostResourcePorts): Steps<PassResult> {
     const backupMs = Date.parse(backupTs ?? "");
     if (backupTs && Number.isFinite(backupMs) && (!backupEpisode || backupMs >= Date.parse(backupEpisode.ts))) {
       if (backupVerdict === "ok") {
-        if (backupEpisode?.escalatedAt) ports.log(`${HOST_RESOURCE}.state_backup_recovered`, { host: beat.host, ts: backupTs });
-        state.stateBackup[beat.host] = { ts: backupTs, verdict: backupVerdict };
+        const receipt = { ts: backupTs, verdict: backupVerdict };
+        if (backupEpisode?.escalatedAt) {
+          const offhost = payload["backup_offhost"] || "unknown";
+          const canReset = !closeRecovered || (backupMs > Date.parse(backupEpisode.ts) &&
+            (yield* closeRecoveredAlarm(ports, backupAlarm(ports), beat.host, { backup_ts: backupTs, offhost }, backupEpisode,
+              `Host ${beat.host} has a verified nightly backup receipt from ${backupTs}. Off-host result: ${offhost}. Reopen this issue if the nightly backup fails again.`)));
+          if (canReset) {
+            state.stateBackup[beat.host] = receipt;
+            if (closeRecovered) saveState(ports.stateDir, state);
+            ports.log(`${HOST_RESOURCE}.state_backup_recovered`, { host: beat.host, ts: backupTs });
+          }
+        } else {
+          state.stateBackup[beat.host] = receipt;
+        }
       } else if (backupVerdict?.startsWith("FAILED") || backupVerdict?.startsWith("STALE")) {
         const current = (state.stateBackup[beat.host] ??= { ts: backupTs, verdict: backupVerdict });
         current.ts = backupTs;
@@ -1256,7 +1375,8 @@ function* hostResourcePassSteps(ports: HostResourcePorts): Steps<PassResult> {
             headDedup: "independent",
           });
           current.escalatedAt = clock.iso();
-          ports.log(`${HOST_RESOURCE}.state_backup_failed`, { host: beat.host, ts: backupTs, verdict: backupVerdict, offhost: payload["backup_offhost"], issue_url: issueUrl });
+          current.issueUrl = issueUrl;
+          ports.log(BACKUP_FAILED_STEP, { host: beat.host, ts: backupTs, verdict: backupVerdict, offhost: payload["backup_offhost"], issue_url: issueUrl });
         }
       }
     }
@@ -1429,7 +1549,7 @@ function* hostResourcePassSteps(ports: HostResourcePorts): Steps<PassResult> {
     }
   } finally {
     state.janitorPasses = Object.fromEntries(janitorPasses);
-    writeAtomic(hostResourceStatePath(ports.stateDir), JSON.stringify(state, null, 2) + "\n");
+    saveState(ports.stateDir, state);
   }
   if (appended.length) ports.log(`${HOST_RESOURCE}.pass`, { hosts: new Set(all.map((s) => s.host)).size, falling: findings.length, escalated: findings.filter((f) => f.tier === "escalate").length });
   return { ran: true, appended: appended.length, findings };

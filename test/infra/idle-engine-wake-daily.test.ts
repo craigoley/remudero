@@ -1,30 +1,25 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
+import { gzipSync } from "node:zlib";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
+import { PARK_ALERT_READ_MINUTES } from "#src/lib/daemon.js";
 import { ghShim } from "#test/helpers/gh-shim.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 const BASE = "a".repeat(40);
-const HEAD = "b".repeat(40);
 const SINCE = "2026-11-23T12:00:00.000Z";
 const START = Date.parse(SINCE) / 1000;
 const DAY = 86_400;
 type Row = Record<string, unknown>;
 
-/** One engine wake that booted at `at` and went back to quiet mode 70 s later without work. */
-function emptyWake(at: number): Row[] {
-  const row = (offset: number, step: string) => ({ ts: new Date((at + offset) * 1000).toISOString(), step });
-  return [{ ...row(-1, "daemon.idle_starved.engine_wake"), reason: "engine_revision_changed" }, row(0, "daemon.boot"), row(70, "daemon.idle_starved.enter")];
-}
-
-function probe(t: TestContext, history: Row[]) {
-  const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}idle-engine-day-`));
+function probe(t: TestContext) {
+  const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}idle-probe-`));
   t.after(() => rmSync(root, { recursive: true, force: true }));
-  const github = ghShim([{ when: "api", stdoutEnv: "FIXTURE_BOARD" }]);
+  const github = ghShim([{ when: "/pulls?", stdoutEnv: "FIXTURE_BOARD" }, { when: "/actions/runs?", stdoutEnv: "FIXTURE_RUNS" }, { when: "/alerts?", stdoutEnv: "FIXTURE_ALERTS" }]);
   t.after(() => rmSync(github.dir, { recursive: true, force: true }));
   const state = join(root, "state");
   const stubs = join(root, "stubs");
@@ -32,21 +27,25 @@ function probe(t: TestContext, history: Row[]) {
   mkdirSync(stubs);
   const ledger = join(state, "ledger.ndjson");
   const marker = join(state, "idle-starved.marker");
-  writeFileSync(ledger, history.map((r) => JSON.stringify(r) + "\n").join(""));
+  writeFileSync(ledger, "");
   writeFileSync(marker, SINCE);
-  writeFileSync(join(stubs, "git"), '#!/bin/sh\ncase "$*" in *rev-parse*) printf "%s\\n" "$FIXTURE_ENGINE";; *ls-remote*) printf "%s\\trefs/heads/main\\n" "$FIXTURE_TARGET";; *) exit 2;; esac\n', { mode: 0o755 });
+  writeFileSync(join(stubs, "git"), '#!/bin/sh\nprintf "%s\\n" "$*" >> "$FIXTURE_GIT_CALLS"\ncase "$*" in *ls-remote*) printf "%s\\trefs/heads/main\\n" "$FIXTURE_TARGET";; *) exit 2;; esac\n', { mode: 0o755 });
   writeFileSync(join(stubs, "date"), '#!/bin/sh\ncase "$*" in +%s) printf "%s\\n" "$FIXTURE_NOW";; *) printf "%s\\n" "$FIXTURE_ISO";; esac\n', { mode: 0o755 });
   const ambient = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(GH_APP_|GH_TOKEN$|GITHUB_TOKEN$|RMD_)/.test(key)));
   return {
-    last: (): Row => JSON.parse(readFileSync(ledger, "utf8").trim().split("\n").at(-1)!),
-    run: (elapsed: number, board = "[]") => {
+    state, ledger, marker,
+    rows: (): Row[] => readFileSync(ledger, "utf8").split("\n").filter(Boolean).map((line): Row => JSON.parse(line)),
+    ghCalls: () => github.calls(),
+    gitCalls: () => existsSync(join(root, "git-calls")) ? readFileSync(join(root, "git-calls"), "utf8") : "",
+    run: (elapsed: number, opts: { mode?: string; board?: string; target?: string; runs?: string; alerts?: string } = {}) => {
       const now = START + elapsed;
-      const result = spawnSync("bash", [join(REPO_ROOT, "deploy", "idle-starved-probe.sh"), "fake/arcade", root, BASE, state, SINCE, marker, root, "pr-board", BASE], {
+      const result = spawnSync("bash", [join(REPO_ROOT, "deploy", "idle-starved-probe.sh"), "fake/arcade", root, BASE, state, SINCE, marker, root, opts.mode ?? "full"], {
         encoding: "utf8", timeout: 10_000,
         env: {
           ...ambient, PATH: `${stubs}:${github.dir}:${process.env.PATH ?? ""}`, GH_TOKEN: "fixture",
-          FIXTURE_NOW: String(now), FIXTURE_ISO: new Date(now * 1000).toISOString(),
-          FIXTURE_ENGINE: HEAD, FIXTURE_TARGET: BASE, FIXTURE_BOARD: board,
+          FIXTURE_NOW: String(now), FIXTURE_ISO: new Date(now * 1000).toISOString(), FIXTURE_GIT_CALLS: join(root, "git-calls"),
+          FIXTURE_TARGET: opts.target ?? BASE, FIXTURE_BOARD: opts.board ?? "[]",
+          FIXTURE_RUNS: opts.runs ?? '{"workflow_runs":[]}', FIXTURE_ALERTS: opts.alerts ?? "[]",
         },
       });
       assert.equal(result.signal, null, result.stderr);
@@ -55,33 +54,103 @@ function probe(t: TestContext, history: Row[]) {
   };
 }
 
-test("W1-T14550: an engine change inside a day of the last boot defers", (t) => {
-  const p = probe(t, emptyWake(START - 1000));
-  // The learned back-off (70 s) has long passed; only the day keeps the daemon quiet.
-  for (const elapsed of [0, 3_600, DAY - 1000 - 1]) {
-    const result = p.run(elapsed);
+test("W1-T17909: a parked daemon stays parked for a day whatever core merges, then wakes once for upkeep", (t) => {
+  const p = probe(t);
+  for (const elapsed of [0, 3_600, DAY - 1]) for (const mode of ["pr-board", "full"]) {
+    const result = p.run(elapsed, { mode });
     assert.equal(result.status, 0, result.stderr);
-    assert.equal(p.last().step, "daemon.idle_starved.engine_deferred");
+  }
+  assert.doesNotMatch(p.gitCalls(), /rev-parse/, "the probe never asks which engine revision is installed");
+  assert.match(p.gitCalls(), /ls-remote/, "positive control: the full probe did ask about the target's main");
+  assert.deepEqual(p.rows(), []);
+  const wake = p.run(DAY, { mode: "pr-board" });
+  assert.equal(wake.status, 10, wake.stderr);
+  assert.equal(p.rows().length, 1);
+  assert.equal(p.rows()[0]!.step, "daemon.idle_starved.upkeep_wake");
+  assert.equal(p.rows()[0]!.idle_since, SINCE);
+});
+
+test("W1-T17909: work for the parked daemon still wakes it at once", (t) => {
+  for (const kind of ["board", "main", "release", "kick", "inbox", "restart", "approval-job", "uncertain"]) {
+    const p = probe(t);
+    assert.equal(p.run(1).status, 0, `${kind}: nothing yet`);
+    if (kind === "release") writeFileSync(p.ledger, `${JSON.stringify({ ts: SINCE, step: "ratify.approved" })}\n`);
+    if (kind === "kick") writeFileSync(join(p.state, "KICK_REQUESTED-task"), "{}");
+    if (kind === "inbox") writeFileSync(join(p.state, "inbox-proposals.json"), "{}");
+    if (kind === "restart") writeFileSync(join(p.state, "RESTART_REQUESTED"), "{}");
+    if (kind === "approval-job") {
+      mkdirSync(join(p.state, "approval-jobs"));
+      writeFileSync(join(p.state, "approval-jobs", `${"d".repeat(64)}.json`), "{}");
+    }
+    const wake = p.run(2, {
+      mode: kind === "main" || kind === "release" ? "full" : "pr-board",
+      board: kind === "board" ? '[{"number":1}]' : kind === "uncertain" ? "bad json" : "[]",
+      target: kind === "main" ? "c".repeat(40) : BASE,
+    });
+    assert.equal(wake.status, kind === "uncertain" ? 2 : 10, `${kind}: ${wake.stderr}`);
   }
 });
 
-test("W1-T14550: an engine change a day after the last boot wakes", (t) => {
-  const p = probe(t, emptyWake(START - 1000));
-  assert.equal(p.run(0).status, 0);
-  // One second short of the day still defers; the wake comes at the day, not at the learned 70 s.
-  assert.equal(p.run(DAY - 1000 - 1).status, 0);
-  assert.equal(p.last().step, "daemon.idle_starved.engine_deferred");
-  const wake = p.run(DAY - 1000);
-  assert.equal(wake.status, 10, wake.stderr);
-  assert.equal(p.last().step, "daemon.idle_starved.engine_wake");
-  assert.equal(p.last().reason, "engine_revision_changed");
+test("W1-T17909: a restart request older than the park does not wake it", (t) => {
+  const p = probe(t);
+  const request = join(p.state, "RESTART_REQUESTED");
+  writeFileSync(request, "{}");
+  const before = new Date(Date.now() - 3_600_000);
+  utimesSync(request, before, before);
+  assert.equal(p.run(1).status, 0);
 });
 
-test("W1-T14550: an open PR wakes inside the engine day", (t) => {
-  const p = probe(t, emptyWake(START - 1000));
-  assert.equal(p.run(0).status, 0);
-  // An hour in, past the learned back-off: the engine change stays deferred, and the open PR is the wake.
-  const wake = p.run(3_600, '[{"number":125}]');
-  assert.equal(wake.status, 10, wake.stderr);
-  assert.equal(p.last().step, "daemon.idle_starved.engine_deferred");
+test("W1-T17909: a release written to a file rotated since parking wakes it, and an archive older than the park is not opened", (t) => {
+  const release = `${JSON.stringify({ ts: SINCE, step: "ratify.approved" })}\n`;
+  const p = probe(t);
+  const archive = join(p.state, "ledger.older.ndjson");
+  writeFileSync(archive, release);
+  const before = new Date(Date.now() - 3_600_000);
+  utimesSync(archive, before, before);
+  assert.equal(p.run(1).status, 0);
+  writeFileSync(join(p.state, "ledger.rotated.ndjson.gz"), gzipSync(release));
+  assert.equal(p.run(1).status, 10);
+});
+
+test("W1-T17910: a red main or a new security alert after the park wakes it, an older one does not", (t) => {
+  const before = "2026-11-23T11:59:59Z", after = "2026-11-23T12:00:01Z", long = "2026-11-23T11:30:00Z";
+  const p = probe(t);
+  const runs = (at: string) => JSON.stringify({ total_count: 1, workflow_runs: [{ updated_at: at }] });
+  const alerts = (at: string) => JSON.stringify([{ created_at: at }]);
+  assert.equal(p.run(60, { runs: runs(before), alerts: alerts(long) }).status, 0);
+  assert.equal(p.run(60, { mode: "pr-board", runs: runs(after) }).status, 10);
+  assert.equal(p.run(60, { mode: "full", alerts: alerts(after) }).status, 10);
+  // Parking accepts an alert read of this age, so an alert from just after such a read still wakes it.
+  const unread = new Date(Date.parse(before) - PARK_ALERT_READ_MINUTES * 60_000).toISOString().replace(".000Z", "Z");
+  assert.equal(p.run(60, { mode: "full", alerts: alerts(unread) }).status, 10);
+  const calls = p.ghCalls().join("\n");
+  for (const source of ["dependabot", "code-scanning", "secret-scanning"]) assert.match(calls, new RegExp(`${source}/alerts\\?state=open&sort=created&direction=desc`));
+});
+
+test("W1-T17910: an alert or run read the repository refuses is no wake", (t) => {
+  const p = probe(t);
+  assert.equal(p.run(60, { runs: '{"message":"Not Found"}', alerts: '{"message":"Dependabot alerts are disabled"}' }).status, 0);
+});
+
+test("W1-T17910: the local look reads no network and tells a pull request event from a check event", (t) => {
+  const p = probe(t);
+  const event = join(p.state, "SWEEP_WAKE_REQUESTED");
+  const deliver = (name: string, atMs: number) => {
+    writeFileSync(event, JSON.stringify({ deliveryId: name, event: name, action: "completed" }));
+    utimesSync(event, atMs / 1000, atMs / 1000);
+  };
+  const local = () => p.run(60, { mode: "local" }).status;
+  assert.equal(local(), 0, "nothing arrived");
+  const now = Date.now();
+  deliver("pull_request", now - 3_600_000);
+  assert.equal(local(), 0, "an event older than the park was the daemon's own");
+  deliver("check_run", now + 1_000);
+  assert.equal(local(), 0, "the regular reads judge a finished check");
+  deliver("pull_request", now + 2_000);
+  assert.equal(local(), 20, "a pull request event needs a look at GitHub");
+  assert.equal(local(), 0, "one look per event");
+  deliver("issue_comment", now + 3_000);
+  assert.equal(local(), 10, "an operator's answer is work by itself");
+  assert.deepEqual(p.ghCalls(), []);
+  assert.equal(p.gitCalls(), "");
 });

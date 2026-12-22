@@ -6,13 +6,13 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { daemonDrainedQueueDeps } from "#src/cli/commands/daemon.js";
 import { fixedClock } from "#src/lib/clock.js";
-import { runDaemon, type DaemonDeps } from "#src/lib/daemon.js";
+import { runDaemon, type DaemonDeps, type DaemonOpts } from "#src/lib/daemon.js";
 import { appendLedger } from "#src/lib/ledger.js";
 import { ratifyCliGateway } from "#src/lib/panel-graph.js";
 import { loadPlan } from "#src/lib/plan.js";
 import { ProductIntentStore } from "#src/lib/product-intent-store.js";
 import {
-  DRAINED_QUEUE_IDLE_WINDOW_MS, PRODUCT_STEER_REFERENCE_PREFIX, drainedQueueBrief, drainedQueuePlanner, findRegisteredProduct,
+  DRAINED_QUEUE_FAILED_RETRY_MS, DRAINED_QUEUE_IDLE_WINDOW_MS, PRODUCT_STEER_REFERENCE_PREFIX, drainedQueueBrief, drainedQueuePlanner, findRegisteredProduct,
   planExpandSpawn, type DrainedQueue, type DrainedQueuePlannerOptions,
 } from "#src/lib/product-plan-operation.js";
 import { hostIndependentDaemonDeps } from "#test/helpers/daemon-host-pins.js";
@@ -91,7 +91,7 @@ function plan(root: string) {
 }
 
 /** The real daemon loop over a plan whose one task is merged, for `ticks` idle polls. */
-async function drain(root: string, extra: Partial<DaemonDeps>, ticks = 1) {
+async function drain(root: string, extra: Partial<DaemonDeps>, ticks = 1, opts: DaemonOpts = {}) {
   const rows: Array<Record<string, unknown>> = [];
   let slept = 0;
   const summary = await runDaemon(plan(root), {
@@ -106,9 +106,13 @@ async function drain(root: string, extra: Partial<DaemonDeps>, ticks = 1) {
     sleep: async () => { slept++; },
     log: (step, fields) => { if (step === "product_plan.drained_queue") rows.push(fields ?? {}); },
     ...extra,
-  });
+  }, opts);
   return { summary, rows };
 }
+
+/** The hand-off's own row for a plan child that ended. */
+const exited = (ledgerPath: string, operationId: string, code: number) =>
+  appendLedger(ledgerPath, { run_id: "r", task_id: `product-plan:${operationId}`, step: "ratify.cli_exited", code });
 
 const settle = () => new Promise<void>((resolve) => setImmediate(resolve));
 
@@ -170,7 +174,7 @@ test("W1-T15897: a finished run re-arms only after a merged task or a steer, and
   const planner = drainedQueuePlanner({
     repository, stateDir: join(f.root, "state"), checkout: f.checkout, ledgerPath: f.ledgerPath, clock: { ...fixedClock(0), now: () => nowMs, iso: () => new Date(nowMs).toISOString() },
     findProduct: () => ({ state: "unregistered" }), proposeProduct: async () => { throw new Error("not a product"); },
-    gateway: {}, expand: { async productPlan(call) { started.push(call.operationId); return { outcome: "queued" }; } }, isAlive: () => false,
+    gateway: {}, expand: { async productPlan(call) { started.push(call.operationId); exited(f.ledgerPath, call.operationId, 0); return { outcome: "queued" }; } },
   });
   const more: DrainedQueue = { ...open, merged: [...open.merged, { id: "WRECK-T2", title: "Second" }] };
   assert.equal((await planner(open)).outcome, "started");
@@ -197,7 +201,7 @@ test("W1-T15897: a child that is gone or has exited is no longer in flight", asy
   const row = (step: string, extra: Record<string, unknown> = {}) => appendLedger(f.ledgerPath, { run_id: "r", task_id: taskIds[0]!, step, ...extra });
   row("ratify.cli_started", { pid: process.pid });
   assert.equal((await drainedQueuePlanner(options)(open)).outcome, "in_flight", "this process id is alive");
-  row("ratify.cli_exited", { code: 1 });
+  row("ratify.cli_exited", { code: 0 });
   assert.equal((await drainedQueuePlanner(options)(open)).reason, "awaits_merged_task_or_steer");
   const unread = join(f.root, "unlistable");
   writeFileSync(unread, "");
@@ -306,9 +310,8 @@ test("W1-T15897: an unknown PR board, a held fleet or a failing planner starts n
     return { instance: "i", route: "plan-expand" as const, outcome: "refused" as const, reason: queue.admissionHold() ?? "free", hold: false };
   };
   await drain(f.root, { drainedQueuePlan: spy, confirmedOpenPrCount: () => undefined });
-  await drain(f.root, { drainedQueuePlan: spy, confirmedOpenPrCount: () => 1 });
   await drain(f.root, { drainedQueuePlan: spy, isCreditIndeterminate: () => true });
-  assert.equal(asked.length, 0, "an unknown or open PR board, or unknown merge credit, is not a drained queue");
+  assert.equal(asked.length, 0, "an unknown PR board, or unknown merge credit, is not a drained queue");
   const held = await drain(f.root, { drainedQueuePlan: spy, workerAdmissionHold: () => ({ control: "PAUSE", detail: "operator" }) });
   assert.match(String(held.rows[0]!.reason), /fleet PAUSE hold: operator/);
   const free = await drain(f.root, { drainedQueuePlan: spy });
@@ -326,4 +329,60 @@ test("W1-T15897: the daemon wiring plans from its own root and configured operat
   assert.deepEqual(report, { instance: "craigoley/wreckterra", route: "product", outcome: "refused", reason: "test_hold", hold: true });
   assert.equal(existsSync(join(f.root, "state", "drained-queue-plan.craigoley.wreckterra.json")), false);
   assert.equal(f.spawned.length, 0);
+});
+
+test("W1-T17979: a product plans its next tasks while its pull requests are still open", async (t) => {
+  const f = fixture(t);
+  const open = { confirmedOpenPrCount: () => 2, openPrTitles: () => ["#127 plan: a world drive", "#130 feat: a live check"] };
+  const { rows } = await drain(f.root, { ...f.wire(), ...open });
+  assert.equal(f.spawned.length, 1, "a pull request that waits does not stop the next plan");
+  assert.match(f.spawned[0]![2]!, /Open pull requests, already in progress\. Do not repeat this work[^\n]*\n- #127 plan: a world drive\n- #130 feat: a live check/);
+  assert.deepEqual([rows[0]!.outcome, rows[0]!.dispatchable, rows[0]!.open_prs], ["started", 0, 2]);
+});
+
+test("W1-T17979 invariant: a product with a task left to start plans nothing", async (t) => {
+  const f = fixture(t);
+  const asked: DrainedQueue[] = [];
+  const spy = async (queue: DrainedQueue) => { asked.push(queue); return { instance: "i", outcome: "refused" as const, reason: "asked", hold: false }; };
+  const waiting = { drainedQueuePlan: spy, refreshMerged: () => () => false, confirmedOpenPrCount: () => 1 };
+  await drain(f.root, { ...waiting, workerAdmissionHold: () => ({ control: "PAUSE", detail: "operator" }) });
+  assert.equal(asked.length, 0, "the task that waits for a place is the next work");
+  await drain(f.root, { ...waiting, isOpenPr: () => 9 });
+  assert.equal(asked.length, 1, "a task whose pull request is open is no longer waiting to start");
+});
+
+test("W1-T17979: open pull requests that already hold builds back hold the plan too", async (t) => {
+  const f = fixture(t);
+  const holds: Array<string | undefined> = [];
+  const spy = async (queue: DrainedQueue) => { holds.push(queue.admissionHold()); return { instance: "i", outcome: "refused" as const, reason: "asked", hold: false }; };
+  for (const count of [10, 11]) {
+    await drain(f.root, { drainedQueuePlan: spy, confirmedOpenPrCount: () => count, boardOpenPrCount: () => count }, 1,
+      { buildBackoff: { startOpenPrs: 10, stopOpenPrs: 50, curveExponent: 1 } });
+  }
+  assert.deepEqual(holds, [undefined, "open_prs_hold_builds"]);
+});
+
+test("W1-T17979: a plan run that failed is tried again after the window, then once a day", async (t) => {
+  const f = fixture(t);
+  let nowMs = Date.parse("2026-12-09T00:00:00.000Z");
+  let code = 1;
+  let started = 0;
+  const planner = () => drainedQueuePlanner({
+    repository, stateDir: join(f.root, "state"), checkout: f.checkout, ledgerPath: f.ledgerPath, clock: { ...fixedClock(0), now: () => nowMs, iso: () => new Date(nowMs).toISOString() },
+    findProduct: () => ({ state: "unregistered" }), proposeProduct: async () => { throw new Error("not a product"); },
+    gateway: {}, expand: { async productPlan(call) { started++; exited(f.ledgerPath, call.operationId, code); return { outcome: "queued" }; } },
+  });
+  const ask = async () => { const { outcome, reason, hold } = await planner()(open); return [outcome, reason, hold]; };
+  assert.deepEqual(await ask(), ["started", "queue_drained", true]);
+  assert.deepEqual(await ask(), ["refused", "idle_window", true]);
+  nowMs += DRAINED_QUEUE_IDLE_WINDOW_MS;
+  assert.deepEqual(await ask(), ["started", "queue_drained", true], "nothing merged, but the first run gave no answer");
+  nowMs += DRAINED_QUEUE_IDLE_WINDOW_MS;
+  assert.deepEqual(await ask(), ["refused", "plan_run_failed_again", false], "an idle daemon may park until the daily retry");
+  nowMs += DRAINED_QUEUE_FAILED_RETRY_MS;
+  code = 0;
+  assert.deepEqual(await ask(), ["started", "queue_drained", true]);
+  nowMs += DRAINED_QUEUE_FAILED_RETRY_MS;
+  assert.deepEqual(await ask(), ["refused", "awaits_merged_task_or_steer", false], "an answer, even an empty one, is not asked for again");
+  assert.equal(started, 3);
 });

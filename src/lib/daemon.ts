@@ -178,6 +178,7 @@ import { PLAN_TASK_MOVE_ACTION, planTaskMoveTickPhase, runPlanTaskMoveTick, type
 import {
   adoptChildWork,
   installedDetachedWorkHost,
+  childWorkCount,
   childWorkLeftRunning,
   detachSweepAction,
   detachedActionInFlight,
@@ -191,6 +192,7 @@ import {
   inFlightReviewCount,
   inboxDraftBatchesInFlight,
   inFlightReviewRunsNow,
+  lightPassActionLengthsMs,
   installReviewLaneTransition,
   runningReviewLaneIds,
   restartDrainInventory,
@@ -211,7 +213,7 @@ import { checkDispatchGovernors, checkNewBuildReservation, governorDeferPayload,
 import type { DrainedQueue, DrainedQueueReport } from "./product-plan-operation.js";
 import { assertRunnable, readTaskPrecondition, PlanError, TaskAdmissionError, type MergedResolver, type Plan, type Task, type TaskInputAnswer } from "./plan.js";
 import { composeSecondaryPlan, compositionHoldEdge, type CompositionHold, type CompositionRecordFailure } from "./task-lookup.js";
-import { resolveReleases, closedUnmergedRunBranchRefs, type DispatchFilterReason, type ReleaseResolution } from "./drain.js";
+import { resolveReleases, closedUnmergedRunBranchRefs, taskTargetsRepo, type DispatchFilterReason, type ReleaseResolution } from "./drain.js";
 import { createOpenPrBuildBackoffLogger, type OpenPrBuildBackoffPolicy } from "./open-pr-build-backoff.js";
 import { laneBudgetBackoff } from "./drain.js";
 import { readLedgerUnionMemoized, STATUS_BOARD_WINDOW_MS, type ProjectPlanPhases, type StatusProjection } from "./status.js";
@@ -283,7 +285,7 @@ import {
   type IdleLaneCause,
   type IdleLaneHold,
 } from "./idle-lane-accounting.js";
-import { recordBuildDemandSince, recordDaemonPrecedenceCadence, reviewPrecedenceHold } from "./review-precedence.js";
+import { greenHeadsWaitingForReview, recordBuildDemandSince, recordDaemonPrecedenceCadence, reviewPrecedenceHold } from "./review-precedence.js";
 import { OPS_CATALOG_HELD_STEP, OPS_CATALOG_HOLD_CLEARED_STEP, opsPendingHoldSpans, opsPendingWaitDecision } from "./ops-pending-wait.js";
 
 export { OPS_CATALOG_HOLD_CLEARED_STEP } from "./ops-pending-wait.js";
@@ -1555,6 +1557,8 @@ export function decideAlertPoll(i: AlertPollInputs): AlertPollDecision {
 
 export const ALERT_POLL_STEP = "ops.alert_poll";
 export const ALERT_POLL_MIN_INTERVAL_MINUTES = 360;
+/** How old the last alert read may be when a product daemon parks. `deploy/idle-starved-probe.sh` looks back further than this. */
+export const PARK_ALERT_READ_MINUTES = 10;
 
 /** The daemon's own target, as its inbox responder already binds it. */
 export interface AlertPollTarget {
@@ -1952,8 +1956,14 @@ export interface DaemonDeps {
   drainedQueuePlan?: (queue: DrainedQueue) => Promise<DrainedQueueReport>;
   /** Only a supervised dedicated daemon may exit into the shell's 30-minute zero-token probe. */
   idleStarvedSupervised?: boolean;
+  /** True while a Console approval is queued or running in this instance; the daemon stays up for it. */
+  approvalJobsWaiting?: () => boolean;
+  /** Tell the supervisor which inputs this process already read, so only a later one wakes the parked daemon. */
+  recordIdleBoundary?: (readSinceMs: number) => void;
   /** Complete, readable target-repo PR board count; undefined or throw means unknown, never empty. */
   confirmedOpenPrCount?: () => number | undefined;
+  /** The titles of that board's open pull requests, so a plan does not ask for work already in progress. */
+  openPrTitles?: () => readonly string[];
   buildDispatchValueContext?: (plan: Plan, isMerged: MergedSet) => DispatchValueContext | undefined;
   /** W1-T3216 — the ledger's RAW lines, for {@link resolveReleasedIds}: a console KICK for an
    *  operator-released `verify: human` task must be admitted here too, or the release works from
@@ -5546,7 +5556,7 @@ export async function runDaemon(
   const alertPollFailed = (error: unknown): void => {
     log(ALERT_POLL_STEP, { repo: repository, state: "failed", error: String((error as Error)?.message ?? error) });
   };
-  const pollAlertsWhenDue = (): Promise<void> | undefined => {
+  const pollAlertsWhenDue = (minIntervalMinutes = ALERT_POLL_MIN_INTERVAL_MINUTES): Promise<void> | undefined => {
     if (!alertPoll || !inbox || !repository) return undefined;
     try {
       const now = clockFromDateFn(deps.now).date();
@@ -5559,7 +5569,7 @@ export async function runDaemon(
         idle: true,
         now,
         lastPollIso: alertPollAttemptIso,
-        minIntervalMinutes: ALERT_POLL_MIN_INTERVAL_MINUTES,
+        minIntervalMinutes,
       });
       if (!decision.fire) return undefined;
       alertPollAttemptIso = now.toISOString();
@@ -5575,16 +5585,20 @@ export async function runDaemon(
     const signature = JSON.stringify(row);
     if (signature === drainedQueueSignature) return;
     drainedQueueSignature = signature;
-    log("product_plan.drained_queue", { ...row, dispatchable: 0, open_prs: 0 });
+    log("product_plan.drained_queue", { ...row, dispatchable: 0, open_prs: deps.confirmedOpenPrCount?.() ?? null });
   };
-  /** Called with nothing dispatchable. True while its plan run is live or due, so the idle exit waits for it. */
+  /**
+   * Called with no task left to start. True while its plan run is live or due, so the idle exit waits for it.
+   * W1-T17979: open pull requests do not stop it. One that waits for a person held a product's planner for a day, and a
+   * plan asked for only after the last merge leaves the product idle for the whole time the plan takes.
+   */
   const planDrainedQueue = async (planned: Plan, isMerged: MergedSet, admissionHold: () => string | undefined): Promise<boolean> => {
     try {
       // An unknown PR board or merge credit is not a drained queue.
-      if (deps.confirmedOpenPrCount?.() !== 0 || deps.pendingKicks?.().length || deps.pendingPrActions?.().length) return false;
+      if (deps.confirmedOpenPrCount?.() === undefined || deps.pendingKicks?.().length || deps.pendingPrActions?.().length) return false;
       if (planned.tasks.some((task) => deps.isCreditIndeterminate?.(task.id))) return false;
       const merged = planned.tasks.filter((task) => isMerged(task.id)).map(({ id, title }) => ({ id, title }));
-      const { hold, repeat, ...row } = await deps.drainedQueuePlan!({ merged, admissionHold });
+      const { hold, repeat, ...row } = await deps.drainedQueuePlan!({ merged, openPrTitles: deps.openPrTitles?.() ?? [], admissionHold });
       if (repeat) drainedQueueSignature = JSON.stringify(row);
       else logDrainedQueue(row);
       return hold;
@@ -7548,12 +7562,14 @@ export async function runDaemon(
     noteBlockedOnLoadedCode(freshness, ledgerRead);
     freshnessOutlook = { weight: decision.weight, staleSinceMs: staleAtMs };
     const expedite = deps.taskExpedite ? pendingExpedite(freshness.changes, deps.taskExpedite) : undefined;
+    const reviewsWaiting = greenHeadsWaitingForReview(nowMs, pollIntervalMs);
+    const reviewsRunning = childWorkCount("review");
     const coalesced = coalesceFreshnessRestart({
       decision, newSha: freshness.newSha, lastAdvanceAtMs: lastAdvanceAtMs!,
       staleSinceMs: staleAtMs, nowMs, window: freshnessQuietWindow, installInputsChanged: changesInstallInputs(freshness.changes),
       threshold: bounds.threshold, ageHorizonMs: decision.horizonMs ?? bounds.stalenessHorizonMs,
       lifetimeStartedAtMs: bootGateStartedAtMs, minLifetimeMs: bounds.minLifetimeMs, stallShare: stall.share,
-      ...(expedite ? { expedite } : {}),
+      ...(expedite ? { expedite } : {}), ...(reviewsWaiting === undefined ? {} : { reviewsWaiting }), reviewsRunning,
     });
     const lifetimeEvidence = {
       lifetime_ms: Math.max(0, nowMs - bootGateStartedAtMs), min_lifetime_ms: bounds.minLifetimeMs,
@@ -7561,7 +7577,10 @@ export async function runDaemon(
       // W1-T14663: where the three bounds came from: the measured restarts, or the fallback and why.
       restart_bounds: bounds.evidence,
       stall_ms: stall.blockedMs, stall_window_ms: stall.windowMs, stall_pressure: decision.stallPressure ?? 0,
-      ...(coalesced.reason === MIN_LIFETIME_HOLD ? { held_by: MIN_LIFETIME_HOLD } : {}),
+      ...(coalesced.reason === MIN_LIFETIME_HOLD ? { held_by: MIN_LIFETIME_HOLD } : coalesced.heldBy ? { held_by: coalesced.heldBy } : {}),
+      // W1-T17764: the queue the idle release was judged on; absent when no reading was current.
+      ...(reviewsWaiting === undefined ? {} : { reviews_waiting: reviewsWaiting }),
+      reviews_running: reviewsRunning,
       // W1-T14360: the expedite fast path names the task and its declared reason on both rows.
       ...(coalesced.expedite
         ? { fast_path: EXPEDITE_RELEASE, expedite_task_id: coalesced.expedite.taskId, expedite_reason: coalesced.expedite.reason }
@@ -7707,7 +7726,8 @@ export async function runDaemon(
         return { runId: item.task_id ?? `${kind}-${i}`, ...(item.task_id === undefined ? {} : { taskId: item.task_id }),
           ageS: agePrecision === "precise" ? ageS : Math.floor(ageS) };
       });
-      const lengths = kind === "review" ? reviewRunLengthsMs(lines) : kind === "fix-dispatch" ? fixRoundLengthsMs(lines) : [];
+      const lengths = kind === "review" ? reviewRunLengthsMs(lines) : kind === "fix-dispatch" ? fixRoundLengthsMs(lines)
+        : kind === "light-pass-action" ? lightPassActionLengthsMs() : [];
       if (lengths.length === 0) return { kind, wait_ms: sweepWallClockBoundMs, source: "no_history", samples: 0,
         lanes: lanes.map((lane) => ({ run_id: lane.runId, age_s: lane.ageS })) };
       const derived = deriveDrainWait(lengths, lanes, Math.ceil(sweepWallClockBoundMs / 1000));
@@ -11274,10 +11294,12 @@ export async function runDaemon(
         await held("stop_interphase_review_clock", stopInterphaseReviewClock());
         return held("stop_for_freshness", stopForFreshness(staleReviewerIdleFreshness));
       }
-      const drainedPlanHolds = deps.drainedQueuePlan !== undefined && dispatchableNow === 0 && await held("drained_queue_plan", planDrainedQueue(planForBatch, isMerged, () => {
+      const drainedPlanHolds = deps.drainedQueuePlan !== undefined && dispatchableNow <= tickOpenPr.size && await held("drained_queue_plan", planDrainedQueue(planForBatch, isMerged, () => {
         if (!spendThisTick) return "boot_cadences_deferred";
         const admission = holdWorkerAdmission("drained_queue_plan");
         if (admission) return admission.reason;
+        // More tasks would only wait while the open pull requests already hold builds back.
+        if ((laneBudgetBackoff({ laneCount, openPrBackoff: openPrBackoff() })?.tier ?? "full") !== "full") return "open_prs_hold_builds";
         const verdict = checkDispatchGovernors(deps, dailyCostCeilingUsd);
         return verdict && `governor:${verdict.kind}`;
       }));
@@ -11286,12 +11308,37 @@ export async function runDaemon(
       // below requires a complete PR observation and no structurally unblocked task.
       // Only a supervised dedicated instance takes this exit: the self-hosting daemon's other
       // cadences can generate work without a plan edit or a new PR.
-      if (deps.idleStarvedSupervised && !drainedPlanHolds && !sweepLiveness.inFlight && deps.confirmedOpenPrCount && deps.isCreditIndeterminate && deps.readLedgerLines) {
+      let mayPark = false;
+      try {
+        mayPark = !!deps.idleStarvedSupervised && spendThisTick && !drainedPlanHolds && deps.confirmedOpenPrCount?.() === 0;
+      } catch (e) {
+        log("daemon.idle_starved.unassessed", { reason: String((e as Error)?.message ?? e) });
+      }
+      // Every tick starts a full pass a moment before this check, so a parked daemon needs that pass to end here. The wait
+      // is this tick's own idle sleep, and a pass that outlasts it leaves the daemon on the ordinary poll path.
+      const settleSleep = mayPark && backgroundSweep !== undefined ? sleepUntilSweepWake(pollIntervalMs) : undefined;
+      if (settleSleep && await held("idle_pass_settle", Promise.race([backgroundSweep!.then(() => false), settleSleep.then(() => true)]))) {
+        await held("stop_interphase_review_clock", stopInterphaseReviewClock());
+        continue dispatchCycle;
+      }
+      if (settleSleep) {
+        // A plan merged during that wait is this daemon's work: the parked probe compares main only with the checkout.
+        const planBeforeWait = plan;
+        await held("reload_plan_binding", reloadPlanBinding());
+        if (plan !== planBeforeWait) {
+          await held("stop_interphase_review_clock", stopInterphaseReviewClock());
+          continue dispatchCycle;
+        }
+      }
+      // Gardens, inbox drafts and detached actions belong to this process, so a live one keeps it up.
+      if (mayPark && !sweepLiveness.inFlight && pauseInFlightCensus().count === 0 && inboxDraftBatchesInFlight() === 0 &&
+        deps.confirmedOpenPrCount && deps.isCreditIndeterminate && deps.readLedgerLines) {
         try {
           const openCount = deps.confirmedOpenPrCount();
-          if (openCount === 0 && !deps.pendingKicks?.().length && !deps.pendingPrActions?.().length) {
+          if (openCount === 0 && !deps.approvalJobsWaiting?.() && !deps.pendingKicks?.().length && !deps.pendingPrActions?.().length) {
             const released = tickReleases.ids;
             const hasUnblockedTask = planForBatch.tasks.some((task) => {
+              if (!taskTargetsRepo(task.repo, deps.targetRepo)) return false; // dispatch refuses it here too
               if (deps.isCreditIndeterminate!(task.id)) throw new Error(`credit unreadable: ${task.id}`);
               if (isMerged(task.id)) return false;
               try {
@@ -11306,6 +11353,14 @@ export async function runDaemon(
               !prActionPumpRef.isBusy() && !improvementActionPumpRef.isBusy() && (!plainBackfill || !plainBackfill.isBusy()) && (!recommendationBackfill || !recommendationBackfill.isBusy()) &&
               (!inboxResponder || !inboxResponder.isBusy()) &&
               !deps.pendingKicks?.().length && !deps.pendingPrActions?.().length) {
+              // The parked probe wakes only for alerts about as new as the park, so read the older ones now. What this read files is
+              // work or this process's own write, so the next tick decides again.
+              const alertsRead = pollAlertsWhenDue(PARK_ALERT_READ_MINUTES);
+              if (alertsRead) {
+                await held("alert_poll", alertsRead);
+                continue dispatchCycle;
+              }
+              deps.recordIdleBoundary?.(tickStartedAtMs);
               log("daemon.idle_starved.enter", { repo: deps.targetRepo, open_prs: 0, plan_tasks: planForBatch.tasks.length });
               return held("summary", summary("idle_starved", "confirmed empty PR board and no unblocked task"));
             }
@@ -11315,7 +11370,8 @@ export async function runDaemon(
         }
       }
       if (await held("stop_interphase_review_clock", stopInterphaseReviewClock())) continue dispatchCycle;
-      await held("sleep_idle_with_review_demand", sleepIdleWithReviewDemand());
+      // The settle sleep is still first in line for an event wake, so finish that one: a second sleep would lose the event.
+      await held("sleep_idle_with_review_demand", settleSleep ?? sleepIdleWithReviewDemand());
       continue dispatchCycle;
     }
 
