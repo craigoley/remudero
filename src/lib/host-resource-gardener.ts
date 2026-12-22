@@ -1228,7 +1228,7 @@ export const ACR_LOGIN_CLEAR_FAILED_STEP = `${HOST_RESOURCE}.acr_login_clear_fai
  *  outcome under its own constant, because the step censuses read a step name only where it is logged. */
 interface RecoverableAlarm {
   steps: { failed: string; cleared: string; clearFailed: string };
-  readRows?: EscalationRowsRead;
+  readAlarmRows?: EscalationRowsRead;
   logCleared: (extra: Record<string, unknown>) => void;
   logClearFailed: (extra: Record<string, unknown>) => void;
 }
@@ -1236,7 +1236,7 @@ interface RecoverableAlarm {
 function acrLoginAlarm(ports: HostResourcePorts): RecoverableAlarm {
   return {
     steps: { failed: ACR_LOGIN_FAILED_STEP, cleared: ACR_LOGIN_CLEARED_STEP, clearFailed: ACR_LOGIN_CLEAR_FAILED_STEP },
-    readRows: ports.readAcrLoginRows,
+    readAlarmRows: ports.readAcrLoginRows,
     logCleared: (extra) => ports.log(ACR_LOGIN_CLEARED_STEP, extra),
     logClearFailed: (extra) => ports.log(ACR_LOGIN_CLEAR_FAILED_STEP, extra),
   };
@@ -1245,25 +1245,25 @@ function acrLoginAlarm(ports: HostResourcePorts): RecoverableAlarm {
 function backupAlarm(ports: HostResourcePorts): RecoverableAlarm {
   return {
     steps: { failed: BACKUP_FAILED_STEP, cleared: BACKUP_CLEARED_STEP, clearFailed: BACKUP_CLEAR_FAILED_STEP },
-    readRows: ports.readBackupRows,
+    readAlarmRows: ports.readBackupRows,
     logCleared: (extra) => ports.log(BACKUP_CLEARED_STEP, extra),
     logClearFailed: (extra) => ports.log(BACKUP_CLEAR_FAILED_STEP, extra),
   };
 }
 
 /** Closes the issue `episode` escalated to. True only when the close is ledgered, now or by an earlier pass. */
-function* closeRecoveredEscalation(
+function* closeRecoveredAlarm(
   ports: HostResourcePorts, alarm: RecoverableAlarm, host: string, observed: Record<string, unknown>, episode: EscalatedEpisode, comment: string,
 ): Steps<boolean> {
   const evidence = { host, ...observed, escalated_at: episode.escalatedAt };
   const { closeIssue: close } = ports;
-  const { readRows } = alarm;
-  if (!close || !readRows) {
+  const { readAlarmRows } = alarm;
+  if (!close || !readAlarmRows) {
     alarm.logClearFailed({ ...evidence, reason: "close_unavailable" });
     return false;
   }
 
-  const history = yield* step(() => readRows(episode.escalatedAt));
+  const history = yield* step(() => readAlarmRows(episode.escalatedAt));
   if (!history.ok || history.coldExcluded) {
     alarm.logClearFailed({ ...evidence, reason: "ledger_unreadable", unread: history.unread, cold_excluded: history.coldExcluded });
     return false;
@@ -1308,8 +1308,8 @@ function* hostResourcePassSteps(ports: HostResourcePorts, closeRecovered = true)
     if ((result === "failed" || result === "ok") && ts && Number.isFinite(refreshMs) && currentRefresh) {
       if (result === "ok") {
         const registry = payload["acr_login_registry"] || DEFAULT_ACR_REGISTRY;
-        const canReset = !episode?.escalatedAt || !closeRecovered || (refreshMs > previousMs &&
-          (yield* closeRecoveredEscalation(ports, acrLoginAlarm(ports), beat.host, { acr_login_ts: ts, registry }, episode,
+        const canReset = episode?.escalatedAt === undefined || !closeRecovered || (refreshMs > previousMs &&
+          (yield* closeRecoveredAlarm(ports, acrLoginAlarm(ports), beat.host, { acr_login_ts: ts, registry }, episode,
             `Host ${beat.host} refreshed its registry login at ${ts} for ${registry}. Reopen this issue if the login fails again.`)));
         if (canReset) {
           state.acrLogin[beat.host] = { ts, result };
@@ -1350,7 +1350,7 @@ function* hostResourcePassSteps(ports: HostResourcePorts, closeRecovered = true)
         if (backupEpisode?.escalatedAt) {
           const offhost = payload["backup_offhost"] || "unknown";
           const canReset = !closeRecovered || (backupMs > Date.parse(backupEpisode.ts) &&
-            (yield* closeRecoveredEscalation(ports, backupAlarm(ports), beat.host, { backup_ts: backupTs, offhost }, backupEpisode,
+            (yield* closeRecoveredAlarm(ports, backupAlarm(ports), beat.host, { backup_ts: backupTs, offhost }, backupEpisode,
               `Host ${beat.host} has a verified nightly backup receipt from ${backupTs}. Off-host result: ${offhost}. Reopen this issue if the nightly backup fails again.`)));
           if (canReset) {
             state.stateBackup[beat.host] = receipt;
