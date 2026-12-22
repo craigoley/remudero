@@ -729,7 +729,9 @@ export type DispatchFilterReason =
   // W1-T5351: the task edits a workflow file, which the fleet App cannot push. Built by an operator.
   | "operator-build"
   // W1-T16030: the record's own status says done or merged, but its id has no merged credit.
-  | "status-done-without-credit";
+  | "status-done-without-credit"
+  // W1-T14015: a person set dispatch_hold on the record. A choice, not a fault, so it never counts as starvation.
+  | "held";
 
 /** How many ids each bucket names before truncating — a count tells the operator something is
  *  wrong, ids tell him WHICH, and 8 keeps the line readable against today's largest bucket (18). */
@@ -768,6 +770,7 @@ export function tallyDispatchFilters(): {
     "run-branch-already-pushed": [],
     "operator-build": [],
     "status-done-without-credit": [],
+    held: [],
   };
   const snapshot = (): IdleReasonTally =>
     (Object.keys(seen) as DispatchFilterReason[]).reduce((acc, r) => {
@@ -913,7 +916,7 @@ function eligibleAfterCredit(plan: Plan, t: Task, isMerged: MergedSet, opts: Nex
     return false;
   }
   if (guard("guard_dispatch_hold", () => t.dispatch_hold === true)) {
-    opts.onFiltered?.(t, "blocked");
+    opts.onFiltered?.(t, "held");
     return false;
   }
   if (guard("guard_operator_release_contract_changed", () => operatorReleaseContractChanged(t))) {
