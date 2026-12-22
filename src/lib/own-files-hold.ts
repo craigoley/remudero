@@ -7,6 +7,7 @@
  * 45 own-file code refreshes on merged PRs lost their lap that way (main changed the file before the new
  * head's CI was green): #22352 took three. A hold changes no gate: while it lasts, another PR whose files
  * meet the holder's waits to merge (retry later), so the holder's next lap finds main unchanged.
+ * One ready passed PR may go ahead before the refreshed review passes; its arm receipt consumes that turn.
  *
  * A hold ends on the holder's own state, never on a chosen clock: it merges or closes, is armed, is
  * refreshed again (a newer hold replaces it), or its refreshed head reports a blocker that is not
@@ -22,7 +23,7 @@
  * is at stake, so a PR nobody has passed never makes a passed one wait. It still settles a lap, is a lap
  * sample and counts toward the refresh bound; as the PR's newest refresh it replaces an earlier hold.
  */
-import { OWN_FILE_REFRESH_STEP, settledRefreshLaps } from "./ledger-carry.js";
+import { OWN_FILE_REFRESH_STEP, PR_TERMINAL_STEP, settledRefreshLaps } from "./ledger-carry.js";
 import { quantile } from "./model-canary-metrics.js";
 
 export { droppedSettledLaps, OWN_FILES_LAP_STEP, settledLapRow, settledRefreshLaps, type SettledRefreshLap } from "./ledger-carry.js";
@@ -63,6 +64,24 @@ export interface OwnFilesHoldVerdict {
   laps: number;
   /** True when main reads red, which lifts every hold. */
   mainRed?: boolean;
+  /** Live holders this ready PR may go ahead of; consumed only by a successful arm or merge. */
+  passedHolders?: string[];
+}
+
+function holderMayBePassed(rows: readonly Row[], hold: OwnFilesHold): boolean {
+  const closed = rows.findLastIndex(row => row.step === PR_TERMINAL_STEP && row.pr_url === hold.prUrl);
+  rows = rows.slice(closed + 1);
+  if (rows.some(row => row.step === "automerge.armed" && Array.isArray(row.own_files_passed_holders) &&
+    row.own_files_passed_holders.includes(hold.prUrl))) return false;
+  // Refresh receipts survive for the holder's open life; arm rows keep only their newest tail.
+  // Without an arm preceding that life, an absent pass receipt could have aged out. Keep waiting.
+  const firstRefresh = rows.findIndex(row => isOwnFilesHoldRow(row) && row.pr_url === hold.prUrl);
+  if (!rows.slice(0, firstRefresh).some(row => row.step === "automerge.armed")) return false;
+  if (rows.slice(firstRefresh).some(row => row.step === "ledger.rotation_shed")) return false;
+  const refreshed = rows.findLastIndex(row => row.step === OWN_FILES_HOLD_STEP && row.pr_url === hold.prUrl && row.ts === hold.since);
+  const review = rows.slice(refreshed + 1).findLast(row => row.step === "review.posted" && row.pr_url === hold.prUrl &&
+    typeof row.head_sha === "string" && row.head_sha !== hold.priorHeadSha && (row.state === "success" || row.state === "failure"));
+  return review?.state !== "success";
 }
 
 function isOwnFilesHoldRow(row: Row): boolean {
@@ -105,10 +124,13 @@ export function liveOwnFilesHolds(rows: readonly Row[], nowMs: number, expiryMs:
 /**
  * Whether `prUrl`, about to merge or arm with `prFiles`, waits for another PR's hold. Only a hold older
  * than the asking PR's own live hold counts, so holds queue first come, first served and never wait on
- * each other. `prFiles` undefined (unread) meets every hold. Rows are read in ledger order.
+ * each other. `prFiles` undefined (unread) meets every hold. A ready, passed asking PR may go ahead
+ * once per holder that has no passing review of its refreshed head. Rows are read in ledger order.
  */
 export function ownFilesHoldFor(
   rows: readonly Row[], prUrl: string, prFiles: readonly string[] | undefined, nowMs: number,
+  readyPassed = false,
+  passingHolders?: ReadonlySet<string>,
 ): OwnFilesHoldVerdict {
   const laps = measuredRefreshLapsMs(rows);
   const expiryMs = ownFilesHoldExpiryMs(laps);
@@ -117,11 +139,17 @@ export function ownFilesHoldFor(
   const holds = liveOwnFilesHolds(rows, nowMs, expiryMs);
   const own = holds.find((h) => h.prUrl === prUrl);
   const mine = prFiles === undefined ? undefined : new Set(prFiles);
+  const passedHolders: string[] = [];
   for (const hold of holds) {
     if (hold.prUrl === prUrl) continue;
     if (own !== undefined && Date.parse(hold.since) >= Date.parse(own.since)) continue;
     const shared = mine === undefined ? hold.files : hold.files.filter((f) => mine.has(f));
-    if (shared.length > 0) return { heldBy: hold, files: shared, expiryMs, laps: laps.length };
+    if (shared.length === 0) continue;
+    if (readyPassed && mine !== undefined && (passingHolders === undefined || !passingHolders.has(hold.prUrl)) && holderMayBePassed(rows, hold)) {
+      passedHolders.push(hold.prUrl);
+      continue;
+    }
+    return { heldBy: hold, files: shared, expiryMs, laps: laps.length };
   }
-  return { files: [], expiryMs, laps: laps.length };
+  return { files: [], expiryMs, laps: laps.length, ...(passedHolders.length > 0 ? { passedHolders } : {}) };
 }
