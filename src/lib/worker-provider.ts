@@ -68,7 +68,7 @@ import { switchbackArmFor, type SwitchbackAssignment, type VersionSwitchbackWind
 import type { ModelApproval } from "./config-schema.js";
 import { cashDeploymentEndpoint, cashDeploymentTarget } from "./config-schema.js";
 import {
-  hasUsableTypecheckBuildInfo, installedTypescriptVersion, learnedTypecheckWarmPeakBytes, lowMemoryTypecheckArgs, measuredTypecheckArgs,
+  hasUsableTypecheckBuildInfo, installedTypescriptVersion, keepWarmPeakSample, learnedTypecheckWarmPeakBytes, lowMemoryTypecheckArgs, measuredTypecheckArgs,
   recordTypecheckPeak, seedFromCanonical, takeTypecheckObservation, TYPECHECK_BUILDINFO_NAME,
   typecheckEnv, typecheckPeakBytes, type TypecheckObservation, type TypecheckPeakRow,
 } from "./typecheck-buildinfo.js";
@@ -6827,9 +6827,10 @@ async function executeOpenWeightTool(
         return { check: args.check, exitCode, output: out.slice(-20_000), ...scoped };
       } finally {
         if (args.check === "typecheck") {
-          recordTypecheckPeak(row => appendLedger(ledgerPathFor(ledger.config), {
-            run_id: ledger.runId ?? "unattributed", task_id: ledger.taskId ?? "HARNESS", ...row,
-          }), "bwrap", warm, observation, `${compilerOutput}\n${compilerStderr}`, slot?.waitedMs);
+          recordTypecheckPeak(row => {
+            appendLedger(ledgerPathFor(ledger.config), { run_id: ledger.runId ?? "unattributed", task_id: ledger.taskId ?? "HARNESS", ...row });
+            keepWarmPeakSample(ledgerPathFor(ledger.config), row);
+          }, "bwrap", warm, observation, `${compilerOutput}\n${compilerStderr}`, slot?.waitedMs);
         }
         slot?.release();
       }
@@ -7830,9 +7831,12 @@ async function spawnCodexWorkerInPrivateTemp(
     if (event?.type !== "item.completed" || event.item?.type !== "command_execution" ||
         typeof event.item.aggregated_output !== "string") return;
     for (const row of readRelayedTypecheckPeaks(event.item.aggregated_output)) {
-      recordTypecheckPeak(peak => appendLedger(ledgerPathFor(config), {
-        run_id: args.runId ?? "unattributed", task_id: args.taskId ?? "HARNESS", ...peak, source: "codex_command",
-      }), row.entry, row.warm, {
+      recordTypecheckPeak(peak => {
+        appendLedger(ledgerPathFor(config), {
+          run_id: args.runId ?? "unattributed", task_id: args.taskId ?? "HARNESS", ...peak, source: "codex_command",
+        });
+        keepWarmPeakSample(ledgerPathFor(config), peak);
+      }, row.entry, row.warm, {
         peak: typeof row.peak_rss_bytes === "number" ? row.peak_rss_bytes : undefined,
         rechecked: row.rechecked_files,
       }, "", row.waited_ms);

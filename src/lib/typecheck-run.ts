@@ -43,6 +43,7 @@ import {
   canonicalBuildInfo,
   hasUsableTypecheckBuildInfo,
   installedTypescriptVersion,
+  keepWarmPeakSample,
   learnedTypecheckWarmPeakBytes,
   lowMemoryTypecheckArgs,
   measuredTypecheckInvocation,
@@ -207,7 +208,7 @@ const captureSpawn: TypecheckRunSpawn = (file, args, cwd, env, heartbeat) => {
   return result;
 };
 
-/** The ledger a check of the tree at `root` writes its typecheck.peak row to, and reads its learned warm peak from. */
+/** The ledger a check of the tree at `root` writes its typecheck.peak row to; its warm peak samples sit beside it. */
 function typecheckLedgerPath(root: string): string {
   const parent = dirname(resolve(root));
   // Fleet worktrees are rooted under config.root/worktrees, including when a worker has a redirected HOME.
@@ -218,10 +219,14 @@ function typecheckLedgerPath(root: string): string {
 }
 
 export function typecheckPeakWriter(root: string): (row: TypecheckPeakRow) => void {
-  return row => appendProducerLedger(typecheckLedgerPath(root), "CLI", { run_id: "unattributed", ...row });
+  return row => {
+    const ledger = typecheckLedgerPath(root);
+    appendProducerLedger(ledger, "CLI", { run_id: "unattributed", ...row });
+    keepWarmPeakSample(ledger, row);
+  };
 }
 
-/** The peak a check names to its admission: the cold one, or the warm peak learned from the ledger (W1-T14145). */
+/** The peak a check names to its admission: the cold one, or the warm peak learned on this host (W1-T14145). */
 export function typecheckAdmissionPeak(root: string, warm: boolean): number {
   if (!warm) return typecheckPeakBytes(false);
   try {
