@@ -484,6 +484,7 @@ import {
   holdTaskForRefusal,
   activeNewPathScopeRefusal,
   commentOnlyStaleProofCandidates,
+  STALE_PROOF_AMENDMENT_STEP,
   newPathScopeRefusalCandidates,
   noPrVerdictRowsFromLedger,
   readTaskShard,
@@ -7278,7 +7279,8 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
         const why = preflightRefused.get(c.runId) ??
           (outcome === "text_drift" ? "the record no longer holds that proof on exactly one line" :
             outcome === "no_shard" ? "the task's record was not found" : undefined);
-        if (!c.proofReplacement || why === undefined) continue;
+        // W1-T17657: the triage's own replacement already has an issue, which its declined receipt leaves open.
+        if (c.proofReplacement === undefined || c.proofReplacement.commentOnly !== true || why === undefined) continue;
         await tryEscalateAsync(unwrittenStaleProofEscalation(c.taskId, c.runId, c.proofReplacement, why),
           { issues: openEscalationIssues, ledgerPath, runId });
       }
@@ -24765,6 +24767,36 @@ export function refusalRecurredAfterRuling(
   return newest?.recurred ? newest.reason : undefined;
 }
 
+/** W1-T17531: when {@link refusalRecurredAfterRuling} names a recurrence at this head, the one further round the run is
+ *  admitted: the newest ruling for the PR at the head is change-approach, no round of the task at the head was briefed
+ *  with its trimmed approach, and no round at the head was already admitted this way. Returns that approach and the
+ *  newest refusal row at the head; undefined when the run stands down. */
+export function refusedTwiceOverride(
+  lines: ReadonlyArray<Record<string, unknown>>,
+  taskId: string | undefined,
+  prNumber: number | undefined,
+  headSha: string,
+): { approach: string; refusal: Record<string, unknown> } | undefined {
+  if (refusalRecurredAfterRuling(lines, taskId, prNumber, headSha) === undefined) return undefined;
+  let ruling: Record<string, unknown> | undefined;
+  let refusal: Record<string, unknown> | undefined;
+  const briefed = new Set<string>();
+  let overridden = false;
+  for (const line of lines) {
+    if (line.head_sha !== headSha) continue;
+    if (line.step === "fix.progress_judged" && line.pr_number === prNumber) ruling = line;
+    else if (line.step === "fix.commit_refused" && line.task_id === taskId && typeof line.reason === "string" &&
+        line.merge_start_failed !== true && line.merge_commit_refused !== true) refusal = line;
+    else if (line.step === "fix.dispatch" && line.task_id === taskId) {
+      if (typeof line.progress_approach === "string") briefed.add(line.progress_approach.trim());
+      if (line.refused_twice_override === true) overridden = true;
+    }
+  }
+  const approach = ruling?.verdict === "change-approach" && typeof ruling.approach === "string" ? ruling.approach.trim() : "";
+  if (overridden || approach === "" || briefed.has(approach) || refusal === undefined) return undefined;
+  return { approach, refusal };
+}
+
 /** W1-T2379 — THE DETACHED-WAIT REGISTRY, module-scoped for the reason {@link inFlightReviewKeys}
  *  is: the ticker awaits the light pass, which awaits every open PR, and `dispatchFix` waits on CI.
  *  NOT FIRE-AND-FORGET, WHICH IS THE WHOLE DIFFICULTY: the dispatch is STARTED and its `acted: true`
@@ -37112,7 +37144,7 @@ let lightPassReadyRefreshInFlight = false;
 export class LightPassPreReviewTiming {
   readonly phaseMs: Record<string, number> = Object.fromEntries([
     "open_pr_views", "review_eligibility", "main_tip", "compare", "ready_ledger", "ready_actions", "ready_value_gate",
-    "ready_update", "refresh_admission", "armed_ratchet_rejudge",
+    "ready_update", "refresh_admission", "armed_ratchet_rejudge", "head_contract_refresh",
   ].map((phase) => [phase, 0]));
   readonly compareReads: Array<Record<string, unknown>> = [];
   /** W1-T12530: the wall time of each open-PR views stage, so the row names the slow one. */
@@ -42407,8 +42439,9 @@ export const ESCALATION_TRIAGE_HISTORY_SLICE: EscalationTriageSlice = {
 export const ESCALATION_TRIAGE_EVIDENCE_SLICE: EscalationTriageSlice = {
   holder: "run-task.escalation-triage-evidence",
   sharedSnapshot: true,
+  // W1-T17657: the opener's verified proof proposal, which the plan_amendment_pr action writes as a replacement.
   steps: ["fix.dispatch", "escalation.auto_resolve_attempted", ...ESCALATION_TRIAGE_BIRTH_STEPS, "panel.escalation_marked_handled",
-    UNSTICK_ANSWERED_STEP],
+    UNSTICK_ANSWERED_STEP, STALE_PROOF_AMENDMENT_STEP],
 };
 
 /**
