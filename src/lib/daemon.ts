@@ -285,6 +285,7 @@ import {
   type IdleLaneCause,
   type IdleLaneHold,
 } from "./idle-lane-accounting.js";
+import type { BuildShareBook } from "./product-build-share.js";
 import { greenHeadsWaitingForReview, recordBuildDemandSince, recordDaemonPrecedenceCadence, reviewPrecedenceHold, reviewRoomHold } from "./review-precedence.js";
 import { OPS_CATALOG_HELD_STEP, OPS_CATALOG_HOLD_CLEARED_STEP, opsPendingHoldSpans, opsPendingWaitDecision } from "./ops-pending-wait.js";
 
@@ -2310,6 +2311,9 @@ export interface DaemonDeps {
    *  tasks whose worker runs in this process. A new build is held while it would take a worker a waiting review wants
    *  ({@link reviewRoomHold}). Absent, no room is kept. */
   readWorkerPlaces?: () => { active: number; reviewWorkers: number; reviewRuns: number; workerTasks: ReadonlySet<string> };
+  /** W1-T17976: the shared record of builds started and waiting. Core leaves its next build's place while a product that has had
+   *  less than its share waits for room. Absent, nothing is recorded or held. */
+  buildShare?: BuildShareBook;
   /** Reads freshness between iterations and on the dispatch ticker's cadence. A restart-worthy advance
    *  closes admission; admitted lanes settle before the existing drain and stale exit (W1-T5308). A
    *  promise is awaited at the tick's own boundaries; a lane's sync refill reads the latest settled one (W1-T5282). */
@@ -8432,11 +8436,16 @@ export async function runDaemon(
   // W1-T15291: when build demand began. Only a selection whose offered candidate REVIEW precedence or the memory governor
   // then held stamps it (an earlier start is kept); a selection offering none, and every task start, clears it.
   let buildDemandSinceMs: number | undefined;
-  const noteBuildDemandSince = (sinceMs: number | undefined): void => { buildDemandSinceMs = sinceMs; recordBuildDemandSince(sinceMs); };
+  const noteBuildDemandSince = (sinceMs: number | undefined): void => {
+    buildDemandSinceMs = sinceMs;
+    recordBuildDemandSince(sinceMs);
+    deps.buildShare?.waiting(sinceMs);
+  };
   const stampBuildDemand = (): void => noteBuildDemandSince(buildDemandSinceMs ?? daemonClock.now());
   // W1-T14608: every task start ends the episode; every page the ledger holds open is cleared without holding the start up.
   const noteTaskStart = (taskId: string): void => {
     noteBuildDemandSince(undefined);
+    deps.buildShare?.started();
     clearBuildHeldForHostMemory(); // W1-T17054: the memory went to a build, so none has waited since before now.
     if (noStart === undefined) return;
     const nowMs = daemonClock.now();
@@ -8681,6 +8690,10 @@ export async function runDaemon(
   };
   const holdReviewPrecedence = (surface: string, lanes: Iterable<Task> = []) =>
     reviewPrecedenceHold(surface, () => daemonClock.now(), pollIntervalMs, log, buildDemandSinceMs) ?? holdReviewRoom(surface, 0, lanes);
+  // W1-T17976: asked for the builds a selection offered, after every other hold, and never for one the operator expedited.
+  const holdProductShare = (surface: string, offered: readonly Task[]) =>
+    deps.buildShare === undefined || offered.length === 0 || offered.some((task) => declaredExpediteReason(task) !== "") ? undefined
+      : deps.buildShare.hold(surface, deps.boardOpenPrCount?.());
   // W1-T15291: the lane refill asks REVIEW precedence after its selection (`review: false` here), so a held one can stamp.
   const holdWorkerAdmission = (surface: string, review = true):
     ((WorkerAdmissionHold | { control: "SIGNAL"; detail: string }) & { reason: string }) | undefined => {
@@ -11454,6 +11467,15 @@ export async function runDaemon(
       await held("sleep_until_sweep_wake", sleepUntilSweepWake(pollIntervalMs));
       continue dispatchCycle;
     }
+    const shareHold = dispatchSet.some((task) => hasChildTask(task.id)) ? undefined : holdProductShare("dispatch", dispatchSet);
+    if (shareHold) {
+      await held("stop_interphase_review_clock", stopInterphaseReviewClock());
+      ticks++;
+      [idleLaneTickCause, idleLaneTickHold] = ["governor", { reason: shareHold.reason }];
+      sampleIdleLane(0, false, dispatchSet.length);
+      await held("sleep_until_sweep_wake", sleepUntilSweepWake(pollIntervalMs));
+      continue dispatchCycle;
+    }
     const restopped = deps.checkStop?.();
     if (restopped) {
       await held("stop_interphase_review_clock", stopInterphaseReviewClock());
@@ -12039,6 +12061,8 @@ export async function runDaemon(
             if (next || withheldForOps) stampBuildDemand();
             [reason, next] = [review.reason, undefined];
           }
+          const share = next === undefined ? undefined : holdProductShare("lane-refill", [next]);
+          if (share) [reason, next] = [share.reason, undefined];
           // Preserve ordinary build demand after an empty expedite-only selection, including during a review hold.
           if (offered === false && !expediteSelecting) noteBuildDemandSince(undefined);
           timing.write();
