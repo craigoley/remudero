@@ -97,3 +97,10 @@ test("W1-T17990 criterion 4: a merged pull request's re-review requests leave th
   }
   for (const row of rows) assert.ok(archived.includes(JSON.stringify(row)));
 });
+
+test("W1-T17990 criterion 5: every row an open pull request still waits on is carried", t => {
+  const rows = [handoff(1, HEAD, "waiting", 86_400), about(2, REVIEW_REQUEUED_STEP, 86_400, { head_sha: HEAD, review_key: "k" }),
+    handoff(3, HEAD, "also-waiting", 60)];
+  const { live } = rotate(t, rows);
+  assert.deepEqual(live.filter(row => row.step === "fix.ci_wait_handoff" || row.step === REVIEW_REQUEUED_STEP), rows);
+});
