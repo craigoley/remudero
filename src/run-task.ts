@@ -663,7 +663,7 @@ import { makeTempDir, removeOwnedTree, sweepStaleTempDirs, sweepStaleTempDirsAsy
 import { DAEMON_LABEL, generateLaunchdPlist, generateServeLaunchdPlist, generateSupervisorLaunchdPlist, launchctlGuiTarget, launchdPlistPath, SERVE_LABEL, serveLogPaths, SUPERVISOR_LABEL } from "./lib/launchd.js";
 import { daemonInstanceRegistryPath, deriveDrainWait, readDrainWaitLanes, readImplementDurationsMs, requestDeploy, runDeployCycle } from "./lib/deployer.js";
 import { refusalEscalationOrNone } from "./lib/deploy-refusal-escalation.js";
-import { escalationSpoolDrain, spoolingIssueVoice, spoolingStarvationAlert } from "./lib/host-escalation-spool.js";
+import { escalationSpoolDrain, spoolingIssueVoice, spoolingStarvationAlert, spoolingStarvationClear } from "./lib/host-escalation-spool.js";
 import { hostAlertCommandResult } from "./lib/launcher-host-alerts.js";
 import { testPlaceOutcome } from "./lib/test-placement.js";
 import { createAssignmentHistoryReader, expiringBudgetAdmission } from "./lib/expiring-budget.js";
@@ -45063,7 +45063,8 @@ async function main(
   // W1-T17591: one row per ten minutes naming the code that inflated this process's gzip ledger rotations.
   installLedgerRotationReadSink((reads) => appendLedger(ledgerPathFor(loadConfig()),
     { run_id: "ledger-union", task_id: "_ledger", step: LEDGER_ROTATION_READS_STEP, host: hostname(), pid: process.pid, verb: process.argv[2] ?? "", ...reads }));
-  installStarvationAlertSink(spoolingStarvationAlert({ source: "memory-budget", host: hostname(), clock: systemClock }));
+  const starvationSpool = { source: "memory-budget", host: hostname(), clock: systemClock };
+  installStarvationAlertSink(spoolingStarvationAlert(starvationSpool), spoolingStarvationClear(starvationSpool));
   // W1-T2893: `arg` (== rest[0]) is no longer read here — each HANDLERS entry that needs it
   // (registry.ts's REGISTRY, built above) derives its own from `rest`, since the old flat
   // if-ladder this replaced is gone and this was its only remaining reader in main() itself.
