@@ -463,3 +463,11 @@ test("W1-T5102: every shard and the merge job is registered in the ci-gate advis
   }
   assert.ok(![...advisory].some((name) => name.startsWith("clock-sweep (")), "the retired single-job name is gone");
 });
+
+test("all sixteen clock sweep shards and the merge job are advisory, and none is required", () => {
+  const { advisory, required } = loadCiGateLists(REPO_ROOT);
+  const names = [...Array.from({ length: 16 }, (_, k) => `clock-sweep shard (${k + 1}/16)`), "clock-sweep-report (merge the shards, classify, deliver)"];
+  assert.deepEqual(names.filter((name) => !advisory.has(name)), [], "every one is advisory");
+  assert.deepEqual(names.filter((name) => required.has(name)), [], "none holds a merge");
+  assert.equal([...advisory].filter((name) => name.startsWith("clock-sweep shard (")).length, 16, "no older shard name is left");
+});
