@@ -79,3 +79,15 @@ test("W1-T17923 criterion 3: a pool of files that load without tsx runs as befor
   assert.equal(argvOf(["--test"], true), 0);
   assert.equal(argvOf(["--test", "--import", "tsx"], false), 0, "an isolated run needs no reset");
 });
+
+test("W1-T17923 criterion 4: the grant tests pass when the pool reaches them five minutes after it loads them", () => {
+  // Every file of a pool loads first. This clock jumps at the first test, as time passes while earlier files run.
+  const later = `import { beforeEach } from "node:test"; const Real = Date, shift = 300_000; beforeEach(() => {
+    globalThis.Date = class extends Real { constructor(...a) { super(...(a.length > 0 ? a : [Real.now() + shift])); } static now() { return Real.now() + shift; } }; });`;
+  const { NODE_TEST_CONTEXT: _nested, ...env } = process.env;
+  const result = spawnSync(process.execPath, ["--test", "--import", "tsx", "--import", `data:text/javascript,${encodeURIComponent(later)}`,
+    "--test-reporter=tap", "--experimental-test-isolation=none", "test/capability-grant-scope.test.ts", "test/capability-grant-secrets.test.ts",
+    "test/consequence-policy-classification.test.ts"], { cwd: REPO_ROOT, env, encoding: "utf8" });
+  assert.equal(result.status, 0, result.stdout.split("\n").filter((line) => /not ok|error:/.test(line)).join("\n"));
+  assert.match(result.stdout, /# pass [1-9]/, "control: the files ran");
+});
