@@ -33,6 +33,7 @@ import {
   incidentTemplateFingerprint,
   laneOwnedIncidentTemplateId,
   renderIncidentPublication,
+  type IncidentSample,
   resolveIncidentTemplate,
   summarizeIncidentRefusalRows,
   type IncidentTemplate,
@@ -41,6 +42,7 @@ import {
 import {
   CONTROL_INTERVENTION_STEPS,
   deriveControlInterventions,
+  interventionFieldsOfKey,
   interventionFromLedgerRow,
   interventionIncidentEvent,
   interventionKey,
@@ -443,6 +445,7 @@ function incidentFeedbackRaw(evidence: IncidentEvidence, admitted: AdmittedIncid
     burnPerHour: evidence.burnPerHour,
     deployShas: evidence.deployShas,
     suspectPrs,
+    samples: [...admitted.samples.values()].sort((a, b) => a.atMs - b.atMs),
   });
 }
 
@@ -452,6 +455,9 @@ function incidentFeedbackRaw(evidence: IncidentEvidence, admitted: AdmittedIncid
 export interface AdmittedIncident {
   template: IncidentTemplate;
   sources: Set<string>;
+  /** W1-T17900: each intervention's raw fields by its key, so a repeat routing is one sample. Unchecked values: only
+   *  {@link renderIncidentPublication}'s policies decide what is printed. */
+  samples: Map<string, IncidentSample>;
 }
 
 export interface TemplateAdmission {
@@ -521,8 +527,13 @@ export function admitTemplatedEvents(
     const resolved = resolutions[i];
     if (!resolved.ok) return void refusals.push({ event, reason: resolved.reason });
     if (templatesOf.get(resolved.group)!.size > 1) return void refusals.push({ event, reason: "mismatched" });
-    const bound = admitted.get(resolved.group) ?? { template: resolved.template, sources: new Set<string>() };
+    const bound = admitted.get(resolved.group) ?? { template: resolved.template, sources: new Set<string>(), samples: new Map<string, IncidentSample>() };
     if (event.source !== undefined) bound.sources.add(event.source);
+    const fields = event.interventionKey === undefined ? undefined : interventionFieldsOfKey(event.interventionKey);
+    if (fields !== undefined) {
+      const { atMs, ...values } = fields;
+      bound.samples.set(event.interventionKey!, { atMs, values: { ...values, cause: event.name } });
+    }
     admitted.set(resolved.group, bound);
     eligible.push(resolved.group === event.fingerprint ? event : { ...event, fingerprint: resolved.group });
   });

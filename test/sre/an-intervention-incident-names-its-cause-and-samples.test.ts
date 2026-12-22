@@ -1,0 +1,95 @@
+import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test, type TestContext } from "node:test";
+
+import { fixedClock } from "#src/lib/clock.js";
+import { listFeedback } from "#src/lib/feedback.js";
+import {
+  INCIDENT_SAMPLE_EVENTS, INTERVENTION_BLOCKER_OWNERS, INTERVENTION_BLOCKERS, publishableInterventionCause,
+} from "#src/lib/incident-templates.js";
+import { CONTROL_INTERVENTION_STEPS, CONTROL_INTERVENTION_VERBS, interventionFieldsOfKey, interventionIncidentEvent, interventionKey, type OperatorInterventionRow } from "#src/lib/operator-interventions.js";
+import { PR_BLOCKER_OWNERS, PR_BLOCKERS } from "#src/lib/pr-blocker.js";
+import { incidentEventFromLedgerRow, runSreLanePass } from "#src/lib/sre-lane.js";
+import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
+
+const NOW = Date.parse("2026-12-22T12:00:00.000Z");
+const MIN = 60_000;
+const iso = (ms: number) => fixedClock(ms).iso();
+const CAUSE = "stood-down:rung.progress_redesign:fix needs design at this exact head";
+
+function push(over: Partial<OperatorInterventionRow> & { minutesAgo: number }): OperatorInterventionRow {
+  const { minutesAgo, ...row } = over;
+  return { at: iso(NOW - minutesAgo * MIN), surface: "pr", action: "push", target: "pr#101@c9c0b40f8", actor: "someone", cause_class: CAUSE,
+    source: "github", evidence: { files: ["src/lib/sweep.ts"] }, ...row };
+}
+
+/** Files the incident these interventions make, through one real lane pass, and returns the filed body. */
+async function filedBody(t: TestContext, rows: readonly OperatorInterventionRow[]): Promise<string> {
+  const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}intervention-body-`));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  mkdirSync(join(root, "state"), { recursive: true });
+  const events = rows.map((row) => incidentEventFromLedgerRow(
+    { ...interventionIncidentEvent(row, NOW), intervention_key: interventionKey(row), ts: row.at }, "core")!);
+  await runSreLanePass({
+    stateDir: join(root, "state"), root, clock: fixedClock(NOW), detectors: [], readFlowRows: () => [], writeFlowEvent: () => {},
+    readRoutingHistory: async () => [], readEvents: () => events, hasOpenTask: () => false, framesFor: () => [], mergedPrsSince: () => [],
+    readLandedEntry: () => null, mergedLastDay: () => 10, log: () => {},
+  });
+  const entries = listFeedback(root);
+  assert.equal(entries.length, 1, "control: the pass files exactly one incident");
+  return entries[0].raw;
+}
+
+test("W1-T17900 criterion 1: an intervention body names its cause family, action and pull requests", async (t) => {
+  const body = await filedBody(t, [
+    push({ minutesAgo: 30 }),
+    push({ minutesAgo: 20, action: "update-branch", target: "pr#102@1234567" }),
+  ]);
+  const message = body.split("\n").find((line) => line.startsWith("Message: ")) ?? "";
+  assert.ok(message.includes("action=push, update-branch"), message);
+  assert.ok(message.includes("target=pr#101, pr#102"), message);
+  assert.ok(message.includes("cause=stood-down:rung.progress_redesign file=withheld"), message);
+  assert.ok(!/\{[a-z_]+\}/.test(body), "no placeholder is left unfilled");
+
+  // The lists the policy copies stay the producers' own.
+  assert.deepEqual([...INTERVENTION_BLOCKERS].sort(), [...PR_BLOCKERS].sort());
+  assert.deepEqual([...INTERVENTION_BLOCKER_OWNERS].sort(), [...new Set(Object.values(PR_BLOCKER_OWNERS).map((o) => o.toLowerCase()))].sort());
+  for (const action of [...CONTROL_INTERVENTION_STEPS, ...[...CONTROL_INTERVENTION_VERBS].map((verb) => `cli.${verb}`)]) {
+    const control = await filedBody(t, [push({ minutesAgo: 5, surface: "control", action, target: "fleet", cause_class: "undisposed:none" })]);
+    assert.ok(control.includes(`action=${action} target=withheld`), `${action} is a listed action, and a target that is no pull request is withheld`);
+  }
+  assert.equal(publishableInterventionCause("own-red:fix-lane:required-checks-red"), "own-red:fix-lane");
+  assert.equal(publishableInterventionCause("commit-refused:non-test paths need scope (test-path)"), "commit-refused:non-test paths need scope");
+  assert.equal(publishableInterventionCause("commit-refused:some new rule"), "commit-refused", "an unlisted detail is dropped, its family kept");
+  assert.equal(publishableInterventionCause("a-new-family:x"), undefined);
+});
+
+test("W1-T17900 criterion 2: at most three sample events from closed fields", async (t) => {
+  const rows = [50, 40, 30, 20, 10].map((minutesAgo, i) => push({ minutesAgo, target: `pr#20${i}@abcdef0` }));
+  const body = await filedBody(t, rows);
+  const samples = body.split("\n").slice(body.split("\n").indexOf("Sample events:") + 1);
+  assert.equal(INCIDENT_SAMPLE_EVENTS, 3);
+  assert.deepEqual(samples, [30, 20, 10].map((minutesAgo, i) =>
+    `  - ${iso(NOW - minutesAgo * MIN)} action=push target=pr#20${i + 2} cause=stood-down:rung.progress_redesign`), "the newest three, oldest first");
+  assert.equal(interventionFieldsOfKey("not a key"), undefined, "a string that is no key is no sample");
+
+  const many = await filedBody(t, Array.from({ length: 12 }, (_, i) => push({ minutesAgo: 60 - i, target: `pr#${300 + i}` })));
+  assert.ok(many.includes("pr#311 and 2 more"), "a long list of pull requests is bounded and says so");
+});
+
+test("W1-T17900 invariant: free text in the row changes no published byte", async (t) => {
+  const planted = (word: string) => [
+    push({ minutesAgo: 30, target: `pr#101@feat/${word}`, actor: word, cause_class: `commit-refused:${word} /home/${word}/.ssh/id_rsa`,
+      evidence: { files: [`src/${word}.ts`], commit: word } }),
+    push({ minutesAgo: 10, target: `${word}|pr#999`, action: `${word}`, actor: word, cause_class: `commit-refused:${word} /home/${word}/.ssh/id_rsa`,
+      evidence: { files: [`src/${word}.ts`] } }),
+  ];
+  const [a, b] = [await filedBody(t, planted("k9Zq2x")), await filedBody(t, planted("acme-launch"))];
+  // The fingerprint is a hash of the cause and file, so its line differs by design; every other byte must not.
+  const rest = (body: string) => body.split("\n").slice(1);
+  assert.deepEqual(rest(a), rest(b));
+  for (const word of ["k9Zq2x", "acme-launch", ".ssh", "pr#999"]) assert.ok(!a.includes(word) && !b.includes(word), word);
+  assert.ok(a.includes("action=push, withheld"), "control: an unlisted action prints withheld");
+});

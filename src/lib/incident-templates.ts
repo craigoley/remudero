@@ -43,7 +43,87 @@ export interface IncidentTemplate {
    *  (a CI flake id, a cost class, a stall name hash), so the SRE lane groups its rows under
    *  {@link incidentTemplateFingerprint} instead. Absent, the lane groups by the row's own fingerprint, as before. */
   readonly groupedByTemplate?: true;
+  /** W1-T17900: the placeholders whose value may be published, each with the closed policy that decides it. A policy
+   *  returns the text to print, or undefined to withhold the value. Absent, the literal is printed unfilled. */
+  readonly publishes?: Readonly<Record<string, (value: string) => string | undefined>>;
 }
+
+// ── W1-T17900: what an intervention incident may say ───────────────────────────────────────────
+//
+// W1-T13131 withheld every value, so an intervention's body read "action={action} cause={cause}" and named nothing that
+// happened. These lists are source text: a ledgered value is printed only when it equals an entry, so a value added to
+// a row can never add a byte to a public repository. A new action or cause prints "withheld" until it is listed here.
+
+/** Every action an `operator.intervention` row names: the control steps and verbs, then the pull-request surface. */
+const INTERVENTION_ACTIONS: ReadonlySet<string> = new Set([
+  "fleet.pause", "fleet.resume", "recycle.invoked", "dispatch.breaker_released", "automerge.hold_engaged", "automerge.hold_released",
+  "cli.release", "cli.review", "cli.stop", "cli.unstop", "cli.retire", "cli.requeue", "cli.merge", "cli.approve", "cli.ratify",
+  "push", "close", "unfiled-pr", "update-branch", "merge", "hand-build",
+]);
+
+/** The rung a `stood-down:rung.<name>` cause names. */
+const STAND_DOWN_SITES: readonly string[] = [
+  "unknown", "rung.body_coverage_contract", "rung.body_coverage_head", "rung.body_coverage_review", "rung.body_proof_repair", "rung.branch_claim",
+  "rung.ci_false_block", "rung.ci_handoff", "rung.ci_red", "rung.ci_shard_inherited_tsc", "rung.empty_ci_failures", "rung.empty_commit_surface",
+  "rung.empty_review_evidence", "rung.evidence_head", "rung.exhaustion", "rung.false_block", "rung.fix_push", "rung.foreign_tree",
+  "rung.gate_conversation", "rung.generator_fix", "rung.head_contract", "rung.instrument_scope", "rung.merge_up_to_date", "rung.needs_design",
+  "rung.needs_design_amendment", "rung.needs_design_reservation", "rung.parked", "rung.post_ci_review_source", "rung.pr_diff_unreadable",
+  "rung.pre_dispatch_review", "rung.preflight", "rung.progress_redesign", "rung.proof_assertions", "rung.refused_scope", "rung.refused_twice",
+  "rung.report_substituted", "rung.resolution_diff", "rung.retrigger_exhaustion", "rung.review_decision", "rung.reviewer_code_freshness",
+  "rung.scope", "rung.scope_authority_unreadable", "rung.scope_contract_moved", "rung.scope_refusal", "rung.strike", "rung.unfiled_scope",
+  "rung.unratified", "rung.workflow_scope",
+];
+
+/** The rule a `commit-refused:<rule>` cause names; the text after it (a path, a claim, an assertion) is never read. */
+const COMMIT_REFUSALS: readonly string[] = [
+  "the worker changed nothing", "affected-suite-red", "assertion-removed", "census-rename-dodge", "fix-round-assertion-drop",
+  "fix-round-expectation-rewrite", "gate-loosening", "non-test paths need scope", "outside declared files",
+];
+
+/** pr-blocker.ts's blockers and owners, copied so this leaf keeps its small import closure; a test holds them equal. */
+export const INTERVENTION_BLOCKERS: readonly string[] = [
+  "awaiting-ci", "own-red", "base-red", "awaiting-review", "review-failed", "awaiting-arm", "armed-idle", "conflict", "strikes-exhausted",
+  "escalated", "stale-reviewer-withheld", "plan-proof-unrunnable", "held-draft", "operator-hold", "security-alert-hold", "security-unknown-hold", "other",
+];
+export const INTERVENTION_BLOCKER_OWNERS: readonly string[] = [
+  "ci", "fix-lane", "main-health", "review-lane", "arm", "armed-idle-merge", "conflict-rebase", "strike-ladder", "none", "deploy-freshness",
+  "plan-repair", "ready-draft", "operator", "security-policy",
+];
+
+/** What a hand-run verb's cause says when no fleet record explains it; the last three are W1-T17899's. */
+const CLI_CAUSES: readonly string[] = [
+  "no-recorded-cause", "pull-request-has-no-recorded-disposition", "pull-request-disposition-unread", "task-has-no-recorded-breaker",
+];
+
+/** Each cause family, with the closed second part it may carry. */
+const INTERVENTION_CAUSE_FAMILIES: ReadonlyMap<string, readonly string[]> = new Map<string, readonly string[]>([
+  ["stood-down", STAND_DOWN_SITES],
+  ["commit-refused", COMMIT_REFUSALS],
+  ["fixed-still-red", []], ["same-red-set", []], ["flake-repeated", []], ["fix-outcome", ["unstated"]],
+  ["fleet-run", ["failed", "no_pr", "blocked", "blocked_inflight"]],
+  ...INTERVENTION_BLOCKERS.map((blocker) => [blocker, INTERVENTION_BLOCKER_OWNERS] as [string, readonly string[]]),
+  ["undisposed", ["none"]], ["none", ["none"]],
+  ["hold-ended", ["unrecorded-hold"]], ["automation-pause", ["no-reason"]], ["foreign-pause", ["no-reason"]], ["hand-pause", ["no-reason"]],
+  ["hand-recycle", []], ["breaker", ["unclassified", "unverified", "not-tripped"]], ["automerge-hold", ["no-reason"]],
+  ...[...INTERVENTION_ACTIONS].filter((action) => action.startsWith("cli."))
+    .map((action) => [`cli-${action.slice(4)}`, CLI_CAUSES] as [string, readonly string[]]),
+]);
+
+/** The cause family of a `cause_class`: its listed first part, and its second when that is listed too. The rest of the
+ *  class is free text and is dropped. */
+export function publishableInterventionCause(value: string): string | undefined {
+  const [family, ...rest] = value.split(":");
+  const details = INTERVENTION_CAUSE_FAMILIES.get(family);
+  if (details === undefined) return undefined;
+  const detail = rest.join(":");
+  const listed = details.find((d) => detail === d || detail.startsWith(`${d}:`) || detail.startsWith(`${d} (`));
+  return listed === undefined ? family : `${family}:${listed}`;
+}
+
+const INTERVENTION_SURFACES: ReadonlySet<string> = new Set(["control", "pr"]);
+const listed = (values: ReadonlySet<string>) => (value: string): string | undefined => values.has(value) ? value : undefined;
+/** `pr#<number>`; the `@<ref>` a pull-request row appends (a sha, a branch) is dropped. */
+const pullRequestTarget = (value: string): string | undefined => /^(pr#[1-9]\d{0,6})(?:@.*)?$/s.exec(value)?.[1];
 
 // PRIMARY CONTROL: the longest template id the resolver accepts; a longer one is refused as malformed.
 export const INCIDENT_TEMPLATE_ID_MAX_CHARS = 128;
@@ -187,6 +267,10 @@ export const INCIDENT_TEMPLATE_CATALOG: readonly IncidentTemplate[] = [
     sources: [SRE_LANE_SOURCE],
     classification: "sre-lane.operator-intervention",
     quotedFrom: "src/lib/operator-interventions.ts",
+    publishes: {
+      surface: listed(INTERVENTION_SURFACES), action: listed(INTERVENTION_ACTIONS),
+      target: pullRequestTarget, cause: publishableInterventionCause,
+    },
   },
 ];
 
@@ -319,6 +403,40 @@ export interface IncidentPublicationFacts {
   burnPerHour: number;
   deployShas: readonly string[];
   suspectPrs: readonly string[];
+  /** W1-T17900: raw field values of the incident's events, oldest first. Only a template that declares
+   *  {@link IncidentTemplate.publishes} prints any of them, and only through its policies. */
+  samples?: readonly IncidentSample[];
+}
+
+/** One event's raw values, by placeholder name. Unchecked: {@link renderIncidentPublication} applies the policies. */
+export interface IncidentSample { readonly atMs: number; readonly values: Readonly<Record<string, string>> }
+
+// PRIMARY CONTROL: how many sample events a published body lists, newest last.
+export const INCIDENT_SAMPLE_EVENTS = 3;
+// PRIMARY CONTROL: how many distinct values one placeholder prints before "and N more".
+const INCIDENT_FIELD_VALUES = 10;
+const WITHHELD = "withheld";
+
+function published(template: IncidentTemplate, sample: IncidentSample, name: string): string {
+  const value = sample.values[name];
+  return (value === undefined ? undefined : template.publishes?.[name]?.(value)) ?? WITHHELD;
+}
+
+/** The literal with each placeholder filled by its published values, so a reader never sees a bare `{placeholder}`. */
+function filledLiteral(template: IncidentTemplate, samples: readonly IncidentSample[]): string {
+  return template.literal.replace(PLACEHOLDER_PATTERN, (_match, name: string) => {
+    // An undeclared placeholder is optional text of the emitter ("{file}"), so it is named rather than run into its neighbour.
+    if (template.publishes?.[name] === undefined && !template.literal.includes(`${name}={${name}}`)) return ` ${name}=${WITHHELD}`;
+    const values = [...new Set(samples.map((sample) => published(template, sample, name)))];
+    const shown = values.length === 0 ? [WITHHELD] : values.slice(-INCIDENT_FIELD_VALUES);
+    return shown.join(", ") + (values.length > shown.length ? ` and ${values.length - shown.length} more` : "");
+  });
+}
+
+function sampleLines(template: IncidentTemplate, samples: readonly IncidentSample[]): string[] {
+  const shown = samples.filter((sample) => Number.isFinite(sample.atMs)).slice(-INCIDENT_SAMPLE_EVENTS);
+  return ["Sample events:", ...(shown.length === 0 ? ["  (none readable)"] : shown.map((sample) =>
+    `  - ${fixedClock(sample.atMs).iso()} ${["action", "target", "cause"].map((name) => `${name}=${published(template, sample, name)}`).join(" ")}`))];
 }
 
 /**
@@ -338,7 +456,8 @@ export function renderIncidentPublication(facts: IncidentPublicationFacts): stri
   return [
     `Incident ${facts.fingerprint.slice(0, 12)}: ${kind} template ${template.id}`,
     `Template contract: ${INCIDENT_TEMPLATE_CONTRACT}`,
-    `Message template: ${template.literal}`,
+    ...(template.publishes === undefined ? [`Message template: ${template.literal}`]
+      : [`Message: ${filledLiteral(template, facts.samples ?? [])}`]),
     `Classification: ${template.classification}`,
     `Source(s): ${sources.length ? sources.join(", ") : "withheld"}`,
     `First seen: ${fixedClock(facts.firstSeenMs).iso()}`,
@@ -347,5 +466,6 @@ export function renderIncidentPublication(facts: IncidentPublicationFacts): stri
     `Deploy sha(s): ${shas.length ? shas.join(", ") : "unknown"}`,
     "Suspect commits (merged pull requests touching the incident's in-app frames):",
     ...(prs.length ? prs.map((p) => `  - ${p}`) : ["  (none found)"]),
+    ...(template.publishes === undefined ? [] : sampleLines(template, facts.samples ?? [])),
   ].join("\n");
 }
