@@ -1862,6 +1862,12 @@
       "grepHint": "What recycled the core container in October 2026"
     },
     {
+      "path": "docs/research/deploy-seam-env-census.md",
+      "title": "Deploy-script seam census (W1-T17860)",
+      "summary": "Read-only census of every test under `test/` that spawns a `deploy/.sh` script, and which `RMD_` seams each one sets. Names below drop the common `RMD_` prefix…",
+      "grepHint": "Deploy-script seam census (W1-T17860)"
+    },
+    {
       "path": "docs/research/escalation-close-path.md",
       "title": "Trace and document the existing escalation close path for sweep reuse",
       "summary": "The sweep closes resolved escalation issues through the async issue gateway.",
