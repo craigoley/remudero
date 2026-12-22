@@ -483,11 +483,13 @@ import {
   extractRefusal,
   holdTaskForRefusal,
   activeNewPathScopeRefusal,
+  commentOnlyStaleProofCandidates,
   newPathScopeRefusalCandidates,
   noPrVerdictRowsFromLedger,
   readTaskShard,
   readTaskShardAtMain,
   taskAwaitsAmendment,
+  unwrittenStaleProofEscalation,
   type RefusalAmendmentResult,
   type RefusalCandidate,
 } from "./refusal-amendment.js";
@@ -7180,6 +7182,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
       const targets = new Map([[`${owner}/${repo}`, publicTaskRepository]]);
       const destination = planDestinationRepository(join(config.root, "state"));
       if (destination.outcome === "named") targets.set(`${destination.owner}/${destination.repo}`, destination);
+      const preflightRefused = new Map<string, string>();
       const stagedFor = new Map<string, { relPath: string; repository: string }>();
       const currentPlan = candidates.length > 0 ? reloadPlanForFix() ?? plan : plan;
       for (const c of candidates) {
@@ -7255,7 +7258,9 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
                   main_red: refusal.mainRed ?? false,
                   ...(refusal.mainRedProbeError !== undefined ? { main_red_probe_error: refusal.mainRedProbeError } : {}),
                 });
-                throw new PlanPrPreflightRefusedError("refusal_amendment", refusal.failures);
+                const refused = new PlanPrPreflightRefusedError("refusal_amendment", refusal.failures);
+                preflightRefused.set(c.runId, refused.message);
+                throw refused;
               }
               if (refusal) throw new Error(refusal.reason);
               if (landing.error) throw new Error(landing.error);
@@ -7264,6 +7269,16 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
             },
           }),
         );
+      }
+      // W1-T17680: the opener paged nobody for these, so a replacement this pass cannot write pages here instead.
+      for (const c of candidates) {
+        const outcome = c.proofReplacement && results.find((r) => r.taskId === c.taskId && r.sourceRunId === c.runId)?.outcome;
+        const why = preflightRefused.get(c.runId) ??
+          (outcome === "text_drift" ? "the record no longer holds that proof on exactly one line" :
+            outcome === "no_shard" ? "the task's record was not found" : undefined);
+        if (!c.proofReplacement || why === undefined) continue;
+        await tryEscalateAsync(unwrittenStaleProofEscalation(c.taskId, c.runId, c.proofReplacement, why),
+          { issues: openEscalationIssues, ledgerPath, runId });
       }
       // One landing call per repository: its amendments share one pull request, and a file that
       // waited behind a merged landing goes into the next one with no new refusal.
@@ -21056,7 +21071,7 @@ export interface SweepDeps {
    *  review-eligible, on the context `rmd review` builds (src/cli/commands/review.ts refreshHeadAtEligibility). Absent,
    *  the ask is put only by `rmd review` once a reviewer slot opens, as before. It is handed the pass's own ledger read,
    *  so a daemon-loop pass never scans the ledger again for it. */
-  refreshHeadAtEligibility?: (pr: OpenPrView, ledger: ReadonlyArray<Record<string, unknown>>) => Promise<BeforeReviewRefresh>;
+  refreshHeadAtEligibility?: (pr: OpenPrView, ledger: ReadonlyArray<Record<string, unknown>>, released?: AbortSignal) => Promise<BeforeReviewRefresh>;
   /** W1-T5491: the light pass owns this review promise and releases its reservation on settlement. The daemon's
    *  full pass sets it too: it then waits for each review's disposition row, never for the review, and pulls the next. */
   detachReviewWait?: (work: Promise<void>) => void;
@@ -27419,8 +27434,11 @@ function reviewExpediteShare(width: number): number {
   return Math.max(1, width - 1);
 }
 
-function withinReviewExpediteShare(expedited: ReviewExpedited | undefined, available: number): (pr: OpenPrView) => boolean {
-  return (pr) => !expedited?.(pr) || available-- > 0;
+/** The expedited heads, in `ordered`'s order, that fit the `available` expedite share. A head past the share stays in the
+ *  queue and ranks by its plain wait: skipped, it waited behind every ordinary head while one expedited review ran. */
+function expeditedWithinShare(ordered: readonly OpenPrView[], expedited: ReviewExpedited | undefined, available: number): ReviewExpedited {
+  const favoured = new Set(ordered.filter((pr) => expedited?.(pr) === true).slice(0, Math.max(0, available)));
+  return (pr) => favoured.has(pr);
 }
 
 /** W1-T11153 — why a review-eligible PR cannot merge without a person, or undefined when it can: a standing human
@@ -29372,8 +29390,10 @@ async function runSweepPinned(
   const orderedFullReviews = orderPendingReviewsNeedsPersonLast((fullReviewCandidates ?? []).map((candidate) => ({ pr: candidate })),
     fullNeedsPerson, fullQueuedAt, reviewIsExpedited, now);
   const reviewsAtWidth = (width: number) => {
-    const fits = withinReviewExpediteShare(reviewIsExpedited, reviewExpediteShare(width) - expeditedReviewsInFlight());
-    return orderedFullReviews.filter(({ pr }) => fits(pr)).slice(0, plannedFullReviews(width))
+    const favoured = expeditedWithinShare(orderedFullReviews.map(({ pr }) => pr), reviewIsExpedited,
+      reviewExpediteShare(width) - expeditedReviewsInFlight());
+    return orderPendingReviewsNeedsPersonLast(orderedFullReviews, fullNeedsPerson, fullQueuedAt, favoured, now)
+      .slice(0, plannedFullReviews(width))
       .map(({ pr }) => ({ prNumber: pr.prNumber, sinceMs: waitSinceMs(pr, true) }));
   };
   let queueWidth = fullReviewLanes ?? 0;
@@ -30109,7 +30129,8 @@ async function runSweepPinned(
   if (deps.draftRefusalAmendments && deps.repairAdmissionSurface !== "light") {
     try {
       const newPathCandidates = newPathScopeRefusalCandidates(ledgerLines, readWitnessContractRevision);
-      const candidates: RefusalCandidate[] = [...newPathCandidates];
+      // W1-T17680: a comment-only stale proof the opener found a verified replacement for is written here, not paged.
+      const candidates: RefusalCandidate[] = [...newPathCandidates, ...commentOnlyStaleProofCandidates(ledgerLines, now)];
       for (const row of noPrVerdictRowsFromLedger(ledgerLines, now, REFUSAL_AMENDMENT_MAX_AGE_MS, mainTipSha)) {
         const refusals = extractRefusal(row.reportExcerpt);
         if (refusals.length > 0) candidates.push({ ...row, refusals });
@@ -36520,11 +36541,9 @@ async function runSweepPinned(
         const expeditedInFlight = fullSurface ? expeditedReviewsInFlight() : 0;
         let index = codeLane.next;
         if (fullSurface && expeditedInFlight >= expediteShare && reviewIsExpedited(first.pr)) {
-          index = codeLane.jobs.findIndex(({ pr }, i) => i > codeLane.next && !reviewIsExpedited(pr));
-          if (index === -1) {
-            widthStopReason = `expedited review share ${expediteShare} is held by ${expeditedInFlight} in-flight reviews`;
-            return;
-          }
+          // The share is spent, so the next review is the one that has waited longest, expedited or not.
+          const byWait = orderPendingReviewsNeedsPersonLast(codeLane.jobs.slice(codeLane.next), fullNeedsPerson, fullQueuedAt, undefined, now);
+          index = codeLane.jobs.indexOf(byWait[0] ?? first);
         }
         const job = takeNextReview(codeLane, index);
         if (job === undefined) return;
@@ -39230,11 +39249,8 @@ async function runSweepLightPassCore(
     if (bound === 0) return holdAtBoundZero(width, inFlight, activeWorkers);
     const share = reviewExpediteShare(width);
     const expeditedInFlight = expeditedReviewsInFlight();
-    const index = refillTail.findIndex(withinReviewExpediteShare(reviewIsExpedited, share - expeditedInFlight));
-    if (index === -1) {
-      waitForAnyLane();
-      return false;
-    }
+    const favoured = expeditedWithinShare(refillTail, reviewIsExpedited, share - expeditedInFlight);
+    const index = refillTail.indexOf([...refillTail].sort(reviewAdmissionOrder(nowMs, needsPerson, queuedAt, favoured))[0]!);
     const next = refillTail.splice(index, 1)[0]!;
     const key = lightPassHeadKey(next);
     if (lightPassReservedHeads.has(key)) return true;
@@ -39465,15 +39481,28 @@ function reviewAdmissionOutcomeKnown(
 
 /** W1-T17608: each open pull request's newest head the sweep put the refresh-before-review ask for, by PR url, and its
  *  ruling once the ask settles. One ask per head per process; a newer head replaces the entry. */
-const eligibilityRefreshes = new Map<string, { headSha: string; ruling?: BeforeReviewRefresh }>();
+const eligibilityRefreshes = new Map<string, EligibilityRefresh>();
+interface EligibilityRefresh { headSha: string; startedAtMs: number; release: AbortController; ruling?: BeforeReviewRefresh }
+
+/** W1-T17750: how long one refresh ask may hold its head's review. The hold only saves a reviewer slot: `rmd review` puts the
+ *  same ask at its own start. On 2026-12-21 the hold had no limit, and #23103, the expedited one, stood down in three passes
+ *  from 22:15:45Z to 22:28:11Z on an ask that never settled. */
+export const ELIGIBILITY_REFRESH_HOLD_MS = 5 * 60_000;
 
 /** W1-T17608: why no review is admitted for this head now, or undefined: the sweep's refresh ask for it still runs (two
  *  writers would race for its branch), or it ruled the head refreshed, so its branch was updated (or already had been) and
- *  its new head is the one reviewed. Every other ruling admits the head as before, and `rmd review` asks again. */
+ *  its new head is the one reviewed. Every other ruling admits the head as before, and `rmd review` asks again. An ask still
+ *  running after {@link ELIGIBILITY_REFRESH_HOLD_MS} is released: it may no longer update the branch, and the head is admitted. */
 export function eligibilityRefreshWait(pr: Pick<OpenPrView, "prUrl" | "headSha">): string | undefined {
   const asked = eligibilityRefreshes.get(pr.prUrl);
   if (asked?.headSha !== pr.headSha) return undefined;
-  if (asked.ruling === undefined) return ELIGIBILITY_REFRESH_RUNNING_REASON;
+  if (asked.ruling === undefined) {
+    const heldMs = systemClock.now() - asked.startedAtMs;
+    if (heldMs < ELIGIBILITY_REFRESH_HOLD_MS) return `${ELIGIBILITY_REFRESH_RUNNING_REASON}, ${Math.round(heldMs / 1000)} s so far`;
+    // W1-T17750: the ask is told first that it may no longer write, so it cannot replace the head under the review.
+    asked.release.abort(new Error(`the refresh ask held its head's review for ${Math.round(heldMs / 1000)} s and was released`));
+    return undefined;
+  }
   return asked.ruling.outcome === "refreshed" ? `${ELIGIBILITY_REFRESHED_REASON} (${asked.ruling.cause ?? "refreshed"})` : undefined;
 }
 /** W1-T17608: the stand-down while the sweep's refresh-before-review ask for the head runs detached. */
@@ -39497,17 +39526,24 @@ function eligibilityRefreshDue(pr: OpenPrView, policy: SweepPolicy, now: number,
  *  one macrotask, so an ask the host already answered settles in it, and a later pass reads any other. Meanwhile the pass
  *  admits every other head. The ruling comes from the review lane's own rule and context: this changes when it is asked,
  *  never what it decides, and `rmd review` still asks at its start as the backstop. */
-export async function startEligibilityRefreshes(prs: readonly OpenPrView[], deps: Pick<SweepDeps, "refreshHeadAtEligibility" | "dryRun">,
+export async function startEligibilityRefreshes(prs: readonly OpenPrView[], deps: Pick<SweepDeps, "refreshHeadAtEligibility" | "dryRun" | "log">,
   policy: SweepPolicy, now: number, lines: ReadonlyArray<Record<string, unknown>>, outcomes: ReviewAdmissionOutcomes): Promise<void> {
   const ask = deps.refreshHeadAtEligibility;
   if (ask === undefined || deps.dryRun) return;
   let started = false;
   for (const pr of prs) {
     if (eligibilityRefreshes.get(pr.prUrl)?.headSha === pr.headSha || !eligibilityRefreshDue(pr, policy, now, lines, outcomes)) continue;
-    const entry: { headSha: string; ruling?: BeforeReviewRefresh } = { headSha: pr.headSha };
+    const entry: EligibilityRefresh = { headSha: pr.headSha, startedAtMs: systemClock.now(), release: new AbortController() };
     eligibilityRefreshes.set(pr.prUrl, entry);
-    const work = Promise.resolve().then(() => ask(pr, lines)).then((ruling) => { entry.ruling = ruling; }, (error: unknown) => {
-      entry.ruling = { outcome: "unread", why: String((error as Error)?.message ?? error) };
+    const named = { pr_number: pr.prNumber, head_sha: pr.headSha };
+    deps.log?.("sweep.eligibility_refresh.started", named);
+    const settle = (ruling: BeforeReviewRefresh) => {
+      entry.ruling = ruling;
+      deps.log?.("sweep.eligibility_refresh.settled", { ...named, outcome: ruling.outcome, ...("why" in ruling ? { reason: ruling.why } : {}),
+        elapsed_ms: systemClock.now() - entry.startedAtMs, released: entry.release.signal.aborted });
+    };
+    const work = Promise.resolve().then(() => ask(pr, lines, entry.release.signal)).then(settle, (error: unknown) => {
+      settle({ outcome: "unread", why: String((error as Error)?.message ?? error) });
     });
     detachSweepAction(work, { actionKind: "light-pass-action", taskId: pr.taskId ?? `PR-${pr.prNumber}` });
     started = true;
@@ -39913,6 +39949,24 @@ function reReviewYieldToBuild(
 export const RE_REVIEW_HELD_FOR_BUILD_REASON =
   "re-review held for a build: the pass's shared host-memory snapshot has no room for a build and this review — re-derived next pass";
 
+/** W1-T15565: within the needs-person split, an expedited head outranks by REVIEW_EXPEDITE_WEIGHT times its aged wait,
+ *  never absolutely, so a stream of fresher expedited heads cannot starve an older ordinary one. */
+function reviewAdmissionOrder(now: number, needsPerson?: (pr: OpenPrView) => boolean, queuedAt?: ReviewQueuedAt,
+  expedited?: ReviewExpedited): (a: OpenPrView, b: OpenPrView) => number {
+  const rank = (pr: OpenPrView): { waited: number; score: number } => {
+    const key = Date.parse(queuedAt?.(pr) ?? reviewAdmissionKey(pr));
+    const expedite = expedited?.(pr) === true;
+    // An unparseable key has no measured wait: it ranks after every keyed head, an expedited one first.
+    return Number.isNaN(key) ? { waited: -Infinity, score: expedite ? -1 : -2 } : { waited: now - key, score: reviewWaitScore(now - key, expedite) };
+  };
+  return (a, b) => {
+    const last = (needsPerson?.(a) ? 1 : 0) - (needsPerson?.(b) ? 1 : 0);
+    if (last !== 0) return last;
+    const ra = rank(a), rb = rank(b);
+    return rb.score - ra.score || (rb.waited !== ra.waited ? rb.waited - ra.waited : a.prNumber - b.prNumber);
+  };
+}
+
 /** W1-T2439 — TWO LANES, keyed before the outcome exists: code PRs at the review width, plan-lane PRs at
  *  {@link derivePlanLaneBound}'s width (W1-T11148). A likely filing waits for its own head evidence. */
 export function selectReviewAdmissions(
@@ -39945,25 +39999,9 @@ export function selectReviewAdmissions(
     : reReviewYieldToBuild(yieldReReviews ? buildHeldForHostMemorySince(now) ?? null : null, now, ledgerLines, queuedAt);
   const rest = eligible.filter((pr) => !reviewsInPlanLane(pr) && !planLaneEvidencePending(pr) && !yieldsToBuild(pr));
 
-  // W1-T15565: within the needs-person split, an expedited head outranks by REVIEW_EXPEDITE_WEIGHT times its aged wait,
-  // never absolutely, so a stream of fresher expedited heads cannot starve an older ordinary one.
-  const order = (laneExpedited?: ReviewExpedited) => {
-    const rank = (pr: OpenPrView): { waited: number; score: number } => {
-      const key = Date.parse(queuedAt?.(pr) ?? reviewAdmissionKey(pr));
-      const expedite = laneExpedited?.(pr) === true;
-      // An unparseable key has no measured wait: it ranks after every keyed head, an expedited one first.
-      return Number.isNaN(key) ? { waited: -Infinity, score: expedite ? -1 : -2 } : { waited: now - key, score: reviewWaitScore(now - key, expedite) };
-    };
-    return (a: OpenPrView, b: OpenPrView): number => {
-      const last = (needsPerson?.(a) ? 1 : 0) - (needsPerson?.(b) ? 1 : 0);
-      if (last !== 0) return last;
-      const ra = rank(a), rb = rank(b);
-      return rb.score - ra.score || (rb.waited !== ra.waited ? rb.waited - ra.waited : a.prNumber - b.prNumber);
-    };
-  };
-  const planFilings = filings.sort(order()).slice(0, Math.max(0, planLaneWidth));
-  const spawning = rest.sort(order(expedited)).filter(withinReviewExpediteShare(expedited, expeditedSlots))
-    .slice(0, Math.max(0, reviewWidth));
+  const planFilings = filings.sort(reviewAdmissionOrder(now, needsPerson, queuedAt)).slice(0, Math.max(0, planLaneWidth));
+  const favoured = expeditedWithinShare(rest.sort(reviewAdmissionOrder(now, needsPerson, queuedAt, expedited)), expedited, expeditedSlots);
+  const spawning = rest.sort(reviewAdmissionOrder(now, needsPerson, queuedAt, favoured)).slice(0, Math.max(0, reviewWidth));
   return { spawning, planFilings };
 }
 
