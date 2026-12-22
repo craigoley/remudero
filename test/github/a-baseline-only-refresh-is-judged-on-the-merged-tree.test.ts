@@ -345,10 +345,11 @@ test("W1-T15505 criterion 2: the light pass and the distance refresh both leave 
     assert.deepEqual(picks(pr, { extra: [{ step: "sweep.disposed", ...at, disposition: "mergeable", acted: true, arm_outcome: "arm-error-ignored", arm_failure_class: "unknown" }] }),
       kept, "its last arm failed in a way the sweep does not retry");
 
-    // A changed test that names another main-changed file is another cause.
+    // A changed test that reads another main-changed file is another cause, and the row names that file (W1-T17853).
+    const readOf = (path: string) => `${["read", "FileSync"].join("")}("${path}")`; // apart, so this file holds no source read
     const withTest = { ...pr, changedFiles: [...pr.changedFiles!, "test/mine.test.ts"] };
-    assert.deepEqual(picks(withTest, { source: 'reads "src/lib/mine.ts"' }), []);
-    assert.deepEqual(picks(withTest, { source: 'reads "src/lib/theirs.ts"' }), kept);
+    assert.deepEqual(picks(withTest, { source: readOf("src/lib/mine.ts") }), []);
+    assert.deepEqual(picks(withTest, { source: readOf("src/lib/theirs.ts") }), [["ready-overlap", [BASELINE, "src/lib/theirs.ts"]]]);
 
     const distance = (behind: number, base?: string[]) => openPrsBehindMain([pr], new Map([[PR, behind]]), POLICY, new Set(),
       base ? new Map([[PR, { files: base, truncated: false }]]) : maps.baseChangedFilesByPr,
