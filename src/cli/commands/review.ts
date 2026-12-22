@@ -2553,11 +2553,13 @@ export async function runReview(host: ReviewCommandHost, args: {
   let reviewerServedModelReason: string | undefined;
   const attemptReviewer = recorded === undefined && args.spawnReviewer !== false && reviewerSpawnMount !== undefined &&
     criteria.length > 0 && !planOnlySkip;
-  const hostedCiFilePassed = await reviewHostedCiFileEvidence({ owner, repo, headSha, criteria,
+  // W1-T17819: every later decision fold shares the one read, and a review whose proofs all pass never starts it.
+  let hostedCiFiles: ReturnType<typeof reviewHostedCiFileEvidence> | undefined;
+  const readHostedCiFiles = () => hostedCiFiles ??= reviewHostedCiFileEvidence({ owner, repo, headSha, criteria,
     headCheckoutDir: args.headCheckoutDir, log });
   const proofEvidence: Parameters<typeof preparedDecision.judge>[0] = {
     signal,
-    hostedCiFilePassed,
+    readHostedCiFiles,
     diff,
     report,
     headRefName: args.headRefName,
