@@ -3749,10 +3749,17 @@ export function runPreflightFast(repoRoot: string, deps: PreflightFastDeps = {})
     }
     return step;
   };
-  const steps = gateSteps.map(({ job, script, runner, boundMs, retainSuccessOutput, skipWhenAbsent }, i) => {
+  // W1-T17684: a light gate asks its census counts first, so one stopped at its backstop still carries their verdict.
+  const asksFirst = (i: number) => deps.light === true && gateSteps[i].runner === "census-precheck";
+  const natural = gateSteps.map((_, i) => i);
+  const runOrder = [...natural.filter(asksFirst), ...natural.filter((i) => !asksFirst(i))];
+  // Each result keeps its place in gateSteps; only the order they run in changes.
+  const steps = new Array<CiParityStepResult>(gateSteps.length);
+  for (const i of runOrder) {
+    const { job, script, runner, boundMs, retainSuccessOutput, skipWhenAbsent } = gateSteps[i];
     const spawn = timings[i].wrap("initial");
     if (!lightSkips(job)) deps.stepLog?.running(job, true);
-    return logged(i, runStep(job, () => {
+    steps[i] = logged(i, runStep(job, () => {
       if (skipWhenAbsent !== undefined && !existsSync(join(repoRoot, skipWhenAbsent))) {
         return { ok: true, detail: `SKIPPED — no ${skipWhenAbsent}/ directory in this checkout; nothing for ${job} to check here` };
       }
@@ -3793,7 +3800,7 @@ export function runPreflightFast(repoRoot: string, deps: PreflightFastDeps = {})
       }
       return result;
     }));
-  });
+  }
 
   // PASS TWO (W1-T3408): compare successful entries against this run's median, insulating the
   // ratio from slow hosts and accidentally-fast siblings. Remeasure a crossing once; refuse only
