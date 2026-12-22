@@ -105,6 +105,7 @@ function installPrecheck(dir: string): void {
   copyFileSync(join(REPO_ROOT, "src", "lib", "trust-root-text.ts"), join(dir, "src", "lib", "trust-root-text.ts"));
   for (const script of [
     "census-precheck.mjs",
+    "write-only-ledger-step-ratchet.mjs",
     "clock-signature-ratchet.mjs",
     "comment-load-ratchet.mjs",
     "fixture-copy-census.mjs",
