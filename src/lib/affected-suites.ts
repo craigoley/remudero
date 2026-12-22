@@ -362,11 +362,13 @@ function fileGraphFacts(file: string, raw: string): FileGraphFacts {
   const facts = cached ?? (() => {
     graphFileParses += 1;
     const content = stripComments(raw);
-    return {
+    // W1-T17904: copied, because V8 keeps a matched string of 13 characters or more as a view of the whole text it came
+    // from. The copies end with this call, so `content` does too (MEASURED on core 2026-12-22: 167 -> 5 MiB kept).
+    return JSON.parse(JSON.stringify({
       specs: specifiers(content),
       named: runtimeNamedPaths(root === "src", content),
       runsOrReads: root === "test" ? testFilesASuiteRunsOrReads(content) : [],
-    };
+    })) as FileGraphFacts;
   })();
   let bucket = graphFactsNow.get(root);
   if (bucket === undefined) graphFactsNow.set(root, bucket = new Map());
