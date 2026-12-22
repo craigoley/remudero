@@ -160,6 +160,17 @@ export const WORKTREE_SITE_REGISTRY: WorktreeSiteRow[] = [
     },
   },
   {
+    file: "src/lib/plan-pr-emitter.ts",
+    site: "firstParentTaskIds",
+    creates: "a throwaway DETACHED worktree at the first parent of the commit a plan PR would push, removed once its task ids are read",
+    disposition: {
+      kind: "exempt",
+      because:
+        "origin/main currency is not this site's question: it reads which unresolved ids the commit's own parent already " +
+        "cites (W1-T14187), so it needs exactly that parent, never a fresh branch off origin/main.",
+    },
+  },
+  {
     file: "src/lib/sweep.ts",
     site: "rebaseDirtyFleetBranchViaGit",
     creates: "a DETACHED worktree at the PR's own head sha, so that head can be rebased onto origin/main",

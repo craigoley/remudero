@@ -1272,7 +1272,27 @@ export function planPrPreflight(input: PlanPrPreflightInput, checks: PlanPrPrefl
   return tally.result();
 }
 
-/** {@link planPrPreflight} as awaited child processes (W1-T5521): the same checks, order and verdict, off the loop. */
+/** W1-T14187: the task-id-existence reading of the first parent of `cwd`'s HEAD, taken in a second detached tree. A
+ *  parent it cannot materialize or read has no verdict, so the commit's red stands. `cwd` can be a garden's worktree, so
+ *  its git runs through the hardened leaf, which stops the whole process group at the budget. */
+async function firstParentTaskIds(cwd: string, budgetMs: number, read: (tree: string) => Promise<PlanPrPreflightReading>): Promise<PlanPrPreflightReading> {
+  const parent = await mkdtemp(join(tmpdir(), `${RMD_TMP_PREFIX}plan-pr-first-parent-`));
+  const tree = join(parent, "tree");
+  try {
+    await hostWorktreeGitAsync(cwd, ["worktree", "add", "--detach", "--quiet", tree, "HEAD^1"], { timeout: budgetMs, killSignal: "SIGKILL", processGroup: true });
+    borrowNodeModules(cwd, tree);
+    return await read(tree);
+  } catch (e) {
+    return { status: null, output: errorText(e) };
+  } finally {
+    await removeTemporaryWorktree(cwd, tree);
+    await rm(parent, { recursive: true, force: true });
+  }
+}
+
+/** {@link planPrPreflight} as awaited child processes (W1-T5521): the same checks, order and verdict, off the loop,
+ *  except that an ops (code-root) commit's unresolved-id red stands only for ids its first parent does not already cite
+ *  (W1-T14187). W1-T17744: read here, so a garden that opens its own PR from its checkout gets it too. */
 export async function planPrPreflightAsync(
   input: PlanPrPreflightInput,
   checks: PlanPrPreflightAsyncChecks = {},
@@ -1299,7 +1319,13 @@ export async function planPrPreflightAsync(
     return tally.result();
   }
   await read("lint-plan", () => codeRoot === undefined ? d.lintPlan(input.cwd, budgetMs()) : d.lintPlan(input.cwd, budgetMs(), codeRoot));
-  await read("task-id-existence", () => codeRoot === undefined ? d.taskIdExistence(input.cwd, input.headRef, budgetMs()) : d.taskIdExistence(input.cwd, input.headRef, budgetMs(), codeRoot, input.publicCommit));
+  await read("task-id-existence", async () => {
+    if (codeRoot === undefined) return d.taskIdExistence(input.cwd, input.headRef, budgetMs());
+    const taskIds = async (cwd: string) => d.taskIdExistence(cwd, input.headRef, budgetMs(), codeRoot, input.publicCommit);
+    const reading = await taskIds(input.cwd);
+    if (reading.status !== 1 || unresolvedIdBlock(reading.output) === undefined) return reading;
+    return withoutInheritedIds(reading, await firstParentTaskIds(input.cwd, budgetMs(), taskIds));
+  });
   await read("proof-discrimination", () => proofDiscriminationAsync(
     input.cwd,
     input.body,
@@ -1421,32 +1447,8 @@ export async function planPrPreflightAtCommitAsync(
   const realTree = join(realpathSync(parent), "tree");
   const budgetMs = (checks.budgetMs ?? (() => inTreeCheckBudgetMs()))();
   let leaveTreeForSafety = false;
-  // W1-T14187: an ops (code-root) commit's unresolved-id red stands only for ids its first parent does not already
-  // cite, read the same way in a second detached tree. That tree is cleaned up exactly as the commit's is.
-  const firstParent = { tree: join(parent, "first-parent"), added: false, leaveForSafety: false };
-  const addTree = (at: string, rev: string) => execFileAsync("git", ["-C", repoDir, "worktree", "add", "--detach", "--quiet", at, rev], budgetedSpawn(budgetMs));
-  const taskIds = checks.taskIdExistence ?? defaultPreflightChecksAsync.taskIdExistence;
-  const readFirstParent = async (headRef: string | undefined, budget: number, root: string): Promise<PlanPrPreflightReading> => {
-    firstParent.added = true;
-    const add = addTree(firstParent.tree, `${commitSha}^1`);
-    try {
-      await add;
-      borrowNodeModules(repoDir, firstParent.tree);
-      return await taskIds(firstParent.tree, headRef, budget, root, pr.publicCommit);
-    } catch (e) {
-      const result = treeNotMaterialized(`${commitSha}^1`, e, budgetMs, add.child.pid); // a parent it cannot read: the commit's red stands
-      if (result.timedOut !== undefined && !(await waitForProcessGroupExit(add.child.pid))) firstParent.leaveForSafety = true;
-      return { status: null, output: errorText(e) };
-    }
-  };
-  const treeChecks: PlanPrPreflightAsyncChecks = codeRoot === undefined ? checks : { ...checks,
-    taskIdExistence: async (cwd, headRef, budget, root, publicCommit) => {
-      const reading = await taskIds(cwd, headRef, budget, root, publicCommit);
-      if (reading.status !== 1 || root === undefined || unresolvedIdBlock(reading.output) === undefined) return reading;
-      return withoutInheritedIds(reading, await readFirstParent(headRef, budget, root));
-    } };
   try {
-    const add = addTree(tree, commitSha);
+    const add = execFileAsync("git", ["-C", repoDir, "worktree", "add", "--detach", "--quiet", tree, commitSha], budgetedSpawn(budgetMs));
     try {
       await add;
     } catch (e) {
@@ -1458,12 +1460,11 @@ export async function planPrPreflightAtCommitAsync(
       return result;
     }
     borrowNodeModules(repoDir, tree);
-    return await planPrPreflightAsync({ cwd: tree, ...pr, ...(codeRoot === undefined ? {} : { codeRoot }) }, treeChecks);
+    return await planPrPreflightAsync({ cwd: tree, ...pr, ...(codeRoot === undefined ? {} : { codeRoot }) }, checks);
   } finally {
     if (!leaveTreeForSafety) {
       await removeTemporaryWorktree(repoDir, tree);
-      if (firstParent.added && !firstParent.leaveForSafety) await removeTemporaryWorktree(repoDir, firstParent.tree);
-      if (!firstParent.leaveForSafety) await rm(parent, { recursive: true, force: true });
+      await rm(parent, { recursive: true, force: true });
     }
   }
 }
