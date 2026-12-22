@@ -185,7 +185,7 @@ test("the candidate wins when it is no worse at an acceptable cost, and never on
   assert.deepEqual([unpriced.status, unpriced.winner, unpriced.cost_ratio], ["running", null, null]);
 });
 
-test("a candidate leads and wins only when its own model served its work", () => {
+test("a candidate leads and wins only when its own model served its work", async (t) => {
   const servedBy = (share: number, model: string | null, good = 160) => [...cohort("baseline", 200, 160), ...cohort("candidate", 200, good)]
     .map((row) => (row.step === "worker.attempt" && Number(String(row.task_id).slice(4)) >= 10_000 && Number(String(row.task_id).slice(4)) < 10_000 + 200 * share
       ? { ...row, served_model: model ?? undefined } : row));
@@ -202,6 +202,16 @@ test("a candidate leads and wins only when its own model served its work", () =>
     .map((row) => (row.step === "worker.attempt" && Number(String(row.task_id).slice(4)) >= 11_000 ? { ...row, served_model: model } : row));
   assert.deepEqual(later(large(CANDIDATE)), ["holdout", "candidate", "candidate"]);
   assert.deepEqual(later(large(BASELINE)), ["safety", "baseline", null]);
+  // Through the daily check: the holdout a past day reached does not carry the lead forward, and new tasks split evenly again.
+  for (const [share, stage, lead] of [[0.05, "holdout", "candidate"], [0.5, "safety", "baseline"]] as const) {
+    const stateDir = join(scratch(t), "state");
+    mkdirSync(dirname(modelTrialResultPath(stateDir, TRIAL.id)), { recursive: true });
+    writeFileSync(join(stateDir, "ledger.ndjson"), servedBy(share, BASELINE).map((row) => `${JSON.stringify(row)}\n`).join(""));
+    writeFileSync(modelTrialResultPath(stateDir, TRIAL.id), JSON.stringify({ status: "running", stage: "holdout", winner: null }));
+    const [recorded] = await recordModelTrialResults({ stateDir, nowMs: START + 50 * HOUR, trials: [TRIAL] });
+    assert.deepEqual([recorded?.stage, recorded?.default_arm], [stage, lead]);
+    assert.equal(spawnOf(stateDir, { taskId: "W1-T999999" })?.assignment.stage, stage);
+  }
 });
 
 test("a trial with mostly unread served models promotes nothing", () => {
