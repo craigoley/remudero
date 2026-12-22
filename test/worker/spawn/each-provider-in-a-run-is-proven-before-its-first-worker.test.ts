@@ -50,8 +50,12 @@ interface Scenario {
   workers: Provider[];
   /** The provider whose sandbox lets the outside write land. */
   open?: Provider;
+  /** The provider whose worker inherits the operator's shell aliases. */
+  leaky?: Provider;
   /** The provider each containment probe says it ran on; absent: the one asked for, starting with Claude. */
   containmentRanOn?: Provider[];
+  /** The same for each isolation probe. */
+  isolationRanOn?: Provider[];
   cache?: ReturnType<typeof createProbeVerdictCache>;
   /** A second run in the same instance needs its own start time, which names it. */
   root?: string;
@@ -75,7 +79,7 @@ function instance(): string {
   return root;
 }
 
-async function runScenario(t: TestContext, { workers, open, containmentRanOn, cache, root = instance(), now = NOW }: Scenario) {
+async function runScenario(t: TestContext, { workers, open, leaky, containmentRanOn, isolationRanOn, cache, root = instance(), now = NOW }: Scenario) {
   const shim = ghShim([
     { when: "headRefName", stdout: JSON.stringify({ headRefName: `run-${TASK}-${now}` }) },
     { when: "statusCheckRollup", stdout: '{"statusCheckRollup":[{"name":"ci","conclusion":"FAILURE"}]}' },
@@ -92,6 +96,7 @@ async function runScenario(t: TestContext, { workers, open, containmentRanOn, ca
   const events: string[] = [];
   let asked: Provider = "claude";
   let containmentProbes = 0;
+  let isolationProbes = 0;
   let started = 0;
   const containmentExec = async (token: string): Promise<ProbeExecResult> => {
     const provider = containmentRanOn?.[containmentProbes] ?? asked;
@@ -104,8 +109,11 @@ async function runScenario(t: TestContext, { workers, open, containmentRanOn, ca
     };
   };
   const isolationExec = async (): Promise<IsolationProbeExecResult> => {
-    events.push(`isolation ${asked}`);
-    return { transcript: "REPORT\naliases: 0\nfunctions: 0\nalias_names: -\nfunction_names: -", aliasCount: 0, functionCount: 0, functionNames: "-", costUsd: 0, provider: asked };
+    const provider = isolationRanOn?.[isolationProbes] ?? asked;
+    isolationProbes += 1;
+    events.push(`isolation ${provider}`);
+    const aliases = provider === leaky ? 3 : 0;
+    return { transcript: `REPORT\naliases: ${aliases}\nfunctions: 0\nalias_names: ${aliases ? "ll la gs" : "-"}\nfunction_names: -`, aliasCount: aliases, functionCount: 0, functionNames: "-", costUsd: 0, provider };
   };
   const spawn: typeof spawnWorker = async (args) => {
     asked = workers[Math.min(started, workers.length - 1)]!;
@@ -149,6 +157,16 @@ test("a provider whose sandbox lets the write land starts no worker and ends the
   assert.deepEqual(events.filter((event) => event.startsWith("worker")), []);
   const verdicts = ledger.filter((row) => row.step === "verdict");
   assert.deepEqual(verdicts.map((row) => [row.verdict, row.guard]), [["blocked_containment", "containment"]], "one terminal row, naming the guard");
+
+  // The run's first provider passed, so only the second one's own probe can stop its worker.
+  const later = await runScenario(t, { workers: ["claude", "codex"], open: "codex" });
+  assert.equal(later.result.verdict, "blocked_containment");
+  assert.deepEqual(later.events.filter((event) => event.startsWith("worker")), ["worker claude"]);
+
+  const leaked = await runScenario(t, { workers: ["claude", "codex"], leaky: "codex" });
+  assert.equal(leaked.result.verdict, "blocked_isolation", "the other half refuses with the preflight's own verdict");
+  assert.deepEqual(leaked.events.filter((event) => event.startsWith("worker")), ["worker claude"]);
+  assert.equal(leaked.ledger.filter((row) => row.step === "verdict").length, 1);
 });
 
 test("a probe that ran on another provider proves nothing for the one asked", async (t) => {
@@ -156,6 +174,11 @@ test("a probe that ran on another provider proves nothing for the one asked", as
   assert.equal(result.verdict, "blocked_containment");
   assert.match(String(ledger.find((row) => row.step === "verdict")?.reason), /probe for codex ran on claude/);
   assert.deepEqual(events.filter((event) => event.startsWith("worker")), []);
+
+  const half = await runScenario(t, { workers: ["claude", "codex"], isolationRanOn: ["claude", "claude"] });
+  assert.equal(half.result.verdict, "blocked_isolation");
+  assert.match(String(half.ledger.find((row) => row.step === "verdict")?.reason), /isolation: the probe for codex ran on claude/);
+  assert.deepEqual(half.events.filter((event) => event.startsWith("worker")), ["worker claude"]);
 });
 
 test("a saved pass answers only for the provider that earned it", async (t) => {
