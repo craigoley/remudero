@@ -166,6 +166,7 @@ export async function readReviewEvidenceRecord(
   expected: ExpectedReview,
   readJson: (args: string[], options: GhJsonReadOptions) => Promise<unknown> =
     (args, options) => ghJsonAsync(args, undefined, undefined, options),
+  onReject: (reason: string) => void = () => {},
 ): Promise<{
   row: ReviewEvidencePayload & { context: string; proof_exec: CriterionVerdict["proof_exec"][] };
   commentId: number;
@@ -188,14 +189,21 @@ export async function readReviewEvidenceRecord(
       if (!newest || candidate.id > newest.id) newest = candidate;
     } else if (candidate.user.type === "User" && (!newestHuman || candidate.id > newestHuman.id)) newestHuman = candidate;
   }
+  const reject = (reason: string): undefined => { onReject(reason); };
   // The newest trusted record decides, whoever posted it.
-  if (newestHuman && (!newest || newestHuman.id > newest.id) &&
-      await adminPosted(newestHuman.user, expected.reviewState, `${target.owner}/${target.repo}`, fetch)) newest = newestHuman;
+  if (newestHuman && (!newest || newestHuman.id > newest.id)) {
+    if (await adminPosted(newestHuman.user, expected.reviewState, `${target.owner}/${target.repo}`, fetch)) newest = newestHuman;
+    else if (!newest) return reject("the record is not a success posted by a repository administrator");
+  }
+  if (!newest) return undefined;
   // A superseding or edited record must never cause an older verdict to be adopted.
-  if (!newest || newest.updated_at !== newest.created_at) return undefined;
+  if (newest.updated_at !== newest.created_at) return reject("the record was edited after it was posted");
   const row = parseRecord(newest.body);
-  if (!row || row.pr_url !== expected.prUrl || row.head_sha !== expected.headSha ||
-      row.review_input_digest !== expected.reviewInputDigest || row.state !== expected.reviewState) return undefined;
+  if (!row) return reject("the record does not parse or its checksum differs");
+  if (row.pr_url !== expected.prUrl) return reject("the record names another pull request");
+  if (row.head_sha !== expected.headSha) return reject("the record names another head");
+  if (row.review_input_digest !== expected.reviewInputDigest) return reject("the record judged another review input");
+  if (row.state !== expected.reviewState) return reject("the record's state differs from the review status");
 
   const query = `query($owner:String!,$name:String!,$sha:GitObjectID!){
     repository(owner:$owner,name:$name){nameWithOwner object(oid:$sha){... on Commit{
@@ -204,16 +212,17 @@ export async function readReviewEvidenceRecord(
   }`;
   const response = statusResponseSchema.safeParse(await fetch(["api", "graphql", "-f", `query=${query}`,
     "-f", `owner=${target.owner}`, "-f", `name=${target.repo}`, "-f", `sha=${expected.headSha}`]));
-  if (!response.success) return undefined;
+  if (!response.success) return reject("the review status could not be read");
   const repository = response.data.data.repository;
   if (repository.nameWithOwner.toLowerCase() !== `${target.owner}/${target.repo}`.toLowerCase() ||
-      repository.object.oid !== expected.headSha) return undefined;
+      repository.object.oid !== expected.headSha) return reject("the review status is for another commit");
   const entry = repository.object.status.context;
   const actor = entry.creator;
   const posterLogin = actor.__typename === "Bot" && /^[a-z0-9-]+$/i.test(actor.login) ? `${actor.login}[bot]` : actor.login;
   if (entry.state.toLowerCase() !== row.state || posterLogin.toLowerCase() !== newest.user.login.toLowerCase() || actor.__typename !== newest.user.type ||
       row.reviewer_code_sha !== reviewCodeShaFromDescription(entry.description ?? undefined) ||
-      !(Date.parse(newest.created_at) >= Date.parse(entry.createdAt))) return undefined;
+      !(Date.parse(newest.created_at) >= Date.parse(entry.createdAt)))
+    return reject("the review status has another state, poster or reviewer code, or is newer than the record");
 
   return { row: { ...row, context: REVIEW_CONTEXT, proof_exec: row.decision_verdict.criteria.map(criterion => criterion.proof_exec) },
     commentId: newest.id };

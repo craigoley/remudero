@@ -465,7 +465,6 @@
     "goal.remeasurement_failed",
     "heavy_ready.escalated",
     "heavy_ready.unavailable",
-    "host_resource.acr_login_failed",
     "host_resource.acr_login_recovered",
     "host_resource.clone_gc_disabled",
     "host_resource.clone_gc_recovered",
