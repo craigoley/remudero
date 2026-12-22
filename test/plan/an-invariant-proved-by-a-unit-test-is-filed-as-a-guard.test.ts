@@ -100,7 +100,8 @@ test("W1-T14817 criterion 3: a source task whose every criterion is a guard is b
   assert.deepEqual(filed(record([NEW_BEHAVIOUR, { ...unlabelled, kind: "guard" }])), []);
   assert.equal(filed(record([{ ...unlabelled, kind: "guard" }])).length, 1);
   // Exempt: a test-only task, whose regression test is the deliverable, and a type that builds nothing.
-  assert.deepEqual(filed(record([guard], { files: ["test/plan/a.test.ts"] })), []);
+  // The product repos keep theirs under `tests/` or beside the source.
+  for (const file of ["test/plan/a.test.ts", "tests/lib/a.test.ts", "src/lib/a.test.ts"]) assert.deepEqual(filed(record([guard], { files: [file] })), [], file);
   assert.deepEqual(filed(record([guard], { type: "recon" })), []);
 });
 

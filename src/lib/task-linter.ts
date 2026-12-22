@@ -4207,7 +4207,7 @@ function unguardedInvariantViolations(task: Task, opts: LintOpts = {}): LintViol
  *  the deliverable (#13796). WARN; PLAN_ONLY_NEW_TASK_DIAGNOSTIC_CHECKS promotes a new or changed shard to BLOCK. */
 function guardsOnlyViolations(task: Task): LintViolation[] {
   if (task.type !== "implement") return [];
-  if (!(task.files ?? []).some((f) => !f.startsWith("plan/") && !f.startsWith("test/"))) return [];
+  if (!(task.files ?? []).some((f) => !f.startsWith("plan/") && !isTestPath(f))) return [];
   const judged = (task.acceptance ?? []).filter((c) => !c.satisfied_by);
   if (judged.length === 0 || judged.some((c) => (c as { kind?: unknown }).kind !== "guard")) return [];
   return [{
