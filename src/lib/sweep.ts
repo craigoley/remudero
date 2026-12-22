@@ -39443,12 +39443,16 @@ async function runSweepLightPassCore(
       flushLateSharedHostMemoryPass(memoryPass);
     }
   });
+  // W1-T17809: any lane that frees wakes a waiting tail, whichever pass holds it: a pass that found every lane busy owns no
+  // review, so no lane of its own could ever wake it. The wake can come long after the pass ended, so only a pass that reads
+  // its open pull requests again before it refills may wait: an old list must never start a review.
+  const waitForFreedLane = (): void => {
+    if (refillTail.length > 0 && deps.readOpenPrsForRefill !== undefined) waitForAnyLane();
+  };
   // W1-T17809: a fan-out that outlasts the grace refills freed lanes while it runs. A shorter one arms below, once it ended.
   const armRefill = (): void => {
     refillArmed = true;
-    // Any lane that frees wakes a waiting tail, whichever pass holds it: a pass that found every lane busy owns no review, so
-    // no lane of its own could ever wake it.
-    if (refillTail.length > 0) waitForAnyLane();
+    waitForFreedLane();
     if (unsettledSpawning < spawning.length) void refillFreedLanes();
   };
   const armDuringFanOut = setTimeout(armRefill, LIGHT_PASS_REFILL_GRACE_MS);
@@ -39465,7 +39469,7 @@ async function runSweepLightPassCore(
   if (detachedNumbers.size > 0) await new Promise<void>((resolve) => setImmediate(resolve));
   if (!refillArmed) {
     refillArmed = true;
-    if (refillTail.length > 0) waitForAnyLane();
+    waitForFreedLane();
   }
   // W1-T9904: a review may have settled before its release callback could reach this controller.
   if (unsettledSpawning < spawning.length || (refillTail.length > 0 && returnedToOrdinaryWidth())) {

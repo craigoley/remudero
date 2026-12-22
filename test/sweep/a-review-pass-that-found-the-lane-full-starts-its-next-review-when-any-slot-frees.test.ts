@@ -6,7 +6,7 @@ import {
 } from "#test/helpers/sweep-test.js";
 
 // W1-T17809. Measured on the Azure ledger, 2026-12-21 02:00Z to 12-22 02:20Z: at least one review slot stood free while green
-// pull requests waited for 23.2% of the day. A pass that found every lane busy was never woken when one freed, and no pass
+// pull requests waited for about 17% of the day. A pass that found every lane busy was never woken when one freed, and no pass
 // refilled a lane until its own fan-out ended. Every stamp below is aged only against the clock the fixture injects.
 
 const NOW = Date.now();
@@ -70,6 +70,10 @@ function harness(extra: Partial<SweepDeps> = {}) {
   return { deps, hold, started, rows, peak: () => peak, finish };
 }
 
+/** One light pass as the daemon runs it: a refill reads the pass's open pull requests again. */
+const lightPass = (prs: OpenPrView[], deps: SweepDeps, policy: ReturnType<typeof lanes>) =>
+  runSweepLightPass(prs, { readOpenPrsForRefill: async () => prs, ...deps }, policy);
+
 /** A pass whose fan-out does not end until `slow` opens: an approved pull request's arm call is still running. */
 function slowFanOut() {
   const slow = gate();
@@ -86,9 +90,9 @@ function slowFanOut() {
 test("W1-T17809 criterion 1: a pass that found every lane busy starts its next review when another pass frees one", async () => {
   const h = harness();
   try {
-    await runSweepLightPass([pr(1), pr(2)], h.deps, lanes(2));
+    await lightPass([pr(1), pr(2)], h.deps, lanes(2));
     await quiet();
-    await runSweepLightPass([pr(3), pr(4)], h.deps, lanes(2));
+    await lightPass([pr(3), pr(4)], h.deps, lanes(2));
     await quiet();
     assert.deepEqual(h.started, [1, 2], "control: the second pass found both lanes busy");
     h.hold(1).resolve();
@@ -107,9 +111,9 @@ test("W1-T17809 criterion 1: a pass that found every lane busy starts its next r
 test("W1-T17809 criterion 1: a pass whose own review still runs is woken by a lane another pass frees", async () => {
   const h = harness();
   try {
-    await runSweepLightPass([pr(1)], h.deps, lanes(2));
+    await lightPass([pr(1)], h.deps, lanes(2));
     await quiet();
-    await runSweepLightPass([pr(2), pr(3)], h.deps, lanes(2));
+    await lightPass([pr(2), pr(3)], h.deps, lanes(2));
     await quiet();
     assert.deepEqual(h.started, [1, 2], "control: the second pass filled the last lane and left one head waiting");
     h.hold(1).resolve();
@@ -125,7 +129,7 @@ test("W1-T17809 criterion 2: a lane freed while the pass's fan-out still runs is
   const fan = slowFanOut();
   const h = harness(fan.extra);
   let ended = false;
-  const pass = runSweepLightPass([pr(1), pr(2), pr(3), fan.approved], h.deps, lanes(2)).then(() => { ended = true; });
+  const pass = lightPass([pr(1), pr(2), pr(3), fan.approved], h.deps, lanes(2)).then(() => { ended = true; });
   try {
     await quiet();
     assert.deepEqual([fan.armCalls(), ended], [1, false], "control: the fan-out waits on its arm call");
@@ -151,7 +155,7 @@ test("W1-T17809 criterion 2: a refill beside the fan-out leaves a lane for each 
     if (p.prNumber === 2) { waiting = true; await pick.promise; }
     return { ok: true, state: "OPEN", headSha: p.headSha };
   } });
-  const pass = runSweepLightPass([pr(1), pr(2), pr(3), pr(4), fan.approved], h.deps, lanes(2));
+  const pass = lightPass([pr(1), pr(2), pr(3), pr(4), fan.approved], h.deps, lanes(2));
   try {
     await quiet();
     assert.deepEqual([h.started, waiting], [[1], true], "control: the second pick is still on its way");
@@ -177,10 +181,10 @@ test("W1-T17809 criterion 3: however many passes wait for one head, a freed lane
     let selections = 0;
     h.deps.selectAdaptiveReviewWidth = () => { selections++; return 1; };
     try {
-      await runSweepLightPass([pr(1)], h.deps, lanes(1));
+      await lightPass([pr(1)], h.deps, lanes(1));
       await quiet();
-      for (let i = 0; i < passes; i++) await runSweepLightPass([pr(3)], h.deps, lanes(1));
-      await runSweepLightPass([pr(4)], h.deps, lanes(1));
+      for (let i = 0; i < passes; i++) await lightPass([pr(3)], h.deps, lanes(1));
+      await lightPass([pr(4)], h.deps, lanes(1));
       await quiet();
       assert.deepEqual(h.started, [1], "control: every later pass found the lane busy");
       selections = 0;
@@ -205,15 +209,30 @@ test("W1-T17809 criterion 3: however many passes wait for one head, a freed lane
 test("W1-T17809 criterion 4: a drain closes the wait: a lane freed after it starts nothing", async () => {
   const h = harness();
   try {
-    await runSweepLightPass([pr(1)], h.deps, lanes(1));
+    await lightPass([pr(1)], h.deps, lanes(1));
     await quiet();
-    await runSweepLightPass([pr(3)], h.deps, lanes(1));
+    await lightPass([pr(3)], h.deps, lanes(1));
     await quiet();
     const drained = drainInFlightReviews({ boundMs: 1000 });
     h.hold(1).resolve();
     assert.equal(await drained, 0);
     await quiet();
     assert.deepEqual(h.started, [1]);
+  } finally {
+    await h.finish();
+  }
+});
+
+test("W1-T17809: a pass that cannot read its pull requests again does not wait for a lane", async () => {
+  const h = harness({ readOpenPrsForRefill: undefined });
+  try {
+    await lightPass([pr(1)], h.deps, lanes(1));
+    await quiet();
+    await lightPass([pr(3)], h.deps, lanes(1));
+    assert.deepEqual(h.started, [1], "control: the second pass found the lane busy");
+    h.hold(1).resolve();
+    await quiet();
+    assert.deepEqual(h.started, [1], "an old list starts no review");
   } finally {
     await h.finish();
   }
