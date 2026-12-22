@@ -775,8 +775,6 @@ export function handoffReceiptsToCarry(rawLines: readonly string[]): Array<[stri
 export const BOOT_CADENCE_GATE_BOUND_MS = 10 * 60_000;
 /** How long a running tick goes before the due timer asks auto-triage again; its policy still decides any fire. */
 export const AUTO_TRIAGE_REARM_MS = 15 * 60_000;
-/** W1-T17994: how long a running tick goes before the due timer lands queued feedback again. */
-export const FEEDBACK_LANDING_REARM_MS = 15 * 60_000;
 
 /** W1-T9119: the decompressed bytes the retro check's ledger read would open, and the rotations behind the figure. */
 export interface RetroReadProjection { projectedBytes: number; rotations: number; undigested: number; unreadable?: string[] }
@@ -1287,7 +1285,8 @@ export interface DaemonOpts {
   bootCadenceGateBoundMs?: number;
   /** How long a running tick goes before the due timer checks auto-triage again (default {@link AUTO_TRIAGE_REARM_MS}). */
   autoTriageRearmMs?: number;
-  /** W1-T17994: the same for the feedback-landing sweep (default {@link FEEDBACK_LANDING_REARM_MS}). */
+  /** W1-T17994: the least time between the end of one feedback landing and the start of the next, whichever path asks
+   *  for it (default: one poll interval, the pace an idle loop has always landed at). */
   feedbackLandingRearmMs?: number;
   /** How long a lifetime runs before a freshness restart may take it (default {@link FRESHNESS_MIN_LIFETIME_MS}, the
    *  operator ruling of 2026-10-17). A test of a different restart mechanic passes 0 to reach it at once. */
@@ -9203,9 +9202,9 @@ export async function runDaemon(
       },
     };
   };
-  // Feedback-landing sweep, on the same once-per-iteration cadence; boot already runs it once. This is
-  // the per-poll half, so an entry captured or failed to land BETWEEN polls is still found within one
-  // cycle. Best-effort (W1-T530 part ii). W1-T17994: an iteration can last hours, so the due timer runs it again too.
+  // Feedback-landing sweep, so an entry captured or failed to land BETWEEN polls is still found within about one poll
+  // interval. Best-effort (W1-T530 part ii). W1-T17994: an iteration can last hours, or a few seconds, so its top and
+  // the due timer share one flight and one interval: whichever asks first once the interval has passed runs it.
   let lastFeedbackLandingAtMs: number | undefined;
   const feedbackLanding = cadenceFlight(async (): Promise<void> => {
     try {
@@ -9221,7 +9220,7 @@ export async function runDaemon(
       lastFeedbackLandingAtMs = daemonClock.now();
     }
   });
-  const feedbackLandingRearmMs = opts.feedbackLandingRearmMs ?? FEEDBACK_LANDING_REARM_MS;
+  const feedbackLandingRearmMs = opts.feedbackLandingRearmMs ?? pollIntervalMs;
   const feedbackLandingRearmed = (): boolean =>
     lastFeedbackLandingAtMs !== undefined && daemonClock.now() - lastFeedbackLandingAtMs >= feedbackLandingRearmMs;
   const tickSweepsWired = deps.sweepOrphans !== undefined || deps.sweepFeedbackLanding !== undefined || deps.checkGithubPosture !== undefined;
@@ -9237,7 +9236,7 @@ export async function runDaemon(
       }
     }
 
-    if (deps.sweepFeedbackLanding) await feedbackLanding.run();
+    if (deps.sweepFeedbackLanding && (lastFeedbackLandingAtMs === undefined || feedbackLandingRearmed())) await feedbackLanding.run();
 
     // GitHub-side posture drift check, on the same once-per-iteration cadence. The hook throttles the actual read to
     // at most once a day, so most ticks cost nothing. A non-empty return is LEDGERED — never gated, never a continue,

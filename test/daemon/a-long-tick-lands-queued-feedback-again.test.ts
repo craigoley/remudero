@@ -106,4 +106,22 @@ test("W1-T17994 invariant: a landing never runs beside another, and not again be
     quiet.releaseLane();
   }
   await second;
+
+  // Short rounds: the top of a round asks for a landing too, so it must keep the same interval.
+  for (const rearmMs of [undefined, 60_000]) {
+    const short = heldTick();
+    short.releaseLane();
+    let stop = false;
+    const idle = daemon.runDaemon(onePlanTask(), {
+      ...short.deps, ...hostIndependentDaemonDeps(), now: () => new Date(), sleep: () => pause(1),
+      checkStop: () => (stop ? "fixture: enough rounds seen" : undefined),
+    }, { pollIntervalMs: 60_000, feedbackLandingRearmMs: rearmMs });
+    try {
+      assert.ok(await within(() => short.ticks() >= 4), `positive control: saw ${short.ticks()} round(s)`);
+      assert.equal(short.seen.landings, 1, "later rounds inside the interval do not land again");
+    } finally {
+      stop = true;
+    }
+    await idle;
+  }
 });
