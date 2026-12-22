@@ -10554,6 +10554,9 @@ export interface OpenPrView {
    *  stale-pending rows never match, failing toward the catch-all escalate rather than an
    *  indefinite silent wait on state we cannot date. */
   checksPendingSince?: string;
+  /** ISO-8601 time the last required check passed on this head ({@link checksGreenSinceFromRollup}); set only when
+   *  `checksState` is `green` and every required check names its time. Review precedence dates the wait from it. */
+  checksGreenSince?: string;
   /** W1-T16911 — ISO-8601 start of the EARLIEST non-review check or status on this head ({@link ciStartedAtFromRollup}),
    *  whatever its state. The refresh admission reads it as proof a refreshed head's CI has started while no required
    *  check is yet pending. Absent means nothing but the review has registered on the head. */
@@ -11185,6 +11188,22 @@ export function checksPendingSinceFromRollup(
   const unresolved = (context.workflowRuns ?? []).filter((run) => !run.conclusion);
   const evidence = unresolved.length === 1 ? unresolved[0]?.activeCiRerun : undefined;
   return evidence?.headSha === context.headSha ? evidence.startedAt : undefined;
+}
+
+/** When this head turned green: the latest finish among its required checks. A check that is pending, failed or missing, or
+ *  that names no time, dates nothing. The rollup is the head's own, so a push starts again from its new checks. */
+export function checksGreenSinceFromRollup(rollup: RollupCheckEntry[] | undefined, requiredContexts: Iterable<string> | undefined): string | undefined {
+  const required = requiredContexts === undefined ? undefined : [...requiredContexts];
+  // Without the required list, "green" only means that what has registered so far passed.
+  if (required === undefined || required.length === 0 || checksStateFromRollup(rollup, required) !== "green") return undefined;
+  let latest: number | undefined;
+  for (const check of requiredCheckGate(rollup, required).gate) {
+    // A commit status finishes the moment it is posted, and its post time is its `startedAt`.
+    const finished = Date.parse(check.completedAt ?? (check.state === undefined ? "" : check.startedAt ?? ""));
+    if (Number.isNaN(finished)) return undefined;
+    latest = Math.max(latest ?? finished, finished);
+  }
+  return latest === undefined ? undefined : clockFromMillisFn(() => latest).iso();
 }
 
 /** W1-T16911 — the earliest start among the head's non-review entries, check runs and statuses alike, latest attempt
@@ -24965,6 +24984,10 @@ export interface DetachedSweepActionDescriptor {
 }
 
 const detachedSweepActions = new Map<Promise<void>, DetachedSweepActionRegistration>();
+const lightPassActionLengths: number[] = [];
+/** W1-T17813: how long each light-pass action this process finished took, one number per action. The restart drain predicts
+ *  the actions in flight from them; with none finished, or one older than all of them, the wait stays unmeasured. */
+export function lightPassActionLengthsMs(): readonly number[] { return lightPassActionLengths; }
 const detachedPhaseListeners = new Set<() => void>();
 const detachedDescriptors = new WeakMap<DetachedSweepActionDescriptor, Promise<void>>();
 const fixAdmissionSince = new Map<string, number>();
@@ -25060,7 +25083,10 @@ export function detachSweepAction(
     () => undefined,
   );
   detachedSweepActions.set(held, registration);
-  void held.finally(() => detachedSweepActions.delete(held));
+  void held.finally(() => {
+    detachedSweepActions.delete(held);
+    if (registration.actionKind === "light-pass-action") lightPassActionLengths.push(Math.max(1, systemClock.now() - registration.startedAtMs));
+  });
   return onPhase;
 }
 
@@ -29236,8 +29262,9 @@ async function runSweepPinned(
     ledger: ledgerLines,
   });
   const loopRemedyDue = async (pr: OpenPrView, decision: LoopDecision): Promise<boolean> => {
-    if (deps.dryRun || decision.route === "continue" || decision.route === "await-operator" ||
-        (decision.route !== "push-through" && deps.parkedPr === undefined) || pr.progressEscalation !== undefined) return false;
+    // W1-T17912: a split or a rebuild is recorded only, because 10 of the 11 PRs the price chose for one went on to merge.
+    // It may act again when, of at least 20 settled PRs whose loop.decision row recorded one, 80% closed unmerged.
+    if (deps.dryRun || decision.route !== "push-through" || pr.progressEscalation !== undefined) return false;
     const lastJudgment = ledgerLines.findLast(row => row.pr_number === pr.prNumber && row.head_sha === pr.headSha &&
       (row.step === "fix.progress_judged" || row.step === "fix.progress_reused"));
     if (lastJudgment?.verdict === "escalate") return false;
@@ -31155,6 +31182,12 @@ async function runSweepPinned(
     if (row.step === "sweep.disposed" && typeof row.pr_number === "number" && row.loop_decision !== undefined)
       loopDecisions.set(row.pr_number, row.loop_decision);
   }
+  // W1-T17912: a PR is recorded once, and once more when a PR first recorded with no remedy reaches one.
+  const takesNoRemedy = (route: unknown): boolean => route === "continue" || route === "await-operator";
+  const loopRouteUnrecorded = (prNumber: number, decision: LoopDecision): boolean => {
+    const last = loopDecisions.get(prNumber) as { route?: unknown } | undefined;
+    return last === undefined || (takesNoRemedy(last.route) && !takesNoRemedy(decision.route));
+  };
   const recordLoopDecision = (pr: OpenPrView, decision: LoopDecision, shadow: boolean) => {
     const receipt = { ts: clockFromMillisFn(() => now).iso(), step: "loop.decision", run_id: deps.runId, task_id: pr.taskId ?? "SWEEP",
       pr_number: pr.prNumber, head_sha: pr.headSha, shadow, ...decision };
@@ -31337,7 +31370,7 @@ async function runSweepPinned(
     }
 
     const observation = loopObservations.get(lightPassHeadKey(pr));
-    if (!deps.dryRun && observation && !loopDecisions.has(pr.prNumber)) recordLoopDecision(pr, observation, true);
+    if (!deps.dryRun && observation && loopRouteUnrecorded(pr.prNumber, observation)) recordLoopDecision(pr, observation, true);
     // Preview writes nothing; unchanged contradictory reviews checkpoint only when backoff is due.
     if (!deps.dryRun && !quietContradictoryRows.has(index) && !(deduped && gardenRecordRefusals.has(pr.prNumber))) {
       // W1-T2345 — this PASS's own repeat-streak figures, computed once per PR earlier in the walk
@@ -34035,31 +34068,8 @@ async function runSweepPinned(
                   return false;
                 }
                 if (loopDecision && await loopRemedyDue(pr, loopDecision)) {
-                  const route = loopDecision.route;
-                  const why = `loop decision ${loopDecision.trigger}: ${route}`;
-                  const host = deps.parkedPr;
-                  if ((route === "split" || route === "close-and-rebuild") && host) {
-                    const remedy = route === "split" ? "split-follow-up" : route;
-                    const parkedFacts = await parkedPrFacts(pr, { redChecks: redCheckNames(pr).filter(r => !r.startsWith("review:")),
-                      fixModelOrder: policy.fixModelOrder ?? DEFAULT_FIX_MODEL_ORDER }, ledgerLines, host);
-                    const parked = await actOnParkedPr(pr, { remedy, reason: why, inputCriteria: parkedFacts.unmetCriteria },
-                      parkedFacts, ledgerLines, host, { runId: deps.runId, ledgerTaskId: escalationTaskIdFor(pr),
-                        nowIso: clockFromMillisFn(() => now).iso(), cause: "loop-decision", text: why,
-                        append: row => appendLine(deps.ledgerPath, row), ...parkedPrLiveHead(deps, pr) });
-                    if (parked.liveHeadSha !== undefined || parked.heldTaskId !== undefined && parked.error === undefined) {
-                      acted = parked.liveHeadSha === undefined;
-                      spent = false;
-                      byDisposition[disposition]--;
-                      disposition = "wait";
-                      byDisposition[disposition]++;
-                      ruleBlockerByIndex.set(prIndex, acted && parked.remedy === "split-follow-up" ? "awaiting-review" : "other");
-                      reason = parked.reason;
-                      if (acted) recordLoopDecision(pr, { ...loopDecision, route: parked.remedy === "split-follow-up" ? "split" : "close-and-rebuild" }, false);
-                      return false;
-                    }
-                  } else if (route === "push-through") {
-                    pushThrough = loopDecision;
-                  }
+                  const why = `loop decision ${loopDecision.trigger}: ${loopDecision.route}`;
+                  pushThrough = loopDecision;
                   progressDecision = { verdict: "continue", reason: why };
                   pr.progressContinue = { reason: why };
                   return true;
