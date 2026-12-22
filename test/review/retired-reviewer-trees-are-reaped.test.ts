@@ -9,6 +9,7 @@ import type { Config } from "#src/lib/config.js";
 import { ReviewerWorktreeLeasedError, withReviewerWorktreeLease } from "#src/lib/reviewer-worktree-lease.js";
 import { DEFAULT_WORKTREE_REAP_GRACE_MS, worktreeRemoveAsync } from "#src/lib/worker.js";
 import { gitRepo, type GitRepo } from "#test/helpers/git-repo.js";
+import { noProcessTableCensus } from "#test/helpers/no-process-table.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
@@ -17,10 +18,12 @@ const reaperModule = existsSync(join(REPO_ROOT, "src", "lib", "reviewer-tree-rea
   ? await import("#src/lib/reviewer-tree-reaper.js") : undefined;
 type Reap = typeof import("#src/lib/reviewer-tree-reaper.js").reapRetiredReviewerTreesAsync;
 // W1-T14886: the reaper also walks the cut directory beside the code checkout; a fixture names its own code root so
-// a pass never reads the real checkout's neighbours.
+// a pass never reads the real checkout's neighbours. A hosted runner has processes the census may not read, which
+// keep every tree, so a pass here has no process table unless its test supplies one (or asks for the real one).
 const reap: Reap = (config, log, opts = {}) => {
   assert.ok(reaperModule, "the production reviewer tree reaper must exist");
-  return reaperModule.reapRetiredReviewerTreesAsync(config, log, { codeRoot: join(config.root, "code"), ...opts });
+  return reaperModule.reapRetiredReviewerTreesAsync(config, log, { codeRoot: join(config.root, "code"),
+    processCwdCensus: noProcessTableCensus, ...opts });
 };
 
 interface Row { step: string; extra?: Record<string, unknown> }
@@ -352,7 +355,10 @@ test("W1-T17985: a tree a review child still works in is kept after the daemon t
     const child = spawn("sleep", ["60"], { cwd: tree, stdio: "ignore" });
     t.after(() => { child.kill("SIGKILL"); });
     await once(child, "spawn");
-    assert.deepEqual((await reap(f.config, f.log, opts)).kept, [{ name, reason: "live-cwd" }], "the real census sees the child");
+    // The real census: it finds the child, or meets a process it may not read first. The tree stays either way.
+    const real = await reap(f.config, f.log, { ...opts, processCwdCensus: undefined });
+    assert.deepEqual(real.removed, []);
+    assert.match(real.kept.map((k) => `${k.name} ${k.reason}`).join(), new RegExp(`^${name} (live-cwd|cwd-unknown)$`));
     child.kill("SIGKILL");
     await once(child, "exit");
   }
