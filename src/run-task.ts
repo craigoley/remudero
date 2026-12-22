@@ -1521,7 +1521,7 @@ import { findBuilderTranscript, fixLineageReplayCommand, LINEAGE_ARM_TOOLS, line
   type FixLineageCase, type FixLineagePorts } from "./lib/fix-lineage-replay.js";
 import { judgeInstanceLiveness, readLivenessRows, LIVENESS_WINDOW_MS } from "./lib/fleet-liveness.js";
 import { SEEDED_GOLDENS, replayGoldens, replayPassRate, recordReplayResults, type GoldenTask } from "./lib/replay.js";
-import { loadMounts, loadMountsWithFallback, mountsPath, resolveMount, type Mount, type Mounts } from "./lib/mounts.js";
+import { loadMounts, loadMountsWithFallback, mountsPath, resolveClaudeModelAlias, resolveMount, type Mount, type Mounts } from "./lib/mounts.js";
 import { runFixSelfCheckWith, type FixSelfCheckRunArgs } from "./lib/fix-self-check.js";
 import { loadMountHeadroomCells, MountSweepChildError } from "./lib/mount-exploration.js";
 import {
@@ -36932,8 +36932,11 @@ function createInboxBakeoffReplay(
             if (error instanceof OpenWeightAllowanceExhaustedError) refusals.set(candidate.id, error.limit);
             throw error;
           }
-          if (result.budgetRefused) {
-            const reason = result.cashAllowanceLimit ?? "fleet";
+          // The CLI answers from the next model when it cannot serve this one: that sample measures the other model.
+          const exact = resolveClaudeModelAlias(candidate.model, mounts.capabilities);
+          const answeredBy = !cash && result.servedModel && !result.servedModel.startsWith(exact) ? result.servedModel : undefined;
+          if (result.budgetRefused || answeredBy) {
+            const reason = answeredBy ? `answered by ${answeredBy}` : result.cashAllowanceLimit ?? "fleet";
             refusals.set(candidate.id, reason);
             return { ...result, text: "", blocks: [], usageRefusal: { matched: reason } };
           }
