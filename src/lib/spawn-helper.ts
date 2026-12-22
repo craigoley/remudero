@@ -229,7 +229,8 @@ export function startSpawnHelper(options: SpawnHelperOptions = {}): SpawnHelper 
       const id = nextId++;
       const line = JSON.stringify({ id, file: request.file, args: request.args ?? [], cwd: request.cwd,
         env: request.env ?? process.env, timeoutMs: request.timeoutMs, killSignal: request.killSignal,
-        maxBuffer: request.maxBuffer,
+        // JSON has no Infinity: it would arrive as null, which execFile reads as a bound of nothing at all.
+        maxBuffer: request.maxBuffer === Infinity ? Number.MAX_SAFE_INTEGER : request.maxBuffer,
         input: request.input === undefined ? undefined : Buffer.from(request.input).toString("base64") });
       return routed(new Promise<SpawnResult>((resolve) => {
         const waiting: Pending = { resolve, syncMs: 0 };
