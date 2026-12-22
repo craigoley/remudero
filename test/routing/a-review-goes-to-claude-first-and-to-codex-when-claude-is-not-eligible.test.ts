@@ -117,6 +117,7 @@ async function route(root: string, run: Run): Promise<WorkerSelectionAssignment>
     ...(run.excludeProviders ? { excludeProviders: run.excludeProviders } : {}),
     config: config(root),
     providerRouting: {
+      modelTrials: () => [],
       readClaudeHealth: async () => ({ degradedModels: [], source: "fresh", observedAtMs: NOW }),
       readClaude: async () => run.claude ?? capacity("claude", run.claudeUsed ?? 40),
       readCodex: async (_config, request) => capacity("codex", run.codexUsed ?? 40, request.selectedModel ?? "gpt-6.1-sol"),

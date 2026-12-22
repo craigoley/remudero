@@ -136,6 +136,7 @@ async function route(root: string, run: Run): Promise<Routed> {
     ...(run.excludeProviders ? { excludeProviders: run.excludeProviders } : {}),
     config: config(root),
     providerRouting: {
+      modelTrials: () => [],
       readClaudeHealth: async () => ({ degradedModels: [], source: "fresh", observedAtMs: NOW }),
       readClaude: async () => run.claude ?? capacity("claude", run.claudeUsed ?? 10),
       readCodex: async (_config, request) => {

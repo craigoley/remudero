@@ -7,6 +7,7 @@ import test, { type TestContext } from "node:test";
 
 import { confidenceSequenceRadius, evaluateModelTrial, MODEL_TRIAL_RESULT_STEP, modelTrialArm, modelTrialPublication, modelTrialResultPath,
   MODEL_TRIALS_FILE, parseModelTrials, readModelTrials, recordModelTrialResults, routeModelTrial, type ModelTrial, type ModelTrialArm } from "#src/lib/model-trial.js";
+import { fixArmEvidence, fixRoutingWeights } from "#src/lib/fix-routing-learner.js";
 import { loadMounts, mountsPath } from "#src/lib/mounts.js";
 import { ProviderCapacityBlockedError } from "#src/lib/worker-provider.js";
 import { createClaudeExecutableCache, spawnWorker, type SpawnWorkerArgs, type WorkerSelectionAssignment } from "#src/lib/worker.js";
@@ -359,4 +360,47 @@ test("a build spawn runs its arm's exact model and records the draw before the c
   assert.ok(reviewed, "the review spawned");
   assert.equal(reviewed.routing.model_trial, undefined);
   assert.equal(reviewed.requested.model, "opus");
+});
+
+test("both arms of a trial choose their provider by the same draw, on every attempt of a task", async (t) => {
+  const root = scratch(t);
+  // Without a balanced preference, or while it stands aside, a balanced spawn is auctioned between the two subscriptions.
+  mkdirSync(dirname(mountsPath(root)), { recursive: true });
+  writeFileSync(mountsPath(root), readFileSync(mountsPath(REPO_ROOT), "utf8").replace("    balanced: codex\n", ""));
+  const capabilities = loadMounts(mountsPath(root)).capabilities!;
+  assert.equal(capabilities.providerPreference?.balanced, undefined, "the fixture's balanced work is auctioned");
+  const [newer, older] = capabilities.claudeCandidates!.balanced! as [string, string];
+  const now = Date.parse("2026-03-05T12:00:00.000Z");
+  // Only the older model has a record on fixes, so a learner that weighed the two models would treat the arms differently.
+  const evidence = fixArmEvidence(Array.from({ length: 1000 }, (_, i) => ({ ts: iso(now), task_id: "W1-T1", step: "fix.done",
+    subtype: i < 900 ? "success" : "commit_refused", provider: "claude", selected_model: older })), now);
+  const seen = new Set<string>();
+  for (let i = 0; i < 12; i++) {
+    const taskId = `W1-T${i}`;
+    const drawn: unknown[] = [];
+    // The same task with the trial's two models exchanged: everything but the model must stay the same.
+    for (const [baseline, candidate] of [[older, newer], [newer, older]] as const) for (const attempt of [1, 2]) {
+      const trial = { ...openTrial(), capability: "balanced" as const, arms: { baseline: { modelId: baseline }, candidate: { modelId: candidate } } };
+      const rows: WorkerSelectionAssignment[] = [];
+      const decisions: unknown[] = [];
+      const window = (name: string) => [{ name, usedPercent: 40, resetsAt: now / 1000 + 30 * 3600 }];
+      await spawnModel(root, trial, { taskId, runId: `run-${taskId}-${attempt}`, model: "sonnet", workerClass: "fix",
+        config: { claudeBin: "/unused", root, workerProviders: { enabled: ["claude", "codex"], codexBin: "/unused/codex", reservePercent: 5 } } as never,
+        onSelectionAssignment: (assignment) => rows.push(assignment),
+        providerRouting: {
+          modelTrials: () => [trial], now: () => now, writeStatus: () => {},
+          readClaudeHealth: async () => ({ degradedModels: [], source: "fresh", observedAtMs: now }),
+          readClaude: async () => ({ provider: "claude", readable: true, windows: window("claude weekly") }),
+          readCodex: async () => ({ provider: "codex", readable: true, windows: window("codex weekly"), model: "gpt-6.1-sol", effort: "high" }),
+          spawnCodex: async () => { throw new Error("the row is recorded before the call"); },
+          learnedArms: { evidence, weigh: (arms, seed) => fixRoutingWeights(evidence, arms, seed), onDecision: (fields) => decisions.push(fields.applied) },
+        } });
+      const routing = rows[0]!.routing;
+      assert.equal(routing.decision?.ab, undefined, "a trial task joins no provider experiment");
+      drawn.push({ provider: rows[0]!.selected.provider, propensity: routing.propensity, learned: decisions });
+    }
+    for (const other of drawn.slice(1)) assert.deepEqual(other, drawn[0], taskId);
+    seen.add((drawn[0] as { provider: string }).provider);
+  }
+  assert.deepEqual([...seen].sort(), ["claude", "codex"], "the control: the auction serves both providers");
 });
