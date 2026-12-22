@@ -2315,7 +2315,7 @@ function* attemptArmSteps(
         deps.say(`automerge.arm_base_moved_retry (W1-T17874): main moved during the merge; retry ` +
           `${baseMovedRetries + 1}/${ARM_BASE_MOVED_MAX_RETRIES} starts over with every check: ${prUrl}`);
         yield* step(() => (deps.sleep ?? deps.sleepSync)?.(REST_MERGE_UNSETTLED_RETRY_INTERVAL_MS));
-        return yield* attemptArmSteps(prUrl, deps, priorHeadSha, isDraft, baseMovedRetries + 1);
+        return yield* attemptArmSteps(prUrl, deps, passContext, priorHeadSha, isDraft, baseMovedRetries + 1);
       }
     }
     // GitHub REFUSES to enable auto-merge on an ALREADY-mergeable PR ("Pull request is in clean
