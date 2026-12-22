@@ -20,7 +20,7 @@ import { liveShadowPairPorts, postedLiveReviewOf, shadowAttemptIdFor, shadowPair
 import { providerEligibility } from "./worker-provider.js";
 
 /** The share of heads both models review again, by the live verdict: a failed head may prove a defect, the rarer case. */
-export const TRIAL_HEAD_SHARES: Readonly<Record<PostedLiveReview["verdict"], number>> = { FAIL: 1 / 8, PASS: 1 / 16 };
+export const TRIAL_HEAD_SHARES: Readonly<Record<PostedLiveReview["verdict"], number>> = { FAIL: 1 / 4, PASS: 1 / 16 };
 
 const draw = (...parts: string[]): number => createHash("sha256").update(parts.join("\0")).digest().readUInt32BE(0) / 0x1_0000_0000;
 
