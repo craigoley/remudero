@@ -13,7 +13,7 @@ import { prepareGardenTaskIds, gardenLedgerBucket, type GardenTaskIdMinter, type
 import { ghExec, ghTextAsync } from "./github-transport.js";
 import { PR_TERMINAL_STEP } from "./ledger-carry.js";
 import { createHash } from "node:crypto";
-import { ledgerRotationDigests, ledgerRotationEntries, readLedgerUnionRecordsSync, type LedgerGrepFsDeps, type LedgerRotationHook } from "./ledger-union.js";
+import { ledgerRotationDigests, ledgerRotationEntries, readLedgerUnionRecordsSync, type LedgerGrepFsDeps, type LedgerRotationHook, type LedgerRotationRecords } from "./ledger-union.js";
 import { machineShardFilingRefusal, machineShardLandingGuard, renderMachineShard } from "./machine-filing.js";
 import { retirementReopensAt, type RetirementDated } from "./mechanical-rulings.js";
 import { readLastGoodOpsCatalogSnapshot, readOpsCatalogSnapshotAsync } from "./ops-catalog-source.js";
@@ -92,6 +92,8 @@ export interface LadderKind {
   declaredOwners?: boolean;
   /** W1-T11097: the modules that measure this ladder's own cause; a remedy scoped to one is a relabel, so it escalates. */
   ownModules?: readonly string[];
+  /** W1-T17862: the fields of a `sweep.disposed` row this ladder reads. A read holds these alone; absent, the whole row. */
+  sweepFields?: readonly string[];
 }
 
 function flowCauseLabel(cause: string): string {
@@ -230,21 +232,38 @@ export function ladderDigestHolder(steps: readonly string[]): string {
  * decompresses only rotations cut since the last one; the rows are the full read's. Only a line naming a wanted step
  * (or a torn one) is parsed.
  */
-export function ladderRotationDigests(stateDir: string, steps: readonly string[], fsDeps?: LedgerGrepFsDeps): LedgerRotationHook {
+export function ladderRotationDigests(stateDir: string, steps: readonly string[], fsDeps?: LedgerGrepFsDeps,
+  sweepFields?: readonly string[]): LedgerRotationHook {
   const wanted = new Set(steps);
   const rawPattern = new RegExp([...wanted].map((name) => JSON.stringify(name).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).concat("^[^{]", "[^}]$").join("|"));
-  return ledgerRotationDigests(stateDir, (rows) => rows.filter((row) => wanted.has(row.step as string)),
-    { holder: ladderDigestHolder(steps), reducerVersion: LADDER_DIGEST_VERSION, rawPattern }, fsDeps).rotationRecords;
+  // The kept fields are part of the version, so a digest cut to other fields is never read as this one.
+  return ledgerRotationDigests(stateDir, (rows) => sweepRowsCutTo(sweepFields, rows.filter((row) => wanted.has(row.step as string))),
+    { holder: ladderDigestHolder(steps), reducerVersion: [LADDER_DIGEST_VERSION, ...(sweepFields ?? [])].join(","), rawPattern }, fsDeps).rotationRecords;
+}
+
+/** W1-T17862: `rows` with each `sweep.disposed` row cut to `fields`; every other row stays whole. */
+function sweepRowsCutTo(fields: readonly string[] | undefined, rows: Array<Record<string, unknown>>): Array<Record<string, unknown>> {
+  if (fields === undefined) return rows;
+  return rows.map((row) => row.step !== "sweep.disposed" ? row
+    : Object.fromEntries(["step", ...fields].flatMap((field) => row[field] === undefined ? [] : [[field, row[field]]])));
 }
 
 /** The ledger union the ladder reads: `steps` plus the kind's own receipt and escalation rows. Archived rotations come
- *  from {@link ladderRotationDigests}; an injected hook replaces them, and `null` parses every archive. */
+ *  from {@link ladderRotationDigests}; an injected hook replaces them, and `null` parses every archive and keeps whole rows. */
 export function readLadderRecords(stateDir: string, kind: LadderKind, steps: readonly string[] = ["sweep.disposed"],
   rotationRecords?: LedgerRotationHook | null): LedgerRecord[] {
   const step = [...new Set([...steps, kind.receiptStep, kind.escalatedStep, PR_TERMINAL_STEP])];
-  const hook = rotationRecords === undefined ? ladderRotationDigests(stateDir, step) : rotationRecords;
+  const hook = rotationRecords === undefined ? ladderRotationDigests(stateDir, step, undefined, kind.sweepFields) : rotationRecords;
+  // The live file is cut the same way before the union drops replays, so a row found there and in an archive is still one row.
+  const liveRecords = (path: string): LedgerRotationRecords => {
+    const tornLines: string[] = [];
+    const live = readLedgerUnionRecordsSync(stateDir, { step, refuseIncomplete: true, selectRotation: () => false, onTorn: (line) => void tornLines.push(line) });
+    if (live.unread.includes(path)) throw new Error(`${path} is unreadable`);
+    return { rows: sweepRowsCutTo(kind.sweepFields, live.rows), torn: live.torn, tornLines };
+  };
   const read = readLedgerUnionRecordsSync(stateDir, {
     step, requireArchives: true, refuseIncomplete: true, ...(hook === null ? {} : { rotationRecords: hook }),
+    ...(hook === null || kind.sweepFields === undefined ? {} : { liveRecords }),
   });
   if (!read.ok) throw new Error(`${kind.stem} ledger union unreadable: ${read.unread.join(", ") || "missing or incomplete rotations"}`);
   return read.rows as LedgerRecord[];

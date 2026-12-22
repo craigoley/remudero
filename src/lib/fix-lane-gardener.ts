@@ -70,6 +70,9 @@ export const FIX_LANE_LADDER: LadderKind = {
   escalationSummary: cause => `Fix-lane defect: ${cause} still costs PR-hours`,
   fallbackFiles: FIX_LANE_CODE,
   ownModules: ["src/lib/fix-lane-gardener.ts"],
+  // W1-T17862: about nine in ten rows a pass holds are sweep rows, and it reads only these of their fields.
+  sweepFields: ["ts", "run_id", "round_id", "pr_number", "pr_url", "head_sha", "blocker", "blocker_owner", "disposition", "acted", "arm_armed",
+    "arm_outcome", "reason", "red_checks", "elapsed_ms"],
 };
 
 export type InterventionKind = "push" | "close" | "unfiled-pr" | "update-branch" | "merge" | typeof HAND_BUILD_ACTION;
@@ -117,6 +120,20 @@ export const isFleetActor = (actor: string | null | undefined) => typeof actor =
 const STEPS = ["sweep.disposed", "fix.dispatch", "fix.done", "fix.commit_refused", "fix.stood_down", "pr.terminal", "automerge.arm_skipped",
   "fix.update_merge_adopted", "verdict", "verdict.merged", OPERATOR_INTERVENTION_STEP, FIX_PROMPT_LESSON_ASSIGNMENT,
   "fix.learnings_outcome"] as const;
+
+/** W1-T17862: a pass reads every sweep row the ledger kept, so its lookups go by pull request, never over all rows. Each list
+ *  keeps the order of `rows`, so the first or last match is the one a scan of all rows would find. */
+function sweepRowsByPr(rows: readonly LedgerRecord[]): ReadonlyMap<number, readonly LedgerRecord[]> {
+  const byPr = new Map<number, LedgerRecord[]>();
+  for (const r of rows) {
+    if (r.step !== "sweep.disposed") continue;
+    const pr = Number(r.pr_number);
+    const own = byPr.get(pr);
+    if (own) own.push(r);
+    else byPr.set(pr, [r]);
+  }
+  return byPr;
+}
 
 interface DefectEvent { pr: number; at: number; key: string; evidence: string; elapsedMs?: number }
 
@@ -372,6 +389,9 @@ export function defectEventsOf(records: readonly LedgerRecord[], now: number, so
   }
   const doneByRound = new Map<string, LedgerRecord>();
   for (const r of rows) if (r.step === "fix.done" && typeof r.round_id === "string") doneByRound.set(r.round_id, r);
+  const sweepsByPr = sweepRowsByPr(rows);
+  const dispatchByRound = new Map<unknown, LedgerRecord>();
+  for (const r of rows) if (r.step === "fix.dispatch" && !dispatchByRound.has(r.round_id)) dispatchByRound.set(r.round_id, r);
   const events: DefectEvent[] = [];
   const add = (r: LedgerRecord, key: string, evidence: string, pr = prOfRow(r, byHead, byRound), elapsedMs?: number) =>
     events.push({ pr, at: tsOf(r), key, evidence, elapsedMs: elapsedMs ?? (typeof r.elapsed_ms === "number" ? r.elapsed_ms : undefined) });
@@ -426,7 +446,7 @@ export function defectEventsOf(records: readonly LedgerRecord[], now: number, so
       if (outcome === "unstated" && tsOf(r) >= GLOSS_PARSER_FIX_AT) add(r, "fix-outcome:unstated", `the worker's FIX_OUTCOME line was not recognised${roundShape(r)}${quote(r.worker_tail)}`);
       if (outcome === "FIXED" && typeof r.pushed_head_sha === "string") pushed.set(r.pushed_head_sha, { pr, done: r });
       if (outcome === "FLAKE" && pr > 0) {
-        const dispatch = rows.find(d => d.step === "fix.dispatch" && d.round_id === r.round_id);
+        const dispatch = dispatchByRound.get(r.round_id);
         const set = dispatch ? checkSet(dispatch) : "";
         const prev = lastFlake.get(pr);
         if (set && prev !== undefined && prev !== set) add(r, "flake-repeated", `FLAKE answered again on a different failing set (${prev} then ${set})${quote(r.worker_tail)}`);
@@ -454,7 +474,7 @@ export function defectEventsOf(records: readonly LedgerRecord[], now: number, so
       } else if (["awaiting-arm", "armed-idle", "operator-hold"].includes(String(r.blocker))) pushed.delete(r.head_sha);
     } else if (r.step === "automerge.arm_skipped" && pr > 0) {
       if (r.lane !== undefined && r.lane !== "sweep") continue;
-      const candidates = rows.filter(d => d.step === "sweep.disposed" && Number(d.pr_number) === pr &&
+      const candidates = (sweepsByPr.get(pr) ?? []).filter(d =>
         (r.head_sha === undefined || d.head_sha === undefined || d.head_sha === r.head_sha) &&
         (r.run_id === undefined || d.run_id === undefined || d.run_id === r.run_id) &&
         Math.abs(tsOf(r) - tsOf(d)) <= 10 * 60_000);
@@ -472,9 +492,9 @@ export function defectEventsOf(records: readonly LedgerRecord[], now: number, so
 }
 
 /** The blocked span of one event: until the PR left the fix lane's hands, ended, or (still open) now. */
-function endOfEvent(e: DefectEvent, rows: readonly LedgerRecord[], terminal: ReadonlyMap<number, number>, outcomes: ReadonlyMap<number, PrOutcome>, now: number): number {
+function endOfEvent(e: DefectEvent, sweeps: ReadonlyMap<number, readonly LedgerRecord[]>, terminal: ReadonlyMap<number, number>, outcomes: ReadonlyMap<number, PrOutcome>, now: number): number {
   if (e.pr <= 0) return e.at + (e.elapsedMs ?? 0);
-  const released = rows.find(r => r.step === "sweep.disposed" && Number(r.pr_number) === e.pr && tsOf(r) > e.at && r.blocker_owner !== "fix-lane");
+  const released = sweeps.get(e.pr)?.find(r => tsOf(r) > e.at && r.blocker_owner !== "fix-lane");
   const ended = terminal.get(e.pr) ?? (() => { const o = outcomes.get(e.pr); const at = Date.parse(o?.at ?? ""); return o && o.state !== "open" && Number.isFinite(at) ? at : undefined; })();
   const candidates = [released ? tsOf(released) : undefined, ended].filter((n): n is number => n !== undefined && n >= e.at);
   return candidates.length ? Math.min(...candidates) : now;
@@ -484,11 +504,11 @@ export interface FixLaneInventory extends Inventory {
   interventions: { read: InterventionRead; byClass: Map<string, number>; total: number; fresh: OperatorInterventionRow[] };
 }
 
-function interventionCauseOf(events: readonly DefectEvent[], sweepRows: readonly LedgerRecord[], i: OperatorIntervention): { cause?: DefectEvent; key: string } {
+function interventionCauseOf(events: readonly DefectEvent[], sweeps: ReadonlyMap<number, readonly LedgerRecord[]>, i: OperatorIntervention): { cause?: DefectEvent; key: string } {
   const at = Date.parse(i.at);
   const handBuild = i.kind === HAND_BUILD_ACTION;
   const cause = handBuild ? undefined : events.findLast(e => e.pr === i.pr && i.pr > 0 && e.at <= at);
-  const key = cause?.key ?? (handBuild ? i.cause_class : undefined) ?? prCauseClass(sweepRows, i.pr, at);
+  const key = cause?.key ?? (handBuild ? i.cause_class : undefined) ?? prCauseClass(sweeps.get(i.pr) ?? [], i.pr, at);
   return { cause, key };
 }
 
@@ -501,10 +521,10 @@ export function fixLaneInventoryOf(records: readonly LedgerRecord[], tasks: Para
     const pr = Number(r.pr_number) || Number(/\/pull\/(\d+)$/.exec(String(r.pr_url ?? ""))?.[1]);
     if (r.step === "pr.terminal" && pr > 0 && Number.isFinite(tsOf(r))) terminal.set(pr, tsOf(r));
   }
-  const sweepRows = records.filter(r => r.step === "sweep.disposed" && Number(r.pr_number) > 0 && Number.isFinite(tsOf(r))).sort((a, b) => tsOf(a) - tsOf(b));
+  const sweeps = sweepRowsByPr(records.filter(r => r.step === "sweep.disposed" && Number(r.pr_number) > 0 && Number.isFinite(tsOf(r))).sort((a, b) => tsOf(a) - tsOf(b)));
   const byClass = new Map<string, number>();
   const read = interventions.ok ? [...interventions.interventions].filter(i => Number.isFinite(Date.parse(i.at))).sort((a, b) => Date.parse(a.at) - Date.parse(b.at)) : [];
-  const classified = read.map(i => ({ i, ...interventionCauseOf(events, sweepRows, i) }));
+  const classified = read.map(i => ({ i, ...interventionCauseOf(events, sweeps, i) }));
   // W1-T12836: a hand build answers a BUILD run the fleet ended, not a fix-lane defect, so it is recorded and never priced here.
   const list = classified.filter(({ i }) => i.kind !== HAND_BUILD_ACTION);
   const episodes: Episode[] = [];
@@ -522,7 +542,7 @@ export function fixLaneInventoryOf(records: readonly LedgerRecord[], tasks: Para
     ...(i.evidence !== undefined ? { evidence: i.evidence } : {}),
   })).filter(row => !recorded.has(interventionKey(row)));
   for (const e of events) {
-    const end = Math.min(Math.max(e.at, endOfEvent(e, sweepRows, terminal, outcomes, now)), now);
+    const end = Math.min(Math.max(e.at, endOfEvent(e, sweeps, terminal, outcomes, now)), now);
     const hours = (end - e.at) / HOUR + (weight.get(e) ?? 0) * OPERATOR_INTERVENTION_HOURS;
     const charge: Charge = { pr: e.pr, key: e.key, start: e.at, end, hours, reason: e.evidence, owner: "fix-lane" };
     episodes.push({ pr: e.pr, key: e.key, owner: "fix-lane", start: e.at, end, outcome: "cleared", eligible: true, charges: [charge] });
