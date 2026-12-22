@@ -19475,6 +19475,12 @@ function reviewerCodeRequeueReleases(row: Record<string, unknown>, delivered: Re
     (row.delivered_run_id === undefined || row.delivered_run_id === delivered.run_id);
 }
 
+/** W1-T17884: a pass of this exact head and input stands when reviewer code advances. Only one that names no full
+ *  reviewer-code sha is judged again, except the owner's (W1-T16845). A failure is always judged again. */
+function reviewerCodeKeepsPass(pr: Pick<OpenPrView, "headRefName">, delivered: Record<string, unknown>): boolean {
+  return delivered.state === "success" && (isFullReviewerCodeSha(delivered.reviewer_code_sha) || isOwnerMergeOnlyHead(pr.headRefName));
+}
+
 type ReviewerCodeRequeueDecision = { admit: boolean; reason: string };
 type ReviewerCodeRequeue = { reason: string } & (
   { kind: "waiting" | "already-pending" } |
@@ -19506,8 +19512,8 @@ async function reviewerCodeRequeue(
     }
   }
   if (delivered === undefined) return undefined;
-  // Preserve the owner's passing review. A requeue that already posted pending still needs a review.
-  if (isOwnerMergeOnlyHead(pr.headRefName) && delivered.state === "success" && (!requeued || pr.reviewState !== "pending")) {
+  // Preserve a passing review. A requeue that already posted pending still needs a review.
+  if (reviewerCodeKeepsPass(pr, delivered) && (!requeued || pr.reviewState !== "pending")) {
     return undefined;
   }
   const codeSha = delivered.reviewer_code_sha;
@@ -40314,7 +40320,10 @@ function reviewerCodeRequeueStanding(pr: OpenPrView, lines: ReadonlyArray<Record
   let queued = false;
   let pendingRun: string | undefined;
   for (const row of lines) {
-    if (delivered && reviewerCodeRequeueReleases(row, delivered)) { queued = true; continue; }
+    if (delivered && reviewerCodeRequeueReleases(row, delivered)) {
+      queued = pr.reviewState === "pending" || !reviewerCodeKeepsPass(pr, delivered);
+      continue;
+    }
     if (row.head_sha !== pr.headSha) continue;
     if (row.step === "review.posted" && row.task_id === taskId && row.pr_url === pr.prUrl &&
         row.review_input_digest === pr.reviewInputDigest && reviewPostOutcome(row) === "delivered") {
