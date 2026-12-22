@@ -96,4 +96,5 @@ test("W1-T17835 criterion 3: invariant:memory-high-still-holds — an own estima
   resetLearnedEstimateCacheForTests();
   assert.equal(classEstimate("review", store("large")).estimateMib, 1_820);
   assert.equal(charged("large"), 1_820);
+  assert.equal(verdict("large", 1_273, 2_942).admit, false, "and it still waits when that crosses memory.high");
 });
