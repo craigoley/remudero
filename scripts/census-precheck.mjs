@@ -67,6 +67,10 @@ import {
 import { DEPS_INTERFACE_BASELINE, DEPS_INTERFACE_CEILING_KEYS, depsInterfaceCounts } from "./deps-interface-census.mjs";
 import { HOUSE_LITERALS, houseLiteralCounts, listHouseLayoutSrcFiles, qualifiedRunTaskLayoutSplit } from "./house-layout-census.mjs";
 import {
+  BASELINE_PATH as WRITE_ONLY_LEDGER_STEP_BASELINE, GATE as WRITE_ONLY_LEDGER_STEP_GATE,
+  baselineOrderViolations, formatOrderReport, formatReport, parseBaseline, ratchetVerdict, scanLedgerSteps,
+} from "./write-only-ledger-step-ratchet.mjs";
+import {
   FIXTURE_COPY_CENSUS_FILENAME,
   FIXTURE_COPY_SIGNATURES,
   countFixtureCopiesInTexts,
@@ -2435,19 +2439,19 @@ export function ciScriptRatchetPopulation(ciYamlText, packageJsonText) {
   return [...keys].sort();
 }
 
-const WRITE_ONLY_LEDGER_STEP_BASELINE = "scripts/write-only-ledger-step-baseline.json";
 const WRITE_ONLY_LEDGER_STEP_SCRIPT = "scripts/write-only-ledger-step-ratchet.mjs";
 const WRITE_ONLY_LEDGER_STEP_CLI = fileURLToPath(new URL("./write-only-ledger-step-ratchet.mjs", import.meta.url));
+const WRITE_ONLY_LEDGER_SOURCE = /^src\/.+\.(?:ts|mts|mjs)$/;
 // BACKSTOP only: this ends a hung child as not measured. A healthy run took 7.1-7.9 s on a 4-core host at load 0.6
 // (2026-11-22, W1-T14250); 120 s is CENSUS_SUITE_CHILD_TIME_BOUND_MS, the operator's bound for a census child.
 const WRITE_ONLY_LEDGER_STEP_TIME_BOUND_MS = 120_000;
 
 /** W1-T14250: the write-only ledger step ratchet asked before the push, as CI asks it: its own CLI against the merge
  *  base, when the push can move it (a src/ module, its baseline or its script) and the tree carries its baseline.
- *  `runRatchet` is the child (`main` supplies it outside the git-free snapshot); with none, it is not asked here. */
+ *  `runRatchet` measures either the git checkout or the saved snapshot; with none, it is not asked here. */
 export function writeOnlyLedgerStepViolations({ changed, readHead, runRatchet }) {
   if (typeof runRatchet !== "function" || readHead(WRITE_ONLY_LEDGER_STEP_BASELINE) === null) return [];
-  if (!changed.some((p) => /^src\/.+\.(?:ts|mts|mjs)$/.test(p) || p === WRITE_ONLY_LEDGER_STEP_BASELINE || p === WRITE_ONLY_LEDGER_STEP_SCRIPT)) return [];
+  if (!changed.some((p) => WRITE_ONLY_LEDGER_SOURCE.test(p) || p === WRITE_ONLY_LEDGER_STEP_BASELINE || p === WRITE_ONLY_LEDGER_STEP_SCRIPT)) return [];
   const { status, stdout } = runRatchet();
   if (status === 0) return [];
   if (status !== 1) throw new Error(`write-only-ledger-step could not measure (exit ${status}): ${String(stdout).trim().split("\n").pop()}`);
@@ -2461,6 +2465,27 @@ export function runWriteOnlyLedgerStepChild({ root, mergeBase, run = spawnSync }
   const res = run(process.execPath, [WRITE_ONLY_LEDGER_STEP_CLI, "--root", root, "--base", mergeBase],
     { encoding: "utf8", timeout: WRITE_ONLY_LEDGER_STEP_TIME_BOUND_MS });
   return { status: res.status, stdout: `${res.stdout ?? ""}${res.error ? `\n${res.error.message}` : ""}` };
+}
+
+function runSnapshotWriteOnlyLedgerStep(snapshot, headPaths, { readHead, readBase }) {
+  const scanSources = (paths, read) => scanLedgerSteps(paths.filter((path) => WRITE_ONLY_LEDGER_SOURCE.test(path))
+    .map((path) => ({ path, text: read(path) })));
+  const scan = scanSources(headPaths, readHead);
+  if (scan.emitted.size === 0) throw new Error(`${WRITE_ONLY_LEDGER_STEP_GATE}: the snapshot scan found no emitted ledger step in src/`);
+  const baseline = parseBaseline(readHead(WRITE_ONLY_LEDGER_STEP_BASELINE), WRITE_ONLY_LEDGER_STEP_BASELINE);
+  const disorder = baselineOrderViolations(baseline);
+  if (disorder.length > 0) return { status: 1, stdout: formatOrderReport(disorder, WRITE_ONLY_LEDGER_STEP_BASELINE) };
+  const baseText = readBase(WRITE_ONLY_LEDGER_STEP_BASELINE);
+  const baseBaseline = baseText === null ? null : parseBaseline(baseText, `${snapshot.mergeBase}:${WRITE_ONLY_LEDGER_STEP_BASELINE}`);
+  let verdict = ratchetVerdict({ writeOnly: scan.writeOnly, baseline, baseBaseline });
+  if (baseBaseline === null || (verdict.unrecorded.length + verdict.stale.length > 0 && snapshot.mergeBase !== snapshot.headSha)) {
+    const baseWriteOnly = scanSources(snapshot.basePaths, readBase).writeOnly;
+    verdict = ratchetVerdict({ writeOnly: scan.writeOnly, baseline, baseBaseline, baseWriteOnly });
+  }
+  return {
+    status: verdict.ok ? 0 : 1,
+    stdout: formatReport({ scan, verdict, baselinePath: WRITE_ONLY_LEDGER_STEP_BASELINE, base: baseBaseline === null ? null : snapshot.mergeBase }),
+  };
 }
 
 /** Every ci.yml script gate this script asks before the push: `modeled` names the check, `run` an npm script
@@ -2987,8 +3012,9 @@ export function main(argv, { measure = measureViaChild, admitted = listAdmittedC
     if (snapshot && resolve(snapshot.root) !== root) throw new Error("census snapshot belongs to another worktree");
     if (snapshot) censusStage("counts");
     const mergeBase = snapshot?.mergeBase ?? gitOut(root, ["merge-base", "HEAD", values.base]).trim();
+    const snapshotPaths = snapshot ? censusSnapshotPaths(snapshot) : null;
     changed = snapshot
-      ? [...new Set([...snapshot.basePaths, ...censusSnapshotPaths(snapshot)])]
+      ? [...new Set([...snapshot.basePaths, ...snapshotPaths])]
         .filter((p) => (existsSync(join(root, p)) ? readFileSync(join(root, p), "utf8") : null) !== (snapshot.baseBlobs[p] ?? null))
       : gitOut(root, ["diff", "--name-only", "--no-renames", mergeBase]).split("\n").filter(Boolean);
     const readers = {
@@ -3004,10 +3030,11 @@ export function main(argv, { measure = measureViaChild, admitted = listAdmittedC
       reportHouseLayoutSplit: (line) => console.log(line),
       reportCommentSignal: (finding) => console.log(`comment-load-signal-json: ${JSON.stringify(finding)}`),
       ...readers,
-      measuredFiles: snapshot ? censusSnapshotPaths(snapshot).filter((p) => MEASURED_ROOTS.some((dir) => p.startsWith(`${dir}/`))) : listMeasuredFiles(root),
+      measuredFiles: snapshot ? snapshotPaths.filter((p) => MEASURED_ROOTS.some((dir) => p.startsWith(`${dir}/`))) : listMeasuredFiles(root),
       testFiles: listFixtureCopyFiles(root),
       srcFiles: listHouseLayoutSrcFiles(root),
-      ...(snapshot ? {} : { runWriteOnlyLedgerStep: () => runWriteOnlyLedgerStepChild({ root, mergeBase }) }),
+      runWriteOnlyLedgerStep: snapshot ? () => runSnapshotWriteOnlyLedgerStep(snapshot, snapshotPaths, readers)
+        : () => runWriteOnlyLedgerStepChild({ root, mergeBase }),
     });
     if (!snapshot) {
       violations = [...violations, ...censusParityViolations({ changed, ...readers,
