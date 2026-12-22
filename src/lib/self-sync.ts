@@ -864,7 +864,8 @@ export function daemonFreshnessFromService(svc: ServiceFreshness) {
 
 export type ReviewerCodeFreshness =
   | ({ status: "fresh"; codeSha: string; originMainSha: string; advance: "none" | "immaterial" } & RecentFetchMark)
-  | ({ status: "stale"; codeSha: string; originMainSha: string; changedPaths?: string[]; diffUnreadable?: string } & RecentFetchMark)
+  | ({ status: "stale"; codeSha: string; originMainSha: string; changedPaths?: string[]; diffUnreadable?: string;
+      /** W1-T17880: the plan linter is the only reviewer code this advance changes. */ planLinterOnly?: true } & RecentFetchMark)
   | { status: "unreadable"; reason: string; hostGap?: "cwd-missing" };
 
 export interface ReviewerCodeFreshnessOptions {
@@ -1072,8 +1073,9 @@ function* reviewerMainAdvanceSteps(
   } catch (error) {
     return { status: "unreadable", reason: `could not inspect reviewer code advance: ${String(error)}` };
   }
-  if (yield* reviewAdvanceIsMaterialAtSteps(changedPaths, git, base, originMainSha)) {
-    return { status: "stale", codeSha, originMainSha, changedPaths, ...(knownBehindPaths !== undefined ? { diffUnreadable: knownDiffError } : {}) };
+  const reach = yield* reviewAdvanceReachSteps(changedPaths, git, base, originMainSha);
+  if (reach !== "none") {
+    return { status: "stale", codeSha, originMainSha, changedPaths, ...(reach === "plan-linter" ? { planLinterOnly: true } : {}), ...(knownBehindPaths !== undefined ? { diffUnreadable: knownDiffError } : {}) };
   }
   return { status: "fresh", codeSha, originMainSha, advance: "immaterial" };
 }
@@ -1129,7 +1131,7 @@ export const REVIEW_MATERIAL_ADVANCE_PATHS = [
   "src/run-task.ts",
   // criteria come from the plan; a loader change can change what is judged
   "src/lib/plan.ts",
-  // the proof dialect the review and the linter share
+  // `rmd lint-plan`, which only a plan-only pull request's review runs; a code pass outlives it (W1-T17880)
   "src/lib/task-linter.ts",
   // the toolchain a proof executes under
   "package.json",
@@ -1515,20 +1517,55 @@ function* runTaskAdvanceTouchesReviewPathSteps(
   return { touchesReviewPath: false, reason: `${headers.length} ${RUN_TASK_PATH} hunk(s) avoid the review path` };
 }
 
-function* reviewAdvanceIsMaterialAtSteps(
+/** W1-T17880: `rmd lint-plan` runs in the review of a plan-only pull request and in no other. */
+const PLAN_LINTER_PATH = "src/lib/task-linter.ts";
+
+/** W1-T17880: the delivered facts that decide whether a plan linter change can reach a verdict. */
+export interface DeliveredPassFacts {
+  state: unknown;
+  /** The verdict's own `planOnly` mark. Anything but a recorded `false` is unknown. */
+  planOnly: unknown;
+}
+
+/** W1-T17880: `code` as it applies to one delivered verdict. A pass whose recorded mark says it judged code outlives an
+ *  advance that changes only the plan linter, since that pass never ran it. A failure, a plan-only pass and a pass with a
+ *  missing or unreadable mark keep the answer they were given. */
+export function reviewerCodeForVerdict(code: ReviewerCodeFreshness, verdict: DeliveredPassFacts): ReviewerCodeFreshness {
+  if (code.status !== "stale" || code.planLinterOnly !== true || verdict.state !== "success" || verdict.planOnly !== false) return code;
+  const { status: _status, changedPaths: _changedPaths, diffUnreadable: _diffUnreadable, planLinterOnly: _planLinterOnly, ...at } = code;
+  return { ...at, status: "fresh", advance: "immaterial" };
+}
+
+/** W1-T17880: a delivered pass that outlived a plan linter change. Counting these rows is how a wrongly spared pass shows. */
+export const REVIEW_PASS_SPARED_STEP = "sweep.review_pass_spared";
+
+/** Whether the ledger already counts this head's pass as spared for this reviewer code: one row, however often it is judged. */
+export function passAlreadySpared(lines: ReadonlyArray<Record<string, unknown>>, prUrl: string, headSha: string, codeSha: unknown): boolean {
+  return lines.some((line) => line.step === REVIEW_PASS_SPARED_STEP && line.pr_url === prUrl && line.head_sha === headSha &&
+    line.judged_reviewer_code_sha === codeSha);
+}
+
+/** What an advance reaches: no verdict, only a verdict that ran the plan linter (W1-T17880), or every verdict. */
+type ReviewAdvanceReach = "none" | "plan-linter" | "every-verdict";
+
+function* reviewAdvanceReachSteps(
   changedPaths: readonly string[] | undefined,
   git: ReviewerGitRead,
   codeSha: string,
   originMainSha: string,
-): Steps<boolean> {
-  if (!reviewAdvanceIsMaterial(changedPaths)) return false;
+): Steps<ReviewAdvanceReach> {
+  if (!reviewAdvanceIsMaterial(changedPaths)) return "none";
   const counted: string[] = [];
   for (const path of changedPaths!) {
     if (reviewAdvanceIsMaterial([path]) && !(yield* commentOnlyChangeSteps(git, path.trim(), codeSha, originMainSha))) counted.push(path);
   }
-  if (changedPaths!.length > 0 && counted.length === 0) return false;
-  if (counted.some((path) => path.trim() !== RUN_TASK_PATH)) return true;
-  return (yield* runTaskAdvanceTouchesReviewPathSteps(git, codeSha, originMainSha)).touchesReviewPath;
+  if (changedPaths!.length > 0 && counted.length === 0) return "none";
+  const beyondLinter = counted.filter((path) => path.trim() !== PLAN_LINTER_PATH);
+  const linterCounted = beyondLinter.length < counted.length;
+  if (beyondLinter.some((path) => path.trim() !== RUN_TASK_PATH)) return "every-verdict";
+  if ((beyondLinter.length > 0 || !linterCounted) &&
+    (yield* runTaskAdvanceTouchesReviewPathSteps(git, codeSha, originMainSha)).touchesReviewPath) return "every-verdict";
+  return linterCounted ? "plan-linter" : "none";
 }
 
 /** W1-T12824: a .ts path whose blobs at both shas have equal code tokens. A blob that cannot be read is a code change. */

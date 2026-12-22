@@ -48,7 +48,10 @@ import { createHash, randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { daemonInstanceRegistryPath, deployFailedAlertPath, deployLastFailedPath, deployMarkerPath, IMAGE_BUILD_SHA_PATH, readDeployFactsAsync, realDeploySensorsAsync, type AsyncDeploySensors, type DeployFacts } from "./deployer.js";
 import { resolveInstallRoot } from "./install-root.js";
-import { isFullReviewerCodeSha, probeReviewerCodeFreshnessAsync, type ReviewerCodeFreshness } from "./self-sync.js";
+import {
+  isFullReviewerCodeSha, passAlreadySpared, probeReviewerCodeFreshnessAsync, REVIEW_PASS_SPARED_STEP, reviewerCodeForVerdict,
+  type ReviewerCodeFreshness,
+} from "./self-sync.js";
 import {
   deployStateRows, mainWorkflowStateRows, reconcileFleetState,
   type DeployStateReader, type FleetStateRow,
@@ -19486,6 +19489,20 @@ function reviewerCodeRequeueWait(judged: string, hold?: string): string {
     "no pending is posted, so the delivered verdict stays showing (W1-T13704)";
 }
 
+/** W1-T17880: counts a pass that outlived a plan linter change, once per head and judged reviewer code. */
+function recordSparedPass(pr: OpenPrView, taskId: string, delivered: Record<string, unknown>, code: ReviewerCodeFreshness,
+  lines: Array<Record<string, unknown>>, at: { ledgerPath: string; runId: string; ts: string; append: (path: string, line: LedgerLine) => void }): void {
+  const codeSha = delivered.reviewer_code_sha;
+  if (passAlreadySpared(lines, pr.prUrl, pr.headSha, codeSha)) return;
+  const row = {
+    ts: at.ts, run_id: at.runId, task_id: taskId, step: REVIEW_PASS_SPARED_STEP, reason: "plan-linter-only",
+    pr_number: pr.prNumber, pr_url: pr.prUrl, head_sha: pr.headSha, judged_reviewer_code_sha: codeSha,
+    ...(code.status === "fresh" ? { origin_main_sha: code.originMainSha } : {}), delivered_run_id: delivered.run_id,
+  };
+  at.append(at.ledgerPath, row);
+  lines.push(row);
+}
+
 /** W1-T11847: one requeue row per (PR URL, exact head, judged reviewer-code sha). The row follows the newest delivered
  *  terminal verdict of this head and input; a later verdict needs its own. Carry the pending post to review admission. */
 async function reviewerCodeRequeue(
@@ -19512,7 +19529,11 @@ async function reviewerCodeRequeue(
   }
   const codeSha = delivered.reviewer_code_sha;
   if (!requeued) {
-    const code = await advance.judge(codeSha);
+    const judgedCode = await advance.judge(codeSha);
+    const code = reviewerCodeForVerdict(judgedCode, {
+      state: delivered.state, planOnly: (delivered.decision_verdict as { planOnly?: unknown } | null | undefined)?.planOnly,
+    });
+    if (code !== judgedCode) recordSparedPass(pr, taskId, delivered, code, lines, at);
     const incomplete = !isFullReviewerCodeSha(codeSha);
     if (code.status !== "stale" && !incomplete) return undefined;
     const row = {

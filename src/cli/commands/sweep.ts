@@ -14,7 +14,7 @@ import { resolveCiGateRequiredSource, type CiGateRequiredSource } from "../../li
 import { resolveTargetOwnerRepo } from "../../lib/onboard/inventory.js";
 import { flagValue, unknownArgError } from "../../lib/cli-args.js";
 import { instanceMode, readInstanceRegistryText } from "../../lib/instance-mode.js";
-import { checkReviewerCodeFreshnessAsync, reviewerCodeJudge, type ReviewerCodeFreshness } from "../../lib/self-sync.js";
+import { checkReviewerCodeFreshnessAsync, reviewerCodeForVerdict, reviewerCodeJudge, type ReviewerCodeFreshness } from "../../lib/self-sync.js";
 import { buildBaseProofDir, releaseBaseProofDir, type BaseProofDir } from "../../lib/check-proof.js";
 import { ghJsonAsync } from "../../lib/github-transport.js";
 import { readLedgerLines, buildBatchedGithub, planCreditOverridePath, readRequiredStatusCheckContextsAsync, type GitHub } from "../../lib/status.js";
@@ -401,7 +401,7 @@ export function buildSweepEffects(
         deps.log("sweep.review_restore_withheld", { pr_number: pr.prNumber, head_sha: pr.headSha, reason: restoreHold });
         return runFullReviewFallback();
       }
-      const deliveredCode = await judgeReviewerCode(delivered.row.reviewer_code_sha);
+      const deliveredCode = reviewerCodeForVerdict(await judgeReviewerCode(delivered.row.reviewer_code_sha), verdict);
       if (deliveredCode.status !== "fresh") {
         deps.log("sweep.review_restore_withheld", { pr_number: pr.prNumber, head_sha: pr.headSha, reviewer_code_freshness: deliveredCode.status });
         return 1;
@@ -478,7 +478,7 @@ export function buildSweepEffects(
       // W1-T14235: a proof-only re-judgement carries the prior semantic judgement, so it needs one that ran.
       const discriminateHold = semanticJudgementRefusal({ planOnly: prior.planOnly, reviewerOutcome: priorRow?.reviewer_outcome });
       if (discriminateHold !== undefined) return fallbackToFullReview(discriminateHold);
-      const priorCode = await judgeReviewerCode(priorRow?.reviewer_code_sha);
+      const priorCode = reviewerCodeForVerdict(await judgeReviewerCode(priorRow?.reviewer_code_sha), prior);
       if (priorCode.status !== "fresh") return fallbackToFullReview(`prior-reviewer-code-${priorCode.status}`);
 
       let worktreePath: string | undefined;
@@ -635,7 +635,7 @@ export function buildSweepEffects(
     const reuseHold = verdict.state === "success"
       ? semanticJudgementRefusal({ planOnly: verdict.planOnly, reviewerOutcome: reusedRow?.reviewer_outcome }) : undefined;
     if (reuseHold !== undefined) return fallbackToFullReview(reuseHold);
-    const reusedCode = await judgeReviewerCode(reusedRow?.reviewer_code_sha);
+    const reusedCode = reviewerCodeForVerdict(await judgeReviewerCode(reusedRow?.reviewer_code_sha), verdict);
     if (reusedCode.status !== "fresh") return fallbackToFullReview(`prior-reviewer-code-${reusedCode.status}`);
     const poster = failureRecordingPoster();
     const reusedStatus = await postReviewStatusGuarded({

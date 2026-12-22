@@ -12,7 +12,7 @@ import { test, type TestContext } from "node:test";
 import { appendLedger } from "#src/lib/ledger.js";
 import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
 import { readLedgerLines } from "#src/lib/status.js";
-import { reviewerCodeJudge, type ReviewerCodeFreshness } from "#src/lib/self-sync.js";
+import { REVIEW_PASS_SPARED_STEP, reviewerCodeJudge, type ReviewerCodeFreshness } from "#src/lib/self-sync.js";
 import {
   drainReviewOutbox, judgeReview, postReviewStatusGuarded, reviewCodeShaFromDescription, reviewDescriptionWithCodeProvenance,
   reviewOutboxEntryPath, REVIEWER_CODE_ADVANCED, type ReviewVerdict,
@@ -272,6 +272,7 @@ function adapterFixture(t: TestContext, row: Record<string, unknown>, mainSha: s
   appendLedger(ledgerPath, { run_id: "review-original", task_id: TASK, step: "review.posted", state: "success", pr_url: URL,
     head_sha: HEAD, review_input_digest: DIGEST, decision_verdict: verdict(), reviewer_outcome: "success", ...row });
   const calls: string[] = [];
+  const logged: Array<Record<string, unknown>> = [];
   const unexpected = (): never => { throw new Error("the adapter made an unexpected host call"); };
   const host = {
     freshTreeGit: unexpected,
@@ -284,7 +285,7 @@ function adapterFixture(t: TestContext, row: Record<string, unknown>, mainSha: s
   } as unknown as SweepCommandHost & Required<Pick<SweepCommandHost, "freshTreeGit">>;
   const effects = commandEffects(host, {
     owner: OWNER, repo: REPO, localRepoName: "not-scratch", config: { root } as never, ledgerPath, runId: "adapter-t11847",
-    plan: { tasks: [], byId: new Map() } as never, log: (step) => calls.push(step),
+    plan: { tasks: [], byId: new Map() } as never, log: (step, fields) => { calls.push(step); logged.push({ step, ...fields }); },
     reviewRunner: async () => { calls.push("full-review"); return 0; },
     reviewerCodeFreshnessImpl: () => ({ status: "fresh", codeSha: mainSha, originMainSha: mainSha, advance: "none" }),
   });
@@ -292,7 +293,7 @@ function adapterFixture(t: TestContext, row: Record<string, unknown>, mainSha: s
     reviewPendingSince: "2026-11-11T12:43:17.000Z", checksState: "green", unmetCriteria: [], priorStrikes: 0, autoMergeArmed: false,
     // expiring-fixture: exempt -- the adapter is called directly, so no stale-days disposition is derived.
     lastActivityAt: "2026-11-11T12:00:00Z", currentOwnDiffDigest: "own", currentMergeBaseSha: "b".repeat(40) } as OpenPrView;
-  return { effects, pr, calls, ledgerPath, posts: gh.posts };
+  return { effects, pr, calls, logged, ledgerPath, posts: gh.posts };
 }
 
 function outboxEntry(ledgerPath: string, codeSha: string | undefined): void {
@@ -489,4 +490,92 @@ test("W1-T15713 criterion 2: the sweep's requeue merge read test-merges the fetc
   assert.equal(gone.verdict, "unreadable", JSON.stringify(gone));
   assert.match(String((gone as { reason?: string }).reason), /origin\/main could not be fetched/);
   assert.equal(withReviewerCodeMergeProbe(undefined, checkout.dir), undefined, "no reviewer-code effects, no merge read");
+});
+
+/** W1-T17880: reviewer code, then an advance that changes only the plan linter, then one that also changes the plan loader. */
+function planLinterHistory(): { dir: string; code: string; linter: string; loader: string } {
+  const repo = gitRepo({ kind: "t17880-code" });
+  const commit = (files: Record<string, string>): string => {
+    for (const [path, text] of Object.entries(files)) {
+      mkdirSync(join(repo.dir, path, ".."), { recursive: true });
+      writeFileSync(join(repo.dir, path), text);
+    }
+    repo.git("add", "-A");
+    repo.git("commit", "--quiet", "-m", Object.keys(files).join(" "));
+    return repo.git("rev-parse", "HEAD");
+  };
+  const code = commit({ "src/lib/task-linter.ts": "export const lint = 1;\n", "src/lib/plan.ts": "export const load = 1;\n" });
+  const linter = commit({ "src/lib/task-linter.ts": "export const lint = 2;\n", "docs/a.md": "a\n" });
+  const loader = commit({ "src/lib/plan.ts": "export const load = 2;\n" });
+  return { dir: repo.dir, code, linter, loader };
+}
+const PLAN_LINTER = planLinterHistory();
+const spared = (ledgerPath: string) => readLedgerLines(ledgerPath).filter((row) => row.step === REVIEW_PASS_SPARED_STEP);
+const markedPlanOnly = (planOnly: unknown, state: "success" | "failure" = "success") => ({ state, decision_verdict: { ...verdict(state), planOnly } });
+
+test("W1-T17880 criterion 1: a code pass outlives a change to the plan linter and is counted once", async (t) => {
+  const gh = shim(t);
+  const f = sweepFixture(t, PLAN_LINTER.linter, {}, { history: PLAN_LINTER });
+  f.deliver(markedPlanOnly(false));
+  for (let pass = 0; pass < 2; pass++) {
+    const disposed = await f.run();
+    assert.equal(disposed?.disposition, "mergeable", JSON.stringify(disposed));
+  }
+  assert.equal(f.requeues().length, 0);
+  assert.equal(f.reviews.length, 0);
+  assert.equal(gh.posts().length, 0, "the pass keeps showing on GitHub");
+  assert.deepEqual(spared(f.ledgerPath).map((row) => [row.pr_url, row.head_sha, row.judged_reviewer_code_sha, row.origin_main_sha, row.delivered_run_id]),
+    [[URL, HEAD, PLAN_LINTER.code, PLAN_LINTER.linter, "review-original"]]);
+});
+
+test("W1-T17880 criterion 2: a failure, a plan-only pass and a pass without a readable mark still expire", async (t) => {
+  shim(t);
+  const { planOnly: _planOnly, ...unmarked } = verdict();
+  for (const [name, row] of Object.entries({
+    failure: markedPlanOnly(false, "failure"), planOnly: markedPlanOnly(true), unreadable: markedPlanOnly("false"),
+    missing: { decision_verdict: unmarked }, noVerdict: { decision_verdict: null },
+  })) {
+    const f = sweepFixture(t, PLAN_LINTER.linter, name === "failure"
+      ? { reviewState: "failure", unmetCriteria: verdict("failure").criteria } : {}, { history: PLAN_LINTER });
+    f.deliver(row);
+    await f.run();
+    assert.equal(f.requeues().length, 1, name);
+    assert.equal(spared(f.ledgerPath).length, 0, name);
+  }
+});
+
+test("W1-T17880 criterion 3: a code pass still expires when other reviewer code changed beside the plan linter", async (t) => {
+  shim(t);
+  const f = sweepFixture(t, PLAN_LINTER.loader, {}, { history: PLAN_LINTER });
+  f.deliver(markedPlanOnly(false));
+  await f.run();
+  assert.equal(f.requeues().length, 1);
+  assert.equal(spared(f.ledgerPath).length, 0);
+});
+
+test("W1-T17880 criterion 4: a spared pass is restored, reused and re-checked instead of reviewed again", async (t) => {
+  // The adapter judges in this suite's own checkout, so the fixture history is lent to it as an alternate object store.
+  const before = process.env.GIT_ALTERNATE_OBJECT_DIRECTORIES;
+  process.env.GIT_ALTERNATE_OBJECT_DIRECTORIES = join(PLAN_LINTER.dir, ".git", "objects");
+  t.after(() => {
+    if (before === undefined) delete process.env.GIT_ALTERNATE_OBJECT_DIRECTORIES;
+    else process.env.GIT_ALTERNATE_OBJECT_DIRECTORIES = before;
+  });
+  const regressionKey = `input:${JSON.stringify([TASK, URL, HEAD, DIGEST])}|2026-11-11T12:43:17.000Z`;
+  const post = async (mark: boolean | undefined, mode: ReviewDispatchMode) => {
+    const adapter = adapterFixture(t, { reviewer_code_sha: PLAN_LINTER.code, decision_verdict: { ...verdict(), planOnly: mark } }, PLAN_LINTER.linter);
+    await withLiveWritesAllowed(() => adapter.effects.postReview!(adapter.pr, mode));
+    return { ...adapter, rows: readLedgerLines(adapter.ledgerPath), said: JSON.stringify(adapter.logged) };
+  };
+  const restore = { kind: "restore", judgedHeadSha: HEAD, regressionKey } as const;
+  const reuse = { kind: "reuse", judgedHeadSha: "e".repeat(40) } as const;
+  const recheck = { kind: "discriminate-only", judgedHeadSha: "e".repeat(40) } as const;
+
+  assert.equal((await post(false, restore)).rows.filter((row) => row.step === REVIEW_STATUS_RESTORED_STEP).length, 1);
+  assert.equal((await post(false, reuse)).rows.filter((row) => row.review_reused === true).length, 1);
+  assert.doesNotMatch((await post(false, recheck)).said, /prior-reviewer-code/);
+
+  // The same three with no plan-only mark on the pass: each still asks for current reviewer code.
+  assert.equal((await post(undefined, restore)).rows.filter((row) => row.step === REVIEW_STATUS_RESTORED_STEP).length, 0);
+  for (const mode of [reuse, recheck]) assert.match((await post(undefined, mode)).said, /prior-reviewer-code-stale/, mode.kind);
 });
