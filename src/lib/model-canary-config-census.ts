@@ -5,7 +5,7 @@ import { canonicalWorkerProviderId, WORKER_PROVIDER_IDS, type WorkerProviderId }
 import { resolveProviderRoutingPolicy, PROVIDER_ROUTING_POLICY_VERSION,
   MAX_PROVIDER_POLICY_RESERVE_PERCENT,
   type EffectiveProviderRoutingPolicy } from "./provider-routing-policy.js";
-import type { Mounts } from "./mounts.js";
+import { claudeCandidatesFrom, type Mounts } from "./mounts.js";
 import { MODEL_CANARY_VERSION, type CanaryCase } from "./model-canary-suite.js";
 
 export type ConfigCensusState = "eligible" | "excluded" | "unknown";
@@ -602,11 +602,7 @@ export function buildEffectiveConfigCensus(input: BuildEffectiveConfigCensusInpu
         for (const provider of canonicalProviders) {
           let models: string[] | undefined;
           if (provider === "claude") {
-            const candidates = capability ? input.mounts.capabilities?.claudeCandidates?.[capability] : undefined;
-            if (capability && candidates?.length) {
-              const exactIndex = candidates.indexOf(mount.model.toLowerCase());
-              models = candidates.slice(exactIndex >= 0 ? exactIndex : 0);
-            }
+            models = claudeCandidatesFrom(mount.model, input.mounts.capabilities);
           } else if (provider === "codex") {
             models = capability ? input.mounts.capabilities?.codex[capability]?.[mount.effort] : undefined;
           } else {
