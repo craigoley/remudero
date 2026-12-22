@@ -151,6 +151,19 @@ also favors strict schemas and validation over trusting prompt-only JSON formatt
 worker route uses model-selected tool calls rather than an API JSON-schema response, so a parser
 retry alone cannot prove a multi-step task completed correctly.
 
+**2026-12-21 Claude 5.6.** Opus 5.6 and Sonnet 5.6 lead `capabilities.claude_candidates`, and
+`capabilities.claude_alias_lead` decides what `opus` and `sonnet` mean:
+
+- A request for `claude-opus-5-6` or `claude-sonnet-5-6` runs that model. An incident on it, or a CLI
+  answer that it is unavailable, moves the turn to the 5.5 model below it. The row keeps
+  `routed_model` (asked for) beside `served_model` (answered), so a fallback is never read as a 5.6 result.
+- An alias starts at its capability's lead line and moves only down from there. The lines name 5.5
+  until the trial has a verdict. To promote or roll back a release, change its one line.
+- An exact id starts at itself, so a 5.5 pin never moves up. The Architect and `synthesis.retro` are
+  exact pins and change with the lead line.
+- [List prices](https://platform.claude.com/docs/en/about-claude/pricing) equal 5.5: Opus $4 input and
+  $20 output, Sonnet $2 and $10 per million tokens.
+
 **2026-09-22 model change.** Opus 5.5 replaced Opus 5, GPT-6 Luna replaced GPT-5.6 Luna in
 economy rows, and Terra was phased out:
 
