@@ -1,7 +1,7 @@
 /** W1-T17939: a short disk starts every store's own cleanup by itself (scripts/disk-relief.mjs, from the heartbeat). */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -14,6 +14,7 @@ type Row = { step: string; freed: Record<string, { entries?: number; bytes: numb
 // @ts-expect-error The executable .mjs module has no declarations.
 const relief = (await import("#scripts/disk-relief.mjs")) as {
   main: (opts: { env: NodeJS.ProcessEnv; argv: string[]; now?: number; read?: (at: string) => Disk; steps?: Step[] }) => Promise<number>;
+  relieve: (opts: { watched: string[]; steps: Step[]; read: (at: string) => Disk; device: (at: string) => number }) => Promise<Omit<Row, "step"> | undefined>;
   readDisk: (at: string) => Disk;
   takeLock: (file: string) => boolean;
   RETRY_IDLE_MS: number;
@@ -86,11 +87,23 @@ test("W1-T17939: the cleanups run until the disk has room and a failed one stops
       return 1;
     },
   });
-  const read = (): Disk => ({ usedPct: used, freeBytes: (100 - used) * GIB });
+  // The temp folder may be on a disk of its own (it is on the fleet's host); then `/` is a second disk, and it has room.
+  const alone = statSync(base).dev !== statSync("/").dev;
+  const read = (at: string): Disk => (at === "/" && alone ? { usedPct: 10, freeBytes: 90 * GIB } : { usedPct: used, freeBytes: (100 - used) * GIB });
   assert.equal(await relief.main({ env, argv: [], read, steps: [step("first", 6), step("broken", 0), step("second", 10), step("third", 5)] }), 1);
   assert.deepEqual(ran, ["first", "broken", "second"]);
   const [row] = rows();
   assert.deepEqual([row!.relieved, row!.freed_bytes, row!.failed], [true, 16 * GIB, { broken: "the store said no" }]);
+
+  // Two disks, one short: a store on the disk with room is left alone, and only the short disk is counted.
+  used = 90;
+  ran.length = 0;
+  const twoDisks = await relief.relieve({
+    watched: ["/", base], steps: [{ ...step("elsewhere", 5), at: ["/"] }, step("here", 20)],
+    read: (at) => (at === "/" ? { usedPct: 10, freeBytes: 90 * GIB } : { usedPct: used, freeBytes: (100 - used) * GIB }),
+    device: (at) => (at === "/" ? 1 : 2),
+  });
+  assert.deepEqual([ran, twoDisks?.freed_bytes, twoDisks?.relieved], [["here"], 20 * GIB, true]);
 });
 
 test("W1-T17939: no cleanup starts on a disk with room or beside a running one", async (t) => {
