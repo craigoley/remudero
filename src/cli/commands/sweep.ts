@@ -45,9 +45,9 @@ import type { FullPassServe } from "../../lib/read-plane.js";
 import { createLightPassOpenPrList, headReadOrStandDown, LIGHT_PASS_VIEWS_DEADLINE_MS, LIGHT_PASS_VIEWS_FALLBACK_MAX_AGE_MS, mergeAtListHead, withoutMergedPrs } from "../../lib/light-pass-open-pr-list.js";
 import { buildBehindMainByPr, buildBehindMainByPrAsync, createDistanceProbeSequence, buildCreditCandidates, buildOpenPrViewsAsync, buildStaleGateWorkflowsByPr, createOpenPrStageReuse, fetchCiFailuresAsync, openPrListReadStart, type TickReadFacts } from "../../lib/tick-read-worker.js";
 import { DEFAULT_SWEEP_POLICY, FULL_REVIEW_FALLBACK_PHASE, REVIEW_STATUS_RESTORED_STEP, restorableDeliveredVerdict, buildSweepEffects as buildSweepEffectsFromLib, dispatchFixCatchOutcome, fixRungTaskFor, sweepPlanContext, discriminateReviewReuseAsync, projectMergedTaskCandidates, runSweep, runSweepLightPass, runCreditBackfill, renderSweepSummary, planOnlyRunBranchReceipts, withFullSweepRepairAdmission, createEscalationTriageHistoryReader, ESCALATION_TRIAGE_EVIDENCE_SLICE, createFullPreludeTimer, type FullPreludeTimer, LightPassPreReviewTiming, observeLightPassReviewEligibility, runLightPassReadyRefresh, selectLightPassReadyOverlap, refreshAdmissionWaiters, runLightPassRefreshAdmission, lightPassHeadContractRefresh, runArmedRatchetRejudge, isReviewLaneDisposition, deriveDisposition, lightPassEarlyReviewBatch, currentLightPassProgress, lightPassProgressNotifier, type BuildSweepEffectsDeps, type ReviewerCodeAdvance, type SweepDeps, type OpenPrView, type ReviewDispatchMode, type ReviewReuseInputs, type BaseChangedFiles, type Disposition } from "../../lib/sweep.js";
-import { missingReviewReuseFact, priorPostedReviewRow, reviewLedgerKeyFor, semanticJudgementRefusal, REVIEW_ENGINE_REVISION, REVIEW_CONTEXT, reviewEvidenceStrength, UNFILED_RUN_SENTINEL, type ProofExecutor, type ReviewVerdict } from "../../lib/review.js";
+import { execWhitelistedProofAsync, missingReviewReuseFact, priorPostedReviewRow, reviewLedgerKeyFor, semanticJudgementRefusal, REVIEW_ENGINE_REVISION, REVIEW_CONTEXT, reviewEvidenceStrength, UNFILED_RUN_SENTINEL, type ProofExecutor, type ReviewVerdict } from "../../lib/review.js";
 import { resolveReviewProviderProvenance, reviewProviderProvenanceLedgerFields } from "../../lib/review-provider-provenance.js";
-import { failureRecordingPoster, refreshHeadAtEligibility, reviewedHeadArmContext, reviewerCodeFreshnessAtHarness, reviewCommand as reviewCommandFromModule, runReview as runReviewFromModule, type ReviewCommandDeps, type ReviewCommandHost } from "./review.js";
+import { claimProofRecheck, failureRecordingPoster, refreshHeadAtEligibility, reviewedHeadArmContext, reviewerCodeFreshnessAtHarness, reviewCommand as reviewCommandFromModule, runReview as runReviewFromModule, type ReviewCommandDeps, type ReviewCommandHost } from "./review.js";
 import { runFixRung as runFixRungFromModule, type FixCommandHost } from "./fix.js";
 import type { RunTaskCommandHost } from "./run-task-verb.js";
 import { upsertFixRoundComment, type FixRoundCommentWriter } from "../../lib/fix-round-comment.js";
@@ -503,6 +503,12 @@ export function buildSweepEffects(
       const priorCode = keptPassReviewerCode(prior.state, judgedCode);
       if (priorCode.status !== "fresh") return fallbackToFullReview(`prior-reviewer-code-${priorCode.status}`);
 
+      // W1-T17997 (INVARIANT one-live-review-owner): the re-check shows on GitHub for as long as it runs, so no second review
+      // starts beside it, and it starts none beside another reviewer's.
+      const claim = await claimProofRecheck({ owner: deps.owner, repo: deps.repo, prNumber: pr.prNumber, prUrl: pr.prUrl, headSha: pr.headSha,
+        taskId: reviewLedgerKeyFor(pr.taskId, pr.prNumber), runId: reuseRunId, ledgerPath: deps.ledgerPath, reviewInputDigest: pr.reviewInputDigest });
+      if (claim.standDown !== undefined) return 2;
+
       let worktreePath: string | undefined;
       let baseProof: BaseProofDir | undefined;
       let fallbackReason: string | undefined;
@@ -516,6 +522,7 @@ export function buildSweepEffects(
         } else {
           worktreePath = materialized.worktreePath;
           const criteria = prior.criteria.map((criterion) => ({ proof: criterion.proof }));
+          claim.beat("merge-base");
           baseProof = buildBaseProofReuse(criteria, worktreePath);
           if (baseProof.baseCheckoutDir === undefined) {
             fallbackReason =
@@ -535,7 +542,10 @@ export function buildSweepEffects(
               baseIsCheckout: baseProof.baseIsCheckout,
               addedTestFiles: baseProof.addedTestFiles,
               taskDeclaredFiles: pr.taskId === undefined ? undefined : deps.plan.byId.get(pr.taskId)?.files,
-              execProof: reviewReuseExecProof,
+              asyncExecProof: async (proof, cwd) => {
+                claim.beat("proof");
+                return reviewReuseExecProof === undefined ? execWhitelistedProofAsync(proof, cwd) : reviewReuseExecProof(proof, cwd);
+              },
             });
             if (!discriminated.ok) {
               fallbackReason = discriminated.reason;
@@ -636,7 +646,12 @@ export function buildSweepEffects(
           }
         }
       }
-      if (fallbackReason !== undefined) return fallbackToFullReview(fallbackReason);
+      if (fallbackReason !== undefined) {
+        // The full review claims this head under its own run, so this run ends its claim first. A verdict or a hold that was
+        // posted has already replaced the claim.
+        await claim.release(fallbackReason);
+        return fallbackToFullReview(fallbackReason);
+      }
       if (published !== undefined) await armKeptPass(published);
       return exitCode ?? 1;
     }

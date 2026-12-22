@@ -309,6 +309,86 @@ export function pendingClaimHeldByAnotherRun(
   return `another reviewer run (${holder.replace(/[^A-Za-z0-9._:-]/g, "")}) holds this head's remudero-review claim`;
 }
 
+/** The pull request head one proof re-check judges, and the run that judges it. */
+export interface ProofRecheckAt {
+  owner: string;
+  repo: string;
+  prNumber: number;
+  prUrl: string;
+  headSha: string;
+  taskId: string;
+  runId: string;
+  ledgerPath: string;
+  reviewInputDigest?: string;
+}
+
+/** What a proof re-check may do next: run under its claim, or leave the head to the run that already reviews it. */
+export type ProofRecheckClaim =
+  | { standDown: string }
+  | {
+      standDown?: undefined;
+      /** One heartbeat for the claim. A phase that lasts beats once a minute; without a claim it writes nothing. */
+      beat: (phase: string) => void;
+      /** Ends a claim that no verdict settled, so the full review that follows can take the head at once. */
+      release: (why: string) => Promise<void>;
+    };
+
+/**
+ * W1-T17997 (INVARIANT one-live-review-owner): a proof re-check claims its head on GitHub, as a full review does.
+ * On 2026-12-22 the re-check of #23254 ran for 44 minutes with nothing on GitHub to show it; a review by hand saw a free
+ * head, started beside it, and the two posted opposite verdicts.
+ *
+ * Only another live REVIEWER's claim, or a head that moved, stands the re-check down. A claim that could not be posted
+ * changes nothing: the re-check runs as it did before, and its own verdict post keeps every guard it has.
+ */
+export async function claimProofRecheck(at: ProofRecheckAt): Promise<ProofRecheckClaim> {
+  const { owner, repo, prUrl, headSha, taskId, runId, ledgerPath, reviewInputDigest } = at;
+  const log = (step: string, fields: Record<string, unknown>): void =>
+    void appendLedger(ledgerPath, { run_id: runId, task_id: taskId, step, pr_url: prUrl, head_sha: headSha, ...fields });
+  const standDown = (reason: string): ProofRecheckClaim => {
+    log("review.stood_down", { review_input_digest: reviewInputDigest, reason });
+    return { standDown: reason };
+  };
+  let claimed = false;
+  try {
+    // Read off the event loop: the default reader inside postReviewPending is synchronous, and the daemon runs this.
+    const status = await ghJsonAsync(combinedStatusRestArgs(owner, repo, headSha), undefined, undefined, { fresh: true });
+    const claim = await postReviewPending({
+      owner, repo, sha: headSha, taskId, runId, ledgerPath, prUrl, reviewInputDigest, reviewEngineRevision: REVIEW_ENGINE_REVISION,
+      fetchLifecycle: () => fetchPrLifecycleAsync(prUrl), fetchStatus: () => status, standDownOnMovedHead: true,
+    });
+    claimed = claim.posted;
+    // The live rows only, off the event loop: a holder whose rows are gone reads as still reviewing.
+    const claimRows = await readLedgerUnionRecords(dirname(ledgerPath), { selectRotation: () => false,
+      step: ["review.pending_posted", ...REVIEW_RUN_SETTLED_STEPS], where: (row) => row.head_sha === headSha });
+    if (claim.headMoved !== undefined) return standDown(claim.reason!);
+    const heldBy = pendingClaimHeldByAnotherRun(claim, runId, claimRows, headSha);
+    if (heldBy !== undefined) return standDown(heldBy);
+  } catch (error) {
+    log("review.pending_post.error", { error: String((error as Error)?.message ?? error) });
+  }
+  if (!claimed) return { beat: () => {}, release: async () => {} };
+
+  const beat = reviewHeartbeat(({ step, ...fields }) => log(String(step), fields), () => systemClock.now(),
+    { runId, headSha, prNumber: at.prNumber });
+  beat("claimed");
+  return {
+    beat,
+    release: async (why) => {
+      log("review.stood_down", { review_input_digest: reviewInputDigest, reason: why });
+      try {
+        await postReviewStatusGuarded({
+          post: failureRecordingPoster().post, owner, repo, sha: headSha, state: "pending", description: noReviewRunningDescription(runId),
+          taskId, evidence: "no_evidence", ledgerPath, runId, prUrl, reviewInputDigest, reviewEngineRevision: REVIEW_ENGINE_REVISION,
+          fetchLifecycle: () => fetchPrLifecycleAsync(prUrl), claimLost: () => reviewClaimLost(ledgerPath, runId, headSha, prUrl),
+        });
+      } catch (error) {
+        log("review.pending_post.error", { error: String((error as Error)?.message ?? error) });
+      }
+    },
+  };
+}
+
 /** W1-T14177: check the current post against history before invoking the takeover publisher. */
 async function readBoundPendingClaimStatus(owner: string, repo: string, sha: string, read: GhApiFetcher):
   Promise<{ combined: unknown; reason?: never } | { reason: string; combined?: never }> {
@@ -1494,7 +1574,7 @@ async function prepareHostedProofs(comparison: Extract<ProofReuseComparison, { e
 
 /** W1-T17193: the pending a run whose review ended with no verdict posts over its own claim. It opens as a claim does, so
  *  the sweep reads whose status it is, proves that run ended and re-admits the head. `why` is for a public task only. */
-const noReviewRunningDescription = (runId: string, why?: string): string =>
+export const noReviewRunningDescription = (runId: string, why?: string): string =>
   `pending (owned by run ${runId}) — no review running${why === undefined ? "; re-review due" : `: ${why}`}`;
 
 // Project at the final write: status guards may replace a description with a private failure reason.

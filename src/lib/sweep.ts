@@ -312,6 +312,7 @@ import type {
   PendingReviewOwnerAssessment,
   PendingReviewStatusRecord,
   PlanCriteriaAtHeadResult,
+  AsyncProofExecutor,
   ProofExecutor,
   ProofSkipReason,
   ReviewEvidence,
@@ -528,6 +529,8 @@ export interface ReviewReuseDiscriminationInput {
   addedTestFiles?: ReadonlySet<string>;
   taskDeclaredFiles?: string[];
   execProof?: ProofExecutor;
+  /** W1-T17997: the async re-run's executor, so its caller sees each proof start. Default: the bounded executor. */
+  asyncExecProof?: AsyncProofExecutor;
 }
 
 export type ReviewReuseDiscriminationResult =
@@ -580,6 +583,7 @@ function reviewReuseEvidence(input: ReviewReuseDiscriminationInput): ReviewEvide
     baseIsCheckout: input.baseIsCheckout,
     addedTestFiles: input.addedTestFiles,
     execProof: input.execProof,
+    ...(input.asyncExecProof === undefined ? {} : { asyncExecProof: input.asyncExecProof }),
     taskDeclaredFiles: input.taskDeclaredFiles,
   };
 }
