@@ -3678,13 +3678,15 @@ export async function runReview(host: ReviewCommandHost, args: {
         `\n\nAdd the missing work (or escalate). Do NOT edit the acceptance criteria to match the diff.`,
     );
   }
-  // The standing-FAIL lookup reads a writer's input digest only from a comment that opens as a failure. Without this lead
-  // an advisory section came first, so a body edit that added the criteria never counted as a new input.
-  if (verdict.state === "failure" && verdict.failedOnlyForNoCriteria) parts.push(`**remudero-review=failure** — ${verdict.summary}`);
+  // The standing-FAIL lookup reads only a comment that opens as a failure, so every failure opens as one. Behind an
+  // advisory section it was skipped, and the lookup answered from an older failure's input instead.
+  const failsWithoutCriterion = verdict.state === "failure" && !hasUnmet;
+  if (failsWithoutCriterion) parts.push(`**remudero-review=failure** — ${verdict.summary}`);
   if (rubricSection) parts.push(rubricSection);
   if (scopeSection) parts.push(scopeSection);
   if (unwiredSection) parts.push(unwiredSection);
   if (inverseScopeSection) parts.push(inverseScopeSection);
+  const hasAdvisory = parts.length > 1;
   if (parts.length === 0) parts.push(`**remudero-review=${verdict.state}** — ${verdict.summary}`);
   // A holdout criterion's text never reaches a worker-readable surface (W1-T166), so its follow-ups stay host-side.
   const followUpSection = followUpFindingsSection(followUps.filter((f) => verdict.criteria[f.criterion - 1]?.holdout !== true));
@@ -3693,7 +3695,11 @@ export async function runReview(host: ReviewCommandHost, args: {
   // scope stay local.
   const body = task.catalog === "ops"
     ? opsReviewCommentBody(verdict.state, task.acceptance ?? [], verdict.criteria)
-    : `${parts.join("\n\n---\n\n")}\n\n${reviewWriterMarker(args.runId, inputDigest, codeSha)}`;
+    : `${parts.join("\n\n---\n\n")}\n\n${reviewWriterMarker(args.runId,
+      // An edited body answers missing criteria, never another finding, so a failure carrying one names no input to move
+      // past. Any other failure behind an advisory section named none that the lookup could read, and still names none.
+      verdict.noCriteriaFailure === "with_other_findings" ||
+        (failsWithoutCriterion && hasAdvisory && verdict.noCriteriaFailure !== "alone") ? undefined : inputDigest, codeSha)}`;
   postReviewCommentGuarded(prUrl, body, { commitSha: headSha });
   // W1-T63/P10-a and W1-T65/P15: show reviewer completion and proof execution separately from keyword judging.
   const executed = proofExec.filter((p) => p === "executed_pass" || p === "executed_fail").length;

@@ -7,7 +7,7 @@
  * with criteria and every plan-only PR is classified exactly as before.
  */
 import assert from "node:assert/strict";
-import { mkdirSync } from "node:fs";
+import { mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import type { Config } from "#src/lib/config.js";
@@ -15,7 +15,7 @@ import type { ReviewCommandHost } from "#src/cli/commands/review.js";
 import { passDisputesStandingFailure, runReview, standingReviewFailureFromHistory } from "#src/cli/commands/review.js";
 import { appendLedger } from "#src/lib/ledger.js";
 import { readLedgerLines } from "#src/lib/status.js";
-import { reviewInputDigest } from "#src/lib/review.js";
+import { postReviewStatusGuarded, reviewInputDigest, reviewOutboxEntryPath, type PostReviewStatusGuardedOpts } from "#src/lib/review.js";
 import { classifyReviewOutcome, type ReviewReplayInput } from "#src/lib/review-outcome-class.js";
 import { NO_CRITERIA_FAIL_SUMMARY, NO_CRITERIA_REVIEWER_OUTCOME, requiredSemanticRefusal } from "#src/lib/required-semantic-review.js";
 import { ghShim } from "#test/helpers/gh-shim.js";
@@ -65,7 +65,7 @@ const HOST: ReviewCommandHost = {
 
 /** One real required-semantic runReview over a scripted `gh`, with no reviewer able to spawn: what it returns, the
  *  ledger it wrote, and every `gh` call it made. */
-async function drive(t: TestContext, diff: string, body: string) {
+async function drive(t: TestContext, diff: string, body: string, over: Record<string, unknown> = {}) {
   const root = ownedFixtureDir(t, "no-criteria-review").dir;
   mkdirSync(join(root, "state"), { recursive: true });
   const ledgerPath = join(root, "state", "ledger.ndjson");
@@ -88,7 +88,7 @@ async function drive(t: TestContext, diff: string, body: string) {
       reviewerMount: { model: "sonnet", effort: "medium", maxTurns: 10, contextBudget: 120000 } as never,
       lintPlanForReviewFn: async () => LINT,
       ledgerPath, runId: "R1",
-      arm: () => "no-task-id", disarm: () => "not-armed",
+      arm: () => "no-task-id", disarm: () => "not-armed", ...over,
     } as never);
     return { result, rows: readLedgerLines(ledgerPath), calls: shim.calls() };
   } finally {
@@ -156,40 +156,86 @@ test("W1-T14826 criterion 2: a PR with criteria and a plan-only PR keep the outc
 const WORKFLOW_DIFF = CODE_DIFF.replaceAll("src/lib/widget.ts", ".github/workflows/claude-review.yml");
 const CRITERION = { claim: "The widget is 2.", proof: "grep: widget = 2 in src/lib/widget.ts", met: true, reason: "ran", proof_exec: "executed_pass" as const };
 
-/** Fail `body` for real, then ask whether a full PASS of `nextBody` on the same head and reviewer code is held. */
-async function passAfterFailure(t: TestContext, body: string, nextBody: string) {
-  const { result, calls } = await drive(t, WORKFLOW_DIFF, body);
+/** Post one real failing review of `body` and return the comment it left. */
+async function postedFailure(t: TestContext, body: string, diff = WORKFLOW_DIFF, over: Record<string, unknown> = {}) {
+  const { result, calls } = await drive(t, diff, body, over);
   assert.equal(result.state, "failure", result.summary);
   // The shim logs one line per newline, so a multi-line comment is read back up to its closing writer marker.
   const log = calls.join("\n");
   const from = log.indexOf("**", log.indexOf("pulls/706/reviews -X POST"));
   const posted = log.slice(from, log.indexOf("-->", from) + "-->".length);
   assert.match(posted, /<!-- remudero-review writer run=R1 /, log);
-  assert.match(posted, /Rubric \(advisory/, "the advisory section that hid the failure is present");
-  const statuses = [{ context: "remudero-review", state: "failure", description: result.summary }];
-  const standing = standingReviewFailureFromHistory(statuses, [{ commit_id: HEAD, submitted_at: "2026-12-21T21:00:00Z", body: posted }], HEAD);
+  return { result, posted, advisory: /Rubric \(advisory/.test(posted) };
+}
+
+/** Whether a full PASS of `nextBody` is held, after the failure comments `posted` (oldest first) on the same head and code. */
+function passAfter(posted: readonly string[], nextBody: string) {
+  const reviews = posted.map((body, i) => ({ commit_id: HEAD, submitted_at: `2026-12-21T21:0${i}:00Z`, body }));
+  const standing = standingReviewFailureFromHistory([{ context: "remudero-review", state: "failure", description: "FAIL" }], reviews, HEAD);
   assert.ok(standing);
   const dispute = passDisputesStandingFailure({ state: "success", criteria: [CRITERION] }, HEAD,
-    { runId: "R2", inputDigest: reviewInputDigest(HEAD, nextBody), ...(standing.codeSha ? { codeSha: standing.codeSha } : {}) },
+    { runId: "PASSING", inputDigest: reviewInputDigest(HEAD, nextBody), ...(standing.codeSha ? { codeSha: standing.codeSha } : {}) },
     { kind: "readable", failures: [], standingFailure: standing } as never);
-  return { posted, standing, dispute };
+  return { standing, dispute };
 }
+const ACCEPTANCE = `\n## Acceptance\n- claim: The widget is 2.\n  proof: "grep: widget = 2 in src/lib/widget.ts"\n`;
 
 test("a review that failed only for missing criteria is settled by a fresh PASS on the body that adds them", async t => {
   const body = "Fixes the widget.\n";
-  const fixed = `${body}\n## Acceptance\n- claim: The widget is 2.\n  proof: "grep: widget = 2 in src/lib/widget.ts"\n`;
-  const settled = await passAfterFailure(t, body, fixed);
-  assert.match(settled.posted, /^\*\*remudero-review=failure\*\*/);
+  const { posted, advisory } = await postedFailure(t, body);
+  assert.match(posted, /^\*\*remudero-review=failure\*\*/);
+  assert.ok(advisory, "the advisory section that hid the failure is present");
+  const settled = passAfter([posted], body + ACCEPTANCE);
   assert.equal(settled.standing.runId, "R1");
   assert.equal(settled.standing.inputDigest, reviewInputDigest(HEAD, body));
   assert.equal(settled.dispute, undefined);
   // The same body judged again adds nothing, so its PASS is still held.
-  assert.ok((await passAfterFailure(t, body, body)).dispute);
+  assert.ok(passAfter([posted], body).dispute);
 });
 
 test("a missing-criteria failure that carried another finding still holds a later PASS", async t => {
+  const alone = await postedFailure(t, "Fixes the widget.\n");
   const body = "This PR is plan-only and touches no src/ files.\n";
-  const held = await passAfterFailure(t, body, `${body}\n## Acceptance\n- claim: The widget is 2.\n  proof: "grep: widget = 2 in src/lib/widget.ts"\n`);
-  assert.doesNotMatch(held.posted, /^\*\*remudero-review=failure\*\*/);
-  assert.ok(held.dispute);
+  // The two diffs post the comment with and without an advisory section.
+  for (const [diff, advisory] of [[WORKFLOW_DIFF, true], [CODE_DIFF, false]] as const) {
+    const other = await postedFailure(t, body, diff);
+    assert.match(other.result.summary, /no acceptance criteria to judge/);
+    assert.deepEqual(other.result.changesetContradictions?.map(c => c.claim), ["plan-only"], "the other finding is recorded");
+    assert.equal(other.advisory, advisory);
+    assert.ok(passAfter([other.posted], body + ACCEPTANCE).dispute, `advisory=${advisory}: held after that failure`);
+    // An earlier failure for missing criteria alone must not lend its input to the newer one.
+    assert.ok(passAfter([alone.posted, other.posted], body + ACCEPTANCE).dispute, `advisory=${advisory}: held after both failures`);
+  }
+});
+
+test("a failure on a body that already has criteria is not skipped in favour of an older missing-criteria failure", async t => {
+  const alone = await postedFailure(t, "Fixes the widget.\n");
+  const body = `This PR is plan-only and touches no src/ files.\n${ACCEPTANCE}`;
+  // Judged on the deterministic floor, so no reviewer has to spawn; the plan-only claim is what fails it.
+  const newer = await postedFailure(t, body, WORKFLOW_DIFF, { requireSemanticReview: false, reviewerMount: undefined,
+    task: { id: "PR-706", acceptance: [{ claim: CRITERION.claim, proof: CRITERION.proof }], files: [], risk: "medium", budget_usd: 1 } });
+  assert.ok(newer.advisory);
+  assert.equal(newer.result.criteria.length, 1);
+  assert.deepEqual(newer.result.changesetContradictions?.map(c => c.claim), ["plan-only"]);
+  assert.ok(passAfter([alone.posted, newer.posted], body).dispute, "the same body judged again adds nothing");
+});
+
+test("a failure kept in the outbox also opens as a failure when an advisory section follows it", async t => {
+  const alone = await postedFailure(t, "Fixes the widget.\n");
+  const body = "This PR is plan-only and touches no src/ files.\n";
+  const { result } = await postedFailure(t, body);
+  const ledgerPath = join(ownedFixtureDir(t, "no-criteria-outbox").dir, "ledger.ndjson");
+  const input = reviewInputDigest(HEAD, body);
+  const verdict = { ...result, unwiredAdvisories: [{ reasonCode: "scope_violation" as const, symbols: ["docs/x.md"], detail: "docs/x.md is not declared" }] };
+  await postReviewStatusGuarded({
+    owner: "acme", repo: "remudero", sha: HEAD, state: "failure", description: result.summary, verdict, taskId: "PR-706",
+    evidence: "executed", ledgerPath, runId: "R2", prUrl: PR, reviewInputDigest: input, reviewDecisionDigest: `sha256:${"d".repeat(64)}`,
+    readReviewStatusHistory: async () => ({ kind: "readable", failures: [] }),
+    fetchLifecycle: () => ({ merged: false, closed: false, reviewInputDigest: input }),
+    post: () => { throw new Error("no credential in this process"); },
+  } satisfies PostReviewStatusGuardedOpts);
+  const kept = String(JSON.parse(readFileSync(reviewOutboxEntryPath(ledgerPath, PR, input), "utf8")).comment_body);
+  assert.match(kept, /^\*\*remudero-review=failure\*\*/);
+  assert.match(kept, /Declared scope \(advisory/);
+  assert.ok(passAfter([alone.posted, kept], body + ACCEPTANCE).dispute, "the older failure's input is not used in its place");
 });
