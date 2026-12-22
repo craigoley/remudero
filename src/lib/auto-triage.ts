@@ -12,7 +12,6 @@ import { observeFeedbackAdmission } from "./authority.js";
 import type { FeedbackAdmissionContext } from "./contributor-admission.js";
 import { assertOneFeedbackCopy, feedbackReadRoots, instanceStateDir } from "./feedback.js";
 import { planDestinationRepository } from "./plan-destination.js";
-import { TRIAGE_REPLY_PARENT_UNREADABLE_STEP } from "./triage.js";
 
 /**
  * The daemon's second work-generating rung (recon-DC #2): claims and fires at most one feedback
@@ -686,7 +685,7 @@ const TRIAGE_PROGRESS_STEPS = ["pr.opened", "triage.grill_opened", "verdict"] as
 const TRIAGE_PROGRESS: ReadonlySet<unknown> = new Set(TRIAGE_PROGRESS_STEPS);
 
 export const AUTO_TRIAGE_FAILURE_STEPS = [
-  "auto_triage.fired", "auto_triage.run_failed", "triage.relint_refused", "triage.error", TRIAGE_REPLY_PARENT_UNREADABLE_STEP,
+  "auto_triage.fired", "auto_triage.run_failed", "triage.relint_refused", "triage.error",
   ...TRIAGE_PROGRESS_STEPS, AUTO_TRIAGE_REFUSAL_REPEATED_STEP,
 ] as const;
 
@@ -741,9 +740,7 @@ export function failedFireBackoff(
       lastEnd = ts;
       failedRuns.clear();
       if (actor !== undefined && daemonFires.has(actor)) daemonFires.set(actor, false);
-    } else if (row.task_id === taskId && (row.step === "triage.relint_refused" || row.step === "triage.error" ||
-      // W1-T17653: a reply left for a later pass because a catalog was unreadable backs off like any failed fire.
-      row.step === TRIAGE_REPLY_PARENT_UNREADABLE_STEP)) {
+    } else if (row.task_id === taskId && (row.step === "triage.relint_refused" || row.step === "triage.error")) {
       const runId = typeof row.run_id === "string" ? row.run_id : undefined;
       const prior = runId === undefined ? undefined : failedRuns.get(runId);
       const fire = prior ?? { ts, checks: new Set<string>() };
