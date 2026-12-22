@@ -8,6 +8,7 @@ import { nextRunnable, tallyDispatchFilters } from "#src/lib/drain.js";
 import { requestStop, stopDetail } from "#src/lib/fleet-control.js";
 import { frontierFilterReason } from "#src/lib/panel-graph.js";
 import { loadPlan, type Plan } from "#src/lib/plan.js";
+import { hostIndependentDaemonDeps } from "#test/helpers/daemon-host-pins.js";
 
 const HELD = "- id: HELD\n  title: waits on purpose\n  repo: remudero\n  type: implement\n  depends_on: []\n  status: queued\n  dispatch_hold: true\n";
 const BLOCKED = "- id: BLOCKED\n  title: blocked by a fault\n  repo: remudero\n  type: implement\n  depends_on: []\n  status: blocked\n";
@@ -30,6 +31,7 @@ async function noticesFor(t: TestContext, yaml: string): Promise<{ notices: Star
   const notices: StarvationCensus[] = [];
   let polls = 0;
   await runDaemon(planFrom(root, yaml), {
+    ...hostIndependentDaemonDeps(),
     refreshMerged: () => () => false,
     onStarvation: (census) => { notices.push(census); },
     runOne: async (id) => { throw new Error(`${id} was dispatched; nothing in this plan is eligible`); },
