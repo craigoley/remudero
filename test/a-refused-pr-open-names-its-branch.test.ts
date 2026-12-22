@@ -18,6 +18,7 @@ import type { IssueGateway } from "#src/lib/escalate.js";
 import type { ProbeExecResult as IsolationProbeExecResult } from "#src/lib/isolation.js";
 import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
 import { loadPlan } from "#src/lib/plan.js";
+import { REFUSED_HEAD_KEPT_STEP } from "#src/lib/refused-build-head.js";
 import { bodyWithFailingProofAtOpen, openPullRequestChecked, PrOpenRefusedError, recordRefusedPrOpen } from "#src/lib/pr-open.js";
 import type { GitHub } from "#src/lib/status.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
@@ -894,3 +895,115 @@ test("a guard task whose test-only build meets a stale proof is never retired, a
     assert.doesNotMatch(JSON.stringify(genuine.rows), /private-dir|secret marker|private fix/);
   });
 }
+
+// A finished build refused for its filed proof is opened by the next run after the record is corrected, from the branch
+// it left on origin: these drive runTask several times against one origin and one ledger.
+const WRONG_PROOF = "grep: NEVER_WRITTEN_MARK in README.md";
+const RIGHT_PROOF = "grep: the worker's change in README.md";
+
+/** One origin and one ledger that several runs of the task share, with the plan rewritten between them. */
+function sharedOrigin() {
+  const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}refused-reopen-root-`));
+  const planPath = join(root, "tasks.yaml");
+  const origin = gitRepo({ bare: true, kind: "refused-reopen-origin" });
+  const seed = gitRepo({ cloneFrom: origin.dir, kind: "refused-reopen-seed" });
+  const land = (files: Record<string, string>): void => {
+    mkdirSync(join(seed.dir, "plan"), { recursive: true });
+    for (const [path, text] of Object.entries(files)) writeFileSync(join(seed.dir, path), text);
+    seed.git("add", "-A");
+    seed.git("commit", "-q", "-m", "land");
+    seed.git("push", "-q", "origin", "main");
+  };
+  const amend = (plan: string, files: Record<string, string> = {}): void => {
+    writeFileSync(planPath, plan);
+    land({ "plan/tasks.yaml": plan, ...files });
+  };
+  amend(planFor(WRONG_PROOF), { "README.md": "seed\n" });
+  const repoDir = join(root, "repos", "remudero");
+  mkdirSync(join(root, "repos"), { recursive: true });
+  execFileSync("git", ["clone", "-q", origin.dir, repoDir]);
+  execFileSync("git", ["-C", repoDir, "config", "user.email", "fixture@remudero.invalid"]);
+  execFileSync("git", ["-C", repoDir, "config", "user.name", "remudero test fixture"]);
+  const rows = (): Array<Record<string, unknown>> =>
+    readFileSync(join(root, "state", "ledger.ndjson"), "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line));
+  /** One run: how many workers it asked, the branch heads it tried to open, and the rows it added. */
+  const run = async () => {
+    const before = (() => { try { return rows().length; } catch (error) { void error; return 0; } })();
+    execFileSync("git", ["-C", repoDir, "fetch", "-q", "origin"]);
+    let workers = 0;
+    const opened: string[] = [];
+    const spawn = (async (args: { cwd: string }) => {
+      workers += 1;
+      if (workers === 1) return workerResult({ text: "RECON REPORT\nOBSERVED: fixture\n" });
+      writeFileSync(join(args.cwd, "README.md"), "seed\nthe worker's change\n");
+      execFileSync("git", ["-C", args.cwd, "add", "-A"]);
+      execFileSync("git", ["-C", args.cwd, "-c", "user.email=w@remudero.invalid", "-c", "user.name=w", "commit", "-qm", "fix: the worker's change"]);
+      return workerResult({ text: "REPORT\ncommitted, no PR opened\n" });
+    }) as unknown as typeof spawnWorker;
+    const outcome = await withLiveWritesAllowed(() => runTask(TASK_ID, {
+      skipGitSync: true, owner: FIXTURE_OWNER, planPath, config: { claudeBin: "/bin/true", root, installRoot: REPO_ROOT }, github: OFFLINE_GITHUB, spawn,
+      containmentExec: holdingContainmentExec, isolationExec: cleanIsolationExec, otherOpenPrReader: async () => [],
+      prOpenProofRunner: async (proof) => proof === RIGHT_PROOF
+        ? { status: 0, stdout: "verdict:    pass" } : { status: 1, stdout: "verdict:    fail\ncause:      grep finds no match" },
+      prCreateExec: (_command, args) => { opened.push(args.join(" ")); throw new Error("the fixture stops at the create"); },
+    })).then((result) => result.verdict, (error) => String(error));
+    return { workers, opened, outcome, rows: rows().slice(before) };
+  };
+  return { amend, run, origin: origin.dir, cleanup: () => { origin.cleanup(); seed.cleanup(); rmSync(root, { recursive: true, force: true }); } };
+}
+
+test("a refused finished build reopens from its kept branch once its record's proof is corrected", async () => {
+  const fx = sharedOrigin();
+  try {
+    const first = await fx.run();
+    assert.equal(first.outcome, "failed");
+    assert.equal(first.workers, 2, "the first run built the task");
+    const kept = first.rows.find((row) => row.step === REFUSED_HEAD_KEPT_STEP);
+    assert.ok(kept, "the refusal records the finished branch");
+
+    fx.amend(planFor("grep: ANOTHER_WRONG_MARK in README.md"));
+    const second = await fx.run();
+    assert.equal(second.workers, 0, "the finished branch is re-checked without a rebuild");
+    assert.equal(second.outcome, "failed");
+    assert.ok(second.rows.some((row) => row.step === REFUSED_HEAD_KEPT_STEP), "the second refusal is recorded against the new proof");
+    assert.equal(second.rows.some((row) => row.step === "implement.checkpoint_kept"), false, "nothing is queued for an immediate retry");
+
+    fx.amend(planFor(RIGHT_PROOF), { "OTHER.md": "main moved on\n" });
+    const third = await fx.run();
+    assert.equal(third.workers, 0, "no recon and no rebuild");
+    assert.equal(third.rows.find((row) => row.step === "implement.checkpoint_restored")?.refused_open_corrected, true);
+    assert.equal(third.opened.length, 1, `the finished branch reaches the PR create: ${third.outcome}`);
+  } finally {
+    fx.cleanup();
+  }
+});
+
+test("a refused build whose main now conflicts goes to a worker instead of straight to open", async () => {
+  const fx = sharedOrigin();
+  try {
+    await fx.run();
+    fx.amend(planFor(RIGHT_PROOF), { "README.md": "seed\nmain wrote here too\n" });
+    const second = await fx.run();
+    assert.ok(second.workers >= 2, "a worker resolves the conflict");
+    assert.equal(second.rows.find((row) => row.step === "implement.checkpoint_restored")?.reconciled, "merge");
+  } finally {
+    fx.cleanup();
+  }
+});
+
+test("a refused build whose branch moved is dropped, and the next run builds afresh", async () => {
+  const fx = sharedOrigin();
+  try {
+    const first = await fx.run();
+    const kept = first.rows.find((row) => row.step === REFUSED_HEAD_KEPT_STEP);
+    execFileSync("git", ["--git-dir", fx.origin, "update-ref", `refs/heads/${String(kept?.source_branch)}`, "main"]);
+    fx.amend(planFor(RIGHT_PROOF));
+    const second = await fx.run();
+    assert.equal(second.outcome, "no_pr");
+    assert.ok(second.rows.some((row) => row.step === "implement.checkpoint_dropped" && row.head_sha === kept?.head_sha));
+    const third = await fx.run();
+    assert.equal(third.workers, 2, "the task is built afresh");
+  } finally {
+    fx.cleanup();
+  }
+});

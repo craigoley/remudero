@@ -9896,7 +9896,7 @@ components:
           enum: [claude, codex, cash, openweight]
         reason:
           type: string
-          enum: [unreadable, below-reserve]
+          enum: [unreadable, below-reserve, excluded]
 
     ProviderRoutingStatus:
       type: object

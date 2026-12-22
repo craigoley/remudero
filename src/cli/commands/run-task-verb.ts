@@ -9,7 +9,7 @@ import { retryPollRead } from "../../lib/poll-read-retry.js";
 import { captureSelectedRegistryIntent, qualifySelectedRegistryIntent, selectedRegistryObserverFromIntent, withSelectedRegistryContext,
   copySelectedRegistryIntent, observeSelectedRegistry, selectedRegistryObserverInContext, hasQualifiedSelectedRegistryRunContext,
   type SelectedRegistryIntent } from "../../lib/selected-registry-consumers.js";
-import { recyclePauseDetail } from "../../lib/recycle-yield.js";
+import { recyclePauseDetail, recycleYieldSignal } from "../../lib/recycle-yield.js";
 import { execFileSync, type SpawnSyncOptionsWithStringEncoding, type SpawnSyncReturns } from "node:child_process";
 import { rm as rmAsync } from "node:fs/promises";
 import { RUN_AGENT_WAIT_HEAP_STEP, type AgentWaitHeap } from "../../lib/agent-wait-heap.js";
@@ -86,6 +86,7 @@ import { readLedgerUnionRecordsSync } from "../../lib/ledger-union.js";
 import { assertRunnable, loadPlan, parseTasksFromYaml, selectTask, type AcceptanceCriterion, type LedgerEvidenceSpec, type TaskRisk, type Plan, type Task, taskRecordPath } from "../../lib/plan.js";
 import { GENERIC_EXIT_CODE, RmdError } from "../../lib/errors.js";
 import { assertLintClean, lintTask, TaskLintError } from "../../lib/task-linter.js";
+import { REFUSED_HEAD_KEPT_STEP, refusedBuildToReopen, refusedHeadKeptRow } from "../../lib/refused-build-head.js";
 import { readPriorRefusal, preDispatchContractRevision, writePriorRefusal, repairRefusedTask, type RefusalViolation } from "../../lib/dispatch-repair.js";
 import { loadMounts, mountsPath, resolveMount, resolveMountForClass, type Mount } from "../../lib/mounts.js";
 import { loadMountHeadroomCells, resolveMountExplorationDispatch as exploreMount } from "../../lib/mount-exploration.js";
@@ -1035,7 +1036,7 @@ export interface RunTaskBodyOptions extends ProbeAdmissionOptions {
   /** W1-T7096: set only by the drain and the CLI — the fix rung then asks the production judge. */
   productionProgressJudge?: boolean;
   /** Test seam for the pre-open fast gate; production runs `runPreopenGate`, an injected spawn skips it. */
-  preopenGate?: (worktreePath: string) => Promise<PreopenGateResult>;
+  preopenGate?: (worktreePath: string, signal?: AbortSignal) => Promise<PreopenGateResult>;
   /** W1-T15527 test seam for the pre-open reviewer self-check; production uses the host's review-lane spawn. */
   implementSelfCheck?: (args: FixSelfCheckRunArgs) => Promise<FixSelfCheckRunResult>;
   instanceRegistryTextImpl?: (repoRoot: string) => string | undefined;
@@ -5359,6 +5360,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
   let restoredCheckpoint: WorkerBoundaryCheckpoint | undefined;
   /** W1-T10752: main's merge into the restored checkpoint, open in the worktree; its paths gate the pre-open check. */
   let restoredReconcile: { mainSha: string; paths: string[] } | undefined;
+  let reopenedRefusedBuild = false;
   let reconcilePrompt = "";
   /** W1-T10752: the install-input hash `node_modules` was last provisioned for. Set once the worktree exists. */
   let provisionedInstallHash: string | undefined;
@@ -5896,14 +5898,20 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
   const claimLease = holdDispatchClaim(task.id, claimReserver, claimAnchor, { log });
   try {
     provisionedInstallHash = hashInstallInputs(worktreePath);
-    const checkpoint = pendingWorkerBoundaryHandoffs(readLedgerRawLines(ledgerPath)).get(taskId);
+    const ledgerRows = readLedgerRawLines(ledgerPath);
+    const handoff = pendingWorkerBoundaryHandoffs(ledgerRows).get(taskId);
+    // A finished build refused at open is re-checked, not rebuilt, once its record's proofs are corrected.
+    const refusedBuild = handoff ? undefined : refusedBuildToReopen(ledgerRows, taskId, task);
+    const checkpoint = handoff ?? refusedBuild;
     if (checkpoint) {
       try {
         const restored = await restoreBoundaryCheckpoint(checkpoint, taskId, (args) => hostWorktreeGitAsync(worktreePath, args), log);
         if (!(restored.base === "main" && restored.dropped)) {
-          restoredCheckpoint = checkpoint;
+          // An open merge conflict needs a worker, so a refused build restored onto one is not ready to open.
+          restoredCheckpoint = refusedBuild && restored.reconciled ? { branch: checkpoint.branch, headSha: checkpoint.headSha } : checkpoint;
+          reopenedRefusedBuild = refusedBuild !== undefined;
           log("implement.checkpoint_restored", { source_branch: checkpoint.branch, source_head_sha: checkpoint.headSha, branch,
-            base: restored.base, restored_head_sha: restored.headSha,
+            base: restored.base, restored_head_sha: restored.headSha, ...(refusedBuild ? { refused_open_corrected: true } : {}),
             ...(restored.sourceBranchAbsent ? { source_branch_absent: true } : {}),
             ...(restored.reconciled ? { reconciled: restored.reconciled, main_conflicts: restored.mainConflicts, merge_unreadable: restored.reason } : {}) });
           if (restored.reconciled && restored.mainSha) {
@@ -5917,6 +5925,8 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
           reprovisionInstallIfDrifted("checkpoint_restored");
         }
       } catch (error) {
+        // An unrestorable refused build is dropped, so the next run builds the task afresh.
+        if (refusedBuild) log("implement.checkpoint_dropped", { task_id: taskId, source_branch: checkpoint.branch, head_sha: checkpoint.headSha, reason: "refused build could not be restored" });
         log("verdict", { verdict: "no_pr", reason: "restart_checkpoint_restore_failed", branch,
           source_branch: checkpoint.branch, detail: String((error as Error)?.message ?? error), cost_usd: costUsd });
         return { taskId, runId, merged: false, costUsd, verdict: "no_pr" };
@@ -6398,7 +6408,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     // Intake reads the original report. Diagnostic views omit papercut prose.
     const fullText = (r: WorkerResult) => withoutPapercutDeclarations(workerTranscript(r));
     // W1-T7697: retain disk work before releasing a lane; a failed checkpoint is never a handoff.
-    const yieldAtWorkerBoundary = async (waitingOn: string, phase = waitingOn): Promise<RunResult | undefined> => {
+    const yieldAtWorkerBoundary = async (waitingOn: string, phase = waitingOn, atPreopen = resumeAtPreopen): Promise<RunResult | undefined> => {
       noteRestartPhase(phase === "checkpoint" ? "checkpointed" : phase === "decision" ? "implementing" : phase);
       const freshness = await opts.externalWaitFreshness?.();
       const recycle = freshness ? undefined : (opts.externalWaitRecycle ?? (() => recyclePauseDetail(config.root)))();
@@ -6414,7 +6424,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       const headSha = hostWorktreeGit(worktreePath, ["rev-parse", "HEAD"]).trim();
       for (const row of freshnessYieldRows({ waitingOn, branch, headSha, undeclared,
         ...(freshness ? { freshness: { oldSha: freshness.oldSha, newSha: freshness.newSha } } : { recycle }) })) {
-        const fields = { ...row.fields, ...(resumeAtPreopen ? { resume_phase: "preopen" } : {}) };
+        const fields = { ...row.fields, ...(atPreopen ? { resume_phase: "preopen" } : {}) };
         log(row.step, row.step === "verdict" ? { ...fields, cost_usd: costUsd, ...terminalVerdictFields(impl) } : fields);
       }
       return { taskId, runId, merged: false, costUsd, verdict: "handed_off" };
@@ -6984,14 +6994,14 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
 
     // The harness runs the fast gate itself before opening the PR; a failing step goes back to the worker once.
     const gateHistory = { stateDir: dirname(ledgerPath), readRows: () => readPreopenGateRows(dirname(ledgerPath)) };
-    const baseGate = opts.preopenGate ?? (spawnInjected ? undefined : (path: string) => runPreopenGate(path, { history: gateHistory }));
+    const baseGate = opts.preopenGate ?? (spawnInjected ? undefined : (path: string, signal?: AbortSignal) => runPreopenGate(path, { history: gateHistory, signal }));
     // W1-T10752: while main's merge into the restored checkpoint is open, the gate also refuses a tree that still holds unmerged
     // index entries or conflict markers in a conflicted path, as an ordinary repair round naming each path.
     const reconcilePaths = restoredReconcile?.paths ?? [];
-    const reconciledGate = reconcilePaths.length === 0 ? baseGate : async (path: string): Promise<PreopenGateResult> => {
+    const reconciledGate = reconcilePaths.length === 0 ? baseGate : async (path: string, signal?: AbortSignal): Promise<PreopenGateResult> => {
       const unresolved = unresolvedMainConflicts(path, reconcilePaths);
       if (unresolved.length > 0) return { kind: "fail", failedSteps: unresolved.map((p) => `main-merge-conflict: ${p} still has unresolved conflict markers or unmerged entries`), durationMs: 0 };
-      return baseGate ? baseGate(path) : { kind: "pass", durationMs: 0 };
+      return baseGate ? baseGate(path, signal) : { kind: "pass", durationMs: 0 };
     };
     // The task's own filed `grep:` proofs, at the worker's head: a miss is a named step in this repair round, not a terminal pr_open.refused.
     const preopenGate = reconciledGate === undefined ? undefined : withFiledProofCheck(
@@ -7000,6 +7010,21 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       opts.prOpenProofRunner ?? ((proof, base, root, target) => defaultProofRunnerAsync(proof, base, root, target, { store: { log } })),
       { owner, repo: task.repo },
     );
+    // A recycle waits for this run, and holds every new review while it waits. A gate still running when one is asked for
+    // is stopped, and the run hands off its committed tree; the next run starts again at this gate, with no new worker.
+    const gateOrYield = async (gate: NonNullable<typeof preopenGate>): Promise<{ result: PreopenGateResult } | { yielded: RunResult }> => {
+      const settled = new AbortController();
+      const pending = opts.externalWaitRecycle;
+      const recycle = recycleYieldSignal(config.root, { release: settled.signal, ...(pending ? { readDetail: () => pending() } : {}) });
+      try {
+        const result = await gate(worktreePath, recycle);
+        const stopped = recycle.aborted && result.kind === "unmeasured";
+        const yielded = stopped ? await yieldAtWorkerBoundary("worker", "preopen_gate", true) : undefined;
+        return yielded ? { yielded } : { result };
+      } finally {
+        settled.abort();
+      }
+    };
     const gateDue = preopenGate !== undefined && !parseReport(fullText(impl))?.prUrl;
     if (gateDue) {
       const workerYield = await yieldAtWorkerBoundary("worker", "preopen_gate");
@@ -7010,7 +7035,9 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     }
     const gateRan = gateDue && !harnessCommitRefusedNow();
     if (preopenGate !== undefined && gateRan) {
-      const gate = await preopenGate(worktreePath);
+      const gated = await gateOrYield(preopenGate);
+      if ("yielded" in gated) return gated.yielded;
+      const gate = gated.result;
       const { failed_detail: failedDetail, backstop_ms, backstop_basis, ...gateFields } = preopenGateLedgerFields(gate);
       log(PREOPEN_GATE_STEP, { result: gate.kind, failed: gate.kind === "fail" ? gate.failedSteps : [], duration_ms: gate.durationMs,
         backstop_ms, backstop_basis, ...await treeCommittedField(),
@@ -7045,7 +7072,9 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
         const gateFail = failOnWorkerError(impl, "implement.preopen_continued");
         if (gateFail) return gateFail;
         await commitShellLessEditsAgain();
-        const repairedGate = await preopenGate(worktreePath);
+        const regated = await gateOrYield(preopenGate);
+        if ("yielded" in regated) return regated.yielded;
+        const repairedGate = regated.result;
         const { failed_detail: repairedFailedDetail, ...repairedGateFields } = preopenGateLedgerFields(repairedGate);
         log(PREOPEN_GATE_STEP, { after_repair: true, result: repairedGate.kind, ...await treeCommittedField(),
           failed: repairedGate.kind === "fail" ? repairedGate.failedSteps : [], duration_ms: repairedGate.durationMs,
@@ -7474,7 +7503,8 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
         // The branch is already on origin (both push paths ran above), so a refusal names it rather than stranding it.
         const headSha = hostWorktreeGit(worktreePath, ["rev-parse", "HEAD"]).trim();
         const issues = opts.prOpenRefusalIssues ?? ghIssueGateway(owner, task.repo);
-        const keptHead = keptHeadOfFailedRun();
+        // A reopened build refused again waits for the next correction; a kept checkpoint would be re-dispatched at once.
+        const keptHead = reopenedRefusedBuild ? undefined : keptHeadOfFailedRun();
         const changedFiles = refusedBranchChangedFiles(worktreePath);
         // W1-T10355: a stale proof's one deterministic replacement rides the amend-proof escalation, never this branch.
         const proofCorrection = await proposeStaleProofReplacement(
@@ -7494,6 +7524,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
             runnerConfigDigest: err.runnerConfigDigest,
           });
         }
+        log(REFUSED_HEAD_KEPT_STEP, refusedHeadKeptRow(taskId, task, branch, headSha));
         reclaimRunWorktree(repoDir, worktreePath, "pr_open.refused", log, retireQualifiedWorktree);
         log("verdict", {
           verdict: "failed",

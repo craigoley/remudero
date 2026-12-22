@@ -784,6 +784,7 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   // W1-T8676: pendingWorkerBoundaryHandoffs (daemon.ts) re-pends the receipt a worker-error verdict consumed from
   // this row; rotated away while that receipt stayed, the receipt would read consumed again.
   "implement.checkpoint_kept",
+  "implement.refused_head_kept", // refusedBuildToReopen (refused-build-head.ts): the finished branch a corrected record reopens.
   // W1-T8676: independentFailureLatch (status.ts) reads it as the release's receipt; rotated away, it is re-written.
   "dispatch.independent_block_released",
   // W1-T2910: `status.ts`'s projection reads this row to derive an independent-failure block and
@@ -1149,6 +1150,7 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   // Exact-input delay joins retain the per-step bound; missing source receipts remain unmeasured.
   "sweep.review_eligible",
   "sweep.review_admitted",
+  "sweep.update_head_confirmed",
   // W1-T393 (MASTER-PLAN §11 D-10): retro.ts's `mutationGateLifetime` folds this into
   // `mutation-ratchet`'s LIFETIME record, so archiving it resets that figure on every rotation.
   "mutation.ratchet_verdict",
@@ -2880,9 +2882,9 @@ export const STATE_BACKUP_PROPOSALS_REGISTER_RELPATH = "inbox-proposals.json";
  *  leased reviewer checkouts rebuilt from a revision, 1.3 GB on the host, one of which was reaped mid-walk on 2026-11-16,
  *  daemon-slots (W1-T14890): the deploy slots' git checkouts and their reviewer trees, rebuilt from git at the next
  *  handoff, 5.1 GB on the host on 2026-11-25, when a dangling node_modules/.bin link under it failed core's snapshot,
- *  and proof-dependency-seeds (W1-T15921, review.ts REVIEWER_PROOF_SEED_STORE): lockfile-keyed npm installs a proof
- *  primes again on a miss, about 90% of the console and site backups on 2026-12-03 (1.85 of 2.11 GB, 0.90 of 1.01 GB). */
-export const STATE_BACKUP_EXCLUDED_RELPATHS: ReadonlySet<string> = new Set(["status.json", "engines/worktrees", "daemon-slots", "proof-dependency-seeds"]);
+ *  proof-dependency-seeds (W1-T15921, review.ts REVIEWER_PROOF_SEED_STORE): lockfile-keyed npm installs a proof primes again
+ *  on a miss, and cache/rotation-digests: each reader re-reads an archive whose digest is absent, 7.7 GiB on 2026-12-22. */
+export const STATE_BACKUP_EXCLUDED_RELPATHS: ReadonlySet<string> = new Set(["status.json", "engines/worktrees", "daemon-slots", "proof-dependency-seeds", "cache/rotation-digests"]);
 
 /** One completed snapshot. */
 export interface StateBackupSnapshot {

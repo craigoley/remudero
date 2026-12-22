@@ -139,6 +139,33 @@ test("W1-T10840: the measurement cadence runs the deployment bake-off once for a
   }
 });
 
+test("a bake-off arm the CLI answered from another Claude model is partial, never that arm's result", async () => {
+  const f = cadenceFixture();
+  const savedHome = process.env.HOME;
+  process.env.HOME = f.root;
+  try {
+    const asked = new Map<string, number>();
+    await f.hooks((args) => {
+      asked.set(args.model!, (asked.get(args.model!) ?? 0) + 1);
+      return Promise.resolve({ sessionId: "fixture", costUsd: 0, numTurns: 1, text: "", blocks: [], stderr: "", isError: true, apiError: false,
+        permissionDenials: [], childEnvKeys: [], model: args.model!, effort: "medium", tokens: { input: 0, output: 0, cacheRead: 0, cacheCreation: 0 },
+        modelUsage: {}, compactionEvents: [], qualitySuspect: false, subtype: "success",
+        servedModel: args.model === "claude-sonnet-5-6" ? "claude-sonnet-5-5" : args.model! } as WorkerResult);
+    }).runMeasurementCadence();
+    const rows = readFileSync(join(f.stateDir, "ledger.ndjson"), "utf8").trim().split("\n").map((line) => JSON.parse(line))
+      .filter((row) => row.step === "inbox.bakeoff");
+    const release = rows.filter((row) => row.model === "claude-sonnet-5-6");
+    assert.ok(release.length > 0, "the positive control: the release was replayed");
+    assert.ok(release.every((row) => row.status === "partial" && row.refusal === "answered by claude-sonnet-5-5"));
+    assert.equal(asked.get("claude-sonnet-5-6"), release.length, "the arm stops at its first substituted answer");
+    assert.ok(rows.filter((row) => row.model === "claude-sonnet-5-5").every((row) => row.status !== "partial"));
+  } finally {
+    if (savedHome === undefined) delete process.env.HOME;
+    else process.env.HOME = savedHome;
+    f.clean();
+  }
+});
+
 test("the manual bake-off identifies its worktree before any candidate can score", async (t) => {
   const f = cadenceFixture();
   t.after(f.clean);

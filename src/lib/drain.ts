@@ -453,7 +453,16 @@ export const MACHINE_SHARE_STEP = "dispatch.machine_share";
 export interface MachineShareStart { taskId: string; authorClass: string | undefined; atMs?: number }
 export interface MachineShareMove {
   share: number; machine_starts: number; starts: number; queue_judge_fresh: boolean; queue_judge_stale_ms?: number;
+  /** W1-T13992: present when a running task blocked at least one machine task. `startable` false means it blocked them
+   *  all, so the start goes to ordinary work; `machine_tried` counts the tasks checked, the startable one included. */
+  startable?: boolean;
+  machine_tried?: number;
+  blocked?: MachineShareBlocked[];
+  /** W1-T13992: the machine task oldest-first would have moved, when it is not the one moved. */
+  oldest_task_id?: string;
 }
+/** W1-T13992: one machine task the reserved start passed over: the running tasks that hold its files, and the files. */
+export interface MachineShareBlocked { task_id: string; held_by: string[]; paths: string[] }
 export interface MachineShareInput {
   queueJudgeStaleMs: number | undefined;
   /** Undefined when the rows may not hold every start in the window: the share is then unknown and not applied. */
@@ -475,6 +484,30 @@ export function machineShareStarts(rows: readonly Record<string, unknown>[], tas
   return starts;
 }
 
+/** W1-T13992: the reserved start goes to the first machine task, in dispatch order, whose files no running task holds.
+ *  Oldest-first gave it to one task whatever held that task, so while a running build held its file the start went to
+ *  ordinary work and no other machine task was tried (W1-T16578 on fix.ts, 2026-12-21). When every machine task is
+ *  blocked, the best-ordered one leads, the pack serializes it and ordinary work starts. */
+function bestOrderedMachineTask(
+  machine: readonly Task[], inFlight: readonly Task[], observedByTask: ObservedScopeByTask,
+): { pick: Task | undefined; startable: boolean; blocked: MachineShareBlocked[] } {
+  const blocked: MachineShareBlocked[] = [];
+  for (const task of machine) {
+    const holders = inFlight.filter((held) => !isDisjointFromEvery([held], task, observedByTask));
+    if (holders.length === 0) return { pick: task, startable: true, blocked };
+    blocked.push({ task_id: task.id, held_by: holders.map((h) => h.id), paths: [...new Set(holders.flatMap((h) => overlapPaths(h, task, observedByTask)))] });
+  }
+  return { pick: machine[0], startable: false, blocked };
+}
+
+/** The task oldest-first would have moved, which the move row names when it differs from the pick (W1-T13992). */
+function oldestMachineTask(machine: readonly Task[], context: DispatchValueContext | undefined): Task | undefined {
+  const age = (t: Task) => context?.costOfDelayInputsByTaskId?.get(t.id)?.filing_age_ms;
+  const dated = machine.filter((t) => age(t) !== undefined);
+  return dated.length > 0 ? dated.reduce((a, b) => (age(b)! > age(a)! ? b : a))
+    : [...machine].sort((a, b) => idOrdinal(a.id).workstream - idOrdinal(b.id).workstream || idOrdinal(a.id).ordinal - idOrdinal(b.id).ordinal)[0];
+}
+
 /** INVARIANT the-share-never-grants-eligibility: `ordered` is already the eligible set, and only its order changes.
  *  W1-T16812: a `closed` record (W1-T16030) can never start, so it is filtered out before the pick is chosen. */
 function applyMachineShare(ordered: Task[], opts: NextRunnableOpts, closed: ReadonlySet<string>): Task[] {
@@ -488,18 +521,20 @@ function applyMachineShare(ordered: Task[], opts: NextRunnableOpts, closed: Read
   const machineStarts = starts.filter((s) => s.authorClass === "machine").length;
   if (starts.length > 0 && machineStarts / starts.length >= MACHINE_DISPATCH_SHARE) return ordered;
   const resumable = opts.resumableTaskIds ?? new Set<string>();
-  const startable = ordered.filter((t) => !closed.has(t.id));
-  const machine = startable.filter((t) => t.author_class === "machine" && !resumable.has(t.id));
-  const age = (t: Task) => opts.dispatchValueContext?.costOfDelayInputsByTaskId?.get(t.id)?.filing_age_ms;
-  const dated = machine.filter((t) => age(t) !== undefined);
-  const pick = dated.length > 0 ? dated.reduce((a, b) => (age(b)! > age(a)! ? b : a))
-    : [...machine].sort((a, b) => idOrdinal(a.id).workstream - idOrdinal(b.id).workstream || idOrdinal(a.id).ordinal - idOrdinal(b.id).ordinal)[0];
+  const inFlight = opts.inFlight ?? [];
+  const inFlightIds = new Set(inFlight.map((t) => t.id));
+  const machine = ordered.filter((t) => t.author_class === "machine" && !closed.has(t.id) && !resumable.has(t.id) && !inFlightIds.has(t.id));
+  const { pick, startable, blocked } = bestOrderedMachineTask(machine, inFlight, opts.observedByTask ?? NO_OBSERVED_SCOPE);
   if (pick === undefined) return ordered;
   const lead = ordered.filter((t) => resumable.has(t.id));
   const next = [...lead, pick, ...ordered.filter((t) => t !== pick && !resumable.has(t.id))];
-  if (next.some((t, i) => t !== ordered[i])) {
+  // A pass where no machine task can start is reported even when the order does not change, or the lost start is silent.
+  if (!startable || next.some((t, i) => t !== ordered[i])) {
+    const oldest = oldestMachineTask(machine, opts.dispatchValueContext);
     input.onMoved?.(pick, { share: MACHINE_DISPATCH_SHARE, machine_starts: machineStarts, starts: starts.length,
-      queue_judge_fresh: !(staleMs !== undefined && staleMs > QUEUE_JUDGE_STALE_MS), ...(staleMs === undefined ? {} : { queue_judge_stale_ms: staleMs }) });
+      queue_judge_fresh: !(staleMs !== undefined && staleMs > QUEUE_JUDGE_STALE_MS), ...(staleMs === undefined ? {} : { queue_judge_stale_ms: staleMs }),
+      ...(blocked.length === 0 ? {} : { startable, machine_tried: blocked.length + (startable ? 1 : 0), blocked }),
+      ...(oldest === undefined || oldest === pick ? {} : { oldest_task_id: oldest.id }) });
   }
   return next;
 }
@@ -694,7 +729,9 @@ export type DispatchFilterReason =
   // W1-T5351: the task edits a workflow file, which the fleet App cannot push. Built by an operator.
   | "operator-build"
   // W1-T16030: the record's own status says done or merged, but its id has no merged credit.
-  | "status-done-without-credit";
+  | "status-done-without-credit"
+  // W1-T14015: a person set dispatch_hold on the record. A choice, not a fault, so it never counts as starvation.
+  | "held";
 
 /** How many ids each bucket names before truncating — a count tells the operator something is
  *  wrong, ids tell him WHICH, and 8 keeps the line readable against today's largest bucket (18). */
@@ -733,6 +770,7 @@ export function tallyDispatchFilters(): {
     "run-branch-already-pushed": [],
     "operator-build": [],
     "status-done-without-credit": [],
+    held: [],
   };
   const snapshot = (): IdleReasonTally =>
     (Object.keys(seen) as DispatchFilterReason[]).reduce((acc, r) => {
@@ -878,7 +916,7 @@ function eligibleAfterCredit(plan: Plan, t: Task, isMerged: MergedSet, opts: Nex
     return false;
   }
   if (guard("guard_dispatch_hold", () => t.dispatch_hold === true)) {
-    opts.onFiltered?.(t, "blocked");
+    opts.onFiltered?.(t, "held");
     return false;
   }
   if (guard("guard_operator_release_contract_changed", () => operatorReleaseContractChanged(t))) {

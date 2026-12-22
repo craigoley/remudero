@@ -136,6 +136,7 @@ async function route(root: string, run: Run): Promise<Routed> {
     ...(run.excludeProviders ? { excludeProviders: run.excludeProviders } : {}),
     config: config(root),
     providerRouting: {
+      modelTrials: () => [],
       readClaudeHealth: async () => ({ degradedModels: [], source: "fresh", observedAtMs: NOW }),
       readClaude: async () => run.claude ?? capacity("claude", run.claudeUsed ?? 10),
       readCodex: async (_config, request) => {
@@ -255,7 +256,7 @@ test("W1-T14297 criterion 2: a balanced build or fix returns to today's auction 
   const cases: Array<{ name: string; run: Partial<Run>; reason: string }> = [
     { name: "below reserve", run: { codexUsed: 97 }, reason: "below-reserve" },
     { name: "unreadable", run: { codex: unreadable }, reason: "unreadable" },
-    { name: "excluded", run: { excludeProviders: ["codex"] }, reason: "unreadable" },
+    { name: "excluded", run: { excludeProviders: ["codex"] }, reason: "excluded" },
   ];
   for (const { name, run, reason } of cases) {
     for (const role of ["implementer", "fixer"] as const) {

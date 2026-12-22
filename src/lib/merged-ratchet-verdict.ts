@@ -812,6 +812,9 @@ export interface WriteOnlyBaselineJudgement {
   refusedSteps?: Record<string, string[]>;
   reason?: string;
   elapsedMs?: number;
+  /** W1-T17751: cannot-run only because main moved during the gate, twice. It says nothing against the merge, so the caller
+   *  asks again on a later pass instead of updating the branch. */
+  mainOutran?: true;
 }
 
 /** What the gate reads, as plain data for a worker thread: the merged tree's src/, its baseline and main's. */
@@ -907,6 +910,8 @@ function* readWriteOnlyBaselineInputsSteps(run: PlanSafetyGit, tips: { mainSha: 
  * W1-T15505 — the gate on the merge of `headSha` with main's tip, read and judged by `judge` in the managed clone. The
  * answer holds for those two commits only: origin is asked for both before the read and again after a pass, and a head or
  * a main that moved is `cannot-run`. `last`, an earlier answer, is returned when both commits are still the same.
+ * W1-T17751: a main that moved during a passing gate is judged once more, at its new tip. On 2026-12-21 one merge during
+ * #23093's 37 s gate read as cannot-run, and the update that followed threw away a review that had just passed.
  */
 export function* writeOnlyBaselineOnMergeSteps(
   target: { owner: string; repo: string; prNumber: number },
@@ -922,20 +927,29 @@ export function* writeOnlyBaselineOnMergeSteps(
     const pr = (yield* step(() => rest(singlePrRestArgs(target.owner, target.repo, target.prNumber)))) as { base?: { ref?: unknown } } | undefined;
     const baseRef = pr?.base?.ref;
     if (typeof baseRef !== "string") return cannotRun("the pull read named no base ref");
-    const tips = yield* originTipsSteps(run, baseRef, target.prNumber);
+    let tips = yield* originTipsSteps(run, baseRef, target.prNumber);
     if ("error" in tips) return cannotRun(tips.error);
     mainSha = tips.mainSha;
     if (tips.headSha !== headSha) return cannotRun(`the head moved from ${headSha} to ${tips.headSha}`);
-    if (last?.mainSha === mainSha && last.headSha === headSha) return last;
-    const input = yield* readWriteOnlyBaselineInputsSteps(run, tips, baseRef, target.prNumber);
-    if ("error" in input) return cannotRun(input.error);
-    const judged = yield* step(() => judge(input));
-    if (judged.verdict !== "pass") return judged;
-    const after = yield* originTipsSteps(run, baseRef, target.prNumber);
-    if ("error" in after) return cannotRun(after.error);
-    if (after.headSha !== headSha) return cannotRun(`the head moved from ${headSha} to ${after.headSha} during the gate`);
-    if (after.mainSha !== mainSha) return cannotRun(`main moved from ${mainSha} to ${after.mainSha} during the gate`);
-    return judged;
+    for (let retried = false; ; retried = true) {
+      mainSha = tips.mainSha;
+      if (last?.mainSha === mainSha && last.headSha === headSha) return last;
+      const input = yield* readWriteOnlyBaselineInputsSteps(run, tips, baseRef, target.prNumber);
+      if ("error" in input) return cannotRun(input.error);
+      const judged = yield* step(() => judge(input));
+      if (judged.verdict !== "pass") return judged;
+      const after: OriginTips = yield* originTipsSteps(run, baseRef, target.prNumber);
+      if ("error" in after) return cannotRun(after.error);
+      if (after.headSha !== headSha) return cannotRun(`the head moved from ${headSha} to ${after.headSha} during the gate`);
+      if (after.mainSha === mainSha) return judged;
+      if (retried) {
+        // A later pass is only for a main that moved with no other refresh cause; another cause still updates the branch.
+        const newer = yield* readWriteOnlyBaselineInputsSteps(run, after, baseRef, target.prNumber);
+        if ("error" in newer) return cannotRun(newer.error);
+        return { ...cannotRun(`main moved from ${mainSha} to ${after.mainSha} during the gate, and once before that`), mainOutran: true };
+      }
+      tips = after;
+    }
   } catch (e) {
     // Reason: a failed read is no answer, and the caller updates the branch on it.
     return cannotRun(String((e as Error)?.message ?? e));

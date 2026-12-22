@@ -117,6 +117,7 @@ async function route(root: string, run: Run): Promise<WorkerSelectionAssignment>
     ...(run.excludeProviders ? { excludeProviders: run.excludeProviders } : {}),
     config: config(root),
     providerRouting: {
+      modelTrials: () => [],
       readClaudeHealth: async () => ({ degradedModels: [], source: "fresh", observedAtMs: NOW }),
       readClaude: async () => run.claude ?? capacity("claude", run.claudeUsed ?? 40),
       readCodex: async (_config, request) => capacity("codex", run.codexUsed ?? 40, request.selectedModel ?? "gpt-6.1-sol"),
@@ -263,6 +264,7 @@ test("W1-T12172 criterion 3: when Claude is not eligible the reviewer goes to Co
       assert.deepEqual(excluded.routing.excludeProviders, ["claude"]);
       assert.equal(excluded.routing.exclusion_unhonoured, undefined, "Codex was an eligible alternative");
       assert.equal(excluded.routing.decision?.rule, "preference-bypassed");
+      assert.deepEqual(excluded.routing.preferenceBypass, { provider: "claude", reason: "excluded" });
     }
     // An exclusion of Codex leaves the preference in force.
     const codexExcluded = await route(root, { role: "reviewer", taskId: "W1-T12172", excludeProviders: ["codex"] });

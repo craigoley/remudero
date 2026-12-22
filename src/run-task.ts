@@ -57,6 +57,7 @@ import {
   reviewCommand as reviewCommandFromModule,
   operatorReviewArgs,
   REVIEW_EXIT_CAUSE_FLAG,
+  reviewPhaseFileFor,
   whileWorkerRunLive as whileWorkerRunLiveFromModule,
   type ReviewCommandHost,
   type ReviewPostedRecheck,
@@ -199,7 +200,7 @@ import { inspectCapabilityDecision, replayCapabilityDecisions, compareCapability
   loadCapabilityInspectionSource, readInspectionJson } from "./lib/capability-inspection.js";
 import { revisionedRead, type ReadGeneration } from "./lib/read-plane.js";
 import { fixRoundClaimId } from "./lib/sweep.js";
-import { trackInboxDraftBatch } from "./lib/sweep.js";
+import { reportReviewPhase, trackInboxDraftBatch } from "./lib/sweep.js";
 import { LANDING_REVIEW_KIND, trackInFlightReview } from "./lib/sweep.js";
 import {
   applyStaleFixDispatchRecovery,
@@ -419,7 +420,7 @@ import { gateGardenSpec, loadGateProbes } from "./lib/gate-gardener.js";
 import { CONFIG_GARDEN_NAME, configCanariesDue, configGardenSpec, mountRecommendationSource, randomisedRecommendationSource, runConfigGarden } from "./lib/config-gardener.js";
 import { loadTestManifestProbe, refreshTestManifestProposalAsync, testGardenSpec, testManifestProposalPath, type TestProposalFeed } from "./lib/test-gardener.js";
 import { exportGardenSpec } from "./lib/export-gardener.js";
-import { CI_FRICTION_HALF_LIFE_MS, ciFrictionCauseKey, ciFrictionRoundMatchesCause, ciFrictionRoundsFromLedger, ciFrictionGardenSpec, readCiFrictionHandFixes, readCiFrictionLedgerRecords, readGateFireRateReport, gitCiFrictionOwnerSearch, readCiFrictionPlanState, readCiFrictionPlanTimeline, renderCiFrictionReplay, replayCiFriction, type CiFrictionGardenSources, type CiFrictionGit } from "./lib/ci-friction-gardener.js";
+import { CI_FRICTION_HALF_LIFE_MS, ciFrictionCauseKey, ciFrictionRoundMatchesCause, ciFrictionCostReading, ciFrictionRoundsFromLedger, ciFrictionGardenSpec, readCiFrictionHandFixes, readCiFrictionLedgerRecords, readGateFireRateReport, gitCiFrictionOwnerSearch, readCiFrictionPlanState, readCiFrictionPlanTimeline, renderCiFrictionReplay, replayCiFriction, type CiFrictionGardenSources, type CiFrictionGit } from "./lib/ci-friction-gardener.js";
 import { flowGardenSpec } from "./lib/flow-remedy-gardener.js";
 import { FIX_LANE_WINDOW_MS, fixLaneGardenSpec, readOperatorInterventions, type FixLaneSources, type InterventionRead } from "./lib/fix-lane-gardener.js";
 import { hotFileGardenSpec, readMainHistory, type HotFileGardenSources } from "./lib/hot-file-gardener.js";
@@ -432,7 +433,7 @@ import { parseCiFrictionOrigin } from "./lib/ci-friction-remedy.js";
 import type { LedgerRecord } from "./lib/retro.js";
 import { daemonEvidenceCoverageInput, evidenceCoveragePassDue, runEvidenceCoverageGardener } from "./lib/evidence-coverage-gardener.js";
 import { openIncidentFeedbackOrigins } from "./lib/sre-lane.js";
-import { fileConsumerVia, gitHeartbeatSource, hostResourceInputStamp, HOST_RESOURCE, runHostResourcePassAsync } from "./lib/host-resource-gardener.js";
+import { BACKUP_CLEARED_STEP, BACKUP_CLEAR_FAILED_STEP, BACKUP_FAILED_STEP, fileConsumerVia, gitHeartbeatSource, hostResourceInputStamp, HOST_RESOURCE, runHostResourcePassAsync } from "./lib/host-resource-gardener.js";
 import { sreOperatorEscalation } from "./lib/sre-runbooks.js";
 import { releaseBreaker } from "./lib/breaker-release.js";
 import { fixMemoryDir, lintMemoryDir, mergeMemoryDirs, renderMemoryLint, type KnowledgeText } from "./lib/memory-lint.js";
@@ -662,7 +663,7 @@ import { makeTempDir, removeOwnedTree, sweepStaleTempDirs, sweepStaleTempDirsAsy
 import { DAEMON_LABEL, generateLaunchdPlist, generateServeLaunchdPlist, generateSupervisorLaunchdPlist, launchctlGuiTarget, launchdPlistPath, SERVE_LABEL, serveLogPaths, SUPERVISOR_LABEL } from "./lib/launchd.js";
 import { daemonInstanceRegistryPath, deriveDrainWait, readDrainWaitLanes, readImplementDurationsMs, requestDeploy, runDeployCycle } from "./lib/deployer.js";
 import { refusalEscalationOrNone } from "./lib/deploy-refusal-escalation.js";
-import { escalationSpoolDrain, spoolingIssueVoice, spoolingStarvationAlert } from "./lib/host-escalation-spool.js";
+import { escalationSpoolDrain, spoolingIssueVoice, spoolingStarvationAlert, spoolingStarvationClear } from "./lib/host-escalation-spool.js";
 import { hostAlertCommandResult } from "./lib/launcher-host-alerts.js";
 import { testPlaceOutcome } from "./lib/test-placement.js";
 import { createAssignmentHistoryReader, expiringBudgetAdmission } from "./lib/expiring-budget.js";
@@ -1329,6 +1330,7 @@ import {
 import { routingAbCommand } from "./lib/routing-experiments.js";
 import { attributeAttemptOutcome } from "./lib/attempt-outcome-attribution.js";
 import { recordRoutingExperimentResults } from "./lib/routing-experiment-result.js";
+import { recordModelTrialResults } from "./lib/model-trial.js";
 import { recordRoutingPolicyEstimates } from "./lib/routing-policy-estimate.js";
 import { cashInvoiceAccounts, costExportDigest, newestCostExportAsync, readCashInvoiceReceipts, readCashInvoiceReceiptsAsync, reconcileCashInvoice, recordCashInvoiceFailure,
   recordCashInvoiceVerdicts, type CashInvoiceReconciliation, type CostExportSource } from "./lib/cash-invoice-reconcile.js";
@@ -1420,9 +1422,9 @@ import { scoreShadowPairsFromLedger } from "./lib/review-shadow-pairs.js";
 import { mineVerdictRows, verdictCalibrationReport, VERDICT_OUTCOME_STEP, type UnmeasurableCause } from "./lib/verdict-calibration.js";
 import { mineAutonomyLedgerLines, parseTrailerMerges, zeroTouchMergeRate } from "./lib/autonomy.js";
 import { decideMeasurementCadence, measurementCadenceCheck, ciLearningCadenceCheck, CI_LEARNING_MINT_CEILING, ciLearningHandFixInput, ciLearningLookbackDays, type HandFixInput, type CiLearningCadencePolicy, type CiLearningCadenceRunResult, measurementCadenceMarkerPath, ciLearningRecordVerdict, ciLearningShardYaml, fileCiLearningShards, mintCiLearningFromPlan, readMeasurementCadenceMarker, recordCiLearningAttempt, recordCiLearningCadenceFire, recordMeasurementCadenceFire, readMeasurementCadenceCompletions, createWipeTestEvidenceReader, wipeTestSlotDraw, recordWipeTestCadenceFire, scheduleWipeTestAblation, renderVerbCensusDigestLine, priorVerifyHumanAgeBandKeys, parkedVerifyHumanCandidateTasks, planTaskLanded, verifyHumanFilingHistories, type VerifyHumanOpsRecords, runMeasurementCadenceReportAsync, runVerbCensus, verifyHumanCadence, wipeTestCadenceCheck, wipeTestCadenceMarkerPath, type MeasurementCadenceDecision, buildPlanReconcileCadenceInput, type CreditedMergedIds, type PlanReconcileHeld, type PlanReconcileCadenceOpts, type PlanReconcileCadenceInputOptions, type MeasurementCadenceReportOpts, type MeasurementCadenceRunResult, type VerifyHumanCadenceResult, type WipeTestCadenceDecision, type WipeTestCadencePolicy, type WipeTestCadenceRunResult } from "./lib/measurement-cadence.js";
+import { buildModelReleaseWatch } from "./lib/claude-release-watch.js";
 import {
   routedModelIdsFromCheckout,
-  watchSuccessorModels,
   type SuccessorAlert,
   type SuccessorWatchOptions,
   type SuccessorWatchReading,
@@ -1521,7 +1523,7 @@ import { findBuilderTranscript, fixLineageReplayCommand, LINEAGE_ARM_TOOLS, line
   type FixLineageCase, type FixLineagePorts } from "./lib/fix-lineage-replay.js";
 import { judgeInstanceLiveness, readLivenessRows, LIVENESS_WINDOW_MS } from "./lib/fleet-liveness.js";
 import { SEEDED_GOLDENS, replayGoldens, replayPassRate, recordReplayResults, type GoldenTask } from "./lib/replay.js";
-import { loadMounts, loadMountsWithFallback, mountsPath, resolveMount, type Mount, type Mounts } from "./lib/mounts.js";
+import { loadMounts, loadMountsWithFallback, mountsPath, resolveClaudeModelAlias, resolveMount, type Mount, type Mounts } from "./lib/mounts.js";
 import { runFixSelfCheckWith, type FixSelfCheckRunArgs } from "./lib/fix-self-check.js";
 import { loadMountHeadroomCells, MountSweepChildError } from "./lib/mount-exploration.js";
 import {
@@ -1867,7 +1869,8 @@ export type FreshTreeReviewSeams = {
    *  non-zero exit it first hands `onFailure` the child's bounded stderr tail (W1-T4055). */
   spawnReview: (worktree: string, args: string[], onFailure?: (failure: string) => void,
     parentEnv?: NodeJS.ProcessEnv, onEntry?: (entry: FreshTreeEntry) => void,
-    store?: { storeRoot?: string; fill?: StoreFill }, onExit?: (exit: FreshTreeExit) => void) => Promise<number>;
+    store?: { storeRoot?: string; fill?: StoreFill }, onExit?: (exit: FreshTreeExit) => void,
+    onPhase?: (phase: string) => void) => Promise<number>;
   /** Tests may replace ownership; production holds the general reaper's real run-lock token. */
   withWorktreeLease?: <T>(worktree: string, action: () => Promise<T>) => Promise<T>;
   /** Remove a tree this process cut for one attempt through the async hardened Git leaf by default.
@@ -1977,11 +1980,12 @@ export function buildFreshTreeReviewRunner(
   onFailure?: (failure: string) => void,
   onEntry?: (entry: FreshTreeEntry) => void,
   onExit?: (exit: FreshTreeExit) => void,
+  onPhase?: (phase: string) => void,
 ) => Promise<number | undefined> {
   const prepared = new Map<string, string>();
-  return async (prArg, rest, freshness, onFailure, onEntry, onExit) => {
+  return async (prArg, rest, freshness, onFailure, onEntry, onExit, onPhase) => {
     const sha = freshness.originMainSha;
-    const review = (tree: string, store?: { fill?: StoreFill }) => deps.spawnReview(tree, [prArg, ...rest], onFailure, undefined, onEntry, store, onExit);
+    const review = (tree: string, store?: { fill?: StoreFill }) => deps.spawnReview(tree, [prArg, ...rest], onFailure, undefined, onEntry, store, onExit, onPhase);
     // W1-T14066: a busy or unproven shared tree is never reviewed in, added over or removed. The
     // review cuts its own tree at the same sha instead, and skips only when that cannot be done.
     let ownTree = false;
@@ -2212,6 +2216,32 @@ function readFreshTreeExit(exitFile: string, signal: NodeJS.Signals | null): Fre
   return { cause, ...(/^[A-Za-z_$][A-Za-z0-9_$]{0,63}$/.test(errorClass) ? { errorClass } : {}) };
 }
 
+/** bound kind: calibrated — the cadence at which the daemon reads its own review children's phase (sweep.ts registerChildWork). */
+const FRESH_TREE_PHASE_POLL_MS = 250;
+
+/** W1-T17843: hands each new phase the fresh-tree child wrote to `onPhase`. Without it the review read as CPU work from its start to
+ *  its exit, so it held its slot after its verdict posted. `stop` reads once more, so a phase written just before the exit counts. */
+function followFreshTreePhase(phaseFile: string, onPhase: (phase: string) => void): () => void {
+  let last: string | undefined;
+  const read = (): void => {
+    let text: string;
+    try {
+      text = readFileSync(phaseFile, "utf8");
+    } catch (error) {
+      void error; // No phase yet, or an unreadable one: the last phase stands, so the slot stays held.
+      return;
+    }
+    // A write in progress has no line end yet; the next read has it whole.
+    const phase = /^((?:plan-only:[0-9a-f]{7,64}:)?[a-z][a-z-]{0,47})\n$/.exec(text)?.[1];
+    if (phase === undefined || phase === last) return;
+    last = phase;
+    onPhase(phase);
+  };
+  const timer = setInterval(read, FRESH_TREE_PHASE_POLL_MS);
+  timer.unref();
+  return () => { clearInterval(timer); read(); };
+}
+
 export function spawnRmdReviewForFreshTree(
   worktree: string,
   args: string[],
@@ -2220,6 +2250,7 @@ export function spawnRmdReviewForFreshTree(
   onEntry?: (entry: FreshTreeEntry) => void,
   store: { storeRoot?: string; fill?: StoreFill } = {},
   onExit?: (exit: FreshTreeExit) => void,
+  onPhase: (phase: string) => void = reportReviewPhase,
 ): Promise<number> {
   return new Promise<number>((resolve, reject) => {
     // W1-T14916: a review whose freshness read outlasted the drain lock release starts no child; the runner skips it.
@@ -2244,6 +2275,7 @@ export function spawnRmdReviewForFreshTree(
       // The child IS at origin/main, so a self-sync there is a refusal and a wasted fetch.
       env: reviewAdmissionEnv({ ...parentEnv, RMD_SELF_SYNC_DONE: "1", ...(appConfigured ? { GH_TOKEN: "" } : {}) }),
     });
+    const stopPhase = followFreshTreePhase(reviewPhaseFileFor(exitFile), onPhase);
     let entryReport = "";
     (child.stdio[3] as import("node:stream").Readable).on("data", (chunk: Buffer) => {
       entryReport = (entryReport + chunk.toString("utf8")).slice(0, 1024);
@@ -2253,9 +2285,10 @@ export function spawnRmdReviewForFreshTree(
       process.stderr.write(chunk);
       held = (held + chunk.toString("utf8")).slice(-FRESH_TREE_STDERR_HOLD_CHARS);
     });
-    child.on("error", (error) => { rmSync(exitDir, { recursive: true, force: true }); reject(error); });
+    child.on("error", (error) => { stopPhase(); rmSync(exitDir, { recursive: true, force: true }); reject(error); });
     // `close`, not `exit`: only `close` guarantees the piped stderr has been read to its end.
     child.on("close", (code: number | null, signal: NodeJS.Signals | null) => {
+      stopPhase();
       const [kind, reason] = entryReport.trim().split("\t");
       const storeReason = prepared.lookup.outcome === "miss" ? prepared.lookup.reason
         : prepared.lookup.outcome === "hit" ? "store-hit" : "tree-current";
@@ -2313,7 +2346,8 @@ export function buildReviewerCodeFreshnessGate(
   next: (prArg: string, rest: string[], deps: ReviewCommandDeps) => Promise<number>,
   reviewFromFreshTree?: FreshTreeReview,
 ): ReviewerCodeStartGate<ReviewCommandDeps> {
-  return reviewerCodeStartGate(readFreshness, log, next, (deps) => [...reviewOptionFlags(deps), JUDGE_AT_OWN_START_FLAG], reviewFromFreshTree);
+  return reviewerCodeStartGate(readFreshness, log, next, (deps) => [...reviewOptionFlags(deps), JUDGE_AT_OWN_START_FLAG], reviewFromFreshTree,
+    (deps) => deps.onPhase);
 }
 
 /** W1-T10269 — the escalation's issue gateway, assigning each issue it files to the configured operator
@@ -3056,7 +3090,7 @@ import { branchCitationPattern, branchNamesFingerprint, containingPullState, dec
 import { repoRoot, resolveOwnerRepo, resolveRepoRoot } from "./lib/repo-location.js";
 import { daemonTargetRecordPath, readDaemonTargetRecord, resolveVerbPlanRoot, type VerbPlanRoot } from "./lib/repo-location.js";
 import { catalogTasksForVerb, resolveVerbTask } from "./lib/verb-task-lookup.js";
-import { planAmendmentReceipt, taskAwaitsAmendment } from "./lib/refusal-amendment.js";
+import { planAmendmentReceipt, taskAwaitsAmendment, triageAmendmentCandidate, verifiedProofProposal } from "./lib/refusal-amendment.js";
 import { boundGitCall, fetchOriginRetryingRefLock, fetchOriginRetryingRefLockAsync, GIT_FETCH_KILL_GRACE_MS, killAfterGrace, type AsyncGitRunner } from "./lib/git-fetch-retry.js";
 import { resolveOwnerRepoAt, resolveOwnerRepoAtAsync } from "./lib/owner-repo.js";
 import { resolveRepoLayout } from "./lib/repo-layout.js";
@@ -3106,6 +3140,7 @@ export function buildEscalationTriageRuntime(
     judge?: (e: Escalation) => Promise<EscalationJudgeVerdict>;
     spawnJudge?: typeof spawnWorker;
     amend?: (e: Escalation, deps: EscalateDeps<AsyncIssueGateway>) => Promise<string>;
+    draftAmendments?: SweepDeps["draftRefusalAmendments"];
     kick?: (e: Escalation) => void;
   } = {},
 ): ((deps: EscalateDeps<AsyncIssueGateway>) => EscalateTriageSettings) & { refresh(ledgerPath: string): Promise<void> } {
@@ -3154,6 +3189,8 @@ export function buildEscalationTriageRuntime(
     const policy = parseEscalationTriagePolicy((io.readPolicy ?? (() => readEscalationTriagePolicySource(root)))());
     pass ??= newTriagePass();
     const receipts = new Map<string, string>();
+    // W1-T17657: what `evidence` found for each task, so the amendment executor makes no ledger read of its own.
+    const proofProposals = new Map<string, ReturnType<typeof verifiedProofProposal>>();
     return {
       mode: policy.mode, pass, asyncExecutors: true,
       evidence: (e) => {
@@ -3173,6 +3210,7 @@ export function buildEscalationTriageRuntime(
           }
         }
         if (tornHandled && e.class !== "MANUAL" && e.class !== "HARD_STOP") throw new Error("escalation precision history is unreadable");
+        proofProposals.set(e.taskId, verifiedProofProposal(history, e.taskId, e.headSha));
         const strike = [...history].reverse().find((row) => row.step === "fix.dispatch" && row.task_id === e.taskId &&
           row.head_sha === e.headSha && row.kind !== "proof_amendment");
         const previousCause = strike?.mode === "ci-log" ? "ci" : strike?.mode === "merge-conflict" ? "conflict" :
@@ -3216,12 +3254,14 @@ export function buildEscalationTriageRuntime(
         },
         plan_amendment_pr: async (e) => {
           if (io.amend) return io.amend(e, deps);
-          const plan = loadPlan(join(root, "plan", "tasks.yaml"));
-          const effects = buildSweepEffects({ owner, repo, config, ledgerPath: deps.ledgerPath, runId: deps.runId,
-            plan, policy: DEFAULT_SWEEP_POLICY, log: (step, extra = {}) => appendLedger(deps.ledgerPath,
-              { run_id: deps.runId, task_id: e.taskId, step, ...extra }) });
-          const [result] = await effects.draftRefusalAmendments!([{ taskId: e.taskId, runId: e.runId ?? deps.runId,
-            reportExcerpt: e.detail, refusals: [{ criterion: 1, refusalClass: "proof-unexecutable-at-head", detail: e.summary }] }]);
+          const draft = io.draftAmendments ?? buildSweepEffects({ owner, repo, config, ledgerPath: deps.ledgerPath, runId: deps.runId,
+            plan: loadPlan(join(root, "plan", "tasks.yaml")), policy: DEFAULT_SWEEP_POLICY,
+            log: (step, extra = {}) => appendLedger(deps.ledgerPath, { run_id: deps.runId, task_id: e.taskId, step, ...extra }),
+          }).draftRefusalAmendments!;
+          // W1-T17657: a verified proposal for this head is written as the proof itself (and expedited), not as a pointer.
+          const [result] = await draft([triageAmendmentCandidate(
+            { taskId: e.taskId, runId: e.runId ?? deps.runId, summary: e.summary, detail: e.detail },
+            proofProposals.get(e.taskId))]);
           return planAmendmentReceipt(e.taskId, result);
         },
         rekick_once: (e) => {
@@ -10275,15 +10315,15 @@ function consoleParityPrOpenGuard(opts: NonNullable<Parameters<typeof runTaskFro
     return { options: opts, host };
   }
 
-  const gate = opts.preopenGate ?? ((cwd: string) => {
+  const gate = opts.preopenGate ?? ((cwd: string, signal?: AbortSignal) => {
     const stateDir = dirname(ledgerPathFor(opts.config ?? loadConfig()));
-    return runPreopenGate(cwd, { history: { stateDir, readRows: () => readPreopenGateRows(stateDir) } });
+    return runPreopenGate(cwd, { history: { stateDir, readRows: () => readPreopenGateRows(stateDir) }, signal });
   });
   let parityRefusal: { cwd: string; detail: string } | undefined;
   const options: typeof opts = {
     ...opts,
-    preopenGate: async cwd => {
-      const result = await gate(cwd);
+    preopenGate: async (cwd, signal) => {
+      const result = await gate(cwd, signal);
       const detail = result.kind === "fail" && result.failedSteps.includes("ci-checks:console-parity")
         ? result.failedDetail?.["ci-checks:console-parity"] : undefined;
       parityRefusal = detail && /^UNMAPPED — neither a console route nor a CLI_ONLY reason /m.test(detail)
@@ -10404,6 +10444,9 @@ const CENSUS_SNAPSHOT_ROOTS = [...MEASURED_ROOTS, "test", "plan"];
 /** W1-T13458: the census snapshot's file lists and blob headers name paths only, so Node's 1 MiB default would refuse
  *  them as the repository grows; its blob read is bounded by the sizes git reports instead. */
 const CENSUS_SNAPSHOT_LIST_BOUND = 128 * 1024 * 1024;
+/** How many blob bytes one read of the census snapshot asks git for; a larger file is read alone. A batch size, never a
+ *  limit: every file is read. bound kind: calibrated (MEASURED 2026-12-22: 8 MiB reads core's 173 MB snapshot in 22 reads). */
+const CENSUS_SNAPSHOT_BATCH_BYTES = 8 * 1024 * 1024;
 const COVERAGE_PUSH_CHECK = "pre-push coverage-precheck";
 const MERGED_TYPECHECK_PUSH_CHECK = "merged-tree-typecheck";
 const CENSUS_PUSH_NEVER_BYPASS =
@@ -10476,39 +10519,56 @@ function* writeFixCensusSnapshotSteps(
     const basePaths = yield* paths(["ls-tree", "-r", "--name-only", mergeBase]);
     const mainPaths = (yield* paths(["ls-tree", "-r", "--name-only", mainSha, "--", "scripts"]))
       .filter((p) => p.endsWith("baseline.json"));
-    function* blobs(ref: string, names: string[]): Steps<Record<string, string>> {
-      if (names.length === 0) return {};
-      const input = names.map((p) => `${ref}:${p}\n`).join("");
+    // The files are written as they are read: the whole tree in one read, one text per file and one JSON text of them all took
+    // a fix round from 0.4 to 1.5 GB (MEASURED 2026-12-22, a 173 MB snapshot). The bytes on disk are JSON.stringify's own.
+    function* writeBlobs(fd: number, ref: string, names: string[]): Steps<void> {
+      writeFileSync(fd, "{");
+      const input = (part: string[]) => part.map((p) => `${ref}:${p}\n`).join("");
       // `--batch` writes each `--batch-check` header line, then each sized object and a newline: its exact byte count.
-      const headers = yield* step(() => runGit(root, ["cat-file", "--batch-check"], { input, maxBuffer: CENSUS_SNAPSHOT_LIST_BOUND }));
-      const maxBuffer = headers.split("\n").reduce((bytes, line) => {
-        const size = /^[a-f0-9]+ \S+ (\d+)$/.exec(line)?.[1];
-        return size === undefined ? bytes : bytes + Number(size) + 1;
-      }, Buffer.byteLength(headers));
-      // latin1: the async runner then counts the bytes git wrote, which the bound above is.
-      const output = Buffer.from(yield* step(() => runGit(root, ["cat-file", "--batch"], { input, maxBuffer, encoding: "latin1" })), "latin1");
-      const texts: Record<string, string> = {};
-      let offset = 0;
-      for (const path of names) {
-        const end = output.indexOf(10, offset);
-        const header = output.subarray(offset, end).toString("utf8");
-        const match = /^[a-f0-9]+ blob (\d+)$/.exec(header);
-        if (end < 0 || !match) throw new Error(`census base blob unreadable: ${path}`);
-        const size = Number(match[1]);
-        offset = end + 1;
-        if (output[offset + size] !== 10) throw new Error(`census base blob truncated: ${path}`);
-        texts[path] = output.subarray(offset, offset + size).toString("utf8");
-        offset += size + 1;
+      const headers = names.length === 0 ? []
+        : (yield* step(() => runGit(root, ["cat-file", "--batch-check"], { input: input(names), maxBuffer: CENSUS_SNAPSHOT_LIST_BOUND }))).split("\n");
+      const bytesOf = (at: number) => Buffer.byteLength(headers[at] ?? "") + 1 + Number(/^[a-f0-9]+ \S+ (\d+)$/.exec(headers[at] ?? "")?.[1] ?? 0) + 1;
+      for (let from = 0, to = 0; from < names.length; from = to) {
+        let maxBuffer = 0;
+        do maxBuffer += bytesOf(to++); while (to < names.length && maxBuffer + bytesOf(to) <= CENSUS_SNAPSHOT_BATCH_BYTES);
+        // latin1: the async runner then counts the bytes git wrote, which the bound above is.
+        const output = Buffer.from(yield* step(() => runGit(root, ["cat-file", "--batch"], { input: input(names.slice(from, to)), maxBuffer, encoding: "latin1" })), "latin1");
+        const texts: string[] = [];
+        let offset = 0;
+        for (let at = from; at < to; at++) {
+          const path = names[at]!;
+          const end = output.indexOf(10, offset);
+          const match = /^[a-f0-9]+ blob (\d+)$/.exec(output.subarray(offset, end).toString("utf8"));
+          if (end < 0 || !match) throw new Error(`census base blob unreadable: ${path}`);
+          const size = Number(match[1]);
+          offset = end + 1;
+          if (output[offset + size] !== 10) throw new Error(`census base blob truncated: ${path}`);
+          texts.push(`${JSON.stringify(path)}:${JSON.stringify(output.subarray(offset, offset + size).toString("utf8"))}`);
+          offset += size + 1;
+        }
+        writeFileSync(fd, (from === 0 ? "" : ",") + texts.join(","));
       }
-      return texts;
-    };
-    const snapshot = { version: 1, root: resolve(root), headSha, mainSha, mergeBase, headPaths, basePaths, listedPaths,
-      baseBlobs: yield* blobs(mergeBase, basePaths), mainBlobs: yield* blobs(mainSha, mainPaths),
-      instrumentSurface: INSTRUMENT_SURFACE, instrumentExclusions: INSTRUMENT_SURFACE_EXCLUSIONS };
+      writeFileSync(fd, "}");
+    }
     mkdirSync(join(root, "state"), { recursive: true });
     if (lstatSync(join(root, "state")).isSymbolicLink()) throw new Error("census state directory is a symlink");
-    const path = join(mkdtempSync(join(root, "state", "rmd-census-")), "snapshot.json");
-    writeFileSync(path, JSON.stringify(snapshot), { flag: "wx", mode: 0o444 });
+    const dir = mkdtempSync(join(root, "state", "rmd-census-"));
+    const path = join(dir, "snapshot.json");
+    let written = false;
+    try {
+      const fd = openSync(path, "wx", 0o444);
+      try {
+        writeFileSync(fd, `${JSON.stringify({ version: 1, root: resolve(root), headSha, mainSha, mergeBase, headPaths, basePaths, listedPaths }).slice(0, -1)},"baseBlobs":`);
+        yield* writeBlobs(fd, mergeBase, basePaths);
+        writeFileSync(fd, ',"mainBlobs":');
+        yield* writeBlobs(fd, mainSha, mainPaths);
+        writeFileSync(fd, `,${JSON.stringify({ instrumentSurface: INSTRUMENT_SURFACE, instrumentExclusions: INSTRUMENT_SURFACE_EXCLUSIONS }).slice(1)}`);
+        written = true;
+      } finally { closeSync(fd); }
+    } finally {
+      // A read that failed part-way leaves no half snapshot behind.
+      if (!written) rmSync(dir, { recursive: true, force: true });
+    }
     log("fix.census_snapshot", { outcome: "available", path, head_sha: headSha, main_sha: mainSha, merge_base: mergeBase,
       ...(mergingMain ? { merge_head: mainSha } : {}) });
     return path;
@@ -22260,6 +22320,7 @@ export function buildMeasurementCadenceDaemonHooks(deps: {
       if (deps.recordFire !== false) recordMeasurementCadenceFire(measurementCadenceMarkerPath(root), cadenceClock.date(), 24 * 60 * 60 * 1000);
       const coverageRunId = `MEASUREMENT-CADENCE-${cadenceClock.now()}`;
       await recordRoutingExperimentResults({ stateDir: join(root, "state"), today: cadenceClock.iso().slice(0, 10) });
+      await recordModelTrialResults({ stateDir: join(root, "state"), nowMs: cadenceClock.now() });
       // W1-T14146: the same provider choice, estimated from the auction's logged probabilities over all routed traffic.
       await recordRoutingPolicyEstimates({ stateDir: join(root, "state"), today: cadenceClock.iso().slice(0, 10) });
       await reconcileNewestCostExport(config, cadenceClock);
@@ -22271,7 +22332,7 @@ export function buildMeasurementCadenceDaemonHooks(deps: {
       );
       const successorRunId = `MODEL-SUCCESSOR-CADENCE-${cadenceClock.now()}`;
       const successorLedgerPath = ledgerPathFor(configFor());
-      const successorWatch = deps.successorWatch ?? ((opts: SuccessorWatchOptions) => watchSuccessorModels(opts));
+      const successorWatch = deps.successorWatch ?? buildModelReleaseWatch({ checkoutRoot: repoRoot, stateDir: join(root, "state"), clock: cadenceClock });
       const successorWatchReading = await successorWatch({
         config: configFor(),
         routedModels: routedModelIdsFromCheckout(repoRoot),
@@ -28648,6 +28709,10 @@ export function buildRegisteredGarden(name: RegisteredGardenName, ctx: GardenBui
         handoff: (h: { id: string; raw: string; origin: string }) => void stageFeedbackCapture(repoRoot, config.root, { id: h.id, raw: h.raw, origin: h.origin as FeedbackOrigin }),
         openIncidentOrigins: () => openIncidentFeedbackOrigins(repoRoot, config.root),
         escalate: raiseDuplicate,
+        closeIssue: buildEscalationCloserAsync(owner, repo),
+        readBackupRows: (since: string | undefined) => readLedgerUnionRawLinesAsync(stateDir, {
+          step: [BACKUP_FAILED_STEP, BACKUP_CLEARED_STEP, BACKUP_CLEAR_FAILED_STEP], since, refuseIncomplete: true,
+        }),
         // W1-T14833: both catalogs' origins; the ops snapshot is read once per pass that runs, before the port is called.
         planOrigins: () => gardenPlanOrigins(repoRoot, config.root, () => opsSnapshot),
         fileConsumer: fileConsumerVia(daemonGardenWorkspace(ctx, "host-resource"), mintTaskId, log),
@@ -36926,8 +36991,11 @@ function createInboxBakeoffReplay(
             if (error instanceof OpenWeightAllowanceExhaustedError) refusals.set(candidate.id, error.limit);
             throw error;
           }
-          if (result.budgetRefused) {
-            const reason = result.cashAllowanceLimit ?? "fleet";
+          // The CLI answers from the next model when it cannot serve this one: that sample measures the other model.
+          const exact = resolveClaudeModelAlias(candidate.model, mounts.capabilities);
+          const answeredBy = !cash && result.servedModel && !result.servedModel.startsWith(exact) ? result.servedModel : undefined;
+          if (result.budgetRefused || answeredBy) {
+            const reason = answeredBy ? `answered by ${answeredBy}` : result.cashAllowanceLimit ?? "fleet";
             refusals.set(candidate.id, reason);
             return { ...result, text: "", blocks: [], usageRefusal: { matched: reason } };
           }
@@ -38194,6 +38262,7 @@ export function productionMechanicalPort(opts: {
       const nowMs = clock.now();
       const scoutSteps = [...new Set(tasks.flatMap((t) => (t.origin?.startsWith("scout:") ? [t.origin.slice("scout:".length)] : [])))];
       let scoutRows: readonly Record<string, unknown>[] | undefined;
+      let ciRecords: LedgerRecord[] | undefined;
       let ciRounds: ReturnType<typeof ciFrictionRoundsFromLedger> | undefined;
       let span: { value: SymptomReading["corpus"] } | undefined;
       const corpus = (): Pick<SymptomReading, "corpus"> => (span ??= { value: ledgerCorpusSpan(opts.stateDir, nowMs) }).value === undefined ? {} : { corpus: span.value };
@@ -38214,11 +38283,13 @@ export function productionMechanicalPort(opts: {
           }
           const cause = parseCiFrictionOrigin(origin);
           if (cause === undefined) return undefined;
-          ciRounds ??= ciFrictionRoundsFromLedger((opts.ciFrictionRecords ?? (() => readCiFrictionLedgerRecords(opts.stateDir)))());
+          ciRecords ??= (opts.ciFrictionRecords ?? (() => readCiFrictionLedgerRecords(opts.stateDir)))();
+          ciRounds ??= ciFrictionRoundsFromLedger(ciRecords);
+          const cost = ciFrictionCostReading(ciRecords, cause.key, nowMs);
           const filing = filingEvidenceOf(task, CI_FRICTION_HALF_LIFE_MS);
           const matches = (r: { cause: Parameters<typeof ciFrictionCauseKey>[0]; pr: number; evidence?: Parameters<typeof ciFrictionRoundMatchesCause>[0]["evidence"] }): boolean =>
             ciFrictionRoundMatchesCause({ pr: r.pr, causeKey: ciFrictionCauseKey(r.cause), ...(r.evidence ? { evidence: r.evidence } : {}) }, cause.key);
-          return { ...countRounds(ciRounds, matches, nowMs, CI_FRICTION_HALF_LIFE_MS), ...(filing ? { filing } : {}), ...corpus() };
+          return { ...countRounds(ciRounds, matches, nowMs, CI_FRICTION_HALF_LIFE_MS), ...(filing ? { filing } : {}), ...(cost ? { cost } : {}), ...corpus() };
         },
         declined: (task) => declinedOf(`machine-judge:${task.id}`) !== undefined || declinedOf(`verify-human:${task.id}`) !== undefined,
         activity: unionTaskActivity(reader, opts.stateDir, new Set(tasks.map((t) => t.id))),
@@ -43469,7 +43540,7 @@ const COMMANDS: readonly CommandSpec[] = [
     name: "field-trials",
     syntax: "rmd field-trials [--source <label>=<owner/repo>]... [--ledger <label>=<state-dir>]... [--out-dir <dir>] [--consent <file>] [--case-files <file>] [--max-pages <n>] [--offline] [--revoke <release-id>] [--field-note <out> [--site-registry <file>]] [--json] [--refresh-step <name>=<exit-code|skipped>]... [--refresh-script-blob <sha1>] [--refresh-record-only]",
     summary: "Join the ledger union and GitHub history into observational field-trials aggregates.",
-    detail: "W1-T4574: one operator-invoked, resumable snapshot pass. For each source repository (default config.fleetRepos as core, site and console; only core's ledger is on this host unless --ledger names another) it reads the audited three-form ledger union and GitHub pull requests, main commits, deployments and per-PR reviews, commits and first-commit check runs until the pass's work is done, waiting out the installation rate limit and checkpointing as it goes (W1-T14778; --max-pages is an optional operator override with no built-in maximum); an interrupted sweep resumes from its stored page and only a completed sweep advances its watermark. PRs link to plan tasks by the trailer, branch and ledger credit paths separately; unmatched and ambiguous links are counted. It derives five observational families by source, week and task class: model adoption (requested, selected and served models apart; source merge, runtime boot and first exposure apart), the automation funnel with missing-join and human-touch counts per stage, PR repair and correctness signals with an unknown bucket, flow and recovery times with open work censored (Kaplan-Meier) and DORA commit-to-deploy lead time, and learning-loop yield. A merge is never a deployment and a green check is never correctness. The snapshot is private under --out-dir (default <root>/state/field-trials). With --consent it writes a dated, pseudonymised candidate release that withholds small cells and is refused if any private join key appears; --revoke withdraws one. W1-T10831: --field-note <out> reads the latest private snapshot without refreshing it and writes a candidate-unreviewed envelope for the site's model-field-note-v1 importer: rows per selected model and task class over whole UTC days from the end of the last exported window, under the site's own disclosure rule and row limit, from sources with a live --consent receipt that are active aggregate-public in the pinned site registry (--site-registry names a newer revision); it never stamps a review. A failed refresh keeps the last known good release. W1-T10830: --refresh-step carries routing-review, case-files and snapshot exit states; --refresh-script-blob identifies the running collector. Refresh metadata appends one field-trials.refresh outcome through recordFieldTrialsRefresh; --refresh-record-only records a failed snapshot without rebuilding it. Consecutive step failures raise deduplicated alerts and recovery resolves them. W1-T10832: after a good refresh pass with --consent and online, it exports the field-note candidate and runs the site's own --daily-stage importer in a fresh checkout of craigoley/remudero-site main; on staged, once a token scoped to the site proves the App installation holds Contents and Pull requests write (else site-grant-missing names the grant), it keeps ONE ready import PR open on branch field-trials/daily-field-note over REST (opened, or updated in place), on unchanged or refused it opens nothing, and every outcome is carried in the field-trials.refresh row. Core never stamps reviewedBy or reviewedAt and never arms, approves or merges, and the sweep holds every field-trials/ head for its owner: the owner's merge is the review. It gates no PR, changes no routing and spends nothing.",
+    detail: "W1-T4574: one operator-invoked, resumable snapshot pass. For each source repository (default config.fleetRepos as core, site and console; only core's ledger is on this host unless --ledger names another) it reads the audited three-form ledger union and GitHub pull requests, main commits, deployments and per-PR reviews, commits and first-commit check runs until the pass's work is done, waiting out the installation rate limit and checkpointing as it goes (W1-T14778; --max-pages is an optional operator override with no built-in maximum); an interrupted sweep resumes from its stored page and only a completed sweep advances its watermark. PRs link to plan tasks by the trailer, branch and ledger credit paths separately; unmatched and ambiguous links are counted. It derives five observational families by source, week and task class: model adoption (requested, selected and served models apart; source merge, runtime boot and first exposure apart), the automation funnel with missing-join and human-touch counts per stage, PR repair and correctness signals with an unknown bucket, flow and recovery times with open work censored (Kaplan-Meier) and DORA commit-to-deploy lead time, and learning-loop yield. A merge is never a deployment and a green check is never correctness. The snapshot is private under --out-dir (default <root>/state/field-trials). With --consent it writes a dated, pseudonymised candidate release that withholds small cells and is refused if any private join key appears; --revoke withdraws one. W1-T10831: --field-note <out> reads the latest private snapshot without refreshing it and writes a candidate-unreviewed envelope for the site's model-field-note-v1 importer: rows per selected model and task class over whole UTC days from the end of the last exported window, under the site's own disclosure rule and row limit, from sources with a live --consent receipt that are active aggregate-public in the pinned site registry (--site-registry names a newer revision); it never stamps a review. A failed refresh keeps the last known good release. W1-T10830: --refresh-step carries routing-review, case-files and snapshot exit states; --refresh-script-blob identifies the running collector. Refresh metadata appends one field-trials.refresh outcome through recordFieldTrialsRefresh; --refresh-record-only records a failed snapshot without rebuilding it. Consecutive step failures raise deduplicated alerts and recovery resolves them. W1-T10832: after a good refresh pass with --consent and online, it exports the field-note candidate and runs the site's own --daily-stage importer in a fresh checkout of craigoley/remudero-site main; on staged, once a token scoped to the site proves the App installation holds Contents and Pull requests write (else site-grant-missing names the grant), it keeps ONE ready import PR open over REST, on branch consented-field-trials-data/daily when every staged file is a kind of data the owner approved for standing publication, else on field-trials/daily-field-note (opened, or updated in place), on unchanged or refused it opens nothing, and every outcome is carried in the field-trials.refresh row. Core never stamps reviewedBy or reviewedAt and never arms, approves or merges, and the sweep holds every field-trials/ head for its owner's merge, while the fleet merges the approved-data branch once its checks and review pass. It gates no PR, changes no routing and spends nothing.",
   },
   {
     name: "ci-failures",
@@ -44979,7 +45050,8 @@ async function main(
   // W1-T17591: one row per ten minutes naming the code that inflated this process's gzip ledger rotations.
   installLedgerRotationReadSink((reads) => appendLedger(ledgerPathFor(loadConfig()),
     { run_id: "ledger-union", task_id: "_ledger", step: LEDGER_ROTATION_READS_STEP, host: hostname(), pid: process.pid, verb: process.argv[2] ?? "", ...reads }));
-  installStarvationAlertSink(spoolingStarvationAlert({ source: "memory-budget", host: hostname(), clock: systemClock }));
+  const starvationSpool = { source: "memory-budget", host: hostname(), clock: systemClock };
+  installStarvationAlertSink(spoolingStarvationAlert(starvationSpool), spoolingStarvationClear(starvationSpool));
   // W1-T2893: `arg` (== rest[0]) is no longer read here — each HANDLERS entry that needs it
   // (registry.ts's REGISTRY, built above) derives its own from `rest`, since the old flat
   // if-ladder this replaced is gone and this was its only remaining reader in main() itself.

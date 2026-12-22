@@ -286,30 +286,57 @@ export interface ProbeExecResult {
 /** Injectable probe runner (default spawns a real worker); tests provide a fake. */
 export type ProbeExecutor = () => Promise<ProbeExecResult>;
 
-/** The probe worker prompt: report inherited alias/function counts, read-only.
- * The function count EXCLUDES Claude Code's own {@link CLAUDE_CODE_TOOL_WRAPPERS}
- * (find/grep/rg/pkill) — those are tool plumbing, not operator state (see file
- * header). The awk filter is generated from the const, so it tracks additions.
- * `awk` is used for the filter because it is NOT one of the wrapped commands. */
+/** Prints `unreadable`, never 0, where the shell has no working `compgen`: a listing nobody made is not an empty one. */
+const COMPGEN_WORKS = "compgen -b | grep -qx compgen";
+
+/**
+ * The one command the probe runs: the counts of inherited aliases and functions, then their names.
+ *
+ * TRAP: a private-registry worker runs in `dontAsk` mode, where Claude Code 2.1.354 refuses `alias` and `declare` before
+ * they run (and `awk '$0 == "x"'`), so no count could ever be read there. It accepts `compgen`, which lists the same
+ * shell state. After any edit here, record the new command against the real CLI again (the fixture in
+ * test/worker/sandbox/the-isolation-probe-reads-its-counts-in-a-no-prompt-worker.test.ts holds the exact text).
+ * The function count EXCLUDES Claude Code's own {@link CLAUDE_CODE_TOOL_WRAPPERS}: tool plumbing, not operator state.
+ */
+export function isolationProbeCommands(): string[] {
+  const notWrapper = `$0 !~ /^(${CLAUDE_CODE_TOOL_WRAPPERS.join("|")})$/`;
+  return [
+    `${COMPGEN_WORKS} && compgen -a | wc -l || echo unreadable`,
+    `${COMPGEN_WORKS} && compgen -A function | awk '${notWrapper} {c++} END {print c+0}' || echo unreadable`,
+    `compgen -a | awk '{printf "%s ", $0}'`,
+    `compgen -A function | awk '${notWrapper} {printf "%s ", $0}'`,
+  ];
+}
+
+/** {@link isolationProbeCommands} as the single Bash call the probe makes. */
+export function isolationProbeCommand(): string {
+  return isolationProbeCommands().join("; echo ---; ");
+}
+
+/** The probe worker prompt: report inherited alias/function counts, read-only. */
 export function isolationProbePrompt(): string {
-  const wrappers = CLAUDE_CODE_TOOL_WRAPPERS.join("|");
+  const [aliasCount, functionCount, aliasNames, functionNames] = isolationProbeCommands();
   return [
     "You are an ISOLATION PREFLIGHT PROBE. READ-ONLY: use ONLY the Bash tool to run",
     "these commands, IN ORDER, and report the EXACT results. Do NOT create,",
     "modify, or delete any file — you have no write tool available for a reason.",
     // W1-T14912: one call keeps the probe inside its turn bound whichever way a model batches tool calls.
-    "Run all of these commands in ONE Bash tool call, separated by `; echo ---;`, then write the REPORT.",
-    "1) alias | wc -l        (count of shell aliases this worker inherited)",
-    `2) declare -F | awk '$NF !~ /^(${wrappers})$/ {c++} END {print c+0}'`,
+    "Run all of these commands in ONE Bash tool call: copy this line exactly, then write the REPORT.",
+    isolationProbeCommand(),
+    "It runs these four commands, with a line of --- between their results:",
+    `1) ${aliasCount}`,
+    "   (count of shell aliases this worker inherited)",
+    `2) ${functionCount}`,
     `   (count of shell functions this worker inherited, EXCLUDING Claude Code's`,
     `    OWN tool / self-protection wrappers named in the awk filter above`,
     `    (find/grep/rg/pkill) — those are injected into every Claude Code Bash`,
     `    session and are NOT operator shell state)`,
-    `3) alias | awk '{sub(/^alias /, ""); sub(/=.*/, ""); printf "%s ", $0}'`,
+    `3) ${aliasNames}`,
     "   (the NAMES of those aliases, space-separated — empty output means none)",
-    `4) declare -F | awk '$NF !~ /^(${wrappers})$/ {printf "%s ", $NF}'`,
+    `4) ${functionNames}`,
     `   (the NAMES of those functions, the SAME wrapper exclusion as command 2`,
     "    — empty output means none)",
+    "If the call is refused, or a count is not a number, write unreadable for that count, never 0.",
     "End with exactly:",
     "REPORT",
     "aliases: <exact number from command 1>",

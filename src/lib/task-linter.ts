@@ -109,6 +109,7 @@ export type LintCheck =
   | "doctrine-citation-unresolved"
   | "design-invariant-proof"
   | "invariant-unguarded"
+  | "guards-only"
   | "needs-input"
   | "production-caller"
   | "verb-registry-files";
@@ -369,9 +370,24 @@ export function proofTargetPaths(task: Task): string[] {
   return out;
 }
 
-/** Criteria text with each declared or proof-target path blanked (plain or escaped): the files: tally counts that file. */
+/** A machine filing's text with its own `origin:` cause key masked out. A filer quotes the key it measured
+ *  (W1-T9042, 2026-10-13: W1-T5984's `own-red:required checks red`), which names an observed symptom, not
+ *  what the record will do. Only a machine record is masked; an operator record is read as written. */
+export function withoutOwnCauseKey(text: string, task: { origin?: string; author_class?: string }): string {
+  const origin = task.origin?.trim() ?? "";
+  if (task.author_class !== "machine" || origin === "") return text;
+  const colon = origin.indexOf(":");
+  const keys = [origin, colon < 0 ? "" : origin.slice(colon + 1).trim()].filter((k) => k !== "");
+  return keys.reduce((t, k) => t.replace(new RegExp(k.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "gi"), "<cause key>"), text);
+}
+
+/** Criteria text with each declared or proof-target path blanked (plain or escaped): the files: tally counts that file.
+ *  A machine record's own cause key is masked first: a red named `no-daemon-loop-path` is a quoted symptom, not a
+ *  daemon concern. The key is quoted without its origin's `#r<n>` rung, and a proof title writes its " in " as " within ". */
 export function sizedCriteriaText(task: Task): string {
-  let text = (task.acceptance ?? []).map((c) => `${c.claim ?? ""} ${c.proof ?? ""}`).join("\n");
+  const criteria = (task.acceptance ?? []).map((c) => `${c.claim ?? ""} ${c.proof ?? ""}`).join("\n");
+  const plainIn = (value: string): string => value.replace(/ within /g, " in ");
+  let text = withoutOwnCauseKey(plainIn(criteria), { ...task, origin: task.origin && plainIn(task.origin).replace(/#r\d+$/, "") });
   const paths = [...new Set([...(task.files ?? []), ...proofTargetPaths(task)])].filter((p) => p.includes("/"));
   for (const path of paths.sort((a, b) => b.length - a.length)) {
     const source = [...path].map((ch) => (/[A-Za-z0-9_-]/.test(ch) ? ch : `\\\\?${ch.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&")}`)).join("");
@@ -3744,6 +3760,8 @@ export const PLAN_ONLY_NEW_TASK_DIAGNOSTIC_CHECKS: ReadonlySet<LintCheck> = new 
   "shard-shape",
   "proof-grep-already-true",
   "proof-test-only-discrimination",
+  "invariant-unguarded",
+  "guards-only",
 ]);
 
 /** W1-T4700 (#7608): verify in the enum, a known repo, criteria unless human. WARN; promoted above when introduced. */
@@ -4171,8 +4189,10 @@ export function invariantSlugViolations(task: Task, opts: LintOpts = {}): LintVi
 
 /** W1-T14915 — an `invariant:<slug>` claim proved by a unit test usually passes at the merge base by design, so
  *  proof-discrimination refuses it unless the criterion declares `kind: guard` or carries `satisfied_by`. Three filed
- *  tasks needed a guard amendment after filing (W1-T14876, W1-T14877, W1-T14913). WARN only: an invariant can be new
- *  behaviour that does fail at base. Runs on the changed-task pass, as {@link invariantSlugViolations} does. */
+ *  tasks needed a guard amendment after filing (W1-T14876, W1-T14877, W1-T14913). W1-T14817: PLAN_ONLY_NEW_TASK_DIAGNOSTIC_CHECKS
+ *  promotes it to BLOCK on a new or changed shard, because the warn left six finished builds without a pull request. The kind
+ *  is never inferred from the label: the filer says whether the behaviour holds on main or the build creates it.
+ *  Runs on the changed-task pass, as {@link invariantSlugViolations} does. */
 function unguardedInvariantViolations(task: Task, opts: LintOpts = {}): LintViolation[] {
   if (opts.requireDesignInvariantDeclaration !== true) return [];
   const out: LintViolation[] = [];
@@ -4190,10 +4210,27 @@ function unguardedInvariantViolations(task: Task, opts: LintOpts = {}): LintViol
       severity: "warn",
       message: `task ${task.id}: acceptance claim ${index + 1} is an invariant proved by a unit test with no kind and no ` +
         "satisfied_by; this invariant probably passes at the merge base by design; declare `kind: guard` or prove it " +
-        "with a grep on text the build adds",
+        "with a grep on text the build adds. Declare the guard only when the behaviour already holds on main: a behaviour " +
+        "this build creates is not a guard",
     });
   });
   return out;
+}
+
+/** W1-T14817 — a guard skips the head-vs-base comparison, so an implement task that changes source and marks EVERY judged
+ *  criterion `kind: guard` could merge with nothing that fails on main. A test-only task is exempt: its regression test is
+ *  the deliverable (#13796). WARN; PLAN_ONLY_NEW_TASK_DIAGNOSTIC_CHECKS promotes a new or changed shard to BLOCK. */
+function guardsOnlyViolations(task: Task): LintViolation[] {
+  if (task.type !== "implement") return [];
+  if (!(task.files ?? []).some((f) => !f.startsWith("plan/") && !isTestPath(f))) return [];
+  const judged = (task.acceptance ?? []).filter((c) => !c.satisfied_by);
+  if (judged.length === 0 || judged.some((c) => (c as { kind?: unknown }).kind !== "guard")) return [];
+  return [{
+    check: "guards-only",
+    severity: "warn",
+    message: `task ${task.id}: every judged criterion is \`kind: guard\`, so none has to fail on main and the build could change ` +
+      "nothing; add a criterion for what the build changes, with a proof that fails on main",
+  }];
 }
 
 /** W1-T12832 — does the design carry a declaration {@link invariantSlugViolations} reads, in either form? */
@@ -4203,15 +4240,16 @@ export function declaresDesignInvariant(task: Pick<Task, "design">): boolean {
 }
 
 /** W1-T12832 — was this task's contract text authored in the diff? True for a task absent at the base, a design
- *  that differs by a byte, or acceptance that differs in length or in any claim or proof. Bookkeeping (priority,
- *  verify, risk_ruling, status, attempts, note, depends_on) is not contract text, so a machine lane's edit to a
- *  task filed before W1-T11746 is not asked for a declaration its edit never touched. */
+ *  that differs by a byte, or acceptance that differs in length or in any claim. Bookkeeping (priority, verify,
+ *  risk_ruling, status, attempts, note, depends_on) is not contract text, and neither is a proof: re-pointing one
+ *  promises nothing new, and the proof checks judge it. So an edit to a task filed before W1-T11746 is not asked for
+ *  a declaration it never touched. A task that already declares is always checked ({@link declaresDesignInvariant}). */
 export function designContractChanged(base: Task | undefined, task: Task): boolean {
   if (base === undefined) return true;
   if ((base.design ?? "") !== (task.design ?? "")) return true;
   const before = base.acceptance ?? [];
   const after = task.acceptance ?? [];
-  return before.length !== after.length || before.some((c, i) => c.claim !== after[i]!.claim || c.proof !== after[i]!.proof);
+  return before.length !== after.length || before.some((c, i) => c.claim !== after[i]!.claim);
 }
 
 /** W1-T16030: a done record with no retirement warns unless the injected merged credit says its id merged.
@@ -4262,6 +4300,7 @@ export function lintTask(task: Task, opts: LintOpts = {}): LintResult {
   violations.push(...needsInputViolations(task));
   violations.push(...invariantSlugViolations(task, opts));
   violations.push(...unguardedInvariantViolations(task, opts));
+  violations.push(...guardsOnlyViolations(task));
   violations.push(...blockedRecordUnruledViolations(task));
   violations.push(...callSiteViolations(task, opts));
   violations.push(...monolithFilingViolations(task, opts));

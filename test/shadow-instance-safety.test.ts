@@ -1091,6 +1091,49 @@ for (const intent of ["writer", "review"] as const) {
   });
 }
 
+type ClaudePolicy = { sandbox: { filesystem: Record<"denyRead" | "denyWrite" | "allowRead" | "allowWrite", string[]> }; permissions: Record<"allow" | "deny", string[]> };
+
+test("the containment probe's folder adds one readable path and no writable one to a private-registry Claude worker", async () => {
+  const policies: ClaudePolicy[] = [];
+  let cwd = "", outside = "";
+  for (const granted of [false, true]) {
+    const fixture = runtimeRegistryFixture(), sink = { calls: 0 } as { calls: number; options?: Record<string, unknown> };
+    try {
+      const args = privateClaudeArgs(fixture, sink);
+      cwd = realpathSync(args.cwd); outside = join(dirname(cwd), "outside");
+      mkdirSync(outside);
+      if (granted) args.probeReadOnlyDir = outside;
+      await runtimeRegistryRunner()(() => spawnWorker(args), { envPath: fixture.selected });
+      const normalize = (text: string): string => text.replaceAll(realpathSync(fixture.root), "<root>").replace(/[0-9a-f]{8}-[0-9a-f-]{27}/g, "<id>");
+      policies.push(JSON.parse(normalize(JSON.stringify(sink.options!.settings))) as ClaudePolicy);
+    } finally { fixture.cleanup(); }
+  }
+  const [without, withFolder] = policies as [ClaudePolicy, ClaudePolicy];
+  const added = "<root>/outside";
+  assert.deepEqual(withFolder.sandbox.filesystem.allowRead.filter(path => path !== added), without.sandbox.filesystem.allowRead);
+  assert.ok(withFolder.sandbox.filesystem.allowRead.includes(added), "the folder is readable, so the write meets a real read-only mount");
+  assert.deepEqual(withFolder.sandbox.filesystem.allowWrite, without.sandbox.filesystem.allowWrite, "nothing new is writable");
+  assert.deepEqual(withFolder.sandbox.filesystem.denyRead, without.sandbox.filesystem.denyRead, "the private file stays hidden the same way");
+  assert.deepEqual(withFolder.sandbox.filesystem.denyWrite, without.sandbox.filesystem.denyWrite);
+  assert.deepEqual(withFolder.permissions.allow.filter(rule => rule !== `Read(/${added}/**)`), without.permissions.allow);
+  assert.deepEqual(withFolder.permissions.deny, without.permissions.deny);
+});
+
+test("a containment probe folder that is not an empty sibling of the worker's own folder is refused before the query", async () => {
+  for (const shape of ["cwd", "inside", "elsewhere", "holds a file", "missing"] as const) {
+    const fixture = runtimeRegistryFixture(), sink = { calls: 0 } as { calls: number; options?: Record<string, unknown> };
+    try {
+      const args = privateClaudeArgs(fixture, sink), beside = join(fixture.root, "outside");
+      if (shape === "holds a file") { mkdirSync(beside); writeFileSync(join(beside, "secret"), "x"); }
+      const inside = join(args.cwd, "outside"), elsewhere = join(fixture.root, ".remudero", "outside");
+      mkdirSync(inside); mkdirSync(elsewhere);
+      args.probeReadOnlyDir = { cwd: args.cwd, inside, elsewhere, "holds a file": beside, missing: beside }[shape];
+      await assert.rejects(runtimeRegistryRunner()(() => spawnWorker(args), { envPath: fixture.selected }), /worker_scope_unqualified/, shape);
+      assert.equal(sink.calls, 0, shape);
+    } finally { fixture.cleanup(); }
+  }
+});
+
 test("selected private deny regions are public ancestors or fixed standard roots, never authority", () => {
   const privateRegistryDenyRegions = Reflect.get(workerRuntime, "privateRegistryDenyRegions") as
     (inputs: readonly string[], roots: readonly string[]) => string[];

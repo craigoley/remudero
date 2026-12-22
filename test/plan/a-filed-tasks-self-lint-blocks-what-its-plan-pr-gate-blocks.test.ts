@@ -64,7 +64,8 @@ test("W1-T17655 the self-lint adds a block only for shared-proof, call-site or p
   const rawBlocks = new Set<string>(raw.filter((v) => v.severity === "block").map((v) => v.check));
   for (const v of lintFiledTasks(root, ["W1-T910"])) {
     assert.ok(rawBlocks.has(v.check) || FILED_SHARD_PROMOTED_CHECKS.has(v.check),
-      `${v.check} is neither a lintTask block nor one of the three promoted checks`);
+      `${v.check} is neither a lintTask block nor one of the promoted checks`);
   }
-  assert.deepEqual([...FILED_SHARD_PROMOTED_CHECKS].sort(), ["call-site", "proof-scope", "shared-proof"]);
+  assert.deepEqual([...FILED_SHARD_PROMOTED_CHECKS].sort(), ["call-site", "guards-only", "invariant-unguarded", "proof-scope", "shared-proof"],
+    "W1-T14817 added the two guard checks");
 });
