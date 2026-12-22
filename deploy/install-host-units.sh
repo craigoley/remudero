@@ -1015,8 +1015,11 @@ daemon_code_resolve() {
 # never runs, and any failure here leaves the verb compiling as before. One builder at a time: a second tick skips,
 # and the kernel drops a killed builder's lock. A checkout from before the flag would build into the daemon's own
 # bundle, so it is never asked.
+# W1-T17925: one build serves every checkout of this host: it is left in the service user's own cache folder, which no container
+# mounts, and the other ticks wait for the build in progress and copy it. MEASURED 2026-12-22: seven checkouts each
+# built the same commit, about 22 s of CPU apiece.
 build_host_entries() {
-  local code head script tmo=()
+  local code head script shared rc=0 tmo=() one=()
   daemon_code_resolve 2>/dev/null || :
   code="${DAEMON_CODE:-$STATE_DIR/remudero}"
   script="$code/scripts/build-child-entries.mjs"
@@ -1027,9 +1030,15 @@ build_host_entries() {
      { [ -f "$code/dist/host-entries/manifest.json" ] || [ -f "$code/dist/child-entries/manifest.json" ]; }; then return 0; fi
   mkdir -p "$code/dist" 2>/dev/null || return 0
   command -v timeout >/dev/null 2>&1 && tmo=(timeout 120)
-  if flock -n -E 75 "$code/dist/host-entries.lock" ${tmo[@]+"${tmo[@]}"} node "$script" --root "$code" --host-entries; then
+  shared="${HOST_ENTRIES_SHARED:-}"
+  if [ -n "$shared" ] && mkdir -p -m 700 "$shared" 2>/dev/null; then one=(flock -w 60 -E 76 "$shared/lock"); else shared=""; fi
+  flock -n -E 75 "$code/dist/host-entries.lock" ${one[@]+"${one[@]}"} ${tmo[@]+"${tmo[@]}"} \
+    node "$script" --root "$code" --host-entries ${shared:+--shared "$shared"} || rc=$?
+  if [ "$rc" -eq 0 ]; then
     printf '%s\n' "$head" > "$code/dist/host-entries.head" 2>/dev/null || true
-  elif [ "$?" -eq 75 ]; then
+  elif [ "$rc" -eq 76 ]; then
+    echo "rmd-relaunch: host entries -- another checkout is still building; compiling this time."
+  elif [ "$rc" -eq 75 ]; then
     echo "rmd-relaunch: host entries -- another tick is building them; compiling this time."
   else
     echo "rmd-relaunch: host entries -- build failed; compiling as before." >&2
@@ -1356,6 +1365,7 @@ CASH_SECRET_DIR=${CASH_SECRET_DIR_SHELL}
 # Re-read that resolver if the default moves; this shell renderer cannot import TypeScript.
 # W1-T2953 — avoid backticks and dollar-paren here: this unquoted heredoc executes them.
 CHECKOUT=${STATE_DIR}/daemon-install
+HOST_ENTRIES_SHARED="\${HOME:+\$HOME/.cache/rmd-host-entries}"
 UNITS_HEAP_MB=${MAX_OLD_SPACE_MB}
 INSTANCE_NAME=${INSTANCE_NAME:-}
 INSTANCE_REGISTRY=${REGISTRY_FILE:-}

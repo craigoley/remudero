@@ -9,7 +9,8 @@
 //   node scripts/build-child-entries.mjs [--root <dir>]          build; exit 1 loudly on any failure
 //   node scripts/build-child-entries.mjs [--root <dir>] --check  exit 0 iff every bundle is current
 //   node scripts/build-child-entries.mjs [--root <dir>] --hash   print the tree's source hash; build nothing
-//   node scripts/build-child-entries.mjs [--root <dir>] --host-entries  build the host watchdog's own copy unless one is current
+//   node scripts/build-child-entries.mjs [--root <dir>] --host-entries [--shared <dir>]  build the host watchdog's own copy
+//     unless one is current, or take the copy another checkout with the same source left in the shared folder
 //   node scripts/build-child-entries.mjs [--root <dir>] --out <d>  build into <d>, laid out as dist/child-entries
 //
 // W1-T8775: the check-proof spawn site in src/lib/plan-pr-emitter.ts runs a bundle through
@@ -493,8 +494,11 @@ const tsx = (reason) => ({ kind: "tsx", reason });
  * between boots (core's daemon boots from a deploy slot and never builds here), so the verbs found no current bundle.
  * The build lands in a private stage and is renamed in whole; a killed build leaves only a stage nothing reads, and the
  * next build removes it. The caller holds the lock (deploy/install-host-units.sh's build_host_entries).
+ *
+ * W1-T17925: with `shared`, a folder of the host user's own, the seven checkouts of one host build one source once: the first
+ * leaves its build there under its source hash, and the others copy it ({@link takeSharedEntries}).
  */
-export async function buildHostEntries(root, { build = buildChildEntries } = {}) {
+export async function buildHostEntries(root, { build = buildChildEntries, shared } = {}) {
   root = resolve(root);
   if (existsSync(join(root, OUT_DIR, MAIN_OFF_NAME))) return { built: false, reason: "switched-off" };
   if ((await mainEntry(root, HOST_WATCHDOG_VERBS[0])).kind === "bundle") return { built: false, reason: "current" };
@@ -508,14 +512,91 @@ export async function buildHostEntries(root, { build = buildChildEntries } = {})
   };
   clearStages();
   const stage = join(parent, `${HOST_STAGE_PREFIX}${process.pid}`);
+  const store = shared === undefined ? undefined : sharedStore(shared);
+  let copied = false;
   try {
-    await build({ root, entries: CHILD_ENTRIES.filter((entry) => entry.name === "run-task"), outDir: stage, layoutDir: HOST_OUT_DIR });
+    copied = store !== undefined && takeSharedEntries(store, sourceHash(root), stage);
+    if (!copied) {
+      rmSync(stage, { recursive: true, force: true });
+      await build({ root, entries: CHILD_ENTRIES.filter((entry) => entry.name === "run-task"), outDir: stage, layoutDir: HOST_OUT_DIR });
+      if (store !== undefined) shareEntries(store, stage);
+    }
     if (existsSync(target)) renameSync(target, `${stage}-old`);
     renameSync(stage, target);
   } finally {
     clearStages();
   }
-  return { built: true, reason: "source-changed" };
+  return copied ? { built: false, copied: true, reason: "same-source-shared" } : { built: true, reason: "source-changed" };
+}
+
+/** Beside a shared build's files: each file's sha256, the maps included, which the build's own manifest does not list. */
+const SHARED_DIGESTS = "sha256.json";
+/** Builds kept in the shared folder: a checkout with work in flight can sit a commit or two behind the others. */
+const SHARED_KEPT = 3;
+
+/**
+ * The shared folder, made if absent, or undefined when it cannot be trusted: the host runs what is copied from it, so
+ * it must be a real directory that belongs to this user and that nobody else can write to.
+ */
+function sharedStore(dir) {
+  try {
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const st = lstatSync(dir);
+    if (st.isDirectory() && st.uid === process.getuid?.() && (st.mode & 0o022) === 0) return resolve(dir);
+    process.stderr.write(`build-child-entries: shared folder ${dir} is not this user's own; building here\n`);
+  } catch (err) {
+    process.stderr.write(`build-child-entries: shared folder ${dir} is unusable (${err?.code ?? err?.message}); building here\n`);
+  }
+  return undefined;
+}
+
+/**
+ * Copy the shared build of `hash` into `stage`; false when there is none or any byte differs from what was shared. The
+ * files are copied, never hard-linked: a container can write its own checkout, and must not reach another's through it.
+ */
+function takeSharedEntries(store, hash, stage) {
+  const from = join(store, hash);
+  try {
+    const digests = JSON.parse(readFileSync(join(from, SHARED_DIGESTS), "utf8"));
+    mkdirSync(stage, { recursive: true });
+    for (const [name, digest] of Object.entries(digests)) {
+      const bytes = readFileSync(join(from, basename(name)));
+      if (payloadDigest(bytes) !== digest) throw new Error(`${name} is not the file that was shared`);
+      writeFileSync(join(stage, basename(name)), bytes);
+    }
+    if (JSON.parse(readFileSync(join(stage, MANIFEST_NAME), "utf8")).sourceHash !== hash) throw new Error("built from another source");
+    return true;
+  } catch (err) {
+    if (err?.code !== "ENOENT") process.stderr.write(`build-child-entries: shared build ${from} refused (${err?.message ?? err}); building here\n`);
+    return false;
+  }
+}
+
+/** Leave the build at `stage` for the other checkouts, swapped in whole, and drop the oldest. A failure costs only the sharing. */
+function shareEntries(store, stage) {
+  const next = join(store, `next-${process.pid}`);
+  try {
+    const { sourceHash: hash } = JSON.parse(readFileSync(join(stage, MANIFEST_NAME), "utf8"));
+    if (!SHA256_HEX.test(String(hash))) throw new Error("the build names no source hash");
+    mkdirSync(next, { mode: 0o700 });
+    const digests = {};
+    for (const name of readdirSync(stage)) {
+      const bytes = readFileSync(join(stage, name));
+      digests[name] = payloadDigest(bytes);
+      writeFileSync(join(next, name), bytes);
+    }
+    writeFileSync(join(next, SHARED_DIGESTS), JSON.stringify(digests));
+    rmSync(join(store, hash), { recursive: true, force: true });
+    renameSync(next, join(store, hash));
+    const age = (name) => statSync(join(store, name)).mtimeMs;
+    const others = readdirSync(store).filter((name) => name !== hash && (SHA256_HEX.test(name) || name.startsWith("next-")));
+    // The caller holds the shared lock, so any other `next-` folder is a killed build's.
+    const old = others.filter((name) => SHA256_HEX.test(name)).sort((a, b) => age(b) - age(a)).slice(SHARED_KEPT - 1);
+    for (const name of [...old, ...others.filter((name) => name.startsWith("next-"))]) rmSync(join(store, name), { recursive: true, force: true });
+  } catch (err) {
+    process.stderr.write(`build-child-entries: this build was not shared (${err?.message ?? err})\n`);
+    rmSync(next, { recursive: true, force: true });
+  }
 }
 
 /** The attempt marker beside the bundle, or null when there is none or it cannot be read as one. */
@@ -610,8 +691,9 @@ async function main(argv) {
   }
   if (argv.includes("--host-entries")) {
     try {
-      const { built, reason } = await buildHostEntries(root);
-      process.stdout.write(`host entries ${built ? "built" : "not built"}: ${reason}\n`);
+      const sharedAt = argv.indexOf("--shared");
+      const { built, copied, reason } = await buildHostEntries(root, { shared: sharedAt >= 0 ? argv[sharedAt + 1] : undefined });
+      process.stdout.write(`host entries ${built ? "built" : copied ? "copied" : "not built"}: ${reason}\n`);
       return 0;
     } catch (err) {
       process.stderr.write(`HOST-ENTRY BUILD FAILED: ${err?.message ?? err}\n`);
