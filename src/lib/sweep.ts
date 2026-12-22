@@ -483,11 +483,13 @@ import {
   extractRefusal,
   holdTaskForRefusal,
   activeNewPathScopeRefusal,
+  commentOnlyStaleProofCandidates,
   newPathScopeRefusalCandidates,
   noPrVerdictRowsFromLedger,
   readTaskShard,
   readTaskShardAtMain,
   taskAwaitsAmendment,
+  unwrittenStaleProofEscalation,
   type RefusalAmendmentResult,
   type RefusalCandidate,
 } from "./refusal-amendment.js";
@@ -7180,6 +7182,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
       const targets = new Map([[`${owner}/${repo}`, publicTaskRepository]]);
       const destination = planDestinationRepository(join(config.root, "state"));
       if (destination.outcome === "named") targets.set(`${destination.owner}/${destination.repo}`, destination);
+      const preflightRefused = new Map<string, string>();
       const stagedFor = new Map<string, { relPath: string; repository: string }>();
       const currentPlan = candidates.length > 0 ? reloadPlanForFix() ?? plan : plan;
       for (const c of candidates) {
@@ -7255,7 +7258,9 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
                   main_red: refusal.mainRed ?? false,
                   ...(refusal.mainRedProbeError !== undefined ? { main_red_probe_error: refusal.mainRedProbeError } : {}),
                 });
-                throw new PlanPrPreflightRefusedError("refusal_amendment", refusal.failures);
+                const refused = new PlanPrPreflightRefusedError("refusal_amendment", refusal.failures);
+                preflightRefused.set(c.runId, refused.message);
+                throw refused;
               }
               if (refusal) throw new Error(refusal.reason);
               if (landing.error) throw new Error(landing.error);
@@ -7264,6 +7269,16 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
             },
           }),
         );
+      }
+      // W1-T17680: the opener paged nobody for these, so a replacement this pass cannot write pages here instead.
+      for (const c of candidates) {
+        const outcome = c.proofReplacement && results.find((r) => r.taskId === c.taskId && r.sourceRunId === c.runId)?.outcome;
+        const why = preflightRefused.get(c.runId) ??
+          (outcome === "text_drift" ? "the record no longer holds that proof on exactly one line" :
+            outcome === "no_shard" ? "the task's record was not found" : undefined);
+        if (!c.proofReplacement || why === undefined) continue;
+        await tryEscalateAsync(unwrittenStaleProofEscalation(c.taskId, c.runId, c.proofReplacement, why),
+          { issues: openEscalationIssues, ledgerPath, runId });
       }
       // One landing call per repository: its amendments share one pull request, and a file that
       // waited behind a merged landing goes into the next one with no new refusal.
@@ -20544,9 +20559,10 @@ export interface StrikeLadderEffects {
 export type LightPassScopeName = "pause" | "drain" | "boot" | "idle" | "interphase-review";
 
 /** W1-T17033 — the wait a running light pass is entering: its open-PR list read, a per-PR walk, a live GitHub read, an
- *  arm or merge call, a plan PR's turn behind the one ahead, a refill, the ready refresh, or its final settle. `settled`
+ *  arm or merge call, a plan PR's turn behind the one ahead, a refill, the ready refresh, or its final settle. W1-T17763:
+ *  review selection names its claim heartbeats, head-diff reads and stuck-review reclaim apart. `settled`
  *  ends a pull request's wait. Evidence only: no step is a ledger row, and none changes what the pass does. */
-export type LightPassWaitStep = "list_read" | "selection" | "ready_refresh" | "walk" | "github_read" | "arm_or_merge" |
+export type LightPassWaitStep = "list_read" | "selection" | "claim_heartbeats" | "plan_diff_read" | "review_reclaim" | "ready_refresh" | "walk" | "github_read" | "arm_or_merge" |
   "plan_merge_turn" | "refill" | "final_settle" | "settled";
 export type LightPassProgress = (event: { readonly step: LightPassWaitStep; readonly prNumber?: number }) => void;
 
@@ -30114,7 +30130,8 @@ async function runSweepPinned(
   if (deps.draftRefusalAmendments && deps.repairAdmissionSurface !== "light") {
     try {
       const newPathCandidates = newPathScopeRefusalCandidates(ledgerLines, readWitnessContractRevision);
-      const candidates: RefusalCandidate[] = [...newPathCandidates];
+      // W1-T17680: a comment-only stale proof the opener found a verified replacement for is written here, not paged.
+      const candidates: RefusalCandidate[] = [...newPathCandidates, ...commentOnlyStaleProofCandidates(ledgerLines, now)];
       for (const row of noPrVerdictRowsFromLedger(ledgerLines, now, REFUSAL_AMENDMENT_MAX_AGE_MS, mainTipSha)) {
         const refusals = extractRefusal(row.reportExcerpt);
         if (refusals.length > 0) candidates.push({ ...row, refusals });
@@ -38502,8 +38519,9 @@ async function runSweepLightPassCore(
   const ownNumbers = new Set(openPrs.map((pr) => pr.prNumber));
   let queuePrs = deps.snapshotOpenPrs === undefined ? openPrs
     : [...openPrs, ...deps.snapshotOpenPrs.filter((pr) => !ownNumbers.has(pr.prNumber))];
-  note({ step: "selection" });
+  note({ step: "claim_heartbeats" });
   const claimHeartbeats = await sweepClaimHeartbeats(queuePrs, deps, selectionLedgerLines, now);
+  note({ step: "selection" });
   queuePrs = queuePrs.map(pr => promiseHarvestRetryView(pr, selectionLedgerLines, deps.sampleLoad, now, claimHeartbeats));
   const selectionPrior = priorActionsFromLedger(selectionLedgerLines, queuePrs, deps.sampleLoad, now);
   queuePrs = queuePrs.map(pr => requeueAdmissionView(completedRefusalRetryView(pr, selectionPrior), selectionLedgerLines, policy, now, deps.ledgerPath));
@@ -38533,12 +38551,16 @@ async function runSweepLightPassCore(
   observeReviewEligibility(openPrs, deps, policy, now, selectionLedgerLines, outcomes, "light");
   await startEligibilityRefreshes(openPrs, deps, policy, now, selectionLedgerLines, outcomes);
   void startUpdateHeadConfirmations(queuePrs, deps, selectionLedgerLines);
+  note({ step: "plan_diff_read" });
   await resolveUnreadPlanLanes(openPrs.filter((pr) => !reviewAdmissionOutcomeKnown(pr, outcomes, policy, now)), deps, policy, now);
+  note({ step: "selection" });
   const ownQueueDepth = reviewAdmissionQueueDepth(openPrs, policy, now, outcomes, selectionLedgerLines);
   const queueDepth = deps.snapshotOpenPrs === undefined ? ownQueueDepth
     : reviewAdmissionQueueDepth(queuePrs, policy, now, outcomes, selectionLedgerLines);
   // W1-T11340: free a head whose in-process review outlived its pending ceiling before reading the reservations.
+  note({ step: "review_reclaim" });
   await reclaimStuckInProcessReviews(openPrs, queuePrs, deps, policy, now);
+  note({ step: "selection" });
   // W1-T7095: candidates for the host-memory demand row, read BEFORE this pass reserves its own spawning heads.
   const demandCandidates = openPrs.filter((pr) => !lightPassReservedHeads.has(lightPassHeadKey(pr)));
   // W1-T7955: the heads an OVERLAPPING pass already holds, keyed by head (`<pr>@<head>`), never by PR number
@@ -39854,6 +39876,9 @@ function planLaneEvidencePending(pr: OpenPrView): boolean {
     (read.planOnly === undefined || read.planOnly === "unread");
 }
 
+/** W1-T17763: the longest a pass waits for the head diffs it asked for. A slower read records its answer for a later pass. */
+const PLAN_LANE_DIFF_WAIT_MS = 5_000;
+
 /** Likely filings retry missing head evidence on a later pass. Ordinary code retains its one-read budget. */
 export async function resolveUnreadPlanLanes(
   openPrs: readonly OpenPrView[],
@@ -39902,7 +39927,16 @@ export async function resolveUnreadPlanLanes(
     });
     return work;
   });
-  await Promise.all(reads);
+  if (reads.length === 0) return;
+  // W1-T17763: one hung read once held every review admission of a pass. A likely filing stays held by
+  // planLaneEvidencePending until its own diff answers; any other head is admitted as it is after a failed read.
+  let timer: NodeJS.Timeout | undefined;
+  const waited = new Promise<void>((resolve) => { timer = setTimeout(resolve, PLAN_LANE_DIFF_WAIT_MS); });
+  try {
+    await Promise.race([Promise.all(reads), waited]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /** The evidence row for an unread head diff: what failed, and the lane the PR kept because of it. */
