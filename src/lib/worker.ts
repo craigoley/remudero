@@ -115,6 +115,7 @@ import {
   routingExperimentFor,
   type ExperimentIntentionToTreat,
 } from "./routing-experiments.js";
+import { routeModelTrial, type ModelTrial, type ModelTrialAssignment } from "./model-trial.js";
 import { loadDefaultPolicy } from "./policy.js";
 import { assertLiveSpawnAllowed } from "./spawn-guard.js";
 import { validateWorkerSettings, validateWorkerSettingsFile } from "./settings.js";
@@ -601,6 +602,7 @@ export interface WorkerSelectionAssignment {
     decision?: RoutingDecision;
     propensity?: RoutingPropensity;
     experiment?: ExperimentIntentionToTreat;
+    model_trial?: ModelTrialAssignment;
   };
   candidates: Array<{
     provider: WorkerProviderId;
@@ -1305,6 +1307,7 @@ export interface SpawnWorkerArgs {
   excludeProviders?: readonly WorkerProviderId[];
   /** W1-T16623 (operator 2026-12-11): the exclusion is the cross-lab reviewer's, which Codex credits may honour. */
   crossLabExclusion?: boolean;
+  modelTrial?: ModelTrialAssignment;
   /** this spawn reached cash ONLY because the capacity auction found no subscription with
    *  readable headroom (the W1-T3692 fallback). Selects `dailyCapUsd.squeezed` over `.normal`. Set
    *  by that fallback alone -- routine mount-affinity cash work must never carry it, or the raised
@@ -1338,6 +1341,7 @@ export interface SpawnWorkerArgs {
   };
   /** Capacity-reader seams for provider-routing tests; production reads both subscriptions live. */
   providerRouting?: {
+    modelTrials?: () => readonly ModelTrial[];
     readClaudeHealth?: () => Promise<ClaudeModelHealthReading>;
     readClaude?: (request?: Pick<ClaudeCapacityDeps, "forceRefresh">) => Promise<ProviderCapacity>;
     readCodex?: (
@@ -1978,6 +1982,7 @@ export function workerSelectionAssignment(
           : decision.rule === "cash-trial" ? "assigned-by-cash-trial" : undefined,
       }),
       ...(experiment ? { experiment } : {}),
+      ...(args.modelTrial && input.provider === "claude" ? { model_trial: args.modelTrial } : {}),
     },
     candidates: (input.capacities ?? (selected ? [selected] : [])).slice(0, 8).map(selectionCandidateSnapshot),
   };
@@ -2363,7 +2368,10 @@ async function resolveWorkerClaudeHealth(
   } else {
     reading = await readClaudeModelHealth(capabilities, { now: args.providerRouting?.now });
   }
-  return resolveClaudeModelHealth(args.model, capabilities, reading);
+  const route = resolveClaudeModelHealth(args.model, capabilities, reading);
+  const ladder = args.modelTrial && requestedCapability ? capabilities?.claudeCandidates?.[requestedCapability] ?? [] : [];
+  const pinned = ladder.some((model) => !reading.degradedModels.includes(model)); // an incident must not move a trial's arm
+  return pinned ? { ...route, detail: reading.detail, routedModel: args.model, eligible: true } : route;
 }
 
 function unavailableClaudeCapacity(route: ClaudeModelHealthRoute): ProviderCapacity {
@@ -2380,7 +2388,7 @@ function annotateClaudeCapacity(
   route: ClaudeModelHealthRoute,
   effort: string | undefined,
 ): ProviderCapacity {
-  const healthDetail = route.state === "degraded" && route.routedModel
+  const healthDetail = route.state === "degraded" && route.routedModel && route.routedModel !== route.requestedModel
     ? `model-health fallback ${route.requestedModel ?? "default"} -> ${route.routedModel} (${route.source})`
     : undefined;
   return {
@@ -2940,6 +2948,9 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
     ? [args.mountProvider]
     : routingPolicy.routableProviders.filter((provider) => provider !== "cash");
   const capabilities = resolveWorkerCapabilities(args.cwd);
+  const trialRoute = routeModelTrial({ taskId: args.taskId, model: args.model, workerClass: workerClassOf(args), capabilities,
+    stateDir: join(config.root, "state"), trials: args.providerRouting?.modelTrials });
+  if (trialRoute) args = { ...args, model: trialRoute.model, effort: trialRoute.effort ?? args.effort, modelTrial: trialRoute.assignment };
   const requestedCapability = args.model && capabilities ? codexCapabilityForRequestedModel(capabilities, args.model) : undefined;
   const operatorPreference = args.mountProvider !== undefined || routingPolicy.preference !== "automatic" ||
     routingPolicy.codexModelPreference !== undefined || config.workerProviders?.codexModel !== undefined;
