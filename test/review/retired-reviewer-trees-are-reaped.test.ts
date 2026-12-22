@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
+import { once } from "node:events";
+import { existsSync, mkdirSync, readFileSync, realpathSync, utimesSync, writeFileSync } from "node:fs";
 import { hostname } from "node:os";
 import { join, resolve } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -294,4 +295,66 @@ test("W1-T17932 a leased tree and the current main's tree are kept past the shor
   assert.deepEqual(during.kept.map((k) => k.name).sort(), [sha12(f.mainSha), sha12(f.oldSha)].map((sha) => `reviewer-${sha}`).sort());
   assert.equal(readFileSync(join(used, "a.txt"), "utf8").startsWith("one"), true, "the review still reads its own commit");
   assert.equal(existsSync(current), true);
+});
+
+test("W1-T17985: a daemon on the main checkout reaps the trees a slot daemon left, and the other way round", async (t) => {
+  for (const [codeRoot, left] of [[["remudero"], ["state", "daemon-slots", "worktrees"]], [["state", "daemon-slots", "b"], ["worktrees"]]]) {
+    const f = fixture(t);
+    const trees = join(f.config.root, ...left);
+    mkdirSync(trees, { recursive: true });
+    const name = `reviewer-${sha12(f.oldSha)}`;
+    const tree = cut(f.repo, trees, name, f.oldSha); age(tree);
+    const current = cut(f.repo, trees, `reviewer-${sha12(f.mainSha)}`, f.mainSha); age(current);
+    const summary = await reap(f.config, f.log, { codeRoot: join(f.config.root, ...codeRoot) });
+    assert.deepEqual(summary.removed.map((r) => r.name), [name], `${codeRoot.join("/")} reads ${left.join("/")}`);
+    assert.equal(existsSync(tree), false);
+    assert.equal(existsSync(current), true, "the tree at origin/main survives there too");
+    assert.equal(reapedRows(f.rows).length, 1);
+  }
+});
+
+test("W1-T17985: a review tree leased by another slot or just cut is kept", async (t) => {
+  const f = fixture(t);
+  const slotTrees = join(f.config.root, "state", "daemon-slots", "worktrees");
+  mkdirSync(slotTrees, { recursive: true });
+  const base = `reviewer-${sha12(f.oldSha)}`;
+  const used = cut(f.repo, slotTrees, base, f.oldSha); age(used);
+  const other = spawn("sleep", ["60"], { stdio: "ignore" });
+  t.after(() => { other.kill("SIGKILL"); });
+  assert.ok(other.pid);
+  writeFileSync(`${used}.lock`, JSON.stringify({ version: "reviewer-worktree-lease-v1", pid: other.pid,
+    host: hostname(), startedAt: new Date().toISOString(), run_id: "the-other-slot" }));
+  const justCut = cut(f.repo, slotTrees, `${base}-4242-0badcafe`, f.oldSha);
+  const ended = cut(f.repo, slotTrees, `${base}-4243-0badcafe`, f.oldSha); age(ended);
+  const summary = await reap(f.config, f.log, { codeRoot: join(f.config.root, "remudero") });
+  assert.deepEqual(summary.kept.map((k) => [k.name, k.reason]).sort(), [[base, "leased"], [`${base}-4242-0badcafe`, "recent-activity"]]);
+  assert.deepEqual(summary.removed.map((r) => r.name), [`${base}-4243-0badcafe`], "the pass did read that directory");
+  assert.equal(existsSync(used) && existsSync(justCut), true);
+});
+
+test("W1-T17985: a tree a review child still works in is kept after the daemon that leased it is gone", async (t) => {
+  const f = fixture(t);
+  const slotTrees = join(f.config.root, "state", "daemon-slots", "worktrees");
+  mkdirSync(slotTrees, { recursive: true });
+  const name = `reviewer-${sha12(f.oldSha)}`;
+  const tree = cut(f.repo, slotTrees, name, f.oldSha); age(tree);
+  writeFileSync(`${tree}.lock`, JSON.stringify({ version: "reviewer-worktree-lease-v1", pid: 2 ** 22 + 7,
+    host: hostname(), startedAt: new Date().toISOString(), run_id: "a-daemon-that-exited" }));
+  const opts = { codeRoot: join(f.config.root, "remudero") };
+  const seen: string[] = [];
+  const during = await reap(f.config, f.log, { ...opts, processCwdCensus: (path) => { seen.push(path); return { state: "occupied", scanned: 1, pid: 1 }; } });
+  assert.deepEqual(during.kept, [{ name, reason: "live-cwd" }]);
+  assert.deepEqual(seen, [realpathSync(tree)], "the census is asked about the tree's real path");
+  const unread = await reap(f.config, f.log, { ...opts, processCwdCensus: () => ({ state: "unknown", scanned: 0, reason: "proc_unavailable" }) });
+  assert.deepEqual(unread.kept, [{ name, reason: "cwd-unknown" }], "an unread process table proves nothing");
+  assert.equal(existsSync(tree), true);
+  if (process.platform === "linux") {
+    const child = spawn("sleep", ["60"], { cwd: tree, stdio: "ignore" });
+    t.after(() => { child.kill("SIGKILL"); });
+    await once(child, "spawn");
+    assert.deepEqual((await reap(f.config, f.log, opts)).kept, [{ name, reason: "live-cwd" }], "the real census sees the child");
+    child.kill("SIGKILL");
+    await once(child, "exit");
+  }
+  assert.deepEqual((await reap(f.config, f.log, opts)).removed.map((r) => r.name), [name], "it goes once the child has ended");
 });
