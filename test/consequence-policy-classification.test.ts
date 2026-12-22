@@ -10,7 +10,8 @@ import {
   type ConsequenceActionInput,
 } from "../src/lib/consequence-policy.js";
 
-const FUTURE = new Date(Date.now() + 60_000).toISOString();
+// A shared test process can reach these tests minutes after it loads this file, so one minute had already passed.
+const FUTURE = new Date(Date.now() + 86_400_000).toISOString();
 const PAST = new Date(Date.now() - 60_000).toISOString();
 
 function reversibleInput(overrides: Partial<ConsequenceActionInput> = {}): ConsequenceActionInput {
