@@ -42,9 +42,11 @@ async function outcomeAfterParentExit(withFiles: boolean): Promise<string> {
     `);
     const daemon = spawn(process.execPath, ["--import", "tsx", parent], { cwd: REPO_ROOT, stdio: "ignore" });
     assert.deepEqual(await once(daemon, "exit"), [0, null]);
-    for (let turn = 0; turn < 1_500 && !existsSync(outcome); turn++) await sleep(20);
-    assert.ok(existsSync(outcome), "the child reported no outcome");
-    return readFileSync(outcome, "utf8");
+    // Wait for the text, not the file: the child's write creates the file empty first.
+    const reported = (): string => existsSync(outcome) ? readFileSync(outcome, "utf8") : "";
+    for (let turn = 0; turn < 1_500 && reported() === ""; turn++) await sleep(20);
+    assert.notEqual(reported(), "", "the child reported no outcome");
+    return reported();
   } finally { rmSync(root, { recursive: true, force: true }); }
 }
 
