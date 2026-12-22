@@ -142,7 +142,6 @@ const SERVE_SYNC_SPAWN_ROUTE_BASELINE: Readonly<Record<string, number>> = {
   readMergeSubjectsByPr: 1,
   readMergedPathsByPr: 1,
   readMutationVerdictZip: 1,
-  readRequiredStatusCheckContexts: 1,
   readTaskPrecondition: 1,
   readyDraftViaGh: 1,
   realArmDeps: 7,

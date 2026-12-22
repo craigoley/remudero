@@ -31,11 +31,14 @@
 import { dirname, join, normalize } from "node:path/posix";
 import { censusWalksOf } from "./ci-parity.js";
 import { fixedClock, systemClock, type Clock } from "./clock.js";
+import { readEscalationOpsSnapshot } from "./escalation-referent.js";
 import { readFileIfExists, writeAtomic } from "./fs-race-safe.js";
 import { landedPrUrl, prepareGardenTaskIds, releaseGardenTaskIds, type GardenerDeps, type GardenTaskIdMinter } from "./gardener.js";
 import { ledgerRotationDigests, readLedgerUnionRecordsSync } from "./ledger-union.js";
 import { machineShardLandingGuard, renderMachineShard } from "./machine-filing.js";
+import type { OpsCatalogSnapshot } from "./ops-catalog-source.js";
 import { retirementHoldsOrigin, taskLandedOnMain } from "./plan.js";
+import { planDestinationRepository } from "./plan-destination.js";
 import {
   selectorShadowPlanTasksAsync, type SelectorShadowMainFailures, type SelectorShadowTaskIdMinter,
 } from "./selector-shadow-gardener.js";
@@ -91,6 +94,8 @@ export interface FlakeIncidentSources {
   readChangedPaths: (baseSha: string, headSha: string) => string[] | Promise<string[]>;
   /** The plan's tasks, read only when an incident is ready to file. Absent: the daemon checkout's plan. */
   planTasks?: () => PlanTaskLite[] | Promise<PlanTaskLite[]>;
+  /** The ops catalog, where new incidents are filed. Absent: the configured plan destination's; undefined when there is none. */
+  opsSnapshot?: () => Promise<OpsCatalogSnapshot | undefined> | OpsCatalogSnapshot | undefined;
   /** A test file's source, to name the modules it imports. Absent: read from the daemon checkout. */
   readSource?: (file: string) => string | undefined;
   /** Test files main's own CI failed at a base sha; `undefined` is unread (W1-T9551). Absent: never read. */
@@ -345,7 +350,17 @@ export async function runFlakeIncidentGardener(deps: GardenerDeps, sources: Flak
 
   /** Whether main's own CI failed `file` at any base sha: an unread or cancelled base is no evidence. */
   let plan: PlanTaskLite[] | undefined;
-  const planTasks = async (): Promise<PlanTaskLite[]> => (plan ??= await (sources.planTasks ?? (() => selectorShadowPlanTasksAsync(deps.repoRoot)))());
+  // W1-T17729: both catalogs' tasks, each with its own status. OBSERVED 2026-12-21: with the public plan alone, one test's
+  // incident was filed 18 times in ops. A catalog that cannot be read throws, so the pass files nothing and tries again.
+  const planTasks = async (): Promise<PlanTaskLite[]> => {
+    if (plan !== undefined) return plan;
+    const publicTasks = await (sources.planTasks ?? (() => selectorShadowPlanTasksAsync(deps.repoRoot)))();
+    if (sources.opsSnapshot === undefined && planDestinationRepository(deps.stateDir).outcome === "unreadable") throw new Error("the plan destination is unreadable");
+    const ops = await (sources.opsSnapshot ?? (() => readEscalationOpsSnapshot(deps.stateDir)))();
+    if (ops !== undefined && (ops.outcome !== "ok" || ops.plan === undefined)) throw new Error(`the ops catalog is unreadable (${ops.outcome})`);
+    const publicIds = new Set(publicTasks.map((t) => t.id));
+    return (plan = [...publicTasks, ...(ops?.plan?.tasks ?? []).filter((t) => !publicIds.has(t.id))]);
+  };
   const closed = new Set(["merged", "done"]);
   const isLanded = sources.isLanded ?? ((id: string) => taskLandedOnMain(id, (args) => hostWorktreeGitAsync(deps.repoRoot, args)));
   /** Why an origin is already held, as the skip reason: a plan task neither merged nor retired, a retirement
