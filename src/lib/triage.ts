@@ -7,7 +7,7 @@ import { shapeCommitMessage } from "./commit-message.js";
 import { loadPlan } from "./plan.js";
 import { ACCEPTANCE_PROOF_GRAMMAR } from "./proof-grammar.js";
 import { diffEmptyAgainstScope } from "./review.js";
-import { feedbackEntryRepoPath, feedbackEntryPath, feedbackReadRoots, instanceStateDir, readCoreFeedbackCatalog, readFeedbackByCatalog, readFeedbackEntry, type FeedbackCatalogRead } from "./feedback.js";
+import { feedbackEntryRepoPath, feedbackEntryPath, feedbackReadRoots, instanceStateDir, readFeedbackEntry } from "./feedback.js";
 import { planDestinationRepository, type PlanDestinationRepository } from "./plan-destination.js";
 import { readLastGoodOpsCatalogSnapshot, readOpsCatalogSnapshotAsync, type OpsCatalogSnapshot } from "./ops-catalog-source.js";
 import { findTaskInCatalogs } from "./task-lookup.js";
@@ -569,75 +569,6 @@ export function decideTriage(input: DecideTriageInput): TriageDecision {
     return { action: "error", reason: "PROPOSED but no plan files were changed", cause: "inconsistent_verdict" };
   }
   return { action: "propose", status: "proposed", detail: input.verdict.summary, files: input.changedFiles };
-}
-
-// ── W1-T17653: a reply whose parent lives in the other catalog ───────────────
-
-/** The reply's parent is settled in a catalog other than the reply's own: the reply settles as no_task. */
-export const TRIAGE_REPLY_PARENT_SETTLED_ELSEWHERE_STEP = "triage.reply_parent_settled_elsewhere";
-/** The reply's parent is in no catalog this host reads: the reply is rejected as orphaned. */
-export const TRIAGE_REPLY_ORPHANED_STEP = "triage.reply_orphaned";
-/** A catalog that could hold the reply's parent could not be read: the reply waits for a later pass. */
-export const TRIAGE_REPLY_PARENT_UNREADABLE_STEP = "triage.reply_parent_unreadable";
-
-/** A parent at one of these statuses still waits on a decision; any other status is settled. */
-const UNSETTLED_PARENT_STATUSES: ReadonlySet<FeedbackStatus> = new Set<FeedbackStatus>(["new", "grilling"]);
-
-export type ReplyParentDisposition =
-  | { action: "triage"; reason: string }
-  | {
-      action: "settle";
-      step: typeof TRIAGE_REPLY_PARENT_SETTLED_ELSEWHERE_STEP | typeof TRIAGE_REPLY_ORPHANED_STEP;
-      parent: string;
-      catalog?: string;
-      decision: Extract<TriageDecision, { action: "no_task" }>;
-    }
-  | { action: "defer"; step: typeof TRIAGE_REPLY_PARENT_UNREADABLE_STEP; parent: string; reason: string };
-
-/**
- * W1-T17653: what triage does with a reply before any worker runs. PURE. A reply whose parent its own catalog holds,
- * and any entry that is not a reply, triages exactly as before. Otherwise the other catalogs answer: a settled parent
- * settles the reply as no_task, a parent no catalog holds rejects it as orphaned, and a catalog that could not be read
- * leaves it for a later pass. A read failure never rejects and never grills.
- */
-export function decideReplyParent(
-  replyTo: string | null | undefined,
-  reads: { home: FeedbackCatalogRead; siblings: readonly FeedbackCatalogRead[] },
-): ReplyParentDisposition {
-  if (typeof replyTo !== "string" || replyTo === "") return { action: "triage", reason: "not a reply" };
-  if (reads.home.outcome === "found") return { action: "triage", reason: `feedback#${replyTo} is in ${reads.home.catalog}` };
-  if (reads.home.outcome === "unreadable") {
-    return { action: "triage", reason: `${reads.home.catalog} could not be read (${reads.home.reason}); triaged as before` };
-  }
-  const found = reads.siblings.filter((read): read is Extract<FeedbackCatalogRead, { outcome: "found" }> => read.outcome === "found");
-  const settled = found.find((read) => !UNSETTLED_PARENT_STATUSES.has(read.status));
-  if (settled !== undefined) {
-    const detail = `answer already applied to feedback#${replyTo} in ${settled.catalog} (status ${settled.status})`;
-    return { action: "settle", step: TRIAGE_REPLY_PARENT_SETTLED_ELSEWHERE_STEP, parent: replyTo, catalog: settled.catalog,
-      decision: { action: "no_task", status: "rejected", detail } };
-  }
-  if (found.length > 0) return { action: "triage", reason: `feedback#${replyTo} is still ${found[0]!.status} in ${found[0]!.catalog}` };
-  const unreadable = reads.siblings.find((read): read is Extract<FeedbackCatalogRead, { outcome: "unreadable" }> => read.outcome === "unreadable");
-  if (unreadable !== undefined) {
-    return { action: "defer", step: TRIAGE_REPLY_PARENT_UNREADABLE_STEP, parent: replyTo,
-      reason: `${unreadable.catalog} could not be read: ${unreadable.reason}` };
-  }
-  return { action: "settle", step: TRIAGE_REPLY_ORPHANED_STEP, parent: replyTo,
-    decision: { action: "no_task", status: "rejected", detail: `orphaned reply: feedback#${replyTo} is in no catalog` } };
-}
-
-/**
- * W1-T17653: {@link decideReplyParent} over the catalogs this host reads, from `root` (the lane's public view).
- * `coreRepository` names the core repository when the lane's own root is another one, such as ops: its catalog is then
- * a sibling too, read only when this host's own catalogs leave the parent unsettled.
- */
-export async function resolveReplyParent(root: string, entry: Pick<FeedbackEntry, "id" | "reply_to">,
-  coreRepository?: () => string): Promise<ReplyParentDisposition> {
-  if (typeof entry.reply_to !== "string" || entry.reply_to === "") return { action: "triage", reason: "not a reply" };
-  const reads = readFeedbackByCatalog(root, entry.id, entry.reply_to);
-  const local = decideReplyParent(entry.reply_to, reads);
-  if (coreRepository === undefined || reads.home.outcome !== "absent" || reads.siblings.some((read) => read.outcome === "found")) return local;
-  return decideReplyParent(entry.reply_to, { home: reads.home, siblings: [...reads.siblings, await readCoreFeedbackCatalog(coreRepository, entry.reply_to)] });
 }
 
 // W1-T2212: the retry RE-REQUESTS `deps.spawnAttempt` with the SAME `prompt` every time, never
