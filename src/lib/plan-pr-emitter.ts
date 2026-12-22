@@ -1294,7 +1294,7 @@ function firstParentTaskIdsSync(cwd: string, budgetMs: number, read: (tree: stri
   const tree = join(parent, "tree");
   const realTree = join(realpathSync(parent), "tree");
   try {
-    execFileSync("git", ["-C", cwd, "worktree", "add", "--detach", "--quiet", tree, "HEAD^1"], { stdio: "pipe", ...budgetedSpawn(budgetMs) });
+    hostWorktreeGit(cwd, ["worktree", "add", "--detach", "--quiet", tree, "HEAD^1"], { timeout: budgetMs, killSignal: "SIGKILL" });
     borrowNodeModules(cwd, tree);
     return read(tree);
   } catch (e) {
