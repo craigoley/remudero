@@ -14,7 +14,7 @@ import { resolveCiGateRequiredSource, type CiGateRequiredSource } from "../../li
 import { resolveTargetOwnerRepo } from "../../lib/onboard/inventory.js";
 import { flagValue, unknownArgError } from "../../lib/cli-args.js";
 import { instanceMode, readInstanceRegistryText } from "../../lib/instance-mode.js";
-import { checkReviewerCodeFreshnessAsync, reviewerCodeJudge, type ReviewerCodeFreshness } from "../../lib/self-sync.js";
+import { checkReviewerCodeFreshnessAsync, keptPassReviewerCode, reviewerCodeJudge, type ReviewerCodeFreshness } from "../../lib/self-sync.js";
 import { buildBaseProofDir, releaseBaseProofDir, type BaseProofDir } from "../../lib/check-proof.js";
 import { ghJsonAsync } from "../../lib/github-transport.js";
 import { readLedgerLines, buildBatchedGithub, planCreditOverridePath, readRequiredStatusCheckContextsAsync, type GitHub } from "../../lib/status.js";
@@ -203,6 +203,8 @@ export function buildSweepEffects(
      *  `buildSweepEffectsFromLib`, so `sweep.ts`'s own `BuildSweepEffectsDeps` never has to know
      *  this field exists. */
     reviewerCodeFreshnessImpl?: () => ReviewerCodeFreshness | Promise<ReviewerCodeFreshness>;
+    /** Test seam: how old the code behind a recorded verdict is. Omitted: judged from this checkout's own history. */
+    judgeReviewerCodeImpl?: (codeSha: unknown) => Promise<ReviewerCodeFreshness>;
     instanceRegistryTextImpl?: () => string | undefined;
     feedbackLandingStateRoot?: string;
     targetCheckoutRoot?: string;
@@ -329,7 +331,7 @@ export function buildSweepEffects(
 
   export function fixRungTaskFor(
   */
-  const { reviewerCodeFreshnessImpl, instanceRegistryTextImpl, feedbackLandingStateRoot, reviewerHealthRouteImpl, targetCheckoutRoot, ...libDeps } = deps;
+  const { reviewerCodeFreshnessImpl, judgeReviewerCodeImpl, instanceRegistryTextImpl, feedbackLandingStateRoot, reviewerHealthRouteImpl, targetCheckoutRoot, ...libDeps } = deps;
   // W1-T3723: WIRED, not merely exported. A fresh-tree runner nothing passes is the
   // shipped-unwired shape this repo refuses, and the whole point is that a stale reviewer stops
   // needing a restart — which only happens if production actually gets one.
@@ -343,7 +345,7 @@ export function buildSweepEffects(
     storeFill: { log: deps.log },
   };
   const readReviewerCodeFreshness = reviewerCodeFreshnessImpl ?? (() => checkReviewerCodeFreshnessAsync(repoRoot, process.env));
-  const judgeReviewerCode = reviewerCodeJudge(readReviewerCodeFreshness, repoRoot);
+  const judgeReviewerCode = judgeReviewerCodeImpl ?? reviewerCodeJudge(readReviewerCodeFreshness, repoRoot);
   const reviewerCodeGate = buildReviewerCodeFreshnessGate(
     readReviewerCodeFreshness,
     deps.log,
@@ -416,7 +418,7 @@ export function buildSweepEffects(
         deps.log("sweep.review_restore_withheld", { pr_number: pr.prNumber, head_sha: pr.headSha, reason: restoreHold });
         return runFullReviewFallback();
       }
-      const deliveredCode = await judgeReviewerCode(delivered.row.reviewer_code_sha);
+      const deliveredCode = keptPassReviewerCode(verdict.state, await judgeReviewerCode(delivered.row.reviewer_code_sha));
       if (deliveredCode.status !== "fresh") {
         deps.log("sweep.review_restore_withheld", { pr_number: pr.prNumber, head_sha: pr.headSha, reviewer_code_freshness: deliveredCode.status });
         return 1;
@@ -495,7 +497,8 @@ export function buildSweepEffects(
       // W1-T14235: a proof-only re-judgement carries the prior semantic judgement, so it needs one that ran.
       const discriminateHold = semanticJudgementRefusal({ planOnly: prior.planOnly, reviewerOutcome: priorRow?.reviewer_outcome });
       if (discriminateHold !== undefined) return fallbackToFullReview(discriminateHold);
-      const priorCode = await judgeReviewerCode(priorRow?.reviewer_code_sha);
+      const judgedCode = await judgeReviewerCode(priorRow?.reviewer_code_sha);
+      const priorCode = keptPassReviewerCode(prior.state, judgedCode);
       if (priorCode.status !== "fresh") return fallbackToFullReview(`prior-reviewer-code-${priorCode.status}`);
 
       let worktreePath: string | undefined;
@@ -534,6 +537,9 @@ export function buildSweepEffects(
             });
             if (!discriminated.ok) {
               fallbackReason = discriminated.reason;
+            } else if (discriminated.verdict.state !== "success" && judgedCode.status !== "fresh") {
+              // W1-T17884: only a pass is kept. A re-run that no longer passes is judged in full by the current code.
+              fallbackReason = `prior-reviewer-code-${judgedCode.status}`;
             } else {
               let verdict: ReviewVerdict = {
                 ...discriminated.verdict,
@@ -655,7 +661,7 @@ export function buildSweepEffects(
     const reuseHold = verdict.state === "success"
       ? semanticJudgementRefusal({ planOnly: verdict.planOnly, reviewerOutcome: reusedRow?.reviewer_outcome }) : undefined;
     if (reuseHold !== undefined) return fallbackToFullReview(reuseHold);
-    const reusedCode = await judgeReviewerCode(reusedRow?.reviewer_code_sha);
+    const reusedCode = keptPassReviewerCode(verdict.state, await judgeReviewerCode(reusedRow?.reviewer_code_sha));
     if (reusedCode.status !== "fresh") return fallbackToFullReview(`prior-reviewer-code-${reusedCode.status}`);
     const poster = failureRecordingPoster();
     const reusedStatus = await postReviewStatusGuarded({
@@ -710,11 +716,11 @@ export function buildSweepEffects(
     reproduceFailingTestsOnMainImpl: buildBaseReproductionProbe(deps.config, reviewRepoDir, deps.ledgerPath, deps.log),
     readTestImportClosureImpl: buildImportClosureRead(reviewRepoDir, deps.log),
     // W1-T17608: the review command's own refresh-before-review ask, put when a head turns review-eligible; none under test.
-    ...(deriveLedgerActor() === "test" ? {} : { refreshHeadAtEligibilityImpl: (pr: OpenPrView, ledger: ReadonlyArray<Record<string, unknown>>, released?: AbortSignal) => pr.taskId === undefined || pr.headRefName === undefined
+    ...(deriveLedgerActor() === "test" ? {} : { refreshHeadAtEligibilityImpl: (pr: OpenPrView, ledger: ReadonlyArray<Record<string, unknown>>, released?: AbortSignal, nextInLine?: boolean) => pr.taskId === undefined || pr.headRefName === undefined
       ? Promise.resolve({ outcome: "not-due" as const, why: "the head names no task or branch" })
       : refreshHeadAtEligibility(host.reviewCommandHost(), { prUrl: pr.prUrl, prNumber: pr.prNumber, headSha: pr.headSha,
         headRefName: pr.headRefName, isDraft: pr.isDraft, taskId: pr.taskId }, { owner: deps.owner, repo: deps.repo,
-        ledgerPath: deps.ledgerPath, runId: deps.runId, configRoot: deps.config.root, subjectRepoDir: reviewRepoDir, reviewLedger: ledger, released }) }),
+        ledgerPath: deps.ledgerPath, runId: deps.runId, configRoot: deps.config.root, subjectRepoDir: reviewRepoDir, reviewLedger: ledger, released, nextInLine }) }),
     reproduceFailingTestsOnMergeImpl: buildBaseReproductionProbe(deps.config, reviewRepoDir, deps.ledgerPath, deps.log, { merge: true }),
     repoRoot,
     localRepoName: deps.localRepoName ?? resolveOwnerRepo().repo,
