@@ -33,14 +33,14 @@ const PASS = {
 } as ReviewVerdict;
 const MODES = ["discriminate-only", "reuse", "restore"] as const;
 
-type Options = { verdict?: ReviewVerdict; pr?: Partial<OpenPrView>; repoMode?: "shadow" | "live"; armThrows?: boolean; headProof?: "pass" | "fail" };
+type Options = { verdict?: ReviewVerdict; pr?: Partial<OpenPrView>; repoMode?: "shadow" | "live"; armThrows?: boolean; headProof?: "pass" | "fail"; statuses?: string };
 
 async function keptReview(t: TestContext, mode: typeof MODES[number], options: Options = {}) {
   const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}t17759-`));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const ledgerPath = join(root, "ledger.ndjson");
   const shim = ghShim([
-    { when: "/statuses?", stdout: "[[]]" },
+    { when: "/statuses?", stdout: options.statuses ?? "[[]]" },
     { when: "/commits/", stdout: '{"statuses":[]}' },
     { when: `pulls/${PR_NUMBER}`, stdout: '{"state":"open","merged":false}' },
     { when: "pr diff", stdout: "diff --git a/src/x.ts b/src/x.ts\n+ships\n" },
@@ -84,7 +84,7 @@ async function keptReview(t: TestContext, mode: typeof MODES[number], options: O
     const code = await withLiveWritesAllowed(() => effects.postReview!(pr, mode === "restore"
       ? { kind: "restore", judgedHeadSha: SHA, regressionKey: `${inputKey}|${PENDING_SINCE}` }
       : { kind: mode, judgedHeadSha: SHA }));
-    return { code, armed, steps, posted: posted(), rows: readLedgerLines(ledgerPath) };
+    return { code, armed, steps, posted: posted(), rows: readLedgerLines(ledgerPath), calls: shim.calls() };
   } finally {
     process.env.PATH = priorPath;
   }
@@ -124,5 +124,38 @@ test("W1-T17759 criterion 3: an arm that throws is logged, and the posted pass s
     assert.equal(out.code, passed.code, `${mode}: the review's result does not change`);
     assert.equal(out.steps.some((s) => s.step === "full-review"), false, `${mode}: a failed arm asks for no second review`);
     assert.match(String(out.steps.find((s) => s.step === "automerge.arm_failed")?.fields.error), /the merge call failed/, mode);
+  }
+});
+
+/** W1-T17999 — askthebot #172 (2026-12-22): a proof-only re-run failed the refreshed head at 21:13:49Z, and the arm taken
+ *  for the head before it merged the PR at 21:14:09Z. A full review withdraws that arm first; these three paths did not. */
+test("W1-T17999: a kept verdict that refuses withdraws auto-merge before it posts, on every kept path", async (t) => {
+  const FAIL = { ...PASS, state: "failure", summary: "remudero-review: FAIL — 0/1 criteria met",
+    criteria: PASS.criteria.map((criterion) => ({ ...criterion, met: false, floorMet: false, proof_exec: "executed_fail" as const })) } as ReviewVerdict;
+  for (const mode of MODES) {
+    const out = await keptReview(t, mode, mode === "discriminate-only" ? { headProof: "fail" } : { verdict: FAIL });
+    const withdrawn = out.calls.findIndex((call) => call.includes(`pr merge ${PR_URL} --disable-auto`));
+    const failed = out.calls.findIndex((call) => call.includes("context=remudero-review") && call.includes("state=failure"));
+    assert.ok(failed >= 0, `${mode}: the failure is posted\n${out.calls.join("\n")}`);
+    assert.ok(withdrawn >= 0 && withdrawn < failed, `${mode}: auto-merge is off before the failure is posted`);
+    const row = out.steps.find((s) => s.step === "automerge.disarmed");
+    assert.equal(row?.fields.head_sha, SHA, `${mode}: the withdrawal has a row`);
+    assert.deepEqual(out.armed, [], mode);
+  }
+});
+
+test("W1-T17999: a kept pass the guarded post holds withdraws auto-merge too", async (t) => {
+  for (const mode of MODES) {
+    const out = await keptReview(t, mode, { statuses: '[[{"context":"remudero-review"}]]' });
+    assert.equal(out.posted, false, `${mode}: an unreadable status history holds the pass`);
+    assert.equal(out.calls.filter((call) => call.includes("--disable-auto")).length, 1, `${mode}\n${out.calls.join("\n")}`);
+    assert.deepEqual(out.armed, [], mode);
+  }
+});
+
+test("W1-T17999: a kept pass withdraws nothing", async (t) => {
+  for (const mode of MODES) {
+    const out = await keptReview(t, mode);
+    assert.equal(out.calls.some((call) => call.includes("--disable-auto")), false, mode);
   }
 });
