@@ -1993,6 +1993,13 @@ export const REST_MERGE_UNSETTLED_MAX_READS = 3;
 /** W1-T1280 — the short interval between one `UNKNOWN` re-read and the next. */
 export const REST_MERGE_UNSETTLED_RETRY_INTERVAL_MS = 2_000;
 
+/**
+ * W1-T17874 — how often one arm attempt starts over after GitHub refuses the arm because main moved during the call.
+ * Each new try reads everything again, so the bound only stops a stream of merges from holding the pass.
+ * bound kind: calibrated — two retries at the interval above add seconds; a miss costs a later pass and often a new review.
+ */
+export const ARM_BASE_MOVED_MAX_RETRIES = 2;
+
 class OperatorMergeHoldWriteRefused extends RmdError {
   constructor(message: string) {
     super("github", 1, message, { reason: "operator-merge-hold" });
@@ -2119,6 +2126,7 @@ function* attemptArmSteps(
     Partial<Pick<ArmDeps<true>, "headSha" | "ledgerLines" | "requireSweepLedger" | "readMergeFacts" | "updateBranch" | "readPlanTouch" | "readPlanMergeSafety" | "readOwnFiles" | "readMergedRatchets" | "judgeWriteOnlyBaseline" | "armStanding" | "checksGreenReviewed" | "readChecksGreenReviewed" | "sleep" | "sleepSync" | "mergeQueue" | "enqueue" | "stackPrerequisite" | "sharedCommits" | "closingReferences" | "contributorAdmission" | "shadowInstance" | "taskHold">>,
   priorHeadSha?: string,
   isDraft?: boolean,
+  baseMovedRetries = 0,
 ): Steps<ArmAttemptResult> {
   deps = withSubmittedMark(deps);
   // SHADOW (W1-T13698): checked before everything, the draft read included — every arm and direct-merge write below
@@ -2220,6 +2228,29 @@ function* attemptArmSteps(
   } catch (e) {
     if (e instanceof OperatorMergeHoldWriteRefused) return { outcome: "hold-refused" };
     const msg = String((e as { stderr?: unknown })?.stderr ?? (e as Error)?.message ?? e);
+    // W1-T17874: on a clean PR `gh pr merge --auto` merges at once, so another merge landing during the call refuses this one
+    // with "try the merge again". A later pass can find the pass expired, so the attempt starts over here: every hold, ceiling
+    // and own-file check runs again on the main that moved, and any of them can still refuse or refresh.
+    if (deps.readMergeFacts && mergeDirectRefusalIsBaseModified(msg)) {
+      let merged: boolean | "unread" | undefined;
+      try {
+        merged = yield* step(() => deps.isMerged?.(prUrl));
+      } catch (readError) {
+        // Carried, not erased: an unread merge state tries nothing more in this pass, as before.
+        merged = "unread";
+        deps.say(`automerge.merge_state_unavailable (W1-T17874): ${String((readError as Error)?.message ?? readError)}: ${prUrl}`);
+      }
+      if (merged === true) {
+        deps.say(`automerge.direct_merged (W1-T17874): merged although GitHub refused the call: ${prUrl}`);
+        return { outcome: "direct-merged", ...(armEvidence ? { directMergePreflight: armEvidence } : {}) };
+      }
+      if (merged !== "unread" && baseMovedRetries < ARM_BASE_MOVED_MAX_RETRIES) {
+        deps.say(`automerge.arm_base_moved_retry (W1-T17874): main moved during the merge; retry ` +
+          `${baseMovedRetries + 1}/${ARM_BASE_MOVED_MAX_RETRIES} starts over with every check: ${prUrl}`);
+        yield* step(() => (deps.sleep ?? deps.sleepSync)?.(REST_MERGE_UNSETTLED_RETRY_INTERVAL_MS));
+        return yield* attemptArmSteps(prUrl, deps, priorHeadSha, isDraft, baseMovedRetries + 1);
+      }
+    }
     // GitHub REFUSES to enable auto-merge on an ALREADY-mergeable PR ("Pull request is in clean
     // status"): every SWEEP-armed PR can land in exactly that state, so the fallback below
     // completes the merge outright rather than treating the refusal as a no-op.
