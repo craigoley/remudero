@@ -27448,8 +27448,11 @@ function reviewExpediteShare(width: number): number {
   return Math.max(1, width - 1);
 }
 
-function withinReviewExpediteShare(expedited: ReviewExpedited | undefined, available: number): (pr: OpenPrView) => boolean {
-  return (pr) => !expedited?.(pr) || available-- > 0;
+/** The expedited heads, in `ordered`'s order, that fit the `available` expedite share. A head past the share stays in the
+ *  queue and ranks by its plain wait: skipped, it waited behind every ordinary head while one expedited review ran. */
+function expeditedWithinShare(ordered: readonly OpenPrView[], expedited: ReviewExpedited | undefined, available: number): ReviewExpedited {
+  const favoured = new Set(ordered.filter((pr) => expedited?.(pr) === true).slice(0, Math.max(0, available)));
+  return (pr) => favoured.has(pr);
 }
 
 /** W1-T11153 — why a review-eligible PR cannot merge without a person, or undefined when it can: a standing human
@@ -29404,8 +29407,10 @@ async function runSweepPinned(
   const orderedFullReviews = orderPendingReviewsNeedsPersonLast((fullReviewCandidates ?? []).map((candidate) => ({ pr: candidate })),
     fullNeedsPerson, fullQueuedAt, reviewIsExpedited, now);
   const reviewsAtWidth = (width: number) => {
-    const fits = withinReviewExpediteShare(reviewIsExpedited, reviewExpediteShare(width) - expeditedReviewsInFlight());
-    return orderedFullReviews.filter(({ pr }) => fits(pr)).slice(0, plannedFullReviews(width))
+    const favoured = expeditedWithinShare(orderedFullReviews.map(({ pr }) => pr), reviewIsExpedited,
+      reviewExpediteShare(width) - expeditedReviewsInFlight());
+    return orderPendingReviewsNeedsPersonLast(orderedFullReviews, fullNeedsPerson, fullQueuedAt, favoured, now)
+      .slice(0, plannedFullReviews(width))
       .map(({ pr }) => ({ prNumber: pr.prNumber, sinceMs: waitSinceMs(pr, true) }));
   };
   let queueWidth = fullReviewLanes ?? 0;
@@ -36553,11 +36558,9 @@ async function runSweepPinned(
         const expeditedInFlight = fullSurface ? expeditedReviewsInFlight() : 0;
         let index = codeLane.next;
         if (fullSurface && expeditedInFlight >= expediteShare && reviewIsExpedited(first.pr)) {
-          index = codeLane.jobs.findIndex(({ pr }, i) => i > codeLane.next && !reviewIsExpedited(pr));
-          if (index === -1) {
-            widthStopReason = `expedited review share ${expediteShare} is held by ${expeditedInFlight} in-flight reviews`;
-            return;
-          }
+          // The share is spent, so the next review is the one that has waited longest, expedited or not.
+          const byWait = orderPendingReviewsNeedsPersonLast(codeLane.jobs.slice(codeLane.next), fullNeedsPerson, fullQueuedAt, undefined, now);
+          index = codeLane.jobs.indexOf(byWait[0] ?? first);
         }
         const job = takeNextReview(codeLane, index);
         if (job === undefined) return;
@@ -39263,11 +39266,8 @@ async function runSweepLightPassCore(
     if (bound === 0) return holdAtBoundZero(width, inFlight, activeWorkers);
     const share = reviewExpediteShare(width);
     const expeditedInFlight = expeditedReviewsInFlight();
-    const index = refillTail.findIndex(withinReviewExpediteShare(reviewIsExpedited, share - expeditedInFlight));
-    if (index === -1) {
-      waitForAnyLane();
-      return false;
-    }
+    const favoured = expeditedWithinShare(refillTail, reviewIsExpedited, share - expeditedInFlight);
+    const index = refillTail.indexOf([...refillTail].sort(reviewAdmissionOrder(nowMs, needsPerson, queuedAt, favoured))[0]!);
     const next = refillTail.splice(index, 1)[0]!;
     const key = lightPassHeadKey(next);
     if (lightPassReservedHeads.has(key)) return true;
@@ -39946,6 +39946,24 @@ function reReviewYieldToBuild(
 export const RE_REVIEW_HELD_FOR_BUILD_REASON =
   "re-review held for a build: the pass's shared host-memory snapshot has no room for a build and this review — re-derived next pass";
 
+/** W1-T15565: within the needs-person split, an expedited head outranks by REVIEW_EXPEDITE_WEIGHT times its aged wait,
+ *  never absolutely, so a stream of fresher expedited heads cannot starve an older ordinary one. */
+function reviewAdmissionOrder(now: number, needsPerson?: (pr: OpenPrView) => boolean, queuedAt?: ReviewQueuedAt,
+  expedited?: ReviewExpedited): (a: OpenPrView, b: OpenPrView) => number {
+  const rank = (pr: OpenPrView): { waited: number; score: number } => {
+    const key = Date.parse(queuedAt?.(pr) ?? reviewAdmissionKey(pr));
+    const expedite = expedited?.(pr) === true;
+    // An unparseable key has no measured wait: it ranks after every keyed head, an expedited one first.
+    return Number.isNaN(key) ? { waited: -Infinity, score: expedite ? -1 : -2 } : { waited: now - key, score: reviewWaitScore(now - key, expedite) };
+  };
+  return (a, b) => {
+    const last = (needsPerson?.(a) ? 1 : 0) - (needsPerson?.(b) ? 1 : 0);
+    if (last !== 0) return last;
+    const ra = rank(a), rb = rank(b);
+    return rb.score - ra.score || (rb.waited !== ra.waited ? rb.waited - ra.waited : a.prNumber - b.prNumber);
+  };
+}
+
 /** W1-T2439 — TWO LANES, keyed before the outcome exists: code PRs at the review width, plan-lane PRs at
  *  {@link derivePlanLaneBound}'s width (W1-T11148). A likely filing waits for its own head evidence. */
 export function selectReviewAdmissions(
@@ -39978,25 +39996,9 @@ export function selectReviewAdmissions(
     : reReviewYieldToBuild(yieldReReviews ? buildHeldForHostMemorySince(now) ?? null : null, now, ledgerLines, queuedAt);
   const rest = eligible.filter((pr) => !reviewsInPlanLane(pr) && !planLaneEvidencePending(pr) && !yieldsToBuild(pr));
 
-  // W1-T15565: within the needs-person split, an expedited head outranks by REVIEW_EXPEDITE_WEIGHT times its aged wait,
-  // never absolutely, so a stream of fresher expedited heads cannot starve an older ordinary one.
-  const order = (laneExpedited?: ReviewExpedited) => {
-    const rank = (pr: OpenPrView): { waited: number; score: number } => {
-      const key = Date.parse(queuedAt?.(pr) ?? reviewAdmissionKey(pr));
-      const expedite = laneExpedited?.(pr) === true;
-      // An unparseable key has no measured wait: it ranks after every keyed head, an expedited one first.
-      return Number.isNaN(key) ? { waited: -Infinity, score: expedite ? -1 : -2 } : { waited: now - key, score: reviewWaitScore(now - key, expedite) };
-    };
-    return (a: OpenPrView, b: OpenPrView): number => {
-      const last = (needsPerson?.(a) ? 1 : 0) - (needsPerson?.(b) ? 1 : 0);
-      if (last !== 0) return last;
-      const ra = rank(a), rb = rank(b);
-      return rb.score - ra.score || (rb.waited !== ra.waited ? rb.waited - ra.waited : a.prNumber - b.prNumber);
-    };
-  };
-  const planFilings = filings.sort(order()).slice(0, Math.max(0, planLaneWidth));
-  const spawning = rest.sort(order(expedited)).filter(withinReviewExpediteShare(expedited, expeditedSlots))
-    .slice(0, Math.max(0, reviewWidth));
+  const planFilings = filings.sort(reviewAdmissionOrder(now, needsPerson, queuedAt)).slice(0, Math.max(0, planLaneWidth));
+  const favoured = expeditedWithinShare(rest.sort(reviewAdmissionOrder(now, needsPerson, queuedAt, expedited)), expedited, expeditedSlots);
+  const spawning = rest.sort(reviewAdmissionOrder(now, needsPerson, queuedAt, favoured)).slice(0, Math.max(0, reviewWidth));
   return { spawning, planFilings };
 }
 
