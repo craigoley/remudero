@@ -50,7 +50,8 @@ test("preflight command connects the data observer without replacing its executo
   const calls: string[] = [];
   const spawn: PreflightSpawn = (file, args) => {
     // Run-context Git reads are additional observations, not one of the three checks.
-    if (file.endsWith("tsc")) calls.push("typecheck");
+    // The type-check of this repository runs in parts (W1-T17963), so its compiler runs count as one check.
+    if (file.endsWith("tsc")) { if (calls.at(-1) !== "typecheck") calls.push("typecheck"); }
     else if (args.some(arg => arg.includes("commitlint"))) calls.push("commitlint");
     else if (args[0] === "log") calls.push("range");
     return {status: 0, stdout: "\0fix(preflight): original executor\n", stderr: ""};

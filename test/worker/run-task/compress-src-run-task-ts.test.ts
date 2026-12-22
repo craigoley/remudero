@@ -1,6 +1,7 @@
 // @source-text-subject: run-task.ts comment compression preserves executable tokens and syntax.
 // @census-reads: src/run-task.ts
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -54,4 +55,37 @@ test("W1-T15939: the compressed file keeps its executable tokens", () => {
   }
   assert.notEqual(snapshot("function f() { return value; }").syntax,
     snapshot("function f() { return\nvalue; }").syntax);
+});
+
+function taskCompressionSnapshots(title: string) {
+  const sourcePath = "src/run-task.ts";
+  const testPath = "test/worker/run-task/compress-src-run-task-ts.test.ts";
+  const git = (...args: string[]) => execFileSync("git", args, {
+    cwd: REPO_ROOT, encoding: "utf8", maxBuffer: 16 * 1024 * 1024,
+  });
+  const base = git("merge-base", "origin/main", "HEAD").trim();
+  // This file already contains a historical pin. Each new proof runs until its title reaches main.
+  if (git("show", `${base}:${testPath}`).includes(title)) return;
+  return {
+    original: snapshot(git("show", `${base}:${sourcePath}`)),
+    actual: snapshot(readFileSync(join(REPO_ROOT, sourcePath), "utf8")),
+  };
+}
+
+test("W1-T17040: comment compression preserves executable code", ({ name }) => {
+  const comparison = taskCompressionSnapshots(name);
+  if (comparison === undefined) return;
+  const { actual, original } = comparison;
+  assertSameTokens(actual.tokens, original.tokens, "all executable token kinds and spellings survive");
+  assert.equal(actual.syntax, original.syntax, "newline-sensitive syntax remains unchanged");
+  assert.ok(actual.commentLines < original.commentLines, "comment lines decrease from the PR base");
+  assert.ok(actual.commentBytes < original.commentBytes, "comment bytes decrease from the PR base");
+});
+
+test("W1-T17040: the compressed file keeps its executable tokens", ({ name }) => {
+  const comparison = taskCompressionSnapshots(name);
+  if (comparison === undefined) return;
+  const { actual, original } = comparison;
+  assertSameTokens(actual.tokens, original.tokens, "the compressed file keeps its executable tokens");
+  assert.equal(actual.syntax, original.syntax, "newline-sensitive syntax remains unchanged");
 });
