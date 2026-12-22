@@ -532,7 +532,8 @@ test("W1-T17751 criterion 4: an unreviewed head main outran twice is reviewed as
       judgeWriteOnlyBaseline: outrun(2, [], (at, n) => { commitFiles(at.origin, { "docs/note.md": `${n}\n` }, `main moved ${n}`); })(w) };
     const ruling = await arm.refreshHeadBeforeReview({ prUrl: PR_URL, taskId: TASK, headSha: w.headSha, ledgerPath: w.ledgerPath, log: () => {},
       headRefName: `run-${TASK}-1797378521395`, heldBecause: async () => undefined }, () => deps);
-    assert.equal(ruling.outcome, "unread", JSON.stringify(ruling));
+    // Either answer reviews the head as it stands: "unread" while the gate is asked before a review, "not-due" once it is the arm's (W1-T17798).
+    assert.ok(ruling.outcome === "unread" || ruling.outcome === "not-due", JSON.stringify(ruling));
     assert.deepEqual(shim.calls().filter((call) => call.includes("/update-branch")), []);
   });
 });
