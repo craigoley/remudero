@@ -93,6 +93,9 @@ export interface ReviewCapacityObservation {
   /** W1-T2989 — active workers known to wait on the model provider (reviews in their provider phase). They use no local CPU,
    *  so the host worker budget does not count them. Absent or 0: every worker counts. */
   providerPhaseWorkers?: number;
+  /** W1-T17816 — active workers that are review children in their CPU phases (setup, proofs, or unread). The width this
+   *  controller returns already holds a slot for each, so no sum with the width counts them again. Absent or 0: none. */
+  cpuPhaseReviewWorkers?: number;
   memAvailableMib?: number;
   cpuPsiSomeAvg10Pct?: number;
   /** W1-T2985 — PSI `full`: the starvation signal the CPU shed decides on. */
@@ -185,6 +188,8 @@ export interface ReviewCapacityEvidence {
   activeWorkers: number;
   /** W1-T2989 — the workers the host worker budget judged: active workers less those waiting on the provider. */
   localCpuWorkers: number;
+  /** W1-T17816 — localCpuWorkers less the reviews the width already holds: what the budget and lane bound added to it. */
+  workersBesideWidth: number;
   healthySamples: number;
   memAvailableMib?: number;
   cpuPsiSomeAvg10Pct?: number;
@@ -289,6 +294,15 @@ function localCpuWorkers(observation: Pick<ReviewCapacityObservation, "activeWor
   return waiting === 0 ? observation.activeWorkers : Math.max(0, observation.activeWorkers - waiting);
 }
 
+/** W1-T17816 — the local CPU workers the width does not already hold: the count that is added to a width. */
+function workersBesideWidth(
+  observation: Pick<ReviewCapacityObservation, "activeWorkers" | "providerPhaseWorkers" | "cpuPhaseReviewWorkers">,
+): number {
+  const held = finite(observation.cpuPhaseReviewWorkers) ? Math.max(0, Math.trunc(observation.cpuPhaseReviewWorkers)) : 0;
+  const local = localCpuWorkers(observation);
+  return held === 0 ? local : Math.max(0, local - held);
+}
+
 /** W1-T3031 — the names of whichever host readings are non-finite, in the fixed order
  *  `hostTelemetryAvailable` conjoins them. PURE, and deliberately NOT derived from that boolean:
  *  the whole defect being fixed is that one bit stood for three conditions.
@@ -375,6 +389,7 @@ export function selectAdaptiveReviewWidth(
   let lastHealthySampleAtMs = prior.lastHealthySampleAtMs;
   let reason: ReviewCapacityReason = "backlog-not-sustained";
   const localWorkers = localCpuWorkers(observation);
+  const besideWidth = workersBesideWidth(observation);
   const readingNow = finite(observation.cpuPsiFullAvg10Pct) ? observation.cpuPsiFullAvg10Pct : undefined;
   const pressureSource = reviewPressureSource(observation, policy.hostWorkerBudget);
   const settleMs = finite(observation.settlements.cpuPhaseMs) && observation.settlements.cpuPhaseMs > 0
@@ -400,7 +415,7 @@ export function selectAdaptiveReviewWidth(
   // the SAME path as a PSI shed, so W1-T11150's record, effect check, suspension and proportional restore treat it like
   // any shed. Its corroboration and its effect check read PSI, so it too waits for a read share.
   const overLearnedCapacity = shareKnown && readingNow !== undefined && readingNow > policy.cpuPsiLowPct &&
-    finite(observation.laneCpuBound) && localWorkers + effectiveWidth > observation.laneCpuBound;
+    finite(observation.laneCpuBound) && besideWidth + effectiveWidth > observation.laneCpuBound;
   const cpuOverloaded = cpu.tier === "shed" || overLearnedCapacity;
   const cpuCalm = cpu.calm;
 
@@ -436,7 +451,7 @@ export function selectAdaptiveReviewWidth(
     observation.hostCpuCount > 0 && observation.hostLoad1 - observation.reviewCpuChildren > observation.hostCpuCount;
   const restoreBase = (): void => {
     if (!(psiCalm || notReviewsCpu) || effectiveWidth >= baseWidth) return;
-    const room = Math.trunc(policy.hostWorkerBudget) - Math.max(0, Math.trunc(localWorkers));
+    const room = Math.trunc(policy.hostWorkerBudget) - Math.max(0, Math.trunc(besideWidth));
     effectiveWidth = Math.max(effectiveWidth, Math.min(baseWidth, room));
   };
 
@@ -448,7 +463,7 @@ export function selectAdaptiveReviewWidth(
     suspended = undefined; // the source changed, the lane's own CPU share rose, or the pressure ended
   }
   const band = cpuNoiseBand(cpuReadings, (shed?.atMs ?? observation.nowMs) - settleMs);
-  const roomNow = Math.trunc(policy.hostWorkerBudget) - Math.max(0, Math.trunc(localWorkers));
+  const roomNow = Math.trunc(policy.hostWorkerBudget) - Math.max(0, Math.trunc(besideWidth));
   if (shed && shed.effect === "pending" && shareKnown && readingNow !== undefined && observation.nowMs - shed.atMs >= settleMs) {
     if (shed.reading - readingNow > band) {
       shed.effect = "effective";
@@ -538,7 +553,7 @@ export function selectAdaptiveReviewWidth(
     healthySamples = 0;
     lastHealthySampleAtMs = undefined;
     reason = "review-latency-expanded";
-  } else if (localWorkers + effectiveWidth > policy.hostWorkerBudget) {
+  } else if (besideWidth + effectiveWidth > policy.hostWorkerBudget) {
     directPressure("host-worker-budget");
   } else {
     // W1-T2987 — THE TWO TELEMETRY SOURCES ARE SEPARATE, BECAUSE THEIR ABSENCES MEAN DIFFERENT
@@ -596,7 +611,7 @@ export function selectAdaptiveReviewWidth(
       healthySamples = 0;
       lastHealthySampleAtMs = undefined;
       reason = "backlog-not-sustained";
-    } else if (localWorkers + Math.min(maxWidth, effectiveWidth + 1) > policy.hostWorkerBudget) {
+    } else if (besideWidth + Math.min(maxWidth, effectiveWidth + 1) > policy.hostWorkerBudget) {
       restoreBase();
       healthySamples = 0;
       lastHealthySampleAtMs = undefined;
@@ -649,6 +664,7 @@ export function selectAdaptiveReviewWidth(
     maxWidth,
     activeWorkers: Math.max(0, Math.trunc(observation.activeWorkers)),
     localCpuWorkers: Math.max(0, Math.trunc(localWorkers)),
+    workersBesideWidth: Math.max(0, Math.trunc(besideWidth)),
     healthySamples,
     ...(finite(observation.memAvailableMib) ? { memAvailableMib: observation.memAvailableMib } : {}),
     ...(finite(observation.cpuPsiSomeAvg10Pct) ? { cpuPsiSomeAvg10Pct: observation.cpuPsiSomeAvg10Pct } : {}),
@@ -992,6 +1008,8 @@ export interface RuntimeReviewCapacityInput extends ReviewCapacityBounds {
   activeWorkers: number;
   /** W1-T2989 — active workers waiting on the model provider; the sweep passes reviewPhaseSplit's judge-phase count. */
   providerPhaseWorkers?: number;
+  /** W1-T17816 — review children in their CPU phases: active workers the returned width already holds a slot for. */
+  cpuPhaseReviewWorkers?: number;
   nowMs: number;
   ledgerLines: ReadonlyArray<Record<string, unknown>>;
   policy: ReviewCapacityPolicy;
@@ -1038,6 +1056,7 @@ export function selectRuntimeReviewWidth(input: RuntimeReviewCapacityInput): num
     queueDepth: input.queueDepth,
     activeWorkers: input.activeWorkers,
     ...(finite(input.providerPhaseWorkers) ? { providerPhaseWorkers: input.providerPhaseWorkers } : {}),
+    ...(finite(input.cpuPhaseReviewWorkers) ? { cpuPhaseReviewWorkers: input.cpuPhaseReviewWorkers } : {}),
     ...host,
     ...(weightShare !== undefined ? { cpuWeightShare: weightShare } : {}),
     ...((input.laneCpuBound ?? publishedLaneCpuBound()) !== undefined ? { laneCpuBound: input.laneCpuBound ?? publishedLaneCpuBound() } : {}),
@@ -1103,6 +1122,7 @@ export function selectRuntimeReviewWidth(input: RuntimeReviewCapacityInput): num
       max_width: result.decision.evidence.maxWidth,
       active_workers: result.decision.evidence.activeWorkers,
       local_cpu_workers: result.decision.evidence.localCpuWorkers,
+      workers_beside_width: result.decision.evidence.workersBesideWidth,
       healthy_samples: result.decision.evidence.healthySamples,
       mem_available_mib: result.decision.evidence.memAvailableMib ?? null,
       cpu_psi_some_avg10_pct: result.decision.evidence.cpuPsiSomeAvg10Pct ?? null,
