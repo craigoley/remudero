@@ -7,7 +7,7 @@ import { basename, join, relative } from "node:path";
 import { fixedClock, systemClock, type Clock } from "./clock.js";
 import { checkoutHeadStamp } from "./checkout-head.js";
 import { RULE_SUITE_NAME_RE } from "./ci-parity.js";
-import { ghIssueGatewayAsync, type Escalation } from "./escalate.js";
+import { escalationTaskId, ghIssueGatewayAsync, hostEscalationDestination, labelledIssuesRestArgs, NEEDS_HUMAN_LABEL, parseLabelledIssuesRest, type Escalation } from "./escalate.js";
 import type { GardenAction, GardenCheckout, GardenerDeps, GardenSpec } from "./gardener.js";
 import { prepareGardenTaskIds, gardenLedgerBucket, gardenUnitJournal, type GardenTaskIdMinter } from "./gardener.js";
 import { writeAtomic } from "./fs-race-safe.js";
@@ -1815,6 +1815,8 @@ export interface CiFrictionIssueComment {
 
 /** The escalation issues the release step updates. Calls throw (or reject) on a failed read or write. */
 export interface CiFrictionEscalationIssues {
+  /** The production gateway supplies lookup; older injected gateways retain their release behavior. */
+  findOpen?: (taskKey: string) => string | undefined | Promise<string | undefined>;
   /** Comments are in thread order (ascending comment ID in GitHub's REST response). */
   listComments: (issueUrl: string) => CiFrictionIssueComment[] | Promise<CiFrictionIssueComment[]>;
   comment?: (issueUrl: string, body: string) => void | Promise<void>;
@@ -1836,6 +1838,15 @@ export function ghCiFrictionEscalationIssues(exec: (args: string[]) => Promise<s
     return m;
   };
   return {
+    findOpen: async (taskKey) => {
+      const route = hostEscalationDestination();
+      if (route.outcome !== "named") throw new Error(`escalation issue repository is unavailable: ${route.reason}`);
+      const open = parseLabelledIssuesRest(await exec(labelledIssuesRestArgs(route.repository, NEEDS_HUMAN_LABEL, "open")));
+      const issue = open.find((issue) => escalationTaskId(issue.body) === taskKey);
+      if (issue === undefined) return undefined;
+      parts(issue.url);
+      return issue.url;
+    },
     listComments: async (url) => {
       const [, owner, repo, n] = parts(url);
       const out = await exec(["api", `repos/${owner}/${repo}/issues/${n}/comments?per_page=100`, "--paginate", "--jq",
@@ -1987,12 +1998,22 @@ export async function closeCiFrictionReleases(due: readonly CiFrictionDueRelease
   log: (step: string, extra?: Record<string, unknown>) => void, fresh?: () => Promise<unknown>): Promise<string[]> {
   const released: string[] = [];
   for (const d of due) {
-    if (d.issueUrl !== undefined) {
+    let issueUrl = d.issueUrl;
+    if (issueUrl === undefined && issues.findOpen) {
+      await fresh?.();
+      try {
+        issueUrl = await issues.findOpen(ciFrictionEscalationTaskKey(d.cause));
+      } catch (e) {
+        releaseKept(log, d, `looking up the escalation issue failed: ${String((e as Error)?.message ?? e)}`);
+        continue;
+      }
+    }
+    if (issueUrl !== undefined) {
       // W1-T14677: each issue's reads run on a token with time left, never the pass-start one.
       await fresh?.();
       let comments: CiFrictionIssueComment[];
       try {
-        comments = await issues.listComments(d.issueUrl);
+        comments = await issues.listComments(issueUrl);
       } catch (e) {
         // deliberate: an unread thread may hold a person's newer word, so the issue stays open this pass.
         releaseKept(log, d, `the issue's comments are unreadable: ${String((e as Error)?.message ?? e)}`);
@@ -2006,7 +2027,7 @@ export async function closeCiFrictionReleases(due: readonly CiFrictionDueRelease
         }
         const firstLine = operator.body.split(/[\r\n]/, 1)[0];
         try {
-          await issues.comment(d.issueUrl, `${RELEASE_ACKNOWLEDGEMENT}.\n\n> ${firstLine}\n\n` +
+          await issues.comment(issueUrl, `${RELEASE_ACKNOWLEDGEMENT}.\n\n> ${firstLine}\n\n` +
             `The cause has decayed below the top ${LADDER_DEPTH}. This page releases at the next pass unless you reply again.`);
         } catch (e) {
           // The issue stays open so a later pass can read the thread and try again.
@@ -2014,11 +2035,11 @@ export async function closeCiFrictionReleases(due: readonly CiFrictionDueRelease
           continue;
         }
         log("ci-friction.remedy_release_acknowledged", { cause: d.cause, origins: d.origins, rank: d.rank,
-          minutes: d.minutes, below_since: d.since, issue_url: d.issueUrl, citation: d.citation });
+          minutes: d.minutes, below_since: d.since, issue_url: issueUrl, citation: d.citation });
         continue;
       }
       try {
-        await issues.close(d.issueUrl, `Closed by the ci-friction gardener (W1-T13219): ${d.citation} The escalation's price has decayed, so the gardener ` +
+        await issues.close(issueUrl, `Closed by the ci-friction gardener (W1-T13219): ${d.citation} The escalation's price has decayed, so the gardener ` +
           `releases it; if the cause climbs back into the top ${LADDER_DEPTH}, it is drafted or escalated again like a new cause.`);
       } catch (e) {
         // deliberate: a failed close leaves the origin escalated, so the next pass tries again.
@@ -2027,7 +2048,8 @@ export async function closeCiFrictionReleases(due: readonly CiFrictionDueRelease
       }
     }
     log("ci-friction.remedy_released", { cause: d.cause, origins: d.origins, rank: d.rank, minutes: d.minutes, below_since: d.since,
-      issue_url: d.issueUrl ?? null, citation: d.citation, ...(d.issueUrl === undefined ? { reason: "no escalation row recorded an issue URL; nothing to close" } : {}) });
+      issue_url: issueUrl ?? null, citation: d.citation, ...(issueUrl === undefined ? { reason: issues.findOpen
+        ? "looked up the escalation task key; no open issue found" : "no escalation row recorded an issue URL; nothing to close" } : {}) });
     released.push(d.cause);
   }
   return released;
@@ -2554,6 +2576,8 @@ function draftCandidates(inv: CiFrictionInventory): CiFrictionGardenAction[] {
   ];
 }
 
+const ciFrictionEscalationTaskKey = (key: string): string => `ci-friction-${kebabSlug(key, 60)}`;
+
 /** The escalation a cause gets when the ladder runs out or its owner cannot be found. */
 export function ciFrictionEscalation(action: CiFrictionGardenAction): Escalation {
   const key = ciFrictionCauseKey(action.price.cause);
@@ -2561,7 +2585,7 @@ export function ciFrictionEscalation(action: CiFrictionGardenAction): Escalation
   const prior = action.decision.prior;
   return {
     class: "BLOCKED",
-    taskId: `ci-friction-${kebabSlug(key, 60)}`,
+    taskId: ciFrictionEscalationTaskKey(key),
     summary: `CI friction: ${key} keeps costing fix rounds and the gardener cannot remedy it alone`,
     detail: [
       `${key} cost ${action.price.minutes} PR minute(s) across ${action.price.rounds} round(s) on ${action.price.prs} pull request(s) (seven-day half-life).`,
