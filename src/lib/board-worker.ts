@@ -8,7 +8,7 @@ import { performance } from "node:perf_hooks";
 import { createBoardSnapshotCache, type BoardSnapshot, type BoardSnapshotCache, type BoardSnapshotSource, type BoardSnapshotState } from "./board.js";
 import { systemClock, type Clock } from "./clock.js";
 import { readInflightLock } from "./inflight-lock.js";
-import type { BoardDeps, GitHub } from "./status.js";
+import { indexProseNamedTaskIds, type BoardDeps, type GitHub, type PrRef } from "./status.js";
 import { planFilesIdentity, threadPlanPin, threadStrictPlan } from "./thread-plan.js";
 import { startWorker } from "./child-entry-argv.js";
 import { adoptBoardCatalogs, BOARD_CATALOG_WIRE_VERSION, createBoardCatalogParentBridge, createWorkerBoardCatalogClient,
@@ -26,6 +26,8 @@ const FACT_REPLY_BOUND_MS = 5_000;
 
 type WorkerInput = {
   catalogBridgeVersion?: number;
+  /** The parent answers {@link MERGED_ROWS_METHOD}; an older parent does not say so, and is asked for the whole list. */
+  sendsMergedRowChanges?: boolean;
   kind: typeof KIND;
   planPath: string;
   ledgerPath: string;
@@ -44,7 +46,64 @@ type ProjectionMessage =
   | { kind: "snapshot"; snapshot: BoardSnapshot; planIdentity: string }
   | { kind: "failure"; reason: string };
 
-function projectionGithub(input: WorkerInput): GitHub {
+const MERGED_ROWS_METHOD = "mergedRowChanges";
+
+/** The merged pull request list as one reply: whole when `base` is absent, otherwise the rows that differ from the list the thread holds as `base`. */
+export type MergedRowsReply = { version: number; base?: number; order?: Int32Array; changed: PrRef[] };
+
+function sameRow(a: PrRef, b: PrRef): boolean {
+  const left = a as unknown as Record<string, unknown>, right = b as unknown as Record<string, unknown>;
+  const keys = Object.keys(left);
+  return keys.length === Object.keys(right).length && keys.every((key) => left[key] === right[key]);
+}
+
+/**
+ * W1-T17872, the parent's half. Every projection copied the whole merged list, bodies included, to the thread. This keeps
+ * the rows it last sent and answers with only the ones that differ. The thread names the version it holds, so a reply
+ * it dropped after a timeout is followed by the whole list, never by changes to rows it does not have.
+ */
+export function createMergedRowsSender(read: () => readonly PrRef[] | null): (heldVersion: unknown) => MergedRowsReply | null {
+  let sent: { version: number; rows: readonly PrRef[]; byNumber: Map<number, PrRef> } | undefined;
+  let version = 0;
+  return (heldVersion) => {
+    const rows = read();
+    if (rows === null) return null;
+    const byNumber = new Map(rows.map((row) => [row.number, row]));
+    // Rows are matched by number, so a list that names one number twice is sent whole.
+    const base = sent?.version === heldVersion && byNumber.size === rows.length ? sent : undefined;
+    const changed = base ? rows.filter((row) => { const prior = base.byNumber.get(row.number); return !prior || !sameRow(prior, row); }) : [...rows];
+    const sameOrder = base !== undefined && base.rows.length === rows.length && rows.every((row, i) => base.rows[i]!.number === row.number);
+    if (base && sameOrder && changed.length === 0) return { version: base.version, base: base.version, changed };
+    sent = { version: ++version, rows, byNumber };
+    return { version, ...(base ? { base: base.version, order: Int32Array.from(rows, (row) => row.number) } : {}), changed };
+  };
+}
+
+/** W1-T17872, the thread's half: the list it holds, brought up to date by each reply. An unchanged list is the same array, so what was computed from it still holds. */
+export function createMergedRowsHolder(ask: (heldVersion: number | undefined) => MergedRowsReply | null): () => PrRef[] | null {
+  let held: { version: number; rows: PrRef[] } | undefined;
+  return () => {
+    const reply = ask(held?.version);
+    if (reply === null) return null;
+    if (reply.base === undefined) held = { version: reply.version, rows: reply.changed };
+    else if (!held || reply.base !== held.version) throw new Error("board merged rows: changes to a list this thread does not hold");
+    else if (reply.order) {
+      const byNumber = new Map(held.rows.map((row) => [row.number, row]));
+      for (const row of reply.changed) byNumber.set(row.number, row);
+      held = { version: reply.version, rows: Array.from(reply.order, (number) => byNumber.get(number)!) };
+    }
+    return held.rows;
+  };
+}
+
+/** The prose index of a merged list, held for as long as the list is the same array. The parent's own index is keyed by the parent's array, which a copy sent to it can never match. */
+export function holdProseIndex(): NonNullable<GitHub["mergedProseIndex"]> {
+  let held: { rows: readonly PrRef[]; index: ReturnType<typeof indexProseNamedTaskIds> } | undefined;
+  return (rows) => (held?.rows === rows ? held : (held = { rows, index: indexProseNamedTaskIds(rows) })).index;
+}
+
+/** Also built in-process by a test: worker coverage is not collected in its parent. */
+export function projectionGithub(input: WorkerInput): GitHub {
   const signal = new Int32Array(input.signal);
   let nextId = 0;
   const call = (method: string, args: unknown[] = []): unknown => {
@@ -74,10 +133,13 @@ function projectionGithub(input: WorkerInput): GitHub {
       facade[method] = () => call("beginMergedTrailerLookup")
         ? (taskId: string) => call("lookupMergedTrailer", [taskId])
         : null;
+    } else if (method === "listMergedHeadBranches" && input.sendsMergedRowChanges) {
+      facade[method] = createMergedRowsHolder((heldVersion) => call(MERGED_ROWS_METHOD, [heldVersion]) as MergedRowsReply | null);
     } else {
       facade[method] = (...args: unknown[]) => call(method, args);
     }
   }
+  facade.mergedProseIndex = holdProseIndex() as (...args: unknown[]) => unknown;
   return facade as unknown as GitHub;
 }
 
@@ -217,6 +279,7 @@ export function createBoardProjectionWorker(
       const data: WorkerInput = {
         kind: KIND,
         catalogBridgeVersion: BOARD_CATALOG_WIRE_VERSION,
+        sendsMergedRowChanges: true,
         ...input,
         methods: Object.entries(github).filter(([, value]) => typeof value === "function").map(([name]) => name),
         replyPort: port2,
@@ -236,6 +299,7 @@ export function createBoardProjectionWorker(
       }
       const wake = new Int32Array(signal);
       const spawned = thread;
+      const mergedRowChanges = createMergedRowsSender(() => github.listMergedHeadBranches!());
       catalogBridge = createBoardCatalogParentBridge([dirname(input.ledgerPath)], reply => {
         if (!stopped && thread === spawned) spawned.postMessage(reply);
       }, clock);
@@ -249,6 +313,7 @@ export function createBoardProjectionWorker(
               ? (mergedLookup = github.mergedTrailerLookup?.() ?? null, mergedLookup !== null)
               : message.method === "lookupMergedTrailer"
                 ? mergedLookup?.(String(message.args[0])) ?? null
+                : message.method === MERGED_ROWS_METHOD ? mergedRowChanges(message.args[0])
                 : (github[message.method as keyof GitHub] as (...args: unknown[]) => unknown).apply(github, message.args);
             reply = { id: message.id, ok: true, value };
           } catch (error) {
