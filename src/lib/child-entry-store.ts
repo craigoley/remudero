@@ -8,7 +8,7 @@
 // scripts/build-child-entries.mjs's own childEntryIsCurrent, never by a second guard here.
 import { execFileRouted } from "./spawn-helper.js";
 import {
-  constants, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, utimesSync,
+  constants, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statfsSync, statSync, utimesSync,
 } from "node:fs";
 import { createRequire } from "node:module";
 import { homedir, hostname } from "node:os";
@@ -35,8 +35,33 @@ const SHA256_HEX = /^[0-9a-f]{64}$/;
 const BUILD_SCRIPT = join("scripts", "build-child-entries.mjs");
 /** Reflink when the filesystem can, an ordinary copy when it cannot; never onto an existing file. Never a hardlink. */
 export const MATERIALIZE_COPY_MODE = constants.COPYFILE_FICLONE | constants.COPYFILE_EXCL;
-/** Retention window: a stored hash no main revision of the last day and no live worktree uses is dropped. */
-export const STORE_IDLE_MS = 24 * 60 * 60 * 1000;
+/**
+ * Retention window: a stored hash nothing used for this long, and no live worktree runs, is dropped. A build is about
+ * 105 MB and each instance stores its own, so a day of merges held 20.7 GiB on the host on 2026-12-22, when the window
+ * was 24 hours. A dropped build costs one rebuild if its revision is asked for again.
+ */
+export const STORE_IDLE_MS = 3 * 60 * 60 * 1000;
+/**
+ * The shorter windows while the store's disk is short: below each free share, the window beside it. A burst of merges
+ * fills the store with builds minutes old, so the last step is minutes too. The engine a build is made for copies it
+ * within a minute or so.
+ */
+export const STORE_SHORT_DISK_IDLE: readonly { freeBelow: number; idleMs: number }[] = [
+  { freeBelow: 0.05, idleMs: 15 * 60 * 1000 },
+  { freeBelow: 0.2, idleMs: 60 * 60 * 1000 },
+];
+
+/** The free share, 0 to 1, of the disk that holds `path`. */
+export type FreeShare = (path: string) => number;
+const freeShare: FreeShare = (path) => {
+  const { bavail, blocks } = statfsSync(path);
+  return bavail / blocks;
+};
+/** The retention window for the store at `storeRoot` now. A share that is not a number (a disk of no blocks) is not short. */
+export function storeIdleMs(storeRoot: string, free: FreeShare = freeShare): number {
+  const share = free(storeRoot);
+  return STORE_SHORT_DISK_IDLE.find(({ freeBelow }) => share < freeBelow)?.idleMs ?? STORE_IDLE_MS;
+}
 
 const errorText = (err: unknown): string => String((err as NodeJS.ErrnoException)?.code ?? (err as Error)?.message ?? err).slice(0, 120);
 
@@ -215,6 +240,8 @@ export interface BuildIntoStoreOptions {
   /** Seam for the child process; the default spawns plain node on the tree's own build script. */
   runScript?: RunBuildScript;
   clock?: Clock;
+  /** Seam for the free share of the store's disk, which sets the retention window. */
+  freeShare?: FreeShare;
 }
 
 /**
@@ -316,9 +343,10 @@ function publishStored(script: BuildScript, temp: string, stored: string, treeRo
 function prune(opts: BuildIntoStoreOptions, log: StoreLog): void {
   try {
     const bytes = { removed: 0 };
-    const removed = pruneChildEntryStore(opts.storeRoot, { liveTrees: opts.liveTrees?.() ?? [], now: (opts.clock ?? systemClock).now(), bytes });
+    const idleMs = storeIdleMs(opts.storeRoot, opts.freeShare);
+    const removed = pruneChildEntryStore(opts.storeRoot, { liveTrees: opts.liveTrees?.() ?? [], now: (opts.clock ?? systemClock).now(), idleMs, bytes });
     // The bytes are named when any were counted; a pass that removed only empty leftovers keeps its old shape.
-    if (removed.length) log("child_entry.store_pruned", { removed, ...(bytes.removed > 0 ? { bytes: bytes.removed } : {}) });
+    if (removed.length) log("child_entry.store_pruned", { removed, idle_ms: idleMs, ...(bytes.removed > 0 ? { bytes: bytes.removed } : {}) });
   } catch (err) {
     log("child_entry.store_prune_failed", { reason: errorText(err) });
   }
@@ -406,7 +434,7 @@ function liveTreeHash(tree: string): string | undefined {
 }
 
 /**
- * Drop each stored hash that no main revision of the last day and no live worktree uses: its directory's mtime
+ * Drop each stored hash that nothing used within the window and no live worktree runs: its directory's mtime
  * is refreshed whenever the daemon confirms it for main (`built`/`present`) or a tree materializes it, so a stale
  * mtime means no main revision of the window holds it. Never a fixed count. Abandoned build and staging leftovers
  * older than the window go too. Returns the names removed.

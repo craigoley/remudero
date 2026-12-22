@@ -863,7 +863,7 @@ export function daemonFreshnessFromService(svc: ServiceFreshness) {
 }
 
 export type ReviewerCodeFreshness =
-  | ({ status: "fresh"; codeSha: string; originMainSha: string; advance: "none" | "immaterial" } & RecentFetchMark)
+  | ({ status: "fresh"; codeSha: string; originMainSha: string; advance: "none" | "immaterial" | "kept-pass" } & RecentFetchMark)
   | ({ status: "stale"; codeSha: string; originMainSha: string; changedPaths?: string[]; diffUnreadable?: string } & RecentFetchMark)
   | { status: "unreadable"; reason: string; hostGap?: "cwd-missing" };
 
@@ -1010,6 +1010,13 @@ function reviewerCodeAnswerWithoutGit(codeSha: unknown, originMainSha: string): 
   if (!isFullReviewerCodeSha(originMainSha)) return { status: "unreadable", reason: "origin/main is unresolved" };
   if (codeSha === originMainSha) return { status: "fresh", codeSha, originMainSha, advance: "none" };
   return undefined;
+}
+
+/** W1-T17884: a delivered pass stands until the pull request's own code changes, so a later reviewer-code change never
+ *  withdraws it. It keeps naming the code that judged it. A failure, or code that cannot be read, keeps today's answer. */
+export function keptPassReviewerCode(state: unknown, code: ReviewerCodeFreshness): ReviewerCodeFreshness {
+  return state === "success" && code.status === "stale"
+    ? { status: "fresh", codeSha: code.codeSha, originMainSha: code.originMainSha, advance: "kept-pass" } : code;
 }
 
 /** W1-T11847: judges recorded reviewer-code shas against one main reading per judge, one result per sha. */

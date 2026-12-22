@@ -25,6 +25,37 @@ const callsPath = "data/model-call-reliability.json";
 const mergePath = "data/model-task-merge-rate.json";
 const json = (value: unknown) => JSON.stringify(value, null, 2) + "\n";
 
+const scriptDerivation = "scripts/derive-model-call-reliability.mjs over state/benchmark-cohort-index.json: the last good snapshot's cohorts "
+  + "summed by model; rows with fewer than 100 calls withheld; a failed count of 1 to 9 published as null, with the assignment and served "
+  + "counts beside it; a row the site's reader refuses withheld; USD rounded to cents.";
+const callsReader = "lib/model-call-reliability.ts";
+// A short copy of the site's scripts/derive-model-call-reliability.mjs (PORTAL-T100), which owns the publication rules.
+const siteCallsScript = `import { createHash } from "node:crypto";
+import { readFileSync, writeFileSync } from "node:fs";
+import { parseModelCallReliability } from ${JSON.stringify(["..", callsReader].join("/"))};
+const [path, at, out] = process.argv.slice(2);
+const text = readFileSync(path, "utf8"), { lastGood } = JSON.parse(text), sums = new Map();
+for (const c of lastGood.cohorts) {
+  const row = sums.get(c.dimensions.model) ?? { modelId: c.dimensions.model, assignments: 0, callsOk: 0, callsFailed: 0, apiCostUsd: 0, subscriptionNotionalUsd: 0, servedObserved: 0 };
+  row.assignments += c.assignments; row.callsOk += c.workerCallSuccess; row.callsFailed += c.workerCallFailure;
+  row.apiCostUsd = Math.round((row.apiCostUsd + c.apiCostUsd) * 100) / 100; row.servedObserved += c.servedModelObserved;
+  sums.set(row.modelId, row);
+}
+const fits = (row) => row.callsOk + row.callsFailed <= row.assignments && row.servedObserved <= row.assignments;
+const fewest = (row) => row.callsOk + (row.callsFailed ?? 1);
+const days = lastGood.cohorts.map(c => c.dimensions.day).sort();
+const file = { asOf: lastGood.asOf, firstDay: days[0], lastDay: days.at(-1), sourceSha256: createHash("sha256").update(text).digest("hex"),
+  derivation: ${JSON.stringify(scriptDerivation)}, consent: { by: "owner", at } };
+const rows = [], leftOut = [];
+for (const row of [...sums.values()].map(row => fits(row) && row.callsFailed > 0 && row.callsFailed < 10 ? { ...row, assignments: null, callsFailed: null, servedObserved: null } : row)
+  .sort((a, b) => fewest(b) - fewest(a) || (a.modelId < b.modelId ? -1 : 1))) {
+  if (fewest(row) >= 100 && parseModelCallReliability({ ...file, rows: [row] })) rows.push(row);
+  else leftOut.push({ modelId: row.modelId });
+}
+if (rows.length === 0) throw new Error("the reader refuses the file");
+writeFileSync(out, JSON.stringify({ ...file, rows }));
+console.log(JSON.stringify({ leftOut }));`;
+
 function fixture(t: TestContext) {
   const root = mkdtempSync(join(tmpdir(), "rmd-weekly-site-test-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -286,6 +317,22 @@ test("W1-T17697 criterion 5: the weekly update leaves out a withheld model and r
   assert.deepEqual(f.state.files.map(file => file.path), [fleetPath, callsPath], "the file that names the model is never written");
 });
 
+const cohortOf = (model: string, assignments: number, ok: number, failed: number, served = 0) => ({ dimensions: { model, day: "2026-12-20" }, assignments,
+  workerCallSuccess: ok, workerCallFailure: failed, servedModelObserved: served, apiCostUsd: 0, subscriptionNotionalUsd: 0 });
+const cohorts = (f: ReturnType<typeof fixture>, list: ReturnType<typeof cohortOf>[]) =>
+  writeFileSync(join(f.input.ledgers.core, "benchmark-cohort-index.json"), json({ lastGood: { asOf: now, cohorts: list } }));
+// The site's row rules after PORTAL-T100: a null failed count stands for 1 to 9 and hides its neighbours; an exact one is refused.
+const siteThatHidesSmallCounts = `export const parseModelCallReliability = (v) => v.rows.every(row => row.callsFailed === null
+  ? row.assignments === null && row.servedObserved === null
+  : row.callsOk + row.callsFailed <= row.assignments && row.servedObserved <= row.assignments
+    && (row.callsFailed === 0 || row.callsFailed >= 10)) ? v : null;`;
+
+/** A site checkout that already has PORTAL-T100: its own script, and a reader that takes a hidden count. */
+const withSiteScript = (f: ReturnType<typeof fixture>) => {
+  f.script("scripts/derive-model-call-reliability.mjs", siteCallsScript);
+  f.script("lib/model-call-reliability.ts", siteThatHidesSmallCounts);
+};
+
 test("W1-T17709 criterion 1: one file the site refuses never holds back the other weekly files, and the refresh row says why", async (t) => {
   const f = fixture(t);
   f.write(callsPath, { derivation: callsDerivation });
@@ -320,6 +367,61 @@ test("W1-T17709 criterion 2: a row the site refuses is left out by itself, with 
   for (const item of f.state.files) writeFileSync(join(f.main, item.path), item.content);
   f.state.open = false;
   assert.deepEqual(await runSiteAggregateRefresh(f.input, f.deps), { state: "unchanged", week, reason: "no-changes" });
+});
+
+test("W1-T17742 criterion 1: a model with 1 to 9 failed calls is published with that count hidden", async (t) => {
+  const f = fixture(t);
+  withSiteScript(f);
+  cohorts(f, [cohortOf("few-failures", 300, 200, 4, 180), cohortOf("good", 400, 300, 20, 300)]);
+  const outcome = await runSiteAggregateRefresh(f.input, f.deps);
+  assert.equal(outcome.state, "staged", JSON.stringify(outcome));
+  const calls = JSON.parse(f.state.files.find(file => file.path === callsPath)!.content);
+  assert.deepEqual(calls.rows.map((row: { modelId: string }) => row.modelId), ["good", "few-failures"]);
+  assert.deepEqual(calls.rows[1], { modelId: "few-failures", assignments: null, callsOk: 200, callsFailed: null, apiCostUsd: 0, subscriptionNotionalUsd: 0, servedObserved: null });
+  assert.equal(calls.rows[0].callsFailed, 20, "a count of 10 or more stays exact");
+  assert.equal(outcome.state === "staged" && outcome.withheldRows, undefined);
+  assert.equal(calls.derivation, scriptDerivation);
+  // Next week's pass reads the file the script wrote.
+  for (const item of f.state.files) writeFileSync(join(f.main, item.path), item.content);
+  f.state.open = false;
+  assert.deepEqual(await runSiteAggregateRefresh(f.input, f.deps), { state: "unchanged", week, reason: "no-changes" });
+});
+
+test("W1-T17742 criterion 2: the public rows are the same bytes whatever the hidden count is", async (t) => {
+  const published = new Set<string>();
+  for (const failed of [1, 5, 9]) {
+    const f = fixture(t);
+    withSiteScript(f);
+    // "near" holds 205 calls: a true-count order would move it above or below the hidden row as the count changes.
+    cohorts(f, [cohortOf("near", 300, 190, 15), cohortOf("few-failures", 200 + failed, 200, failed, 200)]);
+    const outcome = await runSiteAggregateRefresh(f.input, f.deps);
+    assert.equal(outcome.state, "staged", JSON.stringify(outcome));
+    published.add(JSON.stringify(JSON.parse(f.state.files.find(file => file.path === callsPath)!.content).rows));
+  }
+  assert.equal(published.size, 1, [...published].join("\n"));
+});
+
+test("W1-T17742 criterion 3: a row whose counts contradict each other is still refused as a data fault", async (t) => {
+  const f = fixture(t);
+  withSiteScript(f);
+  cohorts(f, [cohortOf("good", 400, 300, 20), cohortOf("over", 150, 148, 5), cohortOf("served-over", 140, 120, 5, 141), cohortOf("small", 60, 50, 2)]);
+  const outcome = await runSiteAggregateRefresh(f.input, f.deps);
+  assert.deepEqual(outcome.state === "staged" && outcome.withheldRows, ["over: 153 calls exceed 150 assignments",
+    "served-over: 141 served calls exceed 140 assignments"].map(line => `model-call-reliability: ${line}`), "a model under the 100-call floor is routine and is not listed");
+});
+
+test("the site script never sees a withheld model, and a script that changes the consent stamp is refused", async (t) => {
+  const f = fixture(t);
+  withSiteScript(f);
+  f.othersCurrent();
+  cohorts(f, [cohortOf("good", 400, 300, 20), cohortOf("preview-x", 400, 300, 20)]);
+  const kept = await runSiteAggregateRefresh(f.input, { ...f.deps, withheld: (text) => namesWithheldModel(text, [withheldModelDigest("preview-x")]) });
+  assert.equal(kept.state, "staged", JSON.stringify(kept));
+  assert.ok(!f.state.files[0]!.content.includes("preview-x"));
+  f.state.open = false;
+  f.script("scripts/derive-model-call-reliability.mjs", siteCallsScript.replace('by: "owner", at', 'by: "owner", at: "2026-12-21T00:00:00.000Z"'));
+  const changed = await runSiteAggregateRefresh(f.input, f.deps);
+  assert.match(JSON.stringify(changed), /derivation changed the published consent/);
 });
 
 test("the production site runner and site-token read report a missing write grant and a refusing parser", async (t) => {
