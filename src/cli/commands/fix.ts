@@ -3371,7 +3371,7 @@ export async function worktreeContentTree(worktree: string, say: (line: string) 
  *  main moves that merge base, so a finding read before it may already be answered. A finding that quotes no path, a record
  *  that declares no files, an absent one and an unreadable one leave it standing. */
 function scopeFindingAnswered(reason: string, scope: OpsMergeBaseScope): boolean {
-  if (!reason.startsWith(`${SCOPE_EXCEEDED_GATE_REFUSAL}:`) || scope.outcome !== "found" || !scope.files?.length) return false;
+  if (!reason.startsWith(`${SCOPE_EXCEEDED_GATE_REFUSAL}:`) || scope.outcome !== "found" || scope.files === undefined) return false;
   const paths = mergeBaseScopeQuotedPaths(reason);
   return paths.length > 0 && paths.every((path) => scope.files!.includes(path));
 }
