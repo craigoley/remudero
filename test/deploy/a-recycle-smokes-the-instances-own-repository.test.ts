@@ -7,6 +7,7 @@ import { test, type TestContext } from "node:test";
 
 import type { Config } from "#src/lib/config.js";
 import { INSTANCE_REPO_CONTRACTS, instanceRepoSmokeMain } from "#src/lib/instance-repo-smoke.js";
+import { loadPlan, resetCodeCatalogRootForTests } from "#src/lib/plan.js";
 import { ghShim } from "#test/helpers/gh-shim.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
@@ -175,4 +176,26 @@ test("W1-T17898 invariant: the worker smoke still refuses as before", (t) => {
   assert.match(r.output, /The fleet was not paused\./);
   assert.equal(r.repoSmokes.length, 0, "a refused image is not checked further");
   assert.equal(r.replaced, false);
+});
+
+test("W1-T17898 criterion 5: an image copy with no .git still resolves a core dependency that a product's plan names, and nothing else", (t) => {
+  const root = tmp(t);
+  const app = join(root, "app");
+  mkdirSync(join(app, "plan"), { recursive: true });
+  const task = (id: string, repo: string, deps: string) => `- id: ${id}\n  title: "A small task"\n  repo: ${repo}\n  type: implement\n  verify: auto\n  status: queued\n  attempts: 0\n  depends_on: [${deps}]\n`;
+  writeFileSync(join(app, "plan", "tasks.yaml"), task("W1-T1", "remudero", ""));
+  const dir = checkout(t, root, { plan: task("W1-T2", "remudero", "W1-T1") });
+  const read = () => loadPlan(join(dir, "plan", "tasks.yaml")).byId.get("W1-T2")?.depends_on;
+  resetCodeCatalogRootForTests(app);
+  t.after(() => resetCodeCatalogRootForTests());
+  assert.throws(read, /depends_on unknown task 'W1-T1'/, "a copy that names no package is no known repository");
+  writeFileSync(join(app, "package.json"), "{}");
+  assert.throws(read, /depends_on unknown task 'W1-T1'/);
+  writeFileSync(join(app, "package.json"), JSON.stringify({ name: "remudero" }));
+  assert.deepEqual(read(), ["W1-T1"]);
+  assert.equal(smoke(root, dir, { lint: LINT_STUB }).code, 0);
+  writeFileSync(join(dir, "plan", "tasks.yaml"), task("W1-T2", "remudero", "W1-T999"));
+  assert.throws(read, /depends_on unknown task 'W1-T999'/, "an id that neither plan holds is still refused");
+  writeFileSync(join(dir, "plan", "tasks.yaml"), task("W1-T2", "product", "W1-T1"));
+  assert.throws(read, /depends_on unknown task 'W1-T1'/, "the product's own task resolves in its own plan only");
 });
