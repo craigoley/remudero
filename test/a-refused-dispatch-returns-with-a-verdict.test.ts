@@ -241,7 +241,7 @@ test("W1-T4708: the refused-run verdicts leave the re-offer latch and the dispat
       block("e", at(40));
       const opts = { nowMs: baseMs + 86_400_000 };
       return {
-        latch: latestIndependentFailureBlock(rows, TASK_ID, undefined, baseMs + 86_400_000),
+        latch: latestIndependentFailureBlock(rows, TASK_ID, undefined, baseMs + 8 * 3_600_000), // inside the doubled wait (W1-T17771)
         streak: dispatchesWithoutNewOwnedPr(rows, TASK_ID, undefined, opts),
         tripped: isDispatchBreakerTripped(rows, TASK_ID, 2, undefined, opts),
       };
