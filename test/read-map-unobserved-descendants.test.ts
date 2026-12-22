@@ -6,7 +6,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {test} from 'node:test';
 import {promisify} from 'node:util';
-import {buildReadMap,readMapProblem,selectAffectedSuites} from '#src/lib/affected-suites.js';
+import {buildReadMap,readMapPathProblem,selectAffectedSuites} from '#src/lib/affected-suites.js';
 import {installReadMap,installReadMapFromEnv} from '#test/setup/read-map.js';
 
 const suite='test/descendant-fixture.test.ts';
@@ -18,7 +18,7 @@ test('unobserved descendant reads force UNKNOWN and full-run fallback rather tha
   assert.equal(execFileSync(process.execPath,args(root),{encoding:'utf8',env:{PATH:process.env.PATH}}),'owned child bytes');
   const record=map.recorder.snapshot();assert.equal(record.unknownDescriptors,true);assert(!record.reads.includes('child-only.json'),'the parent did not observe this child read');
   const readMap={map:buildReadMap([record],{sha:'a'.repeat(40)}),drift:{distance:0,changedSinceMap:[]}};
-  assert.match(readMapProblem(readMap)!,/coverage is incomplete/);
+  assert.match(readMapPathProblem(readMap.map,'child-only.json')!,/coverage is incomplete/);
   assert.equal(selectAffectedSuites(['child-only.json'],{files:new Map([[suite,'export {};']]),pathReaders:[],readMap}).fullRun,true);
  }finally{map.restore();assert.equal(child.execFileSync,original);rmSync(root,{recursive:true});}
 });
