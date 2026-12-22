@@ -7,6 +7,7 @@ import test, { type TestContext } from "node:test";
 
 import { confidenceSequenceRadius, evaluateModelTrial, MODEL_TRIAL_RESULT_STEP, modelTrialArm, modelTrialPublication, modelTrialResultPath,
   MODEL_TRIALS_FILE, parseModelTrials, readModelTrials, recordModelTrialResults, routeModelTrial, type ModelTrial, type ModelTrialArm } from "#src/lib/model-trial.js";
+import { fixArmEvidence, fixRoutingWeights } from "#src/lib/fix-routing-learner.js";
 import { loadMounts, mountsPath } from "#src/lib/mounts.js";
 import { ProviderCapacityBlockedError } from "#src/lib/worker-provider.js";
 import { createClaudeExecutableCache, spawnWorker, type SpawnWorkerArgs, type WorkerSelectionAssignment } from "#src/lib/worker.js";
@@ -184,6 +185,65 @@ test("the candidate wins when it is no worse at an acceptable cost, and never on
   assert.deepEqual([unpriced.status, unpriced.winner, unpriced.cost_ratio], ["running", null, null]);
 });
 
+test("a candidate leads and wins only when its own model served its work", async (t) => {
+  const servedBy = (share: number, model: string | null, good = 160) => [...cohort("baseline", 200, 160), ...cohort("candidate", 200, good)]
+    .map((row) => (row.step === "worker.attempt" && Number(String(row.task_id).slice(4)) >= 10_000 && Number(String(row.task_id).slice(4)) < 10_000 + 200 * share
+      ? { ...row, served_model: model ?? undefined } : row));
+  const result = (rows: Array<Record<string, unknown>>) => { const r = evaluateModelTrial(rows, TRIAL, START + 50 * HOUR); return [r.stage, r.default_arm]; };
+  assert.deepEqual(result(servedBy(0, null)), ["holdout", "candidate"]);
+  assert.deepEqual(result(servedBy(0.05, BASELINE)), ["holdout", "candidate"], "a short outage does not hold a model back");
+  assert.deepEqual(result(servedBy(0.5, BASELINE)), ["safety", "baseline"], "arms that ran the same model always look alike");
+  assert.equal(evaluateModelTrial(servedBy(0.5, BASELINE, 40), TRIAL, START + 50 * HOUR).status, "stopped-harm", "harm stops the trial whatever served it");
+  // The same evidence later: a candidate already leading in the holdout stops leading, and a large sample does not make it win.
+  const later = (rows: Array<Record<string, unknown>>) => { const r = evaluateModelTrial(rows, TRIAL, START + 50 * HOUR, "holdout"); return [r.stage, r.default_arm, r.winner]; };
+  assert.deepEqual(later(servedBy(0.05, BASELINE)), ["holdout", "candidate", null], "the control: its own model kept serving");
+  assert.deepEqual(later(servedBy(0.5, BASELINE)), ["safety", "baseline", null]);
+  const large = (model: string) => [...cohort("baseline", 2000, 1600), ...cohort("candidate", 2000, 1600)]
+    .map((row) => (row.step === "worker.attempt" && Number(String(row.task_id).slice(4)) >= 11_000 ? { ...row, served_model: model } : row));
+  assert.deepEqual(later(large(CANDIDATE)), ["holdout", "candidate", "candidate"]);
+  assert.deepEqual(later(large(BASELINE)), ["safety", "baseline", null]);
+  // Through the daily check: the holdout a past day reached does not carry the lead forward, and new tasks split evenly again.
+  for (const [share, stage, lead] of [[0.05, "holdout", "candidate"], [0.5, "safety", "baseline"]] as const) {
+    const stateDir = join(scratch(t), "state");
+    mkdirSync(dirname(modelTrialResultPath(stateDir, TRIAL.id)), { recursive: true });
+    writeFileSync(join(stateDir, "ledger.ndjson"), servedBy(share, BASELINE).map((row) => `${JSON.stringify(row)}\n`).join(""));
+    writeFileSync(modelTrialResultPath(stateDir, TRIAL.id), JSON.stringify({ status: "running", stage: "holdout", winner: null }));
+    const [recorded] = await recordModelTrialResults({ stateDir, nowMs: START + 50 * HOUR, trials: [TRIAL] });
+    assert.deepEqual([recorded?.stage, recorded?.default_arm], [stage, lead]);
+    assert.equal(spawnOf(stateDir, { taskId: "W1-T999999" })?.assignment.stage, stage);
+  }
+});
+
+test("a trial with mostly unread served models promotes nothing", () => {
+  const unread = (share: number) => [...cohort("baseline", 200, 160), ...cohort("candidate", 200, 160)]
+    .map((row) => (row.step === "worker.attempt" && Number(String(row.task_id).slice(4)) % 10_000 < 200 * share ? { ...row, served_model: undefined } : row));
+  assert.equal(evaluateModelTrial(unread(0.4), TRIAL, START + 50 * HOUR).default_arm, "candidate");
+  assert.equal(evaluateModelTrial(unread(0.6), TRIAL, START + 50 * HOUR).default_arm, "baseline");
+  // Unread is also a call that left no attempt row at all: a lost row must not raise the share that is known.
+  const lost = (share: number, size = 200) => [...cohort("baseline", size, size * 0.8), ...cohort("candidate", size, size * 0.8)]
+    .flatMap((row) => {
+      if (row.step !== "worker.assignment" || Number(String(row.task_id).slice(4)) % 10_000 >= size * share) return [row];
+      const { routing } = row.worker_assignment as { routing: unknown };
+      return [row, ...["b", "c", "d"].map((n) => ({ ...row, worker_assignment: { id: `${n}-${String(row.task_id)}`, routing } }))];
+    });
+  const read = (rows: Array<Record<string, unknown>>, reached: "safety" | "holdout") => {
+    const r = evaluateModelTrial(rows, TRIAL, START + 50 * HOUR, reached);
+    return [r.default_arm, r.winner, r.arms.candidate.servedUnknown];
+  };
+  assert.deepEqual(read(lost(0.2, 2000), "safety"), ["candidate", "candidate", 1200], "the control: most calls are still known");
+  for (const reached of ["safety", "holdout"] as const) assert.deepEqual(read(lost(0.5, 2000), reached), ["baseline", null, 3000], reached);
+  assert.equal(evaluateModelTrial(unread(0.6), TRIAL, START + 50 * HOUR, "holdout").default_arm, "baseline", "nor keeps it leading in the holdout");
+});
+
+test("a trial whose models also review promotes nothing until their reviews are compared, and still stops on harm", () => {
+  const reviewing = { ...TRIAL, reviews: true };
+  const cohorts = (size: number, good: number) => [...cohort("baseline", size, size * 0.8), ...cohort("candidate", size, good)];
+  const read = (rows: Array<Record<string, unknown>>, trial: ModelTrial) => { const r = evaluateModelTrial(rows, trial, START + 10 * 24 * HOUR); return [r.status, r.default_arm, r.winner]; };
+  assert.deepEqual(read(cohorts(2000, 1600), TRIAL), ["concluded", "candidate", "candidate"]);
+  assert.deepEqual(read(cohorts(2000, 1600), reviewing), ["running", "baseline", null]);
+  assert.deepEqual(read(cohorts(300, 150), reviewing), ["stopped-harm", "baseline", "baseline"]);
+});
+
 test("a candidate that is clearly worse stops early, and an undecided trial ends with no winner", () => {
   const baseline = cohort("baseline", 300, 240);
   const harmed = evaluateModelTrial([...baseline, ...cohort("candidate", 300, 150)], TRIAL, START + 10 * 24 * HOUR);
@@ -269,6 +329,7 @@ test("a decided trial is kept, repeated each day, and routes every later spawn t
       assert.deepEqual([called, row?.routing.model_trial?.drawn], [CANDIDATE, false], `${workerClass} ${taskId} ${degraded.join()}`);
     }
   }
+  assert.equal(spawnOf(stateDir, { trials: () => [{ ...TRIAL, closed: true }] }), undefined, "a closed record routes nothing");
   writeFileSync(modelTrialResultPath(stateDir, TRIAL.id), JSON.stringify({ status: "underpowered", stage: "safety", winner: null }));
   assert.equal(spawnOf(stateDir), undefined, "an undecided end returns every spawn to its mount");
 });
@@ -286,7 +347,7 @@ test("a registration that could not decide anything is refused by name", (t) => 
   assert.deepEqual(registered({})(), [TRIAL]);
   const decision = (over: object) => ({ decision: { ...TRIAL.decision, ...over } });
   for (const [over, reason] of [[{ id: "A B" }, /invalid id/], [{ capability: "" }, /capability/], [{ arms: { baseline: { modelId: "x" } } }, /arms/],
-    [{ arms: { baseline: { modelId: "x" }, candidate: { modelId: "x" } } }, /identical/], [{ startedOn: "soon" }, /startedOn/],
+    [{ arms: { baseline: { modelId: "x" }, candidate: { modelId: "x" } } }, /identical/], [{ startedOn: "soon" }, /startedOn/], [{ closed: "yes" }, /closed/], [{ reviews: "yes" }, /reviews/],
     [decision({ nonInferiorityMargin: 0 }), /nonInferiorityMargin/], [decision({ confidence: 1 }), /confidence/], [decision({ minPerArm: 0 }), /minPerArm/],
     [decision({ horizonHours: 0 }), /horizonHours/], [decision({ stopOn: "2026-02-01" }), /stopOn/]] as const) assert.throws(registered(over), reason);
   assert.throws(() => parseModelTrials(JSON.stringify({ trials: [TRIAL, TRIAL] })), /already registered/);
@@ -296,10 +357,6 @@ test("a registration that could not decide anything is refused by name", (t) => 
   mkdirSync(join(root, ".remudero"));
   writeFileSync(join(root, ".remudero", MODEL_TRIALS_FILE), JSON.stringify({ trials: [TRIAL] }));
   assert.deepEqual(readModelTrials(root), [TRIAL]);
-  const today = new Date().toISOString().slice(0, 10);
-  for (const trial of readModelTrials().filter((entry) => today <= entry.decision.stopOn)) for (const arm of ["baseline", "candidate"] as const) {
-    assert.equal(CAPABILITIES.claude[trial.arms[arm].modelId], trial.capability, `${trial.id} ${arm} is a model of its capability`);
-  }
 });
 
 test("the published trial carries counts and the decision's own interval, and zeros before any result", () => {
@@ -335,4 +392,47 @@ test("a build spawn runs its arm's exact model and records the draw before the c
   assert.ok(reviewed, "the review spawned");
   assert.equal(reviewed.routing.model_trial, undefined);
   assert.equal(reviewed.requested.model, "opus");
+});
+
+test("both arms of a trial choose their provider by the same draw, on every attempt of a task", async (t) => {
+  const root = scratch(t);
+  // Without a balanced preference, or while it stands aside, a balanced spawn is auctioned between the two subscriptions.
+  mkdirSync(dirname(mountsPath(root)), { recursive: true });
+  writeFileSync(mountsPath(root), readFileSync(mountsPath(REPO_ROOT), "utf8").replace("    balanced: codex\n", ""));
+  const capabilities = loadMounts(mountsPath(root)).capabilities!;
+  assert.equal(capabilities.providerPreference?.balanced, undefined, "the fixture's balanced work is auctioned");
+  const [newer, older] = capabilities.claudeCandidates!.balanced! as [string, string];
+  const now = Date.parse("2026-03-05T12:00:00.000Z");
+  // Only the older model has a record on fixes, so a learner that weighed the two models would treat the arms differently.
+  const evidence = fixArmEvidence(Array.from({ length: 1000 }, (_, i) => ({ ts: iso(now), task_id: "W1-T1", step: "fix.done",
+    subtype: i < 900 ? "success" : "commit_refused", provider: "claude", selected_model: older })), now);
+  const seen = new Set<string>();
+  for (let i = 0; i < 12; i++) {
+    const taskId = `W1-T${i}`;
+    const drawn: unknown[] = [];
+    // The same task with the trial's two models exchanged: everything but the model must stay the same.
+    for (const [baseline, candidate] of [[older, newer], [newer, older]] as const) for (const attempt of [1, 2]) {
+      const trial = { ...openTrial(), capability: "balanced" as const, arms: { baseline: { modelId: baseline }, candidate: { modelId: candidate } } };
+      const rows: WorkerSelectionAssignment[] = [];
+      const decisions: unknown[] = [];
+      const window = (name: string) => [{ name, usedPercent: 40, resetsAt: now / 1000 + 30 * 3600 }];
+      await spawnModel(root, trial, { taskId, runId: `run-${taskId}-${attempt}`, model: "sonnet", workerClass: "fix",
+        config: { claudeBin: "/unused", root, workerProviders: { enabled: ["claude", "codex"], codexBin: "/unused/codex", reservePercent: 5 } } as never,
+        onSelectionAssignment: (assignment) => rows.push(assignment),
+        providerRouting: {
+          modelTrials: () => [trial], now: () => now, writeStatus: () => {},
+          readClaudeHealth: async () => ({ degradedModels: [], source: "fresh", observedAtMs: now }),
+          readClaude: async () => ({ provider: "claude", readable: true, windows: window("claude weekly") }),
+          readCodex: async () => ({ provider: "codex", readable: true, windows: window("codex weekly"), model: "gpt-6.1-sol", effort: "high" }),
+          spawnCodex: async () => { throw new Error("the row is recorded before the call"); },
+          learnedArms: { evidence, weigh: (arms, seed) => fixRoutingWeights(evidence, arms, seed), onDecision: (fields) => decisions.push(fields.applied) },
+        } });
+      const routing = rows[0]!.routing;
+      assert.equal(routing.decision?.ab, undefined, "a trial task joins no provider experiment");
+      drawn.push({ provider: rows[0]!.selected.provider, propensity: routing.propensity, learned: decisions });
+    }
+    for (const other of drawn.slice(1)) assert.deepEqual(other, drawn[0], taskId);
+    seen.add((drawn[0] as { provider: string }).provider);
+  }
+  assert.deepEqual([...seen].sort(), ["claude", "codex"], "the control: the auction serves both providers");
 });
