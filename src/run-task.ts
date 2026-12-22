@@ -789,7 +789,7 @@ import {
   listFeedback,
   parseFeedbackAddArgs,
   proposeFeedbackWithSummary,
-  readFeedbackEntry,
+  readFeedbackEntry, readFeedbackReplyChain,
   readLandedFeedbackEntry,
   feedbackEntryRepoPath,
   realDecisionSummarizer,
@@ -965,6 +965,8 @@ import { assertProposedPlanLoads,
   triageFeedbackHome,
   unresolvedCitationReferents,
   catalogCitationEvidence,
+  replyChainBlock,
+  unappliedEarlierAnswers,
   feedbackEntryBlock,
   triagePrompt,
   type TriageDecision,
@@ -35437,6 +35439,10 @@ async function triageCommandLocked(
     // Built ONCE: the envelope's boundary is fresh per call, so a second `feedbackEntryBlock`
     // would fingerprint bytes this worker never saw. See its own doc.
     const triageFeedbackBlock = feedbackEntryBlock(entry);
+    // W1-T17896: `answered` says only that a reply arrived, so an earlier answer nothing acted on is named to the worker
+    // here and checked again below, before an ALREADY_DECIDED verdict may close the exchange.
+    const replyChain = readFeedbackReplyChain(entryRoot, entry);
+    const unapplied = unappliedEarlierAnswers(entry, replyChain);
 
     // W1-T2700: the SAME per-part fingerprint the implement rung already ledgers (W1-T2297), now on
     // the lane that actually ingests OUTSIDE text. `feedback_raw` is DECLARED external, so its
@@ -35457,6 +35463,7 @@ async function triageCommandLocked(
       lane: "triage",
       filedIds: reservedIds,
       initialPrompt: triagePrompt(entry, runId, reservedHeadTaskId, reservedIds.slice(1), triageFeedbackBlock)
+        + replyChainBlock(entry, replyChain)
         + (feedbackHome.destination === undefined || view !== undefined ? "" : "\nThis feedback is host-private. Never create or copy its file in this public worktree. A proposal adds exactly one new public task file, with origin: feedback#" + feedbackId + ".")
         + architectFilingNote(view),
       log,
@@ -35493,7 +35500,7 @@ async function triageCommandLocked(
         const citation = verdict?.kind === "already_decided"
           ? unresolvedCitationReferents(verdict.citation, await catalogCitationEvidence(entryRoot, verdict.citation, { stateDir: instanceStateDir() }))
           : undefined;
-        const decision = decideTriage({ verdict, changedFiles, citation });
+        const decision = decideTriage({ verdict, changedFiles, citation, unapplied });
         // A verdictless repair may retain only the proposal whose complete file scope it preserves.
         const result = decision.action === "error" && decision.cause === "unparseable_verdict" &&
           previous?.decision.action === "propose" && changedFiles.length === previous.changedFiles.length &&
