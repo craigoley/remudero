@@ -206,11 +206,12 @@ test("W1-T17531 criterion 3: a refusal recurring after the override round stands
 
 test("W1-T17531 criterion 4: a ruling that is not a new change-approach stands down as before, and the override spends no strike", async (t) => {
   // The same approach every time (W1-T17466 criterion 1's shape), and the same text with only whitespace around it.
-  for (const [kind, judge] of [
+  const cases: [string, (input: FixProgressInput) => FixProgressVerdict][] = [
     ["same", () => approach(A)],
-    ["same-trimmed", (input: FixProgressInput) => approach(refusedTwice(input) ? `  ${A}\n` : A)],
-    ["continue", (input: FixProgressInput) => refusedTwice(input) ? { verdict: "continue", reason: "try again" } : approach(A)],
-  ] as const) {
+    ["same-trimmed", (input) => approach(refusedTwice(input) ? `  ${A}\n` : A)],
+    ["continue", (input) => refusedTwice(input) ? { verdict: "continue", reason: "try again" } : approach(A)],
+  ];
+  for (const [kind, judge] of cases) {
     const run = await fixRun(t, `override-c4-${kind}`, { writes: [REWRITTEN, REWRITTEN, ADDED], judge });
     assert.equal(run.outcome.outcome, "stood_down", `${kind}: ${run.steps}`);
     assert.equal(run.outcome.standDownReason, repeatedFixRefusalReason(REFUSAL), kind);
