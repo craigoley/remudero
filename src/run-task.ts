@@ -420,7 +420,7 @@ import { gateGardenSpec, loadGateProbes } from "./lib/gate-gardener.js";
 import { CONFIG_GARDEN_NAME, configCanariesDue, configGardenSpec, mountRecommendationSource, randomisedRecommendationSource, runConfigGarden } from "./lib/config-gardener.js";
 import { loadTestManifestProbe, refreshTestManifestProposalAsync, testGardenSpec, testManifestProposalPath, type TestProposalFeed } from "./lib/test-gardener.js";
 import { exportGardenSpec } from "./lib/export-gardener.js";
-import { CI_FRICTION_HALF_LIFE_MS, ciFrictionCauseKey, ciFrictionRoundMatchesCause, ciFrictionRoundsFromLedger, ciFrictionGardenSpec, readCiFrictionHandFixes, readCiFrictionLedgerRecords, readGateFireRateReport, gitCiFrictionOwnerSearch, readCiFrictionPlanState, readCiFrictionPlanTimeline, renderCiFrictionReplay, replayCiFriction, type CiFrictionGardenSources, type CiFrictionGit } from "./lib/ci-friction-gardener.js";
+import { CI_FRICTION_HALF_LIFE_MS, ciFrictionCauseKey, ciFrictionRoundMatchesCause, ciFrictionCostReading, ciFrictionRoundsFromLedger, ciFrictionGardenSpec, readCiFrictionHandFixes, readCiFrictionLedgerRecords, readGateFireRateReport, gitCiFrictionOwnerSearch, readCiFrictionPlanState, readCiFrictionPlanTimeline, renderCiFrictionReplay, replayCiFriction, type CiFrictionGardenSources, type CiFrictionGit } from "./lib/ci-friction-gardener.js";
 import { flowGardenSpec } from "./lib/flow-remedy-gardener.js";
 import { FIX_LANE_WINDOW_MS, fixLaneGardenSpec, readOperatorInterventions, type FixLaneSources, type InterventionRead } from "./lib/fix-lane-gardener.js";
 import { hotFileGardenSpec, readMainHistory, type HotFileGardenSources } from "./lib/hot-file-gardener.js";
@@ -952,6 +952,7 @@ import { assertProposedPlanLoads,
   stampTriagedIncidentFixes,
   buildGrillEscalation,
   decideTriage,
+  resolveReplyParent,
   diffCitesFeedback,
   missingFeedbackMessage,
   nonPlanFilesInDiff,
@@ -21046,7 +21047,7 @@ function readRetroTriggerLedger(config: Config): string {
 export const RETRO_TRIGGER_RUN_SLICE: EscalationTriageSlice = { holder: "run-task.retro-trigger-runs", steps: RETRO_TRIGGER_RUN_STEPS, version: "1" };
 export const AUTO_TRIAGE_REFUSAL_SLICE: EscalationTriageSlice = {
   holder: "run-task.auto-triage-refusals",
-  steps: [TRIAGE_COMMIT_REFUSED_STEP, TRIAGE_REFUSAL_CLEARED_STEP, ...AUTO_TRIAGE_FAILURE_STEPS], version: "3",
+  steps: [TRIAGE_COMMIT_REFUSED_STEP, TRIAGE_REFUSAL_CLEARED_STEP, ...AUTO_TRIAGE_FAILURE_STEPS], version: "4",
 };
 
 let retroTriggerRunReader: EscalationTriageHistoryReader | undefined;
@@ -35164,6 +35165,19 @@ async function landTriageStatusOutcome(i: {
   return 0;
 }
 
+/** W1-T17653: the core repository's name for a triage lane in any other repository; undefined for a core lane, whose
+ *  own root is that catalog. An unreadable install origin stays a function that throws, so the catalog reads unreadable. */
+function coreFeedbackSibling(owner: string, repo: string): (() => string) | undefined {
+  const name = (at: { owner: string; repo: string }): string => `${at.owner}/${at.repo}`;
+  const core = (): string => name(resolveOwnerRepoAt(PUBLIC_CHECKOUT));
+  try {
+    return core().toLowerCase() === name({ owner, repo }).toLowerCase() ? undefined : core;
+  } catch (error) {
+    void error; // The same read throws again inside the catalog read, which records it as the unreadable reason.
+    return core;
+  }
+}
+
 async function triageCommandLocked(
   rest: string[],
   opts: { spawn?: typeof spawnWorker; config?: Config; overlap?: OverlapWarningDeps; lintPlanForReviewFn?: typeof lintPlanForReview } = {},
@@ -35337,6 +35351,29 @@ async function triageCommandLocked(
       say(`REFUSED — ${triageClaim.reason}`);
       removeLane();
       return 2;
+    }
+
+    // W1-T17653: a reply whose parent this lane's worker cannot see is settled here, before any id is minted or worker
+    // spawned. OBSERVED 2026-12-21: 34 ops answers to core incidents were grilled AMBIGUOUS, and each answer grilled again.
+    if (publication === undefined) {
+      const replyParent = await resolveReplyParent(entryRoot, entry, coreFeedbackSibling(owner, repo));
+      if (replyParent.action === "defer") {
+        log(replyParent.step, { feedback_id: feedbackId, parent: replyParent.parent, reason: replyParent.reason });
+        say(`feedback#${feedbackId} answers feedback#${replyParent.parent}, but ${replyParent.reason}; left for a later pass`);
+        triageEnding = "reply parent unreadable";
+        removeLane();
+        return 1;
+      }
+      if (replyParent.action === "settle") {
+        log(replyParent.step, { feedback_id: feedbackId, parent: replyParent.parent, catalog: replyParent.catalog ?? null,
+          detail: replyParent.decision.detail });
+        triageEnding = `reply settled: ${replyParent.step}`;
+        const landed = await landTriageStatusOutcome({ worktreePath: entryRoot, repoDir, feedbackId, entry, decision: replyParent.decision,
+          grillIssueUrl: undefined, repository: `${owner}/${repo}`, threadStorePath: inboxThreadStorePath(config.root),
+          stateRoot: join(config.root, "state"), log, say });
+        if (view !== undefined) removeLane();
+        return landed;
+      }
     }
 
     // Both first publication and recovery converge on the unchanged gate below. Recovery must
@@ -38232,6 +38269,7 @@ export function productionMechanicalPort(opts: {
       const nowMs = clock.now();
       const scoutSteps = [...new Set(tasks.flatMap((t) => (t.origin?.startsWith("scout:") ? [t.origin.slice("scout:".length)] : [])))];
       let scoutRows: readonly Record<string, unknown>[] | undefined;
+      let ciRecords: LedgerRecord[] | undefined;
       let ciRounds: ReturnType<typeof ciFrictionRoundsFromLedger> | undefined;
       let span: { value: SymptomReading["corpus"] } | undefined;
       const corpus = (): Pick<SymptomReading, "corpus"> => (span ??= { value: ledgerCorpusSpan(opts.stateDir, nowMs) }).value === undefined ? {} : { corpus: span.value };
@@ -38252,11 +38290,13 @@ export function productionMechanicalPort(opts: {
           }
           const cause = parseCiFrictionOrigin(origin);
           if (cause === undefined) return undefined;
-          ciRounds ??= ciFrictionRoundsFromLedger((opts.ciFrictionRecords ?? (() => readCiFrictionLedgerRecords(opts.stateDir)))());
+          ciRecords ??= (opts.ciFrictionRecords ?? (() => readCiFrictionLedgerRecords(opts.stateDir)))();
+          ciRounds ??= ciFrictionRoundsFromLedger(ciRecords);
+          const cost = ciFrictionCostReading(ciRecords, cause.key, nowMs);
           const filing = filingEvidenceOf(task, CI_FRICTION_HALF_LIFE_MS);
           const matches = (r: { cause: Parameters<typeof ciFrictionCauseKey>[0]; pr: number; evidence?: Parameters<typeof ciFrictionRoundMatchesCause>[0]["evidence"] }): boolean =>
             ciFrictionRoundMatchesCause({ pr: r.pr, causeKey: ciFrictionCauseKey(r.cause), ...(r.evidence ? { evidence: r.evidence } : {}) }, cause.key);
-          return { ...countRounds(ciRounds, matches, nowMs, CI_FRICTION_HALF_LIFE_MS), ...(filing ? { filing } : {}), ...corpus() };
+          return { ...countRounds(ciRounds, matches, nowMs, CI_FRICTION_HALF_LIFE_MS), ...(filing ? { filing } : {}), ...(cost ? { cost } : {}), ...corpus() };
         },
         declined: (task) => declinedOf(`machine-judge:${task.id}`) !== undefined || declinedOf(`verify-human:${task.id}`) !== undefined,
         activity: unionTaskActivity(reader, opts.stateDir, new Set(tasks.map((t) => t.id))),
