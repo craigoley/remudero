@@ -206,6 +206,89 @@ test("W1-T17809 criterion 3: however many passes wait for one head, a freed lane
   assert.equal(await selectionsPerRelease(6), one, "the passes that wait for one head each ran a refill");
 });
 
+test("W1-T17809 criterion 1: a lane another pass frees before the refill is armed starts the waiting review", async () => {
+  for (const [ownPick, width] of [[false, 1], [true, 2]] as const) {
+    const fan = slowFanOut();
+    const h = harness(fan.extra);
+    await lightPass([pr(1)], h.deps, lanes(width));
+    await quiet();
+    let ended = false;
+    const heads = ownPick ? [pr(2), pr(3), fan.approved] : [pr(3), fan.approved];
+    const before = ownPick ? [1, 2] : [1];
+    const pass = lightPass(heads, h.deps, lanes(width)).then(() => { ended = true; });
+    try {
+      await quiet();
+      assert.deepEqual([h.started, fan.armCalls()], [before, 1], "control: every lane is busy and the fan-out waits on its arm call");
+      h.hold(1).resolve();
+      await quiet();
+      await pastGrace();
+      assert.equal(ended, false, "control: the fan-out still runs");
+      assert.deepEqual(h.started, [...before, 3], "the lane freed in the first second stood empty");
+      assert.equal(h.peak(), width);
+    } finally {
+      fan.slow.resolve();
+      await pass;
+      await h.finish();
+    }
+  }
+});
+
+test("W1-T17809 criterion 3: passes whose waiting heads only partly overlap cost one refill for the head they share", async () => {
+  /** Queue reads one release costs when each of `passes` passes waits for #3 and for a head no other pass holds. */
+  const readsPerRelease = async (passes: number): Promise<number> => {
+    const h = harness();
+    let reads = 0;
+    try {
+      await lightPass([pr(1)], h.deps, lanes(1));
+      await quiet();
+      for (let i = 0; i < passes; i++) {
+        const heads = [pr(3), pr(4 + i, { createdAt: new Date(NOW - 60_000 * (20 - i)).toISOString() })];
+        await lightPass(heads, { ...h.deps, readOpenPrsForRefill: async () => {
+          reads++;
+          return heads.filter((head) => !h.started.includes(head.prNumber)); // a reviewed head is waiting no longer
+        } }, lanes(1));
+      }
+      await quiet();
+      assert.deepEqual([h.started, reads], [[1], 0], "control: every later pass found the lane busy");
+      h.hold(1).resolve();
+      await quiet();
+      assert.deepEqual(h.started, [1, 3]);
+      const cost = reads;
+      const order = [3, ...Array.from({ length: passes }, (_, i) => 4 + i)];
+      for (const n of order) { h.hold(n).resolve(); await quiet(); }
+      assert.deepEqual(h.started, [1, ...order], "each pass kept the wait for its own head, in the review order");
+      assert.equal(h.peak(), 1);
+      return cost;
+    } finally {
+      await h.finish();
+    }
+  };
+  assert.equal(await readsPerRelease(1), 1, "control: a release reads the queue");
+  assert.equal(await readsPerRelease(6), 1, "every pass that waits for the shared head ran a refill");
+});
+
+test("W1-T17809 criterion 1: a refill that finds its heads gone hands the free lane to the next waiting pass", async () => {
+  for (const read of [async () => [], async () => { throw new Error("list unread"); }] as const) {
+    const h = harness();
+    try {
+      await lightPass([pr(1)], h.deps, lanes(1));
+      await quiet();
+      // The pass that waits for the older head reads its list again and finds it closed, or cannot read it.
+      await lightPass([pr(3)], { ...h.deps, readOpenPrsForRefill: read }, lanes(1));
+      await lightPass([pr(4)], h.deps, lanes(1));
+      await quiet();
+      h.hold(1).resolve();
+      await quiet();
+      h.hold(3).resolve();
+      await quiet();
+      assert.equal(h.started.at(-1), 4, "the lane stood empty after a refill that started nothing");
+      assert.equal(h.peak(), 1);
+    } finally {
+      await h.finish();
+    }
+  }
+});
+
 test("W1-T17809 criterion 4: a drain closes the wait: a lane freed after it starts nothing", async () => {
   const h = harness();
   try {
