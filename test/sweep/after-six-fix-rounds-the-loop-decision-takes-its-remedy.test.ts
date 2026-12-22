@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { parse, stringify } from "yaml";
+import { stringify } from "yaml";
 import type { TaskFileInput } from "#src/lib/feedback-landing.js";
 import type { FixProgressVerdict } from "#src/lib/fix-progress-judge.js";
 import { DEFAULT_SWEEP_POLICY, drainDetachedSweepActions, runSweep, type OpenPrView, type SweepDeps } from "#src/lib/sweep.js";
@@ -11,8 +11,7 @@ const URL = `${REPO}/pull/42`;
 const head = (n: number) => n.toString(16).padStart(40, "a");
 const HEAD = head(6);
 const PATHS = ["src/a.ts", "src/b.ts", "src/c.ts", "src/d.ts"];
-const ROUTES = ["push-through", "split", "close-and-rebuild"] as const;
-type Route = typeof ROUTES[number];
+type Route = "push-through" | "split" | "close-and-rebuild";
 type Row = Record<string, unknown>;
 
 function ledgerFor(pr: OpenPrView, criteria: OpenPrView["unmetCriteria"], priced: boolean): Row[] {
@@ -38,7 +37,7 @@ function ledgerFor(pr: OpenPrView, criteria: OpenPrView["unmetCriteria"], priced
   ])];
 }
 
-function fixture(route: Route, opts: { priced?: boolean; previousCiJudgment?: boolean; judge?: FixProgressVerdict; overlappingFiles?: boolean } = {}) {
+function fixture(route: Route, opts: { priced?: boolean; previousCiJudgment?: boolean; judge?: FixProgressVerdict } = {}) {
   const now = Date.now();
   const criteria = ["claim A", "claim B", "claim C", "claim D"].map((claim, index) => ({
     claim, met: index >= 2, proof: `unit test: ${claim}`, proof_exec: index < 2 && route !== "push-through"
@@ -61,7 +60,7 @@ function fixture(route: Route, opts: { priced?: boolean; previousCiJudgment?: bo
   const policy = { ...DEFAULT_SWEEP_POLICY, fixStallRounds: 7 };
   const judge = opts.judge ?? { verdict: "continue", reason: "judge permits the round" };
   const shard = { relPath: `plan/tasks.d/${TASK}-fixture.yaml`, text: stringify([{
-    id: TASK, title: "Widget example", repo: "remudero", type: "implement", files: opts.overlappingFiles ? PATHS : ["src/"],
+    id: TASK, title: "Widget example", repo: "remudero", type: "implement", files: ["src/"],
     status: "queued", depends_on: [], attempts: 0,
     acceptance: criteria.map(({ claim, proof }) => ({ claim, proof })),
   }]) };
@@ -84,42 +83,74 @@ function fixture(route: Route, opts: { priced?: boolean; previousCiJudgment?: bo
     run: () => runSweep([pr], deps, policy) };
 }
 
-test("W1-T14150 criterion 1: all three remedies skip the progress judge after six completed rounds", async () => {
-  for (const route of ROUTES) {
+test("W1-T14150 criterion 1: push-through skips the progress judge after six completed rounds", async () => {
+  const w = fixture("push-through");
+  await w.run();
+  assert.deepEqual(w.judgments, []);
+  assert.deepEqual(w.actions, ["dispatch"]);
+});
+
+test("W1-T17912 criterion 1: a priced split or rebuild lands nothing, closes nothing and leaves the round to the judge", async () => {
+  for (const route of ["split", "close-and-rebuild"] as const) {
     const w = fixture(route);
     await w.run();
-    assert.deepEqual(w.judgments, [], route);
-    assert.ok(w.actions.length > 0, route);
+    assert.deepEqual(w.judgments, [6], route);
+    assert.deepEqual(w.actions, ["dispatch"], route);
+    assert.deepEqual(w.landings, [], route);
+    assert.ok(w.rows.every(row => row.step !== "parked_pr.remedy"), route);
   }
 });
 
+test("W1-T17912 criterion 2: the split or rebuild it would have taken is recorded with both expected costs", async () => {
+  for (const route of ["split", "close-and-rebuild"] as const) {
+    const w = fixture(route);
+    await w.run();
+    const [row, ...rest] = w.decisionRows();
+    assert.deepEqual(rest, [], route);
+    assert.deepEqual([row?.route, row?.shadow], [route, true]);
+    assert.ok(Number(row?.expected_fix_ms) > Number(row?.expected_restructure_ms), route);
+  }
+});
+
+test("W1-T17912 criterion 3: a PR first recorded as continue is recorded again when its route becomes a rebuild, once", async () => {
+  const w = fixture("close-and-rebuild", { priced: false });
+  const quiet = { ...w.deps, actionable: () => false };
+  await runSweep([w.pr], quiet, w.policy);
+  assert.deepEqual(w.decisionRows().map(row => [row.route, row.shadow]), [["continue", true]]);
+  // The lane history that prices a restructure arrives after the first decision.
+  w.rows.unshift(...fixture("close-and-rebuild").rows.filter(row =>
+    row.step === "run.start" || row.step === "verdict" || row.step === "verdict.merged" || row.step === "pr.terminal"));
+  await runSweep([w.pr], quiet, w.policy);
+  await runSweep([w.pr], quiet, w.policy);
+  assert.deepEqual(w.decisionRows().map(row => [row.route, row.shadow]), [["continue", true], ["close-and-rebuild", true]]);
+});
+
 test("W1-T14150 criterion 2: the taken route is ledgered as live even after a shadow observation", async () => {
-  const w = fixture("split");
+  const w = fixture("push-through");
   await runSweep([w.pr], { ...w.deps, actionable: () => false }, w.policy);
-  assert.deepEqual(w.decisionRows().map(row => [row.route, row.shadow]), [["split", true]]);
+  assert.deepEqual(w.decisionRows().map(row => [row.route, row.shadow]), [["push-through", true]]);
   w.rows.splice(w.rows.indexOf(w.decisionRows()[0]!), 1); // The sweep disposition keeps the shadow receipt after rotation.
   await w.run();
-  assert.deepEqual(w.decisionRows().map(row => [row.route, row.shadow]), [["split", false]]);
+  assert.deepEqual(w.decisionRows().map(row => [row.route, row.shadow]), [["push-through", false]]);
   w.rows.splice(w.rows.indexOf(w.decisionRows()[0]!), 1);
-  await w.run();
+  await runSweep([w.pr], { ...w.deps, actionable: () => false }, w.policy);
   assert.deepEqual(w.decisionRows(), []);
-  assert.equal(w.landings.length, 1);
 });
 
 test("W1-T14150 criterion 3: an escalated progress judgement and an open operator question keep their existing paths", async () => {
-  const latched = fixture("split", { priced: false, previousCiJudgment: false,
+  const latched = fixture("push-through", { priced: false, previousCiJudgment: false,
     judge: { verdict: "escalate", loop: "unchanged claim", reason: "operator decision needed" } });
   await latched.run();
   assert.deepEqual(latched.actions, ["escalate"]);
   assert.ok(latched.rows.some(row => row.step === "sweep.disposed" && typeof row.progress_escalated_key === "string"));
-  latched.rows.unshift(...fixture("split").rows.filter(row =>
+  latched.rows.unshift(...fixture("push-through").rows.filter(row =>
     row.step === "run.start" || row.step === "verdict" || row.step === "verdict.merged" || row.step === "pr.terminal"));
   await latched.run();
   assert.deepEqual(latched.actions, ["escalate"]);
   assert.deepEqual(latched.judgments, [6]);
   assert.ok(latched.decisionRows().every(row => row.shadow === true));
 
-  const open = fixture("split");
+  const open = fixture("push-through");
   open.deps.readOpenEscalations = () => [{
     number: 5, title: `[BLOCKED] ${TASK}: review false-block — ${URL}`, url: `${REPO}/issues/5`,
     body: `**Class:** BLOCKED\n**Task:** ${TASK}\n**Head:** ${HEAD}\n**Cause:** review\n\nReview the requested behavior for ${URL}.`,
@@ -130,12 +161,13 @@ test("W1-T14150 criterion 3: an escalated progress judgement and an open operato
   assert.deepEqual(open.landings, []);
   assert.ok(open.decisionRows().every(row => row.shadow === true));
 
-  const unheld = fixture("split");
+  const unheld = fixture("push-through");
   await unheld.run();
-  assert.deepEqual(unheld.actions, ["land"]);
+  assert.deepEqual(unheld.actions, ["dispatch"]);
+  assert.deepEqual(unheld.judgments, []);
 });
 
-test("W1-T14150 criterion 4: invariant:a-remedy-not-a-ceiling moves the PR through dispatch, split, or rebuild", async () => {
+test("W1-T14150 criterion 4: invariant:a-remedy-not-a-ceiling moves the PR through dispatch", async () => {
   for (const detachFixWait of [false, true]) {
     const pushed = fixture("push-through");
     pushed.deps.detachFixWait = detachFixWait;
@@ -145,23 +177,12 @@ test("W1-T14150 criterion 4: invariant:a-remedy-not-a-ceiling moves the PR throu
     assert.deepEqual(pushed.decisionRows().map(row => [row.route, row.shadow]), [["push-through", false]]);
   }
 
-  const split = fixture("split");
-  const pass = await split.run();
-  assert.deepEqual(split.actions, ["land"]);
-  assert.equal(pass.actions[0]?.disposition, "wait");
-  assert.equal(pass.actions[0]?.spent, false);
-  const [followUp, parent] = split.landings[0]!;
-  assert.equal(followUp?.newFile, true);
-  assert.deepEqual(parse(followUp!.content)[0].acceptance.map((c: { claim: string }) => c.claim), ["claim A", "claim B"]);
-  assert.deepEqual(parse(parent!.content)[0].acceptance.map((c: { claim: string }) => c.claim), ["claim C", "claim D"]);
-  assert.ok(split.rows.some(row => row.step === "parked_pr.remedy" && row.cause === "loop-decision" && row.remedy === "split-follow-up"));
-
-  const rebuilt = fixture("close-and-rebuild");
-  await rebuilt.run();
-  assert.deepEqual(rebuilt.actions, ["land", "close for rebuild"]);
-  assert.equal(rebuilt.landings[0]?.length, 1);
-  assert.equal(rebuilt.landings[0]?.[0]?.newFile, true);
-  assert.ok(rebuilt.rows.some(row => row.step === "parked_pr.remedy" && row.cause === "loop-decision" && row.remedy === "close-and-rebuild"));
+  for (const route of ["split", "close-and-rebuild"] as const) {
+    const recorded = fixture(route);
+    const pass = await recorded.run();
+    assert.deepEqual(recorded.actions, ["dispatch"], route);
+    assert.equal(pass.actions[0]?.disposition, "blocked-fixable", route);
+  }
 });
 
 test("continue still asks the judge and await-operator leaves the scope hold in charge", async () => {
@@ -180,19 +201,11 @@ test("continue still asks the judge and await-operator leaves the scope hold in 
   assert.deepEqual(held.decisionRows().map(row => [row.route, row.shadow]), [["await-operator", true]]);
 });
 
-test("the parked-PR overlap guard records the rebuild it took in place of the split", async () => {
-  const w = fixture("split", { overlappingFiles: true });
-  await w.run();
-  assert.deepEqual(w.judgments, []);
-  assert.deepEqual(w.actions, ["land", "close for rebuild"]);
-  assert.deepEqual(w.decisionRows().map(row => [row.route, row.shadow]), [["close-and-rebuild", false]]);
-});
-
 test("an unreadable operator question list leaves the ordinary progress path in charge", async () => {
-  const w = fixture("split");
+  const w = fixture("push-through");
   w.deps.readOpenEscalations = () => { throw new Error("issue list unavailable"); };
   await w.run();
   assert.deepEqual(w.judgments, [6]);
   assert.deepEqual(w.actions, ["dispatch"]);
-  assert.deepEqual(w.decisionRows().map(row => [row.route, row.shadow]), [["split", true]]);
+  assert.deepEqual(w.decisionRows().map(row => [row.route, row.shadow]), [["push-through", true]]);
 });
