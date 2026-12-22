@@ -2,6 +2,7 @@ import { mkdirSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { loadConfig, type Config } from "./config.js";
 import { capStderrExcerpt, type SpawnWorkerArgs, type WorkerResult } from "./worker.js";
+import type { WorkerProviderId } from "./config-schema.js";
 import { benchmarkNonDispatchSpawn } from "./benchmark-run.js";
 import { reapWorkerScratch } from "./worker-scratch.js";
 import { updateIsolationProbeAlert } from "./isolation-health.js";
@@ -253,6 +254,8 @@ function prioritizeProbeError(transcript: string): { transcript: string; hasWork
 /** What one probe execution returns to the verdict layer. */
 export interface ProbeExecResult {
   transcript: string;
+  /** The provider that ran the probe, from its routing assignment. Absent ⇒ unknown, which proves no provider. */
+  provider?: WorkerProviderId;
   aliasCount: number;
   functionCount: number;
   /** Inherited alias names (space-joined) when the probe reported them; omitted otherwise. */
@@ -407,19 +410,25 @@ export function defaultExecutor(
   config: Config,
   budgetUsd?: number,
   spawn: (args: SpawnWorkerArgs) => Promise<WorkerResult> = benchmarkNonDispatchSpawn("isolation"),
+  /** Pin the probe to one provider; absent lets the router choose. */
+  provider?: WorkerProviderId,
 ): ProbeExecutor {
   return async () => {
     const cwd = join(config.root, "tmp", `isolation-probe-${Date.now()}`);
     mkdirSync(cwd, { recursive: true });
     try {
+      let ranOn: WorkerProviderId | undefined;
       const probe = await spawn({
         ...isolationProbeSpawnArgs({ cwd, settingsFile, budgetUsd }),
+        ...(provider === undefined ? {} : { mountProvider: provider }),
+        onSelectionAssignment: (assignment) => { ranOn = assignment.selected.provider; },
         config,
       });
       const transcript = [probe.text, probe.blocks.join("\n"), probe.stderr].join("\n");
       const parsed = parseIsolationReport(transcript);
       return {
         transcript,
+        provider: ranOn,
         aliasCount: parsed?.aliasCount ?? NaN,
         functionCount: parsed?.functionCount ?? NaN,
         aliasNames: parsed?.aliasNames,
@@ -466,10 +475,12 @@ export async function probeIsolation(opts: {
   log?: (step: string, extra?: Record<string, unknown>) => void;
   /** Injectable for tests; default spawns a real worker. */
   exec?: ProbeExecutor;
-}): Promise<{ isolated: true; reason: string; evidence: IsolationEvidence; costUsd: number }> {
+  /** Prove THIS provider; absent proves whichever one the router chooses. */
+  provider?: WorkerProviderId;
+}): Promise<{ isolated: true; reason: string; evidence: IsolationEvidence; costUsd: number; provider?: WorkerProviderId }> {
   const log = opts.log ?? (() => {});
   let config = opts.config;
-  const exec = opts.exec ?? defaultExecutor(opts.settingsFile, config ??= loadConfig(), opts.budgetUsd);
+  const exec = opts.exec ?? defaultExecutor(opts.settingsFile, config ??= loadConfig(), opts.budgetUsd, undefined, opts.provider);
 
   const r = await exec();
   const evidence: IsolationEvidence = { aliasCount: r.aliasCount, functionCount: r.functionCount };
@@ -485,6 +496,7 @@ export async function probeIsolation(opts: {
     : isolationFailureReason(evidence, verdict, { isError: r.isError, transcript: diagnostic?.transcript ?? r.transcript });
   log("isolation.probe", {
     isolated: verdict.isolated,
+    provider: r.provider,
     reason: failureReason,
     alias_count: evidence.aliasCount,
     function_count: evidence.functionCount,
@@ -530,5 +542,5 @@ export async function probeIsolation(opts: {
       r.accountLabel,
     );
   }
-  return { isolated: true, reason: verdict.reason, evidence, costUsd };
+  return { isolated: true, reason: verdict.reason, evidence, costUsd, provider: r.provider };
 }

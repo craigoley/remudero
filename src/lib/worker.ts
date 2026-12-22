@@ -1436,6 +1436,9 @@ export interface SpawnWorkerArgs {
    * catches a sink failure and does not start attributing terminal rows to an event it could not
    * write; routing and billing behavior stay unchanged when telemetry is unavailable. */
   onSelectionAssignment?: (assignment: WorkerSelectionAssignment) => void;
+  /** Called with the chosen shell-backed provider before its home, credential or process exists. A throw refuses the
+   * start and reaches the caller unchanged. Cash has no shell, so its own adapter boundary answers for it. */
+  assertProviderProven?: (provider: "claude" | "codex") => void;
   draftRouting?: {
     lane: string;
     proposalId: string;
@@ -3356,6 +3359,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
       }),
     );
     if (selection.provider === "codex") {
+      args.assertProviderProven?.("codex");
       const spawnCodex: NonNullable<NonNullable<SpawnWorkerArgs["providerRouting"]>["spawnCodex"]> =
         args.providerRouting?.spawnCodex ?? spawnCodexWorker;
       const execution = executionFor("codex");
@@ -3451,6 +3455,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
     routedClaudePreferenceBypass = preferenceBypass;
   }
   if (args.mountProvider === "codex") {
+    args.assertProviderProven?.("codex");
     const spawnCodex: NonNullable<NonNullable<SpawnWorkerArgs["providerRouting"]>["spawnCodex"]> =
       args.providerRouting?.spawnCodex ?? spawnCodexWorker;
     const execution = executionFor("codex");
@@ -3740,6 +3745,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
       reapWorkerHome(workerHomeRoot, workerHome);
     }
   }
+  args.assertProviderProven?.("claude");
   // PREFLIGHT: resolve the real binary FRESH before any worker-home or keychain work. Throws ClaudeToolchainBlockedError,
   // never a raw ENOENT, naming every searched path and carrying `reasonClass: "blocked_toolchain"` so daemon.ts can classify
   // it duck-typed (W1-T113, W1-T91).
