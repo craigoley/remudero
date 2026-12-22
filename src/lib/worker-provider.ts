@@ -59,7 +59,7 @@ export { routingDrawSeed, routingDrawValue, type RoutingDrawKey, type RoutingDra
 import { withFleetCashAllowanceLock } from "./cash-allowance-lock.js";
 import { resolveHeadroomLimitPct, type HeadroomPolicy, type SdkUsageCase, type UsageSnapshot, type WeeklyWindow } from "./headroom.js";
 import type { Config, WorkerProviderId } from "./config.js";
-import { loadMounts, mountsPath, type CapabilityLadder } from "./mounts.js";
+import { claudeAliasLeadOf, claudeCandidatesFrom, loadMounts, mountsPath, type CapabilityLadder } from "./mounts.js";
 import { ALLOWED_NETWORK_DOMAINS, validateWorkerSettingsFile } from "./settings.js";
 import { makeTempDir, withTempDir } from "./tmp.js";
 import { assertInstanceRegistryRuntimeCurrent, assertInstanceRegistryWorkerEnvironment, runtimeInstanceRegistryPrivateFile, InstanceRegistryRuntimeError } from "./instance-registry-selection.js";
@@ -4779,26 +4779,37 @@ export const FOUNDRY_OPUS_PRICE: OpenWeightPrice = {
   reservationInputUsdPerMillion: 8, readAt: "2026-09-24",
 };
 
-/**
- * Foundry Sonnet 5.5, through the SAME /anthropic adapter as Opus (W1-T4785). List price
- * $2 input / $10 output per million, read 2026-09-29. A cache write is reserved at 2x input, the
- * same discipline as the Opus row, so a later cache_control cannot undercount.
- */
+/** Foundry Sonnet, through the SAME /anthropic adapter as Opus (W1-T4785). List price read 2026-09-29. A cache write is
+ *  reserved at 2x input, as in the Opus row, so a later cache_control cannot undercount. */
 export const FOUNDRY_SONNET_PRICE: OpenWeightPrice = {
   inputUsdPerMillion: 2, outputUsdPerMillion: 10, cachedInputUsdPerMillion: 0.1,
   reservationInputUsdPerMillion: 4, readAt: "2026-10-07",
 };
 
-/** The deployment -> price table the Foundry Claude adapter serves. A deployment absent from it is
- *  not a Foundry Claude deployment, and the adapter refuses it. */
+/** Deployment -> price for the Foundry Claude adapter, which refuses a deployment absent from it. */
 export const FOUNDRY_CLAUDE_PRICES: Readonly<Record<string, OpenWeightPrice>> = {
   "claude-haiku-5-5": FOUNDRY_HAIKU_PRICE,
+  "claude-opus-5-6": FOUNDRY_OPUS_PRICE,
   "claude-opus-5-5": FOUNDRY_OPUS_PRICE,
+  "claude-sonnet-5-6": FOUNDRY_SONNET_PRICE,
   "claude-sonnet-5-5": FOUNDRY_SONNET_PRICE,
 };
 
 export function isFoundryClaudeDeployment(deployment: string): boolean {
   return Object.hasOwn(FOUNDRY_CLAUDE_PRICES, deployment);
+}
+
+/** Deployments a squeezed request tries, best first; one lately 404 waits while another can serve. */
+export function foundryClaudeLadder(
+  requested: string | undefined, capability: "balanced" | "frontier", capabilities: CapabilityLadder | undefined,
+): string[] {
+  const from = (model: string | undefined): string[] =>
+    model ? claudeCandidatesFrom(model, capabilities).filter(isFoundryClaudeDeployment) : [];
+  const asked = requested && capabilities?.claude[requested] === capability ? from(requested) : [];
+  const ladder = asked.length > 0 ? asked : from(claudeAliasLeadOf(capabilities, capability));
+  if (ladder.length === 0) return [capability === "frontier" ? "claude-opus-5-5" : "claude-sonnet-5-5"];
+  const present = ladder.filter((model) => !openWeightDeploymentKnownAbsent(model));
+  return present.length > 0 ? present : ladder;
 }
 
 /** PRIMARY CONTROL: the UTC-day FOUNDRY CLAUDE limit inside the shared cash allowance. ONE cap over
@@ -7051,6 +7062,7 @@ function foundryClaudeEndpoint(env: NodeJS.ProcessEnv, label: string): string {
 
 /** Published cache-read USD per million for legacy flat-rate Foundry Claude deployments. */
 const FOUNDRY_CLAUDE_CACHE_READ_USD_PER_MILLION: Readonly<Record<string, number>> = {
+  "claude-opus-5-6": 0.2,
   "claude-opus-5-5": 0.2,
   "claude-sonnet-5-5": 0.1,
 };
@@ -7122,7 +7134,7 @@ export async function spawnFoundryClaudeWorker(
   selection: Pick<OpenWeightModelSelection, "model" | "effort">,
 ): Promise<OpenWeightWorkerResult> {
   if (runtimeInstanceRegistryPrivateFile() !== undefined) ({ args, config, selection } = await privateRegistryCashInvocation(args, config, selection));
-  const label = selection.model === "claude-haiku-5-5" ? "Haiku" : selection.model === "claude-sonnet-5-5" ? "Sonnet" : "Opus";
+  const label = selection.model.startsWith("claude-haiku-") ? "Haiku" : selection.model.startsWith("claude-sonnet-") ? "Sonnet" : "Opus";
   const toolLineage = createWorkerToolLineage({ provider: "cash-claude", root: config.root, runId: args.runId, taskId: args.taskId });
   let lineageEnd: "stream-ended" | "interrupted" = "interrupted";
   const clock = args.clock ?? systemClock;

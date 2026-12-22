@@ -9,6 +9,7 @@
 //   node scripts/build-child-entries.mjs [--root <dir>]          build; exit 1 loudly on any failure
 //   node scripts/build-child-entries.mjs [--root <dir>] --check  exit 0 iff every bundle is current
 //   node scripts/build-child-entries.mjs [--root <dir>] --hash   print the tree's source hash; build nothing
+//   node scripts/build-child-entries.mjs [--root <dir>] --host-entries  build the host watchdog's own copy unless one is current
 //   node scripts/build-child-entries.mjs [--root <dir>] --out <d>  build into <d>, laid out as dist/child-entries
 //
 // W1-T8775: the check-proof spawn site in src/lib/plan-pr-emitter.ts runs a bundle through
@@ -58,6 +59,10 @@ export const WORKER_ENTRIES = Object.freeze([
 export const workerBundleName = (module) => `worker-${module.replace(/^src\//, "").replace(/\.[cm]?[jt]sx?$/, "").replace(/[^a-z0-9]+/gi, "-").toLowerCase()}.mjs`;
 /** Output directory, relative to the tree root. It lies under the gitignored `dist/`. */
 export const OUT_DIR = "dist/child-entries";
+/** W1-T17861: the host watchdog's own build, beside the daemon's, so a host build never touches a bundle a live daemon uses. */
+export const HOST_OUT_DIR = "dist/host-entries";
+/** What a host build in progress, or one that was killed, is named beside {@link HOST_OUT_DIR}. */
+const HOST_STAGE_PREFIX = "host-entries-stage-";
 export const MANIFEST_NAME = "manifest.json";
 /**
  * Bump this when the bundling recipe changes: a bundle from an older recipe must stop matching. 3: the bundled flag and
@@ -482,6 +487,37 @@ export const MAIN_ENTRY_ENV = "RMD_MAIN_ENTRY";
 
 const tsx = (reason) => ({ kind: "tsx", reason });
 
+/**
+ * W1-T17861: build the run-task entry the host watchdog verbs start from, once per source, into {@link HOST_OUT_DIR}. The
+ * daemon builds {@link OUT_DIR} only when it boots from this very tree, and the watchdog's tick moves the tree's code
+ * between boots (core's daemon boots from a deploy slot and never builds here), so the verbs found no current bundle.
+ * The build lands in a private stage and is renamed in whole; a killed build leaves only a stage nothing reads, and the
+ * next build removes it. The caller holds the lock (deploy/install-host-units.sh's build_host_entries).
+ */
+export async function buildHostEntries(root, { build = buildChildEntries } = {}) {
+  root = resolve(root);
+  if (existsSync(join(root, OUT_DIR, MAIN_OFF_NAME))) return { built: false, reason: "switched-off" };
+  if ((await mainEntry(root, HOST_WATCHDOG_VERBS[0])).kind === "bundle") return { built: false, reason: "current" };
+  const target = join(root, HOST_OUT_DIR);
+  const parent = dirname(target);
+  mkdirSync(parent, { recursive: true });
+  const clearStages = () => {
+    for (const name of readdirSync(parent)) {
+      if (name.startsWith(HOST_STAGE_PREFIX)) rmSync(join(parent, name), { recursive: true, force: true });
+    }
+  };
+  clearStages();
+  const stage = join(parent, `${HOST_STAGE_PREFIX}${process.pid}`);
+  try {
+    await build({ root, entries: CHILD_ENTRIES.filter((entry) => entry.name === "run-task"), outDir: stage, layoutDir: HOST_OUT_DIR });
+    if (existsSync(target)) renameSync(target, `${stage}-old`);
+    renameSync(stage, target);
+  } finally {
+    clearStages();
+  }
+  return { built: true, reason: "source-changed" };
+}
+
 /** The attempt marker beside the bundle, or null when there is none or it cannot be read as one. */
 export function readMainAttempt(root, outDir = OUT_DIR) {
   try {
@@ -507,9 +543,17 @@ export function settleMainAttempt(root, outDir = OUT_DIR, now = () => new Date()
  * failed before its first tick; tsx on any doubt, with the reason. The daemon builds a stale or missing build once,
  * then writes an attempt marker settled at its first tick ({@link settleMainAttempt}); an unsettled attempt demotes
  * its next boot. Reviews and the host watchdog verbs use only existing bundles and never read or write daemon boot
- * attempts. Never throws.
+ * attempts. A watchdog verb that finds none there takes the host's own build ({@link buildHostEntries}), by the
+ * same checks. Never throws.
  */
-export async function mainEntry(root, verb, { outDir = OUT_DIR, build = buildChildEntries, now = () => new Date().toISOString(), source } = {}) {
+export async function mainEntry(root, verb, opts = {}) {
+  const choice = await entryIn(root, verb, opts);
+  if (choice.kind === "bundle" || choice.reason === "switched-off" || opts.outDir !== undefined || !HOST_WATCHDOG_VERBS.includes(verb)) return choice;
+  const host = await entryIn(root, verb, { ...opts, outDir: HOST_OUT_DIR });
+  return host.kind === "bundle" ? host : choice;
+}
+
+async function entryIn(root, verb, { outDir = OUT_DIR, build = buildChildEntries, now = () => new Date().toISOString(), source } = {}) {
   try {
     root = resolve(root);
     if (!BUNDLED_MAIN_VERBS.includes(verb)) return tsx("verb-not-bundled");
@@ -561,6 +605,16 @@ async function main(argv) {
       return 0;
     } catch (err) {
       process.stderr.write(`CHILD-ENTRY HASH FAILED: ${err?.message ?? err}\n`);
+      return 1;
+    }
+  }
+  if (argv.includes("--host-entries")) {
+    try {
+      const { built, reason } = await buildHostEntries(root);
+      process.stdout.write(`host entries ${built ? "built" : "not built"}: ${reason}\n`);
+      return 0;
+    } catch (err) {
+      process.stderr.write(`HOST-ENTRY BUILD FAILED: ${err?.message ?? err}\n`);
       return 1;
     }
   }

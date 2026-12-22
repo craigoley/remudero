@@ -92,6 +92,8 @@ export interface LadderKind {
   declaredOwners?: boolean;
   /** W1-T11097: the modules that measure this ladder's own cause; a remedy scoped to one is a relabel, so it escalates. */
   ownModules?: readonly string[];
+  /** W1-T17728: the class a stored origin's key belongs to today, so a remedy filed under an older key keeps its class. */
+  classKey?: (key: string) => string;
 }
 
 function flowCauseLabel(cause: string): string {
@@ -542,7 +544,8 @@ export function ladderOf(kind: LadderKind, episodes: Episode[], records: readonl
     const parsed = typeof origin === "string" ? parseOrigin(kind, origin) : undefined;
     if (!parsed) return;
     // Admission uses typed, opaque keys. Free-text origins have already passed the original classifier.
-    const key = kind.shadowAdmission ? parsed[1]! : volatileReasonValues(parsed[1]!);
+    const settled = kind.shadowAdmission ? parsed[1]! : volatileReasonValues(parsed[1]!);
+    const key = kind.classKey?.(settled) ?? settled;
     const rung = Number(parsed[2] ?? 1);
     return { key, rung, origin: originOf(kind, key, rung), lineage: parsed[1]! };
   };
