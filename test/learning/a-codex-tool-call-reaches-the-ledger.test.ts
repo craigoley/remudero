@@ -26,7 +26,7 @@ import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 const COMMAND = "/bin/bash -lc 'git push origin HEAD'";
 
-function recordedStream(worktree: string): string[] {
+function recordedStream(worktree: string, exitCode: number | null): string[] {
   const commandItem = { id: "item_0", type: "command_execution", command: COMMAND };
   const changes = [
     { path: join(worktree, "src", "lib", "worker-provider.ts"), kind: "update" },
@@ -36,7 +36,7 @@ function recordedStream(worktree: string): string[] {
     { type: "thread.started", thread_id: "thread-w1t10763" },
     { type: "turn.started" },
     { type: "item.started", item: { ...commandItem, aggregated_output: "", exit_code: null, status: "in_progress" } },
-    { type: "item.completed", item: { ...commandItem, aggregated_output: "Everything up-to-date\n", exit_code: 0, status: "completed" } },
+    { type: "item.completed", item: { ...commandItem, aggregated_output: "Everything up-to-date\n", exit_code: exitCode, status: exitCode === 0 ? "completed" : "failed" } },
     { type: "item.started", item: { id: "item_1", type: "file_change", changes, status: "in_progress" } },
     { type: "item.completed", item: { id: "item_1", type: "file_change", changes, status: "completed" } },
     { type: "item.completed", item: { id: "item_2", type: "agent_message", text: "Pushed the fix." } },
@@ -45,7 +45,7 @@ function recordedStream(worktree: string): string[] {
 }
 
 /** One codex run over {@link recordedStream}: every stream event, and the `worker.activity` rows it wrote. */
-async function runRecordedStream(): Promise<{ worktree: string; events: WorkerStreamEvent[]; rows: Record<string, unknown>[]; ledgerText: string }> {
+async function runRecordedStream(exitCode: number | null = 0): Promise<{ worktree: string; events: WorkerStreamEvent[]; rows: Record<string, unknown>[]; ledgerText: string }> {
   const root = mkdtempSync(join(tmpdir(), "rmd-w1t10763-"));
   try {
     const worktree = join(root, "wt");
@@ -74,7 +74,7 @@ async function runRecordedStream(): Promise<{ worktree: string; events: WorkerSt
       { claudeBin: "/unused", root, workerProviders: { enabled: ["codex"], codexBin: "/bin/sh", codexModel: "codex-fixture" } },
     );
     await Promise.race([promptDelivered, run.then(() => { throw new Error("the fake worker completed before receiving its prompt"); })]);
-    for (const line of recordedStream(worktree)) stdout.write(line);
+    for (const line of recordedStream(worktree, exitCode)) stdout.write(line);
     stdout.end();
     proc.emit("exit", 0);
     const result = await run;
@@ -119,6 +119,17 @@ test("W1-T10763: a codex file change is reported as a file tool call per changed
       ["Write", "Write:test/learning/a-new.test.ts", 2]],
     "each changed path is one tool row whose signature is repo-relative, as a claude row's is",
   );
+});
+
+test("W1-T17778: a codex command's row says whether the command succeeded", async () => {
+  const outcomes: unknown[] = [];
+  for (const exitCode of [0, 1, null]) {
+    const { rows } = await runRecordedStream(exitCode);
+    const command = rows.find((row) => row.tool_signature === "Bash:git push");
+    assert.ok(command, "the command has its row");
+    outcomes.push(command.tool_outcome);
+  }
+  assert.deepEqual(outcomes, ["success", "error", undefined], "a command with no exit status claims neither");
 });
 
 test("a codex command is unwrapped only when its shell runs one literal script", () => {
