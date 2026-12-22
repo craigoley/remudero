@@ -8983,6 +8983,23 @@ export function reviewViewSettledFromDeliveredFailure(
   return settled === undefined ? undefined : { view: settled.view, basis: "verdict-without-status", deliveredAt: String(settled.row.ts) };
 }
 
+/** W1-T17754 — a passed view whose exact-input attempt count was read before the pass's own success row. The count is taken
+ *  when the open-PR list is read, and passes reuse a list for minutes, so a review posted since still counts as none and
+ *  the pass asks for it again. Only the newest full verdict of the same head and input, a success, moves the count.
+ *  OBSERVED 2026-12-21 on #23093: posted 22:46:35Z, held as "no matching completed review.posted evidence" at 22:54:33Z
+ *  from a list read at 22:42:32Z, while the same pass deduped the review as already DELIVERED. */
+export function reviewAttemptsSettledFromDeliveredSuccess(
+  pr: OpenPrView,
+  delivered: boolean,
+  lines: ReadonlyArray<Record<string, unknown>>,
+): OpenPrView | undefined {
+  if (!delivered || pr.reviewState !== "success" || pr.priorReviewAttemptsForInput !== 0) return undefined;
+  const posted = postedRowsForInput(pr, lines);
+  const row = newestFullVerdictRow(posted);
+  if (row?.state !== "success" || typeof row.ts !== "string") return undefined;
+  return { ...pr, priorReviewAttemptsForInput: posted.length, reviewInputLastAttemptAt: row.ts };
+}
+
 function deliveredFailureView(
   pr: OpenPrView,
   lines: ReadonlyArray<Record<string, unknown>>,
@@ -16021,12 +16038,22 @@ export function fleetAnswerWouldRearm(pr: OpenPrView, policy: SweepPolicy, now: 
   return selectDispositionRule(probe, policy, now).rule === ANSWER_REARM_RULE;
 }
 
-/** Read unread rollups and CI waits once more before deriving the pass's actions.
+/** W1-T17754 — did the fleet's own full success for this exact head and input land after the open-PR list was read? The list
+ *  then predates the verdict, so its checks, review state and attempt count may all be old: the PR is read once more. */
+export function passedSinceListRead(
+  pr: OpenPrView, listReadStartedAtMs: number | undefined, lines: ReadonlyArray<Record<string, unknown>>,
+): boolean {
+  if (listReadStartedAtMs === undefined) return false;
+  const row = newestFullVerdictRow(postedRowsForInput(pr, lines));
+  return row?.state === "success" && Date.parse(String(row.ts)) > listReadStartedAtMs;
+}
+
+/** Read unread rollups, CI waits and PRs passed since the list once more before deriving the pass's actions.
  *  A failed read keeps the original view. A rate-limit refusal ends the re-reads:
  *  every later one would spend the same exhausted budget. */
 async function rereadWaitingRollups(
   openPrs: OpenPrView[], reread: SweepDeps["rereadPrAtAct"], stop: () => boolean,
-  policy: SweepPolicy, now: number,
+  policy: SweepPolicy, now: number, passedSinceList: (pr: OpenPrView) => boolean,
 ): Promise<{ openPrs: OpenPrView[]; rowFields: Map<number, Record<string, unknown>> }> {
   const views = [...openPrs];
   const rowFields = new Map<number, Record<string, unknown>>();
@@ -16036,14 +16063,16 @@ async function rereadWaitingRollups(
     const pendingCi = pr.checksState === "pending" && pr.isDraft !== true &&
       (pr.reviewState === "success" || pr.reviewState === "pending") &&
       disposition.disposition === "wait" && disposition.blocker === "awaiting-ci";
-    if (pr.rollupUnreadable !== true && !pendingCi) continue;
+    const passedSince = passedSinceList(pr);
+    if (pr.rollupUnreadable !== true && !pendingCi && !passedSince) continue;
     if (stop()) break;
     try {
       const fresh = await reread(pr);
       if (fresh === undefined) rowFields.set(pr.prNumber, { rollup_reread_error: "the re-read found the PR no longer open" });
       else if (fresh.rollupUnreadable !== true) {
         views[index] = fresh;
-        rowFields.set(pr.prNumber, { rollup_reread: true, ...(pendingCi ? { pending_ci_reread: true } : {}) });
+        rowFields.set(pr.prNumber, { rollup_reread: true, ...(pendingCi ? { pending_ci_reread: true } : {}),
+          ...(passedSince ? { passed_since_list_reread: true } : {}) });
       }
     } catch (error) {
       // The reason rides this PR's disposed row; the original view keeps it waiting.
@@ -28715,8 +28744,11 @@ async function runSweepPinned(
   // W1-T7736: the sweep never disposes, reviews, fixes or refreshes a merge-queue rehearsal's replay PR.
   for (const pr of openPrs.filter(isMergeQueueReplayPr)) log("sweep.replay_pr_excluded", { pr_number: pr.prNumber, head_ref: pr.headRefName });
   openPrs = openPrs.filter((pr) => !isMergeQueueReplayPr(pr));
+  let rowsAtStart: ReadonlyArray<Record<string, unknown>> | undefined;
   const rollupRereads = await rereadWaitingRollups(openPrs, deps.dryRun ? undefined : deps.rereadPrAtAct,
-    () => deps.continueReviewAdmissions?.restartDecided?.() === true, policy, now);
+    () => deps.continueReviewAdmissions?.restartDecided?.() === true, policy, now,
+    (pr) => deps.listReadStartedAtMs !== undefined &&
+      passedSinceListRead(pr, deps.listReadStartedAtMs, rowsAtStart ??= readLedger(deps.ledgerPath)));
   openPrs = rollupRereads.openPrs;
   const mergeBaseKey = (pr: OpenPrView) => `${pr.prNumber}@${pr.headSha}`;
   const judgmentPool = sweepJudgmentPool(deps);
@@ -31598,6 +31630,7 @@ async function runSweepPinned(
     const settledView = reviewViewSettledFromDeliveredFailure(pr, prior.reviewDelivered.has(reviewOutcomeKeyForPr(pr)),
       ledgerLines, reviewOutcomeKeyForPr(pr));
     if (settledView !== undefined) pr = settledView.view;
+    pr = reviewAttemptsSettledFromDeliveredSuccess(pr, prior.reviewDelivered.has(reviewOutcomeKeyForPr(pr)), ledgerLines) ?? pr;
     const hostGapRefusal = prior.reviewHostGapRefusals.get(reviewOutcomeKeyForPr(pr));
     const dispositionView = promiseHarvestRetryView(completedRefusalRetryView(pr, prior), ledgerLines, deps.sampleLoad, now,
       claimHeartbeats);
@@ -40575,8 +40608,14 @@ function reviewAdmissionQueueDepth(
  *  it posted itself. Every other blocker keeps its own lane. */
 function reviewerCodeAdmissionDue(pr: OpenPrView, policy: SweepPolicy, now: number,
   lines: ReadonlyArray<Record<string, unknown>>): boolean {
-  const disposition = deriveDisposition(pr, policy, now).disposition;
+  const derived = deriveDisposition(pr, policy, now);
+  const disposition = derived.disposition;
   if (isReviewLaneDisposition(disposition)) return true;
+  // W1-T16930: the parked-PR remedy hands this contradictory failure to review. Count it before the light pass
+  // selects its batch, too; otherwise only a full sweep can reach that remedy. Outcome dedup still gates admission.
+  if (derived.reason === CONTRADICTORY_REASON && pr.checksState === "green" &&
+      pr.requiredContextsUnreadable !== true && pr.isPlanFiling !== true && pr.isDraft !== true &&
+      (pr.unmetCriteria?.length ?? 0) === 0) return true;
   if (disposition === "wait") return (pr as SweepPrView).requeuePendingUnreviewed === true;
   return disposition === "mergeable" && reviewerCodeRequeueStanding(pr, lines).queued;
 }
