@@ -52,6 +52,7 @@ import { makeTempDir, removeOwnedTree } from "./tmp.js";
 import { createProofCache, ProofCacheUnavailableError, type ProofCache, type ProofCacheRelease } from "./proof-cache.js";
 import { acquireProofCpuAdmission, acquireTestSlotAsync, defaultTestSlots, lowPriorityCommand, PROOF_CPU_ADMISSION_WAIT_STEP, readHostLoad, testRunArgv, testRunConcurrency, testSlotExecutionAllowed, type BinaryProbe, type HostLoad, type ProofCpuAdmission, type TestSlotLease } from "./test-slot.js";
 import { hashInstallInputs, installHashMarkerPath } from "./install-hash.js";
+import { installCommand, installToolError, resolveInstallTool, type InstallTool } from "./install-tool.js";
 import { dependencySeedRootChoice, primeRefusalReceipt, SEED_LOCK_RECLAIMED, type DependencyGenerationRefusalReceipt } from "./dependency-seeds.js";
 import { configPath } from "./config.js";
 import { collectVisualEvidence, visualEvidenceLines, type SideCapturer, type VisualEvidence } from "./review-visual-evidence.js";
@@ -3202,7 +3203,11 @@ export const REVIEWER_PROOF_SEED_STORE = "proof-dependency-seeds";
 const PROOF_INSTALL_STEP = "review.proof_install";
 const DEPENDENCY_SEED_SCRIPT = fileURLToPath(new URL("../../scripts/dependency-seeds.mjs", import.meta.url));
 
-type ProofInstallPlan = { arm: "npm-ci" } | { arm: "seed"; store: "account" | "state-dir"; root: string };
+type PnpmTool = Extract<InstallTool, { kind: "pnpm" }>;
+type RefusedTool = Extract<InstallTool, { kind: "refused" }>;
+type ProofInstallPlan = { arm: "npm-ci" } | { arm: "pnpm"; tool: PnpmTool } | { arm: "refused"; tool: RefusedTool }
+  | { arm: "seed"; store: "account" | "state-dir"; root: string };
+type RunnablePlan = Exclude<ProofInstallPlan, { arm: "refused" }>;
 type PrimeResult = { status?: unknown; key?: unknown; installed?: unknown; lockReclaimed?: unknown };
 type InstallAttempt = { error?: string; prime?: PrimeResult; key?: string; receipt?: DependencyGenerationRefusalReceipt };
 /** Why a tree takes npm ci (null when nothing was tried first), and the seed key a failed prime reached, if any. */
@@ -3221,7 +3226,7 @@ export interface ProofPriming {
 const PROOF_TREE_PRIMING: ProofPriming = { proofTree: true };
 
 interface ProofInstallRecord {
-  install: "reused" | "fresh" | "npm-ci" | "none";
+  install: "reused" | "fresh" | "npm-ci" | "pnpm" | "none";
   seed_key: string | null;
   seed_store: "account" | "state-dir" | null;
   ok: boolean;
@@ -3233,7 +3238,12 @@ interface ProofInstallRecord {
  *  explicit disable keeps npm ci; only a proof run's priming of a checkout the reviewer created reaches the state-dir
  *  store. */
 function proofInstallPlan(cwd: string, nodeModulesExists: boolean, stateDir: ProofStateDir, priming: ProofPriming): ProofInstallPlan {
-  if (nodeModulesExists) return { arm: "npm-ci" };
+  // W1-T17911: the checkout's own lockfile picks the tool; the seed store reads npm's only.
+  const tool = resolveInstallTool(cwd);
+  if (tool.kind === "refused" && tool.stage !== "no_lockfile") return { arm: "refused", tool };
+  if (tool.kind === "pnpm") return { arm: "pnpm", tool };
+  // With no lockfile npm still runs, as before, and its refusal is recorded under a plain reason (failedInstall).
+  if (nodeModulesExists || tool.kind === "refused") return { arm: "npm-ci" };
   const choice = dependencySeedRootChoice();
   if (choice.kind === "configured") return { arm: "seed", store: "account", root: choice.root };
   if (choice.kind === "disabled" || priming.proofTree !== true || !reviewerOwnedCheckouts.has(resolve(cwd))) return { arm: "npm-ci" };
@@ -3242,7 +3252,11 @@ function proofInstallPlan(cwd: string, nodeModulesExists: boolean, stateDir: Pro
   return { arm: "seed", store: "state-dir", root: join(dir, REVIEWER_PROOF_SEED_STORE) };
 }
 
-function proofInstallCommand(cwd: string, plan: ProofInstallPlan): [string, readonly string[], NodeJS.ProcessEnv] {
+function proofInstallCommand(cwd: string, plan: RunnablePlan): [string, readonly string[], NodeJS.ProcessEnv] {
+  if (plan.arm === "pnpm") {
+    const { command, args, env } = installCommand(plan.tool, proofInstallEnv(), { npmArgs: PROOF_INSTALL_ARGS, proof: true });
+    return [command, args, env];
+  }
   if (plan.arm === "npm-ci") return ["npm", PROOF_INSTALL_ARGS, proofInstallEnv()];
   const env = proofInstallEnv();
   // The state-dir store installs with npm's own cache (HOME/.npm, the one npm ci uses today), never a cold one of its own.
@@ -3291,6 +3305,14 @@ function afterSeedPrime(cwd: string, plan: Extract<ProofInstallPlan, { arm: "see
   return { fallback: reason, key, ...receipt };
 }
 
+/** W1-T17911: a tool refusal's row names its reason; a pnpm install has no seed to name. */
+function pnpmRecord(attempt: InstallAttempt): ProofInstallRecord {
+  return { install: "pnpm", seed_key: null, seed_store: null, ok: attempt.error === undefined, reason: attempt.error ?? null };
+}
+function refusedRecord(tool: RefusedTool): ProofInstallRecord {
+  return { install: "none", seed_key: null, seed_store: null, ok: false, reason: tool.reason };
+}
+
 const NO_FALLBACK: NpmCiFallback = { fallback: null, key: null };
 
 function npmCiRecord(plan: ProofInstallPlan, seeded: NpmCiFallback, attempt: InstallAttempt): ProofInstallRecord {
@@ -3323,7 +3345,7 @@ function recordProofInstall(cwd: string, stateDir: ProofStateDir, record: ProofI
 }
 
 /** A seed prime prints its result as one JSON line; unreadable output is the attempt's failure, never a throw. */
-function readInstall(plan: ProofInstallPlan, stdout: string): InstallAttempt {
+function readInstall(plan: RunnablePlan, stdout: string): InstallAttempt {
   return plan.arm === "seed" ? { prime: JSON.parse(stdout.trim().split("\n").at(-1) || "{}") as PrimeResult } : {};
 }
 
@@ -3332,34 +3354,37 @@ function failedInstallSeedKey(error: unknown, reason: string): string | undefine
   return FAILED_PRIME_SEED_KEY.exec(stderr || reason)?.[1];
 }
 
-function failedInstall(plan: ProofInstallPlan, error: unknown): InstallAttempt {
+function failedInstall(cwd: string, plan: RunnablePlan, raw: unknown): InstallAttempt {
+  const tool = plan.arm === "npm-ci" ? resolveInstallTool(cwd) : undefined;
+  if (tool?.kind === "refused") return { error: tool.reason };
+  const error = plan.arm === "pnpm" ? installToolError(plan.tool, raw) : raw;
   const receipt = plan.arm === "seed" ? primeRefusalReceipt((error as { stderr?: unknown } | null)?.stderr) : undefined;
   const reason = receipt?.reason ?? installFailure(error);
   return { error: reason, key: receipt?.generation ?? failedInstallSeedKey(error, reason), receipt };
 }
 
-function proofInstallTimeout(plan: ProofInstallPlan): number | undefined {
+function proofInstallTimeout(plan: RunnablePlan): number | undefined {
   // The state-dir child bounds its lock wait and package install separately.
   return plan.arm === "seed" && plan.store === "state-dir" ? undefined : 120_000;
 }
 
-function attemptInstallSync(exec: typeof execFileSync, cwd: string, plan: ProofInstallPlan): InstallAttempt {
+function attemptInstallSync(exec: typeof execFileSync, cwd: string, plan: RunnablePlan): InstallAttempt {
   const [command, args, env] = proofInstallCommand(cwd, plan);
   try {
     return readInstall(plan, String(exec(command, args, { cwd, env, stdio: "pipe", timeout: proofInstallTimeout(plan), killSignal: "SIGKILL" }) ?? ""));
   } catch (error) {
     // execFileSync puts a failed prime's receipt in the thrown error's stderr buffer.
-    return failedInstall(plan, error);
+    return failedInstall(cwd, plan, error);
   }
 }
 
-async function attemptInstallAsync(exec: typeof execFileAsync, cwd: string, plan: ProofInstallPlan): Promise<InstallAttempt> {
+async function attemptInstallAsync(exec: typeof execFileAsync, cwd: string, plan: RunnablePlan): Promise<InstallAttempt> {
   const [command, args, env] = proofInstallCommand(cwd, plan);
   try {
     return readInstall(plan, await exec(command, args, { cwd, env, timeout: proofInstallTimeout(plan), killSignal: "SIGKILL" }));
   } catch (error) {
     // The async spawner also attaches stderr, including any receipt the child wrote.
-    return failedInstall(plan, error);
+    return failedInstall(cwd, plan, error);
   }
 }
 
@@ -3418,6 +3443,10 @@ export function ensureDeps(
     recordProofInstall(cwd, stateDir, unplannedRecord(error), startedMs);
     return runnerIsPresent();
   }
+  if (plan.arm === "refused" || plan.arm === "pnpm") {
+    recordProofInstall(cwd, stateDir, plan.arm === "refused" ? refusedRecord(plan.tool) : pnpmRecord(attemptInstallSync(exec, cwd, plan)), startedMs);
+    return runnerIsPresent();
+  }
   const seeded = plan.arm === "seed" ? afterSeedPrime(cwd, plan, attemptInstallSync(exec, cwd, plan)) : NO_FALLBACK;
   const record = "fallback" in seeded ? npmCiRecord(plan, seeded, attemptInstallSync(exec, cwd, { arm: "npm-ci" })) : seeded;
   recordProofInstall(cwd, stateDir, record, startedMs);
@@ -3456,6 +3485,10 @@ export async function ensureDepsAsync(
     throw error;
   }
   const install = (async () => {
+    if (plan.arm === "refused" || plan.arm === "pnpm") {
+      recordProofInstall(cwd, stateDir, plan.arm === "refused" ? refusedRecord(plan.tool) : pnpmRecord(await attemptInstallAsync(exec, cwd, plan)), startedMs);
+      return;
+    }
     const seeded = plan.arm === "seed" ? afterSeedPrime(cwd, plan, await attemptInstallAsync(exec, cwd, plan)) : NO_FALLBACK;
     const record = "fallback" in seeded ? npmCiRecord(plan, seeded, await attemptInstallAsync(exec, cwd, { arm: "npm-ci" })) : seeded;
     recordProofInstall(cwd, stateDir, record, startedMs);
@@ -3512,6 +3545,18 @@ function releaseOwnedCache(whitelisted: WhitelistedProof, cache: ProofCache | un
   whitelisted.proofCacheRelease = outcome;
 }
 
+/** The staged refresh's install. npm keeps its own command; pnpm runs as a proof install does (W1-T17911). */
+function toolchainInstallCommand(tool: Exclude<InstallTool, RefusedTool>): [string, readonly string[], { env?: NodeJS.ProcessEnv }] {
+  if (tool.kind === "npm") return ["npm", ["ci"], {}];
+  const { command, args, env } = installCommand(tool, proofInstallEnv(), { npmArgs: [], proof: true });
+  return [command, args, { env }];
+}
+
+function copyToolchainInputs(tool: Exclude<InstallTool, RefusedTool>, from: string, stage: string): void {
+  const names = tool.kind === "npm" ? ["package.json", "package-lock.json"] : tool.inputs.filter((name) => existsSync(join(from, name)));
+  for (const name of names) copyFileSync(join(from, name), join(stage, name));
+}
+
 /** Refresh a reviewer-owned checkout once after measured module-load failure. Worktrees link the
  * canonical install: invoke the package manager at that real root only when its installed hash
  * predates its own lockfile, never through the link (W1-T4933's freshness contract). */
@@ -3542,7 +3587,11 @@ export function refreshProofToolchain(
   }
   // Immutable dependency generations are borrowed state; only the maintained seed provisioner may replace them.
   if (linked && existsSync(join(installRoot, "ready.json"))) return false;
-  if (!existsSync(join(installRoot, "package-lock.json"))) return false;
+  const tool = resolveInstallTool(installRoot);
+  if (tool.kind === "refused") {
+    console.error(`review toolchain refresh refused: ${tool.reason}`);
+    return false;
+  }
   const installHash = hashInstallInputs(installRoot);
   const marker = installHashMarkerPath(installRoot);
   if (linked) {
@@ -3563,9 +3612,9 @@ export function refreshProofToolchain(
   let preserveBackup = false;
   try {
     stage = mkdtempSync(join(dirname(installRoot), ".rmd-review-stage-"));
-    copyFileSync(join(installRoot, "package.json"), join(stage, "package.json"));
-    copyFileSync(join(installRoot, "package-lock.json"), join(stage, "package-lock.json"));
-    exec("npm", ["ci"], { cwd: stage, stdio: "pipe", timeout: 120_000, killSignal: "SIGKILL" });
+    copyToolchainInputs(tool, installRoot, stage);
+    const [command, args, env] = toolchainInstallCommand(tool);
+    exec(command, args, { cwd: stage, stdio: "pipe", timeout: 120_000, killSignal: "SIGKILL", ...env });
     const stagedModules = join(stage, "node_modules");
     // npm ci for a package with no dependencies can succeed without creating this directory.
     mkdirSync(stagedModules, { recursive: true });
@@ -3634,7 +3683,11 @@ export async function refreshProofToolchainAsync(
   }
   // Keep asynchronous load-error recovery from reinstalling or swapping a borrowed dependency generation.
   if (linked && existsSync(join(installRoot, "ready.json"))) return false;
-  if (!existsSync(join(installRoot, "package-lock.json"))) return false;
+  const tool = resolveInstallTool(installRoot);
+  if (tool.kind === "refused") {
+    console.error(`review toolchain refresh refused: ${tool.reason}`);
+    return false;
+  }
   const installHash = hashInstallInputs(installRoot);
   const marker = installHashMarkerPath(installRoot);
   if (linked) {
@@ -3655,10 +3708,12 @@ export async function refreshProofToolchainAsync(
   let preserveBackup = false;
   try {
     stage = mkdtempSync(join(dirname(installRoot), ".rmd-review-stage-"));
-    copyFileSync(join(installRoot, "package.json"), join(stage, "package.json"));
-    copyFileSync(join(installRoot, "package-lock.json"), join(stage, "package-lock.json"));
+    copyToolchainInputs(tool, installRoot, stage);
     if (ops.install) await ops.install(stage);
-    else await execFileAsync("npm", ["ci"], { cwd: stage, timeout: 120_000, killSignal: "SIGKILL" });
+    else {
+      const [command, args, env] = toolchainInstallCommand(tool);
+      await execFileAsync(command, args, { cwd: stage, timeout: 120_000, killSignal: "SIGKILL", ...env });
+    }
     const stagedModules = join(stage, "node_modules");
     // npm ci for a package with no dependencies can succeed without creating this directory.
     mkdirSync(stagedModules, { recursive: true });

@@ -3,6 +3,8 @@ import { createHash, randomBytes } from "node:crypto";
 import { closeSync, constants, fstatSync, lstatSync, mkdtempSync, openSync, readFileSync, readSync, readdirSync, realpathSync, rmSync, writeFileSync, type Stats } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { GENERIC_EXIT_CODE, RmdError } from "./errors.js";
+import { hashInstallInputs } from "./install-hash.js";
+import { lockedVersion } from "./install-tool.js";
 
 export const FS_MODULE_CACHE_MIN_MAJOR = 5;
 export const PROOF_CACHE_DIR_PREFIX = ".rmd-vitest-cache-";
@@ -20,14 +22,11 @@ export function vitestCacheCapability(cwd: string): ProofCacheCapability {
     if (typeof version !== "string") return { supported: false, required: true, reason: "installed Vitest metadata carries no version" };
     const match = /^(\d+)\.\d+\.\d+$/.exec(version);
     if (match === null) return { supported: false, required: true, reason: "installed Vitest version is not parseable" };
-    const pkg = readFileSync(join(cwd, "package.json"), "utf8");
-    const lock = readFileSync(join(cwd, "package-lock.json"), "utf8");
-    const pinned: unknown = JSON.parse(lock).packages?.["node_modules/vitest"]?.version;
-    if (pinned !== version) return { supported: false, required: true, reason: "installed Vitest does not match the checkout lockfile pin" };
+    if (lockedVersion(cwd, "vitest") !== version) return { supported: false, required: true, reason: "installed Vitest does not match the checkout lockfile pin" };
     if (Number(match[1]) < FS_MODULE_CACHE_MIN_MAJOR) return { supported: false, required: false, reason: "pinned Vitest predates the persistent module cache" };
     if (Number(match[1]) !== FS_MODULE_CACHE_MIN_MAJOR) return { supported: false, required: true, reason: "installed Vitest cache capability is outside the reviewed 5.x contract" };
     const cli = readFileSync(join(cwd, "node_modules/vitest/vitest.mjs"));
-    const installIdentity = createHash("sha256").update(pkg).update("\0").update(lock).update("\0").update(manifest).update("\0").update(cli).digest("hex");
+    const installIdentity = createHash("sha256").update(hashInstallInputs(cwd)).update("\0").update(manifest).update("\0").update(cli).digest("hex");
     return { supported: true, version, installIdentity };
   } catch (error) {
     return { supported: false, required: true, reason: "installed Vitest capability unreadable (" + errorCode(error) + ")" };

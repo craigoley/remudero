@@ -15,7 +15,7 @@
  * import path unchanged; no test needs an import rewrite for the move alone.
  */
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
 /**
@@ -27,10 +27,13 @@ import { join } from "node:path";
  * throwing — deterministic either way, never a crash on a repo with no lockfile yet.
  * This is a change-detector, not a security digest — collision resistance beyond
  * "npm's own two source files changed" is not the property being relied on.
+ *
+ * W1-T17911: a pnpm checkout's `pnpm-lock.yaml`, `pnpm-workspace.yaml` and `.npmrc` join the hash, so a changed
+ * pnpm lockfile gets its own tree. A checkout without a `pnpm-lock.yaml` hashes exactly as before.
  */
 export function hashInstallInputs(
   repoDir: string,
-  deps: { readFile?: (p: string) => string } = {},
+  deps: { readFile?: (p: string) => string; exists?: (p: string) => boolean } = {},
 ): string {
   const readFile = deps.readFile ?? ((p: string) => {
     try {
@@ -43,7 +46,11 @@ export function hashInstallInputs(
   });
   const pkg = readFile(join(repoDir, "package.json"));
   const lock = readFile(join(repoDir, "package-lock.json"));
-  return createHash("sha256").update(pkg).update("\0").update(lock).digest("hex");
+  const hash = createHash("sha256").update(pkg).update("\0").update(lock);
+  if ((deps.exists ?? existsSync)(join(repoDir, "pnpm-lock.yaml"))) {
+    for (const name of ["pnpm-lock.yaml", "pnpm-workspace.yaml", ".npmrc"]) hash.update(`\0${name}\0`).update(readFile(join(repoDir, name)));
+  }
+  return hash.digest("hex");
 }
 
 /** Where the last-successful-install hash is persisted — inside `node_modules` itself
