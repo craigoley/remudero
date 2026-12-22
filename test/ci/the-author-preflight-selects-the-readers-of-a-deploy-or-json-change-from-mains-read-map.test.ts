@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, symlinkSync, writeFileSync } from "node:fs";
+import { spawnSync, type SpawnSyncOptionsWithStringEncoding } from "node:child_process";
+import { mkdirSync, readdirSync, readFileSync, renameSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 
@@ -8,6 +9,7 @@ import {
   type AffectedSelection, type AffectedSuitesInput, type ReadMapInput,
 } from "#src/lib/affected-suites.js";
 import { IMPACT_MAP_STALENESS_BOUND } from "#src/lib/test-impact-map.js";
+import { ghShim } from "#test/helpers/gh-shim.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
@@ -250,27 +252,31 @@ test("W1-T12505 criterion 8: replaying #19578 with every suite unknown selects n
   assert.ok(deploy.suites.length > 0 && deploy.suites.length < suites.length, `${deploy.suites.length} of ${suites.length}`);
 });
 
-/** A `gh` on PATH that logs its argv, lists run 9 then 8, and downloads the artifact only from `holds`. */
-function ghStub(t: TestContext, holds: number) {
+/** The shared `gh` shim first on PATH: it lists run 9 then 8, and run 9 holds no artifact. */
+function nightlyGh(t: TestContext) {
+  const shim = ghShim([
+    { when: "run list", stdout: '[{"databaseId":9},{"databaseId":8}]' },
+    { when: "run download 9", stderr: "no valid artifacts found to download", exit: 1 },
+  ]);
   const dir = ownedFixtureDir(t, "nightly-gh").dir;
-  const log = join(dir, "calls");
-  writeFileSync(join(dir, "gh"), `#!/bin/sh
-printf '%s\\n' "$*" >> '${log}'
-[ "$2" = list ] && { printf '[{"databaseId":9},{"databaseId":8}]'; exit 0; }
-[ "$3" = ${holds} ] || { echo 'no valid artifacts found to download' >&2; exit 1; }
-while [ "$1" != --dir ]; do shift; done
-printf '{"run":${holds}}' > "$2/read-map.json"
-`, { mode: 0o755 });
   const before = { PATH: process.env.PATH, RMD_GH_CACHE_HOME: process.env.RMD_GH_CACHE_HOME, RMD_GH_SHARED_READ_GAP_MS: process.env.RMD_GH_SHARED_READ_GAP_MS };
   t.after(() => {
     for (const [key, value] of Object.entries(before)) if (value === undefined) delete process.env[key]; else process.env[key] = value;
   });
-  Object.assign(process.env, { PATH: `${dir}:${before.PATH}`, RMD_GH_CACHE_HOME: join(dir, "transport"), RMD_GH_SHARED_READ_GAP_MS: "0" });
-  return { dir, calls: () => (existsSync(log) ? readFileSync(log, "utf8").trim().split("\n") : []) };
+  Object.assign(process.env, { PATH: `${shim.dir}:${before.PATH}`, RMD_GH_CACHE_HOME: join(dir, "transport"), RMD_GH_SHARED_READ_GAP_MS: "0" });
+  /** The real child, once the shim knows which folder this download asked for. */
+  const spawn = (file: string, args: string[], opts: SpawnSyncOptionsWithStringEncoding) => {
+    const request = JSON.parse(args.at(-1)!) as { args: string[] };
+    if (request.args[1] === "download") {
+      shim.addRoute({ when: "run download 8", writes: { path: join(request.args.at(-1)!, "read-map.json"), content: '{"run":8}' } });
+    }
+    return spawnSync(file, args, opts);
+  };
+  return { dir, calls: () => shim.calls(), spawn };
 }
 
 test("W1-T12505 criterion 9: the default nightly fetch goes through the GitHub transport and is off under the test runner", (t) => {
-  const gh = ghStub(t, 8);
+  const gh = nightlyGh(t);
   const f = fixture(t, (write) => write(UNIT, "echo 2\n"));
   // No fetch injected: the author falls back to today's selection, names why, and no `gh` is started.
   const off = author.authorSelection(f.root, [UNIT], `${f.base}...HEAD`);
@@ -286,7 +292,7 @@ test("W1-T12505 criterion 9: the default nightly fetch goes through the GitHub t
   const cacheDir = join(gh.dir, "cache");
   mkdirSync(cacheDir);
   writeFileSync(join(cacheDir, "read-map-3-read-map.json"), "an older night's map");
-  const ask = (over = {}) => author.fetchNightlyArtifact({ root: f.root, artifact: "read-map", file: "read-map.json", cacheDir, ...over });
+  const ask = (over = {}) => author.fetchNightlyArtifact({ root: f.root, artifact: "read-map", file: "read-map.json", cacheDir, spawn: gh.spawn as never, ...over });
   const fetched = ask();
   assert.equal(readFileSync(fetched.path!, "utf8"), '{"run":8}', "the newest run that holds the artifact answers");
   assert.deepEqual(readdirSync(cacheDir), ["read-map-8-read-map.json"], "one map is kept and no download folder");
@@ -296,7 +302,7 @@ test("W1-T12505 criterion 9: the default nightly fetch goes through the GitHub t
   const downloads = () => gh.calls().filter((call) => call.startsWith("run download 8")).length;
   assert.deepEqual([ask(), downloads()], [fetched, 1], "a cached map is not downloaded again");
 
-  assert.match(ask({ artifact: "absent", file: "other.json" }).problem!, /none in the newest 2 successful run\(s\) \(run 8: .*other\.json/);
+  assert.match(ask({ artifact: "absent", file: "other.json", spawn: undefined }).problem!, /none in the newest 2 successful run\(s\) \(run 8: .*other\.json/);
 });
 
 test("W1-T12505: every way the nightly fetch fails is a named problem inside its bound", (t) => {
