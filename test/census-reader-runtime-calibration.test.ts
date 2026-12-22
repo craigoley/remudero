@@ -379,7 +379,7 @@ test("without a snapshot the reader calibration keeps its git-derived context an
   assert.equal(errors.some((line) => /snapshot/.test(line)), false);
 });
 
-test("a snapshot reader whose one run is incomplete is NOT MEASURED and names the reader", (t) => {
+test("a snapshot reader that cannot be calibrated is NOT MEASURED and names the reader", (t) => {
   const skip = 'test("reader skipped", { skip: true }, () => {});';
   for (const [head, base] of [[skip, null], ['test("reader red", () => assert.fail());', skip]] as const) {
     const round = snapshotRound(t, head, base);
