@@ -187,7 +187,11 @@ The parts of the decision:
     The check-proof callers pass none, so the hit rate reads from the
     plan-PR preflight's existing `plan_pr.check_proof_child` reason.
   - **Retention.** A stored hash is dropped once no main revision of the
-    last day and no live worktree uses it. "Used by main" means its
+    last 3 hours and no live worktree uses it. While less than 20% of the
+    store's disk is free the window is 1 hour, and below 5% it is 15
+    minutes. It was 24 hours until
+    2026-12-22, when seven instances' stores held 20.7 GiB, all of it one
+    day of merges. "Used by main" means its
     directory's mtime is refreshed by each `built`/`present`/hit.
     "Used by a live worktree" means the source hash a registered
     worktree's own manifest names. There is no fixed count.
