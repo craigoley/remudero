@@ -1374,9 +1374,9 @@ export function bodyCreditedMerges(git: CiFrictionGit, refName: string, ids: rea
   if (wanted.size === 0) return merges;
   const grep = `--grep=^Remudero-Task:[[:space:]]*(${[...wanted].join("|")})[[:space:]]*$`;
   for (const record of git(["log", refName, "-E", grep, "--format=%x1e%cI%x1f%B"]).split("\x1e")) {
-    const [at, body] = record.split("\x1f");
+    const [at = "", body] = record.split("\x1f");
     // `git log` lists newest first, so overwriting keeps the oldest crediting commit.
-    if (!at?.trim() || body === undefined) continue;
+    if (at.trim() === "" || body === undefined) continue;
     const pr = /^[^\n]*\(#(\d+)\)[ \t]*(?:\n|$)/.exec(body)?.[1];
     for (const id of trailerTaskIds(body)) if (wanted.has(id)) merges.set(id, { at: at.trim(), ...(pr ? { pr: Number(pr) } : {}) });
   }
