@@ -166,7 +166,8 @@ test("W1-T17939: the heartbeat starts the cleanup beside itself on a short disk"
   const tool = put(join(dir, "tool.mjs"), `import fs from "node:fs"; import { execFileSync } from "node:child_process";
     const wait = new Int32Array(new SharedArrayBuffer(4));
     while (!fs.existsSync(${JSON.stringify(join(dir, "go"))})) Atomics.wait(wait, 0, 0, 20);
-    fs.writeFileSync(${JSON.stringify(done)}, JSON.stringify({ root: process.env.RMD_ROOT, base: process.env.RMD_DISK_RELIEF_BASE, nice: execFileSync("ps", ["-o", "ni=", "-p", String(process.pid)], { encoding: "utf8" }).trim() }));`);
+    fs.writeFileSync(${JSON.stringify(`${done}.part`)}, JSON.stringify({ root: process.env.RMD_ROOT, base: process.env.RMD_DISK_RELIEF_BASE, nice: execFileSync("ps", ["-o", "ni=", "-p", String(process.pid)], { encoding: "utf8" }).trim() }));
+    fs.renameSync(${JSON.stringify(`${done}.part`)}, ${JSON.stringify(done)});`);
   const beat = (pct: string) =>
     spawnSync("bash", [join(REPO_ROOT, "scripts", "fleet-heartbeat.sh")], {
       encoding: "utf8", timeout: 60_000,
@@ -182,6 +183,5 @@ test("W1-T17939: the heartbeat starts the cleanup beside itself on a short disk"
   assert.equal(lock.status, 0, "the next beat can take its lock while the cleanup runs");
   put(join(dir, "go"));
   for (let i = 0; i < 400 && !existsSync(done); i++) wait(25);
-  wait(50);
   assert.deepEqual(JSON.parse(readFileSync(done, "utf8")), { root, base, nice: "19" });
 });
