@@ -357,7 +357,7 @@ test("W1-T4655: the new run.error verdict leaves the environmental re-offer stre
       { task_id: TASK_ID, run_id: runId, step: "run.error", error: "boom", ts },
       ...(withVerdict ? [{ task_id: TASK_ID, run_id: runId, step: "verdict", verdict: "failed", stage: "run.error", ts }] : []),
     );
-  const nowMs = Date.parse("2026-01-02T00:00:00.000Z");
+  const nowMs = Date.parse("2026-01-01T08:00:00.000Z"); // past the plain cooldown, inside the doubled one (W1-T17771)
   const latch = (withVerdict: boolean): boolean => {
     rows.length = 0;
     block("a", "2026-01-01T00:00:00.000Z");
@@ -367,6 +367,6 @@ test("W1-T4655: the new run.error verdict leaves the environmental re-offer stre
     block("e", "2026-01-01T00:40:00.000Z");
     return latestIndependentFailureBlock(rows, TASK_ID, undefined, nowMs);
   };
-  assert.equal(latch(false), true, "three consecutive environmental blocks stay durable (the pre-W1-T4655 ledger)");
+  assert.equal(latch(false), true, "three consecutive environmental blocks wait longer (the pre-W1-T4655 ledger)");
   assert.equal(latch(true), latch(false), "the thrown runs' new verdict rows must not reset that streak");
 });
