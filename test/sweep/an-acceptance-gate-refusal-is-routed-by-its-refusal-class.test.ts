@@ -176,7 +176,7 @@ test("W1-T13994 criterion 3: an operator-authored head escalates with the paths 
 
 test("W1-T13994 criterion 4: the gate, its refusal messages and every body repair are unchanged", async () => {
   // The gate prints one refusal line in the shape the sweep parses, and its scope message quotes each path.
-  const gate = readFileSync(join(REPO_ROOT, "scripts/acceptance-author-gate.mjs"), "utf8");
+  const gate = readFileSync(join(REPO_ROOT, "scripts/lib/acceptance-author-gate-core.mjs"), "utf8");
   assert.ok(gate.includes("console.error(`acceptance-author-gate: REFUSED (${result.defect}) — ${result.message}`);"));
   assert.ok(gate.includes('defect: "canonical-task-scope-exceeded",'));
   assert.ok(gate.includes("changes paths outside its merge-base scope: ${undeclared.map(path => JSON.stringify(path)).join(\", \")}"));

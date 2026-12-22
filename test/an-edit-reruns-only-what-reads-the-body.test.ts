@@ -37,10 +37,16 @@ function firesOnEdited(wf: Workflow): boolean {
   return wf.on?.pull_request?.types?.includes("edited") ?? false;
 }
 
+/** A script and the `scripts/lib` modules it re-exports: a CLI entry can be a thin shell over its library. */
+function scriptWithReexports(path: string, readScript: (path: string) => string): string {
+  const text = readScript(path);
+  return [text, ...[...text.matchAll(/^export \* from "\.\/(lib\/[\w.-]+\.mjs)";$/gm)].map((m) => readScript(`scripts/${m[1]!}`))].join("\n");
+}
+
 /** A job's run bodies plus the repo scripts they invoke — the body is usually read one layer down. */
 function runsAndScripts(wf: Workflow, readScript: (path: string) => string): string {
   const runs = Object.values(wf.jobs ?? {}).flatMap((j) => (j.steps ?? []).map((s) => s.run ?? ""));
-  const scripts = runs.flatMap((r) => [...r.matchAll(/\b(scripts\/[\w./-]+\.mjs)\b/g)].map((m) => readScript(m[1]!)));
+  const scripts = runs.flatMap((r) => [...r.matchAll(/\b(scripts\/[\w./-]+\.mjs)\b/g)].map((m) => scriptWithReexports(m[1]!, readScript)));
   return [...runs, ...scripts].join("\n");
 }
 
