@@ -17149,6 +17149,8 @@ export interface ArmedStalledPr {
     | "task-contract"; // W1-T3830
   /** W1-T5696: the main-side files that made a distance refresh worth its CI run and re-review. */
   matchingBaseFiles?: readonly string[];
+  /** W1-T17853: the PR's changed tests that read a main-changed file by its path, when they are why it is refreshed. */
+  matchingTestFiles?: readonly string[];
   /** Main changed a file this PR changed (or one its test names): the refresh {@link ownFilesRefreshCounts} counts. */
   ownFilesOverlap?: true;
 }
@@ -17224,10 +17226,10 @@ export function mergeStepReader(lines: ReadonlyArray<Record<string, unknown>>, p
 /** W1-T15505 — a PR whose only refresh cause is the write-only ledger step baseline is left to the arm step, which runs
  *  that gate on the merge with main and updates the branch itself unless the gate passes. A changed test that names
  *  another main-changed path, or whose source is unread, is another cause. */
-function leftToMergeStep(pr: OpenPrView, base: BaseChangedFiles | undefined, ready: ReadyRefreshFacts): boolean {
-  if (!onlyWriteOnlyBaselineRefreshes(pr.changedFiles, base) || ready.reachesMergeStep?.(pr) !== true) return false;
-  const { reached, unread } = testLiteralReach(pr, base, ready.readSource);
-  return !unread && onlyWriteOnlyBaselineRefreshes([...(pr.changedFiles ?? []), ...reached], base);
+function leftToMergeStep(pr: OpenPrView, base: BaseChangedFiles | undefined, ready: ReadyRefreshFacts): { left: boolean; reach?: TestReach } {
+  if (!onlyWriteOnlyBaselineRefreshes(pr.changedFiles, base) || ready.reachesMergeStep?.(pr) !== true) return { left: false };
+  const reach = testLiteralReach(pr, base, ready.readSource);
+  return { left: !reach.unread && onlyWriteOnlyBaselineRefreshes([...(pr.changedFiles ?? []), ...reach.reached], base), reach };
 }
 
 /** A passed PR that already took {@link OWN_FILES_REFRESH_BOUND} own-file refreshes merges as-is past main's later changes to its files. */
@@ -17236,37 +17238,46 @@ function pastOwnFilesBound(pr: OpenPrView, ready: ReadyRefreshFacts): boolean {
 }
 
 /** W1-T6022 — W1-T5696's overlap and baseline arms without the distance gate, plus one reach rule: a
- *  changed test file whose source names a path literal prefixing (at a segment) a main-changed path. */
+ *  changed test file whose source names a path literal prefixing (at a segment) a main-changed path it reads. */
 function readyRefreshCause(
   pr: OpenPrView,
   base: BaseChangedFiles | undefined,
   readSource: ReadyRefreshFacts["readSource"],
   pastBound = false,
-): { reason: "ready-overlap" | "ready-unknown" | undefined; files: string[]; ownFiles?: true } {
+): { reason: "ready-overlap" | "ready-unknown" | undefined; files: string[]; tests?: string[]; ownFiles?: true } {
   const cause = distanceRefreshCause(0, pr.changedFiles, base, Infinity, { pastOwnFilesBound: pastBound });
   if (cause.reason === "distance-unknown") return { reason: "ready-unknown", files: [] };
   // A baseline-only cause keeps the ready-overlap reason but is no own-file refresh (#22280 review).
   if (cause.reason === "distance-overlap") return { reason: "ready-overlap", files: cause.files, ownFiles: true };
   if (cause.reason !== undefined) return { reason: "ready-overlap", files: cause.files };
   if (pastBound) return { reason: undefined, files: [] };
-  const { reached, unread } = testLiteralReach(pr, base, readSource);
-  if (reached.size > 0) return { reason: "ready-overlap", files: [...reached], ownFiles: true };
+  const { reached, tests, unread } = testLiteralReach(pr, base, readSource);
+  if (reached.size > 0) return { reason: "ready-overlap", files: [...reached], tests, ownFiles: true };
   return { reason: unread ? "ready-unknown" : undefined, files: [] };
 }
 
-/** The main-changed paths a literal in one of the PR's changed tests names, and whether any of those tests was unread. */
-function testLiteralReach(pr: OpenPrView, base: BaseChangedFiles | undefined, readSource: ReadyRefreshFacts["readSource"]): { reached: Set<string>; unread: boolean } {
-  let unread = false;
-  const reached = new Set<string>();
+/** The main-changed paths the PR's changed tests read by a path they name, those tests, and whether any was unread. */
+interface TestReach { reached: Set<string>; tests: string[]; unread: boolean }
+
+/** W1-T17853: a named src/ path counts unless {@link sourceFilesATestReads} shows the test never reads it; every other
+ *  named path counts. */
+function testLiteralReach(pr: OpenPrView, base: BaseChangedFiles | undefined, readSource: ReadyRefreshFacts["readSource"]): TestReach {
+  const reach: TestReach = { reached: new Set(), tests: [], unread: false };
   for (const path of readSource ? (pr.changedFiles ?? []).filter((f) => /\.test\.[cm]?[jt]s$/.test(f)) : []) {
     const source = readSource!(pr, path);
-    if (source === undefined) unread = true;
-    const literals = source?.match(/[\w.-]+(?:\/[\w.-]+)+\/?/g) ?? [];
-    for (const f of base?.files ?? []) {
-      if (literals.some((l) => f === l || f.startsWith(l.endsWith("/") ? l : `${l}/`))) reached.add(f);
+    if (source === undefined) {
+      reach.unread = true;
+      continue;
     }
+    const literals = source.match(/[\w.-]+(?:\/[\w.-]+)+\/?/g) ?? [];
+    const named = (base?.files ?? []).filter((f) => literals.some((l) => f === l || f.startsWith(l.endsWith("/") ? l : `${l}/`)));
+    const inSource = named.filter((f) => f.startsWith("src/"));
+    const read = new Set(inSource.length === 0 ? [] : sourceFilesATestReads(path, source, inSource, (file) => readSource!(pr, file)));
+    const reached = named.filter((f) => !f.startsWith("src/") || read.has(f));
+    if (reached.length > 0) reach.tests.push(path);
+    for (const f of reached) reach.reached.add(f);
   }
-  return { reached, unread };
+  return reach;
 }
 
 /** W1-T528 — the terminal outcome of ONE `gh pr update-branch` request. `"updated"`: GitHub ACCEPTED
@@ -17378,20 +17389,26 @@ export function openPrsBehindMain(
     let reason: NonNullable<ArmedStalledPr["updateReason"]> = staleBlocked ? "stale-blocked" : "distance";
     let matching: string[] = [];
     let ownFiles = false;
+    let tests: readonly string[] = [];
     if (readyBelowGate) {
       if (ready.incidentHold === true || ready.spentHeads?.has(`${pr.prNumber}@${pr.headSha}`)) continue;
       const cause = readyRefreshCause(pr, baseChangedFilesByPr.get(pr.prNumber), ready.readSource, pastOwnFilesBound(pr, ready));
-      if (cause.reason === undefined || leftToMergeStep(pr, baseChangedFilesByPr.get(pr.prNumber), ready)) continue;
+      const { left, reach } = cause.reason === undefined ? { left: true } : leftToMergeStep(pr, baseChangedFilesByPr.get(pr.prNumber), ready);
+      if (cause.reason === undefined || left) continue;
       reason = cause.reason;
-      matching = cause.files;
+      matching = [...new Set([...cause.files, ...(reach?.reached ?? [])])];
+      tests = cause.tests ?? reach?.tests ?? [];
       ownFiles = cause.ownFiles === true;
     } else if (!staleBlocked && baseChangedFilesByPr !== undefined) {
       const base = baseChangedFilesByPr.get(pr.prNumber);
       const ceiling = policy.reviewWaitingBranchRefreshCeiling ?? DEFAULT_REVIEW_WAITING_BRANCH_REFRESH_CEILING;
       const cause = distanceRefreshCause(behindBy, pr.changedFiles, base, ceiling, { pastOwnFilesBound: pastOwnFilesBound(pr, ready) });
-      if (cause.reason === undefined || (behindBy <= ceiling && leftToMergeStep(pr, base, ready))) continue;
+      if (cause.reason === undefined) continue;
+      const { left, reach } = behindBy <= ceiling ? leftToMergeStep(pr, base, ready) : { left: false };
+      if (left) continue;
       reason = cause.reason;
-      matching = cause.files;
+      matching = [...new Set([...cause.files, ...(reach?.reached ?? [])])];
+      tests = reach?.tests ?? [];
       ownFiles = cause.reason === "distance-overlap";
     }
     out.push({
@@ -17402,6 +17419,7 @@ export function openPrsBehindMain(
       behindBy,
       updateReason: reason,
       ...(matching.length === 0 ? {} : { matchingBaseFiles: matching }),
+      ...(tests.length === 0 ? {} : { matchingTestFiles: tests }),
       ...(ownFiles ? { ownFilesOverlap: true as const } : {}),
     });
   }
@@ -36794,6 +36812,7 @@ async function runSweepPinned(
       const updateReasonFields = {
         ...(target.updateReason === undefined ? {} : { update_reason: target.updateReason }),
         ...(target.matchingBaseFiles === undefined ? {} : { matching_base_files: target.matchingBaseFiles }),
+        ...(target.matchingTestFiles === undefined ? {} : { matching_test_files: target.matchingTestFiles }),
         ...(target.ownFilesOverlap === true ? { own_files_overlap: true } : {}),
       };
       // W1-T15400: the same live re-read the light pass makes, before the attempted row. A merged,
@@ -37314,6 +37333,7 @@ function refreshHeldByFixRound(
     ...(target.behindBy === undefined ? {} : { behind_by: target.behindBy }),
     ...(target.updateReason === undefined ? {} : { update_reason: target.updateReason }),
     ...(target.matchingBaseFiles === undefined ? {} : { matching_base_files: target.matchingBaseFiles }),
+    ...(target.matchingTestFiles === undefined ? {} : { matching_test_files: target.matchingTestFiles }),
     ...(round === undefined ? {} : { fix_round_run_id: round }),
     reason: `a live fix round${round === undefined ? "" : ` (${round})`} holds this branch; the refresh waits for it to end`,
     ...extra,
@@ -37448,6 +37468,7 @@ export async function runLightPassReadyRefresh( // W1-T7214: W1-T6022's ready-ov
       head_sha: c.headSha, ...(c.behindBy === undefined ? {} : { behind_by: c.behindBy }),
       update_reason: c.updateReason,
       ...(c.matchingBaseFiles === undefined ? {} : { matching_base_files: c.matchingBaseFiles }),
+      ...(c.matchingTestFiles === undefined ? {} : { matching_test_files: c.matchingTestFiles }),
       ...(c.ownFilesOverlap === true ? { own_files_overlap: true } : {}),
       source: "light_pass",
     });
@@ -40785,6 +40806,7 @@ import { utcDayWindowMs, utcWeekWindowMs } from "./time-window.js";
 import { spendRoleOf, spendAmountUsd } from "./spend-rows.js";
 import { clarificationAsk, renderClarificationAsk, type ClarificationAsk } from "./clarification-ask.js";
 import { isTaskShardName } from "./task-shard-name.js";
+import { sourceFilesATestReads } from "./affected-suites.js";
 import type { OpenPrBuildBackoffPolicy } from "./open-pr-build-backoff.js";
 import {
   askRefreshJudge, decideRefresh, dueRefreshOutcomes, forcedRefreshRow, judgedVerdicts, observedCiMinutes,
