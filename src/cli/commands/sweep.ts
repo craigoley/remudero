@@ -716,11 +716,11 @@ export function buildSweepEffects(
     reproduceFailingTestsOnMainImpl: buildBaseReproductionProbe(deps.config, reviewRepoDir, deps.ledgerPath, deps.log),
     readTestImportClosureImpl: buildImportClosureRead(reviewRepoDir, deps.log),
     // W1-T17608: the review command's own refresh-before-review ask, put when a head turns review-eligible; none under test.
-    ...(deriveLedgerActor() === "test" ? {} : { refreshHeadAtEligibilityImpl: (pr: OpenPrView, ledger: ReadonlyArray<Record<string, unknown>>, released?: AbortSignal) => pr.taskId === undefined || pr.headRefName === undefined
+    ...(deriveLedgerActor() === "test" ? {} : { refreshHeadAtEligibilityImpl: (pr: OpenPrView, ledger: ReadonlyArray<Record<string, unknown>>, released?: AbortSignal, nextInLine?: boolean) => pr.taskId === undefined || pr.headRefName === undefined
       ? Promise.resolve({ outcome: "not-due" as const, why: "the head names no task or branch" })
       : refreshHeadAtEligibility(host.reviewCommandHost(), { prUrl: pr.prUrl, prNumber: pr.prNumber, headSha: pr.headSha,
         headRefName: pr.headRefName, isDraft: pr.isDraft, taskId: pr.taskId }, { owner: deps.owner, repo: deps.repo,
-        ledgerPath: deps.ledgerPath, runId: deps.runId, configRoot: deps.config.root, subjectRepoDir: reviewRepoDir, reviewLedger: ledger, released }) }),
+        ledgerPath: deps.ledgerPath, runId: deps.runId, configRoot: deps.config.root, subjectRepoDir: reviewRepoDir, reviewLedger: ledger, released, nextInLine }) }),
     reproduceFailingTestsOnMergeImpl: buildBaseReproductionProbe(deps.config, reviewRepoDir, deps.ledgerPath, deps.log, { merge: true }),
     repoRoot,
     localRepoName: deps.localRepoName ?? resolveOwnerRepo().repo,

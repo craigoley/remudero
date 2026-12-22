@@ -214,6 +214,8 @@ export async function refreshHeadAtEligibility(host: Pick<ReviewCommandHost, "fi
   reviewLedger: ReadonlyArray<Record<string, unknown>>;
   /** W1-T17750: aborted once the sweep stops holding the head's review for this ask, which may then no longer write. */
   released?: AbortSignal;
+  /** W1-T17850: the sweep ranks this head among the next to be reviewed. */
+  nextInLine?: boolean;
   appendLine?: (path: string, row: Record<string, unknown>) => void }): Promise<BeforeReviewRefresh> {
   const reviewKey = reviewLedgerKeyFor(pr.taskId, pr.prNumber);
   const append = at.appendLine ?? appendLedger;
@@ -233,7 +235,7 @@ export async function refreshHeadAtEligibility(host: Pick<ReviewCommandHost, "fi
       subjectRepoDir: at.subjectRepoDir, configRoot: at.configRoot, taskLookupApi: at.taskLookup?.api,
       onRecordUnread: (what) => console.log(`rmd sweep: ${pr.taskId} record correction unread (${what}); PR #${pr.prNumber} is asked without it`) });
     // Checked at the update request itself: the checks before it can take minutes, and a review may have started since.
-    return await (at.refreshBeforeReview ?? refreshHeadBeforeReview)(ctx, undefined, async (args) => {
+    return await (at.refreshBeforeReview ?? refreshHeadBeforeReview)(at.nextInLine === true ? { ...ctx, nextInLine: true } : ctx, undefined, async (args) => {
       at.released?.throwIfAborted();
       return await ghTextAsync(args);
     });

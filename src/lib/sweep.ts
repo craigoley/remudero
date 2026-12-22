@@ -21116,7 +21116,9 @@ export interface SweepDeps {
    *  review-eligible, on the context `rmd review` builds (src/cli/commands/review.ts refreshHeadAtEligibility). Absent,
    *  the ask is put only by `rmd review` once a reviewer slot opens, as before. It is handed the pass's own ledger read,
    *  so a daemon-loop pass never scans the ledger again for it. */
-  refreshHeadAtEligibility?: (pr: OpenPrView, ledger: ReadonlyArray<Record<string, unknown>>, released?: AbortSignal) => Promise<BeforeReviewRefresh>;
+  refreshHeadAtEligibility?: (pr: OpenPrView, ledger: ReadonlyArray<Record<string, unknown>>, released?: AbortSignal,
+    /** W1-T17850: the head is among the next to be reviewed ({@link headsNextInLine}). */
+    nextInLine?: boolean) => Promise<BeforeReviewRefresh>;
   /** W1-T5491: the light pass owns this review promise and releases its reservation on settlement. The daemon's
    *  full pass sets it too: it then waits for each review's disposition row, never for the review, and pulls the next. */
   detachReviewWait?: (work: Promise<void>) => void;
@@ -38730,7 +38732,9 @@ async function runSweepLightPassCore(
     freshnessBackoffs,
   };
   observeReviewEligibility(openPrs, deps, policy, now, selectionLedgerLines, outcomes, "light");
-  await startEligibilityRefreshes(openPrs, deps, policy, now, selectionLedgerLines, outcomes);
+  const needsPerson = needsPersonPredicate(selectionLedgerLines);
+  await startEligibilityRefreshes(openPrs, deps, policy, now, selectionLedgerLines, outcomes,
+    headsNextInLine(queuePrs, policy, now, selectionLedgerLines, outcomes, needsPerson, queuedAt));
   void startUpdateHeadConfirmations(queuePrs, deps, selectionLedgerLines);
   note({ step: "plan_diff_read" });
   await resolveUnreadPlanLanes(openPrs.filter((pr) => !reviewAdmissionOutcomeKnown(pr, outcomes, policy, now)), deps, policy, now);
@@ -38777,7 +38781,6 @@ async function runSweepLightPassCore(
   for (const prNumber of heldForBuild) memoryPass.heldPrs.add(prNumber);
   const planBound = planLaneBoundForPass(deps, policy, selectReviewAdmissions(unreserved, policy, now, outcomes, 0, unreserved.length,
     undefined, queuedAt, yieldsToBuild, selectionLedgerLines).planFilings.length, "light");
-  const needsPerson = needsPersonPredicate(selectionLedgerLines);
   const selected = selectReviewAdmissions(unreserved, policy, now, outcomes, semanticBound, planBound.available, needsPerson,
     queuedAt, yieldsToBuild, selectionLedgerLines, reviewIsExpedited, expediteShare - expeditedInFlight);
   recordReviewOrderShadow(deps, selectionLedgerLines, reviewAdmissionCandidates(unreserved, policy, now, outcomes, selectionLedgerLines),
@@ -39738,7 +39741,7 @@ function reviewAdmissionOutcomeKnown(
 /** W1-T17608: each open pull request's newest head the sweep put the refresh-before-review ask for, by PR url, and its
  *  ruling once the ask settles. One ask per head per process; a newer head replaces the entry. */
 const eligibilityRefreshes = new Map<string, EligibilityRefresh>();
-interface EligibilityRefresh { headSha: string; startedAtMs: number; release: AbortController; ruling?: BeforeReviewRefresh }
+interface EligibilityRefresh { headSha: string; startedAtMs: number; release: AbortController; nextInLine: boolean; ruling?: BeforeReviewRefresh }
 
 /** W1-T17750: how long one refresh ask may hold its head's review. The hold only saves a reviewer slot: `rmd review` puts the
  *  same ask at its own start. On 2026-12-21 the hold had no limit, and #23103, the expedited one, stood down in three passes
@@ -39783,13 +39786,18 @@ function eligibilityRefreshDue(pr: OpenPrView, policy: SweepPolicy, now: number,
  *  admits every other head. The ruling comes from the review lane's own rule and context: this changes when it is asked,
  *  never what it decides, and `rmd review` still asks at its start as the backstop. */
 export async function startEligibilityRefreshes(prs: readonly OpenPrView[], deps: Pick<SweepDeps, "refreshHeadAtEligibility" | "dryRun" | "log">,
-  policy: SweepPolicy, now: number, lines: ReadonlyArray<Record<string, unknown>>, outcomes: ReviewAdmissionOutcomes): Promise<void> {
+  policy: SweepPolicy, now: number, lines: ReadonlyArray<Record<string, unknown>>, outcomes: ReviewAdmissionOutcomes,
+  nextInLine: ReadonlySet<string> = new Set()): Promise<void> {
   const ask = deps.refreshHeadAtEligibility;
   if (ask === undefined || deps.dryRun) return;
   let started = false;
   for (const pr of prs) {
-    if (eligibilityRefreshes.get(pr.prUrl)?.headSha === pr.headSha || !eligibilityRefreshDue(pr, policy, now, lines, outcomes)) continue;
-    const entry: EligibilityRefresh = { headSha: pr.headSha, startedAtMs: systemClock.now(), release: new AbortController() };
+    const next = nextInLine.has(lightPassHeadKey(pr));
+    const earlier = eligibilityRefreshes.get(pr.prUrl);
+    // W1-T17850: a head ruled not due while it was far back is asked about once more when it is next in line.
+    const askedAlready = earlier?.headSha === pr.headSha && (!next || earlier.nextInLine || earlier.ruling === undefined || earlier.ruling.outcome === "refreshed");
+    if (askedAlready || !eligibilityRefreshDue(pr, policy, now, lines, outcomes)) continue;
+    const entry: EligibilityRefresh = { headSha: pr.headSha, startedAtMs: systemClock.now(), release: new AbortController(), nextInLine: next };
     eligibilityRefreshes.set(pr.prUrl, entry);
     const named = { pr_number: pr.prNumber, head_sha: pr.headSha };
     deps.log?.("sweep.eligibility_refresh.started", named);
@@ -39798,7 +39806,7 @@ export async function startEligibilityRefreshes(prs: readonly OpenPrView[], deps
       deps.log?.("sweep.eligibility_refresh.settled", { ...named, outcome: ruling.outcome, ...("why" in ruling ? { reason: ruling.why } : {}),
         elapsed_ms: systemClock.now() - entry.startedAtMs, released: entry.release.signal.aborted });
     };
-    const work = Promise.resolve().then(() => ask(pr, lines, entry.release.signal)).then(settle, (error: unknown) => {
+    const work = Promise.resolve().then(() => ask(pr, lines, entry.release.signal, next)).then(settle, (error: unknown) => {
       settle({ outcome: "unread", why: String((error as Error)?.message ?? error) });
     });
     detachSweepAction(work, { actionKind: "light-pass-action", taskId: pr.taskId ?? `PR-${pr.prNumber}` });
@@ -39806,6 +39814,23 @@ export async function startEligibilityRefreshes(prs: readonly OpenPrView[], deps
   }
   // Not a time bound: one macrotask lets an ask that needed no read settle before this pass selects.
   if (started) await new Promise<void>((resolve) => { setImmediate(resolve); });
+}
+
+/** W1-T17850 — THE HEADS NEXT IN LINE FOR A REVIEW: the first {@link SweepPolicy.reviewLanes} waiting heads, in admission order.
+ *  A PASS on a head whose files main already changed leads to a refresh, new CI and a second review slot for its proofs (486
+ *  refreshes after a pass in 14 days), so the refresh is asked for just before the review, for these heads only. A head
+ *  refreshed this way holds its place until its verdict, whether it waits, is under review or has a red check, so later
+ *  passes never walk the refresh down the line. */
+export function headsNextInLine(prs: readonly OpenPrView[], policy: SweepPolicy, now: number, lines: ReadonlyArray<Record<string, unknown>>,
+  outcomes: ReviewAdmissionOutcomes, needsPerson?: (pr: OpenPrView) => boolean, queuedAt?: ReviewQueuedAt): ReadonlySet<string> {
+  const refreshed = new Set(lines.filter((row) => row.step === "automerge.direct_merge_updated" && row.next_in_line === true)
+    .map((row) => row.pr_url));
+  const waiting = prs.filter((pr) => !lightPassReservedHeads.has(lightPassHeadKey(pr)));
+  const inLine = selectReviewAdmissions(waiting, policy, now, outcomes, waiting.length, 0, needsPerson, queuedAt, false, lines,
+    reviewIsExpedited, reviewExpediteShare(policy.reviewLanes)).spawning;
+  const judged = (pr: OpenPrView): boolean => pr.reviewState === "success" || pr.reviewState === "failure" || outcomes.delivered.has(reviewOutcomeKeyForPr(pr));
+  const places = Math.max(0, policy.reviewLanes - prs.filter((pr) => refreshed.has(pr.prUrl) && !judged(pr)).length);
+  return new Set(inLine.filter((pr) => !refreshed.has(pr.prUrl)).slice(0, places).map(lightPassHeadKey));
 }
 
 /** W1-T17804: the updated heads this process already checked, by `<pr>@<replaced head>@<next head>`. A thrown read leaves none. */
