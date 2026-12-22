@@ -543,10 +543,11 @@ export function selectWorkerProviderWithExclusions(
     crossLabExclusion);
   const routed = selectWorkerProviderForPolicy(candidates.capacities, policy, draw, timing);
   // W1-T17796: a provider the exclusion removed was never judged, so its bypass names the exclusion, not its capacity.
-  const removed = routed.preferenceBypass && candidates.excludeProviders.includes(routed.preferenceBypass.provider) &&
-    !candidates.capacities.some((capacity) => capacity.provider === routed.preferenceBypass?.provider);
+  const bypass = routed.preferenceBypass;
+  const removed = bypass !== undefined && candidates.excludeProviders.includes(bypass.provider) &&
+    candidates.capacities.every((capacity) => capacity.provider !== bypass.provider);
   return { ...routed,
-    ...(removed && routed.preferenceBypass ? { preferenceBypass: { ...routed.preferenceBypass, reason: "excluded" as const } } : {}),
+    ...(removed ? { preferenceBypass: { provider: bypass.provider, reason: "excluded" as const } } : {}),
     excludeProviders: candidates.excludeProviders,
     ...(candidates.exclusion_unhonoured ? { exclusion_unhonoured: candidates.exclusion_unhonoured } : {}) };
 }
