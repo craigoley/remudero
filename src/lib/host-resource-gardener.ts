@@ -11,6 +11,7 @@ import { gitDirOf } from "./typecheck-buildinfo.js";
 import { landedPrUrl, prepareGardenTaskIds, recordGardenMintTimeout, releaseGardenTaskIds, type GardenTaskIdMinter, runStepsEager, runStepsSyncOnly, type GardenCheckout, type GardenCheckoutAsync, type GardenWorkspacePort } from "./gardener.js";
 import { runStepsAsync, step, type Steps } from "./git-push.js";
 import { LEDGER_FILENAME } from "./ledger-path.js";
+import { readLedgerUnionRecordsSync, type LedgerUnionRecordRead } from "./ledger-union.js";
 import { createLiveLedgerTail } from "./live-ledger-tail.js";
 import { machineShardLandingRefusal, renderMachineShard, type MachineShardSpec } from "./machine-filing.js";
 import { resolveRepoLayout } from "./repo-layout.js";
@@ -879,6 +880,8 @@ export interface HostResourcePorts {
   /** The `incident#…` origins with open feedback, so an incident is never handed over twice. */
   openIncidentOrigins?: () => ReadonlySet<string>;
   escalate?: (e: Escalation) => string;
+  closeIssue?: (url: string, comment: string) => void | Promise<void>;
+  readBackupCloseAttempts?: (host: string, since?: string) => LedgerUnionRecordRead;
   /** Every `origin:` the plan already holds. */
   planOrigins: () => readonly string[];
   /** File a plan-only task for one persistent grower; returns the PR url. */
@@ -903,11 +906,18 @@ interface FiledRecord {
   judgedAt?: string;
 }
 
+interface BackupEpisode {
+  ts: string;
+  verdict: string;
+  escalatedAt?: string;
+  issueUrl?: string;
+}
+
 interface GardenState {
   episodes: Record<string, Episode>;
   filed: Record<string, FiledRecord>;
   acrLogin: Record<string, { ts: string; result: "ok" | "failed"; escalatedAt?: string }>;
-  stateBackup: Record<string, { ts: string; verdict: string; escalatedAt?: string }>;
+  stateBackup: Record<string, BackupEpisode>;
   cloneHealth: Record<string, CloneEpisode>;
   janitorPasses: Record<string, string>;
 }
@@ -943,6 +953,10 @@ function readState(stateDir: string): GardenState {
     void error;
     return empty;
   }
+}
+
+function saveState(stateDir: string, state: GardenState): void {
+  writeAtomic(hostResourceStatePath(stateDir), JSON.stringify(state, null, 2) + "\n");
 }
 
 /** The origin a filed consumer task carries, and the one the gardener looks for in the plan. */
@@ -1161,12 +1175,12 @@ export interface PassResult {
   findings: Finding[];
 }
 
-/** One pass: sample new beats, evaluate every host, act once per episode. */
+/** Synchronous pass retaining the receipt observation and escalation behavior of existing callers. */
 export function runHostResourcePass(ports: HostResourcePorts): PassResult {
-  return runStepsSyncOnly(hostResourcePassSteps(ports));
+  return runStepsSyncOnly(hostResourcePassSteps(ports, false));
 }
 
-/** {@link runHostResourcePass} with heartbeat reads and filing awaited, for the daemon's async ports. */
+/** Daemon pass with heartbeat reads, issue closes and filing awaited. */
 export function runHostResourcePassAsync(ports: HostResourcePorts): Promise<PassResult> {
   return runStepsAsync(hostResourcePassSteps(ports));
 }
@@ -1193,7 +1207,59 @@ function recoverJanitorPasses(stateDir: string, passes: Map<string, string>, now
   }
 }
 
-function* hostResourcePassSteps(ports: HostResourcePorts): Steps<PassResult> {
+const BACKUP_FAILED_STEP = `${HOST_RESOURCE}.state_backup_failed`;
+export const BACKUP_CLEARED_STEP = `${HOST_RESOURCE}.state_backup_cleared`;
+export const BACKUP_CLEAR_FAILED_STEP = `${HOST_RESOURCE}.state_backup_clear_failed`;
+
+function* clearBackupEscalation(
+  ports: HostResourcePorts, host: string, ts: string, offhost: string, episode: BackupEpisode,
+): Steps<boolean> {
+  const evidence = { host, backup_ts: ts, offhost, escalated_at: episode.escalatedAt };
+  const close = ports.closeIssue;
+  if (!close) {
+    ports.log(BACKUP_CLEAR_FAILED_STEP, { ...evidence, reason: "close_unavailable" });
+    return false;
+  }
+
+  const history = ports.readBackupCloseAttempts?.(host, episode.escalatedAt);
+  if (history && (!history.ok || history.coldExcluded)) {
+    ports.log(BACKUP_CLEAR_FAILED_STEP, { ...evidence, reason: "ledger_unreadable", unread: history.unread, cold_excluded: history.coldExcluded });
+    return false;
+  }
+  let issueUrl: unknown = episode.issueUrl;
+  if (issueUrl === undefined) {
+    // Legacy failure rows use the receipt time as ts, which can predate escalation by days.
+    const failures = readLedgerUnionRecordsSync(ports.stateDir, {
+      step: BACKUP_FAILED_STEP,
+      where: (row) => row.host === host,
+      refuseIncomplete: true,
+    });
+    if (!failures.ok || failures.coldExcluded) {
+      ports.log(BACKUP_CLEAR_FAILED_STEP, { ...evidence, reason: "ledger_unreadable", unread: failures.unread, cold_excluded: failures.coldExcluded });
+      return false;
+    }
+    issueUrl = failures.rows.at(-1)?.issue_url;
+  }
+  if (typeof issueUrl !== "string" || !issueUrl.trim()) {
+    ports.log(BACKUP_CLEAR_FAILED_STEP, { ...evidence, reason: "issue_url_unavailable" });
+    return false;
+  }
+  // A close row can survive a stop before the state file records the reset.
+  const lastAttempt = history?.rows.findLast((row) => row.escalated_at === episode.escalatedAt &&
+    row.issue_url === issueUrl && (row.step === BACKUP_CLEARED_STEP || row.step === BACKUP_CLEAR_FAILED_STEP));
+  if (lastAttempt?.step === BACKUP_CLEARED_STEP) return true;
+
+  try {
+    yield* step(() => close(issueUrl, `Host ${host} has a verified nightly backup receipt from ${ts}. Off-host result: ${offhost}. Reopen this issue if the nightly backup fails again.`));
+  } catch (error) {
+    ports.log(BACKUP_CLEAR_FAILED_STEP, { ...evidence, issue_url: issueUrl, reason: "close_failed", error: String((error as Error)?.message ?? error) });
+    return false;
+  }
+  ports.log(BACKUP_CLEARED_STEP, { ...evidence, issue_url: issueUrl });
+  return true;
+}
+
+function* hostResourcePassSteps(ports: HostResourcePorts, closeBackupIssues = true): Steps<PassResult> {
   const clock = ports.clock ?? systemClock;
   if (existsSync(hostResourceOffPath(ports.stateDir))) return { ran: false, appended: 0, findings: [] };
   const nowMs = clock.now();
@@ -1239,8 +1305,18 @@ function* hostResourcePassSteps(ports: HostResourcePorts): Steps<PassResult> {
     const backupMs = Date.parse(backupTs ?? "");
     if (backupTs && Number.isFinite(backupMs) && (!backupEpisode || backupMs >= Date.parse(backupEpisode.ts))) {
       if (backupVerdict === "ok") {
-        if (backupEpisode?.escalatedAt) ports.log(`${HOST_RESOURCE}.state_backup_recovered`, { host: beat.host, ts: backupTs });
-        state.stateBackup[beat.host] = { ts: backupTs, verdict: backupVerdict };
+        const receipt = { ts: backupTs, verdict: backupVerdict };
+        if (backupEpisode?.escalatedAt) {
+          const canReset = !closeBackupIssues || (backupMs > Date.parse(backupEpisode.ts) &&
+            (yield* clearBackupEscalation(ports, beat.host, backupTs, payload["backup_offhost"] || "unknown", backupEpisode)));
+          if (canReset) {
+            state.stateBackup[beat.host] = receipt;
+            if (closeBackupIssues) saveState(ports.stateDir, state);
+            ports.log(`${HOST_RESOURCE}.state_backup_recovered`, { host: beat.host, ts: backupTs });
+          }
+        } else {
+          state.stateBackup[beat.host] = receipt;
+        }
       } else if (backupVerdict?.startsWith("FAILED") || backupVerdict?.startsWith("STALE")) {
         const current = (state.stateBackup[beat.host] ??= { ts: backupTs, verdict: backupVerdict });
         current.ts = backupTs;
@@ -1256,7 +1332,8 @@ function* hostResourcePassSteps(ports: HostResourcePorts): Steps<PassResult> {
             headDedup: "independent",
           });
           current.escalatedAt = clock.iso();
-          ports.log(`${HOST_RESOURCE}.state_backup_failed`, { host: beat.host, ts: backupTs, verdict: backupVerdict, offhost: payload["backup_offhost"], issue_url: issueUrl });
+          current.issueUrl = issueUrl;
+          ports.log(BACKUP_FAILED_STEP, { host: beat.host, ts: backupTs, verdict: backupVerdict, offhost: payload["backup_offhost"], issue_url: issueUrl });
         }
       }
     }
@@ -1429,7 +1506,7 @@ function* hostResourcePassSteps(ports: HostResourcePorts): Steps<PassResult> {
     }
   } finally {
     state.janitorPasses = Object.fromEntries(janitorPasses);
-    writeAtomic(hostResourceStatePath(ports.stateDir), JSON.stringify(state, null, 2) + "\n");
+    saveState(ports.stateDir, state);
   }
   if (appended.length) ports.log(`${HOST_RESOURCE}.pass`, { hosts: new Set(all.map((s) => s.host)).size, falling: findings.length, escalated: findings.filter((f) => f.tier === "escalate").length });
   return { ran: true, appended: appended.length, findings };
