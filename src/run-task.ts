@@ -2,7 +2,7 @@ import { isImprovementBoundProposal, isReviewedImprovementDraft, runImprovementA
 import { compositionHoldEdge, findReleasePlanInCatalogs, findTaskInCatalogs, catalogTaskContract, opsFixTaskContextDigest, loadLocalReleasePlan, readVerifyHumanCadencePlan, type TaskLookupOptions } from "./lib/task-lookup.js";
 import type { OpsCatalogApi, OpsCatalogBoundsIo, OpsCatalogSnapshot } from "./lib/ops-catalog-source.js";
 import { catalogReferentPlan, readEscalationOpsSnapshot } from "./lib/escalation-referent.js";
-import { catalogOrigins } from "./lib/catalog-origins.js";
+import { catalogOrigins, openFilingOf } from "./lib/catalog-origins.js";
 import { operatorReleaseContractChanged, operatorReleasePin, qualifyReleaseEvidence, readReleaseLedgerLines, releaseContractPins, type ReleaseEvidence } from "./lib/operator-release.js";
 import {
   buildSweepEffects as buildSweepEffectsFromModule,
@@ -792,6 +792,7 @@ import {
   readFeedbackEntry, readFeedbackReplyChain,
   readLandedFeedbackEntry,
   feedbackEntryRepoPath,
+  readFeedbackRecordText,
   realDecisionSummarizer,
   realFeedbackExpander,
   resolveDecisionSummaryMount,
@@ -812,7 +813,9 @@ import {
   landFeedbackStatusContent,
   landFeedbackStatusContentAsync,
   planDestinationLandingOpts,
+  feedbackRecordDigest,
   queuedFeedbackDir,
+  releaseQueuedFeedback,
   landCiLearningShards,
   landCiLearningShardsAsync,
   feedbackLandingSweepRungs,
@@ -1699,6 +1702,7 @@ import {
   postReviewStatusGuarded,
   refreshReviewPublisherToken as refreshInstallationToken,
   planOnlyDiff,
+  planOnlyPaths,
   type ReviewTaskNarrativeInput,
   reviewInputDigest,
   cappedReason,
@@ -19637,9 +19641,10 @@ export async function lintPlanCommand(rest: string[], deps: LintPlanStatusDeps =
       // behaviour: this only ever ADMITS a forward reference, never refuses one.
       if (planOnlyFilingDiff === undefined) {
         try {
-          planOnlyFilingDiff = planOnlyDiff(
-            hostWorktreeGit(checkoutRoot, ["diff", "--no-ext-diff", `${scopeBase}...HEAD`], { maxBuffer: 1 << 26 }),
-          );
+          const committed = hostWorktreeGit(checkoutRoot, ["diff", "--no-ext-diff", `${scopeBase}...HEAD`], { maxBuffer: 1 << 26 });
+          // W1-T17981: a planning run lints its filing BEFORE it commits. With no commit to read, the uncommitted paths are the
+          // filing; classified as nothing, its findings only warned here and then blocked the pull request's own review.
+          planOnlyFilingDiff = committed.trim() === "" ? planOnlyPaths(uncommittedPaths(checkoutRoot)) : planOnlyDiff(committed);
         } catch (error) {
           // NOT A BARE CATCH, and not only to satisfy the census: an unreadable diff here silently
           // widens what the linter admits (a forward reference is ADMITTED, never refused), so the one thing a reader needs is WHY it could not be read.
@@ -27806,6 +27811,7 @@ export async function gardenCheckoutAsync(opts: GardenCheckoutOpts): Promise<Gar
       // W1-T13169: the id was reserved in the public repository, so a destination landing releases it there.
       ...(at ? { reservationGitAsync: (args: string[]) => gitAt(opts.repoDir)(...args) } : {}),
     }) } : {}),
+    destinationGit: (at) => gitAt(at.checkoutDir),
     openDestination: async (at) => {
       const destRoot = join(opts.worktreesRoot, `${branch}-plan-destination`);
       await worktreeAddAsync(at.checkoutDir, destRoot, branch, "origin/main", { log: opts.log });
@@ -27858,11 +27864,13 @@ interface GardenLandIo {
   landTaskFiles?: (inputs: TaskFileInput[], at?: PlanDestinationRepository) => Promise<TaskFilesLandingResult>;
   /** W1-T12212: a worktree of the destination checkout at its origin/main, on the garden branch. Async checkout only. */
   openDestination?: (at: PlanDestinationRepository) => Promise<{ root: string; git: (...args: string[]) => Promise<string>; dispose: () => Promise<void> }>;
+  /** W1-T17968: git in the destination checkout itself, to read what it already holds. Async checkout only. */
+  destinationGit?: (at: PlanDestinationRepository) => (...args: string[]) => Promise<string>;
 }
 
 /** W1-T12212: where a land goes. Every path a new task file: the destination. Every path an edit, or any path that is
  *  not a task file: the checkout's own repository. New and edited task files together: refused. */
-function* gardenLandTarget(opts: GardenCheckoutOpts, root: string, paths: readonly string[], git: GardenLandIo["git"]): Steps<PlanDestinationRepository | "own" | "refused"> {
+function* gardenLandTarget(opts: GardenCheckoutOpts, root: string, paths: readonly string[], io: GardenLandIo): Steps<PlanDestinationRepository | "own" | "refused"> {
   const at = opts.taskDestination;
   if (at === undefined || paths.length === 0) return "own";
   const shardDir = relative(root, join(resolveRepoLayout(root).planDir, "tasks.d"));
@@ -27870,7 +27878,7 @@ function* gardenLandTarget(opts: GardenCheckoutOpts, root: string, paths: readon
   const fresh: string[] = [];
   for (const relPath of paths) {
     try {
-      yield* step(() => git("cat-file", "-e", `HEAD:${relPath}`));
+      yield* step(() => io.git("cat-file", "-e", `HEAD:${relPath}`));
     } catch {
       fresh.push(relPath); // main does not hold the path: a new task file
     }
@@ -27882,6 +27890,11 @@ function* gardenLandTarget(opts: GardenCheckoutOpts, root: string, paths: readon
   };
   if (fresh.length < paths.length) return refuse("a land that adds a task file and edits another goes to two repositories; land each apart");
   if (at.outcome === "unreadable") return refuse(`the plan destination is unreadable, so no new task file is filed: ${at.reason}`);
+  // W1-T17968: the one way into the destination for every gardener, so no filing path can leave this out.
+  for (const relPath of io.destinationGit === undefined ? [] : fresh) {
+    const filed = yield* step(() => openFilingOf(readFileSync(join(root, relPath), "utf8"), shardDir, io.destinationGit!(at)));
+    if (filed !== undefined) return refuse(`the cause ${filed.origin} is already filed as ${filed.id}, which is open`);
+  }
   opts.log(`${opts.name}.garden_plan_destination`, { outcome: "destination", paths, repository: `${at.owner}/${at.repo}` });
   return { owner: at.owner, repo: at.repo, checkoutDir: at.checkoutDir };
 }
@@ -27977,7 +27990,7 @@ function* gardenLandSteps(
     opts.log(`${opts.name}.garden_sealed_landing`, { outcome: "refused", paths, pr_url: null, error: `this checkout lands only files under ${under}` });
     return undefined;
   }
-  const target = yield* gardenLandTarget(opts, root, paths, io.git);
+  const target = yield* gardenLandTarget(opts, root, paths, io);
   if (target === "refused") return undefined;
   // W1-T12221: an edit of task files rides the shared landing PR, unless the caller keeps its own PR.
   const only = opts.taskFilesOnly === true && io.landTaskFiles !== undefined;
@@ -34981,6 +34994,12 @@ function worktreeMergeBase(worktreePath: string): string {
   return hostWorktreeGit(worktreePath, ["merge-base", "origin/main", "HEAD"]).trim();
 }
 
+/** Paths that differ from HEAD, untracked ones included. Reads HEAD, not a base, so a moved origin/main adds nothing. */
+function uncommittedPaths(checkoutRoot: string): string[] {
+  return [["diff", "--name-only", "HEAD"], ["ls-files", "--others", "--exclude-standard"]]
+    .flatMap((args) => hostWorktreeGit(checkoutRoot, args).split("\n")).filter(Boolean);
+}
+
 export function worktreeChangedFiles(worktreePath: string): string[] {
   const run = (args: string[]): string[] =>
     hostWorktreeGit(worktreePath, args)
@@ -35063,15 +35082,25 @@ export function triageLockRefusalMessage(pid: number, startedAt: string, lockPat
 /** Serialize with the existing queued writer, then land in the entry's home. Neither the public
  * lane nor the shared private checkout receives a mutable feedback copy. The existing queue keeps
  * a refused private write recoverable by the normal landing sweep. */
-async function landPrivateTriageStatus(root: string, stateRoot: string, feedbackId: string, status: FeedbackEntry["status"],
+async function landPrivateTriageStatus(root: string, queue: TriageLandingQueue, feedbackId: string, status: FeedbackEntry["status"],
   opts: { proposalPr?: string; summary?: FeedbackEntry["summary"]; log: (step: string, extra?: Record<string, unknown>) => void }): Promise<LandFeedbackResult> {
   const home = triageFeedbackHome(root, feedbackId);
   if (home.destination === undefined) throw new Error("private triage status has no destination");
-  const updated = setFeedbackStatus(root, feedbackId, status, { ...opts, land: { stateRoot } });
-  const content = readFileSync(join(queuedFeedbackDir(stateRoot), `${feedbackId}.yaml`), "utf8");
+  const updated = setFeedbackStatus(root, feedbackId, status, { ...opts, land: queue });
+  const content = readFileSync(join(queuedFeedbackDir(queue.stateRoot), `${feedbackId}.yaml`), "utf8");
   if (content !== stringifyYaml(updated)) throw new Error("feedback status queue does not hold the requested edit");
-  return landFeedbackStatusContentAsync(home.root, feedbackEntryRepoPath(feedbackId), content,
+  const landing = await landFeedbackStatusContentAsync(home.root, feedbackEntryRepoPath(feedbackId), content,
     planDestinationLandingOpts<LandFeedbackAsyncOpts>({ log: opts.log }, home.destination));
+  // W1-T17973: once the landing branch holds the result, the saved copy could only repeat it over a later change.
+  if (landing.landed) releaseQueuedFeedback(queue.stateRoot, feedbackEntryRepoPath(feedbackId), content);
+  return landing;
+}
+
+/** W1-T17973: where a triage result waits if this process stops before it lands: the queue under `config.root` that the
+ *  landing sweep drains. `basis` names the version of the record that triage read, so the sweep lands it on nothing newer. */
+interface TriageLandingQueue {
+  stateRoot: string;
+  basis: string;
 }
 
 interface PrivateTriagePublication {
@@ -35104,7 +35133,7 @@ function holdPrivateTriagePublication(publication: PrivateTriagePublication, hol
  * commit/branch across either failure, including an unknown push/create result. Retry uses the
  * same branch (the existing 422 adoption checks its head), never another mint or model proposal. */
 async function finishPrivateTriagePublication(publication: PrivateTriagePublication, receiptPath: string,
-  feedbackId: string, taskId: string, config: Config, summarizeDeps: SummarizeDeps,
+  feedbackId: string, taskId: string, queue: TriageLandingQueue, config: Config, summarizeDeps: SummarizeDeps,
   log: (step: string, extra?: Record<string, unknown>) => void, say: (msg: string) => void): Promise<string> {
   const { worktreePath, branch } = publication;
   holdPrivateTriagePublication(publication, true);
@@ -35143,9 +35172,8 @@ async function finishPrivateTriagePublication(publication: PrivateTriagePublicat
   // in-flight consumers read pr.opened; a new unregistered failure step would hide that fact.
   log("pr.opened", { pr_url: publication.prUrl, plan_only: true, action: "propose", feedback_status: "pending" });
   try {
-    const stateRoot = join(config.root, "state");
-    await proposeFeedbackWithSummary(worktreePath, feedbackId, summarizeDeps, { proposalPr: publication.prUrl, land: { stateRoot } });
-    const landing = await landPrivateTriageStatus(worktreePath, stateRoot, feedbackId, "proposed", { proposalPr: publication.prUrl, log });
+    await proposeFeedbackWithSummary(worktreePath, feedbackId, summarizeDeps, { proposalPr: publication.prUrl, land: queue });
+    const landing = await landPrivateTriageStatus(worktreePath, queue, feedbackId, "proposed", { proposalPr: publication.prUrl, log });
     if (!landing.landed) throw new Error("the private feedback landing refused the write");
     publication.stage = "feedback_landed";
     writeAtomic(receiptPath, JSON.stringify(publication), { mode: 0o600 });
@@ -35166,14 +35194,14 @@ async function landTriageStatusOutcome(i: {
   grillIssueUrl: string | undefined;
   repository: string;
   threadStorePath: string;
-  stateRoot: string;
+  queue: TriageLandingQueue;
   log: (step: string, extra?: Record<string, unknown>) => void;
   say: (msg: string) => void;
 }): Promise<number> {
   const { decision, feedbackId, log, say } = i;
   const home = triageFeedbackHome(i.worktreePath, feedbackId);
   const landing = home.destination !== undefined
-    ? await landPrivateTriageStatus(i.worktreePath, i.stateRoot, feedbackId, decision.status, { log })
+    ? await landPrivateTriageStatus(i.worktreePath, i.queue, feedbackId, decision.status, { log })
     : await (() => {
       setFeedbackStatus(i.worktreePath, feedbackId, decision.status);
       const content = readFileSync(feedbackEntryPath(i.worktreePath, feedbackId), "utf8");
@@ -35326,7 +35354,10 @@ async function triageCommandLocked(
     // Read the entry from the FRESH worktree (origin/main snapshot), not repoRoot, which may be
     // a stale checkout — same discipline retro's next-task read follows.
     let entry;
+    let queue: TriageLandingQueue;
     try {
+      // The version is read first: a change between the two reads then holds the result back, never lets it through.
+      queue = { stateRoot: config.root, basis: feedbackRecordDigest(readFeedbackRecordText(entryRoot, feedbackId)) };
       entry = readFeedbackEntry(entryRoot, feedbackId);
     } catch (e) {
       // W1-T243: distinguish "captured locally but the durable-inbox commit bridge hasn't
@@ -35391,7 +35422,7 @@ async function triageCommandLocked(
       if (feedbackHome.destination === undefined || publication.feedbackDigest !== createHash("sha256").update(JSON.stringify(entry)).digest("hex")) {
         throw new Error("triage publication feedback changed; refusing a second task");
       }
-      const prUrl = await finishPrivateTriagePublication(publication, receiptPath, feedbackId, taskId, config, summarizeDeps, log, say);
+      const prUrl = await finishPrivateTriagePublication(publication, receiptPath, feedbackId, taskId, queue, config, summarizeDeps, log, say);
       publicationOutcome = { prUrl, decision: { action: "propose", status: "proposed", detail: "resume the existing public task", files: [publication.taskPath] }, proposalTaskPath: publication.taskPath };
       break triagePublication;
     }
@@ -35653,7 +35684,7 @@ async function triageCommandLocked(
     // feedback landing pull request and opens no pull request of its own.
     if (decision.action === "no_task" || decision.action === "grill") {
       const landed = await landTriageStatusOutcome({ worktreePath: entryRoot, repoDir, feedbackId, entry, decision, grillIssueUrl,
-        repository: `${owner}/${repo}`, threadStorePath: inboxThreadStorePath(config.root), stateRoot: join(config.root, "state"), log, say });
+        repository: `${owner}/${repo}`, threadStorePath: inboxThreadStorePath(config.root), queue, log, say });
       if (view !== undefined) removeLane();
       return landed;
     }
@@ -35708,7 +35739,7 @@ async function triageCommandLocked(
       triagePushed = "unknown";
       const published = await publishTriageInPlanDestination({ lane: { worktreePath, branch, owner: filingTarget.owner, repo: filingTarget.repo }, view,
         publicRepository: { owner, repo }, changedFiles, decision, feedbackId, privateFeedback: feedbackHome.destination !== undefined,
-        taskId, stateRoot: join(config.root, "state"), summarizeDeps, log, say });
+        taskId, queue, summarizeDeps, log, say });
       triagePushed = published.pushed;
       publicationOutcome = { prUrl: published.prUrls[0]!, decision, proposalTaskPath: published.taskPath };
       morePrUrls = published.prUrls.slice(1);
@@ -35731,7 +35762,7 @@ async function triageCommandLocked(
         branch, worktreePath, commit: hostWorktreeGit(worktreePath, ["rev-parse", "HEAD"]).trim(), taskPath, stage: "task_committed" };
       writeAtomic(receiptPath, JSON.stringify(publication), { mode: 0o600 });
       triagePushed = pushedBranchIds(worktreePath, log);
-      const prUrl = await finishPrivateTriagePublication(publication, receiptPath, feedbackId, taskId, config, summarizeDeps, log, say);
+      const prUrl = await finishPrivateTriagePublication(publication, receiptPath, feedbackId, taskId, queue, config, summarizeDeps, log, say);
       triagePushed = pushedBranchIds(worktreePath, log);
       publicationOutcome = { prUrl, decision, proposalTaskPath: taskPath };
       break triagePublication;
@@ -36045,7 +36076,7 @@ function openTriageSidePr(side: Omit<ArchitectFilingSide, "isPublic">, message: 
 async function publishTriageInPlanDestination(i: {
   lane: Omit<ArchitectFilingSide, "isPublic">; view: ArchitectPublicView; publicRepository: { owner: string; repo: string };
   changedFiles: readonly string[]; decision: Extract<TriageDecision, { action: "propose" }>; feedbackId: string;
-  privateFeedback: boolean; taskId: string; stateRoot: string; summarizeDeps: SummarizeDeps;
+  privateFeedback: boolean; taskId: string; queue: TriageLandingQueue; summarizeDeps: SummarizeDeps;
   log: (step: string, extra?: Record<string, unknown>) => void; say: (msg: string) => void;
 }): Promise<{ prUrls: string[]; taskPath: string; pushed: LanePushedIds }> {
   const { lane, view, feedbackId, decision, taskId, log, say } = i;
@@ -36061,8 +36092,8 @@ async function publishTriageInPlanDestination(i: {
   const pushed = pushedBranchIds(lane.worktreePath, log);
   const prUrl = openTriageSidePr(lane, message, taskId, log, say);
   if (i.privateFeedback) {
-    await proposeFeedbackWithSummary(view.worktreePath, feedbackId, i.summarizeDeps, { proposalPr: prUrl, land: { stateRoot: i.stateRoot } });
-    const landing = await landPrivateTriageStatus(view.worktreePath, i.stateRoot, feedbackId, "proposed", { proposalPr: prUrl, log });
+    await proposeFeedbackWithSummary(view.worktreePath, feedbackId, i.summarizeDeps, { proposalPr: prUrl, land: i.queue });
+    const landing = await landPrivateTriageStatus(view.worktreePath, i.queue, feedbackId, "proposed", { proposalPr: prUrl, log });
     if (!landing.landed) throw new Error("the private feedback landing refused the status write");
     return { prUrls: [prUrl], taskPath, pushed };
   }
