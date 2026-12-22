@@ -35,7 +35,7 @@ function fixture(t: TestContext, records: Record<string, string> = {"W1-T1.yaml"
     const cache=join(home,`github-fixture-${++invocation}`);mkdirSync(cache);
     save();
     const child=spawn(process.execPath,["--import",import.meta.resolve("tsx"),join(REPO_ROOT,"src/run-task.ts"),"migration-preview","--public-root",pub.clone.dir,"--public-commit",pubCommit,"--public-repo","fixture/remudero","--ops-root",ops.clone.dir,"--ops-commit",opsCommit,"--ops-repo","fixture/ops",...extra],{
-      cwd:pub.clone.dir,encoding:"utf8",timeout:120_000,env:{PATH:`${shim.dir}:${process.env.PATH}`,HOME:home,RMD_GH_CACHE_HOME:cache,TMPDIR:tmpdir(),NODE_TEST_CONTEXT:process.env.NODE_TEST_CONTEXT,LANG:"C",GIT_ALLOW_PROTOCOL:"file",GIT_CONFIG_GLOBAL:"/dev/null",GIT_CONFIG_SYSTEM:"/dev/null",RMD_SELF_SYNC_DONE:"1",GIT_CONFIG_COUNT:"2",GIT_CONFIG_KEY_0:`url.${pub.origin.dir}.insteadOf`,GIT_CONFIG_VALUE_0:"https://github.com/fixture/remudero.git",GIT_CONFIG_KEY_1:`url.${ops.origin.dir}.insteadOf`,GIT_CONFIG_VALUE_1:"https://github.com/fixture/ops.git",
+      cwd:pub.clone.dir,encoding:"utf8",timeout:300_000,env:{PATH:`${shim.dir}:${process.env.PATH}`,HOME:home,RMD_GH_CACHE_HOME:cache,TMPDIR:tmpdir(),NODE_TEST_CONTEXT:process.env.NODE_TEST_CONTEXT,LANG:"C",GIT_ALLOW_PROTOCOL:"file",GIT_CONFIG_GLOBAL:"/dev/null",GIT_CONFIG_SYSTEM:"/dev/null",RMD_SELF_SYNC_DONE:"1",GIT_CONFIG_COUNT:"2",GIT_CONFIG_KEY_0:`url.${pub.origin.dir}.insteadOf`,GIT_CONFIG_VALUE_0:"https://github.com/fixture/remudero.git",GIT_CONFIG_KEY_1:`url.${ops.origin.dir}.insteadOf`,GIT_CONFIG_VALUE_1:"https://github.com/fixture/ops.git",
       ...(process.env.NODE_OPTIONS?{NODE_OPTIONS:process.env.NODE_OPTIONS}:{}),...(process.env.NODE_V8_COVERAGE?{NODE_V8_COVERAGE:process.env.NODE_V8_COVERAGE}:{})}});
     assert.equal(child.error,undefined);
     let answer: any;try{answer=JSON.parse(child.stdout.trim());}catch{assert.fail(`actual CLI did not return a preview: ${child.status} ${child.stdout} ${child.stderr}`);}
@@ -66,6 +66,24 @@ test("W1-T16485 pins the cause of the intermittent failure", t => {
   }) as unknown as typeof spawnSync;
   const r=fixture(t).run([],slowSpawn);
   assert.equal(limits.length,1);
+  assert.equal(r.status,0);
+  assert.equal(r.answer.candidate.id,"W1-T1");
+});
+
+test("W1-T17622 pins the cause of the intermittent failure", t => {
+  // Three PRs failed this test at the 120 s child limit that W1-T16485 raised from 30 s. The first test
+  // alone takes about 55 s locally, and the 24-shard coverage lane adds CI contention, so a child can
+  // need more than 120 s. Replay a child that needs that long: it must fail at the old limit and pass at the new one.
+  const failedLimitMs=120_000;
+  const limits:number[]=[];
+  const slowSpawn=((command:string,args:string[],options:{timeout:number})=>{
+    limits.push(options.timeout);
+    if(options.timeout<=failedLimitMs)return {status:null,stdout:"",stderr:"",error:Object.assign(new Error(`spawnSync ${command} ETIMEDOUT`),{code:"ETIMEDOUT"})};
+    return spawnSync(command,args,options);
+  }) as unknown as typeof spawnSync;
+  const r=fixture(t).run([],slowSpawn);
+  assert.equal(limits.length,1);
+  assert.ok(limits[0]!>failedLimitMs);
   assert.equal(r.status,0);
   assert.equal(r.answer.candidate.id,"W1-T1");
 });
