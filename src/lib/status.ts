@@ -3487,7 +3487,8 @@ export const THROWN_RUN_VERDICT_STAGES: ReadonlySet<string> = new Set([...THROWN
 export const PRE_RESTORE_RUN_VERDICT_STAGES: ReadonlySet<string> = new Set([...THROWN_RUN_VERDICT_STAGES].filter((stage) => stage !== "run.error"));
 /** W1-T4597: an environmental block with no deploy since is re-offered after this long. */
 export const ENVIRONMENTAL_BLOCK_COOLDOWN_MS = 6 * 60 * 60 * 1000;
-/** PRIMARY CONTROL (W1-T4597): consecutive environmental re-offers before the block stays durable. */
+/** PRIMARY CONTROL (W1-T4597): consecutive environmental re-offers before a deploy stops releasing the block and the
+ *  cooldown starts to double. A block that outlived the fault held three console tasks for good after one bad day. */
 export const MAX_ENVIRONMENTAL_REOFFERS = 2;
 
 export function isEnvironmentalBlock(verdict: unknown, stage: unknown): boolean {
@@ -3665,7 +3666,7 @@ export function independentFailureLatch(
   // W1-T4597: the stage each run's verdict named, the current streak of consecutive environmental
   // blocks, and when the latest one landed.
   const stageByRun = new Map<string, unknown>();
-  let environmentalStreak = 0;
+  const environmentalRuns = new Set<string>();
   let environmentalBlockMs: number | undefined;
   let environmentalBlockHost: string | undefined;
   let harnessRefusal = false;
@@ -3702,7 +3703,7 @@ export function independentFailureLatch(
       if (isWorkerErrorVerdict(line) && Number.isFinite(verdictMs)) workerErrorByRun.set(line.run_id, { ms: verdictMs, provider: line.provider });
       // W1-T4655/W1-T4701: a thrown run's verdict keeps the streak, as its verdict-less row did.
       const thrownRunEnding = typeof line.stage === "string" && THROWN_RUN_VERDICT_STAGES.has(line.stage);
-      if (!thrownRunEnding && !isEnvironmentalBlock(line.verdict, line.stage)) environmentalStreak = 0;
+      if (!thrownRunEnding && !isEnvironmentalBlock(line.verdict, line.stage)) environmentalRuns.clear();
     }
     if (line.step === "run.start") {
       if (retryPending) retrySpent = true;
@@ -3734,11 +3735,11 @@ export function independentFailureLatch(
       const environmental = last === "blocked" && isEnvironmentalBlock(line.verdict, line.stage ?? stageByRun.get(runId));
       const ms = typeof line.ts === "string" ? Date.parse(line.ts) : Number.NaN;
       if (environmental) {
-        environmentalStreak += 1;
+        environmentalRuns.add(runId || String(line.ts)); // by run: a rotated ledger can carry one block's row twice
         environmentalBlockMs = Number.isFinite(ms) ? ms : undefined;
         environmentalBlockHost = typeof line.host === "string" ? line.host : undefined;
       } else if (last === "blocked") {
-        environmentalStreak = 0;
+        environmentalRuns.clear();
         environmentalBlockMs = undefined;
         environmentalBlockHost = undefined;
       }
@@ -3792,9 +3793,12 @@ export function independentFailureLatch(
     }
   }
   if (harnessRefusal) return { blocked: true };
-  if (last === "blocked" && environmentalBlockMs !== undefined && environmentalStreak <= MAX_ENVIRONMENTAL_REOFFERS) {
+  if (last === "blocked" && environmentalBlockMs !== undefined) {
     const now = nowMs ?? (index?.rows === lines ? index.latestTsMs : latestLedgerTsMs(lines)) ?? environmentalBlockMs;
-    if (environmentChangedSince(lines, environmentalBlockMs, environmentalBlockHost, now, index)) return { blocked: false };
+    const past = environmentalRuns.size - MAX_ENVIRONMENTAL_REOFFERS;
+    if (past > 0
+      ? now - environmentalBlockMs >= ENVIRONMENTAL_BLOCK_COOLDOWN_MS * 2 ** past
+      : environmentChangedSince(lines, environmentalBlockMs, environmentalBlockHost, now, index)) return { blocked: false };
   }
   return { blocked: last === "blocked" };
 }
