@@ -33,7 +33,7 @@ const host = {
 } as unknown as SweepCommandHost;
 
 /** A pass over `prs` whose contract-history read stays open until `release` is called. */
-function heldPass(prs: OpenPrView[], contractFailure?: Error) {
+function heldPass(prs: OpenPrView[], contractFailure?: Error, effectsLogFailure?: Error) {
   const root = mkdtempSync(join(tmpdir(), "rmd-t17738-"));
   const shim = ghShim([{ when: "", stdout: "[]" }]);
   const env = { PATH: `${shim.dir}:${process.env.PATH}`, RMD_GH_CACHE_HOME: join(root, "gh-cache"),
@@ -50,7 +50,10 @@ function heldPass(prs: OpenPrView[], contractFailure?: Error) {
   const reading = new Promise<void>((resolve) => { entered = resolve; });
   const effects: SweepDeps = {
     ledgerPath: join(root, "ledger.ndjson"), runId: "T17738", readLedger: () => rows,
-    log: (step, extra) => { logs.push({ step, ...extra }); },
+    log: (step, extra) => {
+      if (effectsLogFailure && step === "sweep.head_contract_refresh.unreadable") throw effectsLogFailure;
+      logs.push({ step, ...extra });
+    },
     appendLine: (_path, row) => { rows.push(row); }, readLedgerUnion: () => ({ complete: true, lines: rows }),
     readHeadContractRefreshHistory: async () => {
       entered(); await gate;
@@ -134,4 +137,18 @@ test("W1-T17738: a failed contract history read records the error reason", { tim
   } finally { await f.finish(); }
   assert.ok(f.logs.some((row) => row.step === "sweep.head_contract_refresh.unreadable" &&
     String(row.reason).includes("history unavailable")), JSON.stringify(f.logs));
+});
+
+test("W1-T17738: a contract refresh that rejects is logged, and the review beside it still starts", { timeout: 30_000 }, async () => {
+  // The refresh records its own failed read. It rejects only when that record cannot be written.
+  const f = heldPass([
+    pr(1773851, { checksState: "red", failedChecks: ["ci"] } as Partial<OpenPrView>),
+    pr(1773852, { autoMergeArmed: true }),
+  ], new Error("history unavailable"), new Error("the ledger is full"));
+  try {
+    await f.reading;
+  } finally { await f.finish(); }
+  const unreadable = f.logs.filter((row) => row.step === "sweep_light.head_contract_refresh.unreadable");
+  assert.deepEqual(unreadable.map((row) => row.error), ["the ledger is full"], JSON.stringify(f.logs));
+  assert.deepEqual(f.acted, ["review 1773852"], "the red head's batch does not run on an answer nobody has");
 });
