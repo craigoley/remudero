@@ -11,7 +11,7 @@ import { adoptionFindingGone, adoptionLatestPath, readAdoptionLatest, planTaskLa
 import { createHash, randomUUID } from "node:crypto";
 import { fixedClock, systemClock, type Clock } from "./clock.js";
 import { inboxBoardReferents } from "./inbox-board-referents.js";
-import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, linkSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { execFileSync, spawn } from "node:child_process";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { SHARE_ENV, Worker } from "node:worker_threads";
@@ -1030,6 +1030,8 @@ export function frontierFilterReason(
       return undefined;
     case "blocked":
       return held(task.note ? `blocked — ${task.note}` : `${task.id}'s own status is blocked`);
+    case "held":
+      return held(task.note ? `on a deliberate dispatch hold — ${task.note}` : "on a deliberate dispatch hold — a person or a later task releases it");
     case "retired":
       return held(`retired (${task.retirement ?? "retired"}) — a retirement record; it will never be built and does not clear on its own`);
     case "foreign-repo":
@@ -3993,6 +3995,8 @@ export interface RatifyCliGateway {
   /** W1-T10823: ONE typed `rmd plan` run against a verified managed target checkout (`--repo-root`). Same owned runner. */
   productPlan?(target: RatifyProductPlanTarget): Promise<RatifyCliHandoff>;
   approve(proposalId: string): void;
+  /** W1-T17679: the approve route queues a daemon job; serve spawns nothing. */
+  queueApproval?(proposalId: string): ApprovalJobQueued;
   reframe(proposalId: string, feedback: string, input?: InboxInputReference): void;
 }
 
@@ -4114,8 +4118,60 @@ export function ratifyCliGateway(repoRoot: string, logDir: string, seams?: Ratif
       spawnDetached(["reframe", proposalId, "--feedback", feedback], `reframe-${proposalId}`);
       return undefined;
     },
-    inFlight: (proposalId) => running.has(proposalId),
+    ...(seams ? { queueApproval: (proposalId: string) => queueApprovalJob(dirname(seams.ledgerPath), seams.ledgerPath, proposalId) } : {}),
+    inFlight: (proposalId) => running.has(proposalId) || (seams !== undefined && approvalJobInFlight(dirname(seams.ledgerPath), proposalId)),
   };
+}
+
+// W1-T17679: the approval job store; `<sha256>.json` is queued, `.running.json` claimed.
+export const APPROVAL_JOBS_DIR = "approval-jobs";
+
+export interface ApprovalJob { version: "approval-job-v1"; proposalId: string; queuedAt: string; runner?: string; startedAt?: string }
+export type ApprovalJobQueued = { outcome: "queued" | "already_queued" };
+
+const approvalJobKey = (proposalId: string) => createHash("sha256").update(proposalId).digest("hex");
+export const queuedJobPath = (stateDir: string, proposalId: string) => join(stateDir, APPROVAL_JOBS_DIR, `${approvalJobKey(proposalId)}.json`);
+export const runningJobPath = (stateDir: string, proposalId: string) => join(stateDir, APPROVAL_JOBS_DIR, `${approvalJobKey(proposalId)}.running.json`);
+
+export function readApprovalJob(path: string): ApprovalJob | undefined {
+  let text: string;
+  try { text = readFileSync(path, "utf8"); } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw error;
+  }
+  const job = JSON.parse(text) as ApprovalJob;
+  if (job?.version !== "approval-job-v1" || typeof job.proposalId !== "string") throw new Error(`${basename(path)} is not an approval job`);
+  return job;
+}
+
+export function publishApprovalJob(path: string, job: ApprovalJob, exclusive: boolean): boolean {
+  mkdirSync(dirname(path), { recursive: true });
+  const aside = `${path}.${process.pid}.${randomUUID()}.tmp`;
+  writeFileSync(aside, `${JSON.stringify(job)}\n`);
+  let placed = false;
+  try {
+    if (exclusive) linkSync(aside, path); else renameSync(aside, path);
+    placed = true;
+    return true;
+  } catch (error) {
+    if (exclusive && (error as NodeJS.ErrnoException).code === "EEXIST") return false;
+    throw error;
+  } finally {
+    if (exclusive || !placed) unlinkSync(aside);
+  }
+}
+
+// A claim counts while its file stands: serve cannot probe a pid in the daemon's container. The daemon clears a dead one.
+export function approvalJobInFlight(stateDir: string, proposalId: string): boolean {
+  return existsSync(queuedJobPath(stateDir, proposalId)) || existsSync(runningJobPath(stateDir, proposalId));
+}
+
+export function queueApprovalJob(stateDir: string, ledgerPath: string, proposalId: string, clock: Clock = systemClock): ApprovalJobQueued {
+  if (approvalJobInFlight(stateDir, proposalId)) return { outcome: "already_queued" };
+  const queued = publishApprovalJob(queuedJobPath(stateDir, proposalId), { version: "approval-job-v1", proposalId, queuedAt: clock.iso() }, true);
+  if (!queued) return { outcome: "already_queued" };
+  appendPanelLedger(ledgerPath, "ratify.approval_queued", proposalId, "ratify-gateway", { verb: "approve" }, clock);
+  return { outcome: "queued" };
 }
 
 interface ApproveProposalInput {
@@ -4527,7 +4583,8 @@ export function buildInboxVerbActions(deps: PanelGraphDeps, causalScope?: InboxC
       const origin = actor.origin;
       clearInboxArchive(join(deps.inboxRoot, "state"), input.proposalId);
       appendPanelLedger(deps.ledgerPath, "panel.proposal_approve_requested", input.proposalId, origin, {});
-      deps.ratify.approve(input.proposalId);
+      if (deps.ratify.queueApproval) deps.ratify.queueApproval(input.proposalId);
+      else deps.ratify.approve(input.proposalId);
       respond(200, { ok: true, proposalId: input.proposalId, started: true });
     }),
     reframe: validatedInboxAction(validateReframeProposal, (input, actor, respond) =>

@@ -18,7 +18,7 @@ import { productionDispatchBreakJudge, productionFixProgressJudge } from "../../
 import { ghExec, ghJsonAsync, ghTextAsync, githubInstallationBudget, takeGithubBudgetThrottles } from "../../lib/github-transport.js";
 import type { InstallationBudgetThreadInput } from "../../lib/github-installation-budget.js";
 import { daemonInstallationRegistry, startProcessInstallationBudget } from "../../lib/installation-budget-start.js";
-import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { parseInstanceRegistry } from "../../lib/instance-registry.js";
 import { isTestRunner } from "../../lib/live-write-guard.js";
@@ -40,14 +40,14 @@ import { watchProviderReadability, withProviderReadabilityWatch, writeProviderRo
 import { readOpsPrJobLog } from "../../lib/ops-pr-watch.js";
 import { readFileIfExists } from "../../lib/fs-race-safe.js";
 import { mergedInLastDayAsync, type FleetLaneDeps } from "../../lib/fleet-lane.js";
-import { startDaemonSreLane, isOpsPullRequestWatchRow, type LightPassScope, type RestartAdmission, type ReviewAdmissionGate, type SweepCycleOutcome } from "../../lib/daemon.js";
+import { DEFAULT_POLL_INTERVAL_MS, startDaemonSreLane, isOpsPullRequestWatchRow, type LightPassScope, type RestartAdmission, type ReviewAdmissionGate, type SweepCycleOutcome } from "../../lib/daemon.js";
 import { REGISTERED_GARDEN_NAMES, createGardenFlightRegistry, gardenAndJudgeUnits, startGardenOffLoop, type GardenPassSpawn, type RegisteredGardenName } from "../../lib/garden-registry.js";
 import { gardenSchedule } from "../../lib/garden-registry.js";
 import { createGardenerRuntimeWriter } from "../../lib/gardener-runtime.js";
 import { daemonSreLaneInput, resolveSreLaneInstance, sreLaneEnabled, sreLaneStartRow, SRE_LANE_FLOW_SLICE, type SreLaneInput } from "../../lib/sre-lane.js";
 import { daemonSreRunbookHost, daemonSreRunbookPass, readRunbookReceipts, sreRunbookCatalog } from "../../lib/sre-runbooks.js";
 import { daemonBreakerRunbookHost } from "../../lib/breaker-release.js";
-import { inboxThreadStorePath, type RatifyCliHandle } from "../../lib/panel-graph.js";
+import { APPROVAL_JOBS_DIR, inboxThreadStorePath, publishApprovalJob, queuedJobPath, readApprovalJob, runningJobPath, type ApprovalJob, type RatifyCliHandle } from "../../lib/panel-graph.js";
 import { createThreadEventSync, registryThreadItems, type InboxResponderDeps } from "../../lib/inbox-responder.js";
 import type { InboxCausalScope } from "../../lib/inbox-thread.js";
 import { gitRecommendationEvidence, RECOMMENDATION_SEED_PATH } from "../../lib/inbox-recommendation.js";
@@ -95,7 +95,8 @@ import { readOperatorReleaseRecords } from "../../lib/machine-filing-judge.js";
 import { readReleaseLedgerLines } from "../../lib/operator-release.js";
 import { runnerConfigDigest, terminalPreDispatchRefusalRevisions } from "../../lib/dispatch-repair.js";
 import { loadMounts, mountsPath } from "../../lib/mounts.js";
-import { loadPolicy, policyPath, type FreshnessRestartValues } from "../../lib/policy.js";
+import { DEFAULT_RESTART_BOUND_CAPS } from "../../lib/deploy-judge.js";
+import { loadPolicy, policyPath, type FreshnessRestartValues, type Policy } from "../../lib/policy.js";
 import { refreshReviewPublisherToken as refreshInstallationToken } from "../../lib/review.js";
 import { feedbackStatusOnMain } from "../../lib/auto-triage.js";
 import {
@@ -213,6 +214,107 @@ export function daemonImprovementActionDeps(stateDir: string, gateway: RatifyCli
       return gateway.improvement(target);
     },
   };
+}
+
+// ── W1-T17679: an Inbox approval is a fleet job, admitted by the daemon on measured memory ──
+// Two Console approvals on 2026-12-21 each ran a ~1 GB plan-PR preflight as a child of the serve container, which reached
+// 7.3 of 7.5 GiB while every view timed out. Serve now only queues the job (panel-graph.ts queueApprovalJob); it runs here.
+
+/** The daemon's measured-memory reading: `memoryGovernorGateFor`'s shape, `undefined` when a new run fits. */
+export type ApprovalJobAdmission = () => { deferred: boolean; observedAvailableMib: number; floorMib: number; tier?: string } | undefined;
+
+export interface ApprovalJobRunner {
+  stateDir: string;
+  /** Measured memory, read fresh at each admission. There is no count: running jobs never hold a queued one. */
+  admit: ApprovalJobAdmission;
+  /** The owned gateway's approve: one `bin/rmd approve` from a fresh origin/main tree, its fate on `ratify.cli_*` rows. */
+  approve: (proposalId: string) => Promise<void> | void;
+  log: (step: string, extra?: Record<string, unknown>) => void;
+  clock?: Clock;
+  /** This daemon process, stamped on each claim. A pid cannot say it: a new container reuses the last one's. */
+  runner: string;
+}
+
+/** One admission: the oldest queued job is claimed and started when measured memory fits, and held otherwise.
+ *  Resolves once the start is decided; the started approval settles on its own and then clears its claim.
+ *  The caller holds the drain lock, so another runner's claim is a former daemon's. It is cleared, never run again: its
+ *  child may already have opened the plan PR. */
+export function admitQueuedApprovalJob(runner: ApprovalJobRunner): { state: "idle" | "held" | "started"; proposalId?: string; settled?: Promise<void> } {
+  const dir = join(runner.stateDir, APPROVAL_JOBS_DIR);
+  let names: string[];
+  try { names = readdirSync(dir); } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return { state: "idle" };
+    throw error;
+  }
+  const queued: ApprovalJob[] = [];
+  for (const name of names) {
+    if (!/^[a-f0-9]{64}(?:\.running)?\.json$/.test(name)) continue;
+    const job = readApprovalJob(join(dir, name));
+    if (!job) continue;
+    if (!name.endsWith(".running.json")) { queued.push(job); continue; }
+    if (job.runner === runner.runner) continue;
+    try { unlinkSync(join(dir, name)); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+    runner.log("ratify.approval_abandoned", { task_id: job.proposalId, runner: job.runner ?? null });
+  }
+  const next = queued.sort((a, b) => a.queuedAt.localeCompare(b.queuedAt))[0];
+  if (!next) return { state: "idle" };
+  const held = runner.admit();
+  if (held?.deferred) {
+    runner.log("ratify.approval_held", { task_id: next.proposalId, observed_available_mib: held.observedAvailableMib,
+      memory_floor_mib: held.floorMib, ...(held.tier ? { tier: held.tier } : {}) });
+    return { state: "held", proposalId: next.proposalId };
+  }
+  const from = queuedJobPath(runner.stateDir, next.proposalId), claim = runningJobPath(runner.stateDir, next.proposalId);
+  try { renameSync(from, claim); } catch (error) {
+    // Another runner claimed it between the read and the rename: it runs there, once.
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return { state: "idle" };
+    throw error;
+  }
+  const clock = runner.clock ?? systemClock;
+  publishApprovalJob(claim, { ...next, runner: runner.runner, startedAt: clock.iso() }, false);
+  runner.log("ratify.approval_admitted", { task_id: next.proposalId, queued_at: next.queuedAt });
+  const settled = (async () => {
+    try { await runner.approve(next.proposalId); } catch (error) {
+      // The owned gateway's approve never rejects; were one to, its fate is the hand-off failure the fleet lane reads.
+      runner.log("ratify.handoff_failed", { task_id: next.proposalId, verb: "approve", reason: String((error as Error)?.message ?? error) });
+    } finally {
+      // A successor may have cleared this claim and started a newer approval of the same proposal: leave that one.
+      try { if (readApprovalJob(claim)?.runner === runner.runner) unlinkSync(claim); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") runner.log("ratify.approval_claim_unremoved", { task_id: next.proposalId, error: String(error) }); }
+    }
+  })();
+  return { state: "started", proposalId: next.proposalId, settled };
+}
+
+/** The daemon's timer over {@link admitQueuedApprovalJob}. Each tick starts queued jobs oldest first, taking a fresh
+ *  memory reading before each, until one is held: the same per-candidate re-check new builds get in runDaemon's
+ *  dispatch loop (lib/daemon.ts, `checkDispatchGovernors` per `dispatchSet` entry). `held()` covers retirement and STOP. */
+export function startApprovalJobPump(runner: ApprovalJobRunner & { held?: () => boolean }, intervalMs: number): { stop(): void; settled(): Promise<void> } {
+  const started = new Set<Promise<void>>();
+  let stopped = false;
+  const tick = () => {
+    if (stopped || runner.held?.()) return;
+    try {
+      for (let outcome = admitQueuedApprovalJob(runner); outcome.settled; outcome = admitQueuedApprovalJob(runner)) {
+        const s = outcome.settled; started.add(s); void s.finally(() => started.delete(s));
+        if (stopped || runner.held?.()) break;
+      }
+    } catch (error) {
+      runner.log("ratify.approval_queue_unreadable", { error: String((error as Error)?.message ?? error) });
+    }
+  };
+  const timer = setInterval(tick, Math.max(1, intervalMs)); timer.unref?.(); tick();
+  return { stop: () => { stopped = true; clearInterval(timer); }, settled: async () => { await Promise.all([...started]); } };
+}
+
+/** W1-T17679: the daemon runs the Console's queued approvals. Each starts only when the measured-memory gate that holds
+ *  new implement dispatch admits it, from the owned gateway's fresh origin/main tree; no count holds a queued job. */
+export function daemonApprovalJobPump(input: {
+  stateDir: string; gateway: Pick<RatifyCliHandle, "approve">; admit: ApprovalJobAdmission; held: () => boolean;
+  log: (step: string, extra?: Record<string, unknown>) => void; intervalMs: number;
+  runner?: string;
+}): ReturnType<typeof startApprovalJobPump> {
+  return startApprovalJobPump({ stateDir: input.stateDir, runner: input.runner ?? randomUUID(), admit: input.admit, held: input.held, log: input.log,
+    approve: (proposalId) => input.gateway.approve(proposalId) }, input.intervalMs);
 }
 
 /**
@@ -1428,12 +1530,19 @@ function startBootPhases(clock: Pick<Clock, "now">, uptimeMs: number): BootPhase
 }
 
 /** W1-T12228: `plan/policy.yaml`'s `freshnessRestart` rows as the daemon's options, beside `sweepWallClockBoundMs`. */
-export function freshnessRestartOpts(rows: FreshnessRestartValues): Pick<DaemonOpts, "freshnessScoreLimit" | "freshnessStalenessHorizonMs" | "freshnessQuietWindowMs" | "freshnessMinLifetimeMs" | "freshnessLikelyFraction" | "freshnessMaxDrainWaitMs" | "freshnessLoopOnlyHorizonMs"> {
+export function freshnessRestartOpts(rows: FreshnessRestartValues, bounds: Policy["bounds"] = {}): Pick<DaemonOpts,
+  "freshnessScoreLimit" | "freshnessStalenessHorizonMs" | "freshnessQuietWindowMs" | "freshnessMinLifetimeMs" |
+  "freshnessLikelyFraction" | "freshnessMaxDrainWaitMs" | "freshnessLoopOnlyHorizonMs" | "freshnessRestartCaps"> {
   return {
     freshnessScoreLimit: rows.scoreLimit,
     freshnessStalenessHorizonMs: rows.stalenessHorizonMs,
     freshnessQuietWindowMs: rows.quietWindowMs,
     freshnessMinLifetimeMs: rows.minLifetimeMs,
+    freshnessRestartCaps: {
+      minLifetimeMs: bounds["freshnessRestart.minLifetimeMs"]?.max ?? DEFAULT_RESTART_BOUND_CAPS.minLifetimeMs,
+      scoreLimit: bounds["freshnessRestart.scoreLimit"]?.max ?? DEFAULT_RESTART_BOUND_CAPS.scoreLimit,
+      loopOnlyHorizonMs: bounds["freshnessRestart.loopOnlyHorizonMs"]?.max ?? DEFAULT_RESTART_BOUND_CAPS.loopOnlyHorizonMs,
+    },
     ...(rows.likelyFraction === undefined ? {} : { freshnessLikelyFraction: rows.likelyFraction }),
     ...(rows.maxDrainWaitMs === undefined ? {} : { freshnessMaxDrainWaitMs: rows.maxDrainWaitMs }),
     // W1-T12230: the loop-only horizon reaches the daemon; absent, it keeps one horizon for both classes.
@@ -1753,7 +1862,7 @@ export async function daemonCommand(
     // This bounds the awaited sweep (W1-T1044). Fix-worker spawns have their own policy row (W1-T1219).
     sweepWallClockBoundMs: policy.values.sweepWallClockBoundMs,
     // W1-T12228: the four freshnessRestart rows (plan/policy.yaml); read at start, so an edit applies after the next restart.
-    ...freshnessRestartOpts(policy.values.freshnessRestart),
+    ...freshnessRestartOpts(policy.values.freshnessRestart, policy.bounds),
   };
   const config = deps.config ?? loadConfig();
   // Resolve the live headroom switch here. It defaults on since 2026-07-25, after ruling fb-1784894405468-a4153e.
@@ -2299,6 +2408,11 @@ export async function daemonCommand(
     log("dispatch.claim_sweep_failed", { surface: "boot-sweep", error: String((error as Error)?.message ?? error).slice(0, 300) });
   });
   cleanup.push({ resource: "claim_sweep", close: () => claimSweepSettled });
+  // W1-T17679: Console approvals queued by serve start here, as many as measured memory admits.
+  const approvalJobs = daemonApprovalJobPump({ stateDir: dirname(ledgerPath), gateway: fleetRatify,
+    admit: memoryGovernorGateFor(ledgerPath, runId, undefined, deps.readAvailableMemoryMib),
+    held: () => retirement.retired() || checkStop() !== undefined, log, intervalMs: opts.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS });
+  cleanup.push({ resource: "approval_jobs", close: () => approvalJobs.stop() });
   bootPhases.mark("claim_sweep");
   // Publish only after this process owns the shared daemon/drain lock. Dry-run returned above,
   // and a refused second daemon returned from the catch, so neither can replace material state.
