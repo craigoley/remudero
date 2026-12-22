@@ -13,6 +13,77 @@ host's plan destination. The public catalog takes no new record (`catalog.newTas
 `plan/policy.yaml`, W1-T14343), so every new task is filed in the destination. See
 [Filing in the plan destination](operator-guide.md#filing-in-the-plan-destination).
 
+## Ops plan landing and gateway reads
+
+### Moving a public record into ops
+
+The daemon's `planTaskMoveSwitch` reads `move_public_tasks` and `dispatch_ops_tasks` from
+`<config.root>/state/plan-destination.json` on each mover tick. Both must be enabled for the same
+destination. `runPlanTaskMoveTick` pins the two catalog heads and checks its last PR before previewing
+another step. An open PR holds the tick. A merged PR also holds it until its merge commit is an
+ancestor of the corresponding pin. A closed, unmerged PR lets the mover reassess the two catalogs.
+The janitor runs at most one `rmd move-task --apply` invocation per tick. It also checks the ops
+dispatch hold and catalog availability before applying a copy.
+[Daemon wiring](../src/cli/commands/daemon.ts) · [Mover janitor](../src/lib/plan-task-move-janitor.ts)
+
+| Outcome | Module and action |
+|---|---|
+| `WAIT` | `movePlanTask` in `src/lib/plan-task-move.ts` reports `wait` if either repository has an open `plan-move-*` PR. `src/lib/plan-task-move-janitor.ts` stands down. |
+| `CONVERGE` | `src/lib/plan-task-move.ts` plans `remove` in public after verifying the ops copy and checking that the public record can leave. It plans `rollback` in ops if the public record must stay, for example after an amendment or a dispatch claim. If neither catalog holds the record and public removal evidence verifies the original, it plans `restore` in public. Unverifiable records can be held. |
+| `PICK` | With no convergence step or hold, `src/lib/plan-task-move.ts` uses `selectPlanTaskMigration` to choose an eligible batch. Its `copy` step preserves each source shard at the same path in ops with one `moved_from: remudero@<public commit>` line added. |
+| `COMPLETE` | `src/lib/plan-task-move.ts` derives completion evidence from public removal history and records held only in ops with `moved_from`. It reports whether each reservation is unchanged. With no other step to take it reports `complete`, and `src/lib/plan-task-move-janitor.ts` stands down. A new copy can carry that evidence while moving the next batch. |
+
+On apply, `movePlanTask` preflights the candidate commit, pushes one `plan-move-*` branch, opens one
+PR on the selected side, and records `plan.move.step`. The ops copy reaches the destination branch
+when its PR merges. The public removal follows in a separate step, so both catalogs can hold the
+record in between. [Mover](../src/lib/plan-task-move.ts)
+
+### Reading the landed record through the gateway
+
+The tracked registry maps `ops` to `craigoley/remudero-ops`. For a dedicated target with no explicit
+`--plan`, the daemon syncs its target checkout at boot. `dedicatedTargetPlanReloader` fetches and
+updates the working tree when it detects a changed plan tree. The serve launcher mounts the
+instance's checkout for the gateway. [Registry](../.remudero/daemon-instances.yaml) ·
+[Daemon](../src/cli/commands/daemon.ts) · [Target reloader](../src/run-task.ts) ·
+[Serve mounts](../deploy/serve-container.sh)
+
+`buildInstanceGatewayRoutes` uses `instanceStateRoot` to resolve the mounted checkout's plan
+at `<stateBase>/ops/repos/remudero-ops/plan/tasks.yaml` with the default layout. `instancePlanLoader`
+in `src/lib/instance-gateway.ts` reads that file and sibling `tasks.d/` shards. It preserves missing
+`depends_on` IDs for records targeting another repository, such as moved core records that still
+depend on core tasks. Records targeting the instance keep strict validation. The loader supplies the
+plan for board routes such as `/v1/i/ops/status` alongside the ops ledger. `instancePlanReader`
+loads at startup and checks the mounted files for changes on requests. A failed refresh can serve
+the last good plan with `x-rmd-stale-source`. An unavailable plan or failed state probe returns
+HTTP 503. A merge becomes visible to the plan reader after the mounted files reflect it and pass
+validation. [Instance gateway](../src/lib/instance-gateway.ts) · [Plan parser](../src/lib/plan.ts)
+
+### Where the plan gardener lands edits
+
+The plan gardener **does reach the ops catalog** through its own task-file landing. The `plan` case
+in `buildRegisteredGarden` wires `productionPlanGardenOps` into `planGardenSpec`. Its public inventory
+reads `plan/tasks.yaml` and sibling `plan/tasks.d/` by default. For ops it resolves the destination
+from the same `plan-destination.json`, reads `plan/tasks.yaml` and `plan/tasks.d/` at the pinned ops
+commit through `readOpsCatalogSnapshotAsync`, and reads editable shards with `git show <pin>:<path>`.
+If both catalogs hold an ID during a move, the ops read returns `ops-duplicate_task_id`. On a pass
+with eligible edits to ops shards, `planGardenSpec.apply` calls `landOpsPlanTaskFiles` through the
+production `land` seam. That function submits the edits to the sealed task-files landing for an ops
+PR. The mover and the gardener feed the same destination through separate PR paths. The gateway
+consumes the resulting checked-out files. [Garden registration](../src/run-task.ts) ·
+[Plan gardener](../src/lib/plan-gardener.ts) · [Ops snapshot reader](../src/lib/ops-catalog-source.ts) ·
+[Task-files landing](../src/lib/feedback-landing.ts)
+
+### Open questions for the operator
+
+- **OPEN QUESTION — Active destination and switches.** Which repository does the host select in
+  `plan-destination.json`, and are both mover and dispatch switches enabled?
+- **OPEN QUESTION — Live gateway checkout.** Which ops checkout and revision are mounted in the
+  deployed gateway, and is the dedicated target reloader advancing those files after merges?
+- **OPEN QUESTION — Mover completion and visibility.** Which recent copy and public removal PRs
+  merged, and when did the copied record first appear in `/v1/i/ops/` without a stale-source header?
+- **OPEN QUESTION — Gardener landing.** Has a production plan gardener pass landed an ops edit,
+  and which `plan.ops_landing` row and PR show its disposition?
+
 ## Status shape
 
 The ladder below is the **derived** lifecycle — the stages a run actually moves
