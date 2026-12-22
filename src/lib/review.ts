@@ -974,6 +974,9 @@ export interface ReviewVerdict {
   criteria: CriterionVerdict[];
   /** True when the diff adds tests that assert nothing (a global fail signal). */
   testTheater: boolean;
+  /** Present when this review failed for a missing acceptance contract. `alone`: nothing else failed, so its comment names
+   *  the failed input and an edited body settles it. `with_other_findings`: its comment names no input, so none does. */
+  noCriteriaFailure?: "alone" | "with_other_findings";
   /** One-line human summary, safe to use as the commit-status description. */
   summary: string;
   /** True when NOTHING was observed on the PR head while at least one non-`satisfied_by` proof WAS written in the
@@ -7649,9 +7652,9 @@ export function judgeReview(
   const proofCannotEvaluate = verdicts.some((v) => v.proof_exec === "cannot_evaluate");
   const cannotEvaluate = proofCannotEvaluate || reviewerUnavailable !== undefined;
   const planLintRefusal = planOnly ? planLintRefusalText(evidence.planLint) : undefined;
-  const failsWithoutUnknown =
+  // Every finding that fails a review besides a missing acceptance contract. A new structural finding belongs here.
+  const failsBesideNoCriteria =
     planLintRefusal !== undefined ||
-    noCriteria ||
     unmetForState.length > 0 ||
     testTheater ||
     criteriaTampered ||
@@ -7661,6 +7664,7 @@ export function judgeReview(
     refusalContradictions.length > 0 ||
     unprovenancedDecisionsEntries.length > 0 ||
     weakenedUnexplained.length > 0;
+  const failsWithoutUnknown = noCriteria || failsBesideNoCriteria;
   // W1-T4414: an unreadable reservation is never a pass; alone, it is WITHHELD rather than posted.
   const state: ReviewState = cannotEvaluate ? "pending" : failsWithoutUnknown || idOwnershipUnknown ? "failure"
     : inconclusiveLoad ? "pending" : "success";
@@ -7813,6 +7817,8 @@ export function judgeReview(
     taskIdCollisions: idCollisions,
     taskIdOwnership: idOwnership,
     ...(idOwnershipUnknown && !failsWithoutUnknown ? { taskIdOwnershipWithheld: summary } : {}),
+    ...(state === "failure" && noCriteria
+      ? { noCriteriaFailure: failsBesideNoCriteria || idOwnershipUnknown ? "with_other_findings" as const : "alone" as const } : {}),
     unwiredAdvisories,
     reachabilityScanned,
     rewardHackingGap,
@@ -16035,7 +16041,7 @@ function reviewOutboxCommentBody(verdict: PostReviewStatusGuardedOpts["verdict"]
         (verdict.testTheater ? `\n\n_Also: test theater — added tests assert nothing._` : "") +
         `\n\nAdd the missing work (or escalate). Do NOT edit the acceptance criteria to match the diff.`,
     );
-  }
+  } else if (verdict.state === "failure") parts.push(`**remudero-review=failure** — ${verdict.summary}`);
   for (const section of [
     scopeAdvisorySection(verdict.unwiredAdvisories), unwiredExportAdvisorySection(verdict.unwiredAdvisories),
     inverseScopeAdvisorySection(verdict.unwiredAdvisories),
