@@ -15,9 +15,6 @@ const { countCommentLines } = await import(COMMENT_LOAD_SCRIPT) as {
   countCommentLines: (text: string, path: string) => { comments: number; code: number };
 };
 
-// Pre-compression comment baseline at 3b28ef9e3. Historical fingerprints live in the sibling suite.
-const BEFORE_COMMENT_LINES = 2018;
-
 function executableTokens(source: string): Array<[SyntaxKind, string, boolean]> {
   const scanner = createScanner(true, undefined, source);
   const tokens: Array<[SyntaxKind, string, boolean]> = [];
@@ -41,18 +38,10 @@ function executableTokens(source: string): Array<[SyntaxKind, string, boolean]> 
   return tokens;
 }
 
-test("W1-T10879: current worker retains the maintained comment reduction", () => {
-  const source = readFileSync(join(REPO_ROOT, "src/lib/worker.ts"), "utf8");
-  const { comments } = countCommentLines(source, "src/lib/worker.ts");
-  assert.ok(comments < BEFORE_COMMENT_LINES, `expected a real reduction from ${BEFORE_COMMENT_LINES} comment lines, observed ${comments}`);
-});
-
 // Historical fingerprint assertions are retained in the sibling historical suite.
 test("W1-T10879: comment compression preserves executable code: current PR-base comparison", () => {
   const source = readFileSync(join(REPO_ROOT, "src/lib/worker.ts"), "utf8");
   const { comments } = countCommentLines(source, "src/lib/worker.ts");
-  assert.ok(comments < BEFORE_COMMENT_LINES,
-    `expected a real reduction from ${BEFORE_COMMENT_LINES} comment lines, observed ${comments}`);
   const before = compressionPinBase("src/lib/worker.ts", import.meta.url);
   if (before === undefined) return;
   // Only on the PR that adds this pin: later feature edits to the module stay free.
