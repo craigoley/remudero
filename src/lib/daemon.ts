@@ -191,6 +191,7 @@ import {
   inFlightReviewCount,
   inboxDraftBatchesInFlight,
   inFlightReviewRunsNow,
+  lightPassActionLengthsMs,
   installReviewLaneTransition,
   runningReviewLaneIds,
   restartDrainInventory,
@@ -7691,7 +7692,8 @@ export async function runDaemon(
         return { runId: item.task_id ?? `${kind}-${i}`, ...(item.task_id === undefined ? {} : { taskId: item.task_id }),
           ageS: agePrecision === "precise" ? ageS : Math.floor(ageS) };
       });
-      const lengths = kind === "review" ? reviewRunLengthsMs(lines) : kind === "fix-dispatch" ? fixRoundLengthsMs(lines) : [];
+      const lengths = kind === "review" ? reviewRunLengthsMs(lines) : kind === "fix-dispatch" ? fixRoundLengthsMs(lines)
+        : kind === "light-pass-action" ? lightPassActionLengthsMs() : [];
       if (lengths.length === 0) return { kind, wait_ms: sweepWallClockBoundMs, source: "no_history", samples: 0,
         lanes: lanes.map((lane) => ({ run_id: lane.runId, age_s: lane.ageS })) };
       const derived = deriveDrainWait(lengths, lanes, Math.ceil(sweepWallClockBoundMs / 1000));
