@@ -1903,12 +1903,14 @@ export async function opsScopeAtPrMergeBase(taskId: string, headSha: string, hea
 /** W1-T17470: the paths of this diff outside the record's plain files: whose edit a merged judge admits, read in the
  *  head checkout against its merge base with main. An unread merge base admits nothing and says so. */
 async function opsScopeAdmission(files: readonly string[], diffPaths: readonly string[], headSha: string,
-  headCheckoutDir: string | undefined): Promise<{ paths: Set<string>; notes: string[] }> {
+  headCheckoutDir: string | undefined, diff: string, criteria: readonly AcceptanceCriterion[]): Promise<{ paths: Set<string>; notes: string[] }> {
   if (headCheckoutDir === undefined || !diffPaths.some((path) => !files.includes(path))) return { paths: new Set(), notes: [] };
   const git = (argv: string[], input?: string) => hostWorktreeGitAsync(headCheckoutDir, argv, { input, maxBuffer: 1 << 26 });
   try {
     const mergeBase = (await git(["merge-base", "origin/main", headSha])).trim();
-    return await admittedOutsideScope({ files, diffPaths, mergeBase, headSha, git });
+    // W1-T17883: the placement rule reads the files: that bound this diff, never the current record's; a failed read admits no test.
+    const placedTests = reviewPlacementAdmitted(diff, headCheckoutDir, files, criteria);
+    return await admittedOutsideScope({ files, diffPaths, mergeBase, headSha, git, placedTests });
   } catch (error) {
     // An unread merge base admits nothing: every path is judged by the plain files: filter, as before W1-T17470.
     return { paths: new Set(), notes: [`scope admission unread: ${String((error as Error)?.message ?? error).slice(0, 200)}`] };
@@ -2366,7 +2368,7 @@ export async function runReview(host: ReviewCommandHost, args: {
   if (opsScope !== undefined && opsScope.outcome !== "found") say(`rmd review: ${task.id} scope unenforced: ops record ${opsScope.outcome} at the merge base`);
   // W1-T17470: a path outside the plain files: leaves the check only when a merged judge admits its edit; each note says why.
   const scopeAdmission = opsScope?.outcome === "found" && (opsScope.files?.length ?? 0) > 0
-    ? await decisionStep("ops-scope-admission", () => opsScopeAdmission(opsScope.files!, diffPaths, headSha, args.headCheckoutDir)) : undefined;
+    ? await decisionStep("ops-scope-admission", () => opsScopeAdmission(opsScope.files!, diffPaths, headSha, args.headCheckoutDir, diff, task.acceptance ?? [])) : undefined;
   for (const note of scopeAdmission?.notes ?? []) say(`rmd review: ${task.id} ${note}`);
   const admittedPaths: ReadonlySet<string> = scopeAdmission?.paths ?? new Set();
   const judgedPaths = diffPaths.filter((path) => !admittedPaths.has(path));
