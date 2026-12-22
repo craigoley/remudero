@@ -6,6 +6,7 @@ import { test } from "node:test";
 import * as daemon from "#src/lib/daemon.js";
 import { loadPlan, type Plan } from "#src/lib/plan.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
+import { hostIndependentDaemonDeps } from "#test/helpers/daemon-host-pins.js";
 
 // A tick waits for its whole lane pool, so it can last hours. The feedback landing ran once at its start, so on
 // 2026-12-22 the core host landed nothing between 19:30Z and 21:12Z while 16 records waited in the queue.
@@ -56,11 +57,12 @@ function heldTick(landing: () => Promise<void> = async () => {}) {
   return { deps, seen, steps, releaseLane, ticks: () => steps.filter((step) => step === "daemon.tick").length };
 }
 
-const RUN = { max: 1, pollIntervalMs: 5 } as const;
+const run = (h: ReturnType<typeof heldTick>, feedbackLandingRearmMs: number): Promise<unknown> =>
+  daemon.runDaemon(onePlanTask(), { ...h.deps, ...hostIndependentDaemonDeps(), now: () => new Date() }, { max: 1, pollIntervalMs: 5, feedbackLandingRearmMs });
 
 test("W1-T17994 criterion 1: queued feedback lands again while one tick's lane is still running", async () => {
   const h = heldTick();
-  const running = daemon.runDaemon(onePlanTask(), h.deps, { ...RUN, feedbackLandingRearmMs: 30 });
+  const running = run(h, 30);
   try {
     assert.ok(await within(() => h.seen.landings >= 3), `saw ${h.seen.landings} landing(s)`);
     assert.equal(h.ticks(), 1, "all of them inside tick 1");
@@ -73,7 +75,7 @@ test("W1-T17994 criterion 1: queued feedback lands again while one tick's lane i
 
 test("W1-T17994 criterion 2: a failed landing is reported and tried again after the interval", async () => {
   const h = heldTick(async () => { throw new Error("fixture: git is unreachable"); });
-  const running = daemon.runDaemon(onePlanTask(), h.deps, { ...RUN, feedbackLandingRearmMs: 30 });
+  const running = run(h, 30);
   try {
     assert.ok(await within(() => h.steps.filter((step) => step === "daemon.feedback_landing_sweep.failed").length >= 2));
     assert.equal(h.ticks(), 1);
@@ -85,7 +87,7 @@ test("W1-T17994 criterion 2: a failed landing is reported and tried again after 
 
 test("W1-T17994 invariant: a landing never runs beside another, and not again before the interval", async () => {
   const slow = heldTick(() => pause(60));
-  const first = daemon.runDaemon(onePlanTask(), slow.deps, { ...RUN, feedbackLandingRearmMs: 1 });
+  const first = run(slow, 1);
   try {
     assert.ok(await within(() => slow.seen.landings >= 3), "positive control: a slow landing is repeated");
     assert.equal(slow.seen.mostActive, 1);
@@ -95,7 +97,7 @@ test("W1-T17994 invariant: a landing never runs beside another, and not again be
   await first;
 
   const quiet = heldTick();
-  const second = daemon.runDaemon(onePlanTask(), quiet.deps, { ...RUN, feedbackLandingRearmMs: 60_000 });
+  const second = run(quiet, 60_000);
   try {
     assert.ok(await within(() => quiet.seen.landings >= 1));
     await pause(150);
