@@ -212,6 +212,8 @@ export async function refreshHeadAtEligibility(host: Pick<ReviewCommandHost, "fi
   fetchPendingStatus?: GhApiFetcher; taskLookup?: TaskLookupOptions;
   /** The calling pass's own ledger read: this ask scans no ledger itself (W1-T12753 daemon-loop census). */
   reviewLedger: ReadonlyArray<Record<string, unknown>>;
+  /** W1-T17750: aborted once the sweep stops holding the head's review for this ask, which may then no longer write. */
+  released?: AbortSignal;
   appendLine?: (path: string, row: Record<string, unknown>) => void }): Promise<BeforeReviewRefresh> {
   const reviewKey = reviewLedgerKeyFor(pr.taskId, pr.prNumber);
   const append = at.appendLine ?? appendLedger;
@@ -230,7 +232,11 @@ export async function refreshHeadAtEligibility(host: Pick<ReviewCommandHost, "fi
       opsRecord: found.outcome === "found" && found.catalog === "ops" ? found : undefined,
       subjectRepoDir: at.subjectRepoDir, configRoot: at.configRoot, taskLookupApi: at.taskLookup?.api,
       onRecordUnread: (what) => console.log(`rmd sweep: ${pr.taskId} record correction unread (${what}); PR #${pr.prNumber} is asked without it`) });
-    return await (at.refreshBeforeReview ?? refreshHeadBeforeReview)(ctx);
+    // Checked at the update request itself: the checks before it can take minutes, and a review may have started since.
+    return await (at.refreshBeforeReview ?? refreshHeadBeforeReview)(ctx, undefined, async (args) => {
+      at.released?.throwIfAborted();
+      return await ghTextAsync(args);
+    });
   } catch (e) {
     const why = String((e as Error)?.message ?? e);
     console.error(`rmd sweep: ${pr.taskId} refresh-before-review ask threw for PR #${pr.prNumber}: ${why}`);
