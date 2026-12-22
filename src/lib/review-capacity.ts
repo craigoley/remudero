@@ -653,6 +653,13 @@ export function selectAdaptiveReviewWidth(
     }
   }
 
+  // W1-T17816 — the budget holds on every path: recovery without provider telemetry widened past it, and new builds could
+  // leave a width over it for a few samples. The floor stays, so a budget other workers fill still leaves reviews one slot.
+  // A caller that names no review count may be counting reviews in both terms, so its width keeps stepping down one lane.
+  if (flowReviewShare === undefined && finite(observation.cpuPhaseReviewWorkers)) {
+    effectiveWidth = Math.min(effectiveWidth, Math.max(minWidth, roomNow));
+  }
+
   if (shed && effectiveWidth >= baseWidth) shed = undefined; // fully handed back
   const shedEffect: ReviewShedEffect | undefined = suspended ? "ineffective" : shed?.effect;
   const shedReading = shed?.reading ?? suspended?.reading;
