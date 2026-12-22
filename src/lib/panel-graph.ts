@@ -1030,6 +1030,8 @@ export function frontierFilterReason(
       return undefined;
     case "blocked":
       return held(task.note ? `blocked — ${task.note}` : `${task.id}'s own status is blocked`);
+    case "held":
+      return held(task.note ? `on a deliberate dispatch hold — ${task.note}` : "on a deliberate dispatch hold — a person or a later task releases it");
     case "retired":
       return held(`retired (${task.retirement ?? "retired"}) — a retirement record; it will never be built and does not clear on its own`);
     case "foreign-repo":
