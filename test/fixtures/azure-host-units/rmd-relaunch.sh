@@ -329,6 +329,12 @@ read_progress_verdict() {
 }
 
 note_progress_verdict() {
+  # W1-T17791: every verdict the ladder acts on leaves its whole JSON, reason included, before the act. On 2026-12-22
+  # a live daemon was recycled and this log kept only the state and the action.
+  case "$PROGRESS_ACTION" in
+    capture-diagnostics|restart-in-place|recycle|hold-revive)
+      printf '%s watchdog-verdict-json %s\n' "$(watchdog_stamp)" "$PROGRESS_VERDICT" >> "$REVIVAL_LOG" 2>/dev/null || true ;;
+  esac
   [ "$PROGRESS_ACTION" = "capture-diagnostics" ] || return 0
   local dir; dir="$(verdict_field dir)"
   printf '%s watchdog-verdict state=%s action=%s bundle=%s\n' "$(watchdog_stamp)" "$PROGRESS_STATE" \
