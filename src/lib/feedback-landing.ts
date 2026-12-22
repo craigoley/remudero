@@ -2382,6 +2382,14 @@ function* movedSinceDecided(net: LandingNet, rel: string, abs: string): Generato
     : "the record on main changed after this result was decided, so the saved result does not land";
 }
 
+/** W1-T17978: whether main has held exactly these queued bytes and changed since, which ends their use: the sweep refuses
+ *  to land them, and readers would show them over main's newer record. The checkout must hold main's record first. */
+function* landedAndMovedPast(net: LandingNet, root: string, rel: string, abs: string, remoteSha: string): Generator<LandingAsk, boolean, AskReply> {
+  if ((yield* net.git(["hash-object", join(root, rel)])).trim() !== remoteSha) return false;
+  const queued = (yield* net.git(["hash-object", abs])).trim();
+  return (yield* net.git(["log", "--max-count=1", "--format=%H", `--find-object=${queued}`, "origin/main", "--", rel])).trim() !== "";
+}
+
 /** W1-T17973: drop a queued record that its own writer has since landed. Newer bytes at the path belong to another writer. */
 export function releaseQueuedFeedback(stateRoot: string, relPath: string, content: string): void {
   const abs = join(feedbackPendingRoot(stateRoot), relPath);
@@ -2532,7 +2540,12 @@ function* acknowledgeLandedFeedbackQueue(
         continue;
       }
       const remoteSha = (yield* net.git(["rev-parse", `origin/main:${rel}`])).trim();
-      if ((yield* decideFeedbackStage(net, remoteSha, readFileSync(abs, "utf8"))).kind !== "keep-upstream") continue;
+      const decision = yield* decideFeedbackStage(net, remoteSha, readFileSync(abs, "utf8"));
+      if (decision.kind === "take-local") continue;
+      if (decision.kind === "refuse") {
+        if (yield* landedAndMovedPast(net, root, rel, abs, remoteSha)) unlinkSync(abs);
+        continue;
+      }
       keptForCheckout++;
       if ((yield* net.git(["hash-object", join(root, rel)])).trim() !== remoteSha) continue;
       unlinkSync(abs);
