@@ -4357,9 +4357,11 @@ export async function withMaterializedWorktree<T>(
   }
 }
 
-/** W1-T16993: `rmd review`'s default reviewer-code reading, of the harness checkout even when `--repo-root` names a product. */
+/** W1-T16993: `rmd review`'s default reviewer-code reading, of the harness checkout even when `--repo-root` names a product.
+ *  W1-T17931: it judges the code this process loaded. A daemon's checkout can move under it, and a reading of that HEAD
+ *  called old code fresh, ran the review here and signed its verdict with the newer commit. */
 export function reviewerCodeFreshnessAtHarness(deps: ReviewerCodeFreshnessOptions = {}): Promise<ReviewerCodeFreshness> {
-  return checkHarnessReviewerCodeFreshnessAsync(process.env, deps);
+  return checkHarnessReviewerCodeFreshnessAsync(process.env, { loadedCodeSha: REVIEW_CODE_SHA_AT_LOAD, ...deps });
 }
 
 export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest: string[] = [], deps: ReviewCommandDeps = {}, exit?: ReviewExit): Promise<number> {
