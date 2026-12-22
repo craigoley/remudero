@@ -28240,15 +28240,6 @@ export function queueJudgeRunTaskPorts(
   };
 }
 
-export function readHostBackupCloseAttempts(stateDir: string, host: string, since?: string): LedgerUnionRecordRead {
-  return readLedgerUnionRecordsSync(stateDir, {
-    step: [BACKUP_CLEARED_STEP, BACKUP_CLEAR_FAILED_STEP],
-    since,
-    where: (row) => row.host === host,
-    refuseIncomplete: true,
-  });
-}
-
 /** W1-T5114: the ONE place each registered garden is built, for the daemon's in-process mode and `rmd garden run`. */
 
 export function buildRegisteredGarden(name: RegisteredGardenName, ctx: GardenBuildContext, opts: { hourly?: boolean } = {}): RegisteredGardenPass | Promise<RegisteredGardenPass> {
@@ -28693,7 +28684,12 @@ export function buildRegisteredGarden(name: RegisteredGardenName, ctx: GardenBui
         openIncidentOrigins: () => openIncidentFeedbackOrigins(repoRoot, config.root),
         escalate: raiseDuplicate,
         closeIssue: buildEscalationCloserAsync(owner, repo),
-        readBackupCloseAttempts: (host: string, since?: string) => readHostBackupCloseAttempts(stateDir, host, since),
+        readBackupCloseAttempts: (host: string, since?: string) => readLedgerUnionRecordsSync(stateDir, {
+          step: [BACKUP_CLEARED_STEP, BACKUP_CLEAR_FAILED_STEP],
+          since,
+          where: (row) => row.host === host,
+          refuseIncomplete: true,
+        }),
         // W1-T14833: both catalogs' origins; the ops snapshot is read once per pass that runs, before the port is called.
         planOrigins: () => gardenPlanOrigins(repoRoot, config.root, () => opsSnapshot),
         fileConsumer: fileConsumerVia(daemonGardenWorkspace(ctx, "host-resource"), mintTaskId, log),

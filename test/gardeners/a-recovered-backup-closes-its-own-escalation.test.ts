@@ -7,7 +7,7 @@ import { gzipSync } from "node:zlib";
 import { fixedClock } from "#src/lib/clock.js";
 import { hostResourceStatePath, runHostResourcePassAsync, type HostResourcePorts } from "#src/lib/host-resource-gardener.js";
 import { LEDGER_FILENAME } from "#src/lib/ledger-path.js";
-import { readHostBackupCloseAttempts } from "#src/run-task.js";
+import { readLedgerUnionRecordsSync } from "#src/lib/ledger-union.js";
 
 const firstNight = "2026-10-21T00:00:00Z";
 const recoveredNight = "2026-10-22T00:00:00Z";
@@ -43,7 +43,12 @@ function fixture(t: TestContext) {
     stateDir,
     clock: fixedClock(Date.parse(nextRecovery)),
     readHeartbeats: () => [{ host, payload: `backup_ts=${ts}\nbackup_verdict=${verdict}\nbackup_offhost=${verdict === "ok" ? "ok" : "failed"}\n` }],
-    readBackupCloseAttempts: (host, since) => readHostBackupCloseAttempts(stateDir, host, since),
+    readBackupCloseAttempts: (host, since) => readLedgerUnionRecordsSync(stateDir, {
+      step: [clearedStep, clearFailedStep],
+      since,
+      where: (row) => row.host === host,
+      refuseIncomplete: true,
+    }),
     planOrigins: () => [],
     log: (step, extra) => {
       if (step === clearedStep) assert.ok(episode().escalatedAt, "the close is ledgered before the episode is reset");
