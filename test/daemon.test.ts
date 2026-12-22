@@ -261,7 +261,6 @@ function idleProduct(over: Partial<DaemonDeps> = {}, stopAfter = 3): { deps: Dae
   let polls = 0;
   const steps: string[] = [];
   const deps: DaemonDeps = {
-    ...hostIndependentDaemonDeps(),
     refreshMerged: () => mergedSetOf("A", "B", "C", "D"),
     runOne: async () => { throw new Error("unexpected dispatch"); },
     isCreditIndeterminate: () => false,
@@ -282,7 +281,7 @@ const passTaking = (ms: number): NonNullable<DaemonDeps["sweep"]> => async () =>
 test("W1-T17909: an idle daemon whose pass takes time parks when that pass ends", async () => {
   const boundaries: number[] = [];
   const f = idleProduct({ sweep: passTaking(20), recordIdleBoundary: (ms) => { boundaries.push(ms); } }, 5);
-  const s = await runDaemon(fixturePlan(), f.deps);
+  const s = await runDaemon(fixturePlan(), { ...f.deps, ...hostIndependentDaemonDeps() });
   assert.equal(s.stopReason, "idle_starved");
   assert.ok(f.polls() < 5);
   assert.equal(boundaries.length, 1, "the supervisor learns what this process already read");
@@ -303,16 +302,24 @@ test("W1-T17909: a plan that lands while the daemon waits for its pass is taken 
       return { ...plan, tasks: [...plan.tasks, fresh], byId: new Map([...plan.byId, ["NEW", fresh]]) };
     },
   }, 6);
-  await runDaemon(fixturePlan(), f.deps);
+  await runDaemon(fixturePlan(), { ...f.deps, ...hostIndependentDaemonDeps() });
   assert.deepEqual(dispatched, ["NEW"]);
 });
 
 test("W1-T17909: a pass that outlasts the poll keeps the daemon on the ordinary poll path", async () => {
   const f = idleProduct({ sweep: passTaking(1_000), sleep: undefined as never });
   let polls = 0;
-  const s = await runDaemon(fixturePlan(), { ...f.deps, sleep: async () => { polls++; await new Promise((resolve) => setTimeout(resolve, 20)); }, checkStop: () => polls >= 3 ? "test stop" : undefined });
+  const s = await runDaemon(fixturePlan(), { ...f.deps, ...hostIndependentDaemonDeps(), sleep: async () => { polls++; await new Promise((resolve) => setTimeout(resolve, 20)); }, checkStop: () => polls >= 3 ? "test stop" : undefined });
   assert.equal(s.stopReason, "stopped");
   assert.ok(!f.steps.includes("daemon.idle_starved.enter"));
+});
+
+test("W1-T17909: a pass that spans several polls still ends in a park", async () => {
+  let passes = 0;
+  const f = idleProduct({ sweep: async (...args) => { passes++; return passTaking(400)(...args); } }, 30);
+  assert.equal((await runDaemon(fixturePlan(), { ...f.deps, ...hostIndependentDaemonDeps() })).stopReason, "idle_starved");
+  assert.ok(f.polls() > 1);
+  assert.equal(passes, 1);
 });
 
 test("W1-T17909: another repository's queued task does not keep an idle daemon awake, its own does", async () => {
@@ -320,7 +327,7 @@ test("W1-T17909: another repository's queued task does not keep an idle daemon a
     const plan = fixturePlan();
     plan.byId.get("A")!.repo = repo;
     const f = idleProduct({ refreshMerged: () => mergedSetOf("B", "C", "D"), isCircuitTripped: () => true });
-    assert.equal((await runDaemon(plan, f.deps)).stopReason, reason, repo);
+    assert.equal((await runDaemon(plan, { ...f.deps, ...hostIndependentDaemonDeps() })).stopReason, reason, repo);
   }
 });
 
@@ -331,7 +338,7 @@ test("W1-T17909: a live garden or a waiting approval keeps an idle daemon awake 
     const f = idleProduct(kind === "garden"
       ? { pauseInFlight: () => busy() ? [{ kind: "garden-child", name: "flow" }] : [] }
       : { approvalJobsWaiting: busy }, 6);
-    assert.equal((await runDaemon(fixturePlan(), f.deps)).stopReason, "idle_starved", kind);
+    assert.equal((await runDaemon(fixturePlan(), { ...f.deps, ...hostIndependentDaemonDeps() })).stopReason, "idle_starved", kind);
     assert.equal(f.polls(), 2, kind);
   }
 });
