@@ -140,3 +140,15 @@ instances:
     codex_dir: /home/craigoleyagent/.codex
     container_config_dir: /home/craigoleyagent/.config/remudero-container
     image: synthwatcholey0620.azurecr.io/remudero:latest
+  wordisles:
+    repo: v0-word-archipelago
+    project: remudero
+    github_repo: craigoley/v0-word-archipelago
+    # W1-T17908 — joins as a shadow instance (operator ask 2026-12-22: "onboard v0-word-archipelago").
+    mode: shadow
+    container_name: remudero-wordisles-daemon
+    state_dir: /mnt/rmd/remudero-wordisles-state
+    claude_dir: /home/craigoleyagent/.claude
+    codex_dir: /home/craigoleyagent/.codex
+    container_config_dir: /home/craigoleyagent/.config/remudero-container
+    image: synthwatcholey0620.azurecr.io/remudero:latest

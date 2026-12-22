@@ -60,6 +60,11 @@
       "owner": "craigoley",
       "repo": "askthebot",
       "suiteRoots": [{ "root": "__tests__/", "runner": "vitest" }]
+    },
+    {
+      "owner": "craigoley",
+      "repo": "v0-word-archipelago",
+      "suiteRoots": [{ "root": "__tests__/", "runner": "vitest" }]
     }
   ]
 }

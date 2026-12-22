@@ -290,6 +290,7 @@ test("the committed registry parses and puts core, site and console in the remud
       ["oleyarcade", "remudero", "craigoley/oley-arcade", true],
       ["wreckterra", "remudero", "craigoley/wreckterra", true],
       ["askthebot", "remudero", "craigoley/askthebot", true],
+      ["wordisles", "remudero", "craigoley/v0-word-archipelago", true],
     ],
   );
 });
@@ -301,8 +302,8 @@ test("W1-T13700: the committed registry runs remudero-ops live, and every other 
     parsed.instances.map((i) => [i.name, i.mode ?? "live"]),
     // W1-T14552: oleyarcade, added after this ruling, is the one shadow row; the four before it stay live.
     // W1-T14594: wreckterra joins as a second shadow row; W1-T14794 promotes it to live; W1-T15682 promotes oleyarcade.
-    // W1-T17648: askthebot joins as a shadow row.
-    [["core", "live"], ["site", "live"], ["console", "live"], ["ops", "live"], ["oleyarcade", "live"], ["wreckterra", "live"], ["askthebot", "shadow"]],
+    // W1-T17648: askthebot joins as a shadow row, and W1-T17908 adds wordisles as another.
+    [["core", "live"], ["site", "live"], ["console", "live"], ["ops", "live"], ["oleyarcade", "live"], ["wreckterra", "live"], ["askthebot", "shadow"], ["wordisles", "shadow"]],
   );
   // The ruling is written out: an absent mode also reads live, so only the ops block's own key tells
   // the promotion from a dropped one.
@@ -325,7 +326,7 @@ test("W1-T14794 every other registry row keeps its mode", () => {
     parseInstanceRegistry(text).instances.filter((i) => i.name !== "wreckterra").map((i) => [i.name, i.mode ?? "live"]),
     // W1-T15682: oleyarcade has since been promoted to live by operator ruling.
     // W1-T17648: askthebot joins in shadow mode.
-    [["core", "live"], ["site", "live"], ["console", "live"], ["ops", "live"], ["oleyarcade", "live"], ["askthebot", "shadow"]],
+    [["core", "live"], ["site", "live"], ["console", "live"], ["ops", "live"], ["oleyarcade", "live"], ["askthebot", "shadow"], ["wordisles", "shadow"]],
   );
 });
 
@@ -341,7 +342,7 @@ test("W1-T15682 every other registry row keeps its mode", () => {
   const text = readFileSync(join(REPO_ROOT, ".remudero", "daemon-instances.yaml"), "utf8");
   assert.deepEqual(
     parseInstanceRegistry(text).instances.filter((i) => i.name !== "oleyarcade").map((i) => [i.name, i.mode ?? "live"]),
-    [["core", "live"], ["site", "live"], ["console", "live"], ["ops", "live"], ["wreckterra", "live"], ["askthebot", "shadow"]],
+    [["core", "live"], ["site", "live"], ["console", "live"], ["ops", "live"], ["wreckterra", "live"], ["askthebot", "shadow"], ["wordisles", "shadow"]],
   );
   // Every row other than oleyarcade is byte-identical: the text before the oleyarcade row, and the wreckterra row up to
   // the askthebot row that W1-T17648 appends after it.
@@ -371,6 +372,17 @@ test("W1-T17648: askthebot joins in shadow mode and every row before it stays by
   // The registry as it stood before this row, byte for byte: re-pin it only when an existing row truly changes.
   const before = text.slice(0, text.indexOf("\n  askthebot:") + 1);
   assert.equal(createHash("sha256").update(before).digest("hex"), "73c6eb49d155809b29f071582d89cf511cd887c4561e4f4dcb8a736a38162f2a");
+});
+
+test("W1-T17908: wordisles joins in shadow mode and every row before it stays byte-identical", () => {
+  const text = readFileSync(join(REPO_ROOT, ".remudero", "daemon-instances.yaml"), "utf8");
+  const wordisles = parseInstanceRegistry(text).instances.find((i) => i.name === "wordisles");
+  assert.deepEqual([wordisles?.mode, wordisles?.project, wordisles?.repo, wordisles?.live], ["shadow", "remudero", "craigoley/v0-word-archipelago", true]);
+  // Written out: an absent mode reads live, so only the row's own key keeps it in shadow.
+  assert.match(text.slice(text.indexOf("\n  wordisles:")), /^ {4}mode: shadow$/m);
+  // The registry as it stood before this row, byte for byte: re-pin it only when an existing row truly changes.
+  const before = text.slice(0, text.indexOf("\n  wordisles:") + 1);
+  assert.equal(createHash("sha256").update(before).digest("hex"), "0e803662974514c40d84218837976a7a053611fdccb82e7d6f25823faf35bea4");
 });
 
 // The two shell readers REFUSE an unknown field, so the project layer is only safe to add because
