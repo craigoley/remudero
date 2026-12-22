@@ -286,3 +286,13 @@ export function reviewPrecedenceHold(surface: string, now: number | (() => numbe
   const detail = waitingText(precedence.waiting, reading.widthReason);
   return { control: "REVIEW", detail, reason: `review precedence hold: ${detail}` };
 }
+
+/** W1-T17811: a comparison review publishes nothing and takes a worker, so none starts while another pull request's green
+ *  head waits for its review: the reason, or undefined. It reads the newest pass's whole-queue reading for as long as that
+ *  stands ({@link readingValidMs}); with none, nothing is known to wait. */
+export function comparisonReviewHold(prNumber: number | undefined, nowMs: number): string | undefined {
+  const reading = childAdmissionReading;
+  if (reading === undefined || nowMs - reading.atMs > readingValidMs(daemonCadenceMs ?? DEFAULT_POLL_INTERVAL_MS)) return undefined;
+  const waiting = reading.heads.filter((head) => head.prNumber !== prNumber);
+  return waiting.length === 0 ? undefined : `${waiting.length} green pull request(s) wait for a review, and a comparison review publishes nothing`;
+}
