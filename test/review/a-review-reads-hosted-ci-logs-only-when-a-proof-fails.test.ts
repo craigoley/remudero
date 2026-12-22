@@ -3,6 +3,8 @@ import { mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { execWhitelistedProof, judgeReviewAsync, setProofSandboxForTests, type AsyncProofExecutor, type ReviewEvidence } from "#src/lib/review.js";
+// @ts-expect-error The gate is a JavaScript command with no type declarations.
+import { PROOF_DISCRIMINATION_JOB, PROOF_DISCRIMINATION_WORKFLOW } from "#scripts/proof-discrimination-gate.mjs";
 import { withGhShim } from "#test/helpers/gh-shim.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
@@ -34,12 +36,18 @@ async function reviewed(t: TestContext, assertion: string) {
   const prUrl = "https://github.com/craigoley/remudero/pull/17819";
   const check = { id: 12, name: "coverage-shard (2/16)", status: "completed", conclusion: "success",
     details_url: "https://github.com/craigoley/remudero/actions/runs/4/job/7" };
+  // The review also reads this one job up front, for the proof results that CI recorded.
+  const recordRun = { id: 5, head_sha: headSha, path: PROOF_DISCRIMINATION_WORKFLOW, conclusion: "success", event: "pull_request" };
+  const recordJob = { id: 9, name: PROOF_DISCRIMINATION_JOB, head_sha: headSha, conclusion: "success", run_id: 5 };
   const diff = `diff --git a/${FILE} b/${FILE}\n--- /dev/null\n+++ b/${FILE}\n@@ -0,0 +1 @@\n+test('loaded child', () => ${assertion});\n`;
   return withGhShim([
     { when: "pulls/17819", stdout: JSON.stringify({ number: 17819, state: "open", head: { sha: headSha, ref: "fixture" }, html_url: prUrl }) },
     { when: "pr diff", stdout: diff },
     { when: `/commits/${headSha}/check-runs?`, stdout: JSON.stringify({ check_runs: [check] }) },
     { when: `/commits/${headSha}/status`, stdout: '{"statuses":[]}' },
+    { when: "/runs?head_sha=", stdout: JSON.stringify({ workflow_runs: [recordRun] }) },
+    { when: "actions/runs/5/jobs", stdout: JSON.stringify({ jobs: [recordJob] }) },
+    { when: "actions/jobs/9/logs", stdout: "no record line" },
     { when: "actions/jobs/7/logs", stdout: `RMD-TEST-FILE-DIAGNOSTIC ${JSON.stringify({ phase: "completed", file: FILE })}` },
     { when: "actions/jobs/7", stdout: JSON.stringify({ head_sha: headSha, name: check.name, conclusion: "success" }) },
     { when: "api", stdout: "{}" },
@@ -74,7 +82,8 @@ async function judged(t: TestContext, files: readonly string[], exec: AsyncProof
 test("W1-T17819 criterion 1: a review whose proofs all pass reads no hosted CI job", async t => {
   const { verdict, jobReads } = await reviewed(t, "assert.equal(2, 2)");
   assert.equal(verdict.criteria[0]?.proof_exec, "executed_pass", verdict.criteria[0]?.reason);
-  assert.deepEqual(jobReads, []);
+  assert.equal(jobReads.length, 1, jobReads.join("\n"));
+  assert.match(jobReads[0]!, /actions\/jobs\/9\/logs/);
 });
 
 test("W1-T17819 criterion 2: a failed proof reads hosted CI once, after the proofs ran, and is held as before", async t => {
