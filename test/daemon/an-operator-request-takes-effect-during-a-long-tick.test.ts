@@ -8,6 +8,7 @@ import { runDaemon, type DaemonDeps, type DaemonKick } from "#src/lib/daemon.js"
 import { loadPlan } from "#src/lib/plan.js";
 import type { RunResult } from "#src/lib/run-result.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
+import { hostIndependentDaemonDeps } from "#test/helpers/daemon-host-pins.js";
 
 // A tick waits for its whole lane pool and the pool refills in place, so a tick can last hours. The Console's "run this
 // task" press and the daily cost ceiling were read only at a tick's top. Both are now read before a freed lane refills.
@@ -32,6 +33,7 @@ async function longTick(records: Record_[], over: Partial<DaemonDeps> = {}) {
   let kicks: DaemonKick[] = [];
   let stop: string | undefined;
   const running = runDaemon(planOf(records), {
+    ...hostIndependentDaemonDeps(),
     refreshMerged: () => (id: string) => merged.has(id),
     refreshMergedAsync: async () => (id: string) => merged.has(id),
     log: (step: string, extra: Record<string, unknown> = {}) => { steps.push({ step, extra }); },

@@ -11947,7 +11947,7 @@ export async function runDaemon(
           }
           // An operator's kick takes a free lane ahead of the ordinary choice, as it does at the tick's top.
           const kicked = budget > inFlightTasks.size
-            ? kickForRefill(snapshot, expediteRefill !== undefined, waitForOpsDispatch(refillOpsPendingHold)) : undefined;
+            ? kickForRefill(snapshot, expediteRefill !== undefined, shouldRefreshOpsPendingWait(refillOpsPendingHold)) : undefined;
           if (kicked) {
             offered = true;
             refillEligible = [kicked];
