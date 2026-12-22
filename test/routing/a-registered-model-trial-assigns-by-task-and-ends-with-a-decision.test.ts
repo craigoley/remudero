@@ -194,6 +194,14 @@ test("a candidate leads and wins only when its own model served its work", () =>
   assert.deepEqual(result(servedBy(0.05, BASELINE)), ["holdout", "candidate"], "a short outage does not hold a model back");
   assert.deepEqual(result(servedBy(0.5, BASELINE)), ["safety", "baseline"], "arms that ran the same model always look alike");
   assert.equal(evaluateModelTrial(servedBy(0.5, BASELINE, 40), TRIAL, START + 50 * HOUR).status, "stopped-harm", "harm stops the trial whatever served it");
+  // The same evidence later: a candidate already leading in the holdout stops leading, and a large sample does not make it win.
+  const later = (rows: Array<Record<string, unknown>>) => { const r = evaluateModelTrial(rows, TRIAL, START + 50 * HOUR, "holdout"); return [r.stage, r.default_arm, r.winner]; };
+  assert.deepEqual(later(servedBy(0.05, BASELINE)), ["holdout", "candidate", null], "the control: its own model kept serving");
+  assert.deepEqual(later(servedBy(0.5, BASELINE)), ["safety", "baseline", null]);
+  const large = (model: string) => [...cohort("baseline", 2000, 1600), ...cohort("candidate", 2000, 1600)]
+    .map((row) => (row.step === "worker.attempt" && Number(String(row.task_id).slice(4)) >= 11_000 ? { ...row, served_model: model } : row));
+  assert.deepEqual(later(large(CANDIDATE)), ["holdout", "candidate", "candidate"]);
+  assert.deepEqual(later(large(BASELINE)), ["safety", "baseline", null]);
 });
 
 test("a trial with mostly unread served models promotes nothing", () => {
@@ -201,6 +209,20 @@ test("a trial with mostly unread served models promotes nothing", () => {
     .map((row) => (row.step === "worker.attempt" && Number(String(row.task_id).slice(4)) % 10_000 < 200 * share ? { ...row, served_model: undefined } : row));
   assert.equal(evaluateModelTrial(unread(0.4), TRIAL, START + 50 * HOUR).default_arm, "candidate");
   assert.equal(evaluateModelTrial(unread(0.6), TRIAL, START + 50 * HOUR).default_arm, "baseline");
+  // Unread is also a call that left no attempt row at all: a lost row must not raise the share that is known.
+  const lost = (share: number, size = 200) => [...cohort("baseline", size, size * 0.8), ...cohort("candidate", size, size * 0.8)]
+    .flatMap((row) => {
+      if (row.step !== "worker.assignment" || Number(String(row.task_id).slice(4)) % 10_000 >= size * share) return [row];
+      const { routing } = row.worker_assignment as { routing: unknown };
+      return [row, ...["b", "c", "d"].map((n) => ({ ...row, worker_assignment: { id: `${n}-${String(row.task_id)}`, routing } }))];
+    });
+  const read = (rows: Array<Record<string, unknown>>, reached: "safety" | "holdout") => {
+    const r = evaluateModelTrial(rows, TRIAL, START + 50 * HOUR, reached);
+    return [r.default_arm, r.winner, r.arms.candidate.servedUnknown];
+  };
+  assert.deepEqual(read(lost(0.2, 2000), "safety"), ["candidate", "candidate", 1200], "the control: most calls are still known");
+  for (const reached of ["safety", "holdout"] as const) assert.deepEqual(read(lost(0.5, 2000), reached), ["baseline", null, 3000], reached);
+  assert.equal(evaluateModelTrial(unread(0.6), TRIAL, START + 50 * HOUR, "holdout").default_arm, "baseline", "nor keeps it leading in the holdout");
 });
 
 test("a trial whose models also review promotes nothing until their reviews are compared, and still stops on harm", () => {
