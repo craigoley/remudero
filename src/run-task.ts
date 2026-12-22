@@ -426,7 +426,7 @@ import { FIX_LANE_WINDOW_MS, fixLaneGardenSpec, readOperatorInterventions, type 
 import { hotFileGardenSpec, readMainHistory, type HotFileGardenSources } from "./lib/hot-file-gardener.js";
 import {
   gardenFamilyRecord, ledgerCorpusSpan, machineSplitChildJudge, machineJudgeFoundWork, machineJudgeComposedPlan, machineJudgeInputsAsync, machineJudgePlanSource, mechanicalDecisions, operatorRulingTimes, readOperatorReleaseRecords,
-  recordOperatorRelease, runMachineFilingJudge, unionTaskActivity, type MachineJudgePorts, type MechanicalPort,
+  recordOperatorRelease, recordScopeVoidedApproval, runMachineFilingJudge, unionTaskActivity, type MachineJudgePorts, type MechanicalPort,
 } from "./lib/machine-filing-judge.js";
 import { countRounds, countStepRows, filingEvidenceOf, type SymptomReading } from "./lib/mechanical-rulings.js";
 import { parseCiFrictionOrigin } from "./lib/ci-friction-remedy.js";
@@ -8606,6 +8606,14 @@ function buildOpsScopeAmendmentIo(
       return file && { path, text: file.text, pin: sha };
     },
     land: (at, input, pin) => landOpsPlanTaskFiles({ repoRoot, stateRoot: config.root, log, ...io }, at, [input], pin),
+    amended: (before, after, amendmentUrl) => {
+      try {
+        recordScopeVoidedApproval(join(config.root, "state"), before, after, amendmentUrl);
+      } catch (error) {
+        // Unrecorded, the record keeps its operator hold, as before; the landed amendment itself stands.
+        log("fix.voided_approval_unrecorded", { task_id: after.id, amendment_url: amendmentUrl, error: String(error) });
+      }
+    },
   };
 }
 
