@@ -1788,6 +1788,13 @@ function* ownFilesBeforeArmSteps(
   let facts: ArmMergeFacts;
   try {
     facts = yield* step(() => deps.readMergeFacts!(prUrl));
+    // W1-T17812: a read GitHub dropped answers with no behind_by at all. The refusal below costs a passed PR its turn, and main
+    // can advance before the next pass, so it is read again on the preflight's own bound and interval first.
+    for (let reread = 1; facts.behindBy === undefined && reread <= PLAN_PR_UNKNOWN_MAX_REREADS; reread++) {
+      deps.say(`automerge.direct_merge_preflight_reread (W1-T17812): behind_by unread; re-read ${reread}/${PLAN_PR_UNKNOWN_MAX_REREADS} in this pass: ${prUrl}`);
+      yield* step(() => (deps.sleep ?? deps.sleepSync)?.(REST_MERGE_UNSETTLED_RETRY_INTERVAL_MS));
+      facts = yield* step(() => deps.readMergeFacts!(prUrl));
+    }
   } catch (e) {
     const failedRead = { error: String((e as Error)?.message ?? e) };
     deps.say(`automerge.direct_merge_preflight_refused (W1-T16152): ${failedRead.error} — arm withheld for a later pass: ${prUrl}`);
