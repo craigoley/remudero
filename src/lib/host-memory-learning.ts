@@ -532,13 +532,15 @@ export function classEstimate(workerClass: WorkerClass, opts: PeakStoreOptions =
 }
 
 /**
- * W1-T17835: the class estimate learned from this instance's own trees, for a check against this instance's own container.
- * The pooled estimate charged the ops fleet's reviews (largest 632 MiB) the core fleet's 1,820 MiB, which alone passed its
- * memory.high beside an idle daemon. An instance that has measured no such tree keeps the pooled estimate.
+ * W1-T17835: the class estimate for a check against this instance's own container: its own trees' where they are smaller,
+ * otherwise the pooled one. The pooled estimate charged the ops fleet's reviews (largest 632 MiB) the core fleet's 1,820 MiB,
+ * which alone passed its memory.high beside an idle daemon. An instance with larger trees, or none measured, is charged as
+ * before: core at its own 2,277 MiB would have fitted three reviews where it runs four.
  */
 export function ownInstanceClassEstimate(workerClass: WorkerClass, opts: PeakStoreOptions = {}): LearnedEstimate {
   const own = learnedClass(workerClass, { ...opts, ownInstance: true }).estimate;
-  return own.samples > 0 ? own : classEstimate(workerClass, opts);
+  const pooled = classEstimate(workerClass, opts);
+  return own.samples > 0 && own.estimateMib < pooled.estimateMib ? own : pooled;
 }
 
 /** The class's TYPICAL peak, the median of the same samples and prior. With no samples it is the prior, so an unmeasured

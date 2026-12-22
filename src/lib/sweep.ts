@@ -26443,7 +26443,7 @@ export interface ReviewMemoryHighReaders {
 export function productionReviewMemoryHighReaders(deps: Pick<SweepDeps, "fixProgressJudge" | "ledgerPath">,
   live = deps.fixProgressJudge !== undefined, store: PeakStoreOptions = {}): ReviewMemoryHighReaders | undefined {
   if (!live) return undefined;
-  // W1-T17835: one container's memory.high is judged with that instance's own measured reviews, not every instance's.
+  // W1-T17835: one container's memory.high is judged with that instance's own measured reviews where they are smaller.
   return { read: () => readDaemonCgroupMemory(), estimateMib: () => ownInstanceClassEstimate("review", store).estimateMib,
     residents: (pids) => readReviewTreeResidents(pids) };
 }

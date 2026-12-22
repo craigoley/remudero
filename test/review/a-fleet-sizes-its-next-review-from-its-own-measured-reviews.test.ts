@@ -5,7 +5,7 @@
  * was charged the 1,820 MiB learned from every instance's reviews. 3,093 MiB never fits, so no ops review could start,
  * although the largest one that fleet had measured was 632 MiB.
  *
- * THE FIX. The memory.high check, which compares one container with its own limit, reads that instance's own samples.
+ * THE FIX. The memory.high check, which compares one container with its own limit, reads that instance's own samples where they are smaller.
  * The peaks below are written by the production recorder into a fixture store, and read by the production readers.
  */
 import assert from "node:assert/strict";
@@ -61,7 +61,7 @@ test("W1-T17835 criterion 1: the memory.high check charges the instance's own re
   assert.equal(charged("ops"), 360);
   assert.deepEqual(verdict("ops", 1_273, 2_942), { admit: true, why: "fits" }, "an idle ops daemon can start its review");
   resetLearnedEstimateCacheForTests();
-  assert.equal(charged("core"), 1_820, "the instance with large reviews is charged its own");
+  assert.equal(charged("core"), 1_820, "the instance with large reviews is charged as before");
 });
 
 test("W1-T17835 criterion 2: invariant:host-reservations-unchanged — the pooled estimate still counts every instance", () => {
@@ -90,4 +90,10 @@ test("W1-T17835 criterion 3: invariant:memory-high-still-holds — an own estima
   resetLearnedEstimateCacheForTests();
   assert.equal(charged("new-fleet"), 1_820, "an instance that has measured no review keeps the pooled estimate");
   assert.equal(verdict("new-fleet", 1_273, 2_942).admit, false);
+
+  // An instance whose own reviews are larger than the pooled estimate is charged what it was before, never more.
+  measure("large", 2_400, 5);
+  resetLearnedEstimateCacheForTests();
+  assert.equal(classEstimate("review", store("large")).estimateMib, 1_820);
+  assert.equal(charged("large"), 1_820);
 });
