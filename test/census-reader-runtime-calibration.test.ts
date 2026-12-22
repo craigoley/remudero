@@ -9,7 +9,7 @@ import { pathToFileURL } from "node:url";
 import { FAST_GATE_CENSUS_REMEASURE_MARGIN } from "#src/lib/ci-parity.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
 // @ts-ignore executable gate module.
-import { CENSUS_SNAPSHOT_ENV, censusReaderBudget, censusSnapshotListedPaths, censusSnapshotReaderContext, listAdmittedCensusMembers, main as censusMain, readCensusSnapshot, runCensusSuitesViaChild, runSnapshotReaders } from "#scripts/census-precheck.mjs";
+import { CENSUS_SNAPSHOT_ENV, censusReaderBudget, censusSnapshotListedPaths, censusSnapshotReaderContext, listAdmittedCensusMembers, main as censusMain, readCensusSnapshot, runCensusSuitesViaChild } from "#scripts/census-precheck.mjs";
 import { discoverSourceTextReaders, SOURCE_TEXT_READER_PROBE_ARGV, snapshotReaderGit, translateProbePattern } from "#src/lib/source-text-readers.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 import { writeFixCensusSnapshot } from "#test/helpers/run-task-test.js";
@@ -212,7 +212,7 @@ function snapshotRound(t: TestContext, body = 'test("reader works", () => assert
   return { dir, path, history, lines, errors, run, record };
 }
 
-test("a source reader is calibrated and qualified in git-free snapshot mode", (t) => {
+test("a source reader runs once in a git-free snapshot round", (t) => {
   const countsLog = "RMD_CENSUS_COUNTS_LOG";
   const body = `// @census-reads: test/ — fixture
     import { appendFileSync, readFileSync } from "node:fs";
@@ -240,15 +240,13 @@ test("a source reader is calibrated and qualified in git-free snapshot mode", (t
   process.env[countsLog] = log;
   t.after(() => { if (prior === undefined) delete process.env[countsLog]; else process.env[countsLog] = prior; });
   assert.equal(round.run(listAdmittedCensusMembers), 0, round.errors.join("\n"));
-  const calibration = round.record("census-reader-calibration: "), runtime = round.record("census-reader-runtime: ");
-  assert.equal(calibration.file, FILE);
-  assert.equal(runtime.file, FILE);
-  assert.deepEqual(runtime.cases, ["0:reader works"]);
-  assert.equal(runtime.context, calibration.context);
-  assert.ok(existsSync(round.history), "qualification is recorded at the configured history path");
-  assert.equal(readFileSync(join(round.dir, "reader-runs"), "utf8"), "head\nhead\n");
+  const single = round.record("census-reader-single-run: ");
+  assert.equal(single.file, FILE);
+  assert.deepEqual(single.cases, ["0:reader works"]);
+  assert.equal(readFileSync(join(round.dir, "reader-runs"), "utf8"), "head\n", "a second run could only judge the reader's runtime");
+  assert.equal(existsSync(round.history), false, "no runtime verdict is made, so none is recorded");
   assert.equal(existsSync(log + ".base"), false);
-  assert.equal(round.lines.filter((line) => line.startsWith("census-reader-runtime: ")).length, 1);
+  assert.equal(round.lines.filter((line) => line.startsWith("census-reader-single-run: ")).length, 1);
   assert.equal(existsSync(join(round.dir, ".git")), false);
   assert.equal(round.errors.some((line) => /NOT MEASURED|NOT STARTED/.test(line)), false);
 });
@@ -258,7 +256,7 @@ test("a git-free snapshot refuses a source-reader red on the round's tree by nam
   assert.equal(round.run(), 1, round.errors.join("\n"));
   assert(round.errors.some((line) => line.includes(`census-suite: ${FILE} fails`)), round.errors.join("\n"));
   assert.equal(round.errors.some((line) => /NOT MEASURED/.test(line)), false);
-  assert.deepEqual(round.record("census-reader-runtime: ").cases, ["0:reader works"], "only the frozen base qualifies");
+  assert.deepEqual(round.record("census-reader-single-run: ").cases, ["0:reader works"], "only the frozen base passes");
 });
 
 test("the reach ratchet and the gitFree joined suites run in snapshot mode as before", (t) => {
@@ -301,40 +299,60 @@ test("the snapshot reader context hashes the working tree and spawns no git", (t
     if (prior === undefined) delete process.env.PATH; else process.env.PATH = prior;
   }
   assert.equal(existsSync(log), false, "a git process was spawned");
-  assert.match(round.record("census-reader-calibration: ").context, /^[0-9a-f]{64}$/);
-  // The context the adapter hands the child runner follows the tree: it holds while nothing moves and changes with a file.
-  const contexts: string[] = [];
-  const options = { env: { PATH: "/none", [CENSUS_SNAPSHOT_ENV]: round.path } };
-  runSnapshotReaders({ files: [FILE], root: round.dir, readerRuntimePolicy: POLICY, snapshotPath: round.path,
-    run: (input: { readContext: (root: string, child: string[], options: object) => string }) => {
-      contexts.push(input.readContext(round.dir, ["node"], options), input.readContext(round.dir, ["node"], options));
-      writeFileSync(join(round.dir, "test", "added.test.ts"), "export {};\n");
-      contexts.push(input.readContext(round.dir, ["node"], options));
-      return [];
-    } });
-  assert.equal(contexts[0], contexts[1]);
-  assert.notEqual(contexts[2], contexts[0]);
+  // A snapshot run's context follows the tree: it holds while nothing moves and changes with a file.
+  const context = () => censusSnapshotReaderContext(round.dir, ["node"], { env: { PATH: "/none", [CENSUS_SNAPSHOT_ENV]: round.path } });
+  const first = context();
+  assert.match(first, /^[0-9a-f]{64}$/);
+  assert.equal(context(), first);
+  writeFileSync(join(round.dir, "test", "added.test.ts"), "export {};\n");
+  assert.notEqual(context(), first);
 });
 
 test("a snapshot reader child runs with git absent and a git spawn is never a pass", (t) => {
   for (const body of [
     'import { execFileSync } from "node:child_process"; test("reads git", () => { execFileSync("git", ["--version"]); });',
     'import { spawnSync } from "node:child_process"; test("reads git", () => assert.equal(spawnSync("git", ["--version"]).status, 0));',
-    `import { spawnSync } from "node:child_process"; import { writeFileSync } from "node:fs";
-      test("would pass after catching git absence", () => {
-        const result = spawnSync("git", ["--version"]);
-        writeFileSync("git-result", result.error?.code ?? String(result.status));
-        assert.equal(result.error?.code, "ENOENT");
-      });`,
+    `import { spawnSync } from "node:child_process"; const start = spawnSync;
+      test("would pass after catching git absence", () => assert.equal(start("git", ["--version"]).error?.code, "ENOENT"));`,
   ]) {
     const round = snapshotRound(t, body);
     assert.equal(round.run(), 2, round.errors.join("\n"));
     assert(round.errors.some((line) => line.includes("census suites NOT MEASURED") && line.includes(`${FILE}: git-free snapshot cannot tell its red from git's absence`)),
       round.errors.join("\n"));
     assert.equal(round.errors.some((line) => line.includes(`census-suite: ${FILE} fails`)), false);
-    assert.equal(round.lines.some((line) => line.startsWith("census-reader-runtime: ")), false);
-    if (body.includes("git-result")) assert.equal(readFileSync(join(round.dir, "git-result"), "utf8"), "ENOENT");
+    assert.equal(round.lines.some((line) => line.startsWith("census-reader-single-run: ")), false);
   }
+});
+
+test("a snapshot reader ends at its first git attempt and stays NOT MEASURED", (t) => {
+  const round = snapshotRound(t, `import { spawnSync } from "node:child_process"; import { writeFileSync } from "node:fs";
+    const start = spawnSync;
+    test("asks git, then works on", () => {
+      writeFileSync("before-git", "");
+      start("git", ["--version"]);
+      writeFileSync("after-git", "");
+    });`);
+  assert.equal(round.run(), 2, round.errors.join("\n"));
+  assert.equal(existsSync(join(round.dir, "before-git")), true, "the reader ran up to its git attempt");
+  assert.equal(existsSync(join(round.dir, "after-git")), false, "nothing after the attempt can give the round an answer");
+  assert(round.errors.some((line) => line.includes("census suites NOT MEASURED") && line.includes(`${FILE}: `) &&
+    line.includes("its child attempted to spawn git")), round.errors.join("\n"));
+});
+
+test("a snapshot reader whose own source spawns git is not started and stays NOT MEASURED", (t) => {
+  const round = snapshotRound(t, `import { spawnSync } from "node:child_process"; import { writeFileSync } from "node:fs";
+    writeFileSync("started", "");
+    test("spawns git", () => assert.equal(spawnSync("git", ["--version"]).status, 0));`);
+  assert.equal(round.run(), 2, round.errors.join("\n"));
+  assert.equal(existsSync(join(round.dir, "started")), false);
+  assert(round.errors.some((line) => line.includes("census suites NOT MEASURED") && line.includes(`${FILE}: `) &&
+    line.includes("its source spawns git")), round.errors.join("\n"));
+
+  // Only the round's own copy is settled by its source: a green base run still makes the round's red a refusal.
+  const gitOnBase = 'const example = "spawnSync(\'git\')"; test("reader works", () => assert.ok(example));';
+  const refused = snapshotRound(t, 'test("reader fails", () => assert.fail());', gitOnBase);
+  assert.equal(refused.run(), 1, refused.errors.join("\n"));
+  assert(refused.errors.some((line) => line.includes(`census-suite: ${FILE} fails`)), refused.errors.join("\n"));
 });
 
 test("without a snapshot the reader calibration keeps its git-derived context and refusal wording", (t) => {
@@ -361,14 +379,14 @@ test("without a snapshot the reader calibration keeps its git-derived context an
   assert.equal(errors.some((line) => /snapshot/.test(line)), false);
 });
 
-test("a snapshot reader that cannot be calibrated is NOT MEASURED and names the reader", (t) => {
+test("a snapshot reader whose one run is incomplete is NOT MEASURED and names the reader", (t) => {
   const skip = 'test("reader skipped", { skip: true }, () => {});';
   for (const [head, base] of [[skip, null], ['test("reader red", () => assert.fail());', skip]] as const) {
     const round = snapshotRound(t, head, base);
     assert.equal(round.run(), 2, round.errors.join("\n"));
     assert(round.errors.some((line) => line.includes("census suites NOT MEASURED") && line.includes(`${FILE}: `) && line.includes("UNKNOWN")),
       round.errors.join("\n"));
-    assert.equal(round.lines.some((line) => line.startsWith("census-reader-runtime: ")), false);
+    assert.equal(round.lines.some((line) => line.startsWith("census-reader-single-run: ") && line.includes('"tests":0')), false);
     assert.equal(round.lines.some((line) => line.includes("census-precheck: OK")), false);
   }
   // A tree with no dependency donor cannot run its reader at all: the reason is the round's, never a pass.
