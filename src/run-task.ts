@@ -188,6 +188,7 @@ import { runInboxGardener } from "./lib/inbox-gardener.js";
 import { proofDebtPopulationPermit } from "./lib/inbox-retirement.js";
 import { GARDEN_PLAN_FLAG, GARDEN_REPO_FLAG, issueRevalidationPolicyForTarget, registeredGardenEnabled } from "./lib/garden-registry.js";
 import { APPROVE_PUBLIC_REPLAY_FLAG, APPROVE_WORKING_TREE_REPLAY_FLAG, approveInChild, productionStuckStatePorts, readApproveRelease, runStuckStateGardener } from "./lib/stuck-state-gardener.js";
+import { fileEfficiencyVia, runEfficiencyGardener } from "./lib/efficiency-gardener.js";
 import { inboxGardenerMode, inboxRetirementContext } from "./lib/inbox-retirement.js";
 import { createHandWorktree, defaultHandWorktreeParent, renderHandWorktree } from "./lib/hand-worktree.js";
 import { handShipArgs, runHandShip, stopHandShip, waitForHandShipStop, withHandShipRun } from "./lib/hand-ship.js";
@@ -514,7 +515,7 @@ export const RUN_BRANCH_UNFILED_RE = /^run-unfiled-\d+$/;
  *  registered gardeners match, so an arbitrary `*-garden-*` branch is not admitted. */
 export const GARDEN_NAMES = ["knowledge", "plan", "backlog", "gate", "test", "config", "export", "ci-friction", "selector-shadow", "hot-file", "machine-judge", "host-resource", "flow", "flow-remedy", "fix-lane", "scout", "review-replay", "queue-judge", "redesign"] as const;
 // Papercuts needs a scratch checkout but publishes only through the shared task-file landing.
-export type GardenName = (typeof GARDEN_NAMES)[number] | "papercuts";
+export type GardenName = (typeof GARDEN_NAMES)[number] | "papercuts" | "efficiency";
 export const GARDEN_BRANCH_FORM = "<gardener>-garden-<epochMs>";
 export const GARDEN_BRANCH_RE = new RegExp(`^(?:${GARDEN_NAMES.join("|")})-garden-\\d+$`);
 
@@ -939,6 +940,7 @@ import {
   onRestoreRequest,
   onShedWorkersRequest,
   onSwapProbeRequest,
+  onThreadProfileRequest,
   processChannel,
   supervisedRole,
   type GenerationChannel,
@@ -1389,7 +1391,7 @@ import {
 import { prStateCommand } from "./lib/pr-state.js";
 import { previewPlanTaskMigration } from "./lib/plan-task-migration.js";
 import { movePlanTask } from "./lib/plan-task-move.js";
-import { auditLedgerUnion, createIncrementalLedgerUnion, createLedgerRotationMemo, createSizedMemo, installLedgerArchiveTruncationSink, ledgerRowsFor, listedLedgerFiles, readLedgerUnionRawLinesAsync, readLedgerUnionRecords, readLedgerUnionRecordsMemoized, readLedgerUnionRecordsSync, readValidatedRotationDigest, realLedgerFs, type LedgerUnionRecordRead } from "./lib/ledger-union.js";
+import { auditLedgerUnion, createIncrementalLedgerUnion, createLedgerRotationMemo, createSizedMemo, installLedgerArchiveTruncationSink, installLedgerRotationReadSink, LEDGER_ROTATION_READS_STEP, ledgerRowsFor, listedLedgerFiles, readLedgerUnionRawLinesAsync, readLedgerUnionRecords, readLedgerUnionRecordsMemoized, readLedgerUnionRecordsSync, readValidatedRotationDigest, realLedgerFs, type LedgerUnionRecordRead } from "./lib/ledger-union.js";
 // meaningOfStep: only ledgerGrepCommand read it, and it moved to src/lib/report-commands.ts
 // (W1-T2888), which imports it directly.
 import { escalateRepeatingRules, ruleEfficacyReport, type RuleSignature } from "./lib/rule-efficacy.js";
@@ -1519,7 +1521,7 @@ import { findBuilderTranscript, fixLineageReplayCommand, LINEAGE_ARM_TOOLS, line
   type FixLineageCase, type FixLineagePorts } from "./lib/fix-lineage-replay.js";
 import { judgeInstanceLiveness, readLivenessRows, LIVENESS_WINDOW_MS } from "./lib/fleet-liveness.js";
 import { SEEDED_GOLDENS, replayGoldens, replayPassRate, recordReplayResults, type GoldenTask } from "./lib/replay.js";
-import { loadMounts, loadMountsWithFallback, mountsPath, resolveMount, type Mount, type Mounts } from "./lib/mounts.js";
+import { loadMounts, loadMountsWithFallback, mountsPath, resolveClaudeModelAlias, resolveMount, type Mount, type Mounts } from "./lib/mounts.js";
 import { runFixSelfCheckWith, type FixSelfCheckRunArgs } from "./lib/fix-self-check.js";
 import { loadMountHeadroomCells, MountSweepChildError } from "./lib/mount-exploration.js";
 import {
@@ -1793,7 +1795,7 @@ import {
   parseHeadReflog,
   type HeadReflogEntry,
 } from "./lib/review-provider-provenance.js";
-import { decideAutoTriage, failedFireBackoff, feedbackChangedAtOnMain, AUTO_TRIAGE_FAILURE_STEPS, AUTO_TRIAGE_REFUSAL_REPEATED_STEP, triageCandidateReaders, readAutoTriageMarker, recordAutoTriageFire, autoTriageMarkerPath, triageLockPath, claimTriageWithLogging, releaseTriageClaimWithLogging, gitTriageClaimReserver, gitTriageClaimReserverAsync, sweepTriageClaims, type AutoTriageDecision, type AutoTriageInputs, type TriageClaimReserver, type TriageClaimReserverAsync, type TriageClaimResult } from "./lib/auto-triage.js";
+import { decideAutoTriage, failedFireBackoff, feedbackClassOf, feedbackWaitingByClass, orderFeedbackByClass, feedbackChangedAtOnMain, AUTO_TRIAGE_FAILURE_STEPS, AUTO_TRIAGE_REFUSAL_REPEATED_STEP, triageCandidateReaders, readAutoTriageMarker, recordAutoTriageFire, autoTriageMarkerPath, triageLockPath, claimTriageWithLogging, releaseTriageClaimWithLogging, gitTriageClaimReserver, gitTriageClaimReserverAsync, sweepTriageClaims, type AutoTriageDecision, type AutoTriageInputs, type TriageClaimReserver, type TriageClaimReserverAsync, type TriageClaimResult, fetchFeedbackMains } from "./lib/auto-triage.js";
 import { decideDispatchClaim, gitDispatchClaimReserver, gitDispatchClaimReserverAsync, gitClaimRunnerAsync, dispatchClaimRef, claimDropRefusal, renewDispatchClaim, DISPATCH_CLAIM_RENEW_INTERVAL_MS, type DispatchClaimRenewal, type DispatchClaimReserver, type DispatchClaimReserverAsync } from "./lib/dispatch-claim.js";
 import {
   checkGithubPosture,
@@ -21349,7 +21351,7 @@ function retroTriggerDecide(now: Date, ctx: RetroTriggerContext, shipped: Shippe
 // throttle, so "refuse ⇒ behave as disabled" would WIDEN what dispatch may do — backwards for
 // design (v)'s "can only refuse" invariant. Wiring a rung whose refusal direction is inverted is
 // this task's own follow-up, not a call this diff makes for it.
-export const AUTO_TRIAGE_CONTRACT_VERSION = "v2-aged-dependency-repair-priority";
+export const AUTO_TRIAGE_CONTRACT_VERSION = "v3-operator-feedback-class-order";
 export const MEASUREMENT_CADENCE_CONTRACT_VERSION = "v1";
 export const DIGEST_CADENCE_CONTRACT_VERSION = "v1";
 export const INTAKE_CADENCE_CONTRACT_VERSION = "v1";
@@ -21585,23 +21587,31 @@ export async function autoTriageCheck(
   // entry is claimed returns here with no git or ledger I/O. Only a would-be fire pays for the sweep.
   const first = decideAutoTriage(inputs);
   if (!first.fire) return first;
+  // W1-T17580: a would-be fire fetches each feedback root's main first and re-reads the queue from it. The tracking ref
+  // otherwise moves only when some other path fetches, so an outcome that already landed still read `new`: OBSERVED
+  // 2026-12-20, fb-1795150517567-134a71 fired again at 21:06Z, 19 min after its outcome merged (remudero-ops #5404).
+  await fetchFeedbackMains(feedbackRoot, (step, extra) =>
+    appendProducerLedger(ledgerPathFor(config), "daemon", { run_id: "AUTO-TRIAGE", step, ...extra }));
+  const fresh = newFeedbackIdsOldestFirst(feedbackRoot);
+  if (fresh.length === 0) return { fire: false, reason: "no feedback at status: new once each feedback root's main was fetched" };
+  const live: AutoTriageInputs = { ...inputs, candidates: fresh, oldestCandidateAgeMs: oldestFeedbackAgeMs(feedbackRoot, now) };
   // W1-T4203: an entry whose triage commit was REFUSED is terminal until cleared. An unreadable
   // ledger reads as no refusals (the entry is retried, today's behaviour) rather than starving the rung. W1-T10046: off the loop.
   const rows = await (opts.readRefusalRows ??
     (() => readAutoTriageRefusalRowsAsync(config, opts.refusalHistory ?? autoTriageRefusalHistory())))() ?? [];
   const refused = refusedTriageIds(rows);
-  const candidates = inputs.candidates.filter((c) => !refused.has(c));
+  const candidates = live.candidates.filter((c) => !refused.has(c));
   if (candidates.length === 0) {
-    return { fire: false, reason: `every one of the ${inputs.candidates.length} candidate(s) at status: new has a refused triage commit — cleared by a ${TRIAGE_REFUSAL_CLEARED_STEP} row` };
+    return { fire: false, reason: `every one of the ${live.candidates.length} candidate(s) at status: new has a refused triage commit — cleared by a ${TRIAGE_REFUSAL_CLEARED_STEP} row` };
   }
-  const passInputs = { ...inputs, candidates };
+  const passInputs = { ...live, candidates };
   const backedOffCandidates = new Map<string, number>();
   const readChangedAt = opts.readFeedbackChangedAt ?? ((id) => feedbackChangedAtOnMain(feedbackRoot, id));
   for (const id of candidates) {
-    const prior = failedFireBackoff(rows, id, inputs.policy.minIntervalMinutes, now);
+    const prior = failedFireBackoff(rows, id, live.policy.minIntervalMinutes, now);
     if (!prior.backedOff && prior.repeatedRefusal === undefined) continue;
     const changedAt = await readChangedAt(id);
-    const backoff = failedFireBackoff(rows, id, inputs.policy.minIntervalMinutes, now, changedAt);
+    const backoff = failedFireBackoff(rows, id, live.policy.minIntervalMinutes, now, changedAt);
     if (backoff.backedOff && backoff.retryAtMs !== undefined) backedOffCandidates.set(id, backoff.retryAtMs);
     if (backoff.repeatedRefusal !== undefined) {
       appendProducerLedger(ledgerPathFor(config), "daemon", { run_id: "AUTO-TRIAGE",
@@ -21609,13 +21619,19 @@ export async function autoTriageCheck(
     }
   }
   const sweep = await triageClaimSweepForPass(config, now, candidates, opts);
-  const ordered = await prioritizeDepReviewRepairs(candidates, join(config.root, "state"), opts.repairSnapshot?.(), now.getTime(),
+  const repairFirst = await prioritizeDepReviewRepairs(candidates, join(config.root, "state"), opts.repairSnapshot?.(), now.getTime(),
     (step, extra) => appendProducerLedger(ledgerPathFor(config), "daemon", { run_id: "AUTO-TRIAGE", step, ...extra }));
+  // W1-T17575: a verified repair the ordering above moved forward stays first; every other entry goes in class order
+  // (operator feedback ahead of machine-filed follow-ups), oldest first within a class.
+  const repairs = repairFirst.filter((id) => repairFirst.indexOf(id) < candidates.indexOf(id));
+  const ordered = [...repairs, ...orderFeedbackByClass(repairFirst.filter((id) => !repairs.includes(id)))];
   const decision = decideAutoTriage({ ...passInputs, candidates: ordered, backedOffCandidates,
     ...(sweep === undefined ? {} : { heldCandidates: sweep }) });
-  return decision.fire && ordered.indexOf(decision.feedbackId) < candidates.indexOf(decision.feedbackId)
-    ? { ...decision, reason: `verified aged dependency repair precedes ordinary FIFO feedback; ${decision.reason}` }
-    : decision;
+  if (!decision.fire) return decision;
+  const id = decision.feedbackId;
+  const why = repairs.includes(id) ? "verified aged dependency repair precedes ordinary FIFO feedback; "
+    : ordered.indexOf(id) < candidates.indexOf(id) ? `${feedbackClassOf(id)} feedback precedes later classes; ` : "";
+  return { ...decision, reason: `${why}${decision.reason}; waiting by class ${feedbackWaitingByClass(candidates)}` };
 }
 
 /**
@@ -28032,7 +28048,7 @@ function gardenTaskDestination(stateRoot: string, repoDir: string, owner: string
  *  the selector-shadow checkout. Not listed: `gate` (it also lands .github/workflows/ci-gate.yml), and the gardens that
  *  edit task files they do not file, reserve no id, or land other files: plan, backlog, redesign, queue-judge, test,
  *  config, export, knowledge, machine-judge, review-replay, fix-lane. */
-const TASK_FILES_ONLY_GARDENS: ReadonlySet<GardenName> = new Set(["ci-friction", "hot-file", "flow-remedy", "scout", "flow", "selector-shadow", "host-resource", "papercuts"]);
+const TASK_FILES_ONLY_GARDENS: ReadonlySet<GardenName> = new Set(["ci-friction", "hot-file", "flow-remedy", "scout", "flow", "selector-shadow", "host-resource", "papercuts", "efficiency"]);
 
 /** One pass of one garden; it logs its own failure under the garden's own step name and never throws. */
 export type RegisteredGardenPass = (() => void | Promise<void>) & { due?: () => boolean | Promise<boolean> };
@@ -28302,6 +28318,29 @@ export function buildRegisteredGarden(name: RegisteredGardenName, ctx: GardenBui
         destinationRead: () => taskIdDestinationSnapshot({ destinationStateDir: () => stateDir }), approve: approveInChild({ publicRoot }),
         gardenNames: REGISTERED_GARDEN_NAMES });
       return () => runStuckStateGardener(ports);
+    }
+    case "efficiency": {
+      const risk = productionMachineFilingJudgePorts({ repoRoot, stateDir, worktreesRoot: worktreesDir(config), owner, repo, log });
+      const mint = ciLearningTaskIdMinter(repoRoot, log, undefined, mintOptions);
+      return () => runEfficiencyGardener({
+        stateDir, log, file: fileEfficiencyVia(daemonGardenWorkspace(ctx, "efficiency"), mint, machineSplitChildJudge(risk), log, stateDir),
+        planOrigins: async () => {
+          const publicPlan = await loadPlanAtRefAsync(repoRoot, relative(repoRoot, resolveRepoLayout(repoRoot).planMonolith), "origin/main");
+          const ops = await readEscalationOpsSnapshot(stateDir);
+          if ((ops !== undefined && (ops.outcome !== "ok" || ops.plan === undefined)) ||
+              (ops === undefined && planDestinationRepository(stateDir).outcome !== "off")) {
+            throw new Error("efficiency filing could not read the ops catalog for origin dedupe");
+          }
+          const origins = new Map<string, string>();
+          for (const task of [...publicPlan.tasks, ...(ops?.plan?.tasks ?? [])]) {
+            if (task.origin && task.retirement === undefined && task.status !== "done" && task.status !== "merged") origins.set(task.origin, task.id);
+          }
+          for (const staged of stagedTaskFileOrigins(config.root)) {
+            if (!origins.has(staged.origin)) origins.set(staged.origin, staged.relPath);
+          }
+          return origins;
+        },
+      });
     }
     // W1-T9925: the queue judge re-ranks queued tasks by measured cost of delay through its own reviewed plan PR.
     case "redesign": {
@@ -28672,7 +28711,8 @@ export function gardenFailureObserver(log: GardenBuildContext["log"]): { log: Ga
       if (step.endsWith(".preflight_refused") && Array.isArray(extra?.failures)) {
         refusedChecks = extra.failures.map((failed: { check?: unknown }) => String(failed?.check ?? "?"));
       }
-      if (kind === "failed" || kind === "filing_failed" || step === "gardener_overseer.overseer_failed") {
+      if (kind === "failed" || kind === "filing_failed" || step === "gardener_overseer.overseer_failed" ||
+          (step === "efficiency.declined" && extra?.failed === true)) {
         cause ??= gardenPassFailureLine(step, extra, refusedChecks);
       }
       log(step, extra);
@@ -30314,6 +30354,7 @@ export async function serveCommand(
     // W1-T9508: tier 2, which no generation answered (0 of 122 rows answered on 10-13/14), so every ask timed out.
     onShedWorkersRequest(channel, { shed: () => generation?.shedWorkers(), restore: (reason) => generation?.restoreWorkers(reason) });
     onSwapProbeRequest(channel, (request) => generation?.swapProbe(request));
+    onThreadProfileRequest(channel, (reason) => generation?.threadProfile(reason));
     await listenReadiness(server, supervised.socketPath, () => [...(generation?.probes ?? []), boardComputedProbe(boardProjection ?? boardGate)], tokens.read);
     // One warm, so the gateway is primed before promotion; keep-warm itself starts only once listening.
     boardGithub.warm?.();
@@ -36885,8 +36926,11 @@ function createInboxBakeoffReplay(
             if (error instanceof OpenWeightAllowanceExhaustedError) refusals.set(candidate.id, error.limit);
             throw error;
           }
-          if (result.budgetRefused) {
-            const reason = result.cashAllowanceLimit ?? "fleet";
+          // The CLI answers from the next model when it cannot serve this one: that sample measures the other model.
+          const exact = resolveClaudeModelAlias(candidate.model, mounts.capabilities);
+          const answeredBy = !cash && result.servedModel && !result.servedModel.startsWith(exact) ? result.servedModel : undefined;
+          if (result.budgetRefused || answeredBy) {
+            const reason = answeredBy ? `answered by ${answeredBy}` : result.cashAllowanceLimit ?? "fleet";
             refusals.set(candidate.id, reason);
             return { ...result, text: "", blocks: [], usageRefusal: { matched: reason } };
           }
@@ -38237,10 +38281,16 @@ export function productionMachineFilingJudgePorts(opts: {
         ...task, sourcePath: join(opts.repoRoot, task.sourcePath!.slice(mainSha.length + 1)),
       }));
       // W1-T15246: the dispatch composition's plan; its ops-only records are held, never ruled on, and carry no sourcePath.
+      // W1-T17635: the named destination's checkout anchors the ops records, also when the snapshot is handed in.
+      const destination = planDestinationRepository(opts.stateDir);
       const source = await machineJudgeComposedPlan({ tasks, byId: new Map(tasks.map(task => [task.id, task])) },
-        { stateDir: opts.stateDir, ...(opts.opsSnapshot === undefined ? {} : { opsSnapshot: opts.opsSnapshot }) });
-      held = source.opsIds;
-      ops = { ids: new Set(), ...(source.refusal === undefined ? {} : { refusal: source.refusal }) };
+        { stateDir: opts.stateDir, ...(opts.opsSnapshot === undefined ? {} : { opsSnapshot: opts.opsSnapshot }),
+          ...(destination.outcome === "named" ? { opsCheckoutDir: destination.checkoutDir } : {}) });
+      // W1-T17635: an ops-only record anchored in the ops checkout is judged and lands through openOpsWorkspace (W1-T14656);
+      // only one with no known checkout is held. Every machine filing lands in ops since core's catalog closed (W1-T14343).
+      const judgeOps = source.opsCheckoutDir !== undefined;
+      held = judgeOps ? new Set() : source.opsIds;
+      ops = { ids: judgeOps ? source.opsIds : new Set(), ...(source.refusal === undefined ? {} : { refusal: source.refusal }) };
       // One row per change of refusal, carrying the outcome code alone: never a title, path or id.
       if (source.refusal !== refusalLogged) {
         refusalLogged = source.refusal;
@@ -44929,6 +44979,9 @@ async function main(
   // W1-T16757: the reader defers this sink until its iterator closes, so its own ledger is safe to append.
   installLedgerArchiveTruncationSink((row) => appendLedger(ledgerPathFor(loadConfig()),
     { run_id: "ledger-union", task_id: "_ledger", host: hostname(), ...row }));
+  // W1-T17591: one row per ten minutes naming the code that inflated this process's gzip ledger rotations.
+  installLedgerRotationReadSink((reads) => appendLedger(ledgerPathFor(loadConfig()),
+    { run_id: "ledger-union", task_id: "_ledger", step: LEDGER_ROTATION_READS_STEP, host: hostname(), pid: process.pid, verb: process.argv[2] ?? "", ...reads }));
   installStarvationAlertSink(spoolingStarvationAlert({ source: "memory-budget", host: hostname(), clock: systemClock }));
   // W1-T2893: `arg` (== rest[0]) is no longer read here — each HANDLERS entry that needs it
   // (registry.ts's REGISTRY, built above) derives its own from `rest`, since the old flat
@@ -45237,18 +45290,24 @@ async function runFixDispatchWork(work: DetachedWorkSpec, ctx: { runId: string; 
         ...(typeof live.headRefOid === "string" ? { headSha: live.headRefOid } : {}) };
     },
     // W1-T17013: read fresh at act time, every page, so a run started after the sweep's view is seen.
-    readLiveCiRun: async (headSha) => {
+    readLiveCiRun: async (headSha, startedAfter) => {
+      const after = startedAfter === undefined ? NaN : Date.parse(startedAfter);
       // W1-T17013: a malformed answer throws with its cause; recheckFixDispatch refuses with that reason.
       for (let page = 1; ; page++) {
         const body = await (ports.readCiRuns ?? ((args: string[]) => ghJsonAsync(args, undefined, undefined, { fresh: true })))(["api",
           `repos/${ownerName()}/${repoName()}/actions/runs?head_sha=${headSha}&per_page=100&page=${page}`]) as
-          { workflow_runs?: Array<{ path?: unknown; status?: unknown; head_sha?: unknown }> } | undefined;
+          { workflow_runs?: Array<{ path?: unknown; status?: unknown; head_sha?: unknown; run_started_at?: unknown }> } | undefined;
         const runs = body === undefined || body === null ? undefined : body.workflow_runs;
         if (runs === undefined || !Array.isArray(runs)) throw new Error(`workflow runs page ${page} for ${headSha} names no workflow_runs list`);
         for (const run of runs) {
           if (run.path !== ".github/workflows/ci.yml" || run.head_sha !== headSha) continue;
           if (typeof run.status !== "string") throw new Error(`a ci.yml run for ${headSha} has no readable status`);
-          if (run.status !== "completed") return true;
+          if (run.status === "completed") continue;
+          // W1-T17633: the run that produced the red (its current attempt began before the red's newest failure completed)
+          // is not a later verdict; a rerun restarts run_started_at, so it still counts. An unreadable start counts.
+          const started = typeof run.run_started_at === "string" ? Date.parse(run.run_started_at) : NaN;
+          if (Number.isFinite(after) && Number.isFinite(started) && started <= after) continue;
+          return true;
         }
         if (runs.length < 100) return false;
       }

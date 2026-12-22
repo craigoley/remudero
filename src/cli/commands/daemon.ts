@@ -18,7 +18,7 @@ import { productionDispatchBreakJudge, productionFixProgressJudge } from "../../
 import { ghExec, ghJsonAsync, ghTextAsync, githubInstallationBudget, takeGithubBudgetThrottles } from "../../lib/github-transport.js";
 import type { InstallationBudgetThreadInput } from "../../lib/github-installation-budget.js";
 import { daemonInstallationRegistry, startProcessInstallationBudget } from "../../lib/installation-budget-start.js";
-import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { parseInstanceRegistry } from "../../lib/instance-registry.js";
 import { isTestRunner } from "../../lib/live-write-guard.js";
@@ -40,14 +40,14 @@ import { watchProviderReadability, withProviderReadabilityWatch, writeProviderRo
 import { readOpsPrJobLog } from "../../lib/ops-pr-watch.js";
 import { readFileIfExists } from "../../lib/fs-race-safe.js";
 import { mergedInLastDayAsync, type FleetLaneDeps } from "../../lib/fleet-lane.js";
-import { startDaemonSreLane, isOpsPullRequestWatchRow, type LightPassScope, type RestartAdmission, type ReviewAdmissionGate, type SweepCycleOutcome } from "../../lib/daemon.js";
+import { DEFAULT_POLL_INTERVAL_MS, startDaemonSreLane, isOpsPullRequestWatchRow, type LightPassScope, type RestartAdmission, type ReviewAdmissionGate, type SweepCycleOutcome } from "../../lib/daemon.js";
 import { REGISTERED_GARDEN_NAMES, createGardenFlightRegistry, gardenAndJudgeUnits, startGardenOffLoop, type GardenPassSpawn, type RegisteredGardenName } from "../../lib/garden-registry.js";
 import { gardenSchedule } from "../../lib/garden-registry.js";
 import { createGardenerRuntimeWriter } from "../../lib/gardener-runtime.js";
 import { daemonSreLaneInput, resolveSreLaneInstance, sreLaneEnabled, sreLaneStartRow, SRE_LANE_FLOW_SLICE, type SreLaneInput } from "../../lib/sre-lane.js";
 import { daemonSreRunbookHost, daemonSreRunbookPass, readRunbookReceipts, sreRunbookCatalog } from "../../lib/sre-runbooks.js";
 import { daemonBreakerRunbookHost } from "../../lib/breaker-release.js";
-import { inboxThreadStorePath, type RatifyCliHandle } from "../../lib/panel-graph.js";
+import { APPROVAL_JOBS_DIR, inboxThreadStorePath, publishApprovalJob, queuedJobPath, readApprovalJob, runningJobPath, type ApprovalJob, type RatifyCliHandle } from "../../lib/panel-graph.js";
 import { createThreadEventSync, registryThreadItems, type InboxResponderDeps } from "../../lib/inbox-responder.js";
 import type { InboxCausalScope } from "../../lib/inbox-thread.js";
 import { gitRecommendationEvidence, RECOMMENDATION_SEED_PATH } from "../../lib/inbox-recommendation.js";
@@ -215,6 +215,107 @@ export function daemonImprovementActionDeps(stateDir: string, gateway: RatifyCli
   };
 }
 
+// ── W1-T17679: an Inbox approval is a fleet job, admitted by the daemon on measured memory ──
+// Two Console approvals on 2026-12-21 each ran a ~1 GB plan-PR preflight as a child of the serve container, which reached
+// 7.3 of 7.5 GiB while every view timed out. Serve now only queues the job (panel-graph.ts queueApprovalJob); it runs here.
+
+/** The daemon's measured-memory reading: `memoryGovernorGateFor`'s shape, `undefined` when a new run fits. */
+export type ApprovalJobAdmission = () => { deferred: boolean; observedAvailableMib: number; floorMib: number; tier?: string } | undefined;
+
+export interface ApprovalJobRunner {
+  stateDir: string;
+  /** Measured memory, read fresh at each admission. There is no count: running jobs never hold a queued one. */
+  admit: ApprovalJobAdmission;
+  /** The owned gateway's approve: one `bin/rmd approve` from a fresh origin/main tree, its fate on `ratify.cli_*` rows. */
+  approve: (proposalId: string) => Promise<void> | void;
+  log: (step: string, extra?: Record<string, unknown>) => void;
+  clock?: Clock;
+  /** This daemon process, stamped on each claim. A pid cannot say it: a new container reuses the last one's. */
+  runner: string;
+}
+
+/** One admission: the oldest queued job is claimed and started when measured memory fits, and held otherwise.
+ *  Resolves once the start is decided; the started approval settles on its own and then clears its claim.
+ *  The caller holds the drain lock, so another runner's claim is a former daemon's. It is cleared, never run again: its
+ *  child may already have opened the plan PR. */
+export function admitQueuedApprovalJob(runner: ApprovalJobRunner): { state: "idle" | "held" | "started"; proposalId?: string; settled?: Promise<void> } {
+  const dir = join(runner.stateDir, APPROVAL_JOBS_DIR);
+  let names: string[];
+  try { names = readdirSync(dir); } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return { state: "idle" };
+    throw error;
+  }
+  const queued: ApprovalJob[] = [];
+  for (const name of names) {
+    if (!/^[a-f0-9]{64}(?:\.running)?\.json$/.test(name)) continue;
+    const job = readApprovalJob(join(dir, name));
+    if (!job) continue;
+    if (!name.endsWith(".running.json")) { queued.push(job); continue; }
+    if (job.runner === runner.runner) continue;
+    try { unlinkSync(join(dir, name)); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+    runner.log("ratify.approval_abandoned", { task_id: job.proposalId, runner: job.runner ?? null });
+  }
+  const next = queued.sort((a, b) => a.queuedAt.localeCompare(b.queuedAt))[0];
+  if (!next) return { state: "idle" };
+  const held = runner.admit();
+  if (held?.deferred) {
+    runner.log("ratify.approval_held", { task_id: next.proposalId, observed_available_mib: held.observedAvailableMib,
+      memory_floor_mib: held.floorMib, ...(held.tier ? { tier: held.tier } : {}) });
+    return { state: "held", proposalId: next.proposalId };
+  }
+  const from = queuedJobPath(runner.stateDir, next.proposalId), claim = runningJobPath(runner.stateDir, next.proposalId);
+  try { renameSync(from, claim); } catch (error) {
+    // Another runner claimed it between the read and the rename: it runs there, once.
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return { state: "idle" };
+    throw error;
+  }
+  const clock = runner.clock ?? systemClock;
+  publishApprovalJob(claim, { ...next, runner: runner.runner, startedAt: clock.iso() }, false);
+  runner.log("ratify.approval_admitted", { task_id: next.proposalId, queued_at: next.queuedAt });
+  const settled = (async () => {
+    try { await runner.approve(next.proposalId); } catch (error) {
+      // The owned gateway's approve never rejects; were one to, its fate is the hand-off failure the fleet lane reads.
+      runner.log("ratify.handoff_failed", { task_id: next.proposalId, verb: "approve", reason: String((error as Error)?.message ?? error) });
+    } finally {
+      // A successor may have cleared this claim and started a newer approval of the same proposal: leave that one.
+      try { if (readApprovalJob(claim)?.runner === runner.runner) unlinkSync(claim); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") runner.log("ratify.approval_claim_unremoved", { task_id: next.proposalId, error: String(error) }); }
+    }
+  })();
+  return { state: "started", proposalId: next.proposalId, settled };
+}
+
+/** The daemon's timer over {@link admitQueuedApprovalJob}. Each tick starts queued jobs oldest first, taking a fresh
+ *  memory reading before each, until one is held: the same per-candidate re-check new builds get in runDaemon's
+ *  dispatch loop (lib/daemon.ts, `checkDispatchGovernors` per `dispatchSet` entry). `held()` covers retirement and STOP. */
+export function startApprovalJobPump(runner: ApprovalJobRunner & { held?: () => boolean }, intervalMs: number): { stop(): void; settled(): Promise<void> } {
+  const started = new Set<Promise<void>>();
+  let stopped = false;
+  const tick = () => {
+    if (stopped || runner.held?.()) return;
+    try {
+      for (let outcome = admitQueuedApprovalJob(runner); outcome.settled; outcome = admitQueuedApprovalJob(runner)) {
+        const s = outcome.settled; started.add(s); void s.finally(() => started.delete(s));
+        if (stopped || runner.held?.()) break;
+      }
+    } catch (error) {
+      runner.log("ratify.approval_queue_unreadable", { error: String((error as Error)?.message ?? error) });
+    }
+  };
+  const timer = setInterval(tick, Math.max(1, intervalMs)); timer.unref?.(); tick();
+  return { stop: () => { stopped = true; clearInterval(timer); }, settled: async () => { await Promise.all([...started]); } };
+}
+
+/** W1-T17679: the daemon runs the Console's queued approvals. Each starts only when the measured-memory gate that holds
+ *  new implement dispatch admits it, from the owned gateway's fresh origin/main tree; no count holds a queued job. */
+export function daemonApprovalJobPump(input: {
+  stateDir: string; gateway: Pick<RatifyCliHandle, "approve">; admit: ApprovalJobAdmission; held: () => boolean;
+  log: (step: string, extra?: Record<string, unknown>) => void; intervalMs: number;
+  runner?: string;
+}): ReturnType<typeof startApprovalJobPump> {
+  return startApprovalJobPump({ stateDir: input.stateDir, runner: input.runner ?? randomUUID(), admit: input.admit, held: input.held, log: input.log,
+    approve: (proposalId) => input.gateway.approve(proposalId) }, input.intervalMs);
+}
+
 /**
  * W1-T16315: a deployment reads reachable, confirmed absent, unreadable, or TIMED OUT. Only a probe whose failure ran with
  * the shared startup signal already aborted is timed out; every other failure keeps its old reading.
@@ -373,12 +474,66 @@ function previousUnconfirmed(previous: Record<string, unknown> | undefined): str
   return Array.isArray(previous?.cash_unconfirmed_deployments) ? previous.cash_unconfirmed_deployments as string[] : [];
 }
 
+/** W1-T17652: the provider-loss pages this instance opened and has not closed yet, keyed by issue URL. */
+export function providerLossPagesPath(root: string): string {
+  return join(root, "state", "provider-loss-pages.json");
+}
+
+/** Absent, unreadable or malformed reads as no open pages: a lost file leaves a page open for the operator, it never closes one. */
+function readProviderLossPages(root: string): Record<string, string[]> {
+  try {
+    const parsed: unknown = JSON.parse(readFileSync(providerLossPagesPath(root), "utf8"));
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    return Object.fromEntries(Object.entries(parsed as Record<string, unknown>).filter((entry): entry is [string, string[]] =>
+      Array.isArray(entry[1]) && entry[1].every((name) => typeof name === "string")));
+  } catch {
+    // deliberate: no page file means no page this instance owes a close; the escalation stays open for the operator.
+    return {};
+  }
+}
+
+function writeProviderLossPages(root: string, pages: Record<string, string[]>, log: (step: string, extra: Record<string, unknown>) => void): void {
+  try {
+    mkdirSync(dirname(providerLossPagesPath(root)), { recursive: true });
+    writeFileSync(providerLossPagesPath(root), JSON.stringify(pages), { mode: 0o600 });
+  } catch (error) {
+    log("daemon.worker_providers_pages_write_failed", { reason: String((error as Error)?.message ?? error).slice(0, 300) });
+  }
+}
+
+/**
+ * W1-T17652: close each open provider-loss page whose every lost provider reads again at this start. A provider that only
+ * timed out is not present, so it keeps its page; a failed close keeps the page open and the next start retries it.
+ */
+async function closeRestoredProviderLossPages(opts: {
+  root: string; present: ReadonlySet<string>; at: string;
+  close?: (url: string, comment: string) => void | Promise<void>;
+  log: (step: string, extra: Record<string, unknown>) => void;
+}): Promise<void> {
+  const pages = readProviderLossPages(opts.root);
+  const restored = Object.entries(pages).filter(([, lost]) => lost.length > 0 && lost.every((name) => opts.present.has(name)));
+  if (restored.length === 0 || !opts.close) return;
+  for (const [url, lost] of restored) {
+    try {
+      await opts.close(url, `W1-T17652: every provider this page named reads again at the daemon start at ${opts.at} ` +
+        `(${lost.join(", ")}). Closing automatically; a fresh loss opens its own page.`);
+      delete pages[url];
+      opts.log("daemon.worker_providers_page_closed", { issue_url: url, restored_providers: lost });
+    } catch (error) {
+      opts.log("daemon.worker_providers_page_close_failed", { issue_url: url, reason: String((error as Error)?.message ?? error).slice(0, 300) });
+    }
+  }
+  writeProviderLossPages(opts.root, pages, opts.log);
+}
+
 export async function recordWorkerProvidersAtStart(opts: {
   config: Config;
   policy: EffectiveProviderRoutingPolicy;
   at: string;
   log: (step: string, extra: Record<string, unknown>) => void;
   raise: (escalation: Escalation) => string | Promise<string>;
+  /** W1-T17652: closes a provider-loss page once its providers read again; absent, pages stay open as before. */
+  close?: (url: string, comment: string) => void | Promise<void>;
 }): Promise<void> {
   const step = "daemon.worker_providers";
   const enabled = [...new Set(opts.policy.committed.enabledProviders)].sort();
@@ -441,6 +596,8 @@ export async function recordWorkerProvidersAtStart(opts: {
     ...(cashErrors.length ? { cash_read_error: cashErrors.join("; ") } : {}),
     comparison, ...(comparisonReason ? { comparison_reason: comparisonReason } : {}),
   });
+  await closeRestoredProviderLossPages({ root: opts.config.root, at: opts.at, close: opts.close, log: opts.log,
+    present: new Set([...enabled, ...cash.map((name) => `cash:${name}`)]) });
   if (!previous) return;
   const earlier = previous.enabled_providers as string[];
   const lost = lostWorkerProviders(earlier, enabled);
@@ -461,7 +618,7 @@ export async function recordWorkerProvidersAtStart(opts: {
   const key = createHash("sha256").update(JSON.stringify([priorSet, lost.sort()])).digest("hex");
   const restore = "Restore the provider configuration";
   try {
-    await opts.raise({ class: "MANUAL", taskId: `DAEMON-PROVIDERS:${key}`,
+    const url = await opts.raise({ class: "MANUAL", taskId: `DAEMON-PROVIDERS:${key}`,
       summary: `Worker providers lost at startup: ${lost.join(", ")}`,
       detail: `Lost: ${lost.join(", ")}. Config file: ${file}. Last start with these providers: ${previous.ts}. ` +
         (twice.length ? `Unconfirmed at two starts in a row (the startup probe timed out at both): ${twice.join(", ")}. ` : "") +
@@ -473,6 +630,9 @@ export async function recordWorkerProvidersAtStart(opts: {
       recommendation: restore,
       consequence: "The daemon continues with fewer worker providers until configuration or access is restored.",
     });
+    if (typeof url === "string" && url.startsWith("https://")) {
+      writeProviderLossPages(opts.config.root, { ...readProviderLossPages(opts.config.root), [url]: [...lost] }, opts.log);
+    }
   } catch (error) {
     opts.log("daemon.worker_providers_escalation_failed", { reason: String(error), lost_providers: lost });
   }
@@ -2240,6 +2400,11 @@ export async function daemonCommand(
     log("dispatch.claim_sweep_failed", { surface: "boot-sweep", error: String((error as Error)?.message ?? error).slice(0, 300) });
   });
   cleanup.push({ resource: "claim_sweep", close: () => claimSweepSettled });
+  // W1-T17679: Console approvals queued by serve start here, as many as measured memory admits.
+  const approvalJobs = daemonApprovalJobPump({ stateDir: dirname(ledgerPath), gateway: fleetRatify,
+    admit: memoryGovernorGateFor(ledgerPath, runId, undefined, deps.readAvailableMemoryMib),
+    held: () => retirement.retired() || checkStop() !== undefined, log, intervalMs: opts.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS });
+  cleanup.push({ resource: "approval_jobs", close: () => approvalJobs.stop() });
   bootPhases.mark("claim_sweep");
   // Publish only after this process owns the shared daemon/drain lock. Dry-run returned above,
   // and a refused second daemon returned from the catch, so neither can replace material state.
@@ -2249,7 +2414,9 @@ export async function daemonCommand(
     log("daemon.provider_routing_policy_fallback", { reason: bootProviderRoutingPolicy.fallback.reason });
   }
   await recordWorkerProvidersAtStart({ config, policy: bootProviderRoutingPolicy,
-    at: clockFromMillisFn(deps.now).iso(), log, raise: raiseDuplicate });
+    at: clockFromMillisFn(deps.now).iso(), log, raise: raiseDuplicate,
+    // An injected raise files nowhere real, so nothing it returned is a page this process may close on GitHub.
+    close: deps.raiseEscalation ? undefined : (url, comment) => ghIssueGateway(target.owner, target.repo).closeWithComment?.(url, comment) });
   try {
     (deps.writeProviderRoutingStatus ?? writeProviderRoutingStatus)(config.root, {
       state: "not-probed",
@@ -3199,7 +3366,8 @@ export async function daemonCommand(
           ? withPendingCommitTasks(daemonFreshnessReads(repoRoot, process.env, { loadedCodeSha: daemonLoadedCodeSha }).checkFreshness, asyncGit(repoRoot))
           : withEscalationSpoolDrain(withLiveEditLadders(withPendingCommitTasks(daemonFreshnessReads(repoRoot, process.env, { loadedCodeSha: daemonLoadedCodeSha }).checkFreshness, asyncGit(repoRoot)), { ...liveEditLadderWiring(config), ...freshnessRestartLadder(policy.values.freshnessRestart) }), spoolDrain ?? escalationSpoolDrainWiring(config)),
           () => watchProviderReadability({ root: config.root, log, home: process.env.HOME ?? homedir(),
-            raise: (due) => raiseDuplicate(providerUnreadableEscalation(due)) }),
+            raise: (due) => raiseDuplicate(providerUnreadableEscalation(due)),
+            close: deps.raiseEscalation ? undefined : (url, comment) => ghIssueGateway(target.owner, target.repo).closeWithComment?.(url, comment) }),
           { clock: clockFromMillisFn(deps.now), onFault: (error) => log("provider.readability_watch_failed", { reason: String((error as Error)?.message ?? error).slice(0, 300) }) }),
         taskExpedite: catalogTaskExpedite(() => activePlanRef.current, currentOpsCatalog),
         taskEndsIncidents: catalogTaskEndsIncidents(() => activePlanRef.current, currentOpsCatalog),

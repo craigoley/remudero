@@ -302,6 +302,24 @@
       "grepHint": "W1-T17015 authoritative record search"
     },
     {
+      "path": "docs/audits/w1-t17298-ci-log-retrieval.md",
+      "title": "Retrieve the CI logs the committed forensic account cites and record the outcome of each run",
+      "summary": "GitHub records both cited Actions runs for PR #21229 as failures.",
+      "grepHint": "Retrieve the CI logs the committed forensic account cites and record the outcome of each run"
+    },
+    {
+      "path": "docs/audits/w1-t17298-scope-reconciliation.md",
+      "title": "Reconcile the forensic account's scope claims against the retrieved spec and CI evidence",
+      "summary": "Two inherited fix-lane fixtures account for the wall-clock abandonment failures in the two cited CI runs.",
+      "grepHint": "Reconcile the forensic account's scope claims against the retrieved spec and CI evidence"
+    },
+    {
+      "path": "docs/audits/w1-t17298-task-spec-lookup.md",
+      "title": "W1-T17298 task record lookup",
+      "summary": "The original task record for source run `W1-T17298-1797568433714` was found",
+      "grepHint": "W1-T17298 task record lookup"
+    },
+    {
       "path": "docs/audits/wider-gate-stall-outcomes.md",
       "title": "GitHub outcomes for replayed stalls and close candidates",
       "summary": "GitHub outcomes for 106 replayed PRs and the inferred count of stalls a wider gate would have ended.",
@@ -1610,6 +1628,12 @@
       "grepHint": "One actionable human-gate projection, with the Inbox as its front door (W1-T5021)"
     },
     {
+      "path": "docs/recon/kimi-k3-1-pro-canary-ruling.md",
+      "title": "Kimi-K3.1-Pro canary ruling status",
+      "summary": "Checkout observation at `532a509615539537392e323a567d2d4ed4feb93b`; HEAD and the locally",
+      "grepHint": "Kimi-K3.1-Pro canary ruling status"
+    },
+    {
       "path": "docs/recon/light-pass-review-admission-order-and-width.md",
       "title": "Light-pass review admission: order and width (W1-T10992)",
       "summary": "Recon only. This report changes no code, configuration or ledger. Any change it recommends is a separate filing.",
@@ -1710,6 +1734,12 @@
       "title": "Diagnose the missing spawn callback in the shell-less fix-round test",
       "summary": "The writable Codex retry reaches the real provider adapter, then native-cache ancestor validation throws before argv construction or the fixture's child-proces…",
       "grepHint": "Diagnose the missing spawn callback in the shell-less fix-round test"
+    },
+    {
+      "path": "docs/recon/source-text-cash-cap-census.md",
+      "title": "Cash-cap source-text census finding",
+      "summary": "Close the finding as stale. The flagged test is absent from `origin/main`, and the source-text census passes.",
+      "grepHint": "Cash-cap source-text census finding"
     },
     {
       "path": "docs/recon/the-polled-404.md",

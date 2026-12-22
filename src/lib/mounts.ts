@@ -195,7 +195,8 @@ export function claudeModelDisplayName(model: string): string | undefined {
  *     block is present (checked at load), so any mount that already validated against `tiers`
  *     also resolves a capability.
  *   - `claudeCandidates`: capability -> ordered concrete Claude model ids. Aliases start at the
- *     first entry; explicit concrete pins start at their own entry and can never be upgraded.
+ *     `claudeAliasLead` entry (the first, when none is named); explicit concrete pins start at their own entry and
+ *     can never be upgraded.
  *   - `codex`: capability -> effort -> ordered (most-preferred-first) Codex candidate models.
  *     Keyed on (capability, effort) so effort genuinely crosses the provider boundary instead of
  *     being dropped: a `sonnet/high` mount and a `sonnet/medium` mount can resolve different
@@ -217,6 +218,8 @@ export interface CapabilityLadder {
    * loader always validates and populates this field whenever `capabilities` is declared.
    */
   claudeCandidates?: Record<string, string[]>;
+  /** capability -> the candidate its aliases start at. A candidate ahead of the lead is served only by its exact id. */
+  claudeAliasLead?: Record<string, string>;
   /** capability -> effort -> ordered provider candidate model ids. */
   codex: Record<string, Record<string, string[]>>;
   /** The cash (non-subscription) ladder (W1-T3546/W1-T3607) — canonical field. */
@@ -249,8 +252,21 @@ export function resolveClaudeModelAlias(model: string, capabilities: CapabilityL
   if (model.includes("-") || !capabilities) return model;
   const candidates = capabilities.claudeCandidates ?? {};
   if (Object.values(candidates).some((models) => models.includes(model))) return model;
-  const capability = capabilities.claude[model];
-  return (capability ? candidates[capability]?.[0] : undefined) ?? model;
+  return claudeCandidatesFrom(model, capabilities)[0] ?? model;
+}
+
+/** The ordered candidates a request may use: an exact id starts at itself, an alias at its capability's lead. */
+export function claudeCandidatesFrom(model: string, capabilities: CapabilityLadder | undefined): string[] {
+  const capability = capabilities?.claude[model];
+  const candidates = (capability ? capabilities?.claudeCandidates?.[capability] : undefined) ?? [];
+  const exact = candidates.indexOf(model);
+  return candidates.slice(exact >= 0 ? exact : Math.max(0, candidates.indexOf(claudeAliasLeadOf(capabilities, capability) ?? "")));
+}
+
+/** The concrete model a capability's aliases name today. */
+export function claudeAliasLeadOf(capabilities: CapabilityLadder | undefined, capability: string | undefined): string | undefined {
+  if (!capability) return undefined;
+  return capabilities?.claudeAliasLead?.[capability] ?? capabilities?.claudeCandidates?.[capability]?.[0];
 }
 
 /** The whole parsed, validated routing table. */
@@ -720,6 +736,22 @@ function parseCapabilities(
     }
   }
 
+  let claudeAliasLead: Record<string, string> | undefined;
+  if (raw.claude_alias_lead !== undefined) {
+    if (!isObject(raw.claude_alias_lead)) {
+      throw new MountsError("'capabilities.claude_alias_lead' must be a mapping of capability -> Claude model id.");
+    }
+    claudeAliasLead = {};
+    for (const [capability, model] of Object.entries(raw.claude_alias_lead)) {
+      if (typeof model !== "string" || !Object.hasOwn(claudeCandidates, capability) || !claudeCandidates[capability].includes(model)) {
+        throw new MountsError(
+          `'capabilities.claude_alias_lead.${capability}' must name a model in 'capabilities.claude_candidates.${capability}', got ${JSON.stringify(model)}.`,
+        );
+      }
+      claudeAliasLead[capability] = model;
+    }
+  }
+
   if (!isObject(raw.codex)) {
     throw new MountsError("'capabilities.codex' must be a mapping of capability -> effort -> model list.");
   }
@@ -833,6 +865,7 @@ function parseCapabilities(
     ladder,
     claude,
     claudeCandidates,
+    ...(claudeAliasLead ? { claudeAliasLead } : {}),
     codex,
     ...(cash ? { cash, openweight: cash } : {}),
     ...(providerPreference ? { providerPreference } : {}),

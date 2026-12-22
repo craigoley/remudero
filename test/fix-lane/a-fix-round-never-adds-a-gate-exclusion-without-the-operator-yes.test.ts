@@ -30,6 +30,8 @@ async function round(t: TestContext, options: {
   scopeHold?: Record<string, unknown>;
   bodyOnly?: boolean;
   outsideFile?: boolean;
+  /** W1-T17632: run as this filed task (its run- branch) instead of the run-unfiled PR-14449. */
+  filed?: string;
 } = {}) {
   const fixture = gitRepo({ kind: "w1-t14449" });
   t.after(() => fixture.cleanup());
@@ -68,9 +70,10 @@ async function round(t: TestContext, options: {
     criteria: [{ claim: "repair", proof: "unit test: repair", met: success, reason: "repair required", proof_exec: "not_executable" }],
   });
   const result = await runFixRung({
-    taskId: "PR-14449", runId: "W1-T14449-fixture", task: { id: "PR-14449", title: "repair", files: options.outsideFile ? ["src/fix.ts"] : [file, "src/fix.ts"],
-      design: `add a reasoned baseline entry to ${file}` },
-    prUrl: `https://github.com/acme/${options.repo ?? "remudero"}/pull/14449`, branch: "run-unfiled-14449",
+    taskId: options.filed ?? "PR-14449", runId: "W1-T14449-fixture", task: { id: options.filed ?? "PR-14449", title: "repair",
+      files: options.outsideFile ? ["src/fix.ts"] : [file, "src/fix.ts"], design: `add a reasoned baseline entry to ${file}` },
+    prUrl: `https://github.com/acme/${options.repo ?? "remudero"}/pull/14449`,
+    branch: options.filed ? `run-${options.filed}-1797857347054` : "run-unfiled-14449",
     worktreePath: fixture.dir, initialSessionId: "", mount, settingsFile: join(fixture.dir, "settings.json"),
     config: { root: fixture.dir, workerProviders: { harnessCommitsFix: true } } as Config,
     budgetUsd: 10, strikeCap: 1, initialReview: verdict(),
@@ -495,4 +498,28 @@ test("renderFixPrompt tells every round to ask before loosening a gate, and fenc
   const owned = prompt([instruction]);
   const at = owned.indexOf("OWNER INSTRUCTIONS");
   assert.ok(at >= 0 && owned.indexOf(instruction, at) > at, "the owner's instruction follows its header");
+});
+
+test("W1-T17632 criterion 1: a filed task's declared files: entry grants its own non-security gate path", async t => {
+  // core #23031 (W1-T16140): the fix round's edit to its own declared census script was refused as gate-loosening.
+  const file = "scripts/expiring-fixture-census.mjs";
+  const run = await round(t, { filed: "W1-T16140", file, before: "export const days = 1;\n", after: "export const days = 2;\n" });
+  assert.deepEqual(run.pushes, [run.head], "the declared gate path lands");
+  assert.equal(run.rows.some(row => row.step === "fix.commit_refused"), false);
+});
+
+test("W1-T17632 criterion 2: the remaining gate refusals still fire", async t => {
+  const edit = { before: "export const days = 1;\n", after: "export const days = 2;\n" };
+  for (const [name, options] of [
+    ["an undeclared gate path", { filed: "W1-T16140", file: "scripts/expiring-fixture-census.mjs", outsideFile: true, ...edit }],
+    ["a declared baseline", { filed: "W1-T16140" }],
+    ["a declared CI workflow", { filed: "W1-T16140", file: ".github/workflows/ci.yml", before: "on: push\n", after: "on: [push]\n" }],
+    ["a declared scanner ignore file", { filed: "W1-T16140", file: ".gitleaksignore", before: "a\n", after: "a\nb\n" }],
+    ["a declared security judge", { filed: "W1-T16140", file: "scripts/security-merge-producer.mjs", ...edit }],
+    ["a run-unfiled PR's own declared files", { file: "scripts/expiring-fixture-census.mjs", ...edit }],
+  ] as const) await t.test(name, async t => {
+    const run = await round(t, options);
+    assert.deepEqual(run.pushes, []);
+    assert.equal(run.result.reason, "gate-loosening");
+  });
 });

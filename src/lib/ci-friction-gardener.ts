@@ -7,7 +7,7 @@ import { basename, join, relative } from "node:path";
 import { fixedClock, systemClock, type Clock } from "./clock.js";
 import { checkoutHeadStamp } from "./checkout-head.js";
 import { RULE_SUITE_NAME_RE } from "./ci-parity.js";
-import { ghIssueGatewayAsync, type Escalation } from "./escalate.js";
+import { escalationTaskId, ghIssueGatewayAsync, hostEscalationDestination, labelledIssuesRestArgs, NEEDS_HUMAN_LABEL, parseLabelledIssuesRest, type Escalation } from "./escalate.js";
 import type { GardenAction, GardenCheckout, GardenerDeps, GardenSpec } from "./gardener.js";
 import { prepareGardenTaskIds, gardenLedgerBucket, gardenUnitJournal, type GardenTaskIdMinter } from "./gardener.js";
 import { writeAtomic } from "./fs-race-safe.js";
@@ -479,6 +479,8 @@ export interface CiFrictionRound {
   prUrl?: string;
   /** W1-T13525: the head the round's fix dispatch repaired, keying its pull request's own-diff read. Not enumerable on a ledger round, so a round compares and serializes as it did. */
   headSha?: string;
+  /** The checks contributing to this round's cause, before matrix legs collapse. */
+  coverageShards?: readonly CiCoverageShardObservation[];
 }
 
 /** A round this old counts half; one twice as old a quarter. A smooth fade, never a cutoff date,
@@ -502,9 +504,38 @@ export interface CiFrictionCausePrice {
   prs: number;
 }
 
+/** Roll up existing prices without changing their pricing or rounding their minutes. */
+export function ciFrictionClassSplit(prices: readonly CiFrictionCausePrice[]): {
+  perClassMinutes: Record<CiFrictionTestClass, number>;
+  totalMinutes: number;
+  dominantClass: CiFrictionTestClass | undefined;
+  dominantShare: number;
+} {
+  const perClassMinutes: Record<CiFrictionTestClass, number> = { "docs-index": 0, ratchet: 0, census: 0, other: 0 };
+  let totalMinutes = 0;
+  for (const price of prices) {
+    perClassMinutes[ciFrictionTestClass(price.cause.name)] += price.minutes;
+    totalMinutes += price.minutes;
+  }
+  let dominantClass: CiFrictionTestClass | undefined;
+  if (totalMinutes > 0) {
+    for (const cls of Object.keys(perClassMinutes) as CiFrictionTestClass[]) {
+      if (dominantClass === undefined || perClassMinutes[cls] > perClassMinutes[dominantClass]) dominantClass = cls;
+    }
+  }
+  return { perClassMinutes, totalMinutes, dominantClass,
+    dominantShare: dominantClass === undefined ? 0 : perClassMinutes[dominantClass] / totalMinutes };
+}
+
 /** A gate prices friction only on red runs that cost minutes; {@link priceCiFrictionCauses} and
  *  {@link ciFrictionGatePricedPrs} share this rule so a PR is never charged by one and missed by the other. */
 const gatePricesRedRuns = (g: GateFireRate): g is GateFireRate & { redMinutes: number } => g.redMinutes !== undefined && g.redMinutes > 0;
+
+function namedRedPrs(gate: GateFireRate): readonly number[] | undefined {
+  const named = gate.redPrNumbers;
+  return Array.isArray(named) && named.every(Number.isSafeInteger) && named.length === (gate.redPrs ?? named.length)
+    ? named : undefined;
+}
 
 /** The pull requests a MEASURED gate-fire-rate report already charges (each red on a gate it prices), and the
  *  priced gates that count red pull requests without naming them: a report persisted before `redPrNumbers`, or one
@@ -515,8 +546,8 @@ export function ciFrictionGatePricedPrs(report: GateFireRateReport | undefined):
   if (report?.status !== "measured") return { prs, unnamed };
   for (const g of report.gates) {
     if (!gatePricesRedRuns(g)) continue;
-    const named = g.redPrNumbers;
-    if (Array.isArray(named) && named.every(Number.isSafeInteger) && named.length === (g.redPrs ?? named.length)) {
+    const named = namedRedPrs(g);
+    if (named !== undefined) {
       for (const pr of named) prs.add(pr);
     } else if (g.redPrs !== 0) unnamed.push(g.gate);
   }
@@ -569,6 +600,120 @@ export function priceCiFrictionCauses(
       prs: prSet.size > 0 ? prSet.size : prs,
     }))
     .sort((a, b) => b.minutes - a.minutes || b.rounds - a.rounds);
+}
+
+export interface CiCoverageShardBreakdown {
+  cause: string;
+  minutes: number;
+  unattributedMinutes: number;
+  legs: Array<{
+    shard: string;
+    minutes: number;
+    cache: CiCoverageShardObservation["cache"];
+    retry: "RECORDED" | "UNKNOWN";
+    /** The ledger prices the repair round. Its retry evidence carries no CI-attempt duration. */
+    retryRelatedFixMinutes: number | "UNKNOWN";
+    retryMinutes: "UNKNOWN";
+    firstAttemptMinutes: "UNKNOWN";
+  }>;
+  matrices: Array<{ total: number; slowestLeg: string; medianMinutes: number; slowestToMedian: number | "UNKNOWN" }>;
+}
+
+/** Split the existing prices. Gate rows carry red job minutes, while ledger rounds carry repair-worker minutes. */
+export function ciCoverageShardBreakdown(
+  priced: readonly CiFrictionCausePrice[],
+  rounds: readonly CiFrictionRound[],
+  report?: GateFireRateReport,
+  nowMs?: number,
+): CiCoverageShardBreakdown[] {
+  const gates = report?.status === "measured"
+    ? report.gates.filter(gatePricesRedRuns).filter((gate) => ciCheckFamily(gate.gate) === "coverage-shard") : [];
+  const roundsByCause = new Map<string, CiFrictionRound[]>();
+  const gateLegs = new Map<string, Set<number>>();
+  for (const gate of gates) {
+    const leg = ciCoverageShardLeg(gate.gate);
+    const named = namedRedPrs(gate);
+    if (leg && named !== undefined) gateLegs.set(`${leg.index}/${leg.total}`, new Set(named));
+  }
+  const gateEvidence = new Map<string, CiCoverageShardObservation[]>();
+  for (const round of rounds) {
+    const key = ciFrictionCauseKey(round.cause);
+    if (key === "check:ci-log:coverage-shard" || key.startsWith("check:ci-log:coverage-shard:")) {
+      const familyRounds = roundsByCause.get(key) ?? [];
+      familyRounds.push(round);
+      roundsByCause.set(key, familyRounds);
+    }
+    for (const leg of round.coverageShards ?? []) {
+      const shard = `${leg.index}/${leg.total}`;
+      // The report names the red PR. Its exact job attempt is unavailable, so this is evidence alongside the price.
+      if (gateLegs.get(shard)?.has(round.pr) === true) {
+        const observations = gateEvidence.get(shard) ?? [];
+        observations.push(leg);
+        gateEvidence.set(shard, observations);
+      }
+    }
+  }
+  return priced.flatMap((price) => {
+    const cause = ciFrictionCauseKey(price.cause);
+    const gateFamily = cause === "check:coverage-shard";
+    const familyRounds = roundsByCause.get(cause);
+    if (!gateFamily && !familyRounds) return [];
+    const familyTenths = Math.round(price.minutes * 10);
+    let unnamedLedgerCost = false;
+    const costs = new Map<string, { total: number; minutes: number; retryFix: number; observations: CiCoverageShardObservation[] }>();
+    const add = (leg: { index: number; total: number }, minutes: number, retryFix: number, observations: CiCoverageShardObservation[]) => {
+      const shard = `${leg.index}/${leg.total}`;
+      const cost = costs.get(shard) ?? { total: leg.total, minutes: 0, retryFix: 0, observations: [] };
+      cost.minutes += minutes;
+      cost.retryFix += retryFix;
+      cost.observations.push(...observations);
+      costs.set(shard, cost);
+    };
+    if (gateFamily) {
+      for (const gate of gates) {
+        const leg = ciCoverageShardLeg(gate.gate);
+        if (leg) add(leg, gate.redMinutes, 0, gateEvidence.get(`${leg.index}/${leg.total}`) ?? []);
+      }
+    }
+    for (const round of familyRounds ?? []) {
+      const observations = round.coverageShards ?? [];
+      const weight = nowMs === undefined ? 1 : ciFrictionRecencyWeight(round.at, nowMs);
+      if (observations.length === 0) {
+        unnamedLedgerCost ||= round.minutes * weight > 0;
+        continue;
+      }
+      const share = round.minutes * weight / observations.length;
+      for (const leg of observations) add(leg, share, leg.retry ? share : 0, [leg]);
+    }
+    const byCost = [...costs].sort((a, b) => b[1].minutes - a[1].minutes || a[0].localeCompare(b[0], "en", { numeric: true }));
+    const byWidth = new Map<number, typeof byCost>();
+    let rawTotal = 0;
+    let tenths = 0;
+    const legs: CiCoverageShardBreakdown["legs"] = byCost.map(([shard, cost], index) => {
+      const matrix = byWidth.get(cost.total) ?? [];
+      matrix.push([shard, cost]);
+      byWidth.set(cost.total, matrix);
+      rawTotal += cost.minutes;
+      // Cumulative tenths conserve the published price even when several shares round the same way.
+      const fullyAttributed = !gateFamily && !unnamedLedgerCost && index === byCost.length - 1;
+      const next = fullyAttributed ? familyTenths : Math.min(familyTenths, Math.round(rawTotal * 10));
+      const minutes = (next - tenths) / 10;
+      tenths = next;
+      const warm = cost.observations.some((leg) => leg.cache === "WARM" || leg.cache === "MIXED");
+      const cold = cost.observations.some((leg) => leg.cache === "COLD" || leg.cache === "MIXED");
+      return { shard, minutes, cache: warm && cold ? "MIXED" : warm ? "WARM" : cold ? "COLD" : "UNKNOWN",
+        retry: cost.observations.some((leg) => leg.retry) ? "RECORDED" : "UNKNOWN",
+        retryRelatedFixMinutes: cost.retryFix > 0 ? Math.min(minutes, Math.round(cost.retryFix * 10) / 10) : "UNKNOWN",
+        retryMinutes: "UNKNOWN", firstAttemptMinutes: "UNKNOWN" };
+    });
+    const matrices = [...byWidth].map(([total, entries]) => {
+      const middle = Math.floor(entries.length / 2);
+      const medianMinutes = (entries[middle]![1].minutes + entries[Math.floor((entries.length - 1) / 2)]![1].minutes) / 2;
+      const slowestToMedian = medianMinutes > 0 ? entries[0]![1].minutes / medianMinutes : "UNKNOWN" as const;
+      return { total, slowestLeg: entries[0]![0], medianMinutes, slowestToMedian };
+    });
+    return [{ cause, minutes: price.minutes, unattributedMinutes: (familyTenths - tenths) / 10, legs, matrices }];
+  });
 }
 
 // ── Loading rounds from the ledger union ────────────────────────────────────────────────────
@@ -887,27 +1032,43 @@ export function ciCheckFamily(check: string): string {
   return check.replace(/\s*\((?:\d+|\*)\/(?:\d+|\*)\)\s*$/, "");
 }
 
-function ciLogCauses(r: LedgerRecord, redByHead: ReadonlyMap<string, string[]>, flaky: ReadonlySet<string>): CiFrictionCause[] {
+export function ciCoverageShardLeg(check: string): { index: number; total: number } | undefined {
+  const match = /^coverage-shard \(([1-9]\d*)\/([1-9]\d*)\)$/.exec(check.trim());
+  if (!match) return undefined;
+  const index = Number(match[1]);
+  const total = Number(match[2]);
+  return Number.isSafeInteger(total) && index <= total ? { index, total } : undefined;
+}
+
+interface CiLogCauseChecks {
+  cause: CiFrictionCause;
+  checks: string[];
+}
+
+function ciLogCauses(r: LedgerRecord, redByHead: ReadonlyMap<string, string[]>, flaky: ReadonlySet<string>): CiLogCauseChecks[] {
   const own = Array.isArray(r.ci_failures)
     ? (r.ci_failures as Array<{ check?: unknown; signature?: unknown }>).filter((f) => typeof f.check === "string")
     : [];
   const failures = own.length > 0
     ? own.map((f) => ({ check: f.check as string, signature: typeof f.signature === "string" ? f.signature : undefined }))
     : (typeof r.head_sha === "string" ? redByHead.get(r.head_sha) ?? [] : []).map((check) => ({ check, signature: undefined as string | undefined }));
-  if (failures.length === 0) return [{ kind: "check", name: "ci-log" }];
+  if (failures.length === 0) return [{ cause: { kind: "check", name: "ci-log" }, checks: [] }];
   // W1-T9056: an aggregator is red only because a producer was, so once a producer names its failure the
   // aggregator is dropped from the round's split rather than taking a share of it.
   const producerNamed = failures.some((f) => f.signature && !CI_AGGREGATOR_FAMILIES.has(ciCheckFamily(f.check)));
-  const names = new Set<string>();
+  const byName = new Map<string, string[]>();
   for (const { check, signature } of failures) {
     if (producerNamed && CI_AGGREGATOR_FAMILIES.has(ciCheckFamily(check))) continue;
     const flakySuffix = signature && flaky.has(signature) ? ":flaky" : "";
     // A failing test file is one cause whichever check it ran in; any other signature stays per-check.
-    names.add(signature && CI_TEST_FILE_SIGNATURE.test(signature)
+    const name = signature && CI_TEST_FILE_SIGNATURE.test(signature)
       ? `test:${signature}${flakySuffix}`
-      : `ci-log:${kebabSlug(ciCheckFamily(check), 40)}${signature ? `:${kebabSlug(signature, 60)}` : ""}${flakySuffix}`);
+      : `ci-log:${kebabSlug(ciCheckFamily(check), 40)}${signature ? `:${kebabSlug(signature, 60)}` : ""}${flakySuffix}`;
+    const checks = byName.get(name) ?? [];
+    checks.push(check);
+    byName.set(name, checks);
   }
-  return [...names].map((name) => ({ kind: "check" as const, name }));
+  return [...byName].map(([name, checks]) => ({ cause: { kind: "check", name }, checks }));
 }
 
 /** W1-T9056: checks red only because a producer check was — never a cause of their own when one names it. */
@@ -934,15 +1095,16 @@ function redChecksByHead(records: readonly LedgerRecord[]): Map<string, string[]
 }
 
 /** Retry evidence belongs to the exact PR head; an attempted retry alone proves no recovery. */
-function retryEvidenceByPrHead(records: readonly LedgerRecord[]): Map<string, { recovered: Set<string>; failedTitles: string[] }> {
-  const index = new Map<string, { recovered: Set<string>; failedTitles: string[] }>();
+function retryEvidenceByPrHead(records: readonly LedgerRecord[]) {
+  const index = new Map<string, { recovered: Set<string>; failedTitles: string[]; shards: Set<number> }>();
   for (const row of records) {
     if (row.step !== "test.flake_retry" || typeof row.head_sha !== "string" || !/^[a-f0-9]{40}$/i.test(row.head_sha) || !Array.isArray(row.pr_numbers)) continue;
     if (row.retry_outcome !== "recovered" && row.retry_outcome !== "also_failed") continue;
     for (const pr of row.pr_numbers as unknown[]) {
       if (typeof pr !== "number" || !Number.isSafeInteger(pr) || pr <= 0) continue;
       const key = `${pr}@${row.head_sha}`;
-      const evidence = index.get(key) ?? { recovered: new Set<string>(), failedTitles: [] };
+      const evidence = index.get(key) ?? { recovered: new Set<string>(), failedTitles: [], shards: new Set<number>() };
+      if (row.source === "selector-shadow" && typeof row.shard === "number") evidence.shards.add(row.shard);
       if (row.retry_outcome === "recovered" && typeof row.file === "string" && CI_TEST_FILE_SIGNATURE.test(row.file)) evidence.recovered.add(row.file);
       if (row.retry_outcome === "also_failed" && Array.isArray(row.titles)) {
         for (const title of row.titles as unknown[]) if (typeof title === "string" && title !== "" && !evidence.failedTitles.includes(title)) evidence.failedTitles.push(title);
@@ -953,13 +1115,35 @@ function retryEvidenceByPrHead(records: readonly LedgerRecord[]): Map<string, { 
   return index;
 }
 
+interface CiCoverageShardObservation {
+  index: number;
+  total: number;
+  retry: boolean;
+  cache: "WARM" | "COLD" | "MIXED" | "UNKNOWN";
+}
+
+function coverageShardObservations(checks: readonly string[], evidence: readonly CiFailureEvidence[], retriedShards?: ReadonlySet<number>): CiCoverageShardObservation[] {
+  const legs = new Map<string, CiCoverageShardObservation>();
+  for (const check of checks) {
+    const leg = ciCoverageShardLeg(check);
+    if (!leg) continue;
+    const excerpt = evidence.find((failure) => failure.check === check)?.excerpt ?? "";
+    const retry = retriedShards?.has(leg.index) === true || /^FLAKE-RETRY: retry ALSO failed — |^FLAKE-RETRY-RECOVERED: a flake, not a pass — /m.test(excerpt);
+    const warm = /^Cache restored from key: bash-3\.2-\S+/m.test(excerpt);
+    const cold = /^Cache not found for input keys: bash-3\.2-\S+/m.test(excerpt);
+    const cache = warm && cold ? "MIXED" : warm ? "WARM" : cold ? "COLD" : "UNKNOWN";
+    legs.set(`${leg.index}/${leg.total}`, { ...leg, retry, cache });
+  }
+  return [...legs.values()];
+}
+
 interface RoundBoundary {
   ts: string;
   detail?: string;
   round?: number;
   cause: CiFrictionCause;
   /** A round that repaired several red checks at once: its minutes split evenly across them. */
-  split?: CiFrictionCause[];
+  split?: CiLogCauseChecks[];
   /** The round's own worker minutes (`elapsed_ms`, W1-T1219), when the row carries them. */
   elapsed?: number;
   /** The pull request the round's head belongs to, for a run that logged no `pr.opened`. */
@@ -1053,20 +1237,23 @@ export function ciFrictionRoundsFromLedger(records: readonly LedgerRecord[]): Ci
       // A gap between two rows of a shared sweep run spans OTHER PRs' work, so it prices nothing.
       const minutes = boundary.elapsed ?? (runPr !== undefined ? minutesBetween(prevTs, boundary.ts) : undefined);
       if (pr !== undefined && minutes !== undefined) {
-        const causes = boundary.split ?? [boundary.cause];
+        const causes = boundary.split ?? [{ cause: boundary.cause, checks: [] }];
         const prUrl = urlByRun.get(runId) ?? boundary.prUrl;
         // A `test.flake_retry` row whose retry ALSO failed names the titles a round's own log may not have carried.
-        const titles = retriesByPrHead.get(`${pr}@${String(boundary.headSha)}`)?.failedTitles ?? [];
+        const retryEvidence = retriesByPrHead.get(`${pr}@${String(boundary.headSha)}`);
+        const titles = retryEvidence?.failedTitles ?? [];
         const evidence = boundary.evidence !== undefined && boundary.evidence.length > 0
           ? boundary.evidence
           : titles.length > 0 && boundary.cause.kind === "check" ? [{ check: "test.flake_retry", tests: titles.slice(0, CI_FAILURE_TESTS_CAP) }] : [];
-        for (const cause of causes) {
+        for (const { cause, checks } of causes) {
           const round: CiFrictionRound = { pr, cause, minutes: minutes / causes.length, at: boundary.ts, ...(boundary.detail ? { detail: boundary.detail } : {}),
             ...(evidence.length > 0 ? { evidence } : {}),
             // The link rides with the evidence it belongs to: a round that names nothing keeps the shape it always had.
             ...(evidence.length > 0 && prUrl !== undefined ? { prUrl } : {}) };
           // W1-T13525: the head only keys the diff read, so it is not enumerable: a round's compared and serialized shape stays as it was.
           if (boundary.headSha !== undefined) Object.defineProperty(round, "headSha", { value: boundary.headSha, enumerable: false });
+          const coverageShards = coverageShardObservations(checks, evidence, retryEvidence?.shards);
+          if (coverageShards.length > 0) Object.defineProperty(round, "coverageShards", { value: coverageShards });
           rounds.push(round);
         }
       }
@@ -1583,18 +1770,23 @@ export interface CiFrictionIssueComment {
   body: string;
 }
 
-/** The escalation issues the release step closes. Both calls THROW (or reject) on a failed read or write. */
+/** The escalation issues the release step updates. Calls throw (or reject) on a failed read or write. */
 export interface CiFrictionEscalationIssues {
+  /** The production gateway supplies lookup; older injected gateways retain their release behavior. */
+  findOpen?: (taskKey: string) => string | undefined | Promise<string | undefined>;
+  /** Comments are in thread order (ascending comment ID in GitHub's REST response). */
   listComments: (issueUrl: string) => CiFrictionIssueComment[] | Promise<CiFrictionIssueComment[]>;
+  comment?: (issueUrl: string, body: string) => void | Promise<void>;
   close: (issueUrl: string, comment: string) => void | Promise<void>;
 }
 
 /** A GitHub issue URL: owner, repository and number. */
 export const CI_FRICTION_ISSUE_URL_RE = /^https:\/\/github\.com\/([^/]+)\/([^/]+)\/issues\/(\d+)$/;
+const RELEASE_ACKNOWLEDGEMENT = "Acknowledged by the ci-friction gardener";
 /** The fleet's own comment text, written under whatever login the daemon's token holds. */
-export const CI_FRICTION_FLEET_COMMENT_RE = /^(?:Another escalation observed the same condition \(|Still open as of \S+ \(issue-revalidation garden, |Closed by the ci-friction gardener)/;
+export const CI_FRICTION_FLEET_COMMENT_RE = new RegExp(String.raw`^(?:Another escalation observed the same condition \(|Still open as of \S+ \(issue-revalidation garden, |Closed by the ci-friction gardener|${RELEASE_ACKNOWLEDGEMENT})`);
 
-/** The escalation issues over the awaited `gh` transport: comments read over REST, the close through the
+/** The escalation issues over the awaited `gh` transport: comments read over REST, writes through the
  *  escalation issue gateway ({@link ghIssueGatewayAsync}), the one audited write path. */
 export function ghCiFrictionEscalationIssues(exec: (args: string[]) => Promise<string> = (args) => ghTextAsync(args)): CiFrictionEscalationIssues {
   const parts = (url: string): RegExpExecArray => {
@@ -1603,11 +1795,24 @@ export function ghCiFrictionEscalationIssues(exec: (args: string[]) => Promise<s
     return m;
   };
   return {
+    findOpen: async (taskKey) => {
+      const route = hostEscalationDestination();
+      if (route.outcome !== "named") throw new Error(`escalation issue repository is unavailable: ${route.reason}`);
+      const open = parseLabelledIssuesRest(await exec(labelledIssuesRestArgs(route.repository, NEEDS_HUMAN_LABEL, "open")));
+      const issue = open.find((issue) => escalationTaskId(issue.body) === taskKey);
+      if (issue === undefined) return undefined;
+      parts(issue.url);
+      return issue.url;
+    },
     listComments: async (url) => {
       const [, owner, repo, n] = parts(url);
       const out = await exec(["api", `repos/${owner}/${repo}/issues/${n}/comments?per_page=100`, "--paginate", "--jq",
         ".[] | {authorLogin: .user.login, authorType: .user.type, authorAssociation: .author_association, createdAt: .created_at, body: .body} | @json"]);
       return out.split("\n").filter((line) => line.trim() !== "").map((line) => JSON.parse(line) as CiFrictionIssueComment);
+    },
+    comment: async (url, body) => {
+      const [, owner, repo] = parts(url);
+      await ghIssueGatewayAsync(owner!, repo!, { exec }).comment!(url, body);
     },
     close: async (url, comment) => {
       const [, owner, repo] = parts(url);
@@ -1616,19 +1821,34 @@ export function ghCiFrictionEscalationIssues(exec: (args: string[]) => Promise<s
   };
 }
 
-/** Whether a person (the owner or a collaborator, never a bot or the fleet's own text) wrote the newest
- *  comment that is not the fleet's. A person mid-conversation keeps the issue open. */
-export function operatorCommentIsNewest(comments: readonly CiFrictionIssueComment[]): boolean {
+/** The newest operator comment when it follows the fleet's newest comment. */
+function newestUnansweredOperatorComment(comments: readonly CiFrictionIssueComment[]): CiFrictionIssueComment | undefined {
   let person = -Infinity;
   let fleet = -Infinity;
-  for (const c of comments) {
+  let personIndex = -1;
+  let fleetIndex = -1;
+  for (const [index, c] of comments.entries()) {
     const at = Date.parse(c.createdAt);
     if (!Number.isFinite(at)) continue;
     const bot = c.authorType.toLowerCase() === "bot" || /\[bot\]$/i.test(c.authorLogin);
-    if (bot || CI_FRICTION_FLEET_COMMENT_RE.test(c.body.trimStart())) fleet = Math.max(fleet, at);
-    else if (["OWNER", "MEMBER", "COLLABORATOR"].includes(c.authorAssociation)) person = Math.max(person, at);
+    if (bot || CI_FRICTION_FLEET_COMMENT_RE.test(c.body.trimStart())) {
+      if (at >= fleet) {
+        fleet = at;
+        fleetIndex = index;
+      }
+    } else if (at >= person && ["OWNER", "MEMBER", "COLLABORATOR"].includes(c.authorAssociation)) {
+      person = at;
+      personIndex = index;
+    }
   }
-  return person > fleet;
+  // A reply can share its acknowledgement's timestamp. GitHub returns the two in comment ID order.
+  if (person > fleet || (person === fleet && personIndex > fleetIndex &&
+    comments[fleetIndex]?.body.trimStart().startsWith(RELEASE_ACKNOWLEDGEMENT))) return comments[personIndex];
+  return undefined;
+}
+
+export function operatorCommentIsNewest(comments: readonly CiFrictionIssueComment[]): boolean {
+  return newestUnansweredOperatorComment(comments) !== undefined;
 }
 
 /** One escalated cause the pass found due for release: its streak, price and the issue to close. */
@@ -1727,30 +1947,56 @@ export function releaseCiFrictionEscalations(input: {
 
 /**
  * Close each due escalation's issue and ledger `remedy_released`, which drops its origins from the escalated set on
- * the next pass. A person's newer comment, an unreadable thread or a failed close keeps it open (`remedy_release_kept`)
- * and the next pass tries again. Never rejects. Returns the causes released.
+ * the next pass. A person's newer comment gets acknowledged and holds the issue for this pass.
+ * An unreadable thread or a failed write keeps it open (`remedy_release_kept`) and the next pass tries again.
+ * Returns the causes released.
  */
 export async function closeCiFrictionReleases(due: readonly CiFrictionDueRelease[], issues: CiFrictionEscalationIssues,
   log: (step: string, extra?: Record<string, unknown>) => void, fresh?: () => Promise<unknown>): Promise<string[]> {
   const released: string[] = [];
   for (const d of due) {
-    if (d.issueUrl !== undefined) {
+    let issueUrl = d.issueUrl;
+    if (issueUrl === undefined && issues.findOpen) {
+      await fresh?.();
+      try {
+        issueUrl = await issues.findOpen(ciFrictionEscalationTaskKey(d.cause));
+      } catch (e) {
+        releaseKept(log, d, `looking up the escalation issue failed: ${String((e as Error)?.message ?? e)}`);
+        continue;
+      }
+    }
+    if (issueUrl !== undefined) {
       // W1-T14677: each issue's reads run on a token with time left, never the pass-start one.
       await fresh?.();
       let comments: CiFrictionIssueComment[];
       try {
-        comments = await issues.listComments(d.issueUrl);
+        comments = await issues.listComments(issueUrl);
       } catch (e) {
         // deliberate: an unread thread may hold a person's newer word, so the issue stays open this pass.
         releaseKept(log, d, `the issue's comments are unreadable: ${String((e as Error)?.message ?? e)}`);
         continue;
       }
-      if (operatorCommentIsNewest(comments)) {
-        releaseKept(log, d, "a person commented after the fleet's newest comment");
+      const operator = newestUnansweredOperatorComment(comments);
+      if (operator !== undefined) {
+        if (!issues.comment) {
+          releaseKept(log, d, "a person commented after the fleet's newest comment");
+          continue;
+        }
+        const firstLine = operator.body.split(/[\r\n]/, 1)[0];
+        try {
+          await issues.comment(issueUrl, `${RELEASE_ACKNOWLEDGEMENT}.\n\n> ${firstLine}\n\n` +
+            `The cause has decayed below the top ${LADDER_DEPTH}. This page releases at the next pass unless you reply again.`);
+        } catch (e) {
+          // The issue stays open so a later pass can read the thread and try again.
+          releaseKept(log, d, `acknowledging the person's comment failed: ${String((e as Error)?.message ?? e)}`);
+          continue;
+        }
+        log("ci-friction.remedy_release_acknowledged", { cause: d.cause, origins: d.origins, rank: d.rank,
+          minutes: d.minutes, below_since: d.since, issue_url: issueUrl, citation: d.citation });
         continue;
       }
       try {
-        await issues.close(d.issueUrl, `Closed by the ci-friction gardener (W1-T13219): ${d.citation} The escalation's price has decayed, so the gardener ` +
+        await issues.close(issueUrl, `Closed by the ci-friction gardener (W1-T13219): ${d.citation} The escalation's price has decayed, so the gardener ` +
           `releases it; if the cause climbs back into the top ${LADDER_DEPTH}, it is drafted or escalated again like a new cause.`);
       } catch (e) {
         // deliberate: a failed close leaves the origin escalated, so the next pass tries again.
@@ -1759,7 +2005,8 @@ export async function closeCiFrictionReleases(due: readonly CiFrictionDueRelease
       }
     }
     log("ci-friction.remedy_released", { cause: d.cause, origins: d.origins, rank: d.rank, minutes: d.minutes, below_since: d.since,
-      issue_url: d.issueUrl ?? null, citation: d.citation, ...(d.issueUrl === undefined ? { reason: "no escalation row recorded an issue URL; nothing to close" } : {}) });
+      issue_url: issueUrl ?? null, citation: d.citation, ...(issueUrl === undefined ? { reason: issues.findOpen
+        ? "looked up the escalation task key; no open issue found" : "no escalation row recorded an issue URL; nothing to close" } : {}) });
     released.push(d.cause);
   }
   return released;
@@ -2003,6 +2250,7 @@ export interface CiFrictionCauseLine {
 
 export interface CiFrictionInventory {
   priced: CiFrictionCausePrice[];
+  coverageShards?: CiCoverageShardBreakdown[];
   preventionSources?: { registrations: PreventionSourceRegistration[]; unavailable: number };
   /** The cause this pass would act on, if any. */
   next?: { price: CiFrictionCausePrice; origin: string; rung: number; decision: CiFrictionGardenAction["decision"] };
@@ -2235,6 +2483,8 @@ function draftCandidates(inv: CiFrictionInventory): CiFrictionGardenAction[] {
   ];
 }
 
+const ciFrictionEscalationTaskKey = (key: string): string => `ci-friction-${kebabSlug(key, 60)}`;
+
 /** The escalation a cause gets when the ladder runs out or its owner cannot be found. */
 export function ciFrictionEscalation(action: CiFrictionGardenAction): Escalation {
   const key = ciFrictionCauseKey(action.price.cause);
@@ -2242,7 +2492,7 @@ export function ciFrictionEscalation(action: CiFrictionGardenAction): Escalation
   const prior = action.decision.prior;
   return {
     class: "BLOCKED",
-    taskId: `ci-friction-${kebabSlug(key, 60)}`,
+    taskId: ciFrictionEscalationTaskKey(key),
     summary: `CI friction: ${key} keeps costing fix rounds and the gardener cannot remedy it alone`,
     detail: [
       `${key} cost ${action.price.minutes} PR minute(s) across ${action.price.rounds} round(s) on ${action.price.prs} pull request(s) (seven-day half-life).`,
@@ -2295,7 +2545,9 @@ export function ciFrictionGardenSpec(deps: GardenerDeps, sources: CiFrictionGard
       gates: unnamedGates.slice(0, 8), gate_count: unnamedGates.length });
     const rounds = [...ledgerRounds, ...ciFrictionHandFixRounds(hand?.fixes ?? [], ledgerRounds,
       priceCiFrictionCauses(ledgerRounds, gateFireRates, clock.now()), ownerSearch, gateFireRates)];
-    const priced = priceCiFrictionCauses(rounds, gateFireRates, clock.now());
+    const pricingNow = clock.now();
+    const priced = priceCiFrictionCauses(rounds, gateFireRates, pricingNow);
+    const coverageShards = ciCoverageShardBreakdown(priced, rounds, gateFireRates, pricingNow);
     // W1-T13219: the release decision is read here; its issue I/O runs on the awaited transport. W1-T14624: inventoryAsync waits for it.
     const due = timed("release_decisions", () => releaseCiFrictionEscalations({ records, priced, nowMs: clock.now(), log: deps.log })
       .due.filter((d) => !releasesInFlight.has(d.cause)));
@@ -2324,7 +2576,7 @@ export function ciFrictionGardenSpec(deps: GardenerDeps, sources: CiFrictionGard
     if (workflowGaps.length > 0) deps.log("ci-friction.workflow_ownership_unresolved", { gaps: workflowGaps });
     const registrations = plan.tasks.flatMap((task) => task.preventionSource && !("state" in task.preventionSource) ? [task.preventionSource] : []).slice(0, 32);
     const preventionSources = { registrations, unavailable: plan.tasks.length - registrations.length };
-    return { priced, rounds, ladder, preventionSources, ...(workflowGaps.length > 0 ? { workflowGaps } : {}), ...(hand ? { handFixState: { state: hand.state, count: hand.fixes.length } } : {}), ...(next ? { next, untracked: next.price } : {}), ...(plan.degraded ? { degraded: plan.degraded } : {}) };
+    return { priced, rounds, ladder, preventionSources, ...(coverageShards.length > 0 ? { coverageShards } : {}), ...(workflowGaps.length > 0 ? { workflowGaps } : {}), ...(hand ? { handFixState: { state: hand.state, count: hand.fixes.length } } : {}), ...(next ? { next, untracked: next.price } : {}), ...(plan.degraded ? { degraded: plan.degraded } : {}) };
   }
   const spec: GardenSpec<CiFrictionGardenClass, CiFrictionInventory, CiFrictionGardenAction, GardenCheckout> = {
     name: "ci-friction",
@@ -2365,7 +2617,13 @@ export function ciFrictionGardenSpec(deps: GardenerDeps, sources: CiFrictionGard
     // The ladder decides whether work remains — never a recorded fingerprint alone, which a pass that
     // drew no action or failed to land could have left behind.
     unfinished: (inv) => inv.next !== undefined,
-    fingerprint: (inv) => `${inv.priced.map((p) => `${ciFrictionCauseKey(p.cause)}:${p.minutes}`).join(",")}|${inv.next ? inv.next.origin : ""}`,
+    fingerprint: (inv) => {
+      const prices = inv.priced.map((p) => `${ciFrictionCauseKey(p.cause)}:${p.minutes}`).join(",");
+      // A change inside a priced family can leave its total unchanged and still warrant a fresh scorecard.
+      const shards = inv.coverageShards?.map(({ cause, legs }) => ({ cause, legs }));
+      const shardStamp = shards ? `|${createHash("sha256").update(JSON.stringify(shards)).digest("hex")}` : "";
+      return `${prices}|${inv.next?.origin ?? ""}${shardStamp}`;
+    },
     candidates: (inv) => draftCandidates(inv),
     scorecard: (inv, plan) => {
       const startedAt = clock.now();
@@ -2385,6 +2643,7 @@ export function ciFrictionGardenSpec(deps: GardenerDeps, sources: CiFrictionGard
         ladder: inv.ladder,
         hand_fixes: inv.handFixState ?? { state: "unmeasured", count: null },
         priced: inv.priced,
+        ...(inv.coverageShards ? { coverage_shards: inv.coverageShards } : {}),
         ...(inv.workflowGaps ? { workflow_ownership_unresolved: inv.workflowGaps } : {}),
         ...(inv.degraded ? { degraded: inv.degraded } : {}),
       };

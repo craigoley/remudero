@@ -1016,6 +1016,32 @@ export async function refreshFeedbackFromMain(
   for (const r of triageFeedbackRoots(root)) await refreshOneFeedbackRoot(r, log, git);
 }
 
+/** W1-T17580: the refspec a would-be fire fetches into each feedback root's tracking ref. */
+export const FEEDBACK_MAIN_FETCH_ARGS = ["fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "origin", "+refs/heads/main:refs/remotes/origin/main"] as const;
+
+/**
+ * W1-T17580: fetch each feedback root's main, then refresh its view, so a would-be fire reads every outcome that has
+ * landed. Called once per would-be fire, never per tick. A root whose fetch fails keeps the view it had (the read
+ * before this task) and writes `auto_triage.main_fetch_failed` naming the root and why.
+ */
+export async function fetchFeedbackMains(
+  root: string,
+  log?: (step: string, extra: Record<string, unknown>) => void,
+  git: MainFeedbackGit = hostWorktreeGitAsync,
+): Promise<void> {
+  for (const r of triageFeedbackRoots(root)) {
+    if (gitDirsOf(r) === undefined) continue;
+    try {
+      await git(r, FEEDBACK_MAIN_FETCH_ARGS, { timeout: 60_000 });
+    } catch (error) {
+      if (error === null || typeof error !== "object" || !("status" in error || "code" in error)) throw error;
+      log?.("auto_triage.main_fetch_failed", { root: r, reason: String(error instanceof Error ? error.message : error).split("\n")[0] });
+      continue;
+    }
+    await refreshOneFeedbackRoot(r, log, git);
+  }
+}
+
 async function refreshOneFeedbackRoot(
   root: string,
   log: ((step: string, extra: Record<string, unknown>) => void) | undefined,
@@ -1168,6 +1194,38 @@ export function feedbackStatusOnMain(root: string, feedbackId: string): string |
  *  {@link feedbackEntriesOldestFirst}'s one read; see {@link oldestFeedbackAgeMs} for the age half. */
 export function newFeedbackIdsOldestFirst(root: string, admission?: FeedbackAdmissionContext): string[] {
   return feedbackEntriesOldestFirst(root, admission).map((e) => e.id);
+}
+
+/**
+ * The classes auto-triage takes feedback in, first to last. An id matching no machine filer's prefix is an
+ * operator's (`fb-*`, `host-*`, ...), so an unrecognised capture is never demoted.
+ *
+ * OBSERVED 2026-12-20 (remudero-ops origin/main): 750 of 791 ops records at status: new, 552 of them
+ * `review-follow-up-*` (W1-T15491, ~30/day since 12-13) in one oldest-first queue drained ~17-19/day, so the
+ * serve CPU incident filed 12-19 sat ~697th. Accept rates on main: operator `fb-*` 157 of 309, `incident-*` 5 of 430.
+ */
+export const FEEDBACK_CLASS_ORDER = ["operator", "evidence", "incident", "review-follow-up"] as const;
+export type FeedbackClass = (typeof FEEDBACK_CLASS_ORDER)[number];
+
+export function feedbackClassOf(id: string): FeedbackClass {
+  if (id.startsWith("review-follow-up-")) return "review-follow-up";
+  if (id.startsWith("incident-")) return "incident";
+  if (id.startsWith("evidence-")) return "evidence";
+  return "operator";
+}
+
+/** Reorders, never admits or drops: class first ({@link FEEDBACK_CLASS_ORDER}), the given order within a class. */
+export function orderFeedbackByClass(candidates: readonly string[]): string[] {
+  const rank = (id: string): number => FEEDBACK_CLASS_ORDER.indexOf(feedbackClassOf(id));
+  return candidates.map((id, at) => ({ id, at, rank: rank(id) }))
+    .sort((a, b) => a.rank - b.rank || a.at - b.at).map((e) => e.id);
+}
+
+/** How many candidates wait in each class, in class order: `operator=2 evidence=0 incident=9 review-follow-up=40`. */
+export function feedbackWaitingByClass(candidates: readonly string[]): string {
+  const counts = new Map<FeedbackClass, number>(FEEDBACK_CLASS_ORDER.map((c) => [c, 0]));
+  for (const id of candidates) counts.set(feedbackClassOf(id), counts.get(feedbackClassOf(id))! + 1);
+  return FEEDBACK_CLASS_ORDER.map((c) => `${c}=${counts.get(c)}`).join(" ");
 }
 
 /**
