@@ -58,6 +58,7 @@ const INVARIANT_DESIGN = "INVARIANT a-valid-input-parses-as-before: every non-em
 const INVARIANT_CLAIM = [
   '    - claim: "invariant:a-valid-input-parses-as-before — every non-empty input parses as before"',
   '      proof: "unit test: parseTasksFromYaml parses a non-empty input to the same tasks"',
+  "      kind: guard", // W1-T14817: an unguarded unit-test invariant is refused at filing
 ];
 const NO_INVARIANTS_DESIGN = "NO-INVARIANTS: only a new guard on the empty input is added; no prior behaviour changes.";
 
@@ -109,10 +110,11 @@ test("W1-T14310 criterion 2: the inbox self-lint and the preflight's changed-tas
     "implement, no declaration": fragment(),
     "implement, INVARIANT with its claim": fragment({ design: INVARIANT_DESIGN, extraClaims: INVARIANT_CLAIM }),
     "implement, INVARIANT without its claim": fragment({ design: INVARIANT_DESIGN }),
+    "implement, INVARIANT proved by a unit test with no guard": fragment({ design: INVARIANT_DESIGN, extraClaims: INVARIANT_CLAIM.slice(0, 2) }),
     "implement, NO-INVARIANTS": fragment({ design: NO_INVARIANTS_DESIGN }),
     "recon, no declaration": fragment({ type: "recon" }),
   };
-  assert.equal(Object.keys(census).length, 6, "the census must not shrink to nothing");
+  assert.equal(Object.keys(census).length, 7, "the census must not shrink to nothing");
   let blocked = 0;
   for (const [name, yaml] of Object.entries(census)) {
     const preflight = preflightChecks(yaml);
@@ -121,7 +123,7 @@ test("W1-T14310 criterion 2: the inbox self-lint and the preflight's changed-tas
       preflight, `readiness lint disagrees with the preflight on: ${name}`);
     if (preflight.length > 0) blocked++;
   }
-  assert.equal(blocked, 2, "exactly the undeclared and the unmapped implement drafts block");
+  assert.equal(blocked, 3, "exactly the undeclared, the unmapped and the unguarded implement drafts block");
 });
 
 test("W1-T14310 criterion 3: the worked example declares an invariant, maps its claim, and lints clean as a changed task", () => {

@@ -5,7 +5,7 @@
  * subscription selection remains the separate, reset-aware decision in worker.ts. An unreadable
  * advisory source never invents health and never stops the only configured Claude subscription.
  */
-import { claudeModelDisplayName, type CapabilityLadder } from "./mounts.js";
+import { claudeCandidatesFrom, claudeModelDisplayName, type CapabilityLadder } from "./mounts.js";
 
 export const CLAUDE_STATUS_URL = "https://status.claude.com/api/v2/incidents/unresolved.json";
 /** BACKSTOP (W1-T1266): the unresolved-incidents payload is ordinarily a few KiB; this caps a
@@ -242,9 +242,7 @@ export function resolveClaudeModelHealth(
   if (reading.source === "unknown") {
     return { ...base, routedModel: requestedModel, eligible: true, state: "unknown" };
   }
-  const candidates = capabilities.claudeCandidates?.[capability] ?? [];
-  const exactIndex = candidates.indexOf(requested);
-  const eligibleCandidates = candidates.slice(exactIndex >= 0 ? exactIndex : 0);
+  const eligibleCandidates = claudeCandidatesFrom(requested, capabilities);
   const degraded = new Set(reading.degradedModels);
   const routedModel = eligibleCandidates.find((model) => !degraded.has(model));
   if (!routedModel) {
