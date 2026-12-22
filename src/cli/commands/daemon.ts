@@ -1673,6 +1673,8 @@ export async function daemonCommand(
     reviewCommand?: DaemonCommandHost["reviewCommand"];
     /** Lets a test read the options, and so the review request, the landing sweep is handed (W1-T17088). */
     feedbackLandingSweepRungs?: typeof feedbackLandingSweepRungs;
+    /** W1-T17931 test seam: the sha of the code this daemon loaded; absent reads this module's checkout at start. */
+    loadedCodeSha?: string;
     /** Lets tests observe immutable reviewer-code provenance in both sweep builders. */
     buildSweepHook?: DaemonSweepHookBuilder;
     buildSweepLightHook?: DaemonSweepLightHookBuilder;
@@ -1889,7 +1891,7 @@ export async function daemonCommand(
   // Pin the loaded review code SHA for this process (W1-T3581). The checkout may advance while it runs.
   // Resolve relative to this module after the move from src/run-task.ts (W1-T9333).
   const daemonModuleRepoDir = dirname(dirname(dirname(dirname(fileURLToPath(import.meta.url)))));
-  const daemonLoadedCodeSha = (() => {
+  const daemonLoadedCodeSha = deps.loadedCodeSha ?? (() => {
     try {
       return execFileSync("git", ["-C", daemonModuleRepoDir, "rev-parse", "HEAD"], {
         encoding: "utf8",
@@ -2609,7 +2611,7 @@ export async function daemonCommand(
   const requestLandingReview: LandingReviewRequest = makeLandingReviewRequest(
     log,
     (prArg: string, rest: string[], opts: Record<string, unknown>) =>
-      decideReviewPath(() => checkReviewerCodeFreshnessAsync(effectiveRepoRoot, process.env),
+      decideReviewPath(() => checkReviewerCodeFreshnessAsync(effectiveRepoRoot, process.env, { loadedCodeSha: daemonLoadedCodeSha ?? null }),
         (reviewStartFreshness) => (deps.reviewCommand ?? reviewCommand)(prArg, rest, { ...opts, reviewStartFreshness }),
         async (stale) => {
           const key = `${prArg}@${stale.originMainSha}`;
