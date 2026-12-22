@@ -52,14 +52,14 @@ function withExpedited<T>(start: () => T): T {
   }, start)();
 }
 
-/** A pass at a review width of one, whose reviews each run until `finish`; `one` ends only the first. */
-function start(prs: OpenPrView[], pass: "light" | "full", ledger: Row[]) {
+/** A pass at a review width of `width`, whose reviews each run until `finish`; `one` ends only the first. */
+function start(prs: OpenPrView[], pass: "light" | "full", ledger: Row[], width = 1) {
   const started: number[] = [];
   const holds: Array<() => void> = [];
   let finishing = false;
   const deps: SweepDeps = {
     ledgerPath: "/unused/carried-pass.ndjson", runId: "carried-pass", now: () => NOW, readLedger: () => ledger, appendLine: () => {},
-    readActiveWorkerCount: () => 0, selectAdaptiveReviewWidth: () => 1,
+    readActiveWorkerCount: () => 0, selectAdaptiveReviewWidth: () => width,
     arm: () => assert.fail("unexpected arm"), close: () => assert.fail("unexpected close"),
     dispatchFix: () => assert.fail("unexpected fix"), escalate: () => assert.fail("unexpected escalation"),
     postReview: async (candidate) => {
@@ -124,6 +124,22 @@ test("W1-T17848 criterion 3: invariant:first-reviews-keep-their-order — heads 
   for (const pass of PASSES) {
     assert.equal(await firstReviewed([younger, older, expedited], pass, PASS), expedited.prNumber, `${pass} pass: the expedited head first`);
     assert.equal(await firstReviewed([younger, older], pass, PASS), older.prNumber, `${pass} pass: then the longest wait`);
+
+    // At a width of two the expedite share is one review. The re-check of an expedited head leaves it to the full reviews.
+    const carried = pr(23170, 5, { ...judged, taskId: expedited.taskId });
+    const fresh = pr(expedited.prNumber, 10);
+    const ordinary = pr(23150, 60);
+    const run = start([ordinary, fresh, carried], pass, [verdict(carried.prNumber, "success", { task_id: carried.taskId })], 2);
+    try {
+      await run.until(2);
+      assert.deepEqual(run.started, [carried.prNumber, fresh.prNumber], `${pass} pass: the expedited full review keeps its place`);
+      // The slot the ordinary review would take next is freed by the re-check, while the expedited full review still runs.
+      run.one();
+      await run.until(3);
+      assert.deepEqual(run.started, [carried.prNumber, fresh.prNumber, ordinary.prNumber], `${pass} pass: then the ordinary one`);
+    } finally {
+      await run.finish();
+    }
   }
 });
 
