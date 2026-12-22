@@ -178,6 +178,12 @@ const SEED_ROWS: readonly SeedRow[] = [
     outcomes: ["pid-dead", "pid-reused"],
   },
   {
+    step: "host_cleanup.disk_relief",
+    meaning: "A watched host disk was at least 80% used, so scripts/disk-relief.mjs ran each store's own cleanup on it until the disk was below 75% or the steps ended. The row gives the bytes each step freed, any step that failed, and whether every short disk was relieved.",
+    writer: ["scripts/disk-relief.mjs main"],
+    outcomes: ["relieved", "still-short"],
+  },
+  {
     step: "daemon.inflight_host_lock_silent",
     meaning: "The daemon found an inflight lock that a host process wrote, whose run wrote no ledger row for longer than the longest closed quiet gap in the ledger window. The daemon cannot test a host pid from its container, so it only reports: the lock stays in place. One row per bound of silence, not per poll.",
     writer: ["reportSilentHostLocks"],
