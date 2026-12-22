@@ -884,7 +884,7 @@ export async function unclassifiedHoldRecorded(ledgerPath: string | undefined, h
 
 /** W1-T16994: the {@link armIfVerdictPermitsAsync} context of one reviewed head, the same for a fresh verdict and a replayed one.
  *  The arm itself reads this head's `review.posted` row, refuses a capped or non-success verdict, and re-reads the live head. */
-function reviewedHeadArmContext({ owner, repo, runId, reviewAttemptId, ...head }: {
+export function reviewedHeadArmContext({ owner, repo, runId, reviewAttemptId, ...head }: {
   owner: string; repo: string; prUrl: string; taskId: string; headSha: string; ledgerPath: string; headRefName?: string;
   log: (step: string, extra?: Record<string, unknown>) => void; runId: string; reviewAttemptId?: string; repoMode?: "shadow" | "live";
 }): Parameters<typeof armIfVerdictPermitsAsync>[1] {
@@ -2586,11 +2586,13 @@ export async function runReview(host: ReviewCommandHost, args: {
   let reviewerServedModelReason: string | undefined;
   const attemptReviewer = recorded === undefined && args.spawnReviewer !== false && reviewerSpawnMount !== undefined &&
     criteria.length > 0 && !planOnlySkip;
-  const hostedCiFilePassed = await reviewHostedCiFileEvidence({ owner, repo, headSha, criteria,
+  // W1-T17819: every later decision fold shares the one read, and a review whose proofs all pass never starts it.
+  let hostedCiFiles: ReturnType<typeof reviewHostedCiFileEvidence> | undefined;
+  const readHostedCiFiles = () => hostedCiFiles ??= reviewHostedCiFileEvidence({ owner, repo, headSha, criteria,
     headCheckoutDir: args.headCheckoutDir, log });
   const proofEvidence: Parameters<typeof preparedDecision.judge>[0] = {
     signal,
-    hostedCiFilePassed,
+    readHostedCiFiles,
     diff,
     report,
     headRefName: args.headRefName,
