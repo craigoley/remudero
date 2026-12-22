@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { cpSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -132,6 +133,8 @@ async function runScenario(t: TestContext, { workers, open, leaky, containmentRa
     args.assertProviderProven(asked);
     started += 1;
     events.push(`worker ${asked}`);
+    // The implement worker pushes its own branch, so no run here pays for the harness's push gates.
+    if (started === 2) execFileSync("git", ["-C", args.cwd, "push", "--quiet", "origin", "HEAD"]);
     return { ...RESULT, text: started === 1 ? "RECON REPORT\nOBSERVED: -\nINFERRED: -\nCOULDN'T-VERIFY: -\n" : `REPORT\nPR_URL: ${PR_URL}\n` };
   };
   try {
@@ -162,6 +165,23 @@ test("workers that stay on the proven provider cost no second proof", async (t) 
   assert.ok(events.filter((event) => event === "worker claude").length >= 2, events.join(", "));
 });
 
+/**
+ * The refused provider's first worker comes after the pull request opened. A failed review starts a fix worker, whose
+ * error reaches the run; a passed one starts the risk judge, which reads any error as "no judgment" and lets the merge go on.
+ */
+async function refusedAfterOpening(t: TestContext, half: Pick<Scenario, "open" | "leaky">, verdict: string, guard: string) {
+  for (const review of ["failure", "success"] as const) {
+    const opened = await runScenario(t, { workers: ["claude", "claude", "codex"], review, ...half });
+    const label = `${guard}, review ${review}`;
+    assert.equal(opened.ledger.filter((row) => row.step === "pr.opened").length, 1, label);
+    assert.deepEqual([opened.result.verdict, opened.result.prUrl], [verdict, PR_URL], label);
+    assert.deepEqual(opened.events.filter((event) => event.startsWith("worker")), ["worker claude", "worker claude"], label);
+    assert.deepEqual(opened.ledger.filter((row) => row.step === "verdict").map((row) => [row.verdict, row.guard, row.pr_url]),
+      [[verdict, guard, PR_URL]], `${label}: one terminal row, naming the open pull request`);
+    assert.ok(!opened.ledger.some((row) => row.step === "automerge.armed"), `${label}: nothing is armed`);
+  }
+}
+
 test("a provider whose sandbox lets the write land starts no worker and ends the run as blocked containment", async (t) => {
   const { result, events, ledger } = await runScenario(t, { workers: ["codex"], open: "codex" });
   assert.equal(result.verdict, "blocked_containment");
@@ -174,27 +194,15 @@ test("a provider whose sandbox lets the write land starts no worker and ends the
   assert.equal(later.result.verdict, "blocked_containment");
   assert.deepEqual(later.events.filter((event) => event.startsWith("worker")), ["worker claude"]);
 
-  const leaked = await runScenario(t, { workers: ["claude", "codex"], leaky: "codex" });
-  assert.equal(leaked.result.verdict, "blocked_isolation", "the other half refuses with the preflight's own verdict");
-  assert.deepEqual(leaked.events.filter((event) => event.startsWith("worker")), ["worker claude"]);
-  assert.equal(leaked.ledger.filter((row) => row.step === "verdict").length, 1);
+  await refusedAfterOpening(t, { open: "codex" }, "blocked_containment", "containment");
+});
 
-  // The refused provider's first worker may come after the pull request opened. A failed review starts a fix worker, whose
-  // error reaches the run; a passed one starts the risk judge, which reads any error as "no judgment" and lets the merge go on.
-  for (const review of ["failure", "success"] as const) {
-    for (const [half, verdict, guard] of [
-      [{ open: "codex" }, "blocked_containment", "containment"], [{ leaky: "codex" }, "blocked_isolation", "isolation"],
-    ] as const) {
-      const opened = await runScenario(t, { workers: ["claude", "claude", "codex"], review, ...half });
-      const label = `${guard}, review ${review}`;
-      assert.equal(opened.ledger.filter((row) => row.step === "pr.opened").length, 1, label);
-      assert.deepEqual([opened.result.verdict, opened.result.prUrl], [verdict, PR_URL], label);
-      assert.deepEqual(opened.events.filter((event) => event.startsWith("worker")), ["worker claude", "worker claude"], label);
-      assert.deepEqual(opened.ledger.filter((row) => row.step === "verdict").map((row) => [row.verdict, row.guard, row.pr_url]),
-        [[verdict, guard, PR_URL]], `${label}: one terminal row, naming the open pull request`);
-      assert.ok(!opened.ledger.some((row) => row.step === "automerge.armed"), `${label}: nothing is armed`);
-    }
-  }
+test("a provider whose worker inherits the operator's shell ends the run as blocked isolation", async (t) => {
+  const { result, events, ledger } = await runScenario(t, { workers: ["claude", "codex"], leaky: "codex" });
+  assert.equal(result.verdict, "blocked_isolation", "the other half refuses with the preflight's own verdict");
+  assert.deepEqual(events.filter((event) => event.startsWith("worker")), ["worker claude"]);
+  assert.equal(ledger.filter((row) => row.step === "verdict").length, 1);
+  await refusedAfterOpening(t, { leaky: "codex" }, "blocked_isolation", "isolation");
 });
 
 test("a refusal a helper has swallowed still stops the run and every later worker", async () => {
