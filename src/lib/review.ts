@@ -15156,7 +15156,7 @@ export interface PostReviewStatusGuardedOpts {
 }
 
 type ReviewerCodeFreshness =
-  | { status: "fresh"; codeSha: string; originMainSha: string; advance: "none" | "immaterial" }
+  | { status: "fresh"; codeSha: string; originMainSha: string; advance: "none" | "immaterial" | "kept-pass" }
   | { status: "stale"; codeSha: string; originMainSha: string; changedPaths?: string[]; diffUnreadable?: string }
   | { status: "unreadable"; reason: string; hostGap?: "cwd-missing" };
 
