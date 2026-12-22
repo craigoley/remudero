@@ -67,7 +67,9 @@ test("W1-T18003 criterion 2: the withheld-verdict ladder reads the same eligible
   for (const eligible of [["claude", "codex"], ["claude"], []]) {
     const { result } = await call(t, eligible);
     const identity = { step: "review.reviewer", run_id: "second" };
-    const now = reviewWithheldLadder(pr, [...withheld, { ...identity, ...workerLedgerFields(result) }]);
+    const row: Row = { ...identity, ...workerLedgerFields(result) };
+    assert.equal(row.execution_evidence, undefined, "the new row leaves the ladder only the short list to read");
+    const now = reviewWithheldLadder(pr, [...withheld, row]);
     assert.deepEqual(now, reviewWithheldLadder(pr, [...withheld, { ...identity, execution_evidence: result.executionEvidence }]));
     ladders.push(now);
   }
