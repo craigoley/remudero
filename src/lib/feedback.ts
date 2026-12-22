@@ -582,7 +582,7 @@ function opsFeedbackEntry(opsRoot: string, id: string): { path: string; text: st
 }
 
 /** W1-T14617: whether any feedback root holds entry `id`: the public file, or the destination by the ops-main rule. */
-function feedbackHeld(root: string, id: string): boolean {
+export function feedbackHeld(root: string, id: string): boolean {
   const [publicRoot, opsRoot] = hostFeedbackRoots(root);
   return existsSync(feedbackEntryPath(publicRoot!, id)) || (opsRoot !== undefined && opsFeedbackEntry(opsRoot, id) !== undefined);
 }
@@ -1176,6 +1176,29 @@ export function readFeedbackEntry(root: string, id: string): FeedbackEntry {
   if (held.length === 0) throw new FeedbackError(`no feedback entry "${id}" (looked in ${looked.join(" and ")})`);
   if (held.length === 2) assertOneFeedbackCopy(id, held[0]!, held[1]!);
   return feedbackEntryFrom(parseYaml(held[0]!.text), id);
+}
+
+/** W1-T17896: the entries a reply answers, nearest first, and the first id no root holds. */
+export interface FeedbackReplyChain {
+  ancestors: FeedbackEntry[];
+  /** The `reply_to` id that neither root holds; the chain ends there. */
+  missing?: string;
+}
+
+/** W1-T17896: follow `reply_to` from `entry` to the item that opened the exchange, reading each id from the root that
+ *  holds it. An id met twice ends the walk. A held entry that cannot be read throws, as {@link readFeedbackEntry} does. */
+export function readFeedbackReplyChain(root: string, entry: Pick<FeedbackEntry, "id" | "reply_to">): FeedbackReplyChain {
+  const ancestors: FeedbackEntry[] = [];
+  const seen = new Set([entry.id]);
+  let next = entry.reply_to;
+  while (typeof next === "string" && next !== "" && !seen.has(next)) {
+    if (!feedbackHeld(root, next)) return { ancestors, missing: next };
+    seen.add(next);
+    const ancestor = readFeedbackEntry(root, next);
+    ancestors.push(ancestor);
+    next = ancestor.reply_to;
+  }
+  return { ancestors };
 }
 
 /** W1-T13334: the text and the parse of each feedback file, by directory and file name, kept while the file's stat
