@@ -784,6 +784,7 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   // W1-T8676: pendingWorkerBoundaryHandoffs (daemon.ts) re-pends the receipt a worker-error verdict consumed from
   // this row; rotated away while that receipt stayed, the receipt would read consumed again.
   "implement.checkpoint_kept",
+  "implement.refused_head_kept", // refusedBuildToReopen (refused-build-head.ts): the finished branch a corrected record reopens.
   // W1-T8676: independentFailureLatch (status.ts) reads it as the release's receipt; rotated away, it is re-written.
   "dispatch.independent_block_released",
   // W1-T2910: `status.ts`'s projection reads this row to derive an independent-failure block and

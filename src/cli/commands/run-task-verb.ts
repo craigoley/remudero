@@ -86,6 +86,7 @@ import { readLedgerUnionRecordsSync } from "../../lib/ledger-union.js";
 import { assertRunnable, loadPlan, parseTasksFromYaml, selectTask, type AcceptanceCriterion, type LedgerEvidenceSpec, type TaskRisk, type Plan, type Task, taskRecordPath } from "../../lib/plan.js";
 import { GENERIC_EXIT_CODE, RmdError } from "../../lib/errors.js";
 import { assertLintClean, lintTask, TaskLintError } from "../../lib/task-linter.js";
+import { REFUSED_HEAD_KEPT_STEP, refusedBuildToReopen, refusedHeadKeptRow } from "../../lib/refused-build-head.js";
 import { readPriorRefusal, preDispatchContractRevision, writePriorRefusal, repairRefusedTask, type RefusalViolation } from "../../lib/dispatch-repair.js";
 import { loadMounts, mountsPath, resolveMount, resolveMountForClass, type Mount } from "../../lib/mounts.js";
 import { loadMountHeadroomCells, resolveMountExplorationDispatch as exploreMount } from "../../lib/mount-exploration.js";
@@ -5368,6 +5369,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
   let restoredCheckpoint: WorkerBoundaryCheckpoint | undefined;
   /** W1-T10752: main's merge into the restored checkpoint, open in the worktree; its paths gate the pre-open check. */
   let restoredReconcile: { mainSha: string; paths: string[] } | undefined;
+  let reopenedRefusedBuild = false;
   let reconcilePrompt = "";
   /** W1-T10752: the install-input hash `node_modules` was last provisioned for. Set once the worktree exists. */
   let provisionedInstallHash: string | undefined;
@@ -5978,14 +5980,20 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
   const claimLease = holdDispatchClaim(task.id, claimReserver, claimAnchor, { log });
   try {
     provisionedInstallHash = hashInstallInputs(worktreePath);
-    const checkpoint = pendingWorkerBoundaryHandoffs(readLedgerRawLines(ledgerPath)).get(taskId);
+    const ledgerRows = readLedgerRawLines(ledgerPath);
+    const handoff = pendingWorkerBoundaryHandoffs(ledgerRows).get(taskId);
+    // A finished build refused at open is re-checked, not rebuilt, once its record's proofs are corrected.
+    const refusedBuild = handoff ? undefined : refusedBuildToReopen(ledgerRows, taskId, task);
+    const checkpoint = handoff ?? refusedBuild;
     if (checkpoint) {
       try {
         const restored = await restoreBoundaryCheckpoint(checkpoint, taskId, (args) => hostWorktreeGitAsync(worktreePath, args), log);
         if (!(restored.base === "main" && restored.dropped)) {
-          restoredCheckpoint = checkpoint;
+          // An open merge conflict needs a worker, so a refused build restored onto one is not ready to open.
+          restoredCheckpoint = refusedBuild && restored.reconciled ? { branch: checkpoint.branch, headSha: checkpoint.headSha } : checkpoint;
+          reopenedRefusedBuild = refusedBuild !== undefined;
           log("implement.checkpoint_restored", { source_branch: checkpoint.branch, source_head_sha: checkpoint.headSha, branch,
-            base: restored.base, restored_head_sha: restored.headSha,
+            base: restored.base, restored_head_sha: restored.headSha, ...(refusedBuild ? { refused_open_corrected: true } : {}),
             ...(restored.sourceBranchAbsent ? { source_branch_absent: true } : {}),
             ...(restored.reconciled ? { reconciled: restored.reconciled, main_conflicts: restored.mainConflicts, merge_unreadable: restored.reason } : {}) });
           if (restored.reconciled && restored.mainSha) {
@@ -5999,6 +6007,8 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
           reprovisionInstallIfDrifted("checkpoint_restored");
         }
       } catch (error) {
+        // An unrestorable refused build is dropped, so the next run builds the task afresh.
+        if (refusedBuild) log("implement.checkpoint_dropped", { task_id: taskId, source_branch: checkpoint.branch, head_sha: checkpoint.headSha, reason: "refused build could not be restored" });
         log("verdict", { verdict: "no_pr", reason: "restart_checkpoint_restore_failed", branch,
           source_branch: checkpoint.branch, detail: String((error as Error)?.message ?? error), cost_usd: costUsd });
         return { taskId, runId, merged: false, costUsd, verdict: "no_pr" };
@@ -7556,7 +7566,8 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
         // The branch is already on origin (both push paths ran above), so a refusal names it rather than stranding it.
         const headSha = hostWorktreeGit(worktreePath, ["rev-parse", "HEAD"]).trim();
         const issues = opts.prOpenRefusalIssues ?? ghIssueGateway(owner, task.repo);
-        const keptHead = keptHeadOfFailedRun();
+        // A reopened build refused again waits for the next correction; a kept checkpoint would be re-dispatched at once.
+        const keptHead = reopenedRefusedBuild ? undefined : keptHeadOfFailedRun();
         const changedFiles = refusedBranchChangedFiles(worktreePath);
         // W1-T10355: a stale proof's one deterministic replacement rides the amend-proof escalation, never this branch.
         const proofCorrection = await proposeStaleProofReplacement(
@@ -7576,6 +7587,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
             runnerConfigDigest: err.runnerConfigDigest,
           });
         }
+        log(REFUSED_HEAD_KEPT_STEP, refusedHeadKeptRow(taskId, task, branch, headSha));
         reclaimRunWorktree(repoDir, worktreePath, "pr_open.refused", log, retireQualifiedWorktree);
         log("verdict", {
           verdict: "failed",
