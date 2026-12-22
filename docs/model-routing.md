@@ -41,6 +41,17 @@ and cash economy row stay unchanged. A catalog-listed Terra with the readiness r
 ready by the successor watcher even when the checkout already routes Terra 6.1. These trial entries
 do not promote an inbox-draft winner.
 
+**A Claude release is noticed at the source.** The measurement cadence's model watch also reads
+Anthropic's [pricing](https://platform.claude.com/docs/en/about-claude/pricing.md) and
+[lifecycle](https://platform.claude.com/docs/en/about-claude/model-deprecations.md) pages
+(`src/lib/claude-release-watch.ts`). It compares the newest active model of each routed Claude family
+with that family's lead. A successor that costs no more in every price tier is recorded as cleared for
+a trial; a dearer one raises one operator ask with both prices; one with no price row waits. It also
+names each routed candidate Anthropic has retired. The rows are `model.successor.read`, `.refused` and
+`.alerted` with source `claude-docs`, and the last reading is `state/claude-release-watch.json`. When
+either page has no row for a routed lead, the whole reading is refused: a moved table never reads as
+"nothing new". Astra and Fable stay human-gated and are never reported as a release to trial.
+
 **2026-10-07 Haiku 5.5 switch.** Claude subscription economy aliases resolve to
 `claude-haiku-5-5`, with Haiku 4.5 retained as the same-capability health fallback. Cash economy
 retains OSS 120B, nano and both Luna generations ahead of Haiku; balanced and frontier ordering

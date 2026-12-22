@@ -583,6 +583,32 @@ test("W1-T8868: plan_amendment_pr over the real sweep effects holds the task and
   await assert.rejects(Promise.resolve().then(() => settings.execute!.plan_amendment_pr!({ ...staleProof(), taskId: "W1-TD" })), /amendment not opened: task_closed/);
 });
 
+test("W1-T17657: plan_amendment_pr drafts the verified proposal its evidence step read, with no ledger read of its own", async () => {
+  const root = runtimeRoot();
+  const e = { ...staleProof(), taskId: "W1-TK", headSha: "h1" };
+  const proposal = { step: "pr.open_stale_proof_amendment", task_id: "W1-TK", head_sha: "h1", branch: "run-W1-TK-1",
+    proof: "unit test: old", proposed_proof: "unit test: new" };
+  const draftedFrom = async (history: Record<string, unknown>[]) => {
+    const drafted: unknown[] = [];
+    let reads = 0;
+    const settings = buildEscalationTriageRuntime({ root, config: { root } as Config, owner: "o", repo: "r" }, {
+      readPolicy: ACT_POLICY, readRows: () => (reads++, history), seenAt: () => undefined, windowMs: () => 1,
+      draftAmendments: async (candidates) => {
+        drafted.push(...candidates.map((c) => c.proofReplacement));
+        return candidates.map((c) => ({ taskId: c.taskId, sourceRunId: c.runId, outcome: "drafted" as const,
+          prUrl: "https://example.invalid/pull/3", classes: [] }));
+      },
+    })({ issues: gateway(), ledgerPath: ledger(), runId: "r" });
+    settings.evidence!(e);
+    assert.match(await settings.execute!.plan_amendment_pr!(e), /pull\/3 proposes the proof amendment/);
+    assert.equal(reads, 1, "only the evidence step reads the ledger");
+    return drafted;
+  };
+  assert.deepEqual(await draftedFrom([proposal]),
+    [{ oldProof: "unit test: old", newProof: "unit test: new", branch: "run-W1-TK-1", headSha: "h1" }]);
+  assert.deepEqual(await draftedFrom([{ ...proposal, head_sha: "h0" }]), [undefined], "another head's proposal is not used");
+});
+
 // ── the daemon-loop rejudge sweep ────────────────────────────────────────────────────────────
 
 function sweepFixture(amend: (e: Escalation) => Promise<string>, options: {
