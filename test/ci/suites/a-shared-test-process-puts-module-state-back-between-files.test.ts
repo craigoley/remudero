@@ -65,13 +65,21 @@ test("still reads it", () => { assert.equal(greenHeadsWaitingForReview(1_000, 60
   assert.match(output, /# pass 3/);
 });
 
-test("W1-T17923 criterion 3: a pool of files that load without tsx runs as before, and every listed reset exists", async () => {
-  const { SHARED_STATE_RESETS } = await import("#scripts/pool-state-resets.mjs" as string) as { SHARED_STATE_RESETS: Array<[string, string]> };
-  assert.ok(SHARED_STATE_RESETS.length > 0);
-  for (const [path, name] of SHARED_STATE_RESETS) {
-    const module = await import(pathToFileURL(join(REPO_ROOT, path)).href) as Record<string, unknown>;
-    assert.equal(typeof module[name], "function", `${path} exports ${name}`);
-    assert.equal((module[name] as () => void).length, 0, `${name} takes no argument`);
+test("W1-T17923 criterion 3: a pool of files that load without tsx runs as before, and every listed reset exists", () => {
+  // Read in a child: which modules are listed is data, and this file may import only modules it names.
+  const lists = `const { SHARED_STATE_RESETS } = await import(${JSON.stringify(pathToFileURL(join(REPO_ROOT, "scripts/pool-state-resets.mjs")).href)});
+const found = []; for (const [path, name] of SHARED_STATE_RESETS) {
+  const reset = (await import(new URL(path, ${JSON.stringify(pathToFileURL(REPO_ROOT + "/").href)}).href))[name];
+  found.push([path, name, typeof reset, reset?.length]); } console.log("RESETS " + JSON.stringify(found));`;
+  const { NODE_TEST_CONTEXT: _nested, ...env } = process.env;
+  const child = spawnSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", lists], { cwd: REPO_ROOT, env, encoding: "utf8" });
+  const line = /^RESETS (.*)$/m.exec(child.stdout);
+  assert.ok(line, child.stderr);
+  const resets = JSON.parse(line[1]!) as Array<[string, string, string, number]>;
+  assert.ok(resets.length > 0);
+  for (const [path, name, type, parameters] of resets) {
+    assert.equal(type, "function", `${path} exports ${name}`);
+    assert.equal(parameters, 0, `${name} takes no argument`);
   }
   const argvOf = (args: string[], pool: boolean) => {
     let argv: string[] = [];
