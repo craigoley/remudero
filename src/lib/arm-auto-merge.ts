@@ -2039,7 +2039,7 @@ export const REST_MERGE_UNSETTLED_RETRY_INTERVAL_MS = 2_000;
 /**
  * W1-T17874 — how often one arm attempt starts over after GitHub refuses the arm because main moved during the call.
  * Each new try reads everything again, so the bound only stops a stream of merges from holding the pass.
- * bound kind: calibrated — two retries at the interval above add seconds; a miss costs a later pass and often a new review.
+ * BACKSTOP (W1-T1266), bound kind: calibrated — two retries at the interval above add seconds; a miss costs a later pass and often a new review.
  */
 export const ARM_BASE_MOVED_MAX_RETRIES = 2;
 
