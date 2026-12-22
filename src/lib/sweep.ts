@@ -4343,6 +4343,8 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
         activeWorkers: activeWorkers ?? activeWorkerCount(),
         // W1-T2989: reviews waiting on the provider use no local CPU, so the host worker budget does not count them.
         providerPhaseWorkers: reviewPhaseSplit(policy.reviewLanes).judgePhaseInFlight,
+        // W1-T17816: a review child in setup or proofs is an active worker AND a slot the width already holds: count it once.
+        cpuPhaseReviewWorkers: childReviewPhaseCounts().cpu,
         nowMs,
         ledgerLines,
         policy: policy.reviewCapacity,

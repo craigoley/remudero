@@ -568,6 +568,266 @@ export function recordSelectorEdges(root: string, suite: string, edges: readonly
   return { path, changed: true };
 }
 
+/** A call that lists files: a directory read, a glob, or a git child (counted only when it runs `ls-files`). */
+const LISTING_CALL = /\b(readdirSync|readdir|opendirSync|globSync|execFileSync|execFile|spawnSync|spawn|git\w*)\s*\(/g;
+/** A directory of src/ as a literal (`"src"`, `"src/lib/"`, `"src/**\/*.ts"`), and the segments joined after it. */
+const SRC_DIRECTORY = /["'`](?:\.{1,2}\/)*(src(?:\/[\w-]+)*)\/?(?:\/\*[*/.\w]*)?["'`]((?:\s*,\s*["'][\w-]+["'])*)/g;
+/** What a scratch tree is made from, what points a git child at a tree by name, and how this tree is named. */
+const SCRATCH_TREE = /\bmkdtemp|\btmpdir\b/;
+const OTHER_TREE = /\bcwd\b(?!\()|["']-C["']/;
+const THIS_TREE = /\b(?:REPO_ROOT|ROOT|repoRoot|process\.cwd|import\.meta)\b/;
+const LISTS_FILES = /["']ls-files["']/;
+/** An `ls-files` with flags and no folder, or an ending such as `*.ts`, which git matches in every folder, src/ included. */
+const LISTS_WHOLE_TREE = /["']ls-files["'](?:\s*,\s*["']-[\w-]*["'])*(?:(?:\s*,\s*["']\*\.\w+["'])*\s*,\s*["']\*\.[cm]?[jt]sx?["'](?:\s*,\s*["']\*\.\w+["'])*)?\s*(?:\]|$)/m;
+/** A named function, up to its parameter list; an arrow function is told from a call by what follows the list. */
+const FUNCTION_DECLARATION = /\bfunction\s*\*?\s*([\w$]+)\s*(?:<[^(]*>)?\(|\bconst\s+([\w$]+)\b[^=\n]*=\s*(?:async\s*)?\(/g;
+/** What a constant holding a path or a git argument list starts with; a fixture object is neither. */
+const PATH_VALUE = /^(?:["'`]|\[\s*["'`]|(?:path\.)?(?:join|resolve)\(|new URL\(|fileURLToPath\(|mkdtemp|realpathSync\()/;
+/** Paths of each depth and kind src/ can hold: a listing whose filter refuses them all reads nothing under src/. */
+const SOURCE_SAMPLES = ["ts", "tsx", "mjs", "js", "json"].flatMap((ext) => ["src/a", "src/lib/a", "src/lib/a/b"].map((path) => `${path}.${ext}`));
+const COLUMN_ZERO_FUNCTION = /^(?:export\s+)?(?:(?:async\s+)?function\s*\*?\s*([\w$]+)|(?:const|let)\s+([\w$]+)\b[^=\n]*=\s*(?:async\s*)?(?:\([^)\n]*\)|[\w$]+)\s*(?::[^=\n]+)?=>)/gm;
+
+const literalPattern = (text: string): string => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+/** W1-T11916 — one test file's run-time walks of src/: the directories its own calls list, and those each of its
+ *  column-0 functions lists, directly or through another of them, so an importer is credited only with what it calls. */
+interface SourceWalks { own: ReadonlySet<string>; byFunction: ReadonlyMap<string, ReadonlySet<string>> }
+
+function sourceWalks(raw: string): SourceWalks {
+  // `"ls" + "-files"` is one literal split so that a census of ls-files callers does not count the file itself.
+  const text = stripComments(raw).replace(/(["'])\s*\+\s*\1/g, "");
+  const code = maskLiterals(text);
+  const closeOf = (open: number): number => {
+    let end = open;
+    for (let depth = 0; end < code.length; end++) {
+      if ("([{".includes(code[end]!)) depth++;
+      else if (")]}".includes(code[end]!) && --depth === 0) break;
+    }
+    return end;
+  };
+  /** Where the statement or expression at `from` ends: its `;`, or the bracket that closes what holds it. */
+  const statementEnd = (from: number): number => {
+    let end = from;
+    for (; end < code.length && !";)]}".includes(code[end]!); end++) if ("([{".includes(code[end]!)) end = closeOf(end);
+    return end;
+  };
+  // A function ends with its body; the code after it is not the function's, though nothing else starts there.
+  const bodyEnd = (close: number, arrow: boolean): number => {
+    if (arrow) {
+      const body = code.indexOf("=>", close) + 2;
+      return /^\s*\{/.test(code.slice(body)) ? closeOf(code.indexOf("{", body)) : statementEnd(body);
+    }
+    // A brace with more of a type after it belongs to the return type.
+    let end = close;
+    do {
+      const brace = code.indexOf("{", end);
+      if (brace < 0) return code.length;
+      end = closeOf(brace);
+    } while (/^\}\s*[{|&>,[]/.test(code.slice(end, end + 80)));
+    return end;
+  };
+  const functions = [...code.matchAll(FUNCTION_DECLARATION)].flatMap((m) => {
+    const open = m.index + m[0].length - 1;
+    const close = closeOf(open);
+    const arrow = m[1] === undefined;
+    if (arrow && !/^\)\s*(?::[^=]+)?=>/.test(code.slice(close, close + 200))) return [];
+    return [{ name: (m[1] ?? m[2])!, at: m.index, open, close, end: bodyEnd(close, arrow) }];
+  });
+  const functionOf = (at: number) => functions.findLast((f) => f.at <= at && at <= f.end);
+  type Range = readonly [number, number];
+  const argumentsOf = (open: number): Range[] => {
+    const close = closeOf(open);
+    const found: Range[] = [];
+    for (let from = open + 1, end: number; from < close; from = end + 1) {
+      for (end = from; end < close && code[end] !== ","; end++) if ("([{".includes(code[end]!)) end = closeOf(end);
+      if (code.slice(from, end).trim() !== "") found.push([from, end]);
+    }
+    return found;
+  };
+  const constants = new Map<string, Range>();
+  for (const m of code.matchAll(/\bconst ([\w$]+)[^=\n]*=(?!>)/g)) {
+    const range: Range = [m.index + m[0].length, code.indexOf(";", m.index)];
+    if (!constants.has(m[1]!) && PATH_VALUE.test(text.slice(...range).trim())) constants.set(m[1]!, range);
+  }
+  const loops = [...code.matchAll(/\bfor \((?:const|let) ([\w$]+) of /g)]
+    .map((m): { name: string; over: Range } => ({ name: m[1]!, over: [m.index + m[0].length, closeOf(m.index + "for ".length)] }));
+  const defaults = new Map(functions.map((f) => {
+    // A parameter with no default hides a constant of the same name: only the caller knows what it holds.
+    const found = new Map<string, Range | undefined>();
+    for (const [from, end] of argumentsOf(f.open)) {
+      const [head, name] = /^[\s.]*([\w$]+)[^=]*(?:=(?!>)|$)/.exec(code.slice(from, end)) ?? [];
+      // A destructured parameter has no name to follow, but it still holds its place in the list.
+      found.set(name ?? `{${from}`, name !== undefined && head!.endsWith("=") ? [from + head!.length, end] : undefined);
+    }
+    return [f, found];
+  }));
+  // What a name holds where it is used: its parameter's default, what a loop runs over, or a constant path or list.
+  const valueOf = (name: string, at: number): Range | undefined => {
+    const inside = functionOf(at);
+    const parameters = inside === undefined ? undefined : defaults.get(inside);
+    if (parameters?.has(name)) return parameters.get(name);
+    return loops.findLast((l) => l.name === name && l.over[0] <= at)?.over ?? constants.get(name);
+  };
+  // The text of a range, then the value of each name in it, followed through `hops` more names.
+  const resolved = (from: number, to: number, hops = 3): string => [text.slice(from, to), ...(hops === 0 ? [] :
+    [...new Set(code.slice(from, to).match(/(?<![\w$]|(?<!\.\.)\.)[A-Za-z_$][\w$]*/g))].map((name) => {
+      const value = valueOf(name, from);
+      return value === undefined || (value[0] <= from && from <= value[1]) ? "" : resolved(...value, hops - 1);
+    }))].join("\n");
+  // A listing pointed at a scratch tree, or at a tree nobody names, reads that tree and never this one.
+  const rootsIn = (listing: string): string[] => {
+    if (SCRATCH_TREE.test(listing) || (OTHER_TREE.test(listing) && !THIS_TREE.test(listing))) return [];
+    // A git child given no tree lists the one it runs in; a runner under another name may hold any tree.
+    if (LISTS_WHOLE_TREE.test(listing) && (THIS_TREE.test(listing) || /["']git["']/.test(listing))) return ["src"];
+    // In a call the segments after the directory extend it, to a folder or to one file; in a list they are other entries.
+    return [...listing.matchAll(SRC_DIRECTORY)].flatMap((m) => {
+      // Joined onto a folder nobody names, it is that folder's src/: a fixture's, as far as this file says.
+      if (!THIS_TREE.test(listing) && /\b(?:join|resolve)\([^()]*,\s*$/.test(listing.slice(0, m.index))) return [];
+      if (/\[[^[\]()]*$/.test(listing.slice(0, m.index).replace(/\([^()]*\)/g, ""))) return [m[1]!];
+      if (/^\s*,\s*["'][\w-]*\./.test(listing.slice(m.index + m[0].length))) return [];
+      return [[m[1]!, ...(m[2]!.match(/[\w-]+/g) ?? [])].join("/")];
+    });
+  };
+
+  // A program reads the tree it runs in: this one, unless its `cwd` says otherwise. Undefined means it names no `cwd`.
+  const cwdOf = (from: number, to: number): string | undefined => {
+    const at = /\bcwd\b(?!\()/.exec(code.slice(from, to))?.index;
+    if (at === undefined) return undefined;
+    const value = /^cwd\s*:/.exec(code.slice(from + at))?.[0].length ?? 0;
+    let end = from + at + Math.max(value, 3);
+    for (; end < to && !",}".includes(code[end]!); end++) if ("([{".includes(code[end]!)) end = closeOf(end);
+    return resolved(from + at + value, end);
+  };
+  // Whether the filters chained on a listing keep any path of src/. A condition this cannot read is taken to keep them.
+  const keepsSource = (from: number): boolean => {
+    let kept = SOURCE_SAMPLES;
+    const chain = code.slice(from, statementEnd(from));
+    for (const m of chain.matchAll(/\.filter\(\s*\(?\s*([\w$]+)[^)=]*\)?\s*=>/g)) {
+      const start = from + m.index + m[0].length;
+      const condition = text.slice(start, statementEnd(start));
+      if (condition.includes("||")) continue;
+      for (const part of condition.split("&&")) {
+        const [, not, literal, flags, constant] = new RegExp(`^\\s*(!?)(?:/((?:\\\\.|[^/\\\\])+)/(\\w*)|([A-Z][\\w$]*))\\.test\\(${literalPattern(m[1]!)}\\)\\s*$`).exec(part) ?? [];
+        const [, notMethod, method, argument] = new RegExp(`^\\s*(!?)${literalPattern(m[1]!)}\\.(startsWith|endsWith|includes)\\(["']([^"']*)["']\\)\\s*$`).exec(part) ?? [];
+        const named = constant === undefined ? undefined
+          : new RegExp(`\\bconst ${literalPattern(constant)}\\s*=\\s*/((?:\\\\.|[^/\\\\\n])+)/(\\w*)\\s*;`).exec(text);
+        const pattern = literal ?? named?.[1];
+        if (pattern !== undefined) {
+          const tested = new RegExp(pattern, (flags ?? named?.[2] ?? "").replace(/[gy]/g, ""));
+          kept = kept.filter((path) => tested.test(path) !== (not === "!"));
+        } else if (method !== undefined) {
+          kept = kept.filter((path) => path[method as "startsWith" | "endsWith" | "includes"](argument!) !== (notMethod === "!"));
+        }
+      }
+    }
+    return kept.length > 0;
+  };
+  // The filters on a call's result: chained on the call, or on every use of the constant that holds it.
+  const listsSource = (close: number, at: number): boolean => {
+    if (!keepsSource(close + 1)) return false;
+    const held = /\bconst ([\w$]+)[^=;]*=\s*$/.exec(code.slice(0, at).replace(/(?:await\s+)?[\w$.]*$/, ""))?.[1];
+    if (held === undefined) return true;
+    const end = statementEnd(close + 1);
+    const uses = [...code.slice(end, functionOf(at)?.end).matchAll(new RegExp(`(?<![\\w$.])${literalPattern(held)}(?![\\w$])`, "g"))];
+    return uses.length === 0 || uses.some((use) => keepsSource(end + use.index + held.length));
+  };
+
+  const starts = [...code.matchAll(COLUMN_ZERO_FUNCTION)].map((m) => {
+    const name = (m[1] ?? m[2])!;
+    const parsed = functions.find((f) => f.name === name && f.at >= m.index && f.at < m.index + m[0].length);
+    return { name, at: m.index, end: parsed?.end ?? bodyEnd(m.index, true) };
+  });
+  const ownerOf = (at: number) => starts.findLast((s) => s.at <= at && at <= s.end)?.name;
+  const own = new Set<string>();
+  const byFunction = new Map(starts.map((s) => [s.name, new Set<string>()]));
+  // A listing whose directory its function is handed is known where that function is called, or one caller further out.
+  const settled = new Set<string>();
+  // `program` holds the directories a child process is given by name, when the tree it runs in is all its callers decide.
+  const settle = (at: number, handed: string, before: string, hops: number, program?: readonly string[]): void => {
+    const listing = `${before}\n${handed}`;
+    const lister = functionOf(at);
+    const key = [lister?.at, ownerOf(at), hops, listing].join("\0");
+    if (settled.has(key)) return;
+    settled.add(key);
+    const git = /^git/.test(listing);
+    if (git && LISTS_FILES.test(listing) && !listsSource(closeOf(code.indexOf("(", at)), at)) return;
+    const roots = program !== undefined ? (THIS_TREE.test(listing) && !SCRATCH_TREE.test(listing) ? program : [])
+      : git && !LISTS_FILES.test(listing) ? [] : rootsIn(listing);
+    for (const root of roots) {
+      own.add(root);
+      byFunction.get(ownerOf(at) ?? "")?.add(root);
+    }
+    if (roots.length > 0 || hops === 0 || lister === undefined || SCRATCH_TREE.test(listing)) return;
+    // Only the arguments that reach the listing say what it lists; the rest of a call is the caller's own data.
+    const reaching = [...defaults.get(lister)!.keys()].flatMap((name, i) => new RegExp(`(?<![\\w$])${literalPattern(name)}(?![\\w$])`).test(handed) ? [i] : []);
+    if (reaching.length === 0) return;
+    const rest = argumentsOf(lister.open).findIndex(([from]) => /^\s*\.\.\./.test(code.slice(from, from + 40)));
+    for (const call of code.matchAll(new RegExp(`(?<!function\\*? )(?<![\\w$]|(?<!\\.\\.)\\.)${literalPattern(lister.name)}\\(`, "g"))) {
+      if (functionOf(call.index) === lister && call.index <= lister.end) continue;
+      const open = call.index + call[0].length - 1;
+      const given = argumentsOf(open);
+      // A spread argument may land on any parameter, and a rest parameter takes every argument from its place on.
+      const spread = given.some(([from]) => /^\s*\.\.\./.test(code.slice(from, from + 40)));
+      const passed = given.filter((_, i) => spread || reaching.includes(i) || (rest >= 0 && i >= rest && reaching.includes(rest)));
+      if (passed.length > 0) settle(call.index, passed.map((range) => resolved(...range)).join(", "), listing, hops - 1, program);
+    }
+  };
+  for (const call of code.matchAll(LISTING_CALL)) {
+    const open = call.index + call[0].length - 1;
+    const listing = resolved(open + 1, closeOf(open));
+    const child = !/^(?:readdir|opendir|glob|git)/.test(call[1]!) && !/["']git["']/.test(listing);
+    if (/^(?:readdir|opendir|glob)/.test(call[1]!) ) settle(call.index, listing, "", 3);
+    else if (child) {
+      const program = rootsIn(listing.replace(/\bcwd\b/g, ""));
+      if (program.length > 0) settle(call.index, cwdOf(open, closeOf(open)) ?? "REPO_ROOT", "", 3, program);
+    }
+    // A child process that is no git listing yet may still be the runner its callers hand `ls-files` to.
+    else if (LISTS_FILES.test(listing) || (!call[1]!.startsWith("git") && /["']git["']/.test(listing))) settle(call.index, listing, "git", 3);
+  }
+  for (let grew = own.size > 0; grew;) {
+    grew = false;
+    for (const { name, at, end } of starts) {
+      for (const call of code.slice(at, end).matchAll(/([\w$]+)\s*\(/g)) {
+        for (const root of byFunction.get(call[1]!) ?? []) {
+          if (byFunction.get(name)!.has(root)) continue;
+          byFunction.get(name)!.add(root);
+          grew = true;
+        }
+      }
+    }
+  }
+  return { own, byFunction };
+}
+
+/** W1-T11916 — the suites that list a directory of src/ holding a changed file: in their own code, or by a name they
+ *  import from a test/ helper that does. No import edge and no symbol connects such a census to what it reads. */
+function suitesWalkingSource(
+  changed: readonly string[], files: ReadonlyMap<string, string>, directImports: ReadonlyMap<string, ReadonlySet<string>>,
+): string[] {
+  const source = changed.filter((f) => f.startsWith("src/"));
+  if (source.length === 0) return [];
+  const walks = new Map<string, SourceWalks>();
+  for (const [file, text] of files) {
+    if (!file.startsWith("test/") || !/readdir|opendir|globSync|-files/.test(text) || !text.includes("src")) continue;
+    const found = sourceWalks(text);
+    if (found.own.size > 0) walks.set(file, found);
+  }
+  const holdsAChange = (roots: Iterable<string>) => [...roots].some((root) => source.some((f) => f.startsWith(`${root}/`)));
+  const helpers = [...walks].filter(([file, { own }]) => !SUITE.test(file) && holdsAChange(own));
+  return [...files.keys()].filter((suite) => {
+    if (!SUITE.test(suite)) return false;
+    if (holdsAChange(walks.get(suite)?.own ?? [])) return true;
+    return helpers.some(([helper, { byFunction }]) => {
+      if (directImports.get(suite)?.has(helper) !== true) return false;
+      const stem = basename(helper).replace(/\.\w+$/, "");
+      return [...stripComments(files.get(suite)!).matchAll(/\bimport\s([^'"`;]*?)\bfrom\s*["']([^"']+)["']/g)].some(([, clause, spec]) =>
+        basename(spec!).replace(/\.\w+$/, "") === stem &&
+        (/\*\s*as\b/.test(clause!) || [...byFunction].some(([name, roots]) => holdsAChange(roots) &&
+          new RegExp(`(?<![\\w$])${literalPattern(name)}(?![\\w$])`).test(clause!))));
+    });
+  });
+}
+
 /** THE SELECTOR — see the file header. Pure: it decides from `input` alone. */
 export function selectAffectedSuites(changed: readonly string[], input: AffectedSuitesInput): AffectedSelection {
   const files = changed.filter((f) => f.length > 0);
@@ -1569,7 +1829,8 @@ export function selectAffectedSuites(changed: readonly string[], input: Affected
   };
   if (input.symbolSuites) {
     const changedTests = files.filter((f) => SUITE.test(f));
-    const narrowStructural = new Set([...changedTests, ...input.symbolSuites, ...pathReaders, ...pathNamers, ...observed]);
+    const walkers = suitesWalkingSource(files, input.files, directImports);
+    const narrowStructural = new Set([...changedTests, ...input.symbolSuites, ...pathReaders, ...pathNamers, ...observed, ...walkers]);
     const narrow = new Set([...narrowStructural, ...recent]);
     selection.narrow = [...narrow].filter((s) => SUITE.test(s)).sort();
     selection.recentOnly.narrow = selection.narrow.filter((s) => !narrowStructural.has(s));
