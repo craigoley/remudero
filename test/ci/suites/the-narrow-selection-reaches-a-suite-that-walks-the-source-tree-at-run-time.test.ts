@@ -5,6 +5,7 @@ import { test } from "node:test";
 import { selectAffectedSuites } from "#src/lib/affected-suites.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
+// @source-text-subject: the selector takes the text of real test files as its input, and this suite hands it two of them.
 const HELPER = "test/helpers/daemon-loop-walk.ts";
 const SYNC_SPAWN = "test/no-daemon-loop-path-reaches-a-synchronous-spawn.test.ts";
 const TEXT_HELPER_ONLY = "test/rest-merge-fallback.test.ts";
