@@ -895,7 +895,14 @@ export interface MaintenanceContext {
   activeLanes: number;
   disk: "healthy" | "low" | "unknown";
   queueBusy?: boolean;
+  /** W1-T17960: memory a git pass could take without pressing the host or this container, MiB. Absent when it could not
+   *  be read, and then a busy store keeps waiting. */
+  freeMemoryMib?: number;
 }
+
+/** W1-T17960: the free memory a pass needs when it starts beside more lanes than the load limit allows. It is the floor
+ *  a hand review keeps on the same host. A pass within the load limit does not read it. */
+export const OVERDUE_MAINTENANCE_FREE_MIB = 5120;
 
 interface GcLogFile {
   path: string;
@@ -926,6 +933,8 @@ export interface MaintenanceOperatorChannel {
 }
 
 export interface MaintenanceState {
+  /** W1-T17960: when the load limit first held back a pass that was due; bounds how long load alone may do that. */
+  waitingSince?: number;
   /** W1-T10750: when a gc marker was first seen without a gc since; bounds how long quiet admission may starve the full gc. */
   gcLogSince?: number;
   /** W1-T10750: the open operator issue for this store, until the first verified success closes it. */
@@ -966,16 +975,29 @@ export function decideRepositoryMaintenance(
   }
   if (now < state.nextEligibleAt) return decision("healthy", "cadence or failure backoff pending");
   if (survey.disk !== "healthy") return decision("deferred", `disk verdict ${survey.disk}`);
+  if (survey.activeLanes > policy.maxActiveLanes) {
+    // W1-T17960: the longest wait is judged HERE, before the load limit answers. Behind it, on a host that is never down
+    // to one lane, it could not fire: five stores ran twice in six days (2026-12-22), and W1-T10750's bound never did.
+    const marked = survey.gcLog !== null;
+    const since = marked ? state.gcLogSince : state.waitingSince;
+    if (since === undefined || now - since < policy.intervalMs) {
+      return decision("deferred", marked ? "full GC requires quiet admission" : "incremental load limit");
+    }
+    const free = survey.freeMemoryMib;
+    if (free === undefined || !(free >= OVERDUE_MAINTENANCE_FREE_MIB)) {
+      return decision("deferred", `longest wait is over, but free memory is ${free === undefined ? "unread" : `${Math.round(free)} MiB`}, ` +
+        `under ${OVERDUE_MAINTENANCE_FREE_MIB} MiB`);
+    }
+    return decision(marked ? "full-gc-due" : "incremental-due", "load limit waited out past the maintenance interval");
+  }
   if (survey.gcLog !== null) {
     if (survey.activeLanes === 0 && !survey.queueBusy) return decision("full-gc-due", "persistent Git failure marker");
-    if (survey.activeLanes > policy.maxActiveLanes) return decision("deferred", "full GC requires quiet admission");
     // W1-T10750: a store that is never fully quiet is not starved. The incremental pass runs under its normal
     // load limit, and once the marker has outlived one maintenance interval the full gc is admitted beside the lanes —
     // its prune window never reaches past the oldest live consumer, so it deletes nothing a lane can still name.
     if (now - (state.gcLogSince ?? now) >= policy.intervalMs) return decision("full-gc-due", "quiet admission starved past the maintenance interval");
     return decision("incremental-due", "incremental maintenance beside a persistent Git failure marker");
   }
-  if (survey.activeLanes > policy.maxActiveLanes) return decision("deferred", "incremental load limit");
   return decision("incremental-due", "daily incremental maintenance due");
 }
 
@@ -1132,7 +1154,7 @@ export async function runRepositoryMaintenance(
     loose_after: after?.looseCount, bytes_after: after?.looseBytes,
     gc_log_before: before?.gcLog === undefined ? "unknown" : before.gcLog === null ? "absent" : "present",
     gc_log_after: after?.gcLog === undefined ? "unknown" : after.gcLog === null ? "absent" : "present",
-    active_lanes: before?.activeLanes, next_retry: state && Math.max(state.nextEligibleAt, state.nextSurveyAt),
+    active_lanes: before?.activeLanes, free_memory_mib: before?.freeMemoryMib, waiting_since: state?.waitingSince, next_retry: state && Math.max(state.nextEligibleAt, state.nextSurveyAt),
     last_success: state?.lastSuccess, last_failure: state?.lastFailure,
     retry_pending: state !== undefined && Math.max(state.nextEligibleAt, state.nextSurveyAt) > clock.now(),
     leftovers_reclaimed: leftovers.reclaimed, leftovers_failed: leftovers.failed,
@@ -1205,6 +1227,7 @@ export async function runRepositoryMaintenance(
     // Re-read occupancy after asynchronous probes; a newly admitted lane must veto heavy work.
     Object.assign(before, deps.context());
     if (completeMaintenanceSurvey(before)) state.gcLogSince = before.gcLog === null ? undefined : (state.gcLogSince ?? started);
+    if (completeMaintenanceSurvey(before) && before.activeLanes > policy.maxActiveLanes) state.waitingSince ??= started;
     let decision = decideRepositoryMaintenance(before, state, policy, started);
     // A lock a PROVEN live owner holds is a deferral, never a failure: the run would only be refused by it.
     const held = leftovers.kept.find((k) => k.owner === "live" && !/\/tmp_(pack|idx)_/.test(k.path));
@@ -1259,6 +1282,7 @@ export async function runRepositoryMaintenance(
     if (verified && beside) {
       // An incremental pass beside a gc marker bounds the store but verifies nothing: the full gc is still owed.
       state.failures = priorFailures;
+      state.waitingSince = undefined;
       state.lastOutcome = "complete";
       state.lastSuccess = clock.now();
       state.lastReason = "incremental maintenance verified; full gc still pending behind the Git failure marker";
@@ -1269,7 +1293,7 @@ export async function runRepositoryMaintenance(
     } else if (verified) {
       state = { ...state, failures: 0, escalated: false, lastOutcome: "complete", lastSuccess: clock.now(),
         nextEligibleAt: clock.now() + Math.max(86400000, policy.intervalMs), nextSurveyAt: 0, failedGcLog: undefined,
-        gcLogSince: undefined };
+        gcLogSince: undefined, waitingSince: undefined };
       state.lastReason = "Git maintenance verified";
       saveMaintenanceState(statePath, state);
       await settle("complete", state.lastReason);

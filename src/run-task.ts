@@ -26512,7 +26512,24 @@ export const DISK_RECLAIM_DEFAULT_SWEEPS = {
   sweepWorkerHomes: sweepStaleWorkerHomesAsync,
 } as const;
 
-/** One cadence over the canonical and managed object stores; policy is injectable. */
+/** W1-T17960: what a git pass may still take: the host's MemAvailable or this container's own headroom, whichever is
+ *  less. Undefined when the host figure cannot be read; a container without a limit or a reading leaves the host's. */
+export function maintenanceFreeMemoryMib(
+  readHost: () => number = readAvailableMemoryMib,
+  readContainer: () => ContainerMemoryHeadroom = readContainerMemoryHeadroom,
+): number | undefined {
+  let host: number;
+  try {
+    host = readHost();
+  } catch {
+    // no host reading: the caller keeps a busy store waiting, and its row says the memory was unread
+    return undefined;
+  }
+  const container = readContainer();
+  return "headroomMib" in container ? Math.min(host, container.headroomMib) : host;
+}
+
+/** One cadence over the canonical and managed object stores, one store at a time; policy is injectable. */
 export async function runRepositoryMaintenanceRung(
   config: Config,
   log: (step: string, fields: Record<string, unknown>) => void,
@@ -26550,6 +26567,7 @@ export async function runRepositoryMaintenanceRung(
           activeLanes: locks.includes("<unreadable>") ? Number.NaN :
             Math.max(context.activeLanes, activeWorkerCount(), locks.filter((lock) => probes.isInflightLockActive!(lock)).length),
           disk: freeBytes === undefined ? "unknown" : judgeDiskHeadroom(freeBytes).verdict === "OK" ? "healthy" : "low",
+          freeMemoryMib: context.freeMemoryMib ?? maintenanceFreeMemoryMib(),
         };
       },
     });
