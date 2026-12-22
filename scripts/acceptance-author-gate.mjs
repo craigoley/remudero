@@ -686,15 +686,19 @@ export function renderAcceptanceBlock(criteria) {
  * plan-only filing without one. Squash merge preserves commit bodies, so inspect every reachable
  * branch commit before accepting the PR. This is deliberately an extension of the existing
  * author-time gate, not a second workflow or a post-merge best-effort report.
- * @param {{ trailerCommits?: readonly { sha: string, subject: string, taskId: string }[], changedPaths?: readonly string[], taskFilesForId?: (taskId: string) => readonly string[] | undefined }} input
+ * @param {{ trailerCommits?: readonly { sha: string, subject: string, taskId: string }[], changedPaths?: readonly string[], taskFilesForId?: (taskId: string) => readonly string[] | undefined, opsScopeForId?: (taskId: string) => CanonicalTaskScope }} input
  */
-export function followupCommitImplementationTrailerRefusal({ trailerCommits, changedPaths, taskFilesForId }) {
-  if (trailerCommits === undefined || changedPaths === undefined || changedPaths.length === 0 || taskFilesForId === undefined) return undefined;
+export function followupCommitImplementationTrailerRefusal({ trailerCommits, changedPaths, taskFilesForId, opsScopeForId }) {
+  if (trailerCommits === undefined || changedPaths === undefined || changedPaths.length === 0 || (taskFilesForId === undefined && opsScopeForId === undefined)) return undefined;
   if (!changedPaths.every(isInPlanScope)) return undefined;
   for (const trailer of trailerCommits) {
     let declaredFiles;
     try {
-      declaredFiles = taskFilesForId(trailer.taskId);
+      declaredFiles = taskFilesForId?.(trailer.taskId);
+      if (declaredFiles === undefined && opsScopeForId !== undefined) {
+        const scope = opsScopeForId(trailer.taskId);
+        if (scope.outcome === "found") declaredFiles = scope.files;
+      }
     } catch {
       continue;
     }
@@ -713,10 +717,21 @@ export function followupCommitImplementationTrailerRefusal({ trailerCommits, cha
 }
 
 /** CI owns commit trailers; the standalone `edited` caller owns PR-body facts. */
-export function evaluateCommitTrailerGate({ trailerCommits, changedPaths, taskFilesForId }) {
-  const refusal = followupCommitImplementationTrailerRefusal({ trailerCommits, changedPaths, taskFilesForId });
+export function evaluateCommitTrailerGate({ trailerCommits, changedPaths, taskFilesForId, opsScopeForId }) {
+  const notes = new Set();
+  const refusal = followupCommitImplementationTrailerRefusal({ trailerCommits, changedPaths, taskFilesForId,
+    opsScopeForId: opsScopeForId === undefined ? undefined : (taskId) => {
+      let scope;
+      try { scope = opsScopeForId(taskId); }
+      catch { scope = { outcome: "unreadable" }; }
+      if (scope.outcome === "unreadable" || scope.outcome === "ops-unreadable") {
+        notes.add(`${taskId} scope unenforced: ops record unreadable`);
+      }
+      return scope;
+    },
+  });
   if (refusal !== undefined) return refusal;
-  return { ok: true, message: "no follow-up commit trailer credits an implementation absent from this pull request" };
+  return { ok: true, message: ["no follow-up commit trailer credits an implementation absent from this pull request", ...notes].join(". ") };
 }
 
 /**
@@ -1041,9 +1056,11 @@ export function main(argv, { root = REPO_ROOT, readOpsScope = readOpsScopeAtMerg
   const planOnly = isPlanOnlyDiff(changedPaths);
   const identity = resolveTaskIdentity({ body: payload.body, headRefName: payload.headRefName, planOnly });
   const trailerResolves = planTrailerResolver(root);
+  const taskFilesForId = planTaskFilesResolver(root);
+  const commitOpsScopes = new Map();
   let mergeBaseOpsScope;
   let pendingOpsScope;
-  if (identity.taskId !== undefined && trailerResolves?.(identity.taskId) !== true) {
+  if (!values["commit-trailer-only"] && identity.taskId !== undefined && trailerResolves?.(identity.taskId) !== true) {
     try {
       const ancestor = scopeGit(root)(["merge-base", effectiveBaseSha, payload.headSha]).trim();
       if (COMMIT_SHA.test(ancestor) && !loadPlanAtRef(root, "plan/tasks.yaml", ancestor, scopeGit(root)).byId.has(identity.taskId)) {
@@ -1054,10 +1071,28 @@ export function main(argv, { root = REPO_ROOT, readOpsScope = readOpsScopeAtMerg
       mergeBaseOpsScope = { outcome: "unreadable" };
     }
   }
+  if (values["commit-trailer-only"] && planOnly) {
+    const pending = [];
+    for (const taskId of new Set((trailerCommits ?? []).map(trailer => trailer.taskId))) {
+      if (taskFilesForId?.(taskId) !== undefined) continue;
+      commitOpsScopes.set(taskId, { outcome: "unreadable" });
+      try {
+        const ancestor = scopeGit(root)(["merge-base", effectiveBaseSha, payload.headSha]).trim();
+        if (COMMIT_SHA.test(ancestor)) {
+          pending.push(Promise.resolve().then(() => readOpsScope(taskId, ancestor, root))
+            .catch(() => ({ outcome: "unreadable" }))
+            .then(scope => { commitOpsScopes.set(taskId, scope); }));
+        }
+      } catch {
+        // Missing range evidence leaves this commit's ops scope explicitly unenforced.
+      }
+    }
+    if (pending.length > 0) pendingOpsScope = Promise.all(pending).then(() => undefined);
+  }
   const runGate = () => {
-    const taskFilesForId = planTaskFilesResolver(root);
     const result = values["commit-trailer-only"]
-      ? evaluateCommitTrailerGate({ trailerCommits, changedPaths, taskFilesForId })
+      ? evaluateCommitTrailerGate({ trailerCommits, changedPaths, taskFilesForId,
+        opsScopeForId: taskId => commitOpsScopes.get(taskId) ?? { outcome: "unreadable" } })
       : evaluateGate({
         body: payload.body,
         authorLogin: payload.authorLogin,
