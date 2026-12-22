@@ -85,6 +85,7 @@ import { getHeapStatistics } from "node:v8";
 import { sweepInflightLocksWithReceipts } from "../../lib/benchmark-run.js";
 import { ledgerMemoHolders, readLedgerUnionRawLinesAsync, readLedgerUnionRawLinesSync, readLedgerUnionRecordsSync } from "../../lib/ledger-union.js";
 import { runsBundled } from "../../lib/child-entry-argv.js";
+import { installOwnBundleStackMap } from "../../lib/bundle-stack-map.js";
 import { childMeasurementCadenceSpawn, childWipeTestCadenceSpawn, measurementCadenceChildRunner, wipeTestCadenceChildRunner } from "../../lib/measurement-cadence.js";
 import { loadPlan, type Plan } from "../../lib/plan.js";
 import { createPlanTaskMover, opsCatalogOutcomeReader, planTaskMovePorts, type PlanTaskMoveFlag, type PlanTaskMoveSwitch } from "../../lib/plan-task-move-janitor.js";
@@ -1714,6 +1715,8 @@ export async function daemonCommand(
     /** The entry's GC tuning (daemon-memory-policy.ts). Production applies it to this process; a test
      *  injects a recorder so the call is observed without retuning the test runner's own V8. */
     applyMemoryPolicy?: typeof applyDaemonMemoryPolicy;
+    /** W1-T17903: how this main's stacks are mapped. Production reads the bundle's own map; a test injects a recorder. */
+    installStackMap?: typeof installOwnBundleStackMap;
     /** W1-T11770: the GET-only api behind `--shadow-ops-catalog`. Production omits it and gets the source's default. */
     opsCatalogApi?: OpsCatalogApi;
     /** W1-T14860: dispatch's filing reader. Production omits it and uses the process's one prefetch; a test injects a
@@ -1726,6 +1729,8 @@ export async function daemonCommand(
   host: DaemonCommandHost,
   standby?: StandbyBoot,
 ): Promise<number> {
+  // W1-T17903: before the first stack, since Node keeps a map for good once it has parsed it.
+  (deps.installStackMap ?? installOwnBundleStackMap)(runsBundled());
   if (standby === undefined && rest.includes("--standby")) return daemonStandbyCommand(rest, deps, host);
   if (currentWorkerSpawnScope() === undefined) return inDaemonSpawnScope(() => daemonCommand(rest, deps, host, standby));
   if (selectedInstanceRegistryEnvPath() !== undefined && !instanceRegistryRuntimePresent()) {
