@@ -1387,6 +1387,9 @@ export interface SpawnWorkerArgs {
   cashTools?: readonly string[];
   sandboxIntent?: "disposable-review";
   sandboxReadRoots?: string[];
+  /** The containment probe's empty target beside its cwd. A private-registry Claude worker gets it READ-ONLY, so an
+   * outside write meets a real OS refusal instead of a private tmpfs. Any other shape is refused, and no other route reads it. */
+  probeReadOnlyDir?: string;
   /** Override the toolchain-resolution cache and seams. Omitted means the shared per-process `claudeExecutableCache` and live
    * fs/PATH/subprocess; tests inject a fresh cache and fakes here rather than reaching into the module-level singleton
    * (W1-T113). */
@@ -5309,6 +5312,15 @@ function privateRegistryWorkerPublicScope(args: SpawnWorkerArgs, env: Record<str
     if (args.sandboxIntent === "disposable-review") {
       if ((args.sandboxReadRoots?.length ?? 0) > 16) throw new InstanceRegistryRuntimeError("worker_scope_unqualified");
       for (const target of args.sandboxReadRoots ?? []) { const root = directory(target); read.add(root); readOnlyRoots.add(root); }
+    }
+    if (args.probeReadOnlyDir !== undefined) {
+      const root = directory(args.probeReadOnlyDir);
+      if (root === cwd || dirname(root) !== dirname(cwd) || readdirSync(root).length > 0) {
+        throw new InstanceRegistryRuntimeError("worker_scope_unqualified");
+      }
+      // Readable and in no write list, so the OS refuses. An explicit deny would also add an `Edit` rule, which refuses the
+      // command before it runs and leaves nothing for the probe to observe.
+      read.add(root);
     }
     const recorded = recordedWorktreeGitDir(cwd);
     if (recorded !== null) {

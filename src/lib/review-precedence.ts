@@ -6,8 +6,9 @@
  * served, so a green head one review away from merge waited behind them. While the review width is held at
  * host-worker-budget and a green head has waited longer than one sweep cadence, a NEW fix round or build lane yields.
  *
- * W1-T17747: every shortage of host workers, CPU or memory holds new work this way ({@link WIDTH_REASON_YIELDS}), and the
- * build dispatch decides on the whole review queue for as long as the sweep's own pace says that reading stands.
+ * W1-T17747: every shortage of host workers, CPU or memory holds a new build this way ({@link WIDTH_REASON_YIELDS}); a fix
+ * round for a queued pull request waits only under the two reasons it did before ({@link FIX_WIDTH_REASONS}). The build
+ * dispatch decides on the whole review queue for as long as the sweep's own pace says that reading stands.
  *
  * - no-starvation: the hold lasts only while such a head waits; the first pass with none starts the held work.
  * - in-flight-untouched: this module only answers "start or wait". It never stops or pauses a running worker.
@@ -63,6 +64,10 @@ export const WIDTH_REASON_YIELDS: Readonly<Record<ReviewCapacityReason, boolean>
   "backlog-not-sustained": false,
   "healthy-window": false,
 };
+
+/** The width reasons under which a new fix round waits. A fix round repairs a pull request that is already queued, so W1-T17761
+ *  leaves the shortages W1-T17747 added to builds alone. */
+const FIX_WIDTH_REASONS: ReadonlySet<string> = new Set([PRECEDENCE_WIDTH_REASON, "cpu-pressure"]);
 
 /** Whether a width decision's reason lets a waiting review take the next free worker. */
 const precedenceReason = (reason: string | undefined): reason is string => reason !== undefined && Object.hasOwn(WIDTH_REASON_YIELDS, reason) && WIDTH_REASON_YIELDS[reason as ReviewCapacityReason];
@@ -129,10 +134,13 @@ let childAdmissionReading: PrecedenceReading | undefined;
 // 120 s on 2026-12-21), so a fixed age called a standing queue "no evidence" while the next pass still ran.
 const READING_GAPS_KEPT = 5;
 let readingGapsMs: readonly number[] = [];
+/** W1-T17761: no reading holds a build for longer than this, however slow the sweep has been: one long stall must not double itself. */
+const BUILD_HOLD_MAX_READING_AGE_MS = 30 * 60_000;
 
 /** W1-T17747: how old a whole-queue reading may be and still hold a build: twice the longest of the newest gaps between
- *  readings, and never under two cadences. A sweep that stops recording outlives it, so a build is never held for good. */
-const readingValidMs = (cadenceMs: number): number => 2 * Math.max(cadenceMs, ...readingGapsMs);
+ *  readings, never under two cadences and never over {@link BUILD_HOLD_MAX_READING_AGE_MS}. A sweep that stops recording
+ *  outlives it, so a build is never held for good. */
+const readingValidMs = (cadenceMs: number): number => Math.min(BUILD_HOLD_MAX_READING_AGE_MS, 2 * Math.max(cadenceMs, ...readingGapsMs));
 
 /** W1-T15455: the daemon records its configured cadence at start, before its first sweep; `undefined` clears it. */
 export function recordDaemonPrecedenceCadence(cadenceMs: number | undefined): void {
@@ -148,7 +156,8 @@ export function recordBuildDemandSince(sinceMs: number | undefined): void {
 function decideReviewPrecedence(lane: PrecedenceLane, surface: string, reading: PrecedenceReading, nowMs: number, cadenceMs: number,
   log: Log | undefined, claimant?: number, buildWaitingSinceMs?: number): { decision: ReviewPrecedence; waiting: readonly WaitingGreenHead[] } {
   const heads = reading.heads.filter((head) => head.prNumber !== claimant);
-  const decision = reviewPrecedence({ waitingGreenHeads: heads, cadenceMs, nowMs, widthReason: reading.widthReason, buildWaitingSinceMs });
+  const widthReason = lane === "fix" && !FIX_WIDTH_REASONS.has(reading.widthReason ?? "") ? undefined : reading.widthReason;
+  const decision = reviewPrecedence({ waitingGreenHeads: heads, cadenceMs, nowMs, widthReason, buildWaitingSinceMs });
   if (decision === "proceed") {
     heldSpells.delete(lane);
     return { decision, waiting: [] };
@@ -251,7 +260,7 @@ export function yieldingFixClaim<P extends { prNumber: number }>(surface: string
     // W1-T15291: the fix-side mirror. Under the same width reason, build demand older than this round's wait goes first.
     // Read when the round is decided, not when the claim was built: a pass awaits between, and demand may have ended.
     const buildSinceMs = buildDemandSinceMs;
-    if (buildSinceMs !== undefined && precedenceReason(reading.widthReason)) {
+    if (buildSinceMs !== undefined && FIX_WIDTH_REASONS.has(reading.widthReason ?? "")) {
       prior ??= priorBlockersFromLedger(lines);
       const since = prior.get(pr.prNumber)?.since;
       const sinceMs = since === undefined ? Number.NaN : Date.parse(since);
