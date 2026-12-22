@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import {
-  mainDeltaReachingReview, reviewDispatchModeFor, reviewModeAfterReach, reviewReuseVerdict, runSweep, type OpenPrView,
+  deriveDisposition, mainDeltaReachingReview, reviewDispatchModeFor, reviewModeAfterReach, reviewReuseVerdict, runSweep, type OpenPrView,
   reviewReuseReachReader, type ReviewReuseInputs, type ReviewReuseReach, type SweepDeps,
 } from "#src/lib/sweep.js";
 import type { Plan } from "#src/lib/plan.js";
@@ -187,4 +187,27 @@ test("W1-T15392 criterion 2: an own-diff change still gets a full review", () =>
     "an incomplete reach never upgrades to reuse");
   assert.deepEqual(reviewModeAfterReach({ kind: "full-review" }, mainDeltaReachingReview(reach(["src/lib/feature.ts"]))).mode,
     { kind: "full-review" }, "a full review stays a full review");
+});
+
+/** A passed head after the arm refreshed it: the push orphaned its review, and CI has finished on the new head. */
+const refreshedHead = (over: Record<string, unknown>): OpenPrView => ({
+  prNumber: 17798, prUrl: "https://github.com/craigoley/remudero/pull/17798", taskId: "W1-T17798F",
+  headRefName: "run-W1-T17798F-1796048146474", reviewState: "none", checksState: "green", checksPendingSince: undefined,
+  lastActivityAt: "2026-12-22T01:55:00Z", unmetCriteria: [], priorStrikes: 0, headSha: "e".repeat(40), autoMergeArmed: false,
+  reviewOrphanedByPush: true, priorReviewAttemptsForInput: 0, ...inputs(), ...over,
+}) as unknown as OpenPrView;
+const REFRESHED_AT = Date.parse("2026-12-22T02:00:00Z");
+const routeOf = (pr: OpenPrView) => deriveDisposition(pr, undefined, REFRESHED_AT).disposition;
+
+test("W1-T17798 criterion 3: invariant:changed-diff-is-reviewed-again — a refresh that changed the pull request's own diff drops the pass and asks a full review", () => {
+  const kept = refreshedHead({});
+  assert.equal(routeOf(kept), "discriminate-only", "positive control: the same diff keeps the pass and re-runs every proof");
+  const changed = refreshedHead({ currentOwnDiffDigest: "own-diff:2" });
+  assert.equal(routeOf(changed), "post-review");
+  assert.deepEqual(reviewDispatchModeFor(changed, "post-review"), { kind: "full-review" });
+});
+
+test("W1-T17798 criterion 4: invariant:red-refresh-is-fixed — a passed head whose refresh turns CI red goes to the fix lane and not back to a review", () => {
+  const red = refreshedHead({ checksState: "red", failingChecks: ["ci-gate"] });
+  assert.equal(routeOf(red), "blocked-fixable");
 });
