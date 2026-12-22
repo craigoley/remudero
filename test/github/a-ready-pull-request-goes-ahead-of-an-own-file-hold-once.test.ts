@@ -139,6 +139,22 @@ test("W1-T17881 criterion 3: invariant:passed-holder-goes-first — a holder who
   assert.deepEqual(holder.calls, ["arm", "merge"]);
 });
 
+test("a hold with no retained passing review of its prior head keeps its files", (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: NOW });
+  const rows = [...held(), pass(OTHER)];
+  // Rotation can retain the refresh after dropping its prior head's review.
+  const withoutReview = rows.filter(row => row.step !== "review.posted" || row.pr_url !== HOLDER);
+  for (const arm of [true, false]) {
+    const waiting = run(OTHER, withoutReview, { arm });
+    assert.equal(waiting.result.directMergePreflight?.ownFilesHeldBy, HOLDER);
+    assert.deepEqual(waiting.calls, []);
+    assert.equal(waiting.written.some(row => row.own_files_passed_holders !== undefined), false);
+  }
+  const ready = run(OTHER, rows);
+  assert.equal(ready.result.outcome, "direct-merged");
+  assert.deepEqual(ready.written.find(row => row.step === "automerge.armed")?.own_files_passed_holders, [HOLDER]);
+});
+
 test("an arm consumes the one pass, while failed merges and refreshes consume none", (t) => {
   t.mock.timers.enable({ apis: ["Date"], now: NOW });
   const rows = [...held(), pass(OTHER), pass(NEXT)];

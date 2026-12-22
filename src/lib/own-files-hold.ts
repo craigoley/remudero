@@ -79,6 +79,10 @@ function holderMayBePassed(rows: readonly Row[], hold: OwnFilesHold): boolean {
   if (!rows.slice(0, firstRefresh).some(row => row.step === "automerge.armed")) return false;
   if (rows.slice(firstRefresh).some(row => row.step === "ledger.rotation_shed")) return false;
   const refreshed = rows.findLastIndex(row => row.step === OWN_FILES_HOLD_STEP && row.pr_url === hold.prUrl && row.ts === hold.since);
+  // A retained refresh alone cannot prove its prior head passed; incomplete review history keeps the hold.
+  const priorReview = rows.slice(0, refreshed).findLast(row => row.step === "review.posted" && row.pr_url === hold.prUrl &&
+    typeof row.head_sha === "string" && row.head_sha === hold.priorHeadSha && (row.state === "success" || row.state === "failure"));
+  if (priorReview === undefined || priorReview.state !== "success") return false;
   const review = rows.slice(refreshed + 1).findLast(row => row.step === "review.posted" && row.pr_url === hold.prUrl &&
     typeof row.head_sha === "string" && row.head_sha !== hold.priorHeadSha && (row.state === "success" || row.state === "failure"));
   return review?.state !== "success";
