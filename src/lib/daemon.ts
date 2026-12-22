@@ -212,7 +212,7 @@ import { checkDispatchGovernors, checkNewBuildReservation, governorDeferPayload,
 import type { DrainedQueue, DrainedQueueReport } from "./product-plan-operation.js";
 import { assertRunnable, readTaskPrecondition, PlanError, TaskAdmissionError, type MergedResolver, type Plan, type Task, type TaskInputAnswer } from "./plan.js";
 import { composeSecondaryPlan, compositionHoldEdge, type CompositionHold, type CompositionRecordFailure } from "./task-lookup.js";
-import { resolveReleases, closedUnmergedRunBranchRefs, type DispatchFilterReason, type ReleaseResolution } from "./drain.js";
+import { resolveReleases, closedUnmergedRunBranchRefs, taskTargetsRepo, type DispatchFilterReason, type ReleaseResolution } from "./drain.js";
 import { createOpenPrBuildBackoffLogger, type OpenPrBuildBackoffPolicy } from "./open-pr-build-backoff.js";
 import { laneBudgetBackoff } from "./drain.js";
 import { readLedgerUnionMemoized, STATUS_BOARD_WINDOW_MS, type ProjectPlanPhases, type StatusProjection } from "./status.js";
@@ -1953,6 +1953,10 @@ export interface DaemonDeps {
   drainedQueuePlan?: (queue: DrainedQueue) => Promise<DrainedQueueReport>;
   /** Only a supervised dedicated daemon may exit into the shell's 30-minute zero-token probe. */
   idleStarvedSupervised?: boolean;
+  /** True while a Console approval is queued or running in this instance; the daemon stays up for it. */
+  approvalJobsWaiting?: () => boolean;
+  /** Tell the supervisor which inputs this process already read, so only a later one wakes the parked daemon. */
+  recordIdleBoundary?: (readSinceMs: number) => void;
   /** Complete, readable target-repo PR board count; undefined or throw means unknown, never empty. */
   confirmedOpenPrCount?: () => number | undefined;
   buildDispatchValueContext?: (plan: Plan, isMerged: MergedSet) => DispatchValueContext | undefined;
@@ -11292,12 +11296,37 @@ export async function runDaemon(
       // below requires a complete PR observation and no structurally unblocked task.
       // Only a supervised dedicated instance takes this exit: the self-hosting daemon's other
       // cadences can generate work without a plan edit or a new PR.
-      if (deps.idleStarvedSupervised && !drainedPlanHolds && !sweepLiveness.inFlight && deps.confirmedOpenPrCount && deps.isCreditIndeterminate && deps.readLedgerLines) {
+      let mayPark = false;
+      try {
+        mayPark = !!deps.idleStarvedSupervised && spendThisTick && !drainedPlanHolds && deps.confirmedOpenPrCount?.() === 0;
+      } catch (e) {
+        log("daemon.idle_starved.unassessed", { reason: String((e as Error)?.message ?? e) });
+      }
+      // Every tick starts a full pass a moment before this check, so a parked daemon needs that pass to end here. The wait
+      // is this tick's own idle sleep, and a pass that outlasts it leaves the daemon on the ordinary poll path.
+      const settleSleep = mayPark && backgroundSweep !== undefined ? sleepUntilSweepWake(pollIntervalMs) : undefined;
+      if (settleSleep && await held("idle_pass_settle", Promise.race([backgroundSweep!.then(() => false), settleSleep.then(() => true)]))) {
+        await held("stop_interphase_review_clock", stopInterphaseReviewClock());
+        continue dispatchCycle;
+      }
+      if (settleSleep) {
+        // A plan merged during that wait is this daemon's work: the parked probe compares main only with the checkout.
+        const planBeforeWait = plan;
+        await held("reload_plan_binding", reloadPlanBinding());
+        if (plan !== planBeforeWait) {
+          await held("stop_interphase_review_clock", stopInterphaseReviewClock());
+          continue dispatchCycle;
+        }
+      }
+      // Gardens, inbox drafts and detached actions belong to this process, so a live one keeps it up.
+      if (mayPark && !sweepLiveness.inFlight && pauseInFlightCensus().count === 0 && inboxDraftBatchesInFlight() === 0 &&
+        deps.confirmedOpenPrCount && deps.isCreditIndeterminate && deps.readLedgerLines) {
         try {
           const openCount = deps.confirmedOpenPrCount();
-          if (openCount === 0 && !deps.pendingKicks?.().length && !deps.pendingPrActions?.().length) {
+          if (openCount === 0 && !deps.approvalJobsWaiting?.() && !deps.pendingKicks?.().length && !deps.pendingPrActions?.().length) {
             const released = tickReleases.ids;
             const hasUnblockedTask = planForBatch.tasks.some((task) => {
+              if (!taskTargetsRepo(task.repo, deps.targetRepo)) return false; // dispatch refuses it here too
               if (deps.isCreditIndeterminate!(task.id)) throw new Error(`credit unreadable: ${task.id}`);
               if (isMerged(task.id)) return false;
               try {
@@ -11312,6 +11341,7 @@ export async function runDaemon(
               !prActionPumpRef.isBusy() && !improvementActionPumpRef.isBusy() && (!plainBackfill || !plainBackfill.isBusy()) && (!recommendationBackfill || !recommendationBackfill.isBusy()) &&
               (!inboxResponder || !inboxResponder.isBusy()) &&
               !deps.pendingKicks?.().length && !deps.pendingPrActions?.().length) {
+              deps.recordIdleBoundary?.(tickStartedAtMs);
               log("daemon.idle_starved.enter", { repo: deps.targetRepo, open_prs: 0, plan_tasks: planForBatch.tasks.length });
               return held("summary", summary("idle_starved", "confirmed empty PR board and no unblocked task"));
             }
@@ -11321,7 +11351,8 @@ export async function runDaemon(
         }
       }
       if (await held("stop_interphase_review_clock", stopInterphaseReviewClock())) continue dispatchCycle;
-      await held("sleep_idle_with_review_demand", sleepIdleWithReviewDemand());
+      // The settle sleep is still first in line for an event wake, so finish that one: a second sleep would lose the event.
+      await held("sleep_idle_with_review_demand", settleSleep ?? sleepIdleWithReviewDemand());
       continue dispatchCycle;
     }
 

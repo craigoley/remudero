@@ -4166,6 +4166,16 @@ export function approvalJobInFlight(stateDir: string, proposalId: string): boole
   return existsSync(queuedJobPath(stateDir, proposalId)) || existsSync(runningJobPath(stateDir, proposalId));
 }
 
+/** Whether any approval is queued or claimed here: an idle daemon stays up for it, and a parked one wakes for it. */
+export function approvalJobsWaiting(stateDir: string): boolean {
+  try {
+    return readdirSync(join(stateDir, APPROVAL_JOBS_DIR)).some((name) => /^[a-f0-9]{64}(?:\.running)?\.json$/.test(name));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+    throw error;
+  }
+}
+
 export function queueApprovalJob(stateDir: string, ledgerPath: string, proposalId: string, clock: Clock = systemClock): ApprovalJobQueued {
   if (approvalJobInFlight(stateDir, proposalId)) return { outcome: "already_queued" };
   const queued = publishApprovalJob(queuedJobPath(stateDir, proposalId), { version: "approval-job-v1", proposalId, queuedAt: clock.iso() }, true);

@@ -256,6 +256,86 @@ test("idle_starved: a detached PR action must settle before the Node process can
   await inFlight;
 });
 
+/** An idle product daemon whose board and queue are empty; `polls` counts its idle sleeps and `stopAfter` ends a daemon that never parks. */
+function idleProduct(over: Partial<DaemonDeps> = {}, stopAfter = 3): { deps: DaemonDeps; polls: () => number; steps: string[] } {
+  let polls = 0;
+  const steps: string[] = [];
+  const deps: DaemonDeps = {
+    ...hostIndependentDaemonDeps(),
+    refreshMerged: () => mergedSetOf("A", "B", "C", "D"),
+    runOne: async () => { throw new Error("unexpected dispatch"); },
+    isCreditIndeterminate: () => false,
+    readLedgerLines: () => [],
+    confirmedOpenPrCount: () => 0,
+    idleStarvedSupervised: true,
+    targetRepo: "remudero-site",
+    checkStop: () => polls >= stopAfter ? "test stop" : undefined,
+    // Far longer than the 20 ms pass below, as the real 60 s poll is than a real pass.
+    sleep: async () => { polls++; await new Promise((resolve) => setTimeout(resolve, 150)); },
+    log: (step) => { steps.push(step); },
+    ...over,
+  };
+  return { deps, polls: () => polls, steps };
+}
+const passTaking = (ms: number): NonNullable<DaemonDeps["sweep"]> => async () => { await new Promise((resolve) => setTimeout(resolve, ms)); return undefined as never; };
+
+test("W1-T17909: an idle daemon whose pass takes time parks when that pass ends", async () => {
+  const boundaries: number[] = [];
+  const f = idleProduct({ sweep: passTaking(20), recordIdleBoundary: (ms) => { boundaries.push(ms); } }, 5);
+  const s = await runDaemon(fixturePlan(), f.deps);
+  assert.equal(s.stopReason, "idle_starved");
+  assert.ok(f.polls() < 5);
+  assert.equal(boundaries.length, 1, "the supervisor learns what this process already read");
+});
+
+test("W1-T17909: a plan that lands while the daemon waits for its pass is taken up, not parked over", async () => {
+  let reads = 0;
+  const dispatched: string[] = [];
+  const f = idleProduct({
+    sweep: passTaking(20),
+    refreshMerged: () => mergedSetOf("A", "B", "C", "D", ...dispatched),
+    runOne: async (id) => { dispatched.push(id); return okResult(id); },
+    reloadPlan: () => {
+      // The tick reads the plan first; the next read is the one after the pass.
+      if (++reads !== 2) return null;
+      const plan = fixturePlan();
+      const fresh = { ...plan.byId.get("A")!, id: "NEW", depends_on: [], repo: "remudero-site" };
+      return { ...plan, tasks: [...plan.tasks, fresh], byId: new Map([...plan.byId, ["NEW", fresh]]) };
+    },
+  }, 6);
+  await runDaemon(fixturePlan(), f.deps);
+  assert.deepEqual(dispatched, ["NEW"]);
+});
+
+test("W1-T17909: a pass that outlasts the poll keeps the daemon on the ordinary poll path", async () => {
+  const f = idleProduct({ sweep: passTaking(1_000), sleep: undefined as never });
+  let polls = 0;
+  const s = await runDaemon(fixturePlan(), { ...f.deps, sleep: async () => { polls++; await new Promise((resolve) => setTimeout(resolve, 20)); }, checkStop: () => polls >= 3 ? "test stop" : undefined });
+  assert.equal(s.stopReason, "stopped");
+  assert.ok(!f.steps.includes("daemon.idle_starved.enter"));
+});
+
+test("W1-T17909: another repository's queued task does not keep an idle daemon awake, its own does", async () => {
+  for (const [repo, reason] of [["remudero", "idle_starved"], ["remudero-site", "stopped"]] as const) {
+    const plan = fixturePlan();
+    plan.byId.get("A")!.repo = repo;
+    const f = idleProduct({ refreshMerged: () => mergedSetOf("B", "C", "D"), isCircuitTripped: () => true });
+    assert.equal((await runDaemon(plan, f.deps)).stopReason, reason, repo);
+  }
+});
+
+test("W1-T17909: a live garden or a waiting approval keeps an idle daemon awake until it ends", async () => {
+  for (const kind of ["garden", "approval"] as const) {
+    let reads = 0;
+    const busy = () => ++reads <= 2;
+    const f = idleProduct(kind === "garden"
+      ? { pauseInFlight: () => busy() ? [{ kind: "garden-child", name: "flow" }] : [] }
+      : { approvalJobsWaiting: busy }, 6);
+    assert.equal((await runDaemon(fixturePlan(), f.deps)).stopReason, "idle_starved", kind);
+    assert.equal(f.polls(), 2, kind);
+  }
+});
+
 // ── daemonBoot: the ANTHROPIC-clean-env boot assertion (W1-T12b) ───────────
 // Run entirely in-process over an injected log + env — NO real launchd load
 // (that live commissioning step is W1-T12d).

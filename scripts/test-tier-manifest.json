@@ -814,7 +814,6 @@
     "test/a-queued-branch-is-not-refreshed-for-staleness.test.ts": 5,
     "test/a-queued-decision-reads-as-decided-until-it-lands.test.ts": 180,
     "test/a-queued-task-whose-work-landed-is-reconciled.test.ts": 350,
-    "test/a-quiet-daemon-wakes-for-an-engine-change-on-a-learned-backoff.test.ts": 3400,
     "test/a-quiet-fleet-is-not-a-down-fleet.test.ts": 250,
     "test/a-quiet-worker-checkpoint-push-skips-the-pr-gates.test.ts": 2500,
     "test/a-quiet-worker-round-end-is-resumed-from-its-checkpoint.test.ts": 2400,
