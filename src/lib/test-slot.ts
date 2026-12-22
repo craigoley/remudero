@@ -51,7 +51,7 @@ export const TEST_SLOTS_ENV = "RMD_TEST_SLOTS";
 export const TEST_SLOT_PARENT_ENV = "RMD_TEST_SLOT_PARENT";
 /** The host side of the scratch mount (deploy/scratch-mounts.sh `scratch_root`/rmd). */
 export const HOST_SCRATCH_RMD_DIR = "/mnt/scratch/rmd";
-/** A test child's CPU niceness — the same yield {@link import("./garden-registry.js").GARDEN_CHILD_NICENESS} uses. */
+/** Added to the niceness of whatever starts a test child. Under the daemon's children that is already the lowest (W1-T17888). */
 export const TEST_RUN_NICENESS = 10;
 /** Cores left for the daemon, serve and reviews before any test concurrency is granted. */
 export const TEST_RUN_HEADROOM_CORES = 2;
