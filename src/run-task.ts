@@ -433,7 +433,7 @@ import { parseCiFrictionOrigin } from "./lib/ci-friction-remedy.js";
 import type { LedgerRecord } from "./lib/retro.js";
 import { daemonEvidenceCoverageInput, evidenceCoveragePassDue, runEvidenceCoverageGardener } from "./lib/evidence-coverage-gardener.js";
 import { openIncidentFeedbackOrigins } from "./lib/sre-lane.js";
-import { fileConsumerVia, gitHeartbeatSource, hostResourceInputStamp, HOST_RESOURCE, runHostResourcePassAsync } from "./lib/host-resource-gardener.js";
+import { ACR_LOGIN_CLEARED_STEP, ACR_LOGIN_CLEAR_FAILED_STEP, ACR_LOGIN_FAILED_STEP, BACKUP_CLEARED_STEP, BACKUP_CLEAR_FAILED_STEP, BACKUP_FAILED_STEP, fileConsumerVia, gitHeartbeatSource, hostResourceInputStamp, HOST_RESOURCE, runHostResourcePassAsync } from "./lib/host-resource-gardener.js";
 import { sreOperatorEscalation } from "./lib/sre-runbooks.js";
 import { releaseBreaker } from "./lib/breaker-release.js";
 import { fixMemoryDir, lintMemoryDir, mergeMemoryDirs, renderMemoryLint, type KnowledgeText } from "./lib/memory-lint.js";
@@ -789,7 +789,7 @@ import {
   listFeedback,
   parseFeedbackAddArgs,
   proposeFeedbackWithSummary,
-  readFeedbackEntry,
+  readFeedbackEntry, readFeedbackReplyChain,
   readLandedFeedbackEntry,
   feedbackEntryRepoPath,
   realDecisionSummarizer,
@@ -952,7 +952,6 @@ import { assertProposedPlanLoads,
   stampTriagedIncidentFixes,
   buildGrillEscalation,
   decideTriage,
-  resolveReplyParent,
   diffCitesFeedback,
   missingFeedbackMessage,
   nonPlanFilesInDiff,
@@ -966,6 +965,8 @@ import { assertProposedPlanLoads,
   triageFeedbackHome,
   unresolvedCitationReferents,
   catalogCitationEvidence,
+  replyChainBlock,
+  unappliedEarlierAnswers,
   feedbackEntryBlock,
   triagePrompt,
   type TriageDecision,
@@ -10445,6 +10446,9 @@ const CENSUS_SNAPSHOT_ROOTS = [...MEASURED_ROOTS, "test", "plan"];
 /** W1-T13458: the census snapshot's file lists and blob headers name paths only, so Node's 1 MiB default would refuse
  *  them as the repository grows; its blob read is bounded by the sizes git reports instead. */
 const CENSUS_SNAPSHOT_LIST_BOUND = 128 * 1024 * 1024;
+/** How many blob bytes one read of the census snapshot asks git for; a larger file is read alone. A batch size, never a
+ *  limit: every file is read. bound kind: calibrated (MEASURED 2026-12-22: 8 MiB reads core's 173 MB snapshot in 22 reads). */
+const CENSUS_SNAPSHOT_BATCH_BYTES = 8 * 1024 * 1024;
 const COVERAGE_PUSH_CHECK = "pre-push coverage-precheck";
 const MERGED_TYPECHECK_PUSH_CHECK = "merged-tree-typecheck";
 const CENSUS_PUSH_NEVER_BYPASS =
@@ -10517,39 +10521,56 @@ function* writeFixCensusSnapshotSteps(
     const basePaths = yield* paths(["ls-tree", "-r", "--name-only", mergeBase]);
     const mainPaths = (yield* paths(["ls-tree", "-r", "--name-only", mainSha, "--", "scripts"]))
       .filter((p) => p.endsWith("baseline.json"));
-    function* blobs(ref: string, names: string[]): Steps<Record<string, string>> {
-      if (names.length === 0) return {};
-      const input = names.map((p) => `${ref}:${p}\n`).join("");
+    // The files are written as they are read: the whole tree in one read, one text per file and one JSON text of them all took
+    // a fix round from 0.4 to 1.5 GB (MEASURED 2026-12-22, a 173 MB snapshot). The bytes on disk are JSON.stringify's own.
+    function* writeBlobs(fd: number, ref: string, names: string[]): Steps<void> {
+      writeFileSync(fd, "{");
+      const input = (part: string[]) => part.map((p) => `${ref}:${p}\n`).join("");
       // `--batch` writes each `--batch-check` header line, then each sized object and a newline: its exact byte count.
-      const headers = yield* step(() => runGit(root, ["cat-file", "--batch-check"], { input, maxBuffer: CENSUS_SNAPSHOT_LIST_BOUND }));
-      const maxBuffer = headers.split("\n").reduce((bytes, line) => {
-        const size = /^[a-f0-9]+ \S+ (\d+)$/.exec(line)?.[1];
-        return size === undefined ? bytes : bytes + Number(size) + 1;
-      }, Buffer.byteLength(headers));
-      // latin1: the async runner then counts the bytes git wrote, which the bound above is.
-      const output = Buffer.from(yield* step(() => runGit(root, ["cat-file", "--batch"], { input, maxBuffer, encoding: "latin1" })), "latin1");
-      const texts: Record<string, string> = {};
-      let offset = 0;
-      for (const path of names) {
-        const end = output.indexOf(10, offset);
-        const header = output.subarray(offset, end).toString("utf8");
-        const match = /^[a-f0-9]+ blob (\d+)$/.exec(header);
-        if (end < 0 || !match) throw new Error(`census base blob unreadable: ${path}`);
-        const size = Number(match[1]);
-        offset = end + 1;
-        if (output[offset + size] !== 10) throw new Error(`census base blob truncated: ${path}`);
-        texts[path] = output.subarray(offset, offset + size).toString("utf8");
-        offset += size + 1;
+      const headers = names.length === 0 ? []
+        : (yield* step(() => runGit(root, ["cat-file", "--batch-check"], { input: input(names), maxBuffer: CENSUS_SNAPSHOT_LIST_BOUND }))).split("\n");
+      const bytesOf = (at: number) => Buffer.byteLength(headers[at] ?? "") + 1 + Number(/^[a-f0-9]+ \S+ (\d+)$/.exec(headers[at] ?? "")?.[1] ?? 0) + 1;
+      for (let from = 0, to = 0; from < names.length; from = to) {
+        let maxBuffer = 0;
+        do maxBuffer += bytesOf(to++); while (to < names.length && maxBuffer + bytesOf(to) <= CENSUS_SNAPSHOT_BATCH_BYTES);
+        // latin1: the async runner then counts the bytes git wrote, which the bound above is.
+        const output = Buffer.from(yield* step(() => runGit(root, ["cat-file", "--batch"], { input: input(names.slice(from, to)), maxBuffer, encoding: "latin1" })), "latin1");
+        const texts: string[] = [];
+        let offset = 0;
+        for (let at = from; at < to; at++) {
+          const path = names[at]!;
+          const end = output.indexOf(10, offset);
+          const match = /^[a-f0-9]+ blob (\d+)$/.exec(output.subarray(offset, end).toString("utf8"));
+          if (end < 0 || !match) throw new Error(`census base blob unreadable: ${path}`);
+          const size = Number(match[1]);
+          offset = end + 1;
+          if (output[offset + size] !== 10) throw new Error(`census base blob truncated: ${path}`);
+          texts.push(`${JSON.stringify(path)}:${JSON.stringify(output.subarray(offset, offset + size).toString("utf8"))}`);
+          offset += size + 1;
+        }
+        writeFileSync(fd, (from === 0 ? "" : ",") + texts.join(","));
       }
-      return texts;
-    };
-    const snapshot = { version: 1, root: resolve(root), headSha, mainSha, mergeBase, headPaths, basePaths, listedPaths,
-      baseBlobs: yield* blobs(mergeBase, basePaths), mainBlobs: yield* blobs(mainSha, mainPaths),
-      instrumentSurface: INSTRUMENT_SURFACE, instrumentExclusions: INSTRUMENT_SURFACE_EXCLUSIONS };
+      writeFileSync(fd, "}");
+    }
     mkdirSync(join(root, "state"), { recursive: true });
     if (lstatSync(join(root, "state")).isSymbolicLink()) throw new Error("census state directory is a symlink");
-    const path = join(mkdtempSync(join(root, "state", "rmd-census-")), "snapshot.json");
-    writeFileSync(path, JSON.stringify(snapshot), { flag: "wx", mode: 0o444 });
+    const dir = mkdtempSync(join(root, "state", "rmd-census-"));
+    const path = join(dir, "snapshot.json");
+    let written = false;
+    try {
+      const fd = openSync(path, "wx", 0o444);
+      try {
+        writeFileSync(fd, `${JSON.stringify({ version: 1, root: resolve(root), headSha, mainSha, mergeBase, headPaths, basePaths, listedPaths }).slice(0, -1)},"baseBlobs":`);
+        yield* writeBlobs(fd, mergeBase, basePaths);
+        writeFileSync(fd, ',"mainBlobs":');
+        yield* writeBlobs(fd, mainSha, mainPaths);
+        writeFileSync(fd, `,${JSON.stringify({ instrumentSurface: INSTRUMENT_SURFACE, instrumentExclusions: INSTRUMENT_SURFACE_EXCLUSIONS }).slice(1)}`);
+        written = true;
+      } finally { closeSync(fd); }
+    } finally {
+      // A read that failed part-way leaves no half snapshot behind.
+      if (!written) rmSync(dir, { recursive: true, force: true });
+    }
     log("fix.census_snapshot", { outcome: "available", path, head_sha: headSha, main_sha: mainSha, merge_base: mergeBase,
       ...(mergingMain ? { merge_head: mainSha } : {}) });
     return path;
@@ -21053,7 +21074,7 @@ function readRetroTriggerLedger(config: Config): string {
 export const RETRO_TRIGGER_RUN_SLICE: EscalationTriageSlice = { holder: "run-task.retro-trigger-runs", steps: RETRO_TRIGGER_RUN_STEPS, version: "1" };
 export const AUTO_TRIAGE_REFUSAL_SLICE: EscalationTriageSlice = {
   holder: "run-task.auto-triage-refusals",
-  steps: [TRIAGE_COMMIT_REFUSED_STEP, TRIAGE_REFUSAL_CLEARED_STEP, ...AUTO_TRIAGE_FAILURE_STEPS], version: "4",
+  steps: [TRIAGE_COMMIT_REFUSED_STEP, TRIAGE_REFUSAL_CLEARED_STEP, ...AUTO_TRIAGE_FAILURE_STEPS], version: "3",
 };
 
 let retroTriggerRunReader: EscalationTriageHistoryReader | undefined;
@@ -21898,7 +21919,7 @@ export function buildRetroDaemonHooks(deps: {
       if (deps.runRetro) await deps.runRetro([], { automated: decision });
       else {
         recordRetroAttempt((deps.config ?? loadConfig()).root, systemClock.date(), decision.mergesSinceMarker);
-        await (deps.runSubprocess ?? runAutomatedRetroSubprocess)(decision, { log });
+        await (deps.runSubprocess ?? runAutomatedRetroSubprocess)(decision, { log, outputDir: join((deps.config ?? loadConfig()).root, "state") });
       }
     },
   };
@@ -28690,6 +28711,13 @@ export function buildRegisteredGarden(name: RegisteredGardenName, ctx: GardenBui
         handoff: (h: { id: string; raw: string; origin: string }) => void stageFeedbackCapture(repoRoot, config.root, { id: h.id, raw: h.raw, origin: h.origin as FeedbackOrigin }),
         openIncidentOrigins: () => openIncidentFeedbackOrigins(repoRoot, config.root),
         escalate: raiseDuplicate,
+        closeIssue: buildEscalationCloserAsync(owner, repo),
+        readBackupRows: (since: string | undefined) => readLedgerUnionRawLinesAsync(stateDir, {
+          step: [BACKUP_FAILED_STEP, BACKUP_CLEARED_STEP, BACKUP_CLEAR_FAILED_STEP], since, refuseIncomplete: true,
+        }),
+        readAcrLoginRows: (since: string | undefined) => readLedgerUnionRawLinesAsync(stateDir, {
+          step: [ACR_LOGIN_FAILED_STEP, ACR_LOGIN_CLEARED_STEP, ACR_LOGIN_CLEAR_FAILED_STEP], since, refuseIncomplete: true,
+        }),
         // W1-T14833: both catalogs' origins; the ops snapshot is read once per pass that runs, before the port is called.
         planOrigins: () => gardenPlanOrigins(repoRoot, config.root, () => opsSnapshot),
         fileConsumer: fileConsumerVia(daemonGardenWorkspace(ctx, "host-resource"), mintTaskId, log),
@@ -35171,19 +35199,6 @@ async function landTriageStatusOutcome(i: {
   return 0;
 }
 
-/** W1-T17653: the core repository's name for a triage lane in any other repository; undefined for a core lane, whose
- *  own root is that catalog. An unreadable install origin stays a function that throws, so the catalog reads unreadable. */
-function coreFeedbackSibling(owner: string, repo: string): (() => string) | undefined {
-  const name = (at: { owner: string; repo: string }): string => `${at.owner}/${at.repo}`;
-  const core = (): string => name(resolveOwnerRepoAt(PUBLIC_CHECKOUT));
-  try {
-    return core().toLowerCase() === name({ owner, repo }).toLowerCase() ? undefined : core;
-  } catch (error) {
-    void error; // The same read throws again inside the catalog read, which records it as the unreadable reason.
-    return core;
-  }
-}
-
 async function triageCommandLocked(
   rest: string[],
   opts: { spawn?: typeof spawnWorker; config?: Config; overlap?: OverlapWarningDeps; lintPlanForReviewFn?: typeof lintPlanForReview } = {},
@@ -35359,29 +35374,6 @@ async function triageCommandLocked(
       return 2;
     }
 
-    // W1-T17653: a reply whose parent this lane's worker cannot see is settled here, before any id is minted or worker
-    // spawned. OBSERVED 2026-12-21: 34 ops answers to core incidents were grilled AMBIGUOUS, and each answer grilled again.
-    if (publication === undefined) {
-      const replyParent = await resolveReplyParent(entryRoot, entry, coreFeedbackSibling(owner, repo));
-      if (replyParent.action === "defer") {
-        log(replyParent.step, { feedback_id: feedbackId, parent: replyParent.parent, reason: replyParent.reason });
-        say(`feedback#${feedbackId} answers feedback#${replyParent.parent}, but ${replyParent.reason}; left for a later pass`);
-        triageEnding = "reply parent unreadable";
-        removeLane();
-        return 1;
-      }
-      if (replyParent.action === "settle") {
-        log(replyParent.step, { feedback_id: feedbackId, parent: replyParent.parent, catalog: replyParent.catalog ?? null,
-          detail: replyParent.decision.detail });
-        triageEnding = `reply settled: ${replyParent.step}`;
-        const landed = await landTriageStatusOutcome({ worktreePath: entryRoot, repoDir, feedbackId, entry, decision: replyParent.decision,
-          grillIssueUrl: undefined, repository: `${owner}/${repo}`, threadStorePath: inboxThreadStorePath(config.root),
-          stateRoot: join(config.root, "state"), log, say });
-        if (view !== undefined) removeLane();
-        return landed;
-      }
-    }
-
     // Both first publication and recovery converge on the unchanged gate below. Recovery must
     // not mint again, respawn an Architect or fabricate a WorkerResult to reach that gate.
     let publicationOutcome: { prUrl: string; decision: Extract<TriageDecision, { action: "propose" }>; proposalTaskPath?: string };
@@ -35474,6 +35466,10 @@ async function triageCommandLocked(
     // Built ONCE: the envelope's boundary is fresh per call, so a second `feedbackEntryBlock`
     // would fingerprint bytes this worker never saw. See its own doc.
     const triageFeedbackBlock = feedbackEntryBlock(entry);
+    // W1-T17896: `answered` says only that a reply arrived, so an earlier answer nothing acted on is named to the worker
+    // here and checked again below, before an ALREADY_DECIDED verdict may close the exchange.
+    const replyChain = readFeedbackReplyChain(entryRoot, entry);
+    const unapplied = unappliedEarlierAnswers(entry, replyChain);
 
     // W1-T2700: the SAME per-part fingerprint the implement rung already ledgers (W1-T2297), now on
     // the lane that actually ingests OUTSIDE text. `feedback_raw` is DECLARED external, so its
@@ -35494,6 +35490,7 @@ async function triageCommandLocked(
       lane: "triage",
       filedIds: reservedIds,
       initialPrompt: triagePrompt(entry, runId, reservedHeadTaskId, reservedIds.slice(1), triageFeedbackBlock)
+        + replyChainBlock(entry, replyChain)
         + (feedbackHome.destination === undefined || view !== undefined ? "" : "\nThis feedback is host-private. Never create or copy its file in this public worktree. A proposal adds exactly one new public task file, with origin: feedback#" + feedbackId + ".")
         + architectFilingNote(view),
       log,
@@ -35530,7 +35527,7 @@ async function triageCommandLocked(
         const citation = verdict?.kind === "already_decided"
           ? unresolvedCitationReferents(verdict.citation, await catalogCitationEvidence(entryRoot, verdict.citation, { stateDir: instanceStateDir() }))
           : undefined;
-        const decision = decideTriage({ verdict, changedFiles, citation });
+        const decision = decideTriage({ verdict, changedFiles, citation, unapplied });
         // A verdictless repair may retain only the proposal whose complete file scope it preserves.
         const result = decision.action === "error" && decision.cause === "unparseable_verdict" &&
           previous?.decision.action === "propose" && changedFiles.length === previous.changedFiles.length &&

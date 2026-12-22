@@ -93,19 +93,23 @@ export function reviewPrecedence(input: {
 
 type Row = Record<string, unknown>;
 type Log = (step: string, extra?: Record<string, unknown>) => void;
-type HeadView = { prNumber: number; headSha: string; checksState: string };
+type HeadView = { prNumber: number; headSha: string; checksState: string; checksGreenSince?: string };
 
-/** The green heads in `prs` whose newest `sweep.disposed` row names `awaiting-review` at the same head, with the
- *  time that wait began (`blocker_since`). A head with no readable start is left out. */
+/** The green heads in `prs` that wait for review, with the time each wait began. A head whose newest `sweep.disposed` row
+ *  names `awaiting-review` at this head waits since that row's `blocker_since`. Any other green head waits since its last
+ *  required check passed (`checksGreenSince`): a pass writes that row only when its walk of the pull request ends, so on
+ *  2026-12-21 #23086 was green at 21:08:59Z and had no such row until 21:28:57Z. A head with neither time is left out. */
 export function waitingGreenHeadsFromLedger(lines: readonly Row[], prs: readonly HeadView[]): WaitingGreenHead[] {
   if (prs.length === 0) return [];
   const prior = priorBlockersFromLedger(lines);
   const heads: WaitingGreenHead[] = [];
   for (const pr of prs) {
+    if (pr.checksState !== "green") continue;
     const blocker = prior.get(pr.prNumber);
-    const sinceMs = blocker?.since === undefined ? Number.NaN : Date.parse(blocker.since);
-    if (pr.checksState !== "green" || blocker?.blocker !== "awaiting-review" || !Number.isFinite(sinceMs)) continue;
-    if (blocker.headSha === undefined || blocker.headSha === pr.headSha) heads.push({ prNumber: pr.prNumber, sinceMs });
+    const recorded = blocker?.blocker === "awaiting-review" && (blocker.headSha === undefined || blocker.headSha === pr.headSha)
+      ? blocker.since : undefined;
+    const sinceMs = Date.parse(recorded ?? pr.checksGreenSince ?? "");
+    if (Number.isFinite(sinceMs)) heads.push({ prNumber: pr.prNumber, sinceMs });
   }
   return heads;
 }

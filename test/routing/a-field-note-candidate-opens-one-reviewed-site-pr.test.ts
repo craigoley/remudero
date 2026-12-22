@@ -27,6 +27,7 @@ import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
 import type { Config } from "#src/lib/config.js";
 import { ghShim } from "#test/helpers/gh-shim.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
+import { readModelTrials } from "#src/lib/model-trial.js";
 import type { GhApiFetcher } from "#src/lib/open-prs-rest.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
 import { writeLedger } from "#test/helpers/ledger-fixture.js";
@@ -246,6 +247,8 @@ async function siteSweep(t: TestContext, importPr: OpenPrView, controlPr: OpenPr
 
 const seenCandidates = (seen: string) => existsSync(seen)
   ? readFileSync(seen, "utf8").trim().split("\n").map((line) => JSON.parse(line) as Record<string, unknown>) : [];
+/** W1-T17712: this fixture's ledger holds no trial result, whatever trials this checkout registers. */
+const NO_TRIAL_RESULT = { state: "not-written", reason: readModelTrials().length === 0 ? "no-registered-trial" : "no-publishable-trial-has-a-result" };
 const tempRoot = (name: string) => mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}site-import-${name}-`));
 const MERGE_SHAPED = /merge|auto_merge|automerge|enablePullRequestAutoMerge|\/reviews|graphql|draft=true|ready_for_review/i;
 const ALLOWED_ENDPOINT = new RegExp("^(POST repos/craigoley/remudero-site/git/(trees|commits|refs)"
@@ -270,7 +273,8 @@ test("W1-T10832: a field-note candidate keeps exactly one site import PR open", 
       verifiedOutcome: { state: "not-written", reason: "site-derive-script-unreadable: ENOENT" },
       decisionModels: { state: "not-written", reason: "no-row-reaches-the-settled-minimum" },
       // W1-T16225: a ledger with no first reviews withholds the Cross-lab review artifact, and the row says so.
-      crossLabReview: { state: "not-written", reason: "no-row-reaches-the-first-review-minimum" } }, "the refresh row records the opened PR");
+      crossLabReview: { state: "not-written", reason: "no-row-reaches-the-first-review-minimum" },
+      modelTrials: NO_TRIAL_RESULT }, "the refresh row records the opened PR");
     assert.equal(github.state.prs.length, 1);
     const [pr] = github.state.prs;
     assert.deepEqual([pr!.head, pr!.base, pr!.draft, pr!.open], [SITE_CONSENTED_DATA_BRANCH, "main", false, true], "one READY PR from the import branch");
@@ -515,7 +519,8 @@ test("W1-T10832: a refused or unchanged stage opens no PR", async (t) => {
     assert.deepEqual(unchanged.refreshRow.siteImport, { state: "unchanged", releaseId: unchanged.row.releaseId,
       verifiedOutcome: { state: "not-written", reason: "site-derive-script-unreadable: ENOENT" },
       decisionModels: { state: "not-written", reason: "no-row-reaches-the-settled-minimum" },
-      crossLabReview: { state: "not-written", reason: "no-row-reaches-the-first-review-minimum" } },
+      crossLabReview: { state: "not-written", reason: "no-row-reaches-the-first-review-minimum" },
+      modelTrials: NO_TRIAL_RESULT },
       "the field-trials.refresh row records unchanged without a PR");
     assert.deepEqual(github.calls, [], "unchanged is never treated as staged: no branch, no PR");
   } finally {

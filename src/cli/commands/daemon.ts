@@ -18,7 +18,7 @@ import { productionDispatchBreakJudge, productionFixProgressJudge } from "../../
 import { ghExec, ghJsonAsync, ghTextAsync, githubInstallationBudget, takeGithubBudgetThrottles } from "../../lib/github-transport.js";
 import type { InstallationBudgetThreadInput } from "../../lib/github-installation-budget.js";
 import { daemonInstallationRegistry, startProcessInstallationBudget } from "../../lib/installation-budget-start.js";
-import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { parseInstanceRegistry } from "../../lib/instance-registry.js";
 import { isTestRunner } from "../../lib/live-write-guard.js";
@@ -47,7 +47,7 @@ import { createGardenerRuntimeWriter } from "../../lib/gardener-runtime.js";
 import { daemonSreLaneInput, resolveSreLaneInstance, sreLaneEnabled, sreLaneStartRow, SRE_LANE_FLOW_SLICE, type SreLaneInput } from "../../lib/sre-lane.js";
 import { daemonSreRunbookHost, daemonSreRunbookPass, readRunbookReceipts, sreRunbookCatalog } from "../../lib/sre-runbooks.js";
 import { daemonBreakerRunbookHost } from "../../lib/breaker-release.js";
-import { APPROVAL_JOBS_DIR, inboxThreadStorePath, publishApprovalJob, queuedJobPath, readApprovalJob, runningJobPath, type ApprovalJob, type RatifyCliHandle } from "../../lib/panel-graph.js";
+import { APPROVAL_JOBS_DIR, approvalJobsWaiting, inboxThreadStorePath, publishApprovalJob, queuedJobPath, readApprovalJob, runningJobPath, type ApprovalJob, type RatifyCliHandle } from "../../lib/panel-graph.js";
 import { createThreadEventSync, registryThreadItems, type InboxResponderDeps } from "../../lib/inbox-responder.js";
 import type { InboxCausalScope } from "../../lib/inbox-thread.js";
 import { gitRecommendationEvidence, RECOMMENDATION_SEED_PATH } from "../../lib/inbox-recommendation.js";
@@ -85,6 +85,7 @@ import { getHeapStatistics } from "node:v8";
 import { sweepInflightLocksWithReceipts } from "../../lib/benchmark-run.js";
 import { ledgerMemoHolders, readLedgerUnionRawLinesAsync, readLedgerUnionRawLinesSync, readLedgerUnionRecordsSync } from "../../lib/ledger-union.js";
 import { runsBundled } from "../../lib/child-entry-argv.js";
+import { installOwnBundleStackMap } from "../../lib/bundle-stack-map.js";
 import { childMeasurementCadenceSpawn, childWipeTestCadenceSpawn, measurementCadenceChildRunner, wipeTestCadenceChildRunner } from "../../lib/measurement-cadence.js";
 import { loadPlan, type Plan } from "../../lib/plan.js";
 import { createPlanTaskMover, opsCatalogOutcomeReader, planTaskMovePorts, type PlanTaskMoveFlag, type PlanTaskMoveSwitch } from "../../lib/plan-task-move-janitor.js";
@@ -233,6 +234,14 @@ export interface ApprovalJobRunner {
   clock?: Clock;
   /** This daemon process, stamped on each claim. A pid cannot say it: a new container reuses the last one's. */
   runner: string;
+}
+
+/** Moves the supervisor's quiet-mode marker (deploy/entrypoint-supervise.sh) to the start of the tick that found nothing:
+ *  that tick read every older input, so the daemon's own earlier writes cannot wake it. Whole seconds, as the shell writes it. */
+export function recordIdleBoundary(stateDir: string, readSinceMs: number): void {
+  const atS = Math.floor(readSinceMs / 1000), path = join(stateDir, "idle-starved.marker");
+  writeFileSync(path, `${fixedClock(atS * 1000).iso()}\n`);
+  utimesSync(path, atS, atS);
 }
 
 /** One admission: the oldest queued job is claimed and started when measured memory fits, and held otherwise.
@@ -1664,6 +1673,8 @@ export async function daemonCommand(
     reviewCommand?: DaemonCommandHost["reviewCommand"];
     /** Lets a test read the options, and so the review request, the landing sweep is handed (W1-T17088). */
     feedbackLandingSweepRungs?: typeof feedbackLandingSweepRungs;
+    /** W1-T17931 test seam: the sha of the code this daemon loaded; absent reads this module's checkout at start. */
+    loadedCodeSha?: string;
     /** Lets tests observe immutable reviewer-code provenance in both sweep builders. */
     buildSweepHook?: DaemonSweepHookBuilder;
     buildSweepLightHook?: DaemonSweepLightHookBuilder;
@@ -1714,6 +1725,8 @@ export async function daemonCommand(
     /** The entry's GC tuning (daemon-memory-policy.ts). Production applies it to this process; a test
      *  injects a recorder so the call is observed without retuning the test runner's own V8. */
     applyMemoryPolicy?: typeof applyDaemonMemoryPolicy;
+    /** W1-T17903: how this main's stacks are mapped. Production reads the bundle's own map; a test injects a recorder. */
+    installStackMap?: typeof installOwnBundleStackMap;
     /** W1-T11770: the GET-only api behind `--shadow-ops-catalog`. Production omits it and gets the source's default. */
     opsCatalogApi?: OpsCatalogApi;
     /** W1-T14860: dispatch's filing reader. Production omits it and uses the process's one prefetch; a test injects a
@@ -1726,6 +1739,8 @@ export async function daemonCommand(
   host: DaemonCommandHost,
   standby?: StandbyBoot,
 ): Promise<number> {
+  // W1-T17903: before the first stack, since Node keeps a map for good once it has parsed it.
+  (deps.installStackMap ?? installOwnBundleStackMap)(runsBundled());
   if (standby === undefined && rest.includes("--standby")) return daemonStandbyCommand(rest, deps, host);
   if (currentWorkerSpawnScope() === undefined) return inDaemonSpawnScope(() => daemonCommand(rest, deps, host, standby));
   if (selectedInstanceRegistryEnvPath() !== undefined && !instanceRegistryRuntimePresent()) {
@@ -1876,7 +1891,7 @@ export async function daemonCommand(
   // Pin the loaded review code SHA for this process (W1-T3581). The checkout may advance while it runs.
   // Resolve relative to this module after the move from src/run-task.ts (W1-T9333).
   const daemonModuleRepoDir = dirname(dirname(dirname(dirname(fileURLToPath(import.meta.url)))));
-  const daemonLoadedCodeSha = (() => {
+  const daemonLoadedCodeSha = deps.loadedCodeSha ?? (() => {
     try {
       return execFileSync("git", ["-C", daemonModuleRepoDir, "rev-parse", "HEAD"], {
         encoding: "utf8",
@@ -2596,7 +2611,7 @@ export async function daemonCommand(
   const requestLandingReview: LandingReviewRequest = makeLandingReviewRequest(
     log,
     (prArg: string, rest: string[], opts: Record<string, unknown>) =>
-      decideReviewPath(() => checkReviewerCodeFreshnessAsync(effectiveRepoRoot, process.env),
+      decideReviewPath(() => checkReviewerCodeFreshnessAsync(effectiveRepoRoot, process.env, { loadedCodeSha: daemonLoadedCodeSha ?? null }),
         (reviewStartFreshness) => (deps.reviewCommand ?? reviewCommand)(prArg, rest, { ...opts, reviewStartFreshness }),
         async (stale) => {
           const key = `${prArg}@${stale.originMainSha}`;
@@ -3050,6 +3065,8 @@ export async function daemonCommand(
         memoryGovernor: daemonMemoryGovernor,
         lastStepBeforeBlock: () => lastReadPlaneStep,
         idleStarvedSupervised: process.env.RMD_IDLE_STARVED_SUPERVISED === "1" && !target.isSelf && !flagValue(rest, "--plan"),
+        approvalJobsWaiting: () => approvalJobsWaiting(dirname(ledgerPath)),
+        recordIdleBoundary: (readSinceMs) => recordIdleBoundary(dirname(ledgerPath), readSinceMs),
         confirmedOpenPrCount: boardOpenPrCount.readConfirmed,
         onPlanReload: (fresh) => {
           activePlanRef.current = fresh;
