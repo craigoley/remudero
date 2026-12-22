@@ -7,6 +7,9 @@ const HOUR = 3_600_000;
 const NOW = Date.UTC(2026, 11, 21, 12);
 const ago = (hours: number) => new Date(NOW - hours * HOUR).toISOString();
 const REWRITE = "fix-round-expectation-rewrite: the round changes a test's expected value the answered finding does not name at";
+/** The reason src/cli/commands/fix.ts writes for a refused scope amendment, after a partial repair or without one. */
+const scopeRefusal = (path: string, repairedHead?: string) => `non-test paths need scope (test-path: ${path})` +
+  (repairedHead ? `. In-scope repairs pushed in ${repairedHead}. Scope still needed for ${path}` : "");
 const refused = (pr: number, hours: number, reason: string): LedgerRecord => ({ step: "fix.commit_refused", ts: ago(hours), pr_number: pr, reason });
 
 /** Every distinct fix-lane origin key the ops catalog held on 2026-12-21, and the class each belongs to. */
@@ -44,6 +47,11 @@ test("one rule's refusals on different lines are one fix-lane class, and each ke
     "commit-refused:non-test paths need scope (test-path)", "commit-refused:non-test paths need scope (shard-not-found)", "stood-down:rung.needs_design"]);
   assert.match(events[0]!.evidence, /test\/a\.test\.ts/);
   assert.match(events[1]!.evidence, /test\/b\.test\.ts/);
+
+  const scope = defectEventsOf([refused(6, 3, scopeRefusal("test/d.test.ts#D")), refused(7, 2, scopeRefusal("test/e.test.ts#E", "a".repeat(40))),
+    refused(8, 1, scopeRefusal("test/f.test.ts#F", "b".repeat(40)))], NOW);
+  assert.deepEqual([...new Set(scope.map(e => e.key))], ["commit-refused:non-test paths need scope (test-path)"]);
+  assert.match(scope[1]!.evidence, /In-scope repairs pushed in a{40}\. Scope still needed for test\/e\.test\.ts#E/);
 });
 
 test("every fix-lane origin the ops catalog holds maps to its class once, and mapping it again changes nothing", () => {
@@ -59,20 +67,26 @@ test("a remedy filed under an older key keeps its history: queued and withdrawn 
     [refused(1, 9, reason), refused(1, 7, reason), refused(2, 1, reason)],
     [{ id: "W1-T9001", status: "queued", retired: false, files: [], ...task } as never],
     new Map([[1, { state: "closed", at: ago(6) }], [2, { state: "closed", at: ago(0.5) }]]) as never, { ok: true, interventions: [] }, NOW);
-  const now = `${REWRITE} test/new.test.ts: "assert.equal(new, 3)"`;
-  const older = `${FIX_LANE_LADDER.prefix}:commit-refused:${REWRITE} test/old.test.ts: "assert.equal(old, 1)"`;
-  const states = (inv: ReturnType<typeof read>) => inv.ladder.map(r => [r.cause, r.state, r.rung]);
-  const cls = "commit-refused:fix-round-expectation-rewrite";
+  for (const { now, old, cls } of [
+    { now: `${REWRITE} test/new.test.ts: "assert.equal(new, 3)"`, old: `${REWRITE} test/old.test.ts: "assert.equal(old, 1)"`,
+      cls: "commit-refused:fix-round-expectation-rewrite" },
+    // A remedy filed before any partial repair holds the refusals that follow one, and the other way round.
+    { now: scopeRefusal("test/new.test.ts#N", "a".repeat(40)), old: scopeRefusal("test/old.test.ts#O"), cls: "commit-refused:non-test paths need scope (test-path)" },
+    { now: scopeRefusal("test/new.test.ts#N"), old: scopeRefusal("test/old.test.ts#O", "<sha>"), cls: "commit-refused:non-test paths need scope (test-path)" },
+  ]) {
+    const older = `${FIX_LANE_LADDER.prefix}:commit-refused:${old}`;
+    const states = (inv: ReturnType<typeof read>) => inv.ladder.map(r => [r.cause, r.state, r.rung]);
 
-  const queued = read(now, { origin: older });
-  assert.deepEqual(states(queued), [[cls, "in_progress", 1]]);
-  assert.equal(queued.next, undefined);
+    const queued = read(now, { origin: older });
+    assert.deepEqual(states(queued), [[cls, "in_progress", 1]]);
+    assert.equal(queued.next, undefined);
 
-  const withdrawn = read(now, { origin: older, status: "blocked", retired: true });
-  assert.deepEqual(states(withdrawn), [[cls, "retired", 1]]);
-  assert.equal(withdrawn.next, undefined);
+    const withdrawn = read(now, { origin: older, status: "blocked", retired: true });
+    assert.deepEqual(states(withdrawn), [[cls, "retired", 1]]);
+    assert.equal(withdrawn.next, undefined);
 
-  const merged = read(now, { origin: older, status: "merged", mergedAt: ago(5) });
-  assert.equal(merged.ladder[0]?.cause, cls);
-  assert.equal(merged.ladder[0]?.effect?.before.k, 4); // PR-hours: nine and seven hours ago until the close six hours ago
+    const merged = read(now, { origin: older, status: "merged", mergedAt: ago(5) });
+    assert.equal(merged.ladder[0]?.cause, cls);
+    assert.equal(merged.ladder[0]?.effect?.before.k, 4); // PR-hours: nine and seven hours ago until the close six hours ago
+  }
 });
