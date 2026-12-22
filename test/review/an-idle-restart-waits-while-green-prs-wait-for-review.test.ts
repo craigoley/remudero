@@ -16,6 +16,7 @@ import { loadPlan } from "#src/lib/plan.js";
 import * as precedence from "#src/lib/review-precedence.js";
 import { registerChildWork, resetChildWork, settleChildWork } from "#src/lib/sweep.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
+import { hostIndependentDaemonDeps } from "#test/helpers/daemon-host-pins.js";
 
 const MINUTE = 60_000;
 const START = Date.parse("2026-12-21T00:00:00Z");
@@ -51,6 +52,7 @@ async function idleDaemon(waitingAt: (minute: number) => readonly number[] | und
   const minute = () => (nowMs - START) / MINUTE;
   const rows: { step: string; minute: number; extra: Record<string, unknown> }[] = [];
   const summary = await runDaemon(loadPlan(plan), {
+    ...hostIndependentDaemonDeps(),
     refreshMerged: () => () => true,
     runOne: async (taskId) => ({ taskId, runId: "unused", merged: true, costUsd: 0, verdict: "merged" }),
     now: () => new Date(nowMs),
