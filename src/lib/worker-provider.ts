@@ -4779,18 +4779,14 @@ export const FOUNDRY_OPUS_PRICE: OpenWeightPrice = {
   reservationInputUsdPerMillion: 8, readAt: "2026-09-24",
 };
 
-/**
- * Foundry Sonnet 5.5, through the SAME /anthropic adapter as Opus (W1-T4785). List price
- * $2 input / $10 output per million, read 2026-09-29. A cache write is reserved at 2x input, the
- * same discipline as the Opus row, so a later cache_control cannot undercount.
- */
+/** Foundry Sonnet, through the SAME /anthropic adapter as Opus (W1-T4785). List price read 2026-09-29. A cache write is
+ *  reserved at 2x input, as in the Opus row, so a later cache_control cannot undercount. */
 export const FOUNDRY_SONNET_PRICE: OpenWeightPrice = {
   inputUsdPerMillion: 2, outputUsdPerMillion: 10, cachedInputUsdPerMillion: 0.1,
   reservationInputUsdPerMillion: 4, readAt: "2026-10-07",
 };
 
-/** The deployment -> price table the Foundry Claude adapter serves. A deployment absent from it is
- *  not a Foundry Claude deployment, and the adapter refuses it. */
+/** Deployment -> price for the Foundry Claude adapter, which refuses a deployment absent from it. */
 export const FOUNDRY_CLAUDE_PRICES: Readonly<Record<string, OpenWeightPrice>> = {
   "claude-haiku-5-5": FOUNDRY_HAIKU_PRICE,
   "claude-opus-5-6": FOUNDRY_OPUS_PRICE,
