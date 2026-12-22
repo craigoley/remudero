@@ -11,6 +11,7 @@ import { REPO_ROOT } from "#test/helpers/repo-root.js";
 type Disk = { usedPct: number; freeBytes: number };
 type Step = { name: string; at: string[]; run: (at: string[]) => number | void | Promise<number | void> };
 type Row = { step: string; freed: Record<string, { entries?: number; bytes: number }>; freed_bytes: number; failed?: Record<string, string>; relieved: boolean };
+// @ts-expect-error The executable .mjs module has no declarations.
 const relief = (await import("#scripts/disk-relief.mjs")) as {
   main: (opts: { env: NodeJS.ProcessEnv; argv: string[]; now?: number; read?: (at: string) => Disk; steps?: Step[] }) => Promise<number>;
   readDisk: (at: string) => Disk;
