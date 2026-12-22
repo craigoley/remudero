@@ -290,12 +290,13 @@ test("W1-T12159 criterion 4: the recovered row names the GitHub comment as its s
 });
 
 test("the next sweep checks the recovered verdict's reviewer-code freshness", async (t) => {
-  const comments = [comment(renderReviewEvidenceRecord(ROW))];
-  const { pr, deps } = await sweep(t, comments);
+  const comments = [comment(renderReviewEvidenceRecord({ ...ROW, state: "failure" }))];
+  const { pr, deps } = await sweep(t, comments, "failure");
   const checked: unknown[] = [];
   let pendingPosts = 0;
   let reviewers = 0;
-  await withGhShim(reads(comments), () => runSweep([{ ...pr, priorReviewAttemptsForInput: 1 }], {
+  await withGhShim(reads(comments, "failure"), () => runSweep([{ ...pr, priorReviewAttemptsForInput: 1,
+    unmetCriteria: [{ ...CRITERION, met: false, reason: "not shown", proof_exec: "executed_fail" }] }], {
     ...deps,
     reviewerCodeAdvance: {
       judge: async codeSha => {
@@ -308,7 +309,7 @@ test("the next sweep checks the recovered verdict's reviewer-code freshness", as
       },
     },
     postReview: () => { reviewers++; },
-    arm: () => "armed",
+    arm: () => "armed", dispatchFix: () => {},
   }));
   assert.deepEqual(checked, [REVIEWER_CODE]);
   assert.equal(pendingPosts, 0);

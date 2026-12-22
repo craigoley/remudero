@@ -5,7 +5,7 @@ import { test, type TestContext } from "node:test";
 import { pathToFileURL } from "node:url";
 import { CROSS_LAB_PREFERENCE_LIVE_AT } from "#src/lib/field-trials-cross-lab-review.js";
 import type { ModelFieldNoteBody } from "#src/lib/field-trials-field-note.js";
-import { SITE_CROSS_LAB_REVIEW_FILE, SITE_CROSS_LAB_REVIEW_SCRIPT, SITE_STAGE_SCRIPT,
+import { SITE_CONSENTED_DATA_BRANCH, SITE_CROSS_LAB_REVIEW_FILE, SITE_CROSS_LAB_REVIEW_SCRIPT, SITE_STAGE_SCRIPT,
   syncFieldNoteSiteImport, type FieldNoteExport, type SiteCrossLabReviewSource } from "#src/lib/field-trials-site-import.js";
 import type { GhApiFetcher } from "#src/lib/open-prs-rest.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
@@ -13,8 +13,8 @@ import { gitRepo } from "#test/helpers/git-repo.js";
 const NOW = "2026-12-06T22:00:00.000Z";
 const NOTE = { releaseId: "fn-2026-12-05-2026-12-06-abc", asOf: "2026-12-06T12:00:00.000Z" } as ModelFieldNoteBody;
 const SITE_SUMMARY = `## Daily field note candidate: ${NOTE.releaseId}\n\n- Window: 2026-12-05 to 2026-12-06 UTC.\n`;
-const REVIEW = "- Review: the fleet reviews this PR; the owner merge of this PR is the only publication gate.";
-const BRANCH = "field-trials/daily-field-note";
+const REVIEW = "- Review: every file here is a kind of data the owner approved for standing publication on 2026-12-21; the fleet merges this PR once its checks and review pass.";
+const BRANCH = SITE_CONSENTED_DATA_BRANCH;
 const PR = { number: 600, html_url: "https://github.com/craigoley/remudero-site/pull/600" };
 const CROSS_LAB_REVIEW: SiteCrossLabReviewSource = {
   receipts: ["owner-2026-10-27-craig-oley"],
