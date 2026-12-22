@@ -2,7 +2,7 @@ import { isImprovementBoundProposal, isReviewedImprovementDraft, runImprovementA
 import { compositionHoldEdge, findReleasePlanInCatalogs, findTaskInCatalogs, catalogTaskContract, opsFixTaskContextDigest, loadLocalReleasePlan, readVerifyHumanCadencePlan, type TaskLookupOptions } from "./lib/task-lookup.js";
 import type { OpsCatalogApi, OpsCatalogBoundsIo, OpsCatalogSnapshot } from "./lib/ops-catalog-source.js";
 import { catalogReferentPlan, readEscalationOpsSnapshot } from "./lib/escalation-referent.js";
-import { catalogOrigins } from "./lib/catalog-origins.js";
+import { catalogOrigins, openFilingOf } from "./lib/catalog-origins.js";
 import { operatorReleaseContractChanged, operatorReleasePin, qualifyReleaseEvidence, readReleaseLedgerLines, releaseContractPins, type ReleaseEvidence } from "./lib/operator-release.js";
 import {
   buildSweepEffects as buildSweepEffectsFromModule,
@@ -27798,6 +27798,7 @@ export async function gardenCheckoutAsync(opts: GardenCheckoutOpts): Promise<Gar
       // W1-T13169: the id was reserved in the public repository, so a destination landing releases it there.
       ...(at ? { reservationGitAsync: (args: string[]) => gitAt(opts.repoDir)(...args) } : {}),
     }) } : {}),
+    destinationGit: (at) => gitAt(at.checkoutDir),
     openDestination: async (at) => {
       const destRoot = join(opts.worktreesRoot, `${branch}-plan-destination`);
       await worktreeAddAsync(at.checkoutDir, destRoot, branch, "origin/main", { log: opts.log });
@@ -27850,11 +27851,13 @@ interface GardenLandIo {
   landTaskFiles?: (inputs: TaskFileInput[], at?: PlanDestinationRepository) => Promise<TaskFilesLandingResult>;
   /** W1-T12212: a worktree of the destination checkout at its origin/main, on the garden branch. Async checkout only. */
   openDestination?: (at: PlanDestinationRepository) => Promise<{ root: string; git: (...args: string[]) => Promise<string>; dispose: () => Promise<void> }>;
+  /** W1-T17968: git in the destination checkout itself, to read what it already holds. Async checkout only. */
+  destinationGit?: (at: PlanDestinationRepository) => (...args: string[]) => Promise<string>;
 }
 
 /** W1-T12212: where a land goes. Every path a new task file: the destination. Every path an edit, or any path that is
  *  not a task file: the checkout's own repository. New and edited task files together: refused. */
-function* gardenLandTarget(opts: GardenCheckoutOpts, root: string, paths: readonly string[], git: GardenLandIo["git"]): Steps<PlanDestinationRepository | "own" | "refused"> {
+function* gardenLandTarget(opts: GardenCheckoutOpts, root: string, paths: readonly string[], io: GardenLandIo): Steps<PlanDestinationRepository | "own" | "refused"> {
   const at = opts.taskDestination;
   if (at === undefined || paths.length === 0) return "own";
   const shardDir = relative(root, join(resolveRepoLayout(root).planDir, "tasks.d"));
@@ -27862,7 +27865,7 @@ function* gardenLandTarget(opts: GardenCheckoutOpts, root: string, paths: readon
   const fresh: string[] = [];
   for (const relPath of paths) {
     try {
-      yield* step(() => git("cat-file", "-e", `HEAD:${relPath}`));
+      yield* step(() => io.git("cat-file", "-e", `HEAD:${relPath}`));
     } catch {
       fresh.push(relPath); // main does not hold the path: a new task file
     }
@@ -27874,6 +27877,11 @@ function* gardenLandTarget(opts: GardenCheckoutOpts, root: string, paths: readon
   };
   if (fresh.length < paths.length) return refuse("a land that adds a task file and edits another goes to two repositories; land each apart");
   if (at.outcome === "unreadable") return refuse(`the plan destination is unreadable, so no new task file is filed: ${at.reason}`);
+  // W1-T17968: the one way into the destination for every gardener, so no filing path can leave this out.
+  for (const relPath of io.destinationGit === undefined ? [] : fresh) {
+    const filed = yield* step(() => openFilingOf(readFileSync(join(root, relPath), "utf8"), shardDir, io.destinationGit!(at)));
+    if (filed !== undefined) return refuse(`the cause ${filed.origin} is already filed as ${filed.id}, which is open`);
+  }
   opts.log(`${opts.name}.garden_plan_destination`, { outcome: "destination", paths, repository: `${at.owner}/${at.repo}` });
   return { owner: at.owner, repo: at.repo, checkoutDir: at.checkoutDir };
 }
@@ -27969,7 +27977,7 @@ function* gardenLandSteps(
     opts.log(`${opts.name}.garden_sealed_landing`, { outcome: "refused", paths, pr_url: null, error: `this checkout lands only files under ${under}` });
     return undefined;
   }
-  const target = yield* gardenLandTarget(opts, root, paths, io.git);
+  const target = yield* gardenLandTarget(opts, root, paths, io);
   if (target === "refused") return undefined;
   // W1-T12221: an edit of task files rides the shared landing PR, unless the caller keeps its own PR.
   const only = opts.taskFilesOnly === true && io.landTaskFiles !== undefined;
