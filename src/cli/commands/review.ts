@@ -60,7 +60,7 @@ import { planDestinationRepository } from "../../lib/plan-destination.js";
 import {
   landReviewFindingsAsync, planDestinationCheckoutPresent, queuedRecordHome, reviewFindingsRelPath, type LandFeedbackResult,
 } from "../../lib/feedback-landing.js";
-import { defaultOpsCatalogApi, type OpsCatalogApi } from "../../lib/ops-catalog-source.js";
+import { defaultOpsCatalogApi, readOpsRecordAsOf, type OpsCatalogApi } from "../../lib/ops-catalog-source.js";
 import { resolveMount, type Mount } from "../../lib/mounts.js";
 import { resolveRiskJudgeMount } from "../../lib/risk-judge.js";
 import { runShadowJudge, SHADOW_JUDGE_MAX_BUDGET_USD } from "../../lib/shadow-judge.js";
@@ -1856,14 +1856,30 @@ export async function readStandingReviewTerminal(owner: string, repo: string, pr
   }
 }
 
-/** W1-T14974: an ops task's files: at the PR merge base, through the gate's shared catalog reader
- *  ({@link readOpsScopeAtMergeBase}: ops main as of the merge base's commit time). Any read it cannot make answers
- *  `unreadable`, which the caller names as an unenforced scope and never refuses on. */
-async function opsScopeAtPrMergeBase(taskId: string, headSha: string, headCheckoutDir: string | undefined,
+/** W1-T17779: the scope from the task's own record at the merge base's time, in seven reads. The whole catalog of
+ *  that time costs one read for every record amended since. Undefined when the one record cannot settle it. */
+async function oneOpsRecordScope(taskId: string, mergeBase: string, root: string, stateDir: string,
+  api: OpsCatalogApi | undefined): Promise<OpsMergeBaseScope | undefined> {
+  const destination = planDestinationRepository(stateDir);
+  if (destination.outcome !== "named") return undefined;
+  const until = (await hostWorktreeGitAsync(root, ["show", "-s", "--format=%cI", mergeBase])).trim();
+  const record = await readOpsRecordAsOf({ repository: `${destination.owner}/${destination.repo}` }, taskId, until, api ?? defaultOpsCatalogApi());
+  if (record.outcome === "found") return { outcome: "found", files: record.task.files };
+  return record.outcome === "absent" ? { outcome: "absent" } : undefined;
+}
+
+/** W1-T14974: an ops task's files: at the PR merge base, from its one record ({@link oneOpsRecordScope}) or, when that
+ *  cannot settle it, through the gate's shared catalog reader ({@link readOpsScopeAtMergeBase}: ops main as of the merge
+ *  base's commit time). Any read it cannot make answers `unreadable`, which the caller names as an unenforced scope and
+ *  never refuses on. */
+export async function opsScopeAtPrMergeBase(taskId: string, headSha: string, headCheckoutDir: string | undefined,
   configRoot: string | undefined, api: OpsCatalogApi | undefined): Promise<OpsMergeBaseScope> {
   if (headCheckoutDir === undefined || configRoot === undefined) return { outcome: "unreadable" };
   return hostWorktreeGitAsync(headCheckoutDir, ["merge-base", "origin/main", headSha])
-    .then(mergeBase => readOpsScopeForReview(taskId, mergeBase.trim(), headCheckoutDir, join(configRoot, "state"), api))
+    .then(async (answer) => {
+      const read = [taskId, answer.trim(), headCheckoutDir, join(configRoot, "state"), api] as const;
+      return await oneOpsRecordScope(...read) ?? await readOpsScopeForReview(...read);
+    })
     .catch(() => /* git and catalog errors can carry private catalog details; unreadable is named by the caller */ ({ outcome: "unreadable" as const }));
 }
 
