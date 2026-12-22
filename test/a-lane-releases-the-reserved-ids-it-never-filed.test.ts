@@ -124,9 +124,9 @@ async function runTriage(fileIds: string[]) {
         for (const id of fileIds) {
           writeFileSync(join(args.cwd, "plan", "tasks.d", `${id}-fixture.yaml`), [
             `- id: ${id}`, `  title: "a clean task ${id} filed for the W1-T9488 proof"`, TASK_FIELDS, "  origin: architect",
-            "  files: [test/a-lane-releases-the-reserved-ids-it-never-filed.test.ts]", "  acceptance:",
+            "  files: [test/filed-fixture.test.ts]", "  acceptance:",
             '    - claim: "the thing holds"',
-            '      proof: "unit test: test/a-lane-releases-the-reserved-ids-it-never-filed.test.ts"', "",
+            '      proof: "grep: the filed line in test/filed-fixture.test.ts"', "",
           ].join("\n"));
         }
         return fakeWorker(`PROPOSED: file ${fileIds.join(", ")} for feedback#${feedbackId}`);
