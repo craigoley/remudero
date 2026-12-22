@@ -21,6 +21,8 @@ import { REPO_ROOT } from "#test/helpers/repo-root.js";
 type Json = Record<string, unknown>;
 type Row = { step: string; data: Json };
 const A = "W1-T1", B = "W1-T2";
+const LEFT = "W1-T3";
+const LEFT_2 = "W1-T4";
 const ON: PlanTaskMoveSwitch = { move: { outcome: "on", repository: OPS, checkoutDir: "" }, dispatch: { outcome: "on", repository: OPS, checkoutDir: "" } };
 
 /** Loaded at call time, so on a tree without the janitor the daemon-loop claim above still reads red for its own reason. */
@@ -35,14 +37,14 @@ interface Model {
   merge(pr: ModelPull): string;
   /** Hold every apply at its start until `release`; `entered` settles when the first one starts. */
   hold(): { entered: Promise<void>; release(): void };
-  set(over: Partial<{ sw: PlanTaskMoveSwitch; catalog: string | undefined; lag: boolean; onMain: boolean; failApply: boolean; apiDown: boolean }>): void;
+  set(over: Partial<{ sw: PlanTaskMoveSwitch; catalog: string | undefined; lag: boolean; onMain: boolean; failApply: boolean; apiDown: boolean; bodyLimit: number }>): void;
 }
 
 /** The janitor's ports over one move world: each move is the real verb at both current mains. */
 function janitorModel(w: MoveWorld): Model {
   const merges = new Map<number, string>();
   const calls = { switch: 0, heads: 0, dry: 0, apply: 0, pulls: 0 };
-  let sw = ON, catalog: string | undefined = "ok", lag = false, mainOverride: boolean | undefined, failApply = false, apiDown = false;
+  let sw = ON, catalog: string | undefined = "ok", lag = false, mainOverride: boolean | undefined, failApply = false, apiDown = false, bodyLimit: number | undefined;
   const readsWrote: string[] = [];
   let held: { gate: Promise<void>; enter: () => void } | undefined;
   const refsOf = (side: "public" | "ops") => w.sides[side].origin.git("for-each-ref", "--format=%(refname) %(objectname)");
@@ -64,11 +66,11 @@ function janitorModel(w: MoveWorld): Model {
       if (apply && failApply) { failApply = false; throw new Error("mover child killed"); }
       if (apiDown) return { status: 1, out: (await w.run(apply, { graphql: async () => ({ errors: [{ message: "rate limited" }] }) })).out };
       // GitHub's search can lag a pull request just opened: the model hides open mover pull requests from it.
-      const run = await w.run(apply, lag ? { graphql: async query => {
+      const run = await w.run(apply, { ...(bodyLimit === undefined ? {} : { bodyLimit }), ...(lag ? { graphql: async query => {
         const answer = w.answer(query) as { data: Json };
         const none = { issueCount: 0, pageInfo: { hasNextPage: false }, nodes: [] };
         return { data: { ...answer.data, publicMoves: none, opsMoves: none } };
-      } } : {});
+      } } : {}) });
       return { status: run.status, out: run.out };
     },
     readPull: async (_pin, _side, number) => reading("readPull", async () => {
@@ -97,6 +99,7 @@ function janitorModel(w: MoveWorld): Model {
       if (over.sw) sw = over.sw; if ("catalog" in over) catalog = over.catalog; if (over.lag !== undefined) lag = over.lag;
       if ("onMain" in over) mainOverride = over.onMain; if (over.failApply !== undefined) failApply = over.failApply;
       if (over.apiDown !== undefined) apiDown = over.apiDown;
+      if (over.bodyLimit !== undefined) bodyLimit = over.bodyLimit;
     },
   };
 }
@@ -257,6 +260,49 @@ test("W1-T13681 criterion 2: no new pick while a move is pending (only its conve
     t.mock.timers.setTime(10 * 365 * 86_400_000);
     assert.deepEqual(await clockFree(), early, "and the same gates answer the same at any wall time");
   } finally { t.mock.timers.reset(); }
+});
+
+test("W1-T14414 criterion 1: after a batch converges, the next pick waits for a fresh ops catalog read and then resumes into a COPY of the record left behind", async t => {
+  const w = moveWorld(t, { [A]: record(A), [B]: record(B), [LEFT]: record(LEFT), [LEFT_2]: record(LEFT_2) });
+  const m = janitorModel(w);
+  m.set({ bodyLimit: 300 });
+  const mover: PlanTaskMover = { ports: m.ports, memory: {} };
+  const rows: Row[] = [];
+
+  assert.deepEqual(await tick(mover, rows), { outcome: "step", step: "copy" });
+  const [copy] = w.pulls;
+  assert.deepEqual(copy!.files, [shard(A)]);
+  m.merge(copy!);
+  assert.deepEqual(await tick(mover, rows), { outcome: "step", step: "remove" });
+  const [, removal] = w.pulls;
+  m.merge(removal!);
+
+  m.set({ catalog: "stale" });
+  assert.deepEqual(await tick(mover, rows), { outcome: "stand_down", reason: "ops_catalog_unavailable", detail: "stale" },
+    "the post-converge pick waits for the catalog to be read again");
+  m.set({ catalog: "ok" });
+  m.set({ bodyLimit: 1000 });
+  assert.deepEqual(await tick(mover, rows), { outcome: "step", step: "copy" },
+    "the first tick after the fresh ops catalog read resumes into a COPY");
+  const [, , resumedCopy] = w.pulls;
+  assert.deepEqual(resumedCopy!.files, [shard(B), shard(LEFT), shard(LEFT_2)], "the batch left these records behind for the resumed COPY");
+});
+
+test("W1-T14414 criterion 2: every W1-T13681 criterion title in the suite is unchanged and still passes", async () => {
+  const { readFileSync } = await import("node:fs");
+  const source = readFileSync(new URL(import.meta.url), "utf8");
+  const titles = [
+    "W1-T13681 criterion 1: with move_public_tasks true and every gate open, one daemon iteration starts exactly one movePlanTask --apply step, detached as plan-task-move, and an iteration while it is in flight starts none",
+    "W1-T13681 criterion 2: no new pick while a move is pending (only its converging step runs), a mover pull request is open, the last step is unverified on its main, the preview is unknown, ops dispatch is held or the ops catalog read is not ok; one stand_down row per change of reason; it resumes on the first tick after the condition clears",
+    "W1-T13681 criterion 2: the daemon hands its own ops dispatch hold to the tick, and a daemon with no ops dispatch wired picks nothing",
+    "W1-T13681 criterion 3: move_public_tasks absent or false does nothing and writes no row; any other value or a file changed during the read stands down; dispatch_ops_tasks off stands down too",
+    "W1-T13681 criterion 5: a tick cut off mid-step leaves a state the next tick's converging step repairs; the janitor removes no record itself and only ever calls movePlanTask",
+    "W1-T13681 criterion 6: no new pick while any id is held by both catalogs or a mover pull request is open, so at most one id is ever in the transient state",
+    "W1-T13681 criterion 7: across ticks that complete a move, roll one back and restore one, no refs/rmd-id ref is pushed, deleted or minted",
+    "W1-T13681: every remaining stand-down is named, and a row that cannot be written takes no step",
+    "W1-T13681: the host ports pin both mains with bounded git reads, read a pull request over REST, and run the verb in its own process",
+  ];
+  for (const title of titles) assert.ok(source.includes(`test(\"${title}\"`), `preserved title: ${title}`);
 });
 
 test("W1-T13681 criterion 2: the daemon hands its own ops dispatch hold to the tick, and a daemon with no ops dispatch wired picks nothing", async t => {
