@@ -4798,7 +4798,7 @@ function nodeTestTimedOutOnly(stdout: string): string | undefined {
 
 export const MODULE_LOAD_ERROR_RE = /Cannot find (?:package|module)|ERR_MODULE_NOT_FOUND/i;
 /** W1-T17820: a file, package or export the checkout does not have. It stays missing while the files and install do. */
-const MISSING_IMPORT_RE = /Cannot find (?:package|module)|ERR_MODULE_NOT_FOUND|does not provide an export named/i;
+export const MISSING_IMPORT_RE = /Cannot find (?:package|module)|ERR_MODULE_NOT_FOUND|does not provide an export named/i;
 function recordLoadError(w: WhitelistedProof, output: string): void {
   w.loadError = output.split("\n").find((line) => MODULE_LOAD_ERROR_RE.test(line))?.trim().slice(0, 180) ?? "test files failed to load";
 }

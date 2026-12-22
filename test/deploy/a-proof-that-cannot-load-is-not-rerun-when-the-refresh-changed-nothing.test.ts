@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { hashInstallInputs, installHashMarkerPath } from "#src/lib/install-hash.js";
-import { execWhitelistedProofAsync, judgeReviewAsync, parseWhitelistedProof, ProofCannotLoadError, registerReviewerCheckout,
+import { execWhitelistedProofAsync, judgeReviewAsync, MISSING_IMPORT_RE, parseWhitelistedProof, ProofCannotLoadError, registerReviewerCheckout,
   type ProofExecutionDeps } from "#src/lib/review.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import { inlineJudgedTally } from "#test/helpers/judged-pool-run.js";
@@ -89,6 +89,9 @@ test("W1-T17820 criterion 2: an install that changed, or that cannot be shown un
 });
 
 test("W1-T17820 criterion 3: a load failure that names no missing import still gets its second run", async t => {
+  assert.equal(MISSING_IMPORT_RE.test(MISSING_EXPORT), true);
+
+  assert.equal(MISSING_IMPORT_RE.test(UNNAMED), false);
   const { cwd } = checkoutOn(t, "generation");
   assert.deepEqual(await runProof(cwd, [cannotLoad(UNNAMED), PASSED]), { runs: 2, result: "pass", rerun: "ran" });
 });
