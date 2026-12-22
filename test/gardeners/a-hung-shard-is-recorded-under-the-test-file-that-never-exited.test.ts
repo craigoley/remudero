@@ -37,6 +37,9 @@ const streamed = (log: string, tailLines: number) => {
   return reducer.finish();
 };
 
+const bothReaders = (lines: readonly string[], tailLines = 20) =>
+  [["whole", extractCiFailureRegion(stamped(lines), tailLines)], ["streamed", streamed(stamped(lines), tailLines)]] as const;
+
 test("W1-T17782 a hung shard is recorded under the test file that never exited", async () => {
   const [failure] = await fetchCiFailuresAsync("o", "r", [
     { name: "ci-shard (7/8)", conclusion: "CANCELLED", detailsUrl: "https://github.com/o/r/actions/runs/1/job/555" },
@@ -56,8 +59,7 @@ test("W1-T17782 a hung shard is recorded under the test file that never exited",
 });
 
 test("W1-T17782 the log tail keeps the started line of the file that never finished, in both readers", () => {
-  const log = stamped(hungShard());
-  for (const [reader, tail] of [["whole", extractCiFailureRegion(log, 20)], ["streamed", streamed(log, 20)]] as const) {
+  for (const [reader, tail] of bothReaders(hungShard())) {
     assert.ok(tail.includes(event(REST, "dequeued", HUNG)), `${reader}: the line sits 300 lines above the cancel`);
     assert.ok(!tail.includes(event(REST, "dequeued", OTHER)), `${reader}: a finished file's line is not kept`);
   }
@@ -70,6 +72,15 @@ test("W1-T17782 invariant: a shard cut short with several files running blames n
   const cut = hungShard().filter((l) => l !== event(REST, "completed", OTHER));
   assert.equal(ciFailureSignature(cut.join("\n")), "timed out after a passing summary");
   assert.equal(ciFailureSignature(streamed(stamped(cut), 20)), "timed out after a passing summary");
+
+  // Files start at different times, so the tail can hold the later start and not the earlier one.
+  const apart = [...cut.slice(0, 6), ...passing(300), event(REST, "dequeued", OTHER), "ok 301 - x", CANCELLED];
+  assert.ok(apart.includes(event(REST, "dequeued", HUNG)), "the earlier file is still running too");
+  for (const [reader, tail] of bothReaders(apart)) {
+    assert.ok(tail.includes(event(REST, "dequeued", OTHER)), `${reader}: the later start is in the tail`);
+    assert.ok(!tail.includes(HUNG), `${reader}: the earlier file is not named`);
+    assert.equal(ciFailureSignature(tail), "timed out after a passing summary", reader);
+  }
 });
 
 test("W1-T17782 invariant: a failing test, a finished shard and an unreadable line keep today's signature", () => {
@@ -79,6 +90,15 @@ test("W1-T17782 invariant: a failing test, a finished shard and an unreadable li
   // An earlier run's unfinished file is not the newest run's.
   const later = [...hungShard().slice(0, -1), event("33333333-3333-4333-8333-333333333333", "selected"), CANCELLED];
   assert.equal(ciFailureSignature(later.join("\n")), "timed out after a passing summary");
+  // A finished file whose start is kept beside an error, and whose finish is not, is still finished.
+  const split = [
+    ...hungShard().slice(0, 5), event(REST, "dequeued", HUNG), "##[error]a step annotation", ...passing(300),
+    event(REST, "completed", HUNG), ...passing(300), CANCELLED,
+  ];
+  for (const [reader, tail] of bothReaders(split)) {
+    assert.ok(tail.includes(event(REST, "dequeued", HUNG)) && !tail.includes(event(REST, "completed", HUNG)), `${reader}: only the start is kept`);
+    assert.equal(ciFailureSignature(tail), "timed out after a passing summary", reader);
+  }
   const torn = ["RMD-TEST-FILE-DIAGNOSTIC {\"phase\":}", "RMD-TEST-FILE-DIAGNOSTIC {\"phase\":\"dequeued\"}", CANCELLED];
   assert.equal(ciFailureSignature(torn.join("\n")), "timed out with no test result");
 });
