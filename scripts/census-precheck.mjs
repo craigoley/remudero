@@ -67,10 +67,6 @@ import {
 import { DEPS_INTERFACE_BASELINE, DEPS_INTERFACE_CEILING_KEYS, depsInterfaceCounts } from "./deps-interface-census.mjs";
 import { HOUSE_LITERALS, houseLiteralCounts, listHouseLayoutSrcFiles, qualifiedRunTaskLayoutSplit } from "./house-layout-census.mjs";
 import {
-  BASELINE_PATH as WRITE_ONLY_LEDGER_STEP_BASELINE, GATE as WRITE_ONLY_LEDGER_STEP_GATE,
-  baselineOrderViolations, formatOrderReport, formatReport, parseBaseline, ratchetVerdict, scanLedgerSteps,
-} from "./write-only-ledger-step-ratchet.mjs";
-import {
   FIXTURE_COPY_CENSUS_FILENAME,
   FIXTURE_COPY_SIGNATURES,
   countFixtureCopiesInTexts,
@@ -2439,6 +2435,7 @@ export function ciScriptRatchetPopulation(ciYamlText, packageJsonText) {
   return [...keys].sort();
 }
 
+const WRITE_ONLY_LEDGER_STEP_BASELINE = "scripts/write-only-ledger-step-baseline.json";
 const WRITE_ONLY_LEDGER_STEP_SCRIPT = "scripts/write-only-ledger-step-ratchet.mjs";
 const WRITE_ONLY_LEDGER_STEP_CLI = fileURLToPath(new URL("./write-only-ledger-step-ratchet.mjs", import.meta.url));
 const WRITE_ONLY_LEDGER_SOURCE = /^src\/.+\.(?:ts|mts|mjs)$/;
@@ -2467,11 +2464,14 @@ export function runWriteOnlyLedgerStepChild({ root, mergeBase, run = spawnSync }
   return { status: res.status, stdout: `${res.stdout ?? ""}${res.error ? `\n${res.error.message}` : ""}` };
 }
 
+// Loaded on use: the ratchet brings two parsers, which only a snapshot that can move it needs.
 function runSnapshotWriteOnlyLedgerStep(snapshot, headPaths, { readHead, readBase }) {
+  const { GATE, baselineOrderViolations, formatOrderReport, formatReport, parseBaseline, ratchetVerdict, scanLedgerSteps } =
+    require("./write-only-ledger-step-ratchet.mjs");
   const scanSources = (paths, read) => scanLedgerSteps(paths.filter((path) => WRITE_ONLY_LEDGER_SOURCE.test(path))
     .map((path) => ({ path, text: read(path) })));
   const scan = scanSources(headPaths, readHead);
-  if (scan.emitted.size === 0) throw new Error(`${WRITE_ONLY_LEDGER_STEP_GATE}: the snapshot scan found no emitted ledger step in src/`);
+  if (scan.emitted.size === 0) throw new Error(`${GATE}: the snapshot scan found no emitted ledger step in src/`);
   const baseline = parseBaseline(readHead(WRITE_ONLY_LEDGER_STEP_BASELINE), WRITE_ONLY_LEDGER_STEP_BASELINE);
   const disorder = baselineOrderViolations(baseline);
   if (disorder.length > 0) return { status: 1, stdout: formatOrderReport(disorder, WRITE_ONLY_LEDGER_STEP_BASELINE) };
