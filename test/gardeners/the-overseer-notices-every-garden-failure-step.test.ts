@@ -50,6 +50,7 @@ const DELIBERATELY_UNCLASSIFIED: Readonly<Record<string, string>> = {
   "gardener_overseer.clear_failed": "the overseer never judges its own rows; the next pass retries the close",
   "gardener_overseer.overseer_failed": "the overseer never judges its own rows; the pass boundary reads this one by name",
   "host_resource.acr_login_failed": "a finding about a host, raised to the operator as its own issue",
+  "host_resource.state_backup_clear_failed": "one issue left open; the next pass retries the close",
   "host_resource.state_backup_failed": "a finding about a host, raised to the operator as its own issue",
   "queue_judge.escalation_close_failed": "one issue left open; the next pass retries the close",
   "queue_judge.row_refused": "one proposed row refused; a pass whose every row is refused writes queue-judge.gardener_failed",

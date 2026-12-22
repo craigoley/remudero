@@ -7,7 +7,7 @@ import { gzipSync } from "node:zlib";
 import { fixedClock } from "#src/lib/clock.js";
 import { hostResourceStatePath, runHostResourcePassAsync, type HostResourcePorts } from "#src/lib/host-resource-gardener.js";
 import { LEDGER_FILENAME } from "#src/lib/ledger-path.js";
-import { readLedgerUnionRecordsSync } from "#src/lib/ledger-union.js";
+import { readLedgerUnionRawLinesAsync } from "#src/lib/ledger-union.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 
 const firstNight = "2026-10-21T00:00:00Z";
@@ -17,7 +17,7 @@ const nextRecovery = "2026-10-24T00:00:00Z";
 const host = "azure";
 const firstIssue = "https://github.com/example/ops/issues/12064";
 const secondIssue = "https://github.com/example/ops/issues/12065";
-const rotation = "ledger.2026-10-22T00-00-00-000Z.ndjson.gz";
+const rotation = "ledger.2026-10-24T00-00-00-000Z.ndjson.gz";
 const failedStep = "host_resource.state_backup_failed";
 const clearedStep = "host_resource.state_backup_cleared";
 const clearFailedStep = "host_resource.state_backup_clear_failed";
@@ -44,12 +44,7 @@ function fixture(t: TestContext) {
     stateDir,
     clock: fixedClock(Date.parse(nextRecovery)),
     readHeartbeats: () => [{ host, payload: `backup_ts=${ts}\nbackup_verdict=${verdict}\nbackup_offhost=${verdict === "ok" ? "ok" : "failed"}\n` }],
-    readBackupCloseAttempts: (host, since) => readLedgerUnionRecordsSync(stateDir, {
-      step: [clearedStep, clearFailedStep],
-      since,
-      where: (row) => row.host === host,
-      refuseIncomplete: true,
-    }),
+    readBackupRows: (since) => readLedgerUnionRawLinesAsync(stateDir, { step: [failedStep, clearedStep, clearFailedStep], since, refuseIncomplete: true }),
     planOrigins: () => [],
     log: (step, extra) => {
       if (step === clearedStep) assert.ok(episode().escalatedAt, "the close is ledgered before the episode is reset");

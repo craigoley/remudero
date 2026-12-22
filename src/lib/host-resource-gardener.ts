@@ -11,9 +11,10 @@ import { gitDirOf } from "./typecheck-buildinfo.js";
 import { landedPrUrl, prepareGardenTaskIds, recordGardenMintTimeout, releaseGardenTaskIds, type GardenTaskIdMinter, runStepsEager, runStepsSyncOnly, type GardenCheckout, type GardenCheckoutAsync, type GardenWorkspacePort } from "./gardener.js";
 import { runStepsAsync, step, type Steps } from "./git-push.js";
 import { LEDGER_FILENAME } from "./ledger-path.js";
-import { readLedgerUnionRecordsSync, type LedgerUnionRecordRead } from "./ledger-union.js";
+import type { LedgerUnionRawRead } from "./ledger-union.js";
 import { createLiveLedgerTail } from "./live-ledger-tail.js";
 import { machineShardLandingRefusal, renderMachineShard, type MachineShardSpec } from "./machine-filing.js";
+import { parseLedger } from "./retro.js";
 import { resolveRepoLayout } from "./repo-layout.js";
 
 /**
@@ -881,7 +882,9 @@ export interface HostResourcePorts {
   openIncidentOrigins?: () => ReadonlySet<string>;
   escalate?: (e: Escalation) => string;
   closeIssue?: (url: string, comment: string) => void | Promise<void>;
-  readBackupCloseAttempts?: (host: string, since?: string) => LedgerUnionRecordRead;
+  /** The backup failure and close rows a corpus cut since `since` holds; it skips rotations, never a row,
+   *  because a failure row is stamped with its receipt's time and that can be days older. */
+  readBackupRows?: (since: string | undefined) => Promise<Pick<LedgerUnionRawRead, "ok" | "unread" | "coldExcluded" | "rawLines">>;
   /** Every `origin:` the plan already holds. */
   planOrigins: () => readonly string[];
   /** File a plan-only task for one persistent grower; returns the PR url. */
@@ -1207,7 +1210,7 @@ function recoverJanitorPasses(stateDir: string, passes: Map<string, string>, now
   }
 }
 
-const BACKUP_FAILED_STEP = `${HOST_RESOURCE}.state_backup_failed`;
+export const BACKUP_FAILED_STEP = `${HOST_RESOURCE}.state_backup_failed`;
 export const BACKUP_CLEARED_STEP = `${HOST_RESOURCE}.state_backup_cleared`;
 export const BACKUP_CLEAR_FAILED_STEP = `${HOST_RESOURCE}.state_backup_clear_failed`;
 
@@ -1215,37 +1218,26 @@ function* clearBackupEscalation(
   ports: HostResourcePorts, host: string, ts: string, offhost: string, episode: BackupEpisode,
 ): Steps<boolean> {
   const evidence = { host, backup_ts: ts, offhost, escalated_at: episode.escalatedAt };
-  const close = ports.closeIssue;
-  if (!close) {
+  const { closeIssue: close, readBackupRows } = ports;
+  if (!close || !readBackupRows) {
     ports.log(BACKUP_CLEAR_FAILED_STEP, { ...evidence, reason: "close_unavailable" });
     return false;
   }
 
-  const history = ports.readBackupCloseAttempts?.(host, episode.escalatedAt);
-  if (history && (!history.ok || history.coldExcluded)) {
+  const history = yield* step(() => readBackupRows(episode.escalatedAt));
+  if (!history.ok || history.coldExcluded) {
     ports.log(BACKUP_CLEAR_FAILED_STEP, { ...evidence, reason: "ledger_unreadable", unread: history.unread, cold_excluded: history.coldExcluded });
     return false;
   }
-  let issueUrl: unknown = episode.issueUrl;
-  if (issueUrl === undefined) {
-    // Legacy failure rows use the receipt time as ts, which can predate escalation by days.
-    const failures = readLedgerUnionRecordsSync(ports.stateDir, {
-      step: BACKUP_FAILED_STEP,
-      where: (row) => row.host === host,
-      refuseIncomplete: true,
-    });
-    if (!failures.ok || failures.coldExcluded) {
-      ports.log(BACKUP_CLEAR_FAILED_STEP, { ...evidence, reason: "ledger_unreadable", unread: failures.unread, cold_excluded: failures.coldExcluded });
-      return false;
-    }
-    issueUrl = failures.rows.at(-1)?.issue_url;
-  }
+  const rows = parseLedger(history.rawLines.join("\n")).filter((row) => row.host === host);
+  // An episode saved before its URL was kept names its issue only on the failure row.
+  const issueUrl: unknown = episode.issueUrl ?? rows.findLast((row) => row.step === BACKUP_FAILED_STEP)?.issue_url;
   if (typeof issueUrl !== "string" || !issueUrl.trim()) {
     ports.log(BACKUP_CLEAR_FAILED_STEP, { ...evidence, reason: "issue_url_unavailable" });
     return false;
   }
   // A close row can survive a stop before the state file records the reset.
-  const lastAttempt = history?.rows.findLast((row) => row.escalated_at === episode.escalatedAt &&
+  const lastAttempt = rows.findLast((row) => row.escalated_at === episode.escalatedAt &&
     row.issue_url === issueUrl && (row.step === BACKUP_CLEARED_STEP || row.step === BACKUP_CLEAR_FAILED_STEP));
   if (lastAttempt?.step === BACKUP_CLEARED_STEP) return true;
 

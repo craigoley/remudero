@@ -485,7 +485,6 @@
     "host_resource.projected",
     "host_resource.recovered",
     "host_resource.sampled",
-    "host_resource.state_backup_failed",
     "host_resource.state_backup_recovered",
     "implement.checkpoint_branch_recreated",
     "implement.checkpoint_judged",
