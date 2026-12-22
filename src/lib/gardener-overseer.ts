@@ -560,7 +560,7 @@ interface LadderReading {
 function ladderReading(row: Row): LadderReading | undefined {
   if (!Array.isArray(row.ladder)) return undefined;
   const ladder = row.ladder.filter(isRecord);
-  const settledStates = new Set(["resolved", "retired", "delegated", "in_progress", "measuring", "escalated"]);
+  const settledStates = new Set(["resolved", "retired", "delegated", "in_progress", "measuring", "escalated", "below_cost"]);
   const settled = ladder.filter(line => settledStates.has(String(line.state))).map(line => String(line.cause));
   const above: string[] = [];
   const prices = Array.isArray(row.priced) ? row.priced.filter(isRecord) : ladder;
