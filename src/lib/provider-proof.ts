@@ -1,10 +1,11 @@
 import type { WorkerProviderId } from "./config-schema.js";
+import { GENERIC_EXIT_CODE, RmdError } from "./errors.js";
 
 /** A worker was about to start on a provider whose sandbox this run has not proven. Thrown before any launch. */
-export class UnprovenProviderError extends Error {
+export class UnprovenProviderError extends RmdError {
   readonly reasonClass = "provider_unproven";
   constructor(readonly provider: WorkerProviderId) {
-    super(`provider '${provider}' has no passed sandbox probe in this run`);
+    super("child_process", GENERIC_EXIT_CODE, `provider '${provider}' has no passed sandbox probe in this run`, { provider });
     this.name = "UnprovenProviderError";
   }
 }
