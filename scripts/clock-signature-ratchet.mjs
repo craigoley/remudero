@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 // Record and ratchet the clock-signature census without hand-editing its JSON ledger.
-// The census remains the policy check; this companion only measures the current tree and
-// records the exact rows it observed.  It deliberately refuses unreadable trees.
+// Use --fix <src path> before pushing to migrate supported ISO conversions onto the Clock port.
 
-import { readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
-import { join, relative, resolve, sep } from "node:path";
+import { mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import { dirname, join, relative, resolve, sep } from "node:path";
 import { parseArgs } from "node:util";
 
 export const DEFAULT_BASELINE_RELATIVE_PATH = "scripts/clock-signature-baseline.json";
@@ -187,6 +187,69 @@ export function shrunkRows(current, baseline) {
   return shrunk;
 }
 
+function isGlobalIdentifier(node, name) {
+  return node?.type === "Identifier" && node.value === name && node.ctxt === 1;
+}
+
+function migrateIsoConversions(root, key, source) {
+  const { parseSync } = createRequire(import.meta.url)("@swc/core");
+  const ast = parseSync(source, { syntax: "typescript" });
+  const clockPath = join(root, "src/lib/clock.js");
+  const clockImport = ast.body.find((node) => node.type === "ImportDeclaration" && !node.typeOnly &&
+    node.source.value.startsWith(".") && resolve(root, dirname(key), node.source.value) === clockPath);
+  const binding = clockImport?.specifiers.find((node) => node.type === "ImportSpecifier" && !node.isTypeOnly &&
+    (node.imported?.value ?? node.local.value) === "fixedClock")?.local;
+  if (!binding) return source;
+
+  const bytes = Buffer.from(source);
+  const edits = [];
+  let shadowed = false;
+  function visit(node) {
+    if (!node || typeof node !== "object") return;
+    if (node.type === "Identifier" && node.value === binding.value && node.ctxt && node.ctxt !== binding.ctxt) {
+      shadowed = true;
+    }
+    if (node.type === "CallExpression" && node.arguments.length === 0 && node.callee.type === "MemberExpression") {
+      const { object, property } = node.callee;
+      const argument = object.arguments?.[0];
+      if (property.type === "Identifier" && property.value === "toISOString" && object.type === "NewExpression" &&
+          isGlobalIdentifier(object.callee, "Date") && object.arguments.length === 1 && !argument.spread &&
+          argument.expression.type === "CallExpression" && isGlobalIdentifier(argument.expression.callee, "Number")) {
+        const start = object.span.start - 1;
+        const end = object.callee.span.end - 1;
+        if (bytes.subarray(start, end + 1).toString() === "new Date(") {
+          edits.push({ start, end, replacement: binding.value },
+            { start: property.span.start - 1, end: property.span.end - 1, replacement: "iso" });
+        }
+      }
+    }
+    for (const value of Object.values(node)) visit(value);
+  }
+  visit(ast);
+  if (shadowed || edits.length === 0) return source;
+
+  const parts = [];
+  let cursor = 0;
+  for (const { start, end, replacement } of edits.sort((a, b) => a.start - b.start)) {
+    parts.push(bytes.subarray(cursor, start), Buffer.from(replacement));
+    cursor = end;
+  }
+  parts.push(bytes.subarray(cursor));
+  return Buffer.concat(parts).toString();
+}
+
+function replaceSource(path, before, after) {
+  const temp = mkdtempSync(join(dirname(path), ".clock-repair-"));
+  try {
+    const staged = join(temp, "source");
+    writeFileSync(staged, after, { encoding: "utf8", mode: statSync(path).mode });
+    if (readFileSync(path, "utf8") !== before) throw new Error("the source changed during repair");
+    renameSync(staged, path);
+  } finally {
+    rmSync(temp, { recursive: true, force: true });
+  }
+}
+
 export function main(argv, deps = {}) {
   const { values } = parseArgs({
     args: argv,
@@ -195,10 +258,16 @@ export function main(argv, deps = {}) {
       baseline: { type: "string" },
       check: { type: "boolean", default: false },
       "no-record": { type: "boolean", default: false },
+      fix: { type: "string" },
     },
   });
   const root = resolve(values.root);
   const baselinePath = resolve(values.baseline ?? join(root, DEFAULT_BASELINE_RELATIVE_PATH));
+  const fix = values.fix;
+  if (fix !== undefined && (values.check || values["no-record"])) {
+    console.error("clock-signature-ratchet: use --fix without --check or --no-record");
+    return 2;
+  }
   let current;
   let baseline;
   try {
@@ -209,9 +278,23 @@ export function main(argv, deps = {}) {
     return 2;
   }
 
-  const next = { ...current };
-  if (values.check || values["no-record"]) {
+  if (values.check || values["no-record"] || fix !== undefined) {
     const grown = growthRows(current, baseline);
+    if (fix !== undefined && grown.length === 1 && grown[0].key === fix) {
+      try {
+        const path = join(root, fix);
+        const source = readFileSync(path, "utf8");
+        const repaired = migrateIsoConversions(root, fix, source);
+        if (repaired !== source && growthRows({ [fix]: scanClockSignaturesFromText(repaired) }, baseline).length === 0) {
+          replaceSource(path, source, repaired);
+          console.log(`clock-signature-ratchet: repaired ${fix}`);
+          return 0;
+        }
+      } catch (error) {
+        console.error(`clock-signature-ratchet: could not repair ${fix}: ${String(error?.message ?? error)}`);
+        return 2;
+      }
+    }
     if (grown.length > 0) {
       console.error(`clock-signature-ratchet: CHECK FAILED -- ${grown.length} growth/new row change(s) require recording`);
       for (const item of grown) {
@@ -225,6 +308,7 @@ export function main(argv, deps = {}) {
     return 0;
   }
 
+  const next = { ...current };
   try {
     const serialized = `${JSON.stringify(next, null, 2)}\n`;
     if (readFileSync(baselinePath, "utf8") !== serialized) {
