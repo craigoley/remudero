@@ -10,7 +10,7 @@ import { RmdError } from "./errors.js";
 import { ghBrokerRouteFor } from "./gh-read-broker-client.js";
 import { ghJsonAsync, createGhCallPacer, githubInstallationBudget, type GhCallPacer } from "./github-transport.js";
 import { isTestRunner } from "./live-write-guard.js";
-import { PlanError, type Plan } from "./plan.js";
+import { PlanError, parseTasksFromYaml, type Plan, type Task } from "./plan.js";
 import { execFileRouted } from "./spawn-helper.js";
 import { createPlanRevisionStore, type PlanRevisionStore } from "./plan-revision-store.js";
 
@@ -336,6 +336,17 @@ interface Pass {
   limits: ReadLimits;
 }
 
+/** A git tree answer's entries, refused unless it is the whole tree asked for. */
+function treeEntries(answer: unknown, treeSha: string): TreeEntry[] {
+  const tree = rec(answer);
+  if (tree.sha !== treeSha || tree.truncated !== false || !Array.isArray(tree.tree)) throw new Refusal("malformed");
+  return tree.tree.map((raw) => {
+    const e = rec(raw);
+    if (typeof e.path !== "string" || typeof e.type !== "string" || typeof e.mode !== "string") throw new Refusal("malformed");
+    return { path: e.path, type: e.type, mode: e.mode, sha: sha(e.sha) };
+  });
+}
+
 async function readTree(api: OpsCatalogApi, repo: string, treeSha: string, pass: Pass): Promise<TreeEntry[]> {
   const counts = pass.counts;
   let entries = pass.kept.trees.get(treeSha);
@@ -345,14 +356,8 @@ async function readTree(api: OpsCatalogApi, repo: string, treeSha: string, pass:
     counts.treeEntries += entries.length;
   } else {
     pass.fetched++;
-    const tree = rec(await get(api, `${repo}/git/trees/${treeSha}`));
-    if (tree.sha !== treeSha || tree.truncated !== false || !Array.isArray(tree.tree)) throw new Refusal("malformed");
-    counts.treeEntries += tree.tree.length;
-    entries = tree.tree.map((raw) => {
-      const e = rec(raw);
-      if (typeof e.path !== "string" || typeof e.type !== "string" || typeof e.mode !== "string") throw new Refusal("malformed");
-      return { path: e.path, type: e.type, mode: e.mode, sha: sha(e.sha) };
-    });
+    entries = treeEntries(await get(api, `${repo}/git/trees/${treeSha}`), treeSha);
+    counts.treeEntries += entries.length;
   }
   pass.used.trees.set(treeSha, entries);
   return entries;
@@ -654,6 +659,51 @@ async function readPass(
     blobs.push({ label: `tasks.d/${e.path}`, text: await readBlob(api, repo, e.sha, pass) });
   }
   return { monolith, shardDir, shardEntries, blobs };
+}
+
+/** One task's ops record as ops main held it at a time. `undecided` proves nothing: the whole catalog must answer. */
+export type OpsRecordAsOf = { outcome: "found"; task: Task } | { outcome: "absent" | "undecided" };
+
+const SHARD_OWNER = /^([a-z][a-z0-9]*-t\d+)-.*\.ya?ml$/i;
+
+/**
+ * W1-T17779: read one task's record at `until` without the rest of the catalog. A shard's name starts with the id it
+ * holds, so the listing at that commit names the one blob to read; with no such shard, only the monolith can hold it.
+ * Each read is checked as the whole read checks it (tree shape, blob SHA-1, UTF-8). A shard whose name gives no owner,
+ * a named shard without the task, and any failed read are `undecided`.
+ */
+export async function readOpsRecordAsOf(
+  target: OpsCatalogTarget, taskId: string, until: string, api: OpsCatalogApi,
+): Promise<OpsRecordAsOf> {
+  const repo = `repos/${target.repository}`;
+  const tree = async (treeSha: string): Promise<TreeEntry[]> => treeEntries(await get(api, `${repo}/git/trees/${treeSha}`), treeSha);
+  const recordIn = async (entry: TreeEntry, label: string): Promise<Task | undefined> => {
+    const blob = rec(await get(api, `${repo}/git/blobs/${entry.sha}`));
+    if (!regular(entry) || blob.encoding !== "base64" || typeof blob.content !== "string") throw new Refusal("malformed");
+    const { text } = verifiedBlob(entry.sha, Buffer.from(blob.content, "base64"));
+    return parseTasksFromYaml(text, label, undefined, { logLevel: "error" }, "preserve-external", "refuse").find((task) => task.id === taskId);
+  };
+  try {
+    const branch = rec(await get(api, repo)).default_branch;
+    if (typeof branch !== "string") throw new Refusal("malformed");
+    const commits = await get(api, `${repo}/commits?${new URLSearchParams({ sha: branch, until, per_page: "1" })}`);
+    const commit = sha(rec(Array.isArray(commits) ? commits[0] : undefined).sha);
+    const root = await tree(sha(rec(rec(await get(api, `${repo}/git/commits/${commit}`)).tree).sha));
+    const plan = await tree(sha(one(root, "plan")?.sha));
+    const shardDir = one(plan, "tasks.d");
+    const shards = shardDir ? (await tree(shardDir.sha)).filter((entry) => /\.ya?ml$/.test(entry.path)) : [];
+    const owners = shards.map((entry) => SHARD_OWNER.exec(entry.path)?.[1]?.toLowerCase());
+    const own = shards.filter((_, index) => owners[index] === taskId.toLowerCase());
+    if (own.length > 1 || owners.includes(undefined)) return { outcome: "undecided" };
+    const holder = own[0] ?? one(plan, "tasks.yaml");
+    if (!holder) return { outcome: "undecided" };
+    const task = await recordIn(holder, own[0] ? `tasks.d/${holder.path}` : holder.path);
+    if (task !== undefined) return { outcome: "found", task };
+    return { outcome: own[0] ? "undecided" : "absent" };
+  } catch {
+    // Carried, not erased: the caller then reads the whole catalog, which names its own refusal.
+    return { outcome: "undecided" };
+  }
 }
 
 /** A later pass refused for one of these reasons, once bound to its commit, found a defect in that commit's content. */
