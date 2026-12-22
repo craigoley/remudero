@@ -663,7 +663,7 @@ import { makeTempDir, removeOwnedTree, sweepStaleTempDirs, sweepStaleTempDirsAsy
 import { DAEMON_LABEL, generateLaunchdPlist, generateServeLaunchdPlist, generateSupervisorLaunchdPlist, launchctlGuiTarget, launchdPlistPath, SERVE_LABEL, serveLogPaths, SUPERVISOR_LABEL } from "./lib/launchd.js";
 import { daemonInstanceRegistryPath, deriveDrainWait, readDrainWaitLanes, readImplementDurationsMs, requestDeploy, runDeployCycle } from "./lib/deployer.js";
 import { refusalEscalationOrNone } from "./lib/deploy-refusal-escalation.js";
-import { escalationSpoolDrain, spoolingIssueVoice, spoolingStarvationAlert } from "./lib/host-escalation-spool.js";
+import { escalationSpoolDrain, spoolingIssueVoice, spoolingStarvationAlert, spoolingStarvationClear } from "./lib/host-escalation-spool.js";
 import { hostAlertCommandResult } from "./lib/launcher-host-alerts.js";
 import { testPlaceOutcome } from "./lib/test-placement.js";
 import { createAssignmentHistoryReader, expiringBudgetAdmission } from "./lib/expiring-budget.js";
@@ -1423,9 +1423,9 @@ import { scoreShadowPairsFromLedger } from "./lib/review-shadow-pairs.js";
 import { mineVerdictRows, verdictCalibrationReport, VERDICT_OUTCOME_STEP, type UnmeasurableCause } from "./lib/verdict-calibration.js";
 import { mineAutonomyLedgerLines, parseTrailerMerges, zeroTouchMergeRate } from "./lib/autonomy.js";
 import { decideMeasurementCadence, measurementCadenceCheck, ciLearningCadenceCheck, CI_LEARNING_MINT_CEILING, ciLearningHandFixInput, ciLearningLookbackDays, type HandFixInput, type CiLearningCadencePolicy, type CiLearningCadenceRunResult, measurementCadenceMarkerPath, ciLearningRecordVerdict, ciLearningShardYaml, fileCiLearningShards, mintCiLearningFromPlan, readMeasurementCadenceMarker, recordCiLearningAttempt, recordCiLearningCadenceFire, recordMeasurementCadenceFire, readMeasurementCadenceCompletions, createWipeTestEvidenceReader, wipeTestSlotDraw, recordWipeTestCadenceFire, scheduleWipeTestAblation, renderVerbCensusDigestLine, priorVerifyHumanAgeBandKeys, parkedVerifyHumanCandidateTasks, planTaskLanded, verifyHumanFilingHistories, type VerifyHumanOpsRecords, runMeasurementCadenceReportAsync, runVerbCensus, verifyHumanCadence, wipeTestCadenceCheck, wipeTestCadenceMarkerPath, type MeasurementCadenceDecision, buildPlanReconcileCadenceInput, type CreditedMergedIds, type PlanReconcileHeld, type PlanReconcileCadenceOpts, type PlanReconcileCadenceInputOptions, type MeasurementCadenceReportOpts, type MeasurementCadenceRunResult, type VerifyHumanCadenceResult, type WipeTestCadenceDecision, type WipeTestCadencePolicy, type WipeTestCadenceRunResult } from "./lib/measurement-cadence.js";
+import { buildModelReleaseWatch } from "./lib/claude-release-watch.js";
 import {
   routedModelIdsFromCheckout,
-  watchSuccessorModels,
   type SuccessorAlert,
   type SuccessorWatchOptions,
   type SuccessorWatchReading,
@@ -3091,7 +3091,7 @@ import { branchCitationPattern, branchNamesFingerprint, containingPullState, dec
 import { repoRoot, resolveOwnerRepo, resolveRepoRoot } from "./lib/repo-location.js";
 import { daemonTargetRecordPath, readDaemonTargetRecord, resolveVerbPlanRoot, type VerbPlanRoot } from "./lib/repo-location.js";
 import { catalogTasksForVerb, resolveVerbTask } from "./lib/verb-task-lookup.js";
-import { planAmendmentReceipt, taskAwaitsAmendment } from "./lib/refusal-amendment.js";
+import { planAmendmentReceipt, taskAwaitsAmendment, triageAmendmentCandidate, verifiedProofProposal } from "./lib/refusal-amendment.js";
 import { boundGitCall, fetchOriginRetryingRefLock, fetchOriginRetryingRefLockAsync, GIT_FETCH_KILL_GRACE_MS, killAfterGrace, type AsyncGitRunner } from "./lib/git-fetch-retry.js";
 import { resolveOwnerRepoAt, resolveOwnerRepoAtAsync } from "./lib/owner-repo.js";
 import { resolveRepoLayout } from "./lib/repo-layout.js";
@@ -3141,6 +3141,7 @@ export function buildEscalationTriageRuntime(
     judge?: (e: Escalation) => Promise<EscalationJudgeVerdict>;
     spawnJudge?: typeof spawnWorker;
     amend?: (e: Escalation, deps: EscalateDeps<AsyncIssueGateway>) => Promise<string>;
+    draftAmendments?: SweepDeps["draftRefusalAmendments"];
     kick?: (e: Escalation) => void;
   } = {},
 ): ((deps: EscalateDeps<AsyncIssueGateway>) => EscalateTriageSettings) & { refresh(ledgerPath: string): Promise<void> } {
@@ -3189,6 +3190,8 @@ export function buildEscalationTriageRuntime(
     const policy = parseEscalationTriagePolicy((io.readPolicy ?? (() => readEscalationTriagePolicySource(root)))());
     pass ??= newTriagePass();
     const receipts = new Map<string, string>();
+    // W1-T17657: what `evidence` found for each task, so the amendment executor makes no ledger read of its own.
+    const proofProposals = new Map<string, ReturnType<typeof verifiedProofProposal>>();
     return {
       mode: policy.mode, pass, asyncExecutors: true,
       evidence: (e) => {
@@ -3208,6 +3211,7 @@ export function buildEscalationTriageRuntime(
           }
         }
         if (tornHandled && e.class !== "MANUAL" && e.class !== "HARD_STOP") throw new Error("escalation precision history is unreadable");
+        proofProposals.set(e.taskId, verifiedProofProposal(history, e.taskId, e.headSha));
         const strike = [...history].reverse().find((row) => row.step === "fix.dispatch" && row.task_id === e.taskId &&
           row.head_sha === e.headSha && row.kind !== "proof_amendment");
         const previousCause = strike?.mode === "ci-log" ? "ci" : strike?.mode === "merge-conflict" ? "conflict" :
@@ -3251,12 +3255,14 @@ export function buildEscalationTriageRuntime(
         },
         plan_amendment_pr: async (e) => {
           if (io.amend) return io.amend(e, deps);
-          const plan = loadPlan(join(root, "plan", "tasks.yaml"));
-          const effects = buildSweepEffects({ owner, repo, config, ledgerPath: deps.ledgerPath, runId: deps.runId,
-            plan, policy: DEFAULT_SWEEP_POLICY, log: (step, extra = {}) => appendLedger(deps.ledgerPath,
-              { run_id: deps.runId, task_id: e.taskId, step, ...extra }) });
-          const [result] = await effects.draftRefusalAmendments!([{ taskId: e.taskId, runId: e.runId ?? deps.runId,
-            reportExcerpt: e.detail, refusals: [{ criterion: 1, refusalClass: "proof-unexecutable-at-head", detail: e.summary }] }]);
+          const draft = io.draftAmendments ?? buildSweepEffects({ owner, repo, config, ledgerPath: deps.ledgerPath, runId: deps.runId,
+            plan: loadPlan(join(root, "plan", "tasks.yaml")), policy: DEFAULT_SWEEP_POLICY,
+            log: (step, extra = {}) => appendLedger(deps.ledgerPath, { run_id: deps.runId, task_id: e.taskId, step, ...extra }),
+          }).draftRefusalAmendments!;
+          // W1-T17657: a verified proposal for this head is written as the proof itself (and expedited), not as a pointer.
+          const [result] = await draft([triageAmendmentCandidate(
+            { taskId: e.taskId, runId: e.runId ?? deps.runId, summary: e.summary, detail: e.detail },
+            proofProposals.get(e.taskId))]);
           return planAmendmentReceipt(e.taskId, result);
         },
         rekick_once: (e) => {
@@ -22307,7 +22313,7 @@ export function buildMeasurementCadenceDaemonHooks(deps: {
       );
       const successorRunId = `MODEL-SUCCESSOR-CADENCE-${cadenceClock.now()}`;
       const successorLedgerPath = ledgerPathFor(configFor());
-      const successorWatch = deps.successorWatch ?? ((opts: SuccessorWatchOptions) => watchSuccessorModels(opts));
+      const successorWatch = deps.successorWatch ?? buildModelReleaseWatch({ checkoutRoot: repoRoot, stateDir: join(root, "state"), clock: cadenceClock });
       const successorWatchReading = await successorWatch({
         config: configFor(),
         routedModels: routedModelIdsFromCheckout(repoRoot),
@@ -45057,7 +45063,8 @@ async function main(
   // W1-T17591: one row per ten minutes naming the code that inflated this process's gzip ledger rotations.
   installLedgerRotationReadSink((reads) => appendLedger(ledgerPathFor(loadConfig()),
     { run_id: "ledger-union", task_id: "_ledger", step: LEDGER_ROTATION_READS_STEP, host: hostname(), pid: process.pid, verb: process.argv[2] ?? "", ...reads }));
-  installStarvationAlertSink(spoolingStarvationAlert({ source: "memory-budget", host: hostname(), clock: systemClock }));
+  const starvationSpool = { source: "memory-budget", host: hostname(), clock: systemClock };
+  installStarvationAlertSink(spoolingStarvationAlert(starvationSpool), spoolingStarvationClear(starvationSpool));
   // W1-T2893: `arg` (== rest[0]) is no longer read here — each HANDLERS entry that needs it
   // (registry.ts's REGISTRY, built above) derives its own from `rest`, since the old flat
   // if-ladder this replaced is gone and this was its only remaining reader in main() itself.

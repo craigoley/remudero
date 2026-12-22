@@ -1682,11 +1682,11 @@ export function buildSweepLightHook(
       // that may arm forms them too, so its ready head takes the same compare read and the same held batches.
       const readyPrs = !armAdmitted ? [] : openPrs.filter((pr) =>
         pr.isDraft !== true && pr.checksState === "green" && pr.reviewState === "success");
-      // The one head-contract refresh selection is read after the whole-snapshot refresh decisions below,
-      // and only the batches that wait for them (never the early review batch) carry it.
-      let headContractRefresh: Awaited<ReturnType<typeof lightPassHeadContractRefresh>> = {};
+      // The one head-contract refresh selection is read after the whole-snapshot refresh decisions below. W1-T17738: its
+      // answer is used only for a blocked-fixable head, so only the batch of the other heads carries it and waits for it.
+      type HeadContractRefresh = Awaited<ReturnType<typeof lightPassHeadContractRefresh>>;
       // `mergeHold`, when set, is the one reason a batch's ready heads stand down instead of arming.
-      const runBatches = async (passPrs: OpenPrView[], mergeHold?: string) => {
+      const runBatches = async (passPrs: OpenPrView[], mergeHold?: string, headContractRefresh: HeadContractRefresh = {}) => {
         const requeueOnlyPrs = reviewOnly ? [] : passPrs.filter((pr) => blockedFixableIsRequeueOnly(pr));
         const requeueNumbers = new Set(requeueOnlyPrs.map((pr) => pr.prNumber));
         const restPrs = passPrs.filter((pr) => !requeueNumbers.has(pr.prNumber));
@@ -1795,10 +1795,16 @@ export function buildSweepLightHook(
         const ratchetRefreshed = reviewOnly ? [] : await timing.measure("armed_ratchet_rejudge", () =>
           runArmedRatchetRejudge(openPrs, { ...effects, ledgerPath, runId }));
         // W1-T9595's admission above decides first; this selection reads the same ledger after it.
-        headContractRefresh = reviewOnly || !fixAdmitted ? {} : await lightPassHeadContractRefresh(openPrs, { ...effects, ledgerPath });
+        // With no other head in the pass nothing waits for the read, so it is not started and the timing row's zero is true.
+        const contractRefresh: Promise<HeadContractRefresh> = reviewOnly || !fixAdmitted || laterNonReviewPrs.length === 0 ? Promise.resolve({})
+          : timing.measure("head_contract_refresh", () => lightPassHeadContractRefresh(openPrs, { ...effects, ledgerPath }));
+        // The other heads' batch reports a failed read; until it waits here, the rejection has no other handler.
+        void contractRefresh.catch((error) => {
+          log("sweep_light.head_contract_refresh.unreadable", { error: String((error as Error)?.message ?? error) });
+        });
         return { prs: readyPrs.filter((pr) => pr.prNumber !== readyRefreshed &&
           !admitted.includes(pr.prNumber) && !ratchetRefreshed.includes(pr.prNumber)),
-          measured: new Set(measuredReadyPrs.map((pr) => pr.prNumber)), refreshHeld };
+          measured: new Set(measuredReadyPrs.map((pr) => pr.prNumber)), refreshHeld, contractRefresh };
       });
       const ready = refresh.then(({ prs, measured, refreshHeld }) => {
         const unknown = prs.filter((pr) => !measured.has(pr.prNumber));
@@ -1810,7 +1816,7 @@ export function buildSweepLightHook(
           held.length > 0 ? timing.run(() => runBatches(held, READY_REFRESH_HELD)) : undefined,
         ]);
       });
-      const ordinary = refresh.then(async () => {
+      const ordinary = refresh.then(async ({ contractRefresh }) => {
         if (scope?.reviewOnly === true && scope.scope === "boot") {
           // Reviews stay first: do not start a boot repair beside the eligible review batch. That batch
           // may wait on review-reuse evidence before it can write `sweep.review_admitted`.
@@ -1821,8 +1827,11 @@ export function buildSweepLightHook(
           return laterNonReviewPrs.length > 0 || readyPrs.length === 0
             ? timing.run(() => runBatches(laterNonReviewPrs)) : undefined;
         }
-        return laterOrdinaryPrs.length > 0 || readyPrs.length === 0
-          ? timing.run(() => runBatches(laterOrdinaryPrs)) : undefined;
+        // W1-T17738: a review never waits for the contract history. A pass with no batch at all still runs an empty one.
+        const reviews = laterReviewPrs.length > 0 ? timing.run(() => runBatches(laterReviewPrs)) : undefined;
+        const others = laterNonReviewPrs.length > 0 || (reviews === undefined && readyPrs.length === 0)
+          ? contractRefresh.then((contract) => timing.run(() => runBatches(laterNonReviewPrs, undefined, contract))) : undefined;
+        for (const result of await Promise.allSettled([reviews, others])) if (result.status === "rejected") throw result.reason;
       });
       const results = await Promise.allSettled([earlyReviews, ordinary, ready]);
       for (const result of results) if (result.status === "rejected") throw result.reason;
