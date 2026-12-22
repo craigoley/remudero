@@ -16,6 +16,7 @@ import {
 } from "./worker-tool-lineage.js";
 import { canonicalToolInput } from "./tool-step-signature.js";
 import { errorSignatureLoopPredicate, hashToolCall, repeatedToolCallPredicate, type TurnSnapshot } from "./flight-signals.js";
+import { noteAgentStart } from "./agent-wait-heap.js";
 import { appendLedger, type LedgerLine } from "./ledger.js";
 import { LEDGER_FILENAME } from "./ledger-path.js";
 import { refusedReviewerModels } from "./reviewer-model-incidents.js";
@@ -2861,6 +2862,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
     }
   }
   const releaseWorkerOccupancy = claimWorkerOccupancy();
+  noteAgentStart();
   const memoryReservation = childReservationId ? undefined :
     (admission && "reservation" in admission ? admission.reservation : undefined) ??
       openOccupancyReservation({ workerClass: workerClassOf(args), root: args.config?.root });

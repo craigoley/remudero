@@ -13,7 +13,7 @@ import type { Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { isMainThread } from "node:worker_threads";
 
-import { collectAtAgentWait, type AgentWaitHeap } from "./lib/agent-wait-heap.js";
+import { collectAtAgentWait, installAgentStartHook, RUN_AGENT_WAIT_HEAP_STEP, type AgentWaitHeap } from "./lib/agent-wait-heap.js";
 import { runsBundled } from "./lib/child-entry-argv.js";
 import { startInstallationTokenRefresh } from "./lib/github-app.js";
 import { startRunChildInstallationBudget } from "./lib/installation-budget-start.js";
@@ -288,6 +288,7 @@ export async function runChildMain(argv: readonly string[], deps: RunChildMainPo
     let phase = work !== undefined ? work.kind : "run";
     const beat = setInterval(() => status("running", phase, {}), deps.heartbeatMs ?? RUN_CHILD_HEARTBEAT_MS);
     beat.unref();
+    let restoreAgentStart: (() => void) | undefined;
     let outcome: { result: RunResult } | { error: unknown };
     try {
       status("running", phase, {});
@@ -295,6 +296,15 @@ export async function runChildMain(argv: readonly string[], deps: RunChildMainPo
       if (work !== undefined && detachedWork !== undefined && !abort.signal.aborted) {
         // Detached work has no safe point to stop at: a SIGTERM ends it as `aborted` at once, and the process exit takes the work with it.
         const stopped = new Promise<{ error: unknown }>((resolve) => { abort.signal.addEventListener("abort", () => resolve(aborted()), { once: true }); });
+        // A build run collects through runTask's own spawn wrapper; detached work collects where every worker starts.
+        const collect = deps.atAgentWait ?? (() => collectAtAgentWait());
+        const row = (fields: Record<string, unknown>): void => {
+          try { appendLedger(ledgerPathFor(loadConfig()), { run_id: runId, task_id: spec.value.taskId, step: RUN_AGENT_WAIT_HEAP_STEP, waiting_on: work.kind, ...fields }); }
+          catch (error) { stderr(`run-child: the agent wait row could not be written: ${String(error)}\n`); }
+        };
+        restoreAgentStart = installAgentStartHook(() => {
+          collect().then((heap) => row({ ...heap }), (error: unknown) => row({ error: String((error as Error)?.message ?? error) }));
+        });
         outcome = await Promise.race([
           withSelectedRegistryContext(observer, async () => {
             try {
@@ -333,6 +343,7 @@ export async function runChildMain(argv: readonly string[], deps: RunChildMainPo
     } catch (error) {
       outcome = { error }; // Carried, not erased: it is rethrown as the run's failure, or recorded as the abort that caused it, below.
     } finally {
+      restoreAgentStart?.();
       clearInterval(beat);
     }
     // The paired trials outlive runTask's return, so a child that exited on it would cut them off. An abort does not wait for them.
