@@ -78,6 +78,12 @@ test("W1-T17944: on a host with room the check runs every suite", async () => {
   assert.equal(result.ok, true);
   assert.deepEqual(ranOf(batches), SUITES);
   assert.equal(outcome[0]!.suites_left_to_ci, 0);
+  // Room is the whole hour, not two thirds of it: 44 minutes of suites run in full at every speed that ends in time.
+  for (let percent = 100; percent <= 136; percent += 1) {
+    const near = await preflight({ slowdown: () => percent / 100, workers: 1 });
+    assert.equal(near.result.ok, true, `at ${percent}%`);
+    assert.deepEqual(ranOf(near.batches), SUITES, `at ${percent}% of the recorded prices`);
+  }
 });
 
 test("W1-T17944: each batch is sized by the speed the earlier batches measured", async () => {

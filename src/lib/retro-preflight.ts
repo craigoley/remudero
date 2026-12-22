@@ -76,7 +76,8 @@ export const RETRO_PREFLIGHT_TOTAL_BACKSTOP_MS = 60 * 60 * 1000;
  *
  * The recorded prices rank suites but say nothing of THIS host, where runs took 2.5 to 3.6 times their price. So the
  * first batch is a probe, priced at a sixteenth of the time: it still ends in time at sixteen times its price. Each
- * later batch is priced by the speed the one before it measured, at two thirds of the time left.
+ * later batch is priced by the speed the one before it measured, at two thirds of the time left. That reserve guards
+ * a choice between suites; once everything still waiting fits the time left, it all runs, so a host with room skips none.
  */
 const RETRO_PROBE_BATCH_SHARE = 1 / 16;
 const RETRO_BATCH_SHARE = 2 / 3;
@@ -113,6 +114,13 @@ function fittingBatch(waiting: readonly PricedSuite[], timeMs: number, workers: 
     used += cost;
   }
   return batch;
+}
+
+/** How long `suites` take at `slowdown`: each in turn goes to the worker that is free first, as the test runner does. */
+function finishMs(suites: readonly PricedSuite[], workers: number, slowdown: number): number {
+  const busyMs = new Array<number>(workers).fill(0);
+  for (const { priceMs } of suites) busyMs[busyMs.indexOf(Math.min(...busyMs))]! += priceMs * slowdown;
+  return Math.max(...busyMs);
 }
 
 /**
@@ -765,6 +773,9 @@ async function runAttempt(
         if (result.status !== 0 || result.error || result.cleanupError) break;
         const slowdown = ((now() - batchStartedAt) * slot.concurrency) / pricedMs;
         batch = fittingBatch(waiting, timeLeftMs() * RETRO_BATCH_SHARE, slot.concurrency, slowdown);
+        if (batch.size === 0 && finishMs(waiting, slot.concurrency, slowdown) <= timeLeftMs()) {
+          batch = new Set(waiting.map(({ suite }) => suite));
+        }
       } while (batch.size > 0);
       batches.leftToCi = waiting.map(({ suite }) => suite).sort();
     }
