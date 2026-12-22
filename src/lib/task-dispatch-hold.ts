@@ -347,27 +347,25 @@ export interface PullRequestTaskHold {
  *  does one whose only id is its run branch's, not minted-shaped and held by no catalog: the review judged it untasked. */
 export async function readPullRequestNamedTaskHold(prUrl: string | undefined, sources: Omit<TaskDispatchHoldSources, "headRefName" | "repository">,
   read: PullRowRead = freshPullRowRead, planOnlyFiling: PlanOnlyFilingRead): Promise<PullRequestTaskHold> {
-  const first = await readNamedTaskHoldOnce(prUrl, sources, read, planOnlyFiling);
+  const readOnce = async (): Promise<PullRequestTaskHold> => {
+    let subject: PullRequestTaskSubject;
+    try {
+      subject = await resolvePullRequestTaskSubject(prUrl, read, planOnlyFiling);
+    } catch (error) {
+      return { reading: { outcome: "unread", taskId: "the named task", reason: `the pull request is unreadable: ${String((error as Error)?.message ?? error)}` } };
+    }
+    if (subject.untasked) return { reading: { outcome: "clear" }, snapshot: subject.snapshot };
+    const target = pullRequestOfUrl(prUrl)!;
+    const named = { ...sources, repository: { owner: target.owner, repo: target.repo }, headRefName: subject.headRefName };
+    const branchOnlyUnminted = extractTaskTrailerId(subject.snapshot.body) === undefined && !TASK_ID_SHAPE.test(subject.taskId ?? "");
+    if (!branchOnlyUnminted) return { reading: await readTaskDispatchHold(subject.taskId, named), snapshot: subject.snapshot };
+    const held = await readCatalogedTaskHold(subject.taskId, named);
+    return { reading: held.outcome === "absent" ? { outcome: "clear" } : held, snapshot: subject.snapshot };
+  };
+  const first = await readOnce();
   if (first.reading.outcome !== "unread") return first;
   await (sources.pause ?? (() => delay(UNREAD_HOLD_REREAD_MS)))();
-  return readNamedTaskHoldOnce(prUrl, sources, read, planOnlyFiling);
-}
-
-async function readNamedTaskHoldOnce(prUrl: string | undefined, sources: Omit<TaskDispatchHoldSources, "headRefName" | "repository">,
-  read: PullRowRead, planOnlyFiling: PlanOnlyFilingRead): Promise<PullRequestTaskHold> {
-  let subject: PullRequestTaskSubject;
-  try {
-    subject = await resolvePullRequestTaskSubject(prUrl, read, planOnlyFiling);
-  } catch (error) {
-    return { reading: { outcome: "unread", taskId: "the named task", reason: `the pull request is unreadable: ${String((error as Error)?.message ?? error)}` } };
-  }
-  if (subject.untasked) return { reading: { outcome: "clear" }, snapshot: subject.snapshot };
-  const target = pullRequestOfUrl(prUrl)!;
-  const named = { ...sources, repository: { owner: target.owner, repo: target.repo }, headRefName: subject.headRefName };
-  const branchOnlyUnminted = extractTaskTrailerId(subject.snapshot.body) === undefined && !TASK_ID_SHAPE.test(subject.taskId ?? "");
-  if (!branchOnlyUnminted) return { reading: await readTaskDispatchHold(subject.taskId, named), snapshot: subject.snapshot };
-  const held = await readCatalogedTaskHold(subject.taskId, named);
-  return { reading: held.outcome === "absent" ? { outcome: "clear" } : held, snapshot: subject.snapshot };
+  return readOnce();
 }
 
 /** The ops catalog's fresh answer for `taskId`: no destination is absent (no ops catalog to hold it), and a refused
