@@ -3900,8 +3900,9 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
     const execution = executionFor("claude");
     if (execution.resumeSessionId) options.resume = execution.resumeSessionId;
     if (execution.resumeSessionId && args.forkSession) options.forkSession = true;
-    // Never unnamed: the CLI's own default is Opus with a 1M context (measured 2026-09-22), not the worker tier.
-    const routedClaudeModel = claudeHealthRoute?.routedModel ?? args.model ?? workerModel(config);
+    // Never unnamed (the CLI's default is Opus) and never a bare alias (CLI 2.1.354 moved them to 5.6): the table picks.
+    const routedClaudeModel = resolveClaudeModelAlias(
+      claudeHealthRoute?.routedModel ?? args.model ?? workerModel(config), capabilities);
     assertModelAllowed(routedClaudeModel, config);
     options.model = routedClaudeModel;
     if (args.effort) options.effort = args.effort as Options["effort"];
