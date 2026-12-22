@@ -1247,19 +1247,38 @@ export interface DrainedQueueReport {
   repeat?: true;
 }
 
+/** Where a product keeps its direction, first match wins. A README describes what exists, so it is only the fallback. */
+const ROADMAP_PATHS = ["ROADMAP.md", "docs/ROADMAP.md", "plan/roadmap.md"] as const;
+
+/** The first of `paths` that is a regular file; a linked one could carry a host file into a pull request. */
+function firstExcerpt(checkout: string, paths: readonly string[]): { path: string; excerpt: string } | undefined {
+  const path = paths.find((name) => lstatSync(join(checkout, name), { throwIfNoEntry: false })?.isFile());
+  return path === undefined ? undefined : { path, excerpt: readFileSync(join(checkout, path))
+    .subarray(0, DRAINED_QUEUE_BRIEF_LIMITS.excerptBytes).toString("utf8").replaceAll("\0", "") };
+}
+
+/** W1-T17980: led by a README, a third of the site and console builds of 2026-12-15..22 changed only docs or removed code. */
+const WHAT_TO_PLAN = [
+  "How to choose the tasks:",
+  "- Take the earliest roadmap goal that still has work left, and name that goal in each task's rationale. Goals marked",
+  "  proposed come after every decided one. With no roadmap, choose what a user of the product would miss most.",
+  "- Each task changes something a user can see, do or rely on. Say in its rationale what the user notices.",
+  "- Put a README, docs or cleanup edit inside the task that makes it necessary, never in a task of its own. The one",
+  "  exception is text that misleads a user today.",
+  "- Prefer tasks that edit different files, so that they can be built at the same time.",
+  "- If nothing left is worth building, answer CLEAR and say what you checked. No task is better than a filler task.",
+].join("\n");
+
 /** The brief both routes share. The target's text is indented, so none of it reads as a harness heading. */
 export function drainedQueueBrief(repository: { owner: string; name: string }, checkout: string, merged: DrainedQueue["merged"],
   openPrTitles: readonly string[] = []): string {
   const base = `https://github.com/${repository.owner}/${repository.name}`;
-  // Only a regular file is read: a linked one could carry a host file into a pull request.
-  const path = ["ROADMAP.md", "docs/ROADMAP.md", "README.md"]
-    .find((name) => lstatSync(join(checkout, name), { throwIfNoEntry: false })?.isFile());
-  const excerpt = path === undefined ? "" : readFileSync(join(checkout, path)).subarray(0, DRAINED_QUEUE_BRIEF_LIMITS.excerptBytes)
-    .toString("utf8").replaceAll("\0", "");
+  const { path, excerpt = "" } = firstExcerpt(checkout, [...ROADMAP_PATHS, "README.md"]) ?? {};
   const titles = merged.slice(-DRAINED_QUEUE_BRIEF_LIMITS.mergedTitles).map((task) => `- ${task.id}: ${task.title.replaceAll("\n", " ")}`);
   return [
     `Plan the next tasks for ${repository.owner}/${repository.name}. Its queue has no dispatchable task left: add the work that comes after`,
     "what is already merged. Do not repeat merged work, and never delete a task.",
+    WHAT_TO_PLAN,
     `Research source, to cite in every new task: ${path === undefined ? base : `${base}/blob/HEAD/${path}`}`,
     `Last merged tasks:\n${titles.join("\n") || "- none yet"}`,
     ...(openPrTitles.length > 0 ? ["Open pull requests, already in progress. Do not repeat this work, and do not depend on it being merged:\n" +
@@ -1312,6 +1331,8 @@ const drainedMarkerSchema = z.object({
   merged: z.array(z.string()), steerAt: z.string().optional(),
   /** Runs before this one, in a row, that ended without an answer. */
   failures: z.number().int().nonnegative().optional(),
+  /** Digest of the roadmap that run was given. */
+  roadmap: z.string().optional(),
 }).strict();
 type DrainedMarker = z.infer<typeof drainedMarkerSchema>;
 
@@ -1333,7 +1354,7 @@ export interface DrainedQueuePlannerOptions {
 
 /**
  * One plan run per drained instance, by either route. The marker is the single-flight record; a finished run re-arms
- * only after a newly merged task or a newer steer note, so a plan closed unmerged is not simply asked for again. A run
+ * only after a newly merged task, a newer steer note or a changed roadmap (W1-T17980), so a plan closed unmerged is not simply asked for again. A run
  * that FAILED gave no plan to close, so it is tried again after the window and from then on once a day (W1-T17979).
  */
 export function drainedQueuePlanner(options: DrainedQueuePlannerOptions): (queue: DrainedQueue) => Promise<DrainedQueueReport> {
@@ -1397,7 +1418,10 @@ export function drainedQueuePlanner(options: DrainedQueuePlannerOptions): (queue
     const steerAt = product && unansweredSteerNotes(product).map((note) => note.at).sort((a, b) => Date.parse(a) - Date.parse(b)).at(-1);
     const steered = steerAt !== undefined && (marker?.steerAt === undefined || Date.parse(steerAt) > Date.parse(marker.steerAt));
     const merged = queue.merged.map((task) => task.id);
-    const fresh = !marker || steered || merged.some((id) => !marker.merged.includes(id));
+    const direction = firstExcerpt(options.checkout, ROADMAP_PATHS);
+    const roadmap = direction && digest(direction.excerpt);
+    const redirected = roadmap !== undefined && roadmap !== marker?.roadmap;
+    const fresh = !marker || steered || redirected || merged.some((id) => !marker.merged.includes(id));
     if (!fresh && failures === 0) return report("refused", "awaits_merged_task_or_steer");
     const produced = (product?.stageEvidence ?? []).filter((entry) => entry.stage === "plan" && PRODUCED_PLAN_OUTCOMES.has(entry.outcome))
       .map((entry) => Date.parse(entry.observedAt) || 0);
@@ -1405,7 +1429,7 @@ export function drainedQueuePlanner(options: DrainedQueuePlannerOptions): (queue
     if (!steered && clock.now() - lastPlanAt < DRAINED_QUEUE_IDLE_WINDOW_MS) return report("refused", "idle_window", true);
     // The daily retry never keeps an idle daemon up: a parked one wakes once a day for upkeep and asks then.
     if (!fresh && failures > 1 && clock.now() - lastPlanAt < DRAINED_QUEUE_FAILED_RETRY_MS) return report("refused", "plan_run_failed_again");
-    const key = digest([merged, steerAt ?? null, product?.revision ?? null, ...(failures > 0 ? [failures] : [])]);
+    const key = digest([merged, steerAt ?? null, product?.revision ?? null, ...(failures > 0 ? [failures] : []), ...(roadmap !== undefined ? [roadmap] : [])]);
     if (refused?.key === key && clock.now() - refused.at < DRAINED_QUEUE_IDLE_WINDOW_MS) return report("refused", refused.reason);
     const held = queue.admissionHold();
     if (held !== undefined) return report("refused", held, true);
@@ -1413,7 +1437,8 @@ export function drainedQueuePlanner(options: DrainedQueuePlannerOptions): (queue
 
     const startedAt = clock.iso();
     const brief = drainedQueueBrief(options.repository, options.checkout, queue.merged, queue.openPrTitles);
-    const next = { startedAt, merged, ...(steerAt !== undefined ? { steerAt } : {}), ...(failures > 0 ? { failures } : {}) };
+    const next = { startedAt, merged, ...(steerAt !== undefined ? { steerAt } : {}), ...(failures > 0 ? { failures } : {}),
+      ...(roadmap !== undefined ? { roadmap } : {}) };
     if (found.state === "registered") {
       const result = await options.proposeProduct(found.actor, { requestId: `drained_${key.slice(0, 48)}`, productId: found.product.id,
         expectedRevision: found.product.revision, expectedObjectiveRevision: found.product.objectiveRevision }, brief);

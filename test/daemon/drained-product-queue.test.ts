@@ -386,3 +386,48 @@ test("W1-T17979: a plan run that failed is tried again after the window, then on
   assert.deepEqual(await ask(), ["refused", "awaits_merged_task_or_steer", false], "an answer, even an empty one, is not asked for again");
   assert.equal(started, 3);
 });
+
+test("W1-T17980: the brief is led by a product's roadmap and by what its users notice", (t) => {
+  for (const path of ["ROADMAP.md", "docs/ROADMAP.md", "plan/roadmap.md"]) {
+    const dir = ownedFixtureDir(t, "roadmap-brief").dir;
+    mkdirSync(join(dir, path, ".."), { recursive: true });
+    writeFileSync(join(dir, "README.md"), "what exists");
+    writeFileSync(join(dir, path), "1. night mode");
+    const brief = drainedQueueBrief(repository, dir, []);
+    assert.ok(brief.includes(`blob/HEAD/${path}`) && brief.includes(`${path}:\n  1. night mode`), brief);
+    assert.doesNotMatch(brief, /what exists/);
+    assert.match(brief, /earliest roadmap goal that still has work left/);
+    assert.match(brief, /something a user can see, do or rely on/);
+    assert.match(brief, /docs or cleanup edit inside the task that makes it necessary, never in a task of its own/);
+    assert.match(brief, /answer CLEAR/);
+  }
+});
+
+test("W1-T17980: a changed roadmap asks for a new plan without waiting for a merged task", async (t) => {
+  const f = fixture(t);
+  let nowMs = Date.parse("2026-12-09T00:00:00.000Z");
+  const planner = drainedQueuePlanner({
+    repository, stateDir: join(f.root, "state"), checkout: f.checkout, ledgerPath: f.ledgerPath, clock: { ...fixedClock(0), now: () => nowMs, iso: () => new Date(nowMs).toISOString() },
+    findProduct: () => ({ state: "unregistered" }), proposeProduct: async () => { throw new Error("not a product"); },
+    gateway: {}, expand: { async productPlan(call) { exited(f.ledgerPath, call.operationId, 0); return { outcome: "queued" }; } },
+  });
+  const ask = async () => { nowMs += DRAINED_QUEUE_IDLE_WINDOW_MS; const { outcome, reason } = await planner(open); return `${outcome} ${reason}`; };
+  assert.equal(await ask(), "started queue_drained");
+  assert.equal(await ask(), "refused awaits_merged_task_or_steer");
+  writeFileSync(join(f.checkout, "README.md"), "a README is not a direction");
+  assert.equal(await ask(), "refused awaits_merged_task_or_steer");
+  writeFileSync(join(f.checkout, "ROADMAP.md"), "1. night mode");
+  assert.equal(await ask(), "started queue_drained");
+  assert.equal(await ask(), "refused awaits_merged_task_or_steer", "the same roadmap is asked about once");
+});
+
+test("W1-T17980 invariant: a linked roadmap is never read into the brief", (t) => {
+  const dir = ownedFixtureDir(t, "roadmap-link").dir;
+  mkdirSync(join(dir, "plan"));
+  writeFileSync(join(dir, "secret"), "host-only");
+  symlinkSync(join(dir, "secret"), join(dir, "plan", "roadmap.md"));
+  writeFileSync(join(dir, "README.md"), "what exists");
+  const brief = drainedQueueBrief(repository, dir, []);
+  assert.doesNotMatch(brief, /host-only/);
+  assert.match(brief, /README\.md:\n {2}what exists/);
+});
