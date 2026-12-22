@@ -1721,6 +1721,11 @@ function* ownFilesRefreshSteps(
       `passes its gate merged with main ${baseline.mainSha} — not updated: ${prUrl}`);
     return { proceed: true, ...(bound !== undefined ? { bound } : {}), writeOnlyBaseline: baseline };
   }
+  if (baseline?.mainOutran) {
+    deps.say(`automerge.direct_merge_preflight_refused (W1-T17751): ${baseline.reason} — not updated, asked again on a later pass: ${prUrl}`);
+    return { proceed: false, result: { outcome: "direct-merge-preflight-refused", ...context,
+      directMergePreflight: { ...baseEvidence, ...evidence, ...ownFilesEvidence(own, ownReadings?.prFiles), writeOnlyBaseline: baseline, remedy: "retry-later" } } };
+  }
   return yield* updateBehindBranchSteps(prUrl, deps, baseEvidence,
     { ...evidence, ...ownFilesEvidence(own, ownReadings?.prFiles), ...(baseline !== undefined ? { writeOnlyBaseline: baseline } : {}) }, context);
 }
@@ -3296,6 +3301,8 @@ function* refreshBeforeReviewSteps(ctx: BeforeReviewCtx, deps: ArmDeps<true>): S
   if (ruled.proceed) return reviewed("not-due", "past the own-files refresh bound");
   const { outcome, directMergePreflight: evidence } = ruled.result;
   const updated = outcome === "direct-merge-updated";
+  // W1-T17751: main outran the baseline gate, so nothing was updated and no new head is on the way to wait for.
+  if (evidence?.writeOnlyBaseline?.mainOutran) return reviewed("unread", evidence.writeOnlyBaseline.reason ?? outcome);
   // The only other wait this rule answers: the same head was refreshed before and its new head is on the way.
   if (!updated && outcome !== "direct-merge-preflight-refused") return reviewed("unread", evidence?.error ?? outcome);
   return { ruling: { outcome: "refreshed", updated, cause: evidence?.ownFilesCause ?? evidence?.reason, files: evidence?.mainChangedOwnFiles ?? [],

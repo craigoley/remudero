@@ -1150,6 +1150,7 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   // Exact-input delay joins retain the per-step bound; missing source receipts remain unmeasured.
   "sweep.review_eligible",
   "sweep.review_admitted",
+  "sweep.update_head_confirmed",
   // W1-T393 (MASTER-PLAN §11 D-10): retro.ts's `mutationGateLifetime` folds this into
   // `mutation-ratchet`'s LIFETIME record, so archiving it resets that figure on every rotation.
   "mutation.ratchet_verdict",
