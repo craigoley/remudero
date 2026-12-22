@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { existsSync, mkdirSync, readFileSync, realpathSync, utimesSync, writeFileSync } from "node:fs";
+import fs, { existsSync, mkdirSync, readFileSync, realpathSync, utimesSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { hostname } from "node:os";
 import { join, resolve } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -9,7 +10,7 @@ import type { Config } from "#src/lib/config.js";
 import { ReviewerWorktreeLeasedError, withReviewerWorktreeLease } from "#src/lib/reviewer-worktree-lease.js";
 import { DEFAULT_WORKTREE_REAP_GRACE_MS, worktreeRemoveAsync } from "#src/lib/worker.js";
 import { gitRepo, type GitRepo } from "#test/helpers/git-repo.js";
-import { noProcessTableCensus } from "#test/helpers/no-process-table.js";
+import { opendirWithoutProcessTable } from "#test/helpers/no-process-table.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
@@ -19,11 +20,11 @@ const reaperModule = existsSync(join(REPO_ROOT, "src", "lib", "reviewer-tree-rea
 type Reap = typeof import("#src/lib/reviewer-tree-reaper.js").reapRetiredReviewerTreesAsync;
 // W1-T14886: the reaper also walks the cut directory beside the code checkout; a fixture names its own code root so
 // a pass never reads the real checkout's neighbours. A hosted runner has processes the census may not read, which
-// keep every tree, so a pass here has no process table unless its test supplies one (or asks for the real one).
+// keep every tree, so a pass here sees no process in any tree unless its test supplies a census (or asks for the real one).
 const reap: Reap = (config, log, opts = {}) => {
   assert.ok(reaperModule, "the production reviewer tree reaper must exist");
   return reaperModule.reapRetiredReviewerTreesAsync(config, log, { codeRoot: join(config.root, "code"),
-    processCwdCensus: noProcessTableCensus, ...opts });
+    processCwdCensus: () => ({ state: "clear", scanned: 1 }), ...opts });
 };
 
 interface Row { step: string; extra?: Record<string, unknown> }
@@ -350,17 +351,39 @@ test("W1-T17985: a tree a review child still works in is kept after the daemon t
   assert.deepEqual(seen, [realpathSync(tree)], "the census is asked about the tree's real path");
   const unread = await reap(f.config, f.log, { ...opts, processCwdCensus: () => ({ state: "unknown", scanned: 0, reason: "proc_unavailable" }) });
   assert.deepEqual(unread.kept, [{ name, reason: "cwd-unknown" }], "an unread process table proves nothing");
+  const absent = await reap(f.config, f.log, { ...opts, processCwdCensus: () => ({ state: "unknown", scanned: 0, reason: "proc_absent" }) });
+  assert.deepEqual(absent.kept, [{ name, reason: "cwd-unknown" }], "a host with no process table proves nothing either");
   assert.equal(existsSync(tree), true);
+
+  // A host without /proc (macOS) asks lsof. The answers a run of it can give, on the listing format lsof prints.
+  const census = reaperModule!.reviewerTreeCwdCensus;
+  const at = realpathSync(tree);
+  const self = `p${process.pid}\nfcwd\nn/\n`;
+  const noProc = t.mock.method(fs, "opendirSync", opendirWithoutProcessTable);
+  syncBuiltinESMExports();
+  t.after(() => { noProc.mock.restore(); syncBuiltinESMExports(); });
+  assert.deepEqual(await census(at, async () => `${self}p77\nfcwd\nn${at}/test\n`), { state: "occupied", scanned: 2, pid: 77 });
+  assert.deepEqual(await census(at, async () => `${self}p77\nfcwd\nn${at}-other\n`), { state: "clear", scanned: 2 });
+  const unknown = { state: "unknown", scanned: 0, reason: "proc_absent" };
+  assert.deepEqual(await census(at, async () => "p77\nfcwd\nn/\n"), unknown, "a listing without this process saw too little");
+  assert.deepEqual(await census(at, async () => undefined), unknown, "lsof that did not run proves nothing");
+  assert.deepEqual(await census(`${at}/\u00e9`, async () => self), unknown, "lsof escapes this path");
+
+  const child = spawn("sleep", ["60"], { cwd: tree, stdio: "ignore" });
+  t.after(() => { child.kill("SIGKILL"); });
+  await once(child, "spawn");
+  // The real lsof on a host without /proc: it names the child, or it cannot run or list. The tree stays either way.
+  const listed = await reap(f.config, f.log, { ...opts, processCwdCensus: undefined });
+  assert.deepEqual(listed.removed, []);
+  assert.match(listed.kept.map((k) => `${k.name} ${k.reason}`).join(), new RegExp(`^${name} (live-cwd|cwd-unknown)$`));
+  noProc.mock.restore(); syncBuiltinESMExports();
   if (process.platform === "linux") {
-    const child = spawn("sleep", ["60"], { cwd: tree, stdio: "ignore" });
-    t.after(() => { child.kill("SIGKILL"); });
-    await once(child, "spawn");
     // The real census: it finds the child, or meets a process it may not read first. The tree stays either way.
     const real = await reap(f.config, f.log, { ...opts, processCwdCensus: undefined });
     assert.deepEqual(real.removed, []);
     assert.match(real.kept.map((k) => `${k.name} ${k.reason}`).join(), new RegExp(`^${name} (live-cwd|cwd-unknown)$`));
-    child.kill("SIGKILL");
-    await once(child, "exit");
   }
+  child.kill("SIGKILL");
+  await once(child, "exit");
   assert.deepEqual((await reap(f.config, f.log, opts)).removed.map((r) => r.name), [name], "it goes once the child has ended");
 });

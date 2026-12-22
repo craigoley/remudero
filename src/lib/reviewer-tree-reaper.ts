@@ -10,6 +10,7 @@
  * {@link RETIRED_REVIEWER_TREE_GRACE_MS}, keep a tree a process still works in (a review child outlives the daemon that
  * leased its tree), and remove the rest under the tree's own lease.
  */
+import { execFile } from "node:child_process";
 import { lstat, readdir, readFile, realpath } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -17,7 +18,8 @@ import { systemClock, type Clock } from "./clock.js";
 import type { Config } from "./config.js";
 import { daemonSlotsDir } from "./daemon-handoff.js";
 import { engineTreesRoot } from "./engine-paths.js";
-import { readBoundedProcessCwdCensus, type ProcessCwdCensus } from "./process-cwd-census.js";
+import { boundChildByLoopTime } from "./loop-bounded-child.js";
+import { pathIsAtOrBelow, readBoundedProcessCwdCensus, type ProcessCwdCensus } from "./process-cwd-census.js";
 import { removeUnderReviewerLease } from "./reviewer-worktree-lease.js";
 import { worktreeRemoveAsync, worktreesDir } from "./worker.js";
 import { hostWorktreeGitAsync } from "./worktree-git.js";
@@ -70,11 +72,44 @@ export interface ReviewerTreeReapOptions {
   readOriginMain?: (repoDir: string) => Promise<string | undefined>;
   removeWorktree?: (repoDir: string, worktreePath: string) => Promise<void>;
   /** Which processes work in the tree, by its real path. */
-  processCwdCensus?: (path: string) => ProcessCwdCensus;
+  processCwdCensus?: (path: string) => ProcessCwdCensus | Promise<ProcessCwdCensus>;
   /** The code checkout whose reviews cut trees beside it; defaults to this install's own root. */
   codeRoot?: string;
   clock?: Clock;
   graceMs?: number;
+}
+
+/** A bound on one `lsof` run. The listing walks no directory, so only a host in trouble gets near it. */
+const LSOF_CWD_TIMEOUT_MS = 10_000;
+
+/** Every process's working directory as `lsof -F pn` prints it, or `undefined` when it did not finish cleanly. */
+function listCwdsWithLsof(): Promise<string | undefined> {
+  return new Promise((done) => {
+    const child = execFile("lsof", ["-n", "-P", "-w", "-a", "-d", "cwd", "-F", "pn"], { encoding: "utf8", maxBuffer: 16 * 1024 * 1024 },
+      (error, stdout) => { bound.cancel(); done(error === null && !bound.timedOut ? stdout : undefined); });
+    const bound = boundChildByLoopTime(child, LSOF_CWD_TIMEOUT_MS, { escalateAfterMs: 2_000 });
+  });
+}
+
+/**
+ * Which process works in a tree: `/proc` where the host has one, `lsof` where it has none (macOS). The answer is `clear`
+ * only when the listing names this process too, so a listing that saw nothing never reads as an empty tree.
+ */
+export async function reviewerTreeCwdCensus(path: string, listCwds: () => Promise<string | undefined> = listCwdsWithLsof): Promise<ProcessCwdCensus> {
+  const census = readBoundedProcessCwdCensus(path, { skipNamespaceInit: true });
+  if (census.state !== "unknown" || census.reason !== "proc_absent") return census;
+  // lsof escapes other characters, so a path that holds one cannot be compared.
+  const listing = /^[\x20-\x5b\x5d-\x7e]+$/.test(path) ? await listCwds() : undefined;
+  if (listing === undefined) return census;
+  const pids = new Set<number>();
+  let pid = 0;
+  for (const line of listing.split("\n")) {
+    if (line.startsWith("p")) pid = Number(line.slice(1));
+    if (!line.startsWith("n")) continue;
+    pids.add(pid);
+    if (pathIsAtOrBelow(line.slice(1), path)) return { state: "occupied", scanned: pids.size, pid };
+  }
+  return pids.has(process.pid) ? { state: "clear", scanned: pids.size } : census;
 }
 
 const QUIET_REASONS: ReadonlySet<ReviewerTreeKeepReason> = new Set(["current-main", "leased", "live-cwd", "recent-activity"]);
@@ -94,7 +129,7 @@ async function reapPass(config: Config, log: (step: string, extra?: Record<strin
   const listEntries = opts.listEntries ?? listRootEntries;
   const readOriginMain = opts.readOriginMain ?? defaultReadOriginMain;
   const removeWorktree = opts.removeWorktree ?? worktreeRemoveAsync;
-  const cwdCensus = opts.processCwdCensus ?? ((path: string) => readBoundedProcessCwdCensus(path, { skipNamespaceInit: true }));
+  const cwdCensus = opts.processCwdCensus ?? reviewerTreeCwdCensus;
   const clock = opts.clock ?? systemClock;
   const graceMs = opts.graceMs ?? RETIRED_REVIEWER_TREE_GRACE_MS;
   const summary: ReviewerTreeReapSummary = { roots, unreadable_roots: [], removed: [], bytes_freed: 0, kept: [] };
@@ -124,9 +159,9 @@ async function reapPass(config: Config, log: (step: string, extra?: Record<strin
       let bytes = 0;
       let removing = false;
       try {
-        const census = cwdCensus(await realpath(tree));
+        const census = await cwdCensus(await realpath(tree));
         if (census.state === "occupied") { keep(name, "live-cwd"); continue; }
-        if (census.state === "unknown" && census.reason !== "proc_absent") { keep(name, "cwd-unknown"); continue; }
+        if (census.state === "unknown") { keep(name, "cwd-unknown"); continue; }
         const outcome = await removeUnderReviewerLease(tree, async () => {
           removing = true;
           bytes = await treeBytes(tree);
