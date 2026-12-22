@@ -67,10 +67,10 @@ const CLEAN_TASK = (id: string): string =>
     "  verify: auto",
     "  status: queued",
     "  attempts: 0",
-    "  files: [test/relint-loop.test.ts]",
+    "  files: [test/filed-fixture.test.ts]",
     "  acceptance:",
     '    - claim: "the thing holds"',
-    '      proof: "unit test: test/relint-loop.test.ts"',
+    '      proof: "grep: the filed line in test/filed-fixture.test.ts"',
     "",
   ].join("\n");
 

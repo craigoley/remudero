@@ -5,7 +5,8 @@ import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { diffCitesFeedback, triageCommitMessage } from "#src/lib/triage.js";
 import { feedbackStatusOnMain } from "#src/lib/auto-triage.js";
-import { LANDING_BRANCH } from "#src/lib/feedback-landing.js";
+import { feedbackLandingSweepRungs, landFeedbackStatusContent, LANDING_BRANCH, queuedFeedbackLandings } from "#src/lib/feedback-landing.js";
+import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
 import { ghShim } from "#test/helpers/gh-shim.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
@@ -299,4 +300,81 @@ test("W1-T12204 criterion 5: recovery refuses a changed public task head without
   assert.equal(f.spawns(), 1);
   assert.equal(f.publicOrigin.git("for-each-ref", "--format=%(refname)", "refs/heads/run-TRIAGE-*").trim().split("\n").length, 1);
   assert.equal(f.privateOrigin.git("for-each-ref", "--format=%(refname)", "refs/heads/feedback-landing*").trim(), "");
+});
+
+/** A triage run whose landing never reaches the private repository, as when the daemon restarts between the save and the push. */
+async function savedButNotLanded(t: TestContext) {
+  const f = fixture(t);
+  const hook = join(f.privateOrigin.dir, "hooks", "pre-receive");
+  writeFileSync(hook, "#!/bin/sh\nexit 1\n", { mode: 0o700 });
+  assert.equal((await f.run()).code, 1);
+  rmSync(hook);
+  assert.equal(f.privateOrigin.git("for-each-ref", "--format=%(refname)", "refs/heads/feedback-landing*").trim(), "", "nothing landed");
+  assert.deepEqual(queuedFeedbackLandings(f.root), [REL], "the result waits in the queue that the sweep reads");
+  const rows: Array<Record<string, unknown>> = [];
+  // Every origin here is a bare fixture repository and gh is a shim, so the pushes are allowed.
+  const sweep = () => withLiveWritesAllowed(() => feedbackLandingSweepRungs(join(f.root, "repos", "remudero"), {
+    stateRoot: f.root, planDestinationStateDir: join(f.root, "state"), log: (step, extra) => { rows.push({ step, ...extra }); },
+  }).perPoll());
+  /** Another writer's change reaches the private main while the result waits. */
+  const changeOnMain = (edit: (text: string) => string) => {
+    const other = gitRepo({ cloneFrom: f.privateOrigin.dir, scope: t });
+    writeFileSync(join(other.dir, REL), edit(readFileSync(join(other.dir, REL), "utf8")));
+    other.git("commit", "--quiet", "-am", "chore: change the entry"); other.git("push", "--quiet", "origin", "HEAD:main");
+  };
+  const landed = () => f.privateOrigin.git("for-each-ref", "--format=%(refname)", `refs/heads/${LANDING_BRANCH}`).trim() === ""
+    ? undefined : f.privateOrigin.git("show", `${LANDING_BRANCH}:${REL}`);
+  return { ...f, sweep, rows, changeOnMain, landed, queued: join(f.root, "state", "feedback-landing-pending", REL) };
+}
+
+test("W1-T17973 criterion 1: a triage result saved before a restart is landed by the next sweep and then leaves the queue", async (t) => {
+  const f = await savedButNotLanded(t);
+  await f.sweep();
+  assert.match(f.landed() ?? "", /status: rejected/, JSON.stringify(f.rows));
+  f.privateOrigin.git("update-ref", "refs/heads/main", `refs/heads/${LANDING_BRANCH}`);
+  const checkout = ["-C", join(f.root, "repos", "private-ops")];
+  execFileSync("git", [...checkout, "fetch", "--quiet", "origin", "main"]);
+  execFileSync("git", [...checkout, "checkout", "--quiet", "--detach", "FETCH_HEAD"]);
+  await f.sweep();
+  assert.deepEqual(readdirSync(dirname(f.queued)), [], "main holds the result, so neither the copy nor its basis stays");
+});
+
+test("W1-T17973 criterion 2: a saved result is set aside and reported when its record changed on main after triage read it", async (t) => {
+  const f = await savedButNotLanded(t);
+  // The status is still `new`, so the lifecycle order alone would let the saved closure land over this change.
+  f.changeOnMain((text) => text.replace(PRIVATE, `${PRIVATE} and a later correction`));
+  await f.sweep();
+  assert.equal(f.landed(), undefined);
+  assert.deepEqual(queuedFeedbackLandings(f.root), []);
+  assert.match(readFileSync(`${f.queued}.superseded`, "utf8"), /status: rejected/, "the result is kept for a person");
+  const refused = f.rows.flatMap((row) => (row.refused ?? []) as Array<{ path: string; reason: string }>);
+  assert.deepEqual(refused.map(({ path }) => path), [REL]);
+  assert.match(refused[0]!.reason, /changed after this result was decided/);
+});
+
+test("W1-T17973 criterion 3: a result saved in the old folder is neither read nor changed", async (t) => {
+  const f = await savedButNotLanded(t);
+  const old = join(f.root, "state", "state", "feedback-landing-pending", REL);
+  mkdirSync(dirname(old), { recursive: true });
+  writeFileSync(old, readFileSync(f.queued));
+  rmSync(f.queued);
+  await f.sweep();
+  assert.equal(f.landed(), undefined);
+  assert.match(readFileSync(old, "utf8"), /status: rejected/);
+});
+
+test("W1-T17973 criterion 4: a result that lands at once leaves no copy in the queue", async (t) => {
+  const f = fixture(t);
+  assert.equal((await f.run()).code, 0);
+  assert.match(f.privateOrigin.git("show", `${LANDING_BRANCH}:${REL}`), /status: rejected/);
+  assert.deepEqual(readdirSync(join(f.root, "state", "feedback-landing-pending", dirname(REL))), []);
+});
+
+test("W1-T17973 invariant: a console write queued over a saved triage result lands by today's rule", async (t) => {
+  const f = await savedButNotLanded(t);
+  const answered = readFileSync(f.queued, "utf8").replace("status: rejected", "status: answered");
+  landFeedbackStatusContent(f.root, REL, answered, { stateRoot: f.root });
+  f.changeOnMain((text) => `${text}thread_id: null\n`);
+  await f.sweep();
+  assert.match(f.landed() ?? "", /status: answered/, "the triage basis never judges another writer's bytes");
 });
