@@ -57,6 +57,7 @@ import {
   reviewCommand as reviewCommandFromModule,
   operatorReviewArgs,
   REVIEW_EXIT_CAUSE_FLAG,
+  reviewPhaseFileFor,
   whileWorkerRunLive as whileWorkerRunLiveFromModule,
   type ReviewCommandHost,
   type ReviewPostedRecheck,
@@ -199,7 +200,7 @@ import { inspectCapabilityDecision, replayCapabilityDecisions, compareCapability
   loadCapabilityInspectionSource, readInspectionJson } from "./lib/capability-inspection.js";
 import { revisionedRead, type ReadGeneration } from "./lib/read-plane.js";
 import { fixRoundClaimId } from "./lib/sweep.js";
-import { trackInboxDraftBatch } from "./lib/sweep.js";
+import { reportReviewPhase, trackInboxDraftBatch } from "./lib/sweep.js";
 import { LANDING_REVIEW_KIND, trackInFlightReview } from "./lib/sweep.js";
 import {
   applyStaleFixDispatchRecovery,
@@ -419,7 +420,7 @@ import { gateGardenSpec, loadGateProbes } from "./lib/gate-gardener.js";
 import { CONFIG_GARDEN_NAME, configCanariesDue, configGardenSpec, mountRecommendationSource, randomisedRecommendationSource, runConfigGarden } from "./lib/config-gardener.js";
 import { loadTestManifestProbe, refreshTestManifestProposalAsync, testGardenSpec, testManifestProposalPath, type TestProposalFeed } from "./lib/test-gardener.js";
 import { exportGardenSpec } from "./lib/export-gardener.js";
-import { CI_FRICTION_HALF_LIFE_MS, ciFrictionCauseKey, ciFrictionRoundMatchesCause, ciFrictionRoundsFromLedger, ciFrictionGardenSpec, readCiFrictionHandFixes, readCiFrictionLedgerRecords, readGateFireRateReport, gitCiFrictionOwnerSearch, readCiFrictionPlanState, readCiFrictionPlanTimeline, renderCiFrictionReplay, replayCiFriction, type CiFrictionGardenSources, type CiFrictionGit } from "./lib/ci-friction-gardener.js";
+import { CI_FRICTION_HALF_LIFE_MS, ciFrictionCauseKey, ciFrictionRoundMatchesCause, ciFrictionCostReading, ciFrictionRoundsFromLedger, ciFrictionGardenSpec, readCiFrictionHandFixes, readCiFrictionLedgerRecords, readGateFireRateReport, gitCiFrictionOwnerSearch, readCiFrictionPlanState, readCiFrictionPlanTimeline, renderCiFrictionReplay, replayCiFriction, type CiFrictionGardenSources, type CiFrictionGit } from "./lib/ci-friction-gardener.js";
 import { flowGardenSpec } from "./lib/flow-remedy-gardener.js";
 import { FIX_LANE_WINDOW_MS, fixLaneGardenSpec, readOperatorInterventions, type FixLaneSources, type InterventionRead } from "./lib/fix-lane-gardener.js";
 import { hotFileGardenSpec, readMainHistory, type HotFileGardenSources } from "./lib/hot-file-gardener.js";
@@ -1868,7 +1869,8 @@ export type FreshTreeReviewSeams = {
    *  non-zero exit it first hands `onFailure` the child's bounded stderr tail (W1-T4055). */
   spawnReview: (worktree: string, args: string[], onFailure?: (failure: string) => void,
     parentEnv?: NodeJS.ProcessEnv, onEntry?: (entry: FreshTreeEntry) => void,
-    store?: { storeRoot?: string; fill?: StoreFill }, onExit?: (exit: FreshTreeExit) => void) => Promise<number>;
+    store?: { storeRoot?: string; fill?: StoreFill }, onExit?: (exit: FreshTreeExit) => void,
+    onPhase?: (phase: string) => void) => Promise<number>;
   /** Tests may replace ownership; production holds the general reaper's real run-lock token. */
   withWorktreeLease?: <T>(worktree: string, action: () => Promise<T>) => Promise<T>;
   /** Remove a tree this process cut for one attempt through the async hardened Git leaf by default.
@@ -1978,11 +1980,12 @@ export function buildFreshTreeReviewRunner(
   onFailure?: (failure: string) => void,
   onEntry?: (entry: FreshTreeEntry) => void,
   onExit?: (exit: FreshTreeExit) => void,
+  onPhase?: (phase: string) => void,
 ) => Promise<number | undefined> {
   const prepared = new Map<string, string>();
-  return async (prArg, rest, freshness, onFailure, onEntry, onExit) => {
+  return async (prArg, rest, freshness, onFailure, onEntry, onExit, onPhase) => {
     const sha = freshness.originMainSha;
-    const review = (tree: string, store?: { fill?: StoreFill }) => deps.spawnReview(tree, [prArg, ...rest], onFailure, undefined, onEntry, store, onExit);
+    const review = (tree: string, store?: { fill?: StoreFill }) => deps.spawnReview(tree, [prArg, ...rest], onFailure, undefined, onEntry, store, onExit, onPhase);
     // W1-T14066: a busy or unproven shared tree is never reviewed in, added over or removed. The
     // review cuts its own tree at the same sha instead, and skips only when that cannot be done.
     let ownTree = false;
@@ -2213,6 +2216,32 @@ function readFreshTreeExit(exitFile: string, signal: NodeJS.Signals | null): Fre
   return { cause, ...(/^[A-Za-z_$][A-Za-z0-9_$]{0,63}$/.test(errorClass) ? { errorClass } : {}) };
 }
 
+/** bound kind: calibrated — the cadence at which the daemon reads its own review children's phase (sweep.ts registerChildWork). */
+const FRESH_TREE_PHASE_POLL_MS = 250;
+
+/** W1-T17843: hands each new phase the fresh-tree child wrote to `onPhase`. Without it the review read as CPU work from its start to
+ *  its exit, so it held its slot after its verdict posted. `stop` reads once more, so a phase written just before the exit counts. */
+function followFreshTreePhase(phaseFile: string, onPhase: (phase: string) => void): () => void {
+  let last: string | undefined;
+  const read = (): void => {
+    let text: string;
+    try {
+      text = readFileSync(phaseFile, "utf8");
+    } catch (error) {
+      void error; // No phase yet, or an unreadable one: the last phase stands, so the slot stays held.
+      return;
+    }
+    // A write in progress has no line end yet; the next read has it whole.
+    const phase = /^((?:plan-only:[0-9a-f]{7,64}:)?[a-z][a-z-]{0,47})\n$/.exec(text)?.[1];
+    if (phase === undefined || phase === last) return;
+    last = phase;
+    onPhase(phase);
+  };
+  const timer = setInterval(read, FRESH_TREE_PHASE_POLL_MS);
+  timer.unref();
+  return () => { clearInterval(timer); read(); };
+}
+
 export function spawnRmdReviewForFreshTree(
   worktree: string,
   args: string[],
@@ -2221,6 +2250,7 @@ export function spawnRmdReviewForFreshTree(
   onEntry?: (entry: FreshTreeEntry) => void,
   store: { storeRoot?: string; fill?: StoreFill } = {},
   onExit?: (exit: FreshTreeExit) => void,
+  onPhase: (phase: string) => void = reportReviewPhase,
 ): Promise<number> {
   return new Promise<number>((resolve, reject) => {
     // W1-T14916: a review whose freshness read outlasted the drain lock release starts no child; the runner skips it.
@@ -2245,6 +2275,7 @@ export function spawnRmdReviewForFreshTree(
       // The child IS at origin/main, so a self-sync there is a refusal and a wasted fetch.
       env: reviewAdmissionEnv({ ...parentEnv, RMD_SELF_SYNC_DONE: "1", ...(appConfigured ? { GH_TOKEN: "" } : {}) }),
     });
+    const stopPhase = followFreshTreePhase(reviewPhaseFileFor(exitFile), onPhase);
     let entryReport = "";
     (child.stdio[3] as import("node:stream").Readable).on("data", (chunk: Buffer) => {
       entryReport = (entryReport + chunk.toString("utf8")).slice(0, 1024);
@@ -2254,9 +2285,10 @@ export function spawnRmdReviewForFreshTree(
       process.stderr.write(chunk);
       held = (held + chunk.toString("utf8")).slice(-FRESH_TREE_STDERR_HOLD_CHARS);
     });
-    child.on("error", (error) => { rmSync(exitDir, { recursive: true, force: true }); reject(error); });
+    child.on("error", (error) => { stopPhase(); rmSync(exitDir, { recursive: true, force: true }); reject(error); });
     // `close`, not `exit`: only `close` guarantees the piped stderr has been read to its end.
     child.on("close", (code: number | null, signal: NodeJS.Signals | null) => {
+      stopPhase();
       const [kind, reason] = entryReport.trim().split("\t");
       const storeReason = prepared.lookup.outcome === "miss" ? prepared.lookup.reason
         : prepared.lookup.outcome === "hit" ? "store-hit" : "tree-current";
@@ -2314,7 +2346,8 @@ export function buildReviewerCodeFreshnessGate(
   next: (prArg: string, rest: string[], deps: ReviewCommandDeps) => Promise<number>,
   reviewFromFreshTree?: FreshTreeReview,
 ): ReviewerCodeStartGate<ReviewCommandDeps> {
-  return reviewerCodeStartGate(readFreshness, log, next, (deps) => [...reviewOptionFlags(deps), JUDGE_AT_OWN_START_FLAG], reviewFromFreshTree);
+  return reviewerCodeStartGate(readFreshness, log, next, (deps) => [...reviewOptionFlags(deps), JUDGE_AT_OWN_START_FLAG], reviewFromFreshTree,
+    (deps) => deps.onPhase);
 }
 
 /** W1-T10269 — the escalation's issue gateway, assigning each issue it files to the configured operator
@@ -38199,6 +38232,7 @@ export function productionMechanicalPort(opts: {
       const nowMs = clock.now();
       const scoutSteps = [...new Set(tasks.flatMap((t) => (t.origin?.startsWith("scout:") ? [t.origin.slice("scout:".length)] : [])))];
       let scoutRows: readonly Record<string, unknown>[] | undefined;
+      let ciRecords: LedgerRecord[] | undefined;
       let ciRounds: ReturnType<typeof ciFrictionRoundsFromLedger> | undefined;
       let span: { value: SymptomReading["corpus"] } | undefined;
       const corpus = (): Pick<SymptomReading, "corpus"> => (span ??= { value: ledgerCorpusSpan(opts.stateDir, nowMs) }).value === undefined ? {} : { corpus: span.value };
@@ -38219,11 +38253,13 @@ export function productionMechanicalPort(opts: {
           }
           const cause = parseCiFrictionOrigin(origin);
           if (cause === undefined) return undefined;
-          ciRounds ??= ciFrictionRoundsFromLedger((opts.ciFrictionRecords ?? (() => readCiFrictionLedgerRecords(opts.stateDir)))());
+          ciRecords ??= (opts.ciFrictionRecords ?? (() => readCiFrictionLedgerRecords(opts.stateDir)))();
+          ciRounds ??= ciFrictionRoundsFromLedger(ciRecords);
+          const cost = ciFrictionCostReading(ciRecords, cause.key, nowMs);
           const filing = filingEvidenceOf(task, CI_FRICTION_HALF_LIFE_MS);
           const matches = (r: { cause: Parameters<typeof ciFrictionCauseKey>[0]; pr: number; evidence?: Parameters<typeof ciFrictionRoundMatchesCause>[0]["evidence"] }): boolean =>
             ciFrictionRoundMatchesCause({ pr: r.pr, causeKey: ciFrictionCauseKey(r.cause), ...(r.evidence ? { evidence: r.evidence } : {}) }, cause.key);
-          return { ...countRounds(ciRounds, matches, nowMs, CI_FRICTION_HALF_LIFE_MS), ...(filing ? { filing } : {}), ...corpus() };
+          return { ...countRounds(ciRounds, matches, nowMs, CI_FRICTION_HALF_LIFE_MS), ...(filing ? { filing } : {}), ...(cost ? { cost } : {}), ...corpus() };
         },
         declined: (task) => declinedOf(`machine-judge:${task.id}`) !== undefined || declinedOf(`verify-human:${task.id}`) !== undefined,
         activity: unionTaskActivity(reader, opts.stateDir, new Set(tasks.map((t) => t.id))),
