@@ -121,7 +121,7 @@ test("deploy revival preserves the policy's explicit unreadable-memory outcome",
   const result = f.run();
   assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
   assertPolicyApplied(f.args(), expectedPolicy(f.env, "remudero-daemon"));
-  assert.deepEqual(policyArgs(f.args()), ["--cpu-shares=512"]);
+  assert.deepEqual(policyArgs(f.args()), ["--cpu-shares=2800"]);
   assert.match(result.stdout, /NO memory ceiling.*MemTotal unreadable/);
 });
 

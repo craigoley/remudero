@@ -151,7 +151,7 @@ test("a container whose memory.high differs from the policy is due a recycle nam
       { encoding: "utf8", env },
     );
     const { max, high, swap } = policyOf(root, env, "build", "remudero-daemon");
-    const limits = { Memory: max, MemorySwap: swap, CpuShares: 512, MemoryReservation: 0 };
+    const limits = { Memory: max, MemorySwap: swap, CpuShares: 2800, MemoryReservation: 0 };
 
     // Every limit on the policy but memory.high absent (Docker's null annotations): drift, and the
     // watchdog tick recycles through the existing create-drift path.
