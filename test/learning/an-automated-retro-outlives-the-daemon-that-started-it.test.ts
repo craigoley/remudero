@@ -86,8 +86,10 @@ test("W1-T17959: a retro whose output files cannot be opened fails by name and s
   try {
     mkdirSync(join(root, "last-retro-stderr.log"));
     const rows: Array<Record<string, unknown>> = [];
+    let starts = 0;
     await assert.rejects(runAutomatedRetroSubprocess(FIRED, { outputDir: root, log: (step, extra) => rows.push({ step, ...extra }),
-      spawn: () => { throw new Error("nothing may start"); } }), AutomatedRetroSubprocessError);
+      spawn: () => { starts++; throw new Error("nothing may start"); } }), AutomatedRetroSubprocessError);
+    assert.equal(starts, 0, "the files are opened before the retro starts");
     assert.deepEqual(rows.map((row) => [row.step, row.failure_class]), [["daemon.retro_subprocess.terminal", "spawn_error"]]);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
