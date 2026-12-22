@@ -8,9 +8,12 @@
  * becomes the next pass's list. A pass on a last good list reads every head at act time, stands a PR
  * down when that read fails, and names the list's head on every direct merge.
  */
+import { dirname } from "node:path";
 import { armAutoMergeDetailedAsync, assertOperatorMergeUnheld, mergeDirectViaRestAsync, realArmDepsAsync } from "./arm-auto-merge.js";
-import type { Clock } from "./clock.js";
+import { fixedClock, type Clock } from "./clock.js";
 import { DEFAULT_GH_CALL_TIMEOUT_MS } from "./github-transport.js";
+import { isMergedLedgerRow, PR_TERMINAL_STEP, prUrlKey } from "./ledger-carry.js";
+import { ledgerRowsFor } from "./ledger-union.js";
 import { assertLiveWriteAllowed } from "./live-write-guard.js";
 import { classifyGhFailure, readLedgerLines } from "./status.js";
 import type { BuildSweepEffectsDeps, OpenPrView, SweepDeps } from "./sweep.js";
@@ -146,6 +149,16 @@ export function createLightPassOpenPrList<V>(opts: {
       }
     },
   };
+}
+
+/** The list without PRs whose merge the ledger holds since the list was read: it can be minutes old, and a merged PR
+ *  never reopens. An unread ledger file only leaves a PR in the list, where the act-time reads still guard it. */
+export async function withoutMergedPrs<V extends { prNumber: number; prUrl: string }>(views: V[], ledgerPath: string, readStartedAtMs: number): Promise<V[]> {
+  if (views.length === 0) return views;
+  const { rows } = await ledgerRowsFor(dirname(ledgerPath), { steps: [PR_TERMINAL_STEP, "verdict.merged", "verdict"],
+    prNumbers: views.map((view) => view.prNumber), since: fixedClock(readStartedAtMs).iso() });
+  const merged = new Set(rows.filter(isMergedLedgerRow).map((row) => prUrlKey(row.pr_url)));
+  return views.filter((view) => !merged.has(prUrlKey(view.prUrl) ?? ""));
 }
 
 /** A pass on a last good list: every direct merge names the list's head as `expectedHead`, so GitHub refuses a moved head. */

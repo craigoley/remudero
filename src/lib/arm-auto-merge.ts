@@ -856,7 +856,8 @@ export function realArmDepsAsync(loadConfigImpl: typeof loadConfig = loadConfig,
     ...shared,
     contributorAdmission: (prUrl, head) => runStepsAsync(armAdmissionSteps(prUrl, head, loadConfigImpl, readAdmissionRestAsync)),
     headSha: (prUrl) => runStepsAsync(headShaSteps(prUrl, ghJsonAsync)),
-    isMerged: (prUrl) => runStepsAsync(isMergedSteps(prUrl, ghJsonAsync)),
+    // Read right after a write that may have merged the PR, so never a cached answer or a read already under way.
+    isMerged: (prUrl) => runStepsAsync(isMergedSteps(prUrl, (args) => ghJsonAsync(args, undefined, undefined, { fresh: true, alone: true }))),
     readMergeFacts: async (prUrl) => {
       const target = mergeTargetFromPrUrl(prUrl);
       return target ? runStepsAsync(mergeFactsSteps(target.owner, target.repo, target.prNumber, ghJsonAsync)) : {};
@@ -2223,7 +2224,10 @@ function* attemptArmSteps(
     const heldBeforeWrite = yield* holdsBeforeWriteSteps(prUrl, deps);
     if (heldBeforeWrite) return heldBeforeWrite;
     yield* step(() => deps.armAuto(prUrl));
-    return { outcome: "armed", ...(judged.judge ? { ratchetJudge: judged.judge } : {}), ...(armEvidence ? { directMergePreflight: armEvidence } : {}) };
+    // `gh pr merge --auto` merges a PR that is already mergeable at once, and exits 0 as it does for an arm (cli/cli
+    // v2.63.2 merge.go, isImmediatelyMergeable). Read which it was, so the merge is recorded now and releases what waits on it.
+    const outcome = (yield* mergedByArmSteps(prUrl, deps)) ? "direct-merged" : "armed";
+    return { outcome, ...(judged.judge ? { ratchetJudge: judged.judge } : {}), ...(armEvidence ? { directMergePreflight: armEvidence } : {}) };
   } catch (e) {
     if (e instanceof OperatorMergeHoldWriteRefused) return { outcome: "hold-refused" };
     const msg = String((e as { stderr?: unknown })?.stderr ?? (e as Error)?.message ?? e);
@@ -2922,6 +2926,17 @@ export async function disarmAutoMergeAsync(
 ): Promise<DisarmOutcome> {
   requireExplicitArmSeam("disarmAutoMergeAsync", !isRealArmDepsObject(deps));
   return runStepsAsync(disarmSteps(prUrl, deps, renewal));
+}
+
+/** Whether the arm that just succeeded merged the PR. An unread answer is an arm, as before: a later pass records the merge. */
+function* mergedByArmSteps(prUrl: string, deps: Pick<ArmDeps<true>, "isMerged" | "say">): Steps<boolean> {
+  try {
+    return (yield* step(() => deps.isMerged?.(prUrl))) === true;
+  } catch (e) {
+    const reason = String((e as Error)?.message ?? e);
+    deps.say(`automerge.armed_merge_unread: ${reason} — recorded as armed: ${prUrl}`);
+    return false;
+  }
 }
 
 function* disarmSteps(

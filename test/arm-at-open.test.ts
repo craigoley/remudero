@@ -1266,7 +1266,7 @@ async function runArmVerdictFixture(t: TestContext, mode: "live" | "shadow") {
     const armedIdx = ledger.findIndex((l) => l.step === "automerge.armed");
     assert.ok(armedIdx >= 0, "the run must arm once it commits to a verdict — this IS criterion 2, the positive control");
     assert.equal(ledger[armedIdx]?.at, "verdict", "the arm row's `at` field now names the deferred point — never `open` any more");
-    assert.equal(ledger[armedIdx]?.outcome, mode === "live" ? "armed" : "shadow-instance-refused");
+    assert.equal(ledger[armedIdx]?.outcome, mode === "live" ? "direct-merged" : "shadow-instance-refused", "the PR reads merged right after the arm");
     if (mode === "shadow") {
       const shadow = ledger.find((l) => l.step === "shadow.verdict");
       assert.equal(shadow?.would, "would_merge");
