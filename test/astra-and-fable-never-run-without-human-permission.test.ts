@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
-import { loadMounts, mountsPath, type CapabilityLadder } from "#src/lib/mounts.js";
+import { loadMounts, mountsPath, resolveClaudeModelAlias, type CapabilityLadder } from "#src/lib/mounts.js";
 import {
   assertModelAllowed,
   HumanGatedModelError,
@@ -144,7 +144,7 @@ test("a Claude spawn that names no model runs the worker tier, never the CLI's o
   try {
     const spawn = await spawnClaude(root, undefined);
     await spawn.run;
-    assert.equal(spawn.sent(), "sonnet");
+    assert.equal(spawn.sent(), resolveClaudeModelAlias("sonnet", loadMounts(mountsPath(REPO_ROOT)).capabilities));
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
