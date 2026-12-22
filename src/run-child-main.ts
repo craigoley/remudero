@@ -300,7 +300,10 @@ export async function runChildMain(argv: readonly string[], deps: RunChildMainPo
         const collect = deps.atAgentWait ?? (() => collectAtAgentWait());
         const row = (fields: Record<string, unknown>): void => {
           try { appendLedger(ledgerPathFor(loadConfig()), { run_id: runId, task_id: spec.value.taskId, step: RUN_AGENT_WAIT_HEAP_STEP, waiting_on: work.kind, ...fields }); }
-          catch (error) { stderr(`run-child: the agent wait row could not be written: ${String(error)}\n`); }
+          catch (error) {
+            // Carried, not erased: stderr names it. A lost measurement never stops the work it measured.
+            stderr(`run-child: the agent wait row could not be written: ${String(error)}\n`);
+          }
         };
         restoreAgentStart = installAgentStartHook(() => {
           collect().then((heap) => row({ ...heap }), (error: unknown) => row({ error: String((error as Error)?.message ?? error) }));
