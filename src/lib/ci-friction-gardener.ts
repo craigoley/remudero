@@ -1330,7 +1330,7 @@ export function ciFrictionOrigin(cause: CiFrictionCause): string {
 /** What the plan says about every ci-friction cause: each task naming one, with when its build merged. */
 export interface CiFrictionPlanState {
   /** `catalog: "destination"` marks a task read from the plan destination's catalog (W1-T13430). */
-  tasks: Array<CiFrictionRemedyTask & RetirementDated & { catalog?: "destination" }>;
+  tasks: Array<CiFrictionRemedyTask & CiFrictionMergedPr & RetirementDated & { catalog?: "destination" }>;
   /** Shards naming a ci-friction origin that did not parse, with why. */
   unreadable?: string[];
   /** Set when the fetch failed and the last fetched main was read instead — named, never silent. */
@@ -1361,14 +1361,24 @@ export const CI_FRICTION_HISTORY_SINCE = "--since=60.days";
  * credit must not expire while its cause is still priced.
  */
 export function bodyCreditedMergeTimes(git: CiFrictionGit, refName: string, ids: readonly string[]): Map<string, string> {
+  return new Map([...bodyCreditedMerges(git, refName, ids)].map(([id, merge]) => [id, merge.at]));
+}
+
+/** The pull request a task's merge squashed, when the build's own commit on main names it. */
+export interface CiFrictionMergedPr { mergedPr?: number }
+
+/** {@link bodyCreditedMergeTimes}, with the pull request each crediting commit squashed: the `(#<number>)` its subject ends with. */
+export function bodyCreditedMerges(git: CiFrictionGit, refName: string, ids: readonly string[]): Map<string, { at: string; pr?: number }> {
   const wanted = new Set(ids.filter(id => /^[A-Za-z0-9][A-Za-z0-9-]*$/.test(id)));
-  const merges = new Map<string, string>();
+  const merges = new Map<string, { at: string; pr?: number }>();
   if (wanted.size === 0) return merges;
   const grep = `--grep=^Remudero-Task:[[:space:]]*(${[...wanted].join("|")})[[:space:]]*$`;
   for (const record of git(["log", refName, "-E", grep, "--format=%x1e%cI%x1f%B"]).split("\x1e")) {
     const [at, body] = record.split("\x1f");
     // `git log` lists newest first, so overwriting keeps the oldest crediting commit.
-    if (at?.trim() && body !== undefined) for (const id of trailerTaskIds(body)) if (wanted.has(id)) merges.set(id, at.trim());
+    if (!at?.trim() || body === undefined) continue;
+    const pr = /^[^\n]*\(#(\d+)\)[ \t]*(?:\n|$)/.exec(body)?.[1];
+    for (const id of trailerTaskIds(body)) if (wanted.has(id)) merges.set(id, { at: at.trim(), ...(pr ? { pr: Number(pr) } : {}) });
   }
   return merges;
 }
@@ -1393,7 +1403,7 @@ export function pathTimesFromLog(text: string, pick: "oldest" | "newest"): Map<s
 /** Read every task whose `origin:` names a ci-friction cause from `refName`, and when each one's build
  *  merged: the commit whose body carries its `Remudero-Task:` line, else the commit that set it `merged`. */
 export function readCiFrictionPlanTasks(git: CiFrictionGit, shardsDir: string, refName = "origin/main", onUnreadable: (path: string, reason: string) => void = () => {},
-  catalog: "public" | "destination" = "public"): Array<CiFrictionRemedyTask & RetirementDated> {
+  catalog: "public" | "destination" = "public"): Array<CiFrictionRemedyTask & CiFrictionMergedPr & RetirementDated> {
   let listed = "";
   try {
     listed = git(["grep", "-l", "-E", "^[[:space:]]*origin:[[:space:]]*[\"']?ci-friction:", refName, "--", shardsDir]);
@@ -1419,7 +1429,7 @@ export function readCiFrictionPlanTasks(git: CiFrictionGit, shardsDir: string, r
       group.push(commit);
     }
   }
-  const tasks: Array<CiFrictionRemedyTask & RetirementDated> = [];
+  const tasks: Array<CiFrictionRemedyTask & CiFrictionMergedPr & RetirementDated> = [];
   for (const path of paths) {
     let parsed: ReturnType<typeof loadPlanFromYaml>;
     let text = "";
@@ -1439,10 +1449,11 @@ export function readCiFrictionPlanTasks(git: CiFrictionGit, shardsDir: string, r
     }
   }
   // A destination commit naming a task is its filing, not its build: only its `status: merged` flip dates the build.
-  const merges = catalog === "public" ? bodyCreditedMergeTimes(git, refName, tasks.map(task => task.id)) : new Map<string, string>();
+  const merges = catalog === "public" ? bodyCreditedMerges(git, refName, tasks.map(task => task.id)) : new Map<string, { at: string; pr?: number }>();
   for (const task of tasks) {
-    const mergedAt = merges.get(task.id);
-    if (mergedAt) task.mergedAt = mergedAt;
+    const merge = merges.get(task.id);
+    if (merge) task.mergedAt = merge.at;
+    if (merge?.pr !== undefined) task.mergedPr = merge.pr;
   }
   const fallbackPaths = [...new Set(tasks.filter(task => task.status === "merged" && !task.mergedAt && task.path).map(task => task.path!))];
   if (fallbackPaths.length > 0) {
@@ -2359,22 +2370,27 @@ export interface CiFrictionPayback extends CiFrictionCostFloor {
 export const CI_FRICTION_COST_FLOOR_MIN_REMEDIES = 5;
 
 /**
- * The PR minutes one remedy costs: the median, over this gardener's merged remedies, of the time from the ledger's first
- * `pr.opened` for the task to its merge on main. A cause that cost less than this over {@link CI_FRICTION_PAYBACK_MS} is
+ * The PR minutes one remedy costs: the median, over this gardener's merged remedies, of the time the pull request that
+ * merged was open, from the ledger's first `pr.opened` for it to its merge on main. An earlier pull request for the same
+ * task that closed unmerged is another one, so it neither dates nor lengthens this one. A cause that cost less than this over {@link CI_FRICTION_PAYBACK_MS} is
  * not worth a fix, so it is neither drafted nor sent to a person; it stays priced in every scorecard, and is drafted as
- * soon as it has cost more, which a small steady cause reaches too. A remedy with no recorded opening, or fewer remedies than the minimum, is unmeasured: no floor.
+ * soon as it has cost more, which a small steady cause reaches too. A remedy whose merged pull request is not known (its
+ * record's status is all that says it merged) or has no recorded opening is unmeasured; so is the cost, below the
+ * minimum number of measured remedies: no floor.
  */
-export function ciFrictionRemedyCostFloor(records: readonly LedgerRecord[], tasks: readonly CiFrictionRemedyTask[]): CiFrictionCostFloor | undefined {
+export function ciFrictionRemedyCostFloor(records: readonly LedgerRecord[], tasks: ReadonlyArray<CiFrictionRemedyTask & CiFrictionMergedPr>): CiFrictionCostFloor | undefined {
   const opened = new Map<string, number>();
   for (const row of records) {
     if (row.step !== "pr.opened") continue;
     const id = typeof row.task_id === "string" ? row.task_id : /^(.+)-\d{13}$/.exec(String(row.run_id))?.[1];
+    const pr = prNumberFromUrl(row.pr_url);
     const at = Date.parse(String(row.ts));
-    if (id === undefined || !Number.isFinite(at)) continue;
-    opened.set(id, Math.min(at, opened.get(id) ?? Infinity));
+    if (id === undefined || pr === undefined || !Number.isFinite(at)) continue;
+    const key = `${id}#${pr}`;
+    opened.set(key, Math.min(at, opened.get(key) ?? Infinity));
   }
   const minutes = tasks.flatMap((task) => {
-    const from = opened.get(task.id);
+    const from = task.mergedPr === undefined ? undefined : opened.get(`${task.id}#${task.mergedPr}`);
     const to = Date.parse(task.mergedAt ?? "");
     return parseCiFrictionOrigin(task.origin) !== undefined && from !== undefined && to > from ? [(to - from) / 60_000] : [];
   });
@@ -2396,7 +2412,7 @@ export function remedyRoundsOf(rounds: readonly CiFrictionRound[]): GardenRemedy
  * ladder's last rung as a debit does. Any other retirement is a decision and stays retired.
  */
 export function reopenedCiFrictionCause(
-  s: CiFrictionCauseState, tasks: readonly (CiFrictionRemedyTask & RetirementDated)[], rounds: readonly RemedyRound[], receipts: ReadonlySet<string>,
+  s: CiFrictionCauseState, tasks: readonly (CiFrictionRemedyTask & CiFrictionMergedPr & RetirementDated)[], rounds: readonly RemedyRound[], receipts: ReadonlySet<string>,
 ): CiFrictionCauseState {
   if (s.state !== "retired") return s;
   const at = Date.parse(tasks.find((t) => t.id === s.task.id)?.reopensAt ?? "");
@@ -2464,7 +2480,7 @@ export function ciFrictionWorkflowScriptOwner(owner: CiFrictionOwner, search: Ow
 export function ciFrictionLadder(input: {
   priced: readonly CiFrictionCausePrice[];
   rounds: readonly CiFrictionRound[];
-  tasks: readonly (CiFrictionRemedyTask & RetirementDated)[];
+  tasks: readonly (CiFrictionRemedyTask & CiFrictionMergedPr & RetirementDated)[];
   receipts: ReadonlySet<string>;
   escalated: ReadonlySet<string>;
   holds?: readonly LedgerRecord[];

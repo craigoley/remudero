@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { CI_FRICTION_COST_FLOOR_MIN_REMEDIES, ciFrictionCostReading, ciFrictionLadder, ciFrictionPaybackMinutes, ciFrictionRemedyCostFloor, priceCiFrictionCauses } from "#src/lib/ci-friction-gardener.js";
+import { bodyCreditedMerges, CI_FRICTION_COST_FLOOR_MIN_REMEDIES, ciFrictionCostReading, ciFrictionLadder, ciFrictionPaybackMinutes, ciFrictionRemedyCostFloor, priceCiFrictionCauses } from "#src/lib/ci-friction-gardener.js";
 import { fixedClock } from "#src/lib/clock.js";
 import { mechanicalRetirementReason, mechanicalRuling, queuedStoppedCauseRuling, retirementReopensAt, type MechanicalEvidence } from "#src/lib/mechanical-rulings.js";
 import type { LedgerRecord } from "#src/lib/retro.js";
@@ -12,14 +12,17 @@ const at = (ms: number) => fixedClock(ms).iso();
 const KEY = "check:ci-log:slow";
 const record = (row: Record<string, unknown>) => row as unknown as LedgerRecord;
 
+const opening = (task: number, pr: number, ms: number) =>
+  record({ step: "pr.opened", ts: at(ms), run_id: `W1-T${task + 1}-${ms}`, pr_url: `https://github.com/o/r/pull/${pr}` });
+
 /** Merged remedies whose pull requests were open for these many minutes, and the ledger rows that opened them. */
 function remedies(minutes: readonly number[]) {
   const merged = NOW - 48 * HOUR;
   return {
-    tasks: minutes.map((_, i) => ({ id: `W1-T${i + 1}`, origin: `ci-friction:check:other-${i}`, status: "merged", retired: false, files: [], mergedAt: at(merged) })),
+    tasks: minutes.map((_, i) => ({ id: `W1-T${i + 1}`, origin: `ci-friction:check:other-${i}`, status: "merged", retired: false, files: [], mergedAt: at(merged), mergedPr: 100 + i })),
     rows: minutes.flatMap((m, i) => [
-      record({ step: "pr.opened", ts: at(merged - m * MINUTE), run_id: `W1-T${i + 1}-1797000000000` }),
-      record({ step: "pr.opened", ts: at(merged - MINUTE), run_id: `W1-T${i + 1}-1797000000001` }),
+      opening(i, 100 + i, merged - m * MINUTE),
+      opening(i, 100 + i, merged - MINUTE),
     ]),
   };
 }
@@ -34,6 +37,16 @@ const ladder = (minutes: number, costFloor?: { minutes: number; remedies: number
 test("the cost of a fix is the median time merged fixes spent open, and is unmeasured below five of them", () => {
   const five = remedies([10, 400, 60, 30, 90]);
   assert.deepEqual(ciFrictionRemedyCostFloor(five.rows, five.tasks), { minutes: 60, remedies: 5 }, "the first opening counts");
+  const merged = Date.parse(five.tasks[0]!.mergedAt);
+  const closed = [0, 2, 3].map((task) => opening(task, 50 + task, merged - 30 * HOUR));
+  assert.deepEqual(ciFrictionRemedyCostFloor([...closed, ...five.rows], five.tasks), { minutes: 60, remedies: 5 },
+    "an earlier pull request for the task that closed unmerged adds nothing");
+  assert.equal(ciFrictionRemedyCostFloor(five.rows, five.tasks.map(({ mergedPr: _, ...task }) => task)), undefined,
+    "a merge known only from the record's status dates no pull request");
+  const log = ["newer (#9)", "fix: a remedy (#7)", "a push with no pull request (see #5)"].map((subject, i) =>
+    `\x1e2026-12-2${3 - i}T00:00:00Z\x1f${subject}\n\nbody (#4)\n\nRemudero-Task: W1-T${i < 2 ? 1 : 2}\n`).join("");
+  assert.deepEqual([...bodyCreditedMerges(() => log, "origin/main", ["W1-T1", "W1-T2"])],
+    [["W1-T1", { at: "2026-12-22T00:00:00Z", pr: 7 }], ["W1-T2", { at: "2026-12-21T00:00:00Z" }]], "the build's own commit names the pull request that merged");
   const four = remedies([10, 400, 60, 30]);
   assert.equal(four.tasks.length, CI_FRICTION_COST_FLOOR_MIN_REMEDIES - 1);
   assert.equal(ciFrictionRemedyCostFloor(four.rows, four.tasks), undefined);
