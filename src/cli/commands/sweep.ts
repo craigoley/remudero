@@ -32,7 +32,7 @@ import { ghPrDiffAsync } from "../../lib/pr-diff.js";
 import { riskJudgePlanContextDigestFor } from "../../lib/risk-judge.js";
 import { opsFixTaskContextDigest } from "../../lib/task-lookup.js";
 import { usesUntaskedReviewMetadata } from "../../lib/untasked-review.js";
-import { fixRebaseMergeFactsFromRest, ghUpdateBranch, readHeadShaRest } from "../../lib/arm-auto-merge.js";
+import { armIfVerdictPermitsAsync, fixRebaseMergeFactsFromRest, ghUpdateBranch, logArmAttribution, readHeadShaRest } from "../../lib/arm-auto-merge.js";
 import { reviewLedgerLegibilityFields, fetchPrLifecycle, fetchPrLifecycleAsync, postReviewPending, postReviewStatusGuarded } from "../../lib/review.js";
 import { applyMergeProbeEvidence, defaultMergeProbeGit, probeHeadAgainstMain, probeOpenPrMerges, type MergeProbeGit } from "../../lib/merge-probe.js";
 import { completeCutBaseFiles } from "../../lib/local-base-delta.js";
@@ -47,7 +47,7 @@ import { buildBehindMainByPr, buildBehindMainByPrAsync, createDistanceProbeSeque
 import { DEFAULT_SWEEP_POLICY, FULL_REVIEW_FALLBACK_PHASE, REVIEW_STATUS_RESTORED_STEP, restorableDeliveredVerdict, buildSweepEffects as buildSweepEffectsFromLib, dispatchFixCatchOutcome, fixRungTaskFor, sweepPlanContext, discriminateReviewReuseAsync, projectMergedTaskCandidates, runSweep, runSweepLightPass, runCreditBackfill, renderSweepSummary, planOnlyRunBranchReceipts, withFullSweepRepairAdmission, createEscalationTriageHistoryReader, ESCALATION_TRIAGE_EVIDENCE_SLICE, createFullPreludeTimer, type FullPreludeTimer, LightPassPreReviewTiming, observeLightPassReviewEligibility, runLightPassReadyRefresh, selectLightPassReadyOverlap, refreshAdmissionWaiters, runLightPassRefreshAdmission, lightPassHeadContractRefresh, runArmedRatchetRejudge, isReviewLaneDisposition, deriveDisposition, lightPassEarlyReviewBatch, currentLightPassProgress, lightPassProgressNotifier, type BuildSweepEffectsDeps, type ReviewerCodeAdvance, type SweepDeps, type OpenPrView, type ReviewDispatchMode, type ReviewReuseInputs, type BaseChangedFiles, type Disposition } from "../../lib/sweep.js";
 import { missingReviewReuseFact, priorPostedReviewRow, reviewLedgerKeyFor, semanticJudgementRefusal, REVIEW_ENGINE_REVISION, REVIEW_CONTEXT, reviewEvidenceStrength, UNFILED_RUN_SENTINEL, type ProofExecutor, type ReviewVerdict } from "../../lib/review.js";
 import { resolveReviewProviderProvenance, reviewProviderProvenanceLedgerFields } from "../../lib/review-provider-provenance.js";
-import { failureRecordingPoster, refreshHeadAtEligibility, reviewCommand as reviewCommandFromModule, runReview as runReviewFromModule, type ReviewCommandDeps, type ReviewCommandHost } from "./review.js";
+import { failureRecordingPoster, refreshHeadAtEligibility, reviewedHeadArmContext, reviewCommand as reviewCommandFromModule, runReview as runReviewFromModule, type ReviewCommandDeps, type ReviewCommandHost } from "./review.js";
 import { runFixRung as runFixRungFromModule, type FixCommandHost } from "./fix.js";
 import type { RunTaskCommandHost } from "./run-task-verb.js";
 import { upsertFixRoundComment, type FixRoundCommentWriter } from "../../lib/fix-round-comment.js";
@@ -386,6 +386,21 @@ export function buildSweepEffects(
       onPhase?.(FULL_REVIEW_FALLBACK_PHASE);
       return reviewFallbackRunner(pr.prNumber, pr.isPlanFiling, reviewAttemptId, onPhase, pr.excludeProviders);
     };
+    // W1-T17759: a full review arms its own pass; a kept verdict used to post success and stop, so its PR waited for a later
+    // sweep pass (#23093). Same arm, gates and rows. The verdict is already posted, so a failed arm changes no exit code: it
+    // is an automerge.arm_failed row, and the sweep's own arm is the retry.
+    const armKeptPass = async (kept: ReviewVerdict): Promise<void> => {
+      if (kept.state !== "success") return;
+      try {
+        await armIfVerdictPermitsAsync(kept, { ...reviewedHeadArmContext({ owner: deps.owner, repo: deps.repo, prUrl: pr.prUrl,
+          taskId: reviewLedgerKeyFor(pr.taskId, pr.prNumber), headSha: pr.headSha, ledgerPath: deps.ledgerPath, headRefName: pr.headRefName,
+          log: deps.log, runId: reuseRunId, reviewAttemptId, repoMode: deps.repoMode }), isDraft: pr.isDraft },
+        deps.armImpl === undefined ? {} : { arm: (prUrl, taskId) => deps.armImpl!(prUrl, taskId) });
+      } catch (error) {
+        const reason = String((error as Error)?.message ?? error);
+        logArmAttribution(deps.log, "arm-error-ignored", pr.prUrl, reviewLedgerKeyFor(pr.taskId, pr.prNumber), "review", { reason, error: reason, head_sha: pr.headSha });
+      }
+    };
     if (mode.kind === "restore") {
       // W1-T11729: no review runs here. The delivered verdict of this exact head and input is re-posted as it stood, and the
       // restore row is written only after the status post succeeded, so a failed post leaves no row and is retried next pass.
@@ -448,7 +463,9 @@ export function buildSweepEffects(
         // W1-T14241 (invariant capped-is-not-green): a delivered capped code pass no override certified restores as pending.
         ...(restored.cappedHold === undefined ? {} : { capped_hold: restored.cappedHold }),
       });
-      return (restored.effectiveState ?? verdict.state) === "success" ? 0 : 1;
+      const restoredState = restored.effectiveState ?? verdict.state;
+      await armKeptPass({ ...verdict, state: restoredState });
+      return restoredState === "success" ? 0 : 1;
     }
     if (reviewAttemptId !== undefined) {
       const key = { taskId: reviewLedgerKeyFor(pr.taskId, pr.prNumber), prUrl: pr.prUrl, headSha: pr.headSha };
@@ -485,6 +502,7 @@ export function buildSweepEffects(
       let baseProof: BaseProofDir | undefined;
       let fallbackReason: string | undefined;
       let exitCode: number | undefined;
+      let published: ReviewVerdict | undefined;
       try {
         const materialized = await materializeReviewReuse(deps.config, reviewRepoDir, pr.prNumber, pr.headSha);
         if (materialized.worktreePath === undefined) {
@@ -577,6 +595,7 @@ export function buildSweepEffects(
                   ...reviewLedgerLegibilityFields(verdict),
                 });
                 exitCode = verdict.state === "success" ? 0 : 1;
+                published = verdict;
               }
             }
           }
@@ -610,6 +629,7 @@ export function buildSweepEffects(
         }
       }
       if (fallbackReason !== undefined) return fallbackToFullReview(fallbackReason);
+      if (published !== undefined) await armKeptPass(published);
       return exitCode ?? 1;
     }
 
@@ -683,6 +703,7 @@ export function buildSweepEffects(
       proof_exec: verdict.criteria?.map((criterion) => criterion.proof_exec) ?? [],
       ...reviewLedgerLegibilityFields(verdict),
     });
+    await armKeptPass(verdict);
     return verdict.state === "success" ? 0 : 1;
   };
   const effects = buildSweepEffectsFromLib({
