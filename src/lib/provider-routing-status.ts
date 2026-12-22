@@ -131,7 +131,7 @@ export interface ProviderRoutingPolicyStatus {
 
 export interface ProviderRoutingPreferenceBypass {
   provider: WorkerProviderId;
-  reason: "unreadable" | "below-reserve";
+  reason: "unreadable" | "below-reserve" | "excluded";
 }
 
 export interface ProviderRoutingStatus {
@@ -806,7 +806,7 @@ function parseSnapshot(value: unknown, nowMs: number): ProviderRoutingStatus | u
     if (!raw.preferenceBypass || typeof raw.preferenceBypass !== "object" || Array.isArray(raw.preferenceBypass)) return undefined;
     const bypass = raw.preferenceBypass as Record<string, unknown>;
     const provider = providerId(bypass.provider);
-    if (!provider || (bypass.reason !== "unreadable" && bypass.reason !== "below-reserve")) return undefined;
+    if (!provider || (bypass.reason !== "unreadable" && bypass.reason !== "below-reserve" && bypass.reason !== "excluded")) return undefined;
     base.preferenceBypass = { provider, reason: bypass.reason };
   }
   if (raw.state === "blocked") {
