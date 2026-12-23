@@ -110,7 +110,7 @@ test("W1-T18390 criterion 1: a product daemon with no plan destination file answ
 
   f.at.ms += LOG_REQUEST_UNSEEN_MS;
   assert.equal((await core()).state, "idle", "nothing is left for core to refuse");
-  assert.deepEqual(f.rows.filter((r) => r.step !== "log_request.closed"), []);
+  assert.deepEqual(f.rows.filter((r) => r.step !== "log_request.closed").map((r) => [r.step, r.state]), [["log_request.pass", "idle"]], "no look failed, and none was switched off");
 });
 
 test("W1-T18390 criterion 2: review reasons of a product land in a folder of its name, and core's stay where they are", async (t) => {
