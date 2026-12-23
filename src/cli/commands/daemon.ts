@@ -113,6 +113,7 @@ import { startDaemonHeapProfiler } from "../../lib/daemon-heap-profiler.js";
 import { takeRequestedHeapSnapshot } from "../../lib/daemon-heap-snapshot.js";
 import { childWorkCount, createEscalationTriageHistoryReader, expeditePastWipHistoryReader, inFlightReviewCount, terminalUnionScans, type EscalationTriageHistoryReader } from "../../lib/sweep.js";
 import { createDaemonFootprint, daemonFootprintPath, installDaemonFootprint } from "../../lib/daemon-footprint.js";
+import { createBuildShareBook } from "../../lib/product-build-share.js";
 import { readHeapAdmissionHoldMode } from "../../lib/daemon-heap-admission-hold.js";
 import { applyDaemonMemoryPolicy, createDaemonMemoryGovernor, createDaemonSlackReclaimer, installDaemonSlackReclaimer, readDaemonMemoryPolicy } from "../../lib/daemon-memory-policy.js";
 import { workerThreads } from "../../lib/worker-heaps.js";
@@ -3401,6 +3402,7 @@ export async function daemonCommand(
           return { active: activeWorkerCount(join(config.root, "state")), reviewWorkers: reviewChildren + own.reviewWorkers,
             reviewRuns: reviewChildren + inFlightReviewCount(), workerTasks: own.tasks };
         },
+        buildShare: createBuildShareBook({ repo: target.repo, root: config.root, policy: policy.values.sweep.productBuildShare, log }),
         heapAdmissionHoldMode: heapHoldMode.mode,
         ...(heapHoldMode.error ? { heapAdmissionHoldModeError: heapHoldMode.error } : {}),
         // W1-T126's freshness hook had no producer, leaving Azure on stale code and selecting stale tasks.
