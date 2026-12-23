@@ -52,7 +52,6 @@
   { "file": "src/lib/stuck-state-gardener.ts", "catalog": "two-catalog", "reason": "The gardener follows release holds to their current public or ops task record." },
   { "file": "src/lib/sweep.ts", "catalog": "two-catalog", "reason": "Sweep resolves task scope and fix contracts through public and ops readers." },
   { "file": "src/lib/task-dispatch-hold.ts", "catalog": "two-catalog", "reason": "The hold check reads public main and can resolve a hold from the ops snapshot." },
-  { "file": "src/lib/task-id-namespace.ts", "catalog": "public-by-design", "reason": "The path reads the ids a product repository's own plan declares; a product has no ops catalog, and core's W1 ids never use this read." },
   { "file": "src/lib/task-linter.ts", "catalog": "public-by-design", "reason": "The path identifies task records in the plan tree under lint." },
   { "file": "src/lib/task-lookup.ts", "catalog": "two-catalog", "reason": "The task lookup resolves a public record or consults the configured ops destination." },
   { "file": "src/lib/thread-plan.ts", "catalog": "public-by-design", "reason": "The thread reads the named local plan snapshot and leaves composition to the caller." },
