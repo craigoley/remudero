@@ -11,6 +11,7 @@ import type { Escalation } from "./escalate.js";
 import type { Clock } from "./clock.js";
 import type { OpsCatalogApi } from "./ops-catalog-source.js";
 import { ghTextAsync, type GhAsyncExecutor } from "./github-transport.js";
+import { ledgerLineDigests, readLedgerUnionRawLinesAsync, type LedgerUnionRawRead } from "./ledger-union.js";
 
 export const OPS_PR_RED_STALLED_STEP = "ops_pr.red_stalled";
 export const OPS_PR_WATCH_UNREADABLE_STEP = "ops_pr.watch_unreadable";
@@ -20,6 +21,14 @@ export const OPS_PR_WATCH_UNREADABLE_STEP = "ops_pr.watch_unreadable";
 export const OPS_PR_RED_STALLED_AFTER_MS = 60 * 60_000;
 // PRIMARY CONTROL: the daemon reads the ops pull requests at most this often (W1-T14865 design, step 2).
 export const OPS_PR_WATCH_EVERY_MS = 15 * 60_000;
+
+/** The watch's own rows, from the live ledger and every archive. W1-T18008: each archive's are kept beside the ledger,
+ *  so a restarted daemon unpacks only an archive it has not seen. */
+export function readOpsPullRequestWatchLines(stateDir: string): Promise<LedgerUnionRawRead> {
+  const step = [OPS_PR_RED_STALLED_STEP, OPS_PR_WATCH_UNREADABLE_STEP];
+  return readLedgerUnionRawLinesAsync(stateDir, { step, refuseIncomplete: true,
+    rotationLines: ledgerLineDigests(stateDir, { holder: "ops-pr-watch", version: "1", steps: step }) });
+}
 
 /** The production job-log adapter: Actions log endpoints return plain text, not JSON. */
 export function readOpsPrJobLog(path: string, executor?: GhAsyncExecutor): Promise<string> {

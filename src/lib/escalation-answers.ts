@@ -53,7 +53,7 @@ import { contributionOriginFromRest, feedbackContentDigest, observeFeedbackSourc
   type AdmissionRead, type AdmissionSettings, type FeedbackAdmissionSubject } from "./contributor-admission.js";
 import { createEscalationTriageHistoryReader, type EscalationTriageHistoryReader, type EscalationTriageSlice } from "./sweep.js";
 import { captureFeedbackReply, replyRefusalFor, type PanelGraphDeps } from "./panel-graph.js";
-import { feedbackEntryRepoPath, findFeedbackBySubmissionKey, qualifyCanonicalGrillContinuation, stageFeedbackCapture } from "./feedback.js";
+import { feedbackEntryRepoPath, findFeedbackBySubmissionKey, listFeedback, qualifyCanonicalGrillContinuation, stageFeedbackCapture, type FeedbackEntry } from "./feedback.js";
 import { parse as parseYaml } from "yaml";
 import { readQueuedFeedbackRecords } from "./feedback-landing.js";
 import {
@@ -527,17 +527,36 @@ export function grilledFeedbackId(taskId: string): string | undefined {
 }
 
 /** One accepted operator answer on an issue, stored this pass or on an earlier one. */
-interface AcceptedAnswer {
+export interface AcceptedAnswer {
   origin: string;
   text: string;
   namesOption: boolean;
+  /** W1-T17969: a reaction on the issue, listed after every comment whatever its time. */
+  reaction?: boolean;
 }
 
-/** W1-T8511 design step 6: when an issue holds several accepted answers, the one whose FIRST WORD is one of the
- *  issue's option labels (the match {@link answerTextFor} makes) wins over an earlier prose reply; only when none
- *  names an option does the earliest apply. */
-export function pickFeedbackAnswer<T extends { namesOption: boolean }>(answers: readonly T[]): T | undefined {
-  return answers.find((a) => a.namesOption) ?? answers[0];
+/** W1-T8511 design step 6: when an issue holds several accepted answers, one whose FIRST WORD is one of the issue's
+ *  option labels (the match {@link answerTextFor} makes) wins over a prose reply; only when none names an option does the
+ *  earliest apply. W1-T17969: of the comments that name an option the NEWEST wins, because a person corrects an answer by
+ *  writing another. A reaction carries no text of its own, so it wins only when no comment names an option. */
+export function pickFeedbackAnswer<T extends { namesOption: boolean; reaction?: boolean }>(answers: readonly T[]): T | undefined {
+  return answers.findLast((a) => a.namesOption && a.reaction !== true) ?? answers.find((a) => a.namesOption) ?? answers[0];
+}
+
+/**
+ * W1-T17969: the newest option-naming comment, when it was written after a comment answer this question's record already
+ * took, and the answer it replaces. `answers` holds only comments that passed the same author check as a first answer,
+ * oldest first. A first answer that came from the Console or a reaction has no place in that order, so it is left alone.
+ */
+export function pickFeedbackCorrection(feedbackId: string, answers: readonly AcceptedAnswer[],
+  entries: readonly FeedbackEntry[]): { answer: AcceptedAnswer; replaced: FeedbackEntry } | undefined {
+  const comments = answers.filter((a) => a.reaction !== true);
+  const carried = new Map(entries.flatMap((e) => typeof e.submission_key === "string" ? [[e.submission_key, e] as const] : []));
+  const last = comments.findLastIndex((a) => carried.has(a.origin));
+  const replaced = last < 0 ? undefined : carried.get(comments[last]!.origin)!;
+  const answer = comments.slice(last + 1).findLast((a) => a.namesOption);
+  if (replaced === undefined || answer === undefined) return undefined;
+  return replaced.reply_to === feedbackId || replaced.corrects !== undefined ? { answer, replaced } : undefined;
 }
 
 /**
@@ -562,7 +581,9 @@ async function applyGrilledFeedbackAnswer(
   try {
     const queued = readQueuedFeedbackRecords(feedback.inboxRoot);
     const queuedRecord = queued.get(feedbackEntryRepoPath(feedbackId));
-    if (queuedRecord !== undefined && queuedRecord.status !== "grilling" && queuedRecord.status !== "new") return undefined;
+    if (queuedRecord !== undefined && queuedRecord.status !== "grilling" && queuedRecord.status !== "new") {
+      return captureCorrection(feedback, feedbackId, answers, base);
+    }
     // The route's own status read, fed origin/main's blob read off the loop (a rejection reads as unreadable).
     const mainBlob = await hostWorktreeGitAsync(feedback.root, ["show", `origin/main:${feedbackEntryRepoPath(feedbackId)}`])
       .catch((error: unknown) => ({ unreadable: error }));
@@ -578,7 +599,7 @@ async function applyGrilledFeedbackAnswer(
     if (replyRefusalFor(feedback.root, feedbackId, queued, () => {
       if (typeof mainBlob !== "string") throw mainBlob.unreadable;
       return mainBlob;
-    })) return undefined;
+    })) return captureCorrection(feedback, feedbackId, answers, base);
     if (findFeedbackBySubmissionKey(feedback.root, picked.origin, feedback.inboxRoot)) return undefined;
     const { entry, landingError } = captureFeedbackReply(feedback, {
       text: picked.text, replyTo: feedbackId, submissionKey: picked.origin, origin: "issue",
@@ -588,6 +609,27 @@ async function applyGrilledFeedbackAnswer(
   } catch (error) {
     return { ...base, step: "escalation_answer.feedback_unreadable", reason: String((error as Error)?.message ?? error) };
   }
+}
+
+/**
+ * W1-T17969: capture a correcting answer as a `new` entry that replies to the answer it replaces, so triage reads both.
+ * Writes nothing else: the question's record and the replaced answer keep their state, and so does any work filed from it.
+ * The comment's origin is the submission key, so a second pass finds the entry and writes nothing.
+ */
+function captureCorrection(feedback: Pick<PanelGraphDeps, "root" | "inboxRoot">, feedbackId: string, answers: readonly AcceptedAnswer[],
+  base: { task_id: string; feedback_id: string; issue_url: string }): ({ step: string; task_id: string } & Record<string, unknown>) | undefined {
+  if (answers.filter((a) => a.reaction !== true).length < 2) return undefined;
+  // A queued copy is newer than the checkout's, and an entry the queue alone holds is not on main yet.
+  const entries = new Map(listFeedback(feedback.root).map((e) => [e.id, e]));
+  for (const e of readQueuedFeedbackRecords(feedback.inboxRoot).values()) entries.set(String(e.id), e as unknown as FeedbackEntry);
+  const found = pickFeedbackCorrection(feedbackId, answers, [...entries.values()]);
+  if (found === undefined) return undefined;
+  const { answer, replaced } = found;
+  const { entry, error } = stageFeedbackCapture(feedback.root, feedback.inboxRoot, {
+    raw: `[answer to feedback#${replaced.id}] ${answer.text}`, origin: "issue", replyTo: replaced.id, corrects: replaced.id, submissionKey: answer.origin,
+  });
+  return { ...base, origin: answer.origin, step: "escalation_answer.feedback_applied", reply_id: entry.id, corrects: replaced.id,
+    replaced_status: replaced.status, answer: answer.text, ...(error === undefined ? { landing: "queued" } : { landing_error: error }) };
 }
 
 export interface EscalationAnswerResult {
@@ -1007,12 +1049,12 @@ export async function readEscalationAnswers(
         if (!answer) continue;
         const namesOption = reaction.content === "+1";
         if (recordedOrigins.has(origin)) { // design (ii): idempotent per reaction id
-          acceptedAnswers.push({ origin, text: answer, namesOption });
+          acceptedAnswers.push({ origin, text: answer, namesOption, reaction: true });
           continue;
         }
         await landAnswer(taskId, origin, answer, reaction.authorLogin, reaction.sourceSubject, {}, authority, "eyes");
         stage = "answer_parse";
-        acceptedAnswers.push({ origin, text: answer, namesOption });
+        acceptedAnswers.push({ origin, text: answer, namesOption, reaction: true });
         try {
           gateway.acknowledgeIssueReaction?.(issue.number, issue.url);
         } catch {

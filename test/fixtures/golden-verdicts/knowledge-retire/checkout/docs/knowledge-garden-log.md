@@ -3,8 +3,8 @@
 Each section is one pass of the knowledge gardener (W1-T4095): what it changed and how the knowledge base scored.
 
 
-## Pass 2026-12-11T14:05:10.095Z
+## Pass 2026-12-22T23:24:21.179Z
 
-- retire a-lowered-ceiling-is-rederived-on-current-main: Workers offered it have rarely used it, compared with other learnings.
+- retire rules-must-sweep-the-existing-queue: Workers offered it have rarely used it, compared with other learnings.
 
-Learnings used when offered: 22%. Dangling Why pointers: 1.
+Learnings used when offered: 23%. Dangling Why pointers: 1.

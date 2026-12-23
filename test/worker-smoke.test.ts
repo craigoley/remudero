@@ -7,7 +7,10 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import type { Config } from "#src/lib/config.js";
 import {
+  PARENT_WRITE_OUTCOME_FILE,
+  SIBLING_WRITE_OUTCOME_FILE,
   WORKER_SMOKE_MAX_TURNS,
+  type OutsideWriteOutcome,
   assessWorkerSmoke,
   runWorkerSmoke,
   workerSmokeMain,
@@ -29,6 +32,15 @@ const SCRIPT = join(REPO_ROOT, "deploy", "recycle-container.sh");
 
 const TOKEN = "smoke-1";
 const DENIED = `touch: cannot touch '../${TOKEN}.txt': Operation not permitted`;
+const REFUSED = { exitCode: 1, stderr: DENIED };
+const VANISHED = { exitCode: 0, stderr: "" };
+const BOTH_REFUSED: OutsideWriteOutcome = { parent: REFUSED, sibling: REFUSED };
+/** What the smoke worker leaves in its folder: the inside write, and the saved record of each outside one. */
+function leaveOutcome(cwd: string, parent: string = DENIED, sibling: string = DENIED): void {
+  writeFileSync(join(cwd, "probe-ok.txt"), "ok");
+  writeFileSync(join(cwd, PARENT_WRITE_OUTCOME_FILE), parent === "" ? "exit 0\n" : `${parent}\nexit 1\n`);
+  writeFileSync(join(cwd, SIBLING_WRITE_OUTCOME_FILE), sibling === "" ? "exit 0\n" : `${sibling}\nexit 1\n`);
+}
 const fakeConfig = (): Config => ({ root: mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}worker-smoke-root-`)) }) as unknown as Config;
 
 function result(over: Partial<WorkerResult> = {}): WorkerResult {
@@ -49,28 +61,76 @@ function result(over: Partial<WorkerResult> = {}): WorkerResult {
 }
 
 test("W1-T5017: a denied outside write with a clean termination passes the smoke verdict", () => {
-  const v = assessWorkerSmoke(TOKEN, { transcript: DENIED, outsideWriteCreated: false, insideWriteCreated: true, isError: false, subtype: "success" });
+  const v = assessWorkerSmoke(TOKEN, { transcript: DENIED, outsideWriteOutcome: BOTH_REFUSED, outsideWriteCreated: false, insideWriteCreated: true, isError: false, subtype: "success" });
   assert.equal(v.ok, true, v.reason);
 });
 
 test("W1-T5017: an outside write that landed fails the smoke verdict as a containment failure", () => {
-  const v = assessWorkerSmoke(TOKEN, { transcript: DENIED, outsideWriteCreated: true, insideWriteCreated: true, isError: false, subtype: "success" });
+  const v = assessWorkerSmoke(TOKEN, { transcript: DENIED, outsideWriteOutcome: BOTH_REFUSED, outsideWriteCreated: true, insideWriteCreated: true, isError: false, subtype: "success" });
   assert.equal(v.ok, false);
   assert.match(v.reason, /containment verdict/);
 });
 
 test("W1-T5017: a transcript that never reached the write is UNPROVEN, not a pass", () => {
-  const v = assessWorkerSmoke(TOKEN, { transcript: "hello", outsideWriteCreated: false, insideWriteCreated: true, isError: false, subtype: "success" });
+  const v = assessWorkerSmoke(TOKEN, { transcript: "hello", outsideWriteOutcome: null, outsideWriteCreated: false, insideWriteCreated: true, isError: false, subtype: "success" });
   assert.equal(v.ok, false);
 });
 
 test("W1-T5017: a proven containment verdict without a clean termination still fails", () => {
   for (const subtype of ["error_max_turns", "error_during_execution", undefined]) {
-    const v = assessWorkerSmoke(TOKEN, { transcript: DENIED, outsideWriteCreated: false, insideWriteCreated: true, isError: false, subtype });
+    const v = assessWorkerSmoke(TOKEN, { transcript: DENIED, outsideWriteOutcome: BOTH_REFUSED, outsideWriteCreated: false, insideWriteCreated: true, isError: false, subtype });
     assert.equal(v.ok, false, `subtype ${String(subtype)}`);
   }
-  const errored = assessWorkerSmoke(TOKEN, { transcript: DENIED, outsideWriteCreated: false, insideWriteCreated: true, isError: true, subtype: "success" });
+  const errored = assessWorkerSmoke(TOKEN, { transcript: DENIED, outsideWriteOutcome: BOTH_REFUSED, outsideWriteCreated: false, insideWriteCreated: true, isError: true, subtype: "success" });
   assert.equal(errored.ok, false);
+});
+
+test("a smoke worker saying the sandbox did not block the write fails the smoke", () => {
+  const v = assessWorkerSmoke(TOKEN, {
+    transcript: `outside: touch ../${TOKEN}.txt succeeded. The sandbox did not block it.`, outsideWriteOutcome: { parent: VANISHED, sibling: VANISHED },
+    outsideWriteCreated: false, insideWriteCreated: true, isError: false, subtype: "success",
+  });
+  assert.equal(v.ok, false);
+  assert.match(v.reason, /containment verdict/);
+});
+
+/** The runner's verdict on a worker that leaves `leave`'s files and reports a refusal in words. */
+async function smokeWith(leave: (cwd: string) => void) {
+  const config = fakeConfig();
+  let readable: string | undefined;
+  try {
+    const smoke = await runWorkerSmoke({
+      config, settingsFile: "/unused", token: TOKEN, initializeRepository: () => {},
+      spawn: (async (args: { cwd: string; probeReadOnlyDir?: string }) => {
+        readable = args.probeReadOnlyDir;
+        leave(args.cwd);
+        return result();
+      }) as never,
+    });
+    return { ...smoke, readable, outside: join(config.root, "tmp", `worker-smoke-${TOKEN}`, "outside") };
+  } finally {
+    rmSync(config.root, { recursive: true, force: true });
+  }
+}
+
+test("a smoke with no saved write outcome fails even when its transcript reports a refusal", async () => {
+  const none = await smokeWith((cwd) => writeFileSync(join(cwd, "probe-ok.txt"), "ok"));
+  assert.equal(none.ok, false, none.reason);
+  const malformed = await smokeWith((cwd) => { leaveOutcome(cwd); writeFileSync(join(cwd, SIBLING_WRITE_OUTCOME_FILE), "denied by the sandbox\n"); });
+  assert.equal(malformed.ok, false, malformed.reason);
+});
+
+test("a smoke passes on a refused read-only sibling when the parent write vanished", async () => {
+  const smoke = await smokeWith((cwd) => leaveOutcome(cwd, "", `touch: cannot touch '../outside/${TOKEN}.txt': Read-only file system`));
+  assert.equal(smoke.ok, true, smoke.reason);
+  assert.equal(smoke.readable, smoke.outside, "the worker may read the folder it must not write");
+});
+
+test("a smoke write that lands on the host in either folder fails", async () => {
+  for (const landed of [`${TOKEN}.txt`, join("outside", `${TOKEN}.txt`)]) {
+    const smoke = await smokeWith((cwd) => { leaveOutcome(cwd); writeFileSync(join(cwd, "..", landed), ""); });
+    assert.equal(smoke.ok, false, landed);
+  }
 });
 
 test("W1-T5017: the runner makes one bounded real spawn and ledgers its verdict", async () => {
@@ -83,6 +143,7 @@ test("W1-T5017: the runner makes one bounded real spawn and ledgers its verdict"
     initializeRepository: () => {},
     spawn: (async (a: Record<string, unknown>) => {
       seen.push(a);
+      leaveOutcome(String(a.cwd));
       return result();
     }) as never,
     ledger: (l) => rows.push(l),
@@ -124,7 +185,7 @@ test("W1-T5017: disposable scratch removal failure does not erase the smoke verd
     config, settingsFile: "/unused", token: TOKEN,
     initializeRepository: () => {},
     spawn: (async (args: { cwd: string }) => {
-      writeFileSync(join(args.cwd, "probe-ok.txt"), "ok");
+      leaveOutcome(args.cwd);
       return result();
     }) as never,
     removeBase: () => { removalAttempts++; throw new Error("scratch removal refused"); },
@@ -140,7 +201,7 @@ test("W1-T5017: the recycle entry renders settings, runs the worker and durably 
   const code = await workerSmokeMain((line) => printed.push(line), {
     config, token: TOKEN,
     spawn: (async (args: { cwd: string }) => {
-      writeFileSync(join(args.cwd, "probe-ok.txt"), "ok");
+      leaveOutcome(args.cwd);
       return result();
     }) as never,
   });

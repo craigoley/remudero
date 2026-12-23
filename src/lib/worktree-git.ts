@@ -426,11 +426,16 @@ export function hardenedGitArgs(args: readonly string[]): string[] {
   return sub !== undefined && DIFF_SUBCOMMANDS.has(sub) ? [sub, "--no-ext-diff", "--no-textconv", ...rest] : [...args];
 }
 
+/** BACKSTOP: what a host git call may print when its caller names no limit. Node's own default is 1 MiB, which plan/tasks.yaml and
+ *  the remote's ref list both outgrew: each read then failed for good, although git had answered. */
+export const HOST_GIT_MAX_BUFFER = 1 << 26;
+
 export interface HostWorktreeGitOptions {
   /** Extra variables (GIT_INDEX_FILE, GIT_OPTIONAL_LOCKS…); the pin and the overrides win over them. */
   env?: NodeJS.ProcessEnv;
   /** `pipe` (default) returns stdout; `inherit-stdout` streams it; `ignore` discards both streams. */
   stdio?: "pipe" | "inherit-stdout" | "ignore";
+  /** Default {@link HOST_GIT_MAX_BUFFER}. */
   maxBuffer?: number;
   input?: string;
   /** Kills the call past this many milliseconds, as `execFileSync`'s own `timeout` does. */
@@ -456,7 +461,7 @@ function spawnOptions(pin: PinnedWorktreeGit, opts: HostWorktreeGitOptions, over
     encoding: opts.encoding ?? ("utf8" as const),
     env: hostWorktreeGitEnv(pin, opts.env, process.env, overrides),
     stdio,
-    ...(opts.maxBuffer === undefined ? {} : { maxBuffer: opts.maxBuffer }),
+    maxBuffer: opts.maxBuffer ?? HOST_GIT_MAX_BUFFER,
     ...(opts.input === undefined ? {} : { input: opts.input }),
     ...(opts.timeout === undefined ? {} : { timeout: opts.timeout }),
     ...(opts.killSignal === undefined ? {} : { killSignal: opts.killSignal }),
@@ -542,7 +547,7 @@ function groupedGit(pin: PinnedWorktreeGit, args: readonly string[], opts: HostW
     const bound = timeout > 0 ? boundChildByLoopTime({ kill }, timeout, { killSignal: opts.killSignal }) : undefined;
     const abort = () => { kill("SIGKILL"); };
     opts.signal?.addEventListener("abort", abort, { once: true });
-    const maxBuffer = opts.maxBuffer ?? 1024 * 1024;
+    const maxBuffer = opts.maxBuffer ?? HOST_GIT_MAX_BUFFER;
     const collect = (stream: "stdout" | "stderr"): Buffer[] => {
       const chunks: Buffer[] = [];
       let size = 0;

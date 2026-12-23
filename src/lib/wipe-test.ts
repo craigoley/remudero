@@ -16,6 +16,7 @@ import {
 } from "./learnings.js";
 import { appendLedger } from "./ledger.js";
 import { LEDGER_FILENAME } from "./ledger-path.js";
+import { ledgerLineDigests, readLedgerUnionRecords } from "./ledger-union.js";
 import { readLedgerLines } from "./status.js";
 import { LoopBoundedChildTimeout } from "./loop-bounded-child.js";
 import { execFileRouted } from "./spawn-helper.js";
@@ -246,6 +247,13 @@ export function computeWipeTestDelta(pair: WipeTestPair): WipeTestDelta {
 /** The ledger `step` a pair's deltas are recorded under, so {@link aggregateWipeTestPairs}
  *  can be recomputed from the ledger, not only from pairs held in memory. */
 export const WIPE_TEST_PAIR_STEP = "wipetest.pair";
+
+/** Every pair row, off the event loop. W1-T18008: each archive's are kept beside the ledger, so a restarted daemon
+ *  unpacks only an archive it has not seen. */
+export function readWipeTestPairRowsAsync(stateDir: string): Promise<Array<Record<string, unknown>>> {
+  const rotationLines = ledgerLineDigests(stateDir, { holder: "wipe-test-pairs", version: "1", steps: [WIPE_TEST_PAIR_STEP] });
+  return readLedgerUnionRecords(stateDir, { step: WIPE_TEST_PAIR_STEP, rotationLines });
+}
 
 /** Minimum same-factor pair count before a production report may call the aggregate signal.
  *  Below this floor, the report refuses and names the pair count instead of printing an

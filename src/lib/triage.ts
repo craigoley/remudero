@@ -7,13 +7,13 @@ import { shapeCommitMessage } from "./commit-message.js";
 import { loadPlan } from "./plan.js";
 import { ACCEPTANCE_PROOF_GRAMMAR } from "./proof-grammar.js";
 import { diffEmptyAgainstScope } from "./review.js";
-import { feedbackEntryRepoPath, feedbackEntryPath, feedbackReadRoots, instanceStateDir, readCoreFeedbackCatalog, readFeedbackByCatalog, readFeedbackEntry, type FeedbackCatalogRead } from "./feedback.js";
+import { feedbackEntryRepoPath, feedbackEntryPath, feedbackReadRoots, feedbackHeld, instanceStateDir, readFeedbackEntry } from "./feedback.js";
 import { planDestinationRepository, type PlanDestinationRepository } from "./plan-destination.js";
 import { readLastGoodOpsCatalogSnapshot, readOpsCatalogSnapshotAsync, type OpsCatalogSnapshot } from "./ops-catalog-source.js";
 import { findTaskInCatalogs } from "./task-lookup.js";
 import { envelope } from "./untrusted-envelope.js";
 import { feedbackLineagePayload } from "./contributor-admission.js";
-import type { FeedbackEntry, FeedbackStatus } from "./feedback.js";
+import type { FeedbackEntry, FeedbackReplyChain, FeedbackStatus } from "./feedback.js";
 
 /**
  * `rmd triage` — the Architect intake worker (MASTER-PLAN §7B, W1-T41). Reads one feedback entry,
@@ -287,6 +287,8 @@ export interface CitationEvidence {
   uncheckableIds?: ReadonlySet<string>;
   /** W1-T16785: the repository-relative shard path (`plan/tasks.d/<file>`) of each ops record in {@link opsIds}. */
   opsPaths?: ReadonlySet<string>;
+  /** W1-T17896: whether either feedback catalog this host reads holds an entry. Absent, only the worktree answers. */
+  feedbackHeld?: (id: string) => boolean;
 }
 
 export interface CitationReferents {
@@ -308,6 +310,8 @@ function citedPathExists(path: string, evidence: CitationEvidence): boolean {
   if (evidence.pathExists(path)) return true;
   // W1-T16785: an ops record resolves only by the exact shard path the ops catalog read it from, or by its id.
   if (evidence.opsPaths?.has(path)) return true;
+  const feedback = /^plan\/feedback\/([^/]+)\.yaml$/.exec(path);
+  if (feedback) return evidence.feedbackHeld?.(feedback[1]!) === true;
   const stub = /^plan\/tasks\.d\/(W\d+-T\d+)$/.exec(path);
   if (stub) return evidence.planIds.has(stub[1]!) || evidence.opsIds?.has(stub[1]!) === true;
   if (path.includes("/") || !/\.ya?ml$/.test(path)) return false;
@@ -359,6 +363,91 @@ export function unresolvedCitationReferents(citation: string, evidence: Citation
   return { resolved, unresolved, advisoryPrs: [...new Set(advisoryPrs)], uncheckable };
 }
 
+// ── What an earlier answer in a reply chain still owes (W1-T17896) ────────────────────────────
+
+/** The option label a person picks to drop an earlier answer; the harness reads it back from the reply. */
+export const WITHDRAW_EARLIER_DECISION = "withdraw-earlier-decision";
+/** The option label that keeps an earlier answer and asks triage to file its work. */
+export const APPLY_EARLIER_DECISION = "apply-earlier-decision";
+
+/** A reply's own words, without the `[answer to feedback#<id>]` prefix the capture adds. */
+function replyText(entry: Pick<FeedbackEntry, "raw">): string {
+  return entry.raw.replace(/^\s*\[answer to feedback#[^\]]+\]\s*/, "").trim();
+}
+
+/** Only the label itself, as the reply's first words, withdraws; a mention later in the text does not. */
+function withdrawsEarlierDecision(entry: Pick<FeedbackEntry, "raw">): boolean {
+  return new RegExp(`^[*\`"]*${WITHDRAW_EARLIER_DECISION}(?![\\w-])`).test(replyText(entry));
+}
+
+/**
+ * W1-T17896: the earlier answers in this reply's chain that nothing shows were acted on, oldest first. `answered` on an
+ * entry says only that a reply arrived, so it is never read as proof. An answer counts as acted on when its own triage
+ * opened a proposal, and as dropped when a later reply starts with {@link WITHDRAW_EARLIER_DECISION}.
+ */
+export function unappliedEarlierAnswers(entry: Pick<FeedbackEntry, "id" | "raw" | "corrects">, chain: FeedbackReplyChain): FeedbackEntry[] {
+  if (withdrawsEarlierDecision(entry)) return [];
+  const open: FeedbackEntry[] = [];
+  // W1-T17969: an answer that a later one replaced is owed nothing; the replacing answer is.
+  const replaced = new Set([entry, ...chain.ancestors].map((e) => e.corrects));
+  for (const ancestor of chain.ancestors) {
+    if (replaced.has(ancestor.id)) continue;
+    const isAnswer = typeof ancestor.reply_to === "string" && ancestor.reply_to !== "";
+    if (!isAnswer) continue;
+    if (withdrawsEarlierDecision(ancestor)) break;
+    if (ancestor.proposal_pr === null || ancestor.proposal_pr === undefined) open.unshift(ancestor);
+  }
+  return open;
+}
+
+/** The chain as the worker reads it, oldest first, in the untrusted envelope; empty for an entry that is not a reply. */
+export function replyChainBlock(entry: Pick<FeedbackEntry, "id" | "raw" | "corrects">, chain: FeedbackReplyChain): string {
+  if (chain.ancestors.length === 0 && chain.missing === undefined) return "";
+  const open = unappliedEarlierAnswers(entry, chain);
+  const told = [...chain.ancestors].reverse().map((a) =>
+    `feedback#${a.id} (${a.ts}, status ${a.status}, proposal ${a.proposal_pr ?? "none"}):\n${a.raw}`);
+  return [
+    "",
+    "",
+    "=== THE EXCHANGE THIS ENTRY REPLIES TO (oldest first) ===",
+    ...(chain.missing === undefined ? [] : [`feedback#${chain.missing} is in no catalog this run can read, so the exchange starts after it.`]),
+    ...(told.length === 0 ? [] : [envelope(told.join("\n\n"), "feedback-entry")]),
+    "Status `answered` says a reply arrived. It does not say the answer was acted on.",
+    ...(entry.corrects === undefined ? [] : [
+      `This entry replaces the answer feedback#${entry.corrects}: follow this entry where the two differ. Work already done from`,
+      "that answer stays in place. If a task or pull request from it is now wrong, use PROPOSED and say what must change.",
+    ]),
+    ...(!withdrawsEarlierDecision(entry) ? [] : [
+      `This reply drops the earlier answer. End with ALREADY_DECIDED: plan/feedback/${entry.id}.yaml`,
+    ]),
+    ...(open.length === 0 ? [] : [
+      `Nothing shows that these earlier answers were acted on: ${open.map((a) => `feedback#${a.id}`).join(", ")}.`,
+      "Use ALREADY_DECIDED only when you can cite the task or the recorded decision that carries them out. A",
+      "feedback record is not that proof. If the work is still needed, use PROPOSED.",
+    ]),
+  ].join("\n");
+}
+
+/** A resolved referent that can show an answer was acted on: a task, or a written decision. A feedback record says what
+ *  was said, and a source path says a file exists, so neither is proof. */
+const APPLIED_EVIDENCE = /^(?:plan\/tasks\.d\/)?W\d+-T\d+|^(?:DECISIONS|MASTER-PLAN)\.md|^(?:doctrine|learnings)\//;
+
+function unappliedDecisionGrill(citation: string, open: readonly FeedbackEntry[]): Extract<TriageDecision, { action: "grill" }> {
+  const named = open.map((a) => `"${replyText(a).split("\n")[0]!.slice(0, 120)}" (feedback#${a.id}, ${a.ts.slice(0, 10)})`).join("; ");
+  return {
+    action: "grill",
+    status: "grilling",
+    detail: `An earlier answer has no task, pull request or recorded decision behind it: ${named}. Closing this reply would drop it. `
+      + `The closing verdict cited only: ${citation}`,
+    options: [
+      { label: APPLY_EARLIER_DECISION, detail: "Keep the earlier answer; file the work it asks for if it is still needed." },
+      { label: WITHDRAW_EARLIER_DECISION, detail: "Drop the earlier answer; close this exchange with no plan change." },
+    ],
+    recommendation: APPLY_EARLIER_DECISION,
+    cause: "unapplied_decision",
+  };
+}
+
 /** Evidence read from a triage worktree: its merged plan's ids and its files, never outside it. */
 export function worktreeCitationEvidence(worktreeRoot: string): CitationEvidence {
   const planIds = new Set(loadPlan(join(worktreeRoot, "plan", "tasks.yaml")).byId.keys());
@@ -388,7 +477,7 @@ export interface CatalogCitationSources {
  * except that W1-T16785 resolves the shard path of each ops record found, from that lookup and no other read.
  */
 export async function catalogCitationEvidence(worktreeRoot: string, citation: string, sources: CatalogCitationSources): Promise<CitationEvidence> {
-  const local = worktreeCitationEvidence(worktreeRoot);
+  const local: CitationEvidence = { ...worktreeCitationEvidence(worktreeRoot), feedbackHeld: (id) => feedbackHeld(worktreeRoot, id) };
   const missing = [...new Set([...citation.matchAll(/\bW\d+-T\d+\b/g)].map((m) => m[0]))].filter((id) => !local.planIds.has(id));
   if (missing.length === 0) return local;
   const destination = planDestinationRepository(sources.stateDir);
@@ -464,6 +553,8 @@ export interface DecideTriageInput {
   attempts?: number;
   /** The resolution of an ALREADY_DECIDED citation (W1-T4936). Undefined is today's behaviour. */
   citation?: CitationReferents;
+  /** W1-T17896: {@link unappliedEarlierAnswers} of a reply. Absent or empty changes nothing. */
+  unapplied?: readonly FeedbackEntry[];
 }
 
 export type TriageDecision =
@@ -479,7 +570,7 @@ export type TriageDecision =
       /** Must exactly match one of `options[].label` — {@link decideTriage} enforces it. */
       recommendation: string;
       /** Set only when the grill replaces an ALREADY_DECIDED closure (W1-T4936, W1-T13390). */
-      cause?: "unresolved_citation" | "uncheckable_citation";
+      cause?: "unresolved_citation" | "uncheckable_citation" | "unapplied_decision";
       unresolved?: string[];
       /** W1-T13390: the cited ids an unreadable ops catalog left unchecked. */
       uncheckable?: string[];
@@ -534,6 +625,11 @@ export function decideTriage(input: DecideTriageInput): TriageDecision {
       };
     }
     const c = input.citation;
+    // W1-T17896: before the other citation grills, whose file-as-task answer would file this reply and not the earlier one.
+    const open = input.unapplied ?? [];
+    if (open.length > 0 && !(c?.resolved ?? []).some((referent) => APPLIED_EVIDENCE.test(referent))) {
+      return unappliedDecisionGrill(input.verdict.citation, open);
+    }
     if (c && c.unresolved.length === 0 && c.uncheckable.length > 0) return uncheckableCitationGrill(input.verdict.citation, c);
     if (c && (c.unresolved.length > 0 || c.resolved.length === 0)) return unresolvedCitationGrill(input.verdict.citation, c);
     return { action: "no_task", status: "rejected", detail: input.verdict.citation };
@@ -569,75 +665,6 @@ export function decideTriage(input: DecideTriageInput): TriageDecision {
     return { action: "error", reason: "PROPOSED but no plan files were changed", cause: "inconsistent_verdict" };
   }
   return { action: "propose", status: "proposed", detail: input.verdict.summary, files: input.changedFiles };
-}
-
-// ── W1-T17653: a reply whose parent lives in the other catalog ───────────────
-
-/** The reply's parent is settled in a catalog other than the reply's own: the reply settles as no_task. */
-export const TRIAGE_REPLY_PARENT_SETTLED_ELSEWHERE_STEP = "triage.reply_parent_settled_elsewhere";
-/** The reply's parent is in no catalog this host reads: the reply is rejected as orphaned. */
-export const TRIAGE_REPLY_ORPHANED_STEP = "triage.reply_orphaned";
-/** A catalog that could hold the reply's parent could not be read: the reply waits for a later pass. */
-export const TRIAGE_REPLY_PARENT_UNREADABLE_STEP = "triage.reply_parent_unreadable";
-
-/** A parent at one of these statuses still waits on a decision; any other status is settled. */
-const UNSETTLED_PARENT_STATUSES: ReadonlySet<FeedbackStatus> = new Set<FeedbackStatus>(["new", "grilling"]);
-
-export type ReplyParentDisposition =
-  | { action: "triage"; reason: string }
-  | {
-      action: "settle";
-      step: typeof TRIAGE_REPLY_PARENT_SETTLED_ELSEWHERE_STEP | typeof TRIAGE_REPLY_ORPHANED_STEP;
-      parent: string;
-      catalog?: string;
-      decision: Extract<TriageDecision, { action: "no_task" }>;
-    }
-  | { action: "defer"; step: typeof TRIAGE_REPLY_PARENT_UNREADABLE_STEP; parent: string; reason: string };
-
-/**
- * W1-T17653: what triage does with a reply before any worker runs. PURE. A reply whose parent its own catalog holds,
- * and any entry that is not a reply, triages exactly as before. Otherwise the other catalogs answer: a settled parent
- * settles the reply as no_task, a parent no catalog holds rejects it as orphaned, and a catalog that could not be read
- * leaves it for a later pass. A read failure never rejects and never grills.
- */
-export function decideReplyParent(
-  replyTo: string | null | undefined,
-  reads: { home: FeedbackCatalogRead; siblings: readonly FeedbackCatalogRead[] },
-): ReplyParentDisposition {
-  if (typeof replyTo !== "string" || replyTo === "") return { action: "triage", reason: "not a reply" };
-  if (reads.home.outcome === "found") return { action: "triage", reason: `feedback#${replyTo} is in ${reads.home.catalog}` };
-  if (reads.home.outcome === "unreadable") {
-    return { action: "triage", reason: `${reads.home.catalog} could not be read (${reads.home.reason}); triaged as before` };
-  }
-  const found = reads.siblings.filter((read): read is Extract<FeedbackCatalogRead, { outcome: "found" }> => read.outcome === "found");
-  const settled = found.find((read) => !UNSETTLED_PARENT_STATUSES.has(read.status));
-  if (settled !== undefined) {
-    const detail = `answer already applied to feedback#${replyTo} in ${settled.catalog} (status ${settled.status})`;
-    return { action: "settle", step: TRIAGE_REPLY_PARENT_SETTLED_ELSEWHERE_STEP, parent: replyTo, catalog: settled.catalog,
-      decision: { action: "no_task", status: "rejected", detail } };
-  }
-  if (found.length > 0) return { action: "triage", reason: `feedback#${replyTo} is still ${found[0]!.status} in ${found[0]!.catalog}` };
-  const unreadable = reads.siblings.find((read): read is Extract<FeedbackCatalogRead, { outcome: "unreadable" }> => read.outcome === "unreadable");
-  if (unreadable !== undefined) {
-    return { action: "defer", step: TRIAGE_REPLY_PARENT_UNREADABLE_STEP, parent: replyTo,
-      reason: `${unreadable.catalog} could not be read: ${unreadable.reason}` };
-  }
-  return { action: "settle", step: TRIAGE_REPLY_ORPHANED_STEP, parent: replyTo,
-    decision: { action: "no_task", status: "rejected", detail: `orphaned reply: feedback#${replyTo} is in no catalog` } };
-}
-
-/**
- * W1-T17653: {@link decideReplyParent} over the catalogs this host reads, from `root` (the lane's public view).
- * `coreRepository` names the core repository when the lane's own root is another one, such as ops: its catalog is then
- * a sibling too, read only when this host's own catalogs leave the parent unsettled.
- */
-export async function resolveReplyParent(root: string, entry: Pick<FeedbackEntry, "id" | "reply_to">,
-  coreRepository?: () => string): Promise<ReplyParentDisposition> {
-  if (typeof entry.reply_to !== "string" || entry.reply_to === "") return { action: "triage", reason: "not a reply" };
-  const reads = readFeedbackByCatalog(root, entry.id, entry.reply_to);
-  const local = decideReplyParent(entry.reply_to, reads);
-  if (coreRepository === undefined || reads.home.outcome !== "absent" || reads.siblings.some((read) => read.outcome === "found")) return local;
-  return decideReplyParent(entry.reply_to, { home: reads.home, siblings: [...reads.siblings, await readCoreFeedbackCatalog(coreRepository, entry.reply_to)] });
 }
 
 // W1-T2212: the retry RE-REQUESTS `deps.spawnAttempt` with the SAME `prompt` every time, never
