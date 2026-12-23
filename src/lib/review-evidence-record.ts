@@ -99,10 +99,12 @@ export function opsPublicUnmetReason(criterion: Pick<CriterionVerdict, "proof_ex
   const state = fixed(PUBLIC_PROOF_STATE, criterion.proof_exec, "proof in an unrecognised state");
   const judged = criterion.downgrade_class !== undefined
     ? `semantic review judged it non-responsive (${fixed(PUBLIC_DOWNGRADE_CLASS, criterion.downgrade_class, "unrecognised class")})`
-    : criterion.floorMet === false
-      ? `the mechanical floor judged it unmet${criterion.proof_skip === undefined ? ""
-        : ` (floor class: ${fixed(PUBLIC_FLOOR_CLASS, criterion.proof_skip, "unrecognised")})`}`
-      : criterion.reviewerUnmet === true ? "the reviewer judged it unmet" : "judged unmet";
+    // W1-T17967: a timed-out proof leaves the floor false too, but it is the reviewer's FAIL that made the criterion unmet.
+    : criterion.reviewerUnmet === true ? "the reviewer judged it unmet"
+      : criterion.floorMet === false
+        ? `the mechanical floor judged it unmet${criterion.proof_skip === undefined ? ""
+          : ` (floor class: ${fixed(PUBLIC_FLOOR_CLASS, criterion.proof_skip, "unrecognised")})`}`
+        : "judged unmet";
   return `unmet: ${state}, ${judged}; detailed evidence is retained on the host`;
 }
 

@@ -8,7 +8,7 @@ import * as arm from "#src/lib/arm-auto-merge.js";
 import type { loadConfig } from "#src/lib/config.js";
 import "#src/cli/commands/sweep.js"; // registers the merged tree's type check, as every rmd process does
 import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
-import type { BaseChangedFiles } from "#src/lib/plan-pr-merge-safety.js";
+import { onlyOwnFilesRefresh, type BaseChangedFiles } from "#src/lib/plan-pr-merge-safety.js";
 import { withGhShim, type GhShim, type GhShimRoute } from "#test/helpers/gh-shim.js";
 import { gitRepo, type GitRepo } from "#test/helpers/git-repo.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
@@ -397,4 +397,71 @@ test("W1-T18065 criterion 5: the full sweep's refresh slot leaves it too, and th
   });
   assert.deepEqual([updated, p.updates, p.merges.length], [[], 0, 1], JSON.stringify(p.rows, null, 1));
   assertClean(w);
+});
+
+const GATE = "scripts/write-only-ledger-step-ratchet.mjs";
+const LEDGER_BASELINE = "scripts/write-only-ledger-step-baseline.json";
+const ledgerSteps = (...writeOnly: string[]): string => `${JSON.stringify({ writeOnly, recordOnly: {} }, null, 2)}\n`;
+const emits = (name: string): string => `declare const log: (step: string) => void;\nexport const ${name} = (): void => log("fixture.${name}");\n`;
+/** A repository that carries the real gate, with one ledger step nobody reads in its baseline. */
+const GATED: Files = { ...Object.fromEntries([GATE, "scripts/lib/argv.mjs", "scripts/lib/git.mjs"].map((path) => [path, readFileSync(join(REPO_ROOT, path), "utf8")])),
+  "src/old.ts": emits("old"), [LEDGER_BASELINE]: ledgerSteps("fixture.old") };
+/** Main reads nothing new, but stops emitting the old step and drops its entry, beside its change to the PR's own file. */
+const MAIN_BOTH: Files = { ...MAIN_SIDE, "src/old.ts": "export {};\n", "src/new.ts": emits("fresh"),
+  [LEDGER_BASELINE]: `${JSON.stringify({ writeOnly: [], recordOnly: { "fixture.fresh": "kept for the record" } }, null, 2)}\n` };
+function gatedWorld(t: TestContext, options: Parameters<typeof world>[1] = {}): World {
+  const w = world(t, { ...options, start: { ...GATED, ...options.start }, main: options.main ?? MAIN_BOTH });
+  mkdirSync(join(w.clone, "node_modules", "@swc"), { recursive: true });
+  for (const name of ["typescript", "@swc/core"]) symlinkSync(realpathSync(join(REPO_ROOT, "node_modules", name)), join(w.clone, "node_modules", name));
+  return w;
+}
+
+test("W1-T18270 criterion 1: a passed PR whose own file and the write-only ledger baseline main both changed is merged at its exact head once the merged tree passes the type check, the baseline's gate and the closest suites", async (t) => {
+  const w = gatedWorld(t);
+  const p = await inside(w, (shim) => pass(w, shim));
+  assert.equal(p.outcome, "direct-merged", `${p.said}\n${JSON.stringify(p.check)}`);
+  assert.deepEqual([p.updates, p.armed, p.merges.length], [0, 0, 1]);
+  assert.match(p.merges[0]!, new RegExp(`sha=${w.headSha}`));
+  assert.deepEqual([p.check.verdict, p.check.main_sha, p.check.ledger_gate, p.check.suites], ["pass", w.mainSha, "pass", 2]);
+  assertClean(w);
+});
+
+test("W1-T18270 criterion 2: a merged tree the baseline's gate refuses or cannot measure updates the branch as before, and the row names the gate", async (t) => {
+  await t.test("refused", async (sub) => {
+    const w = gatedWorld(sub, { pr: { ...PR_SIDE, "src/extra.ts": emits("extra") } });
+    const p = await inside(w, (shim) => pass(w, shim));
+    assertUpdated(w, p, /fails scripts\/write-only-ledger-step-ratchet\.mjs: [^]*fixture\.extra/);
+    assert.deepEqual([p.check.verdict, p.check.ledger_gate], ["refused", "refused"]);
+  });
+  await t.test("not measured", async (sub) => {
+    const w = gatedWorld(sub, { main: { ...MAIN_BOTH, [LEDGER_BASELINE]: "not json\n" } });
+    const p = await inside(w, (shim) => pass(w, shim));
+    assertUpdated(w, p, /gave no answer \(exit 2\): [^]*MEASUREMENT FAILED/);
+    assert.equal(p.check.verdict, "cannot-run");
+  });
+  await t.test("no sandbox", async (sub) => {
+    const w = gatedWorld(sub);
+    w.ports = { sandbox: () => ({ mode: "unavailable", reason: "none here" }) };
+    assertUpdated(w, await inside(w, (shim) => pass(w, shim)), /no sandbox to run scripts\/write-only-ledger-step-ratchet\.mjs in: none here/);
+  });
+});
+
+test("W1-T18270 criterion 3: the sweep leaves such a PR to the merge step instead of refreshing it first", async (t) => {
+  const w = lightWorld(t, { start: GATED, main: MAIN_BOTH });
+  mkdirSync(join(w.clone, "node_modules", "@swc"), { recursive: true });
+  for (const name of ["typescript", "@swc/core"]) symlinkSync(realpathSync(join(REPO_ROOT, "node_modules", name)), join(w.clone, "node_modules", name));
+  const p = await inside(w, (shim) => lightPass(w, shim));
+  assert.deepEqual([p.updates, p.merges.length], [0, 1], JSON.stringify(p.rows, null, 1));
+  assert.deepEqual(p.rows.filter((row) => String(row.step).startsWith("sweep.update_branch")), []);
+});
+
+test("W1-T18270 criterion 4: invariant:any-other-cause-still-refreshes — another baseline, a workflow or package file, and an edit to the gate's own script on either side keep the branch update", () => {
+  const own = ["src/mine.ts"];
+  const only = (files: string[], pr = own, truncated = false) => onlyOwnFilesRefresh(pr, { files, truncated });
+  assert.equal(only(["src/mine.ts", LEDGER_BASELINE, "src/theirs.ts"]), true);
+  assert.equal(only(["src/mine.ts", LEDGER_BASELINE], [...own, LEDGER_BASELINE]), true, "a PR that edits the baseline itself");
+  assert.equal(only([LEDGER_BASELINE]), false, "the baseline alone has its own check");
+  for (const other of ["scripts/x-baseline.json", ".github/workflows/ci.yml", "package.json", GATE]) assert.equal(only(["src/mine.ts", LEDGER_BASELINE, other]), false, other);
+  assert.equal(only(["src/mine.ts", LEDGER_BASELINE], [...own, GATE]), false, "the PR edits the gate");
+  assert.equal(only(["src/mine.ts", LEDGER_BASELINE], own, true), false, "a cut list");
 });
