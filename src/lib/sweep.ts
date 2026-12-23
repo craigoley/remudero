@@ -17739,7 +17739,8 @@ async function redRefreshHolds(
         const parents = await deps.readCommitParents?.(pr, pr.headSha);
         from = parents?.length === 2 ? parents[0] : undefined;
       } catch (error) {
-        unread.set(pr.prNumber, `head parents: ${String((error as Error)?.message ?? error)}`);
+        const reason = `head parents: ${String((error as Error)?.message ?? error)}`;
+        unread.set(pr.prNumber, reason);
       }
     }
     if (from === undefined || !stayedRed(from)) continue;
