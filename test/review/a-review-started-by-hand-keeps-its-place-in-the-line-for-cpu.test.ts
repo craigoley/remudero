@@ -21,8 +21,9 @@ function fullHost(t: TestContext) {
   const { dir } = ownedFixtureDir(t, "hand-review-cpu-turn");
   const slots = join(dir, "slots"), leases = join(slots, "proof-cpu"), queue = `${leases}.queue`, peer = join(leases, "peer.json");
   mkdirSync(leases, { recursive: true });
-  const before = { RMD_TEST_SLOT_DIR: process.env.RMD_TEST_SLOT_DIR, HOME: process.env.HOME };
+  const before = { RMD_TEST_SLOT_DIR: process.env.RMD_TEST_SLOT_DIR, RMD_TEST_SLOT_PARENT: process.env.RMD_TEST_SLOT_PARENT, HOME: process.env.HOME };
   Object.assign(process.env, { RMD_TEST_SLOT_DIR: slots, HOME: dir });
+  delete process.env.RMD_TEST_SLOT_PARENT; // A run that holds a test slot ignores this fixture's own slot folder.
   const real = fs.readFileSync;
   const read = t.mock.method(fs, "readFileSync", ((path: fs.PathOrFileDescriptor, ...rest: [never]) =>
     HOST_FILES[String(path)] ?? real(path, ...rest)) as typeof fs.readFileSync);
