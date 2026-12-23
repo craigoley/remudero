@@ -179,10 +179,9 @@ async function verdictOf(error: Error): Promise<Row> {
 }
 
 /** What node itself throws for a package that is not there, so the code and the message are the real ones. */
-const packageGone = (): Promise<Error> => {
-  const specifier: string = "tsx-gone";
-  return import(specifier).then(() => assert.fail("it must not load"), (error: Error) => error);
-};
+const packageGone = (): Promise<Error> =>
+  // @ts-expect-error -- no such package, which is the point; written out so the reach check can read it
+  import("tsx-gone").then(() => assert.fail("it must not load"), (error: Error) => error);
 
 /** The rows a reader meets around one run's verdict, in memory: a boot, the run's start, its worker's success and its end. */
 function rowsAroundVerdict(verdict: Row): Row[] {
