@@ -25,6 +25,7 @@
  * onto `.calls` before returning, so overriding a method never silently opts it out of being
  * recorded.
  */
+import { createHash } from "node:crypto";
 import type { GitHub } from "../../src/lib/status.js";
 
 /** One recorded invocation: the method name and the exact arguments it was called with. */
@@ -192,6 +193,7 @@ export type FakeGhApi = (args: string[], body?: unknown) => Promise<unknown>;
  */
 export function fakeGitDataGitHub(o: FakeGitDataOptions) {
   const calls: Array<{ args: string[]; body?: unknown }> = [];
+  const blobs = new Map<string, string>();
   const refs = new Map<string, string>();
   const commits = new Map<string, { tree: string; parents: string[] }>();
   const trees = new Map<string, Map<string, string>>();
@@ -208,6 +210,18 @@ export function fakeGitDataGitHub(o: FakeGitDataOptions) {
     if (method === "GET" && ref) { const sha = refs.get(ref[1]!); if (!sha) throw new Error("HTTP 404: Not Found"); return { object: { sha } }; }
     const commit = /^\/git\/commits\/(.+)$/.exec(rest);
     if (method === "GET" && commit) return { sha: commit[1], tree: { sha: commits.get(commit[1]!)!.tree } };
+    // W1-T18063: a whole tree with each file's blob sha and size, and one blob's content, as GitHub returns them.
+    const listed = /^\/git\/trees\/([^?]+)\?recursive=1$/.exec(rest);
+    if (method === "GET" && listed) {
+      const tree = [...trees.get(listed[1]!)!].map(([file, content]) => {
+        const sha = createHash("sha1").update(`blob ${Buffer.byteLength(content)}\0${content}`).digest("hex");
+        blobs.set(sha, content);
+        return { path: file, type: "blob", sha, size: Buffer.byteLength(content) };
+      });
+      return { tree, truncated: false };
+    }
+    const blob = /^\/git\/blobs\/(.+)$/.exec(rest);
+    if (method === "GET" && blob) return { encoding: "base64", content: Buffer.from(blobs.get(blob[1]!)!).toString("base64") };
     if (method === "POST" && rest === "/git/trees") {
       const b = body as { base_tree?: string; tree: Array<{ path: string; content: string }> };
       const files = new Map(b.base_tree ? trees.get(b.base_tree) : []);
