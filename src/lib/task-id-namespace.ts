@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { resolveOwnerRepoAt } from "./owner-repo.js";
 import { planDestinationRepository } from "./plan-destination.js";
+import { resolveRepoLayout } from "./repo-layout.js";
 import { nextPrefixedTaskIdStart, productTaskIdPrefix, TaskIdReservationError, type RemoteReserveDeps } from "./task-id-reservation.js";
 
 /**
@@ -17,10 +18,11 @@ interface Repository { owner: string; repo: string }
 export interface ProductTaskIdNamespace { kind: "product"; prefix: string; planTexts: string[] }
 export type TaskIdNamespace = { kind: "core" } | ProductTaskIdNamespace | { kind: "refused"; reason: string };
 
-/** The text of every task record a checkout's plan holds: plan/tasks.yaml and each plan/tasks.d/ shard. */
+/** The text of every task record a checkout's plan holds: its tasks.yaml and each shard beside it. */
 export function planTextsAt(dir: string): string[] {
-  const shards = join(dir, "plan", "tasks.d");
-  const files = [join(dir, "plan", "tasks.yaml"), ...(existsSync(shards) ? readdirSync(shards).filter((f) => f.endsWith(".yaml")).map((f) => join(shards, f)) : [])];
+  const { planDir, planMonolith } = resolveRepoLayout(dir);
+  const shards = join(planDir, "tasks.d");
+  const files = [planMonolith, ...(existsSync(shards) ? readdirSync(shards).filter((f) => f.endsWith(".yaml")).map((f) => join(shards, f)) : [])];
   return files.filter((f) => existsSync(f)).map((f) => readFileSync(f, "utf8"));
 }
 
