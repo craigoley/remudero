@@ -16575,7 +16575,7 @@ export interface PostReviewPendingOpts {
    */
   standDownOnMovedHead?: boolean;
   /**
-   * W1-T17997: a pass another reviewer posted since `sinceMs`, when this review began, stays. `trusted` settles its author,
+   * W1-T17997: a pass another reviewer posted since `sinceMs`, when this review began (0: W1-T18278, chosen while none was there), stays. `trusted` settles its author,
    * head and input; anything else is replaced as before. It is asked only for a success that is newer than this review.
    */
   keepPassPosted?: { sinceMs: number; trusted: () => Promise<boolean> };
@@ -16749,7 +16749,7 @@ export async function postReviewPending(opts: PostReviewPendingOpts): Promise<Po
     if (status) liveStatus = { state: status.state === "error" ? "failure" : status.state, description: status.description };
     if (status?.state === "success" && opts.keepPassPosted !== undefined &&
         Date.parse(status.created_at ?? "") >= Math.floor(opts.keepPassPosted.sinceMs / 1000) * 1000 && await opts.keepPassPosted.trusted()) {
-      return { posted: false, passKept: true, reason: `another reviewer posted a pass for this exact head and input at ${status.created_at}, after this review began` };
+      return { posted: false, passKept: true, reason: `another reviewer posted a pass for this exact head and input at ${status.created_at}, after this review was chosen` };
     }
     if (status?.state === "pending") {
       // W1-T14035: only the status's own writer is assessed; a run its text quotes is never taken over.
