@@ -40,9 +40,10 @@ export const LOG_REQUEST_START_BYTES = 5 * GIB;
 export const LOG_REQUEST_LIGHT_START_BYTES = 3.5 * GIB;
 /** A running fold stops itself below this, and its request waits for memory again. */
 export const LOG_REQUEST_STOP_BYTES = 3 * GIB;
-const LIGHT_WINDOW_MS = 24 * 60 * 60_000;
-/** The longest window each shared read takes, in the order the reads run: a short request never waits for a long one's files. */
-const READ_WINDOWS_MS = [LIGHT_WINDOW_MS, 7 * LIGHT_WINDOW_MS, Infinity] as const;
+const DAY_MS = 24 * 60 * 60_000;
+/** How far back each shared read goes, in the order the reads run (W1-T18449). A read opens the archives from its oldest `since`
+ *  to now, so a recent request must not share one with a day from last month. A day of slack covers a request that has waited. */
+const READ_REACHES_MS = [2 * DAY_MS, 8 * DAY_MS, Infinity] as const;
 export const LOG_REQUEST_CHILD_HEAP_MB = 1_024;
 /** The child's exit code when it stopped to give memory back. */
 export const LOG_REQUEST_MEMORY_EXIT = 75;
@@ -229,11 +230,13 @@ export function createLogRequestPass(ports: LogRequestPorts): () => Promise<LogR
       else mine.push({ id, text, request: parsed.request, seen });
     }
     await close(refusals);
-    const windowMs = ({ request }: OpenRequest): number => (request.untilMs ?? ports.clock.now()) - request.sinceMs;
-    for (const [at, longest] of READ_WINDOWS_MS.entries()) {
-      const group = mine.filter((r) => windowMs(r) <= longest && windowMs(r) > (READ_WINDOWS_MS[at - 1] ?? -Infinity))
+    const now = ports.clock.now();
+    const reachMs = ({ request }: OpenRequest): number => now - request.sinceMs;
+    const isLight = ({ request }: OpenRequest): boolean => (request.untilMs ?? now) - request.sinceMs <= DAY_MS;
+    for (const [at, furthest] of READ_REACHES_MS.entries()) {
+      const group = mine.filter((r) => reachMs(r) <= furthest && reachMs(r) > (READ_REACHES_MS[at - 1] ?? -Infinity))
         .sort((a, b) => b.request.sinceMs - a.request.sinceMs);
-      if (group.length > 0 && !(await readTogether(group, longest))) waiting = true;
+      if (group.length > 0 && !(await readTogether(group, furthest))) waiting = true;
     }
     if (answered.length + refused.length > 0) return { state: "closed", answered, refused };
     settledHead = waiting ? undefined : head;
@@ -248,20 +251,20 @@ export function createLogRequestPass(ports: LogRequestPorts): () => Promise<LogR
     }
 
     /** One read for `group`, the shortest reach first. False while any of it still waits. */
-    async function readTogether(group: readonly OpenRequest[], longest: number): Promise<boolean> {
-      const free = ports.headroom();
-      if (free === undefined || free < (longest <= LIGHT_WINDOW_MS ? LOG_REQUEST_LIGHT_START_BYTES : LOG_REQUEST_START_BYTES)) {
-        await mark(group, "waiting for memory", (seen) => seen.attempts);
-        return false;
-      }
+    async function readTogether(group: readonly OpenRequest[], furthest: number): Promise<boolean> {
+      const free = ports.headroom() ?? 0;
+      // A window of up to a day needs less memory, so it goes ahead of the longer ones that still wait for theirs.
+      const fits = group.filter((r) => free >= (isLight(r) ? LOG_REQUEST_LIGHT_START_BYTES : LOG_REQUEST_START_BYTES));
+      await mark(group.filter((r) => !fits.includes(r)), "waiting for memory", (seen) => seen.attempts);
+      if (fits.length === 0) return false;
       // A restart ends a read as a stop does, but forgets `takeNext`; the marks on the branch still say how often it happened.
-      const cutOff = Math.max(...group.map((r) => r.seen.attempts));
-      const batch = group.slice(0, takeNext.get(longest) ?? Math.ceil(group.length / 2 ** cutOff));
+      const cutOff = Math.max(...fits.map((r) => r.seen.attempts));
+      const batch = fits.slice(0, takeNext.get(furthest) ?? Math.ceil(fits.length / 2 ** cutOff));
       const asked = batch.map((r) => ({ ...r, seen: { state: "running", attempts: r.seen.attempts + 1 } }));
       await mark(batch, "running", (seen) => seen.attempts + 1);
       const run = await ports.run(batch.map((r) => r.text));
       if (run.outcome === "answered") {
-        takeNext.delete(longest);
+        takeNext.delete(furthest);
         await close(batch.map(({ id, text, request }, i) => {
           const answer = run.answers[i]!;
           const violation = automationRedactionViolation(answer);
@@ -275,7 +278,7 @@ export function createLogRequestPass(ports: LogRequestPorts): () => Promise<LogR
         return group.length === 1;
       }
       // Half as many next time, those with the shortest reach, so a read that was stopped still gets some of them answered.
-      takeNext.set(longest, Math.max(1, Math.floor(batch.length / 2)));
+      takeNext.set(furthest, Math.max(1, Math.floor(batch.length / 2)));
       await mark(asked, run.outcome === "memory" ? "waiting for memory" : "waiting for a smaller read", (seen) => seen.attempts - 1);
       return false;
     }
