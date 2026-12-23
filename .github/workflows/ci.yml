@@ -1374,7 +1374,7 @@ jobs:
     # or a stale origin/main. pull_request argv is unchanged. Test: the-merge-queue-runs-the-recorded-*.
     runs-on: ubuntu-26.04
     if: github.event_name == 'pull_request' || github.event_name == 'merge_group' # W1-T1033/W1-T5522
-    timeout-minutes: 15
+    timeout-minutes: 20 # W1-T18506: healthy runs took up to 15 minutes on a slow runner
     outputs:
       gate_report_outcome: ${{ steps.report-gates.outcome }}
     env:
