@@ -808,7 +808,6 @@ export function realArmDeps(
       });
     },
     isMerged: (prUrl) => isPrMergedNow(prUrl),
-    isClosed: (prUrl) => runStepsSync(isClosedSteps(prUrl, ghJson)),
     readMergeFacts: (prUrl) => {
       const target = mergeTargetFromPrUrl(prUrl);
       return target ? fixRebaseMergeFactsFromRest(target.owner, target.repo, target.prNumber) : {};
@@ -2054,7 +2053,8 @@ function* openOwnFilesHoldSteps(
     try {
       if (!(yield* step(() => deps.isClosed!(holder)))) return verdict;
     } catch (error) {
-      deps.say(`automerge.own_files_hold: whether ${holder} is closed is unread: ${String((error as Error)?.message ?? error)} — keeping the hold: ${prUrl}`);
+      const reason = String((error as Error)?.message ?? error);
+      deps.say(`automerge.own_files_hold: whether ${holder} is closed is unread: ${reason} — keeping the hold: ${prUrl}`);
       return verdict;
     }
     deps.say(`automerge.own_files_hold: ${holder} is closed, so it holds nothing: ${prUrl}`);

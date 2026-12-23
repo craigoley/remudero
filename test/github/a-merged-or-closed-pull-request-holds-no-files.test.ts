@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { armAutoMergeDetailed, armAutoMergeDetailedAsync, isClosedSteps, type ArmDeps } from "#src/lib/arm-auto-merge.js";
+import { armAutoMergeDetailed, armAutoMergeDetailedAsync, isClosedSteps, realArmDepsAsync, type ArmDeps } from "#src/lib/arm-auto-merge.js";
 import { OWN_FILES_HOLD_MIN_LAPS, ownFilesHoldFor } from "#src/lib/own-files-hold.js";
 import { runStepsSync } from "#src/lib/git-push.js";
 
@@ -93,6 +93,7 @@ test("W1-T18046 criterion 4: the daemon's awaited arm asks too, and nobody is as
   const result = await armAutoMergeDetailedAsync(WAITING, "W1-T18046", { ...shared, isClosed: async (prUrl) => held.deps.isClosed!(prUrl) } as ArmDeps<true>);
   assert.equal(result.outcome, "direct-merged");
   assert.deepEqual(held.asked, [HOLDER]);
+  assert.equal(typeof realArmDepsAsync().isClosed, "function", "production's awaited arm carries the read");
   const free = arm(ledger([]), () => true);
   assert.equal(armAutoMergeDetailed(WAITING, "W1-T18046", free.deps).outcome, "direct-merged");
   assert.deepEqual(free.asked, []);
