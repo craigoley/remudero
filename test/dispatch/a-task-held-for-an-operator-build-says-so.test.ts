@@ -216,20 +216,42 @@ test("W1-T13159 criterion 3: an empty list, an unread merge state and an unreada
   assert.deepEqual(unread.section, ["not judged, because the merge credit could not be read: W1-T1"]);
 });
 
-test("W1-T13159 criterion 3: held ops-catalog tasks are counted, and none of their private fields is shown", (t) => {
-  const publicTask = record("W1-T1", { priority: 1 });
-  const ops = [record("W1-T8", { priority: 0.7, files: [".github/workflows/private-marker.yml"] }), record("W1-T9", { files: ["src/x.ts"] })];
-  const catalog = Object.assign({ outcome: "ok" as const, observedAt: new Date(NOW).toISOString(), taskCount: 2 },
-    { plan: planOf(publicTask, ...ops), publicPlan: planOf(publicTask), opsIds: new Set(["W1-T8", "W1-T9"]) }) as BoardCatalogContext;
-  const { model, section } = board(t, planOf(publicTask), { opsBoardCatalog: catalog });
-  assert.deepEqual(model.operatorBuilds?.rows.map((r) => r.taskId), ["W1-T1"]);
-  assert.equal(section[1], "ops catalog: 1 more held. This board may not show their paths or priority (W1-T12211); " +
-    "the ledger's dispatch.operator_build_routed rows name each one");
-  assert.ok(!JSON.stringify(model.operatorBuilds).includes("private-marker") && !JSON.stringify(model.operatorBuilds).includes("W1-T8"));
+/** A board catalog that holds `publicTasks` and `ops`, as serve's reload composes one. */
+const catalogOf = (publicTasks: Task[], ops: Task[]) =>
+  Object.assign({ outcome: "ok" as const, observedAt: new Date(NOW).toISOString(), taskCount: ops.length },
+    { plan: planOf(...publicTasks, ...ops), publicPlan: planOf(...publicTasks), opsIds: new Set(ops.map((task) => task.id)) }) as BoardCatalogContext;
 
+test("W1-T13159 criterion 3: every held ops-catalog task is listed by id and title, in full, and no other field of it is shown", (t) => {
+  const publicTask = record("W1-T1", { priority: 1 });
+  const count = drain.IDLE_REASON_ID_CAP * 3;
+  // The newest id has the best priority, so an order that followed the private priority would come out reversed.
+  const held = Array.from({ length: count }, (_, i) => record(`W1-T${i + 2}`, {
+    title: `Ops task ${i + 2}`, priority: (count - i) / 7, files: [".github/workflows/private-marker.yml"], note: "private-marker", origin: "private-marker",
+  }));
+  const { model, section } = board(t, planOf(publicTask), { opsBoardCatalog: catalogOf([publicTask], [...held, record("W1-T900", { files: ["src/x.ts"] })].reverse()) });
+  assert.deepEqual(model.operatorBuilds?.rows.map((r) => r.taskId), ["W1-T1"]);
+  assert.deepEqual(model.operatorBuilds?.opsRows, held.map((task) => ({ taskId: task.id, title: task.title })), "the id and the title, and no other key");
+  assert.match(section[1]!, new RegExp(`^ops catalog: ${count} held, oldest id first\\. Their paths and priority are private \\(W1-T12211\\)`));
+  assert.deepEqual(section.slice(2, 2 + count), held.map((task) => `${task.id} — ${task.title}`));
+  assert.ok(!JSON.stringify(model.operatorBuilds).includes("private-marker") && !section.join("\n").includes("private-marker"));
+});
+
+test("W1-T13159 criterion 3: an ops task that a person released, or whose merge credit is unread, is not left off the list", (t) => {
+  const task = record("W1-T8", { verify: "human" });
+  const release = { run_id: "APPROVE-W1-T8", task_id: "W1-T8", step: RELEASE_LEDGER_STEP, released: "verify-human", release_pin: operatorReleasePin(task),
+    ts: "2026-11-30T10:00:00.000Z" };
+  const over = { opsBoardCatalog: catalogOf([], [task]) };
+  assert.deepEqual(board(t, planOf(), over).model.operatorBuilds?.opsRows, [], "unreleased, it waits for that ruling first");
+  assert.deepEqual(board(t, planOf(), over, [release]).model.operatorBuilds?.opsRows?.map((r) => r.taskId), ["W1-T8"]);
+
+  const unread = board(t, planOf(), { opsBoardCatalog: catalogOf([], [record("W1-T9")]), github: fakeGitHub({ readTruncated: () => true }) });
+  assert.deepEqual(unread.section, ["not judged, because the merge credit could not be read: W1-T9"]);
+});
+
+test("W1-T13159 criterion 3: an unreadable ops catalog says so, never that no task is held", (t) => {
   const unreadable = Object.assign({ outcome: "unreadable" as const, observedAt: new Date(NOW).toISOString(), reason: "fixture" },
     { publicPlan: planOf(), opsIds: new Set<string>() }) as BoardCatalogContext;
-  assert.deepEqual(board(t, planOf(), { opsBoardCatalog: unreadable }).section, ["ops catalog: unreadable (fixture), so its held tasks are not counted"]);
+  assert.deepEqual(board(t, planOf(), { opsBoardCatalog: unreadable }).section, ["ops catalog: unreadable (fixture), so its held tasks are not listed"]);
 });
 
 // ── 4. THE HOLD ITSELF ────────────────────────────────────────────────────────────────────────────

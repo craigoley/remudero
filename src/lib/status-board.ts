@@ -385,8 +385,9 @@ export interface OperatorBuildsSection {
   rows: OperatorBuildRow[];
   /** Tasks with a workflow path whose merge credit could not be read, so they may be built already. */
   creditUnread: string[];
-  /** The ops catalog's held tasks, as a count: W1-T12211 keeps their paths and priority off this board. */
-  opsHeldCount?: number;
+  /** Every held task of the ops catalog, oldest id first. W1-T12211 lets only the id and the title onto this board: not the
+   *  paths, not the priority, and no order that would show one. Absent when that catalog was not read. */
+  opsRows?: Array<{ taskId: string; title: string }>;
   opsUnreadableReason?: string;
   unknownReason?: string;
   nextAction?: string;
@@ -1980,12 +1981,13 @@ function deriveOperatorBuilds(
   }));
   // Ids are minted in order, so between two tasks of unknown age the lower number is the older.
   const byNumber = (a: number, b: number) => (a === b ? 0 : a - b);
-  rows.sort((a, b) => byNumber(a.priority ?? Infinity, b.priority ?? Infinity) || byNumber(b.ageMs ?? -1, a.ageMs ?? -1) ||
-    a.taskId.localeCompare(b.taskId, "en", { numeric: true }));
+  const byId = (a: { taskId: string }, b: { taskId: string }) => a.taskId.localeCompare(b.taskId, "en", { numeric: true });
+  rows.sort((a, b) => byNumber(a.priority ?? Infinity, b.priority ?? Infinity) || byNumber(b.ageMs ?? -1, a.ageMs ?? -1) || byId(a, b));
+  const opsRows = candidates.filter((t) => held.has(t.id) && isOps(t.id)).map(publicOpsTaskFields).map(({ taskId, title }) => ({ taskId, title })).sort(byId);
   return {
     rows,
-    creditUnread: declined["credit-indeterminate"].filter((id) => !isOps(id)),
-    ...(catalog?.outcome === "ok" ? { opsHeldCount: [...held].filter(isOps).length } : {}),
+    creditUnread: declined["credit-indeterminate"],
+    ...(catalog?.outcome === "ok" ? { opsRows } : {}),
     ...(catalog?.outcome === "unreadable" ? { opsUnreadableReason: catalog.reason } : {}),
     ...(rows[0] ? { nextAction: `build ${rows[0].taskId} by hand, or move its workflow edit to its own task so the fleet can build the rest` } : {}),
   };
@@ -2658,7 +2660,9 @@ export function buildStatusBoard(root: string, ledgerPath: string, deps: StatusB
     pushedRunBranchIds.has(id), ledgerIndex,
   );
   const operatorReleases = readOperatorReleaseRecordsForBoard(root, plan, lines);
-  const operatorBuilds = deriveOperatorBuilds(catalog?.plan ?? plan, catalogProjections, ghUnknownReason, operatorReleases.ids, catalog, nowMs);
+  // A release counts only against the plan that holds its task, so the ops tasks' releases need the composed plan.
+  const buildReleases = catalog?.plan === undefined ? operatorReleases : readOperatorReleaseRecordsForBoard(root, catalog.plan, lines);
+  const operatorBuilds = deriveOperatorBuilds(catalog?.plan ?? plan, catalogProjections, ghUnknownReason, buildReleases.ids, catalog, nowMs);
   const grepAnchorTrue = deps.grepAnchorTrue ?? ((a: EvidenceAnchor) => gitGrepAnchorTrue(deps.repoDir, "origin/main", a));
   const readProposalRegistry =
     deps.readProposalRegistry ?? (() => parseProposalRegistry(readTextFileIfExists(join(root, "state", "inbox-proposals.json"))));
@@ -2946,11 +2950,12 @@ function renderOperatorBuildsBlock(o: OperatorBuildsSection): string[] {
     out.push(`${r.taskId} — priority ${r.priority ?? "unset"}, ${age}: ${r.workflowPaths.join(", ")}`);
   }
   if (o.creditUnread.length > 0) out.push(`not judged, because the merge credit could not be read: ${o.creditUnread.join(", ")}`);
-  if (o.opsHeldCount) {
-    out.push(`ops catalog: ${o.opsHeldCount} more held. This board may not show their paths or priority (W1-T12211); ` +
-      "the ledger's dispatch.operator_build_routed rows name each one");
+  if (o.opsRows?.length) {
+    out.push(`ops catalog: ${o.opsRows.length} held, oldest id first. Their paths and priority are private (W1-T12211): read the task record, ` +
+      "or the ledger's dispatch.operator_build_routed row for the paths");
+    for (const r of o.opsRows) out.push(`${r.taskId} — ${r.title}`);
   }
-  if (o.opsUnreadableReason) out.push(`ops catalog: unreadable (${o.opsUnreadableReason}), so its held tasks are not counted`);
+  if (o.opsUnreadableReason) out.push(`ops catalog: unreadable (${o.opsUnreadableReason}), so its held tasks are not listed`);
   if (out.length === 1) out.push("no task is held for an operator build");
   if (o.nextAction) out.push(`next action: ${o.nextAction}`);
   return out;
