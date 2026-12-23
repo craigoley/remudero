@@ -24419,7 +24419,7 @@ export function gateScopeExceededPaths(pr: Pick<OpenPrView, "ciFailures">): stri
 }
 
 /** The quoted path list a canonical-task-scope-exceeded message names after its merge-base scope phrase, in order. */
-function mergeBaseScopeQuotedPaths(message: string): string[] {
+export function mergeBaseScopeQuotedPaths(message: string): string[] {
   const listed = message.split(/ outside its merge-base scope: /)[1] ?? "";
   const paths: string[] = [];
   for (const quoted of listed.matchAll(/"(?:[^"\\]|\\.)*"/g)) {
