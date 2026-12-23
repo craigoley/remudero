@@ -3172,8 +3172,10 @@ export function realDeployDeps(o: RealDeployOpts, sensorExec?: DeploySensorExec)
     try {
       const id = exec("docker", ["container", "inspect", "--format", "{{.Image}}", container]).trim();
       return /^sha256:[0-9a-f]{64}$/.test(id) ? id : undefined;
-    } catch {
-      return undefined; // no such container, or no Docker: nothing is known about its image
+    } catch (err) {
+      // No such container, or no Docker: nothing is known about its image.
+      log("deploy.container_image_unread", { container, error: err instanceof Error ? err.message : String(err) });
+      return undefined;
     }
   };
   const keepBootedImage = (): void => {
