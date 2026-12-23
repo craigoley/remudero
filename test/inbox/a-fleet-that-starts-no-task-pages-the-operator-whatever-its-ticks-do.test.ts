@@ -374,3 +374,30 @@ test("W1-T14608 criterion 3: with onNoTaskStarted not wired the daemon makes the
     }
   }
 });
+
+const daemonRow = (step: "daemon.boot" | "daemon.idle_starved.enter", beforeMin: number): Row =>
+  ({ ts: iso(T0 - beforeMin * MIN), run_id: "D-1", task_id: "DAEMON", step });
+/** The newest task started two hours ago, and the daemon has run these minutes since. */
+const waking = (...rows: Row[]) =>
+  fleet({ ticks: 12, laneCount: 1, core: ["A1"], filteredUntilTick: Infinity, seed: [...startedTasks(10, 20 * MIN, T0 - 120 * MIN), ...rows] });
+
+test("W1-T18392: a daemon that wakes from a park is not reported for the time it was parked", async () => {
+  assert.deepEqual((await waking()).pages.map((p) => p.tick), [3], "the control: two hours with no park are reported at once");
+  const run = await waking(daemonRow("daemon.idle_starved.enter", 120), daemonRow("daemon.boot", 0));
+  assert.deepEqual(run.pages.map((p) => p.tick), [6], "only the 20 minutes after the wake reach the bound");
+  assert.equal(run.pages[0]!.info.lastStartAt, iso(T0 - 120 * MIN), "the report still names the real last start");
+  const wakeRowLost = await waking(daemonRow("daemon.idle_starved.enter", 120));
+  assert.deepEqual(wakeRowLost.pages.map((p) => p.tick), [6]);
+});
+
+test("W1-T18392: a daemon that keeps waking and parking without starting its task is still reported", async () => {
+  const run = await waking(
+    daemonRow("daemon.idle_starved.enter", 110), daemonRow("daemon.boot", 60),
+    daemonRow("daemon.idle_starved.enter", 50), daemonRow("daemon.boot", 0));
+  assert.deepEqual(run.pages.map((p) => p.tick), [3], "ten minutes awake before each park add up to the bound");
+});
+
+test("W1-T18392: a restart without a park, or a park before the newest started task, takes nothing off the clock", async () => {
+  assert.deepEqual((await waking(daemonRow("daemon.boot", 30), daemonRow("daemon.boot", 0))).pages.map((p) => p.tick), [3]);
+  assert.deepEqual((await waking(daemonRow("daemon.idle_starved.enter", 500), daemonRow("daemon.boot", 400))).pages.map((p) => p.tick), [3]);
+});

@@ -1419,6 +1419,27 @@ function taskStartTimes(rows: readonly Record<string, unknown>[]): number[] {
 }
 
 /**
+ * How long the daemon was parked since `lastStartMs`. A daemon parks only when no task can start, so that time is not a stall. The
+ * time between the parks still counts, so a daemon that keeps waking and parking beside a waiting task is reported.
+ */
+function parkedMsSince(lines: readonly string[], lastStartMs: number, nowMs: number): number {
+  let parkedMs = 0;
+  let parkedAtMs: number | undefined;
+  for (const raw of lines) {
+    const parks = raw.includes('"daemon.idle_starved.enter"');
+    if (!parks && (parkedAtMs === undefined || !raw.includes('"daemon.boot"'))) continue;
+    const atMs = Date.parse(String(ledgerRow(raw)?.ts));
+    if (!(atMs >= lastStartMs)) continue;
+    if (parks) parkedAtMs ??= atMs;
+    else {
+      parkedMs += atMs - parkedAtMs!;
+      parkedAtMs = undefined;
+    }
+  }
+  return parkedAtMs === undefined ? parkedMs : parkedMs + nowMs - parkedAtMs;
+}
+
+/**
  * PURE (W1-T14608). The bound past which a fleet with a free lane and a dispatchable task has started no task: the p90
  * (nearest rank) of the newest 50 gaps between started tasks within 7 days, when there are at least 8; else the
  * claim-silence window. Never shorter than two poll intervals.
@@ -5957,7 +5978,7 @@ export async function runDaemon(
   };
   // W1-T14608: the no-start watch. Unwired, it does not exist: no ledger read, no predicate, no row.
   const noStart = deps.onNoTaskStarted === undefined ? undefined : {
-    lastStartMs: undefined as number | undefined, ticks: 0, paged: false, bound: undefined as NoTaskStartedBound | undefined,
+    lastStartMs: undefined as number | undefined, parkedMs: 0, ticks: 0, paged: false, bound: undefined as NoTaskStartedBound | undefined,
     lastStep: undefined as string | undefined,
     tick: undefined as { started: boolean; inFlight: number; admission: ReturnType<NonNullable<DaemonDeps["readQueueAdmission"]>>;
       plan: Plan; isMerged: MergedSet; released?: ReadonlySet<string> } | undefined,
@@ -8527,8 +8548,10 @@ export async function runDaemon(
     noStart.lastStep = undefined;
     try {
       if (noStart.lastStartMs === undefined) {
-        const rows = noStartRows(ledgerReader?.() ?? []);
+        const lines = ledgerReader?.() ?? [];
+        const rows = noStartRows(lines);
         noStart.lastStartMs = taskStartTimes(rows).at(-1) ?? nowMs;
+        noStart.parkedMs = parkedMsSince(lines, noStart.lastStartMs, nowMs);
         noStart.bound = noStartBound(rows, pollIntervalMs);
         return undefined;
       }
@@ -8537,9 +8560,10 @@ export async function runDaemon(
         return undefined;
       }
       const sinceLastStartMs = nowMs - noStart.lastStartMs;
-      if (sinceLastStartMs < 2 * pollIntervalMs) return undefined;
+      const watchedMs = sinceLastStartMs - noStart.parkedMs;
+      if (watchedMs < 2 * pollIntervalMs) return undefined;
       const bound = (noStart.bound ??= noStartBound(noStartRows(ledgerReader?.() ?? []), pollIntervalMs));
-      if (sinceLastStartMs < bound.boundMs) return undefined;
+      if (watchedMs < bound.boundMs) return undefined;
       const target = enforcedLaneTarget(prev.inFlight, prev.admission?.wipLimit);
       const wipBudget = laneCount <= 1 ? singleLaneBudget()
         : laneDispatchBudget({ laneCount, wipLimit: opts.wipLimit, openPrCount: deps.openPrCount?.(), queueAdmission: prev.admission,
@@ -8584,6 +8608,7 @@ export async function runDaemon(
     const sinceLastStartMs = Math.max(0, nowMs - (noStart.lastStartMs ?? nowMs));
     if (noStart.tick !== undefined) noStart.tick.started = true;
     noStart.lastStartMs = nowMs;
+    noStart.parkedMs = 0;
     noStart.ticks = 0;
     noStart.paged = false;
     noStart.bound = undefined;
