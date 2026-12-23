@@ -7,6 +7,7 @@ import { acquireTestSlotAsync, lowPriorityCommand, startTestSlotHeartbeat, testS
 import { hostWorktreeGitAsync } from "./worktree-git.js";
 import { killProcessGroup } from "./worker-containment.js";
 import { fixedClock } from "./clock.js";
+import { loadSuiteReads, recordSuiteReads, splitByReads } from "./retro-suite-reads.js";
 
 /** True only when a `ps` scan reads and lists group `pgid` with every row a zombie (`stat` starting `Z`). */
 export function groupHoldsOnlyZombies(pgid: number, listFn: () => string = () => execFileSync("ps", ["-eo", "pid=,pgid=,stat="], { encoding: "utf8" })): boolean {
@@ -74,6 +75,14 @@ export const RETRO_PREFLIGHT_TOTAL_BACKSTOP_MS = 60 * 60 * 1000;
  * host the backstop fired on a healthy run and the finished draft was thrown away. The suites now run cheapest first,
  * in batches inside that one backstop. A suite that no longer fits is left to the required hosted CI, which runs them all.
  *
+ * W1-T18146 — RUNNING OUT OF TIME IS NOT A FAILED TEST. OBSERVED 2026-12-21..23: 8 of 9 checks ended at the backstop, 4 of them
+ * with no failed test, and each finished draft was thrown away; the last retro delivered was 2026-12-19. A check that runs
+ * out of time with no failed or cancelled test now leaves the suites it was running to hosted CI as well, which still
+ * decides the merge. That holds only for a plan or docs draft, whose pull request runs every one of them. Still a failure:
+ * a failed test printed before the time ran out, at any depth; a batch that went silent, which is a hang; a command that
+ * could not be stopped; and a check whose very first batch never ended, because that one has shown nothing. The runner
+ * prints files in order, so a failure behind a file still running is not printed yet: hosted CI finds that one.
+ *
  * The recorded prices rank suites but say nothing of THIS host, where runs took 2.5 to 3.6 times their price. So the
  * first batch is a probe, priced at a quarter of the batch target below: it ends on target at four times its price. Each
  * later batch is priced by the speed the one before it measured, at two thirds of the time left. That reserve guards
@@ -87,11 +96,20 @@ export const RETRO_PREFLIGHT_TOTAL_BACKSTOP_MS = 60 * 60 * 1000;
 const RETRO_PROBE_BATCH_SHARE = 1 / 4;
 const RETRO_BATCH_SHARE = 2 / 3;
 const RETRO_BATCH_TARGET_MS = 3 * 60 * 1000;
+/**
+ * W1-T18382 — TEN MINUTES FOR A PLAN OR DOCS DRAFT WHOSE SUITE READS ARE KEPT. OBSERVED 2026-12-23: one check held the test slot
+ * for 135 minutes to run 134 of 179 suites, about a dozen of which open a file a retro changes. Hosted CI runs all of them
+ * again and a red one blocks the merge, so this check only has to catch the likely failures early: the readers run first.
+ */
+export const RETRO_READERS_CHECK_MS = 10 * 60 * 1000;
+/** The first batch is priced at no more than this share of the time: on a host twelve times slower than the prices it ends in a fifth. */
+const RETRO_PROBE_TIME_SHARE = 1 / 60;
 
 interface PricedSuite { suite: string; priceMs: number }
 
-/** The suites, cheapest first, `runFirst` ahead of the rest. `undefined` when no price list is readable. */
-async function pricedSuites(worktreePath: string, suites: readonly string[], runFirst: readonly string[]): Promise<PricedSuite[] | undefined> {
+/** The suites, cheapest first within each group of `runFirst`, whose groups come in order and ahead of the rest.
+ *  `undefined` when no price list is readable. */
+async function pricedSuites(worktreePath: string, suites: readonly string[], runFirst: readonly (readonly string[])[]): Promise<PricedSuite[] | undefined> {
   // Loaded here, not at the top: this module's importers also run where only `src/` is present.
   // @ts-expect-error a plain .mjs script with no declaration file, as src/run-task.ts imports it.
   const { DEFAULT_MANIFEST_RELATIVE_PATH, loadManifest, medianMeasuredDurationMs, weightedDurationMs } = await import("../../scripts/test-tier-manifest.mjs");
@@ -104,9 +122,9 @@ async function pricedSuites(worktreePath: string, suites: readonly string[], run
   }
   const median: number = medianMeasuredDurationMs(manifest);
   if (median <= 0) return undefined;
-  const first = new Set(runFirst);
+  const rank = new Map([...runFirst].reverse().flatMap((group, i) => group.map((suite) => [suite, -1 - i] as const)));
   return suites.map((suite) => ({ suite, priceMs: weightedDurationMs(suite, manifest, median) }))
-    .sort((a, b) => Number(first.has(b.suite)) - Number(first.has(a.suite)) || a.priceMs - b.priceMs || (a.suite < b.suite ? -1 : 1));
+    .sort((a, b) => (rank.get(a.suite) ?? 0) - (rank.get(b.suite) ?? 0) || a.priceMs - b.priceMs || (a.suite < b.suite ? -1 : 1));
 }
 
 /** The next suites, in order, whose price at `slowdown` fits `timeMs` over `workers`. One file never splits across workers. */
@@ -199,6 +217,8 @@ export interface RetroPrepublishResult {
    *  for the attempt it interrupted. `detail` is the PAUSE detail the signal aborted with. */
   yielded?: true;
   detail?: string;
+  /** W1-T18382: the suites a passed check left to hosted CI. */
+  leftToCi?: string[];
 }
 
 interface AttemptFailure {
@@ -231,12 +251,23 @@ interface AttemptSlot {
 /** W1-T10144: the branch's changed paths as ci.yml diffs its PR, or why git could not say. */
 export type RetroChangedFiles = { files: string[] } | { unreadable: string };
 
+/** W1-T18146: the diff classes whose pull request runs every plan-reading suite, spread over the required `ci` shards. A source
+ *  diff is judged by a different, narrower selection there, so a check that ran out of time on one still fails. */
+const HOSTED_CI_RUNS_ALL_CLASSES: ReadonlySet<string> = new Set(["PLAN_ONLY", "DOCS_ONLY"]);
+/** W1-T18146: a failed or cancelled test at any depth. A parent still running has printed only its subtests' lines, which
+ *  {@link classifyPreflightOutput} leaves to the parent's own. */
+const NOT_OK_AT_ANY_DEPTH = /^\s*not ok \d+/m;
+
 /** Which suite set an attempt ran, and the broad count it would otherwise have run. */
 interface SuiteSelection {
   mode: "changed-paths" | "plan-only" | "broad";
   reason: string;
   changedPathCount: number | null;
   broadSuiteCount: number | null;
+  /** W1-T18146: the draft's diff class, absent when it could not be read. */
+  diffClass?: string;
+  /** W1-T18382: the draft's changed paths, present with `diffClass`. */
+  changedPaths?: string[];
 }
 
 interface AttemptResult {
@@ -245,6 +276,10 @@ interface AttemptResult {
   /** W1-T17944: absent when no suite run started. On a failure `lastBatch` is the batch that failed. */
   batches?: { count: number; ran: number; leftToCi: string[]; lastBatch: string[] };
   elapsedMs: number;
+  /** W1-T18382: how the kept suite reads split the picked suites. Absent when no list is kept. */
+  reads?: { readers: number; unknown: number; others: number };
+  /** W1-T18146: the check ran out of time with no failed test, so the suites it was running were left to hosted CI. */
+  timedOut?: true;
   selection?: SuiteSelection;
   /** Absent when no suite run started (enumeration failed, or a synthetic failure). */
   slot?: AttemptSlot;
@@ -262,6 +297,8 @@ export interface RunRetroPrepublishPreflightOptions {
   log: (step: string, extra: Record<string, unknown>) => unknown;
   /** W1-T13946: the automated retro's recycle yield. Absent, the preflight behaves exactly as before it existed. */
   signal?: AbortSignal;
+  /** W1-T18382: where the list of what each suite reads is kept. Absent, every picked suite has the full hour. */
+  suiteReadsPath?: string;
   deps?: {
     run?: RetroPrepublishRunner;
     now?: () => number;
@@ -272,6 +309,12 @@ export interface RunRetroPrepublishPreflightOptions {
     changedFiles?: (worktreePath: string) => Promise<RetroChangedFiles>;
     tmpRoot?: string;
   };
+}
+
+/** W1-T18146: true only when the total backstop ended the command. It shares `ETIMEDOUT` with the silence bound, which
+ *  means a hang, so its error also carries `ranOutOfTime`. */
+export function endedByTotalBackstop(error: Error | undefined): boolean {
+  return (error as { ranOutOfTime?: unknown } | undefined)?.ranOutOfTime === true;
 }
 
 /** Run one bounded prepublish subprocess. Exported so its real process controls stay regression-tested. */
@@ -368,7 +411,7 @@ export function runRetroPrepublishCommand(
             `retro preflight exceeded the ${options.totalBackstopMs ?? RETRO_PREFLIGHT_TOTAL_BACKSTOP_MS}ms total backstop ` +
               `(elapsed ${elapsedMs}ms, command: ${command})`,
           ),
-          { code: "ETIMEDOUT" },
+          { code: "ETIMEDOUT", ranOutOfTime: true },
         ));
       }
     }, options.totalBackstopMs ?? RETRO_PREFLIGHT_TOTAL_BACKSTOP_MS);
@@ -634,7 +677,7 @@ async function changedPathScope(worktreePath: string, run: RetroPrepublishRunner
       : `diff class ${diffClass || `unreadable (exit ${verdict.status})`}`, changed.files.length);
   }
   return { args: ["--changed-files", list], cleanup, diffClass,
-    selection: { mode: "changed-paths", reason: `diff class ${diffClass}`, changedPathCount: changed.files.length, broadSuiteCount: null } };
+    selection: { mode: "changed-paths", reason: `diff class ${diffClass}`, changedPathCount: changed.files.length, broadSuiteCount: null, diffClass, changedPaths: changed.files } };
 }
 
 async function enumerateSuites(worktreePath: string, run: RetroPrepublishRunner,
@@ -696,6 +739,7 @@ async function runAttempt(
   onHeartbeatEvent?: (row: Record<string, unknown>) => void,
   signal?: AbortSignal,
   runFirst: readonly string[] = [],
+  suiteReadsPath?: string,
 ): Promise<AttemptResult> {
   const startedAt = now();
   const testSlot = deps?.testSlot;
@@ -736,6 +780,14 @@ async function runAttempt(
   let result!: RetroPrepublishCommandResult;
   let slotRow!: AttemptSlot;
   const batches: NonNullable<AttemptResult["batches"]> = { count: 0, ran: 0, leftToCi: [], lastBatch: [] };
+  // W1-T18382: only a draft whose pull request runs every suite may leave one out here, or stop after ten minutes.
+  const reads = suiteReadsPath !== undefined && HOSTED_CI_RUNS_ALL_CLASSES.has(selection.diffClass ?? "")
+    ? splitByReads(worktreePath, enumeration.suites, selection.changedPaths ?? [], loadSuiteReads(suiteReadsPath), startedAt) : undefined;
+  const totalMs = reads ? RETRO_READERS_CHECK_MS : RETRO_PREFLIGHT_TOTAL_BACKSTOP_MS;
+  const leftOut = new Set(reads?.others.filter((suite) => !runFirst.includes(suite)));
+  // A check always runs something: with no reader and nothing unknown, every suite stays in the line.
+  const picked = leftOut.size < enumeration.suites.length ? enumeration.suites.filter((suite) => !leftOut.has(suite)) : enumeration.suites;
+  const traceDir = reads ? mkdtempSync(join(deps?.tmpRoot ?? tmpdir(), "rmd-retro-reads-")) : undefined;
   let heartbeat: { stop(coveredWorkEnded: boolean): void } | undefined;
   const takeSlot = async (): Promise<void> => {
     slot = await acquireTestSlotAsync("retro-preflight:plan-reading-suites", { perFileBytes: TEST_FILE_PEAK_BYTES, ...testSlot });
@@ -763,6 +815,7 @@ async function runAttempt(
         [
           "scripts/test-with-retry.mjs",
           process.execPath,
+          ...(traceDir ? ["--require", "./scripts/trace-suite-reads.mjs"] : []),
           "--test",
           "--test-reporter=tap",
           "--import", "tsx",
@@ -774,19 +827,35 @@ async function runAttempt(
       const child = lowPriorityCommand(process.execPath, argv, testSlot?.binaryExists);
       slotRow = { outcome: slot.outcome, concurrency: slot.concurrency, waitedMs: slotWaitedMs, yields: slotYields, priority: child.priority, note: slot.note };
       const options = commandOptions(worktreePath);
-      return run(child.file, child.args, { ...options, totalBackstopMs, env: { ...options.env, ...slot.childEnvironment },
+      const traceFile = traceDir && join(traceDir, `batch-${batches.count}.ndjson`);
+      const ended = await run(child.file, child.args, { ...options, totalBackstopMs, env: { ...options.env, ...slot.childEnvironment,
+        ...(traceFile ? { RMD_SUITE_READS_ROOT: worktreePath, RMD_SUITE_READS_FILE: traceFile } : {}) },
         ...(signal ? { signal } : {}) });
+      if (traceFile && ended.status === 0 && !ended.error && !ended.cleanupError) {
+        try {
+          recordSuiteReads(suiteReadsPath!, worktreePath, traceFile, suites, now());
+        } catch (error) {
+          // The list only orders later checks. Losing an update costs time there and never this verdict.
+          onHeartbeatEvent?.({ step: "retro.suite_reads_unwritten", path: suiteReadsPath, error: String(error) });
+        }
+      }
+      return ended;
     };
-    let waiting = await pricedSuites(worktreePath, enumeration.suites, runFirst);
+    let waiting = await pricedSuites(worktreePath, picked, [runFirst, reads?.readers ?? []]);
     if (waiting === undefined) {
       batches.count = 1;
-      batches.lastBatch = enumeration.suites;
-      result = await runBatch(enumeration.suites, RETRO_PREFLIGHT_TOTAL_BACKSTOP_MS);
-      batches.ran = enumeration.suites.length;
+      batches.lastBatch = picked;
+      result = await runBatch(picked, totalMs);
+      batches.ran = picked.length;
     } else {
       let suitesStartedAt = now();
-      const timeLeftMs = (): number => RETRO_PREFLIGHT_TOTAL_BACKSTOP_MS - (now() - suitesStartedAt);
-      let batch = fittingBatch(waiting, RETRO_BATCH_TARGET_MS * RETRO_PROBE_BATCH_SHARE, slot.concurrency, 1);
+      // A long reader does not wait behind the short suites that may read nothing.
+      const nextInOrder = (slowdown: number): Set<string> => {
+        const readers = nextBatch(waiting!.filter(({ suite }) => reads?.readers.includes(suite)), timeLeftMs(), slot.concurrency, slowdown);
+        return readers.size > 0 ? readers : nextBatch(waiting!, timeLeftMs(), slot.concurrency, slowdown);
+      };
+      const timeLeftMs = (): number => totalMs - (now() - suitesStartedAt);
+      let batch = fittingBatch(waiting, Math.min(RETRO_BATCH_TARGET_MS * RETRO_PROBE_BATCH_SHARE, totalMs * RETRO_PROBE_TIME_SHARE), slot.concurrency, 1);
       // No suite is cheap enough for a probe: the first in order runs alone, so an attempt always checks something.
       if (batch.size === 0) batch.add(waiting[0]!.suite);
       do {
@@ -799,7 +868,7 @@ async function runAttempt(
         waiting = waiting.filter(({ suite }) => !batch.has(suite));
         if (result.status !== 0 || result.error || result.cleanupError) break;
         const slowdown = ((now() - batchStartedAt) * slot.concurrency) / pricedMs;
-        batch = nextBatch(waiting, timeLeftMs(), slot.concurrency, slowdown);
+        batch = nextInOrder(slowdown);
         if (batch.size > 0 && slot.reviewWaits?.()) {
           const gaveBackAt = now();
           slotYields += 1;
@@ -808,21 +877,31 @@ async function runAttempt(
           // The total backstop bounds the suites' own time, as it did when the only wait came before the first of them.
           suitesStartedAt += now() - gaveBackAt;
           // The new grant may allow fewer files at a time, so the batch is sized again for it.
-          batch = nextBatch(waiting, timeLeftMs(), slot.concurrency, slowdown);
+          batch = nextInOrder(slowdown);
         }
       } while (batch.size > 0);
       batches.leftToCi = waiting.map(({ suite }) => suite).sort();
     }
+    batches.leftToCi = [...batches.leftToCi, ...enumeration.suites.filter((suite) => !picked.includes(suite))].sort();
   } finally {
     // Pass, fail, timeout and spawn error all leave through here.
+    if (traceDir) rmSync(traceDir, { recursive: true, force: true });
     giveSlotBack();
   }
   const stdout = normalizedOutput(result.stdout);
   const stderr = normalizedOutput(result.stderr);
-  if (result.status === 0 && !result.error && !result.cleanupError) {
-    return { ok: true, suiteCount: enumeration.suites.length, elapsedMs: Math.max(0, now() - startedAt), slot: slotRow, selection, batches };
-  }
+  const passed = { ok: true, suiteCount: enumeration.suites.length, slot: slotRow, selection, batches,
+    ...(reads ? { reads: { readers: reads.readers.length, unknown: reads.unknown.length, others: reads.others.length } } : {}) };
+  if (result.status === 0 && !result.error && !result.cleanupError) return { ...passed, elapsedMs: Math.max(0, now() - startedAt) };
   const classified = classifyPreflightOutput(`${stdout}\n${stderr}`);
+  // W1-T18146: time ran out after a batch had passed and no test failed: the suites cut short join the ones left to hosted CI.
+  if (endedByTotalBackstop(result.error) && HOSTED_CI_RUNS_ALL_CLASSES.has(selection.diffClass ?? "") &&
+      batches.count > 1 && classified.failingTests.length === 0 && classified.cancelledTests.length === 0 &&
+      !NOT_OK_AT_ANY_DEPTH.test(`${stdout}\n${stderr}`) && !processCleanupFailed(result)) {
+    batches.ran -= batches.lastBatch.length;
+    batches.leftToCi = [...new Set([...batches.leftToCi, ...batches.lastBatch])].sort();
+    return { ...passed, timedOut: true, elapsedMs: Math.max(0, now() - startedAt) };
+  }
   return {
     ok: false,
     suiteCount: enumeration.suites.length,
@@ -900,6 +979,8 @@ function logAttempt(
     suite_batches: result.batches?.count ?? null,
     suites_run: result.batches?.ran ?? null,
     suites_left_to_ci: result.batches?.leftToCi.length ?? null,
+    timed_out: result.timedOut ?? false,
+    ...(result.reads ? { suites_readers: result.reads.readers, suites_untraced: result.reads.unknown, suites_not_readers: result.reads.others } : {}),
     suites_left_to_ci_names: result.batches?.leftToCi.slice(0, STARTED_ROW_SUITE_NAMES) ?? [],
     remote_pr_existed: opts.remotePrExisted,
     test_slot_outcome: result.slot?.outcome ?? null,
@@ -999,11 +1080,11 @@ export async function runRetroPrepublishPreflight(
   const before = yielded(0, 0, false);
   if (before) return before;
   const first = await runAttempt(opts.worktreePath, run, now, opts.deps, logStart(opts, 1),
-    row => { opts.log("retro.preflight_slot_heartbeat", row); }, opts.signal);
+    row => { opts.log("retro.preflight_slot_heartbeat", row); }, opts.signal, [], opts.suiteReadsPath);
   const firstYield = first.ok ? undefined : yielded(1, first.suiteCount, false);
   if (firstYield) return firstYield;
   logAttempt(opts, 1, first);
-  if (first.ok) return { ok: true, attempts: 1, suiteCount: first.suiteCount, repaired: false };
+  if (first.ok) return { ok: true, attempts: 1, suiteCount: first.suiteCount, repaired: false, ...(first.reads ? { leftToCi: first.batches?.leftToCi ?? [] } : {}) };
 
   // W1-T2803: a bound failure stands down, even if it retained assertion names. Those names are
   // partial evidence, not a completed suite verdict. W1-T10144: report the names without claiming
@@ -1068,9 +1149,9 @@ export async function runRetroPrepublishPreflight(
 
   const second = await runAttempt(opts.worktreePath, run, now, opts.deps, logStart(opts, 2),
     // The batch that failed runs first, so the repair is checked before time can run out.
-    row => { opts.log("retro.preflight_slot_heartbeat", row); }, opts.signal, first.batches?.lastBatch);
+    row => { opts.log("retro.preflight_slot_heartbeat", row); }, opts.signal, first.batches?.lastBatch, opts.suiteReadsPath);
   const secondYield = second.ok ? undefined : yielded(2, second.suiteCount, true);
   if (secondYield) return secondYield;
   logAttempt(opts, 2, second);
-  return { ok: second.ok, attempts: 2, suiteCount: second.suiteCount, repaired: true };
+  return { ok: second.ok, attempts: 2, suiteCount: second.suiteCount, repaired: true, ...(second.ok && second.reads ? { leftToCi: second.batches?.leftToCi ?? [] } : {}) };
 }

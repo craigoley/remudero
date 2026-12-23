@@ -1503,7 +1503,7 @@ export interface DetachedWorkChildHost {
     /** W1-T18278: the reading this review was chosen from showed no pass on the head. */
     noPassWhenChosen?: boolean;
     beforeLaunch?: SpawnRunChildInput["beforeLaunch"];
-  }) => Promise<{ runId: string; pid?: number; reservationId?: string; settled: Promise<unknown>; readPhase?: () => string | undefined; acknowledge?: (outcome: PromiseSettledResult<never>) => void } | undefined>;
+  }) => Promise<{ runId: string; pid?: number; reservationId?: string; settled: Promise<unknown>; abort?: () => Promise<unknown>; readPhase?: () => string | undefined; acknowledge?: (outcome: PromiseSettledResult<never>) => void } | undefined>;
   /** Starts a fix child, refuses abandoned admission, or returns `undefined` when it stays in process. */
   spawnFix: (input: {
     pr: { prNumber: number; headSha: string; taskId?: string };
@@ -1685,7 +1685,7 @@ export async function runDetachedReview(work: DetachedWorkSpec, ctx: { runId: st
     }
     excludeProviders = [...new Set(inputs.excludeProviders as WorkerProviderId[])];
   }
-  // W1-T16175: the sweep's admission, so this child's proofs stop waiting for a slot before the review's ceiling.
+  // W1-T16175: the sweep's admission orders this child's proofs in the line for a slot. Their time runs from this start.
   const code = await reviewLanePr.admitted({}, work.admittedAtMs ?? inputs.admittedAtMs, () =>
     review(String(work.prNumber), typeof inputs.repo === "string" ? ["--repo", inputs.repo] : [], {
       executionMode: "semantic",
@@ -1694,7 +1694,7 @@ export async function runDetachedReview(work: DetachedWorkSpec, ctx: { runId: st
       ...(excludeProviders?.length ? { excludeProviders } : {}),
       ...(inputs.noPassWhenChosen === true ? { noPassWhenChosen: true } : {}),
       ...(ctx.onPhase === undefined ? {} : { onPhase: ctx.onPhase }),
-    }));
+    }), systemClock.now());
   if (code !== 0) {
     throw Object.assign(new Error(`detached review of PR #${work.prNumber} exited with code ${code}`), {
       code: String(code), reasonClass: code === 2 ? "review_withheld" : "review_failed",
@@ -2020,7 +2020,7 @@ export function createDetachedWorkHost(input: DetachedWorkHostInput): DetachedWo
       if (!launch.started) return undefined;
       // W1-T15116: the launched child's pid, so the sweep's memory.high admission reads that child's own tree RSS.
       return { runId: launch.runId, pid: launch.pid, reservationId: launch.reservationId, settled: launch.settled, acknowledge: launch.acknowledge,
-        readPhase: () => readOwnedChildPhase(launch.dir, launch.runId) };
+        abort: () => launch.abort(), readPhase: () => readOwnedChildPhase(launch.dir, launch.runId) };
     },
     async spawnFix({ pr, fixKey, envelope, onPending, reviewInFlight, reviewPrecedence, beforeLaunch }) {
       // A fix has no shadow probe of its own: the review's probe already round-trips the contract. Only `on` moves it.
