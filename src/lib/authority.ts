@@ -472,7 +472,7 @@ export const AUTHORITY_TABLE: readonly AuthorityRow[] = [
     gate: "always",
     ledgerSteps: [],
     verb: "rmd drain (feedback-landing sweep rung)",
-    note: "Scoped to a branch the fleet alone owns (comment: force-push is safe here); no ledger step name confirmed by grep, reported as unmapped.",
+    note: "Scoped to a branch the fleet alone owns (comment: force-push is safe here); no ledger step name confirmed by grep, reported as unmapped. W1-T17987: the task-files landing also returns its own branch to main, under a lease on the tip, when no pull request is open on it and it names an id a refusal gives back.",
   },
   // ── src/lib/hand-worktree.ts ─────────────────────────────────────────────────────────────
   {

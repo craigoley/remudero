@@ -20,8 +20,6 @@ export interface FiledIdPlace {
   name: "the plan destination" | "the public repository" | "the landing target";
   run: AnyGitRun;
   branches: "all" | "main";
-  /** A branch that is not evidence: the landing's own, whose files its caller judges. */
-  except?: string;
   /** Its plan folder, when a layout override moved it from `plan`. */
   planDir?: string;
 }
@@ -52,7 +50,7 @@ function* filedInPlace(ids: readonly string[], place: FiledIdPlace): Protocol<Ma
   if (heads.some(([sha, ref]) => !SHA.test(sha) || ref === undefined || !ref.startsWith(HEADS))) throw new Error(`${place.name}: the branch listing is malformed`);
   const main = heads.find(([, ref]) => ref === `${HEADS}main`);
   if (!main) throw new Error(`${place.name}: it has branches but no main`);
-  const read = place.branches === "main" ? [main] : heads.filter(([, ref]) => ref !== `${HEADS}${place.except}`);
+  const read = place.branches === "main" ? [main] : heads;
   yield* answered(place, ["fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--refmap=", "origin", ...read.map(([, ref]) => ref)]);
   const id = ids.length === 1 ? ids[0]! : "[A-Z0-9]+-T[0-9]+";
   // git grep exits 1 for no match; a tree it cannot read exits 128.

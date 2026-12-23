@@ -38,6 +38,8 @@ async function world(t: TestContext) {
   let refusing = false;
   let onRefusal: (() => void) | undefined;
   let fault: ((args: string[]) => boolean) | undefined;
+  let deafTo: string | undefined;
+  let github: ((args: string[]) => string) | undefined;
   let reads = 0;
   const calls: string[][] = [];
   const preflights: string[] = [];
@@ -52,8 +54,11 @@ async function world(t: TestContext) {
     stateRoot: root, targetRepository: TARGET, sourceRepository: { owner: "acme", repo: "remudero" },
     stageOnly, gitAsync: git,
     reservationGitAsync: async args => publicRepo.clone.git(...args),
-    gh: args => args[1] === "create" ? "https://github.com/acme/remudero-ops/pull/1" : "[]",
-    log: (step, fields) => rows.push({ step, ...fields }),
+    gh: args => github ? github(args) : args[1] === "create" ? "https://github.com/acme/remudero-ops/pull/1" : "[]",
+    log: (step, fields) => {
+      if (step === deafTo) throw new Error("fixture: the ledger is full");
+      rows.push({ step, ...fields });
+    },
     planPrPreflight: async (sha, pr) => {
       preflights.push(sha);
       if (refusing && pr.body.includes(PATH)) {
@@ -71,6 +76,10 @@ async function world(t: TestContext) {
     ref: () => publicRepo.origin.git("for-each-ref", "--format=%(objectname)", taskIdReservationRef(ID)),
     refuse: (during?: () => void) => { refusing = true; onRefusal = during; },
     fail: (predicate: (args: string[]) => boolean) => { fault = predicate; },
+    github: (answer: (args: string[]) => string) => { github = answer; },
+    deaf: (step: string) => { deafTo = step; },
+    landingTip: () => target.origin.git("for-each-ref", "--format=%(objectname)", `refs/heads/${branch}`),
+    originMain: () => target.origin.git("rev-parse", "refs/heads/main"),
     merge: (files: Record<string, string>) => {
       for (const [path, content] of Object.entries(files)) {
         mkdirSync(dirname(join(target.clone.dir, path)), { recursive: true });
@@ -208,5 +217,53 @@ test("W1-T17987: a landing into the public repository keeps an id that a live br
     const expected = { "on a branch": "kept_filed", nowhere: "released", unreadable: "unreadable" }[filed];
     assert.equal(result.refused[0]?.id_release, expected, JSON.stringify(result));
     assert.equal(publicRepo.origin.git("for-each-ref", "--format=%(objectname)", taskIdReservationRef(ID)), expected === "released" ? "" : anchor);
+  });
+});
+
+test("W1-T17987: a landing pull request closed unmerged gives its id back only once its branch no longer names it", async t => {
+  const cases = { "nothing rides the branch": "released", "a pull request opened again": "kept_filed", "the listing fails": "kept_filed", "the push fails": "kept_filed" };
+  for (const [name, expected] of Object.entries(cases)) await t.test(name, async t => {
+    const w = await world(t);
+    const opened = await w.land([input()]);
+    assert.deepEqual(opened.landed, [PATH], JSON.stringify(opened));
+    const tip = w.landingTip();
+    assert.match(w.blob(tip, PATH), new RegExp(ID), "positive control: the closed pull request's branch names the id");
+    let listings = 0;
+    w.github(args => {
+      if (args[1] === "view") return JSON.stringify({ state: "CLOSED" });
+      if (args[1] !== "list" || ++listings === 1) return "[]";
+      if (name === "the listing fails") throw new Error("fixture: the listing does not answer");
+      return name === "a pull request opened again" ? JSON.stringify([{ url: "https://github.com/acme/remudero-ops/pull/2" }]) : "[]";
+    });
+    if (name === "the push fails") w.fail(args => args[0] === "push");
+    const later = await w.land([]);
+    assert.deepEqual(later.setAside.map(r => r.path), [PATH]);
+    const row = w.rows.find(r => r.step === "task_files_landing.set_aside");
+    assert.equal(row?.id_release, expected, JSON.stringify(w.rows));
+    assert.equal(w.ref(), expected === "released" ? "" : w.anchor);
+    assert.equal(w.landingTip(), expected === "released" ? w.originMain() : tip);
+    const steps = w.rows.map(r => r.step);
+    assert.equal(steps.includes("task_files_landing.branch_not_emptied"), name === "the listing fails" || name === "the push fails");
+    if (expected === "released") assert.ok(steps.indexOf("task_files_landing.branch_emptied") < steps.indexOf("task_id.reservation_releasing"));
+  });
+});
+
+test("W1-T17987: a landing whose release cannot be read or recorded keeps the id and still answers", async t => {
+  for (const cause of ["unread", "unrecorded"]) await t.test(cause, async t => {
+    const w = await world(t);
+    const opened = await w.land([input()]);
+    assert.deepEqual(opened.landed, [PATH]);
+    w.github(args => args[1] === "view" ? JSON.stringify({ state: "CLOSED" }) : "[]");
+    if (cause === "unread") w.fail(args => args[0] === "grep" || args[0] === "ls-tree");
+    else {
+      // The branch still names the id, so the release keeps it, and the row that says so cannot be written.
+      w.fail(args => args[0] === "push");
+      w.deaf("task_id.reservation_release_skipped");
+    }
+    const later = await w.land([]);
+    assert.deepEqual(later.setAside.map(r => r.path), [PATH]);
+    assert.equal(w.ref(), w.anchor);
+    const row = w.rows.find(r => r.step === "task_files_landing.set_aside");
+    assert.equal(row?.id_release, cause === "unread" ? "kept_main_holds_path" : "failed");
   });
 });
