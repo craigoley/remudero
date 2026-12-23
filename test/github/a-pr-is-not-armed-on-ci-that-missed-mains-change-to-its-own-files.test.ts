@@ -132,7 +132,9 @@ test("unread merge facts withhold an arm until the next pass", async () => {
     assert.equal(result.outcome, "direct-merge-preflight-refused");
     assert.equal(result.directMergePreflight?.remedy, "retry-later");
     assert.equal(result.directMergePreflight?.error, error);
-    assert.deepEqual(h.calls, ["readMergeFacts"]);
+    // W1-T17812: only a read that gave no behind_by is asked again; a nonsense distance or a thrown read is final this pass.
+    const reads = error === undefined && facts().behindBy === undefined ? 4 : 1;
+    assert.deepEqual(h.calls, Array.from({ length: reads }, () => "readMergeFacts"));
   }
   const missingHead = harness({ own: overlappingCompare, head: () => { throw new Error("head unavailable"); } });
   const result = await attemptArmAsync(PR, missingHead.asyncDeps);

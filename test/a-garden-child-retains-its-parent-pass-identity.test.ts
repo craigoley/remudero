@@ -326,7 +326,7 @@ test("SDK gardener origin actual caller handoff", async (t) => {
         runId:env[RUN_ID_ENV],taskId:env[TASK_ID_ENV],scope:env[WORKER_SCOPE_ENV],expectedScope:workerInstallationScope(root),
         containedRunId:capturedSpawn?.env[RUN_ID_ENV],containedTaskId:capturedSpawn?.env[TASK_ID_ENV],
         containedScope:capturedSpawn?.env[WORKER_SCOPE_ENV],settingSources:capturedOptions.settingSources,
-        settingsSameInput:capturedOptions.settings === settingsFile,settingsSandbox:forwardedSettings?.sandbox,
+        settingsSameInput:JSON.stringify(forwardedSettings) === readFileSync(settingsFile,'utf8'),settingsSandbox:forwardedSettings?.sandbox,
         inlineSandboxPresent:capturedOptions.sandbox !== undefined,inlineSandbox:capturedOptions.sandbox,
         permissionMode:capturedOptions.permissionMode,
         billing:billingMode(Object.keys(env)),homePrivate:env.HOME.startsWith(${JSON.stringify(dir + "/")}),
@@ -350,10 +350,10 @@ test("SDK gardener origin actual caller handoff", async (t) => {
       assert.equal(row.containedScope, row.expectedScope);
     }
     assert.deepEqual(row.settingSources, []);
-    assert.equal(row.settingsSameInput, true, "SDK receives the real validated sandbox settings path");
+    assert.equal(row.settingsSameInput, true, "SDK receives the real validated sandbox settings");
     const sandbox = { enabled: true, failIfUnavailable: true, allowUnsandboxedCommands: false };
     assert.deepEqual(row.settingsSandbox, sandbox);
-    assert.equal(row.inlineSandboxPresent, false, "sandbox enforcement travels through the validated settings file, not an extra override");
+    assert.equal(row.inlineSandboxPresent, false, "sandbox enforcement travels through the validated settings, not an extra override");
     assert.equal(row.inlineSandbox, undefined);
     assert.equal(row.permissionMode, "default");
     assert.equal(row.billing, "subscription");

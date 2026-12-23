@@ -90,7 +90,7 @@ async function busyDaemon(input: { changes: DeployWorthChange[]; ledger: Array<R
         },
       } as DaemonDeps, { sweepWallClockBoundMs: 24 * HOUR, freshnessQuietWindowMs: 0, freshnessMinLifetimeMs: 90 * MINUTE,
         freshnessScoreLimit: 18, freshnessStalenessHorizonMs: 60 * MINUTE, ...input.opts }),
-      new Promise<"timed-out">((resolve) => setTimeout(() => resolve("timed-out"), 5_000)),
+      new Promise<"timed-out">((resolve) => setTimeout(() => resolve("timed-out"), 5_000).unref()),
     ]);
     assert.notEqual(summary, "timed-out");
   } finally {

@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
+import { writeFixedClaudeTable } from "#test/helpers/claude-ladder.js";
 import { fixedClock } from "#src/lib/clock.js";
 import type { Config } from "#src/lib/config.js";
 import {
@@ -44,7 +45,9 @@ const nearlyFull = (provider: "claude" | "codex"): ProviderCapacity => ({
 function fixtureRoot(prefix: string): string {
   const parent = [tmpdir(), dirname(REPO_ROOT)].find((candidate) => gitWorkTreeAncestor(candidate) === undefined);
   assert.ok(parent, "the test host must provide a scratch parent outside every Git work tree");
-  return mkdtempSync(join(parent, prefix));
+  const root = mkdtempSync(join(parent, prefix));
+  writeFixedClaudeTable(root);
+  return root;
 }
 
 function cashConfig(root: string): Config {

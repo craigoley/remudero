@@ -1,5 +1,5 @@
 import { operatorReleaseContractChanged, qualifyReleaseEvidence, releaseContractPins } from "./operator-release.js";
-import { appendFileSync, closeSync, fstatSync, openSync, readdirSync, readFileSync, readSync, statSync } from "node:fs";
+import { appendFileSync, closeSync, existsSync, fstatSync, openSync, readdirSync, readFileSync, readSync, statSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { execFile, execFileSync, type ExecFileSyncOptionsWithStringEncoding } from "node:child_process";
 import { basename, dirname, join, posix } from "node:path";
@@ -963,6 +963,28 @@ export function parseTasksFromYaml(
   } catch (err) {
     throw new PlanError(`plan is not valid YAML (${sourceLabel}): ${String(err)}`);
   }
+  return parsedTasks(raw, sourceLabel, onDuplicate, dependencyMode, verifyReading);
+}
+
+/** {@link parseTasksFromYaml}'s field checks over tasks this process serialized with JSON.stringify. JSON is read by its own
+ *  parser: the YAML reader took 6 s and 1.3 GB to re-read the core and ops plans (MEASURED 2026-12-22, W1-T17786). */
+export function parseTasksFromJson(text: string, sourceLabel: string): Task[] {
+  let raw: unknown;
+  try {
+    raw = JSON.parse(text);
+  } catch (err) {
+    throw new PlanError(`plan is not valid JSON (${sourceLabel}): ${String(err)}`);
+  }
+  return parsedTasks(raw, sourceLabel);
+}
+
+function parsedTasks(
+  raw: unknown,
+  sourceLabel: string,
+  onDuplicate?: (id: string) => void,
+  dependencyMode: "strict" | "preserve-external" = "strict",
+  verifyReading: VerifyReading = "keep-raw",
+): Task[] {
   if (!Array.isArray(raw)) throw new PlanError("plan must be a YAML list of task entries (schema v1).");
   detachStrings(raw);
 
@@ -1547,6 +1569,15 @@ function codeCatalogIds(root: string): ReadonlySet<string> {
   return ids;
 }
 
+/** The code checkout's repository. W1-T17898: the image's /app is a copy with no `.git`, so there the package names it, under
+ *  the satellite's owner. A checkout whose `.git` exists but names no origin still throws. */
+function codeRepository(owner: string): { owner: string; repo: string } {
+  if (existsSync(join(codeRoot, ".git"))) return resolveOwnerRepoAt(codeRoot);
+  const { name } = JSON.parse(readFileSync(join(codeRoot, "package.json"), "utf8")) as { name?: unknown };
+  if (typeof name !== "string" || name === "") throw new Error(`${codeRoot} has no .git and its package.json has no name`);
+  return { owner, repo: name };
+}
+
 /**
  * W1-T16243 — true only for a core record (its repo names the code checkout's repository) read from a checkout of a
  * DIFFERENT repository (a satellite such as the ops catalog) whose depends_on id only the code checkout's plan holds.
@@ -1557,8 +1588,8 @@ function codeCatalogHolds(planRoot: string, task: Task, dep: string): boolean {
   let own: { owner: string; repo: string };
   let code: { owner: string; repo: string };
   try {
-    code = resolveOwnerRepoAt(codeRoot);
     own = resolveOwnerRepoAt(planRoot);
+    code = codeRepository(own.owner);
   } catch (error) {
     // deliberate: no resolvable origin (a temp fixture) is no satellite; the unknown-dependency PlanError stands.
     void error;

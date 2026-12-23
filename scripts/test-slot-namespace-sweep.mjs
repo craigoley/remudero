@@ -3,6 +3,7 @@
 // container. It adds no release basis beyond sweepEndedNamespaceTestSlots: the namespace proof an initial-namespace
 // waiter runs, or, when this user cannot read every /proc entry, a docker census showing the recorded owner container
 // no longer exists on this boot. Heartbeat silence alone never releases. Prints one JSON line per slot record.
+// W1-T18016: a stuck slot prints as "refused", because the host's cron line keeps only released and refused rows.
 import { resolveTestSlotDir, sweepEndedNamespaceTestSlots } from '../src/lib/test-slot.ts';
 import { isMainModule, parseArgv } from './lib/argv.mjs';
 
@@ -16,7 +17,8 @@ export function runNamespaceSweep(argv, seams = {}) {
   catch (error) { return { rows: [{ step: 'test_slot.namespace_sweep', outcome: 'refused', reason: `bad arguments: ${error instanceof Error ? error.message : String(error)}` }], status: 2 }; }
   const dir = values['slot-dir'] ?? resolveTestSlotDir().dir;
   try {
-    return { rows: sweepEndedNamespaceTestSlots(dir, seams).map(row => ({ step: 'test_slot.namespace_sweep', dir, ...row })), status: 0 };
+    return { rows: sweepEndedNamespaceTestSlots(dir, seams).map(row => ({ step: 'test_slot.namespace_sweep', dir, ...row,
+      ...(row.stuck ? { outcome: 'refused' } : {}) })), status: 0 };
   } catch (error) {
     return { rows: [{ step: 'test_slot.namespace_sweep', dir, outcome: 'refused', reason: `slot directory unreadable: ${String(error)}` }], status: 1 };
   }

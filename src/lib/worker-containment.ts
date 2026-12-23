@@ -67,6 +67,9 @@ export interface ContainedSpawnOptions {
   cwd?: string;
   env: Record<string, string | undefined>;
   signal?: AbortSignal;
+  /** Open file descriptors for the child's stdout and stderr, for a child that must outlive this process: a pipe
+   *  breaks when its reader exits, and the child's next printed line then ends it. Absent: pipes. */
+  outputFds?: readonly [stdout: number, stderr: number];
 }
 
 /** One spawned, contained process: the SDK-facing handle plus its own pid
@@ -163,7 +166,7 @@ export function spawnDetachedGroup(
     env: opts.env,
     signal: opts.signal,
     detached: true,
-    stdio: ["pipe", "pipe", "pipe"],
+    stdio: ["pipe", ...(opts.outputFds ?? ["pipe", "pipe"] as const)],
     windowsHide: true,
   });
   // Exit can precede the final pipe bytes and the decoder's EOF validation.
@@ -237,7 +240,7 @@ export function spawnDetachedGroup(
   }
   // `stdio: ["pipe","pipe","pipe"]` above GUARANTEES stdin/stdout/stderr are
   // real streams, never null (null only happens for "inherit"/"ignore"/an fd
-  // spec, none of which are used here) — the cast covers TS's conservative
+  // spec, used here only for a caller's own `outputFds`) — the cast covers TS's conservative
   // `ChildProcess.stdin: Writable | null` typing, which does not narrow off
   // the literal `stdio` tuple. The SDK's own doc comment on `SpawnedProcess`
   // states "ChildProcess already satisfies this interface".

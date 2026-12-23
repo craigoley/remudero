@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { readDiskFreeBytes, readDiskTotalBytes, deriveLastPoll } from "./daemon-health.js";
 import { pauseFilePath } from "./fleet-control.js";
 import { hostPieces, type HostPiece, type HostPieceContext } from "./host-pieces.js";
+import { stuckTickStep, type StuckTickStep } from "./tick-steps.js";
 import { execFileSync } from "node:child_process";
 
 // Why: the day-long outage and ninety-minute API lockout behind these constraints — docs/forensics/doctor.md#module-header.
@@ -251,6 +252,15 @@ export function judgeDispatchStarvation(phases: readonly string[]): Check {
     threshold,
     ...(starved ? { detail: "awake but never dispatching — an empty queue looks the same, so confirm against dispatch-stall" } : {}),
   };
+}
+
+/** W1-T18104: the heartbeat waits for no helper, so a helper that hangs is named here from its own slow rows. */
+export function judgeTickStep(stuck: StuckTickStep | undefined): Check {
+  const name = "tick-step", threshold = "no heartbeat helper still running after one poll interval";
+  if (stuck === undefined) return { name, verdict: "OK", measured: "none reported running long", threshold };
+  return { name, verdict: "WARN", threshold,
+    measured: `${stuck.name}${stuck.stage ? ` (${stuck.stage})` : ""} running for ${Math.round(stuck.ageMs / 1_000)} s`,
+    detail: "the heartbeat goes on beside it; a dispatch step this old delays the restart decision and plan reload" };
 }
 
 // Why: the 2026-08-05 blind-sweep incident this arm exists to surface — docs/forensics/doctor.md#sweep_liveness_steps.
@@ -1238,6 +1248,7 @@ export function buildDoctorReport(inputs: DoctorInputs): DoctorReport {
     judgeDispatchStall(inputs.candidateCount, inputs.dispatchSinceMs, inputs.dispatchBoundMs, inputs.dispatchBoundDerivation),
     judgeRepairStall(inputs.repairDisposedCount ?? 0, inputs.repairDispatchSinceMs, inputs.repairDispatchBoundMs, inputs.repairDispatchBoundDerivation),
     judgeDispatchStarvation(readCurrentRunAlivePhases(inputs.ledgerLines)),
+    judgeTickStep(stuckTickStep(inputs.ledgerLines, inputs.nowMs, ledger.boundMs)),
     judgeSweepLiveness(sweepRows.passesMs, sweepRows.summariesMs, inputs.nowMs),
     judgePauseHonoured(inputs.pauseAgeMs, lastDispatchAgeMs),
     judgeLockDivergence(inputs.totalLocks, inputs.deadLocks, inputs.locksUnreadableReason),

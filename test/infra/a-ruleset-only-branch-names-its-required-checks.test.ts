@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { readRequiredStatusCheckContextsAsync } from "#src/lib/status.js";
+import { ghRequiredStatusCheckContexts, readRequiredStatusCheckContextsAsync } from "#src/lib/status.js";
 import { withGhShim } from "#test/helpers/gh-shim.js";
 
 // OBSERVED 2026-12-15 (oley-arcade #142): main is protected only by ruleset 17999751 (requires `verify`). The classic
@@ -57,4 +57,10 @@ test("W1-T17005 criterion 2: invariant:no-read-no-narrowing — a non-404 failur
   const classic = await readRequiredStatusCheckContextsAsync("o", "r", "main",
     reader('{"contexts":["ci-gate"],"checks":[{"context":"ci-gate"}]}', new Error("never read")));
   assert.deepEqual(classic, { kind: "contexts", contexts: ["ci-gate"] }, "classic protection still answers alone");
+});
+
+test("the names-only read answers a ruleset's required checks, and nothing when a read fails", async () => {
+  const names = (rules: Error | string) => ghRequiredStatusCheckContexts("o", "r", "main", reader(new Error(NOT_PROTECTED), rules));
+  assert.deepEqual(await names(RULES), ["verify"]);
+  assert.equal(await names(new Error("gh: HTTP 403")), undefined);
 });

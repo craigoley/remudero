@@ -209,7 +209,7 @@ test("W1-T4764: the selector lists runs in a dated recent window", async () => {
       "--jq", SELECTOR_SHADOW_RUN_FIELDS],
     ["run", "view", "42", "--repo", "acme/remudero", "--log"],
   ]);
-  assert.deepEqual(runs, [{ id: 42, headSha: "abc123", baseSha: "def456", prNumber: 7,
+  assert.deepEqual(runs, [{ id: 42, headSha: "abc123", baseSha: "def456", prNumber: 7, createdMs: 1_790_676_000_000,
     log: "coverage-shard\tAFFECTED-SUITES-SHADOW: {}" }]);
   const miss = { runId: 42, headSha: "abc123", baseSha: "def456", selection: "narrow" as const,
     file: "test/a.test.ts" };
@@ -595,8 +595,8 @@ test("a retry-recovered file is ledgered once as flake evidence for the test gar
   await readSelectorShadowRunsAsync("acme", "remudero", 1, io);
   await readSelectorShadowRunsAsync("acme", "remudero", 1, io);
   assert.deepEqual(rows, [
-    { step: "test.flake_retry", extra: { file: "test/a.test.ts", headline: "recovered on retry", ci_run_id: 7, shard: 1, source: "selector-shadow", retry_outcome: "recovered", head_sha: "h" } },
-    { step: "test.flake_retry", extra: { file: "test/b.test.ts", headline: "recovered on retry", ci_run_id: 7, shard: 1, source: "selector-shadow", retry_outcome: "recovered", head_sha: "h" } },
+    { step: "test.flake_retry", extra: { file: "test/a.test.ts", headline: "recovered on retry", ci_run_id: 7, shard: 1, source: "selector-shadow", retry_outcome: "recovered", head_sha: "h", ci_run_created_at: "1970-01-01T00:00:01.000Z" } },
+    { step: "test.flake_retry", extra: { file: "test/b.test.ts", headline: "recovered on retry", ci_run_id: 7, shard: 1, source: "selector-shadow", retry_outcome: "recovered", head_sha: "h", ci_run_created_at: "1970-01-01T00:00:01.000Z" } },
   ], "a cached complete run is never reported twice");
 });
 

@@ -154,6 +154,18 @@ const SEED_ROWS: readonly SeedRow[] = [
     outcomes: ["running", "concluded", "stopped-harm", "underpowered"],
   },
   {
+    step: "model_trial.review_pair",
+    meaning: "paired: after a live review posted at a head, both models of a registered trial reviewed that head as shadows that published nothing; the row names the trial, the live verdict and its criteria, the order, and each model's verdict, criteria, cost and attempt id (a null verdict carries its reason). skipped: Claude's measured subscription headroom did not admit the reviews. unread: the registration or the ledger could not be read. The trial's daily result scores the paired rows once the pull request's later history is known.",
+    writer: ["pairTrialReviews", "reviewTrialHook"],
+    outcomes: ["paired", "skipped", "unread"],
+  },
+  {
+    step: "model_trial.build_pair",
+    meaning: "Both models of a registered trial built one newly dispatched task in sealed copies that are never pushed, reviewed or merged. The row names the trial, the task, the order, and per model the grade by the task's own proofs (pass, fail or unmeasurable, with its reason), the served model, cost and minutes. The trial's daily result scores the pairs; the task's normal build reads nothing from them.",
+    writer: ["runTrialBuildPair"],
+    outcomes: ["paired"],
+  },
+  {
     step: "routing.policy.estimate",
     meaning: "A daily estimate for one routed cell (capability, effort and task class) of how always-Claude, always-Codex and the logged policy would have done in each pipeline, from the probabilities the headroom auction and the fix learner logged. Hajek weights, a 0.05 trim, task-cluster bootstrap intervals and effective sample sizes; excluded rows are counted by reason. It reads concluded only past the experiments' decision rule and floor. One row per cell per day; nothing routes on it.",
     writer: ["recordRoutingPolicyEstimates"],
@@ -170,6 +182,12 @@ const SEED_ROWS: readonly SeedRow[] = [
     meaning: "The host janitor (deploy/rmd-host-cleanup.sh), in its six-hour or hourly pass, moved an inflight lock to inflight/reclaimed/ on the same test as recycle.inflight_reclaimed: written on this host, and its pid is dead or was used again. Locks of other hosts and of live processes stay.",
     writer: ["reclaim_host_inflight_locks"],
     outcomes: ["pid-dead", "pid-reused"],
+  },
+  {
+    step: "host_cleanup.disk_relief",
+    meaning: "A watched host disk was at least 80% used, so scripts/disk-relief.mjs ran each store's own cleanup on it until the disk was below 75% or the steps ended. The row gives what each step freed, for the Codex databases also the room left inside the files, any step that failed or folder it could not read, and whether every short disk was relieved.",
+    writer: ["scripts/disk-relief.mjs main"],
+    outcomes: ["relieved", "still-short"],
   },
   {
     step: "daemon.inflight_host_lock_silent",
@@ -773,8 +791,10 @@ const SEED_ROWS: readonly SeedRow[] = [
       "A new fix round (lane \"fix\") or build lane (lane \"build\") did not start, because the review width " +
       "was held by a shortage of host workers, CPU or memory (`width_reason`) and a green head had waited for review longer than one sweep cadence. " +
       "One row per held spell: `waiting_heads` names the heads that waited and `oldest_wait_ms` the longest wait. " +
-      "No running worker is stopped and the budget is unchanged; the held work starts once no such head waits.",
-    writer: ["decideReviewPrecedence"],
+      "No running worker is stopped and the budget is unchanged; the held work starts once no such head waits. " +
+      "`hold: \"review-room\"` marks a build that would have taken a worker the waiting reviews want: `reviews_wanted` and " +
+      "`other_workers` of `host_worker_budget` are the counts it was held on.",
+    writer: ["decideReviewPrecedence", "reviewRoomHold"],
     outcomes: ["fix", "build"],
   },
   {

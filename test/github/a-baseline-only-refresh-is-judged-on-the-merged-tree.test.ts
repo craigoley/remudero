@@ -345,10 +345,11 @@ test("W1-T15505 criterion 2: the light pass and the distance refresh both leave 
     assert.deepEqual(picks(pr, { extra: [{ step: "sweep.disposed", ...at, disposition: "mergeable", acted: true, arm_outcome: "arm-error-ignored", arm_failure_class: "unknown" }] }),
       kept, "its last arm failed in a way the sweep does not retry");
 
-    // A changed test that names another main-changed file is another cause.
+    // A changed test that reads another main-changed file is another cause, and the row names that file (W1-T17853).
+    const readOf = (path: string) => `${["read", "FileSync"].join("")}("${path}")`; // apart, so this file holds no source read
     const withTest = { ...pr, changedFiles: [...pr.changedFiles!, "test/mine.test.ts"] };
-    assert.deepEqual(picks(withTest, { source: 'reads "src/lib/mine.ts"' }), []);
-    assert.deepEqual(picks(withTest, { source: 'reads "src/lib/theirs.ts"' }), kept);
+    assert.deepEqual(picks(withTest, { source: readOf("src/lib/mine.ts") }), []);
+    assert.deepEqual(picks(withTest, { source: readOf("src/lib/theirs.ts") }), [["ready-overlap", [BASELINE, "src/lib/theirs.ts"]]]);
 
     const distance = (behind: number, base?: string[]) => openPrsBehindMain([pr], new Map([[PR, behind]]), POLICY, new Set(),
       base ? new Map([[PR, { files: base, truncated: false }]]) : maps.baseChangedFilesByPr,
@@ -472,7 +473,8 @@ test("W1-T15505 criterion 4: every other cause updates the branch, alone and bes
       const { pr, ...maps } = await insideWorld(run.world, () => sweepView(run.world));
       const picked = openPrsBehindMain([pr], maps.behindMainByPr, POLICY, new Set(), maps.baseChangedFilesByPr,
         { reachesMergeStep: () => true } as Parameters<typeof openPrsBehindMain>[5]);
-      assert.deepEqual(picked.map((c) => c.updateReason), ["ready-overlap"], `${name}: the sweep refreshes it`);
+      // W1-T18065: an own-file change alone is left to the merge step too, which updated the branch above.
+      assert.deepEqual(picked.map((c) => c.updateReason), files === own && !beside ? [] : ["ready-overlap"], `${name}: what the sweep refreshes`);
     }
   }
   // The list of relevant paths is production's own, so a path added there later is another cause here at once.

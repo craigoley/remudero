@@ -22,6 +22,8 @@ export interface BranchUpdateFields {
   expectedHeadSha?: string;
   outcome: string;
   error?: string;
+  /** W1-T17999: what became of a standing auto-merge arm before the head changed. */
+  arm?: string;
 }
 
 export type BranchUpdateRecorder = (row: Record<string, unknown>) => void;
@@ -39,6 +41,7 @@ export function recordBranchUpdate(fields: BranchUpdateFields, record: BranchUpd
     step: BRANCH_UPDATE_STEP, repo: fields.repo, pr_number: fields.prNumber, via: fields.via,
     ...(fields.expectedHeadSha ? { expected_head_sha: fields.expectedHeadSha } : {}),
     outcome: fields.outcome, ...(fields.error ? { error: fields.error.split("\n")[0] } : {}),
+    ...(fields.arm ? { arm: fields.arm } : {}),
   });
 }
 

@@ -113,7 +113,7 @@ test("W1-T17012 criterion 2: with no readable install Codex is asked for no deni
 
 test("W1-T17012 criterion 3: the managed denies stay, and a folder no rule covers is linked and granted as before", async () => {
   assert.deepEqual(codexManagedDenyReadPaths(join(process.cwd(), "deploy", "codex-requirements.toml")), [
-    "/home/node/.codex/auth.json", "/home/node/.claude", "/home/node/.ssh", "/home/node/.config/gh",
+    "/home/node/.codex/auth.json", "/home/node/.claude", "/home/node/.ssh", "/home/node/.aws", "/home/node/.config/gh",
     "/home/node/.config/remudero", "/home/node/Remudero/state", "/run/secrets",
   ]);
   const f = slotDaemon();

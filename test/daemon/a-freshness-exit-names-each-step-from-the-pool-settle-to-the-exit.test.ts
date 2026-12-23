@@ -56,7 +56,7 @@ test("W1-T14702 a decided restart's exit names each step from the pool settle to
     for (let i = 0; i < 1000 && started < 2; i++) await delay(2);
     assert.equal(started, 2, "both runs started as children");
     armed = { origin: "progress-watchdog", requestedAt: new Date(now).toISOString(), codeSha: "c".repeat(40) };
-    const summary = await Promise.race([run, delay(10_000).then(() => undefined)]);
+    const summary = await Promise.race([run, delay(10_000, undefined, { ref: false })]);
     assert.ok(summary, "the daemon exits");
     const exit = rows.find((r) => r.step === "daemon.freshness_exit");
     const phases = exit?.phases_ms as Record<string, unknown> | undefined;

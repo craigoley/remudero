@@ -38,6 +38,7 @@ import { parseArgs } from 'node:util';
 // 422s is a delivery that did not happen.
 export const MAX_BODY = 65536;
 export const MAX_WORKFLOW_ALERT_BODY = 60000;
+const ANY_LABEL_LIMIT = 1000;
 
 export function markerFor(source) {
   return `<!-- needs-human:${source} -->`;
@@ -183,7 +184,7 @@ export function deliver(
   let open = [];
   try {
     open = ghJson(
-      ['issue', 'list', ...repoArgs, '--state', 'open', ...(anyLabel ? [] : ['--label', label]), '--limit', anyLabel ? '1000' : '100', '--json', 'number,body,title'],
+      ['issue', 'list', ...repoArgs, '--state', 'open', ...(anyLabel ? [] : ['--label', label]), '--limit', anyLabel ? String(ANY_LABEL_LIMIT) : '100', '--json', 'number,body,title'],
       exec,
     );
   } catch {
@@ -199,18 +200,52 @@ export function deliver(
   return { action: 'create', url: (created ?? '').trim(), marker };
 }
 
+export function resolveIssueFamily(
+  { source, repo, body, shouldClose = () => true },
+  exec = (file, args) => execFileSync(file, args, { encoding: 'utf8' }),
+) {
+  const repoArgs = repo ? ['--repo', repo] : [];
+  const args = ['issue', 'list', ...repoArgs, '--state', 'open', '--limit', String(ANY_LABEL_LIMIT), '--json', 'number,body'];
+  let open;
+  try {
+    open = JSON.parse(exec('gh', args));
+  } catch (err) {
+    throw new Error(`cannot read the open issue list -- ${err.message}`, { cause: err });
+  }
+  // Validate the entire list before posting the first comment. The lookup can stop at its cap.
+  if (!Array.isArray(open) || open.length >= ANY_LABEL_LIMIT ||
+      open.some((issue) => !Number.isSafeInteger(issue?.number) || issue.number <= 0 ||
+        (issue.body !== null && typeof issue.body !== 'string')) ||
+      new Set(open.map((issue) => issue.number)).size !== open.length) {
+    throw new Error('open issue list was incomplete or malformed');
+  }
+
+  const numbers = [];
+  for (const issue of open) {
+    const identity = /^<!-- needs-human:([A-Za-z0-9_.:-]+) -->\r?$/m.exec(issue.body ?? '')?.[1];
+    const child = identity?.startsWith(`${source}:`) ? identity.slice(source.length + 1) : '';
+    if ((identity !== source && !child) || !shouldClose(child)) continue;
+    exec('gh', ['issue', 'comment', String(issue.number), ...repoArgs, '--body', body]);
+    exec('gh', ['issue', 'close', String(issue.number), ...repoArgs]);
+    numbers.push(issue.number);
+  }
+  return numbers;
+}
+
 // The effect half of {@link decideRecovery}, sharing deliver()'s injected-`exec` shape.
 //
-// ⚠ THE OPPOSITE FAILURE POLARITY FROM deliver(). That function swallows a failed `gh issue list`
-// and proceeds, because an unnotified human is worse than an unlabelled issue. Here a failed read
-// yields an empty list, which is INDISTINGUISHABLE from "nothing to close" -- so the swallow is
-// kept, but it can only ever produce the no-op. A read failure must never be able to close.
+// Exact-marker recovery for other jobs retains its existing no-op on a failed read.
 export function resolve(
   { source, label = 'needs-human', repo, body },
   exec = (file, args) => execFileSync(file, args, { encoding: 'utf8' }),
 ) {
   const marker = markerFor(source);
   const repoArgs = repo ? ['--repo', repo] : [];
+
+  if (source === 'clock-sweep') {
+    const numbers = resolveIssueFamily({ source, repo, body }, exec);
+    return numbers.length ? { action: 'close', number: numbers[0], numbers, marker } : { action: 'none', marker };
+  }
 
   let open = [];
   try {
@@ -285,7 +320,7 @@ export function main({
         result.action === 'staged'
           ? `needs-human-issue: queued recovery (marker ${result.marker})`
           : result.action === 'close'
-          ? `needs-human-issue: closed recovered issue #${result.number} (marker ${result.marker})`
+          ? `needs-human-issue: closed recovered issue #${(result.numbers ?? [result.number]).join(', #')} (marker ${result.marker})`
           : `needs-human-issue: nothing to close (marker ${result.marker})`,
       );
       return 0;
