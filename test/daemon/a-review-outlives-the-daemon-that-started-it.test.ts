@@ -61,8 +61,8 @@ async function reviewAfterDaemonExit(t: TestContext, outlives: boolean): Promise
 
 test("W1-T18331 a review whose daemon exited finishes its work and frees its test slot", async (t) => {
   assert.deepEqual(await reviewAfterDaemonExit(t, true), { outcome: "finished", slots: [] });
-  // Positive control: the same review without the listener ends on its first line and leaves the slot taken.
-  assert.deepEqual(await reviewAfterDaemonExit(t, false), { outcome: "ended by EPIPE", slots: ["slot-1.json"] });
+  // Positive control: the same review without the listener ends on its first line. Its slot is freed since W1-T18340.
+  assert.equal((await reviewAfterDaemonExit(t, false)).outcome, "ended by EPIPE");
 });
 
 test("W1-T18331 rmd review ignores a lost reader only when a fleet process started it", async (t) => {
