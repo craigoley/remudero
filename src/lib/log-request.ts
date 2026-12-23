@@ -12,6 +12,7 @@
 import { createHash } from "node:crypto";
 import { automationRedactionViolation } from "./automation-action.js";
 import { fixedClock } from "./clock.js";
+import { RmdError } from "./errors.js";
 import { reasonClass } from "./flow-remedy-gardener.js";
 
 type Row = Record<string, unknown>;
@@ -62,7 +63,11 @@ export interface LogRequest extends LogRequestSelection {
 }
 export type ParsedLogRequest = { ok: true; request: LogRequest } | { ok: false; instance?: string; why: string };
 
-class Refused extends Error {}
+class Refused extends RmdError {
+  constructor(why: string) {
+    super("usage", 1, why);
+  }
+}
 const refuse = (why: string): never => { throw new Refused(why); };
 const isObject = (v: unknown): v is Row => v !== null && typeof v === "object" && !Array.isArray(v);
 

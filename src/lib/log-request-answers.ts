@@ -95,7 +95,7 @@ function branchOf(ports: LogRequestPorts, destination: { owner: string; repo: st
   const files = async (commit: string): Promise<Map<string, TreeEntry>> => {
     const at = await ports.api(["api", `${repo}/git/commits/${commit}`]) as { tree?: { sha?: unknown } };
     const listed = await ports.api(["api", `${repo}/git/trees/${String(at?.tree?.sha)}?recursive=1`]) as { tree?: Array<Row>; truncated?: unknown };
-    if (!Array.isArray(listed?.tree) || listed.truncated === true) throw new Error(`the ${LOG_REQUEST_BRANCH} tree could not be listed whole`);
+    if (!Array.isArray(listed.tree) || listed.truncated === true) throw new Error(`the ${LOG_REQUEST_BRANCH} tree could not be listed whole`);
     return new Map(listed.tree.filter((e) => e.type === "blob").map((e) => [String(e.path), { sha: String(e.sha), size: Number(e.size) }]));
   };
   const text = async (entry: TreeEntry): Promise<string> => {
@@ -260,6 +260,7 @@ export function logRequestChildRunner(opts: LogRequestChildOptions): (requestTex
         try {
           return resolve({ outcome: "answered", answer: JSON.parse(out) as LogRequestAnswer });
         } catch {
+          // deliberate: a cut-off answer is a failed read, and the requester is told so.
           return resolve({ outcome: "failed", why: "the child ended without a whole answer" });
         }
       }
@@ -271,7 +272,7 @@ export function logRequestChildRunner(opts: LogRequestChildOptions): (requestTex
       try {
         (opts.setPriority ?? setPriority)(child.pid, 19);
       } catch {
-        // The child already ended, or this host refuses the call: the fold is bounded by its memory checks either way.
+        // deliberate: the child already ended, or this host refuses the call: the fold is bounded by its memory checks either way.
       }
     }
     child.stdin!.write(`${JSON.stringify(requestText)}\n`);
