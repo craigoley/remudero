@@ -49,6 +49,8 @@ const RUN_SEARCH_LIMIT = 1000;
 const SUITES_PER_READ = 50;
 /** PRIMARY CONTROL of the first count of a month, which takes several passes; a settled pass stays well under it. */
 export const ACTIONS_MINUTES_READS_PER_PASS_MAX = 200;
+/** Kept back from the counting, so that an incident found while a month is still being read can say what changed. */
+const HISTORY_READS_SHARE = 0.05;
 const BASELINE_DAYS = 7;
 const BASELINE_MIN_DAYS = 5;
 /** Per-job detail is kept this long; an older day keeps its total only, for the month. */
@@ -68,11 +70,9 @@ type JobSpend = [cost: number, minutes: number, runs: number];
 interface Slice { repo: string; startMs: number; hours: number; cost: number; merged: number; jobs?: Record<string, JobSpend> }
 interface MinutesState {
   slices: Slice[];
-  /** Runner rate by repository, workflow and job, with the time it was read. */
+  /** Runner rate by repository, workflow, version of the workflow files and job, with the time it was read. */
   rates: Record<string, [rate: number, atMs: number]>;
   handedOff: Record<string, number>;
-  /** The watch's first pass. 0 when it is unknown, so that no notice is held back on a guess. */
-  firstPassMs?: number;
   lastPassMs?: number;
   lastSettledMs?: number;
   backlog?: boolean;
@@ -168,14 +168,23 @@ const READS_SPENT = new Error("the pass's read bound is spent");
 /** One pass's GitHub reads, counted; the pass stops at its bound and leaves the rest for the next one. */
 class MinutesReader {
   #left: number;
+  readonly #historyReads: number;
+  /** The workflow files each run was built from: its own commit's, and the default branch's at that time. */
+  readonly #versions = new WeakMap<Record<string, unknown>, string>();
   constructor(private readonly ports: ActionsMinutesPorts, private readonly state: MinutesState, private readonly nowMs: number) {
     this.#left = ports.readsPerPass ?? ACTIONS_MINUTES_READS_PER_PASS_MAX;
+    this.#historyReads = Math.floor(this.#left * HISTORY_READS_SHARE);
   }
 
   async read(args: string[]): Promise<Record<string, unknown>> {
-    if (this.#left <= 0) throw READS_SPENT;
+    return object(await this.#counted(args, this.#historyReads));
+  }
+
+  /** The one place that calls GitHub, so no read escapes the bound. `keep` reads are left for a later stage. */
+  async #counted(args: string[], keep: number): Promise<unknown> {
+    if (this.#left <= keep) throw READS_SPENT;
     this.#left--;
-    return object(await this.ports.readJson(args));
+    return this.ports.readJson(args);
   }
 
   async privateRepositories(): Promise<string[]> {
@@ -212,17 +221,25 @@ class MinutesReader {
   }
 
   /** Every attempt's jobs by check suite. A suite that is missing or longer than a page is read through the jobs list. */
-  async jobs(repo: string, runs: readonly Record<string, unknown>[]): Promise<Map<Record<string, unknown>, Record<string, unknown>[]>> {
+  async jobs(repo: string, runs: readonly Record<string, unknown>[], toMs: number): Promise<Map<Record<string, unknown>, Record<string, unknown>[]>> {
     const out = new Map<Record<string, unknown>, Record<string, unknown>[]>();
+    const [owner, name] = repo.split("/");
     for (let at = 0; at < runs.length; at += SUITES_PER_READ) {
       const batch = runs.slice(at, at + SUITES_PER_READ);
       const ids = JSON.stringify(batch.map((r) => String(r.check_suite_node_id)));
-      const body = await this.read(["api", "graphql", "-f", `query=query{nodes(ids:${ids}){... on CheckSuite{id ` +
+      const body = await this.read(["api", "graphql", "-f", `query=query{repository(owner:${JSON.stringify(owner)},name:${JSON.stringify(name)}){defaultBranchRef{target{... on Commit{` +
+        `history(first:100,path:".github/workflows",until:${JSON.stringify(isoOf(toMs))}){nodes{oid committedDate}}}}}} ` +
+        `nodes(ids:${ids}){... on CheckSuite{id commit{file(path:".github/workflows"){oid}} ` +
         "checkRuns(first:100,filterBy:{checkType:ALL}){pageInfo{hasNextPage} nodes{name conclusion startedAt completedAt}}}}}"]);
-      const suites = new Map(list(object(body.data).nodes, "check suites").map((s) => [s.id, object(s.checkRuns)]));
+      const data = object(body.data);
+      const main = list(object(object(object(object(data.repository).defaultBranchRef).target).history).nodes, "workflow history");
+      const suites = new Map(list(data.nodes, "check suites").map((s) => [s.id, s]));
       for (const run of batch) {
-        const checks = suites.get(run.check_suite_node_id);
-        const whole = checks !== undefined && object(checks.pageInfo).hasNextPage === false;
+        const suite = object(suites.get(run.check_suite_node_id));
+        const base = main.find((c) => Date.parse(String(c.committedDate)) <= Date.parse(String(run.created_at)));
+        this.#versions.set(run, `${String(object(object(suite.commit).file).oid)} ${String(base?.oid)}`);
+        const checks = object(suite.checkRuns);
+        const whole = object(checks.pageInfo).hasNextPage === false;
         out.set(run, whole ? list(checks.nodes, "check runs") : await this.runJobs(repo, run));
       }
     }
@@ -239,14 +256,16 @@ class MinutesReader {
     }
   }
 
-  /** The job's rate, read from one run a day. A check run that is no job of its run costs nothing: a step wrote it. */
+  /** The job's rate, read from one run a day for each version of the workflow files, so that a job moved to another
+   *  runner is never priced as before. A check run that is no job of its run costs nothing: a step wrote it. */
   async rate(repo: string, run: Record<string, unknown>, name: string): Promise<number> {
-    const prefix = `${repo}\t${String(run.path)}\t`;
+    const prefix = `${repo}\t${String(run.path)}\t${this.#versions.get(run)}\t`;
     const known = this.state.rates[prefix + name];
     if (known !== undefined && this.nowMs - known[1] < RATE_TTL_MS) return known[0];
     this.state.rates[prefix + name] = [0, this.nowMs];
     try {
       for (const job of await this.runJobs(repo, run)) {
+        if (String(job.conclusion).toLowerCase() === "skipped") continue; // it never got a runner, so it names none
         this.state.rates[prefix + String(job.name)] = [runnerRate(Array.isArray(job.labels) ? job.labels.map(String) : []), this.nowMs];
       }
     } catch (e) {
@@ -264,7 +283,7 @@ class MinutesReader {
     const runs = all.filter((r) => !String(r.path).startsWith("dynamic/dependabot/"));
     const jobs: Record<string, JobSpend> = {};
     let cost = 0;
-    for (const [run, checks] of await this.jobs(repo, runs)) {
+    for (const [run, checks] of await this.jobs(repo, runs, toMs)) {
       for (const check of checks) {
         const minutes = billedMinutes(check);
         const rate = minutes === 0 ? 0 : await this.rate(repo, run, String(check.name));
@@ -288,7 +307,7 @@ class MinutesReader {
   async workflowCommits(repo: string, path: string, sinceMs: number): Promise<string> {
     if (!path.startsWith(".github/")) return "GitHub runs this workflow itself, so it has no file here.";
     try {
-      const rows = await this.ports.readJson(["api", `repos/${repo}/commits?path=${encodeURIComponent(path)}&since=${isoOf(sinceMs)}&per_page=3`]);
+      const rows = await this.#counted(["api", `repos/${repo}/commits?path=${encodeURIComponent(path)}&since=${isoOf(sinceMs)}&per_page=3`], 0);
       const commits = list(rows, "commits").map((c) => `${String(c.sha).slice(0, 9)} ${String(object(c.commit).message).split("\n")[0]}`);
       return commits.length === 0 ? "The workflow file did not change." : `The workflow file changed: ${commits.join("; ")}.`;
     } catch (e) {
@@ -377,11 +396,18 @@ export interface MonthProjection {
   confirmed: boolean; recovered: boolean; runOutDay?: string;
 }
 
+/** The day on which `counted`, oldest first, used up the included amount. */
+function dayUsedUp(counted: readonly Slice[]): string {
+  let left = INCLUDED;
+  return dayOf(counted.find((s) => (left -= s.cost) <= 0)!.startMs);
+}
+
 /** The month at the last day's pace. A repository read in part counts at the pace of the hours that were read. */
 export function projectMonth(slices: readonly Slice[], repos: readonly string[], endMs: number): MonthProjection {
   const monthMs = monthStart(endMs - 1);
   const daysLeft = (nextMonthStart(monthMs) - endMs) / DAY_MS;
-  const used = costOf(slices.filter((s) => s.startMs >= monthMs && endOf(s) <= endMs));
+  const counted = slices.filter((s) => s.startMs >= monthMs && endOf(s) <= endMs).sort((a, b) => a.startMs - b.startMs);
+  const used = costOf(counted);
   const pace = (days: number) => {
     const reads = repos.map((repo) => within(slices, repo, endMs - days * DAY_MS, endMs));
     return { cost: reads.reduce((sum, r) => sum + (r.length === 0 ? 0 : costOf(r) / hoursOf(r) * 24), 0),
@@ -395,7 +421,7 @@ export function projectMonth(slices: readonly Slice[], repos: readonly string[],
   const confirmed = used >= INCLUDED || (over && projectedThree !== undefined && projectedThree > INCLUDED);
   return { month: isoOf(monthMs).slice(0, 7), used, projected, paceDay: day, ...(three.complete ? { paceThreeDays: three.cost } : {}), over, confirmed,
     recovered: projected < INCLUDED * RECOVERED_SHARE && projectedThree !== undefined && projectedThree < INCLUDED * RECOVERED_SHARE,
-    ...(over && used < INCLUDED ? { runOutDay: dayOf(endMs + (INCLUDED - used) / day * DAY_MS) } : {}) };
+    ...(used >= INCLUDED ? { runOutDay: dayUsedUp(counted) } : over ? { runOutDay: dayOf(endMs + (INCLUDED - used) / day * DAY_MS) } : {}) };
 }
 
 const jobLabel = (g: JobGrowth): string => `${g.job} in ${g.workflow} (${g.event})`;
@@ -412,10 +438,12 @@ async function handOffGrowth(ports: ActionsMinutesPorts, reader: MinutesReader, 
     return;
   }
   const lines: string[] = [];
+  const changes = new Map<string, string>();
   for (const g of found) {
+    const change = changes.get(g.workflow) ?? await reader.workflowCommits(repo, g.workflow, endMs - 2 * DAY_MS);
+    changes.set(g.workflow, change);
     lines.push(`- ${jobLabel(g)}: ${standard(g.cost)} standard minutes in 24 hours; ${standard(g.expected)} is usual for ${g.merged} merged pull requests. ` +
-      `Runs ${g.runs} (usual ${g.usualRuns}), billed minutes ${g.minutes} (usual ${g.usualMinutes}), merged pull requests ${g.merged} (usual ${g.usualMerged}). ` +
-      await reader.workflowCommits(repo, g.workflow, endMs - 2 * DAY_MS));
+      `Runs ${g.runs} (usual ${g.usualRuns}), billed minutes ${g.minutes} (usual ${g.usualMinutes}), merged pull requests ${g.merged} (usual ${g.usualMerged}). ${change}`);
   }
   ports.handoff({ origin, id: `actions-minutes-${fingerprint.slice(0, 12)}-${dayOf(nowMs).replaceAll("-", "")}`, raw: [
     `actions-minutes: ${repo} spends more GitHub Actions minutes than usual`, "",
@@ -434,7 +462,7 @@ function spendNotice(p: MonthProjection, repos: ReadonlyArray<{ repo: string; co
   return {
     class: "MANUAL",
     taskId: `actions-minutes-${p.month}`,
-    summary: spent ? `The included GitHub Actions minutes for ${p.month} are used up`
+    summary: spent ? `The included GitHub Actions minutes for ${p.month} ran out on ${p.runOutDay}`
       : `The included GitHub Actions minutes run out on ${p.runOutDay}`,
     detail: [
       `The private repositories have used ${minutesText(p.used)} of ${minutesText(INCLUDED)} included standard minutes in ${p.month}, counted from workflow runs.`,
@@ -453,30 +481,19 @@ function spendNotice(p: MonthProjection, repos: ReadonlyArray<{ repo: string; co
   };
 }
 
-/** Whether the month's amount was already used when the watch began. That is no news, so it raises no notice. */
-function usedBeforeWatch(state: MinutesState): boolean {
-  const first = state.firstPassMs ?? 0;
-  return costOf(state.slices.filter((s) => s.startMs >= monthStart(first) && endOf(s) <= first)) >= INCLUDED;
-}
-
 async function settleNotice(ports: ActionsMinutesPorts, state: MinutesState, p: MonthProjection, counting: boolean, notice: () => ActionsMinutesNotice): Promise<void> {
   const open = state.notice;
   if (open !== undefined && (open.month !== p.month || p.recovered)) {
-    if (open.url !== "") await ports.closeIssue(open.url, open.month !== p.month ? "A new billing month started."
+    await ports.closeIssue(open.url, open.month !== p.month ? "A new billing month started."
       : `The projected month is ${minutesText(p.projected)} standard minutes, back under the included ${minutesText(INCLUDED)}.`);
     delete state.notice;
     ports.log(ACTIONS_MINUTES_NOTICE_STEP, { outcome: "closed", month: open.month, issue_url: open.url });
   }
   // Days still to be counted would move the run-out day, so the notice waits for them.
   if (state.notice !== undefined || !p.confirmed || counting) return;
-  if (p.month === isoOf(state.firstPassMs ?? 0).slice(0, 7) && usedBeforeWatch(state)) {
-    state.notice = { month: p.month, url: "" };
-    ports.log(ACTIONS_MINUTES_NOTICE_STEP, { outcome: "used-before-watch", month: p.month });
-  } else {
-    const url = ports.escalate(notice());
-    state.notice = { month: p.month, url };
-    ports.log(ACTIONS_MINUTES_NOTICE_STEP, { outcome: "raised", month: p.month, issue_url: url, run_out_day: p.runOutDay ?? null });
-  }
+  const url = ports.escalate(notice());
+  state.notice = { month: p.month, url };
+  ports.log(ACTIONS_MINUTES_NOTICE_STEP, { outcome: "raised", month: p.month, issue_url: url, run_out_day: p.runOutDay ?? null });
 }
 
 /** Reads what settled since the last pass, then reports, hands off growth and settles the notice. */
@@ -488,9 +505,8 @@ export async function runActionsMinutesPass(ports: ActionsMinutesPorts): Promise
     state = readState(ports.stateDir);
   } catch (e) {
     ports.log(ACTIONS_MINUTES_FAILED_STEP, { stage: "state", error: errorText(e) });
-    state = { slices: [], rates: {}, handedOff: {}, firstPassMs: 0 };
+    state = { slices: [], rates: {}, handedOff: {} };
   }
-  state.firstPassMs ??= nowMs;
   const save = () => writeAtomic(join(ports.stateDir, ACTIONS_MINUTES_STATE_FILE), JSON.stringify(state) + "\n");
   const reader = new MinutesReader(ports, state, nowMs);
   state.lastPassMs = nowMs;

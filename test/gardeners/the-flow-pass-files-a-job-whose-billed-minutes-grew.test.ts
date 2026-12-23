@@ -20,10 +20,13 @@ const MONTH = Date.parse("2026-11-01T00:00:00Z");
 const nov = (day: number, hour = 0) => MONTH + (day - 1) * DAY + hour * HOUR;
 /** One job of one run. `minutes` is its wall clock; `label` is null for a check run a step wrote itself. */
 interface FakeJob { name: string; minutes: number; conclusion?: string | null; label?: string | null }
-interface FakeRun { repo: string; atMs: number; path: string; event: string; jobs: FakeJob[] }
+interface FakeRun { repo: string; atMs: number; path: string; event: string; jobs: FakeJob[]; tree?: string }
+
+/** A commit on the default branch that changed the workflow files. */
+interface FakeChange { oid: string; atMs: number }
 
 /** GitHub as the pass reads it: the installation's repositories, runs by creation window, suites, jobs and merges. */
-function actionsApi(repos: Record<string, boolean>, runs: FakeRun[], merges: Array<{ repo: string; atMs: number }>) {
+function actionsApi(repos: Record<string, boolean>, runs: FakeRun[], merges: Array<{ repo: string; atMs: number }>, changes: FakeChange[]) {
   const reads: string[] = [];
   const broken = new Set<string>();
   const at = (r: FakeRun) => new Date(r.atMs).toISOString();
@@ -43,8 +46,10 @@ function actionsApi(repos: Record<string, boolean>, runs: FakeRun[], merges: Arr
         return { data: { search: { issueCount: merges.filter((m) => m.repo === search[1] && m.atMs >= from && m.atMs <= to).length } } };
       }
       const ids = JSON.parse(/nodes\(ids:(\[[^\]]*\])/.exec(args[3]!)![1]!) as string[];
+      const until = Date.parse(/until:"([^"]+)"/.exec(args[3]!)![1]!);
+      const history = changes.filter((c) => c.atMs <= until).sort((a, b) => b.atMs - a.atMs).map((c) => ({ oid: c.oid, committedDate: new Date(c.atMs).toISOString() }));
       // The suite of a run with the path "long" does not fit one page.
-      return { data: { nodes: ids.map((id) => { const run = runs[Number(id)]!; return { id, checkRuns: { pageInfo: { hasNextPage: run.path === "long" }, nodes: checks(run).slice(0, run.path === "long" ? 1 : undefined) } }; }) } };
+      return { data: { repository: { defaultBranchRef: { target: { history: { nodes: history } } } }, nodes: ids.map((id) => { const run = runs[Number(id)]!; return { id, commit: { file: { oid: run.tree ?? "tree" } }, checkRuns: { pageInfo: { hasNextPage: run.path === "long" }, nodes: checks(run).slice(0, run.path === "long" ? 1 : undefined) } }; }) } };
     }
     const repo = path.split("/").slice(1, 3).join("/");
     if ([...broken].some((part) => path.includes(part))) throw new Error("HTTP 502");
@@ -61,14 +66,14 @@ function actionsApi(repos: Record<string, boolean>, runs: FakeRun[], merges: Arr
     const found = runs.map((r, id) => ({ r, id })).filter(({ r }) => r.repo === repo && r.atMs >= from && r.atMs <= to);
     const page = Number(query.get("page"));
     return { total_count: found.length, workflow_runs: page * 100 > 1000 ? [] : found.slice((page - 1) * 100, page * 100)
-      .map(({ r, id }) => ({ id, path: r.path, event: r.event, check_suite_node_id: String(id) })) };
+      .map(({ r, id }) => ({ id, path: r.path, event: r.event, created_at: at(r), check_suite_node_id: String(id) })) };
   };
   return { readJson, reads, broken };
 }
 
-function world(t: FixtureScope, runs: FakeRun[], opts: { merges?: Array<{ repo: string; atMs: number }>; repos?: Record<string, boolean>; readsPerPass?: number } = {}) {
+function world(t: FixtureScope, runs: FakeRun[], opts: { merges?: Array<{ repo: string; atMs: number }>; repos?: Record<string, boolean>; readsPerPass?: number; changes?: FakeChange[] } = {}) {
   const { dir: stateDir } = ownedFixtureDir(t, "actions-minutes");
-  const hub = actionsApi(opts.repos ?? { "acme/app": true }, runs, opts.merges ?? []);
+  const hub = actionsApi(opts.repos ?? { "acme/app": true }, runs, opts.merges ?? [], opts.changes ?? []);
   const events: Array<{ step: string; fields: Record<string, unknown> }> = [];
   const incidents: Array<{ id: string; raw: string; origin: string }> = [];
   const open = new Set<string>();
@@ -115,6 +120,29 @@ test("W1-T18358 criterion 1: each attempt is rounded up and a skipped job is fre
   assert.deepEqual((report!.jobs as Array<{ job: string; last_24h: number }>).map((j) => [j.job, j.last_24h]), [
     ["long | push | b", 5], ["long | push | a", 4], [".github/workflows/ci.yml | pull_request | test", 3], [".github/workflows/ci.yml | pull_request | light", 1],
   ]);
+});
+
+test("W1-T18358 criterion 1: a job moved to another runner is priced at once, on the default branch and on a pull request", async (t) => {
+  const on = (hour: number, label: string, tree?: string) => ({ ...ci("acme/app", nov(10, hour), [{ name: "build", minutes: 30, label }]), tree });
+  const cost = async (runs: FakeRun[], changes: FakeChange[]) => {
+    const h = world(t, runs, { changes });
+    await h.pass(nov(11, 1));
+    return h.fields(ACTIONS_MINUTES_REPORT_STEP)[0]!.used;
+  };
+  const before = { oid: "one", atMs: nov(1) };
+  assert.equal(await cost([on(1, "ubuntu-latest"), on(3, "macos-15")], [before, { oid: "two", atMs: nov(10, 2) }]), 30 + 310, "the default branch moved it");
+  assert.equal(await cost([on(1, "ubuntu-latest"), on(3, "macos-15", "edited")], [before]), 30 + 310, "a pull request moved it");
+
+  // The control: an unchanged file is asked for its runner once.
+  const same = world(t, [on(1, "ubuntu-latest"), on(2, "ubuntu-latest"), on(3, "ubuntu-latest")], { changes: [before] });
+  await same.pass(nov(11, 1));
+  assert.equal(same.hub.reads.filter((r) => r.includes("/jobs?")).length, 1);
+});
+
+test("W1-T18358 criterion 1: a skipped attempt does not set the price of the one that ran", async (t) => {
+  const h = world(t, [ci("acme/app", nov(10, 1), [{ name: "build", minutes: 30, label: "macos-15" }, { name: "build", minutes: 0, conclusion: "SKIPPED", label: "" }])]);
+  await h.pass(nov(11, 1));
+  assert.equal(h.fields(ACTIONS_MINUTES_REPORT_STEP)[0]!.used, 310);
 });
 
 test("W1-T18358 criterion 2: more pull requests alone are not growth", async (t) => {
@@ -243,27 +271,21 @@ test("W1-T18358 criterion 6: one notice names the run-out day, and it closes whe
   const spent = world(t, daily(1, 9, 20, 300), { merges: mergedDaily(1, 9, 10) });
   await spent.pass(nov(1, 6));
   await spent.pass(nov(10, 1));
-  assert.match(spent.notices[0]!.summary, /for 2026-11 are used up$/);
+  assert.match(spent.notices[0]!.summary, /for 2026-11 ran out on 2026-11-09$/);
   await spent.pass(nov(31, 5));
   assert.match(spent.closed[0]!, /A new billing month started\./);
 });
 
-test("W1-T18358: an amount used up before the watch began raises no notice, and the next month is watched as usual", async (t) => {
-  const h = world(t, [...daily(1, 9, 20, 300), ...daily(31, 39, 20, 300)]);
-  await h.pass(nov(10, 1));
+test("W1-T18358 criterion 6: an amount used up before the watch began still raises one notice, with the day it ran out", async (t) => {
+  const h = world(t, [...daily(1, 10, 20, 300), ...daily(31, 39, 20, 300)]);
   await h.pass(nov(11, 1));
-  assert.equal(h.notices.length, 0);
-  assert.deepEqual(h.fields(ACTIONS_MINUTES_NOTICE_STEP).map((f) => f.outcome), ["used-before-watch"], "recorded once");
+  await h.pass(nov(12, 1));
+  assert.deepEqual(h.notices.map((n) => n.summary), ["The included GitHub Actions minutes for 2026-11 ran out on 2026-11-09"]);
+  assert.deepEqual(h.fields(ACTIONS_MINUTES_NOTICE_STEP).map((f) => [f.outcome, f.run_out_day]), [["raised", "2026-11-09"]]);
   await h.pass(nov(35, 1));
-  assert.equal(h.notices.length, 1);
-  assert.match(h.notices.map((n) => n.summary).join(), /run out on 2026-12-\d\d$/);
-  assert.deepEqual(h.closed, [], "there was no notice to close");
-
-  // The same month with the count file damaged: when the watch began is unknown, so the notice is raised.
-  const damaged = world(t, daily(1, 9, 20, 300));
-  writeFileSync(join(damaged.stateDir, ACTIONS_MINUTES_STATE_FILE), "{");
-  await damaged.pass(nov(10, 1));
-  assert.equal(damaged.notices.length, 1);
+  assert.match(h.closed.join(), /issues\/1 A new billing month started\./);
+  assert.equal(h.notices.length, 2, "the next month is watched as usual");
+  assert.match(h.notices[1]!.summary, /run out on 2026-12-\d\d$/);
 });
 
 test("W1-T18358: the notice waits until the month is counted, but not for a repository that cannot be read", async (t) => {
@@ -307,6 +329,21 @@ test("W1-T18358: a pass stops at its read bound and the next one goes on, newest
   assert.equal(h.fields(ACTIONS_MINUTES_REPORT_STEP).at(-1)!.used, 60);
   assert.deepEqual(h.fields(ACTIONS_MINUTES_UNREAD_STEP), [], "a spent bound is not a failed repository");
   assert.equal(ACTIONS_MINUTES_READS_PER_PASS_MAX, 200);
+});
+
+test("W1-T18358 criterion 4: growth found while a month is still being read keeps to the read bound and names what changed", async (t) => {
+  const busy = [...daily(1, 9, 20, 3), ...daily(10, 10, 80, 3)];
+  const other = daily(1, 10, 2, 3, "push", "acme/lab");
+  let during = 0;
+  for (let readsPerPass = 40; readsPerPass <= 120; readsPerPass++) {
+    const h = world(t, [...busy, ...other], { merges: mergedDaily(1, 10, 10), repos: { "acme/app": true, "acme/lab": true }, readsPerPass });
+    await h.pass(nov(11, 1));
+    assert.ok(h.hub.reads.length <= readsPerPass, `${h.hub.reads.length} reads with a bound of ${readsPerPass}`);
+    if (h.incidents.length === 0 || h.fields(ACTIONS_MINUTES_REPORT_STEP)[0]!.unread_slots === 0) continue;
+    during++;
+    assert.match(h.incidents[0]!.raw, /The workflow file changed: abcdef012/);
+  }
+  assert.ok(during > 0, "some bound ends between the growth and the last day");
 });
 
 test("W1-T18358: a burst past GitHub's search limit is counted in full", async (t) => {
