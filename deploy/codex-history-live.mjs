@@ -17,8 +17,10 @@
 // thread's row and rollout file under that lock, and deletes only what still qualifies. A Codex process
 // that touched the thread first is seen (its row is young: kept). One that comes later waits for the lock.
 //
-// NEVER WAITS LONG, NEVER MAKES CODEX WAIT LONG. Batches adapt to about BATCH_TARGET_MS, and the lock is
-// free for at least as long as it was held. A delete that would scan a table of more than SCAN_MAX_ROWS rows
+// NEVER WAITS LONG, NEVER MAKES CODEX WAIT LONG. Codex gives up on a locked database after 5 seconds. A batch adapts to
+// about BATCH_TARGET_MS and also ends there: its size comes from the one before, and the next threads can be far larger
+// (on 2026-12-23 one batch held the lock for 8.9 s). The threads ahead are read first, with no lock, so the disk's slow
+// part is over when the lock is taken. The lock is then free for at least as long as it was held. A delete that would scan a table of more than SCAN_MAX_ROWS rows
 // is refused, before it starts and again under each lock (Codex has tables that cascade from `threads` with
 // no index on the reference).
 // The write-ahead log is checkpointed as it goes, and a log that readers keep from being checkpointed
@@ -133,7 +135,8 @@ const pragma = (db, schema, name) => Number(Object.values(db.prepare(`PRAGMA ${s
 
 class Stop extends Error {}
 
-/** Run `fn` with the write lock of every attached database. A busy database is waited for in short tries. */
+/** Run `fn` with the write lock of every attached database. A busy database is waited for in short tries. `fn` gets a
+ *  function that says when the lock has been held for BATCH_TARGET_MS, and it ends its work then. */
 function locked(db, fn) {
   for (let tries = 1; ; tries++) {
     try { db.exec("BEGIN IMMEDIATE"); break; } catch (e) {
@@ -144,7 +147,7 @@ function locked(db, fn) {
   }
   const from = Date.now();
   try {
-    const value = fn();
+    const value = fn(() => Date.now() - from >= BATCH_TARGET_MS);
     db.exec("COMMIT");
     return { value, heldMs: Date.now() - from };
   } catch (e) {
@@ -188,6 +191,17 @@ function boundOne(stateDb, historyDbs) {
     if (dryRun) return;
 
     const read = db.prepare("SELECT rollout_path FROM main.threads WHERE id = ? AND updated_at < ?");
+    const rowsOf = history.map((t) => db.prepare(`SELECT * FROM ${t} WHERE thread_id = ?`));
+    /** The next threads, as many as can be read in BATCH_TARGET_MS, and one at least. Reading brings their pages into memory. */
+    const readAhead = () => {
+      const from = Date.now(), ids = [];
+      while (ids.length < batch && next + ids.length < gone.length && (ids.length === 0 || Date.now() - from < BATCH_TARGET_MS)) {
+        const id = gone[next + ids.length];
+        for (const rows of rowsOf) for (const _row of rows.iterate(id));
+        ids.push(id);
+      }
+      return ids;
+    };
     const drop = [...history.map((t) => db.prepare(`DELETE FROM ${t} WHERE thread_id = ?`))];
     const dropThread = db.prepare("DELETE FROM main.threads WHERE id = ? AND updated_at < ?");
     const shrinks = schemas.map(([schema]) => schema).filter((schema) => pragma(db, schema, "auto_vacuum") === 2);
@@ -196,7 +210,10 @@ function boundOne(stateDb, historyDbs) {
       for (const schema of shrinks) {
         for (let free = pragma(db, schema, "freelist_count"), before = Infinity; free > 0 && free < before; before = free, free = pragma(db, schema, "freelist_count")) {
           if (Date.now() >= deadline) throw new Stop("the time budget is spent");
-          const { heldMs } = locked(db, () => db.prepare(`PRAGMA ${schema}.incremental_vacuum(${pages})`).all());
+          const { heldMs } = locked(db, (late) => {
+            // SQLite gives back one page for each row that is read, so the step can end after any of them.
+            for (const _page of db.prepare(`PRAGMA ${schema}.incremental_vacuum(${pages})`).iterate()) if (late()) break;
+          });
           longest = Math.max(longest, heldMs);
           pages = Math.max(10, Math.min(VACUUM_MAX_PAGES, heldMs > BATCH_TARGET_MS ? Math.floor(pages / 2) : pages * 2));
           checkpoint(db, schemas);
@@ -208,12 +225,14 @@ function boundOne(stateDb, historyDbs) {
       giveBack();
       while (next < gone.length) {
         if (Date.now() >= deadline) throw new Stop("the time budget is spent");
-        const ids = gone.slice(next, next + batch);
-        const { value, heldMs } = locked(db, () => {
+        const ids = readAhead();
+        const { value, heldMs } = locked(db, (late) => {
           const grown = large();
           if (grown !== undefined) throw new Stop(`${grown}, which a delete scans, grew past ${SCAN_MAX_ROWS} rows`);
-          const n = { threads: 0, rows: 0, kept: 0 };
+          const n = { seen: 0, threads: 0, rows: 0, kept: 0 };
           for (const id of ids) {
+            if (n.seen > 0 && late()) break;
+            n.seen++;
             const row = read.get(id, cutoff);
             if (row === undefined || rolloutExists(String(row.rollout_path))) { n.kept++; continue; }
             for (const d of drop) n.rows += Number(d.run(id).changes);
@@ -221,10 +240,10 @@ function boundOne(stateDb, historyDbs) {
           }
           return n;
         });
-        next += ids.length;
+        next += value.seen;
         threads += value.threads; rows += value.rows; kept += value.kept;
         longest = Math.max(longest, heldMs);
-        batch = Math.max(1, Math.min(BATCH_MAX, heldMs > BATCH_TARGET_MS ? Math.floor(batch / 2) : batch * 2));
+        batch = Math.max(1, Math.min(BATCH_MAX, heldMs > BATCH_TARGET_MS ? Math.floor(value.seen / 2) : batch * 2));
         checkpoint(db, schemas);
         sleep(Math.max(20, heldMs));
         giveBack();

@@ -118,15 +118,22 @@ export function deadlineHostBudget(budget, { deadline, now = Date.now(), grant }
     inputs: { ...budget.inputs, deadline, pricedAtMs: now, shutdownReserveMs: AUTHOR_SHUTDOWN_RESERVE_MS } };
 }
 
-/** The priced cost of `suites` in suite-milliseconds: each at its manifest duration, an unknown file at the
- *  manifest median, never below {@link AUTHOR_MIN_SUITE_COST_MS}; times the author runtime safety factor. */
+const manifestFiles = (manifest) => (manifest?.files && typeof manifest.files === 'object' ? manifest : { files: {} });
+
+/** The raw price of one suite: its manifest duration, an unknown file at the manifest median, never below
+ *  {@link AUTHOR_MIN_SUITE_COST_MS}. */
+const rawSuiteCostMs = (suite, files, median) =>
+  Math.max(AUTHOR_MIN_SUITE_COST_MS, weightedDurationMs(suite, files, median));
+
+/** The priced cost of `suites` in suite-milliseconds: {@link rawSuiteCostMs} of each, times the author runtime
+ *  safety factor. It sorts the whole manifest for its median, so a caller that prices suites one by one shares it. */
 export function priceSelection(suites, manifest) {
-  const files = manifest?.files && typeof manifest.files === 'object' ? manifest : { files: {} };
+  const files = manifestFiles(manifest);
   const median = medianMeasuredDurationMs(files);
   let unmeasured = 0, total = 0;
   for (const suite of suites) {
     if (!(manifestEntryFor(files, suite) > 0)) unmeasured += 1;
-    total += Math.max(AUTHOR_MIN_SUITE_COST_MS, weightedDurationMs(suite, files, median));
+    total += rawSuiteCostMs(suite, files, median);
   }
   return { suites: suites.length, unmeasured, medianMs: median, rawMs: total,
     costMs: Math.ceil(total * AUTHOR_RUNTIME_SAFETY_FACTOR), safetyFactor: AUTHOR_RUNTIME_SAFETY_FACTOR };
@@ -154,7 +161,10 @@ export function capacityVerdict(suites, manifest, budget) {
 export function fittingSubset(suites, manifest, budget, { changed = [], narrow = [], includeRest = true } = {}) {
   const changedSet = new Set(changed), narrowSet = new Set(narrow);
   const tier = (suite) => (changedSet.has(suite) ? 0 : narrowSet.has(suite) ? 1 : 2);
-  const cost = (suite) => priceSelection([suite], manifest).costMs;
+  // Each suite is priced once, against one median: priced in every comparison, 5,100 suites took 6 CPU minutes to order.
+  const files = manifestFiles(manifest), median = medianMeasuredDurationMs(files);
+  const costs = new Map([...suites].map((suite) => [suite, Math.ceil(rawSuiteCostMs(suite, files, median) * AUTHOR_RUNTIME_SAFETY_FACTOR)]));
+  const cost = (suite) => costs.get(suite);
   const ordered = [...suites].filter((suite) => includeRest || tier(suite) < 2)
     .sort((a, b) => tier(a) - tier(b) || cost(a) - cost(b) || a.localeCompare(b));
   const ran = [];
