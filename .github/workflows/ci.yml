@@ -79,10 +79,19 @@ concurrency:
 
 jobs:
   squash-trailer-gate:
+    # W1-T18369: this job also observes the test shards' merged dependencies. It is the shortest job that
+    # holds the full history, so the shards start after it instead of after light-gates' ten minutes.
+    # A merge_group run needs the observation as well; the trailer steps stay pull_request only.
     name: squash-trailer-gate
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
     runs-on: ubuntu-26.04
     timeout-minutes: 10
+    outputs:
+      dependency_digest: ${{ steps.dependency-evidence.outputs.digest }}
+      dependency_producer_sha: ${{ steps.dependency-evidence.outputs.producer_sha }}
+    permissions:
+      contents: read
+      pull-requests: read # the dependency observation searches merged pull requests, as in light-gates.
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -91,18 +100,82 @@ jobs:
         with:
           node-version-file: .nvmrc
           cache: npm
+      - name: Observe merged dependencies with protected-base producer code
+        id: dependency-evidence
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEPENDENCY_BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+          DEPENDENCY_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: &observe_dependencies |
+          if bash -euo pipefail <<'PRODUCER'
+          [[ "$DEPENDENCY_BASE_SHA" =~ ^[0-9a-f]{40}$ ]] || exit 1
+          case "$GITHUB_EVENT_NAME" in pull_request|merge_group) ;; *) exit 1 ;; esac
+          event_dependency_base="$(git rev-parse --verify "${DEPENDENCY_BASE_SHA}^{commit}")" || exit 1
+          dependency_base="$event_dependency_base"
+          if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
+            [[ "$DEPENDENCY_HEAD_SHA" =~ ^[0-9a-f]{40}$ ]] || exit 1
+            [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]] || exit 1
+            [ "$GITHUB_BASE_REF" = "main" ] || exit 1
+            [[ "$GITHUB_REF" =~ ^refs/pull/[1-9][0-9]*/merge$ ]] || exit 1
+            [ "$(git rev-parse --verify 'HEAD^{commit}')" = "$GITHUB_SHA" ] || exit 1
+            read -r -a dependency_parents <<< "$(git rev-list --parents -n 1 HEAD)"
+            [ "${#dependency_parents[@]}" -eq 3 ] || exit 1
+            [ "${dependency_parents[2]}" = "$DEPENDENCY_HEAD_SHA" ] || exit 1
+            dependency_base="$(git rev-parse --verify 'HEAD^1^{commit}')" || exit 1
+            git merge-base --is-ancestor "$event_dependency_base" "$dependency_base" || exit 1
+            git merge-base --is-ancestor "$dependency_base" refs/remotes/origin/main || exit 1
+            [ "$(git rev-parse --verify 'HEAD^1^{commit}')" = "$dependency_base" ] || exit 1
+          fi
+          dependency_runtime="$(mktemp -d "$RUNNER_TEMP/rmd-ci-dependency-runtime-XXXXXX")"
+          dependency_dir="$(mktemp -d "$RUNNER_TEMP/rmd-ci-dependency-evidence-XXXXXX")"
+          git archive "$dependency_base" | tar -x -C "$dependency_runtime"
+          (cd "$dependency_runtime" && npm ci --ignore-scripts --no-audit --no-fund)
+          TSX_TSCONFIG_PATH="$dependency_runtime/tsconfig.json" node --import "$dependency_runtime/node_modules/tsx/dist/loader.mjs" --input-type=module - "$dependency_runtime" "$dependency_base" "$dependency_dir" <<'NODE'
+          import { appendFileSync, writeFileSync } from 'node:fs';
+          import { join } from 'node:path';
+          import { pathToFileURL } from 'node:url';
+          import { execFileSync } from 'node:child_process';
+          const [runtime, base, directory] = process.argv.slice(2);
+          const { produceCiDependencyEvidence } = await import(pathToFileURL(join(runtime, 'scripts/lib/ci-dependency-evidence.mjs')).href);
+          if (typeof produceCiDependencyEvidence !== 'function') throw new Error('protected base has no qualified dependency producer; evidence stays unavailable');
+          const head = execFileSync('git', ['rev-parse', '--verify', 'HEAD^{commit}'], { encoding: 'utf8' }).trim();
+          const produced = await produceCiDependencyEvidence({ actions: process.env.GITHUB_ACTIONS === 'true',
+            repository: process.env.GITHUB_REPOSITORY, head, base, producerSha: base, producerJob: process.env.GITHUB_JOB,
+            runId: process.env.GITHUB_RUN_ID, attempt: process.env.GITHUB_RUN_ATTEMPT, nowMs: Date.now(), checkout: process.cwd() });
+          const path = join(directory, 'evidence.json');
+          writeFileSync(path, produced.bytes, { flag: 'wx', mode: 0o400 });
+          appendFileSync(process.env.GITHUB_OUTPUT, `digest=${produced.digest}\nproducer_sha=${produced.producerSha}\nartifact_path=${path}\n`);
+          appendFileSync(process.env.GITHUB_ENV, `RMD_CI_DEPENDENCY_EVIDENCE=${path}\nRMD_CI_DEPENDENCY_DIGEST=${produced.digest}\nRMD_CI_DEPENDENCY_PRODUCER_SHA=${produced.producerSha}\n`);
+          NODE
+          PRODUCER
+          then
+            echo "Bounded dependency observation sealed."
+          else
+            echo "::warning::Dependency producer unavailable; machine-filing lint remains UNKNOWN."
+            echo "RMD_CI_DEPENDENCY_EVIDENCE=$RUNNER_TEMP/ci-dependency-evidence/unavailable.json" >> "$GITHUB_ENV"
+          fi
+      - name: Share this run's bounded dependency observation
+        if: ${{ steps.dependency-evidence.outputs.digest != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ci-dependency-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ steps.dependency-evidence.outputs.artifact_path }}
+          if-no-files-found: error
       - name: Install (clean, from lockfile)
+        if: github.event_name == 'pull_request'
         run: npm ci
       - name: Refuse trailer credit added by any branch commit
+        if: github.event_name == 'pull_request'
         run: node --import tsx scripts/acceptance-author-gate.mjs --commit-trailer-only
 
   ci:
     name: ci-shard (${{ matrix.shard }}/8)
-    needs: [commitlint]
+    needs: [squash-trailer-gate]
     if: ${{ always() && !cancelled() }}
     env:
-      RMD_CI_DEPENDENCY_DIGEST: ${{ needs.commitlint.outputs.dependency_digest }}
-      RMD_CI_DEPENDENCY_PRODUCER_SHA: ${{ needs.commitlint.outputs.dependency_producer_sha }}
+      RMD_CI_DEPENDENCY_DIGEST: ${{ needs.squash-trailer-gate.outputs.dependency_digest }}
+      RMD_CI_DEPENDENCY_PRODUCER_SHA: ${{ needs.squash-trailer-gate.outputs.dependency_producer_sha }}
+      RMD_CI_DEPENDENCY_PRODUCER_JOB: squash-trailer-gate
     # Producer failure/skip never skips the matrix; its dependency check remains fail-closed.
     runs-on: ubuntu-26.04
     strategy:
@@ -425,7 +498,7 @@ jobs:
             cat "${RUNNER_TEMP}/bash32.env" >> "$GITHUB_ENV"
           fi
       - name: Read this run's dependency evidence
-        if: ${{ needs.commitlint.outputs.dependency_digest != '' && steps.admission.outputs.setup != 'false' }}
+        if: ${{ needs.squash-trailer-gate.outputs.dependency_digest != '' && steps.admission.outputs.setup != 'false' }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -456,6 +529,8 @@ jobs:
           RENAME_ONLY: ${{ steps.classify.outputs.rename_only }}
           RMD_JOB_STARTED_MS: ${{ steps.admission.outputs.started_ms }}
           RMD_JOB_TIMEOUT_MINUTES: 35
+          # W1-T17701: a passed shard writes its leak search here and reports at once.
+          RMD_POOL_LEAK_HANDOFF: ${{ runner.temp }}/pool-leak/record.json
         run: |
           CLASS="${{ steps.classify.outputs.class }}"
           # W1-T4811: a rename-only pull request (every path an R100 rename between plan/tasks.d shards, blobs
@@ -639,6 +714,14 @@ jobs:
           name: test-duration-shard-${{ matrix.shard }}
           path: ${{ runner.temp }}/test-duration
           retention-days: 1
+          if-no-files-found: ignore
+      - name: Upload the leak search this passed shard handed off (pool-leak-search.yml runs it for main, W1-T17701)
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pool-leak-search-${{ matrix.shard }}
+          path: ${{ runner.temp }}/pool-leak
+          retention-days: 14
           if-no-files-found: ignore
       - name: Collect the fold debt main's ceiling gate filed (W1-T7853)
         if: ${{ always() && github.event_name == 'push' && matrix.shard == 1 }}
@@ -1293,8 +1376,6 @@ jobs:
     if: github.event_name == 'pull_request' || github.event_name == 'merge_group' # W1-T1033/W1-T5522
     timeout-minutes: 15
     outputs:
-      dependency_digest: ${{ steps.dependency-evidence.outputs.digest }}
-      dependency_producer_sha: ${{ steps.dependency-evidence.outputs.producer_sha }}
       gate_report_outcome: ${{ steps.report-gates.outcome }}
     env:
       GATE_BASE: ${{ github.event.merge_group.base_sha }} # empty on pull_request
@@ -1318,54 +1399,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           DEPENDENCY_BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
           DEPENDENCY_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: |
-          if bash -euo pipefail <<'PRODUCER'
-          [[ "$DEPENDENCY_BASE_SHA" =~ ^[0-9a-f]{40}$ ]] || exit 1
-          case "$GITHUB_EVENT_NAME" in pull_request|merge_group) ;; *) exit 1 ;; esac
-          event_dependency_base="$(git rev-parse --verify "${DEPENDENCY_BASE_SHA}^{commit}")" || exit 1
-          dependency_base="$event_dependency_base"
-          if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
-            [[ "$DEPENDENCY_HEAD_SHA" =~ ^[0-9a-f]{40}$ ]] || exit 1
-            [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]] || exit 1
-            [ "$GITHUB_BASE_REF" = "main" ] || exit 1
-            [[ "$GITHUB_REF" =~ ^refs/pull/[1-9][0-9]*/merge$ ]] || exit 1
-            [ "$(git rev-parse --verify 'HEAD^{commit}')" = "$GITHUB_SHA" ] || exit 1
-            read -r -a dependency_parents <<< "$(git rev-list --parents -n 1 HEAD)"
-            [ "${#dependency_parents[@]}" -eq 3 ] || exit 1
-            [ "${dependency_parents[2]}" = "$DEPENDENCY_HEAD_SHA" ] || exit 1
-            dependency_base="$(git rev-parse --verify 'HEAD^1^{commit}')" || exit 1
-            git merge-base --is-ancestor "$event_dependency_base" "$dependency_base" || exit 1
-            git merge-base --is-ancestor "$dependency_base" refs/remotes/origin/main || exit 1
-            [ "$(git rev-parse --verify 'HEAD^1^{commit}')" = "$dependency_base" ] || exit 1
-          fi
-          dependency_runtime="$(mktemp -d "$RUNNER_TEMP/rmd-ci-dependency-runtime-XXXXXX")"
-          dependency_dir="$(mktemp -d "$RUNNER_TEMP/rmd-ci-dependency-evidence-XXXXXX")"
-          git archive "$dependency_base" | tar -x -C "$dependency_runtime"
-          (cd "$dependency_runtime" && npm ci --ignore-scripts --no-audit --no-fund)
-          TSX_TSCONFIG_PATH="$dependency_runtime/tsconfig.json" node --import "$dependency_runtime/node_modules/tsx/dist/loader.mjs" --input-type=module - "$dependency_runtime" "$dependency_base" "$dependency_dir" <<'NODE'
-          import { appendFileSync, writeFileSync } from 'node:fs';
-          import { join } from 'node:path';
-          import { pathToFileURL } from 'node:url';
-          import { execFileSync } from 'node:child_process';
-          const [runtime, base, directory] = process.argv.slice(2);
-          const { produceCiDependencyEvidence } = await import(pathToFileURL(join(runtime, 'scripts/lib/ci-dependency-evidence.mjs')).href);
-          if (typeof produceCiDependencyEvidence !== 'function') throw new Error('protected base has no qualified dependency producer; evidence stays unavailable');
-          const head = execFileSync('git', ['rev-parse', '--verify', 'HEAD^{commit}'], { encoding: 'utf8' }).trim();
-          const produced = await produceCiDependencyEvidence({ actions: process.env.GITHUB_ACTIONS === 'true',
-            repository: process.env.GITHUB_REPOSITORY, head, base, producerSha: base, producerJob: 'commitlint',
-            runId: process.env.GITHUB_RUN_ID, attempt: process.env.GITHUB_RUN_ATTEMPT, nowMs: Date.now(), checkout: process.cwd() });
-          const path = join(directory, 'evidence.json');
-          writeFileSync(path, produced.bytes, { flag: 'wx', mode: 0o400 });
-          appendFileSync(process.env.GITHUB_OUTPUT, `digest=${produced.digest}\nproducer_sha=${produced.producerSha}\nartifact_path=${path}\n`);
-          appendFileSync(process.env.GITHUB_ENV, `RMD_CI_DEPENDENCY_EVIDENCE=${path}\nRMD_CI_DEPENDENCY_DIGEST=${produced.digest}\nRMD_CI_DEPENDENCY_PRODUCER_SHA=${produced.producerSha}\n`);
-          NODE
-          PRODUCER
-          then
-            echo "Bounded dependency observation sealed."
-          else
-            echo "::warning::Dependency producer unavailable; machine-filing lint remains UNKNOWN."
-            echo "RMD_CI_DEPENDENCY_EVIDENCE=$RUNNER_TEMP/ci-dependency-evidence/unavailable.json" >> "$GITHUB_ENV"
-          fi
+        run: *observe_dependencies
 
       - name: Determine this diff's fast-lane class (shared by every path-scoped gate below — see each original job's own comment, compacted to docs/forensics/ci-yml.md, for why each is scoped the way it is)
         id: classify
@@ -1388,14 +1422,6 @@ jobs:
       - name: Install (clean, from lockfile)
         id: install
         run: npm ci
-
-      - name: Share this run's bounded dependency observation
-        if: ${{ steps.dependency-evidence.outputs.digest != '' }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: ci-dependency-evidence-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ steps.dependency-evidence.outputs.artifact_path }}
-          if-no-files-found: error
 
       - name: rule-checks population (tree-derived census and ratchet suites, without coverage)
         id: rule-checks
@@ -1769,6 +1795,9 @@ jobs:
       floor_reason: ${{ steps.floor-finish.outputs.reason }}
       floor_pin_digest: ${{ steps.floor-select.outputs.pin_digest }}
       floor_artifact: coverage-floor-pin-${{ github.run_attempt }}
+      refresh_decision: ${{ steps.refresh.outputs.decision }}
+      refresh_previous: ${{ steps.refresh.outputs.previous }}
+      refresh_main_to: ${{ steps.refresh.outputs.main_to }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -1895,6 +1924,23 @@ jobs:
           ARTIFACT_ID="${EXISTING_ID:-$PUBLISHED_ID}"
           [[ "$ARTIFACT_ID" =~ ^[0-9]+$ ]] || { echo "::error::coverage-ledger: selected ledger was not published"; exit 1; }
           echo "artifact_id=${ARTIFACT_ID}" >> "$GITHUB_OUTPUT"
+
+      - name: Decide whether this head only merged main into a green head (W1-T17961)
+        id: refresh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          # Decided once, before any shard starts, so every shard acts on one answer. Every doubt is `full`.
+          # BACKSTOP: 20s against about 3s measured, so a slow read costs a full run and never this job's 1m ceiling.
+          if [ "${GITHUB_EVENT_NAME}" = "pull_request" ]; then
+            timeout 20s node scripts/refresh-short-run.mjs decide --github-output "$GITHUB_OUTPUT" || {
+              echo "decision=full" >> "$GITHUB_OUTPUT"
+              echo "W1-T17961: the refresh check failed or passed its 20s bound; every shard runs in full."
+            }
+          else
+            echo "decision=full" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Select one coverage floor before any shard can narrow
         id: floor-select
@@ -2082,13 +2128,13 @@ jobs:
     # step below is a separate, diff-scoped check on the SAME job — sharing this job's
     # always-registers shape rather than adding a required context that could go absent — and
     # fails when the diff adds a source line lcov marks instrumented but never hit.
-    name: coverage-shard (${{ matrix.shard }}/16)
+    name: coverage-shard (${{ matrix.shard }}/24)
     runs-on: ubuntu-26.04
     needs: [coverage-ledger]
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24]
     # W1-T1033: deliberately no `if:` here, at job or step level — test/diff-coverage.test.ts asserts
     # this job body carries none at all (the #729 discipline), so the job still registers on the push
     # trigger. Its collection step opens with a plain shell guard instead, and the staging step
@@ -2339,6 +2385,7 @@ jobs:
           FLOOR_REASON: ${{ needs.coverage-ledger.outputs.floor_reason }}
           FLOOR_ARTIFACT: ${{ needs.coverage-ledger.outputs.floor_artifact }}
           FLOOR_PIN_DIGEST: ${{ needs.coverage-ledger.outputs.floor_pin_digest }}
+          REFRESH_DECISION: ${{ needs.coverage-ledger.outputs.refresh_decision }}
         run: |
           # W1-T4406: `merge_group` widens this guard alongside `pull_request` — never replaces it;
           # every pull_request behavior below is untouched. The merge queue's own commit is the
@@ -2392,9 +2439,11 @@ jobs:
             cp coverage-floor-pin/pin.json coverage-floor-pin.json
             rm -rf coverage-floor-pin
           fi
-          if [ "${GITHUB_EVENT_NAME}" = "pull_request" ] && [ "${RMD_AFFECTED_SUITE_LIVE:-0}" = "1" ] && [ "${FLOOR_DECISION:-full}" != "narrow" ]; then
+          if [ "${GITHUB_EVENT_NAME}" = "pull_request" ] && [ "${RMD_AFFECTED_SUITE_LIVE:-0}" = "1" ] && [ "${FLOOR_DECISION:-full}" != "narrow" ] && [ "${REFRESH_DECISION:-full}" != "narrow" ]; then
             echo "W1-T5892: global full — ${FLOOR_REASON:-coverage floor admission is unavailable}; this shard runs in full."
-          elif [ "${GITHUB_EVENT_NAME}" = "pull_request" ] && [ "${RMD_AFFECTED_SUITE_LIVE:-0}" = "1" ]; then
+          elif [ "${GITHUB_EVENT_NAME}" = "pull_request" ] && { [ "${RMD_AFFECTED_SUITE_LIVE:-0}" = "1" ] || [ "${REFRESH_DECISION:-full}" = "narrow" ]; }; then
+            # W1-T17961: the second arm needs no flag and no floor pin. Craig approved it on 2026-12-22 for a green pull
+            # request that only merged main, and for nothing else; the previous head's full gates are its floor.
             git diff -U0 HEAD^1...HEAD > "${RUNNER_TEMP}/affected.diff" 2>/dev/null || : > "${RUNNER_TEMP}/affected.diff"
             node --import tsx -e '
               import { readFileSync, writeFileSync } from "node:fs";
@@ -2412,7 +2461,7 @@ jobs:
               console.log("W1-T5705: live coverage selection -> " + (narrow.length === 0 ? "FULL: " + (sel.reasons[0] ?? "no narrow set") : narrow.length + " narrow suite(s)"));
             ' changed-files.txt "${RUNNER_TEMP}/affected.diff" coverage-narrow-suites.txt || echo "full" > coverage-narrow-suites.txt
             if [ "$(head -n 1 coverage-narrow-suites.txt 2>/dev/null || true)" != "full" ] \
-              && node scripts/test-tier-manifest.mjs --select-candidates coverage-narrow-suites.txt --shard ${{ matrix.shard }}/16 --base HEAD^1 \
+              && node scripts/test-tier-manifest.mjs --select-candidates coverage-narrow-suites.txt --shard ${{ matrix.shard }}/24 --base HEAD^1 \
                 > coverage-test-files.txt 2> coverage-shard-selection.log && grep -q . coverage-test-files.txt; then
               SELECTION="narrow"
             else
@@ -2421,11 +2470,12 @@ jobs:
             fi
           fi
           echo "$SELECTION" > coverage-selection.txt
+          if [ "$SELECTION" = "narrow" ] && [ "${REFRESH_DECISION:-full}" = "narrow" ]; then echo "refresh" > coverage-selection.txt; fi
           # W1-T5891: the selector-shadow gardener reads job logs, not the staged marker; a narrowed
           # run is recorded but is never evidence about the selector's misses.
           echo "COVERAGE-SELECTION: ${SELECTION}"
           # W1-T5923: weigh the split on this lane's own instrumented durations.
-          if [ "$SELECTION" = "all" ] && ! node scripts/test-tier-manifest.mjs --select-all --shard ${{ matrix.shard }}/16 --base HEAD^1 \
+          if [ "$SELECTION" = "all" ] && ! node scripts/test-tier-manifest.mjs --select-all --shard ${{ matrix.shard }}/24 --base HEAD^1 \
             --instrumented-manifest scripts/test-tier-coverage-manifest.json --snapshot coverage/ledger-snapshot.manifest \
             --workers 3 --selection-output coverage/selected-files.json --resolved-ledger coverage/ledger-choice.json \
             > coverage-test-files.txt 2> coverage-shard-selection.log; then
@@ -2507,6 +2557,7 @@ jobs:
           printf '%s\n' "$(cat coverage-selection.txt 2>/dev/null || echo all)" > coverage-artifact/selection
           if [ -s coverage/selected-files.json ]; then cp coverage/selected-files.json coverage-artifact/selected-files.json; fi
           if [ -s coverage-floor-pin.json ]; then cp coverage-floor-pin.json coverage-artifact/floor-pin.json; fi
+          if [ -s coverage-test-files.txt ]; then cp coverage-test-files.txt coverage-artifact/ran-files.txt; fi
           if [ -s coverage/lcov.info ]; then
             # W1-T5923: source-map every process report HERE, in parallel (~70% of the serial merge);
             # the aggregator replays the recorded line state and range merge in order, byte-identically.
@@ -2773,7 +2824,7 @@ jobs:
             exit 0
           fi
           EXPECTED=""
-          for SHARD in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16; do
+          for SHARD in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24; do
             CLASS_FILE="coverage-shards/coverage-shard-${SHARD}/class"
             if [ ! -s "$CLASS_FILE" ]; then
               echo "coverage-ratchet: expected coverage-shard-${SHARD} artifact metadata; refusing a missing or partial artifact."
@@ -2798,13 +2849,13 @@ jobs:
             fi
           done
           SELECTIONS=()
-          for SHARD in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16; do
+          for SHARD in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24; do
             if [ -s "coverage-shards/coverage-shard-${SHARD}/selected-files.json" ]; then SELECTIONS+=("coverage-shards/coverage-shard-${SHARD}/selected-files.json"); fi
           done
-          if [ "${#SELECTIONS[@]}" -eq 16 ]; then
+          if [ "${#SELECTIONS[@]}" -eq 24 ]; then
             node scripts/test-tier-manifest.mjs --check-partition "${SELECTIONS[@]}" --resolved-digest '${{ needs.coverage-ledger.outputs.digest }}'
           else
-            echo "W1-T4071: ${#SELECTIONS[@]} of 16 shards recorded a full split; no partition (every file once, one ledger) to check."
+            echo "W1-T4071: ${#SELECTIONS[@]} of 24 shards recorded a full split; no partition (every file once, one ledger) to check."
           fi
           EVENT="${EXPECTED%%:*}"
           CLASS="${EXPECTED#*:}"
@@ -2819,7 +2870,7 @@ jobs:
             echo "W1-T2428 fast-lane: class=${CLASS} — no coverage shards were collected."
             exit 0
           fi
-          for SHARD in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16; do
+          for SHARD in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24; do
             RAW_DIR="coverage-shards/coverage-shard-${SHARD}/raw"
             if [ ! -s "coverage-shards/coverage-shard-${SHARD}/lcov.info" ]; then
               echo "coverage-ratchet: shard ${SHARD} is missing its independently generated lcov line evidence."
@@ -2832,7 +2883,7 @@ jobs:
           done
           mkdir -p coverage
           node --expose-internals scripts/coverage-merge-ratchet.mjs --output coverage/lcov.info \
-            --shard-count 16 \
+            --shard-count 24 \
             --line-lcov coverage-shards/coverage-shard-1/lcov.info \
             --line-lcov coverage-shards/coverage-shard-2/lcov.info \
             --line-lcov coverage-shards/coverage-shard-3/lcov.info \
@@ -2849,6 +2900,14 @@ jobs:
             --line-lcov coverage-shards/coverage-shard-14/lcov.info \
             --line-lcov coverage-shards/coverage-shard-15/lcov.info \
             --line-lcov coverage-shards/coverage-shard-16/lcov.info \
+            --line-lcov coverage-shards/coverage-shard-17/lcov.info \
+            --line-lcov coverage-shards/coverage-shard-18/lcov.info \
+            --line-lcov coverage-shards/coverage-shard-19/lcov.info \
+            --line-lcov coverage-shards/coverage-shard-20/lcov.info \
+            --line-lcov coverage-shards/coverage-shard-21/lcov.info \
+            --line-lcov coverage-shards/coverage-shard-22/lcov.info \
+            --line-lcov coverage-shards/coverage-shard-23/lcov.info \
+            --line-lcov coverage-shards/coverage-shard-24/lcov.info \
             coverage-shards/coverage-shard-1/raw coverage-shards/coverage-shard-2/raw \
             coverage-shards/coverage-shard-3/raw coverage-shards/coverage-shard-4/raw \
             coverage-shards/coverage-shard-5/raw coverage-shards/coverage-shard-6/raw \
@@ -2856,7 +2915,11 @@ jobs:
             coverage-shards/coverage-shard-9/raw coverage-shards/coverage-shard-10/raw \
             coverage-shards/coverage-shard-11/raw coverage-shards/coverage-shard-12/raw \
             coverage-shards/coverage-shard-13/raw coverage-shards/coverage-shard-14/raw \
-            coverage-shards/coverage-shard-15/raw coverage-shards/coverage-shard-16/raw
+            coverage-shards/coverage-shard-15/raw coverage-shards/coverage-shard-16/raw \
+            coverage-shards/coverage-shard-17/raw coverage-shards/coverage-shard-18/raw \
+            coverage-shards/coverage-shard-19/raw coverage-shards/coverage-shard-20/raw \
+            coverage-shards/coverage-shard-21/raw coverage-shards/coverage-shard-22/raw \
+            coverage-shards/coverage-shard-23/raw coverage-shards/coverage-shard-24/raw
       # INVARIANT (2026-08-13): Diff coverage runs BEFORE the aggregate ratchet. No step in this job
       # carries an `if:`, so a failing step skips every step after it — measured, in five of six
       # recent failing runs the ratchet concluded `failure` and `Diff coverage` was `skipped`, so the
@@ -2882,6 +2945,8 @@ jobs:
       - name: Diff coverage (blocks a PR that adds untested source lines, even when the aggregate floor below stays green)
         env:
           RMD_CI_REPORT: "1"
+          REFRESH_DECISION: ${{ needs.coverage-ledger.outputs.refresh_decision }}
+          REFRESH_PREVIOUS: ${{ needs.coverage-ledger.outputs.refresh_previous }}
         run: |
           # W1-T4406: merge_group widens this guard alongside pull_request (never replaces it).
           [ "${GITHUB_EVENT_NAME}" = "pull_request" ] || [ "${GITHUB_EVENT_NAME}" = "merge_group" ] || { echo "W1-T1033: coverage-ratchet only runs its real work on pull_request/merge_group; skipping on a ${GITHUB_EVENT_NAME} event (no pr.diff was computed above)."; exit 0; }
@@ -2890,6 +2955,14 @@ jobs:
             case "$CLASS" in PLAN_ONLY|DOCS_ONLY) WHY="no src/**/test/** path" ;; *) WHY="no src/** path" ;; esac
             echo "W1-T2428 fast-lane: class=${CLASS} — skipping Diff coverage (no pr.diff was computed above; ${WHY} in this diff to check)."
             echo "- W1-T2428 fast-lane: class=${CLASS} — skipped **Diff coverage** (${WHY} in this diff)" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          if grep -qsx refresh coverage-shards/coverage-shard-*/selection; then
+            [ "${REFRESH_DECISION:-full}" = "narrow" ] || { echo "::error::W1-T17961: a shard ran the short refresh selection without the run's decision"; exit 1; }
+            # A clean merge cannot change an added line, and this gate passed on the previous head. A test left out here
+            # would read as an uncovered line, so the short run reports what it sees and does not judge it.
+            RMD_CI_REPORT= node scripts/diff-coverage.mjs --lcov coverage/lcov.info --diff pr.diff || echo "W1-T17961: lines named above were not reached by the short selection."
+            echo "- W1-T17961: this head only merged main into ${REFRESH_PREVIOUS}, where **Diff coverage** passed on the same added lines; that result stands." >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
           node scripts/diff-coverage.mjs --lcov coverage/lcov.info --diff pr.diff
@@ -2901,6 +2974,11 @@ jobs:
           FLOOR_DECISION: ${{ needs.coverage-ledger.outputs.floor_decision }}
           FLOOR_ARTIFACT: ${{ needs.coverage-ledger.outputs.floor_artifact }}
           FLOOR_PIN_DIGEST: ${{ needs.coverage-ledger.outputs.floor_pin_digest }}
+          REFRESH_DECISION: ${{ needs.coverage-ledger.outputs.refresh_decision }}
+          REFRESH_PREVIOUS: ${{ needs.coverage-ledger.outputs.refresh_previous }}
+          REFRESH_MAIN_TO: ${{ needs.coverage-ledger.outputs.refresh_main_to }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           # W1-T4406: merge_group widens this guard alongside pull_request (never replaces it).
           [ "${GITHUB_EVENT_NAME}" = "pull_request" ] || [ "${GITHUB_EVENT_NAME}" = "merge_group" ] || { echo "W1-T1033: coverage-ratchet only runs its real work on pull_request/merge_group; skipping on a ${GITHUB_EVENT_NAME} event (no coverage/lcov.info was collected above)."; exit 0; }
@@ -2908,6 +2986,15 @@ jobs:
           if [ "$CLASS" != "SOURCE" ]; then
             echo "W1-T2428 fast-lane: class=${CLASS} — skipping Coverage ratchet (no coverage/lcov.info was collected above; no src/** path in this diff can move the aggregate)."
             echo "- W1-T2428 fast-lane: class=${CLASS} — skipped **Coverage ratchet** (no src/** path in this diff)" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          if grep -qsx refresh coverage-shards/coverage-shard-*/selection; then
+            [ "${REFRESH_DECISION:-full}" = "narrow" ] || { echo "::error::W1-T17961: a shard ran the short refresh selection without the run's decision"; exit 1; }
+            # What this run left out is written down before it may pass, so a later failure on main can be matched to it.
+            node scripts/refresh-short-run.mjs record --shards coverage-shards --out refresh-short-run/record.json || exit 1
+            # A partial report is no measurement of the repository: later readers of coverage/lcov.info find none.
+            mv coverage/lcov.info coverage/short-refresh.lcov.info
+            echo "- W1-T17961: **Coverage ratchet** passed on ${REFRESH_PREVIOUS}; coverage-nightly measures main in full every night." >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
           if grep -qsx narrow coverage-shards/coverage-shard-*/selection; then
@@ -2949,6 +3036,13 @@ jobs:
             --file src/lib/model-canary-pilot-execution.ts \
             --file src/lib/worker-provider.ts \
             --file src/lib/worker.ts
+      - name: Upload the short refresh run's record (W1-T17961 — read by the selector-shadow gardener)
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: refresh-short-run
+          path: refresh-short-run
+          retention-days: 14
+          if-no-files-found: ignore
       - name: Upload merged coverage artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

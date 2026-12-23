@@ -253,6 +253,9 @@ function compileTypes(args: string[]) {
   });
 }
 
+// The exit code for a type error under --noEmit. TypeScript 7.0 exited 1; 7.1 exits 2.
+const TYPE_ERROR_EXIT = 2;
+
 // Check the real exported signatures, without making unrelated implementation diagnostics fail
 // this contract. The repository's separate typecheck still checks those implementation bodies.
 async function checkPrerequisiteTypes(root: string, entry: string) {
@@ -297,7 +300,7 @@ test("W1-T7410 pins the cause of the intermittent failure", async () => {
       'const view: { readPaced: true } | (() => void) = () => {};\nview.readPaced;\n');
     const poisoned = compileTypes(["--noEmit", entry]);
     assert.ifError(poisoned.error);
-    assert.equal(poisoned.status, 1, poisoned.stdout + poisoned.stderr);
+    assert.equal(poisoned.status, TYPE_ERROR_EXIT, poisoned.stdout + poisoned.stderr);
     assert.match(poisoned.stdout + poisoned.stderr, /TS2339.*readPaced/);
 
     const isolated = await checkPrerequisiteTypes(dir, entry);
@@ -308,7 +311,7 @@ test("W1-T7410 pins the cause of the intermittent failure", async () => {
       writeFileSync(entry, source.replace(`${required}:`, `${required}?:`));
       const relaxed = await checkPrerequisiteTypes(dir, entry);
       assert.ifError(relaxed.error);
-      assert.equal(relaxed.status, 1, relaxed.stdout + relaxed.stderr);
+      assert.equal(relaxed.status, TYPE_ERROR_EXIT, relaxed.stdout + relaxed.stderr);
       assert.match(relaxed.stdout + relaxed.stderr, /TS2578.*Unused '@ts-expect-error'/);
     }
   });

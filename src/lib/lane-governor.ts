@@ -729,6 +729,26 @@ export function refreshSharedHostMemory(nowMs: number, reader = sharedHostMemory
   return sharedHostMemory(nowMs);
 }
 
+/**
+ * W1-T17817 — host memory read again for one decision that an older snapshot would lower: published, and re-pinned into the
+ * pass, so the build lane and the re-review yield read what the review width was decided on. Undefined, with the old
+ * snapshot left as it was, when there is no reader or the new read fails.
+ */
+export function rereadSharedHostMemory(nowMs: number, pass?: SharedHostMemoryPass): SharedHostMemory | undefined {
+  const reader = pass?.reader ?? sharedHostMemoryReader;
+  if (reader === undefined) return undefined;
+  let reading: LaneMemoryReading;
+  try { reading = reader(); }
+  catch (error) {
+    void error; // Reason: a failed read says nothing about the host, so the decision keeps the snapshot it had.
+    return undefined;
+  }
+  if (reading.hostBaseAvailableMib === null || !Number.isFinite(reading.hostBaseAvailableMib)) return undefined;
+  publishSharedHostMemory(reading, nowMs);
+  if (pass !== undefined) repinSharedHostMemoryPass(pass, nowMs);
+  return sharedHostMemory(nowMs);
+}
+
 /** W1-T17054 — the runnable build the host memory arm is holding: when that hold began, and when the reading that last
  *  refused it was taken. Both are this process's clock, the one ledger rows are stamped with. */
 let buildHeldForHostMemory: { sinceMs: number; readAtMs: number } | undefined;

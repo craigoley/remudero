@@ -61,8 +61,8 @@ test("isolationProbeSpawnArgs: restricts the tool set to Bash ONLY — no Write/
 
 test("isolationProbePrompt: instructs Bash-only commands and explicitly forbids writing", () => {
   const p = isolationProbePrompt();
-  assert.match(p, /alias \| wc -l/);
-  assert.match(p, /declare -F \| awk/); // functions counted via awk (not the CC-wrapped grep)
+  assert.match(p, /compgen -a \| wc -l/);
+  assert.match(p, /compgen -A function \| awk/); // functions counted via awk (not the CC-wrapped grep)
   assert.match(p, /READ-ONLY/i);
   assert.match(p, /no write tool available/i);
 });
@@ -73,7 +73,7 @@ test("isolationProbePrompt: EXCLUDES Claude Code's own find/grep/rg tool wrapper
   for (const w of CLAUDE_CODE_TOOL_WRAPPERS) {
     assert.ok(p.includes(w), `the prompt's exclusion filter must name the Claude Code wrapper '${w}'`);
   }
-  assert.match(p, /\$NF !~/); // awk excludes functions whose name matches a wrapper
+  assert.match(p, /\$0 !~/); // awk excludes functions whose name matches a wrapper
   // The wrappers are exactly find/grep/rg/pkill — a tight, explicit list (fail-closed on any other name).
   // pkill added CLI >= 2.1.214 (2026-07-18 auto-update; live fixture W3-T1a [pkill]).
   assert.deepEqual([...CLAUDE_CODE_TOOL_WRAPPERS], ["find", "grep", "rg", "pkill"]);
@@ -167,7 +167,7 @@ test("isolationProbePrompt: also requests the alias_names / function_names lines
   assert.match(p, /alias_names:/);
   assert.match(p, /function_names:/);
   // Command 4 lists function NAMES under the SAME find/grep/rg exclusion as the count.
-  assert.match(p, /printf "%s ", \$NF/);
+  assert.match(p, /compgen -A function \| awk '[^']*printf "%s ", \$0/);
   for (const w of CLAUDE_CODE_TOOL_WRAPPERS) assert.ok(p.includes(w));
 });
 

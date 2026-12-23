@@ -33,16 +33,17 @@ test("the agent-wait collection measures the heap around one collection", async 
   const used = [300, 120];
   let collected = 0;
   const clock = [10, 55];
+  const rss = [700, 400];
   const heap = await collectAtAgentWait({
     heap: () => ({ used_heap_size: used.shift() ?? 0, total_heap_size: 200 }),
     collect: async () => { collected += 1; },
     clock: () => clock.shift() ?? 0,
-    rss: () => 400,
+    rss: () => rss.shift() ?? 0,
     maxRssBytes: () => 900,
   });
   assert.equal(collected, 1);
   assert.deepEqual(heap, {
-    heap_used_before_bytes: 300, heap_used_after_bytes: 120, heap_total_after_bytes: 200, rss_after_bytes: 400, max_rss_bytes: 900, collect_ms: 45,
+    heap_used_before_bytes: 300, heap_used_after_bytes: 120, heap_total_after_bytes: 200, rss_before_bytes: 700, rss_after_bytes: 400, max_rss_bytes: 900, collect_ms: 45,
   });
   await assert.rejects(collectAtAgentWait({ collect: () => Promise.reject(new Error("no measure")) }), /no measure/);
 });

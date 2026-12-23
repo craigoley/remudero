@@ -37,6 +37,8 @@ import { PROOF_ENV_ALLOWLIST, PROOF_SANDBOX_BINARY, parseWhitelistedProof, proof
 import type { AcceptanceCriterion } from "./plan.js";
 import type { AsyncOpenPullRequestProofRunner } from "./pr-open.js";
 import { redactProofOutput } from "./proofExecutor.js";
+import { neutralizeFenceMarkers } from "./fix-fence.js";
+import { envelope } from "./untrusted-envelope.js";
 import { TEST_SLOT_DIR_ENV, TEST_SLOTS_ENV } from "./test-slot.js";
 import { RMD_TMP_PREFIX } from "./tmp.js";
 import { parseGateSandboxMeasurement, type GateSandboxMeasurement } from "./gate-sandbox-metrics.js";
@@ -139,6 +141,8 @@ export type PreopenGateResult = (
   | ({ kind: "unmeasured"; reason: string; durationMs: number; deadlineEnforcedBy?: GateDeadlineEnforcer; containment?: GateContainmentMode } & GateStepDetail)
   | { kind: "skipped"; reason: "gate-unhealthy"; durationMs: number }
 ) & { sandboxMetrics?: GateSandboxMeasurement; containment?: GateContainmentMode; backstopMs?: number; backstopBasis?: PreopenGateHealth["backstopBasis"]; canary?: boolean; light?: LightGateShadow; gateMode?: "light";
+  /** W1-T17901: what the gate was in and what it waited for, from its step log. */
+  progress?: GateProgress;
   /** W1-T11257: the shadow producer audit of a measured tree; it never changes the kind or the steps. */
   producerAudit?: ProducerAudit };
 
@@ -178,9 +182,27 @@ export type GateSummary = ({ failedSteps: string[]; failedDetail?: Record<string
 /** PRIMARY CONTROL: bound one step's retained detail on a gate row (W1-T10920) — its last lines, never its first. */
 export const GATE_DETAIL_MAX_BYTES = 2048;
 
-/** The last whole lines of `detail` that fit {@link GATE_DETAIL_MAX_BYTES}; one over-long line is cut from its end. */
+/**
+ * W1-T17726: `lines` without the plan lint's advisory warnings, when the lint also printed a blocking line. The lint prints a
+ * task's `✗` block first and its `  ⚠` warnings after it, so a tail kept the warnings and lost the reason. A warning can span
+ * several lines, so each one is dropped up to the next `✗` line. Output with no `✗` line is returned as it is.
+ */
+function withoutLintAdvisories(lines: string[]): string[] {
+  if (!lines.some((line) => line.startsWith("✗ "))) return lines;
+  let advisory = false;
+  return lines.filter((line) => {
+    if (line.startsWith("✗ ")) advisory = false;
+    else if (line.startsWith("  ⚠ ")) advisory = true;
+    return !advisory;
+  });
+}
+
+/**
+ * The last whole lines of `detail` that fit {@link GATE_DETAIL_MAX_BYTES}, a refusing plan lint's warnings left out first
+ * ({@link withoutLintAdvisories}); one over-long line is cut from its end.
+ */
 export function gateDetailTail(detail: string): string {
-  const lines = detail.trimEnd().split("\n");
+  const lines = withoutLintAdvisories(detail.trimEnd().split("\n"));
   const kept: string[] = [];
   let bytes = 0;
   for (let i = lines.length - 1; i >= 0; i--) {
@@ -200,18 +222,21 @@ const TS_DIAGNOSTIC = /\berror TS\d+:/;
 /** The step producers' own did-not-run markers (commit-message.ts typecheckStep / spawnFailureDetail, ci-parity's NOT_RUN). */
 // runPreflightFast prefixes spawnFailureDetail with the step and command; script names can contain colons too.
 const DID_NOT_RUN = /^[^\n]+: (?:NOT_RUN\b|SPAWN FAILURE — [^\n]+; the check did NOT run, so this is not a result about the code(?:\n|$))/;
+/** scripts/claims-check.mjs's own line: claims ran out of time and none failed (W1-T17894). It never prints it beside a failure. */
+const CLAIMS_NOT_RUN = /^claims-check: NOT_RUN -- /m;
 const SANDBOX_START = /^bwrap: /m;
 const SANDBOX_ERRNO = /\b(?:EPERM|EACCES|EROFS|ENOENT)\b/;
 const SANDBOX_PATH = /(?:^|\/)(?:node_modules|\.cache|cache|\.swc|\.npm)(?:\/|$)/;
 
 /**
- * W1-T10920 — a failed step its sandbox broke, not the build: a did-not-run marker on its first line, a bwrap error, or a
+ * W1-T10920 — a failed step its sandbox broke, not the build: a did-not-run marker on its first line, a claims check that
+ * only ran out of time, a bwrap error, or a
  * path-qualified sandbox errno with no compiler diagnostic. The worker is never handed such a step to fix: it cannot, and since
  * 2026-10-19 every gate's typecheck failed this way while the worker's own `tsc` and CI's passed.
  */
 export function gateStepIsEnvironment(detail: string): boolean {
   if (TS_DIAGNOSTIC.test(detail)) return false;
-  if (DID_NOT_RUN.test(detail) || SANDBOX_START.test(detail)) return true;
+  if (DID_NOT_RUN.test(detail) || CLAIMS_NOT_RUN.test(detail) || SANDBOX_START.test(detail)) return true;
   return detail.split("\n").some((line) => {
     const paths = line.match(/(?:\/|(?:\.\/)?node_modules\/)[^\s'"`,;:)\]}]+/g) ?? [];
     const sandboxPath = paths.some((path) => within(path, HARNESS_ROOT.replace(/\/$/, "")) || within(path, "/tmp") || SANDBOX_PATH.test(path));
@@ -226,6 +251,8 @@ export interface PreopenGateOptions {
   runGate?: (cwd: string) => Promise<GateRun>;
   readFile?: (path: string) => string;
   clock?: Clock;
+  /** Ends the fast gate early, which then reads unmeasured. Only the default `runGate` honours it. */
+  signal?: AbortSignal;
   /** W1-T8778: where `child_entry.spawned` goes. Default: the host ledger, best effort. Only the default `runGate` writes it. */
   log?: GateLog;
   /** W1-T9619: the default runner's sandbox; default {@link defaultGateContainment}. */
@@ -512,6 +539,8 @@ export interface RunGateDeadline {
   timeoutBin?: string | null;
   /** Where the absolute deadline is read from; default the system clock. */
   clock?: Clock;
+  /** Ends the gate early: its whole process group is stopped, and the run settles once the group has left. */
+  signal?: AbortSignal;
 }
 
 export interface RunGateContainment {
@@ -564,6 +593,44 @@ export function readPreflightStepLog(
     }
   }
   return records;
+}
+
+/** W1-T17901: how long a gate waited for host memory, and, when it was cut off, what it was in and what it waited for. */
+export interface GateProgress {
+  memoryWaitedMs: number;
+  /** The units begun and not ended, outermost first; absent once every one ended. */
+  runningUnits?: string[];
+  /** The wait still open when the gate ended. */
+  waitingFor?: Record<string, unknown> & { for_ms: number };
+}
+
+/** What a step log says a gate was doing when it ended at `endedAt`; an unreadable log says nothing. */
+export function gateProgress(log: PreflightStepRecord[] | { unreadable: string }, endedAt: number): GateProgress | undefined {
+  if (!Array.isArray(log)) return undefined;
+  const running: string[] = [];
+  let memoryWaitedMs = 0;
+  let open: { at: number; wait: Record<string, unknown> } | undefined;
+  for (const record of log) {
+    if (typeof record.started === "string") running.push(record.started);
+    const ended = typeof record.ended === "string" ? running.lastIndexOf(record.ended) : -1;
+    if (ended >= 0) running.splice(ended, 1);
+    if (record.memory_wait === undefined || typeof record.at !== "number") continue;
+    if (open !== undefined) memoryWaitedMs += Math.max(0, record.at - open.at);
+    open = record.memory_wait !== null && typeof record.memory_wait === "object"
+      ? { at: record.at, wait: record.memory_wait as Record<string, unknown> } : undefined;
+  }
+  const waitingFor = open === undefined ? undefined : { ...open.wait, for_ms: Math.max(0, endedAt - open.at) };
+  return { memoryWaitedMs: memoryWaitedMs + (waitingFor?.for_ms ?? 0), ...(running.length > 0 ? { runningUnits: running } : {}), ...(waitingFor ? { waitingFor } : {}) };
+}
+
+/** W1-T17901: the progress fields on the `implement.preopen_gate` row. They decide nothing. */
+function gateProgressLedgerFields(progress: GateProgress | undefined): Record<string, unknown> {
+  if (progress === undefined) return {};
+  return {
+    memory_waited_ms: progress.memoryWaitedMs,
+    ...(progress.runningUnits ? { ended_in: progress.runningUnits } : {}),
+    ...(progress.waitingFor ? { ended_waiting_for_memory: progress.waitingFor } : {}),
+  };
 }
 
 /**
@@ -652,6 +719,9 @@ export function lightGateLedgerFields(light: LightGateShadow | undefined): Recor
   };
 }
 
+/** The unmeasured reason of a gate its caller stopped. */
+export const GATE_STOPPED_EARLY = "the fast gate was stopped before it finished";
+
 /**
  * `harnessRmd` given means the caller chose the launcher (tests): it is run as given and no bundle is considered.
  *
@@ -686,10 +756,12 @@ export function defaultRunGate(
         deadline_enforced_by: armedEnforcers(timeoutBin), launcher: "harness", containment: "sandboxed", env_allowlist: PREOPEN_GATE_ENV_ALLOWLIST_NAME,
       }, extraArgs)
       : preopenGateCommand(cwd, harnessRmd, extraArgs);
+    // A stop is a SIGTERM to the deadline runner, which ends the gate's whole process group before it exits.
     return execFileRouted(process.execPath, deadlineRunnerArgs(sandbox.file, [...sandbox.argv, file, ...args], deadlineAt, timeoutBin),
-      { cwd, env, encoding: "utf8", timeout: backstopMs + 2 * GATE_KILL_GRACE_MS, maxBuffer: 64 * 1024 * 1024 }).then(
+      { cwd, env, encoding: "utf8", timeout: backstopMs + 2 * GATE_KILL_GRACE_MS, maxBuffer: 64 * 1024 * 1024, stop: deadline.signal }).then(
       () => classifyGateExit(null, ""),
-      (error: Error & { code?: unknown; killed?: boolean; stderr?: unknown }) => classifyGateExit(error, String(error.stderr ?? "")),
+      (error: Error & { code?: unknown; killed?: boolean; stderr?: unknown }) => deadline.signal?.aborted
+        ? { exitCode: null, error: GATE_STOPPED_EARLY } : classifyGateExit(error, String(error.stderr ?? "")),
     ).then((exited) => {
       const read = readGateSummary(summaryFile, startedAt, containment.readFile);
       const summary = exited.exitCode === 1 && exited.error === undefined ? read : undefined;
@@ -796,15 +868,17 @@ export async function runPreopenGate(worktreePath: string, deps: PreopenGateOpti
 
 async function measurePreopenGate(worktreePath: string, deps: PreopenGateOptions, backstopMs: number, startedAt: number): Promise<PreopenGateResult> {
   const now = () => (deps.clock ?? systemClock).now();
-  const run = await (deps.runGate ?? ((cwd) => defaultRunGate(cwd, undefined, deps.log, { backstopMs, clock: deps.clock }, { contain: deps.contain, readFile: deps.readFile })))(worktreePath);
-  const classified = classifyGateRun(run, now() - startedAt);
+  const run = await (deps.runGate ?? ((cwd) => defaultRunGate(cwd, undefined, deps.log, { backstopMs, clock: deps.clock, signal: deps.signal }, { contain: deps.contain, readFile: deps.readFile })))(worktreePath);
+  const endedAt = now();
+  const classified = classifyGateRun(run, endedAt - startedAt);
   // W1-T11105: the light gate's shadow is judged against the fast gate alone, before procfs or the push gate add steps.
   const derived = run.stepLog === undefined ? undefined : deriveLightGate(run.stepLog, classified);
   // W1-T11818: when the child ran the light job set, that run is the gate and the step log decides whether it passed.
   const lightMode = run.gateMode === "light";
   const fast = lightMode ? lightGateVerdict(classified, derived) : classified;
   const light = lightMode ? lightModeShadow(derived) : derived;
-  const lightShadow = <R extends PreopenGateResult>(result: R): R => (light === undefined && !lightMode ? result : { ...result, ...(light === undefined ? {} : { light }), ...(lightMode ? { gateMode: "light" as const } : {}) });
+  const progress = run.stepLog === undefined ? undefined : gateProgress(run.stepLog, endedAt);
+  const lightShadow = <R extends PreopenGateResult>(result: R): R => (light === undefined && !lightMode && progress === undefined ? result : { ...result, ...(light === undefined ? {} : { light }), ...(lightMode ? { gateMode: "light" as const } : {}), ...(progress === undefined ? {} : { progress }) });
   if (fast.kind === "unmeasured") return lightShadow(fast);
   // W1-T11257: in shadow, recorded beside the gate's own verdict and never handed to the worker.
   const audited = await shadowProducerAudit(worktreePath, deps);
@@ -852,13 +926,13 @@ const FILED_PROOF_FAILED_EXIT = 1;
  * it); a pass or an inconclusive run adds nothing. A gate that measured nothing is returned as it was.
  */
 export function withFiledProofCheck(
-  baseGate: (worktreePath: string) => Promise<PreopenGateResult>,
+  baseGate: (worktreePath: string, signal?: AbortSignal) => Promise<PreopenGateResult>,
   criteria: readonly AcceptanceCriterion[],
   runProof: AsyncOpenPullRequestProofRunner,
   target?: SuiteRegistryTarget,
-): (worktreePath: string) => Promise<PreopenGateResult> {
-  return async (worktreePath) => {
-    const base = await baseGate(worktreePath);
+): (worktreePath: string, signal?: AbortSignal) => Promise<PreopenGateResult> {
+  return async (worktreePath, signal) => {
+    const base = await baseGate(worktreePath, signal);
     if (base.kind === "unmeasured" || base.kind === "skipped") return base;
     const misses: string[] = [];
     for (const criterion of criteria) {
@@ -915,6 +989,7 @@ export function preopenGateLedgerFields(result: PreopenGateResult): Record<strin
     ...containment,
     ...(result.sandboxMetrics ?? (result.containment === "sandboxed" ? { sandbox_unmeasured: "the child wrote no sandbox measurement" } : {})),
     ...lightGateLedgerFields(result.light),
+    ...gateProgressLedgerFields(result.progress),
     ...(result.gateMode === "light" ? { gate_mode: "light", light_skipped_jobs: [...LIGHT_GATE_SKIPPED_JOBS] } : {}),
     ...(result.producerAudit ? { producer_audit: producerAuditLedgerField(result.producerAudit) } : {}),
     ...(push ? {
@@ -927,11 +1002,15 @@ export function preopenGateLedgerFields(result: PreopenGateResult): Record<strin
   };
 }
 
-/** The continuation prompt that hands a worker the fast-gate steps its tree fails. */
-export function renderPreopenGatePrompt(failedSteps: readonly string[], harnessOwnsGit: boolean): string {
+/**
+ * The continuation prompt that hands a worker the fast-gate steps its tree fails, each with what it said (W1-T17726).
+ * `failedDetail` is already redacted and bounded ({@link readGateSummary}); it is tool output, so it is fenced as data. Only a
+ * step in `failedSteps` is printed: `failedDetail` also holds the steps the gate's own sandbox broke.
+ */
+export function renderPreopenGatePrompt(failedSteps: readonly string[], harnessOwnsGit: boolean, failedDetail: Readonly<Record<string, string>> = {}): string {
   return [
     "Before your pull request opens, the harness ran `rmd preflight --fast` on your tree and these steps FAILED:",
-    ...failedSteps.map((s) => `  - ${s}`),
+    ...failedSteps.flatMap((s) => [`  - ${s}`, ...(Object.hasOwn(failedDetail, s) ? [envelope(neutralizeFenceMarkers(failedDetail[s]), "ci-log")] : [])]),
     "",
     "Fix each one in your own change (never by lowering a baseline your change did not move), then re-run",
     "`rmd preflight --fast` until it passes.",

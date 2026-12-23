@@ -148,6 +148,24 @@ const SEED_ROWS: readonly SeedRow[] = [
     outcomes: ["running", "concluded", "underpowered"],
   },
   {
+    step: "model_trial.result",
+    meaning: "The daily result of a registered trial of one Claude model against another: per arm the assigned, settled, successful and pending tasks, refusals, served-model mismatches and cost, and the difference in success rate with bounds that hold at every daily check. stage is safety (an even split) or holdout (the candidate is the default and the baseline keeps a random share); default_arm is the model the capability should lead with. A decided result (concluded, stopped-harm or underpowered) is written again unchanged on later days, and a winner takes every later build and fix spawn the trial covers.",
+    writer: ["recordModelTrialResults"],
+    outcomes: ["running", "concluded", "stopped-harm", "underpowered"],
+  },
+  {
+    step: "model_trial.review_pair",
+    meaning: "paired: after a live review posted at a head, both models of a registered trial reviewed that head as shadows that published nothing; the row names the trial, the live verdict and its criteria, the order, and each model's verdict, criteria, cost and attempt id (a null verdict carries its reason). skipped: Claude's measured subscription headroom did not admit the reviews. unread: the registration or the ledger could not be read. The trial's daily result scores the paired rows once the pull request's later history is known.",
+    writer: ["pairTrialReviews", "reviewTrialHook"],
+    outcomes: ["paired", "skipped", "unread"],
+  },
+  {
+    step: "model_trial.build_pair",
+    meaning: "Both models of a registered trial built one newly dispatched task in sealed copies that are never pushed, reviewed or merged. The row names the trial, the task, the order, and per model the grade by the task's own proofs (pass, fail or unmeasurable, with its reason), the served model, cost and minutes. The trial's daily result scores the pairs; the task's normal build reads nothing from them.",
+    writer: ["runTrialBuildPair"],
+    outcomes: ["paired"],
+  },
+  {
     step: "routing.policy.estimate",
     meaning: "A daily estimate for one routed cell (capability, effort and task class) of how always-Claude, always-Codex and the logged policy would have done in each pipeline, from the probabilities the headroom auction and the fix learner logged. Hajek weights, a 0.05 trim, task-cluster bootstrap intervals and effective sample sizes; excluded rows are counted by reason. It reads concluded only past the experiments' decision rule and floor. One row per cell per day; nothing routes on it.",
     writer: ["recordRoutingPolicyEstimates"],
@@ -164,6 +182,12 @@ const SEED_ROWS: readonly SeedRow[] = [
     meaning: "The host janitor (deploy/rmd-host-cleanup.sh), in its six-hour or hourly pass, moved an inflight lock to inflight/reclaimed/ on the same test as recycle.inflight_reclaimed: written on this host, and its pid is dead or was used again. Locks of other hosts and of live processes stay.",
     writer: ["reclaim_host_inflight_locks"],
     outcomes: ["pid-dead", "pid-reused"],
+  },
+  {
+    step: "host_cleanup.disk_relief",
+    meaning: "A watched host disk was at least 80% used, so scripts/disk-relief.mjs ran each store's own cleanup on it until the disk was below 75% or the steps ended. The row gives what each step freed, for the Codex databases also the room left inside the files, any step that failed or folder it could not read, and whether every short disk was relieved.",
+    writer: ["scripts/disk-relief.mjs main"],
+    outcomes: ["relieved", "still-short"],
   },
   {
     step: "daemon.inflight_host_lock_silent",
@@ -767,8 +791,10 @@ const SEED_ROWS: readonly SeedRow[] = [
       "A new fix round (lane \"fix\") or build lane (lane \"build\") did not start, because the review width " +
       "was held by a shortage of host workers, CPU or memory (`width_reason`) and a green head had waited for review longer than one sweep cadence. " +
       "One row per held spell: `waiting_heads` names the heads that waited and `oldest_wait_ms` the longest wait. " +
-      "No running worker is stopped and the budget is unchanged; the held work starts once no such head waits.",
-    writer: ["decideReviewPrecedence"],
+      "No running worker is stopped and the budget is unchanged; the held work starts once no such head waits. " +
+      "`hold: \"review-room\"` marks a build that would have taken a worker the waiting reviews want: `reviews_wanted` and " +
+      "`other_workers` of `host_worker_budget` are the counts it was held on.",
+    writer: ["decideReviewPrecedence", "reviewRoomHold"],
     outcomes: ["fix", "build"],
   },
   {
@@ -954,6 +980,36 @@ const SEED_ROWS: readonly SeedRow[] = [
       "A row with `flip: true` is one same-input flip that never reached the fix lane. Nothing decides on the row.",
     writer: ["runReview"],
     outcomes: ["agreed", "flip"],
+  },
+  {
+    // W1-T18047: whether the failure a merged record names became rarer.
+    step: "after_check.verdict",
+    meaning:
+      "The one verdict on a merged record's `after_check`, written when the second window is complete, about 7.5 days after the " +
+      "merge. `checked_task` and `checked_step` say what was measured; `before` and `after` are that step's rows in the 7 days " +
+      "before the merge and in 7 days from 12 hours after it. `compared` steps had a similar size, and `fell_as_far` of them " +
+      "fell at least as much. `shared_with` names other merged records aimed at the same step, and then none is credited alone. " +
+      "`why` says what evidence was missing. Nothing decides on the row.",
+    writer: ["afterCheckPass"],
+    outcomes: ["fell", "did_not_fall", "not_measured"],
+  },
+  {
+    step: "after_check.shared",
+    meaning:
+      "A merged record that already had its `after_check.verdict` now shares it: `shared_with` names every record aimed at the " +
+      "same step whose windows overlap, with those merged after the verdict. None of them is credited alone. Nothing decides on the row.",
+    writer: ["afterCheckPass"],
+    outcomes: ["fell", "did_not_fall", "not_measured"],
+  },
+  {
+    step: "after_check.scorecard",
+    meaning:
+      "The plan garden's daily count of records merged in the last `window_days` days: how many `named` a step to reduce, how " +
+      "many did not, how many verdicts are `waiting` for their window, and each verdict. `not_measured_why` counts each reason; " +
+      "a record that named no step counts there as `no-step-named`. `error` stands in for the counts " +
+      "when the day's pass failed. Nothing decides on the row.",
+    writer: ["afterCheckPass"],
+    outcomes: ["counted", "error"],
   },
 ];
 

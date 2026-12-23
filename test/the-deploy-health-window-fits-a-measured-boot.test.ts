@@ -102,7 +102,7 @@ test("with a fake ledger, a daemon.paths row at 20 s and daemon.boot at 120 s re
   // (3) No row at all within 45 s ⇒ unhealthy at 45 s, exactly as before — not extended.
   const none = simulate([{ atMs: 120_000, step: "daemon.boot" }]);
   assert.equal(assessBootHealth(none.health).healthy, false, JSON.stringify(none.health));
-  assert.deepEqual(none.health, { bootObserved: false, crashCount: 0, rowsSeen: [] });
+  assert.deepEqual(none.health, { bootObserved: false, crashCount: 0, rowsSeen: [], container: "unknown" });
   assert.equal(none.elapsedMs, 45_000);
 
   // (4) A boot in progress that never boots is still bounded by the backstop.

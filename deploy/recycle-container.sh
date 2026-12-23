@@ -793,6 +793,8 @@ if [ -n "$INSTANCE_NAME" ]; then
       service_user|service_name|watchdog_service_name|watchdog_timer_name|launcher_path|revival_log) : ;;
       # W1-T4227: the fleet registry's project layer, read by `rmd serve`'s GET /v1/registry.
       project|github_repo|retired|primary) : ;;
+      # W1-T18239: where the instance's daemon files its escalations (src/lib/plan-destination.ts); no host step reads it.
+      escalation_repository) : ;;
       *) recycle_reason "recycle-container: REFUSING -- unknown field '${key}' in instance '${INSTANCE_NAME}'." >&2; exit 2 ;;
     esac
   done <<EOF
@@ -2254,6 +2256,52 @@ run_worker_smoke() {
   fi
   echo "recycle-container: worker smoke PASSED — ${SMOKE_LINE:-exit 0}"
 }
+# W1-T17898: can this image read the repository this instance serves? Five offline contracts
+# (src/lib/instance-repo-smoke.ts), run after a passing worker smoke in a container with the same
+# arguments. The daemon serves core from its boot tree and any other repository from repos/<name>
+# (src/cli/commands/daemon.ts). A first boot, or a scratch disk emptied by
+# a deallocate, has no checkout yet, so there is nothing to check: said, not refused.
+INSTANCE_REPO_BIND="repos" INSTANCE_REPO_SUB="/${DAEMON_REPO}"
+if [ "${DAEMON_REPO}" = "remudero" ]; then INSTANCE_REPO_BIND="remudero" INSTANCE_REPO_SUB=""; fi
+# Outside the state mount: docker would create a missing mount point under it on the host, owned by root.
+INSTANCE_REPO_DEST="/rmd-instance-repo"
+INSTANCE_REPO_ENTRY='import("./src/lib/instance-repo-smoke.ts").then((m) => process.exit(m.instanceRepoSmokeMain(...process.argv.slice(1))))'
+# Prints the checkout's host path. The scratch plan binds repos/ (and, by its own switch, the boot tree) from
+# another disk over the state mount, so <state dir>/repos/<name> can be absent while the daemon serves a full
+# checkout. What the running container binds wins, then the planned binds, then the state dir.
+instance_repo_host_dir() {
+  local want="${STATE_MOUNT_DEST}/${INSTANCE_REPO_BIND}" binds src dest found=""
+  binds="$(docker inspect --format '{{range .Mounts}}{{printf "%s\t%s\n" .Source .Destination}}{{end}}' "${CONTAINER_NAME}" 2>/dev/null)" ||
+    binds="$(if declare -F scratch_plan >/dev/null && scratch_plan "${STATE_DIR}" "${CONTAINER_NAME}"; then printf '%s\n' "${SCRATCH_BINDS}"; fi)" 2>/dev/null || binds=""
+  while IFS=$'\t' read -r src dest _; do
+    if [ "${dest}" = "${want}" ] && [ -n "${src}" ]; then found="${src%/}"; fi
+  done <<INSTANCE_REPO_BINDS
+${binds}
+INSTANCE_REPO_BINDS
+  printf '%s%s\n' "${found:-${STATE_DIR%/}/${INSTANCE_REPO_BIND}}" "${INSTANCE_REPO_SUB}"
+}
+run_instance_repo_smoke() {
+  local image="$1" out rc failed dir
+  dir="$(instance_repo_host_dir)"
+  if [ ! -e "${dir}/.git" ]; then
+    echo "recycle-container: instance repository smoke SKIPPED — ${dir} is not a git checkout yet"
+    return 0
+  fi
+  set +e
+  out="$("${SMOKE_TIMEOUT_CMD[@]+"${SMOKE_TIMEOUT_CMD[@]}"}" docker container run "${SMOKE_ARGS[@]}" \
+    -v "${dir}:${INSTANCE_REPO_DEST}:ro" -w /app "${image}" node --import tsx -e "${INSTANCE_REPO_ENTRY}" "${INSTANCE_REPO_DEST}" "${DAEMON_REPO}" 2>&1)"
+  rc=$?
+  set -e
+  if [ "${rc}" -ne 0 ]; then
+    docker container rm -f "${SMOKE_NAME}" >/dev/null 2>&1 || true
+    failed="$(printf '%s\n' "${out}" | sed -n 's/^INSTANCE-REPO-SMOKE FAIL \([a-z-]*\):.*/\1/p' | paste -sd, -)"
+    recycle_reason "recycle-container: REFUSING — ${image} FAILED the instance repository smoke (exit ${rc}) on ${DAEMON_REPO}: ${failed:-no contract named, so a hang, crash or timeout}." >&2
+    printf '%s\n' "${out}" | tail -n 20 | cut -c1-400 | sed 's/^/  smoke-output| /' >&2
+    echo "  ${CONTAINER_NAME} is untouched and STILL RUNNING on its current image — the replacement was NOT accepted." >&2
+    return 1
+  fi
+  echo "recycle-container: instance repository smoke PASSED on ${DAEMON_REPO} at ${dir}"
+}
 # W1-T12359: the smoke row holds the leftover clean-up and this smoke; the pause row starts after it.
 recycle_phase smoke "\"image_changed\":$([ "${RECYCLE_IMAGE_BEFORE}" = "${PULLED_IMAGE_ID}" ] && echo false || echo true)"
 if ! cleanup_leftover_smoke "before the smoke"; then
@@ -2261,7 +2309,7 @@ if ! cleanup_leftover_smoke "before the smoke"; then
   echo "  The fleet was not paused." >&2
   exit 1
 fi
-if ! run_worker_smoke before_pause "${PULLED_IMAGE_ID}"; then
+if ! run_worker_smoke before_pause "${PULLED_IMAGE_ID}" || ! run_instance_repo_smoke "${PULLED_IMAGE_ID}"; then
   record_recycle_phase smoke "$((SECONDS - RECYCLE_PHASE_AT_S))" '"smoke_at":"before_pause"'
   echo "  The fleet was not paused." >&2
   exit 1
@@ -3344,7 +3392,8 @@ if ! docker image inspect "${PULLED_IMAGE_ID}" >/dev/null 2>&1; then
   echo "recycle-container: re-pulled image id ${PULLED_IMAGE_ID}"
   COMMISSION_PHASE="smoke"
   recycle_phase smoke
-  if ! cleanup_leftover_smoke "before the smoke" || ! run_worker_smoke after_wait "${PULLED_IMAGE_ID}"; then
+  if ! cleanup_leftover_smoke "before the smoke" || ! run_worker_smoke after_wait "${PULLED_IMAGE_ID}" ||
+    ! run_instance_repo_smoke "${PULLED_IMAGE_ID}"; then
     record_recycle_phase smoke "$((SECONDS - RECYCLE_PHASE_AT_S))" '"smoke_at":"after_wait"'
     clear_own_pause "recycle-container: pause removed — the refusal above must not leave the fleet paused" >&2
     exit 1

@@ -14,11 +14,11 @@ function fixture(t: TestContext) {
   const main = "e".repeat(40);
   const pr: OpenPrView = {
     prNumber: 95_049, taskId: "W1-T95049", prUrl: "https://github.com/craigoley/remudero/pull/95049",
-    headSha: "a".repeat(40), reviewInputDigest: "v2:t17049", reviewState: "success", checksState: "green",
-    unmetCriteria: [], priorStrikes: 0, autoMergeArmed: false, lastActivityAt: verdictAt,
+    headSha: "a".repeat(40), reviewInputDigest: "v2:t17049", reviewState: "failure", checksState: "green",
+    unmetCriteria: [{ claim: "the change works", proof: "grep: t in src/x.ts", met: false, reason: "not shown", proof_exec: "executed_fail" }], priorStrikes: 0, autoMergeArmed: false, lastActivityAt: verdictAt,
   };
   const { path: ledgerPath } = writeLedger([{
-    ts: verdictAt, run_id: "review-original", task_id: pr.taskId, step: "review.posted", state: "success",
+    ts: verdictAt, run_id: "review-original", task_id: pr.taskId, step: "review.posted", state: "failure",
     pr_url: pr.prUrl, head_sha: pr.headSha, review_input_digest: pr.reviewInputDigest, reviewer_code_sha: code,
   }], { scope: t });
   const effects: string[] = [];
@@ -58,7 +58,7 @@ test("W1-T17049 criterion 1: a requeue whose review is withheld by a yield posts
     assert.match(String(summary.actions[0]?.reason), /semantic post-review admission bound 0/);
     assert.deepEqual(f.rows("sweep.review_admitted"), []);
     assert.deepEqual(f.effects, []);
-    assert.equal(f.status(), "success");
+    assert.equal(f.status(), "failure");
   });
 
   await t.test("memory", async (t) => {
@@ -70,7 +70,7 @@ test("W1-T17049 criterion 1: a requeue whose review is withheld by a yield posts
     assert.match(String(summary.actions[0]?.reason), /memory\.high headroom/);
     assert.deepEqual(f.rows("sweep.review_admitted"), []);
     assert.deepEqual(f.effects, []);
-    assert.equal(f.status(), "success");
+    assert.equal(f.status(), "failure");
   });
 });
 

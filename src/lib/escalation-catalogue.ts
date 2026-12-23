@@ -2,7 +2,7 @@ import { DISK_FAIL_BYTES, DISK_WARN_BYTES, humanBytes } from "./doctor.js";
 import type { IdleReasonBucket } from "./drain.js";
 import { ghRateLimitWindow, type GhRateLimitProvenance } from "./daemon-health.js";
 import { quantileOf } from "./daemon-memory-policy.js";
-import { ledgerRowsFor, readLedgerUnionRecords } from "./ledger-union.js";
+import { ledgerLineDigests, ledgerRowsFor, readLedgerUnionRecords } from "./ledger-union.js";
 import { ghIssueGateway, ghIssueGatewayAsync, ghIssueGatewayGraphql, tryEscalate, tryEscalateAsync, type AsyncIssueGateway, type Escalation, type IssueGateway } from "./escalate.js";
 import { appendLedger, matchesRepoScopedTask, queueDispatchRunStarts } from "./ledger.js";
 import type { ReplayStranded } from "./inbox-replay.js";
@@ -243,6 +243,11 @@ export const DAEMON_CLEAN_EXIT_STEPS: ReadonlySet<string> = new Set([
  *  the newest boot, so these rows are the instance's lifetime history. */
 export const DAEMON_ABNORMAL_EXIT_STEP = "daemon.crash.abnormal_exit";
 export const DAEMON_CLEAN_EXIT_OBSERVED_STEP = "daemon.clean_exit.observed";
+/** An idle product daemon parks on purpose: it writes this row and this summary, and the entrypoint records exit 78.
+ *  The code alone proves nothing, so a 78 without that record stays an abnormal exit. */
+export const DAEMON_PARK_STEP = "daemon.idle_starved.enter";
+export const DAEMON_PARK_EXIT_CODE = 78;
+export const DAEMON_PARK_STOP_DETAIL = "confirmed empty PR board and no task that can start";
 
 /** W1-T17385: the row a daemon process writes as an exception nothing caught ends it. It sits beside
  *  `cli.unhandled_rejection` and, like it, carries a `CLI-` run id: the listener cannot know the daemon's own run id, so
@@ -391,7 +396,9 @@ export function classifyEndedDaemonProcesses(
     // Without it, only stop reasons whose exit mapping is clean may teach clean lifetime history.
     const cleanSummary = summary && ["stopped", "max_reached", "stale", "heap_pressure"].includes(String(summary.stopReason))
       ? { row: summary } : undefined;
-    const clean = exit
+    const parked = (exit === undefined || exit.exit_code === DAEMON_PARK_EXIT_CODE) &&
+      (summary?.stopReason === "idle_starved" || own.some(({ row }) => row.step === DAEMON_PARK_STEP));
+    const clean = parked ? { row: { step: DAEMON_PARK_STEP } } : exit
       ? (exit.clean_exit === true ? { row: exit } : undefined)
       : (own.find(({ row }) => DAEMON_CLEAN_EXIT_STEPS.has(String(row.step))) ?? cleanSummary);
     const memory = own.filter(({ row }) => row.step === "daemon.memory").at(-1)?.row;
@@ -440,6 +447,8 @@ export interface DaemonLifetimeRecord {
   endedTs: string;
   lifetimeMs: number;
   clean: boolean;
+  /** An idle park. It ends a run of crashes, but how long it lived says nothing about how long a busy daemon lives. */
+  parked?: boolean;
   /** W1-T14733: what an abnormal exit stopped on, when its summary said; null when it said nothing. */
   stopDetail?: string | null;
 }
@@ -494,6 +503,10 @@ function lifetimeRecordOf(row: Record<string, unknown>): DaemonLifetimeRecord | 
   if (row.step !== DAEMON_ABNORMAL_EXIT_STEP && row.step !== DAEMON_CLEAN_EXIT_OBSERVED_STEP) return undefined;
   const lifetimeMs = row.lifetime_ms;
   if (typeof row.prior_run_id !== "string" || typeof row.ended_ts !== "string" || typeof lifetimeMs !== "number") return undefined;
+  // Rows written before parks were told apart hold a park as an abnormal exit; its code and detail still name it.
+  const parked = row.clean_step === DAEMON_PARK_STEP ||
+    (row.exit_code === DAEMON_PARK_EXIT_CODE && row.stop_detail === DAEMON_PARK_STOP_DETAIL);
+  if (parked) return { runId: row.prior_run_id, endedTs: row.ended_ts, lifetimeMs, clean: true, parked };
   return { runId: row.prior_run_id, endedTs: row.ended_ts, lifetimeMs, clean: row.step === DAEMON_CLEAN_EXIT_OBSERVED_STEP,
     ...(row.step === DAEMON_ABNORMAL_EXIT_STEP ? { stopDetail: typeof row.stop_detail === "string" ? row.stop_detail : null } : {}) };
 }
@@ -645,7 +658,7 @@ export function runDaemonCrashSentinel(
   for (const row of newRows) appendLedger(ctx.ledgerPath, row);
   const allRows = [...lines.filter((l) => lifetimeRecordOf(l) !== undefined), ...newRows];
   const history = allRows.map(lifetimeRecordOf).filter((r): r is DaemonLifetimeRecord => r !== undefined);
-  const learned = learnedCleanLifetime(history.filter((r) => r.clean).map((r) => r.lifetimeMs));
+  const learned = learnedCleanLifetime(history.filter((r) => r.clean && !r.parked).map((r) => r.lifetimeMs));
   if (!learned) return {};
   const abnormalRows = newRows.filter((row) => row.step === DAEMON_ABNORMAL_EXIT_STEP);
   const state = incidentState(lines);
@@ -656,6 +669,12 @@ export function runDaemonCrashSentinel(
   const outlived = newestEnd?.cleanStep && newestEnd.lifetimeMs > recoveryP90 ? newestEnd : undefined;
   if (open && outlived) {
     clearDaemonCrashLoopIncident(open, `${outlived.runId} lived ${minutes(outlived.lifetimeMs)} min, past the learned p90 (${learnedLine(learned)})`, ctx);
+    open = undefined;
+    incident = "cleared";
+  }
+  const openedOn = open?.runFirst;
+  if (open && history.some((r) => r.runId === openedOn && r.parked)) {
+    clearDaemonCrashLoopIncident(open, `${openedOn} stopped on purpose because it had no work`, ctx, "there was no crash loop");
     open = undefined;
     incident = "cleared";
   }
@@ -1794,7 +1813,9 @@ export function createHostHeadroomPage(
 
   const readRows = async (since: number, steps: readonly string[]): Promise<readonly HeadroomRow[]> => {
     const read = await (ports.readHistory ?? ledgerRowsFor)(stateDir, { since: clockFromMillisFn(() => since).iso(), steps },
-      { refuseIncomplete: true, signal: stopped.signal });
+      { refuseIncomplete: true, signal: stopped.signal,
+        // W1-T18008: the page's own rows are kept per archive. The older steps are the ledger's commonest rows: never copied.
+        ...(steps === HOST_HEADROOM_STEPS ? { rotationLines: ledgerLineDigests(stateDir, { holder: "host-headroom", version: "1", steps }) } : {}) });
     if (!read.ok) throw new Error(`host headroom history unreadable (${read.unread.length} ledger sources)`);
     return read.rows;
   };
@@ -1853,6 +1874,54 @@ export function createHostHeadroomPage(
     }
   })().finally(() => { reading = undefined; });
 
+  /** True from the decision to page until the page is recorded: a hold observed meanwhile owes no second page. */
+  let raising = false;
+  /** Files the page for a hold past its bound and records it. */
+  const deliver = async (at: number, observation: HostHeadroomObservation,
+    hold: { since: number; duration: number; bound: number; samples: number; learned: boolean }): Promise<void> => {
+    const { since, duration, bound, samples, learned } = hold;
+    const host = (ports.readHost ?? readReviewHostObservation)();
+    const value = (reading: number | undefined): string => reading === undefined ? "unavailable" : String(reading);
+    const minutes = (ms: number): string => `${Number((ms / 60_000).toFixed(2))} min`;
+    let processes: string;
+    try {
+      const top = await (ports.readProcesses?.() ?? readHeadroomCpuConsumers(stateDir));
+      const cell = (s: string) => `\`${s.replace(/[\x00-\x1f\x7f`]/g, "?")}\``;
+      processes = top.map(process => `- ${cell(process.command)} (${process.cpu}% CPU), cwd ${process.cwd ? cell(process.cwd) : "unavailable"}`).join("\n")
+        || "No attributable consumers were visible.";
+    } catch (error) {
+      const reason = error instanceof Error ? error.name : "unknown error";
+      processes = `Process table read failed (${reason}).`;
+    }
+    const runId = `DAEMON-host-headroom-${at}`;
+    const issueUrl = await tryEscalateAsync({
+      class: "BLOCKED", taskId: `daemon-host-headroom-${since}`, runId,
+      summary: "Build lanes held for host headroom while tasks wait",
+      detail: `${observation.reason} has held all ${observation.freeLanes} free lanes for ${minutes(duration)} with ` +
+        `${observation.dispatchable} dispatchable task(s) waiting. Bound ${minutes(bound)} (${learned
+          ? `p90 of ${samples} holds that ended with a build start over the last 30 days`
+          : `fallback with ${samples} of ${HEADROOM_MIN_SAMPLES} required samples over 30 days`}).\n\n` +
+        `Admission evidence: ${JSON.stringify(observation.evidence)}.\n` +
+        `Host load (1 min) ${value(host.hostLoad1)} on ${value(host.hostCpuCount)} CPUs. ` +
+        `CPU PSI avg10 some ${value(host.cpuPsiSomeAvg10Pct)}%, full ${value(host.cpuPsiFullAvg10Pct)}%. ` +
+        `Memory PSI avg10 some ${value(host.memoryPsiSomeAvg10Pct)}%, MemAvailable ${value(host.memAvailableMib)} MiB.\n\n` +
+        `Top CPU consumers outside this fleet's process tree in the daemon's visible process table:\n${processes}`,
+      options: [
+        { label: "inspect the reported workload", detail: "Check the listed working directories and confirm which work can yield CPU." },
+        { label: "wait for dispatch to resume", detail: "The first subsequent build start closes this issue." },
+      ],
+      recommendation: "inspect the reported workload",
+      consequence: "Queued builds continue to wait while admission is held.",
+    }, { issues: gateway(), ledgerPath: ctx.ledgerPath, runId, triage: { mode: "shadow" } });
+    pending = { since, at, url: issueUrl };
+    marker(HOST_HEADROOM_ESCALATED, at, {
+      reason: observation.reason, hold_started_at_ms: since, duration_ms: duration,
+      free_lanes: observation.freeLanes, dispatchable: observation.dispatchable,
+      bound_ms: bound, bound_source: learned ? "p90" : "fallback", samples,
+      issue_url: issueUrl, delivered: issueUrl !== null,
+    });
+  };
+
   return {
     loaded: () => history !== undefined,
     /** Starts the history read unless it is made, running, stopped or just failed. */
@@ -1870,63 +1939,26 @@ export function createHostHeadroomPage(
     interrupt: (at?: number) => { if (episode !== undefined && (at === undefined || episode.since <= at)) episode = undefined; },
     armed: () => episode !== undefined || pending !== undefined,
     recover,
-    /** Judges the hold at `at`. Waits for the history when it is unread; the daemon calls {@link hold} and `load` then. */
-    async observe(at: number, observation: HostHeadroomObservation): Promise<void> {
+    /** Judges the hold at `at`. Waits for the history when it is unread; the daemon calls {@link hold} and `load` then.
+     *  W1-T18130: a page it owes is returned as `delivering`, never awaited here: before it is filed a judge worker runs,
+     *  and that worker waits for the very memory whose shortage the page reports. */
+    async observe(at: number, observation: HostHeadroomObservation): Promise<{ delivering?: Promise<void> }> {
       if (observation.dispatchable <= 0 || observation.freeLanes <= 0) {
         episode = undefined;
-        return;
+        return {};
       }
       const active = episode ??= { since: at };
       if (history === undefined) await (await read(at)).closing;
-      if (pending !== undefined || episode !== active) return;
+      if (raising || pending !== undefined || episode !== active) return {};
       const { since } = active;
       history = history!.filter(sample => sample.ended >= at - HEADROOM_HISTORY_MS && sample.ended <= at);
       const samples = history.length;
       const learned = samples >= HEADROOM_MIN_SAMPLES;
       const bound = learned ? quantileOf(history.map(sample => sample.duration), 0.9)! : HEADROOM_FALLBACK_MS;
       const duration = at - since;
-      if (duration <= bound) return;
-
-      const host = (ports.readHost ?? readReviewHostObservation)();
-      const value = (reading: number | undefined): string => reading === undefined ? "unavailable" : String(reading);
-      const minutes = (ms: number): string => `${Number((ms / 60_000).toFixed(2))} min`;
-      let processes: string;
-      try {
-        const top = await (ports.readProcesses?.() ?? readHeadroomCpuConsumers(stateDir));
-        const cell = (s: string) => `\`${s.replace(/[\x00-\x1f\x7f`]/g, "?")}\``;
-        processes = top.map(process => `- ${cell(process.command)} (${process.cpu}% CPU), cwd ${process.cwd ? cell(process.cwd) : "unavailable"}`).join("\n")
-          || "No attributable consumers were visible.";
-      } catch (error) {
-        const reason = error instanceof Error ? error.name : "unknown error";
-        processes = `Process table read failed (${reason}).`;
-      }
-      const runId = `DAEMON-host-headroom-${at}`;
-      const issueUrl = await tryEscalateAsync({
-        class: "BLOCKED", taskId: `daemon-host-headroom-${since}`, runId,
-        summary: "Build lanes held for host headroom while tasks wait",
-        detail: `${observation.reason} has held all ${observation.freeLanes} free lanes for ${minutes(duration)} with ` +
-          `${observation.dispatchable} dispatchable task(s) waiting. Bound ${minutes(bound)} (${learned
-            ? `p90 of ${samples} holds that ended with a build start over the last 30 days`
-            : `fallback with ${samples} of ${HEADROOM_MIN_SAMPLES} required samples over 30 days`}).\n\n` +
-          `Admission evidence: ${JSON.stringify(observation.evidence)}.\n` +
-          `Host load (1 min) ${value(host.hostLoad1)} on ${value(host.hostCpuCount)} CPUs. ` +
-          `CPU PSI avg10 some ${value(host.cpuPsiSomeAvg10Pct)}%, full ${value(host.cpuPsiFullAvg10Pct)}%. ` +
-          `Memory PSI avg10 some ${value(host.memoryPsiSomeAvg10Pct)}%, MemAvailable ${value(host.memAvailableMib)} MiB.\n\n` +
-          `Top CPU consumers outside this fleet's process tree in the daemon's visible process table:\n${processes}`,
-        options: [
-          { label: "inspect the reported workload", detail: "Check the listed working directories and confirm which work can yield CPU." },
-          { label: "wait for dispatch to resume", detail: "The first subsequent build start closes this issue." },
-        ],
-        recommendation: "inspect the reported workload",
-        consequence: "Queued builds continue to wait while admission is held.",
-      }, { issues: gateway(), ledgerPath: ctx.ledgerPath, runId, triage: { mode: "shadow" } });
-      pending = { since, at, url: issueUrl };
-      marker(HOST_HEADROOM_ESCALATED, at, {
-        reason: observation.reason, hold_started_at_ms: since, duration_ms: duration,
-        free_lanes: observation.freeLanes, dispatchable: observation.dispatchable,
-        bound_ms: bound, bound_source: learned ? "p90" : "fallback", samples,
-        issue_url: issueUrl, delivered: issueUrl !== null,
-      });
+      if (duration <= bound) return {};
+      raising = true;
+      return { delivering: deliver(at, observation, { since, duration, bound, samples, learned }).finally(() => { raising = false; }) };
     },
   };
 }

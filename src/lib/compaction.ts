@@ -140,6 +140,21 @@ export function bodyVsDiffContractLines(): string[] {
  * as do base preflight checks. Workers instead have the non-halting blocked_ci fix rung.
  */
 
+/** The ratchets with no number to record: any build worker can redden them, so both build contracts carry this. */
+const UNRECORDABLE_RATCHET_LINES: readonly string[] = [
+  "- THREE OTHER RATCHETS EXIST AND MUST NOT BE TREATED THE SAME WAY. If any of",
+  "  test/negative-reachability-ratchet.test.ts, test/catch-erasure-ratchet.test.ts or",
+  "  test/source-text-assertion-census.test.ts fails, do NOT record a number: the first two say",
+  "  in their own text 'no allowlist to add it to', and the third says re-capturing its baseline",
+  "  upward 'is NOT a remedy — that is the ratchet this task exists to hold'. A recorded number",
+  "  there banks the debt instead of paying it. Each names the repair it wants: a fixture that",
+  "  drives the surface's UNHEALTHY arm and asserts an output; a catch that binds its error and",
+  "  carries a reason; or, for a new source-text read, asserting on BEHAVIOUR instead — and only",
+  "  where the test's SUBJECT genuinely IS the source text, the declared '@source-text-subject'",
+  "  marker, which makes that choice reviewable rather than silent. If that repair does not fit",
+  "  this task's one concern, say so in your REPORT's '## Follow-ups' rather than silencing it.",
+];
+
 /**
  * W1-T2997: cheap pre-push ratchets, not the removed full preflight. The fix rung failed
  * to close fleet PRs (#4330, #4324, #4343, #4333); workers need the rule in their prompt
@@ -161,17 +176,7 @@ export function ratchetContractLines(): string[] {
     "  If either BLOCKS it prints the exact JSON line to write into its baseline file, and calls",
     "  recording 'an ordinary, reviewed outcome, not a defeat'. Record it in THIS commit and re-run",
     "  until both print OK. Deliberate growth is expected; leaving it unrecorded is not.",
-    "- THREE OTHER RATCHETS EXIST AND MUST NOT BE TREATED THE SAME WAY. If any of",
-    "  test/negative-reachability-ratchet.test.ts, test/catch-erasure-ratchet.test.ts or",
-    "  test/source-text-assertion-census.test.ts fails, do NOT record a number: the first two say",
-    "  in their own text 'no allowlist to add it to', and the third says re-capturing its baseline",
-    "  upward 'is NOT a remedy — that is the ratchet this task exists to hold'. A recorded number",
-    "  there banks the debt instead of paying it. Each names the repair it wants: a fixture that",
-    "  drives the surface's UNHEALTHY arm and asserts an output; a catch that binds its error and",
-    "  carries a reason; or, for a new source-text read, asserting on BEHAVIOUR instead — and only",
-    "  where the test's SUBJECT genuinely IS the source text, the declared '@source-text-subject'",
-    "  marker, which makes that choice reviewable rather than silent. If that repair does not fit",
-    "  this task's one concern, say so in your REPORT's '## Follow-ups' rather than silencing it.",
+    ...UNRECORDABLE_RATCHET_LINES,
     "- THEN ASK WHICH CENSUS SUITES YOUR DIFF JOINS, and run the ones it names:",
     "    rmd census-membership",
     "  A census suite WALKS a population — every tracked src file, every test file, every COMMANDS",
@@ -231,6 +236,16 @@ export const GH_PR_EDIT_FALLBACK_LINES: readonly string[] = [
   "  with `@` as a FILENAME and substitutes `{owner}`/`{repo}`/`{branch}` placeholders.",
 ];
 
+/** What the harness does for a worker it commits for, in place of the pre-push checks a shell worker runs itself. */
+function harnessCheckLines(): string[] {
+  return [
+    "- THE HARNESS CHECKS YOUR CHANGE FOR YOU: before the pull request opens, it runs the repository's",
+    "  fast checks on your edits. If a step fails, it hands that step back to you once to fix.",
+    ...UNRECORDABLE_RATCHET_LINES,
+    "- Never add or edit an acceptance claim or proof under `plan/` beside a code change; review refuses it.",
+  ];
+}
+
 /**
  * W1-T3696 step (2)/W1-T3572: when the harness owns git, shell-less workers save edits and
  * name a commit subject; the harness commits, pushes and opens the PR. Reporting, follow-ups,
@@ -246,16 +261,18 @@ export function outputContractLines(taskId: string, harnessCommits = false): str
     "  proof already passes on origin/main — if every one does, the exit is ALREADY_SATISFIED (below).",
     "  Then act on what you found.",
     "- Make ONLY the change described in TASK; one concern.",
-    ...ratchetContractLines(),
+    ...(harnessCommits ? harnessCheckLines() : ratchetContractLines()),
     // W1-T502: checkpoint objects/refs survive reapStaleWorktrees in the parent clone;
     // dirty files do not. Conventional checkpoint subjects still pass local message gates.
-    "- CHECKPOINT AS YOU GO: after each meaningful unit of work — a test newly green, a decision",
-    "  taken, an approach abandoned — commit everything on THIS run's branch with subject",
-    `  \`${checkpointCommitSubject("<what>")}\` and a body carrying a \`[remudero-context]\` block: one line each for decided /`,
-    "  remaining / failed. This worktree is reapable and its dirty files are your ONLY copy of the",
-    "  work until you commit it — checkpoints land in the parent clone's shared object store and",
-    "  survive a worktree wipe; nothing else does. Checkpoints are ADDITIONAL commits, never a",
-    "  substitute for the terminal commit below.",
+    ...(harnessCommits ? [] : [
+      "- CHECKPOINT AS YOU GO: after each meaningful unit of work — a test newly green, a decision",
+      "  taken, an approach abandoned — commit everything on THIS run's branch with subject",
+      `  \`${checkpointCommitSubject("<what>")}\` and a body carrying a \`[remudero-context]\` block: one line each for decided /`,
+      "  remaining / failed. This worktree is reapable and its dirty files are your ONLY copy of the",
+      "  work until you commit it — checkpoints land in the parent clone's shared object store and",
+      "  survive a worktree wipe; nothing else does. Checkpoints are ADDITIONAL commits, never a",
+      "  substitute for the terminal commit below.",
+    ]),
     // W1-T105: retro.ts harvests out-of-scope follow-ups as plan proposal candidates.
     "- FOLLOW-UPS (optional): anything you discover that is OUT OF SCOPE for this",
     "  one concern — a research question, a follow-up task, or an action someone",
@@ -295,23 +312,30 @@ export function outputContractLines(taskId: string, harnessCommits = false): str
     "  If you background anything, POLL it yourself and keep issuing tool calls until it is done,",
     "  e.g. `until [ -f /tmp/done ]; do sleep 20; done` — or simply run the command in the",
     "  foreground and wait for it to return.",
-    "  Then: `git push origin HEAD` (NOT `-u` — the shared .git/config is",
-    "  outside the sandbox write scope, WS-0 FF10f), and open a PR with an EXPLICIT, conventional",
-    "  `--title` rather than deriving one: checkpointing (above) means a multi-commit run branch",
-    "  is normal, and `gh pr create --fill` derives a multi-commit PR's title from the BRANCH",
-    "  NAME, which is not a conventional subject. Pass it yourself, e.g. `gh pr create --title",
-    "  \"type(scope): subject\" --fill --base main`.",
-    ...WORKER_PR_AUTHORITY_LINES,
-    ...GH_PR_EDIT_FALLBACK_LINES,
-    ...commitMessageContractLines(),
-    `- Include this exact trailer as the LAST line of the PR body: Remudero-Task: ${taskId}`,
-    // W1-T81/T82 (#677/#683): review requires the body to engage every acceptance proof.
-    // Keep turn-0 guidance in sync with renderFixPrompt, including prose-proof handling.
-    "- Your PR body MUST substantiate EVERY task acceptance criterion: for each, say how the",
-    "  diff satisfies it and NAME the test or grep that proves it. remudero-review executes each",
-    "  proof and, when a proof is not executable, judges your body against that proof's own text —",
-    "  a body that does not engage each proof is scored UNMET even when the work is correct.",
-    ...bodyVsDiffContractLines(),
+    ...(harnessCommits
+      ? [
+        "- The harness owns the pull request and its body. In your REPORT, for EVERY task acceptance",
+        "  criterion, say how your edits satisfy it and NAME the test or grep that proves it.",
+      ]
+      : [
+        "  Then: `git push origin HEAD` (NOT `-u` — the shared .git/config is",
+        "  outside the sandbox write scope, WS-0 FF10f), and open a PR with an EXPLICIT, conventional",
+        "  `--title` rather than deriving one: checkpointing (above) means a multi-commit run branch",
+        "  is normal, and `gh pr create --fill` derives a multi-commit PR's title from the BRANCH",
+        "  NAME, which is not a conventional subject. Pass it yourself, e.g. `gh pr create --title",
+        "  \"type(scope): subject\" --fill --base main`.",
+        ...WORKER_PR_AUTHORITY_LINES,
+        ...GH_PR_EDIT_FALLBACK_LINES,
+        ...commitMessageContractLines(),
+        `- Include this exact trailer as the LAST line of the PR body: Remudero-Task: ${taskId}`,
+        // W1-T81/T82 (#677/#683): review requires the body to engage every acceptance proof.
+        // Keep turn-0 guidance in sync with renderFixPrompt, including prose-proof handling.
+        "- Your PR body MUST substantiate EVERY task acceptance criterion: for each, say how the",
+        "  diff satisfies it and NAME the test or grep that proves it. remudero-review executes each",
+        "  proof and, when a proof is not executable, judges your body against that proof's own text —",
+        "  a body that does not engage each proof is scored UNMET even when the work is correct.",
+        ...bodyVsDiffContractLines(),
+      ]),
     // W1-T2760: report use, not just injection, for mineGitLogCitations/retro ranking.
     // parseLearningsUsed rejects IDs absent from the injected context.
     "- Your REPORT must ALSO include a line naming the learnings you actually ACTED ON this run —",

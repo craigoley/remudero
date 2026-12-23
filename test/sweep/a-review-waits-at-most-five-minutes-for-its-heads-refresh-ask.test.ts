@@ -7,7 +7,6 @@ import * as sweep from "#src/lib/sweep.js";
 import { DEFAULT_SWEEP_POLICY, runSweepLightPass, type OpenPrView, type SweepDeps } from "#src/lib/sweep.js";
 import { withGhShim } from "#test/helpers/gh-shim.js";
 import { HOLD_OWNER as OWNER, HOLD_PR as PR, HOLD_PR_URL as PR_URL, HOLD_REPO as REPO, holdInstance } from "#test/helpers/review-head-hold-fixture.js";
-import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 type Row = Record<string, unknown>;
 type Ask = NonNullable<SweepDeps["refreshHeadAtEligibility"]>;
@@ -63,7 +62,7 @@ test("W1-T17750 criterion 2: a released ask cannot update the branch under the r
   };
   const ask = (released: AbortSignal): Promise<BeforeReviewRefresh> => refreshHeadAtEligibility(host,
     { prUrl: PR_URL, prNumber: PR, headSha: HEAD, headRefName: "run-W1-T17750-1", taskId: "W1-T17750" },
-    { owner: OWNER, repo: REPO, ledgerPath, runId: "SWEEP-T17750", configRoot: root, subjectRepoDir: REPO_ROOT, reviewLedger: [],
+    { owner: OWNER, repo: REPO, ledgerPath, runId: "SWEEP-T17750", configRoot: root, reviewLedger: [],
       findTask: async () => ({ outcome: "absent" }), refreshBeforeReview: updates, released });
   t.mock.method(console, "error", () => {});
   await withGhShim([{ when: "/update-branch", stdout: "{}" }], async (shim) => {

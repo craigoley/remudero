@@ -26,7 +26,7 @@ import { readFileSync } from "node:fs";
 import { join, posix, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { parseSync } from "@swc/core";
-import { createScanner, SyntaxKind as K } from "typescript/unstable/ast";
+import { createScanner, SyntaxKind as K } from "typescript/ast";
 import { isMainModule } from "./lib/argv.mjs";
 import { git } from "./lib/git.mjs";
 

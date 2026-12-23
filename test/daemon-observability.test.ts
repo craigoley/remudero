@@ -33,7 +33,7 @@ test("writeSyncLine's own source routes through fs.writeSync (a raw, blocking wr
   assert.match(match![1], /\bwriteSync\(/, "the body calls the imported node:fs writeSync, not console.log/process.stdout.write");
 });
 
-test("falsifier: a marker line written via writeSyncLine to a real file is readable WHILE the writing process is still alive and blocked", async () => {
+test("falsifier: a marker line written via writeSyncLine to a real file is readable WHILE the writing process is still alive and blocked, however long it took to start", async () => {
   const dir = tmpDir("rmd-daemon-obs-");
   try {
     const outPath = join(dir, "daemon.out.log");
@@ -54,20 +54,13 @@ test("falsifier: a marker line written via writeSyncLine to a real file is reada
     // not a race against however long the child happens to take to boot.
     let sawMarkerWhileAlive = false;
     let exitedBeforeMarkerSeen = false;
-    // POLL BUDGET, not hold time, is what made this flaky (5+ CI reds on 2026-08-02/03). The child
-    // must boot `tsx` and resolve run-task.ts BEFORE it writes the marker; under CI load that boot
-    // alone can exceed the old 40x50ms = 2s budget, so the loop expired before the marker existed
-    // and the test failed having observed nothing. 200 iterations = 10s tolerates a slow boot.
-    //
-    // This costs NOTHING in the common case: the loop breaks the moment it sees the marker, so a
-    // fast boot still finishes in ~1 iteration. `holdMs` is deliberately unchanged — it only has to
-    // outlast one 50ms poll gap, which 1500ms already does by 30x, and lengthening it would slow
-    // every run for no added safety.
-    let pollsUsed = 0;
-    for (let i = 0; i < 200; i++) {
-      pollsUsed = i + 1;
+    // The child loads all of run-task.ts before it writes the marker. On a busy CI runner that took 9 to 10 s
+    // (2026-12-23: main passed at 10.4 s, a pull request failed twice at a limit of 10 s), so how long it takes is no
+    // verdict on the marker. Only a child that hangs meets the limit below, and it fails with its own message.
+    const giveUpAt = Date.now() + 60_000;
+    for (;;) {
       await new Promise((r) => setTimeout(r, 50));
-      const stillAlive = child.exitCode === null;
+      const stillAlive = child.exitCode === null && child.signalCode === null;
       const content = existsSync(outPath) ? readFileSync(outPath, "utf8") : "";
       if (content.includes("W1-T143-MARKER-LINE")) {
         sawMarkerWhileAlive = stillAlive;
@@ -78,15 +71,11 @@ test("falsifier: a marker line written via writeSyncLine to a real file is reada
         exitedBeforeMarkerSeen = true;
         break;
       }
+      if (Date.now() > giveUpAt) {
+        child.kill("SIGKILL");
+        assert.fail("the writing process hung: after 60 s it had neither written the marker line nor ended");
+      }
     }
-    // Asserts the poll budget was actually exercised, not merely widened on paper: `pollsUsed`
-    // is the real iteration count consumed before the marker (or an exit) was observed, so a
-    // regression that silently shrank the loop back down would show up here as a number that
-    // can no longer stay below the 200-iteration ceiling this fix raised it to.
-    assert.ok(
-      pollsUsed >= 1 && pollsUsed <= 200,
-      `the poll loop must resolve within its own budget: consumed ${pollsUsed} of 200 iterations`,
-    );
     assert.ok(
       sawMarkerWhileAlive && !exitedBeforeMarkerSeen,
       "the marker line must be readable from the redirected file WHILE the writing process is " +

@@ -117,7 +117,7 @@ async function pairOnCodex(root: string, shadowRows: (attemptId: string) => Row[
   const ledgerPath = join(root, "state", "ledger.ndjson");
   const argsSeen: string[][] = [];
   const ports = liveShadowPairPorts({
-    config: { root } as never, ledgerPath, repo: "acme/remudero", runId: "t16298",
+    config: { root } as never, ledgerPath, owner: "acme", repo: "acme/remudero", runId: "t16298", readPull: async () => ({ state: "open" }),
     reviewCommand: async (_pr, args, opts) => {
       argsSeen.push(args);
       for (const row of shadowRows(String(opts.reviewAttemptId))) appendLedger(ledgerPath, { run_id: "shadow", task_id: "PR-41", ...row } as never);
