@@ -15,7 +15,7 @@
 import { systemClock } from "./clock.js";
 import { ghTextAsync } from "./github-transport.js";
 import { planFilingFromChangedFiles, reviewLedgerKeyFor, reviewRowNamesPr } from "./review.js";
-import type { OpenPrView } from "./sweep.js";
+import type { OpenPrView, SweepDeps } from "./sweep.js";
 import { boardPlanOnlyFiling, freshPullRowRead, isUnreadHoldRefusal, pullRequestOfUrl, readPullRequestNamedTaskHold, type PullRowRead, type TaskDispatchHoldSources, type TaskHoldReading } from "./task-dispatch-hold.js";
 
 type Row = Record<string, unknown>;
@@ -79,7 +79,7 @@ function holdReadDue(pr: OpenPrView, lines: ReadonlyArray<Row>): boolean {
 
 /** Start the hold reads this pass owes, detached, and give one macrotask to a read that needs no I/O. A later pass reads the
  *  rest, so no pass waits for GitHub. A failed read is `unread`, which changes nothing. */
-export async function startTaskHoldReads(prs: readonly OpenPrView[], deps: { taskHoldWatch?: TaskHoldWatch; dryRun?: boolean; log?: Log },
+export async function startTaskHoldReads(prs: readonly OpenPrView[], deps: Pick<SweepDeps, "taskHoldWatch" | "dryRun" | "log">,
   lines: ReadonlyArray<Row>, detach: (work: Promise<void>, pr: OpenPrView) => void): Promise<void> {
   const watch = deps.taskHoldWatch;
   if (watch === undefined || deps.dryRun === true) return;
