@@ -127,7 +127,7 @@ test("W1-T17725 a converged serve closes its page", (t) => {
   // No drift is left, whoever repaired it.
   const matched = servePass();
   assert.equal(matched.run().replaced, false);
-  assert.match(matched.comments[0]!, /remudero-serve matches its resource policy, mount plan and image/);
+  assert.match(matched.comments[0]!, /^remudero-serve matches its resource policy, mount plan and image\./);
   assert.deepEqual(settled(matched.rows), [["SERVE-POLICY", "https://github.com/o/r/issues/4494"]]);
   matched.run();
   assert.equal(matched.comments.length, 1, "with no failure on record GitHub is asked nothing");
@@ -135,7 +135,7 @@ test("W1-T17725 a converged serve closes its page", (t) => {
   // A replace that succeeds after the failed one.
   const replaced = servePass({}, [DRIFT, []]);
   assert.equal(replaced.run().replaced, true);
-  assert.match(replaced.comments[0]!, /was replaced, is healthy/);
+  assert.match(replaced.comments[0]!, /^remudero-serve was replaced, is healthy and now matches its resource policy, mount plan and image\./);
   assert.equal(replaced.failedAt, undefined);
   assert.equal(settled(replaced.rows).length, 1);
 
@@ -260,4 +260,15 @@ test("W1-T17725 an unknown reading closes nothing", async (t) => {
     assert.deepEqual([serve.comments, serve.rows], [[], []], name);
     assert.notEqual(serve.failedAt, undefined, name);
   }
+
+  // A replace that works while another reading is missing can't say that everything matches.
+  let mounts: [] | undefined;
+  const partly = servePass({ serveMountPlanDrift: () => mounts }, [DRIFT, [], []]);
+  assert.equal(partly.run().replaced, true);
+  assert.deepEqual(partly.comments, []);
+  assert.notEqual(partly.failedAt, undefined, "the record stays, so a later pass still knows of the page");
+  mounts = [];
+  partly.run();
+  assert.equal(partly.comments.length, 1, "the first pass that reads everything closes the page");
+  assert.equal(partly.failedAt, undefined);
 });

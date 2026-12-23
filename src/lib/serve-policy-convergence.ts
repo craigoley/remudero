@@ -414,15 +414,16 @@ export function runServePolicyCycle(
     }
     deps.clearServePolicyFailure?.();
   };
+  // Every reading this host takes must be known before a page closes, since an unreadable one also shows no drift.
+  const allRead = drift !== undefined && !(imageDrift && "kind" in imageDrift)
+    && (deps.serveMountPlanDrift === undefined || mountDrift !== undefined)
+    && (deps.serveUnmountedInstances === undefined || unmountedInstances !== undefined);
+  const matches = "matches its resource policy, mount plan and image";
   if (driftDetails(drift, mountDrift, imageDrift, counted).length === 0) {
-    // Every reading this host takes must be known, since an unreadable one also shows no drift, and a stopped or
-    // paused instance is left as it is.
-    const known = drift !== undefined && !(imageDrift && "kind" in imageDrift)
-      && (deps.serveMountPlanDrift === undefined || mountDrift !== undefined)
-      && (deps.serveUnmountedInstances === undefined || unmountedInstances !== undefined)
-      && deps.stopPresent?.() === false && deps.pausePresent?.() === false;
-    if (known && opts.dryRun !== true && deps.servePolicyLastFailedAtMs?.() !== undefined) {
-      settleFailure(`${SERVE_POLICY_CONTAINER} matches its resource policy, mount plan and image`);
+    // A stopped or paused instance is left as it is.
+    const settled = allRead && deps.stopPresent?.() === false && deps.pausePresent?.() === false;
+    if (settled && opts.dryRun !== true && deps.servePolicyLastFailedAtMs?.() !== undefined) {
+      settleFailure(`${SERVE_POLICY_CONTAINER} ${matches}`);
     }
     return outcome(false, decision.reason);
   }
@@ -462,7 +463,8 @@ export function runServePolicyCycle(
     error = err instanceof Error ? err.message : String(err);
   }
   if (error === undefined) {
-    settleFailure(`${SERVE_POLICY_CONTAINER} was replaced, is healthy, and no known drift is left`);
+    // With a reading missing, the record stays too: the first pass that can read everything closes the page.
+    if (allRead) settleFailure(`${SERVE_POLICY_CONTAINER} was replaced, is healthy and now ${matches}`);
     deps.log("deploy.serve_policy_replaced", rows);
     return outcome(true, decision.reason);
   }
