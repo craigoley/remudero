@@ -3187,6 +3187,36 @@ function logProofSlotWait(line: string, checkout: string): void {
   if (step === "test_slot.waiting") recordProofCpuWait(step, { ...fields, checkout, pr_url: reviewLanePr.getStore()?.prUrl ?? null });
 }
 
+/** The time a review stands still: at least one of its proofs waits for a CPU place or a test slot, and none runs. Proofs
+ *  of one review wait side by side, so adding up their own waits could count more time than the review took. */
+class ReviewProofWaits {
+  private readonly proofs = { waiting: 0, running: 0 };
+  private sinceMs: number | undefined;
+  private totalMs = 0;
+
+  count(kind: "waiting" | "running", change: 1 | -1): void {
+    this.totalMs = this.stoodStillMs();
+    this.proofs[kind] += change;
+    this.sinceMs = this.proofs.waiting > 0 && this.proofs.running === 0 ? systemClock.now() : undefined;
+  }
+
+  stoodStillMs(): number {
+    return this.totalMs + (this.sinceMs === undefined ? 0 : Math.max(0, systemClock.now() - this.sinceMs));
+  }
+}
+
+const proofWaits = new AsyncLocalStorage<ReviewProofWaits>();
+
+/** Run one review with a count of its own, whoever started it: a sweep, a run's own lane or `rmd review` by hand. */
+export function countingProofWaits<R>(review: () => R): R {
+  return proofWaits.run(new ReviewProofWaits(), review);
+}
+
+/** The current review's proof waits; undefined for a proof that runs outside a review. */
+export function reviewProofWaits(): ReviewProofWaits | undefined {
+  return proofWaits.getStore();
+}
+
 /** The async spawner every review proof runs through; `admit` is the host-wide CPU admission (W1-T15002). A proof that needs
  *  a test slot too takes both at once through `cpuLine` (W1-T18129), so it holds neither while it waits for the other. */
 export function asyncProofSpawnerWith(admit: (signal?: AbortSignal) => Promise<ProofCpuAdmission>, cpuLine?: () => ProofCpuLine): AsyncProofSpawner {
@@ -3196,14 +3226,22 @@ export function asyncProofSpawnerWith(admit: (signal?: AbortSignal) => Promise<P
     if (vitest && !existsSync(cwd)) throw new ProofCwdMissingError(cwd);
     // Wait before taking CPU admission or starting the child's timeout. Test-slot reports queue waits on stderr.
     const waitBoundMs = vitest ? reviewSlotWaitBoundMs(timeoutMs) : undefined;
-    const slot = vitest ? await acquireTestSlotAsync(VITEST_PROOF_SLOT_LABEL, { waitBoundMs, proofCpu: cpuLine?.(), signal, log: line => logProofSlotWait(line, cwd) }) : undefined;
-    let admission = slot?.proofCpu;
+    const waits = reviewProofWaits();
+    waits?.count("waiting", 1);
+    let state: "waiting" | "running" = "waiting";
+    let slot: TestSlotLease | undefined, admission: ProofCpuAdmission | undefined;
     try {
+      slot = vitest ? await acquireTestSlotAsync(VITEST_PROOF_SLOT_LABEL, { waitBoundMs, proofCpu: cpuLine?.(), signal, log: line => logProofSlotWait(line, cwd) }) : undefined;
+      admission = slot?.proofCpu;
       signal?.throwIfAborted();
       if (waitBoundMs !== undefined && slot?.outcome === "wait_bound_exceeded") throw new SlotWaitExceededError(slot.waitedMs);
       admission ??= await admit(signal);
+      waits?.count("running", 1);
+      waits?.count("waiting", -1);
+      state = "running";
       return await spawnPreparedProofAsync(command, args, cwd, timeoutMs, slot, timedChild, signal);
     } finally {
+      waits?.count(state, -1);
       admission?.release();
       slot?.release();
     }
