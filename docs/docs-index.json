@@ -1898,6 +1898,12 @@
       "grepHint": "Trace and document the existing escalation close path for sweep reuse"
     },
     {
+      "path": "docs/research/followup-w1-t10990-strike-ladder-entry.md",
+      "title": "Strike ladder entry predicates and widening effects",
+      "summary": "Sweep reaches the strike ladder through a judged strike stop, a blocker past its",
+      "grepHint": "Strike ladder entry predicates and widening effects"
+    },
+    {
       "path": "docs/research/host-janitor-archive-locus.md",
       "title": "Host janitor and transcript archive placement",
       "summary": "The 2026-12-18 Azure verification found the worker mount and the checkout defaults.",
