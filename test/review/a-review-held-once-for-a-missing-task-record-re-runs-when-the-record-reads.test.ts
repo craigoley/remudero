@@ -69,13 +69,15 @@ function fixture(t: TestContext) {
       openPrRows: [{
         number: NUMBER, url: URL, headRefName: BRANCH, headRefOid: HEAD, body: BODY, updatedAt: postedAt, autoMergeRequest: null,
         statusCheckRollup: [{ name: "ci-gate", status: "COMPLETED", conclusion: "SUCCESS" },
-          { context: "remudero-review", state: "PENDING", description: status.description, startedAt: postedAt, statusId: status.id }],
+          { context: "remudero-review", state: "PENDING", description: status.description, startedAt: postedAt }],
       }],
       fetchAsync: async (args) => {
         const endpoint = args[1] ?? "";
         if (endpoint.includes("/files")) return [{ filename: "src/example.ts" }];
         if (endpoint.endsWith(`/pulls/${NUMBER}`)) return { mergeable: true, mergeable_state: "clean" };
-        if (endpoint.includes("/statuses?")) return [{ context: "remudero-review", state: "pending", ...status }];
+        const posted = [{ context: "remudero-review", state: "pending", created_at: postedAt, ...status }];
+        if (endpoint.includes("/statuses?")) return posted;
+        if (/\/status(?:\?|$)/.test(endpoint)) return { state: "pending", statuses: posted };
         return [];
       },
       requiredContexts: () => ["ci-gate"], readCiGateRequired: () => [],
