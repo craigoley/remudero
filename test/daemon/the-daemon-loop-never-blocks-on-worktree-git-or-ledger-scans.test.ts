@@ -236,10 +236,12 @@ test("W1-T12753 criterion 7: unattributed_ms is the lag neither the meter nor th
     profiler.observe({ lagMs: 1, intervalMs: 40 }, (step, extra) => rows.push({ step, ...extra }));
     assert.equal(await profiler.ready(), true);
     await sleep(200);
-    holdTheLoop(60); // the pause of a busy host, with a row of its own
-    await sleep(300);
+    holdTheLoop(250); // the pause of a busy host
+    const pause = await waitFor(() => stallOf(rows, 0));
+    assert.ok(Number(pause.lag_ms) < 2500, `the pause has a row of its own, lag_ms ${pause.lag_ms}`);
     holdTheLoop(3000);
     const row = await waitFor(() => stallOf(rows, 2500));
+    assert.notEqual(row, pause, "the row of the stall, not the row of the pause");
     const lagMs = Number(row.lag_ms);
     assert.ok(lagMs >= 2500, `lag_ms ${lagMs}`);
     assert.equal(row.unattributed_ms, Math.max(0, lagMs - Number(row.sync_spawn_ms) - Number(row.profiled_ms)));
