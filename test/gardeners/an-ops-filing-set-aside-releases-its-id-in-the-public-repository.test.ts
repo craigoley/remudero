@@ -52,13 +52,17 @@ function world(t: TestContext) {
   });
   const rows: Row[] = [];
   const log = (step: string, extra: Record<string, unknown> = {}): void => void rows.push({ ...extra, step });
-  const gh = { open: new Map<string, Array<{ url: string }>>(), state: new Map<string, string>(), creates: [] as string[] };
+  const gh = { open: new Map<string, Array<{ url: string }>>(), state: new Map<string, string>(), creates: [] as string[], heads: new Map<string, string>() };
   const landingGh = (args: string[]): string => {
     const repo = args.includes("--repo") ? args[args.indexOf("--repo") + 1]! : "none";
+    if (args[0] === "pr" && args[1] === "list" && args.includes("closed")) {
+      return JSON.stringify(gh.creates.filter((url) => gh.state.get(url) === "CLOSED").map((url) => ({ url, state: "CLOSED", headRefOid: gh.heads.get(url) })));
+    }
     if (args[0] === "pr" && args[1] === "list") return JSON.stringify(gh.open.get(repo) ?? []);
     if (args[0] === "pr" && args[1] === "create") {
       const url = `https://github.com/${repo}/pull/${9000 + gh.creates.length + 1}`;
       gh.creates.push(url);
+      gh.heads.set(url, (repo === `${OPS.owner}/${OPS.repo}` ? ops : pub).origin.git("rev-parse", `refs/heads/${args[args.indexOf("--head") + 1]}`));
       gh.open.set(repo, [{ url }]);
       return url;
     }
