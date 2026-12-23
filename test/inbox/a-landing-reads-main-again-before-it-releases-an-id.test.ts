@@ -130,8 +130,14 @@ test("W1-T17989 criterion 3: invariant:unlanded-id-still-released — a refused 
     assert.equal(w.ref(), "");
     assert.deepEqual(w.rows.filter(r => r.step === "task_id.reservation_released").map(r => r.reserved_id), [ID]);
     assert.equal(w.reads, 2, "release resolves main again even when it has not advanced");
-    assert.equal(w.calls.filter(args => args[0] === "fetch").length, 2);
-    const searches = w.calls.filter(args => args[0] === "grep").map(args => args[4]);
+    // W1-T17987: before the deletion, the release itself asks whether any live branch files the id. That is one object-only
+    // fetch, which moves no origin/main, and one search over the listed heads. Both are counted apart from the landing's.
+    const [ofRelease, ofLanding] = [true, false].map(own => w.calls.filter(args => args[0] === "fetch" && args.includes("--refmap=") === own));
+    assert.equal(ofLanding?.length, 2);
+    assert.equal(ofRelease?.length, 1);
+    const [byRelease, byLanding] = [true, false].map(own => w.calls.filter(args => args[0] === "grep" && args.includes("--full-name") === own));
+    assert.equal(byRelease?.length, 1);
+    const searches = byLanding?.map(args => args[4]);
     assert.deepEqual(searches, advances ? [w.firstMain, w.newestMain] : [w.firstMain]);
   });
 });

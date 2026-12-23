@@ -303,6 +303,7 @@ test("W1-T17987: a record that merges while the landing's preflight runs keeps i
   assert.equal(merged, true, "the record merged while the landing was running");
   assert.deepEqual(batch.setAside.map((r) => r.path), [pathOf(id)]);
   assert.equal(w.refSha(id), sha, "the merged record keeps its reservation");
-  assert.equal(asideRow(w, id)?.id_release, "kept_filed");
+  assert.equal(asideRow(w, id)?.id_release, "kept_main_holds_path", "W1-T17989's second read of main answers before the release does");
+  assert.equal(asideRow(w, id)?.id_release_detail, `origin/main holds ${pathOf(id)}`);
   assert.deepEqual(w.steps("task_id.reservation_released"), []);
 });
