@@ -23,6 +23,8 @@ const GATE_SCRIPT = "scripts/write-only-ledger-step-ratchet.mjs";
 const WRITE_ONLY = "scripts/write-only-ledger-step-baseline.json";
 /** Its first and last lines are far enough apart for each side of the merge to change one. */
 const writeOnly = (first: string, last: string) => json({ first, a: 1, b: 2, c: 3, d: 4, e: 5, last });
+/** A template, so this file's own text carries no relative import (W1-T9864). */
+const importLine = (specifier: string) => `import ${JSON.stringify(specifier)};\n`;
 const depsLine = (name: string) => `${["export", "interface", `${name}Deps`].join(" ")} {}\n`;
 
 /** Files whose names or bytes a by-id read could frame wrongly. */
@@ -38,7 +40,7 @@ const START: Files = {
   "src/empty.ts": "",
   "src/no-newline.ts": "export const tail = 1;",
   "src/wide — name.ts": "export const wide = \"é — 語\";\n",
-  "test/a missing/b.test.ts": "import \"../../src/one.js\";\n",
+  "test/a missing/b.test.ts": importLine("../../src/one.js"),
   "test/c.test.ts": "export {};\n",
 };
 /** The population and the reach tree, less what the merge lands. */
@@ -62,7 +64,7 @@ function merge(t: TestContext) {
   symlinkSync("one.ts", join(origin.dir, "src/link.ts"));
   const base = commit(origin, START, "m0");
   origin.git("checkout", "-q", "-b", "pr");
-  const headSha = commit(origin, { "src/land.ts": `import "./one.js";\n${depsLine("Land")}`, "test/land.test.ts": "import \"../src/land.js\";\n",
+  const headSha = commit(origin, { "src/land.ts": `${importLine("./one.js")}${depsLine("Land")}`, "test/land.test.ts": importLine("../src/land.js"),
     [WRITE_ONLY]: writeOnly("pr changed", "main") }, "pr");
   origin.git("update-ref", "refs/pull/1/head", headSha);
   origin.git("checkout", "-q", "main");
