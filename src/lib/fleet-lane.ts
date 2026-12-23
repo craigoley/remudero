@@ -435,11 +435,11 @@ const RESEARCH_FOLLOWUP = /^follow-up harvest \[research\]: /;
 
 /** W1-T17998: words that name a fault someone saw. Broad on purpose: a follow-up that matches one is filed as before. */
 const FAULT_WORDS = new RegExp(`\\b(?:${[
-  "fail(?:s|ed|ing|ure|ures)?", "red", "broken?", "breaks", "stale", "wrong(?:ly)?", "errors?", "flak\\w+", "time[sd]?[- ]?outs?", "crash\\w*",
+  "fail(?:s|ed|ing|ure|ures)?", "red", "broken?", "breaks", "stale", "wrong(?:ly)?", "flak\\w+", "time[sd]?[- ]?outs?", "crash\\w*",
   "leak\\w*", "stuck", "stall\\w*", "regress\\w*", "bugs?", "defects?", "faults?", "incorrect\\w*", "mislead\\w*", "never", "lost", "loses",
   "duplicate\\w*", "conflict\\w*", "refus\\w+", "exceed\\w*", "overrun\\w*", "denied", "wasted", "contradict\\w*", "drift\\w*", "mismatch\\w*",
   "disagree\\w*", "bad", "violat\\w*", "unsafe", "insecure", "security", "exposed", "vulnerab\\w*", "OOM", "killed", "hangs?", "hung", "hanging",
-  "corrupt\\w*",
+  "corrupt\\w*", "\\w*errors?", "\\w*exceptions?", "throws?", "thrown", "threw",
 ].join("|")})\\b`, "i");
 
 /** W1-T17998: the question of a research follow-up whose draft lists only note files, or undefined when it is to be filed.

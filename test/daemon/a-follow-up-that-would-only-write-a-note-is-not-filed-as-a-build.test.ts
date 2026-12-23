@@ -87,7 +87,8 @@ test("W1-T17998 criterion 1: a pass that only declined notes still writes its ro
 
 test("W1-T17998 criterion 2: a follow-up that names a fault is still filed", (t) => {
   for (const [n, text] of ["trace why the shard test fails on a busy host", "find what leaks the worker folder", "read the stale record of the slot owner",
-    "name the caller that hangs at shutdown", "check a timeout seen in the census", "look at a security risk in the token read"].entries()) {
+    "name the caller that hangs at shutdown", "check a timeout seen in the census", "look at a security risk in the token read",
+    "trace why the census test throws TypeError at startup", "find which call ends in a TimeoutException", "count the RangeErrors the loop reports"].entries()) {
     const finding = followup(200 + n, text, ["docs/recon/note.md"]);
     const l = lane(t, [finding]);
     assert.deepEqual(triageFleetLane(l.deps()).filed, [finding.id], text);
