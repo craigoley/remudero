@@ -15,7 +15,6 @@ import { isDeepStrictEqual } from "node:util";
 
 import { childEntrySpawnedRow, CHILD_ENTRY_SPAWNED_STEP, engineChildEntryArgv, type EngineChildLaunch } from "./child-entry-argv.js";
 import { systemClock } from "./clock.js";
-import { GARDEN_CHILD_NICENESS } from "./garden-registry.js";
 import { childHeapPolicyArgs } from "./daemon-memory-policy.js";
 import { type EnginePinOptions, type EngineRef, type EngineRefreshLag, listEngines, newestCurrentEngine, type NewestEngineOptions, pinEngineForRun, refreshEngineFromCodeTree } from "./engine-tree.js";
 import { childEntryStoreRoot } from "./child-entry-store.js";
@@ -765,8 +764,11 @@ const ioniceNoSuchProcess = (error: unknown): boolean => {
   return noSuchProcess(error) || /no such process/i.test(`${String(e?.stderr ?? "")}\n${String(e?.message ?? "")}`);
 };
 
+/** A run child's CPU niceness: below the daemon, above housekeeping such as a garden pass. */
+export const RUN_CHILD_NICENESS = 10;
+
 /**
- * W1-T13968: lowers a run child the daemon just started to a garden child's niceness ({@link GARDEN_CHILD_NICENESS}) and a test
+ * W1-T13968: lowers a run child the daemon just started to {@link RUN_CHILD_NICENESS} and a test
  * child's IO class, so the builds, fixes and reviews it starts never compete with the daemon's one-threaded loop on equal terms.
  * Its descendants (worker CLIs, git, tests) inherit both, and a test child's own `nice -n` still lowers it further, relative to
  * this. Nice, not a cap: an idle CPU is still the child's. NEVER throws and never delays the spawn: the IO class change runs
@@ -798,7 +800,7 @@ export function lowerRunChildPriority(pid: number, log: Log, opts: RunChildPrior
   };
   const allWritten = (): Promise<void> => Promise.all(written).then(() => undefined);
   try {
-    (opts.setPriority ?? osSetPriority)(pid, GARDEN_CHILD_NICENESS);
+    (opts.setPriority ?? osSetPriority)(pid, RUN_CHILD_NICENESS);
   } catch (error) {
     // A child already gone cannot be reniced, and that is not the host refusing; any other error is noted once.
     if (!noSuchProcess(error)) refused("nice", error);
