@@ -2305,6 +2305,18 @@ export function sleepSync(ms: number): void {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 }
 
+/** W1-T18340: what each slot this process still holds does when the process exits. */
+const slotsHeldAtExit = new Set<() => void>();
+const releaseSlotsAtExit = (): void => { for (const releaseHeld of [...slotsHeldAtExit]) releaseHeld(); };
+/** One listener serves every held slot; it goes with the last one. */
+function releaseSlotAtExit(releaseHeld: () => void): () => void {
+  if (slotsHeldAtExit.size === 0) process.on("exit", releaseSlotsAtExit);
+  slotsHeldAtExit.add(releaseHeld);
+  return () => {
+    if (slotsHeldAtExit.delete(releaseHeld) && slotsHeldAtExit.size === 0) process.removeListener("exit", releaseSlotsAtExit);
+  };
+}
+
 /** Same host and pid namespace: the holder's pid names a process here. */
 function holderPidProbeable(held: TestSlotHolder, opts: Required<Pick<TestSlotOptions, "hostname" | "pidNamespace">>): boolean {
   const myNs = opts.pidNamespace();
@@ -3087,9 +3099,12 @@ function* testSlotPolls(label: string, opts: TestSlotOptions, maximum: number,
             const acquiredAt = clock.now();
             let held = true;
             let closed = false;
+            let leaveExit = (): void => {};
+            let exiting = false;
             const close = (): void => {
               if (closed) return;
               closed = true;
+              leaveExit();
               closeSync(fd);
             };
             const stillOwnsRecord = (): boolean => {
@@ -3103,6 +3118,13 @@ function* testSlotPolls(label: string, opts: TestSlotOptions, maximum: number,
             const parentClaim = JSON.stringify({ path, pid: process.pid, nonce: ownerNonce, start: processStart, concurrency });
             const proofCpu = cpuPlace;
             cpuPlace = undefined;
+            // W1-T18340: a command can return while its proof still runs, and then no `finally` releases the slot.
+            // INVARIANT marked-work-keeps-its-slot: a work identity covers a tree that can outlive this process.
+            if (!privateWriter && (opts.pid ?? process.pid) === process.pid) leaveExit = releaseSlotAtExit(() => {
+              exiting = true;
+              try { if (readTestSlotHolder(path, fstatSync(fd))?.workIdentity === undefined) admittedLease?.release(); }
+              catch (error) { cleanupLog({ step: "test_slot.release_failed", label, path, error: String(error) }); }
+            });
             return admittedLease = {
               outcome: "acquired", executionAllowed: true, concurrency, waitedMs, ...(proofCpu ? { proofCpu } : {}),
               ...((opts.pid ?? process.pid) === process.pid && sameHost(host(), hostname()) && processStart ? {
@@ -3159,7 +3181,7 @@ function* testSlotPolls(label: string, opts: TestSlotOptions, maximum: number,
                       : reclaimStaleLock(path, { parseHolder: parseTestSlotHolder, isStale: ours, onReclaim: () => {}, onLostReclaim: () => {} });
                     held = false; close();
                     if (result.outcome !== "reclaimed" && result.outcome !== "missing") cleanupLog({ step: "test_slot.release_lost", label, path });
-                    else recordHold(acquiredAt, concurrency);
+                    else if (!exiting) recordHold(acquiredAt, concurrency); // A hold cut short by an exit is no measure of the work.
                     return;
                   } catch (error) {
                     // Preserve the latest failure for the bounded terminal cleanup receipt.
