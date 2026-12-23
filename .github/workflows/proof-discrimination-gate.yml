@@ -43,5 +43,8 @@ jobs:
         run: |
           command -v bwrap || { sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends bubblewrap; } || true
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+      # A setting, not an argument: a head cut before W1-T18428 ignores it, where an unknown argument would fail its check.
       - name: Reject non-discriminating acceptance proofs
-        run: node --import tsx scripts/proof-discrimination-gate.mjs --separate-trees
+        env:
+          RMD_PROOF_SEPARATE_TREES: "1"
+        run: node --import tsx scripts/proof-discrimination-gate.mjs

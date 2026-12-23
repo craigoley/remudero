@@ -42,7 +42,7 @@ function checkout(t: TestContext, extra: Record<string, string> = {}) {
 
 type Run = { proof: string; root: string; env: Record<string, string> };
 /** The command-line entry over a fixture head, with the sandbox probe and each proof's run answered here. */
-async function runCheck(t: TestContext, proofs: string[], status: unknown, argv: string[] = ["--separate-trees"], addTree?: () => { status: number; stderr: string }) {
+async function runCheck(t: TestContext, proofs: string[], status: unknown, addTree?: () => { status: number; stderr: string }) {
   const { repo, headSha } = checkout(t);
   const runs: Run[] = [];
   const out: string[] = [];
@@ -50,7 +50,8 @@ async function runCheck(t: TestContext, proofs: string[], status: unknown, argv:
     if (addTree !== undefined && args[0] === "worktree" && args[1] === "add") return addTree();
     return { status: 0, stdout: repo.git(...(args as [string])), stderr: "", root };
   };
-  const code: number = await gate.mainConcurrent(["--event-path", "event.json", ...argv], {
+  const code: number = await gate.mainConcurrent(["--event-path", "event.json"], {
+    env: { [gate.SEPARATE_TREES_ENV]: "1" },
     root: repo.dir, git, probeSandbox: () => status,
     readPayload: () => ({ readable: true, body: body(proofs), baseSha: "base-tip", headSha }),
     mergeBase: () => ({ ok: true, mergeBase: "fork" }),
@@ -83,17 +84,17 @@ test("W1-T18428 criterion 1: every proof runs in its own checkout of the head, s
   assert.ok(runs.every((run) => !existsSync(run.root)), "the checkouts are removed afterwards");
   assert.equal(repo.git("worktree", "list").trim().split("\n").length, 1);
   const workflow = readFileSync(join(REPO_ROOT, gate.PROOF_DISCRIMINATION_WORKFLOW), "utf8");
-  assert.match(workflow, /run: node --import tsx scripts\/proof-discrimination-gate\.mjs --separate-trees$/m);
+  assert.match(workflow, new RegExp(`${gate.SEPARATE_TREES_ENV}: "1"\n +run: node --import tsx scripts/proof-discrimination-gate\\.mjs$`, "m"));
   assert.match(workflow, /persist-credentials: false/);
 });
 
-test("W1-T18428 criterion 1: a checkout that can't be cut stops the check, and a local run without the flag stays as it was", async (t) => {
-  await assert.rejects(runCheck(t, [PROOF], { mode: "bwrap" }, undefined, () => ({ status: 128, stderr: "fatal: no space" })), /no separate checkout for a proof: fatal: no space/);
+test("W1-T18428 criterion 1: a checkout that can't be cut stops the check, and a run by hand stays as it was", async (t) => {
+  await assert.rejects(runCheck(t, [PROOF], { mode: "bwrap" }, () => ({ status: 128, stderr: "fatal: no space" })), /no separate checkout for a proof: fatal: no space/);
   const runs: string[] = [];
   const { repo, headSha } = checkout(t);
   const out: string[] = [];
   await gate.mainConcurrent(["--event-path", "event.json"], {
-    root: repo.dir, probeSandbox: () => assert.fail("a local run probes nothing"),
+    root: repo.dir, env: {}, probeSandbox: () => assert.fail("a run by hand probes nothing"),
     readPayload: () => ({ readable: true, body: body([PROOF]), baseSha: "b", headSha }), mergeBase: () => ({ ok: true, mergeBase: "fork" }),
     resolveCriteria: () => ({ criteria: [{ claim: "it ships", proof: PROOF }], source: "PR body Acceptance block" }), baseline: () => ({}),
     log: { log: (m: string) => out.push(m), error: (m: string) => out.push(m) },

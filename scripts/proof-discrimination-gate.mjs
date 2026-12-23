@@ -455,8 +455,9 @@ function prepareProofDiscrimination(argv, {
   log = console,
   executorDigests = executorDigestsAt,
   writeResult = (path, text) => writeFileSync(path, text),
+  env = process.env,
 } = {}) {
-  const { values } = parseArgs({ args: argv, options: { "event-path": { type: "string" }, "result-path": { type: "string" }, "separate-trees": { type: "boolean" } } });
+  const { values } = parseArgs({ args: argv, options: { "event-path": { type: "string" }, "result-path": { type: "string" } } });
   const eventPath = values["event-path"] ?? process.env.GITHUB_EVENT_PATH;
   if (!eventPath) {
     log.error("proof-discrimination: REFUSED — no event payload path (pass --event-path or set GITHUB_EVENT_PATH)");
@@ -477,7 +478,7 @@ function prepareProofDiscrimination(argv, {
   const { criteria, source } = resolveCriteria(bodyWithRecoveredIdentity(payload.body, identity), payload.headSha, { root });
   const taskId = identity.taskId;
   return { criteria: honouredGuards(criteria, source, taskId), mergeBase: base.mergeBase, runProof, payload, source,
-    taskId, identity, root, baseline, log, executorDigests, writeResult, resultPath: values["result-path"], separateTrees: values["separate-trees"] === true };
+    taskId, identity, root, baseline, log, executorDigests, writeResult, resultPath: values["result-path"], separateTrees: env[SEPARATE_TREES_ENV] === "1" };
 }
 
 /** W1-T15183: the verdict and its log for one evaluated head, the same for both entry points. */
@@ -545,6 +546,9 @@ export function main(argv, deps = {}) {
   if (run.exit !== undefined) return run.exit;
   return reportProofDiscrimination(run, evaluateProofDiscrimination(run.criteria, run.mergeBase, run.runProof));
 }
+
+/** `1` in the workflow: each proof then runs apart from the check ({@link separateProofTrees}). A run by hand leaves it unset. */
+export const SEPARATE_TREES_ENV = "RMD_PROOF_SEPARATE_TREES";
 
 /** What the record says when every proof ran in the proof sandbox; the only value a review reuses. */
 export const RECORD_SANDBOXED = "bwrap";
