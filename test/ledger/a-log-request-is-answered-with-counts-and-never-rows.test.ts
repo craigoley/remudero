@@ -120,7 +120,10 @@ test("W1-T18063 criterion 2: a request that asks for more than the form allows i
   assert.deepEqual(parseLogRequest("{"), { ok: false, why: "the request is not valid JSON" });
   assert.deepEqual(parseLogRequest("[]"), { ok: false, why: "the request must be one JSON object" });
   for (const name of ["accountId", "user.phone", "api_key", "gid", "client.ip"]) assert.match(String(fieldNameRefusal(name)), /can identify/);
-  for (const name of ["duration_ms", "cost.usd", "paid", "valid", "monkeys"]) assert.equal(fieldNameRefusal(name), undefined);
+  const run = ["SSHKey", "APIKEY", "APIKEYS", "APIKeys", "SSH_KEY", "sshKey2", "SSH2Key", "API2KEY", "api_key_1", "apikey", "auth.SSHKey", "AWSSecretKey", "GPGKEYID", "HTTPAuth",
+    "OAUTHTOKEN", "oauth2_ms", "ID", "IDs", "userIDs", "USERID", "userid", "uuid", "CLIENTIP", "clientIPs", "hostip", "IPAddress", "CREDITCARD", "useremail"];
+  for (const name of run) assert.match(String(fieldNameRefusal(name)), /can identify/, name);
+  for (const name of ["duration_ms", "cost.usd", "paid", "valid", "monkeys", "actorPid", "sha256_bytes", "p90Ms", "IOWaitMs", "inputTokens", "skip_count", "schemaValid"]) assert.equal(fieldNameRefusal(name), undefined, name);
 });
 
 test("W1-T18063 criterion 3: an answer prints a reason only as a counted class, folds rare ones into other, and always shows a known error", async (t) => {

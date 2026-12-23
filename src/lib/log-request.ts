@@ -34,7 +34,18 @@ const MATCH_FIELDS = ["run_id", "task_id", "pr_number", "head_sha"] as const;
 /** A word that marks a field as naming a person, an account or a credential. A maximum prints one real value, so a
  *  number under such a name stays out too. */
 const IDENTIFYING_WORDS = new Set(["id", "ids", "account", "accounts", "phone", "email", "mail", "key", "keys", "user", "login",
-  "uid", "gid", "ip", "address", "card", "installation", "secret", "password", "credential", "credentials", "auth", "ssn"]);
+  "uid", "gid", "ip", "ips", "address", "card", "installation", "secret", "password", "credential", "credentials", "auth", "ssn",
+  "passwd", "pwd", "passphrase", "otp", "cvv", "iban"]);
+/** The same words run together with another, as in APIKEY, userid or hostip. Refusing too much only costs a question. */
+const IDENTIFYING_RUN = /^(?:account|address|o?auth|credential|e?mail|key|login|pass(?:word|wd|phrase)|phone|secret|user)|(?:account|address|auth|card|credential|key|login|mail|pass(?:word|wd|phrase)|phone|secret|ssn|user)s?$|^(?:client|dst|host|local|peer|private|public|remote|server|source|src)ips?$/;
+/** Ordinary words that only look like one of those, or like a name ending in "id". */
+const ORDINARY_WORDS = new Set(["accounting", "android", "authenticated", "authoritative", "authority", "authorize",
+  "authorized", "keyword", "keywords", "monkey", "monkeys", "said", "scorecard", "scorecards", "discard", "discards", "wildcard", "wildcards", "avoid", "bid", "did", "grid", "hybrid", "invalid", "mid", "paid", "pid", "pids",
+  "ppid", "rapid", "solid", "unpaid", "valid", "void"]);
+/** Splits a field name into lower-case words at underscores, dots, digits and capitals, an acronym counting as one word. */
+const fieldWords = (name: string): string[] => name.replace(/([a-z])([A-Z])/g, "$1_$2").replace(/([A-Z])([A-Z][a-z])/g, "$1_$2")
+  .toLowerCase().split(/[_.0-9]+/).filter((w) => w !== "");
+const identifies = (word: string): boolean => IDENTIFYING_WORDS.has(word) || (!ORDINARY_WORDS.has(word) && (IDENTIFYING_RUN.test(word) || /ids?$/.test(word)));
 /** A class seen fewer times than this reads "other", because a rare text is close to a quotation. */
 export const LOG_REQUEST_RARE_CLASS_ROWS = 3;
 /** …unless it holds one of these error phrases: a rare crash is what a reader most needs to see. */
@@ -101,8 +112,9 @@ export function fieldNameRefusal(name: string): string | undefined {
   if (name.length > 120 || !/^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*){0,2}$/.test(name)) {
     return `"${name.slice(0, 40)}" is not a field name (a nested field is written outer.inner)`;
   }
-  const words = name.replace(/([a-z0-9])([A-Z])/g, "$1_$2").toLowerCase().split(/[_.]+/);
-  return words.some((w) => IDENTIFYING_WORDS.has(w)) ? `field "${name}" can identify a person, an account or a key, so it is never answered` : undefined;
+  // An acronym with a plural or a digit in it (userIDs, API2KEY) splits in the wrong place, so such a part is read whole as well.
+  const words = [...fieldWords(name), ...name.split(/[_.]/).filter((part) => /[A-Z]{2}/.test(part)).map((part) => part.toLowerCase().replace(/[0-9]+/g, ""))];
+  return words.some(identifies) ? `field "${name}" can identify a person, an account or a key, so it is never answered` : undefined;
 }
 
 function groupField(value: string): string {
