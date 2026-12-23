@@ -537,7 +537,7 @@ Every waiting request is answered in one of three shared reads of the logs: wind
 longer ones. **Ask for a day or less when you can.** A longer window needs more free memory, and it waits or starts again when the
 host runs short. To ask again, use a new name.
 
-Every request has \`instance\` (such as \`core\`), \`form\`, \`since\`, \`steps\` (up to 20 ledger steps) and, if you like, \`until\` and \`where\`
+Every request has \`instance\` (such as \`core\`, \`console\` or \`site\`; each is answered from its own logs), \`form\`, \`since\`, \`steps\` (up to 20 ledger steps) and, if you like, \`until\` and \`where\`
 (exact values of the text fields below; group \`by\` any other field instead).
 
 | form | answers | extra fields |

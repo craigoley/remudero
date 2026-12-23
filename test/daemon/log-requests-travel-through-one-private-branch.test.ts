@@ -214,7 +214,7 @@ test("W1-T18063 criterion 8: invariant:answers-change-nothing: only the log-requ
   await t.test("the live ports name the state directory's private repository", () => {
     const dir = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}log-requests-`));
     try {
-      const live = liveLogRequestPorts({ stateDir: dir, repo: "remudero", primary: true, entry: "x.ts", execArgv: [], gh: async () => ({}), clock: clockFromMillisFn(() => 0), log: () => {} });
+      const live = liveLogRequestPorts({ stateDir: dir, owner: "acme", repo: "remudero", primary: true, entry: "x.ts", execArgv: [], gh: async () => ({}), registry: () => undefined, clock: clockFromMillisFn(() => 0), log: () => {} });
       assert.deepEqual(live.destination(), { off: "no private plan destination is named" });
       writeFileSync(join(dir, "plan-destination.json"), "{not json");
       assert.match(JSON.stringify(live.destination()), /not valid JSON/);

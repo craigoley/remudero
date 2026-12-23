@@ -2057,6 +2057,8 @@ export interface DaemonDeps {
    * another repo. Optional: omitted, the guard does not fire and every existing caller is byte-identical. A guard
    * that defaults to refusing is the shape that stops the fleet (W1-T988). */
   targetRepo?: string;
+  /** {@link targetRepo} as `owner/name`: whose private repository takes the review reasons (W1-T18390). */
+  targetRepository?: string;
   /** The open-sibling observation's two halves, forwarded into this tick's {@link NextRunnableOpts}; see
    *  those fields' docs in drain.ts. This is the lane that dispatches: measured over the ledger union,
    *  347 boots and 558 run starts against 16 drain starts. Trap: never fold these into `isOpenPr`. */
@@ -9482,9 +9484,10 @@ export async function runDaemon(
   // Started beside the tick's sweeps and on the due-rungs timer, never awaited: one pass at a time, and a pass that fails or throws
   // changes nothing the daemon does. Omitted: the live mirror in a live process, none under test; `null` turns it off.
   const reviewReasonsStateDir = deps.fleetLane?.stateDir ?? deps.plainBackfill?.stateDir;
+  const reviewReasonsPorts = reviewReasonsStateDir === undefined ? undefined
+    : liveReviewReasonsMirrorPorts(reviewReasonsStateDir, { code: deps.targetRepository, gh: (args) => ghJsonAsync(args), clock: daemonClock, log });
   const reviewReasonsPass = deps.mirrorReviewReasons === undefined
-    ? (reviewReasonsStateDir === undefined || deriveLedgerActor() === "test" ? undefined
-      : () => mirrorReviewReasons(liveReviewReasonsMirrorPorts(reviewReasonsStateDir, { gh: (args) => ghJsonAsync(args), clock: daemonClock, log })))
+    ? (reviewReasonsPorts === undefined || deriveLedgerActor() === "test" ? undefined : () => mirrorReviewReasons(reviewReasonsPorts))
     : deps.mirrorReviewReasons ?? undefined;
   let reviewReasonsInFlight: Promise<unknown> | undefined;
   const startReviewReasonsMirror = (): void => {
