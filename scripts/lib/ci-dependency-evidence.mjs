@@ -10,6 +10,8 @@ import { gitOrThrow } from './git.mjs';
 // The producer's digest/context must arrive separately from its artifact (job outputs).
 export const CI_DEPENDENCY_EVIDENCE_SCHEMA = 'rmd-ci-dependency-evidence/v1';
 export const CI_DEPENDENCY_EVIDENCE_MAX_BYTES = 65536;
+/** The ci.yml jobs that run the protected-base producer (W1-T18369): light-gates for itself, squash-trailer-gate for the test shards. */
+const PRODUCER_JOBS = new Set(['commitlint', 'squash-trailer-gate']);
 const SHA = /^[a-f0-9]{40}$/;
 const DIGEST = /^[a-f0-9]{64}$/;
 const ID = /^[A-Za-z0-9]+(?:-[A-Za-z0-9]+)+$/;
@@ -29,7 +31,7 @@ export function readCiDependencyEvidence(path, expected) {
         expected.repository.split('/').some(part => part === '.' || part === '..') ||
         ![expected.head, expected.base, expected.producerSha].every(value => typeof value === 'string' && SHA.test(value)) ||
         ![expected.runId, expected.attempt].every(value => typeof value === 'string' && /^[1-9][0-9]*$/.test(value)) ||
-        expected.producerJob !== 'commitlint' || !DIGEST.test(expected.digest) ||
+        !PRODUCER_JOBS.has(expected.producerJob) || !DIGEST.test(expected.digest) ||
         !Number.isSafeInteger(expected.nowMs) || expected.nowMs < 0 || !Number.isSafeInteger(expected.maxAgeMs) || expected.maxAgeMs <= 0 ||
         typeof path !== 'string' || !isAbsolute(path) || !isAbsolute(expected.runnerTemp) || !isAbsolute(expected.checkout)) {
       return refuse('invocation context unavailable or malformed');
@@ -98,7 +100,7 @@ export function ciDependencyEvidenceForInvocation(argv, env = process.env, cwd =
     return readCiDependencyEvidence(env.RMD_CI_DEPENDENCY_EVIDENCE, {
       actions: true, repository: env.GITHUB_REPOSITORY, head, base,
       producerSha: env.RMD_CI_DEPENDENCY_PRODUCER_SHA,
-      runId: env.GITHUB_RUN_ID, attempt: env.GITHUB_RUN_ATTEMPT, producerJob: 'commitlint',
+      runId: env.GITHUB_RUN_ID, attempt: env.GITHUB_RUN_ATTEMPT, producerJob: env.RMD_CI_DEPENDENCY_PRODUCER_JOB ?? 'commitlint',
       digest: env.RMD_CI_DEPENDENCY_DIGEST,
       nowMs: Date.now(), maxAgeMs: 2 * 60 * 60 * 1000,
       runnerTemp: env.RUNNER_TEMP, checkout: cwd,
@@ -145,7 +147,7 @@ export async function produceCiDependencyEvidence(context, { request = path => g
       typeof context.repository !== 'string' || !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(context.repository) ||
       context.repository.split('/').some(part => part === '.' || part === '..') ||
       ![context.head, context.base, context.producerSha].every(value => typeof value === 'string' && SHA.test(value)) ||
-      context.producerSha !== context.base || context.producerJob !== 'commitlint' ||
+      context.producerSha !== context.base || !PRODUCER_JOBS.has(context.producerJob) ||
       ![context.runId, context.attempt].every(value => typeof value === 'string' && /^[1-9][0-9]*$/.test(value)) ||
       !isAbsolute(context.checkout ?? '') || !Number.isSafeInteger(context.nowMs) || context.nowMs < 0) {
     throw new Error('CI dependency producer context unavailable or malformed');

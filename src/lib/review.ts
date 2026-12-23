@@ -5561,8 +5561,11 @@ export function judgeCriterion(
           met = false;
           if (proofFailureOutput === undefined) proofFailureOutput = whitelisted.failureOutput;
           proofLoad = whitelisted.kind === "test" ? whitelisted.executionLoad : undefined;
+          // W1-T17967: with the reviewer's own FAIL the criterion IS unmet (W1-T15607), so say so and keep the objection.
+          const objection = classifyDowngrade(semanticClause).text ?? "the FAIL line named no reason";
           reason = `${reason} — NOTE: proof (${whitelisted.kind}: ${whitelisted.label}) ${why}; inconclusive under ` +
-            `host load, not an unmet criterion — the review is pending until a re-review at lower load`;
+            (semantic === false ? `host load — NOTE: reviewer judged the criterion unmet: ${objection}`
+              : `host load, not an unmet criterion — the review is pending until a re-review at lower load`);
         };
         const risingLoadTimeoutReason = "timed out while host load rose (load1 and CPU pressure both higher at its end); " +
           "hosted CI passed the same file at this head";
@@ -8376,11 +8379,19 @@ export const reviewLaneCancellation = new AsyncLocalStorage<AbortSignal>();
  *  review inside it, so the review's own lookups learn the PR's lifetime without another GitHub read. */
 export const reviewLanePr = new (class extends AsyncLocalStorage<{ prUrl?: string; createdAt?: string }> {
   /** W1-T16175: enter `lane` for a review its sweep admitted at `admittedAtMs` (a number, or its decimal text across a
-   *  process boundary). Anything else, like a plain `run`, carries no admission. */
-  admitted<R>(lane: { prUrl?: string; createdAt?: string }, admittedAtMs: unknown, callback: () => R): R {
-    const at = typeof admittedAtMs === "string" && /^\d+$/.test(admittedAtMs) ? Number(admittedAtMs) : admittedAtMs;
-    if (typeof at === "number" && Number.isSafeInteger(at) && at > 0) reviewAdmittedAtMs.set(lane, at);
+   *  process boundary). Anything else, like a plain `run`, carries no admission. `startedAtMs` is when a review with a
+   *  process of its own began, which may be long after its admission: it waits for memory first. */
+  admitted<R>(lane: { prUrl?: string; createdAt?: string }, admittedAtMs: unknown, callback: () => R, startedAtMs?: unknown): R {
+    const at = epochMsOf(admittedAtMs), started = epochMsOf(startedAtMs);
+    if (at !== undefined) reviewAdmittedAtMs.set(lane, at);
+    if (started !== undefined) reviewStartedAtMs.set(lane, started);
     return this.run(lane, callback);
+  }
+
+  /** When this review's own process began; undefined for a review that runs inside its sweep's process. */
+  startedAtMs(): number | undefined {
+    const lane = this.getStore();
+    return lane && reviewStartedAtMs.get(lane);
   }
 
   admittedAtMs(): number | undefined {
@@ -8389,21 +8400,31 @@ export const reviewLanePr = new (class extends AsyncLocalStorage<{ prUrl?: strin
   }
 })();
 const reviewAdmittedAtMs = new WeakMap<object, number>();
+const reviewStartedAtMs = new WeakMap<object, number>();
+
+/** A time in epoch ms, given as a number or as its decimal text; anything else is no time. */
+function epochMsOf(value: unknown): number | undefined {
+  const at = typeof value === "string" && /^\d+$/.test(value) ? Number(value) : value;
+  return typeof at === "number" && Number.isSafeInteger(at) && at > 0 ? at : undefined;
+}
 
 /** W1-T16175: how a parent hands a review's admission to the `rmd review` process it starts for that review. */
 const REVIEW_ADMITTED_AT_ENV = "RMD_REVIEW_ADMITTED_AT_MS";
+const REVIEW_STARTED_AT_ENV = "RMD_REVIEW_STARTED_AT_MS";
 
-/** `env` for a review's child process: this review's admission, never one inherited from `env`. */
+/** `env` for a review's child process: this review's admission and start, never ones inherited from `env`. */
 export function reviewAdmissionEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
-  return { ...env, [REVIEW_ADMITTED_AT_ENV]: reviewLanePr.admittedAtMs()?.toString() };
+  return { ...env, [REVIEW_ADMITTED_AT_ENV]: reviewLanePr.admittedAtMs()?.toString(),
+    [REVIEW_STARTED_AT_ENV]: reviewLanePr.startedAtMs()?.toString() };
 }
 
 /** Run `review` under the admission this process was handed, read once and deleted so no proof child inherits it. */
 export function underHandedReviewAdmission<R>(review: () => R, env: NodeJS.ProcessEnv = process.env): R {
-  const handed = env[REVIEW_ADMITTED_AT_ENV];
+  const handed = env[REVIEW_ADMITTED_AT_ENV], started = env[REVIEW_STARTED_AT_ENV];
   if (handed === undefined) return review();
   delete env[REVIEW_ADMITTED_AT_ENV];
-  return reviewLanePr.admitted({ ...reviewLanePr.getStore() }, handed, review);
+  delete env[REVIEW_STARTED_AT_ENV];
+  return reviewLanePr.admitted({ ...reviewLanePr.getStore() }, handed, review, started);
 }
 
 /** BACKSTOP (W1-T16175): the sweep's `pendingCeilingMinutes`, past which it reclaims a review that has not settled.
@@ -8411,13 +8432,15 @@ export function underHandedReviewAdmission<R>(review: () => R, env: NodeJS.Proce
 export const REVIEW_PENDING_CEILING_MINUTES = 60;
 
 /** The longest this review's proof may wait for a test slot and still run `timeoutMs` before the ceiling.
- *  Undefined outside an admitted review, which keeps the slot's default bound. */
+ *  Undefined outside an admitted review, which keeps the slot's default bound. The sweep reclaims a review with its own
+ *  process by the age of its pending status, which that process posts, so its time runs from its start: counted from the
+ *  admission, an hour's wait for memory refused every proof of Console #4474 within 9 ms. */
 function reviewSlotWaitBoundMs(timeoutMs: number): number | undefined {
-  const admittedAtMs = reviewLanePr.admittedAtMs();
-  if (admittedAtMs === undefined) return undefined;
+  const countedFromMs = reviewLanePr.startedAtMs() ?? reviewLanePr.admittedAtMs();
+  if (countedFromMs === undefined) return undefined;
   const now = systemClock.now();
-  // An admission read as later than now has used none of the ceiling, never less than none.
-  return Math.max(0, Math.min(admittedAtMs, now) + REVIEW_PENDING_CEILING_MINUTES * 60_000 - now - timeoutMs);
+  // A time read as later than now has used none of the ceiling, never less than none.
+  return Math.max(0, Math.min(countedFromMs, now) + REVIEW_PENDING_CEILING_MINUTES * 60_000 - now - timeoutMs);
 }
 
 /** W1-T11340: where a prior-verdict lookup learns its PR's lifetime, and the cancellation it honors. */

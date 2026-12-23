@@ -306,6 +306,14 @@ test("CI dependency receipt: actual offline CLI accepts only same-run evidence w
     const accepted = f.offline(); assert.equal(accepted.code, 0, accepted.output);
     assert.equal(existsSync(f.cacheFile), false, "no durable native credit created");
     assert.equal(existsSync(f.configFile), false, "no native runtime config created");
+    // W1-T18369: the test shards read the short job's observation, and name that job.
+    const shardBytes = Buffer.from(JSON.stringify({ ...payload, producerJob: "squash-trailer-gate" }));
+    rmSync(path, { force: true }); writeFileSync(path, shardBytes, { mode: 0o400 });
+    f.env.RMD_CI_DEPENDENCY_DIGEST = createHash("sha256").update(shardBytes).digest("hex");
+    const otherProducer = f.offline(); assert.equal(otherProducer.code, 1, otherProducer.output);
+    assert.match(otherProducer.output, /UNKNOWN/);
+    f.env.RMD_CI_DEPENDENCY_PRODUCER_JOB = "squash-trailer-gate";
+    const shardAccepted = f.offline(); assert.equal(shardAccepted.code, 0, shardAccepted.output);
     f.env.GITHUB_RUN_ATTEMPT = "2";
     const wrongRun = f.offline(); assert.equal(wrongRun.code, 1, wrongRun.output);
     assert.match(wrongRun.output, /UNKNOWN/);

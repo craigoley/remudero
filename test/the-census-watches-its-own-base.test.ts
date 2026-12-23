@@ -182,15 +182,15 @@ function assertMainCensusScheduling(ci: MainCensusJob): void {
     assert.equal(ci.if, undefined, "an independent main census matrix must remain unconditional");
     return;
   }
-  assert.deepEqual(ci.needs, ["commitlint"], "only the same-run producer may precede the census matrix");
+  assert.deepEqual(ci.needs, ["squash-trailer-gate"], "only the same-run producer may precede the census matrix");
   assert.equal(ci.if, "${{ always() && !cancelled() }}", "producer failure or skip must not suppress the main census matrix");
 }
 
 test("main census scheduling rejects parent skips and event filters", () => {
   for (const ci of [
-    { needs: ["commitlint"] },
-    { needs: ["commitlint"], if: "github.event_name == 'pull_request'" },
-    { needs: ["commitlint"], if: "${{ success() }}" },
+    { needs: ["squash-trailer-gate"] },
+    { needs: ["squash-trailer-gate"], if: "github.event_name == 'pull_request'" },
+    { needs: ["squash-trailer-gate"], if: "${{ success() }}" },
     { needs: ["other"], if: "${{ always() && !cancelled() }}" },
     { if: "${{ always() && !cancelled() }}" },
   ]) assert.throws(() => assertMainCensusScheduling(ci));
@@ -198,7 +198,7 @@ test("main census scheduling rejects parent skips and event filters", () => {
 
 test("main census scheduling admits only the approved cancellation-aware producer dependency", () => {
   assert.doesNotThrow(() => assertMainCensusScheduling({}));
-  assert.doesNotThrow(() => assertMainCensusScheduling({ needs: ["commitlint"], if: "${{ always() && !cancelled() }}" }));
+  assert.doesNotThrow(() => assertMainCensusScheduling({ needs: ["squash-trailer-gate"], if: "${{ always() && !cancelled() }}" }));
 });
 
 test("W1-T3655: ci.yml's push-to-main lane actually invokes the census, strictly, behind the push guard", () => {
