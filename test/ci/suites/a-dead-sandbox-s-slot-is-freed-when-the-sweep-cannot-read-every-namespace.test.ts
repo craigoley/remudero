@@ -104,7 +104,8 @@ test("W1-T17038 criterion 3: an unread process not shown to be outside the owner
     ["an init whose cgroup names two containers", hostProc({ ...init, "/proc/900/cgroup": `${scope(CLOUDFLARED)}${scope(OWNER_CONTAINER)}` })],
     ["an unreadable status", hostProc({ ...init, "/proc/900/status": denied })],
     ["a status with no NSpid", hostProc({ ...init, "/proc/900/status": "Name:\tp\n" })],
-    ["a process that vanished mid-scan", hostProc({ "/proc/900/ns/pid": failure("ENOENT") })],
+    // W1-T18016: a process gone on every read no longer keeps the slot; one whose pid still answers does.
+    ["a process whose link vanished while its status names an init", hostProc({ ...init, "/proc/900/ns/pid": failure("ENOENT") })],
     ["an owner host that is not a container id", hostProc(), holder({ host: "azure-vm-2" })],
   ];
   for (const [name, host, held] of cases) {

@@ -3127,8 +3127,19 @@ export function recordProofCpuWait(step: string, fields: Record<string, unknown>
   try {
     appendLedger(join(proofStateDir().dir, LEDGER_FILENAME), { run_id: "review-proof-cpu", task_id: "SWEEP", step, ...fields });
   } catch (error) {
-    console.error(`review: a proof CPU admission wait was not recorded: ${installFailure(error)}`);
+    console.error(`review: a proof admission wait was not recorded: ${installFailure(error)}`);
   }
+}
+
+/** W1-T18016: a review waiting for a test slot says so when the wait starts, not only when it ends: the first
+ *  `test_slot.waiting` row of a wait names its holders, so it goes to the ledger too, with the checkout under review. */
+function logProofSlotWait(line: string, checkout: string): void {
+  process.stderr.write(`${line}\n`);
+  let row: Record<string, unknown>;
+  try { row = JSON.parse(line) as Record<string, unknown>; }
+  catch { return; /* Reason: a line that is not a JSON row was printed above and names no wait to record. */ }
+  const { step, ...fields } = row;
+  if (step === "test_slot.waiting") recordProofCpuWait(step, { ...fields, checkout, pr_url: reviewLanePr.getStore()?.prUrl ?? null });
 }
 
 /** The async spawner every review proof runs through; `admit` is the host-wide CPU admission (W1-T15002). */
@@ -3139,7 +3150,7 @@ export function asyncProofSpawnerWith(admit: () => Promise<ProofCpuAdmission>): 
     if (vitest && !existsSync(cwd)) throw new ProofCwdMissingError(cwd);
     // Wait before taking CPU admission or starting the child's timeout. Test-slot reports queue waits on stderr.
     const waitBoundMs = vitest ? reviewSlotWaitBoundMs(timeoutMs) : undefined;
-    const slot = vitest ? await acquireTestSlotAsync(VITEST_PROOF_SLOT_LABEL, { waitBoundMs }) : undefined;
+    const slot = vitest ? await acquireTestSlotAsync(VITEST_PROOF_SLOT_LABEL, { waitBoundMs, log: line => logProofSlotWait(line, cwd) }) : undefined;
     try {
       signal?.throwIfAborted();
       if (waitBoundMs !== undefined && slot?.outcome === "wait_bound_exceeded") throw new SlotWaitExceededError(slot.waitedMs);
