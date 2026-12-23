@@ -7,7 +7,8 @@ import { operatorReleaseContractChanged, qualifyReleaseEvidence, releaseContract
  *  {@link haltsDrain} and the six {@link NON_HALTING_VERDICTS}; daemon skip-and-continue is W1-T46. */
 // Why: the stop-on-block rule and the argument behind it (W1-T46) — docs/forensics/drain.md.
 
-import { runEndedBy, type RunResult } from "./run-result.js";
+import { runEndedBy } from "./run-child-contract.js";
+import type { RunResult } from "./run-result.js";
 import { systemClock } from "./clock.js";
 import { headroomExhausted, UNREADABLE_DEGRADED_LIMIT } from "./headroom.js";
 import type { UsageSnapshot } from "./headroom.js";

@@ -19,7 +19,7 @@ import { GhJsonUnreadableResponseError } from "./github-transport.js";
 import { defaultGeneration, defaultProbe, type ContainerGeneration, type ProbeResult } from "./host-memory-ledger.js";
 import { TaskAdmissionError } from "./plan.js";
 import { copySelectedRegistryIntent, type SelectedRegistryIntent } from "./selected-registry-consumers.js";
-import { markRunEnded, runEndedBy, type RunResult } from "./run-result.js";
+import type { RunResult } from "./run-result.js";
 
 /** The contract's schema version. The schema only grows within a major: a reader refuses an unknown major and
  *  ignores unknown minor fields. */
@@ -115,6 +115,18 @@ export interface RunChildFailure {
   spawnArg?: string;
   /** W1-T18038: the run wrote its own `failed` verdict before it threw ({@link markRunEnded}). An older child never says so. */
   runEnded?: true;
+}
+
+/**
+ * W1-T18038: a run that throws has still ENDED once its own `failed` verdict row is written. The run marks the error it
+ * rethrows, so a scheduler can tell "this run failed" from a defect of its own and end one lane instead of every lane.
+ */
+export function markRunEnded(error: unknown): void {
+  if (error instanceof Error) (error as Error & { runEnded?: true }).runEnded = true;
+}
+
+export function runEndedBy(error: unknown): error is Error {
+  return error instanceof Error && (error as Error & { runEnded?: unknown }).runEnded === true;
 }
 
 /** BACKSTOP (W1-T11136): the bound on the one spawn argument a failure carries; it names the call, it is not the argv. */

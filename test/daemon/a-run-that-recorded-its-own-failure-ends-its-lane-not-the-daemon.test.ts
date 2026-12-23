@@ -11,8 +11,8 @@ import { LANE_DELIVERY_BACKOFF_FLOOR_MS, priorLaneDeliveryParks, runDaemon } fro
 import { laneDeliveryFailure, runDrain } from "#src/lib/drain.js";
 import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
 import { loadPlanFromYaml } from "#src/lib/plan.js";
-import { fromRunChildFailure, parseStatus, toRunChildFailure } from "#src/lib/run-child-contract.js";
-import { markRunEnded, runEndedBy, type RunResult } from "#src/lib/run-result.js";
+import { fromRunChildFailure, markRunEnded, parseStatus, runEndedBy, toRunChildFailure } from "#src/lib/run-child-contract.js";
+import type { RunResult } from "#src/lib/run-result.js";
 import type { GitHub } from "#src/lib/status.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import { hostIndependentDaemonDeps } from "#test/helpers/daemon-host-pins.js";
