@@ -10,7 +10,7 @@ import { clockFromMillisFn } from "#src/lib/clock.js";
 import { runDaemon } from "#src/lib/daemon.js";
 import {
   createLogRequestPass, liveLogRequestPorts, LOG_REQUEST_ATTEMPTS, LOG_REQUEST_BRANCH, LOG_REQUEST_CLOSED_STEP, LOG_REQUEST_LIGHT_START_BYTES,
-  LOG_REQUEST_PASS_FAILED_STEP, LOG_REQUEST_POLL_MS, LOG_REQUEST_START_BYTES, LOG_REQUEST_UNSEEN_MS, logRequestInstanceNames,
+  LOG_REQUEST_PASS_FAILED_STEP, LOG_REQUEST_PASS_STEP, LOG_REQUEST_POLL_MS, LOG_REQUEST_START_BYTES, LOG_REQUEST_TRACE_MS, LOG_REQUEST_UNSEEN_MS, logRequestInstanceNames,
   type LogRequestPorts, type LogRequestRun,
 } from "#src/lib/log-request-answers.js";
 import { LOG_REQUEST_MAX_BYTES, logRequestGuide, type LogRequestAnswer } from "#src/lib/log-request.js";
@@ -31,13 +31,15 @@ function world(o: { private?: boolean; visibility?: string } = {}) {
   const gh = fakeGitDataGitHub({ owner: "acme", repo: "remudero-ops", fileBranch: LOG_REQUEST_BRANCH, ...o });
   const at = { ms: Date.parse("2026-12-20T00:00:00Z") };
   const rows: Row[] = [];
+  /** What the passes came to, apart from the rows about requests (W1-T18444). */
+  const passes: Row[] = [];
   /** The requests of each read, by read. */
   const ran: string[][] = [];
   const daemon = (over: Partial<LogRequestPorts> = {}) => {
     const pass = createLogRequestPass({
       destination: () => ({ owner: "acme", repo: "remudero-ops" }), api: gh.api, instance: ["core", "remudero"], primary: true,
       headroom: () => LOG_REQUEST_START_BYTES, run: async (texts) => { ran.push([...texts]); return answerAll(texts); },
-      log: (step, extra) => { rows.push({ step, ...extra }); }, clock: clockFromMillisFn(() => at.ms), ...over,
+      log: (step, extra) => { (step === LOG_REQUEST_PASS_STEP ? passes : rows).push({ step, ...extra }); }, clock: clockFromMillisFn(() => at.ms), ...over,
     });
     return async () => { at.ms += LOG_REQUEST_POLL_MS; return pass(); };
   };
@@ -51,7 +53,7 @@ function world(o: { private?: boolean; visibility?: string } = {}) {
     gh.refs.set(LOG_REQUEST_BRANCH, commit.sha);
   };
   const seen = (id: string) => JSON.parse(gh.file(`seen/${id}.json`) ?? "null") as { state: string; attempts: number; instance: string } | null;
-  return { gh, at, rows, ran, daemon, put, seen };
+  return { gh, at, rows, passes, ran, daemon, put, seen };
 }
 
 test("W1-T18063 criterion 6: a request is marked seen, run once and answered on the branch, every waiting request in one read", async (t) => {
@@ -346,4 +348,38 @@ test("W1-T18374 criterion 4: invariant:one-low-priority-read: reads never overla
   assert.deepEqual(["b-week", "c-month"].map((id) => w.seen(id)!.state), ["waiting for memory", "waiting for memory"]);
   free.bytes = LOG_REQUEST_START_BYTES;
   assert.deepEqual(await tick(), { state: "closed", answered: ["b-week", "c-month"], refused: [] });
+});
+
+test("W1-T18444 criterion 1: a daemon that finds nothing to answer writes a row at its first look and then every hour", async () => {
+  const w = world();
+  const tick = w.daemon();
+  const startedAt = w.at.ms;
+  while (w.at.ms - startedAt < 3 * LOG_REQUEST_TRACE_MS) await tick();
+  assert.deepEqual(w.passes.map((row) => [row.state, row.open, row.instance]), Array.from({ length: 3 }, () => ["idle", 0, "core"]));
+});
+
+test("W1-T18444 criterion 2: each change of what a look came to writes a row at once, with the number of open requests and the reason", async () => {
+  const w = world();
+  let free = LOG_REQUEST_START_BYTES;
+  let broken = false;
+  let off = false;
+  const tick = w.daemon({ headroom: () => free, destination: () => (off ? { off: "no private repository" } : { owner: "acme", repo: "remudero-ops" }),
+    api: async (args, body) => { if (broken) throw new Error("HTTP 502"); return w.gh.api(args, body); } });
+  await tick();
+  free = 0;
+  await w.put({ "a-first": ASK, "b-second": ASK });
+  await tick();
+  await tick();
+  free = LOG_REQUEST_START_BYTES;
+  assert.equal((await tick()).state, "closed");
+  await tick();
+  broken = true;
+  assert.equal((await tick()).state, "failed");
+  broken = false;
+  await tick();
+  off = true;
+  await tick();
+  assert.deepEqual(w.passes.map((row) => [row.state, row.open, row.why]), [
+    ["idle", 0, undefined], ["waiting", 2, undefined], ["idle", 0, undefined], ["idle", 0, undefined], ["off", 0, "no private repository"]]);
+  assert.deepEqual(w.rows.map((row) => row.step), [LOG_REQUEST_CLOSED_STEP, LOG_REQUEST_CLOSED_STEP, LOG_REQUEST_PASS_FAILED_STEP], "closed requests and a failed look keep their own rows");
 });

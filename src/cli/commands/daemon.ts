@@ -3598,6 +3598,7 @@ export async function daemonCommand(
           ledgerPath,
           mergedLastDay: () => mergedInLastDayAsync(repoRoot),
           approve: (proposalId) => void fleetRatify.approve(proposalId),
+          approveEach: (proposalIds) => void fleetRatify.approveEach?.(proposalIds),
           escalateReplayStranded: (stranded) => escalateReplayStranded(stranded, { owner: target.owner, repo: target.repo, ledgerPath, runId }),
           handoffInFlight: (proposalId) => fleetRatify.inFlight(proposalId),
           sameFinding: fleetLaneSamenessJudge(config, log),
@@ -4112,6 +4113,7 @@ export function retiringFleetLane(retirement: Pick<DaemonRetirement, "allows">,
       return retirement.allows("fleet_lane_file") ? merged : 0;
     },
     approve: (proposalId: string) => { if (retirement.allows("fleet_lane_file")) deps.approve(proposalId); },
+    ...(deps.approveEach ? { approveEach: (proposalIds: readonly string[]) => { if (retirement.allows("fleet_lane_file")) deps.approveEach!(proposalIds); } } : {}),
   };
 }
 
