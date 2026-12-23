@@ -46,8 +46,12 @@ test("a step that several files name is filed for the file that logs it, and its
     "src/lib/fixer.ts": 'log("fix.commit_refused", { reason });',
     "src/lib/other.ts": 'append({ run_id, step: "other.sync_failed" }); if (row.step === "other.sync_failed") stop();',
     "scripts/census.mjs": 'const STEPS = ["other.sync_failed", "other.sync_failed", "other.sync_failed"];',
+    // OBSERVED on #23518: product-notes.ts looks rows up through its own helper, twice, and run-task.ts logs the step once.
+    "src/lib/notes.ts": 'const refused = last("plan.relint_refused")?.violations; const again = last("plan.relint_refused");',
+    "src/run-task.ts": 'log("plan.relint_refused", { stop });',
   });
-  for (const [step, writer, reader] of [["fix.commit_refused", "src/lib/fixer.ts", "src/lib/reader.ts"], ["other.sync_failed", "src/lib/other.ts", "scripts/census.mjs"]] as const) {
+  for (const [step, writer, reader] of [["fix.commit_refused", "src/lib/fixer.ts", "src/lib/reader.ts"], ["other.sync_failed", "src/lib/other.ts", "scripts/census.mjs"],
+    ["plan.relint_refused", "src/run-task.ts", "src/lib/notes.ts"]] as const) {
     const [filing] = scoutFilings([{ step, older: 2, newer: 3, total: 5, files: [] }], () => "W1-T9001", repo);
     assert.equal(filing!.refused, undefined, `${step} is filed, not refused for its size`);
     const task = loadPlanFromYaml(filing!.text, "draft.yaml").tasks[0]!;
