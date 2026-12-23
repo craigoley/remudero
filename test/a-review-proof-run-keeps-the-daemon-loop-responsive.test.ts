@@ -493,7 +493,7 @@ test("sweep reuse awaits head and base proof observations", async () => {
     const report = "reuse proof marker exists";
     const prior = judgeReview(criteria, { diff, report, headCheckoutDir: head });
     const input = {
-      prior, diff, report, headCheckoutDir: head, baseCheckoutDir: base, baseIsCheckout: true,
+      prior, target: { owner: "craigoley", repo: "remudero" }, diff, report, headCheckoutDir: head, baseCheckoutDir: base, baseIsCheckout: true,
     };
     const result = await discriminateReviewReuseAsync(input);
     assert.deepEqual(result, discriminateReviewReuse(input));

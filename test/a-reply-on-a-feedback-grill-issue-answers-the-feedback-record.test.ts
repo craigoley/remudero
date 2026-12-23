@@ -311,9 +311,9 @@ test("W1-T8511: the stored answer naming an option label wins over an earlier pr
   await readEscalationAnswers(f.root, "RUN-1", gateway, { ledgerPath: f.ledgerPath, feedback: f.feedback });
   const replies = repliesTo(f);
   assert.equal(replies.length, 1);
-  assert.equal(replies[0].raw, `[answer to feedback#${FB_ID}] Core-Proof-Runner: the runner owns it.`,
-    "the first reply naming an option applies, case-insensitively, not the earlier prose");
-  assert.equal(replies[0].submission_key, "issue#8934:comment:200");
+  assert.equal(replies[0].raw, `[answer to feedback#${FB_ID}] site-intake, actually.`,
+    "the newest reply naming an option applies (W1-T17969), not the earlier prose or the answer it corrects");
+  assert.equal(replies[0].submission_key, "issue#8934:comment:300");
 
   // With no option-naming reply at all, the earliest accepted reply applies.
   assert.deepEqual(pickFeedbackAnswer([{ namesOption: false, n: 1 }, { namesOption: false, n: 2 }]), { namesOption: false, n: 1 });

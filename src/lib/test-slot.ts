@@ -64,6 +64,10 @@ export const TEST_SLOT_WAIT_BOUND_MS = 45 * 60_000;
  *  a boot id is missing on either side (macOS), outside the Linux same-kernel seam. */
 export const TEST_SLOT_LEASE_MS = 90 * 60_000;
 const TEST_SLOT_POLL_MS = 5_000;
+/** W1-T18338: how long an ended hold waits before it asks again for its slot's guard, which another process holds for milliseconds. */
+const TEST_SLOT_RELEASE_RETRY_MS = 250;
+/** BACKSTOP: an exiting process has no later turn, so it waits here for the guard, at most a second in all. */
+const TEST_SLOT_EXIT_RELEASE_TRIES = 100;
 /** Covered descendants inherit the existing parent claim, including the reservation nonce and process start. */
 export const TEST_SLOT_RUN_ENV = TEST_SLOT_PARENT_ENV;
 /** A beating lease's cadence. A record names it only while a live event loop really beats it. */
@@ -1047,6 +1051,10 @@ const kernelStartOf = (raw: string): string | undefined => {
 const kernelStateOf = (raw: string): string | undefined =>
   raw.includes(")") ? raw.slice(raw.lastIndexOf(")") + 1).trim().split(/\s+/)[0] : undefined;
 
+/** W1-T18337: an exited process that its parent never reaped. A first thread that ended reads Z too while others still run. */
+const ranToItsEnd = (stat: string): boolean =>
+  kernelStateOf(stat) === "Z" && /^[01]$/.test(stat.slice(stat.lastIndexOf(")") + 1).trim().split(/\s+/)[17] ?? "");
+
 /**
  * W1-T17038: true when a process whose namespace link this user may not read is still proven outside the recorded
  * namespace by its world-readable NSpid and cgroup: it is in the initial namespace, or its cgroup names exactly one
@@ -1218,6 +1226,85 @@ export function scanReservationMarkers(held: TestSlotHolder, host: ReservedTreeP
   } catch (error) {
     // The waiter's own namespace or the process table could not be read: the scan proves nothing.
     return unknown(`reservation marker scan unreadable: ${String(error)}`);
+  }
+}
+
+/** How many listings {@link probeOwnerInLiveContainer} takes before a container that keeps forking is left unjudged. */
+const LIVE_CONTAINER_SCAN_ROUNDS = 5;
+
+/**
+ * W1-T18329 — did the owner end while its container lived on? OBSERVED 2026-12-23: a site process died holding the only open
+ * slot at 10:16Z. Its container kept running, so {@link probeRecordedPidNamespace} saw a live init and
+ * {@link ownerContainerGone} a live container. Waiters elsewhere cannot probe that pid, and the site daemon was parked with
+ * no waiter of its own, so eight waiters in three containers stood still.
+ *
+ * The host's initial namespace lists every process of every container on one kernel clock. "ended" needs a scan that read
+ * every process of that container started at or after the owner, and found neither the owner (its start time and its pid in
+ * its own namespace) nor a process that carries this reservation's marker. A reused pid has another start time. A process
+ * that exits mid-scan can have left a child, so the table is listed again until it shows nothing new; a child keeps its
+ * parent's cgroup. What this user may not read in that container leaves the answer unknown. Silence is never read here.
+ */
+export function probeOwnerInLiveContainer(held: TestSlotHolder, host: ReservedTreeProbeHost = {}): ReservedTreeEvidence {
+  const evidence = (state: ReservedTreeEvidence["state"], reason: string): ReservedTreeEvidence => ({
+    state, coverage: "owner-ended-in-live-container", reason, ...(state === "ended" ? { complete: true, reservation: testSlotReservationIdentity(held) } : {}),
+  });
+  const unknown = (reason: string) => evidence("unknown", reason);
+  if ((host.platform ?? process.platform) !== "linux") return unknown("live container scan requires linux");
+  const boot = "bootId" in host ? host.bootId : readBootId();
+  if (!held.bootId || !boot || held.bootId !== boot) return unknown("boot identity unproven");
+  if (!/^[0-9a-f]{12}$/.test(held.host)) return unknown(`recorded host ${JSON.stringify(held.host)} is not a docker short id`);
+  if (!/^proc:[0-9]+$/.test(held.processStart ?? "") || !held.ownerNonce) return unknown("recorded owner identity missing or invalid");
+  const ownerStart = BigInt(held.processStart!.slice(5));
+  const read = host.read ?? ((path: string) => path.endsWith("/ns/pid") ? readlinkSync(path) : readFileSync(path, "utf8"));
+  const list = () => (host.list ?? (() => readdirSync("/proc")))().filter(name => /^[0-9]+$/.test(name));
+  try {
+    if (read("/proc/self/ns/pid") !== INITIAL_PID_NAMESPACE || nsPids(read("/proc/self/status"))?.length !== 1) {
+      return unknown("waiter is not in the initial pid namespace");
+    }
+    const deadline = performance.now() + 2_000;
+    const judged = new Set<string>();
+    let checked = 0;
+    for (let round = 0; round < LIVE_CONTAINER_SCAN_ROUNDS; round += 1) {
+      const pids = list();
+      // A hidepid mount hides other users' processes, pid 1 among them: an absence there proves nothing.
+      if (!pids.includes("1")) return unknown("incomplete: /proc lists no pid 1");
+      let grew = false;
+      for (const pid of pids) {
+        if (performance.now() >= deadline) return unknown("incomplete: live container scan exceeded its bound");
+        try {
+          const stat = read(`/proc/${pid}/stat`), start = kernelStartOf(stat);
+          if (start === undefined) return unknown(`incomplete: /proc/${pid}/stat unparseable`);
+          const key = `${pid}@${start}`;
+          if (judged.has(key)) continue;
+          grew = true;
+          // W1-T18337: a zombie runs nothing, be it the owner itself, and the kernel refuses its environment to every reader.
+          // OBSERVED 2026-12-23: one unreaped esbuild kept this scan incomplete. Its children are listed by themselves.
+          if (BigInt(start) >= ownerStart && !ranToItsEnd(stat) && !outsideRecordedNamespace(pid, held, read)) {
+            const inner = nsPids(read(`/proc/${pid}/status`))?.at(-1);
+            if (inner === undefined) return unknown(`incomplete: /proc/${pid}/status has no readable namespace pid`);
+            if (BigInt(start) === ownerStart && inner === String(held.pid)) return evidence("live", `owner pid ${held.pid} still runs in container ${held.host}`);
+            const environ = read(`/proc/${pid}/environ`);
+            const after = read(`/proc/${pid}/stat`);
+            if (kernelStartOf(after) !== start) return unknown(`incomplete: /proc/${pid} changed during the scan`);
+            if (environ === "" && !ranToItsEnd(after)) return unknown(`incomplete: /proc/${pid} shows no environment`);
+            if (environ.includes(held.ownerNonce)) return evidence("live", `pid ${pid} in container ${held.host} still carries this reservation`);
+            checked += 1;
+          }
+          judged.add(key);
+        } catch (error) {
+          if (!goneProcess(error)) return unknown(`incomplete: /proc/${pid} unreadable: ${String(error)}`);
+          // Gone now: a child it left shows in the next listing.
+          grew = true;
+        }
+      }
+      if (!grew) {
+        return evidence("ended", `no process of container ${held.host} is owner pid ${held.pid} started at ${held.processStart}, and none of ` +
+          `${checked} started since carries its reservation`);
+      }
+    }
+    return unknown("incomplete: the container kept starting processes during the scan");
+  } catch (error) {
+    return unknown(`live container scan unreadable: ${String(error)}`);
   }
 }
 
@@ -2038,7 +2125,8 @@ export const NAMESPACE_SWEEP_STUCK_MS = 5 * 60_000;
  * runs the SAME proof an initial-namespace waiter runs ({@link probeRecordedPidNamespace}: no process is a member of
  * the recorded namespace after a complete scan, or its init started after the owner) and releases on "ended". When that
  * proof is inconclusive (a non-root host cannot read every /proc entry), it asks docker whether the owner container
- * still exists ({@link ownerContainerGone}).
+ * still exists ({@link ownerContainerGone}). W1-T18329: when the container lives on, it asks whether the owner itself still
+ * runs there ({@link probeOwnerInLiveContainer}).
  * Nothing new counts as evidence; heartbeat silence alone never releases. Only a foreign hold on this boot silent past
  * {@link NAMESPACE_SWEEP_SILENT_MS} is judged, each under the slot mutation guard, and the unlink re-checks the exact
  * inode and bytes. It takes no slot.
@@ -2077,11 +2165,14 @@ export function sweepEndedNamespaceTestSlots(dir: string, opts: {
       const boundMs = Math.min(age.boundMs, NAMESPACE_SWEEP_SILENT_MS);
       if (age.silentMs <= boundMs) return row("kept", `foreign hold within its bound (${age.silentMs} ms silent of ${boundMs})`);
       const namespace = probeRecordedPidNamespace(structuredClone(held), opts.host ?? {});
-      const evidence = namespace.state === "unknown" ? ownerContainerGone(held, takeCensus()) : namespace;
+      const container = namespace.state === "unknown" ? ownerContainerGone(held, takeCensus()) : namespace;
+      // W1-T18329: the container lives on, so ask whether the owner itself does.
+      const owner = container.state === "ended" ? container : probeOwnerInLiveContainer(structuredClone(held), opts.host ?? {});
+      const evidence = owner.state === "ended" ? owner : container;
       if (evidence.state !== "ended") {
         const kept = row("kept", `owner not proven gone: pid namespace probe: ${namespace.reason}` +
-          (evidence === namespace ? "" : `; container census: ${evidence.reason}`));
-        return namespace.state === "unknown" && age.silentMs >= NAMESPACE_SWEEP_STUCK_MS ? { ...kept, stuck: true } : kept;
+          (evidence === namespace ? "" : `; container census: ${evidence.reason}`) + `; owner scan: ${owner.reason}`);
+        return owner.state === "unknown" && age.silentMs >= NAMESPACE_SWEEP_STUCK_MS ? { ...kept, stuck: true } : kept;
       }
       const result = reclaimStaleLock(path, {
         parseHolder: raw => ({ holder: parseTestSlotHolder(raw) }),
@@ -2221,6 +2312,18 @@ export function testSlotExecutionAllowed(lease: TestSlotLease): boolean {
  *  only caller is `npm run typecheck`'s own process (scripts/typecheck.mjs), never the daemon loop or a serve route. */
 export function sleepSync(ms: number): void {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+/** W1-T18340: what each slot this process still holds does when the process exits. */
+const slotsHeldAtExit = new Set<() => void>();
+const releaseSlotsAtExit = (): void => { for (const releaseHeld of [...slotsHeldAtExit]) releaseHeld(); };
+/** One listener serves every held slot; it goes with the last one. */
+function releaseSlotAtExit(releaseHeld: () => void): () => void {
+  if (slotsHeldAtExit.size === 0) process.on("exit", releaseSlotsAtExit);
+  slotsHeldAtExit.add(releaseHeld);
+  return () => {
+    if (slotsHeldAtExit.delete(releaseHeld) && slotsHeldAtExit.size === 0) process.removeListener("exit", releaseSlotsAtExit);
+  };
 }
 
 /** Same host and pid namespace: the holder's pid names a process here. */
@@ -2889,9 +2992,9 @@ function* testSlotPolls(label: string, opts: TestSlotOptions, maximum: number,
     const message = describeQueuePosition(position, aheadOf, holding, eta);
     return { fields: { position, ahead: aheadOf, holding, etaMs: eta.etaMs, etaBasis: eta.basis, message }, message };
   };
-  const recordHold = (acquiredAt: number, held: number): void => {
+  const recordHold = (acquiredAt: number, endedAt: number, held: number): void => {
     if (!queueEnabled) return;
-    try { recordTestSlotHold(dir, { label, heldMs: clock.now() - acquiredAt, concurrency: held, endedAt: clock.iso() }, slots); }
+    try { recordTestSlotHold(dir, { label, heldMs: endedAt - acquiredAt, concurrency: held, endedAt: clock.iso() }, slots); }
     catch (error) { cleanupLog({ step: "test_slot.hold_history_failed", label, error: String(error) }); }
   };
   try {
@@ -3005,9 +3108,16 @@ function* testSlotPolls(label: string, opts: TestSlotOptions, maximum: number,
             const acquiredAt = clock.now();
             let held = true;
             let closed = false;
+            let leaveExit = (): void => {};
+            let exiting = false;
+            /** W1-T18338: set while an ended hold waits for the slot's guard; the record stays ours until it is gone. */
+            let releaseRetry: NodeJS.Timeout | undefined;
+            let endedAt: number | undefined;
             const close = (): void => {
               if (closed) return;
               closed = true;
+              clearInterval(releaseRetry);
+              leaveExit();
               closeSync(fd);
             };
             const stillOwnsRecord = (): boolean => {
@@ -3021,6 +3131,13 @@ function* testSlotPolls(label: string, opts: TestSlotOptions, maximum: number,
             const parentClaim = JSON.stringify({ path, pid: process.pid, nonce: ownerNonce, start: processStart, concurrency });
             const proofCpu = cpuPlace;
             cpuPlace = undefined;
+            // W1-T18340: a command can return while its proof still runs, and then no `finally` releases the slot.
+            // INVARIANT marked-work-keeps-its-slot: a work identity covers a tree that can outlive this process.
+            if (!privateWriter && (opts.pid ?? process.pid) === process.pid) leaveExit = releaseSlotAtExit(() => {
+              exiting = true;
+              try { if (releaseRetry !== undefined || readTestSlotHolder(path, fstatSync(fd))?.workIdentity === undefined) admittedLease?.release(); }
+              catch (error) { cleanupLog({ step: "test_slot.release_failed", label, path, error: String(error) }); }
+            });
             return admittedLease = {
               outcome: "acquired", executionAllowed: true, concurrency, waitedMs, ...(proofCpu ? { proofCpu } : {}),
               ...((opts.pid ?? process.pid) === process.pid && sameHost(host(), hostname()) && processStart ? {
@@ -3042,7 +3159,7 @@ function* testSlotPolls(label: string, opts: TestSlotOptions, maximum: number,
                 }
               },
               refresh: () => {
-                if (!held) return;
+                if (!held || releaseRetry !== undefined) return;
                 const refreshMutation = acquireSlotMutation(path);
                 if (refreshMutation.state !== "acquired") {
                   log(JSON.stringify({ step: "test_slot.refresh_deferred", label, path })); return;
@@ -3058,11 +3175,17 @@ function* testSlotPolls(label: string, opts: TestSlotOptions, maximum: number,
               },
               release: () => {
                 if (!held) return;
-                let lastError: unknown;
+                endedAt ??= clock.now();
+                let lastError: unknown, guardBusy = false;
                 // BACKSTOP: three immediate attempts cover a transient read/unlink failure, never an unbounded wait.
-                for (let n = 0; n < 3; n += 1) {
+                for (let n = 0; n < (exiting ? TEST_SLOT_EXIT_RELEASE_TRIES : 3); n += 1) {
                   const releaseMutation = acquireSlotMutation(path);
-                  if (releaseMutation.state !== "acquired") { lastError = new Error("slot mutation pending during release"); continue; }
+                  guardBusy = releaseMutation.state !== "acquired";
+                  if (releaseMutation.state !== "acquired") {
+                    lastError = new Error("slot mutation pending during release");
+                    if (exiting) sleepSync(10);
+                    continue;
+                  }
                   try {
                     if (!stillOwnsRecord()) {
                       held = false; close();
@@ -3077,13 +3200,22 @@ function* testSlotPolls(label: string, opts: TestSlotOptions, maximum: number,
                       : reclaimStaleLock(path, { parseHolder: parseTestSlotHolder, isStale: ours, onReclaim: () => {}, onLostReclaim: () => {} });
                     held = false; close();
                     if (result.outcome !== "reclaimed" && result.outcome !== "missing") cleanupLog({ step: "test_slot.release_lost", label, path });
-                    else recordHold(acquiredAt, concurrency);
+                    else if (!exiting) recordHold(acquiredAt, endedAt, concurrency); // A hold cut short by an exit is no measure of the work.
                     return;
                   } catch (error) {
                     // Preserve the latest failure for the bounded terminal cleanup receipt.
                     lastError = error;
                   }
                   finally { finishMutation(releaseMutation); }
+                }
+                // W1-T18338: a waiter that polls holds the guard for milliseconds. Giving up here would leave this living
+                // process's record in place, and no sweep may free that. So the hold ends when the guard is free.
+                if (guardBusy && !privateWriter && !exiting) {
+                  if (releaseRetry === undefined) {
+                    cleanupLog({ step: "test_slot.cleanup_incomplete", label, path, retryMs: TEST_SLOT_RELEASE_RETRY_MS, error: String(lastError) });
+                    releaseRetry = setInterval(() => admittedLease?.release(), TEST_SLOT_RELEASE_RETRY_MS).unref();
+                  }
+                  return;
                 }
                 const terminalMutation = acquireSlotMutation(path);
                 try {

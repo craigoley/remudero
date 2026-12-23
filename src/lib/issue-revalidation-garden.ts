@@ -35,7 +35,7 @@ import {
   escalationBodyInLegacyOrder, escalationHeadSha, escalationIssueRepository, ghIssueGatewayAsync, hostEscalationDestination, issueUrlRepository, pooledIssueIsCodeRepositorys, prReferentFromIssueText, recordsAnotherCodeRepository, splitConcatenatedJsonPages,
   type AsyncIssueGateway,
 } from "./escalate.js";
-import { feedbackCaptured, readFeedbackSettlement, stageFeedbackCapture, type FeedbackSettlement } from "./feedback.js";
+import { feedbackCaptured, listFeedback, readFeedbackSettlement, stageFeedbackCapture, type FeedbackEntry, type FeedbackSettlement } from "./feedback.js";
 import { readFileIfExists } from "./fs-race-safe.js";
 import { overseerStatePath } from "./gardener-overseer.js";
 import { resolveRepoLayout } from "./repo-layout.js";
@@ -1546,8 +1546,9 @@ export function productionIssueRevalidationPorts(opts: ProductionIssueRevalidati
     }
   };
   const adminReads = new Map<string, Promise<boolean>>();
-  // A configured escalation repository is a pool other code repositories file in, even when it is this one.
-  const pooled = destination.outcome === "named";
+  // A configured escalation repository is a pool other code repositories file in, even when it is this one. The registry's
+  // route names no destination here, so a listing from another repository is a pool as well (W1-T18240).
+  const pooled = destination.outcome === "named" || routedElsewhere;
   const sinceIso = () => fixedClock(clock.now() - ISSUE_REVALIDATION_LEDGER_WINDOW_MS).iso();
   let ownRows: Array<Record<string, unknown>> | undefined;
   const rows = () => (ownRows ??= readLedgerRows([ISSUE_REVALIDATION_VERDICT_STEP, "read_model.consistency"], sinceIso()));
@@ -1563,6 +1564,7 @@ export function productionIssueRevalidationPorts(opts: ProductionIssueRevalidati
   let listed: RevalidationIssue[] = [];
   let stepRows: Array<Record<string, unknown>> | undefined;
   let commits: MainCommit[] | undefined;
+  let feedbackEntries: readonly FeedbackEntry[] | undefined;
   let shardList: string | undefined;
   return {
     policy: () => {
@@ -1580,7 +1582,7 @@ export function productionIssueRevalidationPorts(opts: ProductionIssueRevalidati
       // W1-T14998: from a pool this garden judges (and closes) only the issues that record this code repository, or
       // record none and live in it; unrouted, its own repository's issues as before, less another's recorded ones.
       listed = parseOpenIssuesRest(await readText(openIssuesRestArgs(issueOwner, issueRepo)))
-        .filter((issue) => pooled || routedElsewhere && isNoStartPage(issue) ? pooledIssueIsCodeRepositorys(issue, repoArg, issueRepository)
+        .filter((issue) => pooled ? pooledIssueIsCodeRepositorys(issue, repoArg, issueRepository)
           : !recordsAnotherCodeRepository(issue.body, repoArg));
       if (routedElsewhere && ownsTarget()) {
         try {
@@ -1594,6 +1596,7 @@ export function productionIssueRevalidationPorts(opts: ProductionIssueRevalidati
       stepRows = undefined;
       commits = undefined;
       shardList = undefined;
+      feedbackEntries = undefined;
       return listed;
     },
     listComments: async (n, url) => parseIssueCommentsRest(await readText(["api", `repos/${issueRepoFor(url)}/issues/${n}/comments?per_page=100`, "--paginate"])),
@@ -1614,7 +1617,7 @@ export function productionIssueRevalidationPorts(opts: ProductionIssueRevalidati
     },
     answeredOrigins: () => readAnsweredCommentOrigins(opts.repoRoot),
     triageSettlement: (feedbackId, issueUrl) => {
-      const settlement = readFeedbackSettlement(opts.repoRoot, feedbackId);
+      const settlement = readFeedbackSettlement(opts.repoRoot, feedbackId, () => (feedbackEntries ??= listFeedback(opts.repoRoot)));
       // An issue in the code repository can be public, and the reason can name private plan records.
       return settlement && { ...settlement, quoteReason: !issueUrl.toLowerCase().startsWith(`https://github.com/${opts.owner}/${opts.repo}/`.toLowerCase()) };
     },

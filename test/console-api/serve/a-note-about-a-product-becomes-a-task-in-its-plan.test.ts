@@ -12,7 +12,7 @@ import { loadPlan } from "#src/lib/plan.js";
 import { drainedQueuePlanner } from "#src/lib/product-plan-operation.js";
 import {
   buildProductNoteRoutes, PRODUCT_NOTE_LONGEST_RETRY_MS, PRODUCT_NOTE_PR_CHECK_MS, PRODUCT_NOTE_RETRY_MS, PRODUCT_NOTE_TEXT_BYTES,
-  PRODUCT_NOTES_DIR, PRODUCT_NOTES_PROGRESS_FILE, productNoteViews, productNotesPlanner, readProductNotes, saveProductNote, tasksAnsweringNotes,
+  PRODUCT_NOTES_DIR, PRODUCT_NOTES_PROGRESS_FILE, productNoteViews, productNotesPlanner, productNotesRunRecorded, readProductNotes, saveProductNote, tasksAnsweringNotes,
   type ProductNotesPlannerOptions, type ProductNotesTick,
 } from "#src/lib/product-notes.js";
 import { createService } from "#src/lib/service.js";
@@ -67,13 +67,14 @@ function fixture(t: TestContext) {
 
 test("W1-T18324: a note is planned once, in its own product's repository, and is followed until it is built", async (t) => {
   const f = fixture(t);
+  const plan = f.planner();
+  assert.deepEqual([(await plan(f.tick())).outcome, productNotesRunRecorded(f.stateDir)], ["none", false], "no note was ever saved here");
   const id = f.note(REPLAY);
   assert.equal(f.view(id).state, "received");
-  const plan = f.planner();
   assert.deepEqual(await plan(f.tick()), { outcome: "started", notes: [id], hold: true });
   assert.deepEqual([f.calls[0]!.mode, f.calls[0]!.repoRoot], ["create", join(f.root, "repos", "arcade")]);
   assert.match(f.calls[0]!.brief, new RegExp(`Operator note ${id}, sent .*:\\n  The daily puzzle can be played twice`));
-  assert.equal(f.view(id).state, "planning");
+  assert.deepEqual([f.view(id).state, productNotesRunRecorded(f.stateDir)], ["planning", true]);
   f.row("ratify.cli_started", "gateway", `product-plan:${f.calls[0]!.operationId}`, { pid: 1 });
   // A restarted daemon holds nothing in memory: the saved run and the child's own row still answer.
   assert.deepEqual([(await f.planner()(f.tick())).reason, f.calls.length], ["plan_run_live", 1]);
@@ -303,6 +304,23 @@ test("W1-T18324: the daemon plans a note while other tasks are queued, and logs 
   assert.ok(ran > 0, "positive control: the queued task was dispatched in the same loop");
   assert.equal(f.calls.length, 1);
   assert.deepEqual(rows.filter((row) => row.step === "product_notes.plan").map((row) => [row.outcome, row.notes])[0], ["started", [id]]);
+});
+
+test("W1-T18324: a note sent while a build runs is planned before that build ends", async (t) => {
+  const f = daemonFixture(t);
+  let sent = "", plannedDuringBuild = false;
+  await f.run({ now: () => new Date(), planProductNotes: f.planner(), refreshMerged: () => (id) => f.merged.has(id),
+    sleep: () => new Promise((resolve) => { setTimeout(resolve, 5); }), checkStop: () => f.merged.has("ARCADE-T1") ? "test stop" : undefined,
+    runOne: async (taskId) => {
+      sent = f.note(REPLAY);
+      const until = Date.now() + 5000;
+      while (f.calls.length === 0 && Date.now() < until) await new Promise((resolve) => { setTimeout(resolve, 5); });
+      plannedDuringBuild = f.calls.length === 1;
+      f.merged.add(taskId);
+      return { taskId, runId: "build-1", merged: true, costUsd: 0, verdict: "merged" };
+    } }, 1, { pollIntervalMs: 5 });
+  assert.equal(plannedDuringBuild, true, "the build held the loop, and the note did not wait for it");
+  assert.match(f.calls[0]!.brief, new RegExp(sent));
 });
 
 test("W1-T18324: an idle daemon stays up under a notes run, and parks until a failed one is due again", async (t) => {

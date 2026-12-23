@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
+import { chmodSync, chownSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -70,7 +71,9 @@ function writeStubs(dir: string): void {
     `exec "${realBinary("git")}" "$@"`,
     "",
   ].join("\n");
-  for (const [name, body] of Object.entries({ docker, lsof, git })) {
+  // A host with no kernel lease: there the refusal is all that is left.
+  const python3 = ["#!/usr/bin/env bash", '[ "${STUB_LEASE:-}" = none ] && exit 3', `exec "${realBinary("python3")}" "$@"`, ""].join("\n");
+  for (const [name, body] of Object.entries({ docker, lsof, git, python3 })) {
     writeFileSync(join(dir, name), body);
     chmodSync(join(dir, name), 0o755);
   }
@@ -93,6 +96,7 @@ interface RunOpts {
   user?: string;
   mounts?: string;
   dryRun?: boolean;
+  lease?: "none";
 }
 
 function reclaim(opts: RunOpts): Run {
@@ -113,6 +117,7 @@ function reclaim(opts: RunOpts): Run {
       STUB_MOUNTS: opts.mounts ?? "",
       STUB_LSOF_OUT: opts.lsofOut ?? "",
       STUB_LSOF_RC: String(opts.lsofRc ?? 0),
+      STUB_LEASE: opts.lease ?? "",
       RMD_STATE_DIR: state,
       RMD_GIT_RECLAIM_DIRS: opts.gitDirs.join(":"),
       RMD_AGENT_HISTORY_DIRS: (opts.trees ?? [join(state, "no-agent-history")]).join(":"),
@@ -300,7 +305,7 @@ test("W1-T12495 criterion 4: beside a live fleet an open-file list that cannot b
     const c = idleTarget("reach-root-ah4");
     const a = historyTree("ah4a", ["old-a.jsonl"]);
     const b = historyTree("ah4b", ["old-b.jsonl"]);
-    const run = reclaim({ mode: "live", gitDirs: [c.repo.dir], trees: [a.dir, b.dir], ...opts });
+    const run = reclaim({ mode: "live", gitDirs: [c.repo.dir], trees: [a.dir, b.dir], lease: "none", ...opts });
     assert.equal(run.status, 0, `${name}: ${run.out}`);
     assert.ok(existsSync(a.files["old-a.jsonl"]) && existsSync(b.files["old-b.jsonl"]), `${name}: nothing is removed`);
     for (const t of [a, b]) {
@@ -377,7 +382,42 @@ test("W1-T12495 criterion 8: invariant no-prune-beside-a-live-fleet holds across
   assert.ok(!existsSync(t.files["closed.jsonl"]), "a file proved closed is removed");
 
   const u = historyTree("c8-unread", ["unproved.jsonl"]);
-  const unread = reclaim({ mode: "live", gitDirs: [idleTarget("reach-root-c8-u").repo.dir], trees: [u.dir], lsofRc: 1 });
+  const unread = reclaim({ mode: "live", gitDirs: [idleTarget("reach-root-c8-u").repo.dir], trees: [u.dir], lsofRc: 1, lease: "none" });
   assert.ok(existsSync(u.files["unproved.jsonl"]), "a file that cannot be proved closed is kept");
   assert.equal(pruningCalls(unread).length, 0);
+});
+
+// ── the kernel's answer, when the list of open files can't be read in full ──────────────────────
+
+const LEASES = { skip: process.platform !== "linux" };
+const UNREADABLE = { lsofOut: "p1\nn/proc/1/cwd (readlink: Permission denied)\n" };
+
+test("W1-T18120: with an unreadable open-file list the sweep removes a closed old file and keeps one that a process holds", LEASES, (t) => {
+  const c = idleTarget("lease-open");
+  const h = historyTree("lease", ["closed.jsonl", "read.jsonl", "appended.jsonl", "new.jsonl", "old.sqlite"]);
+  age(h.files["new.jsonl"]!, 2 * DAY);
+  // `sleep` holds the files as its own descriptors, one open for reading and one for writing.
+  const holder = spawn("bash", ["-c", 'exec 3<"$1" 4>>"$2"; echo ready; exec sleep 100', "holder", h.files["read.jsonl"]!, h.files["appended.jsonl"]!], { stdio: ["ignore", "pipe", "ignore"] });
+  t.after(() => holder.kill("SIGKILL"));
+  return once(holder.stdout, "data").then(() => {
+    const dry = reclaim({ mode: "live", gitDirs: [c.repo.dir], trees: [h.dir], dryRun: true, ...UNREADABLE });
+    assert.match(dry.stdout, new RegExp(`\\(DRY RUN\\) — ${esc(h.dir)}: would free 4\\.0KB`), dry.out);
+    assert.ok(existsSync(h.files["closed.jsonl"]!));
+
+    const run = reclaim({ mode: "live", gitDirs: [c.repo.dir], trees: [h.dir], ...UNREADABLE });
+    assert.equal(run.status, 0, run.out);
+    const left = Object.entries(h.files).filter(([, path]) => existsSync(path)).map(([name]) => name);
+    assert.deepEqual(left, ["read.jsonl", "appended.jsonl", "new.jsonl", "old.sqlite"]);
+    assert.match(run.stdout, new RegExp(`${esc(h.dir)}: freed 4\\.0KB across 1 file\\(s\\)`));
+    assert.match(run.stdout, new RegExp(`${esc(h.dir)}: could not reach 8\\.0KB — reason: open-by-process \\(2 file\\(s\\)\\)`));
+    assert.match(run.stdout, /agent history reclaim: COMPLETED/);
+  });
+});
+
+test("W1-T18120: a file of another owner is kept and counted", { skip: process.platform !== "linux" || UID !== "0" }, () => {
+  const h = historyTree("lease-owner", ["mine.jsonl", "theirs.jsonl"]);
+  chownSync(h.files["theirs.jsonl"]!, 12345, 12345);
+  const run = reclaim({ mode: "live", gitDirs: [idleTarget("lease-owner").repo.dir], trees: [h.dir], ...UNREADABLE });
+  assert.deepEqual([existsSync(h.files["mine.jsonl"]!), existsSync(h.files["theirs.jsonl"]!)], [false, true], run.out);
+  assert.match(run.stdout, new RegExp(`${esc(h.dir)}: could not reach 4\\.0KB — reason: another-owner \\(1 file\\(s\\)\\)`));
 });
