@@ -99,6 +99,64 @@ head match can establish success; otherwise the leaf throws a named failure.
 `src/cli/commands/fix.ts:3755` prefers the actual pushed head; the sweep adapter
 at `src/lib/sweep.ts:6500` also uses it to record a guarded session push.
 
+## PR-ownership call-site census
+
+Inspected at `bfbcac6c0a265c88212fe56aee4f5708a67dbf6b`. This census covers
+checks outside `src/lib` that bind a claimed PR to the expected run branch.
+**shared** means the site calls the single `checkPrOwnership` predicate at
+`src/run-task.ts:6464`: it compares the live PR head ref with the expected
+branch and fails closed on an unresolved head. These callers need no edit
+when that predicate changes. **duplicated** means an inline branch/head-ref
+comparison: it needs review for the same predicate change, while preserving
+its additional conditions and its own unreadable-head policy.
+
+| Site | Class | Reason |
+| --- | --- | --- |
+| `src/run-task.ts:23900` | shared | Checks a retro worker's already-opened PR before publication proceeds. |
+| `src/run-task.ts:24062` | shared | Checks the retro PR before trailer, gate and merge operations. |
+| `src/run-task.ts:34907` | shared | Checks a newly created public task PR against the publication branch. |
+| `src/run-task.ts:34912` | shared | Rechecks a recorded public task PR when resuming publication. |
+| `src/run-task.ts:35606` | shared | Checks the triage worker's PR before subsequent PR writes. |
+| `src/run-task.ts:35850` | shared | Checks the plan-only triage proposal PR against the side branch. |
+| `src/run-task.ts:36339` | shared | Checks the plan worker's PR before subsequent PR writes. |
+| `src/run-task.ts:39628` | shared | Checks the approve result's PR against its returned branch. |
+| `src/run-task.ts:40026` | shared | Checks the asynchronous approve result's PR against its returned branch. |
+| `src/cli/commands/run-task-verb.ts:7585` | shared | Checks ops publication ownership before acceptance normalization. |
+| `src/cli/commands/run-task-verb.ts:7688` | shared | Checks the run's PR before trailer, gate and merge operations. |
+| `src/cli/commands/fix.ts:1602` | duplicated | Prerequisite admission compares the live head ref with the minted branch; an unreadable or absent ref does not itself refuse. |
+| `src/cli/commands/fix.ts:2655` | duplicated | Inherited-census refresh compares the live PR branch and SHA before the trial and again afterward through the local check closure. |
+| `src/cli/commands/fix.ts:2679` | duplicated | Refresh repeats the branch/SHA comparison immediately before the exact-head update; unreadable heads refuse at both refresh sites. |
+
+Total `checkPrOwnership` call-site count outside `src/lib`: **11** (nine in
+`src/run-task.ts`, two in `src/cli/commands/run-task-verb.ts`), all shared.
+The inline sweep adds **3 duplicated sites**, giving **14 branch-ownership
+check sites** in this census. Counts are syntactic sites, not execution counts.
+
+census-command: `rg -n "checkPrOwnership\(" src`
+
+That command returns 12 hits: the 11 calls above and the excluded definition
+at `src/run-task.ts:6464`. A separate `rg -n 'checkPrOwnership' src` confirms
+the other references are comments, the host type at
+`src/cli/commands/run-task-verb.ts:226`, the type selection at line 1404,
+host forwarding at line 4122, destructuring at line 4999, and host wiring at
+`src/run-task.ts:45351`; none is a call site. The CLI forwarding supplies
+the same production predicate, rather than an independently implemented guard.
+
+Inline sweep: `rg -n 'run-|headRefName|headBranch|head_ref|head\.ref|ownBranch|claimedBranch|mintedBranch' src`
+followed by reading the comparisons and their PR URL inputs. The three
+`fix.ts` sites above independently compare a live PR head ref with an expected
+branch. Task attribution (branch/trailer task-ID extraction, including the
+reservation audit), PR discovery, branch cleanup, local worktree attachment,
+repository-identity comparisons and SHA-only freshness checks answer different
+questions. Live claim/lock ownership and the `verifyOwnership` callback in the
+shared push path likewise govern who may write, rather than reimplementing
+`checkPrOwnership`'s PR-to-run-branch predicate; they are excluded from these
+counts.
+
+`src/lib/plan-pr-emitter.ts`: does not contain a PR-ownership check; `headRef` feeds task-ID existence preflight, while `ratifyPrProbeRestArgs`/`probeExistingPlanPr` at lines 638–651 query an existing PR by branch for resumption without validating a claimed PR against an expected branch.
+
+`src/lib/operator-release.ts`: does not contain a PR-ownership check; it validates operator release pins and ledger evidence, with no ownership, run-branch or head-ref comparison.
+
 ## Plan-record gap and existing evidence
 
 The hold comments in `operator-merge-hold.ts`, `review.ts`, `sweep.ts` and

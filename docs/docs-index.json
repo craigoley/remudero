@@ -116,6 +116,12 @@
       "grepHint": "Audit fixtures"
     },
     {
+      "path": "docs/audits/campaign-shard-writers.md",
+      "title": "Campaign shard writers and projection vocabulary",
+      "summary": "The checkout defines one campaign shard writer and one progress projection, with no production callers of either.",
+      "grepHint": "Campaign shard writers and projection vocabulary"
+    },
+    {
       "path": "docs/audits/flow-gardener-whole-file-hang-2026-11.md",
       "title": "Diagnose whole-file hang in the flow-gardener remedy test file (audit document)",
       "summary": "The cold whole-file run passed all 11 tests inside the worker sandbox. The historical hang was not reproduced at the audited HEAD.",
@@ -758,6 +764,12 @@
       "grepHint": "W1-T16705 authoritative record"
     },
     {
+      "path": "docs/forensics/followup-w1-t16863-pr-round-evidence.md",
+      "title": "W1-T16863 follow-up on PR and round evidence",
+      "summary": "The selected ledger rows report 89.3 PR-minutes for `check:flake-screen`",
+      "grepHint": "W1-T16863 follow-up on PR and round evidence"
+    },
+    {
       "path": "docs/forensics/followup-w1-t7898-pr-repairs.md",
       "title": "W1-T7898 follow-up: actual repairs for PRs 10578, 10628 and 10671",
       "summary": "The three PRs had different repairs; the inspected `Analyze (actions)` reds were cancelled jobs,",
@@ -1064,6 +1076,12 @@
       "grepHint": "recovery-drill.mjs comment forensics"
     },
     {
+      "path": "docs/forensics/refs-rmd-id-write-permissions.md",
+      "title": "refs/rmd-id write permissions by credential and lane",
+      "summary": "Source inventory of reservation ref writers, their credential routes, and the limits of the recorded authorization evidence.",
+      "grepHint": "refs/rmd-id write permissions by credential and lane"
+    },
+    {
       "path": "docs/forensics/retro.md",
       "title": "retro.ts forensics",
       "summary": "The measured facts, incidents and design arguments that used to live as comment prose inside",
@@ -1274,6 +1292,12 @@
       "grepHint": "W1-T14038 runReview hang in the worker sandbox"
     },
     {
+      "path": "docs/forensics/w1-t14952-proof-failure-record-trail.md",
+      "title": "Where non-passing proof records lose argv and stderr",
+      "summary": "The failure formatter preserves the proof command and arguments, but only a bounded output tail; successful child execution drops stderr before classification,…",
+      "grepHint": "Where non-passing proof records lose argv and stderr"
+    },
+    {
       "path": "docs/forensics/w1-t15065-main-vs-base.md",
       "title": "Check whether main advanced past the W1-T15065 base before restore",
       "summary": "main_ahead_of_base: no",
@@ -1352,6 +1376,12 @@
       "grepHint": "Ops catalog trace for W1-T15817"
     },
     {
+      "path": "docs/forensics/w1-t15817-pr-api-trace.md",
+      "title": "PR #21921 and the W1-T15817 filing record",
+      "summary": "The pull request body and both PR commits carry the exact task ID in the W1-T15817 ops filing. Neither PR commit names a plan shard path.",
+      "grepHint": "PR #21921 and the W1-T15817 filing record"
+    },
+    {
       "path": "docs/forensics/w1-t15918-source-provenance.md",
       "title": "W1-T15918 source task and producer/cache provenance",
       "summary": "Inspected on 2026-12-18 at worker HEAD and local `origin/main`",
@@ -1380,6 +1410,12 @@
       "title": "W1-T16194 task criteria and original failure evidence",
       "summary": "The filed criteria and the source worker's timeout report were recovered. The",
       "grepHint": "W1-T16194 task criteria and original failure evidence"
+    },
+    {
+      "path": "docs/forensics/w1-t16447-record-location.md",
+      "title": "W1-T16447 task record location",
+      "summary": "W1-T16447's task record remains in the separate private ops catalog under its original ID.",
+      "grepHint": "W1-T16447 task record location"
     },
     {
       "path": "docs/forensics/w1-t16534-task-record-lookup.md",
@@ -1742,6 +1778,12 @@
       "grepHint": "`RMD_INSTANCE_REGISTRY` has two meanings"
     },
     {
+      "path": "docs/recon/run-child-last-await-and-result.md",
+      "title": "Capture the last entered await and child result in the original failing environment",
+      "summary": "The W1-T14038 criterion 3 fixture stalled in the managed worker sandbox before the proof child started. The trace reached proof CPU admission without reaching…",
+      "grepHint": "Capture the last entered await and child result in the original failing environment"
+    },
+    {
       "path": "docs/recon/run-child-offer-ceilings.md",
       "title": "Run-child offer paths and ceilings",
       "summary": "The shadow probe takes a public-plan snapshot, and a detached run can receive verified ops-catalog blobs on fd 3.",
@@ -1824,6 +1866,12 @@
       "title": "W1-T16298 task record location",
       "summary": "W1-T16298 was filed in the ops catalog and never merged into the public `plan/tasks.d` history checked here.",
       "grepHint": "W1-T16298 task record location"
+    },
+    {
+      "path": "docs/recon/w1-t16399-record-location.md",
+      "title": "W1-T16399 task record location",
+      "summary": "W1-T16399’s authoritative record is in the ops catalog. Its acceptance criteria",
+      "grepHint": "W1-T16399 task record location"
     },
     {
       "path": "docs/recon/w1-t16451-record-location.md",
