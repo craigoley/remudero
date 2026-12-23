@@ -178,12 +178,15 @@ function scoutSourceTexts(repoRoot: string): Array<{ path: string; text: string 
 }
 
 /** Count only scanner literals; an unrecognized non-advancing token is unavailable evidence. With `ending`, count instead the
- *  text a composed step name ends in: a whole literal, or the end of a template (`${name}.<ending>`). */
+ *  text a composed step name ends in: a whole literal, or the end of a template (`${name}.<ending>`). With `logged`, count
+ *  only a literal in a place that writes a row: a call's first argument (`log("…")`), a `step:` field, or the
+ *  value a constant, a condition or a return hands to one. A comparison and a list only read the name. */
 export function countScoutStepLiterals(path: string, text: string, step: string,
-  scanner = createScanner(true, undefined, text), ending = false): number {
+  scanner = createScanner(true, undefined, text), { ending = false, logged = false } = {}): number {
   let count = 0;
   const templateBraces: number[] = [];
   let previous = "=";
+  let beforePrevious = "";
   for (let token = scanner.scan(); token !== SyntaxKind.EndOfFile; token = scanner.scan()) {
     if ((token === SyntaxKind.SlashToken || token === SyntaxKind.SlashEqualsToken) &&
         /^(?:=|\(|\[|\{|,|:|\?|return|case|=>|!|&&|\|\||\?\?)$/.test(previous)) token = scanner.reScanSlashToken();
@@ -205,28 +208,34 @@ export function countScoutStepLiterals(path: string, text: string, step: string,
     if (scanner.getTokenEnd() <= scanner.getTokenStart()) {
       throw new Error(`scout gardener: source scanner did not advance in ${path} at ${scanner.getTokenStart()}`);
     }
-    if ((token === SyntaxKind.StringLiteral || token === SyntaxKind.NoSubstitutionTemplateLiteral) && scanner.getTokenValue() === step) count++;
+    const writes = previous === ":" ? beforePrevious === "step"
+      : previous === "(" ? /^(?:[\w$]+|\?\.)$/.test(beforePrevious) && !STEP_READER_CALL.test(beforePrevious) : /^(?:=|\?|return)$/.test(previous);
+    if ((token === SyntaxKind.StringLiteral || token === SyntaxKind.NoSubstitutionTemplateLiteral) && scanner.getTokenValue() === step && (!logged || writes)) count++;
     if (ending && token === SyntaxKind.TemplateTail && scanner.getTokenValue() === `.${step}`) count++;
+    beforePrevious = previous;
     previous = scanner.getTokenText();
   }
   return count;
 }
+/** Calls that take a step name to look rows up, not to write one. */
+const STEP_READER_CALL = /^(?:if|while|switch|return|includes|has|get|test|startsWith|endsWith|indexOf|add|Set|Map)$/;
 
 /**
  * The files that write `step`: those holding its whole name, else those holding the rest of it after a first part the
  * code adds. OBSERVED 2026-12-23: `ci-friction.garden_filing_failed` is written as `${spec.name}.garden_filing_failed` and
  * `shadow.review.hosted_ci.unavailable` by a logger that adds `shadow.`, so each became a task that only names its writer
  * (W1-T18295, W1-T18302). The rest must be two words or more, because "failed" alone is written everywhere.
+ * A file that logs the name comes before one that only looks its rows up, however often: readers outnumber the writer.
  */
 function scoutWriters(repoRoot: string, step: string, corpus = scoutSourceTexts(repoRoot)): string[] {
-  const count = (f: { path: string; text: string }, wanted: string, ending = false): number =>
-    f.text.includes(wanted) ? countScoutStepLiterals(f.path, f.text, wanted, undefined, ending) : 0;
-  const whole = corpus.map((f) => ({ ...f, count: count(f, step), named: false })).filter((f) => f.count > 0);
+  const count = (f: { path: string; text: string }, wanted: string, place: { ending?: boolean; logged?: boolean } = {}): number =>
+    f.text.includes(wanted) ? countScoutStepLiterals(f.path, f.text, wanted, undefined, place) : 0;
+  const whole = corpus.map((f) => ({ ...f, count: count(f, step), named: count(f, step, { logged: true }) > 0 })).filter((f) => f.count > 0);
   const dot = step.indexOf(".");
   const rest = step.slice(dot + 1);
   // Of the files that share only the ending, one that also names the first part is the likelier writer.
   const found = whole.length > 0 || !/[._]/.test(rest) ? whole
-    : corpus.map((f) => ({ ...f, count: count(f, rest, true) })).filter((f) => f.count > 0)
+    : corpus.map((f) => ({ ...f, count: count(f, rest, { ending: true }) })).filter((f) => f.count > 0)
       .map((f) => ({ ...f, named: count(f, step.slice(0, dot)) > 0 }));
   return found.sort((a, b) => Number(b.named) - Number(a.named) || b.count - a.count || a.path.localeCompare(b.path)).slice(0, 3).map((f) => f.path);
 }
@@ -559,9 +568,20 @@ export function scoutInventory(sources: ScoutSources): ScoutInventory {
 /** The test a filed record's acceptance proof names, one per symptom. */
 const scoutTestPath = (step: string, files: readonly string[]): string => newTestPath(`scout-${slug(step, 60).replace(/-+$/, "")}`, files, "scout-gardener");
 
-/** Render ONE uncovered symptom as a single-record shard; `refused` names the lint checks that blocked it. */
+/**
+ * Render ONE uncovered symptom as a single-record shard; `refused` names the lint checks that blocked it.
+ * OBSERVED 2026-12-23: 16 records in 13 hours were refused at `sizing`, because each named file counts as a concern of its
+ * own; 128 of the 635 failure steps in this repository could never be filed. Such a record declares its first file, the
+ * likeliest writer, and names the others in its text. A builder that needs one asks for it, as for any file.
+ */
 export function scoutShard(symptom: ScoutFilingSymptom, taskId: string, population: readonly number[], repoRoot?: string): { text: string; refused?: string } {
   const files = symptom.files.length > 0 || repoRoot === undefined ? symptom.files : scoutWriters(repoRoot, symptom.step);
+  const all = scoutShardOver(symptom, taskId, population, files, files);
+  return all.refused === "sizing" && files.length > 1 ? scoutShardOver(symptom, taskId, population, files.slice(0, 1), files) : all;
+}
+
+/** The record that declares `files`, a leading part of the `located` files its text names. */
+function scoutShardOver(symptom: ScoutFilingSymptom, taskId: string, population: readonly number[], files: readonly string[], located: readonly string[]): { text: string; refused?: string } {
   const testPath = scoutTestPath(symptom.step, files);
   const recon = symptom.files.length === 0 && !symptom.investigated;
   const investigation = files.length === 0;
@@ -590,9 +610,10 @@ export function scoutShard(symptom: ScoutFilingSymptom, taskId: string, populati
       ...(symptom.reasons?.length ? [`${symptom.overTarget ? "The newest row measured" : "The rows say"}: ${symptom.reasons.map((reason) => JSON.stringify(reason)).join("; ")}`] : []),
       "No queued task and no task merged in that window cites this step, and no gardener scorecard prices it.",
       ...(investigation ? [investigationLine(symptom.step)] : [
-        symptom.investigated ? `A merged investigation of this step named its writer: ${files.join(", ")}. Start there.`
-          : recon ? `The rows name no file; tracked source literals locate this step in: ${files.join(", ")}. Start there.`
-            : `The rows themselves name these files: ${symptom.files.join(", ")}. Start there.`,
+        symptom.investigated ? `A merged investigation of this step named its writer: ${located.join(", ")}. Start there.`
+          : recon ? `The rows name no file; tracked source literals locate this step in: ${located.join(", ")}. Start there.`
+            : `The rows themselves name these files: ${located.join(", ")}. Start there.`,
+        ...(files.length < located.length ? [`This record declares only ${files.join(", ")}, the likeliest writer; the others may only read the step.`] : []),
       ]),
     ],
   });

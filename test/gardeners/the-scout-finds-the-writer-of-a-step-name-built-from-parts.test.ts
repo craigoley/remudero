@@ -4,19 +4,20 @@ import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 
 import { loadPlanFromYaml } from "#src/lib/plan.js";
-import { isScoutInvestigation, scoutShard } from "#src/lib/scout-gardener.js";
+import { isScoutInvestigation, scoutFilings, scoutShard } from "#src/lib/scout-gardener.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 /** The record the scout drafts for `step` over a repository of these tracked files: its source files, and whether it asks for a fix. */
-function draft(t: TestContext, step: string, files: Record<string, string>) {
+const draft = (t: TestContext, step: string, files: Record<string, string>) => record(step, tracked(t, files));
+function tracked(t: TestContext, files: Record<string, string>): string {
   const repo = gitRepo({ scope: t, kind: "scout-parts" });
   for (const [path, text] of Object.entries(files)) {
     mkdirSync(dirname(join(repo.dir, path)), { recursive: true });
     writeFileSync(join(repo.dir, path), text);
   }
   repo.git("add", ".");
-  return record(step, repo.dir);
+  return repo.dir;
 }
 function record(step: string, repoRoot: string) {
   const task = loadPlanFromYaml(scoutShard({ step, older: 2, newer: 3, total: 5, files: [] }, "W1-T9001", [5], repoRoot).text, "draft.yaml").tasks[0]!;
@@ -36,7 +37,37 @@ test("of the files that share an ending, the one that names the first part comes
   assert.deepEqual(draft(t, "config.gardener_failed", {
     "src/a-shared.ts": "log(`${name}.gardener_failed`); log(`${name}.gardener_failed`);",
     "src/config.ts": 'const NAME = "config"; log(`${NAME}.gardener_failed`);',
-  }).files, ["src/config.ts", "src/a-shared.ts"]);
+  }).files, ["src/config.ts"]);
+});
+
+test("a step that several files name is filed for the file that logs it, and its text names the others", (t) => {
+  const repo = tracked(t, {
+    "src/lib/reader.ts": 'const a = r.step === "fix.commit_refused"; const b = steps.includes("fix.commit_refused"); new Set(["fix.commit_refused"]);',
+    "src/lib/fixer.ts": 'log("fix.commit_refused", { reason });',
+    "src/lib/other.ts": 'append({ run_id, step: "other.sync_failed" }); if (row.step === "other.sync_failed") stop();',
+    "scripts/census.mjs": 'const STEPS = ["other.sync_failed", "other.sync_failed", "other.sync_failed"];',
+  });
+  for (const [step, writer, reader] of [["fix.commit_refused", "src/lib/fixer.ts", "src/lib/reader.ts"], ["other.sync_failed", "src/lib/other.ts", "scripts/census.mjs"]] as const) {
+    const [filing] = scoutFilings([{ step, older: 2, newer: 3, total: 5, files: [] }], () => "W1-T9001", repo);
+    assert.equal(filing!.refused, undefined, `${step} is filed, not refused for its size`);
+    const task = loadPlanFromYaml(filing!.text, "draft.yaml").tasks[0]!;
+    assert.deepEqual(task.files!.slice(0, -1), [writer]);
+    assert.match(task.rationale!, new RegExp(`locate this step in: ${writer}, ${reader}`));
+  }
+});
+
+test("a step handed to its log by an optional call, a constant or a condition is still traced to its writer", (t) => {
+  for (const [step, code] of [["a.sync_failed", 'ctx.log?.("a.sync_failed", {});'], ["b.sync_failed", 'const STEP = "b.sync_failed";'],
+    ["c.sync_failed", 'log(ok ? "c.done" : pick()); return bad ? "c.sync_failed" : "c.skipped";']] as const) {
+    assert.deepEqual(draft(t, step, { "src/a-reader.ts": `if (row.step !== "${step}") skip(); if (row.step === "${step}") use();`, "src/writer.ts": code }).files, ["src/writer.ts"], step);
+  }
+});
+
+test("rows that name several files are filed for the first of them", () => {
+  const { text, refused } = scoutShard({ step: "widget.sync_failed", older: 2, newer: 3, total: 5, files: ["src/lib/a.ts", "src/lib/b.ts"] }, "W1-T9001", [5]);
+  assert.equal(refused, undefined);
+  assert.deepEqual(loadPlanFromYaml(text, "draft.yaml").tasks[0]!.files!.slice(0, -1), ["src/lib/a.ts"]);
+  assert.match(text, /src\/lib\/a\.ts, src\/lib\/b\.ts/);
 });
 
 test("a whole step name still wins over its parts", (t) => {
