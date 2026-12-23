@@ -1419,16 +1419,24 @@ export async function readLedgerUnionRawLinesAsync(
     }
   };
 
+  /** Joins only the row a chunk cuts, never the whole chunk: a copy of each one made V8 collect the whole heap again
+   *  and again, 80 CPU s per GiB of archives beside a 2 GB heap against 8 (W1-T18458). */
   const scanStream = async (input: AsyncIterable<Buffer>): Promise<void> => {
-    let carry: Buffer | undefined;
+    let carry: Buffer[] = [];
     for await (const chunk of input) {
-      const buf = carry === undefined ? chunk : Buffer.concat([carry, chunk]);
-      const last = buf.lastIndexOf(10);
-      if (last < 0) { carry = Buffer.from(buf); continue; }
-      await scanInSlices(buf.subarray(0, last + 1));
-      carry = last + 1 < buf.length ? Buffer.from(buf.subarray(last + 1)) : undefined;
+      const first = chunk.indexOf(10);
+      if (first < 0) { carry.push(chunk); continue; }
+      let from = 0;
+      if (carry.length > 0) {
+        await scanInSlices(Buffer.concat([...carry, chunk.subarray(0, first + 1)]));
+        carry = [];
+        from = first + 1;
+      }
+      const end = chunk.lastIndexOf(10) + 1;
+      if (end > from) await scanInSlices(chunk.subarray(from, end));
+      if (end < chunk.length) carry.push(Buffer.from(chunk.subarray(end)));
     }
-    if (carry !== undefined) await scanInSlices(carry);
+    if (carry.length > 0) await scanInSlices(Buffer.concat(carry));
   };
 
   const readEntry = async (entry: LedgerCorpusEntry): Promise<void> => {
@@ -1457,9 +1465,9 @@ export async function readLedgerUnionRawLinesAsync(
     try {
       if (entry.form === "gzip") filesRead += 1;
       if (entry.form === "gzip") {
-        const source = nodeCreateReadStream(entry.path, { highWaterMark: 1 << 20 });
+        const source = nodeCreateReadStream(entry.path);
         let inflated = 0;
-        await pipeline(source, createGunzip({ chunkSize: 1 << 20 }),
+        await pipeline(source, createGunzip({ chunkSize: 1 << 16 }),
           (input: AsyncIterable<Buffer>) => scanStream(countedBytes(input, (bytes) => { inflated += bytes; })));
         bookRotationRead(readSite, source.bytesRead, inflated);
       }
