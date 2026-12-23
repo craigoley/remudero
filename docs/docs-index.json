@@ -2156,6 +2156,12 @@
       "grepHint": "W1-T16237 acceptance provenance"
     },
     {
+      "path": "docs/research/w1-t16336-original-failure.md",
+      "title": "W1-T16336 original failure: revision, environment and TAP record",
+      "summary": "The original shifted-heartbeat failure was observed by the W1-T14237 worker at revision `ad9f5904d575bb6f0240114dd3beffa5685a7c7f`. The worker kept only a one-…",
+      "grepHint": "W1-T16336 original failure: revision, environment and TAP record"
+    },
+    {
       "path": "docs/research/w1-t16365-task-record.md",
       "title": "W1-T16365 task-record retrieval",
       "summary": "W1-T16365 authoritative task record: `craigoley/remudero-ops`,",

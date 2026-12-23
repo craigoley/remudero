@@ -9,6 +9,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 
+import { ACTIONS_MINUTES_VERDICT_FILE, GATHER_LONGER_MS } from "#src/lib/actions-minutes.js";
 import { fixedClock } from "#src/lib/clock.js";
 import {
   LANDING_COMPANY_WAIT_MS, feedbackLandingSweepRungs, landFeedbackStatusContent, landingIdentity, landReviewFindingsAsync,
@@ -100,6 +101,23 @@ test("new review notes and review findings wait, then land in one pull request",
   for (const path of h.landed()) assert.ok(body.includes(` in ${path}`), `the pull request proves ${path}`);
   assert.deepEqual([h.landed(FINDINGS), h.public()], [[], "main"], "no second pull request, and nothing private in the public repository");
   assert.equal(LANDING_COMPANY_WAIT_MS, 60 * MINUTE);
+});
+
+test("W1-T18358 criterion 8: the shared landing waits longer while the month is over, and a request still lands at once", async (t) => {
+  const over = (h: ReturnType<typeof host>) => writeFileSync(join(h.stateDir, ACTIONS_MINUTES_VERDICT_FILE), JSON.stringify({ atMs: h.start, over: true }));
+  const h = host(t);
+  over(h);
+  h.queue("review-follow-up-o-r-pr2-c0");
+  assert.equal((await h.pass(61))?.waiting_for_company, 1);
+  await h.pass(GATHER_LONGER_MS / MINUTE + 1);
+  assert.deepEqual(h.landed(), [rel("review-follow-up-o-r-pr2-c0")]);
+
+  const asked = host(t);
+  over(asked);
+  asked.queue("review-follow-up-o-r-pr2-c0");
+  asked.queue("fb-0000000000001-aaaaaa");
+  await asked.pass(1);
+  assert.equal(asked.landed().length, 2);
 });
 
 test("a person's request, an incident or an answer lands at once and takes the waiting files along", async (t) => {
