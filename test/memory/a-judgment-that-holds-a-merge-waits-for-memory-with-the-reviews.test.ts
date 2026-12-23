@@ -105,7 +105,7 @@ test("W1-T17259 criterion 2: the admission loop admits the judgment before an ol
   assert.deepEqual(world.reserved, ["advisory", "advisory"], "the judgment is reserved and measured as the small start it is");
   const admits = world.rows.filter((row) => row.step === "memory_budget.enforce_admit");
   assert.deepEqual(admits.map((row) => [row.run_id, row.worker_class, row.rank_as]),
-    [["risk-judge", "advisory", "review"], ["inbox-draft", "advisory", undefined]], "each row says which class the start waited with");
+    [["risk-judge", "advisory", "review"], ["inbox-draft", "advisory", "advisory"]], "each row says which class the start waited with");
 });
 
 test("W1-T17259 criterion 2: a worker start hands its queue class to memory admission, and an ordinary start hands none", async () => {

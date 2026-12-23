@@ -168,7 +168,7 @@ async function busyDaemon(read: (nowMs: number) => DaemonFreshness, opts: Daemon
           if (step === "daemon.freshness_decision" && extra.action === "restart") setTimeout(release, 5);
         },
       }, { sweepWallClockBoundMs: 24 * HOUR, freshnessMinLifetimeMs: 0, freshnessQuietWindowMs: 0, freshnessScoreLimit: 18, ...opts }),
-      new Promise<"timed-out">((resolve) => setTimeout(() => resolve("timed-out"), 5_000)),
+      new Promise<"timed-out">((resolve) => setTimeout(() => resolve("timed-out"), 5_000).unref()),
     ]);
     assert.notEqual(summary, "timed-out");
   } finally {

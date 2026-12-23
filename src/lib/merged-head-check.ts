@@ -4,25 +4,25 @@
  * Only a pass spares the branch update and the CI round behind it. This is not every suite in reach: for src/lib/sweep.ts
  * that is 4,194 suites and 417 minutes, longer than the round it would replace.
  */
-import { rmSync } from "node:fs";
+import { rmSync, writeFileSync } from "node:fs";
+import { readFile, stat } from "node:fs/promises";
 import { join } from "node:path";
 // @ts-expect-error a plain .mjs script with no declaration file.
 import { DEFAULT_MANIFEST_RELATIVE_PATH, DURATION_STALENESS_FACTOR, loadManifest, weightedDurationMs } from "../../scripts/test-tier-manifest.mjs";
-import { systemClock } from "./clock.js";
+import { loopAvailableDeadline, systemClock } from "./clock.js";
 import { coverageNarrowSuites, nearestSuites, SCOPED_COVERAGE_SUITE_CEILING } from "./coverage-narrow.js";
 import { acquireDrainLock, DrainLockError, type DrainLockHandle } from "./drain-lock.js";
 import { RmdError } from "./errors.js";
 import { runStepsAsync, type Steps } from "./git-push.js";
-import { LoopBoundedChildTimeout } from "./loop-bounded-child.js";
 import { originTipsSteps, type OriginTips } from "./merged-ratchet-verdict.js";
-import { onlyOwnFilesRefresh, planSafetyGitAsync, type PlanSafetyGit } from "./plan-pr-merge-safety.js";
+import { distanceRefreshCause, onlyOwnFilesRefresh, planSafetyGitAsync, type PlanSafetyGit } from "./plan-pr-merge-safety.js";
 import { proofChildEnv, proofSandboxArgv, proofSandboxStatus, type ProofSandboxStatus } from "./review.js";
 import { execFileRouted } from "./spawn-helper.js";
 import { acquireTestSlotAsync, type TestSlotLease } from "./test-slot.js";
 import { makeTempDir } from "./tmp.js";
 import { linkWorktreeNodeModules } from "./worker.js";
 
-/** `running`: this check, or another pull request's, has not ended, so nothing is known yet. `cannot-run`: no answer. */
+/** `running`: this check, or another pull request's, has not ended, or main outran its pass once, so it is asked again. `cannot-run`: no answer. */
 export interface MergedHeadJudgement {
   verdict: "pass" | "refused" | "cannot-run" | "running";
   headSha: string;
@@ -72,39 +72,119 @@ async function read(git: PlanSafetyGit, args: string[]): Promise<string> {
 const tips = (git: PlanSafetyGit, target: MergedHeadTarget): Promise<OriginTips> =>
   runStepsAsync(originTipsSteps(git, target.baseRef, target.prNumber) as Steps<OriginTips>);
 
-/** Why origin no longer holds the two commits `judged` names; undefined when it does. */
-export async function mergedHeadMoved(clone: string, target: MergedHeadTarget, mainSha: string | undefined): Promise<string | undefined> {
-  const now = await tips(planSafetyGitAsync(clone), target);
-  if ("error" in now) return now.error;
-  if (now.headSha !== target.headSha) return `the head moved from ${target.headSha} to ${now.headSha}`;
-  return now.mainSha === mainSha ? undefined : `main moved from ${mainSha} to ${now.mainSha}`;
+/** What each side changed since `base`, as plain paths. */
+const changedFiles = async (git: PlanSafetyGit, base: string, tip: string): Promise<string[]> =>
+  (await read(git, ["diff", "--name-only", "--no-renames", "-z", base, tip])).split("\0").filter(Boolean);
+
+/** Why a pass no longer counts. `again`: main outran it, so the check is worth asking once more before the branch is updated. */
+export interface MergedHeadMove { reason: string; again: boolean }
+
+/** The heads main has already outrun once in this process (W1-T18112). The second time, the branch is updated. */
+const outrunOnce = new Set<string>();
+const headKey = (clone: string, target: MergedHeadTarget): string => `${clone}\u0000${target.prNumber}\u0000${target.headSha}`;
+
+/**
+ * Why a pass made from `target.headSha` and `mainSha` no longer counts; undefined when it does. W1-T18112: it outlives a
+ * main that only moved forward over files which would not refresh this pull request, the merge step's own rule for one
+ * main did not touch. Any other move of main, or one that cannot be read, asks the check again once.
+ */
+export async function mergedHeadMoved(clone: string, target: MergedHeadTarget, mainSha: string | undefined): Promise<MergedHeadMove | undefined> {
+  const git = planSafetyGitAsync(clone);
+  const outrun = (reason: string): MergedHeadMove => {
+    const key = headKey(clone, target);
+    const again = !outrunOnce.delete(key);
+    if (again) outrunOnce.add(key);
+    return { reason, again };
+  };
+  const now = await tips(git, target);
+  if ("error" in now) return outrun(now.error);
+  if (now.headSha !== target.headSha) return { reason: `the head moved from ${target.headSha} to ${now.headSha}`, again: false };
+  if (now.mainSha === mainSha) return undefined;
+  const moved = `main moved from ${mainSha} to ${now.mainSha}`;
+  if (mainSha === undefined) return outrun(moved);
+  try {
+    await read(git, ["fetch", "--no-tags", "--quiet", "--no-write-fetch-head", "origin", `refs/heads/${target.baseRef}`]);
+    await read(git, ["merge-base", "--is-ancestor", mainSha, now.mainSha]);
+    const base = (await read(git, ["merge-base", mainSha, target.headSha])).trim();
+    const cause = distanceRefreshCause(0, await changedFiles(git, base, target.headSha),
+      { files: await changedFiles(git, mainSha, now.mainSha), truncated: false }, Infinity);
+    return cause.reason === undefined ? undefined : outrun(`${moved}, changing ${cause.files.join(",")}`);
+  } catch (error) {
+    // Reason: main's new commits were not read, so they may touch this pull request's files and the pass does not count.
+    return outrun(`${moved}, and its new commits were not read: ${String((error as Error)?.message ?? error)}`);
+  }
 }
 
-/** One bounded `node --test` in the proof sandbox. Without a sandbox nothing runs: the suites are the pull request's code. */
+/** A node test reporter that writes one line as each suite ends. The TAP report holds a finished suite back until every
+ *  suite named before it has ended, so it cannot show progress. */
+const SUITE_ENDED_REPORTER = `data:text/javascript,${encodeURIComponent(
+  "export default async function* (events) { for await (const { type, data } of events) " +
+  "if (type === 'test:complete' && data.nesting === 0 && data.file?.endsWith(data.name)) yield data.name + '\\n'; }")}`;
+
+/**
+ * W1-T18112 — stops a run in which no suite ends for `limitMs`. The suites' recorded costs come from CI runners, and a
+ * full host runs a healthy suite several times slower, so the run as a whole has no limit. `ended` is the file the
+ * reporter writes: its last write is the last suite's end.
+ */
+function stopWithoutProgress(ended: string, limitMs: number, total: number): { signal: AbortSignal; stopped: () => string | undefined; cancel: () => void } {
+  const controller = new AbortController();
+  let cancelled = false;
+  let reason: string | undefined;
+  let disarm = (): void => {};
+  const expire = async (): Promise<void> => {
+    let count = 0;
+    let quietMs = limitMs;
+    try {
+      count = (await readFile(ended, "utf8")).split("\n").length - 1;
+      if (count > 0) quietMs = systemClock.now() - (await stat(ended)).mtimeMs;
+    } catch (error) {
+      void error; // Reason: progress that cannot be read is no progress, so the run is stopped at this limit.
+    }
+    if (cancelled) return;
+    if (quietMs < limitMs) return arm(limitMs - quietMs);
+    reason = `the suites did not finish: none ended for ${limitMs} ms, and ${count} of ${total} had ended`;
+    controller.abort();
+  };
+  const arm = (ms: number): void => { disarm = loopAvailableDeadline(systemClock, ms, () => { void expire(); }); };
+  arm(limitMs);
+  return { signal: controller.signal, stopped: () => reason, cancel: () => { cancelled = true; disarm(); } };
+}
+
+/** One `node --test` in the proof sandbox, stopped when its suites stop ending. Without a sandbox nothing runs: the suites are the pull request's code. */
 async function runSuites(wt: string, suites: string[], ports: MergedHeadPorts): Promise<string | undefined> {
   const sandbox = (ports.sandbox ?? proofSandboxStatus)();
   if (sandbox.mode !== "bwrap") throw new NoAnswer(`no sandbox to run the suites in: ${sandbox.reason}`);
   const manifest = loadManifest(join(wt, DEFAULT_MANIFEST_RELATIVE_PATH)) as { thresholdMs: number; files: Record<string, number> };
-  const costMs = suites.reduce((sum, f) => sum + (weightedDurationMs(f, manifest) as number), 0);
+  const costs = suites.map((f) => weightedDurationMs(f, manifest) as number);
+  const costMs = costs.reduce((sum, ms) => sum + ms, 0);
   const slot = await (ports.slot ?? acquireTestSlotAsync)("merged-head-check", { costMs });
   const home = makeTempDir("proof-home");
+  const ended = join(home, "suites-ended");
+  let progress: ReturnType<typeof stopWithoutProgress> | undefined;
   try {
     if (slot.outcome !== "acquired" || slot.executionAllowed === false) throw new NoAnswer(`no test slot: ${slot.note}`);
-    const argv = [...proofSandboxArgv({ cwd: wt, home }), process.execPath, "--test", "--test-reporter=tap", `--test-concurrency=${slot.concurrency}`,
+    const argv = [...proofSandboxArgv({ cwd: wt, home }), process.execPath, "--test", "--test-reporter=tap", "--test-reporter-destination=stdout",
+      `--test-reporter=${SUITE_ENDED_REPORTER}`, `--test-reporter-destination=${ended}`, `--test-concurrency=${slot.concurrency}`,
       "--import", "tsx", "--import", "./test/setup/tmp-hygiene.ts", ...suites];
-    const { stdout } = await execFileRouted(sandbox.binary, argv, { cwd: wt, encoding: "utf8", maxBuffer: OUTPUT_CAP_BYTES, killSignal: "SIGKILL",
-      timeout: Math.max(manifest.thresholdMs, Math.ceil(costMs * (DURATION_STALENESS_FACTOR as number))),
+    writeFileSync(ended, "");
+    progress = stopWithoutProgress(ended, Math.max(manifest.thresholdMs, Math.ceil(Math.max(...costs) * (DURATION_STALENESS_FACTOR as number))), suites.length);
+    const { stdout } = await execFileRouted(sandbox.binary, argv, { cwd: wt, encoding: "utf8", maxBuffer: OUTPUT_CAP_BYTES, stop: progress.signal,
       env: { ...proofChildEnv(home), ...slot.childEnvironment, TMPDIR: "/tmp", NODE_V8_COVERAGE: "" } });
+    const stopped = progress.stopped();
+    if (stopped !== undefined) throw new NoAnswer(stopped);
     const ran = Number(/^# tests (\d+)$/m.exec(stdout)?.[1] ?? 0);
     if (ran === 0 || !/^# fail 0$/m.test(stdout)) throw new NoAnswer("the run ended with no test summary");
     return undefined;
   } catch (error) {
     if (error instanceof NoAnswer) throw error;
     const failed = error as { code?: unknown; stdout?: unknown };
-    if (error instanceof LoopBoundedChildTimeout || typeof failed.code !== "number") throw new NoAnswer(`the suites did not finish: ${String((error as Error).message)}`);
+    const stopped = progress?.stopped();
+    if (stopped !== undefined) throw new NoAnswer(stopped);
+    if (typeof failed.code !== "number") throw new NoAnswer(`the suites did not finish: ${String((error as Error).message)}`);
     const names = [...String(failed.stdout ?? "").matchAll(/^not ok \d+ - (.*)$/gm)].map((m) => m[1]);
     return `the suites failed (exit ${failed.code}): ${names.join("; ") || "no failing test named"}`;
   } finally {
+    progress?.cancel();
     slot.release();
     rmSync(home, { recursive: true, force: true });
   }
@@ -126,8 +206,7 @@ export async function checkMergedHead(clone: string, target: MergedHeadTarget, p
     mainSha = now.mainSha;
     await read(git, ["fetch", "--no-tags", "--quiet", "--no-write-fetch-head", "origin", `refs/heads/${target.baseRef}`, `refs/pull/${target.prNumber}/head`]);
     const base = (await read(git, ["merge-base", mainSha, headSha])).trim();
-    const files = async (tip: string) => (await read(git, ["diff", "--name-only", "--no-renames", "-z", base, tip])).split("\0").filter(Boolean);
-    const [prFiles, mainFiles] = [await files(headSha), await files(mainSha)];
+    const [prFiles, mainFiles] = [await changedFiles(git, base, headSha), await changedFiles(git, base, mainSha)];
     if (!onlyOwnFilesRefresh(prFiles, { files: mainFiles, truncated: false })) throw new NoAnswer(`the PR's own files are not the only refresh cause at main ${mainSha}`);
     const merged = await git(["merge-tree", "--write-tree", "--no-messages", mainSha, headSha]);
     if (merged.status === 1) return answer("refused", { reason: "the merge with main conflicts" });
@@ -167,10 +246,10 @@ const checks = new Map<string, { done: Promise<MergedHeadJudgement>; settled?: M
 /**
  * The check for one head, one at a time across every process that shares `lockPath`. With `wait` false the caller gets
  * `running` and asks again on a later pass, so a sweep pass is never held; the answer is handed over once. A pass is
- * given only while origin still holds the two commits it was made from.
+ * given only while {@link mergedHeadMoved} lets it count; the first time main outruns one, the caller asks again.
  */
 export async function judgeMergedHead(clone: string, target: MergedHeadTarget, lockPath: string, wait: boolean, ports: MergedHeadPorts = {}): Promise<MergedHeadJudgement> {
-  const key = `${clone}\u0000${target.prNumber}\u0000${target.headSha}`;
+  const key = headKey(clone, target);
   let check = checks.get(key);
   if (check === undefined) {
     let lock: DrainLockHandle;
@@ -191,7 +270,12 @@ export async function judgeMergedHead(clone: string, target: MergedHeadTarget, l
   checks.delete(key);
   if (judged.verdict !== "pass") return judged;
   const moved = await mergedHeadMoved(clone, target, judged.mainSha);
-  return moved === undefined ? judged : { ...judged, verdict: "cannot-run", reason: moved };
+  return moved === undefined ? judged : outranJudgement(judged, moved);
+}
+
+/** The answer a pass becomes once `moved` says it no longer counts. */
+export function outranJudgement(judged: MergedHeadJudgement, moved: MergedHeadMove): MergedHeadJudgement {
+  return { ...judged, verdict: moved.again ? "running" : "cannot-run", reason: moved.reason.slice(0, REASON_CAP) };
 }
 
 /** What one judgement adds to the arm's own ledger row. */

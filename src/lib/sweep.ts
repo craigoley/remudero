@@ -158,7 +158,7 @@ import { CODEQL_CONFIGURATION_NOT_FOUND } from "./code-scanning-merge-policy.mjs
 import { readSecurityMergeDecision } from "./code-scanning-merge-adapter.mjs";
 // @ts-expect-error — pure ESM argv mapping shared with the dependency-free producer.
 import { securityMetadataGhArgs } from "./security-metadata-gh-args.mjs";
-import { distanceRefreshCause, onlyWriteOnlyBaselineRefreshes, OWN_FILES_REFRESH_BOUND, ownFilesRefreshCounts, type BaseChangedFiles } from "./plan-pr-merge-safety.js";
+import { distanceRefreshCause, onlyOwnFilesRefresh, onlyWriteOnlyBaselineRefreshes, OWN_FILES_REFRESH_BOUND, ownFilesRefreshCounts, type BaseChangedFiles } from "./plan-pr-merge-safety.js";
 import { armedBodyNeedsGuard, rememberCleanArmedBody, type ClosingReferenceGuardResult } from "./closing-reference-guard.js";
 import { observeAdmissionDisposition } from "./action-executor.js";
 import { runIsolatedLocalMergeRoute, localMergeRouteForCheck, type IsolatedMergeRouteResult } from "./ci-parity.js";
@@ -17340,7 +17340,9 @@ function undecodedArmAttempt(lines: ReadonlyArray<Record<string, unknown>>, pr: 
  *  that arms, and with no stand-down of that step in force (the owner merges by hand, an operator hold, a risk escalation,
  *  spent re-arms, an undecoded arm failure, a hold disposed at this head). Any other PR keeps the sweep's refresh. */
 export function mergeStepReader(lines: ReadonlyArray<Record<string, unknown>>, policy: SweepPolicy, now: number): (pr: OpenPrView) => boolean {
-  return (pr) => {
+  return (listed) => {
+    // W1-T18065: a pass posted since the open-PR list was read counts, as it does when the pass disposes the PR (W1-T17754).
+    const pr = reviewAttemptsSettledFromDeliveredSuccess(listed, true, lines) ?? listed;
     if (pr.isDraft === true || isOwnerMergeOnlyHead(pr.headRefName)) return false;
     if (deriveDisposition(pr, policy, now).disposition !== "mergeable" || undecodedArmAttempt(lines, pr).undecoded) return false;
     if (!postedArmFactsFromLedger(lines, reviewLedgerKeyFor(pr.taskId, pr.prNumber), pr.headSha, pr.prUrl) || !decideSweepArm(pr, lines).arm) return false;
@@ -17350,13 +17352,17 @@ export function mergeStepReader(lines: ReadonlyArray<Record<string, unknown>>, p
   };
 }
 
-/** W1-T15505 — a PR whose only refresh cause is the write-only ledger step baseline is left to the arm step, which runs
- *  that gate on the merge with main and updates the branch itself unless the gate passes. A changed test that names
- *  another main-changed path, or whose source is unread, is another cause. */
+/** W1-T15505/W1-T18065 — a PR whose only refresh cause is the write-only ledger step baseline, or a main change to its own
+ *  files, is left to the arm step. That step checks the merge with main (the baseline's gate, or the type check and the
+ *  closest suites of W1-T17930) and updates the branch itself unless the check passes. A changed test that reads another
+ *  main-changed path, or whose source is unread, is another cause. */
 function leftToMergeStep(pr: OpenPrView, base: BaseChangedFiles | undefined, ready: ReadyRefreshFacts): { left: boolean; reach?: TestReach } {
-  if (!onlyWriteOnlyBaselineRefreshes(pr.changedFiles, base) || ready.reachesMergeStep?.(pr) !== true) return { left: false };
+  const ownFiles = onlyOwnFilesRefresh(pr.changedFiles, base);
+  if ((!ownFiles && !onlyWriteOnlyBaselineRefreshes(pr.changedFiles, base)) || ready.reachesMergeStep?.(pr) !== true) return { left: false };
   const reach = testLiteralReach(pr, base, ready.readSource);
-  return { left: !reach.unread && onlyWriteOnlyBaselineRefreshes([...(pr.changedFiles ?? []), ...reach.reached], base), reach };
+  const covered = ownFiles ? [...reach.reached].every((f) => pr.changedFiles!.includes(f))
+    : onlyWriteOnlyBaselineRefreshes([...(pr.changedFiles ?? []), ...reach.reached], base);
+  return { left: !reach.unread && covered, reach };
 }
 
 /** A passed PR that already took {@link OWN_FILES_REFRESH_BOUND} own-file refreshes merges as-is past main's later changes to its files. */
@@ -36305,6 +36311,8 @@ async function runSweepPinned(
   for (const job of [...pendingReviews]) {
     const recovered = await adoptPostedReview(job.pr, job.mode, hostGapReviews.has(job.reviewKey), deps, ledgerLines);
     if (recovered === undefined) continue;
+    // W1-T18108: the refresh slot below reads this pass's rows, so it sees the pass that was just recorded.
+    ledgerLines.push(...postedRowsForInput(job.pr, readLedger(deps.ledgerPath)).filter((row) => !postedRowsForInput(job.pr, ledgerLines).includes(row)).slice(-1));
     pendingReviews.splice(pendingReviews.indexOf(job), 1);
     await finalizeDisposition(job.index, job.pr, "post-review", recovered, job.question,
       false, false, undefined, recovered, undefined, undefined, undefined);
@@ -37351,7 +37359,7 @@ let lightPassReadyRefreshInFlight = false;
 /** Wall phases and synchronous execution attributed to this pass's async context, excluding sibling work. */
 export class LightPassPreReviewTiming {
   readonly phaseMs: Record<string, number> = Object.fromEntries([
-    "open_pr_views", "review_eligibility", "main_tip", "compare", "ready_ledger", "ready_actions", "ready_value_gate",
+    "open_pr_views", "review_eligibility", "main_tip", "compare", "ready_ledger", "ready_posted_pass", "ready_actions", "ready_value_gate",
     "ready_update", "refresh_admission", "armed_ratchet_rejudge", "head_contract_refresh",
   ].map((phase) => [phase, 0]));
   readonly compareReads: Array<Record<string, unknown>> = [];
@@ -37640,13 +37648,63 @@ function refreshRefusalFields(error: string | undefined) {
   return { error };
 }
 
+/** W1-T18108 — BACKSTOP: how long a refresh waits for the read of a posted pass. A read takes one or two GitHub calls. */
+export const POSTED_PASS_READ_MAX_MS = 30_000;
+
+/** W1-T18108 — a head GitHub shows as passed can have a pass the ledger has not recorded yet, and a refresh would discard it
+ *  first (core #23325, 2026-12-23: refreshed 2 min before its record was read). Its record is read here, by the same rules as
+ *  {@link adoptPostedReview}. Returns whether a pass was recorded, and per PR why none was; the refresh then goes ahead. */
+async function recordPostedPassesBeforeRefresh(
+  candidates: readonly ArmedStalledPr[],
+  byNumber: ReadonlyMap<number, OpenPrView>,
+  deps: Pick<SweepDeps, "ledgerPath" | "runId" | "readLedger" | "appendLine" | "log" | "readReviewEvidenceRecord">,
+  lines: ReadonlyArray<Record<string, unknown>>,
+  maxMs = POSTED_PASS_READ_MAX_MS,
+): Promise<{ recorded: boolean; unread: Map<number, string> }> {
+  const unread = new Map<number, string>();
+  const read = deps.readReviewEvidenceRecord;
+  const views = candidates.map((c) => byNumber.get(c.prNumber)!).filter((pr) => checksGreenReviewSuccess(pr) &&
+    postedRowsForInput(pr, lines).length === 0);
+  if (read === undefined || views.length === 0) return { recorded: false, unread };
+  const refusals = priorActionsFromLedger(lines, views).reviewHostGapRefusals;
+  let recorded = false;
+  const reads = views.map(async (pr) => {
+    unread.set(pr.prNumber, `the read of its posted pass took longer than ${maxMs / 1000} s`);
+    let reason = "GitHub holds no posted pass this ledger may record";
+    const outcome = await adoptPostedReview(pr, { kind: "full-review" }, refusals.has(reviewOutcomeKeyForPr(pr)), {
+      ...deps,
+      readReviewEvidenceRecord: async (view, json, reject) => {
+        try {
+          return await read(view, json, (why) => { reason = why; reject?.(why); });
+        } catch (error) {
+          reason = `the read of its posted pass failed: ${String((error as Error)?.message ?? error)}`;
+          throw error;
+        }
+      },
+    } as SweepDeps, lines);
+    if (outcome === undefined) {
+      unread.set(pr.prNumber, reason);
+    } else {
+      unread.delete(pr.prNumber);
+      recorded = true;
+    }
+  });
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<void>((resolve) => { timer = setTimeout(resolve, maxMs); });
+  await Promise.race([Promise.all(reads), late]);
+  clearTimeout(timer);
+  return { recorded, unread: new Map(unread) };
+}
+
 export async function runLightPassReadyRefresh( // W1-T7214: W1-T6022's ready-overlap refresh, once per light pass
   openPrs: readonly OpenPrView[],
   deps: Pick<SweepDeps, "ledgerPath" | "runId" | "updateBranch" | "mergeQueue" | "readActionsStatusSummary" |
     "readPrFileSource" | "behindMainByPr" | "baseChangedFilesByPr" | "inFlightTaskIds" | "now" | "readLedger" |
-    "appendLine" | "dryRun" | "readBranchProtectionStrict" | "refreshJudge" | "log" | "readLiveState" | "fixRoundHoldsBranch">,
+    "appendLine" | "dryRun" | "readBranchProtectionStrict" | "refreshJudge" | "log" | "readLiveState" | "fixRoundHoldsBranch" |
+    "readReviewEvidenceRecord">,
   policy: SweepPolicy = DEFAULT_SWEEP_POLICY,
   timing?: LightPassPreReviewTiming,
+  postedPassReadMaxMs?: number,
 ): Promise<number | undefined> {
   const updateBranch = deps.updateBranch;
   if (deps.dryRun || !updateBranch || deps.baseChangedFilesByPr === undefined || lightPassReadyRefreshInFlight) return undefined;
@@ -37655,9 +37713,17 @@ export async function runLightPassReadyRefresh( // W1-T7214: W1-T6022's ready-ov
     const appendLine = deps.appendLine ?? appendLedger;
     const now = clockFromMillisFn(deps.now).now();
     const readLedger = () => (deps.readLedger ?? readLiveLedgerRows)(deps.ledgerPath);
-    const ledgerLines = timing ? timing.sync("ready_ledger", readLedger) : readLedger();
+    let ledgerLines = timing ? timing.sync("ready_ledger", readLedger) : readLedger();
     let candidates = readyOverlapCandidates(openPrs, ledgerLines, deps, policy);
     if (candidates.length === 0) return undefined;
+    const byNumber = new Map(openPrs.map((pr) => [pr.prNumber, pr]));
+    const readPosted = () => recordPostedPassesBeforeRefresh(candidates, byNumber, deps, ledgerLines, postedPassReadMaxMs);
+    const posted = await (timing ? timing.measure("ready_posted_pass", readPosted) : readPosted());
+    if (posted.recorded) {
+      ledgerLines = readLedger();
+      candidates = readyOverlapCandidates(openPrs, ledgerLines, deps, policy);
+      if (candidates.length === 0) return undefined;
+    }
     if (deps.readActionsStatusSummary !== undefined) {
       const readActions = () => Promise.resolve().then(() => deps.readActionsStatusSummary!())
         .then((s) => classifyActionsIncident(s), (error) => unreadableActionsIncident(error));
@@ -37678,7 +37744,6 @@ export async function runLightPassReadyRefresh( // W1-T7214: W1-T6022's ready-ov
         return !queued;
       });
     }
-    const byNumber = new Map(openPrs.map((pr) => [pr.prNumber, pr]));
     const inFlight = deps.inFlightTaskIds ?? new Set<string>();
     const dependabotDeferred = candidates.filter((c) => byNumber.get(c.prNumber)!.isDependabot === true);
     ledgerDependabotDeferrals(dependabotDeferred, ledgerLines, (row) => appendLine(deps.ledgerPath, row), deps.runId, "light_pass");
@@ -37698,6 +37763,7 @@ export async function runLightPassReadyRefresh( // W1-T7214: W1-T6022's ready-ov
       ...(c.matchingBaseFiles === undefined ? {} : { matching_base_files: c.matchingBaseFiles }),
       ...(c.matchingTestFiles === undefined ? {} : { matching_test_files: c.matchingTestFiles }),
       ...(c.ownFilesOverlap === true ? { own_files_overlap: true } : {}),
+      ...(posted.unread.has(c.prNumber) ? { posted_pass_unrecorded: posted.unread.get(c.prNumber) } : {}),
       source: "light_pass",
     });
     const readLive = (selected: ArmedStalledPr) => readLiveBeforeRefresh(deps.readLiveState, byNumber.get(selected.prNumber)!);

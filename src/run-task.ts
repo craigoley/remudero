@@ -2696,8 +2696,8 @@ export async function mainTipViaGit(repoDir: string): Promise<string> {
   return (await hostWorktreeGitAsync(repoDir, ["rev-parse", "origin/main"])).trim();
 }
 
-/** W1-T12227: the fix pipeline's required review, routed by {@link decideReviewPath}. On a stale reading no reviewer starts in
- *  this process: the review runs from a fresh tree through the sweep's gate, and the rung gets a withheld result. */
+/** On a stale reading the required fix review runs through the fresh-tree gate. The rung can use the
+ *  child's published verdict for its own head and inputs. An exit code alone carries no verdict. */
 export function buildRequiredFixReviewRunner(
   next: typeof runReview,
   readFreshness: () => ReviewerCodeFreshness | Promise<ReviewerCodeFreshness>,
@@ -2708,8 +2708,32 @@ export function buildRequiredFixReviewRunner(
       reviewerCodeFreshness: reviewerFreshnessForPublication(start, readFreshness) }),
     async (reading) => {
       const headSha = stale.readHead(args.prUrl);
-      const pr = /\/pull\/(\d+)/.exec(args.prUrl)?.[1] ?? args.prUrl;
-      const code = await stale.gate.fromFreshTree(pr, ["--repo", `${args.owner}/${args.repo}`], { executionMode: "semantic" }, reading);
+      const prNumber = reviewPrNumber(args.prUrl);
+      const pr = prNumber === undefined ? args.prUrl : String(prNumber);
+      const reviewAttemptId = prNumber === undefined ? undefined : `review-PR${prNumber}-${randomUUID()}`;
+      const flags = ["--repo", `${args.owner}/${args.repo}`, ...reviewOptionFlags({ reviewAttemptId })];
+      const code = await stale.gate.fromFreshTree(pr, flags, { executionMode: "semantic" }, reading);
+      if (reviewAttemptId !== undefined && args.ledgerPath && (code === 0 || code === 1)) {
+        try {
+          const state = code === 0 ? "success" : "failure";
+          const rows = await readLiveLedgerRowsOffLoop(args.ledgerPath); // ledger-read-intent: live — this child just finished.
+          const posted = rows.findLast(row => row.step === "review.posted" && row.context === REVIEW_CONTEXT &&
+            row.review_attempt_id === reviewAttemptId && row.pr_url === args.prUrl && row.head_sha === headSha);
+          const verdict = posted?.decision_verdict as ReviewVerdict | undefined;
+          const revision = typeof posted?.review_engine_revision === "string" ? posted.review_engine_revision : undefined;
+          const sameInput = args.reviewInputBody === undefined ||
+            posted?.review_input_digest === reviewInputDigest(headSha, args.reviewInputBody, revision);
+          if (posted?.state === state && verdict?.state === state && typeof posted.reviewer_outcome === "string" &&
+              sameInput && stale.readHead(args.prUrl) === headSha) {
+            return { ...verdict, headSha, reviewerOutcome: posted.reviewer_outcome,
+              reviewDecisionDigest: posted.review_decision_digest as ReviewRunResult["reviewDecisionDigest"],
+              evaluatorProvenance: posted.evaluator_provenance as ReviewRunResult["evaluatorProvenance"] };
+          }
+        } catch (error) {
+          const reason = String(error);
+          args.say(`fix rung: could not verify the fresh-tree verdict for ${args.prUrl} at ${headSha.slice(0, 12)}: ${reason}`);
+        }
+      }
       const behind = `reviewer code ${reading.codeSha.slice(0, 12)} is behind origin/main ${reading.originMainSha.slice(0, 12)}`;
       const reason = code === undefined ? `${behind}; no fresh tree could run, so no reviewer started`
         : `${behind}; the review ran from a fresh tree and exited ${code}`;
@@ -3062,6 +3086,8 @@ import { LIVE_EDIT_TREES, runLiveEditLadder, type LiveEditLadderWiring, type Liv
 import { recoveryRefMaintainer } from "./lib/recovery-refs.js";
 import { checkImageDrift, IMAGE_DRIFT_STEP } from "./lib/image-drift.js";
 import {
+  pairedCopyIsLive,
+  pairedCopyLockDir,
   parseInflightLockInfo,
   readInflightLock,
   type InflightLockHandle,
@@ -28705,8 +28731,8 @@ export async function whileWorkerRunLive<T>(runId: string, spawn: () => Promise<
 }
 
 /** W1-T5998 — the orphan sweep's `isRunActive`: this daemon's own run id (its fix workers carry
- *  it), a run it spawned and has not reaped, or a live lock's run id or its prefix before
- *  `:fix-claim:`. A previous daemon's id matches none of these, so its strays are still killed. */
+ *  it), a run it spawned and has not reaped, a sealed copy that a live run child holds, or a live
+ *  lock's run id or its prefix before `:fix-claim:`. A previous daemon's id matches none of these, so its strays are still killed. */
 export function orphanSweepRunActive(
   ownRunId: string,
   inflightDir: string,
@@ -28722,6 +28748,7 @@ export function orphanSweepRunActive(
     liveWorkerRunIds.has(runId) ||
     adoptedRunIds.has(runId) ||
     reviewIsLive(runId) ||
+    pairedCopyIsLive(inflightDir, runId, isPidAlive) ||
     liveInflightRuns(inflightDir, isPidAlive).some((r) => r.runId === runId || r.runId.startsWith(`${runId}:fix-claim:`));
 }
 
@@ -32840,7 +32867,7 @@ export function runInflightLockSweepRung(
 ): InflightSweepResult {
   try {
     const inflightDir = join(config.root, "state", "inflight");
-    const results = [inflightDir, join(inflightDir, "review-workers")]
+    const results = [inflightDir, join(inflightDir, "review-workers"), pairedCopyLockDir(inflightDir)]
       .map((dir) => sweepInflightLocksWithReceipts(dir, ledgerPathFor(config)));
     const swept = { reaped: results.flatMap((r) => r.reaped), kept: results.flatMap((r) => r.kept),
       live: results.flatMap((r) => r.live), unverifiableForeignHost: results.flatMap((r) => r.unverifiableForeignHost) };
@@ -34741,7 +34768,7 @@ export function triageLockRefusalMessage(pid: number, startedAt: string, lockPat
  * lane nor the shared private checkout receives a mutable feedback copy. The existing queue keeps
  * a refused private write recoverable by the normal landing sweep. */
 async function landPrivateTriageStatus(root: string, queue: TriageLandingQueue, feedbackId: string, status: FeedbackEntry["status"],
-  opts: { proposalPr?: string; summary?: FeedbackEntry["summary"]; log: (step: string, extra?: Record<string, unknown>) => void }): Promise<LandFeedbackResult> {
+  opts: { proposalPr?: string; summary?: FeedbackEntry["summary"]; settledReason?: string; log: (step: string, extra?: Record<string, unknown>) => void }): Promise<LandFeedbackResult> {
   const home = triageFeedbackHome(root, feedbackId);
   if (home.destination === undefined) throw new Error("private triage status has no destination");
   const updated = setFeedbackStatus(root, feedbackId, status, { ...opts, land: queue });
@@ -34858,10 +34885,14 @@ async function landTriageStatusOutcome(i: {
 }): Promise<number> {
   const { decision, feedbackId, log, say } = i;
   const home = triageFeedbackHome(i.worktreePath, feedbackId);
+  // W1-T17970: only a closure has a reason to keep; a grill's detail is the question its issue carries. An entry still in
+  // the code repository of a split install gets none, because the reason can name records of the private plan.
+  const settledReason = decision.action === "no_task" && (home.destination !== undefined || planDestinationRepository(join(i.queue.stateRoot, "state")).outcome === "off")
+    ? decision.detail : undefined;
   const landing = home.destination !== undefined
-    ? await landPrivateTriageStatus(i.worktreePath, i.queue, feedbackId, decision.status, { log })
+    ? await landPrivateTriageStatus(i.worktreePath, i.queue, feedbackId, decision.status, { settledReason, log })
     : await (() => {
-      setFeedbackStatus(i.worktreePath, feedbackId, decision.status);
+      setFeedbackStatus(i.worktreePath, feedbackId, decision.status, { settledReason });
       const content = readFileSync(feedbackEntryPath(i.worktreePath, feedbackId), "utf8");
       return landFeedbackStatusContentAsync(i.worktreePath, feedbackEntryRepoPath(feedbackId), content, { log });
     })();

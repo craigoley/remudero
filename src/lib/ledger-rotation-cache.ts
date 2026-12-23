@@ -12,9 +12,10 @@ import { statSync } from "node:fs";
 import type { LedgerRotationHook, LedgerRotationRecords } from "./ledger-union.js";
 
 export interface LedgerRotationCache {
-  /** The `rotationRecords` hook for a union read of `step`, answering an unchanged rotation from the cache. */
-  hook: (step: string | readonly string[] | undefined) => LedgerRotationHook;
-  /** Rotations answered from the cache, and rotations parsed from disk, since the cache was made. */
+  /** The `rotationRecords` hook for a union read of `step`, answering an unchanged rotation from the cache. A miss is
+   *  answered by `source` when the read has one (W1-T17905: the digests an earlier start kept), else parsed from disk. */
+  hook: (step: string | readonly string[] | undefined, source?: LedgerRotationHook) => LedgerRotationHook;
+  /** Rotations answered from the cache, and rotations that were not, since the cache was made. */
   counts: () => { hits: number; misses: number };
   dispose: () => void;
 }
@@ -23,7 +24,7 @@ export function createLedgerRotationCache(stat: (path: string) => { size: number
   const kept = new Map<string, LedgerRotationRecords>();
   let hits = 0;
   let misses = 0;
-  const hook = (step: string | readonly string[] | undefined): LedgerRotationHook => {
+  const hook = (step: string | readonly string[] | undefined, source?: LedgerRotationHook): LedgerRotationHook => {
     const steps = step === undefined ? undefined : new Set(typeof step === "string" ? [step] : step);
     const filterKey = steps === undefined ? "*" : [...steps].sort().join(",");
     return (entry, parse) => {
@@ -35,7 +36,7 @@ export function createLedgerRotationCache(stat: (path: string) => { size: number
         return hit;
       }
       misses += 1;
-      const parsed = parse();
+      const parsed = source === undefined ? parse() : source(entry, parse);
       const records = steps === undefined ? parsed
         : { ...parsed, rows: parsed.rows.filter((row) => typeof row.step === "string" && steps.has(row.step)) };
       kept.set(key, records);
