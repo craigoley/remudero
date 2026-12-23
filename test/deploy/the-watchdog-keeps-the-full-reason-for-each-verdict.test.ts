@@ -60,7 +60,7 @@ function tick(t: TestContext, verdict: Record<string, unknown>, running = true) 
 
 /** The whole verdicts a revival log holds, parsed back from its lines. */
 const verdictsIn = (log: string): unknown[] => log.split("\n").flatMap((line) => {
-  const json = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ watchdog-verdict-json (\{.*\})$/.exec(line)?.[1];
+  const json = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ watchdog-reason (\{.*\})$/.exec(line)?.[1];
   return json === undefined ? [] : [JSON.parse(json) as unknown];
 });
 
@@ -91,5 +91,5 @@ test("W1-T17791: every acting verdict leaves its whole reason, and none leaves n
 
   const none = tick(t, verdictFor("none", "PROGRESSING"));
   assert.match(none.output, /progress-watchdog -- PROGRESSING action=none/, "the verdict was read");
-  assert.doesNotMatch(none.revivals, /watchdog-verdict/);
+  assert.doesNotMatch(none.revivals, /watchdog-(?:reason|verdict)/);
 });
