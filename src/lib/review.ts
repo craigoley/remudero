@@ -4787,6 +4787,7 @@ export async function execWhitelistedProofAsync(
 ): Promise<ReturnType<ProofExecutor>> {
   const { signal } = whitelisted;
   signal?.throwIfAborted();
+  if (!deps.loadRetried) delete whitelisted.loadRerun;
   if (whitelisted.fileState) {
     return executeFileStateCheckAsync(whitelisted.fileState, cwd, proofTrackedGrep(whitelisted));
   }
@@ -4834,7 +4835,6 @@ export async function execWhitelistedProofAsync(
   delete whitelisted.proofCacheRelease;
   const cache = ownedVitestCache(whitelisted, cwd, args);
   if (cache !== undefined) args = argsWithOwnedCache(args, cache);
-  if (!deps.loadRetried) delete whitelisted.loadRerun;
   const installBefore = whitelisted.nameFiltered && !deps.loadRetried ? settledToolchain(cwd) : undefined;
   let output: string | undefined;
   let failure: unknown;
@@ -7425,7 +7425,7 @@ export function memoizeAsyncProofExecutor(exec: AsyncProofExecutor, sample: () =
   Pick<ProofExecutionMemo, "uniqueRuns" | "reuses"> & { observations: () => readonly AsyncProofExecutionObservation[] } {
   type Observation = ({ outcome: ReturnType<ProofExecutor>; matchedLines?: string[];
     loadError?: string; failureOutput?: string; failureTail?: string; cancellationOnly?: boolean } |
-    { error: unknown; failureOutput?: string; failureTail?: string }) & { load: ProofLoadRecord };
+    { error: unknown; failureOutput?: string; failureTail?: string }) & { load: ProofLoadRecord; loadRerun?: WhitelistedProof["loadRerun"] };
   const observations = new Map<string, Promise<Observation>>();
   const records: AsyncProofExecutionObservation[] = [];
   let uniqueRuns = 0, reuses = 0;
@@ -7441,13 +7441,13 @@ export function memoizeAsyncProofExecutor(exec: AsyncProofExecutor, sample: () =
         record.load = whitelisted.executionLoad ?? { start, end: sample() };
         return { outcome, matchedLines: whitelisted.matchedLines?.slice(), loadError: whitelisted.loadError,
           failureOutput: whitelisted.failureOutput, failureTail: whitelisted.failureTail,
-          cancellationOnly: whitelisted.cancellationOnly, load: record.load };
+          cancellationOnly: whitelisted.cancellationOnly, load: record.load, loadRerun: whitelisted.loadRerun };
       } catch (error) {
         record.error = String((error as Error)?.message ?? error).slice(0, STATUS_DESC_MAX);
         record.load = whitelisted.executionLoad ?? { start, end: sample() };
         // W1-T14952: a run that concluded nothing (a timeout, a signal) still keeps its own output tail.
         return { error: error, failureOutput: whitelisted.failureOutput, failureTail: whitelisted.failureTail,
-          load: record.load };
+          load: record.load, loadRerun: whitelisted.loadRerun };
       }
     };
     let identity: string;
@@ -7473,6 +7473,8 @@ export function memoizeAsyncProofExecutor(exec: AsyncProofExecutor, sample: () =
     } else reuses++;
     const prior = await observation;
     whitelisted.executionLoad = prior.load;
+    // W1-T17820: a reused result still says whether its run was repeated.
+    whitelisted.loadRerun = prior.loadRerun;
     if ("error" in prior) {
       whitelisted.failureOutput = prior.failureOutput;
       whitelisted.failureTail = prior.failureTail;

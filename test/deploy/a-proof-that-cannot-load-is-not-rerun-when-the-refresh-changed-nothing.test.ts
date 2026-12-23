@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { hashInstallInputs, installHashMarkerPath } from "#src/lib/install-hash.js";
-import { execWhitelistedProofAsync, judgeReviewAsync, MISSING_IMPORT_RE, parseWhitelistedProof, ProofCannotLoadError, registerReviewerCheckout,
+import { execWhitelistedProofAsync, judgeReviewAsync, memoizeAsyncProofExecutor, MISSING_IMPORT_RE, parseWhitelistedProof, ProofCannotLoadError, registerReviewerCheckout,
   type ProofExecutionDeps } from "#src/lib/review.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import { inlineJudgedTally } from "#test/helpers/judged-pool-run.js";
@@ -99,18 +99,27 @@ test("W1-T17820 criterion 3: a load failure that names no missing import still g
 test("W1-T17820 criterion 4: each proof run row says whether the second run was skipped", async t => {
   const { cwd } = checkoutOn(t, "generation");
   const ledger = join(cwd, "ledger.ndjson");
-  const outputs = [cannotLoad(MISSING_EXPORT), cannotLoad(UNNAMED), cannotLoad(UNNAMED), PASSED];
-  for (const expected of ["skipped", "ran", undefined]) {
-    await judgeReviewAsync([{ claim: "the install is shared", proof: "unit test: shared install proof" }], {
-      diff: "diff --git a/src/x.ts b/src/x.ts\n--- a/src/x.ts\n+++ b/src/x.ts\n@@ -1 +1 @@\n-a\n+b\n",
-      report: "the install is shared", headCheckoutDir: cwd, proofLedgerPath: ledger, sampleLoad: () => ({ load1: 1 }),
-      asyncExecProof: (proof, dir) => execWhitelistedProofAsync(proof, dir, 60_000, async (_command, args) => {
-        const stdout = outputs.shift()!;
-        if (stdout === PASSED) return stdout + inlineJudgedTally(args, cwd);
-        throw Object.assign(new Error("Command failed: node --test"), { status: 1, signal: null, stdout, stderr: "" });
-      }, { preflightBrowsers: () => {} }),
-    });
-    const rows = readFileSync(ledger, "utf8").trim().split("\n").map(line => JSON.parse(line) as Record<string, unknown>);
-    assert.equal(rows.filter(row => row.step === "review.proof_execution").at(-1)?.load_rerun, expected);
+  const outputs = [cannotLoad(MISSING_EXPORT), cannotLoad(UNNAMED), cannotLoad(UNNAMED), cannotLoad(UNNAMED), PASSED, PASSED];
+  const expectedByRun = ["skipped", "ran", "ran", undefined];
+  // One review judges twice with the same executor, and its second judgement reads every proof from the first one's result.
+  for (const [run, expected] of expectedByRun.entries()) {
+    const executor = memoizeAsyncProofExecutor((proof, dir) => execWhitelistedProofAsync(proof, dir, 60_000, async (_command, args) => {
+      const stdout = outputs.shift()!;
+      if (stdout === PASSED) return stdout + inlineJudgedTally(args, cwd);
+      throw Object.assign(new Error("Command failed: node --test"), { status: 1, signal: null, stdout, stderr: "" });
+    }, { preflightBrowsers: () => {} }));
+    for (const judgement of ["preliminary", "final"]) {
+      const left = outputs.length;
+      await judgeReviewAsync([{ claim: "the install is shared", proof: "unit test: shared install proof" }], {
+        diff: "diff --git a/src/x.ts b/src/x.ts\n--- a/src/x.ts\n+++ b/src/x.ts\n@@ -1 +1 @@\n-a\n+b\n",
+        report: "the install is shared", headCheckoutDir: cwd, proofLedgerPath: ledger, sampleLoad: () => ({ load1: 1 }),
+        asyncExecProof: executor,
+      });
+      if (judgement === "final") assert.equal(outputs.length, left, "the final judgement starts no run");
+      const rows = readFileSync(ledger, "utf8").trim().split("\n").map(line => JSON.parse(line) as Record<string, unknown>)
+        .filter(row => row.step === "review.proof_execution");
+      assert.equal(rows.length, run * 2 + (judgement === "final" ? 2 : 1));
+      assert.equal(rows.at(-1)?.load_rerun, expected, `run ${run}, ${judgement}`);
+    }
   }
 });
