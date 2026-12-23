@@ -204,6 +204,10 @@ function holdTheLoop(ms: number): void {
   while (performance.now() < end) Array.from({ length: 50 }, spinPastTheOnset);
 }
 
+/** The test's own stall. A busy host can pause the loop for some 50 ms before it, which writes a row of its own. */
+const stallOf = (rows: Row[], atLeastMs: number): Row | undefined =>
+  rows.find((r) => r.step === "daemon.loop_stall_profile" && Number(r.lag_ms) >= atLeastMs);
+
 test("W1-T12753 criterion 6: a 5 s stall under a 100 s learned bound is profiled from a short fixed onset", async () => {
   const rows: Row[] = [];
   const profiler = startLoopStallProfiler();
@@ -213,7 +217,7 @@ test("W1-T12753 criterion 6: a 5 s stall under a 100 s learned bound is profiled
     assert.equal(await profiler.ready(), true);
     await sleep(200);
     holdTheLoop(5000);
-    const row = await waitFor(() => rows.find((r) => r.step === "daemon.loop_stall_profile"));
+    const row = await waitFor(() => stallOf(rows, 4000));
     assert.equal(row.bound_ms, 100_000);
     assert.ok(Number(row.unprofiled_ms) < 2000, `unprofiled_ms ${row.unprofiled_ms}`);
     assert.ok(Number(row.lag_ms) >= 4000, `lag_ms ${row.lag_ms}`);
@@ -225,15 +229,17 @@ test("W1-T12753 criterion 6: a 5 s stall under a 100 s learned bound is profiled
   }
 });
 
-test("W1-T12753 criterion 7: unattributed_ms is the lag neither the meter nor the profile explains", async () => {
+test("W1-T12753 criterion 7: unattributed_ms is the lag neither the meter nor the profile explains, with a short pause before the stall", async () => {
   const rows: Row[] = [];
   const profiler = startLoopStallProfiler({ takeSyncSpawnMs: () => 0 });
   try {
     profiler.observe({ lagMs: 1, intervalMs: 40 }, (step, extra) => rows.push({ step, ...extra }));
     assert.equal(await profiler.ready(), true);
     await sleep(200);
+    holdTheLoop(60); // the pause of a busy host, with a row of its own
+    await sleep(300);
     holdTheLoop(3000);
-    const row = await waitFor(() => rows.find((r) => r.step === "daemon.loop_stall_profile"));
+    const row = await waitFor(() => stallOf(rows, 2500));
     const lagMs = Number(row.lag_ms);
     assert.ok(lagMs >= 2500, `lag_ms ${lagMs}`);
     assert.equal(row.unattributed_ms, Math.max(0, lagMs - Number(row.sync_spawn_ms) - Number(row.profiled_ms)));
