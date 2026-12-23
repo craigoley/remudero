@@ -1,5 +1,6 @@
 import { isImprovementBoundProposal, isReviewedImprovementDraft, runImprovementAction, type ImprovementPlanReceipt } from "./lib/improvement-thread.js";
 import { compositionHoldEdge, findReleasePlanInCatalogs, findTaskInCatalogs, catalogTaskContract, opsFixTaskContextDigest, loadLocalReleasePlan, readVerifyHumanCadencePlan, type TaskLookupOptions } from "./lib/task-lookup.js";
+import { copySourceIntoLane } from "./lib/architect-source-copy.js";
 import { readLastGoodOpsCatalogSnapshot, type OpsCatalogApi, type OpsCatalogBoundsIo, type OpsCatalogSnapshot } from "./lib/ops-catalog-source.js";
 import { catalogReferentPlan, readEscalationOpsSnapshot } from "./lib/escalation-referent.js";
 import { catalogOrigins, openFilingOf } from "./lib/catalog-origins.js";
@@ -35362,6 +35363,8 @@ async function triageCommandLocked(
   // The feedback entry, the id mint and the id reservations stay on the public repository.
   const entryRoot = view?.worktreePath ?? worktreePath;
   const removeLane = (): void => { worktreeRemove(filingTarget.checkoutDir, worktreePath); closePublicView(repoDir, view); };
+  const source = view && await copySourceIntoLane(view.worktreePath, worktreePath, hostWorktreeGitAsync)
+    .catch((err: unknown) => { removeLane(); throw err; });
 
   // W1-T348: the decision-summary rung, resolved ONCE and reused at both sites this run may
   // reach a human/operator — the GRILL escalation below and the proposal write further down.
@@ -35598,7 +35601,7 @@ async function triageCommandLocked(
       initialPrompt: triagePrompt(entry, runId, reservedHeadTaskId, reservedIds.slice(1), triageFeedbackBlock)
         + replyChainBlock(entry, replyChain)
         + (feedbackHome.destination === undefined || view !== undefined ? "" : "\nThis feedback is host-private. Never create or copy its file in this public worktree. A proposal adds exactly one new public task file, with origin: feedback#" + feedbackId + ".")
-        + architectFilingNote(view),
+        + architectFilingNote(view, source),
       log,
       run: async (prompt, attempt, previous) => {
         worker = await spawn({
@@ -36074,10 +36077,11 @@ async function publicViewUnchanged(view: ArchitectPublicView): Promise<boolean> 
   return head === view.commit && status === "";
 }
 
-/** The worker's instructions for a lane in the plan destination. Empty for today's lane. */
-function architectFilingNote(view: ArchitectPublicView | undefined): string {
-  if (view === undefined) return "";
-  return `\n\nNEW TASK FILES GO IN THIS WORKTREE: it is the plan destination. The public repository's source is at ${view.worktreePath}, ` +
+/** The worker's instructions for a lane in the plan destination. Empty for today's lane. `source` is the copy of the
+ * view inside the lane's own worktree (W1-T18526). */
+function architectFilingNote(view: ArchitectPublicView | undefined, source: string | undefined): string {
+  if (view === undefined || source === undefined) return "";
+  return `\n\nNEW TASK FILES GO IN THIS WORKTREE: it is the plan destination. The public repository's source is at ${source}, ` +
     `at commit ${view.commit}. Read it there, and never write it. To change a task file that the public repository holds, ` +
     "write the changed copy at the same path in this worktree. The harness commits that file in the public repository. " +
     "Never copy a feedback file into this worktree.";
@@ -36320,6 +36324,7 @@ export async function planCommand(
   try {
     const unwired = (view === undefined ? undefined : credLane.wire(view.worktreePath)) ?? credLane.wire(worktreePath);
     if (unwired !== undefined) { say(`plan refused — ${unwired}`); removePlanWorktree(); return 1; }
+    const source = view && await copySourceIntoLane(view.worktreePath, worktreePath, hostWorktreeGitAsync);
     // ID MINT + BLOCK RESERVATION (impl-DV), the SAME ordering triage uses at :10222-:10240: mint
     // from the FRESH worktree's plan, reserve BEFORE spawning, hand the worker ids it cannot
     // collide on. Until now this lane minted NOTHING — `planArchitectPrompt` received no id, so its
@@ -36389,7 +36394,7 @@ export async function planCommand(
     const loop = await runRelintLoop({
       lane: "plan",
       filedIds: reservedIds,
-      initialPrompt: planArchitectPrompt(mode, brief, runId, reservedIds) + architectFilingNote(view),
+      initialPrompt: planArchitectPrompt(mode, brief, runId, reservedIds) + architectFilingNote(view, source),
       log,
       run: async (prompt, attempt) => {
         worker = await spawn({
