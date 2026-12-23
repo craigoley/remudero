@@ -16783,7 +16783,8 @@ export async function postReviewPending(opts: PostReviewPendingOpts): Promise<Po
     // FAIL TOWARD HOLDING (design (c)): an age this process cannot read (missing/garbled `ts`) is
     // treated exactly like a FRESH, live claim — never like a stale one — because the alternative
     // is two reviewers judging the same head and posting conflicting verdicts.
-    ownerProvenDead = ageMs !== undefined && ageMs < REVIEW_LOCK_TTL_MS && assessOwner(priorPending) === "dead";
+    // Asked at any age: past the TTL a fresh beat still holds the claim, and only a dead owner releases it.
+    ownerProvenDead = ageMs !== undefined && assessOwner(priorPending) === "dead";
     // W1-T15030: a young claim whose run is orphaned holds nothing either.
     ownerOrphaned = ageMs !== undefined && ageMs < REVIEW_LOCK_TTL_MS && !ownerProvenDead && priorPending.runId !== opts.runId &&
       reviewOwnerOrphaned(priorPending.runId, opts.sha, lines, { now: (opts.clock ?? systemClock).now() });
@@ -16830,8 +16831,7 @@ export async function postReviewPending(opts: PostReviewPendingOpts): Promise<Po
         const foreignLine = lines.findLast(line => line.step === "review.pending_posted" &&
           line.run_id === foreignRun && line.head_sha === opts.sha);
         const foreignPending = foreignLine && pendingReviewStatusRecord(foreignLine);
-        ownerProvenDead = Number.isFinite(ageMs) && ageMs < REVIEW_LOCK_TTL_MS &&
-          foreignPending !== undefined && assessOwner(foreignPending) === "dead";
+        ownerProvenDead = Number.isFinite(ageMs) && foreignPending !== undefined && assessOwner(foreignPending) === "dead";
         // W1-T17255: the owner's own status saying its review ended releases the claim on any machine, as an orphaned
         // owner does; the owner's row, which only its own machine holds, is not needed. A fresh beat still holds below.
         ownerEnded = Number.isFinite(ageMs) && ageMs < REVIEW_LOCK_TTL_MS && !ownerProvenDead &&
