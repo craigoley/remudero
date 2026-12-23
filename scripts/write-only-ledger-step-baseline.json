@@ -1377,6 +1377,10 @@
     "worktree_retire.would_retire"
   ],
   "recordOnly": {
+    "actions_minutes.job_grew": "W1-T18358: says which jobs of a repository grew and whether they went to triage; the incident itself carries the evidence, and the state file stops a second one.",
+    "actions_minutes.notice": "W1-T18358: says when the run-out notice was raised or closed; the open issue and the state file carry it.",
+    "actions_minutes.report": "W1-T18358: the count of each pass, to compare with GitHub's bill; the landing reads the verdict file, not this row.",
+    "actions_minutes.unread": "W1-T18358: names a repository that could not be read; the pass itself tries it again within the hour.",
     "after_check.scorecard": "W1-T18047: the daily count of measured fixes. Operators read it through a log request to judge the task's falsifier; the pass itself runs off its state file.",
     "after_check.shared": "W1-T18047: a later fix aims at the step of a record that was judged alone, so neither is credited alone. Operators read it beside the verdict; the scorecard already counts it.",
     "after_check.verdict": "W1-T18047: whether the failure a merged record names became rarer. The task is measures-only, so nothing decides on the row; acting on it is a later task.",
@@ -1416,6 +1420,7 @@
     "dispatch.refill_read": "Observability for W1-T14893: whether each lane refill reused the published tick read or read afresh, and why; no decision reads it.",
     "dispatch.selection_timing": "Observability for W1-T13286: per-probe selection timing that an operator reads to pick the next speed fix; no decision reads it (invariant measuring-changes-no-decision).",
     "dispatch.task_record": "W1-T16182: records whether an implement dispatch delivered a resolved task record and how it was delivered, so record-less runs are countable; the worker input is the decision surface and nothing reads this ledger receipt.",
+    "dispatch_hold.release": "W1-T18356: records why each hold with a named condition ended, waits or was refused; the pass acts on its own reading of main, so nothing reads this row back.",
     "escalation.not_filed": "W1-T14998: a host with no private escalation repository records that the escalation was not filed; the operator reads the ledger, and nothing re-reads the row.",
     "feedback.landing_review.left_to_sweep": "W1-T17088: one row per pull request and main commit when the daemon, on code behind main, leaves a landing review to the sweep; the sweep finds the pull request itself and nothing decides on this row.",
     "flow.snapshot": "W1-T15009: an observation row carrying the numbers of this instance's flow snapshot file, once per pass; the flow allocation (W1-T15010) reads the snapshot files, so nothing re-reads the row yet.",
