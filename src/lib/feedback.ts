@@ -102,6 +102,9 @@ export interface FeedbackEntry {
    *  Set exactly once, by {@link setFeedbackStatus} in the same call that advances this entry
    *  to `status: "answered"`; `null`/absent otherwise. */
   answered_by?: string | null;
+  /** W1-T17969: the earlier answer to the same question that this answer replaces. This entry then replies to that answer,
+   *  which keeps its own status: work already done from it is not undone, and triage reads both. */
+  corrects?: string;
   /** W1-T17970: why triage closed this entry with no new task, in its own words (what it cited). One line, set in the
    *  same write as `status: rejected`; absent on an entry that was closed another way or before this field. */
   settled_reason?: string | null;
@@ -984,6 +987,8 @@ export interface CaptureFeedbackOptions {
    * caller (`buildSubmitFeedbackRoute`, panel-graph.ts) before this function ever runs — this
    * function does no such lookup itself. `undefined`/omitted leaves `reply_to: null`. */
   replyTo?: string;
+  /** W1-T17969: recorded as {@link FeedbackEntry.corrects}; the caller has checked who wrote it and what it replaces. */
+  corrects?: string;
   /** W1-T2496: the escalation thread id this capture answers, ALREADY VALIDATED by the caller
    * (`buildEscalationReplyRoute`, panel-actions.ts) before this function ever runs — mirroring
    * `replyTo` above. `undefined`/omitted leaves `thread_id: null`. */
@@ -1113,6 +1118,7 @@ function writeCapture(root: string, opts: CaptureFeedbackOptions): FeedbackEntry
     summary: null,
     expansion: opts.expansion ?? null,
     submission_key: opts.submissionKey ?? null,
+    ...(opts.corrects === undefined ? {} : { corrects: opts.corrects }),
     thread_id: opts.threadId ?? null,
     ...(contribution === null ? {} : { contribution }),
     ...(opts.consoleCorrection === undefined ? {} : { console_correction: opts.consoleCorrection }),
@@ -1343,16 +1349,25 @@ export interface FeedbackSettlement {
   settled: FeedbackEntry;
 }
 
+/** W1-T17969: the newest entry that replaces the answer `id`, or undefined when none does. */
+export function readFeedbackCorrection(entries: readonly FeedbackEntry[], id: string): FeedbackEntry | undefined {
+  return entries.findLast((e) => e.corrects === id && e.id !== id);
+}
+
 /** W1-T17970: follow `answered_by` from the grilled entry `id` to the reply that triage settled. `undefined` while no
  *  answer is recorded, while the newest reply still waits (`new`, `grilling`), and when a reply is in no catalog this
- *  host reads. `answered` alone settles nothing: it says only that a reply arrived (W1-T17896). */
-export function readFeedbackSettlement(root: string, id: string): FeedbackSettlement | undefined {
+ *  host reads. `answered` alone settles nothing: it says only that a reply arrived (W1-T17896). A reply that corrects an
+ *  answer (W1-T17969) takes that answer's place, whatever became of the answer. */
+export function readFeedbackSettlement(root: string, id: string, listed?: () => readonly FeedbackEntry[]): FeedbackSettlement | undefined {
   if (!feedbackHeld(root, id)) return undefined;
   const replies: FeedbackEntry[] = [];
   const seen = new Set([id]);
   let at = readFeedbackEntry(root, id);
-  while (at.status === "answered") {
-    const next = at.answered_by;
+  if (at.status !== "answered" && at.status !== "grilling") return undefined;
+  const entries = (listed ?? (() => listFeedback(root)))();
+  for (;;) {
+    const next = readFeedbackCorrection(entries, at.id)?.id ?? (at.status === "answered" ? at.answered_by : undefined);
+    if (next === undefined) break;
     if (typeof next !== "string" || next === "" || seen.has(next) || !feedbackHeld(root, next)) return undefined;
     seen.add(next);
     at = readFeedbackEntry(root, next);
