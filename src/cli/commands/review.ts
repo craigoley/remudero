@@ -26,7 +26,7 @@ import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { isWorkerProviderId, loadConfig, type Config, type WorkerProviderId } from "../../lib/config.js";
 import { ledgerPathFor } from "../../lib/ledger-path.js";
-import { disarmOutcomeWithdrawn, disarmAutoMerge, disarmAutoMergeAsync, realArmDepsAsync, armIfVerdictPermitsAsync, refreshHeadBeforeReview, type ArmOutcome, type BeforeReviewRefresh, type DisarmOutcome, type DisarmRenewal, type RecordCorrection } from "../../lib/arm-auto-merge.js";
+import { disarmOutcomeWithdrawn, disarmAutoMerge, disarmAutoMergeAsync, realArmDepsAsync, armIfVerdictPermitsAsync, refreshHeadBeforeReview, type ArmOutcome, type BeforeReviewRefresh, type DisarmOutcome, type DisarmRenewal } from "../../lib/arm-auto-merge.js";
 import { reviewOwnRunIds } from "../../lib/branch-update.js";
 import { type ComposedRealGraph, type ReviewWorktreeDeps } from "../../lib/composition-root.js";
 import { opsPublicUnmetReason, readReviewEvidenceRecord, writeReviewEvidenceRecord } from "../../lib/review-evidence-record.js";
@@ -55,7 +55,7 @@ import { type AdmissionObserver } from "../../lib/contributor-admission.js";
 import { observeContributorAdmission } from "../../lib/arm-auto-merge.js";
 import { observeAdmissionDisposition } from "../../lib/action-executor.js";
 import { listedLedgerFiles, readLedgerUnionRawLinesAsync, readLedgerUnionRecords } from "../../lib/ledger-union.js";
-import { defaultGitRunnerAsync, parseTasksFromYaml, visibleCriteria, type AcceptanceCriterion, DEFAULT_RISK, type TaskRisk } from "../../lib/plan.js";
+import { defaultGitRunnerAsync, visibleCriteria, type AcceptanceCriterion, DEFAULT_RISK, type TaskRisk } from "../../lib/plan.js";
 import { planDestinationRepository } from "../../lib/plan-destination.js";
 import {
   landReviewFindingsAsync, planDestinationCheckoutPresent, queuedRecordHome, reviewFindingsRelPath, type LandFeedbackResult,
@@ -161,8 +161,6 @@ export function headWriteInFlight(opts: {
 
 /** W1-T17021: the stand-down reason when main had already changed the PR's files, so the branch was refreshed, not reviewed. */
 export const REFRESHED_BEFORE_REVIEW = "refreshed-before-review";
-/** W1-T17037: the stand-down reason when the task's record was corrected after main's tip, so no refresh can bring it yet. */
-export const RECORD_CORRECTION_WAITS_FOR_MAIN = "record-correction-waits-for-main";
 
 /** W1-T17021: why a head due a refresh is reviewed as it stands: a red check means a fix round is about to replace it, and
  *  another reviewer's claim is settled by the claim step. One rollup read, made only for a head already due a refresh. */
@@ -186,28 +184,23 @@ export function beforeReviewRefreshContext(at: {
   owner: string; repo: string; prUrl: string; reviewKey: string; headSha: string; headRefName: string; isDraft: boolean;
   ledgerPath: string; log: (step: string, extra?: Record<string, unknown>) => void; runId: string; reviewAttemptId?: string;
   reviewLedger: ReadonlyArray<Record<string, unknown>>; fetchPendingStatus?: GhApiFetcher; readHeadWrite: () => string | undefined;
-  opsRecord?: Extract<TaskLookupResult, { outcome: "found" }>; subjectRepoDir: string; configRoot: string; taskLookupApi?: OpsCatalogApi;
-  onRecordUnread: (what: string) => void;
 }): BeforeReviewRefreshContext {
-  const { owner, repo, prUrl, headSha, runId, opsRecord } = at;
+  const { owner, repo, prUrl, headSha, runId } = at;
   return { prUrl, taskId: at.reviewKey, headSha, ledgerPath: at.ledgerPath, log: at.log, headRefName: at.headRefName, isDraft: at.isDraft,
     repoMode: instanceMode(`${owner}/${repo}`, readInstanceRegistryText(repoRoot)),
     ownReviewRunIds: reviewOwnRunIds(runId, at.reviewAttemptId),
     heldBecause: async () => await refreshHeldAtHead(owner, repo, headSha, runId, at.reviewLedger,
-      at.fetchPendingStatus ?? ((args) => ghJsonAsync(args, undefined, undefined, { fresh: true }))) ?? at.readHeadWrite(),
-    recordCorrection: async () => opsRecord === undefined ? undefined : await readRecordCorrection({ record: opsRecord, prUrl,
-      headSha, repoDir: at.subjectRepoDir, configRoot: at.configRoot, api: at.taskLookupApi, unread: at.onRecordUnread }) };
+      at.fetchPendingStatus ?? ((args) => ghJsonAsync(args, undefined, undefined, { fresh: true }))) ?? at.readHeadWrite() };
 }
 
 /** W1-T17608 — the refresh-before-review ask, put when the sweep first records a head review-eligible rather than when a
  *  reviewer slot opens: a head main must refresh is updated while it would have queued for a slot anyway, and its new CI
  *  runs meanwhile. Same context ({@link beforeReviewRefreshContext}), same rule, same rows (`automerge.direct_merge_updated`
  *  with before_review), and `rmd review` still asks at its own start as the backstop. Like `rmd review`, it asks only for
- *  a head that names a task, and reads that task's ops record for the record-correction cause. Any failed read answers
- *  `unread`, and the head is reviewed as it stands. */
+ *  a head that names a task in a catalog it can read. Any failed read answers `unread`, and the head is reviewed as it stands. */
 export async function refreshHeadAtEligibility(host: Pick<ReviewCommandHost, "fixBranchClaimKey">, pr: {
   prUrl: string; prNumber: number; headSha: string; headRefName: string; isDraft?: boolean; taskId: string;
-}, at: { owner: string; repo: string; ledgerPath: string; runId: string; configRoot: string; subjectRepoDir: string;
+}, at: { owner: string; repo: string; ledgerPath: string; runId: string; configRoot: string;
   refreshBeforeReview?: typeof refreshHeadBeforeReview; findTask?: (taskId: string) => Promise<TaskLookupResult>;
   fetchPendingStatus?: GhApiFetcher; taskLookup?: TaskLookupOptions;
   /** The calling pass's own ledger read: this ask scans no ledger itself (W1-T12753 daemon-loop census). */
@@ -230,10 +223,7 @@ export async function refreshHeadAtEligibility(host: Pick<ReviewCommandHost, "fi
       headRefName: pr.headRefName, isDraft: pr.isDraft === true, ledgerPath: at.ledgerPath, log, runId: at.runId,
       reviewLedger: at.reviewLedger, fetchPendingStatus: at.fetchPendingStatus,
       readHeadWrite: () => headWriteInFlight({ inflightDir: join(at.configRoot, "state", "inflight"), owner: at.owner, repo: at.repo,
-        headRefName: pr.headRefName, claimKey: host.fixBranchClaimKey?.bind(host) }),
-      opsRecord: found.outcome === "found" && found.catalog === "ops" ? found : undefined,
-      subjectRepoDir: at.subjectRepoDir, configRoot: at.configRoot, taskLookupApi: at.taskLookup?.api,
-      onRecordUnread: (what) => console.log(`rmd sweep: ${pr.taskId} record correction unread (${what}); PR #${pr.prNumber} is asked without it`) });
+        headRefName: pr.headRefName, claimKey: host.fixBranchClaimKey?.bind(host) }) });
     // Checked at the update request itself: the checks before it can take minutes, and a review may have started since.
     return await (at.refreshBeforeReview ?? refreshHeadBeforeReview)(at.nextInLine === true ? { ...ctx, nextInLine: true } : ctx, undefined, async (args) => {
       at.released?.throwIfAborted();
@@ -2037,61 +2027,16 @@ function opsScopeRefusal(taskId: string, scope: OpsMergeBaseScope | undefined, d
   return scope?.outcome === "found" && (scope.files?.length ?? 0) > 0 ? gateCanonicalScopeRefusal(taskId, scope, diffPaths, false) : undefined;
 }
 
-/** W1-T17037: whether the merge-base read refuses this diff on paths the task's current record declares, and whether a
- *  refresh would bring that record. The question is put to the judge's own reader with main's tip as the head, so its
- *  clock and its boundary decide. Asked cheapest first: a record nobody changed since the merge base costs one read.
- *  Any failed read is named by `unread` in fixed words (a catalog error can carry private details) and answers undefined. */
-async function readRecordCorrection(args: { record: Extract<TaskLookupResult, { outcome: "found" }>; prUrl: string; headSha: string;
-  repoDir: string; configRoot: string; api?: OpsCatalogApi; unread: (what: string) => void }): Promise<RecordCorrection | undefined> {
-  const { record: { task, lastGood }, prUrl, headSha, repoDir, configRoot, api = defaultOpsCatalogApi() } = args;
-  const git = async (...argv: string[]) => (await hostWorktreeGitAsync(repoDir, argv)).trim();
-  const refusal = (files: readonly string[] | undefined, paths: readonly string[]) => opsScopeRefusal(task.id, { outcome: "found", files }, paths);
-  let reading = "the current record";
-  try {
-    const path = `plan/${task.sourcePath}`;
-    const destination = planDestinationRepository(join(configRoot, "state"));
-    if (lastGood !== undefined || destination.outcome !== "named" || !/^plan\/tasks(?:\.yaml|\.d\/[\w.-]+\.ya?ml)$/.test(path)) throw new Error(reading);
-    const ops = `repos/${destination.owner}/${destination.repo}`;
-    reading = "the merge base";
-    const since = await git("show", "-s", "--format=%cI", await git("merge-base", "origin/main", headSha));
-    reading = "the record's history";
-    const versions = await api(`${ops}/commits?${new URLSearchParams({ path, since, per_page: "100" })}`) as
-      Array<{ sha: string; commit: { committer: { date: string } } }>;
-    if (!Array.isArray(versions)) throw new Error(reading);
-    if (versions.length === 0) return undefined;
-    reading = "the pull request's diff";
-    const diff = await fetchPrDiff(prUrl, headSha, prDiffSourceAsync(repoRoot));
-    if (diff.kind === "refused") throw new Error(reading);
-    const paths = changedFilesInDiff(diff.diff);
-    const declaresAll = (files: readonly string[] | undefined) => (files?.length ?? 0) > 0 && refusal(files, paths) === undefined;
-    if (paths.length === 0 || isPlanOnlyDiff(paths) || !declaresAll(task.files)) return undefined;
-    reading = "main";
-    await git("fetch", "--quiet", "--no-tags", "origin", "main");
-    const mainTip = await git("rev-parse", "origin/main");
-    const scopeAt = async (sha: string): Promise<readonly string[] | undefined> => {
-      const scope = await opsScopeAtPrMergeBase(task.id, sha, repoDir, configRoot, api);
-      if (scope.outcome === "unreadable") throw new Error(reading);
-      return scope.outcome === "found" ? scope.files : undefined;
-    };
-    reading = "the record at the merge base";
-    const declared = await scopeAt(headSha);
-    const files = paths.filter((changed) => refusal(declared, [changed]) !== undefined);
-    if (files.length === 0) return undefined;
-    reading = "the record at main's tip";
-    if (declaresAll(await scopeAt(mainTip))) return { state: "due", files };
-    reading = "the corrected version of the record";
-    for (const version of versions.toReversed()) {
-      const file = await api(`${ops}/contents/${path}?ref=${version.sha}`) as { content: string };
-      const then = parseTasksFromYaml(Buffer.from(file.content, "base64").toString("utf8"), path, undefined, { logLevel: "error" }, "preserve-external");
-      if (declaresAll(then.find((entry) => entry.id === task.id)?.files)) {
-        return { state: "waiting", files, commit: version.sha, committedAt: version.commit.committer.date, mainTip };
-      }
-    }
-    throw new Error(reading);
-  } catch {
-    args.unread(reading); // deliberate: the head is judged without the correction, as it is with none
-    return undefined;
-  }
+/** W1-T18401: the record that bounds an ops task's diff. The merge-base record does, unless it refuses a path and the
+ *  record as ops main holds it now declares every changed path: then that one does, at once. A branch cannot supply it,
+ *  since ops is another repository, and merging main in only to move the merge base's date brought the same record. */
+function boundingOpsScope(taskId: string, atMergeBase: OpsMergeBaseScope | undefined, currentFiles: readonly string[] | undefined,
+  diffPaths: readonly string[]): { scope: OpsMergeBaseScope | undefined; corrected: string[] } {
+  const asFiled = { scope: atMergeBase, corrected: [] };
+  if (atMergeBase?.outcome !== "found" || (currentFiles?.length ?? 0) === 0 || opsScopeRefusal(taskId, atMergeBase, diffPaths) === undefined) return asFiled;
+  const current: OpsMergeBaseScope = { outcome: "found", files: [...currentFiles!] };
+  if (opsScopeRefusal(taskId, current, diffPaths) !== undefined) return asFiled;
+  return { scope: current, corrected: diffPaths.filter((path) => opsScopeRefusal(taskId, atMergeBase, [path]) !== undefined) };
 }
 
 export async function runReview(host: ReviewCommandHost, args: {
@@ -2256,6 +2201,8 @@ export async function runReview(host: ReviewCommandHost, args: {
   platform?: NodeJS.Platform;
   /** W1-T14974: the ops catalog api the merge-base scope read takes. Omitted, the shared reader's default api. */
   opsCatalogApi?: OpsCatalogApi;
+  /** W1-T18401: `task` is the record this command just read from ops main, not a kept snapshot or a run's older copy. */
+  opsRecordIsCurrent?: boolean;
 }): Promise<ReviewRunResult> {
   // W1-T15030: the run is held live in this process for its whole claimed span, whichever caller runs it (reviewCommand,
   // runTask, the fix lane), so the orphan judge never reads a running review's silence as a dead owner.
@@ -2466,8 +2413,8 @@ export async function runReview(host: ReviewCommandHost, args: {
   const scopeContext = reviewScopeContext(diff, task.files, reviewPlacementAdmitted(diff, args.headCheckoutDir, task.files, task.acceptance ?? []));
   // W1-T14974: the hosted gate bounds a public task's diff by its files: but cannot read the ops catalog, and this lane
   // can. An ops-catalog task's diff takes the gate's own refusal, on the same path list and plan-only rule, against the
-  // ops record AT THE PR MERGE BASE read through the gate's shared catalog reader: the current record cannot authorize
-  // a path, since an amendment after the merge base is not the scope the PR was cut against. Only a declared scope and
+  // ops record AT THE PR MERGE BASE read through the gate's shared catalog reader. W1-T18401: a later correction counts only
+  // when the record on ops main now declares every changed path (boundingOpsScope). Only a declared scope and
   // a readable path list are judged; an unread or absent record is named as an unenforced scope, never a refusal of its
   // own (invariant public-scope-unchanged).
   const decisionStep = <T>(name: string, work: () => Promise<T>): Promise<T> => { markDecisionStep(name); return work(); };
@@ -2475,11 +2422,13 @@ export async function runReview(host: ReviewCommandHost, args: {
   const opsScopeAtMergeBase = task.catalog !== "ops" || diffPaths.length === 0 || isPlanOnlyDiff(diffPaths) ? undefined
     : await decisionStep("ops-scope", () => opsScopeAtPrMergeBase(task.id, headSha, args.headCheckoutDir, args.config?.root, args.opsCatalogApi));
   // A record filed after the PR's merge base (a hand-built task, cut before its filing merged) has no merge-base scope to
-  // judge, yet this review already judges the record it read from ops main: that record's files: bound the diff. A record
-  // that existed at the merge base still wins, so a later amendment cannot widen the PR; an unreadable read stays unenforced.
-  const opsScope: OpsMergeBaseScope | undefined = opsScopeAtMergeBase?.outcome === "absent" && (task.files?.length ?? 0) > 0
-    ? { outcome: "found", files: task.files } : opsScopeAtMergeBase;
-  if (opsScope !== opsScopeAtMergeBase) say(`rmd review: ${task.id} ops record absent at the merge base: its diff is bounded by the record this review judges`);
+  // judge, yet this review already judges the record it read from ops main: that record's files: bound the diff. An
+  // unreadable read stays unenforced.
+  const absentAtMergeBase = opsScopeAtMergeBase?.outcome === "absent" && (task.files?.length ?? 0) > 0;
+  const { scope: opsScope, corrected } = absentAtMergeBase ? { scope: { outcome: "found" as const, files: task.files }, corrected: [] }
+    : boundingOpsScope(task.id, opsScopeAtMergeBase, args.opsRecordIsCurrent === true ? task.files : undefined, diffPaths);
+  if (corrected.length > 0) say(`rmd review: ${task.id} its diff is bounded by the corrected record on ops main, which now declares ${corrected.join(", ")}`);
+  if (absentAtMergeBase) say(`rmd review: ${task.id} ops record absent at the merge base: its diff is bounded by the record this review judges`);
   if (opsScope !== undefined && opsScope.outcome !== "found") say(`rmd review: ${task.id} scope unenforced: ops record ${opsScope.outcome} at the merge base`);
   // W1-T17470: a path outside the plain files: leaves the check only when a merged judge admits its edit; each note says why.
   const scopeAdmission = opsScope?.outcome === "found" && (opsScope.files?.length ?? 0) > 0
@@ -3659,6 +3608,7 @@ export async function runReview(host: ReviewCommandHost, args: {
     head_sha: headSha,
     pr_url: prUrl,
     ...(opsRecord !== undefined && "path" in opsRecord ? { review_record_path: opsRecord.path } : {}),
+    ...(corrected.length > 0 ? { scope_corrected_files: corrected } : {}),
     ...(inputDigest !== undefined ? { review_input_digest: inputDigest } : {}),
     review_engine_revision: REVIEW_ENGINE_REVISION,
     ...(runtimeImageSha !== undefined ? { runtime_image_sha: runtimeImageSha } : {}),
@@ -5104,26 +5054,12 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
     if (refreshBeforeReview && spawnReviewer && !shadow && !reviewPlanOnlyFiling && !ownTaskRecordMissing && !verdictRecorded()) {
       const refresh = await refreshBeforeReview(beforeReviewRefreshContext({ owner, repo, prUrl: view.url, reviewKey,
         headSha: view.headRefOid, headRefName: view.headRefName, isDraft: (raw as RestPullRow).draft === true, ledgerPath, log,
-        runId, reviewAttemptId, reviewLedger, fetchPendingStatus: deps.fetchPendingStatus, readHeadWrite, opsRecord,
-        subjectRepoDir, configRoot: config.root, taskLookupApi: deps.taskLookup?.api,
-        onRecordUnread: (what) => console.log(`rmd review: ${taskId} record correction unread (${what}); PR #${view.number} is judged without it`) }));
+        runId, reviewAttemptId, reviewLedger, fetchPendingStatus: deps.fetchPendingStatus, readHeadWrite }));
       signal?.throwIfAborted();
-      // W1-T17037: the review would fail on paths the current record declares, and a refresh now would read the old record again.
-      if (refresh.outcome === "waits-for-main") {
-        const { commit, committedAt, mainTip, files } = refresh.correction;
-        log("review.stood_down", { pr_url: view.url, head_sha: view.headRefOid, review_input_digest: inputDigest, reason: RECORD_CORRECTION_WAITS_FOR_MAIN,
-          correction_commit: commit, correction_committed_at: committedAt, main_tip_sha: mainTip, corrected_files: files });
-        console.log(`rmd review: PR #${view.number} not reviewed — ${taskId}'s record was corrected at ${committedAt} (ops ${commit.slice(0, 12)}) to declare ` +
-          `${files.join(", ")}, and main's tip ${mainTip.slice(0, 12)} is older; the branch is updated once main moves past it`);
-        exit.as("review-claim-held");
-        return 2;
-      }
       if (refresh.outcome === "refreshed") {
         log("review.stood_down", { pr_url: view.url, head_sha: view.headRefOid, review_input_digest: inputDigest, reason: REFRESHED_BEFORE_REVIEW,
-          cause: refresh.cause, main_changed_files: refresh.files, branch_updated: refresh.updated,
-          ...(refresh.correctedFiles === undefined ? {} : { corrected_files: refresh.correctedFiles }) });
-        console.log(`rmd review: PR #${view.number} not reviewed — ${refresh.files.length > 0 ? `main already changed ${refresh.files.join(", ")}`
-          : `main now holds ${taskId}'s corrected record for ${refresh.correctedFiles?.join(", ")}`} (${refresh.cause}); ` +
+          cause: refresh.cause, main_changed_files: refresh.files, branch_updated: refresh.updated });
+        console.log(`rmd review: PR #${view.number} not reviewed — main already changed ${refresh.files.join(", ")} (${refresh.cause}); ` +
           `${refresh.updated ? "branch updated" : "this head was already refreshed"}, its new head is reviewed instead`);
         exit.as("review-claim-held");
         return 2;
@@ -5341,6 +5277,7 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
             ...(calibrationCase ? { calibrationCase: true } : {}),
             ...(recordedDecision !== undefined ? { recordedDecision } : {}),
             opsCatalogApi: deps.taskLookup?.api,
+            opsRecordIsCurrent: opsRecord !== undefined && opsRecord.lastGood === undefined,
             ...(deps.arm === undefined ? {} : { arm: deps.arm }),
             ...(deps.repoMode === undefined ? {} : { repoMode: deps.repoMode }),
           }), join(config.root, "state", "inflight")),

@@ -775,7 +775,7 @@ export function buildSweepEffects(
       ? Promise.resolve({ outcome: "not-due" as const, why: "the head names no task or branch" })
       : refreshHeadAtEligibility(host.reviewCommandHost(), { prUrl: pr.prUrl, prNumber: pr.prNumber, headSha: pr.headSha,
         headRefName: pr.headRefName, isDraft: pr.isDraft, taskId: pr.taskId }, { owner: deps.owner, repo: deps.repo,
-        ledgerPath: deps.ledgerPath, runId: deps.runId, configRoot: deps.config.root, subjectRepoDir: reviewRepoDir, reviewLedger: ledger, released, nextInLine }) }),
+        ledgerPath: deps.ledgerPath, runId: deps.runId, configRoot: deps.config.root, reviewLedger: ledger, released, nextInLine }) }),
     reproduceFailingTestsOnMergeImpl: buildBaseReproductionProbe(deps.config, reviewRepoDir, deps.ledgerPath, deps.log, { merge: true }),
     repoRoot,
     localRepoName: deps.localRepoName ?? resolveOwnerRepo().repo,

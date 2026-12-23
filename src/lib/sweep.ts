@@ -120,7 +120,6 @@ import {
   type ArmOutcome,
   type DisarmOutcome,
   type StackPrerequisiteCheck,
-  type RecordCorrection,
 } from "./arm-auto-merge.js";
 import { diagnoseBodyDefects, planFilingAcceptanceCure, type BodyCriterion, type BodyRepairDeps, type PlanFilingDiffAtHead } from "./body-repair.js";
 import { RATCHET_JUDGE_DECIDED_STEP, armedRejudgeHold, judgeMergedRatchets, ratchetJudgeLedgerFields, ratchetReadsAnyPath, withheldRatchetFixRoute, type MergedRatchetJudgement, type SweepFixRoute } from "./merged-ratchet-verdict.js";
@@ -13526,7 +13525,7 @@ function correctedRecordWaitsForMain(lines: readonly Record<string, unknown>[], 
 /** W1-T17248: the ops commit that last changed a task record, or why the host's ops checkout could not name it. */
 type OpsRecordCommit = { commit: string; committedAt: string } | { unread: string };
 /** W1-T17248: W1-T17037's `waiting` correction, as the sweep reads it, beside main's tip commit time. */
-type RecordCorrectionWait = Omit<Extract<RecordCorrection, { state: "waiting" }>, "state" | "files"> & { mainCommittedAt: string };
+type RecordCorrectionWait = { commit: string; committedAt: string; mainTip: string; mainCommittedAt: string };
 type RecordCorrectionRead = { wait?: RecordCorrectionWait; unread?: string };
 
 /** W1-T17248: the newest commit of an ops task record, read in the host's ops checkout at the commit the bound catalog
