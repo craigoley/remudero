@@ -115,13 +115,15 @@ export async function filedTaskIdAsync(taskId: string, sources: FiledIdSources):
  * holds the older records. With none: all live branches of the public repository. An unreadable host file throws.
  */
 function hostFiledIdPlaces(stateDir: string | undefined, publicRun: AnyGitRun, runIn: (checkoutDir: string) => AnyGitRun): FiledIdPlace[] {
+  const destination = planDestinationPlaces(stateDir, runIn);
+  return [...destination, { name: "the public repository", run: publicRun, branches: destination.length === 0 ? "all" : "main" }];
+}
+
+/** The plan destination the host file names, or none when it names none. An unreadable host file throws. */
+function planDestinationPlaces(stateDir: string | undefined, runIn: (checkoutDir: string) => AnyGitRun): FiledIdPlace[] {
   const named = planDestinationRepository(stateDir);
   if (named.outcome === "unreadable") throw new Error("the host file that names the plan destination is unreadable");
-  if (named.outcome === "off") return [{ name: "the public repository", run: publicRun, branches: "all" }];
-  return [
-    { name: "the plan destination", run: runIn(named.checkoutDir), branches: "all" },
-    { name: "the public repository", run: publicRun, branches: "main" },
-  ];
+  return named.outcome === "off" ? [] : [{ name: "the plan destination", run: runIn(named.checkoutDir), branches: "all" }];
 }
 
 /** A failed git call as the answer the protocols read: `execFileSync` names its exit `status`, `execFile` names it `code`. */
@@ -154,13 +156,17 @@ export function hostFiledIdSources(host: HostFiledIds, gitIn: GitIn): FiledIdSou
 
 /** {@link hostFiledIdSources} with every git call awaited, for the daemon loop. */
 export function hostFiledIdSourcesAsync(host: HostFiledIds): FiledIdSources {
-  const runIn = (dir: string) => async (args: string[]): Promise<GitAnswer> => {
-    try {
-      return { status: 0, stdout: await hostWorktreeGitAsync(dir, args, { timeout: host.timeoutMs, maxBuffer: MAX_LISTING_BYTES }), stderr: "" };
-    } catch (error) {
-      // the protocol reads the exit status and stderr this carries, and refuses to call it "no file"
-      return failedGitAnswer(error);
-    }
-  };
-  return { places: () => hostFiledIdPlaces(host.stateDir(), host.publicRun, runIn), waiting: host.waiting };
+  return { places: () => hostFiledIdPlaces(host.stateDir(), host.publicRun, gitInAsync(host.timeoutMs)), waiting: host.waiting };
 }
+
+const gitInAsync = (timeoutMs?: number) => (dir: string) => async (args: string[]): Promise<GitAnswer> => {
+  try {
+    return { status: 0, stdout: await hostWorktreeGitAsync(dir, args, { timeout: timeoutMs, maxBuffer: MAX_LISTING_BYTES }), stderr: "" };
+  } catch (error) {
+    // the protocol reads the exit status and stderr this carries, and refuses to call it "no file"
+    return failedGitAnswer(error);
+  }
+};
+
+/** The plan destination alone, for a landing whose own target is another repository. */
+export const planDestinationPlacesAsync = (stateDir: string): FiledIdPlace[] => planDestinationPlaces(stateDir, gitInAsync());

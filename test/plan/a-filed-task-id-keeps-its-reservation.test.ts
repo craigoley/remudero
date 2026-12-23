@@ -206,8 +206,14 @@ test("a retry whose id another writer now holds files under a new id, and the ot
     w.file(w.ops, "W1-T91041", "main");
     assert.equal(await retake({ taskId: "W1-T91041" }), false);
     assert.equal(w.refSha("W1-T91041"), "");
+
+    // Nor is one whose ref this lane still holds: the release kept the ref because the record had merged.
+    const merged = w.reserve("W1-T91042", LANDING);
+    w.file(w.ops, merged.taskId, "main");
+    assert.equal(await retake(merged), false);
+    assert.equal(w.refSha(merged.taskId), merged.sha);
     assert.deepEqual(w.steps(RESERVATION_RETAKE_STEP).map((r) => [r.reserved_id, r.outcome]),
-      [[id, "held"], [id, "retaken"], [id, "taken"], ["W1-T91041", "filed"]]);
+      [[id, "held"], [id, "retaken"], [id, "taken"], ["W1-T91041", "filed"], ["W1-T91042", "filed"]]);
     assert.equal(w.steps(RESERVATION_RELEASED_STEP).length, 2);
   }
 });

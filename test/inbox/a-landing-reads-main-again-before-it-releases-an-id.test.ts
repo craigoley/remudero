@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { landTaskFilesAsync, taskFilesLandingBranchAsync, type TaskFileInput } from "#src/lib/feedback-landing.js";
+import { landingIdentity, landTaskFilesAsync, taskFilesLandingBranchAsync, type TaskFileInput } from "#src/lib/feedback-landing.js";
 import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
 import { planDestinationPath } from "#src/lib/plan-destination.js";
 import type { PlanPrPreflightResult } from "#src/lib/plan-pr-emitter.js";
@@ -160,4 +160,53 @@ test("W1-T17989 criterion 4: invariant:landing-keeps-one-main — the landing's 
     assert.equal(w.blob(sha, "world.txt"), w.blob(w.firstMain, "world.txt"));
   }
   assert.equal(w.rows.some(r => r.step === "task_id.reservation_released"), false);
+});
+
+test("W1-T17987: a landing that sets a file aside keeps the id another waiting file names, and frees it when none does", async t => {
+  for (const shared of [true, false]) await t.test(shared ? "another file waits" : "no other file waits", async t => {
+    const w = await world(t);
+    // The second file waits under another path; the refusal below is of the first alone.
+    const sibling = input(shared ? ID : "W1-T97990", "plan/tasks.d/W1-T97990-fixture.yaml");
+    assert.equal((await w.land([input(), sibling], true)).waiting.length, 2);
+    w.merge({ "world.txt": "main moves after staging\n" });
+    w.refuse();
+    const result = await w.land([]);
+    assert.deepEqual(result.setAside.map(r => r.path), [PATH]);
+    const row = w.rows.find(r => r.step === "task_files_landing.set_aside");
+    assert.equal(row?.id_release, shared ? "kept_filed" : "released");
+    assert.equal(w.ref(), shared ? w.anchor : "");
+    if (shared) assert.match(String(w.rows.find(r => r.step === "task_id.reservation_release_skipped")?.detail), /waits for the landing/);
+  });
+});
+
+test("W1-T17987: a landing into the public repository keeps an id that a live branch of the plan destination files", async t => {
+  for (const filed of ["on a branch", "nowhere", "unreadable"]) await t.test(filed, async t => {
+    const root = mkdtempSync(join(tmpdir(), "rmd-landing-public-"));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    mkdirSync(join(root, "state"));
+    writeFileSync(planDestinationPath(join(root, "state")), JSON.stringify({ repository: `${TARGET.owner}/${TARGET.repo}`, kinds: ["task"] }));
+    const seed = { "plan/tasks.yaml": "[]\n" };
+    const destination = originWithClone(join(root, "repos", TARGET.repo), { scope: t, seed });
+    const publicRepo = originWithClone(join(root, "public"), { scope: t, seed: { ...seed, "fixture-id.txt": `${root}\n` } });
+    const publicTarget = { owner: "acme", repo: "remudero" };
+    const anchor = publicRepo.origin.git("commit-tree", "4b825dc642cb6eb9a060e54bf8d69288fbee4904", "-m",
+      formatReservationAnchorMessage({ branch: landingIdentity({ family: "task-files", targetRepository: publicTarget, sourceRepository: publicTarget }).branch, startedAt: "2026-12-22T00:00:00Z" }));
+    publicRepo.origin.git("update-ref", taskIdReservationRef(ID), anchor);
+    if (filed === "on a branch") {
+      mkdirSync(join(destination.clone.dir, "plan/tasks.d"));
+      writeFileSync(join(destination.clone.dir, PATH), record(ID));
+      destination.clone.git("add", "plan");
+      destination.clone.git("-c", `user.name=${GIT_REPO_FIXTURE_IDENTITY.name}`, "-c", `user.email=${GIT_REPO_FIXTURE_IDENTITY.email}`, "commit", "-qm", "file it");
+      destination.clone.git("push", "-q", "origin", "HEAD:refs/heads/open-pull-request");
+    }
+    if (filed === "unreadable") destination.clone.git("remote", "set-url", "origin", join(root, "gone.git"));
+    const result = await withLiveWritesAllowed(() => landTaskFilesAsync(publicRepo.clone.dir, [input()], {
+      stateRoot: root, targetRepository: publicTarget, sourceRepository: publicTarget, log: () => {},
+      gitAsync: async (args, opts) => execFileSync("git", ["-C", publicRepo.clone.dir, ...args], { encoding: "utf8", env: opts?.env ?? process.env, stdio: "pipe" }),
+      gh: () => "[]", planPrPreflight: async () => RED,
+    }));
+    const expected = { "on a branch": "kept_filed", nowhere: "released", unreadable: "unreadable" }[filed];
+    assert.equal(result.refused[0]?.id_release, expected, JSON.stringify(result));
+    assert.equal(publicRepo.origin.git("for-each-ref", "--format=%(objectname)", taskIdReservationRef(ID)), expected === "released" ? "" : anchor);
+  });
 });

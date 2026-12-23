@@ -30,7 +30,7 @@ import { assertLiveWriteAllowed } from "./live-write-guard.js";
 import { childEntryArgv } from "./child-entry-argv.js";
 import { systemClock, type Clock } from "./clock.js";
 import { budgetedSpawn, killBudgetLeftovers } from "./in-tree-budget.js";
-import { failedGitAnswer, filedTaskIdAsync, type FiledIdPlace } from "./filed-task-ids.js";
+import { failedGitAnswer, filedTaskIdAsync, planDestinationPlacesAsync, type FiledIdPlace } from "./filed-task-ids.js";
 import { releaseTaskIdReservationAsync, type ReservationReleaseOutcome } from "./task-id-release.js";
 import { reservationHolderBranch, taskIdReservationRef } from "./task-id-reservation.js";
 import { loadPlanFromYaml } from "./plan.js";
@@ -2971,8 +2971,10 @@ export function stagedTaskFiles(stateRoot: string): Array<{ relPath: string; prU
 
 /** W1-T17987: the task id each waiting file names, so no lane gives back an id a file in the queue still needs. */
 export function stagedTaskFileIds(stateRoot: string): string[] {
-  return readStagedTaskFiles(stateRoot).flatMap(({ abs }) => (existsSync(abs) ? taskIdOfTaskFileText(readFileSync(abs, "utf8")) : undefined) ?? []);
+  return idsOfStagedFiles(readStagedTaskFiles(stateRoot));
 }
+const idsOfStagedFiles = (files: readonly StagedTaskFile[]): string[] =>
+  files.flatMap(({ abs }) => (existsSync(abs) ? taskIdOfTaskFileText(readFileSync(abs, "utf8")) : undefined) ?? []);
 
 /**
  * W1-T12222: the `origin:` each waiting task file records. A file that waits for the landing PR holds its
@@ -3413,7 +3415,8 @@ export function taskIdOfTaskFileText(text: string): string | undefined {
  * `refs/rmd-id`; undefined means the caller has none, so nothing is read and nothing is recorded as released.
  */
 async function releaseSetAsideTaskIdAsync(
-  gitAsync: GitExecAsync | undefined, target: { git: GitExecAsync; planDir: string }, text: string, landingBranch: string, reason: string, lane: string, log: LandTaskFilesOpts["log"],
+  gitAsync: GitExecAsync | undefined, target: { git: GitExecAsync; planDir: string; elsewhere: () => FiledIdPlace[]; waiting: () => string[] },
+  text: string, landingBranch: string, reason: string, lane: string, log: LandTaskFilesOpts["log"],
 ): Promise<SetAsideIdRelease> {
   const taskId = taskIdOfTaskFileText(text);
   if (taskId === undefined) return { id_release: "no_id" };
@@ -3441,7 +3444,7 @@ async function releaseSetAsideTaskIdAsync(
   if (target.git !== gitAsync) places.push({ name: "the public repository", run, branches: "main" });
   if (log === undefined) return { reserved_id: taskId, id_release: "failed", id_release_detail: "no log was given, and a release is never unrecorded" };
   const outcome = await releaseTaskIdReservationAsync(run, { taskId, sha }, {
-    reason, lane, log: (step, fields) => log(step, fields), filed: (id) => filedTaskIdAsync(id, { places: () => places }),
+    reason, lane, log: (step, fields) => log(step, fields), filed: (id) => filedTaskIdAsync(id, { places: () => [...places, ...target.elsewhere()], waiting: target.waiting }),
   });
   return { reserved_id: taskId, id_release: outcome };
 }
@@ -3528,7 +3531,7 @@ function* taskFilesLandingSteps(
       }
     };
     /** W1-T13429: release the id of a new file `reason` refused only when main holds no file at `relPath` and declares it nowhere. */
-    const releaseUnlessMainDeclares = function* (text: string, relPath: string, mainBlob: string | null, reason: string): Generator<LandingAsk, SetAsideIdRelease, AskReply> {
+    const releaseUnlessMainDeclares = function* (text: string, relPath: string, mainBlob: string | null, reason: string, stagedAt?: string): Generator<LandingAsk, SetAsideIdRelease, AskReply> {
       let kept = mainBlob !== null ? `origin/main holds ${relPath}` : yield* mainDeclaresId(text, yield* freshMain());
       if (kept === undefined) {
         // W1-T17989: only release checks main again; the landing's tree and preflight keep mainSha.
@@ -3547,10 +3550,17 @@ function* taskFilesLandingSteps(
         const id = taskIdOfTaskFileText(text);
         return id === undefined ? { id_release: "no_id" } : { reserved_id: id, id_release: "kept_main_holds_path", id_release_detail: kept };
       }
+      const target = {
+        git: opts.gitAsync!, planDir: relative(root, resolveRepoLayout(root).planDir),
+        // W1-T17987: a landing into the public repository asks the plan destination too.
+        elsewhere: () => (isPlanDestination ? [] : planDestinationPlacesAsync(join(stateRoot, "state"))),
+        // The refused file still waits at `stagedAt`; only another waiting file keeps its id.
+        waiting: () => idsOfStagedFiles(queued().filter((f) => f.abs !== stagedAt)),
+      };
       return JSON.parse((yield {
         run: () => { throw new Error("the task-file landing releases an id only under the async driver"); },
         runAsync: async () => JSON.stringify(await releaseSetAsideTaskIdAsync(
-          reservationGit, { git: opts.gitAsync!, planDir: relative(root, resolveRepoLayout(root).planDir) }, text, kind.branch, reason, lane, opts.log)),
+          reservationGit, target, text, kind.branch, reason, lane, opts.log)),
       }) as string) as SetAsideIdRelease;
     };
     const treeOf = function* (files: ReadonlyArray<{ relPath: string; blob: string }>): Generator<LandingAsk, string, AskReply> {
@@ -3632,7 +3642,7 @@ function* taskFilesLandingSteps(
       file: StagedTaskFile | { relPath: string; content: string }, refusal: Omit<TaskFileRefusal, "path">, mainBlob: string | null,
     ): Generator<LandingAsk, void, AskReply> {
       let idRelease: SetAsideIdRelease | undefined;
-      if ("abs" in file && file.baseBlob === null) idRelease = yield* releaseUnlessMainDeclares(readFileSync(file.abs, "utf8"), file.relPath, mainBlob, refusal.reason);
+      if ("abs" in file && file.baseBlob === null) idRelease = yield* releaseUnlessMainDeclares(readFileSync(file.abs, "utf8"), file.relPath, mainBlob, refusal.reason, file.abs);
       const to = join(taskFilesRefusedRoot(stateRoot), file.relPath);
       mkdirSync(dirname(to), { recursive: true });
       if ("abs" in file) renameSync(file.abs, to);

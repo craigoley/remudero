@@ -131,8 +131,9 @@ export interface RememberedTaskId {
 
 /**
  * W1-T17987, INVARIANT retry-reuses-only-a-held-id: may a retry file under an id it remembers? The refusal that made
- * it a retry may have released the ref, and the number is then free for any writer. `held`: the ref is still at the
- * remembered sha. `retaken`: the ref was gone, no task file names the id, and the create-if-absent push won it again.
+ * it a retry may have released the ref, and the number is then free for any writer. No task file may name
+ * it either way. `held`: the ref is still at the remembered sha. `retaken`: the ref was gone, and the create-if-absent
+ * push won it again.
  * Any other answer means the id is not this caller's, and it mints another. A failed read is one of those.
  */
 export type ReservationRetakeOutcome = "held" | "retaken" | "taken" | "filed" | "unreadable";
@@ -148,10 +149,12 @@ function* retakeSteps(
 ): Protocol<{ outcome: ReservationRetakeOutcome; sha?: string; detail?: string }> {
   const at = yield* refAt(opts.run, taskIdReservationRef(kept.taskId));
   if ("unread" in at) return { outcome: "unreadable", detail: at.unread };
-  if (at.sha !== undefined) return at.sha === kept.sha ? { outcome: "held", sha: at.sha } : { outcome: "taken", detail: `the ref is at ${at.sha}` };
+  if (at.sha !== undefined && at.sha !== kept.sha) return { outcome: "taken", detail: `the ref is at ${at.sha}` };
+  // Asked of a ref still held too: a release keeps the ref of a filed id, so holding it does not make the id free.
   const filed = yield* call(() => opts.filed(kept.taskId));
   if (filed.filed === true) return { outcome: "filed", detail: filed.where };
   if (filed.filed !== false) return { outcome: "unreadable", detail: filed.reason };
+  if (at.sha !== undefined) return { outcome: "held", sha: at.sha };
   const anchor = yield* call(() => opts.reserver.mintAnchor());
   const pushed = yield* call(() => opts.reserver.attempt(kept.taskId, anchor));
   if (pushed === "created") return { outcome: "retaken", sha: anchor };
