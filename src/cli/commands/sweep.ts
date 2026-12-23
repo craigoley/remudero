@@ -564,6 +564,7 @@ export function buildSweepEffects(
             const diff = await ghPrDiffAsync(pr.prUrl);
             const discriminated = await discriminateReviewReuseAsync({
               prior,
+              target: { owner: deps.owner, repo: deps.repo },
               diff,
               report: pr.body ?? "",
               headCheckoutDir: worktreePath,
