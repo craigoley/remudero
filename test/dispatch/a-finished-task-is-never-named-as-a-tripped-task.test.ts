@@ -10,6 +10,7 @@ import {
 import { requestStop, stopDetail } from "#src/lib/fleet-control.js";
 import { loadPlanFromYaml, type Plan, type Task } from "#src/lib/plan.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
+import { hostIndependentDaemonDeps } from "#test/helpers/daemon-host-pins.js";
 
 const TRIPPED = "W1-T1";
 
@@ -47,6 +48,7 @@ async function idleDaemon(plan: Plan): Promise<{ pages: StarvationCensus[]; brok
   const rows: string[] = [];
   let polls = 0;
   await runDaemon(plan, {
+    ...hostIndependentDaemonDeps(),
     refreshMerged: () => noCredit,
     isCircuitTripped: (id) => id === TRIPPED,
     onCircuitBreak: (task) => void broken.push(task.id),
