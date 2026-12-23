@@ -134,8 +134,12 @@ test("W1-T17961 criterion 3: a change to test setup, CI, the lockfile or the sel
   assert.match(later.reason, /^main changed how tests are run or chosen: test\/setup\/x\.ts$/);
   const own = refreshOf({ ownChanges: { "src/lib/affected-suites.ts": "1\n" } }).answer();
   assert.match(own.reason, /^the pull request changes how tests are run or chosen: src\/lib\/affected-suites\.ts$/);
-  assert.equal(refreshOf({ ownChanges: { "test/helpers/x.ts": "1\n" } }).answer().decision, "narrow",
-    "the selection follows the pull request's own helper to the tests that import it");
+  for (const path of ["test/helpers/x.ts", "test/setup/x.ts"]) {
+    const setup = refreshOf({ ownChanges: { [path]: "1\n" } }).answer();
+    assert.equal(setup.decision, "full", path);
+    assert.equal(setup.reason, `the pull request changes how tests are run or chosen: ${path}`);
+  }
+  assert.equal(refreshOf({ ownChanges: { "test/a.test.ts": "1\n" } }).answer().decision, "narrow", "an ordinary test file is no setup");
 });
 
 test("W1-T17961: the command writes one line per output, and a file name cannot add another", () => {

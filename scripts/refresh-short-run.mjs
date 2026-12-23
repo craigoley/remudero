@@ -89,9 +89,9 @@ export function decide({ repo, base = "main", run = spawnSync }) {
     if (blocking.length > 0) {
       return full(`main changed how tests are run or chosen: ${blocking.slice(0, 3).join(", ")}${blocking.length > 3 ? ` and ${blocking.length - 3} more` : ""}`);
     }
-    // The pull request's own edit of the runner or the selector: the short selection would be judged by the edit itself.
+    // The pull request's own edit of the test setup, the runner or the selector: the short selection would be judged by the edit itself.
     const own = git("diff", "--name-only", "--no-renames", "-z", from, previous).split("\0")
-      .filter((path) => path && !path.startsWith("test/") && needsFullRun(path));
+      .filter((path) => path && needsFullRun(path));
     if (own.length > 0) return full(`the pull request changes how tests are run or chosen: ${own.slice(0, 3).join(", ")}`);
     return { decision: "narrow", reason: `a clean merge of ${changed.length} file(s) from main into ${previous}, whose CI passed`,
       previous, main_from: from, main_to: tested };
