@@ -1297,7 +1297,6 @@
     "test_slot.ticket_cleanup_failed",
     "test_slot.ticket_reaped",
     "test_slot.wait_bound_exceeded",
-    "test_slot.waiting",
     "transcript.archive_error",
     "transcript.archived",
     "transcript.copy_error",
