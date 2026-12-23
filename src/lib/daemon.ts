@@ -5222,10 +5222,11 @@ export function startPrActionPump(
  *  ends a sleep changed nothing: on 2026-12-23 a hand-posted pass waited a median 10 minutes to be noticed and 8 more to
  *  merge. Each reported head gets its own small light pass, one at a time and beside the ordinary ones, whose two slots
  *  ({@link LIGHT_PASSES_ALIVE}) are the wait this lane exists to skip. A stop, a pause, a latched restart or a failure
- *  drops the head: the next sweep reads the pass itself, as it always did. */
+ *  drops the head: the next sweep reads the pass itself, as it always did. W1-T18477: `decidedRestart` answers only for a
+ *  restart that is decided. While one was merely likely, 10 of the lane's first 11 passes were dropped and none merged. */
 export function startPostedPassLane(
   deps: Pick<DaemonDeps, "watchPostedPasses" | "sweepLight" | "checkStop" | "checkPause">,
-  admission: () => RestartAdmission | undefined,
+  decidedRestart: () => RestartAdmission | undefined,
   log: (step: string, extra?: Record<string, unknown>) => void,
   hold: (scope: LightPassScope) => LightPassScope = (scope) => scope,
 ): { stop: () => void; settled: () => Promise<void> } {
@@ -5237,7 +5238,7 @@ export function startPostedPassLane(
   const drain = async (): Promise<void> => {
     for (const postedHead of waiting) {
       waiting.delete(postedHead);
-      const heldBy = stopped ? "lane_stopped" : deps.checkStop?.() ? "stop" : deps.checkPause?.() ? "pause" : admission() ? "restart_latch" : undefined;
+      const heldBy = stopped ? "lane_stopped" : deps.checkStop?.() ? "stop" : deps.checkPause?.() ? "pause" : decidedRestart() ? "restart_latch" : undefined;
       if (heldBy) {
         log("daemon.sweep_light.held", { phase: "posted-pass", head_sha: postedHead, reason: heldBy });
         continue;
@@ -8006,7 +8007,12 @@ export async function runDaemon(
     { heldBy: "restart likely, and the work would outlast the predicted restart and its drain" });
   const latchedAdmission = (): RestartAdmission | undefined =>
     signalAdmissionHolds.get(deps) ?? (restartWindow ? restartAdmission : restartLikely() ? likelyAdmission : undefined);
-  postedPassLaneRef.stop = startPostedPassLane(deps, latchedAdmission, log, (scope) => heapHeldLightPass(deps, log, scope)).stop;
+  // W1-T18477: a restart that is only LIKELY has not closed merging, so it drops no posted pass; a decided one does.
+  // Declared before the lane starts: a pass left from before the boot is read at once.
+  let preparedFreshnessExit: Promise<FreshnessPass> | undefined;
+  const decidedRestart = (): RestartAdmission | undefined =>
+    signalAdmissionHolds.get(deps) ?? (restartWindow !== undefined || preparedFreshnessExit !== undefined ? restartAdmission : undefined);
+  postedPassLaneRef.stop = startPostedPassLane(deps, decidedRestart, log, (scope) => heapHeldLightPass(deps, log, scope)).stop;
   let sweepEndedEarly = false;
   const sweepStopsForRestart = (): boolean => {
     const stop = restartWindow !== undefined || preparedFreshnessExit !== undefined;
@@ -8307,7 +8313,6 @@ export async function runDaemon(
 
   // One stale-exit path for both freshness boundaries. Both must preserve the same install, bounded pass, named
   // ledger and stale summary contract; duplicating that sequence would let them drift (W1-T2845).
-  let preparedFreshnessExit: Promise<FreshnessPass> | undefined;
   // W1-T14545: started with the exit's preparation, so the standby boots while this daemon drains.
   let handoffStart: Promise<HandoffAttempt | undefined> | undefined;
   let measuredStandbyReady: Promise<boolean> | undefined;
