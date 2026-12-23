@@ -39,10 +39,12 @@ permissions:
 jobs:
   # W1-T5102: ONE serial job no longer fits. Run 38209034486 (2026-10-12) reached 287 of 720 suites
   # inside the 27-minute budget, 5.7 s a suite: about 70 serial minutes at 733 suites. Run
-  # 50927139270 (2026-12-21) had 2,474 suites, and ten shards took 22 to 29 minutes with 168 suites
-  # unreached. Sixteen shards bring that to about 19 minutes each. Each shard is its own
-  # runner (no shared filesystem, port or clock); the merge job below classifies the union once. N appears in the matrix, each --shard denominator and --shards; a
-  # test pins them equal. The report's SHARD NEAR CAP line says when to raise it.
+  # 51448564569 (2026-12-23) had 2,588 suites, about 310 serial minutes, and ten shards left 464
+  # unreached. Sixteen shards average about 19 minutes. The split is by name, not by duration, so one
+  # shard can still draw several slow suites and run over; more shards do not fix that. Each shard is
+  # its own runner (no shared filesystem, port or clock); the merge job below classifies the union
+  # once. N appears in the matrix, each --shard denominator and --shards; a test pins them equal.
+  # The report's SHARD NEAR CAP line says when to raise it.
   clock-sweep:
     name: clock-sweep shard (${{ matrix.shard }}/16)
     runs-on: ubuntu-26.04
