@@ -12,9 +12,10 @@ import { loadMounts, mountsPath } from "#src/lib/mounts.js";
 import { ProviderCapacityBlockedError } from "#src/lib/worker-provider.js";
 import { createClaudeExecutableCache, spawnWorker, type SpawnWorkerArgs, type WorkerSelectionAssignment } from "#src/lib/worker.js";
 import { gitWorkTreeAncestor } from "#src/lib/worker-home.js";
+import { fixedClaudeLadder, fixedClaudeTable, writeFixedClaudeTable } from "#test/helpers/claude-ladder.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
-const CAPABILITIES = loadMounts(mountsPath(REPO_ROOT)).capabilities!;
+const CAPABILITIES = fixedClaudeLadder();
 const [CANDIDATE, BASELINE] = CAPABILITIES.claudeCandidates!.frontier! as [string, string];
 const TRIAL: ModelTrial = {
   id: "new-vs-old", capability: "frontier", startedOn: "2026-03-01",
@@ -31,6 +32,7 @@ function scratch(t: TestContext): string {
   const root = mkdtempSync(join(parent, "rmd-model-trial-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   mkdirSync(join(root, "state"), { recursive: true });
+  writeFixedClaudeTable(root);
   return root;
 }
 
@@ -396,7 +398,6 @@ test("a registration that could not decide anything is refused by name", (t) => 
   assert.throws(() => parseModelTrials("{}"), /not a list/);
   const root = scratch(t);
   assert.deepEqual(readModelTrials(root), [], "a checkout with no registration has no trial");
-  mkdirSync(join(root, ".remudero"));
   writeFileSync(join(root, ".remudero", MODEL_TRIALS_FILE), JSON.stringify({ trials: [TRIAL] }));
   assert.deepEqual(readModelTrials(root), [TRIAL]);
 });
@@ -439,8 +440,7 @@ test("a build spawn runs its arm's exact model and records the draw before the c
 test("both arms of a trial choose their provider by the same draw, on every attempt of a task", async (t) => {
   const root = scratch(t);
   // Without a balanced preference, or while it stands aside, a balanced spawn is auctioned between the two subscriptions.
-  mkdirSync(dirname(mountsPath(root)), { recursive: true });
-  writeFileSync(mountsPath(root), readFileSync(mountsPath(REPO_ROOT), "utf8").replace("    balanced: codex\n", ""));
+  writeFileSync(mountsPath(root), fixedClaudeTable().replace("    balanced: codex\n", ""));
   const capabilities = loadMounts(mountsPath(root)).capabilities!;
   assert.equal(capabilities.providerPreference?.balanced, undefined, "the fixture's balanced work is auctioned");
   const [newer, older] = capabilities.claudeCandidates!.balanced! as [string, string];
@@ -481,9 +481,7 @@ test("both arms of a trial choose their provider by the same draw, on every atte
 
 test("the row of a drawn task names the trial and arm in its own field when another provider takes the call", async (t) => {
   const root = scratch(t), now = Date.parse("2026-03-05T12:00:00.000Z");
-  mkdirSync(dirname(mountsPath(root)), { recursive: true });
-  writeFileSync(mountsPath(root), readFileSync(mountsPath(REPO_ROOT), "utf8"));
-  const [newer, older] = loadMounts(mountsPath(root)).capabilities!.claudeCandidates!.balanced! as [string, string];
+  const [newer, older] = CAPABILITIES.claudeCandidates!.balanced! as [string, string];
   const trial = { ...openTrial(), capability: "balanced" as const, arms: { baseline: { modelId: older }, candidate: { modelId: newer } } };
   // The provider at its limit leaves the call to the other one.
   const window = (usedPercent: number) => [{ name: "weekly", usedPercent, resetsAt: now / 1000 + 30 * 3600 }];
