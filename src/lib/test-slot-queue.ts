@@ -33,6 +33,9 @@ export interface TestSlotTicket {
   heartbeatAt: string;
   /** The poll interval this waiter really beats at; a foreign ticket's staleness bound is derived from it. */
   heartbeatIntervalMs: number;
+  /** W1-T18020: true for a review proof, which goes ahead of other waiting work. The WRITER says so, never a reader from
+   *  the label: a waiter on older code then never sees this order while its peers follow it, so no line stands still. */
+  reviewProof?: true;
   /** The suite work this waiter was priced at, in ms; absent until its selection has a price. */
   costMs?: number;
 }
