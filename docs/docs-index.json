@@ -1064,6 +1064,12 @@
       "grepHint": "recovery-drill.mjs comment forensics"
     },
     {
+      "path": "docs/forensics/refs-rmd-id-write-permissions.md",
+      "title": "refs/rmd-id write permissions by credential and lane",
+      "summary": "Source inventory of reservation ref writers, their credential routes, and the limits of the recorded authorization evidence.",
+      "grepHint": "refs/rmd-id write permissions by credential and lane"
+    },
+    {
       "path": "docs/forensics/retro.md",
       "title": "retro.ts forensics",
       "summary": "The measured facts, incidents and design arguments that used to live as comment prose inside",
@@ -1352,6 +1358,12 @@
       "grepHint": "Ops catalog trace for W1-T15817"
     },
     {
+      "path": "docs/forensics/w1-t15817-pr-api-trace.md",
+      "title": "PR #21921 and the W1-T15817 filing record",
+      "summary": "The pull request body and both PR commits carry the exact task ID in the W1-T15817 ops filing. Neither PR commit names a plan shard path.",
+      "grepHint": "PR #21921 and the W1-T15817 filing record"
+    },
+    {
       "path": "docs/forensics/w1-t15918-source-provenance.md",
       "title": "W1-T15918 source task and producer/cache provenance",
       "summary": "Inspected on 2026-12-18 at worker HEAD and local `origin/main`",
@@ -1380,6 +1392,12 @@
       "title": "W1-T16194 task criteria and original failure evidence",
       "summary": "The filed criteria and the source worker's timeout report were recovered. The",
       "grepHint": "W1-T16194 task criteria and original failure evidence"
+    },
+    {
+      "path": "docs/forensics/w1-t16447-record-location.md",
+      "title": "W1-T16447 task record location",
+      "summary": "W1-T16447's task record remains in the separate private ops catalog under its original ID.",
+      "grepHint": "W1-T16447 task record location"
     },
     {
       "path": "docs/forensics/w1-t16534-task-record-lookup.md",
@@ -1824,6 +1842,12 @@
       "title": "W1-T16298 task record location",
       "summary": "W1-T16298 was filed in the ops catalog and never merged into the public `plan/tasks.d` history checked here.",
       "grepHint": "W1-T16298 task record location"
+    },
+    {
+      "path": "docs/recon/w1-t16399-record-location.md",
+      "title": "W1-T16399 task record location",
+      "summary": "W1-T16399’s authoritative record is in the ops catalog. Its acceptance criteria",
+      "grepHint": "W1-T16399 task record location"
     },
     {
       "path": "docs/recon/w1-t16451-record-location.md",

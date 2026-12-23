@@ -17,6 +17,7 @@ import {
 } from "#src/lib/worker.js";
 import { gitWorkTreeAncestor } from "#src/lib/worker-home.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
+import { withClaudeLead } from "#test/helpers/claude-ladder.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 // W1-T14297. DECIDED by the operator on 2026-11-22 (routing option A): Claude is kept for reviews, and balanced
@@ -28,7 +29,7 @@ import { REPO_ROOT } from "#test/helpers/repo-root.js";
 // the provider calls are stubbed.
 
 const NOW = Date.parse("2026-11-22T12:00:00.000Z");
-const COMMITTED = readFileSync(mountsPath(REPO_ROOT), "utf8");
+const COMMITTED = withClaudeLead(readFileSync(mountsPath(REPO_ROOT), "utf8"), "balanced", "claude-sonnet-5-5"); // the experiment's Claude arm
 const BALANCED_ROW = "    balanced: codex\n";
 /** The committed table without the new row: origin/main's preferences, everything else as committed. */
 const WITHOUT_ROW = COMMITTED.replace(BALANCED_ROW, "");
@@ -79,14 +80,12 @@ const FAVOURS_CLAUDE = [...arm("claude", "claude-sonnet-5-5", 900, 100), ...arm(
 /** Fix-lane evidence favouring Codex: the learner's own mix would send some frontier fixes to Codex. */
 const FAVOURS_CODEX = [...arm("claude", "claude-opus-5-5", 300, 700), ...arm("codex", "gpt-6.2-sol", 900, 100)];
 
-/** A checkout with no mounts file routes by the committed table; one with `raw` routes by that table. */
-function checkout(t: TestContext, raw?: string): string {
+/** A checkout routes by its own mounts file: the committed table unless `raw` names another. */
+function checkout(t: TestContext, raw = COMMITTED): string {
   const root = ownedFixtureDir(t, "rmd-option-a-").dir;
   assert.equal(gitWorkTreeAncestor(root), undefined, "the fixture checkout must sit outside every Git work tree");
-  if (raw !== undefined) {
-    mkdirSync(dirname(mountsPath(root)), { recursive: true });
-    writeFileSync(mountsPath(root), raw);
-  }
+  mkdirSync(dirname(mountsPath(root)), { recursive: true });
+  writeFileSync(mountsPath(root), raw);
   return root;
 }
 
