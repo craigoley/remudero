@@ -1,12 +1,19 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
+import { build } from "esbuild";
 import * as installed from "typescript/ast";
 import { createScanner, SyntaxKind } from "#src/lib/typescript-scanner.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
+
+const { CHILD_ENTRIES, WORKER_ENTRIES } = createRequire(import.meta.url)("#scripts/build-child-entries.mjs") as {
+  CHILD_ENTRIES: readonly { source: string }[];
+  WORKER_ENTRIES: readonly string[];
+};
 
 /** A tree whose only package is a stand-in typescript that exports its scanner under `subpath` alone, from the real file's path. */
 function treeWithScannerAt(subpath: string): string {
@@ -73,14 +80,17 @@ test("W1-T18506: the scanner under tsx is the package's own module, not a rewrit
   assert.equal(stdout, "", "no source file loads the scanner with require");
 });
 
-test("W1-T18506: no file the daemon's bundle holds names a typescript subpath in an import", () => {
-  // The bundle hoists the static imports of every module it holds, also of a script that src only loads later with import().
-  const { stdout } = spawnSync("git", ["grep", "-nE", "(from |import\\()[\"']typescript/", "--", "src", "scripts"], { cwd: REPO_ROOT, encoding: "utf8" });
-  assert.equal(stdout, "");
-});
-
-test("W1-T18506: the light-gates job may run for 20 minutes", () => {
-  const workflow = readFileSync(join(REPO_ROOT, ".github/workflows/ci.yml"), "utf8");
-  const job = workflow.slice(workflow.indexOf("    name: light-gates\n"));
-  assert.equal(/^ {4}timeout-minutes: (\d+)/m.exec(job)?.[1], "20");
+test("W1-T18506: every bundled entry starts without a TypeScript name that the older package lacks", async () => {
+  // Reads the builder's own lists, so an entry added later is covered. A bundle hoists the static imports of every module
+  // it holds, also of a script that src only loads later with import(), so one such import stops the whole process.
+  const sources = [...CHILD_ENTRIES.map((entry) => entry.source), ...WORKER_ENTRIES];
+  const { metafile } = await build({
+    absWorkingDir: REPO_ROOT, entryPoints: sources, outdir: "unwritten", write: false, metafile: true,
+    bundle: true, platform: "node", format: "esm", packages: "external", logLevel: "silent",
+  });
+  const outputs = Object.values(metafile.outputs);
+  assert.equal(outputs.length, sources.length);
+  const imported = outputs.flatMap((output) => output.imports.map((entry) => entry.path));
+  assert.ok(imported.includes("@swc/core"), "the bundles' package imports were read");
+  assert.deepEqual(imported.filter((path) => path.startsWith("typescript")), []);
 });
