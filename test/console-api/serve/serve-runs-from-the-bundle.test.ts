@@ -259,6 +259,23 @@ test("W1-T9117: a bundled generation that never reached ready demotes the next o
   assert.deepEqual(generationEntryOf(generationCommand(["serve"], resolveQuietly)({ dir: fresh, sha: "sha-1" })),
     { kind: "bundle", reason: "source-hash-match", bundle: out(fresh, "run-task.mjs") });
   await third.supervisor.shutdown("test");
+
+  // 4. An earlier ready does not cover a later start: the same slot restarts bundled, dies before ready, and the next is tsx.
+  const again = await builtSlot(t);
+  const slot = { dir: again, sha: "sha-1" };
+  const entries = (s: ReturnType<typeof supervisorOn>) => s.rows("serve.generation_forked").map((r) => [r.entry_kind, r.entry_reason]);
+  const ready = supervisorOn(slot, { spawn: fakeSpawn(() => "healthy").spawn });
+  await ready.supervisor.start();
+  await ready.supervisor.shutdown("test");
+  assert.equal(build.readMainAttempt(again)?.settled, true, "control: the first generation reached ready");
+  const restarted = supervisorOn(slot, { spawn: fakeSpawn(() => "dies").spawn });
+  await restarted.supervisor.start();
+  assert.deepEqual([entries(restarted), restarted.exits], [[["bundle", "source-hash-match"]], [1]]);
+  assert.equal(build.readMainAttempt(again)?.settled, false, "the restart armed the attempt again");
+  const after = supervisorOn(slot, { spawn: fakeSpawn(() => "healthy").spawn });
+  await after.supervisor.start();
+  assert.deepEqual(entries(after), [["tsx", "demoted: a bundled serve-generation boot of this source never reached ready"]]);
+  await after.supervisor.shutdown("test");
 });
 
 test("W1-T9117: every ready a bundled generation reaches settles its slot once, and a failed settle is named", async () => {

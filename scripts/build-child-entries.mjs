@@ -648,7 +648,7 @@ export function settleMainAttempt(root, outDir = OUT_DIR, now = () => new Date()
  * its next boot. Reviews and the host watchdog verbs use only existing bundles and never read or write daemon boot
  * attempts. A watchdog verb that finds none there takes the host's own build ({@link buildHostEntries}), by the
  * same checks. The two serve mains ({@link SERVE_GENERATION_VERB}, {@link SERVE_SUPERVISOR_VERB}) use only existing
- * bundles and keep the daemon's attempts. Never throws.
+ * bundles and keep an attempt too, armed again at every bundled start. Never throws.
  */
 export async function mainEntry(root, verb, opts = {}) {
   const choice = await entryIn(root, verb, opts);
@@ -693,7 +693,9 @@ async function entryIn(root, verb, { outDir = OUT_DIR, build = buildChildEntries
       const attempted = attempt.verb ?? verb;
       return tsx(`demoted: a bundled ${attempted} boot of this source never reached ${SETTLED_AT[attempted] ?? "its first tick"}`);
     }
-    if (!attempt || attempt.sourceHash !== treeHash) {
+    // A serve start is judged each time: a source that reached ready once can still fail its next start in the same slot,
+    // so its settled attempt is armed again. The daemon's stays settled for its source.
+    if (!attempt || attempt.sourceHash !== treeHash || SETTLED_AT[verb] !== undefined) {
       writeAtomic(join(dir, MAIN_ATTEMPT_NAME), `${JSON.stringify({ sourceHash: treeHash, verb, settled: false, at: now() })}\n`);
     }
     return { kind: "bundle", reason: built ? "built-at-boot" : verdict.reason, bundle: verdict.bundle };

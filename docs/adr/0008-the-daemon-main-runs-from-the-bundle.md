@@ -100,6 +100,7 @@ linked maps. No second mechanism was added. `rmd serve` itself, unsupervised, st
    readiness gate is met. `serve.generation_entry_settled` records the settle. If a bundled generation exits before
    ready, the attempt stays unsettled, and the next generation of that source starts on tsx (`demoted: a bundled
    serve-generation boot of this source never reached ready`).
+   Every bundled serve start arms the attempt again, so an earlier ready does not cover a later start in the same slot.
 3. THE SUPERVISOR. `serve-supervisor-main` is a CHILD_ENTRIES entry, so the image build (deploy/Dockerfile) bundles it.
    It is built wherever its source exists. deploy/serve-container.sh asks the image's resolver about the
    `serve-supervisor` verb (an existing bundle only, with an attempt). When the answer is bundle, it starts
