@@ -1916,6 +1916,12 @@
       "grepHint": "Trace and document the existing escalation close path for sweep reuse"
     },
     {
+      "path": "docs/research/followup-w1-t10990-strike-ladder-entry.md",
+      "title": "Strike ladder entry predicates and widening effects",
+      "summary": "Sweep reaches the strike ladder through a judged strike stop, a blocker past its",
+      "grepHint": "Strike ladder entry predicates and widening effects"
+    },
+    {
       "path": "docs/research/host-janitor-archive-locus.md",
       "title": "Host janitor and transcript archive placement",
       "summary": "The 2026-12-18 Azure verification found the worker mount and the checkout defaults.",
@@ -2088,6 +2094,12 @@
       "title": "Compare the three CI failures for W1-T16473 against its task specification",
       "summary": "The migration-preview test timed out on three first coverage passes and recovered on all three retries.",
       "grepHint": "Compare the three CI failures for W1-T16473 against its task specification"
+    },
+    {
+      "path": "docs/research/w1-t16641-authoritative-task-record.md",
+      "title": "W1-T16641 authoritative task record",
+      "summary": "Authoritative record: `craigoley/remudero-ops`, in the pinned task shard below.",
+      "grepHint": "W1-T16641 authoritative task record"
     },
     {
       "path": "docs/research/w1-t17182-authoritative-task-record.md",
