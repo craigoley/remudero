@@ -7,7 +7,7 @@ import { readFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { join } from "node:path";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
-import { createScanner, SyntaxKind } from "typescript/unstable/ast";
+import { createScanner, SyntaxKind } from "typescript/ast";
 
 // scripts/ is outside tsconfig's include; load the real counter with its explicit runtime contract.
 const COMMENT_LOAD_SCRIPT = "#scripts/comment-load-ratchet.mjs";
