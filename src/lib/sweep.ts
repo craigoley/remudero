@@ -37,12 +37,13 @@ import { HOST_GIT_CONFIG, hostWorktreeGit, hostWorktreeGitAsync, WorktreePointer
 import { CONFLICT_GARDEN_ESCALATED, CONFLICT_GARDEN_JUDGED, type ConflictGardenPorts } from "./conflict-gardener.js";
 import { CONFLICT_GARDEN_ACT, CONFLICT_GARDEN_VERIFIED, CONFLICT_GARDEN_WINDOW_MS } from "./conflict-gardener-governor.js";
 import { execFileRouted } from "./spawn-helper.js";
-import { createScanner, SyntaxKind } from "typescript/ast";
+import { createScanner, SyntaxKind } from "./typescript-scanner.js";
 import { runDeploymentBakeoff, type DeploymentBakeoffInput } from "./bakeoff-trigger.js";
 import { setTimeout as delay } from "node:timers/promises";
 import { hostname } from "node:os";
 import { AsyncLocalStorage, createHook } from "node:async_hooks";
 import type { AdmissionPorts } from "./host-memory-admission.js";
+import { runWithReviewLaneChildren } from "./review-lane-children.js";
 import { fixSwapMib, readReviewTreeResidents, reviewAdmissionCharge } from "./host-memory-admission.js";
 import fs, { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, unlinkSync, writeFileSync } from "node:fs";
 import { lstat, mkdir, open, readFile, readdir, rename, rm } from "node:fs/promises";
@@ -77,8 +78,9 @@ import {
   probeCacheFromLedger, probeCacheKey, refundedStrikeKeys, strikesToRefund, type BaseProbeFile, type BaseProbeResult,
   assessRefreshClearance, GITHUB_COMPARE_FILES_LISTED, mainPathsReachingRed, REFRESH_CLEARANCE_STEP, refreshClearanceFields, refreshClearanceKey,
   refreshedOnSameRed, refreshRecordsFromLedger, refusedRefreshClearancesFromLedger,
-  type ImportClosureRead, type RefreshArm, type RefreshClearance, type RefreshHistorySource,
+  topLevelTapFailures, type ImportClosureRead, type RefreshArm, type RefreshClearance, type RefreshHistorySource,
 } from "./base-reproduction.js";
+import { isRuleSuitePath } from "./rule-suites.js";
 export { failingTestFilesFromCiFailures } from "./base-reproduction.js";
 import { proofTargetPaths } from "./task-linter.js";
 import { SHARED_COMMITS_DETAIL_PREFIX, SHARED_COMMITS_REFUSED_STEP, type OpenHead } from "./shared-commits-guard.js";
@@ -10398,7 +10400,7 @@ export interface OpenPrView {
    *  this, from the durable pending ledger row. */
   reviewPendingOwnerDead?: boolean;
   reviewPendingOwnerGone?: "owner-pid-dead" | "refused-after-pending" | "promise-harvest-incomplete" | "inconclusive-load" |
-    "proof-withheld-exhausted" |
+    "proof-withheld-exhausted" | "task-record-readable" |
     "sandbox-start-failed" | "start-failed" | "owner-orphaned" | "heartbeat-silent" | "reviewer-checkout-vanished" |
     "hold-unread" | "hold-lifted" | "review-ended";
   reviewPendingOwnerGoneReason?: string;
@@ -13755,6 +13757,31 @@ function testFileChecks(failures: readonly CiFailure[]): string[] {
   return [...new Set(failures.filter((failure) => baseReproductionFiles([failure]).length > 0).map((failure) => failure.name))];
 }
 
+/** W1-T17605 — the text of each failing test a log tail shows, with the location it names: the column-0 TAP blocks, and
+ *  the spec reporter's `test at` blocks (that line, the title, then every line the reporter indents). */
+function failingTestBlocks(logTail: string): { at: string; text: string }[] {
+  const blocks = topLevelTapFailures(logTail).map((block) => ({ at: block.location ?? "", lines: block.lines }));
+  let open: string[] | undefined;
+  for (const line of logTail.split(/\r?\n/)) {
+    const at = /^test at (\S+):\d+:\d+$/.exec(line)?.[1];
+    if (at !== undefined) blocks.push({ at, lines: open = [line] });
+    else if (open !== undefined && (line === "" || /^[ \t]/.test(line) || (open.length === 1 && line.startsWith("✖ ")))) open.push(line);
+    else open = undefined;
+  }
+  return blocks.map(({ at, lines }) => ({ at, text: lines.join("\n") }));
+}
+
+/** W1-T17605 — for a red whose every file is a rule suite, the paths each failing test of those suites names, one list per
+ *  failing test. `undefined` when a file is not a rule suite or the log shows no failing test of it: nothing is known. A
+ *  path is read whole and must hold a folder, so neither part of a longer path nor a plain word ever matches one. */
+export function pathsNamedByRuleSuiteRed(files: readonly string[], failures: readonly CiFailure[]): string[][] | undefined {
+  const blocks = failures.flatMap((failure) => failingTestBlocks(failure.logTail));
+  const bySuite = files.map((file) => isRuleSuitePath(file) ? blocks.filter(({ at }) => at === file || at.endsWith(`/${file}`)) : []);
+  if (bySuite.length === 0 || bySuite.some((own) => own.length === 0)) return undefined;
+  return bySuite.flat().map(({ text }) => text.split(/[^\w.@%+~/-]/).map((token) => token.endsWith(".") ? token.slice(0, -1) : token)
+    .filter((token) => token.includes("/")));
+}
+
 /** Per `pr@head`: the check a prior pass stood down as a base red, whether its one refresh was
  *  spent, and (W1-T6024) whether a probe reproduced its red on main before main next went green. */
 export function baseRedHistoryFromLedger(lines: readonly Record<string, unknown>[]): {
@@ -16659,6 +16686,9 @@ export const DISPOSITION_RULES: readonly DispositionRule[] = [
           }
           if (pr.reviewPendingOwnerGone === "start-failed") {
             return `checks green, the pending review's reviewer failed to start (${pr.reviewPendingOwnerGoneReason}) and no review is running — re-running the review lane on #${pr.prNumber}`;
+          }
+          if (pr.reviewPendingOwnerGone === "task-record-readable") {
+            return `checks green, the named task record now reads with no dispatch hold — re-running the review lane on #${pr.prNumber}`;
           }
           if (pr.reviewPendingOwnerGone === "inconclusive-load") {
             return `checks green, its proof was inconclusive under host load and the host is quieter now — re-running the review lane on #${pr.prNumber}`;
@@ -21599,7 +21629,7 @@ export function heartbeatRetryView<T extends SweepPrView>(pr: T, heartbeats: Rev
   if (beat.state === "fresh") {
     // W1-T18025: a run that still beats is running, whatever its status says.
     const held = { ...pr, reviewPendingHeartbeatFresh: reviewClaimBeatText(beat) };
-    return pr.reviewPendingOwnerGone !== "review-ended" ? held
+    return pr.reviewPendingOwnerGone !== "review-ended" && pr.reviewPendingOwnerGone !== "task-record-readable" ? held
       : { ...held, reviewPendingOwnerDead: undefined, reviewPendingOwnerGone: undefined, reviewPendingOwnerGoneReason: undefined };
   }
   if (pr.reviewPendingOwnerDead === true) return pr;
@@ -24978,6 +25008,8 @@ interface ReviewRegistration {
   reviewKey?: string;
   // The runner can change cost without changing the lane that owns the review.
   memoryHighKind?: "restore" | "full-review";
+  // W1-T18465: the processes this in-process review started and that still run: its reviewer and its proofs.
+  childPids?: ReadonlySet<number>;
   // W1-T18330: every head this attempt took a hold on. The command reads the PR's head itself, so it can judge a newer one
   // than the head the lane was admitted for.
   heldHeads?: Set<string>;
@@ -25079,7 +25111,10 @@ export function trackInFlightReview(start: Promise<void> | ((registration: Revie
   const registration: ReviewRegistration = { ...review, admittedAtMs: review?.admittedAtMs ?? systemClock.now(), heldHeads: new Set() };
   const stop = new AbortController();
   laneRegistrations.set(stop.signal, registration);
-  const work = typeof start === "function" ? reviewCancellation.run(stop.signal, async () => start(registration)) : start;
+  const childPids = new Set<number>();
+  registration.childPids = childPids;
+  const work = typeof start === "function"
+    ? reviewCancellation.run(stop.signal, () => runWithReviewLaneChildren(childPids, async () => start(registration))) : start;
   const held: Promise<void> = work.then(
     () => undefined,
     () => undefined,
@@ -25154,23 +25189,20 @@ export function inFlightFullReviewCount(): number {
 }
 
 /** W1-T15116: deduplicate by PR/head across the in-process registry and the hosted child registry.
- * After the in-process wrapper settles, the child remains charged until its own settlement. */
-function inFlightFullReviewPids(): Array<number | undefined> {
-  const running = new Map<string, number | undefined>();
+ * After the in-process wrapper settles, the child remains charged until its own settlement. W1-T18465: a review in this
+ * process is known by the processes it started itself, a hosted one by its launched child. */
+function inFlightFullReviewPids(): number[][] {
+  const running = new Map<string, number[]>();
   let anonymous = 0;
-  const add = (prNumber: number | undefined, headSha: string | undefined, pid?: number): void => {
-    if (prNumber === undefined || headSha === undefined) {
-      running.set(`anonymous-${anonymous++}`, pid);
-      return;
-    }
-    const key = `${prNumber}@${headSha}`;
-    if (!running.has(key) || (running.get(key) === undefined && pid !== undefined)) running.set(key, pid);
+  const add = (prNumber: number | undefined, headSha: string | undefined, pids: Iterable<number> = []): void => {
+    const key = prNumber === undefined || headSha === undefined ? `anonymous-${anonymous++}` : `${prNumber}@${headSha}`;
+    running.set(key, [...new Set([...(running.get(key) ?? []), ...pids])]);
   };
   for (const review of inFlightReviewRuns.values()) {
-    if ((review.memoryHighKind ?? review.kind) === "full-review") add(review.prNumber, review.headSha);
+    if ((review.memoryHighKind ?? review.kind) === "full-review") add(review.prNumber, review.headSha, review.childPids);
   }
   for (const work of childWork.values()) {
-    if (work.kind === "review" && work.planLane !== true) add(work.prNumber, work.headSha, work.pid);
+    if (work.kind === "review" && work.planLane !== true) add(work.prNumber, work.headSha, work.pid === undefined ? [] : [work.pid]);
   }
   return [...running.values()];
 }
@@ -26334,7 +26366,8 @@ export function productionFixAdmissionReaders(deps: Pick<SweepDeps, "readFixPres
 export interface ReviewMemoryHighReaders {
   read: () => DaemonCgroupMemoryReading;
   estimateMib: () => number;
-  /** Live tree RSS of each admitted review child, read from the pid its launch returned (spawnReview); a pid absent
+  /** Live tree RSS of each admitted review child, read from the pid its launch returned (spawnReview), or
+   *  from the pids a review inside the daemon started (W1-T18465); a pid absent
    *  from the result is not visible yet, so its review keeps its learned peak charged. */
   residents: (pids: readonly number[]) => readonly { pid: number; mib: number }[] | undefined;
 }
@@ -34624,7 +34657,24 @@ async function runSweepPinned(
                 break;
               }
               const reproductionFiles = baseReproductionFiles(ciFailuresForFix);
-              if (reproductionFiles.length > 0 && mainTipSha !== undefined && deps.reproduceFailingTestsOnMain) {
+              // W1-T17605: a rule suite that fails naming a path only this PR adds cannot fail at main for that reason, so its
+              // fix round waits for no probe. Every failing test shown must name one, or the whole set is probed as before; a
+              // verdict main already has costs no wait and still decides the pass.
+              let mainCannotFail = false;
+              const named = mainTipSha !== undefined && deps.reproduceFailingTestsOnMain && deps.readPrFileStatuses &&
+                reproductionFiles.some((file) => !reproductionCache.has(probeCacheKey(mainTipSha, file)))
+                ? pathsNamedByRuleSuiteRed(reproductionFiles, ciFailuresForFix) : undefined;
+              const eachNames = (paths: readonly string[]) => named!.every((block) => block.some((path) => paths.includes(path)));
+              if (named !== undefined && (pr.changedFiles === undefined || eachNames(pr.changedFiles))) {
+                try {
+                  mainCannotFail = eachNames((await deps.readPrFileStatuses!(pr)).flatMap((row) => row.status === "added" ? [row.filename] : []));
+                } catch (e) {
+                  // Not erased: the error rides this PR's sweep.disposed row, and an unread file list probes main as before.
+                  extraDisposedFields = { ...extraDisposedFields, read_errors: [`file statuses: ${String((e as Error)?.message ?? e)}`] };
+                }
+                if (mainCannotFail) extraDisposedFields = { ...extraDisposedFields, main_probe_skipped: reproductionFiles };
+              }
+              if (reproductionFiles.length > 0 && !mainCannotFail && mainTipSha !== undefined && deps.reproduceFailingTestsOnMain) {
                 const row = await probeMain(pr, reproductionFiles, mainTipSha, deps.reproduceFailingTestsOnMain);
                 if (row === undefined) {
                   acted = false;
@@ -35899,13 +35949,14 @@ async function runSweepPinned(
   // pass's or light refill's) is charged its learned peak until its tree is visible, then only the peak's unrealized
   // part: memory.current already includes its RSS. Re-read memory.high and live residents for each admission.
   // startReview registers synchronously (no pid yet: its learned peak is charged); once spawnReview returns, the
-  // child joins that same PR@head entry with its launched pid, and that pid's own tree RSS is what is read.
+  // child joins that same PR@head entry with its launched pid, and that pid's own tree RSS is what is read. A review
+  // that runs in this process is read by the processes it started (W1-T18465).
   const memoryHigh = deps.reviewMemoryHigh ?? productionReviewMemoryHighReaders(deps);
   const reviewMemoryHighHold = (): string | undefined => {
     if (memoryHigh === undefined) return undefined;
     const estimateMib = memoryHigh.estimateMib();
     const admittedPids = inFlightFullReviewPids();
-    const known = admittedPids.filter((pid): pid is number => pid !== undefined);
+    const known = admittedPids.flat();
     const charge = reviewAdmissionCharge(admittedPids, estimateMib, known.length === 0 ? [] : memoryHigh.residents(known));
     const verdict = reviewMemoryHighVerdict(memoryHigh.read(), { admitted: admittedPids.length,
       admittedChargeMib: charge.chargeMib, measured: charge.measured, measuredMib: charge.measuredMib, candidateMib: estimateMib });
