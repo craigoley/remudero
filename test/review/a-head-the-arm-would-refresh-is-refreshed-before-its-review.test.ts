@@ -375,9 +375,11 @@ test("W1-T17021 criterion 3: a red check, a plan-only PR, a shadow and a recorde
   } }), "a verdict waiting in the outbox");
 });
 
-test("W1-T17021 criterion 3: a head another review or writer holds is settled by today's steps", async (t) => {
-  const claim = { context: "remudero-review", state: "pending", description: "remudero-review: review in progress (owned by run review-PR4242-1797370000000)",
-    created_at: "2026-12-15T20:41:00Z", updated_at: "2026-12-15T20:41:00Z" };
+test("W1-T18048: test/review/a-head-the-arm-would-refresh-is-refreshed-before-its-review.test.ts stays defused across 2026-12-29T20:41:00.000Z", async (t) => {
+  const now = Date.now();
+  const claimAt = new Date(now).toISOString();
+  const claim = { context: "remudero-review", state: "pending", description: `remudero-review: review in progress (owned by run review-PR4242-${now})`,
+    created_at: claimAt, updated_at: claimAt };
   assertReviewed(await review(t, { world: { statuses: [claim] } }), "another host's reviewer");
   const daemon = await review(t, { world: { statuses: [{ ...claim, description: "remudero-review: review in progress (owned by run DAEMON-1797370000000)" }] } });
   assert.equal(daemon.updates.length, 1, "a daemon's placeholder is no reviewer");
