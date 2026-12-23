@@ -1700,14 +1700,9 @@ export const CONTAINER_STARTING_WINDOW_MS = 300_000;
 /** What Docker says about the container a recycle started; `unknown` when it could not be read. */
 export type StartedContainer = "starting" | "stopped-or-restarted" | "unknown";
 
-/** Judge one `docker inspect` answer, `{"State":{…},"RestartCount":n}`. */
+/** Judge one `docker inspect` answer, `{"State":{…},"RestartCount":n}`. Throws on text that is not JSON. */
 export function startedContainerFrom(inspected: string, sinceMs: number): StartedContainer {
-  let row: { State?: { Running?: unknown; Restarting?: unknown; StartedAt?: unknown } | null; RestartCount?: unknown } | null;
-  try {
-    row = JSON.parse(inspected) as typeof row;
-  } catch {
-    return "unknown";
-  }
+  const row = JSON.parse(inspected) as { State?: { Running?: unknown; Restarting?: unknown; StartedAt?: unknown } | null; RestartCount?: unknown } | null;
   const startedMs = Date.parse(String(row?.State?.StartedAt));
   if (typeof row?.State?.Running !== "boolean" || typeof row.RestartCount !== "number" || !Number.isFinite(startedMs)) return "unknown";
   return row.State.Running && row.State.Restarting !== true && row.RestartCount === 0 && startedMs > sinceMs ? "starting" : "stopped-or-restarted";
@@ -3633,8 +3628,9 @@ export function realDeployDeps(o: RealDeployOpts, sensorExec?: DeploySensorExec)
         try {
           container = startedContainerFrom(
             exec("docker", ["inspect", imageShaContainer, "--format", '{"State":{{json .State}},"RestartCount":{{json .RestartCount}}}']), sinceMs);
-        } catch {
+        } catch (err) {
           container = "unknown";
+          log("deploy.started_container_unread", { error: err instanceof Error ? err.message : String(err) });
         }
         return container === "starting";
       };
