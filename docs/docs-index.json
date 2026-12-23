@@ -1772,6 +1772,12 @@
       "grepHint": "`RMD_INSTANCE_REGISTRY` has two meanings"
     },
     {
+      "path": "docs/recon/run-child-last-await-and-result.md",
+      "title": "Capture the last entered await and child result in the original failing environment",
+      "summary": "The W1-T14038 criterion 3 fixture stalled in the managed worker sandbox before the proof child started. The trace reached proof CPU admission without reaching…",
+      "grepHint": "Capture the last entered await and child result in the original failing environment"
+    },
+    {
       "path": "docs/recon/run-child-offer-ceilings.md",
       "title": "Run-child offer paths and ceilings",
       "summary": "The shadow probe takes a public-plan snapshot, and a detached run can receive verified ops-catalog blobs on fd 3.",
