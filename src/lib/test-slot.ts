@@ -424,7 +424,11 @@ export function proofCpuLine(ports: ProofCpuAdmissionPorts = {}): ProofCpuLine {
   /** Runs one step on the line's files; a failure is named on the next row and leaves this proof unordered, as before. */
   const onLine = <T>(step: () => T, unread: T): T => {
     try { return step(); }
-    catch (error) { lineError = String(error); return unread; }
+    catch (error) {
+      // Kept for this wait's next row as `line_error`; the proof then waits on the pressure rule alone.
+      lineError = String(error);
+      return unread;
+    }
   };
   const turnMs = (t: TestSlotTicket): number => Date.parse(t.turnAt ?? t.arrivedAt);
   const waitersAhead = (): TestSlotTicket[] => onLine(() => {
