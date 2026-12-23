@@ -29,7 +29,7 @@ import { startRecommendationBackfill, type RecommendationBackfill } from "./inbo
 import { startFleetLane, triageFleetLaneAsync, type FleetLaneDeps } from "./fleet-lane.js";
 import { escalateAsync, ghIssueGatewayAsync, splitConcatenatedJsonPages, type AsyncIssueGateway, type Escalation } from "./escalate.js";
 import {
-  createHostHeadroomPage, TARGET_JOB_STALL_BOUND_MS,
+  createHostHeadroomPage, DAEMON_PARK_EXIT_CODE, DAEMON_PARK_STOP_DETAIL, TARGET_JOB_STALL_BOUND_MS,
   type ClaimStallClearedInfo, type ClaimStallInfo, type CrashLoopVerdict, type HostHeadroomPagePorts,
   type LearnedCrashLoopSummary, type NoTaskStartedBound, type NoTaskStartedClearedInfo, type NoTaskStartedInfo,
   type StarvationCensus, type StarvationClearedInfo, type TargetJobStallInfo,
@@ -830,7 +830,7 @@ export const DAEMON_EXIT_BLOCKED = 76;
 export const DAEMON_EXIT_ENVIRONMENTAL = 77;
 
 /** A positively empty dedicated queue hands control to the zero-token shell supervisor. */
-export const DAEMON_EXIT_IDLE_STARVED = 78;
+export const DAEMON_EXIT_IDLE_STARVED = DAEMON_PARK_EXIT_CODE;
 
 /** W1-T14546: the daemon handed its run to a standby it started; the entrypoint watches that successor by pid.
  * Keep deploy/entrypoint-supervise.sh's duplicate in sync: test/entrypoint-boot.test.ts is the falsifier. */
@@ -11655,7 +11655,7 @@ export async function runDaemon(
             deps.recordIdleBoundary?.(tickStartedAtMs, wakeAt);
             log("daemon.idle_starved.enter", { repo: deps.targetRepo, open_prs: 0, plan_tasks: planForBatch.tasks.length,
               ...(wakeAt !== undefined ? { wake_at: fixedClock(wakeAt).iso() } : {}) });
-            return held("summary", summary("idle_starved", "confirmed empty PR board and no task that can start"));
+            return held("summary", summary("idle_starved", DAEMON_PARK_STOP_DETAIL));
           }
         } catch (e) {
           log("daemon.idle_starved.unassessed", { reason: String((e as Error)?.message ?? e) });
