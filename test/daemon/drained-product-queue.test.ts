@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { existsSync, mkdirSync, readFileSync, readdirSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { daemonDrainedQueueDeps } from "#src/cli/commands/daemon.js";
@@ -12,8 +12,8 @@ import { ratifyCliGateway } from "#src/lib/panel-graph.js";
 import { loadPlan } from "#src/lib/plan.js";
 import { ProductIntentStore } from "#src/lib/product-intent-store.js";
 import {
-  DRAINED_QUEUE_FAILED_RETRY_MS, DRAINED_QUEUE_IDLE_WINDOW_MS, PRODUCT_STEER_REFERENCE_PREFIX, drainedQueueBrief, drainedQueuePlanner, findRegisteredProduct,
-  planExpandSpawn, type DrainedQueue, type DrainedQueuePlannerOptions,
+  DRAINED_QUEUE_BRIEF_LIMITS, DRAINED_QUEUE_FAILED_RETRY_MS, DRAINED_QUEUE_IDLE_WINDOW_MS, PRODUCT_STEER_REFERENCE_PREFIX, drainedQueueBrief, drainedQueuePlanner, findRegisteredProduct,
+  planExpandSpawn, readPlanDirection, type DrainedQueue, type DrainedQueuePlannerOptions,
 } from "#src/lib/product-plan-operation.js";
 import { hostIndependentDaemonDeps } from "#test/helpers/daemon-host-pins.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
@@ -30,6 +30,25 @@ const open: DrainedQueue = { merged: [{ id: "WRECK-T1", title: "Drive the first 
 const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8",
   env: { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@example.test", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@example.test" } }).trim();
 
+/** Merges files into `origin/main` as a fetch would show them: the checkout itself stays where it was. */
+function mergeUpstream(checkout: string, files: Record<string, string | { linkTo: string }>) {
+  if (!existsSync(join(checkout, ".git"))) { git(checkout, "init", "-q", "-b", "main"); git(checkout, "commit", "-q", "--allow-empty", "-m", "seed"); }
+  const was = git(checkout, "rev-parse", "HEAD");
+  if (git(checkout, "for-each-ref", "refs/remotes/origin/main") !== "") git(checkout, "reset", "-q", "--hard", "origin/main");
+  for (const [path, content] of Object.entries(files)) {
+    mkdirSync(join(checkout, path, ".."), { recursive: true });
+    rmSync(join(checkout, path), { force: true });
+    if (typeof content === "string") writeFileSync(join(checkout, path), content);
+    else symlinkSync(content.linkTo, join(checkout, path));
+  }
+  git(checkout, "add", "-A");
+  git(checkout, "commit", "-q", "-m", "merge");
+  git(checkout, "update-ref", "refs/remotes/origin/main", "HEAD");
+  git(checkout, "reset", "-q", "--hard", was);
+}
+const briefOf = async (checkout: string, merged: DrainedQueue["merged"] = []) =>
+  drainedQueueBrief(repository, await readPlanDirection(checkout), merged);
+
 /** An instance root with its own checkout, and the real hand-off gateway with only the child process faked. */
 function fixture(t: TestContext) {
   const root = ownedFixtureDir(t, "drained-queue").dir;
@@ -43,6 +62,7 @@ function fixture(t: TestContext) {
   git(checkout, "add", "README.md");
   git(checkout, "commit", "-q", "-m", "seed");
   const head = git(checkout, "rev-parse", "HEAD");
+  git(checkout, "update-ref", "refs/remotes/origin/main", head);
   const engineRoot = join(root, "engine");
   mkdirSync(join(engineRoot, ".remudero"), { recursive: true });
   writeFileSync(join(engineRoot, ".remudero", "managed-repos.json"), JSON.stringify({ repos: ["craigoley/wreckterra"] }));
@@ -262,15 +282,16 @@ test("W1-T15897: an unreadable product record is never read as an unregistered r
   assert.equal(findRegisteredProduct(broken, [], repository).state, "unreadable");
 });
 
-test("W1-T15897: the brief reads a roadmap first, never follows a link, and says when there is none", (t) => {
+test("W1-T15897: the brief reads a roadmap first, never follows a link, and says when there is none", async (t) => {
   const dir = ownedFixtureDir(t, "drained-queue-brief").dir;
-  assert.match(drainedQueueBrief(repository, dir, []), /- none yet[\s\S]*has no roadmap or README\./);
-  writeFileSync(join(dir, "secret"), "host-only");
-  symlinkSync(join(dir, "secret"), join(dir, "README.md"));
-  assert.doesNotMatch(drainedQueueBrief(repository, dir, []), /host-only/);
-  writeFileSync(join(dir, "ROADMAP.md"), "next: night mode");
+  const secret = join(ownedFixtureDir(t, "drained-queue-secret").dir, "secret");
+  writeFileSync(secret, "host-only");
+  mergeUpstream(dir, { "README.md": { linkTo: secret } });
+  assert.match(await briefOf(dir), /- none yet[\s\S]*has no roadmap or README\./);
+  assert.doesNotMatch(await briefOf(dir), /host-only/);
+  mergeUpstream(dir, { "ROADMAP.md": "next: night mode" });
   const merged = Array.from({ length: 25 }, (_, n) => ({ id: `WRECK-T${n}`, title: `task ${n}` }));
-  const brief = drainedQueueBrief(repository, dir, merged);
+  const brief = await briefOf(dir, merged);
   assert.match(brief, /ROADMAP\.md:\n {2}next: night mode/);
   assert.doesNotMatch(brief, /- WRECK-T4:/);
   assert.match(brief, /- WRECK-T5:[\s\S]*- WRECK-T24:/);
@@ -385,4 +406,53 @@ test("W1-T17979: a plan run that failed is tried again after the window, then on
   nowMs += DRAINED_QUEUE_FAILED_RETRY_MS;
   assert.deepEqual(await ask(), ["refused", "awaits_merged_task_or_steer", false], "an answer, even an empty one, is not asked for again");
   assert.equal(started, 3);
+});
+
+test("W1-T17980: the brief is led by a product's roadmap and by what its users notice", async (t) => {
+  for (const path of ["ROADMAP.md", "docs/ROADMAP.md", "plan/roadmap.md"]) {
+    const dir = ownedFixtureDir(t, "roadmap-brief").dir;
+    mergeUpstream(dir, { "README.md": "what exists", [path]: "1. night mode" });
+    const brief = await briefOf(dir);
+    assert.ok(brief.includes(`blob/HEAD/${path}`) && brief.includes(`${path}:\n  1. night mode`), brief);
+    assert.doesNotMatch(brief, /what exists/);
+    assert.match(brief, /earliest roadmap goal that still has work left/);
+    assert.match(brief, /something a user can see, do or rely on/);
+    assert.match(brief, /docs or cleanup edit inside the task that makes it necessary, never in a task of its own/);
+    assert.match(brief, /answer CLEAR/);
+  }
+});
+
+test("W1-T17980: a changed roadmap asks for a new plan without waiting for a merged task", async (t) => {
+  const f = fixture(t);
+  const briefs: string[] = [];
+  let nowMs = Date.parse("2026-12-09T00:00:00.000Z");
+  const planner = drainedQueuePlanner({
+    repository, stateDir: join(f.root, "state"), checkout: f.checkout, ledgerPath: f.ledgerPath, clock: { ...fixedClock(0), now: () => nowMs, iso: () => new Date(nowMs).toISOString() },
+    findProduct: () => ({ state: "unregistered" }), proposeProduct: async () => { throw new Error("not a product"); },
+    gateway: {}, expand: { async productPlan(call) { briefs.push(call.brief); exited(f.ledgerPath, call.operationId, 0); return { outcome: "queued" }; } },
+  });
+  const ask = async () => { nowMs += DRAINED_QUEUE_IDLE_WINDOW_MS; const { outcome, reason } = await planner(open); return `${outcome} ${reason}`; };
+  assert.equal(await ask(), "started queue_drained");
+  assert.equal(await ask(), "refused awaits_merged_task_or_steer");
+  mergeUpstream(f.checkout, { "README.md": "a README is not a direction" });
+  assert.equal(await ask(), "refused awaits_merged_task_or_steer");
+  const long = "x".repeat(DRAINED_QUEUE_BRIEF_LIMITS.excerptBytes);
+  for (const [path, text] of [["plan/roadmap.md", "1. night mode"], ["docs/ROADMAP.md", "1. fog lights"], ["ROADMAP.md", "1. wet roads"],
+    ["ROADMAP.md", "1. rain"], ["ROADMAP.md", `${long} 1. rain`], ["ROADMAP.md", `${long} 2. snow`]] as const) {
+    mergeUpstream(f.checkout, { [path]: text });
+    assert.equal(existsSync(join(f.checkout, path)), false, "the running daemon's checkout has not moved");
+    assert.equal(await ask(), "started queue_drained", `${path} changed`);
+    assert.ok(briefs.at(-1)!.includes(`${path}:\n  ${text.slice(0, 13)}`), "the run is given the roadmap that merged");
+    assert.equal(await ask(), "refused awaits_merged_task_or_steer", "the same roadmap is asked about once");
+  }
+});
+
+test("W1-T17980 invariant: a linked roadmap is never read into the brief", async (t) => {
+  const dir = ownedFixtureDir(t, "roadmap-link").dir;
+  const secret = ownedFixtureDir(t, "roadmap-secret").dir;
+  for (const name of ["secret", "ROADMAP.md"]) writeFileSync(join(secret, name), "host-only");
+  mergeUpstream(dir, { "plan/roadmap.md": { linkTo: join(secret, "secret") }, docs: { linkTo: secret }, "README.md": "what exists" });
+  const brief = await briefOf(dir);
+  assert.doesNotMatch(brief, /host-only/);
+  assert.match(brief, /README\.md:\n {2}what exists/);
 });
