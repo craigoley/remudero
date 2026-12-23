@@ -13,6 +13,7 @@ import { GIT_REPO_FIXTURE_IDENTITY, gitRepo, type GitRepo } from "#test/helpers/
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 import { approveCommand } from "#test/helpers/run-task-test.js";
+import { UNFILED_PROOF_TITLE } from "#test/helpers/unfiled-proof.js";
 
 // W1-T18017. On 2026-12-22 remudero-site's approve counted the site plan's own W1 ids and reserved W1-T17774 on the
 // site's origin. Core had reserved the same id on its own origin, so one id named two tasks.
@@ -31,7 +32,7 @@ const draft = (id: string) => ({
   proposalId: id, stampLine: `- ${id} (plan) — RATIFIED -> NEW-1.`, anchorFingerprint: "",
   fragmentYaml: `- id: NEW-1\n  title: ${TITLES[id]}\n  repo: remudero-site\n  type: implement\n  verify: auto\n  origin: architect\n` +
     '  files: [src/lib/plan.ts]\n  design: "NO-INVARIANTS: a fixture task."\n  acceptance:\n    - claim: the approval files its task\n' +
-    "      proof: 'unit test: the approval files its task'\n",
+    `      proof: "unit test: ${UNFILED_PROOF_TITLE}"\n`,
 });
 
 const idRefs = (origin: GitRepo): string[] =>

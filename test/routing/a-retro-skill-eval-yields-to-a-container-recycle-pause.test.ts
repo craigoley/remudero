@@ -209,3 +209,28 @@ test("W1-T16765 criterion 3: approval, capacity, the held-out draw, and the fini
     assert.equal(fx.dispatched.length, 12);
   });
 });
+
+test("W1-T18445: a recycle PAUSE stops the eval's ledger read, and the draft stays free for the next retro", async () => {
+  await withTempDir("skill-eval-read", async (root) => {
+    const fx = fixture(root);
+    const release = new AbortController();
+    const signal = recycleYieldSignal(root, { release: release.signal, pollMs: 1 });
+    let read = 0;
+    try {
+      await fx.auto({ ...fx.input, control: fx.productionControl(signal), readLedger: async function* () {
+        writeRecyclePause(root);
+        for (; read < 1_000; read++) {
+          await new Promise((resolve) => setTimeout(resolve, 2));
+          yield { step: "archived.row" };
+        }
+      } });
+    } finally {
+      release.abort();
+    }
+    assert.ok(read < 1_000, "the read ended early");
+    assert.equal(fx.rows.at(-1)?.step, SKILL_EVAL_STEPS.cancelled);
+    assert.equal(fx.rows.at(-1)?.detail, pauseDetail(root));
+    assert.equal(fx.dispatched.length, 0);
+    assert.equal(fx.proposal().skillEvalAuto, undefined, "the claim is released");
+  });
+});

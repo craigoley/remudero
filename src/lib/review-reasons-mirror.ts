@@ -18,7 +18,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Clock } from "./clock.js";
 import { createIncrementalLedgerUnion } from "./ledger-union.js";
-import { planDestinationRepository } from "./plan-destination.js";
+import { privateRecordsDestination, type EscalationRegistryRead } from "./plan-destination.js";
 
 type Row = Record<string, unknown>;
 
@@ -31,10 +31,12 @@ export const REVIEW_REASONS_MIRROR_FAILED_STEP = "review_reasons.mirror_failed";
 /** The steps the mirror reads: the reviews it mirrors, and its own rows. */
 export const REVIEW_REASONS_READ_STEPS = ["review.posted", REVIEW_REASONS_MIRRORED_STEP, REVIEW_REASONS_MIRROR_FAILED_STEP] as const;
 
-/** Where one pull request head's reasons live on the branch. */
-export function reviewReasonsPath(prNumber: number, headSha: string): string {
-  return `review-reasons/pr-${prNumber}/${headSha}.md`;
+/** Where one pull request head's reasons live on the branch: core's at the top, every other repository's in a folder of its name (W1-T18390). */
+export function reviewReasonsPath(prNumber: number, headSha: string, repo = "remudero"): string {
+  return `review-reasons/${repo.toLowerCase() === "remudero" ? "" : `${repo}/`}pr-${prNumber}/${headSha}.md`;
 }
+
+const pathOf = (r: MirroredReview): string => reviewReasonsPath(r.prNumber, r.headSha, r.prUrl.split("/").at(-3));
 
 /** One criterion as the mirror records it: exactly these four fields. */
 export interface MirroredCriterion {
@@ -172,7 +174,7 @@ export const REVIEW_REASONS_BATCH_HEADS = 100;
 
 /** The head files of the pending reviews, the one with the newest review first, cut into batches of one commit each. */
 function batchesOf(pending: readonly MirroredReview[]): string[][] {
-  const paths = [...new Set(pending.map((r) => reviewReasonsPath(r.prNumber, r.headSha)).reverse())];
+  const paths = [...new Set(pending.map(pathOf).reverse())];
   return Array.from({ length: Math.ceil(paths.length / REVIEW_REASONS_BATCH_HEADS) },
     (_, i) => paths.slice(i * REVIEW_REASONS_BATCH_HEADS, (i + 1) * REVIEW_REASONS_BATCH_HEADS));
 }
@@ -237,7 +239,7 @@ export async function mirrorReviewReasons(ports: ReviewReasonsMirrorPorts): Prom
   if ("off" in destination) return { state: "off", reason: destination.off };
   const reviewsAt = new Map<string, MirroredReview[]>();
   for (const r of mirroredReviewsOf(rows)) {
-    const path = reviewReasonsPath(r.prNumber, r.headSha);
+    const path = pathOf(r);
     reviewsAt.set(path, [...(reviewsAt.get(path) ?? []), r]);
   }
   const landed = new Set<string>();
@@ -245,12 +247,12 @@ export async function mirrorReviewReasons(ports: ReviewReasonsMirrorPorts): Prom
   let commit = "";
   try {
     for (const batch of batchesOf(pending)) {
-      const reviews = pending.filter((r) => batch.includes(reviewReasonsPath(r.prNumber, r.headSha)));
+      const reviews = pending.filter((r) => batch.includes(pathOf(r)));
       commit = await commitHeads(ports, destination, new Map(batch.map((path) => [path, renderHeadRecord(reviewsAt.get(path)!)])), reviews.length);
       const at = ports.clock.iso();
       for (const r of reviews) {
         ports.log({ step: REVIEW_REASONS_MIRRORED_STEP, at, review_key: r.key, pr_number: r.prNumber, head_sha: r.headSha,
-          round: r.round, path: reviewReasonsPath(r.prNumber, r.headSha), commit });
+          round: r.round, path: pathOf(r), commit });
         landed.add(r.key);
       }
       files += batch.length;
@@ -297,16 +299,13 @@ export function ghMirrorApi(gh: GhJsonCall, dir: string = tmpdir()): MirrorApi {
   };
 }
 
-/** The daemon's live mirror ports: the ledger beside `stateDir`, the named private plan destination, `gh`, and the
- *  daemon's own ledger writer. */
-export function liveReviewReasonsMirrorPorts(stateDir: string, w: { gh: GhJsonCall; clock: Clock; log: (step: string, extra: Row) => void }): ReviewReasonsMirrorPorts {
+/** The daemon's live mirror ports: the ledger beside `stateDir`, the private repository of `code` (owner/name), `gh`, and
+ *  the daemon's own ledger writer. */
+export function liveReviewReasonsMirrorPorts(stateDir: string, w: { code?: string; gh: GhJsonCall; clock: Clock; log: (step: string, extra: Row) => void;
+  registry?: EscalationRegistryRead }): ReviewReasonsMirrorPorts {
   return {
     readRows: () => readReviewReasonsRows(stateDir),
-    destination: () => {
-      const named = planDestinationRepository(stateDir);
-      if (named.outcome === "named") return { owner: named.owner, repo: named.repo };
-      return { off: named.outcome === "unreadable" ? named.reason : "no private plan destination is named" };
-    },
+    destination: privateRecordsDestination({ stateDir, code: w.code, reader: "review-reasons", log: w.log, registry: w.registry }),
     api: ghMirrorApi(w.gh),
     log: ({ step, ...rest }) => w.log(String(step), rest),
     clock: w.clock,

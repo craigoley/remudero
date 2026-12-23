@@ -5,12 +5,13 @@
  * that is 4,194 suites and 417 minutes, longer than the round it would replace.
  * W1-T18270: when main changed the write-only ledger step baseline as well, its gate runs on the merged tree first.
  */
-import { rmSync, writeFileSync } from "node:fs";
+import { realpathSync, rmSync, writeFileSync } from "node:fs";
 import { readFile, stat } from "node:fs/promises";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 // @ts-expect-error a plain .mjs script with no declaration file.
 import { DEFAULT_MANIFEST_RELATIVE_PATH, DURATION_STALENESS_FACTOR, loadManifest, weightedDurationMs } from "../../scripts/test-tier-manifest.mjs";
 import { loopAvailableDeadline, systemClock } from "./clock.js";
+import { topLevelTapFailures } from "./base-reproduction.js";
 import { WRITE_ONLY_LEDGER_BASELINE } from "./baseline-self-serve.js";
 import { coverageNarrowSuites, nearestSuites, SCOPED_COVERAGE_SUITE_CEILING } from "./coverage-narrow.js";
 import { acquireDrainLock, DrainLockError, type DrainLockHandle } from "./drain-lock.js";
@@ -30,6 +31,8 @@ export interface MergedHeadJudgement {
   headSha: string;
   mainSha?: string;
   suites?: number;
+  /** W1-T18286: the suites that failed the first run and were run once more, whatever the verdict. */
+  rerunSuites?: string[];
   /** The write-only ledger step gate's answer, when main changed its baseline too. */
   ledgerGate?: "pass" | "refused";
   /** The source files either side changed whose importing suites did not all fit in the run. */
@@ -55,6 +58,8 @@ export function registerMergedTreeTypecheck(typecheck: MergedTreeTypecheck): voi
 }
 
 export interface MergedHeadPorts {
+  /** Told which suites are about to run a second time. */
+  onRerun?: (suites: string[]) => void;
   sandbox?: () => ProofSandboxStatus;
   slot?: (label: string, opts: { costMs: number }) => Promise<TestSlotLease>;
   /** W1-T18348: whether the pull request has merged or closed, read from GitHub. Asked once for each new main head. */
@@ -212,6 +217,16 @@ async function runLedgerGate(wt: string, mainSha: string, ports: MergedHeadPorts
   }
 }
 
+/** The suite files a failed run names. Undefined, so there is no second run, when the run did not reach its end or a
+ *  failure names no suite of the run: what else failed is then unknown. */
+function failedSuites(error: unknown, wt: string, suites: string[]): string[] | undefined {
+  const { code, stdout } = error as { code?: unknown; stdout?: unknown };
+  const tap = String(stdout ?? "");
+  const root = realpathSync(wt);
+  const files = [...new Set(topLevelTapFailures(tap).map((failure) => relative(root, failure.location ?? root)))];
+  return code === 1 && /^# tests \d+$/m.test(tap) && files.length > 0 && files.every((file) => suites.includes(file)) ? files : undefined;
+}
+
 /** One `node --test` in the proof sandbox, stopped when its suites stop ending. Without a sandbox nothing runs: the suites are the pull request's code. */
 async function runSuites(wt: string, suites: string[], ports: MergedHeadPorts, watch: (ended: () => void) => () => void): Promise<string | undefined> {
   const sandbox = (ports.sandbox ?? proofSandboxStatus)();
@@ -227,15 +242,36 @@ async function runSuites(wt: string, suites: string[], ports: MergedHeadPorts, w
   let prEnded = false;
   try {
     if (slot.outcome !== "acquired" || slot.executionAllowed === false) throw new NoAnswer(`no test slot: ${slot.note}`);
-    const argv = [...proofSandboxArgv({ cwd: wt, home }), process.execPath, "--test", "--test-reporter=tap", "--test-reporter-destination=stdout",
-      `--test-reporter=${SUITE_ENDED_REPORTER}`, `--test-reporter-destination=${ended}`, `--test-concurrency=${slot.concurrency}`,
-      "--import", "tsx", "--import", "./test/setup/tmp-hygiene.ts", ...suites];
+    const argvFor = (files: string[], endedFile: string): string[] => [...proofSandboxArgv({ cwd: wt, home }), process.execPath, "--test", "--test-reporter=tap", "--test-reporter-destination=stdout",
+      `--test-reporter=${SUITE_ENDED_REPORTER}`, `--test-reporter-destination=${endedFile}`, `--test-concurrency=${slot.concurrency}`,
+      "--import", "tsx", "--import", "./test/setup/tmp-hygiene.ts", ...files];
+    const argv = argvFor(suites, ended);
     writeFileSync(ended, "");
     progress = stopWithoutProgress(ended, Math.max(manifest.thresholdMs, Math.ceil(Math.max(...costs) * (DURATION_STALENESS_FACTOR as number))), suites.length);
     const running = progress;
     unwatch = watch(() => { prEnded = true; running.stop("the pull request has ended, so its merge needs no check"); });
     const { stdout } = await execFileRouted(sandbox.binary, argv, { cwd: wt, encoding: "utf8", maxBuffer: OUTPUT_CAP_BYTES, stop: progress.signal,
-      env: { ...proofChildEnv(home), ...slot.childEnvironment, TMPDIR: "/tmp", NODE_V8_COVERAGE: "" } });
+      env: { ...proofChildEnv(home), ...slot.childEnvironment, TMPDIR: "/tmp", NODE_V8_COVERAGE: "" } }).catch(async (error: unknown) => {
+      // W1-T18286: the failed suites alone, once more, as CI does before it reports red. The second run's answer is the answer.
+      const first = progress!;
+      const failed = first.stopped() === undefined ? failedSuites(error, wt, suites) : undefined;
+      if (failed === undefined) throw error;
+      first.cancel();
+      ports.onRerun?.(failed);
+      const endedAgain = join(home, "suites-ended-again");
+      writeFileSync(endedAgain, "");
+      const again = stopWithoutProgress(endedAgain, Math.max(manifest.thresholdMs, Math.ceil(Math.max(...failed.map((f) => costs[suites.indexOf(f)]!)) * (DURATION_STALENESS_FACTOR as number))), failed.length);
+      const second = await execFileRouted(sandbox.binary, argvFor(failed, endedAgain), { cwd: wt, encoding: "utf8", maxBuffer: OUTPUT_CAP_BYTES,
+        stop: AbortSignal.any([first.signal, again.signal]), env: { ...proofChildEnv(home), ...slot.childEnvironment, TMPDIR: "/tmp", NODE_V8_COVERAGE: "" } }).finally(() => {
+        again.cancel();
+        const quiet = again.stopped();
+        if (quiet !== undefined) throw new NoAnswer(quiet);
+      });
+      // Node reports a file that ran no test as one passed test with the file's own name.
+      const empty = failed.filter((f) => second.stdout.includes(` - ${f}\n`));
+      if (empty.length > 0) throw new NoAnswer(`the second run ran no test of ${empty.join(", ")}`);
+      return second;
+    });
     const stopped = progress.stopped();
     if (stopped !== undefined) throw new NoAnswer(stopped, prEnded);
     const ran = Number(/^# tests (\d+)$/m.exec(stdout)?.[1] ?? 0);
@@ -258,14 +294,16 @@ async function runSuites(wt: string, suites: string[], ports: MergedHeadPorts, w
 }
 
 /** The merge of `target.headSha` with main's tip, checked in a throwaway worktree of the managed clone. Never throws. */
-export async function checkMergedHead(clone: string, target: MergedHeadTarget, ports: MergedHeadPorts = {}): Promise<MergedHeadJudgement> {
+export async function checkMergedHead(clone: string, target: MergedHeadTarget, given: MergedHeadPorts = {}): Promise<MergedHeadJudgement> {
   const git = planSafetyGitAsync(clone);
   const started = systemClock.now();
   const { headSha } = target;
   let mainSha: string | undefined;
   let wt: string | undefined;
+  let rerunSuites: string[] | undefined;
+  const ports: MergedHeadPorts = { ...given, onRerun: (suites) => { rerunSuites = suites; } };
   const answer = (verdict: MergedHeadJudgement["verdict"], extra: Partial<MergedHeadJudgement> = {}): MergedHeadJudgement =>
-    ({ verdict, headSha, ...(mainSha === undefined ? {} : { mainSha }), ...extra, elapsedMs: systemClock.now() - started });
+    ({ verdict, headSha, ...(mainSha === undefined ? {} : { mainSha }), ...(rerunSuites === undefined ? {} : { rerunSuites }), ...extra, elapsedMs: systemClock.now() - started });
   try {
     const now = await tips(git, target);
     if ("error" in now) throw new NoAnswer(now.error);
@@ -356,7 +394,7 @@ export function outranJudgement(judged: MergedHeadJudgement, moved: MergedHeadMo
 /** What one judgement adds to the arm's own ledger row. */
 export function mergedHeadLedgerFields(j: MergedHeadJudgement): Record<string, unknown> {
   return { verdict: j.verdict, head_sha: j.headSha, ...(j.mainSha ? { main_sha: j.mainSha } : {}), ...(j.suites !== undefined ? { suites: j.suites } : {}),
-    ...(j.ledgerGate ? { ledger_gate: j.ledgerGate } : {}),
+    ...(j.rerunSuites ? { rerun_suites: j.rerunSuites } : {}), ...(j.ledgerGate ? { ledger_gate: j.ledgerGate } : {}),
     ...(j.partlyTested ? { partly_tested: j.partlyTested } : {}), ...(j.reason ? { reason: j.reason } : {}),
     ...(j.elapsedMs !== undefined ? { elapsed_ms: j.elapsedMs } : {}) };
 }

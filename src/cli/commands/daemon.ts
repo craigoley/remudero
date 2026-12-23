@@ -2845,7 +2845,7 @@ export async function daemonCommand(
   }) : undefined;
   // W1-T18063: every instance's daemon answers the log requests that name it, each from its own ledger.
   const answerLogRequests = createLogRequestPass(liveLogRequestPorts({
-    stateDir: join(config.root, "state"), repo: target.repo, primary: target.isSelf,
+    stateDir: join(config.root, "state"), owner: target.owner, repo: target.repo, primary: target.isSelf,
     entry: fileURLToPath(new URL(`../../log-request-child${import.meta.url.endsWith(".ts") ? ".ts" : ".js"}`, import.meta.url)),
     execArgv: runsBundled() ? [...process.execArgv, "--import", import.meta.resolve("tsx")] : undefined,
     gh: (args) => ghJsonAsync(args), clock: systemClock, log,
@@ -3086,6 +3086,7 @@ export async function daemonCommand(
         // W1-T988: the target this daemon already resolved and already ledgers as `daemon.target`'s
         // `repo:` field — the SAME value, never a second resolution that could drift from it.
         targetRepo: target.repo,
+        targetRepository: `${target.owner}/${target.repo}`,
         claimSweepSettled,
         bootPhases,
         registerSignalDrain: (drain) => {
@@ -3597,6 +3598,7 @@ export async function daemonCommand(
           ledgerPath,
           mergedLastDay: () => mergedInLastDayAsync(repoRoot),
           approve: (proposalId) => void fleetRatify.approve(proposalId),
+          approveEach: (proposalIds) => void fleetRatify.approveEach?.(proposalIds),
           escalateReplayStranded: (stranded) => escalateReplayStranded(stranded, { owner: target.owner, repo: target.repo, ledgerPath, runId }),
           handoffInFlight: (proposalId) => fleetRatify.inFlight(proposalId),
           sameFinding: fleetLaneSamenessJudge(config, log),
@@ -4111,6 +4113,7 @@ export function retiringFleetLane(retirement: Pick<DaemonRetirement, "allows">,
       return retirement.allows("fleet_lane_file") ? merged : 0;
     },
     approve: (proposalId: string) => { if (retirement.allows("fleet_lane_file")) deps.approve(proposalId); },
+    ...(deps.approveEach ? { approveEach: (proposalIds: readonly string[]) => { if (retirement.allows("fleet_lane_file")) deps.approveEach!(proposalIds); } } : {}),
   };
 }
 

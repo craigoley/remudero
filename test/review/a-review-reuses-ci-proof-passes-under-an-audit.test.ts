@@ -87,7 +87,7 @@ test("ends", async () => {
     const baseProof = options.grepBase ? await buildBaseProofDirAsync(acceptance, checkout.dir) : undefined;
     if (baseProof?.baseCheckoutDir) t.after(() => rmSync(baseProof.baseCheckoutDir!, { recursive: true, force: true }));
     const recordBaseSha = options.grepBase ? checkout.git("merge-base", "origin/main", "HEAD") : base?.git("rev-parse", "HEAD");
-    const line = gate.resultLine({ format: gate.RESULT_FORMAT, head_sha: headSha, base_sha: recordBaseSha, body_digest: sha(body),
+    const line = gate.resultLine({ format: gate.RESULT_FORMAT, head_sha: headSha, base_sha: recordBaseSha, proof_sandbox: "bwrap", body_digest: sha(body),
       executor_digest: digests.executor_digest, workflow_digest: digests.workflow_digest,
       proofs: proofs.flatMap((p, index) => hosted[index] === undefined ? [] : [{ proof: p, verdict: hosted[index],
         head: hosted[index] === "fail" ? "fail" : "pass", base: hosted[index] === "executed_stale" ? "pass" : options.hostedBase ?? "no-match" }]),
