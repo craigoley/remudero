@@ -171,6 +171,17 @@ export const WORKTREE_SITE_REGISTRY: WorktreeSiteRow[] = [
     },
   },
   {
+    file: "src/lib/plan-pr-emitter.ts",
+    site: "firstParentTaskIdsSync",
+    creates: "the same throwaway DETACHED first-parent worktree, cut by the approve command's sync preflight (W1-T18001)",
+    disposition: {
+      kind: "exempt",
+      because:
+        "the sync form of firstParentTaskIds above, for the same reason: it needs exactly the commit's own parent, never " +
+        "a fresh branch off origin/main.",
+    },
+  },
+  {
     file: "src/lib/sweep.ts",
     site: "rebaseDirtyFleetBranchViaGit",
     creates: "a DETACHED worktree at the PR's own head sha, so that head can be rebased onto origin/main",
