@@ -216,10 +216,7 @@ test("W1-T18484 criterion 5: the filler compiles its own tree once and drops wha
   for (const name of entries(f.store)) utimesSync(join(f.store, name), days(8), days(8));
   const saved = process.env.NODE_V8_COVERAGE;
   process.env.NODE_V8_COVERAGE = join(f.root, "coverage");
-  const second = await f.fill().finally(() => {
-    if (saved === undefined) delete process.env.NODE_V8_COVERAGE;
-    else process.env.NODE_V8_COVERAGE = saved;
-  });
+  const second = await f.fill().finally(() => { process.env.NODE_V8_COVERAGE = saved ?? ""; });
   assert.deepEqual([second.compiled, second.kept, second.dropped], [0, 3, 0], "what main still holds stays, however old, and a filler under coverage makes the same entries");
   writeFileSync(join(f.engine, "src/lib/clock.ts"), `${CLOCK}// newer\n`);
   assert.deepEqual([(await f.fill()).compiled, existsSync(join(f.store, old))], [1, true], "an open pull request may still hold the older file");
