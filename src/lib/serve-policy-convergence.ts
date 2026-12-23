@@ -434,10 +434,10 @@ export function runServePolicyCycle(
     && (deps.serveUnmountedInstances === undefined || unmountedInstances !== undefined);
   const matches = "matches its resource policy, mount plan and image";
   if (driftDetails(drift, mountDrift, imageDrift, counted).length === 0) {
-    // A stopped or paused instance is left as it is.
-    const settled = allRead && deps.stopPresent?.() === false && deps.pausePresent?.() === false;
+    // A stopped or paused instance is left as it is, and a serve that isn't running can match its policy and still be at fault.
+    const settled = allRead && deps.serveHealthy?.() === true && deps.stopPresent?.() === false && deps.pausePresent?.() === false;
     if (settled && opts.dryRun !== true && pagesDue()) {
-      settleFailure(`${SERVE_POLICY_CONTAINER} ${matches}`);
+      settleFailure(`${SERVE_POLICY_CONTAINER} is healthy and ${matches}`);
     }
     return outcome(false, decision.reason);
   }
@@ -494,7 +494,7 @@ function recordedAtMs(path: string): number | undefined {
     const at = Date.parse((JSON.parse(readFileSync(path, "utf8")) as { at?: string }).at ?? "");
     return Number.isFinite(at) ? at : undefined;
   } catch {
-    return undefined;
+    return undefined; // no such record, or an unreadable one: each caller says what that means for it
   }
 }
 

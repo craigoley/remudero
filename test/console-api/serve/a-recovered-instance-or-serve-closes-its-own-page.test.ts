@@ -129,7 +129,7 @@ test("W1-T17725 a converged serve closes its page", (t) => {
   // No drift is left, whoever repaired it.
   const matched = servePass();
   assert.equal(matched.run().replaced, false);
-  assert.match(matched.comments[0]!, /^remudero-serve matches its resource policy, mount plan and image\./);
+  assert.match(matched.comments[0]!, /^remudero-serve is healthy and matches its resource policy, mount plan and image\./);
   assert.deepEqual(settled(matched.rows), [["SERVE-POLICY", "https://github.com/o/r/issues/4494"]]);
   matched.run();
   assert.equal(matched.comments.length, 1, "pages just checked are not read again");
@@ -281,6 +281,8 @@ test("W1-T17725 an unknown reading closes nothing", async (t) => {
     ["image", { serveImageDrift: () => ({ kind: "unknown", reason: "no docker" }) }, [[]]],
     ["paused", { pausePresent: () => true }, [[]]],
     ["stop unknown", { stopPresent: undefined }, [[]]],
+    ["not running", { serveHealthy: () => false }, [[]]],
+    ["health unknown", { serveHealthy: undefined }, [[]]],
   ];
   for (const [name, over, drifts] of unknown) {
     const serve = servePass(over, drifts);
