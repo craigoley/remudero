@@ -31,6 +31,7 @@ import { fileURLToPath } from "node:url";
 import { parse as parseYaml, parseDocument } from "yaml";
 import { assertLiveWriteAllowed } from "./live-write-guard.js";
 import { childEntryArgv } from "./child-entry-argv.js";
+import { machineNoteGatherMs } from "./actions-minutes.js";
 import { systemClock, type Clock } from "./clock.js";
 import { budgetedSpawn, killBudgetLeftovers } from "./in-tree-budget.js";
 import { failedGitAnswer, filedTaskIdAsync, planDestinationPlacesAsync, type FiledIdPlace } from "./filed-task-ids.js";
@@ -988,6 +989,7 @@ export function rawDiffBases(out: string): Map<string, string | null> {
 function* readBranchPending(
   net: LandingNet,
   kind: LandingKind,
+  mainRev = "origin/main",
 ): Generator<LandingAsk, BranchPending | { ok: false; reason: string }, AskReply> {
   let remoteHasBranch: boolean;
   try {
@@ -1008,7 +1010,7 @@ function* readBranchPending(
     // Scope carry-forward to this kind's directory; unfiltered it reverted merged work (PR #1025).
     // Why: docs/forensics/feedback-landing.md#landcontent_scoped_carry_forward.
     const own = rawDiffBases(yield* net.git(
-      ["diff", "--raw", "-z", "--no-abbrev", "--no-renames", `origin/main...${tipSha}`, "--", ...ownedDirs(kind)],
+      ["diff", "--raw", "-z", "--no-abbrev", "--no-renames", `${mainRev}...${tipSha}`, "--", ...ownedDirs(kind)],
     ));
     const tipBlobs = lsTreeBlobs(yield* net.git(["ls-tree", "-r", "-z", tipSha, "--", ...ownedDirs(kind)]));
     return { ok: true, tipSha, own, tipBlobs };
@@ -1025,11 +1027,12 @@ function* stageBranchPending(
   root: string,
   kind: LandingKind,
   pending: BranchPending,
-  env: NodeJS.ProcessEnv,
+  build: { env: NodeJS.ProcessEnv; mainSha: string },
   scratchDir: string,
 ): Generator<LandingAsk, { refused: FeedbackRefusal[]; carry: LandingCarry }, AskReply> {
+  const { env, mainSha } = build;
   const refused: FeedbackRefusal[] = [];
-  const mainBlobs = lsTreeBlobs(yield* net.git(["ls-tree", "-r", "-z", "origin/main", "--", ...ownedDirs(kind)]));
+  const mainBlobs = lsTreeBlobs(yield* net.git(["ls-tree", "-r", "-z", mainSha, "--", ...ownedDirs(kind)]));
   const carry: LandingCarry = { carried: 0, inheritedSkipped: 0 };
   for (const [f, tipBlob] of pending.tipBlobs) {
     if (!pending.own.has(f) && tipBlob !== mainBlobs.get(f)) carry.inheritedSkipped++;
@@ -1453,6 +1456,8 @@ interface DeferredLandingKind {
  * notes within the hour: triage reads the first, and a person reads the second when they look into a failed review.
  */
 export const LANDING_COMPANY_WAIT_MS = 60 * 60_000;
+/** W1-T18368: a daemon that swept within this long takes the queued findings along; it is no wait, so it never grows. */
+const FINDINGS_SWEEP_FRESH_MS = 60 * 60_000;
 
 /**
  * When this pending file began to wait, or undefined when it may not wait: anything that is not a review's findings,
@@ -1477,8 +1482,8 @@ function waitingSince(rel: string, abs: string): number | undefined {
   }
 }
 
-/** W1-T18368: set while every pending file may wait and none has waited the bound; otherwise all of them land together. */
-function companyWait(pending: ReadonlyArray<[string, string]>, now: number): { count: number; oldestMs: number } | undefined {
+/** W1-T18368: set while every pending file may wait and none has waited `waitMs`; otherwise all of them land together. */
+function companyWait(pending: ReadonlyArray<[string, string]>, now: number, waitMs: number): { count: number; oldestMs: number } | undefined {
   let oldestMs = 0;
   for (const [rel, abs] of pending) {
     let since: number | undefined;
@@ -1487,7 +1492,7 @@ function companyWait(pending: ReadonlyArray<[string, string]>, now: number): { c
     } catch {
       return undefined; // a file that can't be read is never held here; the landing below names what is wrong with it
     }
-    if (since === undefined || now - since >= LANDING_COMPANY_WAIT_MS) return undefined;
+    if (since === undefined || now - since >= waitMs) return undefined;
     oldestMs = Math.max(oldestMs, now - since);
   }
   return pending.length === 0 ? undefined : { count: pending.length, oldestMs };
@@ -1536,14 +1541,19 @@ function* landPendingSteps(root: string, landing: LandingKind | DeferredLandingK
         ...(yield* listDirtyRelFiles(root, kind.ownedDir, net)).map((rel): [string, string] => [rel, join(root, rel)]),
         ...queuedFeedbackSources(queueRoot, opts.queueScope),
       ];
-      waitingForCompany = companyWait(pending, opts.companyClock.now());
+      const now = opts.companyClock.now();
+      // W1-T18358: longer while the month's Actions minutes are on course to run over what is included.
+      const waitMs = opts.stateRoot === undefined ? LANDING_COMPANY_WAIT_MS : machineNoteGatherMs(join(opts.stateRoot, "state"), LANDING_COMPANY_WAIT_MS, now);
+      waitingForCompany = companyWait(pending, now, waitMs);
       if (waitingForCompany) return withAcknowledgement({ landed: false, files: [] });
     }
 
     // W1-T3561: new blobs stage, identical blobs skip; changed feedback records use the shared
     // §7B merge predicate and report backward-copy refusals. Other paths retain byte inequality.
     type LocalScan = { files: string[]; sources: Map<string, string>; contents: Map<string, string>; refused: FeedbackRefusal[] };
-    const scanLocalUnlanded = function* (env?: NodeJS.ProcessEnv): Generator<LandingAsk, LocalScan, AskReply> {
+    const scanLocalUnlanded = function* (build?: { env: NodeJS.ProcessEnv; mainSha: string }): Generator<LandingAsk, LocalScan, AskReply> {
+      const env = build?.env;
+      const mainRev = build?.mainSha ?? "origin/main";
       const files: string[] = [];
       const sources = new Map<string, string>();
       const contents = new Map<string, string>();
@@ -1556,15 +1566,15 @@ function* landPendingSteps(root: string, landing: LandingKind | DeferredLandingK
         const gateRefusal = destinationGateRefusal(opts, rel, readFileSync(abs, "utf8"));
         if (gateRefusal) { refused.push(gateRefusal); continue; }
         const localSha = (yield* net.git(["hash-object", abs])).trim();
-        let mainSha: string | null = null;
+        let mainBlob: string | null = null;
         if (env) {
-          try { mainSha = (yield* net.git(["rev-parse", `origin/main:${rel}`])).trim(); }
+          try { mainBlob = (yield* net.git(["rev-parse", `${mainRev}:${rel}`])).trim(); }
           catch { /* Still pending: absence on main is not absence from the landing index. */ }
-          if (mainSha === localSha) continue;
+          if (mainBlob === localSha) continue;
         }
         let remoteSha: string | null;
         try {
-          remoteSha = (yield* net.git(["rev-parse", env ? `:${rel}` : `origin/main:${rel}`], env ? { env } : undefined)).trim();
+          remoteSha = (yield* net.git(["rev-parse", env ? `:${rel}` : `${mainRev}:${rel}`], env ? { env } : undefined)).trim();
         } catch {
           remoteSha = null; // not on origin/main at all yet
         }
@@ -1579,12 +1589,12 @@ function* landPendingSteps(root: string, landing: LandingKind | DeferredLandingK
           }
           continue;
         }
-        if (env && remoteSha !== null && remoteSha !== mainSha && isFeedbackRecordPath(kind, rel)) {
-          if (!(yield* hasFeedbackLineage(net, remoteSha))) remoteSha = mainSha;
+        if (env && remoteSha !== null && remoteSha !== mainBlob && isFeedbackRecordPath(kind, rel)) {
+          if (!(yield* hasFeedbackLineage(net, remoteSha))) remoteSha = mainBlob;
         }
         if (remoteSha !== null && isFeedbackRecordPath(kind, rel)) {
           // Main can move between the acknowledgement above and a rebuild of this tree.
-          const moved = mainSha === null ? undefined : yield* movedSinceDecided(net, rel, abs);
+          const moved = mainBlob === null ? undefined : yield* movedSinceDecided(net, rel, abs, mainRev);
           if (moved !== undefined) { refused.push({ path: rel, reason: moved }); continue; }
           const decision = yield* decideFeedbackStage(net, remoteSha, readFileSync(abs, "utf8"));
           if (decision.kind === "refuse") {
@@ -1606,13 +1616,14 @@ function* landPendingSteps(root: string, landing: LandingKind | DeferredLandingK
     const env = { ...process.env, GIT_INDEX_FILE: join(scratchDir, "index") };
 
     // W1-T3560: union fresh main, other owners' pending branch records, then this root's disk.
-    // Re-read main on every build so a lost-lease retry sees both main and branch movement.
+    // Re-read main on every build so a lost-lease retry sees both main and branch movement. Inside one build every read of
+    // main names `mainSha`: a fetch moves origin/main at any time, and the commit's tree must match its parent (W1-T18261).
     const buildTree = function* (mainSha: string): Generator<LandingAsk, LandingTreeBuild, AskReply> {
-      const pending = yield* readBranchPending(net, kind);
+      const pending = yield* readBranchPending(net, kind, mainSha);
       if (!pending.ok) throw new Error(pending.reason);
-      yield* net.git(["read-tree", "origin/main"], { env });
-      const carried = pending.tipSha ? yield* stageBranchPending(net, root, kind, pending, env, scratchDir as string) : undefined;
-      const { files: unlanded, sources, contents, refused } = yield* scanLocalUnlanded(env);
+      yield* net.git(["read-tree", mainSha], { env });
+      const carried = pending.tipSha ? yield* stageBranchPending(net, root, kind, pending, { env, mainSha }, scratchDir as string) : undefined;
+      const { files: unlanded, sources, contents, refused } = yield* scanLocalUnlanded({ env, mainSha });
       refused.push(...(carried?.refused ?? []));
       for (const rel of unlanded) {
         let source = sources.get(rel) as string;
@@ -1820,7 +1831,7 @@ function queueReviewFindings(stateDir: string, relPath: string, content: string,
   if (!REVIEW_FINDINGS_FILE.test(relPath)) return false;
   const abs = join(feedbackPendingRoot(stateRoot), relPath);
   try {
-    if (!(clock.now() - Date.parse(readFileSync(findingsSweepMark(stateRoot), "utf8")) < LANDING_COMPANY_WAIT_MS)) return false;
+    if (!(clock.now() - Date.parse(readFileSync(findingsSweepMark(stateRoot), "utf8")) < FINDINGS_SWEEP_FRESH_MS)) return false;
     writeAtomic(abs, content);
     return true;
   } catch {
@@ -2004,13 +2015,12 @@ function* landContentSteps(
     const pendingCheck = join(scratchDir, "pending-status");
 
     const buildTree = function* (mainSha: string): Generator<LandingAsk, LandingTreeBuild, AskReply> {
-      const pending = yield* readBranchPending(net, kind);
+      const pending = yield* readBranchPending(net, kind, mainSha);
       if (!pending.ok) throw new Error(pending.reason);
-      const mainRef = editPaths.size > 0 ? mainSha : "origin/main";
 
       // Always start from fresh origin/main, never a possibly-stale pending branch — unrelated
       // content landed on main since must not be silently reverted by this force-push.
-      yield* net.git(["read-tree", mainRef], { env });
+      yield* net.git(["read-tree", mainSha], { env });
 
       // W1-T191/W1-T3560: carry earlier unmerged calls forward; content-only writes have no disk retry.
       if (kind.family === "plan-reconcile" && editPaths.size > 0) {
@@ -2032,7 +2042,7 @@ function* landContentSteps(
           pending.tipBlobs.delete(path);
         }
       }
-      const carried = pending.tipSha ? yield* stageBranchPending(net, root, kind, pending, env, scratchDir as string) : undefined;
+      const carried = pending.tipSha ? yield* stageBranchPending(net, root, kind, pending, { env, mainSha }, scratchDir as string) : undefined;
 
       const unlanded: string[] = [];
       // W1-T3561: status writes obey the disk scanner's §7B monotonic predicate, not blob identity.
@@ -2059,7 +2069,7 @@ function* landContentSteps(
         writeFileSync(tmpFile, content);
         let blobSha = (yield* net.git(["hash-object", "-w", tmpFile], { env })).trim();
         let mainBlob: string | null;
-        try { mainBlob = (yield* net.git(["rev-parse", `${mainRef}:${relPath}`])).trim(); }
+        try { mainBlob = (yield* net.git(["rev-parse", `${mainSha}:${relPath}`])).trim(); }
         catch { /* Preserve pending staging when main is unreadable; publication evidence is rechecked separately. */ mainBlob = null; }
         let remoteSha: string | null;
         try {
@@ -2493,10 +2503,10 @@ function queuedFeedbackBasis(abs: string): string | undefined {
 }
 
 /** W1-T17973: why a queued record may not land: main's copy is neither the version it was decided from nor the record itself. */
-function* movedSinceDecided(net: LandingNet, rel: string, abs: string): Generator<LandingAsk, string | undefined, AskReply> {
+function* movedSinceDecided(net: LandingNet, rel: string, abs: string, mainRev = "origin/main"): Generator<LandingAsk, string | undefined, AskReply> {
   const basis = queuedFeedbackBasis(abs);
   if (basis === undefined) return undefined;
-  const onMain = feedbackRecordDigest(yield* net.git(["show", `origin/main:${rel}`]));
+  const onMain = feedbackRecordDigest(yield* net.git(["show", `${mainRev}:${rel}`]));
   return onMain === basis || onMain === feedbackRecordDigest(readFileSync(abs, "utf8")) ? undefined
     : "the record on main changed after this result was decided, so the saved result does not land";
 }
