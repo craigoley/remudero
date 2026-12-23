@@ -211,9 +211,11 @@ const RELEVANT_STEPS = ["panel.proposal_reframe_requested", "panel.proposal_decl
 /** BACKSTOP: never label a capped source complete. W1-T13202: the 2026-10-17 bounds (2 MiB, 2,048 proposals) were sized
  *  for a 1.35-MB/1400-proposal registry; on 2026-11-16 the host's was 2,448,321 bytes and ~2,343 proposals, so every pass
  *  failed before judging anything. The registry grows with normal use (archiving does not shrink it), so the bounds carry
- *  roughly 3x headroom and {@link INBOX_GARDENER_NEAR_BOUND_RATIO} warns in the ledger long before the next refusal. */
+ *  roughly 3x headroom and {@link INBOX_GARDENER_NEAR_BOUND_RATIO} warns in the ledger long before the next refusal.
+ *  W1-T18524: no bound counts asks or adds up their rows. From 2026-12-20 09:27Z to 2026-12-23 the rows of 3,995 asks came
+ *  to 545,452 bytes, past a 512 KiB sum, so every pass was refused and the asks that made the sum too large stayed open. */
 export const INBOX_GARDENER_SOURCE_LIMITS = { registryBytes: 8 * 1024 * 1024, threadBytes: 4 * 1024 * 1024, creditOverrideBytes: 64 * 1024,
-  proposals: 8192, relevantRows: 4096, relevantBytes: 512 * 1024, rowBytes: 16 * 1024 } as const;
+  rowBytes: 16 * 1024 } as const;
 /** PRIMARY CONTROL: W1-T13202: a bounded source at or past this share of its bound gets one ledger warning per UTC day,
  *  so the bound is raised from evidence before {@link INBOX_GARDENER_SOURCE_LIMITS} (the BACKSTOP) refuses a pass. */
 export const INBOX_GARDENER_NEAR_BOUND_RATIO = 0.75;
@@ -288,18 +290,12 @@ export function readInboxGardenerLedger(stateDir: string, scope: InboxGardenerSc
     let unfinishedTail = false;
     try { const size = fs.fstatSync(live).size; if (size) { const last = Buffer.alloc(1); fs.readSync(live, last, 0, 1, size - 1); unfinishedTail = last[0] !== 10; } }
     finally { fs.closeSync(live); }
-    let incomplete = !!(unfinishedTail || tick.pending || tick.unread.length || tick.torn || quarantined || db.meta("inbox-source-fault"));
-    const rows: Array<Record<string, any>> = []; let bytes = 0;
-    // Each indexed slot has one latest row per relevant step, independent of lifetime ledger size.
-    for (const id of proposalIds.slice(0, INBOX_GARDENER_SOURCE_LIMITS.proposals)) {
-      for (const row of db.prepare("SELECT body FROM inbox_gardener_latest WHERE proposal=? ORDER BY slot").all(id)) {
-        bytes += Buffer.byteLength(String(row.body));
-        if (rows.length >= INBOX_GARDENER_SOURCE_LIMITS.relevantRows || bytes > INBOX_GARDENER_SOURCE_LIMITS.relevantBytes) { incomplete = true; break; }
-        rows.push(JSON.parse(String(row.body)) as Record<string, any>);
-      }
-      if (incomplete && bytes > INBOX_GARDENER_SOURCE_LIMITS.relevantBytes || rows.length >= INBOX_GARDENER_SOURCE_LIMITS.relevantRows) break;
-    }
-    if (proposalIds.length > INBOX_GARDENER_SOURCE_LIMITS.proposals) incomplete = true;
+    const incomplete = !!(unfinishedTail || tick.pending || tick.unread.length || tick.torn || quarantined || db.meta("inbox-source-fault"));
+    const rows: Array<Record<string, any>> = [];
+    // One indexed read per ask. An ask has at most one row per relevant step, each within rowBytes, so a read stays small
+    // however many asks there are and however old the ledger is, and no total decides whether the source is complete.
+    const askRows = db.prepare("SELECT body FROM inbox_gardener_latest WHERE proposal=? ORDER BY slot");
+    for (const id of proposalIds) for (const row of askRows.all(id)) rows.push(JSON.parse(String(row.body)) as Record<string, any>);
     return { state: incomplete ? "partial" as const : "observed" as const, rows };
   } finally { if (acquired.ok) releaseLease(db, acquired.lease); db.close(); }
 }
@@ -324,7 +320,6 @@ export function defaultInboxGardenerPorts(options: { stateDir: string; scope: In
     const registryText = readInboxGardenerFile(join(options.stateDir, "inbox-proposals.json"), INBOX_GARDENER_SOURCE_LIMITS.registryBytes);
     const snapshot = readPersistedInbox(options.stateDir), raw = parseProposalRegistryResult(registryText);
     const proposals = raw.kind === "ok" ? raw.proposals : [];
-    if (proposals.length > INBOX_GARDENER_SOURCE_LIMITS.proposals) throw new Error("Inbox proposal population exceeds verification bound");
     plan = loadPlan(options.planPath);
     const threadText = optionalBoundedFile(threadPath, INBOX_GARDENER_SOURCE_LIMITS.threadBytes) ?? "";
     const threads = parseAllThreads(threadText, threadPath);
@@ -332,7 +327,6 @@ export function defaultInboxGardenerPorts(options: { stateDir: string; scope: In
     // the one-descriptor reads close.
     warnInboxGardenerNearBound(options.stateDir, clock, [
       { source: "registry-bytes", size: Buffer.byteLength(registryText), bound: INBOX_GARDENER_SOURCE_LIMITS.registryBytes },
-      { source: "registry-proposals", size: proposals.length, bound: INBOX_GARDENER_SOURCE_LIMITS.proposals },
       { source: "thread-bytes", size: Buffer.byteLength(threadText), bound: INBOX_GARDENER_SOURCE_LIMITS.threadBytes },
     ]);
     const ledger = readInboxGardenerLedger(options.stateDir, options.scope, proposals.map(p => p.id));
