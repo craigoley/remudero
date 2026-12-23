@@ -221,7 +221,7 @@ test("W1-T11459 criterion 2: teardown finishes before its hold is released or it
   } finally { finish(); await new Promise<void>(resolve => setImmediate(resolve)); reclaim.releaseReviewWorktree(root); rmSync(root, { recursive: true, force: true }); }
 });
 
-test("W1-T11459 criterion 2: the daemon ticker waits for a stranded sweep before its light pass", async () => {
+test("W1-T11459 criterion 2: the daemon ticker runs a stranded sweep beside its light pass, one at a time", async () => {
   const plan = loadPlanFromYaml("- id: A\n  title: fixture\n  repo: remudero\n  type: implement\n  status: queued\n", "fixture");
   const events: string[] = [];
   let finishRun!: () => void;
@@ -233,12 +233,13 @@ test("W1-T11459 criterion 2: the daemon ticker waits for a stranded sweep before
     runOne: async () => { await runGate; const completed: task.RunResult = { taskId: "A", runId: "A-run", merged: true, verdict: "merged", costUsd: 0 }; return completed; },
     sleep: async ms => { await delay(ms); },
     sweepStrandedReviewWorktrees: async () => { events.push("start"); await delay(10); events.push("removed"); },
-    sweepLight: async () => { events.push("light"); finishRun(); },
+    sweepLight: async () => { events.push("light"); if (events.includes("removed")) finishRun(); },
   }, { max: 1, pollIntervalMs: 1, headroomEnabled: false });
   assert.deepEqual(result.attempted, ["A"]);
   assert.ok(events.includes("light"), "positive control: the real in-flight ticker ran");
-  assert.ok(events.includes("removed"), "the awaited sweep must finish before the caller resumes");
-  assert.ok(events.indexOf("removed") < events.indexOf("light"), JSON.stringify(events));
+  // W1-T18104: the tick used to wait for this sweep, so a slow one silenced the heartbeat and the light pass.
+  assert.ok(events.indexOf("light") < events.indexOf("removed"), `the light pass ran beside the sweep: ${JSON.stringify(events)}`);
+  assert.deepEqual(events.filter(event => event !== "light").slice(0, 3), ["start", "removed", "start"], "no second sweep starts while one runs");
 });
 
 test("W1-T11459 criterion 2: a plan round awaits materialization and removal before releasing its claim", async () => {
@@ -362,7 +363,9 @@ test("W1-T11459 criterion 2: command review reuse awaits readiness and teardown 
         mkdirSync(tree); writeFileSync(join(tree, "ready"), "ready"); reclaim.holdReviewWorktree(tree);
         ready({ worktreePath: tree }); await baseRemovalStarted; await delay(0);
         assert.equal(returned, false, "the caller waits for base teardown");
-        assert.deepEqual(shim.calls(), [`pr diff ${url}`], "positive control: the real default diff child reached only this private shim");
+        // W1-T17997: the re-check reads the head's status first, to claim the head; here that read is refused and it goes on.
+        assert.deepEqual(shim.calls(), [`api repos/fixture/loop/commits/${head}/status`, `pr diff ${url}`],
+          "positive control: the real default status and diff children reached only this private shim");
         assert.equal(events.includes("removing"), false, "head teardown must await base removal");
         assert.equal(reclaim.reviewWorktreeIsHeld(tree), true, "head ownership survives awaited base cleanup");
         finishBase(); await removalStarted;

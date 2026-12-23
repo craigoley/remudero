@@ -9,7 +9,7 @@ import { retryPollRead } from "../../lib/poll-read-retry.js";
 import { captureSelectedRegistryIntent, qualifySelectedRegistryIntent, selectedRegistryObserverFromIntent, withSelectedRegistryContext,
   copySelectedRegistryIntent, observeSelectedRegistry, selectedRegistryObserverInContext, hasQualifiedSelectedRegistryRunContext,
   type SelectedRegistryIntent } from "../../lib/selected-registry-consumers.js";
-import { recyclePauseDetail } from "../../lib/recycle-yield.js";
+import { recyclePauseDetail, recycleYieldSignal } from "../../lib/recycle-yield.js";
 import { execFileSync, type SpawnSyncOptionsWithStringEncoding, type SpawnSyncReturns } from "node:child_process";
 import { rm as rmAsync } from "node:fs/promises";
 import { RUN_AGENT_WAIT_HEAP_STEP, type AgentWaitHeap } from "../../lib/agent-wait-heap.js";
@@ -43,6 +43,7 @@ import { readPreopenGateRows } from "../../lib/preopen-gate-health.js";
 import { renderDiagnosePrompt, renderFixPrompt, renderImplementPrompt, renderImplementPromptWithParts, renderPrerequisiteOutcomeBlock, renderReconPrompt, scopeGuardOutOfScopeFiles, withPrerequisiteOutcomes, withProviderRuleHeadlines, type PriorPartialWork } from "../../lib/prompt-render.js";
 import { prepareGithubEvidenceBlock } from "../../lib/github-evidence.js";
 import { prepareLedgerEvidenceBlock } from "../../lib/ledger-evidence.js";
+import { markRunEnded } from "../../lib/run-child-contract.js";
 import type { RunResult } from "../../lib/run-result.js";
 import { dropTierRowsBeforePush, prePushGateRefusal } from "../../lib/pre-push-refusal.js";
 import { routeSpecialists, taskMetadataFromPrinciples } from "../../lib/specialist-panel.js";
@@ -53,7 +54,7 @@ import { sweepStaleTempDirsAsync, type TempSweepOpts, type TempSweepSummary } fr
 import { IMAGE_BUILD_SHA_PATH } from "../../lib/deployer.js";
 import { bakedClosureCatalogDetails, bakedClosureCatalogFiles } from "../../lib/baked-closure-catalog.js";
 import { createSelectedModeQualification, observeSelectedMode, instanceMode, readInstanceRegistryText } from "../../lib/instance-mode.js";
-import { instanceRegistryRuntimePresent, selectedInstanceRegistryEnvPath, withInstanceRegistryRuntime } from "../../lib/instance-registry-selection.js";
+import { InstanceRegistryRuntimeError, instanceRegistryRuntimePresent, selectedInstanceRegistryEnvPath, withInstanceRegistryRuntime } from "../../lib/instance-registry-selection.js";
 import type { RegistryFileIO } from "../../lib/instance-registry-selection.js";
 import { resolveInstallRoot } from "../../lib/install-root.js";
 import { escalate, escalateAsync, ghIssueGateway, ghIssueGatewayAsync, tryEscalate, type Escalation, type EscalationJudgeVerdict, type AsyncIssueGateway, type IssueGateway } from "../../lib/escalate.js";
@@ -79,6 +80,7 @@ import { benchmarkNonDispatchSpawn, callerOwnsBenchmarkReceipt, type BenchmarkSt
 import { type RepairReceiptContext } from "../../lib/repair-cost-evidence.js";
 import { type CiRemedyExecution } from "../../lib/ci-remedy-execution.js";
 import { upsertFixRoundComment, type FixRoundCommentWriter } from "../../lib/fix-round-comment.js";
+import { runTrialBuildPair, trialBuildDispatcher, trialBuildSettings } from "../../lib/model-trial-builds.js";
 import { PAIRED_ATTEMPT_MAX_BUDGET_USD, PAIRED_CLI_REFUSAL, runPairedTrial, sealedPairedAttemptDispatcher, type PairedTrialInput } from "../../lib/paired-trial.js";
 import { runProspectiveAaPair } from "../../lib/benchmark-aa-prospective.js";
 import { parseSelfForecast, SELF_FORECAST_REPORT_CONTRACT } from "../../lib/self-forecast.js";
@@ -102,6 +104,8 @@ import { runShadowJudge, SHADOW_JUDGE_MAX_BUDGET_USD } from "../../lib/shadow-ju
 import { loadInjectableSkills, observeSkillSelection, renderSkillsPart, SKILL_WITHHOLDING_SHARE, skillsInjectedEvent, skillWithheldUnderRetirement, stagedSkillRetirements, type ObservedSkillSelection } from "../../lib/skill-workshop.js";
 import { SKILL_ARM_EPOCH, TASK_ARM_UNIT, taskArmWithheld } from "../../lib/task-arm.js";
 import { ContainmentError, probeContainment, type ProbeExecutor } from "../../lib/containment.js";
+import { createProviderProofGate, pinnedProbeConfig, type ProviderProofGate } from "../../lib/provider-proof.js";
+import type { WorkerProviderId } from "../../lib/config-schema.js";
 import { ProviderCapacityBlockedError, assertOpenWeightToolBoundary } from "../../lib/worker-provider.js";
 import { IsolationError, probeIsolation, type ProbeExecutor as IsolationProbeExecutor } from "../../lib/isolation.js";
 import { DEFAULT_KNOWLEDGE_BUDGET_CHARS, LEARNING_PROPENSITY_DRAWS, parseRuleBodyPointer, parseRuleHeadlines, projectLearningsHome, recordingSelectLearnings, renderHeadlineOnlyIndex, retrieveRuleBodyOrDegrade } from "../../lib/learnings.js";
@@ -116,9 +120,10 @@ import { recordHeadProviderAfterPush, type HeadReflogEntry } from "../../lib/rev
 import { decideDispatchClaim, releaseDispatchClaimAsync, gitClaimRunnerAsync, dispatchClaimRef, pidIsPresent, readNamespaceBootMs, reclaimSilentDispatchClaim, holdDispatchClaim, type DispatchClaimReserverAsync } from "../../lib/dispatch-claim.js";
 import { validateWorkerSettingsFile } from "../../lib/settings.js";
 import { classifyGhFailure, ghGateway, ghRequiredStatusCheckContexts, projectPlan, readLedgerLines, type GitHub, type GhFailureReason, preferImplementingPr, type PrRef, type BatchedPr, type StatusProjection, persistVerifiedCredit, type ThrownRunVerdictStage, type RefusedRunVerdictStage } from "../../lib/status.js";
+import { DEFAULT_SWEEP_POLICY } from "../../lib/sweep.js";
 import { dedupeRollupByLatestAttempt, buildFixProgressInput, terminalStateReason, type ActionableGateFailure, type CiFailure, type FixDispatchSnapshot, type FixSuperseded, type LiveStateResult, type MergeConflictEvidence, type OpenPrView, type RollupCheckEntry, type ProofDiscriminationEvidence, type RedBaseRefreshFacts, type SweepDeps, type RegistrationChange, trackRepairLadder, type FixRoundBranchClaim } from "../../lib/sweep.js";
 import { classifyNoPrShape } from "../../lib/fix-rung-classify.js";
-import { DEFAULT_PRUNE_GRACE_MS, JUDGE_SHADOW_TRIAL_ID, appendQuestion, ghJson, parseDecisionRequest, parseLearningsUsed, parseSkillsUsed, parseWorkerPapercuts, parseQuestion, parseReconReport, parseReport, pruneStaleRuns, reapStaleWorktrees, removeRunLock, renderWorkerSettings, resolveGenericRouteToolBound, harnessOwnsGitFor, IMPLEMENT_CASH_TOOLS, IMPLEMENT_CLAUDE_TOOLS, WORKER_RULE_TOOL_NAME, implementToolBound, resolveDispatchLaneToolBound, cashDivertSpawnFields, cashFallbackRefusal, runAdhocLaneReapRung, spawnWorker, cacheTokenLedgerFields, capStderrExcerpt, STDERR_EXCERPT_CAP, noPrReportExcerpt, withoutPapercutDeclarations, listRegisteredWorktrees, readRunLock, workerLedgerFields, workerTranscript, resolveCommitAssignment, linkWorktreeNodeModules, reprovisionWorktreeDependencies, worktreeAdd, worktreeAddAsync, worktreeLockIsPidAlive, worktreeRemove, worktreesDir, writeRunLock, runLockRecord, WorktreeBaseStaleError, WorktreeNodeModulesRefusedError, detectWorktreeBaseUncheckableStreak, WORKTREE_BASE_UNCHECKABLE_STREAK_BOUND, type RunLockInfo, type WorkerRulePullMeta, type SpawnWorkerArgs, type RegisteredWorktree, type WorkerResult, type WorktreeReapSummary, WorkerStateTracker, DEFAULT_WORKER_QUIET_FLOOR_MS, type WorkerState, type WorkerStreamObserver, type WorkerStreamEvent, type WorkerSelectionAssignment, WorkerAbandonedError, deliverOperatorAnswerToRunningWorker, workerContinuation, renderTaskInputAnswer, taskInputAnswerWithLedger } from "../../lib/worker.js";
+import { readClaudeProviderCapacity, DEFAULT_PRUNE_GRACE_MS, JUDGE_SHADOW_TRIAL_ID, appendQuestion, ghJson, parseDecisionRequest, parseLearningsUsed, parseSkillsUsed, parseWorkerPapercuts, parseQuestion, parseReconReport, parseReport, pruneStaleRuns, reapStaleWorktrees, removeRunLock, renderWorkerSettings, resolveGenericRouteToolBound, harnessOwnsGitFor, IMPLEMENT_CASH_TOOLS, IMPLEMENT_CLAUDE_TOOLS, WORKER_RULE_TOOL_NAME, implementToolBound, resolveDispatchLaneToolBound, cashDivertSpawnFields, cashFallbackRefusal, runAdhocLaneReapRung, spawnWorker, cacheTokenLedgerFields, capStderrExcerpt, STDERR_EXCERPT_CAP, noPrReportExcerpt, withoutPapercutDeclarations, listRegisteredWorktrees, readRunLock, workerLedgerFields, workerTranscript, resolveCommitAssignment, linkWorktreeNodeModules, reprovisionWorktreeDependencies, worktreeAdd, worktreeAddAsync, worktreeLockIsPidAlive, worktreeRemove, worktreesDir, writeRunLock, runLockRecord, WorktreeBaseStaleError, WorktreeNodeModulesRefusedError, detectWorktreeBaseUncheckableStreak, WORKTREE_BASE_UNCHECKABLE_STREAK_BOUND, type RunLockInfo, type WorkerRulePullMeta, type SpawnWorkerArgs, type RegisteredWorktree, type WorkerResult, type WorktreeReapSummary, WorkerStateTracker, DEFAULT_WORKER_QUIET_FLOOR_MS, type WorkerState, type WorkerStreamObserver, type WorkerStreamEvent, type WorkerSelectionAssignment, WorkerAbandonedError, deliverOperatorAnswerToRunningWorker, workerContinuation, renderTaskInputAnswer, taskInputAnswerWithLedger } from "../../lib/worker.js";
 import { QuietRoundEndedError, createQuietBoundHistory, guardSpawnWithQuietWatchdog, productionQuietWorkerJudge, quietHistoryOptions, runQuietWorkerWatchdog, type QuietBoundHistory, type QuietWorkerJudge } from "../../lib/quiet-worker-watchdog.js";
 import { isCodexWorkerOutputLimitError } from "../../lib/worker-provider.js";
 import { type AddedTestAliasRewrite, type TestAliasRewriter } from "../../lib/added-test-alias-rewrite.js";
@@ -756,7 +761,7 @@ export interface PollDeps {
   sleep?: (ms: number) => Promise<void>;
   /** W1-T3584: read the target's required contexts once per wait via {@link ghRequiredStatusCheckContexts}.
    * Unreadable or absent protection leaves `ciGateFromRollup` on its fail-closed fallback. */
-  requiredContexts?: (owner: string, repo: string) => string[] | undefined;
+  requiredContexts?: (owner: string, repo: string) => string[] | undefined | Promise<string[] | undefined>;
   externalWaitFreshness?: ExternalWaitFreshness;
   externalWaitRecycle?: () => string | undefined;
   /**
@@ -1036,7 +1041,7 @@ export interface RunTaskBodyOptions extends ProbeAdmissionOptions {
   /** W1-T7096: set only by the drain and the CLI — the fix rung then asks the production judge. */
   productionProgressJudge?: boolean;
   /** Test seam for the pre-open fast gate; production runs `runPreopenGate`, an injected spawn skips it. */
-  preopenGate?: (worktreePath: string) => Promise<PreopenGateResult>;
+  preopenGate?: (worktreePath: string, signal?: AbortSignal) => Promise<PreopenGateResult>;
   /** W1-T15527 test seam for the pre-open reviewer self-check; production uses the host's review-lane spawn. */
   implementSelfCheck?: (args: FixSelfCheckRunArgs) => Promise<FixSelfCheckRunResult>;
   instanceRegistryTextImpl?: (repoRoot: string) => string | undefined;
@@ -1085,6 +1090,8 @@ export interface RunTaskContext {
    * is built in runTask, so a scalar in either scope would silently describe different runs.
    */
   cashContainmentState?: { contained: boolean };
+  /** Which providers this run has proven; shared by the preflight and the ONE dispatch spawn wrapper. */
+  providerProof?: ProviderProofGate;
   /** One shared proof function for both preflights and the spawn wrapper of this run. */
   cashContainmentBoundary?: typeof assertOpenWeightToolBoundary;
   config: Config;
@@ -3291,6 +3298,7 @@ function endThrownRun(
     cause: runErrorCause(err),
     cost_usd: costUsd,
   }));
+  markRunEnded(err);
 }
 
 async function deferOpenToSiblingPr(
@@ -4455,7 +4463,12 @@ export async function runTask(
 ): Promise<RunResult> {
   opts = { ...opts };
   if (selectedInstanceRegistryEnvPath() !== undefined && !instanceRegistryRuntimePresent()) {
-    return withInstanceRegistryRuntime(() => runTask(taskId, opts, host));
+    return withInstanceRegistryRuntime(() => runTask(taskId, opts, host)).catch((err: unknown) => {
+      // W1-T18038: a registry read that ran out of time ends this run before it starts. Any other refusal of the registry
+      // holds for every run, so it stays the daemon's failure.
+      if (err instanceof InstanceRegistryRuntimeError && err.details?.reason === "timeout") markRunEnded(err);
+      throw err;
+    });
   }
   const execute = async (): Promise<RunResult> => {
   const {
@@ -4526,6 +4539,7 @@ export async function runTask(
    * test/ledger-rotation.test.ts checks which steps require retention.
    */
   const cashContainmentState = { contained: false };
+  const providerProof = createProviderProofGate();
   const cashContainmentBoundary = opts.cashContainmentBoundary ?? assertOpenWeightToolBoundary;
   // A wait allocates almost nothing, so no GC would take the setup garbage before the kernel swapped it (agent-wait-heap.ts).
   const observeAgentWait = (): void => {
@@ -4554,8 +4568,10 @@ export async function runTask(
       enabled: !opts.spawn, taskId, runId, ledgerPath, fallbackBoundMs: workerStallFallbackMs, spawnArgs: effectiveSpawnArgs, task, log,
       provider: () => selectionAssignment?.selected.provider, recyclePending: opts.externalWaitRecycle ?? (() => recyclePauseDetail(config.root)),
     });
-    return recordBenchmarkWorkerAttempt(() => watchedSpawn({
+    return recordBenchmarkWorkerAttempt(() => providerProof.launch(() => watchedSpawn({
       ...effectiveSpawnArgs,
+      // The router picks the provider inside the spawn, so only there can the run learn which proof this worker needs.
+      assertProviderProven: providerProof.assertProven,
       // A dispatch run builds in its task worktree: its workers reserve (and learn) host memory as "implement".
       workerClass: effectiveSpawnArgs.workerClass ?? "implement",
       // Every dispatch-phase worker inherits the run identity at the ONE wrapper that already owns its state/error telemetry, so the
@@ -4588,7 +4604,7 @@ export async function runTask(
       // its own `clockBound` (none exist today) is respected; every future dispatch call site
       // through this wrapper is covered without remembering to add it individually.
       clockBound: effectiveSpawnArgs.clockBound ?? { boundMs: workerAbandonMs },
-    }), receiptLog, () => selectionAssignment, stopPolling);
+    })), receiptLog, () => selectionAssignment, stopPolling);
   };
   // W1-T143: a raw synchronous write, not console.log — this narration is exactly what the
   // daemon's `runOne` exercises on every dispatch, and console.log's async, non-TTY-buffered
@@ -4797,12 +4813,18 @@ export async function runTask(
       spawn: benchmarkNonDispatchSpawn("aa-prospective", rawSpawn), maxBudgetUsd: PAIRED_ATTEMPT_MAX_BUDGET_USD, clockBoundMs: workerAbandonMs }) }
     : { dispatchRefusal: PAIRED_CLI_REFUSAL }), task, lane: "implement", stateDir: join(config.root, "state"), config,
     harnessRevision: (opts.benchmarkStackEvidence ?? workerBoundaryStack).harnessRevision }));
+  detach(runTrialBuildPair({ task, stateDir: join(config.root, "state"), log,
+    capacity: () => readClaudeProviderCapacity(config), settings: () => trialBuildSettings(task, config, repoRoot, DEFAULT_SWEEP_POLICY.memoryFloorMib),
+    ...(opts.pairedTrialHost === "daemon"
+      ? { dispatchAttempt: trialBuildDispatcher({ task, config, repoDir: join(config.root, "repos", task.repo),
+        spawn: benchmarkNonDispatchSpawn("paired-trial", rawSpawn), maxBudgetUsd: PAIRED_ATTEMPT_MAX_BUDGET_USD, clockBoundMs: workerAbandonMs }) } : {}) }));
   return withInflightRunLock(inflightLock, taskId, log, async (runLog) => {
     const ctx: RunTaskContext = {
       restartPhase,
       spawnInjected: opts.spawn !== undefined,
       cashContainmentBoundary,
       cashContainmentState,
+      providerProof,
       config,
       fetchPrBodyFn,
       github,
@@ -5124,6 +5146,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
   // W1-T4655: set BEFORE the write, so no thrown-run exit (endThrownRun) writes a second verdict.
   let verdictWritten = false;
   let prOpened = false;
+  let openedPrUrl: string | undefined;
   let plannerRecordPath: string | undefined;
   let pendingRunStart: Record<string, unknown> | undefined;
   const writeRunStart = (worktreePath?: string): void => {
@@ -5142,7 +5165,10 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       writeRunStart();
       verdictWritten = true;
     }
-    if (step === "pr.opened") prOpened = true;
+    if (step === "pr.opened") {
+      prOpened = true;
+      if (typeof extra?.pr_url === "string") openedPrUrl = extra.pr_url;
+    }
     ctxLog(step, extra);
   };
   const restartPhase = ctx.restartPhase ?? { current: "recon" };
@@ -5153,6 +5179,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
   // Direct callers of the exported body retain ordinary routing.  Production runTask always
   // supplies the shared object so the preflight and its spawn wrapper observe the same decision.
   const cashContainmentState = ctx.cashContainmentState ?? { contained: false };
+  const providerProof = ctx.providerProof ?? createProviderProofGate();
   const cashContainmentBoundary = ctx.cashContainmentBoundary ?? assertOpenWeightToolBoundary;
 
   // Hold the instance mode for the run so a registry edit cannot flip its deferred arm decision.
@@ -5290,6 +5317,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     task,
     taskClass,
     config,
+    implementConfig,
     harnessCommits: implementCashTools !== undefined,
     stateDir: dirname(ledgerPath),
     models: cashTrialArms,
@@ -5463,10 +5491,10 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
   // probes read is unchanged. See `probeVerdictKey`'s section above for the fail-closed contract.
   const probeCache = opts.probeVerdictCache
     ?? (opts.containmentExec !== undefined || opts.isolationExec !== undefined ? createProbeVerdictCache() : PROCESS_PROBE_VERDICTS);
-  let probeKey: string | undefined;
+  let probeKeyInputs: ProbeKeyInputs | undefined;
   let probeKeyError = "";
   try {
-    probeKey = probeVerdictKey(readProbeKeyInputs({
+    probeKeyInputs = readProbeKeyInputs({
       settingsFile,
       runId,
       hooksDir: join(resolveInstallRoot(config), "hooks"),
@@ -5476,13 +5504,24 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       provider: implementMount.provider ?? "claude",
       claudeBin: config.claudeBin,
       root: config.root,
-    }));
+    });
   } catch (error) {
     // UNKEYED, not unproven: the `probe_cache.miss` row below records this error and the run probes.
     probeKeyError = String((error as Error)?.message ?? error).slice(0, 300);
   }
+  // A pass answers only for the provider that EARNED it, so that provider is what keys it, never the mount's guess.
+  const probeKeyFor = (provider: string): string | undefined =>
+    probeKeyInputs === undefined ? undefined : probeVerdictKey({ ...probeKeyInputs, provider });
+  const cachedProofFor = (provider: string): ProbeProof | undefined => {
+    const key = probeKeyFor(provider);
+    return key === undefined ? undefined : probeCache.lookup(key);
+  };
+  const shellProviders = ["claude", "codex"] as const;
+  const mountedProvider = shellProviders.find((provider) => provider === implementMount.provider);
+  const cachedProvider = (mountedProvider ? [mountedProvider] : shellProviders).find((provider) => cachedProofFor(provider) !== undefined);
   const probeTicket = probeCache.open();
-  const cachedProof = probeKey === undefined ? undefined : probeCache.lookup(probeKey);
+  const cachedProof = cachedProvider === undefined ? undefined : cachedProofFor(cachedProvider);
+  const probeKey = probeKeyFor(cachedProvider ?? mountedProvider ?? "claude");
   if (cachedProof === undefined) {
     const heldReason = probeCache.heldReason;
     log("probe_cache.miss", {
@@ -5491,22 +5530,29 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     });
   }
   /** A cached pass, ledgered on the probe's OWN step so every reader of probe history sees it. */
-  const reuseProof = (preflight: "containment" | "isolation", proof: ProbeProof) => {
+  const reuseProof = (preflight: "containment" | "isolation", proof: ProbeProof, provider: WorkerProviderId | undefined, key = probeKey) => {
     const reason = preflight === "containment" ? proof.containmentReason : proof.isolationReason;
     log(`${preflight}.probe`, {
       [preflight === "containment" ? "contained" : "isolated"]: true,
       reason,
+      provider,
       cost_usd: 0,
       cached: true,
-      probe_key: probeKey,
+      probe_key: key,
       proved_by_run: proof.runId,
       proved_at: proof.provedAt,
       age_ms: systemClock.now() - proof.provedAtMs,
     });
-    return { reason: `${reason} (reused from run ${proof.runId})`, costUsd: 0 };
+    return { reason: `${reason} (reused from run ${proof.runId})`, costUsd: 0, provider, model: undefined };
   };
+  /** An injected executor (tests) names no provider, so the asked one answers; a real probe that names none proves none. */
+  const provenBy = (ranOn: WorkerProviderId | undefined, injected: boolean, asked: WorkerProviderId): WorkerProviderId | undefined =>
+    ranOn ?? (injected ? asked : undefined);
   let containmentProven: string | undefined;
   let isolationProven: string | undefined;
+  let containmentProvider: WorkerProviderId | undefined;
+  let isolationProvider: WorkerProviderId | undefined;
+  let containmentModel: string | undefined;
 
   // ── Post-spawn CONTAINMENT PREFLIGHT (W1-T2 #2 / WS-0 verdict 7 / Standing rule 11). Validation
   // proves the file WELL-FORMED, not that the sandbox ENGAGED (`-p` silently runs unsandboxed — FF10a).
@@ -5514,7 +5560,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
   // outside-cwd write is OS-DENIED; otherwise `reuseProof` replays that verdict — never assumed from
   // configuration. FAIL CLOSED: containment unproven ⇒ the run does not proceed.
   try {
-    const probe = cachedProof !== undefined ? reuseProof("containment", cachedProof) : await probeContainment({
+    const probe = cachedProof !== undefined ? reuseProof("containment", cachedProof, cachedProvider) : await probeContainment({
       settingsFile,
       config,
       budgetUsd,
@@ -5524,6 +5570,8 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     costUsd += probe.costUsd; // meter the probe spawn (notional; the ledger has it)
     say(`containment preflight PASSED — ${probe.reason}`);
     containmentProven = probe.reason;
+    containmentModel = probe.model;
+    containmentProvider = provenBy(probe.provider, opts.containmentExec !== undefined, mountedProvider ?? "claude");
   } catch (caught) {
     probeCache.hold(`containment: ${String((caught as Error)?.message ?? caught).slice(0, 300)}`);
     let e: unknown = caught;
@@ -5588,16 +5636,19 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       // as a successful one.
       establishCashContainedRun("isolation");
     } else {
-      const isoProbe = cachedProof !== undefined ? reuseProof("isolation", cachedProof) : await probeIsolation({
+      const isoProbe = cachedProof !== undefined ? reuseProof("isolation", cachedProof, cachedProvider) : await probeIsolation({
         settingsFile,
-        config,
+        config: pinnedProbeConfig(config, containmentProvider, containmentModel),
         budgetUsd,
         log: (s, extra) => log(s, extra),
         exec: opts.isolationExec,
+        // Both halves of one proof on ONE provider, or the pair proves neither.
+        provider: containmentProvider === "cash" ? undefined : containmentProvider,
       });
       costUsd += isoProbe.costUsd; // meter the probe spawn (notional; the ledger has it)
       say(`isolation preflight PASSED — ${isoProbe.reason}`);
       isolationProven = isoProbe.reason;
+      isolationProvider = provenBy(isoProbe.provider, opts.isolationExec !== undefined, containmentProvider ?? "claude");
     }
   } catch (caught) {
     probeCache.hold(`isolation: ${String((caught as Error)?.message ?? caught).slice(0, 300)}`);
@@ -5644,10 +5695,64 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
   }
   // W1-T5346: store only a FRESH, clean shell pass of BOTH probes. A cash-routed run proved a
   // different boundary, so it is never stored (its capacity-blocked probe already held the cache).
-  if (cachedProof === undefined && probeKey !== undefined && containmentProven !== undefined && isolationProven !== undefined) {
-    const recorded = probeCache.recordPass(probeKey, { runId, provedAtMs: systemClock.now(), provedAt: systemClock.iso(), containmentReason: containmentProven, isolationReason: isolationProven }, probeTicket);
-    log("probe_cache.recorded", { probe_key: probeKey, recorded });
+  const recordProof = (provider: WorkerProviderId, containmentReason: string, isolationReason: string, ticket: number): void => {
+    const key = probeKeyFor(provider);
+    if (key === undefined) return;
+    const recorded = probeCache.recordPass(key, { runId, provedAtMs: systemClock.now(), provedAt: systemClock.iso(), containmentReason, isolationReason }, ticket);
+    log("probe_cache.recorded", { probe_key: key, provider, recorded });
+  };
+  const provenProvider = containmentProvider === isolationProvider ? containmentProvider : undefined;
+  if (provenProvider !== undefined && containmentProven !== undefined && isolationProven !== undefined) {
+    providerProof.markProven(provenProvider);
+    if (cachedProof === undefined) recordProof(provenProvider, containmentProven, isolationProven, probeTicket);
   }
+  /** The preflight's own terminal row, for a provider refused after the preflight passed another one. */
+  const endOnRefusedProof = (e: ContainmentError | IsolationError): RunResult => {
+    const verdict = e instanceof ContainmentError ? "blocked_containment" as const : "blocked_isolation" as const;
+    log("verdict", {
+      verdict,
+      ...(openedPrUrl === undefined ? {} : { pr_url: openedPrUrl }),
+      reason: e.message,
+      guard: e.guard,
+      check: e.check,
+      observed: e.observed,
+      cost_usd: costUsd,
+      billing_mode: billingMode(e.childEnvKeys),
+      account_label: e.accountLabel,
+      ...terminalVerdictFields(null),
+    });
+    say(`verdict: ${verdict} — ${e.message}`);
+    return { taskId, runId, ...(openedPrUrl === undefined ? {} : { prUrl: openedPrUrl }), merged: false, costUsd, verdict };
+  };
+  // The preflight proved the provider the router chose THEN. A later worker may be routed to the other one, whose sandbox
+  // is a different program: prove it before that worker starts, by the same two probes and the same fail-closed rule.
+  providerProof.proveWith(async (provider, model) => {
+    const cached = cachedProofFor(provider);
+    if (cached !== undefined) {
+      for (const half of ["containment", "isolation"] as const) reuseProof(half, cached, provider, probeKeyFor(provider));
+      return;
+    }
+    const ticket = probeCache.open();
+    const shared = { settingsFile, config: pinnedProbeConfig(config, provider, model), budgetUsd, provider, log: (step: string, extra?: Record<string, unknown>) => log(step, extra) };
+    try {
+      const containment = await probeContainment({ ...shared, exec: opts.containmentExec });
+      costUsd += containment.costUsd;
+      if (provenBy(containment.provider, opts.containmentExec !== undefined, provider) !== provider) {
+        throw new ContainmentError(`containment: the probe for ${provider} ran on ${containment.provider ?? "an unnamed provider"}`, "provider-proof", "wrong-provider");
+      }
+      const isolation = await probeIsolation({ ...shared, exec: opts.isolationExec });
+      costUsd += isolation.costUsd;
+      if (provenBy(isolation.provider, opts.isolationExec !== undefined, provider) !== provider) {
+        throw new IsolationError(`isolation: the probe for ${provider} ran on ${isolation.provider ?? "an unnamed provider"}`, "wrong-provider");
+      }
+      recordProof(provider, containment.reason, isolation.reason, ticket);
+      say(`${provider} proven before its first worker — ${containment.reason}; ${isolation.reason}`);
+    } catch (error) {
+      probeCache.hold(`${provider}: ${String((error as Error)?.message ?? error).slice(0, 300)}`);
+      if (error instanceof ContainmentError || error instanceof IsolationError) providerProof.refuse(error);
+      throw error;
+    }
+  });
 
   // ── Clone + worktree.
   const repoDir = join(config.root, "repos", task.repo);
@@ -6408,7 +6513,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     // Intake reads the original report. Diagnostic views omit papercut prose.
     const fullText = (r: WorkerResult) => withoutPapercutDeclarations(workerTranscript(r));
     // W1-T7697: retain disk work before releasing a lane; a failed checkpoint is never a handoff.
-    const yieldAtWorkerBoundary = async (waitingOn: string, phase = waitingOn): Promise<RunResult | undefined> => {
+    const yieldAtWorkerBoundary = async (waitingOn: string, phase = waitingOn, atPreopen = resumeAtPreopen): Promise<RunResult | undefined> => {
       noteRestartPhase(phase === "checkpoint" ? "checkpointed" : phase === "decision" ? "implementing" : phase);
       const freshness = await opts.externalWaitFreshness?.();
       const recycle = freshness ? undefined : (opts.externalWaitRecycle ?? (() => recyclePauseDetail(config.root)))();
@@ -6424,7 +6529,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       const headSha = hostWorktreeGit(worktreePath, ["rev-parse", "HEAD"]).trim();
       for (const row of freshnessYieldRows({ waitingOn, branch, headSha, undeclared,
         ...(freshness ? { freshness: { oldSha: freshness.oldSha, newSha: freshness.newSha } } : { recycle }) })) {
-        const fields = { ...row.fields, ...(resumeAtPreopen ? { resume_phase: "preopen" } : {}) };
+        const fields = { ...row.fields, ...(atPreopen ? { resume_phase: "preopen" } : {}) };
         log(row.step, row.step === "verdict" ? { ...fields, cost_usd: costUsd, ...terminalVerdictFields(impl) } : fields);
       }
       return { taskId, runId, merged: false, costUsd, verdict: "handed_off" };
@@ -6638,6 +6743,8 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       const detail = String((error as Error)?.message ?? error).replace(/[\r\n\t]+/g, " ").slice(0, 512);
       log("source_size.followup.noop", { reason: "head_unreadable", detail });
     }
+    // Each caller of a helper that turns a worker's error into an ordinary outcome asks here whether a sandbox was refused.
+    providerProof.assertNotRefused();
 
     const implFail = failOnWorkerError(impl, "implement", driverResult.reason);
     if (implFail) return implFail;
@@ -6887,6 +6994,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
           ...cashTrialSpawn,
         }, { provider: impl.provider ?? implementMount.provider, title: task.title, report: fullText(impl), declaredPaths: task.files ?? [] }),
       });
+      providerProof.assertNotRefused();
       commitCount = commitLineRecovery.commitCount;
       harnessCommitRefusalState.reason = commitLineRecovery.refusalReason;
       if (harnessCommitted !== undefined) {
@@ -6994,14 +7102,14 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
 
     // The harness runs the fast gate itself before opening the PR; a failing step goes back to the worker once.
     const gateHistory = { stateDir: dirname(ledgerPath), readRows: () => readPreopenGateRows(dirname(ledgerPath)) };
-    const baseGate = opts.preopenGate ?? (spawnInjected ? undefined : (path: string) => runPreopenGate(path, { history: gateHistory }));
+    const baseGate = opts.preopenGate ?? (spawnInjected ? undefined : (path: string, signal?: AbortSignal) => runPreopenGate(path, { history: gateHistory, signal }));
     // W1-T10752: while main's merge into the restored checkpoint is open, the gate also refuses a tree that still holds unmerged
     // index entries or conflict markers in a conflicted path, as an ordinary repair round naming each path.
     const reconcilePaths = restoredReconcile?.paths ?? [];
-    const reconciledGate = reconcilePaths.length === 0 ? baseGate : async (path: string): Promise<PreopenGateResult> => {
+    const reconciledGate = reconcilePaths.length === 0 ? baseGate : async (path: string, signal?: AbortSignal): Promise<PreopenGateResult> => {
       const unresolved = unresolvedMainConflicts(path, reconcilePaths);
       if (unresolved.length > 0) return { kind: "fail", failedSteps: unresolved.map((p) => `main-merge-conflict: ${p} still has unresolved conflict markers or unmerged entries`), durationMs: 0 };
-      return baseGate ? baseGate(path) : { kind: "pass", durationMs: 0 };
+      return baseGate ? baseGate(path, signal) : { kind: "pass", durationMs: 0 };
     };
     // The task's own filed `grep:` proofs, at the worker's head: a miss is a named step in this repair round, not a terminal pr_open.refused.
     const preopenGate = reconciledGate === undefined ? undefined : withFiledProofCheck(
@@ -7010,6 +7118,21 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       opts.prOpenProofRunner ?? ((proof, base, root, target) => defaultProofRunnerAsync(proof, base, root, target, { store: { log } })),
       { owner, repo: task.repo },
     );
+    // A recycle waits for this run, and holds every new review while it waits. A gate still running when one is asked for
+    // is stopped, and the run hands off its committed tree; the next run starts again at this gate, with no new worker.
+    const gateOrYield = async (gate: NonNullable<typeof preopenGate>): Promise<{ result: PreopenGateResult } | { yielded: RunResult }> => {
+      const settled = new AbortController();
+      const pending = opts.externalWaitRecycle;
+      const recycle = recycleYieldSignal(config.root, { release: settled.signal, ...(pending ? { readDetail: () => pending() } : {}) });
+      try {
+        const result = await gate(worktreePath, recycle);
+        const stopped = recycle.aborted && result.kind === "unmeasured";
+        const yielded = stopped ? await yieldAtWorkerBoundary("worker", "preopen_gate", true) : undefined;
+        return yielded ? { yielded } : { result };
+      } finally {
+        settled.abort();
+      }
+    };
     const gateDue = preopenGate !== undefined && !parseReport(fullText(impl))?.prUrl;
     if (gateDue) {
       const workerYield = await yieldAtWorkerBoundary("worker", "preopen_gate");
@@ -7020,7 +7143,9 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     }
     const gateRan = gateDue && !harnessCommitRefusedNow();
     if (preopenGate !== undefined && gateRan) {
-      const gate = await preopenGate(worktreePath);
+      const gated = await gateOrYield(preopenGate);
+      if ("yielded" in gated) return gated.yielded;
+      const gate = gated.result;
       const { failed_detail: failedDetail, backstop_ms, backstop_basis, ...gateFields } = preopenGateLedgerFields(gate);
       log(PREOPEN_GATE_STEP, { result: gate.kind, failed: gate.kind === "fail" ? gate.failedSteps : [], duration_ms: gate.durationMs,
         backstop_ms, backstop_basis, ...await treeCommittedField(),
@@ -7055,7 +7180,9 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
         const gateFail = failOnWorkerError(impl, "implement.preopen_continued");
         if (gateFail) return gateFail;
         await commitShellLessEditsAgain();
-        const repairedGate = await preopenGate(worktreePath);
+        const regated = await gateOrYield(preopenGate);
+        if ("yielded" in regated) return regated.yielded;
+        const repairedGate = regated.result;
         const { failed_detail: repairedFailedDetail, ...repairedGateFields } = preopenGateLedgerFields(repairedGate);
         log(PREOPEN_GATE_STEP, { after_repair: true, result: repairedGate.kind, ...await treeCommittedField(),
           failed: repairedGate.kind === "fail" ? repairedGate.failedSteps : [], duration_ms: repairedGate.durationMs,
@@ -7107,6 +7234,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
         return selfCheckWorkerFail === undefined;
       },
     });
+    providerProof.assertNotRefused();
     if (selfCheckWorkerFail) return selfCheckWorkerFail;
     const dataUnreachableAfterSelfCheck = await endIfDataUnreachable();
     if (dataUnreachableAfterSelfCheck) return dataUnreachableAfterSelfCheck;
@@ -7379,6 +7507,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
           settingsFile, config: { ...config, fixStrikeCap: 1 }, budgetUsd, ledgerPath, spawnWallClockBoundMs: fixSpawnWallClockBoundMs(),
           spawn: trackRepairLadder(spawn, { config, log }), account, log, say, recheck: async () => undefined,
         }).catch((error: unknown) => ({ outcome: "error", reason: String((error as Error)?.message ?? error) }));
+        providerProof.assertNotRefused();
         say(`coverage: one advisory repair for an uncovered-narrow head ended ${advisory.outcome}; pushing as before`);
       }
       // W1-T16405: a suite of the diff's own that fails at this head, uninstrumented too, and passes at its merge base
@@ -7390,6 +7519,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
           settingsFile, config: { ...config, fixStrikeCap: 1 }, budgetUsd, ledgerPath, spawnWallClockBoundMs: fixSpawnWallClockBoundMs(),
           spawn: trackRepairLadder(spawn, { config, log }), account, log, say, recheck: async () => undefined,
         }).catch((error: unknown) => ({ outcome: "error", reason: String((error as Error)?.message ?? error) }));
+        providerProof.assertNotRefused();
         say(`coverage: one advisory repair for a failing selected suite ended ${advisory.outcome}; pushing as before`);
       }
       try {
@@ -7410,6 +7540,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
             ? { recheck: async () => coveragePushRefusal(await coveragePrecheck(worktreePath, { ...opts.coveragePrecheckPorts, repo: task.repo }), log, "fallback_push.repair") }
             : {}),
         });
+        providerProof.assertNotRefused();
         if (rung.outcome === "refused") {
           if (bakedClosureCatalogFiles(rung.refusal.text).length > 0) {
             try {
@@ -7863,6 +7994,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
           packageScripts: readPackageScriptsFor(worktreePath),
         },
       }).finally(() => branchClaim.release());
+      providerProof.assertNotRefused();
       review = rung.review;
       if (rung.outcome === "spawn_abandoned") {
         // W1-T1044: the worker never demonstrably returned — never a strike (see
@@ -8118,6 +8250,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       confidenceThreshold: riskPolicy.confidenceThreshold,
       borderlineBand: riskPolicy.borderlineBand,
     });
+    providerProof.assertNotRefused();
     if (riskJudgeResult.verdict.availability !== "unavailable") {
       await runShadowJudge({
         surface: "risk", key: `${task.id}:${review.headSha}`,
@@ -8143,6 +8276,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
           return { decision: shadow.verdict, servedModel: shadowServedModel };
         },
       });
+      providerProof.assertNotRefused();
     }
     if (riskJudgeResult.action.kind === "escalate") {
       log("verdict", {
@@ -8304,6 +8438,19 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
         log("worktree.remove.error", { on: "worker.bounded_output", error: String((e as Error)?.message ?? e) });
       }
       return { taskId, runId, merged: false, costUsd, verdict: "failed" };
+    }
+    // A provider refused its proof before its first worker: the run stops as the preflight would have stopped it. An open
+    // pull request changes nothing but the row, which names it.
+    if ((err instanceof ContainmentError || err instanceof IsolationError) && !verdictWritten) {
+      const refused = endOnRefusedProof(err);
+      keepCheckpointOnFailedExit("provider.unproven", { failed_cause: err.name });
+      try {
+        retireQualifiedWorktree();
+        log("worktree.remove", { on: "provider.unproven" });
+      } catch (e) {
+        log("worktree.remove.error", { on: "provider.unproven", error: String((e as Error)?.message ?? e) });
+      }
+      return refused;
     }
     log("run.error", { error: String((err as Error)?.message ?? err) });
     const failedThroughThrow = !verdictWritten;

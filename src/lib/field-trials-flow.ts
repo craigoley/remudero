@@ -39,9 +39,11 @@ import { loadConfig } from "./config.js";
 import { ghInteractiveRead } from "./github-transport.js";
 import { startInstallationTokenRefresh } from "./github-app.js";
 import { coreVerifiedOutcomeReceipts, syncFieldNoteSiteImport, VERIFIED_OUTCOME_SOURCE_REPO, type FieldNoteExport, type SiteCrossLabReviewSource,
-  type SiteDecisionModelsSource, type SiteImportOutcome, type SiteRelease } from "./field-trials-site-import.js";
+  type SiteDecisionModelsSource, type SiteImportOutcome, type SiteModelTrialsSource, type SiteRelease } from "./field-trials-site-import.js";
 import { decisionModelsTriageRequests, deriveDecisionModelsInput } from "./field-trials-decision-models.js";
 import { deriveCrossLabReviewInput, readCrossLabReviewLines } from "./field-trials-cross-lab-review.js";
+import { deriveModelTrialsInput, readModelTrialRows } from "./field-trials-model-trials.js";
+import { readModelTrials, type ModelTrial } from "./model-trial.js";
 import { readReviewTriageLines, REVIEW_TRIAGE_ROLE, reviewTriageScores } from "./review-triage.js";
 import { BENCHMARK_PAID_PILOT_VERSION, loadPaidPilotProtocol } from "./benchmark-paid-pilot.js";
 import { parseRefreshSteps, recordFieldTrialsRefresh, refreshSection, type FieldTrialsRefresh, type RefreshStep } from "./field-trials-refresh.js";
@@ -1805,7 +1807,8 @@ function fieldNoteMode(args: { outDir: string; out: string; nowIso: string; json
  */
 async function siteImportPass(args: { outDir: string; nowIso: string; consent: FieldTrialsConsent | string | null; offline: boolean;
   cohortIndexPath: string; decisionModels?: (consent: FieldTrialsConsent) => Promise<SiteDecisionModelsSource>;
-  crossLabReview?: (consent: FieldTrialsConsent) => Promise<SiteCrossLabReviewSource>; deps: Parameters<typeof syncFieldNoteSiteImport>[1] | undefined }): Promise<SiteImportOutcome> {
+  crossLabReview?: (consent: FieldTrialsConsent) => Promise<SiteCrossLabReviewSource>;
+  modelTrials?: (consent: FieldTrialsConsent) => Promise<SiteModelTrialsSource>; deps: Parameters<typeof syncFieldNoteSiteImport>[1] | undefined }): Promise<SiteImportOutcome> {
   const outcome: SiteImportOutcome = args.consent === null ? { state: "withheld", reason: "no-consent-receipt" }
     : typeof args.consent === "string" ? { state: "withheld", reason: args.consent }
     : args.offline ? { state: "withheld", reason: "offline-pass" }
@@ -1816,6 +1819,8 @@ async function siteImportPass(args: { outDir: string; nowIso: string; consent: F
       ...(args.decisionModels === undefined ? {} : { decisionModels: await args.decisionModels(args.consent) }),
       // W1-T16225: the Cross-lab review aggregate, from the consenting sources only.
       ...(args.crossLabReview === undefined ? {} : { crossLabReview: await args.crossLabReview(args.consent) }),
+      // W1-T17712: the registered model trials, from core's own ledger only.
+      ...(args.modelTrials === undefined ? {} : { modelTrials: await args.modelTrials(args.consent) }),
       exportCandidate: (released): FieldNoteExport => {
         const result = exportFieldNoteCandidate({ outDir: args.outDir, out: join(args.outDir, "field-note-candidate-latest.json"),
           nowIso: args.nowIso, consent: args.consent, registryPath: undefined, released });
@@ -1855,6 +1860,24 @@ export async function crossLabReviewSource(args: { sources: readonly { label: st
   const core = args.sources.find((source) => source.repo.toLowerCase() === VERIFIED_OUTCOME_SOURCE_REPO);
   const lines = receipts.length > 0 && core?.dir !== undefined ? await (args.readLines ?? readCrossLabReviewLines)(core.dir) : [];
   return { receipts, derivation: deriveCrossLabReviewInput(lines) };
+}
+
+/**
+ * W1-T17712: the Model trials source of one pass: core's own result rows, under core's own live aggregate grant, as
+ * {@link crossLabReviewSource} reads them. A registration this checkout cannot read withholds the trials and no other file.
+ */
+export async function modelTrialsSource(args: { sources: readonly { label: string; repo: string; dir: string | undefined }[];
+  consent: FieldTrialsConsent; readRows?: (dir: string) => Promise<Record<string, unknown>[]>;
+  trials?: () => readonly ModelTrial[] }): Promise<SiteModelTrialsSource> {
+  const receipts = coreVerifiedOutcomeReceipts(args.consent.repos);
+  const core = args.sources.find((source) => source.repo.toLowerCase() === VERIFIED_OUTCOME_SOURCE_REPO);
+  if (receipts.length === 0 || core?.dir === undefined) return { receipts, derivation: { state: "withheld", reason: "no-consented-core-ledger" } };
+  try {
+    const trials = (args.trials ?? readModelTrials)();
+    return { receipts, derivation: deriveModelTrialsInput(trials.length === 0 ? [] : await (args.readRows ?? readModelTrialRows)(core.dir), trials) };
+  } catch (error) {
+    return { receipts, derivation: { state: "withheld", reason: `trial-unreadable: ${error instanceof Error ? error.message : String(error)}` } };
+  }
 }
 
 function labelOf(repo: string): string {
@@ -2098,6 +2121,8 @@ export async function fieldTrialsCommand(rest: string[], build: (input: FieldTri
       decisionModels: (granted) => decisionModelsSource({ snapshot, consent: granted,
         sources: repos.map(([label, repo]) => ({ label, repo, dir: defaultLedgers.get(label) })) }),
       crossLabReview: (granted) => crossLabReviewSource({ consent: granted,
+        sources: repos.map(([label, repo]) => ({ label, repo, dir: defaultLedgers.get(label) })) }),
+      modelTrials: (granted) => modelTrialsSource({ consent: granted,
         sources: repos.map(([label, repo]) => ({ label, repo, dir: defaultLedgers.get(label) })) }) });
     if (values.json !== true) print(`  site import: ${siteImport.state}${"reason" in siteImport ? ` (${siteImport.reason})` : ""}`
       + `${"prUrl" in siteImport ? ` ${siteImport.pr} ${siteImport.prUrl}` : ""}`);

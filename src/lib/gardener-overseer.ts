@@ -14,6 +14,7 @@ import { GENERIC_EXIT_CODE, RmdError } from "./errors.js";
 import { readLedgerUnionRecordsSync } from "./ledger-union.js";
 import { GARDENER_RUNTIME_FILE, parseGardenerRuntime } from "./gardener-runtime.js";
 import { planDestinationRepository } from "./plan-destination.js";
+import { loadRetroAttemptRecord, type RetroAttemptRecord } from "./retro.js";
 
 /**
  * lib/gardener-overseer.ts (W1-T4802) — the gardener that watches every gardener.
@@ -32,7 +33,7 @@ import { planDestinationRepository } from "./plan-destination.js";
  * EFFECT and CHURN never touch another gardener's state file — that races its pass. They are written
  * to `state/<name>-gardener-effects.json`, which `runGarden` folds into its Beta record.
  * W1-T10728: the retro is watched on the same ladder through its own outcome rows, failures only
- * ({@link FAILURE_ONLY_LOOPS}).
+ * ({@link FAILURE_ONLY_LOOPS}). W1-T17949: and through its saved attempt streak ({@link retroStreakEvent}).
  * OFF SWITCH: `state/GARDENER_OVERSEER_OFF`.
  */
 
@@ -55,8 +56,8 @@ export const OVERSEER_LEDGER_WINDOW_MS = 14 * DAY_MS;
 export const OVERSEER_MIN_INTERVAL_MS = HOUR_MS;
 
 /** The ledger lines the overseer reads — a raw-line prefilter, so the union is not parsed whole.
- *  W1-T10728: the retro's four outcome steps match whole, never as a suffix, as does W1-T12834's plan-PR refusal. */
-export const OVERSEER_STEP_PATTERN = /"step":"([^"]*(\.(scorecard|gardener_failed|garden_filing_failed|garden_filing_escalated|gardener_judged|landing_refused|garden_dispose_failed)|garden\.(pass|due_failed)|evidence_coverage\.pass|selector-shadow\.report|flow\.report|fixlane\.report|machine_judge\.failed|host_resource\.(failed|file_failed)|(flow|flake_incident|evidence_coverage)\.filing_failed|issue_revalidation\.(failed|action_failed)|plan\.ops_landing_failed)|retro\.(synthesized|no_op|error)|retro_aborted_integrity|plan_pr\.preflight_refused)"/;
+ *  W1-T10728: the retro's steps match whole, never as a suffix, as does W1-T12834's plan-PR refusal. */
+export const OVERSEER_STEP_PATTERN = /"step":"([^"]*(\.(scorecard|gardener_failed|garden_filing_failed|garden_filing_escalated|gardener_judged|landing_refused|garden_dispose_failed)|garden\.(pass|due_failed)|evidence_coverage\.pass|selector-shadow\.report|flow\.report|fixlane\.report|machine_judge\.failed|host_resource\.(failed|file_failed)|(flow|flake_incident|evidence_coverage)\.filing_failed|issue_revalidation\.(failed|action_failed)|plan\.ops_landing_failed)|retro\.(marker\.advanced|no_op|error|preflight_failed|publication\.escalated)|retro_aborted_integrity|plan_pr\.preflight_refused)"/;
 
 /**
  * W1-T10728: loops the overseer judges by their failures alone, each with the ledger rows that are its evidence.
@@ -66,8 +67,11 @@ export const OVERSEER_STEP_PATTERN = /"step":"([^"]*(\.(scorecard|gardener_faile
  * switch, so ESCALATE offers none.
  */
 const FAILURE_ONLY_LOOPS: ReadonlyMap<string, { failed: string; passed: string }> = new Map([
-  ["retro", { failed: "`retro.error` and `retro_aborted_integrity`", passed: "`retro.synthesized` and `retro.no_op`" }],
+  ["retro", { failed: "`retro.error`, `retro.preflight_failed` and `retro_aborted_integrity`", passed: "`retro.marker.advanced` and `retro.no_op`" }],
 ]);
+
+/** The attempt record the retro trigger saves right before every automated spawn (run-task.ts's `retroAttemptPath`). */
+const RETRO_ATTEMPT_FILE = "last-retro-attempt.json";
 
 type EventKind = "pass" | "failed" | "filing_failed" | "filing_escalated" | "judged";
 const KIND_BY_SUFFIX: Record<string, EventKind> = {
@@ -114,9 +118,12 @@ export function classifyGardenerStep(step: unknown): { name: string; kind: Event
   if (step === "flow.report") return { name: "flow", kind: "pass" };
   if (step === "machine_judge.failed") return { name: "machine_judge", kind: "failed" };
   if (step === "host_resource.failed") return { name: "host_resource", kind: "failed" };
-  // W1-T10728: the retro's outcome rows. A skip (`retro.skipped_open_pr`, `retro.skipped_in_flight`) is neither,
-  // and `retro.preflight_failed` keeps its own strike cap (`retro.publication.escalated`), so neither is read.
-  if (step === "retro.synthesized" || step === "retro.no_op") return { name: "retro", kind: "pass" };
+  // W1-T10728: the retro's outcome rows. A skip (`retro.skipped_open_pr`, `retro.skipped_in_flight`) is neither.
+  // W1-T17949: `retro.synthesized` is a finished draft, not a pass: 9 of 12 failed runs wrote one. Only the marker
+  // advance follows an opened PR. A failed preflight is evidence; its attempt is counted by the saved streak.
+  if (step === "retro.marker.advanced" || step === "retro.no_op") return { name: "retro", kind: "pass" };
+  if (step === "retro.preflight_failed") return { name: "retro", kind: "judged" };
+  if (step === "retro.publication.escalated") return { name: "retro", kind: "filing_escalated" };
   if (step === "retro.error" || step === "retro_aborted_integrity") return { name: "retro", kind: "failed" };
   const failure = FAILURE_STEPS.get(step);
   if (failure !== undefined) return { ...failure };
@@ -189,6 +196,8 @@ export interface GardenerOverseerPorts {
   prInfo?: (prUrl: string) => GardenerPrInfo | undefined;
   /** What a merged PR did to the cost it targeted; `undefined` when it cannot yet be measured. */
   effectReading?: (pr: TrackedGardenerPr & { mergedAt: string }, rows: readonly Row[]) => EffectReading | undefined;
+  /** W1-T17949: the retro's saved attempt record; `undefined` when none is readable. */
+  retroAttempt?: () => Pick<RetroAttemptRecord, "retroAttemptAt" | "streak"> | undefined;
   /** When the gardener's own state file last changed (ms); an idle pass still touches it. */
   stateMtime?: (name: string) => number | undefined;
   /** W1-T8866: closes an issue with a citing comment (escalate.ts's gateway); absent, a recovery closes nothing. */
@@ -384,6 +393,24 @@ function groupEvents(rows: readonly Row[], registered: readonly string[] | undef
   return byName;
 }
 
+/**
+ * W1-T17949 — the retro attempts that published nothing, as one failure event. OBSERVED 2026-12-19..22: 12 attempts in a
+ * row failed and nobody was told. Four were killed and wrote no outcome row, so no ledger row can count them; the record
+ * is saved BEFORE each spawn, so its streak does. The newest attempt may still be running, so it is never counted, and a
+ * publication after it ({@link judgeHealth}'s last pass) clears it. The event is derived, never a ledger row: it has no step.
+ */
+function retroStreakEvent(attempt: Pick<RetroAttemptRecord, "retroAttemptAt" | "streak"> | undefined, list: readonly GardenerEvent[], nowMs: number): GardenerEvent | undefined {
+  if (attempt === undefined || !Number.isSafeInteger(attempt.streak) || attempt.streak < 2) return undefined;
+  const at = Date.parse(attempt.retroAttemptAt);
+  // An attempt older than the ledger window cannot be placed against a publication, so it is not judged.
+  if (Number.isNaN(at) || at > nowMs || at < nowMs - OVERSEER_LEDGER_WINDOW_MS) return undefined;
+  const failures = attempt.streak - 1;
+  const check = list.filter((e) => e.row.step === "retro.preflight_failed").at(-1)?.row.exit_class;
+  return { at, kind: "failed", row: { streak_failures: failures,
+    error: `${failures} automated retro attempt(s) in a row published nothing, by state/${RETRO_ATTEMPT_FILE}; ` +
+      (typeof check === "string" ? `the newest failed pre-publish check ended \`${check}\`` : "no pre-publish check recorded a failure") } };
+}
+
 function judgeHealth(events: readonly GardenerEvent[], nowMs: number, mtimeMs: number | undefined, failureOnly: boolean): { health?: Health; cadence?: number } {
   const cadence = gardenerCadenceMs(events.map((e) => e.at));
   const registryPasses = events.filter(e => e.row.step === "garden.pass");
@@ -396,8 +423,11 @@ function judgeHealth(events: readonly GardenerEvent[], nowMs: number, mtimeMs: n
     const last = [...failed, ...filing].sort((a, b) => a.at - b.at).at(-1)!;
     const lastError = String(last.row.error ?? last.row.reason ?? (last.row.heap_exhausted === true ? "heap_exhausted" :
       last.row.step === "garden.pass" ? `garden.pass exited ${String(last.row.exit)}` : ""));
-    const owned = failed.length === 0 && since.some((e) => e.kind === "filing_escalated");
-    return { cadence, health: { kind: "failure", failures: failed.length + filing.length, lastError, owned } };
+    // The retro's own publication notice owns the streak it already raised, unless that notice was never delivered.
+    const owned = failed.every((e) => e.row.streak_failures !== undefined) &&
+      since.some((e) => e.kind === "filing_escalated" && e.row.delivered !== false);
+    const streak = failed.find((e) => e.row.streak_failures !== undefined)?.row.streak_failures;
+    return { cadence, health: { kind: "failure", failures: Math.max(failed.length + filing.length, typeof streak === "number" ? streak : 0), lastError, owned } };
   }
   if (cadence !== undefined && !failureOnly) {
     const lastActivity = Math.max(events.at(-1)?.at ?? Number.NEGATIVE_INFINITY, mtimeMs ?? Number.NEGATIVE_INFINITY);
@@ -714,6 +744,8 @@ export function runGardenerOverseer(deps: GardenerOverseerPorts): OverseerPass {
   const registered = deps.registeredGardenNames?.();
   const rows = deps.readRows().filter(row => tsOf(row) >= nowMs - OVERSEER_LEDGER_WINDOW_MS && tsOf(row) <= nowMs);
   const events = groupEvents(rows, registered);
+  const streak = retroStreakEvent(deps.retroAttempt?.(), events.get("retro") ?? [], nowMs);
+  if (streak) events.set("retro", [...(events.get("retro") ?? []), streak].sort((a, b) => a.at - b.at));
   for (const [name, list] of events) {
     if (!receipts.has(name) && list.some((e) => e.kind === "pass" && typeof e.row.pr_url === "string" &&
       Array.isArray(e.row.acting) && typeof e.row.acting[0] === "string")) readReceipt(name);
@@ -1133,6 +1165,7 @@ export function productionGardenerOverseerPorts(opts: {
       if (!read.ok) throw new Error(`overseer ledger union incomplete: ${read.unread.length} file(s) unread`);
       return read.rows;
     },
+    retroAttempt: () => loadRetroAttemptRecord(join(opts.stateDir, RETRO_ATTEMPT_FILE)),
     prInfo: (url) => {
       const named = GITHUB_PR_URL.exec(url);
       if (!named) return undefined;

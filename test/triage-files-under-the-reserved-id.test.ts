@@ -148,9 +148,9 @@ async function runTriage(heldIds: string[], fileAs: (promptedId: string) => stri
             `- id: ${id}`, `  title: "a clean task filed for the W1-T2326 proof"`,
             "  repo: remudero", "  origin: architect", "  depends_on: []", "  type: implement", "  design: |", "    NO-INVARIANTS: synthetic lint fixture with no inherited behavior to preserve",
             "  verify: auto", "  status: queued", "  attempts: 0",
-            "  files: [test/triage-files-under-the-reserved-id.test.ts]", "  acceptance:",
+            "  files: [test/filed-fixture.test.ts]", "  acceptance:",
             '    - claim: "the thing holds"',
-            '      proof: "unit test: test/triage-files-under-the-reserved-id.test.ts"', "",
+            '      proof: "grep: the filed line in test/filed-fixture.test.ts"', "",
           ].join("\n"));
           return fakeWorker(`PROPOSED: file ${id} for feedback#${feedbackId}`);
         },
@@ -336,8 +336,8 @@ function incidentRecord(id: string, origin: string): string {
   return [`- id: ${id}`, `  title: "a fix with a title long enough that a re-serialising writer would fold it onto two lines"`,
     "  repo: remudero", `  origin: "${origin}"`, "  depends_on: []", "  type: implement", "  design: |",
     "    NO-INVARIANTS: synthetic fixture", "  verify: auto", "  status: queued", "  attempts: 0",
-    "  files: [test/triage-files-under-the-reserved-id.test.ts]", "  acceptance:", '    - claim: "it holds"',
-    '      proof: "unit test: it holds"', ""].join("\n");
+    "  files: [test/filed-fixture.test.ts]", "  acceptance:", '    - claim: "it holds"',
+    '      proof: "grep: the filed line in test/filed-fixture.test.ts"', ""].join("\n");
 }
 
 test("W1-T15471 criterion 2: rmd triage of an incident entry pushes the proposed task declaring the incident it ends", async (t) => {

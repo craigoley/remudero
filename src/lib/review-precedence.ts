@@ -28,6 +28,9 @@
  * W1-T15455: a hosted fix round waits for the work host's memory admission and then starts a run child whose own claim
  * never sees the review queue, so a round the pass had not claimed started past waiting reviews. The work host asks
  * {@link fixChildPrecedenceHold} after that admission and before the child starts; a yield keeps the round queued.
+ *
+ * W1-T17943: the hold above needs a width that is already short, so builds could fill the pool first and make it short.
+ * {@link reviewRoomHold} asks before each new build whether the reviews that want a worker still fit beside it.
  */
 import { fixedClock } from "./clock.js";
 import { priorBlockersFromLedger } from "./pr-blocker.js";
@@ -65,6 +68,28 @@ export const WIDTH_REASON_YIELDS: Readonly<Record<ReviewCapacityReason, boolean>
   "healthy-window": false,
 };
 
+/** W1-T17943: whether waiting reviews could use a worker that a build leaves free, under each width reason. A refused or unread
+ *  provider, an unhealthy reviewer or a flow share holds the width whatever the host has free, so no room is kept then. The map
+ *  is total, as {@link WIDTH_REASON_YIELDS} is. */
+export const WIDTH_REASON_KEEPS_ROOM: Readonly<Record<ReviewCapacityReason, boolean>> = {
+  "host-worker-budget": true,
+  "cpu-pressure": true,
+  "cpu-pressure-not-review": true,
+  "memory-pressure": true,
+  "memory-reserve": true,
+  "flow-allocation": false,
+  "provider-refused": false,
+  "provider-headroom": false,
+  "provider-telemetry-unavailable": false,
+  "telemetry-unavailable": false,
+  "review-unhealthy": false,
+  "review-latency-expanded": true,
+  "review-latency-uncorroborated": true,
+  "review-history-insufficient": true,
+  "backlog-not-sustained": true,
+  "healthy-window": true,
+};
+
 /** The width reasons under which a new fix round waits. A fix round repairs a pull request that is already queued, so W1-T17761
  *  leaves the shortages W1-T17747 added to builds alone. */
 const FIX_WIDTH_REASONS: ReadonlySet<string> = new Set([PRECEDENCE_WIDTH_REASON, "cpu-pressure"]);
@@ -93,19 +118,23 @@ export function reviewPrecedence(input: {
 
 type Row = Record<string, unknown>;
 type Log = (step: string, extra?: Record<string, unknown>) => void;
-type HeadView = { prNumber: number; headSha: string; checksState: string };
+type HeadView = { prNumber: number; headSha: string; checksState: string; checksGreenSince?: string };
 
-/** The green heads in `prs` whose newest `sweep.disposed` row names `awaiting-review` at the same head, with the
- *  time that wait began (`blocker_since`). A head with no readable start is left out. */
+/** The green heads in `prs` that wait for review, with the time each wait began. A head whose newest `sweep.disposed` row
+ *  names `awaiting-review` at this head waits since that row's `blocker_since`. Any other green head waits since its last
+ *  required check passed (`checksGreenSince`): a pass writes that row only when its walk of the pull request ends, so on
+ *  2026-12-21 #23086 was green at 21:08:59Z and had no such row until 21:28:57Z. A head with neither time is left out. */
 export function waitingGreenHeadsFromLedger(lines: readonly Row[], prs: readonly HeadView[]): WaitingGreenHead[] {
   if (prs.length === 0) return [];
   const prior = priorBlockersFromLedger(lines);
   const heads: WaitingGreenHead[] = [];
   for (const pr of prs) {
+    if (pr.checksState !== "green") continue;
     const blocker = prior.get(pr.prNumber);
-    const sinceMs = blocker?.since === undefined ? Number.NaN : Date.parse(blocker.since);
-    if (pr.checksState !== "green" || blocker?.blocker !== "awaiting-review" || !Number.isFinite(sinceMs)) continue;
-    if (blocker.headSha === undefined || blocker.headSha === pr.headSha) heads.push({ prNumber: pr.prNumber, sinceMs });
+    const recorded = blocker?.blocker === "awaiting-review" && (blocker.headSha === undefined || blocker.headSha === pr.headSha)
+      ? blocker.since : undefined;
+    const sinceMs = Date.parse(recorded ?? pr.checksGreenSince ?? "");
+    if (Number.isFinite(sinceMs)) heads.push({ prNumber: pr.prNumber, sinceMs });
   }
   return heads;
 }
@@ -121,7 +150,7 @@ interface PrecedenceReading { atMs: number; heads: readonly WaitingGreenHead[]; 
 // One process holds one daemon and its sweep passes. The fix claim decides on its own batch's reading, kept here; the build
 // dispatch decides on it only when no pass as new recorded the whole queue.
 let latestReading: PrecedenceReading | undefined;
-const heldSpells = new Set<PrecedenceLane>();
+const heldSpells = new Set<PrecedenceLane | "build-room">();
 // W1-T15291: when the daemon's build demand began; the fix-side mirror reads it in the same process.
 let buildDemandSinceMs: number | undefined;
 // W1-T15455: the daemon's configured cadence (its --poll-ms); the child-admission check uses it, never a fixed 60 s.
@@ -273,6 +302,21 @@ export function yieldingFixClaim<P extends { prNumber: number }>(surface: string
   };
 }
 
+/** The newest sweep reading a decision about the whole review queue uses, and how long it stands. One pass records both readings at one time; the claim's own stands alone, for two cadences, only when a later
+ *  pass recorded no whole queue. */
+function newestQueueReading(): { reading: PrecedenceReading; validMs: (cadenceMs: number) => number } | undefined {
+  const wholeQueue = childAdmissionReading !== undefined && (latestReading === undefined || childAdmissionReading.atMs >= latestReading.atMs);
+  const reading = wholeQueue ? childAdmissionReading : latestReading;
+  return reading && { reading, validMs: wholeQueue ? readingValidMs : (cadenceMs) => 2 * cadenceMs };
+}
+
+/** W1-T17764: how many green heads wait for review in the reading that holds a build, or undefined when no reading is
+ *  current. The daemon's idle restart asks it. Every waiting head counts, whatever its wait or the width reason. */
+export function greenHeadsWaitingForReview(nowMs: number, cadenceMs: number): number | undefined {
+  const newest = newestQueueReading();
+  return newest === undefined || nowMs - newest.reading.atMs > newest.validMs(cadenceMs) ? undefined : newest.reading.heads.length;
+}
+
 /** The daemon's build dispatch: a `REVIEW` hold for a new batch or lane refill while the newest sweep reading yields.
  *  It decides on the whole queue's reading, for as long as {@link readingValidMs} allows; when no pass as new recorded one,
  *  on the claim's, up to two cadences old. An older reading is no evidence of a wait. Other surfaces are never held.
@@ -283,17 +327,63 @@ export function reviewPrecedenceHold(surface: string, now: number | (() => numbe
   { control: "REVIEW"; detail: string; reason: string } | undefined {
   if (surface !== "dispatch" && surface !== "lane-refill") return undefined;
   // No sweep reading yet: nothing waits, and the injected clock is not advanced by a question that has no answer.
-  // One pass records both readings at one time. The claim's own stands alone only when a later pass recorded no whole queue.
-  const wholeQueue = childAdmissionReading !== undefined && (latestReading === undefined || childAdmissionReading.atMs >= latestReading.atMs);
-  const newest = wholeQueue ? childAdmissionReading : latestReading;
+  const newest = newestQueueReading();
   if (newest === undefined) return undefined;
   const nowMs = typeof now === "function" ? now() : now;
-  const validMs = wholeQueue ? readingValidMs(cadenceMs) : 2 * cadenceMs;
-  const reading = nowMs - newest.atMs <= validMs ? newest : { atMs: nowMs, heads: [], widthReason: undefined };
+  const reading = nowMs - newest.reading.atMs <= newest.validMs(cadenceMs) ? newest.reading : { atMs: nowMs, heads: [], widthReason: undefined };
   const precedence = decideReviewPrecedence("build", surface, reading, nowMs, cadenceMs, log, undefined, buildWaitingSinceMs);
   if (precedence.decision === "proceed") return undefined;
   const detail = waitingText(precedence.waiting, reading.widthReason);
   return { control: "REVIEW", detail, reason: `review precedence hold: ${detail}` };
+}
+
+/** The shared worker pool as a build start sees it: its size, the review lanes in it, the workers running now, how many of
+ *  those are reviews (`reviewWorkers`), the reviews running with or without a worker (`reviewRuns`: one that still sets up or
+ *  runs its proofs has none yet), and the builds already let in that have no worker yet (`startingBuilds`). */
+export interface WorkerPlaces { budget: number; reviewLanes: number; active: number; reviewWorkers: number; reviewRuns: number; startingBuilds: number }
+
+/** W1-T17943 (operator 2026-12-16: "Reviews first, same bound"): a `REVIEW` hold when one more build would take a worker that a
+ *  review wants. The reviews that want one are those running and those waiting in the newest sweep reading, up to the review
+ *  lanes. No limit changes: with no review waiting nothing is held, and builds always have the pool's other workers.
+ *  On 2026-12-22 six builds started together one minute after a start, with 16 pull requests queued, and reviews ran one at a
+ *  time from then on.
+ *
+ *  Before the first reading after `startedAtMs`, every review lane counts as wanted, so the first builds still start at once.
+ *  That guess ends after {@link BUILD_HOLD_MAX_READING_AGE_MS}, so a sweep that never reads the queue holds nothing for good.
+ *  `readPlaces` is asked only when a review may want a worker. */
+export function reviewRoomHold(surface: string, nowMs: number, cadenceMs: number, startedAtMs: number | undefined,
+  readPlaces: () => WorkerPlaces, log?: Log): { control: "REVIEW"; detail: string; reason: string } | undefined {
+  // Only a build start keeps room: intake, the retro and the daemon's other admissions are held as before.
+  if (surface !== "dispatch" && surface !== "lane-refill") return undefined;
+  const newest = newestQueueReading();
+  const counted = newest !== undefined && nowMs - newest.reading.atMs <= newest.validMs(cadenceMs) ? newest.reading : undefined;
+  const unread = newest === undefined && startedAtMs !== undefined && nowMs - startedAtMs <= BUILD_HOLD_MAX_READING_AGE_MS;
+  const reason = counted?.widthReason;
+  const usable = reason === undefined || !Object.hasOwn(WIDTH_REASON_KEEPS_ROOM, reason) || WIDTH_REASON_KEEPS_ROOM[reason as ReviewCapacityReason];
+  if (!unread && (counted === undefined || counted.heads.length === 0 || !usable)) {
+    heldSpells.delete("build-room");
+    return undefined;
+  }
+  const places = readPlaces();
+  const reviewWorkers = Math.min(places.active, places.reviewWorkers);
+  const reviews = Math.max(reviewWorkers, places.reviewRuns);
+  const others = places.active - reviewWorkers + places.startingBuilds;
+  const wanted = unread ? places.reviewLanes : Math.min(places.reviewLanes, reviews + counted!.heads.length);
+  if (others + 1 + wanted <= places.budget) {
+    heldSpells.delete("build-room");
+    return undefined;
+  }
+  const waiting = unread ? "the review queue is not counted yet" : `${counted!.heads.length} green head(s) wait for review`;
+  const detail = `${waiting}, ${wanted} review(s) want a worker and ${others} of ${places.budget} do other work`;
+  if (!heldSpells.has("build-room")) {
+    heldSpells.add("build-room");
+    log?.("sweep.budget_yield", {
+      lane: "build", surface, hold: "review-room", width_reason: reason, cadence_ms: cadenceMs,
+      waiting_heads: counted?.heads.map((head) => head.prNumber) ?? [], reviews_wanted: wanted, other_workers: others,
+      reviews_running: reviews, starting_builds: places.startingBuilds, host_worker_budget: places.budget,
+    });
+  }
+  return { control: "REVIEW", detail, reason: `review room hold: ${detail}` };
 }
 
 /** W1-T17811: a comparison review publishes nothing and takes a worker, so none starts while another pull request's green

@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { collectWorkerResult, spawnWorker, workerLedgerFields, createClaudeExecutableCache,
+import { collectWorkerResult, spawnWorker, workerEvidenceFields, workerLedgerFields, createClaudeExecutableCache,
   CLAUDE_BIN_ENV_OVERRIDE } from "#src/lib/worker.js";
 import { INIT_INSPECTION_LIMIT, INIT_TOOL_NAME_LIMIT } from "#src/lib/worker-init-summary.js";
 
@@ -19,7 +19,7 @@ async function collect(events: unknown[]) {
 }
 
 test("W1-T9642: an init message naming a plugin and skills is recorded on the worker row", async () => {
-  const row = workerLedgerFields(await collect([init({ plugins: [
+  const row = workerEvidenceFields(await collect([init({ plugins: [
     { name: "engineering", path: "/private/plugin" }, { name: "engineering", path: "/private/duplicate" },
   ], skills: ["engineering:code-review", "pdf", "pdf"], plugin_errors: [
     { plugin: "failed", path: "/private/failed", type: "generic-error", message: "private diagnostic" },
@@ -34,7 +34,7 @@ test("W1-T9642: an init message naming a plugin and skills is recorded on the wo
 });
 
 test("W1-T9642: an init message with no plugins field records the inventory as unknown, never empty", async () => {
-  const row = workerLedgerFields(await collect([init({ plugins: undefined, plugin_errors: undefined })]));
+  const row = workerEvidenceFields(await collect([init({ plugins: undefined, plugin_errors: undefined })]));
   assert.equal(row.plugin_inventory.state, "unknown");
   assert.equal(row.plugin_inventory.plugins, null);
   assert.deepEqual(row.plugin_inventory.skills, ["engineering:code-review", "pdf"]);
@@ -43,10 +43,10 @@ test("W1-T9642: an init message with no plugins field records the inventory as u
   const missing = await collect([]);
   for (const result of [missing, { ...missing, initSummary: undefined },
     { ...missing, provider: "codex" as const, initSummary: undefined }]) {
-    assert.deepEqual(workerLedgerFields(result).plugin_inventory, { state: "unknown", plugins: null,
+    assert.deepEqual(workerEvidenceFields(result).plugin_inventory, { state: "unknown", plugins: null,
       skills: null, agents: null, plugin_error_count: null });
   }
-  const empty = workerLedgerFields(await collect([init({ plugins: [], skills: [], agents: [], plugin_errors: [] })]));
+  const empty = workerEvidenceFields(await collect([init({ plugins: [], skills: [], agents: [], plugin_errors: [] })]));
   assert.deepEqual(empty.plugin_inventory, { state: "observed", plugins: [], skills: [], agents: [], plugin_error_count: 0 });
 });
 
@@ -70,7 +70,7 @@ test("W1-T9642: a loaded plugin never fails the run", async t => {
         yield { type: "result", subtype: "success", is_error: false, result: "ok", usage: {} };
       })()) as never,
     });
-    const row = workerLedgerFields(result);
+    const row = { ...workerLedgerFields(result), ...workerEvidenceFields(result) };
     assert.equal(result.isError, false);
     assert.equal(result.subtype, "success");
     assert.equal(row.verdict, "success");
@@ -81,7 +81,7 @@ test("W1-T9642: a loaded plugin never fails the run", async t => {
 });
 
 test("W1-T9642: plugin inventory bounds names and inspection and discards malformed or sensitive values", async () => {
-  const row = workerLedgerFields(await collect([init({ plugins: [null, "invalid", {},
+  const row = workerEvidenceFields(await collect([init({ plugins: [null, "invalid", {},
     { name: "engineering", path: "/private/plugin" }, { name: "sk-secret" }, { name: "../private" }],
     skills: ["engineering:code-review", "ghp_secret", "engineering:sk-secret", "https://private", 42],
     agents: "not-an-array", plugin_errors: "not-an-array" })]));
@@ -95,7 +95,7 @@ test("W1-T9642: plugin inventory bounds names and inspection and discards malfor
   assert.equal(JSON.stringify(row).includes("secret"), false);
   for (const field of ["plugins", "skills", "agents"]) {
     const names = Array.from({ length: INIT_INSPECTION_LIMIT + 5 }, (_, i) => `name-${i}`);
-    const bounded = workerLedgerFields(await collect([init({ [field]: field === "plugins"
+    const bounded = workerEvidenceFields(await collect([init({ [field]: field === "plugins"
       ? names.map(name => ({ name, path: "/private/plugin" })) : names })]));
     const evidence = field === "plugins" ? bounded.sdk_init_summary.pluginNames
       : field === "skills" ? bounded.sdk_init_summary.skillNames : bounded.sdk_init_summary.agentNames;
@@ -107,11 +107,11 @@ test("W1-T9642: plugin inventory bounds names and inspection and discards malfor
 });
 
 test("W1-T9642: optional agents remain unknown and only the first init supplies plugin evidence", async () => {
-  const absentAgents = workerLedgerFields(await collect([init({ agents: undefined })]));
+  const absentAgents = workerEvidenceFields(await collect([init({ agents: undefined })]));
   assert.equal(absentAgents.plugin_inventory.state, "unknown");
   assert.equal(absentAgents.plugin_inventory.agents, null);
   assert.equal(absentAgents.sdk_init_summary.agentNames.inputEntries, null);
-  const first = workerLedgerFields(await collect([init(), init({ plugins: [] }),
+  const first = workerEvidenceFields(await collect([init(), init({ plugins: [] }),
     { ...init({ plugins: [] }), subtype: "status" }]));
   assert.deepEqual(first.plugin_inventory.plugins, ["engineering"]);
 });

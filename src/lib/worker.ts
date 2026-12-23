@@ -16,6 +16,7 @@ import {
 } from "./worker-tool-lineage.js";
 import { canonicalToolInput } from "./tool-step-signature.js";
 import { errorSignatureLoopPredicate, hashToolCall, repeatedToolCallPredicate, type TurnSnapshot } from "./flight-signals.js";
+import { noteAgentStart } from "./agent-wait-heap.js";
 import { appendLedger, type LedgerLine } from "./ledger.js";
 import { LEDGER_FILENAME } from "./ledger-path.js";
 import { refusedReviewerModels } from "./reviewer-model-incidents.js";
@@ -77,6 +78,7 @@ import {
   workerShell,
   workerZdotdir,
   workerModel,
+  isWorkerProviderId,
   type Config,
   type WorkerProviderId,
 } from "./config.js";
@@ -93,7 +95,7 @@ import {
   type CompactionFailure,
 } from "./compaction.js";
 import { defaultIsPidAlive } from "./drain-lock.js";
-import { readBoundedProcessCwdCensus, type ProcessCwdCensus } from "./process-cwd-census.js";
+import { readBoundedProcessCwdCensus, readContainerId, type ProcessCwdCensus } from "./process-cwd-census.js";
 import { pgrepFailureMeansZero } from "./deployer.js";
 import { isHolderStale, type IsHolderStaleOpts } from "./fs-race-safe.js";
 import { buildWorkerEnv, billingMode, type BillingMode } from "./env.js";
@@ -119,11 +121,13 @@ import { routeModelTrial, type ModelTrial, type ModelTrialAssignment } from "./m
 import { loadDefaultPolicy } from "./policy.js";
 import { assertLiveSpawnAllowed } from "./spawn-guard.js";
 import { validateWorkerSettings, validateWorkerSettingsFile } from "./settings.js";
+import { resolveWorkerPolicyPaths } from "./worker-policy-paths.js";
 import { assertInstanceRegistryWorkerEnvironment, captureInstanceRegistryRuntimeFile, InstanceRegistryRuntimeError, runtimeInstanceRegistryPrivateFile } from "./instance-registry-selection.js";
 import { DEFAULT_TEARDOWN_SCRATCH_SWEEP_MAX_AGE_MS, reapWorkerScratch, sweepStaleWorkerScratch } from "./worker-scratch.js";
 import { assertLiveWriteAllowed, isTestRunner } from "./live-write-guard.js";
 // W1-T2777: share ensureInstallFresh's hash primitive; parallel implementations drift. See lib/install-hash.ts.
 import { hashInstallInputs, installHashMarkerPath } from "./install-hash.js";
+import { installCommand, installToolError, resolveInstallTool } from "./install-tool.js";
 import { configuredDependencySeedRoot, primeRefusalReceipt, SEED_PRIME_RECOVERY, seedPrimeChildEnv,
   type DependencyGenerationRefusalReceipt, type DependencySeedResult } from "./dependency-seeds.js";
 import { refreshCanonicalSeed } from "./typecheck-buildinfo.js";
@@ -208,6 +212,7 @@ import {
   recordCashCapacityShortfall,
   openWeightUsageUsd,
   OPENWEIGHT_MAX_COMPLETION_TOKENS,
+  foundryClaudeLadder,
   openWeightDeploymentReady,
   openWeightDeploymentHolds,
   openWeightEstimatedTokens,
@@ -603,6 +608,7 @@ export interface WorkerSelectionAssignment {
     propensity?: RoutingPropensity;
     experiment?: ExperimentIntentionToTreat;
     model_trial?: ModelTrialAssignment;
+    model_trial_elsewhere?: ModelTrialAssignment; // the task's trial, on a call that went to another provider
   };
   candidates: Array<{
     provider: WorkerProviderId;
@@ -745,21 +751,50 @@ export function noPrReportExcerpt(r: Pick<WorkerResult, "text" | "blocks">): str
   return trimmed ? capStderrExcerpt(trimmed, REPORT_EXCERPT_CAP) : undefined;
 }
 
+/** W1-T18003: the providers the router found eligible for the call this evidence describes, or undefined when it names none.
+ *  Reads a live result's evidence and the copy an older ledger row holds alike. */
+export function eligibleProvidersOf(evidence: unknown): WorkerProviderId[] | undefined {
+  const considered = (evidence as { assignment?: { value?: { routing?: { decision?: { considered?: unknown } } } } } |
+    undefined)?.assignment?.value?.routing?.decision?.considered;
+  if (!Array.isArray(considered)) return undefined;
+  const eligible = [...new Set(considered.filter((entry): entry is { provider: WorkerProviderId; eligible: true } =>
+    entry !== null && typeof entry === "object" && (entry as { eligible?: unknown }).eligible === true &&
+    isWorkerProviderId((entry as { provider?: unknown }).provider)).map((entry) => entry.provider))];
+  return eligible.length > 0 ? eligible : undefined;
+}
+
+/** W1-T18003: the full evidence of one worker call, written once, on its `worker.attempt` row. The rows that report the
+ *  call's result carry {@link workerLedgerFields}, whose `execution_attempt_id` names this evidence's `attemptId`. A
+ *  rotation keeps result rows in the live file and archives attempt rows, so a copy on both filled the live file. */
+export function workerEvidenceFields(r: WorkerResult): {
+  execution_evidence?: WorkerExecutionEvidenceV1;
+  capability_contract?: WorkerCapabilityContract;
+  mcp_boundary?: typeof WORKER_MCP_STRICT;
+  sdk_init_summary: WorkerInitSummary;
+  plugin_inventory: WorkerPluginInventory;
+} {
+  return {
+    ...(r.executionEvidence ? { execution_evidence: r.executionEvidence } : {}),
+    ...(r.capabilityContract ? { capability_contract: r.capabilityContract } : {}),
+    ...(r.mcpBoundary ? { mcp_boundary: r.mcpBoundary } : {}),
+    sdk_init_summary: r.initSummary ?? unavailableWorkerInitSummary(r.provider !== undefined && r.provider !== "claude"),
+    plugin_inventory: workerPluginInventory(r.initSummary),
+  };
+}
+
 /** Shared worker/brain-plane per-call telemetry prevents lane drift; verdict is CALL-, not RUN-level.
  * Keep interpretation on one row: quality_suspect/compaction_events establish trust;
  * compaction_configured/compaction_failures distinguish DISABLED, NEVER-NEEDED and FAILED;
  * max_turns records the cap; stderr_excerpt requires r.isError. Always emit served_model,
  * null when unknown; unreportable models never fail runs (W1-T6, W1-T36, W1-T2245, W1-T303, W1-T238, W1-T2572). */
 export function workerLedgerFields(r: WorkerResult): {
-  capability_contract?: WorkerCapabilityContract;
+  execution_attempt_id?: string;
+  eligible_providers?: string[];
   output_retention?: WorkerResult["outputRetention"];
   continuation?: WorkerContinuationReceipt;
-  execution_evidence?: WorkerExecutionEvidenceV1;
   mcp_isolation?: WorkerMcpIsolationEvidence;
   mcp_boundary?: typeof WORKER_MCP_STRICT;
   mcp_exposure?: WorkerMcpExposure;
-  sdk_init_summary: WorkerInitSummary;
-  plugin_inventory: WorkerPluginInventory;
   worker_exit?: WorkerExit["kind"];
   worker_exit_signal?: string;
   worker_exit_code?: number;
@@ -813,15 +848,15 @@ export function workerLedgerFields(r: WorkerResult): {
   };
 } {
   const stderrExcerpt = workerFailureExcerpt(r);
+  const eligibleProviders = eligibleProvidersOf(r.executionEvidence);
   return {
-    ...(r.capabilityContract ? { capability_contract: r.capabilityContract } : {}),
+    ...(r.executionEvidence ? { execution_attempt_id: r.executionEvidence.attemptId } : {}),
+    ...(eligibleProviders ? { eligible_providers: eligibleProviders } : {}),
     ...(r.outputRetention && Object.values(r.outputRetention)
       .some((output) => typeof output === "object" && output.state !== "complete") ? { output_retention: r.outputRetention } : {}),
     ...(r.mcpIsolation ? { mcp_isolation: r.mcpIsolation } : {}),
     ...(r.mcpBoundary ? { mcp_boundary: r.mcpBoundary } : {}),
     ...(r.mcpExposure ? { mcp_exposure: r.mcpExposure } : {}),
-    sdk_init_summary: r.initSummary ?? unavailableWorkerInitSummary(r.provider !== undefined && r.provider !== "claude"),
-    plugin_inventory: workerPluginInventory(r.initSummary),
     ...(r.exit ? { worker_exit: r.exit.kind } : {}),
     ...(r.exit?.kind === "signal" ? { worker_exit_signal: r.exit.signal } : {}),
     ...(r.exit?.kind === "exit" ? { worker_exit_code: r.exit.code } : {}),
@@ -839,7 +874,6 @@ export function workerLedgerFields(r: WorkerResult): {
     ...(r.egressUnenforced ? { egress_unenforced: r.egressUnenforced } : {}),
     ...(r.provider ? { provider: r.provider } : {}),
     ...(r.continuation ? { continuation: r.continuation } : {}),
-    ...(r.executionEvidence ? { execution_evidence: r.executionEvidence } : {}),
     model: r.model,
     ...(r.routedModel ? { routed_model: r.routedModel } : {}),
     ...(r.modelHealthState ? { model_health_state: r.modelHealthState } : {}),
@@ -1442,6 +1476,9 @@ export interface SpawnWorkerArgs {
    * catches a sink failure and does not start attributing terminal rows to an event it could not
    * write; routing and billing behavior stay unchanged when telemetry is unavailable. */
   onSelectionAssignment?: (assignment: WorkerSelectionAssignment) => void;
+  /** Called with the chosen shell-backed provider, and the model Codex would run, before its home, credential or process
+   * exists. A throw refuses the start and reaches the caller unchanged. Cash has no shell, so its own adapter boundary answers for it. */
+  assertProviderProven?: (provider: "claude" | "codex", model?: string) => void;
   draftRouting?: {
     lane: string;
     proposalId: string;
@@ -1504,6 +1541,8 @@ export interface SpawnWorkerArgs {
   signal?: AbortSignal;
   memoryAdmissionSinceMs?: number;
   memoryRankAs?: WorkerClass;
+  /** W1-T18116: the lane this call works for. The memory line's rows name it; it decides nothing. */
+  memoryLane?: string;
   onMemoryAdmissionEnd?: () => void;
   /** Observe the per-spawn worker-home reap this teardown already runs. `reapWorkerHome` ALREADY COMPUTES a {@link
    * WorkerHomeReapResult} naming what it removed and why, and that value was discarded in statement position until this.
@@ -1985,7 +2024,7 @@ export function workerSelectionAssignment(
           : decision.rule === "cash-trial" ? "assigned-by-cash-trial" : undefined,
       }),
       ...(experiment ? { experiment } : {}),
-      ...(args.modelTrial && input.provider === "claude" ? { model_trial: args.modelTrial } : {}),
+      ...(args.modelTrial ? { [input.provider === "claude" ? "model_trial" : "model_trial_elsewhere"]: args.modelTrial } : {}),
     },
     candidates: (input.capacities ?? (selected ? [selected] : [])).slice(0, 8).map(selectionCandidateSnapshot),
   };
@@ -2406,10 +2445,25 @@ function annotateClaudeCapacity(
 }
 
 let activeWorkerSpawns = 0;
+interface InProcessWorker { runId?: string; taskId?: string }
+const inProcessWorkers = new Set<InProcessWorker>();
 
 /** In-process worker occupancy plus live run children. Builds and reviews share this count. */
 export function activeWorkerCount(stateRoot?: string, probe?: RunChildProbe): number {
   return activeWorkerSpawns + liveRunChildCount(stateRoot, probe);
+}
+
+/** W1-T17943: whose workers this process runs itself: how many belong to a review run (`review-PR<n>-…`), and the tasks of the
+ *  others. A review here has no worker while it sets up or runs its proofs, and a build has none while it sets up, so neither
+ *  count is the count of the reviews or builds in flight. */
+export function inProcessWorkerOwners(): { reviewWorkers: number; tasks: ReadonlySet<string> } {
+  let reviewWorkers = 0;
+  const tasks = new Set<string>();
+  for (const { runId, taskId } of inProcessWorkers) {
+    if (runId?.startsWith("review-PR")) reviewWorkers++;
+    else if (taskId !== undefined) tasks.add(taskId);
+  }
+  return { reviewWorkers, tasks };
 }
 
 /** What a claim records in the host memory ledger (W1-T7093). Bookkeeping only: nothing reads it to admit work. */
@@ -2419,6 +2473,9 @@ export interface WorkerOccupancyReservation {
   ledger?: HostMemoryLedgerOptions;
   /** The learned-estimate store and the tree sampler (host-memory-learning.ts). Default: the shared ones. */
   learning?: Omit<LearnedReservationOptions, "ledger">;
+  /** The run and the task the worker belongs to; see {@link inProcessWorkerOwners}. */
+  runId?: string;
+  taskId?: string;
 }
 
 function claimWorkerOccupancy(): () => void {
@@ -2429,6 +2486,13 @@ function claimWorkerOccupancy(): () => void {
     released = true;
     activeWorkerSpawns = Math.max(0, activeWorkerSpawns - 1);
   };
+}
+
+/** Names the run of one worker beside {@link claimWorkerOccupancy}, until the returned release. */
+function nameWorker(run: InProcessWorker): () => void {
+  const named = { runId: run.runId, taskId: run.taskId };
+  inProcessWorkers.add(named);
+  return () => { inProcessWorkers.delete(named); };
 }
 
 /** The host memory reservation a claim opens beside its counter, at its class's LEARNED estimate; its tree's peak is
@@ -2488,11 +2552,13 @@ export async function withWorkerOccupancy<T>(
   reservation: WorkerOccupancyReservation = {},
 ): Promise<T> {
   const release = claimWorkerOccupancy();
+  const forgetWorker = nameWorker(reservation);
   const memory = currentRunChildReservationId() ? undefined : openOccupancyReservation(reservation);
   try {
     return await operation();
   } finally {
     release();
+    forgetWorker();
     memory?.releaseOccupancy();
   }
 }
@@ -2812,6 +2878,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
     signal: args.signal,
     sinceMs: args.memoryAdmissionSinceMs,
     ...(args.memoryRankAs === undefined ? {} : { rankAs: args.memoryRankAs }),
+    ...(args.memoryLane === undefined ? {} : { lane: args.memoryLane }),
     root: () => (args.config ?? loadConfig()).root,
     ...(args.runId ? { runId: args.runId } : {}),
     ...(args.taskId ? { taskId: args.taskId } : {}),
@@ -2881,6 +2948,8 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
     }
   }
   const releaseWorkerOccupancy = claimWorkerOccupancy();
+  const forgetWorker = nameWorker(args);
+  noteAgentStart();
   const memoryReservation = childReservationId ? undefined :
     (admission && "reservation" in admission ? admission.reservation : undefined) ??
       openOccupancyReservation({ workerClass: workerClassOf(args), root: args.config?.root });
@@ -3218,7 +3287,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
           cashFallbackRefusal(config, divertTools) ??
           (!env[FOUNDRY_CLAUDE_API_KEY_ENV] || !env[FOUNDRY_CLAUDE_ENDPOINT_ENV]
             ? "Foundry Opus endpoint or daemon key is absent" : undefined) ??
-          allowanceRefusal(["claude-opus-5-5"]);
+          allowanceRefusal(foundryClaudeLadder(args.model, "frontier", capabilities));
         if (refusal === undefined) {
           console.error(JSON.stringify({ event: "worker.provider.cash_opus_fallback", reason: "both subscriptions blocked", requested_model: args.model }));
           return await spawnFallback("cash", {
@@ -3249,7 +3318,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
             // A refused plain ladder does not remove the independently eligible Sonnet arm.
             models = [];
           }
-          if (canTrySonnet) models.push("claude-sonnet-5-5", ...cashSonnetAlternatives(executionFor("cash").prompt, config, args));
+          if (canTrySonnet) models.push(...foundryClaudeLadder(args.model, "balanced", capabilities), ...cashSonnetAlternatives(executionFor("cash").prompt, config, args));
           const candidates = models.filter(model => !avoided.includes(model));
           const eligible = candidates.filter(model => !paidCashDeployments.includes(model));
           const held = checkDraftFit
@@ -3365,6 +3434,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
       }),
     );
     if (selection.provider === "codex") {
+      args.assertProviderProven?.("codex", selection.capacity.model);
       const spawnCodex: NonNullable<NonNullable<SpawnWorkerArgs["providerRouting"]>["spawnCodex"]> =
         args.providerRouting?.spawnCodex ?? spawnCodexWorker;
       const execution = executionFor("codex");
@@ -3460,6 +3530,13 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
     routedClaudePreferenceBypass = preferenceBypass;
   }
   if (args.mountProvider === "codex") {
+    // No ProviderCapacity is read or fabricated on this path. The mount is the authority for
+    // choosing Codex; capacity remains an auction-only concept.
+    const named = args.model !== undefined && modelAllowed(args.model, config) &&
+      Object.values(capabilities?.codex ?? {}).some((byEffort) => Object.values(byEffort).some((models) => models.includes(args.model!)))
+      ? { model: args.model, effort: args.effort }
+      : undefined;
+    args.assertProviderProven?.("codex", named?.model ?? config.workerProviders?.codexModel);
     const spawnCodex: NonNullable<NonNullable<SpawnWorkerArgs["providerRouting"]>["spawnCodex"]> =
       args.providerRouting?.spawnCodex ?? spawnCodexWorker;
     const execution = executionFor("codex");
@@ -3469,12 +3546,6 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
     if (args.providerRouting?.spawnCodex === undefined) {
       assertLiveSpawnAllowed(`spawnCodexWorker for task ${args.taskId ?? "<no taskId>"}`);
     }
-    // No ProviderCapacity is read or fabricated on this path. The mount is the authority for
-    // choosing Codex; capacity remains an auction-only concept.
-    const named = args.model !== undefined && modelAllowed(args.model, config) &&
-      Object.values(capabilities?.codex ?? {}).some((byEffort) => Object.values(byEffort).some((models) => models.includes(args.model!)))
-      ? { model: args.model, effort: args.effort }
-      : undefined;
     const selectionAssignmentId = emitWorkerSelectionAssignment(args, {
       provider: "codex",
       // W1-T4615: for any other label (often a Claude alias) codexExecArgs runs the configured Codex
@@ -3535,11 +3606,12 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
     // body -- the tool schemas and the output contract add a bounded preamble -- and the estimate
     // deliberately OVER-states tokens, so using it rather than the fully serialized body can only
     // make the gate stricter.
+    const [foundryLead, ...foundryNext] = foundryClaudeLadder(args.model, args.cashOpusEmergency === true ? "frontier" : "balanced", capabilities);
     let openWeight: OpenWeightModelSelection = args.cashOpusEmergency === true
-      ? { model: "claude-opus-5-5", effort: args.effort ?? "medium", capability: "frontier", alternatives: [] }
+      ? { model: foundryLead!, effort: args.effort ?? "medium", capability: "frontier", alternatives: foundryNext }
       : args.cashSonnetEmergency === true
-      ? { model: "claude-sonnet-5-5", effort: args.effort ?? "medium", capability: "balanced",
-        alternatives: cashSonnetAlternatives(executionPrompt, config, args) }
+      ? { model: foundryLead!, effort: args.effort ?? "medium", capability: "balanced",
+        alternatives: [...foundryNext, ...cashSonnetAlternatives(executionPrompt, config, args)] }
       : selectOpenWeightModel(
       capabilities,
       args.model,
@@ -3749,6 +3821,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
       reapWorkerHome(workerHomeRoot, workerHome);
     }
   }
+  args.assertProviderProven?.("claude");
   // PREFLIGHT: resolve the real binary FRESH before any worker-home or keychain work. Throws ClaudeToolchainBlockedError,
   // never a raw ENOENT, naming every searched path and carrying `reasonClass: "blocked_toolchain"` so daemon.ts can classify
   // it duck-typed (W1-T113, W1-T91).
@@ -3883,12 +3956,15 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
     // rather than being silently dropped.
     const claudeBin = claudeTranscriptExecutable(resolvedClaudeBin, childEnv);
     const observeClaudeApiLaunch = captureClaudeApiLaunchObserver();
+    const workerPolicy = resolveWorkerPolicyPaths(privateSettings ?? JSON.parse(fs.readFileSync(args.settingsFile, "utf8")),
+      { root: config.root, operatorHome: realHome });
     const options: Options = {
       cwd: args.cwd,
       permissionMode: selectedPolicy && args.permissionMode !== "plan" ? DENY_FLOOR_FALLBACK_MODE : args.permissionMode,
       pathToClaudeCodeExecutable: claudeBin,
       env: childEnv,
-      settings: (privateSettings as Options["settings"]) ?? args.settingsFile,
+      // The committed template with its portable paths made absolute (W1-T18166).
+      settings: workerPolicy as Options["settings"],
       settingSources: WORKER_SETTING_SOURCES, // real value: settingSources: [] (see WORKER_SPAWN_ISOLATION above)
       includeHookEvents: true,
       // Run the CLI DETACHED into its own process group and session, so teardown reaches every descendant — including one
@@ -4019,7 +4095,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
       if (egressMode !== "off") {
         try {
           (args.egress?.checkVersion ?? assertWorkerEgressEnforcerVersion)(resolvedClaudeBin);
-          const policy = (privateSettings ?? JSON.parse(fs.readFileSync(args.settingsFile, "utf8"))) as { sandbox?: { network?: Record<string, unknown> } };
+          const policy = workerPolicy as { sandbox?: { network?: Record<string, unknown> } };
           egressProxy = await (args.egress?.startProxy ?? startWorkerEgressProxy)(policy);
           await verifyWorkerEgressProxy(egressProxy, diagnostic => {
             egressUnenforced = egressUnenforced ? `${egressUnenforced}; ${diagnostic}` : diagnostic;
@@ -4162,6 +4238,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
   }
   } finally {
     releaseWorkerOccupancy();
+    forgetWorker();
     memoryReservation?.releaseOccupancy();
   }
 }
@@ -6302,7 +6379,8 @@ export async function provisionWorktreeNodeModules(
   } = {},
 ): Promise<WorktreeNodeModulesOutcome> {
   const root = configuredDependencySeedRoot();
-  if (!root) return linkWorktreeNodeModules(repoDir, worktreePath, deps);
+  // The seed store reads npm's lockfile only; a pnpm checkout links the tree provisionDependencyTree made for it (W1-T17911).
+  if (!root || existsSync(join(worktreePath, "pnpm-lock.yaml"))) return linkWorktreeNodeModules(repoDir, worktreePath, deps);
   // Package-less worktrees have no dependency inputs to prime.
   if (!existsSync(join(worktreePath, "package.json")) && !existsSync(join(worktreePath, "package-lock.json"))) {
     (deps.warn ?? console.error)(`dependency seed provisioning refused: no dependency inputs in ${worktreePath}`);
@@ -6444,13 +6522,14 @@ export function dependencyInstallEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv 
 }
 
 function defaultInstallDependencies(dir: string, timeoutMs: number): void {
-  execFileSync("npm", ["ci", "--no-audit", "--no-fund"], {
-    cwd: dir,
-    stdio: "pipe",
-    timeout: timeoutMs,
-    killSignal: "SIGKILL",
-    env: dependencyInstallEnv(process.env),
-  });
+  const tool = resolveInstallTool(dir);
+  if (tool.kind === "refused") failDeps(tool.stage, tool.reason);
+  const { command, args, env } = installCommand(tool, dependencyInstallEnv(process.env), { npmArgs: ["ci", "--no-audit", "--no-fund"], proof: false });
+  try {
+    execFileSync(command, args, { cwd: dir, stdio: "pipe", timeout: timeoutMs, killSignal: "SIGKILL", env });
+  } catch (error) {
+    throw installToolError(tool, error);
+  }
 }
 
 function sleepSync(ms: number): void {
@@ -6459,7 +6538,7 @@ function sleepSync(ms: number): void {
 
 /** Install (or reuse) `<depsRoot>/<package>/<hash>/node_modules` for `worktreePath` and return it. Installed into a temp dir
  * BESIDE the target under an exclusive lock, then renamed, so a reader never sees half a tree; the tree dir carries copies of
- * the worktree's `package.json`/`package-lock.json`, so `linkWorktreeNodeModules`' hash compare reads a match. Throws
+ * the worktree's install inputs ({@link resolveInstallTool}), so `linkWorktreeNodeModules`' hash compare reads a match. Throws
  * {@link DepsProvisionFailure} on every failure. */
 function provisionDependencyTree(repoDir: string, worktreePath: string, packageName: string, opts: WorktreeAddDepsArg): string {
   const clock = opts.clock ?? systemClock;
@@ -6479,7 +6558,8 @@ function provisionDependencyTree(repoDir: string, worktreePath: string, packageN
     return treeNm;
   };
   if (existsSync(treeNm)) return reused();
-  if (!existsSync(join(worktreePath, "package-lock.json"))) failDeps("no_lockfile", `${worktreePath} has no package-lock.json`);
+  const tool = resolveInstallTool(worktreePath);
+  if (tool.kind === "refused") failDeps(tool.stage, tool.reason);
   const lockPath = join(pkgDir, `${hash}.lock`);
   if (acquireDepsLock(lockPath, treeNm, opts, clock, opts.sleepMs ?? sleepSync) === "reuse") return reused();
   const tmp = join(pkgDir, `.tmp-${hash}-${process.pid}-${randomUUID()}`);
@@ -6488,7 +6568,7 @@ function provisionDependencyTree(repoDir: string, worktreePath: string, packageN
     if (existsSync(treeNm)) return reused();
     const started = now();
     mkdirSync(tmp);
-    for (const f of ["package.json", "package-lock.json", ".npmrc"]) {
+    for (const f of tool.inputs) {
       if (existsSync(join(worktreePath, f))) writeFileSync(join(tmp, f), readFileSync(join(worktreePath, f)));
     }
     (opts.installDependencies ?? defaultInstallDependencies)(tmp, DEPS_INSTALL_TIMEOUT_MS);
@@ -7718,6 +7798,9 @@ export interface RunLockInfo {
   /** The writer's pid namespace (`/proc/self/ns/pid`), as test slots record it. Optional: a lock written before W1-T14319,
    * or off Linux, has none. A namespace, never a hostname, so the W1-T406 host-free identity for pid reuse stands. */
   pidNs?: string;
+  /** The writer's container ({@link readContainerId}): a restart changes `pidNs` and keeps this, so the namespace of a
+   * container that restarted is told from a live sibling's. Optional: absent outside Docker and in an older lock. */
+  containerId?: string;
 }
 
 /** Path of the sibling run.lock for a worktree (outside the working tree). */
@@ -7728,9 +7811,15 @@ export function runLockPath(worktreePath: string): string {
 /** The record a run lock stores: `info`, stamped with the writer's own pid namespace unless it names one, so a reaper in a
  * sibling container can tell an unprobeable pid from a dead one (W1-T14319). Every production writer builds its lock
  * through here; {@link writeRunLock} itself writes what it is given. */
-export function runLockRecord(info: RunLockInfo, pidNamespace: () => string | undefined = readPidNamespace): RunLockInfo {
+export function runLockRecord(
+  info: RunLockInfo, pidNamespace: () => string | undefined = readPidNamespace,
+  container: () => string | undefined = pidNamespace === readPidNamespace ? readContainerId : () => undefined,
+): RunLockInfo {
   const pidNs = info.pidNs ?? pidNamespace();
-  return pidNs === undefined ? info : { ...info, pidNs };
+  if (pidNs === undefined) return info;
+  // The container is this process's own, so it is never paired with a namespace the caller named.
+  const containerId = info.pidNs === undefined ? container() : undefined;
+  return { ...info, pidNs, ...(containerId === undefined ? {} : { containerId }) };
 }
 
 export function writeRunLock(worktreePath: string, info: RunLockInfo): void {
@@ -9261,17 +9350,19 @@ const EGRESS_IDLE_MS = 30_000;
 const EGRESS_READY_MS = 5_000;
 const SOCKS_REPLY = (status: number) => Buffer.from([5, status, 0, 1, 0, 0, 0, 0, 0, 0]);
 
-type EgressSettings = { sandbox?: { network?: { allowedDomains?: unknown } } };
+type EgressSettings = { sandbox?: { network?: { allowedDomains?: unknown; deniedDomains?: unknown } } };
+export const CONSOLE_HOST = "remudero-serve";
 
 export async function startWorkerEgressProxy(
   settings: unknown,
   connect: (host: string, port: number) => Socket = (h, p) => connectTcp(p, h),
 ): Promise<WorkerEgressProxy> {
-  const domains = (settings as EgressSettings | null)?.sandbox?.network?.allowedDomains;
+  const network = (settings as EgressSettings | null)?.sandbox?.network, domains = network?.allowedDomains;
   if (!Array.isArray(domains) || domains.length === 0 || domains.some(d => typeof d !== "string" || !/^[a-z0-9.-]+$/i.test(d))) {
     throw new WorkerEgressError("worker egress requires a non-empty exact-host allowlist");
   }
-  const allowed = new Set([...domains.map(d => d.toLowerCase()), "remudero-serve"]);
+  const allowed = new Set([...domains.map(d => d.toLowerCase()), CONSOLE_HOST]);
+  if (Array.isArray(network?.deniedDomains)) for (const denied of network.deniedDomains) allowed.delete(String(denied).toLowerCase());
   let control: { host: string; port: number } | undefined;
   const isControl = (host: string, port: number) => control?.host === host && control.port === port;
   const permits = (host: string, port: number) => (allowed.has(host.toLowerCase()) || isControl(host, port)) && Number.isInteger(port) && port > 0 && port <= 65535;

@@ -46,6 +46,7 @@ case "$1" in
   inspect) case "$*" in *.Source*) echo "$BACKUP_ROOT" ;; *) echo '/daemon|rmd-local:latest|/home/node/Remudero ' ;; esac ;;
   run)
     case "$*" in *STATE_SNAPSHOT_LINKS_EVERY_UNCHANGED_FILE*) exit "\${BACKUP_LINKS_RC:-0}" ;; esac
+    printf '%s\\n' "$@" > "$BACKUP_ROOT/snapshot-run-args"
     case "$BACKUP_MODE" in
       failed) echo 'image unavailable' >&2; exit 125 ;;
       silent) exit 0 ;;
@@ -487,6 +488,22 @@ test(`${PROOF}: every path snapshotState leaves out is left out of the free-spac
     assert.match(g.read().reason!, /not enough free space/);
     assert.equal(archivesOf(g.root).length, ARCHIVE_STAMPS.length);
   } finally { rmSync(g.dir, { recursive: true, force: true }); }
+});
+
+test(`${PROOF}: the copy cannot see a left-out directory, whichever image runs it`, () => {
+  // The copy runs a cached image that may predate the newest excluded path, while the estimate already leaves that
+  // path out: without the cover it would copy bytes the free-space check never counted.
+  const f = fixture();
+  try {
+    for (const rel of ["cache/rotation-digests", "cache/rotation-digests-kept", "cache/board", "daemon-slots"]) mkdirSync(join(f.root, "state", rel), { recursive: true });
+    const r = f.rung();
+    assert.equal(r.status, 0, r.stderr);
+    const args = readFileSync(join(f.root, "snapshot-run-args"), "utf8").split("\n");
+    const hidden = args.flatMap((arg, i) => (args[i - 1] === "--tmpfs" ? [arg.split(":")[0]] : []));
+    assert.deepEqual(hidden.sort(), ["/rmd-snapshot/state/cache/rotation-digests", "/rmd-snapshot/state/daemon-slots"],
+      "only listed directories that exist are covered: a missing one has no mount point under the read-only state");
+    assert.ok(args.includes(`${join(f.root, "state")}:/rmd-snapshot/state:ro`), "the state stays read-only");
+  } finally { rmSync(f.dir, { recursive: true, force: true }); }
 });
 
 test(`${PROOF}: W1-T16222 criterion 2: the free-space estimate leaves out every file the newest archive holds at the same path, size and mtime`, () => {
