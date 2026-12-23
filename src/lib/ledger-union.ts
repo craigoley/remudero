@@ -664,6 +664,9 @@ export interface OpenLedgerUnionOptions extends LedgerUnionOptions {
   /** W1-T11423: false skips a ROTATION unopened (the live file is never skipped). {@link ledgerRowsFor} passes
    *  the archives its key manifests say hold a requested key. */
   selectRotation?: (entry: LedgerCorpusEntry) => boolean;
+  /** W1-T18449: the only times the caller asks about. A rotation whose stored coverage meets none of them is skipped
+   *  unopened; one with no stored coverage is read. Rows are not cut here: the caller still filters them. */
+  windows?: ReadonlyArray<{ sinceMs: number; untilMs: number }>;
   /** W1-T11423: a parsed-row predicate applied with the union's own filters, BEFORE dedupe, so the replay
    *  Set holds only the rows this read keeps. */
   where?: (row: Record<string, unknown>) => boolean;
@@ -875,6 +878,7 @@ export async function* openLedgerUnion(
     opts.signal?.throwIfAborted();
     if (entry.path === livePath && !liveInitiallyExists) continue;
     if (rotationBeforeWindow(entry, minimumTs)) continue;
+    if (opts.windows !== undefined && entry.path !== livePath && await coveredOutside(stateDir, entry, opts.windows)) continue;
     let source: Readable | undefined;
     let gunzip: ReturnType<typeof createGunzip> | undefined;
     let input: Readable | undefined;
@@ -1339,6 +1343,14 @@ async function cachedArchiveCoverage(stateDir: string, entry: LedgerCorpusEntry)
   }
 }
 
+/** Whether stored coverage proves that an archive holds no row of any window; false when it has none. */
+async function coveredOutside(stateDir: string, entry: LedgerCorpusEntry, windows: ReadonlyArray<{ sinceMs: number; untilMs: number }>): Promise<boolean> {
+  const coverage = await cachedArchiveCoverage(stateDir, entry);
+  if (coverage === undefined) return false;
+  const [from, to] = [Date.parse(coverage.minTs ?? ""), Date.parse(coverage.maxTs ?? "")];
+  return windows.every((window) => from > window.untilMs || to < window.sinceMs);
+}
+
 /** Whether the live ledger's first row is stamped after `maximumTs`; false whenever that cannot be told. */
 function liveOpensAfter(livePath: string, maximumTs: number): boolean {
   let fd: number | undefined;
@@ -1373,8 +1385,11 @@ const yieldTurn = (): Promise<void> => new Promise<void>((resolve) => setImmedia
  */
 export async function readLedgerUnionRawLinesAsync(
   stateDir: string,
-  /** W1-T18008: `rotationLines` is {@link openLedgerUnion}'s, for a read by `step`; its steps must cover the read's. */
-  opts: LedgerUnionRawReadOptions & { untilTs?: string; rotationLines?: LedgerRotationLineStore } = {},
+  /** W1-T18008: `rotationLines` is {@link openLedgerUnion}'s, for a read by `step`; its steps must cover the read's.
+   *  `heldLines` is asked once for each archive, in reading order, before it is opened: the lines it returns are read
+   *  in the archive's place, through the same filters and dedupe, and `undefined` has the archive read as usual. */
+  opts: LedgerUnionRawReadOptions & { untilTs?: string; rotationLines?: LedgerRotationLineStore;
+    heldLines?: (entry: LedgerCorpusEntry) => Promise<string[] | undefined> } = {},
 ): Promise<LedgerUnionRawRead> {
   const lineStore = opts.rotationLines;
   if (lineStore !== undefined && !storeCoversSteps(lineStore, opts.step)) {
@@ -1440,13 +1455,9 @@ export async function readLedgerUnionRawLinesAsync(
       // Compaction combines nonadjacent rotations, so a later-stamped archive can hold earlier rows: only verified row
       // coverage can exclude one from the window's far side. Coverage already built is used; none is built here.
       // An archive with no current manifest is read once (rows filtered above), never streamed whole to build one first.
-      const coverage = await cachedArchiveCoverage(stateDir, entry);
-      if (coverage !== undefined) {
-        const { minTs, maxTs } = coverage;
-        if (Date.parse(minTs ?? "") > maximumTs || (minimumTs !== undefined && Date.parse(maxTs ?? "") < minimumTs)) return;
-      }
+      if (await coveredOutside(stateDir, entry, [{ sinceMs: minimumTs ?? -Infinity, untilMs: maximumTs }])) return;
     }
-    const stored = await lineStore?.get(entry);
+    const stored = (await opts.heldLines?.(entry)) ?? await lineStore?.get(entry);
     if (stored !== undefined) {
       await scanInSlices(Buffer.from(stored.join("\n")));
       return;

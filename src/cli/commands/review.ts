@@ -1802,7 +1802,7 @@ export const REVIEW_FOLLOW_UP_FILING_FAILED_STEP = "review.follow_up_filing_fail
 
 export async function publishOpsReviewFindings(stateDir: string, record: OpsReviewRecord,
   target: { prNumber: number | undefined; capped: boolean }, log: (step: string, extra?: Record<string, unknown>) => void,
-  land: typeof landReviewFindingsAsync = landReviewFindingsAsync, say?: (line: string) => void): Promise<"landed" | "refused" | "not_failed"> {
+  land: typeof landReviewFindingsAsync = landReviewFindingsAsync, say?: (line: string) => void): Promise<"landed" | "queued" | "refused" | "not_failed"> {
   if (record.state !== "failure" && !target.capped) return "not_failed";
   const refuse = (reason: string): "refused" => {
     log("review.record_write_failed", { pr_number: target.prNumber ?? null, head_sha: record.head_sha, destination: "plan_destination", reason });
@@ -1814,6 +1814,10 @@ export async function publishOpsReviewFindings(stateDir: string, record: OpsRevi
   const expectedPath = reviewFindingsRelPath(target.prNumber, record.head_sha);
   const pathRefusal = landed.refused?.find(refusal => refusal.path === expectedPath);
   if (pathRefusal !== undefined) return refuse(pathRefusal.reason);
+  if (landed.queued?.includes(expectedPath)) {
+    say?.(`remudero-review: findings for ${record.head_sha.slice(0, 7)} wait for the daemon's next private landing`);
+    return "queued";
+  }
   if (!landed.landed) return refuse(landed.error ?? "the findings landing produced no pull request");
   say?.(`remudero-review: findings for ${record.head_sha.slice(0, 7)} landed privately${landed.prUrl ? ` (${landed.prUrl})` : ""}`);
   return "landed";
