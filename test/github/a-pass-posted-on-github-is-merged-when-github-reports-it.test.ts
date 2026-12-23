@@ -74,7 +74,7 @@ const recordFor = (pr: OpenPrView) => ({ commentId: 7, row: {
 } });
 
 /** The real light-pass hook. The list it is served was read before the pass was posted, so it shows no verdict. */
-async function lightPass(t: TestContext, fresh: OpenPrView[], opts: { record?: SweepDeps["readReviewEvidenceRecord"]; listed?: OpenPrView[] } = {}) {
+async function lightPass(t: TestContext, fresh: OpenPrView[], opts: { record?: SweepDeps["readReviewEvidenceRecord"]; listed?: OpenPrView[]; effects?: Partial<SweepDeps> } = {}) {
   const root = stateRoot(t);
   const rows: Array<Record<string, unknown>> = [];
   const logged: Array<Record<string, unknown>> = [];
@@ -90,6 +90,7 @@ async function lightPass(t: TestContext, fresh: OpenPrView[], opts: { record?: S
     readReviewEvidenceRecord: opts.record ?? (async (pr) => recordFor(pr as OpenPrView)),
     readActionsStatusSummary: async () => ({ components: [], incidents: [] }), readBranchProtectionStrict: async () => false,
     updateBranch: (pr) => { seen.updated.push(pr.prNumber); return "updated"; },
+    ...opts.effects,
   };
   const hook = buildSweepLightHook("o", "r", { root } as never, effects.ledgerPath, "T18328", { tasks: [], byId: new Map() } as never,
     (step, extra) => { logged.push({ step, ...extra }); }, undefined, undefined, undefined, undefined, undefined, {
@@ -158,6 +159,18 @@ test("W1-T18328 criterion 2: invariant:only-a-trusted-pass-on-the-current-head-s
   const unlisted = await lightPass(t, [pull(1, HEAD)]);
   await inShim(async () => { await unlisted.hook(posted("e".repeat(40))); });
   assert.deepEqual([unlisted.seen.armed, unlisted.held()], [[], ["head_not_listed"]]);
+
+  // A passed gardener head that main now conflicts with: resolving it pushes a new head, which is the sweep's work.
+  const written: string[] = [];
+  const conflicted = pull(1, HEAD, { headRefName: "hot-file-garden-12", mergeState: "dirty",
+    mergeConflict: { files: [{ path: "plan/tasks.yaml", oursDeleted: 0, theirsDeleted: 1 }] } as OpenPrView["mergeConflict"] });
+  const dirty = await lightPass(t, [conflicted], { effects: {
+    readPlanRepairFacts: async () => ({ authorLogin: "remudero-fleet[bot]" }),
+    regenerateConflict: async () => { written.push("regenerated"); return { outcome: "pushed", newHeadSha: OTHER, paths: [] }; },
+    dispatchFix: () => { written.push("fix"); }, escalate: async () => { written.push("escalated"); },
+  } });
+  await inShim(async () => { await dirty.hook(posted(HEAD)); });
+  assert.deepEqual([written, dirty.seen.armed, dirty.held()], [[], [], ["merge_conflict"]]);
 });
 
 test("W1-T18328 criterion 3: a pass whose record follows its status by a few seconds is still merged", async (t) => {

@@ -1608,6 +1608,7 @@ export async function readPostedPass(
   if (fresh === undefined || fresh.headSha !== headSha) return "head_moved";
   if (fresh.reviewState !== "success") return "review_not_passed";
   if (fresh.isDraft === true || fresh.checksState !== "green") return "checks_not_green";
+  if (fresh.mergeState === "dirty") return "merge_conflict";
   if (readRecord === undefined) return "record_reader_absent";
   let rejection = "record_absent";
   for (const waitMs of [0, ...POSTED_PASS_RECORD_WAITS_MS]) {
@@ -1807,6 +1808,8 @@ export function buildSweepLightHook(
         // W1-T528: branch updates belong to the whole-snapshot selection, never this per-PR fan-out.
         const passes: Array<Promise<unknown>> = [runSweepLightPass(restPrs, {
           ...common,
+          // A posted pass only merges: the walk resolves an owned conflict before it asks `actionable`, and that pushes a head.
+          ...(postedHead === undefined ? {} : { regenerateConflict: undefined }),
           restartAdmission: scope?.admit,
           actionable: (d) => (mergeHold === undefined || d !== "mergeable") && (postedHead === undefined || d === "mergeable") &&
             lightPassActionable(d, fixRungAllowed, false, armAdmitted, fixAdmitted),
