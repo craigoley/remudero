@@ -1658,6 +1658,12 @@
       "grepHint": "Can the cadence trial cash:gpt-6.2-sol before a host entry exists?"
     },
     {
+      "path": "docs/recon/direct-merge-update-failed-causes.md",
+      "title": "Why `automerge.direct_merge_update_failed` rose from 2 rows to 17 (W1-T18298)",
+      "summary": "Read-only investigation. No code and no plan record changed.",
+      "grepHint": "Why `automerge.direct_merge_update_failed` rose from 2 rows to 17 (W1-T18298)"
+    },
+    {
       "path": "docs/recon/fact-history-memory.md",
       "title": "What the fact history costs a now@core instance, and what each reader needs of it (W1-T6369)",
       "summary": "STATUS: recon only. No `src/` file changes in this task, no production storage change and no cache release.",
