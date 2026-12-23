@@ -404,7 +404,7 @@ test("W1-T17908: wordisles joins in shadow mode and every row before it stays by
 });
 
 // The two shell readers REFUSE an unknown field, so the project layer is only safe to add because
-// both now list `project`, `github_repo` and `retired` as known-and-ignored. Each check below has
+// both now list `project`, `github_repo`, `retired` and `escalation_repository` as known-and-ignored. Each check below has
 // a control: the same fixture with an unknown field is refused, proving the probe can see a refusal.
 const BASH_BIN =
   ["/opt/homebrew/opt/bash/bin/bash", "/usr/local/bin/bash", "/usr/bin/bash", "/bin/bash"].find(existsSync) ?? "bash";
@@ -435,9 +435,9 @@ function shellRow(dir: string, extra: string): string {
   ].join("\n");
 }
 
-const PROJECT_FIELDS = "    project: wild-trails\n    github_repo: someone/demo\n    retired: false";
+const PROJECT_FIELDS = "    project: wild-trails\n    github_repo: someone/demo\n    retired: false\n    escalation_repository: someone/private";
 
-test("recycle-container and install-host-units accept the project layer's fields", (t) => {
+test("recycle-container and install-host-units accept the project layer's fields and an escalation repository", (t) => {
   const dir = fixtureDir(t);
   mkdirSync(join(dir, "state", "state"), { recursive: true });
   mkdirSync(join(dir, "claude"), { recursive: true });
