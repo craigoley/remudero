@@ -211,7 +211,7 @@ import {
 // Pure shared gate; dispatch-governor.ts explains why drain.ts cannot share it from here (W1-T342).
 import { checkDispatchGovernors, checkNewBuildReservation, governorDeferPayload, newBuildReservationPayload, type DispatchGovernorDeps, type DispatchGovernorVerdict, type MemoryReadTracker, type QuietHoursHoldResult } from "./dispatch-governor.js";
 import type { DrainedQueue, DrainedQueueReport } from "./product-plan-operation.js";
-import { assertRunnable, readTaskPrecondition, PlanError, TaskAdmissionError, type MergedResolver, type Plan, type Task, type TaskInputAnswer } from "./plan.js";
+import { assertRunnable, readTaskPrecondition, unmetTaskPrecondition, PlanError, TaskAdmissionError, type MergedResolver, type Plan, type Task, type TaskInputAnswer } from "./plan.js";
 import { composeSecondaryPlan, compositionHoldEdge, type CompositionHold, type CompositionRecordFailure } from "./task-lookup.js";
 import { resolveReleases, closedUnmergedRunBranchRefs, taskTargetsRepo, type DispatchFilterReason, type ReleaseResolution } from "./drain.js";
 import { createOpenPrBuildBackoffLogger, type OpenPrBuildBackoffPolicy } from "./open-pr-build-backoff.js";
@@ -5673,13 +5673,14 @@ export async function runDaemon(
       if (!blocked.has(task.id)) return { startable: task.id, wakeAtMs, awaitsEvidence };
       const claim = claimHeldDeferrals.get(task.id);
       const transientAt = environmentalBlocksThisRun.get(task.id);
+      const dated = unmetTaskPrecondition({ ...task, precondition: undefined }, { clock: daemonClock, inputAnswer: deps.taskInputAnswer });
       if (deps.isIndependentFailureBlocked?.(task.id)) {
         const retryAtMs = deps.independentFailureRetryAtMs?.(task.id);
         if (retryAtMs !== undefined && retryAtMs > now) wakeAtMs = Math.min(wakeAtMs, retryAtMs);
         else awaitsEvidence = true;
       } else if (claim !== undefined) wakeAtMs = Math.min(wakeAtMs, claim.untilMs);
       else if (transientAt !== undefined) wakeAtMs = Math.min(wakeAtMs, transientAt + ENVIRONMENTAL_BLOCK_COOLDOWN_MS);
-      else if (task.not_before !== undefined && now < Date.parse(task.not_before)) wakeAtMs = Math.min(wakeAtMs, Date.parse(task.not_before));
+      else if (dated?.reason === "not-before") wakeAtMs = Math.min(wakeAtMs, Date.parse(dated.not_before));
       else if (task.precondition !== undefined) wakeAtMs = Math.min(wakeAtMs, now + PARK_RECHECK_MS);
       // The ledger released this one; only this process still holds it, so a new process can start it.
       else if (independentFailureBlocksThisRun.has(task.id)) wakeAtMs = Math.min(wakeAtMs, now + 2 * PARK_MIN_WAIT_MS);
