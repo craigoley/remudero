@@ -1,14 +1,16 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import fs, { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import {
   execWhitelistedProof, judgeReview, judgeReviewAsync, parseWhitelistedProof,
-  ProofCannotLoadError, recordFailureTail, type ProofExecutor, type ReviewVerdict,
+  ProofCannotLoadError, recordFailureTail, reviewLanePr, type ProofExecutor, type ReviewVerdict,
 } from "#src/lib/review.js";
 import { runReview } from "#src/run-task.js";
 import { ghShim } from "#test/helpers/gh-shim.js";
+import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 import { REPO_ROOT as ROOT } from "#test/helpers/repo-root.js";
 
 const PROOF = "unit test: test/a-failed-proof-records-why-it-failed.test.ts";
@@ -123,4 +125,48 @@ test("W1-T6179: review.posted records the failure tail only for failed criteria"
     rmSync(root, { recursive: true, force: true });
     rmSync(gh.dir, { recursive: true, force: true });
   }
+});
+
+test("W1-T18455 criterion 4: the row of a posted review names the time its proofs stood in line", async (t) => {
+  const { dir } = ownedFixtureDir(t, "posted-proof-wait");
+  const sha = "abc1234def5678abc1234def5678abc1234def56", prUrl = "https://github.com/craigoley/remudero/pull/1";
+  const gh = ghShim([
+    { when: "/statuses?", stdout: "[[]]" }, { when: "reviews?", stdout: "[]" }, { when: "-X POST", stdout: "{}" },
+    { when: "pulls/1", stdout: JSON.stringify({ number: 1, state: "open", body: "", html_url: prUrl, head: { ref: "b", sha } }) },
+    { when: "pr diff", stdout: DIFF },
+  ]);
+  const slots = join(dir, "slots"), peer = join(slots, "proof-cpu", "peer.json");
+  mkdirSync(join(slots, "proof-cpu"), { recursive: true });
+  // 90% stalled leaves room for one proof, and a peer has it.
+  writeFileSync(peer, JSON.stringify({ pid: 4242, pidNs: "pid:[peer]", host: "peer" }));
+  const before = { PATH: process.env.PATH, RMD_TEST_SLOT_DIR: process.env.RMD_TEST_SLOT_DIR, HOME: process.env.HOME };
+  Object.assign(process.env, { PATH: `${gh.dir}:${before.PATH}`, RMD_TEST_SLOT_DIR: slots, HOME: dir });
+  const hostFiles: Record<string, string> = { "/proc/pressure/cpu": "some avg10=90.00 avg60=90.00 avg300=90.00 total=1\n", "/proc/stat": "" };
+  const real = fs.readFileSync;
+  const read = t.mock.method(fs, "readFileSync", ((path: fs.PathOrFileDescriptor, ...rest: [never]) =>
+    hostFiles[String(path)] ?? real(path, ...rest)) as typeof fs.readFileSync);
+  syncBuiltinESMExports();
+  t.after(() => {
+    read.mock.restore();
+    syncBuiltinESMExports();
+    for (const [name, value] of Object.entries(before)) if (value === undefined) delete process.env[name]; else process.env[name] = value;
+    rmSync(gh.dir, { recursive: true, force: true });
+  });
+  mkdirSync(join(dir, "state"));
+  symlinkSync(join(ROOT, "node_modules"), join(dir, "node_modules"), "dir");
+  writeFileSync(join(dir, "package.json"), '{"type":"module"}');
+  writeFileSync(join(dir, "marker.txt"), "passing marker\n");
+  const posted: Array<Record<string, unknown>> = [], startedMs = Date.now();
+  setTimeout(() => rmSync(peer), 1_500);
+  await reviewLanePr.admitted({ prUrl }, startedMs, () => runReview({
+    owner: "craigoley", repo: "remudero", prUrl,
+    task: { id: "W1-T18455", acceptance: [{ claim: "the marker is there", proof: "grep: no such marker in marker.txt" }] },
+    report: "", settingsFile: join(dir, "settings.json"), config: { root: dir, claudeBin: "/bin/true" },
+    log: (step, extra) => { if (step === "review.posted") posted.push(extra!); },
+    say: () => {}, account: (r) => r, spawnReviewer: false, ...{ platform: "linux" as NodeJS.Platform },
+    headCheckoutDir: dir, ledgerPath: join(dir, "state/ledger.ndjson"), runId: "PROOF-WAIT",
+    disarm: () => "not-armed", arm: () => "armed", readReviewReuseFacts: () => undefined,
+  }));
+  const waited = posted[0]!.proof_wait_ms as number;
+  assert.ok(waited > 0 && waited <= Date.now() - startedMs, `the row says ${waited}`);
 });
