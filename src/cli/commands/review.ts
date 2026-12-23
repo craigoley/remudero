@@ -68,7 +68,7 @@ import { reviewMounts, type ReviewTriagePullRequest } from "../../lib/review-tri
 import { CI_RISK_SCORED_STEP, ciRiskRowForHead, type CiRiskDiffReader } from "../../lib/ci-risk.js";
 import { ghUnauthorizedError, holdReviewRunLive, renewReviewPublisherToken, reviewClaimTakenOverBy, type ReviewIssueGateway,
   type ReviewTokenRenewal } from "../../lib/review.js";
-import { REVIEW_DECISION_STEP, REVIEWER_CHECKOUT_VANISHED_REASON, reviewHeartbeat, reviewOutboxEntryPath, reviewProofWaits, watchReviewerCheckout } from "../../lib/review.js";
+import { countingProofWaits, REVIEW_DECISION_STEP, REVIEWER_CHECKOUT_VANISHED_REASON, reviewHeartbeat, reviewOutboxEntryPath, reviewProofWaits, watchReviewerCheckout } from "../../lib/review.js";
 import { ensureDepsAsync, PROOF_INSTALL_ARGS, proofInstallEnv } from "../../lib/review.js";
 import { execFileRouted } from "../../lib/spawn-helper.js";
 import { targetProfileFor } from "../../lib/target-profiles.js";
@@ -2208,7 +2208,7 @@ export async function runReview(host: ReviewCommandHost, args: {
   // runTask, the fix lane), so the orphan judge never reads a running review's silence as a dead owner.
   const releaseLive = holdReviewRunLive(args.runId);
   try {
-    return await claimedReviewSpan();
+    return await countingProofWaits(claimedReviewSpan);
   } finally {
     releaseLive();
   }
@@ -3631,7 +3631,7 @@ export async function runReview(host: ReviewCommandHost, args: {
     // W1-T65/P15: per-criterion proof_exec, index-aligned to verdict.criteria.
     proof_exec: proofExec,
     // The review width judges how long reviews take without this time (review-capacity.ts summarizeReviewSettlements).
-    proof_wait_ms: Math.round(reviewProofWaits()?.stoodStillMs() ?? 0),
+    proof_wait_ms: Math.round(reviewProofWaits()!.stoodStillMs()),
     // W1-T72 (W1-T65 follow-up): LOUD legibility — true when execution fell
     // back to the keyword floor on EVERY criterion while at least one proof
     // was WRITTEN to be runnable (house dialect). NO blocking-behavior change:

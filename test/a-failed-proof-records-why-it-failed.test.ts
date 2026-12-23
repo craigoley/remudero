@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import {
   execWhitelistedProof, judgeReview, judgeReviewAsync, parseWhitelistedProof,
-  ProofCannotLoadError, recordFailureTail, reviewLanePr, type ProofExecutor, type ReviewVerdict,
+  ProofCannotLoadError, recordFailureTail, type ProofExecutor, type ReviewVerdict,
 } from "#src/lib/review.js";
 import { runReview } from "#src/run-task.js";
 import { ghShim } from "#test/helpers/gh-shim.js";
@@ -158,9 +158,10 @@ test("W1-T18455 criterion 4: the row of a posted review names the time its proof
   symlinkSync(join(ROOT, "node_modules"), join(dir, "node_modules"), "dir");
   writeFileSync(join(dir, "package.json"), '{"type":"module"}');
   writeFileSync(join(dir, "marker.txt"), "passing marker\n");
-  const posted: Array<Record<string, unknown>> = [], startedMs = Date.now();
+  const posted: Array<Record<string, unknown>> = [];
   setTimeout(() => rmSync(peer), 1_500);
-  await reviewLanePr.admitted({ prUrl }, startedMs, () => runReview({
+  // As `rmd review` by hand starts it: no sweep admitted it, so it has no lane.
+  await runReview({
     owner: "craigoley", repo: "remudero", prUrl,
     task: { id: "W1-T18455", acceptance: [{ claim: "the marker is there", proof: "grep: no such marker in marker.txt" }] },
     report: "", settingsFile: join(dir, "settings.json"), config: { root: dir, claudeBin: "/bin/true" },
@@ -168,7 +169,12 @@ test("W1-T18455 criterion 4: the row of a posted review names the time its proof
     say: () => {}, account: (r) => r, spawnReviewer: false, ...{ platform: "linux" as NodeJS.Platform },
     headCheckoutDir: dir, ledgerPath: join(dir, "state/ledger.ndjson"), runId: "PROOF-WAIT",
     disarm: () => "not-armed", arm: () => "armed", readReviewReuseFacts: () => undefined,
-  }));
-  const waited = posted[0]!.proof_wait_ms as number;
-  assert.ok(waited > 0 && waited <= Date.now() - startedMs, `the row says ${waited}`);
+  });
+  // The line's own row says how long the proof stood in it, so the review's row must name that time, not just some time.
+  const line = readFileSync(join(dir, "Remudero", "state", "ledger.ndjson"), "utf8").trim().split("\n")
+    .map((row) => JSON.parse(row) as { step: string; wait_ms: number; pr_url: string | null }).filter((row) => row.step === "proof.cpu_admission_wait");
+  assert.deepEqual(line.map((row) => row.pr_url), [null], "setup: this review's one proof stood in line once");
+  const stood = line[0]!.wait_ms, waited = posted[0]!.proof_wait_ms as number;
+  assert.ok(stood >= 100, `setup: the proof waited ${stood} ms`);
+  assert.ok(waited >= stood && waited <= stood + 1_000, `the review's row says ${waited} ms, the line says ${stood} ms`);
 });

@@ -3194,15 +3194,16 @@ class ReviewProofWaits {
   }
 }
 
-const proofWaitsByReview = new WeakMap<object, ReviewProofWaits>();
+const proofWaits = new AsyncLocalStorage<ReviewProofWaits>();
 
-/** The current review's proof waits; undefined for a proof that runs outside a review lane. */
+/** Run one review with a count of its own, whoever started it: a sweep, a run's own lane or `rmd review` by hand. */
+export function countingProofWaits<R>(review: () => R): R {
+  return proofWaits.run(new ReviewProofWaits(), review);
+}
+
+/** The current review's proof waits; undefined for a proof that runs outside a review. */
 export function reviewProofWaits(): ReviewProofWaits | undefined {
-  const lane = reviewLanePr.getStore();
-  if (lane === undefined) return undefined;
-  const waits = proofWaitsByReview.get(lane) ?? new ReviewProofWaits();
-  proofWaitsByReview.set(lane, waits);
-  return waits;
+  return proofWaits.getStore();
 }
 
 /** The async spawner every review proof runs through; `admit` is the host-wide CPU admission (W1-T15002). A proof that needs

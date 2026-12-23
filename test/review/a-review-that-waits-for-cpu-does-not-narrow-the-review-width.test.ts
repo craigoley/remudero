@@ -8,7 +8,7 @@ import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { selectAdaptiveReviewWidth, summarizeReviewSettlements, type ReviewCapacityPolicy } from "#src/lib/review-capacity.js";
-import { asyncProofSpawnerWith, reviewLanePr, reviewProofWaits } from "#src/lib/review.js";
+import { asyncProofSpawnerWith, countingProofWaits, reviewProofWaits } from "#src/lib/review.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 
 const MIN = 60_000;
@@ -58,7 +58,7 @@ test("W1-T18455 criterion 3: only time in which a proof waits and none runs coun
   const admissions: Array<() => void> = [];
   const spawn = asyncProofSpawnerWith(() => new Promise((resolve) => admissions.push(() => resolve({ release() {} }))));
   const settled = () => new Promise<void>((resolve) => setImmediate(resolve));
-  await reviewLanePr.admitted({}, Date.now(), async () => {
+  await countingProofWaits(async () => {
     const waits = reviewProofWaits()!, gate = join(dir, "gate");
     const first = spawn(process.execPath, ["-e", `while (!require("fs").existsSync(${JSON.stringify(gate)}));`], dir, 60_000);
     const second = spawn(process.execPath, ["-e", ""], dir, 60_000);
