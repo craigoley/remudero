@@ -2410,16 +2410,17 @@ export interface BlockedDispositionContext {
  *  `ctx.baseTask` that was also blocked warns, and anything else blocks. A VALUE OUTSIDE {@link
  *  RETIREMENT_REASONS} IS TREATED AS ABSENT — "present" means present AND legal, so a bogus string
  *  cannot slip past, and nothing here writes or infers one. Why: W1-T2487, W1-T2474. */
-/** W1-T12715: a needs_input block holds a queued task until its question is answered, so it must ask something. */
 /** W1-T18047: a title that names a known ledger step says which failure the task should reduce, so the record can say it too. */
 function afterCheckMissingViolations(task: Task): LintViolation[] {
   if (task.after_check !== undefined || task.retirement !== undefined) return [];
-  const words = new Set<string>(task.title.match(/[A-Za-z0-9_:-]+(?:\.[A-Za-z0-9_:-]+)+/g));
+  // The author gate lints a record built from its own fields only, which may hold no title.
+  const words = new Set<string>((task.title ?? "").match(/[A-Za-z0-9_:-]+(?:\.[A-Za-z0-9_:-]+)+/g));
   const named = LEDGER_STEPS.find(({ step }) => words.has(step));
   return named === undefined ? [] : [{ check: "after-check-missing", severity: "warn",
     message: `task ${task.id}'s title names the ledger step ${named.step}; add after_check: {step: ${named.step}} if this work should make that row rarer` }];
 }
 
+/** W1-T12715: a needs_input block holds a queued task until its question is answered, so it must ask something. */
 function needsInputViolations(task: Task): LintViolation[] {
   if (task.needs_input === undefined) return [];
   const out: LintViolation[] = [];

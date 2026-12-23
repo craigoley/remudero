@@ -141,6 +141,7 @@ test("W1-T18047 criterion 5: a missing after_check warns and a malformed one is 
   assert.match(warnings(record(""))[0]!.message, /judge_shadow\.skipped/);
   assert.deepEqual(warnings(record("  after_check: {step: judge_shadow.skipped}\n")), []);
   assert.deepEqual(warnings(record("", "Builds stop failing")), []);
+  assert.deepEqual(warnings({ ...record(""), title: undefined } as unknown as Task), [], "a record without a title is linted, not a crash");
   assert.equal("after_check" in record(""), false, "a record without the field reads exactly as before");
   assert.deepEqual(record("  after_check: {step: judge_shadow.skipped, match: {reason: stale, n: 2, ok: false}}\n").after_check, { step: "judge_shadow.skipped", match: { reason: "stale", n: 2, ok: false } });
   for (const bad of ["{step: ''}", "{}", "judge_shadow.skipped", "null", "[judge_shadow.skipped]", "{step: judge_shadow.skipped, window: 7}", "{step: judge_shadow.skipped, match: {}}", "{step: judge_shadow.skipped, match: stale}", "{step: judge_shadow.skipped, match: {reason: [a]}}"]) {
