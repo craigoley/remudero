@@ -5927,7 +5927,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     const priorHeadSha = currentMergeConflict !== undefined ? currentPinnedSha ?? review.headSha : review.headSha;
     const roundLedger = (deps.ledgerLines ?? (() => readLedgerLines(deps.ledgerPath)))();
     const refutedFlake = flakeClaimsForHead(roundLedger, opts.taskId, priorHeadSha, prNumber).length > 0;
-    const pendingScope = await pendingScopeAmendmentFor(roundLedger, opts.taskId, prNumber, priorHeadSha, opts.task.files,
+    const askedScope = await pendingScopeAmendmentFor(roundLedger, opts.taskId, prNumber, priorHeadSha, opts.task.files,
       async (rowHead) => {
         try {
           await (deps.scopeAmendmentGit ?? hostWorktreeGitAsync)(opts.worktreePath, ["merge-base", "--is-ancestor", rowHead, priorHeadSha], {});
@@ -5940,18 +5940,18 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         }
       });
     // W1-T14135: a refusal parks only the head that asked; a later head keeps the ordinary round it always had.
-    const askedEarlier = pendingScope !== undefined && pendingScope.head_sha !== priorHeadSha;
+    const scopeAnswer = askedScope && Array.isArray(askedScope.paths) ? await amendScope(askedScope.paths as string[],
+      askedScope.paths as string[], priorHeadSha, false, {}, askedScope.catalog === "ops" ? "ops" : undefined) : undefined;
+    const pendingScope = scopeAnswer?.kind === "refused" && askedScope?.head_sha !== priorHeadSha ? undefined : askedScope;
     let scopeMergeStartSha: string | undefined;
     let verifiedScopePaths: readonly string[] = [];
     let scopeMergeRecovery: ScopeMergeRecovery | undefined;
     let scopeRecoveryEvidence: string | undefined;
     let conflictRepairMainSha: string | undefined;
-    const scopeAnswer = pendingScope && Array.isArray(pendingScope.paths) ? await amendScope(pendingScope.paths as string[],
-      pendingScope.paths as string[], priorHeadSha, false, {}, pendingScope.catalog === "ops" ? "ops" : undefined) : undefined;
-    if (pendingScope && scopeAnswer && !(askedEarlier && scopeAnswer.kind === "refused")) {
+    if (pendingScope && Array.isArray(pendingScope.paths)) {
       const paths = pendingScope.paths as string[];
       const opsScope = pendingScope.catalog === "ops";
-      const resumed = scopeAnswer;
+      const resumed = scopeAnswer!;
       if (resumed.kind === "refused") deps.log("fix.commit_refused", { head_sha: priorHeadSha,
         reason: opsScope ? `${resumed.reason}: ${resumed.detail}` : resumed.detail, scope_amendment_detail: `NEEDS_SCOPE ${paths.join(",")}` });
       if (resumed.kind !== "amendment_merged") {
