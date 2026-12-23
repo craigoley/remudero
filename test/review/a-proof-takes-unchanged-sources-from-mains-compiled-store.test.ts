@@ -50,7 +50,7 @@ function checkout(root: string, name: string, files: Record<string, string> = {}
   return dir;
 }
 
-interface Fixture { root: string; home: string; engine: string; store: string; rows: Array<Record<string, unknown>>; fill: () => Promise<Record<string, unknown>> }
+interface Fixture { root: string; home: string; engine: string; store: string; rows: Array<Record<string, unknown>>; fill: (coverage?: string) => Promise<Record<string, unknown>> }
 
 /** An instance home, an engine tree with the real scripts, and the step the daemon runs to fill the store. */
 function fixture(t: TestContext, engineFiles: Record<string, string> = {}): Fixture {
@@ -64,8 +64,11 @@ function fixture(t: TestContext, engineFiles: Record<string, string> = {}): Fixt
   }
   const store = compiledSourceStoreRoot(join(home, "Remudero"));
   const rows: Array<Record<string, unknown>> = [];
-  const fill = async () => {
-    await fillCompiledSourceStore(engine, store, (step, extra) => rows.push({ step, ...extra }));
+  // Outside this suite's coverage session: a report on a fixture's module outlives the fixture and breaks the shard's.
+  const fill = async (coverage = "") => {
+    await fillCompiledSourceStore(engine, store, (step, extra) => rows.push({ step, ...extra }), async (script, args, cwd) =>
+      execFileSync(process.execPath, [script, ...args], { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"],
+        env: { ...process.env, NODE_V8_COVERAGE: coverage } }));
     return rows.at(-1) ?? {};
   };
   return { root, home, engine, store, rows, fill };
@@ -196,7 +199,8 @@ console.log(JSON.stringify(refused));
     setProofSandboxForTests(status);
     answer = asInstance(f, () => defaultProofSpawner(process.execPath, args, cwd, 60_000));
   } else {
-    answer = execFileSync(PROOF_SANDBOX_BINARY, [...bindOnly, process.execPath, ...withCompiledSources(args, f.store)], { cwd, encoding: "utf8" });
+    answer = execFileSync(PROOF_SANDBOX_BINARY, [...bindOnly, process.execPath, ...withCompiledSources(args, f.store)],
+      { cwd, encoding: "utf8", env: { ...process.env, NODE_V8_COVERAGE: "" } });
   }
   const refused = JSON.parse(answer) as string[];
   assert.deepEqual(refused, ["EROFS", "EROFS", "EROFS", "EBUSY", "EROFS"]);
@@ -214,9 +218,7 @@ test("W1-T18484 criterion 5: the filler compiles its own tree once and drops wha
   const old = ofClock(f.store);
   const days = (count: number) => new Date(Date.now() - count * 24 * 60 * 60 * 1000);
   for (const name of entries(f.store)) utimesSync(join(f.store, name), days(8), days(8));
-  const saved = process.env.NODE_V8_COVERAGE;
-  process.env.NODE_V8_COVERAGE = join(f.root, "coverage");
-  const second = await f.fill().finally(() => { process.env.NODE_V8_COVERAGE = saved ?? ""; });
+  const second = await f.fill(join(f.root, "coverage"));
   assert.deepEqual([second.compiled, second.kept, second.dropped], [0, 3, 0], "what main still holds stays, however old, and a filler under coverage makes the same entries");
   writeFileSync(join(f.engine, "src/lib/clock.ts"), `${CLOCK}// newer\n`);
   assert.deepEqual([(await f.fill()).compiled, existsSync(join(f.store, old))], [1, true], "an open pull request may still hold the older file");
