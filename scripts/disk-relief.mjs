@@ -19,7 +19,7 @@
 // ONE AT A TIME. A lock file holds the owner's pid and start time; a second run leaves at once. A pass that freed less
 // than WORTHWHILE_BYTES makes the next one wait RETRY_IDLE_MS, so a disk full of kept things costs one pass an hour.
 // A pass whose Codex prune ran out of time has more to free, so the next one doesn't wait.
-// Each pass writes one host_cleanup.disk_relief row to the ledger.
+// Each pass writes one host_cleanup.disk_relief row to the ledger, and a verdict that the beat carries to the gardener.
 //
 // USAGE  node disk-relief.mjs [--dry-run]     Exit 0: done, or nothing to do. Exit 1: a step failed; the row names it.
 import { execFileSync } from "node:child_process";
@@ -286,7 +286,11 @@ export async function main({ env = process.env, argv = process.argv.slice(2), no
     if (dryRun) console.log(JSON.stringify(row));
     else {
       fs.appendFileSync(path.join(state, "ledger.ndjson"), `${JSON.stringify(row)}\n`);
-      fs.writeFileSync(last, `${JSON.stringify({ at_ms: now, freed_bytes: result.freed_bytes, more: Object.values(result.freed).some(({ more }) => more) })}\n`);
+      // A failure once is often a busy file; the beat pages on this verdict only from the second pass in a row.
+      const failing = Object.fromEntries(Object.keys(result.failed ?? {}).map((name) => [name, (previous?.failing?.[name] ?? 0) + 1]));
+      const stuck = Object.entries(failing).filter(([, passes]) => passes > 1).map(([name, passes]) => `${name} failed in ${passes} passes in a row`);
+      const verdict = stuck.length ? `FAILED: ${stuck.join(", ")}` : "ok";
+      fs.writeFileSync(last, `${JSON.stringify({ at_ms: now, freed_bytes: result.freed_bytes, more: Object.values(result.freed).some(({ more }) => more), failing, verdict })}\n`);
     }
     return result.failed ? 1 : 0;
   } finally {
