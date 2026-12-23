@@ -124,11 +124,15 @@ export function createSharedRunFailureWatch(ctx: SharedRunFailureContext): Share
     // A blocked toolchain already stops every lane's builds and has its own notice.
     if (isSpawnInfraBlockedError(error)) return;
     checks = checks.then(() => escalateSharedRunFailure(task, ctx)).catch((reason: unknown) => {
+      // Recorded and not thrown: the notice is extra, so a check that fails must never end a lane.
       appendLedger(ctx.ledgerPath, { run_id: ctx.runId, task_id: "DAEMON", step: "daemon.shared_run_failure.check_failed",
         task, error: String((reason as Error | undefined)?.message ?? reason) });
     });
   };
-  const watch = (task: string, run: Promise<unknown>): void => void run.catch((error: unknown) => check(task, error));
+  const watch = (task: string, run: Promise<unknown>): void => void run.catch((error: unknown) => {
+    // The run's own caller still gets this error; here it only starts a check.
+    check(task, error);
+  });
   return {
     watch,
     settled: () => checks,
