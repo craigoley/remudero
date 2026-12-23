@@ -967,6 +967,19 @@ function outsideRecordedNamespace(pid: string, held: TestSlotHolder, read: (path
   return /^[0-9a-f]{12}$/.test(held.host) && containers.length === 1 && !containers[0]!.startsWith(held.host);
 }
 
+/**
+ * W1-T18016: true when a listed process is gone by the time it is read. It cannot hide a live namespace: while a pid
+ * namespace has any member its init lives, and an init that outlives the scan is in the listing and read there. If the
+ * gone process was that init, the kernel ended every member with it.
+ */
+function exitedDuringScan(pid: string, read: (path: string) => string): boolean {
+  try { read(`/proc/${pid}/status`); return false; }
+  catch (error) {
+    // Only "no such process" proves an exit; a refused or failed read is false, so the caller keeps the hold.
+    return goneProcess(error);
+  }
+}
+
 /** Namespace-id reuse or complete absence proves the old namespace's whole tree ended (W1-T12504). */
 export function probeRecordedPidNamespace(held: TestSlotHolder, host: ReservedTreeProbeHost = {}): ReservedTreeEvidence {
   const evidence = (state: ReservedTreeEvidence["state"], reason: string): ReservedTreeEvidence => ({
@@ -1031,7 +1044,8 @@ export function probeRecordedPidNamespace(held: TestSlotHolder, host: ReservedTr
       } catch (error) {
         // W1-T17038: the sweep's non-root user cannot read another user's link, so decide from what it can read.
         try { if (outsideRecordedNamespace(pid, held, read)) continue; }
-        catch { /* Reason: the fallback could not read this entry either, so the first error stands and keeps the hold. */ }
+        catch { /* Reason: the fallback could not read this entry either, so only a proven exit below can excuse it. */ }
+        if (exitedDuringScan(pid, read)) continue;
         unreadable.push(`${pid}: ${String(error)}`);
       }
     }
@@ -1913,7 +1927,16 @@ export interface NamespaceSweepRow {
   slot: string;
   outcome: "released" | "kept" | "skipped";
   reason: string;
+  /** W1-T18016: silent for {@link NAMESPACE_SWEEP_STUCK_MS} or more and still neither proven ended nor seen alive. */
+  stuck?: true;
 }
+
+/** W1-T18016: how long a slot must be silent before the sweep runs its proof. Terminal evidence decides, never age, so a
+ *  record that states no cadence is judged after one beat's time, not after {@link TEST_SLOT_LEASE_MS}. */
+export const NAMESPACE_SWEEP_SILENT_MS = TEST_SLOT_HEARTBEAT_MS;
+
+/** W1-T18016: past this silence a slot the sweep cannot judge is reported, no longer kept without a word. */
+export const NAMESPACE_SWEEP_STUCK_MS = 5 * 60_000;
 
 /**
  * W1-T15858 — free the slots of a container that is gone, from the host's initial pid namespace. A waiter inside a
@@ -1923,8 +1946,9 @@ export interface NamespaceSweepRow {
  * the recorded namespace after a complete scan, or its init started after the owner) and releases on "ended". When that
  * proof is inconclusive (a non-root host cannot read every /proc entry), it asks docker whether the owner container
  * still exists ({@link ownerContainerGone}).
- * Nothing new counts as evidence; heartbeat silence alone never releases. Only an aged foreign hold on this boot is
- * judged, each under the slot mutation guard, and the unlink re-checks the exact inode and bytes. It takes no slot.
+ * Nothing new counts as evidence; heartbeat silence alone never releases. Only a foreign hold on this boot silent past
+ * {@link NAMESPACE_SWEEP_SILENT_MS} is judged, each under the slot mutation guard, and the unlink re-checks the exact
+ * inode and bytes. It takes no slot.
  */
 export function sweepEndedNamespaceTestSlots(dir: string, opts: {
   host?: ReservedTreeProbeHost;
@@ -1957,12 +1981,14 @@ export function sweepEndedNamespaceTestSlots(dir: string, opts: {
       const age = judgeTestSlotHoldAge(held, { hostname: (opts.hostname ?? hostname)(), bootId: boot, pidNs: waiterNs,
         slotDir: dir, slot: Number(name.slice(5, -5)) }, clock.now());
       if (age === undefined) return row("skipped", "owner is local to this namespace: its own waiters judge it");
-      if (!age.aged) return row("kept", `foreign hold within its bound (${age.silentMs} ms silent of ${age.boundMs})`);
+      const boundMs = Math.min(age.boundMs, NAMESPACE_SWEEP_SILENT_MS);
+      if (age.silentMs <= boundMs) return row("kept", `foreign hold within its bound (${age.silentMs} ms silent of ${boundMs})`);
       const namespace = probeRecordedPidNamespace(structuredClone(held), opts.host ?? {});
       const evidence = namespace.state === "unknown" ? ownerContainerGone(held, takeCensus()) : namespace;
       if (evidence.state !== "ended") {
-        return row("kept", `owner not proven gone: pid namespace probe: ${namespace.reason}` +
+        const kept = row("kept", `owner not proven gone: pid namespace probe: ${namespace.reason}` +
           (evidence === namespace ? "" : `; container census: ${evidence.reason}`));
+        return namespace.state === "unknown" && age.silentMs >= NAMESPACE_SWEEP_STUCK_MS ? { ...kept, stuck: true } : kept;
       }
       const result = reclaimStaleLock(path, {
         parseHolder: raw => ({ holder: parseTestSlotHolder(raw) }),

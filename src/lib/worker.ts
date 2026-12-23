@@ -606,6 +606,7 @@ export interface WorkerSelectionAssignment {
     propensity?: RoutingPropensity;
     experiment?: ExperimentIntentionToTreat;
     model_trial?: ModelTrialAssignment;
+    model_trial_elsewhere?: ModelTrialAssignment; // the task's trial, on a call that went to another provider
   };
   candidates: Array<{
     provider: WorkerProviderId;
@@ -1991,7 +1992,7 @@ export function workerSelectionAssignment(
           : decision.rule === "cash-trial" ? "assigned-by-cash-trial" : undefined,
       }),
       ...(experiment ? { experiment } : {}),
-      ...(args.modelTrial && input.provider === "claude" ? { model_trial: args.modelTrial } : {}),
+      ...(args.modelTrial ? { [input.provider === "claude" ? "model_trial" : "model_trial_elsewhere"]: args.modelTrial } : {}),
     },
     candidates: (input.capacities ?? (selected ? [selected] : [])).slice(0, 8).map(selectionCandidateSnapshot),
   };
@@ -2412,10 +2413,25 @@ function annotateClaudeCapacity(
 }
 
 let activeWorkerSpawns = 0;
+interface InProcessWorker { runId?: string; taskId?: string }
+const inProcessWorkers = new Set<InProcessWorker>();
 
 /** In-process worker occupancy plus live run children. Builds and reviews share this count. */
 export function activeWorkerCount(stateRoot?: string, probe?: RunChildProbe): number {
   return activeWorkerSpawns + liveRunChildCount(stateRoot, probe);
+}
+
+/** W1-T17943: whose workers this process runs itself: how many belong to a review run (`review-PR<n>-…`), and the tasks of the
+ *  others. A review here has no worker while it sets up or runs its proofs, and a build has none while it sets up, so neither
+ *  count is the count of the reviews or builds in flight. */
+export function inProcessWorkerOwners(): { reviewWorkers: number; tasks: ReadonlySet<string> } {
+  let reviewWorkers = 0;
+  const tasks = new Set<string>();
+  for (const { runId, taskId } of inProcessWorkers) {
+    if (runId?.startsWith("review-PR")) reviewWorkers++;
+    else if (taskId !== undefined) tasks.add(taskId);
+  }
+  return { reviewWorkers, tasks };
 }
 
 /** What a claim records in the host memory ledger (W1-T7093). Bookkeeping only: nothing reads it to admit work. */
@@ -2425,6 +2441,9 @@ export interface WorkerOccupancyReservation {
   ledger?: HostMemoryLedgerOptions;
   /** The learned-estimate store and the tree sampler (host-memory-learning.ts). Default: the shared ones. */
   learning?: Omit<LearnedReservationOptions, "ledger">;
+  /** The run and the task the worker belongs to; see {@link inProcessWorkerOwners}. */
+  runId?: string;
+  taskId?: string;
 }
 
 function claimWorkerOccupancy(): () => void {
@@ -2435,6 +2454,13 @@ function claimWorkerOccupancy(): () => void {
     released = true;
     activeWorkerSpawns = Math.max(0, activeWorkerSpawns - 1);
   };
+}
+
+/** Names the run of one worker beside {@link claimWorkerOccupancy}, until the returned release. */
+function nameWorker(run: InProcessWorker): () => void {
+  const named = { runId: run.runId, taskId: run.taskId };
+  inProcessWorkers.add(named);
+  return () => { inProcessWorkers.delete(named); };
 }
 
 /** The host memory reservation a claim opens beside its counter, at its class's LEARNED estimate; its tree's peak is
@@ -2494,11 +2520,13 @@ export async function withWorkerOccupancy<T>(
   reservation: WorkerOccupancyReservation = {},
 ): Promise<T> {
   const release = claimWorkerOccupancy();
+  const forgetWorker = nameWorker(reservation);
   const memory = currentRunChildReservationId() ? undefined : openOccupancyReservation(reservation);
   try {
     return await operation();
   } finally {
     release();
+    forgetWorker();
     memory?.releaseOccupancy();
   }
 }
@@ -2887,6 +2915,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
     }
   }
   const releaseWorkerOccupancy = claimWorkerOccupancy();
+  const forgetWorker = nameWorker(args);
   noteAgentStart();
   const memoryReservation = childReservationId ? undefined :
     (admission && "reservation" in admission ? admission.reservation : undefined) ??
@@ -4173,6 +4202,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
   }
   } finally {
     releaseWorkerOccupancy();
+    forgetWorker();
     memoryReservation?.releaseOccupancy();
   }
 }
@@ -9275,17 +9305,19 @@ const EGRESS_IDLE_MS = 30_000;
 const EGRESS_READY_MS = 5_000;
 const SOCKS_REPLY = (status: number) => Buffer.from([5, status, 0, 1, 0, 0, 0, 0, 0, 0]);
 
-type EgressSettings = { sandbox?: { network?: { allowedDomains?: unknown } } };
+type EgressSettings = { sandbox?: { network?: { allowedDomains?: unknown; deniedDomains?: unknown } } };
+export const CONSOLE_HOST = "remudero-serve";
 
 export async function startWorkerEgressProxy(
   settings: unknown,
   connect: (host: string, port: number) => Socket = (h, p) => connectTcp(p, h),
 ): Promise<WorkerEgressProxy> {
-  const domains = (settings as EgressSettings | null)?.sandbox?.network?.allowedDomains;
+  const network = (settings as EgressSettings | null)?.sandbox?.network, domains = network?.allowedDomains;
   if (!Array.isArray(domains) || domains.length === 0 || domains.some(d => typeof d !== "string" || !/^[a-z0-9.-]+$/i.test(d))) {
     throw new WorkerEgressError("worker egress requires a non-empty exact-host allowlist");
   }
-  const allowed = new Set([...domains.map(d => d.toLowerCase()), "remudero-serve"]);
+  const allowed = new Set([...domains.map(d => d.toLowerCase()), CONSOLE_HOST]);
+  if (Array.isArray(network?.deniedDomains)) for (const denied of network.deniedDomains) allowed.delete(String(denied).toLowerCase());
   let control: { host: string; port: number } | undefined;
   const isControl = (host: string, port: number) => control?.host === host && control.port === port;
   const permits = (host: string, port: number) => (allowed.has(host.toLowerCase()) || isControl(host, port)) && Number.isInteger(port) && port > 0 && port <= 65535;
