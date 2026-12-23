@@ -192,11 +192,16 @@ export function onlyWriteOnlyBaselineRefreshes(prFiles: readonly string[] | unde
   return causes.length > 0 && causes.every((f) => f === WRITE_ONLY_LEDGER_BASELINE);
 }
 
-/** W1-T17930 — is a main change to the PR's own files the only thing that refreshes it? A refresh-relevant path beside the
- *  overlap, an unread or cut list, or no overlap at all answers no. */
+/** W1-T17930 — is a main change to the PR's own files the only thing that refreshes it, leaving out the write-only ledger step
+ *  baseline, whose gate the merged-tree check runs too (W1-T18270)? Any other refresh-relevant path beside the overlap, an
+ *  edit to that gate's script when the baseline is one, an unread or cut list, or no other overlap at all answers no. */
 export function onlyOwnFilesRefresh(prFiles: readonly string[] | undefined, base: BaseChangedFiles | undefined): boolean {
-  if (distanceRefreshCause(0, prFiles, base, Infinity).reason !== "distance-overlap") return false;
-  return distanceRefreshCause(0, prFiles, base, Infinity, { pastOwnFilesBound: true }).reason === undefined;
+  if (prFiles === undefined || base === undefined) return false;
+  const gated = base.files.includes(WRITE_ONLY_LEDGER_BASELINE);
+  if (gated && [...prFiles, ...base.files].includes(WRITE_ONLY_LEDGER_GATE_SCRIPT)) return false;
+  const rest = gated ? { ...base, files: base.files.filter((f) => f !== WRITE_ONLY_LEDGER_BASELINE) } : base;
+  if (distanceRefreshCause(0, prFiles, rest, Infinity).reason !== "distance-overlap") return false;
+  return distanceRefreshCause(0, prFiles, rest, Infinity, { pastOwnFilesBound: true }).reason === undefined;
 }
 
 /** W1-T9536 — the PR's own non-plan files (`undefined` when unread or cut short) and main's files

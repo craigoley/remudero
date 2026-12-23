@@ -3,7 +3,8 @@
  *
  * A project thread cannot reach the host, so every ledger question waited for a host session to run a script by hand.
  * A thread now commits `requests/<id>.json` to the `log-requests` branch. The daemon it names marks the request seen,
- * runs one fold at a time in a low-priority child that is given no credential, and commits `answers/<id>.md`.
+ * reads the ledger once for all waiting requests of a similar window (W1-T18374), in one low-priority child that is given no
+ * credential, and commits every `answers/<id>.md` of that read together.
  *
  * INVARIANT answers-change-nothing: a pass never posts a status, comment or pull request, never writes any ref but
  * `refs/heads/log-requests`, refuses a destination GitHub does not report private (checked before every write), and
@@ -38,6 +39,8 @@ export const LOG_REQUEST_LIGHT_START_BYTES = 3.5 * GIB;
 /** A running fold stops itself below this, and its request waits for memory again. */
 export const LOG_REQUEST_STOP_BYTES = 3 * GIB;
 const LIGHT_WINDOW_MS = 24 * 60 * 60_000;
+/** The longest window each shared read takes, in the order the reads run: a short request never waits for a long one's files. */
+const READ_WINDOWS_MS = [LIGHT_WINDOW_MS, 7 * LIGHT_WINDOW_MS, Infinity] as const;
 export const LOG_REQUEST_CHILD_HEAP_MB = 1_024;
 /** The child's exit code when it stopped to give memory back. */
 export const LOG_REQUEST_MEMORY_EXIT = 75;
@@ -48,7 +51,7 @@ export const LOG_REQUEST_ATTEMPTS = 3;
 /** How long a request for another instance may stay unseen before the core daemon says that nobody took it. */
 export const LOG_REQUEST_UNSEEN_MS = 60 * 60_000;
 
-export type LogRequestRun = { outcome: "answered"; answer: LogRequestAnswer } | { outcome: "memory" } | { outcome: "failed"; why: string };
+export type LogRequestRun = { outcome: "answered"; answers: LogRequestAnswer[] } | { outcome: "memory" } | { outcome: "failed"; why: string };
 
 export interface LogRequestPorts {
   destination: () => { owner: string; repo: string } | { off: string };
@@ -58,7 +61,8 @@ export interface LogRequestPorts {
   /** True on the core daemon, which closes requests that no daemon can take. */
   primary: boolean;
   headroom: () => number | undefined;
-  run: (requestText: string) => Promise<LogRequestRun>;
+  /** One read of the ledger for all of `requestTexts`; the answers come back in their order. */
+  run: (requestTexts: readonly string[]) => Promise<LogRequestRun>;
   log: (step: string, extra: Row) => void;
   clock: Clock;
 }
@@ -75,8 +79,12 @@ const REQUEST_PATH = /^requests\/([a-z0-9][a-z0-9-]{2,60})\.json$/;
 const seenPath = (id: string): string => `seen/${id}.json`;
 const answerPath = (id: string): string => `answers/${id}.md`;
 
+/** One request by its name, more by their number. */
+const named = (requests: ReadonlyArray<{ id: string }>): string => (requests.length === 1 ? requests[0]!.id : `${requests.length} requests`);
+
 interface TreeEntry { sha: string; size: number }
 interface Seen { state: string; attempts: number }
+interface OpenRequest { id: string; text: string; request: LogRequest; seen: Seen }
 
 /** The branch as one pass uses it. Every write re-reads the head, so it never undoes a commit made meanwhile. */
 function branchOf(ports: LogRequestPorts, destination: { owner: string; repo: string }) {
@@ -132,16 +140,19 @@ function branchOf(ports: LogRequestPorts, destination: { owner: string; repo: st
   return { head, files, text, write };
 }
 
-export type LogRequestPassResult = { state: "off" | "idle" | "waiting" | "failed"; why?: string } | { state: "closed"; id: string; outcome: "answered" | "refused" };
+export type LogRequestPassResult = { state: "off" | "idle" | "waiting" | "failed"; why?: string } | { state: "closed"; answered: string[]; refused: string[] };
 
 /**
- * One daemon's pass over the branch, closing at most one request. It holds the last branch head it found nothing to do
+ * One daemon's pass over the branch. It holds the last branch head it found nothing to do
  * at, so an unchanged branch costs one read every {@link LOG_REQUEST_POLL_MS}. Never throws.
  */
 export function createLogRequestPass(ports: LogRequestPorts): () => Promise<LogRequestPassResult> {
   let lastPollMs = -Infinity;
   let settledHead: string | undefined;
-  const firstSeenUnclaimedMs = new Map<string, number>();
+  /** When this daemon first saw each open request. */
+  const firstSeenMs = new Map<string, number>();
+  /** How many requests the next read of a window length takes, after one was stopped. */
+  const takeNext = new Map<number, number>();
 
   const pass = async (): Promise<LogRequestPassResult> => {
     const destination = ports.destination();
@@ -153,64 +164,102 @@ export function createLogRequestPass(ports: LogRequestPorts): () => Promise<LogR
     const files = head === undefined ? new Map<string, TreeEntry>() : await branch.files(head);
     if (ports.primary && files.get("README.md")?.sha !== blobSha(guide)) await branch.write("log-requests: write the guide (W1-T18063)", { "README.md": guide });
 
-    const close = async (id: string, outcome: "answered" | "refused", page: string, extra: Row): Promise<LogRequestPassResult> => {
-      const commit = await branch.write(`log-requests: ${outcome === "answered" ? "answer" : "refuse"} ${id} (W1-T18063)`, { [answerPath(id)]: page });
-      ports.log(LOG_REQUEST_CLOSED_STEP, { request: id, outcome, instance: ports.instance[0], commit, ...extra });
-      return { state: "closed", id, outcome };
+    const answered: string[] = [];
+    const refused: string[] = [];
+    /** Closes requests in one commit: a page and one row for each. */
+    const close = async (pages: ReadonlyArray<{ id: string; page: string; why?: string; extra?: Row }>): Promise<void> => {
+      if (pages.length === 0) return;
+      const verb = pages.every((p) => p.why !== undefined) ? "refuse" : "answer";
+      const commit = await branch.write(`log-requests: ${verb} ${named(pages)}`, Object.fromEntries(pages.map((p) => [answerPath(p.id), p.page])));
+      for (const { id, why, extra } of pages) {
+        (why === undefined ? answered : refused).push(id);
+        ports.log(LOG_REQUEST_CLOSED_STEP, { request: id, outcome: why === undefined ? "answered" : "refused", instance: ports.instance[0], commit,
+          ...(why === undefined ? {} : { why }), ...extra });
+      }
     };
-    const refuse = (id: string, why: string): Promise<LogRequestPassResult> => close(id, "refused", renderLogRefusal(id, why, ports.clock.iso()), { why });
+    const refusal = (id: string, why: string) => ({ id, why, page: renderLogRefusal(id, why, ports.clock.iso()) });
+
+    const open = new Map([...files].sort((a, b) => a[0].localeCompare(b[0])).flatMap(([path, entry]) => {
+      const id = REQUEST_PATH.exec(path)?.[1];
+      return id === undefined || files.has(answerPath(id)) ? [] : [[id, entry] as const];
+    }));
+    for (const id of firstSeenMs.keys()) if (!open.has(id)) firstSeenMs.delete(id);
+    for (const id of open.keys()) if (!firstSeenMs.has(id)) firstSeenMs.set(id, ports.clock.now());
 
     let waiting = false;
-    for (const [path, entry] of [...files].sort((a, b) => a[0].localeCompare(b[0]))) {
-      const id = REQUEST_PATH.exec(path)?.[1];
-      if (id === undefined || files.has(answerPath(id))) continue;
+    const refusals: Array<ReturnType<typeof refusal>> = [];
+    const mine: OpenRequest[] = [];
+    for (const [id, since] of firstSeenMs) {
+      const entry = open.get(id)!;
       const oversized = entry.size > LOG_REQUEST_MAX_BYTES;
       const text = oversized ? "" : await branch.text(entry);
       const parsed = oversized ? { ok: false as const, why: `the request is larger than ${LOG_REQUEST_MAX_BYTES} bytes` } : parseLogRequest(text);
-      const named = parsed.ok ? parsed.request.instance : "instance" in parsed ? parsed.instance : undefined;
-      if (named !== undefined && !ports.instance.includes(named)) {
+      const instance = parsed.ok ? parsed.request.instance : "instance" in parsed ? parsed.instance : undefined;
+      if (instance !== undefined && !ports.instance.includes(instance)) {
         if (!ports.primary || files.has(seenPath(id))) continue;
-        const nowMs = ports.clock.now();
-        const since = firstSeenUnclaimedMs.get(id) ?? nowMs;
-        firstSeenUnclaimedMs.set(id, since);
-        if (nowMs - since >= LOG_REQUEST_UNSEEN_MS) return await refuse(id, `no daemon answers for "${named}": it is not running, it is parked, or no instance has that name`);
-        waiting = true;
+        if (ports.clock.now() - since >= LOG_REQUEST_UNSEEN_MS) refusals.push(refusal(id, `no daemon answers for "${instance}": it is not running, it is parked, or no instance has that name`));
+        else waiting = true;
         continue;
       }
       if (!parsed.ok) {
-        if (named === undefined && !ports.primary) continue;
-        return await refuse(id, parsed.why);
+        if (instance !== undefined || ports.primary) refusals.push(refusal(id, parsed.why));
+        continue;
       }
-      return await answer(id, text, parsed.request, files.get(seenPath(id)));
+      const mark = files.get(seenPath(id));
+      const seen: Seen = mark === undefined ? { state: "new", attempts: 0 } : JSON.parse(await branch.text(mark)) as Seen;
+      if (seen.attempts >= LOG_REQUEST_ATTEMPTS) refusals.push(refusal(id, `the read was cut off ${seen.attempts} times by a daemon restart; ask for a shorter window or fewer steps`));
+      else mine.push({ id, text, request: parsed.request, seen });
     }
+    await close(refusals);
+    const windowMs = ({ request }: OpenRequest): number => (request.untilMs ?? ports.clock.now()) - request.sinceMs;
+    for (const [at, longest] of READ_WINDOWS_MS.entries()) {
+      const group = mine.filter((r) => windowMs(r) <= longest && windowMs(r) > (READ_WINDOWS_MS[at - 1] ?? -Infinity))
+        .sort((a, b) => b.request.sinceMs - a.request.sinceMs);
+      if (group.length > 0 && !(await readTogether(group, longest))) waiting = true;
+    }
+    if (answered.length + refused.length > 0) return { state: "closed", answered, refused };
     settledHead = waiting ? undefined : head;
     return { state: waiting ? "waiting" : "idle" };
 
-    async function answer(id: string, text: string, request: LogRequest, mark: TreeEntry | undefined): Promise<LogRequestPassResult> {
-      const seen: Seen = mark === undefined ? { state: "new", attempts: 0 } : JSON.parse(await branch.text(mark)) as Seen;
-      const note = async (state: string, attempts: number): Promise<void> => {
-        await branch.write(`log-requests: ${id} is ${state} (W1-T18063)`,
-          { [seenPath(id)]: `${JSON.stringify({ instance: ports.instance[0], state, attempts, at: ports.clock.iso() })}\n` });
-      };
-      if (seen.attempts >= LOG_REQUEST_ATTEMPTS) {
-        return refuse(id, `the read was cut off ${seen.attempts} times by a daemon restart; ask for a shorter window or fewer steps`);
-      }
-      const light = (request.untilMs ?? ports.clock.now()) - request.sinceMs <= LIGHT_WINDOW_MS;
+    /** Marks requests in one commit; one that already says so is not marked again. */
+    async function mark(requests: readonly OpenRequest[], state: string, attempts: (seen: Seen) => number): Promise<void> {
+      const changed = requests.filter(({ seen }) => seen.state !== state || seen.attempts !== attempts(seen));
+      if (changed.length === 0) return;
+      await branch.write(`log-requests: ${named(changed)} ${changed.length === 1 ? "is" : "are"} ${state}`, Object.fromEntries(changed.map(({ id, seen }) =>
+        [seenPath(id), `${JSON.stringify({ instance: ports.instance[0], state, attempts: attempts(seen), at: ports.clock.iso() })}\n`])));
+    }
+
+    /** One read for `group`, the shortest reach first. False while any of it still waits. */
+    async function readTogether(group: readonly OpenRequest[], longest: number): Promise<boolean> {
       const free = ports.headroom();
-      if (free === undefined || free < (light ? LOG_REQUEST_LIGHT_START_BYTES : LOG_REQUEST_START_BYTES)) {
-        if (seen.state !== "waiting for memory") await note("waiting for memory", seen.attempts);
-        return { state: "waiting", why: "memory" };
+      if (free === undefined || free < (longest <= LIGHT_WINDOW_MS ? LOG_REQUEST_LIGHT_START_BYTES : LOG_REQUEST_START_BYTES)) {
+        await mark(group, "waiting for memory", (seen) => seen.attempts);
+        return false;
       }
-      await note("running", seen.attempts + 1);
-      const run = await ports.run(text);
-      if (run.outcome === "memory") {
-        await note("waiting for memory", seen.attempts);
-        return { state: "waiting", why: "memory" };
+      // A restart ends a read as a stop does, but forgets `takeNext`; the marks on the branch still say how often it happened.
+      const cutOff = Math.max(...group.map((r) => r.seen.attempts));
+      const batch = group.slice(0, takeNext.get(longest) ?? Math.ceil(group.length / 2 ** cutOff));
+      const asked = batch.map((r) => ({ ...r, seen: { state: "running", attempts: r.seen.attempts + 1 } }));
+      await mark(batch, "running", (seen) => seen.attempts + 1);
+      const run = await ports.run(batch.map((r) => r.text));
+      if (run.outcome === "answered") {
+        takeNext.delete(longest);
+        await close(batch.map(({ id, text, request }, i) => {
+          const answer = run.answers[i]!;
+          const violation = automationRedactionViolation(answer);
+          return violation !== undefined ? refusal(id, `the answer was withheld by the ${violation.code} check`)
+            : { id, page: renderLogAnswer(id, text, answer, ports.clock.iso()), extra: { form: request.form, rows: answer.read.rows, files: answer.read.files, shared: batch.length } };
+        }));
+        return batch.length === group.length;
       }
-      if (run.outcome === "failed") return refuse(id, `the read failed: ${run.why}`);
-      const violation = automationRedactionViolation(run.answer);
-      if (violation !== undefined) return refuse(id, `the answer was withheld by the ${violation.code} check`);
-      return close(id, "answered", renderLogAnswer(id, text, run.answer, ports.clock.iso()), { form: request.form, rows: run.answer.read.rows, files: run.answer.read.files });
+      if (run.outcome === "failed" && batch.length === 1) {
+        await close([refusal(batch[0]!.id, `the read failed: ${run.why}`)]);
+        return group.length === 1;
+      }
+      // Half as many next time, those with the shortest reach, so a read that was stopped still gets some of them answered.
+      takeNext.set(longest, Math.max(1, Math.floor(batch.length / 2)));
+      await mark(asked, run.outcome === "memory" ? "waiting for memory" : "waiting for a smaller read", (seen) => seen.attempts - 1);
+      return false;
     }
   };
 
@@ -239,11 +288,11 @@ export interface LogRequestChildOptions {
 }
 
 /**
- * Runs one request in a child at the lowest priority. The child gets the request on stdin, which stays open: when this
+ * Runs one read in a child at the lowest priority. The child gets the requests on stdin, which stays open: when this
  * daemon ends, the pipe closes and the child ends with it. It is handed no credential, because it calls nothing.
  */
-export function logRequestChildRunner(opts: LogRequestChildOptions): (requestText: string) => Promise<LogRequestRun> {
-  return (requestText) => new Promise((resolve) => {
+export function logRequestChildRunner(opts: LogRequestChildOptions): (requestTexts: readonly string[]) => Promise<LogRequestRun> {
+  return (requestTexts) => new Promise((resolve) => {
     const env = opts.env ?? process.env;
     const child = (opts.spawnChild ?? spawn)(process.execPath,
       [...(opts.execArgv ?? process.execArgv), `--max-old-space-size=${LOG_REQUEST_CHILD_HEAP_MB}`, opts.entry, LOG_REQUEST_CHILD_FLAG, opts.stateDir],
@@ -258,7 +307,9 @@ export function logRequestChildRunner(opts: LogRequestChildOptions): (requestTex
       if (code === LOG_REQUEST_MEMORY_EXIT) return resolve({ outcome: "memory" });
       if (code === 0) {
         try {
-          return resolve({ outcome: "answered", answer: JSON.parse(out) as LogRequestAnswer });
+          const answers = JSON.parse(out) as LogRequestAnswer[];
+          if (answers.length === requestTexts.length) return resolve({ outcome: "answered", answers });
+          return resolve({ outcome: "failed", why: "the child did not answer every request" });
         } catch {
           // deliberate: a cut-off answer is a failed read, and the requester is told so.
           return resolve({ outcome: "failed", why: "the child ended without a whole answer" });
@@ -275,7 +326,7 @@ export function logRequestChildRunner(opts: LogRequestChildOptions): (requestTex
         // deliberate: the child already ended, or this host refuses the call: the fold is bounded by its memory checks either way.
       }
     }
-    child.stdin!.write(`${JSON.stringify(requestText)}\n`);
+    child.stdin!.write(`${JSON.stringify(requestTexts)}\n`);
   });
 }
 

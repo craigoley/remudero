@@ -3,13 +3,15 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { EventEmitter } from "node:events";
+import { mkdirSync, readdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { LOG_REQUEST_MEMORY_EXIT, LOG_REQUEST_STOP_BYTES, logRequestChildRunner } from "#src/lib/log-request-answers.js";
 import { fieldNameRefusal, logRequestGuide, parseLogRequest, renderLogAnswer, type LogRequestAnswer } from "#src/lib/log-request.js";
-import { answerLogRequest, logRequestChildMain } from "#src/log-request-child.js";
+import { answerLogRequests, logRequestChildMain } from "#src/log-request-child.js";
 import { writeLedger } from "#test/helpers/ledger-fixture.js";
 
 type Row = Record<string, unknown>;
@@ -36,7 +38,7 @@ function ledger(t: TestContext): string {
 async function ask(dir: string, request: Row): Promise<LogRequestAnswer> {
   const parsed = parseLogRequest(JSON.stringify({ instance: "core", since: SINCE, ...request }));
   assert.ok(parsed.ok, parsed.ok ? "" : parsed.why);
-  return answerLogRequest(dir, parsed.request);
+  return (await answerLogRequests(dir, [parsed.request]))[0]!;
 }
 
 test("W1-T18063 criterion 1: each of the six questions is answered from the archives and the live file, a replayed row counting once", async (t) => {
@@ -196,21 +198,21 @@ test("W1-T18063 criterion 4: a real child answers at the lowest priority with no
   const run = logRequestChildRunner({ entry: CHILD, stateDir: dir, env: { ...process.env, GH_TOKEN: "x", ANTHROPIC_API_KEY: "y" },
     spawnChild: ((file: string, args: string[], o: { env: NodeJS.ProcessEnv }) => { started.env = o.env; return spawn(file, args, o as object); }) as unknown as typeof spawn,
     setPriority: (_pid, nice) => { started.nice = nice; } });
-  const result = await run(COUNT);
+  const result = await run([COUNT]);
   assert.ok(result.outcome === "answered", JSON.stringify(result));
-  assert.equal(result.answer.read.rows, 3);
+  assert.equal(result.answers[0]!.read.rows, 3);
   assert.equal(started.nice, 19);
   assert.deepEqual(Object.keys(started.env!).filter((k) => !["PATH", "HOME", "TMPDIR", "LANG", "TZ"].includes(k)), []);
-  const refused = await run("{}");
+  const refused = await run(["{}"]);
   assert.ok(refused.outcome === "failed" && /instance must name/.test(refused.why), JSON.stringify(refused));
 });
 
 test("W1-T18063 criterion 5: a read stops when memory runs low or its daemon ends", async (t) => {
   const dir = ledger(t);
-  const input = (): PassThrough => { const s = new PassThrough(); s.write(`${JSON.stringify(COUNT)}\n`); return s; };
+  const input = (): PassThrough => { const s = new PassThrough(); s.write(`${JSON.stringify([COUNT])}\n`); return s; };
   const printed: string[] = [];
   assert.equal(await logRequestChildMain(dir, { input: input(), print: (x) => { printed.push(x); }, headroom: () => LOG_REQUEST_STOP_BYTES }), 0);
-  assert.equal(JSON.parse(printed[0]!).read.rows, 3);
+  assert.equal(JSON.parse(printed[0]!)[0].read.rows, 3);
   const ended = input();
   ended.end();
   const slow = writeLedger(Array.from({ length: 60_000 }, (_, i) => row("build.done", at(1), { i })), { scope: t }).dir;
@@ -230,11 +232,48 @@ test("W1-T18063: each way a child can end becomes one outcome", async () => {
       });
       return child;
     }) as unknown as typeof spawn });
-    return run(COUNT);
+    return run([COUNT]);
   };
   assert.deepEqual(await end({ code: LOG_REQUEST_MEMORY_EXIT }), { outcome: "memory" });
   assert.deepEqual(await end({ code: 0, out: "{" }), { outcome: "failed", why: "the child ended without a whole answer" });
+  assert.deepEqual(await end({ code: 0, out: "[]" }), { outcome: "failed", why: "the child did not answer every request" });
   assert.match(JSON.stringify(await end({ code: 134, err: "FATAL ERROR: JavaScript heap out of memory" })), /more than 1 GiB of memory/);
   assert.match(JSON.stringify(await end({ code: null, signal: "SIGKILL" })), /ended with SIGKILL/);
   assert.match(JSON.stringify(await end({ code: null, error: new Error("spawn ENOENT") })), /spawn ENOENT/);
+});
+
+test("W1-T18374 criterion 2: a shared read gives each request the answer it would get alone", async (t) => {
+  const dir = ledger(t);
+  const requests: Row[] = [
+    { form: "count", per: "day", steps: ["build.done"] },
+    { form: "count", per: "hour", steps: ["build.done", "build.start"], until: at(3) },
+    { form: "count_by", by: ["outcome"], steps: ["build.done", "fix.done"] },
+    { form: "numbers", field: "cost.usd", steps: ["build.done"], since: at(3) },
+    { form: "first_last", steps: ["build.done", "build.start"] },
+    { form: "timeline", steps: ["build.start", "build.done"], runs: ["r-2"], since: at(0, 0, 21) },
+    { form: "next", steps: ["build.done"], then: { steps: ["fix.done"], match: "run_id", within_minutes: 60, by: "outcome" } },
+  ];
+  const parsed = requests.map((r) => {
+    const one = parseLogRequest(JSON.stringify({ instance: "core", since: SINCE, ...r }));
+    assert.ok(one.ok, one.ok ? "" : one.why);
+    return one.request;
+  });
+  const alone: LogRequestAnswer[] = [];
+  for (const request of parsed) alone.push((await answerLogRequests(dir, [request]))[0]!);
+  assert.deepEqual(await answerLogRequests(dir, parsed), alone);
+  assert.deepEqual([alone[0]!.read.replayed, alone[0]!.read.files, alone[5]!.read.files], [1, 3, 1]);
+});
+
+test("W1-T18374: an archive that a shorter request does not reach does not make its answer incomplete", async (t) => {
+  const dir = ledger(t);
+  const [archive] = readdirSync(dir).filter((name) => name.endsWith(".ndjson.gz"));
+  writeFileSync(join(dir, archive!), "not gzip");
+  mkdirSync(join(dir, "ledger-cold"));
+  writeFileSync(join(dir, "ledger-cold", "index.ndjson"), `${JSON.stringify({ archive: "old.gz", last_ts: at(0, 30) })}\n`);
+  const asked = ["2026-12-20T00:00:00Z", at(3)].map((since) => {
+    const one = parseLogRequest(JSON.stringify({ instance: "core", form: "count", per: "day", steps: ["build.done"], since }));
+    assert.ok(one.ok);
+    return one.request;
+  });
+  assert.deepEqual((await answerLogRequests(dir, asked)).map((a) => [a.read.unread, a.read.coldArchives, a.read.files]), [[1, 1, 2], [0, 0, 2]]);
 });
