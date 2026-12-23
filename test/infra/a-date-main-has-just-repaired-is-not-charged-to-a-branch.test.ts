@@ -9,12 +9,10 @@ import assert from "node:assert/strict";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { pathToFileURL } from "node:url";
 import { gitRepo, type GitRepo } from "#test/helpers/git-repo.js";
-import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
-// `scripts/**` is outside tsconfig's include, so the real module is loaded through a dynamic specifier.
-const { main } = (await import(pathToFileURL(join(REPO_ROOT, "scripts", "expiring-fixture-census.mjs")).href)) as {
+// @ts-expect-error The JavaScript census is outside the TypeScript project.
+const { main } = (await import("#scripts/expiring-fixture-census.mjs")) as {
   main: (o: Record<string, unknown>) => Promise<number>;
 };
 
