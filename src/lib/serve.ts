@@ -3705,6 +3705,7 @@ function assembleServeRoutes(
   routes.push(...buildOnboardingGoLiveRoutes(deps, selectedRegistryObserver));
   routes.push(
     ...buildInstanceGatewayRoutes(routes, {
+      engineRoot: deps.questionsRoot,
       registryPath: daemonInstanceRegistryPath(deps.questionsRoot),
       github: (repo) => buildBatchedGithub(repo.split("/")[0], repo.split("/")[1], { ttlMs: DEFAULT_BOARD_POLL_TTL_MS, log: deps.log, offLoop: true }),
       issues: deps.issues,

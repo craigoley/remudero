@@ -16,7 +16,7 @@
  */
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { createScanner, SyntaxKind } from "typescript/unstable/ast";
+import { createScanner, SyntaxKind } from "typescript/ast";
 import { fixedClock, systemClock } from "./clock.js";
 import { diffCoverageTargets } from "./diff-coverage-targets.js";
 import { checkRunsRestArgs, contentRestArgs } from "./open-prs-rest.js";

@@ -82,11 +82,13 @@ function servedPaths(): string[] {
     assert.equal(instanceAnswers.length, 2, "both answer routes now names for an instance's escalations must be mounted for a registered instance");
     assert.deepEqual(assembled.filter(route => route.path === "/v1/i/site/inbox/threads")
       .map(route => route.method), ["GET"], "the registered instance mounts the thread-list read");
+    assert.deepEqual(assembled.filter(route => route.path === "/v1/i/site/product-notes").map(route => route.method), ["GET", "POST"],
+      "the registered instance mounts the read and the write of its product notes");
     const inbox = ["inbox", "inbox/threads", "inbox/attention-census", "inbox/proposal", "inbox/reframe", "inbox/why-me-correction", "inbox/retirement-restore"];
     const instanceInbox = routes.filter(path => inbox.some(p => path === `/v1/i/site/${p}`))
       .map(path => path.replace("/site/", "/{instance}/"));
     assert.equal(instanceInbox.length, inbox.length, "every declared instance Inbox route is mounted for the real registry row");
-    return [...stable, ...instanceAsk, ...instanceControl, ...instanceControlReads, ...instanceAnswers, ...instanceInbox, buildStatusStream(board).path];
+    return [...stable, ...instanceAsk, ...instanceControl, ...instanceControlReads, ...instanceAnswers, ...instanceInbox, "/v1/i/{instance}/product-notes", buildStatusStream(board).path];
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
