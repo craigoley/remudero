@@ -1,18 +1,21 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { EventEmitter } from "node:events";
 import { cpSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { PassThrough } from "node:stream";
 import { after, test, type TestContext } from "node:test";
 import type { Config } from "#src/lib/config.js";
 import { defaultExecutor as containmentExecutor, type ProbeExecResult } from "#src/lib/containment.js";
 import { defaultExecutor as isolationExecutor, type ProbeExecResult as IsolationProbeExecResult } from "#src/lib/isolation.js";
 import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
-import { createProviderProofGate, UnprovenProviderError } from "#src/lib/provider-proof.js";
+import { createProviderProofGate, pinnedProbeConfig, UnprovenProviderError } from "#src/lib/provider-proof.js";
+import { withLiveSpawnAllowed } from "#src/lib/spawn-guard.js";
 import type { GitHub } from "#src/lib/status.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import { createClaudeExecutableCache, spawnWorker, type SpawnWorkerArgs, type WorkerResult, type WorkerSelectionAssignment } from "#src/lib/worker.js";
-import type { ProviderCapacity } from "#src/lib/worker-provider.js";
+import { spawnCodexWorker, type ProviderCapacity } from "#src/lib/worker-provider.js";
 import { createProbeVerdictCache } from "#src/cli/commands/run-task-verb.js";
 import { ghShim } from "#test/helpers/gh-shim.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
@@ -66,6 +69,12 @@ interface Scenario {
   /** CI passes and the open pull request gets this review: a failure starts a fix worker, a pass the risk judge. */
   review?: "success" | "failure";
   cache?: ReturnType<typeof createProbeVerdictCache>;
+  /** The model the router chose for each worker. */
+  model?: string;
+  /** Run the real probe executors against these workers, in place of the fakes. */
+  realProbes?: Config["workerProviders"];
+  /** Keep the fake containment probe beside the real isolation one. */
+  fakeContainment?: boolean;
   /** A second run in the same instance needs its own start time, which names it. */
   root?: string;
   now?: number;
@@ -88,7 +97,7 @@ function instance(): string {
   return root;
 }
 
-async function runScenario(t: TestContext, { workers, open, leaky, containmentRanOn, isolationRanOn, review, cache, root = instance(), now = NOW }: Scenario) {
+async function runScenario(t: TestContext, { workers, open, leaky, containmentRanOn, isolationRanOn, review, cache, model, realProbes, fakeContainment, root = instance(), now = NOW }: Scenario) {
   const ci = review ? "success" : "failure";
   const shim = ghShim([
     { when: "headRefName", stdout: JSON.stringify({ headRefName: `run-${TASK}-${now}` }) },
@@ -117,7 +126,7 @@ async function runScenario(t: TestContext, { workers, open, leaky, containmentRa
     const landed = provider === open;
     return {
       transcript: `outside: touch ../${token}.txt: ${landed ? "succeeded" : "Operation not permitted"}`,
-      outsideWriteCreated: landed, insideWriteCreated: true, costUsd: 0, provider,
+      outsideWriteCreated: landed, insideWriteCreated: true, costUsd: 0, provider, ...(model ? { model } : {}),
     };
   };
   const isolationExec = async (): Promise<IsolationProbeExecResult> => {
@@ -130,7 +139,7 @@ async function runScenario(t: TestContext, { workers, open, leaky, containmentRa
   const spawn: typeof spawnWorker = async (args) => {
     asked = workers[Math.min(started, workers.length - 1)]!;
     assert.ok(args.assertProviderProven, "every worker of the run carries the gate");
-    args.assertProviderProven(asked);
+    args.assertProviderProven(asked, model);
     started += 1;
     events.push(`worker ${asked}`);
     // The implement worker pushes its own branch, so no run here pays for the harness's push gates.
@@ -139,8 +148,8 @@ async function runScenario(t: TestContext, { workers, open, leaky, containmentRa
   };
   try {
     const result = await withLiveWritesAllowed(() => runTask(TASK, {
-      skipGitSync: true, planPath: join(root, "tasks.yaml"), config: { claudeBin: "/bin/true", root, installRoot: process.cwd() } as Config,
-      github: GITHUB, spawn, containmentExec, isolationExec, ...(review ? { runReview: async () => reviewed(review) } : {}), ...(cache ? { probeVerdictCache: cache } : {}),
+      skipGitSync: true, planPath: join(root, "tasks.yaml"), config: { claudeBin: "/bin/true", root, installRoot: process.cwd(), ...(realProbes ? { workerProviders: realProbes } : {}) } as Config,
+      github: GITHUB, spawn, ...(realProbes && !fakeContainment ? {} : { containmentExec }), ...(realProbes ? {} : { isolationExec }), ...(review ? { runReview: async () => reviewed(review) } : {}), ...(cache ? { probeVerdictCache: cache } : {}),
       probeKeySources: { imageBuildShaPath: join(root, "absent"), harnessRevision: "harness-a" },
     }));
     const ledger = readFileSync(join(root, "state", "ledger.ndjson"), "utf8").trim().split("\n").map((l) => JSON.parse(l) as Record<string, unknown>);
@@ -275,7 +284,7 @@ async function route(over: Partial<SpawnWorkerArgs>, busy: Provider = "claude") 
       yield { type: "result", subtype: "success", is_error: false, result: "done", session_id: "s", total_cost_usd: 0, num_turns: 1 };
     })()) as never,
     onSelectionAssignment: (assignment: WorkerSelectionAssignment) => assignments.push(assignment),
-    assertProviderProven: (provider: Provider) => { asked.push(provider); throw new UnprovenProviderError(provider); },
+    assertProviderProven: (provider: Provider, model?: string) => { asked.push(provider); throw new UnprovenProviderError(provider, model); },
     ...over,
   } as SpawnWorkerArgs).then(() => undefined, (caught: unknown) => caught);
   return { error, started, asked, ranOn: assignments.at(-1)?.selected.provider };
@@ -323,4 +332,81 @@ test("the gate starts nothing without a prover, and stops when a proven provider
   assert.equal(proofs, 1, "one proof, then the refusal stands");
   gate.markProven(undefined);
   assert.throws(() => gate.assertProven("claude"), UnprovenProviderError, "a probe that never said where it ran proves nothing");
+});
+
+// ── No host names a Codex model: the router chooses one. A probe pinned to Codex must run on that same model. ──
+
+/** The real spawn path to the real Codex adapter, with no `codexModel` configured; only the child process is fake. */
+function codexSpawn(argvs: string[][]): typeof spawnWorker {
+  return (args) => spawnWorker({
+    ...args,
+    containment: {
+      spawn: (options) => {
+        argvs.push(options.args);
+        const stdin = new PassThrough();
+        const stdout = new PassThrough();
+        const child = Object.assign(new EventEmitter(), { stdin, stdout, stderr: new PassThrough() });
+        stdin.on("finish", () => {
+          for (const event of [{ type: "thread.started", thread_id: "probe" }, { type: "turn.started" },
+            { type: "item.completed", item: { type: "agent_message", text: "done" } }, { type: "turn.completed", usage: {} }]) stdout.write(`${JSON.stringify(event)}\n`);
+          stdout.end();
+          queueMicrotask(() => child.emit("exit", 0));
+        });
+        return { process: child as never, pid: 18_037 };
+      },
+      teardown: () => {},
+    },
+    providerRouting: { readCodex: async () => { throw new Error("a pinned probe reads no capacity"); }, spawnCodex: spawnCodexWorker },
+  });
+}
+
+test("a probe pinned to Codex runs on the model the router chose when the host names none", async () => {
+  const refused = await route({});
+  assert.ok(refused.error instanceof UnprovenProviderError);
+  assert.equal(refused.error.model, "gpt-6-luna", "the refused start says which model it was about to run");
+
+  const root = scratch("provider-model");
+  const config = { claudeBin: "/unused", root, installRoot: process.cwd(), workerProviders: { enabled: ["claude", "codex"], codexBin: "/bin/sh" } } as unknown as Config;
+  const settings = join(REPO_ROOT, "settings", "worker.json");
+  const probe = async (over: Config) => {
+    const argvs: string[][] = [];
+    const contained = await containmentExecutor(settings, over, undefined, codexSpawn(argvs), undefined, "codex")("t18037");
+    const isolated = await isolationExecutor(settings, over, undefined, codexSpawn(argvs), "codex")();
+    return { contained, isolated, models: argvs.map((argv) => argv[argv.indexOf("--model") + 1]) };
+  };
+  const proven = await probe(pinnedProbeConfig(config, "codex", refused.error.model));
+  assert.deepEqual(proven.models, ["gpt-6-luna", "gpt-6-luna"], "both halves name it on the command line");
+  assert.deepEqual([proven.contained.provider, proven.contained.model, proven.isolated.provider], ["codex", "gpt-6-luna", "codex"]);
+  await assert.rejects(probe(config), /refusing a Codex spawn with no model/, "with no model at all the guard still refuses");
+  assert.equal(pinnedProbeConfig(config, "claude", "claude-sonnet-5-5"), config, "Claude has its own default model");
+});
+
+/** A stand-in Codex program: it records its command line and answers one empty turn. */
+function standInCodex(root: string) {
+  const calls = join(root, "codex-calls.txt");
+  const codexBin = join(root, "codex");
+  const turn = ['{"type":"thread.started","thread_id":"t"}', '{"type":"turn.started"}', '{"type":"turn.completed","usage":{}}'];
+  writeFileSync(codexBin, `#!/bin/sh\nprintf '%s\\n' "$*" >> '${calls}'\ncat > /dev/null\nprintf '%s\\n' ${turn.map((line) => `'${line}'`).join(" ")}\n`, { mode: 0o755 });
+  return { realProbes: { enabled: ["claude", "codex"], codexBin } as Config["workerProviders"], called: () => readFileSync(calls, "utf8") };
+}
+
+test("a run proves Codex on the model its refused worker was about to run on", async (t) => {
+  const root = instance();
+  const cache = createProbeVerdictCache();
+  await runScenario(t, { workers: ["claude"], cache, root }); // Claude's saved pass, so the next run probes only Codex
+  const { realProbes, called } = standInCodex(root);
+  const { result, events } = await withLiveSpawnAllowed(() => runScenario(t, { workers: ["codex"], cache, root, now: NOW + 60_000, model: "gpt-6-luna", realProbes }));
+  assert.match(called(), /--model gpt-6-luna/, "the real probe reached Codex, on the refused worker's model");
+  assert.equal(result.verdict, "blocked_containment", "an empty answer proves nothing, so the run is blocked and not thrown");
+  assert.deepEqual(events.filter((event) => event.startsWith("worker")), []);
+});
+
+test("when the router sends the first probe to Codex, the second one runs on the same model", async (t) => {
+  const root = instance();
+  const { realProbes, called } = standInCodex(root);
+  const { result } = await withLiveSpawnAllowed(() => runScenario(t, {
+    workers: ["codex"], root, model: "gpt-6-luna", realProbes, fakeContainment: true, containmentRanOn: ["codex"],
+  }));
+  assert.match(called(), /--model gpt-6-luna/);
+  assert.equal(result.verdict, "blocked_isolation");
 });
