@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { PassThrough } from "node:stream";
 import test, { type TestContext } from "node:test";
 import { loadMounts, mountsPath } from "#src/lib/mounts.js";
@@ -55,6 +55,8 @@ async function readWith(t: TestContext, root: string, capabilities?: ReturnType<
 test("W1-T14880 criterion 1: an unloadable capability table writes one row naming the mounts path and the load error", async (t) => {
   const root = mkdtempSync(join(tmpdir(), "rmd-w1-t14880-root-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
+  mkdirSync(dirname(mountsPath(root)), { recursive: true });
+  writeFileSync(mountsPath(root), "capabilities: [\n"); // W1-T17864: an ABSENT table is answered by the code's own tree.
   const { capacity, rows } = await readWith(t, root);
   assert.equal(capacity.modelDecision?.capabilityFallbackReason, "capability-table-unavailable", "the fallback still routes");
   assert.equal(rows.length, 1);

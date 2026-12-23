@@ -984,7 +984,9 @@ test("W1-T14998 criterion 4: an unrouted managed repository files its escalation
   const grill = buildGrillEscalation({ entry, taskId: `TRIAGE-${entry.id}`, runId: "RUN-SITE-TRIAGE", decision: { action: "grill",
     status: "grilling", detail: "Which repository owns this?",
     options: [{ label: "re-run", detail: "re-run triage" }, { label: "drop", detail: "drop it" }], recommendation: "re-run" } });
-  const issues = ghIssueGatewayAsync("craigoley", "remudero-site", { exec, destination: nowhere });
+  // The shipped registry names a repository for site's alerts (W1-T18240); this case is a registry that names none.
+  const registryText = () => undefined;
+  const issues = ghIssueGatewayAsync("craigoley", "remudero-site", { exec, destination: nowhere, registryText });
   const filed: string[] = [];
   for (const run of ["RUN-1", "RUN-2", "RUN-3"]) {
     filed.push(await withLiveWritesAllowed(() => escalateAsync(grill, { issues, ledgerPath, threadStorePath, runId: run })));
@@ -996,7 +998,7 @@ test("W1-T14998 criterion 4: an unrouted managed repository files its escalation
     [SITE, undefined, CORE_REPO], "filed in itself, unstamped, its first PR link core's");
   assert.equal(escalationListingIsRouted("craigoley", "remudero-site", issues), false);
   assert.equal(await lists(issues, issue), true, "the unrouted async listing keeps it");
-  const sync = ghIssueGateway("craigoley", "remudero-site", { exec: gh.exec, destination: nowhere });
+  const sync = ghIssueGateway("craigoley", "remudero-site", { exec: gh.exec, destination: nowhere, registryText });
   assert.equal(await lists(sync, issue), true, "so does the sync form");
   await issues.closeWithComment!(filed[0]!, "recovered: the grill was answered");
   assert.equal(issue.state, "closed", "recovery closes it in its own repository");
