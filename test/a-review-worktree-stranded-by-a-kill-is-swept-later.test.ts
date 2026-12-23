@@ -26,6 +26,7 @@ import { opendirWithoutProcessTable } from "./helpers/no-process-table.js";
 import type { Config } from "../src/lib/config.js";
 import { fixedClock } from "../src/lib/clock.js";
 import type { DaemonDeps, DaemonSummary } from "../src/lib/daemon.js";
+import { reapRetiredReviewerTreesAsync } from "#src/lib/reviewer-tree-reaper.js";
 import { reviewWorktreeHoldState, newestActivityMs, reapStaleWorktrees, reapStaleWorktreesAsync, runWorktreeReapRung, worktreesDir } from "../src/lib/worker.js";
 import { daemonCommand, materializeReviewWorktree, withMaterializedWorktree } from "../src/run-task.js";
 import { gitRepo } from "./helpers/git-repo.js";
@@ -381,6 +382,45 @@ test("the real daemon command supplies the stranded-review-worktree sweep hook â
     assert.equal(typeof captured?.sweepStrandedReviewWorktrees, "function");
     assert.doesNotThrow(() => captured!.sweepStrandedReviewWorktrees!());
   } finally {
+    if (priorHome === undefined) delete process.env.HOME;
+    else process.env.HOME = priorHome;
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("W1-T18105: the daemon's heartbeat hook returns while a review tree is still being removed", async () => {
+  const home = mkdtempSync(join(tmpdir(), "rmd-reviewer-tree-heartbeat-"));
+  const root = join(home, "state");
+  const planPath = join(home, "plan.yaml");
+  mkdirSync(join(home, ".config", "remudero"), { recursive: true });
+  mkdirSync(root, { recursive: true });
+  writeFileSync(join(home, ".config", "remudero", "config.json"), JSON.stringify({ claudeBin: "/bin/true", root }));
+  writeFileSync(planPath, "[]\n");
+  const priorHome = process.env.HOME;
+  process.env.HOME = home;
+  let captured: DaemonDeps | undefined;
+  // One pass runs at a time in a process, so the hook meets this one, which cannot end until the test lets it.
+  let release: (names: string[]) => void = () => {};
+  const listing = new Promise<string[]>((done) => { release = done; });
+  let pass: Promise<unknown> | undefined;
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    await daemonCommand(["--allow-self-target", "--plan", planPath, "--max", "0"], {
+      runDaemon: async (_plan, deps): Promise<DaemonSummary> => {
+        captured = deps;
+        return { attempted: [], merged: [], stopReason: "stopped", costUsd: 0, ticks: 0 };
+      },
+    });
+    pass = reapRetiredReviewerTreesAsync({ root } as Config, () => {}, { codeRoot: join(root, "code"), listEntries: () => listing });
+    const outcome = await Promise.race([
+      Promise.resolve(captured!.sweepStrandedReviewWorktrees!()).then(() => "returned"),
+      new Promise<string>((done) => { timer = setTimeout(() => done("still waiting"), 20_000); }),
+    ]);
+    assert.equal(outcome, "returned", "the heartbeat does not wait for the removal");
+  } finally {
+    clearTimeout(timer);
+    release([]);
+    await pass;
     if (priorHome === undefined) delete process.env.HOME;
     else process.env.HOME = priorHome;
     rmSync(home, { recursive: true, force: true });

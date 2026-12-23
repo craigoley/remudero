@@ -447,3 +447,34 @@ test("W1-T17986: an approval checkout in the main worktrees directory is left to
   assert.deepEqual([summary.removed, summary.kept], [[], []]);
   assert.equal(existsSync(general.tree), true);
 });
+
+test("W1-T18105: each removal is in the ledger before the next one starts", async (t) => {
+  const f = fixture(t);
+  const first = approval(f, "1-0badcafe"), second = approval(f, "2-0badcafe");
+  const edited = approval(f, "3-0badcafe"); writeFileSync(join(edited.tree, "a.txt"), "edited\n"); age(edited.tree);
+  const recorded: string[][] = [];
+  const names = () => reapedRows(f.rows).flatMap((r) => r.removed.map((x) => x.name));
+  const summary = await reap(f.config, f.log, { listEntries: async (dir) =>
+    dir.endsWith(join("daemon-slots", "worktrees")) ? [first.name, second.name, edited.name] : [],
+  removeWorktree: async (repoDir, path) => { recorded.push(names()); await worktreeRemoveAsync(repoDir, path); } });
+  assert.deepEqual(recorded, [[], [first.name]], "the first removal is recorded when the second begins");
+  assert.deepEqual(names(), [first.name, second.name], "each removal is recorded once");
+  const rows = reapedRows(f.rows);
+  assert.equal(rows.reduce((sum, r) => sum + r.bytes_freed, 0), summary.bytes_freed, "the rows add up to the bytes freed");
+  assert.deepEqual(rows.at(-1)!.kept, [{ name: edited.name, reason: "unfinished-work" }], "the last row names what stayed");
+});
+
+test("W1-T18105: a pass that fails is recorded, and a second start joins the pass that runs", async (t) => {
+  const f = fixture(t);
+  assert.ok(reaperModule && "startReviewerTreeReap" in reaperModule, "the start that does not wait must exist");
+  let recorded: () => void = () => {};
+  const failure = new Promise<void>((done) => { recorded = done; });
+  let passes = 0;
+  const log = (step: string, extra?: Record<string, unknown>) => { f.log(step, extra); recorded(); };
+  const opts = { codeRoot: join(f.config.root, "code"), listEntries: async () => { passes++; throw new Error("no listing"); } };
+  reaperModule.startReviewerTreeReap(f.config, log, opts);
+  reaperModule.startReviewerTreeReap(f.config, log, opts);
+  await failure;
+  assert.equal(passes, 1);
+  assert.deepEqual(f.rows, [{ step: "daemon.review_worktree_sweep.error", extra: { error: "no listing" } }]);
+});

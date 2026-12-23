@@ -128,6 +128,17 @@ export function reapRetiredReviewerTreesAsync(config: Config, log: (step: string
   return inFlight;
 }
 
+/**
+ * W1-T18105: start a pass and return at once. The daemon's heartbeat calls this: a pass can
+ * take minutes, and a tick that waits for it is late. On 2026-12-23 a pass over 32 trees held one for 821 s.
+ */
+export function startReviewerTreeReap(config: Config, log: (step: string, extra?: Record<string, unknown>) => void,
+  opts: ReviewerTreeReapOptions = {}): void {
+  if (inFlight) return;
+  void reapRetiredReviewerTreesAsync(config, log, opts)
+    .catch((error: unknown) => log("daemon.review_worktree_sweep.error", { error: String((error as Error)?.message ?? error) }));
+}
+
 async function reapPass(config: Config, log: (step: string, extra?: Record<string, unknown>) => void,
   opts: ReviewerTreeReapOptions): Promise<ReviewerTreeReapSummary> {
   const cutRoots = reviewerTreeCutRoots(config, opts.codeRoot ?? installRootDir());
@@ -146,8 +157,8 @@ async function reapPass(config: Config, log: (step: string, extra?: Record<strin
   const kept = loud.length + summary.unreadable_roots.length === 0 ? "" : JSON.stringify([config.root, summary.unreadable_roots, loud]);
   const changed = kept !== "" && kept !== lastKept;
   lastKept = kept;
-  if (summary.removed.length > 0 || changed)
-    log("reviewer_tree.reaped", { ...summary });
+  // The removals have their own rows, so this one names only what stayed.
+  if (changed) log("reviewer_tree.reaped", { ...summary, removed: [], bytes_freed: 0 });
   return summary;
 
   async function reapRoot(root: string): Promise<void> {
@@ -172,6 +183,7 @@ async function reapPass(config: Config, log: (step: string, extra?: Record<strin
       if (stat.mtimeMs > clock.now() - graceMs) { keep(name, "recent-activity"); continue; }
       let bytes = 0;
       let removing = false;
+      const startedAtMs = clock.now();
       try {
         const census = await cwdCensus(await realpath(tree));
         if (census.state === "occupied") { keep(name, "live-cwd"); continue; }
@@ -192,7 +204,10 @@ async function reapPass(config: Config, log: (step: string, extra?: Record<strin
         // A throw before the removal began is the lease or the path itself: unknown or corrupt, so the tree stays.
         keep(name, removing ? "removal-failed" : "lease-unknown");
         console.error(`reviewer-tree-reaper: kept ${name} (${String((error as Error)?.message ?? error)})`);
+        continue;
       }
+      // W1-T18105: written here, not when the pass ends: a pass can take minutes, and a restart would lose what it did.
+      log("reviewer_tree.reaped", { roots: [root], removed: [{ name, bytes }], bytes_freed: bytes, took_ms: clock.now() - startedAtMs });
     }
   }
 }
