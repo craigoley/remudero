@@ -86,7 +86,8 @@
 # worker. New rules must sweep the EXISTING open queue, not only govern new authoring. ──
 - id: rules-must-sweep-the-existing-queue
   subsystem: process
-  lifecycle: active
+  # knowledge gardener: retire rules-must-sweep-the-existing-queue
+  lifecycle: superseded
   operator_impact: true
   files: [plan/tasks.yaml]
   fact: >-
