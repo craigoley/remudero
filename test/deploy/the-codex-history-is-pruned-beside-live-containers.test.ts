@@ -130,6 +130,25 @@ test("a Codex writer that shares the databases never fails while a large backlog
   assert.match(out, /deleted 1500 thread\(s\)/);
 });
 
+test("a batch ends when its time is up, also when its threads take far longer to delete than the batch before", (t) => {
+  const h = home(t);
+  // Quick threads first, so the batch grows to its full 100. Then 100 threads that each keep SQLite counting for a while.
+  h.state.exec(`CREATE TRIGGER slow AFTER DELETE ON threads WHEN old.id LIKE 'slow-%' BEGIN
+    SELECT (WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 200000) SELECT count(*) FROM c); END`);
+  h.state.exec("BEGIN"); h.history.exec("BEGIN");
+  for (let i = 0; i < 155; i++) thread(h, `quick-${i}`, 30);
+  for (let i = 0; i < 100; i++) thread(h, `slow-${i}`, 30);
+  h.state.exec("COMMIT"); h.history.exec("COMMIT");
+  const from = Date.now();
+  const r = prune(h);
+  const took = Date.now() - from;
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.deepEqual(ids(h), [], "a batch that ended early leaves its other threads to the next one");
+  const longest = Number(/longest lock (\d+)ms/.exec(r.stdout)?.[1]);
+  // Compared with the run itself, so that a slow machine changes both. One batch for all 100 takes about half of the run.
+  assert.ok(longest < took / 5, `the longest lock took ${longest} of ${took} ms`);
+});
+
 test("free pages are given back in steps where the database is in incremental auto-vacuum mode", (t) => {
   const h = home(t, { autoVacuum: 2 });
   for (let i = 0; i < 200; i++) thread(h, `gone-${i}`, 30);
