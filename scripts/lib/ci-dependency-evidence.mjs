@@ -115,9 +115,12 @@ export function ciDependencyClosure(checkout, head, base) {
   const git = args => gitOrThrow(args, { cwd: checkout });
   const at = ref => loadPlanAtRef(checkout, 'plan/tasks.yaml', ref);
   const plan = at(head), before = at(base), ids = new Set();
+  // W1-T18432: `sourcePath` holds the ref a task was read at, so with it every task reads as changed and each run searched
+  // GitHub 38 times against a limit of 30 a minute. A task is changed only when its record is.
+  const recordText = task => task && JSON.stringify({ ...task, sourcePath: undefined });
   const pending = plan.tasks.filter(task => task.author_class === 'machine' &&
     !(task.status === 'blocked' && task.retirement !== undefined) &&
-    JSON.stringify(task) !== JSON.stringify(before.byId.get(task.id))).flatMap(task => task.depends_on ?? []);
+    recordText(task) !== recordText(before.byId.get(task.id))).flatMap(task => task.depends_on ?? []);
   while (pending.length) {
     const id = pending.pop();
     if (ids.has(id)) continue;
