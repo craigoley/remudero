@@ -73,7 +73,7 @@ import { ensureDepsAsync, PROOF_INSTALL_ARGS, proofInstallEnv } from "../../lib/
 import { execFileRouted } from "../../lib/spawn-helper.js";
 import { targetProfileFor } from "../../lib/target-profiles.js";
 import { isTestRunner } from "../../lib/live-write-guard.js";
-import { REVIEW_CONTEXT, REVIEW_ENGINE_REVISION, settleReviewOutboxEntry, applyVerdictStability, applyReviewStatusHistoryGuard, readReviewStatusHistory, type ReviewStatusHistoryReader, buildReviewPrompt, reviewVisualEvidence, reviewScopeContext, reviewPlacementAdmitted, cappedAnnotation, cappedOverrideFromLedger, UNCERTIFIED_PASS_HELD, cappedWordingApplies, decideAutoMergeArm, fetchPrLifecycle, fetchPrLifecycleAsync, floorDegradedAnnotation, judgeRubric, rubricAdvisorySection, scopeAdvisorySection, inverseScopeAdvisorySection, unwiredExportAdvisorySection, keywordOnlyAnnotation, markUnbackedBodyGuards, parseAcceptanceBlock, parseReviewerUnable, parseReviewerVerdictClauses, parseReviewerVerdicts, postReviewCommentGuarded, postReviewPending, postReviewStatus, postReviewStatusGuarded, postUnreadTaskHoldGuarded, reviewDescriptionWithCodeProvenance, reviewCodeShaFromDescription, semanticJudgementRefusal, reviewPendingDescriptionWithOwner, reviewLiveStatusWriterRun, reviewStatusOwnerRun, reviewFollowUps, followUpFindingsSection, readReviewStatusEntry, reviewStatusEntryFromCombined, priorReviewVerdictFromLedger, priorHeadFindingsFromLedger, priorHeadReviewRows, reviewLedgerKeyFor, UNFILED_RUN_SENTINEL, planOnlyDiff, reviewerOutcome, reviewerRerunDecision, reviewerVerdictContract, reviewEvidenceStrength, claimReviewDecision, preparePromisedReviewDecision, reviewTaskIdEvidenceAsync, satelliteReservationRead, reviewContractDigest, reviewTaskNarrative, type ReviewTaskNarrativeInput, reviewInputDigest, reviewLedgerLegibilityFields, reviewLedgerReasons, unmetReviewCriteria, proofConcludedNothing, releaseWithheldReviewClaim, type ReleaseReviewClaimIo, resolvePlanCriteriaAtHeadAsync, type PlanCriteriaAtHeadDivergence, type CriterionVerdict, type ReviewVerdict, type PlanLintOutcome, type ReviewEvaluatorProvenance, type ReviewStatusHistory, type PriorReproducedReviewFailure, type ReviewAdmission, type PostReviewStatusGuardedOpts } from "../../lib/review.js";
+import { REVIEW_CONTEXT, REVIEW_ENGINE_REVISION, settleReviewOutboxEntry, applyVerdictStability, applyReviewStatusHistoryGuard, readReviewStatusHistory, type ReviewStatusHistoryReader, buildReviewPrompt, reviewVisualEvidence, reviewScopeContext, reviewPlacementAdmitted, cappedAnnotation, cappedOverrideFromLedger, UNCERTIFIED_PASS_HELD, cappedWordingApplies, decideAutoMergeArm, fetchPrLifecycle, fetchPrLifecycleAsync, floorDegradedAnnotation, judgeRubric, rubricAdvisorySection, scopeAdvisorySection, inverseScopeAdvisorySection, unwiredExportAdvisorySection, keywordOnlyAnnotation, markUnbackedBodyGuards, parseAcceptanceBlock, parseReviewerUnable, parseReviewerVerdictClauses, parseReviewerVerdicts, postReviewCommentGuarded, postReviewPending, postReviewStatus, postReviewStatusGuarded, postUnreadTaskHoldGuarded, reviewDescriptionWithCodeProvenance, reviewCodeShaFromDescription, semanticJudgementRefusal, reviewPendingDescriptionWithOwner, reviewLiveStatusWriterRun, reviewStatusOwnerRun, reviewFollowUps, followUpFindingsSection, readReviewStatusEntry, reviewStatusEntryFromCombined, priorReviewVerdictFromLedger, priorHeadFindingsFromLedger, priorHeadReviewRows, reviewLedgerKeyFor, UNFILED_RUN_SENTINEL, planOnlyDiff, reviewerOutcome, reviewerRerunDecision, reviewerVerdictContract, reviewEvidenceStrength, claimReviewDecision, preparePromisedReviewDecision, reviewTaskIdEvidenceAsync, satelliteReservationRead, reviewContractDigest, reviewTaskNarrative, type ReviewTaskNarrativeInput, reviewInputDigest, reviewLedgerLegibilityFields, reviewLedgerReasons, unmetReviewCriteria, proofConcludedNothing, releaseWithheldReviewClaim, type ReleaseReviewClaimIo, resolvePlanCriteriaAtHeadAsync, type PlanCriteriaAtHeadDivergence, type CriterionVerdict, type ProofExecOutcome, type ReviewVerdict, type PlanLintOutcome, type ReviewEvaluatorProvenance, type ReviewStatusHistory, type PriorReproducedReviewFailure, type ReviewAdmission, type PostReviewStatusGuardedOpts } from "../../lib/review.js";
 import { resolveReviewProviderProvenance, reviewProviderProvenanceLedgerFields } from "../../lib/review-provider-provenance.js";
 import { coAuthorsOrUnread, CROSS_LAB_REVIEWER_STEP, crossLabReviewerPreference, headProviderClaimsOf, readPrCoAuthors } from "../../lib/review-cross-lab.js";
 import { validateWorkerSettingsFile } from "../../lib/settings.js";
@@ -1410,13 +1410,14 @@ function proofReuseLogRow(comparison: ProofReuseComparison, input: ProofReuseSha
     const identity = { proof: outcome.proof, hosted: outcome.verdict, hosted_head: outcome.head, hosted_base: outcome.base };
     if (activity?.reused.has(outcome.proof)) return { ...identity, reused: true, agree: undefined };
     const host = input.hostCriteria.find(criterion => criterion.proof.trim() === outcome.proof)?.proof_exec ?? "not_judged";
-    return { ...identity, host, agree: HOSTED_VERDICT_AS_HOST[outcome.verdict] === host };
+    return { ...identity, host, agree: proofConcludedNothing(host as ProofExecOutcome) ? undefined : HOSTED_VERDICT_AS_HOST[outcome.verdict] === host };
   });
   const agreed = proofs.filter(proof => proof.agree).length;
   return { ...row, ...hosted, criteria_source: record.criteria_source,
     ...(activity?.reused.size ? {} : { would_save_ms: input.hostProofMs }), audit_share: activity?.share,
     ...(activity?.unavailable ? { audit_unavailable: activity.unavailable } : {}),
-    agreed, disagreed: proofs.filter(proof => proof.agree === false).length, proofs };
+    agreed, disagreed: proofs.filter(proof => proof.agree === false).length,
+    no_result: proofs.filter(proof => "host" in proof && proof.agree === undefined).length, proofs };
 }
 
 function proofAuditTransaction<T>(path: string, act: (db: DatabaseSync) => T): T {
@@ -1517,7 +1518,7 @@ async function prepareHostedProofs(comparison: Extract<ProofReuseComparison, { e
   const reuse = new Set([...passes].filter(([proof, outcome]) => !shared.has(proof) && baseMatches &&
     (base === undefined || ["fail", "no-match", "ABSENT"].includes(outcome.base)) &&
     !auditSelects(input.headSha, proof, snapshot.share)).map(([proof]) => proof));
-  const elapsed = new Map<string, number>(), audited = new Set<string>(), reused = new Set<string>();
+  const elapsed = new Map<string, number>(), inconclusive = new Set<string>(), audited = new Set<string>(), reused = new Set<string>();
   const reported = new Set<string>();
   let auditAll = false;
   let unavailable: string | undefined;
@@ -1543,7 +1544,11 @@ async function prepareHostedProofs(comparison: Extract<ProofReuseComparison, { e
     const byProof = new Map<string, CriterionVerdict>();
     for (const criterion of result.criteria) {
       const proof = criterion.proof.trim();
-      if (audited.has(proof) && criterion.proof_exec !== "executed_pass" && !reported.has(proof)) {
+      if (!audited.has(proof)) continue;
+      // W1-T18403: a run that ended without a result contradicts nothing and confirms nothing. The criterion stays
+      // unproven, and the shadow row names it, but it neither resets the audit share nor counts as an agreement.
+      if (proofConcludedNothing(criterion.proof_exec)) inconclusive.add(proof);
+      else if (criterion.proof_exec !== "executed_pass" && !reported.has(proof)) {
         byProof.set(proof, criterion);
       }
     }
@@ -1558,7 +1563,8 @@ async function prepareHostedProofs(comparison: Extract<ProofReuseComparison, { e
   };
   const settle = (unmatched: CriterionVerdict[]) => {
     try {
-      return settleProofAudit(path, snapshot.generation, input.headSha, elapsed, unmatched.length > 0);
+      const agreements = new Map([...elapsed].filter(([proof]) => !inconclusive.has(proof)));
+      return settleProofAudit(path, snapshot.generation, input.headSha, agreements, unmatched.length > 0);
     } catch (error) {
       const reason = String(error);
       unavailable = reason;
