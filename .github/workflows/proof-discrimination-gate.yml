@@ -70,6 +70,7 @@ jobs:
         if: steps.main_copy.outputs.own_copy == 'true'
         with:
           node-version-file: .nvmrc
+          cache: npm
       - name: Install the head's own packages
         if: steps.main_copy.outputs.own_copy == 'true'
         run: npm ci
