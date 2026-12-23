@@ -39,6 +39,11 @@ const IDENTIFYING_WORDS = new Set(["id", "ids", "account", "accounts", "phone", 
 export const LOG_REQUEST_RARE_CLASS_ROWS = 3;
 /** …unless it holds one of these error phrases: a rare crash is what a reader most needs to see. */
 const KNOWN_ERROR = /\b(?:maxBuffer|E(?:NOBUFS|NOENT|ACCES|PIPE|CONNRESET|TIMEDOUT|MFILE|NOSPC|PERM|EXIST)|SIG(?:KILL|TERM|ABRT|SEGV)|time[- ]?d? ?out|out of memory|heap limit|HTTP \d{3}|rate limit)\b/i;
+/** Every known error phrase a text holds, each once. */
+const knownErrors = (text: string): string[] => [...new Set([...text.matchAll(new RegExp(KNOWN_ERROR, "gi"))].map((m) => detached(m[0])))];
+/** Whether a class with `n` rows is folded into "other". The two markers are this file's own words, not a row's. */
+const foldsAway = (cls: string, n: number): boolean =>
+  n < LOG_REQUEST_RARE_CLASS_ROWS && cls !== "(none)" && cls !== "(withheld)" && !KNOWN_ERROR.test(cls);
 const CLASS_CHARS = 120;
 /** Rows of one table an answer prints; the answer always names how many it left out. */
 export const LOG_REQUEST_TABLE_ROWS = 200;
@@ -183,10 +188,14 @@ function printable(value: string): string {
   return SAFE_VALUE.test(value) && automationRedactionViolation(value) === undefined ? detached(value) : "(withheld)";
 }
 
-/** A free-text reason as its class: ids, shas and numbers collapse, the detail drops, and what is left is cut. */
+/** A free-text reason as its class: ids, shas and numbers collapse, the detail drops, and what is left is cut. An
+ *  error phrase that went with the dropped part is put back in square brackets, so it is never folded away. */
 export function logRequestClass(text: string): string {
   const cls = reasonClass(text).replace(/\s+/g, " ").slice(0, CLASS_CHARS);
-  return cls === "" || EMAIL.test(cls) || automationRedactionViolation(cls) !== undefined ? "(withheld)" : detached(cls);
+  const shown = cls === "" || EMAIL.test(cls) || automationRedactionViolation(cls) !== undefined ? "(withheld)" : detached(cls);
+  const kept = knownErrors(shown);
+  const lost = knownErrors(text).filter((e) => !kept.includes(e));
+  return lost.length === 0 ? shown : `${shown} [${lost.join(", ")}]`;
 }
 
 function rawField(row: Row, field: string): unknown {
@@ -234,6 +243,14 @@ const round = (n: number): string => String(Number(n.toPrecision(8)));
 const table = (title: string, columns: string[], rows: string[][]): LogRequestTable =>
   ({ title, columns, rows: rows.slice(0, LOG_REQUEST_TABLE_ROWS), leftOut: Math.max(0, rows.length - LOG_REQUEST_TABLE_ROWS) });
 
+/** A table with reason or error classes in `classAt`. An error phrase only on rows past the table's end is counted in a fact. */
+function classTable(title: string, columns: string[], rows: string[][], classAt: readonly number[], countAt: number): { table: LogRequestTable; facts: string[] } {
+  const lost = new Map<string, number>();
+  for (const r of rows.slice(LOG_REQUEST_TABLE_ROWS)) for (const e of new Set(classAt.flatMap((i) => knownErrors(r[i]!)))) lost.set(e, (lost.get(e) ?? 0) + Number(r[countAt]));
+  return { table: table(title, columns, rows),
+    facts: lost.size === 0 ? [] : [`Known errors in table rows that are not printed: ${[...lost].map(([e, n]) => `${e} (${n})`).join(", ")}`] };
+}
+
 /** The nearest-rank percentile of an ascending list. */
 const rank = (sorted: Float64Array, p: number): number => sorted[Math.max(0, Math.ceil(p * sorted.length) - 1)]!;
 const SPREAD_COLUMNS = ["rows", "sum", "median", "p90", "max"];
@@ -263,7 +280,7 @@ class GroupCounts {
     for (const { values, n } of entries) {
       let rare = false;
       const shown = values.map((v, i) => {
-        if (!CLASS_FIELDS.has(this.fields[i]!) || (totals[i]!.get(v) ?? 0) >= LOG_REQUEST_RARE_CLASS_ROWS || KNOWN_ERROR.test(v) || v.startsWith("(")) return v;
+        if (!CLASS_FIELDS.has(this.fields[i]!) || !foldsAway(v, totals[i]!.get(v) ?? 0)) return v;
         rare = true;
         return "other";
       });
@@ -277,7 +294,9 @@ class GroupCounts {
   table(title: string): { table: LogRequestTable; facts: string[] } {
     const { rows, other } = this.read();
     const facts = this.fields.some((f) => CLASS_FIELDS.has(f)) ? [`Rows whose reason or error class was too rare to print ("other"): ${other}`] : [];
-    return { table: table(title, [...this.fields, "rows"], rows), facts };
+    const classAt = this.fields.flatMap((f, i) => (CLASS_FIELDS.has(f) ? [i] : []));
+    const made = classTable(title, [...this.fields, "rows"], rows, classAt, this.fields.length);
+    return { table: made.table, facts: [...facts, ...made.facts] };
   }
 }
 
@@ -321,14 +340,15 @@ function numbersFold(request: LogRequest): Fold {
       const kept = new Map<string, number[]>();
       let other = 0;
       for (const [group, values] of groups) {
-        const rare = by !== undefined && CLASS_FIELDS.has(by) && values.length < LOG_REQUEST_RARE_CLASS_ROWS && !KNOWN_ERROR.test(group) && !group.startsWith("(");
+        const rare = by !== undefined && CLASS_FIELDS.has(by) && foldsAway(group, values.length);
         if (rare) other += values.length;
         kept.set(rare ? "other" : group, [...(rare ? kept.get("other") ?? [] : []), ...values]);
       }
       const rows = [...kept].sort((a, b) => b[1].length - a[1].length || a[0].localeCompare(b[0])).map(([group, values]) => [group, ...spread(values)]);
+      const made = classTable(`${request.field} (true counts as 1)`, [by ?? "group", ...SPREAD_COLUMNS], rows, by !== undefined && CLASS_FIELDS.has(by) ? [0] : [], 1);
       return { facts: [`Rows where ${request.field} is not a number or true/false: ${absent}`,
-        ...(by !== undefined && CLASS_FIELDS.has(by) ? [`Rows whose reason or error class was too rare to print ("other"): ${other}`] : [])],
-        tables: [table(`${request.field} (true counts as 1)`, [by ?? "group", ...SPREAD_COLUMNS], rows)] };
+        ...(by !== undefined && CLASS_FIELDS.has(by) ? [`Rows whose reason or error class was too rare to print ("other"): ${other}`] : []), ...made.facts],
+        tables: [made.table] };
     },
   };
 }
@@ -396,11 +416,14 @@ function nextFold(request: LogRequest): Fold {
         `First rows followed within ${round(then.withinMs / 60_000)} minutes: ${gaps.length}`];
       const tables = gaps.length === 0 ? [] : [table("Seconds from the first row to the next one", SPREAD_COLUMNS, [spread(gaps)])];
       if (then.by !== undefined) {
-        const rareClass = (v: string, c: number) => CLASS_FIELDS.has(then.by!) && c < LOG_REQUEST_RARE_CLASS_ROWS && !KNOWN_ERROR.test(v) && !v.startsWith("(");
+        const rareClass = (v: string, c: number) => CLASS_FIELDS.has(then.by!) && foldsAway(v, c);
         const shown = new Map<string, number>();
         for (const [v, c] of values) { const label = rareClass(v, c) ? "other" : v; shown.set(label, (shown.get(label) ?? 0) + c); }
         if (CLASS_FIELDS.has(then.by)) facts.push(`Rows whose reason or error class was too rare to print ("other"): ${shown.get("other") ?? 0}`);
-        tables.push(table(`The next row by ${then.by}`, [then.by, "rows"], [...shown].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).map(([v, c]) => [v, String(c)])));
+        const made = classTable(`The next row by ${then.by}`, [then.by, "rows"],
+          [...shown].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).map(([v, c]) => [v, String(c)]), CLASS_FIELDS.has(then.by) ? [0] : [], 1);
+        facts.push(...made.facts);
+        tables.push(made.table);
       }
       return { facts, tables };
     },

@@ -156,6 +156,23 @@ test("W1-T18063 criterion 3b: rare classes fold in the numbers and next forms to
   assert.match(renderLogAnswer("q-1", "{}", await ask(many, { form: "count_by", by: ["run_id"], steps: ["many"] }), at(9)), /5 more rows of this table are not printed/);
 });
 
+test("W1-T18063 criterion 3c: a known error shows when its class drops, collapses, withholds or cuts it, and a rare bracketed text does not", async (t) => {
+  const reasons = ["(SECRET-RARE) wording", "gate closed — read ENOENT at SECRET-PATH", "the server said HTTP 502", "mail someone@example.com: SIGKILL"];
+  const dir = writeLedger(reasons.flatMap((reason, i) => [row("first", at(2, i), { run_id: `r${i}` }), row("second", at(3, i), { run_id: `r${i}`, reason, ms: i })]), { scope: t }).dir;
+  const forms = [{ form: "count_by", by: ["reason"], steps: ["second"] }, { form: "numbers", field: "ms", by: "reason", steps: ["second"] },
+    { form: "next", steps: ["first"], then: { steps: ["second"], match: "run_id", within_minutes: 90, by: "reason" } }];
+  for (const form of forms) {
+    const page = renderLogAnswer("q-1", "{}", await ask(dir, form), at(9));
+    for (const known of ["ENOENT", "HTTP 502", "SIGKILL"]) assert.ok(page.includes(`[${known}]`), `${form.form} lost ${known}: ${page}`);
+    assert.doesNotMatch(page, /SECRET|example\.com/);
+    assert.match(page, /too rare to print \("other"\): 1/);
+  }
+  const letters = (i: number): string => String.fromCharCode(97 + Math.floor(i / 26), 97 + (i % 26));
+  const common = Array.from({ length: 200 }, (_, i) => Array(3).fill(`held by gate ${letters(i)}`)).flat();
+  const long = writeLedger([...common, "read ENOSPC"].map((reason) => row("second", at(3), { reason, run_id: "r" })).map((r, i) => ({ ...r, i })), { scope: t }).dir;
+  assert.ok((await ask(long, { form: "count_by", by: ["reason"], steps: ["second"] })).facts.includes("Known errors in table rows that are not printed: ENOSPC (1)"));
+});
+
 test("W1-T18063: a pipe or a backslash in a value stays inside its table cell", () => {
   const page = renderLogAnswer("q-1", "{}", { facts: [], tables: [{ title: "T", columns: ["value"], rows: [["a\\|b"]], leftOut: 0 }],
     read: { files: 1, unread: 0, coldArchives: 0, rows: 1, replayed: 0, undated: 0 } }, at(9));
