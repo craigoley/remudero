@@ -40,6 +40,7 @@ async function world(t: TestContext) {
   let fault: ((args: string[]) => boolean) | undefined;
   let deafTo: string | undefined;
   let github: ((args: string[]) => string) | undefined;
+  let newerLanding = "";
   let reads = 0;
   const calls: string[][] = [];
   const preflights: string[] = [];
@@ -78,6 +79,13 @@ async function world(t: TestContext) {
     fail: (predicate: (args: string[]) => boolean) => { fault = predicate; },
     github: (answer: (args: string[]) => string) => { github = answer; },
     deaf: (step: string) => { deafTo = step; },
+    get newerLanding() { return newerLanding; },
+    /** Another writer's commit on the landing branch, made in the origin so this clone has not seen it. */
+    pushLanding: () => {
+      const tip = target.origin.git("rev-parse", `refs/heads/${branch}`);
+      newerLanding = target.origin.git("commit-tree", `${tip}^{tree}`, "-p", tip, "-m", "chore: a newer landing");
+      target.origin.git("update-ref", `refs/heads/${branch}`, newerLanding);
+    },
     landingTip: () => target.origin.git("for-each-ref", "--format=%(objectname)", `refs/heads/${branch}`),
     originMain: () => target.origin.git("rev-parse", "refs/heads/main"),
     merge: (files: Record<string, string>) => {
@@ -221,30 +229,53 @@ test("W1-T17987: a landing into the public repository keeps an id that a live br
 });
 
 test("W1-T17987: a landing pull request closed unmerged gives its id back only once its branch no longer names it", async t => {
-  const cases = { "nothing rides the branch": "released", "a pull request opened again": "kept_filed", "the listing fails": "kept_filed", "the push fails": "kept_filed" };
+  const PR = "https://github.com/acme/remudero-ops/pull/1";
+  const cases = {
+    "the branch is the closed pull request's head": "released",
+    "a pull request opened again": "kept_filed",
+    "the listing fails": "kept_filed",
+    "the push fails": "kept_filed",
+    "a newer landing was pushed before the check": "kept_filed",
+    "a newer landing is pushed after the check": "kept_filed",
+    "the branch never had a pull request": "kept_filed",
+    "its pull request merged": "kept_filed",
+  };
   for (const [name, expected] of Object.entries(cases)) await t.test(name, async t => {
     const w = await world(t);
     const opened = await w.land([input()]);
     assert.deepEqual(opened.landed, [PATH], JSON.stringify(opened));
-    const tip = w.landingTip();
-    assert.match(w.blob(tip, PATH), new RegExp(ID), "positive control: the closed pull request's branch names the id");
-    let listings = 0;
+    const head = w.landingTip();
+    assert.match(w.blob(head, PATH), new RegExp(ID), "positive control: the closed pull request's branch names the id");
+    let openListings = 0;
     w.github(args => {
       if (args[1] === "view") return JSON.stringify({ state: "CLOSED" });
-      if (args[1] !== "list" || ++listings === 1) return "[]";
+      if (args[1] !== "list") return "[]";
+      if (args[args.indexOf("--state") + 1] === "closed") {
+        if (name === "a newer landing is pushed after the check") w.pushLanding();
+        if (name === "the branch never had a pull request") return "[]";
+        return JSON.stringify([{ url: PR, headRefOid: head, state: name === "its pull request merged" ? "MERGED" : "CLOSED" }]);
+      }
+      if (++openListings === 1) return "[]";
       if (name === "the listing fails") throw new Error("fixture: the listing does not answer");
       return name === "a pull request opened again" ? JSON.stringify([{ url: "https://github.com/acme/remudero-ops/pull/2" }]) : "[]";
     });
     if (name === "the push fails") w.fail(args => args[0] === "push");
+    if (name === "a newer landing was pushed before the check") w.pushLanding();
     const later = await w.land([]);
     assert.deepEqual(later.setAside.map(r => r.path), [PATH]);
     const row = w.rows.find(r => r.step === "task_files_landing.set_aside");
     assert.equal(row?.id_release, expected, JSON.stringify(w.rows));
     assert.equal(w.ref(), expected === "released" ? "" : w.anchor);
-    assert.equal(w.landingTip(), expected === "released" ? w.originMain() : tip);
     const steps = w.rows.map(r => r.step);
-    assert.equal(steps.includes("task_files_landing.branch_not_emptied"), name === "the listing fails" || name === "the push fails");
-    if (expected === "released") assert.ok(steps.indexOf("task_files_landing.branch_emptied") < steps.indexOf("task_id.reservation_releasing"));
+    if (expected === "released") {
+      assert.equal(w.landingTip(), w.originMain());
+      assert.equal(w.rows.find(r => r.step === "task_files_landing.branch_emptied")?.head_sha, head);
+      assert.ok(steps.indexOf("task_files_landing.branch_emptied") < steps.indexOf("task_id.reservation_releasing"));
+    } else {
+      assert.equal(w.landingTip(), name.startsWith("a newer landing") ? w.newerLanding : head, "the branch keeps its commits");
+      assert.notEqual(w.landingTip(), w.originMain());
+      assert.equal(steps.includes("task_files_landing.branch_not_emptied"), name !== "a pull request opened again");
+    }
   });
 });
 

@@ -3584,7 +3584,8 @@ function* taskFilesLandingSteps(
     const refusedIds: Array<{ text: string; relPath: string; mainBlob: string | null; reason: string; settled: (release: SetAsideIdRelease) => void }> = [];
     /**
      * W1-T12410: a landing pull request that closed unmerged leaves its branch behind, and no reaper removes a landing
-     * branch. With no pull request open on it, nothing will land from it, so it goes back to main and names no refused id.
+     * branch. It goes back to main only when its tip is exactly that pull request's head, which GitHub keeps under
+     * refs/pull/<n>/head, so no commit is lost. Any other tip is somebody's unlanded work: it stays, and so does the id.
      */
     const emptyDeadBranch = function* (): Generator<LandingAsk, void, AskReply> {
       if (!(yield* refreshLandingRef(net, kind.branch))) return;
@@ -3598,8 +3599,14 @@ function* taskFilesLandingSteps(
       if (named.length === 0) return;
       const open = JSON.parse(yield* net.gh(sealListingArgs(kind.prHead, landingRepoArgs(kind)), { fresh: true })) as OpenLandingPr[];
       if (open.length > 0) return;
+      const closed = JSON.parse(yield* net.gh([
+        "pr", "list", "--head", kind.prHead, "--base", "main", "--state", "closed",
+        "--json", "url,headRefOid,state", "--limit", "100", ...landingRepoArgs(kind),
+      ], { fresh: true })) as Array<{ url: string; headRefOid: string; state: string }>;
+      const dead = closed.find((pr) => pr.state === "CLOSED" && pr.headRefOid === tip);
+      if (dead === undefined) throw new Error(`${kind.branch} is at ${tip}, which is not the head of a pull request closed unmerged`);
       assertLiveWriteAllowed("git-push", `returning the ${kind.branch} branch to main`);
-      opts.log?.("task_files_landing.branch_emptied", { branch: kind.branch, head_sha: tip, main_sha: main, reserved_ids: named });
+      opts.log?.("task_files_landing.branch_emptied", { branch: kind.branch, pr_url: dead.url, head_sha: tip, main_sha: main, reserved_ids: named });
       yield* net.git(["push", `--force-with-lease=refs/heads/${kind.branch}:${tip}`, "origin", `${main}:refs/heads/${kind.branch}`]);
     };
     giveBackIds = function* () {
