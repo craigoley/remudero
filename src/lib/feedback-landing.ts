@@ -31,6 +31,7 @@ import { fileURLToPath } from "node:url";
 import { parse as parseYaml, parseDocument } from "yaml";
 import { assertLiveWriteAllowed } from "./live-write-guard.js";
 import { childEntryArgv } from "./child-entry-argv.js";
+import { machineNoteGatherMs } from "./actions-minutes.js";
 import { systemClock, type Clock } from "./clock.js";
 import { budgetedSpawn, killBudgetLeftovers } from "./in-tree-budget.js";
 import { failedGitAnswer, filedTaskIdAsync, planDestinationPlacesAsync, type FiledIdPlace } from "./filed-task-ids.js";
@@ -1453,6 +1454,8 @@ interface DeferredLandingKind {
  * notes within the hour: triage reads the first, and a person reads the second when they look into a failed review.
  */
 export const LANDING_COMPANY_WAIT_MS = 60 * 60_000;
+/** W1-T18368: a daemon that swept within this long takes the queued findings along; it is no wait, so it never grows. */
+const FINDINGS_SWEEP_FRESH_MS = 60 * 60_000;
 
 /**
  * When this pending file began to wait, or undefined when it may not wait: anything that is not a review's findings,
@@ -1477,8 +1480,8 @@ function waitingSince(rel: string, abs: string): number | undefined {
   }
 }
 
-/** W1-T18368: set while every pending file may wait and none has waited the bound; otherwise all of them land together. */
-function companyWait(pending: ReadonlyArray<[string, string]>, now: number): { count: number; oldestMs: number } | undefined {
+/** W1-T18368: set while every pending file may wait and none has waited `waitMs`; otherwise all of them land together. */
+function companyWait(pending: ReadonlyArray<[string, string]>, now: number, waitMs: number): { count: number; oldestMs: number } | undefined {
   let oldestMs = 0;
   for (const [rel, abs] of pending) {
     let since: number | undefined;
@@ -1487,7 +1490,7 @@ function companyWait(pending: ReadonlyArray<[string, string]>, now: number): { c
     } catch {
       return undefined; // a file that can't be read is never held here; the landing below names what is wrong with it
     }
-    if (since === undefined || now - since >= LANDING_COMPANY_WAIT_MS) return undefined;
+    if (since === undefined || now - since >= waitMs) return undefined;
     oldestMs = Math.max(oldestMs, now - since);
   }
   return pending.length === 0 ? undefined : { count: pending.length, oldestMs };
@@ -1536,7 +1539,10 @@ function* landPendingSteps(root: string, landing: LandingKind | DeferredLandingK
         ...(yield* listDirtyRelFiles(root, kind.ownedDir, net)).map((rel): [string, string] => [rel, join(root, rel)]),
         ...queuedFeedbackSources(queueRoot, opts.queueScope),
       ];
-      waitingForCompany = companyWait(pending, opts.companyClock.now());
+      const now = opts.companyClock.now();
+      // W1-T18358: longer while the month's Actions minutes are on course to run over what is included.
+      const waitMs = opts.stateRoot === undefined ? LANDING_COMPANY_WAIT_MS : machineNoteGatherMs(join(opts.stateRoot, "state"), LANDING_COMPANY_WAIT_MS, now);
+      waitingForCompany = companyWait(pending, now, waitMs);
       if (waitingForCompany) return withAcknowledgement({ landed: false, files: [] });
     }
 
@@ -1820,7 +1826,7 @@ function queueReviewFindings(stateDir: string, relPath: string, content: string,
   if (!REVIEW_FINDINGS_FILE.test(relPath)) return false;
   const abs = join(feedbackPendingRoot(stateRoot), relPath);
   try {
-    if (!(clock.now() - Date.parse(readFileSync(findingsSweepMark(stateRoot), "utf8")) < LANDING_COMPANY_WAIT_MS)) return false;
+    if (!(clock.now() - Date.parse(readFileSync(findingsSweepMark(stateRoot), "utf8")) < FINDINGS_SWEEP_FRESH_MS)) return false;
     writeAtomic(abs, content);
     return true;
   } catch {

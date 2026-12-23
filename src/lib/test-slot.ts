@@ -101,6 +101,15 @@ export function readMemoryTotal(read: (path: string) => string = (path) => readF
  */
 export function readMemoryHeadroom(read: (path: string) => string = (path) => readFileSync(path, "utf8"),
   darwin: { platform?: NodeJS.Platform; vmStat?: () => string | undefined } = {}): number | undefined {
+  const { host, container } = readMemoryRoom(read, darwin);
+  return host === undefined || container === undefined ? host ?? container?.free : Math.min(host, container.free);
+}
+
+/** The two readings {@link readMemoryHeadroom} takes the smaller of: what the host can hand out, and what this container can still hold. */
+export interface MemoryRoom { host?: number; container?: { free: number; limit: number } }
+
+export function readMemoryRoom(read: (path: string) => string = (path) => readFileSync(path, "utf8"),
+  darwin: { platform?: NodeJS.Platform; vmStat?: () => string | undefined } = {}): MemoryRoom {
   const readings: number[] = [];
   // W1-T9952: macOS has neither file; its reading is vm_stat's reclaimable pages, read only on darwin and only through
   // a reader the caller hands in, so no daemon-loop caller of this default ever spawns (test-slot admission does).
@@ -114,14 +123,16 @@ export function readMemoryHeadroom(read: (path: string) => string = (path) => re
   } catch {
     // No /proc (macOS): the host reading is skipped.
   }
+  const host = readings.length === 0 ? {} : { host: Math.min(...readings) };
   try {
     const current = Number(read("/sys/fs/cgroup/memory.current").trim());
     const bounds = ["memory.high", "memory.max"].map((name) => Number(read(`/sys/fs/cgroup/${name}`).trim())).filter(Number.isFinite);
-    if (Number.isFinite(current) && bounds.length > 0) readings.push(Math.min(...bounds) - current + droppableCacheBytes(read));
+    const limit = Math.min(...bounds);
+    if (Number.isFinite(current) && bounds.length > 0) return { ...host, container: { free: limit - current + droppableCacheBytes(read), limit } };
   } catch {
     // No cgroup v2 here (a host process, macOS): the host reading alone stands.
   }
-  return readings.length === 0 ? undefined : Math.min(...readings);
+  return host;
 }
 
 /** The darwin `vm_stat` report, or undefined when it cannot be read (bounded spawn; memory then closes no slot). */
@@ -337,6 +348,8 @@ export interface ProofCpuAdmission { release(): void }
 export interface ProofCpuLine {
   /** A CPU place for this proof, or undefined while it waits. A caller that waits keeps its turn. */
   tryTake(): ProofCpuAdmission | undefined;
+  /** When this proof's turn counts from: its review's admission. Undefined: from when it asks. */
+  readonly turnAtMs?: number;
   /** Stop waiting, so nobody waits behind this proof. Asking again takes the same turn back. */
   leave(): void;
 }
@@ -419,6 +432,8 @@ export function proofCpuLine(ports: ProofCpuAdmissionPorts = {}): ProofCpuLine {
     isPidAlive: ports.isPidAlive ?? defaultIsPidAlive, silentBeats: TEST_SLOT_SILENT_BEATS };
   const times: HostCpuTimes[] = [];
   let firstAskedMs: number | undefined, ticket: OwnTicket | undefined, beatMs = 0, rowMs: number | undefined, lineError: string | undefined;
+  /** W1-T18487: how long a CPU place stood free while this proof waited, and the last look that found one free. */
+  let placeFreeMs = 0, freeSinceMs: number | undefined;
   const sampleTimes = (): void => {
     const now = readTimes(clock.now());
     if (now === undefined) return;
@@ -460,14 +475,18 @@ export function proofCpuLine(ports: ProofCpuAdmissionPorts = {}): ProofCpuLine {
     onLine(() => own?.drop(), undefined);
   };
   return {
-    leave,
+    turnAtMs: ports.turnAtMs,
+    leave() { freeSinceMs = undefined; leave(); },
     tryTake() {
       firstAskedMs ??= clock.now();
       if (times.length > 0) sampleTimes();
       const reading = readProofCpuAdmission(ports, times.length < 2 ? undefined : (cores) => givenUpCores(times[0], times.at(-1), cores));
       const ahead = reading.sample?.cpuStallPercent === undefined ? [] : waitersAhead();
-      const nowMs = clock.now(), readings = { cpu_stall_percent: reading.sample?.cpuStallPercent, cores: reading.sample?.cores,
-        width: reading.width, in_flight: reading.inFlight, wait_ms: nowMs - firstAskedMs,
+      const nowMs = clock.now();
+      if (freeSinceMs !== undefined) placeFreeMs += nowMs - freeSinceMs;
+      freeSinceMs = reading.width > reading.inFlight ? nowMs : undefined;
+      const readings = { cpu_stall_percent: reading.sample?.cpuStallPercent, cores: reading.sample?.cores,
+        width: reading.width, in_flight: reading.inFlight, wait_ms: nowMs - firstAskedMs, place_free_ms: placeFreeMs,
         ...(reading.givenUp !== undefined ? { given_up_cores: Math.round(reading.givenUp * 100) / 100 } : {}) };
       if (reading.sample?.cpuStallPercent === undefined) { leave(); return { release() {} }; }
       if (reading.width > reading.inFlight + ahead.length) {
@@ -587,7 +606,7 @@ export interface LowPriorityCommand {
   priority: "nice+ionice" | "nice" | "none";
 }
 
-export type OutOfMemoryChildKind = "worker" | "test" | "typecheck";
+export type OutOfMemoryChildKind = "worker" | "test" | "typecheck" | "log-read";
 export interface OutOfMemoryPriorityPorts {
   platform?: NodeJS.Platform;
   read?: (path: string) => string;
@@ -595,7 +614,7 @@ export interface OutOfMemoryPriorityPorts {
   noted?: Set<string>;
 }
 
-const outOfMemoryRanks = { daemon: 0, worker: 1, test: 2, typecheck: 3 } as const;
+const outOfMemoryRanks = { daemon: 0, worker: 1, test: 2, typecheck: 3, "log-read": 3 } as const;
 const notedOutOfMemoryRefusals = new Set<string>();
 
 /** Raise only the child, dividing the daemon's remaining kernel raise range evenly by redo cost. */
@@ -2545,11 +2564,14 @@ function ticketPrice(costMs: unknown): { costMs?: number } {
  * arrival order. Equal scores keep arrival order (the ticket names').
  *
  * REVIEWS FIRST (W1-T18020): a review proof goes ahead of every other waiter that has waited less than
- * {@link REVIEWS_FIRST_UNTIL_WAITED_MS}. Reviews and the work past that bound go in arrival order, whatever their price: by
- * price, costly work past the bound still went behind a newer review. The rule above orders the rest, and the whole line
- * when no review waits.
+ * {@link REVIEWS_FIRST_UNTIL_WAITED_MS}. Work past that bound goes ahead of every review, in arrival order whatever its
+ * price. The rule above orders the rest, and the whole line when no review waits.
  * OBSERVED 2026-12-22: four review proofs, none priced, stood behind one background check that holds its slot for up to
  * an hour, while the 13 newest review proofs held theirs for 32 seconds at most.
+ *
+ * THE OLDEST REVIEW FIRST (W1-T18487): review proofs go by their review's turn, as in the line for CPU
+ * ({@link proofCpuLine}). OBSERVED 2026-12-23: here they went by each proof's own arrival, so the first in this line could be
+ * a young review's proof, far back in the line for CPU. It kept the open slot from the older reviews behind it.
  */
 export function testSlotAdmissionOrder(live: readonly QueuedTicket[], now: number): QueuedTicket[] {
   const price = (t: QueuedTicket): number | undefined => ticketPrice((t.ticket as PricedTestSlotTicket).costMs).costMs;
@@ -2558,11 +2580,14 @@ export function testSlotAdmissionOrder(live: readonly QueuedTicket[], now: numbe
   const median = priced.length === 0 ? 1 : priced.length % 2 === 1 ? priced[mid]! : (priced[mid - 1]! + priced[mid]!) / 2;
   const reviewWaits = live.some(t => t.ticket.reviewProof === true);
   const waitedMs = (t: QueuedTicket): number => Math.max(0, now - Date.parse(t.ticket.arrivedAt));
+  const turnMs = (t: QueuedTicket): number => Date.parse(t.ticket.turnAt ?? t.ticket.arrivedAt);
   return live.map(t => {
-    const yields = reviewWaits && t.ticket.reviewProof !== true && waitedMs(t) < REVIEWS_FIRST_UNTIL_WAITED_MS;
-    return { t, yields, score: reviewWaits && !yields ? -waitedMs(t) : (price(t) ?? median) / (1 + waitedMs(t)) };
+    if (!reviewWaits) return { t, group: 0, score: (price(t) ?? median) / (1 + waitedMs(t)) };
+    if (t.ticket.reviewProof === true) return { t, group: 1, score: turnMs(t) };
+    return waitedMs(t) >= REVIEWS_FIRST_UNTIL_WAITED_MS ? { t, group: 0, score: -waitedMs(t) }
+      : { t, group: 2, score: (price(t) ?? median) / (1 + waitedMs(t)) };
   })
-    .sort((a, b) => Number(a.yields) - Number(b.yields) || a.score - b.score || (a.t.name < b.t.name ? -1 : a.t.name > b.t.name ? 1 : 0)).map(scored => scored.t);
+    .sort((a, b) => a.group - b.group || a.score - b.score || (a.t.name < b.t.name ? -1 : a.t.name > b.t.name ? 1 : 0)).map(scored => scored.t);
 }
 
 /** A suite ticket taken ahead of its admission (W1-T9951): its wait counts from here while other work runs. */
@@ -2859,9 +2884,15 @@ function* testSlotPolls(label: string, opts: TestSlotOptions, maximum: number,
     const others = othersThan(slot);
     return { holders: others.length, cpu: cpuAdmission(load(), grantedTo(others), 1 + behind) };
   };
+  /**
+   * W1-T18487: whether the line for CPU alone decides when this proof starts. The pool's own count reads CPU stall, which
+   * also counts low-priority work that gives way, so on a busy host it left one slot for every product. The line knows that
+   * difference (W1-T18014). Where CPU pressure cannot be read the line admits everyone, so the pool's count stays.
+   */
+  const cpuLineDecides = (): boolean => measured && opts.proofCpu !== undefined && load().cpuStallPercent !== undefined;
   /** Why a measured pool stays closed to this run on CPU, or undefined: no other holder, or one worker still left. */
   const cpuShort = (slot: number): string | undefined => {
-    if (!measured) return undefined;
+    if (!measured || cpuLineDecides()) return undefined;
     const { holders, cpu } = cpuFor(slot);
     if (holders === 0 || cpu.left >= 1) return undefined;
     return `CPU full: ${cpu.granted} worker(s) granted to ${holders} live holder(s) and non-test load ${cpu.nonTestLoad} leave ` +
@@ -2921,7 +2952,8 @@ function* testSlotPolls(label: string, opts: TestSlotOptions, maximum: number,
     try {
       ticket = takeTestSlotTicket(dir, { pid: opts.pid ?? process.pid, host: host(), bootId: bootId(), pidNs: pidNamespace(), processStart,
         label, arrivedAt: startedIso, heartbeatAt: clock.iso(), heartbeatIntervalMs: pollMs, ...ticketPrice(opts.costMs),
-        ...(label === REVIEW_PROOF_SLOT_LABEL ? { reviewProof: true as const } : {}) });
+        ...(label === REVIEW_PROOF_SLOT_LABEL ? { reviewProof: true as const } : {}),
+        ...(opts.proofCpu?.turnAtMs === undefined ? {} : { turnAt: fixedClock(Math.min(opts.proofCpu.turnAtMs, startedAt)).iso() }) });
     } catch (error) {
       // Collapses "cannot queue" into today's unqueued polling — never a refusal; queueFailed logs the reason.
       queueFailed(error);
@@ -2946,8 +2978,8 @@ function* testSlotPolls(label: string, opts: TestSlotOptions, maximum: number,
     }
   };
   /** Read-only view of each slot's holder: never creates, reclaims or guards a slot file. */
-  const slotView = (judgeOpen: boolean): { open: number; holders: QueueHolderView[]; privateSeen: boolean; unproven: boolean } => {
-    const view = { open: 0, holders: [] as QueueHolderView[], privateSeen: false, unproven: false };
+  const slotView = (judgeOpen: boolean): { open: number; free: number; holders: QueueHolderView[]; privateSeen: boolean; unproven: boolean } => {
+    const view = { open: 0, free: 0, holders: [] as QueueHolderView[], privateSeen: false, unproven: false };
     let granted = 0;
     for (let i = 1; i <= slots; i += 1) {
       const path = join(dir, `slot-${i}.json`);
@@ -2969,6 +3001,7 @@ function* testSlotPolls(label: string, opts: TestSlotOptions, maximum: number,
         else { view.holders.push({ slot: i, label: `unreadable: ${(error as NodeJS.ErrnoException).code ?? String(error)}` }); granted += 1; }
       }
     }
+    view.free = view.open;
     // W1-T9952: a measured pool is open only as far as CPU still holds one-worker runs (one when nobody holds a slot).
     if (measured && judgeOpen) view.open = Math.min(view.open, granted === 0 ? Math.max(1, cpuAdmission(load(), 0).left) : Math.max(0, cpuAdmission(load(), granted).left));
     return view;
@@ -3021,7 +3054,10 @@ function* testSlotPolls(label: string, opts: TestSlotOptions, maximum: number,
       const ahead = queueAhead();
       const view = ahead.length > 0 ? slotView(true) : undefined;
       const holders: string[] = [];
-      if (view && ahead.length >= view.open) {
+      // W1-T18487: a proof the CPU line decides for waits here only while other work past its bound is ahead, or while the
+      // proofs ahead could fill every slot nobody holds.
+      const others = ahead.filter(t => t.ticket.reviewProof !== true).length;
+      if (view && (cpuLineDecides() ? (others > 0 && others >= view.open) || ahead.length >= view.free : ahead.length >= view.open)) {
         // Fail closed while yielding: what this poll saw only adds to what the last admitted poll derived.
         if (view.privateSeen) privateRequired = true;
         if (view.unproven) reservedWorkUnproven = true;
@@ -3050,8 +3086,20 @@ function* testSlotPolls(label: string, opts: TestSlotOptions, maximum: number,
           if ((error as NodeJS.ErrnoException).code !== "ENOENT") log(JSON.stringify({ step: "test_slot.owner_recovery_refused", slot: i, error: String(error) }));
         }
       }
+      /** Only an open slot asks for CPU: a proof that waits for a held slot would keep a CPU place from everyone else. */
+      const cpuClosed = (i: number, path: string): boolean => {
+        if (!opts.proofCpu || cpuPlace !== undefined || existsSync(path)) return false;
+        cpuAsked = true;
+        cpuPlace = opts.proofCpu.tryTake();
+        if (cpuPlace !== undefined) return false;
+        cpuShut = true;
+        holders.push(`slot ${i} is open; waiting in line for CPU`);
+        return true;
+      };
       for (let i = 1; i <= slots && !cpuShut; i += 1) {
         const path = join(dir, `slot-${i}.json`);
+        // W1-T18487: every waiting proof looks once a second now, so it asks before it takes the slot's guard.
+        if (cpuLineDecides() && memoryShort(i) === undefined && cpuClosed(i, path)) break;
         for (let attempt = 0; attempt < 2; attempt += 1) {
           const mutation = takeMutation(path);
           if (mutation.state !== "acquired") {
@@ -3068,12 +3116,7 @@ function* testSlotPolls(label: string, opts: TestSlotOptions, maximum: number,
             if (!holders.includes(short)) holders.push(short);
             break;
           }
-          // Only an open slot asks for CPU: a proof that waits for a held slot would keep a CPU place from everyone else.
-          if (opts.proofCpu && cpuPlace === undefined && !existsSync(path)) {
-            cpuAsked = true;
-            cpuPlace = opts.proofCpu.tryTake();
-            if (cpuPlace === undefined) { cpuShut = true; holders.push(`slot ${i} is open; waiting in line for CPU`); break; }
-          }
+          if (cpuClosed(i, path)) break;
           let openedFd: number | undefined;
           let removeCapacity: (() => void) | undefined;
           let createdRecord: TestSlotHolder | undefined;
