@@ -1,21 +1,27 @@
 /**
  * src/lib/reviewer-tree-reaper.ts — removes retired reviewer trees (W1-T14148) from every directory a reviewer
- * tree is cut in (W1-T14886): the worktrees directory beside the code checkout, which {@link reviewerTreeCutRoot}
- * names for the cut site too, and the legacy `<state>/engines/worktrees`.
+ * tree is cut in (W1-T14886): the worktrees directory beside a code checkout, which {@link reviewerTreeCutRoot}
+ * names for the cut site too, and the legacy `<state>/engines/worktrees`. A daemon runs from the main checkout after a
+ * cold start and from a daemon slot after a handoff, so {@link reviewerTreeCutRoots} names both, whichever runs now.
  *
  * Every stale-code review cuts `reviewer-<sha12>` (or a per-attempt `reviewer-<sha12>-<pid>-<8hex>`)
  * at the origin/main sha of that moment, and nothing else removes it. Keep rules only: keep the tree
  * at the registering repository's origin/main, keep a leased tree, keep a tree touched within
- * {@link RETIRED_REVIEWER_TREE_GRACE_MS}, and remove the rest under the tree's own lease.
+ * {@link RETIRED_REVIEWER_TREE_GRACE_MS}, keep a tree a process still works in (a review child outlives the daemon that
+ * leased its tree), and remove the rest under the tree's own lease.
  */
-import { lstat, readdir, readFile } from "node:fs/promises";
+import { execFile } from "node:child_process";
+import { lstat, readdir, readFile, realpath } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { systemClock, type Clock } from "./clock.js";
 import type { Config } from "./config.js";
+import { daemonSlotsDir } from "./daemon-handoff.js";
 import { engineTreesRoot } from "./engine-paths.js";
+import { boundChildByLoopTime } from "./loop-bounded-child.js";
+import { pathIsAtOrBelow, readBoundedProcessCwdCensus, type ProcessCwdCensus } from "./process-cwd-census.js";
 import { removeUnderReviewerLease } from "./reviewer-worktree-lease.js";
-import { worktreeRemoveAsync } from "./worker.js";
+import { worktreeRemoveAsync, worktreesDir } from "./worker.js";
 import { hostWorktreeGitAsync } from "./worktree-git.js";
 
 /**
@@ -30,7 +36,7 @@ export const RETIRED_REVIEWER_TREE_GRACE_MS = 10 * 60_000;
 const REVIEWER_TREE_NAME = /^reviewer-([0-9a-f]{12})(-\d+-[0-9a-f]{8})?$/;
 
 export type ReviewerTreeKeepReason = "unregistered" | "main-unreadable" | "current-main" | "recent-activity"
-  | "leased" | "lease-unknown" | "removal-failed";
+  | "leased" | "lease-unknown" | "live-cwd" | "cwd-unknown" | "removal-failed";
 
 export interface ReviewerTreeReapSummary {
   /** Every directory this pass walked, the cut site's first. */
@@ -51,18 +57,62 @@ export function reviewerTreeCutRoot(codeRoot: string): string {
   return join(codeRoot, "..", "worktrees");
 }
 
+/**
+ * Every directory a reviewer tree of this daemon is cut in, the running code's own first. The other one still holds the
+ * trees an earlier daemon cut: on 2026-12-22 a cold start left a slot's tree unread for hours, with no row to say so.
+ */
+export function reviewerTreeCutRoots(config: Config, codeRoot: string): string[] {
+  return [...new Set([reviewerTreeCutRoot(codeRoot), worktreesDir(config),
+    reviewerTreeCutRoot(join(daemonSlotsDir(join(config.root, "state")), "a"))].map((root) => resolve(root)))];
+}
+
 export interface ReviewerTreeReapOptions {
   listEntries?: (dir: string) => Promise<string[] | { unreadable: string }>;
   /** The registering repository's origin/main sha; `undefined` when it cannot be read. */
   readOriginMain?: (repoDir: string) => Promise<string | undefined>;
   removeWorktree?: (repoDir: string, worktreePath: string) => Promise<void>;
+  /** Which processes work in the tree, by its real path. */
+  processCwdCensus?: (path: string) => ProcessCwdCensus | Promise<ProcessCwdCensus>;
   /** The code checkout whose reviews cut trees beside it; defaults to this install's own root. */
   codeRoot?: string;
   clock?: Clock;
   graceMs?: number;
 }
 
-const QUIET_REASONS: ReadonlySet<ReviewerTreeKeepReason> = new Set(["current-main", "leased", "recent-activity"]);
+/** A bound on one `lsof` run. The listing walks no directory, so only a host in trouble gets near it. */
+const LSOF_CWD_TIMEOUT_MS = 10_000;
+
+/** Every process's working directory as `lsof -F pn` prints it, or `undefined` when it did not finish cleanly. */
+function listCwdsWithLsof(): Promise<string | undefined> {
+  return new Promise((done) => {
+    const child = execFile("lsof", ["-n", "-P", "-w", "-a", "-d", "cwd", "-F", "pn"], { encoding: "utf8", maxBuffer: 16 * 1024 * 1024 },
+      (error, stdout) => { bound.cancel(); done(error === null && !bound.timedOut ? stdout : undefined); });
+    const bound = boundChildByLoopTime(child, LSOF_CWD_TIMEOUT_MS, { escalateAfterMs: 2_000 });
+  });
+}
+
+/**
+ * Which process works in a tree: `/proc` where the host has one, `lsof` where it has none (macOS). The answer is `clear`
+ * only when the listing names this process too, so a listing that saw nothing never reads as an empty tree.
+ */
+export async function reviewerTreeCwdCensus(path: string, listCwds: () => Promise<string | undefined> = listCwdsWithLsof): Promise<ProcessCwdCensus> {
+  const census = readBoundedProcessCwdCensus(path, { skipNamespaceInit: true });
+  if (census.state !== "unknown" || census.reason !== "proc_absent") return census;
+  // lsof escapes other characters, so a path that holds one cannot be compared.
+  const listing = /^[\x20-\x5b\x5d-\x7e]+$/.test(path) ? await listCwds() : undefined;
+  if (listing === undefined) return census;
+  const pids = new Set<number>();
+  let pid = 0;
+  for (const line of listing.split("\n")) {
+    if (line.startsWith("p")) pid = Number(line.slice(1));
+    if (!line.startsWith("n")) continue;
+    pids.add(pid);
+    if (pathIsAtOrBelow(line.slice(1), path)) return { state: "occupied", scanned: pids.size, pid };
+  }
+  return pids.has(process.pid) ? { state: "clear", scanned: pids.size } : census;
+}
+
+const QUIET_REASONS: ReadonlySet<ReviewerTreeKeepReason> = new Set(["current-main", "leased", "live-cwd", "recent-activity"]);
 let inFlight: Promise<ReviewerTreeReapSummary> | undefined;
 
 /** One pass at a time in a process: a second caller gets the pass already running. */
@@ -74,11 +124,12 @@ export function reapRetiredReviewerTreesAsync(config: Config, log: (step: string
 
 async function reapPass(config: Config, log: (step: string, extra?: Record<string, unknown>) => void,
   opts: ReviewerTreeReapOptions): Promise<ReviewerTreeReapSummary> {
-  const roots = [...new Set([resolve(reviewerTreeCutRoot(opts.codeRoot ?? installRootDir())),
+  const roots = [...new Set([...reviewerTreeCutRoots(config, opts.codeRoot ?? installRootDir()),
     resolve(join(engineTreesRoot(join(config.root, "state")), "worktrees"))])];
   const listEntries = opts.listEntries ?? listRootEntries;
   const readOriginMain = opts.readOriginMain ?? defaultReadOriginMain;
   const removeWorktree = opts.removeWorktree ?? worktreeRemoveAsync;
+  const cwdCensus = opts.processCwdCensus ?? reviewerTreeCwdCensus;
   const clock = opts.clock ?? systemClock;
   const graceMs = opts.graceMs ?? RETIRED_REVIEWER_TREE_GRACE_MS;
   const summary: ReviewerTreeReapSummary = { roots, unreadable_roots: [], removed: [], bytes_freed: 0, kept: [] };
@@ -108,6 +159,9 @@ async function reapPass(config: Config, log: (step: string, extra?: Record<strin
       let bytes = 0;
       let removing = false;
       try {
+        const census = await cwdCensus(await realpath(tree));
+        if (census.state === "occupied") { keep(name, "live-cwd"); continue; }
+        if (census.state === "unknown") { keep(name, "cwd-unknown"); continue; }
         const outcome = await removeUnderReviewerLease(tree, async () => {
           removing = true;
           bytes = await treeBytes(tree);
@@ -117,7 +171,7 @@ async function reapPass(config: Config, log: (step: string, extra?: Record<strin
         summary.removed.push({ name, bytes });
         summary.bytes_freed += bytes;
       } catch (error) {
-        // A throw before the removal began is the lease itself: unknown or corrupt, so the tree stays.
+        // A throw before the removal began is the lease or the path itself: unknown or corrupt, so the tree stays.
         keep(name, removing ? "removal-failed" : "lease-unknown");
         console.error(`reviewer-tree-reaper: kept ${name} (${String((error as Error)?.message ?? error)})`);
       }

@@ -192,6 +192,13 @@ export function onlyWriteOnlyBaselineRefreshes(prFiles: readonly string[] | unde
   return causes.length > 0 && causes.every((f) => f === WRITE_ONLY_LEDGER_BASELINE);
 }
 
+/** W1-T17930 — is a main change to the PR's own files the only thing that refreshes it? A refresh-relevant path beside the
+ *  overlap, an unread or cut list, or no overlap at all answers no. */
+export function onlyOwnFilesRefresh(prFiles: readonly string[] | undefined, base: BaseChangedFiles | undefined): boolean {
+  if (distanceRefreshCause(0, prFiles, base, Infinity).reason !== "distance-overlap") return false;
+  return distanceRefreshCause(0, prFiles, base, Infinity, { pastOwnFilesBound: true }).reason === undefined;
+}
+
 /** W1-T9536 — the PR's own non-plan files (`undefined` when unread or cut short) and main's files
  *  since the merge base. Plan paths are left to the merged-plan load (W1-T5748). */
 export interface OwnFilesReadings {
