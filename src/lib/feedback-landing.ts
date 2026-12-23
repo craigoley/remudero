@@ -260,7 +260,7 @@ type PlanPrPreflightAsk = { commitSha: string; pr: { title: string; body: string
 type PlanPrPreflightFn = (commitSha: string, pr: PlanPrPreflightAsk["pr"]) => PlanPrPreflightResult;
 type PlanPrPreflightAsyncFn = (commitSha: string, pr: PlanPrPreflightAsk["pr"]) => PlanPrPreflightResult | Promise<PlanPrPreflightResult>;
 /** W1-T5672: a child-process ask; the sync driver runs `run`, the async one awaits `runAsync` so the loop turns meanwhile. */
-type NetAsk = { run: () => string; runAsync: () => Promise<string>; verb?: "git" | "gh" };
+type NetAsk = { run: () => string; runAsync: () => Promise<string>; verb?: "git" | "gh"; scanned?: boolean };
 type LandingAsk = PlanPrPreflightAsk | NetAsk;
 type AskReply = PlanPrPreflightResult | string;
 type PreflightSteps<R> = Generator<LandingAsk, R, AskReply>;
@@ -280,6 +280,7 @@ function landingNet(git: GitExec, gh: GhExec, seam: { gitAsync?: GitExecAsync; g
     *git(args, opts) {
       return (yield {
         verb: "git",
+        scanned: secretScanArgs(args) !== undefined,
         run: () => git(args, opts),
         runAsync: () => (seam.gitAsync ? seam.gitAsync(args, opts) : Promise.resolve().then(() => git(args, opts))),
       }) as string;
@@ -318,7 +319,8 @@ const newGitMeter = (driver: LandingGitMeter["driver"]): LandingGitMeter => ({ d
 
 function meterGit(meter: LandingGitMeter | undefined, ask: NetAsk, loopMs: number, wallMs: number): void {
   if (meter === undefined || ask.verb !== "git") return;
-  meter.calls++;
+  // W1-T18479: a push is two children, its secret scan and itself.
+  meter.calls += ask.scanned ? 2 : 1;
   meter.loopMs += loopMs;
   meter.wallMs += wallMs;
 }
