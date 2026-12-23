@@ -160,6 +160,12 @@ const SEED_ROWS: readonly SeedRow[] = [
     outcomes: ["paired", "skipped", "unread"],
   },
   {
+    step: "model_trial.build_pair",
+    meaning: "Both models of a registered trial built one newly dispatched task in sealed copies that are never pushed, reviewed or merged. The row names the trial, the task, the order, and per model the grade by the task's own proofs (pass, fail or unmeasurable, with its reason), the served model, cost and minutes. The trial's daily result scores the pairs; the task's normal build reads nothing from them.",
+    writer: ["runTrialBuildPair"],
+    outcomes: ["paired"],
+  },
+  {
     step: "routing.policy.estimate",
     meaning: "A daily estimate for one routed cell (capability, effort and task class) of how always-Claude, always-Codex and the logged policy would have done in each pipeline, from the probabilities the headroom auction and the fix learner logged. Hajek weights, a 0.05 trim, task-cluster bootstrap intervals and effective sample sizes; excluded rows are counted by reason. It reads concluded only past the experiments' decision rule and floor. One row per cell per day; nothing routes on it.",
     writer: ["recordRoutingPolicyEstimates"],
