@@ -1221,6 +1221,84 @@ export function scanReservationMarkers(held: TestSlotHolder, host: ReservedTreeP
   }
 }
 
+/** How many listings {@link probeOwnerInLiveContainer} takes before a container that keeps forking is left unjudged. */
+const LIVE_CONTAINER_SCAN_ROUNDS = 5;
+
+/**
+ * W1-T18329 — did the owner end while its container lived on? OBSERVED 2026-12-23: a site process died holding the only open
+ * slot at 10:16Z. Its container kept running, so {@link probeRecordedPidNamespace} saw a live init and
+ * {@link ownerContainerGone} a live container. Waiters elsewhere cannot probe that pid, and the site daemon was parked with
+ * no waiter of its own, so eight waiters in three containers stood still.
+ *
+ * The host's initial namespace lists every process of every container on one kernel clock. "ended" needs a scan that read
+ * every process of that container started at or after the owner, and found neither the owner (its start time and its pid in
+ * its own namespace) nor a process that carries this reservation's marker. A reused pid has another start time. A process
+ * that exits mid-scan can have left a child, so the table is listed again until it shows nothing new; a child keeps its
+ * parent's cgroup. What this user may not read in that container leaves the answer unknown. Silence is never read here.
+ */
+export function probeOwnerInLiveContainer(held: TestSlotHolder, host: ReservedTreeProbeHost = {}): ReservedTreeEvidence {
+  const evidence = (state: ReservedTreeEvidence["state"], reason: string): ReservedTreeEvidence => ({
+    state, coverage: "owner-ended-in-live-container", reason, ...(state === "ended" ? { complete: true, reservation: testSlotReservationIdentity(held) } : {}),
+  });
+  const unknown = (reason: string) => evidence("unknown", reason);
+  if ((host.platform ?? process.platform) !== "linux") return unknown("live container scan requires linux");
+  const boot = "bootId" in host ? host.bootId : readBootId();
+  if (!held.bootId || !boot || held.bootId !== boot) return unknown("boot identity unproven");
+  if (!/^[0-9a-f]{12}$/.test(held.host)) return unknown(`recorded host ${JSON.stringify(held.host)} is not a docker short id`);
+  if (!/^proc:[0-9]+$/.test(held.processStart ?? "") || !held.ownerNonce) return unknown("recorded owner identity missing or invalid");
+  const ownerStart = BigInt(held.processStart!.slice(5));
+  const read = host.read ?? ((path: string) => path.endsWith("/ns/pid") ? readlinkSync(path) : readFileSync(path, "utf8"));
+  const list = () => (host.list ?? (() => readdirSync("/proc")))().filter(name => /^[0-9]+$/.test(name));
+  try {
+    if (read("/proc/self/ns/pid") !== INITIAL_PID_NAMESPACE || nsPids(read("/proc/self/status"))?.length !== 1) {
+      return unknown("waiter is not in the initial pid namespace");
+    }
+    const deadline = performance.now() + 2_000;
+    const judged = new Set<string>();
+    let checked = 0;
+    for (let round = 0; round < LIVE_CONTAINER_SCAN_ROUNDS; round += 1) {
+      const pids = list();
+      // A hidepid mount hides other users' processes, pid 1 among them: an absence there proves nothing.
+      if (!pids.includes("1")) return unknown("incomplete: /proc lists no pid 1");
+      let grew = false;
+      for (const pid of pids) {
+        if (performance.now() >= deadline) return unknown("incomplete: live container scan exceeded its bound");
+        try {
+          const start = kernelStartOf(read(`/proc/${pid}/stat`));
+          if (start === undefined) return unknown(`incomplete: /proc/${pid}/stat unparseable`);
+          const key = `${pid}@${start}`;
+          if (judged.has(key)) continue;
+          grew = true;
+          if (BigInt(start) >= ownerStart && !outsideRecordedNamespace(pid, held, read)) {
+            const inner = nsPids(read(`/proc/${pid}/status`))?.at(-1);
+            if (inner === undefined) return unknown(`incomplete: /proc/${pid}/status has no readable namespace pid`);
+            if (BigInt(start) === ownerStart && inner === String(held.pid)) return evidence("live", `owner pid ${held.pid} still runs in container ${held.host}`);
+            const environ = read(`/proc/${pid}/environ`);
+            const after = read(`/proc/${pid}/stat`);
+            if (kernelStartOf(after) !== start) return unknown(`incomplete: /proc/${pid} changed during the scan`);
+            // A zombie runs nothing, and its children are listed by themselves; any other empty environment proves nothing.
+            if (environ === "" && kernelStateOf(after) !== "Z") return unknown(`incomplete: /proc/${pid} shows no environment`);
+            if (environ.includes(held.ownerNonce)) return evidence("live", `pid ${pid} in container ${held.host} still carries this reservation`);
+            checked += 1;
+          }
+          judged.add(key);
+        } catch (error) {
+          if (!goneProcess(error)) return unknown(`incomplete: /proc/${pid} unreadable: ${String(error)}`);
+          // Gone now: a child it left shows in the next listing.
+          grew = true;
+        }
+      }
+      if (!grew) {
+        return evidence("ended", `no process of container ${held.host} is owner pid ${held.pid} started at ${held.processStart}, and none of ` +
+          `${checked} started since carries its reservation`);
+      }
+    }
+    return unknown("incomplete: the container kept starting processes during the scan");
+  } catch (error) {
+    return unknown(`live container scan unreadable: ${String(error)}`);
+  }
+}
+
 /** Every kernel start on this boot, or why the scan proves nothing (W1-T12822). */
 export type ProcessStartScan = { complete: true; starts: ReadonlySet<string> } | { complete: false; reason: string };
 
@@ -2038,7 +2116,8 @@ export const NAMESPACE_SWEEP_STUCK_MS = 5 * 60_000;
  * runs the SAME proof an initial-namespace waiter runs ({@link probeRecordedPidNamespace}: no process is a member of
  * the recorded namespace after a complete scan, or its init started after the owner) and releases on "ended". When that
  * proof is inconclusive (a non-root host cannot read every /proc entry), it asks docker whether the owner container
- * still exists ({@link ownerContainerGone}).
+ * still exists ({@link ownerContainerGone}). W1-T18329: when the container lives on, it asks whether the owner itself still
+ * runs there ({@link probeOwnerInLiveContainer}).
  * Nothing new counts as evidence; heartbeat silence alone never releases. Only a foreign hold on this boot silent past
  * {@link NAMESPACE_SWEEP_SILENT_MS} is judged, each under the slot mutation guard, and the unlink re-checks the exact
  * inode and bytes. It takes no slot.
@@ -2077,11 +2156,14 @@ export function sweepEndedNamespaceTestSlots(dir: string, opts: {
       const boundMs = Math.min(age.boundMs, NAMESPACE_SWEEP_SILENT_MS);
       if (age.silentMs <= boundMs) return row("kept", `foreign hold within its bound (${age.silentMs} ms silent of ${boundMs})`);
       const namespace = probeRecordedPidNamespace(structuredClone(held), opts.host ?? {});
-      const evidence = namespace.state === "unknown" ? ownerContainerGone(held, takeCensus()) : namespace;
+      const container = namespace.state === "unknown" ? ownerContainerGone(held, takeCensus()) : namespace;
+      // W1-T18329: the container lives on, so ask whether the owner itself does.
+      const owner = container.state === "ended" ? container : probeOwnerInLiveContainer(structuredClone(held), opts.host ?? {});
+      const evidence = owner.state === "ended" ? owner : container;
       if (evidence.state !== "ended") {
         const kept = row("kept", `owner not proven gone: pid namespace probe: ${namespace.reason}` +
-          (evidence === namespace ? "" : `; container census: ${evidence.reason}`));
-        return namespace.state === "unknown" && age.silentMs >= NAMESPACE_SWEEP_STUCK_MS ? { ...kept, stuck: true } : kept;
+          (evidence === namespace ? "" : `; container census: ${evidence.reason}`) + `; owner scan: ${owner.reason}`);
+        return owner.state === "unknown" && age.silentMs >= NAMESPACE_SWEEP_STUCK_MS ? { ...kept, stuck: true } : kept;
       }
       const result = reclaimStaleLock(path, {
         parseHolder: raw => ({ holder: parseTestSlotHolder(raw) }),
