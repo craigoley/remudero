@@ -1541,6 +1541,8 @@ export interface SpawnWorkerArgs {
   signal?: AbortSignal;
   memoryAdmissionSinceMs?: number;
   memoryRankAs?: WorkerClass;
+  /** W1-T18116: the lane this call works for. The memory line's rows name it; it decides nothing. */
+  memoryLane?: string;
   onMemoryAdmissionEnd?: () => void;
   /** Observe the per-spawn worker-home reap this teardown already runs. `reapWorkerHome` ALREADY COMPUTES a {@link
    * WorkerHomeReapResult} naming what it removed and why, and that value was discarded in statement position until this.
@@ -2876,6 +2878,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
     signal: args.signal,
     sinceMs: args.memoryAdmissionSinceMs,
     ...(args.memoryRankAs === undefined ? {} : { rankAs: args.memoryRankAs }),
+    ...(args.memoryLane === undefined ? {} : { lane: args.memoryLane }),
     root: () => (args.config ?? loadConfig()).root,
     ...(args.runId ? { runId: args.runId } : {}),
     ...(args.taskId ? { taskId: args.taskId } : {}),
