@@ -8,7 +8,8 @@
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
-import { defaultChildEntryStoreRoot, runBuildScriptInChild, type RunBuildScript, type StoreLog } from "./child-entry-store.js";
+import { defaultChildEntryStoreRoot, runBuildScriptInChild, type RunBuildScript, type StoreBuildResult, type StoreLog } from "./child-entry-store.js";
+import { engineTreesRoot } from "./engine-paths.js";
 
 /** The store beside the child-entry store: no worker's sandbox can write in either. */
 export const compiledSourceStoreRoot = (configRoot: string): string => join(configRoot, "compiled-sources");
@@ -40,4 +41,13 @@ export async function fillCompiledSourceStore(
   } catch (error) {
     log("compiled_sources.fill_failed", { engine: engineRoot, reason: String((error as Error)?.message ?? error).slice(0, 400) });
   }
+}
+
+/**
+ * The step after an engine build: fill the instance's store from the engine that build names, if it names one. Never from
+ * the run's worktree, which its worker rewrites while the fill runs.
+ */
+export async function fillFromStoredEngine(configRoot: string, stored: StoreBuildResult, log: StoreLog, run?: RunBuildScript): Promise<void> {
+  if (stored.kind !== "built" && stored.kind !== "present") return;
+  await fillCompiledSourceStore(join(engineTreesRoot(join(configRoot, "state")), stored.hash), compiledSourceStoreRoot(configRoot), log, run);
 }

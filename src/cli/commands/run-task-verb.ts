@@ -148,8 +148,8 @@ import { repoRoot, resolveOwnerRepo } from "../../lib/repo-location.js";
 import { resolveOwnerRepoAtAsync } from "../../lib/owner-repo.js";
 import { managedCheckoutInstallEscalation, stagedInstall, type StagedInstallFailure } from "../../lib/staged-install.js";
 import { buildIntoStore, childEntryStoreRoot } from "../../lib/child-entry-store.js";
-import { buildEngineAfterStore, enginePath } from "../../lib/engine-tree.js";
-import { compiledSourceStoreRoot, fillCompiledSourceStore } from "../../lib/compiled-source-store.js";
+import { buildEngineAfterStore } from "../../lib/engine-tree.js";
+import { fillFromStoredEngine } from "../../lib/compiled-source-store.js";
 import { chainAbortSignal } from "../../lib/run-child.js";
 import { type RollupCheck, fetchCiFailuresAsync, planSyncGitRunnerAsync } from "../../lib/tick-read-worker.js";
 
@@ -6010,13 +6010,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     storeRoot: childEntryStoreRoot(config.root),
     log,
     liveTrees: () => listRegisteredWorktrees(repoDir).map(({ path }) => path),
-  }).then(async (stored) => {
-    const stateRoot = join(config.root, "state");
-    await buildEngineAfterStore(worktreePath, stateRoot, childEntryStoreRoot(config.root), stored, log);
-    // W1-T18484: from the engine, never from this worktree, which its worker rewrites while the fill runs.
-    const hash = "hash" in stored ? stored.hash : undefined;
-    if (hash !== undefined) await fillCompiledSourceStore(enginePath(stateRoot, hash), compiledSourceStoreRoot(config.root), log);
-  });
+  }).then((stored) => buildEngineAfterStore(worktreePath, join(config.root, "state"), childEntryStoreRoot(config.root), stored, log).then(() => fillFromStoredEngine(config.root, stored, log)));
   // W1-T2626: worktreeAdd reports each unreadable remote head. Fold those rows into a streak
   // signal so a reader can distinguish persistent lack of measurement from one miss. Diagnostic only.
   const uncheckableStreak = detectWorktreeBaseUncheckableStreak(readLedgerLines(ledgerPath));

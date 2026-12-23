@@ -9,7 +9,7 @@ import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdir
 import { dirname, join } from "node:path";
 import { afterEach, test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
-import { compiledSourceStoreRoot, fillCompiledSourceStore, filledCompiledSourceStore, withCompiledSources } from "#src/lib/compiled-source-store.js";
+import { compiledSourceStoreRoot, fillCompiledSourceStore, fillFromStoredEngine, filledCompiledSourceStore, withCompiledSources } from "#src/lib/compiled-source-store.js";
 import { PROOF_SANDBOX_BINARY, defaultProofSpawner, probeProofSandbox, proofSandboxArgv, setProofSandboxForTests } from "#src/lib/review.js";
 import { codexWriterProfileArgs } from "#src/lib/worker-provider.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
@@ -227,6 +227,23 @@ test("W1-T18484 criterion 5: the filler compiles its own tree once and drops wha
   assert.equal(statSync(f.store).mode & 0o022, 0, "only the daemon's own user can write to the store");
 });
 
+test("W1-T18484: the store is filled from the engine a build names, and from nothing else", async (t) => {
+  const root = ownedFixtureDir(t, "t18484-named").dir;
+  const hash = "a".repeat(64);
+  const engine = join(root, "state", "engines", hash);
+  mkdirSync(join(engine, "scripts"), { recursive: true });
+  writeFileSync(join(engine, "scripts", FILLER), "");
+  const calls: unknown[] = [];
+  const run = async (script: string, args: readonly string[], cwd: string) => { calls.push([script, args, cwd]); return "{}"; };
+  await fillFromStoredEngine(root, { kind: "failed", reason: "x", hash }, () => assert.fail("a failed build names no engine"), run);
+  await fillFromStoredEngine(root, { kind: "skipped", reason: "x" }, () => assert.fail("a skipped build names no engine"), run);
+  assert.deepEqual(calls, []);
+  const rows: string[] = [];
+  await fillFromStoredEngine(root, { kind: "present", hash }, (step) => rows.push(step), run);
+  assert.deepEqual(calls, [[join(engine, "scripts", FILLER), ["--out", join(root, "compiled-sources")], engine]]);
+  assert.deepEqual(rows, ["compiled_sources.filled"]);
+});
+
 test("W1-T18484 criterion 6: a fill that fails is recorded and leaves proofs compiling as before", async (t) => {
   const f = fixture(t, { "src/lib/clock.ts": "export const broken = ;\n" });
   const row = await f.fill();
@@ -307,4 +324,28 @@ test("W1-T18484 criterion 7: a build or fix worker can't write, replace or link 
   } else t.diagnostic("Codex's sandbox was not attacked: it does not start here, or this checkout is under /tmp. Its rules were checked.");
   assert.deepEqual(readdirSync(store), ["entry"]);
   assert.equal(readFileSync(join(store, "entry"), "utf8"), "main's");
+});
+
+// The tests above run copies of the filler, so this one also keeps its lines in the coverage report.
+test("W1-T18484: this repository's own filler fills a store from this tree", async (t) => {
+  const store = join(ownedFixtureDir(t, "t18484-own").dir, "store");
+  const stale = join(store, "0".repeat(64));
+  mkdirSync(store);
+  writeFileSync(stale, "{}");
+  utimesSync(stale, new Date(0), new Date(0));
+  const rows: Array<Record<string, unknown>> = [];
+  const fill = async () => {
+    await fillCompiledSourceStore(REPO_ROOT, store, (step, extra) => rows.push({ step, ...extra }));
+    return rows.at(-1)!;
+  };
+  const first = await fill();
+  assert.equal(first.step, "compiled_sources.filled", String(first.reason));
+  assert.equal(first.dropped, 1);
+  assert.ok(entries(store).length > 500, "the sources of this tree are in the store");
+  const second = await fill();
+  assert.deepEqual([second.compiled, second.dropped], [0, 0]);
+  const wrong = spawnSync(process.execPath, [join(REPO_ROOT, "scripts", FILLER), "--tree", store], { encoding: "utf8" });
+  assert.deepEqual([wrong.status, wrong.stderr.startsWith("usage: ")], [2, true], "no argument names another tree");
+  const bare = spawnSync(process.execPath, ["--import", join(REPO_ROOT, "scripts", PRELOAD), "-p", "'ran'"], { cwd: dirname(store), encoding: "utf8" });
+  assert.equal(bare.stdout.trim(), "ran", `a folder without tsx runs as it did: ${bare.stderr}`);
 });

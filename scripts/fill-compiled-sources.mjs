@@ -37,12 +37,12 @@ function writeWhole(path, text) {
 /** The options tsx passes for this tree, asked of tsx itself by loading one small module of the tree through it. */
 async function compilerOptions(store) {
   process.env.TSX_DISABLE_CACHE = "1"; // tsx answering from its own cache would call no compiler and show no options
-  process.env.NODE_V8_COVERAGE = ""; // tsx compiles differently for a coverage run, and no proof is one
   const { tsImport } = await import("tsx/esm/api");
   await tsImport(pathToFileURL(join(ROOT, "src", "lib", "clock.ts")).href, import.meta.url);
   const options = store.lastOptions();
   if (options?.tsconfigRaw === undefined) throw new Error("tsx compiled no module of this tree through the preload");
   const { sourcefile: _own, ...rest } = options;
+  if (process.env.NODE_V8_COVERAGE) rest.sourcesContent = false; // the one setting tsx changes for a coverage run; no proof is one
   return rest;
 }
 
