@@ -14,6 +14,7 @@ import { validInboxDismissalAudit, type InboxDismissalAudit } from "./inbox-dism
 
 import { declinedWithReceipts } from "./inbox-verdict-receipts.js";
 import { isRatifiedInLedger, parseDraftCache, parseProposalRegistry, type InboxClassification, type Proposal } from "./inbox.js";
+import { parseTasksFromYaml } from "./plan.js";
 import { fleetExecutionEligible, inboxKind, inboxOwner } from "./inbox-owner.js";
 import type { AttentionCensus, AttentionJudgment } from "./inbox-responder.js";
 import { classificationSnapshotKey } from "./read-page.js";
@@ -34,6 +35,7 @@ import { stripMintedFollowupAffix } from "./followup-dedup-census.js";
  * was an operator approve. Each pass, the daemon now:
  *   - MERGES a finding into an older open one about the same subject (same kind, same file, task or
  *     rule), declining the newer with a plain reason — one task, not several;
+ *   - DECLINES a research follow-up whose draft would only write a note (W1-T17998), keeping its question in the row;
  *   - FILES findings the inbox classification calls ready, through the ordinary `rmd approve`, which
  *     re-checks readiness and opens the same gate-compliant plan PR an operator's approve does.
  * It reads that classification from the snapshot serve's slow lane writes on a cadence, whether or not
@@ -53,7 +55,7 @@ import { stripMintedFollowupAffix } from "./followup-dedup-census.js";
  * switched-off kind is left untouched. Every decision writes `fleet_lane.decided` with a plain reason.
  */
 
-export type FleetLaneDecision = "file" | "merge";
+export type FleetLaneDecision = "file" | "merge" | "note";
 
 export interface FleetLaneDeps<R extends number | Promise<number> = number> {
   stateDir: string;
@@ -337,6 +339,7 @@ function readLedger(path: string): Array<Record<string, unknown>> {
 const PLAIN_REASON: Record<FleetLaneDecision, string> = {
   file: "The fleet turned this finding into planned work.",
   merge: "Folded into an older finding about the same thing, so the fleet does the work once.",
+  note: "This question would only have added a note, so the fleet did not build it. Restore it to have it built.",
 };
 
 export function fleetLaneStorePath(stateDir: string): string {
@@ -358,6 +361,8 @@ export type DecisionStore = Record<string, {
   /** W1-T16752: the ratify.approved receipt this `file` decision's hand-off settled on. The finding stays decided, as a
    *  merge does, once the receipt has rotated out of the live ledger; only a later band-replay re-offer releases it. */
   approved?: { ts: string; pr_url?: string };
+  /** W1-T17998: someone restored this finding after a `note` decision, so no later pass declines it as a note again. */
+  restored?: true;
 }>;
 
 /** 2026-11-29: the outcome rows that mean the approve step looked at the finding and would not file it. Retrying the same
@@ -404,20 +409,62 @@ function decide(deps: FleetLaneDeps<number | Promise<number>>, store: DecisionSt
   const reason = PLAIN_REASON[decision];
   if (machineTokens(reason).length > 0) throw new Error(`fleet-lane: reason for ${decision} is not plain`);
   const { unrecorded, refused } = store[proposalId] ?? {};
+  const restored = wasRestoredFromNote(store[proposalId]);
   const draft = decision === "file" ? draftFingerprintOf?.(proposalId) : undefined;
   store[proposalId] = {
     decision, ts: (deps.clock ?? systemClock).iso(),
     ...(decision === "file" ? { handoff: "pending" as const, ...(unrecorded ? { unrecorded } : {}), ...(draft ? { draft } : {}),
-      ...(refused ? { refused } : {}) } : {}),
+      ...(refused ? { refused } : {}), ...(restored ? { restored } : {}) } : {}),
   };
   writeAtomic(fleetLaneStorePath(deps.stateDir), JSON.stringify(store) + "\n");
   appendPanelLedger(deps.ledgerPath, "fleet_lane.decided", proposalId, ORIGIN, { decision, reason, ...extra });
+}
+
+/** W1-T17998: a `note` decision is met again only once its decline was reversed, so an entry that holds one, or that
+ *  carries the mark a later decision kept, was restored. Asked only about findings that are not declined now. */
+function wasRestoredFromNote(entry: DecisionStore[string] | undefined): boolean {
+  return entry?.decision === "note" || entry?.restored === true;
+}
+
+/** W1-T17998: files that hold prose or records, never code or a test. */
+function isNoteFile(path: string): boolean {
+  return /^(?:docs|plan|learnings|reports|doctrine)\//.test(path) || /^[^/]+\.md$/.test(path);
+}
+
+const RESEARCH_FOLLOWUP = /^follow-up harvest \[research\]: /;
+
+/** W1-T17998: words that name a fault someone saw. Broad on purpose: a follow-up that matches one is filed as before. */
+const FAULT_WORDS = new RegExp(`\\b(?:${[
+  "fail(?:s|ed|ing|ure|ures)?", "red", "broken?", "breaks", "stale", "wrong(?:ly)?", "errors?", "flak\\w+", "time[sd]?[- ]?outs?", "crash\\w*",
+  "leak\\w*", "stuck", "stall\\w*", "regress\\w*", "bugs?", "defects?", "faults?", "incorrect\\w*", "mislead\\w*", "never", "lost", "loses",
+  "duplicate\\w*", "conflict\\w*", "refus\\w+", "exceed\\w*", "overrun\\w*", "denied", "wasted", "contradict\\w*", "drift\\w*", "mismatch\\w*",
+  "disagree\\w*", "bad", "violat\\w*", "unsafe", "insecure", "security", "exposed", "vulnerab\\w*", "OOM", "killed", "hangs?", "hung", "hanging",
+  "corrupt\\w*",
+].join("|")})\\b`, "i");
+
+/** W1-T17998: the question of a research follow-up whose draft lists only note files, or undefined when it is to be filed.
+ *  MEASURED on core, 14 days to 2026-12-22: 276 of 1,046 merged tasks were such follow-ups, each a full build, review and
+ *  CI run, and 126 of the 196 note files they wrote are named by nothing else. In doubt, file it. */
+export function noteOnlyQuestion(p: Pick<Proposal, "id" | "summary">, fragmentYaml: string): string | undefined {
+  if (inboxKind(p.id) !== "followup" || !RESEARCH_FOLLOWUP.test(p.summary)) return undefined;
+  const question = stripMintedFollowupAffix(p.summary);
+  if (FAULT_WORDS.test(question)) return undefined;
+  let files: string[][];
+  try {
+    files = parseTasksFromYaml(fragmentYaml, `fleet lane draft ${p.id}`).map((task) => task.files ?? []);
+  } catch {
+    // deliberate: a draft this cannot read is no evidence of a note; the approve step reads it again and says what is wrong.
+    return undefined;
+  }
+  return files.length > 0 && files.every((list) => list.length > 0 && list.every(isNoteFile)) ? question : undefined;
 }
 
 export interface FleetLanePass {
   whyMeObservation?: { state: "observed" | "unavailable"; reason?: string };
   filed: string[];
   merged: string[];
+  /** W1-T17998: research follow-ups declined because their draft would only write a note. */
+  notes?: string[];
   /** How many more this pass could have filed under the pace. */
   room: number;
   /** How old the classification this pass acted on was; absent when it carried no time. */
@@ -498,6 +545,7 @@ function* settleHandoffs(deps: FleetLaneDeps<number | Promise<number>>, store: D
           ...(entry.draft ? { draft: entry.draft } : {}) } }
         : outcome.step === "ratify.approved" || !entry.refused ? {} : { refused: entry.refused };
       store[id] = { decision: entry.decision, ts: entry.ts, ...(entry.draft ? { draft: entry.draft } : {}), ...refused,
+        ...(entry.restored ? { restored: entry.restored } : {}),
         ...(outcome.step === "ratify.approved" ? { approved: approvalMark(outcome) } : {}) };
       changed = true;
       continue;
@@ -517,7 +565,7 @@ function* settleHandoffs(deps: FleetLaneDeps<number | Promise<number>>, store: D
     const count = sha !== undefined && entry.unrecorded?.sha === sha ? entry.unrecorded.count + 1 : 1;
     // The approve never decided, so a refusal it would have answered stays remembered with its draft.
     store[id] = { decision: entry.decision, ts: entry.ts, ...(entry.draft ? { draft: entry.draft } : {}),
-      ...(entry.refused ? { refused: entry.refused } : {}), unrecorded: { ...(sha ? { sha } : {}), count } };
+      ...(entry.refused ? { refused: entry.refused } : {}), ...(entry.restored ? { restored: entry.restored } : {}), unrecorded: { ...(sha ? { sha } : {}), count } };
     appendPanelLedger(deps.ledgerPath, "fleet_lane.approve_unrecorded", id, ORIGIN, {
       code: exited ? exited.code ?? null : null, signal: exited?.signal ?? null, log: fate.log ?? null, sha: sha ?? null, count,
     });
@@ -718,6 +766,7 @@ function* triageFleetLaneSteps(deps: FleetLaneDeps<number | Promise<number>>, re
   const heldForRefusal = new Set<string>();
   const decidedIds = new Set(
     Object.entries(store).filter(([id, d]) => {
+      if (d.decision === "note") return false; // its decline holds it; once that is reversed it is filed
       if (d.decision === "merge" || (d.approved !== undefined && !staleDecision(id, d.ts)) ||
         (withinDay(d.ts) && !released.has(id) && !staleDecision(id, d.ts))) return true;
       if (released.has(id) || !heldRefused(id, d)) return false; // a hand-off that left no outcome retries at once
@@ -770,14 +819,25 @@ function* triageFleetLaneSteps(deps: FleetLaneDeps<number | Promise<number>>, re
     .sort((a, b) => (store[a.p.id]?.refused?.count ?? 0) - (store[b.p.id]?.refused?.count ?? 0) ||
       (kindCount.get(inboxKind(b.p.id)) ?? 0) - (kindCount.get(inboxKind(a.p.id)) ?? 0) || a.order - b.order)
     .map(({ p }) => p);
+  // W1-T17998: a note takes no slot, so every one is declined now. The decline is written before the decision: a pass
+  // that dies between the two leaves a declined finding, never a decision that reads as restored.
+  const notes: string[] = [];
+  const work = drafted.filter((p) => {
+    const question = wasRestoredFromNote(store[p.id]) ? undefined : noteOnlyQuestion(p, drafts[p.id]!.fragmentYaml);
+    if (question === undefined) return true;
+    appendPanelLedger(deps.ledgerPath, "panel.proposal_declined", p.id, ORIGIN, { reason: `${PLAIN_REASON.note} Question: ${question}` });
+    decide(deps, store, p.id, "note", { question });
+    notes.push(p.id);
+    return false;
+  });
   const filed: string[] = [];
-  for (const p of drafted.slice(0, Math.min(room, 1))) {
+  for (const p of work.slice(0, Math.min(room, 1))) {
     const refusedBefore = store[p.id]?.refused?.count;
     decide(deps, store, p.id, "file", refusedBefore ? { refused_before: refusedBefore } : {}, fingerprintOf);
     deps.approve(p.id);
     filed.push(p.id);
   }
-  return { filed, merged, room: room - filed.length, ...age, ...(whyMeObservation ? { whyMeObservation } : {}),
+  return { filed, merged, ...(notes.length > 0 ? { notes } : {}), room: room - filed.length, ...age, ...(whyMeObservation ? { whyMeObservation } : {}),
     ...(heldForRefusal.size > 0 ? { heldRefused: heldForRefusal.size } : {}) };
 }
 
@@ -791,7 +851,7 @@ export function fleetLaneDecisions(
   for (const [id, d] of Object.entries(store)) out.set(id, { decision: d.decision, reason: PLAIN_REASON[d.decision] });
   for (const l of ledger) {
     if (l.step !== "fleet_lane.decided" || typeof l.task_id !== "string") continue;
-    if (l.decision !== "file" && l.decision !== "merge") continue;
+    if (l.decision !== "file" && l.decision !== "merge" && l.decision !== "note") continue;
     out.set(l.task_id, { decision: l.decision, reason: typeof l.reason === "string" ? l.reason : PLAIN_REASON[l.decision] });
   }
   return out;
@@ -805,8 +865,9 @@ export function startFleetLane(
 ): { stop: () => void } {
   let running = false;
   const report = (result: FleetLanePass) => {
-    if (result.filed.length + result.merged.length > 0) {
-      log("fleet_lane.pass", { filed: result.filed.length, merged: result.merged.length, room: result.room, classificationAgeMs: result.classificationAgeMs,
+    const notes = result.notes?.length ?? 0;
+    if (result.filed.length + result.merged.length + notes > 0) {
+      log("fleet_lane.pass", { filed: result.filed.length, merged: result.merged.length, notes, room: result.room, classificationAgeMs: result.classificationAgeMs,
         ...(result.heldRefused ? { held_refused: result.heldRefused } : {}) });
     }
   };
