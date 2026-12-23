@@ -2310,7 +2310,9 @@ function ticketPrice(costMs: unknown): { costMs?: number } {
  * arrival order. Equal scores keep arrival order (the ticket names').
  *
  * REVIEWS FIRST (W1-T18020): a review proof goes ahead of every other waiter that has waited less than
- * {@link REVIEWS_FIRST_UNTIL_WAITED_MS}; the rule above orders each group, and the whole line when no review waits.
+ * {@link REVIEWS_FIRST_UNTIL_WAITED_MS}. Reviews and the work past that bound go in arrival order, whatever their price: by
+ * price, costly work past the bound still went behind a newer review. The rule above orders the rest, and the whole line
+ * when no review waits.
  * OBSERVED 2026-12-22: four review proofs, none priced, stood behind one background check that holds its slot for up to
  * an hour, while the 13 newest review proofs held theirs for 32 seconds at most.
  */
@@ -2321,8 +2323,10 @@ export function testSlotAdmissionOrder(live: readonly QueuedTicket[], now: numbe
   const median = priced.length === 0 ? 1 : priced.length % 2 === 1 ? priced[mid]! : (priced[mid - 1]! + priced[mid]!) / 2;
   const reviewWaits = live.some(t => t.ticket.reviewProof === true);
   const waitedMs = (t: QueuedTicket): number => Math.max(0, now - Date.parse(t.ticket.arrivedAt));
-  return live.map(t => ({ t, score: (price(t) ?? median) / (1 + waitedMs(t)),
-    yields: reviewWaits && t.ticket.reviewProof !== true && waitedMs(t) < REVIEWS_FIRST_UNTIL_WAITED_MS }))
+  return live.map(t => {
+    const yields = reviewWaits && t.ticket.reviewProof !== true && waitedMs(t) < REVIEWS_FIRST_UNTIL_WAITED_MS;
+    return { t, yields, score: reviewWaits && !yields ? -waitedMs(t) : (price(t) ?? median) / (1 + waitedMs(t)) };
+  })
     .sort((a, b) => Number(a.yields) - Number(b.yields) || a.score - b.score || (a.t.name < b.t.name ? -1 : a.t.name > b.t.name ? 1 : 0)).map(scored => scored.t);
 }
 
