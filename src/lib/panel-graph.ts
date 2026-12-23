@@ -4009,6 +4009,8 @@ export interface RatifyCliGateway {
   /** W1-T10823: ONE typed `rmd plan` run against a verified managed target checkout (`--repo-root`). Same owned runner. */
   productPlan?(target: RatifyProductPlanTarget): Promise<RatifyCliHandoff>;
   approve(proposalId: string): void;
+  /** W1-T18376: ONE `rmd approve --each` over several ids, with the owned runner; each id gets its own `ratify.cli_*` rows. */
+  approveEach?(proposalIds: readonly string[]): Promise<void>;
   /** W1-T17679: the approve route queues a daemon job; serve spawns nothing. */
   queueApproval?(proposalId: string): ApprovalJobQueued;
   reframe(proposalId: string, feedback: string, input?: InboxInputReference): void;
@@ -4069,13 +4071,16 @@ export function ratifyCliGateway(repoRoot: string, logDir: string, seams?: Ratif
     }
   };
   const running = new Map<string, number>();
-  const handOff = (s: RatifyCliTree, proposalId: string, args: string[], label: string): Promise<RatifyCliHandoff> => {
-    running.set(proposalId, (running.get(proposalId) ?? 0) + 1);
+  const handOff = (s: RatifyCliTree, named: string | readonly string[], args: string[], label: string): Promise<RatifyCliHandoff> => {
+    const proposalIds = typeof named === "string" ? [named] : named;
+    for (const id of proposalIds) running.set(id, (running.get(id) ?? 0) + 1);
     const record = (step: string, extra: Record<string, unknown>) => {
-      try {
-        appendPanelLedger(s.ledgerPath, step, proposalId, "ratify-gateway", { verb: args[0], ...extra });
-      } catch (err) {
-        process.stderr.write(`${JSON.stringify({ step, task_id: proposalId, verb: args[0], ...extra, ledger_error: String(err) })}\n`);
+      for (const id of proposalIds) {
+        try {
+          appendPanelLedger(s.ledgerPath, step, id, "ratify-gateway", { verb: args[0], ...extra });
+        } catch (err) {
+          process.stderr.write(`${JSON.stringify({ step, task_id: id, verb: args[0], ...extra, ledger_error: String(err) })}\n`);
+        }
       }
     };
     const runChild = (tree: { path: string; sha: string }) => new Promise<RatifyCliHandoff>((resolve, reject) => {
@@ -4102,9 +4107,11 @@ export function ratifyCliGateway(repoRoot: string, logDir: string, seams?: Ratif
         return { outcome: "unknown" };
       })
       .finally(() => {
-        const left = (running.get(proposalId) ?? 1) - 1;
-        if (left > 0) running.set(proposalId, left);
-        else running.delete(proposalId);
+        for (const id of proposalIds) {
+          const left = (running.get(id) ?? 1) - 1;
+          if (left > 0) running.set(id, left);
+          else running.delete(id);
+        }
       });
   };
   return {
@@ -4123,6 +4130,10 @@ export function ratifyCliGateway(repoRoot: string, logDir: string, seams?: Ratif
       spawnDetached(["approve", proposalId], `approve-${proposalId}`);
       return undefined;
     },
+    ...(seams ? { approveEach(proposalIds: readonly string[]) {
+      if (proposalIds.length === 1) return handOff(seams, proposalIds, ["approve", proposalIds[0]!], `approve-${proposalIds[0]}`).then(() => undefined);
+      return handOff(seams, proposalIds, ["approve", "--each", ...proposalIds], `approve-each-${proposalIds.length}`).then(() => undefined);
+    } } : {}),
     reframe(proposalId, feedback, input) {
       const causalScope = seams?.causalScope;
       if (input && (causalScope === undefined || typeof causalScope.instance !== "string" || causalScope.instance.length === 0 || !verifiedInboxInput(input, causalScope, proposalId, feedback))) return Promise.resolve<RatifyCliHandoff>({ outcome: "unknown" });

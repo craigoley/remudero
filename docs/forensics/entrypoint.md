@@ -448,6 +448,14 @@ This also answers the sharing question the wrong way round on purpose: the clone
 node_modules. REQ 4 in the Dockerfile records that one shared install emptied under a running
 daemon twice in a week, and /app's install belongs to /app's lockfile, not to this checkout's.
 
+AND IT CANNOT RESCUE CODE THAT NEEDS THE NEW PACKAGES. The check sits in src/run-task.ts, behind that
+file's own imports. On 2026-12-23 TypeScript 7.1.2 landed together with an import only 7.1 exports.
+Each daemon that took in the new code kept 7.0.2 and died at import, before the check could run, and
+three spent their five restarts. Since W1-T18440 `bin/rmd` compares the same hash with the same marker
+for the verbs `daemon` and `serve` before it loads any of that code, and installs on a difference. It
+builds the new tree in the checkout's own dist/, because the checkout is its own bind mount in the
+container and a rename from a folder beside it fails with EXDEV.
+
 ## The restart rate limit — why the container needs one at all
 
 Removed from lines 509-570.

@@ -1128,7 +1128,7 @@ test("W1-T14916 criterion 1: after the drain lock is released the retired daemon
   let release: () => void = () => {};
   const merges = new Promise<number>((resolve) => { release = () => resolve(5); });
   const deps = retiringFleetLane(run.retirement, { stateDir: lane.stateDir, ledgerPath: lane.ledgerPath,
-    mergedLastDay: () => merges, approve: (id) => void approved.push(id) });
+    mergedLastDay: () => merges, approve: (id) => void approved.push(id), approveEach: (ids) => void approved.push(...ids) });
   const pass = triageFleetLaneAsync(deps);
   const exit = run.exit();
   await turns(5);
@@ -1137,9 +1137,10 @@ test("W1-T14916 criterion 1: after the drain lock is released the retired daemon
   assert.deepEqual(approved, [] as string[], "a pass whose filing room is read after the release files nothing");
   assert.deepEqual(lane.ledger().filter((row) => row.step === "fleet_lane.decided"), [], "and decides nothing for its successor");
   deps.approve(lane.ids[0]!);
+  deps.approveEach!([lane.ids[0]!]);
   assert.deepEqual(approved, [] as string[], "a hand-off asked after the release is refused too");
   assert.deepEqual(run.rows.filter((row) => row.step === "daemon.retired_start_refused").map((row) => row.hook),
-    ["fleet_lane_file", "fleet_lane_file"]);
+    ["fleet_lane_file", "fleet_lane_file", "fleet_lane_file"]);
   run.settlePage();
   await exit;
 

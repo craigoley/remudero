@@ -997,7 +997,19 @@ const defaultPreflightChecks = {
     proofCheckStatus(runProofInTree(cwd, codeRoot ?? cwd, proof, budgetMs, log, storeRoot), proof),
 };
 /** A test's stand-ins for any of {@link defaultPreflightChecks}, and for the budget each in-tree check gets. */
-export type PlanPrPreflightChecks = Partial<typeof defaultPreflightChecks> & PlanPrDestinationChecks & { budgetMs?: () => number; log?: CheckProofChildLog; storeRoot?: string | false };
+export type PlanPrPreflightChecks = Partial<typeof defaultPreflightChecks> & PlanPrDestinationChecks & { budgetMs?: () => number; log?: CheckProofChildLog; storeRoot?: string | false;
+  /** W1-T18376: the answers this process already has, by where a proof ran and its text; the sync form reads and adds to it. */
+  proofAnswers?: ProofAnswers };
+
+/** Only decided answers are kept: a proof that timed out or gave no exit code is asked again. */
+export type ProofAnswers = Map<string, ProofCheckStatus>;
+function answeredOnce(answers: ProofAnswers | undefined, cwd: string, proof: string, ask: () => ProofCheckStatus): ProofCheckStatus {
+  const key = `${cwd}\n${proof}`, known = answers?.get(key);
+  if (known !== undefined) return known;
+  const status = ask();
+  if (status !== null && !(typeof status === "object" && "timedOutMs" in status)) answers?.set(key, status);
+  return status;
+}
 const defaultPreflightChecksAsync = {
   lintPlan: (cwd: string, budgetMs: number, codeRoot?: string): Promise<PlanPrPreflightReading> => {
     if (codeRoot === undefined) return runInTreeAsync(cwd, LINT_PLAN_SCRIPT, LINT_PLAN_ARGV, budgetMs);
@@ -1263,7 +1275,7 @@ export function planPrPreflight(input: PlanPrPreflightInput, checks: PlanPrPrefl
   read("proof-discrimination", () => proofDiscrimination(
     input.cwd,
     input.body,
-    (cwd, proof) => d.checkProof(cwd, proof, budgetMs(), checks.log, checks.storeRoot, codeRoot),
+    (cwd, proof) => answeredOnce(checks.proofAnswers, cwd, proof, () => d.checkProof(cwd, proof, budgetMs(), checks.log, checks.storeRoot, codeRoot)),
     (proof) => bodyProofCwdFor(input, codeRoot, proof),
     codeRoot ?? input.cwd,
   ));

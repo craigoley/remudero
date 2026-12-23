@@ -4,7 +4,8 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
-import { API, type Project } from "typescript/unstable/sync";
+import { serverFS } from "typescript/fs";
+import { API, type Project } from "typescript/sync";
 import { compressionPinBase } from "#test/helpers/compression-pin.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
@@ -23,16 +24,22 @@ function withEntryProject<T>(sources: ReadonlyMap<string, string>, check: (proje
   const api = new API({
     cwd: REPO_ROOT,
     fs: {
-      fileExists: file => file === configPath ? true : undefined,
-      readFile: file => file === configPath ? config : sources.get(file),
+      directoryExists: serverFS.useOS,
+      getAccessibleEntries: serverFS.useOS,
+      realpath: serverFS.useOS,
+      stat: serverFS.useOS,
+      writeFile: serverFS.noop,
+      removeFile: serverFS.noop,
+      fileExists: file => file === configPath ? true : serverFS.useOS,
+      readFile: file => file === configPath ? config : sources.get(file) ?? serverFS.useOS,
     },
   });
   try {
-    using snapshot = api.updateSnapshot({ openProjects: [configPath] });
-    const project = snapshot.getProject(configPath);
+    using snapshot = api.createSnapshot({ openProjects: [configPath] });
+    const project = snapshot.getConfiguredProject(configPath);
     assert.ok(project, "the compiler must load the entry project");
-    assert.deepEqual([...project.rootFiles].sort(), [...files].sort());
-    assert.equal(project.compilerOptions.noUnusedLocals, true);
+    assert.deepEqual([...project.parsedCommandLine.fileNames].sort(), [...files].sort());
+    assert.equal(project.parsedCommandLine.options.noUnusedLocals, true);
     assert.deepEqual(project.program.getConfigFileParsingDiagnostics(), []);
     assert.deepEqual(project.program.getProgramDiagnostics(), []);
     for (const file of files) {
