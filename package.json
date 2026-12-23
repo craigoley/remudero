@@ -139,7 +139,7 @@
     "@types/node": "^24.19.1",
     "commit-and-tag-version": "^13.6.0",
     "dependency-cruiser": "18.9.1",
-    "fast-check": "^4.11.0",
+    "fast-check": "^5.0.1",
     "jscpd": "^5.4.3"
   },
   "_dependencyRationale": {
