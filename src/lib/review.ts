@@ -42,6 +42,7 @@ import { isInPlanScope } from "./plan-scope.js";
 import { defaultGitRunnerAsync, loadPlanAtRef, MOVED_FROM_VALUE, withoutOneMovedFromLine, loadPlanAtRefAsync, readBlobsAtRef, readBlobsAtRefAsync, visibleCriteria, type AcceptanceCriterion, type GitBlobRunner, type KeepsUnseenDependency, type Task, type TaskRisk } from "./plan.js";
 import { scanUnreachedExports, type UnreachedExport } from "./reachability.js";
 import { baseLacksPrAddedExports } from "./proof-missing-export.js";
+import { sourceCanHoldTitle } from "./proof-test-titles.js";
 import { loadDefaultPolicy, type ArmCalibrationBandRow } from "./policy.js";
 import { createLedgerRotationMemo, ledgerLineDigests, readLedgerUnionRawLinesAsync, readLedgerUnionRecords, readLedgerUnionRecordsMemoized, readLedgerUnionRecordsSync, openLedgerUnion, ledgerLivePath, rotationBeforeTime, rotationStampIso, malformedRowCouldBelong, type LedgerUnionStreamIO } from "./ledger-union.js";
 import { LEDGER_FILENAME } from "./ledger-path.js";
@@ -3808,8 +3809,9 @@ export async function refreshProofToolchainAsync(
   }
 }
 
-/** Choose files by observed title text, then by the single test file named in the diff. A bare
- * title with no identifiable file searches the registered root except its e2e population. */
+/** Choose files by observed title text, then by the single test file named in the diff, then by the files whose strings
+ * could render to the title (W1-T18474). None of them means the title is in no file: the caller answers "no-match" at
+ * once. It used to search the whole registered root, so every proof of a new test ran the whole suite on the base. */
 function vitestNameFilterScope(w: WhitelistedProof, cwd: string): string[] {
   const root = w.args.at(-1);
   if (!root) return [];
@@ -3837,7 +3839,8 @@ function vitestNameFilterScope(w: WhitelistedProof, cwd: string): string[] {
     return diffTitleHits.length === 1 ? diffTitleHits : titleHits;
   }
   const diffHits = files.filter(inDiff);
-  return diffHits.length === 1 ? diffHits : files;
+  if (diffHits.length === 1) return diffHits;
+  return files.filter((file) => sourceCanHoldTitle(readFileSync(join(cwd, file), "utf8"), w.label));
 }
 
 /** A missing checkout runner is a host gap, not a failed proof (W1-T3312).
@@ -4046,11 +4049,12 @@ function installPinnedChromium(cwd: string): void {
  * kept distinct because two used to collapse into one empty array — acting on that ambiguity is how a reviewer accuses
  * an author of naming a test that does not exist when the truth is that WE COULD NOT LOOK. `resolved`: narrow the run.
  * `absent`: a readable, non-empty corpus was searched and the name is in no file, so `no-match` is safe.
- * `unresolvable`: NOT evidence; fall back. */
+ * `unresolvable`: NOT evidence. `files`, when present, are the only files whose titles could render to the name, so the
+ * run covers those and never the whole suite (W1-T18474); without them nothing could be read and the glob stands. */
 export type NameFilterResolution =
   | { status: "resolved"; files: string[] }
   | { status: "absent" }
-  | { status: "unresolvable"; reason: string };
+  | { status: "unresolvable"; reason: string; files?: string[] };
 
 /** ERE matching a test declaration whose title is a TEMPLATE LITERAL carrying at least one interpolation — the shape a
  *  fixed-string search structurally cannot find, the rendered title never appearing verbatim in the source. */
@@ -4074,28 +4078,26 @@ export function interpolatedTitleStaticChunks(sourceLine: string): string[] {
     .filter((chunk) => chunk.length >= MIN_STATIC_CHUNK_LEN);
 }
 
-/** Could `rawName` be the RENDERED title of a test declared with an interpolated template literal? {@link
- *  resolveNameFilteredCandidates}'s `grep -F` cannot see one — the source holds `${…}`, the TAP stream the substituted
- *  value — so zero candidates over a repo that declares them is not automatically evidence of absence. Answers "maybe"
- *  only on positive evidence: some interpolated declaration has a static chunk of real length the name contains. */
-function couldBeInterpolatedTitle(cwd: string, rawName: string): boolean {
-  let stdout: string;
+/** The files that declare an interpolated title with a static chunk of real length that `rawName` contains, from grep's
+ *  `file:line` output. {@link resolveNameFilteredCandidates}'s `grep -F` cannot see such a title — the source holds
+ *  `${…}`, the TAP stream the substituted value — so these files are where the name can still come from. */
+function filesWithChunkOf(stdout: string, rawName: string): string[] {
+  const files = stdout.split("\n").filter((line) => interpolatedTitleStaticChunks(line).some((c) => rawName.includes(c)))
+    .map((line) => line.slice(0, line.indexOf(":")));
+  return [...new Set(files)].sort();
+}
+
+const INTERPOLATED_TITLE_GREP_ARGS = ["-rHE", "--include=*.test.ts", "--exclude-dir=mutants-*", "--", INTERPOLATED_TITLE_RE, "test"];
+
+function interpolatedTitleFiles(cwd: string, rawName: string): string[] {
   try {
-    stdout = execFileSync(
-      "grep",
-      ["-rhE", "--include=*.test.ts", "--exclude-dir=mutants-*", "--", INTERPOLATED_TITLE_RE, "test"],
-      {
-        cwd,
-        stdio: ["ignore", "pipe", "ignore"],
-        encoding: "utf8",
-      },
-    );
+    return filesWithChunkOf(execFileSync("grep", INTERPOLATED_TITLE_GREP_ARGS,
+      { cwd, stdio: ["ignore", "pipe", "ignore"], encoding: "utf8" }), rawName);
   } catch {
     // Only reached AFTER the corpus probe has established that grep runs and the test tree is readable, so a throw
-    // here can only be grep's "no lines matched" — a real answer ("no"), not a failed lookup.
-    return false;
+    // here can only be grep's "no lines matched" — a real answer ("none"), not a failed lookup.
+    return [];
   }
-  return stdout.split("\n").some((line) => interpolatedTitleStaticChunks(line).some((c) => rawName.includes(c)));
 }
 
 /** List test candidates with `grep -rl -F`, or null on no output. Trap: BSD grep exits 1 with empty stderr
@@ -4138,16 +4140,12 @@ async function grepFilesContainingAsync(cwd: string, fixedPattern: string): Prom
   }
 }
 
-async function couldBeInterpolatedTitleAsync(cwd: string, rawName: string): Promise<boolean> {
+async function interpolatedTitleFilesAsync(cwd: string, rawName: string): Promise<string[]> {
   try {
-    const stdout = await execFileAsync(
-      "grep", ["-rhE", "--include=*.test.ts", "--exclude-dir=mutants-*", "--", INTERPOLATED_TITLE_RE, "test"],
-      { cwd },
-    );
-    return stdout.split("\n").some((line) => interpolatedTitleStaticChunks(line).some((c) => rawName.includes(c)));
+    return filesWithChunkOf(await execFileAsync("grep", INTERPOLATED_TITLE_GREP_ARGS, { cwd }), rawName);
   } catch {
     // A successful corpus probe precedes this query, so grep's no-match answer means no interpolated title.
-    return false;
+    return [];
   }
 }
 
@@ -4157,8 +4155,9 @@ export async function resolveNameFilteredCandidatesAsync(cwd: string, rawName: s
   const corpus = await grepFilesContainingAsync(cwd, "");
   if (!corpus || corpus.length === 0)
     return { status: "unresolvable", reason: "no readable test corpus to search (grep, test/, or the checkout)" };
-  if (await couldBeInterpolatedTitleAsync(cwd, rawName))
-    return { status: "unresolvable", reason: "an interpolated test title could render to this name" };
+  const files = await interpolatedTitleFilesAsync(cwd, rawName);
+  if (files.length > 0)
+    return { status: "unresolvable", reason: "an interpolated test title could render to this name", files };
   return { status: "absent" };
 }
 
@@ -4177,8 +4176,9 @@ export function resolveNameFilteredCandidates(cwd: string, rawName: string): Nam
     return { status: "unresolvable", reason: "no readable test corpus to search (grep, test/, or the checkout)" };
   // We could look, and did. Rule out the one thing a fixed-string search is structurally blind to (TRAP 2): a title
   // built from a template literal, which never appears verbatim in the source that declares it.
-  if (couldBeInterpolatedTitle(cwd, rawName))
-    return { status: "unresolvable", reason: "an interpolated test title could render to this name" };
+  const files = interpolatedTitleFiles(cwd, rawName);
+  if (files.length > 0)
+    return { status: "unresolvable", reason: "an interpolated test title could render to this name", files };
   return { status: "absent" };
 }
 
@@ -4187,6 +4187,8 @@ export interface CertainHeadRefusal {
   claim: string;
   proof: string;
   why: string;
+  /** The title no file holds, so the author's prechecks can name the closest real one (W1-T18474). */
+  absentTitle?: string;
   /** Set ONLY for a `grep: test("<title>"` proof whose test file exists at head: the builder wrote that title (W1-T5026). */
   blocking?: true;
 }
@@ -4228,12 +4230,14 @@ export function certainHeadRefusals(
       (path) => grepProofTargetKindAt(cwd, path));
     if (!w) continue;
     let why: string | undefined;
+    let absentTitle: string | undefined;
     let blocking = false;
     if (w.kind === "test" && w.nameFiltered && w.runner !== "vitest") {
       if (looksLikeProseDescription(w.label)) continue;
       const resolution = resolveNameFilteredCandidates(cwd, w.label);
       if (resolution.status === "absent") {
         why = `no file under test/ contains the title "${w.label}"`;
+        absentTitle = w.label;
       } else if (resolution.status === "resolved" && titleOnlyInComments(cwd, resolution.files, w.label)) {
         why = `"${w.label}" appears under test/ only in comments (${resolution.files.join(", ")}), never as a test name`;
       }
@@ -4249,7 +4253,7 @@ export function certainHeadRefusals(
         continue; // deliberate: an exec error is an environment gap the reviewer degrades, never a certain refusal
       }
     }
-    if (why) refusals.push({ claim: c.claim, proof, why, ...(blocking ? { blocking: true as const } : {}) });
+    if (why) refusals.push({ claim: c.claim, proof, why, ...(absentTitle === undefined ? {} : { absentTitle }), ...(blocking ? { blocking: true as const } : {}) });
   }
   return refusals;
 }
@@ -4434,9 +4438,10 @@ export function execWhitelistedProof(
     // FAIL FAST on positive evidence of absence: no test file contains this name and no interpolated title could
     // render to it, so the glob run's only possible finding is the same "no-match" — reached instead by loading 168
     // files, hanging on the browser-driving ones until the timeout kills them and reporting `exec_error`.
-    // `unresolvable` is NOT evidence and never lands here; it falls through to the full glob.
+    // `unresolvable` is NOT evidence and never lands here; it runs the files that could render the name, and the full
+    // glob only when nothing could be read (W1-T18474).
     if (resolution.status === "absent") return "no-match";
-    preflightFiles = resolution.status === "resolved" ? resolution.files : undefined;
+    preflightFiles = resolution.files;
     args = narrowNameFilteredArgs(whitelisted.args, preflightFiles ?? []);
   }
   if (deps.preparedArgs === undefined && vitestNameFiltered) {
@@ -4722,7 +4727,7 @@ export async function execWhitelistedProofAsync(
   if (whitelisted.nameFiltered && !vitestNameFiltered) {
     const resolution = await resolveNameFilteredCandidatesAsync(cwd, whitelisted.label);
     if (resolution.status === "absent") return "no-match";
-    preflightFiles = resolution.status === "resolved" ? resolution.files : undefined;
+    preflightFiles = resolution.files;
     args = narrowNameFilteredArgs(whitelisted.args, preflightFiles ?? []);
   }
   if (vitestNameFiltered) {

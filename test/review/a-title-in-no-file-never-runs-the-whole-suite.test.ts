@@ -1,0 +1,88 @@
+// W1-T18474: a proof that names a test no file holds ends at once, and a title built from a variable runs its own file.
+import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { test } from "node:test";
+import { sourceCanHoldTitle } from "#src/lib/proof-test-titles.js";
+import { certainHeadRefusals, execWhitelistedProof, execWhitelistedProofAsync, parseWhitelistedProof } from "#src/lib/review.js";
+import { inlineJudgedTally } from "#test/helpers/judged-pool-run.js";
+import { closestTestTitle, withClosestTitle } from "#scripts/lib/closest-test-title.mjs";
+
+/** Runs `body` in a tree that holds `files` and a stand-in Vitest. */
+async function inTree(files: Record<string, string>, body: (dir: string) => void | Promise<void>): Promise<void> {
+  const dir = mkdtempSync(join(tmpdir(), "rmd-proof-title-"));
+  try {
+    for (const [file, text] of Object.entries({ "package.json": "{}\n", "node_modules/vitest/vitest.mjs": "// fixture\n", ...files })) {
+      mkdirSync(dirname(join(dir, file)), { recursive: true });
+      writeFileSync(join(dir, file), text);
+    }
+    await body(dir);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+const testFilesIn = (args: readonly string[]): string[] => args.filter((arg) => /^tests?\/.*(?:\.test\.tsx?|\*)$/.test(arg));
+
+const CORE_TREE = {
+  "test/scanner.test.ts": "for (const name of [\"old\", \"new\"]) test(`the scanner loads from a package that has only ${name}`, () => {});\n",
+  "test/other.test.ts": 'test("something else entirely", () => {});\n',
+};
+const RENDERED = "the scanner loads from a package that has only new";
+
+test("W1-T18474 criterion 1: a title built from a variable runs only the files that can render it", async () => {
+  await inTree(CORE_TREE, async (dir) => {
+    const proof = parseWhitelistedProof(`unit test: ${RENDERED}`)!;
+    const runs: string[][] = [];
+    const tap = `ok 1 - ${RENDERED}\n# duration_ms 4\n`;
+    const deps = { preflightBrowsers: () => {} };
+    assert.equal(execWhitelistedProof(proof, dir, 1000, (_command, args) => { runs.push(testFilesIn(args)); return tap + inlineJudgedTally(args, dir); }, deps), "pass");
+    assert.equal(await execWhitelistedProofAsync(proof, dir, 1000, async (_command, args) => { runs.push(testFilesIn(args)); return tap + inlineJudgedTally(args, dir); }, deps), "pass");
+    assert.deepEqual(runs, [["test/scanner.test.ts"], ["test/scanner.test.ts"]]);
+  });
+});
+
+const CONSOLE = { owner: "craigoley", repo: "remudero-console" };
+const CONSOLE_TREE = {
+  "tests/unit/inbox.test.tsx": 'describe("Inbox", () => { it("opens", () => {}); });\nit.each(ROWS)("the card names %s as its owner", () => {});\n',
+  "tests/unit/totals.test.ts": 'it("adds up the totals of the day", () => {});\n',
+};
+
+test("W1-T18474 criterion 2: a Vitest title in no file ends at once and runs nothing", async () => {
+  await inTree(CONSOLE_TREE, async (dir) => {
+    const proof = parseWhitelistedProof("unit test: a new test that this commit does not have yet", CONSOLE)!;
+    const never = () => { throw new Error("a test run started"); };
+    assert.equal(execWhitelistedProof(proof, dir, 1000, never), "no-match");
+    assert.equal(await execWhitelistedProofAsync(proof, dir, 1000, async () => never()), "no-match");
+  });
+});
+
+test("W1-T18474 criterion 3: a Vitest title that no file holds word for word still finds its test", async () => {
+  await inTree(CONSOLE_TREE, (dir) => {
+    for (const title of ["Inbox opens", "the card names Ada as its owner"]) {
+      let files: string[] = [];
+      const outcome = execWhitelistedProof(parseWhitelistedProof(`unit test: ${title}`, CONSOLE)!, dir, 1000, (_command, args) => {
+        files = testFilesIn(args);
+        return `TAP version 13\n1..1\nok 1 - tests/unit/inbox.test.tsx # time=1ms {\n    ok 1 - ${title} # time=1ms\n}\n`;
+      }, { preflightBrowsers: () => {} });
+      assert.equal(outcome, "pass");
+      assert.deepEqual(files, ["tests/unit/inbox.test.tsx"], title);
+    }
+  });
+});
+
+test("W1-T18474 criterion 4: the check before a push names the closest real test", async () => {
+  await inTree(CORE_TREE, (dir) => {
+    const refusal = (title: string) => withClosestTitle(certainHeadRefusals([{ claim: "it works", proof: `unit test: ${title}` }], dir), dir)[0]?.why;
+    assert.match(refusal("something else entirely new")!, /no file under test\/ contains .*; the closest test there is "something else entirely"$/);
+    assert.match(refusal("quiet zebras cross roads")!, /no file under test\/ contains the title "quiet zebras cross roads"$/);
+  });
+});
+
+test("W1-T18474: a title taken from a name keeps its file in the run, and short strings alone do not", () => {
+  assert.equal(sourceCanHoldTitle("it(TITLES.first, () => {});", "any title"), true);
+  assert.equal(sourceCanHoldTitle('it("opens", () => {});', "Inbox opens"), false);
+  assert.equal(closestTestTitle(['it("a b c d", () => {'], "a b c x"), "a b c d");
+  assert.equal(closestTestTitle(["const a = 1;"], "a b c x"), undefined);
+});
