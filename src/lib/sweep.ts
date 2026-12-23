@@ -1,6 +1,7 @@
 import { hasNonBotAuthor, namePathLanding, type DependencyMainIdentity } from "./dependency-main-identity.js";
 import { FIX_CLAIM_YIELDED_STEP } from "./adaptive-wip.js";
 import { neutralizeFenceMarkers } from "./fix-fence.js";
+import { envelope as wrapUntrusted } from "./untrusted-envelope.js";
 import { onlyDurationTailStops } from "./reviewer-duration-tail.js";
 import { registerProcessExitLatch } from "./process-exit-latches.js";
 import { composeSecondaryPlan, findTaskInCatalogs, type TaskLookupOptions, type TaskLookupResult } from "./task-lookup.js";
@@ -166,7 +167,7 @@ import { acquireInflightLock, InflightLockError, inflightLockPath, parseInflight
 import { sameHost } from "./host-identity.js";
 import { reclaimStaleLock, realWriteAtomicIo, writeAtomic } from "./fs-race-safe.js";
 import { DEFAULT_POLL_INTERVAL_MS } from "./poll-interval.js";
-import { appendLedger, isRealStrike, type LedgerLine, REVIEW_LANE_ABORTED_STEP } from "./ledger.js";
+import { appendLedger, isRealStrike, type LedgerLine, MAX_RETAINED_LINES_PER_STEP, REVIEW_LANE_ABORTED_STEP } from "./ledger.js";
 import { LEDGER_SECURITY_PRODUCER_LOCK_SUFFIX } from "./ledger-path.js";
 import { appendOperatorNote, loadOperatorNoteRows, loadOperatorNotesForTask, operatorNoteStore, type OperatorNoteEntry } from "./operator-notes.js";
 import {
@@ -5706,6 +5707,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
         if (headRef.headRefOid !== pr.headSha) {
           if (evidence.resumeCi) return { roundNotRun: true, reason: "head moved before the CI handoff resumed" };
           if (evidence.conflictGardenRound) return { roundNotRun: true, reason: "head moved before the conflict round" };
+          if (evidence.riskStop) return { roundNotRun: true, reason: "head moved before the round for the risk judge's reasons" };
           if (pr.pendingAnswer?.scopeAmendmentRetry) return { roundNotRun: true, reason: "head moved before the scope amendment retry" };
           const heads = { pr_number: pr.prNumber, from_head: pr.headSha, to_head: headRef.headRefOid };
           const moved = await adoptMovedFixHead(pr, { headRefOid: headRef.headRefOid }, evidence, {
@@ -8095,6 +8097,79 @@ function proceededSinceEscalation(lines: ReadonlyArray<Record<string, unknown>>,
   return latestEscalation(lines, pr)?.decidedSince?.action === "proceed";
 }
 
+/** The `risk_judge.decision` row that `escalated`, a `risk_judge.escalated` row of this head, was written for. */
+function escalatingDecision(lines: ReadonlyArray<Record<string, unknown>>, pr: Pick<OpenPrView, "prNumber" | "headSha">,
+  escalated: Record<string, unknown>): Record<string, unknown> | undefined {
+  return lines.findLast(line => line.step === "risk_judge.decision" && line.action === "escalate" &&
+    line.pr_number === pr.prNumber && line.head_sha === pr.headSha &&
+    (typeof escalated.ts !== "string" || typeof line.ts !== "string" || line.ts <= escalated.ts));
+}
+
+/** W1-T18283 — the `cause` of the parked_pr.remedy rows that count a PR's one fix round for the risk judge's reasons. The
+ *  step is kept through rotation, and its taken row releases the fix lane's stand-down on the judge's own open issue. */
+export const RISK_STOP_FIX_CAUSE = "risk-judge-escalated";
+const RISK_STOP_FIX_REASON = "the risk judge stopped this head, so its reasons go to one fix round before a person is asked";
+
+/** W1-T18283 — may this stopped head get its PR's one fix round? `undefined`: the judge named no reason a round could act on. */
+function riskStopFixRead(lines: ReadonlyArray<Record<string, unknown>>, pr: OpenPrView, runId: string):
+  { reasons: string[] } | { refused: string } | undefined {
+  const escalated = latestEscalation(lines, pr)?.row;
+  const decision = escalated && escalatingDecision(lines, pr, escalated);
+  if (decision === undefined || decision.availability === "unavailable" || !Array.isArray(decision.reasons)) return undefined;
+  const reasons = decision.reasons.filter((reason): reason is string => typeof reason === "string" && reason.trim() !== "");
+  if (reasons.length === 0) return undefined;
+  if (decision.gate_consequence === "STOP") return { refused: "a STOP verdict is a person's to answer" };
+  if (automergeHoldFromLedger(lines, pr.prNumber) !== undefined) return { refused: "an operator merge hold stands over this PR" };
+  // Strict: a head the fix lane may push to but no run of this task opened stays with a person.
+  if (pr.taskId === undefined || !fixHeadAcceptable(pr.headRefName, pr.taskId, false)) {
+    return { refused: "the head is not on this task's own run branch, so no fix worker may push to it" };
+  }
+  const spent = riskStopFixSpent(lines, pr, runId);
+  return spent === undefined ? { reasons } : { refused: spent };
+}
+
+/** W1-T18283 — why the PR's one round is used, or `undefined` while it is not. A taken row counts from the moment it is
+ *  written; only a later row that shows no worker started gives the round back. */
+function riskStopFixSpent(lines: ReadonlyArray<Record<string, unknown>>, pr: OpenPrView, runId: string): string | undefined {
+  const at = lines.findLastIndex(line => line.step === PARKED_PR_REMEDY_STEP && line.cause === RISK_STOP_FIX_CAUSE &&
+    line.outcome === "taken" && line.pr_number === pr.prNumber);
+  if (at < 0) return undefined;
+  const head = String(lines[at].head_sha);
+  const sameHead = head === pr.headSha;
+  const task = fixLedgerTaskIdFor(pr);
+  const spent = `the one fix round for the risk judge's reasons was already started, at head ${head.slice(0, 7)}`;
+  const after = lines.slice(at + 1);
+  const atHead = after.filter(line => line.pr_number === pr.prNumber && line.head_sha === head);
+  const rounds = after.filter(line => line.step === "fix.dispatch" || line.step === "fix.retrigger");
+  // With a full quota of later rounds kept, rotation may have dropped this round's own row: count it as run.
+  if (rounds.length >= MAX_RETAINED_LINES_PER_STEP) return spent;
+  if (rounds.some(line => line.task_id === task && line.head_sha === head)) {
+    return sameHead && atHead.some(line => isDetachedFixDispatchFailure(line) && line.memory_shed === true) ? undefined : spent;
+  }
+  if (atHead.some(line => (line.step === PARKED_PR_REMEDY_STEP && line.cause === RISK_STOP_FIX_CAUSE && line.outcome === "refused") ||
+      line.step === FIX_DEFERRED_REVIEW_IN_FLIGHT_STEP || line.step === "sweep.fix.checkout_claim_declined" ||
+      isDetachedFixDispatchFailure(line) || isChildAdmissionYield(line))) return undefined;
+  // A rung can adopt a merge of main and name that head on its rows, so any round of this task since then counts.
+  if (rounds.some(line => line.task_id === task)) return spent;
+  // An ended round is not repeated at the same head, where it would only end again; a later head still has it.
+  const stoodDown = after.findLast(line => (line.step === "fix.stood_down" || line.step === "sweep.fix.checkout_refused") &&
+    line.task_id === task && (line.head_sha === undefined || line.head_sha === head));
+  if (stoodDown !== undefined) {
+    return !sameHead || stoodDown.outcome === "handed_off" ? undefined
+      : `the fix round for the risk judge's reasons ended before a worker started at this head: ${String(stoodDown.reason ?? stoodDown.step)}`;
+  }
+  return continuationEndedAtEmptyBoot(lines, at, String(lines[at].run_id), task, runId) ? undefined : spent;
+}
+
+/** W1-T18283 — the judge's reasons as a failed review's findings. They are model output, so each is wrapped as untrusted. */
+function riskStopFixEvidence(reasons: readonly string[]): FixDispatchEvidence {
+  return { riskStop: true, unmetCriteria: reasons.map((reason, i) => ({
+    claim: `The change answers reason ${i + 1} of ${reasons.length} for which the risk judge stopped this pull request`,
+    proof: "a commit within the task's declared files that removes the reason, with a test where the reason asks for one",
+    met: false, proof_exec: "not_executable" as const, reason: wrapUntrusted(neutralizeFenceMarkers(reason), "github-pr-comment"),
+  })) };
+}
+
 /** PR 16213: the risk judge's standing hold on THIS head, named for the stall report, or undefined when none
  *  stands. #16213 sat `awaiting-arm` for hours behind a handed-off-head escalation and its report read
  *  "unknown signature": the hold lived only on the `risk_judge.escalated` row and the decision before it.
@@ -8104,9 +8179,7 @@ export function riskHoldAtHead(lines: ReadonlyArray<Record<string, unknown>>,
   const latest = latestEscalation(lines, pr);
   if (latest === undefined || latest.decidedSince !== undefined) return undefined;
   const escalatedAt = typeof latest.row.ts === "string" ? latest.row.ts : undefined;
-  const decision = lines.findLast(line => line.step === "risk_judge.decision" && line.action === "escalate" &&
-    line.pr_number === pr.prNumber && line.head_sha === pr.headSha &&
-    (escalatedAt === undefined || typeof line.ts !== "string" || line.ts <= escalatedAt));
+  const decision = escalatingDecision(lines, pr, latest.row);
   const said = typeof decision?.reason === "string" && decision.reason.trim() !== ""
     ? boundedText(decision.reason, RISK_HOLD_REASON_CHARS) : "reason unreadable";
   const issue = typeof latest.row.issue_url === "string" && latest.row.issue_url !== "" ? ` in ${latest.row.issue_url}` : "";
@@ -8136,10 +8209,10 @@ export function riskEscalationAwaitingRejudge(pr: Pick<OpenPrView, "prNumber" | 
 
 /** W1-T5911 — the first non-fleet arm or enqueue after this head's latest escalation, or why none counts. */
 async function handArmAfterEscalation(deps: SweepDeps, lines: ReadonlyArray<Record<string, unknown>>,
-  pr: OpenPrView): Promise<{ by: string; reason: string } | { stands: string }> {
+  pr: OpenPrView): Promise<{ by: string; reason: string } | { stands: string; unread?: true }> {
   const stamps = rowsAtHead(lines, "risk_judge.escalated", pr).map((line) => String(line.ts));
   if (!stamps.length || stamps.some((ts) => !Number.isFinite(Date.parse(ts)))) {
-    return { stands: "this head's risk_judge.escalated row carries no readable ts" };
+    return { stands: "this head's risk_judge.escalated row carries no readable ts", unread: true };
   }
   const since = stamps.reduce((a, b) => (Date.parse(b) > Date.parse(a) ? b : a));
   const escalatedAt = Date.parse(since);
@@ -8149,7 +8222,7 @@ async function handArmAfterEscalation(deps: SweepDeps, lines: ReadonlyArray<Reco
   } catch (e) {
     timeline = { unreadable: true, reason: String((e as Error)?.message ?? e) };
   }
-  if ("unreadable" in timeline) return { stands: timeline.reason };
+  if ("unreadable" in timeline) return { stands: timeline.reason, unread: true };
   const hand = timeline.events.find((event) => !isFleetAppAuthor(event.actor) && Date.parse(event.at) > escalatedAt);
   return hand
     ? { by: hand.actor, reason: `${hand.kind} by ${hand.actor} at ${hand.at}, after the risk judge escalated this head at ${since}` }
@@ -18915,6 +18988,8 @@ export interface FixDispatchEvidence {
   ownedConflictRound?: Record<string, unknown>;
   /** A review deferral after dispatch preparation reopens this CodeQL fix key for retry. */
   codeqlDedupeKey?: string;
+  /** W1-T18283: the PR's one round for the risk judge's reasons. A child that ran no round fails, which gives it back. */
+  riskStop?: true;
 }
 
 export type ConflictIntent = { prBody: string; mainByPath: readonly { path: string; log: string }[] };
@@ -23085,7 +23160,8 @@ function priorActionsFromLedger(
       case "mergeable":
         // SHA-KEYED, exactly like `fixed` below. Keyed by PR number alone this set had no expiry:
         // one `acted:true` line — including one recorded for an arm that never happened — deduped that PR forever. A new head must re-earn the attempt.
-        if (line.arm_outcome !== "arm-error-ignored" && line.code_scanning_fix_dispatched !== true && line.code_scanning_fix_preparing !== true) {
+        if (line.arm_outcome !== "arm-error-ignored" && line.code_scanning_fix_dispatched !== true && line.code_scanning_fix_preparing !== true &&
+            line.risk_judge_fix_preparing !== true) {
           armed.add(`${pr}@${typeof line.head_sha === "string" ? line.head_sha : ""}`);
         }
         break;
@@ -25786,7 +25862,7 @@ async function runRecheckedFixDispatchChild(decided: FixDispatchEnvelope, deps: 
         ...ownedRound, pr_number: envelope.pr.prNumber, head_sha: envelope.pr.headSha, task_id: escalationTaskIdFor(envelope.pr),
       }));
     const declined = fixClaimDeclinedReason(outcome) ??
-      (envelope.evidence.resumeCi === undefined ? undefined : fixRoundNotRunReason(outcome));
+      (envelope.evidence.resumeCi === undefined && envelope.evidence.riskStop === undefined ? undefined : fixRoundNotRunReason(outcome));
     if (declined !== undefined) throw new Error(`fix dispatch refused: ${declined}`);
   } finally {
     try {
@@ -31010,7 +31086,8 @@ async function runSweepPinned(
       ? dispatchHold?.reason ?? standDownReason ?? actionError ?? "no dispatch was attempted"
       : undefined;
     const scannerPreparationReason = extraDisposedFields?.code_scanning_fix_preparing === true &&
-      typeof extraDisposedFields.code_scanning_fix_reason === "string" ? extraDisposedFields.code_scanning_fix_reason : undefined;
+      typeof extraDisposedFields.code_scanning_fix_reason === "string" ? extraDisposedFields.code_scanning_fix_reason
+      : extraDisposedFields?.risk_judge_fix_preparing === true ? RISK_STOP_FIX_REASON : undefined;
     const refusedMergeState = withInheritedMergeState(pr, ledgerLines, mainTipSha).refused;
     const shownReason = (mergeHold !== undefined
       ? `held by ${describeHoldSetter(mergeHold)}: ${mergeHold.reason} — auto-merge refused until an operator releases it (rmd merge-hold)`
@@ -32833,6 +32910,7 @@ async function runSweepPinned(
     let armedIdleDue = false;
     let rearmAfterDisarm: number | undefined;
     let rearmIncidentFields: Record<string, unknown> = {};
+    let riskStopFixDue = false;
     let queueMembership: MergeQueueMembership | undefined;
     const hadIdleObservation = idleHeads.has(pr.prNumber);
     if (disposition !== "mergeable" || pr.autoMergeArmed !== true || idleHeads.get(pr.prNumber) !== pr.headSha) {
@@ -32855,6 +32933,7 @@ async function runSweepPinned(
         const mergeActionable = deps.actionable?.("mergeable", pr) ?? true;
         // W1-T5911: the operator's own arm or enqueue of the held head is its override; a hold outranks it.
         let handArmStands: string | undefined;
+        let overrideUnread = false;
         if (refused && !armedByGitHub && deps.readArmTimeline && !deps.dryRun && mergeActionable) {
           const seen = hold !== undefined ? { stands: "an operator merge hold stands over this PR" }
             : await handArmAfterEscalation(deps, ledgerLines, pr);
@@ -32868,9 +32947,11 @@ async function runSweepPinned(
             } catch (e) {
               // Refused still: a release the ledger cannot hold would not survive the next pass.
               handArmStands = `override row not written: ${String((e as Error)?.message ?? e)}`;
+              overrideUnread = true;
             }
           } else {
             handArmStands = seen.stands;
+            overrideUnread = seen.unread === true;
           }
         }
         // W1-T5909: a queued PR reads `auto_merge: null` too, so the queue is asked before the memory is believed. The memory dedups only when that read is unwired or unreadable.
@@ -32931,6 +33012,13 @@ async function runSweepPinned(
             appendLine(deps.ledgerPath, { ...row, escalated: false, reason: String((e as Error)?.message ?? e) });
           }
         }
+        // W1-T18283: a stopped head goes to its PR's one fix round first. Only the fix route below reads this, never the arm.
+        const riskStopFix = refused && !armedByGitHub ? riskStopFixRead(ledgerLines, pr, deps.runId) : undefined;
+        const riskStopFixRefused = riskStopFix === undefined ? undefined : "refused" in riskStopFix ? riskStopFix.refused
+          : overrideUnread ? "whether an operator override stands could not be read"
+          : deps.dryRun || !mergeActionable || deps.lightPassScope !== undefined ? "this pass starts no fix round" : undefined;
+        riskStopFixDue = riskStopFix !== undefined && riskStopFixRefused === undefined;
+        if (riskStopFixDue) alreadyDone = false;
         const idleEligible = armedByGitHub && !refused && hold === undefined && stackParentWithdrawal === undefined;
         if (!idleEligible) clearIdle(pr);
         // W1-T5922: idle is measured between FULL passes; a light pass never completes one.
@@ -32947,7 +33035,9 @@ async function runSweepPinned(
         // W1-T1116: NAME WHICH DISJUNCT FIRED. This switch left all of them silent, the same gap the fix arm above already closed, and the only reason two readers misdiagnosed a
         // correctly-held #2432 as a never-clearing dedup. Order matches the `||` above, so a reader
         // learns the FIRST true disjunct — the one that actually short-circuited `alreadyDone`.
-        if (armedByGitHub && !armedIdleDue) {
+        if (riskStopFixDue) {
+          dedupStandDownReason = undefined;
+        } else if (armedByGitHub && !armedIdleDue) {
           dedupStandDownReason = stackParentWithdrawal
             ? `existing auto-merge withdrawal ${stackParentWithdrawal.error ? "failed" : stackParentWithdrawal.outcome ?? "attempted"}: ` +
               (stackParentWithdrawal.check.detail ?? "declared stack parents are not all merged")
@@ -32972,7 +33062,8 @@ async function runSweepPinned(
           dedupStandDownReason = (issueUrl
             ? `risk judge escalated this head, no operator override recorded — see ${issueUrl}`
             : "risk judge escalated this head, no operator override recorded") +
-            (handArmStands === undefined ? "" : `; no hand arm taken: ${handArmStands}`);
+            (handArmStands === undefined ? "" : `; no hand arm taken: ${handArmStands}`) +
+            (riskStopFixRefused === undefined ? "" : `; no fix round: ${riskStopFixRefused}`);
         } else if (hold !== undefined) {
           dedupStandDownReason = "an operator merge hold stands over this PR — refusing to arm until it is released";
         }
@@ -33400,8 +33491,27 @@ async function runSweepPinned(
                 standDownReason = armDecision.reason;
                 break;
               }
+              // W1-T18283: read again from this pass's ledger. Every path out of here ends before the arm.
+              const riskStopFix = !riskStopFixDue ? undefined
+                : riskRefusalStands(armLines, priorActionsFromLedger(armLines).riskRefused, pr, deps.planContextDigestFor?.(pr))
+                  ? riskStopFixRead(armLines, pr, deps.runId) : { refused: "the risk judge's stop no longer stands, so the next pass decides" };
+              if (riskStopFixDue && (riskStopFix === undefined || "refused" in riskStopFix)) {
+                acted = false;
+                standDownReason = `no fix round for the risk judge's reasons: ${riskStopFix?.refused ?? "its reasons are no longer readable"}`;
+                break;
+              }
+              const riskStopEvidence = riskStopFix && "reasons" in riskStopFix ? riskStopFixEvidence(riskStopFix.reasons) : undefined;
+              const riskStopRow = (outcome: "taken" | "refused", why: string) => {
+                if (riskStopEvidence === undefined) return;
+                appendLine(deps.ledgerPath, { run_id: deps.runId, task_id: escalationTaskIdFor(pr), step: PARKED_PR_REMEDY_STEP,
+                  pr_number: pr.prNumber, head_sha: pr.headSha, cause: RISK_STOP_FIX_CAUSE, remedy: "fix-on-pr", outcome, reason: why });
+              };
+              const riskStopThrew = (error: unknown): never => {
+                riskStopRow("refused", `the fix dispatch failed: ${String((error as Error)?.message ?? error)}`);
+                throw error;
+              };
               // W1-T5633: a head whose CodeQL check failed on a new high alert is judged before it arms.
-              const codeScanning = await codeScanningGateForHead(
+              const codeScanning: CodeScanningGate = riskStopEvidence !== undefined ? { kind: "proceed" } : await codeScanningGateForHead(
                 pr, armLines, deps, appendLine, log, judgmentPool,
               );
               if (codeScanning.kind === "hold") {
@@ -33409,7 +33519,8 @@ async function runSweepPinned(
                 standDownReason = codeScanning.reason;
                 break;
               }
-              const fixRoute: SweepFixRoute | undefined = codeScanning.kind !== "fix" ? withheldRatchetFixRoute(pr, armLines) : {
+              const fixRoute: SweepFixRoute | undefined = riskStopEvidence !== undefined ? { what: "the risk judge stopped this head",
+                reason: RISK_STOP_FIX_REASON, disposed: { risk_judge_fix_preparing: true }, ciFailures: [] } : codeScanning.kind !== "fix" ? withheldRatchetFixRoute(pr, armLines) : {
                 what: "CodeQL reported a new high alert", reason: codeScanning.reason, dispatchRow: { alert_numbers: codeScanning.alerts.map((a) => a.alertNumber) },
                 disposed: { code_scanning_fix_preparing: true, code_scanning_fix_reason: codeScanning.reason }, ciFailures: codeScanningFixCiFailures(codeScanning.alerts, codeScanning.reason) };
               if (fixRoute !== undefined) {
@@ -33465,10 +33576,18 @@ async function runSweepPinned(
                 }
                 if (fixRoute.dispatchRow !== undefined) appendLine(deps.ledgerPath, { run_id: deps.runId, task_id: pr.taskId ?? "SWEEP", step: CODE_SCANNING_FIX_DISPATCH_STEP,
                   pr_number: pr.prNumber, pr_url: pr.prUrl, head_sha: pr.headSha, dispatched: false, phase: "preparing", reason: fixRoute.reason, ...fixRoute.dispatchRow });
+                // Written before the round starts: it is the count, and it releases the stand-down on the judge's own issue.
+                riskStopRow("taken", RISK_STOP_FIX_REASON);
                 extraDisposedFields = fixRoute.disposed;
-                const fixEvidence = { unmetCriteria: [], ciFailures: fixRoute.ciFailures };
+                const fixEvidence: FixDispatchEvidence = riskStopEvidence ?? { unmetCriteria: [], ciFailures: fixRoute.ciFailures };
                 if (deps.detachFixWait) {
-                  const refusal = await detachFixDispatch(pr, (onPhase, decided) => fixClaim.run(() => deps.dispatchFix(pr, decided ?? fixEvidence, onPhase, fixClaim.control)), fixClaim, undefined, fixEvidence);
+                  const refusal = await detachFixDispatch(pr, (onPhase, decided) => fixClaim.run(async () => {
+                    const outcome = await deps.dispatchFix(pr, decided ?? fixEvidence, onPhase, fixClaim.control);
+                    const notRun = fixClaimDeclinedReason(outcome) ?? fixRoundNotRunReason(outcome);
+                    if (notRun) riskStopRow("refused", notRun);
+                    return outcome;
+                  }).catch(riskStopThrew), fixClaim, undefined, fixEvidence).catch(riskStopThrew);
+                  if (refusal) riskStopRow("refused", refusal);
                   if (refusal?.startsWith("fix round waits: review ") && fixRoute.dispatchRow !== undefined) {
                     appendLine(deps.ledgerPath, { run_id: deps.runId, task_id: pr.taskId ?? "SWEEP",
                       step: CODE_SCANNING_FIX_DISPATCH_STEP, pr_number: pr.prNumber, pr_url: pr.prUrl,
@@ -33480,10 +33599,13 @@ async function runSweepPinned(
                   if (waitingReviewRun !== undefined) extraDisposedFields = { ...extraDisposedFields, review_run: waitingReviewRun };
                   break;
                 }
-                const fixOutcome = await fixClaim.run(() => deps.dispatchFix(pr, fixEvidence));
+                const fixOutcome = await fixClaim.run(async () => deps.dispatchFix(pr, fixEvidence)).catch(riskStopThrew);
                 if (fixOutcome !== undefined) spent = dispatchFixSpent(fixOutcome);
                 const declinedReason = fixClaimDeclinedReason(fixOutcome) ?? fixRoundNotRunReason(fixOutcome);
-                if (declinedReason) [acted, standDownReason] = [false, declinedReason];
+                if (declinedReason) {
+                  [acted, standDownReason] = [false, declinedReason];
+                  riskStopRow("refused", declinedReason);
+                }
                 break;
               }
               // W1-T5403: a handed-off head never met the in-run risk judge — judge it once here.
