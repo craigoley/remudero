@@ -9,7 +9,7 @@ import { listFeedback } from "#src/lib/feedback.js";
 import {
   INCIDENT_SAMPLE_EVENTS, INTERVENTION_BLOCKER_OWNERS, INTERVENTION_BLOCKERS, publishableInterventionCause,
 } from "#src/lib/incident-templates.js";
-import { CONTROL_INTERVENTION_STEPS, CONTROL_INTERVENTION_VERBS, interventionFieldsOfKey, interventionIncidentEvent, interventionKey, type OperatorInterventionRow } from "#src/lib/operator-interventions.js";
+import { CONTROL_INTERVENTION_STEPS, CONTROL_INTERVENTION_VERBS, deriveControlInterventions, interventionFieldsOfKey, interventionIncidentEvent, interventionKey, type OperatorInterventionRow } from "#src/lib/operator-interventions.js";
 import { PR_BLOCKER_OWNERS, PR_BLOCKERS } from "#src/lib/pr-blocker.js";
 import { incidentEventFromLedgerRow, runSreLanePass } from "#src/lib/sre-lane.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
@@ -61,7 +61,7 @@ test("W1-T17900 criterion 1: an intervention body names its cause family, action
     assert.ok(control.includes(`action=${action} target=withheld`), `${action} is a listed action, and a target that is no pull request is withheld`);
   }
   assert.equal(publishableInterventionCause("own-red:fix-lane:required-checks-red"), "own-red:fix-lane");
-  assert.equal(publishableInterventionCause("commit-refused:non-test paths need scope (test-path)"), "commit-refused:non-test paths need scope");
+  assert.equal(publishableInterventionCause("commit-refused:non-test paths need scope (test-path)"), "commit-refused");
   assert.equal(publishableInterventionCause("commit-refused:some new rule"), "commit-refused", "an unlisted detail is dropped, its family kept");
   assert.equal(publishableInterventionCause("a-new-family:x"), undefined);
 });
@@ -92,4 +92,36 @@ test("W1-T17900 invariant: free text in the row changes no published byte", asyn
   assert.deepEqual(rest(a), rest(b));
   for (const word of ["k9Zq2x", "acme-launch", ".ssh", "pr#999"]) assert.ok(!a.includes(word) && !b.includes(word), word);
   assert.ok(a.includes("action=push, withheld"), "control: an unlisted action prints withheld");
+});
+
+test("W1-T17900 invariant: free text in the row changes no published byte, whatever reason a person or a refusal states", async (t) => {
+  const at = (minutesAgo: number) => iso(NOW - minutesAgo * MIN);
+  const control = (reason: string | undefined) => deriveControlInterventions([
+    { step: "fleet.pause", ts: at(40), scope: "fleet", actor: "someone", reason },
+    { step: "fleet.resume", ts: at(30), scope: "fleet", actor: "someone" },
+    { step: "automerge.hold_engaged", ts: at(20), pr_number: 101, actor: "someone", reason },
+    { step: "automerge.hold_released", ts: at(10), pr_number: 101, actor: "someone", reason },
+  ]).map((row) => ({ minutesAgo: (NOW - Date.parse(row.at)) / MIN, ...row }));
+  assert.deepEqual(control(undefined).map((row) => row.cause_class),
+    ["hand-pause:no-reason", "foreign-pause:no-reason", "automerge-hold:no-reason", "automerge-hold:no-reason"], "control: all four rows are derived");
+  // One cause makes one incident, so each row is filed alone. Line 1 holds the fingerprint, a hash of the cause.
+  const bodies = async (reason: string | undefined) => {
+    const out: string[][] = [];
+    for (const row of control(reason)) out.push((await filedBody(t, [row])).split("\n").slice(1));
+    return out;
+  };
+  const expected = await bodies(undefined);
+  assert.deepEqual(expected.map((body) => /cause=(\S+)/.exec(body.join("\n"))?.[1]), ["hand-pause", "foreign-pause", "automerge-hold", "automerge-hold"]);
+  // "no reason" typed by a person reads the same as none given; so must every other reason.
+  for (const reason of ["no reason", "no reason: acme launch", "maintenance", "none", "unverified"]) {
+    assert.deepEqual(await bodies(reason), expected, reason);
+  }
+  // A refusal's text is the gate's prose and the worker's paths, so only its family is published.
+  for (const reason of ["outside declared files", "assertion-removed: src/acme.ts", "the worker changed nothing", "acme"]) {
+    assert.equal(publishableInterventionCause(`commit-refused:${reason}`), "commit-refused", reason);
+  }
+  // The same for the free text that ends a sweep's, a stand-down's and a recycle's cause.
+  for (const [cause, printed] of [["own-red:fix-lane", "own-red:fix-lane"], ["stood-down:rung.scope", "stood-down:rung.scope"], ["hand-recycle", "hand-recycle"]]) {
+    for (const reason of ["acme", "no-reason", "none", "rung.strike"]) assert.equal(publishableInterventionCause(`${cause}:${reason}`), printed);
+  }
 });

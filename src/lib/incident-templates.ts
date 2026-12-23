@@ -74,12 +74,6 @@ const STAND_DOWN_SITES: readonly string[] = [
   "rung.unratified", "rung.workflow_scope",
 ];
 
-/** The rule a `commit-refused:<rule>` cause names; the text after it (a path, a claim, an assertion) is never read. */
-const COMMIT_REFUSALS: readonly string[] = [
-  "the worker changed nothing", "affected-suite-red", "assertion-removed", "census-rename-dodge", "fix-round-assertion-drop",
-  "fix-round-expectation-rewrite", "gate-loosening", "non-test paths need scope", "outside declared files",
-];
-
 /** pr-blocker.ts's blockers and owners, copied so this leaf keeps its small import closure; a test holds them equal. */
 export const INTERVENTION_BLOCKERS: readonly string[] = [
   "awaiting-ci", "own-red", "base-red", "awaiting-review", "review-failed", "awaiting-arm", "armed-idle", "conflict", "strikes-exhausted",
@@ -95,16 +89,18 @@ const CLI_CAUSES: readonly string[] = [
   "no-recorded-cause", "pull-request-has-no-recorded-disposition", "pull-request-disposition-unread", "task-has-no-recorded-breaker",
 ];
 
-/** Each cause family, with the closed second part it may carry. */
+/** Each cause family, with the closed second part it may carry. A family whose second part is a stated reason (a pause, an
+ *  auto-merge hold, a refused commit) lists none: "no-reason" is what a person's typed "no reason" becomes too, so printing
+ *  it would let the reason they gave change the body. */
 const INTERVENTION_CAUSE_FAMILIES: ReadonlyMap<string, readonly string[]> = new Map<string, readonly string[]>([
   ["stood-down", STAND_DOWN_SITES],
-  ["commit-refused", COMMIT_REFUSALS],
+  ["commit-refused", []],
   ["fixed-still-red", []], ["same-red-set", []], ["flake-repeated", []], ["fix-outcome", ["unstated"]],
   ["fleet-run", ["failed", "no_pr", "blocked", "blocked_inflight"]],
   ...INTERVENTION_BLOCKERS.map((blocker) => [blocker, INTERVENTION_BLOCKER_OWNERS] as [string, readonly string[]]),
   ["undisposed", ["none"]], ["none", ["none"]],
-  ["hold-ended", ["unrecorded-hold"]], ["automation-pause", ["no-reason"]], ["foreign-pause", ["no-reason"]], ["hand-pause", ["no-reason"]],
-  ["hand-recycle", []], ["breaker", ["unclassified", "unverified", "not-tripped"]], ["automerge-hold", ["no-reason"]],
+  ["hold-ended", ["unrecorded-hold"]], ["automation-pause", []], ["foreign-pause", []], ["hand-pause", []],
+  ["hand-recycle", []], ["breaker", ["unclassified", "unverified", "not-tripped"]], ["automerge-hold", []],
   ...[...INTERVENTION_ACTIONS].filter((action) => action.startsWith("cli."))
     .map((action) => [`cli-${action.slice(4)}`, CLI_CAUSES] as [string, readonly string[]]),
 ]);
@@ -116,7 +112,7 @@ export function publishableInterventionCause(value: string): string | undefined 
   const details = INTERVENTION_CAUSE_FAMILIES.get(family);
   if (details === undefined) return undefined;
   const detail = rest.join(":");
-  const listed = details.find((d) => detail === d || detail.startsWith(`${d}:`) || detail.startsWith(`${d} (`));
+  const listed = details.find((d) => detail === d || detail.startsWith(`${d}:`));
   return listed === undefined ? family : `${family}:${listed}`;
 }
 
