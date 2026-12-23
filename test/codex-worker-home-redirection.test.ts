@@ -269,7 +269,8 @@ test("W1-T2800: the Claude spawn contract is unchanged, and Codex home cleanup w
   assert.match(optionsBlock, /permissionMode: selectedPolicy && args\.permissionMode !== "plan" \? DENY_FLOOR_FALLBACK_MODE : args\.permissionMode/);
   assert.match(optionsBlock, /pathToClaudeCodeExecutable: claudeBin/);
   assert.match(optionsBlock, /env: childEnv/);
-  assert.match(optionsBlock, /settings: \(privateSettings as Options\["settings"\]\) \?\? args\.settingsFile/);
+  assert.match(optionsBlock, /settings: workerPolicy as Options\["settings"\]/);
+  assert.match(source, /const workerPolicy = resolveWorkerPolicyPaths\(privateSettings \?\? JSON\.parse\(fs\.readFileSync\(args\.settingsFile, "utf8"\)\),/);
   assert.match(optionsBlock, /settingSources: \[\]/);
   assert.match(optionsBlock, /spawnClaudeCodeProcess: buildContainedSpawnFn\(/);
 
