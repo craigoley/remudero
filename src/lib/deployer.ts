@@ -415,6 +415,10 @@ export const DRAIN_WAIT_GRANULARITY_S = 5;
 /** What the script waits when nothing supplies a wait; labelled `no_history_fallback` wherever it is used. */
 export const DRAIN_WAIT_FALLBACK_S = 3000;
 
+/** W1-T18169: the fewest measured fix rounds a fix lane is predicted from. Under it the {@link DRAIN_WAIT_QUANTILE} of
+ *  the sample is only its longest round, so the lane keeps the prediction from builds. */
+export const FIX_ROUND_MIN_SAMPLES = Math.ceil(1 / (1 - DRAIN_WAIT_QUANTILE));
+
 /** One in-flight lane as the supervisor reads it. */
 export interface DrainWaitLane {
   runId: string;
@@ -434,6 +438,8 @@ export interface DrainWaitLaneRead {
   /** `ended`: not waited for. `conditioned_quantile`: the high quantile of runs at least this old, less its age.
    *  `beyond_history`: older than every observed run, so nothing observed bounds it — the fallback applies. */
   basis: "ended" | "conditioned_quantile" | "beyond_history";
+  /** W1-T18169: the lane is a fix round, predicted from measured fix rounds. Absent = predicted from the runs given. */
+  measured_from?: "fix_rounds";
 }
 
 export interface DerivedDrainWait {
@@ -448,26 +454,53 @@ function quantileOf(sorted: readonly number[], q: number): number {
   return sorted[Math.min(sorted.length - 1, Math.max(0, Math.ceil(q * sorted.length) - 1))]!;
 }
 
+/** W1-T18169: a fix round holds its branch under its own claim id (sweep.ts `fixRoundClaimId`), which ends in the PR
+ *  number and the time of the claim in ms. */
+const FIX_CLAIM_RUN_ID = /:fix-claim:\d+:(\d+)$/;
+
+/** Is this lane held by a fix round? */
+export function fixRoundClaimLane(lane: Pick<DrainWaitLane, "runId">): boolean {
+  return FIX_CLAIM_RUN_ID.test(lane.runId);
+}
+
+/** W1-T18169: how long each fix round whose worker ran held its lane, in ms: from its claim to its `fix.done` row.
+ *  A lane's age counts from the claim too. */
+export function readFixRoundDurationsMs(rows: ReadonlyArray<Record<string, unknown>>): number[] {
+  const out: number[] = [];
+  for (const row of rows) {
+    if (row.step !== "fix.done" || typeof row.worker_duration_ms !== "number" || typeof row.branch_claim_run_id !== "string") continue;
+    const ms = Date.parse(String(row.ts)) - Number(FIX_CLAIM_RUN_ID.exec(row.branch_claim_run_id)?.[1]);
+    if (Number.isFinite(ms) && ms > 0) out.push(ms);
+  }
+  return out;
+}
+
 /** The drain wait the in-flight lanes need: over all lanes, the largest of each lane's expected remainder,
  *  where a lane's remainder is the {@link DRAIN_WAIT_QUANTILE} of the observed run lengths that were at least
  *  as old as the lane, less its age. A lane that ended its round is not waited for; one whose end failed is
- *  waited for like any other. No lane in flight reads as one that dispatches now (age 0). */
+ *  waited for like any other. No lane in flight reads as one that dispatches now (age 0).
+ *  W1-T18169: a fix round's lane is read against `fixRoundsMs` once it holds {@link FIX_ROUND_MIN_SAMPLES} rounds. */
 export function deriveDrainWait(
   durationsMs: readonly number[],
   lanes: readonly DrainWaitLane[],
   fallbackS: number = DRAIN_WAIT_FALLBACK_S,
+  fixRoundsMs: readonly number[] = [],
 ): DerivedDrainWait {
-  const sorted = durationsMs.filter((d) => Number.isFinite(d) && d > 0).sort((a, b) => a - b);
-  if (sorted.length === 0) {
+  const usable = (values: readonly number[]): number[] => values.filter((d) => Number.isFinite(d) && d > 0).sort((a, b) => a - b);
+  const sorted = usable(durationsMs);
+  const fixRounds = usable(fixRoundsMs);
+  const fromFixRounds = (lane: DrainWaitLane): boolean => fixRounds.length >= FIX_ROUND_MIN_SAMPLES && fixRoundClaimLane(lane);
+  if (sorted.length === 0 && (lanes.length === 0 || !lanes.every(fromFixRounds))) {
     return { waitS: fallbackS, source: "no_history_fallback", samples: 0, quantile: DRAIN_WAIT_QUANTILE, lanes: [] };
   }
   const considered: DrainWaitLane[] = lanes.length > 0 ? [...lanes] : [{ runId: "(none in flight)", ageS: 0 }];
   let beyond = false;
   const reads = considered.map((lane): DrainWaitLaneRead => {
-    const base = { run_id: lane.runId, ...(lane.taskId ? { task_id: lane.taskId } : {}), age_s: lane.ageS, ...(lane.judged ? { judged: lane.judged } : {}) };
+    const base = { run_id: lane.runId, ...(lane.taskId ? { task_id: lane.taskId } : {}), age_s: lane.ageS, ...(lane.judged ? { judged: lane.judged } : {}),
+      ...(fromFixRounds(lane) ? { measured_from: "fix_rounds" as const } : {}) };
     if (lane.judged === "ended") return { ...base, remaining_s: 0, basis: "ended" };
     const ageMs = Math.round(lane.ageS * 1000);
-    const older = sorted.filter((d) => d >= ageMs);
+    const older = (fromFixRounds(lane) ? fixRounds : sorted).filter((d) => d >= ageMs);
     if (older.length === 0) {
       beyond = true;
       return { ...base, remaining_s: fallbackS, basis: "beyond_history" };
@@ -2666,6 +2699,9 @@ export interface RealDeployOpts {
   closeRefusalIssue?: (url: string, comment: string) => void;
   /** Withdraw a spooled refusal escalation once a recycle is verified healthy. */
   withdrawRefusal?: (refusal: { instance: string; key: string }, comment: string) => void;
+  /** W1-T18169 — the whole ledger's drain rows, archives included, read only while a fix round is in flight.
+   *  INJECTED, so the ledger memo stays out of the deploy logic's import closure. OMITTED ⇒ no fix round is measured. */
+  readDrainRows?: () => ReadonlyArray<Record<string, unknown>>;
   /** Injected subprocess runner (tests fake it; default = execFileSync, utf8, RAW — callers
    *  trim, since `git status --porcelain`'s leading status column is significant). Throws on
    *  a non-zero exit, like execFileSync — callers catch where that is expected (e.g. `pgrep`
@@ -3038,6 +3074,15 @@ export function realDeployDeps(o: RealDeployOpts, sensorExec?: DeploySensorExec)
       return undefined; // absent or unreadable: no deferral yet, so this tick starts one
     }
   };
+  /** W1-T18169: every measured fix round. A failed read is no sample, so the lane keeps the prediction from builds and
+   *  the derived-wait row names the error. */
+  const readFixRounds = (): { durationsMs: number[]; error?: string } => {
+    try {
+      return { durationsMs: readFixRoundDurationsMs(o.readDrainRows?.() ?? []) };
+    } catch (err) {
+      return { durationsMs: [], error: err instanceof Error ? err.message : String(err) };
+    }
+  };
   /** W1-T8138: derive the drain wait from the ledger and the in-flight locks, and ledger what it read. */
   const deriveWaitFromState = (): (DerivedDrainWait & { runsInFlight: number; restS: number | undefined;
     bound: { bound_s: number; bound_source: "observed" | "no_history_fallback" } }) | undefined => {
@@ -3045,7 +3090,8 @@ export function realDeployDeps(o: RealDeployOpts, sensorExec?: DeploySensorExec)
       const text = readLedgerText();
       const lanes = readDrainWaitLanes(join(o.stateRoot, "state"), text, clock);
       const durationsMs = readImplementDurationsMs(text);
-      const derived = deriveDrainWait(durationsMs, lanes);
+      const fixRounds = lanes.some(fixRoundClaimLane) ? readFixRounds() : undefined;
+      const derived = deriveDrainWait(durationsMs, lanes, DRAIN_WAIT_FALLBACK_S, fixRounds?.durationsMs);
       const restS = readRecycleRestS(text);
       log("deploy.recycle_wait_derived", {
         wait_s: derived.waitS,
@@ -3053,6 +3099,8 @@ export function realDeployDeps(o: RealDeployOpts, sensorExec?: DeploySensorExec)
         samples: derived.samples,
         quantile: derived.quantile,
         lanes: derived.lanes,
+        ...(fixRounds === undefined ? {} : { fix_samples: fixRounds.durationsMs.length }),
+        ...(fixRounds?.error === undefined ? {} : { fix_read_error: fixRounds.error }),
       });
       return {
         ...derived,
