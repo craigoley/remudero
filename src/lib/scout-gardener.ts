@@ -29,7 +29,8 @@ import { hostWorktreeGit, hostWorktreeGitAsync } from "./worktree-git.js";
  *
  * Every other gardener tends what already exists and reacts to one narrow signal. This one starts from
  * the ledger as a whole: a step whose name carries a failure shape (`failed`, `refused`, `unavailable`,
- * `escalated`, `unhealthy`) that keeps landing rows in BOTH halves of the trailing window, and that no
+ * `escalated`, `unhealthy`) that keeps landing rows in BOTH halves of the trailing window, or whose rows say
+ * a value is above its own target on every day of it (W1-T17991), and that no
  * queued task, no recently merged task and no gardener's own scorecard accounts for, is filed through
  * the shared machine-filing path. The machine-filing judge rules on the record; this module never
  * chooses `verify:` or `risk:`.
@@ -69,7 +70,30 @@ const DRAFT_ERROR_STEPS = new Set(["inbox.draft_error", "inbox.draft_escalation_
 /** W1-T12842: the author preflight's own verdict rows (scripts/preflight-author.mjs), named so a rename cannot drop them. */
 export const AUTHOR_PREFLIGHT_SYMPTOM_STEPS: readonly string[] = ["author_preflight.refused", "author_preflight.failed"];
 /** A raw-line prefilter for the ledger read, so only failure-shaped rows are ever parsed. */
-const FAILURE_ROW = /"step":"(?:inbox\.draft_(?:escalation_)?error|[^"]*(?:failed|refused|unavailable|escalated|unhealthy)[^"]*)"/;
+const FAILURE_ROW = /"step":"(?:inbox\.draft_(?:escalation_)?error|[^"]*(?:failed|refused|unavailable|escalated|unhealthy|over_(?:target|budget|limit|ceiling|bound|cap))[^"]*)"|"target_[a-z0-9_]+":/;
+
+/** W1-T17991: a step named for a value above its own limit. A word such as "exceeded" is left out: a wait that ran out is often healthy. */
+const OVER_LIMIT_STEP = /(?:^|[._])over_(?:target|budget|limit|ceiling|bound|cap)$/;
+
+/**
+ * W1-T17991: a row that says a measured value is above its own target, by its name or by its numbers (`core_share`
+ * beside `target_share`). OBSERVED 2026-12-22: `ledger.rotation_core_over_target` landed on every rotation for a
+ * week, nothing read it, and it carries no failure word. It is 1 of the 1,345 steps that week held.
+ */
+export function rowOverOwnTarget(row: Record<string, unknown>): boolean {
+  if (typeof row.step !== "string" || !DOTTED_STEP.test(row.step)) return false;
+  if (OVER_LIMIT_STEP.test(row.step)) return true;
+  return Object.entries(row).some(([key, target]) => {
+    if (!key.startsWith("target_") || typeof target !== "number") return false;
+    const unit = key.slice("target".length);
+    return Object.entries(row).some(([name, value]) => name !== key && name.endsWith(unit) && typeof value === "number" && value > target);
+  });
+}
+
+/** What such a row measured, without the fields every row carries. */
+const ROW_ENVELOPE = new Set(["ts", "step", "run_id", "task_id", "host", "actor", "actor_pid", "lane", "gardener_origin"]);
+const overTargetReading = (row: Record<string, unknown>): string =>
+  JSON.stringify(Object.fromEntries(Object.entries(row).filter(([key]) => !ROW_ENVELOPE.has(key)))).slice(0, 300);
 
 export const scoutOrigin = (step: string): string => `scout:${step}`;
 
@@ -89,6 +113,8 @@ export interface ScoutSymptom {
   files: string[];
   /** The five most frequent row explanations, normalized as bounded single-line data. */
   reasons: string[];
+  /** W1-T17991: the rows say a value is above its own target; `reasons` is then what the newest row measured. */
+  overTarget?: boolean;
   /** W1-T13208: `files` came from a merged investigation of this step, not from the rows. */
   investigated?: boolean;
 }
@@ -369,6 +395,8 @@ function scoutDrafts(sources: ScoutSources, plan: PlanInventory, merged: Readonl
   return { rederive, left };
 }
 
+const DAY_MS = 24 * 3_600_000;
+const WINDOW_DAYS = SCOUT_WINDOW_MS / DAY_MS;
 const iso = (ms: number): string => clockFromMillisFn(() => ms).iso();
 const rowMs = (r: Record<string, unknown>): number => (typeof r.ts === "string" ? Date.parse(r.ts) : NaN);
 
@@ -380,16 +408,23 @@ function rowFiles(r: Record<string, unknown>): string[] {
 /** W1-T13428: a row the scout gardener itself wrote, which is never a symptom. */
 const scoutWrote = (r: Record<string, unknown>): boolean => (r.gardener_origin as { name?: unknown } | undefined)?.name === "scout";
 
-/** Failure-shaped steps whose rows both halves of the window hold, the newer at least as many as the older. */
+/**
+ * Failure-shaped steps whose rows both halves of the window hold, the newer at least as many as the older. A step over
+ * its own target needs a row on every day of the window instead: a steady alarm is not rising, and a passing one ends.
+ */
 export function scoutSymptoms(rows: readonly Record<string, unknown>[], nowMs: number, fileExists: (path: string) => boolean): ScoutSymptom[] {
   const since = nowMs - SCOUT_WINDOW_MS;
   const mid = nowMs - SCOUT_WINDOW_MS / 2;
-  const by = new Map<string, { older: number; newer: number; files: Map<string, number>; reasons: Map<string, number> }>();
+  const by = new Map<string, { older: number; newer: number; files: Map<string, number>; reasons: Map<string, number>; days: Set<number>; over?: { at: number; reading: string } }>();
   for (const r of rows) {
     const step = r.step;
     const t = rowMs(r);
-    if (typeof step !== "string" || !isFailureShapedStep(step) || !Number.isFinite(t) || t < since || t > nowMs || scoutWrote(r)) continue;
-    const e = by.get(step) ?? { older: 0, newer: 0, files: new Map<string, number>(), reasons: new Map<string, number>() };
+    if (typeof step !== "string" || !Number.isFinite(t) || t < since || t > nowMs || scoutWrote(r)) continue;
+    const over = !isFailureShapedStep(step);
+    if (over && !rowOverOwnTarget(r)) continue;
+    const e = by.get(step) ?? { older: 0, newer: 0, files: new Map<string, number>(), reasons: new Map<string, number>(), days: new Set<number>() };
+    e.days.add(Math.min(WINDOW_DAYS - 1, Math.floor((t - since) / DAY_MS)));
+    if (over && t >= (e.over?.at ?? since)) e.over = { at: t, reading: overTargetReading(r) };
     if (t < mid) e.older += 1;
     else e.newer += 1;
     for (const f of rowFiles(r)) e.files.set(f, (e.files.get(f) ?? 0) + 1);
@@ -401,11 +436,12 @@ export function scoutSymptoms(rows: readonly Record<string, unknown>[], nowMs: n
     by.set(step, e);
   }
   return [...by.entries()]
-    .filter(([, e]) => e.older > 0 && e.newer >= e.older)
+    .filter(([, e]) => (e.over ? e.days.size === WINDOW_DAYS : e.older > 0 && e.newer >= e.older))
     .map(([step, e]) => ({
       step, older: e.older, newer: e.newer, total: e.older + e.newer,
       files: [...e.files.entries()].filter(([f]) => fileExists(f)).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).map(([f]) => f).slice(0, 3),
-      reasons: [...e.reasons.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).slice(0, 5).map(([reason]) => reason),
+      ...(e.over ? { overTarget: true } : {}),
+      reasons: e.over ? [e.over.reading] : [...e.reasons.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).slice(0, 5).map(([reason]) => reason),
     }))
     .sort((a, b) => b.total - a.total || a.step.localeCompare(b.step));
 }
@@ -532,8 +568,9 @@ export function scoutShard(symptom: ScoutFilingSymptom, taskId: string, populati
     note: investigation ? INVESTIGATION_NOTE
       : `Filed by the scout gardener (W1-T5454). The scout measures this step again once the build merges and credits or debits its class by whether the rows stopped. MACHINE-AUTHORED — the machine-filing judge releases it or escalates it to a person.`,
     rationale: [
-      `The ledger step ${symptom.step} carries a failure shape and landed rows in both halves of the trailing ${SCOUT_WINDOW_MS / 86_400_000} days: ${symptom.older} in the older half, ${symptom.newer} in the newer.`,
-      ...(symptom.reasons?.length ? [`The rows say: ${symptom.reasons.map((reason) => JSON.stringify(reason)).join("; ")}`] : []),
+      symptom.overTarget ? `Every row of the ledger step ${symptom.step} says a measured value is above its own target, and it landed ${symptom.total} rows, some on each of the trailing ${WINDOW_DAYS} days. Bring the value back under the target; a higher target or a dropped row is not a fix.`
+        : `The ledger step ${symptom.step} carries a failure shape and landed rows in both halves of the trailing ${SCOUT_WINDOW_MS / 86_400_000} days: ${symptom.older} in the older half, ${symptom.newer} in the newer.`,
+      ...(symptom.reasons?.length ? [`${symptom.overTarget ? "The newest row measured" : "The rows say"}: ${symptom.reasons.map((reason) => JSON.stringify(reason)).join("; ")}`] : []),
       "No queued task and no task merged in that window cites this step, and no gardener scorecard prices it.",
       ...(investigation ? [investigationLine(symptom.step)] : [
         symptom.investigated ? `A merged investigation of this step named its writer: ${files.join(", ")}. Start there.`

@@ -112,6 +112,26 @@ test("W1-T17909: a release written to a file rotated since parking wakes it, and
   assert.equal(p.run(1).status, 10);
 });
 
+test("W1-T18036: known work wakes a parked daemon when it comes due, and not before", (t) => {
+  const p = probe(t);
+  const wakeAt = join(p.state, "idle-starved.wake-at");
+  writeFileSync(wakeAt, `${START + 3_600}\n`);
+  assert.equal(p.run(3_599, { mode: "local" }).status, 0);
+  assert.deepEqual(p.rows(), []);
+  assert.equal(p.run(3_600, { mode: "local" }).status, 10);
+  assert.deepEqual(p.rows().map((row) => [row.step, row.idle_since]), [["daemon.idle_starved.due_wake", SINCE]]);
+  writeFileSync(wakeAt, "soon\n");
+  assert.equal(p.run(1, { mode: "local" }).status, 2, "a time it cannot read wakes the daemon");
+});
+
+test("W1-T18036: an operator's release of a task that failed too often wakes a parked daemon", (t) => {
+  const p = probe(t);
+  writeFileSync(p.ledger, `${JSON.stringify({ ts: "2026-11-23T11:59:59.000Z", step: "dispatch.breaker_released" })}\n`);
+  assert.equal(p.run(1).status, 0, "a release the daemon had already read");
+  writeFileSync(p.ledger, `${JSON.stringify({ ts: SINCE, step: "dispatch.breaker_released" })}\n`);
+  assert.equal(p.run(1).status, 10);
+});
+
 test("W1-T17910: a red main or a new security alert after the park wakes it, an older one does not", (t) => {
   const before = "2026-11-23T11:59:59Z", after = "2026-11-23T12:00:01Z", long = "2026-11-23T11:30:00Z";
   const p = probe(t);
