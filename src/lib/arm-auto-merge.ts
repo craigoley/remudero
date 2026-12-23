@@ -2038,9 +2038,9 @@ function* ownFilesHoldSteps(
   priorHeadSha?: string,
 ): Steps<ArmAttemptResult | { passedHolders: string[] } | undefined> {
   // The holder's own passing review decides whether this PR may go ahead, so another PR's rows must be here.
-  const readRows = deps.holdLedgerLines ?? deps.ledgerLines;
-  if (!readRows || (!deps.requireSweepLedger && !deps.readOwnFiles)) return undefined;
-  const rows = readRows();
+  const readHoldRows = deps.holdLedgerLines ?? deps.ledgerLines;
+  if (!readHoldRows || (!deps.requireSweepLedger && !deps.readOwnFiles)) return undefined;
+  const rows = readHoldRows();
   if (deps.requireSweepLedger && !rows.some(row => row.step === "sweep.disposed" || row.step === "sweep.summary")) {
     deps.say(`automerge.direct_merge_preflight_refused: ${FLEET_LEDGER_MISSING}: ${prUrl}`);
     return { outcome: "direct-merge-preflight-refused", directMergePreflight: {
@@ -2065,7 +2065,7 @@ function* ownFilesHoldSteps(
           (yield* step(() => deps.readChecksGreenReviewed!(prUrl, priorHeadSha))) === true));
       if (facts.mergeable === "MERGEABLE" && (greenBlocked || ["clean", "unstable", "has_hooks"].includes(facts.mergeableState ?? ""))) {
         // Another arm may have finished while these reads were awaited; decide on its receipt too.
-        const ready = ownFilesHoldFor(readRows(), prUrl, prFiles, systemClock.now(), true, new Set(ownFilesPassesInFlight.keys()));
+        const ready = ownFilesHoldFor(readHoldRows(), prUrl, prFiles, systemClock.now(), true, new Set(ownFilesPassesInFlight.keys()));
         if (ready.heldBy === undefined) {
           return ready.passedHolders === undefined ? undefined : { passedHolders: ready.passedHolders };
         }
