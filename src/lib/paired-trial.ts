@@ -30,6 +30,7 @@ import type { WorkerProviderId } from "./config-schema.js";
 import { billingMode } from "./env.js";
 import { buildEvalCard, canonicalProtocolText, normalQuantile, type EvalCard, type EvalCardEvidence } from "./eval-card.js";
 import { scoreCorpusReplay, type CorpusProofOutcome } from "./golden-corpus.js";
+import { whilePairedCopyLive } from "./inflight-lock.js";
 import { resolveInstallRoot } from "./install-root.js";
 import type { AcceptanceCriterion, Task } from "./plan.js";
 import { renderImplementPrompt } from "./prompt-render.js";
@@ -632,16 +633,17 @@ export function sealedPairedAttemptDispatcher(options: SealedPairedAttemptOption
       const settingsFile = renderWorkerSettings({ templatePath: join(installRoot, "settings", "worker.json"),
         hooksDir: join(installRoot, "hooks"), outPath: settingsOut });
       validateWorkerSettingsFile(settingsFile);
-      const result = await (options.spawn ?? benchmarkNonDispatchSpawn("paired-trial", spawnWorker))({
+      const runId = request.runtimeRun?.id ?? `paired-${attemptId}`;
+      const result = await whilePairedCopyLive(join(options.config.root, "state", "inflight"), runId, () => (options.spawn ?? benchmarkNonDispatchSpawn("paired-trial", spawnWorker))({
         cwd: dir, permissionMode: "bypassPermissions", settingsFile, config: options.config,
         prompt: `${renderImplementPrompt(options.task, "", attemptId, "", "", "", options.skillsPartFor?.(request) ?? "")}\n${SEALED_ATTEMPT_CONTRACT_LINES.join("\n")}`,
         model: request.pin.model, effort: request.pin.effort, mountProvider: request.pin.provider as WorkerProviderId,
         maxBudgetUsd: Math.min(options.maxBudgetUsd ?? PAIRED_ATTEMPT_MAX_BUDGET_USD, PAIRED_ATTEMPT_MAX_BUDGET_USD),
-        runId: request.runtimeRun?.id ?? `paired-${attemptId}`, taskId: `${request.pairId}:${request.arm}`,
+        runId, taskId: `${request.pairId}:${request.arm}`,
         env: { GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "remote.origin.pushurl", GIT_CONFIG_VALUE_0: "sealed-paired-attempt://push-refused" },
         ...(options.clockBoundMs === undefined ? {} : { clockBound: { boundMs: options.clockBoundMs } }),
         ...(request.signal === undefined ? {} : { signal: request.signal }),
-      });
+      }));
       request.signal?.throwIfAborted();
       const probe: SealedProbeInput = { repoDir: options.repoDir, dir, base, text: [result.text, ...result.blocks].join("\n") };
       const reading = options.probeIsolation?.(probe)

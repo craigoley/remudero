@@ -71,7 +71,7 @@ import {
 import { boardPlanOnlyFiling, freshPullRowRead, readPullRequestNamedTaskHold, type PlanOnlyFilingRead, type PullRowRead, type TaskDispatchHoldSources } from "./task-dispatch-hold.js";
 import { describeRatchetRows, judgeMergedRatchets, ratchetJudgeLedgerFields, ratchetUpdateRefusal, ratchetVerdictHolds, mainChangedPathsSteps, readMergedRatchetInputsSteps, writeOnlyBaselineLedgerFields, writeOnlyBaselineOnMergeSteps,
   type MergedRatchetInputs, type MergedRatchetJudgement, type RatchetUpdateWithheldEvidence, type WriteOnlyBaselineJudgement } from "./merged-ratchet-verdict.js";
-import { judgeMergedHead, mergedHeadLedgerFields, mergedHeadMoved, type MergedHeadJudgement, type MergedHeadPorts, type MergedHeadTarget } from "./merged-head-check.js";
+import { judgeMergedHead, mergedHeadLedgerFields, mergedHeadMoved, outranJudgement, type MergedHeadJudgement, type MergedHeadMove, type MergedHeadPorts, type MergedHeadTarget } from "./merged-head-check.js";
 import { judgeMergedRatchetsInWorker, judgeWriteOnlyBaselineInWorker, type RatchetWorkerOptions } from "./merged-ratchet-worker.js";
 import {
   closingReferenceGuardSteps,
@@ -721,8 +721,8 @@ export interface ArmDeps<A extends boolean = false> {
    *  asked when a main change to its own files is the only refresh cause. `wait` false may answer `running`. Absent, or any
    *  answer but `pass` and `running`: the branch is updated. */
   judgeMergedHead?: (prUrl: string, headSha: string, wait: boolean) => MaybeAsync<MergedHeadJudgement, A>;
-  /** W1-T17930 — why origin no longer holds the commits a pass was made from; undefined when it does. Read at the write. */
-  mergedHeadMoved?: (prUrl: string, judged: MergedHeadJudgement) => MaybeAsync<string | undefined, A>;
+  /** W1-T17930 — why a pass no longer counts at origin's tips; undefined when it does. Read at the write. */
+  mergedHeadMoved?: (prUrl: string, judged: MergedHeadJudgement) => MaybeAsync<MergedHeadMove | undefined, A>;
   /** W1-T5615 — OPTIONAL. Set only by W1-T5492's armed-idle fallback: GitHub already holds an arm,
    *  so the plan-PR hold is skipped and the direct path (which updates a behind plan PR) runs. */
   armStanding?: true;
@@ -1790,7 +1790,8 @@ function* ownFilesRefreshSteps(
   const refresh = { ...evidence, ...ownFilesEvidence(own, ownReadings?.prFiles), ...(baseline !== undefined ? { writeOnlyBaseline: baseline } : {}) };
   // A retry after a failed write carries its error: main moved, or the quota is spent, so the check is not asked again.
   const merged = context.error !== undefined || (evidence.planTouch !== undefined && evidence.planTouch !== "untouched") ? undefined
-    : yield* mergedHeadSteps(prUrl, deps, ownReadings, baseEvidence.priorHeadSha);
+    : yield* mergedHeadSteps(prUrl, deps, ownReadings, baseEvidence.priorHeadSha, () => mergedBeforeUpdateSteps(prUrl, deps, { ...baseEvidence, ...refresh, remedy: "direct-merge" }, context));
+  if (merged !== undefined && "outcome" in merged) return { proceed: false, result: merged };
   if (merged?.verdict === "pass") {
     deps.say(`automerge.merged_head_passed (W1-T17930): head ${merged.headSha} type-checks and passes ${merged.suites} suites merged with main ` +
       `${merged.mainSha}, which changed its files ${own.files.join(",")} — not updated: ${prUrl}`);
@@ -1811,11 +1812,15 @@ function* mergedHeadSteps(
   deps: DirectMergePreflightDeps,
   own: OwnFilesReadings | undefined,
   headSha: string | undefined,
-): Steps<MergedHeadJudgement | undefined> {
+  alreadyMerged: () => Steps<ArmAttemptResult | undefined>,
+): Steps<MergedHeadJudgement | ArmAttemptResult | undefined> {
   if (!deps.judgeMergedHead || !deps.mergedHeadMoved || headSha === undefined || own === undefined || own.error !== undefined || !onlyOwnFilesRefresh(own.prFiles, own.mainFiles)) return undefined;
   try {
     const sweep = deps.checksGreenReviewed === true;
     if (!sweep && (yield* step(() => deps.readChecksGreenReviewed?.(prUrl, headSha))) !== true) return undefined;
+    // W1-T18171: the pass's open list can be minutes old, and a check of a merged PR holds the one slot others wait for.
+    const landed = yield* alreadyMerged();
+    if (landed !== undefined) return landed;
     const judged = yield* step(() => deps.judgeMergedHead!(prUrl, headSha, !sweep));
     return judged.headSha === headSha ? judged : { ...judged, verdict: "cannot-run", reason: `the check judged head ${judged.headSha}, not ${headSha}` };
   } catch (e) {
@@ -2706,13 +2711,13 @@ export function mergeDirectRefusalIsCheckExpected(stderrText: string): boolean {
 }
 
 /** W1-T17930 — GitHub pins a merge to a head and never to a base, so main's tip is read again as the last step before the write. */
-function* mergedHeadMovedSteps(prUrl: string, deps: DirectMergePreflightDeps, judged: MergedHeadJudgement): Steps<string | undefined> {
-  if (!deps.mergedHeadMoved) return "main's tip cannot be read again before the merge";
+function* mergedHeadMovedSteps(prUrl: string, deps: DirectMergePreflightDeps, judged: MergedHeadJudgement): Steps<MergedHeadMove | undefined> {
+  if (!deps.mergedHeadMoved) return { reason: "main's tip cannot be read again before the merge", again: false };
   try {
     return yield* step(() => deps.mergedHeadMoved!(prUrl, judged));
   } catch (e) {
     // Reason: an unread main may have moved, so the pass no longer counts and the caller updates the branch.
-    return `main's tip was not read again: ${String((e as Error)?.message ?? e)}`;
+    return { reason: `main's tip was not read again: ${String((e as Error)?.message ?? e)}`, again: false };
   }
 }
 
@@ -2731,7 +2736,13 @@ function* mergeDirectAfterPreflightSteps(
     if (checked) {
       const moved = yield* mergedHeadMovedSteps(prUrl, deps, checked.judged);
       if (moved !== undefined) {
-        const late = yield* updateBehindBranchSteps(prUrl, deps, evidence ?? {}, { ...checked.refresh, mergedHead: { ...checked.judged, verdict: "cannot-run", reason: moved } }, {});
+        const outran = { ...checked.refresh, mergedHead: outranJudgement(checked.judged, moved) };
+        if (moved.again) {
+          deps.say(`automerge.direct_merge_preflight_refused (W1-T18112): ${moved.reason} — not updated, the check is asked again on a later pass: ${prUrl}`);
+          return { outcome: "direct-merge-preflight-refused",
+            directMergePreflight: { ...evidence, ...outran, reason: "merged_head_check_running", remedy: "retry-later" } };
+        }
+        const late = yield* updateBehindBranchSteps(prUrl, deps, evidence ?? {}, outran, {});
         return late.proceed ? { outcome: "direct-merge-preflight-refused" } : late.result;
       }
     }

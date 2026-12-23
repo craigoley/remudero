@@ -14,7 +14,7 @@ type Row = { step: string; skipped?: string[]; freed: Record<string, { entries?:
 // @ts-expect-error The executable .mjs module has no declarations.
 const relief = (await import("#scripts/disk-relief.mjs")) as {
   main: (opts: { env: NodeJS.ProcessEnv; argv: string[]; now?: number; read?: (at: string) => Disk; steps?: Step[] }) => Promise<number>;
-  relieve: (opts: { watched: string[]; steps: Step[]; read: (at: string) => Disk; device: (at: string) => number }) => Promise<Omit<Row, "step"> | undefined>;
+  relieve: (opts: { watched: string[]; steps: Step[]; unfinished?: string[]; read: (at: string) => Disk; device: (at: string) => number }) => Promise<Omit<Row, "step"> | undefined>;
   readDisk: (at: string) => Disk;
   takeLock: (file: string) => boolean;
   RETRY_IDLE_MS: number;
@@ -144,6 +144,52 @@ test("W1-T18033: a cleanup that ran out of time makes the next pass start withou
   assert.equal(ran, 2, "the second pass had time left, so the third waits");
 });
 
+test("W1-T18131: a cleanup goes on below the start mark until the disk has room", async (t) => {
+  const { root, base, env, rows } = bed(t);
+  const last = (): { unfinished: string[] } => JSON.parse(readFileSync(join(root, "state", "disk-relief-last.json"), "utf8")) as { unfinished: string[] };
+  let used = 79;
+  let frees = 3;
+  let ran = 0;
+  const steps: Step[] = [{ name: "store", at: [base], run: () => (ran++, (used -= frees), { bytes: frees * GIB }) }];
+  const read = (): Disk => ({ usedPct: used, freeBytes: (100 - used) * GIB });
+  let now = Date.now();
+  const pass = (): Promise<number> => relief.main({ env, argv: [], now: (now += 5 * 60_000), read, steps });
+
+  await pass();
+  assert.equal(ran, 0, "79% alone starts no cleanup");
+  used = 81;
+  await pass();
+  assert.deepEqual([used, last().unfinished.length > 0], [78, true]);
+  frees = 0;
+  await pass();
+  await pass();
+  assert.equal(ran, 2, "the second pass had nothing to remove, so the third waits its hour");
+  now += relief.RETRY_IDLE_MS;
+  frees = 4;
+  await pass();
+  assert.deepEqual([used, last().unfinished, rows().at(-1)!.relieved], [74, [], true]);
+  used = 79;
+  await pass();
+  assert.equal(ran, 3, "the cleanup is over, so the next one starts at 80% again");
+
+  used = 81;
+  frees = 3;
+  await pass();
+  used = 70; // something else made room
+  await pass();
+  used = 79;
+  await pass();
+  assert.deepEqual([ran, last().unfinished], [4, []]);
+});
+
+test("W1-T18131: only the disk that a cleanup left unfinished is taken on below the start mark", async (t) => {
+  const { dir, base } = bed(t);
+  const cleaned: string[] = [];
+  const step = (at: string): Step => ({ name: at, at: [at], run: () => void cleaned.push(at) });
+  const row = await relief.relieve({ watched: [dir, base], unfinished: [base], steps: [step(dir), step(base)], device: (at) => (at === base ? 2 : 1), read: () => ({ usedPct: 76, freeBytes: GIB }) });
+  assert.deepEqual([cleaned, row?.relieved], [[base], false]);
+});
+
 /** A Codex home with one 1970 thread, and a stand-in Docker that lists one container mounting it. */
 function codexHome(t: TestContext, dir: string, padding = 0) {
   const codex = join(dir, "codex");
@@ -250,7 +296,7 @@ test("W1-T17939: the used share is the one df prints", () => {
   assert.ok(freeBytes > 0);
 });
 
-test("W1-T17939: the heartbeat starts the cleanup beside itself on a short disk", { skip: process.platform !== "linux" }, (t) => {
+test("W1-T17939: the heartbeat starts the cleanup beside itself on a short disk and for an unfinished one", { skip: process.platform !== "linux" }, (t) => {
   const { dir, root, base, env } = bed(t);
   const bin = join(dir, "bin");
   // The beat's own pushes fail at once: this checks that the cleanup starts first and doesn't hold the beat's lock.
@@ -278,4 +324,18 @@ test("W1-T17939: the heartbeat starts the cleanup beside itself on a short disk"
   put(join(dir, "go"));
   for (let i = 0; i < 400 && !existsSync(done); i++) wait(25);
   assert.deepEqual(JSON.parse(readFileSync(done, "utf8")), { root, base, nice: "19" });
+
+  // W1-T18131: below the start mark, only what the last pass left unfinished starts it.
+  const last = join(root, "state", "disk-relief-last.json");
+  const startsAfter = (record: string): boolean => {
+    rmSync(done);
+    writeFileSync(last, record);
+    beat("101");
+    for (let i = 0; i < 80 && !existsSync(done); i++) wait(25);
+    const started = existsSync(done);
+    if (!started) writeFileSync(done, "");
+    return started;
+  };
+  assert.equal(startsAfter('{"at_ms":1,"unfinished":[]}'), false, "the last cleanup reached its goal");
+  assert.equal(startsAfter('{"at_ms":1,"unfinished":["/mnt/rmd"]}'), true, "the last cleanup didn't");
 });
