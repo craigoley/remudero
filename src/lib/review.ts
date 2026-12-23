@@ -3218,10 +3218,11 @@ async function spawnPreparedProofAsync(command: string, args: readonly string[],
   }
 }
 
-/** W1-T18129: a proof's turn for CPU counts from its review's admission, and its rows name the pull request. */
+/** W1-T18129: a proof's turn for CPU counts from its review's admission, and its rows name the pull request. W1-T18450: a
+ *  review no sweep admitted has none, so its proofs count from its start. */
 function reviewProofCpuPorts(): ProofCpuAdmissionPorts {
   const prUrl = reviewLanePr.getStore()?.prUrl;
-  return { turnAtMs: reviewLanePr.admittedAtMs(), log: (step, fields) => recordProofCpuWait(step, { ...fields, pr_url: prUrl ?? null }) };
+  return { turnAtMs: reviewLanePr.turnAtMs(), log: (step, fields) => recordProofCpuWait(step, { ...fields, pr_url: prUrl ?? null }) };
 }
 
 export const defaultAsyncProofSpawner: AsyncProofSpawner = asyncProofSpawnerWith(
@@ -8433,9 +8434,24 @@ export const reviewLanePr = new (class extends AsyncLocalStorage<{ prUrl?: strin
     const lane = this.getStore();
     return lane && reviewAdmittedAtMs.get(lane);
   }
+
+  /** W1-T18450: run `callback` as a review no sweep admitted, such as one started by hand, that began at `atMs`. Its
+   *  proofs take their turn for CPU from that time. It carries no admission, so nothing measures it against a ceiling. */
+  unadmitted<R>(atMs: number, callback: () => R): R {
+    const lane = { ...this.getStore() };
+    reviewTurnAtMs.set(lane, atMs);
+    return this.run(lane, callback);
+  }
+
+  /** When this review's turn for CPU counts from: its admission, else the time it began. */
+  turnAtMs(): number | undefined {
+    const lane = this.getStore();
+    return this.admittedAtMs() ?? (lane && reviewTurnAtMs.get(lane));
+  }
 })();
 const reviewAdmittedAtMs = new WeakMap<object, number>();
 const reviewStartedAtMs = new WeakMap<object, number>();
+const reviewTurnAtMs = new WeakMap<object, number>();
 
 /** A time in epoch ms, given as a number or as its decimal text; anything else is no time. */
 function epochMsOf(value: unknown): number | undefined {
@@ -8456,10 +8472,14 @@ export function reviewAdmissionEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
 /** Run `review` under the admission this process was handed, read once and deleted so no proof child inherits it. */
 export function underHandedReviewAdmission<R>(review: () => R, env: NodeJS.ProcessEnv = process.env): R {
   const handed = env[REVIEW_ADMITTED_AT_ENV], started = env[REVIEW_STARTED_AT_ENV];
-  if (handed === undefined) return review();
-  delete env[REVIEW_ADMITTED_AT_ENV];
-  delete env[REVIEW_STARTED_AT_ENV];
-  return reviewLanePr.admitted({ ...reviewLanePr.getStore() }, handed, review, started);
+  if (handed !== undefined) {
+    delete env[REVIEW_ADMITTED_AT_ENV];
+    delete env[REVIEW_STARTED_AT_ENV];
+  }
+  if (epochMsOf(handed) !== undefined) return reviewLanePr.admitted({ ...reviewLanePr.getStore() }, handed, review, started);
+  // W1-T18450: without an admission each proof of this review counted from its own arrival, so the review went back to the
+  // end of the line for CPU with every proof it had.
+  return reviewLanePr.turnAtMs() === undefined ? reviewLanePr.unadmitted(systemClock.now(), review) : review();
 }
 
 /** BACKSTOP (W1-T16175): the sweep's `pendingCeilingMinutes`, past which it reclaims a review that has not settled.
