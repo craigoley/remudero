@@ -1590,6 +1590,34 @@ const READY_DISTANCE_UNREADABLE = "ready PR distance is unreadable — held unti
 /** W1-T11510: a review-only pass cannot refresh, so a head the ordinary pass would refresh waits for it (W1-T7214). */
 const READY_REFRESH_HELD = "ready PR is due a refresh this review-only pass may not make — held for the ordinary pass's refresh, not armed";
 
+/** The reviewer posts its record moments after its status, so a missing record is read again after each of these waits. */
+const POSTED_PASS_RECORD_WAITS_MS = [5_000, 15_000, 40_000] as const;
+
+/** W1-T18328: the pull request a posted pass may merge, read fresh, or why there is none. Only a record the fleet trusts
+ *  counts ({@link readReviewEvidenceRecord}: its own reviewer's, or a repository administrator's success). */
+export async function readPostedPass(
+  headSha: string,
+  openPrs: readonly OpenPrView[],
+  reread: (pr: OpenPrView) => Promise<OpenPrView | undefined>,
+  readRecord: SweepDeps["readReviewEvidenceRecord"],
+  sleep: (ms: number) => Promise<unknown>,
+): Promise<OpenPrView | string> {
+  const listed = openPrs.find((pr) => pr.headSha === headSha);
+  if (listed === undefined) return "head_not_listed";
+  const fresh = await reread(listed);
+  if (fresh === undefined || fresh.headSha !== headSha) return "head_moved";
+  if (fresh.reviewState !== "success") return "review_not_passed";
+  if (fresh.isDraft === true || fresh.checksState !== "green") return "checks_not_green";
+  if (fresh.mergeState === "dirty") return "merge_conflict";
+  if (readRecord === undefined) return "record_reader_absent";
+  let rejection = "record_absent";
+  for (const waitMs of [0, ...POSTED_PASS_RECORD_WAITS_MS]) {
+    if (waitMs > 0) await sleep(waitMs);
+    if (await readRecord(fresh, undefined, (reason) => { rejection = reason; }) !== undefined) return fresh;
+  }
+  return `untrusted_record: ${rejection}`;
+}
+
 export function buildSweepLightHook(
   host: SweepCommandHost,
   owner: string,
@@ -1619,6 +1647,8 @@ export function buildSweepLightHook(
     pacer?: GhCallPacer;
     /** W1-T12357: the daemon's sweep tick bound; absent, the default policy's. */
     sweepWallClockBoundMs?: number;
+    /** W1-T18328 test seam: the wait between two reads of a posted pass's record. */
+    sleep?: (ms: number) => Promise<unknown>;
   } = {},
 ): (scope?: LightPassScope) => Promise<void> {
   const {
@@ -1761,6 +1791,12 @@ export function buildSweepLightHook(
       // The one head-contract refresh selection is read after the whole-snapshot refresh decisions below. W1-T17738: its
       // answer is used only for a blocked-fixable head, so only the batch of the other heads carries it and waits for it.
       type HeadContractRefresh = Awaited<ReturnType<typeof lightPassHeadContractRefresh>>;
+      const rereadPrAtAct = effects.rereadPrAtAct ?? buildRereadPrAtAct(owner, repo, ledgerPath, {
+        fetchAsync: readSweepPrAtAct,
+        views: { planFilingFileCache, onPlanFilingClassification: reportPlanFilingClassification, isMerged,
+          readMainPlan: resolvedReadMainPlan, ciGateSource, log },
+      });
+      const postedHead = scope?.postedHead;
       // `mergeHold`, when set, is the one reason a batch's ready heads stand down instead of arming.
       const runBatches = async (passPrs: OpenPrView[], mergeHold?: string, headContractRefresh: HeadContractRefresh = {}) => {
         const requeueOnlyPrs = reviewOnly ? [] : passPrs.filter((pr) => blockedFixableIsRequeueOnly(pr));
@@ -1772,8 +1808,10 @@ export function buildSweepLightHook(
         // W1-T528: branch updates belong to the whole-snapshot selection, never this per-PR fan-out.
         const passes: Array<Promise<unknown>> = [runSweepLightPass(restPrs, {
           ...common,
+          // A posted pass only merges: the walk resolves an owned conflict before it asks `actionable`, and that pushes a head.
+          ...(postedHead === undefined ? {} : { regenerateConflict: undefined }),
           restartAdmission: scope?.admit,
-          actionable: (d) => (mergeHold === undefined || d !== "mergeable") &&
+          actionable: (d) => (mergeHold === undefined || d !== "mergeable") && (postedHead === undefined || d === "mergeable") &&
             lightPassActionable(d, fixRungAllowed, false, armAdmitted, fixAdmitted),
           ...scopeDeps,
           ...(scope?.observeRepairTurn ? { observeRepairTurn: scope.observeRepairTurn } : {}),
@@ -1792,11 +1830,7 @@ export function buildSweepLightHook(
             return Object.assign(views.filter((pr) => owned.has(pr.prNumber) || !snapshot.has(pr.prNumber)),
               { listReadStartedAtMs: readStartedAtMs });
           },
-          rereadPrAtAct: effects.rereadPrAtAct ?? buildRereadPrAtAct(owner, repo, ledgerPath, {
-            fetchAsync: readSweepPrAtAct,
-            views: { planFilingFileCache, onPlanFilingClassification: reportPlanFilingClassification, isMerged,
-              readMainPlan: resolvedReadMainPlan, ciGateSource, log },
-          }),
+          rereadPrAtAct,
           judgeHandedOffHead: handedOffHeadRiskJudge(owner, repo, config, judgePlan, ledgerPath, runId, log),
           planContextDigestFor: riskJudgePlanContextDigestFor(judgePlan),
           fixTaskContextFor: fixTaskContextDigestFor(context, activePlan),
@@ -1813,6 +1847,13 @@ export function buildSweepLightHook(
         }, policy));
         await Promise.all(passes);
       };
+      if (postedHead !== undefined) {
+        const passed = await timing.run(() => readPostedPass(postedHead, openPrs, rereadPrAtAct, effects.readReviewEvidenceRecord,
+          io.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)))));
+        if (typeof passed === "string") log("daemon.sweep_light.held", { phase: "posted-pass", head_sha: postedHead, reason: passed });
+        else await timing.run(() => runBatches([passed]));
+        return;
+      }
       const readyNumbers = new Set(readyPrs.map((pr) => pr.prNumber));
       const ordinaryPrs = openPrs.filter((pr) => !readyNumbers.has(pr.prNumber));
       // Publish ordinary eligibility now. The action batch follows the whole-snapshot refresh

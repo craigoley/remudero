@@ -9,7 +9,7 @@ import { citeAaReceipt, paidArmPauseReasons, parsePaidPilotRequest, PAID_PILOT_C
 import { systemClock, type Clock } from "./clock.js";
 import { loadConfig } from "./config.js";
 import { readCodexModelCatalog } from "./model-availability.js";
-import { loadMounts, mountsPath, type CapabilityLadder } from "./mounts.js";
+import { loadMountsForConfigRoot, type CapabilityLadder } from "./mounts.js";
 import { balancedTrialControl } from "./worker-provider.js";
 import { CODEX_BALANCED_ASSIGNMENT_METHOD as ASSIGNMENT_METHOD, CODEX_BALANCED_TRIAL_VERSION as VERSION,
   CODEX_BALANCED_TREATMENT_MODEL as TERRA, hashCodexBalancedTrial as hash } from "./routing-experiments.js";
@@ -122,7 +122,7 @@ function registeredAa(stateDir: string, manifest: AaTrialManifest) {
 
 // One effort per calibration preserves the existing A/A invariant: both labels run one identical stack.
 export async function registerCodexBalancedTrial(input: CodexBalancedTrialInput): Promise<CodexBalancedTrialResult> {
-  const parsed = parseRequest(input.request, input.readCapabilities ?? (() => loadMounts(mountsPath(loadConfig().root)).capabilities));
+  const parsed = parseRequest(input.request, input.readCapabilities ?? (() => loadMountsForConfigRoot(loadConfig().root).capabilities));
   if (!parsed.ok) return parsed;
   const { request, manifest, control } = parsed;
   const clock = input.clock ?? systemClock;
