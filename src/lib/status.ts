@@ -320,6 +320,8 @@ export interface StatusProjection {
   needsHuman?: true;
   /** An independent-failure block, derived from `dispatch.blocked_independent` and cleared by a later dispatch. */
   independentFailureBlocked?: true;
+  /** When the clock alone may lift that block; absent once only new evidence can. */
+  independentFailureRetryAtMs?: number;
   categorizedRefusalRejoin?: CategorizedRefusalRejoin;
   /** W1-T7533: a `failed`/`no_pr` latch released because its evidence changed and its back-off elapsed. */
   independentBlockRelease?: IndependentBlockRelease;
@@ -3661,7 +3663,8 @@ export function independentFailureLatch(
   nowMs?: number,
   categorizedRefusalRunId?: string,
   currentContractRevision?: string | (() => string),
-): { blocked: boolean; release?: IndependentBlockRelease } {
+): { blocked: boolean; release?: IndependentBlockRelease; retryAtMs?: number } {
+  let retryAtMs: number | undefined;
   let last: "run" | "blocked" | "admission_refused" | "inflight_deferral" | "credit_refused" | undefined;
   // W1-T4597: the stage each run's verdict named, the current streak of consecutive environmental
   // blocks, and when the latest one landed.
@@ -3669,7 +3672,17 @@ export function independentFailureLatch(
   const environmentalRuns = new Set<string>();
   let environmentalBlockMs: number | undefined;
   let environmentalBlockHost: string | undefined;
-  let harnessRefusal = false;
+  // W1-T17841: the run whose refusal still blocks. A later run that ends another way clears it, and so does
+  // the start of a run that the released latch allowed. A re-offer's start alone does not: it is spent, not judged.
+  let harnessRefusalRun: string | undefined;
+  const startedSinceRefusal = new Set<string>();
+  const refusedBy = (runId: string): void => {
+    harnessRefusalRun = runId;
+    startedSinceRefusal.clear();
+  };
+  const endedAnotherWay = (runId: unknown): void => {
+    if (typeof runId === "string" && startedSinceRefusal.has(runId)) harnessRefusalRun = undefined;
+  };
   let retryPending = false;
   let retrySpent = false;
   const harnessRefusalRuns = new Set<string>();
@@ -3708,21 +3721,37 @@ export function independentFailureLatch(
     if (line.step === "run.start") {
       if (retryPending) retrySpent = true;
       retryPending = false;
+      if (harnessRefusalRun !== undefined && releasedRuns.has(harnessRefusalRun)) harnessRefusalRun = undefined;
+      if (typeof line.run_id === "string") startedSinceRefusal.add(line.run_id);
       last = "run";
     } else if (line.step === "implement.harness_commit_refused") {
       harnessRefusalRuns.add(typeof line.run_id === "string" ? line.run_id : "");
     } else if (line.step === "verdict" && line.verdict === "no_pr" && line.terminal_class === "harness_commit_refused") {
-      harnessRefusal = true;
+      refusedBy(typeof line.run_id === "string" ? line.run_id : "");
       if (typeof line.run_id === "string") harnessRefusalRuns.add(line.run_id);
       last = "blocked";
+      // A daemon that stops before it writes the block row leaves this verdict as the only record, so it latches too.
+      const refusedMs = typeof line.ts === "string" ? Date.parse(line.ts) : Number.NaN;
+      if (typeof line.run_id === "string" && typeof line.ts === "string" && Number.isFinite(refusedMs)) {
+        if (!runLatched) failureStreak += 1;
+        runLatched = true;
+        failureLatch = { runId: line.run_id, ts: line.ts, ms: refusedMs, verdict: line.verdict };
+      }
+    } else if (line.step === "verdict") {
+      // A run can recover from a refused commit: the harness asks for the missing subject and commits. A run that ends as
+      // refused says so in its verdict (above), so any other verdict means the refusal inside that run did not stand.
+      if (typeof line.run_id === "string" && startedSinceRefusal.has(line.run_id)) harnessRefusalRuns.delete(line.run_id);
+      endedAnotherWay(line.run_id);
     } else if (line.step === "dispatch.blocked_independent") {
       const runId = typeof line.run_id === "string" ? line.run_id : "";
       const exactHarnessRefusal =
         line.verdict === "no_pr" &&
         (line.terminal_class === "harness_commit_refused" || harnessRefusalRuns.has(runId));
       if (exactHarnessRefusal) {
-        harnessRefusal = true;
+        refusedBy(runId);
         if (runId) harnessRefusalRuns.add(runId);
+      } else {
+        endedAnotherWay(runId);
       }
       last =
         line.verdict === "blocked_illformed"
@@ -3790,17 +3819,18 @@ export function independentFailureLatch(
       if (merge) {
         return { blocked: false, release: { ...served, evidence: "main_moved", mergedTaskId: merge.taskId, mergedAt: merge.ts } };
       }
-    }
+    } else retryAtMs = failureLatch.ms + backoffMs;
   }
-  if (harnessRefusal) return { blocked: true };
+  if (harnessRefusalRun !== undefined) return { blocked: true, ...(retryAtMs !== undefined ? { retryAtMs } : {}) };
   if (last === "blocked" && environmentalBlockMs !== undefined) {
     const now = nowMs ?? (index?.rows === lines ? index.latestTsMs : latestLedgerTsMs(lines)) ?? environmentalBlockMs;
     const past = environmentalRuns.size - MAX_ENVIRONMENTAL_REOFFERS;
     if (past > 0
       ? now - environmentalBlockMs >= ENVIRONMENTAL_BLOCK_COOLDOWN_MS * 2 ** past
       : environmentChangedSince(lines, environmentalBlockMs, environmentalBlockHost, now, index)) return { blocked: false };
+    retryAtMs = environmentalBlockMs + ENVIRONMENTAL_BLOCK_COOLDOWN_MS * 2 ** Math.max(0, past);
   }
-  return { blocked: last === "blocked" };
+  return { blocked: last === "blocked", ...(retryAtMs !== undefined ? { retryAtMs } : {}) };
 }
 
 /** JOIN LIVE STATE, DO NOT PATCH THE HISTORY SCAN (W1-T182). Returns `undefined` ONLY when the issue is
@@ -3874,6 +3904,7 @@ export function deriveStatus(task: Task, deps: DeriveDeps): StatusProjection {
     else {
       projection.status = "blocked";
       projection.independentFailureBlocked = true;
+      if (latch.retryAtMs !== undefined) projection.independentFailureRetryAtMs = latch.retryAtMs;
     }
   }
 
@@ -4468,6 +4499,11 @@ export function projectPlan(
     openForSiblings = allOpen ?? undefined;
   }
   const byId = new Map<string, StatusProjection>();
+  // W1-T17686: the open-sibling check asks every open PR's changed files for every task, so one pass asked
+  // tasks x open PRs times (169,280 calls for 2,800 tasks and 40 open PRs, each a cross-thread round trip in
+  // the board worker). The answer is a property of the PR, not the task: held per url for this pass, as
+  // deriveStatus's changedFilesByPr is, and asked again by the next pass.
+  const passChangedFiles = siblingChangedFilesOf(effectiveDeps.github);
   const creditedMergedPhase: ProjectPlanPhase = { ms: 0, records: 0 };
   const openPhase: ProjectPlanPhase = { ms: 0, records: 0 };
   for (const task of plan.tasks) {
@@ -4484,7 +4520,7 @@ export function projectPlan(
     // W1-T2397: computed HERE rather than inside `deriveStatus` so it can never be mistaken for a precedence
     // input — attached after the projection is decided, and read only by a log.
     if (!p.merged && p.prState !== "OPEN") {
-      const sib = openSiblingBuild(task.id, task.files, openForSiblings, effectiveDeps.github.changedFiles?.bind(effectiveDeps.github));
+      const sib = openSiblingBuild(task.id, task.files, openForSiblings, passChangedFiles);
       if (sib) p.openSiblingBuild = sib;
     }
     effectiveDeps.afterProjectTask?.(task, p);
@@ -4708,11 +4744,18 @@ function firstLine(msg: string | undefined): string {
   return line.trim().slice(0, 160);
 }
 
-export function ghRequiredStatusCheckContexts(owner: string, repo: string, branch = "main"): string[] | undefined {
-  // W1-T2399: a THIN WRAPPER over the classified read above, so every pre-existing caller keeps the exact
-  // `string[] | undefined` contract. `none` and `unreadable` both answer `undefined` here — precisely the
+/** The required-context names for a caller that only needs the list. It reads through the same async reader as the
+ *  sweep, so a branch protected only by a ruleset names its checks here too. */
+export async function ghRequiredStatusCheckContexts(
+  owner: string,
+  repo: string,
+  branch = "main",
+  readText?: (args: string[]) => Promise<string>,
+): Promise<string[] | undefined> {
+  // W1-T2399: a THIN WRAPPER over the classified read, so every pre-existing caller keeps the
+  // `string[] | undefined` answer. `none` and `unreadable` both answer `undefined` here — precisely the
   // collapse the classified form avoids, so a caller needing them apart calls that directly.
-  const read = readRequiredStatusCheckContexts(owner, repo, branch);
+  const read = await readRequiredStatusCheckContextsAsync(owner, repo, branch, readText);
   return read.kind === "contexts" ? read.contexts : undefined;
 }
 
@@ -6341,6 +6384,16 @@ export interface OpenSiblingBuild {
   headRefName?: string;
   /** The declared paths this open PR touches — the discriminator, not the prose. */
   overlappingPaths: string[];
+}
+
+/** W1-T17686: one projection's `changedFiles`, asked once per PR url; undefined when the gateway has none. */
+export function siblingChangedFilesOf(github: Pick<GitHub, "changedFiles">): ((prUrl: string) => string[] | undefined) | undefined {
+  if (!github.changedFiles) return undefined;
+  const held = new Map<string, string[] | undefined>();
+  return (prUrl) => {
+    if (!held.has(prUrl)) held.set(prUrl, github.changedFiles?.(prUrl));
+    return held.get(prUrl);
+  };
 }
 
 /**

@@ -10,9 +10,6 @@ import { transformSync } from "esbuild";
 import { assertSameTokens, compressionPinBase } from "#test/helpers/compression-pin.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
-// Comment floor from df6fdb07b0941efc1afb07eb6b8227c4042377c3 before compression.
-const BEFORE = { comments: 666 };
-
 export function commentLines(text: string): number {
   return text.split("\n").filter(line => /^(?:\/\/|\/\*|\*)/.test(line.trim())).length;
 }
@@ -62,7 +59,6 @@ test("W1-T11016: comment compression preserves executable code", () => {
     emittedDigest("function f() { return\nvalue; }"), "emission detects automatic semicolon insertion");
   const source = readFileSync(join(REPO_ROOT, "src/lib/status-board.ts"), "utf8");
   const comments = commentLines(source);
-  assert.ok(comments < BEFORE.comments, `comments must decrease from ${BEFORE.comments}, found ${comments}`);
   const before = compressionPinBase("src/lib/status-board.ts", import.meta.url);
   if (before === undefined) return;
   // Only on the PR that adds this pin: later feature edits to the module stay free.

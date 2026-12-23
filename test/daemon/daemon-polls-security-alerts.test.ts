@@ -114,6 +114,32 @@ test("W1-T14551: an idle tick inside the interval reads nothing, and a restart k
   assert.equal(failed.polls.length, 1);
 });
 
+test("W1-T17910: a product daemon reads the alerts before it parks, and a poll that is minutes old counts", async (t) => {
+  for (const [lastPollMinutes, reads] of [[60, 1], [5, 0]] as const) {
+    const f = fixture(t);
+    let polls = 0;
+    let sleeps = 0;
+    const steps: string[] = [];
+    const s = await runDaemon(f.plan, {
+      ...hostIndependentDaemonDeps(),
+      refreshMerged: () => () => false,
+      isCreditIndeterminate: () => false,
+      confirmedOpenPrCount: () => 0,
+      idleStarvedSupervised: true,
+      checkStop: () => (sleeps >= 3 ? "never parked" : undefined),
+      log: (step) => { steps.push(step); },
+      runOne: async () => { throw new Error("nothing is runnable"); },
+      sleep: async () => { sleeps++; },
+      inboxResponder: f.inboxResponder,
+      readLedgerLines: () => [polled(hoursAgo(lastPollMinutes / 60))],
+      alertPoll: async () => { polls++; throw new Error("alerts are off"); },
+    } as DaemonDeps, { laneCount: 1 });
+    assert.equal(s.stopReason, "idle_starved", "an unreadable alert list does not hold the daemon up");
+    assert.equal(polls, reads, `last poll ${lastPollMinutes} minutes ago`);
+    if (reads) assert.ok(steps.indexOf("ops.alert_poll") < steps.indexOf("daemon.idle_starved.enter"));
+  }
+});
+
 test("W1-T14551: one attempt holds the interval, even when the poll throws", async (t) => {
   const f = fixture(t);
   let attempts = 0;

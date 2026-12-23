@@ -12,7 +12,7 @@ import { resolveRepoLayout } from "./repo-layout.js";
 import { buildStandingBrief, type StandingBrief } from "./standing-briefs.js";
 import { EXTERNAL_SOURCE_CLASSES, type ExternalSourceClass } from "./untrusted-envelope.js";
 import { LoopBoundedChildTimeout } from "./loop-bounded-child.js";
-import { hostWorktreeGitAsync } from "./worktree-git.js";
+import { HOST_GIT_MAX_BUFFER, hostWorktreeGitAsync } from "./worktree-git.js";
 import { systemClock } from "./clock.js";
 
 /**
@@ -749,6 +749,7 @@ export type GitBlobReader = (repoDir: string, rev: string, path: string) => Buff
 function defaultGitBlobReader(repoDir: string, rev: string, path: string): Buffer {
   const output = execFileSync("git", ["-C", repoDir, "cat-file", "blob", `${rev}:${path}`], {
     encoding: "buffer",
+    maxBuffer: HOST_GIT_MAX_BUFFER,
     stdio: ["ignore", "pipe", "pipe"],
   });
   return Buffer.isBuffer(output) ? output : Buffer.from(output);

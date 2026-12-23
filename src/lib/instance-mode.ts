@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
 import { join, posix } from "node:path";
+import { fileURLToPath } from "node:url";
 import type { SelectedModeSettings } from "./config-schema.js";
 export type { SelectedModeSettings } from "./config-schema.js";
 
@@ -15,14 +16,19 @@ import { parseOverlayHome } from "./overlay-home.js";
 export function instanceMode(ownerRepo: string, registryText: string | undefined): "shadow" | "live" {
   const selected = runtimeInstanceRegistryMode(ownerRepo);
   if (selected !== undefined) return selected;
-  if (registryText === undefined) return "live";
+  return declaredInstanceMode(ownerRepo, registryText) ?? "live";
+}
+
+/** The mode a registry text declares for a repository. `undefined`: no text, no row, or invalid text. */
+function declaredInstanceMode(ownerRepo: string, registryText: string | undefined): "shadow" | "live" | undefined {
+  if (registryText === undefined) return undefined;
   try {
     const registry = parseInstanceRegistry(registryText);
     const match = registry.instances.find((instance) => instance.repo.toLowerCase() === ownerRepo.toLowerCase());
-    return match?.mode ?? "live";
+    return match === undefined ? undefined : match.mode ?? "live";
   } catch {
-    // Invalid text grants no shadow declaration. Preserve the documented absent-mode live policy.
-    return "live";
+    // Reason: invalid text declares nothing. The caller keeps the documented live policy, and the arm records it.
+    return undefined;
   }
 }
 
@@ -58,6 +64,26 @@ export function readInstanceRegistryText(repoRoot: string, io: OverlayPointerIO 
     if (overlayRegistryDeclared(repoRoot, io)) throw new InstanceRegistryRuntimeError("overlay_registry_unreadable");
     return undefined;
   }
+}
+
+/** The tree this code runs from, from src/lib and a dist/child-entries bundle alike (run-child.ts's OWN_TREE). */
+const OWN_TREE = fileURLToPath(new URL("../../", import.meta.url));
+
+/**
+ * W1-T18118: the mode of a repository for the core that is running, whatever `--repo-root` or the working folder names.
+ * A selected registry decides alone. Else the first tree whose registry has a row for the repository decides: this
+ * code's own tree, then `fallbackRoots` in order. A product's checkout is never asked, because it has no registry, and
+ * one it added itself must not set its own mode. `undefined`: nothing declares the repository.
+ */
+export function runningInstanceMode(
+  ownerRepo: string, fallbackRoots: readonly string[], ownTree: string = OWN_TREE,
+): "shadow" | "live" | undefined {
+  if (runtimeInstanceRegistryText() !== undefined) return instanceMode(ownerRepo, undefined);
+  for (const root of [ownTree, ...fallbackRoots]) {
+    const mode = declaredInstanceMode(ownerRepo, readInstanceRegistryText(root));
+    if (mode !== undefined) return mode;
+  }
+  return undefined;
 }
 
 export interface SelectedModeInput extends RegistrySelectionInput { instanceName?: string }

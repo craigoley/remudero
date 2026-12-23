@@ -106,7 +106,7 @@ async function busyDaemon(changes: ReturnType<typeof sourceCommits>, opts: Daemo
           if (step === "daemon.freshness_decision" && extra.action === "restart") setTimeout(release, 5);
         },
       }, opts),
-      new Promise<"timed-out">((resolve) => setTimeout(() => resolve("timed-out"), 5_000)),
+      new Promise<"timed-out">((resolve) => setTimeout(() => resolve("timed-out"), 5_000).unref()),
     ]);
     assert.notEqual(summary, "timed-out");
   } finally {

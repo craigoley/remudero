@@ -25,6 +25,9 @@ import { withLiveWritesAllowed } from "../src/lib/live-write-guard.js";
 import { setImmediate as flushLanding } from "node:timers/promises";
 import { reviewLaneCancellation } from "#src/lib/review.js";
 import * as sweep from "#src/lib/sweep.js";
+import { REVIEW_CODE_SHA_AT_LOAD, reviewerCodeFreshnessAtHarness } from "#src/cli/commands/review.js";
+import { buildSweepEffects as buildSweepEffectsFromModule } from "#src/cli/commands/sweep.js";
+import type { ReviewerCodeFreshnessOptions } from "#src/lib/self-sync.js";
 import type { LandingReviewRequest } from "#src/lib/feedback-landing.js";
 import { originWithClone } from "#test/helpers/git-repo.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
@@ -1378,12 +1381,11 @@ test("a landing-PR review does not make the next light pass review-only", async 
 
 // ── W1-T17088: the review request daemonCommand hands its landing sweep, on code at main and on code behind it. The checkout,
 // its origin and the freshness read are real. A review on code behind main ran to its end and was then refused at publication.
+// W1-T17931: the daemon loads the commit its checkout stands on at start. A checkout that moves later changes no loaded code.
 const BEHIND_PR_URL = "https://github.com/craigoley/remudero/pull/22173";
 
-async function landingRequestOfDaemon(t: import("node:test").TestContext, behind: boolean) {
-  type DaemonSeams = NonNullable<Parameters<typeof daemonCommand>[1]>;
-  const base = ownedFixtureDir(t, "landing-review-behind").dir;
-  const { clone } = originWithClone(join(base, "checkout"));
+function daemonStartsOn(t: import("node:test").TestContext, behind: boolean) {
+  const { clone } = originWithClone(join(ownedFixtureDir(t, "landing-review-checkout").dir, "checkout"));
   const advance = (version: string): void => {
     writeFileSync(join(clone.dir, "package.json"), JSON.stringify({ name: "fixture", version }) + "\n");
     clone.git("add", "package.json");
@@ -1395,6 +1397,12 @@ async function landingRequestOfDaemon(t: import("node:test").TestContext, behind
     advance("2.0.0"); // package.json: a path a computed verdict depends on
     clone.git("reset", "--quiet", "--hard", "HEAD~1");
   }
+  return clone;
+}
+
+async function landingRequestOfDaemon(t: import("node:test").TestContext, behind: boolean, clone = daemonStartsOn(t, behind)) {
+  type DaemonSeams = NonNullable<Parameters<typeof daemonCommand>[1]>;
+  const base = ownedFixtureDir(t, "landing-review-behind").dir;
   const home = join(base, "home");
   const root = join(base, "root");
   mkdirSync(join(home, ".config", "remudero"), { recursive: true });
@@ -1405,6 +1413,7 @@ async function landingRequestOfDaemon(t: import("node:test").TestContext, behind
   let request: LandingReviewRequest | undefined;
   const seams: DaemonSeams = {
     repoRoot: clone.dir,
+    loadedCodeSha: clone.git("rev-parse", "HEAD").trim(),
     reviewCommand: async (prArg: string, rest: string[], deps: { reviewStartFreshness?: { status: string }; executionMode?: string }) => {
       inProcess.push({ prArg, rest, start: deps.reviewStartFreshness?.status, mode: deps.executionMode });
       return 0;
@@ -1454,7 +1463,10 @@ test("W1-T17088 criterion 2: a pull request left to the sweep is reviewed in the
   assert.equal(inProcess.length, 0, "control: the first request was left to the sweep");
   clone.git("merge", "--quiet", "--ff-only", "origin/main");
   await ask();
-  assert.deepEqual(inProcess.map((review) => [review.prArg, review.start]), [["22173", "fresh"]]);
+  assert.equal(inProcess.length, 0, "W1-T17931: the checkout moved to main, and the code this daemon loaded did not");
+  const restarted = await landingRequestOfDaemon(t, false, clone);
+  await restarted.ask();
+  assert.deepEqual(restarted.inProcess.map((review) => [review.prArg, review.start]), [["22173", "fresh"]]);
 });
 
 test("W1-T17088 criterion 3: a landing review requested on current code still runs in the daemon, with its start reading", { timeout: 60_000 }, async (t) => {
@@ -1462,4 +1474,38 @@ test("W1-T17088 criterion 3: a landing review requested on current code still ru
   await ask();
   assert.deepEqual(inProcess, [{ prArg: "22173", rest: ["--repo", "craigoley/remudero"], start: "fresh", mode: "deterministic" }]);
   assert.deepEqual(rows(), [], "nothing is left to the sweep and nothing failed");
+});
+
+test("W1-T17931: all three review callers pass the loaded sha", { timeout: 60_000 }, async (t) => {
+  assert.match(REVIEW_CODE_SHA_AT_LOAD ?? "", /^[0-9a-f]{40}/, "control: this process read the sha it loaded");
+  const judged: unknown[] = [];
+  const reads: Pick<ReviewerCodeFreshnessOptions, "checkServiceFreshnessAsync"> = {
+    checkServiceFreshnessAsync: async (_dir, _env, deps) => { judged.push(deps?.loadedCodeSha); return { status: "degraded", reason: "probe" }; },
+  };
+  // 1. The review command's own default reading.
+  await reviewerCodeFreshnessAtHarness(reads);
+  assert.deepEqual(judged, [REVIEW_CODE_SHA_AT_LOAD]);
+
+  // 2. The reading the sweep hands its review gate. The gate is captured, so no review starts.
+  let gateRead: (() => unknown) | undefined;
+  const host = new Proxy({
+    buildReviewerCodeFreshnessGate: (read: () => unknown) => { gateRead = read; return { call: async () => 0, staleThisPass: () => undefined }; },
+    realDeps: () => ({ reviewWorktree: { addWorktree: () => assert.fail("no review worktree requested") } }),
+  } as Record<string, unknown>, { get: (known, name) => known[String(name)] ?? (() => () => undefined) });
+  const root = ownedFixtureDir(t, "loaded-code-sweep").dir;
+  buildSweepEffectsFromModule(host as unknown as Parameters<typeof buildSweepEffectsFromModule>[0], {
+    owner: "acme", repo: "fixture", localRepoName: "fixture", config: { root } as never, ledgerPath: join(root, "ledger.ndjson"),
+    runId: "W1-T17931", plan: { tasks: [], byId: new Map() } as never, log: () => undefined, instanceRegistryTextImpl: () => undefined,
+    reviewerCodeFreshnessReads: reads,
+  });
+  assert.ok(gateRead, "the sweep built its review gate");
+  await gateRead();
+  assert.deepEqual(judged, [REVIEW_CODE_SHA_AT_LOAD, REVIEW_CODE_SHA_AT_LOAD]);
+
+  // 3. The daemon's landing review: old code stays old after its checkout moved to main.
+  const { clone, inProcess, rows, ask } = await landingRequestOfDaemon(t, true);
+  const loaded = clone.git("rev-parse", "HEAD").trim();
+  clone.git("merge", "--quiet", "--ff-only", "origin/main");
+  await ask();
+  assert.deepEqual([inProcess, rows().map((row) => row.code_sha)], [[], [loaded]]);
 });

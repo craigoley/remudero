@@ -1500,6 +1500,8 @@ export interface DetachedWorkChildHost {
     reviewAttemptId: string | undefined;
     planLane?: boolean;
     admittedAtMs?: number;
+    /** W1-T18278: the reading this review was chosen from showed no pass on the head. */
+    noPassWhenChosen?: boolean;
     beforeLaunch?: SpawnRunChildInput["beforeLaunch"];
   }) => Promise<{ runId: string; pid?: number; reservationId?: string; settled: Promise<unknown>; readPhase?: () => string | undefined; acknowledge?: (outcome: PromiseSettledResult<never>) => void } | undefined>;
   /** Starts a fix child, refuses abandoned admission, or returns `undefined` when it stays in process. */
@@ -1525,7 +1527,7 @@ export type DetachedWorkMode = "off" | "shadow" | "on";
 /** The review a detached child runs: `rmd review`'s options, `onPhase` included so its posted phase reaches status.json. */
 export type DetachedReviewCommand = (prArg: string, rest: string[], opts: {
   executionMode: "semantic"; planOnlyFiling?: boolean; reviewAttemptId?: string; onPhase?: (phase: string) => void;
-  excludeProviders?: readonly WorkerProviderId[];
+  excludeProviders?: readonly WorkerProviderId[]; noPassWhenChosen?: boolean;
 }) => Promise<number>;
 
 /**
@@ -1563,6 +1565,7 @@ export type FreshTreeReview = (
   onFailure?: (failure: string) => void,
   onEntry?: (entry: FreshTreeEntry) => void,
   onExit?: (exit: FreshTreeExit) => void,
+  onPhase?: (phase: string) => void,
 ) => Promise<number | undefined>;
 
 export type ReviewerCodeStartGate<D> = {
@@ -1604,6 +1607,8 @@ export function reviewerCodeStartGate<D extends object>(
   next: (prArg: string, rest: string[], deps: D & { reviewStartFreshness?: ReviewerCodeFreshness }) => Promise<number>,
   childFlags: (deps: D) => string[],
   reviewFromFreshTree?: FreshTreeReview,
+  /** W1-T17843: the caller's phase observer, so a review in a fresh tree reports to it as one in this process does. */
+  phaseObserver: (deps: D) => ((phase: string) => void) | undefined = () => undefined,
 ): ReviewerCodeStartGate<D> {
   let firstStale: { oldSha: string; newSha: string } | undefined;
   const fromFreshTree: ReviewerCodeStartGate<D>["fromFreshTree"] = async (prArg, rest, reviewDeps, freshness) => {
@@ -1623,7 +1628,7 @@ export function reviewerCodeStartGate<D extends object>(
         let failure: string | undefined;
         let entry: FreshTreeEntry = { kind: "unknown", reason: "launcher-did-not-report" };
         let exit: FreshTreeExit = { cause: "not-reported" };
-        const code = await reviewFromFreshTree(prArg, childArgs, read, (why) => { failure = why; }, (choice) => { entry = choice; }, (ended) => { exit = ended; });
+        const code = await reviewFromFreshTree(prArg, childArgs, read, (why) => { failure = why; }, (choice) => { entry = choice; }, (ended) => { exit = ended; }, phaseObserver(reviewDeps));
         return { code, failure, entry, exit, stale: staleFields(read) };
       };
       let ran = await attempt(freshness);
@@ -1687,6 +1692,7 @@ export async function runDetachedReview(work: DetachedWorkSpec, ctx: { runId: st
       ...(typeof inputs.planOnlyFiling === "boolean" ? { planOnlyFiling: inputs.planOnlyFiling } : {}),
       ...(typeof inputs.reviewAttemptId === "string" ? { reviewAttemptId: inputs.reviewAttemptId } : {}),
       ...(excludeProviders?.length ? { excludeProviders } : {}),
+      ...(inputs.noPassWhenChosen === true ? { noPassWhenChosen: true } : {}),
       ...(ctx.onPhase === undefined ? {} : { onPhase: ctx.onPhase }),
     }));
   if (code !== 0) {
@@ -1976,7 +1982,7 @@ export function createDetachedWorkHost(input: DetachedWorkHostInput): DetachedWo
   return {
     hosts: HOSTED_DETACHED_WORK_KINDS,
     mode,
-    async spawnReview({ pr, reviewKey, reviewAttemptId, planLane, admittedAtMs = reviewLanePr.admittedAtMs(), beforeLaunch }) {
+    async spawnReview({ pr, reviewKey, reviewAttemptId, planLane, admittedAtMs = reviewLanePr.admittedAtMs(), noPassWhenChosen, beforeLaunch }) {
       // W1-T11162: a plan-only filing is lint and grep proofs, so it never pays for a run child's start.
       if (pr.isPlanFiling === true) {
         log("review.placement", { pr_number: pr.prNumber, head_sha: pr.headSha, placement: "in-process", reason: "plan-only-filing" });
@@ -1990,6 +1996,7 @@ export function createDetachedWorkHost(input: DetachedWorkHostInput): DetachedWo
         inputs: { repo: input.repo, ...(reviewAttemptId !== undefined ? { reviewAttemptId } : {}),
           ...(admittedAtMs === undefined ? {} : { admittedAtMs }),
           ...(planLane === undefined ? {} : { planLane }),
+          ...(noPassWhenChosen === true ? { noPassWhenChosen } : {}),
           ...(typeof pr.isPlanFiling === "boolean" ? { planOnlyFiling: pr.isPlanFiling } : {}),
           ...(pr.excludeProviders?.length ? { excludeProviders: [...pr.excludeProviders] } : {}) },
       };

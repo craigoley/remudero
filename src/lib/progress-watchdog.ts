@@ -15,6 +15,7 @@ import { hostname } from "node:os";
 import { join } from "node:path";
 import { fixedClock } from "./clock.js";
 import { LEDGER_FUTURE_STAMP_TOLERANCE_MS } from "./ledger.js";
+import { DISPATCH_TICK_STEP, type StuckTickStep, stuckTickStep, TICK_STEP_SETTLED, TICK_STEP_SLOW } from "./tick-steps.js";
 
 export type ProgressWatchdogState = "PROGRESSING" | "IDLE" | "STALLED" | "IN_PASS" | "IN_RECYCLE" | "RECOVERING" | "CRASH_LOOP" | "UNKNOWN";
 export type ProgressWatchdogAction = "none" | "capture-diagnostics" | "recycle" | "hold-revive";
@@ -35,10 +36,13 @@ export type ProgressWatchdogVerdictAction = ProgressWatchdogAction | typeof REST
 /** bound kind: calibrated — a restart request with no newer generation boot this long after it is recycled
  *  (the shard's starting value; a request consumed mid full pass exits when that pass settles). */
 export const RESTART_REQUEST_GRACE_MS = 15 * 60_000;
+/** W1-T17910: the rows of a parked daemon, whose supervisor writes a pulse every five minutes in place of a loop. */
+export const PARKED_STEPS: readonly string[] = ["daemon.idle_starved.enter", "daemon.idle_starved.pulse"];
 /** Steps the verb must read from the ledger union to feed the verdict. */
 export const PROGRESS_WATCHDOG_READ_STEPS: readonly string[] =
   [...PROGRESS_STEPS, "daemon.paths", "daemon.boot", "daemon.freshness_exit", "daemon.stop", "daemon.pause",
-    ...PASS_MARKER_STEPS, LOOP_RESUME_STEP, RESTART_REQUESTED_STEP];
+    ...PASS_MARKER_STEPS, ...PARKED_STEPS, LOOP_RESUME_STEP, RESTART_REQUESTED_STEP,
+    TICK_STEP_SLOW, TICK_STEP_SETTLED];
 
 /** bound kind: calibrated — W1-T12161: allow five minutes for the entrypoint to restart after a freshness exit. */
 export const FRESHNESS_EXIT_GRACE_MS = 5 * 60_000;
@@ -402,6 +406,26 @@ export function decideProgressWatchdog(input: ProgressWatchdogInput): ProgressWa
   if (openPrCount === undefined) return verdict("UNKNOWN", "none", "the open-PR count is unknown (no sweep.pass row with an enumerated count)");
   const counted = openPrCountSource ? ` (count: ${openPrCountSource})` : "";
   if (openPrCount === 0) return verdict("IDLE", "none", `no open PRs${counted}, so no progress is owed`);
+  // The last pass can have counted a PR that merged before the park, so a parked daemon is judged by its supervisor's pulse.
+  // A wake writes a newer daemon row, and a pulse older than the diagnose bound vouches for nothing.
+  if (newestDaemon && PARKED_STEPS.includes(newestDaemon.step) && nowMs - newestDaemon.ms <= STALL_DIAGNOSE_AFTER_MS) {
+    return verdict("IDLE", "none", `the daemon is parked and its supervisor pulsed at ${fixedClock(newestDaemon.ms).iso()}, so no progress is owed`);
+  }
+  // W1-T18104: a dispatch step that never ends used to silence the ticker's light passes, so its progress went stale and
+  // the bounds below caught it. The ticker goes on without it now, so the same bounds read the step's own age.
+  // Only that step asks for a restart: no work starts without it, and a restart ends running reviews and builds. Any
+  // other hung helper is worth a diagnostics bundle and nothing more.
+  const saysOf = (step: StuckTickStep): string => `the ${step.name} step of the daemon's tick has run ` +
+    `${Math.floor(step.ageMs / 60_000)} min${step.stage ? ` (${step.stage})` : ""}`;
+  const dispatch = stuckTickStep(rows, nowMs, STALL_DIAGNOSE_AFTER_MS, DISPATCH_TICK_STEP);
+  if (dispatch && dispatch.ageMs > STALL_RECYCLE_AFTER_MS && !inFlightPass(rows, nowMs)) {
+    return restartBeforeRecycle(verdict("STALLED", "recycle", `${saysOf(dispatch)}, so no restart decision is made`), rows, nowMs, newestProgressMs);
+  }
+  const stuck = stuckTickStep(rows, nowMs, STALL_DIAGNOSE_AFTER_MS);
+  // Progress that is itself stale keeps its own, stronger verdict below.
+  if (stuck && stuck.ageMs > STALL_DIAGNOSE_AFTER_MS && progressAgeMs !== null && progressAgeMs <= STALL_DIAGNOSE_AFTER_MS) {
+    return verdict("STALLED", "capture-diagnostics", saysOf(stuck));
+  }
   if (generationBootMs !== null) {
     // Bounded startup allowance: the existing STALL_* bounds, run from this generation's own boot.
     const bootAgeMs = Math.max(0, nowMs - generationBootMs);
