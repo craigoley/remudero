@@ -968,7 +968,7 @@ function runningInstanceIsShadow(prUrl: string, getConfig: typeof loadConfig, ow
   if (mode === undefined && config !== undefined) {
     try {
       appendLedger(ledgerPathFor(config), { run_id: "shadow-mode-guard", task_id: `PR-${target.prNumber}`,
-        step: "automerge.mode_undeclared", pr_url: prUrl, pr_number: target.prNumber, repo, mode: "live",
+        step: "automerge.mode_undeclared", pr_number: target.prNumber, repo, mode: "live",
         reason: "no instance registry declares this repository, so its arm is treated as live" });
     } catch (e) {
       // Reason: the mode was read; only its row was not written. That says nothing about the mode, so say it apart.
