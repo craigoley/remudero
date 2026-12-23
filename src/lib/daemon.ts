@@ -8555,6 +8555,8 @@ export async function runDaemon(
 
   // W1-T14608: judge the tick that just ended, at the head of the next, before any branch of it can continue.
   const noStartDispatchable = (tick: NonNullable<NonNullable<typeof noStart>["tick"]>): number => tick.plan.tasks.filter((task) => {
+    // Dispatch refuses another repository's task here, so none waits for this daemon: the ops daemon reads core's tasks too.
+    if (!taskTargetsRepo(task.repo, deps.targetRepo)) return false;
     if (tick.isMerged(task.id) || pendingMergedCredit.has(task.id) || hasChildTask(task.id)) return false;
     try { assertRunnable(tick.plan, task, (dep) => tick.isMerged(dep.id), tick.released, deps.taskInputAnswer); }
     catch (e) {

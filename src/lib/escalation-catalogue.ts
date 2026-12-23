@@ -2187,11 +2187,11 @@ export async function escalateNoTaskStarted(info: NoTaskStartedInfo, ctx: ClaimS
         `W1-T14608: the newest task started at ${info.lastStartAt}, ${minutes(info.sinceLastStartMs)} ago, past the bound of ` +
         `${minutes(info.boundMs)} (${info.source}: ${bound}). For ${info.ticksWithoutStart} ticks in a row past that bound, ` +
         `${info.freeLanes} lane(s) were free and ${info.dispatchable} task(s) were dispatchable, and no task started. The newest ` +
-        `tick ended on \`${ended}\`. The daemon is live; it closes this issue when a task next starts.`,
+        `tick ended on \`${ended}\`. The ${ctx.repo} daemon is live; it closes this issue when a task next starts.`,
       options: [
         {
           label: "inspect the stalled path",
-          detail: `Read the core daemon's rows for \`${ended}\` and the branch that writes them: each tick ended there before a task started.`,
+          detail: `Read the ${ctx.repo} daemon's rows for \`${ended}\` and the branch that writes them: each tick ended there before a task started.`,
         },
         {
           label: "acknowledge and wait",
