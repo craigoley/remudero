@@ -2413,10 +2413,25 @@ function annotateClaudeCapacity(
 }
 
 let activeWorkerSpawns = 0;
+interface InProcessWorker { runId?: string; taskId?: string }
+const inProcessWorkers = new Set<InProcessWorker>();
 
 /** In-process worker occupancy plus live run children. Builds and reviews share this count. */
 export function activeWorkerCount(stateRoot?: string, probe?: RunChildProbe): number {
   return activeWorkerSpawns + liveRunChildCount(stateRoot, probe);
+}
+
+/** W1-T17943: whose workers this process runs itself: how many belong to a review run (`review-PR<n>-…`), and the tasks of the
+ *  others. A review here has no worker while it sets up or runs its proofs, and a build has none while it sets up, so neither
+ *  count is the count of the reviews or builds in flight. */
+export function inProcessWorkerOwners(): { reviewWorkers: number; tasks: ReadonlySet<string> } {
+  let reviewWorkers = 0;
+  const tasks = new Set<string>();
+  for (const { runId, taskId } of inProcessWorkers) {
+    if (runId?.startsWith("review-PR")) reviewWorkers++;
+    else if (taskId !== undefined) tasks.add(taskId);
+  }
+  return { reviewWorkers, tasks };
 }
 
 /** What a claim records in the host memory ledger (W1-T7093). Bookkeeping only: nothing reads it to admit work. */
@@ -2426,6 +2441,9 @@ export interface WorkerOccupancyReservation {
   ledger?: HostMemoryLedgerOptions;
   /** The learned-estimate store and the tree sampler (host-memory-learning.ts). Default: the shared ones. */
   learning?: Omit<LearnedReservationOptions, "ledger">;
+  /** The run and the task the worker belongs to; see {@link inProcessWorkerOwners}. */
+  runId?: string;
+  taskId?: string;
 }
 
 function claimWorkerOccupancy(): () => void {
@@ -2436,6 +2454,13 @@ function claimWorkerOccupancy(): () => void {
     released = true;
     activeWorkerSpawns = Math.max(0, activeWorkerSpawns - 1);
   };
+}
+
+/** Names the run of one worker beside {@link claimWorkerOccupancy}, until the returned release. */
+function nameWorker(run: InProcessWorker): () => void {
+  const named = { runId: run.runId, taskId: run.taskId };
+  inProcessWorkers.add(named);
+  return () => { inProcessWorkers.delete(named); };
 }
 
 /** The host memory reservation a claim opens beside its counter, at its class's LEARNED estimate; its tree's peak is
@@ -2495,11 +2520,13 @@ export async function withWorkerOccupancy<T>(
   reservation: WorkerOccupancyReservation = {},
 ): Promise<T> {
   const release = claimWorkerOccupancy();
+  const forgetWorker = nameWorker(reservation);
   const memory = currentRunChildReservationId() ? undefined : openOccupancyReservation(reservation);
   try {
     return await operation();
   } finally {
     release();
+    forgetWorker();
     memory?.releaseOccupancy();
   }
 }
@@ -2888,6 +2915,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
     }
   }
   const releaseWorkerOccupancy = claimWorkerOccupancy();
+  const forgetWorker = nameWorker(args);
   noteAgentStart();
   const memoryReservation = childReservationId ? undefined :
     (admission && "reservation" in admission ? admission.reservation : undefined) ??
@@ -4174,6 +4202,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
   }
   } finally {
     releaseWorkerOccupancy();
+    forgetWorker();
     memoryReservation?.releaseOccupancy();
   }
 }
