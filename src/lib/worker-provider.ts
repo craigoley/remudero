@@ -59,7 +59,7 @@ export { routingDrawSeed, routingDrawValue, type RoutingDrawKey, type RoutingDra
 import { withFleetCashAllowanceLock } from "./cash-allowance-lock.js";
 import { resolveHeadroomLimitPct, type HeadroomPolicy, type SdkUsageCase, type UsageSnapshot, type WeeklyWindow } from "./headroom.js";
 import type { Config, WorkerProviderId } from "./config.js";
-import { claudeAliasLeadOf, claudeCandidatesFrom, loadMounts, mountsPath, type CapabilityLadder } from "./mounts.js";
+import { claudeAliasLeadOf, claudeCandidatesFrom, loadMountsForConfigRoot, mountsPath, type CapabilityLadder } from "./mounts.js";
 import { ALLOWED_NETWORK_DOMAINS, validateWorkerSettingsFile } from "./settings.js";
 import { makeTempDir, withTempDir } from "./tmp.js";
 import { assertInstanceRegistryRuntimeCurrent, assertInstanceRegistryWorkerEnvironment, runtimeInstanceRegistryPrivateFile, InstanceRegistryRuntimeError } from "./instance-registry-selection.js";
@@ -1955,17 +1955,16 @@ export interface CodexCapacityDeps {
 }
 
 /**
- * The capability ladder (W1-T2573): injected `deps.capabilities`, else mounts.yaml's. A missing or malformed table
- * degrades to `undefined`, the documented fallback, rather than blocking a capacity read.
+ * The capability ladder (W1-T2573): injected `deps.capabilities`, else mounts.yaml's, `config.root` before the core
+ * install (W1-T17864). A malformed table degrades to `undefined`, the documented fallback.
  */
 function resolveCapabilityLadder(config: Config, deps: CodexCapacityDeps): CapabilityLadder | undefined {
   if (deps.capabilities) return deps.capabilities;
-  const path = mountsPath(config.root);
   try {
-    return loadMounts(path).capabilities;
+    return loadMountsForConfigRoot(config.root).capabilities;
   } catch (error) {
     // Compatibility fallback to the pre-capability path; W1-T14880 logs the path and error.
-    console.error(JSON.stringify({ event: "worker.provider.capability_table_unloadable", path,
+    console.error(JSON.stringify({ event: "worker.provider.capability_table_unloadable", path: mountsPath(config.root),
       reason: String((error as Error)?.message ?? error) }));
     return undefined;
   }
