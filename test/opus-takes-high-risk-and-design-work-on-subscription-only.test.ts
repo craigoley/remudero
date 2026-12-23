@@ -6,6 +6,7 @@ import test from "node:test";
 import { claudeAliasLeadOf, loadMounts, mountsPath, resolveMountForClass, validateMounts, TierInvariantError, MountsError } from "#src/lib/mounts.js";
 import { DESIGN_RECORD_GLOB_RE, deriveTaskClass, implementRouteClass } from "#src/lib/task-class.js";
 import { resolveRunMounts } from "#src/run-task.js";
+import { fixedClaudeLadder, writeFixedClaudeTable } from "#test/helpers/claude-ladder.js";
 import type { ProviderCapacity } from "#src/lib/worker-provider.js";
 import {
   createClaudeExecutableCache,
@@ -119,7 +120,9 @@ test("the loader refuses a frontier mount pinned to cash", () => {
 function fixtureRoot(prefix: string): string {
   const parent = [tmpdir(), dirname(REPO_ROOT)].find((candidate) => gitWorkTreeAncestor(candidate) === undefined);
   assert.ok(parent, "the test host must provide a scratch parent outside every Git work tree");
-  return mkdtempSync(join(parent, prefix));
+  const root = mkdtempSync(join(parent, prefix));
+  writeFixedClaudeTable(root);
+  return root;
 }
 
 const unreadable = (provider: "claude" | "codex"): ProviderCapacity => ({ provider, readable: false, windows: [], detail: "exhausted" });
@@ -193,7 +196,7 @@ test("a blocked auction holds frontier work instead of diverting it to cash or A
 test("a frontier spawn pinned to cash is refused by name", async () => {
   const root = fixtureRoot("rmd-opus-cash-");
   try {
-    const lead = claudeAliasLeadOf(loadMounts(mountsPath(REPO_ROOT)).capabilities!, "frontier")!;
+    const lead = claudeAliasLeadOf(fixedClaudeLadder(), "frontier")!;
     const opus = await spawnAs(root, lead, { mountProvider: "cash", env: {
       RMD_FOUNDRY_CLAUDE_API_KEY: "test-only", RMD_FOUNDRY_CLAUDE_ENDPOINT: "https://example.test/anthropic",
     } });
