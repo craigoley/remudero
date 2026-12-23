@@ -1458,6 +1458,7 @@
     "plan.reconcile.reverted_requeue": "An audit row for each shard the plan reconcile re-queues after a revert or a remove-credit override; the landing PR and the projection carry the state, so nothing re-reads the row.",
     "plan.reservations_unreadable": "W1-T14642: a diagnostic that the reservation ref read failed; the gardener treats the reservations as unknown and the next pass reads again, so nothing re-reads the row.",
     "plan_pr.preflight_refusal_reused": "W1-T16884: evidence-only; the host operator counts it to verify a refused plan preflight is answered from memory instead of re-run (no decision reads it).",
+    "private_records.off": "W1-T18390: one row each time the log request pass or the review reasons mirror finds no private repository for a new reason, for the operator; the pass decides from the files, never from this row.",
     "product_notes.plan": "W1-T18324: an audit row naming the notes one plan run was started for, or why none was; the notes' own progress file is the state, and nothing decides on this row.",
     "product_notes.plan_failed": "W1-T18324: a diagnostic that the notes planner threw; the next pass tries again from the notes' own progress file, and nothing re-reads the row.",
     "product_plan.checkout_left": "W1-T14723: an audit row naming why a product re-plan's checkout was left behind the live head; the refusal body carries the same reason to the Console",
