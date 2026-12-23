@@ -635,8 +635,7 @@ export const generationEntryOf = (command: GenerationCommand): GenerationEntry |
  * and no tsx loader. On any doubt it returns the tsx command exactly as before. Either way the entry and the reason
  * ride with the command ({@link generationEntryOf}) onto the `serve.generation_forked` row.
  */
-export function generationCommand(serveArgs: string[], deps: { resolveEntry?: (dir: string) => GenerationEntry } = {}): (slot: PreparedSlot) => GenerationCommand {
-  const resolveEntry = deps.resolveEntry ?? ((dir: string) => slotGenerationEntry(dir));
+export function generationCommand(serveArgs: string[], resolveEntry: (dir: string) => GenerationEntry = (dir) => slotGenerationEntry(dir)): (slot: PreparedSlot) => GenerationCommand {
   return (slot) => {
     const entry = resolveEntry(slot.dir);
     const loader = pathToFileURL(join(slot.dir, "node_modules", "tsx", "dist", "loader.mjs")).href;

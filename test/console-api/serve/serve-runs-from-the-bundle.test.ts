@@ -77,7 +77,7 @@ const tsxCommand = (dir: string, args: string[]) => ({ exec: join(dir, "src", "r
 test("W1-T9117: a current bundle starts a serve generation from the bundle", async (t) => {
   const slot = await builtSlot(t);
   const args = ["serve", "--port", "4317"];
-  const command = generationCommand(args, { resolveEntry: resolveQuietly })({ dir: slot, sha: "s" });
+  const command = generationCommand(args, resolveQuietly)({ dir: slot, sha: "s" });
   assert.equal(command.exec, out(slot, "run-task.mjs"), "the slot's own run-task bundle, not src/run-task.ts");
   assert.deepEqual(command.execArgv.slice(0, 2), ["--expose-gc", "--enable-source-maps"]);
   assert.deepEqual(execArgvWithoutTsx(command.execArgv), command.execArgv, "no tsx loader on the generation's node line");
@@ -100,7 +100,7 @@ test("W1-T9117: a current bundle starts a serve generation from the bundle", asy
 
 test("W1-T9117: any doubt starts a serve generation on tsx and says why", async (t) => {
   const args = ["serve"];
-  const commandIn = (dir: string) => generationCommand(args, { resolveEntry: resolveQuietly })({ dir, sha: "s" });
+  const commandIn = (dir: string) => generationCommand(args, resolveQuietly)({ dir, sha: "s" });
   const expectTsx = (dir: string, reason: string | RegExp, why: string): void => {
     const command = commandIn(dir);
     assert.deepEqual(command, tsxCommand(dir, args), `${why}: today's tsx command, unchanged`);
@@ -217,7 +217,7 @@ function supervisorOn(cold: PreparedSlot, extra: Partial<ServeSupervisorOptions>
     hostPressure: async () => ({ atMs: Date.now(), memAvailableBytes: 2 ** 40, swapInPagesPerSec: 0, psiSomeAvg10: 0, psiFullAvg10: 0, unread: [] }),
     upgradeThresholds: () => ({ hostReserveBytes: 0, swapInPagesPerSecMax: 256, psiSomeAvg10Max: 10, psiFullAvg10Max: 2, staleMs: 600_000 }),
     socketPathFor: (n) => `/sock/${n}`,
-    command: generationCommand(["serve"], { resolveEntry: resolveQuietly }),
+    command: generationCommand(["serve"], resolveQuietly),
     ...extra,
   });
   const rows = (step: string) => logs.filter((l) => l.step === step).map((l) => l.extra ?? {});
@@ -256,7 +256,7 @@ test("W1-T9117: a bundled generation that never reached ready demotes the next o
   assert.deepEqual(third.rows("serve.generation_forked").map((r) => r.entry_kind), ["bundle"]);
   assert.deepEqual(third.rows("serve.generation_entry_settled"), [{ generation: 1, sha: "sha-1", dir: fresh, settled: true }]);
   assert.equal(build.readMainAttempt(fresh)?.settled, true);
-  assert.deepEqual(generationEntryOf(generationCommand(["serve"], { resolveEntry: resolveQuietly })({ dir: fresh, sha: "sha-1" })),
+  assert.deepEqual(generationEntryOf(generationCommand(["serve"], resolveQuietly)({ dir: fresh, sha: "sha-1" })),
     { kind: "bundle", reason: "source-hash-match", bundle: out(fresh, "run-task.mjs") });
   await third.supervisor.shutdown("test");
 });
@@ -277,7 +277,7 @@ test("W1-T9117: every ready a bundled generation reaches settles its slot once, 
       if (path === "/v1/ready" && socketPath === "/sock/1" && ++readyAsks === 1) return { status: 503, body: JSON.stringify({ ready: false, criteria: [{ name: "read_model_warm", ok: false }] }) };
       return { status: 200, body: JSON.stringify({ ready: true, criteria: [] }) };
     },
-    command: generationCommand(["serve"], { resolveEntry: bundled }),
+    command: generationCommand(["serve"], bundled),
     settleEntry: (dir) => (settled.push(dir), true),
   });
   await s.supervisor.start();
@@ -291,7 +291,7 @@ test("W1-T9117: every ready a bundled generation reaches settles its slot once, 
 
   const failing = supervisorOn({ dir: "/cold", sha: "sha-1" }, {
     spawn: fakeSpawn(() => "healthy").spawn,
-    command: generationCommand(["serve"], { resolveEntry: bundled }),
+    command: generationCommand(["serve"], bundled),
     settleEntry: () => { throw new Error("EROFS: read-only file system"); },
   });
   await failing.supervisor.start();
