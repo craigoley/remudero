@@ -93,7 +93,7 @@ export function instanceRepoSmokeMain(
   repo: string,
   opts: { config?: Config; lint?: (root: string) => string; print?: (line: string) => void; writeLedger?: typeof appendLedger } = {},
 ): number {
-  const print = opts.print ?? console.log;
+  const log = opts.print ?? console.log;
   let results: ContractResult[];
   let ledgerPath: string;
   try {
@@ -101,12 +101,12 @@ export function instanceRepoSmokeMain(
     ledgerPath = ledgerPathFor(config);
     results = runContracts(resolve(dir), repo, opts.lint ?? lintPlan);
   } catch (e) {
-    print(`${INSTANCE_REPO_SMOKE_PREFIX} FAIL setup: ${oneLine(String((e as Error)?.message ?? e))}`);
+    log(`${INSTANCE_REPO_SMOKE_PREFIX} FAIL setup: ${oneLine(String((e as Error)?.message ?? e))}`);
     return 1;
   }
   const runId = `instance-repo-smoke-${randomUUID()}`;
   for (const { contract, ok, detail } of results) {
-    print(`${INSTANCE_REPO_SMOKE_PREFIX} ${ok ? "PASS" : "FAIL"} ${contract}: ${detail}`);
+    log(`${INSTANCE_REPO_SMOKE_PREFIX} ${ok ? "PASS" : "FAIL"} ${contract}: ${detail}`);
     try {
       (opts.writeLedger ?? appendLedger)(ledgerPath, { run_id: runId, task_id: "DEPLOY", step: INSTANCE_REPO_SMOKE_STEP, repo, contract, ok, detail });
     } catch (e) {
