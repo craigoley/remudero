@@ -197,7 +197,7 @@ function routes(pr: Pr, w: World): { routes: GhShimRoute[]; pull: Row } {
   const compare = (from: string, to: string, behindBy: number) => ({ status: "diverged", ahead_by: 1, behind_by: behindBy, total_commits: 1,
     base_commit: { sha: tip }, merge_base_commit: { sha: mergeBase }, files: names(from, to) });
   const pull = { number: PR, html_url: PR_URL, state: "open", merged: false, draft: w.draft === true, body: `Remudero-Task: ${TASK}`,
-    created_at: "2026-12-15T23:00:00Z", updated_at: "2026-12-16T00:55:00Z", mergeable: true, mergeable_state: "blocked", auto_merge: null, labels: [],
+    created_at: "2026-12-15T23:00:00Z", updated_at: new Date().toISOString(), mergeable: true, mergeable_state: "blocked", auto_merge: null, labels: [],
     head: { ref: w.branch ?? BRANCH, sha: head, repo: { full_name: `${OWNER}/${REPO}` } },
     base: { ref: "main", sha: mergeBase, repo: { full_name: `${OWNER}/${REPO}` } } };
   return { pull, routes: [
