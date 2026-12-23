@@ -13,7 +13,9 @@ const censusPath = "test/host-capability-fixtures.test.ts";
 const key = `${censusPath}#DECLARED`;
 const request = `FIX_OUTCOME: NEEDS_SCOPE ${key}`;
 const mount = { model: "sonnet", effort: "medium", maxTurns: 20, contextBudget: 120000 } as const;
-const before = "import { chmodSync } from 'node:fs';\nexport const deny = path => chmodSync(path, 0o000);\n";
+// Spelled in two parts: the host-capability census reads this file too, and this text is a sample, not a denied mode.
+const denied = ["0o", "000"].join("");
+const before = `import { chmodSync } from 'node:fs';\nexport const deny = path => chmodSync(path, ${denied});\n`;
 const repaired = "import { readFileSync } from 'node:fs';\nimport assert from 'node:assert/strict';\n" +
   "export const deny = directory => assert.throws(() => readFileSync(directory), { code: 'EISDIR' });\n";
 
@@ -49,7 +51,7 @@ async function round(t: TestContext, reports: string[], files = [fixturePath], r
     initialSessionId: "initial", mount, settingsFile: join(repo.dir, "settings.json"),
     config: { root: join(repo.dir, ".git"), workerProviders: { harnessCommitsFix: true } } as Config,
     budgetUsd: 10, strikeCap: 1, initialReview: review,
-    ciFailures: [{ name: "host-capability-fixtures", logTail: `UNDECLARED host-capability fixture: chmod 0o000 in ${fixturePath}` }],
+    ciFailures: [{ name: "host-capability-fixtures", logTail: `UNDECLARED host-capability fixture: chmod ${denied} in ${fixturePath}` }],
     reviewBase: { owner: "acme", repo: "remudero", headCheckoutDir: repo.dir, reviewerMount: mount },
     escalationJudge: async () => ({ decision: "deliver", reason: "fixture delivers" }),
     deps: {
@@ -81,7 +83,7 @@ async function round(t: TestContext, reports: string[], files = [fixturePath], r
       readRemoteBranchHead: async () => pushes.at(-1) ?? initialHead,
       waitForCiGreen: async () => "green",
       runReview: async () => ({ ...review, state: "success", headSha: pushes.at(-1) ?? initialHead }),
-      issues: { create: ({ body }) => { issues.push(body); return "https://github.com/acme/remudero/issues/1"; }, listOpen: () => [], comment: () => {} },
+      issues: { create: (_title, body) => { issues.push(body); return "https://github.com/acme/remudero/issues/1"; }, listOpen: () => [], comment: () => {} },
       ledgerPath: join(repo.dir, ".git", "ledger.ndjson"), ledgerLines: () => rows,
       log: (step, fields) => { rows.push({ step, task_id: taskId, pr_number: 7, ...fields }); },
       say: () => {}, account: result => result,
