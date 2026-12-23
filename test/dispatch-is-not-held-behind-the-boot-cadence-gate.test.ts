@@ -218,7 +218,7 @@ async function bootWithoutGate(ids: readonly string[], o: { merged?: readonly st
     checkPause: () => undefined,
     sleep: async () => { sleeps++; },
     log: (step, extra = {}) => lines.push({ step, extra }),
-  }, { pollIntervalMs: 5 });
+  }, { max: 1, pollIntervalMs: 5, bootCadenceGateBoundMs: 60_000, sweepWallClockBoundMs: 1_500 });
   return {
     ticks: lines.filter((l) => l.step === "daemon.tick").length,
     rows: lines.filter((l) => l.step === "daemon.boot_first_dispatch").map((l) => l.extra),
@@ -392,4 +392,27 @@ test("W1-T15635 criterion 1: a daemon booted after the gated-boot tests still ru
   }, { max: 1, pollIntervalMs: 5 });
   assert.equal(summary.stopReason, "max_reached");
   assert.ok(dispatchBeat(), "this daemon's dispatch ticker ran: no earlier test in the process still holds it");
+});
+
+test("W1-T18390 criterion 6: log requests are answered while the first full pass runs, and after a pass that failed", async () => {
+  const h = gatedBoot();
+  let passes = 0;
+  let sawThree!: () => void;
+  const three = new Promise<void>((resolve) => (sawThree = resolve));
+  await daemon.runDaemon(fixturePlan(["W1-T1"]), {
+    ...h.deps,
+    // One lane outlasts the test's passes, so only the pass's own timer can start the second and third.
+    runOne: async (id: string) => { await three; h.merged.add(id); return okResult(id); },
+    answerLogRequests: async () => {
+      if (++passes === 3) sawThree();
+      if (passes === 1) throw new Error("offline");
+    },
+  }, { max: 1, pollIntervalMs: 5, bootCadenceGateBoundMs: 60_000, sweepWallClockBoundMs: 1_500 });
+  assert.ok(passes >= 3, `${passes} passes`);
+  assert.equal(h.steps("log_request.pass_failed").length, 1);
+  assert.deepEqual([h.events.includes("first-pass-started"), h.events.includes("gate-opened"), h.events.includes("measurement")], [true, false, false],
+    "the first full pass still ran, and the gated cadences still waited for it");
+  const after = passes;
+  await new Promise<void>((resolve) => setTimeout(resolve, 30));
+  assert.equal(passes, after, "an ended daemon starts no more passes");
 });
