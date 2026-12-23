@@ -1752,3 +1752,22 @@ test("W1-T18445: a fresh draft survives an error in its check, and a draft main 
     assert.equal(existsSync(fx.draftPath), true, "and the new draft is kept");
   });
 });
+
+test("W1-T18445: the skill draft eval runs after the retro has ended, and not at all once a restart cut it", async (t) => {
+  const fx = draftFixture(t, { headRefName: (branch) => branch });
+  await fx.run(async () => {
+    const said = () => (console.log as unknown as { mock: { calls: { arguments: unknown[] }[] } }).mock.calls.map((call) => String(call.arguments[0]));
+    assert.equal(await fx.retro(), 1, "the fixture's CI is red, after publication");
+    const lines = said(), evaluated = lines.findIndex((line) => line.includes("skill eval: "));
+    assert.ok(evaluated > lines.findIndex((line) => line.includes("PR left OPEN")), "the retro's own last word comes first");
+    assert.equal(evaluated, lines.length - 1);
+  });
+  const cut = draftFixture(t);
+  await cut.run(async () => {
+    const before = (console.log as unknown as { mock: { calls: { arguments: unknown[] }[] } }).mock.calls.length;
+    await cut.retro({ prepublishPreflight: cut.cutByRestart });
+    const lines = (console.log as unknown as { mock: { calls: { arguments: unknown[] }[] } }).mock.calls.slice(before).map((call) => String(call.arguments[0]));
+    assert.ok(lines.length > 0);
+    assert.equal(lines.some((line) => line.includes("skill eval: ")), false, "the restart does not wait for it");
+  });
+});
