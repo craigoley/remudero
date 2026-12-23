@@ -606,6 +606,7 @@ export interface WorkerSelectionAssignment {
     propensity?: RoutingPropensity;
     experiment?: ExperimentIntentionToTreat;
     model_trial?: ModelTrialAssignment;
+    model_trial_elsewhere?: ModelTrialAssignment; // the task's trial, on a call that went to another provider
   };
   candidates: Array<{
     provider: WorkerProviderId;
@@ -1991,7 +1992,7 @@ export function workerSelectionAssignment(
           : decision.rule === "cash-trial" ? "assigned-by-cash-trial" : undefined,
       }),
       ...(experiment ? { experiment } : {}),
-      ...(args.modelTrial && input.provider === "claude" ? { model_trial: args.modelTrial } : {}),
+      ...(args.modelTrial ? { [input.provider === "claude" ? "model_trial" : "model_trial_elsewhere"]: args.modelTrial } : {}),
     },
     candidates: (input.capacities ?? (selected ? [selected] : [])).slice(0, 8).map(selectionCandidateSnapshot),
   };
@@ -9275,17 +9276,19 @@ const EGRESS_IDLE_MS = 30_000;
 const EGRESS_READY_MS = 5_000;
 const SOCKS_REPLY = (status: number) => Buffer.from([5, status, 0, 1, 0, 0, 0, 0, 0, 0]);
 
-type EgressSettings = { sandbox?: { network?: { allowedDomains?: unknown } } };
+type EgressSettings = { sandbox?: { network?: { allowedDomains?: unknown; deniedDomains?: unknown } } };
+export const CONSOLE_HOST = "remudero-serve";
 
 export async function startWorkerEgressProxy(
   settings: unknown,
   connect: (host: string, port: number) => Socket = (h, p) => connectTcp(p, h),
 ): Promise<WorkerEgressProxy> {
-  const domains = (settings as EgressSettings | null)?.sandbox?.network?.allowedDomains;
+  const network = (settings as EgressSettings | null)?.sandbox?.network, domains = network?.allowedDomains;
   if (!Array.isArray(domains) || domains.length === 0 || domains.some(d => typeof d !== "string" || !/^[a-z0-9.-]+$/i.test(d))) {
     throw new WorkerEgressError("worker egress requires a non-empty exact-host allowlist");
   }
-  const allowed = new Set([...domains.map(d => d.toLowerCase()), "remudero-serve"]);
+  const allowed = new Set([...domains.map(d => d.toLowerCase()), CONSOLE_HOST]);
+  if (Array.isArray(network?.deniedDomains)) for (const denied of network.deniedDomains) allowed.delete(String(denied).toLowerCase());
   let control: { host: string; port: number } | undefined;
   const isControl = (host: string, port: number) => control?.host === host && control.port === port;
   const permits = (host: string, port: number) => (allowed.has(host.toLowerCase()) || isControl(host, port)) && Number.isInteger(port) && port > 0 && port <= 65535;

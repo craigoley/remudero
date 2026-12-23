@@ -854,7 +854,7 @@ import { ghTraceGateway } from "./lib/trace.js";
 import { CONVENTIONAL_LIMITS, checkCommitMessage, defaultPreflightSpawn, fitConventionalTitle, runPreflight, shapeCommitMessage, wrapBodyLines, type PreflightDeps, type PreflightSpawn } from "./lib/commit-message.js";
 import { planFilingFixRoundRefusal, readPlanFilingFixRoundInput } from "./lib/plan-filing-fix-guard.js";
 import { resolveProjectPreflight, runProjectPreflight } from "./lib/ci-project-preflight.js";
-import { observeSynchronousPreflightPhase, reportPreflightPhase } from "./lib/preflight-phase-progress.js";
+import { observeSynchronousPreflightPhase, reportPreflightPhase, type PreflightPhaseReporter } from "./lib/preflight-phase-progress.js";
 import {
   buildPreflightSummary,
   callerReachableSuites,
@@ -884,7 +884,7 @@ import { discoverSourceTextReaders, readerJoins, type SourceTextReader } from ".
 // MECHANICAL remedy (a new file's baseline row, never a raised ceiling) before the implement
 // worker's final commit. See {@link commitWorkerEditsWithCensusFix} below for the call site.
 import { runCensusFix, type CensusFixResult } from "./lib/census-fix.js";
-import { COVERAGE_FIX_PUSH_SITE, COVERAGE_SOURCE_FILE, coverageNarrowRowFields, coverageNarrowSuites, coverageVerdictRefuses, judgeCoverage } from "./lib/coverage-narrow.js";
+import { COVERAGE_FIX_PUSH_SITE, COVERAGE_SOURCE_FILE, coverageNarrowRowFields, coverageNarrowSuites, coverageVerdictRefuses, judgeCoverage, SCOPED_COVERAGE_SUITE_CEILING } from "./lib/coverage-narrow.js";
 // W1-T4108 — the same suite selector CI's shadow selector and `--coverage`'s report-only step
 // already share (affectedSuitesStep, lib/ci-parity.ts), reused here so the new scoped-coverage
 // default step can never independently derive a second notion of "which suites reach a changed src module".
@@ -19987,7 +19987,7 @@ export interface PreflightScopedDiffCoverageResult {
  *  "when the set is large it says so and how long it will take, and `--fast` skips it") rather
  *  than risk turning the ~29s fast tier into a multi-minute one; `rmd preflight --coverage` stays
  *  the full, slow-by-construction mirror for exactly that case. */
-export const PREFLIGHT_SCOPED_COVERAGE_SUITE_CEILING = 40;
+export const PREFLIGHT_SCOPED_COVERAGE_SUITE_CEILING = SCOPED_COVERAGE_SUITE_CEILING;
 
 /** A STATED GUESS, not a measured bound (unlike `FAST_GATE_CENSUS_BOUND_MS`, which times its own
  *  run): an instrumented suite's real cost varies with what it does, so this exists only to give
@@ -20190,10 +20190,18 @@ export async function preflightCommand(rest: string[], deps: PreflightCommandDep
     ? (file, args, opts) => metrics.observe(() => (deps.spawn ?? defaultPreflightSpawn)(file, args, opts))
     : deps.spawn;
   const boundary = <T>(run: () => T): T => metrics ? metrics.observe(run) : run();
-  const onPhase = deps.onPhase ?? reportPreflightPhase;
   // W1-T11105: each phase's verdict is appended as it returns, so a gate killed later still shows what finished.
   const stepLogPath = flagValue(rest, "--step-log");
   const stepLog = stepLogPath === undefined ? undefined : createPreflightStepLog(stepLogPath);
+  const reportPhase = deps.onPhase ?? reportPreflightPhase;
+  const onPhase: PreflightPhaseReporter = stepLog === undefined ? reportPhase : (event) => {
+    stepLog.running(event.phase, event.event === "started");
+    return reportPhase(event);
+  };
+  const slotLog = stepLog === undefined ? undefined : (line: string) => {
+    process.stderr.write(`${line}\n`);
+    stepLog.slotLine(line);
+  };
   const phase = <T>(name: string, run: () => T): T => {
     const startedMs = performance.now();
     const value = observeSynchronousPreflightPhase(name, () => boundary(run), onPhase);
@@ -20211,7 +20219,7 @@ export async function preflightCommand(rest: string[], deps: PreflightCommandDep
     stepLog.plan(planned.phases, planned.fastJobs, planned.lightSkipped);
   }
   const result = phase("default", () => core
-    ? runPreflight(root, { ...deps, range, spawn, onPhase })
+    ? runPreflight(root, { ...deps, range, spawn, onPhase, ...(slotLog ? { slotLog } : {}) })
     // Preserve the executor identity that selects the bounded subprocess, including with metrics.
     : runProjectPreflight(project, { ...deps, range, spawn: deps.spawn, onPhase, testSlot: deps.projectTestSlot }));
   // W1-T3737 — THE FAST TIER IS THE DEFAULT. MEASURED on origin/main: it runs twenty checks in

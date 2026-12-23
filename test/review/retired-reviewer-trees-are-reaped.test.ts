@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
+import { once } from "node:events";
+import fs, { existsSync, mkdirSync, readFileSync, realpathSync, utimesSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { hostname } from "node:os";
 import { join, resolve } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -8,6 +10,7 @@ import type { Config } from "#src/lib/config.js";
 import { ReviewerWorktreeLeasedError, withReviewerWorktreeLease } from "#src/lib/reviewer-worktree-lease.js";
 import { DEFAULT_WORKTREE_REAP_GRACE_MS, worktreeRemoveAsync } from "#src/lib/worker.js";
 import { gitRepo, type GitRepo } from "#test/helpers/git-repo.js";
+import { opendirWithoutProcessTable } from "#test/helpers/no-process-table.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
@@ -16,10 +19,12 @@ const reaperModule = existsSync(join(REPO_ROOT, "src", "lib", "reviewer-tree-rea
   ? await import("#src/lib/reviewer-tree-reaper.js") : undefined;
 type Reap = typeof import("#src/lib/reviewer-tree-reaper.js").reapRetiredReviewerTreesAsync;
 // W1-T14886: the reaper also walks the cut directory beside the code checkout; a fixture names its own code root so
-// a pass never reads the real checkout's neighbours.
+// a pass never reads the real checkout's neighbours. A hosted runner has processes the census may not read, which
+// keep every tree, so a pass here sees no process in any tree unless its test supplies a census (or asks for the real one).
 const reap: Reap = (config, log, opts = {}) => {
   assert.ok(reaperModule, "the production reviewer tree reaper must exist");
-  return reaperModule.reapRetiredReviewerTreesAsync(config, log, { codeRoot: join(config.root, "code"), ...opts });
+  return reaperModule.reapRetiredReviewerTreesAsync(config, log, { codeRoot: join(config.root, "code"),
+    processCwdCensus: () => ({ state: "clear", scanned: 1 }), ...opts });
 };
 
 interface Row { step: string; extra?: Record<string, unknown> }
@@ -294,4 +299,91 @@ test("W1-T17932 a leased tree and the current main's tree are kept past the shor
   assert.deepEqual(during.kept.map((k) => k.name).sort(), [sha12(f.mainSha), sha12(f.oldSha)].map((sha) => `reviewer-${sha}`).sort());
   assert.equal(readFileSync(join(used, "a.txt"), "utf8").startsWith("one"), true, "the review still reads its own commit");
   assert.equal(existsSync(current), true);
+});
+
+test("W1-T17985: a daemon on the main checkout reaps the trees a slot daemon left, and the other way round", async (t) => {
+  for (const [codeRoot, left] of [[["remudero"], ["state", "daemon-slots", "worktrees"]], [["state", "daemon-slots", "b"], ["worktrees"]]]) {
+    const f = fixture(t);
+    const trees = join(f.config.root, ...left);
+    mkdirSync(trees, { recursive: true });
+    const name = `reviewer-${sha12(f.oldSha)}`;
+    const tree = cut(f.repo, trees, name, f.oldSha); age(tree);
+    const current = cut(f.repo, trees, `reviewer-${sha12(f.mainSha)}`, f.mainSha); age(current);
+    const summary = await reap(f.config, f.log, { codeRoot: join(f.config.root, ...codeRoot) });
+    assert.deepEqual(summary.removed.map((r) => r.name), [name], `${codeRoot.join("/")} reads ${left.join("/")}`);
+    assert.equal(existsSync(tree), false);
+    assert.equal(existsSync(current), true, "the tree at origin/main survives there too");
+    assert.equal(reapedRows(f.rows).length, 1);
+  }
+});
+
+test("W1-T17985: a review tree leased by another slot or just cut is kept", async (t) => {
+  const f = fixture(t);
+  const slotTrees = join(f.config.root, "state", "daemon-slots", "worktrees");
+  mkdirSync(slotTrees, { recursive: true });
+  const base = `reviewer-${sha12(f.oldSha)}`;
+  const used = cut(f.repo, slotTrees, base, f.oldSha); age(used);
+  const other = spawn("sleep", ["60"], { stdio: "ignore" });
+  t.after(() => { other.kill("SIGKILL"); });
+  assert.ok(other.pid);
+  writeFileSync(`${used}.lock`, JSON.stringify({ version: "reviewer-worktree-lease-v1", pid: other.pid,
+    host: hostname(), startedAt: new Date().toISOString(), run_id: "the-other-slot" }));
+  const justCut = cut(f.repo, slotTrees, `${base}-4242-0badcafe`, f.oldSha);
+  const ended = cut(f.repo, slotTrees, `${base}-4243-0badcafe`, f.oldSha); age(ended);
+  const summary = await reap(f.config, f.log, { codeRoot: join(f.config.root, "remudero") });
+  assert.deepEqual(summary.kept.map((k) => [k.name, k.reason]).sort(), [[base, "leased"], [`${base}-4242-0badcafe`, "recent-activity"]]);
+  assert.deepEqual(summary.removed.map((r) => r.name), [`${base}-4243-0badcafe`], "the pass did read that directory");
+  assert.equal(existsSync(used) && existsSync(justCut), true);
+});
+
+test("W1-T17985: a tree a review child still works in is kept after the daemon that leased it is gone", async (t) => {
+  const f = fixture(t);
+  const slotTrees = join(f.config.root, "state", "daemon-slots", "worktrees");
+  mkdirSync(slotTrees, { recursive: true });
+  const name = `reviewer-${sha12(f.oldSha)}`;
+  const tree = cut(f.repo, slotTrees, name, f.oldSha); age(tree);
+  writeFileSync(`${tree}.lock`, JSON.stringify({ version: "reviewer-worktree-lease-v1", pid: 2 ** 22 + 7,
+    host: hostname(), startedAt: new Date().toISOString(), run_id: "a-daemon-that-exited" }));
+  const opts = { codeRoot: join(f.config.root, "remudero") };
+  const seen: string[] = [];
+  const during = await reap(f.config, f.log, { ...opts, processCwdCensus: (path) => { seen.push(path); return { state: "occupied", scanned: 1, pid: 1 }; } });
+  assert.deepEqual(during.kept, [{ name, reason: "live-cwd" }]);
+  assert.deepEqual(seen, [realpathSync(tree)], "the census is asked about the tree's real path");
+  const unread = await reap(f.config, f.log, { ...opts, processCwdCensus: () => ({ state: "unknown", scanned: 0, reason: "proc_unavailable" }) });
+  assert.deepEqual(unread.kept, [{ name, reason: "cwd-unknown" }], "an unread process table proves nothing");
+  const absent = await reap(f.config, f.log, { ...opts, processCwdCensus: () => ({ state: "unknown", scanned: 0, reason: "proc_absent" }) });
+  assert.deepEqual(absent.kept, [{ name, reason: "cwd-unknown" }], "a host with no process table proves nothing either");
+  assert.equal(existsSync(tree), true);
+
+  // A host without /proc (macOS) asks lsof. The answers a run of it can give, on the listing format lsof prints.
+  const census = reaperModule!.reviewerTreeCwdCensus;
+  const at = realpathSync(tree);
+  const self = `p${process.pid}\nfcwd\nn/\n`;
+  const noProc = t.mock.method(fs, "opendirSync", opendirWithoutProcessTable);
+  syncBuiltinESMExports();
+  t.after(() => { noProc.mock.restore(); syncBuiltinESMExports(); });
+  assert.deepEqual(await census(at, async () => `${self}p77\nfcwd\nn${at}/test\n`), { state: "occupied", scanned: 2, pid: 77 });
+  assert.deepEqual(await census(at, async () => `${self}p77\nfcwd\nn${at}-other\n`), { state: "clear", scanned: 2 });
+  const unknown = { state: "unknown", scanned: 0, reason: "proc_absent" };
+  assert.deepEqual(await census(at, async () => "p77\nfcwd\nn/\n"), unknown, "a listing without this process saw too little");
+  assert.deepEqual(await census(at, async () => undefined), unknown, "lsof that did not run proves nothing");
+  assert.deepEqual(await census(`${at}/\u00e9`, async () => self), unknown, "lsof escapes this path");
+
+  const child = spawn("sleep", ["60"], { cwd: tree, stdio: "ignore" });
+  t.after(() => { child.kill("SIGKILL"); });
+  await once(child, "spawn");
+  // The real lsof on a host without /proc: it names the child, or it cannot run or list. The tree stays either way.
+  const listed = await reap(f.config, f.log, { ...opts, processCwdCensus: undefined });
+  assert.deepEqual(listed.removed, []);
+  assert.match(listed.kept.map((k) => `${k.name} ${k.reason}`).join(), new RegExp(`^${name} (live-cwd|cwd-unknown)$`));
+  noProc.mock.restore(); syncBuiltinESMExports();
+  if (process.platform === "linux") {
+    // The real census: it finds the child, or meets a process it may not read first. The tree stays either way.
+    const real = await reap(f.config, f.log, { ...opts, processCwdCensus: undefined });
+    assert.deepEqual(real.removed, []);
+    assert.match(real.kept.map((k) => `${k.name} ${k.reason}`).join(), new RegExp(`^${name} (live-cwd|cwd-unknown)$`));
+  }
+  child.kill("SIGKILL");
+  await once(child, "exit");
+  assert.deepEqual((await reap(f.config, f.log, opts)).removed.map((r) => r.name), [name], "it goes once the child has ended");
 });

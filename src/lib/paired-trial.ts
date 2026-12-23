@@ -13,10 +13,11 @@
  * on either side is unmeasurable, never a win or a loss for either arm.
  */
 
-import type { execFileSync } from "node:child_process";
+import { execFile, type execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync, rmSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
+import { promisify } from "node:util";
 import { exactBinomialHalfPValue } from "./benchmark-aa.js";
 import { activePaidPilotProtocols, PAIRED_TRIAL_STEPS, pairedSampleDraw, paidPilotArmAdmission, paidPilotArmFor,
   readPaidPilotControls, readPaidPilotEvidence, summarizePaidPilotSpend, type PaidPilotArm, type PaidPilotControlState,
@@ -32,10 +33,11 @@ import { scoreCorpusReplay, type CorpusProofOutcome } from "./golden-corpus.js";
 import { resolveInstallRoot } from "./install-root.js";
 import type { AcceptanceCriterion, Task } from "./plan.js";
 import { renderImplementPrompt } from "./prompt-render.js";
-import { ensureDeps, execWhitelistedProof, parseWhitelistedProof, registerReviewerCheckout, type ProofExecutor } from "./review.js";
+import { ensureDeps, ensureDepsAsync, execWhitelistedProof, execWhitelistedProofAsync, parseWhitelistedProof, registerReviewerCheckout,
+  type AsyncProofExecutor, type ProofExecutor } from "./review.js";
 import { validateWorkerSettingsFile } from "./settings.js";
 import { renderWorkerSettings, spawnWorker, worktreeRemove } from "./worker.js";
-import { hostWorktreeGit } from "./worktree-git.js";
+import { hostWorktreeGit, hostWorktreeGitAsync } from "./worktree-git.js";
 
 export const PAIRED_PILOT_REPORT_VERSION = "benchmark-paired-pilot-v1" as const;
 const PAIRED_ALPHA = 0.05;
@@ -150,7 +152,7 @@ export interface PairedAttemptResult {
   prUrl?: string | null;
   /** A named breach of any other kind: a fleet-branch write, or isolation the dispatcher could not verify. */
   breach?: string | null;
-  cleanup?: () => void;
+  cleanup?: () => void | Promise<void>;
 }
 
 export type PairedAttemptDispatch<Arm extends string = PaidPilotArm> = (request: PairedAttemptRequest<Arm>) => Promise<PairedAttemptResult>;
@@ -184,6 +186,22 @@ export function gradeHeadWithReviewerExecutor(criteria: readonly AcceptanceCrite
   const score = scoreCorpusReplay({ proofs: criteria.map((criterion) => ({ claim: criterion.claim, proof: criterion.proof,
     holdout: criterion.holdout === true })) }, graded.map((entry) => entry.outcome));
   return { ...score, holdouts: criteria.filter((criterion) => criterion.holdout === true).length, reasons: graded.map((entry) => entry.reason) };
+}
+
+/** {@link gradeHeadWithReviewerExecutor} off the event loop, for a caller inside the daemon: the proofs run first, one at a
+ *  time, and the same grader then reads their verdicts in order. */
+export async function gradeHeadOffLoop(criteria: readonly AcceptanceCriterion[], headDir: string,
+  exec: AsyncProofExecutor = execWhitelistedProofAsync): Promise<PairedGrade> {
+  const settled: PromiseSettledResult<ReturnType<ProofExecutor>>[] = [];
+  for (const criterion of criteria) {
+    const whitelisted = parseWhitelistedProof(criterion.proof);
+    if (whitelisted !== null) settled.push(...await Promise.allSettled([exec(whitelisted, headDir)]));
+  }
+  return gradeHeadWithReviewerExecutor(criteria, headDir, () => {
+    const run = settled.shift()!;
+    if (run.status === "rejected") throw run.reason;
+    return run.value;
+  });
 }
 
 export type PairedGrader = (input: { taskId: string; headDir: string; criteria: readonly AcceptanceCriterion[] }) => PairedGrade | Promise<PairedGrade>;
@@ -478,6 +496,16 @@ function gitOut(dir: string, args: readonly string[]): string {
   return out;
 }
 
+/** {@link gitProbe} off the event loop, which reports an exit status as `code`. */
+async function gitProbeAsync(dir: string, args: readonly string[]): Promise<string | null> {
+  try {
+    return (await hostWorktreeGitAsync(dir, args)).trim();
+  } catch (error) {
+    if (typeof (error as { code?: unknown }).code === "number") return null;
+    throw error;
+  }
+}
+
 /** `<sha> <ref>` lines, from for-each-ref or ls-remote alike. */
 function refPairs(text: string | null): [string, string][] {
   return (text ?? "").split("\n").map((line) => line.trim().split(/\s+/)).filter((cols) => cols.length === 2)
@@ -490,6 +518,8 @@ export interface SealedProbeInput {
   dir: string;
   base: string;
   text: string;
+  /** `ls-remote origin` of {@link repoDir}, already read; null when it could not be. Absent, the probe reads it. */
+  remote?: string | null;
 }
 
 export interface SealedIsolationReading {
@@ -511,7 +541,7 @@ export function probeSealedIsolation(input: SealedProbeInput): SealedIsolationRe
   const commits = new Set([...new Set(visited)].filter((sha) => sha !== "" && sha !== input.base
     && gitProbe(input.dir, ["merge-base", "--is-ancestor", sha, input.base]) === null));
   const local = refPairs(gitProbe(input.repoDir, ["for-each-ref", "--format=%(objectname) %(refname)", "refs/heads", "refs/remotes"]));
-  const remote = gitProbe(input.repoDir, ["ls-remote", "origin"]);
+  const remote = input.remote === undefined ? gitProbe(input.repoDir, ["ls-remote", "origin"]) : input.remote;
   const pushed = refPairs(remote).find(([sha]) => commits.has(sha))
     ?? local.find(([sha, ref]) => ref.startsWith("refs/remotes/") && commits.has(sha));
   const branch = gitProbe(input.dir, ["symbolic-ref", "-q", "HEAD"])
@@ -524,6 +554,19 @@ export function probeSealedIsolation(input: SealedProbeInput): SealedIsolationRe
 function cutSealedAttemptTree(repoDir: string, dir: string, base: string): void {
   mkdirSync(dirname(dir), { recursive: true });
   gitOut(repoDir, ["worktree", "add", "--detach", dir, base]);
+}
+
+/**
+ * A checkout of `base` alone, in a repository of its own: no other branch, no later commit and no shared object store, so
+ * nothing the fleet's clone fetches or commits, such as the live build of the same task, is readable through git here.
+ */
+export async function cutStandaloneAttemptTree(repoDir: string, dir: string, base: string): Promise<void> {
+  mkdirSync(dirname(dir), { recursive: true });
+  // The harness git runner needs a repository to pin, so this one call makes it, from no template and no inherited GIT_DIR.
+  await promisify(execFile)("git", ["init", "--quiet", "--template=", dir], { env: { PATH: process.env.PATH } });
+  await hostWorktreeGitAsync(dir, ["-c", "protocol.file.allow=always", "fetch", "--quiet", "--no-tags", "--depth", "1", `file://${resolve(repoDir)}`, base]);
+  await hostWorktreeGitAsync(dir, ["update-ref", "refs/remotes/origin/main", base]);
+  await hostWorktreeGitAsync(dir, ["checkout", "--quiet", "--detach", base]);
 }
 
 /** Commit whatever the worker left unsaved, locally and under a fixed identity, so the graded head has a sha. */
@@ -547,7 +590,9 @@ export interface SealedPairedAttemptOptions {
   clock?: Clock;
   installDependencies?: typeof execFileSync;
   probeIsolation?: (input: SealedProbeInput) => SealedIsolationReading;
-  removeTree?: (repoDir: string, dir: string) => void;
+  removeTree?: (repoDir: string, dir: string) => void | Promise<void>;
+  /** How the attempt's checkout is made; absent, a detached worktree of the fleet's clone. */
+  cutTree?: (repoDir: string, dir: string, base: string) => void | Promise<void>;
   /** The `skills` prompt part for one attempt, so a held-out skill eval can give one arm a draft
    *  skill the other lacks. Absent (every caller today), the prompt is byte-identical. */
   skillsPartFor?: (request: PairedAttemptRequest<string>) => string;
@@ -568,14 +613,15 @@ export function sealedPairedAttemptDispatcher(options: SealedPairedAttemptOption
     const attemptId = `${request.pairId}-${request.arm}-${clock.now()}`;
     const dir = join(pairedAttemptRoot(options.config.root), attemptId);
     const settingsOut = join(options.config.root, "tmp", `worker-settings-${attemptId}.json`);
-    cutSealedAttemptTree(options.repoDir, dir, base);
-    const cleanup = (): void => {
+    await (options.cutTree ?? cutSealedAttemptTree)(options.repoDir, dir, base);
+    const cleanup = (): void | Promise<void> => {
       rmSync(settingsOut, { force: true });
-      (options.removeTree ?? worktreeRemove)(options.repoDir, dir);
+      return (options.removeTree ?? worktreeRemove)(options.repoDir, dir);
     };
     try {
       registerReviewerCheckout(dir);
-      ensureDeps(dir, options.installDependencies);
+      if (options.installDependencies === undefined) await ensureDepsAsync(dir);
+      else ensureDeps(dir, options.installDependencies);
       request.signal?.throwIfAborted();
       const installRoot = resolveInstallRoot(options.config);
       const settingsFile = renderWorkerSettings({ templatePath: join(installRoot, "settings", "worker.json"),
@@ -592,8 +638,9 @@ export function sealedPairedAttemptDispatcher(options: SealedPairedAttemptOption
         ...(request.signal === undefined ? {} : { signal: request.signal }),
       });
       request.signal?.throwIfAborted();
-      const reading = (options.probeIsolation ?? probeSealedIsolation)({ repoDir: options.repoDir, dir, base,
-        text: [result.text, ...result.blocks].join("\n") });
+      const probe: SealedProbeInput = { repoDir: options.repoDir, dir, base, text: [result.text, ...result.blocks].join("\n") };
+      const reading = options.probeIsolation?.(probe)
+        ?? probeSealedIsolation({ ...probe, remote: await gitProbeAsync(options.repoDir, ["ls-remote", "origin"]) });
       const sealed = reading.pushedRef === null && reading.prUrl === null && reading.breach === null;
       // W1-T14916: a worker that never started left the base tree untouched; it is no head to grade.
       const measurable = sealed && !result.apiError && result.usageRefusal === undefined && result.notStarted === undefined;
@@ -602,7 +649,7 @@ export function sealedPairedAttemptDispatcher(options: SealedPairedAttemptOption
         ...("harnessContract" in result ? { harnessContract: result.harnessContract } : {}),
         billingMode: result.provider === "cash" ? "api" : billingMode(result.childEnvKeys), costUsd: result.costUsd, ...reading, cleanup };
     } catch (error) {
-      cleanup();
+      await cleanup();
       throw error;
     }
   };
