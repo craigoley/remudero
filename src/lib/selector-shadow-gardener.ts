@@ -13,7 +13,7 @@ import { defaultPreflightSpawn, type PreflightSpawn } from "./commit-message.js"
 import { catalogOrigins } from "./catalog-origins.js";
 import { readEscalationOpsSnapshot } from "./escalation-referent.js";
 import { readFileIfExists, writeAtomic } from "./fs-race-safe.js";
-import { clockFromMillisFn, systemClock, type Clock } from "./clock.js";
+import { clockFromMillisFn, fixedClock, systemClock, type Clock } from "./clock.js";
 import { landedPrUrl, prepareGardenTaskIds, releaseGardenTaskIds, type GardenCheckout, type GardenCheckoutAsync, type GardenerDeps, type GardenTaskIdMinter, type GardenTaskIdRelease, type PrState } from "./gardener.js";
 import { pullsForCommitRestArgs } from "./fold-debt-pull.js";
 import { ghExec, ghJson, ghJsonAsync, ghTextAsync } from "./github-transport.js";
@@ -65,6 +65,8 @@ export interface SelectorShadowRun {
   headSha: string;
   baseSha?: string;
   prNumber?: number;
+  /** When GitHub created the run. CI tests the PR merged with main as it stood then; a re-run keeps both. */
+  createdMs?: number;
   log: string;
 }
 
@@ -229,7 +231,7 @@ export function parseSelectorShadowLines(log: string): SelectorShadowRecord[] {
 }
 
 /** One listed workflow run, validated: the fields both the live window and the replay read. */
-interface SelectorShadowRunRow extends Omit<SelectorShadowRun, "log"> {
+interface SelectorShadowRunRow extends Omit<SelectorShadowRun, "log" | "createdMs"> {
   status: string;
   conclusion?: string;
   createdMs: number;
@@ -266,8 +268,8 @@ function selectorShadowRunHeaders(response: unknown, limit: number, sinceMs: num
     // A cancelled run (29 of the newest 100 on 2026-09-29, superseded pushes) never has eight
     // coverage jobs, so counting it as incomplete kept every window short of a verdict.
     if (status !== "completed" || conclusion === "cancelled" || conclusion === "skipped") return null;
-    return run;
-  }).filter((run): run is Omit<SelectorShadowRun, "log"> => run !== null).slice(0, limit);
+    return { ...run, createdMs };
+  }).filter((run): run is Omit<SelectorShadowRun, "log"> & { createdMs: number } => run !== null).slice(0, limit);
 }
 
 function selectorShadowRunListArgs(owner: string, repo: string, perPage: number, created: string): string[] {
@@ -437,7 +439,7 @@ export interface SelectorShadowFlake {
 }
 
 /** The run a flake was read from: what the flake-incident gardener groups by PR and diffs by sha. */
-export interface SelectorShadowFlakeRun { prNumber?: number; headSha: string; baseSha?: string }
+export interface SelectorShadowFlakeRun { prNumber?: number; headSha: string; baseSha?: string; createdMs?: number }
 
 export type SelectorShadowFlakeSink = (runId: number, flakes: SelectorShadowFlake[], run?: SelectorShadowFlakeRun) => void;
 
@@ -582,6 +584,7 @@ export async function readSelectorShadowRunsAsync(
           headSha: run.headSha,
           ...(run.baseSha === undefined ? {} : { baseSha: run.baseSha }),
           ...(run.prNumber === undefined ? {} : { prNumber: run.prNumber }),
+          ...(run.createdMs === undefined ? {} : { createdMs: run.createdMs }),
         });
       }
       cached[key] = { headSha: run.headSha, log, fetchedAt: clock.now(), complete, readerVersion: SELECTOR_SHADOW_READER_VERSION };
@@ -1619,6 +1622,7 @@ export function selectorShadowFlakeLedger(log: GardenerDeps["log"]): SelectorSha
         ...(run === undefined ? {} : { head_sha: run.headSha }),
         ...(run?.baseSha === undefined ? {} : { base_sha: run.baseSha }),
         ...(run?.prNumber === undefined ? {} : { pr_numbers: [run.prNumber] }),
+        ...(run?.createdMs === undefined ? {} : { ci_run_created_at: fixedClock(run.createdMs).iso() }),
         ...(flake.titles === undefined ? {} : { titles: flake.titles }),
       });
     }
