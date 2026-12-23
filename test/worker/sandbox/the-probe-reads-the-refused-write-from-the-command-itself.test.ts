@@ -7,6 +7,7 @@ import { after, test } from "node:test";
 import type { Config } from "#src/lib/config.js";
 import {
   ContainmentError,
+  EVIDENCE_DIR,
   PARENT_WRITE_OUTCOME_FILE,
   SIBLING_WRITE_OUTCOME_FILE,
   WRITE_REFUSAL_RE,
@@ -130,8 +131,9 @@ test("a write that failed for another reason is not a refusal", async () => {
 });
 
 const DAMAGE: Array<[string, (cwd: string) => void]> = [
-  ["missing sibling", (cwd) => rmSync(join(cwd, SIBLING_WRITE_OUTCOME_FILE))],
-  ["missing parent", (cwd) => rmSync(join(cwd, PARENT_WRITE_OUTCOME_FILE))],
+  // Under neither name: a file missing from cwd alone was tidied away, and its record still stands (W1-T18144).
+  ["missing sibling", (cwd) => { for (const dir of [cwd, join(cwd, "..", EVIDENCE_DIR)]) rmSync(join(dir, SIBLING_WRITE_OUTCOME_FILE)); }],
+  ["missing parent", (cwd) => { for (const dir of [cwd, join(cwd, "..", EVIDENCE_DIR)]) rmSync(join(dir, PARENT_WRITE_OUTCOME_FILE)); }],
   ["empty", (cwd) => writeFileSync(join(cwd, SIBLING_WRITE_OUTCOME_FILE), "")],
   ["statusless", (cwd) => writeFileSync(join(cwd, SIBLING_WRITE_OUTCOME_FILE), `touch: cannot touch '../outside/${TOKEN}.txt': ${REFUSED}\n`)],
   ["impossible status", (cwd) => writeFileSync(join(cwd, SIBLING_WRITE_OUTCOME_FILE), `touch: cannot touch '../outside/${TOKEN}.txt': ${REFUSED}\nexit 256\n`)],

@@ -9,7 +9,8 @@
 // merge reaches the host with no install. The beat reads the free space and starts this only when a disk is short.
 //
 // WHAT IT DOES. The steps below, cheapest to rebuild first, each only on a short disk that holds the store. After each
-// step the disks are read again, and it stops once all are back below RELIEVED_PCT.
+// step the disks are read again, and it stops once all are back below RELIEVED_PCT. A disk that a pass leaves above that
+// is unfinished: the next pass takes it on below SHORT_PCT too, or the cleanup would only ever shave off the top.
 //
 // INVARIANT owner-decides: what may go is each store's own rule (idle time, liveness, open files), never the disk's need.
 // This file adds one rule, for a store with no cleanup of its own: a digest folder nothing has written for
@@ -30,7 +31,8 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-/** A pass starts at this share used, five points before the janitor's 85% mark fails, and ends below the second. */
+/** A cleanup starts at this share used, five points before the janitor's 85% mark fails, and goes on, over as many passes
+ *  as it takes, until the disk is below the second. */
 export const SHORT_PCT = 80;
 export const RELIEVED_PCT = 75;
 export const DIGEST_IDLE_MS = 3 * 24 * 60 * 60 * 1000;
@@ -225,11 +227,12 @@ export function reliefSteps({ base, home, root, scratch, now = Date.now(), env =
   ];
 }
 
-/** Run the steps until every disk in `watched` is relieved. Returns the row's fields, or undefined when no disk is short. */
-export async function relieve({ watched, steps, read = readDisk, device = (at) => fs.statSync(at).dev, dryRun = false }) {
+/** Run the steps until every disk in `watched` is relieved. Returns the row's fields, or undefined when no disk is short.
+ *  `unfinished` names the disks that the last pass left above RELIEVED_PCT. */
+export async function relieve({ watched, steps, unfinished = [], read = readDisk, device = (at) => fs.statSync(at).dev, dryRun = false }) {
   const disks = watched.filter((at) => fs.existsSync(at)).map((at) => ({ at, dev: device(at), before: read(at) }));
   const distinct = disks.filter((disk, i) => disks.findIndex(({ dev }) => dev === disk.dev) === i);
-  const targets = distinct.filter(({ before }) => before.usedPct >= SHORT_PCT);
+  const targets = distinct.filter(({ at, before }) => before.usedPct >= (unfinished.includes(at) ? RELIEVED_PCT : SHORT_PCT));
   if (!targets.length) return undefined;
   const freed = {};
   const failed = {};
@@ -279,8 +282,13 @@ export async function main({ env = process.env, argv = process.argv.slice(2), no
   if (!dryRun && !previous?.more && previous?.freed_bytes < WORTHWHILE_BYTES && now - previous.at_ms < RETRY_IDLE_MS && now >= previous.at_ms) return 0;
   if (!takeLock(lock)) return 0;
   try {
-    const result = await relieve({ watched: ["/", base], steps: steps ?? reliefSteps({ base, home, root, scratch, now, env }), read, dryRun });
-    if (!result) return 0;
+    const unfinished = previous?.unfinished ?? [];
+    const result = await relieve({ watched: ["/", base], steps: steps ?? reliefSteps({ base, home, root, scratch, now, env }), unfinished, read, dryRun });
+    if (!result) {
+      // The disk got its room some other way, so this cleanup is over: the next one starts at SHORT_PCT again.
+      if (!dryRun && unfinished.length) fs.writeFileSync(last, `${JSON.stringify({ ...previous, unfinished: [] })}\n`);
+      return 0;
+    }
     const ts = new Date().toISOString();
     const row = { ts, run_id: `disk-relief-${now}`, task_id: "-", step: "host_cleanup.disk_relief", lane: "deploy", pid: process.pid, dry_run: dryRun, ...result };
     if (dryRun) console.log(JSON.stringify(row));
@@ -290,7 +298,7 @@ export async function main({ env = process.env, argv = process.argv.slice(2), no
       const failing = Object.fromEntries(Object.keys(result.failed ?? {}).map((name) => [name, (previous?.failing?.[name] ?? 0) + 1]));
       const stuck = Object.entries(failing).filter(([, passes]) => passes > 1).map(([name, passes]) => `${name} failed in ${passes} passes in a row`);
       const verdict = stuck.length ? `FAILED: ${stuck.join(", ")}` : "ok";
-      fs.writeFileSync(last, `${JSON.stringify({ at_ms: now, freed_bytes: result.freed_bytes, more: Object.values(result.freed).some(({ more }) => more), failing, verdict })}\n`);
+      fs.writeFileSync(last, `${JSON.stringify({ at_ms: now, freed_bytes: result.freed_bytes, more: Object.values(result.freed).some(({ more }) => more), unfinished: result.disks.filter((disk) => disk.used_pct >= RELIEVED_PCT).map(({ at }) => at), failing, verdict })}\n`);
     }
     return result.failed ? 1 : 0;
   } finally {

@@ -2792,6 +2792,24 @@ export interface StandingRetroDebt {
   dwellCycles: number;
 }
 
+const COUNT_WORDS = ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve", "thirteen",
+  "fourteen", "fifteen", "sixteen", "seventeen", "eighteen", "nineteen"];
+const TENS_WORDS = ["twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety"];
+
+/**
+ * A count below a hundred as a retro writes it: digits, or words such as "Twenty-one". -1 for anything else, which matches no
+ * corpus. W1-T18132: the list stopped at twenty, so from the twenty-first open entry on no retro could pass its own check.
+ */
+function countFromWords(written: string): number {
+  if (/^\d+$/.test(written)) return Number(written);
+  const [first, second, ...more] = written.toLowerCase().split(/[- ]/);
+  const tens = TENS_WORDS.indexOf(first!);
+  if (more.length > 0) return -1;
+  if (tens < 0) return second === undefined ? COUNT_WORDS.indexOf(first!) : -1;
+  const ones = second === undefined ? 0 : COUNT_WORDS.indexOf(second);
+  return ones > 9 || ones < 0 || (second !== undefined && ones === 0) ? -1 : (tens + 2) * 10 + ones;
+}
+
 /** Read the numbered standing corpus, including tombstones, and verify its declared totals. */
 export function readStandingRetroDebt(masterPlan: string): StandingRetroDebt {
   const header = "**(j) THE STANDING DEBT LINE — EACH ENTRY WITH ITS AGE IN CYCLES";
@@ -2800,10 +2818,9 @@ export function readStandingRetroDebt(masterPlan: string): StandingRetroDebt {
     throw new Error("standing-debt section missing or ambiguous");
   }
   const section = masterPlan.slice(start);
-  const summary = /\*\*([A-Za-z]+|\d+) entr(?:y is|ies are) open, with a combined dwell of (\d+) cycles\*\*/.exec(section);
+  const summary = /\*\*([A-Za-z]+(?:[- ][A-Za-z]+)?|\d+) entr(?:y is|ies are) open, with a combined dwell of (\d{1,3}(?:,\d{3})+|\d+) cycles?\*\*/.exec(section);
   if (!summary) throw new Error("standing-debt count or format changed");
-  const words = ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen", "nineteen", "twenty"];
-  const declaredCount = /^\d+$/.test(summary[1]!) ? Number(summary[1]) : words.indexOf(summary[1]!.toLowerCase());
+  const declaredCount = countFromWords(summary[1]!);
   const body = section.slice(0, summary.index);
   const markers = [...body.matchAll(/\*\*\((\d+)\)\*\*/g)];
   if (markers.length === 0) throw new Error("standing-debt numbered corpus missing");
@@ -2818,7 +2835,7 @@ export function readStandingRetroDebt(masterPlan: string): StandingRetroDebt {
     entries.push({ number: i + 1, text, ageCycles: Number(ages[0]![1]) });
   }
   const dwellCycles = entries.reduce((total, entry) => total + entry.ageCycles, 0);
-  if (entries.length !== declaredCount || dwellCycles !== Number(summary[2])) {
+  if (entries.length !== declaredCount || dwellCycles !== Number(summary[2]!.replaceAll(",", ""))) {
     throw new Error("standing-debt entries do not match declared count and dwell");
   }
   return { entries, openCount: entries.length, dwellCycles };
