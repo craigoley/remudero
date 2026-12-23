@@ -141,7 +141,8 @@ export type LogRequestPassResult = { state: "off" | "idle" | "waiting" | "failed
 export function createLogRequestPass(ports: LogRequestPorts): () => Promise<LogRequestPassResult> {
   let lastPollMs = -Infinity;
   let settledHead: string | undefined;
-  const firstSeenUnclaimedMs = new Map<string, number>();
+  /** When this daemon first saw each open request. A Map keeps that order, so it is also the order they are answered in. */
+  const firstSeenMs = new Map<string, number>();
 
   const pass = async (): Promise<LogRequestPassResult> => {
     const destination = ports.destination();
@@ -160,20 +161,23 @@ export function createLogRequestPass(ports: LogRequestPorts): () => Promise<LogR
     };
     const refuse = (id: string, why: string): Promise<LogRequestPassResult> => close(id, "refused", renderLogRefusal(id, why, ports.clock.iso()), { why });
 
-    let waiting = false;
-    for (const [path, entry] of [...files].sort((a, b) => a[0].localeCompare(b[0]))) {
+    const open = new Map([...files].sort((a, b) => a[0].localeCompare(b[0])).flatMap(([path, entry]) => {
       const id = REQUEST_PATH.exec(path)?.[1];
-      if (id === undefined || files.has(answerPath(id))) continue;
+      return id === undefined || files.has(answerPath(id)) ? [] : [[id, entry] as const];
+    }));
+    for (const id of firstSeenMs.keys()) if (!open.has(id)) firstSeenMs.delete(id);
+    for (const id of open.keys()) if (!firstSeenMs.has(id)) firstSeenMs.set(id, ports.clock.now());
+
+    let waiting = false;
+    for (const [id, since] of [...firstSeenMs]) {
+      const entry = open.get(id)!;
       const oversized = entry.size > LOG_REQUEST_MAX_BYTES;
       const text = oversized ? "" : await branch.text(entry);
       const parsed = oversized ? { ok: false as const, why: `the request is larger than ${LOG_REQUEST_MAX_BYTES} bytes` } : parseLogRequest(text);
       const named = parsed.ok ? parsed.request.instance : "instance" in parsed ? parsed.instance : undefined;
       if (named !== undefined && !ports.instance.includes(named)) {
         if (!ports.primary || files.has(seenPath(id))) continue;
-        const nowMs = ports.clock.now();
-        const since = firstSeenUnclaimedMs.get(id) ?? nowMs;
-        firstSeenUnclaimedMs.set(id, since);
-        if (nowMs - since >= LOG_REQUEST_UNSEEN_MS) return await refuse(id, `no daemon answers for "${named}": it is not running, it is parked, or no instance has that name`);
+        if (ports.clock.now() - since >= LOG_REQUEST_UNSEEN_MS) return await refuse(id, `no daemon answers for "${named}": it is not running, it is parked, or no instance has that name`);
         waiting = true;
         continue;
       }
@@ -181,7 +185,10 @@ export function createLogRequestPass(ports: LogRequestPorts): () => Promise<LogR
         if (named === undefined && !ports.primary) continue;
         return await refuse(id, parsed.why);
       }
-      return await answer(id, text, parsed.request, files.get(seenPath(id)));
+      // W1-T18284: a request that waits for memory holds back no smaller one behind it.
+      const result = await answer(id, text, parsed.request, files.get(seenPath(id)));
+      if (result.state !== "waiting") return result;
+      waiting = true;
     }
     settledHead = waiting ? undefined : head;
     return { state: waiting ? "waiting" : "idle" };
