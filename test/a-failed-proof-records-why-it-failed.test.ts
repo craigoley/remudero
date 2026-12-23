@@ -139,8 +139,10 @@ test("W1-T18455 criterion 4: the row of a posted review names the time its proof
   mkdirSync(join(slots, "proof-cpu"), { recursive: true });
   // 90% stalled leaves room for one proof, and a peer has it.
   writeFileSync(peer, JSON.stringify({ pid: 4242, pidNs: "pid:[peer]", host: "peer" }));
-  const before = { PATH: process.env.PATH, RMD_TEST_SLOT_DIR: process.env.RMD_TEST_SLOT_DIR, HOME: process.env.HOME };
+  const before = { PATH: process.env.PATH, RMD_TEST_SLOT_DIR: process.env.RMD_TEST_SLOT_DIR,
+    RMD_TEST_SLOT_PARENT: process.env.RMD_TEST_SLOT_PARENT, HOME: process.env.HOME };
   Object.assign(process.env, { PATH: `${gh.dir}:${before.PATH}`, RMD_TEST_SLOT_DIR: slots, HOME: dir });
+  delete process.env.RMD_TEST_SLOT_PARENT; // A run that holds a test slot ignores this fixture's own slot folder.
   const hostFiles: Record<string, string> = { "/proc/pressure/cpu": "some avg10=90.00 avg60=90.00 avg300=90.00 total=1\n", "/proc/stat": "" };
   const real = fs.readFileSync;
   const read = t.mock.method(fs, "readFileSync", ((path: fs.PathOrFileDescriptor, ...rest: [never]) =>
