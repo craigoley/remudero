@@ -561,7 +561,9 @@ async function forwardLine(line) {
       log "idle_starved: remote probe uncertain; daemon will re-evaluate and may return to quiet mode"
     fi
     sync_tree
+    log "checkout: $(git -C "$TREE" rev-parse HEAD) ($REF)"
     resolve_rmd_on_path
+    supervise_follow_checkout "$freshness_restarts" "$blocked_restarts" "$environmental_restarts"
     continue
   fi
 
