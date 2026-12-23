@@ -3087,6 +3087,8 @@ import { LIVE_EDIT_TREES, runLiveEditLadder, type LiveEditLadderWiring, type Liv
 import { recoveryRefMaintainer } from "./lib/recovery-refs.js";
 import { checkImageDrift, IMAGE_DRIFT_STEP } from "./lib/image-drift.js";
 import {
+  pairedCopyIsLive,
+  pairedCopyLockDir,
   parseInflightLockInfo,
   readInflightLock,
   type InflightLockHandle,
@@ -28737,8 +28739,8 @@ export async function whileWorkerRunLive<T>(runId: string, spawn: () => Promise<
 }
 
 /** W1-T5998 — the orphan sweep's `isRunActive`: this daemon's own run id (its fix workers carry
- *  it), a run it spawned and has not reaped, or a live lock's run id or its prefix before
- *  `:fix-claim:`. A previous daemon's id matches none of these, so its strays are still killed. */
+ *  it), a run it spawned and has not reaped, a sealed copy that a live run child holds, or a live
+ *  lock's run id or its prefix before `:fix-claim:`. A previous daemon's id matches none of these, so its strays are still killed. */
 export function orphanSweepRunActive(
   ownRunId: string,
   inflightDir: string,
@@ -28754,6 +28756,7 @@ export function orphanSweepRunActive(
     liveWorkerRunIds.has(runId) ||
     adoptedRunIds.has(runId) ||
     reviewIsLive(runId) ||
+    pairedCopyIsLive(inflightDir, runId, isPidAlive) ||
     liveInflightRuns(inflightDir, isPidAlive).some((r) => r.runId === runId || r.runId.startsWith(`${runId}:fix-claim:`));
 }
 
@@ -32872,7 +32875,7 @@ export function runInflightLockSweepRung(
 ): InflightSweepResult {
   try {
     const inflightDir = join(config.root, "state", "inflight");
-    const results = [inflightDir, join(inflightDir, "review-workers")]
+    const results = [inflightDir, join(inflightDir, "review-workers"), pairedCopyLockDir(inflightDir)]
       .map((dir) => sweepInflightLocksWithReceipts(dir, ledgerPathFor(config)));
     const swept = { reaped: results.flatMap((r) => r.reaped), kept: results.flatMap((r) => r.kept),
       live: results.flatMap((r) => r.live), unverifiableForeignHost: results.flatMap((r) => r.unverifiableForeignHost) };

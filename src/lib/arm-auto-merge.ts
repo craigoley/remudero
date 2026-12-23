@@ -1790,7 +1790,8 @@ function* ownFilesRefreshSteps(
   const refresh = { ...evidence, ...ownFilesEvidence(own, ownReadings?.prFiles), ...(baseline !== undefined ? { writeOnlyBaseline: baseline } : {}) };
   // A retry after a failed write carries its error: main moved, or the quota is spent, so the check is not asked again.
   const merged = context.error !== undefined || (evidence.planTouch !== undefined && evidence.planTouch !== "untouched") ? undefined
-    : yield* mergedHeadSteps(prUrl, deps, ownReadings, baseEvidence.priorHeadSha);
+    : yield* mergedHeadSteps(prUrl, deps, ownReadings, baseEvidence.priorHeadSha, () => mergedBeforeUpdateSteps(prUrl, deps, { ...baseEvidence, ...refresh, remedy: "direct-merge" }, context));
+  if (merged !== undefined && "outcome" in merged) return { proceed: false, result: merged };
   if (merged?.verdict === "pass") {
     deps.say(`automerge.merged_head_passed (W1-T17930): head ${merged.headSha} type-checks and passes ${merged.suites} suites merged with main ` +
       `${merged.mainSha}, which changed its files ${own.files.join(",")} — not updated: ${prUrl}`);
@@ -1811,11 +1812,15 @@ function* mergedHeadSteps(
   deps: DirectMergePreflightDeps,
   own: OwnFilesReadings | undefined,
   headSha: string | undefined,
-): Steps<MergedHeadJudgement | undefined> {
+  alreadyMerged: () => Steps<ArmAttemptResult | undefined>,
+): Steps<MergedHeadJudgement | ArmAttemptResult | undefined> {
   if (!deps.judgeMergedHead || !deps.mergedHeadMoved || headSha === undefined || own === undefined || own.error !== undefined || !onlyOwnFilesRefresh(own.prFiles, own.mainFiles)) return undefined;
   try {
     const sweep = deps.checksGreenReviewed === true;
     if (!sweep && (yield* step(() => deps.readChecksGreenReviewed?.(prUrl, headSha))) !== true) return undefined;
+    // W1-T18171: the pass's open list can be minutes old, and a check of a merged PR holds the one slot others wait for.
+    const landed = yield* alreadyMerged();
+    if (landed !== undefined) return landed;
     const judged = yield* step(() => deps.judgeMergedHead!(prUrl, headSha, !sweep));
     return judged.headSha === headSha ? judged : { ...judged, verdict: "cannot-run", reason: `the check judged head ${judged.headSha}, not ${headSha}` };
   } catch (e) {
