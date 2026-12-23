@@ -11927,6 +11927,19 @@ components:
             coverage: {type: string, enum: [partial, unavailable]}
             countSemantics: {type: string, enum: [observed_snapshot_not_verified]}
 
+    InboxApprovalProgress:
+      type: object
+      description: >
+        W1-T18005: where the operator's approval of this item stands while it is not filed yet. `queued`, `running` and
+        `waiting` need nothing from the operator; `returned` was handed back and asks them again.
+      required: [state, approvedAt, tries]
+      properties:
+        state: {type: string, enum: [queued, running, waiting, returned]}
+        approvedAt: {type: string, format: date-time}
+        tries: {type: integer, minimum: 0, description: How many tries ended without filing.}
+        nextTryAt: {type: string, format: date-time}
+        reason: {type: string, description: Why the last try did not file it.}
+
     InboxViewItem:
       type: object
       description: >
@@ -11939,6 +11952,8 @@ components:
         keptChanged:
           type: string
           description: Why the previous keep decision lapsed after a material state change.
+        approval:
+          $ref: "#/components/schemas/InboxApprovalProgress"
         from:
           $ref: "#/components/schemas/InboxSender"
         receivedAt:
@@ -13896,6 +13911,8 @@ components:
         keptChanged:
           type: string
           description: Why the previous keep decision lapsed after a material state change.
+        approval:
+          $ref: "#/components/schemas/InboxApprovalProgress"
         from:
           $ref: "#/components/schemas/InboxSender"
         receivedAt:
@@ -13944,6 +13961,8 @@ components:
         keptChanged:
           type: string
           description: Why the previous keep decision lapsed after a material state change.
+        approval:
+          $ref: "#/components/schemas/InboxApprovalProgress"
         from:
           $ref: "#/components/schemas/InboxSender"
         receivedAt:
@@ -13987,6 +14006,8 @@ components:
         keptChanged:
           type: string
           description: Why the previous keep decision lapsed after a material state change.
+        approval:
+          $ref: "#/components/schemas/InboxApprovalProgress"
         retirement:
           $ref: '#/components/schemas/InboxRetirement'
         needsTriageReason:

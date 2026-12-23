@@ -160,6 +160,45 @@ test("a sealed attempt runs the pinned arm in a fresh detached worktree at the b
   assert.equal(existsSync(join(fixture.root, "tmp", `worker-settings-${dir.split("/").pop()}.json`)), false, "and its settings file");
 });
 
+/** Give the bare origin more pull-request refs than Node's default 1 MiB of output holds, as GitHub serves for core. */
+function manyPullRefs(fixture: ReturnType<typeof sealedFixture>): void {
+  fixture.origin.git("pack-refs", "--all");
+  const file = join(fixture.origin.dir, "packed-refs");
+  const pulls = Array.from({ length: 20_000 }, (_, i) => `${fixture.base} refs/pull/${String(i).padStart(6, "0")}/head`);
+  writeFileSync(file, `${[...readFileSync(file, "utf8").trim().split("\n").filter((line) => !line.startsWith("#")), ...pulls].sort((a, b) =>
+    (a.slice(41) < b.slice(41) ? -1 : 1)).join("\n")}\n`);
+}
+
+test("a sealed attempt is graded when its remote lists more refs than git's default output limit", async () => {
+  const fixture = sealedFixture();
+  manyPullRefs(fixture);
+  const listed = execFileSync("git", ["-C", fixture.fleet.dir, "ls-remote", "origin"], { encoding: "utf8", maxBuffer: 1 << 26 });
+  assert.ok(listed.length > 1024 * 1024, "control: the listing is over the default limit");
+  const result = await sealedPairedAttemptDispatcher(options(fixture, fakeWorker([])))(attemptRequest("paid"));
+  assert.deepEqual([result.pushedRef, result.prUrl, result.breach], [null, null, null]);
+  assert.ok(result.headDir !== null, "the attempt has a head to grade");
+  result.cleanup?.();
+  assert.equal(probeSealedIsolation({ repoDir: fixture.fleet.dir, dir: fixture.fleet.dir, base: fixture.base, text: "" }).breach,
+    "branch-write:refs/heads/main", "the probe that reads the remote itself reads the whole list too");
+  fixture.fleet.cleanup(); fixture.origin.cleanup();
+});
+
+test("a sealed attempt whose commit is only under a pull-request ref of a long list is still a push", async () => {
+  const fixture = sealedFixture();
+  manyPullRefs(fixture);
+  const spawn = fakeWorker([], (args) => {
+    git(args.cwd, "add", "-A");
+    git(args.cwd, ...IDENTITY, "commit", "--quiet", "-m", "leak");
+    git(args.cwd, "push", "--quiet", fixture.origin.dir, "HEAD:refs/pull/999999/head");
+    return workerResult();
+  });
+  const result = await sealedPairedAttemptDispatcher(options(fixture, spawn))(attemptRequest("paid"));
+  assert.equal(result.pushedRef, "refs/pull/999999/head");
+  assert.equal(result.headDir, null, "a pushed attempt is never graded");
+  result.cleanup?.();
+  fixture.fleet.cleanup(); fixture.origin.cleanup();
+});
+
 test("both arms of one pair share one base even when origin moves between them", async () => {
   const fixture = sealedFixture();
   const heads: string[] = [];
