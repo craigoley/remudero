@@ -199,26 +199,39 @@ test("W1-T17930 criterion 2: a conflict, a type error, a failing suite, an unfin
 });
 
 test("W1-T17930 criterion 3: a main or a head that moved during the check or before the write is never merged on the old answer", async (t) => {
+  let moves = 0;
+  // Main changes the PR's own file again: since W1-T18112 a pass outlives a main change to other files.
   const advance = (w: World, ref: "main" | "pr") => {
     w.origin.git("checkout", "-q", ref);
-    const sha = commit(w.origin, { "src/other.ts": `export const other = "${ref}";\n` }, "moved");
+    const sha = commit(w.origin, ref === "main" ? { "src/shared.ts": shared(undefined, `export const label = (): string => "${++moves}";`) }
+      : { "src/other.ts": "export const other = \"pr\";\n" }, "moved");
     if (ref === "pr") w.origin.git("update-ref", `refs/pull/${PR}/head`, sha);
+  };
+  // The first time main outruns a pass, nothing is written and the check is asked again on a later pass.
+  const assertAskedAgain = (w: World, p: Pass): void => {
+    assert.equal(p.outcome, "direct-merge-preflight-refused", p.said);
+    assert.deepEqual([p.updates, p.armed, p.merges.length, p.row.reason, p.check.verdict], [0, 0, 0, "merged_head_check_running", "running"]);
+    assert.match(String(p.check.reason), new RegExp(`main moved from ${w.mainSha}`));
+    assertClean(w);
   };
   for (const ref of ["main", "pr"] as const) {
     await t.test(`${ref} during the check`, async (sub) => {
       const w = world(sub);
       const real = arm.mergedHeadDeps(w.config, { ...w.ports, sandbox: () => { advance(w, ref); return w.ports.sandbox!(); } });
-      assertUpdated(w, await inside(w, (shim) => pass(w, shim, real)), new RegExp(`the head moved from|main moved from ${w.mainSha}`));
+      if (ref === "main") assertAskedAgain(w, await inside(w, (shim) => pass(w, shim, real)));
+      assertUpdated(w, await inside(w, (shim) => pass(w, shim, real)), ref === "main" ? /^main moved from .*, changing src\/shared\.ts$/ : /the head moved from/);
     });
     await t.test(`${ref} before the write`, async (sub) => {
       const w = world(sub);
       const real = arm.mergedHeadDeps(w.config, w.ports);
-      assertUpdated(w, await inside(w, (shim) => pass(w, shim, { judgeMergedHead: async (...args) => {
+      const once = () => inside(w, (shim) => pass(w, shim, { judgeMergedHead: async (...args) => {
         const judged = await real.judgeMergedHead(...args);
         assert.equal(judged.verdict, "pass", judged.reason);
         advance(w, ref);
         return judged;
-      } })), new RegExp(`the head moved from|main moved from ${w.mainSha}`));
+      } }));
+      if (ref === "main") assertAskedAgain(w, await once());
+      assertUpdated(w, await once(), ref === "main" ? /^main moved from .*, changing src\/shared\.ts$/ : /the head moved from/);
     });
   }
   await t.test("an unread main before the write", async (sub) => {
