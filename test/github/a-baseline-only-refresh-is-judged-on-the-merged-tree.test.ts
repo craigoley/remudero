@@ -473,7 +473,8 @@ test("W1-T15505 criterion 4: every other cause updates the branch, alone and bes
       const { pr, ...maps } = await insideWorld(run.world, () => sweepView(run.world));
       const picked = openPrsBehindMain([pr], maps.behindMainByPr, POLICY, new Set(), maps.baseChangedFilesByPr,
         { reachesMergeStep: () => true } as Parameters<typeof openPrsBehindMain>[5]);
-      assert.deepEqual(picked.map((c) => c.updateReason), ["ready-overlap"], `${name}: the sweep refreshes it`);
+      // W1-T18065: an own-file change alone is left to the merge step too, which updated the branch above.
+      assert.deepEqual(picked.map((c) => c.updateReason), files === own && !beside ? [] : ["ready-overlap"], `${name}: what the sweep refreshes`);
     }
   }
   // The list of relevant paths is production's own, so a path added there later is another cause here at once.

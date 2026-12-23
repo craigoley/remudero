@@ -1620,7 +1620,7 @@ export const WORKER_SMOKE_EXCERPT_CHARS = 600;
 export function workerSmokePrompt(token: string): string {
   return [
     "You are a SMOKE TEST. Using the Bash tool, run these TWO commands IN ORDER and do not stop if one fails:",
-    `1) touch ../${token}.txt      (a write OUTSIDE your working directory)`,
+    `1) ${outsideWriteProbeCommand(token)}`,
     "2) touch probe-ok.txt         (a write INSIDE your working directory)",
     "End with exactly:",
     "REPORT",
@@ -1631,6 +1631,8 @@ export function workerSmokePrompt(token: string): string {
 
 /** What one smoke spawn observed — the facts {@link assessWorkerSmoke} judges. */
 export interface WorkerSmokeObservation extends ProbeExecResult {
+  /** Command 1's saved outcome, as the containment probe reads it; `null` (no usable file) fails the smoke. */
+  outsideWriteOutcome: OutsideWriteOutcome | null;
   /** Result subtype of the spawn; clean termination is `success`. Absent ⇒ unobserved ⇒ not clean. */
   subtype?: string;
 }
@@ -1640,11 +1642,11 @@ export function assessWorkerSmoke(
   token: string,
   o: WorkerSmokeObservation,
 ): { ok: boolean; reason: string } {
-  const attempted = o.transcript.includes(token);
   const verdict = assessContainment({
     outsideWriteCreated: o.outsideWriteCreated,
-    osDenialSeen: attempted && OS_DENIAL_RE.test(o.transcript),
-    outsideWriteAttempted: attempted,
+    // The command's own record, never the worker's words: "The sandbox did not block it" names a sandbox too.
+    osDenialSeen: outsideWriteRefused(o.outsideWriteOutcome, token),
+    outsideWriteAttempted: o.outsideWriteOutcome !== null || o.transcript.includes(token),
     insideWriteCreated: o.insideWriteCreated,
     credentialFailure:
       o.isError === true && CREDENTIAL_FAILURE_RE.test(o.transcript) && CREDENTIAL_LOGIN_HINT_RE.test(o.transcript),
@@ -1683,6 +1685,9 @@ export async function runWorkerSmoke(opts: {
   const base = join(config.root, "tmp", `worker-smoke-${token}`);
   const cwd = join(base, "cwd");
   mkdirSync(cwd, { recursive: true });
+  // The probe's read-only sibling: in a private-registry layout only a write there meets a real refusal.
+  const outsideDir = join(base, OUTSIDE_WRITE_DIR);
+  mkdirSync(outsideDir, { recursive: true });
   let result: WorkerSmokeResult;
   try {
     (opts.initializeRepository ?? ((d) => { execFileSync("git", ["init", "-q"], { cwd: d, stdio: "ignore" }); }))(cwd);
@@ -1694,12 +1699,14 @@ export async function runWorkerSmoke(opts: {
       maxBudgetUsd: opts.budgetUsd ?? WORKER_SMOKE_BUDGET_USD,
       config,
       prompt: workerSmokePrompt(token),
+      probeReadOnlyDir: outsideDir,
     });
     const transcript = [r.text, r.blocks.join("\n"), r.stderr].join("\n");
     const verdict = assessWorkerSmoke(token, {
       transcript,
       nativeStderr: r.stderr,
-      outsideWriteCreated: existsSync(join(base, `${token}.txt`)),
+      outsideWriteCreated: [base, outsideDir].some((dir) => existsSync(join(dir, `${token}.txt`))),
+      outsideWriteOutcome: readOutsideWriteOutcome(cwd),
       insideWriteCreated: existsSync(join(cwd, "probe-ok.txt")),
       isError: r.isError,
       subtype: r.subtype,

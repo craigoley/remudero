@@ -2107,6 +2107,9 @@ export interface TestSlotLease {
   childEnvironment?: Record<string, string>;
   /** Lets a process with a live event loop beat this legacy reservation while its owner blocks. */
   heartbeat?: TestSlotHeartbeatHandle;
+  /** W1-T18021: whether a review proof waits for a slot now, so a long background run can give this one back between two
+   *  pieces of its work. Absent when no slot is held; false when this lease's line cannot be read. */
+  reviewWaits?(): boolean;
   refresh(): void;
   release(): void;
 }
@@ -2910,6 +2913,15 @@ function* testSlotPolls(label: string, opts: TestSlotOptions, maximum: number,
               } : {}),
               note: `host-wide test slot ${i}/${slots} (${scope}: ${dir})` +
                 `${announced ? `, after waiting ${Math.round(waitedMs / 1000)}s` : ""}; --test-concurrency=${concurrency}, niced${basisNote}; ${describeAdmission(admission)}`,
+              reviewWaits: () => {
+                if (!queueEnabled) return false;
+                try { return readTestSlotQueue(dir, judge, row => log(JSON.stringify({ ...row, by: label }))).some(t => t.ticket.reviewProof === true); }
+                catch (error) {
+                  // An unreadable line names no review; the holder keeps its slot, as it did before anyone could ask.
+                  cleanupLog({ step: "test_slot.queue_unavailable", label, dir: testSlotQueueDir(dir), error: String(error) });
+                  return false;
+                }
+              },
               refresh: () => {
                 if (!held) return;
                 const refreshMutation = acquireSlotMutation(path);

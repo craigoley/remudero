@@ -213,7 +213,7 @@ test("W1-T1209: the existing doctor arms are unchanged", () => {
   // worktrees, a matching node pin and no provider capacity reading at all, so all six read OK.
   assert.equal(
     report.checks.length,
-    preExisting.length + 8,
+    preExisting.length + 9, // tick-step (W1-T18104) is the ninth
     "repair-stall, sweep-liveness, checkout-depth, worktree-base, node-version-pin, capture-surfaces and " +
       "provider-capacity and cash-spendability all joined the report",
   );
@@ -368,7 +368,7 @@ test("W1-T1236: the existing doctor arms are unchanged", () => {
   // so all four read OK.
   assert.equal(
     report.checks.length,
-    preExisting.length + 7,
+    preExisting.length + 8, // tick-step (W1-T18104) is the eighth
     "sweep-liveness, checkout-depth, worktree-base, node-version-pin, capture-surfaces and provider-capacity " +
       "and cash-spendability all joined the report",
   );
