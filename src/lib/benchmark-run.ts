@@ -933,7 +933,7 @@ export function benchmarkNonDispatchSpawn(
     : laneOrReader.readTask;
   return async (requested) => {
     // The host memory budget reserves (and learns) by class, and the lane names it: a caller's own class still wins.
-    const args: SpawnWorkerArgs = { ...requested, workerClass: requested.workerClass ?? workerClassOfLane(lane) };
+    const args: SpawnWorkerArgs = { ...requested, workerClass: requested.workerClass ?? workerClassOfLane(lane), memoryLane: lane };
     // W1-T4613: the caller already receipts this worker; a second pair would count it twice.
     if (callerOwnsBenchmarkReceipt(args)) return raw(args);
     let observedAssignmentId: string | undefined;

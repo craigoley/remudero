@@ -36,6 +36,8 @@ export interface TestSlotTicket {
   /** W1-T18020: true for a review proof, which goes ahead of other waiting work. The WRITER says so, never a reader from
    *  the label: a waiter on older code then never sees this order while its peers follow it, so no line stands still. */
   reviewProof?: true;
+  /** W1-T18129: when this waiter's turn in the CPU line counts from, where that is before it arrived; the line reads it. */
+  turnAt?: string;
   /** The suite work this waiter was priced at, in ms; absent until its selection has a price. */
   costMs?: number;
 }
