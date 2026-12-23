@@ -3672,6 +3672,10 @@ export function learningDuplicateViolation(
 
 // ── Aggregator ────────────────────────────────────────────────────────────────
 
+/** W1-T17982: a React component is reached by rendering it, `<WorldDrive`. A type argument (`useRef<Car`) is not a render,
+ *  so nothing word-like may stand before the bracket. */
+const JSX_OPENING = /(?:^|[^\w$])<([A-Z][\w$]*)/;
+
 /** CALL-SITE — the code is REACHED, not merely that it exists. NO EXISTING GATE CATCHES IT:
  *  `lint-plan` never opens src/, `tsc` is satisfied because a TEST is an importer,
  *  `coverage-ratchet` because a unit test covers 100% of it, and the reviewer runs those same tests.
@@ -3703,8 +3707,8 @@ export function callSiteViolations(task: Task, opts: LintOpts = {}): LintViolati
     const m = /^grep:\s*(.+?)\s+in\s+(\S+)\s*$/i.exec(String(c.proof).trim());
     if (!m) return undefined;
     const [, pattern, path] = m;
-    // A CALL, not a mention: the pattern must demand an invocation…
-    if (!pattern.includes("(")) return undefined;
+    // A CALL, not a mention: the pattern must demand an invocation, or in a .tsx file a rendered component…
+    if (!pattern.includes("(") && !(path.endsWith(".tsx") && JSX_OPENING.test(pattern))) return undefined;
     // …in a src/ file, not a test. Tests prove behavior; they do not prove production reachability.
     if (!path.startsWith("src/") || (!path.endsWith(".ts") && !path.endsWith(".tsx")) || path.includes("*")) return undefined;
     return { pattern, path };
@@ -3714,7 +3718,8 @@ export function callSiteViolations(task: Task, opts: LintOpts = {}): LintViolati
   const heldProofs = proofs.filter((p) => opts.moduleExists!(p.path));
   const createdCovered = created.length === 0 || heldProofs.some((p) => !created.includes(p.path));
   const missingExports = addedExports.filter(
-    (e) => !heldProofs.some((p) => p.path !== e.path && p.pattern.includes(`${e.symbol}(`)),
+    (e) => !heldProofs.some((p) => p.path !== e.path &&
+      (p.pattern.includes(`${e.symbol}(`) || (p.path.endsWith(".tsx") && JSX_OPENING.exec(p.pattern)?.[1] === e.symbol))),
   );
 
   if (createdCovered && missingExports.length === 0) return [];
@@ -3733,7 +3738,7 @@ export function callSiteViolations(task: Task, opts: LintOpts = {}): LintViolati
       message:
         `task ${task.id} adds ${subjects.join(", ")} but no acceptance criterion proves a CALL SITE ` +
         `for it. Add one of the form: grep: <symbol>( in <the file that calls it> — the open paren is ` +
-        `required (a bare symbol name passes on a comment), and the path must be a different src/ ` +
+        `required (a bare symbol name passes on a comment), or grep: <Component in <the .tsx file that renders it>, and the path must be a different src/ ` +
         `file that EXISTS in the tree today; never invent a caller file or add one to files:. A task ` +
         `that adds no src module (a recon or docs task) removes the src path from files: and drops ` +
         `the claim.${testNote} WHAT "UNREACHED" MEANS HERE, because the word names three different sets and a ` +

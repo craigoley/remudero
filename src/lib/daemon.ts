@@ -1285,6 +1285,9 @@ export interface DaemonOpts {
   bootCadenceGateBoundMs?: number;
   /** How long a running tick goes before the due timer checks auto-triage again (default {@link AUTO_TRIAGE_REARM_MS}). */
   autoTriageRearmMs?: number;
+  /** W1-T17994: the least time between the end of one feedback landing and the start of the next, whichever path asks
+   *  for it (default: one poll interval, the pace an idle loop has always landed at). */
+  feedbackLandingRearmMs?: number;
   /** How long a lifetime runs before a freshness restart may take it (default {@link FRESHNESS_MIN_LIFETIME_MS}, the
    *  operator ruling of 2026-10-17). A test of a different restart mechanic passes 0 to reach it at once. */
   freshnessMinLifetimeMs?: number;
@@ -1962,6 +1965,8 @@ export interface DaemonDeps {
   recordIdleBoundary?: (readSinceMs: number) => void;
   /** Complete, readable target-repo PR board count; undefined or throw means unknown, never empty. */
   confirmedOpenPrCount?: () => number | undefined;
+  /** The titles of that board's open pull requests, so a plan does not ask for work already in progress. */
+  openPrTitles?: () => readonly string[];
   buildDispatchValueContext?: (plan: Plan, isMerged: MergedSet) => DispatchValueContext | undefined;
   /** W1-T3216 — the ledger's RAW lines, for {@link resolveReleasedIds}: a console KICK for an
    *  operator-released `verify: human` task must be admitted here too, or the release works from
@@ -5583,16 +5588,20 @@ export async function runDaemon(
     const signature = JSON.stringify(row);
     if (signature === drainedQueueSignature) return;
     drainedQueueSignature = signature;
-    log("product_plan.drained_queue", { ...row, dispatchable: 0, open_prs: 0 });
+    log("product_plan.drained_queue", { ...row, dispatchable: 0, open_prs: deps.confirmedOpenPrCount?.() ?? null });
   };
-  /** Called with nothing dispatchable. True while its plan run is live or due, so the idle exit waits for it. */
+  /**
+   * Called with no task left to start. True while its plan run is live or due, so the idle exit waits for it.
+   * W1-T17979: open pull requests do not stop it. One that waits for a person held a product's planner for a day, and a
+   * plan asked for only after the last merge leaves the product idle for the whole time the plan takes.
+   */
   const planDrainedQueue = async (planned: Plan, isMerged: MergedSet, admissionHold: () => string | undefined): Promise<boolean> => {
     try {
       // An unknown PR board or merge credit is not a drained queue.
-      if (deps.confirmedOpenPrCount?.() !== 0 || deps.pendingKicks?.().length || deps.pendingPrActions?.().length) return false;
+      if (deps.confirmedOpenPrCount?.() === undefined || deps.pendingKicks?.().length || deps.pendingPrActions?.().length) return false;
       if (planned.tasks.some((task) => deps.isCreditIndeterminate?.(task.id))) return false;
       const merged = planned.tasks.filter((task) => isMerged(task.id)).map(({ id, title }) => ({ id, title }));
-      const { hold, repeat, ...row } = await deps.drainedQueuePlan!({ merged, admissionHold });
+      const { hold, repeat, ...row } = await deps.drainedQueuePlan!({ merged, openPrTitles: deps.openPrTitles?.() ?? [], admissionHold });
       if (repeat) drainedQueueSignature = JSON.stringify(row);
       else logDrainedQueue(row);
       return hold;
@@ -9199,6 +9208,27 @@ export async function runDaemon(
       },
     };
   };
+  // Feedback-landing sweep, so an entry captured or failed to land BETWEEN polls is still found within about one poll
+  // interval. Best-effort (W1-T530 part ii). W1-T17994: an iteration can last hours, or a few seconds, so its top and
+  // the due timer share one flight and one interval: whichever asks first once the interval has passed runs it.
+  let lastFeedbackLandingAtMs: number | undefined;
+  const feedbackLanding = cadenceFlight(async (): Promise<void> => {
+    try {
+      const result = await deps.sweepFeedbackLanding!();
+      log("daemon.feedback_landing_sweep", {
+        landed: result.landed,
+        pushed: result.pushed ?? false,
+        file_count: result.files.length,
+      });
+    } catch (e) {
+      log("daemon.feedback_landing_sweep.failed", { error: String((e as Error)?.message ?? e) });
+    } finally {
+      lastFeedbackLandingAtMs = daemonClock.now();
+    }
+  });
+  const feedbackLandingRearmMs = opts.feedbackLandingRearmMs ?? pollIntervalMs;
+  const feedbackLandingRearmed = (): boolean =>
+    lastFeedbackLandingAtMs !== undefined && daemonClock.now() - lastFeedbackLandingAtMs >= feedbackLandingRearmMs;
   const tickSweepsWired = deps.sweepOrphans !== undefined || deps.sweepFeedbackLanding !== undefined || deps.checkGithubPosture !== undefined;
   const tickSweeps = cadenceFlight(async (): Promise<void> => {
     // Orphan sweep, on the same once-per-iteration cadence as the reconciler above; boot already runs it
@@ -9212,21 +9242,7 @@ export async function runDaemon(
       }
     }
 
-    // Feedback-landing sweep, on the same once-per-iteration cadence; boot already runs it once. This is
-    // the per-poll half, so an entry captured or failed to land BETWEEN polls is still found within one
-    // cycle. Best-effort (W1-T530 part ii).
-    if (deps.sweepFeedbackLanding) {
-      try {
-        const result = await deps.sweepFeedbackLanding();
-        log("daemon.feedback_landing_sweep", {
-          landed: result.landed,
-          pushed: result.pushed ?? false,
-          file_count: result.files.length,
-        });
-      } catch (e) {
-        log("daemon.feedback_landing_sweep.failed", { error: String((e as Error)?.message ?? e) });
-      }
-    }
+    if (deps.sweepFeedbackLanding && (lastFeedbackLandingAtMs === undefined || feedbackLandingRearmed())) await feedbackLanding.run();
 
     // GitHub-side posture drift check, on the same once-per-iteration cadence. The hook throttles the actual read to
     // at most once a day, so most ticks cost nothing. A non-empty return is LEDGERED — never gated, never a continue,
@@ -9517,6 +9533,7 @@ export async function runDaemon(
   const payOwedCadences = (readOnly: Promise<unknown>): Promise<unknown>[] => {
     const paid: Promise<unknown>[] = [];
     if (tickSweeps.owed()) paid.push(tickSweeps.run());
+    else if (feedbackLandingRearmed()) paid.push(feedbackLanding.run());
     if (spendGatesOpen && retroCadence.owed()) {
       paid.push(readOnly.then(() => (spendGatesOpen && retroCadence.owed() ? retroCadence.run() : undefined)));
     }
@@ -11288,10 +11305,12 @@ export async function runDaemon(
         await held("stop_interphase_review_clock", stopInterphaseReviewClock());
         return held("stop_for_freshness", stopForFreshness(staleReviewerIdleFreshness));
       }
-      const drainedPlanHolds = deps.drainedQueuePlan !== undefined && dispatchableNow === 0 && await held("drained_queue_plan", planDrainedQueue(planForBatch, isMerged, () => {
+      const drainedPlanHolds = deps.drainedQueuePlan !== undefined && dispatchableNow <= tickOpenPr.size && await held("drained_queue_plan", planDrainedQueue(planForBatch, isMerged, () => {
         if (!spendThisTick) return "boot_cadences_deferred";
         const admission = holdWorkerAdmission("drained_queue_plan");
         if (admission) return admission.reason;
+        // More tasks would only wait while the open pull requests already hold builds back.
+        if ((laneBudgetBackoff({ laneCount, openPrBackoff: openPrBackoff() })?.tier ?? "full") !== "full") return "open_prs_hold_builds";
         const verdict = checkDispatchGovernors(deps, dailyCostCeilingUsd);
         return verdict && `governor:${verdict.kind}`;
       }));
