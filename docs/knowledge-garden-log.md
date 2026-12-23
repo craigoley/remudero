@@ -165,3 +165,9 @@ Learnings used when offered: 22%. Dangling Why pointers: 1.
 - retire a-lowered-ceiling-is-rederived-on-current-main: Workers offered it have rarely used it, compared with other learnings.
 
 Learnings used when offered: 22%. Dangling Why pointers: 1.
+
+## Pass 2026-12-22T23:24:21.179Z
+
+- retire rules-must-sweep-the-existing-queue: Workers offered it have rarely used it, compared with other learnings.
+
+Learnings used when offered: 23%. Dangling Why pointers: 1.
