@@ -1254,7 +1254,7 @@ import {
   buildPlanPrBody,
   bodyNeedsAcceptanceRepair,
   createPlanPrRest,
-  approvePlanPrPreflight, planPrPreflight,
+  approvePlanPrPreflight, planPrPreflight, type ProofAnswers,
   planPrPreflightAllows,
   planPrPreflightAsync,
   refuseRedPlanPr,
@@ -1416,6 +1416,7 @@ import {
   renderAuthorityReport,
   type AuthorityReport,
 } from "./lib/authority.js";
+import { approveEach } from "./lib/approve-each.js";
 import {
   collectCiFailureCorpus,
   rollupAtSha,
@@ -38982,8 +38983,11 @@ export async function approveCommand(
     github?: GitHub;
     /** W1-T14312: how an undrafted operator-only proposal is drafted when the operator approves it (default: the real batch). */
     draftBatch?: typeof draftProposalBatch;
+    /** W1-T18376: proof answers shared by the runs of one `--each`, so a group tried again doesn't run its proofs again. */
+    proofAnswers?: ProofAnswers;
   } = {},
 ): Promise<number> {
+  if (rest.includes("--each")) return approveEachCommand(rest.filter((token) => token !== "--each"), deps);
   const proposalId = rest[0];
   if (rest.some(id => id.startsWith("improvement:")) && (rest.length !== 1 || deps.reviewedImprovement === undefined)) {
     console.error("rmd approve: review and file this improvement's exact completed draft through its saved conversation");
@@ -39316,7 +39320,7 @@ export async function approveCommand(
   // W1-T5348: the committed shards and the title are preflighted before the push. The body is authored later by
   // buildPlanPrBody, which already refuses a proof that does not discriminate, so it is not re-checked here.
   const preflightApprovePush = (path: string, branch: string, id: string): void =>
-    refuseRedPlanPr(approvePlanPrPreflight({ cwd: path, title: approvePrTitle(id), body: "", ...(filing.destination ? { codeRoot: repoRoot } : {}) }, { log }),
+    refuseRedPlanPr(approvePlanPrPreflight({ cwd: path, title: approvePrTitle(id), body: "", ...(filing.destination ? { codeRoot: repoRoot } : {}) }, { log, proofAnswers: deps.proofAnswers }),
       { lane: "approve", branch, log });
   const branchFiledTaskIds = (path: string): string[] =>
     execFileSync("git", ["-C", path, "diff", "origin/main...HEAD", "--", "plan/tasks.yaml", "plan/tasks.d"], { encoding: "utf8" })
@@ -39778,6 +39782,34 @@ function mintFromPublicMain<T>(
   }
 }
 
+/** W1-T18376: `rmd approve --each <id> …`, the fleet lane's form. {@link approveEach} decides; this runs one approve per group. */
+async function approveEachCommand(ids: string[], deps: NonNullable<Parameters<typeof approveCommand>[1]>): Promise<number> {
+  if (ids.length === 0 || ids.some((id) => id.startsWith("--") || namesATask(id))) {
+    console.error("rmd approve --each: name the proposals to file, with no other flag and no task id");
+    return 2;
+  }
+  const ledgerPath = ledgerPathFor(deps.config ?? loadConfig());
+  const startedAt = (deps.clock ?? systemClock).iso();
+  const shared = { ...deps, proofAnswers: new Map() satisfies ProofAnswers };
+  return approveEach(ids, {
+    approve: async (group) => {
+      const progress = { pushed: false };
+      try {
+        const code = group.length === 1 ? await approveCommand([...group], shared) : await approveBatchCommand([...group], { ...shared, progress });
+        return { code, pushed: progress.pushed };
+      } catch (error) {
+        // deliberate: the failed run already recorded its own error; the group is tried again in smaller parts.
+        console.error(`rmd approve --each: ${String((error as Error)?.message ?? error)}`);
+        return { code: 1, pushed: progress.pushed };
+      }
+    },
+    settled: (group) => new Set(readLedgerLines(ledgerPath).flatMap((row) =>
+      (row.step === "ratify.approved" || row.step === "ratify.approve_refused") && typeof row.ts === "string" && row.ts >= startedAt &&
+        typeof row.task_id === "string" && group.includes(row.task_id) ? [row.task_id] : [])),
+    note: (step, extra) => appendLedger(ledgerPath, { run_id: `APPROVE-EACH-${startedAt}`, task_id: "BATCH", step, lane: "approve", ...extra }),
+  });
+}
+
 /**
  * `rmd approve <P##> <P##> ...` (N >= 2) — the EXPLICIT-BATCH counterpart of {@link approveCommand} (W1-T2471): ships every READY member of a batch of
  * NAMED proposals into ONE branch, ONE commit, ONE folded MASTER-PLAN.md block and ONE plan PR, instead of one full PR lifecycle (+ one advisory reviewer
@@ -39790,7 +39822,7 @@ function mintFromPublicMain<T>(
  */
 async function approveBatchCommand(
   rest: string[],
-  deps: { config?: Config; gateway?: RatifyGateway; batchGateway?: RatifyBatchGateway } = {},
+  deps: { config?: Config; gateway?: RatifyGateway; batchGateway?: RatifyBatchGateway; progress?: { pushed: boolean }; proofAnswers?: ProofAnswers } = {},
 ): Promise<number> {
   const proposalIds = rest;
   const config = deps.config ?? loadConfig();
@@ -39945,7 +39977,11 @@ async function approveBatchCommand(
       execFileSync("git", ["-C", batchWorktree, "add", "--", ...allWrittenPaths], { stdio: "inherit" });
       const message = approveBatchCommitMessage(payloads);
       execFileSync("git", ["-C", worktreePath, "commit", "-m", message], { stdio: "inherit" });
+      // W1-T18376: the checks the single form runs before its push. One red member would hold every other on a red PR.
+      refuseRedPlanPr(approvePlanPrPreflight({ cwd: batchWorktree, title: message.split("\n")[0]!, body: "", ...(filing.destination ? { codeRoot: repoRoot } : {}) }, { log, proofAnswers: deps.proofAnswers }),
+        { lane: "approve-batch", branch, log });
       batchPushed = "unknown"; // W1-T9488: a push that throws leaves the branch's ids unknowable
+      if (deps.progress) deps.progress.pushed = true;
       gitPushRunBranch(worktreePath);
       batchPushed = pushedBranchIds(worktreePath, log);
       return branch;
@@ -43781,9 +43817,9 @@ const COMMANDS: readonly CommandSpec[] = [
   },
   {
     name: "approve",
-    syntax: "rmd approve <P##> [<P##> ...]",
+    syntax: "rmd approve [--each] <P##> [<P##> ...]",
     summary: "Ratify one or more READY proposals through the gate into a plan PR.",
-    detail: "one bit ratifies through the gate (MASTER-PLAN P25(ii), W1-T111): re-classifies each named <P##> live against the SAME facts `rmd inbox` would show; valid ONLY for a currently-READY proposal, refused (naming the state) with zero git/gh side effects otherwise; on READY, ships the cached draft's fragment + stamp VERBATIM into a plan PR (one branch, one PR) that rides the full gate (ci-gate + remudero-review) before auto-merge is armed — nothing auto-files without the bit; ledgers exactly one ratify.approved/ratify.approve_refused line per named proposal. NAMING TWO OR MORE ids (W1-T2471) batches them into ONE branch/commit/MASTER-PLAN block/PR instead of one PR lifecycle each — an unready member is SKIPPED (its own reason ledgered) without blocking or aborting the rest; this is an EXPLICIT set only, never an implicit approve-everything-ready",
+    detail: "one bit ratifies through the gate (MASTER-PLAN P25(ii), W1-T111): re-classifies each named <P##> live against the SAME facts `rmd inbox` would show; valid ONLY for a currently-READY proposal, refused (naming the state) with zero git/gh side effects otherwise; on READY, ships the cached draft's fragment + stamp VERBATIM into a plan PR (one branch, one PR) that rides the full gate (ci-gate + remudero-review) before auto-merge is armed — nothing auto-files without the bit; ledgers exactly one ratify.approved/ratify.approve_refused line per named proposal. NAMING TWO OR MORE ids (W1-T2471) batches them into ONE branch/commit/MASTER-PLAN block/PR instead of one PR lifecycle each — an unready member is SKIPPED (its own reason ledgered) without blocking or aborting the rest; this is an EXPLICIT set only, never an implicit approve-everything-ready. `--each` (W1-T18376, the fleet lane's form) settles every named id on its own: a run that fails before its push is tried again in halves, so one draft that can't be filed never holds the others",
   },
   {
     name: "decline",
