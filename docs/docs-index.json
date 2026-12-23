@@ -1682,6 +1682,12 @@
       "grepHint": "Merged projection phase seams"
     },
     {
+      "path": "docs/recon/merged-task-proof-correction-precedent.md",
+      "title": "Merged-task proof corrections: history and current rule",
+      "summary": "W1-T11669 and W1-T11687 do not establish a historical precedent for correcting an already-merged target task. The actual corrections landed before both target…",
+      "grepHint": "Merged-task proof corrections: history and current rule"
+    },
+    {
       "path": "docs/recon/open-prs-rest-saved-producer-delta.md",
       "title": "Recon the saved open-prs-rest producer and cache delta before any scope amendment is drafted",
       "summary": "The sweep uses GitHub's changed-file list to decide whether a filing can enter the plan review lane.",
