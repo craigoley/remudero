@@ -23,6 +23,11 @@ run_bounded() {
   if command -v timeout >/dev/null 2>&1; then timeout 45 "$@"; else "$@"; fi
 }
 
+ledger_wake() {
+  printf '{"ts":"%s","run_id":"IDLE-UPKEEP","task_id":"DAEMON","step":"daemon.idle_starved.%s","lane":"daemon","repo":"%s","idle_since":"%s"}\n' \
+    "$(date -u +%Y-%m-%dT%H:%M:%S.000Z)" "$1" "$repo" "$since" >> "$state/ledger.ndjson" || exit 2
+}
+
 # Console controls, inbox replies and a restart request are work even when the GitHub board is still empty.
 for pattern in "$state"/KICK_REQUESTED-* "$state"/PR_ACTION_REQUESTED-*; do
   if [ -e "$pattern" ]; then exit 10; fi
@@ -35,6 +40,16 @@ done
 for path in "$state/inbox-threads.jsonl" "$state/inbox-proposals.json" "$state/RESTART_REQUESTED"; do
   if [ -e "$path" ] && ! [ "$path" -ot "$marker" ]; then exit 10; fi
 done
+
+# The daemon parks with the time its next known work comes due: a plan run, or a failed task whose back-off ends.
+if [ -e "$state/idle-starved.wake-at" ]; then
+  IFS= read -r wake_at < "$state/idle-starved.wake-at" || exit 2
+  [[ "$wake_at" =~ ^[0-9]{10,11}$ ]] || exit 2
+  if [ "$(date +%s)" -ge "$wake_at" ]; then
+    ledger_wake due_wake
+    exit 10
+  fi
+fi
 
 # Serve writes this marker for each signed GitHub event. An operator's answer is work by itself; a pull request event needs a
 # look at GitHub. Check events come by the dozen for every push to main, so the regular reads below judge those.
@@ -57,24 +72,23 @@ UPKEEP_WAKE_S=86400
 now="$(date +%s)" || exit 2
 since_s="$(jq -nr --arg since "$since" '$since | sub("\\.000Z$"; "Z") | fromdateiso8601')" || exit 2
 if [ "$((now - since_s))" -ge "$UPKEEP_WAKE_S" ]; then
-  printf '{"ts":"%s","run_id":"IDLE-UPKEEP","task_id":"DAEMON","step":"daemon.idle_starved.upkeep_wake","lane":"daemon","repo":"%s","idle_since":"%s"}\n' \
-    "$(date -u +%Y-%m-%dT%H:%M:%S.000Z)" "$repo" "$since" >> "$state/ledger.ndjson" || exit 2
+  ledger_wake upkeep_wake
   exit 10
 fi
 
-# A human-task release is a ledger event, not a plan commit. Read all three rotation forms, but
-# only files written since this sleep began: an older archive cannot hold a newer approval.
+# A human-task release, or an operator's release of a task that failed too often, is a ledger event, not a plan commit. Read all
+# three rotation forms, but only files written since this sleep began: an older archive cannot hold a newer one.
 approvals=""
 for file in "$state"/ledger.ndjson "$state"/ledger.*.ndjson "$state"/ledger.*.ndjson.gz; do
   [ -f "$file" ] || continue
   if [ "$file" -ot "$marker" ]; then continue; fi
   rc=0
-  part="$(zgrep -hF '"step":"ratify.approved"' "$file" 2>/dev/null)" || rc=$?
+  part="$(zgrep -hF -e '"step":"ratify.approved"' -e '"step":"dispatch.breaker_released"' "$file" 2>/dev/null)" || rc=$?
   [ "$rc" -le 1 ] || exit 2
   approvals+="$part"$'\n'
 done
 new_approvals="$(printf '%s' "$approvals" | jq -ser --arg since "$since" \
-  'map(select(.step == "ratify.approved" and .ts >= $since)) | length')" || exit 2
+  'map(select((.step == "ratify.approved" or .step == "dispatch.breaker_released") and .ts >= $since)) | length')" || exit 2
 [ "$new_approvals" = 0 ] || exit 10
 
 # App auth is minted inside the ordinary Node daemon, so its process-local GH_TOKEN dies
