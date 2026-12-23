@@ -7,30 +7,44 @@
  * only end the same way. The functions here find the few files such a title can come from, so only those run.
  */
 
-/** Shortest fixed part of a title that identifies it. Shorter ones appear in almost any prose. */
-const MIN_FIXED_PART = 12;
-
 /** A quoted string on one line, with its escapes. */
 export const STRING_LITERAL_RE = /(["'`])((?:\\.|(?!\1)[^\\\n])*)\1/g;
 
 /** What a runner replaces in a title: `${…}`, a printf or `$name` field of a test table, and an escaped character. */
 export const TITLE_HOLE_RE = /\$\{[^}]*\}|%[a-zA-Z#]|\$[A-Za-z_][\w.]*|\\./;
 
-/** A test whose title is a plain name, such as `it(title, …)`: the text can live in another file. */
-export const NAMED_TITLE_RE = /\b(?:test|it|describe)(?:\.\w+)*\(\s*[A-Za-z_$][\w.$]*(?:\[[^\]]*\])?\s*,/;
+/** A test whose title starts with a name, such as `it(title, …)` or `it(titleOf(row), …)`: the text can live anywhere. */
+export const NAMED_TITLE_RE = /(?<![.\w$])(?:test|it|describe)(?:\.(?!each\b)\w+)*\(\s*[A-Za-z_$][\w.$]*(?:\[[^\]]*\])?\s*[,+(]/;
 
-/** Can a title declared in this test file's `source` render to `label`? False only when no string in it fits. */
-export function sourceCanHoldTitle(source: string, label: string): boolean {
-  if (NAMED_TITLE_RE.test(source)) return true;
-  let opens = false;
-  let closes = false;
+/** The source right before a string that is certainly a title: `it(`, `describe.only(`, or the `)(` after a test table. */
+export const TITLE_CALL_RE = /(?:(?<![.\w$])(?:test|it|describe)(?:\.\w+)*|[)`])\(\s*$/;
+
+/** How far back a title's call is read; only blanks can stand between the two. */
+const CALL_LOOKBACK = 200;
+
+/** The titles `source` declares, each as a pattern in which a filled-in part matches any text. A string counts when it is
+ *  the first of several arguments, so a title given to a helper counts too. One with no fixed text fits every title, so it
+ *  counts only where a test certainly takes it. */
+function titlePatterns(source: string): string[] {
+  const patterns: string[] = [];
   for (const match of source.matchAll(STRING_LITERAL_RE)) {
     const text = match[2]!;
-    if (text.split(TITLE_HOLE_RE).some((part) => part.trim().length >= MIN_FIXED_PART && label.includes(part.trim()))) return true;
-    // A Vitest full name is `<describe title> <test title>`, and both can be short.
-    opens ||= text !== "" && label.startsWith(`${text} `);
-    closes ||= text !== "" && label.endsWith(` ${text}`);
-    if (opens && closes) return true;
+    const before = source.slice(Math.max(0, match.index - CALL_LOOKBACK), match.index);
+    const next = /^\s*([,+])/.exec(source.slice(match.index + match[0].length))?.[1];
+    if (text === "" || next === undefined || !/\(\s*$/.test(before)) continue;
+    const parts = text.split(TITLE_HOLE_RE);
+    if (parts.every((part) => part.trim() === "") && !TITLE_CALL_RE.test(before)) continue;
+    // `"adds " + n` continues with text this search cannot read.
+    patterns.push(parts.map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join(".*") + (next === "+" ? ".*" : ""));
   }
-  return false;
+  return patterns;
+}
+
+/** Can a title declared in this test file's `source` render to `label`? False only when no title in it fits. A Vitest full
+ *  name is `<describe title> <test title>`, so one title may open the label and another close it. */
+export function sourceCanHoldTitle(source: string, label: string): boolean {
+  if (NAMED_TITLE_RE.test(source)) return true;
+  const patterns = titlePatterns(source);
+  if (patterns.some((pattern) => new RegExp(`^${pattern}$`).test(label))) return true;
+  return patterns.some((pattern) => new RegExp(`^${pattern} `).test(label)) && patterns.some((pattern) => new RegExp(` ${pattern}$`).test(label));
 }

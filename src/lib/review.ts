@@ -3863,8 +3863,8 @@ export async function refreshProofToolchainAsync(
   }
 }
 
-/** Choose files by observed title text, then by the single test file named in the diff, then by the files whose strings
- * could render to the title (W1-T18474). None of them means the title is in no file: the caller answers "no-match" at
+/** Choose files by observed title text, then by the files whose titles could render to this one (W1-T18474); among either,
+ * the single test file named in the diff wins. None of them means the title is in no file: the caller answers "no-match" at
  * once. It used to search the whole registered root, so every proof of a new test ran the whole suite on the base. */
 function vitestNameFilterScope(w: WhitelistedProof, cwd: string): string[] {
   const root = w.args.at(-1);
@@ -3892,9 +3892,10 @@ function vitestNameFilterScope(w: WhitelistedProof, cwd: string): string[] {
     const diffTitleHits = titleHits.filter(inDiff);
     return diffTitleHits.length === 1 ? diffTitleHits : titleHits;
   }
-  const diffHits = files.filter(inDiff);
-  if (diffHits.length === 1) return diffHits;
-  return files.filter((file) => sourceCanHoldTitle(readFileSync(join(cwd, file), "utf8"), w.label));
+  // The diff names a file, not a title: on the base, or for a wrong title, that file holds none that fits (W1-T18474).
+  const rendering = files.filter((file) => sourceCanHoldTitle(readFileSync(join(cwd, file), "utf8"), w.label));
+  const diffHits = rendering.filter(inDiff);
+  return diffHits.length === 1 ? diffHits : rendering;
 }
 
 /** A missing checkout runner is a host gap, not a failed proof (W1-T3312).
