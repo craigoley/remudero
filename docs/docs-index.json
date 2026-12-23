@@ -1352,6 +1352,12 @@
       "grepHint": "Ops catalog trace for W1-T15817"
     },
     {
+      "path": "docs/forensics/w1-t15817-pr-api-trace.md",
+      "title": "PR #21921 and the W1-T15817 filing record",
+      "summary": "The pull request body and both PR commits carry the exact task ID in the W1-T15817 ops filing. Neither PR commit names a plan shard path.",
+      "grepHint": "PR #21921 and the W1-T15817 filing record"
+    },
+    {
       "path": "docs/forensics/w1-t15918-source-provenance.md",
       "title": "W1-T15918 source task and producer/cache provenance",
       "summary": "Inspected on 2026-12-18 at worker HEAD and local `origin/main`",
