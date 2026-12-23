@@ -54,7 +54,7 @@ const ruleChecks = (...named: string[]): Failures[number] => ({ name: "rule-chec
 test("a sweep row names the rule suites that hold a pull request red", async () => {
   assert.deepEqual((await disposedRow([ruleChecks(CENSUS, COPIES)])).failed_rule_suites, [COPIES, CENSUS]);
   const beside = await disposedRow([ruleChecks(CENSUS), { name: "test-slow-shard (2/4)", conclusion: "FAILURE", logTail: "not ok 1 - a test" }]);
-  assert.equal("failed_rule_suites" in beside, false, "another red check is part of the cause");
+  assert.deepEqual(beside.failed_rule_suites, [], "another red check is part of the cause");
   assert.equal("failed_rule_suites" in await disposedRow([{ name: "rule-checks", conclusion: "FAILURE", logTail: "The runner lost its connection" }]), false);
 });
 
@@ -75,6 +75,8 @@ test("a pass that did not read the log keeps the suite its head already named", 
 
 test("a red without a named suite keeps the class it has today", () => {
   assert.deepEqual(keys([row(1, 4, suites(CENSUS)), row(1, 3, { head_sha: "b".repeat(40) })]), [`own-red:${CENSUS_CAUSE}`, "own-red:rule-checks failed on <sha>"]);
+  assert.deepEqual(keys([row(1, 4, suites(CENSUS)), row(1, 3, suites()), row(1, 2)]), ["own-red:rule-checks failed on <sha>"], "another check failed later at the same head");
+  assert.equal(prCauseClass([row(1, 3, suites()), row(1, 4, suites(CENSUS))], 1, NOW), "own-red:fix-lane:rule-checks-failed-on-ci-log-fix-strike", "the newest reading decides, in any row order");
   assert.deepEqual(keys([row(1, 4, { ...suites(CENSUS), blocker: "awaiting-review", reason: "waiting" })]), ["awaiting-review:waiting"]);
   assert.equal(ruleSuiteOfCause("own-red:rule-checks failed on <sha>"), undefined);
 });
@@ -82,7 +84,7 @@ test("a red without a named suite keeps the class it has today", () => {
 test("a rule suite's remedy is filed for the code the suite checks", () => {
   const suite = "test/rules/a-test-run-behind-a-lock-needs-the-setup-preload.test.ts";
   const rows = [row(1, 4, suites(suite)), row(1, 1, suites(suite))];
-  const imports = 'import { x } from "#src/lib/plan.js";\nimport { y } from "../../scripts/preflight-author.mjs";\nimport { z } from "#src/lib/test-slot.js";\nimport h from "#test/helpers/repo-root.js";\nimport "node:fs";\nimport g from "#src/lib/gone.js";';
+  const imports = 'import { t } from "#src/lib/tmp.js";\nimport { x } from "#src/lib/plan.js";\nimport { y } from "../../scripts/preflight-author.mjs";\nimport { z } from "#src/lib/test-slot.js";\nimport h from "#test/helpers/repo-root.js";\nimport "node:fs";\nimport g from "#src/lib/gone.js";';
   for (const kind of [FLOW_LADDER, FIX_LANE_LADDER]) {
     const action = actionFor(kind, rows);
     assert.equal(ruleSuiteOfCause(action.price.key), suite);
