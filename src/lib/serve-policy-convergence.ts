@@ -23,7 +23,7 @@
  * it no handoff row and the next tick replaced serve; it now reads the live file and the newest rotations.
  */
 import { execFileSync } from "node:child_process";
-import { existsSync, readFileSync, unlinkSync } from "node:fs";
+import { existsSync, readFileSync, rmSync, unlinkSync } from "node:fs";
 import { dirname, isAbsolute, join } from "node:path";
 import { fixedClock } from "./clock.js";
 import {
@@ -365,10 +365,12 @@ function readServeImage(deps: Parameters<typeof runServePolicyCycle>[0]): ServeI
 export function runServePolicyCycle(
   deps: DeployDeps & {
     escalate?: (e: Escalation) => void;
-    /** W1-T17725: close every open SERVE-POLICY page and return their URLs. Throws when they cannot be read or closed. */
-    closeServePolicyPages?: (comment: string) => string[];
+    /** W1-T17725: close every open SERVE-POLICY page, naming each one as it closes. Throws when they cannot be read or closed. */
+    closeServePolicyPages?: (comment: string, onClosed: (url: string) => void) => void;
     servePolicyPagesCheckedAtMs?: () => number | undefined;
     recordServePolicyPagesChecked?: (atMs: number) => void;
+    /** Drop that record, so the next pass that can read everything looks for an open page. */
+    forgetServePolicyPagesChecked?: () => void;
     serveMountPlanDrift?: () => MountPlanDrift[] | undefined;
     /** W1-T14591: the planned instances serve does not mount, settled unless `raw`; undefined is unknown. */
     serveUnmountedInstances?: (nowMs: number, raw?: boolean) => string[] | undefined;
@@ -410,9 +412,8 @@ export function runServePolicyCycle(
   const settleFailure = (evidence: string): void => {
     if (deps.closeServePolicyPages) {
       try {
-        for (const url of deps.closeServePolicyPages(`${evidence}. Closing automatically; a new failure opens its own page.`)) {
-          deps.log("escalation.auto_resolved", { task_id: SERVE_POLICY_TASK_ID, issue_url: url, evidence });
-        }
+        deps.closeServePolicyPages(`${evidence}. Closing automatically; a new failure opens its own page.`, (url) =>
+          deps.log("escalation.auto_resolved", { task_id: SERVE_POLICY_TASK_ID, issue_url: url, evidence }));
         deps.recordServePolicyPagesChecked?.(nowMs);
       } catch (err) {
         deps.log("escalation.auto_resolve_observation_failed", { task_id: SERVE_POLICY_TASK_ID, issue_url: null,
@@ -477,9 +478,11 @@ export function runServePolicyCycle(
     error = err instanceof Error ? err.message : String(err);
   }
   if (error === undefined) {
-    // With a reading missing, the record stays too: the first pass that can read everything closes the page.
-    if (allRead) settleFailure(`${SERVE_POLICY_CONTAINER} was replaced, is healthy and now ${matches}`);
     deps.log("deploy.serve_policy_replaced", rows);
+    // A replace means that a page may be open, also with no failure on record. Until the pages are closed, no earlier check
+    // stands: a failed close, or a reading missing now, is made good by the first pass that can read everything.
+    deps.forgetServePolicyPagesChecked?.();
+    if (allRead) settleFailure(`${SERVE_POLICY_CONTAINER} was replaced, is healthy and now ${matches}`);
     return outcome(true, decision.reason);
   }
   deps.recordServePolicyFailure?.(error, nowMs);
@@ -666,17 +669,20 @@ export function realServePolicyDeps(
     },
     servePolicyPagesCheckedAtMs: () => recordedAtMs(pagesCheckedPath), // unreadable reads as never: the pages are read again
     recordServePolicyPagesChecked: (atMs) => writeAtomic(pagesCheckedPath, JSON.stringify({ at: fixedClock(atMs).iso() })),
-    closeServePolicyPages: (comment) => {
+    forgetServePolicyPagesChecked: () => rmSync(pagesCheckedPath, { force: true }),
+    closeServePolicyPages: (comment, onClosed) => {
       const slug = githubSlugOf(git(["remote", "get-url", "origin"]).trim());
-      if (!slug) return []; // `escalate` below opens no page without a GitHub origin
+      if (!slug) return; // `escalate` below opens no page without a GitHub origin
       const [owner, repo] = slug.split("/");
       const issues = issuesFor(owner!, repo!);
       const unfiled = issueGatewayUnfiled(issues); // such a gateway lists nothing, which says nothing about an open page
       if (unfiled !== undefined) throw new Error(unfiled);
       if (!issues.listOpen || !issues.closeWithComment) throw new Error("issue gateway cannot list or close issues");
       const pages = issues.listOpen(NEEDS_HUMAN_LABEL).filter((issue) => escalationTaskId(issue.body) === SERVE_POLICY_TASK_ID);
-      for (const page of pages) issues.closeWithComment(page.url, comment);
-      return pages.map((page) => page.url);
+      for (const page of pages) {
+        issues.closeWithComment(page.url, comment);
+        onClosed(page.url);
+      }
     },
     escalate: (e) => {
       const slug = (() => {

@@ -14,7 +14,7 @@ import { ghIssueGateway, type IssueGateway, type OpenIssue } from "#src/lib/esca
 import type { LivenessInstance, LivenessRow } from "#src/lib/fleet-liveness.js";
 import { checkInstanceLiveness, createLivenessPages } from "#src/lib/instance-gateway.js";
 import {
-  decideAction, ISSUE_REVALIDATION_VERDICT_STEP, readModelVerdictFromRows, runIssueRevalidationGarden,
+  decideAction, ISSUE_REVALIDATION_ACTION_FAILED_STEP, ISSUE_REVALIDATION_VERDICT_STEP, readModelVerdictFromRows, runIssueRevalidationGarden,
   type RevalidationIssue, type RevalidationVerdict,
 } from "#src/lib/issue-revalidation-garden.js";
 import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
@@ -118,7 +118,8 @@ function servePass(over: Partial<ServeSeams> = {}, drifts: (ResourcePolicyDrift[
     clearServePolicyFailure: () => void (h.failedAt = undefined),
     servePolicyPagesCheckedAtMs: () => h.checkedAt,
     recordServePolicyPagesChecked: (atMs: number) => void (h.checkedAt = atMs),
-    closeServePolicyPages: (comment: string) => { h.comments.push(comment); return h.open.splice(0); },
+    forgetServePolicyPagesChecked: () => void (h.checkedAt = undefined),
+    closeServePolicyPages: (comment: string, onClosed: (url: string) => void) => { h.comments.push(comment); h.open.splice(0).forEach(onClosed); },
     ...over,
   } as unknown as ServeSeams;
   return h;
@@ -177,46 +178,55 @@ test("W1-T17725 a converged serve closes its page", (t) => {
   const seams = (issues: Partial<IssueGateway>, origin = "https://github.com/craigoley/remudero.git\n") => realServePolicyDeps({ installPath: root, stateRoot: root },
     () => origin, (owner, repo) => { asked.push(`${owner}/${repo}`); return Object.assign(issues, { create: issues.create ?? (() => "") }) as IssueGateway; });
   const shipped = seams({ listOpen: () => open, closeWithComment: (url, comment) => void closed.push(`${url} ${comment}`) });
-  assert.deepEqual(shipped.closeServePolicyPages!("done"), ["u1"]);
-  assert.deepEqual([closed, asked], [["u1 done"], ["craigoley/remudero"]]);
+  const named: string[] = [];
+  const name = (url: string) => void named.push(url);
+  shipped.closeServePolicyPages!("done", name);
+  assert.deepEqual([closed, named, asked], [["u1 done"], ["u1"], ["craigoley/remudero"]]);
   assert.equal(shipped.servePolicyPagesCheckedAtMs!(), undefined);
   shipped.recordServePolicyPagesChecked!(NOW);
   assert.equal(shipped.servePolicyPagesCheckedAtMs!(), NOW);
-  assert.throws(() => seams({}).closeServePolicyPages!("done"), /cannot list or close/);
-  assert.deepEqual(seams({}, "/srv/mirror.git\n").closeServePolicyPages!("done"), [], "without a GitHub origin no page was ever opened");
+  shipped.forgetServePolicyPagesChecked!();
+  assert.equal(shipped.servePolicyPagesCheckedAtMs!(), undefined);
+  shipped.forgetServePolicyPagesChecked!(); // nothing left to forget is no error
+  assert.throws(() => seams({}).closeServePolicyPages!("done", name), /cannot list or close/);
+  assert.doesNotThrow(() => seams({}, "/srv/mirror.git\n").closeServePolicyPages!("done", name), "without a GitHub origin no page was ever opened");
   const unreadable = realServePolicyDeps({ installPath: root, stateRoot: root }, () => { throw new Error("git: index.lock"); });
-  assert.throws(() => unreadable.closeServePolicyPages!("done"), /index\.lock/);
+  assert.throws(() => unreadable.closeServePolicyPages!("done", name), /index\.lock/);
   const nowhere = ghIssueGateway("craigoley", "remudero", { exec: () => "[]", destination: () => ({ outcome: "unfiled", reason: "route unreadable" }) });
-  assert.throws(() => seams(nowhere).closeServePolicyPages!("done"), /route unreadable/, "an unknown destination is not an empty one");
+  assert.throws(() => seams(nowhere).closeServePolicyPages!("done", name), /route unreadable/, "an unknown destination is not an empty one");
 });
 
+const modelRuns = (outcomes: string[]) => outcomes.map((outcome, i) => ({ step: "read_model.consistency", task_id: "READ-MODEL-WORDISLES", ts: iso(NOW - (10 - i) * MIN), outcome }));
+const manualIssue = (n: number, taskId: string): RevalidationIssue => ({ number: n, url: pageUrl(n), title: `[MANUAL] ${taskId}: a page`,
+  body: `**Class:** MANUAL\n**Task:** ${taskId}\n`, labels: ["needs-human"], createdAt: iso(NOW - 100 * 60 * MIN), updatedAt: iso(NOW - 100 * 60 * MIN) });
+/** One revalidation pass over a read model's page and another MANUAL page. */
+const gardenPass = async (verdict: RevalidationVerdict, closeFails?: string) => {
+  const closes: string[] = [];
+  const failures: unknown[] = [];
+  const guards: unknown[] = [];
+  await runIssueRevalidationGarden({
+    policy: () => ({ mode: "act", maxClosesPerPass: 5 }),
+    listOpenIssues: async () => [manualIssue(6184, "READ-MODEL-WORDISLES"), manualIssue(5, "some-other-task")],
+    listComments: async () => [], referentVerdicts: async () => new Map(), hasReferent: () => false,
+    livenessVerdict: () => ({ verdict: "unknown", reason: "n/a" }), readModelVerdict: () => verdict,
+    evidence: () => ({ facts: [] }), judge: async () => ({ verdict: "resolved", reason: "a model thinks so", citation: "PR #5 merged" }),
+    priorVerdicts: () => new Map(), close: async (url) => { if (closeFails) throw new Error(closeFails); closes.push(url); }, comment: async () => {}, fileConversion: async () => "fb",
+    log: (step, extra = {}) => void (step === ISSUE_REVALIDATION_ACTION_FAILED_STEP ? failures.push([extra.issue_number, extra.action, extra.error])
+      : step === ISSUE_REVALIDATION_VERDICT_STEP && guards.push([extra.issue_number, extra.action, extra.guard])),
+    clock: fixedClock(NOW),
+  });
+  return { closes, guards, failures };
+};
+
 test("W1-T17725 a read model that agrees again closes its page", async () => {
-  const runs = (outcomes: string[]) => outcomes.map((outcome, i) => ({ step: "read_model.consistency", task_id: "READ-MODEL-WORDISLES", ts: iso(NOW - (10 - i) * MIN), outcome }));
-  const issue = (n: number, taskId: string): RevalidationIssue => ({ number: n, url: pageUrl(n), title: `[MANUAL] ${taskId}: a page`,
-    body: `**Class:** MANUAL\n**Task:** ${taskId}\n`, labels: ["needs-human"], createdAt: iso(NOW - 100 * 60 * MIN), updatedAt: iso(NOW - 100 * 60 * MIN) });
-  const pass = async (verdict: RevalidationVerdict) => {
-    const closes: string[] = [];
-    const guards: unknown[] = [];
-    await runIssueRevalidationGarden({
-      policy: () => ({ mode: "act", maxClosesPerPass: 5 }),
-      listOpenIssues: async () => [issue(6184, "READ-MODEL-WORDISLES"), issue(5, "some-other-task")],
-      listComments: async () => [], referentVerdicts: async () => new Map(), hasReferent: () => false,
-      livenessVerdict: () => ({ verdict: "unknown", reason: "n/a" }), readModelVerdict: () => verdict,
-      evidence: () => ({ facts: [] }), judge: async () => ({ verdict: "resolved", reason: "a model thinks so", citation: "PR #5 merged" }),
-      priorVerdicts: () => new Map(), close: async (url) => void closes.push(url), comment: async () => {}, fileConversion: async () => "fb",
-      log: (step, extra = {}) => void (step === ISSUE_REVALIDATION_VERDICT_STEP && guards.push([extra.issue_number, extra.action, extra.guard])),
-      clock: fixedClock(NOW),
-    });
-    return { closes, guards };
-  };
-  const agreed = await pass(readModelVerdictFromRows("READ-MODEL-WORDISLES", runs(Array(6).fill("agree"))));
+  const agreed = await gardenPass(readModelVerdictFromRows("READ-MODEL-WORDISLES", modelRuns(Array(6).fill("agree"))));
   assert.deepEqual(agreed.closes, [pageUrl(6184)]);
   assert.ok(agreed.guards.some((g) => JSON.stringify(g) === JSON.stringify([5, "refresh", "operator-owned-class"])),
     `another MANUAL page still waits for a person: ${JSON.stringify(agreed.guards)}`);
 
   // One run that disagreed, or too few runs, closes nothing.
-  assert.deepEqual((await pass(readModelVerdictFromRows("READ-MODEL-WORDISLES", runs(["agree", "agree", "diverged", "agree", "agree", "agree"])))).closes, []);
-  assert.deepEqual((await pass(readModelVerdictFromRows("READ-MODEL-WORDISLES", runs(["agree"])))).closes, []);
+  assert.deepEqual((await gardenPass(readModelVerdictFromRows("READ-MODEL-WORDISLES", modelRuns(["agree", "agree", "diverged", "agree", "agree", "agree"])))).closes, []);
+  assert.deepEqual((await gardenPass(readModelVerdictFromRows("READ-MODEL-WORDISLES", modelRuns(["agree"])))).closes, []);
   // A person's newer comment and a question for a person still win.
   const resolved = { verdict: "resolved", reason: "r", citation: "6/6 runs clean" } as const;
   const input = { verdict: resolved, escalationClass: "MANUAL", operatorSpokeLast: false, readModelResolved: true, prior: undefined, nowMs: NOW };
@@ -241,8 +251,17 @@ test("W1-T17725 a failed close is retried and a closed page is left alone", asyn
   await g.check([sweep(NOW - MIN)]);
   assert.equal(g.closes().length, 3, "a page already closed gets no second comment");
 
+  // Each page's failure is ledgered, also when two pages, or two outages, fail for the same reason.
+  const again = gateway(t, [page(6434, "FLEET-console")]);
+  again.fail.close = "HTTP 502";
+  await again.check([sweep(NOW - MIN)]);
+  await again.check([sweep(NOW - 40 * MIN)]);
+  await again.check([sweep(NOW - MIN)]);
+  assert.equal(again.rows("escalation.auto_resolve_observation_failed").length, 2, "a new outage ledgers its own failure");
+
   let broken = true;
-  const serve = servePass({ closeServePolicyPages: () => { if (broken) throw new Error("HTTP 502"); return ["u1"]; } });
+  const flaky = { closeServePolicyPages: (_comment: string, onClosed: (url: string) => void) => { if (broken) throw new Error("HTTP 502"); onClosed("u1"); } };
+  const serve = servePass(flaky);
   serve.run();
   assert.deepEqual(serve.rows.map((r) => [r.step, r.task_id, r.reason]), [["escalation.auto_resolve_observation_failed", "SERVE-POLICY", "HTTP 502"]]);
   assert.notEqual(serve.failedAt, undefined, "the failure stays on record, so the next pass asks again");
@@ -250,6 +269,48 @@ test("W1-T17725 a failed close is retried and a closed page is left alone", asyn
   serve.run();
   assert.deepEqual(settled(serve.rows), [["SERVE-POLICY", "u1"]]);
   assert.equal(serve.failedAt, undefined);
+
+  // No failure is on record and the pages were just checked: a replace still makes the next pass try a failed close again.
+  broken = true;
+  const unrecorded = servePass(flaky, [DRIFT, []]);
+  unrecorded.failedAt = undefined;
+  unrecorded.checkedAt = NOW;
+  assert.equal(unrecorded.run().replaced, true);
+  assert.deepEqual(unrecorded.rows.filter((r) => r.step === "escalation.auto_resolve_observation_failed").map((r) => r.reason), ["HTTP 502"]);
+  broken = false;
+  unrecorded.now += 5 * MIN;
+  assert.equal(unrecorded.run().replaced, false);
+  assert.deepEqual(settled(unrecorded.rows), [["SERVE-POLICY", "u1"]], "tried again on the next pass, not a day later");
+  unrecorded.run();
+  assert.equal(settled(unrecorded.rows).length, 1, "a page already closed is left alone");
+
+  // The read model's page is closed by the revalidation pass, which ledgers a failed close and tries it on its next pass.
+  const agreed = readModelVerdictFromRows("READ-MODEL-WORDISLES", modelRuns(Array(6).fill("agree")));
+  const refused = await gardenPass(agreed, "HTTP 502");
+  assert.deepEqual([refused.closes, refused.failures[0]], [[], [6184, "close", "HTTP 502"]]);
+  const retried = await gardenPass(agreed);
+  assert.deepEqual([retried.closes, retried.failures], [[pageUrl(6184)], []]);
+
+  // Two open pages, and the second close fails: the first is ledgered as closed, and only the second is asked for again.
+  const root = tempDir(t);
+  const left: OpenIssue[] = [1, 2].map((n) => ({ number: n, url: `u${n}`, title: "t", body: "**Task:** SERVE-POLICY\n" }));
+  const comments: string[] = [];
+  let refuse = "u2";
+  mkdirSync(join(root, ".remudero"));
+  writeFileSync(join(root, ".remudero", "daemon-instances.yaml"),
+    `instances:\n  core:\n    repo: remudero\n    primary: true\n    container_name: remudero-daemon\n    state_dir: ${root}\n`);
+  const shipped = realServePolicyDeps({ installPath: root, stateRoot: root }, () => "https://github.com/craigoley/remudero.git\n",
+    () => ({ create: () => "", listOpen: () => [...left], closeWithComment: (url: string) => {
+      if (url === refuse) throw new Error("HTTP 502");
+      comments.push(url);
+      left.splice(left.findIndex((issue) => issue.url === url), 1);
+    } }) as IssueGateway);
+  const two = servePass({ closeServePolicyPages: shipped.closeServePolicyPages });
+  two.run();
+  assert.deepEqual(settled(two.rows), [["SERVE-POLICY", "u1"]]);
+  refuse = "";
+  two.run();
+  assert.deepEqual([settled(two.rows).map((r) => r[1]), comments], [["u1", "u2"], ["u1", "u2"]], "one comment on each page");
 });
 
 test("W1-T17725 an unknown reading closes nothing", async (t) => {
@@ -301,4 +362,15 @@ test("W1-T17725 an unknown reading closes nothing", async (t) => {
   partly.run();
   assert.equal(partly.comments.length, 1, "the first pass that reads everything closes the page");
   assert.equal(partly.failedAt, undefined);
+
+  // The same with no failure on record and pages that were just checked.
+  mounts = undefined;
+  const unrecorded = servePass({ serveMountPlanDrift: () => mounts }, [DRIFT, [], []]);
+  unrecorded.failedAt = undefined;
+  unrecorded.checkedAt = NOW;
+  assert.equal(unrecorded.run().replaced, true);
+  assert.deepEqual(unrecorded.comments, []);
+  mounts = [];
+  unrecorded.run();
+  assert.equal(unrecorded.comments.length, 1);
 });

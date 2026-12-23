@@ -509,8 +509,8 @@ function operatorIssues(repo: string, gh: (args: string[]) => string, log: Insta
 }
 
 /** W1-T17725: what the watch remembers about closing DOWN pages. `settled`: the page is gone, so nothing is asked again
- *  until the next outage. `closing`: one attempt in flight. `failed`: the last failure ledgered, so an outage of GitHub
- *  writes one row and not one a minute. All three start empty with the gateway, which then asks once per instance. */
+ *  until the next outage. `closing`: one attempt in flight. `failed`: the last failure ledgered, with its page, so an
+ *  outage of GitHub writes one row per page and not one a minute. All three start empty with the gateway, which then asks once per instance. */
 export interface LivenessPages {
   settled: Set<string>;
   closing: Map<string, Promise<void>>;
@@ -545,8 +545,9 @@ async function closeRecoveredPages(judged: InstanceLiveness, sweepAtMs: number, 
     return true;
   } catch (error) {
     const reason = error instanceof Error ? error.message : String(error);
-    if (pages.failed.get(judged.instance) !== reason) {
-      pages.failed.set(judged.instance, reason);
+    const failure = `${url ?? "list"} ${reason}`;
+    if (pages.failed.get(judged.instance) !== failure) {
+      pages.failed.set(judged.instance, failure);
       appendLedger(deps.ledgerPath, { ...row, step: "escalation.auto_resolve_observation_failed", issue_url: url ?? null, reason });
     }
     return false;
@@ -560,6 +561,7 @@ function settleRecoveredPage(judged: InstanceLiveness, nowMs: number, pages: Liv
   if (judged.state === "down") {
     pages.settled.delete(name);
     pages.closing.delete(name);
+    pages.failed.delete(name);
     return;
   }
   const sweepAtMs = recoveredSweepAtMs(judged, nowMs);
