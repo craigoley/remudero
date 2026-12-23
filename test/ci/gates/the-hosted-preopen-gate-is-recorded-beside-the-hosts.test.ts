@@ -13,7 +13,7 @@ import { parse } from "yaml";
 
 import { hostedPreopenGateRun } from "#src/cli/commands/run-task-verb.js";
 import { CENSUS_COUNTS_STEP_JOB } from "#src/lib/ci-parity.js";
-import { fixedClock } from "#src/lib/clock.js";
+import { clockFromMillisFn, fixedClock } from "#src/lib/clock.js";
 import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
 import {
   HOSTED_GATE_ARTIFACT_MAX_BYTES, HOSTED_GATE_EVENT, HOSTED_GATE_REF_MAX_AGE_MS, HOSTED_GATE_REF_PREFIX, HOSTED_GATE_WORKFLOW,
@@ -195,6 +195,24 @@ test("W1-T17962 criterion 1: the hosted files are judged by the host's own light
   assert.equal(classifyHostedGate({ ...files, stepLog: undefined }).result, "unmeasured", "exit 0 without a step log is not a pass");
 });
 
+test("W1-T17962 criterion 1: the row keeps what the pre-push checks cost, although a hosted run asks for them first", async () => {
+  /** The real checks: the first ask of a tree runs them, and a later one reuses the verdict. `known` is a tree already judged. */
+  const measured = async (hosted: boolean, known: boolean) => {
+    let at = NOW;
+    let judged = known;
+    const extra: PreopenGateOptions = {
+      clock: clockFromMillisFn(() => at),
+      runPushGate: async () => { const reused = judged; judged = true; at += reused ? 5 : 40_000; return { kind: "pass", reused, key: KEY }; },
+    };
+    const row = hosted ? (await gateBeside({}, HOST_PASS, extra)).row : preopenGateLedgerFields(await runPreopenGate("/nowhere", gateDeps(HOST_PASS, extra)));
+    return [row.push_gate, row.push_gate_reused, row.push_gate_ms];
+  };
+  assert.deepEqual(await measured(false, false), ["pass", false, 40_000], "without a hosted run");
+  assert.deepEqual(await measured(true, false), ["pass", false, 40_005], "the first ask and the reuse of it");
+  assert.deepEqual(await measured(false, true), ["pass", true, 5]);
+  assert.deepEqual(await measured(true, true), ["pass", true, 10]);
+});
+
 const refuse = (message: string) => async () => { throw new Error(message); };
 const NO_ANSWER: Array<{ name: string; world: World; outcome: string; reason: RegExp }> = [
   { name: "a refused push", world: { ports: { push: refuse("remote: denied") } }, outcome: "push_failed", reason: /denied/ },
@@ -255,8 +273,20 @@ test("W1-T17962 criterion 2: the scratch ref is deleted whatever happened, with 
   const threw = hostedWorld();
   await assert.rejects(runPreopenGate("/nowhere", gateDeps(HOST_PASS, { hosted: async () => threw.run, runGate: async () => { await settled(); throw new Error("no child"); } })), /no child/);
   assert.deepEqual([[...threw.refs], threw.events.some((event) => event.startsWith("read "))], [[], false], "a gate that threw reads nothing and still cleans up");
-  const stopped = await gateBeside({}, HOST_PASS, { signal: AbortSignal.abort() });
+  const during = new AbortController();
+  const stopped = await gateBeside({}, HOST_PASS, { signal: during.signal, runGate: async () => { await settled(); during.abort(); return HOST_PASS; } });
   assert.deepEqual([stopped.row.hosted_outcome, stopped.row.hosted_reason, stopped.refs.size], ["unread", "the build was stopped", 0]);
+});
+
+test("W1-T17962 criterion 7: a stopped build does not wait for the pre-push checks its hosted run asked for", async () => {
+  const stop = new AbortController();
+  const endless = () => { setImmediate(() => stop.abort()); return new Promise<never>(() => {}); };
+  const STOPPED: GateRun = { exitCode: null, error: "stopped early", gateMode: "light" };
+  for (const signal of [stop.signal, AbortSignal.abort()]) {
+    const { row, result, events } = await gateBeside({}, STOPPED, { signal, runPushGate: endless });
+    assert.equal(result.kind, "unmeasured", "the build yields on this result");
+    assert.deepEqual([row.hosted_outcome, row.hosted_reason, events], ["not_pushed", "the build was stopped", ["host gate ended"]]);
+  }
 });
 
 test("W1-T17962 criterion 2: a ref list or a deletion that fails never hides this gate's own ref", async () => {

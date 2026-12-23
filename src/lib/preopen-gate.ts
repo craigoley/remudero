@@ -870,13 +870,28 @@ async function startHostedBeside(worktreePath: string, hosted: NonNullable<Preop
     const run = await hosted(worktreePath);
     if (run === undefined) return undefined;
     const from = clock.now();
-    const asked = await (deps.runPushGate ?? ((cwd) => runPushGate(cwd)))(worktreePath);
+    const asked = await unlessStopped(() => (deps.runPushGate ?? ((cwd) => runPushGate(cwd)))(worktreePath), deps.signal);
+    if (asked === undefined) return { gate: unsent("the build was stopped") };
     const prePush = { asked, durationMs: clock.now() - from };
     if (asked.kind !== "pass" || asked.key === undefined) return { prePush, gate: unsent(`the pre-push checks did not pass: ${asked.kind === "skipped" ? asked.reason : asked.kind}`) };
     return { prePush, gate: startHostedGate(run, asked.key, classifyHostedGate, clock) };
   } catch (error) {
     // The host's gate runs whatever happened here, and the row says why nothing was sent.
     return { gate: unsent(`the hosted run could not be prepared: ${boundFailureLine(String((error as Error)?.message ?? error))}`) };
+  }
+}
+
+/** `work`'s value, or undefined once `signal` aborts; the work then goes on alone. A restart must not wait for these checks. */
+async function unlessStopped<T>(work: () => Promise<T>, signal: AbortSignal | undefined): Promise<T | undefined> {
+  if (signal === undefined) return work();
+  if (signal.aborted) return undefined;
+  let stop = (): void => {};
+  const stopped = new Promise<undefined>((resolve) => { stop = () => resolve(undefined); });
+  signal.addEventListener("abort", stop, { once: true });
+  try {
+    return await Promise.race([work(), stopped]);
+  } finally {
+    signal.removeEventListener("abort", stop);
   }
 }
 
@@ -921,12 +936,15 @@ async function measurePreopenGate(worktreePath: string, deps: PreopenGateOptions
   // recorded and the push of that identical tree reuses it; a refusal joins the steps handed back, as push-gate.
   // W1-T17962: a refusal the hosted run already waited for is about this same head, and is not asked for twice.
   const pushStarted = now();
-  const refused = beside?.prePush?.asked.kind === "refused" ? beside.prePush : undefined;
+  const first = beside?.prePush;
+  const refused = first?.asked.kind === "refused" ? first : undefined;
   const asked = refused?.asked ?? await (deps.runPushGate ?? ((cwd) => runPushGate(cwd)))(worktreePath);
+  // A pass the hosted run waited for makes this one a reuse of it. The row keeps what the checks cost this gate.
+  const passed = first?.asked.kind === "pass" && asked.kind === "pass" && asked.reused ? { asked: first.asked, durationMs: first.durationMs } : undefined;
   const pushGate: PreopenPushGate = {
     outcome: asked.kind,
-    durationMs: refused?.durationMs ?? now() - pushStarted,
-    ...(asked.kind === "pass" ? { reused: asked.reused } : asked.kind === "skipped" ? { reason: asked.reason } : {}),
+    durationMs: refused?.durationMs ?? (passed?.durationMs ?? 0) + now() - pushStarted,
+    ...(asked.kind === "pass" ? { reused: passed?.asked.reused ?? asked.reused } : asked.kind === "skipped" ? { reason: asked.reason } : {}),
     ...(asked.key ? { key: asked.key } : {}),
   };
   if (asked.kind !== "refused") return shadow({ ...fast, pushGate });
