@@ -1377,6 +1377,10 @@
     "worktree_retire.would_retire"
   ],
   "recordOnly": {
+    "actions_minutes.job_grew": "W1-T18358: says which jobs of a repository grew and whether they went to triage; the incident itself carries the evidence, and the state file stops a second one.",
+    "actions_minutes.notice": "W1-T18358: says when the run-out notice was raised or closed; the open issue and the state file carry it.",
+    "actions_minutes.report": "W1-T18358: the count of each pass, to compare with GitHub's bill; the landing reads the verdict file, not this row.",
+    "actions_minutes.unread": "W1-T18358: names a repository that could not be read; the pass itself tries it again within the hour.",
     "auto_triage.main_fetch_failed": "W1-T17580: names the feedback root whose main could not be fetched before a would-be fire, and why, for the operator; the pass keeps that root's previous view and nothing decides on this row.",
     "automerge.mode_undeclared": "W1-T18118: tells the operator that an arm ran as live because no instance registry declares its repository; the arm already took that answer in the same call, so nothing reads this row.",
     "cash.reservation.trued_up": "W1-T14519: an audit row preserving each held reservation's original and settled amount after its invoice is reconciled; no production decision reads this receipt.",

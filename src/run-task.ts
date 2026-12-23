@@ -28465,7 +28465,12 @@ export function buildRegisteredGarden(name: RegisteredGardenName, ctx: GardenBui
           () => { throw new Error("managed flow cannot mint a task id"); }, { shadow: true });
       }
       return flowGardenPass(deps("flow"), owner, repo, ciLearningTaskIdMinter(repoRoot, log, undefined, mintOptions),
-        { admission: { owner, repo, settings: config.contributorAdmission } });
+        { admission: { owner, repo, settings: config.contributorAdmission }, minutes: {
+          handoff: (h) => void stageFeedbackCapture(repoRoot, config.root, { id: h.id, raw: h.raw, origin: h.origin as FeedbackOrigin }),
+          openIncidentOrigins: () => openIncidentFeedbackOrigins(repoRoot, config.root),
+          escalate: raiseDuplicate,
+          closeIssue: buildEscalationCloserAsync(owner, repo),
+        } });
     // W1-T8864: every open issue re-checked against current evidence. Shadow until the operator flips
     // `issueRevalidation.mode` to act; the plan and the judge's mount load on the first pass, not here.
     // Operator 2026-11-01: on a non-self managed target it reads THAT repository's issues, plan and checkout,

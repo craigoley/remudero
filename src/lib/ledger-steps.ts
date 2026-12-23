@@ -675,6 +675,41 @@ const SEED_ROWS: readonly SeedRow[] = [
     outcomes: ["configured", "unconfigured"],
   },
   {
+    step: "actions_minutes.report",
+    meaning: "The self flow pass counted what the private repositories spend on GitHub Actions, in standard Linux minutes: the month " +
+      "so far, the last 24 hours, the projected month and the largest jobs. It is a count from workflow runs, not the bill. " +
+      "`unread_slots` above zero means the month so far is a floor. `over` also makes machine notes gather longer.",
+    writer: ["runActionsMinutesPass"],
+    outcomes: ["over", "within"],
+  },
+  {
+    step: "actions_minutes.job_grew",
+    meaning: "One or more jobs of a private repository cost at least twice their usual share, and at least 100 standard minutes a day " +
+      "more. The jobs go to triage as one incident, unless one is open or was handed over within seven days.",
+    writer: ["handOffGrowth"],
+    outcomes: ["handed-off", "already-open"],
+  },
+  {
+    step: "actions_minutes.notice",
+    meaning: "The one notice that the included GitHub Actions minutes run out was raised, with the run-out day, or closed because the " +
+      "month recovered or a new one began.",
+    writer: ["settleNotice"],
+    outcomes: ["raised", "closed"],
+  },
+  {
+    step: "actions_minutes.unread",
+    meaning: "A private repository's workflow runs could not be read in full. It files nothing this pass and is tried again within the hour.",
+    writer: ["runActionsMinutesPass"],
+    outcomes: ["unread"],
+  },
+  {
+    step: "actions_minutes.failed",
+    meaning: "The count itself failed: `state` is a damaged count file, which is counted anew, and `pass` is a pass that threw. " +
+      "The flow report was written before it.",
+    writer: ["runActionsMinutesPass", "flowGardenPass"],
+    outcomes: ["state", "pass"],
+  },
+  {
     step: "flow.open_repair_ages",
     meaning:
       "The daily flow pass read the open pull requests whose checks are red or whose branch conflicts. " +
