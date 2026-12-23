@@ -4,6 +4,11 @@ main_ahead_of_base: no
 
 restore_assessment: stale
 
+## How to read the results
+
+- `main_ahead_of_base: (yes|no|unknown)` compares the named main snapshot with the verified run base. `yes` means the snapshot strictly descends from the base. `no` means the available ancestry establishes that it does not. `unknown` means the base or ancestry could not be established.
+- `restore_assessment: (proceed|conflict|stale|unknown)` describes the proposed restore. `proceed` means the restore is still needed and the evidence supports applying it. `conflict` means intervening changes may interfere. `stale` means the intended metadata is already present. `unknown` means the evidence is insufficient to assess the restore.
+
 ## Named snapshot and run base
 
 | Role | Full commit SHA | Evidence |
