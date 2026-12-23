@@ -322,6 +322,9 @@ export interface StatusProjection {
   independentFailureBlocked?: true;
   /** When the clock alone may lift that block; absent once only new evidence can. */
   independentFailureRetryAtMs?: number;
+  /** W1-T17685: why no merge lifts that block: two PR opens in a row were refused on the same proof, so only a change to
+   *  the task's record can. */
+  independentFailureHold?: "identical-refusal";
   categorizedRefusalRejoin?: CategorizedRefusalRejoin;
   /** W1-T7533: a `failed`/`no_pr` latch released because its evidence changed and its back-off elapsed. */
   independentBlockRelease?: IndependentBlockRelease;
@@ -3651,11 +3654,28 @@ export function latestIndependentFailureBlock(
   return independentFailureLatch(lines, taskId, index, nowMs, categorizedRefusalRunId, currentContractRevision).blocked;
 }
 
+/** W1-T17685: whether two refused PR opens, read as their `pr.open_refused` rows, are the SAME refusal: one proof, one class,
+ * one task contract and one runner scope. A rebuild cannot change that answer; the record can. A proof that could not be run
+ * (`proof_exec`) says nothing about the record, so it never counts. */
+export function isIdenticalPrOpenRefusal(
+  latest: Record<string, unknown> | undefined,
+  previous: Record<string, unknown> | undefined,
+): boolean {
+  if (latest === undefined || previous === undefined) return false;
+  if (latest.proof_exec !== undefined || previous.proof_exec !== undefined) return false;
+  if (typeof latest.proof !== "string" || typeof latest.pre_dispatch_contract_revision !== "string") return false;
+  return latest.proof === previous.proof && latest.refusal_class === previous.refusal_class &&
+    latest.pre_dispatch_contract_revision === previous.pre_dispatch_contract_revision &&
+    latest.runner_config_digest === previous.runner_config_digest;
+}
+
 /** W1-T7533: a `failed`/`no_pr` latch blocked the run.start that alone could clear it. It now releases
  * once main moved (a merge credit after the block) or the task's contract revision changed, AND the block
  * is older than a back-off doubling per consecutive latch. Other verdict classes keep their own rules.
  * W1-T8676: a `failed` latch from a worker error releases at once when the same provider later ends a worker
- * call clean, for any task: the task did nothing wrong, and that row is the evidence the provider is back. */
+ * call clean, for any task: the task did nothing wrong, and that row is the evidence the provider is back.
+ * W1-T17685: when the latched run's PR open was refused exactly as the task's previous refused one, a merge is no evidence
+ * and only a revised contract releases it. A run handed off before it opened a PR keeps the streak. */
 export function independentFailureLatch(
   lines: ReadonlyArray<Record<string, unknown>>,
   taskId: string,
@@ -3663,7 +3683,7 @@ export function independentFailureLatch(
   nowMs?: number,
   categorizedRefusalRunId?: string,
   currentContractRevision?: string | (() => string),
-): { blocked: boolean; release?: IndependentBlockRelease; retryAtMs?: number } {
+): { blocked: boolean; release?: IndependentBlockRelease; retryAtMs?: number; hold?: "identical-refusal" } {
   let retryAtMs: number | undefined;
   let last: "run" | "blocked" | "admission_refused" | "inflight_deferral" | "credit_refused" | undefined;
   // W1-T4597: the stage each run's verdict named, the current streak of consecutive environmental
@@ -3697,15 +3717,27 @@ export function independentFailureLatch(
   let failureStreak = 0;
   let runOpen = false;
   let runLatched = false;
+  let runHandedOffUnopened = false;
+  let runOpenedPr = false;
+  let refusedOpen: Record<string, unknown> | undefined;
+  let previousRefusedOpen: Record<string, unknown> | undefined;
   for (const line of indexedTaskRows(lines, taskId, index)) {
     if (line.task_id !== taskId && line.task !== taskId) continue;
     if (line.step === INDEPENDENT_BLOCK_RELEASED_STEP && typeof line.blocking_run_id === "string") {
       releasedRuns.add(line.blocking_run_id);
     }
     if (line.step === "run.start") {
-      if (runOpen && !runLatched) failureStreak = 0;
+      if (runOpen && !runLatched && (runOpenedPr || !runHandedOffUnopened)) failureStreak = 0;
       runOpen = true;
       runLatched = false;
+      runHandedOffUnopened = false;
+      runOpenedPr = false;
+    }
+    if (line.step === "pr.opened") runOpenedPr = true;
+    if (line.step === "verdict" && line.verdict === "handed_off") runHandedOffUnopened = !line.pr_url;
+    if (line.step === "pr.open_refused") {
+      if (line.run_id !== refusedOpen?.run_id) previousRefusedOpen = refusedOpen; // a rotated ledger can carry one row twice
+      refusedOpen = line;
     }
     if (typeof line.step === "string" && WORKER_RESULT_STEPS.has(line.step) && typeof line.run_id === "string" &&
       typeof line.provider === "string") providerByRun.set(line.run_id, line.provider);
@@ -3793,6 +3825,7 @@ export function independentFailureLatch(
     }
   }
   if (retryPending) return { blocked: false };
+  let hold: "identical-refusal" | undefined;
   // W1-T7533: the latest block is a task-caused `failed`/`no_pr` latch (any W1-T3978 retry already
   // spent, since a pending one returned above) and not a W1-T6593 categorized refusal.
   if (last === "blocked" && failureLatch !== undefined && failureLatch.runId !== categorizedRefusalRunId) {
@@ -3815,7 +3848,10 @@ export function independentFailureLatch(
       if (typeof seenRevision === "string" && current !== undefined && seenRevision !== current) {
         return { blocked: false, release: { ...served, evidence: "contract_revised" } };
       }
-      const merge = firstMergeAfter(lines, failureLatch.ms, index);
+      if (refusedOpen?.run_id === failureLatch.runId && isIdenticalPrOpenRefusal(refusedOpen, previousRefusedOpen)) {
+        hold = "identical-refusal";
+      }
+      const merge = hold === undefined ? firstMergeAfter(lines, failureLatch.ms, index) : undefined;
       if (merge) {
         return { blocked: false, release: { ...served, evidence: "main_moved", mergedTaskId: merge.taskId, mergedAt: merge.ts } };
       }
@@ -3830,7 +3866,7 @@ export function independentFailureLatch(
       : environmentChangedSince(lines, environmentalBlockMs, environmentalBlockHost, now, index)) return { blocked: false };
     retryAtMs = environmentalBlockMs + ENVIRONMENTAL_BLOCK_COOLDOWN_MS * 2 ** Math.max(0, past);
   }
-  return { blocked: last === "blocked", ...(retryAtMs !== undefined ? { retryAtMs } : {}) };
+  return { blocked: last === "blocked", ...(retryAtMs !== undefined ? { retryAtMs } : {}), ...(hold ? { hold } : {}) };
 }
 
 /** JOIN LIVE STATE, DO NOT PATCH THE HISTORY SCAN (W1-T182). Returns `undefined` ONLY when the issue is
@@ -3905,6 +3941,7 @@ export function deriveStatus(task: Task, deps: DeriveDeps): StatusProjection {
       projection.status = "blocked";
       projection.independentFailureBlocked = true;
       if (latch.retryAtMs !== undefined) projection.independentFailureRetryAtMs = latch.retryAtMs;
+      if (latch.hold) projection.independentFailureHold = latch.hold;
     }
   }
 
