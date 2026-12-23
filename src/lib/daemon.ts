@@ -211,6 +211,7 @@ import {
 } from "./arm-auto-merge.js";
 // Pure shared gate; dispatch-governor.ts explains why drain.ts cannot share it from here (W1-T342).
 import { checkDispatchGovernors, checkNewBuildReservation, governorDeferPayload, newBuildReservationPayload, type DispatchGovernorDeps, type DispatchGovernorVerdict, type MemoryReadTracker, type QuietHoursHoldResult } from "./dispatch-governor.js";
+import type { ProductNotesReport, ProductNotesTick } from "./product-notes.js";
 import type { DrainedQueue, DrainedQueueReport } from "./product-plan-operation.js";
 import { assertRunnable, readTaskPrecondition, unmetTaskPrecondition, PlanError, TaskAdmissionError, type MergedResolver, type Plan, type Task, type TaskInputAnswer } from "./plan.js";
 import { composeSecondaryPlan, compositionHoldEdge, type CompositionHold, type CompositionRecordFailure } from "./task-lookup.js";
@@ -1976,6 +1977,8 @@ export interface DaemonDeps {
   repositoryMaintenance?: (context: { activeLanes: number; disk: "healthy" | "low" | "unknown"; queueBusy: boolean }) => Promise<void>;
   /** W1-T15897: plans the next tasks of a drained target. Absent: a drained daemon idles as before. */
   drainedQueuePlan?: (queue: DrainedQueue) => Promise<DrainedQueueReport>;
+  /** W1-T18324: plans the operator's waiting notes on this target, whatever else is queued. */
+  planProductNotes?: (tick: ProductNotesTick) => Promise<ProductNotesReport>;
   /** Only a supervised dedicated daemon may exit into the shell's 30-minute zero-token probe. */
   idleStarvedSupervised?: boolean;
   /** True while a Console approval is queued or running in this instance; the daemon stays up for it. */
@@ -9760,6 +9763,38 @@ export async function runDaemon(
   const autoTriageRearmed = (): Parameters<typeof autoTriageCadence.run> | undefined =>
     lastAutoTriageSignals !== undefined && lastAutoTriageRunAtMs !== undefined &&
     daemonClock.now() - lastAutoTriageRunAtMs >= autoTriageRearmMs ? lastAutoTriageSignals : undefined;
+  /** W1-T18324: the operator's notes, at most once per poll interval, from the tick and from the timer of a long one. */
+  let lastProductNotesAtMs: number | undefined;
+  let productNotesReport: ProductNotesReport | undefined;
+  let productNotesSignature: string | undefined;
+  let productNotesMerged: MergedSet = () => false;
+  const productNotes = cadenceFlight(async (): Promise<void> => {
+    lastProductNotesAtMs = daemonClock.now();
+    try {
+      productNotesReport = await deps.planProductNotes!({
+        openPrTitles: deps.openPrTitles?.() ?? [], inPlan: (id) => plan.byId.has(id), isMerged: productNotesMerged,
+        admissionHold: () => {
+          if (!spendGatesOpen) return "spend_gates_closed";
+          const admission = holdWorkerAdmission("product_notes_plan");
+          if (admission) return admission.reason;
+          const verdict = checkDispatchGovernors(deps, dailyCostCeilingUsd);
+          return verdict && `governor:${verdict.kind}`;
+        },
+      });
+      const { outcome, notes, reason } = productNotesReport;
+      const signature = JSON.stringify([outcome, notes, reason]);
+      if (signature !== productNotesSignature && outcome !== "none") log("product_notes.plan", { repo: deps.targetRepo, outcome, notes, ...(reason ? { reason } : {}) });
+      productNotesSignature = signature;
+    } catch (e) {
+      // What stopped the read is on the row, and the next interval asks again. The daemon stays up: a note may be waiting.
+      productNotesReport = { outcome: "held", notes: [], reason: "unreadable", hold: true };
+      const error = String((e as Error)?.message ?? e);
+      if (error !== productNotesSignature) log("product_notes.plan_failed", { repo: deps.targetRepo, error });
+      productNotesSignature = error;
+    }
+  });
+  const productNotesDue = (): boolean => deps.planProductNotes !== undefined &&
+    (lastProductNotesAtMs === undefined || daemonClock.now() - lastProductNotesAtMs >= pollIntervalMs);
   // Timer starts spending rungs only after this cycle passes headroom, cost, and WIP governors.
   let spendGatesOpen = false;
   /** W1-T9321: the debts a gated tick left. Retro and auto-triage wait for the spend gates, and the retro follows
@@ -9773,6 +9808,7 @@ export async function runDaemon(
     }
     const triageDebt = autoTriageCadence.owed() ?? autoTriageRearmed();
     if (spendGatesOpen && triageDebt) paid.push(runAutoTriage(...triageDebt));
+    if (spendGatesOpen && productNotesDue()) paid.push(productNotes.run());
     return paid;
   };
   // Both buckets are read together and recorded independently every time a read succeeds, so an exhaustion of either is
@@ -11440,6 +11476,11 @@ export async function runDaemon(
       }
     }
 
+    if (deps.planProductNotes) {
+      productNotesMerged = isMerged;
+      if (productNotesDue()) await held("product_notes_plan", productNotes.run());
+    }
+
     // W1-T14600: a tick holding a lane for a target job admitted no new core task (its budget left that lane free). The
     // lane pool would await every in-flight lane before the next tick, so the job would wait for the slowest; the tick
     // paces instead, and the next one admits the job as soon as one in-flight child has settled.
@@ -11566,7 +11607,7 @@ export async function runDaemon(
       let mayPark = false;
       try {
         mayPark = !!deps.idleStarvedSupervised && spendThisTick && deps.confirmedOpenPrCount?.() === 0;
-        if (mayPark && drainedPlan?.hold && drainedPlan.dueAtMs === undefined) {
+        if (mayPark && [drainedPlan, productNotesReport].some((report) => report?.hold && report.dueAtMs === undefined)) {
           mayPark = false;
           staysUp("plan_run");
         }
@@ -11594,7 +11635,7 @@ export async function runDaemon(
         try {
           const upFor = workInThisProcess() ?? workWaitingOnDisk();
           const wait = upFor === undefined ? parkedTaskWait(planForBatch, isMerged, tickReleases.ids, idleReasons.all(), circuitBrokenThisTick) : undefined;
-          const wakeAtMs = Math.min(wait?.wakeAtMs ?? Infinity, drainedPlan?.dueAtMs ?? Infinity);
+          const wakeAtMs = Math.min(wait?.wakeAtMs ?? Infinity, drainedPlan?.dueAtMs ?? Infinity, productNotesReport?.dueAtMs ?? Infinity);
           if (upFor !== undefined) staysUp(upFor);
           else if (wait!.startable !== undefined) staysUp("task_can_start", wait!.startable);
           else if (wakeAtMs - daemonClock.now() < PARK_MIN_WAIT_MS) staysUp("work_due_soon");

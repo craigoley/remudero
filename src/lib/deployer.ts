@@ -1692,6 +1692,22 @@ export type BootProgressStep = (typeof BOOT_PROGRESS_STEPS)[number];
  *  images that then booted (one boot held ~75 s). No progress row at all still fails at 45 s. */
 export const BOOT_IN_PROGRESS_WINDOW_MS = 180_000;
 
+/** BACKSTOP (W1-T18399): a container that Docker shows running since the kickstart, never restarted, is still in the work its
+ *  entrypoint does before node writes a first row. On 2026-12-23, at a load of 55 on 8 cores, `daemon.boot` came 67 to 134 s
+ *  after the old container stopped, and seven daemons that booted were rolled back at 45 s. Over twice the slowest of them. */
+export const CONTAINER_STARTING_WINDOW_MS = 300_000;
+
+/** What Docker says about the container a recycle started; `unknown` when it could not be read. */
+export type StartedContainer = "starting" | "stopped-or-restarted" | "unknown";
+
+/** Judge one `docker inspect` answer, `{"State":{…},"RestartCount":n}`. Throws on text that is not JSON. */
+export function startedContainerFrom(inspected: string, sinceMs: number): StartedContainer {
+  const row = JSON.parse(inspected) as { State?: { Running?: unknown; Restarting?: unknown; StartedAt?: unknown } | null; RestartCount?: unknown } | null;
+  const startedMs = Date.parse(String(row?.State?.StartedAt));
+  if (typeof row?.State?.Running !== "boolean" || typeof row.RestartCount !== "number" || !Number.isFinite(startedMs)) return "unknown";
+  return row.State.Running && row.State.Restarting !== true && row.RestartCount === 0 && startedMs > sinceMs ? "starting" : "stopped-or-restarted";
+}
+
 export interface HealthInputs {
   /** A `daemon.boot` heartbeat was observed AFTER the kickstart instant. */
   bootObserved: boolean;
@@ -1699,6 +1715,8 @@ export interface HealthInputs {
   crashCount: number;
   /** Boot-progress rows seen after the kickstart, for the verdict row. Omitted ⇒ none seen. */
   rowsSeen?: BootProgressStep[];
+  /** Docker's last answer about the started container, for the verdict row. Omitted ⇒ never asked. */
+  container?: StartedContainer;
 }
 
 export interface HealthOpts {
@@ -2593,6 +2611,7 @@ export function runDeployCycle(deps: DeployDeps, opts: DeployOpts = {}): DeployR
     reason: health.reason,
     rolling_back_to: short(rollbackTo),
     observed_rows: observedRows,
+    ...(healthInputs.container === undefined ? {} : { container: healthInputs.container }),
     // Distinguishes a rollback aimed by observed evidence from one that fell back to the install's
     // own head — the latter is the shape that silently did nothing, so it must be legible in the
     // ledger rather than inferred from two shas happening to match.
@@ -3601,14 +3620,28 @@ export function realDeployDeps(o: RealDeployOpts, sensorExec?: DeploySensorExec)
       // W1-T5722: a boot in progress with no boot yet earns the backstop; else the ordinary window.
       const limit = (): number =>
         boots === 0 && seen.length > 0 ? Math.max(windowMs, BOOT_IN_PROGRESS_WINDOW_MS) : windowMs;
-      while (waited < limit()) {
+      // W1-T18399: no boot by then is a slow start, not a failed one, while the new container runs. A container that stopped or
+      // restarted, or that Docker cannot show, gets no more time.
+      let container: StartedContainer | undefined;
+      const stillStarting = (): boolean => {
+        if (boots > 0 || waited >= CONTAINER_STARTING_WINDOW_MS) return false;
+        try {
+          container = startedContainerFrom(
+            exec("docker", ["inspect", imageShaContainer, "--format", '{"State":{{json .State}},"RestartCount":{{json .RestartCount}}}']), sinceMs);
+        } catch (err) {
+          container = "unknown";
+          log("deploy.started_container_unread", { error: err instanceof Error ? err.message : String(err) });
+        }
+        return container === "starting";
+      };
+      while (waited < limit() || stillStarting()) {
         sleep(pollMs);
         waited += pollMs;
         ({ boots, seen } = readBootProgressAfter(ledgerPath, sinceMs));
         // Keep watching for the whole window to catch a restart-storm; a single boot
         // that stays is confirmed only once the window has elapsed with boots === 1.
       }
-      return { bootObserved: boots >= 1, crashCount: Math.max(0, boots - 1), rowsSeen: seen };
+      return { bootObserved: boots >= 1, crashCount: Math.max(0, boots - 1), rowsSeen: seen, ...(container === undefined ? {} : { container }) };
     },
     alert: (message, failedHead, kind) => {
       // `kind` is persisted so the NEXT poll's skip line can state the real cause. Without it the
