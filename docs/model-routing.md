@@ -61,7 +61,7 @@ either page has no row for a routed lead, the whole reading is refused: a moved 
 | `start-trial` | the watch cleared the model, and one short call answered under its own name | its ladder rows and a trial record that copies the capability's latest rules and length, placed first in the file because the router takes the first match; the alias lead stays on the incumbent, so no traffic moves |
 | `adopt` | its trial makes it the default arm, which can come while a holdout of tasks still runs the incumbent | `claude_alias_lead` and every exact pin of the incumbent move to it |
 | `roll-back` | the trial returns the default to the incumbent | the same rows move back |
-| `prune` | Anthropic retired the model, or its trial ended against it | its ladder rows leave, and its trial record stays with `closed: true` so a release that lost is not tried again; never while a pin or a running trial names it |
+| `prune` | Anthropic retired the model, or its trial ended against it | its ladder rows leave, and its trial record stays with `closed: true` so a release that lost is not tried again; never while a pin (with or without its date), an alias, another capability or a running trial names it. A test that names a release reads `fixedClaudeTable()`, so a removal passes its own checks |
 
 The balanced capability also carries the reviews, so it adopts only on a trial record with
 `reviews: true`. A release the installed CLI does not know yet simply waits: the call is tried again

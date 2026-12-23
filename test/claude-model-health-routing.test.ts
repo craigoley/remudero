@@ -18,6 +18,7 @@ import { ProviderCapacityBlockedError, type ProviderCapacity } from "../src/lib/
 import { readProviderRoutingStatus } from "../src/lib/provider-routing-status.js";
 import { createClaudeExecutableCache, spawnWorker, workerLedgerFields, type WorkerResult } from "../src/lib/worker.js";
 import { gitWorkTreeAncestor } from "../src/lib/worker-home.js";
+import { fixedClaudeLadder, writeFixedClaudeTable } from "#test/helpers/claude-ladder.js";
 
 const REPO_ROOT = join(import.meta.dirname, "..");
 const STATUS_FIXTURE = JSON.parse(readFileSync(join(import.meta.dirname, "fixtures", "anthropic-status-2026-09-03.json"), "utf8"));
@@ -287,7 +288,8 @@ function workerArgs(
 test("the Claude SDK receives the fallback while durable evidence keeps requested, routed, and served identities distinct", async () => {
   const root = workerFixtureRoot("rmd-health-claude-worker-");
   let spawnedModel: string | undefined;
-  const [lead, fallback] = claudeCandidatesFrom("opus", committedCapabilities());
+  writeFixedClaudeTable(root);
+  const [lead, fallback] = claudeCandidatesFrom("opus", fixedClaudeLadder());
   assert.ok(lead && fallback);
   try {
     const result = await spawnWorker(workerArgs(root, {

@@ -17,6 +17,7 @@ import {
   type WorkerSelectionAssignment,
 } from "#src/lib/worker.js";
 import { gitWorkTreeAncestor } from "#src/lib/worker-home.js";
+import { fixedClaudeLadder } from "#test/helpers/claude-ladder.js";
 
 // 2026-09-22 model change: Opus 5 -> Opus 5.5, GPT-5.6 Luna -> GPT-6 Luna, Terra phased out, and
 // Sol 6 "only if absolutely necessary". Measured before this change: 84 of 127 Opus-requested runs
@@ -81,7 +82,7 @@ test("the Architect and retro ride the model the opus alias leads with", () => {
   const table = mounts();
   const lead = resolveClaudeModelAlias("opus", table.capabilities);
   assert.equal(table.capabilities?.claude[lead], "frontier");
-  assert.ok(claudeCandidatesFrom("opus", table.capabilities!).length > 1, "older frontier models trail as same-capability fallbacks");
+  assert.ok(claudeCandidatesFrom("opus", fixedClaudeLadder()).length > 1, "older frontier models trail as same-capability fallbacks");
   assert.equal(table.architect.model, lead);
   assert.equal(table.synthesis.retro.model, lead);
 });

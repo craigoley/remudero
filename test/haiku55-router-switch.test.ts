@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { claudeCandidatesFrom, loadMounts, mountsPath } from "../src/lib/mounts.js";
+import { claudeCandidatesFrom } from "../src/lib/mounts.js";
 import { resolveClaudeModelHealth } from "../src/lib/claude-model-health.js";
 import { ROUTING_EXPERIMENTS, routingExperimentFor } from "../src/lib/routing-experiments.js";
 import { openWeightDeploymentReady, selectOpenWeightModel } from "../src/lib/worker-provider.js";
+import { fixedClaudeLadder } from "#test/helpers/claude-ladder.js";
 
 const MODEL = "claude-haiku-5-5";
-const table = loadMounts(mountsPath(new URL("..", import.meta.url).pathname)).capabilities!;
+const table = fixedClaudeLadder();
 
 test("Haiku 5.5 is an economy candidate with a same-capability legacy fallback and preserves cheap cash ordering", () => {
   assert.equal(table.claude[MODEL], "economy");

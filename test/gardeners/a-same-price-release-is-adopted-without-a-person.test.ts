@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { copyFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { CLAUDE_PRICING_URL, CLAUDE_RELEASE_STATE_FILENAME, watchClaudeReleases } from "#src/lib/claude-release-watch.js";
@@ -7,13 +7,14 @@ import { clockFromMillisFn } from "#src/lib/clock.js";
 import { runGardenAsync, type GardenerDeps, type GardenLandOpts, type PrState } from "#src/lib/gardener.js";
 import { REGISTERED_GARDEN_NAMES } from "#src/lib/garden-registry.js";
 import {
-  aliasLeadInTable, modelAdoptionGardenSpec, probeServedModel, withLeadMoved, withTrialCandidate, withoutModel,
-  type ModelAdoptionPorts, type ModelTrialRecord,
+  aliasLeadInTable, modelAdoptionCandidates, modelAdoptionGardenSpec, probeServedModel, withLeadMoved, withTrialCandidate, withoutModel,
+  type ModelAdoptionInventory, type ModelAdoptionPorts, type ModelTrialRecord,
 } from "#src/lib/model-adoption-gardener.js";
 import { MODEL_TRIALS_FILE as TRIALS_NAME, modelTrialResultPath, parseModelTrials, routeModelTrial } from "#src/lib/model-trial.js";
 import { claudeModelDisplayName, loadMounts, mountsPath } from "#src/lib/mounts.js";
 import { parseAcceptanceBlock, parseWhitelistedProof } from "#src/lib/review.js";
 import type { WorkerResult } from "#src/lib/worker.js";
+import { fixedClaudeTable } from "#test/helpers/claude-ladder.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 import { buildRegisteredGarden, type GardenBuildContext } from "#test/helpers/run-task-test.js";
@@ -27,12 +28,12 @@ const DAY_MS = 24 * 3_600_000;
 interface Prices { [model: string]: { usd: number; state?: string } }
 
 /** A fleet with no person in it: a checkout, its state, the vendor's pages, and a remote that merges what is landed. */
-function fleet(t: TestContext) {
+function fleet(t: TestContext, committed = readFileSync(mountsPath(REPO_ROOT), "utf8")) {
   const { dir: root } = ownedFixtureDir(t, "model-adoption");
   mkdirSync(join(root, ".remudero"));
   const stateDir = join(root, "state");
   mkdirSync(stateDir);
-  copyFileSync(mountsPath(REPO_ROOT), mountsPath(root));
+  writeFileSync(mountsPath(root), committed);
   const table = () => readFileSync(mountsPath(root), "utf8");
   const trialsText = () => readFileSync(join(root, MODEL_TRIALS_FILE), "utf8");
   const incumbent = aliasLeadInTable(table(), "frontier")!;
@@ -212,23 +213,67 @@ test("the capability that carries the reviews adopts only on a trial that compar
 });
 
 test("a retired model leaves the table unless something still runs on it", async (t) => {
-  const f = fleet(t);
+  // A pin needs its model's tier, so the fixed table's older model gets one even after the committed table drops it.
+  const fixed = fixedClaudeTable().replace(/^ {2}claude-opus-5: .*\n/m, "").replace("\ntiers:\n", "\ntiers:\n  claude-opus-5: 4\n");
+  const f = fleet(t, fixed);
   const listed = loadMounts(mountsPath(f.root)).capabilities!.claudeCandidates!.frontier!;
-  const old = listed.at(-1)!;
-  assert.notEqual(old, f.incumbent);
+  const old = "claude-opus-4-8";
+  assert.ok(listed.includes(old) && old !== f.incumbent);
   f.vendor[old] = { usd: 4, state: "Retired" };
   assert.ok(await f.day());
   assert.ok(!loadMounts(mountsPath(f.root)).capabilities!.claudeCandidates!.frontier!.includes(old));
 
-  const pinned = fleet(t);
-  const tiers = loadMounts(mountsPath(pinned.root)).tiers;
-  const held = listed.find((id) => id !== pinned.incumbent && tiers[id] !== undefined)!;
+  const pinned = fleet(t, fixed);
+  const held = "claude-opus-5";
+  assert.ok(listed.includes(held) && held !== pinned.incumbent);
   writeFileSync(mountsPath(pinned.root), pinned.table().replace(/^( *retro: *\{ model: )claude-opus-[^,]+/m, `$1${held}`));
   assert.match(pinned.table(), new RegExp(`model: ${held}`));
   pinned.vendor[held] = { usd: 4, state: "Retired" };
   await pinned.day();
   assert.ok(pinned.ledger.some((row) => row.model === held && row.state === "retired"), "the watch did see it");
   assert.equal(pinned.landed.length, 0, "a pinned model is never pulled out from under its pin");
+});
+
+test("a retired model stays while anything still names it: an alias, a dated id, another list, a trial or a move in the same plan", (t) => {
+  const table = `tiers:
+  claude-opus-97: 4
+capabilities:
+  claude:
+    claude-opus-97: frontier
+    claude-opus-96: frontier
+    claude-opus-95: frontier
+  claude_candidates:
+    balanced: [claude-sonnet-97, claude-sonnet-96]
+    frontier: [claude-opus-97, claude-opus-96, claude-opus-95]
+  claude_alias_lead:
+    frontier: claude-opus-97
+`;
+  const rules = parseModelTrials(fleet(t).trialsText())[0]!;
+  const trial = (candidate: string, baseline: string): ModelTrialRecord => ({ ...rules, id: `${candidate}-vs-${baseline}`, capability: "frontier",
+    arms: { candidate: { ...rules.arms.candidate, modelId: candidate }, baseline: { ...rules.arms.baseline, modelId: baseline } } });
+  const plan = (mounts: string, retired: string, extra: Partial<ModelAdoptionInventory> = {}): string[] => modelAdoptionCandidates({ releases: [], mounts, trials: [], verdicts: new Map(),
+    probes: new Map(), retired: [{ capability: "frontier", model: retired, state: "Retired" } as unknown as ModelAdoptionInventory["retired"][number]], ...extra }).map((a) => `${a.class} ${a.target}`);
+  const gone = ["prune frontier:claude-opus-96"];
+  const pin = (value: string): string => `${table}judge: { model: ${value}, effort: high }\n`;
+  assert.deepEqual(plan(table, "claude-opus-96"), gone, "nothing names it");
+  assert.deepEqual(plan(`${table}# model: claude-opus-96\njudge: { model: opus } # was claude-opus-96\n`, "claude-opus-96"), gone, "a comment is no pin");
+  assert.deepEqual(plan(pin("claude-opus-960"), "claude-opus-96"), gone, "a longer id is another model");
+
+  assert.deepEqual(plan(table, "claude-opus-97"), [], "the opus alias starts at it");
+  assert.deepEqual(plan(table.replace(/  claude_alias_lead:[^]*$/, ""), "claude-opus-97"), [], "the alias starts at the head of the list when no row names its lead");
+  for (const value of ["claude-opus-96", '"claude-opus-96"', "'claude-opus-96'", "claude-opus-96-20270301"]) assert.deepEqual(plan(pin(value), "claude-opus-96"), [], value);
+  assert.deepEqual(plan(`${table.replaceAll("claude-opus-96", "claude-opus-96-20270301")}judge: { model: claude-opus-96 }\n`, "claude-opus-96-20270301"), [], "a pin without the date");
+  assert.deepEqual(plan(table.replace("claude-sonnet-96]", "claude-sonnet-96, claude-opus-96]"), "claude-opus-96"), [], "another capability lists it");
+  assert.deepEqual(plan(table, "claude-opus-96", { trials: [trial("claude-opus-96", "claude-opus-97")] }), [], "a trial runs it");
+  // The trial returned the default to a model the vendor has since retired: the pins must not move onto it.
+  const returned = { trials: [trial("claude-opus-97", "claude-opus-96")], verdicts: new Map([["claude-opus-97-vs-claude-opus-96", { status: "concluded", winner: "baseline", defaultArm: "baseline" } as const]]) };
+  assert.deepEqual(plan(table, "claude-opus-96", returned), gone);
+  assert.deepEqual(plan(table, "claude-opus-95", returned), ["roll-back frontier:claude-opus-97->claude-opus-96", "prune frontier:claude-opus-95"], "a served one still takes them back");
+  const lost = (id: string) => [id, { status: "concluded", winner: "baseline", defaultArm: "baseline" } as const] as const;
+  assert.deepEqual(plan(table, "claude-opus-95", { trials: [trial("claude-opus-97", "claude-opus-96"), trial("claude-opus-96", "claude-opus-95")],
+    verdicts: new Map([lost("claude-opus-97-vs-claude-opus-96"), lost("claude-opus-96-vs-claude-opus-95")]) }),
+  ["roll-back frontier:claude-opus-97->claude-opus-96", "prune frontier:claude-opus-95"], "a model that lost an older trial stays when the pins move back to it");
+  assert.deepEqual(plan(table.replace("claude-opus-96, ", ""), "claude-opus-95", returned), ["prune frontier:claude-opus-95"], "a model that already left the table takes nothing back");
 });
 
 test("a model counts as served only when it answered under its own name", async () => {

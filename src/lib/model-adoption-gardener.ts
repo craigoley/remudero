@@ -180,16 +180,16 @@ function candidatesOf(text: string, capability: string): string[] {
   return listed < 0 ? [] : (/\[([^\]]*)\]/.exec(lines[listed]!)?.[1] ?? "").split(",").map((id) => id.trim()).filter(Boolean);
 }
 
-/** True when a row outside the Claude ladder still names `model`: a pin, or a pay-per-token list. */
-function namedElsewhere(text: string, model: string): boolean {
-  return withoutModelRows(text, model).some((line) => new RegExp(`(?<![A-Za-z0-9._-])${model}(?![A-Za-z0-9._-])`).test(line));
-}
-
-function withoutModelRows(text: string, model: string): string[] {
+/** True when anything but the capability's own ladder rows still names `model`: a pin with or without its date, another
+ *  capability's list, a pay-per-token list, or the aliases, which start at it. */
+function stillNamed(text: string, capability: string, model: string): boolean {
+  if (aliasLeadInTable(text, capability) === model) return true;
   const lines = text.split("\n");
-  const skip = new Set([rowIndex(lines, MODEL_ROWS, model), rowIndex(lines, ["tiers"], model)]);
-  const list = blockRange(lines, CANDIDATES);
-  return lines.filter((line, i) => !skip.has(i) && !(list && i >= list.start && i < list.end) && !line.trimStart().startsWith("#")).map((line) => line.replace(/\s#.*$/, ""));
+  const own = new Set([rowIndex(lines, MODEL_ROWS, model), rowIndex(lines, ["tiers"], model), rowIndex(lines, CANDIDATES, capability)]);
+  const name = new RegExp(`(?<![A-Za-z0-9._-])${model.replace(/-\d{8}$/, "")}(?:-\\d{8})?(?![A-Za-z0-9._-])`, "g");
+  // In a list a dated id is an entry of its own, so only a pin also counts the other form of the name.
+  return lines.some((line, i) => !own.has(i) && !line.trimStart().startsWith("#") &&
+    [...line.replace(/\s#.*$/, "").matchAll(name)].some((match) => match[0] === model || /\bmodel: *["']?$/.test(line.slice(0, match.index))));
 }
 
 // What the evidence says.
@@ -242,7 +242,9 @@ export function modelAdoptionCandidates(inv: ModelAdoptionInventory, declined: r
   const evidence = candidateEvidence(inv.trials, inv.verdicts);
   const lead = (capability: string) => aliasLeadInTable(inv.mounts, capability);
   const actions: ModelAdoptionAction[] = [];
-  for (const e of evidence) {
+  // Aliases and pins never move onto a model that is gone: it answers nothing, and the table may no longer hold it.
+  const usable = (e: CandidateEvidence): boolean => candidatesOf(inv.mounts, e.capability).includes(e.lead!) && !inv.retired.some((r) => r.model === e.lead);
+  for (const e of evidence.filter((each) => each.lead !== undefined && usable(each))) {
     const row = { capability: e.capability, model: e.candidate, other: e.baseline, reason: e.why };
     if (e.lead === e.baseline && lead(e.capability) === e.candidate) {
       actions.push({ ...row, class: "roll-back", target: `${e.capability}:${e.candidate}->${e.baseline}` });
@@ -260,12 +262,13 @@ export function modelAdoptionCandidates(inv: ModelAdoptionInventory, declined: r
       model: release.model, other: release.incumbent, reason: release.reason });
   }
   const inTrial = new Set(evidence.filter((e) => !e.ended).flatMap((e) => [e.candidate, e.baseline]));
+  const takingPins = new Set(actions.map((a) => (a.class === "roll-back" ? a.other : a.model)));
   const gone = [
     ...inv.retired.map((r) => ({ capability: r.capability, model: r.model, reason: r.retiredOn ? `Anthropic retired it on ${r.retiredOn}` : "Anthropic lists it as retired" })),
     ...evidence.filter((e) => e.lost && lead(e.capability) !== e.candidate).map((e) => ({ capability: e.capability, model: e.candidate, reason: `it lost its trial: ${e.why}` })),
   ];
   for (const { capability, model, reason } of gone) {
-    if (inTrial.has(model) || !candidatesOf(inv.mounts, capability).includes(model) || namedElsewhere(inv.mounts, model)) continue;
+    if (inTrial.has(model) || takingPins.has(model) || !candidatesOf(inv.mounts, capability).includes(model) || stillNamed(inv.mounts, capability, model)) continue;
     actions.push({ class: "prune", target: `${capability}:${model}`, capability, model, reason });
   }
   return actions.filter((action, i) => !declined.some((d) => d.class === action.class && d.target === action.target) &&
