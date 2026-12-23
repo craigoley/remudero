@@ -811,6 +811,7 @@ async function runAttempt(
     // W1-T18486: this wait can take most of an hour. Its start and end are ledgered, and a recycle's PAUSE ends it.
     const toStderr = (line: string): void => void process.stderr.write(`${line}\n`);
     let waited = false;
+    const waitStartedMs = performance.now();
     const log = (line: string): void => {
       (testSlot?.log ?? toStderr)(line);
       const row = JSON.parse(line) as Record<string, unknown>;
@@ -818,8 +819,14 @@ async function runAttempt(
       waited = true;
       onSlotWait?.({ state: "waiting", holders: row.holders, position: row.position ?? null, ahead: row.ahead ?? [] });
     };
-    slot = await acquireTestSlotAsync("retro-preflight:plan-reading-suites", { perFileBytes: TEST_FILE_PEAK_BYTES,
-      ...(testSlot?.log ? {} : { say: toStderr }), ...testSlot, log, ...(signal ? { signal } : {}) });
+    try {
+      slot = await acquireTestSlotAsync("retro-preflight:plan-reading-suites", { perFileBytes: TEST_FILE_PEAK_BYTES,
+        ...(testSlot?.log ? {} : { say: toStderr }), ...testSlot, log, ...(signal ? { signal } : {}) });
+    } catch (error) {
+      // A wait that a recycle's PAUSE, or a fault, cut short has ended too; the caller still decides what the error means.
+      if (waited) onSlotWait?.({ state: "ended", outcome: signal?.aborted === true ? "yielded" : "failed", waited_ms: Math.round(performance.now() - waitStartedMs) });
+      throw error;
+    }
     slotWaitedMs += slot.waitedMs;
     if (waited) onSlotWait?.({ state: "ended", outcome: slot.outcome, waited_ms: slot.waitedMs });
     if (!testSlotExecutionAllowed(slot)) throw new Error(`retro preflight NOT_RUN (${slot.note})`);

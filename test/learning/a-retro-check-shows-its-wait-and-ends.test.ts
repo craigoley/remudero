@@ -76,9 +76,28 @@ test("W1-T18486: a recycle PAUSE ends the wait for the test slot as a yield, and
 
     assert.deepEqual(await pending, { ok: false, attempts: 1, suiteCount: 1, repaired: false, yielded: true, detail: "container recycle" });
     assert.equal(rows.some((row) => row.step === "retro.preflight_failed"), false, "a yield is no strike");
+    const { waited_ms: waitedMs, ...ended } = waits(rows).at(-1)!;
+    assert.deepEqual(ended, { attempt: 1, state: "ended", outcome: "yielded" }, "the wait it cut short has an end row");
+    assert.equal(typeof waitedMs, "number");
     assert.deepEqual(tickets(), [], "its ticket is gone");
     assert.equal(existsSync(join(slotDir, "slot-1.json")), true, "the other holder keeps its slot");
     other.release();
+  });
+});
+
+test("W1-T18486: a wait for the test slot that a fault cuts short is ledgered as ended too", { timeout: 60_000 }, async () => {
+  await withTempDir("retro-slot-wait", async (dir) => {
+    let polls = 0;
+    const load = (): { cores: number; load1: number } => {
+      if (polls++ > 3) throw new Error("no load reading");
+      return { cores: 8, load1: 0 };
+    };
+    const slots = { dir: join(dir, "slots"), slots: 1, load: () => ({ cores: 8, load1: 0 }), memoryHeadroom: () => undefined, pollMs: 5, queue: true, log: () => {} };
+    const other = acquireTestSlot("someone-elses-tests", slots);
+    const rows: Row[] = [];
+    await check({ ...slots, load }, rows, () => assert.fail("no slot, no test")).then(() => undefined, () => undefined);
+    other.release();
+    assert.deepEqual(waits(rows).map((row) => [row.state, row.outcome]), [["waiting", undefined], ["ended", "failed"]]);
   });
 });
 
