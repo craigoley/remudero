@@ -35073,7 +35073,7 @@ async function followUpBatchLocked(_rest: string[], opts: NonNullable<Parameters
       } catch (error) {
         // The lane ledgered its own `triage.error`. This note stays new for the next batch, and the other picks still run.
         // On one line, so an error text that holds a line break can't pass for a log line of its own.
-        const failure = `follow-up batch ${runId} could not file feedback#${id}: ${String((error as Error)?.message ?? error)}`.replace(/\n|\r/g, " ");
+        const failure = `follow-up batch ${runId} could not file feedback#${id}: ${String((error as Error)?.message ?? error)}`.replace(/\n|\r/g, "");
         console.error(`\n### [triage] ${failure}`);
       }
     }
