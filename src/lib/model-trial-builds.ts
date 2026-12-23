@@ -2,8 +2,9 @@
  * lib/model-trial-builds.ts — both models of a registered trial build a task the fleet is dispatching, in sealed copies.
  *
  * The live trial compares different tasks; this compares the two models on the SAME task, so far fewer tasks show a
- * difference. It runs when normal dispatch admits a task, whichever provider then builds it: no merged answer exists yet in
- * git, on GitHub or in any note, so neither model can read one. Each copy starts from one base in an order drawn per task,
+ * difference. It starts with the live build's first worker, whichever provider that uses: no merged answer exists yet in
+ * git, on GitHub or in any note, so neither model can read one. Each copy gets that worker's own prompt, tools and base, so
+ * it knows what the live worker knows; the task's record is not in a checkout. The order is drawn per task, and a copy
  * holds no GitHub token, and is never pushed, reviewed or merged (paired-trial.ts's seal). The task's own proofs grade it.
  *
  * Normal dispatch never waits for it and reads nothing back. There is no count limit: a pair starts when Claude's
@@ -16,6 +17,7 @@ import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { homedir, tmpdir, totalmem } from "node:os";
 import { dirname, join } from "node:path";
 import { readMemoryHeadroomFraction } from "./adaptive-wip.js";
+import { namesFetchedData } from "./block-reason.js";
 import { systemClock, type Clock } from "./clock.js";
 import { workerHomeDir, type Config } from "./config.js";
 import { writeAtomic } from "./fs-race-safe.js";
@@ -23,9 +25,10 @@ import { readContainerMemoryHeadroom } from "./host-memory-shadow.js";
 import { resolveInstallRoot } from "./install-root.js";
 import { runtimeInstanceRegistryPrivateFile } from "./instance-registry-selection.js";
 import { MODEL_TRIAL_BUILD_STEP, modelTrialActive, readModelTrialResult, readModelTrials, type ModelTrial, type ModelTrialArm } from "./model-trial.js";
+import { LEDGER_EVIDENCE_DIR } from "./ledger-evidence.js";
 import { loadMounts, mountsPath, resolveMountForClass } from "./mounts.js";
 import { cutStandaloneAttemptTree, gradeHeadOffLoop, pairIdFor, sealedPairedAttemptDispatcher, type PairedAttemptDispatch,
-  type PairedAttemptResult, type PairedGrader, type SealedPairedAttemptOptions } from "./paired-trial.js";
+  type PairedAttemptResult, type PairedGrader, type SealedLiveWork, type SealedPairedAttemptOptions } from "./paired-trial.js";
 import type { AcceptanceCriterion, Task } from "./plan.js";
 import { resolveProviderRoutingPolicy } from "./provider-routing-policy.js";
 import { experimentTaskIdentity } from "./routing-experiments.js";
@@ -83,12 +86,22 @@ export function sealedFromLiveBuild(spawn: typeof spawnWorker, hidden: readonly 
 }
 
 /** The sealed copies' dispatcher: each copy is a repository of its own, with everything else the fleet holds hidden. */
-export function trialBuildDispatcher(options: SealedPairedAttemptOptions & { spawn: typeof spawnWorker }): PairedAttemptDispatch<string> {
+export function trialBuildDispatcher(options: SealedPairedAttemptOptions & { spawn: typeof spawnWorker; live: SealedLiveWork }): PairedAttemptDispatch<string> {
   // The host's home holds every Claude and Codex worker's transcript, and its temporary directories what a live build leaves there.
   const hidden = [options.config.root, dirname(workerHomeDir(options.config)), join(resolveInstallRoot(options.config), ".git"),
     process.env.HOME ?? homedir(), tmpdir(), "/tmp"];
   return sealedPairedAttemptDispatcher({ ...options, cutTree: cutStandaloneAttemptTree, removeTree: (_repoDir, dir) => rm(dir, { recursive: true, force: true }),
     spawn: sealedFromLiveBuild(options.spawn, [...new Set(hidden)], join(options.config.root, "tmp")) });
+}
+
+/** Why a sealed copy could not do what the live worker is asked to, or undefined when it can. The seal hides GitHub, the
+ *  private catalog and the live checkout, so a task that needs one of them would test the seal and not the model. */
+export function sealedCopyMisses(task: Pick<Task, "title" | "design" | "amendment" | "acceptance">, live: { prompt: string; resumed: boolean }): string | undefined {
+  const asked = [task.title, task.design, task.amendment, ...(task.acceptance ?? []).map(({ claim }) => claim)].join(" ").replace(/\s+/g, " ");
+  if (live.resumed) return "the live build continues earlier work";
+  if (live.prompt.includes(`${LEDGER_EVIDENCE_DIR}/`)) return "the task reads ledger rows staged in the live checkout";
+  if (/\bops[- ]catalog\b|\bremudero-ops\b/i.test(asked)) return "the task names the private catalog";
+  return namesFetchedData(asked) ? "the task fetches outside data" : undefined;
 }
 
 /** The memory a worker started now can draw on, in MiB: the smaller of the host's and this container's, as normal dispatch
@@ -118,6 +131,8 @@ export interface TrialBuildInput {
   stateDir: string;
   /** Absent: this process may exit before the pair ends, so none is started. */
   dispatchAttempt?: PairedAttemptDispatch<string>;
+  /** Why this task's copies could not do the live worker's job ({@link sealedCopyMisses}): recorded, and no copy starts. */
+  misses?: string;
   capacity: () => Promise<ProviderCapacity | undefined>;
   /** Read only once a trial takes the task, so a table that cannot be read never reaches dispatch. */
   settings: () => TrialBuildSettings;
@@ -180,6 +195,10 @@ export async function runTrialBuildPair(input: TrialBuildInput): Promise<TrialBu
     if (trial === undefined) return "inert";
     const taken = join(input.stateDir, "model-trials", trial.id, "builds", `${taskId}.json`);
     if (existsSync(taken)) return "refused"; // a task dispatched again already has its pair, and may by now have an answer to read
+    if (input.misses !== undefined) {
+      input.log(MODEL_TRIAL_BUILD_STEP, { trial_id: trial.id, outcome: "skipped", reason: input.misses });
+      return "refused";
+    }
     const settings = input.settings();
     const capacity = await input.capacity();
     // One rung whatever the reset: the reserve that live work may spend in a window's last day is never a pair's.
@@ -191,7 +210,7 @@ export async function runTrialBuildPair(input: TrialBuildInput): Promise<TrialBu
     const order = trialBuildOrder(trial.id, taskId);
     const arms: Partial<Record<ModelTrialArm, Record<string, unknown>>> = {};
     for (const [position, arm] of order.entries()) arms[arm] = await buildArm(input, trial, arm, position as 0 | 1, settings.effort);
-    input.log(MODEL_TRIAL_BUILD_STEP, { trial_id: trial.id, outcome: "paired", order, arms });
+    input.log(MODEL_TRIAL_BUILD_STEP, { trial_id: trial.id, outcome: "paired", prompt: "live", order, arms });
     return "paired";
   } catch (error) {
     console.error(JSON.stringify({ event: "model_trial.build_pair_failed", task_id: input.task.id, reason: String((error as Error)?.message ?? error) }));
