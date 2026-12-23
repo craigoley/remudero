@@ -3,12 +3,12 @@ import fs from "node:fs";
 import { join, dirname, relative } from "node:path";
 import { hostWorktreeGitAsync } from "./worktree-git.js";
 import { LEDGER_FILENAME } from "./ledger-path.js";
-import { systemClock, type Clock } from "./clock.js";
+import { fixedClock, systemClock, type Clock } from "./clock.js";
 import { appendLedger } from "./ledger.js";
 import { readPersistedInbox } from "./fleet-lane.js";
 import { parseProposalRegistryResult, threadEventsForRow, recordRowThreadEvents, ledgerProposalVerdicts } from "./inbox.js";
 import { parseAllThreads, inboxThreadId } from "./inbox-thread.js";
-import { loadPlan } from "./plan.js";
+import { loadPlan, type Task } from "./plan.js";
 import { INBOX_STALE_AFTER_MS } from "./inbox-freshness.js";
 import { ghJsonAsync } from "./github-transport.js";
 import { WorkerNotStartedError } from "./worker.js";
@@ -18,7 +18,9 @@ import { acquireLease, releaseLease, withWriteTransaction } from "./read-model-d
 import { parse as parseYaml } from "yaml";
 import { inboxSemanticDigest, inboxProposalRevision, mechanicalAskPurpose, retirementAsk, validInboxTerminalProof, readInboxGardenerStore,
   writeInboxGardenerStore, withInboxGardenerLock, readInboxGardenerFile, type InboxGardenerScope, type InboxGardenerStore, type InboxLifecycleEvent,
-  inboxOperatorIntent, inboxMechanicalTaskDigest, inboxGardenerSource, inboxGardenerTaskFact, inboxGardenerMode, type InboxGardenerMode, sameInboxGardenerScope, type InboxGardenerTaskFact, type InboxTerminalProof, type RetirementProposal } from "./inbox-retirement.js";
+  inboxOperatorIntent, inboxMechanicalTaskDigest, inboxGardenerSource, inboxGardenerTaskFact, inboxGardenerMode, type InboxGardenerMode, sameInboxGardenerScope, type InboxGardenerTaskFact, type InboxTerminalProof, type RetirementProposal,
+  taskRecordClosure, type TaskRecordClosure } from "./inbox-retirement.js";
+import type { OpsCatalogSnapshot } from "./ops-catalog-source.js";
 
 /** PRIMARY CONTROL: each pass bounds only its ledger catch-up time and read chunk size.
  *  W1-T14978: a pass has no per-pass count bound. On 2026-11-26 the host's passes evaluated 8 of about 2,400 proposals,
@@ -58,7 +60,83 @@ export interface InboxGardenerPorts {
   proof(candidate: InboxGardenerCandidate): Promise<InboxTerminalProof | undefined>;
   /** A real default may be left unconfigured: uncertainty is visible, never permission. */
   judge?: (prompt: string, candidate: InboxGardenerCandidate) => Promise<{ decision: "needs_triage" | "mechanical_followup"; reason: string }>;
-  mirror(event: InboxLifecycleEvent, pack: InboxGardenerPack): Promise<void>;
+  mirror(event: InboxLifecycleEvent, pack: Pick<InboxGardenerPack, "ledgerEventIds">): Promise<void>;
+  /** W1-T13480: the tasks' own records. Absent, a pass closes nothing by them. */
+  records?(): Promise<InboxRecordSource>;
+}
+/** W1-T13480: one open ask about one task, as the registry, the threads and the last snapshot hold it. */
+export interface InboxRecordAsk { proposal: RetirementProposal; taskId: string; operatorIntent: string; unansweredReply: boolean }
+export interface InboxRecordSource {
+  snapshotKey: string;
+  /** The plans that could not be read; their tasks are not found, so their asks stay open. */
+  missing: string[];
+  /** The open asks, read afresh on each call. */
+  asks(): InboxRecordAsk[];
+  /** What the task's record says, or that no readable plan holds the task. */
+  closure(taskId: string): { found: boolean; closure?: TaskRecordClosure };
+  /** The committed record that says so. */
+  proof(taskId: string): Promise<InboxTerminalProof | undefined>;
+  /** Record in the ledger what a pass would close. */
+  list(asks: ReadonlyArray<{ proposalId: string; closure: TaskRecordClosure }>, closesFrom: string): void;
+}
+/** PRIMARY CONTROL: W1-T13480: how long the first list of asks to close by record can be checked before any of them closes. */
+export const INBOX_RECORD_LIST_HOLD_MS = 24 * 60 * 60_000;
+/** W1-T13480: the ledger step of one listed ask. */
+export const INBOX_RECORD_LISTED_STEP = "inbox.gardener_record_listed";
+
+const RECORD_WORDS: Record<TaskRecordClosure, string> = { merged: "merged", done: "done", retired: "retired", closed: "closed", withdrawn: "withdrawn",
+  released: "released to the fleet" };
+
+/** W1-T13480: close the asks whose task's own record leaves nothing to decide. It needs only the registry, the threads and one
+ *  plan, so a pass that lacks the ledger, GitHub or a fresh snapshot still closes these, and an ask whose task is in no plan it
+ *  read stays open and is named. The first pass that read every plan and found such asks only lists them; closing starts {@link INBOX_RECORD_LIST_HOLD_MS} later. */
+async function closeAsksByRecord(options: { stateDir: string; scope: InboxGardenerScope; ports: InboxGardenerPorts; mode: InboxGardenerMode;
+  clock: Clock; stopped?: () => boolean; codeSha: string }, store: InboxGardenerStore): Promise<Record<string, unknown>> {
+  const { stateDir, scope, ports, clock } = options, source = await ports.records!();
+  const mirrored = { ledgerEventIds: new Set<string>() }, save = () => writeInboxGardenerStore(stateDir, store);
+  const recordEvents = store.events.filter(e => e.receipt.kind === "retire" && e.proof.kind === "plan-retirement" && e.proof.byRecord === true);
+  for (const event of recordEvents.filter(e => !e.mirrored)) { await ports.mirror(event, mirrored); event.mirrored = true; save(); }
+  let reopened = 0;
+  for (const event of recordEvents) {
+    const now = source.closure(event.proof.taskId);
+    if (!now.found || (now.closure === undefined) === (event.recordReverted === true)) continue;
+    if (now.closure === undefined) { event.recordReverted = true; reopened++; } else delete event.recordReverted;
+    save();
+  }
+  // An ask closed before, by any proof, is never closed again: an operator may have brought it back.
+  const closedBefore = new Set(store.events.filter(e => e.receipt.kind === "retire").map(e => e.receipt.scope.proposalId));
+  const asks = source.asks().filter(a => !closedBefore.has(a.proposal.id) && !a.unansweredReply);
+  const unread = asks.filter(a => !source.closure(a.taskId).found).map(a => a.proposal.id);
+  const closable = asks.flatMap(a => { const { closure } = source.closure(a.taskId); return closure ? [{ ask: a, closure }] : []; });
+  const seen = { ...(source.missing.length ? { record_sources_missing: source.missing } : {}), ...(unread.length ? { record_left: unread } : {}),
+    ...(reopened ? { record_reopened: reopened } : {}) };
+  if (store.recordsListedAt === undefined && source.missing.length === 0 && closable.length > 0) {
+    const at = clock.iso();
+    source.list(closable.map(c => ({ proposalId: c.ask.proposal.id, closure: c.closure })), fixedClock(Date.parse(at) + INBOX_RECORD_LIST_HOLD_MS).iso());
+    store.recordsListedAt = at; save();
+  }
+  if (options.mode !== "act" || store.recordsListedAt === undefined || clock.now() - Date.parse(store.recordsListedAt) < INBOX_RECORD_LIST_HOLD_MS)
+    return { ...seen, record_closable: closable.length, record_retired: 0 };
+  let retired = 0;
+  const unproven: Array<{ ask: string; reason: string }> = [];
+  for (const { ask, closure } of closable) {
+    if (options.stopped?.()) break;
+    const p = ask.proposal;
+    // One record that cannot be proved leaves its own ask open and is named; the others still close.
+    let proof: InboxTerminalProof | undefined, reason = "its record gives no valid proof";
+    try { proof = await source.proof(ask.taskId); } catch (error) { reason = String(error); /* named in the row; this ask stays open */ }
+    if (!validInboxTerminalProof(proof, scope, p)) { unproven.push({ ask: p.id, reason }); continue; }
+    const current = source.asks().find(a => a.proposal.id === p.id);
+    if (!current || current.unansweredReply || current.operatorIntent !== ask.operatorIntent || inboxProposalRevision(current.proposal) !== inboxProposalRevision(p)) continue;
+    const proofId = inboxSemanticDigest(proof), digest = inboxSemanticDigest([inboxProposalRevision(p), ask.operatorIntent, proofId]);
+    const event: InboxLifecycleEvent = { receipt: { id: inboxSemanticDigest([scope, p.id, digest, proofId, "retire"]), kind: "retire",
+      scope: { repository: scope.repository, instance: scope.instance, proposalId: p.id, taskId: ask.taskId }, snapshotKey: source.snapshotKey, at: clock.iso(),
+      authority: "automatic", heldAtRetirement: false }, inputDigest: digest, proposalRevision: inboxProposalRevision(p), operatorIntent: ask.operatorIntent,
+      proof, proofId, codeSha: options.codeSha, reason: `The record of ${ask.taskId} says it is ${RECORD_WORDS[closure]}, so this ask has nothing left to decide`, mirrored: false };
+    store.events.push(event); store.entries[p.id] = { digest, decision: "retire_proven", reason: event.reason }; save();
+    await ports.mirror(event, mirrored); event.mirrored = true; save(); retired++;
+  }
+  return { ...seen, record_closable: closable.length, record_retired: retired, ...(unproven.length ? { record_unproven: unproven } : {}) };
 }
 export function inboxGardenerSemanticInput(c: InboxGardenerCandidate, proof?: InboxTerminalProof): string {
   // Snapshot restamps, audit windows, global main advances, and our own diagnostics are deliberately absent.
@@ -89,11 +167,20 @@ export async function runInboxGardener(options: { stateDir: string; scope: Inbox
   if (options.stopped?.()) return { state: "cancelled", complete: false, evaluated: 0, retired: 0, judged: 0 };
   for (const value of Object.values(options.limits ?? {})) if (value !== undefined && (!Number.isSafeInteger(value) || value < 1)) throw new Error("invalid Inbox gardener bound");
   const limits = { candidates: Infinity, proofReads: Infinity, judges: Infinity, retirements: Infinity, ...options.limits };
+  let byRecord: Record<string, unknown> = {};
   return withInboxGardenerLock(options.stateDir, async () => {
     const read = readInboxGardenerStore(options.stateDir, options.scope);
     if (read.state === "unavailable") return { state: "source_unavailable", complete: false, reason: read.reason };
     const store: InboxGardenerStore = read.state === "observed" ? read.store : { version: 1, scope: options.scope, entries: {}, events: [] };
-    const pack = await options.ports.capture();
+    let pack: InboxGardenerPack;
+    const closeByRecord = async (codeSha: string) => {
+      if (!options.ports.records) return;
+      byRecord = await closeAsksByRecord({ ...options, mode, clock, codeSha }, store)
+        .catch(error => ({ record_fault: String(error) /* named in the pass's row; the rest of the pass has its own sources and goes on */ }));
+    };
+    try { pack = await options.ports.capture(); }
+    catch (error) { /* the records need none of what failed here */ await closeByRecord("unknown"); throw error; }
+    await closeByRecord(pack.codeSha);
     const now = clock.now(), gaps = inboxGardenerGaps(pack, options.scope, now);
     if (gaps.length) return { state: "source_partial", complete: false, retired: 0, judged: 0, gaps,
       ...(gaps.includes("stale") ? { age_ms: now - Date.parse(pack.generatedAt) } : {}) };
@@ -204,7 +291,7 @@ export async function runInboxGardener(options: { stateDir: string; scope: Inbox
     const unverified = pack.candidates.filter(c => c.referentUnverified).length, changed = pack.candidates.filter(c => c.sourceChanged).length;
     return { state: complete ? "complete" : "pending", complete, evaluated, retired, judged, proofReads, ...(unverified ? { unverified_referents: unverified } : {}),
       ...(changed ? { source_changed: changed } : {}) };
-  }, clock).catch(error => ({ state: "failed", delivery: "unknown", complete: false, reason: String(error) }));
+  }, clock).catch(error => ({ state: "failed", delivery: "unknown", complete: false, reason: String(error) })).then(result => ({ ...result, ...byRecord }));
 }
 
 const RELEVANT_STEPS = ["panel.proposal_reframe_requested", "panel.proposal_declined", "panel.proposal_restored", "ratify.reframed", "ratify.approved", "inbox.gardener_retired", "inbox.gardener_restored", "inbox.gardener_outcome"];
@@ -311,7 +398,9 @@ function optionalBoundedFile(path: string, maxBytes: number): string | undefined
 }
 
 export function defaultInboxGardenerPorts(options: { stateDir: string; scope: InboxGardenerScope; planPath: string; codeSha: string; creditOverridePath?: string;
-  clock?: Clock; githubJson?: typeof ghJsonAsync; judge?: InboxGardenerPorts["judge"] }): InboxGardenerPorts {
+  clock?: Clock; githubJson?: typeof ghJsonAsync; judge?: InboxGardenerPorts["judge"];
+  /** W1-T13480: the private plan's catalog at its current main; undefined where the instance has none. */
+  opsSnapshot?: () => Promise<OpsCatalogSnapshot> | undefined }): InboxGardenerPorts {
   const clock = options.clock ?? systemClock, githubJson = options.githubJson ?? ghJsonAsync;
   const threadPath = join(options.stateDir, "inbox-threads.jsonl");
   let plan: ReturnType<typeof loadPlan>;
@@ -375,21 +464,56 @@ export function defaultInboxGardenerPorts(options: { stateDir: string; scope: In
           ...(sourceChanged?.has(proposal.id) ? { sourceChanged: true } : {}) };
       }), ledgerEventIds: new Set(ledger.rows.flatMap(row => typeof row.dismissalAuditReceipt?.id === "string" ? [row.dismissalAuditReceipt.id] : [])) };
   };
-  return { capture, judge: options.judge,
+  const committedRecord = async (path: string | undefined): Promise<{ commit: string; blob: string }> => {
+    if (!path) throw new Error("plan retirement blob unavailable");
+    const gitRoot = dirname(dirname(options.planPath));
+    const [commit, blob, current] = await Promise.all([hostWorktreeGitAsync(gitRoot, ["rev-parse", "HEAD"], { timeout: 5000 }),
+      hostWorktreeGitAsync(gitRoot, ["rev-parse", `HEAD:${relative(gitRoot, path)}`], { timeout: 5000 }),
+      hostWorktreeGitAsync(gitRoot, ["hash-object", "--", path], { timeout: 5000 })]);
+    if (blob.trim() !== current.trim()) throw new Error("plan retirement differs from its authoritative committed blob");
+    return { commit: commit.trim(), blob: blob.trim() };
+  };
+  const records = async (): Promise<InboxRecordSource> => {
+    const publicPlan = loadPlan(options.planPath), missing: string[] = [];
+    let ops: OpsCatalogSnapshot | undefined;
+    try {
+      ops = await options.opsSnapshot?.();
+      if (ops && (ops.outcome !== "ok" || !ops.plan || !ops.binding)) missing.push(`ops-plan: ${ops.outcome}`);
+    } catch (error) { missing.push(`ops-plan: ${String(error)}`); /* its tasks are not found, so their asks stay open */ }
+    const opsPlan = ops?.outcome === "ok" ? ops.plan : undefined, binding = ops?.binding;
+    const recordOf = (id: string): Task | undefined => opsPlan?.byId.get(id) ?? publicPlan.byId.get(id);
+    return { snapshotKey: readPersistedInbox(options.stateDir)?.snapshotKey ?? "", missing,
+      asks: () => {
+        const registry = parseProposalRegistryResult(readInboxGardenerFile(join(options.stateDir, "inbox-proposals.json"), INBOX_GARDENER_SOURCE_LIMITS.registryBytes));
+        const threads = parseAllThreads(optionalBoundedFile(threadPath, INBOX_GARDENER_SOURCE_LIMITS.threadBytes) ?? "", threadPath);
+        if (registry.kind !== "ok" || threads.status !== "ok") throw new Error("the Inbox registry or its threads cannot be read");
+        const open = new Set((readPersistedInbox(options.stateDir)?.classifications ?? []).filter(c => !["ratified", "declined", "retired"].includes(c.state)).map(c => c.proposalId));
+        return registry.proposals.flatMap(proposal => {
+          const ask = retirementAsk(proposal);
+          if (ask?.kind !== "finished-task" || !open.has(proposal.id)) return [];
+          const messages = threads.threads.get(inboxThreadId(proposal.id)) ?? [], last = messages.at(-1);
+          return [{ proposal, taskId: ask.taskId, operatorIntent: inboxOperatorIntent(messages), unansweredReply: last?.role === "reply" && last.extra?.event === undefined }];
+        });
+      },
+      closure: id => { const task = recordOf(id), closure = task && taskRecordClosure(task); return { found: task !== undefined, ...(closure ? { closure } : {}) }; },
+      proof: async id => {
+        const task = recordOf(id), closure = task && taskRecordClosure(task);
+        if (!closure) return undefined;
+        const label = task.sourcePath ?? "", opsBlob = binding && (label === "tasks.yaml" ? binding.tasksYamlBlob : binding.shardBlobs[label.replace(/^tasks\.d\//, "")]);
+        const at = opsPlan?.byId.get(id) ? { commit: binding!.commit, blob: opsBlob ?? "" } : await committedRecord(task.sourcePath);
+        return { kind: "plan-retirement", taskId: id, repository: options.scope.repository, instance: options.scope.instance, ...at, retirement: closure, byRecord: true };
+      },
+      list: (asks, closesFrom) => { for (const { proposalId, closure } of asks) appendLedger(join(options.stateDir, LEDGER_FILENAME), { ts: clock.iso(),
+        run_id: `INBOX-GARDENER-records-${clock.iso()}`, step: INBOX_RECORD_LISTED_STEP, task_id: proposalId, record: closure, closes_from: closesFrom }); } };
+  };
+  return { capture, records, judge: options.judge,
     proof: async candidate => {
       const ask = retirementAsk(candidate.proposal);
       if (!ask || !candidate.task) return undefined;
       const purpose = ask.kind === "mechanical" ? ask.purpose : undefined, taskId = ask.taskId;
       if (candidate.task.retirement && candidate.task.status === "blocked") {
-        const path = plan.byId.get(taskId)?.sourcePath;
-        if (!path) throw new Error("plan retirement blob unavailable");
-        const gitRoot = dirname(dirname(options.planPath));
-        const [commit, blob, current] = await Promise.all([hostWorktreeGitAsync(gitRoot, ["rev-parse", "HEAD"], { timeout: 5000 }),
-          hostWorktreeGitAsync(gitRoot, ["rev-parse", `HEAD:${relative(gitRoot, path)}`], { timeout: 5000 }),
-          hostWorktreeGitAsync(gitRoot, ["hash-object", "--", path], { timeout: 5000 })]);
-        if (blob.trim() !== current.trim()) throw new Error("plan retirement differs from its authoritative committed blob");
         return { kind: "plan-retirement", taskId, repository: options.scope.repository, instance: options.scope.instance,
-          commit: commit.trim(), blob: blob.trim(), retirement: candidate.task.retirement };
+          ...await committedRecord(plan.byId.get(taskId)?.sourcePath), retirement: candidate.task.retirement };
       }
       // W1-T13197: a finished-task ask retires only on its own task's merge or plan retirement.
       if (purpose && candidate.successor?.open && candidate.successor.proposal && mechanicalAskPurpose(candidate.successor.proposal) &&
