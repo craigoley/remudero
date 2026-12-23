@@ -118,6 +118,44 @@ function oneBatch(plan: Plan, deps: Partial<DaemonDeps>) {
   return { run, projected, rows };
 }
 
+// W1-T18117: this fake clock comes before every test that starts git. A git call left running by an earlier
+// test was cancelled through the fake clearTimeout, so its real 5-minute limit kept the finished file alive.
+test("W1-T14707 criterion 3: stop, pause and restart interrupt the wait before the source answers", async t => {
+  const plan = mergePlanBlobs([{ label: "public", text: planText(PUBLIC_TASK, 10) }]);
+  for (const control of ["stopped", "paused", "restart_requested"] as const) {
+    await t.test(control, async t => {
+      const { dir: root } = ownedFixtureDir(t, "ops-wait-control");
+      const source = deferredAnswer();
+      let done = false;
+      t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+      const batch = oneBatch(plan, {
+        now: () => new Date(),
+        readOpsTaskDispatch: () => ({ outcome: "unavailable", reason: "source_pending" }),
+        pendingOpsCatalogAnswer: () => ({ settled: source.promise, boundMs: 10_000 }),
+        checkStop: () => done ? "fixture finished" : stopDetail(root),
+        checkPause: () => pauseDetail(root),
+        consumeRestartRequest: () => consumeRestartInPlace(root),
+        sleep: async () => {
+          if (pauseDetail(root)) done = true;
+        },
+      });
+      await setImmediate();
+      if (control === "stopped") requestStop(root, "during ops wait");
+      if (control === "paused") requestPause(root, "during ops wait");
+      if (control === "restart_requested") requestRestartInPlace(root, "fixture");
+      t.mock.timers.tick(5);
+      await setImmediate();
+      const wait = batch.rows.find(row => row.step === WAIT_STEP);
+      // Let a broken implementation finish after recording the pre-settlement observation.
+      source.resolve();
+      const summary = await batch.run;
+      assert.deepEqual(batch.projected, [], "the control wins before any batch projection");
+      assert.equal(wait?.outcome, control);
+      assert.equal(summary.stopReason, control === "restart_requested" ? "stale" : "stopped");
+    });
+  }
+});
+
 test("W1-T14707 criterion 1: the first batch admits an ops task when the pending cold catalog settles", async t => {
   const fixture = coldCatalog(t);
   await fixture.start(async (plan, wired) => {
@@ -171,42 +209,6 @@ test("W1-T14707 criterion 2: the p90 of full refresh rows bounds the wait and a 
       await setImmediate();
     }
   });
-});
-
-test("W1-T14707 criterion 3: stop, pause and restart interrupt the wait before the source answers", async t => {
-  const plan = mergePlanBlobs([{ label: "public", text: planText(PUBLIC_TASK, 10) }]);
-  for (const control of ["stopped", "paused", "restart_requested"] as const) {
-    await t.test(control, async t => {
-      const { dir: root } = ownedFixtureDir(t, "ops-wait-control");
-      const source = deferredAnswer();
-      let done = false;
-      t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
-      const batch = oneBatch(plan, {
-        now: () => new Date(),
-        readOpsTaskDispatch: () => ({ outcome: "unavailable", reason: "source_pending" }),
-        pendingOpsCatalogAnswer: () => ({ settled: source.promise, boundMs: 10_000 }),
-        checkStop: () => done ? "fixture finished" : stopDetail(root),
-        checkPause: () => pauseDetail(root),
-        consumeRestartRequest: () => consumeRestartInPlace(root),
-        sleep: async () => {
-          if (pauseDetail(root)) done = true;
-        },
-      });
-      await setImmediate();
-      if (control === "stopped") requestStop(root, "during ops wait");
-      if (control === "paused") requestPause(root, "during ops wait");
-      if (control === "restart_requested") requestRestartInPlace(root, "fixture");
-      t.mock.timers.tick(5);
-      await setImmediate();
-      const wait = batch.rows.find(row => row.step === WAIT_STEP);
-      // Let a broken implementation finish after recording the pre-settlement observation.
-      source.resolve();
-      const summary = await batch.run;
-      assert.deepEqual(batch.projected, [], "the control wins before any batch projection");
-      assert.equal(wait?.outcome, control);
-      assert.equal(summary.stopReason, control === "restart_requested" ? "stale" : "stopped");
-    });
-  }
 });
 
 const PENDING: OpsTaskDispatchRead = { outcome: "unavailable", reason: "source_pending" };
