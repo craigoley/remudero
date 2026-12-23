@@ -8,7 +8,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { test, type TestContext } from "node:test";
@@ -20,12 +20,13 @@ import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 const source = (file: string): string => JSON.stringify(join(REPO_ROOT, "src", file));
 
-/** A real daemon stand-in holds the only test slot, starts a review child through the real spawn, and exits once the child
- *  waits in line. The child then takes the slot, and the acquisition prints its row, as it did on 2026-12-23. */
+/** A daemon stand-in holds the only test slot, starts a review child whose stderr is a pipe that only it reads, as
+ *  spawnRmdReviewForFreshTree does, and exits once the child waits in line. The child then takes the slot, and the
+ *  acquisition prints its row, as it did on 2026-12-23. Neither process loads the whole run path: that took longer than a
+ *  proof may take on a busy host. */
 async function reviewAfterDaemonExit(t: TestContext, outlives: boolean): Promise<{ outcome: string; slots: string[] }> {
   const { dir } = ownedFixtureDir(t, "review-outlives-daemon");
   const outcome = join(dir, "outcome"), slots = join(dir, "slots"), waiting = join(dir, "waiting");
-  mkdirSync(join(dir, "bin"));
   mkdirSync(slots);
   writeFileSync(join(dir, "review.mts"), `
     import { writeFileSync } from "node:fs";
@@ -39,15 +40,12 @@ async function reviewAfterDaemonExit(t: TestContext, outlives: boolean): Promise
     slot.release();
     writeFileSync(${JSON.stringify(outcome)}, "finished");
   `);
-  const wrapper = join(dir, "bin", "rmd");
-  writeFileSync(wrapper, `#!/usr/bin/env bash\ncd ${JSON.stringify(REPO_ROOT)}\nexec ${JSON.stringify(process.execPath)} --import tsx ${JSON.stringify(join(dir, "review.mts"))}\n`);
-  chmodSync(wrapper, 0o755);
   writeFileSync(join(dir, "daemon.mts"), `
+    import { spawn } from "node:child_process";
     import { existsSync } from "node:fs";
-    import { spawnRmdReviewForFreshTree } from ${source("run-task.ts")};
     import { acquireTestSlotAsync } from ${source("lib/test-slot.ts")};
     await acquireTestSlotAsync("review-vitest-proof", { dir: ${JSON.stringify(slots)}, slots: 1 });
-    void spawnRmdReviewForFreshTree(${JSON.stringify(dir)}, ["567"]);
+    spawn(process.execPath, ["--import", "tsx", ${JSON.stringify(join(dir, "review.mts"))}], { stdio: ["ignore", "ignore", "pipe"] }).stderr.resume();
     setTimeout(() => process.exit(1), 60_000).unref();
     while (!existsSync(${JSON.stringify(waiting)})) await new Promise((resolve) => setTimeout(resolve, 20));
     setTimeout(() => process.exit(0), 200);
@@ -61,15 +59,18 @@ async function reviewAfterDaemonExit(t: TestContext, outlives: boolean): Promise
 }
 
 test("W1-T18331 a review whose daemon exited finishes its work and frees its test slot", async (t) => {
-  assert.deepEqual(await reviewAfterDaemonExit(t, true), { outcome: "finished", slots: [] });
+  const [listens, control] = await Promise.all([reviewAfterDaemonExit(t, true), reviewAfterDaemonExit(t, false)]);
+  assert.deepEqual(listens, { outcome: "finished", slots: [] });
   // Positive control: the same review without the listener ends on its first line. Its slot is freed since W1-T18340.
-  assert.equal((await reviewAfterDaemonExit(t, false)).outcome, "ended by EPIPE");
+  assert.equal(control.outcome, "ended by EPIPE");
 });
 
 test("W1-T18331 rmd review ignores a lost reader only when a fleet process started it", async (t) => {
   const { dir } = ownedFixtureDir(t, "review-lost-reader");
   // The probe breaks stderr as the command ends, which it does at once: its gh answers with an error.
-  const path = pathWith(ghFailing());
+  // It inherits nothing else: a fleet host's App settings would make the command mint a token first.
+  const kept = ["TMPDIR", "NODE_V8_COVERAGE", "NODE_COMPILE_CACHE"].filter((name) => process.env[name] !== undefined);
+  const env = { ...Object.fromEntries(kept.map((name) => [name, process.env[name]])), HOME: dir, PATH: pathWith(ghFailing()), RMD_SELF_SYNC_DONE: "1" };
   const outcomeOf = async (name: string, args: string[]): Promise<string> => {
     const outcome = join(dir, name), probe = join(dir, `${name}.mjs`);
     writeFileSync(probe, `
@@ -80,12 +81,13 @@ test("W1-T18331 rmd review ignores a lost reader only when a fleet process start
       });
     `);
     const child = spawn(process.execPath, ["--import", "tsx", "--import", probe, join(REPO_ROOT, "src/run-task.ts"), "review", "567", ...args],
-      { cwd: REPO_ROOT, stdio: "ignore", env: { ...process.env, HOME: dir, PATH: path, GH_TOKEN: "", GITHUB_TOKEN: "", RMD_SELF_SYNC_DONE: "1" } });
+      { cwd: REPO_ROOT, stdio: "ignore", env });
     await once(child, "exit");
     return readFileSync(outcome, "utf8");
   };
-  assert.equal(await outcomeOf("fleet", ["--exit-cause-file", join(dir, "cause")]), "goes on");
-  assert.equal(await outcomeOf("hand", []), "ends by EPIPE", "a review run by hand ends with its reader, as before");
+  const [fleet, hand] = await Promise.all([outcomeOf("fleet", ["--exit-cause-file", join(dir, "cause")]), outcomeOf("hand", [])]);
+  assert.equal(fleet, "goes on");
+  assert.equal(hand, "ends by EPIPE", "a review run by hand ends with its reader, as before");
 });
 
 test("W1-T18331 only a lost reader is ignored, and any other stream error still ends the process", () => {
