@@ -1051,6 +1051,10 @@ const kernelStartOf = (raw: string): string | undefined => {
 const kernelStateOf = (raw: string): string | undefined =>
   raw.includes(")") ? raw.slice(raw.lastIndexOf(")") + 1).trim().split(/\s+/)[0] : undefined;
 
+/** W1-T18337: an exited process that its parent never reaped. A first thread that ended reads Z too while others still run. */
+const ranToItsEnd = (stat: string): boolean =>
+  kernelStateOf(stat) === "Z" && /^[01]$/.test(stat.slice(stat.lastIndexOf(")") + 1).trim().split(/\s+/)[17] ?? "");
+
 /**
  * W1-T17038: true when a process whose namespace link this user may not read is still proven outside the recorded
  * namespace by its world-readable NSpid and cgroup: it is in the initial namespace, or its cgroup names exactly one
@@ -1268,20 +1272,21 @@ export function probeOwnerInLiveContainer(held: TestSlotHolder, host: ReservedTr
       for (const pid of pids) {
         if (performance.now() >= deadline) return unknown("incomplete: live container scan exceeded its bound");
         try {
-          const start = kernelStartOf(read(`/proc/${pid}/stat`));
+          const stat = read(`/proc/${pid}/stat`), start = kernelStartOf(stat);
           if (start === undefined) return unknown(`incomplete: /proc/${pid}/stat unparseable`);
           const key = `${pid}@${start}`;
           if (judged.has(key)) continue;
           grew = true;
-          if (BigInt(start) >= ownerStart && !outsideRecordedNamespace(pid, held, read)) {
+          // W1-T18337: a zombie runs nothing, be it the owner itself, and the kernel refuses its environment to every reader.
+          // OBSERVED 2026-12-23: one unreaped esbuild kept this scan incomplete. Its children are listed by themselves.
+          if (BigInt(start) >= ownerStart && !ranToItsEnd(stat) && !outsideRecordedNamespace(pid, held, read)) {
             const inner = nsPids(read(`/proc/${pid}/status`))?.at(-1);
             if (inner === undefined) return unknown(`incomplete: /proc/${pid}/status has no readable namespace pid`);
             if (BigInt(start) === ownerStart && inner === String(held.pid)) return evidence("live", `owner pid ${held.pid} still runs in container ${held.host}`);
             const environ = read(`/proc/${pid}/environ`);
             const after = read(`/proc/${pid}/stat`);
             if (kernelStartOf(after) !== start) return unknown(`incomplete: /proc/${pid} changed during the scan`);
-            // A zombie runs nothing, and its children are listed by themselves; any other empty environment proves nothing.
-            if (environ === "" && kernelStateOf(after) !== "Z") return unknown(`incomplete: /proc/${pid} shows no environment`);
+            if (environ === "" && !ranToItsEnd(after)) return unknown(`incomplete: /proc/${pid} shows no environment`);
             if (environ.includes(held.ownerNonce)) return evidence("live", `pid ${pid} in container ${held.host} still carries this reservation`);
             checked += 1;
           }
