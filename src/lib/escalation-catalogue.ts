@@ -2,7 +2,7 @@ import { DISK_FAIL_BYTES, DISK_WARN_BYTES, humanBytes } from "./doctor.js";
 import type { IdleReasonBucket } from "./drain.js";
 import { ghRateLimitWindow, type GhRateLimitProvenance } from "./daemon-health.js";
 import { quantileOf } from "./daemon-memory-policy.js";
-import { ledgerRowsFor, readLedgerUnionRecords } from "./ledger-union.js";
+import { ledgerLineDigests, ledgerRowsFor, readLedgerUnionRecords } from "./ledger-union.js";
 import { ghIssueGateway, ghIssueGatewayAsync, ghIssueGatewayGraphql, tryEscalate, tryEscalateAsync, type AsyncIssueGateway, type Escalation, type IssueGateway } from "./escalate.js";
 import { appendLedger, matchesRepoScopedTask, queueDispatchRunStarts } from "./ledger.js";
 import type { ReplayStranded } from "./inbox-replay.js";
@@ -1794,7 +1794,9 @@ export function createHostHeadroomPage(
 
   const readRows = async (since: number, steps: readonly string[]): Promise<readonly HeadroomRow[]> => {
     const read = await (ports.readHistory ?? ledgerRowsFor)(stateDir, { since: clockFromMillisFn(() => since).iso(), steps },
-      { refuseIncomplete: true, signal: stopped.signal });
+      { refuseIncomplete: true, signal: stopped.signal,
+        // W1-T18008: the page's own rows are kept per archive. The older steps are the ledger's commonest rows: never copied.
+        ...(steps === HOST_HEADROOM_STEPS ? { rotationLines: ledgerLineDigests(stateDir, { holder: "host-headroom", version: "1", steps }) } : {}) });
     if (!read.ok) throw new Error(`host headroom history unreadable (${read.unread.length} ledger sources)`);
     return read.rows;
   };

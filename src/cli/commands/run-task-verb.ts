@@ -43,6 +43,7 @@ import { readPreopenGateRows } from "../../lib/preopen-gate-health.js";
 import { renderDiagnosePrompt, renderFixPrompt, renderImplementPrompt, renderImplementPromptWithParts, renderPrerequisiteOutcomeBlock, renderReconPrompt, scopeGuardOutOfScopeFiles, withPrerequisiteOutcomes, withProviderRuleHeadlines, type PriorPartialWork } from "../../lib/prompt-render.js";
 import { prepareGithubEvidenceBlock } from "../../lib/github-evidence.js";
 import { prepareLedgerEvidenceBlock } from "../../lib/ledger-evidence.js";
+import { markRunEnded } from "../../lib/run-child-contract.js";
 import type { RunResult } from "../../lib/run-result.js";
 import { dropTierRowsBeforePush, prePushGateRefusal } from "../../lib/pre-push-refusal.js";
 import { routeSpecialists, taskMetadataFromPrinciples } from "../../lib/specialist-panel.js";
@@ -53,7 +54,7 @@ import { sweepStaleTempDirsAsync, type TempSweepOpts, type TempSweepSummary } fr
 import { IMAGE_BUILD_SHA_PATH } from "../../lib/deployer.js";
 import { bakedClosureCatalogDetails, bakedClosureCatalogFiles } from "../../lib/baked-closure-catalog.js";
 import { createSelectedModeQualification, observeSelectedMode, instanceMode, readInstanceRegistryText } from "../../lib/instance-mode.js";
-import { instanceRegistryRuntimePresent, selectedInstanceRegistryEnvPath, withInstanceRegistryRuntime } from "../../lib/instance-registry-selection.js";
+import { InstanceRegistryRuntimeError, instanceRegistryRuntimePresent, selectedInstanceRegistryEnvPath, withInstanceRegistryRuntime } from "../../lib/instance-registry-selection.js";
 import type { RegistryFileIO } from "../../lib/instance-registry-selection.js";
 import { resolveInstallRoot } from "../../lib/install-root.js";
 import { escalate, escalateAsync, ghIssueGateway, ghIssueGatewayAsync, tryEscalate, type Escalation, type EscalationJudgeVerdict, type AsyncIssueGateway, type IssueGateway } from "../../lib/escalate.js";
@@ -3297,6 +3298,7 @@ function endThrownRun(
     cause: runErrorCause(err),
     cost_usd: costUsd,
   }));
+  markRunEnded(err);
 }
 
 async function deferOpenToSiblingPr(
@@ -4461,7 +4463,12 @@ export async function runTask(
 ): Promise<RunResult> {
   opts = { ...opts };
   if (selectedInstanceRegistryEnvPath() !== undefined && !instanceRegistryRuntimePresent()) {
-    return withInstanceRegistryRuntime(() => runTask(taskId, opts, host));
+    return withInstanceRegistryRuntime(() => runTask(taskId, opts, host)).catch((err: unknown) => {
+      // W1-T18038: a registry read that ran out of time ends this run before it starts. Any other refusal of the registry
+      // holds for every run, so it stays the daemon's failure.
+      if (err instanceof InstanceRegistryRuntimeError && err.details?.reason === "timeout") markRunEnded(err);
+      throw err;
+    });
   }
   const execute = async (): Promise<RunResult> => {
   const {

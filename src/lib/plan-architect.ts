@@ -424,7 +424,7 @@ export function diffCitesResearchSource(diff: string): boolean {
  * Task ids the worker's diff ADDS which the harness did not reserve for this run (impl-DV).
  *
  * This is the output-validation half of the mint-and-reserve contract: reserving ids is worthless if
- * nobody checks the worker used them. It reads ADDED `- id: W1-T<n>` lines out of the unified diff
+ * nobody checks the worker used them. It reads ADDED `- id: <PREFIX>-T<n>` lines out of the unified diff
  * and returns those outside `reservedIds`, order-preserving and de-duplicated.
  *
  * REPORT-ONLY BY CONSTRUCTION. It is deliberately NOT wired into {@link decidePlanArchitect}: an
@@ -437,7 +437,7 @@ export function unreservedFiledIds(diff: string, reservedIds: string[]): string[
   const reserved = new Set(reservedIds);
   const seen = new Set<string>();
   const out: string[] = [];
-  for (const m of diff.matchAll(/^\+\s*-\s*id:\s*(W\d+-T\S+)/gm)) {
+  for (const m of diff.matchAll(/^\+\s*-\s*id:\s*([A-Z][A-Z0-9]*-T\d\S*)/gm)) {
     const id = m[1];
     if (reserved.has(id) || seen.has(id)) continue;
     seen.add(id);
