@@ -1202,6 +1202,12 @@
       "grepHint": "task-id-reservation.ts forensics"
     },
     {
+      "path": "docs/forensics/task-linter-hook-contract.md",
+      "title": "Compatibility-invariant hook contract",
+      "summary": "This report compares W1-T11746's design with the task-linter insertion points at",
+      "grepHint": "Compatibility-invariant hook contract"
+    },
+    {
       "path": "docs/forensics/task-linter.md",
       "title": "Forensics: src/lib/task-linter.ts",
       "summary": "Every measured fact, incident and design argument the comments in `src/lib/task-linter.ts` used to",
