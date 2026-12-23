@@ -509,9 +509,11 @@ Written by the daemon from \`src/lib/log-request.ts\`. Edits here are overwritte
 2. The daemon you named writes \`seen/<name>.json\` when it picks the request up.
 3. The answer lands in \`answers/<name>.md\`. A refused request gets a page there that says why.
 
-One request runs at a time, at the lowest priority, and only while the host has memory to spare. To ask again, use a new name.
+Requests are answered in the order the daemon first saw them, one at a time, at the lowest priority. One that needs more memory than
+the host can spare waits, and smaller ones behind it go first. To ask again, use a new name.
 
-Every request has \`instance\` (such as \`core\`), \`form\`, \`since\`, \`steps\` (up to 20 ledger steps) and, if you like, \`until\` and \`where\` (exact values).
+Every request has \`instance\` (such as \`core\`), \`form\`, \`since\`, \`steps\` (up to 20 ledger steps) and, if you like, \`until\` and \`where\`
+(exact values of the text fields below; group \`by\` any other field instead).
 
 | form | answers | extra fields |
 | --- | --- | --- |
