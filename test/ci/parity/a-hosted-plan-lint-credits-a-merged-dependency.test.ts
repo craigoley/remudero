@@ -178,6 +178,26 @@ test("producer dependency closure is transitive, bounded and unavailable tasks n
   assert.throws(() => ciDependencyClosure(f.repo.dir, f.repo.git("rev-parse", "HEAD"), f.context.base), /exceeds the consumer bound/);
 });
 
+test("W1-T18432: a pull request that changes no plan record looks up nothing, and one that changes a record still does", async t => {
+  const f = fixture(t);
+  const commit = (message: string) => { f.repo.git("add", "."); f.repo.git("commit", "-qm", message); return f.repo.git("rev-parse", "HEAD"); };
+  const filed = f.context.head;
+  f.put("src/lib/subject.ts", "export const answer = 2;\n");
+  const codeOnly = commit("fix: change code and no plan record");
+  assert.deepEqual(ciDependencyClosure(f.repo.dir, codeOnly, filed).taskIds, []);
+  const context = { ...f.context, head: codeOnly, base: filed, producerSha: filed };
+  const produced = await produceCiDependencyEvidence(context, { request: () => assert.fail("a code-only pull request asks GitHub nothing") });
+  assert.deepEqual(JSON.parse(produced.bytes).taskIds, []);
+
+  // The same base, with one word of the machine-filed record changed.
+  const shard = "plan/tasks.d/ZZ-T2-filing.yaml";
+  f.put(shard, readFileSync(join(f.repo.dir, shard), "utf8").replace("Hosted dependency fixture ZZ-T2", "Hosted dependency fixture ZZ-T2 again"));
+  const edited = commit("chore(plan): edit the machine filing");
+  assert.deepEqual(ciDependencyClosure(f.repo.dir, edited, filed).taskIds, ["ZZ-T1"]);
+  await produceCiDependencyEvidence({ ...context, head: edited }, { request: f.request });
+  assert.equal(f.calls.filter(path => path.startsWith("search/issues?")).length, 2);
+});
+
 test("producer default transport executes real GET-only gh children and never silently recovers an API failure", async t => {
   const f = fixture(t), shim = ghShim([
     { when: "/pulls/17/files", stdout: JSON.stringify([{ filename: "src/lib/subject.ts" }]) },

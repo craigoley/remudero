@@ -619,6 +619,7 @@ export const ENV_REGISTRY: readonly EnvRegistryEntry[] = [
   envEntry("RMD_OVER_LIVE_REVIEW", "An operator's reason to push or update a branch over a live review's head hold (W1-T15389); the write goes ahead and its head_write.over_live_review row records the reason. The fleet never sets it.", ["src/lib/branch-update.ts"]),
   envEntry("RMD_PREOPEN_GATE", "Set to full to restore the fleet pre-open gate's full fast tier; anything else or unset runs the light job set (rmd preflight --light), which skips rule-checks and the census suites that hosted CI still requires.", ["src/lib/preopen-gate.ts"]),
   envEntry("RMD_PREPUSH_GATES", "Disarms hooks/pre-push only when exactly \"0\"; the one daemon variable the host push gate's allowlisted env keeps.", ["src/lib/git-push.ts"]),
+  envEntry("RMD_PROOF_SANDBOX_REQUIRED", "Set to 1 to leave a proof unrun when its sandbox cannot start; GitHub's proof check sets it for the checks it starts.", ["src/lib/review.ts"]),
   envEntry("RMD_PROVIDER_AUTH_PROFILES", "Supplies the server-side JSON catalog of provider authentication profiles.", ["src/lib/provider-auth-sessions.ts"]),
   envEntry("RMD_READ_MODEL_DB_DIR", "Maps one state dir to the directory holding its read-model DB files as <stateDir>:<dir>; set by deploy/scratch-mounts.sh.", ["src/lib/read-model-db.ts"]),
   envEntry("RMD_READ_MODEL_PROCESS", "Set to on to run serve's read-model worker as a child process instead of a thread; default off.", ["src/lib/read-model-worker.ts"]),
