@@ -1,18 +1,19 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { test } from "node:test";
 import { build } from "esbuild";
 import * as installed from "typescript/ast";
 import { createScanner, SyntaxKind } from "#src/lib/typescript-scanner.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
-const { CHILD_ENTRIES, WORKER_ENTRIES } = createRequire(import.meta.url)("#scripts/build-child-entries.mjs") as {
-  CHILD_ENTRIES: readonly { source: string }[];
+const { CHILD_ENTRIES, WORKER_ENTRIES, buildChildEntries } = createRequire(import.meta.url)("#scripts/build-child-entries.mjs") as {
+  CHILD_ENTRIES: readonly { name: string; source: string }[];
   WORKER_ENTRIES: readonly string[];
+  buildChildEntries(options: { root: string; outDir: string; entries: readonly unknown[]; workers: readonly unknown[] }): Promise<unknown>;
 };
 
 /** A tree whose only package is a stand-in typescript that exports its scanner under `subpath` alone, from the real file's path. */
@@ -93,4 +94,16 @@ test("W1-T18506: every bundled entry starts without a TypeScript name that the o
   const imported = outputs.flatMap((output) => output.imports.map((entry) => entry.path));
   assert.ok(imported.includes("@swc/core"), "the bundles' package imports were read");
   assert.deepEqual(imported.filter((path) => path.startsWith("typescript")), []);
+});
+
+test("W1-T18506: a bundle's source map names only files that exist", async () => {
+  const outDir = mkdtempSync(join(tmpdir(), "rmd-bundle-map-"));
+  try {
+    await buildChildEntries({ root: REPO_ROOT, outDir, entries: CHILD_ENTRIES.filter((entry) => entry.name === "run-child"), workers: [] });
+    const { sources } = JSON.parse(readFileSync(join(outDir, "run-child.mjs.map"), "utf8")) as { sources: string[] };
+    assert.ok(sources.some((source) => source.endsWith("typescript/dist/ast/scanner.js")), "the bundle holds the scanner");
+    assert.deepEqual(sources.filter((source) => !existsSync(resolve(outDir, source))), []);
+  } finally {
+    rmSync(outDir, { recursive: true, force: true });
+  }
 });
