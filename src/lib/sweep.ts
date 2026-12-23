@@ -4448,6 +4448,19 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
         const runs = await readJsonImpl(["api", `${target}/commits/${fresh.head.sha}/check-runs?filter=all&per_page=100`]) as {
           total_count: number; check_runs: Parameters<typeof rollupFromRest>[0];
         };
+        // W1-T18336: a head with more than 100 check runs, reruns included, is read to its last page. A page that adds no new
+        // run ends the reading, and rows still short of the total are refused below.
+        if (Number.isSafeInteger(runs.total_count) && Array.isArray(runs.check_runs)) {
+          const pages = Math.ceil(runs.total_count / 100);
+          const seen = new Set(runs.check_runs.map((run) => run.id));
+          for (let page = 2; page <= pages && runs.check_runs.length < runs.total_count; page++) {
+            const next = await readJsonImpl(["api", `${target}/commits/${fresh.head.sha}/check-runs?filter=all&per_page=100&page=${page}`]) as Partial<typeof runs>;
+            const added = (next.check_runs ?? []).filter((run) => !seen.has(run.id));
+            if (added.length === 0) break;
+            for (const run of added) seen.add(run.id);
+            runs.check_runs = [...runs.check_runs, ...added];
+          }
+        }
         const statuses = await readJsonImpl(["api", `${target}/commits/${fresh.head.sha}/status`]) as {
           sha: string; total_count: number; statuses: Parameters<typeof rollupFromRest>[1];
         };
