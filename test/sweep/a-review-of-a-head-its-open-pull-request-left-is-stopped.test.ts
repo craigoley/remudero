@@ -12,6 +12,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, test } from "node:test";
 
+import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import {
   DEFAULT_SWEEP_POLICY, LANDING_REVIEW_KIND, REVIEW_IN_PROCESS_RECLAIMED_STEP, adoptChildWork, childWorkCount,
   currentReviewSignal, holdReviewOfHead, resetChildWork, runSweepLightPass, trackInFlightReview,
@@ -26,7 +27,7 @@ type Rows = Record<string, unknown>[];
 let dir: string, ledgerPath: string;
 beforeEach(() => {
   resetChildWork();
-  dir = mkdtempSync(join(tmpdir(), "left-behind-"));
+  dir = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}left-behind-`));
   ledgerPath = join(dir, "ledger.ndjson");
 });
 afterEach(() => {
