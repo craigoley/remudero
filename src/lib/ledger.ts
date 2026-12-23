@@ -812,6 +812,8 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   // W1-T215: `escalateCrashLoop`'s (run-task.ts) dedup marker, read per boot; dropping it re-opens
   // one duplicate needs-human issue per boot, roughly one a minute while the storm lasts.
   "daemon.crashloop.escalated",
+  // W1-T18045: `createSharedRunFailureWatch`'s dedup marker; dropping it repeats the notice for an error already reported.
+  "daemon.shared_run_failure.escalated",
   // W1-T11421: the crash sentinel learns each instance's clean lifetime from these per-process rows, and finds an open
   // incident from the cleared marker. The live tail keeps only the newest boot, so losing them relearns from nothing.
   "daemon.crash.abnormal_exit",

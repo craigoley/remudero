@@ -50,7 +50,7 @@ import { formatTail, redactProofOutput } from "./proofExecutor.js";
 import { playwrightCacheRoot } from "./worker-home.js";
 import { makeTempDir, removeOwnedTree } from "./tmp.js";
 import { createProofCache, ProofCacheUnavailableError, type ProofCache, type ProofCacheRelease } from "./proof-cache.js";
-import { acquireProofCpuAdmission, acquireTestSlotAsync, defaultTestSlots, lowPriorityCommand, PROOF_CPU_ADMISSION_WAIT_STEP, readHostLoad, testRunArgv, testRunConcurrency, testSlotExecutionAllowed, type BinaryProbe, type HostLoad, type ProofCpuAdmission, type TestSlotLease } from "./test-slot.js";
+import { acquireProofCpuAdmission, acquireTestSlotAsync, defaultTestSlots, lowPriorityCommand, PROOF_CPU_ADMISSION_WAIT_STEP, readHostLoad, REVIEW_PROOF_SLOT_LABEL, testRunArgv, testRunConcurrency, testSlotExecutionAllowed, type BinaryProbe, type HostLoad, type ProofCpuAdmission, type TestSlotLease } from "./test-slot.js";
 import { hashInstallInputs, installHashMarkerPath } from "./install-hash.js";
 import { installCommand, installToolError, resolveInstallTool, type InstallTool } from "./install-tool.js";
 import { dependencySeedRootChoice, primeRefusalReceipt, SEED_LOCK_RECLAIMED, type DependencyGenerationRefusalReceipt } from "./dependency-seeds.js";
@@ -775,6 +775,8 @@ export interface CriterionVerdict {
   load?: ProofLoadRecord;
   /** W1-T15100: bwrap's own stderr, exit code, signal and bind-source state when `proof_exec` is `sandbox_start_failed`. */
   sandboxStartFailure?: SandboxStartFailure;
+  /** W1-T18020: how long the proof waited for a test slot it never got. It did not run, so its `load` judges nothing. */
+  slotWaitMs?: number;
   cause?: "promise-harvest-incomplete";
   /** The reviewer sandbox's own output for an `executed_fail` proof ({@link proofFailureExcerpt}): command, exit
    *  status and output tail. #10555's fix rounds saw only `reason` and could not reproduce a reviewer-only red. */
@@ -3016,7 +3018,7 @@ async function startCheckAsync(child: PreparedProofChild, cwd: string, signal?: 
   }
 }
 
-const VITEST_PROOF_SLOT_LABEL = "review-vitest-proof";
+const VITEST_PROOF_SLOT_LABEL = REVIEW_PROOF_SLOT_LABEL;
 
 function isVitestProofCommand(command: string, args: readonly string[]): boolean {
   return (command === "node" || command === process.execPath) && args[1] === "run" &&
@@ -5459,6 +5461,7 @@ export function judgeCriterion(
   let proofLoad: ProofLoadRecord | undefined;
   // W1-T15100: what a failed sandbox start check left behind, recorded on the verdict.
   let startFailure: SandboxStartFailure | undefined;
+  let slotWaitMs: number | undefined;
   // W1-T9860: a cited test path absent at the head is resolved by its unique basename, and the verdict says so.
   let resolutionNote: string | undefined;
   if (execCtx) {
@@ -5701,6 +5704,7 @@ export function judgeCriterion(
             // W1-T16175: nothing ran, so the keyword floor must not grade it, and it records no start load.
             inconclusiveUnderLoad(`did not start (${e.message})`);
             proofLoad = whitelisted.executionLoad && { start: {}, end: whitelisted.executionLoad.end };
+            slotWaitMs = e.waitMs;
           } else if (e instanceof ProofCwdMissingError) {
             // W1-T7822: the checkout was deleted under the proof; the sandbox is not the problem.
             proofExec = "not_executable";
@@ -5863,6 +5867,7 @@ export function judgeCriterion(
   return {
     ...base, met, reason, proof_exec: proofExec, proof_skip: proofSkip, ...(loadError ? { loadError } : {}),
     ...(proofLoad !== undefined ? { load: proofLoad } : {}),
+    ...(slotWaitMs !== undefined ? { slotWaitMs } : {}),
     ...(startFailure !== undefined ? { sandboxStartFailure: startFailure } : {}),
     ...(clauseChars !== undefined ? { clauseChars } : {}),
     ...(reviewerUnmet ? { reviewerUnmet: true as const } : {}),
@@ -16564,6 +16569,11 @@ export interface PostReviewPendingOpts {
    * command; the read is the one this function already makes, so it costs no GitHub call.
    */
   standDownOnMovedHead?: boolean;
+  /**
+   * W1-T17997: a pass another reviewer posted since `sinceMs`, when this review began, stays. `trusted` settles its author,
+   * head and input; anything else is replaced as before. It is asked only for a success that is newer than this review.
+   */
+  keepPassPosted?: { sinceMs: number; trusted: () => Promise<boolean> };
   /** Combined commit-status reader; the default observes claims from every host. */
   fetchStatus?: GhApiFetcher;
   /** Injected raw poster (tests) — forwarded to {@link postReviewStatusGuarded} unchanged. */
@@ -16594,6 +16604,8 @@ export interface PostReviewPendingResult {
   outbox?: "posted" | "held";
   /** W1-T15389: the live head the lifecycle read found, when `standDownOnMovedHead` refused a moved head. */
   headMoved?: string;
+  /** W1-T17997: a trusted pass for this exact input was posted after this review began, so nothing was posted. */
+  passKept?: true;
   /** W1-T14872: the run whose live claim made this post a no-op; the caller's own run when it already holds the claim. */
   heldByRun?: string;
 }
@@ -16728,6 +16740,10 @@ export async function postReviewPending(opts: PostReviewPendingOpts): Promise<Po
       throw new Error("unrecognized remudero-review state");
     }
     if (status) liveStatus = { state: status.state === "error" ? "failure" : status.state, description: status.description };
+    if (status?.state === "success" && opts.keepPassPosted !== undefined &&
+        Date.parse(status.created_at ?? "") >= Math.floor(opts.keepPassPosted.sinceMs / 1000) * 1000 && await opts.keepPassPosted.trusted()) {
+      return { posted: false, passKept: true, reason: `another reviewer posted a pass for this exact head and input at ${status.created_at}, after this review began` };
+    }
     if (status?.state === "pending") {
       // W1-T14035: only the status's own writer is assessed; a run its text quotes is never taken over.
       const foreignRun = reviewLiveStatusWriterRun(status.description);

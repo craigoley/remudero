@@ -60,9 +60,10 @@ function pnpmInstallArgs(spec: string, home: string | undefined, proof: boolean)
     ...(proof ? ["--ignore-scripts", "--ignore-pnpmfile"] : []),
     "--package-import-method=copy", "--modules-dir=node_modules", "--virtual-store-dir=node_modules/.pnpm", "--lockfile-dir=.",
     "--config.enable-global-virtual-store=false", "--config.confirm-modules-purge=false",
-    // Empty means the Node that is running. A checkout could otherwise name a Node version and the mirror that serves both
-    // it and its checksums, and pnpm would keep that Node in HOME, where a later install would run it.
-    "--config.use-node-version=",
+    // `null` means the Node that is running. A checkout could otherwise name a Node version and the mirror that serves both
+    // it and its checksums, and pnpm would keep that Node in HOME, where a later install would run it. An empty value is
+    // not the same: pnpm checks each package's engines.node against it and stops (W1-T18049).
+    "--config.use-node-version=null",
     // The tree is renamed after it is installed; without this each `.bin` script names the folder it was built in.
     "--config.extend-node-path=false",
     ...(home ? [`--store-dir=${join(home, ".local/share/pnpm/store")}`, `--config.cache-dir=${join(home, ".cache/pnpm")}`,
