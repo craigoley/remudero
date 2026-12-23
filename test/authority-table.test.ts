@@ -429,7 +429,7 @@ const ROWS_AS_BEFORE: Record<string, string> = {
   "open-sandbox-spike-pr": "d409cbfc983531f1",
   "open-landing-pr": "167cb499d2057bc6",
   "arm-landing-pr-automerge": "d860b35bbe78290c",
-  "force-push-landing-branch": "3cff6171c75317f5",
+  "force-push-landing-branch": "f9aebaecdb2a8ac2", // W1-T17987: the note names the return to main
   "push-run-branch": "832bd71cf3767e95",
   "push-empty-commit-rebase": "e0b7dc443bcc414d",
   "file-needs-human-issue": "5cbb66d175396263",
@@ -443,7 +443,7 @@ const ROWS_AS_BEFORE: Record<string, string> = {
   "fleet-pause-ref-push": "bf7f5f0a2482d050",
   "recovery-ref-push": "37782b31e45ff7f0",
   "task-id-reservation-ref-push": "06b424963c926d98",
-  "task-id-reservation-ref-release": "1fec5408fc01c9f4",
+  "task-id-reservation-ref-release": "c6ac7b5fd6ee2cdb", // W1-T17987: the row names the releasing step
   "prune-deletable-branches": "2f4e46d3c8e96e77",
   "archive-stale-held-branches": "b8134fe7b813372a",
   "garden-close-released-decision-pr": "75172268133ee97f",

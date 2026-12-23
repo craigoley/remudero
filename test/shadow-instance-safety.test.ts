@@ -1035,7 +1035,7 @@ for (const permissionMode of ["bypassPermissions", "plan", "dontAsk"] as const) 
       await spawnWorker(args);
       assert.equal(sink.calls, 1, "the real worker boundary reaches its intercepted SDK query");
       assert.equal(sink.options!.permissionMode, permissionMode);
-      assert.equal(settingsInput, settingsFile, "legacy selection preserves the original settings-file argument");
+      assert.deepEqual(settingsInput, JSON.parse(readFileSync(settingsFile, "utf8")), "legacy selection preserves the caller's settings");
       assert.deepEqual(sink.options!.settings, JSON.parse(readFileSync(settingsFile, "utf8")));
     } finally {
       if (priorHome === undefined) delete process.env.HOME; else process.env.HOME = priorHome;

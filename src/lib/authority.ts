@@ -472,7 +472,7 @@ export const AUTHORITY_TABLE: readonly AuthorityRow[] = [
     gate: "always",
     ledgerSteps: [],
     verb: "rmd drain (feedback-landing sweep rung)",
-    note: "Scoped to a branch the fleet alone owns (comment: force-push is safe here); no ledger step name confirmed by grep, reported as unmapped.",
+    note: "Scoped to a branch the fleet alone owns (comment: force-push is safe here); no ledger step name confirmed by grep, reported as unmapped. W1-T17987: the task-files landing also returns its own branch to main, under a lease on the tip, when that tip is the head of a pull request closed unmerged, none is open on it, and it names an id a refusal gives back.",
   },
   // ── src/lib/hand-worktree.ts ─────────────────────────────────────────────────────────────
   {
@@ -684,9 +684,9 @@ export const AUTHORITY_TABLE: readonly AuthorityRow[] = [
     symbol: "releaseTaskIdReservation",
     boundary: "git-push",
     gate: "always",
-    ledgerSteps: ["task_id.reservation_released", "task_id.reservation_release_skipped"],
-    verb: "garden filings, rmd approve",
-    note: "Leased on the sha the run pushed (--force-with-lease=<ref>:<sha>), so another writer's claim is never deleted. Each push passes assertClaimRefPushAllowed.",
+    ledgerSteps: ["task_id.reservation_releasing", "task_id.reservation_released", "task_id.reservation_release_skipped"],
+    verb: "garden filings, rmd triage, rmd plan, rmd approve",
+    note: "Leased on the sha the run pushed (--force-with-lease=<ref>:<sha>), so another writer's claim is never deleted. W1-T17987: an id a task file names keeps its ref, and the releasing row is written before the push. Each push passes assertClaimRefPushAllowed.",
   },
   // ── src/lib/branch-reaper.ts ─────────────────────────────────────────────────────────────
   {

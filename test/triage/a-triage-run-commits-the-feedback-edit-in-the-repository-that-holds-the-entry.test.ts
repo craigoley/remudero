@@ -378,3 +378,23 @@ test("W1-T17973 invariant: a console write queued over a saved triage result lan
   await f.sweep();
   assert.match(f.landed() ?? "", /status: answered/, "the triage basis never judges another writer's bytes");
 });
+
+test("W1-T17970 criterion 1: an entry that triage closes with no task records the reason in the same landed write", async (t) => {
+  const f = fixture(t);
+  const result = await f.run();
+  assert.equal(result.error, undefined);
+  assert.equal(result.code, 0);
+  const landed = f.privateOrigin.git("show", `${LANDING_BRANCH}:${REL}`);
+  assert.match(landed, /^status: rejected$/m);
+  assert.match(landed, /^settled_reason: W1-T4 already covers this request$/m);
+});
+
+test("W1-T17970 invariant: an entry held in the code repository of a split install closes without a reason, which can name private records", async (t) => {
+  const f = fixture(t, false);
+  const result = await f.run();
+  assert.equal(result.error, undefined);
+  assert.equal(result.code, 0);
+  const landed = f.publicOrigin.git("show", `${LANDING_BRANCH}:${REL}`);
+  assert.match(landed, /^status: rejected$/m, "positive control: the closure itself landed");
+  assert.doesNotMatch(landed, /settled_reason/);
+});
