@@ -94,7 +94,7 @@ test("W1-T15002 criterion 2: a CPU admission wait is ledgered with its reading",
     fixture.holdOther();
     (await acquireProofCpuAdmission({ ...fixture.value, pollMs: 1_500 })).release();
     assert.deepEqual(fixture.rows.map((row) => row.step), [PROOF_CPU_WAITING_STEP, PROOF_CPU_ADMISSION_WAIT_STEP]);
-    assert.deepEqual(fixture.rows[1]!.fields, { cpu_stall_percent: 70, cores: 8, width: 2, in_flight: 1, wait_ms: 3_000 });
+    assert.deepEqual(fixture.rows[1]!.fields, { cpu_stall_percent: 70, cores: 8, width: 2, in_flight: 1, wait_ms: 3_000, place_free_ms: 0 });
 
     const prompt = ports([freed]);
     (await acquireProofCpuAdmission(prompt.value)).release();

@@ -30,6 +30,7 @@ import { GARDEN_LEDGER_BUCKET_MS, gardenLedgerBucket, type GardenerDeps } from "
 import { ghJsonAsync, ghTextAsync } from "./github-transport.js";
 import { runFlakeIncidentGardener } from "./flake-incident-gardener.js";
 import { FLOW_GARDENER_FAILED_STEP, FLOW_WOULD_FILE_STEP, flowCiGateReader, flowCiReader, flowOpenQueueReader, flowPassDue, runFlowGardener, type AdmissionFlowInput } from "./flow-gardener.js";
+import { ACTIONS_MINUTES_FAILED_STEP, actionsMinutesDue, runActionsMinutesPass, type ActionsMinutesPorts } from "./actions-minutes.js";
 import { HOST_RESOURCE_MIN_INTERVAL_MS } from "./host-resource-gardener.js";
 import { OVERSEER_MIN_INTERVAL_MS } from "./gardener-overseer.js";
 import { readOriginMainSha } from "./inbox.js";
@@ -1171,11 +1172,16 @@ export function ciFrictionShadowPass(stateDir: string, checkout: string, reposit
 
 /** W1-T5904: one daily flow pass as the daemon builds it — the ledger union, GitHub's CI timings through
  *  `io` (absent: the gh transport) and the shared filing path. Its due probe skips a reported day. */
-export interface FlowGardenIo extends Pick<SelectorShadowGhReads, "readJson"> { admission?: AdmissionFlowInput; shadow?: boolean }
+export interface FlowGardenIo extends Pick<SelectorShadowGhReads, "readJson"> {
+  admission?: AdmissionFlowInput; shadow?: boolean;
+  /** W1-T18358: the self pass's watch on billed Actions minutes; a managed target's shadow pass never runs it. */
+  minutes?: Pick<ActionsMinutesPorts, "handoff" | "openIncidentOrigins" | "escalate" | "closeIssue">;
+}
 export function flowGardenPass(
   d: GardenerDeps, owner: string, repo: string, mintTaskId: (filingBranch: string) => string, io: FlowGardenIo = {},
 ): (() => Promise<void>) & { due: () => boolean | Promise<boolean> } {
   const shadowRepository = io.shadow ? `${owner}/${repo}` : undefined;
+  const minutes = io.shadow ? undefined : io.minutes;
   const pass = async (): Promise<void> => {
     const deps: GardenerDeps = shadowRepository === undefined ? d
       : { ...d, log: (step, extra = {}) => d.log(step, { ...extra, repository: shadowRepository }) };
@@ -1191,8 +1197,15 @@ export function flowGardenPass(
     } catch (e) {
       deps.log(FLOW_GARDENER_FAILED_STEP, { error: String((e as Error)?.message ?? e) });
     }
+    if (minutes === undefined || !actionsMinutesDue(d.stateDir, d.clock)) return;
+    try {
+      await runActionsMinutesPass({ ...minutes, stateDir: d.stateDir, clock: d.clock, log: d.log, readJson: io.readJson ?? ((args) => ghJsonAsync(args)) });
+    } catch (e) {
+      d.log(ACTIONS_MINUTES_FAILED_STEP, { stage: "pass", error: String((e as Error)?.message ?? e) });
+    }
   };
-  return Object.assign(pass, { due: () => flowPassDue(d.stateDir, d.clock, shadowRepository) });
+  return Object.assign(pass, { due: () => flowPassDue(d.stateDir, d.clock, shadowRepository) ||
+    (minutes !== undefined && actionsMinutesDue(d.stateDir, d.clock)) });
 }
 
 /** The conflict pass stays beside the full sweep's snapshot, claims and broker. */
