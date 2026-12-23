@@ -17,6 +17,7 @@ import { buildStatusBoard, renderStatusBoardText, type StatusBoardDeps } from "#
 import type { GitHub } from "#src/lib/status.js";
 import { lintTask, promoteIntroducedPlanOnlyDiagnostics, type LintOpts } from "#src/lib/task-linter.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
+import { hostIndependentDaemonDeps } from "#test/helpers/daemon-host-pins.js";
 import { fakeGitHub } from "#test/helpers/fake-github.js";
 
 const CI = ".github/workflows/ci.yml";
@@ -83,6 +84,7 @@ async function drive(plan: Plan, ticks: number, deps: Partial<DaemonDeps> = {}) 
   let polls = 0;
   let passes = 0;
   await runDaemon(plan, {
+    ...hostIndependentDaemonDeps(),
     refreshMerged: () => (id: string) => started.includes(id),
     beginSelectionPass: () => { passes += 1; },
     runOne: async (id: string) => {
