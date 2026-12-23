@@ -1226,6 +1226,7 @@ import {
   type RunRetroPrepublishPreflightOptions,
   type RetroPrepublishProvenance,
 } from "./lib/retro-preflight.js";
+import { recordHostedOutcome } from "./lib/retro-suite-reads.js";
 import {
   openRetroPrBlocking,
   RETRO_OPEN_PR_MAX_AGE_MS,
@@ -23945,8 +23946,10 @@ async function retroCommand(
       effort: worker.effort,
       sessionId: worker.sessionId,
     };
+    const suiteReadsPath = join(config.root, "state", "retro-suite-reads.json");
     const preflightOptions: RunRetroPrepublishPreflightOptions = {
       worktreePath,
+      suiteReadsPath,
       provenance,
       remotePrExisted,
       log,
@@ -24141,7 +24144,14 @@ async function retroCommand(
 
 
     // Gate: ci green → post remudero-review → arm auto-merge.
-    const ci = ciGateState(await waitForCiGreen(prUrl, (s, extra) => log(s, extra)));
+    const ciOutcome = await waitForCiGreen(prUrl, (s, extra) => log(s, extra));
+    const ci = ciGateState(ciOutcome);
+    const sha = ciGateSha(ciOutcome);
+    await recordHostedOutcome({ path: suiteReadsPath, worktreePath, leftToCi: preflight.leftToCi ?? [], prUrl, ci, log,
+      readFailures: async () => {
+        if (sha === undefined) throw new Error("the red verdict names no head");
+        return await fetchCiFailuresAsync(owner, repo, await restRollupFor(owner, repo, sha, ghJsonAsync));
+      } });
     if (ci !== "green") {
       say(`ci ${ci} — PR left OPEN: ${prUrl}`);
       worktreeRemove(repoDir, worktreePath);
