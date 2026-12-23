@@ -242,6 +242,7 @@ test("the real registry declares EXACTLY the five exempt raw sites — the two t
     "src/lib/merged-head-check.ts::checkMergedHead", // W1-T17930: a passed PR's exact head, moved to its merge with main
     "src/lib/paired-trial.ts::cutSealedAttemptTree",
     "src/lib/plan-pr-emitter.ts::firstParentTaskIds",
+    "src/lib/plan-pr-emitter.ts::firstParentTaskIdsSync",
     "src/lib/plan-pr-emitter.ts::planPrPreflightAtCommit",
     "src/lib/plan-pr-emitter.ts::planPrPreflightAtCommitAsync",
     "src/lib/serve-slots.ts::createSlotPreparer",
@@ -325,6 +326,7 @@ test("findRawWorktreeAddSites finds every real raw site, including both canonica
       "src/lib/merged-head-check.ts::checkMergedHead", // W1-T17930: a passed PR's exact head, moved to its merge with main
       "src/lib/paired-trial.ts::cutSealedAttemptTree",
       "src/lib/plan-pr-emitter.ts::firstParentTaskIds",
+      "src/lib/plan-pr-emitter.ts::firstParentTaskIdsSync",
       "src/lib/plan-pr-emitter.ts::planPrPreflightAtCommit",
       "src/lib/plan-pr-emitter.ts::planPrPreflightAtCommitAsync",
       "src/lib/serve-slots.ts::createSlotPreparer",

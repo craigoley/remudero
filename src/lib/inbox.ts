@@ -1080,7 +1080,7 @@ export interface ThreadEventDraft {
 /** The ledger steps {@link threadEventsForRow} reads: a boot backfill filters its union read on these. */
 export const THREAD_EVENT_STEPS: readonly string[] = [
   "ratify.reframed", "panel.proposal_declined", "panel.proposal_restored", "ratify.approved",
-  "ratify.approve_refused", "approve.shards_written", "inbox.drafted",
+  "ratify.approve_refused", "ratify.approval_retry_scheduled", "ratify.approval_returned", "approve.shards_written", "inbox.drafted",
   "inbox.gardener_retired", "inbox.gardener_restored", "inbox.gardener_outcome",
 ];
 
@@ -1149,6 +1149,10 @@ export function threadEventsForRow(
     }
     case "ratify.approve_refused":
       return taskId ? draft(taskId, "refused", `The fleet did not file this: ${clip(row.reason, "it is not ready")}`) : [];
+    case "ratify.approval_retry_scheduled":
+      return taskId ? draft(taskId, "refused", `The fleet could not file this yet and will try again by itself: ${clip(row.reason, "the run gave no reason")}`) : [];
+    case "ratify.approval_returned":
+      return taskId ? draft(taskId, "refused", `Your approval was not used, so this needs your decision again: ${clip(row.reason, "the draft was refused")}`) : [];
     case "approve.shards_written": {
       const ids = [...(typeof row.proposal_id === "string" ? [row.proposal_id] : []), ...(Array.isArray(row.proposal_ids) ? row.proposal_ids.filter((id): id is string => typeof id === "string") : [])];
       const filed = taskIdsOfPaths(row.paths);
@@ -5648,8 +5652,9 @@ export interface DraftTaskIdMintDeps {
    *  placeholder count is known, before anything is reserved. */
   mint(): { n: number; degraded: { source: string; reason: string }[] };
   /** Reserve `count` ids at or above `startId` as a block; THROWS on a non-contention failure, such as an unwritable
-   *  state dir. */
-  reserveBlock(startId: number, count: number): { ids: number[] };
+   *  state dir. `taskIds` are the ids as reserved: a product repository's carry its own prefix (W1-T18017). Without it
+   *  they are W1 ids. */
+  reserveBlock(startId: number, count: number): { ids: number[]; taskIds?: string[] };
 }
 
 export type DraftTaskIdMaterialization =
@@ -5670,7 +5675,7 @@ function undeclaredInvariantRefusals(fragmentYaml: string, proposalId: string): 
   return out.length > 0 ? { ok: false, reason: out.join("; ") } : { ok: true };
 }
 
-/** Materialize `NEW-…` placeholders into concrete, RESERVED `W1-Tnnn` ids. DEGRADE HONESTLY, NEVER GUESS: a degraded
+/** Materialize `NEW-…` placeholders into concrete, RESERVED ids. DEGRADE HONESTLY, NEVER GUESS: a degraded
  *  mint, a reservation failing for anything but contention, or an id that would land unminted (W1-T9292, #11402)
  *  REFUSES, and the caller must treat `{ ok: false }` as "write nothing, open no PR" (it releases what was reserved). */
 export function materializeDraftTaskIds(
@@ -5696,14 +5701,14 @@ export function materializeDraftTaskIds(
     return { ok: false, reason: `task-id mint degraded — refusing rather than risk a collision: ${sources}` };
   }
 
-  let block: { ids: number[] };
+  let block: { ids: number[]; taskIds?: string[] };
   try {
     block = deps.reserveBlock(mint.n, placeholders.length);
   } catch (e) {
     return { ok: false, reason: `task-id reservation failed: ${String((e as Error)?.message ?? e)}` };
   }
 
-  const mapping = new Map<string, string>(placeholders.map((placeholder, i) => [placeholder, `W1-T${block.ids[i]}`]));
+  const mapping = new Map<string, string>(placeholders.map((placeholder, i) => [placeholder, block.taskIds?.[i] ?? `W1-T${block.ids[i]}`]));
   const fragmentYaml = substitutePlaceholderIds(payload.fragmentYaml, mapping);
   const stampLine = substitutePlaceholderIds(payload.stampLine, mapping);
   const residue = unmintedDraftResidue(fragmentYaml, stampLine, new Set());

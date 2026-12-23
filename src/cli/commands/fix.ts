@@ -92,7 +92,7 @@ import { forcedRefreshFields, REFRESH_DECIDED_STEP } from "../../lib/refresh-val
 import { detectReviewFalseBlock, detectCiLogVerdictUnchanged, shouldSelfHealNothingChanged } from "../../lib/fix-rung-classify.js";
 import { censusRefusalRepairable, censusRetryLines } from "../../lib/fix-census-retry.js";
 import { readCiGateRequiredNames, resolveCiGateRequiredSource } from "../../lib/ci-gate-required.js";
-import { FIX_CI_WAIT_HANDOFF_STEP, pendingQualityGateNames, type FixCiWaitHandoff, type FixDispatchEvidence, type LiveRoundHandoff } from "../../lib/sweep.js";
+import { FIX_CI_WAIT_HANDOFF_STEP, mergeBaseScopeQuotedPaths, SCOPE_EXCEEDED_GATE_REFUSAL, pendingQualityGateNames, type FixCiWaitHandoff, type FixDispatchEvidence, type LiveRoundHandoff } from "../../lib/sweep.js";
 import { dropDerivativeAggregateCiFailure } from "../../lib/derivative-ci-failure.js";
 import { ghJson, parseReport, foreignTreeStandDownReason, workerTranscript, worktreeAdd, worktreeRemove, type SpawnWorkerArgs, type ForeignTreeStandDown, type RegisteredWorktree, type WorkerResult, workerContinuation, describeWorkerAdmissionHold, type WorkerAdmissionHold } from "../../lib/worker.js";
 import { fleetAdmissionHold } from "../../lib/fleet-control.js";
@@ -108,6 +108,7 @@ import { repoRoot, resolveOwnerRepo } from "../../lib/repo-location.js";
 import { extractRefusal, refusalExcerptForNeedsDesign, refusalExcerptFromFixReport } from "../../lib/refusal-amendment.js";
 import { activeNewPathScopeRefusal, newPathScopeRefusalPaths } from "../../lib/refusal-amendment.js";
 import type { CriterionRefusalClass } from "../../lib/review.js";
+import type { OpsMergeBaseScope } from "./review.js";
 import { flagValue, unknownArgError } from "../../lib/cli-args.js";
 import { reviewTaskIdFromBody } from "../../lib/report-commands.js";
 import { type RawOpenPr, type StrikeRegime, classifyPlanFiling, currentStrikeRegimeFor, defaultCiJobLogFetchAsync, deriveStrikeHistory, fetchCiFailures, fetchCiFailuresAsync, isPlanOnlyFilingPr, priorStrikesFor, remedyGeneratorNamedInLog, resolveReviewTaskId, reviewStateFromRollup, reviewSummaryFromLedger, reviewVerdictPostedAtFromRollup, unmetFromLedger } from "../../lib/tick-read-worker.js";
@@ -2743,6 +2744,8 @@ export type FixRungOptions = Parameters<RunTaskCommandHost["runFixRung"]>[0] & {
     /** W1-T14449: the gate guard's own git reads (its round start and diff), apart from the scope-amendment seam. */
     gateGit?: typeof hostWorktreeGitAsync;
     scopeDeclaredAtCatalogMain?: (taskId: string, paths: readonly string[]) => Promise<ScopeAtCatalogMain>;
+    /** W1-T18018: the reviewer's own scope read, the ops record as of `headSha`'s merge base. Omitted, no finding is asked again. */
+    readScopeAtMergeBase?: (headSha: string) => Promise<OpsMergeBaseScope>;
     opsScopeAmendment?: Pick<ProductionPlanGardenOpsOptions, "landTaskFiles" | "planPrPreflight"> & {
       catalogLookup?: Omit<TaskLookupOptions, "stateDir">;
       io?: Partial<OpsScopeAmendmentIo>;
@@ -3362,6 +3365,15 @@ export async function worktreeContentTree(worktree: string, say: (line: string) 
     say(`fix rung: the worktree's saved edits could not be read: ${String(error)}`);
     return undefined;
   } finally { await rm(scratch, { recursive: true, force: true }); }
+}
+
+/** W1-T18018: does the ops record in force at a merged head's merge base name every path a scope finding quotes? A merge of
+ *  main moves that merge base, so a finding read before it may already be answered. A finding that quotes no path, a record
+ *  that declares no files, an absent one and an unreadable one leave it standing. */
+function scopeFindingAnswered(reason: string, scope: OpsMergeBaseScope): boolean {
+  if (!reason.startsWith(`${SCOPE_EXCEEDED_GATE_REFUSAL}:`) || scope.outcome !== "found" || scope.files === undefined) return false;
+  const paths = mergeBaseScopeQuotedPaths(reason);
+  return paths.length > 0 && paths.every((path) => scope.files!.includes(path));
 }
 
 /** W1-T16679: GitHub's update-branch merge of origin/main into the rung's own push, taken as the worktree's head. */
@@ -4390,6 +4402,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       },
     );
     let pendingFixChecks = noReviewYet && partialFixCi ? ["CI"] : [];
+    let scopeAnswered = false;
     let preStrikeStandDown = await fixRungStandDownReason(
       deps.readLiveState,
       opts.prUrl,
@@ -4411,6 +4424,14 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         if (currentPinnedSha === ownHeadSha) currentPinnedSha = liveHeadSha;
         rungOwnHeadSha = currentPrHeadSha = liveHeadSha;
         review = { ...review, headSha: liveHeadSha };
+        const scopeFinding = review.criteria.find((c) => !c.met && c.reason.startsWith(`${SCOPE_EXCEEDED_GATE_REFUSAL}:`));
+        if (scopeFinding !== undefined && deps.readScopeAtMergeBase !== undefined) {
+          const scope = await deps.readScopeAtMergeBase(liveHeadSha);
+          scopeAnswered = scopeFindingAnswered(scopeFinding.reason, scope);
+          deps.log("fix.scope_finding_rechecked", { task_id: opts.taskId, pr_number: prNumber, head_sha: liveHeadSha,
+            read_at_head_sha: ownHeadSha, scope: scope.outcome, answered: scopeAnswered });
+          if (scopeAnswered) review = { ...review, criteria: review.criteria.filter((c) => c !== scopeFinding) };
+        }
         return true;
       } } : undefined,
       noReviewYet && currentCiFailures && currentCiFailures.length > 0 && deps.readCiRollup
@@ -4577,6 +4598,13 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       deps.log("fix.stood_down", { site: "rung.strike", strike: strikes + 1, reason: preStrikeStandDown.reason });
       deps.say(`fix rung: standing down before strike ${strikes + 1} — ${preStrikeStandDown.reason}`);
       return { outcome: "stood_down", review, strikes, retriggers, reason: preStrikeStandDown.reason, standDownReason: preStrikeStandDown.reason };
+    }
+    // W1-T18018: the adopted merge answered the review's only finding, so a worker has nothing to fix and the head needs a review.
+    if (scopeAnswered && !noReviewYet && currentMergeConflict === undefined && !review.testTheater && review.criteria.every((c) => c.met)) {
+      const reason = `the merge of main at ${currentPrHeadSha} answered the review's only finding, the file scope; the head waits for an ordinary review`;
+      deps.log("fix.stood_down", { site: "rung.scope_answered", strike: strikes + 1, head_sha: currentPrHeadSha, reason });
+      deps.say(`fix rung: standing down before strike ${strikes + 1} — ${reason}`);
+      return { outcome: "stood_down", review, strikes, retriggers, reason, standDownReason: reason };
     }
 
     // W1-T10339: a handoff is reused only while the inputs it read stand — an amended contract or an edited (taskless)
@@ -6810,6 +6838,13 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     const readWorkerPaths = () => hostWorktreeGitAsync(opts.worktreePath,
       ["status", "--porcelain", "-z", "--no-renames", host.GIT_UNTRACKED_FILES_ALL]).then(host.workerChangedPaths, () => undefined);
     const decideRoundAction = async (): Promise<ReturnType<typeof decideFixOutcomeAction>> => {
+      // The host census offers a fixture repair before an exception. Retry that repair once;
+      // this is feedback to the worker, never a grant to widen DECLARED.
+      if (outcome?.kind === "NEEDS_SCOPE" && outcome.paths.length === 1 &&
+          outcome.paths[0] === "test/host-capability-fixtures.test.ts#DECLARED" &&
+          admitFixTests && !unfiledScope && !proofRepairRound && !fixResult.isError && scopeCorrection === undefined) {
+        return { kind: "tests-admitted", paths: outcome.paths };
+      }
       if (outcome?.kind === "NEEDS_SCOPE" && outcome.paths.some(path => /^(?:test|scripts)\/.+\.[cm]?[jt]sx?#.+$/.test(path))) {
         return outcome.paths.every(path => unfiledGrant?.paths.includes(path))
           ? { kind: "commit" as const }
@@ -7624,7 +7659,9 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         if (remedy === "id-reservation") {
           let reservedTaskId: string;
           try {
-            reservedTaskId = reservePlanRepairTaskId(opts.worktreePath, opts.branch, undefined, deps.log);
+            reservedTaskId = reservePlanRepairTaskId(opts.worktreePath, opts.branch, undefined, deps.log,
+              { owner: opts.reviewBase.owner, repo: opts.reviewBase.repo, stateDir: join(opts.config.root, "state"),
+                ownRepository: () => ({ owner: opts.reviewBase.owner, repo: resolveOwnerRepo().repo }) });
           } catch (error) {
             const reason = `needs-design task id reservation failed: ${String(error)}`;
             deps.log("fix.needs_design_routed", { ...routed, outcome: "refused", reason });
@@ -7768,12 +7805,20 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     };
     if (fixAction.kind === "tests-admitted") {
       const { paths } = fixAction;
+      const hostCapabilityRetry = paths.length === 1 && paths[0] === "test/host-capability-fixtures.test.ts#DECLARED";
       if (scopeCorrection === undefined) lastGateSnapshot = undefined;
-      scopeCorrection = { paths, note: `${paths.join(", ")} are admitted test paths in scope. ` +
+      scopeCorrection = { paths, note: hostCapabilityRetry
+        ? "The host-capability census refusal needs a fixture repair. Do not add an entry to " +
+          "test/host-capability-fixtures.test.ts#DECLARED; no exception scope has been granted. " +
+          "Repair the test named by the census within the existing scope: replace host-dependent permission denial " +
+          "with a uid-independent failure such as EISDIR or ENOTDIR, or remove the host dependency it reports. " +
+          "Keep the unhealthy-arm assertion. Save the repair and report FIX_OUTCOME: FIXED; " +
+          "if the fixture cannot be repaired within scope, report the remaining blocker."
+        : `${paths.join(", ")} are admitted test paths in scope. ` +
         "Edit them, do not report NEEDS_SCOPE for them." };
-      deps.log("fix.scope_amendment", { outcome: "tests-admitted", paths,
+      deps.log("fix.scope_amendment", { outcome: hostCapabilityRetry ? "host-capability-retry" : "tests-admitted", paths,
         head_sha: priorHeadSha, pr_number: prNumber, round_id: roundId });
-      logFixDone(undefined, "scope_already_declared");
+      logFixDone(undefined, hostCapabilityRetry ? "host_capability_retry" : "scope_already_declared");
       continue;
     }
     if (fixAction.kind === "scope-contract-moved" || fixAction.kind === "scope-declared") {
