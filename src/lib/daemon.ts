@@ -12663,7 +12663,8 @@ export async function runDaemon(
         // PER_TASK_FAILURE_RE already called per-task at exit) or a PrOpenRefusedError ended the whole
         // process: 53 avoidable boots in 8 days, the same task re-dispatched by each next boot. Checked
         // after the transient/spawn-infra/read arms so it never shadows their richer handling; an
-        // unprefixed throw (rmd's own TypeError) still reaches `fatalError` and still exits 1.
+        // unprefixed throw (rmd's own TypeError) still reaches `fatalError` and still exits 1, unless the run recorded its
+        // own failed ending before it threw (W1-T18038): then one task failed, and the daemon keeps running.
         const delivery =
           !spawnInfra && transientTransport === undefined && ghRead === undefined ? laneDeliveryFailure(err) : undefined;
         const parkLane = (failureClass: string, firstLine: string, extra: Record<string, unknown> = {}): void => {
