@@ -767,8 +767,8 @@ function changedRuns(section: string): { runs: string[][]; plain: boolean } {
 }
 
 // W1-T18386: Docker republishes a tag with system fixes, and Dependabot then moves only the digest. No version is in it.
-const FROM_DIGEST_RE = /^[+-](FROM\s+(?:--platform=\S+\s+)?)([^\s:@]+(?::\d+\/[^\s:@]+)?):([\w.-]+)@sha256:([0-9a-f]{64})((?:\s+AS\s+\S+)?)\s*$/i;
-const DIGEST_SUMMARY_RE = /^(?:Bumps?|Updates)\s+(?:\[([^\]]+)\]\([^)]+\)|`([^`]+)`|([^\s,`[]+))\s+from\s+`([0-9a-f]{7,64})`\s+to\s+`([0-9a-f]{7,64})`/i;
+export const FROM_DIGEST_RE = /^[+-](FROM\s+(?:--platform=\S+\s+)?)([^\s:@]+(?::\d+\/[^\s:@]+)?):([\w.-]+)@sha256:([0-9a-f]{64})((?:\s+AS\s+\S+)?)\s*$/i;
+export const DIGEST_SUMMARY_RE = /^(?:Bumps?|Updates)\s+(?:\[([^\]]+)\]\([^)]+\)|`([^`]+)`|([^\s,`[]+))\s+from\s+`([0-9a-f]{7,64})`\s+to\s+`([0-9a-f]{7,64})`/i;
 
 /**
  * True only when every changed line of the diff is a Dockerfile `FROM` line that keeps its image and tag and moves only

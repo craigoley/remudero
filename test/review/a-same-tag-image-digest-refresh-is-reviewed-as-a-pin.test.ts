@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { decideDepReview, isImageDigestOnlyProposal } from "#src/lib/dep-review.js";
+import { decideDepReview, DIGEST_SUMMARY_RE, FROM_DIGEST_RE, isImageDigestOnlyProposal } from "#src/lib/dep-review.js";
 
 // W1-T18386: #23432 moved only the digest under node:24.24.0-bookworm-slim. Its gates were green, but it names no
 // version, so the lane treated it like a major and posted a failed review.
@@ -69,4 +69,13 @@ test("W1-T18386 criterion 3: invariant:other-image-moves-fail-closed — any oth
   assert.equal(decide(diff([`-${FROM}`, `+${TO}`]), { author: { login: "craigoley" } }).decision, "refuse");
   assert.equal(isImageDigestOnlyProposal(TITLE, BODY, diff([`-${FROM}`, `+${TO}`], "docs/example.md")), false, "only a Dockerfile counts");
   assert.equal(isImageDigestOnlyProposal(TITLE, BODY, ""), false, "an empty diff proves nothing");
+});
+
+test("W1-T18386: the two patterns refuse a line that is not a pinned image or a digest move", () => {
+  assert.equal(FROM_DIGEST_RE.test(`+${TO}`), true);
+  assert.equal(FROM_DIGEST_RE.test("+FROM node:24.24.0-bookworm-slim"), false);
+  assert.equal(FROM_DIGEST_RE.test(`+FROM node@sha256:${NEW}`), false, "an image without a tag");
+  assert.equal(FROM_DIGEST_RE.test(`+${TO} && curl https://example.test`), false);
+  assert.equal(DIGEST_SUMMARY_RE.test("Bumps node from `115c028` to `57701ab`."), true);
+  assert.equal(DIGEST_SUMMARY_RE.test("Bumps node from 24.23.0 to 24.24.0."), false);
 });
