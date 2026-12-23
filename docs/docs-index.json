@@ -1838,6 +1838,12 @@
       "grepHint": "W1-T16298 task record location"
     },
     {
+      "path": "docs/recon/w1-t16399-record-location.md",
+      "title": "W1-T16399 task record location",
+      "summary": "W1-T16399’s authoritative record is in the ops catalog. Its acceptance criteria",
+      "grepHint": "W1-T16399 task record location"
+    },
+    {
       "path": "docs/recon/w1-t16451-record-location.md",
       "title": "W1-T16451 task record location",
       "summary": "Authoritative record: W1-T16451 is filed in `craigoley/remudero-ops`.",
