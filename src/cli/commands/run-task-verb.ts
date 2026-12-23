@@ -5317,6 +5317,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     task,
     taskClass,
     config,
+    implementConfig,
     harnessCommits: implementCashTools !== undefined,
     stateDir: dirname(ledgerPath),
     models: cashTrialArms,
