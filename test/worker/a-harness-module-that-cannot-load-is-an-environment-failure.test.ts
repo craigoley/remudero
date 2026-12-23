@@ -184,8 +184,8 @@ const packageGone = (): Promise<Error> => {
   return import(specifier).then(() => assert.fail("it must not load"), (error: Error) => error);
 };
 
-/** The daemon's ledger around one run's verdict: a boot, the run's start, its worker's success and its end. */
-function ledgerAround(verdict: Row): Row[] {
+/** The rows a reader meets around one run's verdict, in memory: a boot, the run's start, its worker's success and its end. */
+function rowsAroundVerdict(verdict: Row): Row[] {
   const at = Date.parse(String(verdict.ts));
   const iso = (ms: number): string => new Date(at + ms).toISOString();
   const own = { task_id: verdict.task_id, run_id: verdict.run_id };
@@ -206,7 +206,7 @@ test("W1-T9854: that verdict is an environmental block, not a task failure", asy
   const verdict = await verdictOf(await packageGone());
   assert.equal(isEnvironmentalBlock(verdict.verdict, verdict.stage, verdict.cause), true);
   const at = Date.parse(String(verdict.ts));
-  const ledger = ledgerAround(verdict);
+  const ledger = rowsAroundVerdict(verdict);
   const blocked = (rows: Row[], ms: number): boolean => latestIndependentFailureBlock(rows, "W9-T1", undefined, at + ms);
   assert.equal(blocked(ledger, 60_000), true, "the paid run is not offered again at once");
   const boot = (sha: string): Row => ({ ts: new Date(at + 60_000).toISOString(), step: "daemon.boot", task_id: "DAEMON", head_sha: sha, host: verdict.host });
@@ -258,8 +258,8 @@ test("W1-T9854: invariant:other-failures-unchanged — a failure with no module-
   const verdict = await verdictOf(quoting);
   assert.deepEqual([verdict.verdict, verdict.stage, verdict.cause], ["failed", "run.error", "run-error"]);
   assert.equal(isEnvironmentalBlock(verdict.verdict, verdict.stage, verdict.cause), false);
-  assert.equal(dispatchesWithoutNewOwnedPr(ledgerAround(verdict), "W9-T1"), 1, "it is a strike");
-  assert.equal(latestIndependentFailureBlock(ledgerAround(verdict), "W9-T1", undefined, Date.parse(String(verdict.ts)) + 1_000), false);
+  assert.equal(dispatchesWithoutNewOwnedPr(rowsAroundVerdict(verdict), "W9-T1"), 1, "it is a strike");
+  assert.equal(latestIndependentFailureBlock(rowsAroundVerdict(verdict), "W9-T1", undefined, Date.parse(String(verdict.ts)) + 1_000), false);
 
   // A lost child with no such code at the end of its stderr, or one that had already started, stops the daemon.
   for (const { error, rows } of [
