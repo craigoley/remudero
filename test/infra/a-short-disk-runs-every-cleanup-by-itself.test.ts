@@ -9,8 +9,8 @@ import { test, type TestContext } from "node:test";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 type Disk = { usedPct: number; freeBytes: number };
-type Step = { name: string; at: string[]; run: (at: string[]) => number | void | Promise<number | void> };
-type Row = { step: string; freed: Record<string, { entries?: number; bytes: number }>; freed_bytes: number; failed?: Record<string, string>; relieved: boolean };
+type Step = { name: string; at: string[]; run: (at: string[]) => number | void | { entries?: number; bytes: number; more?: boolean } | Promise<number | void> };
+type Row = { step: string; skipped?: string[]; freed: Record<string, { entries?: number; bytes: number; free_in_file?: number; note?: string }>; freed_bytes: number; failed?: Record<string, string>; relieved: boolean };
 // @ts-expect-error The executable .mjs module has no declarations.
 const relief = (await import("#scripts/disk-relief.mjs")) as {
   main: (opts: { env: NodeJS.ProcessEnv; argv: string[]; now?: number; read?: (at: string) => Disk; steps?: Step[] }) => Promise<number>;
@@ -134,14 +134,26 @@ test("W1-T17939: no cleanup starts on a disk with room or beside a running one",
   assert.equal(ran, 2);
 });
 
+test("W1-T18033: a cleanup that ran out of time makes the next pass start without the hour's wait", async (t) => {
+  const { base, env } = bed(t);
+  const more = [true, false, false];
+  let ran = 0;
+  const steps: Step[] = [{ name: "store", at: [base], run: () => ({ bytes: 5, ...(more[ran++] ? { more: true } : {}) }) }];
+  const start = Date.now();
+  for (const wait of [0, 1, 2]) await relief.main({ env, argv: [], now: start + wait, read: () => ({ usedPct: 90, freeBytes: GIB }), steps });
+  assert.equal(ran, 2, "the second pass had time left, so the third waits");
+});
+
 /** A Codex home with one 1970 thread, and a stand-in Docker that lists one container mounting it. */
-function codexHome(t: TestContext, dir: string) {
+function codexHome(t: TestContext, dir: string, padding = 0) {
   const codex = join(dir, "codex");
   mkdirSync(join(codex, "sessions"), { recursive: true });
   const state = new DatabaseSync(join(codex, "state_5.sqlite"));
   t.after(() => state.close());
-  state.exec("PRAGMA journal_mode=WAL; CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT NOT NULL, updated_at INTEGER NOT NULL)");
-  state.exec("INSERT INTO threads VALUES ('old', '/home/node/.codex/sessions/old.jsonl', 1000)");
+  state.exec("PRAGMA auto_vacuum=INCREMENTAL; PRAGMA journal_mode=WAL");
+  state.exec("CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT NOT NULL, updated_at INTEGER NOT NULL, title TEXT)");
+  state.prepare("INSERT INTO threads VALUES ('old', '/home/node/.codex/sessions/old.jsonl', 1000, ?)").run("x".repeat(padding));
+  state.exec("PRAGMA wal_checkpoint(TRUNCATE)");
   const docker = join(dir, "docker");
   writeFileSync(docker, `#!/bin/sh\n[ "$1" = ps ] && echo "id-1 remudero-daemon" || echo '${JSON.stringify([{ Source: codex, Destination: "/home/node/.codex" }])}'\n`, { mode: 0o755 });
   return { codex, docker, threads: (): number => state.prepare("SELECT id FROM threads").all().length };
@@ -171,6 +183,44 @@ test("W1-T17939: a short disk prunes the Codex history even when a store before 
   assert.equal(existsSync(other), false, "the store after the failing one is still cleaned");
   assert.deepEqual(Object.keys(row!.freed), ["package_store", "codex_history"]);
   assert.equal(threads(), 0);
+});
+
+test("W1-T18033: a folder a pass can't read is passed over and named, and lost+found is never searched", async (t) => {
+  const { base, env, rows } = bed(t);
+  // Reading a folder as a file fails for every account; a folder without read permission would still open for root.
+  mkdirSync(join(base, "one", "daemon-install", "dist", "child-entries", "manifest.json"), { recursive: true });
+  const old = (instance: string): string => {
+    const folder = dirname(put(join(base, instance, "child-entries", "a".repeat(64), "manifest.json"), "x".repeat(9000)));
+    age(folder, 30);
+    return folder;
+  };
+  const [unused, foreign] = [old("one"), old("lost+found")];
+
+  assert.equal(await relief.main({ env, argv: [], read: () => ({ usedPct: 90, freeBytes: GIB }) }), 0);
+
+  const [row] = rows();
+  assert.deepEqual(row!.skipped, [`${join(base, "one", "daemon-install")}: EISDIR`]);
+  assert.deepEqual([existsSync(unused), existsSync(foreign)], [false, true]);
+  assert.equal(row!.freed["compiled_builds"]!.entries, 1);
+  assert.ok(row!.freed["compiled_builds"]!.bytes >= 9000, "its own count, though the disk's free space never moved");
+});
+
+test("W1-T18033: the row says what the Codex prune gave back to the disk and what is left inside the files", async (t) => {
+  const { dir, env, rows } = bed(t);
+  const { codex, docker, threads } = codexHome(t, dir, 4_000_000);
+  const file = join(codex, "state_5.sqlite");
+  const before = statSync(file).size;
+
+  await relief.main({
+    env: { ...env, RMD_CODEX_DIR: codex, RMD_CODEX_HISTORY_DOCKER: docker }, argv: [], read: () => ({ usedPct: 90, freeBytes: GIB }),
+  });
+
+  const freed = rows()[0]!.freed["codex_history"]!;
+  assert.equal(threads(), 0);
+  assert.equal(freed.bytes, before - statSync(file).size);
+  assert.ok(freed.bytes > 3_000_000, `the file shrank by ${freed.bytes}`);
+  assert.equal(freed.free_in_file, 0);
+  assert.match(freed.note!, /^deleted 1 thread\(s\)/);
 });
 
 test("W1-T17939: two prunes of the Codex history never overlap", (t) => {

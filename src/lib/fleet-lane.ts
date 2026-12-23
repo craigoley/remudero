@@ -20,7 +20,7 @@ import { classificationSnapshotKey } from "./read-page.js";
 import { createBandMeaningReplayRegistryReader, readBandMeaningReplayStore, replayBandMeaningRefusals, replayBandMeaningRefusalsAsync,
   type BandMeaningReplayInput, type BandMeaningReplayPass, type BandMeaningReplayRegistryReader, type ReplayStranded } from "./inbox-replay.js";
 import { appendLedger } from "./ledger.js";
-import { machineTokens, type PlainStore } from "./inbox-plain.js";
+import { machineTokens, type ApprovalProgress, type PlainStore } from "./inbox-plain.js";
 import { appendPanelLedger } from "./panel-actions.js";
 import { defaultIsPidAlive } from "./drain-lock.js";
 import { readLedgerUnionRecords, readLedgerUnionRecordsSync } from "./ledger-union.js";
@@ -166,7 +166,7 @@ export interface PersistedInboxContent extends ClassificationEvidence {
   attentionEvidence?: InboxAttentionEvidence;
   dismissalAudit?: InboxDismissalAudit;
   /** The decision and plain-message stores the pass's lanes were built with; absent from a file written before they were carried. */
-  stores?: { fleetDecisions: DecisionStore; plainMessages: PlainStore };
+  stores?: { fleetDecisions: DecisionStore; plainMessages: PlainStore; approvals?: Record<string, ApprovalProgress> };
 }
 
 /** The owned inputs of a non-core classification; a different source is never a substitute. */

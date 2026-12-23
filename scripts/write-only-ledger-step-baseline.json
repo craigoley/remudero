@@ -1466,6 +1466,7 @@
     "ratify.approval_abandoned": "W1-T17679: names a running claim whose daemon died, cleared and not run again, for the operator; nothing decides on this row.",
     "ratify.approval_admitted": "W1-T17679: records when the daemon started a queued approval; its fate is the ratify.cli_* rows the Console and fleet lane already read.",
     "ratify.approval_claim_unremoved": "W1-T17679: names a settled approval whose claim file could not be removed, for the operator; a dead runner's claim is cleared on a later pass.",
+    "ratify.approval_ended": "W1-T18005: names why an approval left the queue unfiled when the Inbox or another lane already shows it; the job is gone and nothing decides on this row.",
     "ratify.approval_held": "W1-T17679: names the measured memory that held a queued approval for the operator; the next poll reads memory afresh and nothing decides on this row.",
     "ratify.approval_queue_unreadable": "W1-T17679: says why the daemon could not read the approval job store this poll, for the operator; the next poll reads it again.",
     "ratify.approval_queued": "W1-T17679: the receipt that an Inbox approve recorded a queued fleet job instead of spawning in serve; the job file under state/approval-jobs, not this row, is what the daemon runs.",

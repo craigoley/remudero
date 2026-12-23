@@ -1027,6 +1027,21 @@ export function hostResourceEscalation(f: Finding): Escalation {
   };
 }
 
+/** The episode of a host whose own cleanup of a short disk fails. Only an `ok` verdict on a beat ends it. */
+const CLEANUP_EPISODE = ":cleanup";
+
+function cleanupEscalation(host: string, verdict: string): Escalation {
+  return {
+    class: "MANUAL",
+    taskId: `host-disk-cleanup-${host}`,
+    summary: `the disk cleanup on ${host} doesn't work`,
+    detail: `Host ${host}: ${verdict}.\nThe newest host_cleanup.disk_relief row in the ledger says what each step freed and why one failed. Without the cleanup the disk fills until writes fail.`,
+    options: [{ label: "repair-cleanup", detail: `read that row, then repair the step it names in scripts/disk-relief.mjs or on ${host}`, kind: { type: "operator-only" } }],
+    recommendation: "repair-cleanup",
+    headDedup: "independent",
+  };
+}
+
 function reserveEscalation(f: ReserveFinding): Escalation {
   const gib = (kb: number): string => `${(kb / 1024 ** 2).toFixed(1)} GiB`;
   const summary = `Free disk on ${f.host} ${f.device} is ${gib(f.freeKb)}. The reserve is ${gib(f.reserveKb)}.`;
@@ -1402,6 +1417,16 @@ function* hostResourcePassSteps(ports: HostResourcePorts, closeRecovered = true)
         }
       }
     }
+    const cleanupVerdict = payload["disk_relief_verdict"];
+    const cleanupKey = `${beat.host}${CLEANUP_EPISODE}`;
+    if (cleanupVerdict === "ok" && state.episodes[cleanupKey]) {
+      ports.log(`${HOST_RESOURCE}.recovered`, { key: cleanupKey });
+      delete state.episodes[cleanupKey];
+    } else if (/^(FAILED|STALE)/.test(cleanupVerdict ?? "") && !state.episodes[cleanupKey] && ports.escalate) {
+      const issueUrl = ports.escalate(cleanupEscalation(beat.host, cleanupVerdict!));
+      state.episodes[cleanupKey] = { tier: "escalate", escalatedAt: clock.iso() };
+      ports.log(`${HOST_RESOURCE}.escalated`, { key: cleanupKey, host: beat.host, verdict: cleanupVerdict, issue_url: issueUrl });
+    }
     observeCloneHealth(state, beat.host, payload, ports, clock);
     const sample = sampleFromPayload(beat.host, payload);
     if (sample) incoming.push(sample);
@@ -1544,7 +1569,7 @@ function* hostResourcePassSteps(ports: HostResourcePorts, closeRecovered = true)
     }
   }
   for (const key of Object.keys(state.episodes)) {
-    if (key.endsWith(":reserve")) continue; // Only a measured reserve recovery closes these episodes.
+    if (key.endsWith(":reserve") || key.endsWith(CLEANUP_EPISODE)) continue; // Only a measured recovery closes these episodes.
     const episode = state.episodes[key]!;
     const isJanitor = key.endsWith(":janitor");
     const isIo = key.includes(":io:");

@@ -1080,7 +1080,7 @@ export interface ThreadEventDraft {
 /** The ledger steps {@link threadEventsForRow} reads: a boot backfill filters its union read on these. */
 export const THREAD_EVENT_STEPS: readonly string[] = [
   "ratify.reframed", "panel.proposal_declined", "panel.proposal_restored", "ratify.approved",
-  "ratify.approve_refused", "approve.shards_written", "inbox.drafted",
+  "ratify.approve_refused", "ratify.approval_retry_scheduled", "ratify.approval_returned", "approve.shards_written", "inbox.drafted",
   "inbox.gardener_retired", "inbox.gardener_restored", "inbox.gardener_outcome",
 ];
 
@@ -1149,6 +1149,10 @@ export function threadEventsForRow(
     }
     case "ratify.approve_refused":
       return taskId ? draft(taskId, "refused", `The fleet did not file this: ${clip(row.reason, "it is not ready")}`) : [];
+    case "ratify.approval_retry_scheduled":
+      return taskId ? draft(taskId, "refused", `The fleet could not file this yet and will try again by itself: ${clip(row.reason, "the run gave no reason")}`) : [];
+    case "ratify.approval_returned":
+      return taskId ? draft(taskId, "refused", `Your approval was not used, so this needs your decision again: ${clip(row.reason, "the draft was refused")}`) : [];
     case "approve.shards_written": {
       const ids = [...(typeof row.proposal_id === "string" ? [row.proposal_id] : []), ...(Array.isArray(row.proposal_ids) ? row.proposal_ids.filter((id): id is string => typeof id === "string") : [])];
       const filed = taskIdsOfPaths(row.paths);
