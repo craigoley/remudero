@@ -48,7 +48,7 @@ import {
 } from "./deployer.js";
 import { InstanceRegistryRuntimeError, runtimeInstanceRegistryPrivateFile, runtimeInstanceRegistryText,
   runtimeInstanceRegistryInstanceName, trustedInstanceRegistryLaunchPacket } from "./instance-registry-selection.js";
-import { escalationTaskId, ghIssueGateway, NEEDS_HUMAN_LABEL, tryEscalate, type Escalation, type IssueGateway } from "./escalate.js";
+import { escalationTaskId, ghIssueGateway, issueGatewayUnfiled, NEEDS_HUMAN_LABEL, tryEscalate, type Escalation, type IssueGateway } from "./escalate.js";
 import { isPaused } from "./fleet-control.js";
 import { writeAtomic } from "./fs-race-safe.js";
 import { loadHostMemoryBudgetPolicy, type HostMemoryBudgetPolicy } from "./host-memory-shadow.js";
@@ -61,6 +61,11 @@ export const SERVE_POLICY_FAILED_FILE = "SERVE_POLICY_FAILED";
 export const SERVE_INSTANCE_MOUNT_SETTLE_MS = 5 * 60_000;
 /** W1-T14591: state/<this>.json holds { name: firstSeenAtMs } for each planned instance serve does not mount. */
 export const SERVE_UNMOUNTED_INSTANCES_FILE = "SERVE_UNMOUNTED_INSTANCES";
+/** W1-T17725: state/<this>.json holds { at }, the last time a serve that matches its policy left no page open. */
+export const SERVE_POLICY_PAGES_CHECKED_FILE = "SERVE_POLICY_PAGES_CHECKED";
+/** How long that check stands while no failure is on record. A page can outlive its record: the alert can be posted after the
+ *  repair, and before W1-T17725 a successful replace dropped the record and left the page open. */
+export const SERVE_POLICY_PAGES_RECHECK_MS = 24 * 60 * 60_000;
 /** The task id of the page a failed serve replace opens; the page is found again by it. */
 const SERVE_POLICY_TASK_ID = "SERVE-POLICY";
 /** W1-T14591: instances-view.ts's SERVE_MOUNT_ACTION, pinned equal by test; importing it would grow the largest module cycle. */
@@ -362,6 +367,8 @@ export function runServePolicyCycle(
     escalate?: (e: Escalation) => void;
     /** W1-T17725: close every open SERVE-POLICY page and return their URLs. Throws when they cannot be read or closed. */
     closeServePolicyPages?: (comment: string) => string[];
+    servePolicyPagesCheckedAtMs?: () => number | undefined;
+    recordServePolicyPagesChecked?: (atMs: number) => void;
     serveMountPlanDrift?: () => MountPlanDrift[] | undefined;
     /** W1-T14591: the planned instances serve does not mount, settled unless `raw`; undefined is unknown. */
     serveUnmountedInstances?: (nowMs: number, raw?: boolean) => string[] | undefined;
@@ -398,14 +405,15 @@ export function runServePolicyCycle(
     ...(counted ? { unmountedInstances: counted, action: SERVE_MOUNT_ACTION } : {}) };
   const outcome = (replaced: boolean, reason: string): ServePolicyOutcome =>
     ({ replaced, reason, drift, mountDrift, imageDrift, ...(counted ? { unmountedInstances: counted } : {}) });
-  /** W1-T17725: the recorded failure is the mark of a page that may be open, so a serve that never failed asks GitHub
-   *  nothing. The record is kept until the pages are closed: a failed close is tried again on the next pass. */
+  /** W1-T17725: close the pages, then drop the recorded failure. The record is kept until the pages are closed: a failed
+   *  close is tried again on the next pass. */
   const settleFailure = (evidence: string): void => {
-    if (deps.closeServePolicyPages && deps.servePolicyLastFailedAtMs?.() !== undefined) {
+    if (deps.closeServePolicyPages) {
       try {
         for (const url of deps.closeServePolicyPages(`${evidence}. Closing automatically; a new failure opens its own page.`)) {
           deps.log("escalation.auto_resolved", { task_id: SERVE_POLICY_TASK_ID, issue_url: url, evidence });
         }
+        deps.recordServePolicyPagesChecked?.(nowMs);
       } catch (err) {
         deps.log("escalation.auto_resolve_observation_failed", { task_id: SERVE_POLICY_TASK_ID, issue_url: null,
           reason: err instanceof Error ? err.message : String(err) });
@@ -413,6 +421,12 @@ export function runServePolicyCycle(
       }
     }
     deps.clearServePolicyFailure?.();
+  };
+  /** A failure on record means that a page may be open. Without one, GitHub is asked once a day. */
+  const pagesDue = (): boolean => {
+    if (deps.servePolicyLastFailedAtMs?.() !== undefined) return true;
+    const checkedAtMs = deps.servePolicyPagesCheckedAtMs?.();
+    return checkedAtMs === undefined || nowMs - checkedAtMs >= SERVE_POLICY_PAGES_RECHECK_MS;
   };
   // Every reading this host takes must be known before a page closes, since an unreadable one also shows no drift.
   const allRead = drift !== undefined && !(imageDrift && "kind" in imageDrift)
@@ -422,7 +436,7 @@ export function runServePolicyCycle(
   if (driftDetails(drift, mountDrift, imageDrift, counted).length === 0) {
     // A stopped or paused instance is left as it is.
     const settled = allRead && deps.stopPresent?.() === false && deps.pausePresent?.() === false;
-    if (settled && opts.dryRun !== true && deps.servePolicyLastFailedAtMs?.() !== undefined) {
+    if (settled && opts.dryRun !== true && pagesDue()) {
       settleFailure(`${SERVE_POLICY_CONTAINER} ${matches}`);
     }
     return outcome(false, decision.reason);
@@ -474,6 +488,16 @@ export function runServePolicyCycle(
   return outcome(false, `serve replace failed: ${error}`);
 }
 
+/** The `at` of a small state record, or undefined when there is none or it can't be read. */
+function recordedAtMs(path: string): number | undefined {
+  try {
+    const at = Date.parse((JSON.parse(readFileSync(path, "utf8")) as { at?: string }).at ?? "");
+    return Number.isFinite(at) ? at : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /** The real serve seams, or none when this state root is not the registry's primary instance. */
 export function realServePolicyDeps(
   o: Pick<RealDeployOpts, "installPath" | "stateRoot" | "instance" | "selectedRegistryObservation">,
@@ -508,16 +532,10 @@ export function realServePolicyDeps(
   const selectedPacket = selectedFile === undefined ? undefined : trustedInstanceRegistryLaunchPacket(selectedInstance);
   const ledgerPath = deployLedgerPath(o.stateRoot);
   const failedPath = join(o.stateRoot, "state", SERVE_POLICY_FAILED_FILE);
+  const pagesCheckedPath = join(o.stateRoot, "state", `${SERVE_POLICY_PAGES_CHECKED_FILE}.json`);
   const unmountedPath = join(o.stateRoot, "state", `${SERVE_UNMOUNTED_INSTANCES_FILE}.json`);
   const launcher = join(o.installPath, "deploy", "serve-container.sh");
   const git = (args: readonly string[]): string => exec("git", ["-C", o.installPath, ...args]);
-  const originSlug = (): string | undefined => {
-    try {
-      return githubSlugOf(git(["remote", "get-url", "origin"]).trim());
-    } catch {
-      return undefined; // no origin — the failure row and back-off file still record it
-    }
-  };
   return {
     servePolicyDrift: () => readResourcePolicyDrift(exec, o.installPath, "serve", SERVE_POLICY_CONTAINER, o.stateRoot),
     // serve-container.sh plans its binds for the state root `replaceServe` hands it as RMD_STATE_DIR
@@ -635,14 +653,7 @@ export function realServePolicyDeps(
       }
       return undefined;
     }),
-    servePolicyLastFailedAtMs: () => {
-      try {
-        const at = Date.parse((JSON.parse(readFileSync(failedPath, "utf8")) as { at?: string }).at ?? "");
-        return Number.isFinite(at) ? at : undefined;
-      } catch {
-        return undefined; // no failure recorded (or unreadable) — no back-off applies
-      }
-    },
+    servePolicyLastFailedAtMs: () => recordedAtMs(failedPath), // unreadable reads as none: no back-off applies
     recordServePolicyFailure: (message, atMs) => {
       writeAtomic(failedPath, JSON.stringify({ message, at: fixedClock(atMs).iso() }, null, 2));
     },
@@ -653,18 +664,28 @@ export function realServePolicyDeps(
         /* already gone — nothing recorded to retract */
       }
     },
+    servePolicyPagesCheckedAtMs: () => recordedAtMs(pagesCheckedPath), // unreadable reads as never: the pages are read again
+    recordServePolicyPagesChecked: (atMs) => writeAtomic(pagesCheckedPath, JSON.stringify({ at: fixedClock(atMs).iso() })),
     closeServePolicyPages: (comment) => {
-      const slug = originSlug();
-      if (!slug) throw new Error("no origin remote names the repository whose pages to close");
+      const slug = githubSlugOf(git(["remote", "get-url", "origin"]).trim());
+      if (!slug) return []; // `escalate` below opens no page without a GitHub origin
       const [owner, repo] = slug.split("/");
       const issues = issuesFor(owner!, repo!);
+      const unfiled = issueGatewayUnfiled(issues); // such a gateway lists nothing, which says nothing about an open page
+      if (unfiled !== undefined) throw new Error(unfiled);
       if (!issues.listOpen || !issues.closeWithComment) throw new Error("issue gateway cannot list or close issues");
       const pages = issues.listOpen(NEEDS_HUMAN_LABEL).filter((issue) => escalationTaskId(issue.body) === SERVE_POLICY_TASK_ID);
       for (const page of pages) issues.closeWithComment(page.url, comment);
       return pages.map((page) => page.url);
     },
     escalate: (e) => {
-      const slug = originSlug();
+      const slug = (() => {
+        try {
+          return githubSlugOf(git(["remote", "get-url", "origin"]).trim());
+        } catch {
+          return undefined; // no origin — the failure row and back-off file still record it
+        }
+      })();
       if (!slug) return;
       const [owner, repo] = slug.split("/");
       void tryEscalate(e, { issues: issuesFor(owner!, repo!), ledgerPath, runId: "DEPLOY-SERVE-POLICY" });

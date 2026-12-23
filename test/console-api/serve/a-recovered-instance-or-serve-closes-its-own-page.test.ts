@@ -10,7 +10,7 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { fixedClock } from "#src/lib/clock.js";
 import type { ResourcePolicyDrift } from "#src/lib/deployer.js";
-import type { IssueGateway, OpenIssue } from "#src/lib/escalate.js";
+import { ghIssueGateway, type IssueGateway, type OpenIssue } from "#src/lib/escalate.js";
 import type { LivenessInstance, LivenessRow } from "#src/lib/fleet-liveness.js";
 import { checkInstanceLiveness, createLivenessPages } from "#src/lib/instance-gateway.js";
 import {
@@ -106,16 +106,18 @@ type ServeSeams = Parameters<typeof runServePolicyCycle>[0];
 /** The serve pass of a host whose last replace failed two hours ago, with its page open. */
 function servePass(over: Partial<ServeSeams> = {}, drifts: (ResourcePolicyDrift[] | undefined)[] = [[]]) {
   const rows: Record<string, unknown>[] = [];
-  const h = { failedAt: NOW - 120 * MIN as number | undefined, open: ["https://github.com/o/r/issues/4494"], comments: [] as string[], rows, run: (dryRun = false) =>
+  const h = { now: NOW, checkedAt: undefined as number | undefined, failedAt: NOW - 120 * MIN as number | undefined, open: ["https://github.com/o/r/issues/4494"], comments: [] as string[], rows, run: (dryRun = false) =>
     runServePolicyCycle(deps, { imageDriftOnly: true, dryRun }) };
   let read = 0;
   const deps = {
     log: (step: string, data?: Record<string, unknown>) => rows.push({ step, ...data }),
-    now: () => NOW, stopPresent: () => false, pausePresent: () => false, serveHandoffInProgress: () => false, serveHealthy: () => true,
+    now: () => h.now, stopPresent: () => false, pausePresent: () => false, serveHandoffInProgress: () => false, serveHealthy: () => true,
     servePolicyLastFailedAtMs: () => h.failedAt,
     servePolicyDrift: () => drifts[Math.min(read++, drifts.length - 1)],
     replaceServe: () => undefined,
     clearServePolicyFailure: () => void (h.failedAt = undefined),
+    servePolicyPagesCheckedAtMs: () => h.checkedAt,
+    recordServePolicyPagesChecked: (atMs: number) => void (h.checkedAt = atMs),
     closeServePolicyPages: (comment: string) => { h.comments.push(comment); return h.open.splice(0); },
     ...over,
   } as unknown as ServeSeams;
@@ -130,7 +132,20 @@ test("W1-T17725 a converged serve closes its page", (t) => {
   assert.match(matched.comments[0]!, /^remudero-serve matches its resource policy, mount plan and image\./);
   assert.deepEqual(settled(matched.rows), [["SERVE-POLICY", "https://github.com/o/r/issues/4494"]]);
   matched.run();
-  assert.equal(matched.comments.length, 1, "with no failure on record GitHub is asked nothing");
+  assert.equal(matched.comments.length, 1, "pages just checked are not read again");
+
+  // A page can be open with no failure on record: an older replace dropped the record, or the alert was posted late.
+  const orphan = servePass();
+  orphan.failedAt = undefined;
+  orphan.run();
+  assert.deepEqual(settled(orphan.rows), [["SERVE-POLICY", "https://github.com/o/r/issues/4494"]]);
+  orphan.open.push("https://github.com/o/r/issues/4495");
+  orphan.now = NOW + 24 * 60 * MIN - 1;
+  orphan.run();
+  assert.equal(orphan.comments.length, 1, "within a day GitHub is asked nothing");
+  orphan.now += 1;
+  orphan.run();
+  assert.deepEqual(settled(orphan.rows).at(-1), ["SERVE-POLICY", "https://github.com/o/r/issues/4495"]);
 
   // A replace that succeeds after the failed one.
   const replaced = servePass({}, [DRIFT, []]);
@@ -138,6 +153,12 @@ test("W1-T17725 a converged serve closes its page", (t) => {
   assert.match(replaced.comments[0]!, /^remudero-serve was replaced, is healthy and now matches its resource policy, mount plan and image\./);
   assert.equal(replaced.failedAt, undefined);
   assert.equal(settled(replaced.rows).length, 1);
+
+  const unrecorded = servePass({}, [DRIFT, []]);
+  unrecorded.failedAt = undefined;
+  unrecorded.checkedAt = NOW;
+  assert.equal(unrecorded.run().replaced, true);
+  assert.equal(settled(unrecorded.rows).length, 1, "a replace always looks for an open page");
 
   // A dry run writes nothing.
   const dry = servePass();
@@ -154,12 +175,19 @@ test("W1-T17725 a converged serve closes its page", (t) => {
   const open: OpenIssue[] = [{ number: 1, url: "u1", title: "t", body: "**Task:** SERVE-POLICY\n" }, { number: 2, url: "u2", title: "t", body: "**Task:** FLEET-site\n" }];
   const asked: string[] = [];
   const seams = (issues: Partial<IssueGateway>, origin = "https://github.com/craigoley/remudero.git\n") => realServePolicyDeps({ installPath: root, stateRoot: root },
-    () => origin, (owner, repo) => { asked.push(`${owner}/${repo}`); return { create: () => "", ...issues }; });
+    () => origin, (owner, repo) => { asked.push(`${owner}/${repo}`); return Object.assign(issues, { create: issues.create ?? (() => "") }) as IssueGateway; });
   const shipped = seams({ listOpen: () => open, closeWithComment: (url, comment) => void closed.push(`${url} ${comment}`) });
   assert.deepEqual(shipped.closeServePolicyPages!("done"), ["u1"]);
   assert.deepEqual([closed, asked], [["u1 done"], ["craigoley/remudero"]]);
+  assert.equal(shipped.servePolicyPagesCheckedAtMs!(), undefined);
+  shipped.recordServePolicyPagesChecked!(NOW);
+  assert.equal(shipped.servePolicyPagesCheckedAtMs!(), NOW);
   assert.throws(() => seams({}).closeServePolicyPages!("done"), /cannot list or close/);
-  assert.throws(() => seams({}, "/srv/mirror.git\n").closeServePolicyPages!("done"), /no origin remote/);
+  assert.deepEqual(seams({}, "/srv/mirror.git\n").closeServePolicyPages!("done"), [], "without a GitHub origin no page was ever opened");
+  const unreadable = realServePolicyDeps({ installPath: root, stateRoot: root }, () => { throw new Error("git: index.lock"); });
+  assert.throws(() => unreadable.closeServePolicyPages!("done"), /index\.lock/);
+  const nowhere = ghIssueGateway("craigoley", "remudero", { exec: () => "[]", destination: () => ({ outcome: "unfiled", reason: "route unreadable" }) });
+  assert.throws(() => seams(nowhere).closeServePolicyPages!("done"), /route unreadable/, "an unknown destination is not an empty one");
 });
 
 test("W1-T17725 a read model that agrees again closes its page", async () => {
