@@ -396,7 +396,7 @@ async function passRecordedOnGitHub(prUrl: string, headSha: string, reviewInputD
   try {
     return await read({ prUrl, headSha, reviewInputDigest, reviewState: "success" }) !== undefined;
   } catch (error) {
-    console.error(`rmd review: the posted pass's record was not read: ${String((error as Error)?.message ?? error)}`);
+    console.error(`rmd review: the posted pass's record was not read: ${JSON.stringify(String((error as Error)?.message ?? error))}`);
     return false;
   }
 }
@@ -4571,8 +4571,7 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
   };
   let body = view.body ?? "";
   const reportBody = body;
-  const reviewBeganMs = Date.now();
-  const runId = `review-PR${view.number}-${reviewBeganMs}`;
+  const runId = `review-PR${view.number}-${Date.now()}`;
   // W1-T15030: while this command runs, its run is live in this process, so its claim is never read as orphaned.
   exit.release?.();
   exit.release = holdReviewRunLive(runId);
@@ -5129,7 +5128,8 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
         reviewEngineRevision: REVIEW_ENGINE_REVISION,
         fetchLifecycle: () => fetchPrLifecycleAsync(view.url),
         standDownOnMovedHead: true,
-        keepPassPosted: { sinceMs: reviewBeganMs, trusted: () => passRecordedOnGitHub(view.url, view.headRefOid, inputDigest, deps.readReviewEvidenceRecord) },
+        // The command's own start: a pass that arrives while the first GitHub read waits its turn is a fresh one.
+        keepPassPosted: { sinceMs: commandStartedAt, trusted: () => passRecordedOnGitHub(view.url, view.headRefOid, inputDigest, deps.readReviewEvidenceRecord) },
         fetchStatus: checkedStatus === undefined ? undefined : () => checkedStatus.combined,
       });
       claimPosted = claim?.posted === true;

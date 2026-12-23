@@ -7,6 +7,7 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { reviewCommand, type ReviewCommandDeps, type ReviewCommandHost } from "#src/cli/commands/review.js";
 import type { Config } from "#src/lib/config.js";
 import { postReviewPending, reviewInputDigest } from "#src/lib/review.js";
@@ -32,14 +33,18 @@ const host = {
 type Read = NonNullable<ReviewCommandDeps["readReviewEvidenceRecord"]>;
 
 /** One `rmd review` whose claim finds `status` on the head. The status is made when the claim reads it, after the review began. */
-async function review(t: TestContext, status: () => { state: string; created_at: string }, read: (expected: Parameters<Read>[0]) => unknown) {
+async function review(t: TestContext, status: () => { state: string; created_at: string }, read: (expected: Parameters<Read>[0]) => unknown,
+  duringFirstRead: () => Promise<void> = async () => {}) {
   const root = ownedFixtureDir(t, "w17997-pass-kept").dir;
   mkdirSync(join(root, "state"), { recursive: true });
   const posts: string[] = [];
   const asked: Array<Parameters<Read>[0]> = [];
   let reviews = 0;
   const code = await reviewCommand(host, "codex/t17997", ["--repo", "craigoley/remudero"], {
-    fetchView: () => ({ headRefOid: HEAD, headRefName: "codex/t17997", number: PR_NUMBER, url: PR_URL, body: BODY }),
+    fetchView: async () => {
+      await duringFirstRead();
+      return { headRefOid: HEAD, headRefName: "codex/t17997", number: PR_NUMBER, url: PR_URL, body: BODY };
+    },
     fetchHead: () => {},
     loadConfig: () => ({ root, installRoot: REPO_ROOT, claudeBin: "/bin/true" }) as Config,
     postReviewPending: (opts) => postReviewPending({ ...opts, fetchLifecycle: () => ({ merged: false, closed: false }),
@@ -69,6 +74,14 @@ test("W1-T17997: a trusted pass posted after a review began is kept, and that re
   assert.deepEqual(run.asked, [{ prUrl: PR_URL, headSha: HEAD, reviewInputDigest: reviewInputDigest(HEAD, BODY), reviewState: "success" }],
     "trust is asked for this exact head and input");
   assert.match(String(run.rows.find((row) => row.step === "review.stood_down")?.reason), /^another reviewer posted a pass for this exact head and input at /);
+
+  // The first GitHub read can wait for minutes. A pass that lands during that wait also came after the review began.
+  let postedAt = "";
+  const waited = await review(t, () => ({ state: "success", created_at: postedAt }), trustedPass, async () => {
+    postedAt = secondsFromNow(0);
+    await delay(1_100); // GitHub's times are whole seconds, so the read ends in a later second than the pass
+  });
+  assert.deepEqual([waited.posts, waited.reviews, waited.code], [[], 0, 2], "a pass posted during the first read is kept");
 });
 
 test("W1-T17997: invariant:only-a-trusted-fresh-pass-is-kept — an untrusted or unreadable pass, a pass from before the review began, and a failure are all reviewed", async (t) => {
