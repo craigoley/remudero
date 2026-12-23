@@ -18,7 +18,7 @@ import { productionDispatchBreakJudge, productionFixProgressJudge } from "../../
 import { ghExec, ghJsonAsync, ghTextAsync, githubInstallationBudget, takeGithubBudgetThrottles } from "../../lib/github-transport.js";
 import type { InstallationBudgetThreadInput } from "../../lib/github-installation-budget.js";
 import { daemonInstallationRegistry, startProcessInstallationBudget } from "../../lib/installation-budget-start.js";
-import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { parseInstanceRegistry } from "../../lib/instance-registry.js";
 import { isTestRunner } from "../../lib/live-write-guard.js";
@@ -238,8 +238,12 @@ export interface ApprovalJobRunner {
 }
 
 /** Moves the supervisor's quiet-mode marker (deploy/entrypoint-supervise.sh) to the start of the tick that found nothing:
- *  that tick read every older input, so the daemon's own earlier writes cannot wake it. Whole seconds, as the shell writes it. */
-export function recordIdleBoundary(stateDir: string, readSinceMs: number): void {
+ *  that tick read every older input, so the daemon's own earlier writes cannot wake it. Whole seconds, as the shell writes it.
+ *  `wakeAtMs` is when something parked for the clock comes due; the probe wakes the daemon then. */
+export function recordIdleBoundary(stateDir: string, readSinceMs: number, wakeAtMs?: number): void {
+  const wakePath = join(stateDir, "idle-starved.wake-at");
+  if (wakeAtMs === undefined) rmSync(wakePath, { force: true });
+  else writeFileSync(wakePath, `${Math.ceil(wakeAtMs / 1000)}\n`);
   const atS = Math.floor(readSinceMs / 1000), path = join(stateDir, "idle-starved.marker");
   writeFileSync(path, `${fixedClock(atS * 1000).iso()}\n`);
   utimesSync(path, atS, atS);
@@ -3077,7 +3081,8 @@ export async function daemonCommand(
         lastStepBeforeBlock: () => lastReadPlaneStep,
         idleStarvedSupervised: process.env.RMD_IDLE_STARVED_SUPERVISED === "1" && !target.isSelf && !flagValue(rest, "--plan"),
         approvalJobsWaiting: () => approvalJobsWaiting(dirname(ledgerPath)),
-        recordIdleBoundary: (readSinceMs) => recordIdleBoundary(dirname(ledgerPath), readSinceMs),
+        recordIdleBoundary: (readSinceMs, wakeAtMs) => recordIdleBoundary(dirname(ledgerPath), readSinceMs, wakeAtMs),
+        independentFailureRetryAtMs: (id) => lastProj?.get(id)?.independentFailureRetryAtMs,
         confirmedOpenPrCount: boardOpenPrCount.readConfirmed,
         openPrTitles: () => (lastOpenRows ?? []).map((pr) => `#${pr.number} ${pr.title ?? "(title unread)"}`),
         onPlanReload: (fresh) => {

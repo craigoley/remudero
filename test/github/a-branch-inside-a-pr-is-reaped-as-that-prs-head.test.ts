@@ -1,14 +1,18 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { DECLARED_BRANCH_GUARDS } from "#src/lib/branch-reaper.js";
+import { DECLARED_BRANCH_GUARDS, readAutomaticBranchReapState, removeLeftoverPullSetsSteps, writeAutomaticBranchReapState } from "#src/lib/branch-reaper.js";
+import { runStepsSync } from "#src/lib/git-push.js";
 import { hostWorktreeGit } from "#src/lib/worktree-git.js";
 import { GIT_REPO_FIXTURE_IDENTITY, gitRepo } from "#test/helpers/git-repo.js";
 // The shared run-task seam: the reach ratchet admits no new direct importer of src/run-task.ts.
 import { reapBranchesCommand, reapBranchesCommandAsync } from "#test/helpers/run-task-test.js";
 
+const KEPT = "refs/rmd-branch-reap/pulls";
+const reapRefs = (repo: ReturnType<typeof fixture>) =>
+  repo.git(repo.checkout, ["for-each-ref", "--format=%(refname) %(objectname)", "refs/rmd-branch-reap"]).split("\n").filter(Boolean);
 const claimedTask = "W1-T999999";
 const claimedBranch = `run-${claimedTask}-1700000000000`;
 
@@ -54,7 +58,9 @@ function run(
     reopened?: boolean;
     movedOpen?: boolean;
     movedMerged?: boolean;
-    fail?: "shallow" | "fetch" | "list" | "walk" | "metadata" | "open" | "cleanup" | "claims";
+    fail?: "shallow" | "fetch" | "list" | "walk" | "metadata" | "open" | "leftovers" | "claims";
+    leftoverPullSets?: Record<string, number>;
+    nowMs?: number;
   } = {},
 ) {
   const calls: string[][] = [];
@@ -85,16 +91,21 @@ function run(
       return args.includes("-E") ? DECLARED_BRANCH_GUARDS.map((name) => `src/reaper.ts:1:${name}`).join("\n") : "";
     }
     if (opts.fail === "shallow" && args.includes("--is-shallow-repository")) return "true";
-    if (failList && args[0] === "for-each-ref" && args.at(-1)?.startsWith("refs/rmd-branch-reap/")) {
+    if (failList && args[0] === "for-each-ref" && args.at(-1) === KEPT) {
       failList = false;
       throw new Error("temporary refs unavailable");
     }
     if ((opts.fail === "fetch" && args[0] === "fetch") ||
         (opts.fail === "walk" && args[0] === "rev-list") ||
-        (opts.fail === "cleanup" && args[0] === "update-ref")) throw new Error("git read unavailable");
+        (opts.fail === "leftovers" && args[0] === "update-ref")) throw new Error("git read unavailable");
     return hostWorktreeGit(repo.checkout, args, { input });
   };
+  let leftovers: Record<string, number> | undefined;
   reapBranchesCommand(["--prune"], {
+    ...(opts.leftoverPullSets && {
+      leftoverPullSets: opts.leftoverPullSets, onLeftoverPullSetsUpdate: (next: Record<string, number>) => { leftovers = next; },
+    }),
+    ...(opts.nowMs !== undefined && { clock: { now: () => opts.nowMs! } }),
     root: repo.checkout, ownerRepo: { owner: "test", repo: "reaper" }, ledgerPath: repo.ledgerPath,
     loadPlan: () => { throw new Error("this fixture has no plan"); },
     quiet: true, exec,
@@ -102,8 +113,9 @@ function run(
   const rows = readFileSync(repo.ledgerPath, "utf8").trim().split("\n").map((line) => JSON.parse(line));
   return {
     calls,
-    dryRun: rows.find((row) => row.step === "branch_reap.dry_run"),
-    prune: rows.find((row) => row.step === "branch_reap.pruned"),
+    leftovers,
+    dryRun: rows.findLast((row) => row.step === "branch_reap.dry_run"),
+    prune: rows.findLast((row) => row.step === "branch_reap.pruned"),
   };
 }
 
@@ -116,7 +128,7 @@ test("W1-T14462 criterion 1: a contained tip inherits merged or closed PR eviden
   assert.ok(result.prune.deleted_branches.includes("merged-alias"));
   assert.ok(result.prune.deleted_branches.includes("closed-alias"));
   assert.ok(result.calls.some((call) => call.includes(`--force-with-lease=refs/heads/merged-alias:${repo.branches["merged-alias"]}`)));
-  assert.equal(repo.git(repo.checkout, ["for-each-ref", "refs/rmd-branch-reap"]), "");
+  assert.deepEqual(reapRefs(repo), [`${KEPT}/101 ${repo.mergedHead}`, `${KEPT}/102 ${repo.closedHead}`, `${KEPT}/103 ${repo.open}`]);
 });
 
 test("W1-T14462 criterion 2: open containment, guards, recent tips and live claims win", (t) => {
@@ -191,14 +203,101 @@ for (const fail of ["shallow", "fetch", "list", "walk", "metadata", "open", "cla
     const repo = fixture(t);
     const result = run(repo, { fail });
     assert.ok(!result.calls.some(([, verb]) => verb === "push"));
-    assert.equal(repo.git(repo.checkout, ["for-each-ref", "refs/rmd-branch-reap"]), "");
+    assert.ok(reapRefs(repo).every((ref) => ref.startsWith(`${KEPT}/`)), "a failed run leaves no set of its own");
   });
 }
 
-test("cleanup failure does not make a complete containment read uncertain", (t) => {
-  const result = run(fixture(t), { fail: "cleanup" });
+const DAY = 24 * 60 * 60 * 1000;
+const OLD_SET = "0f0e0d0c-1111-4222-8333-444455556666";
+const YOUNG_SET = "aaaabbbb-1111-4222-8333-444455556666";
+/** A set as the reaper wrote it before W1-T18002: every head, under the uuid of its run. */
+function leave(repo: ReturnType<typeof fixture>, id: string) {
+  repo.git(repo.checkout, ["fetch", "--quiet", "--refmap=", "origin", `refs/pull/*/head:refs/rmd-branch-reap/${id}/*`]);
+}
+
+test("W1-T18002 criterion 1: a run downloads only the pull request heads that the last run did not have", (t) => {
+  const repo = fixture(t);
+  run(repo);
+  const { name, email } = GIT_REPO_FIXTURE_IDENTITY;
+  const added = repo.git(repo.origin, ["-c", `user.name=${name}`, "-c", `user.email=${email}`,
+    "commit-tree", `${repo.branches.main}^{tree}`, "-p", repo.open, "-m", "one new head"]);
+  repo.git(repo.origin, ["update-ref", "refs/pull/104/head", added]);
+  const objects = () => new Set(repo.git(repo.checkout, ["cat-file", "--batch-all-objects", "--batch-check=%(objectname)"]).split("\n"));
+  const before = objects();
+  const trace = join(repo.checkout, "packet.trace");
+  const saved = process.env.GIT_TRACE_PACKET;
+  process.env.GIT_TRACE_PACKET = trace;
+  try {
+    run(repo);
+  } finally {
+    if (saved === undefined) delete process.env.GIT_TRACE_PACKET;
+    else process.env.GIT_TRACE_PACKET = saved;
+  }
+  assert.deepEqual([...objects()].filter((sha) => !before.has(sha)), [added]);
+  const said = readFileSync(trace, "utf8");
+  assert.deepEqual([...new Set([...said.matchAll(/fetch> want ([0-9a-f]+)/g)].map(([, sha]) => sha))], [added]);
+  assert.match(said, new RegExp(`fetch> have ${repo.open}`), "the kept refs tell the origin what this checkout has");
+  assert.equal(reapRefs(repo).length, 4);
+});
+
+test("W1-T18002 criterion 2: a set that a stopped run left is removed once its wait is over, and the row counts it", (t) => {
+  const repo = fixture(t);
+  leave(repo, OLD_SET);
+  leave(repo, YOUNG_SET);
+  const nowMs = Date.now();
+  const result = run(repo, { nowMs, leftoverPullSets: { [OLD_SET]: nowMs - DAY, [YOUNG_SET]: nowMs - DAY + 1 } });
+  assert.deepEqual(result.leftovers, { [YOUNG_SET]: nowMs - DAY + 1 });
+  assert.deepEqual([...new Set(reapRefs(repo).map((ref) => ref.split("/")[2]))].sort(), [YOUNG_SET, "pulls"].sort());
+  assert.equal(result.dryRun.leftover_pull_sets_removed, 1);
+  assert.equal(result.dryRun.leftover_pull_refs_removed, 3);
+  assert.equal(result.dryRun.leftover_pull_sets_waiting, 1);
+});
+
+test("W1-T18002 criterion 3: invariant:a-live-set-is-never-removed — a set seen for the first time waits, whatever its run is doing", (t) => {
+  const repo = fixture(t);
+  leave(repo, OLD_SET);
+  const nowMs = Date.now();
+  const first = run(repo, { nowMs, leftoverPullSets: {} });
+  assert.deepEqual(first.leftovers, { [OLD_SET]: nowMs });
+  assert.equal(first.dryRun.leftover_pull_sets_removed, 0);
+  assert.equal(reapRefs(repo).filter((ref) => ref.includes(OLD_SET)).length, 3);
+  // The command line keeps nothing between runs, so it can prove no wait and removes no set.
+  const manual = run(repo, { nowMs: nowMs + 10 * DAY });
+  assert.equal("leftover_pull_sets_removed" in manual.dryRun, false);
+  assert.equal(reapRefs(repo).filter((ref) => ref.includes(OLD_SET)).length, 3);
+});
+
+test("W1-T18002: no set is removed before the kept copy exists, since the next fetch would download every head again", (t) => {
+  const repo = fixture(t);
+  leave(repo, OLD_SET);
+  const result = run(repo, { fail: "fetch", leftoverPullSets: { [OLD_SET]: 0 } });
+  assert.deepEqual(result.leftovers, { [OLD_SET]: 0 });
+  assert.equal(reapRefs(repo).length, 3);
+});
+
+test("W1-T18002: a removal that fails keeps the set for the next run and leaves the containment verdict standing", (t) => {
+  const repo = fixture(t);
+  leave(repo, OLD_SET);
+  const result = run(repo, { fail: "leftovers", leftoverPullSets: { [OLD_SET]: 0 } });
+  assert.deepEqual(result.leftovers, { [OLD_SET]: 0 });
+  assert.equal(result.dryRun.leftover_pull_sets_removed, 0);
   assert.equal(result.dryRun.reasons["merged-alias"], "merged_via_pr");
   assert.ok(result.prune.deleted_branches.includes("merged-alias"));
+});
+
+test("W1-T18002: a listing that fails removes nothing and forgets no wait", () => {
+  const said: string[] = [];
+  const answer = runStepsSync(removeLeftoverPullSetsSteps(() => { throw new Error("no refs today"); }, { [OLD_SET]: 7 }, DAY * 9, (why) => said.push(why)));
+  assert.deepEqual(answer, { firstSeen: { [OLD_SET]: 7 }, removedSets: 0, removedRefs: 0 });
+  assert.match(said.join(), /could not be listed .*no refs today/);
+});
+
+test("W1-T18002: the wait survives a restart, and a damaged state file only starts it again", (t) => {
+  const file = join(fixture(t).checkout, "state.json");
+  writeAutomaticBranchReapState(file, { lastRunAtMs: 1, leftoverPullSets: { [OLD_SET]: 5 } });
+  assert.deepEqual(readAutomaticBranchReapState(file).leftoverPullSets, { [OLD_SET]: 5 });
+  writeFileSync(file, JSON.stringify({ lastRunAtMs: 1, leftoverPullSets: { [OLD_SET]: "soon" } }));
+  assert.deepEqual(readAutomaticBranchReapState(file).leftoverPullSets, {});
 });
 
 test("the sync and async Git defaults refuse an empty remote before consulting GitHub", async (t) => {

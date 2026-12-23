@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { daemonDrainedQueueDeps } from "#src/cli/commands/daemon.js";
 import { fixedClock } from "#src/lib/clock.js";
-import { runDaemon, type DaemonDeps, type DaemonOpts } from "#src/lib/daemon.js";
+import { PARK_MIN_WAIT_MS, runDaemon, type DaemonDeps, type DaemonOpts } from "#src/lib/daemon.js";
 import { appendLedger } from "#src/lib/ledger.js";
 import { ratifyCliGateway } from "#src/lib/panel-graph.js";
 import { loadPlan } from "#src/lib/plan.js";
@@ -200,7 +200,7 @@ test("W1-T15897: a finished run re-arms only after a merged task or a steer, and
   assert.equal((await planner(open)).outcome, "started");
   assert.deepEqual([(await planner(open)).reason, (await planner(open)).hold], ["awaits_merged_task_or_steer", false]);
   const early = await planner(more);
-  assert.deepEqual([early.reason, early.hold], ["idle_window", true], "the daemon stays up until the window passes");
+  assert.deepEqual([early.reason, early.hold, early.dueAtMs], ["idle_window", true, nowMs + DRAINED_QUEUE_IDLE_WINDOW_MS], "only the clock holds it");
   nowMs += DRAINED_QUEUE_IDLE_WINDOW_MS;
   const held = await planner({ ...more, admissionHold: () => "governor:cost" });
   assert.deepEqual([held.outcome, held.reason, held.hold], ["refused", "governor:cost", true]);
@@ -321,6 +321,21 @@ test("W1-T15897: a restarted daemon does not repeat the row it last ledgered", a
   assert.equal(rows(), 1, "the same refusal is not written again after a restart");
   await drain(f.root, { ...f.wire({ operatorUserIds: () => [] }), ...ledger });
   assert.equal(rows(), 2, "a different answer is written");
+});
+
+test("W1-T18036: a daemon parks for a plan run that only the clock holds, and stays up for a live one", async (t) => {
+  const f = fixture(t);
+  const nowMs = hostIndependentDaemonDeps().now().getTime();
+  const report = { instance: "i", route: "plan-expand" as const, outcome: "refused" as const, reason: "idle_window", hold: true };
+  const park = async (dueAtMs?: number) => {
+    const wakes: Array<number | undefined> = [];
+    const { summary } = await drain(f.root, { idleStarvedSupervised: true, recordIdleBoundary: (_since, wakeAtMs) => { wakes.push(wakeAtMs); },
+      drainedQueuePlan: async () => ({ ...report, ...(dueAtMs !== undefined ? { dueAtMs } : {}) }) }, 3);
+    return [summary.stopReason, wakes];
+  };
+  assert.deepEqual(await park(), ["stopped", []]);
+  assert.deepEqual(await park(nowMs + PARK_MIN_WAIT_MS / 2), ["stopped", []], "a boot costs more than so short a wait");
+  assert.deepEqual(await park(nowMs + 2 * PARK_MIN_WAIT_MS), ["idle_starved", [nowMs + 2 * PARK_MIN_WAIT_MS]]);
 });
 
 test("W1-T15897: an unknown PR board, a held fleet or a failing planner starts nothing", async (t) => {
