@@ -876,7 +876,11 @@ function medianPerUnit(reviews: readonly CompletedReview[]): number | undefined 
 /** Fold the reviewer outcome window already present in the sweep's ledger read. Successes, failures
  *  and timeouts count the settlement window; latency compares the median of the last
  *  {@link REVIEW_LATENCY_RECENT_SAMPLES} completions with the median of the OTHER completions in a
- *  window {@link REVIEW_LATENCY_BASELINE_WINDOWS} times longer. */
+ *  window {@link REVIEW_LATENCY_BASELINE_WINDOWS} times longer.
+ *
+ *  The time a review only waited for a CPU place or a test slot (`proof_wait_ms`) is no part of its latency. That line has
+ *  its own admission, and starting fewer reviews makes no proof in it faster. MEASURED 2026-12-23: Console's width went
+ *  4 -> 2 -> 1 for ten minutes over such waits while five green pull requests stood in line. */
 export function summarizeReviewSettlements(
   lines: ReadonlyArray<Record<string, unknown>>,
   nowMs: number,
@@ -886,6 +890,7 @@ export function summarizeReviewSettlements(
   const baselineCutoff = nowMs - windowMs * REVIEW_LATENCY_BASELINE_WINDOWS;
   const attempts = new Map<string, number>();
   const unitsBySha = new Map<string, number>();
+  const proofWaitBySha = new Map<string, number>();
   const cpuPhases: number[] = [];
   /** W1-T11150 — attempts not yet settled, by head: `sweep.post_review.attempt` is the one start mark
    *  production writes for hosted and in-process reviews alike. A `reuse` review runs no setup or
@@ -909,6 +914,7 @@ export function summarizeReviewSettlements(
     } else if (line.step === "review.posted") {
       const units = reviewSizeUnits(line);
       if (units !== undefined && typeof line.head_sha === "string") unitsBySha.set(line.head_sha, units);
+      if (typeof line.head_sha === "string") proofWaitBySha.set(line.head_sha, typeof line.proof_wait_ms === "number" ? Math.max(0, line.proof_wait_ms) : 0);
       // W1-T11150: setup-plus-proofs, when the row carries both phases; otherwise the wall time from
       // this head's attempt row to this row, which production always writes.
       const started = typeof line.head_sha === "string" ? startedByHead.get(line.head_sha) : undefined;
@@ -924,7 +930,8 @@ export function summarizeReviewSettlements(
       const startedAt = attempts.get(key);
       if (startedAt !== undefined && tsMs >= startedAt) {
         const units = typeof line.head_sha === "string" ? unitsBySha.get(line.head_sha) : undefined;
-        completed.push({ latencyMs: tsMs - startedAt, tsMs, ...(units !== undefined ? { units } : {}) });
+        const proofWaitMs = typeof line.head_sha === "string" ? proofWaitBySha.get(line.head_sha) ?? 0 : 0;
+        completed.push({ latencyMs: Math.max(0, tsMs - startedAt - proofWaitMs), tsMs, ...(units !== undefined ? { units } : {}) });
       }
       attempts.delete(key);
     } else if (line.step === "sweep.post_review.failed") {

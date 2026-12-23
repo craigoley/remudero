@@ -1,10 +1,13 @@
 /**
- * W1-T17961 — THE REAL MISS RATE OF THE SHORT REFRESH RUN.
+ * W1-T17961, W1-T18396 — THE REAL MISS RATE OF THE SHORT RUN, AND THE SWITCH BACK TO FULL RUNS.
  *
- * ci.yml runs only the tests a pull request's change reaches when the head is a clean merge of main into a green head
- * (scripts/refresh-short-run.mjs). Each such run uploads the list of test files it ran. When main's own CI later fails a
- * file that a merged pull request's short run left out, this pass writes one row naming both, so the cost of the short
- * run is a measured number and not the selector's estimate. It changes no verdict and files nothing.
+ * ci.yml runs only the tests a pull request's change reaches (scripts/refresh-short-run.mjs). Each such run uploads the
+ * list of test files it ran. When main's own CI later fails a file that a merged pull request's short run left out, this
+ * pass writes one row naming both, so the cost of the short run is a measured number and not the selector's estimate.
+ *
+ * When that happens more often than main ever went red while every pull request ran every test ({@link SWITCH_BOUNDS}),
+ * it creates {@link AFFECTED_TESTS_OFF_REF} and raises one notice. CI reads the ref and runs every test again until a
+ * person deletes it. It changes no verdict on any pull request.
  *
  * A row is a CANDIDATE, not a verdict on the pull request: main's red run covers every merge since its last green run,
  * and the failure may be a flake or another change's. `suspects` says how many short-run merges shared the interval.
@@ -13,6 +16,7 @@ import { join } from "node:path";
 
 import { systemClock } from "./clock.js";
 import { readFileIfExists, writeAtomic } from "./fs-race-safe.js";
+import type { Escalation } from "./escalate.js";
 import type { GardenerDeps } from "./gardener.js";
 import { ghJsonAsync } from "./github-transport.js";
 import { mutationVerdictArtifactZipRestArgs, readMutationVerdictZip, zipTextMembers } from "./mutation-verdict-pull.js";
@@ -24,6 +28,17 @@ export const REFRESH_SHORT_RUN_REPORT_STEP = "refresh_short_run.scorecard";
 export const REFRESH_SHORT_RUN_STATE_FILE = "refresh-short-run-misses.json";
 /** The artifact's own retention in ci.yml, and one week more for a merge that comes late. */
 const KEEP_MS = 21 * 24 * 60 * 60 * 1000;
+const DAY_MS = 24 * 60 * 60 * 1000;
+export const REFRESH_SHORT_RUN_SWITCH_STEP = "refresh_short_run.switched_to_full";
+/** While this ref exists, scripts/refresh-short-run.mjs decides every run full. */
+export const AFFECTED_TESTS_OFF_REF = "refs/rmd-switch/affected-tests-off";
+/**
+ * The most times main went red inside such a window from 2026-11-26 to 2026-12-23, when every pull request still ran
+ * every test (2,240 runs of main, 19 red spells). Flaky tests and pull requests that only break each other cause that
+ * many without any skipped test, so only more than that is evidence against the short run. A BACKSTOP: it fires only
+ * after the test selection itself has already missed.
+ */
+export const SWITCH_BOUNDS = [{ days: 3, worst: 7 }, { days: 7, worst: 10 }] as const;
 
 export interface RefreshShortRun {
   pr: number;
@@ -43,6 +58,10 @@ interface RefreshShortRunState {
   judged: Record<string, number>;
   /** Misses already written: a main that stays red fails the same file again in its next run. */
   written: Record<string, number>;
+  /** Red spells of main that hold a miss: main's last green run before the spell, and when the spell began. */
+  spells: Record<string, number>;
+  /** When this pass last switched short runs off. Only spells after it count towards the next time. */
+  switchedAtMs?: number;
 }
 
 /** The gardeners' own seam, plus what one GitHub repository's reads need. */
@@ -53,6 +72,8 @@ export type RefreshShortRunInput = Pick<GardenerDeps, "stateDir" | "log" | "cloc
   mainFailures: SelectorShadowMainFailures;
   readJson?: (args: string[]) => Promise<unknown>;
   readZip?: (args: string[]) => Buffer;
+  /** Raises the one notice that short runs are off. */
+  escalate: (escalation: Escalation) => Promise<string>;
 };
 
 export interface RefreshShortRunReport {
@@ -80,10 +101,35 @@ export function parseRefreshShortRunRecord(text: string): (Pick<RefreshShortRun,
 function readState(path: string): RefreshShortRunState {
   const raw = readFileIfExists(path);
   const parsed = raw === undefined ? {} : JSON.parse(raw) as Partial<RefreshShortRunState>;
-  return { runs: parsed.runs ?? {}, unreadable: parsed.unreadable ?? {}, judged: parsed.judged ?? {}, written: parsed.written ?? {} };
+  return { runs: parsed.runs ?? {}, unreadable: parsed.unreadable ?? {}, judged: parsed.judged ?? {}, written: parsed.written ?? {},
+    spells: parsed.spells ?? {}, ...(parsed.switchedAtMs === undefined ? {} : { switchedAtMs: parsed.switchedAtMs }) };
 }
 
 interface MainRun { id: number; sha: string; createdAtMs: number }
+
+/** The first window that holds more red spells with a miss than main's worst one did before short runs. */
+export function exceededSwitchBound(spells: readonly number[], now: number): { days: number; worst: number; count: number } | undefined {
+  return SWITCH_BOUNDS.map((bound) => ({ ...bound, count: spells.filter((at) => at <= now && now - at <= bound.days * DAY_MS).length }))
+    .find((bound) => bound.count > bound.worst);
+}
+
+function switchNotice(repo: string, bound: { days: number; worst: number; count: number }): Escalation {
+  return {
+    class: "MANUAL",
+    taskId: "affected-tests-switch",
+    summary: "pull requests run every test again, because skipped tests broke main too often",
+    detail: `Main went red ${bound.count} times in ${bound.days} days on a test that a merged pull request had skipped. ` +
+      `The most it ever went red in ${bound.days} days while every pull request ran every test is ${bound.worst}. ` +
+      `Every pull request in ${repo} now runs the whole suite. The \`${REFRESH_SHORT_RUN_MISS_STEP}\` ledger rows name each test and pull request.`,
+    options: [
+      { label: "keep-full-runs", detail: "Do nothing. Full runs stay until the switch is removed." },
+      { label: "short-runs-again", detail: `Once the selection finds those tests, delete the switch: gh api -X DELETE repos/${repo}/git/${AFFECTED_TESTS_OFF_REF}` },
+    ],
+    recommendation: "keep-full-runs",
+    consequence: "Nothing is blocked. Pull requests take about twice as long to test.",
+    headDedup: "independent",
+  };
+}
 
 /** One pass: read new short-run records, learn which merged, and match every new red run of main against them. */
 export async function runRefreshShortRunMisses(deps: RefreshShortRunInput): Promise<RefreshShortRunReport> {
@@ -93,21 +139,27 @@ export async function runRefreshShortRunMisses(deps: RefreshShortRunInput): Prom
   const base = `repos/${deps.owner}/${deps.repo}`;
   const path = join(deps.stateDir, REFRESH_SHORT_RUN_STATE_FILE);
   const state = readState(path);
-  for (const kept of [state.unreadable, state.judged, state.written]) {
+  for (const kept of [state.unreadable, state.judged, state.written, state.spells]) {
     for (const [key, at] of Object.entries(kept)) if (now - at > KEEP_MS) delete kept[key];
   }
   for (const [key, run] of Object.entries(state.runs)) if (now - run.seenAtMs > KEEP_MS) delete state.runs[key];
 
-  const listed = await readJson(["api", `${base}/actions/artifacts?name=${REFRESH_SHORT_RUN_ARTIFACT}&per_page=100`,
-    "--jq", "[.artifacts[] | select(.expired | not) | .id]"]);
-  if (!Array.isArray(listed) || !listed.every((id) => Number.isInteger(id))) throw new Error("refresh short run: GitHub returned no artifact list");
+  // Newest first, so the first page without a new record ends the read. A busy day makes more than one page.
+  const listed: number[] = [];
+  for (let page = 1; ; page++) {
+    const ids = await readJson(["api", `${base}/actions/artifacts?name=${REFRESH_SHORT_RUN_ARTIFACT}&per_page=100&page=${page}`,
+      "--jq", "[.artifacts[] | select(.expired | not) | .id]"]);
+    if (!Array.isArray(ids) || !ids.every((id) => Number.isInteger(id))) throw new Error("refresh short run: GitHub returned no artifact list");
+    const fresh = (ids as number[]).filter((id) => state.runs[String(id)] === undefined && state.unreadable[String(id)] === undefined && !listed.includes(id));
+    listed.push(...fresh);
+    if (fresh.length === 0) break;
+  }
   const readRecord = (id: number | string) => {
     const text = zipTextMembers(readZip(mutationVerdictArtifactZipRestArgs(deps.owner, deps.repo, Number(id))), (name) => name === "record.json")[0]?.text;
     return text === undefined ? undefined : parseRefreshShortRunRecord(text);
   };
-  for (const id of listed as number[]) {
+  for (const id of listed) {
     const key = String(id);
-    if (state.runs[key] !== undefined || state.unreadable[key] !== undefined) continue;
     const record = readRecord(id);
     if (record === undefined) {
       state.unreadable[key] = now;
@@ -148,6 +200,7 @@ export async function runRefreshShortRunMisses(deps: RefreshShortRunInput): Prom
           if (again === undefined) throw new Error(`refresh short run: artifact ${artifactId} no longer holds its record`);
           const ran = new Set(again.ran);
           for (const file of failed.filter((name) => !ran.has(name))) {
+            state.spells[String(since)] ??= run.createdAtMs;
             const key = `${suspect.pr}:${suspect.headSha}:${file}`;
             if (state.written[key] !== undefined) continue;
             state.written[key] = now;
@@ -160,6 +213,25 @@ export async function runRefreshShortRunMisses(deps: RefreshShortRunInput): Prom
       redRuns++;
       state.judged[String(run.id)] = now;
     }
+  }
+  const bound = exceededSwitchBound(Object.values(state.spells).filter((at) => at > (state.switchedAtMs ?? 0)), now);
+  if (bound !== undefined) {
+    // The state is written last: a failed create or notice is tried again, on a ref that then already exists.
+    const matching = `${base}/git/matching-refs/${AFFECTED_TESTS_OFF_REF.slice("refs/".length)}`;
+    const readSwitch = async (): Promise<boolean> => {
+      const refs = await readJson(["api", matching, "--jq", "[.[].ref]"]);
+      if (!Array.isArray(refs)) throw new Error("refresh short run: GitHub returned no answer about the switch");
+      return refs.includes(AFFECTED_TESTS_OFF_REF);
+    };
+    if (!(await readSwitch())) {
+      const tip = await readJson(["api", `${base}/git/ref/heads/main`, "--jq", "{sha: .object.sha}"]) as { sha?: unknown } | null;
+      if (typeof tip?.sha !== "string") throw new Error("refresh short run: main's commit is unreadable");
+      await readJson(["api", "--method", "POST", `${base}/git/refs`, "-f", `ref=${AFFECTED_TESTS_OFF_REF}`, "-f", `sha=${tip.sha}`]);
+      if (!(await readSwitch())) throw new Error("refresh short run: the switch was created but cannot be read back");
+    }
+    const issueUrl = await deps.escalate(switchNotice(`${deps.owner}/${deps.repo}`, bound));
+    state.switchedAtMs = now;
+    deps.log(REFRESH_SHORT_RUN_SWITCH_STEP, { ref: AFFECTED_TESTS_OFF_REF, spells: bound.count, days: bound.days, worst_before: bound.worst, issue_url: issueUrl });
   }
   writeAtomic(path, `${JSON.stringify(state)}\n`);
   const report: RefreshShortRunReport = { short_runs: Object.keys(state.runs).length, merged: merged.length, main_red_runs: redRuns, misses };

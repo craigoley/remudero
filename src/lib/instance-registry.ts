@@ -375,3 +375,9 @@ export function registryEscalationRepository(registryText: string, ownerRepo: st
   return isOwnerName(declared) ? { outcome: "named", repository: declared }
     : { outcome: "unresolved", reason: "invalid_escalation_repository" };
 }
+
+/** W1-T18390 — true when a live instance files its alerts in `ownerRepo`: the fleet's shared private repository, whose own row names none. */
+export function registrySharesRepository(registryText: string, ownerRepo: string): boolean {
+  return scanInstances(registryText).some((row) => row.fields.get("retired") !== "true"
+    && row.fields.get("escalation_repository")?.toLowerCase() === ownerRepo.toLowerCase());
+}
