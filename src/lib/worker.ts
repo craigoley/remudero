@@ -118,6 +118,7 @@ import {
 import { routeModelTrial, type ModelTrial, type ModelTrialAssignment } from "./model-trial.js";
 import { loadDefaultPolicy } from "./policy.js";
 import { assertLiveSpawnAllowed } from "./spawn-guard.js";
+import { noteReviewLaneChild } from "./review-lane-children.js";
 import { validateWorkerSettings, validateWorkerSettingsFile } from "./settings.js";
 import { resolveWorkerPolicyPaths } from "./worker-policy-paths.js";
 import { assertInstanceRegistryWorkerEnvironment, captureInstanceRegistryRuntimeFile, InstanceRegistryRuntimeError, runtimeInstanceRegistryPrivateFile } from "./instance-registry-selection.js";
@@ -2509,6 +2510,7 @@ function reservationBoundContainment(
     spawn: (opts, onStderr, onSpawnError) => {
       const spawned = spawn(opts, onStderr, onSpawnError);
       memory.bindRoot(spawned.pid);
+      noteReviewLaneChild(spawned.pid, spawned.process);
       return spawned;
     },
   };
