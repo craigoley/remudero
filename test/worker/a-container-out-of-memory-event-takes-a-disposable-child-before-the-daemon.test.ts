@@ -8,12 +8,11 @@ import { test, type TestContext } from "node:test";
 import { pathToFileURL } from "node:url";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 import { childHeapPolicyArgs } from "#src/lib/daemon-memory-policy.js";
-import { GARDEN_CHILD_NICENESS } from "#src/lib/garden-registry.js";
 import type { LearnedReservation } from "#src/lib/host-memory-learning.js";
 import { INSTALLATION_SHARE_DIVISOR_ENV, runChildInstallationEnv } from "#src/lib/installation-budget-start.js";
 import { harnessTypecheck } from "#src/lib/merge-probe.js";
 import {
-  RUN_CHILD_PRIORITY_DEGRADED_STEP, RUN_CHILD_ENTRY, RUN_CHILD_STDERR_FILE,
+  RUN_CHILD_NICENESS, RUN_CHILD_PRIORITY_DEGRADED_STEP, RUN_CHILD_ENTRY, RUN_CHILD_STDERR_FILE,
   rankChildForOutOfMemory, spawnRunChild, type OutOfMemoryPriorityPorts,
 } from "#src/lib/run-child.js";
 import { DEFAULT_SWEEP_POLICY } from "#src/lib/sweep.js";
@@ -274,7 +273,7 @@ test("W1-T13982 criterion 4: launch arguments, environment, niceness, reservatio
   assert.equal(call.options.cwd, fx.engine);
   assert.equal(typeof call.options.stderrFd, "number");
   assert.equal(readFileSync(join(fx.launch.dir, RUN_CHILD_STDERR_FILE), "utf8"), "");
-  assert.deepEqual(fx.priorities, [[PID, GARDEN_CHILD_NICENESS]]);
+  assert.deepEqual(fx.priorities, [[PID, RUN_CHILD_NICENESS]]);
   assert.deepEqual(fx.bound, [PID]);
   assert.deepEqual(lowPriorityCommand("node", ["--test"], () => true), {
     file: "/usr/bin/ionice", args: ["-c", "2", "-n", "7", "/usr/bin/nice", "-n", String(TEST_RUN_NICENESS), "node", "--test"], priority: "nice+ionice",

@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { clockFromMillisFn, systemClock, type Clock } from "./clock.js";
 import { filingDatesFromPlanHistory, openDependentFanout } from "./dispatch-value.js";
 import type { Escalation } from "./escalate.js";
+import { stagedTaskFiles, type TaskFileInput } from "./feedback-landing.js";
 import { GENERIC_EXIT_CODE, RmdError } from "./errors.js";
 import { writeAtomic } from "./fs-race-safe.js";
 import {
@@ -19,9 +20,13 @@ import type { CapabilityLadder, Mount } from "./mounts.js";
 import { OPENWEIGHT_CONTEXT_WINDOWS, OPENWEIGHT_MAX_COMPLETION_TOKENS, openWeightEffectiveWindow, selectOpenWeightModel } from "./worker-provider.js";
 import { readLedgerUnionRecordsSync } from "./ledger-union.js";
 import { reparkStaleRuling } from "./machine-filing.js";
-import { backlogCitedSteps, backlogLandingGuard } from "./backlog-gardener.js";
+import { BACKLOG_OPS_REPO, backlogCitedSteps, backlogLandingGuard } from "./backlog-gardener.js";
 import { streakRefusal } from "./non-worker-verdict.js";
-import { planInventory, planShards, type PlanInventory } from "./plan-gardener.js";
+import { planDestinationRepository } from "./plan-destination.js";
+import {
+  planInventory, planShards, productionPlanGardenOps,
+  type PlanGardenOps, type PlanInventory, type PlanOpsCatalog, type PlanOpsRead, type ProductionPlanGardenOpsOptions,
+} from "./plan-gardener.js";
 import { escapeGrepLiteral } from "./plan-pr-emitter.js";
 import { loadCreditStore } from "./status.js";
 import { hostWorktreeGitAsync } from "./worktree-git.js";
@@ -198,6 +203,10 @@ export interface QueueJudgeSources {
   /** Task id → filing time (ms), from first-parent plan history. */
   filingDates: () => ReadonlyMap<string, number> | Promise<ReadonlyMap<string, number>>;
   history: (sinceIso: string) => readonly MainCommit[];
+  /** W1-T17743: the ops repository's own merges, which an ops landing's PR number is looked up in; undefined with none read. */
+  opsHistory?: (sinceIso: string) => Promise<OpsMergeHistory | undefined>;
+  /** W1-T17743: record paths whose edit already waits for a landing or rides an open one: not ranked again until it settles. */
+  opsStaged?: () => ReadonlySet<string>;
   /** Distinct tasks filed, merged, retired or re-prioritized since a ranking: a read of the checkout's files, never a spawn. */
   churn: (since: ChurnSince | undefined) => number;
   /** How many tasks the merge-credit store holds, the merged half of the churn count. */
@@ -506,18 +515,24 @@ export function checkMoves(moves: readonly JudgeMove[], packs: ReadonlyMap<strin
 interface PrSample { url: string; openMs: number; shards: number }
 const prNumber = (url: string): number | undefined => { const n = /\/pull\/(\d+)/.exec(url)?.[1]; return n === undefined ? undefined : Number(n); };
 
+/** The merges of one repository beside the public one, by its `<owner>/<name>`. */
+export interface OpsMergeHistory { repository: string; commits: ReadonlyArray<Pick<MainCommit, "at" | "subject">> }
+
 export interface PrMeasure { prs: number; openToMergeMs: number | undefined; minutesPerShard: number | undefined }
 
 /** Open-to-merge and review cost per shard for merged PRs: the minutes from open to the first PASS `review.posted`, per shard. */
-export function measurePrs(samples: readonly PrSample[], rows: readonly Row[], history: readonly MainCommit[]): PrMeasure {
-  const merge = new Map<number, number>();
-  for (const c of history) { const n = /\(#(\d+)\)$/.exec(c.subject)?.[1]; if (n) merge.set(Number(n), Date.parse(c.at)); }
+export function measurePrs(samples: readonly PrSample[], rows: readonly Row[], history: readonly MainCommit[], ops?: OpsMergeHistory): PrMeasure {
+  const mergesOf = (commits: OpsMergeHistory["commits"]): Map<number, number> =>
+    new Map(commits.flatMap((c) => { const n = /\(#(\d+)\)$/.exec(c.subject)?.[1]; return n ? [[Number(n), Date.parse(c.at)] as const] : []; }));
+  const merge = mergesOf(history), opsMerge = mergesOf(ops?.commits ?? []);
   const passes = rows.filter((r) => r.step === "review.posted" && r.state === "success" && typeof r.pr_url === "string" && Number.isFinite(tsMs(r)));
   const toMerge: number[] = [], perShard: number[] = [];
   let prs = 0;
   for (const s of samples) {
     const n = prNumber(s.url);
-    const mergedAt = n === undefined ? undefined : merge.get(n);
+    const mergedAt = n === undefined ? undefined
+      // A PR number names a merge only in its own repository.
+      : ops !== undefined && s.url.includes(`/${ops.repository}/pull/`) ? opsMerge.get(n) : merge.get(n);
     if (mergedAt === undefined || s.shards < 1) continue;
     prs++;
     toMerge.push(Math.max(0, mergedAt - s.openMs));
@@ -720,9 +735,9 @@ export function fsChurn(repoRoot: string, stateDir: string, since: ChurnSince | 
   return changed + (since.credited === undefined ? 0 : Math.max(0, creditedCount(stateDir) - since.credited));
 }
 
-/** Task id → filing time from main's first-parent plan history, the way dispatch dates a task. */
-export async function gitFilingDates(repoRoot: string): Promise<Map<string, number>> {
-  const out = await hostWorktreeGitAsync(repoRoot, ["log", "--first-parent", "--reverse", "--format=filing:%ct", "--no-renames", "-p", "--unified=0", "HEAD", "--", "plan"], { maxBuffer: 1 << 27 });
+/** Task id → filing time from first-parent plan history (`ref`'s), the way dispatch dates a task. */
+export async function gitFilingDates(repoRoot: string, ref = "HEAD"): Promise<Map<string, number>> {
+  const out = await hostWorktreeGitAsync(repoRoot, ["log", "--first-parent", "--reverse", "--format=filing:%ct", "--no-renames", "-p", "--unified=0", ref, "--", "plan"], { maxBuffer: 1 << 27 });
   return filingDatesFromPlanHistory(out);
 }
 
@@ -733,10 +748,16 @@ const packLine = (p: EvidencePack): string => JSON.stringify({
   allowed_outcomes: { unblocks_tasks: p.dependents, ends_incidents: p.incidents, unsticks_prs: p.prs },
 });
 
-/** The packs one prompt can hold: those left out last pass first, then lowest priority number, stopping at the first that would pass the bound. */
-function fitJudgePrompt(packs: readonly EvidencePack[], records: readonly ClassRecordReport[], bound: BoundReport, maxChars: number, carried: ReadonlySet<string> = new Set()): { prompt: string; kept: EvidencePack[]; leftOut: EvidencePack[] } {
+/** Moves one answer may hold: an answer cut off at the reply limit is unreadable and ranks nothing, so each gets ample room. */
+const MAX_MOVES_ASKED = Math.floor(OPENWEIGHT_MAX_COMPLETION_TOKENS / 400);
+
+/** The packs one prompt can hold: those left out last pass first and longest-waiting first, then lowest priority number, stopping at the first that would pass the bound. */
+export function fitJudgePrompt(packs: readonly EvidencePack[], records: readonly ClassRecordReport[], bound: BoundReport, maxChars: number, carried: ReadonlySet<string> = new Set()): { prompt: string; kept: EvidencePack[]; leftOut: EvidencePack[] } {
   const rank = (p: EvidencePack): number => p.priority ?? Number.POSITIVE_INFINITY;
-  const byPriority = [...packs].sort((a, b) => Number(carried.has(b.id)) - Number(carried.has(a.id)) || rank(a) - rank(b));
+  // The recorded order is the waiting order. Sorting those by priority again would leave the same lowest ones out every pass.
+  const waiting = new Map([...carried].map((id, i) => [id, i]));
+  const turn = (p: EvidencePack): number => waiting.get(p.id) ?? waiting.size;
+  const byPriority = [...packs].sort((a, b) => turn(a) - turn(b) || rank(a) - rank(b));
   let chars = judgePrompt([], records, bound).length, n = 0;
   for (; n < byPriority.length; n++) {
     const next = chars + 1 + packLine(byPriority[n]!).length;
@@ -755,7 +776,7 @@ export function judgePrompt(packs: readonly EvidencePack[], records: readonly Cl
     "",
     `THE OPERATOR'S RULE, verbatim: ${COST_OF_DELAY_RULE}.`,
     "",
-    "Propose at most one move per listed task, and only where measured evidence shows the current priority misjudges what waiting costs. Cite at least one exact `facts[].ref` from that task. Skip tasks without citable evidence.",
+    `Propose at most ${MAX_MOVES_ASKED} moves, the ones where waiting costs most, at most one per listed task, and only where measured evidence shows the current priority misjudges what waiting costs. Cite at least one exact \`facts[].ref\` from that task. Skip tasks without citable evidence.`,
     "A priority an operator pinned (`pinned: true`) is never moved to a larger number: you may propose it and the operator is asked. You may raise it (a smaller number) like any task.",
     "Priority values are plain decimals in [0, 99] with at most two decimal places. A task held by something other than its rank (`held` in its facts) will not dispatch whatever its priority.",
     "",
@@ -792,6 +813,34 @@ export interface QueueJudgeInventory {
   signature: string;
 }
 
+/** Whether the queue turned over its last ranked head by what that ranking predicted; a first pass is due at once. */
+function rankingDue(sources: QueueJudgeSources): boolean {
+  const ranking = readRanking(sources.stateDir);
+  return ranking === undefined || sources.churn({ atMs: Date.parse(ranking.at), credited: ranking.credited }) >= ranking.threshold;
+}
+
+const PACKS_PER_TURN = 10;
+
+/**
+ * W1-T17743: the ops records this pass may rank, task → its record path. Only this repository's, as the backlog gardener
+ * reads them. An id the public plan also holds stays the public record's. A machine-authored record is left out: its risk
+ * ruling pins the priority, so a re-rank would have to rewrite its ruling and `verify:` too. A record whose edit is
+ * already on its way to ops main is left out until that landing settles.
+ */
+function rankableOpsRecords(plan: PlanInventory, staged: ReadonlySet<string>): Map<Task, string> {
+  const ops = plan.ops;
+  const out = new Map<Task, string>();
+  if (ops === undefined) return out;
+  const opsTasks = new Set(ops.tasks);
+  const publicIds = new Set(plan.all.filter((t) => !opsTasks.has(t)).map((t) => t.id));
+  for (const task of ops.tasks) {
+    const rel = ops.shards.get(task.id);
+    if (rel === undefined || staged.has(rel) || publicIds.has(task.id) || task.repo !== BACKLOG_OPS_REPO || task.author_class === "machine") continue;
+    out.set(task, rel);
+  }
+  return out;
+}
+
 const emptyInventory = (skipped: NonNullable<QueueJudgeInventory["skipped"]>, open: number): QueueJudgeInventory =>
   ({ skipped, open, asked: false, moves: [], deferred: [], shadowed: [], escalated: [], refused: [], scored: [], records: [], signature: skipped });
 
@@ -821,8 +870,7 @@ export async function queueJudgeInventory(sources: QueueJudgeSources, deps: Pick
   const plan = sources.plan();
   if (plan.open.length === 0) return emptyInventory("empty-queue", 0);
   const now = sources.clock.date();
-  const ranking = readRanking(sources.stateDir);
-  if (ranking !== undefined && sources.churn({ atMs: Date.parse(ranking.at), credited: ranking.credited }) < ranking.threshold) return emptyInventory("not-due", plan.open.length);
+  if (!rankingDue(sources)) return emptyInventory("not-due", plan.open.length);
 
   const since = clockFromMillisFn(() => now.getTime() - EVIDENCE_WINDOW_MS).iso();
   const own = sources.ledger(OWN_STEPS);
@@ -852,7 +900,7 @@ export async function queueJudgeInventory(sources: QueueJudgeSources, deps: Pick
   const records = classRecords(sources.stateDir, outcomes);
 
   // 2. Measure pace and size from its own record, with the backlog gardener's PRs as the prior until it has one.
-  const ownMeasure = measurePrs(ownPrSamples(predictions), recent, history);
+  const ownMeasure = measurePrs(ownPrSamples(predictions), recent, history, await sources.opsHistory?.(since));
   const backlogMeasure = measurePrs(backlogPrSamples(recent), recent, history);
   const bound = boundFrom(ownMeasure, backlogMeasure, measuredStartsPerHour(recent, now.getTime()));
 
@@ -861,12 +909,17 @@ export async function queueJudgeInventory(sources: QueueJudgeSources, deps: Pick
   const escalations = openEscalations(recent);
   const medianWaitMs = measuredMedianWaitMs(recent, filed);
   const packs = new Map<string, EvidencePack>();
+  const opsRecords = rankableOpsRecords(plan, sources.opsStaged?.() ?? new Set());
+  const opsTasks = new Set(plan.ops?.tasks ?? []);
+  let read = 0;
   for (const task of [...plan.open].sort((a, b) => a.id.localeCompare(b.id))) {
-    const rel = plan.shards.get(task.id);
+    const rel = opsTasks.has(task) ? opsRecords.get(task) : plan.shards.get(task.id);
     if (!rel) continue;
     // The machine-filing judge prices an unjudged machine task when it rules; ranking it first races that write.
     if (task.author_class === "machine" && task.risk_ruling === undefined) continue;
-    const text = sources.readShard(rel);
+    // The ops catalog holds over a thousand queued records, and each pack scans the evidence rows: the loop gets its turn between.
+    if (++read % PACKS_PER_TURN === 0) await new Promise<void>((resolve) => setImmediate(resolve));
+    const text = opsRecords.has(task) ? plan.ops!.sources.get(rel)! : sources.readShard(rel);
     if (readShardPriority(text).unreadable) continue;
     packs.set(task.id, buildEvidencePack(task, text, plan.all, openIds, fanout, { rows: recent, now, medianWaitMs, filed, incidents, escalations, openPrs, inFlight }));
   }
@@ -972,41 +1025,105 @@ export function isQueueJudgeNoop(shard: ShardPriority, action: Pick<QueueJudgeAc
   return shard.value === action.to && shard.marker === action.to && shard.markerEvidence === action.signature;
 }
 
+/**
+ * One record's text with the action's priority line and the judge's marker beneath `status: queued`; undefined when the
+ * record is no longer the one the inventory read. `noop` hears an edit that would only restamp the day.
+ */
+function queueJudgeEdit(text: string, action: QueueJudgeAction, now: Date, noop: () => void): string | undefined {
+  const day = now.toISOString().slice(0, 10);
+  const shard = readShardPriority(text);
+  if (!/^ {2}status: queued[ \t]*$/m.test(text) || /^ {2}retirement:/m.test(text) || shard.unreadable) return undefined;
+  // The shard moved since the inventory read it: that edit is authoritative, so nothing is written over it.
+  if ((shard.value ?? null) !== action.from) return undefined;
+  // W1-T13987: main already holds this priority under this exact marker, so the only change would be the day stamp:
+  // the pass's proof passes at base and the filing is a no-op. A changed priority or new evidence still files.
+  if (isQueueJudgeNoop(shard, action)) {
+    noop();
+    return undefined;
+  }
+  const reason = oneLine(action.reason);
+  const comment = shard.operatorPin ? `${oneLine(shard.comment ?? "")} | queue-judge-${day}: ${reason}` : `queue-judge-${day}: ${reason}`;
+  const priorityLine = `  priority: ${action.to}  # ${comment}`;
+  let next = text.replace(/^ {2}# queue judge: .*\r?\n?/gm, "");
+  next = shard.value === undefined ? next.replace(/^ {2}status: queued[ \t]*$/m, () => `${priorityLine}\n  status: queued`) : next.replace(PRIORITY_LINE, () => priorityLine);
+  return next.replace(/^ {2}status: queued[ \t]*$/m, (line) => `${line}\n${markerLine(action)}`);
+}
+
+const markerLine = (a: Pick<QueueJudgeAction, "to" | "signature">): string => `  # queue judge: priority=${a.to} evidence=${a.signature}`;
+
 /** Rewrite each action's shard: priority with its reason, the marker beneath `status: queued`, and the machine re-park. */
 export function applyQueueJudgeActions(
   root: string, shards: ReadonlyMap<string, string>, actions: readonly QueueJudgeAction[], now: Date, read: (path: string) => string, write: (path: string, text: string) => void,
   noop?: (action: QueueJudgeAction, rel: string) => void,
 ): string[] {
   const paths: string[] = [];
-  const day = now.toISOString().slice(0, 10);
   for (const action of actions) {
     const rel = shards.get(action.target);
     if (!rel) continue;
     const path = join(root, rel);
     const text = read(path);
-    const shard = readShardPriority(text);
-    if (!/^ {2}status: queued[ \t]*$/m.test(text) || /^ {2}retirement:/m.test(text) || shard.unreadable) continue;
-    // The shard moved since the inventory read it: that edit is authoritative, so nothing is written over it.
-    if ((shard.value ?? null) !== action.from) continue;
-    // W1-T13987: main already holds this priority under this exact marker, so the only change would be the day stamp:
-    // the pass's proof passes at base and the filing is a no-op. A changed priority or new evidence still files.
-    if (isQueueJudgeNoop(shard, action)) {
-      noop?.(action, rel);
-      continue;
-    }
-    const reason = oneLine(action.reason);
-    const comment = shard.operatorPin ? `${oneLine(shard.comment ?? "")} | queue-judge-${day}: ${reason}` : `queue-judge-${day}: ${reason}`;
-    const priorityLine = `  priority: ${action.to}  # ${comment}`;
-    let next = text.replace(/^ {2}# queue judge: .*\r?\n?/gm, "").replace(/^ {2}# backlog gardener: (?:band=|placed=).*\r?\n?/gm, "");
-    next = shard.value === undefined ? next.replace(/^ {2}status: queued[ \t]*$/m, () => `${priorityLine}\n  status: queued`) : next.replace(PRIORITY_LINE, () => priorityLine);
-    next = next.replace(/^ {2}status: queued[ \t]*$/m, () => `  status: queued\n  # queue judge: priority=${action.to} evidence=${action.signature}`);
+    const edited = queueJudgeEdit(text, action, now, () => noop?.(action, rel));
+    if (edited === undefined) continue;
     // `priority` sits inside a judged machine record's `risk_ruling` pin; the machine-filing judge re-rules it.
-    next = reparkStaleRuling(next, rel);
+    const next = reparkStaleRuling(edited.replace(/^ {2}# backlog gardener: (?:band=|placed=).*\r?\n?/gm, ""), rel);
     if (next === text) continue;
     write(path, next);
     paths.push(rel);
   }
   return paths.sort();
+}
+
+const landedClaim = (a: QueueJudgeAction): string => `${a.target} carries the judged priority`;
+const landedProof = (a: QueueJudgeAction, rel: string, now: Date): string =>
+  `grep: ^  priority: ${escapeGrepLiteral(String(a.to))}  # .*queue-judge-${now.toISOString().slice(0, 10)}: in ${rel}`;
+
+/**
+ * W1-T17743: the ops plan landing's inputs for the ops records among `actions`, each edited on the bytes the catalog read
+ * at its pin. Only the priority line and the judge's own marker line change: another gardener's marker stays, and no
+ * ruling is re-parked.
+ */
+export function queueJudgeOpsLandingInputs(
+  ops: PlanOpsCatalog, actions: readonly QueueJudgeAction[], now: Date, noop: (action: QueueJudgeAction, rel: string) => void = () => {},
+): Array<{ action: QueueJudgeAction; input: TaskFileInput }> {
+  return actions.flatMap((action) => {
+    const rel = ops.shards.get(action.target);
+    const text = rel === undefined ? undefined : ops.sources.get(rel);
+    if (rel === undefined || text === undefined) return [];
+    const content = queueJudgeEdit(text, action, now, () => noop(action, rel));
+    return content === undefined ? [] : [{ action, input: { relPath: rel, content, claim: landedClaim(action), proof: landedProof(action, rel, now) } }];
+  });
+}
+
+// ── ops predictions ──────────────────────────────────────────────────────────────────────────────────────────────
+
+/** An ops edit handed to the landing whose prediction is not ledgered yet: the landing's PR may open in a later call. */
+interface UnlandedPrediction { path: string; marker: string; row: Record<string, unknown> }
+
+const unlandedPath = (stateDir: string): string => join(stateDir, "queue-judge-ops-landing.json");
+const readUnlanded = (stateDir: string): UnlandedPrediction[] =>
+  existsSync(unlandedPath(stateDir)) ? JSON.parse(readFileSync(unlandedPath(stateDir), "utf8")) as UnlandedPrediction[] : [];
+const writeUnlanded = (stateDir: string, rows: readonly UnlandedPrediction[]): void => void writeAtomic(unlandedPath(stateDir), JSON.stringify(rows, null, 2) + "\n");
+
+/**
+ * W1-T17743: ledger the prediction of each ops edit once its landing PR is known. The ops landing is one shared PR that
+ * is sealed while open, so an edit can wait there for hours. An edit that left the queue unseen is judged by `ops`, the
+ * catalog as now read: a record carrying the edit's marker landed (its PR is unknown), any other was refused, and a
+ * refused edit made no prediction (`plan.ops_landing` names its reason).
+ */
+function settleOpsPredictions(stateDir: string, staged: ReturnType<typeof stagedTaskFiles>, log: GardenerDeps["log"], ops?: PlanOpsCatalog): void {
+  const waiting = readUnlanded(stateDir);
+  if (waiting.length === 0) return;
+  const rest = waiting.filter((w) => {
+    const queued = staged.find((f) => f.relPath === w.path);
+    if (queued?.prUrl !== undefined) {
+      log(QUEUE_JUDGE_PREDICTION_STEP, { ...w.row, pr_url: queued.prUrl });
+      return false;
+    }
+    if (queued !== undefined || ops === undefined) return true;
+    if (ops.sources.get(w.path)?.includes(w.marker)) log(QUEUE_JUDGE_PREDICTION_STEP, w.row);
+    return false;
+  });
+  writeUnlanded(stateDir, rest);
 }
 
 const fmt = (n: number | null): string => (n === null ? "none" : String(n));
@@ -1016,13 +1133,17 @@ export function buildQueueJudgeSources(
   deps: GardenerDeps,
   overrides: Partial<QueueJudgeSources> = {},
   observeLedgerRead?: (stats: GardenLedgerReadStats) => void,
+  opsRead: PlanOpsRead = { outcome: "off" },
 ): QueueJudgeSources {
+  // The checkout an ops read answered from: its history dates the ops records and holds their landings' merges.
+  const named = opsRead.outcome === "ok" ? planDestinationRepository(deps.stateDir) : undefined;
+  const ops = opsRead.outcome === "ok" && named?.outcome === "named" ? { pin: opsRead.pin, dir: named.checkoutDir, repository: `${named.owner}/${named.repo}` } : undefined;
   const clock = overrides.clock ?? deps.clock ?? systemClock;
   const sources: QueueJudgeSources = {
     repoRoot: deps.repoRoot,
     stateDir: deps.stateDir,
     clock,
-    plan: () => planInventory(deps.repoRoot, deps.stateDir),
+    plan: () => planInventory(deps.repoRoot, deps.stateDir, opsRead),
     readShard: (rel) => readFileSync(join(deps.repoRoot, rel), "utf8"),
     ledger: (steps, sinceIso) => {
       // The pass's three queries share one digest per rotation; each still applies its own window.
@@ -1045,8 +1166,11 @@ export function buildQueueJudgeSources(
       return Object.values(read.store);
     },
     openPrNumbers: () => { throw new Error("the queue judge's open-PR read is not wired"); },
-    filingDates: () => gitFilingDates(deps.repoRoot),
+    // A record moved from the public plan keeps its first filing date.
+    filingDates: async () => new Map([...(ops ? await gitFilingDates(ops.dir, ops.pin) : []), ...await gitFilingDates(deps.repoRoot)]),
     history: (since) => readMainHistory(deps.repoRoot, since),
+    opsHistory: async (since) => ops && { repository: ops.repository, commits: (await hostWorktreeGitAsync(ops.dir,
+      ["log", "--first-parent", ops.pin, `--since=${since}`, "--format=%cI%x09%s"], { maxBuffer: 1 << 27 })).split("\n").map((l) => ({ at: l.split("\t")[0]!, subject: l.slice(l.indexOf("\t") + 1) })) },
     churn: (since) => fsChurn(deps.repoRoot, deps.stateDir, since),
     credited: () => creditedCount(deps.stateDir),
     judgeText: () => Promise.reject(new Error("the queue judge's spawn is not wired")),
@@ -1064,17 +1188,30 @@ export function buildQueueJudgeSources(
   return sources;
 }
 
+/** W1-T17743: the plan gardener's ops catalog read and ops plan landing (W1-T14642), and that landing's queue. */
+export type QueueJudgeOps = Pick<PlanGardenOps, "read" | "land"> & { staged?: () => ReturnType<typeof stagedTaskFiles> };
+
+/**
+ * W1-T17743: with `opsSeam`, a due pass reads the ops catalog once and ranks its records of this repository beside the
+ * public ones; an ops re-rank lands through the seam, never in the public PR. While the catalog cannot be read, the pass
+ * ranks nothing at all: a ranking of the public remainder would record the queue as judged.
+ */
 export function queueJudgeGardenSpec(
   deps: GardenerDeps,
   overrides: Partial<QueueJudgeSources> = {},
+  opsSeam?: QueueJudgeOps,
 ): GardenSpec<QueueJudgeClass, QueueJudgeInventory, QueueJudgeAction, GardenCheckout> {
   let ledgerRead: GardenLedgerReadStats | undefined;
-  const sources = buildQueueJudgeSources(deps, overrides, stats => {
+  // The ops catalog the pass's own inventory read: an ops edit is made on those bytes, so apply reads them from here.
+  let readOps: PlanOpsCatalog | undefined;
+  const staged = (): ReturnType<typeof stagedTaskFiles> => opsSeam?.staged?.() ?? [];
+  const observe = (stats: GardenLedgerReadStats): void => {
     ledgerRead = {
       ledger_bytes_read: (ledgerRead?.ledger_bytes_read ?? 0) + stats.ledger_bytes_read,
       ledger_rotations_parsed: (ledgerRead?.ledger_rotations_parsed ?? 0) + stats.ledger_rotations_parsed,
     };
-  });
+  };
+  const sources = buildQueueJudgeSources(deps, overrides, observe);
   const clock = sources.clock;
   return {
     name: QUEUE_JUDGE_NAME,
@@ -1089,9 +1226,21 @@ export function queueJudgeGardenSpec(
       return changed >= ranking.threshold ? `due:${changed}` : `quiet:${ranking.at}`;
     },
     inventory: () => { throw new Error("the queue judge asks its judge asynchronously: drive it with runGardenAsync"); },
-    inventoryAsync: () => {
+    inventoryAsync: async () => {
       ledgerRead = undefined;
-      return queueJudgeInventory(sources, deps);
+      readOps = undefined;
+      // A pass that is not due asks nothing, so it does not read the ops catalog either.
+      if (!opsSeam || !rankingDue(sources)) return queueJudgeInventory(sources, deps);
+      const opsRead = await opsSeam.read();
+      if (opsRead.outcome === "unavailable") {
+        deps.log(UNAVAILABLE_STEP, { reason: `the ops catalog could not be read (${opsRead.reason}); nothing is ranked` });
+        throw new QueueJudgeUnavailableError(`the ops catalog could not be read (${opsRead.reason})`);
+      }
+      if (opsRead.outcome === "ok") {
+        readOps = opsRead;
+        settleOpsPredictions(deps.stateDir, staged(), deps.log, opsRead);
+      }
+      return queueJudgeInventory(buildQueueJudgeSources(deps, { opsStaged: () => new Set(staged().map((f) => f.relPath)), ...overrides }, observe, opsRead), deps);
     },
     fingerprint: (i) => `${i.signature}:${i.moves.length}`,
     unfinished: (i) => i.moves.length > 0,
@@ -1109,13 +1258,22 @@ export function queueJudgeGardenSpec(
     apply: (ws, plan, scorecard) => {
       const shards = planShards(ws.root);
       const now = clock.date();
-      const paths = applyQueueJudgeActions(ws.root, shards, plan.actions, now, (p) => readFileSync(p, "utf8"), (p, t) => writeAtomic(p, t),
-        (a, rel) => deps.log(QUEUE_JUDGE_NOOP_STEP, { task_id: a.target, shard: rel, priority: a.to, evidence_signature: a.signature, reason: "origin/main's shard already carries this priority and its exact marker" }));
-      if (paths.length === 0) return undefined;
-      const day = now.toISOString().slice(0, 10);
+      const noop = (a: QueueJudgeAction, rel: string): void =>
+        deps.log(QUEUE_JUDGE_NOOP_STEP, { task_id: a.target, shard: rel, priority: a.to, evidence_signature: a.signature, reason: "origin/main's shard already carries this priority and its exact marker" });
+      const paths = applyQueueJudgeActions(ws.root, shards, plan.actions, now, (p) => readFileSync(p, "utf8"), (p, t) => writeAtomic(p, t), noop);
       const landed = plan.actions.filter((a) => paths.includes(shards.get(a.target) ?? ""));
       // The predictions are ledgered once the PR has a URL, and the pass lands through `ws.land`, so name them there.
       const bound = scorecard.bound as BoundReport;
+      // An ops record is not in this checkout: its edit lands through the ops plan landing, beside the public PR.
+      const opsEdits = opsSeam && readOps ? queueJudgeOpsLandingInputs(readOps, plan.actions.filter((a) => !shards.has(a.target)), now, noop) : [];
+      if (opsEdits.length > 0) {
+        // Written before the landing starts, so a restart during it loses no prediction.
+        const edited = new Set(opsEdits.map((e) => e.input.relPath));
+        writeUnlanded(deps.stateDir, [...readUnlanded(deps.stateDir).filter((w) => !edited.has(w.path)),
+          ...opsEdits.map(({ action, input }) => ({ path: input.relPath, marker: markerLine(action), row: predictionRow(action, bound, undefined, false) }))]);
+        opsSeam!.land(opsEdits.map((e) => e.input), readOps!.pin);
+      }
+      if (paths.length === 0) return undefined;
       const record = (url: string | undefined): void => {
         if (url !== undefined) for (const a of landed) deps.log(QUEUE_JUDGE_PREDICTION_STEP, predictionRow(a, bound, url, false));
       };
@@ -1135,9 +1293,24 @@ export function queueJudgeGardenSpec(
           "The queue judge (W1-T9925) re-ranks these queued tasks by measured cost of delay. Close this PR to decline them.", "",
           ...landed.map((a) => `- **${a.target}**: priority ${fmt(a.from)} -> ${a.to} (${a.class}). ${oneLine(a.reason)} Evidence: ${a.evidence.join(", ")}. Expected cost of delay: ${a.expectedCostOfDelay}. Expected outcome: ${JSON.stringify(a.expectedOutcome)}. Shard: \`${shards.get(a.target)}\`.`),
           "", "## Acceptance",
-          ...landed.map((a) => `- claim: ${a.target} carries the judged priority\n  proof: grep: ^  priority: ${escapeGrepLiteral(String(a.to))}  # .*queue-judge-${day}: in ${shards.get(a.target)}`),
+          ...landed.map((a) => `- claim: ${landedClaim(a)}\n  proof: ${landedProof(a, shards.get(a.target)!, now)}`),
         ].join("\n"),
       };
     },
+  };
+}
+
+/**
+ * W1-T17743: the daemon's queue-judge pass (run-task.ts): its spec over the plan gardener's production ops seam, as the
+ * backlog pass builds its own, and the wait on the ops landings a pass started, whose predictions are ledgered then.
+ */
+export function productionQueueJudgeGarden(
+  deps: GardenerDeps, ops: ProductionPlanGardenOpsOptions, overrides: Partial<QueueJudgeSources> = {},
+): { spec: ReturnType<typeof queueJudgeGardenSpec>; settled: () => Promise<void> } {
+  const seam = productionPlanGardenOps(ops);
+  const staged = () => stagedTaskFiles(ops.stateRoot);
+  return {
+    spec: queueJudgeGardenSpec(deps, overrides, { read: seam.read, land: seam.land, staged }),
+    settled: async () => { await seam.settled(); settleOpsPredictions(deps.stateDir, staged(), deps.log); },
   };
 }
