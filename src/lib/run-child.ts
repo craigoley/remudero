@@ -842,7 +842,8 @@ export class RunChildLostError extends RmdError {
   }
 }
 
-/** W1-T10001: the outside kills a lane survives. An OOM kill or a container stop took the child, not the contract; any other loss keeps the crashed-run path. */
+/** W1-T10001: the outside kills a lane survives. An OOM kill or a container stop took the child, not the contract, so its task is offered again at once. Any other
+ * loss also ends only its lane, but its task waits first (drain.ts laneDeliveryFailure, W1-T18443). */
 export function runChildOutsideKill(err: unknown): "oom_kill" | "container_stop" | undefined {
   if (!(err instanceof RunChildLostError)) return undefined;
   return err.loss === "oom_kill" || err.loss === "container_stop" ? err.loss : undefined;
