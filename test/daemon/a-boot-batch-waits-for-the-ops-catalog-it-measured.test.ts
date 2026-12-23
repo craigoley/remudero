@@ -118,7 +118,7 @@ function oneBatch(plan: Plan, deps: Partial<DaemonDeps>) {
   return { run, projected, rows };
 }
 
-// W1-T18117: this fake clock comes before every test that starts git. A git call left running by an earlier
+// This fake clock comes before every test that starts git (W1-T18117). A git call left running by an earlier
 // test was cancelled through the fake clearTimeout, so its real 5-minute limit kept the finished file alive.
 test("W1-T14707 criterion 3: stop, pause and restart interrupt the wait before the source answers", async t => {
   const plan = mergePlanBlobs([{ label: "public", text: planText(PUBLIC_TASK, 10) }]);
@@ -365,4 +365,12 @@ test("W1-T14707 criterion 3: a post-wait PAUSE read bypasses the production host
     "the fresh remote observation replaces the stale shared host verdict");
   const lsReads = readFileSync(calls, "utf8").split("\n").filter(line => line.startsWith(`ls-remote origin ${sharedPauseRef()}`));
   assert.equal(lsReads.length, 2, "the post-wait check performs a second remote read");
+});
+
+test("W1-T18117: the finished boot-batch tests leave no timer running", async () => {
+  const timers = (): number => process.getActiveResourcesInfo().filter(kind => kind === "Timeout").length;
+  // Git calls the tests above left running end first, each cancelling its own limit; a leaked limit runs for 5 minutes.
+  const giveUpAt = Date.now() + 10_000;
+  while (timers() > 0 && Date.now() < giveUpAt) await setImmediate();
+  assert.equal(timers(), 0);
 });
