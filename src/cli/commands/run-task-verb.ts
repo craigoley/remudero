@@ -1775,6 +1775,7 @@ function buildWorkerStateSensor(helperHost: Pick<RunTaskHelperHost, "WORKER_STAT
               ...(toolSignature ? { tool_signature: toolSignature } : {}),
               ...(lastToolReason ? { tool_reason: lastToolReason } : {}),
               tool_started_at: eventAt,
+              ...(event.toolOutcome ? { tool_outcome: event.toolOutcome } : {}),
             }
           : {}),
         ...(toolEnded && activeTool
