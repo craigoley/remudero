@@ -529,13 +529,18 @@ export function dispatchRunHistory(rawLines: readonly string[], runs?: MeasuredR
   return { totalMs, samples };
 }
 
-/** W1-T8172: the median review run length, `sweep.review_started` to the next `review.posted` for the same PR (W1-T11148: whose
- *  `plan_only` matches `planOnly` when given), or undefined with no pair. Torn rows and unpaired or reversed ends contribute nothing. */
+/** W1-T8172: the median review run length (W1-T11148: of the reviews whose `plan_only` matches `planOnly` when given), or
+ *  undefined with none measured. Torn rows and unpaired or reversed ends contribute nothing. */
 export function medianReviewRunMs(rawLines: readonly string[], planOnly?: boolean): number | undefined {
   return medianOf(reviewRunLengthsMs(rawLines, planOnly));
 }
 
-/** The review run lengths {@link medianReviewRunMs} takes the median of (W1-T12231: the drain predicts from all of them). */
+/** A review process names itself after its PR and the time it started. */
+const REVIEW_RUN_ID = /^review-PR(\d+)-(\d{13})$/;
+
+/** The review run lengths {@link medianReviewRunMs} takes the median of (W1-T12231: the drain predicts from all of them).
+ *  `rawLines` hold the time since the last ledger rotation, often under half an hour, so a pair of rows survives only for a
+ *  short review. The end row therefore gives the start by its run id; `sweep.review_started` serves the rows without one. */
 function reviewRunLengthsMs(rawLines: readonly string[], planOnly?: boolean): number[] {
   const started = new Map<number, number>();
   const lengths: number[] = [];
@@ -547,9 +552,12 @@ function reviewRunLengthsMs(rawLines: readonly string[], planOnly?: boolean): nu
     if (!Number.isFinite(at)) continue;
     if (row.step === "sweep.review_started" && typeof row.pr_number === "number") started.set(row.pr_number, at);
     const pr = row.step === "review.posted" && typeof row.pr_url === "string" ? Number(/\/pull\/(\d+)$/.exec(row.pr_url)?.[1]) : NaN;
-    const startedAt = started.get(pr);
-    if (startedAt === undefined) continue;
+    if (Number.isNaN(pr)) continue;
+    const own = REVIEW_RUN_ID.exec(String(row.run_id));
+    const startedAt = own !== null && Number(own[1]) === pr ? Number(own[2]) : started.get(pr);
     started.delete(pr);
+    // A verdict posted again from an earlier review took no review time.
+    if (startedAt === undefined || row.review_reused === true) continue;
     if (at > startedAt && (planOnly === undefined || (row.plan_only === true) === planOnly)) lengths.push(at - startedAt);
   }
   return lengths;
