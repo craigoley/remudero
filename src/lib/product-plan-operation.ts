@@ -1243,6 +1243,8 @@ export interface DrainedQueueReport {
   reason: string;
   /** The process must stay up: a run is live, or one comes due without any new event to wake it. */
   hold: boolean;
+  /** Set when only the clock holds the next run: a parked daemon that wakes then loses nothing. */
+  dueAtMs?: number;
   /** The ledger's last row for this instance already says this, so a restarted daemon writes none. */
   repeat?: true;
 }
@@ -1402,7 +1404,7 @@ export function drainedQueuePlanner(options: DrainedQueuePlannerOptions): (queue
     const produced = (product?.stageEvidence ?? []).filter((entry) => entry.stage === "plan" && PRODUCED_PLAN_OUTCOMES.has(entry.outcome))
       .map((entry) => Date.parse(entry.observedAt) || 0);
     const lastPlanAt = Math.max(0, marker ? Date.parse(marker.startedAt) : 0, ...produced);
-    if (!steered && clock.now() - lastPlanAt < DRAINED_QUEUE_IDLE_WINDOW_MS) return report("refused", "idle_window", true);
+    if (!steered && clock.now() - lastPlanAt < DRAINED_QUEUE_IDLE_WINDOW_MS) return { ...report("refused", "idle_window", true), dueAtMs: lastPlanAt + DRAINED_QUEUE_IDLE_WINDOW_MS };
     // The daily retry never keeps an idle daemon up: a parked one wakes once a day for upkeep and asks then.
     if (!fresh && failures > 1 && clock.now() - lastPlanAt < DRAINED_QUEUE_FAILED_RETRY_MS) return report("refused", "plan_run_failed_again");
     const key = digest([merged, steerAt ?? null, product?.revision ?? null, ...(failures > 0 ? [failures] : [])]);

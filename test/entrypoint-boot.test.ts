@@ -1038,6 +1038,9 @@ test("W1-T17910: a GitHub event ends a parked daemon's wait at once, and a reply
     git(origin, ["add", "-A"]);
     commit(origin, "event wake fixture");
     const home = freshHome();
+    // W1-T18036: a due time from an earlier park, which this one must not wake on.
+    mkdirSync(join(home, "Remudero", "state"), { recursive: true });
+    writeFileSync(join(home, "Remudero", "state", "idle-starved.wake-at"), "1000000000\n");
     const arrives = kind === "inbox"
       ? 'printf "reply\\n" > "$state/inbox-threads.jsonl"'
       : 'printf \'{"deliveryId":"d1","event":"pull_request","action":"opened"}\' > "$state/SWEEP_WAKE_REQUESTED"';
