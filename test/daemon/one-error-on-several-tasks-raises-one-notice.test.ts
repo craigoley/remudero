@@ -48,7 +48,7 @@ async function rejectOn(ledger: LedgerFixture, tasks: string[], issues: AsyncIss
 
 test("W1-T18045: the same error on three tasks within an hour raises one escalation that names the error and the first commit it was seen on", async (t) => {
   const ledger = writeLedger([failed("PORTAL-T118", 10), failed("WRECK-T28", 0)], { scope: t, rotations: [{ at: at(20), gz: true,
-    rows: [booted("1111111111111111111111111111111111111111", 600), booted(BOOT, 120), failed("W1-T18039", 90), failed("T1", 30)] }] });
+    rows: [booted("1111111111111111111111111111111111111111", 40 * 60), booted(BOOT, 25 * 60), failed("W1-T18039", 90), failed("T1", 30)] }] });
   const { issues, created } = gateway();
   await rejectOn(ledger, ["WRECK-T28"], issues);
   assert.equal(created.length, 1);
@@ -57,8 +57,26 @@ test("W1-T18045: the same error on three tasks within an hour raises one escalat
   assert.ok(created[0]!.body.includes(BOOT), created[0]!.body);
   const [marker] = markers(ledger.path);
   assert.equal(marker?.first_head_sha, BOOT);
-  assert.equal(marker?.first_seen, at(90), "the first sighting is older than the hour, and in a rotated file");
+  assert.equal(marker?.first_seen, at(90), "the first sighting is older than the hour, its boot older than a day, and both are in a rotated file");
   assert.equal(marker?.delivered, true);
+});
+
+test("W1-T18045: a daemon that has run for days, and a fault that lasts for days, still name the first commit", async (t) => {
+  const day = 24 * 60;
+  const notice: Row = { ts: at(day + 60), run_id: "d", task_id: "DAEMON", step: SHARED_RUN_FAILURE_STEP, error_key: sharedFailureKey(REFUSAL),
+    first_seen: at(day + 90), first_head_sha: BOOT, delivered: true };
+  const cases: Record<string, { older: Row[]; firstSeen: string }> = {
+    "the daemon booted three days ago": { older: [booted(BOOT, 3 * day)], firstSeen: at(20) },
+    "the first notice is over a day old, and the daemon has restarted since": { older: [notice, booted("2".repeat(40), day + 30)], firstSeen: at(day + 90) },
+  };
+  for (const [name, { older, firstSeen }] of Object.entries(cases)) {
+    const ledger = writeLedger([failed("A-T1", 20), failed("A-T2", 10), failed("A-T3", 0)], { scope: t, rotations: [{ at: at(day), gz: true, rows: older }] });
+    const { issues, created } = gateway();
+    await rejectOn(ledger, ["A-T3"], issues);
+    assert.ok(created[0]?.body.includes(BOOT), `${name}: ${created[0]?.body}`);
+    const marker = markers(ledger.path).at(-1);
+    assert.deepEqual([marker?.first_seen, marker?.first_head_sha], [firstSeen, BOOT], name);
+  }
 });
 
 test("W1-T18045: two lanes that fail together, and a later run on the same error, raise no second notice", async (t) => {
