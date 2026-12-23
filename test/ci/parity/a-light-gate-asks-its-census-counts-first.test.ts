@@ -9,6 +9,7 @@ import {
   createPreflightStepLog, runPreflightFast,
 } from "#src/lib/ci-parity.js";
 import type { PreflightSpawn } from "#src/lib/commit-message.js";
+import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import { readPreflightStepLog } from "#src/lib/preopen-gate.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
@@ -17,7 +18,7 @@ const CENSUS = "census-precheck";
 
 /** Every fast-gate step in one real `runPreflightFast`, with each child stubbed; `failing` names the commands that fail. */
 function run(t: TestContext, light: boolean, failing: (command: string) => boolean = () => false) {
-  const dir = mkdtempSync(join(tmpdir(), "light-gate-order-"));
+  const dir = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}light-gate-order-`));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const logPath = join(dir, "steps.ndjson");
   const commands: string[] = [];
