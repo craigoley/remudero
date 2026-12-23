@@ -7200,7 +7200,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
             ...(ruleLookup === undefined ? {} : { ruleLookup }),
             ...(implementCashTools === undefined ? {} : { cashTools: implementCashTools }),
             ...cashTrialSpawn,
-            prompt: renderPreopenGatePrompt(gate.failedSteps, harnessOwnsGit),
+            prompt: renderPreopenGatePrompt(gate.failedSteps, harnessOwnsGit, gate.failedDetail),
           }),
         );
         log("implement.preopen_continued", { session_id: impl.sessionId, cost_usd: impl.costUsd, num_turns: impl.numTurns, subtype: impl.subtype, ...workerLedgerFields(impl) });
