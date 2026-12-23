@@ -583,7 +583,7 @@ function commitSealedEdits(dir: string): void {
     "commit", "--quiet", "--no-verify", "-m", "paired side attempt (sealed, never pushed)"]);
 }
 
-/** What a run's own build worker was sent: a copy of that build starts from the same words, base and tools. */
+/** What a run's own build sends a Claude worker: a copy of that build starts from the same words, base and tools. */
 export type SealedLiveWork = Pick<SpawnWorkerArgs, "prompt" | "tools" | "maxTurns" | "ruleLookup"> & { base: string };
 
 /** The production dispatcher's inputs. Every optional field defaults to the real thing. */

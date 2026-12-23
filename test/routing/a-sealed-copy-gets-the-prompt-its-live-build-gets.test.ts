@@ -20,9 +20,10 @@ import { withGhShim } from "#test/helpers/gh-shim.js";
 import { originWithClone } from "#test/helpers/git-repo.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
-import { runTask } from "#test/helpers/run-task-test.js";
+import { buildRuleHeadlinesPart, runTask } from "#test/helpers/run-task-test.js";
 
 type Row = Record<string, unknown>;
+const RULE = "Keep the fixture rule first.", RULES = `## Rules\n\n- **${RULE}** → doctrine/fixture.md\n`;
 const ID = "W1-T990031", CATALOG = "fixture/ops", NOW = Date.parse("2026-03-10T00:00:00.000Z");
 const TRIAL: ModelTrial = {
   id: "new-vs-old", capability: "balanced", pairedBuilds: true, startedOn: "2026-03-01",
@@ -78,7 +79,7 @@ async function dispatch(t: TestContext, design = "Keep the marker's exact spelli
   const { dir: root } = ownedFixtureDir(t, "sealed-copy-prompt");
   const repoDir = join(root, "repos", "remudero"), planPath = join(repoDir, "plan", "tasks.yaml"), stateDir = join(root, "state");
   mkdirSync(dirname(repoDir), { recursive: true });
-  originWithClone(repoDir, { scope: t, seed: { "plan/tasks.yaml": "[]\n", "notes.txt": "base\n" } });
+  originWithClone(repoDir, { scope: t, seed: { "plan/tasks.yaml": "[]\n", "notes.txt": "base\n", "CLAUDE.md": RULES } });
   const composed = composeSecondaryPlan(loadPlan(planPath), await privateCatalog(stateDir, RECORD(design)));
   assert.equal(composed.outcome, "ok");
   const handover = planSnapshotHandOver(writePlanSnapshot(stateDir, composed.plan.tasks).path);
@@ -90,7 +91,7 @@ async function dispatch(t: TestContext, design = "Keep the marker's exact spelli
       github: { prByRef: () => null, findMergedByTrailer: () => null, headRefName: () => undefined, prBody: () => undefined },
       containmentExec: async (token) => ({ transcript: `touch ../${token}.txt: Operation not permitted`, outsideWriteCreated: false, insideWriteCreated: true, costUsd: 0 }),
       isolationExec: async () => ({ transcript: "REPORT\naliases: 0\nfunctions: 0\nalias_names: -\nfunction_names: -", aliasCount: 0, functionCount: 0, functionNames: "-", costUsd: 0 }),
-      pairedTrialHost: "daemon", onBackgroundWork: (work) => { background.push(work); },
+      workerRuleHeadlinesEnabled: true, pairedTrialHost: "daemon", onBackgroundWork: (work) => { background.push(work); },
       trialBuilds: { trials: () => [TRIAL], availableMib: () => 1e6, log: (step, fields) => { rows.push({ step, ...fields }); },
         capacity: async () => ({ provider: "claude", readable: true, windows: [{ name: "weekly", usedPercent: 10 }] }) },
       spawn: async (args) => {
@@ -112,7 +113,12 @@ test("a sealed copy's prompt is its live build's own prompt, followed only by th
   const { live, copies, heads, rows, ledger } = await dispatch(t);
   assert.ok(live.length > 0, "setup: the live build started");
   assert.equal(copies.length, 2);
-  const asked = live[0]!.prompt;
+  // What the router sends this live build's worker: its own per-provider step, which the injected spawn stands in front of.
+  const sentTo = (provider: "claude" | "codex") => live[0]!.promptFor!({ provider, harnessOwnsGit: false });
+  const asked = sentTo("claude");
+  assert.ok(asked.includes(RULE), "a Claude worker reads the rule index in its prompt");
+  const index = buildRuleHeadlinesPart(true, "CLAUDE.md", () => RULES);
+  assert.equal(asked.replace(`\n${index}`, ""), sentTo("codex"), "a Codex worker, whose project doc carries the index, is sent the same words without it");
   for (const part of ["Keep the marker's exact spelling.", "the marker ships", "proof: grep: BUILT in notes.txt", "fixture observation"]) {
     assert.ok(asked.includes(part), `setup: the live worker is told "${part}"`);
   }

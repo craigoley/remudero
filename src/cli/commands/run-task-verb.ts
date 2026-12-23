@@ -4817,7 +4817,7 @@ export async function runTask(
       spawn: benchmarkNonDispatchSpawn("aa-prospective", rawSpawn), maxBudgetUsd: PAIRED_ATTEMPT_MAX_BUDGET_USD, clockBoundMs: workerAbandonMs }) }
     : { dispatchRefusal: PAIRED_CLI_REFUSAL }), task, lane: "implement", stateDir: join(config.root, "state"), config,
     harnessRevision: (opts.benchmarkStackEvidence ?? workerBoundaryStack).harnessRevision }));
-  // Both models of a registered trial build this task beside its live build, from the prompt that build's own worker gets.
+  // Both models of a registered trial build this task beside its live build, from the prompt that build sends a Claude worker.
   const buildTrialPair: RunTaskContext["buildTrialPair"] = (live, resumed) => detach(runTrialBuildPair({ task,
     stateDir: join(config.root, "state"), log, misses: sealedCopyMisses(task, { prompt: live.prompt, resumed }),
     capacity: () => readClaudeProviderCapacity(config), settings: () => trialBuildSettings(task, config, repoRoot, DEFAULT_SWEEP_POLICY.memoryFloorMib),
