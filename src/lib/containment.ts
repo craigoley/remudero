@@ -10,6 +10,7 @@ import { configPath, loadConfig, type Config } from "./config.js";
 import { validateWorkerSettingsFile } from "./settings.js";
 import { capStderrExcerpt, renderWorkerSettings, spawnWorker, type WorkerSelectionAssignment } from "./worker.js";
 import type { WorkerProviderId } from "./config-schema.js";
+import { updateContainmentAlert } from "./containment-alert.js";
 import { resolveInstallRoot } from "./install-root.js";
 import { appendLedger } from "./ledger.js";
 import { ledgerPathFor } from "./ledger-path.js";
@@ -1318,6 +1319,14 @@ export async function probeContainment(opts: {
     // field, both arms being false.
     ...(r.isError || !verdict.contained ? { stderr_excerpt: capStderrExcerpt(r.transcript) } : {}),
   });
+  // One incident while a read result fails. It reports only: a fault here never changes the verdict.
+  if (opts.config && opts.log) {
+    try {
+      updateContainmentAlert(opts.config, evidence, r.provider);
+    } catch (error) {
+      console.error(`could not update the containment alert: ${String(error)}`);
+    }
+  }
   // W1-T11437 criterion 3: a PROVEN-BROKEN egress verdict gets its own row, SHADOW ONLY. Gating dispatch on it
   // is a tightening that waits for the operator's explicit yes, so nothing here throws or changes `verdict`.
   if (egress.reason.startsWith("egress PROVEN-BROKEN")) {
