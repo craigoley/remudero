@@ -184,6 +184,25 @@ function validateLedgerEvidence(value: unknown, id: string): LedgerEvidenceSpec 
   };
 }
 
+/** W1-T18047: the ledger step a fix expects to see less of, and the field values that narrow it when it also carries healthy rows. */
+export interface AfterCheckSpec {
+  step: string;
+  match?: Readonly<Record<string, string | number | boolean>>;
+}
+
+function validateAfterCheck(value: unknown, id: string): AfterCheckSpec {
+  const refuse = (): never => {
+    throw new PlanError(`task ${id}: after_check takes step (one exact ledger step name) and an optional match (field: text, number or true/false)`);
+  };
+  if (value === null || typeof value !== "object" || Array.isArray(value)) refuse();
+  const { step, match, ...unknown } = value as Record<string, unknown>;
+  if (Object.keys(unknown).length > 0 || typeof step !== "string" || !LEDGER_STEP_NAME.test(step)) refuse();
+  if (match === undefined) return { step: step as string };
+  if (match === null || typeof match !== "object" || Array.isArray(match) || Object.keys(match).length === 0 ||
+    !Object.values(match).every((v) => ["string", "number", "boolean"].includes(typeof v))) refuse();
+  return { step: step as string, match: match as AfterCheckSpec["match"] };
+}
+
 /** W1-T13680: the ops gate's provenance shape for a moved record (remudero-ops scripts/ops-gate.rb, MOVED_FROM_RE):
  *  `moved_from: remudero@<40-hex public commit>`. */
 export const MOVED_FROM_VALUE = /^remudero@([0-9a-f]{40})$/;
@@ -208,6 +227,8 @@ export interface Task {
   symptom_query?: SymptomQuery;
   /** Ledger rows the daemon extracts for the worker before it starts; absent for a task that reads none. */
   ledger_evidence?: LedgerEvidenceSpec;
+  /** W1-T18047: what should happen less often after this merges; lib/after-check.ts measures it, and nothing acts on it. */
+  after_check?: AfterCheckSpec;
   /** Preserve the ci-learning rung's mined PR corpus through loading, not just its title. */
   ci_learning_prs?: number[];
   type: TaskType;
@@ -1052,6 +1073,8 @@ function parsedTasks(
       goal: typeof e.goal === "string" ? e.goal : undefined,
       symptom_query: validateSymptomQuery(e.symptom_query, id),
       ledger_evidence: validateLedgerEvidence(e.ledger_evidence, id),
+      // Absent stays absent, so a record that declares none hashes as before.
+      ...(e.after_check !== undefined ? { after_check: validateAfterCheck(e.after_check, id) } : {}),
       plan_refs: Array.isArray(e.plan_refs) ? (e.plan_refs as string[]) : undefined,
       ci_learning_prs: Array.isArray(e.ci_learning_prs)
         ? (e.ci_learning_prs as unknown[]).filter((n): n is number => typeof n === "number")

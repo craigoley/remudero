@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { TestContext } from "node:test";
 import { GH_BROKER_HEARTBEAT, ghBrokerDir } from "#src/lib/gh-read-broker-client.js";
@@ -38,6 +38,10 @@ export const WORLD = {
   handBrokerReturns: "hand-broker-returns",
   /** Whatever broker runs beats but answers nothing on its socket. */
   socketSilent: "socket-silent",
+  /** W1-T18434: a signalled job is not started again by itself: launchd's respawn throttle holds it back. */
+  respawnHeldBack: "respawn-held-back",
+  /** The running job does not end on a signal. */
+  killIgnored: "kill-ignored",
 } as const;
 
 const LAUNCHCTL_STUB = `#!/bin/bash
@@ -56,7 +60,7 @@ const LAUNCHCTL_STUB = `#!/bin/bash
 state="$STUB_STATE"
 label="\${2##*/}"
 domain="\${2:-}"
-case "\${1:-}" in print|bootout) domain="\${2%/*}" ;; esac
+case "\${1:-}" in print|bootout|kickstart) domain="\${2%/*}" ;; kill) domain="\${3%/*}" ;; esac
 going="$state/going"
 case "$domain" in gui/*) going="$state/going.gui" ;; esac
 loaded_here() { [ -f "$state/loaded" ] && grep -Fxq "$domain" "$state/loaded"; }
@@ -74,6 +78,18 @@ if [ -f "$state/${WORLD.noGuiDomain}" ]; then
     'bootstrap gui/'*) echo 'Bootstrap failed: 125: Domain does not support specified action' >&2; exit 125 ;;
   esac
 fi
+run_agent() {
+  if [ -f "$state/${WORLD.handBrokerReturns}" ]; then mv "$state/${WORLD.handBrokerReturns}" "$state/${WORLD.handBroker}"; fi
+  if [ -f "$state/${WORLD.handBroker}" ]; then
+    # A broker started by hand goes on beating while launchd's own is refused.
+    mkdir -p "$HOME/.cache/remudero/gh-broker"
+    printf '${GH_BROKER_HEARTBEAT_INTERVAL_S}\\n' > "$HOME/.cache/remudero/gh-broker/heartbeat.tmp"
+    mv -f "$HOME/.cache/remudero/gh-broker/heartbeat.tmp" "$HOME/.cache/remudero/gh-broker/heartbeat"
+  fi
+  program="$(sed -n '/<key>ProgramArguments<\\/key>/,/<\\/array>/p' "$state/agent-file" | sed -n 's/.*<string>\\(.*\\)<\\/string>.*/\\1/p' | sed -n '1p')"
+  if "$program" gh-broker serve >> "$state/agent.out" 2>&1; then : > "$state/launchd-broker"; fi
+}
+note_copies() { ls -A "$HOME/Library/Application Support/remudero/gh-read-broker" > "$state/$1" 2>/dev/null; }
 new_pid() { echo $(( $(cat "$state/pid" 2>/dev/null || echo 700) + 1 )) > "$state/pid"; }
 case "\${1:-}" in
   print-disabled)
@@ -105,6 +121,7 @@ case "\${1:-}" in
       exit 113
     fi
     if loaded_here; then
+      if [ -f "$state/held-back" ]; then printf '%s = {\\n\\tstate = spawn scheduled\\n}\\n' "$2"; exit 0; fi
       # KeepAlive: a program that exits is started again, so whoever looks later finds another pid.
       [ -f "$state/launchd-broker" ] || new_pid
       printf '%s = {\\n\\tactive count = 1\\n\\ttype = LaunchAgent\\n\\tstate = running\\n\\n\\tdomain = %s\\n\\truns = 1\\n\\tpid = %s\\n\\n\\tspawn type = daemon (3)\\n\\tresource coalition = {\\n\\t\\tstate = active\\n\\t}\\n}\\n' "$2" "$domain" "$(cat "$state/pid")"
@@ -120,7 +137,7 @@ case "\${1:-}" in
     exit 113 ;;
   bootstrap)
     nth="$(grep -c '^bootstrap ' "$state/calls")"
-    ls -A "$HOME/Library/Application Support/remudero/gh-read-broker" > "$state/copies-at-bootstrap.$nth" 2>/dev/null
+    note_copies "copies-at-bootstrap.$nth"
     # A service launchd still lists cannot be started: only a \`print\` that failed has cleared "going".
     if [ -f "$state/bootstrap-fails" ] || loaded_here || [ -f "$going" ]; then echo 'Bootstrap failed: 5: Input/output error' >&2; exit 5; fi
     case "$domain" in user/*)
@@ -130,15 +147,23 @@ case "\${1:-}" in
     esac
     printf '%s\\n' "$domain" >> "$state/loaded"
     new_pid
-    if [ -f "$state/${WORLD.handBrokerReturns}" ]; then mv "$state/${WORLD.handBrokerReturns}" "$state/${WORLD.handBroker}"; fi
-    if [ -f "$state/${WORLD.handBroker}" ]; then
-      # A broker started by hand goes on beating while launchd's own is refused.
-      mkdir -p "$HOME/.cache/remudero/gh-broker"
-      printf '${GH_BROKER_HEARTBEAT_INTERVAL_S}\\n' > "$HOME/.cache/remudero/gh-broker/heartbeat.tmp"
-      mv -f "$HOME/.cache/remudero/gh-broker/heartbeat.tmp" "$HOME/.cache/remudero/gh-broker/heartbeat"
-    fi
-    program="$(sed -n '/<key>ProgramArguments<\\/key>/,/<\\/array>/p' "$3" | sed -n 's/.*<string>\\(.*\\)<\\/string>.*/\\1/p' | sed -n '1p')"
-    if "$program" gh-broker serve >> "$state/agent.out" 2>&1; then : > "$state/launchd-broker"; fi
+    # launchd reads the file once, here: what it starts later is what the file said at this load.
+    cp "$3" "$state/agent-file"
+    run_agent
+    exit 0 ;;
+  kill)
+    # W1-T18434: a signal ends the running job, and KeepAlive starts it again from what was loaded. The restart is
+    # over when this returns, unless the job is held back: then the next \`kickstart\` starts it.
+    if ! loaded_here; then echo 'Could not find service' >&2; exit 113; fi
+    if [ -f "$state/${WORLD.killIgnored}" ]; then exit 0; fi
+    note_copies copies-at-restart
+    rm -f "$state/launchd-broker"
+    if [ -f "$state/${WORLD.respawnHeldBack}" ]; then : > "$state/held-back"; exit 0; fi
+    new_pid
+    run_agent
+    exit 0 ;;
+  kickstart)
+    if [ -f "$state/held-back" ]; then rm -f "$state/held-back"; new_pid; run_agent; fi
     exit 0 ;;
 esac
 exit 0
@@ -183,6 +208,9 @@ export interface BrokerInstallWorld {
   home: string;
   state: string;
   copies: string;
+  /** W1-T18434: the one program the agent file names, and the file beside it that names the copy it runs. */
+  launcher: string;
+  starts: string;
   plist: string;
   heartbeat: string;
   env: NodeJS.ProcessEnv;
@@ -228,6 +256,8 @@ export function brokerInstallWorld(t: TestContext): BrokerInstallWorld {
   return {
     home, state, env,
     copies: join(home, "Library/Application Support/remudero/gh-read-broker"),
+    launcher: join(home, "Library/Application Support/remudero/gh-read-broker-agent/remudero-gh-read-broker"),
+    starts: join(home, "Library/Application Support/remudero/gh-read-broker-agent/starts"),
     plist: join(home, GH_BROKER_LAUNCH_AGENT),
     heartbeat: join(ghBrokerDir({ HOME: home })!, GH_BROKER_HEARTBEAT),
   };
@@ -280,8 +310,24 @@ export function launchctl(w: BrokerInstallWorld, ...args: string[]): { status: n
   return { status: r.status, stderr: r.stderr };
 }
 
-/** The program the installed agent file runs: its first ProgramArguments string. */
+/** The program that serves when the agent starts: the copy the launcher runs, or, in the agent file of an install from
+ *  before W1-T18434, the copy that file names itself. */
 export function agentProgram(w: BrokerInstallWorld): string {
+  const program = agentFileProgram(w);
+  return program === w.launcher ? join(w.copies, readFileSync(w.starts, "utf8").trim(), "bin/rmd") : program;
+}
+
+/** Turns an installed account into one an installer from before W1-T18434 left: its agent file names the copy itself. */
+export function asInstalledBeforeTheLauncher(w: BrokerInstallWorld): void {
+  const text = readFileSync(w.plist, "utf8");
+  const program = agentProgram(w);
+  assert.ok(text.includes(w.launcher), "the agent file runs the launcher");
+  writeFileSync(w.plist, text.replace(w.launcher, program));
+  rmSync(dirname(w.launcher), { recursive: true });
+}
+
+/** The program the installed agent file runs: its first ProgramArguments string. */
+export function agentFileProgram(w: BrokerInstallWorld): string {
   const args = /<key>ProgramArguments<\/key>\s*<array>\s*<string>([^<]*)<\/string>/.exec(readFileSync(w.plist, "utf8"));
   assert.ok(args, "the agent file names a program");
   return args[1]!;
