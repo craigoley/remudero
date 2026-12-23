@@ -45,6 +45,7 @@ import {
   type OperatorMessageCheckResult,
   type OperatorMessagePart,
 } from "./operator-message.js";
+import { fixedClock } from "./clock.js";
 import { defaultIsPidAlive } from "./drain-lock.js";
 import { describeActorEvidence } from "./actor-evidence.js";
 import {
@@ -1951,7 +1952,7 @@ function recordFilingTime(task: Task, nowMs: number): Pick<OperatorBuildRow, "fi
   const reservedAt = /reservation hand-off: \S*-(\d{13}) -> /.exec(task.note ?? "")?.[1];
   const at = reservedAt !== undefined ? Number(reservedAt) : Date.parse(/\d{4}-\d{2}-\d{2}$/.exec(task.origin ?? "")?.[0] ?? "");
   if (!Number.isFinite(at) || at > nowMs) return {};
-  return { filedAt: new Date(at).toISOString(), ageMs: nowMs - at, ageSource: reservedAt !== undefined ? "reservation" : "origin" };
+  return { filedAt: fixedClock(at).iso(), ageMs: nowMs - at, ageSource: reservedAt !== undefined ? "reservation" : "origin" };
 }
 
 /** Runs the dispatcher's own eligibility chain over the queued tasks that name a workflow file, and lists what its
