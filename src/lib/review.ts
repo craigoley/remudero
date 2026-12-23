@@ -39,6 +39,8 @@ import { classifyPreflightOutput } from "./retro-preflight.js";
 import { combinedStatusRestArgs, prStateFromRest, singlePrRestArgs, type GhApiFetcher, type RestPullRow } from "./open-prs-rest.js";
 // W1-T2895: review.ts imports "src/lib/plan-scope" through the leaf module below.
 import { isInPlanScope } from "./plan-scope.js";
+import { recordNotesOnly } from "./record-notes.js";
+import { RECORD_NOTES_REVIEWER_OUTCOME } from "./required-semantic-review.js";
 import { defaultGitRunnerAsync, loadPlanAtRef, MOVED_FROM_VALUE, withoutOneMovedFromLine, loadPlanAtRefAsync, readBlobsAtRef, readBlobsAtRefAsync, visibleCriteria, type AcceptanceCriterion, type GitBlobRunner, type KeepsUnseenDependency, type Task, type TaskRisk } from "./plan.js";
 import { scanUnreachedExports, type UnreachedExport } from "./reachability.js";
 import { baseLacksPrAddedExports } from "./proof-missing-export.js";
@@ -56,6 +58,7 @@ import { hashInstallInputs, installHashMarkerPath } from "./install-hash.js";
 import { installCommand, installToolError, resolveInstallTool, type InstallTool } from "./install-tool.js";
 import { dependencySeedRootChoice, primeRefusalReceipt, SEED_LOCK_RECLAIMED, type DependencyGenerationRefusalReceipt } from "./dependency-seeds.js";
 import { configPath } from "./config.js";
+import { noteReviewLaneChild } from "./review-lane-children.js";
 import { collectVisualEvidence, visualEvidenceLines, type SideCapturer, type VisualEvidence } from "./review-visual-evidence.js";
 import { proofTestRunnerArgs } from "./test-run-timeout.js";
 import {
@@ -3153,6 +3156,7 @@ function execFileAsync(
       });
       reject(failure);
     });
+    noteReviewLaneChild(child.pid, child);
     const bound = timeout !== undefined && timeout > 0 ? boundChildByLoopTime(child, timeout, { killSignal }) : undefined;
     const abortListener = signal && addAbortListener(signal, () => child.kill(killSignal));
   });
@@ -7288,6 +7292,12 @@ export function planOnlyDiff(diff: string): boolean {
 /** {@link planOnlyDiff} for a caller that holds changed paths and no diff: a filing whose files are not committed yet. */
 export function planOnlyPaths(paths: string[]): boolean {
   return planOnlyFromFiles(paths, enforcementDataInDiff(paths));
+}
+
+/** W1-T18397: the diff only adds or edits records ({@link recordNotesOnly}). Reads the same paths as {@link planOnlyDiff}. */
+export function recordNotesOnlyDiff(diff: string): boolean {
+  const paths = planClassificationFiles(diff);
+  return recordNotesOnly(paths, diff) && enforcementDataInDiff(paths).length === 0;
 }
 
 /** Include header paths for mode-only/rename-only diffs, which have no added or removed body lines. */
@@ -14313,12 +14323,15 @@ export function reviewerOutcome(opts: {
    *  criteria exist and a reviewer would have been dispatched, but the diff has no code for the advisory lane to
    *  judge. Folding it in would make the ledger unable to answer how often the skip fires. */
   planOnlySkip?: boolean;
+  /** W1-T18397: only records changed and every proof ran and passed, so no reviewer was dispatched. */
+  recordNotesSkip?: boolean;
   /** W1-T14156: the caller chose a deterministic-only review (spawnReviewer false). */
   deterministicMode?: boolean;
 }): string {
   // Checked BEFORE `attempted` so the plan-only skip is never reported as the generic
   // "never dispatched" case it would otherwise be indistinguishable from.
   if (opts.planOnlySkip) return "not_attempted_plan_only";
+  if (opts.recordNotesSkip) return RECORD_NOTES_REVIEWER_OUTCOME;
   if (opts.deterministicMode) return "not_attempted_deterministic_mode";
   if (!opts.attempted) return "not_attempted";
   if (opts.spawnError) return "spawn_error";
@@ -14344,10 +14357,10 @@ function newestTerminalReviewPostedRow(ledgerPath: string, sha: string, prUrl?: 
 }
 
 /** W1-T14235 (invariant no-semantic-no-code-pass): why a remudero-review success may not be published or re-published.
- *  Only a plan-only diff keeps the deterministic path; any other diff passes only on a recorded successful semantic
- *  judgement (`reviewer_outcome: success`). A missing, malformed or unknown fact is not success, so it refuses too. */
+ *  Only a plan-only diff and a records-only one (W1-T18397) keep the deterministic path; any other diff passes only on a
+ *  recorded successful semantic judgement (`reviewer_outcome: success`). A missing, malformed or unknown fact is not success, so it refuses too. */
 export function semanticJudgementRefusal(fact: SemanticJudgementFact): string | undefined {
-  if (fact.planOnly === true || fact.reviewerOutcome === "success") return undefined;
+  if (fact.planOnly === true || fact.reviewerOutcome === "success" || fact.reviewerOutcome === RECORD_NOTES_REVIEWER_OUTCOME) return undefined;
   const outcome = typeof fact.reviewerOutcome === "string" && fact.reviewerOutcome.trim() !== ""
     ? fact.reviewerOutcome.trim() : "unrecorded";
   return `${SEMANTIC_REVIEW_NOT_RUN}: ${outcome}`;
@@ -15829,10 +15842,10 @@ async function publishSemanticHold(opts: PostReviewStatusGuardedOpts, verdict: R
       effectiveVerdict: { ...verdict, state: "failure", summary: `${FAIL_PREFIX}${refusal}; the standing failure stands`.slice(0, STATUS_DESC_MAX) },
       reason: `${refusal}; the standing remudero-review failure stands` };
   }
-  // W1-T14235 design 5: a semantic pass this head already has stands. A later deterministic caller (the landing review)
+  // W1-T14235 design 5: a semantic pass, or a records-only one (W1-T18397), this head already has stands. A later deterministic caller (the landing review)
   // posts nothing over it; restoring a status its own claim replaced is the sweep's restore, which reads the same row.
   const standing = newestTerminalReviewPostedRow(opts.ledgerPath, opts.sha, opts.prUrl);
-  if (standing?.state === "success" && standing.reviewer_outcome === "success") {
+  if (standing?.state === "success" && semanticJudgementRefusal({ planOnly: false, reviewerOutcome: standing.reviewer_outcome }) === undefined) {
     appendLedger(opts.ledgerPath, { ...row, live_state: live ?? "absent", outcome: "semantic_success_stands",
       ...(typeof standing.run_id === "string" ? { standing_run_id: standing.run_id } : {}) });
     return { posted: false, effectiveState: "success", effectiveVerdict: verdict, semanticHold: refusal,
