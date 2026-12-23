@@ -44,9 +44,9 @@ import { stripMintedFollowupAffix } from "./followup-dedup-census.js";
  *
  * PACE, NOT A CAP. It files no more in a day than the fleet merged in the last day, minus what it
  * already filed in that day, so filing follows real throughput, rises when the fleet is fast, and
- * stops on its own when the fleet falls behind. It hands over ONE finding a pass: concurrent
- * `rmd approve` runs fetch the same checkout and fail on each other's ref locks (2026-09-23: 47
- * spawned in one second, 162 failed).
+ * stops on its own when the fleet falls behind. What is ready goes to ONE `rmd approve` run, up to ten findings, which files
+ * them in one pull request (W1-T18376); concurrent runs fetch the same checkout and fail on each other's ref locks (2026-09-23:
+ * 47 spawned in one second, 162 failed). On 2026-12-23 one finding a pass had made 88 pull requests in a night.
  *
  * ITS MEMORY IS ITS OWN STORE, `state/fleet-lane-decisions.json`, never the live ledger, which
  * rotates every few minutes: read from the ledger, every decision was forgotten and re-made.
@@ -64,6 +64,8 @@ export interface FleetLaneDeps<R extends number | Promise<number> = number> {
   mergedLastDay: () => R;
   /** Hand one drafted finding to the ordinary approve flow (`rmd approve`, detached). */
   approve: (proposalId: string) => void;
+  /** W1-T18376: hand several to ONE approve run that files them together. Absent, one finding goes to `approve` a pass. */
+  approveEach?: (proposalIds: readonly string[]) => void;
   clock?: Clock;
   /** W1-T9065: whether this process's gateway is still running that hand-off; absent, a hand-off with no rows is left alone. */
   handoffInFlight?: (proposalId: string) => boolean;
@@ -84,6 +86,13 @@ export interface FleetLaneDeps<R extends number | Promise<number> = number> {
 export type Sameness = "same" | "distinct" | "unavailable";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
+
+/** W1-T18376: a finding that becomes ready this soon after the last hand-off waits for the next one, so findings drafted
+ *  one after another share a pull request. The first after a quiet spell goes at once, and nothing ready is left out. */
+export const FILING_COMPANY_WAIT_MS = 10 * 60_000;
+/** One run takes at most this many: what one a pass, about a minute apart, handed over in that wait. A run checks its
+ *  members' proofs one after another, minutes each, so a larger one would keep its first finding waiting for the last. */
+export const FILING_RUN_SIZE = 10;
 
 const REPO_PATH = /(?:src|test|scripts|docs|plan)\/[\w./-]+?\.\w+/;
 
@@ -471,6 +480,8 @@ export interface FleetLanePass {
   classificationAgeMs?: number;
   /** 2026-11-29: findings held back because the approve step refused the same draft; absent when none. */
   heldRefused?: number;
+  /** W1-T18376: ready findings that wait for the next hand-off; absent when none. */
+  waitingForCompany?: number;
 }
 
 /** W1-T9065: the rows that settle a hand-off, written by the approve child or its gateway. */
@@ -831,13 +842,16 @@ function* triageFleetLaneSteps(deps: FleetLaneDeps<number | Promise<number>>, re
     return false;
   });
   const filed: string[] = [];
-  for (const p of work.slice(0, Math.min(room, 1))) {
+  const { approveEach } = deps;
+  const handedLately = Object.values(store).some((d) => d.decision === "file" && Math.abs(now - Date.parse(d.ts)) < FILING_COMPANY_WAIT_MS);
+  const waiting = approveEach !== undefined && handedLately ? Math.min(room, work.length) : 0;
+  for (const p of waiting > 0 ? [] : work.slice(0, Math.min(room, approveEach ? FILING_RUN_SIZE : 1))) {
     const refusedBefore = store[p.id]?.refused?.count;
     decide(deps, store, p.id, "file", refusedBefore ? { refused_before: refusedBefore } : {}, fingerprintOf);
-    deps.approve(p.id);
     filed.push(p.id);
   }
-  return { filed, merged, ...(notes.length > 0 ? { notes } : {}), room: room - filed.length, ...age, ...(whyMeObservation ? { whyMeObservation } : {}),
+  if (filed.length > 0) approveEach ? approveEach(filed) : deps.approve(filed[0]!);
+  return { filed, merged, ...(notes.length > 0 ? { notes } : {}), room: room - filed.length, ...(waiting > 0 ? { waitingForCompany: waiting } : {}), ...age, ...(whyMeObservation ? { whyMeObservation } : {}),
     ...(heldForRefusal.size > 0 ? { heldRefused: heldForRefusal.size } : {}) };
 }
 
@@ -868,7 +882,7 @@ export function startFleetLane(
     const notes = result.notes?.length ?? 0;
     if (result.filed.length + result.merged.length + notes > 0) {
       log("fleet_lane.pass", { filed: result.filed.length, merged: result.merged.length, notes, room: result.room, classificationAgeMs: result.classificationAgeMs,
-        ...(result.heldRefused ? { held_refused: result.heldRefused } : {}) });
+        ...(result.heldRefused ? { held_refused: result.heldRefused } : {}), ...(result.waitingForCompany ? { waiting_for_company: result.waitingForCompany } : {}) });
     }
   };
   const failed = (e: unknown) => log("fleet_lane.failed", { error: String((e as Error)?.message ?? e) });

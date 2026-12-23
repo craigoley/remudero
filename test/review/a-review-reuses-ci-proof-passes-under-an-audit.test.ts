@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { PROOF_REUSE_SHADOW_STEP, runReview, type ReviewCommandHost } from "#src/cli/commands/review.js";
@@ -12,6 +12,7 @@ import { spawnWorker } from "#src/lib/worker.js";
 import * as gate from "#scripts/proof-discrimination-gate.mjs";
 import { withGhShim } from "#test/helpers/gh-shim.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
+import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 const owner = "acme", repo = "remudero", prUrl = `https://github.com/${owner}/${repo}/pull/14745`;
 const diff = "diff --git a/src/proofs.ts b/src/proofs.ts\n--- a/src/proofs.ts\n+++ b/src/proofs.ts\n@@ -1 +1 @@\n-old\n+new\n";
@@ -19,10 +20,15 @@ const unexpected = () => { throw new Error("unexpected review fixture dependency
 const proof = (i: number) => `grep: proof-${i}-marker in src/proofs.ts`;
 const sha = (text: string) => createHash("sha256").update(text).digest("hex");
 
-function fixture(t: TestContext, withBase = false) {
+const endedProof = "unit test: test/ended-run.test.ts";
+
+/** `account` is the fleet's own for a `unit test:` proof: another repository's proofs need a suite registry. */
+function fixture(t: TestContext, withBase = false, account = owner) {
   setProofSandboxForTests({ mode: "unsandboxed", reason: "disposable proof fixture" });
   t.after(() => setProofSandboxForTests());
   const checkout = gitRepo({ scope: t, kind: "proof-audit" });
+  // A `unit test:` proof whose run is killed from outside while this file exists, as a host's time limit kills one.
+  const stop = join(checkout.dir, ".git", "stop-proof");
   const path = join(checkout.dir, "src/proofs.ts");
   const base = withBase ? gitRepo({ scope: t, cloneFrom: checkout.dir, kind: "proof-audit-base" }) : undefined;
   if (base) {
@@ -35,10 +41,23 @@ function fixture(t: TestContext, withBase = false) {
     "src/proofs.ts": Array.from({ length: 100 }, (_, i) => `export const marker${i} = "proof-${i}-marker";`).join("\n") + "\n",
     "scripts/proof-discrimination-gate.mjs": "export {};\n",
     [gate.PROOF_DISCRIMINATION_WORKFLOW]: "name: Proof discrimination\n",
+    ...(account === owner ? {} : {
+      ".gitignore": "node_modules\n",
+      "test/setup/tmp-hygiene.ts": "export {};\n",
+      "test/ended-run.test.ts": `import { existsSync } from "node:fs";
+import { test } from "node:test";
+test("ends", async () => {
+  if (!existsSync(${JSON.stringify(stop)})) return;
+  process.kill(process.ppid, "SIGKILL");
+  await new Promise(resolve => setTimeout(resolve, 200));
+});
+`,
+    }),
   })) {
     mkdirSync(dirname(join(checkout.dir, file)), { recursive: true });
     writeFileSync(join(checkout.dir, file), contents);
   }
+  if (account !== owner) symlinkSync(join(REPO_ROOT, "node_modules"), join(checkout.dir, "node_modules"));
   checkout.git("add", ".");
   let headSha: string;
   const advance = () => {
@@ -60,7 +79,7 @@ function fixture(t: TestContext, withBase = false) {
   const digests = gate.executorDigestsAt(checkout.dir);
   const review = async (proofs: string[], options: {
     hosted?: Array<"pass" | "fail" | "executed_stale" | undefined>; overrides?: Record<string, unknown>;
-    runHead?: string; diff?: string; repository?: string; grepBase?: boolean;
+    hostedBase?: string; runHead?: string; diff?: string; repository?: string; grepBase?: boolean;
   } = {}) => {
     const acceptance = proofs.map((p, index) => ({ claim: `marker ${index} exists`, proof: p }));
     const body = `## Acceptance\n${acceptance.map(c => `- claim: ${c.claim}\n  proof: ${c.proof}`).join("\n")}\n`;
@@ -71,7 +90,7 @@ function fixture(t: TestContext, withBase = false) {
     const line = gate.resultLine({ format: gate.RESULT_FORMAT, head_sha: headSha, base_sha: recordBaseSha, body_digest: sha(body),
       executor_digest: digests.executor_digest, workflow_digest: digests.workflow_digest,
       proofs: proofs.flatMap((p, index) => hosted[index] === undefined ? [] : [{ proof: p, verdict: hosted[index],
-        head: hosted[index] === "fail" ? "fail" : "pass", base: hosted[index] === "executed_stale" ? "pass" : "no-match" }]),
+        head: hosted[index] === "fail" ? "fail" : "pass", base: hosted[index] === "executed_stale" ? "pass" : options.hostedBase ?? "no-match" }]),
       ...options.overrides });
     const rows: Array<Record<string, unknown>> = [];
     const repository = options.repository ?? repo;
@@ -85,7 +104,7 @@ function fixture(t: TestContext, withBase = false) {
       ] }) },
       { when: "actions/jobs/88/logs", stdout: line },
       { when: "api", stdout: "{}" },
-    ], () => runReview(host, { owner, repo: repository, prUrl: prUrl.replace(`/${repo}/`, `/${repository}/`),
+    ], () => runReview(host, { owner: account, repo: repository, prUrl: prUrl.replace(`/${owner}/${repo}/`, `/${account}/${repository}/`),
       task: { id: "W1-T14745", acceptance, files: ["src/proofs.ts"] }, report: body,
       settingsFile: join(checkout.dir, "settings.json"), config: { root: checkout.dir } as never,
       headCheckoutDir: checkout.dir, ledgerPath: join(checkout.dir, ".git", "ledger.ndjson"), runId: "proof-audit",
@@ -98,14 +117,16 @@ function fixture(t: TestContext, withBase = false) {
     assert.ok(shadow);
     return { result, shadow, disagreements: rows.filter(row => row.step === "proof_reuse.disagreement") };
   };
-  return { advance, review, path, checkout, auditDir: join(checkout.dir, ".git", "review-proof-audit") };
+  return { advance, review, path, checkout, stop, auditDir: join(checkout.dir, ".git", "review-proof-audit") };
 }
 
 const training = Array.from({ length: 12 }, (_, i) => proof(i));
 
+const auditedAt = (head: string, p: string) => parseInt(sha(JSON.stringify([head, p])).slice(0, 8), 16) / 2 ** 32 < 2 / (training.length + 2);
+
 function sampledProofs(head: string) {
   const candidates = Array.from({ length: 88 }, (_, i) => proof(i + training.length));
-  const isAudited = (p: string) => parseInt(sha(JSON.stringify([head, p])).slice(0, 8), 16) / 2 ** 32 < 2 / (training.length + 2);
+  const isAudited = (p: string) => auditedAt(head, p);
   const audited = candidates.find(isAudited);
   const reused = candidates.find(p => !isAudited(p));
   assert.ok(audited && reused);
@@ -233,6 +254,74 @@ test("W1-T14745 criterion 4: the shadow row names real audits and reused passes 
   assert.deepEqual(shadow.audited_proofs, [audited]);
   assert.equal(shadow.agreed, 2);
   assert.ok(typeof shadow.saved_ms === "number" && shadow.saved_ms >= 0);
+});
+
+/** A new head whose audit selects the ended proof. */
+function endedProofHead(f: ReturnType<typeof fixture>) {
+  for (let i = 0; i < 400; i += 1) {
+    const head = f.advance();
+    if (auditedAt(head, endedProof)) return head;
+  }
+  throw new Error("no head selected the ended proof");
+}
+
+test("W1-T18403 criterion 1: an audited proof that reached no result still holds the review and leaves the audit share as it was", async t => {
+  const f = fixture(t, false, "craigoley");
+  await f.review(training);
+  const { reused } = sampledProofs(endedProofHead(f));
+  writeFileSync(f.stop, "");
+  const ended = await f.review([endedProof, reused]);
+  assert.deepEqual(ended.result.criteria.map(c => [c.proof_exec, c.met]), [["inconclusive_load", false], ["executed_pass", true]]);
+  assert.equal(ended.result.state, "pending");
+  assert.deepEqual(ended.shadow.audited_proofs, [endedProof]);
+  assert.deepEqual(ended.shadow.reused_proofs, [reused]);
+  assert.deepEqual(ended.disagreements, []);
+
+  // The next head keeps the share twelve agreements earned: neither reset to every proof nor lowered by the ended run.
+  const next = sampledProofs(f.advance());
+  const later = await f.review([next.reused]);
+  assert.equal(later.shadow.audit_share, 2 / (training.length + 2));
+  assert.deepEqual(later.shadow.reused_proofs, [next.reused]);
+});
+
+test("W1-T18403 criterion 2: a real host failure beside a proof without a result still restores the full audit", async t => {
+  const f = fixture(t, false, "craigoley");
+  await f.review(training);
+  const { audited } = sampledProofs(endedProofHead(f));
+  writeFileSync(f.stop, "");
+  writeFileSync(f.path, "export const host = 'missing every marker';\n");
+  const failed = await f.review([endedProof, audited]);
+  assert.equal(failed.result.state, "failure");
+  assert.deepEqual(failed.disagreements.map(row => [row.proof, row.host]), [[audited, "executed_fail"]]);
+  f.advance();
+  assert.equal((await f.review([audited])).shadow.audit_share, 1);
+});
+
+test("W1-T18403 criterion 3: the shadow row counts a proof without a result apart from agreements and disagreements", async t => {
+  const f = fixture(t, false, "craigoley");
+  writeFileSync(f.stop, "");
+  const { shadow } = await f.review([endedProof, proof(0)]);
+  assert.deepEqual([shadow.agreed, shadow.disagreed, shadow.no_result], [1, 0, 1]);
+  assert.deepEqual((shadow.proofs as Array<Record<string, unknown>>).map(p => [p.proof, p.host, p.agree]),
+    [[endedProof, "inconclusive_load", undefined], [proof(0), "executed_pass", true]]);
+});
+
+test("W1-T18404 criterion 1: a hosted pass whose test cannot link at the merge-base is reused outside the audit, and an unexplained gap is not", async t => {
+  const f = fixture(t, true);
+  await f.review(training);
+  const { audited, reused } = sampledProofs(f.advance());
+  const recordedBase = (line: string): string => gate.recordedProofOutcome({ proof: reused, status: 0, stdout: `verdict:    pass\nbase:       ${line}\n` }).base;
+  const linked = recordedBase("COULD NOT LINK — base lacks export(s) added (src/a.ts) that the PR adds — the test cannot link there, a genuine miss");
+  const { result, shadow } = await f.review([reused, audited], { hostedBase: linked });
+  assert.deepEqual(result.criteria.map(c => [c.proof_exec, c.met]), [["executed_pass", true], ["executed_pass", true]]);
+  assert.deepEqual(shadow.reused_proofs, [reused]);
+  assert.deepEqual(shadow.audited_proofs, [audited], "the random audit covers these proofs like all others");
+
+  for (const line of ["COULD NOT EXECUTE — spawn node ENOENT — an environment gap, never", "UNKNOWN — a merge-base worktree could not be created"]) {
+    const gap = await f.review([reused, audited], { hostedBase: recordedBase(line) });
+    assert.deepEqual(gap.shadow.reused_proofs, [], line);
+    assert.equal(gap.result.proofUniqueRuns, 4, line);
+  }
 });
 
 test("an unavailable audit state leaves the hosted pass to the host executor", async t => {
