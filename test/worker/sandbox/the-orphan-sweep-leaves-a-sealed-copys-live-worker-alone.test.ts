@@ -56,7 +56,8 @@ async function sealedCopy(t: TestContext, duringWork: (worker: { pid: number; ru
     keychain: { platform: "linux", readCredentialFile: () => JSON.stringify({ claudeAiOauth: { accessToken: "stub", expiresAt: 4102444800000 } }) } });
   const dispatch = trialBuildDispatcher({ task: { id: "W1-T7", title: "marker", repo: "remudero", depends_on: [], type: "implement", verify: "auto", risk: "low",
     origin: "fixture", files: ["notes.txt"], status: "queued", acceptance: [{ claim: "it ships", proof: "grep: BUILT in notes.txt" }] } as unknown as Task,
-    config: { claudeBin: "/unused", root, installRoot: REPO_ROOT } as Config, repoDir: fleet.dir, spawn });
+    config: { claudeBin: "/unused", root, installRoot: REPO_ROOT } as Config, repoDir: fleet.dir, spawn,
+    live: { prompt: "build the marker", base: "origin/main" } });
   const attempt = dispatch({ pilotId: "new-vs-old", pairId: "pair-1", taskId: "W1-T7", arm: "candidate", position: 0,
     pin: { provider: "claude", model: "claude-new", effort: "high", billing: "subscription", stackHash: "" }, revisions: {}, stackEvidence: {},
     isolation: { worktree: "fresh-detached", push: false, openPr: false, merge: false } } as unknown as PairedAttemptRequest<string>);
