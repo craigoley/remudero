@@ -32,8 +32,8 @@ const message = (named: string) => [
 /** One failing test as the spec reporter's closing `failing tests:` block prints it. */
 const specBlock = (suite: string, named: string, title = "today's population is exactly what DECLARED says it is") => [
   `test at ${suite}:1:25976`, `✖ ${title} (1414.964875ms)`, "  AssertionError [ERR_ASSERTION]: ", ...message(named).slice(1).map((line) => `  ${line}`),
-  `      at TestContext.<anonymous> (${RUNNER}/${suite}:760:10)`,
-  "      at Test.run (node:internal/test_runner/test:1432:25) {", "    code: 'ERR_ASSERTION',", "    operator: 'deepStrictEqual',", "  }", ""];
+  `      at TestContext.<anonymous> (${RUNNER}/${suite}:760:10) {`,
+  "    code: 'ERR_ASSERTION',", "    operator: 'deepStrictEqual',", "  }", ""];
 
 /** The same failure as a test shard's TAP reporter prints it. */
 const tapBlock = (suite: string, named: string) => [
