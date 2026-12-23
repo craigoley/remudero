@@ -84,12 +84,12 @@ test("W1-T17970 criterion 2: a triage question closes once triage settles its an
 });
 
 test("W1-T17970 criterion 3: a question stays open while its answer waits, or when the newest comment is one the exchange never carried", async (t) => {
-  const open = [1, 2, 3, 4, 5, 6, 7, 8, 9].map((n) => question(n, `fb-q${n}`));
+  const open = [1, 2, 3, 4, 5, 7, 8, 9].map((n) => question(n, `fb-q${n}`));
   const { closed, summary, logs } = await pass(t, open, {
     1: [answer(11, 80)], 2: [], 3: [answer(31, 80)],
     // The correction was written before the first answer was captured, so the capture time cannot vouch for it.
     4: [answer(41, 80), answer(42, 79.5, "retain-dependent-remedy: this replaces the answer above")],
-    5: [answer(51, 10)], 6: [answer(61, 80)],
+    5: [answer(51, 10)],
     // The exchange ended somewhere else, and that later reply says nothing about a comment left unread on this question.
     7: [answer(71, 80), answer(72, 75, "retain-dependent-remedy: this replaces the answer above")],
     8: [answer(81, 80), answer(82, 75, "retain-dependent-remedy: this replaces the answer above")],
@@ -112,12 +112,16 @@ test("W1-T17970 criterion 3: a question stays open while its answer waits, or wh
     put(root, "fb-b8", { ts: iso(69), status: "rejected", submission_key: "console:x" });
     put(root, "fb-q9", { status: "answered", answered_by: "fb-a9" });
     put(root, "fb-a9", { ts: iso(79), status: "rejected", submission_key: "issue#9:reaction:99" });
-    put(root, "fb-q6", { status: "answered", answered_by: "fb-a6" });
-    writeFileSync(feedbackEntryPath(root, "fb-a6"), "attachments: 7\n");
   });
   assert.deepEqual([...closed.keys()], []);
   assert.deepEqual(summary.rows.map((r) => r.verdict), open.map(() => "unknown"));
-  assert.deepEqual(logs.filter((l) => l.extra?.stage === "triage-settlement").map((l) => l.extra?.issue_number), [6], "an unreadable record decides nothing and is ledgered");
+  assert.deepEqual(logs.filter((l) => l.extra?.stage === "triage-settlement"), [], "each of these was read and decided");
+  const unreadable = await pass(t, [question(6, "fb-q6")], { 6: [answer(61, 80)] }, (root) => {
+    put(root, "fb-q6", { status: "answered", answered_by: "fb-a6" });
+    writeFileSync(feedbackEntryPath(root, "fb-a6"), "attachments: 7\n");
+  });
+  assert.deepEqual([...unreadable.closed.keys()], []);
+  assert.deepEqual(unreadable.logs.filter((l) => l.extra?.stage === "triage-settlement").map((l) => l.extra?.issue_number), [6], "an unreadable record decides nothing and is ledgered");
 });
 
 test("W1-T17970 criterion 3: an answer given in the Console settles the question when no newer comment waits", async (t) => {

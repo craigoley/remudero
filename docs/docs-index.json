@@ -116,6 +116,12 @@
       "grepHint": "Audit fixtures"
     },
     {
+      "path": "docs/audits/campaign-shard-writers.md",
+      "title": "Campaign shard writers and projection vocabulary",
+      "summary": "The checkout defines one campaign shard writer and one progress projection, with no production callers of either.",
+      "grepHint": "Campaign shard writers and projection vocabulary"
+    },
+    {
       "path": "docs/audits/flow-gardener-whole-file-hang-2026-11.md",
       "title": "Diagnose whole-file hang in the flow-gardener remedy test file (audit document)",
       "summary": "The cold whole-file run passed all 11 tests inside the worker sandbox. The historical hang was not reproduced at the audited HEAD.",
@@ -1280,6 +1286,12 @@
       "grepHint": "W1-T14038 runReview hang in the worker sandbox"
     },
     {
+      "path": "docs/forensics/w1-t14952-proof-failure-record-trail.md",
+      "title": "Where non-passing proof records lose argv and stderr",
+      "summary": "The failure formatter preserves the proof command and arguments, but only a bounded output tail; successful child execution drops stderr before classification,…",
+      "grepHint": "Where non-passing proof records lose argv and stderr"
+    },
+    {
       "path": "docs/forensics/w1-t15065-main-vs-base.md",
       "title": "Check whether main advanced past the W1-T15065 base before restore",
       "summary": "main_ahead_of_base: no",
@@ -1758,6 +1770,12 @@
       "title": "`RMD_INSTANCE_REGISTRY` has two meanings",
       "summary": "Snapshot: `origin/main` at `1438f25d780f8119342dbc36dc8715f9c6670e26` (2026-11-05). The only changes between this head and the earlier `9ddfd8b4ce0734de4a67499…",
       "grepHint": "`RMD_INSTANCE_REGISTRY` has two meanings"
+    },
+    {
+      "path": "docs/recon/run-child-last-await-and-result.md",
+      "title": "Capture the last entered await and child result in the original failing environment",
+      "summary": "The W1-T14038 criterion 3 fixture stalled in the managed worker sandbox before the proof child started. The trace reached proof CPU admission without reaching…",
+      "grepHint": "Capture the last entered await and child result in the original failing environment"
     },
     {
       "path": "docs/recon/run-child-offer-ceilings.md",
