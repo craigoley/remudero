@@ -865,6 +865,8 @@ export interface ReviewEvidence {
   /** The review's ledger and monotonic deadline for adaptive proof limits. */
   proofLedgerPath?: string;
   proofDeadlineMs?: number;
+  /** W1-T18395: the review these proofs run for. Their wait, run and phase rows carry its run id and pull request. */
+  proofReview?: ProofReview;
   signal?: AbortSignal;
   /** W1-T3525: reuse caller-resolved owner/repo (e.g. resolveDaemonTarget, W1-T1062), never re-derive.
    * Absent retains the legacy unconditional two local suite roots. */
@@ -3170,25 +3172,38 @@ export type AsyncProofExecutor = (whitelisted: WhitelistedProof, cwd: string) =>
 /** W1-T15002: CPU admission time this process's proof children spent waiting, read off their wait rows. */
 let proofCpuWaitMs = 0;
 
-/** W1-T15002: each wait is ledgered under the review lane's sender, SWEEP, and added to the reviews' wait total. */
+/** The review a proof runs for, as its ledger rows name it. */
+export interface ProofReview { runId: string; prUrl: string }
+/** W1-T18395: that review, carried to the waits of each proof it starts. */
+const proofReview = new AsyncLocalStorage<ProofReview>();
+
+/** W1-T15002: each wait is ledgered under the review lane's sender, SWEEP, and added to the reviews' wait total.
+ *  W1-T18395: it carries the review's own run id and pull request; a proof with no known review keeps the shared id. */
 export function recordProofCpuWait(step: string, fields: Record<string, unknown>): void {
   if (step === PROOF_CPU_ADMISSION_WAIT_STEP && typeof fields.wait_ms === "number") proofCpuWaitMs += fields.wait_ms;
   try {
-    appendLedger(join(proofStateDir().dir, LEDGER_FILENAME), { run_id: "review-proof-cpu", task_id: "SWEEP", step, ...fields });
+    appendLedger(join(proofStateDir().dir, LEDGER_FILENAME), {
+      run_id: proofReview.getStore()?.runId ?? "review-proof-cpu", task_id: "SWEEP", step, ...fields });
   } catch (error) {
     console.error(`review: a proof admission wait was not recorded: ${installFailure(error)}`);
   }
 }
 
-/** W1-T18016: a review waiting for a test slot says so when the wait starts, not only when it ends: the first
- *  `test_slot.waiting` row of a wait names its holders, so it goes to the ledger too, with the checkout under review. */
+/** The rows of a proof's wait for a test slot that go to the ledger. W1-T18016: `waiting` when the wait starts, with the
+ *  slot's holders. W1-T18395: the row that ends it, with `waitedMs`; a proof that got a slot at once writes neither. */
+const PROOF_SLOT_WAIT_STEPS: ReadonlySet<unknown> = new Set(["test_slot.waiting", "test_slot.acquired", "test_slot.wait_bound_exceeded"]);
+
+/** The pull request a proof runs for: its review's, else its lane's. */
+const proofPrUrl = (): string | null => proofReview.getStore()?.prUrl ?? reviewLanePr.getStore()?.prUrl ?? null;
+
+/** Prints a slot row, and ledgers one of a wait with the checkout under review. */
 function logProofSlotWait(line: string, checkout: string): void {
   process.stderr.write(`${line}\n`);
   let row: Record<string, unknown>;
   try { row = JSON.parse(line) as Record<string, unknown>; }
   catch { return; /* Reason: a line that is not a JSON row was printed above and names no wait to record. */ }
   const { step, ...fields } = row;
-  if (step === "test_slot.waiting") recordProofCpuWait(step, { ...fields, checkout, pr_url: reviewLanePr.getStore()?.prUrl ?? null });
+  if (typeof step === "string" && PROOF_SLOT_WAIT_STEPS.has(step)) recordProofCpuWait(step, { ...fields, checkout, pr_url: proofPrUrl() });
 }
 
 /** The time a review stands still: at least one of its proofs waits for a CPU place or a test slot, and none runs. Proofs
@@ -3274,8 +3289,8 @@ async function spawnPreparedProofAsync(command: string, args: readonly string[],
 /** W1-T18129: a proof's turn for CPU counts from its review's admission, and its rows name the pull request. W1-T18450: a
  *  review no sweep admitted has none, so its proofs count from its start. */
 function reviewProofCpuPorts(): ProofCpuAdmissionPorts {
-  const prUrl = reviewLanePr.getStore()?.prUrl;
-  return { turnAtMs: reviewLanePr.turnAtMs(), log: (step, fields) => recordProofCpuWait(step, { ...fields, pr_url: prUrl ?? null }) };
+  const prUrl = proofPrUrl();
+  return { turnAtMs: reviewLanePr.turnAtMs(), log: (step, fields) => recordProofCpuWait(step, { ...fields, pr_url: prUrl }) };
 }
 
 export const defaultAsyncProofSpawner: AsyncProofSpawner = asyncProofSpawnerWith(
@@ -6899,6 +6914,8 @@ export async function preparePromisedReviewDecision(args: {
   input: ReviewDecisionDigestInput; headCheckoutDir?: string;
   task: { id: string; sourcePath?: string; sealedRecord?: string }; ledgerPath: string; prUrl: string;
   prCreatedAt?: string; fetchPrCreatedAt?: (prUrl: string) => Promise<string>;
+  /** W1-T18395: this review's run, which its proofs' rows carry. */
+  runId?: string;
   /** W1-T16875: told the name of each awaited read as it starts ({@link REVIEW_DECISION_STEP}). */
   onStep?: (name: string) => void;
 }): Promise<{ decisionDigest: string; judge: (evidence: ReviewEvidence) => Promise<ReviewVerdict>;
@@ -6946,6 +6963,7 @@ export async function preparePromisedReviewDecision(args: {
         taskNarrative: reviewTaskNarrative(input),
         priorInconclusiveLoads, priorInconclusiveStartLoads,
         proofLedgerPath: ledgerPath, proofDeadlineMs,
+        ...(args.runId === undefined ? {} : { proofReview: { runId: args.runId, prUrl } }),
         ...(useDefault ? { asyncExecProof: defaultProofExecutor } : {}),
       });
       if (!useDefault) return verdict;
@@ -8167,18 +8185,20 @@ function proofExecutionRowOutcome(observation: ProofObservation): Record<string,
 const PROOF_PHASE_STEP = "review.proof_phase";
 let proofPhases = 0;
 
-/** W1-T14036: the proof phase's timing rows, written only for a review of a checkout the reviewer cut. */
+/** W1-T14036: the proof phase's timing rows, written only for a review of a checkout the reviewer cut, under that
+ *  review's run id (W1-T18395). */
 function proofPhaseRecorder(evidence: ReviewEvidence, ledger: string | undefined, repository: string | undefined): {
   executions: (fold: number, slots: number, results: readonly ProofExecutionResult[]) => void;
   phase: (folds: number, outcome: "converged" | "not_converged" | "aborted") => void;
 } {
-  const head = evidence.headCheckoutDir!;
+  const head = evidence.headCheckoutDir!, review = evidence.proofReview;
   const phase = `${process.pid}-${++proofPhases}`, startedMs = performance.now();
   let executions = 0, maxSlots = 0;
   const append = (row: Record<string, unknown> & { step: string }): void => {
     if (ledger === undefined) return;
     try {
-      appendLedger(ledger, { run_id: "review-proof-phase", task_id: "SWEEP", phase, head_checkout: head, ...row });
+      appendLedger(ledger, { run_id: review?.runId ?? "review-proof-phase", task_id: "SWEEP",
+        ...(review === undefined ? {} : { pr_url: review.prUrl }), phase, head_checkout: head, ...row });
     } catch (error) {
       console.error(`review: a ${row.step} row was not recorded: ${installFailure(error)}`);
     }
@@ -8237,8 +8257,11 @@ export async function judgeReviewAsync(
   const missingExportNotes = new Map<string, string | undefined>();
   const keyOf = (w: WhitelistedProof, cwd: string) => JSON.stringify([cwd, w.command, [...w.args], w.minMatches?.toString(), w.absent === true,
     w.kind === "test" && ledger !== undefined && repository !== undefined ? w.proofText : undefined]);
-  const asyncExec = memoizeAsyncProofExecutor(evidence.asyncExecProof ??
-    (evidence.execProof ? async (w, cwd) => evidence.execProof!(w, cwd) : execWhitelistedProofAsync), evidence.sampleLoad);
+  const execProof: AsyncProofExecutor = evidence.asyncExecProof ??
+    (evidence.execProof ? async (w, cwd) => evidence.execProof!(w, cwd) : execWhitelistedProofAsync);
+  const review = evidence.proofReview;
+  const asyncExec = memoizeAsyncProofExecutor(
+    review === undefined ? execProof : (w, cwd) => proofReview.run(review, () => execProof(w, cwd)), evidence.sampleLoad);
   // The first fold requests head runs. A passing head may request a base run in the next fold.
   // No proof is launched until the existing judge asks for it, preserving filing carve-outs.
   // W1-T15100: each start-check re-run takes one more pass, so the bound counts them, and W1-T17819's one hosted CI read.
