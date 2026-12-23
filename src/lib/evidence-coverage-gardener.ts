@@ -2,7 +2,9 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { stringify as stringifyYaml } from "yaml";
 import { parse as parseYaml } from "yaml";
-import { buildEvidenceRevision, measuredLine, validateEvidenceRevision, type EvidenceMeasurement } from "./feedback-evidence-revision.js";
+import {
+  buildEvidenceRevision, evidenceRecordSha256, measuredLine, revisionExpects, validateEvidenceRevision, type EvidenceMeasurement, type EvidenceRevision,
+} from "./feedback-evidence-revision.js";
 import { prepareEvidenceRecordContext, type EvidenceContextPorts, type EvidenceRecordContext } from "./evidence-coverage-record-context.js";
 
 import {
@@ -568,8 +570,8 @@ export function feedbackEvidenceCoverageFiler(root: string, land: LandFeedbackOp
       return undefined;
     }
     const entry = parseYaml(expectedRecord);
-    return buildEvidenceRevision({ version: 1, mainSha: ctx.mainSha, expectedRecord, expectedPlan: ctx.expectedPlan,
-      measurement: followup.measurement, closure: ctx.closure(followup.id, entry.status, entry.proposal_pr ?? undefined) });
+    return buildEvidenceRevision({ version: 2, mainSha: ctx.mainSha, expectedRecordSha256: evidenceRecordSha256(expectedRecord), expectedPlan: ctx.expectedPlan,
+      measurement: followup.measurement, closure: ctx.closure(followup.id, entry.status, entry.proposal_pr ?? undefined) }, expectedRecord);
   };
   const file: EvidenceCoverageFiler = (followup) => {
     const revision = revisionFor(followup);
@@ -600,11 +602,11 @@ export function feedbackEvidenceCoverageFiler(root: string, land: LandFeedbackOp
       const desired = parseYaml(proposed);
       const landed = parseYaml(onMain);
       if (landed.raw === desired.raw && landed.status === desired.status) return false;
-      const queuedRevision = queued?.evidence_coverage_revision as { expectedRecord?: string; expectedPlan?: Record<string, string> } | undefined;
-      if (queued && queuedRevision?.expectedRecord === onMain && validateEvidenceRevision(onMain, stringifyYaml(queued)) !== undefined) {
+      const queuedRevision = queued?.evidence_coverage_revision as Partial<EvidenceRevision> | undefined;
+      if (queued && revisionExpects(queuedRevision, onMain) && validateEvidenceRevision(onMain, stringifyYaml(queued)) !== undefined) {
         throw new Error(`evidence revision refuses concurrent queued record edits: ${followup.id}`);
       }
-      return queued === undefined || queuedRevision?.expectedRecord !== onMain
+      return queued === undefined || !revisionExpects(queuedRevision, onMain)
         || Object.entries(source().expectedPlan).some(([path, sha]) => queuedRevision?.expectedPlan?.[path] !== sha)
         || measuredLine(String(queued.raw)) !== measuredLine(desired.raw) || queued.status !== desired.status;
     }

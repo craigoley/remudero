@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { parse, stringify } from "yaml";
 
@@ -13,10 +14,13 @@ export interface EvidenceMeasurement {
   line: string;
 }
 
+/** Version 1 held the whole record it replaced, which held the one before it, so a record grew with every update.
+ *  Version 2 holds only that record's digest (W1-T17996). Version 1 is read, never written. */
 export interface EvidenceRevision {
-  version: 1;
+  version: 1 | 2;
   mainSha: string;
-  expectedRecord: string;
+  expectedRecord?: string;
+  expectedRecordSha256?: string;
   expectedPlan: Record<string, string>;
   measurement: EvidenceMeasurement;
   closure: { eligible: boolean; reason: string; pr?: string; completePlan?: true;
@@ -32,13 +36,28 @@ export function measuredLine(raw: string): string | undefined {
   return raw.split("\n").find((line) => /^Coverage: [0-9]+\/[0-9]+ .*\([0-9]+(?:\.[0-9]+)?%\)/.test(line));
 }
 
-/** Reconstructible, narrow authority: only the measurement line and a justified reopening change. */
-export function buildEvidenceRevision(revision: EvidenceRevision): string {
+export function evidenceRecordSha256(record: string): string {
+  return createHash("sha256").update(record).digest("hex");
+}
+
+/** Whether this revision was measured against exactly these record bytes. */
+export function revisionExpects(revision: Partial<EvidenceRevision> | undefined, record: string): boolean {
+  return revision?.version === 2 ? revision.expectedRecordSha256 === evidenceRecordSha256(record)
+    : revision?.expectedRecord === record;
+}
+
+/** Reconstructible, narrow authority: only the measurement line and a justified reopening change. `record` is the
+ *  record the revision was measured against; a version 1 revision carries its own copy. */
+export function buildEvidenceRevision(revision: EvidenceRevision, record = revision.expectedRecord): string {
   const { measurement: m, closure } = revision;
-  const entry = parse(revision.expectedRecord);
+  if (record === undefined || !revisionExpects(revision, record)
+    || (revision.version === 2 && revision.expectedRecord !== undefined)) {
+    throw new Error("invalid evidence_coverage_revision: not bound to the record it changes");
+  }
+  const entry = parse(record);
   const floor = m.field === "assignment" || m.field === "outcome" ? 0.8 : 0.9;
   const ratio = m.observed / m.denominator;
-  if (revision.version !== 1 || !/^[a-f0-9]{40}$/.test(revision.mainSha)
+  if (![1, 2].includes(revision.version) || !/^[a-f0-9]{40}$/.test(revision.mainSha)
     || Object.keys(revision.expectedPlan).length !== 2
     || !Object.entries(revision.expectedPlan).some(([path, sha]) => path.endsWith("tasks.yaml") && /^[a-f0-9]{40}$/.test(sha))
     || !Object.keys(revision.expectedPlan).some((path) => path.endsWith("tasks.d"))
@@ -81,8 +100,8 @@ export function validateEvidenceRevision(upstream: string | undefined, local: st
     const revision = evidenceRevisionOf(local);
     if (!revision) return undefined;
     if (upstream === undefined) return "evidence revision refuses record deletion";
-    if (upstream !== revision.expectedRecord) return "evidence revision refuses concurrent record edits";
-    if (!isDeepStrictEqual(parse(buildEvidenceRevision(revision)), parse(local))) return "evidence revision changes fields outside measured evidence";
+    if (!revisionExpects(revision, upstream)) return "evidence revision refuses concurrent record edits";
+    if (!isDeepStrictEqual(parse(buildEvidenceRevision(revision, upstream)), parse(local))) return "evidence revision changes fields outside measured evidence";
     return undefined;
   } catch (error) {
     // An unparseable revision is refused with its parse error, never read as valid or as absent.
