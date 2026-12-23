@@ -943,6 +943,16 @@ const SEED_ROWS: readonly SeedRow[] = [
     outcomes: ["converged", "not_converged"],
   },
   {
+    // W1-T18472: the base run of a new test that never reached the merge-base checkout says nothing about the change.
+    step: "review.base_tests_not_copied",
+    meaning:
+      "A review's merge-base checkout lacks a new test that a proof names, so that proof's base run cannot find it. " +
+      "Fields: `head_sha`, `pr_number` and `tests`, one `file`, `title` and `why` each (the file is under no test folder " +
+      "registered in contracts/target-profiles.json, or its copy failed). Nothing decides on it.",
+    writer: ["reviewCommand"],
+    outcomes: ["not_copied"],
+  },
+  {
     // W1-T14987: a serve handoff the spacing would have held ran at once, because a merge changed only serve's own code.
     step: "serve.handoff_spacing_waived",
     meaning:
