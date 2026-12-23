@@ -199,7 +199,7 @@ test("async title lookup distinguishes absence from an interpolated declaration"
       'test(`profile coverage: \'${profile}\' is accepted and produces stable output`, () => {});\n');
     assert.deepEqual(
       await resolveNameFilteredCandidatesAsync(dir, "profile coverage: 'alpha' is accepted and produces stable output"),
-      { status: "unresolvable", reason: "an interpolated test title could render to this name" },
+      { status: "unresolvable", reason: "an interpolated test title could render to this name", files: ["test/profiles.test.ts"] },
     );
   } finally {
     rmSync(dir, { recursive: true, force: true });
