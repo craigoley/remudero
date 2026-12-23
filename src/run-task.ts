@@ -818,6 +818,7 @@ import {
   planDestinationLandingOpts,
   feedbackRecordDigest,
   queuedFeedbackDir,
+  queuedFeedbackLandings,
   releaseQueuedFeedback,
   landCiLearningShards,
   landCiLearningShardsAsync,
@@ -975,6 +976,9 @@ import { assertProposedPlanLoads,
   replyChainBlock,
   unappliedEarlierAnswers,
   feedbackEntryBlock,
+  followUpBatchPrompt,
+  sortFollowUps,
+  FOLLOW_UP_BATCH_TOOLS,
   triagePrompt,
   type TriageDecision,
 } from "./lib/triage.js";
@@ -1815,7 +1819,7 @@ import {
   parseHeadReflog,
   type HeadReflogEntry,
 } from "./lib/review-provider-provenance.js";
-import { decideAutoTriage, failedFireBackoff, feedbackClassOf, feedbackWaitingByClass, orderFeedbackByClass, feedbackChangedAtOnMain, AUTO_TRIAGE_FAILURE_STEPS, AUTO_TRIAGE_REFUSAL_REPEATED_STEP, triageCandidateReaders, readAutoTriageMarker, recordAutoTriageFire, autoTriageMarkerPath, triageLockPath, claimTriageWithLogging, releaseTriageClaimWithLogging, gitTriageClaimReserver, gitTriageClaimReserverAsync, sweepTriageClaims, type AutoTriageDecision, type AutoTriageInputs, type TriageClaimReserver, type TriageClaimReserverAsync, type TriageClaimResult, fetchFeedbackMains } from "./lib/auto-triage.js";
+import { decideAutoTriage, failedFireBackoff, feedbackClassOf, feedbackWaitingByClass, orderFeedbackByClass, feedbackChangedAtOnMain, AUTO_TRIAGE_FAILURE_STEPS, AUTO_TRIAGE_REFUSAL_REPEATED_STEP, triageCandidateReaders, readAutoTriageMarker, recordAutoTriageFire, autoTriageMarkerPath, triageLockPath, claimTriageWithLogging, releaseTriageClaimWithLogging, gitTriageClaimReserver, gitTriageClaimReserverAsync, sweepTriageClaims, type AutoTriageDecision, type AutoTriageInputs, type TriageClaimReserver, type TriageClaimReserverAsync, type TriageClaimResult, fetchFeedbackMains, withFollowUpBatch, recordFollowUpBatch, FOLLOW_UP_BATCH_ID } from "./lib/auto-triage.js";
 import { decideDispatchClaim, gitDispatchClaimReserver, gitDispatchClaimReserverAsync, gitClaimRunnerAsync, dispatchClaimRef, claimDropRefusal, renewDispatchClaim, DISPATCH_CLAIM_RENEW_INTERVAL_MS, type DispatchClaimRenewal, type DispatchClaimReserver, type DispatchClaimReserverAsync } from "./lib/dispatch-claim.js";
 import {
   checkGithubPosture,
@@ -21519,14 +21523,16 @@ export async function autoTriageCheck(
   };
   // W1-T4769: decide FIRST without any claim knowledge — every refusal that does not depend on which
   // entry is claimed returns here with no git or ledger I/O. Only a would-be fire pays for the sweep.
-  const first = decideAutoTriage(inputs);
+  // W1-T18218: reviewer follow-ups wait as one weekly batch, never one by one.
+  const first = decideAutoTriage({ ...inputs, candidates: withFollowUpBatch(inputs.candidates, inputs.marker, now) });
   if (!first.fire) return first;
   // W1-T17580: a would-be fire fetches each feedback root's main first and re-reads the queue from it. The tracking ref
   // otherwise moves only when some other path fetches, so an outcome that already landed still read `new`: OBSERVED
   // 2026-12-20, fb-1795150517567-134a71 fired again at 21:06Z, 19 min after its outcome merged (remudero-ops #5404).
   await fetchFeedbackMains(feedbackRoot, (step, extra) =>
     appendProducerLedger(ledgerPathFor(config), "daemon", { run_id: "AUTO-TRIAGE", step, ...extra }));
-  const fresh = newFeedbackIdsOldestFirst(feedbackRoot);
+  const waiting = newFeedbackIdsOldestFirst(feedbackRoot);
+  const fresh = withFollowUpBatch(waiting, inputs.marker, now);
   if (fresh.length === 0) return { fire: false, reason: "no feedback at status: new once each feedback root's main was fetched" };
   const live: AutoTriageInputs = { ...inputs, candidates: fresh, oldestCandidateAgeMs: oldestFeedbackAgeMs(feedbackRoot, now) };
   // W1-T4203: an entry whose triage commit was REFUSED is terminal until cleared. An unreadable
@@ -21558,14 +21564,15 @@ export async function autoTriageCheck(
   // W1-T17575: a verified repair the ordering above moved forward stays first; every other entry goes in class order
   // (operator feedback ahead of machine-filed follow-ups), oldest first within a class.
   const repairs = repairFirst.filter((id) => repairFirst.indexOf(id) < candidates.indexOf(id));
-  const ordered = [...repairs, ...orderFeedbackByClass(repairFirst.filter((id) => !repairs.includes(id)))];
+  const batch = candidates.filter((id) => id === FOLLOW_UP_BATCH_ID);
+  const ordered = [...batch, ...repairs, ...orderFeedbackByClass(repairFirst.filter((id) => !repairs.includes(id) && !batch.includes(id)))];
   const decision = decideAutoTriage({ ...passInputs, candidates: ordered, backedOffCandidates,
     ...(sweep === undefined ? {} : { heldCandidates: sweep }) });
   if (!decision.fire) return decision;
   const id = decision.feedbackId;
-  const why = repairs.includes(id) ? "verified aged dependency repair precedes ordinary FIFO feedback; "
+  const why = batch.includes(id) ? "a week has passed since the last batch of reviewer follow-ups; " : repairs.includes(id) ? "verified aged dependency repair precedes ordinary FIFO feedback; "
     : ordered.indexOf(id) < candidates.indexOf(id) ? `${feedbackClassOf(id)} feedback precedes later classes; ` : "";
-  return { ...decision, reason: `${why}${decision.reason}; waiting by class ${feedbackWaitingByClass(candidates)}` };
+  return { ...decision, reason: `${why}${decision.reason}; waiting by class ${feedbackWaitingByClass(waiting)}` };
 }
 
 /**
@@ -33104,7 +33111,8 @@ export function runFeedbackDocketRung(
     const window = feedbackDocketLookbackWindow(now);
     const ledgerLines = readDocketLedgerCorpus(ledgerPath, log);
     // W1-T11104: carry an explicit console correction through the rung instead of projecting only text.
-    const rejectedFeedback = listFeedback(root, { status: "rejected" }).map((e) => {
+    // W1-T18218: a closed reviewer follow-up is a machine's note, and a week's batch of them would outnumber the operator's own words.
+    const rejectedFeedback = listFeedback(root, { status: "rejected" }).filter((e) => feedbackClassOf(e.id) !== "review-follow-up").map((e) => {
       const correction = correctionEvidenceOf(e);
       return { id: e.id, ts: e.ts, raw: e.raw, ...(correction ? { correction } : {}) };
     });
@@ -34833,7 +34841,7 @@ export async function triageCommand(
     throw e;
   }
   try {
-    return await triageCommandLocked(rest, { ...opts, config: cfg });
+    return await (rest.length === 1 && rest[0] === FOLLOW_UP_BATCH_ID ? followUpBatchLocked : triageCommandLocked)(rest, { ...opts, config: cfg });
   } finally {
     lock.release();
   }
@@ -35011,6 +35019,91 @@ async function landTriageStatusOutcome(i: {
   }
   worktreeRemove(i.repoDir, i.worktreePath);
   return 0;
+}
+
+/**
+ * W1-T18218: `rmd triage review-follow-up-batch` — one worker reads every reviewer follow-up at `status: new`, closes the
+ * ones it gives a reason for and picks at most {@link TRIAGE_MAX_NEW_TASKS}, which then take the ordinary triage lane one
+ * by one under the same lock. The worker has no tool that writes, and a closure is queued, never committed here: the
+ * landing sweep lands the whole batch in one pull request. Each filing run is recorded as a fire, as any other triage is.
+ */
+async function followUpBatchLocked(_rest: string[], opts: NonNullable<Parameters<typeof triageCommand>[1]> & { config: Config }): Promise<number> {
+  const { config } = opts;
+  const { owner, repo } = resolveOwnerRepo();
+  const mountsTable = loadMounts(mountsPath(repoRoot));
+  const model = synthesisModel(mountsTable, "triage");
+  const effort = synthesisEffort(mountsTable, "triage");
+  const taskId = `TRIAGE-${FOLLOW_UP_BATCH_ID}`;
+  const runId = `TRIAGE-${FOLLOW_UP_BATCH_ID}-${nextLaneEpochMs()}`;
+  const log = (step: string, extra: Record<string, unknown> = {}) =>
+    appendLedger(ledgerPathFor(config), { run_id: runId, task_id: taskId, step, lane: "triage", ...extra });
+  const markerPath = autoTriageMarkerPath(config.root);
+  const repoDir = join(config.root, "repos", repo);
+  if (!existsSync(repoDir)) {
+    mkdirSync(dirname(repoDir), { recursive: true });
+    await ghTextAsync(["repo", "clone", `${owner}/${repo}`, repoDir], { timeout: 300_000 });
+  }
+  log("run.start", laneRunStartFields({ lane: "triage", repo, architect: model, worker: workerModel(config) }));
+  const reserver = triageClaimReserverAsyncFor(repoDir);
+  const claim = await claimTriageWithLogging(log, FOLLOW_UP_BATCH_ID, reserver);
+  if (!claim.proceed) return 2;
+  recordFollowUpBatch(markerPath, systemClock.date());
+  let worktreePath: string | undefined;
+  try {
+    ({ worktreePath } = await addLaneWorktree(repoDir, worktreesDir(config), runId, log));
+    const cwd = worktreePath;
+    const settingsFile = renderWorkerSettings({
+      templatePath: join(resolveInstallRoot(config), "settings", "worker.json"),
+      hooksDir: join(resolveInstallRoot(config), "hooks"),
+      outPath: join(config.root, "tmp", `triage-settings-${runId}.json`),
+    });
+    validateWorkerSettingsFile(settingsFile);
+    const waiting = listFeedback(cwd, { status: "new" }).filter((e) => feedbackClassOf(e.id) === "review-follow-up");
+    if (waiting.length === 0) return 0;
+    const worker = await (opts.spawn ?? ledgeredNonDispatchSpawn("triage"))({
+      cwd, permissionMode: "bypassPermissions", settingsFile, model, mountProvider: mountsTable.synthesis.triage.provider, effort,
+      maxTurns: mountsTable.synthesis.triage.maxTurns, maxBudgetUsd: DEFAULT_BUDGET_USD, config,
+      prompt: followUpBatchPrompt(waiting, TRIAGE_MAX_NEW_TASKS, runId), tools: [...FOLLOW_UP_BATCH_TOOLS], cashTools: FOLLOW_UP_BATCH_TOOLS,
+    });
+    if (worker.notStarted !== undefined) throw new WorkerNotStartedError(worker.notStarted);
+    log("triage.synthesized", { attempt: 1, session_id: worker.sessionId, cost_usd: worker.costUsd, subtype: worker.subtype, ...workerLedgerFields(worker) });
+    const sorted = sortFollowUps(waiting, workerTranscript(worker), TRIAGE_MAX_NEW_TASKS);
+    const splitInstall = planDestinationRepository(join(config.root, "state")).outcome !== "off";
+    for (const { entry, reason } of sorted.close) {
+      // W1-T17970: an entry still in the public repository of a split install gets no reason, which can name private records.
+      const named = !splitInstall || triageFeedbackHome(cwd, entry.id).destination !== undefined;
+      setFeedbackStatus(cwd, entry.id, "rejected", { ...(named ? { settledReason: reason } : {}),
+        land: { stateRoot: config.root, basis: feedbackRecordDigest(readFeedbackRecordText(cwd, entry.id)) } });
+    }
+    // Counted from the queue itself: the status write reports no failure, and a closure that was not saved stays new.
+    const queued = new Set(queuedFeedbackLandings(config.root));
+    const closed = sorted.close.filter(({ entry }) => queued.has(feedbackEntryRepoPath(entry.id))).length;
+    // Written before the filing runs: each of those waits for its own checks, and the closures are already saved.
+    log("triage.follow_up_batch", { read: waiting.length, closed, filed: sorted.file.length, kept: waiting.length - closed - sorted.file.length,
+      unruled: sorted.unruled, picked: sorted.file.map((e) => e.id) });
+    for (const { id } of sorted.file) {
+      recordAutoTriageFire(markerPath, systemClock.date(), 24 * 60 * 60 * 1000);
+      try {
+        await triageCommandLocked([id], opts);
+      } catch (error) {
+        // The lane ledgered its own `triage.error`. This note stays new for the next batch, and the other picks still run.
+        // On one line, so an error text that holds a line break can't pass for a log line of its own.
+        const failure = `follow-up batch ${runId} could not file feedback#${id}: ${String((error as Error)?.message ?? error)}`.replace(/\n|\r/g, "");
+        console.error(`\n### [triage] ${failure}`);
+      }
+    }
+    return 0;
+  } catch (error) {
+    recordFollowUpBatch(markerPath, undefined);
+    log("triage.error", { error: String((error as Error)?.message ?? error) });
+    throw error;
+  } finally {
+    if (worktreePath !== undefined) {
+      removeRunLock(worktreePath);
+      worktreeRemove(repoDir, worktreePath);
+    }
+    if (claim.anchor !== undefined) await releaseTriageClaimWithLogging(log, FOLLOW_UP_BATCH_ID, reserver, claim.anchor);
+  }
 }
 
 async function triageCommandLocked(
