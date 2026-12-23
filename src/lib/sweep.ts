@@ -4725,6 +4725,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
         let launchHold: string | undefined;
         const hosted = mode.kind === "full-review"
           ? await installedWorkHost?.spawnReview({ pr: reviewPr, reviewKey, reviewAttemptId, planLane, admittedAtMs,
+            noPassWhenChosen: pr.reviewState !== "success",
             beforeLaunch: flowLaunch && (async published => launchHold = await flowLaunch.check(published)),
           }) : undefined;
         if (hosted !== undefined) {
@@ -25790,6 +25791,8 @@ export interface DetachedWorkHost {
     reviewAttemptId: string | undefined;
     planLane?: boolean;
     admittedAtMs?: number;
+    /** W1-T18278: the reading this review was chosen from showed no pass on the head. */
+    noPassWhenChosen?: boolean;
     beforeLaunch?: (reservationPublished: boolean) => ReturnType<FlowWorkerLaunchCheck>;
   }) => Promise<ReviewChildLaunch | undefined>;
   /** Starts a fix child, refuses abandoned admission, or returns `undefined` to stay in process. Absent: stay in process. */
