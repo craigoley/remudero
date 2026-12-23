@@ -55,6 +55,7 @@ import { acquireProofCpuAdmission, acquireTestSlotAsync, defaultTestSlots, lowPr
 import { hashInstallInputs, installHashMarkerPath } from "./install-hash.js";
 import { installCommand, installToolError, resolveInstallTool, type InstallTool } from "./install-tool.js";
 import { dependencySeedRootChoice, primeRefusalReceipt, SEED_LOCK_RECLAIMED, type DependencyGenerationRefusalReceipt } from "./dependency-seeds.js";
+import { filledCompiledSourceStore, withCompiledSources } from "./compiled-source-store.js";
 import { configPath } from "./config.js";
 import { collectVisualEvidence, visualEvidenceLines, type SideCapturer, type VisualEvidence } from "./review-visual-evidence.js";
 import { proofTestRunnerArgs } from "./test-run-timeout.js";
@@ -2737,6 +2738,8 @@ export interface ProofSandboxArgvInput {
   home: string;
   env?: NodeJS.ProcessEnv;
   execPath?: string;
+  /** W1-T18484: main's compiled sources, bound read-only. */
+  compiledSources?: string;
 }
 
 /** An origin url with every credential-bearing part removed: a URL's userinfo, query and fragment, or an scp-like
@@ -2867,6 +2870,7 @@ export function proofSandboxArgv(input: ProofSandboxArgvInput): string[] {
   const browsers = realpathIfPresent(playwrightCacheRoot(env, "linux", env.HOME ?? home));
   if (browsers !== undefined) binds.push({ path: browsers, writable: false });
   for (const path of proofLinkedModuleRoots(cwd)) binds.push({ path, writable: false });
+  if (input.compiledSources !== undefined) binds.push({ path: realpathSync(input.compiledSources), writable: false });
   const found = proofCheckoutGitDirs(cwd);
   const git = {
     common: found.common === undefined ? undefined : realpathSync(found.common),
@@ -3002,17 +3006,20 @@ function prepareProofChild(command: string, args: readonly string[], cwd: string
   };
   const env = proofChildEnv(home);
   try {
-    const literal = command === "node" ? literalNodeTestTarget(args) : undefined;
-    const child = literal === undefined ? proofChildCommand(command, args, undefined, undefined, vitestSlot)
-      : literalNodeTestCommand(command, args, home, literal);
     const status = proofSandboxStatus();
+    // W1-T18484: only a sandboxed proof reads the store, since the bind is what keeps its code from writing there.
+    const compiledSources = status.mode === "bwrap" ? filledCompiledSourceStore() : undefined;
+    const started = compiledSources === undefined ? args : withCompiledSources(args, compiledSources);
+    const literal = command === "node" ? literalNodeTestTarget(started) : undefined;
+    const child = literal === undefined ? proofChildCommand(command, started, undefined, undefined, vitestSlot)
+      : literalNodeTestCommand(command, started, home, literal);
     if (status.mode === "unavailable") throw new ProofSandboxUnavailableError(status.reason);
     if (status.mode !== "bwrap") {
       if (process.env[PROOF_SANDBOX_REQUIRED_ENV] === "1") throw new ProofSandboxUnavailableError(status.reason);
       unsandboxedProofSpawns += 1;
       return { ...child, env, cleanup };
     }
-    const sandbox = proofSandboxArgv({ cwd, home });
+    const sandbox = proofSandboxArgv({ cwd, home, compiledSources });
     return {
       file: status.binary,
       args: [...sandbox, child.file, ...child.args],
