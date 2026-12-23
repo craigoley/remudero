@@ -59,6 +59,33 @@ test("W1-T12217: comment compression preserves executable code", (t) => {
     `comment bytes decrease: ${actual.commentBytes} >= ${previous.commentBytes}`);
 });
 
+test("W1-T18111: comment compression preserves executable code", (t) => {
+  const sourcePath = "src/lib/review.ts";
+  const actual = snapshot(readFileSync(join(REPO_ROOT, sourcePath), "utf8"));
+  const result = spawnSync("git", ["show", `origin/main:${sourcePath}`], {
+    cwd: REPO_ROOT, encoding: "utf8", maxBuffer: 16 * 1024 * 1024,
+  });
+  assert.equal(result.status, 0, `could not read pre-compression source: ${result.stderr}`);
+  const before = result.stdout;
+  const previous = snapshot(before);
+  t.diagnostic(`comments: ${previous.commentLines} -> ${actual.commentLines} lines; ` +
+    `${previous.commentBytes} -> ${actual.commentBytes} bytes`);
+  assertSameTokens(actual.tokens, previous.tokens, "executable tokens must remain unchanged");
+  assert.equal(actual.astDigest, previous.astDigest, "syntax including automatic semicolon insertion is preserved");
+  assert.ok(actual.commentLines < previous.commentLines, "comment lines decrease");
+  assert.ok(actual.commentBytes < previous.commentBytes, "comment bytes decrease");
+});
+
+test("W1-T18111: the compressed file keeps its executable tokens", () => {
+  const sourcePath = "src/lib/review.ts";
+  const actual = snapshot(readFileSync(join(REPO_ROOT, sourcePath), "utf8"));
+  const result = spawnSync("git", ["show", `origin/main:${sourcePath}`], {
+    cwd: REPO_ROOT, encoding: "utf8", maxBuffer: 16 * 1024 * 1024,
+  });
+  assert.equal(result.status, 0, `could not read pre-compression source: ${result.stderr}`);
+  assertSameTokens(actual.tokens, snapshot(result.stdout).tokens, "executable tokens must remain unchanged");
+});
+
 function assertCompression(source: string, before: string | undefined) {
   const actual = snapshot(source);
   if (before !== undefined) {
