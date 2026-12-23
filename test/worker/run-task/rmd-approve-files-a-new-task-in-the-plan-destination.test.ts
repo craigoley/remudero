@@ -4,11 +4,13 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { approveRunBranch } from "#src/lib/inbox.js";
 import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
+import { resolveNameFilteredCandidates } from "#src/lib/review.js";
 import { approveCommand } from "#test/helpers/run-task-test.js";
 import { ghShim, type GhShimRoute } from "#test/helpers/gh-shim.js";
 import { GIT_REPO_FIXTURE_IDENTITY, gitRepo, type GitRepo } from "#test/helpers/git-repo.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
+import { UNFILED_PROOF_TITLE } from "#test/helpers/unfiled-proof.js";
 
 const OPS = "fixture/remudero-ops";
 const PUBLIC = "craigoley/remudero";
@@ -32,7 +34,8 @@ const TITLES: Record<string, string> = {
   "P-RESUME": "resume a stranded filing",
 };
 // A new `verify: auto` implement task needs one criterion (shard-shape, promoted to block on a draft).
-const DESIGN = '  design: "NO-INVARIANTS: a fixture task."\n  acceptance:\n    - claim: the approval files its task\n      proof: \'unit test: the approval files its task\'\n';
+const DESIGN = '  design: "NO-INVARIANTS: a fixture task."\n  acceptance:\n    - claim: the approval files its task\n' +
+  `      proof: "unit test: ${UNFILED_PROOF_TITLE}"\n`;
 const newDraft = (id: string) => draft(id,
   `- id: NEW-1\n  title: ${TITLES[id]}\n  repo: remudero\n  type: implement\n  verify: auto\n  origin: architect\n  files: [src/lib/plan.ts]\n${DESIGN}`);
 
@@ -227,4 +230,9 @@ test("W1-T12214 criterion 6: the test drives approveCommand and its batch form, 
   assert.ok(w.rows().some((row) => row.run_id && String(row.run_id).startsWith("APPROVE-P-ONE-") && row.step === "pr.opened"), errors(w));
   assert.ok(w.rows().some((row) => row.run_id && String(row.run_id).startsWith("APPROVE-BATCH-") && row.step === "pr.opened"), errors(w));
   assert.equal(posts(w, OPS), 2);
+});
+
+test("W1-T18473 criterion 1: the proof a fixture approval names is in no test file, so its check loads no suite", () => {
+  // One file that held the title made every approve above load that file twice, and three files made criterion 6 take 190 s.
+  assert.deepEqual(resolveNameFilteredCandidates(REPO_ROOT, UNFILED_PROOF_TITLE), { status: "absent" });
 });

@@ -1733,7 +1733,7 @@ function dispatchStreakTally(
   const refusalByRunId = new Map<string, string>();
   const runRows = runErrorRunRows(rows);
   for (const line of rows) {
-    const refusal = line.task_id === taskId && line.step === "verdict" ? streakRefusal(line, typeof line.run_id === "string" ? runRows.get(line.run_id) : undefined) : undefined;
+    const refusal = line.task_id === taskId && line.step === "verdict" ? streakRefusal(line, typeof line.run_id === "string" ? runRows.get(line.run_id) : undefined) ?? (environmentalCause(line.cause) ? line.cause : undefined) : undefined;
     if (refusal !== undefined && typeof line.run_id === "string") refusalByRunId.set(line.run_id, refusal);
   }
   const orphanRunIds = orphanedRunIds(lines, taskId, index, opts);
@@ -3469,6 +3469,8 @@ export const ENVIRONMENTAL_BLOCK_VERDICTS: ReadonlySet<string> = new Set([
 ]);
 /** W1-T4597: `failed` verdict stages that are environmental (the Codex output cap, W1-T4595). */
 export const ENVIRONMENTAL_BLOCK_STAGES: ReadonlySet<string> = new Set(["worker.bounded_output"]);
+/** W1-T9854: `failed` verdict causes that are environmental: the harness process could not load one of its own modules. */
+export const ENVIRONMENTAL_BLOCK_CAUSES: ReadonlySet<string> = new Set(["harness-module-unresolved"]);
 /** W1-T4655/W1-T4701: the stages of the verdict a THROWN run writes (run-task.ts `endThrownRun`) — its
  *  ending, never a new signal about the task, so each leaves the streak where its verdict-less run did. */
 export const THROWN_RUN_VERDICT_STAGE_LIST = [
@@ -3493,9 +3495,13 @@ export const ENVIRONMENTAL_BLOCK_COOLDOWN_MS = 6 * 60 * 60 * 1000;
  *  cooldown starts to double. A block that outlived the fault held three console tasks for good after one bad day. */
 export const MAX_ENVIRONMENTAL_REOFFERS = 2;
 
-export function isEnvironmentalBlock(verdict: unknown, stage: unknown): boolean {
+export function isEnvironmentalBlock(verdict: unknown, stage: unknown, cause?: unknown): boolean {
   if (typeof verdict === "string" && ENVIRONMENTAL_BLOCK_VERDICTS.has(verdict)) return true;
-  return verdict === "failed" && typeof stage === "string" && ENVIRONMENTAL_BLOCK_STAGES.has(stage);
+  return verdict === "failed" && ((typeof stage === "string" && ENVIRONMENTAL_BLOCK_STAGES.has(stage)) || environmentalCause(cause));
+}
+
+function environmentalCause(cause: unknown): cause is string {
+  return typeof cause === "string" && ENVIRONMENTAL_BLOCK_CAUSES.has(cause);
 }
 
 /** W1-T4597: has the environment plausibly changed since an environmental block at `blockMs` — a
@@ -3526,6 +3532,26 @@ function environmentChangedSince(
   // No known code at block time (its boot may have rotated away): only the host or the cooldown can
   // release it, never a guess.
   return before !== undefined && afterShas.some((sha) => sha !== before.sha);
+}
+
+/** W1-T18448: the preflight check behind each verdict that refuses a run without proof, and its row's field for a pass. */
+const PREFLIGHT_CHECKS: Readonly<Record<string, { step: string; proven: string }>> = {
+  blocked_containment: { step: "containment.probe", proven: "contained" },
+  blocked_isolation: { step: "isolation.probe", proven: "isolated" },
+};
+
+/** W1-T18448: true when the check that refused a run was proven (for any task) strictly after `blockMs`, on `provider`
+ *  when the refused row named one. It shortens a wait, never a check: the next run proves its own or is refused again. */
+function checkProvenSince(
+  lines: ReadonlyArray<Record<string, unknown>>,
+  blockMs: number,
+  check: { step: string; proven: string },
+  provider: string | undefined,
+  index: LedgerIndex | undefined,
+): boolean {
+  return indexedStepRows(lines, check.step, index).some((line) =>
+    line.step === check.step && line[check.proven] === true && (provider === undefined || line.provider === provider) &&
+    typeof line.ts === "string" && Date.parse(line.ts) > blockMs);
 }
 
 /** W1-T7533: the first back-off a released `failed`/`no_pr` latch serves; each consecutive latch doubles it. */
@@ -3581,7 +3607,7 @@ const WORKER_RESULT_STEPS: ReadonlySet<string> = new Set(["recon.done", "impleme
  *  `ts` anywhere. A reader feeding it only plan tasks' rows must keep these too. */
 export const PROJECTION_STEP_READS: ReadonlySet<string> = new Set([
   "pr.opened", "review.posted", PLAN_ONLY_REVIEW_MARKER_STEP, "daemon.boot", "verdict", "verdict.merged",
-  "escalation.issue_opened", "primary_shadow.issue_published", ...WORKER_RESULT_STEPS,
+  "escalation.issue_opened", "primary_shadow.issue_published", "containment.probe", "isolation.probe", ...WORKER_RESULT_STEPS,
 ]);
 /** W1-T8676: the reasons `workerErrorVerdict` (src/run-task.ts) gives a non-budget worker error. W1-T9034: only the
  *  fallback for a verdict row carrying neither `stage` nor `subtype`, since `failOnWorkerError` may overwrite it. */
@@ -3669,9 +3695,13 @@ export function independentFailureLatch(
   // W1-T4597: the stage each run's verdict named, the current streak of consecutive environmental
   // blocks, and when the latest one landed.
   const stageByRun = new Map<string, unknown>();
+  const causeByRun = new Map<string, unknown>();
   const environmentalRuns = new Set<string>();
   let environmentalBlockMs: number | undefined;
   let environmentalBlockHost: string | undefined;
+  // W1-T18448: the run and the check behind the latest environmental block, and the provider each refused check ran on.
+  let refusedCheck: { runId: string; step: string; proven: string } | undefined;
+  const refusedProviders = new Map<string, string>();
   // W1-T17841: the run whose refusal still blocks. A later run that ends another way clears it, and so does
   // the start of a run that the released latch allowed. A re-offer's start alone does not: it is spent, not judged.
   let harnessRefusalRun: string | undefined;
@@ -3709,14 +3739,19 @@ export function independentFailureLatch(
     }
     if (typeof line.step === "string" && WORKER_RESULT_STEPS.has(line.step) && typeof line.run_id === "string" &&
       typeof line.provider === "string") providerByRun.set(line.run_id, line.provider);
+    if (typeof line.run_id === "string" && typeof line.provider === "string" &&
+      Object.values(PREFLIGHT_CHECKS).some((check) => check.step === line.step && line[check.proven] === false)) {
+      refusedProviders.set(`${line.step} ${line.run_id}`, line.provider);
+    }
     if (line.step === "verdict" && typeof line.run_id === "string") {
       stageByRun.set(line.run_id, line.stage);
+      causeByRun.set(line.run_id, line.cause);
       revisionByRun.set(line.run_id, line.pre_dispatch_contract_revision);
       const verdictMs = typeof line.ts === "string" ? Date.parse(line.ts) : Number.NaN;
       if (isWorkerErrorVerdict(line) && Number.isFinite(verdictMs)) workerErrorByRun.set(line.run_id, { ms: verdictMs, provider: line.provider });
       // W1-T4655/W1-T4701: a thrown run's verdict keeps the streak, as its verdict-less row did.
       const thrownRunEnding = typeof line.stage === "string" && THROWN_RUN_VERDICT_STAGES.has(line.stage);
-      if (!thrownRunEnding && !isEnvironmentalBlock(line.verdict, line.stage)) environmentalRuns.clear();
+      if (!thrownRunEnding && !isEnvironmentalBlock(line.verdict, line.stage, line.cause)) environmentalRuns.clear();
     }
     if (line.step === "run.start") {
       if (retryPending) retrySpent = true;
@@ -3742,6 +3777,17 @@ export function independentFailureLatch(
       // refused says so in its verdict (above), so any other verdict means the refusal inside that run did not stand.
       if (typeof line.run_id === "string" && startedSinceRefusal.has(line.run_id)) harnessRefusalRuns.delete(line.run_id);
       endedAnotherWay(line.run_id);
+      // W1-T9854: a run that throws gets no block row, so this verdict is itself the environmental block. Without it a paid
+      // run would be offered again at once, and fail at the same missing module.
+      if (typeof line.run_id === "string" && line.verdict === "failed" && environmentalCause(line.cause)) {
+        const ms = typeof line.ts === "string" ? Date.parse(line.ts) : Number.NaN;
+        last = "blocked";
+        environmentalRuns.add(line.run_id);
+        environmentalBlockMs = Number.isFinite(ms) ? ms : undefined;
+        environmentalBlockHost = typeof line.host === "string" ? line.host : undefined;
+        failureLatch = undefined;
+        runLatched = true;
+      }
     } else if (line.step === "dispatch.blocked_independent") {
       const runId = typeof line.run_id === "string" ? line.run_id : "";
       const exactHarnessRefusal =
@@ -3761,12 +3807,14 @@ export function independentFailureLatch(
             : line.verdict === "task_already_merged"
               ? "credit_refused" // W1-T4413: a refusal about credit, not a task failure
               : "blocked";
-      const environmental = last === "blocked" && isEnvironmentalBlock(line.verdict, line.stage ?? stageByRun.get(runId));
+      const environmental = last === "blocked" && isEnvironmentalBlock(line.verdict, line.stage ?? stageByRun.get(runId), line.cause ?? causeByRun.get(runId));
       const ms = typeof line.ts === "string" ? Date.parse(line.ts) : Number.NaN;
       if (environmental) {
         environmentalRuns.add(runId || String(line.ts)); // by run: a rotated ledger can carry one block's row twice
         environmentalBlockMs = Number.isFinite(ms) ? ms : undefined;
         environmentalBlockHost = typeof line.host === "string" ? line.host : undefined;
+        const check = PREFLIGHT_CHECKS[String(line.verdict)];
+        refusedCheck = check && { runId, ...check };
       } else if (last === "blocked") {
         environmentalRuns.clear();
         environmentalBlockMs = undefined;
@@ -3825,10 +3873,14 @@ export function independentFailureLatch(
   if (last === "blocked" && environmentalBlockMs !== undefined) {
     const now = nowMs ?? (index?.rows === lines ? index.latestTsMs : latestLedgerTsMs(lines)) ?? environmentalBlockMs;
     const past = environmentalRuns.size - MAX_ENVIRONMENTAL_REOFFERS;
+    // W1-T18448: the doubled wait stands for a fault that lasts. A check proven since says it is over: one cooldown is enough.
+    const over = past > 0 && refusedCheck !== undefined && checkProvenSince(
+      lines, environmentalBlockMs, refusedCheck, refusedProviders.get(`${refusedCheck.step} ${refusedCheck.runId}`), index);
+    const waitMs = ENVIRONMENTAL_BLOCK_COOLDOWN_MS * 2 ** (over ? 0 : Math.max(0, past));
     if (past > 0
-      ? now - environmentalBlockMs >= ENVIRONMENTAL_BLOCK_COOLDOWN_MS * 2 ** past
+      ? now - environmentalBlockMs >= waitMs
       : environmentChangedSince(lines, environmentalBlockMs, environmentalBlockHost, now, index)) return { blocked: false };
-    retryAtMs = environmentalBlockMs + ENVIRONMENTAL_BLOCK_COOLDOWN_MS * 2 ** Math.max(0, past);
+    retryAtMs = environmentalBlockMs + waitMs;
   }
   return { blocked: last === "blocked", ...(retryAtMs !== undefined ? { retryAtMs } : {}) };
 }

@@ -3,7 +3,8 @@
  *
  * A project thread cannot reach the host, so every ledger question waited for a host session to run a script by hand.
  * A thread now commits `requests/<id>.json` to the `log-requests` branch. The daemon it names marks the request seen,
- * runs one fold at a time in a low-priority child that is given no credential, and commits `answers/<id>.md`.
+ * reads the ledger once for all waiting requests of a similar window (W1-T18374), in one low-priority child that is given no
+ * credential, and commits every `answers/<id>.md` of that read together.
  *
  * INVARIANT answers-change-nothing: a pass never posts a status, comment or pull request, never writes any ref but
  * `refs/heads/log-requests`, refuses a destination GitHub does not report private (checked before every write), and
@@ -17,9 +18,9 @@ import type { Clock } from "./clock.js";
 import {
   LOG_REQUEST_MAX_BYTES, logRequestClass, logRequestGuide, parseLogRequest, renderLogAnswer, renderLogRefusal, type LogRequest, type LogRequestAnswer,
 } from "./log-request.js";
-import { planDestinationRepository } from "./plan-destination.js";
+import { privateRecordsDestination, registryInstanceName, type EscalationRegistryRead } from "./plan-destination.js";
 import { ghMirrorApi, type GhJsonCall, type MirrorApi } from "./review-reasons-mirror.js";
-import { readMemoryHeadroom } from "./test-slot.js";
+import { rankTestSlotChildForOutOfMemory, readMemoryRoom, type MemoryRoom } from "./test-slot.js";
 
 type Row = Record<string, unknown>;
 
@@ -29,6 +30,8 @@ export const LOG_REQUEST_BRANCH = "log-requests";
 export const LOG_REQUEST_CLOSED_STEP = "log_request.closed";
 /** One row per pass that failed; the request stays open for the next pass. */
 export const LOG_REQUEST_PASS_FAILED_STEP = "log_request.pass_failed";
+/** What a pass came to: one row for the first pass after a start, for each change, and at least every {@link LOG_REQUEST_TRACE_MS}. */
+export const LOG_REQUEST_PASS_STEP = "log_request.pass";
 export const LOG_REQUEST_CHILD_FLAG = "--log-request-child";
 
 const GIB = 1024 ** 3;
@@ -37,18 +40,45 @@ export const LOG_REQUEST_START_BYTES = 5 * GIB;
 export const LOG_REQUEST_LIGHT_START_BYTES = 3.5 * GIB;
 /** A running fold stops itself below this, and its request waits for memory again. */
 export const LOG_REQUEST_STOP_BYTES = 3 * GIB;
-const LIGHT_WINDOW_MS = 24 * 60 * 60_000;
+const DAY_MS = 24 * 60 * 60_000;
+/** How far back each shared read goes, in the order the reads run (W1-T18449). A read opens the archives from its oldest `since`
+ *  to now, so a recent request must not share one with a day from last month. A day of slack covers a request that has waited. */
+const READ_REACHES_MS = [2 * DAY_MS, 8 * DAY_MS, Infinity] as const;
 export const LOG_REQUEST_CHILD_HEAP_MB = 1_024;
+
+const MIB = 1024 ** 2;
+/** A container under this limit can never show the free memory a large one must, so it is judged by what one read can use (W1-T18390). */
+export const LOG_REQUEST_SMALL_CONTAINER_BYTES = 8 * GIB;
+export const LOG_REQUEST_SMALL_HEAP_MB = 512;
+/** The most a read holds under that heap. MEASURED 2026-12-23: 646 MiB with the heap full, 327 MiB for a real read of 403,000 rows. */
+export const LOG_REQUEST_SMALL_MOST_BYTES = 768 * MIB;
+/** What a small container keeps free beside a running read; the read stops itself below it. */
+export const LOG_REQUEST_SMALL_STOP_BYTES = 384 * MIB;
+/** So even a read at its most leaves the container that reserve. */
+export const LOG_REQUEST_SMALL_START_BYTES = LOG_REQUEST_SMALL_MOST_BYTES + LOG_REQUEST_SMALL_STOP_BYTES;
+
+const isSmall = (room: MemoryRoom): boolean => room.container !== undefined && room.container.limit < LOG_REQUEST_SMALL_CONTAINER_BYTES;
+
+/**
+ * The free memory a read is judged by: the smaller of the host's and the container's. In a small container that has
+ * `smallNeeds` bytes left the container has no say, and the host's reading decides as everywhere else.
+ */
+export function logRequestHeadroom(smallNeeds: number, room: MemoryRoom = readMemoryRoom()): number | undefined {
+  if (room.container === undefined || (isSmall(room) && room.container.free >= smallNeeds)) return room.host;
+  return Math.min(room.host ?? Infinity, room.container.free);
+}
 /** The child's exit code when it stopped to give memory back. */
 export const LOG_REQUEST_MEMORY_EXIT = 75;
 /** How often the branch head is read. */
 export const LOG_REQUEST_POLL_MS = 120_000;
+/** The longest a daemon that looks for requests stays without a row, so a longer silence means that it doesn't look. */
+export const LOG_REQUEST_TRACE_MS = 60 * 60_000;
 /** Daemon restarts end a fold; a request that has been cut off this often is too long to finish between two. */
 export const LOG_REQUEST_ATTEMPTS = 3;
 /** How long a request for another instance may stay unseen before the core daemon says that nobody took it. */
 export const LOG_REQUEST_UNSEEN_MS = 60 * 60_000;
 
-export type LogRequestRun = { outcome: "answered"; answer: LogRequestAnswer } | { outcome: "memory" } | { outcome: "failed"; why: string };
+export type LogRequestRun = { outcome: "answered"; answers: LogRequestAnswer[] } | { outcome: "memory" } | { outcome: "failed"; why: string };
 
 export interface LogRequestPorts {
   destination: () => { owner: string; repo: string } | { off: string };
@@ -58,15 +88,17 @@ export interface LogRequestPorts {
   /** True on the core daemon, which closes requests that no daemon can take. */
   primary: boolean;
   headroom: () => number | undefined;
-  run: (requestText: string) => Promise<LogRequestRun>;
+  /** One read of the ledger for all of `requestTexts`; the answers come back in their order. */
+  run: (requestTexts: readonly string[]) => Promise<LogRequestRun>;
   log: (step: string, extra: Row) => void;
   clock: Clock;
 }
 
-/** The names a daemon for `repo` answers to: `remudero` is also `core`, and `remudero-site` is also `site`. */
-export function logRequestInstanceNames(repo: string): string[] {
+/** The names a daemon for `repo` answers to: `remudero` is also `core`, `remudero-site` is also `site`, and any is also what the registry calls it. */
+export function logRequestInstanceNames(repo: string, registered?: string): string[] {
   const name = repo.toLowerCase();
-  return name === "remudero" ? ["core", name] : name.startsWith("remudero-") ? [name.slice("remudero-".length), name] : [name];
+  const names = name === "remudero" ? ["core", name] : name.startsWith("remudero-") ? [name.slice("remudero-".length), name] : [name];
+  return registered === undefined ? names : [...new Set([...names, registered.toLowerCase()])];
 }
 
 const blobSha = (text: string): string => createHash("sha1").update(`blob ${Buffer.byteLength(text)}\0${text}`).digest("hex");
@@ -75,8 +107,12 @@ const REQUEST_PATH = /^requests\/([a-z0-9][a-z0-9-]{2,60})\.json$/;
 const seenPath = (id: string): string => `seen/${id}.json`;
 const answerPath = (id: string): string => `answers/${id}.md`;
 
+/** One request by its name, more by their number. */
+const named = (requests: ReadonlyArray<{ id: string }>): string => (requests.length === 1 ? requests[0]!.id : `${requests.length} requests`);
+
 interface TreeEntry { sha: string; size: number }
 interface Seen { state: string; attempts: number }
+interface OpenRequest { id: string; text: string; request: LogRequest; seen: Seen }
 
 /** The branch as one pass uses it. Every write re-reads the head, so it never undoes a commit made meanwhile. */
 function branchOf(ports: LogRequestPorts, destination: { owner: string; repo: string }) {
@@ -132,17 +168,33 @@ function branchOf(ports: LogRequestPorts, destination: { owner: string; repo: st
   return { head, files, text, write };
 }
 
-export type LogRequestPassResult = { state: "off" | "idle" | "waiting" | "failed"; why?: string } | { state: "closed"; id: string; outcome: "answered" | "refused" };
+export type LogRequestPassResult = { state: "off" | "idle" | "waiting" | "failed"; why?: string } | { state: "closed"; answered: string[]; refused: string[] };
 
 /**
- * One daemon's pass over the branch, closing at most one request. It holds the last branch head it found nothing to do
+ * One daemon's pass over the branch. It holds the last branch head it found nothing to do
  * at, so an unchanged branch costs one read every {@link LOG_REQUEST_POLL_MS}. Never throws.
  */
 export function createLogRequestPass(ports: LogRequestPorts): () => Promise<LogRequestPassResult> {
   let lastPollMs = -Infinity;
   let settledHead: string | undefined;
-  /** When this daemon first saw each open request. A Map keeps that order, so it is also the order they are answered in. */
+  /** When this daemon first saw each open request. */
   const firstSeenMs = new Map<string, number>();
+  /** How many requests the next read of a window length takes, after one was stopped. */
+  const takeNext = new Map<number, number>();
+  /** The last {@link LOG_REQUEST_PASS_STEP} row, and when it was written. */
+  let traced = "";
+  let tracedAtMs = -Infinity;
+  /** Closed requests have rows of their own, and a failed pass has one each time; those two only end the silence. */
+  const trace = (result: LogRequestPassResult): LogRequestPassResult => {
+    const row = { state: result.state, open: firstSeenMs.size, ...("why" in result ? { why: result.why } : {}) };
+    const text = JSON.stringify(row);
+    if (text !== traced || ports.clock.now() - tracedAtMs >= LOG_REQUEST_TRACE_MS) {
+      if (result.state !== "closed" && result.state !== "failed") ports.log(LOG_REQUEST_PASS_STEP, { ...row, instance: ports.instance[0] });
+      traced = text;
+      tracedAtMs = ports.clock.now();
+    }
+    return result;
+  };
 
   const pass = async (): Promise<LogRequestPassResult> => {
     const destination = ports.destination();
@@ -154,12 +206,20 @@ export function createLogRequestPass(ports: LogRequestPorts): () => Promise<LogR
     const files = head === undefined ? new Map<string, TreeEntry>() : await branch.files(head);
     if (ports.primary && files.get("README.md")?.sha !== blobSha(guide)) await branch.write("log-requests: write the guide (W1-T18063)", { "README.md": guide });
 
-    const close = async (id: string, outcome: "answered" | "refused", page: string, extra: Row): Promise<LogRequestPassResult> => {
-      const commit = await branch.write(`log-requests: ${outcome === "answered" ? "answer" : "refuse"} ${id} (W1-T18063)`, { [answerPath(id)]: page });
-      ports.log(LOG_REQUEST_CLOSED_STEP, { request: id, outcome, instance: ports.instance[0], commit, ...extra });
-      return { state: "closed", id, outcome };
+    const answered: string[] = [];
+    const refused: string[] = [];
+    /** Closes requests in one commit: a page and one row for each. */
+    const close = async (pages: ReadonlyArray<{ id: string; page: string; why?: string; extra?: Row }>): Promise<void> => {
+      if (pages.length === 0) return;
+      const verb = pages.every((p) => p.why !== undefined) ? "refuse" : "answer";
+      const commit = await branch.write(`log-requests: ${verb} ${named(pages)}`, Object.fromEntries(pages.map((p) => [answerPath(p.id), p.page])));
+      for (const { id, why, extra } of pages) {
+        (why === undefined ? answered : refused).push(id);
+        ports.log(LOG_REQUEST_CLOSED_STEP, { request: id, outcome: why === undefined ? "answered" : "refused", instance: ports.instance[0], commit,
+          ...(why === undefined ? {} : { why }), ...extra });
+      }
     };
-    const refuse = (id: string, why: string): Promise<LogRequestPassResult> => close(id, "refused", renderLogRefusal(id, why, ports.clock.iso()), { why });
+    const refusal = (id: string, why: string) => ({ id, why, page: renderLogRefusal(id, why, ports.clock.iso()) });
 
     const open = new Map([...files].sort((a, b) => a[0].localeCompare(b[0])).flatMap(([path, entry]) => {
       const id = REQUEST_PATH.exec(path)?.[1];
@@ -169,55 +229,81 @@ export function createLogRequestPass(ports: LogRequestPorts): () => Promise<LogR
     for (const id of open.keys()) if (!firstSeenMs.has(id)) firstSeenMs.set(id, ports.clock.now());
 
     let waiting = false;
-    for (const [id, since] of [...firstSeenMs]) {
+    const refusals: Array<ReturnType<typeof refusal>> = [];
+    const mine: OpenRequest[] = [];
+    for (const [id, since] of firstSeenMs) {
       const entry = open.get(id)!;
       const oversized = entry.size > LOG_REQUEST_MAX_BYTES;
       const text = oversized ? "" : await branch.text(entry);
       const parsed = oversized ? { ok: false as const, why: `the request is larger than ${LOG_REQUEST_MAX_BYTES} bytes` } : parseLogRequest(text);
-      const named = parsed.ok ? parsed.request.instance : "instance" in parsed ? parsed.instance : undefined;
-      if (named !== undefined && !ports.instance.includes(named)) {
+      const instance = parsed.ok ? parsed.request.instance : "instance" in parsed ? parsed.instance : undefined;
+      if (instance !== undefined && !ports.instance.includes(instance)) {
         if (!ports.primary || files.has(seenPath(id))) continue;
-        if (ports.clock.now() - since >= LOG_REQUEST_UNSEEN_MS) return await refuse(id, `no daemon answers for "${named}": it is not running, it is parked, or no instance has that name`);
-        waiting = true;
+        if (ports.clock.now() - since >= LOG_REQUEST_UNSEEN_MS) refusals.push(refusal(id, `no daemon answers for "${instance}": it is not running, it is parked, or no instance has that name`));
+        else waiting = true;
         continue;
       }
       if (!parsed.ok) {
-        if (named === undefined && !ports.primary) continue;
-        return await refuse(id, parsed.why);
+        if (instance !== undefined || ports.primary) refusals.push(refusal(id, parsed.why));
+        continue;
       }
-      // W1-T18284: a request that waits for memory holds back no smaller one behind it.
-      const result = await answer(id, text, parsed.request, files.get(seenPath(id)));
-      if (result.state !== "waiting") return result;
-      waiting = true;
+      const mark = files.get(seenPath(id));
+      const seen: Seen = mark === undefined ? { state: "new", attempts: 0 } : JSON.parse(await branch.text(mark)) as Seen;
+      if (seen.attempts >= LOG_REQUEST_ATTEMPTS) refusals.push(refusal(id, `the read was cut off ${seen.attempts} times by a daemon restart; ask for a shorter window or fewer steps`));
+      else mine.push({ id, text, request: parsed.request, seen });
     }
+    await close(refusals);
+    const now = ports.clock.now();
+    const reachMs = ({ request }: OpenRequest): number => now - request.sinceMs;
+    const isLight = ({ request }: OpenRequest): boolean => (request.untilMs ?? now) - request.sinceMs <= DAY_MS;
+    for (const [at, furthest] of READ_REACHES_MS.entries()) {
+      const group = mine.filter((r) => reachMs(r) <= furthest && reachMs(r) > (READ_REACHES_MS[at - 1] ?? -Infinity))
+        .sort((a, b) => b.request.sinceMs - a.request.sinceMs);
+      if (group.length > 0 && !(await readTogether(group, furthest))) waiting = true;
+    }
+    if (answered.length + refused.length > 0) return { state: "closed", answered, refused };
     settledHead = waiting ? undefined : head;
     return { state: waiting ? "waiting" : "idle" };
 
-    async function answer(id: string, text: string, request: LogRequest, mark: TreeEntry | undefined): Promise<LogRequestPassResult> {
-      const seen: Seen = mark === undefined ? { state: "new", attempts: 0 } : JSON.parse(await branch.text(mark)) as Seen;
-      const note = async (state: string, attempts: number): Promise<void> => {
-        await branch.write(`log-requests: ${id} is ${state} (W1-T18063)`,
-          { [seenPath(id)]: `${JSON.stringify({ instance: ports.instance[0], state, attempts, at: ports.clock.iso() })}\n` });
-      };
-      if (seen.attempts >= LOG_REQUEST_ATTEMPTS) {
-        return refuse(id, `the read was cut off ${seen.attempts} times by a daemon restart; ask for a shorter window or fewer steps`);
+    /** Marks requests in one commit; one that already says so is not marked again. */
+    async function mark(requests: readonly OpenRequest[], state: string, attempts: (seen: Seen) => number): Promise<void> {
+      const changed = requests.filter(({ seen }) => seen.state !== state || seen.attempts !== attempts(seen));
+      if (changed.length === 0) return;
+      await branch.write(`log-requests: ${named(changed)} ${changed.length === 1 ? "is" : "are"} ${state}`, Object.fromEntries(changed.map(({ id, seen }) =>
+        [seenPath(id), `${JSON.stringify({ instance: ports.instance[0], state, attempts: attempts(seen), at: ports.clock.iso() })}\n`])));
+    }
+
+    /** One read for `group`, the shortest reach first. False while any of it still waits. */
+    async function readTogether(group: readonly OpenRequest[], furthest: number): Promise<boolean> {
+      const free = ports.headroom() ?? 0;
+      // A window of up to a day needs less memory, so it goes ahead of the longer ones that still wait for theirs.
+      const fits = group.filter((r) => free >= (isLight(r) ? LOG_REQUEST_LIGHT_START_BYTES : LOG_REQUEST_START_BYTES));
+      await mark(group.filter((r) => !fits.includes(r)), "waiting for memory", (seen) => seen.attempts);
+      if (fits.length === 0) return false;
+      // A restart ends a read as a stop does, but forgets `takeNext`; the marks on the branch still say how often it happened.
+      const cutOff = Math.max(...fits.map((r) => r.seen.attempts));
+      const batch = fits.slice(0, takeNext.get(furthest) ?? Math.ceil(fits.length / 2 ** cutOff));
+      const asked = batch.map((r) => ({ ...r, seen: { state: "running", attempts: r.seen.attempts + 1 } }));
+      await mark(batch, "running", (seen) => seen.attempts + 1);
+      const run = await ports.run(batch.map((r) => r.text));
+      if (run.outcome === "answered") {
+        takeNext.delete(furthest);
+        await close(batch.map(({ id, text, request }, i) => {
+          const answer = run.answers[i]!;
+          const violation = automationRedactionViolation(answer);
+          return violation !== undefined ? refusal(id, `the answer was withheld by the ${violation.code} check`)
+            : { id, page: renderLogAnswer(id, text, answer, ports.clock.iso()), extra: { form: request.form, rows: answer.read.rows, files: answer.read.files, shared: batch.length } };
+        }));
+        return batch.length === group.length;
       }
-      const light = (request.untilMs ?? ports.clock.now()) - request.sinceMs <= LIGHT_WINDOW_MS;
-      const free = ports.headroom();
-      if (free === undefined || free < (light ? LOG_REQUEST_LIGHT_START_BYTES : LOG_REQUEST_START_BYTES)) {
-        if (seen.state !== "waiting for memory") await note("waiting for memory", seen.attempts);
-        return { state: "waiting", why: "memory" };
+      if (run.outcome === "failed" && batch.length === 1) {
+        await close([refusal(batch[0]!.id, `the read failed: ${run.why}`)]);
+        return group.length === 1;
       }
-      await note("running", seen.attempts + 1);
-      const run = await ports.run(text);
-      if (run.outcome === "memory") {
-        await note("waiting for memory", seen.attempts);
-        return { state: "waiting", why: "memory" };
-      }
-      if (run.outcome === "failed") return refuse(id, `the read failed: ${run.why}`);
-      const violation = automationRedactionViolation(run.answer);
-      if (violation !== undefined) return refuse(id, `the answer was withheld by the ${violation.code} check`);
-      return close(id, "answered", renderLogAnswer(id, text, run.answer, ports.clock.iso()), { form: request.form, rows: run.answer.read.rows, files: run.answer.read.files });
+      // Half as many next time, those with the shortest reach, so a read that was stopped still gets some of them answered.
+      takeNext.set(furthest, Math.max(1, Math.floor(batch.length / 2)));
+      await mark(asked, run.outcome === "memory" ? "waiting for memory" : "waiting for a smaller read", (seen) => seen.attempts - 1);
+      return false;
     }
   };
 
@@ -226,12 +312,12 @@ export function createLogRequestPass(ports: LogRequestPorts): () => Promise<LogR
     if (nowMs - lastPollMs < LOG_REQUEST_POLL_MS) return { state: "idle" };
     lastPollMs = nowMs;
     try {
-      return await pass();
+      return trace(await pass());
     } catch (e) {
       // deliberate: a failed pass is one row naming the error; the request stays open and the next pass tries again.
       const error = errorText(e);
       ports.log(LOG_REQUEST_PASS_FAILED_STEP, { error });
-      return { state: "failed", why: error };
+      return trace({ state: "failed", why: error });
     }
   };
 }
@@ -243,17 +329,21 @@ export interface LogRequestChildOptions {
   spawnChild?: typeof spawn;
   setPriority?: (pid: number, niceness: number) => void;
   env?: NodeJS.ProcessEnv;
+  /** The daemon's ledger writer: with it, the kernel is told to end this child first when memory runs out. */
+  log?: (step: string, extra?: Row) => void;
+  room?: () => MemoryRoom;
 }
 
 /**
- * Runs one request in a child at the lowest priority. The child gets the request on stdin, which stays open: when this
+ * Runs one read in a child at the lowest priority. The child gets the requests on stdin, which stays open: when this
  * daemon ends, the pipe closes and the child ends with it. It is handed no credential, because it calls nothing.
  */
-export function logRequestChildRunner(opts: LogRequestChildOptions): (requestText: string) => Promise<LogRequestRun> {
-  return (requestText) => new Promise((resolve) => {
+export function logRequestChildRunner(opts: LogRequestChildOptions): (requestTexts: readonly string[]) => Promise<LogRequestRun> {
+  return (requestTexts) => new Promise((resolve) => {
     const env = opts.env ?? process.env;
+    const small = isSmall((opts.room ?? readMemoryRoom)());
     const child = (opts.spawnChild ?? spawn)(process.execPath,
-      [...(opts.execArgv ?? process.execArgv), `--max-old-space-size=${LOG_REQUEST_CHILD_HEAP_MB}`, opts.entry, LOG_REQUEST_CHILD_FLAG, opts.stateDir],
+      [...(opts.execArgv ?? process.execArgv), `--max-old-space-size=${small ? LOG_REQUEST_SMALL_HEAP_MB : LOG_REQUEST_CHILD_HEAP_MB}`, opts.entry, LOG_REQUEST_CHILD_FLAG, opts.stateDir],
       { stdio: ["pipe", "pipe", "pipe"], env: Object.fromEntries(["PATH", "HOME", "TMPDIR", "LANG", "TZ"].flatMap((k) => (env[k] === undefined ? [] : [[k, env[k]]]))) });
     let out = "";
     let err = "";
@@ -265,14 +355,16 @@ export function logRequestChildRunner(opts: LogRequestChildOptions): (requestTex
       if (code === LOG_REQUEST_MEMORY_EXIT) return resolve({ outcome: "memory" });
       if (code === 0) {
         try {
-          return resolve({ outcome: "answered", answer: JSON.parse(out) as LogRequestAnswer });
+          const answers = JSON.parse(out) as LogRequestAnswer[];
+          if (answers.length === requestTexts.length) return resolve({ outcome: "answered", answers });
+          return resolve({ outcome: "failed", why: "the child did not answer every request" });
         } catch {
           // deliberate: a cut-off answer is a failed read, and the requester is told so.
           return resolve({ outcome: "failed", why: "the child ended without a whole answer" });
         }
       }
       const heap = /heap out of memory|heap limit/i.test(err);
-      resolve({ outcome: "failed", why: heap ? "it needed more than 1 GiB of memory; ask for a shorter window or fewer steps"
+      resolve({ outcome: "failed", why: heap ? `it needed more than ${small ? "512 MiB" : "1 GiB"} of memory; ask for a shorter window or fewer steps`
         : `the child ended with ${signal ?? `code ${String(code)}`}: ${logRequestClass(err.trim().split("\n").at(-1) ?? "")}` });
     });
     if (child.pid !== undefined) {
@@ -282,21 +374,20 @@ export function logRequestChildRunner(opts: LogRequestChildOptions): (requestTex
         // deliberate: the child already ended, or this host refuses the call: the fold is bounded by its memory checks either way.
       }
     }
-    child.stdin!.write(`${JSON.stringify(requestText)}\n`);
+    if (opts.log !== undefined) rankTestSlotChildForOutOfMemory(child.pid, "log-read", opts.log);
+    child.stdin!.write(`${JSON.stringify(requestTexts)}\n`);
   });
 }
 
-/** The daemon's live ports: the named private ops repository, `gh`, and one child over the ledger beside `stateDir`. */
-export function liveLogRequestPorts(o: { stateDir: string; repo: string; primary: boolean; entry: string; execArgv?: readonly string[]; gh: GhJsonCall;
-  clock: Clock; log: (step: string, extra: Row) => void }): LogRequestPorts {
+/** The daemon's live ports: the private repository of `owner`/`repo`, `gh`, and one child over the ledger beside `stateDir`. */
+export function liveLogRequestPorts(o: { stateDir: string; owner: string; repo: string; primary: boolean; entry: string; execArgv?: readonly string[]; gh: GhJsonCall;
+  clock: Clock; log: (step: string, extra?: Row) => void; registry?: EscalationRegistryRead }): LogRequestPorts {
+  const code = `${o.owner}/${o.repo}`;
   return {
-    destination: () => {
-      const named = planDestinationRepository(o.stateDir);
-      if (named.outcome === "named") return { owner: named.owner, repo: named.repo };
-      return { off: named.outcome === "unreadable" ? named.reason : "no private plan destination is named" };
-    },
-    api: ghMirrorApi(o.gh), instance: logRequestInstanceNames(o.repo), primary: o.primary, headroom: () => readMemoryHeadroom(),
-    run: logRequestChildRunner({ entry: o.entry, stateDir: o.stateDir, ...(o.execArgv === undefined ? {} : { execArgv: o.execArgv }) }),
+    destination: privateRecordsDestination({ stateDir: o.stateDir, code, reader: "log-requests", log: o.log, registry: o.registry }),
+    api: ghMirrorApi(o.gh), instance: logRequestInstanceNames(o.repo, registryInstanceName(code, o.registry)), primary: o.primary,
+    headroom: () => logRequestHeadroom(LOG_REQUEST_SMALL_START_BYTES),
+    run: logRequestChildRunner({ entry: o.entry, stateDir: o.stateDir, log: o.log, ...(o.execArgv === undefined ? {} : { execArgv: o.execArgv }) }),
     log: o.log, clock: o.clock,
   };
 }

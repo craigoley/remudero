@@ -142,6 +142,8 @@ async function drive(opts: {
   ledgerSeed?: Array<Record<string, unknown>>;
   routes: GhShimRoute[];
   gateExitCode?: 0 | 73;
+  /** The verb's own words, when they are not just the ids. */
+  args?: string[];
 }): Promise<Drive> {
   const origin = gitRepo({ bare: true, kind: "t4706-origin" });
   const seed = gitRepo({ kind: "t4706-seed" });
@@ -214,7 +216,7 @@ async function drive(opts: {
     process.env.HOME = home;
     process.env.PATH = `${shim.dir}:${savedPath}`;
     process.env.RMD_HARNESS_HOOKS_DIR = hooks;
-    await withLiveWritesAllowed(() => approveCommand(opts.ids, { config: config as never }));
+    await withLiveWritesAllowed(() => approveCommand(opts.args ?? opts.ids, { config: config as never }));
   } catch (e) {
     error = e;
   } finally {
@@ -333,6 +335,38 @@ test("a valid batch's PR lists only the files it wrote — MASTER-PLAN.md only w
     assert.deepEqual(changedFilesBlockDrift(bodies[0], diff), { missing: [], extra: [] }, `Changed files is the diff (withBullet=${withBullet})`);
     assert.equal(bodies[0].includes("MASTER-PLAN.md"), withBullet, "no filing criterion or listing names an unwritten MASTER-PLAN.md");
   }
+});
+
+test("W1-T18376: one draft that can't be filed is refused by name, and the others are filed together", async () => {
+  const ids = ["P-EACH-A", "P-EACH-BAD", "P-EACH-B", "P-EACH-C"];
+  const d = await drive({
+    ids,
+    args: ["--each", ...ids],
+    drafts: {
+      "P-EACH-A": draftFor("P-EACH-A", "Rotate the quux ledger for the each fixture", "src/lib/ledger.ts"),
+      "P-EACH-BAD": draftFor("P-EACH-BAD", "Index the zorble registry for the each fixture", "src/lib/relint.ts", "master-plan"),
+      "P-EACH-B": draftFor("P-EACH-B", "Trim the wibble cache under a memory squeeze", "src/lib/relint.ts"),
+      "P-EACH-C": draftFor("P-EACH-C", "Name the frobnicator in its own refusal", "src/lib/ledger.ts"),
+    },
+    routes: BATCH_ROUTES,
+  });
+  const steps = JSON.stringify(d.ledger.map((l) => [l.step, l.task_id, l.error]));
+  assert.equal(d.error, undefined, `a refused member is recorded, never thrown; ${String(d.error)}; steps=${steps}`);
+  const approved = d.ledger.filter((l) => l.step === "ratify.approved");
+  assert.deepEqual(approved.map((l) => l.task_id).sort(), ["P-EACH-A", "P-EACH-B", "P-EACH-C"], `each filed id keeps its own row; steps=${steps}`);
+  const of = (id: string) => approved.find((l) => l.task_id === id)?.branch;
+  assert.equal(of("P-EACH-B"), of("P-EACH-C"), "the half with no bad draft shares one branch");
+  assert.equal(runBranches(d.origin).length, 2, "the bad draft costs one more branch, not one for each id");
+  assert.match(String(d.ledger.find((l) => l.task_id === "P-EACH-BAD" && l.step === "approve.error")?.error), /repo "master-plan"/, `the bad one says why; steps=${steps}`);
+  const split = d.ledger.filter((l) => l.step === "approve.each_split");
+  assert.deepEqual(split.map((l) => [l.ids, l.groups]), [[4, 2], [2, 2]], `steps=${steps}`);
+});
+
+test("W1-T18376: --each takes proposal ids only", async (t) => {
+  t.mock.method(console, "error", () => {});
+  assert.equal(await approveCommand(["--each"]), 2);
+  assert.equal(await approveCommand(["--each", "P-A", "--note"]), 2);
+  assert.equal(await approveCommand(["--each", "P-A", "W1-T4"]), 2, "a task id takes the release path, never this one");
 });
 
 // ── A later approve joining an open ratify PR ──────────────────────────────────────────────
