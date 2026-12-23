@@ -174,3 +174,15 @@ test("W1-T17910: the local look reads no network and tells a pull request event 
   assert.deepEqual(p.ghCalls(), []);
   assert.equal(p.gitCalls(), "");
 });
+
+test("W1-T18324: a parked daemon wakes for a product note saved after it parked, not for an older one", (t) => {
+  const p = probe(t);
+  utimesSync(p.marker, START, START);
+  mkdirSync(join(p.state, "product-notes"));
+  const note = join(p.state, "product-notes", "note-0123456789abcdef.json");
+  writeFileSync(note, "{}");
+  utimesSync(note, START - 60, START - 60);
+  assert.equal(p.run(5, { mode: "local" }).status, 0);
+  utimesSync(note, START + 60, START + 60);
+  assert.equal(p.run(65, { mode: "local" }).status, 10);
+});

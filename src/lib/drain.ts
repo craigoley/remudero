@@ -1392,7 +1392,7 @@ export function isWorktreeNodeModulesRefusal(err: unknown): err is { reasonClass
 
 /** W1-T5344 — which kind of per-task DELIVERY failure ended a lane. */
 export type LaneDeliveryFailureClass =
-  | "command_failed" | "pr_open_refused" | "push_credential_missing" | "spawn_output_overflow" | "spawn_no_pid" | "run_failed";
+  | "command_failed" | "pr_open_refused" | "push_credential_missing" | "spawn_output_overflow" | "spawn_no_pid" | "run_failed" | "run_child_lost";
 
 /** W1-T5344 — a lane's rejection recognised as ONE TASK's delivery failure: its class and the
  *  first line of its message (the ledger carries no multi-line stderr). */
@@ -1438,10 +1438,12 @@ export const CREDENTIAL_REFUSAL_RE = /Bad credentials|HTTP 401|Authentication fa
  *  Match PR refusals by name/tag, not prose; importing pr-open.ts creates a
  *  daemon → drain → pr-open → self-sync → daemon cycle (cf. {@link isWorktreeNodeModulesRefusal}).
  *  W1-T18038 adds any error of a run that recorded its own failed ending: that task failed, not the scheduler.
+ *  W1-T18443 adds a lost run child, matched by name for the same import cycle: its process is gone, the scheduler's is not.
  *  Other in-process defects (W1-T2546 criterion 3), non-Errors and {@link CREDENTIAL_REFUSAL_RE} stay fatal.
  *  Callers check transient/spawn-infra/read-failure backoffs first. Shared with daemon settlement. */
 export function laneDeliveryFailure(err: unknown): LaneDeliveryFailure | undefined {
   if (isPrOpenRefusal(err)) return { failureClass: "pr_open_refused", firstLine: firstLineOf(err.message) };
+  if (err instanceof Error && err.name === "RunChildLostError") return { failureClass: "run_child_lost", firstLine: firstLineOf(err.message) };
   const overflow = spawnOutputOverflow(err);
   if (overflow) return overflow;
   if (err instanceof Error && SPAWN_NO_PID_RE.test(err.message)) return { failureClass: "spawn_no_pid", firstLine: firstLineOf(err.message) };

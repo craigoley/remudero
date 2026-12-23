@@ -55,6 +55,8 @@ import { gitRecommendationEvidence, RECOMMENDATION_SEED_PATH } from "../../lib/i
 import { censusRunDirs } from "../../lib/run-child-contract.js";
 import { loadTargetPlanForReload, loadTargetPlanOrEmptyWhenAbsent, plannedSequence, resolveReleasedIds, runDrain, targetPlanRevisionStore, type DrainDeps, type MergedSet, type OpenPrCheck } from "../../lib/drain.js";
 import { bootstrapConfirmed, fileTargetJobStore, ghProductBuildTarget, nativeTargetAdmission, readTargetExecution, type ProductBuildInstances } from "../../lib/product-build.js";
+import { productNotesPlanner, productNotesRunRecorded, type ProductNotesPlannerOptions } from "../../lib/product-notes.js";
+import { gardenPrState } from "../../lib/gardener.js";
 import { drainedQueuePlanner, findRegisteredProduct, planExpandSpawn, ProductPlanOperationService, refreshProductPlanCheckout, verifyProductPlanCheckout, type ProductPlanOperationOptions } from "../../lib/product-plan-operation.js";
 import { ghProductRepositoryProvider } from "../../lib/product-repository.js";
 import { operatorIdentityFromFile } from "../../lib/operator-identity-file.js";
@@ -141,7 +143,7 @@ import { createSlotPreparer } from "../../lib/serve-slots.js";
 import { asyncGit, checkReviewerCodeFreshnessAsync, testRunnerOnItsOwnCheckout } from "../../lib/self-sync.js";
 import { withLiveEditLadders } from "../../lib/live-edit-ladder.js";
 import { checkSharedPause, checkSharedPauseFresh, disposeSharedPauseRefresh, prepareSharedPause, clearKick, consumeDrainNow, consumeRestartInPlace, clearPrAction, consumeStop, isQuietHours, isRecyclePauseDetail, kickFilePath, pauseDetail, pendingKicks, pendingPrActions, stopDetail } from "../../lib/fleet-control.js";
-import { lastClosedWakePath, readSweepWakeMarker, sweepWakeMarkerPath, wireSweepWakeToDaemon, type SweepWakeWiring } from "../../lib/github-event-wake.js";
+import { lastClosedWakePath, readSweepWakeMarker, sweepWakeMarkerPath, watchPostedPasses, wireSweepWakeToDaemon, type SweepWakeWiring } from "../../lib/github-event-wake.js";
 import { publishOperatorGithubLogins } from "../../lib/operator-github-logins.js";
 import { createLiveMergeHold, createRefillReader, decideRefillRead } from "../../lib/refill-snapshot-reuse.js";
 import { startInstallationTokenRefresh } from "../../lib/github-app.js";
@@ -182,7 +184,8 @@ export function daemonDrainedQueueDeps(ctx: {
   expandGateway: (spawnExpand: ReturnType<typeof planExpandSpawn>) => RatifyCliHandle;
   /** Test seams for the product operation's GitHub reads; production omits them. */
   operation?: Partial<ProductPlanOperationOptions>;
-}): Pick<DaemonDeps, "drainedQueuePlan"> {
+  prState?: ProductNotesPlannerOptions["prState"];
+}): Pick<DaemonDeps, "drainedQueuePlan" | "planProductNotes"> {
   const { target } = ctx;
   if (target.isSelf || target.dryRun || ctx.explicitPlan) return {};
   const wanted = `${target.owner}/${target.repo}`.toLowerCase();
@@ -203,12 +206,19 @@ export function daemonDrainedQueueDeps(ctx: {
     },
     ...ctx.operation,
   });
+  const stateDir = join(ctx.root, "state");
+  const expand = ctx.expandGateway(planExpandSpawn());
   return {
+    // W1-T18324: the operator's notes on this product, planned even while other tasks are queued.
+    planProductNotes: productNotesPlanner({
+      repository, stateDir, checkout: ctx.checkout, ledgerPath: ctx.ledgerPath, gateway: ctx.gateway, otherGateways: [expand],
+      prState: ctx.prState ?? ((prUrl) => gardenPrState(target.owner, target.repo, prUrl, ghJsonAsync)),
+    }),
     drainedQueuePlan: drainedQueuePlanner({
-      repository, stateDir: join(ctx.root, "state"), checkout: ctx.checkout, ledgerPath: ctx.ledgerPath,
+      repository, stateDir, notesRunRecorded: () => productNotesRunRecorded(stateDir), checkout: ctx.checkout, ledgerPath: ctx.ledgerPath,
       findProduct: () => findRegisteredProduct(ctx.root, ctx.operatorUserIds().map((id) => `operator:${id}`), repository),
       proposeProduct: (actor, command, nextTasks) => operations.execute(actor, command, nextTasks),
-      gateway: ctx.gateway, expand: ctx.expandGateway(planExpandSpawn()),
+      gateway: ctx.gateway, expand,
     }),
   };
 }
@@ -3621,6 +3631,7 @@ export async function daemonCommand(
           ledgerPath,
           mergedLastDay: () => mergedInLastDayAsync(repoRoot),
           approve: (proposalId) => void fleetRatify.approve(proposalId),
+          approveEach: (proposalIds) => void fleetRatify.approveEach?.(proposalIds),
           escalateReplayStranded: (stranded) => escalateReplayStranded(stranded, { owner: target.owner, repo: target.repo, ledgerPath, runId }),
           handoffInFlight: (proposalId) => fleetRatify.inFlight(proposalId),
           sameFinding: fleetLaneSamenessJudge(config, log),
@@ -3642,6 +3653,7 @@ export async function daemonCommand(
         // interruptible clock with a heartbeat ticker could consume a wake without reconciling.
         sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
         sleepUntilSweepWake: githubEventWake.sleep,
+        watchPostedPasses: (onPass) => watchPostedPasses(config.root, onPass, log).close, // W1-T18328
         acknowledgeSweepWake: () => {
           // W1-T14893: the refill reader sees each wake the full sweep consumes.
           refillReader?.observeWake(readSweepWakeMarker(wakeMarkerPath));
@@ -4134,6 +4146,7 @@ export function retiringFleetLane(retirement: Pick<DaemonRetirement, "allows">,
       return retirement.allows("fleet_lane_file") ? merged : 0;
     },
     approve: (proposalId: string) => { if (retirement.allows("fleet_lane_file")) deps.approve(proposalId); },
+    ...(deps.approveEach ? { approveEach: (proposalIds: readonly string[]) => { if (retirement.allows("fleet_lane_file")) deps.approveEach!(proposalIds); } } : {}),
   };
 }
 

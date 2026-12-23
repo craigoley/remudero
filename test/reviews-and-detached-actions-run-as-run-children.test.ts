@@ -31,7 +31,7 @@ import { runAutomatedRetroSubprocess } from "#src/lib/retro-subprocess.js";
 import type { RunResult } from "#src/lib/run-result.js";
 import {
   adoptChildWork, buildFixDispatchEnvelope, childWorkCount, childWorkHoldsReviewKey, childWorkLeftRunning, detachedSweepActionCount,
-  detachSweepAction, detachedActionInFlight, drainDetachedSweepActions, installDetachedWorkHost, readFixDispatchEnvelope, resetChildWork, reviewAdmissionBound, runFixDispatchChild, runSweep,
+  detachSweepAction, detachedActionInFlight, drainDetachedSweepActions, installDetachedWorkHost, readFixDispatchEnvelope, resetChildWork, reviewAdmissionBound, runFixDispatchChild, runSweep, runSweepLightPass,
   type BuildSweepEffectsDeps, type DetachedActionKind, type FixDispatchChildPorts, type FixDispatchEnvelope, type OpenPrView, type SweepDeps,
 } from "#src/lib/sweep.js";
 import type { SweepCommandHost } from "#src/cli/commands/sweep.js";
@@ -659,11 +659,11 @@ test("W1-T9114: the production host starts a review as a child only where the le
   try {
     const spawned: Array<{ taskId: string; lane?: string; work?: DetachedWorkSpec }> = [];
     const settled = Promise.resolve(result("A"));
-    let spawnOutcome: "started" | "unavailable" = "started";
+    let spawnOutcome: "started" | "unavailable" = "started", aborts = 0;
     const spawn = (async (input: { taskId: string; lane?: string; work?: DetachedWorkSpec }) => {
       spawned.push(input);
       return spawnOutcome === "started"
-        ? { started: true, runId: "work-review-A-9", dir: f.root, pid: 1, settled, abort: async () => ({}) }
+        ? { started: true, runId: "work-review-A-9", dir: f.root, pid: 1, settled, abort: async () => { aborts++; return {}; } }
         : { started: false, reason: "no engine tree has been built yet" };
     }) as unknown as typeof spawnRunChild;
     let probes = 0;
@@ -682,6 +682,8 @@ test("W1-T9114: the production host starts a review as a child only where the le
 
     const launched = await ask(host("on"));
     assert.equal(launched?.runId, "work-review-A-9");
+    await launched?.abort?.();
+    assert.equal(aborts, 1, "W1-T18330: the sweep can stop the review child it started");
     assert.equal(spawned.length, 1);
     assert.equal(spawned[0]!.lane, "review", "the child reserves on the review class");
     assert.deepEqual(spawned[0]!.work, { kind: "review", prNumber: 7, headSha: "h".repeat(40), reviewKey: "review-key-7",
@@ -928,14 +930,14 @@ test("W1-T9114: a review the sweep starts as a child is held by the registry and
       taskId: "W1-T9114", reviewState: "success", checksState: "green", unmetCriteria: [], priorStrikes: 0, autoMergeArmed: false,
       lastActivityAt: new Date().toISOString(),
     };
-    let finish!: () => void;
+    let finish!: () => void, aborts = 0;
     const settled = new Promise<RunResult>((resolve) => { finish = () => resolve(result("W1-T9114")); });
     const asked: Array<{ reviewKey: string; reviewAttemptId: string | undefined; prNumber: number }> = [];
     installDetachedWorkHost({
       hosts: new Set(["review"]), mode: () => "on",
       spawnReview: async ({ pr: asking, reviewKey, reviewAttemptId }) => {
         asked.push({ reviewKey, reviewAttemptId, prNumber: asking.prNumber });
-        return { runId: "work-review-W1-T9114-1", settled };
+        return { runId: "work-review-W1-T9114-1", settled, abort: async () => { aborts++; } };
       },
     });
 
@@ -953,6 +955,13 @@ test("W1-T9114: a review the sweep starts as a child is held by the registry and
     await effects.postReview!(pr, { kind: "discriminate-only", judgedHeadSha: "b".repeat(40) });
     assert.equal(asked.length, 1);
     assert.equal(gateCalls.length, 1);
+
+    // W1-T18330: the sweep keeps the child's own stop, so a pass whose list and live read name another head ends this review.
+    const moved: OpenPrView = { ...pr, headSha: "c".repeat(40), checksState: "pending" };
+    await runSweepLightPass([moved], { ledgerPath: deps.ledgerPath, runId: "SWEEP-CHILD", readLedger: () => [], readActiveWorkerCount: () => 0,
+      appendLine: () => {}, arm: () => {}, close: () => {}, dispatchFix: () => {}, escalate: () => {}, postReview: () => {},
+      readLiveStateAtAct: () => ({ ok: true, state: "OPEN", headSha: moved.headSha }) });
+    assert.equal(aborts, 1);
 
     // The child ends: slot and key are released, and the next pass re-admits the PR.
     finish();

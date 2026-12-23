@@ -122,7 +122,8 @@ lane count. Every risky step ships behind a mode switch, shadow first.
 
    - For a lost run, the daemon ledgers `run_child.lost` with the stderr tail. It then settles the lane
      through the path a crashed in-process run takes today: `sweepInflightLocksWithReceipts` reaps the
-     lock, the task re-pends, and a receipt restores if one exists.
+     lock, the task re-pends, and a receipt restores if one exists. The loss ends only its lane: the
+     task waits before it is offered again, and the daemon runs on (W1-T18443).
    - The inflight lock (`state/inflight/<taskId>.lock`) records the child's pid, not the daemon's.
    - `orphanSweepRunActive` counts live adopted children, so `sweepOrphanWorkers` never kills the
      worker group of a live child.

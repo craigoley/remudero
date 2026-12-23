@@ -1,8 +1,8 @@
 import { existsSync, readFileSync } from "node:fs";
-import { open } from "node:fs/promises";
+import { open, stat } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { appendLedger } from "./ledger.js";
-import { readLedgerUnionRawLinesAsync, type LedgerGrepFsDeps, type LedgerUnionRawRead, type LedgerUnionRawReadOptions } from "./ledger-union.js";
+import { readLedgerUnionRawLinesAsync, rotationStatKey, type LedgerCorpusEntry, type LedgerGrepFsDeps, type LedgerUnionRawRead, type LedgerUnionRawReadOptions } from "./ledger-union.js";
 import { TASK_STATUSES, type Plan } from "./plan.js";
 import {
   buildBatchedGithub, buildLedgerIndex, dispatchesWithoutNewOwnedPr, infrastructureRefusal,
@@ -98,6 +98,16 @@ function noteLine(scan: WindowScan, line: string): void {
   }
 }
 
+/** Adds what one archive's lines noted to the window's. */
+function noteArchive(scan: WindowScan, archive: WindowScan): void {
+  scan.scanned += archive.scanned;
+  scan.malformed ??= archive.malformed;
+  if (archive.newestMs !== undefined && (scan.newestMs === undefined || archive.newestMs > scan.newestMs)) {
+    scan.newestMs = archive.newestMs;
+    scan.newestLine = archive.newestLine;
+  }
+}
+
 /** The first pass: every line is noted, and only the halted set's and the deploys' steps are kept. */
 function keepFigureSteps(scan: WindowScan): (line: string) => boolean {
   return line => {
@@ -112,6 +122,107 @@ function keepNamed(scan: WindowScan, tokens: string[], names?: (line: string) =>
     scan.scanned++;
     return line === scan.newestLine || tokens.some(name => line.includes(name)) || names?.(line) === true;
   };
+}
+
+/** What one reader took from one archive: enough to answer its next read without opening the archive again. */
+interface HeldArchive extends WindowScan {
+  key: string;
+  /** The lines naming one of these were kept, with the archive's newest-`ts` line in its place among them. */
+  tokens: ReadonlySet<string>;
+  lines: string[];
+  newestAt: number;
+}
+
+type HeldLines = (entry: LedgerCorpusEntry) => Promise<string[] | undefined>;
+interface HeldPass {
+  keep: (line: string) => boolean;
+  heldLines: HeldLines;
+  /** Holds what the read took from each archive it read whole, and lets go of those outside its window. */
+  finish: (unread: readonly string[]) => void;
+}
+
+/** One reader's archives, held in memory between checks. An archive never changes once written (its size and mtime are
+ *  checked all the same), so each is unpacked again only for a token it was not read for. The board's and the
+ *  independent reader's are separate, so neither figure rests on what the other one read. */
+class HeldArchives {
+  private archives = new Map<string, HeldArchive>();
+  private tokens: ReadonlySet<string> = new Set(FIGURE_STEP_TOKENS);
+
+  /** Has the archives read from now on held for `tokens` too. A read for other ones still opens what it needs. */
+  expect(tokens: readonly string[]): void {
+    if (tokens.some(name => !this.tokens.has(name))) this.tokens = new Set([...FIGURE_STEP_TOKENS, ...tokens]);
+  }
+
+  /** One read of the window for the lines naming `tokens`. `keep` judges the lines of the live file and the held ones;
+   *  an archive being read is judged here, in one look at each line. The `first` read notes the window into `scan`;
+   *  a later one also keeps the newest line that the first one noted. */
+  pass(scan: WindowScan, tokens: readonly string[], keep: (line: string) => boolean, first: boolean): HeldPass {
+    this.expect(tokens);
+    const wanted = [...this.tokens];
+    const inWindow = new Map<string, HeldArchive>();
+    let reading: HeldArchive | undefined;
+    let noted = false;
+    const settle = (): void => {
+      if (reading === undefined) return;
+      if (first) noteArchive(scan, reading);
+      else scan.scanned += reading.scanned;
+      reading = undefined;
+    };
+    return {
+      keep: line => {
+        if (reading === undefined) return keep(line);
+        if (noted) reading.scanned++;
+        else noteLine(reading, line);
+        if (line === reading.newestLine) reading.newestAt = reading.lines.length;
+        const newest = !first && line === scan.newestLine;
+        if (!wanted.some(name => line.includes(name))) return newest;
+        reading.lines.push(line);
+        return newest || tokens.some(name => line.includes(name));
+      },
+      heldLines: async entry => {
+        settle();
+        let key: string;
+        try {
+          key = rotationStatKey(await stat(entry.path));
+        } catch {
+          // deliberate: an archive that cannot be statted is left to the read, which reports it unread.
+          return undefined;
+        }
+        const held = this.archives.get(entry.path);
+        const same = held?.key === key ? held : undefined;
+        if (same && tokens.every(name => same.tokens.has(name))) {
+          inWindow.set(entry.path, same);
+          scan.scanned += same.scanned - same.lines.length;
+          return same.lines;
+        }
+        // An archive read before for other tokens has its newest line already.
+        noted = same !== undefined;
+        reading = { ...same, key, tokens: this.tokens, scanned: 0, lines: [], newestAt: 0 };
+        inWindow.set(entry.path, reading);
+        return undefined;
+      },
+      finish: unread => {
+        settle();
+        for (const path of unread) inWindow.delete(path);
+        for (const [path, held] of inWindow) {
+          // A malformed archive is read again each time, so every check refuses it as this one does.
+          if (held.malformed !== undefined) inWindow.delete(path);
+          else if (held.newestLine !== undefined && !held.lines.includes(held.newestLine)) {
+            held.lines.splice(held.newestAt, 0, held.newestLine);
+          }
+        }
+        this.archives = inWindow;
+      },
+    };
+  }
+}
+
+const heldArchives = { board: new Map<string, HeldArchives>(), independent: new Map<string, HeldArchives>() };
+
+function heldBy(reader: keyof typeof heldArchives, ledgerPath: string): HeldArchives {
+  let held = heldArchives[reader].get(ledgerPath);
+  if (!held) heldArchives[reader].set(ledgerPath, held = new HeldArchives());
+  return held;
 }
 
 const TASK_ID_SHAPE = /^[A-Za-z0-9]+(?:-[A-Za-z0-9]+)+$/;
@@ -134,11 +245,12 @@ function namesPlanTask(plan: Plan): (line: string) => boolean {
  *  not parse, as there. An unreadable rotation is skipped, as there; the board does not refuse an incomplete corpus.
  *  A live file that exists but cannot be read throws what reading it throws, as there. Two cases differ from there:
  *  a duplicate is matched on its exact text, not its re-serialised row, and a row that is not an object is dropped. */
-export async function readBoardLedgerWindow(path: string, opts: { keep: (line: string) => boolean }): Promise<LedgerLines> {
+export async function readBoardLedgerWindow(path: string, opts: { keep: (line: string) => boolean; held?: HeldPass }): Promise<LedgerLines> {
   const union = await readLedgerUnionRawLinesAsync(dirname(path), {
     liveFirst: true, order: "newest-first", rotationWindowMs: STATUS_BOARD_WINDOW_MS,
-    minRotations: STATUS_BOARD_MIN_ROTATIONS, keep: opts.keep,
+    minRotations: STATUS_BOARD_MIN_ROTATIONS, keep: opts.held?.keep ?? opts.keep, heldLines: opts.held?.heldLines,
   });
+  opts.held?.finish(union.unread);
   // The union read skips a live file it cannot read; readLedgerUnionBounded threw on it, so the board still does.
   if (union.liveFileRead) await readLiveFile(path);
   const rows: Row[] = [];
@@ -168,17 +280,21 @@ async function readLiveFile(path: string): Promise<void> {
 }
 
 async function boardFigures(options: ReaderAgreementOptions, stats: ReaderStats): Promise<ReaderFigures> {
-  const read = options.boardCorpus ?? readBoardLedgerWindow;
   const scan: WindowScan = { scanned: 0 };
-  const steps = await read(options.ledgerPath, { keep: keepFigureSteps(scan) });
+  const read = (tokens: string[], keep: (line: string) => boolean): LedgerLines | Promise<LedgerLines> =>
+    options.boardCorpus ? options.boardCorpus(options.ledgerPath, { keep }) : readBoardLedgerWindow(options.ledgerPath,
+      { keep, held: heldBy("board", options.ledgerPath).pass(scan, tokens, keep, tokens === FIGURE_STEP_TOKENS) });
+  const steps = await read(FIGURE_STEP_TOKENS, keepFigureSteps(scan));
   stats.kept += steps.length;
   if (!steps.present || steps.torn || scan.malformed !== undefined) {
     throw new Error("board ledger is missing or contains malformed rows");
   }
   const halted = haltedTasks(steps);
+  // Saves the other reader its second read. It still finds the halted tasks itself, and opens the archives for any other.
+  heldBy("independent", options.ledgerPath).expect(halted.map(token));
   let dispatchStreaks: Record<string, number> = {};
   if (halted.length > 0) {
-    const rows = await read(options.ledgerPath, { keep: keepNamed(scan, halted.map(token)) });
+    const rows = await read(halted.map(token), keepNamed(scan, halted.map(token)));
     stats.kept += rows.length;
     if (!rows.present || rows.torn) throw new Error("board ledger is missing or contains malformed rows");
     const index = buildLedgerIndex(rows);
@@ -256,11 +372,16 @@ async function independentFigures(options: ReaderAgreementOptions, stats: Reader
   const read = options.independentCorpus ?? readLedgerUnionRawLinesAsync;
   const scan: WindowScan = { scanned: 0 };
   // Each pass parses only the lines it kept, and its raw lines are dropped once parsed.
-  const readRows = async (keep: (line: string) => boolean): Promise<Row[]> => {
-    const union = await read(dirname(options.ledgerPath), {
+  // With `tokens`, an archive already read for them answers from memory.
+  const readRows = async (keep: (line: string) => boolean, tokens?: string[]): Promise<Row[]> => {
+    const held = tokens && !options.independentCorpus
+      ? heldBy("independent", options.ledgerPath).pass(scan, tokens, keep, tokens === FIGURE_STEP_TOKENS) : undefined;
+    const window: LedgerUnionRawReadOptions & { heldLines?: HeldLines } = {
       liveFirst: true, order: "newest-first", rotationWindowMs: STATUS_BOARD_WINDOW_MS,
-      minRotations: STATUS_BOARD_MIN_ROTATIONS, refuseIncomplete: true, keep,
-    });
+      minRotations: STATUS_BOARD_MIN_ROTATIONS, refuseIncomplete: true, keep: held?.keep ?? keep, heldLines: held?.heldLines,
+    };
+    const union = await read(dirname(options.ledgerPath), window);
+    held?.finish(union.unread);
     stats.scanned = scan.scanned;
     if (!union.ok || !union.liveFileRead || union.unclassified.length) throw new Error("independent ledger corpus is incomplete");
     if (scan.malformed !== undefined) throw scan.malformed;
@@ -271,9 +392,9 @@ async function independentFigures(options: ReaderAgreementOptions, stats: Reader
       return row as Row;
     });
   };
-  const steps = await readRows(keepFigureSteps(scan));
+  const steps = await readRows(keepFigureSteps(scan), FIGURE_STEP_TOKENS);
   const halted = haltedTasks(steps);
-  const rows = halted.length > 0 ? await readRows(keepNamed(scan, halted.map(token))) : [];
+  const rows = halted.length > 0 ? await readRows(keepNamed(scan, halted.map(token)), halted.map(token)) : [];
   const dispatchStreaks = Object.fromEntries(halted.map(id => [id, independentStreak(rows, id)]));
   const healthyDeploys: Record<string, string> = {};
   const deploys = steps.filter(row => row.step === "deploy.ok" && typeof row.ts === "string")
