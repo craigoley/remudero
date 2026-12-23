@@ -80,6 +80,8 @@ export interface AffectedSelection {
    *  not an ancestor of the base): census membership and the non-code full-run triggers then follow
    *  today's rules, and this says why. */
   readMapFallback?: string;
+  /** W1-T12505 — the sha of the read map that chose the readers of a path which forces a full run without one. */
+  readMapSha?: string;
 }
 
 /** Everything the selector decides from, as plain DATA — the selector itself reads nothing. */
@@ -124,14 +126,33 @@ const CONTRACT_FILE = /^(?:openapi\/daemon\.yaml|packages\/api-client\/src\/sche
 const READ_MAPPED = /^(?:(?:openapi|deploy|\.github)\/[\s\S]*|[\s\S]*\.json)$/;
 
 /** The two modelled contracts use content readers; other contract-tree paths force a full run.
- *  Other {@link READ_MAPPED} paths force one only when `readMapUsable` is false. */
-export function fullRunTrigger(changed: readonly string[], readMapUsable = false): string | undefined {
+ *  Other {@link READ_MAPPED} paths force one only where `readMapUsable` (for every path, or asked per path) is false. */
+export function fullRunTrigger(changed: readonly string[], readMapUsable: boolean | ((path: string) => boolean) = false): string | undefined {
+  const usable = typeof readMapUsable === "function" ? readMapUsable : () => readMapUsable;
   return changed.find((f) => {
     if (CONTRACT_FILE.test(f)) return false;
     if (/^(?:openapi|packages)\//.test(f)) return true;
-    return !(readMapUsable && READ_MAPPED.test(f)) &&
+    return !(READ_MAPPED.test(f) && usable(f)) &&
       (!MODELLED.test(f) || (f.startsWith("test/") && !SUITE.test(f) && !TEST_HELPER.test(f)));
   });
+}
+
+/** Whether the read map observes the readers of `path`. */
+export function isReadMappedPath(path: string): boolean {
+  return READ_MAPPED.test(path);
+}
+
+/** A root-level path, or one under a dot-directory: a child tool reads such files (package.json, .claude/settings.json)
+ *  without its suite naming them. */
+function readByUnnamingTools(path: string): boolean {
+  const dirs = path.split("/").slice(0, -1);
+  return dirs.length === 0 || dirs.some((dir) => dir.startsWith("."));
+}
+
+/** W1-T12505 — whether main's nightly read map can narrow a change to `path`: a read-mapped path that forces a full
+ *  run only for want of a map, and not one {@link readMapPathProblem} refuses (that map always holds unknown suites). */
+export function readMapCanNarrow(path: string): boolean {
+  return fullRunTrigger([path]) !== undefined && fullRunTrigger([path], true) === undefined && !readByUnnamingTools(path);
 }
 
 export const READ_MAP_FORMAT = "rmd-read-map-v2";
@@ -227,14 +248,15 @@ export function readReadMapInput(
   return map ? { map, drift: impactDrift(root, map.sha, base, run) } : { mapProblem: problem, drift: { changedSinceMap: [] } };
 }
 
-/** Why the read map cannot speak for a change, or undefined when it can. */
+/** The fallback reason of a map that some suite's unobserved reads keep from speaking. */
+const COVERAGE_INCOMPLETE = "read map descriptor coverage is incomplete";
+
+/** Why the read map cannot speak at all, or undefined when it can. {@link readMapPathProblem} refuses single paths. */
 export function readMapProblem(input: ReadMapInput | undefined): string | undefined {
   if (!input) return "no read map supplied";
   const map = input.map;
   if (!map) return `no read map (${input.mapProblem ?? "none supplied"})`;
-  if (!Array.isArray(map.unknownDescriptorSuites) || map.unknownDescriptorSuites.length > 0) {
-    return "read map descriptor coverage is incomplete";
-  }
+  if (!Array.isArray(map.unknownDescriptorSuites)) return "read map records no descriptor coverage";
   if (input.drift.distance === undefined) {
     return `read map ${map.sha.slice(0, 12)} is not an ancestor of the base (${input.drift.problem ?? "unknown"})`;
   }
@@ -243,6 +265,14 @@ export function readMapProblem(input: ReadMapInput | undefined): string | undefi
     return `read map ${map.sha.slice(0, 12)} is stale: ${input.drift.distance} commits behind the base, past its bound of ${bound}`;
   }
   return undefined;
+}
+
+/** W1-T12505 — why the read map cannot speak for one changed `path`, or undefined when it can. While any suite's reads
+ *  are unknown, a file a child tool reads without naming it could have a reader no rule finds. */
+export function readMapPathProblem(map: ReadMap, path: string): string | undefined {
+  const unknown = map.unknownDescriptorSuites.length;
+  if (unknown === 0 || !readByUnnamingTools(path)) return undefined;
+  return `${COVERAGE_INCOMPLETE} for ${unknown} suite(s), and a child tool may read ${path} without its suite naming it`;
 }
 
 /** `dir`'s ancestors, nearest first, ending at the repo root (""): `a/b` → `a/b`, `a`, `""`. */
@@ -295,6 +325,17 @@ function suitesNaming(path: string, files: ReadonlyMap<string, string>, importer
   const namers = [...files].filter(([f, text]) => f.startsWith("test/") && CODE_FILE.test(f) && names(text) && names(stripComments(text)))
     .map(([f]) => f);
   return suitesReaching(namers, importers, (f) => f.startsWith("test/"));
+}
+
+/** W1-T12505 — the suites whose text, or that of a test/ file they import, names `path`, its file name or a directory
+ *  above it (`deploy/`, `"deploy"`, `/deploy"`). Comments count: this decides which UNKNOWN reader is kept, so it errs wide. */
+function suitesNamingAbove(path: string, files: ReadonlyMap<string, string>, importers: ReadonlyMap<string, ReadonlySet<string>>): Set<string> {
+  const literal = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const parts = path.split("/");
+  const forms = new RegExp([literal(parts.at(-1)!),
+    ...parts.slice(0, -1).map((dir) => `${literal(dir)}/|(?<![\\w-])${literal(dir)}["'\`]`)].join("|"));
+  const namers = [...files].filter(([f, text]) => f.startsWith("test/") && forms.test(text)).map(([f]) => f);
+  return new Set(suitesReaching(namers, importers, (f) => f.startsWith("test/")));
 }
 
 /** Every module specifier a file names: static and dynamic imports, re-exports and requires. */
@@ -362,11 +403,13 @@ function fileGraphFacts(file: string, raw: string): FileGraphFacts {
   const facts = cached ?? (() => {
     graphFileParses += 1;
     const content = stripComments(raw);
-    return {
+    // W1-T17904: copied, because V8 keeps a matched string of 13 characters or more as a view of the whole text it came
+    // from. The copies end with this call, so `content` does too (MEASURED on core 2026-12-22: 167 -> 5 MiB kept).
+    return JSON.parse(JSON.stringify({
       specs: specifiers(content),
       named: runtimeNamedPaths(root === "src", content),
       runsOrReads: root === "test" ? testFilesASuiteRunsOrReads(content) : [],
-    };
+    })) as FileGraphFacts;
   })();
   let bucket = graphFactsNow.get(root);
   if (bucket === undefined) graphFactsNow.set(root, bucket = new Map());
@@ -828,18 +871,149 @@ function suitesWalkingSource(
   });
 }
 
+/** A name for this repository's own tree in a test's text; a `repoRoot:` option is the caller's tree, not this one. */
+const NAMES_THIS_TREE = /\b(?:REPO_ROOT|ROOT|__dirname|__filename)\b|\brepoRoot\s*\(|\bprocess\.cwd\b|\bimport\.meta\b/;
+/** A child process: with neither a `cwd` nor `-C` it runs in this tree. */
+const CHILD_CALL = /(?<![.\w])(?:execFileSync|execFile|execSync|exec|spawnSync|spawn|fork)\s*\(/g;
+/** A child or a file read handed on as a value, so its arguments are given where this file does not show them. */
+const RUNNER_HANDED_ON = /\bpromisify\s*\(|[(,]\s*(?:execFileSync|execFile|execSync|spawnSync|readFileSync)\s*[,)]/;
+const FILE_READ_CALL = /(?<!\w)(?:readFileSync|readFile|createReadStream|existsSync|statSync|lstatSync|readdirSync|readdir|opendirSync|globSync|cpSync|copyFileSync|openSync)\s*\(/g;
+/** A repository path written out whole: joined onto this tree's root, or a URL beside the test. */
+const WHOLE_TREE_PATH = /\b(?:path\.)?(?:join|resolve)\(\s*(?:REPO_ROOT|ROOT|repoRoot\(\))((?:\s*,\s*["'][^"'\n]+["'])+)\s*,?\s*\)/g;
+/** The declaration or import that gives this tree's root its name; it reads nothing by itself. */
+const ROOT_DECLARATION = /\bimport\s[^;]*?\bfrom\s*["'][^"']*["']\s*;|\bconst\s+(?:REPO_ROOT|ROOT)\s*=\s*[^;\n]*\bimport\.meta\b[^;\n]*;/g;
+
+/** The text of a call's arguments, from the offset after its opening bracket to the bracket that closes it. */
+function argumentsOfCall(code: string, text: string, from: number): string {
+  let end = from;
+  for (let depth = 1; end < code.length; end++) {
+    if ("([{".includes(code[end]!)) depth++;
+    else if (")]}".includes(code[end]!) && --depth === 0) break;
+  }
+  return text.slice(from, end);
+}
+
+/** W1-T17853 — what a test text reads of the tree it runs in: `paths` it writes out whole, or `built` when it may read
+ *  any path, because the name is put together, handed on, or read in a way this cannot follow. */
+function treeReads(raw: string): { paths: ReadonlySet<string>; built: boolean } {
+  const paths = new Set<string>();
+  const text = stripComments(raw).replace(ROOT_DECLARATION, " ").replace(WHOLE_TREE_PATH, (_, parts: string) => {
+    paths.add(normalize([...parts.matchAll(/["']([^"'\n]+)["']/g)].map((m) => m[1]!).join("/")).replace(/\/$/, ""));
+    return '""';
+  });
+  if (NAMES_THIS_TREE.test(text) || RUNNER_HANDED_ON.test(text)) return { paths, built: true };
+  const code = maskLiterals(text);
+  const argumentsAt = (call: RegExpMatchArray): string => argumentsOfCall(code, text, call.index! + call[0].length);
+  for (const call of code.matchAll(CHILD_CALL)) {
+    if (!/\bcwd\b|["']-C["']/.test(argumentsAt(call))) return { paths, built: true };
+  }
+  for (const call of code.matchAll(FILE_READ_CALL)) {
+    // A path with no folder before it is read from the tree the test runs in; a name may hold one.
+    const given = argumentsAt(call).trim();
+    const [, joined, literal, name] = /^((?:path\.)?(?:join|resolve)\(\s*|`\$\{)?(?:["'`]([^"'`]*)|([\w$]+)\s*(?:[,)}]|$))/.exec(given) ?? [];
+    if (literal !== undefined && !/^(?:\/|\$\{)/.test(literal)) {
+      if (joined !== undefined || literal.includes("${")) return { paths, built: true };
+      paths.add(normalize(literal).replace(/\/$/, ""));
+    } else if (name !== undefined && !holdsAnotherTree(code, text, name, joined !== undefined)) return { paths, built: true };
+  }
+  return { paths, built: false };
+}
+
+/** Whether a name holds a path in another tree: each value it is given in this file is joined onto a folder or made as a
+ *  scratch one. A `folder` others are joined onto is taken for one unless this file gives it a relative path. */
+function holdsAnotherTree(code: string, text: string, name: string, folder: boolean): boolean {
+  const given = [...code.matchAll(new RegExp(`\\b(?:const|let)\\s+${literalPattern(name)}\\b[^=\\n]*=(?![=>])`, "g"))]
+    .map((m) => text.slice(m.index + m[0].length, code.indexOf(";", m.index)).trim());
+  if (folder) return !given.some((value) => /^(?:(?:path\.)?(?:join|resolve)\(\s*)?["'`](?!\/|\$\{)/.test(value));
+  return given.length > 0 && given.every((value) => {
+    const base = /^(?:(?:path\.)?(?:join|resolve)\(\s*|`\$\{)([\w$]+)/.exec(value)?.[1];
+    return base === undefined ? /^mkdtempSync\(/.test(value) : base === name || holdsAnotherTree(code, text, base, true);
+  });
+}
+
+/** Whether a test hands a src/ path to what it takes from the helper at `spec`: in a call's arguments, in a value those name,
+ *  through what such a call gave back, or by handing the helper's function on. */
+function handsHelperASourcePath(raw: string, spec: string): boolean {
+  const text = stripComments(raw);
+  const code = maskLiterals(text);
+  const imported = [...text.matchAll(/\bimport\s([^'"`;]*?)\bfrom\s*["']([^"']+)["']/g)].filter((m) => m[2] === spec)
+    .flatMap((m) => [...m[1]!.matchAll(/(?<!\btype\s+)\b(?!type\b|as\b)([\w$]+)\b(?!\s+as\b)/g)].map((n) => n[1]!));
+  const valueOf = (name: string): string => [...code.matchAll(new RegExp(`\\b(?:const|let)\\s+${literalPattern(name)}\\b[^=\\n]*=(?![=>])|\\bfor \\((?:const|let) ${literalPattern(name)} of `, "g"))]
+    .map((m) => text.slice(m.index + m[0].length, code.indexOf(m[0].startsWith("for") ? "{" : ";", m.index + m[0].length))).join("\n");
+  const namesSource = (given: string, hops: number): boolean => /["'`\s](?:\.{1,2}\/)*src(?:\/|["'`])/.test(` ${given}`) ||
+    (hops > 0 && [...new Set(given.match(/(?<![\w$.])[A-Za-z_$][\w$]*/g))].some((name) => namesSource(valueOf(name), hops - 1)));
+  return imported.some((name) => {
+    const taken = literalPattern(name);
+    if (new RegExp(`[(,]\\s*${taken}\\s*[,)]`).test(code.replace(/\bimport\s[^;]*;/g, ""))) return true;
+    const gaveBack = [...code.matchAll(new RegExp(`\\bconst\\s+([\\w$]+)[^=;\\n]*=\\s*(?:await\\s+)?${taken}\\(`, "g"))].map((m) => literalPattern(m[1]!));
+    return [...code.matchAll(new RegExp(`(?<![\\w$.])(?:${[taken, ...gaveBack].join("|")})(?:\\.[\\w$]+)*\\(`, "g"))]
+      .some((call) => namesSource(argumentsOfCall(code, text, call.index + call[0].length), 2));
+  });
+}
+
+/** W1-T17853 — the `named` src/ files a test reads, imports or lists, out of those its text names. A test that reads this
+ *  tree by a name it builds keeps them all, as does one that hands a src/ path to a helper that does, or whose helper
+ *  cannot be read: only a name shown to be unread is left out. `readSource` answers a test/ helper's text at the same commit. */
+export function sourceFilesATestReads(
+  suite: string, text: string, named: readonly string[], readSource: (path: string) => string | undefined,
+): string[] {
+  const own = treeReads(text);
+  if (own.built) return [...named];
+  const resolveHere = (spec: string): string | undefined => spec.startsWith(".")
+    ? normalize(join(dirname(suite), spec)) : /^#(?:src|scripts|test)\//.test(spec) ? spec.slice(1) : undefined;
+  const bases = new Map(specifiers(stripComments(text)).flatMap((spec): Array<[string, string]> => {
+    const base = resolveHere(spec);
+    return base === undefined ? [] : [[base, spec]];
+  }));
+  const imported = new Set([...bases.keys()].map((base) => resolveBase(base, new Set(named))));
+  const reads = (paths: ReadonlySet<string>, file: string): boolean => [...paths].some((p) => file === p || file.startsWith(`${p}/`));
+  const left = named.filter((file) => !imported.has(file) && !reads(own.paths, file));
+  if (left.length === 0) return [...named];
+  const files = new Map([[suite, text]]);
+  const helpers = new Map<string, string>();
+  for (const [base, spec] of bases) {
+    // The root helper gives only the root itself, and treeReads follows every use of that name.
+    if (!base.startsWith("test/") || base === "test/helpers/repo-root.js") continue;
+    const helper = base.replace(/\.([cm]?)js$/, ".$1ts");
+    const source = readSource(helper);
+    if (source === undefined) return [...named];
+    files.set(helper, source);
+    helpers.set(helper, spec);
+  }
+  const held = new Set([...helpers].flatMap(([helper, spec]) => {
+    const theirs = treeReads(files.get(helper)!);
+    return theirs.built && handsHelperASourcePath(text, spec) ? left : left.filter((file) => reads(theirs.paths, file));
+  }));
+  const lists = (changed: readonly string[]): boolean => suitesWalkingSource(changed, files, new Map([[suite, new Set(helpers.keys())]])).includes(suite);
+  const listsAny = lists(left);
+  return named.filter((file) => !left.includes(file) || held.has(file) || (listsAny && lists([file])));
+}
+
 /** THE SELECTOR — see the file header. Pure: it decides from `input` alone. */
 export function selectAffectedSuites(changed: readonly string[], input: AffectedSuitesInput): AffectedSelection {
   const files = changed.filter((f) => f.length > 0);
   const mapProblem = readMapProblem(input.readMap);
-  const trigger = fullRunTrigger(files, mapProblem === undefined);
+  const map = mapProblem === undefined ? input.readMap!.map! : undefined;
+  const pathProblem = (f: string) => map === undefined ? mapProblem : readMapPathProblem(map, f);
+  const trigger = fullRunTrigger(files, (f) => pathProblem(f) === undefined);
   if (trigger !== undefined) {
-    const why = READ_MAPPED.test(trigger) && mapProblem !== undefined ? ` (the read map cannot speak for it: ${mapProblem})` : "";
+    const problem = isReadMappedPath(trigger) ? pathProblem(trigger) : undefined;
+    const why = problem === undefined ? "" : ` (the read map cannot speak for it: ${problem})`;
     return {
       suites: [], fullRun: true, reasons: [`full run: ${trigger} is outside what the selector models${why}`], recentOnly: { floor: [] },
-      ...(why === "" ? {} : { readMapFallback: mapProblem! }),
+      ...(problem === undefined ? {} : { readMapFallback: problem }),
     };
   }
+  // W1-T12505: INVARIANT read-map-never-widens-past-the-floor. A map with unknown suites speaks only for a path that
+  // forces a full run without it; for every other path it is refused whole, as it was, and the selection is the floor's.
+  const forcesFullRun = (f: string) => fullRunTrigger([f]) !== undefined;
+  const mapFor = (f: string) => map !== undefined && (map.unknownDescriptorSuites.length === 0 || forcesFullRun(f)) ? map : undefined;
+  const mapChose = map !== undefined && files.some(forcesFullRun);
+  const silentMap = mapProblem ?? (files.some((f) => mapFor(f) !== undefined) ? undefined : COVERAGE_INCOMPLETE);
+  const mapNote = {
+    ...(mapChose ? { readMapSha: map.sha } : {}),
+    ...(input.readMap !== undefined && silentMap !== undefined ? { readMapFallback: silentMap } : {}),
+  };
 
   const absentSuite = files.find((file) => SUITE.test(file) && !input.files.has(file));
   if (absentSuite !== undefined) {
@@ -1757,13 +1931,13 @@ export function selectAffectedSuites(changed: readonly string[], input: Affected
   // run: a suite whose reads happen in a spawned child, or through `git ls-files`, leaves no record).
   const observed = new Set<string>();
   const notes: string[] = [];
-  if (mapProblem === undefined) {
-    const map = input.readMap!.map!;
-    const spawners = files.some((f) => READ_MAPPED.test(f)) ? spawningSuites(input.files) : new Set<string>();
+  if (map !== undefined) {
+    const spawners = files.some((f) => READ_MAPPED.test(f) && mapFor(f)) ? spawningSuites(input.files) : new Set<string>();
     const since = new Set(input.readMap!.drift.changedSinceMap);
     const known = new Set(map.suites);
+    const unknown = new Set([...map.unknownDescriptorSuites, ...spawners]);
     for (const f of files) {
-      if (SUITE.test(f)) continue;
+      if (SUITE.test(f) || mapFor(f) === undefined) continue;
       const { readers, listers } = readMapReaders(map, f);
       for (const s of readers) {
         observed.add(s);
@@ -1778,7 +1952,14 @@ export function selectAffectedSuites(changed: readonly string[], input: Affected
       // the map or edited since it was taken. Each is selected when it names the file, or is unseen.
       const slash = f.lastIndexOf("/");
       const names = slash < 0 ? [f] : [f, `${f.slice(0, slash)}/`];
-      for (const s of spawners) {
+      // INVARIANT no-narrowing-past-unknown-reader, for a path that forced every suite before a map spoke for it.
+      if (forcesFullRun(f)) {
+        for (const s of suitesNamingAbove(f, input.files, importers)) {
+          if (!unknown.has(s)) continue;
+          observed.add(s);
+          pick(s, `its reads are not all recorded, and it names ${f}, its file name or a directory above it`);
+        }
+      } else for (const s of spawners) {
         const text = input.files.get(s) ?? "";
         if (names.some((n) => text.includes(n))) {
           observed.add(s);
@@ -1805,12 +1986,13 @@ export function selectAffectedSuites(changed: readonly string[], input: Affected
       pathNamers.add(s);
       pick(s, helper ? `reaches ${f}` : `names ${f}`);
     }
-    const mapped = !helper && mapProblem === undefined && Object.values(readMapReaders(input.readMap!.map!, f)).some((r) => r.length > 0);
+    const speaking = helper ? undefined : mapFor(f);
+    const mapped = speaking !== undefined && Object.values(readMapReaders(speaking, f)).some((r) => r.length > 0);
     if (readers.length === 0 && !mapped) {
       return {
         suites: [], fullRun: true, recentOnly: { floor: [] },
         reasons: [`full run: ${f} is modelled, but no reader was found: no suite imports, names or reads it`],
-        ...(input.readMap !== undefined && mapProblem !== undefined ? { readMapFallback: mapProblem } : {}),
+        ...(mapNote.readMapFallback === undefined ? {} : { readMapFallback: mapNote.readMapFallback }),
       };
     }
   }
@@ -1825,7 +2007,7 @@ export function selectAffectedSuites(changed: readonly string[], input: Affected
     fullRun: false,
     reasons: [...suites.map((s) => `${s}: ${reasons.get(s)}`), ...notes],
     recentOnly: { floor: recentOnlyFloor },
-    ...(input.readMap !== undefined && mapProblem !== undefined ? { readMapFallback: mapProblem } : {}),
+    ...mapNote,
   };
   if (input.symbolSuites) {
     const changedTests = files.filter((f) => SUITE.test(f));
@@ -1958,7 +2140,7 @@ function listingLines(r: ListingChild, what: string): string[] {
 export function readAffectedSuitesInput(
   repoRoot: string,
   changed: readonly string[],
-  extra: { recentFailures?: readonly string[]; symbolSuites?: readonly string[] } = {},
+  extra: { recentFailures?: readonly string[]; symbolSuites?: readonly string[]; readMap?: ReadMapInput } = {},
 ): AffectedSuitesInput {
   const run = (cmd: string, args: string[]) =>
     listingLines(spawnSync(cmd, args, { cwd: repoRoot, encoding: "utf8" }), `${cmd} ${args.join(" ")}`);

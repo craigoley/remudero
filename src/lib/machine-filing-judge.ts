@@ -166,6 +166,47 @@ export function reRecordLegacyOperatorReleasePins(stateDir: string, tasks: Reado
   return moved;
 }
 
+/** W1-T17918: approvals the fleet's own scope amendment voided, by task id. */
+export const SCOPE_VOIDED_APPROVALS_FILE = "scope-voided-approvals.json";
+export interface ScopeVoidedApproval {
+  /** The pin of the contract the operator approved. */
+  voided_pin: string;
+  /** The pin of the record the amendment left: any later edit no longer matches it, and the hold returns. */
+  amended_pin: string;
+  amendment_url: string;
+}
+
+export function readScopeVoidedApprovals(stateDir: string): Map<string, ScopeVoidedApproval> {
+  const raw = readFileIfExists(join(stateDir, SCOPE_VOIDED_APPROVALS_FILE));
+  if (raw === undefined) return new Map();
+  const parsed = JSON.parse(raw) as { approvals?: unknown };
+  const approvals = parsed?.approvals;
+  if (approvals === null || typeof approvals !== "object" || Array.isArray(approvals) || !Object.values(approvals).every((a) =>
+    a !== null && typeof a === "object" && typeof a.voided_pin === "string" && typeof a.amended_pin === "string")) {
+    throw new Error("scope-voided approval state is malformed");
+  }
+  return new Map(Object.entries(approvals as Record<string, ScopeVoidedApproval>));
+}
+
+/**
+ * W1-T17918: records that a scope amendment, and nothing else, voided an operator approval. OBSERVED 2026-12-22: the
+ * amendment says the record "returns to the judge", but the changed contract no longer matched its approval, so the judge
+ * left W1-T10143 and W1-T9941 for an operator re-approval from 11-17 on. `before` must still carry the operator's own
+ * ruling at its approved contract, or be the exact record an earlier amendment left. Returns whether one was recorded.
+ */
+export function recordScopeVoidedApproval(stateDir: string, before: Task, after: Task, amendmentUrl: string): boolean {
+  if (after.id !== before.id || after.author_class !== "machine" || after.verify !== "human" || isRulingShaped(after)) return false;
+  const approvals = readScopeVoidedApprovals(stateDir);
+  const earlier = approvals.get(before.id);
+  const ruling = before.risk_ruling;
+  const approved = ruling?.verdict === "operator" && ruling.action === "proceed" && releasePinMatches(before, ruling.operator_release_pin);
+  const voided = approved ? operatorReleasePin(before) : releasePinMatches(before, earlier?.amended_pin) ? earlier!.voided_pin : undefined;
+  if (voided === undefined) return false;
+  approvals.set(after.id, { voided_pin: voided, amended_pin: operatorReleasePin(after), amendment_url: amendmentUrl });
+  writeAtomic(join(stateDir, SCOPE_VOIDED_APPROVALS_FILE), JSON.stringify({ approvals: Object.fromEntries(approvals) }) + "\n");
+  return true;
+}
+
 export interface FamilyTrackRecord {
   family: string;
   merged: number;
@@ -696,6 +737,8 @@ interface MachineJudgeState {
   unansweredWithdrawn?: Record<string, string>;
   operatorDeclined?: Record<string, string>;
   operatorReapprovalRequired?: string[];
+  /** W1-T17918: per re-judged record, the amended pin its voided approval was ledgered at, so it is ledgered once. */
+  approvalVoided?: Record<string, string>;
   pending?: { prUrl: string; ids: string[]; records?: RulingPins[]; repoRoot?: string };
   /** W1-T12221: rulings whose records wait for the shared landing PR of task files. The judge rules on
    *  nothing while they wait; the landing PR that later carries them becomes `pending`. */
@@ -1561,6 +1604,20 @@ export async function runMachineFilingJudge(ports: MachineJudgePorts): Promise<M
   const rerecorded = reRecordLegacyOperatorReleasePins(ports.stateDir, plan.byId);
   if (rerecorded.length > 0) report.rerecorded = rerecorded;
   for (const task of plan.tasks) if (operatorReleaseContractChanged(task) && releaseEvidence.authors.get(task.id) !== "operator") releaseEvidence.reapproval.add(task.id);
+  // W1-T17918: the judge rules afresh on a machine record whose approval only the fleet's own amendment voided. The old
+  // approval releases nothing: the record is judged like any other, and an escalation still waits for the operator.
+  const voidedApprovals = releaseEvidence.reapproval.size === 0 ? new Map<string, ScopeVoidedApproval>() : readScopeVoidedApprovals(ports.stateDir);
+  for (const id of [...releaseEvidence.reapproval]) {
+    const task = plan.byId.get(id);
+    const voided = voidedApprovals.get(id);
+    if (task?.author_class !== "machine" || voided === undefined || isRulingShaped(task) || operatorReleaseContractChanged(task) ||
+        !releasePinMatches(task, voided.amended_pin)) continue;
+    releaseEvidence.reapproval.delete(id);
+    if (state.approvalVoided?.[id] === voided.amended_pin) continue;
+    (state.approvalVoided ??= {})[id] = voided.amended_pin;
+    ports.log("machine_judge.approval_voided", { task_id: id, voided_pin: voided.voided_pin, amended_pin: voided.amended_pin,
+      amendment_url: voided.amendment_url, reason: "the fleet's own scope amendment changed the approved contract; the judge rules on it afresh" });
+  }
   const priorReapproval = new Set(state.operatorReapprovalRequired ?? []);
   state.operatorReapprovalRequired = [...releaseEvidence.reapproval].sort();
   const released = new Set([...releaseEvidence.authors].filter(([, author]) => author === "operator").map(([id]) => id));

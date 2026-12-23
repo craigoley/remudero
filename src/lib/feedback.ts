@@ -581,111 +581,8 @@ function opsFeedbackEntry(opsRoot: string, id: string): { path: string; text: st
   return { path: file.source === "main" ? `${opsRoot} origin/main:${rel}` : feedbackEntryPath(opsRoot, id), text: file.text };
 }
 
-/** W1-T17653: what one feedback catalog says about an entry: held with its status, not held, or not readable. */
-export type FeedbackCatalogRead =
-  | { outcome: "found"; catalog: string; status: FeedbackStatus }
-  | { outcome: "absent"; catalog: string }
-  | { outcome: "unreadable"; catalog: string; reason: string };
-
-const PUBLIC_FEEDBACK_CATALOG = "the public catalog";
-const DESTINATION_FEEDBACK_CATALOG = "the plan destination catalog";
-const CORE_FEEDBACK_CATALOG = "the core public catalog";
-
-function catalogReadOf(catalog: string, text: string | undefined, id: string): FeedbackCatalogRead {
-  if (text === undefined) return { outcome: "absent", catalog };
-  let parsed: unknown;
-  try {
-    parsed = parseYaml(text);
-  } catch (error) {
-    return { outcome: "unreadable", catalog, reason: `feedback#${id} does not parse: ${String((error as Error)?.message ?? error)}` };
-  }
-  const status = (parsed as { status?: unknown } | null)?.status;
-  return typeof status === "string" && (FEEDBACK_STATUSES as readonly string[]).includes(status)
-    ? { outcome: "found", catalog, status: status as FeedbackStatus }
-    : { outcome: "unreadable", catalog, reason: `feedback#${id} has no known status` };
-}
-
-function readPublicCatalog(publicRoot: string, id: string): FeedbackCatalogRead {
-  const path = feedbackEntryPath(publicRoot, id);
-  if (!existsSync(path)) return { outcome: "absent", catalog: PUBLIC_FEEDBACK_CATALOG };
-  try {
-    return catalogReadOf(PUBLIC_FEEDBACK_CATALOG, readFileSync(path, "utf8"), id);
-  } catch (error) {
-    return { outcome: "unreadable", catalog: PUBLIC_FEEDBACK_CATALOG, reason: String((error as Error)?.message ?? error) };
-  }
-}
-
-function readDestinationCatalog(opsRoot: string, id: string): FeedbackCatalogRead {
-  try {
-    return catalogReadOf(DESTINATION_FEEDBACK_CATALOG, opsFeedbackEntry(opsRoot, id)?.text, id);
-  } catch (error) {
-    // deliberate: an unreadable ops main is its own outcome, never "absent", so no caller rejects on a read failure.
-    return { outcome: "unreadable", catalog: DESTINATION_FEEDBACK_CATALOG, reason: String((error as Error)?.message ?? error) };
-  }
-}
-
-/**
- * W1-T17653: entry `id` as each feedback catalog this host reads holds it, split into the catalog that holds entry
- * `homeId` (the public root unless only the destination holds it, as {@link feedbackRecordHome} decides) and the
- * others. The public catalog is the root's own tree; the destination is read by the ops-main rule, never a new
- * checkout. A destination that cannot be named or read is an unreadable sibling, never an absent one.
- */
-export function readFeedbackByCatalog(root: string, homeId: string, id: string): { home: FeedbackCatalogRead; siblings: FeedbackCatalogRead[] } {
-  const named = planDestinationRepository(instanceStateDir());
-  let opsRoot: string | undefined;
-  try {
-    opsRoot = feedbackReadRoots(root, named)[1];
-  } catch (error) {
-    // deliberate: the destination's own read failed; the public catalog still answers and the sibling is unreadable.
-    const unreadable: FeedbackCatalogRead = { outcome: "unreadable", catalog: DESTINATION_FEEDBACK_CATALOG, reason: String((error as Error)?.message ?? error) };
-    return { home: readPublicCatalog(root, id), siblings: [unreadable] };
-  }
-  const publicRead = readPublicCatalog(root, id);
-  if (opsRoot === undefined) return { home: publicRead, siblings: [] };
-  const opsRead = readDestinationCatalog(opsRoot, id);
-  let homeIsPublic = existsSync(feedbackEntryPath(root, homeId));
-  if (!homeIsPublic) {
-    try {
-      homeIsPublic = opsFeedbackEntry(opsRoot, homeId) === undefined;
-    } catch {
-      // deliberate: the destination is unreadable, so its own read above already says so; the entry stays there.
-      homeIsPublic = false;
-    }
-  }
-  return homeIsPublic ? { home: publicRead, siblings: [opsRead] } : { home: opsRead, siblings: [publicRead] };
-}
-
-const isHttpNotFound = (error: unknown): boolean =>
-  /\bHTTP 404\b/.test(`${String((error as { stderr?: unknown } | null)?.stderr ?? "")}\n${String((error as Error)?.message ?? error)}`);
-
-/**
- * W1-T17653: entry `id` on the core repository's main, for a lane whose own root is another repository. Read through
- * the paced GitHub transport, so no checkout is made or moved. GitHub also answers 404 for a repository this token
- * cannot see, so a missing entry is "absent" only once the same repository's plan directory has been read.
- */
-export async function readCoreFeedbackCatalog(coreRepository: () => string, id: string,
-  gh: (args: string[]) => Promise<string> = (args) => ghTextAsync(args, { timeout: 10_000, maxBuffer: 1024 * 1024 })): Promise<FeedbackCatalogRead> {
-  const catalog = CORE_FEEDBACK_CATALOG;
-  try {
-    const contents = `repos/${coreRepository()}/contents`;
-    let text: string | undefined;
-    try {
-      const file = JSON.parse(await gh(["api", `${contents}/plan/feedback/${encodeURIComponent(id)}.yaml?ref=main`])) as { encoding?: unknown; content?: unknown } | null;
-      if (file?.encoding !== "base64" || typeof file.content !== "string") throw new Error(`feedback#${id} has no readable content`);
-      text = Buffer.from(file.content, "base64").toString("utf8");
-    } catch (error) {
-      if (!isHttpNotFound(error)) throw error;
-      await gh(["api", `${contents}/plan?ref=main`]);
-    }
-    return catalogReadOf(catalog, text, id);
-  } catch (error) {
-    // deliberate: a failed read is its own outcome, never "absent", so no caller rejects on it.
-    return { outcome: "unreadable", catalog, reason: String((error as Error)?.message ?? error) };
-  }
-}
-
 /** W1-T14617: whether any feedback root holds entry `id`: the public file, or the destination by the ops-main rule. */
-function feedbackHeld(root: string, id: string): boolean {
+export function feedbackHeld(root: string, id: string): boolean {
   const [publicRoot, opsRoot] = hostFeedbackRoots(root);
   return existsSync(feedbackEntryPath(publicRoot!, id)) || (opsRoot !== undefined && opsFeedbackEntry(opsRoot, id) !== undefined);
 }
@@ -1270,6 +1167,11 @@ function feedbackEntryFrom(parsed: unknown, id: string): FeedbackEntry {
 }
 
 export function readFeedbackEntry(root: string, id: string): FeedbackEntry {
+  return feedbackEntryFrom(parseYaml(readFeedbackRecordText(root, id)), id);
+}
+
+/** W1-T17973: the stored bytes {@link readFeedbackEntry} parses. */
+export function readFeedbackRecordText(root: string, id: string): string {
   const roots = hostFeedbackRoots(root);
   const looked = roots.map((r) => feedbackEntryPath(r, id));
   const held: Array<{ path: string; text: string }> = [];
@@ -1278,7 +1180,30 @@ export function readFeedbackEntry(root: string, id: string): FeedbackEntry {
   if (ops !== undefined) held.push(ops);
   if (held.length === 0) throw new FeedbackError(`no feedback entry "${id}" (looked in ${looked.join(" and ")})`);
   if (held.length === 2) assertOneFeedbackCopy(id, held[0]!, held[1]!);
-  return feedbackEntryFrom(parseYaml(held[0]!.text), id);
+  return held[0]!.text;
+}
+
+/** W1-T17896: the entries a reply answers, nearest first, and the first id no root holds. */
+export interface FeedbackReplyChain {
+  ancestors: FeedbackEntry[];
+  /** The `reply_to` id that neither root holds; the chain ends there. */
+  missing?: string;
+}
+
+/** W1-T17896: follow `reply_to` from `entry` to the item that opened the exchange, reading each id from the root that
+ *  holds it. An id met twice ends the walk. A held entry that cannot be read throws, as {@link readFeedbackEntry} does. */
+export function readFeedbackReplyChain(root: string, entry: Pick<FeedbackEntry, "id" | "reply_to">): FeedbackReplyChain {
+  const ancestors: FeedbackEntry[] = [];
+  const seen = new Set([entry.id]);
+  let next = entry.reply_to;
+  while (typeof next === "string" && next !== "" && !seen.has(next)) {
+    if (!feedbackHeld(root, next)) return { ancestors, missing: next };
+    seen.add(next);
+    const ancestor = readFeedbackEntry(root, next);
+    ancestors.push(ancestor);
+    next = ancestor.reply_to;
+  }
+  return { ancestors };
 }
 
 /** W1-T13334: the text and the parse of each feedback file, by directory and file name, kept while the file's stat

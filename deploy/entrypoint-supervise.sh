@@ -269,7 +269,7 @@ fi
 
 idle_starved_wait() {
   local repo_arg="" arg previous="" owner="" repo="" slug="" checkout="" base_sha="" origin_url="" probe_rc=0 probe_mode="" i marker since
-  local pulse_started=0 remaining=0 cohort_rc=0
+  local pulse_started=0 remaining=0 cohort_rc=0 nap=0 local_rc=0 event_due=0
   for arg in "$@"; do
     if [ "$previous" = "--repo" ]; then repo_arg="$arg"; break; fi
     previous="$arg"
@@ -295,7 +295,7 @@ idle_starved_wait() {
   [ -f "$marker" ] || return 2
   IFS= read -r since < "$marker" || return 2
   [[ "$since" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.000Z$ ]] || return 2
-  log "idle_starved: $slug at $base_sha; probing the PR board every 300s and full state every 1800s with no model worker"
+  log "idle_starved: $slug at $base_sha; watching local requests every 5s, the PR board every 300s and full state every 1800s with no model worker"
   while :; do
     i=0
     while [ "$i" -lt 6 ]; do
@@ -316,18 +316,34 @@ idle_starved_wait() {
       [ ! -e "$CONFIG_ROOT/state/STOP" ] || { log "idle_starved: STOP requested"; return 0; }
       remaining=$((300 - ($(date +%s) - pulse_started)))
       [ "$remaining" -gt 0 ] || remaining=1
-      sleep "$remaining" &
-      child_pid=$!
+      # Between pulses, look at this instance's own files every few seconds: a Console request or a GitHub event ends the wait.
+      # Whole seconds of sleep, not the clock, bound the wait, so a held clock cannot stretch a pulse.
+      event_due=0
       probe_rc=0
-      wait "$child_pid" || probe_rc=$?
-      child_pid=""
-      if [ -n "$signal_forwarded" ]; then return 0; fi
-      [ "$probe_rc" -eq 0 ] || return 2
+      while [ "$remaining" -gt 0 ]; do
+        nap=5
+        [ "$remaining" -ge "$nap" ] || nap="$remaining"
+        sleep "$nap" &
+        child_pid=$!
+        wait "$child_pid" || probe_rc=$?
+        child_pid=""
+        if [ -n "$signal_forwarded" ]; then return 0; fi
+        [ "$probe_rc" -eq 0 ] || return 2
+        remaining=$((remaining - nap))
+        [ ! -e "$CONFIG_ROOT/state/STOP" ] || { log "idle_starved: STOP requested"; return 0; }
+        local_rc=0
+        bash "$TREE/deploy/idle-starved-probe.sh" "$slug" "$checkout" "$base_sha" "$CONFIG_ROOT/state" "$since" "$marker" "$TREE" local || local_rc=$?
+        if [ "$local_rc" -eq 10 ]; then
+          log "idle_starved: wake ($slug local request); resuming full daemon"
+          return 1
+        fi
+        if [ "$local_rc" -eq 20 ]; then event_due=1; break; fi
+      done
       i=$((i + 1))
       probe_mode=pr-board
-      if [ "$i" -eq 6 ]; then probe_mode=full; fi
+      if [ "$i" -eq 6 ] || [ "$event_due" -eq 1 ]; then probe_mode=full; fi
       probe_rc=0
-      bash "$TREE/deploy/idle-starved-probe.sh" "$slug" "$checkout" "$base_sha" "$CONFIG_ROOT/state" "$since" "$marker" "$TREE" "$probe_mode" "$daemon_engine_sha" "$daemon_engine_observer" &
+      bash "$TREE/deploy/idle-starved-probe.sh" "$slug" "$checkout" "$base_sha" "$CONFIG_ROOT/state" "$since" "$marker" "$TREE" "$probe_mode" &
       child_pid=$!
       wait "$child_pid" || probe_rc=$?
       child_pid=""
@@ -381,14 +397,7 @@ while :; do
   if [ "${RMD_IDLE_STARVED_SUPERVISED:-}" = "1" ]; then
     mkdir -p "$CONFIG_ROOT/state" || die "cannot prepare idle_starved state directory"
     date -u +%Y-%m-%dT%H:%M:%S.000Z > "$CONFIG_ROOT/state/idle-starved.marker" || die "cannot prepare idle_starved marker"
-    # Capture before the daemon loads code, not after it exits into quiet mode:
-    # a mounted checkout can advance during that run without refreshing the process.
-    daemon_engine_sha="$(git -C "$TREE" rev-parse --verify HEAD 2>/dev/null)" || daemon_engine_sha=""
-    daemon_engine_observer="$TREE"
-    # Observe the separate host installation; a broken declaration must stay unreadable.
-    if [ -e "$CONFIG_ROOT/daemon-install" ] || [ -L "$CONFIG_ROOT/daemon-install" ]; then
-      daemon_engine_observer="$CONFIG_ROOT/daemon-install"
-    fi
+    rm -f -- "$CONFIG_ROOT/state/idle-starved.wake-at" || die "cannot clear the last idle_starved wake time"
   fi
   SUPERVISE_DAEMON_STARTED=1
   if [ "$supervise_daemon" -eq 1 ]; then

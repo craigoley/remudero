@@ -11,7 +11,7 @@ import { adoptionFindingGone, adoptionLatestPath, readAdoptionLatest, planTaskLa
 import { createHash, randomUUID } from "node:crypto";
 import { fixedClock, systemClock, type Clock } from "./clock.js";
 import { inboxBoardReferents } from "./inbox-board-referents.js";
-import { closeSync, existsSync, linkSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { execFileSync, spawn } from "node:child_process";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { SHARE_ENV, Worker } from "node:worker_threads";
@@ -104,7 +104,7 @@ import {
   type Policy,
 } from "./policy.js";
 import { buildActionResultsRoute } from "./action-results.js";
-import { createLedgerRotationMemo, readLedgerUnionRecordsMemoized, readLedgerUnionRecordsSync, rotationStampIso } from "./ledger-union.js";
+import { createLedgerRotationMemo, incrementalLedgerDigestVersion, readLedgerUnionRecordsMemoized, readLedgerUnionRecordsSync, rotationStampIso } from "./ledger-union.js";
 import { LEDGER_FILENAME } from "./ledger-path.js";
 import { inboxFirstSeenPath, readInboxFirstSeen, withSkillDraftVerdictLock } from "./skill-workshop.js";
 import { InflightLockError, withInflightLock } from "./inflight-lock.js";
@@ -115,8 +115,9 @@ import { inboxVerdictReceiptsPath, mergeVerdictReceipts, proposalVerdictsWithRec
 import { judgementFamily } from "./machine-filing-judge.js";
 import { currentVerifyHumanRulings, currentDeclineState, declineLapse, observedStateOfProposalSummary } from "./verify-human-judge.js";
 import { foldedTwinAsks, projectProposalHumanGates } from "./ask-classification.js";
-import { plainInboxMessage, plainStorePath, readPlainStore, servePlainOptions, type InboxOptionLane, type PlainInboxMessage, type PlainStore, type ServedPlainInboxMessage } from "./inbox-plain.js";
+import { plainInboxMessage, plainStorePath, plainWithApproval, readPlainStore, servePlainOptions, type ApprovalProgress, type InboxOptionLane, type PlainInboxMessage, type PlainStore, type ServedPlainInboxMessage } from "./inbox-plain.js";
 import { operatorThreadItemsOf, type ThreadListInbox } from "./inbox-thread-items.js";
+import { approvalJobInFlight, queueApprovalJob, readApprovalProgress, type ApprovalJobQueued } from "./approval-jobs.js";
 import { narrowQualification, readRecommendationSource, readRecommendationStore, recommendationFor, recommendationStorePath, type RecommendationQualification, type RecommendationStore, type ServedRecommendation } from "./inbox-recommendation.js";
 import { INBOX_STALE_AFTER_MS } from "./nav-badge-view.js";
 import {
@@ -2635,6 +2636,8 @@ export interface InboxStores {
   triage?: Record<string, InboxTriage>;
   /** W1-T8950: the stored recommendations; absent from a file written before they were served. */
   recommendations?: RecommendationStore;
+  /** W1-T18005: where each approval still being filed, or handed back unfiled, stands; absent from a file written before it was served. */
+  approvals?: Record<string, ApprovalProgress>;
   /** The current repository evidence captured by the writer's pinned pass; stored advice is served only against it. */
   recommendationSource?: RecommendationQualification;
 }
@@ -2856,7 +2859,8 @@ export function readInboxStores(inboxRoot: string, proposals: ReadonlyArray<{ id
   const narrow = <T>(store: Record<string, T>): Record<string, T> => Object.fromEntries(Object.entries(store).filter(([id]) => ids.has(id)));
   const captured = readRecommendationSource(stateDir);
   const recommendationSource = captured && (evidence.recommendationRepository === undefined || captured.repository === evidence.recommendationRepository) ? narrowQualification(captured, ids) : undefined;
-  return { fleetDecisions: narrow(fleetLaneStoreForDisplay(stateDir)), plainMessages: narrow(readPlainStore(plainStorePath(stateDir))), recommendations: narrow(readRecommendationStore(recommendationStorePath(stateDir))), ...(recommendationSource ? { recommendationSource } : {}), provenance: inboxProvenance(inboxRoot, proposals, evidence), triage: activeTriage(stateDir, ids, evidence.nowMs ?? systemClock.now()) };
+  return { fleetDecisions: narrow(fleetLaneStoreForDisplay(stateDir)), plainMessages: narrow(readPlainStore(plainStorePath(stateDir))), recommendations: narrow(readRecommendationStore(recommendationStorePath(stateDir))), ...(recommendationSource ? { recommendationSource } : {}), provenance: inboxProvenance(inboxRoot, proposals, evidence), triage: activeTriage(stateDir, ids, evidence.nowMs ?? systemClock.now()),
+    approvals: readApprovalProgress(stateDir, proposals) };
 }
 
 export type InboxSnapshotAttention =
@@ -2901,6 +2905,7 @@ export function inboxLanes(classified: Pick<ClassifiedInbox, "proposals" | "clas
   const stores = classified.stores ?? readInboxStores(inboxRoot, proposals, { plan: classified.plan, ledgerLines });
   // W1-T4087: every item carries its plain message — the stored one, or its kind's template.
   const plainStore = stores.plainMessages;
+  const approvals = stores.approvals ?? {};
   const restoredForReview = new Set(classifications.filter(c => c.retirement?.state === "restored_for_review").map(c => c.proposalId));
   const capturedById = new Map(classifications.map(c => [c.proposalId, c]));
   // W1-T8825: who sent each item and when, from stored instants only.
@@ -2910,7 +2915,7 @@ export function inboxLanes(classified: Pick<ClassifiedInbox, "proposals" | "clas
   };
 
   // W1-T8826: the plain message with each option's intent and, per lane, the route that performs it — attached here, never stored.
-  const servedPlain = (proposal: Proposal, lane: InboxOptionLane) => servePlainOptions(plainInboxMessage(proposal, plainStore), lane, proposal.id,
+  const servedPlain = (proposal: Proposal, lane: InboxOptionLane) => servePlainOptions(plainWithApproval(plainInboxMessage(proposal, plainStore), lane === "declined" ? undefined : approvals[proposal.id]), lane, proposal.id,
     isAgeOnlyInboxInformation(proposal) && classifiedInboxOwner(proposal, capturedById.get(proposal.id) ?? {}) === "fleet");
   // W1-T8950: an operator item's recommended decision, current for its summary and lane, with its route attached here.
   const recommended = (proposal: { id: string; summary: string }, lane: InboxOptionLane): { recommendation?: ServedRecommendation } => {
@@ -2974,7 +2979,9 @@ export function inboxLanes(classified: Pick<ClassifiedInbox, "proposals" | "clas
   const snoozed: InboxSetAsideItem[] = [];
   const kept: InboxSetAsideItem[] = [];
   const classificationById = new Map(classifications.map(c => [c.proposalId, c]));
-  const unsetAside = <T extends { proposalId: string }>(items: T[], lane: InboxSetAsideItem["lane"]): (T & { keptChanged?: string })[] => items.flatMap((item) => {
+  const unsetAside = <T extends { proposalId: string }>(items: T[], lane: InboxSetAsideItem["lane"]): (T & { keptChanged?: string; approval?: ApprovalProgress })[] => items.flatMap((listed) => {
+    const approval = lane === "declined" ? undefined : approvals[listed.proposalId];
+    const item = approval ? { ...listed, approval } : listed;
     const mark = triage[item.proposalId];
     if (mark === undefined) return [item];
     if (mark.archivedAt !== undefined || mark.snoozedUntil !== undefined) {
@@ -3002,7 +3009,9 @@ export function inboxLanes(classified: Pick<ClassifiedInbox, "proposals" | "clas
   // lanes retain records; only the shared projection selects the operator's asks (W1-T5340).
   const ownerOf = (id: string) => restoredForReview.has(id) ? "operator" as const : classifiedInboxOwner(byId.get(id) ?? { id }, capturedById.get(id) ?? {});
   const isOperator = (item: { proposalId: string }) => ownerOf(item.proposalId) === "operator";
-  const humanGates = projectProposalHumanGates(classifications.filter((c) => byId.has(c.proposalId)), "core", ownerOf);
+  // W1-T18005: an approval still being filed asks the operator for nothing; one handed back asks again.
+  const filing = (id: string) => approvals[id] !== undefined && approvals[id].state !== "returned" && classificationById.get(id)?.state !== "declined";
+  const humanGates = projectProposalHumanGates(classifications.filter((c) => byId.has(c.proposalId) && !filing(c.proposalId)), "core", ownerOf);
   const asks = new Set(humanGates.gates.map((gate) => decodeURIComponent(gate.key.split(":")[2]!)));
   const isAsk = (item: { proposalId: string }) => asks.has(item.proposalId);
   // W1-T13479: a verify-human ask and its machine-judge twin are the same question; the lanes above already list one.
@@ -3073,7 +3082,7 @@ export const INBOX_LIST_SHAPE = "list";
 
 /** W1-T13292: the fields the Console's mailbox row renders, copied from a full Inbox row when present. */
 const INBOX_LIST_ROW_FIELDS = ["proposalId", "from", "summary", "receivedAt", "lastActivityAt", "groupKey", "lane", "state", "classification",
-  "snapshotAttention", "archivedAt", "snoozedUntil", "awaitingCoreRefresh"] as const;
+  "snapshotAttention", "archivedAt", "snoozedUntil", "awaitingCoreRefresh", "approval"] as const;
 
 /** W1-T13292: one Inbox row with its list fields only: no reasons, plain, draftedTasks or resolution text. The plain
  *  text's options become `optionCount`, and the recommendation keeps its `action` and `group`. */
@@ -3203,7 +3212,12 @@ export function attentionLedgerMemo(deps: PanelGraphDeps) {
       if (row.step === "ratify.approved" || row.step === "verify_human.judged") return [row];
       const receipt = verdictReceiptOf(row);
       return receipt ? [{ ...receipt }] : [];
-    }), { pattern: ATTENTION_LEDGER_LINE });
+    }), {
+      // W1-T18008: each archive's rows are kept beside the ledger, so a restart unpacks only an archive it has not seen.
+      // Bump the version when the reducer keeps other fields; a changed step list changes it by itself.
+      pattern: ATTENTION_LEDGER_LINE, holder: "inbox-attention",
+      durableDigest: { reducerVersion: incrementalLedgerDigestVersion("1", ATTENTION_LEDGER_STEPS, ATTENTION_LEDGER_LINE) },
+    });
     attentionLedgerMemos.set(deps, memo);
   }
   return memo;
@@ -4019,6 +4033,8 @@ export function fleetLaneStoreForDisplay(stateDir: string): ReturnType<typeof re
   }
 }
 
+export { APPROVAL_JOBS_DIR, approvalJobInFlight, approvalJobsWaiting, publishApprovalJob, queueApprovalJob, queuedJobPath, readApprovalJob, runningJobPath, type ApprovalJob, type ApprovalJobQueued } from "./approval-jobs.js";
+
 export type RatifyCliTree = {
   ledgerPath: string;
   causalScope?: InboxCausalScope;
@@ -4121,57 +4137,6 @@ export function ratifyCliGateway(repoRoot: string, logDir: string, seams?: Ratif
     ...(seams ? { queueApproval: (proposalId: string) => queueApprovalJob(dirname(seams.ledgerPath), seams.ledgerPath, proposalId) } : {}),
     inFlight: (proposalId) => running.has(proposalId) || (seams !== undefined && approvalJobInFlight(dirname(seams.ledgerPath), proposalId)),
   };
-}
-
-// W1-T17679: the approval job store; `<sha256>.json` is queued, `.running.json` claimed.
-export const APPROVAL_JOBS_DIR = "approval-jobs";
-
-export interface ApprovalJob { version: "approval-job-v1"; proposalId: string; queuedAt: string; runner?: string; startedAt?: string }
-export type ApprovalJobQueued = { outcome: "queued" | "already_queued" };
-
-const approvalJobKey = (proposalId: string) => createHash("sha256").update(proposalId).digest("hex");
-export const queuedJobPath = (stateDir: string, proposalId: string) => join(stateDir, APPROVAL_JOBS_DIR, `${approvalJobKey(proposalId)}.json`);
-export const runningJobPath = (stateDir: string, proposalId: string) => join(stateDir, APPROVAL_JOBS_DIR, `${approvalJobKey(proposalId)}.running.json`);
-
-export function readApprovalJob(path: string): ApprovalJob | undefined {
-  let text: string;
-  try { text = readFileSync(path, "utf8"); } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
-    throw error;
-  }
-  const job = JSON.parse(text) as ApprovalJob;
-  if (job?.version !== "approval-job-v1" || typeof job.proposalId !== "string") throw new Error(`${basename(path)} is not an approval job`);
-  return job;
-}
-
-export function publishApprovalJob(path: string, job: ApprovalJob, exclusive: boolean): boolean {
-  mkdirSync(dirname(path), { recursive: true });
-  const aside = `${path}.${process.pid}.${randomUUID()}.tmp`;
-  writeFileSync(aside, `${JSON.stringify(job)}\n`);
-  let placed = false;
-  try {
-    if (exclusive) linkSync(aside, path); else renameSync(aside, path);
-    placed = true;
-    return true;
-  } catch (error) {
-    if (exclusive && (error as NodeJS.ErrnoException).code === "EEXIST") return false;
-    throw error;
-  } finally {
-    if (exclusive || !placed) unlinkSync(aside);
-  }
-}
-
-// A claim counts while its file stands: serve cannot probe a pid in the daemon's container. The daemon clears a dead one.
-export function approvalJobInFlight(stateDir: string, proposalId: string): boolean {
-  return existsSync(queuedJobPath(stateDir, proposalId)) || existsSync(runningJobPath(stateDir, proposalId));
-}
-
-export function queueApprovalJob(stateDir: string, ledgerPath: string, proposalId: string, clock: Clock = systemClock): ApprovalJobQueued {
-  if (approvalJobInFlight(stateDir, proposalId)) return { outcome: "already_queued" };
-  const queued = publishApprovalJob(queuedJobPath(stateDir, proposalId), { version: "approval-job-v1", proposalId, queuedAt: clock.iso() }, true);
-  if (!queued) return { outcome: "already_queued" };
-  appendPanelLedger(ledgerPath, "ratify.approval_queued", proposalId, "ratify-gateway", { verb: "approve" }, clock);
-  return { outcome: "queued" };
 }
 
 interface ApproveProposalInput {

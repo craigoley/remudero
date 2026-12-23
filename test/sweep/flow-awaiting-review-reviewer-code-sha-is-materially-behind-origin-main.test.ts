@@ -26,7 +26,8 @@ function fixture(t: TestContext) {
   appendLedger(ledgerPath, {
     ts: new Date(now - 60_000).toISOString(), run_id: "original", task_id: TASK, step: "review.posted",
     pr_url: pr.prUrl, head_sha: pr.headSha, review_input_digest: pr.reviewInputDigest,
-    reviewer_code_sha: "c".repeat(40), state: "success",
+    // A pass that names its reviewer code is kept; one that names none is still requeued.
+    state: "success",
   });
   const posts: string[] = [], reviews: string[] = [];
   const deps: SweepDeps = {
@@ -45,7 +46,7 @@ function fixture(t: TestContext) {
     await withLiveWritesAllowed(() => runSweep([pr], { ...deps, actionable: () => false }, DEFAULT_SWEEP_POLICY));
     const row = readLedgerLines(ledgerPath).findLast(r => r.step === "sweep.disposed");
     assert.equal(row?.disposition, "wait");
-    assert.match(String(row?.reason), /reviewer code .* is materially behind origin\/main/);
+    assert.match(String(row?.reason), /the delivered verdict names no full reviewer-code sha/);
     assert.deepEqual(posts, []);
   };
   const select = (view = pr, lines = readLedgerLines(ledgerPath)) => selectReviewAdmissions(

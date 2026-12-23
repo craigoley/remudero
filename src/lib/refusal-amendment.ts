@@ -162,7 +162,12 @@ export interface StaleProofReplacement {
   readonly newProof: string;
   readonly branch: string;
   readonly headSha: string;
+  /** W1-T17657: true when the old proof matched only comment lines (W1-T17680); absent for W1-T10355's unit-test proposal. */
+  readonly commentOnly?: boolean;
 }
+
+/** W1-T17657: the expedite reason a proof-replacing amendment writes, so the rebuilt task goes through the expedite lane. */
+export const STALE_PROOF_EXPEDITE_REASON = "proof amended after a stale-proof refusal";
 
 /**
  * W1-T17680: one candidate per task for the newest `comment_only` stale-proof replacement the opener ledgered, unless a
@@ -188,7 +193,7 @@ export function commentOnlyStaleProofCandidates(
       typeof branch !== "string" || typeof headSha !== "string") continue;
     const at = typeof ts === "string" ? Date.parse(ts) : Number.NaN;
     if (!Number.isFinite(at) || nowMs - at > maxAgeMs) continue;
-    latest.set(row.task_id, { runId, replacement: { oldProof: proof, newProof: proposed, branch, headSha } });
+    latest.set(row.task_id, { runId, replacement: { oldProof: proof, newProof: proposed, branch, headSha, commentOnly: true } });
   }
   const candidates: RefusalCandidate[] = [];
   for (const [taskId, { runId, replacement }] of latest) {
@@ -223,14 +228,68 @@ export function unwrittenStaleProofEscalation(taskId: string, runId: string, r: 
   };
 }
 
+/**
+ * W1-T17657: the newest W1-T10355 unit-test proposal the opener verified for `taskId` (at `headSha` when given): a
+ * pr.open_stale_proof_amendment row without `comment_only` (W1-T17680's rows are written by the refusal-amendment pass
+ * itself). Undefined when none was ledgered. PURE.
+ */
+export function verifiedProofProposal(
+  rows: ReadonlyArray<Record<string, unknown>>, taskId: string, headSha?: string,
+): StaleProofReplacement | undefined {
+  for (let i = rows.length - 1; i >= 0; i--) {
+    const row = rows[i]!;
+    if (row.step !== STALE_PROOF_AMENDMENT_STEP || row.task_id !== taskId || row.comment_only === true) continue;
+    const { proof, proposed_proof: proposed, branch, head_sha: head } = row;
+    if (typeof proof !== "string" || typeof proposed !== "string" || typeof branch !== "string" || typeof head !== "string") continue;
+    if (headSha !== undefined && head !== headSha) continue;
+    return { oldProof: proof, newProof: proposed, branch, headSha: head };
+  }
+  return undefined;
+}
+
+/**
+ * W1-T17657: the candidate the escalation triage's plan_amendment_pr action drafts. With a verified proposal for the
+ * escalated head it REPLACES the proof (and so is expedited); without one it is the pointer comment it always was. PURE.
+ */
+export function triageAmendmentCandidate(
+  e: { taskId: string; runId: string; summary: string; detail: string },
+  proofReplacement?: StaleProofReplacement,
+): RefusalCandidate {
+  return { taskId: e.taskId, runId: e.runId, reportExcerpt: e.detail,
+    refusals: [{ criterion: 1, refusalClass: "proof-unexecutable-at-head", detail: e.summary }],
+    ...(proofReplacement ? { proofReplacement } : {}) };
+}
+
+/**
+ * W1-T17657: `taskId`'s record with `expedite: <reason>` above its `status:` line, unless the record already declares an
+ * expedite (a reason someone wrote is never overwritten). Undefined when the record or its status line is missing. PURE.
+ */
+export function withExpediteReason(shardText: string, taskId: string, reason: string): string | undefined {
+  const lines = shardText.split("\n");
+  const idRe = new RegExp(`^\\s*(?:-\\s+)?id:\\s*["']?${taskId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}["']?\\s*$`);
+  const start = lines.findIndex((line) => idRe.test(line));
+  if (start < 0) return undefined;
+  let status = -1;
+  for (let i = start + 1; i < lines.length && !/^\s*-\s+id:/.test(lines[i]!); i++) {
+    if (/^\s*expedite\s*:/.test(lines[i]!)) return shardText;
+    if (status < 0 && /^\s*status:/.test(lines[i]!)) status = i;
+  }
+  if (status < 0) return undefined;
+  const indent = /^(\s*)/.exec(lines[status]!)?.[1] ?? "";
+  lines.splice(status, 0, `${indent}expedite: ${JSON.stringify(reason)}`);
+  return lines.join("\n");
+}
+
 function staleProofReplacementEvidence(taskId: string, r: StaleProofReplacement): string {
-  return `${taskId}: the filed proof \`${r.oldProof}\` matched only comment lines, so branch ${r.branch} (head ${r.headSha}) ` +
+  const why = r.commentOnly ? "matched only comment lines" : "already passed at the merge base";
+  return `${taskId}: the filed proof \`${r.oldProof}\` ${why}, so branch ${r.branch} (head ${r.headSha}) ` +
     `could not open a PR. The harness verified \`${r.newProof}\` fails at the merge base and passes at that head.`;
 }
 
 function staleProofReplacementComment(taskId: string, runId: string, r: StaleProofReplacement, at: string): string[] {
   return [
-    `${REFUSAL_AMENDMENT_MARKER}${taskId}, run ${runId}, ${at}): the harness replaced a comment-only stale proof (W1-T17680)`,
+    `${REFUSAL_AMENDMENT_MARKER}${taskId}, run ${runId}, ${at}): the harness replaced a ${r.commentOnly ? "comment-only " : ""}stale proof ` +
+      `(${r.commentOnly ? "W1-T17680" : "W1-T10355"})`,
     `  was: ${r.oldProof}`,
     `  now: ${r.newProof} (fails at the merge base, passes at ${r.headSha} on ${r.branch})`,
     "  this task is held from dispatch until its record changes",
@@ -642,21 +701,23 @@ async function draftStaleProofReplacement(
 ): Promise<RefusalAmendmentResult> {
   const { taskId, runId } = candidate;
   const commented = insertRefusalAmendment(shard.text, taskId, staleProofReplacementComment(taskId, runId, r, io.nowIso()));
-  const amendedText = commented === undefined ? undefined : replaceRecordProof(commented, taskId, r.oldProof, r.newProof);
+  const replaced = commented === undefined ? undefined : replaceRecordProof(commented, taskId, r.oldProof, r.newProof);
+  // W1-T17657: the rebuilt task has paid for one build already, so it goes ahead of fresh work through the expedite lane.
+  const amendedText = replaced === undefined ? undefined : withExpediteReason(replaced, taskId, STALE_PROOF_EXPEDITE_REASON);
   if (amendedText === undefined) return { ...base, outcome: "text_drift" };
   const created = await io.openAmendmentPr({
     branch,
     shardRelPath: shard.relPath,
     amendedText,
-    title: `chore(plan): replace ${taskId}'s comment-only stale proof`,
+    title: `chore(plan): replace ${taskId}'s ${r.commentOnly ? "comment-only " : ""}stale proof`,
     commitBody:
-      `${taskId}'s filed proof matched only comment lines at the build's head, so the opener refused the PR. ` +
-      "The harness derived the same pattern scoped to a declared file and verified that it fails at the merge base " +
-      "and passes at the head. This filing replaces that proof and holds the task until the record changes.",
+      `${staleProofReplacementEvidence(taskId, r)} This filing replaces that proof, expedites the task, and holds it ` +
+      "until the record changes.",
     prIntro:
-      `AUTOMATED PROOF AMENDMENT (W1-T17680): ${staleProofReplacementEvidence(taskId, r)}\n\n` +
-      "This plan-only PR replaces that one `proof:` scalar and adds a comment beside the task. It edits no claim or files field.",
-    claim: `the shard records the harness's replacement of ${taskId}'s comment-only stale proof`,
+      `AUTOMATED PROOF AMENDMENT (${r.commentOnly ? "W1-T17680" : "W1-T10355"}): ${staleProofReplacementEvidence(taskId, r)}\n\n` +
+      "This plan-only PR replaces that one `proof:` scalar, sets the task's expedite reason when it has none (W1-T17657), " +
+      "and adds a comment beside the task. It edits no claim or files field.",
+    claim: `the shard records the harness's replacement of ${taskId}'s stale proof`,
     proof: refusalAmendmentProof(taskId, runId, shard.relPath),
   });
   return created.prUrl ? { ...base, outcome: "drafted", prUrl: created.prUrl } : { ...base, outcome: "waiting" };

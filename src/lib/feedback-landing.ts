@@ -33,6 +33,7 @@ import { budgetedSpawn, killBudgetLeftovers } from "./in-tree-budget.js";
 import { releaseTaskIdReservationAsync, type ReservationReleaseOutcome } from "./task-id-release.js";
 import { reservationHolderBranch, taskIdReservationRef } from "./task-id-reservation.js";
 import { loadPlanFromYaml } from "./plan.js";
+import { readFileIfExists } from "./fs-race-safe.js";
 import { planDestinationRepository, type PlanDestination, type PlanDestinationRepository, type PlanDestinationRepositoryRead } from "./plan-destination.js";
 import { PLAN_RECONCILE_LANDING_RECORD_LIMIT, planReconcilePrBody, planReconcileProofFor, planReconcileStatusCountProof } from "./plan-reconcile-batch.js";
 import { reconcileShardStatus, requeueShardStatusText } from "./plan-reconcile.js";
@@ -194,6 +195,8 @@ export interface LandFeedbackOpts {
   planPrPreflight?: (commitSha: string, pr: { title: string; body: string }) => PlanPrPreflightResult;
   /** W1-T5460: daemon state root. Set, a status write QUEUES there and `landFeedback` lands nothing; {@link sweepFeedbackLanding} lands it. */
   stateRoot?: string;
+  /** W1-T17973: {@link feedbackRecordDigest} of the record a queued write was decided from; the sweep lands it on nothing newer. */
+  basis?: string;
   /** W1-T12203: a landing into the plan destination leaves out each file its gate's leak scan refuses. */
   screenForDestinationGate?: boolean;
   /** W1-T12201: the answer of `resolvePlanDestination("decision", ...)`. Only the decision writers read it. */
@@ -370,11 +373,15 @@ async function driveLandingAsync<R>(steps: PreflightSteps<R>, preflight: PlanPrP
 const syncPreflightOf = (root: string, opts: LandFeedbackOpts): PlanPrPreflightFn =>
   opts.planPrPreflight ?? ((sha, pr) => planPrPreflightAtCommit(root, sha, pr, { log: opts.log }));
 
+/** Room for one record's bytes: Node's 1 MiB default failed the whole pass on a larger record (W1-T17995). */
+const GIT_OUTPUT_BYTES = 1 << 26;
+
 function defaultGit(root: string): GitExec {
   return (args, opts) =>
     execFileSync("git", ["-C", root, ...args], {
       encoding: "utf8",
       stdio: ["ignore", "pipe", "pipe"],
+      maxBuffer: GIT_OUTPUT_BYTES,
       env: opts?.env ?? process.env,
     });
 }
@@ -388,7 +395,7 @@ const execFileAsync = promisify(execFile);
 /** {@link defaultGit} as an awaited child process (W1-T5672): the per-poll sweep's network verbs run here. */
 function defaultGitAsync(root: string): GitExecAsync {
   return async (args, opts) =>
-    (await execFileAsync("git", ["-C", root, ...args], { encoding: "utf8", env: opts?.env ?? process.env })).stdout;
+    (await execFileAsync("git", ["-C", root, ...args], { encoding: "utf8", maxBuffer: GIT_OUTPUT_BYTES, env: opts?.env ?? process.env })).stdout;
 }
 
 /** {@link defaultGh} through the paced, timeout-bound async transport (W1-T5672). */
@@ -1430,8 +1437,10 @@ function* landPendingSteps(root: string, landing: LandingKind | DeferredLandingK
   const queueRoot = opts.drainQueue ? opts.stateRoot : undefined;
   let keptForCheckout = queueRoot === undefined ? undefined : 0;
   let checkoutFollow: CheckoutFollow | undefined;
+  const setAside: FeedbackRefusal[] = [];
   const withAcknowledgement = (result: LandFeedbackResult): LandFeedbackResult => ({
     ...result,
+    ...(setAside.length === 0 ? {} : { refused: [...setAside, ...(result.refused ?? [])] }),
     ...(keptForCheckout === undefined ? {} : { keptForCheckout }),
     ...(checkoutFollow === undefined ? {} : { checkoutFollow }),
     ...(acknowledgement && opts.reportAcknowledgement ? { acknowledgement } : {}),
@@ -1455,7 +1464,7 @@ function* landPendingSteps(root: string, landing: LandingKind | DeferredLandingK
     acknowledgement = yield* acknowledgeLandedQueueCopies(root, kind, net);
     // W1-T16839: after the copies main already holds are gone, so none of them blocks the move.
     if (opts.followMain) checkoutFollow = yield* followOriginMain(net);
-    if (queueRoot) keptForCheckout = yield* acknowledgeLandedFeedbackQueue(opts.servedRoot ?? root, queueRoot, net, opts.queueScope);
+    if (queueRoot) keptForCheckout = yield* acknowledgeLandedFeedbackQueue(opts.servedRoot ?? root, queueRoot, net, opts.queueScope, setAside);
 
     // W1-T3561: new blobs stage, identical blobs skip; changed feedback records use the shared
     // §7B merge predicate and report backward-copy refusals. Other paths retain byte inequality.
@@ -1500,6 +1509,9 @@ function* landPendingSteps(root: string, landing: LandingKind | DeferredLandingK
           if (!(yield* hasFeedbackLineage(net, remoteSha))) remoteSha = mainSha;
         }
         if (remoteSha !== null && isFeedbackRecordPath(kind, rel)) {
+          // Main can move between the acknowledgement above and a rebuild of this tree.
+          const moved = mainSha === null ? undefined : yield* movedSinceDecided(net, rel, abs);
+          if (moved !== undefined) { refused.push({ path: rel, reason: moved }); continue; }
           const decision = yield* decideFeedbackStage(net, remoteSha, readFileSync(abs, "utf8"));
           if (decision.kind === "refuse") {
             refused.push({ path: rel, reason: decision.reason });
@@ -2326,7 +2338,7 @@ export function landFeedbackStatusContent(
   content: string,
   opts: LandFeedbackOpts = {},
 ): LandFeedbackResult {
-  if (opts.stateRoot !== undefined) return queueFeedbackLanding(opts.stateRoot, relPath, content);
+  if (opts.stateRoot !== undefined) return queueFeedbackLanding(opts.stateRoot, relPath, content, opts.basis);
   const git = opts.git ?? defaultGit(root);
   return landContent(root, landingKind(FEEDBACK_LANDING_KIND, root, opts, git), [{ relPath, content }], { ...opts, git });
 }
@@ -2338,7 +2350,7 @@ export function landFeedbackStatusContentAsync(
   content: string,
   opts: LandFeedbackAsyncOpts = {},
 ): Promise<LandFeedbackResult> {
-  if (opts.stateRoot !== undefined) return Promise.resolve(queueFeedbackLanding(opts.stateRoot, relPath, content));
+  if (opts.stateRoot !== undefined) return Promise.resolve(queueFeedbackLanding(opts.stateRoot, relPath, content, opts.basis));
   const { planPrPreflight: _preflight, ...kindOpts } = opts;
   return landContentAsync(root, (net) => landingKindSteps(FEEDBACK_LANDING_KIND, root, kindOpts, net), [{ relPath, content }], opts);
 }
@@ -2349,13 +2361,58 @@ function feedbackPendingRoot(stateRoot: string): string {
   return join(stateRoot, FEEDBACK_PENDING_REL_DIR);
 }
 
+/** W1-T17973: what names one version of a feedback record, whether it was read from a file or from git. */
+export function feedbackRecordDigest(content: string): string {
+  return createHash("sha256").update(content.trimEnd()).digest("hex");
+}
+
+/** W1-T17973: beside a queued record: the version it was decided from. `saved` ties it to those queued bytes, so a later
+ *  write of the same record (a console answer) is never judged by an earlier write's basis. */
+const basisPath = (abs: string): string => `${abs}.basis.json`;
+
+function queuedFeedbackBasis(abs: string): string | undefined {
+  const text = readFileIfExists(basisPath(abs));
+  if (text === undefined) return undefined;
+  const { saved, basis } = JSON.parse(text) as { saved: string; basis: string };
+  return saved === feedbackRecordDigest(readFileSync(abs, "utf8")) ? basis : undefined;
+}
+
+/** W1-T17973: why a queued record may not land: main's copy is neither the version it was decided from nor the record itself. */
+function* movedSinceDecided(net: LandingNet, rel: string, abs: string): Generator<LandingAsk, string | undefined, AskReply> {
+  const basis = queuedFeedbackBasis(abs);
+  if (basis === undefined) return undefined;
+  const onMain = feedbackRecordDigest(yield* net.git(["show", `origin/main:${rel}`]));
+  return onMain === basis || onMain === feedbackRecordDigest(readFileSync(abs, "utf8")) ? undefined
+    : "the record on main changed after this result was decided, so the saved result does not land";
+}
+
+/** W1-T17978: whether main has held exactly these queued bytes and changed since, which ends their use: the sweep refuses
+ *  to land them, and readers would show them over main's newer record. The checkout must hold main's record first. */
+function* landedAndMovedPast(net: LandingNet, root: string, rel: string, abs: string, remoteSha: string): Generator<LandingAsk, boolean, AskReply> {
+  if ((yield* net.git(["hash-object", join(root, rel)])).trim() !== remoteSha) return false;
+  const queued = (yield* net.git(["hash-object", abs])).trim();
+  return (yield* net.git(["log", "--max-count=1", "--format=%H", `--find-object=${queued}`, "origin/main", "--", rel])).trim() !== "";
+}
+
+/** W1-T17973: drop a queued record that its own writer has since landed. Newer bytes at the path belong to another writer. */
+export function releaseQueuedFeedback(stateRoot: string, relPath: string, content: string): void {
+  const abs = join(feedbackPendingRoot(stateRoot), relPath);
+  if (readFileIfExists(abs) !== content) return;
+  rmSync(abs, { force: true });
+  rmSync(basisPath(abs), { force: true });
+}
+
 /** W1-T5460: the request path's landing — the bytes, staged atomically outside the checkout. */
-function queueFeedbackLanding(stateRoot: string, relPath: string, content: string): LandFeedbackResult {
+function queueFeedbackLanding(stateRoot: string, relPath: string, content: string, basis?: string): LandFeedbackResult {
   if (!QUEUED_FEEDBACK_RECORD.test(relPath)) return { landed: false, files: [], error: `refusing to queue ${relPath}: not a ${FEEDBACK_REL_DIR}/<id>.yaml record` };
   const abs = join(feedbackPendingRoot(stateRoot), relPath);
   const staging = `${abs}.${process.pid}.tmp`;
   try {
     mkdirSync(dirname(abs), { recursive: true });
+    if (basis !== undefined) {
+      writeFileSync(staging, JSON.stringify({ saved: feedbackRecordDigest(content), basis }), "utf8");
+      renameSync(staging, basisPath(abs));
+    }
     writeFileSync(staging, content, "utf8");
     renameSync(staging, abs);
     return { landed: false, files: [], queued: [relPath] };
@@ -2473,16 +2530,30 @@ function firstLine(e: unknown): string {
 
 /** Drop a landed queued record only once the served checkout holds the upstream bytes. */
 function* acknowledgeLandedFeedbackQueue(
-  root: string, stateRoot: string, net: LandingNet, scope: ReadonlySet<string> | undefined,
+  root: string, stateRoot: string, net: LandingNet, scope: ReadonlySet<string> | undefined, setAside: FeedbackRefusal[],
 ): Generator<LandingAsk, number, AskReply> {
   let keptForCheckout = 0;
   for (const [rel, abs] of queuedFeedbackSources(stateRoot, scope)) {
     try {
+      const moved = yield* movedSinceDecided(net, rel, abs);
+      if (moved !== undefined) {
+        // W1-T17973: kept for a person under a name the queue does not list; readers stop showing it over main's record.
+        renameSync(abs, `${abs}.superseded`);
+        rmSync(basisPath(abs), { force: true });
+        setAside.push({ path: rel, reason: moved });
+        continue;
+      }
       const remoteSha = (yield* net.git(["rev-parse", `origin/main:${rel}`])).trim();
-      if ((yield* decideFeedbackStage(net, remoteSha, readFileSync(abs, "utf8"))).kind !== "keep-upstream") continue;
+      const decision = yield* decideFeedbackStage(net, remoteSha, readFileSync(abs, "utf8"));
+      if (decision.kind === "take-local") continue;
+      if (decision.kind === "refuse") {
+        if (yield* landedAndMovedPast(net, root, rel, abs, remoteSha)) unlinkSync(abs);
+        continue;
+      }
       keptForCheckout++;
       if ((yield* net.git(["hash-object", join(root, rel)])).trim() !== remoteSha) continue;
       unlinkSync(abs);
+      rmSync(basisPath(abs), { force: true });
       keptForCheckout--;
     } catch {
       // Unproved upstream or checkout bytes never authorize discarding the queued record.
@@ -3433,11 +3504,11 @@ function* taskFilesLandingSteps(
      * file in the plan folder on the target's main declares it at any path; undefined when none does. A gate reads
      * that reservation for every record on main. No id, or a search that cannot be read, keeps it.
      */
-    const mainDeclaresId = function* (text: string): Generator<LandingAsk, string | undefined, AskReply> {
+    const mainDeclaresId = function* (text: string, main: string): Generator<LandingAsk, string | undefined, AskReply> {
       const id = taskIdOfTaskFileText(text);
       if (id === undefined) return "the file names no id";
       try {
-        const hits = yield* net.git(["grep", "-l", "-E", `^[[:space:]]*(-[[:space:]]+)?id:[[:space:]]*["']?${id}["']?[[:space:]]*$`, yield* freshMain(), "--", relative(root, resolveRepoLayout(root).planDir)]);
+        const hits = yield* net.git(["grep", "-l", "-E", `^[[:space:]]*(-[[:space:]]+)?id:[[:space:]]*["']?${id}["']?[[:space:]]*$`, main, "--", relative(root, resolveRepoLayout(root).planDir)]);
         const paths = hits.split("\n").map((l) => l.trim()).filter((l) => l !== "").map((l) => l.slice(l.indexOf(":") + 1));
         return paths.length === 0 ? undefined : `a task file on origin/main declares ${id}: ${paths.join(", ")}`;
       } catch (e) {
@@ -3449,7 +3520,20 @@ function* taskFilesLandingSteps(
     };
     /** W1-T13429: release the id of a new file `reason` refused only when main holds no file at `relPath` and declares it nowhere. */
     const releaseUnlessMainDeclares = function* (text: string, relPath: string, mainBlob: string | null, reason: string): Generator<LandingAsk, SetAsideIdRelease, AskReply> {
-      const kept = mainBlob !== null ? `origin/main holds ${relPath}` : yield* mainDeclaresId(text);
+      let kept = mainBlob !== null ? `origin/main holds ${relPath}` : yield* mainDeclaresId(text, yield* freshMain());
+      if (kept === undefined) {
+        // W1-T17989: only release checks main again; the landing's tree and preflight keep mainSha.
+        try {
+          yield* net.git(["fetch", "origin", "--quiet"]);
+          const latest = (yield* net.git(["rev-parse", "origin/main"])).trim();
+          const path = (yield* net.git(["ls-tree", "--name-only", latest, "--", relPath])).trim();
+          if (path !== "") kept = `origin/main holds ${relPath}`;
+          else if (latest !== mainSha) kept = yield* mainDeclaresId(text, latest);
+        } catch (e) {
+          const reason = `origin/main could not be read again before releasing the id: ${String((e as Error)?.message ?? e)}`;
+          return { reserved_id: taskIdOfTaskFileText(text), id_release: "unreadable", id_release_detail: reason };
+        }
+      }
       if (kept !== undefined) {
         const id = taskIdOfTaskFileText(text);
         return id === undefined ? { id_release: "no_id" } : { reserved_id: id, id_release: "kept_main_holds_path", id_release_detail: kept };

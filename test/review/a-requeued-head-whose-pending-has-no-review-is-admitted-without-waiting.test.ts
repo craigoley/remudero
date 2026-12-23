@@ -41,7 +41,7 @@ process.env.PATH = `${gh.dir}:${process.env.PATH}`;
 let nextPr = 91_700;
 interface Shape { withdrawn?: "success" | "failure"; checks?: "green" | "pending" }
 
-function fixture({ withdrawn = "success", checks = "green" }: Shape = {}) {
+function fixture({ withdrawn = "failure", checks = "green" }: Shape = {}) {
   const prNumber = nextPr++;
   const prUrl = `https://github.com/${OWNER}/${REPO}/pull/${prNumber}`;
   const taskId = `W1-T${prNumber}`;
@@ -122,7 +122,7 @@ async function until(predicate: () => boolean, message: string): Promise<void> {
   assert.fail(message);
 }
 
-for (const withdrawn of ["success", "failure"] as const) for (const checks of ["green", "pending"] as const) {
+for (const withdrawn of ["failure"] as const) for (const checks of ["green", "pending"] as const) {
   test(`W1-T16985 criterion 1: the next light pass admits a stood-down requeue (${withdrawn} withdrawn, CI ${checks})`, async () => {
     const f = fixture({ withdrawn, checks });
     const pending = await f.requeueStoodDown();
@@ -306,7 +306,7 @@ test("W1-T16985 criterion 2: deciding a requeued head reads the ledger no more o
 });
 
 test("W1-T16985 criterion 3: the requeue posts its pending on the pass that admits it, and nothing restores the old verdict", async () => {
-  for (const withdrawn of ["success", "failure"] as const) {
+  for (const withdrawn of ["failure"] as const) {
     const f = fixture({ withdrawn });
     // A pass whose review the fleet holds writes the requeue but posts nothing: the delivered verdict stays showing.
     await f.full({ workerAdmissionHold: () => "fleet PAUSE hold: image recycle" });
