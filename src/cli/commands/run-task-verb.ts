@@ -103,7 +103,7 @@ import { runShadowJudge, SHADOW_JUDGE_MAX_BUDGET_USD } from "../../lib/shadow-ju
 import { loadInjectableSkills, observeSkillSelection, renderSkillsPart, SKILL_WITHHOLDING_SHARE, skillsInjectedEvent, skillWithheldUnderRetirement, stagedSkillRetirements, type ObservedSkillSelection } from "../../lib/skill-workshop.js";
 import { SKILL_ARM_EPOCH, TASK_ARM_UNIT, taskArmWithheld } from "../../lib/task-arm.js";
 import { ContainmentError, probeContainment, type ProbeExecutor } from "../../lib/containment.js";
-import { createProviderProofGate, type ProviderProofGate } from "../../lib/provider-proof.js";
+import { createProviderProofGate, pinnedProbeConfig, type ProviderProofGate } from "../../lib/provider-proof.js";
 import type { WorkerProviderId } from "../../lib/config-schema.js";
 import { ProviderCapacityBlockedError, assertOpenWeightToolBoundary } from "../../lib/worker-provider.js";
 import { IsolationError, probeIsolation, type ProbeExecutor as IsolationProbeExecutor } from "../../lib/isolation.js";
@@ -5535,7 +5535,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       proved_at: proof.provedAt,
       age_ms: systemClock.now() - proof.provedAtMs,
     });
-    return { reason: `${reason} (reused from run ${proof.runId})`, costUsd: 0, provider };
+    return { reason: `${reason} (reused from run ${proof.runId})`, costUsd: 0, provider, model: undefined };
   };
   /** An injected executor (tests) names no provider, so the asked one answers; a real probe that names none proves none. */
   const provenBy = (ranOn: WorkerProviderId | undefined, injected: boolean, asked: WorkerProviderId): WorkerProviderId | undefined =>
@@ -5544,6 +5544,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
   let isolationProven: string | undefined;
   let containmentProvider: WorkerProviderId | undefined;
   let isolationProvider: WorkerProviderId | undefined;
+  let containmentModel: string | undefined;
 
   // ── Post-spawn CONTAINMENT PREFLIGHT (W1-T2 #2 / WS-0 verdict 7 / Standing rule 11). Validation
   // proves the file WELL-FORMED, not that the sandbox ENGAGED (`-p` silently runs unsandboxed — FF10a).
@@ -5561,6 +5562,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     costUsd += probe.costUsd; // meter the probe spawn (notional; the ledger has it)
     say(`containment preflight PASSED — ${probe.reason}`);
     containmentProven = probe.reason;
+    containmentModel = probe.model;
     containmentProvider = provenBy(probe.provider, opts.containmentExec !== undefined, mountedProvider ?? "claude");
   } catch (caught) {
     probeCache.hold(`containment: ${String((caught as Error)?.message ?? caught).slice(0, 300)}`);
@@ -5628,7 +5630,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     } else {
       const isoProbe = cachedProof !== undefined ? reuseProof("isolation", cachedProof, cachedProvider) : await probeIsolation({
         settingsFile,
-        config,
+        config: pinnedProbeConfig(config, containmentProvider, containmentModel),
         budgetUsd,
         log: (s, extra) => log(s, extra),
         exec: opts.isolationExec,
@@ -5716,14 +5718,14 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
   };
   // The preflight proved the provider the router chose THEN. A later worker may be routed to the other one, whose sandbox
   // is a different program: prove it before that worker starts, by the same two probes and the same fail-closed rule.
-  providerProof.proveWith(async (provider) => {
+  providerProof.proveWith(async (provider, model) => {
     const cached = cachedProofFor(provider);
     if (cached !== undefined) {
       for (const half of ["containment", "isolation"] as const) reuseProof(half, cached, provider, probeKeyFor(provider));
       return;
     }
     const ticket = probeCache.open();
-    const shared = { settingsFile, config, budgetUsd, provider, log: (step: string, extra?: Record<string, unknown>) => log(step, extra) };
+    const shared = { settingsFile, config: pinnedProbeConfig(config, provider, model), budgetUsd, provider, log: (step: string, extra?: Record<string, unknown>) => log(step, extra) };
     try {
       const containment = await probeContainment({ ...shared, exec: opts.containmentExec });
       costUsd += containment.costUsd;

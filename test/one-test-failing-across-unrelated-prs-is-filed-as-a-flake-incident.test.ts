@@ -256,7 +256,7 @@ test("W1-T6406: the coverage-shard logs yield the PR, titles and retry outcome, 
   });
   assert.deepEqual(rows[0], { step: "test.flake_retry", extra: {
     file: TEST_FILE, headline: "retry also failed", ci_run_id: 7, shard: 1, source: "selector-shadow", retry_outcome: "also_failed",
-    head_sha: "h7", base_sha: "b7", pr_numbers: [10058], titles: [TITLE],
+    head_sha: "h7", base_sha: "b7", pr_numbers: [10058], ci_run_created_at: "1970-01-01T00:00:01.000Z", titles: [TITLE],
   } });
   assert.equal(rows.length, 3);
   writeFileSync(join(root, "done"), "");
