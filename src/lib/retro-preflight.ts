@@ -77,8 +77,10 @@ export const RETRO_PREFLIGHT_TOTAL_BACKSTOP_MS = 60 * 60 * 1000;
  * W1-T18146 — RUNNING OUT OF TIME IS NOT A FAILED TEST. OBSERVED 2026-12-21..23: 8 of 9 checks ended at the backstop, 4 of them
  * with no failed test, and each finished draft was thrown away; the last retro delivered was 2026-12-19. A check that runs
  * out of time with no failed or cancelled test now leaves the suites it was running to hosted CI as well, which still
- * decides the merge. That holds only for a plan or docs draft, whose pull request runs every one of them. A failed test it saw first still stops the retro, and so does a command it could not stop or a check
- * whose very first batch never ended, because that one has shown nothing.
+ * decides the merge. That holds only for a plan or docs draft, whose pull request runs every one of them. Still a failure:
+ * a failed test printed before the time ran out, at any depth; a batch that went silent, which is a hang; a command that
+ * could not be stopped; and a check whose very first batch never ended, because that one has shown nothing. The runner
+ * prints files in order, so a failure behind a file still running is not printed yet: hosted CI finds that one.
  *
  * The recorded prices rank suites but say nothing of THIS host, where runs took 2.5 to 3.6 times their price. So the
  * first batch is a probe, priced at a quarter of the batch target below: it ends on target at four times its price. Each
@@ -237,11 +239,14 @@ interface AttemptSlot {
 /** W1-T10144: the branch's changed paths as ci.yml diffs its PR, or why git could not say. */
 export type RetroChangedFiles = { files: string[] } | { unreadable: string };
 
-/** Which suite set an attempt ran, and the broad count it would otherwise have run. */
 /** W1-T18146: the diff classes whose pull request runs every plan-reading suite, spread over the required `ci` shards. A source
  *  diff is judged by a different, narrower selection there, so a check that ran out of time on one still fails. */
 const HOSTED_CI_RUNS_ALL_CLASSES: ReadonlySet<string> = new Set(["PLAN_ONLY", "DOCS_ONLY"]);
+/** W1-T18146: a failed or cancelled test at any depth. A parent still running has printed only its subtests' lines, which
+ *  {@link classifyPreflightOutput} leaves to the parent's own. */
+const NOT_OK_AT_ANY_DEPTH = /^\s*not ok \d+/m;
 
+/** Which suite set an attempt ran, and the broad count it would otherwise have run. */
 interface SuiteSelection {
   mode: "changed-paths" | "plan-only" | "broad";
   reason: string;
@@ -286,6 +291,12 @@ export interface RunRetroPrepublishPreflightOptions {
     changedFiles?: (worktreePath: string) => Promise<RetroChangedFiles>;
     tmpRoot?: string;
   };
+}
+
+/** W1-T18146: true only when the total backstop ended the command. It shares `ETIMEDOUT` with the silence bound, which
+ *  means a hang, so its error also carries `ranOutOfTime`. */
+export function endedByTotalBackstop(error: Error | undefined): boolean {
+  return (error as { ranOutOfTime?: unknown } | undefined)?.ranOutOfTime === true;
 }
 
 /** Run one bounded prepublish subprocess. Exported so its real process controls stay regression-tested. */
@@ -382,7 +393,7 @@ export function runRetroPrepublishCommand(
             `retro preflight exceeded the ${options.totalBackstopMs ?? RETRO_PREFLIGHT_TOTAL_BACKSTOP_MS}ms total backstop ` +
               `(elapsed ${elapsedMs}ms, command: ${command})`,
           ),
-          { code: "ETIMEDOUT" },
+          { code: "ETIMEDOUT", ranOutOfTime: true },
         ));
       }
     }, options.totalBackstopMs ?? RETRO_PREFLIGHT_TOTAL_BACKSTOP_MS);
@@ -836,10 +847,10 @@ async function runAttempt(
   const passed = { ok: true, suiteCount: enumeration.suites.length, slot: slotRow, selection, batches };
   if (result.status === 0 && !result.error && !result.cleanupError) return { ...passed, elapsedMs: Math.max(0, now() - startedAt) };
   const classified = classifyPreflightOutput(`${stdout}\n${stderr}`);
-  const failedClass = exitClass(result, ordinaryTestFailureClass(classified));
   // W1-T18146: time ran out after a batch had passed and no test failed: the suites cut short join the ones left to hosted CI.
-  if (failedClass === "process_timeout" && HOSTED_CI_RUNS_ALL_CLASSES.has(selection.diffClass ?? "") && batches.count > 1 && classified.failingTests.length === 0 && classified.cancelledTests.length === 0 &&
-      !processCleanupFailed(result)) {
+  if (endedByTotalBackstop(result.error) && HOSTED_CI_RUNS_ALL_CLASSES.has(selection.diffClass ?? "") &&
+      batches.count > 1 && classified.failingTests.length === 0 && classified.cancelledTests.length === 0 &&
+      !NOT_OK_AT_ANY_DEPTH.test(`${stdout}\n${stderr}`) && !processCleanupFailed(result)) {
     batches.ran -= batches.lastBatch.length;
     batches.leftToCi = [...new Set([...batches.leftToCi, ...batches.lastBatch])].sort();
     return { ...passed, timedOut: true, elapsedMs: Math.max(0, now() - startedAt) };
@@ -852,7 +863,7 @@ async function runAttempt(
     selection,
     batches,
     failure: {
-      exitClass: failedClass,
+      exitClass: exitClass(result, ordinaryTestFailureClass(classified)),
       status: result.status,
       signal: result.signal,
       stdout,

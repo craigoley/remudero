@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 
-import { RETRO_PREFLIGHT_TOTAL_BACKSTOP_MS, runRetroPrepublishPreflight, type RetroPrepublishRunner } from "#src/lib/retro-preflight.js";
+import { RETRO_PREFLIGHT_TOTAL_BACKSTOP_MS, endedByTotalBackstop, runRetroPrepublishCommand, runRetroPrepublishPreflight, type RetroPrepublishRunner } from "#src/lib/retro-preflight.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 
 const MINUTE = 60_000;
@@ -17,7 +17,7 @@ for (let i = 0; i < 70; i++) PRICES[`test/s${String(i).padStart(2, "0")}.test.ts
 const SUITES = Object.keys(PRICES);
 
 /** A host whose suites take `slowdown` times their price over the granted workers, under the production planner. */
-async function preflight(opts: { slowdown: (batch: number) => number; workers: number; prices?: string | null; fails?: (suites: string[], batch: number) => boolean; seenAtTimeout?: string; diffClass?: string }) {
+async function preflight(opts: { slowdown: (batch: number) => number; workers: number; prices?: string | null; fails?: (suites: string[], batch: number) => boolean; seenAtTimeout?: string; silent?: boolean; diffClass?: string }) {
   const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}retro-fit-`));
   const batches: Batch[] = [];
   const rows: Array<Record<string, unknown>> = [];
@@ -33,7 +33,8 @@ async function preflight(opts: { slowdown: (batch: number) => number; workers: n
     const cost = (suites.reduce((sum, suite) => sum + PRICES[suite]!, 0) * opts.slowdown(batches.length)) / opts.workers;
     if (cost > options.totalBackstopMs!) {
       clock += options.totalBackstopMs!;
-      return { ...done(opts.seenAtTimeout ?? "", 1), error: Object.assign(new Error("total backstop"), { code: "ETIMEDOUT" }) };
+      return { ...done(opts.seenAtTimeout ?? "", 1), error: Object.assign(new Error("time ran out"),
+        { code: "ETIMEDOUT", ...(opts.silent ? {} : { ranOutOfTime: true }) }) };
     }
     clock += cost;
     return opts.fails?.(suites, batches.length) ? done("not ok 1 - the draft broke a header\n# tests 1\n# pass 0\n# fail 1\n", 1) : done("# tests 1\n# pass 1\n");
@@ -156,8 +157,23 @@ test("W1-T18146 criterion 1: a check that runs out of time with no failed test p
   assert.equal((await preflight({ slowdown: () => 1, workers: 4 })).outcome[0]!.timed_out, false);
 });
 
+test("W1-T18146 criterion 1: a later batch that goes silent is a hang, not a lack of time, and still stops the retro", async () => {
+  const { result, outcome } = await preflight({ slowdown: (batch) => (batch === 1 ? 1 : 50), workers: 1, silent: true });
+  assert.equal(result.ok, false);
+  assert.equal(outcome[0]!.exit_class, "process_timeout");
+  const bounded = (script: string, timeout: number, totalBackstopMs: number) => runRetroPrepublishCommand(process.execPath, ["-e", script],
+    { cwd: tmpdir(), encoding: "utf8", maxBuffer: 1024 * 1024, timeout, totalBackstopMs, env: process.env });
+  const [silent, busy] = await Promise.all([bounded("setInterval(() => {}, 1000)", 300, 60_000),
+    bounded('setInterval(() => console.log("tick"), 20)', 60_000, 1_000)]);
+  assert.equal(endedByTotalBackstop(silent.error), false, "the silence bound");
+  assert.equal(endedByTotalBackstop(busy.error), true, "the total backstop");
+  for (const { error } of [silent, busy]) assert.equal((error as NodeJS.ErrnoException).code, "ETIMEDOUT");
+});
+
 test("W1-T18146 criterion 2: a failed or cancelled test seen before the time ran out still stops the retro", async () => {
-  for (const seen of ["not ok 1 - a real failure\n", "not ok 1 - a hung test\n  ---\n  failureType: 'testTimeoutFailure'\n  ...\n"]) {
+  for (const seen of ["not ok 1 - a real failure\n", "not ok 1 - a hung test\n  ---\n  failureType: 'testTimeoutFailure'\n  ...\n",
+    // As node prints it while the parent runs on: the parent's own line never came.
+    "# Subtest: parent\n    # Subtest: nested\n    not ok 1 - nested\n      ---\n      failureType: 'testCodeFailure'\n      ...\n"]) {
     const { result, outcome } = await preflight({ slowdown: (batch) => (batch === 1 ? 1 : 50), workers: 1, seenAtTimeout: seen });
     assert.equal(result.ok, false);
     assert.equal(outcome[0]!.step, "retro.preflight_failed");
