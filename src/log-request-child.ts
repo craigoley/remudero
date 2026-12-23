@@ -1,28 +1,38 @@
-// W1-T18063: the log request child, started by `logRequestChildRunner`. It reads one request from stdin, folds the
-// ledger union, prints one JSON answer and ends. It holds no credential, writes nothing, and gives way when memory runs low.
+// W1-T18063: the log request child, started by `logRequestChildRunner`. It reads a list of requests from stdin, folds
+// the ledger union once for all of them, prints their answers as one JSON list and ends. It holds no credential, writes nothing, and gives way when memory runs low.
+import { basename } from "node:path";
 import { createInterface } from "node:readline";
 import type { Readable } from "node:stream";
 import { fixedClock } from "./lib/clock.js";
-import { openLedgerUnion } from "./lib/ledger-union.js";
+import type { LedgerColdExcluded } from "./lib/ledger-cold-index.js";
+import { openLedgerUnion, rotationStampIso } from "./lib/ledger-union.js";
 import { LOG_REQUEST_CHILD_FLAG, LOG_REQUEST_MEMORY_EXIT, LOG_REQUEST_STOP_BYTES } from "./lib/log-request-answers.js";
-import { logRequestFold, logRequestSteps, parseLogRequest, type LogRequest, type LogRequestAnswer } from "./lib/log-request.js";
+import { logRequestFolds, logRequestSteps, parseLogRequest, type LogRequest, type LogRequestAnswer } from "./lib/log-request.js";
 import { readMemoryHeadroom } from "./lib/test-slot.js";
 
 const MEMORY_CHECK_MS = 2_000;
 
-/** One request over the ledger beside `stateDir`: archives and the live file, streamed, no row kept. */
-export async function answerLogRequest(stateDir: string, request: LogRequest, signal?: AbortSignal): Promise<LogRequestAnswer> {
-  const fold = logRequestFold(request);
-  const read = { files: 0, unread: 0, coldArchives: 0 };
+/** Every request over the ledger beside `stateDir` in one pass: archives and the live file, streamed, no row kept. */
+export async function answerLogRequests(stateDir: string, requests: readonly LogRequest[], signal?: AbortSignal): Promise<LogRequestAnswer[]> {
+  const folds = logRequestFolds(requests);
+  const read: string[] = [];
+  const unread: string[] = [];
+  let cold: LedgerColdExcluded | undefined;
   for await (const row of openLedgerUnion(stateDir, {
-    step: logRequestSteps(request), since: fixedClock(request.sinceMs).iso(), dedupe: false, ...(signal === undefined ? {} : { signal }),
-    onAcceptedRecord: (accepted, line) => fold.add(accepted, line),
-    onSourceRead: () => { read.files++; },
-    onUnreadArchive: () => { read.unread++; },
-    onUnreadLive: () => { read.unread++; },
-    onColdExcluded: (cold) => { read.coldArchives += cold.count; },
+    step: [...new Set(requests.flatMap(logRequestSteps))], since: fixedClock(Math.min(...requests.map((r) => r.sinceMs))).iso(), dedupe: false,
+    ...(signal === undefined ? {} : { signal }),
+    onAcceptedRecord: (accepted, line) => folds.add(accepted, line),
+    onSourceRead: ({ path }) => { read.push(path); },
+    onUnreadArchive: (path) => { unread.push(path); },
+    onUnreadLive: (path) => { unread.push(path); },
+    onColdExcluded: (excluded) => { cold = excluded; },
   })) void row;
-  return fold.answer(read);
+  // The read goes back as far as its longest request. An archive cut before a shorter one began says nothing about that one.
+  return folds.answers(({ sinceMs }) => {
+    const reaches = (path: string): boolean => !(Date.parse(rotationStampIso(basename(path)) ?? "") < sinceMs);
+    return { files: read.filter(reaches).length, unread: unread.filter(reaches).length,
+      coldArchives: cold === undefined || Date.parse(cold.throughTs ?? "") < sinceMs ? 0 : cold.count };
+  });
 }
 
 export async function logRequestChildMain(stateDir: string, o: { input: Readable; print: (text: string) => Promise<void> | void;
@@ -41,9 +51,13 @@ export async function logRequestChildMain(stateDir: string, o: { input: Readable
     stop.abort(new Error("the host is short of memory"));
   }, o.checkMs ?? MEMORY_CHECK_MS);
   try {
-    const parsed = parseLogRequest(JSON.parse(first ?? '""') as string);
-    if (!parsed.ok) throw new Error(parsed.why);
-    await o.print(JSON.stringify(await answerLogRequest(stateDir, parsed.request, stop.signal)));
+    const requests = (JSON.parse(first ?? "[]") as string[]).map((text) => {
+      const parsed = parseLogRequest(text);
+      if (!parsed.ok) throw new Error(parsed.why);
+      return parsed.request;
+    });
+    if (requests.length === 0) throw new Error("no request was given");
+    await o.print(JSON.stringify(await answerLogRequests(stateDir, requests, stop.signal)));
     return 0;
   } catch (e) {
     // deliberate: the parent reads the exit code, and the last stderr line as a class.
