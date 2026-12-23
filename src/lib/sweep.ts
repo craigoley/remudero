@@ -309,7 +309,7 @@ import { parseReviewDecisionRecord, recordedDecisionRefusal, REVIEW_POST_RECORD_
 import { fetchPrDiff, prDiffSourceAsync } from "./pr-diff.js";
 import { ORPHANED_REVIEW_OWNER_SILENCE_MS, reviewOwnerOrphaned, type ReviewOwnerOrphanedOpts } from "./review.js";
 import { readReviewClaimHeartbeats, reviewClaimBeatText, reviewClaimHeartbeat, reviewClaimHeartbeats, type ReviewClaimHeartbeats } from "./review.js";
-import type { PlanLintOutcome } from "./review.js";
+import type { PlanLintOutcome, SuiteRegistryTarget } from "./review.js";
 import type {
   ArmDecision,
   AutomergeHold,
@@ -527,6 +527,9 @@ export type { WorkflowRunObservation } from "./workflow-run.js";
 
 export interface ReviewReuseDiscriminationInput {
   prior: ReviewVerdict;
+  /** W1-T18322: the repository under review, which names the suite roots and runner a `unit test:` proof runs with. Required,
+   *  since the parser reads a missing one as this repository and finds none of a Vitest repository's tests. */
+  target: SuiteRegistryTarget;
   diff: string;
   report: string;
   headCheckoutDir: string;
@@ -581,6 +584,7 @@ function prepareReviewReuse(input: ReviewReuseDiscriminationInput):
 
 function reviewReuseEvidence(input: ReviewReuseDiscriminationInput): ReviewEvidence {
   return {
+    target: input.target,
     diff: input.diff,
     report: input.report,
     semantic: input.prior.criteria.map((criterion) => (criterion.met ? undefined : false)),
@@ -730,7 +734,7 @@ function assessReviewReuse(
   }
 
   for (const criterion of criteria) {
-    const whitelisted = parseWhitelistedProof(criterion.proof);
+    const whitelisted = parseWhitelistedProof(criterion.proof, input.target);
     if (whitelisted?.kind === "test" && input.baseIsCheckout !== true) {
       return { ok: false, reason: `unit-test base discrimination is unavailable for ${criterion.claim}` };
     }
@@ -4721,6 +4725,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
         let launchHold: string | undefined;
         const hosted = mode.kind === "full-review"
           ? await installedWorkHost?.spawnReview({ pr: reviewPr, reviewKey, reviewAttemptId, planLane, admittedAtMs,
+            noPassWhenChosen: pr.reviewState !== "success",
             beforeLaunch: flowLaunch && (async published => launchHold = await flowLaunch.check(published)),
           }) : undefined;
         if (hosted !== undefined) {
@@ -8962,6 +8967,9 @@ function pendingReviewClaimDedups(
   if (pr.reviewState !== "pending" || pr.reviewPendingOwnerDead === true) return false;
   const claim = postedRowsForInput(pr, lines).at(-1);
   if (reviewPostOutcome(claim) !== "claim" || typeof claim?.run_id !== "string") return false;
+  // W1-T18106: the one re-run asked for after this post replaces it, so the post no longer claims the input.
+  if (lines.slice(lines.lastIndexOf(claim) + 1).some(row => row.step === REVIEW_REQUEUED_STEP && row.reason === NOTHING_FAILED_RERUN &&
+    row.review_key === reviewOutcomeKeyForPr(pr))) return false;
   return !lines.some(row => row.step === "review.semantic_incomplete" &&
     row.reviewer_outcome === REVIEWER_START_FAILED_OUTCOME && row.run_id === claim.run_id &&
     row.task_id === reviewOutcomeTaskIdFor(pr) && row.pr_url === pr.prUrl && row.head_sha === pr.headSha &&
@@ -14275,7 +14283,7 @@ export const PLAN_REPAIR_STEP = "sweep.plan_repair";
  *  A session's head (`run-unfiled-*`, `run-W1-T*`, `codex/*`) never matches, whoever pushed it.
  *  Exported so a fixture drives its refusing arm directly (W1-T2317's negative-reachability ratchet). */
 export const MACHINE_LANE_HEAD_RE = new RegExp(
-  "^(?:(?:knowledge|plan|backlog|gate|test|config|export|ci-friction|selector-shadow|hot-file|machine-judge|host-resource|flow|flow-remedy|fix-lane|scout|review-replay|queue-judge|redesign)-garden-\\d+" +
+  "^(?:(?:knowledge|plan|backlog|gate|test|config|export|ci-friction|selector-shadow|hot-file|machine-judge|host-resource|flow|flow-remedy|fix-lane|scout|review-replay|queue-judge|redesign|model-adoption)-garden-\\d+" +
     "|(?:feedback|decisions|plan-reconcile|ci-learning)-landing(?:-[a-z0-9-]+)?" +
     "|run-(?:TRIAGE|APPROVE)-.+|run-RETRO(?:-.+)?)$",
 );
@@ -14527,7 +14535,7 @@ export function prChangeAlreadyOnMain(prDiff: string, mainText: string): boolean
     (add.length === 0 || carries(add)) && (del.length === 0 || !carries(del)));
 }
 
-const GARDEN_PLAN_HEAD_RE = /^(?:knowledge|plan|backlog|gate|test|config|export|ci-friction|selector-shadow|hot-file|machine-judge|host-resource|flow|flow-remedy|fix-lane|scout|review-replay|queue-judge|redesign)-garden-\d+$/;
+const GARDEN_PLAN_HEAD_RE = /^(?:knowledge|plan|backlog|gate|test|config|export|ci-friction|selector-shadow|hot-file|machine-judge|host-resource|flow|flow-remedy|fix-lane|scout|review-replay|queue-judge|redesign|model-adoption)-garden-\d+$/;
 
 function gardenRecordRefusalCandidate(pr: OpenPrView): boolean {
   const names = [...(pr.redRequiredChecks ?? []), ...(pr.ciFailures ?? []).map(f => f.name)]
@@ -21505,7 +21513,7 @@ function standDownAlreadyLogged(
   return false;
 }
 
-function reviewOutcomeKeyForPr(pr: OpenPrView): string {
+function reviewOutcomeKeyForPr(pr: ReviewInputView): string {
   const taskId = reviewOutcomeTaskIdFor(pr);
   return reviewOutcomeKey(taskId, pr.prUrl, pr.headSha, pr.reviewInputDigest);
 }
@@ -24583,6 +24591,25 @@ export function redCheckNames(pr: OpenPrView): string[] {
   return [...new Set(names)].sort();
 }
 
+/** W1-T18106: no red check, no failed review, no unmet criterion and no conflict. There is nothing for a close and rebuild
+ *  to repair, so the strike ladder never closes such a PR. */
+export function nothingFailedAt(pr: OpenPrView): boolean {
+  return pr.checksState !== "red" && pr.reviewState !== "failure" && redCheckNames(pr).length === 0 &&
+    pr.unmetCriteria.length === 0 && pr.mergeConflict === undefined && pr.mergeState !== "dirty" && pr.mergeable !== false;
+}
+
+/** W1-T18106: the {@link REVIEW_REQUEUED_STEP} reason for the one re-run a head gets when its review ended without a verdict
+ *  and nothing failed. */
+export const NOTHING_FAILED_RERUN = "nothing-failed-rerun";
+
+/** W1-T18106: `asked` once this input's one re-run was requested, `ended` once a review recorded its result after that. */
+function nothingFailedRerun(pr: OpenPrView, lines: ReadonlyArray<Record<string, unknown>>, reviewKey: string): "none" | "asked" | "ended" {
+  const asked = lines.findIndex((row) => row.step === REVIEW_REQUEUED_STEP && row.reason === NOTHING_FAILED_RERUN && row.review_key === reviewKey);
+  if (asked < 0) return "none";
+  const after = lines.slice(asked + 1);
+  return cappedPassHeldForInput(pr, after) || postedRowsForInput(pr, after).some((row) => reviewPostOutcome(row) !== "claim") ? "ended" : "asked";
+}
+
 /** A refusal blocks only the exact attempted head and red set, never a newly observed defect.
  *  W1-T4459: every marker this task reads rides an EXISTING decision-relevant row (`sweep.disposed`
  *  via `extraDisposedFields`, `fix.commit_refused`), so none needs a new ledger-rotation census entry. */
@@ -25764,6 +25791,8 @@ export interface DetachedWorkHost {
     reviewAttemptId: string | undefined;
     planLane?: boolean;
     admittedAtMs?: number;
+    /** W1-T18278: the reading this review was chosen from showed no pass on the head. */
+    noPassWhenChosen?: boolean;
     beforeLaunch?: (reservationPublished: boolean) => ReturnType<FlowWorkerLaunchCheck>;
   }) => Promise<ReviewChildLaunch | undefined>;
   /** Starts a fix child, refuses abandoned admission, or returns `undefined` to stay in process. Absent: stay in process. */
@@ -30547,6 +30576,11 @@ async function runSweepPinned(
           return decision.reason;
         }
       }
+      if (decision.rung !== "refresh" && nothingFailedAt(pr)) {
+        const reason = hold("nothing has failed at this head, so there is nothing to rebuild");
+        record("sweep.strike_ladder.held", { reason, nothing_failed: true, main_sha: mainRepair?.sha });
+        return reason;
+      }
       const causeKey = strikeCauseKey(pr, failingTestFilesFromCiFailures(pr.ciFailures ?? []));
       if (deps.fixProgressJudge && decision.rung !== "refresh" && input.requeueable === true && effects && pr.taskId) {
         const history = [...rungHistory];
@@ -32307,7 +32341,16 @@ async function runSweepPinned(
           taskId: pr.taskId, prNumber: pr.prNumber, headSha: pr.headSha, mainSha: mainRepair?.sha })
           .filter(row => !deps.fixProgressJudge || row.rung === "refresh"),
       }) : undefined;
-    const sloLadderDue = sloRungDecision !== undefined && sloRungDecision.rung !== "none";
+    const sloRungDue = sloRungDecision !== undefined && sloRungDecision.rung !== "none";
+    // W1-T18106: a PR on which nothing has failed never reaches the ladder's rebuild, and no judge is asked about one.
+    const nothingFailed = disposition === "blocked-ambiguous" && nothingFailedAt(pr);
+    // The refresh rung restarts stuck checks, so it stays, unless the ladder already found it could not refresh at this main.
+    const refreshRefused = strikeLadderRows.some((row) => row.step === "sweep.strike_ladder.held" && row.nothing_failed === true &&
+      row.pr_number === pr.prNumber && row.head_sha === pr.headSha && row.main_sha === mainRepair?.sha);
+    const refreshOnly = sloRungDecision?.rung === "refresh" && !refreshRefused;
+    const sloLadderDue = sloRungDue && (!nothingFailed || refreshOnly);
+    // The remedy that runs the PR's review again takes it instead: at once when its review ran no proof, else when a rung is due.
+    const noFailureRemedyDue = nothingFailed && !sloLadderDue && (isCappedArmEscalation(pr) || sloRungDue);
     if (inheritedMergeState) {
       reason =
         `${reason} — mergeability unread this pass; inherited last known "${inheritedMergeState.state}" ` +
@@ -33068,7 +33111,7 @@ async function runSweepPinned(
     const ownStandDownHold = standDownHold !== undefined && !standDownHold.reason.includes("ALREADY OPEN");
     if (deps.parkedPr && !deps.dryRun && !strikeLadderDue && !sloLadderDue && !ownStandDownHold && !designAdoptionDeferred &&
         (disposition === "refused-escalate" ||
-        disposition === "blocked-ambiguous" && ruleBlockerByIndex.get(prIndex) === "escalated")) {
+        disposition === "blocked-ambiguous" && (noFailureRemedyDue || ruleBlockerByIndex.get(prIndex) === "escalated"))) {
       const designQuestion = terminalDesignHold !== undefined && disposition === "refused-escalate" ? reason : undefined;
       // W1-T13046: refused-escalate means the hold's one main adoption is not due (invariant main-first), so the hold's
       // coverage now picks a split of what it covers or a close and rebuild, never a fix round the fix lane stands down on.
@@ -33076,8 +33119,11 @@ async function runSweepPinned(
         : designHoldCoverage(terminalDesignHold?.producer);
       // W1-T16958: the post-review arm's own dedup rule, read here so the remedy never hands review a head it will not re-post.
       const parkedReviewKey = reviewOutcomeKeyForPr(pr);
+      const rerun = nothingFailedRerun(pr, ledgerLines, parkedReviewKey);
       const reviewDelivered = deliveredKeyReviewDecision(pr, prior.reviewDelivered.has(parkedReviewKey), ledgerLines,
-        parkedReviewKey).dedups;
+        parkedReviewKey).dedups ||
+        // Stuck checks are not the review's to clear, so no review is spent on them.
+        (noFailureRemedyDue && (rerun === "ended" || pr.checksState === "pending" || prior.reviewRefused.has(parkedReviewKey)));
       const facts = await parkedPrFacts(pr, { redChecks: redCheckNames(pr).filter(r => !r.startsWith("review:")),
         ...(designQuestion === undefined ? {} : { designQuestion }), ...(designCoverage === undefined ? {} : { designCoverage }),
         fixModelOrder: policy.fixModelOrder ?? DEFAULT_FIX_MODEL_ORDER, planLintRetryEligible: planLintRetryEligibleAtHead(pr, ledgerLines),
@@ -33107,7 +33153,16 @@ async function runSweepPinned(
       } else {
         disposition = parked.disposition;
         reason = `parked-pr remedy ${parked.remedy} (W1-T12709): ${parked.reason}; it replaces: ${reason}`;
-        ruleBlockerByIndex.set(prIndex, parked.blocker);
+        // The held result still claims this input, so without this row the re-run above is recorded and never starts.
+        if (noFailureRemedyDue && disposition === "post-review" && rerun === "none") {
+          appendLine(deps.ledgerPath, { ts: clockFromMillisFn(() => now).iso(), run_id: deps.runId,
+            task_id: reviewOutcomeTaskIdFor(pr), step: REVIEW_REQUEUED_STEP, reason: NOTHING_FAILED_RERUN,
+            pr_number: pr.prNumber, pr_url: pr.prUrl, head_sha: pr.headSha, review_input_digest: pr.reviewInputDigest,
+            review_key: parkedReviewKey });
+          prior.reviewPendingProofHolds.delete(parkedReviewKey);
+        }
+        // A wait changes nothing on the PR, so its blocker keeps its clock and the next pass can ask a person.
+        ruleBlockerByIndex.set(prIndex, noFailureRemedyDue && disposition === "wait" ? derived.blocker : parked.blocker);
         heldEscalationAt = undefined;
         standDownHold = undefined;
       }

@@ -39,6 +39,7 @@ export type { FixRoundLanding, GeneratorFixResult, FixRungGateRemedyScopeDeadloc
 let cachedFixCommandHost: FixCommandHost | undefined;
 
 import {
+  reviewOptionFlags as reviewOptionFlagsFromModule,
   reviewOptionsFromFlags as reviewOptionsFromFlagsFromModule,
   reviewerFreshnessForPublication as reviewerFreshnessForPublicationFromModule,
   ownStartFreshness as ownStartFreshnessFromModule,
@@ -408,6 +409,7 @@ import type { SelectorEdgeLanding, SelectorShadowMainFailures } from "./lib/sele
 import { issueRevalidationJudgeText, issueTaskId, loadIssueRevalidationPolicy, productionIssueRevalidationPorts, type IssueRevalidationPorts, type RevalidationVerdict } from "./lib/issue-revalidation-garden.js";
 import { reconcileManagedImprovementEffects } from "./lib/opportunity-outcomes.js";
 import { classifyGardenerStep, productionGardenerOverseerPorts, runGardenerOverseer } from "./lib/gardener-overseer.js";
+import { cliInvocationTarget } from "./lib/operator-interventions.js";
 import { assertOpsCheckoutAtPin, landOpsPlanTaskFiles, opsPlanLandingPreflight, PLAN_STATE_AGREEMENT_STEP, planGardenSpec, planStateAgreementGarden, productionPlanGardenOps, type ProductionPlanGardenOpsOptions } from "./lib/plan-gardener.js";
 import { readOpsCheckoutAtMain, readOpsCheckoutAtMainSync } from "./lib/ops-checkout-at-main.js";
 import { productionBacklogGarden } from "./lib/backlog-gardener.js";
@@ -417,7 +419,7 @@ import { papercutGardenSpec, papercutToolResolver, readPapercutRepositoryPaths, 
 import { GENERIC_ROUTE_TOOL_BOUNDS, withoutPapercutDeclarations } from "./lib/worker.js";
 import { SCOUT_WINDOW_MS, scoutGardenSpec } from "./lib/scout-gardener.js";
 import { gateGardenSpec, loadGateProbes } from "./lib/gate-gardener.js";
-import { CONFIG_GARDEN_NAME, configCanariesDue, configGardenSpec, mountRecommendationSource, randomisedRecommendationSource, runConfigGarden } from "./lib/config-gardener.js";
+import { CONFIG_GARDEN_NAME, configCanariesDue, configGardenSpec, mountRecommendationSource, randomisedRecommendationSource, readConfigGardenLedgerRows, runConfigGarden } from "./lib/config-gardener.js";
 import { loadTestManifestProbe, refreshTestManifestProposalAsync, testGardenSpec, testManifestProposalPath, type TestProposalFeed } from "./lib/test-gardener.js";
 import { exportGardenSpec } from "./lib/export-gardener.js";
 import { CI_FRICTION_HALF_LIFE_MS, ciFrictionCauseKey, ciFrictionRoundMatchesCause, ciFrictionCostReading, ciFrictionRoundsFromLedger, ciFrictionGardenSpec, readCiFrictionHandFixes, readCiFrictionLedgerRecords, readGateFireRateReport, gitCiFrictionOwnerSearch, readCiFrictionPlanState, readCiFrictionPlanTimeline, renderCiFrictionReplay, replayCiFriction, type CiFrictionGardenSources, type CiFrictionGit } from "./lib/ci-friction-gardener.js";
@@ -515,7 +517,7 @@ export const RUN_BRANCH_UNFILED_RE = /^run-unfiled-\d+$/;
  *  schedule and builds no filed task, and it is not a fleet run either — so it has its own form rather
  *  than borrowing {@link RUN_BRANCH_UNFILED_FORM}, which the sweep treats as a fleet worker's. Only the
  *  registered gardeners match, so an arbitrary `*-garden-*` branch is not admitted. */
-export const GARDEN_NAMES = ["knowledge", "plan", "backlog", "gate", "test", "config", "export", "ci-friction", "selector-shadow", "hot-file", "machine-judge", "host-resource", "flow", "flow-remedy", "fix-lane", "scout", "review-replay", "queue-judge", "redesign"] as const;
+export const GARDEN_NAMES = ["knowledge", "plan", "backlog", "gate", "test", "config", "export", "ci-friction", "selector-shadow", "hot-file", "machine-judge", "host-resource", "flow", "flow-remedy", "fix-lane", "scout", "review-replay", "queue-judge", "redesign", "model-adoption"] as const;
 // Papercuts needs a scratch checkout but publishes only through the shared task-file landing.
 export type GardenName = (typeof GARDEN_NAMES)[number] | "papercuts" | "efficiency";
 export const GARDEN_BRANCH_FORM = "<gardener>-garden-<epochMs>";
@@ -662,7 +664,7 @@ import {
 import { defaultListCandidates, defaultReadMarkers, killProcessGroup, type OrphanSweepDeps } from "./lib/worker-containment.js";
 import { makeTempDir, removeOwnedTree, sweepStaleTempDirs, sweepStaleTempDirsAsync, type TempSweepOpts, type TempSweepSummary } from "./lib/tmp.js";
 import { DAEMON_LABEL, generateLaunchdPlist, generateServeLaunchdPlist, generateSupervisorLaunchdPlist, launchctlGuiTarget, launchdPlistPath, SERVE_LABEL, serveLogPaths, SUPERVISOR_LABEL } from "./lib/launchd.js";
-import { daemonInstanceRegistryPath, deriveDrainWait, readDrainWaitLanes, readImplementDurationsMs, requestDeploy, runDeployCycle } from "./lib/deployer.js";
+import { daemonInstanceRegistryPath, deriveDrainWait, readDrainWaitLanes, readFixRoundDurationsMs, readImplementDurationsMs, requestDeploy, runDeployCycle } from "./lib/deployer.js";
 import { refusalEscalationOrNone } from "./lib/deploy-refusal-escalation.js";
 import { escalationSpoolDrain, spoolingIssueVoice, spoolingStarvationAlert, spoolingStarvationClear } from "./lib/host-escalation-spool.js";
 import { hostAlertCommandResult } from "./lib/launcher-host-alerts.js";
@@ -790,7 +792,7 @@ import {
   listFeedback,
   parseFeedbackAddArgs,
   proposeFeedbackWithSummary,
-  readFeedbackEntry, readFeedbackReplyChain,
+  readFeedbackCorrection, readFeedbackEntry, readFeedbackReplyChain,
   readLandedFeedbackEntry,
   feedbackEntryRepoPath,
   readFeedbackRecordText,
@@ -833,6 +835,7 @@ import {
   type LandFeedbackAsyncOpts,
   type LandingReviewRequest,
   landTaskFilesAsync,
+  stagedTaskFileIds,
   stagedTaskFiles,
   stagedTaskFileOrigins,
   taskFileOrigin,
@@ -1017,7 +1020,11 @@ import {
   withIdReservationLoggingAsync,
   gitReservationRunnerAsync,
 } from "./lib/task-id-reservation.js";
-import { releaseTaskIdReservation, releaseTaskIdReservationAsync, type HeldTaskIdReservation } from "./lib/task-id-release.js";
+import { filedTaskId, filedTaskIdAsync, filedTaskIds, hostFiledIdSources, hostFiledIdSourcesAsync, type HostFiledIds } from "./lib/filed-task-ids.js";
+import {
+  releaseTaskIdReservation, releaseTaskIdReservationAsync, retakeTaskIdReservation, retakeTaskIdReservationAsync,
+  type HeldTaskIdReservation, type RememberedTaskId, type ReservationReleaseAsyncOptions, type ReservationReleaseOptions,
+} from "./lib/task-id-release.js";
 import {
   applyPlanProposalCommit,
   applyPlanProposalCommitAsync,
@@ -1335,7 +1342,7 @@ import {
 import { routingAbCommand } from "./lib/routing-experiments.js";
 import { attributeAttemptOutcome } from "./lib/attempt-outcome-attribution.js";
 import { recordRoutingExperimentResults } from "./lib/routing-experiment-result.js";
-import { recordModelTrialResults } from "./lib/model-trial.js";
+import { MODEL_TRIAL_RESULT_STEP, recordModelTrialResults } from "./lib/model-trial.js";
 import { recordRoutingPolicyEstimates } from "./lib/routing-policy-estimate.js";
 import { cashInvoiceAccounts, costExportDigest, newestCostExportAsync, readCashInvoiceReceipts, readCashInvoiceReceiptsAsync, reconcileCashInvoice, recordCashInvoiceFailure,
   recordCashInvoiceVerdicts, type CashInvoiceReconciliation, type CostExportSource } from "./lib/cash-invoice-reconcile.js";
@@ -1428,6 +1435,7 @@ import { mineVerdictRows, verdictCalibrationReport, VERDICT_OUTCOME_STEP, type U
 import { mineAutonomyLedgerLines, parseTrailerMerges, zeroTouchMergeRate } from "./lib/autonomy.js";
 import { decideMeasurementCadence, measurementCadenceCheck, ciLearningCadenceCheck, CI_LEARNING_MINT_CEILING, ciLearningHandFixInput, ciLearningLookbackDays, type HandFixInput, type CiLearningCadencePolicy, type CiLearningCadenceRunResult, measurementCadenceMarkerPath, ciLearningRecordVerdict, ciLearningShardYaml, fileCiLearningShards, mintCiLearningFromPlan, readMeasurementCadenceMarker, recordCiLearningAttempt, recordCiLearningCadenceFire, recordMeasurementCadenceFire, readMeasurementCadenceCompletions, createWipeTestEvidenceReader, wipeTestSlotDraw, recordWipeTestCadenceFire, scheduleWipeTestAblation, renderVerbCensusDigestLine, priorVerifyHumanAgeBandKeys, parkedVerifyHumanCandidateTasks, planTaskLanded, verifyHumanFilingHistories, type VerifyHumanOpsRecords, runMeasurementCadenceReportAsync, runVerbCensus, verifyHumanCadence, wipeTestCadenceCheck, wipeTestCadenceMarkerPath, type MeasurementCadenceDecision, buildPlanReconcileCadenceInput, type CreditedMergedIds, type PlanReconcileHeld, type PlanReconcileCadenceOpts, type PlanReconcileCadenceInputOptions, type MeasurementCadenceReportOpts, type MeasurementCadenceRunResult, type VerifyHumanCadenceResult, type WipeTestCadenceDecision, type WipeTestCadencePolicy, type WipeTestCadenceRunResult } from "./lib/measurement-cadence.js";
 import { buildModelReleaseWatch } from "./lib/claude-release-watch.js";
+import { modelAdoptionGardenSpec, probeServedModel } from "./lib/model-adoption-gardener.js";
 import {
   routedModelIdsFromCheckout,
   type SuccessorAlert,
@@ -2316,20 +2324,14 @@ function acceptedReviewAttemptId(value: unknown, prNumber?: number): string | un
     (prNumber === undefined || value.startsWith(`review-PR${prNumber}-`)) ? value : undefined;
 }
 
-export function reviewOptionFlags(opts: Pick<ReviewCommandDeps, "planOnlyFiling" | "executionMode" | "reviewAttemptId" | "excludeProviders">): string[] {
-  const attemptId = acceptedReviewAttemptId(opts.reviewAttemptId);
-  return [
-    ...(opts.planOnlyFiling === undefined ? [] : [opts.planOnlyFiling ? "--plan-only-filing" : "--not-plan-only-filing"]),
-    ...(opts.executionMode === undefined ? [] : ["--execution-mode", opts.executionMode]),
-    ...(attemptId === undefined ? [] : ["--review-attempt-id", attemptId]),
-    ...(opts.excludeProviders?.length ? ["--exclude-providers", [...new Set(opts.excludeProviders)].join(",")] : []),
-  ];
+export function reviewOptionFlags(opts: Pick<ReviewCommandDeps, "planOnlyFiling" | "executionMode" | "reviewAttemptId" | "excludeProviders" | "noPassWhenChosen">): string[] {
+  return reviewOptionFlagsFromModule(reviewCommandHost(), opts);
 }
 
 /** W1-T9727 — a fresh-tree review child is handed no start reading, so it takes its own (see {@link reviewCommand}). */
 export const JUDGE_AT_OWN_START_FLAG = "--judge-at-own-start";
 
-export function reviewOptionsFromFlags(rest: string[]): Pick<ReviewCommandDeps, "planOnlyFiling" | "executionMode" | "judgeAtOwnStart" | "reviewAttemptId" | "excludeProviders"> {
+export function reviewOptionsFromFlags(rest: string[]): Pick<ReviewCommandDeps, "planOnlyFiling" | "executionMode" | "judgeAtOwnStart" | "reviewAttemptId" | "excludeProviders" | "noPassWhenChosen"> {
   return reviewOptionsFromFlagsFromModule(reviewCommandHost(), rest);
 }
 
@@ -15588,7 +15590,7 @@ export async function prepareGardenTaskIdMinter(
   checks: TaskIdDestinationChecks,
   opts: Parameters<typeof ciLearningTaskIdMinter>[3],
 ): Promise<ReturnType<typeof ciLearningTaskIdMinter>> {
-  return ciLearningTaskIdMinter(root, log, undefined, { ...opts, ...await readTaskIdDestinationForMinter(checks) });
+  return ciLearningTaskIdMinter(root, log, undefined, { ...opts, destinationStateDir: checks.destinationStateDir, ...await readTaskIdDestinationForMinter(checks) });
 }
 
 const gardenMintBudgets = new Map<string, GardenMintBudget>();
@@ -15599,7 +15601,7 @@ const gardenMintBudgets = new Map<string, GardenMintBudget>();
 export function ciLearningTaskIdMinter(root: string, log?: (step: string, fields: Record<string, unknown>) => void,
   executeAsync: (file: string, args: string[], options: { maxBuffer: number; timeout: number; killSignal: "SIGKILL" }) => Promise<{ stdout: string; stderr?: string }> = (file, args, options) => execFileRouted(file, args, { ...options, encoding: "utf8" }),
   opts: { budget?: GardenMintBudget; clock?: Pick<Clock, "now">; pollIntervalMs?: () => number;
-    loadPolicy?: () => { values: Pick<Policy["values"], "pollIntervalMs"> }; destinationSnapshot?: TaskIdDestinationSnapshot | null; destinationFailure?: string } = {}):
+    loadPolicy?: () => { values: Pick<Policy["values"], "pollIntervalMs"> }; destinationSnapshot?: TaskIdDestinationSnapshot | null; destinationFailure?: string; destinationStateDir?: () => string | undefined } = {}):
   ((filingBranch?: string) => string) & { async: (filingBranch: string) => Promise<string>; heldSha: (taskId: string) => string | undefined } & GardenTaskIdRelease {
   let budget = opts.budget ?? gardenMintBudgets.get(root);
   if (!budget) {
@@ -15612,7 +15614,6 @@ export function ciLearningTaskIdMinter(root: string, log?: (step: string, fields
   const now = () => clock.now();
   // The sha each id's ref was left at, so a refused filing can release exactly its own claim.
   const held = new Map<string, string>();
-  const releaseOpts = (reason: string) => ({ reason, lane: "garden", log });
   const gitAt = (args: string[], timeout: number) => spawnSync("git", args, { cwd: root, encoding: "utf8", timeout, killSignal: "SIGKILL" });
   const mintSync = (filingBranch?: string) => {
     if (opts.destinationFailure) throw new Error(opts.destinationFailure);
@@ -15641,6 +15642,32 @@ export function ciLearningTaskIdMinter(root: string, log?: (step: string, fields
     mintBudget.observe(now() - started);
     return won.taskId;
   };
+  // W1-T17987: what a release or a retry asks before it trusts that an id is unfiled; each answer is a row.
+  const gardenLog = (step: string, fields: Record<string, unknown>) => {
+    if (!log) throw new Error("a garden minter without a ledger releases no id");
+    log(step, fields);
+  };
+  const boundedGit = () => {
+    const timeoutMs = Math.ceil(mintBudget.boundMs());
+    const run = gitRunAdapter((args) => {
+      const r = gitAt(args, timeoutMs);
+      return { ...r, stderr: r.stderr || String(r.error ?? "") };
+    });
+    const sources = hostFiledIdSources(gardenFiledIds(run, timeoutMs), hostWorktreeGitResult);
+    return { run, filed: (taskId: string) => filedTaskId(taskId, sources) };
+  };
+  const boundedGitAsync = () => {
+    const timeoutMs = Math.ceil(mintBudget.boundMs());
+    const run = gitReservationRunnerAsync(root, { timeoutMs });
+    const sources = hostFiledIdSourcesAsync(gardenFiledIds(run, timeoutMs));
+    return { run, filed: (taskId: string) => filedTaskIdAsync(taskId, sources) };
+  };
+  const gardenFiledIds = (publicRun: HostFiledIds["publicRun"], timeoutMs: number): HostFiledIds =>
+    laneFiledIds((opts.destinationStateDir ?? instanceStateDirIfConfigured)(), publicRun, timeoutMs);
+  const keepRetaken = (kept: RememberedTaskId, sha: string | undefined): boolean => {
+    if (sha !== undefined) held.set(kept.taskId, sha);
+    return sha !== undefined;
+  };
   const heldReservation = (taskId: string) => {
     const sha = held.get(taskId);
     held.delete(taskId);
@@ -15651,15 +15678,22 @@ export function ciLearningTaskIdMinter(root: string, log?: (step: string, fields
     release: (taskId: string, reason: string) => {
       const claim = heldReservation(taskId);
       if (!claim) return;
-      const timeout = Math.ceil(mintBudget.boundMs());
-      releaseTaskIdReservation((args) => {
-        const r = gitAt(args, timeout);
-        return { status: r.status ?? 1, stdout: r.stdout ?? "", stderr: r.stderr || String(r.error ?? "") };
-      }, claim, releaseOpts(reason));
+      const { run, filed } = boundedGit();
+      releaseTaskIdReservation(run, claim, { reason, lane: "garden", log: gardenLog, filed });
     },
     releaseAsync: async (taskId: string, reason: string) => {
       const claim = heldReservation(taskId);
-      if (claim) await releaseTaskIdReservationAsync(gitReservationRunnerAsync(root, { timeoutMs: Math.ceil(mintBudget.boundMs()) }), claim, releaseOpts(reason));
+      if (!claim) return;
+      const { run, filed } = boundedGitAsync();
+      await releaseTaskIdReservationAsync(run, claim, { reason, lane: "garden", log: gardenLog, filed });
+    },
+    retake: (kept: RememberedTaskId, filingBranch: string): boolean => {
+      const { run, filed } = boundedGit();
+      return keepRetaken(kept, retakeTaskIdReservation(kept, { run, filed, lane: "garden", log, reserver: gatedRemoteRefReserver({ run, filingBranch, lane: "ci-learning", log }) }));
+    },
+    retakeAsync: async (kept: RememberedTaskId, filingBranch: string): Promise<boolean> => {
+      const { run, filed } = boundedGitAsync();
+      return keepRetaken(kept, await retakeTaskIdReservationAsync(kept, { run, filed, lane: "garden", log, reserver: gatedRemoteRefReserverAsync({ run, filingBranch, lane: "ci-learning", log }) }));
     },
     async: async (filingBranch: string): Promise<string> => {
       const started = now();
@@ -16491,9 +16525,9 @@ export function refusedBranchChangedFiles(worktreePath: string): string[] | unde
   return runTaskCommandHelpers(runTaskCommandHost()).refusedBranchChangedFiles(worktreePath);
 }
 
-export function hostWorktreeGitResult(worktreePath: string, args: string[]): { status: number | null; stdout: string; stderr: string } {
+export function hostWorktreeGitResult(worktreePath: string, args: string[], opts: HostWorktreeGitOptions = {}): { status: number | null; stdout: string; stderr: string } {
   try {
-    return { status: 0, stdout: hostWorktreeGit(worktreePath, args), stderr: "" };
+    return { status: 0, stdout: hostWorktreeGit(worktreePath, args, opts), stderr: "" };
   } catch (error) {
     if (error instanceof WorktreePointerRefusedError) throw error;
     const failed = error as { status?: number | null; stdout?: unknown; stderr?: unknown };
@@ -16543,7 +16577,7 @@ export function pushedBranchIds(worktreePath: string, log: (step: string, fields
 export function releaseUnfiledReservations(
   held: HeldTaskIdReservation[],
   pushed: LanePushedIds,
-  opts: { run: (args: string[]) => { status: number; stdout: string; stderr: string }; lane: string; reason: string; log: (step: string, fields: Record<string, unknown>) => void },
+  opts: { run: (args: string[]) => { status: number; stdout: string; stderr: string } } & ReservationReleaseOptions,
 ): void {
   const claims = held.splice(0);
   if (pushed === "unknown") {
@@ -16552,7 +16586,7 @@ export function releaseUnfiledReservations(
   }
   const declared = new Set(pushed ?? []);
   for (const c of claims) {
-    if (!declared.has(c.taskId)) releaseTaskIdReservation(opts.run, c, { reason: opts.reason, lane: opts.lane, log: opts.log });
+    if (!declared.has(c.taskId)) releaseTaskIdReservation(opts.run, c, opts);
   }
 }
 
@@ -16560,7 +16594,7 @@ export function releaseUnfiledReservations(
 export async function releaseUnfiledReservationsAsync(
   held: HeldTaskIdReservation[],
   pushed: LanePushedIds,
-  opts: { run: (args: string[]) => Promise<{ status: number; stdout: string; stderr: string }>; lane: string; reason: string; log: (step: string, fields: Record<string, unknown>) => void },
+  opts: { run: (args: string[]) => Promise<{ status: number; stdout: string; stderr: string }> } & ReservationReleaseAsyncOptions,
 ): Promise<void> {
   const claims = held.splice(0);
   if (pushed === "unknown") {
@@ -16569,9 +16603,18 @@ export async function releaseUnfiledReservationsAsync(
   }
   const declared = new Set(pushed ?? []);
   for (const c of claims) {
-    if (!declared.has(c.taskId)) await releaseTaskIdReservationAsync(opts.run, c, { reason: opts.reason, lane: opts.lane, log: opts.log });
+    if (!declared.has(c.taskId)) await releaseTaskIdReservationAsync(opts.run, c, opts);
   }
 }
+
+/** W1-T17987: where a lane of the instance whose state directory is `stateDir` looks for a task file that names an id. */
+function laneFiledIds(stateDir: string | undefined, publicRun: HostFiledIds["publicRun"], timeoutMs?: number): HostFiledIds {
+  return { stateDir: () => stateDir, publicRun, timeoutMs, waiting: () => (stateDir === undefined ? [] : stagedTaskFileIds(dirname(stateDir))) };
+}
+
+/** The synchronous lanes' {@link ReservationReleaseOptions}.filed over {@link laneFiledIds}. */
+const laneFiledId = (stateDir: string, publicRun: (args: string[]) => { status: number; stdout: string; stderr: string }) =>
+  (taskId: string) => filedTaskId(taskId, hostFiledIdSources(laneFiledIds(stateDir, publicRun), hostWorktreeGitResult));
 
 /** The release reason: the run's outcome, then what its push left on the remote. */
 export function laneReleaseReason(prefix: string, ending: string, pushed: LanePushedIds): string {
@@ -17296,7 +17339,7 @@ function applyReservationReap(report: ReservationAuditReport, apply: boolean, de
     && reap.boundMs !== null && r.ageDays * RESERVATION_AUDIT_MS_PER_DAY > reap.boundMs);
   console.log(`reservation reap: ${apply ? "apply" : "dry-run"}; ${candidates.length} reservation(s) to reap`);
   const byId = new Map(reap.reservations.map(r => [r.taskId, r]));
-  const entries: ReservationReapEntry[] = candidates.map(row => {
+  let entries: ReservationReapEntry[] = candidates.map(row => {
     const r = byId.get(row.taskId)!;
     return { reserved_id: r.taskId, ref: r.ref, sha: r.sha, anchor: r.anchor,
       holder: r.anchor.split(/\r?\n/).find(line => line.startsWith("rmd-id holder ")) ?? null,
@@ -17319,6 +17362,19 @@ function applyReservationReap(report: ReservationAuditReport, apply: boolean, de
       console.error("reservation reap UNKNOWN: unresolved batch; run --audit --reap --reconcile before a fresh --apply");
       return 2;
     }
+    // W1-T17987: the report is a snapshot, so ask again, right before the delete, whether a task file names an id.
+    let filed: Map<string, string>;
+    try {
+      filed = filedTaskIds(entries.map(e => e.reserved_id), hostFiledIdSources(laneFiledIds((deps.destinationStateDir ?? instanceStateDirIfConfigured)(), run), hostWorktreeGitResult));
+    } catch (error) {
+      console.error(`reservation reap UNKNOWN: cannot tell which ids are filed, so nothing is deleted: ${String((error as Error).message)}`);
+      return 2;
+    }
+    for (const e of entries.filter(e => filed.has(e.reserved_id))) {
+      journal.log("task_id.reservation_release_skipped", { ...e, outcome: "kept_filed", detail: filed.get(e.reserved_id) });
+      console.log(`${e.reserved_id} kept: ${filed.get(e.reserved_id)}`);
+    }
+    entries = entries.filter(e => !filed.has(e.reserved_id));
     if (entries.length === 0) return 0;
     const batch_id = randomUUID();
     const intents = entries.map(entry => ({ ...entry, batch_id, repository, intent_status: "PENDING" as const,
@@ -28281,6 +28337,13 @@ export function buildRegisteredGarden(name: RegisteredGardenName, ctx: GardenBui
         },
       );
     }
+    case "model-adoption": {
+      const d = deps("model-adoption");
+      return gardenPass(modelAdoptionGardenSpec(d, {
+        probe: (model) => probeServedModel(model, { repoRoot, spawn: benchmarkNonDispatchSpawn("model-adoption") }),
+        ledgerRows: () => readConfigGardenLedgerRows(stateDir, undefined, [MODEL_TRIAL_RESULT_STEP]),
+      }), d);
+    }
     // W1-T4117: an export the adoption scan reported unreferenced twice, and that grep
     // finds named nowhere else, is deleted in a small batch.
     case "export": {
@@ -29119,6 +29182,7 @@ async function deployRunCommand(rest: string[]): Promise<number> {
       servePort: resolveServePort([], effectiveConfig.serve?.port),
       uid,
       ledgerPath: ledgerPathFor(effectiveConfig),
+      readDrainRows: () => readProgressWatchdogDrainRows(join(effectiveConfig.root, "state")),
       selectedRegistryObservation: effectiveConfig.selectedRegistryMode?.mode === "shadow" ? {
         settings: effectiveConfig.selectedRegistryMode, input: { envPath: selectedInstanceRegistryEnvPath() },
         record: (step, fields) => appendLedger(ledgerPathFor(effectiveConfig), { run_id: "DEPLOY", task_id: "DEPLOY", step, ...fields }),
@@ -34768,7 +34832,7 @@ export function triageLockRefusalMessage(pid: number, startedAt: string, lockPat
  * lane nor the shared private checkout receives a mutable feedback copy. The existing queue keeps
  * a refused private write recoverable by the normal landing sweep. */
 async function landPrivateTriageStatus(root: string, queue: TriageLandingQueue, feedbackId: string, status: FeedbackEntry["status"],
-  opts: { proposalPr?: string; summary?: FeedbackEntry["summary"]; log: (step: string, extra?: Record<string, unknown>) => void }): Promise<LandFeedbackResult> {
+  opts: { proposalPr?: string; summary?: FeedbackEntry["summary"]; settledReason?: string; log: (step: string, extra?: Record<string, unknown>) => void }): Promise<LandFeedbackResult> {
   const home = triageFeedbackHome(root, feedbackId);
   if (home.destination === undefined) throw new Error("private triage status has no destination");
   const updated = setFeedbackStatus(root, feedbackId, status, { ...opts, land: queue });
@@ -34885,10 +34949,14 @@ async function landTriageStatusOutcome(i: {
 }): Promise<number> {
   const { decision, feedbackId, log, say } = i;
   const home = triageFeedbackHome(i.worktreePath, feedbackId);
+  // W1-T17970: only a closure has a reason to keep; a grill's detail is the question its issue carries. An entry still in
+  // the code repository of a split install gets none, because the reason can name records of the private plan.
+  const settledReason = decision.action === "no_task" && (home.destination !== undefined || planDestinationRepository(join(i.queue.stateRoot, "state")).outcome === "off")
+    ? decision.detail : undefined;
   const landing = home.destination !== undefined
-    ? await landPrivateTriageStatus(i.worktreePath, i.queue, feedbackId, decision.status, { log })
+    ? await landPrivateTriageStatus(i.worktreePath, i.queue, feedbackId, decision.status, { settledReason, log })
     : await (() => {
-      setFeedbackStatus(i.worktreePath, feedbackId, decision.status);
+      setFeedbackStatus(i.worktreePath, feedbackId, decision.status, { settledReason });
       const content = readFileSync(feedbackEntryPath(i.worktreePath, feedbackId), "utf8");
       return landFeedbackStatusContentAsync(i.worktreePath, feedbackEntryRepoPath(feedbackId), content, { log });
     })();
@@ -35096,6 +35164,16 @@ async function triageCommandLocked(
       say(`REFUSED — ${triageClaim.reason}`);
       removeLane();
       return 2;
+    }
+
+    // W1-T17969: a corrected answer that nothing acted on yet is closed, so no task is filed from it. Checked under the
+    // claim, so it never races this entry's own triage; a publication already committed is finished as before.
+    const correction = publication === undefined && entry.reply_to ? readFeedbackCorrection(listFeedback(entryRoot), feedbackId) : undefined;
+    if (correction !== undefined) {
+      triageEnding = "replaced by a later answer";
+      return await landTriageStatusOutcome({ worktreePath: entryRoot, repoDir, feedbackId, entry, grillIssueUrl: undefined,
+        decision: { action: "no_task", status: "rejected", detail: `replaced by the later answer feedback#${correction.id}` },
+        repository: `${owner}/${repo}`, threadStorePath: inboxThreadStorePath(config.root), queue, log, say });
     }
 
     // Both first publication and recovery converge on the unchanged gate below. Recovery must
@@ -35631,8 +35709,10 @@ async function triageCommandLocked(
   } finally {
     removeRunLock(worktreePath); // terminal ⇒ drop the liveness token
     // W1-T9488: the REMOTE half is given back too — every reserved id the pushed branch does not declare.
+    const triageRun = (args: string[]) => hostWorktreeGitAnswerAsync(repoDir, args);
     await releaseUnfiledReservationsAsync(triageHeld, triagePushed, {
-      run: (args) => hostWorktreeGitAnswerAsync(repoDir, args), lane: "triage", log,
+      run: triageRun, lane: "triage", log,
+      filed: (taskId) => filedTaskIdAsync(taskId, hostFiledIdSourcesAsync(laneFiledIds(join(config.root, "state"), triageRun))),
       reason: laneReleaseReason(`triage ${feedbackId}`, triageEnding, triagePushed),
     });
     // Every LOCAL id is now either ON an open PR (where the mint's openPrs source sees it) or
@@ -35933,10 +36013,13 @@ export async function planCommand(
   const planHeld: HeldTaskIdReservation[] = [];
   let planPushed: LanePushedIds;
   let planEnding = "ended before a verdict";
-  const releasePlanHeld = (cwd: string): void => releaseUnfiledReservations(planHeld, planPushed, {
-    run: gitRunAdapter((args) => hostWorktreeGitResult(cwd, args)), lane: "plan", log,
-    reason: laneReleaseReason("plan", planEnding, planPushed),
-  });
+  const releasePlanHeld = (cwd: string): void => {
+    const run = gitRunAdapter((args) => hostWorktreeGitResult(cwd, args));
+    releaseUnfiledReservations(planHeld, planPushed, {
+      run, lane: "plan", log, filed: laneFiledId(join(config.root, "state"), run),
+      reason: laneReleaseReason("plan", planEnding, planPushed),
+    });
+  };
   // The managed clone is never wired, so a wired lane gives its ids back from its own worktree BEFORE removing it.
   const removePlanWorktree = (): void => {
     credLane.retire(idCwd, releasePlanHeld);
@@ -39070,7 +39153,9 @@ export async function approveCommand(
   const approveClaims: Array<{ run: (args: string[]) => { status: number; stdout: string; stderr: string }; held: HeldTaskIdReservation }> = [];
   let approvePushStarted = false;
   const releaseApproveClaims = (reason: string): void => {
-    for (const c of approveClaims.splice(0)) releaseTaskIdReservation(c.run, c.held, { reason: `rmd approve ${proposalId}: ${reason}`, lane: "approve", log });
+    for (const c of approveClaims.splice(0)) {
+      releaseTaskIdReservation(c.run, c.held, { reason: `rmd approve ${proposalId}: ${reason}`, lane: "approve", log, filed: laneFiledId(join(config.root, "state"), c.run) });
+    }
   };
   // W1-T903: shared by findPushedBranch (resume evidence) and createRatificationBranch (fresh
   // PROCEED) — both need the same clone, and only one of the two ever runs per approve call.
@@ -39753,8 +39838,9 @@ async function approveBatchCommand(
   const releaseBatchUnfiled = (ending: string): void => {
     if (batchHeld.length === 0 || repoDir === undefined) return;
     const cloneDir = filing.destination ? approvePublicClone(config, owner, repo) : repoDir;
+    const run = gitRunAdapter((args) => hostWorktreeGitResult(cloneDir, args));
     releaseUnfiledReservations(batchHeld, batchPushed, {
-      run: gitRunAdapter((args) => hostWorktreeGitResult(cloneDir, args)), lane: "approve-batch", log,
+      run, lane: "approve-batch", log, filed: laneFiledId(join(config.root, "state"), run),
       reason: laneReleaseReason(`rmd approve batch ${runId}`, ending, batchPushed),
     });
   };
@@ -42584,8 +42670,10 @@ export function progressWatchdogCommand(
     : undefined;
   if (rest.includes("--json")) {
     // W1-T14920: each rotation's drain rows are parsed once and remembered beside the ledger.
-    const text = readProgressWatchdogDrainRows(stateDir).map(row => JSON.stringify(row)).join("\n");
-    const drainWait = deriveDrainWait(readImplementDurationsMs(text), readDrainWaitLanes(stateDir, text, () => nowMs));
+    const drainRows = readProgressWatchdogDrainRows(stateDir);
+    const text = drainRows.map(row => JSON.stringify(row)).join("\n");
+    const drainWait = deriveDrainWait(readImplementDurationsMs(text), readDrainWaitLanes(stateDir, text, () => nowMs),
+      undefined, readFixRoundDurationsMs(drainRows));
     console.log(JSON.stringify({ stateDir, rowsRead: read.rows.length, ...verdict, bundle,
       drainWaitS: drainWait.waitS, drainWaitSource: drainWait.source }));
   }
@@ -44030,6 +44118,8 @@ function logCliInvocation(cmd: string | undefined, argv: string[], stateRootOver
     // verb (`rmd merge --help`) is not read as a hand intervention by the deriver.
     const recognised = COMMANDS.some((c) => c.name === cmd);
     const runId = `CLI-${Date.now()}`;
+    // W1-T17899: a hand-run review or release names its pull request or task, the only two argument shapes ever recorded.
+    const target = cliInvocationTarget(cmd, argv, () => resolveOwnerRepo().repo);
     appendLedger(ledgerPathFor(config), {
       run_id: runId,
       task_id: "CLI",
@@ -44037,6 +44127,7 @@ function logCliInvocation(cmd: string | undefined, argv: string[], stateRootOver
       verb: cmd ?? "(none)",
       recognised,
       argv_shape: argv.map((a) => (a.startsWith("-") ? a : "<arg>")),
+      ...(target === undefined ? {} : { target }),
     });
     outcome = { ledgerPath, runId, verb: cmd ?? "(none)", recognised, dispatched: false };
     pendingCliOutcome = outcome;

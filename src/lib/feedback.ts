@@ -102,6 +102,12 @@ export interface FeedbackEntry {
    *  Set exactly once, by {@link setFeedbackStatus} in the same call that advances this entry
    *  to `status: "answered"`; `null`/absent otherwise. */
   answered_by?: string | null;
+  /** W1-T17969: the earlier answer to the same question that this answer replaces. This entry then replies to that answer,
+   *  which keeps its own status: work already done from it is not undone, and triage reads both. */
+  corrects?: string;
+  /** W1-T17970: why triage closed this entry with no new task, in its own words (what it cited). One line, set in the
+   *  same write as `status: rejected`; absent on an entry that was closed another way or before this field. */
+  settled_reason?: string | null;
   /** Set once `rmd triage` (W1-T41) opens a proposal PR for this entry; null until then. */
   proposal_pr: string | null;
   /** A machine-written plain-language decision card, generated ONCE when this entry moves to
@@ -981,6 +987,8 @@ export interface CaptureFeedbackOptions {
    * caller (`buildSubmitFeedbackRoute`, panel-graph.ts) before this function ever runs — this
    * function does no such lookup itself. `undefined`/omitted leaves `reply_to: null`. */
   replyTo?: string;
+  /** W1-T17969: recorded as {@link FeedbackEntry.corrects}; the caller has checked who wrote it and what it replaces. */
+  corrects?: string;
   /** W1-T2496: the escalation thread id this capture answers, ALREADY VALIDATED by the caller
    * (`buildEscalationReplyRoute`, panel-actions.ts) before this function ever runs — mirroring
    * `replyTo` above. `undefined`/omitted leaves `thread_id: null`. */
@@ -1110,6 +1118,7 @@ function writeCapture(root: string, opts: CaptureFeedbackOptions): FeedbackEntry
     summary: null,
     expansion: opts.expansion ?? null,
     submission_key: opts.submissionKey ?? null,
+    ...(opts.corrects === undefined ? {} : { corrects: opts.corrects }),
     thread_id: opts.threadId ?? null,
     ...(contribution === null ? {} : { contribution }),
     ...(opts.consoleCorrection === undefined ? {} : { console_correction: opts.consoleCorrection }),
@@ -1326,6 +1335,48 @@ export function qualifyCanonicalGrillContinuation(
     canonicalFingerprint: createHash("sha256").update(canonicalJson).digest("hex"), canonical: copied as FeedbackEntry };
 }
 
+const SETTLED_REASON_CHARS = 400;
+
+function settledReasonLine(reason: string): string {
+  const line = reason.replace(/\s+/g, " ").trim();
+  return line.length <= SETTLED_REASON_CHARS ? line : `${line.slice(0, SETTLED_REASON_CHARS - 1)}…`;
+}
+
+/** W1-T17970: how the answer to a grilled entry ended. */
+export interface FeedbackSettlement {
+  /** Every reply from the first answer to the settled one, oldest first. */
+  replies: FeedbackEntry[];
+  settled: FeedbackEntry;
+}
+
+/** W1-T17969: the newest entry that replaces the answer `id`, or undefined when none does. */
+export function readFeedbackCorrection(entries: readonly FeedbackEntry[], id: string): FeedbackEntry | undefined {
+  return entries.findLast((e) => e.corrects === id && e.id !== id);
+}
+
+/** W1-T17970: follow `answered_by` from the grilled entry `id` to the reply that triage settled. `undefined` while no
+ *  answer is recorded, while the newest reply still waits (`new`, `grilling`), and when a reply is in no catalog this
+ *  host reads. `answered` alone settles nothing: it says only that a reply arrived (W1-T17896). A reply that corrects an
+ *  answer (W1-T17969) takes that answer's place, whatever became of the answer. */
+export function readFeedbackSettlement(root: string, id: string, listed?: () => readonly FeedbackEntry[]): FeedbackSettlement | undefined {
+  if (!feedbackHeld(root, id)) return undefined;
+  const replies: FeedbackEntry[] = [];
+  const seen = new Set([id]);
+  let at = readFeedbackEntry(root, id);
+  if (at.status !== "answered" && at.status !== "grilling") return undefined;
+  const entries = (listed ?? (() => listFeedback(root)))();
+  for (;;) {
+    const next = readFeedbackCorrection(entries, at.id)?.id ?? (at.status === "answered" ? at.answered_by : undefined);
+    if (next === undefined) break;
+    if (typeof next !== "string" || next === "" || seen.has(next) || !feedbackHeld(root, next)) return undefined;
+    seen.add(next);
+    at = readFeedbackEntry(root, next);
+    replies.push(at);
+  }
+  const ended = at.status === "rejected" || at.status === "accepted" || at.status === "proposed";
+  return replies.length > 0 && ended ? { replies, settled: at } : undefined;
+}
+
 /** Move a feedback entry to a new lifecycle status (the write primitive `rmd triage`, W1-T41,
  * and the gate use). Rejects an unknown status; leaves which transition is legal to the caller.
  *
@@ -1346,6 +1397,8 @@ export function setFeedbackStatus(
      * `buildSubmitFeedbackRoute` in the same call that moves a `grilling` target to
      * `status: "answered"`. `undefined` leaves whatever this entry already had. */
     answeredBy?: string | null;
+    /** W1-T17970: recorded as {@link FeedbackEntry.settled_reason}. `undefined` leaves the entry's bytes as they were. */
+    settledReason?: string;
     /** Internal W1-T10789 continuation only. Its caller rechecks the pending capture immediately
      * before creating the reply; this carries the complete canonical metadata into that same writer. */
     canonicalBase?: FeedbackEntry;
@@ -1371,6 +1424,7 @@ export function setFeedbackStatus(
     // below) overwrites unconditionally, including with `null` (a fail-open summarizer result).
     summary: opts.summary !== undefined ? opts.summary : (entry.summary ?? null),
     answered_by: opts.answeredBy !== undefined ? opts.answeredBy : (entry.answered_by ?? null),
+    ...(opts.settledReason === undefined ? {} : { settled_reason: settledReasonLine(opts.settledReason) }),
   };
   const content = stringifyYaml(updated);
   // W1-T12203: a queued write waits for the daemon sweep, which lands it where the record is held.

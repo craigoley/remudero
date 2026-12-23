@@ -564,6 +564,7 @@ export function buildSweepEffects(
             const diff = await ghPrDiffAsync(pr.prUrl);
             const discriminated = await discriminateReviewReuseAsync({
               prior,
+              target: { owner: deps.owner, repo: deps.repo },
               diff,
               report: pr.body ?? "",
               headCheckoutDir: worktreePath,
@@ -1249,6 +1250,8 @@ export function buildSweepHook(
   let draftRunning: Promise<void> | undefined;
   const draftStartPath = join(config.root, "state", INBOX_DRAFT_BATCH_START_FILE);
   let draftStartedAtMs = readInboxDraftBatchStartMs(draftStartPath, systemClock.now());
+  // W1-T18194: when a waiting restart first held back the batch now due; unset while none is held.
+  let draftHeldSinceMs: number | undefined;
   const planFilingFileCache = createPlanFilingFileCache();
   const reportPlanFilingClassification = createPlanFilingClassificationTelemetry(log);
   // W1-T4476 design (i): loaded ONCE, at daemon-start construction time — the same lifetime as
@@ -1536,6 +1539,19 @@ export function buildSweepHook(
         log("inbox.draft_batch.skipped", { reason: "a restart is decided, so the next daemon starts this batch" });
         return;
       }
+      // W1-T18194: a batch in flight makes every handover unsafe, so a new one holds a due restart for its whole length.
+      // On 2026-12-23, 101 of 207 deferrals named one. A restart that cannot happen holds the batch for one gap at most.
+      if (!draftRunning && gapPassed) {
+        if (continueReviewAdmissions.restartWaiting?.() !== true) draftHeldSinceMs = undefined;
+        else {
+          draftHeldSinceMs ??= passEndMs;
+          const heldMs = passEndMs - draftHeldSinceMs;
+          if (heldMs < INBOX_DRAFT_BATCH_MIN_GAP_MS) {
+            log("inbox.draft_batch.skipped", { reason: "a due restart is waiting, and a draft batch would hold it longer", held_ms: heldMs });
+            return;
+          }
+        }
+      }
       // 2026-12-03: a pass inside the gap is the pace working, so it writes nothing. A batch still running past the gap
       // holds every later pass off with no row of its own, so that wait is written, with how long the batch has run.
       if (draftRunning && gapPassed) {
@@ -1546,6 +1562,7 @@ export function buildSweepHook(
       }
       if (!draftRunning && gapPassed) {
         draftStartedAtMs = passEndMs;
+        draftHeldSinceMs = undefined;
         try {
           writeAtomic(draftStartPath, JSON.stringify({ startedAtMs: passEndMs }) + "\n");
         } catch {

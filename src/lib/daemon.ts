@@ -1829,6 +1829,8 @@ function lastAlertPollIso(lines: readonly string[], repository: string): string 
 export type ReviewAdmissionGate = ((reviewClass?: "review" | "plan-review") => boolean) & {
   workerAdmissionHold?: (kind?: "review") => string | undefined;
   restartDecided?: () => boolean;
+  /** W1-T18194: a due restart is deferred, so the pass starts no draft batch that would hold it longer. */
+  restartWaiting?: () => boolean;
   conflictGarden?: SweepConflictGarden;
 };
 
@@ -4598,6 +4600,9 @@ export interface SweepLiveness {
   /** W1-T8170: successful completion, including a pass that settled after its wait bound. */
   lastCompletedAtMs?: number;
   conflictGarden?: SweepConflictGarden;
+  /** W1-T18194: the newest freshness decision deferred a restart that is due: its pressure is at the threshold and the
+   *  least daemon lifetime is over. Written by each decision, read by the pass through its gate. */
+  restartWaiting?: boolean;
 }
 
 async function runGatedSweep(
@@ -4663,6 +4668,7 @@ async function runGatedSweep(
     };
     continueReviewAdmissions.workerAdmissionHold = workerAdmissionHold;
     if (!recyclePause) continueReviewAdmissions.conflictGarden = liveness?.conflictGarden;
+    continueReviewAdmissions.restartWaiting = () => liveness?.restartWaiting === true;
     let endedEarly = false;
     if (restartDecided) continueReviewAdmissions.restartDecided = () => (endedEarly ||= restartDecided());
     const startedAtMs = performance.now();
@@ -5732,6 +5738,9 @@ export async function runDaemon(
   let lastHeadroomTick = 0;
   let headroomRecovery: Promise<void> | undefined;
   let headroomObservation: Promise<void> | undefined;
+  // W1-T18130: the page being filed. No tick, pass or exit waits for it: its judge worker waits for host memory, the very
+  // thing the page reports short. On 2026-12-23 a tick that did wait swept no pull request and read no restart for over 30 min.
+  let headroomDelivery: Promise<void> | undefined;
   const headroomFailure = (error: unknown): void => {
     try { deps.log?.("daemon.escalation.failed", { reason: "host headroom", error: String(error) }); }
     catch (reason) { detachedReportingFaults.push({ phase: "report.host_headroom", reason: reason }); }
@@ -5745,7 +5754,7 @@ export async function runDaemon(
     void hostHeadroom?.load(at)?.then(({ closing }) => { if (closing) trackHeadroomRecovery(closing); }, headroomFailure);
   };
   const scanHeadroomRecovery = (): void => {
-    if (!hostHeadroom || !hostHeadroom.armed() || headroomObservation || headroomRecovery || !ledgerReader) return;
+    if (!hostHeadroom || !hostHeadroom.armed() || headroomObservation || headroomDelivery || headroomRecovery || !ledgerReader) return;
     try {
       const rows = ledgerReader().filter(line => line.includes('"run.start"')).flatMap(line => {
         const row = ledgerRow(line);
@@ -5904,7 +5913,7 @@ export async function runDaemon(
   const observeHostHeadroom = (gate: HostHeadroomGate, occupied: number, waiting: () => number | Promise<number>): Promise<void> | undefined => {
     if (gate.hostMemoryReadAtMs === undefined || occupied >= laneCount) clearBuildHeldForHostMemory();
     if (occupied >= laneCount) return undefined;
-    if (!hostHeadroom || headroomObservation) {
+    if (!hostHeadroom || headroomObservation || headroomDelivery) {
       // No page to feed now: the hold is recorded all the same, and only an asynchronous count is awaited.
       if (gate.hostMemoryReadAtMs === undefined) return undefined;
       try {
@@ -5926,7 +5935,8 @@ export async function runDaemon(
         loadHeadroomHistory(at);
         return;
       }
-      await hostHeadroom.observe(at, { ...gate, freeLanes, dispatchable });
+      const { delivering } = await hostHeadroom.observe(at, { ...gate, freeLanes, dispatchable });
+      headroomDelivery = delivering?.catch(headroomFailure).finally(() => { headroomDelivery = undefined; });
     })().catch(headroomFailure).finally(() => { headroomObservation = undefined; });
     return headroomObservation;
   };
@@ -5938,7 +5948,7 @@ export async function runDaemon(
     if (hostHeadroom === undefined) return;
     const at = idleLaneClock.now();
     const end = (): void => {
-      const busy = headroomObservation ?? headroomRecovery;
+      const busy = headroomObservation ?? headroomDelivery ?? headroomRecovery;
       if (busy) { void busy.then(end); return; }
       scanHeadroomRecovery();
       hostHeadroom.interrupt(at);
@@ -7718,6 +7728,8 @@ export async function runDaemon(
         : {}),
     };
     const action = coalesced.action === "hold" ? "defer" : coalesced.action;
+    sweepLiveness.restartWaiting = action === "defer" && decision.pressure >= bounds.threshold.value &&
+      lifetimeEvidence.lifetime_ms >= lifetimeEvidence.effective_min_lifetime_ms;
     if (action === "restart") {
       freshnessDecidedAtMs ??= nowMs;
       if (handover?.safe && handoverDrain) {
@@ -8783,6 +8795,20 @@ export async function runDaemon(
       });
       if (deps.escalateBlock) {
         await deps.escalateBlock({ task, result, dependents: disposition.dependents });
+      }
+      // The park below ends as soon as the task has no open PR, and a refusal by the environment opens none and spends no
+      // attempt. It takes the same wait as a task nothing depends on: without it one task started 1,814 runs in three days.
+      if (isEnvironmentalBlock(result.verdict, undefined)) {
+        environmentalBlocksThisRun.set(task.id, daemonClock.now());
+        report("dispatch.blocked_independent", {
+          task_id: task.id,
+          task: task.id,
+          verdict: result.verdict,
+          pr_url: result.prUrl,
+          run_id: result.runId,
+          environmental: true,
+          dependents: disposition.dependents,
+        });
       }
       return {
         kind: "genuine_blocker",
@@ -12401,6 +12427,7 @@ export async function runDaemon(
     };
     // W1-T13354: a previous tick's headroom observation settles before this tick decides again, so no observation of the
     // hold is skipped. W1-T17045: it waits for a page being written, never for the history read.
+    // W1-T18130: nor for a page being filed ({@link headroomDelivery}).
     const onDispatchTick = tickReloads || growsOnTick ? (stage?: TickStepStage): void | Promise<void> => {
       if (!headroomObservation) return decideOnDispatchTick(stage);
       stage?.("headroom_observation");
