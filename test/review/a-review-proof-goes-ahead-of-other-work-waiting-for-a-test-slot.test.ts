@@ -64,8 +64,8 @@ test("W1-T18020 criterion 2: work that waited two thirds of the wait bound takes
   const review = (waitedMs: number) => queued(now, REVIEW_PROOF_SLOT_LABEL, waitedMs, { reviewProof: true });
   assert.deepEqual(order([queued(now, RETRO, turn - 1), review(0)], now), [REVIEW_PROOF_SLOT_LABEL, RETRO]);
   assert.deepEqual(order([queued(now, RETRO, turn), review(MIN)], now), [RETRO, REVIEW_PROOF_SLOT_LABEL]);
-  // A review that has waited longer than that work still goes first.
-  assert.deepEqual(order([queued(now, RETRO, turn), review(turn + MIN)], now), [REVIEW_PROOF_SLOT_LABEL, RETRO]);
+  // W1-T18487: past the bound its turn has come, also before a review that has waited longer.
+  assert.deepEqual(order([queued(now, RETRO, turn), review(turn + MIN)], now), [RETRO, REVIEW_PROOF_SLOT_LABEL]);
   // Its price does not cost it that turn, and cheaper work that has not waited as long still yields to the review.
   assert.deepEqual(order([queued(now, "costly", turn, { costMs: 60 * MIN }), queued(now, "cheap", turn - 5 * MIN, { costMs: 3 * MIN }),
     review(turn - 10 * MIN)], now), ["costly", REVIEW_PROOF_SLOT_LABEL, "cheap"]);

@@ -46,6 +46,8 @@ export interface IncidentTemplate {
   /** W1-T17900: the placeholders whose value may be published, each with the closed policy that decides it. A policy
    *  returns the text to print, or undefined to withhold the value. Absent, the literal is printed unfilled. */
   readonly publishes?: Readonly<Record<string, (value: string) => string | undefined>>;
+  /** The {@link publishes} names each listed sample event prints, in this order. */
+  readonly sampleFields?: readonly string[];
 }
 
 // ── W1-T17900: what an intervention incident may say ───────────────────────────────────────────
@@ -120,6 +122,81 @@ const INTERVENTION_SURFACES: ReadonlySet<string> = new Set(["control", "pr"]);
 const listed = (values: ReadonlySet<string>) => (value: string): string | undefined => values.has(value) ? value : undefined;
 /** `pr#<number>`; the `@<ref>` a pull-request row appends (a sha, a branch) is dropped. */
 const pullRequestTarget = (value: string): string | undefined => /^(pr#[1-9]\d{0,6})(?:@.*)?$/s.exec(value)?.[1];
+
+// ── W1-T18463: what a flow incident may say ────────────────────────────────────────────────────
+//
+// A flow finding's subject holds free text (a pause's reason, a session name) beside names our own code wrote. Only the
+// second kind is printed, and only when it equals an entry below. Each list copies its producer's, so this leaf keeps
+// its small import closure; a test holds the copies equal. A new name prints its family alone, or "withheld".
+
+/** idle-lane-accounting.ts's causes. */
+export const FLOW_IDLE_CAUSES: readonly string[] = [
+  "wip_limit", "memory", "pause", "operator_pause", "recycle_drain", "freshness_drain", "phase_bound", "boot_gate", "governor", "restart",
+  "value_refusal", "claim_race", "capacity_headroom", "selection_empty", "unknown",
+];
+/** The stages a full sweep times before and around its walk. */
+const FLOW_SWEEP_STAGES: readonly string[] = [
+  "base_delta_local", "behind_main", "branch_reap", "claim", "credit_backfill", "credit_candidates", "escalation_answers", "escalation_reconcile",
+  "escalation_triage", "fan_out_end", "fan_out_start", "hand_fix_read", "head_read", "heap_shadow", "heap_telemetry", "inbox_draft",
+  "inflight_lock_sweep", "loop_history", "loop_ledger_read", "main_health", "merge_probes", "mount_recommender", "open_pr_views",
+  "post_fix_reverification", "pr_terminal", "release_decisions", "restart_history", "run_sweep", "stage_watch", "stale_gate_workflows",
+  "start_check", "tick_read", "tmp_sweep", "triage_evidence", "unit_collection", "unit_scoring", "updated_for_workflow", "walk",
+  "worker_stall_detector", "worker_tail_sweep", "worktree_reap",
+];
+/** stranded-task-detector.ts's causes: the two it counts from a step, then every class its `nonWorkerVerdictClass` returns. */
+export const FLOW_STRANDED_CAUSES: readonly string[] = [
+  "lifetime_infra_only", "orphaned", "yield", "handoff", "restart_checkpoint", "claim_race", "output_budget", "node_modules",
+  "proof_inconclusive", "proof_collected_nothing", "push_auth_refused", "git_fetch", "toolchain",
+];
+/** foreign-pause-detector.ts's setter classes. */
+export const FLOW_SETTER_CLASSES: readonly string[] = [
+  "daemon", "host-recycle", "human-at-a-terminal", "agent-session", "remote-non-interactive", "host-automation", "unverified",
+];
+/** The populations a finding is judged against, besides the idle causes. */
+export const FLOW_POPULATIONS: readonly string[] = ["all-cause", "stranded-span", "pass-over", "automation-pause", "all-pause", "sweep-stage"];
+
+/** Each finding family, with the second parts its name may carry. */
+const FLOW_FINDINGS: ReadonlyMap<string, readonly string[]> = new Map([
+  ["idle-capacity", FLOW_IDLE_CAUSES], ["sweep-stage-regression", FLOW_SWEEP_STAGES], ["stranded-task", []], ["foreign-pause", []],
+]);
+
+/** A finding's name: its listed family, and its second part when that is listed too. */
+export function publishableFlowFinding(value: string): string | undefined {
+  const [family, ...rest] = value.split(":");
+  const details = FLOW_FINDINGS.get(family);
+  if (details === undefined) return undefined;
+  return details.includes(rest.join(":")) ? value : family;
+}
+
+const COUNT = "[0-9]{1,9}";
+/** The `key=value` tokens of a finding's subject that may be printed, each with its closed shape. The task id is a core
+ *  one: those are public, and another catalog's prefix is not listed. */
+const FLOW_SUBJECT_TOKENS: ReadonlyArray<readonly [string, (value: string) => boolean]> = [
+  ["task", (v) => /^W1-T[0-9]{1,6}$/.test(v)],
+  ["stage", (v) => FLOW_SWEEP_STAGES.includes(v)],
+  ["causes", (v) => v.split(",").every((part) => {
+    const [cause, count, ...more] = part.split(":");
+    return more.length === 0 && FLOW_STRANDED_CAUSES.includes(cause) && new RegExp(`^${COUNT}$`).test(count ?? "");
+  })],
+  ["breaker", (v) => v === "tripped" || v === "clear"],
+  ["passed_over", (v) => new RegExp(`^${COUNT}$`).test(v)],
+  ["actor_class", (v) => FLOW_SETTER_CLASSES.includes(v)],
+  ["since", (v) => /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(v)],
+];
+
+/** The printable tokens of a finding's subject. A detector writes each value without whitespace, so a token is whole. */
+export function publishableFlowSubject(value: string): string | undefined {
+  const tokens = value.split(/\s+/);
+  const shown = FLOW_SUBJECT_TOKENS.flatMap(([key, allowed]) => {
+    const found = tokens.filter((token) => token.startsWith(`${key}=`)).map((token) => token.slice(key.length + 1));
+    return found.length === 1 && allowed(found[0]) ? [`${key}=${found[0]}`] : [];
+  });
+  return shown.length === 0 ? undefined : shown.join(" ");
+}
+
+const FLOW_POPULATION_NAMES: ReadonlySet<string> = new Set([...FLOW_POPULATIONS, ...FLOW_IDLE_CAUSES]);
+/** A finite measurement, to two decimals. */
+const measurement = (value: string): string | undefined => value.trim() !== "" && Number.isFinite(Number(value)) ? String(Math.round(Number(value) * 100) / 100) : undefined;
 
 // PRIMARY CONTROL: the longest template id the resolver accepts; a longer one is refused as malformed.
 export const INCIDENT_TEMPLATE_ID_MAX_CHARS = 128;
@@ -248,12 +325,18 @@ export const INCIDENT_TEMPLATE_CATALOG: readonly IncidentTemplate[] = [
   },
   {
     id: "sre-lane.flow-finding",
-    literal: "{subject} {finding}",
-    placeholders: ["subject", "finding"],
+    // W1-T18463: composed here from the row's own fields: four detectors write four messages, and each holds free text.
+    literal: "finding={finding} subject={subject} population={population} measured={measured} bound={bound} — above the fleet's own history (idle slot minutes, stranded minutes, starts passed over or sweep stage milliseconds)",
+    placeholders: ["finding", "subject", "population", "measured", "bound"],
     kinds: ["flow"],
     sources: [SRE_LANE_SOURCE],
     classification: "sre-lane.fleet-flow",
-    quotedFrom: "src/lib/fleet-flow-detectors.ts",
+    quotedFrom: "src/lib/incident-templates.ts",
+    publishes: {
+      finding: publishableFlowFinding, subject: publishableFlowSubject, population: listed(FLOW_POPULATION_NAMES),
+      measured: measurement, bound: measurement,
+    },
+    sampleFields: ["finding", "subject", "measured"],
   },
   {
     id: "sre-lane.intervention",
@@ -267,6 +350,7 @@ export const INCIDENT_TEMPLATE_CATALOG: readonly IncidentTemplate[] = [
       surface: listed(INTERVENTION_SURFACES), action: listed(INTERVENTION_ACTIONS),
       target: pullRequestTarget, cause: publishableInterventionCause,
     },
+    sampleFields: ["action", "target", "cause"],
   },
 ];
 
@@ -432,7 +516,7 @@ function filledLiteral(template: IncidentTemplate, samples: readonly IncidentSam
 function sampleLines(template: IncidentTemplate, samples: readonly IncidentSample[]): string[] {
   const shown = samples.filter((sample) => Number.isFinite(sample.atMs)).slice(-INCIDENT_SAMPLE_EVENTS);
   return ["Sample events:", ...(shown.length === 0 ? ["  (none readable)"] : shown.map((sample) =>
-    `  - ${fixedClock(sample.atMs).iso()} ${["action", "target", "cause"].map((name) => `${name}=${published(template, sample, name)}`).join(" ")}`))];
+    `  - ${fixedClock(sample.atMs).iso()} ${(template.sampleFields ?? []).map((name) => `${name}=${published(template, sample, name)}`).join(" ")}`))];
 }
 
 /**
