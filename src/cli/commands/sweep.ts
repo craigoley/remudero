@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { join, dirname } from "node:path";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { writeAtomic } from "../../lib/fs-race-safe.js";
 import { loadConfig, type Config } from "../../lib/config.js";
@@ -772,7 +772,7 @@ export function buildSweepEffects(
     reproduceFailingTestsOnMainImpl: buildBaseReproductionProbe(deps.config, reviewRepoDir, deps.ledgerPath, deps.log),
     readTestImportClosureImpl: buildImportClosureRead(reviewRepoDir, deps.log),
     // W1-T17941: the hold of a pull request's task, read before its review; none under test.
-    ...(deriveLedgerActor() === "test" ? {} : { taskHoldWatchImpl: taskHoldWatchFor(dirname(deps.ledgerPath)) }),
+    ...(deriveLedgerActor() === "test" ? {} : { taskHoldWatchImpl: taskHoldWatchFor(deps.config) }),
     // W1-T17608: the review command's own refresh-before-review ask, put when a head turns review-eligible; none under test.
     ...(deriveLedgerActor() === "test" ? {} : { refreshHeadAtEligibilityImpl: (pr: OpenPrView, ledger: ReadonlyArray<Record<string, unknown>>, released?: AbortSignal, nextInLine?: boolean) => pr.taskId === undefined || pr.headRefName === undefined
       ? Promise.resolve({ outcome: "not-due" as const, why: "the head names no task or branch" })

@@ -180,14 +180,18 @@ test("W1-T17941: a comment that fails leaves the wait in place and is tried agai
   assert.equal(d.github.rows.length, 1);
 });
 
-test("W1-T17941: the live watch reads the task the view names, with no pull request read", async (t) => {
+test("W1-T17941: the live watch judges the task the live pull request names, not the one its listed view named", async (t) => {
   const { root } = holdInstance(t);
   const asked: string[] = [];
-  const watch = taskHoldWatchFor(root, { readMainPlan: async () => ({ byId: new Map() }),
+  const paths: string[] = [];
+  const row = async (path: string) => { paths.push(path); return { body: `text\n\nRemudero-Task: ${TASK}\n`, head: { ref: "run-W1-T1-1", sha: HEAD_A } }; };
+  const config = { root } as Parameters<typeof taskHoldWatchFor>[0];
+  const watch = taskHoldWatchFor(config, row, { readMainPlan: async () => ({ byId: new Map() }),
     lookup: async (id) => { asked.push(id); return { outcome: "found", task: { dispatch_hold: true } }; } });
-  const view = { prUrl: PR_URL, prNumber: PR, headSha: HEAD_A, headRefName: "run-W1-T1-1", body: `text\n\nRemudero-Task: ${TASK}\n` } as OpenPrView;
+  const view = { prUrl: PR_URL, prNumber: PR, headSha: HEAD_A, headRefName: "run-W1-T1-1", body: "Remudero-Task: W1-T2\n" } as OpenPrView;
   assert.deepEqual(await watch.read(view), HELD);
   assert.deepEqual(asked, [TASK]);
+  assert.equal(paths.length, 1, "one read of the live pull request");
 });
 
 test("W1-T17941: a held task's pull request takes no review slot from the one behind it", async (t) => {

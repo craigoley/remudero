@@ -12,10 +12,12 @@
  * COST: a clear reading is taken once per head. Only a hold that is set, or a pass that was held, is read again on a later
  * pass. The reads of one pass start together, so they share one read of the ops catalog.
  */
+import { readPullRequestTaskHold } from "./arm-auto-merge.js";
 import { systemClock } from "./clock.js";
+import type { loadConfig } from "./config.js";
 import { ghTextAsync } from "./github-transport.js";
-import { planFilingFromChangedFiles, reviewLedgerKeyFor, reviewRowNamesPr } from "./review.js";
-import { boardPlanOnlyFiling, freshPullRowRead, isUnreadHoldRefusal, pullRequestOfUrl, readPullRequestNamedTaskHold, type PullRowRead, type TaskDispatchHoldSources, type TaskHoldReading } from "./task-dispatch-hold.js";
+import { reviewLedgerKeyFor, reviewRowNamesPr } from "./review.js";
+import { isUnreadHoldRefusal, pullRequestOfUrl, type PullRowRead, type TaskHoldReading } from "./task-dispatch-hold.js";
 
 type Row = Record<string, unknown>;
 type Log = (step: string, extra?: Row) => void;
@@ -189,16 +191,12 @@ export async function tellHeldTask(pr: Pick<HeldPr, "prUrl">, taskId: string, st
     : ["api", "--method", "PATCH", `${repo}/issues/comments/${String(own.id)}`, "-f", `body=${body}`]);
 }
 
-/** The live watch. The pass's own view names the task (its head branch and body), so a reading costs no pull request read; the
- *  review's publisher and the arm read the live row before anything posts or merges. A view with no body is read fresh. */
-export function taskHoldWatchFor(stateDir: string, sources: Partial<TaskDispatchHoldSources> = {}): TaskHoldWatch {
+/** The live watch. It asks the arm's own reader, which reads the live pull request, so a task line edited since the pass's
+ *  view was listed is the one judged. A clear reading is taken once per head, so that is one small read per new head. */
+export function taskHoldWatchFor(config: ReturnType<typeof loadConfig>, readRow?: PullRowRead,
+  sources?: Parameters<typeof readPullRequestTaskHold>[3]): TaskHoldWatch {
   return {
-    async read(pr) {
-      const row: PullRowRead = pr.body === undefined ? freshPullRowRead
-        : async () => ({ body: pr.body, head: { ref: pr.headRefName, sha: pr.headSha } });
-      return (await readPullRequestNamedTaskHold(pr.prUrl, { stateDir, ...sources }, row,
-        boardPlanOnlyFiling(stateDir, planFilingFromChangedFiles))).reading;
-    },
+    read: (pr) => readPullRequestTaskHold(pr.prUrl, () => config, readRow, sources),
     tell: (pr, taskId, state) => tellHeldTask(pr, taskId, state),
   };
 }
