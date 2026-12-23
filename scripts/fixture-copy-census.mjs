@@ -10,8 +10,19 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
+import { createRequire } from "node:module";
 import { join } from "node:path";
-import { createScanner, SyntaxKind as K } from "typescript/unstable/ast";
+
+/** Inline, not src/lib/typescript-scanner.ts: this file also runs under plain node, copied alone into fixture trees. */
+function typescriptScanner(load = createRequire(import.meta.url)) {
+  try {
+    return load("typescript/ast");
+  } catch (error) {
+    if (error.code !== "ERR_PACKAGE_PATH_NOT_EXPORTED") throw error;
+    return load("typescript/unstable/ast");
+  }
+}
+const { createScanner, SyntaxKind: K } = typescriptScanner();
 
 /** Every signature this census tracks, in the fixed order the baseline JSON's keys must match
  *  exactly (see the "no key drift" test in test/fixture-copy-census.test.ts). */

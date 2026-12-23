@@ -2570,6 +2570,10 @@ export function ciFrictionLadder(input: {
       continue;
     }
     if (next) continue;
+    // W1-T17720: a page is released once its cause leaves the top LADDER_DEPTH, so a cause below it that needs a person
+    // is passed over. Paging it would only reopen the page the release just closed.
+    const pagesAPerson = rank < LADDER_DEPTH;
+    if (!pagesAPerson && (price.cause.kind === "hand_fix" || s.state === "escalate")) continue;
     // File overlap is an observation to diagnose, never authority to invent an implementation remedy.
     if (price.cause.kind === "hand_fix") {
       line.state = held ? "escalated" : "escalate";
@@ -2585,6 +2589,7 @@ export function ciFrictionLadder(input: {
     const details = remedyRounds.filter((r) => r.causeKey === key && r.detail).map((r) => r.detail!);
     const located = locateCiFrictionOwner(key, details, input.ownerSearch);
     const owner = located && !located.files.every(isCiFrictionTestFile) ? located : undefined;
+    if (!owner && !pagesAPerson) continue;
     const testAlone = located && !owner ? `; the failing test ${located.failingTest ?? located.files[0]} imports no src/ or scripts/ module at runtime (no located runtime import)` : "";
     const evidence = input.ownerSearch.evidence?.(key, details, owner);
     let reconsideration: CiFrictionOwnershipReconsideration | undefined;

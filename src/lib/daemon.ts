@@ -29,7 +29,7 @@ import { startRecommendationBackfill, type RecommendationBackfill } from "./inbo
 import { startFleetLane, triageFleetLaneAsync, type FleetLaneDeps } from "./fleet-lane.js";
 import { escalateAsync, ghIssueGatewayAsync, splitConcatenatedJsonPages, type AsyncIssueGateway, type Escalation } from "./escalate.js";
 import {
-  createHostHeadroomPage, TARGET_JOB_STALL_BOUND_MS,
+  createHostHeadroomPage, DAEMON_PARK_EXIT_CODE, DAEMON_PARK_STOP_DETAIL, TARGET_JOB_STALL_BOUND_MS,
   type ClaimStallClearedInfo, type ClaimStallInfo, type CrashLoopVerdict, type HostHeadroomPagePorts,
   type LearnedCrashLoopSummary, type NoTaskStartedBound, type NoTaskStartedClearedInfo, type NoTaskStartedInfo,
   type StarvationCensus, type StarvationClearedInfo, type TargetJobStallInfo,
@@ -211,6 +211,7 @@ import {
 } from "./arm-auto-merge.js";
 // Pure shared gate; dispatch-governor.ts explains why drain.ts cannot share it from here (W1-T342).
 import { checkDispatchGovernors, checkNewBuildReservation, governorDeferPayload, newBuildReservationPayload, type DispatchGovernorDeps, type DispatchGovernorVerdict, type MemoryReadTracker, type QuietHoursHoldResult } from "./dispatch-governor.js";
+import type { ProductNotesReport, ProductNotesTick } from "./product-notes.js";
 import type { DrainedQueue, DrainedQueueReport } from "./product-plan-operation.js";
 import { assertRunnable, readTaskPrecondition, unmetTaskPrecondition, PlanError, TaskAdmissionError, type MergedResolver, type Plan, type Task, type TaskInputAnswer } from "./plan.js";
 import { composeSecondaryPlan, compositionHoldEdge, type CompositionHold, type CompositionRecordFailure } from "./task-lookup.js";
@@ -829,7 +830,7 @@ export const DAEMON_EXIT_BLOCKED = 76;
 export const DAEMON_EXIT_ENVIRONMENTAL = 77;
 
 /** A positively empty dedicated queue hands control to the zero-token shell supervisor. */
-export const DAEMON_EXIT_IDLE_STARVED = 78;
+export const DAEMON_EXIT_IDLE_STARVED = DAEMON_PARK_EXIT_CODE;
 
 /** W1-T14546: the daemon handed its run to a standby it started; the entrypoint watches that successor by pid.
  * Keep deploy/entrypoint-supervise.sh's duplicate in sync: test/entrypoint-boot.test.ts is the falsifier. */
@@ -1976,6 +1977,8 @@ export interface DaemonDeps {
   repositoryMaintenance?: (context: { activeLanes: number; disk: "healthy" | "low" | "unknown"; queueBusy: boolean }) => Promise<void>;
   /** W1-T15897: plans the next tasks of a drained target. Absent: a drained daemon idles as before. */
   drainedQueuePlan?: (queue: DrainedQueue) => Promise<DrainedQueueReport>;
+  /** W1-T18324: plans the operator's waiting notes on this target, whatever else is queued. */
+  planProductNotes?: (tick: ProductNotesTick) => Promise<ProductNotesReport>;
   /** Only a supervised dedicated daemon may exit into the shell's 30-minute zero-token probe. */
   idleStarvedSupervised?: boolean;
   /** True while a Console approval is queued or running in this instance; the daemon stays up for it. */
@@ -2057,6 +2060,8 @@ export interface DaemonDeps {
    * another repo. Optional: omitted, the guard does not fire and every existing caller is byte-identical. A guard
    * that defaults to refusing is the shape that stops the fleet (W1-T988). */
   targetRepo?: string;
+  /** {@link targetRepo} as `owner/name`: whose private repository takes the review reasons (W1-T18390). */
+  targetRepository?: string;
   /** The open-sibling observation's two halves, forwarded into this tick's {@link NextRunnableOpts}; see
    *  those fields' docs in drain.ts. This is the lane that dispatches: measured over the ledger union,
    *  347 boots and 558 run starts against 16 drain starts. Trap: never fold these into `isOpenPr`. */
@@ -5863,6 +5868,7 @@ export async function runDaemon(
   let backgroundSweep: Promise<void> | undefined;
   let repositoryMaintenanceTimer: ReturnType<typeof setInterval> | undefined;
   let dueRungsTimer: ReturnType<typeof setInterval> | undefined;
+  let logRequestsTimer: ReturnType<typeof setInterval> | undefined;
   let dueRungsStopped = false;
   let repositoryMaintenanceStopped = false;
   let repositoryMaintenanceQueueBusy = false;
@@ -6957,6 +6963,7 @@ export async function runDaemon(
     repositoryMaintenanceStopped = true;
     dueRungsStopped = true;
     if (dueRungsTimer) clearInterval(dueRungsTimer);
+    clearInterval(logRequestsTimer);
     if (repositoryMaintenanceTimer) clearInterval(repositoryMaintenanceTimer);
     clearTimeout(bootGateTimer);
     bootGateTrigger ??= "exited";
@@ -8555,6 +8562,8 @@ export async function runDaemon(
 
   // W1-T14608: judge the tick that just ended, at the head of the next, before any branch of it can continue.
   const noStartDispatchable = (tick: NonNullable<NonNullable<typeof noStart>["tick"]>): number => tick.plan.tasks.filter((task) => {
+    // Dispatch refuses another repository's task here, so none waits for this daemon: the ops daemon reads core's tasks too.
+    if (!taskTargetsRepo(task.repo, deps.targetRepo)) return false;
     if (tick.isMerged(task.id) || pendingMergedCredit.has(task.id) || hasChildTask(task.id)) return false;
     try { assertRunnable(tick.plan, task, (dep) => tick.isMerged(dep.id), tick.released, deps.taskInputAnswer); }
     catch (e) {
@@ -9482,9 +9491,10 @@ export async function runDaemon(
   // Started beside the tick's sweeps and on the due-rungs timer, never awaited: one pass at a time, and a pass that fails or throws
   // changes nothing the daemon does. Omitted: the live mirror in a live process, none under test; `null` turns it off.
   const reviewReasonsStateDir = deps.fleetLane?.stateDir ?? deps.plainBackfill?.stateDir;
+  const reviewReasonsPorts = reviewReasonsStateDir === undefined ? undefined
+    : liveReviewReasonsMirrorPorts(reviewReasonsStateDir, { code: deps.targetRepository, gh: (args) => ghJsonAsync(args), clock: daemonClock, log });
   const reviewReasonsPass = deps.mirrorReviewReasons === undefined
-    ? (reviewReasonsStateDir === undefined || deriveLedgerActor() === "test" ? undefined
-      : () => mirrorReviewReasons(liveReviewReasonsMirrorPorts(reviewReasonsStateDir, { gh: (args) => ghJsonAsync(args), clock: daemonClock, log })))
+    ? (reviewReasonsPorts === undefined || deriveLedgerActor() === "test" ? undefined : () => mirrorReviewReasons(reviewReasonsPorts))
     : deps.mirrorReviewReasons ?? undefined;
   let reviewReasonsInFlight: Promise<unknown> | undefined;
   const startReviewReasonsMirror = (): void => {
@@ -9493,7 +9503,8 @@ export async function runDaemon(
       .catch((e: unknown) => log(REVIEW_REASONS_MIRROR_FAILED_STEP, { error: String((e as Error)?.message ?? e) }))
       .finally(() => { reviewReasonsInFlight = undefined; });
   };
-  // W1-T18063: the log request pass starts at the same two places and, like the mirror, is never awaited.
+  // W1-T18063: the log request pass, like the mirror, is never awaited. W1-T18390: it has its own timer from the first tick, behind no
+  // boot gate, so a restart silences no answer: its read runs in a child that starts only with memory to spare.
   let logRequestsInFlight: Promise<unknown> | undefined;
   const startLogRequests = (): void => {
     if (deps.answerLogRequests === undefined || logRequestsInFlight !== undefined) return;
@@ -9754,6 +9765,38 @@ export async function runDaemon(
   const autoTriageRearmed = (): Parameters<typeof autoTriageCadence.run> | undefined =>
     lastAutoTriageSignals !== undefined && lastAutoTriageRunAtMs !== undefined &&
     daemonClock.now() - lastAutoTriageRunAtMs >= autoTriageRearmMs ? lastAutoTriageSignals : undefined;
+  /** W1-T18324: the operator's notes, at most once per poll interval, from the tick and from the timer of a long one. */
+  let lastProductNotesAtMs: number | undefined;
+  let productNotesReport: ProductNotesReport | undefined;
+  let productNotesSignature: string | undefined;
+  let productNotesMerged: MergedSet = () => false;
+  const productNotes = cadenceFlight(async (): Promise<void> => {
+    lastProductNotesAtMs = daemonClock.now();
+    try {
+      productNotesReport = await deps.planProductNotes!({
+        openPrTitles: deps.openPrTitles?.() ?? [], inPlan: (id) => plan.byId.has(id), isMerged: productNotesMerged,
+        admissionHold: () => {
+          if (!spendGatesOpen) return "spend_gates_closed";
+          const admission = holdWorkerAdmission("product_notes_plan");
+          if (admission) return admission.reason;
+          const verdict = checkDispatchGovernors(deps, dailyCostCeilingUsd);
+          return verdict && `governor:${verdict.kind}`;
+        },
+      });
+      const { outcome, notes, reason } = productNotesReport;
+      const signature = JSON.stringify([outcome, notes, reason]);
+      if (signature !== productNotesSignature && outcome !== "none") log("product_notes.plan", { repo: deps.targetRepo, outcome, notes, ...(reason ? { reason } : {}) });
+      productNotesSignature = signature;
+    } catch (e) {
+      // What stopped the read is on the row, and the next interval asks again. The daemon stays up: a note may be waiting.
+      productNotesReport = { outcome: "held", notes: [], reason: "unreadable", hold: true };
+      const error = String((e as Error)?.message ?? e);
+      if (error !== productNotesSignature) log("product_notes.plan_failed", { repo: deps.targetRepo, error });
+      productNotesSignature = error;
+    }
+  });
+  const productNotesDue = (): boolean => deps.planProductNotes !== undefined &&
+    (lastProductNotesAtMs === undefined || daemonClock.now() - lastProductNotesAtMs >= pollIntervalMs);
   // Timer starts spending rungs only after this cycle passes headroom, cost, and WIP governors.
   let spendGatesOpen = false;
   /** W1-T9321: the debts a gated tick left. Retro and auto-triage wait for the spend gates, and the retro follows
@@ -9767,6 +9810,7 @@ export async function runDaemon(
     }
     const triageDebt = autoTriageCadence.owed() ?? autoTriageRearmed();
     if (spendGatesOpen && triageDebt) paid.push(runAutoTriage(...triageDebt));
+    if (spendGatesOpen && productNotesDue()) paid.push(productNotes.run());
     return paid;
   };
   // Both buckets are read together and recorded independently every time a read succeeds, so an exhaustion of either is
@@ -9831,7 +9875,6 @@ export async function runDaemon(
     // An iteration awaits its whole lane pool, which refills in place, so its top can be an hour away; the mirror is
     // single-flight and idempotent, so it starts here too and never waits for the next iteration top.
     startReviewReasonsMirror();
-    startLogRequests();
     const looks: Promise<unknown>[] = [readOnlyRungs.start()];
     if (spendGatesOpen) looks.push(intakeRungs.start(), wipeTestRung.start());
     looks.push(...payOwedCadences(looks[0]!), ...observeDuringLongTick());
@@ -9843,6 +9886,10 @@ export async function runDaemon(
     if (dueRungsTimer || dueRungsStopped) return;
     dueRungsTimer = setInterval(dueRungsTick, Math.max(1, pollIntervalMs));
     dueRungsTimer.unref();
+  };
+  const startLogRequestsTimer = (): void => {
+    startLogRequests();
+    if (deps.answerLogRequests !== undefined) logRequestsTimer ??= setInterval(startLogRequests, Math.max(1, pollIntervalMs)).unref();
   };
   releaseGatedCadences = (): void => { if (gatedCadencesReleased()) startDueRungsTimer(); };
 
@@ -10451,6 +10498,7 @@ export async function runDaemon(
       for (const cadence of BOOT_GATED_CADENCES) if (deps[cadence]) deferBootCadence(cadence, bootWaitsFor);
       [idleLaneTickCause, idleLaneTickHold] = [idleCause, idleHold];
     }
+    startLogRequestsTimer();
     const cadencesThisTick = bootWaitsFor.length === 0;
     if (cadencesThisTick) startDueRungsTimer();
     const cadencesStartedAtMs = daemonClock.now();
@@ -10460,7 +10508,6 @@ export async function runDaemon(
     if (cadencesThisTick) await held("tick_sweeps_run", tickSweeps.run());
     else if (tickSweepsWired) tickSweeps.owe();
     if (cadencesThisTick) startReviewReasonsMirror();
-    if (cadencesThisTick) startLogRequests();
     cycleStage("read_only_rungs");
 
     if (cadencesThisTick) {
@@ -11431,6 +11478,11 @@ export async function runDaemon(
       }
     }
 
+    if (deps.planProductNotes) {
+      productNotesMerged = isMerged;
+      if (productNotesDue()) await held("product_notes_plan", productNotes.run());
+    }
+
     // W1-T14600: a tick holding a lane for a target job admitted no new core task (its budget left that lane free). The
     // lane pool would await every in-flight lane before the next tick, so the job would wait for the slowest; the tick
     // paces instead, and the next one admits the job as soon as one in-flight child has settled.
@@ -11557,7 +11609,7 @@ export async function runDaemon(
       let mayPark = false;
       try {
         mayPark = !!deps.idleStarvedSupervised && spendThisTick && deps.confirmedOpenPrCount?.() === 0;
-        if (mayPark && drainedPlan?.hold && drainedPlan.dueAtMs === undefined) {
+        if (mayPark && [drainedPlan, productNotesReport].some((report) => report?.hold && report.dueAtMs === undefined)) {
           mayPark = false;
           staysUp("plan_run");
         }
@@ -11585,7 +11637,7 @@ export async function runDaemon(
         try {
           const upFor = workInThisProcess() ?? workWaitingOnDisk();
           const wait = upFor === undefined ? parkedTaskWait(planForBatch, isMerged, tickReleases.ids, idleReasons.all(), circuitBrokenThisTick) : undefined;
-          const wakeAtMs = Math.min(wait?.wakeAtMs ?? Infinity, drainedPlan?.dueAtMs ?? Infinity);
+          const wakeAtMs = Math.min(wait?.wakeAtMs ?? Infinity, drainedPlan?.dueAtMs ?? Infinity, productNotesReport?.dueAtMs ?? Infinity);
           if (upFor !== undefined) staysUp(upFor);
           else if (wait!.startable !== undefined) staysUp("task_can_start", wait!.startable);
           else if (wakeAtMs - daemonClock.now() < PARK_MIN_WAIT_MS) staysUp("work_due_soon");
@@ -11605,7 +11657,7 @@ export async function runDaemon(
             deps.recordIdleBoundary?.(tickStartedAtMs, wakeAt);
             log("daemon.idle_starved.enter", { repo: deps.targetRepo, open_prs: 0, plan_tasks: planForBatch.tasks.length,
               ...(wakeAt !== undefined ? { wake_at: fixedClock(wakeAt).iso() } : {}) });
-            return held("summary", summary("idle_starved", "confirmed empty PR board and no task that can start"));
+            return held("summary", summary("idle_starved", DAEMON_PARK_STOP_DETAIL));
           }
         } catch (e) {
           log("daemon.idle_starved.unassessed", { reason: String((e as Error)?.message ?? e) });

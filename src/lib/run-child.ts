@@ -15,7 +15,6 @@ import { isDeepStrictEqual } from "node:util";
 
 import { childEntrySpawnedRow, CHILD_ENTRY_SPAWNED_STEP, engineChildEntryArgv, type EngineChildLaunch } from "./child-entry-argv.js";
 import { systemClock } from "./clock.js";
-import { GARDEN_CHILD_NICENESS } from "./garden-registry.js";
 import { childHeapPolicyArgs } from "./daemon-memory-policy.js";
 import { type EnginePinOptions, type EngineRef, type EngineRefreshLag, listEngines, newestCurrentEngine, type NewestEngineOptions, pinEngineForRun, refreshEngineFromCodeTree } from "./engine-tree.js";
 import { childEntryStoreRoot } from "./child-entry-store.js";
@@ -33,7 +32,7 @@ import {
   readRunChildPolicy, runChildModeFor, runChildModeWindow, RUN_CHILD_ADOPTION_PASS_STEP, type RunChildModeEvidence, type RunChildModeTracker,
 } from "./run-child-mode.js";
 import {
-  RUN_CHILD_SCHEMA, classifyRunDir, fromRunChildFailure, isTerminalState, readSpec, readStatus, realRunChildProbe, runDir, writeSpec, writeStatus,
+  RUN_CHILD_SCHEMA, RUN_CHILD_STATUS_FILE, classifyRunDir, fromRunChildFailure, isTerminalState, moduleLoadLoss, readSpec, readStatus, realRunChildProbe, runDir, writeSpec, writeStatus,
   type RunChildEntryKind, type RunChildFailureClass, type RunChildProbe, type RunChildSpec, type RunChildSpecOptions, type RunChildStatus,
   type RunDirClassification,
 } from "./run-child-contract.js";
@@ -765,8 +764,11 @@ const ioniceNoSuchProcess = (error: unknown): boolean => {
   return noSuchProcess(error) || /no such process/i.test(`${String(e?.stderr ?? "")}\n${String(e?.message ?? "")}`);
 };
 
+/** A run child's CPU niceness: below the daemon, above housekeeping such as a garden pass. */
+export const RUN_CHILD_NICENESS = 10;
+
 /**
- * W1-T13968: lowers a run child the daemon just started to a garden child's niceness ({@link GARDEN_CHILD_NICENESS}) and a test
+ * W1-T13968: lowers a run child the daemon just started to {@link RUN_CHILD_NICENESS} and a test
  * child's IO class, so the builds, fixes and reviews it starts never compete with the daemon's one-threaded loop on equal terms.
  * Its descendants (worker CLIs, git, tests) inherit both, and a test child's own `nice -n` still lowers it further, relative to
  * this. Nice, not a cap: an idle CPU is still the child's. NEVER throws and never delays the spawn: the IO class change runs
@@ -798,7 +800,7 @@ export function lowerRunChildPriority(pid: number, log: Log, opts: RunChildPrior
   };
   const allWritten = (): Promise<void> => Promise.all(written).then(() => undefined);
   try {
-    (opts.setPriority ?? osSetPriority)(pid, GARDEN_CHILD_NICENESS);
+    (opts.setPriority ?? osSetPriority)(pid, RUN_CHILD_NICENESS);
   } catch (error) {
     // A child already gone cannot be reniced, and that is not the host refusing; any other error is noted once.
     if (!noSuchProcess(error)) refused("nice", error);
@@ -842,7 +844,8 @@ export class RunChildLostError extends RmdError {
   }
 }
 
-/** W1-T10001: the outside kills a lane survives. An OOM kill or a container stop took the child, not the contract; any other loss keeps the crashed-run path. */
+/** W1-T10001: the outside kills a lane survives. An OOM kill or a container stop took the child, not the contract, so its task is offered again at once. Any other
+ * loss also ends only its lane, but its task waits first (drain.ts laneDeliveryFailure, W1-T18443). */
 export function runChildOutsideKill(err: unknown): "oom_kill" | "container_stop" | undefined {
   if (!(err instanceof RunChildLostError)) return undefined;
   return err.loss === "oom_kill" || err.loss === "container_stop" ? err.loss : undefined;
@@ -1216,6 +1219,7 @@ function awaitRunChild(a: AwaitRunChild): Promise<RunResult> {
     const lost = (detail: string): void => {
       if (done) return;
       let settlementError: string | undefined;
+      const started = existsSync(join(a.dir, RUN_CHILD_STATUS_FILE)); // read before the parent writes that file itself
       try {
         recordParentSettlement(a.dir, detail, a.child?.pid, a.entryKind, a.probe);
       } catch (error) {
@@ -1223,12 +1227,19 @@ function awaitRunChild(a: AwaitRunChild): Promise<RunResult> {
         settlementError = reason;
       }
       finish(() => {
+        const stderrTail = readFileTail(stderrPath);
         a.log(RUN_CHILD_LOST_STEP, {
           task_id: a.taskId, run_id: a.runId, detail, exit_code: exit?.code ?? null, exit_signal: exit?.signal ?? null,
-          stderr_tail: readFileTail(stderrPath),
+          stderr_tail: stderrTail,
           ...(settlementError === undefined ? {} : { settlement_error: settlementError }),
         });
-        reject(new RunChildLostError(`run child ${a.runId} lost: ${detail}`, classifyRunChildLoss({ detail, stderr_tail: readFileTail(stderrPath) })));
+        const loss = classifyRunChildLoss({ detail, stderr_tail: stderrTail });
+        // W1-T9854: a child that could not load its modules never started. Its engine failed it, so the daemon waits and tries
+        // again; the row above still counts it as lost. The message names no run: the daemon reports each cause once.
+        const unloadable = started ? undefined : moduleLoadLoss(stderrTail);
+        reject(unloadable === undefined
+          ? new RunChildLostError(`run child ${a.runId} lost: ${detail}`, loss)
+          : Object.assign(new RunChildLostError(`run child lost: ${unloadable}`, loss), { reasonClass: "blocked_toolchain" as const }));
       });
     };
     const settleTerminal = (status: RunChildStatus): void => {
@@ -1503,7 +1514,7 @@ export interface DetachedWorkChildHost {
     /** W1-T18278: the reading this review was chosen from showed no pass on the head. */
     noPassWhenChosen?: boolean;
     beforeLaunch?: SpawnRunChildInput["beforeLaunch"];
-  }) => Promise<{ runId: string; pid?: number; reservationId?: string; settled: Promise<unknown>; readPhase?: () => string | undefined; acknowledge?: (outcome: PromiseSettledResult<never>) => void } | undefined>;
+  }) => Promise<{ runId: string; pid?: number; reservationId?: string; settled: Promise<unknown>; abort?: () => Promise<unknown>; readPhase?: () => string | undefined; acknowledge?: (outcome: PromiseSettledResult<never>) => void } | undefined>;
   /** Starts a fix child, refuses abandoned admission, or returns `undefined` when it stays in process. */
   spawnFix: (input: {
     pr: { prNumber: number; headSha: string; taskId?: string };
@@ -1685,7 +1696,7 @@ export async function runDetachedReview(work: DetachedWorkSpec, ctx: { runId: st
     }
     excludeProviders = [...new Set(inputs.excludeProviders as WorkerProviderId[])];
   }
-  // W1-T16175: the sweep's admission, so this child's proofs stop waiting for a slot before the review's ceiling.
+  // W1-T16175: the sweep's admission orders this child's proofs in the line for a slot. Their time runs from this start.
   const code = await reviewLanePr.admitted({}, work.admittedAtMs ?? inputs.admittedAtMs, () =>
     review(String(work.prNumber), typeof inputs.repo === "string" ? ["--repo", inputs.repo] : [], {
       executionMode: "semantic",
@@ -1694,7 +1705,7 @@ export async function runDetachedReview(work: DetachedWorkSpec, ctx: { runId: st
       ...(excludeProviders?.length ? { excludeProviders } : {}),
       ...(inputs.noPassWhenChosen === true ? { noPassWhenChosen: true } : {}),
       ...(ctx.onPhase === undefined ? {} : { onPhase: ctx.onPhase }),
-    }));
+    }), systemClock.now());
   if (code !== 0) {
     throw Object.assign(new Error(`detached review of PR #${work.prNumber} exited with code ${code}`), {
       code: String(code), reasonClass: code === 2 ? "review_withheld" : "review_failed",
@@ -2020,7 +2031,7 @@ export function createDetachedWorkHost(input: DetachedWorkHostInput): DetachedWo
       if (!launch.started) return undefined;
       // W1-T15116: the launched child's pid, so the sweep's memory.high admission reads that child's own tree RSS.
       return { runId: launch.runId, pid: launch.pid, reservationId: launch.reservationId, settled: launch.settled, acknowledge: launch.acknowledge,
-        readPhase: () => readOwnedChildPhase(launch.dir, launch.runId) };
+        abort: () => launch.abort(), readPhase: () => readOwnedChildPhase(launch.dir, launch.runId) };
     },
     async spawnFix({ pr, fixKey, envelope, onPending, reviewInFlight, reviewPrecedence, beforeLaunch }) {
       // A fix has no shadow probe of its own: the review's probe already round-trips the contract. Only `on` moves it.

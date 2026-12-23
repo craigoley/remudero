@@ -225,7 +225,7 @@ import { chmodSync, renameSync } from "node:fs";
 // (W1-T2888), importing them from lib/doctor.js; symbols below have other callers and stay imported here.
 import { loadProposalRecords } from "./lib/plan-proposals.js";
 import { retryPollRead } from "./lib/poll-read-retry.js";
-import { claimRetroAttempt, recordRecycleYield, recycleYieldDetail, recyclePauseDetail, recycleYieldSignal, stampRetroAttempt, undoRetroAttempt, type RetroAttemptClaim } from "./lib/recycle-yield.js";
+import { claimRetroAttempt, recordRecycleYield, recycleYieldDetail, recyclePauseDetail, recycleYieldSignal, stampRetroAttempt, undoRetroAttempt, type RetroAttemptClaim, runAfterRetro, type AfterRetroWork } from "./lib/recycle-yield.js";
 import { DEFAULT_POLL_INTERVAL_MS } from "./lib/poll-interval.js";
 import { decideFreshnessRestart } from "./lib/deploy-judge.js";
 import {
@@ -251,7 +251,7 @@ import { fetchPrDiffFilesViaGh } from "./lib/pr-diff-files.js";
 import { DEFAULT_GH_CALL_TIMEOUT_MS, ghExec, ghJsonAsync, ghLinesAsync, ghTextAsync, setGhReadActorResolver, withDaemonGhTransportFloor, withGhTransportFloor, withGhTransportFloorMode, type GhAsyncExecutor } from "./lib/github-transport.js";
 import { installGithubCredentialMissingSink } from "./lib/github-credential.js";
 import { createHash, randomUUID } from "node:crypto";
-import { createScanner, SyntaxKind } from "typescript/unstable/ast";
+import { createScanner, SyntaxKind } from "./lib/typescript-scanner.js";
 // @ts-expect-error a plain .mjs script with no declaration file, as src/lib/plan-index.ts imports its sibling.
 import { censusSatisfiedTasks } from "../scripts/satisfied-task-census.mjs";
 // Import the root list without census-precheck's async scheduler initialization (CJS probes load this CLI).
@@ -404,6 +404,7 @@ import { foldNarrativeStore, type NarrativeFoldKind } from "./lib/narrative-fold
 import { GardenMintBudget, GardenMintTimedOutError, GARDEN_FILING_RETRY_BASE_MS, gardenClosePr, gardenPassDue, gardenPendingSignal, isGardenLandRefused, isGardenLandWaiting, isPromiseLike, landedPrUrl, runStepsEager, runGardenAsync, type GardenAction, type GardenLandOpts, type GardenLandRefusal, type GardenLandResult, type GardenCheckout, type GardenCheckoutAsync, type GardenerDeps, type GardenSpec, type GardenTaskIdRelease, type PrState } from "./lib/gardener.js";
 import { gardenChildCpuReporter } from "./lib/garden-child-cpu.js";
 import { childGardenPassSpawn, ciFrictionShadowPass, cpuShareGardenPassSpawn, flowGardenPass, issueRevalidationGardenPass, GARDEN_DUE_FAILED_STEP, gardenPacingDueAsync, lowYieldGardenPass, recordGardenPacing, GARDEN_HOURLY_FLAG, isRegisteredGardenName, REGISTERED_GARDEN_NAMES, selectorShadowGardenPass, selectorShadowMainFailures, type GardenPassSpawn, type RegisteredGardenName } from "./lib/garden-registry.js";
+import { AFTER_CHECK_MERGE_LOG_ARGS, afterCheckPass } from "./lib/after-check.js";
 import { flakeJudgeEvidencePort } from "./lib/flake-incident-gardener.js";
 import type { SelectorEdgeLanding, SelectorShadowMainFailures } from "./lib/selector-shadow-gardener.js";
 import { issueRevalidationJudgeText, issueTaskId, loadIssueRevalidationPolicy, productionIssueRevalidationPorts, type IssueRevalidationPorts, type RevalidationVerdict } from "./lib/issue-revalidation-garden.js";
@@ -413,7 +414,7 @@ import { cliInvocationTarget } from "./lib/operator-interventions.js";
 import { assertOpsCheckoutAtPin, landOpsPlanTaskFiles, opsPlanLandingPreflight, PLAN_STATE_AGREEMENT_STEP, planGardenSpec, planStateAgreementGarden, productionPlanGardenOps, type ProductionPlanGardenOpsOptions } from "./lib/plan-gardener.js";
 import { readOpsCheckoutAtMain, readOpsCheckoutAtMainSync } from "./lib/ops-checkout-at-main.js";
 import { productionBacklogGarden } from "./lib/backlog-gardener.js";
-import { queueJudgeGardenSpec, queueJudgeRouteWindow, type QueueJudgeSources } from "./lib/queue-judge-gardener.js";
+import { productionQueueJudgeGarden, queueJudgeRouteWindow, type QueueJudgeSources } from "./lib/queue-judge-gardener.js";
 import { redesignGardenSpec, redesignOpsLandTaskFiles } from "./lib/redesign-gardener.js";
 import { papercutGardenSpec, papercutToolResolver, readPapercutRepositoryPaths, runPapercutGarden } from "./lib/papercuts.js";
 import { GENERIC_ROUTE_TOOL_BOUNDS, withoutPapercutDeclarations } from "./lib/worker.js";
@@ -664,7 +665,7 @@ import {
 import { defaultListCandidates, defaultReadMarkers, killProcessGroup, type OrphanSweepDeps } from "./lib/worker-containment.js";
 import { makeTempDir, removeOwnedTree, sweepStaleTempDirs, sweepStaleTempDirsAsync, type TempSweepOpts, type TempSweepSummary } from "./lib/tmp.js";
 import { DAEMON_LABEL, generateLaunchdPlist, generateServeLaunchdPlist, generateSupervisorLaunchdPlist, launchctlGuiTarget, launchdPlistPath, SERVE_LABEL, serveLogPaths, SUPERVISOR_LABEL } from "./lib/launchd.js";
-import { daemonInstanceRegistryPath, deriveDrainWait, readDrainWaitLanes, readFixRoundDurationsMs, readImplementDurationsMs, requestDeploy, runDeployCycle } from "./lib/deployer.js";
+import { daemonInstanceRegistryPath, deriveDrainWait, fixRoundClaimLane, readDrainWaitLanes, readFixRoundDurationsMs, readImplementDurationsMs, requestDeploy, runDeployCycle } from "./lib/deployer.js";
 import { refusalEscalationOrNone } from "./lib/deploy-refusal-escalation.js";
 import { escalationSpoolDrain, spoolingIssueVoice, spoolingStarvationAlert, spoolingStarvationClear } from "./lib/host-escalation-spool.js";
 import { hostAlertCommandResult } from "./lib/launcher-host-alerts.js";
@@ -818,6 +819,7 @@ import {
   planDestinationLandingOpts,
   feedbackRecordDigest,
   queuedFeedbackDir,
+  queuedFeedbackLandings,
   releaseQueuedFeedback,
   landCiLearningShards,
   landCiLearningShardsAsync,
@@ -975,6 +977,9 @@ import { assertProposedPlanLoads,
   replyChainBlock,
   unappliedEarlierAnswers,
   feedbackEntryBlock,
+  followUpBatchPrompt,
+  sortFollowUps,
+  FOLLOW_UP_BATCH_TOOLS,
   triagePrompt,
   type TriageDecision,
 } from "./lib/triage.js";
@@ -1041,6 +1046,7 @@ import {
   planArchitectPrompt,
   planCommitMessage,
 } from "./lib/plan-architect.js";
+import { tasksAnsweringNotes } from "./lib/product-notes.js";
 import {
   approveBatch,
   approveBatchCommitMessage,
@@ -1226,6 +1232,8 @@ import {
   type RunRetroPrepublishPreflightOptions,
   type RetroPrepublishProvenance,
 } from "./lib/retro-preflight.js";
+import { applyRetroDraft, dropRetroDraft, readRetroDraft, retroDraftPatch, saveRetroDraft, type RetroDraft } from "./lib/retro-draft.js";
+import { recordHostedOutcome } from "./lib/retro-suite-reads.js";
 import {
   openRetroPrBlocking,
   RETRO_OPEN_PR_MAX_AGE_MS,
@@ -1254,7 +1262,7 @@ import {
   buildPlanPrBody,
   bodyNeedsAcceptanceRepair,
   createPlanPrRest,
-  approvePlanPrPreflight, planPrPreflight,
+  approvePlanPrPreflight, planPrPreflight, type ProofAnswers,
   planPrPreflightAllows,
   planPrPreflightAsync,
   refuseRedPlanPr,
@@ -1359,7 +1367,7 @@ import {
   readLiveRecyclePausePid,
   renderProgressWatchdogVerdict,
 } from "./lib/progress-watchdog.js";
-import { readProgressWatchdogDrainRows } from "./lib/progress-watchdog-drain-memo.js";
+import { DRAIN_READ_STOP_AFTER_MS, ledgerStepPattern, readProgressWatchdogDrain, readRecentFixRounds } from "./lib/progress-watchdog-drain-memo.js";
 import { impossibleCanaryCommand, runImpossibleCanary } from "./lib/impossible-canary.js";
 import { buildFieldTrialsFlowSnapshot, fieldTrialsCommand } from "./lib/field-trials-flow.js";
 import { foldTriageLaneOutcomes, triageOutcomesCommand } from "./lib/triage-lane-outcomes.js";
@@ -1416,6 +1424,7 @@ import {
   renderAuthorityReport,
   type AuthorityReport,
 } from "./lib/authority.js";
+import { approveEach } from "./lib/approve-each.js";
 import {
   collectCiFailureCorpus,
   rollupAtSha,
@@ -1486,7 +1495,7 @@ import {
   TaskAdmissionError,
 } from "./lib/plan.js";
 import { exitCodeFor, GENERIC_EXIT_CODE, RmdError } from "./lib/errors.js";
-import { flushThenExit } from "./lib/flush-exit.js";
+import { flushThenExit, outliveReader } from "./lib/flush-exit.js";
 import {
   DEFAULT_OVERLAP_WARNING_POLICY,
   declarationCountsByPath,
@@ -1812,7 +1821,7 @@ import {
   parseHeadReflog,
   type HeadReflogEntry,
 } from "./lib/review-provider-provenance.js";
-import { decideAutoTriage, failedFireBackoff, feedbackClassOf, feedbackWaitingByClass, orderFeedbackByClass, feedbackChangedAtOnMain, AUTO_TRIAGE_FAILURE_STEPS, AUTO_TRIAGE_REFUSAL_REPEATED_STEP, triageCandidateReaders, readAutoTriageMarker, recordAutoTriageFire, autoTriageMarkerPath, triageLockPath, claimTriageWithLogging, releaseTriageClaimWithLogging, gitTriageClaimReserver, gitTriageClaimReserverAsync, sweepTriageClaims, type AutoTriageDecision, type AutoTriageInputs, type TriageClaimReserver, type TriageClaimReserverAsync, type TriageClaimResult, fetchFeedbackMains } from "./lib/auto-triage.js";
+import { decideAutoTriage, failedFireBackoff, feedbackClassOf, feedbackWaitingByClass, orderFeedbackByClass, feedbackChangedAtOnMain, AUTO_TRIAGE_FAILURE_STEPS, AUTO_TRIAGE_REFUSAL_REPEATED_STEP, triageCandidateReaders, readAutoTriageMarker, recordAutoTriageFire, autoTriageMarkerPath, triageLockPath, claimTriageWithLogging, releaseTriageClaimWithLogging, gitTriageClaimReserver, gitTriageClaimReserverAsync, sweepTriageClaims, type AutoTriageDecision, type AutoTriageInputs, type TriageClaimReserver, type TriageClaimReserverAsync, type TriageClaimResult, fetchFeedbackMains, withFollowUpBatch, recordFollowUpBatch, FOLLOW_UP_BATCH_ID } from "./lib/auto-triage.js";
 import { decideDispatchClaim, gitDispatchClaimReserver, gitDispatchClaimReserverAsync, gitClaimRunnerAsync, dispatchClaimRef, claimDropRefusal, renewDispatchClaim, DISPATCH_CLAIM_RENEW_INTERVAL_MS, type DispatchClaimRenewal, type DispatchClaimReserver, type DispatchClaimReserverAsync } from "./lib/dispatch-claim.js";
 import {
   checkGithubPosture,
@@ -2088,8 +2097,19 @@ class UnprovenFreshTreeError extends RmdError {
   constructor(message: string) { super("git", GENERIC_EXIT_CODE, message); }
 }
 
+function prepareFreshTreeToolchain(repoDir: string, worktreePath: string): boolean {
+  if (!prepareWorktreeToolchain(repoDir, worktreePath)) return false;
+  matchTreePackages(repoDir, worktreePath, () => {
+    const config = loadConfig();
+    return { depsRoot: join(config.root, "deps"), log: (step, fields) => appendLedger(ledgerPathFor(config), {
+      run_id: `TOOLCHAIN-${process.pid}`, task_id: "HARNESS", step, lane: "harness", ...fields,
+    }) };
+  });
+  return true;
+}
+
 function makeTreeRunnable(repoDir: string, deps: FreshTreeTools, prefix: string, worktree: string): void {
-  if (!(deps.prepareWorktree ?? prepareWorktreeToolchain)(repoDir, worktree)) {
+  if (!(deps.prepareWorktree ?? prepareFreshTreeToolchain)(repoDir, worktree)) {
     throw new Error(`${prefix} worktree at ${worktree} has no runnable canonical node_modules link`);
   }
 }
@@ -3028,7 +3048,7 @@ export function handedOffHeadRiskJudge(
 import { applyCorrection } from "./lib/correct.js";
 import { projectHeldTaskQuestionGates, renderHeldTaskQuestions } from "./lib/human-gate.js";
 import { DEFAULT_PRUNE_GRACE_MS, ghJson, parseFollowups, parseReport, pruneStaleRuns, removeWorktreeBase, removeRunLock, renderWorkerSettings, resolveGenericRouteToolBound, IMPLEMENT_CLAUDE_TOOLS, WORKER_RULE_TOOL_NAME, implementToolBound, resolveDispatchLaneToolBound, cashDivertSpawnFields, spawnWorker, readClaudeProviderCapacity, activeWorkerCount, capStderrExcerpt, REPORT_EXCERPT_CAP, STDERR_EXCERPT_CAP, runLockPath, runLockRecord, workerLedgerFields, workerTranscript, withAssignmentTrailer, uniqueRunBranch, excludeNodeModulesFromGit, linkWorktreeNodeModules, linkWorktreeToolchain, resolveNodeModulesSource, worktreeAdd, worktreeAddAsync, worktreeLockIsPidAlive, worktreeRemove, worktreeRemoveAsync, worktreeRemoveIfPresent, worktreeRemoveIfPresentAsync, worktreesDir, type RunLockInfo, type SpawnWorkerArgs, buildInboxDraftWorkerArgs, type WorkerResult, openUsageProbeSession, type UsageProbeQueryFn, WorkerStateTracker, type WorkerStreamObserver, type WorkerStreamEvent, type WorkerSelectionAssignment, WorkerAbandonedError, SubscriptionOnlyRefusedError, deliverOperatorAnswerToRunningWorker, sharesHarnessCheckout, JUDGE_SHADOW_TRIAL_ID, unwireCredentialHelperSocket, wireCredentialHelperSocket, workerContinuation, workerExecutionForProvider, taskInputAnswerWithLedger } from "./lib/worker.js";
-import { healedReviewerTreeTools, readTaskInputAnswer, workerHeadroomTiming, workerSpawnRetiredBy, WorkerNotStartedError, WorkerSpawnRetiredError } from "./lib/worker.js";
+import { healedReviewerTreeTools, readTaskInputAnswer, matchTreePackages, workerHeadroomTiming, workerSpawnRetiredBy, WorkerNotStartedError, WorkerSpawnRetiredError } from "./lib/worker.js";
 import {
   QuietRoundEndedError, createQuietBoundHistory,
   runQuietWorkerWatchdog, type QuietBoundHistory, type QuietWorkerJudge,
@@ -10252,6 +10272,7 @@ export async function withInflightRunLock<T>(
  *  since a census refusal is also a failed push. Anything unrecognised stays the generic `run-error`. */
 export function runErrorCause(err: unknown): RunErrorCause {
   if (err instanceof SubscriptionOnlyRefusedError) return "subscription-only-refused";
+  if (isModuleLoadError(err)) return "harness-module-unresolved"; // W1-T9854: the environment's failure, never the task's
   const text = String((err as Error)?.message ?? err);
   if (/^census-precheck:/m.test(text)) return "census-refused-push";
   if (err instanceof PushAuthRefusedError) return "push-auth-refused";
@@ -21516,14 +21537,16 @@ export async function autoTriageCheck(
   };
   // W1-T4769: decide FIRST without any claim knowledge — every refusal that does not depend on which
   // entry is claimed returns here with no git or ledger I/O. Only a would-be fire pays for the sweep.
-  const first = decideAutoTriage(inputs);
+  // W1-T18218: reviewer follow-ups wait as one weekly batch, never one by one.
+  const first = decideAutoTriage({ ...inputs, candidates: withFollowUpBatch(inputs.candidates, inputs.marker, now) });
   if (!first.fire) return first;
   // W1-T17580: a would-be fire fetches each feedback root's main first and re-reads the queue from it. The tracking ref
   // otherwise moves only when some other path fetches, so an outcome that already landed still read `new`: OBSERVED
   // 2026-12-20, fb-1795150517567-134a71 fired again at 21:06Z, 19 min after its outcome merged (remudero-ops #5404).
   await fetchFeedbackMains(feedbackRoot, (step, extra) =>
     appendProducerLedger(ledgerPathFor(config), "daemon", { run_id: "AUTO-TRIAGE", step, ...extra }));
-  const fresh = newFeedbackIdsOldestFirst(feedbackRoot);
+  const waiting = newFeedbackIdsOldestFirst(feedbackRoot);
+  const fresh = withFollowUpBatch(waiting, inputs.marker, now);
   if (fresh.length === 0) return { fire: false, reason: "no feedback at status: new once each feedback root's main was fetched" };
   const live: AutoTriageInputs = { ...inputs, candidates: fresh, oldestCandidateAgeMs: oldestFeedbackAgeMs(feedbackRoot, now) };
   // W1-T4203: an entry whose triage commit was REFUSED is terminal until cleared. An unreadable
@@ -21555,14 +21578,15 @@ export async function autoTriageCheck(
   // W1-T17575: a verified repair the ordering above moved forward stays first; every other entry goes in class order
   // (operator feedback ahead of machine-filed follow-ups), oldest first within a class.
   const repairs = repairFirst.filter((id) => repairFirst.indexOf(id) < candidates.indexOf(id));
-  const ordered = [...repairs, ...orderFeedbackByClass(repairFirst.filter((id) => !repairs.includes(id)))];
+  const batch = candidates.filter((id) => id === FOLLOW_UP_BATCH_ID);
+  const ordered = [...batch, ...repairs, ...orderFeedbackByClass(repairFirst.filter((id) => !repairs.includes(id) && !batch.includes(id)))];
   const decision = decideAutoTriage({ ...passInputs, candidates: ordered, backedOffCandidates,
     ...(sweep === undefined ? {} : { heldCandidates: sweep }) });
   if (!decision.fire) return decision;
   const id = decision.feedbackId;
-  const why = repairs.includes(id) ? "verified aged dependency repair precedes ordinary FIFO feedback; "
+  const why = batch.includes(id) ? "a week has passed since the last batch of reviewer follow-ups; " : repairs.includes(id) ? "verified aged dependency repair precedes ordinary FIFO feedback; "
     : ordered.indexOf(id) < candidates.indexOf(id) ? `${feedbackClassOf(id)} feedback precedes later classes; ` : "";
-  return { ...decision, reason: `${why}${decision.reason}; waiting by class ${feedbackWaitingByClass(candidates)}` };
+  return { ...decision, reason: `${why}${decision.reason}; waiting by class ${feedbackWaitingByClass(waiting)}` };
 }
 
 /**
@@ -23334,7 +23358,7 @@ export function readPlanCoherenceInputs(root: string): {
 /** W1-T13946: where an automated retro stopped for a container recycle. The `pre-start:*` phases precede `retro.start`:
  *  each names the work the retro had just finished when it read the PAUSE. */
 type RetroRecycleYieldPhase =
-  | "pre-start:ledger-read" | "pre-start:gather" | "pre-start:followups" | "pre-start:skill-eval"
+  | "pre-start:ledger-read" | "pre-start:gather" | "pre-start:followups" | "pre-start:open-pr"
   | "synthesis" | "prepublish-preflight";
 
 async function retroCommand(
@@ -23383,6 +23407,7 @@ async function retroCommand(
     /** W1-T13946: the attempt this automated retro's trigger recorded, claimed by the lane gate below. */
     retroAttempt?: RetroAttemptClaim;
   } = {},
+  afterRetro: AfterRetroWork = [], // W1-T18445: the lane gate below runs what the retro queues here, once it has ended
 ): Promise<number> {
   const dryRun = rest.includes("--dry-run");
   // W1-T9363: one retro at a time per root, held from the open-PR read through publication, so a
@@ -23397,8 +23422,10 @@ async function retroCommand(
     const recycleYield = opts.automated ? recycleYieldSignal(laneConfig.root, { release: laneDone.signal }) : undefined;
     // Its trigger recorded the attempt right before spawning it; a yield undoes that attempt, so no strike is counted.
     const retroAttempt = opts.automated ? claimRetroAttempt(retroAttemptPath(laneConfig.root)) : undefined;
-    const lane = await serializeRetroDispatch(join(laneConfig.root, "state", "retro.lock"),
-      () => retroCommand(rest, { ...opts, inRetroLane: true, recycleYield, retroAttempt })).finally(() => laneDone.abort());
+    const lane = await serializeRetroDispatch(join(laneConfig.root, "state", "retro.lock"), async () => {
+      const code = await retroCommand(rest, { ...opts, inRetroLane: true, recycleYield, retroAttempt }, afterRetro);
+      return await runAfterRetro(code, afterRetro, recycleYield);
+    }).finally(() => laneDone.abort());
     if (lane.kind === "completed") return lane.value;
     appendLedger(ledgerPathFor(laneConfig), { run_id: `RETRO-${nextLaneEpochMs()}`, task_id: "RETRO", step: "retro.skipped_in_flight",
       lane: "retro", holder_pid: lane.holder.pid, holder_host: lane.holder.host, holder_started_at: lane.holder.startedAt });
@@ -23710,9 +23737,12 @@ async function retroCommand(
   const retroSkillEvalYield = opts.recycleYield;
   const skillEvalInput = skillEvalProductionInput(checkoutRoot, workerBoundaryStack.harnessRevision, readUsageSnapshotPreferSdk,
     { loadConfig: () => config, signal: retroSkillEvalYield });
-  await reportSkillEvalAuto(() => autoEvaluateSkillDrafts(skillEvalInput,
-    (proposalId, approval, runId) => evaluateStagedSkillDraft(proposalId, approval, skillEvalInput, runId)), say);
-  if (retroYielded("pre-start:skill-eval", runId)) return 1;
+  // W1-T18445: it runs after the retro has ended. Its ledger read alone took 14 minutes on 2026-12-23, and a restart in
+  // that time cost the whole retro before a word was written.
+  afterRetro.push(() => reportSkillEvalAuto(() => autoEvaluateSkillDrafts(skillEvalInput,
+    (proposalId, approval, runId) => evaluateStagedSkillDraft(proposalId, approval, skillEvalInput, runId)), say));
+  const draftPath = join(config.root, "state", "retro-draft.json");
+  const keptDraft = opts.automated ? readRetroDraft(draftPath, { markerTs: marker?.ts, nowMs: retroReadStartedMs }, log) : undefined;
   // W1-T2601: THE RETIREMENT ARM'S ONE CALL SITE. `retireSettledFollowups` (lib/retro.ts) shipped
   // with W1-T2563, tested, and with ZERO production callers — the producer above was wired and its
   // counterpart was not, so the registry could only ever GROW. MEASURED 2026-09-01: 351 proposals,
@@ -23750,7 +23780,7 @@ async function retroCommand(
   const staleRetroPrs = staleOpenRetroPrs(openRetroRows, retroReadStartedMs, RETRO_OPEN_PR_MAX_AGE_MS);
   if (staleRetroPrs.length > 0) log("retro.open_pr_ignored_stale", { pr_numbers: staleRetroPrs.map((r) => r.number) });
 
-  if (retroYielded("pre-start:skill-eval", runId)) return 1;
+  if (retroYielded("pre-start:open-pr", runId)) return 1;
   // W1-T2383 rank 3: the lane's own dispatch row, BESIDE its existing start row rather than
   // replacing it — `retro.start` carries this lane's own fields and has its own readers.
   log("run.start", laneRunStartFields({ lane: "retro", repo, architect: arch, worker: wrk }));
@@ -23809,8 +23839,31 @@ async function retroCommand(
   const prompt = retroPrompt(report, calibrationTable(gather.byType), runId, true);
   // W1-T13946: the phase a throw lands in while the yield still applies; publication (below the preflight) never yields.
   let yieldPhase: RetroRecycleYieldPhase | undefined = "synthesis";
+  // `ts` is the CONSUMED CURSOR, never `now()` where the cursor is newer: a capped pass hands its
+  // remainder to the next one, and stamping `now()` would jump past runs this pass never read.
+  // The comparison keeps it MONOTONIC so a stale gather can never walk the marker backwards.
+  // `marker?.ts` is undefined in TWO states -- no marker file at all, and a marker carrying no
+  // timestamp -- and for this consumer they genuinely coincide: both mean "no prior cursor to
+  // compare against". Read through an explicit `=== undefined` rather than a negated optional
+  // chain, which test/catch-erasure-ratchet.test.ts counts as a conflator: a truthiness test
+  // would ALSO swallow an empty-string ts as absent and hide a malformed marker.
+  const markerForThisGather = (nowIso: string): RetroDraft["marker"] => {
+    const priorTs = marker?.ts;
+    return {
+      ts: gather.consumedThroughTs && (priorTs === undefined || gather.consumedThroughTs > priorTs) ? gather.consumedThroughTs : nowIso,
+      learnings_count: gather.learningsNow,
+      runs_seen: gather.totalRuns,
+      mast_category_counts: gather.mast.byCategory,
+      guard_zero_streak: guardZeroStreakRecord(gather.guardFireCounts),
+    };
+  };
+  let resumedDraft: RetroDraft | undefined;
   try {
-    const worker = await spawn({
+    if (keptDraft && applyRetroDraft(keptDraft, { path: draftPath, worktreePath, runId }, log)) {
+      resumedDraft = keptDraft;
+      say(`retro resumes the draft ${keptDraft.runId} wrote; only its check runs again`);
+    }
+    const worker = resumedDraft?.worker ?? await spawn({
       cwd: worktreePath,
       permissionMode: "bypassPermissions",
       // W1-T3616: retro edits ONLY MASTER-PLAN.md then `git add` + commits it — Edit, never Write.
@@ -23851,7 +23904,8 @@ async function retroCommand(
       log,
       say,
     });
-    log("retro.synthesized", {
+    // A resumed draft's synthesis, with its spend, is already on the row of the run that wrote it.
+    if (!resumedDraft) log("retro.synthesized", {
       session_id: worker.sessionId,
       cost_usd: worker.costUsd,
       subtype: worker.subtype,
@@ -23859,6 +23913,9 @@ async function retroCommand(
       // shape as a worker call (model here is the Architect tier, `arch`).
       ...workerLedgerFields(worker),
     });
+
+    // Read before the harness adds its own commits: a resumed draft regenerates those on its own base.
+    const draftPatch = opts.automated && !resumedDraft && commitsAhead(worktreePath, "origin/main") > 0 ? retroDraftPatch(worktreePath) : "";
 
     // The same harness-owned regeneration sequence runs after initial synthesis and after the ONE
     // same-session preflight repair. Keeping it in one closure prevents the repair route from
@@ -23927,6 +23984,11 @@ async function retroCommand(
       worktreeRemove(repoDir, worktreePath);
       return 1;
     }
+    if (draftPatch !== "" && !prUrl) {
+      saveRetroDraft(draftPath, { savedAt: systemClock.iso(), runId, priorMarkerTs: marker?.ts ?? null,
+        marker: markerForThisGather(new Date(retroReadStartedMs).toISOString()), runsDeferred: gather.runsDeferred,
+        patch: draftPatch, worker }, log);
+    }
 
     const provenance: RetroPrepublishProvenance = {
       // Retro is deliberately Claude/Codex-only. Keep its historical provenance vocabulary
@@ -23945,8 +24007,10 @@ async function retroCommand(
       effort: worker.effort,
       sessionId: worker.sessionId,
     };
+    const suiteReadsPath = join(config.root, "state", "retro-suite-reads.json");
     const preflightOptions: RunRetroPrepublishPreflightOptions = {
       worktreePath,
+      suiteReadsPath,
       provenance,
       remotePrExisted,
       log,
@@ -23974,16 +24038,20 @@ async function retroCommand(
           maxBudgetUsd: DEFAULT_BUDGET_USD,
           config: repairConfig,
           prompt: repairPrompt,
-          resumeSessionId: worker.sessionId,
-          continuation: workerContinuation(worker, prompt, worktreePath),
+          // A resumed draft's session belongs to a worktree and a container that are gone, so its repair starts fresh.
+          ...(resumedDraft ? {} : { resumeSessionId: worker.sessionId, continuation: workerContinuation(worker, prompt, worktreePath) }),
           ...(opts.recycleYield ? { signal: opts.recycleYield } : {}),
         };
         const repaired = await spawn(repairArgs);
         log("retro.preflight_repair", {
           session_id: repaired.sessionId,
-          resumed_session_id: worker.sessionId,
+          resumed_session_id: resumedDraft ? null : worker.sessionId,
           ...workerLedgerFields(repaired),
         });
+        if (resumedDraft) {
+          if (repaired.isError || repaired.notStarted) throw new Error(`retro preflight repair failed: ${repaired.subtype}`);
+          return;
+        }
         if (!worker.provider || !repaired.provider || repaired.provider !== worker.provider) {
           throw new Error(`retro preflight repair has missing or different provider provenance (expected ${worker.provider ?? "missing"}, got ${repaired.provider ?? "missing"})`);
         }
@@ -24017,6 +24085,8 @@ async function retroCommand(
       ? await opts.prepublishPreflight(preflightOptions)
       : await runRetroPrepublishPreflight(preflightOptions);
     if (preflight.yielded && retroYielded("prepublish-preflight", runId)) { worktreeRemove(repoDir, worktreePath); return 1; }
+    // A draft that failed its check, or that is about to be published, is never taken up again.
+    dropRetroDraft(draftPath, preflight.ok ? "publishing" : "check-failed", log);
     if (!preflight.ok) {
       // W1-T2803: name what SURVIVES, never a branch that does not. The previous wording claimed the
       // run's diagnostic branch was kept at `worktreePath`, and was false twice over: `gitPushRunBranch`
@@ -24116,32 +24186,21 @@ async function retroCommand(
     // NEVER leave a half-advanced marker". Marker atomicity outranks consuming the window — and the
     // CAP already breaks the ratchet without touching it, because a bounded window means attempt
     // N+1 is never larger than attempt N whether or not the marker moved.
-    // `ts` is the CONSUMED CURSOR, never `now()` where the cursor is newer: a capped pass hands its
-    // remainder to the next one, and stamping `now()` would jump past runs this pass never read.
-    // The comparison keeps it MONOTONIC so a stale gather can never walk the marker backwards.
-    // `marker?.ts` is undefined in TWO states -- no marker file at all, and a marker carrying no
-    // timestamp -- and for this consumer they genuinely coincide: both mean "no prior cursor to
-    // compare against". Read through an explicit `=== undefined` rather than a negated optional
-    // chain, which test/catch-erasure-ratchet.test.ts counts as a conflator: a truthiness test
-    // would ALSO swallow an empty-string ts as absent and hide a malformed marker.
-    const priorTs = marker?.ts;
-    const markerTs =
-      gather.consumedThroughTs && (priorTs === undefined || gather.consumedThroughTs > priorTs)
-        ? gather.consumedThroughTs
-        : new Date().toISOString();
-    const nextMarker = {
-      ts: markerTs,
-      learnings_count: gather.learningsNow,
-      runs_seen: gather.totalRuns,
-      mast_category_counts: gather.mast.byCategory,
-      guard_zero_streak: guardZeroStreakRecord(gather.guardFireCounts),
-    };
+    // W1-T18445: a resumed draft saves the marker ITS gather earned, never the newer window this run read.
+    const nextMarker = resumedDraft?.marker ?? markerForThisGather(new Date().toISOString());
     saveMarker(markerPath, nextMarker);
-    log("retro.marker.advanced", { ...nextMarker, runs_deferred: gather.runsDeferred });
+    log("retro.marker.advanced", { ...nextMarker, runs_deferred: resumedDraft?.runsDeferred ?? gather.runsDeferred });
 
 
     // Gate: ci green → post remudero-review → arm auto-merge.
-    const ci = ciGateState(await waitForCiGreen(prUrl, (s, extra) => log(s, extra)));
+    const ciOutcome = await waitForCiGreen(prUrl, (s, extra) => log(s, extra));
+    const ci = ciGateState(ciOutcome);
+    const sha = ciGateSha(ciOutcome);
+    await recordHostedOutcome({ path: suiteReadsPath, worktreePath, leftToCi: preflight.leftToCi ?? [], prUrl, ci, log,
+      readFailures: async () => {
+        if (sha === undefined) throw new Error("the red verdict names no head");
+        return await fetchCiFailuresAsync(owner, repo, await restRollupFor(owner, repo, sha, ghJsonAsync));
+      } });
     if (ci !== "green") {
       say(`ci ${ci} — PR left OPEN: ${prUrl}`);
       worktreeRemove(repoDir, worktreePath);
@@ -24177,6 +24236,8 @@ async function retroCommand(
     // W1-T13946: a worker spawn the yield aborted may throw. That is the yield, not a retro error.
     const yieldedOnThrow = yieldPhase !== undefined && retroYielded(yieldPhase, runId);
     if (!yieldedOnThrow) log("retro.error", retroErrorLedgerFields(e) ?? { error: String((e as Error)?.message ?? e) });
+    // A fresh draft survives one error. A resumed one that errs is dropped, so it can't fail retro after retro.
+    if (!yieldedOnThrow && resumedDraft) dropRetroDraft(draftPath, "resume-failed", log);
     try {
       worktreeRemove(repoDir, worktreePath);
     } catch {
@@ -28169,17 +28230,27 @@ export function buildRegisteredGarden(name: RegisteredGardenName, ctx: GardenBui
           },
         })),
         (fields) => log(PLAN_STATE_AGREEMENT_STEP, fields));
+      const afterChecks = afterCheckPass({ stateDir, clock: systemClock, record: log,
+        tasks: async () => {
+          const opsTasks = await readOps();
+          if (opsTasks.outcome === "unavailable") throw new Error(`the ops catalog could not be read: ${opsTasks.reason}`);
+          return [...loadPlan(resolveRepoLayout(repoRoot).planMonolith).tasks, ...(opsTasks.outcome === "ok" ? opsTasks.tasks : [])].filter((t) => t.repo === repo);
+        },
+        credited: () => new Set(Object.keys(loadCreditStore(join(stateDir, "merge-credit.json")))),
+        mergeLog: () => hostWorktreeGitAsync(repoRoot, [...AFTER_CHECK_MERGE_LOG_ARGS], { maxBuffer: 1 << 28 }),
+      });
       const planAndOps = withDue(async () => {
         try {
           await planPass();
           await ops.settled();
           await census.run();
+          await afterChecks.run();
         } finally {
           opsRead = undefined;
         }
       }, () => {
         const planDue = planPass.due!();
-        return planDue === true || Promise.resolve(planDue).then((isDue) => isDue || census.due());
+        return planDue === true || Promise.resolve(planDue).then((isDue) => isDue || afterChecks.due() || census.due());
       });
       return withShardRepairs(stateDir, () => runShardRepairPass(repairs), planAndOps, log);
     }
@@ -28238,7 +28309,10 @@ export function buildRegisteredGarden(name: RegisteredGardenName, ctx: GardenBui
     }
     case "queue-judge": {
       const d = deps("queue-judge", raiseDuplicate);
-      return gardenPass(queueJudgeGardenSpec(d, queueJudgeRunTaskPorts({ owner, repo, repoRoot, stateDir, root: config.root, log })), d);
+      // W1-T17743: the plan case's ops source: the pass ranks ops records too, each re-rank through the ops plan landing.
+      const judge = productionQueueJudgeGarden(d, { repoRoot, stateDir, stateRoot: config.root, log }, queueJudgeRunTaskPorts({ owner, repo, repoRoot, stateDir, root: config.root, log }));
+      const pass = gardenPass(judge.spec, d);
+      return withDue(async () => { await pass(); await judge.settled(); }, pass.due!);
     }
     // W1-T5454: the scout looks for work nobody asked for -- a recurring failure-shaped ledger step no task
     // or scorecard covers is filed through the machine-filing path, bounded by the queue and the day's merges.
@@ -29192,7 +29266,7 @@ async function deployRunCommand(rest: string[]): Promise<number> {
       servePort: resolveServePort([], effectiveConfig.serve?.port),
       uid,
       ledgerPath: ledgerPathFor(effectiveConfig),
-      readDrainRows: () => readProgressWatchdogDrainRows(join(effectiveConfig.root, "state")),
+      readDrainRows: () => readRecentFixRounds(join(effectiveConfig.root, "state"), systemClock.now()),
       selectedRegistryObservation: effectiveConfig.selectedRegistryMode?.mode === "shadow" ? {
         settings: effectiveConfig.selectedRegistryMode, input: { envPath: selectedInstanceRegistryEnvPath() },
         record: (step, fields) => appendLedger(ledgerPathFor(effectiveConfig), { run_id: "DEPLOY", task_id: "DEPLOY", step, ...fields }),
@@ -33089,7 +33163,8 @@ export function runFeedbackDocketRung(
     const window = feedbackDocketLookbackWindow(now);
     const ledgerLines = readDocketLedgerCorpus(ledgerPath, log);
     // W1-T11104: carry an explicit console correction through the rung instead of projecting only text.
-    const rejectedFeedback = listFeedback(root, { status: "rejected" }).map((e) => {
+    // W1-T18218: a closed reviewer follow-up is a machine's note, and a week's batch of them would outnumber the operator's own words.
+    const rejectedFeedback = listFeedback(root, { status: "rejected" }).filter((e) => feedbackClassOf(e.id) !== "review-follow-up").map((e) => {
       const correction = correctionEvidenceOf(e);
       return { id: e.id, ts: e.ts, raw: e.raw, ...(correction ? { correction } : {}) };
     });
@@ -34818,7 +34893,7 @@ export async function triageCommand(
     throw e;
   }
   try {
-    return await triageCommandLocked(rest, { ...opts, config: cfg });
+    return await (rest.length === 1 && rest[0] === FOLLOW_UP_BATCH_ID ? followUpBatchLocked : triageCommandLocked)(rest, { ...opts, config: cfg });
   } finally {
     lock.release();
   }
@@ -34996,6 +35071,91 @@ async function landTriageStatusOutcome(i: {
   }
   worktreeRemove(i.repoDir, i.worktreePath);
   return 0;
+}
+
+/**
+ * W1-T18218: `rmd triage review-follow-up-batch` — one worker reads every reviewer follow-up at `status: new`, closes the
+ * ones it gives a reason for and picks at most {@link TRIAGE_MAX_NEW_TASKS}, which then take the ordinary triage lane one
+ * by one under the same lock. The worker has no tool that writes, and a closure is queued, never committed here: the
+ * landing sweep lands the whole batch in one pull request. Each filing run is recorded as a fire, as any other triage is.
+ */
+async function followUpBatchLocked(_rest: string[], opts: NonNullable<Parameters<typeof triageCommand>[1]> & { config: Config }): Promise<number> {
+  const { config } = opts;
+  const { owner, repo } = resolveOwnerRepo();
+  const mountsTable = loadMounts(mountsPath(repoRoot));
+  const model = synthesisModel(mountsTable, "triage");
+  const effort = synthesisEffort(mountsTable, "triage");
+  const taskId = `TRIAGE-${FOLLOW_UP_BATCH_ID}`;
+  const runId = `TRIAGE-${FOLLOW_UP_BATCH_ID}-${nextLaneEpochMs()}`;
+  const log = (step: string, extra: Record<string, unknown> = {}) =>
+    appendLedger(ledgerPathFor(config), { run_id: runId, task_id: taskId, step, lane: "triage", ...extra });
+  const markerPath = autoTriageMarkerPath(config.root);
+  const repoDir = join(config.root, "repos", repo);
+  if (!existsSync(repoDir)) {
+    mkdirSync(dirname(repoDir), { recursive: true });
+    await ghTextAsync(["repo", "clone", `${owner}/${repo}`, repoDir], { timeout: 300_000 });
+  }
+  log("run.start", laneRunStartFields({ lane: "triage", repo, architect: model, worker: workerModel(config) }));
+  const reserver = triageClaimReserverAsyncFor(repoDir);
+  const claim = await claimTriageWithLogging(log, FOLLOW_UP_BATCH_ID, reserver);
+  if (!claim.proceed) return 2;
+  recordFollowUpBatch(markerPath, systemClock.date());
+  let worktreePath: string | undefined;
+  try {
+    ({ worktreePath } = await addLaneWorktree(repoDir, worktreesDir(config), runId, log));
+    const cwd = worktreePath;
+    const settingsFile = renderWorkerSettings({
+      templatePath: join(resolveInstallRoot(config), "settings", "worker.json"),
+      hooksDir: join(resolveInstallRoot(config), "hooks"),
+      outPath: join(config.root, "tmp", `triage-settings-${runId}.json`),
+    });
+    validateWorkerSettingsFile(settingsFile);
+    const waiting = listFeedback(cwd, { status: "new" }).filter((e) => feedbackClassOf(e.id) === "review-follow-up");
+    if (waiting.length === 0) return 0;
+    const worker = await (opts.spawn ?? ledgeredNonDispatchSpawn("triage"))({
+      cwd, permissionMode: "bypassPermissions", settingsFile, model, mountProvider: mountsTable.synthesis.triage.provider, effort,
+      maxTurns: mountsTable.synthesis.triage.maxTurns, maxBudgetUsd: DEFAULT_BUDGET_USD, config,
+      prompt: followUpBatchPrompt(waiting, TRIAGE_MAX_NEW_TASKS, runId), tools: [...FOLLOW_UP_BATCH_TOOLS], cashTools: FOLLOW_UP_BATCH_TOOLS,
+    });
+    if (worker.notStarted !== undefined) throw new WorkerNotStartedError(worker.notStarted);
+    log("triage.synthesized", { attempt: 1, session_id: worker.sessionId, cost_usd: worker.costUsd, subtype: worker.subtype, ...workerLedgerFields(worker) });
+    const sorted = sortFollowUps(waiting, workerTranscript(worker), TRIAGE_MAX_NEW_TASKS);
+    const splitInstall = planDestinationRepository(join(config.root, "state")).outcome !== "off";
+    for (const { entry, reason } of sorted.close) {
+      // W1-T17970: an entry still in the public repository of a split install gets no reason, which can name private records.
+      const named = !splitInstall || triageFeedbackHome(cwd, entry.id).destination !== undefined;
+      setFeedbackStatus(cwd, entry.id, "rejected", { ...(named ? { settledReason: reason } : {}),
+        land: { stateRoot: config.root, basis: feedbackRecordDigest(readFeedbackRecordText(cwd, entry.id)) } });
+    }
+    // Counted from the queue itself: the status write reports no failure, and a closure that was not saved stays new.
+    const queued = new Set(queuedFeedbackLandings(config.root));
+    const closed = sorted.close.filter(({ entry }) => queued.has(feedbackEntryRepoPath(entry.id))).length;
+    // Written before the filing runs: each of those waits for its own checks, and the closures are already saved.
+    log("triage.follow_up_batch", { read: waiting.length, closed, filed: sorted.file.length, kept: waiting.length - closed - sorted.file.length,
+      unruled: sorted.unruled, picked: sorted.file.map((e) => e.id) });
+    for (const { id } of sorted.file) {
+      recordAutoTriageFire(markerPath, systemClock.date(), 24 * 60 * 60 * 1000);
+      try {
+        await triageCommandLocked([id], opts);
+      } catch (error) {
+        // The lane ledgered its own `triage.error`. This note stays new for the next batch, and the other picks still run.
+        // On one line, so an error text that holds a line break can't pass for a log line of its own.
+        const failure = `follow-up batch ${runId} could not file feedback#${id}: ${String((error as Error)?.message ?? error)}`.replace(/\n|\r/g, "");
+        console.error(`\n### [triage] ${failure}`);
+      }
+    }
+    return 0;
+  } catch (error) {
+    recordFollowUpBatch(markerPath, undefined);
+    log("triage.error", { error: String((error as Error)?.message ?? error) });
+    throw error;
+  } finally {
+    if (worktreePath !== undefined) {
+      removeRunLock(worktreePath);
+      worktreeRemove(repoDir, worktreePath);
+    }
+    if (claim.anchor !== undefined) await releaseTriageClaimWithLogging(log, FOLLOW_UP_BATCH_ID, reserver, claim.anchor);
+  }
 }
 
 async function triageCommandLocked(
@@ -36281,6 +36441,9 @@ export async function planCommand(
     // propose
     log("plan.verdict", { action: "propose", detail: decision.detail, files: decision.files });
     say(formatPlanVerdictLine(mode, decision));
+    // W1-T18324: which task answers which operator note, so the note can show its task.
+    const noteTasks = tasksAnsweringNotes(worktreePath, decision.files, brief, reservedIds);
+    if (noteTasks) log("plan.note_tasks", { tasks: noteTasks });
     const commitMessage = planCommitMessage({ decision, mode, brief });
     // W1-T12213: a changed file is committed in the repository that holds it, so a proposal can open one pull
     // request in each repository. With no host file there is one side: today's lane in the public repository.
@@ -38982,8 +39145,11 @@ export async function approveCommand(
     github?: GitHub;
     /** W1-T14312: how an undrafted operator-only proposal is drafted when the operator approves it (default: the real batch). */
     draftBatch?: typeof draftProposalBatch;
+    /** W1-T18376: proof answers shared by the runs of one `--each`, so a group tried again doesn't run its proofs again. */
+    proofAnswers?: ProofAnswers;
   } = {},
 ): Promise<number> {
+  if (rest.includes("--each")) return approveEachCommand(rest.filter((token) => token !== "--each"), deps);
   const proposalId = rest[0];
   if (rest.some(id => id.startsWith("improvement:")) && (rest.length !== 1 || deps.reviewedImprovement === undefined)) {
     console.error("rmd approve: review and file this improvement's exact completed draft through its saved conversation");
@@ -39316,7 +39482,7 @@ export async function approveCommand(
   // W1-T5348: the committed shards and the title are preflighted before the push. The body is authored later by
   // buildPlanPrBody, which already refuses a proof that does not discriminate, so it is not re-checked here.
   const preflightApprovePush = (path: string, branch: string, id: string): void =>
-    refuseRedPlanPr(approvePlanPrPreflight({ cwd: path, title: approvePrTitle(id), body: "", ...(filing.destination ? { codeRoot: repoRoot } : {}) }, { log }),
+    refuseRedPlanPr(approvePlanPrPreflight({ cwd: path, title: approvePrTitle(id), body: "", ...(filing.destination ? { codeRoot: repoRoot } : {}) }, { log, proofAnswers: deps.proofAnswers }),
       { lane: "approve", branch, log });
   const branchFiledTaskIds = (path: string): string[] =>
     execFileSync("git", ["-C", path, "diff", "origin/main...HEAD", "--", "plan/tasks.yaml", "plan/tasks.d"], { encoding: "utf8" })
@@ -39778,6 +39944,34 @@ function mintFromPublicMain<T>(
   }
 }
 
+/** W1-T18376: `rmd approve --each <id> …`, the fleet lane's form. {@link approveEach} decides; this runs one approve per group. */
+async function approveEachCommand(ids: string[], deps: NonNullable<Parameters<typeof approveCommand>[1]>): Promise<number> {
+  if (ids.length === 0 || ids.some((id) => id.startsWith("--") || namesATask(id))) {
+    console.error("rmd approve --each: name the proposals to file, with no other flag and no task id");
+    return 2;
+  }
+  const ledgerPath = ledgerPathFor(deps.config ?? loadConfig());
+  const startedAt = (deps.clock ?? systemClock).iso();
+  const shared = { ...deps, proofAnswers: new Map() satisfies ProofAnswers };
+  return approveEach(ids, {
+    approve: async (group) => {
+      const progress = { pushed: false };
+      try {
+        const code = group.length === 1 ? await approveCommand([...group], shared) : await approveBatchCommand([...group], { ...shared, progress });
+        return { code, pushed: progress.pushed };
+      } catch (error) {
+        // deliberate: the failed run already recorded its own error; the group is tried again in smaller parts.
+        console.error(`rmd approve --each: ${JSON.stringify(String((error as Error)?.message ?? error))}`);
+        return { code: 1, pushed: progress.pushed };
+      }
+    },
+    settled: (group) => new Set(readLedgerLines(ledgerPath).flatMap((row) =>
+      (row.step === "ratify.approved" || row.step === "ratify.approve_refused") && typeof row.ts === "string" && row.ts >= startedAt &&
+        typeof row.task_id === "string" && group.includes(row.task_id) ? [row.task_id] : [])),
+    note: (step, extra) => appendLedger(ledgerPath, { run_id: `APPROVE-EACH-${startedAt}`, task_id: "BATCH", step, lane: "approve", ...extra }),
+  });
+}
+
 /**
  * `rmd approve <P##> <P##> ...` (N >= 2) — the EXPLICIT-BATCH counterpart of {@link approveCommand} (W1-T2471): ships every READY member of a batch of
  * NAMED proposals into ONE branch, ONE commit, ONE folded MASTER-PLAN.md block and ONE plan PR, instead of one full PR lifecycle (+ one advisory reviewer
@@ -39790,7 +39984,7 @@ function mintFromPublicMain<T>(
  */
 async function approveBatchCommand(
   rest: string[],
-  deps: { config?: Config; gateway?: RatifyGateway; batchGateway?: RatifyBatchGateway } = {},
+  deps: { config?: Config; gateway?: RatifyGateway; batchGateway?: RatifyBatchGateway; progress?: { pushed: boolean }; proofAnswers?: ProofAnswers } = {},
 ): Promise<number> {
   const proposalIds = rest;
   const config = deps.config ?? loadConfig();
@@ -39945,7 +40139,11 @@ async function approveBatchCommand(
       execFileSync("git", ["-C", batchWorktree, "add", "--", ...allWrittenPaths], { stdio: "inherit" });
       const message = approveBatchCommitMessage(payloads);
       execFileSync("git", ["-C", worktreePath, "commit", "-m", message], { stdio: "inherit" });
+      // W1-T18376: the checks the single form runs before its push. One red member would hold every other on a red PR.
+      refuseRedPlanPr(approvePlanPrPreflight({ cwd: batchWorktree, title: message.split("\n")[0]!, body: "", ...(filing.destination ? { codeRoot: repoRoot } : {}) }, { log, proofAnswers: deps.proofAnswers }),
+        { lane: "approve-batch", branch, log });
       batchPushed = "unknown"; // W1-T9488: a push that throws leaves the branch's ids unknowable
+      if (deps.progress) deps.progress.pushed = true;
       gitPushRunBranch(worktreePath);
       batchPushed = pushedBranchIds(worktreePath, log);
       return branch;
@@ -42670,6 +42868,7 @@ export function progressWatchdogCommand(
   const read = readLedgerUnionRecordsSync(stateDir, {
     since: new Date(nowMs - 24 * 3_600_000).toISOString(),
     step: PROGRESS_WATCHDOG_READ_STEPS,
+    pattern: ledgerStepPattern(PROGRESS_WATCHDOG_READ_STEPS), // W1-T18334: a line of another step is not parsed
   });
   const count = openPrCountReadingFromRows(read.rows);
   const liveRecyclePausePid = readLiveRecyclePausePid(stateDir, run);
@@ -42680,12 +42879,20 @@ export function progressWatchdogCommand(
     : undefined;
   if (rest.includes("--json")) {
     // W1-T14920: each rotation's drain rows are parsed once and remembered beside the ledger.
-    const drainRows = readProgressWatchdogDrainRows(stateDir);
+    // W1-T18334: fix rounds come from the last days, and only for a fix round in flight. This read goes first: the archive
+    // read then stops at its deadline, whatever came before it.
+    const fixRounds = readDrainWaitLanes(stateDir, "", () => nowMs).some(fixRoundClaimLane)
+      ? readFixRoundDurationsMs(readRecentFixRounds(stateDir, nowMs)) : [];
+    // W1-T18334: the launcher ends this verb at 120 s, so a pass with archives still unread gives the verdict without
+    // a drain wait, and the recycle script falls back to its own.
+    const { rows: drainRows, unreadArchives } = readProgressWatchdogDrain(stateDir,
+      { nowMs: () => process.uptime() * 1000, stopAtMs: DRAIN_READ_STOP_AFTER_MS });
     const text = drainRows.map(row => JSON.stringify(row)).join("\n");
     const drainWait = deriveDrainWait(readImplementDurationsMs(text), readDrainWaitLanes(stateDir, text, () => nowMs),
-      undefined, readFixRoundDurationsMs(drainRows));
+      undefined, fixRounds);
     console.log(JSON.stringify({ stateDir, rowsRead: read.rows.length, ...verdict, bundle,
-      drainWaitS: drainWait.waitS, drainWaitSource: drainWait.source }));
+      ...(unreadArchives > 0 ? { drainWaitSource: "archives_unread", drainArchivesUnread: unreadArchives }
+        : { drainWaitS: drainWait.waitS, drainWaitSource: drainWait.source }) }));
   }
   else {
     console.log(renderProgressWatchdogVerdict(verdict));
@@ -43781,9 +43988,9 @@ const COMMANDS: readonly CommandSpec[] = [
   },
   {
     name: "approve",
-    syntax: "rmd approve <P##> [<P##> ...]",
+    syntax: "rmd approve [--each] <P##> [<P##> ...]",
     summary: "Ratify one or more READY proposals through the gate into a plan PR.",
-    detail: "one bit ratifies through the gate (MASTER-PLAN P25(ii), W1-T111): re-classifies each named <P##> live against the SAME facts `rmd inbox` would show; valid ONLY for a currently-READY proposal, refused (naming the state) with zero git/gh side effects otherwise; on READY, ships the cached draft's fragment + stamp VERBATIM into a plan PR (one branch, one PR) that rides the full gate (ci-gate + remudero-review) before auto-merge is armed — nothing auto-files without the bit; ledgers exactly one ratify.approved/ratify.approve_refused line per named proposal. NAMING TWO OR MORE ids (W1-T2471) batches them into ONE branch/commit/MASTER-PLAN block/PR instead of one PR lifecycle each — an unready member is SKIPPED (its own reason ledgered) without blocking or aborting the rest; this is an EXPLICIT set only, never an implicit approve-everything-ready",
+    detail: "one bit ratifies through the gate (MASTER-PLAN P25(ii), W1-T111): re-classifies each named <P##> live against the SAME facts `rmd inbox` would show; valid ONLY for a currently-READY proposal, refused (naming the state) with zero git/gh side effects otherwise; on READY, ships the cached draft's fragment + stamp VERBATIM into a plan PR (one branch, one PR) that rides the full gate (ci-gate + remudero-review) before auto-merge is armed — nothing auto-files without the bit; ledgers exactly one ratify.approved/ratify.approve_refused line per named proposal. NAMING TWO OR MORE ids (W1-T2471) batches them into ONE branch/commit/MASTER-PLAN block/PR instead of one PR lifecycle each — an unready member is SKIPPED (its own reason ledgered) without blocking or aborting the rest; this is an EXPLICIT set only, never an implicit approve-everything-ready. `--each` (W1-T18376, the fleet lane's form) settles every named id on its own: a run that fails before its push is tried again in halves, so one draft that can't be filed never holds the others",
   },
   {
     name: "decline",
@@ -43933,7 +44140,7 @@ import { type RunChildMode } from "./lib/policy.js";
 import {
   escalateRunChildContract, type RunChildContractEscalation, type RunChildModeDecision, type RunChildModeEvidence,
 } from "./lib/run-child-mode.js";
-import type { RunChildSpecOptions } from "./lib/run-child-contract.js";
+import { isModuleLoadError, type RunChildSpecOptions } from "./lib/run-child-contract.js";
 import { formatTail } from "./lib/proofExecutor.js";
 import { type BoardReviewItemsIo, type ClassifiedOpenPrView, type EscalationIntake, MAX_RETAINED_REMEDY_LINES, type PlanFilingClassificationEvent, type PlanFilingClassificationSource, RETAINED_REMEDY_HEADER, REVIEW_CTX, type RollupCheck, type StrikeRegime, type TickReadOptions, attachPostedGateIds, buildCreditCandidates, buildEscalationReconcileCandidates, buildEscalationReconcileCandidatesAsync, buildOpenPrViewsAsync, createTickReadProducer, creditIsReconcilable, defaultBoardReviewItems, fetchCiFailures, fetchCiFailuresAsync, mergeLogEvidenceByRoot, openPrViewSteps, openPrsWithPostedIdsSteps, readQuestionsNdjson, remedyGeneratorNamedInLog, syncBoardReviewOpenPrs } from "./lib/tick-read-worker.js";
 export { hashInstallInputs, installHashMarkerPath };
@@ -44819,6 +45026,8 @@ async function main(
   const [cmd, ...rest] = stripRepoRootFlag(process.argv.slice(2));
   if (cmd === "serve") markLedgerProcessActor("service");
   else if (cmd === "deploy-run") markLedgerProcessActor("host_automation");
+  // Only a fleet process passes this flag, and that process can exit before the review does.
+  else if (cmd === "review" && rest.includes(REVIEW_EXIT_CAUSE_FLAG)) outliveReader(process.stderr);
   else if (cmd === "daemon") {
     markDaemonProcessActor();
     // W1-T17385: an exception nothing catches ends the daemon with exit code 1; this leaves its row first. The listener
