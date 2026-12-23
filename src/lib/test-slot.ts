@@ -28,7 +28,7 @@ import { availableParallelism, hostname, loadavg, tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleepAsync } from "node:timers/promises";
 
-import { systemClock, type Clock } from "./clock.js";
+import { fixedClock, systemClock, type Clock } from "./clock.js";
 import { configPath, loadConfig } from "./config.js";
 import { appendLedger } from "./ledger.js";
 import { ledgerPathFor } from "./ledger-path.js";
@@ -287,6 +287,12 @@ export function givenUpCores(from: HostCpuTimes | undefined, to: HostCpuTimes | 
 export const PROOF_CPU_ADMISSION_WAIT_STEP = "proof.cpu_admission_wait";
 /** How often a waiting proof re-reads CPU pressure; PSI's avg10 moves within seconds. */
 export const PROOF_CPU_ADMISSION_POLL_MS = 1_000;
+/** W1-T18129: the step a CPU wait writes when it starts and while it lasts, with its place in line and who is ahead. */
+export const PROOF_CPU_WAITING_STEP = "proof.cpu_admission_waiting";
+/** How often a wait that lasts writes {@link PROOF_CPU_WAITING_STEP} again. */
+const PROOF_CPU_WAITING_ROW_MS = 5 * 60_000;
+/** A waiter beats its ticket this often; one silent for {@link TEST_SLOT_SILENT_BEATS} of these is passed over. */
+const PROOF_CPU_LINE_BEAT_MS = 5_000;
 
 /** One reading a proof child's CPU admission rests on (W1-T15002). */
 export interface ProofCpuReading {
@@ -314,10 +320,22 @@ export interface ProofCpuAdmissionPorts {
   pidNs?: string;
   isPidAlive?: (pid: number) => boolean;
   log?: (step: string, fields: Record<string, unknown>) => void;
+  /** Ends the wait when its review or fix round is stopped (W1-T18129). */
+  signal?: AbortSignal;
+  /** When this caller's turn counts from: the time its review was admitted. Default: when it first asks. */
+  turnAtMs?: number;
 }
 
 /** A held CPU admission; `release` removes its lease and is safe to call twice. */
 export interface ProofCpuAdmission { release(): void }
+
+/** W1-T18129: one proof's place in the host-wide line for CPU. */
+export interface ProofCpuLine {
+  /** A CPU place for this proof, or undefined while it waits. A caller that waits keeps its turn. */
+  tryTake(): ProofCpuAdmission | undefined;
+  /** Stop waiting, so nobody waits behind this proof. Asking again takes the same turn back. */
+  leave(): void;
+}
 
 function proofCpuLeaseDir(ports: ProofCpuAdmissionPorts): string {
   return ports.dir ?? join(resolveTestSlotDir().dir, "proof-cpu");
@@ -377,36 +395,107 @@ function holdProofCpuLease(ports: ProofCpuAdmissionPorts): ProofCpuAdmission {
 }
 
 /**
- * W1-T15002 — a proof sandbox or test child waits while host CPU pressure leaves no unstalled core across every proof
- * child in flight host-wide, and starts on the first reading that shows one free. Unreadable PSI admits at once.
+ * W1-T18129 — THE WAIT FOR CPU IS A LINE, IN ORDER OF TURN, HOST-WIDE. OBSERVED 2026-12-23: seven reviews in five
+ * containers sat in their proofs for 25 to 57 minutes with no row. Every waiter looked once a second and whoever looked first
+ * after a place opened took it, so under steady work one proof could wait for ever.
+ *
+ * Each waiter now holds a ticket beside the leases, and starts once the free places outnumber the waiters ahead of it.
+ * The oldest review goes first: every proof of a review counts from the time the review was admitted, so a review with
+ * ten proofs does not start again at the end of the line ten times. There is no wait limit: a proof that gave up would
+ * lose its turn and could repeat that for ever, while in a line that moves its turn comes.
+ *
+ * Nobody blocks the line by ending: a ticket that has not beaten for three beats is passed over, whatever container or pid
+ * wrote it. A waiter that was only slow beats again and is back at its own place. A line that cannot be read orders nobody.
+ * What admits a proof, {@link readProofCpuAdmission}, is unchanged, and so is an unreadable PSI: it admits at once.
  */
-export async function acquireProofCpuAdmission(ports: ProofCpuAdmissionPorts = {}): Promise<ProofCpuAdmission> {
-  const clock = ports.clock ?? systemClock;
-  const startedMs = clock.now();
+export function proofCpuLine(ports: ProofCpuAdmissionPorts = {}): ProofCpuLine {
+  const clock = ports.clock ?? systemClock, pid = ports.pid ?? process.pid, dir = proofCpuLeaseDir(ports);
   const readTimes = ports.readCpuTimes ?? (ports.readPressure === undefined ? readHostCpuTimes : () => undefined);
+  const judge: TicketJudge = { now: () => clock.now(), hostname, bootId: () => readBootId(), pidNamespace: () => ports.pidNs ?? readPidNamespace(),
+    isPidAlive: ports.isPidAlive ?? defaultIsPidAlive, silentBeats: TEST_SLOT_SILENT_BEATS };
   const times: HostCpuTimes[] = [];
+  let firstAskedMs: number | undefined, ticket: OwnTicket | undefined, beatMs = 0, rowMs: number | undefined, lineError: string | undefined;
   const sampleTimes = (): void => {
     const now = readTimes(clock.now());
     if (now === undefined) return;
     times.push(now);
     while (times.length > 2 && now.atMs - times[1]!.atMs >= HOST_CPU_WINDOW_MS) times.shift();
   };
-  let reading = readProofCpuAdmission(ports);
-  let waited = false;
-  while (!reading.admit) {
-    if (!waited) sampleTimes();
-    waited = true;
-    await (ports.sleep ?? sleepAsync)(ports.pollMs ?? PROOF_CPU_ADMISSION_POLL_MS);
-    sampleTimes();
-    reading = readProofCpuAdmission(ports, (cores) => givenUpCores(times[0], times.at(-1), cores));
-  }
-  if (reading.sample === undefined) return { release() {} };
-  if (waited) {
-    ports.log?.(PROOF_CPU_ADMISSION_WAIT_STEP, { cpu_stall_percent: reading.sample.cpuStallPercent, cores: reading.sample.cores,
-      width: reading.width, in_flight: reading.inFlight, wait_ms: clock.now() - startedMs,
-      ...(reading.givenUp !== undefined ? { given_up_cores: Math.round(reading.givenUp * 100) / 100 } : {}) });
-  }
-  return holdProofCpuLease(ports);
+  /** Runs one step on the line's files; a failure is named on the next row and leaves this proof unordered, as before. */
+  const onLine = <T>(step: () => T, unread: T): T => {
+    try { return step(); }
+    catch (error) { lineError = String(error); return unread; }
+  };
+  const turnMs = (t: TestSlotTicket): number => Date.parse(t.turnAt ?? t.arrivedAt);
+  const waitersAhead = (): TestSlotTicket[] => onLine(() => {
+    const nowMs = clock.now();
+    if (ticket !== undefined && nowMs - beatMs >= PROOF_CPU_LINE_BEAT_MS) { ticket.beat(clock.iso()); beatMs = nowMs; }
+    // The beat decides for a waiter of this container too: a live process whose loop stands still takes no place.
+    const line = readTestSlotQueue(dir, judge, () => {}, ticket?.name).filter(t => t.name === ticket?.name ||
+      nowMs - Date.parse(t.ticket.heartbeatAt) <= TEST_SLOT_SILENT_BEATS * t.ticket.heartbeatIntervalMs);
+    line.sort((a, b) => turnMs(a.ticket) - turnMs(b.ticket) || (a.name < b.name ? -1 : 1));
+    const own = line.findIndex(t => t.name === ticket?.name);
+    // Not in line yet: whoever waits there goes first, except a waiter whose turn comes after this one's.
+    return (own === -1 ? line.filter(t => turnMs(t.ticket) <= Math.min(ports.turnAtMs ?? Infinity, firstAskedMs!)) : line.slice(0, own)).map(t => t.ticket);
+  }, []);
+  const join = (): void => onLine(() => {
+    const at = clock.iso();
+    ticket = takeTestSlotTicket(dir, { pid, host: hostname(), bootId: readBootId(), pidNs: judge.pidNamespace(), label: "proof-cpu",
+      arrivedAt: fixedClock(firstAskedMs!).iso(), heartbeatAt: at, heartbeatIntervalMs: PROOF_CPU_LINE_BEAT_MS,
+      ...(ports.turnAtMs === undefined ? {} : { turnAt: fixedClock(Math.min(ports.turnAtMs, firstAskedMs!)).iso() }) });
+    beatMs = clock.now();
+  }, undefined);
+  const leave = (): void => {
+    const own = ticket;
+    ticket = undefined;
+    times.length = 0;
+    onLine(() => own?.drop(), undefined);
+  };
+  return {
+    leave,
+    tryTake() {
+      firstAskedMs ??= clock.now();
+      if (times.length > 0) sampleTimes();
+      const reading = readProofCpuAdmission(ports, times.length < 2 ? undefined : (cores) => givenUpCores(times[0], times.at(-1), cores));
+      const ahead = reading.sample?.cpuStallPercent === undefined ? [] : waitersAhead();
+      const nowMs = clock.now(), readings = { cpu_stall_percent: reading.sample?.cpuStallPercent, cores: reading.sample?.cores,
+        width: reading.width, in_flight: reading.inFlight, wait_ms: nowMs - firstAskedMs,
+        ...(reading.givenUp !== undefined ? { given_up_cores: Math.round(reading.givenUp * 100) / 100 } : {}) };
+      if (reading.sample?.cpuStallPercent === undefined) { leave(); return { release() {} }; }
+      if (reading.width > reading.inFlight + ahead.length) {
+        if (rowMs !== undefined) ports.log?.(PROOF_CPU_ADMISSION_WAIT_STEP, readings);
+        // The lease first, then the ticket: a waiter behind may count this proof twice for a moment, never zero times.
+        const held = holdProofCpuLease(ports);
+        leave();
+        return held;
+      }
+      if (times.length === 0) sampleTimes();
+      if (ticket === undefined) join();
+      if (rowMs === undefined || nowMs - rowMs >= PROOF_CPU_WAITING_ROW_MS) {
+        rowMs = nowMs;
+        ports.log?.(PROOF_CPU_WAITING_STEP, { ...readings, position: ahead.length + 1,
+          ahead: ahead.slice(0, 5).map(t => ({ host: t.host, pid: t.pid, turn_at: t.turnAt ?? t.arrivedAt })),
+          ...(lineError === undefined ? {} : { line_error: lineError }) });
+      }
+      return undefined;
+    },
+  };
+}
+
+/**
+ * W1-T15002 — a proof sandbox or test child waits while host CPU pressure leaves no unstalled core across every proof
+ * child in flight host-wide, and starts on the first reading that shows one free at its turn ({@link proofCpuLine}).
+ */
+export async function acquireProofCpuAdmission(ports: ProofCpuAdmissionPorts = {}): Promise<ProofCpuAdmission> {
+  const line = proofCpuLine(ports);
+  try {
+    for (;;) {
+      ports.signal?.throwIfAborted();
+      const admission = line.tryTake();
+      if (admission !== undefined) return admission;
+      await (ports.sleep ?? sleepAsync)(ports.pollMs ?? PROOF_CPU_ADMISSION_POLL_MS);
+    }
+  } finally { line.leave(); }
 }
 
 /** An UNSLOTTED caller's share divisor: `RMD_TEST_SLOTS`, else one per four cores, at least one. The slot pool itself
@@ -2049,6 +2138,9 @@ export interface TestSlotOptions {
   costMs?: number;
   /** The human line a queued waiter prints when where it stands changes; default stderr unless `log` is injected. */
   say?: (line: string) => void;
+  /** W1-T18129: this run also needs a place in the CPU line. It takes both at once: it waits for CPU with no slot in hand,
+   *  and for a slot with no CPU place in hand. The lease then carries the place, which its caller releases. */
+  proofCpu?: ProofCpuLine;
   /** Which priority binaries exist, for the caller's {@link lowPriorityCommand}. */
   binaryExists?: BinaryProbe;
   /** This run's expected peak (bytes). Set, a slot opens to it only while the memory headroom holds it plus every
@@ -2110,6 +2202,8 @@ export interface TestSlotLease {
   /** W1-T18021: whether a review proof waits for a slot now, so a long background run can give this one back between two
    *  pieces of its work. Absent when no slot is held; false when this lease's line cannot be read. */
   reviewWaits?(): boolean;
+  /** W1-T18129: the CPU place taken with the slot, when the run asked for one. `release` below leaves it held. */
+  proofCpu?: ProofCpuAdmission;
   refresh(): void;
   release(): void;
 }
@@ -2277,7 +2371,8 @@ export function acquireTestSlot(label: string, opts: TestSlotOptions = {}): Test
   return next.value;
 }
 
-export async function acquireTestSlotAsync(label: string, opts: Omit<TestSlotOptions, "sleep"> = {}): Promise<TestSlotLease> {
+/** `signal` ends the wait and leaves the line when the work that waits is stopped (W1-T18129). */
+export async function acquireTestSlotAsync(label: string, opts: Omit<TestSlotOptions, "sleep"> & { signal?: AbortSignal } = {}): Promise<TestSlotLease> {
   const darwin = darwinHeadroom(opts);
   // The event loop keeps turning: the report is awaited before each poll, never spawned synchronously inside one.
   const refresh = async (): Promise<void> => {
@@ -2290,6 +2385,10 @@ export async function acquireTestSlotAsync(label: string, opts: Omit<TestSlotOpt
   let next = acquisition.next();
   while (!next.done) {
     await sleepAsync(next.value);
+    if (opts.signal?.aborted) {
+      acquisition.return(undefined as never); // Runs the acquisition's own cleanup: its tickets go before the throw.
+      opts.signal.throwIfAborted();
+    }
     await refresh();
     next = acquisition.next();
   }
@@ -2692,6 +2791,9 @@ function* testSlotPolls(label: string, opts: TestSlotOptions, maximum: number,
   // W1-T9950: a ticket per waiter, so admission follows one shared order rather than whose poll lands first; W1-T11915
   // makes that order cheapest first, aged by wait. An explicit protected parent gets no new entry.
   const queueEnabled = !parentPolicy && (opts.queue ?? (opts.ticket !== undefined || (opts.dir === undefined && scope !== "test-process")));
+  /** The CPU place taken for the slot this poll is about to take, until a lease carries it. */
+  let cpuPlace: ProofCpuAdmission | undefined;
+  const giveCpuPlaceBack = (): void => { cpuPlace?.release(); cpuPlace = undefined; };
   let queueing = queueEnabled, ticket: OwnTicket | undefined = queueEnabled ? opts.ticket : undefined, lastQueued = "";
   const say = opts.say ?? (opts.log ? undefined : (line: string) => void process.stderr.write(`${line}\n`));
   const judge: TicketJudge = { now: () => clock.now(), hostname: host, bootId, pidNamespace, isPidAlive, silentBeats: TEST_SLOT_SILENT_BEATS };
@@ -2798,10 +2900,15 @@ function* testSlotPolls(label: string, opts: TestSlotOptions, maximum: number,
   } finally {
     // Acquired, past the bound, unavailable or abandoned: the ticket never outlives this acquisition.
     dropTicket();
+    giveCpuPlaceBack();
+    opts.proofCpu?.leave();
   }
   function* waitForSlot(): Generator<number, TestSlotLease> {
+    /** Time spent waiting for CPU while a slot stood open: the slot's wait bound does not run meanwhile. */
+    let cpuWaitedMs = 0;
     for (;;) {
       poll += 1;
+      let cpuAsked = false, cpuShut = false;
       // W1-T9950: only the queue's head — or a waiter with fewer live tickets ahead than open slots — touches a slot.
       // W1-T11915: "ahead" is the admission order (cheapest first, aged by wait); the open-slot rule is unchanged.
       const ahead = queueAhead();
@@ -2836,7 +2943,7 @@ function* testSlotPolls(label: string, opts: TestSlotOptions, maximum: number,
           if ((error as NodeJS.ErrnoException).code !== "ENOENT") log(JSON.stringify({ step: "test_slot.owner_recovery_refused", slot: i, error: String(error) }));
         }
       }
-      for (let i = 1; i <= slots; i += 1) {
+      for (let i = 1; i <= slots && !cpuShut; i += 1) {
         const path = join(dir, `slot-${i}.json`);
         for (let attempt = 0; attempt < 2; attempt += 1) {
           const mutation = takeMutation(path);
@@ -2853,6 +2960,12 @@ function* testSlotPolls(label: string, opts: TestSlotOptions, maximum: number,
           if (short !== undefined) {
             if (!holders.includes(short)) holders.push(short);
             break;
+          }
+          // Only an open slot asks for CPU: a proof that waits for a held slot would keep a CPU place from everyone else.
+          if (opts.proofCpu && cpuPlace === undefined && !existsSync(path)) {
+            cpuAsked = true;
+            cpuPlace = opts.proofCpu.tryTake();
+            if (cpuPlace === undefined) { cpuShut = true; holders.push(`slot ${i} is open; waiting in line for CPU`); break; }
           }
           let openedFd: number | undefined;
           let removeCapacity: (() => void) | undefined;
@@ -2902,8 +3015,10 @@ function* testSlotPolls(label: string, opts: TestSlotOptions, maximum: number,
               return holder?.ownerNonce === ownerNonce && holder.pid === (opts.pid ?? process.pid) && sameHost(holder.host, host());
             };
             const parentClaim = JSON.stringify({ path, pid: process.pid, nonce: ownerNonce, start: processStart, concurrency });
+            const proofCpu = cpuPlace;
+            cpuPlace = undefined;
             return admittedLease = {
-              outcome: "acquired", executionAllowed: true, concurrency, waitedMs,
+              outcome: "acquired", executionAllowed: true, concurrency, waitedMs, ...(proofCpu ? { proofCpu } : {}),
               ...((opts.pid ?? process.pid) === process.pid && sameHost(host(), hostname()) && processStart ? {
                 childEnvironment: { [TEST_SLOT_PARENT_ENV]: parentClaim,
                   [TEST_SLOT_DIR_ENV]: dir, NODE_COMPILE_CACHE: join(dir, "node-compile-cache") },
@@ -3170,8 +3285,11 @@ function* testSlotPolls(label: string, opts: TestSlotOptions, maximum: number,
       }
       }
       joinQueue();
-      const waitedMs = clock.now() - startedAt;
-      if (waitedMs >= waitBoundMs) {
+      // A peer took the slot between the look and the take, or this poll reached no open slot: hold no CPU turn meanwhile.
+      giveCpuPlaceBack();
+      if (!cpuAsked) opts.proofCpu?.leave();
+      const waitedMs = clock.now() - startedAt, boundMs = waitBoundMs + cpuWaitedMs;
+      if (waitedMs >= boundMs && !cpuShut) {
         log(JSON.stringify({ step: "test_slot.wait_bound_exceeded", label, waitedMs, holders }));
         return unslotted("wait_bound_exceeded", 1,
           `test slot WAIT BOUND EXCEEDED after ${Math.round(waitedMs / 1000)}s (${holders.join("; ")}); ran UNSLOTTED at --test-concurrency=1`);
@@ -3183,7 +3301,11 @@ function* testSlotPolls(label: string, opts: TestSlotOptions, maximum: number,
         log(JSON.stringify({ step: "test_slot.waiting", label, dir, holders, ...report?.fields }));
       } else if (report) log(JSON.stringify({ step: "test_slot.queued", label, ...report.fields }));
       if (report) say?.(report.message);
-      yield Math.min(pollMs, Math.max(0, waitBoundMs - waitedMs));
+      if (cpuShut) {
+        const from = clock.now();
+        yield Math.min(pollMs, PROOF_CPU_ADMISSION_POLL_MS);
+        cpuWaitedMs += clock.now() - from;
+      } else yield Math.min(pollMs, Math.max(0, boundMs - waitedMs));
     }
   }
 }
