@@ -5,8 +5,9 @@
  * Public remudero-review evidence carries no reasons ("detailed evidence retained on host"), so every build thread
  * had to wait on a host session to read `review.posted` rows by hand. This mirror renders each new `review.posted`
  * row into `review-reasons/pr-<n>/<head>.md` holding ONLY the pull request, head, round, reviewer code sha, provider
- * and model, verdict state, what failed the review as a whole and, per criterion, its claim, met, proof_exec and the
- * reviewer's verbatim reason, and commits every pending file in one commit to that one branch.
+ * and model, verdict state, what failed the review as a whole, how many findings its full review holds and where, and,
+ * per criterion, its claim, met, proof_exec and the reviewer's verbatim reason, and commits every pending file in one
+ * commit to that one branch.
  *
  * INVARIANT mirror-changes-nothing: the mirror never posts a status, comment or pull request, never writes any ref but
  * `refs/heads/review-reasons`, refuses a destination GitHub does not report private (checked before every push), and
@@ -17,6 +18,7 @@ import { rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Clock } from "./clock.js";
+import { reviewFindingsRelPath } from "./feedback-landing.js";
 import { createIncrementalLedgerUnion } from "./ledger-union.js";
 import { planDestinationRepository } from "./plan-destination.js";
 
@@ -59,6 +61,9 @@ export interface MirroredReview {
   /** W1-T18044: what failed the review as a whole. A finding outside the criteria (a weakened test limit, a task id
    *  collision) leaves every criterion met, so without this the record names no reason. Absent on a pass. */
   failure?: { kind: string; reason: string };
+  /** W1-T18044: how many findings the full review holds, and its page in this repository. Only a failed review of a task
+   *  filed there has a page (`review_record_path` marks one). */
+  findings?: { count: number; path: string };
   criteria: MirroredCriterion[];
 }
 
@@ -82,6 +87,12 @@ function criteriaOf(verdict: unknown): MirroredCriterion[] {
     return typeof claim === "string" && typeof met === "boolean"
       ? [{ claim, met, proof_exec: typeof proofExec === "string" ? proofExec : "", reason: typeof reason === "string" ? reason : "" }] : [];
   });
+}
+
+function findingsOf(row: Row): Pick<MirroredReview, "findings"> {
+  const { finding_verified_count: verified, finding_unverified_count: unverified } = row;
+  if (row.state !== "failure" || typeof row.review_record_path !== "string" || typeof verified !== "number" || typeof unverified !== "number") return {};
+  return { findings: { count: verified + unverified, path: reviewFindingsRelPath(prNumberOf(String(row.pr_url))!, String(row.head_sha)) } };
 }
 
 /**
@@ -111,6 +122,7 @@ export function mirroredReviewsOf(rows: readonly Row[]): MirroredReview[] {
       state: typeof row.state === "string" ? row.state : "unknown",
       ...(typeof row.failure_reason === "string" ? { failure: { kind: typeof row.failure_class === "string" ? row.failure_class : "unrecorded",
         reason: row.failure_reason } } : {}),
+      ...findingsOf(row),
       criteria: criteriaOf(row.decision_verdict),
     });
   }
@@ -139,6 +151,7 @@ export function renderHeadRecord(reviews: readonly MirroredReview[]): string {
     lines.push("", `## Round ${r.round}`, "", `- Reviewer code: ${r.reviewerCodeSha ?? "unrecorded"}`,
       `- Reviewer: ${r.provider ?? "unrecorded"} ${r.model ?? "unrecorded"}`, `- Verdict: ${r.state}`);
     if (r.failure !== undefined) lines.push(`- Failed on: ${r.failure.kind}`, "", fenced(r.failure.reason));
+    if (r.findings !== undefined) lines.push("", `${r.findings.count} ${r.findings.count === 1 ? "finding" : "findings"}: see ${r.findings.path}`);
     r.criteria.forEach((c, i) => {
       lines.push("", `### Criterion ${i + 1}`, "", `- Claim: ${c.claim}`, `- Met: ${c.met}`, `- Proof exec: ${c.proof_exec || "unrecorded"}`,
         "- Reason:", "", fenced(c.reason));
@@ -246,9 +259,12 @@ export async function mirrorReviewReasons(ports: ReviewReasonsMirrorPorts): Prom
 // ── The production leaves ──────────────────────────────────────────────────────────────────────
 
 const PROJECTED_FIELDS = ["step", "ts", "pr_url", "head_sha", "state", "reviewer_code_sha", "evaluator_provenance",
-  "decision_verdict", "review_attempt_id", "run_id", "review_key"] as const;
+  "decision_verdict", "review_attempt_id", "run_id", "review_key", "failure_class", "failure_reason", "finding_verified_count",
+  "finding_unverified_count", "review_record_path"] as const;
 
-/** The daemon's one long-lived reader: each rotation is parsed once, then only the live file's new bytes. */
+/** The daemon's one long-lived reader: each rotation is parsed once, then only the live file's new bytes.
+ *  `reducerVersion` stays at 1 although W1-T18044 widened the projection: a rotation digested before then lacks only the
+ *  new fields of reviews already mirrored, and a new version would re-read every archive on the daemon's loop. */
 const mirrorUnion = createIncrementalLedgerUnion({
   holder: "review-reasons-mirror", reducerVersion: "1",
   project: (row) => Object.fromEntries(PROJECTED_FIELDS.filter((f) => f in row).map((f) => [f, row[f]])),

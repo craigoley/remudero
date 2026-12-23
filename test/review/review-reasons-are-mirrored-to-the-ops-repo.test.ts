@@ -5,19 +5,20 @@ import assert from "node:assert/strict";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 
 import { fixedClock } from "#src/lib/clock.js";
 import { runDaemon } from "#src/lib/daemon.js";
 import { requestStop, stopDetail } from "#src/lib/fleet-control.js";
 import { loadPlan } from "#src/lib/plan.js";
 import {
-  ghMirrorApi, liveReviewReasonsMirrorPorts, mirroredReviewsOf, mirrorReviewReasons, renderHeadRecord, REVIEW_REASONS_BRANCH, REVIEW_REASONS_MIRROR_FAILED_STEP,
+  ghMirrorApi, liveReviewReasonsMirrorPorts, mirroredReviewsOf, mirrorReviewReasons, readReviewReasonsRows, renderHeadRecord, REVIEW_REASONS_BRANCH, REVIEW_REASONS_MIRROR_FAILED_STEP,
   REVIEW_REASONS_MIRRORED_STEP, reviewReasonsPath, type MirrorApi, type ReviewReasonsMirrorPorts,
 } from "#src/lib/review-reasons-mirror.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import { hostIndependentDaemonDeps } from "#test/helpers/daemon-host-pins.js";
 import { fakeGitDataGitHub } from "#test/helpers/fake-github.js";
+import { writeLedger } from "#test/helpers/ledger-fixture.js";
 
 type Row = Record<string, unknown>;
 
@@ -281,17 +282,36 @@ test("W1-T15465 criterion 3: invariant:mirror-changes-nothing — no status, com
   });
 });
 
-test("W1-T18044: a review that failed outside its criteria records what failed it, and a pass records no failure", () => {
+/** The record the live reader renders for these rows, read back from a real ledger file. */
+const liveRecord = (t: TestContext, rows: Row[]): string =>
+  renderHeadRecord(mirroredReviewsOf(readReviewReasonsRows(writeLedger(rows, { scope: t }).dir)));
+
+test("W1-T18044: a review that failed outside its criteria records what failed it, and a pass records no failure", (t) => {
   const met = { criteria: [{ claim: "the flake is fixed", met: true, proof_exec: "executed_pass", reason: "" }] };
   const reason = "remudero-review: FAIL — weakened-test-bound test/a.test.ts:38 timeout 120000 -> 300000 with no measured reason";
   const failed = { ...posted({ ts: "2026-12-01T09:00:00.000Z", attempt: "a1" }), decision_verdict: met,
     failure_class: "weakened_test_bound", failure_reason: reason };
-  const record = renderHeadRecord(mirroredReviewsOf([failed]));
+  const record = liveRecord(t, [failed]);
   assert.ok(record.includes(`- Verdict: failure\n- Failed on: weakened_test_bound\n\n\`\`\`text\n${reason}\n\`\`\`\n`), record);
   assert.equal(record.includes("- Met: false"), false, "no criterion is unmet, so only the new lines say why");
 
-  const unnamed = renderHeadRecord(mirroredReviewsOf([{ ...failed, failure_class: undefined }]));
+  const unnamed = liveRecord(t, [{ ...failed, failure_class: undefined }]);
   assert.ok(unnamed.includes("- Failed on: unrecorded"), "a reason with no class is still shown");
-  const passed = renderHeadRecord(mirroredReviewsOf([posted({ ts: "2026-12-01T09:00:00.000Z", attempt: "a2", state: "success" })]));
+  const passed = liveRecord(t, [posted({ ts: "2026-12-01T09:00:00.000Z", attempt: "a2", state: "success" })]);
   assert.equal(passed.includes("Failed on"), false);
+});
+
+test("W1-T18044: a failed review's record says how many findings the full review holds and where", (t) => {
+  const review = { ...posted({ ts: "2026-12-01T09:00:00.000Z", attempt: "a1" }), review_record_path: "/state/review-records/SECRET-PATH.json",
+    finding_verified_count: 1, finding_unverified_count: 1 };
+  const record = liveRecord(t, [review]);
+  assert.ok(record.includes(`\n2 findings: see plan/review-findings/pr-41/${HEAD}.md\n`), record);
+  assert.equal(record.includes("SECRET"), false, "the host path stays on the host");
+  assert.ok(liveRecord(t, [{ ...review, finding_unverified_count: 0 }]).includes("\n1 finding: see "));
+
+  for (const [why, row] of [
+    ["a pass has no page", { ...review, state: "success" }],
+    ["a review of a task filed elsewhere has no page", { ...review, review_record_path: undefined }],
+    ["a row that counted no findings claims no count", { ...review, finding_verified_count: undefined }],
+  ] as const) assert.equal(liveRecord(t, [row]).includes("review-findings"), false, why);
 });
