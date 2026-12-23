@@ -1780,7 +1780,6 @@ jobs:
       floor_pin_digest: ${{ steps.floor-select.outputs.pin_digest }}
       floor_artifact: coverage-floor-pin-${{ github.run_attempt }}
       refresh_decision: ${{ steps.refresh.outputs.decision }}
-      refresh_kind: ${{ steps.refresh.outputs.kind }}
       refresh_previous: ${{ steps.refresh.outputs.previous }}
       refresh_main_to: ${{ steps.refresh.outputs.main_to }}
     steps:
@@ -2372,7 +2371,7 @@ jobs:
           FLOOR_ARTIFACT: ${{ needs.coverage-ledger.outputs.floor_artifact }}
           FLOOR_PIN_DIGEST: ${{ needs.coverage-ledger.outputs.floor_pin_digest }}
           REFRESH_DECISION: ${{ needs.coverage-ledger.outputs.refresh_decision }}
-          REFRESH_KIND: ${{ needs.coverage-ledger.outputs.refresh_kind }}
+          REFRESH_KIND: ${{ needs.coverage-ledger.outputs.refresh_previous && 'refresh' || 'affected' }} # only a refresh names a previous head
         run: |
           # W1-T4406: `merge_group` widens this guard alongside `pull_request` — never replaces it;
           # every pull_request behavior below is untouched. The merge queue's own commit is the
@@ -2936,7 +2935,7 @@ jobs:
         env:
           RMD_CI_REPORT: "1"
           REFRESH_DECISION: ${{ needs.coverage-ledger.outputs.refresh_decision }}
-          REFRESH_KIND: ${{ needs.coverage-ledger.outputs.refresh_kind }}
+          REFRESH_KIND: ${{ needs.coverage-ledger.outputs.refresh_previous && 'refresh' || 'affected' }} # only a refresh names a previous head
           REFRESH_PREVIOUS: ${{ needs.coverage-ledger.outputs.refresh_previous }}
         run: |
           # W1-T4406: merge_group widens this guard alongside pull_request (never replaces it).
@@ -2973,7 +2972,7 @@ jobs:
           FLOOR_ARTIFACT: ${{ needs.coverage-ledger.outputs.floor_artifact }}
           FLOOR_PIN_DIGEST: ${{ needs.coverage-ledger.outputs.floor_pin_digest }}
           REFRESH_DECISION: ${{ needs.coverage-ledger.outputs.refresh_decision }}
-          REFRESH_KIND: ${{ needs.coverage-ledger.outputs.refresh_kind }}
+          REFRESH_KIND: ${{ needs.coverage-ledger.outputs.refresh_previous && 'refresh' || 'affected' }} # only a refresh names a previous head
           REFRESH_PREVIOUS: ${{ needs.coverage-ledger.outputs.refresh_previous }}
           REFRESH_MAIN_TO: ${{ needs.coverage-ledger.outputs.refresh_main_to }}
           PR_NUMBER: ${{ github.event.pull_request.number }}

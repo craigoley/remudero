@@ -159,9 +159,9 @@ test("W1-T18396: added lines are judged on a short run", () => {
     assert.equal(undecided.status, 1, name);
     assert.match(undecided.out, /::error::W1-T1/);
   }
-  assert.equal(CI.jobs["coverage-ledger"]!.outputs!.refresh_kind, "${{ steps.refresh.outputs.kind }}");
+  assert.equal(CI.jobs["coverage-ledger"]!.outputs!.refresh_previous, "${{ steps.refresh.outputs.previous }}");
   for (const [job, name] of [["coverage-ratchet", "Test with coverage"], ["coverage-ratchet-required", "Diff coverage"], ["coverage-ratchet-required", "Coverage ratchet"]]) {
-    assert.equal(step(job!, name!).env!.REFRESH_KIND, "${{ needs.coverage-ledger.outputs.refresh_kind }}", name);
+    assert.equal(step(job!, name!).env!.REFRESH_KIND, "${{ needs.coverage-ledger.outputs.refresh_previous && 'refresh' || 'affected' }}", name);
   }
 });
 
