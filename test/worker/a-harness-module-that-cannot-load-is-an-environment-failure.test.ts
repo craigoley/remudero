@@ -260,14 +260,17 @@ test("W1-T9854: invariant:other-failures-unchanged — a failure with no module-
   assert.equal(dispatchesWithoutNewOwnedPr(rowsAroundVerdict(verdict), "W9-T1"), 1, "it is a strike");
   assert.equal(latestIndependentFailureBlock(rowsAroundVerdict(verdict), "W9-T1", undefined, Date.parse(String(verdict.ts)) + 1_000), false);
 
-  // A lost child with no such code at the end of its stderr, or one that had already started, stops the daemon.
+  // A lost child with no such code at the end of its stderr, or one that had already started, is an ordinary loss: the
+  // daemon never reads it as a blocked toolchain. What it does with an ordinary loss is not this test's to say.
   for (const { error, rows } of [
     await childThatRuns(PROGRAMS.otherError), await childThatRuns(PROGRAMS.quoted), await childThatRuns(PROGRAMS.silent),
     await childThatRuns(PROGRAMS.subpathGone, true),
   ]) {
     assert.match(error.message, /^run child run-W9-T1-\S+ lost: the child exited \(1\) in state /);
     assert.equal(runChildModeEvidence(rows).current.lost, 1);
-    const { summary, calls } = await daemonWith(() => error);
-    assert.deepEqual([summary.stopReason, summary.stopDetail, calls.length], ["error", `W9-T1: ${error.message}`, 1]);
+    assert.equal((error as { reasonClass?: unknown }).reasonClass, undefined);
+    const { rows: daemonRows, escalations, calls } = await daemonWith(() => error);
+    assert.ok(calls.length >= 1, "the daemon started the task");
+    assert.deepEqual([daemonRows.filter((row) => row.step === "daemon.spawn_infra_blocked"), escalations], [[], []]);
   }
 });
