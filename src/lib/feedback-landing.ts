@@ -30,6 +30,7 @@ import { assertLiveWriteAllowed } from "./live-write-guard.js";
 import { childEntryArgv } from "./child-entry-argv.js";
 import { systemClock, type Clock } from "./clock.js";
 import { budgetedSpawn, killBudgetLeftovers } from "./in-tree-budget.js";
+import { failedGitAnswer, filedTaskIdAsync, planDestinationPlacesAsync, type FiledIdPlace } from "./filed-task-ids.js";
 import { releaseTaskIdReservationAsync, type ReservationReleaseOutcome } from "./task-id-release.js";
 import { reservationHolderBranch, taskIdReservationRef } from "./task-id-reservation.js";
 import { loadPlanFromYaml } from "./plan.js";
@@ -2972,6 +2973,13 @@ export function stagedTaskFiles(stateRoot: string): Array<{ relPath: string; prU
   return readStagedTaskFiles(stateRoot).map(({ relPath, prUrl }) => ({ relPath, ...(prUrl ? { prUrl } : {}) }));
 }
 
+/** W1-T17987: the task id each waiting file names, so no lane gives back an id a file in the queue still needs. */
+export function stagedTaskFileIds(stateRoot: string): string[] {
+  return idsOfStagedFiles(readStagedTaskFiles(stateRoot));
+}
+const idsOfStagedFiles = (files: readonly StagedTaskFile[]): string[] =>
+  files.flatMap(({ abs }) => (existsSync(abs) ? taskIdOfTaskFileText(readFileSync(abs, "utf8")) : undefined) ?? []);
+
 /**
  * W1-T12222: the `origin:` each waiting task file records. A file that waits for the landing PR holds its
  * finding though no plan holds it yet, so a gardener that looks for a finding already filed reads these too.
@@ -3411,19 +3419,21 @@ export function taskIdOfTaskFileText(text: string): string | undefined {
  * `refs/rmd-id`; undefined means the caller has none, so nothing is read and nothing is recorded as released.
  */
 async function releaseSetAsideTaskIdAsync(
-  gitAsync: GitExecAsync | undefined, text: string, landingBranch: string, reason: string, lane: string, log: LandTaskFilesOpts["log"],
+  gitAsync: GitExecAsync | undefined, target: { git: GitExecAsync; planDir: string; elsewhere: () => FiledIdPlace[]; waiting: () => string[] },
+  text: string, landingBranch: string, reason: string, lane: string, log: LandTaskFilesOpts["log"],
 ): Promise<SetAsideIdRelease> {
   const taskId = taskIdOfTaskFileText(text);
   if (taskId === undefined) return { id_release: "no_id" };
   if (gitAsync === undefined) return { reserved_id: taskId, id_release: "unreadable", id_release_detail: NO_RESERVATION_REPOSITORY };
-  const run = async (args: string[]) => {
+  const answering = (git: GitExecAsync) => async (args: string[]) => {
     try {
-      return { status: 0, stdout: await gitAsync(args), stderr: "" };
+      return { status: 0, stdout: await git(args), stderr: "" };
     } catch (e) {
-      const err = e as { code?: unknown; stdout?: unknown; stderr?: unknown; message?: unknown };
-      return { status: typeof err.code === "number" ? err.code : 1, stdout: String(err.stdout ?? ""), stderr: String(err.stderr || err.message || e) };
+      // the release protocol reads the exit status and stderr this carries, and keeps the id
+      return failedGitAnswer(e);
     }
   };
+  const run = answering(gitAsync);
   const ref = taskIdReservationRef(taskId);
   const listed = await run(["ls-remote", "origin", ref]);
   const sha = listed.stdout.split("\n").map((l) => l.trim().split(/\s+/)).find(([, name]) => name === ref)?.[0];
@@ -3433,7 +3443,13 @@ async function releaseSetAsideTaskIdAsync(
   const message = fetched.status === 0 ? await run(["log", "-1", "--format=%B", sha]) : fetched;
   if (message.status !== 0) return { reserved_id: taskId, id_release: "unreadable" };
   if (reservationHolderBranch(message.stdout) !== landingBranch) return { reserved_id: taskId, id_release: "kept_other_holder" };
-  const outcome = await releaseTaskIdReservationAsync(run, { taskId, sha }, { reason, lane, ...(log ? { log: (step, fields) => log(step, fields) } : {}) });
+  // W1-T17987: every live branch of the target counts, the landing's own too: a pull request closed unmerged leaves it.
+  const places: FiledIdPlace[] = [{ name: "the landing target", run: answering(target.git), branches: "all", planDir: target.planDir }];
+  if (target.git !== gitAsync) places.push({ name: "the public repository", run, branches: "main" });
+  if (log === undefined) return { reserved_id: taskId, id_release: "failed", id_release_detail: "no log was given, and a release is never unrecorded" };
+  const outcome = await releaseTaskIdReservationAsync(run, { taskId, sha }, {
+    reason, lane, log: (step, fields) => log(step, fields), filed: (id) => filedTaskIdAsync(id, { places: () => [...places, ...target.elsewhere()], waiting: target.waiting }),
+  });
   return { reserved_id: taskId, id_release: outcome };
 }
 
@@ -3457,6 +3473,7 @@ function* taskFilesLandingSteps(
   const { stateRoot } = opts;
   let scratchDir: string | undefined;
   let queued = (): StagedTaskFile[] => readStagedTaskFiles(stateRoot);
+  let giveBackIds: (() => Generator<LandingAsk, void, AskReply>) | undefined;
   try {
     if (inputs.length === 0 && readStagedTaskFiles(stateRoot).length === 0) return result;
     const net = landingNet(opts.git ?? defaultGit(root), opts.gh ?? defaultGh(), opts);
@@ -3508,14 +3525,23 @@ function* taskFilesLandingSteps(
       const id = taskIdOfTaskFileText(text);
       if (id === undefined) return "the file names no id";
       try {
-        const hits = yield* net.git(["grep", "-l", "-E", `^[[:space:]]*(-[[:space:]]+)?id:[[:space:]]*["']?${id}["']?[[:space:]]*$`, main, "--", relative(root, resolveRepoLayout(root).planDir)]);
-        const paths = hits.split("\n").map((l) => l.trim()).filter((l) => l !== "").map((l) => l.slice(l.indexOf(":") + 1));
+        const paths = yield* declaringPaths(id, main);
         return paths.length === 0 ? undefined : `a task file on origin/main declares ${id}: ${paths.join(", ")}`;
       } catch (e) {
-        // git grep exits 1 for no match; any other failure is unreadable, and unreadable keeps the id.
-        const err = e as { code?: unknown; status?: unknown; message?: unknown };
-        if (err.code === 1 || err.status === 1) return undefined;
-        return `the search of origin/main for ${id} could not be read: ${String(err.message ?? e)}`;
+        // an unreadable search keeps the id
+        return `the search of origin/main for ${id} could not be read: ${String((e as Error)?.message ?? e)}`;
+      }
+    };
+    /** The task files of commit `at` that declare `id`. A search that does not answer throws. */
+    const declaringPaths = function* (id: string, at: string): Generator<LandingAsk, string[], AskReply> {
+      try {
+        const hits = yield* net.git(["grep", "-l", "-E", `^[[:space:]]*(-[[:space:]]+)?id:[[:space:]]*["']?${id}["']?[[:space:]]*$`, at, "--", relative(root, resolveRepoLayout(root).planDir)]);
+        return hits.split("\n").map((l) => l.trim()).filter((l) => l !== "").map((l) => l.slice(l.indexOf(":") + 1));
+      } catch (e) {
+        // git grep exits 1 for no match; any other failure is unreadable.
+        const err = e as { code?: unknown; status?: unknown };
+        if (err.code === 1 || err.status === 1) return [];
+        throw e;
       }
     };
     /** W1-T13429: release the id of a new file `reason` refused only when main holds no file at `relPath` and declares it nowhere. */
@@ -3538,10 +3564,69 @@ function* taskFilesLandingSteps(
         const id = taskIdOfTaskFileText(text);
         return id === undefined ? { id_release: "no_id" } : { reserved_id: id, id_release: "kept_main_holds_path", id_release_detail: kept };
       }
+      const target = {
+        git: opts.gitAsync!, planDir: relative(root, resolveRepoLayout(root).planDir),
+        // W1-T17987: a landing into the public repository asks the plan destination too.
+        elsewhere: () => (isPlanDestination ? [] : planDestinationPlacesAsync(join(stateRoot, "state"))),
+        // The refused file has left the queue by now, so an id found here is another file's.
+        waiting: () => idsOfStagedFiles(queued()),
+      };
       return JSON.parse((yield {
         run: () => { throw new Error("the task-file landing releases an id only under the async driver"); },
-        runAsync: async () => JSON.stringify(await releaseSetAsideTaskIdAsync(reservationGit, text, kind.branch, reason, lane, opts.log)),
+        runAsync: async () => JSON.stringify(await releaseSetAsideTaskIdAsync(
+          reservationGit, target, text, kind.branch, reason, lane, opts.log)),
       }) as string) as SetAsideIdRelease;
+    };
+    /**
+     * W1-T17987: the ids of the files this call refused, given back when the call ends. By then a rebuild has replaced the
+     * landing branch, so the release can count that branch as it counts every other: a live branch that names an id keeps it.
+     */
+    const refusedIds: Array<{ text: string; relPath: string; mainBlob: string | null; reason: string; settled: (release: SetAsideIdRelease) => void }> = [];
+    /**
+     * W1-T12410: a landing pull request that closed unmerged leaves its branch behind, and no reaper removes a landing
+     * branch. It goes back to main only when its tip is exactly that pull request's head, which GitHub keeps under
+     * refs/pull/<n>/head, so no commit is lost. Any other tip is somebody's unlanded work: it stays, and so does the id.
+     */
+    const emptyDeadBranch = function* (): Generator<LandingAsk, void, AskReply> {
+      if (!(yield* refreshLandingRef(net, kind.branch))) return;
+      const main = yield* freshMain();
+      const tip = (yield* net.git(["rev-parse", `origin/${kind.branch}`])).trim();
+      const named: string[] = [];
+      for (const { text } of refusedIds) {
+        const id = taskIdOfTaskFileText(text);
+        if (id !== undefined && (yield* declaringPaths(id, tip)).length > 0 && (yield* declaringPaths(id, main)).length === 0) named.push(id);
+      }
+      if (named.length === 0) return;
+      const open = JSON.parse(yield* net.gh(sealListingArgs(kind.prHead, landingRepoArgs(kind)), { fresh: true })) as OpenLandingPr[];
+      if (open.length > 0) return;
+      const closed = JSON.parse(yield* net.gh([
+        "pr", "list", "--head", kind.prHead, "--base", "main", "--state", "closed",
+        "--json", "url,headRefOid,state", "--limit", "100", ...landingRepoArgs(kind),
+      ], { fresh: true })) as Array<{ url: string; headRefOid: string; state: string }>;
+      const dead = closed.find((pr) => pr.state === "CLOSED" && pr.headRefOid === tip);
+      if (dead === undefined) throw new Error(`${kind.branch} is at ${tip}, which is not the head of a pull request closed unmerged`);
+      assertLiveWriteAllowed("git-push", `returning the ${kind.branch} branch to main`);
+      opts.log?.("task_files_landing.branch_emptied", { branch: kind.branch, pr_url: dead.url, head_sha: tip, main_sha: main, reserved_ids: named });
+      yield* net.git(["push", `--force-with-lease=refs/heads/${kind.branch}:${tip}`, "origin", `${main}:refs/heads/${kind.branch}`]);
+    };
+    giveBackIds = function* () {
+      if (refusedIds.length === 0) return;
+      try {
+        yield* emptyDeadBranch();
+      } catch (e) {
+        // Not rethrown: the branch still names the id, so the release below keeps it and says where.
+        opts.log?.("task_files_landing.branch_not_emptied", { branch: kind.branch, reason: String((e as Error)?.message ?? e) });
+      }
+      for (const { text, relPath, mainBlob, reason, settled } of refusedIds) {
+        let release: SetAsideIdRelease;
+        try {
+          release = yield* releaseUnlessMainDeclares(text, relPath, mainBlob, reason);
+        } catch (e) {
+          // Not rethrown: the landing never throws. The release pushes nothing it could not record first.
+          release = { reserved_id: taskIdOfTaskFileText(text), id_release: "failed", id_release_detail: String((e as Error)?.message ?? e) };
+        }
+        settled(release);
+      }
     };
     const treeOf = function* (files: ReadonlyArray<{ relPath: string; blob: string }>): Generator<LandingAsk, string, AskReply> {
       yield* net.git(["read-tree", yield* freshMain()], { env });
@@ -3621,8 +3706,7 @@ function* taskFilesLandingSteps(
     const setAside = function* (
       file: StagedTaskFile | { relPath: string; content: string }, refusal: Omit<TaskFileRefusal, "path">, mainBlob: string | null,
     ): Generator<LandingAsk, void, AskReply> {
-      let idRelease: SetAsideIdRelease | undefined;
-      if ("abs" in file && file.baseBlob === null) idRelease = yield* releaseUnlessMainDeclares(readFileSync(file.abs, "utf8"), file.relPath, mainBlob, refusal.reason);
+      const text = "abs" in file && file.baseBlob === null ? readFileSync(file.abs, "utf8") : undefined;
       const to = join(taskFilesRefusedRoot(stateRoot), file.relPath);
       mkdirSync(dirname(to), { recursive: true });
       if ("abs" in file) renameSync(file.abs, to);
@@ -3635,7 +3719,10 @@ function* taskFilesLandingSteps(
         rmSync(`${file.abs}${TASK_FILE_META_SUFFIX}`, { force: true });
         result.setAside.push({ path: file.relPath, ...refusal });
       }
-      opts.log?.("task_files_landing.set_aside", { path: file.relPath, reason: refusal.reason, ...(refusal.failures ? { failures: refusal.failures } : {}), ...idRelease });
+      const settled = (idRelease?: SetAsideIdRelease): void => opts.log?.("task_files_landing.set_aside",
+        { path: file.relPath, reason: refusal.reason, ...(refusal.failures ? { failures: refusal.failures } : {}), ...idRelease });
+      if (text === undefined) settled();
+      else refusedIds.push({ text, relPath: file.relPath, mainBlob, reason: refusal.reason, settled });
     };
 
     // Stage each split as a single directory rename after every member has passed the shared preflight.
@@ -3710,11 +3797,11 @@ function* taskFilesLandingSteps(
       const { relPath, content, claim, proof } = input;
       let baseBlob: string | null | undefined;
       const refuse = function* (reason: string, extra: Partial<TaskFileRefusal> = {}): Generator<LandingAsk, void, AskReply> {
-        let idRelease: SetAsideIdRelease | undefined;
+        const refused = { path: relPath, reason, ...extra };
+        result.refused.push(refused);
         if (baseBlob !== undefined && input.newFile === true && extra.timedOut !== true && !existsSync(join(taskFilesPendingRoot(stateRoot), relPath))) {
-          idRelease = yield* releaseUnlessMainDeclares(content, relPath, baseBlob, reason);
+          refusedIds.push({ text: content, relPath, mainBlob: baseBlob, reason, settled: (idRelease) => void Object.assign(refused, idRelease) });
         }
-        result.refused.push({ path: relPath, reason, ...extra, ...idRelease });
       };
       if (!relPath.startsWith(`${shardDir}/`) || !/\.ya?ml$/.test(relPath) || relPath.includes("..")) {
         yield* refuse(`${relPath} is not a task file under ${shardDir}`);
@@ -4169,6 +4256,7 @@ function* taskFilesLandingSteps(
     }
     return result;
   } finally {
+    if (giveBackIds) yield* giveBackIds();
     if (scratchDir) {
       try {
         rmSync(scratchDir, { recursive: true, force: true });

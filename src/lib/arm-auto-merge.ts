@@ -27,7 +27,7 @@ import { registerProcessExitLatch } from "./process-exit-latches.js";
 import { systemClock, type Clock } from "./clock.js";
 import { RmdError } from "./errors.js";
 import { securityMergeHead, securityMergeHeadAsync, securityMetadataGhArgs } from "./security-merge-admission.js";
-import { instanceMode, observeSelectedMode, readInstanceRegistryText, type SelectedModeQualification } from "./instance-mode.js";
+import { observeSelectedMode, runningInstanceMode, type SelectedModeQualification } from "./instance-mode.js";
 import { createHash } from "node:crypto";
 import { execFile, execFileSync } from "node:child_process";
 import { promisify } from "node:util";
@@ -37,6 +37,7 @@ import { join } from "node:path";
 import { parse as parseYaml } from "yaml";
 import { loadConfig, type Config } from "./config.js";
 import { PR_TERMINAL_STEP } from "./ledger-carry.js";
+import { resolveInstallRoot } from "./install-root.js";
 import { ownFilesHoldFor, type OwnFilesHoldVerdict } from "./own-files-hold.js";
 import { ledgerPathFor } from "./ledger-path.js";
 import { headWriteHeldByReview, headWriteHoldMessage, recordBranchUpdate, type BranchUpdateRecorder } from "./branch-update.js";
@@ -763,6 +764,8 @@ export function realArmDeps(
   // an optional observation context never enables a new policy or changes the legacy effect.
   loadConfigImpl: typeof loadConfig = loadConfig,
   qualification?: SelectedModeQualification,
+  /** W1-T18118: the tree whose registry is asked first. Default: the tree this code runs from. */
+  ownTree?: string,
 ): ArmDeps {
   // One existing synchronous CLI transport port; daemon actions replace these methods with
   // awaited ports in realArmDepsAsync, including contributor admission.
@@ -773,7 +776,7 @@ export function realArmDeps(
   return {
     contributorAdmission: (prUrl, head) => runStepsSync(armAdmissionSteps(prUrl, head, loadConfigImpl,
       (path) => readAdmissionRest(path, runGh))),
-    shadowInstance: (prUrl) => runningInstanceIsShadow(prUrl, loadConfigImpl),
+    shadowInstance: (prUrl) => runningInstanceIsShadow(prUrl, loadConfigImpl, ownTree),
     [REAL_ARM_DEPS_MARKER]: true,
     headSha: (prUrl) => readHeadShaRest(prUrl),
     ledgerLines: () => {
@@ -877,8 +880,9 @@ export const SYNC_ARM_TASK_HOLD = (): TaskHoldReading => ({ outcome: "unread", t
  * calls and REST readers awaited on the async transport, plus asynchronous retry sleeps. MEASURED in the
  * core daemon's profile: `ghExec` 10.4 s and {@link baseBranchRequiresMergeQueue} 3.5 s on the loop.
  */
-export function realArmDepsAsync(loadConfigImpl: typeof loadConfig = loadConfig, qualification?: SelectedModeQualification): ArmDeps<true> {
-  const { sleepSync: _sleepSync, taskHold: _syncTaskHold, ...shared } = realArmDeps(loadConfigImpl, qualification);
+export function realArmDepsAsync(loadConfigImpl: typeof loadConfig = loadConfig, qualification?: SelectedModeQualification,
+  ownTree?: string): ArmDeps<true> {
+  const { sleepSync: _sleepSync, taskHold: _syncTaskHold, ...shared } = realArmDeps(loadConfigImpl, qualification, ownTree);
   return {
     ...shared,
     contributorAdmission: (prUrl, head) => runStepsAsync(armAdmissionSteps(prUrl, head, loadConfigImpl, readAdmissionRestAsync)),
@@ -942,24 +946,36 @@ export function realArmDepsAsync(loadConfigImpl: typeof loadConfig = loadConfig,
 }
 
 /**
- * W1-T13698 — does the running instance's registry declare `prUrl`'s repository `shadow`? The sweep's
- * `instanceMode(owner/repo, registry)` read, made at the arm's own choke point so EVERY lane (operator, review,
- * plan, approve, triage, retro, sweep) is refused alike. A PR URL that names no repository, an unreadable config
- * or a missing/malformed registry is live: unknown text never invents a shadow declaration (instance-mode.ts).
+ * W1-T13698 — does the running core declare `prUrl`'s repository `shadow`? Asked at the arm's own choke point, so EVERY
+ * lane (operator, review, plan, approve, triage, retro, sweep) is refused alike. W1-T18118: the answer comes from
+ * {@link runningInstanceMode}. The state folder this used to read holds no registry, and a plan run's `--repo-root` is
+ * the product's checkout, so both read live and Word Isles #181 merged in shadow. A PR URL that names no repository
+ * is live. A repository no registry declares is live too, because a person arms such repositories by hand, but the
+ * ledger says so.
  */
-function runningInstanceIsShadow(prUrl: string, getConfig: typeof loadConfig): boolean {
+function runningInstanceIsShadow(prUrl: string, getConfig: typeof loadConfig, ownTree?: string): boolean {
   const target = mergeTargetFromPrUrl(prUrl);
   if (!target) return false;
-  let root: string | undefined;
+  const repo = `${target.owner}/${target.repo}`;
+  let config: Config | undefined;
   try {
-    root = getConfig().root;
+    config = getConfig();
   } catch (e) {
-    // No config means no registry path to read: the documented absent-mode policy (live) applies; the selected
-    // runtime registry, which needs no root, is still consulted by instanceMode below.
+    // Reason: without a config only this code's own tree and a selected registry can answer; both are still asked.
     void e;
-    root = undefined;
   }
-  return instanceMode(`${target.owner}/${target.repo}`, root === undefined ? undefined : readInstanceRegistryText(root)) === "shadow";
+  const mode = runningInstanceMode(repo, config === undefined ? [] : [resolveInstallRoot(config), config.root], ownTree);
+  if (mode === undefined && config !== undefined) {
+    try {
+      appendLedger(ledgerPathFor(config), { run_id: "shadow-mode-guard", task_id: `PR-${target.prNumber}`,
+        step: "automerge.mode_undeclared", pr_number: target.prNumber, repo, mode: "live",
+        reason: "no instance registry declares this repository, so its arm is treated as live" });
+    } catch (e) {
+      // Reason: the mode was read; only its row was not written. That says nothing about the mode, so say it apart.
+      console.error(`automerge.mode_undeclared (W1-T18118): ${repo} is treated as live, and the ledger row failed: ${String((e as Error)?.message ?? e)}`);
+    }
+  }
+  return mode === "shadow";
 }
 
 /** W1-T15506 — the shared-commits refusal: a read that throws is unreadable, and unreadable refuses as blocked does. */
@@ -1790,7 +1806,8 @@ function* ownFilesRefreshSteps(
   const refresh = { ...evidence, ...ownFilesEvidence(own, ownReadings?.prFiles), ...(baseline !== undefined ? { writeOnlyBaseline: baseline } : {}) };
   // A retry after a failed write carries its error: main moved, or the quota is spent, so the check is not asked again.
   const merged = context.error !== undefined || (evidence.planTouch !== undefined && evidence.planTouch !== "untouched") ? undefined
-    : yield* mergedHeadSteps(prUrl, deps, ownReadings, baseEvidence.priorHeadSha);
+    : yield* mergedHeadSteps(prUrl, deps, ownReadings, baseEvidence.priorHeadSha, () => mergedBeforeUpdateSteps(prUrl, deps, { ...baseEvidence, ...refresh, remedy: "direct-merge" }, context));
+  if (merged !== undefined && "outcome" in merged) return { proceed: false, result: merged };
   if (merged?.verdict === "pass") {
     deps.say(`automerge.merged_head_passed (W1-T17930): head ${merged.headSha} type-checks and passes ${merged.suites} suites merged with main ` +
       `${merged.mainSha}, which changed its files ${own.files.join(",")} — not updated: ${prUrl}`);
@@ -1811,11 +1828,15 @@ function* mergedHeadSteps(
   deps: DirectMergePreflightDeps,
   own: OwnFilesReadings | undefined,
   headSha: string | undefined,
-): Steps<MergedHeadJudgement | undefined> {
+  alreadyMerged: () => Steps<ArmAttemptResult | undefined>,
+): Steps<MergedHeadJudgement | ArmAttemptResult | undefined> {
   if (!deps.judgeMergedHead || !deps.mergedHeadMoved || headSha === undefined || own === undefined || own.error !== undefined || !onlyOwnFilesRefresh(own.prFiles, own.mainFiles)) return undefined;
   try {
     const sweep = deps.checksGreenReviewed === true;
     if (!sweep && (yield* step(() => deps.readChecksGreenReviewed?.(prUrl, headSha))) !== true) return undefined;
+    // W1-T18171: the pass's open list can be minutes old, and a check of a merged PR holds the one slot others wait for.
+    const landed = yield* alreadyMerged();
+    if (landed !== undefined) return landed;
     const judged = yield* step(() => deps.judgeMergedHead!(prUrl, headSha, !sweep));
     return judged.headSha === headSha ? judged : { ...judged, verdict: "cannot-run", reason: `the check judged head ${judged.headSha}, not ${headSha}` };
   } catch (e) {

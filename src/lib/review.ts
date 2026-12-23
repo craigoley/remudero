@@ -50,7 +50,7 @@ import { formatTail, redactProofOutput } from "./proofExecutor.js";
 import { playwrightCacheRoot } from "./worker-home.js";
 import { makeTempDir, removeOwnedTree } from "./tmp.js";
 import { createProofCache, ProofCacheUnavailableError, type ProofCache, type ProofCacheRelease } from "./proof-cache.js";
-import { acquireProofCpuAdmission, acquireTestSlotAsync, defaultTestSlots, lowPriorityCommand, PROOF_CPU_ADMISSION_WAIT_STEP, readHostLoad, REVIEW_PROOF_SLOT_LABEL, testRunArgv, testRunConcurrency, testSlotExecutionAllowed, type BinaryProbe, type HostLoad, type ProofCpuAdmission, type TestSlotLease } from "./test-slot.js";
+import { acquireProofCpuAdmission, acquireTestSlotAsync, defaultTestSlots, lowPriorityCommand, PROOF_CPU_ADMISSION_WAIT_STEP, proofCpuLine, readHostLoad, REVIEW_PROOF_SLOT_LABEL, testRunArgv, testRunConcurrency, testSlotExecutionAllowed, type BinaryProbe, type HostLoad, type ProofCpuAdmission, type ProofCpuAdmissionPorts, type ProofCpuLine, type TestSlotLease } from "./test-slot.js";
 import { hashInstallInputs, installHashMarkerPath } from "./install-hash.js";
 import { installCommand, installToolError, resolveInstallTool, type InstallTool } from "./install-tool.js";
 import { dependencySeedRootChoice, primeRefusalReceipt, SEED_LOCK_RECLAIMED, type DependencyGenerationRefusalReceipt } from "./dependency-seeds.js";
@@ -3144,25 +3144,24 @@ function logProofSlotWait(line: string, checkout: string): void {
   if (step === "test_slot.waiting") recordProofCpuWait(step, { ...fields, checkout, pr_url: reviewLanePr.getStore()?.prUrl ?? null });
 }
 
-/** The async spawner every review proof runs through; `admit` is the host-wide CPU admission (W1-T15002). */
-export function asyncProofSpawnerWith(admit: () => Promise<ProofCpuAdmission>): AsyncProofSpawner {
+/** The async spawner every review proof runs through; `admit` is the host-wide CPU admission (W1-T15002). A proof that needs
+ *  a test slot too takes both at once through `cpuLine` (W1-T18129), so it holds neither while it waits for the other. */
+export function asyncProofSpawnerWith(admit: (signal?: AbortSignal) => Promise<ProofCpuAdmission>, cpuLine?: () => ProofCpuLine): AsyncProofSpawner {
   return async (command, args, cwd, timeoutMs, timedChild, signal) => {
     signal?.throwIfAborted();
     const vitest = isVitestProofCommand(command, args);
     if (vitest && !existsSync(cwd)) throw new ProofCwdMissingError(cwd);
     // Wait before taking CPU admission or starting the child's timeout. Test-slot reports queue waits on stderr.
     const waitBoundMs = vitest ? reviewSlotWaitBoundMs(timeoutMs) : undefined;
-    const slot = vitest ? await acquireTestSlotAsync(VITEST_PROOF_SLOT_LABEL, { waitBoundMs, log: line => logProofSlotWait(line, cwd) }) : undefined;
+    const slot = vitest ? await acquireTestSlotAsync(VITEST_PROOF_SLOT_LABEL, { waitBoundMs, proofCpu: cpuLine?.(), signal, log: line => logProofSlotWait(line, cwd) }) : undefined;
+    let admission = slot?.proofCpu;
     try {
       signal?.throwIfAborted();
       if (waitBoundMs !== undefined && slot?.outcome === "wait_bound_exceeded") throw new SlotWaitExceededError(slot.waitedMs);
-      const admission = await admit();
-      try {
-        return await spawnPreparedProofAsync(command, args, cwd, timeoutMs, slot, timedChild, signal);
-      } finally {
-        admission.release();
-      }
+      admission ??= await admit(signal);
+      return await spawnPreparedProofAsync(command, args, cwd, timeoutMs, slot, timedChild, signal);
     } finally {
+      admission?.release();
       slot?.release();
     }
   };
@@ -3187,8 +3186,14 @@ async function spawnPreparedProofAsync(command: string, args: readonly string[],
   }
 }
 
-export const defaultAsyncProofSpawner: AsyncProofSpawner = asyncProofSpawnerWith(() =>
-  acquireProofCpuAdmission({ log: recordProofCpuWait }));
+/** W1-T18129: a proof's turn for CPU counts from its review's admission, and its rows name the pull request. */
+function reviewProofCpuPorts(): ProofCpuAdmissionPorts {
+  const prUrl = reviewLanePr.getStore()?.prUrl;
+  return { turnAtMs: reviewLanePr.admittedAtMs(), log: (step, fields) => recordProofCpuWait(step, { ...fields, pr_url: prUrl ?? null }) };
+}
+
+export const defaultAsyncProofSpawner: AsyncProofSpawner = asyncProofSpawnerWith(
+  signal => acquireProofCpuAdmission({ ...reviewProofCpuPorts(), signal }), () => proofCpuLine(reviewProofCpuPorts()));
 
 /** W1-T4587: checkouts the reviewer itself created for proof execution (the PR head and base
  *  worktrees). {@link ensureDeps} may replace a partial node_modules only in one of these. */
@@ -16667,6 +16672,8 @@ export async function postReviewPending(opts: PostReviewPendingOpts): Promise<Po
     const settledRuns = new Set<unknown>();
     for (let i = lines.length - 1; i >= 0; i--) {
       const line = lines[i]!;
+      // W1-T18106: a capped hold ends its run's review too. Its row names no PR, so the run id binds it to the claim below.
+      if (line.step === "review.capped_pass_held" && line.head_sha === opts.sha && line.task_id === opts.taskId) settledRuns.add(line.run_id);
       if (line.pr_url !== opts.prUrl || line.head_sha !== opts.sha) continue;
       // The other settling rows (review.stood_down, review.post_refused, ...) are written without a digest or task id;
       // where a row carries one, it must name this input.
