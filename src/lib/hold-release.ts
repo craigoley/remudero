@@ -1,0 +1,264 @@
+import { createHash } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
+import { parse as parseYaml } from "yaml";
+
+import { systemClock, type Clock } from "./clock.js";
+import type { Escalation } from "./escalate.js";
+import type { TaskFileInput, TaskFilesLandingResult } from "./feedback-landing.js";
+import { heldQueuedShards, heldShardDir, heldShardPaths } from "./hold-readiness.js";
+import { readOpsCheckoutAtMain } from "./ops-checkout-at-main.js";
+import type { PlanDestinationRepository } from "./plan-destination.js";
+import { hostWorktreeGitAsync } from "./worktree-git.js";
+
+/**
+ * The fleet releases a hold whose own machine-readable condition is met.
+ *
+ * `dispatch_hold: true` waits on prose, and W1-T11094's observer only ledgers it: four tasks held for two pull
+ * requests stayed held for two months after both merged. A record may now name what it waits for:
+ *
+ *   dispatch_hold: true
+ *   dispatch_hold_until: ["remudero#13218", "W1-T17778"]
+ *
+ * An entry is a core pull request or a task id that must merge, or `open:run-<this task>-<ms>`: a build finished by hand,
+ * held until its own pull request opens. An open pull request already keeps the fleet from starting that task. Every entry
+ * must be met. A record with no such field waits for a person, a boot, a date or a measurement, and is never touched here.
+ * A pull request that closed unmerged is reported, never read as met. A release is an edit of the record on the sealed landing.
+ */
+
+export const HOLD_RELEASE_STEP = "dispatch_hold.release";
+
+/** bound kind: calibrated — a hold keeps its pull request's review pending, so the owner waits up to this long for it. */
+export const HOLD_RELEASE_INTERVAL_MS = 600_000;
+
+export type HoldCondition =
+  | { kind: "pull_request"; number: number; name: string }
+  | { kind: "task"; id: string; name: string }
+  | { kind: "own_build"; id: string; branch: string; name: string };
+export type HoldConditionReading = "met" | "waiting" | "closed" | "unreadable";
+/** `pullRequest` is the open pull request that met an own-build condition. */
+export interface HoldConditionAnswer { reading: HoldConditionReading; pullRequest?: number }
+export interface HoldPullRequest { state: string; branch: string; draft: boolean; ownRepository: boolean }
+/** What a condition is read from: core's git history, the open rows the daemon already holds, and one pull request by number. */
+export interface HoldConditionSources {
+  coreCheckout: string;
+  /** `undefined`: the daemon's last list read failed. */
+  openPullRequests: () => readonly { number: number; headRefName?: string }[] | undefined;
+  pullRequest: (number: number) => Promise<HoldPullRequest | undefined>;
+  git?: Git;
+}
+type Shard = Record<string, unknown>;
+type Git = (cwd: string, args: string[], opts?: { maxBuffer?: number }) => Promise<string>;
+
+/** The conditions a record names, `undefined` when it names none, or the entry that cannot be read as one. */
+export function holdConditions(shard: Shard): HoldCondition[] | { malformed: string } | undefined {
+  const value = shard.dispatch_hold_until;
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value) || value.length === 0) return { malformed: "dispatch_hold_until is not a list with an entry" };
+  const conditions: HoldCondition[] = [];
+  for (const entry of value) {
+    const name = String(entry);
+    const pull = /^remudero#([1-9]\d*)$/.exec(name), build = /^open:(run-([A-Z][A-Z0-9]*-T[1-9]\d*)-[1-9]\d*)$/.exec(name);
+    // Only the task's own open pull request keeps the fleet from starting it, so another task's branch proves nothing.
+    if (build && build[2] === shard.id) conditions.push({ kind: "own_build", id: build[2]!, branch: build[1]!, name });
+    else if (pull) conditions.push({ kind: "pull_request", number: Number(pull[1]), name });
+    else if (/^[A-Z][A-Z0-9]*-T[1-9]\d*$/.test(name)) conditions.push({ kind: "task", id: name, name });
+    else return { malformed: name };
+  }
+  return conditions;
+}
+
+/** Whether core main holds the squash commit of this pull request, whose subject GitHub ends with `(#<n>)`. */
+async function pullRequestOnMain(git: Git, core: string, number: number): Promise<boolean> {
+  const subjects = await git(core, ["log", "origin/main", "--fixed-strings", `--grep=(#${number})`, "--format=%s"]);
+  return subjects.split("\n").some((subject) => subject.trimEnd().endsWith(`(#${number})`));
+}
+
+/** A task is merged when core main holds a commit with its trailer that changes a path outside `plan/`: a filing is not a build. */
+async function taskOnMain(git: Git, core: string, id: string): Promise<boolean> {
+  const commits = await git(core, ["log", "origin/main", "--extended-regexp", `--grep=^Remudero-Task: ${id}[[:space:]]*$`, "--format=%H"]);
+  for (const sha of commits.split("\n").filter(Boolean)) {
+    const paths = await git(core, ["diff-tree", "--no-commit-id", "--name-only", "-r", sha]);
+    if (paths.split("\n").some((path) => path !== "" && !path.startsWith("plan/"))) return true;
+  }
+  return false;
+}
+
+export async function readHoldCondition(condition: HoldCondition, from: HoldConditionSources): Promise<HoldConditionAnswer> {
+  const git = from.git ?? hostWorktreeGitAsync;
+  try {
+    if (condition.kind === "pull_request" ? await pullRequestOnMain(git, from.coreCheckout, condition.number)
+      : await taskOnMain(git, from.coreCheckout, condition.id)) return { reading: "met" };
+  } catch {
+    return { reading: "unreadable" }; // the caller ledgers it and keeps the hold
+  }
+  if (condition.kind === "task") return { reading: "waiting" };
+  if (condition.kind === "pull_request") {
+    const state = (await from.pullRequest(condition.number))?.state;
+    // GitHub can say MERGED before this checkout has fetched the commit: that waits for the next pass.
+    return { reading: state === undefined ? "unreadable" : state === "CLOSED" ? "closed" : "waiting" };
+  }
+  const open = from.openPullRequests();
+  if (open === undefined) return { reading: "unreadable" };
+  for (const { number } of open.filter((row) => row.headRefName === condition.branch)) {
+    // The list names a branch, not whose it is or whether it is a draft, and a draft is not reviewed yet.
+    const live = await from.pullRequest(number);
+    if (live === undefined) return { reading: "unreadable" };
+    if (live.state === "OPEN" && live.branch === condition.branch && live.ownRepository && !live.draft) return { reading: "met", pullRequest: number };
+  }
+  return { reading: "waiting" };
+}
+
+/** The record with its hold replaced by `hold_released`, or why the edit cannot be made without changing anything else. */
+export function releasedRecordText(text: string, reason: string): { text: string } | { refused: string } {
+  const before: unknown = parseYaml(text);
+  if (!Array.isArray(before) || before.length !== 1) return { refused: "the file does not hold exactly one record" };
+  const lines: string[] = [];
+  let inConditions = false;
+  for (const line of text.split("\n")) {
+    if (inConditions && /^(?: {3,}|  -|  \])/.test(line)) continue;
+    inConditions = /^ {2}dispatch_hold_until:/.test(line);
+    if (inConditions || /^ {2}hold_released:/.test(line)) continue;
+    lines.push(/^ {2}dispatch_hold: true\b/.test(line) ? `  hold_released: ${JSON.stringify(reason)}` : line);
+  }
+  const edited = lines.join("\n");
+  const { dispatch_hold: _hold, dispatch_hold_until: _until, hold_released: _earlier, ...rest } = before[0] as Shard;
+  let after: unknown;
+  try { after = parseYaml(edited); } catch (error) { return { refused: `the edited record does not parse: ${String((error as Error).message)}` }; }
+  return isDeepStrictEqual(after, [{ ...rest, hold_released: reason }]) ? { text: edited }
+    : { refused: "removing the hold would change another field" };
+}
+
+export interface HoldReleasePorts extends HoldConditionSources {
+  /** Read on each pass, so a host that names or drops its private catalog needs no restart. */
+  destination: () => PlanDestinationRepository | undefined;
+  /** The paths an earlier pass handed to the landing and that main does not hold yet. */
+  staged: () => ReadonlySet<string>;
+  /** Every ready record in one call, so one pass costs at most one pull request. */
+  land: (at: PlanDestinationRepository, inputs: TaskFileInput[], pin: string) => Promise<TaskFilesLandingResult>;
+  report: (escalation: Escalation) => Promise<unknown>;
+  log: (step: string, extra?: Record<string, unknown>) => void;
+  clock?: Clock;
+}
+
+function closedPrerequisiteReport(task: string, names: readonly string[]): Escalation {
+  const release = "Decide whether the task still needs the hold";
+  return {
+    class: "MANUAL", taskId: `HOLD:${task}:${names.join("+")}`,
+    summary: `${task} waits for ${names.join(", ")}, which closed without merging`,
+    detail: `The hold on ${task} names ${names.join(", ")}. That pull request is closed and not merged, so the hold can never end by itself.`,
+    options: [
+      { label: release, detail: "Name the pull request that replaced it in dispatch_hold_until, or remove the hold.", kind: { type: "operator-only" } },
+      { label: "Retire the task", detail: "Retire it if the closed pull request made it pointless.", kind: { type: "operator-only" } },
+    ],
+    recommendation: release,
+    consequence: `${task} stays queued and is never built.`,
+  };
+}
+
+function closedBuildReport(task: string, number: number): Escalation {
+  const rebuild = "Let the fleet build it";
+  return {
+    class: "MANUAL", taskId: `HOLD:${task}:closed-build:${number}`,
+    summary: `${task} can be built again: its pull request #${number} closed without merging`,
+    detail: `The hold on ${task} ended when its finished build opened as #${number}. That pull request is now closed and not merged, so nothing keeps the fleet from building the task.`,
+    options: [
+      { label: rebuild, detail: "Do nothing if the closed build is no longer wanted.", kind: { type: "operator-only" } },
+      { label: "Hold it again", detail: "Set dispatch_hold again if the closed build will be reopened.", kind: { type: "operator-only" } },
+    ],
+    recommendation: rebuild,
+    consequence: `The fleet starts ${task} when its turn comes.`,
+  };
+}
+
+/** A task whose hold ended for its own open pull request is buildable again once that one closes unmerged: say so once. */
+async function reportClosedBuilds(deps: HoldReleasePorts, at: PlanDestinationRepository, git: Git, settled: Map<string, string>): Promise<void> {
+  const open = deps.openPullRequests();
+  if (open === undefined) return;
+  // `git grep` exits 1 on no match, so the id line, which every catalog holds, is asked for too.
+  const listing = await git(at.checkoutDir, ["grep", "-n", "-E", "-e", "^  hold_released: .*open:run-", "-e", "^- id:", "origin/main", "--", heldShardDir(at.checkoutDir)],
+    { maxBuffer: 64 * 1024 * 1024 });
+  for (const [, task, pull] of listing.matchAll(/:  hold_released: .*?open:run-([A-Z][A-Z0-9]*-T\d+)-\d+ as remudero#(\d+)/g)) {
+    const number = Number(pull), key = `${task}#${number}`;
+    if (settled.has(key) || open.some((row) => row.number === number)) continue;
+    const state = (await deps.pullRequest(number))?.state;
+    if (state !== "CLOSED" && state !== "MERGED") continue;
+    settled.set(key, state);
+    if (state === "MERGED") continue;
+    deps.log(HOLD_RELEASE_STEP, { hold_task: task, outcome: "build_closed", buildable: true, pr_number: number });
+    await deps.report(closedBuildReport(task!, number));
+  }
+}
+
+/** One pass. `settled` remembers each record whose answer cannot change until its bytes do, so it is ledgered once. */
+export async function releaseFinishedHolds(deps: HoldReleasePorts, settled: Map<string, string>): Promise<void> {
+  const git = deps.git ?? hostWorktreeGitAsync;
+  const at = deps.destination();
+  if (at === undefined) return;
+  const listing = await git(at.checkoutDir, ["grep", "-n", "-e", "^  dispatch_hold: true", "-e", "^- id:", "origin/main", "--", heldShardDir(at.checkoutDir)],
+    { maxBuffer: 64 * 1024 * 1024 });
+  await reportClosedBuilds(deps, at, git, settled);
+  const paths = heldShardPaths(listing.replace(/^origin\/main:/gm, ""));
+  if (paths.length === 0) return;
+  const { sha, files } = await readOpsCheckoutAtMain(at.checkoutDir, { paths }, (args) => git(at.checkoutDir, args, { maxBuffer: 1 << 26 }));
+  const staged = deps.staged();
+  const ready: Array<{ input: TaskFileInput; settle: (landed: TaskFilesLandingResult) => void }> = [];
+  for (const { path, shard } of heldQueuedShards([...files].map(([path, file]) => ({ path, text: file.text })))) {
+    const conditions = holdConditions(shard);
+    if (conditions === undefined || staged.has(path)) continue;
+    const text = files.get(path)!.text, task = String(shard.id);
+    const answer = (outcome: string, fields: Record<string, unknown> = {}): void => {
+      const digest = createHash("sha256").update(JSON.stringify([text, outcome, fields])).digest("hex");
+      if (settled.get(task) === digest) return;
+      settled.set(task, digest);
+      deps.log(HOLD_RELEASE_STEP, { hold_task: task, path, outcome, ...fields });
+    };
+    if ("malformed" in conditions) { answer("malformed", { entry: conditions.malformed }); continue; }
+    const readings = new Map<string, HoldConditionReading>(), met: string[] = [];
+    for (const condition of conditions) {
+      const { reading, pullRequest } = await readHoldCondition(condition, deps);
+      readings.set(condition.name, reading);
+      met.push(pullRequest === undefined ? condition.name : `${condition.name} as remudero#${pullRequest}`);
+    }
+    const read = Object.fromEntries(readings);
+    const closed = [...readings].filter(([, reading]) => reading === "closed").map(([name]) => name);
+    if (closed.length > 0) {
+      const known = settled.get(task);
+      answer("prerequisite_closed", { conditions: read });
+      if (settled.get(task) !== known) await deps.report(closedPrerequisiteReport(task, closed));
+      continue;
+    }
+    if ([...readings.values()].some((reading) => reading !== "met")) { answer("waiting", { conditions: read }); continue; }
+    const day = (deps.clock ?? systemClock).iso().slice(0, 10);
+    const reason = `${day}: every condition is met (${met.join(", ")})`;
+    const edited = releasedRecordText(text, reason);
+    if ("refused" in edited) { answer("refused", { reason: edited.refused, conditions: read }); continue; }
+    ready.push({
+      input: { relPath: path, content: edited.text, claim: `The hold on ${task} ends because every condition it names is met`,
+        proof: `grep: hold_released: "${day} in ${path}` },
+      settle: (landed) => {
+        const refusal = [...landed.refused, ...landed.setAside].find((entry) => entry.path === path);
+        const accepted = landed.landed.includes(path) || landed.waiting.includes(path);
+        if (refusal !== undefined || !accepted) answer("refused", { reason: refusal?.reason ?? landed.error ?? "the landing staged nothing", conditions: read });
+        else answer("released", { reason, conditions: read, pr_url: landed.prUrl ?? null });
+      },
+    });
+  }
+  if (ready.length === 0) return;
+  const landed = await deps.land(at, ready.map(({ input }) => input), sha);
+  for (const { settle } of ready) settle(landed);
+}
+
+/** The daemon's timer. A pass still running makes the next tick a no-op, and a failed pass is ledgered, never thrown. */
+export function startHoldRelease(deps: HoldReleasePorts, intervalMs = HOLD_RELEASE_INTERVAL_MS): { close: () => void } {
+  const settled = new Map<string, string>();
+  let running = false;
+  const timer = setInterval(() => {
+    if (running) return;
+    running = true;
+    void releaseFinishedHolds(deps, settled)
+      .catch((error: unknown) => deps.log(HOLD_RELEASE_STEP, { outcome: "pass_failed", reason: String((error as Error)?.message ?? error).slice(0, 300) }))
+      .finally(() => { running = false; });
+  }, intervalMs);
+  timer.unref();
+  return { close: () => clearInterval(timer) };
+}

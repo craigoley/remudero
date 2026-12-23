@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { open, stat } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import { instanceBoardSnapshotSeed } from "./board-snapshot-cache.js";
 import { appendLedger } from "./ledger.js";
 import { readLedgerUnionRawLinesAsync, rotationStatKey, type LedgerCorpusEntry, type LedgerGrepFsDeps, type LedgerUnionRawRead, type LedgerUnionRawReadOptions } from "./ledger-union.js";
 import { TASK_STATUSES, type Plan } from "./plan.js";
@@ -357,12 +358,14 @@ const independentQueueGateways = new Map<string, GitHub>();
 
 /** W1-T6246 — the independent queue figure's gateway, one per repository for the process's life. It never spawns gh
  *  on the calling thread: `warm()` walks on a worker and reads serve the facts it last held. A per-pass gateway
- *  was cold every pass, so projectPlan walked GitHub synchronously on the daemon loop (89.6 s, live profile). */
+ *  was cold every pass, so projectPlan walked GitHub synchronously on the daemon loop (89.6 s, live profile).
+ *  W1-T18482: it starts from the instance's snapshot file and then keeps only its own rows. It never shares the board's
+ *  copy, which it checks, nor writes the board's file. */
 export function independentQueueGateway(owner: string, repo: string): GitHub {
   const key = `${owner}/${repo}`;
   let gateway = independentQueueGateways.get(key);
   if (!gateway) {
-    gateway = buildBatchedGithub(owner, repo, { offLoop: true });
+    gateway = buildBatchedGithub(owner, repo, { offLoop: true, snapshotCache: instanceBoardSnapshotSeed(owner, repo) });
     independentQueueGateways.set(key, gateway);
   }
   return gateway;

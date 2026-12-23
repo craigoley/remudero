@@ -30,6 +30,7 @@ import { spawnSync } from "node:child_process";
 import { certainHeadRefusals, extractTaskTrailerId, parseAcceptanceBlock, parseWhitelistedProof, resolvePlanCriteriaAtHead } from "../src/lib/review.js";
 import { DEFAULT_GH_READ_CADENCE_S, ghReadCadenceDecision, ghReadCadenceStampPath, readGhReadCadenceStampMs, stampGhRead } from "../src/lib/github-transport.js";
 import { isMainModule } from "./lib/argv.mjs";
+import { withClosestTitle } from "./lib/closest-test-title.mjs";
 import { git, gitOrThrow } from "./lib/git.mjs";
 
 const ZERO_SHA = /^0+$/;
@@ -153,7 +154,7 @@ export function refusalsAtSha(repoRoot, sha, criteria) {
   if (git(["cat-file", "-e", `${sha}^{commit}`], { cwd: repoRoot }).status !== 0) return undefined;
   const dir = extractProofTree(repoRoot, sha, criteria);
   try {
-    return certainHeadRefusals(criteria, dir);
+    return withClosestTitle(certainHeadRefusals(criteria, dir), dir);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
