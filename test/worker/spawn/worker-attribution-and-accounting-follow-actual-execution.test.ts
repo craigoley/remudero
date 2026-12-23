@@ -9,7 +9,7 @@ import {
   collectWorkerResult,
   createClaudeExecutableCache,
   spawnWorker,
-  workerLedgerFields,
+  workerEvidenceFields, workerLedgerFields,
   type SpawnWorkerArgs,
   type WorkerResult,
 } from "#src/lib/worker.js";
@@ -269,12 +269,12 @@ test("W1-T10956: attempt metrics join actual execution and measured identity wit
   assert.deepEqual(worker.sdkRequest?.effort, { state: "observed", value: "high" });
   assert.deepEqual(worker.sdkRequest?.model, { state: "observed", value: "requested-model" });
   assert.equal(worker.servedModel, "served-by-provider");
-  assert.deepEqual(workerLedgerFields(worker).execution_evidence, worker.executionEvidence);
+  assert.deepEqual(workerEvidenceFields(worker).execution_evidence, worker.executionEvidence);
   assert.deepEqual(worker.executionEvidence?.execution.tokenUsage, {
     state: "observed", value: { input: 0, output: 0, cacheRead: 0, cacheCreation: 0 },
   });
   assert.deepEqual(worker.executionEvidence?.accounting.subscriptionNotionalUsd, { state: "observed", value: 0 });
   assert.equal(worker.executionEvidence?.attemptId.length! > 0, true);
   assert.equal((worker.executionEvidence as WorkerExecutionEvidenceV1 | undefined)?.accounting.invoiceUsd.state, "unavailable");
-  assert.equal(Object.hasOwn(workerLedgerFields(result()), "execution_evidence"), false);
+  assert.equal(Object.hasOwn(workerEvidenceFields(result()), "execution_evidence"), false);
 });
