@@ -31,6 +31,9 @@
 // 16 GiB, with 13 GiB free, that ran at 1 MiB/s and one step held the lock for 2 s. Otherwise the report
 // says how much is free for reuse.
 //
+// ONE AT A TIME. The nightly rung and scripts/disk-relief.mjs both run it, so a run that finds another one's lock deletes
+// nothing and says so. A lock whose owner is gone is taken over.
+//
 // It opens only state_<n>.sqlite and thread_history_<n>.sqlite, never a login or config file.
 //
 // USAGE  node codex-history-live.mjs <codex-dir> [--dry-run] [--sessions <dir>]...
@@ -39,6 +42,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { takeLock } from "../scripts/disk-relief.mjs";
 
 const MOUNT = "/home/node/.codex";
 const HISTORY_TABLES = ["thread_items", "thread_turns", "thread_realtime_items", "thread_history_projection_state"];
@@ -249,11 +253,14 @@ function checkpoint(db, schemas) {
   }
 }
 
+const lock = path.join(tree, ".codex-history-live.lock");
+let holds = false;
 try {
   const states = files(/^state_\d+\.sqlite$/);
   const unknown = findSessions();
   if (states.length === 0) say("deleted nothing — no Codex state database (state_*.sqlite) in this tree");
   else if (unknown && !dryRun) say(`deleted nothing — ${unknown}, so no rollout was proved gone`);
+  else if (!dryRun && !(holds = takeLock(lock))) say("deleted nothing — another run is pruning this tree now");
   else {
     say(unknown ? `an upper limit only — ${unknown}, and a real run would delete nothing` : `rollouts looked for in ${sessionsDirs.join(", ")}`);
     for (const f of states) boundOne(f, files(/^thread_history_\d+\.sqlite$/));
@@ -261,4 +268,6 @@ try {
 } catch (e) {
   say(`failed — ${String(e?.message ?? e).split("\n")[0]}; each committed batch stays`);
   process.exitCode = 1;
+} finally {
+  if (holds) fs.rmSync(lock, { force: true });
 }

@@ -252,6 +252,37 @@ export function pressureWidth(sample: HostPressure | undefined, current: number,
   return kept;
 }
 
+/** One reading of the host's cumulative CPU ticks (the first line of /proc/stat). */
+export interface HostCpuTimes {
+  atMs: number;
+  /** Ticks idle, waiting on I/O, or running low-priority (nice) work: what a niced proof can have. */
+  yielding: number;
+  total: number;
+}
+
+/** PSI's avg10 window: CPU given up is measured over the same span the stall reading covers (W1-T18014). */
+const HOST_CPU_WINDOW_MS = 10_000;
+
+/** The host's CPU ticks now, or undefined where /proc/stat does not read as expected (macOS, a masked /proc). */
+export function readHostCpuTimes(nowMs: number, read: (path: string) => string = (path) => readFileSync(path, "utf8")): HostCpuTimes | undefined {
+  let line: string | undefined;
+  try {
+    line = /^cpu +(\d+(?: \d+){7,})/.exec(read("/proc/stat"))?.[1];
+  } catch {
+    return undefined; // no /proc/stat here: the stall reading decides alone
+  }
+  if (line === undefined) return undefined;
+  // user nice system idle iowait irq softirq steal; the guest columns after them are already inside user and nice.
+  const ticks = line.split(" ").slice(0, 8).map(Number);
+  return { atMs: nowMs, yielding: ticks[1]! + ticks[3]! + ticks[4]!, total: ticks.reduce((sum, n) => sum + n, 0) };
+}
+
+/** Cores idle or on low-priority work between two readings; undefined when the counters have not moved. */
+export function givenUpCores(from: HostCpuTimes | undefined, to: HostCpuTimes | undefined, cores: number): number | undefined {
+  if (from === undefined || to === undefined || to.total <= from.total) return undefined;
+  return cores * Math.min(1, Math.max(0, to.yielding - from.yielding) / (to.total - from.total));
+}
+
 /** W1-T15002: the step one CPU admission wait writes, with its reading, the host-wide in-flight count and its wait. */
 export const PROOF_CPU_ADMISSION_WAIT_STEP = "proof.cpu_admission_wait";
 /** How often a waiting proof re-reads CPU pressure; PSI's avg10 moves within seconds. */
@@ -264,14 +295,18 @@ export interface ProofCpuReading {
   sample?: HostPressure;
   /** Live proof and test-child leases host-wide, before this one. */
   inFlight: number;
-  /** {@link pressureWidth}: the host's unstalled cores at this reading. */
+  /** {@link pressureWidth}, or {@link givenUpCores} rounded down when that is more. */
   width: number;
+  /** {@link givenUpCores} at this reading, where two CPU readings were at hand (W1-T18014). */
+  givenUp?: number;
 }
 
 export interface ProofCpuAdmissionPorts {
   /** The host-wide lease directory; it defaults beside the shared test slots ({@link resolveTestSlotDir}). */
   dir?: string;
   readPressure?: () => HostPressure | undefined;
+  /** Defaults to {@link readHostCpuTimes}; a caller that injects `readPressure` alone reads no real CPU times. */
+  readCpuTimes?: (nowMs: number) => HostCpuTimes | undefined;
   clock?: Clock;
   sleep?: (ms: number) => Promise<unknown>;
   pollMs?: number;
@@ -310,13 +345,18 @@ function liveProofCpuLeases(dir: string, ports: ProofCpuAdmissionPorts, nowMs: n
   return live;
 }
 
-/** Whether one more proof child starts now: while the host's unstalled cores exceed the live leases (no fixed count). */
-export function readProofCpuAdmission(ports: ProofCpuAdmissionPorts = {}): ProofCpuReading {
+/**
+ * Whether one more proof child starts now: while the host's unstalled cores exceed the live leases (no fixed count).
+ * W1-T18014: PSI's stall share counts low-priority work that waits, so on a full host it reads about 90% whatever the
+ * mix is. `givenUp`, the cores idle or on such work, admits a proof that share alone would hold; it never holds one.
+ */
+export function readProofCpuAdmission(ports: ProofCpuAdmissionPorts = {}, givenUp?: (cores: number) => number | undefined): ProofCpuReading {
   const sample = (ports.readPressure ?? readHostPressure)();
   if (sample?.cpuStallPercent === undefined) return { admit: true, inFlight: 0, width: pressureWidth(sample, 1) };
   const inFlight = liveProofCpuLeases(proofCpuLeaseDir(ports), ports, (ports.clock ?? systemClock).now());
-  const width = pressureWidth(sample, 1);
-  return { admit: width > inFlight, sample, inFlight, width };
+  const spare = givenUp?.(Math.floor(sample.cores));
+  const width = Math.max(pressureWidth(sample, 1), Math.floor(spare ?? 0));
+  return { admit: width > inFlight, sample, inFlight, width, ...(spare !== undefined ? { givenUp: spare } : {}) };
 }
 
 function holdProofCpuLease(ports: ProofCpuAdmissionPorts): ProofCpuAdmission {
@@ -343,17 +383,28 @@ function holdProofCpuLease(ports: ProofCpuAdmissionPorts): ProofCpuAdmission {
 export async function acquireProofCpuAdmission(ports: ProofCpuAdmissionPorts = {}): Promise<ProofCpuAdmission> {
   const clock = ports.clock ?? systemClock;
   const startedMs = clock.now();
+  const readTimes = ports.readCpuTimes ?? (ports.readPressure === undefined ? readHostCpuTimes : () => undefined);
+  const times: HostCpuTimes[] = [];
+  const sampleTimes = (): void => {
+    const now = readTimes(clock.now());
+    if (now === undefined) return;
+    times.push(now);
+    while (times.length > 2 && now.atMs - times[1]!.atMs >= HOST_CPU_WINDOW_MS) times.shift();
+  };
   let reading = readProofCpuAdmission(ports);
   let waited = false;
   while (!reading.admit) {
+    if (!waited) sampleTimes();
     waited = true;
     await (ports.sleep ?? sleepAsync)(ports.pollMs ?? PROOF_CPU_ADMISSION_POLL_MS);
-    reading = readProofCpuAdmission(ports);
+    sampleTimes();
+    reading = readProofCpuAdmission(ports, (cores) => givenUpCores(times[0], times.at(-1), cores));
   }
   if (reading.sample === undefined) return { release() {} };
   if (waited) {
     ports.log?.(PROOF_CPU_ADMISSION_WAIT_STEP, { cpu_stall_percent: reading.sample.cpuStallPercent, cores: reading.sample.cores,
-      width: reading.width, in_flight: reading.inFlight, wait_ms: clock.now() - startedMs });
+      width: reading.width, in_flight: reading.inFlight, wait_ms: clock.now() - startedMs,
+      ...(reading.givenUp !== undefined ? { given_up_cores: Math.round(reading.givenUp * 100) / 100 } : {}) });
   }
   return holdProofCpuLease(ports);
 }
@@ -916,6 +967,19 @@ function outsideRecordedNamespace(pid: string, held: TestSlotHolder, read: (path
   return /^[0-9a-f]{12}$/.test(held.host) && containers.length === 1 && !containers[0]!.startsWith(held.host);
 }
 
+/**
+ * W1-T18016: true when a listed process is gone by the time it is read. It cannot hide a live namespace: while a pid
+ * namespace has any member its init lives, and an init that outlives the scan is in the listing and read there. If the
+ * gone process was that init, the kernel ended every member with it.
+ */
+function exitedDuringScan(pid: string, read: (path: string) => string): boolean {
+  try { read(`/proc/${pid}/status`); return false; }
+  catch (error) {
+    // Only "no such process" proves an exit; a refused or failed read is false, so the caller keeps the hold.
+    return goneProcess(error);
+  }
+}
+
 /** Namespace-id reuse or complete absence proves the old namespace's whole tree ended (W1-T12504). */
 export function probeRecordedPidNamespace(held: TestSlotHolder, host: ReservedTreeProbeHost = {}): ReservedTreeEvidence {
   const evidence = (state: ReservedTreeEvidence["state"], reason: string): ReservedTreeEvidence => ({
@@ -980,7 +1044,8 @@ export function probeRecordedPidNamespace(held: TestSlotHolder, host: ReservedTr
       } catch (error) {
         // W1-T17038: the sweep's non-root user cannot read another user's link, so decide from what it can read.
         try { if (outsideRecordedNamespace(pid, held, read)) continue; }
-        catch { /* Reason: the fallback could not read this entry either, so the first error stands and keeps the hold. */ }
+        catch { /* Reason: the fallback could not read this entry either, so only a proven exit below can excuse it. */ }
+        if (exitedDuringScan(pid, read)) continue;
         unreadable.push(`${pid}: ${String(error)}`);
       }
     }
@@ -1862,7 +1927,16 @@ export interface NamespaceSweepRow {
   slot: string;
   outcome: "released" | "kept" | "skipped";
   reason: string;
+  /** W1-T18016: silent for {@link NAMESPACE_SWEEP_STUCK_MS} or more and still neither proven ended nor seen alive. */
+  stuck?: true;
 }
+
+/** W1-T18016: how long a slot must be silent before the sweep runs its proof. Terminal evidence decides, never age, so a
+ *  record that states no cadence is judged after one beat's time, not after {@link TEST_SLOT_LEASE_MS}. */
+export const NAMESPACE_SWEEP_SILENT_MS = TEST_SLOT_HEARTBEAT_MS;
+
+/** W1-T18016: past this silence a slot the sweep cannot judge is reported, no longer kept without a word. */
+export const NAMESPACE_SWEEP_STUCK_MS = 5 * 60_000;
 
 /**
  * W1-T15858 — free the slots of a container that is gone, from the host's initial pid namespace. A waiter inside a
@@ -1872,8 +1946,9 @@ export interface NamespaceSweepRow {
  * the recorded namespace after a complete scan, or its init started after the owner) and releases on "ended". When that
  * proof is inconclusive (a non-root host cannot read every /proc entry), it asks docker whether the owner container
  * still exists ({@link ownerContainerGone}).
- * Nothing new counts as evidence; heartbeat silence alone never releases. Only an aged foreign hold on this boot is
- * judged, each under the slot mutation guard, and the unlink re-checks the exact inode and bytes. It takes no slot.
+ * Nothing new counts as evidence; heartbeat silence alone never releases. Only a foreign hold on this boot silent past
+ * {@link NAMESPACE_SWEEP_SILENT_MS} is judged, each under the slot mutation guard, and the unlink re-checks the exact
+ * inode and bytes. It takes no slot.
  */
 export function sweepEndedNamespaceTestSlots(dir: string, opts: {
   host?: ReservedTreeProbeHost;
@@ -1906,12 +1981,14 @@ export function sweepEndedNamespaceTestSlots(dir: string, opts: {
       const age = judgeTestSlotHoldAge(held, { hostname: (opts.hostname ?? hostname)(), bootId: boot, pidNs: waiterNs,
         slotDir: dir, slot: Number(name.slice(5, -5)) }, clock.now());
       if (age === undefined) return row("skipped", "owner is local to this namespace: its own waiters judge it");
-      if (!age.aged) return row("kept", `foreign hold within its bound (${age.silentMs} ms silent of ${age.boundMs})`);
+      const boundMs = Math.min(age.boundMs, NAMESPACE_SWEEP_SILENT_MS);
+      if (age.silentMs <= boundMs) return row("kept", `foreign hold within its bound (${age.silentMs} ms silent of ${boundMs})`);
       const namespace = probeRecordedPidNamespace(structuredClone(held), opts.host ?? {});
       const evidence = namespace.state === "unknown" ? ownerContainerGone(held, takeCensus()) : namespace;
       if (evidence.state !== "ended") {
-        return row("kept", `owner not proven gone: pid namespace probe: ${namespace.reason}` +
+        const kept = row("kept", `owner not proven gone: pid namespace probe: ${namespace.reason}` +
           (evidence === namespace ? "" : `; container census: ${evidence.reason}`));
+        return namespace.state === "unknown" && age.silentMs >= NAMESPACE_SWEEP_STUCK_MS ? { ...kept, stuck: true } : kept;
       }
       const result = reclaimStaleLock(path, {
         parseHolder: raw => ({ holder: parseTestSlotHolder(raw) }),
