@@ -569,9 +569,79 @@ export function sharedPauseReadCache(repoRoot: string, opts: { dir?: string; clo
   return cache;
 }
 
+/** One POST of the pause read, answered as status, content type and body. */
+export type SharedPausePost = (url: string, body: string) => Promise<{ status: number; type: string | null; body: string }>;
+
+/** PRIMARY CONTROL: a pause read over the open connection gives up after this and git reads instead, inside git's own bound. */
+const SHARED_PAUSE_POST_TIMEOUT_MS = 3_000;
+/** After a read over the connection failed, git answers for this long before the connection is tried again. */
+export const SHARED_PAUSE_POST_RETRY_MS = 60_000;
+
+const UPLOAD_PACK_RESULT = "application/x-git-upload-pack-result";
+export const postSharedPause: SharedPausePost = async (url, body) => {
+  const response = await fetch(url, {
+    method: "POST",
+    redirect: "error",
+    headers: { "content-type": "application/x-git-upload-pack-request", accept: UPLOAD_PACK_RESULT, "git-protocol": "version=2" },
+    body,
+    signal: AbortSignal.timeout(SHARED_PAUSE_POST_TIMEOUT_MS),
+  });
+  return { status: response.status, type: response.headers.get("content-type"), body: await response.text() };
+};
+
+const pktLine = (text: string): string => (text.length + 4).toString(16).padStart(4, "0") + text;
+
+/** Git's own protocol v2 `ls-refs`, asking for the pause ref alone (gitprotocol-v2, "ls-refs"). */
+const sharedPauseLsRefs = (): string => `${pktLine("command=ls-refs\n")}${pktLine("object-format=sha1")}0001${pktLine(`ref-prefix ${sharedPauseRef()}\n`)}0000`;
+
+/** An `ls-refs` answer as `git ls-remote` prints it; undefined unless every line is a ref and the answer is complete. */
+function lsRemoteOf(answer: string): string | undefined {
+  let out = "";
+  for (let at = 0; ;) {
+    const size = /^[0-9a-f]{4}$/.test(answer.slice(at, at + 4)) ? Number.parseInt(answer.slice(at, at + 4), 16) : -1;
+    if (size === 0) return at + 4 === answer.length ? out : undefined;
+    if (size <= 4 || at + size > answer.length) return undefined;
+    const line = /^([0-9a-f]{40}) (refs\/\S+)\n$/.exec(answer.slice(at + 4, at + size));
+    if (!line) return undefined;
+    // A prefix also matches longer names, which `git ls-remote` with the whole name does not.
+    if (line[2] === sharedPauseRef()) out += `${line[1]}\t${line[2]}\n`;
+    at += size;
+  }
+}
+
+/**
+ * W1-T18466: the pause read without a process. `git ls-remote` starts three for each read, and every daemon reads
+ * about every two seconds: 441 reads in 180 s on 2026-12-23. This asks the same address the same question over a
+ * connection that stays open. Only a complete, well-formed answer counts. Anything else is undefined and git reads
+ * instead, so an unreachable origin still answers `unreachable` and holds.
+ */
+function sharedPauseReadOver(post: SharedPausePost, repoRoot: string): () => Promise<{ status: number; stdout: string } | undefined> {
+  let endpoint: string | null | undefined;
+  let retryAt = 0;
+  return async () => {
+    if (endpoint === undefined) {
+      const commonDir = gitCommonDirOf(repoRoot);
+      const url = commonDir === undefined ? undefined : originUrlOf(commonDir);
+      endpoint = url && /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+$/.test(url) ? `${url}/git-upload-pack` : null;
+    }
+    if (endpoint === null || systemClock.now() < retryAt) return undefined;
+    try {
+      const answer = await post(endpoint, sharedPauseLsRefs());
+      const stdout = answer.status === 200 && answer.type === UPLOAD_PACK_RESULT ? lsRemoteOf(answer.body) : undefined;
+      if (stdout !== undefined) return { status: 0, stdout };
+    } catch {
+      // deliberate: a failed read is no verdict; git makes this one, and its failure is the one that holds.
+    }
+    retryAt = systemClock.now() + SHARED_PAUSE_POST_RETRY_MS;
+    return undefined;
+  };
+}
+
 /** Live git scoped to repoRoot. Reuse gitTriageClaimReserver's empty-tree hash-object /
  * orphan commit-tree recipe so operators can inspect a stuck hold with familiar git show. */
-export function realSharedPauseGitDeps(repoRoot: string, cache: SharedPauseReadCache | undefined = sharedPauseReadCache(repoRoot)): SharedPauseGitDeps {
+export function realSharedPauseGitDeps(repoRoot: string, cache: SharedPauseReadCache | undefined = sharedPauseReadCache(repoRoot),
+  /** Under the test runner there is no default, so no test asks the live origin. */
+  post: SharedPausePost | undefined = process.env.NODE_TEST_CONTEXT === undefined ? postSharedPause : undefined): SharedPauseGitDeps {
   const argv = (args: string[]): string[] => ["-C", repoRoot, ...args];
   const isPauseRead = (args: string[]): boolean => args.length === 3 && args[0] === "ls-remote" && args[1] === "origin" && args[2] === sharedPauseRef();
   const direct = (args: string[]): { status: number; stdout: string } => {
@@ -628,19 +698,22 @@ export function realSharedPauseGitDeps(repoRoot: string, cache: SharedPauseReadC
       (error: { code?: unknown }) => resolve({ status: typeof error.code === "number" ? error.code : 1, stdout: "" }),
     );
   });
+  const overConnection = post && sharedPauseReadOver(post, repoRoot);
+  const readAsync = async (args: string[]): Promise<{ status: number; stdout: string }> =>
+    (isPauseRead(args) ? await overConnection?.() : undefined) ?? directAsync(args);
   return {
     run,
     // W1-T14707: this intentionally bypasses both verdict and in-flight host caches. A post-wait
     // control check must observe a PAUSE that another host published during the wait.
     runAsyncFresh: async (args) => {
-      if (!cache || !isPauseRead(args)) return directAsync(args);
+      if (!cache || !isPauseRead(args)) return readAsync(args);
       cache.drop();
-      const read = await directAsync(args);
+      const read = await readAsync(args);
       cache.write(read);
       return read;
     },
     runAsync: async (args) => {
-      if (!cache || !isPauseRead(args)) return directAsync(args);
+      if (!cache || !isPauseRead(args)) return readAsync(args);
       const fresh = cache.read();
       if (fresh) return fresh;
       // W1-T15603: one in-flight read per host; an async reader behind it takes its verdict instead of starting another.
@@ -652,7 +725,7 @@ export function realSharedPauseGitDeps(repoRoot: string, cache: SharedPauseReadC
       try {
         const landed = claim.kind === "holder" ? cache.read() : undefined;
         if (landed) return landed;
-        const read = await directAsync(args);
+        const read = await readAsync(args);
         cache.write(read);
         return read;
       } finally {
