@@ -2286,6 +2286,12 @@
       "title": "Staged worker MCP isolation",
       "summary": "This policy is default off: no production caller supplies `mcpIsolation` today. It changes neither",
       "grepHint": "Staged worker MCP isolation"
+    },
+    {
+      "path": "docs/worker-report.md",
+      "title": "Original Worker Report",
+      "summary": "Source run: W1-T16171-1797814396740",
+      "grepHint": "Original Worker Report"
     }
   ]
 }
