@@ -24,6 +24,7 @@ import { findTaskInCatalogs } from "./task-lookup.js";
 import { defaultIsPidAlive } from "./drain-lock.js";
 import { NEEDS_HUMAN_LABEL } from "./poll-interval.js";
 import { escalationIssueRepositories, issueUrlRepository } from "./escalate.js";
+import { EXTERNAL_DATA_VERDICT } from "./block-reason.js";
 import { isHolderStale } from "./fs-race-safe.js";
 import { isTestRunner } from "./live-write-guard.js";
 import { boardRefreshRollup, instanceBoardSnapshotCache, type BoardSnapshotCache } from "./board-snapshot-cache.js";
@@ -37,6 +38,7 @@ import {
   combinedStatusRestArgs,
   createGhCallPacer,
   fetchBoardPrsRest,
+  type BoardFetchResult,
   fetchLabelledIssuesRest,
   type GhCallPacer,
   mapRestPr,
@@ -3537,8 +3539,31 @@ function environmentChangedSince(
   return before !== undefined && afterShas.some((sha) => sha !== before.sha);
 }
 
+/** W1-T18448: the preflight check behind each verdict that refuses a run without proof, and its row's field for a pass. */
+const PREFLIGHT_CHECKS: Readonly<Record<string, { step: string; proven: string }>> = {
+  blocked_containment: { step: "containment.probe", proven: "contained" },
+  blocked_isolation: { step: "isolation.probe", proven: "isolated" },
+};
+
+/** W1-T18448: true when the check that refused a run was proven (for any task) strictly after `blockMs`, on `provider`
+ *  when the refused row named one. It shortens a wait, never a check: the next run proves its own or is refused again. */
+function checkProvenSince(
+  lines: ReadonlyArray<Record<string, unknown>>,
+  blockMs: number,
+  check: { step: string; proven: string },
+  provider: string | undefined,
+  index: LedgerIndex | undefined,
+): boolean {
+  return indexedStepRows(lines, check.step, index).some((line) =>
+    line.step === check.step && line[check.proven] === true && (provider === undefined || line.provider === provider) &&
+    typeof line.ts === "string" && Date.parse(line.ts) > blockMs);
+}
+
 /** W1-T7533: the first back-off a released `failed`/`no_pr` latch serves; each consecutive latch doubles it. */
 export const INDEPENDENT_BLOCK_BASE_BACKOFF_MS = 60 * 60 * 1000;
+/** The stops that release on a back-off plus new evidence. Data a build could not fetch arrives as a merge or a changed
+ *  record, and until this list named that stop nothing could start such a task again. */
+const LATCH_RELEASING_VERDICTS: ReadonlySet<string> = new Set(["failed", "no_pr", EXTERNAL_DATA_VERDICT]);
 /** W1-T7533: the ledger step a writer records once per released latch, keyed by `blocking_run_id`. */
 export const INDEPENDENT_BLOCK_RELEASED_STEP = "dispatch.independent_block_released";
 
@@ -3590,7 +3615,7 @@ const WORKER_RESULT_STEPS: ReadonlySet<string> = new Set(["recon.done", "impleme
  *  `ts` anywhere. A reader feeding it only plan tasks' rows must keep these too. */
 export const PROJECTION_STEP_READS: ReadonlySet<string> = new Set([
   "pr.opened", "review.posted", PLAN_ONLY_REVIEW_MARKER_STEP, "daemon.boot", "verdict", "verdict.merged",
-  "escalation.issue_opened", "primary_shadow.issue_published", ...WORKER_RESULT_STEPS,
+  "escalation.issue_opened", "primary_shadow.issue_published", "containment.probe", "isolation.probe", ...WORKER_RESULT_STEPS,
 ]);
 /** W1-T8676: the reasons `workerErrorVerdict` (src/run-task.ts) gives a non-budget worker error. W1-T9034: only the
  *  fallback for a verdict row carrying neither `stage` nor `subtype`, since `failOnWorkerError` may overwrite it. */
@@ -3677,7 +3702,8 @@ export function isIdenticalPrOpenRefusal(
 
 /** W1-T7533: a `failed`/`no_pr` latch blocked the run.start that alone could clear it. It now releases
  * once main moved (a merge credit after the block) or the task's contract revision changed, AND the block
- * is older than a back-off doubling per consecutive latch. Other verdict classes keep their own rules.
+ * is older than a back-off doubling per consecutive latch. A stop for data the build could not fetch follows the
+ * same rule. Other verdict classes keep their own rules.
  * W1-T8676: a `failed` latch from a worker error releases at once when the same provider later ends a worker
  * call clean, for any task: the task did nothing wrong, and that row is the evidence the provider is back.
  * W1-T17685: when the latched run's PR open was refused exactly as the task's previous refused one, a merge is no evidence
@@ -3699,6 +3725,9 @@ export function independentFailureLatch(
   const environmentalRuns = new Set<string>();
   let environmentalBlockMs: number | undefined;
   let environmentalBlockHost: string | undefined;
+  // W1-T18448: the run and the check behind the latest environmental block, and the provider each refused check ran on.
+  let refusedCheck: { runId: string; step: string; proven: string } | undefined;
+  const refusedProviders = new Map<string, string>();
   // W1-T17841: the run whose refusal still blocks. A later run that ends another way clears it, and so does
   // the start of a run that the released latch allowed. A re-offer's start alone does not: it is spent, not judged.
   let harnessRefusalRun: string | undefined;
@@ -3748,6 +3777,10 @@ export function independentFailureLatch(
     }
     if (typeof line.step === "string" && WORKER_RESULT_STEPS.has(line.step) && typeof line.run_id === "string" &&
       typeof line.provider === "string") providerByRun.set(line.run_id, line.provider);
+    if (typeof line.run_id === "string" && typeof line.provider === "string" &&
+      Object.values(PREFLIGHT_CHECKS).some((check) => check.step === line.step && line[check.proven] === false)) {
+      refusedProviders.set(`${line.step} ${line.run_id}`, line.provider);
+    }
     if (line.step === "verdict" && typeof line.run_id === "string") {
       stageByRun.set(line.run_id, line.stage);
       causeByRun.set(line.run_id, line.cause);
@@ -3818,12 +3851,14 @@ export function independentFailureLatch(
         environmentalRuns.add(runId || String(line.ts)); // by run: a rotated ledger can carry one block's row twice
         environmentalBlockMs = Number.isFinite(ms) ? ms : undefined;
         environmentalBlockHost = typeof line.host === "string" ? line.host : undefined;
+        const check = PREFLIGHT_CHECKS[String(line.verdict)];
+        refusedCheck = check && { runId, ...check };
       } else if (last === "blocked") {
         environmentalRuns.clear();
         environmentalBlockMs = undefined;
         environmentalBlockHost = undefined;
       }
-      if (last === "blocked" && !environmental && (line.verdict === "failed" || line.verdict === "no_pr") &&
+      if (last === "blocked" && !environmental && typeof line.verdict === "string" && LATCH_RELEASING_VERDICTS.has(line.verdict) &&
         runId && typeof line.ts === "string" && Number.isFinite(ms)) {
         if (!runLatched) failureStreak += 1;
         failureLatch = { runId, ts: line.ts, ms, verdict: line.verdict };
@@ -3880,10 +3915,14 @@ export function independentFailureLatch(
   if (last === "blocked" && environmentalBlockMs !== undefined) {
     const now = nowMs ?? (index?.rows === lines ? index.latestTsMs : latestLedgerTsMs(lines)) ?? environmentalBlockMs;
     const past = environmentalRuns.size - MAX_ENVIRONMENTAL_REOFFERS;
+    // W1-T18448: the doubled wait stands for a fault that lasts. A check proven since says it is over: one cooldown is enough.
+    const over = past > 0 && refusedCheck !== undefined && checkProvenSince(
+      lines, environmentalBlockMs, refusedCheck, refusedProviders.get(`${refusedCheck.step} ${refusedCheck.runId}`), index);
+    const waitMs = ENVIRONMENTAL_BLOCK_COOLDOWN_MS * 2 ** (over ? 0 : Math.max(0, past));
     if (past > 0
-      ? now - environmentalBlockMs >= ENVIRONMENTAL_BLOCK_COOLDOWN_MS * 2 ** past
+      ? now - environmentalBlockMs >= waitMs
       : environmentChangedSince(lines, environmentalBlockMs, environmentalBlockHost, now, index)) return { blocked: false };
-    retryAtMs = environmentalBlockMs + ENVIRONMENTAL_BLOCK_COOLDOWN_MS * 2 ** Math.max(0, past);
+    retryAtMs = environmentalBlockMs + waitMs;
   }
   return { blocked: last === "blocked", ...(retryAtMs !== undefined ? { retryAtMs } : {}), ...(hold ? { hold } : {}) };
 }
@@ -5150,8 +5189,8 @@ const issueSeedRows = (seed: ReadonlyMap<string, BoardIssueRest> | undefined): B
 const BOARD_PREWARM_WORKER_KIND = "remudero-board-prewarm-walk" as const;
 
 /** What the main thread hands the worker — plain data only, per `workerData`'s structured-clone contract. The
- *  two `known` maps are the SAME delta caches the fetch helpers carry between refreshes; a Map clones
- *  structurally, so the worker's copy is a snapshot, never a live handle into this process's memory. */
+ *  `known` values are what the delta walks stop against; they clone structurally, so the worker's copy is a
+ *  snapshot, never a live handle into this process's memory. */
 interface PrewarmWorkerRequest {
   kind: typeof BOARD_PREWARM_WORKER_KIND;
   owner: string;
@@ -5160,7 +5199,8 @@ interface PrewarmWorkerRequest {
   fetchOpen: boolean;
   fetchMerged: boolean;
   fetchIssues: boolean;
-  knownBoardPrs?: Map<number, BoardPrRest>;
+  /** W1-T18482: each held closed PR's `updatedAt`, all the delta walk reads of it. The rows stay on the main thread. */
+  knownClosed?: Map<number, string>;
   knownIssues?: BoardIssueRest[];
   /** Open PRs whose review state the walk refreshes, so a board recompute never shells one per row. */
   reviewRefs?: Array<{ url: string; headRef: string }>;
@@ -5208,6 +5248,22 @@ function prewarmRunChannel<T, R extends { rows: T[]; truncated: boolean; calls: 
   }
 }
 
+/** W1-T18482: the closed walk against the held rows' stamps. A delta answers ONLY the rows it read, never the held ones:
+ *  a reply with every closed PR was a second copy of the board in the main heap after each refresh. */
+function closedRowsRead(req: PrewarmWorkerRequest, fetchJson: (args: string[]) => unknown): BoardFetchResult {
+  const known = new Map([...(req.knownClosed ?? [])].map(([number, updatedAt]) => [number, { number, updatedAt } as BoardPrRest]));
+  const fetched = fetchBoardPrsRest(req.owner, req.repo, fetchJson, known, "closed");
+  return { ...fetched, rows: fetched.rows.filter((row) => known.get(row.number) !== row) };
+}
+
+/** W1-T18482: the whole closed half a walk answers: the rows held when it started, each row it read in its place. */
+function withHeldClosed(outcome: PrewarmChannelOutcome<BoardPrRest>, held: ReadonlyMap<number, BoardPrRest> | undefined): PrewarmChannelOutcome<BoardPrRest> {
+  if (!outcome.ok || outcome.mode !== "delta" || held === undefined) return outcome;
+  const rows = new Map(held);
+  for (const row of outcome.rows) rows.set(row.number, row);
+  return { ...outcome, rows: [...rows.values()] };
+}
+
 /** THE WALK ITSELF — one channel set, run synchronously wherever it is CALLED FROM. Factored out of the worker
  *  branch so it has exactly ONE body: the worker calls it in the spawned thread, and the spawn-failure fallback
  *  calls it on the main thread, which keeps that fallback binary-aware and gives every line real coverage. */
@@ -5241,7 +5297,7 @@ function runPrewarmChannelsSync(req: PrewarmWorkerRequest): PrewarmWorkerRespons
   }
   if (req.fetchMerged) {
     const { fetchJson, bytes } = makeFetchJson();
-    response.merged = prewarmRunChannel(() => fetchBoardPrsRest(req.owner, req.repo, fetchJson, req.knownBoardPrs, "closed"), bytes);
+    response.merged = prewarmRunChannel(() => closedRowsRead(req, fetchJson), bytes);
   }
   if (req.fetchIssues) {
     const { fetchJson, bytes } = makeFetchJson();
@@ -6021,6 +6077,7 @@ export function buildBatchedGithub(
     };
     if (fetchMerged || fetchIssues) seedFromInstance();
     const budget = githubInstallationBudget().threadInput();
+    const heldClosed = knownBoardPrs;
     const req: PrewarmWorkerRequest = {
       kind: BOARD_PREWARM_WORKER_KIND,
       owner,
@@ -6029,7 +6086,7 @@ export function buildBatchedGithub(
       fetchOpen,
       fetchMerged,
       fetchIssues,
-      knownBoardPrs,
+      ...(fetchMerged && heldClosed ? { knownClosed: new Map([...heldClosed.values()].map((row) => [row.number, row.updatedAt])) } : {}),
       knownIssues,
       reviewRefs,
       ...(budget === undefined ? {} : { budget }),
@@ -6056,7 +6113,7 @@ export function buildBatchedGithub(
       console.error(`board gateway: prewarm worker spawn failed, falling back to a synchronous walk: ${err instanceof Error ? err.message : String(err)}`);
       const response = runPrewarmChannelsSync(req);
       if (response.open) applyOpenOutcome(response.open, elapsedMs, previouslyOpen);
-      if (response.merged) applyMergedOutcome(response.merged, elapsedMs);
+      if (response.merged) applyMergedOutcome(withHeldClosed(response.merged, heldClosed), elapsedMs);
       if (response.issues) applyIssuesOutcome(response.issues);
       applyReviews(response.reviews);
       recordWarm(response);
@@ -6092,7 +6149,7 @@ export function buildBatchedGithub(
       settle(() => {
         const elapsedMs = Math.max(0, now() - startedAt);
         if (msg.open) applyOpenOutcome(msg.open, elapsedMs, previouslyOpen);
-        if (msg.merged) applyMergedOutcome(msg.merged, elapsedMs);
+        if (msg.merged) applyMergedOutcome(withHeldClosed(msg.merged, heldClosed), elapsedMs);
         if (msg.issues) applyIssuesOutcome(msg.issues);
         applyReviews(msg.reviews);
       }, msg);
