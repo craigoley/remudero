@@ -766,6 +766,42 @@ function changedRuns(section: string): { runs: string[][]; plain: boolean } {
   return { runs, plain };
 }
 
+// W1-T18386: Docker republishes a tag with system fixes, and Dependabot then moves only the digest. No version is in it.
+const FROM_DIGEST_RE = /^[+-](FROM\s+(?:--platform=\S+\s+)?)([^\s:@]+(?::\d+\/[^\s:@]+)?):([\w.-]+)@sha256:([0-9a-f]{64})((?:\s+AS\s+\S+)?)\s*$/i;
+const DIGEST_SUMMARY_RE = /^(?:Bumps?|Updates)\s+(?:\[([^\]]+)\]\([^)]+\)|`([^`]+)`|([^\s,`[]+))\s+from\s+`([0-9a-f]{7,64})`\s+to\s+`([0-9a-f]{7,64})`/i;
+
+/**
+ * True only when every changed line of the diff is a Dockerfile `FROM` line that keeps its image and tag and moves only
+ * the sha256 digest, and Dependabot's own summary names exactly those images with the start of both digests.
+ */
+export function isImageDigestOnlyProposal(title: string, body: string, diff: string): boolean {
+  const moves: Array<{ image: string; from: string; to: string }> = [];
+  const sections = diffSections(diff);
+  for (const section of sections) {
+    const files = changedFilesInDiff(section);
+    if (files.length !== 1 || !/(?:^|\/)Dockerfile(?:\.[\w-]+)?$/.test(files[0])) return false;
+    const { runs, plain } = changedRuns(section);
+    if (!plain || runs.length === 0) return false;
+    for (const run of runs) {
+      const removed = run.filter((line) => line.startsWith("-")), added = run.filter((line) => line.startsWith("+"));
+      if (removed.length !== added.length) return false;
+      for (const [i, line] of removed.entries()) {
+        const before = FROM_DIGEST_RE.exec(line), after = FROM_DIGEST_RE.exec(added[i]);
+        if (!before || !after || [1, 2, 3, 5].some((part) => before[part] !== after[part])) return false;
+        moves.push({ image: before[2], from: before[4].toLowerCase(), to: after[4].toLowerCase() });
+      }
+    }
+  }
+  const named = [title, ...body.split("\n").filter((line) => DEPENDABOT_SUMMARY_LINE_RE.test(line))].flatMap((line) => {
+    const m = DIGEST_SUMMARY_RE.exec(line.replace(CONVENTIONAL_TITLE_PREFIX_RE, "").trim());
+    return m ? [{ image: m[1] ?? m[2] ?? m[3], from: m[4].toLowerCase(), to: m[5].toLowerCase() }] : [];
+  });
+  const matches = (move: (typeof moves)[number], name: (typeof named)[number]) =>
+    move.image === name.image && move.from !== move.to && move.from.startsWith(name.from) && move.to.startsWith(name.to);
+  return moves.length > 0 && moves.every((move) => named.some((name) => matches(move, name))) &&
+    named.every((name) => moves.some((move) => matches(move, name)));
+}
+
 function bumpPinPairs(title: string, body: string, diff: string): DepReviewPinPair[] {
   const pairs = new Map<string, DepReviewPinPair>();
   const add = (dependency: string, from: string, to: string) => {
@@ -1226,8 +1262,9 @@ export function decideDepReview(input: DepReviewInput): DepReviewResult {
     ...(acceptedPinFiles.length > 0 ? { acceptedPinFiles } : {}),
   };
   const migrationBumps = majorMigrationBumps(input.title, input.body);
+  const imageDigestOnly = isImageDigestOnlyProposal(input.title, input.body, input.diff);
   const pinOnly = dependabot && offending.length === 0 && semverLevel === "unknown" &&
-    isActionShaPinOnlyProposal(input.title, input.body, input.diff);
+    (isActionShaPinOnlyProposal(input.title, input.body, input.diff) || imageDigestOnly);
 
   if (!dependabot) {
     return {
@@ -1308,7 +1345,9 @@ export function decideDepReview(input: DepReviewInput): DepReviewResult {
     redChecks: red,
     migrationBumps,
     ...judged,
-    reason: (pinOnly
+    reason: (pinOnly && imageDigestOnly
+      ? "image digest refresh, image and tag unchanged, gates green — safe to auto-merge"
+      : pinOnly
       ? "pin-only GitHub Actions SHA refresh, release annotations unchanged, gates green — safe to auto-merge"
       : `${semverLevel} bump, confined to manifests, gates green — safe to auto-merge`) +
       (acceptedPinFiles.length > 0 ? `; test pin edit accepted: ${acceptedPinFiles.map((a) => a.file).join(", ")}` : "") +
