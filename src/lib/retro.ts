@@ -3237,7 +3237,7 @@ const REASON_WORDS = new Set(("the a an it its their this that these no not neit
   "is are was were be been has have had could cannot may might does doesn't did didn't isn't aren't wasn't weren't " +
   "absent unavailable missing unverified unconfirmed available exist exists contain contains remain remains " +
   "supplied conventional alternate matching tracked searched advertised stated given named local authoritative " +
-  "path paths filename filenames checkout worktree brief catalog history requirements acceptance criteria").split(" "));
+  "path paths filename filenames checkout worktree brief prompt prompt's catalog history requirements acceptance criteria").split(" "));
 /** Reason words that are also action verbs, so like {@link VERB_SHAPED_NOUNS} they may not open a clause. */
 const VERB_SHAPED_REASON_WORDS = new Set("record records task file files plan design index contract name read resolve".split(" "));
 
@@ -3252,15 +3252,52 @@ function statesOnlyAnAbsence(reason: string): boolean {
   return true;
 }
 
+// W1-T17621: real asks also say where to look ("in public Git history", "using `git show ...`") or why, in a second
+// sentence. Those words are set aside before the allowlists run. Each form is narrow: a code span counts only when it
+// is a path or a read-only command, so "and `npm run fix`" still names work.
+const PLACE = String.raw`(?:(?:the|this|public|local|ops) )*(?:git history|dispatch source|catalog|checkout)\b`;
+const CODE_SPAN = /`([^`]*)`/g;
+const READ_ONLY_COMMAND = /^(?:ls|cat|grep|rg|git (?:show|log|grep|ls-files|ls-tree))\s/;
+const ASIDE_WORDS = new Set("ops catalog git history or and for in from the this old public local file checkout".split(" "));
+const NEEDED_CONTENT = /\b(the|its) (?:acceptance criteria|criteria|requirements|record) (?:is|are) needed\b/gi;
+const SECOND_CLAUSE = /[.!?]\s+|\s+[—–-]\s+/;
+
+function onlyLooks(span: string): boolean {
+  if (/^[\w./*-]*\/[\w./*-]*$/.test(span)) return true;
+  return !/[;&<>$]/.test(span) && span.split("|").every((part) => READ_ONLY_COMMAND.test(`${part.trim()} `));
+}
+
+/** True when a parenthetical names only places to look: "(ops catalog, or `git show <sha>^` for the old file)". */
+function namesOnlyPlaces(aside: string): boolean {
+  if ([...aside.matchAll(CODE_SPAN)].some((m) => !onlyLooks(m[1]!))) return false;
+  const words = aside.replace(CODE_SPAN, " ").toLowerCase().match(/[a-z0-9]+(?:['-][a-z0-9]+)*|[^\sa-z0-9]+/g) ?? [];
+  return words.every((word, i) => (/^[a-z0-9]/.test(word) ? ASIDE_WORDS.has(word) : word === ",") &&
+    !(word === "file" && CLAUSE_BOUNDARY.has(words[i - 1] ?? "")));
+}
+
+/** `text` without the phrases that only say where to look. */
+function withoutPlaces(text: string): string {
+  return text
+    .replace(/,?\s+using (`[^`]*`(?:(?:,| and| or) `[^`]*`)*)/gi, (whole, spans: string) =>
+      [...spans.matchAll(CODE_SPAN)].every((m) => onlyLooks(m[1]!)) ? "" : whole)
+    .replace(/\s*\(([^()]*)\)/g, (whole, aside: string) => (namesOnlyPlaces(aside) ? "" : whole))
+    .replace(new RegExp(String.raw`\s+(?:in|from|within) ${PLACE}`, "gi"), "");
+}
+
 /** The one task id `text` only asks to locate the record of, or `undefined` for any other text. */
 function recordLookupReferent(written: string): string | undefined {
   const text = written.replace(/[\u2018\u2019]/g, "'").replace(/\u2011/g, "-");
   const ids = new Set(text.match(TASK_ID_MENTION) ?? []);
   if (ids.size !== 1) return undefined;
+  const absence = (clause: string) => statesOnlyAnAbsence(
+    clause.replace(NEEDED_CONTENT, "$1 criteria are absent").replace(/\bimplementation requirements\b/gi, "requirements"));
   const reasonAt = text.search(REASON_OPENS);
-  const ask = reasonAt === -1 ? text : text.slice(0, reasonAt);
-  if (reasonAt !== -1 && !statesOnlyAnAbsence(text.slice(reasonAt).replace(REASON_OPENS, ""))) return undefined;
-  if (!LOCATE_VERB.test(ask) || !RECORD_NOUN.test(ask)) return undefined;
+  const asked = reasonAt === -1 ? text : text.slice(0, reasonAt);
+  if (reasonAt !== -1 && !absence(text.slice(reasonAt).replace(REASON_OPENS, ""))) return undefined;
+  if (!LOCATE_VERB.test(asked) || !RECORD_NOUN.test(asked)) return undefined;
+  let ask = withoutPlaces(asked);
+  const second = SECOND_CLAUSE.exec(ask);
+  if (second && absence(ask.slice(second.index + second[0].length))) ask = ask.slice(0, second.index);
   const tokens = ask.replace(/\bW1-T\d+(?:'s)?/g, " ").toLowerCase().match(/[a-z]+(?:['-][a-z]+)*|[,;:]|[.!?](?=\s)|[—–(]|-(?=\s)/g) ?? [];
   let previous = "";
   for (const token of tokens) {

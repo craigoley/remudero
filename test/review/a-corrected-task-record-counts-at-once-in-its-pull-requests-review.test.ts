@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { appendFileSync, existsSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 
@@ -13,9 +13,6 @@ import { realReviewWorktreeAsync } from "#src/lib/composition-root.js";
 import type { Config } from "#src/lib/config.js";
 import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
 import { readOpsCatalogSnapshotAsync, type OpsCatalogApi } from "#src/lib/ops-catalog-source.js";
-import { OWN_FILES_REFRESH_BOUND, ownFilesRefreshCounts } from "#src/lib/plan-pr-merge-safety.js";
-import { liveReviewHeadHolders } from "#src/lib/review.js";
-import { REVIEW_RUN_SETTLED_STEPS, withheldEvaluatorsForInput } from "#src/lib/sweep.js";
 import type { WorkerResult } from "#src/lib/worker.js";
 import { withGhShim, type GhShimRoute } from "#test/helpers/gh-shim.js";
 import { GIT_REPO_FIXTURE_IDENTITY, gitRepo, originWithClone, type GitRepo } from "#test/helpers/git-repo.js";
@@ -131,6 +128,8 @@ interface World {
   ghFails?: string;
   /** The ops GET that fails. */
   opsFails?: (path: string) => boolean;
+  /** The ops GET keeps failing while the review itself runs. */
+  failsThroughReview?: boolean;
   /** The command's own read of the current record is refused, and the host's last good snapshot answers it. */
   lastGood?: boolean;
   seed?: Row[];
@@ -198,7 +197,7 @@ function routes(pr: Pr, w: World): { routes: GhShimRoute[]; pull: Row } {
   const compare = (from: string, to: string, behindBy: number) => ({ status: "diverged", ahead_by: 1, behind_by: behindBy, total_commits: 1,
     base_commit: { sha: tip }, merge_base_commit: { sha: mergeBase }, files: names(from, to) });
   const pull = { number: PR, html_url: PR_URL, state: "open", merged: false, draft: w.draft === true, body: `Remudero-Task: ${TASK}`,
-    created_at: "2026-12-15T23:00:00Z", updated_at: "2026-12-16T00:55:00Z", mergeable: true, mergeable_state: "blocked", auto_merge: null, labels: [],
+    created_at: "2026-12-15T23:00:00Z", updated_at: new Date().toISOString(), mergeable: true, mergeable_state: "blocked", auto_merge: null, labels: [],
     head: { ref: w.branch ?? BRANCH, sha: head, repo: { full_name: `${OWNER}/${REPO}` } },
     base: { ref: "main", sha: mergeBase, repo: { full_name: `${OWNER}/${REPO}` } } };
   return { pull, routes: [
@@ -254,7 +253,7 @@ async function review(t: TestContext, pr: Pr, allRows: () => Row[], w: World): P
         readReviewStatusHistory: async () => ({ kind: "readable", failures: [] }),
         refreshBeforeReview: (ctx, ...rest) => {
           failing = w.opsFails;
-          return arm.refreshHeadBeforeReview(ctx, ...rest).finally(() => { failing = undefined; });
+          return arm.refreshHeadBeforeReview(ctx, ...rest).finally(() => { if (!w.failsThroughReview) failing = undefined; });
         },
         runReview: async (args) => {
           if (args.spawnReviewer === true) reviews++;
@@ -300,233 +299,87 @@ function assertReviewed(run: Run, label: string, refused: string[] = [B]): void 
   for (const path of [A, B, C]) assert.equal(refusal?.reason.includes(`"${path}"`) ?? false, refused.includes(path), `${label}: ${path} in ${refusal?.reason}`);
 }
 
-/** The run ends with no reviewer, no verdict, no status and no claim left behind. */
-function assertNotReviewed(run: Run, pr: Pr): Row {
-  assert.equal(run.code, 2, run.said.slice(-6).join(" | "));
-  assert.deepEqual([run.reviews, run.reviewers, run.pending], [0, 0, 0], `no reviewer and no pending status; said: ${run.said.slice(-6).join(" | ")}`);
-  assert.deepEqual(steps(run, "review.posted"), [], "no verdict");
-  assert.equal(run.verdict, undefined);
-  assert.ok(!run.calls.some((call) => call.includes(`/statuses/${pr.head()}`)), "no status is written");
-  assert.deepEqual(liveReviewHeadHolders(pr.ledgerPath, pr.head()), [], "the review's hold on its head is released");
-  const locks = join(pr.root, "state", "inflight", "reviews");
-  assert.deepEqual(existsSync(locks) ? readdirSync(locks) : [], [], "and its in-flight lock");
-  const [stood, ...more] = steps(run, "review.stood_down");
-  assert.deepEqual(more, []);
-  assert.ok(stood, "one row names the stand-down");
-  assert.ok(REVIEW_RUN_SETTLED_STEPS.has(String(stood.step)), "a row that ends the run for the sweep");
-  const input = { prUrl: PR_URL, headSha: pr.head(), reviewInputDigest: String(stood.review_input_digest) };
-  assert.deepEqual(withheldEvaluatorsForInput(input, run.rows), withheldEvaluatorsForInput(input, []), "and no evaluator is counted as having failed");
-  return stood;
+/** The head is judged at once by the corrected record: no update, one claim, one review and a pass that names the paths. */
+function assertPassedByCorrection(run: Run, label: string, corrected = [B]): void {
+  assertReviewed(run, label, []);
+  assert.ok(run.verdict!.criteria.every((criterion) => criterion.met), JSON.stringify(run.verdict!.criteria));
+  assert.deepEqual(steps(run, "review.posted").map((row) => row.scope_corrected_files), [corrected], `${label}: the verdict's row names the corrected paths`);
+  assert.equal(run.said.filter((line) => line.includes("bounded by the corrected record on ops main") && line.includes(corrected.join(", "))).length, 1, label);
 }
 
-test("W1-T17037 criterion 1: a head whose corrected record main has moved past is updated once, with no reviewer and no verdict", async (t) => {
+test("W1-T18401 criterion 1: a corrected record that declares every changed path is used at once, with no branch update", async (t) => {
   const pr = openPr(t);
   pr.correct([A, B], CORRECTED);
   pr.mainMoves(LATER);
-  const run = await pr.review();
-  const stood = assertNotReviewed(run, pr);
-  assert.deepEqual(run.updates, [`api --method PUT ${API}/pulls/${PR}/update-branch -f expected_head_sha=${pr.head()}`], "one update, bound to the head it read");
-  assert.equal(stood.reason, "refreshed-before-review");
-  assert.equal(stood.cause, "task_record_corrected");
-  assert.equal(stood.branch_updated, true);
-  assert.deepEqual(stood.corrected_files, [B]);
-  const [update, ...more] = steps(run, "automerge.direct_merge_updated");
-  assert.deepEqual(more, []);
-  assert.deepEqual([update?.reason, update?.prior_head_sha, update?.pr_url, update?.lane], ["task_record_corrected", pr.head(), PR_URL, "review"]);
-  assert.equal(ownFilesRefreshCounts(run.rows).get(PR_URL), undefined, "an update for the record spends none of the own-files bound");
-  assert.equal(run.said.filter((line) => line.startsWith(`rmd review: PR #${PR} not reviewed`) && line.includes(B)).length, 1);
-});
+  const head = pr.head();
+  assertPassedByCorrection(await pr.review(), "main has moved past the correction");
+  assert.equal(pr.head(), head, "the same head");
 
-test("W1-T17037 criterion 1: a main tip of exactly the correction's second is past it, as the merge-base read counts it", async (t) => {
-  const pr = openPr(t);
-  pr.correct([A, B], CORRECTED);
-  pr.mainMoves(CORRECTED);
-  const run = await pr.review();
-  assert.equal(assertNotReviewed(run, pr).reason, "refreshed-before-review");
-  assert.equal(run.updates.length, 1);
-  // The update did help: the head it makes is judged by the corrected record.
-  pr.githubMergesMain(LATER);
-  assertReviewed(await pr.review(), "the new head", []);
-});
-
-test("W1-T17037 criterion 1: main changing the PR's own file as well still makes one update, counted by the own-files rule", async (t) => {
-  const pr = openPr(t);
-  pr.correct([A, B], CORRECTED);
-  pr.mainMoves(LATER, { [A]: "main changed it\n" });
-  const run = await pr.review();
-  const stood = assertNotReviewed(run, pr);
-  assert.equal(run.updates.length, 1, "one update for both causes");
-  assert.equal(steps(run, "automerge.direct_merge_updated").length, 1);
-  assert.deepEqual([stood.cause, stood.main_changed_files, stood.corrected_files], ["overlap", [A], [B]]);
-  assert.equal(ownFilesRefreshCounts(run.rows).get(PR_URL), 1);
-
-  // Past the own-files bound main's change no longer refreshes the PR; the corrected record still does.
-  const past = openPr(t);
-  past.correct([A, B], CORRECTED);
-  past.mainMoves(LATER, { [A]: "main changed it\n" });
-  const seed = Array.from({ length: OWN_FILES_REFRESH_BOUND }, (_, i) => ({ run_id: "review-PR4242-1", task_id: TASK, step: "automerge.direct_merge_updated", lane: "review",
-    pr_number: PR, pr_url: PR_URL, prior_head_sha: String(i + 3).repeat(40), own_files_cause: "overlap", main_changed_own_files: [A], reason: "main_changed_own_files" }));
-  const bounded = await past.review({ seed });
-  assert.equal(assertNotReviewed(bounded, past).cause, "task_record_corrected");
-  assert.equal(bounded.updates.length, 1);
-});
-
-test("W1-T17037 criterion 2: after the update the same diff is judged against the corrected record", async (t) => {
-  const pr = openPr(t);
-  pr.correct([A, B], CORRECTED);
-  pr.mainMoves(LATER);
-  const diff = pr.diff(), old = pr.head();
-  assert.equal((await pr.review()).updates.length, 1);
-  assert.notEqual(pr.githubMergesMain("2026-12-16T01:08:00Z"), old);
-  assert.equal(pr.diff(), diff, "the PR's diff is unchanged");
-  const run = await pr.review();
-  assertReviewed(run, "the new head", []);
-  assert.ok(run.verdict!.criteria.every((criterion) => criterion.met), JSON.stringify(run.verdict!.criteria));
-
-  // The control: at the old head the same diff takes the refusal.
+  // The control: before the correction the same diff takes the refusal, by name.
   const control = openPr(t);
-  control.correct([A, B], CORRECTED);
   control.mainMoves(LATER);
-  assert.equal(control.diff(), diff);
-  assertReviewed(await control.review({ deps: { refreshBeforeReview: async () => ({ outcome: "not-due", why: "the control asks nothing" }) } }), "never updated");
+  assertReviewed(await control.review(), "never corrected");
 });
 
-test("W1-T17037 criterion 3: a correction newer than main's tip is waited for, with no update, and named", async (t) => {
+test("W1-T18401 criterion 2: a correction newer than main's tip is not waited for", async (t) => {
   const pr = openPr(t);
-  // The branch already holds main's tip, one second older than the correction: nothing to merge, and the old record still rules.
-  const tip = pr.mainMoves(ONE_SECOND_EARLIER);
+  pr.mainMoves(ONE_SECOND_EARLIER);
   pr.githubMergesMain(ONE_SECOND_EARLIER);
   pr.correct([A, B], CORRECTED);
-  const first = pr.ops.git("rev-parse", "main");
-  // A later amendment that keeps every path is not the correction the PR waits for.
-  pr.correct([A, B, C], "2026-12-16T00:58:00Z");
-  const run = await pr.review();
-  const stood = assertNotReviewed(run, pr);
-  assert.deepEqual(run.updates, []);
-  assert.deepEqual(steps(run, "automerge.direct_merge_updated"), []);
-  assert.equal(stood.reason, "record-correction-waits-for-main");
-  assert.deepEqual([stood.correction_commit, Date.parse(String(stood.correction_committed_at)), stood.main_tip_sha, stood.corrected_files],
-    [first, Date.parse(CORRECTED), tip, [B]]);
-  const named = run.said.filter((line) => line.startsWith(`rmd review: PR #${PR} not reviewed`));
-  assert.equal(named.length, 1);
-  for (const part of [first.slice(0, 12), tip.slice(0, 12), B]) assert.ok(named[0]!.includes(part), `${part} in ${named[0]}`);
-
-  // The next pass asks again: still waiting on the same tip, and updated once main has moved past the correction.
-  assert.equal(assertNotReviewed(await pr.review(), pr).reason, "record-correction-waits-for-main");
-  pr.mainMoves(LATER);
-  const moved = await pr.review();
-  assert.equal(assertNotReviewed(moved, pr).reason, "refreshed-before-review");
-  assert.equal(moved.updates.length, 1);
+  assertPassedByCorrection(await pr.review(), "main's tip is older than the correction");
 });
 
-test("W1-T17037 criterion 3: main changing the PR's own file does not bring an update the correction would need again", async (t) => {
-  const pr = openPr(t);
-  pr.mainMoves(ONE_SECOND_EARLIER, { [A]: "main changed it\n" });
-  pr.correct([A, B], CORRECTED);
-  const run = await pr.review();
-  assert.equal(assertNotReviewed(run, pr).reason, "record-correction-waits-for-main");
-  assert.deepEqual(run.updates, []);
-});
-
-test("W1-T17037 criterion 4: a record that does not declare every refused path never updates the branch, and the merge base still judges", async (t) => {
+test("W1-T18401 criterion 3: invariant:a-partial-correction-changes-nothing — a record that misses one changed path leaves the merge base's record to judge", async (t) => {
   const partial = openPr(t, { changed: [A, B, C] });
   partial.correct([A, B], CORRECTED);
   partial.mainMoves(LATER);
   assertReviewed(await partial.review(), "one of two refused paths declared", [B, C]);
 
-  // A path the merge-base record declares and the current one dropped is refused after an update, so none is made.
+  // A path the merge-base record declares and the current one dropped: the current record misses it, so it cannot judge.
   const traded = openPr(t);
   traded.correct([B], CORRECTED);
   traded.mainMoves(LATER);
   assertReviewed(await traded.review(), "a declared path traded for the refused one");
 
-  // Never corrected: one read of the record's history answers, and nothing else is asked.
-  const standing = openPr(t);
-  standing.mainMoves(LATER);
-  const run = await standing.review();
-  assertReviewed(run, "the record is as it was filed");
-  assert.equal(run.opsReads.filter((path) => path.includes("path=")).length, 1, "positive control: the history was read");
-  assert.deepEqual(run.opsReads.filter((path) => path.includes("/contents/")), []);
-
-  // A correction the diff never needed changes nothing.
+  // A correction the diff never needed changes nothing, and no row claims one.
   const inScope = openPr(t, { changed: [A] });
   inScope.correct([A, B], CORRECTED);
-  inScope.mainMoves(LATER);
-  assertReviewed(await inScope.review(), "a diff the merge-base record already declares", []);
+  const run = await inScope.review();
+  assertReviewed(run, "a diff the merge-base record already declares", []);
+  assert.deepEqual(steps(run, "review.posted").map((row) => row.scope_corrected_files), [undefined]);
 });
 
-test("W1-T17037 criterion 4: an unread record, history, diff or main reviews the head as before and says which read failed", async (t) => {
-  const readsCommit = (sha: string) => (path: string) => path.endsWith(`/git/commits/${sha}`);
-  const worlds: Array<[string, string, (pr: Pr) => World]> = [
-    ["the history", "the record's history", () => ({ opsFails: (path) => path.includes("path=") })],
-    ["the merge-base record", "the record at the merge base", (pr) => ({ opsFails: readsCommit(pr.ops.git("rev-parse", "main~1")) })],
-    ["the record at main's tip", "the record at main's tip", (pr) => ({ opsFails: readsCommit(pr.ops.git("rev-parse", "main")) })],
-  ];
-  const corrected = () => { const pr = openPr(t); pr.correct([A, B], CORRECTED); pr.mainMoves(LATER); return pr; };
-  for (const [label, named, world] of worlds) {
-    const pr = corrected(), run = await pr.review(world(pr));
-    assertReviewed(run, label);
-    const lines = run.said.filter((line) => line.includes("record correction unread"));
-    assert.equal(lines.length, 1, label);
-    assert.ok(lines[0]!.includes(`(${named})`), `${label}: ${lines[0]}`);
-    assert.ok(!lines[0]!.includes("private detail"), "no catalog error text is printed");
-  }
-  const kept = corrected();
-  const stale = await kept.review({ lastGood: true });
-  assertReviewed(stale, "a current record from the last good snapshot");
-  assert.ok(stale.said.some((line) => line.includes("record correction unread (the current record)")), stale.said.join("\n"));
+test("W1-T18401 criterion 4: invariant:only-ops-main-supplies-the-record — a record the branch carries, or one kept from an earlier read, widens nothing", async (t) => {
+  // The branch adds its own copy of the record, declaring everything it changes. The ops repository still says [A].
+  const own = openPr(t);
+  commitAt(own.author, { [RECORD]: record([A, B, RECORD]) }, "plan: declare it myself", "2026-12-15T23:30:00Z");
+  own.author.git("push", "-qf", "origin", `HEAD:refs/pull/${PR}/head`);
+  own.mainMoves(LATER);
+  const run = await own.review();
+  assert.deepEqual(run.updates, []);
+  assert.notEqual(run.verdict?.state, "success", "THE CLAIM: a branch's own copy of its record passes nothing");
+  assert.deepEqual(steps(run, "review.posted"), [], "and no verdict is posted from it");
 
-  // An unread diff reaches the review itself, which withholds its verdict as before.
-  const noDiff = await corrected().review({ ghFails: "pr diff" });
-  assert.ok(noDiff.said.some((line) => line.includes("record correction unread (the pull request's diff)")));
-  assert.deepEqual([noDiff.updates, noDiff.pending, noDiff.reviews, noDiff.reviewers], [[], 1, 1, 0]);
-  assert.equal(steps(noDiff, "review.diff_unreadable").length, 1);
-
-  const waiting = openPr(t);
-  waiting.mainMoves(ONE_SECOND_EARLIER);
-  waiting.correct([A, B], CORRECTED);
-  const unnamed = await waiting.review({ opsFails: (path) => path.includes("/contents/") });
-  assertReviewed(unnamed, "the corrected version");
-  assert.ok(unnamed.said.some((line) => line.includes("record correction unread (the corrected version of the record)")));
-
-  // Main cannot be fetched: its tip is unknown, so the ref this clone happens to hold decides nothing.
-  const offline = corrected();
-  offline.clone.git("fetch", "-q", "origin", `refs/pull/${PR}/head`);
-  offline.clone.git("remote", "set-url", "origin", join(offline.root, "no-such-repository"));
-  const unfetched = await offline.review({ deps: { fetchHead: () => {} } });
-  assertReviewed(unfetched, "main is not fetched");
-  assert.ok(unfetched.said.some((line) => line.includes("record correction unread (main)")), unfetched.said.join("\n"));
+  const kept = openPr(t);
+  kept.correct([A, B], CORRECTED);
+  kept.mainMoves(LATER);
+  assertReviewed(await kept.review({ lastGood: true }), "a current record from the last good snapshot");
 });
 
-test("W1-T17037 criterion 4: a public task and a head already updated once are reviewed as before", async (t) => {
-  const shared = openPr(t, { publicRecord: true });
-  shared.correct([A, B], CORRECTED);
-  shared.mainMoves(LATER);
-  const run = await shared.review();
-  assert.deepEqual([run.updates, run.pending, run.reviews], [[], 1, 1], run.said.slice(-6).join(" | "));
-  assert.deepEqual(steps(run, "review.stood_down"), []);
-  assert.deepEqual(run.opsReads.filter((path) => path.includes("/commits?")), [], "no ops history is read for it");
-
-  const spent = openPr(t);
-  spent.correct([A, B], CORRECTED);
-  spent.mainMoves(LATER);
-  assert.equal((await spent.review()).updates.length, 1, "positive control: the first review updates it");
-  assertReviewed(await spent.review(), "the same head again");
+test("W1-T18401 criterion 4: an unread merge-base record stays unenforced, and is no correction", async (t) => {
+  const pr = openPr(t);
+  pr.correct([A, B], CORRECTED);
+  pr.mainMoves(LATER);
+  const base = pr.ops.git("rev-parse", "main~1");
+  const run = await pr.review({ opsFails: (path) => path.endsWith(`/git/commits/${base}`), failsThroughReview: true });
+  assert.deepEqual(run.updates, []);
+  assert.ok(run.said.some((line) => line.includes("scope unenforced: ops record unreadable")), run.said.join("\n"));
+  assert.deepEqual(steps(run, "review.posted").map((row) => row.scope_corrected_files), [undefined]);
 });
 
-test("W1-T17037 criterion 4: a head the review arm never arms, or that another writer is about to replace, is reviewed as before", async (t) => {
-  const worlds: Array<[string, World]> = [
-    ["a draft", { draft: true }],
-    ["a Dependabot branch", { branch: "dependabot/npm_and_yarn/yaml-2.9.0" }],
-    ["a branch only its owner merges", { branch: "field-trials/daily-field-note" }],
-    ["a red required check", { redCheck: true }],
-  ];
-  for (const tip of [LATER, ONE_SECOND_EARLIER]) {
-    for (const [label, world] of worlds) {
-      const pr = openPr(t);
-      pr.mainMoves(tip);
-      pr.correct([A, B], CORRECTED);
-      assertReviewed(await pr.review(world), `${label}, main's tip at ${tip}`);
-    }
-  }
+test("W1-T18401 criterion 5: invariant:other-refreshes-unchanged — main changing the PR's own file is decided as before beside a correction", async (t) => {
+  const pr = openPr(t);
+  pr.correct([A, B], CORRECTED);
+  pr.mainMoves(LATER, { [A]: "main changed it\n" });
+  assertPassedByCorrection(await pr.review(), "the head is reviewed as it stands, and the arm refreshes it after a pass");
 });
