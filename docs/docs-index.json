@@ -1802,6 +1802,12 @@
       "grepHint": "W1-T14645 task record location"
     },
     {
+      "path": "docs/recon/w1-t15251-w1-t14812-reconciliation.md",
+      "title": "Ops-catalog task record delivery",
+      "summary": "Recon and implement should receive the bound ops contract inline. Recon should use a held-record notice when it has only the task identity.",
+      "grepHint": "Ops-catalog task record delivery"
+    },
+    {
       "path": "docs/recon/w1-t16298-task-record-missing.md",
       "title": "W1-T16298 task record location",
       "summary": "W1-T16298 was filed in the ops catalog and never merged into the public `plan/tasks.d` history checked here.",

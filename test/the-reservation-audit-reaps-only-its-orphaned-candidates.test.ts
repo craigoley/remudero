@@ -99,7 +99,7 @@ test("a reap deletes only candidate reservations past the bar in one leased push
   assert.ok(pushes[0].includes(`--force-with-lease=refs/rmd-id/W1-T105:${f.anchors.get(105)!.sha}`));
   assert.equal(f.origin.git("rev-parse", "refs/rmd-id/W1-T107"), moved);
   assert.equal(f.logs.find(l => l.step === "task_id.reservation_release_skipped" && l.fields.reserved_id === "W1-T107")?.fields.outcome, "foreign");
-  assert.equal(f.calls.filter(a => a[0] === "fetch").length, 1);
+  assert.equal(f.calls.filter(a => a[0] === "fetch").length, 2, "the anchors once, then the branches that may file an id (W1-T17987)");
   assert.equal(f.repo.git("for-each-ref", "--format=%(refname)", "refs/rmd-reap/"), "");
 });
 
@@ -130,6 +130,30 @@ test("a reap with any unreadable surface deletes nothing", async (t) => {
     assert.deepEqual(f.remoteIds(), before);
   }
   assert.equal(f.calls.filter(a => a[0] === "push").length, 0);
+});
+
+test("W1-T17987: an applied reap keeps an id a live branch files though no pull request names it, and deletes nothing when that read fails", async (t) => {
+  const f = fixture(t);
+  f.sample(110, DAY);
+  f.anchor(105);
+  f.anchor(106);
+  mkdirSync(join(f.repo.dir, "plan/tasks.d"));
+  writeFileSync(join(f.repo.dir, "plan/tasks.d/late.yaml"), "- id: W1-T105\n");
+  f.repo.git("add", "plan");
+  f.repo.git("commit", "-qm", "file late");
+  f.repo.git("push", "--quiet", "origin", "HEAD:refs/heads/late-filing");
+  f.repo.git("reset", "-q", "--hard", "HEAD~1");
+  const unread = await f.invoke(["--audit", "--reap", "--apply"], {
+    runGit: (args) => args.includes("grep") ? { status: 128, stdout: "", stderr: "fatal: unable to read tree" } : f.runGit(args),
+  });
+  assert.equal(unread.code, 2, unread.text);
+  assert.match(unread.text, /cannot tell which ids are filed, so nothing is deleted/);
+  assert.equal(f.remoteIds().length, 3);
+  const r = await f.invoke(["--audit", "--reap", "--apply"]);
+  assert.equal(r.code, 0, r.text);
+  assert.deepEqual(f.remoteIds(), ["refs/rmd-id/W1-T105", "refs/rmd-id/W1-T110"]);
+  const kept = f.logs.filter(l => l.fields.reserved_id === "W1-T105");
+  assert.deepEqual(kept.map(l => [l.step, l.fields.outcome]), [["task_id.reservation_release_skipped", "kept_filed"]]);
 });
 
 test("the reap bar is derived from the measured reserve-to-PR delays", async (t) => {
