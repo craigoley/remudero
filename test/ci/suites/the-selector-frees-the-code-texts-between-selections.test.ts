@@ -70,13 +70,13 @@ test("W1-T18478: a file read again after its text was freed is not parsed again,
 test("W1-T18478: two selections that start together read each file once between them, and the loop turns while they read", async () => {
   const repo = checkout("two-together");
   const real = fs.readFileSync;
-  const turnsAtRead = new Set<number>();
+  const readsAtTurn = new Map<number, number>();
   let turns = 0;
   let reading = true;
   const turn = (): void => { if (reading) { turns += 1; setImmediate(turn); } };
   try {
     fs.readFileSync = ((...args: Parameters<typeof real>) => {
-      if (String(args[0]).startsWith(join(repo.dir, "src"))) turnsAtRead.add(turns);
+      if (String(args[0]).startsWith(join(repo.dir, "src"))) readsAtTurn.set(turns, (readsAtTurn.get(turns) ?? 0) + 1);
       return real(...args);
     }) as typeof real;
     syncBuiltinESMExports();
@@ -84,7 +84,9 @@ test("W1-T18478: two selections that start together read each file once between 
     const [a, b] = await Promise.all([readAffectedSuitesInputAsync(repo.dir, []), readAffectedSuitesInputAsync(repo.dir, [])]);
     assert.equal(a.diskReads! + b.diskReads!, FILES);
     assert.deepEqual([...a.files.keys()], [...b.files.keys()]);
-    assert.ok(turnsAtRead.size >= Math.ceil(FILES / 100), `${FILES} reads in ${turnsAtRead.size} turn(s) of the loop`);
+    // Each selection stops after 100 reads of its own, and both may read between two turns.
+    const longest = Math.max(...readsAtTurn.values());
+    assert.ok(longest <= 200, `${longest} of ${FILES} reads without a turn of the loop`);
   } finally {
     reading = false;
     fs.readFileSync = real;
