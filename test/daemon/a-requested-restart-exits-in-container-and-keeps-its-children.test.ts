@@ -79,7 +79,7 @@ test("W1-T11327 criterion 1: a restart request on the dispatch tick exits stale 
     assert.equal(started, 2, "both runs started as children");
     request.arm();
     // Bounded: a request the tick never reads would otherwise wait on children that never settle.
-    const summary = await Promise.race([run, delay(10_000).then(() => undefined)]);
+    const summary = await Promise.race([run, delay(10_000, undefined, { ref: false })]);
     assert.ok(summary, "the daemon exits while both children are still running");
     assert.equal(summary.stopReason, "stale", "the requested restart leaves through the freshness exit");
     assert.match(summary.stopDetail ?? "", /restart in place requested by progress-watchdog/);
