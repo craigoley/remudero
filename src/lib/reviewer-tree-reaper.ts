@@ -8,7 +8,8 @@
  * at the origin/main sha of that moment, and nothing else removes it. Keep rules only: keep the tree
  * at the registering repository's origin/main, keep a leased tree, keep a tree touched within
  * {@link RETIRED_REVIEWER_TREE_GRACE_MS}, keep a tree a process still works in (a review child outlives the daemon that
- * leased its tree), and remove the rest under the tree's own lease.
+ * leased its tree), and remove the rest under the tree's own lease. An approval's checkout, left by a daemon that stopped
+ * in the middle, goes by the same rules once it holds no work that main lacks (W1-T17986).
  */
 import { execFile } from "node:child_process";
 import { lstat, readdir, readFile, realpath } from "node:fs/promises";
@@ -33,10 +34,13 @@ import { hostWorktreeGitAsync } from "./worktree-git.js";
  */
 export const RETIRED_REVIEWER_TREE_GRACE_MS = 10 * 60_000;
 
+/** W1-T17986: one approval's own checkout, `perAttemptTreePath("approve")` in run-task.ts. */
+const APPROVE_TREE_NAME = /^approve-([0-9a-f]{12})-\d+-[0-9a-f]{8}$/;
 const REVIEWER_TREE_NAME = /^reviewer-([0-9a-f]{12})(-\d+-[0-9a-f]{8})?$/;
 
 export type ReviewerTreeKeepReason = "unregistered" | "main-unreadable" | "current-main" | "recent-activity"
-  | "leased" | "lease-unknown" | "live-cwd" | "cwd-unknown" | "removal-failed";
+  | "leased" | "lease-unknown" | "live-cwd" | "cwd-unknown"
+  | "unfinished-work" | "work-unknown" | "removal-failed";
 
 export interface ReviewerTreeReapSummary {
   /** Every directory this pass walked, the cut site's first. */
@@ -113,6 +117,8 @@ export async function reviewerTreeCwdCensus(path: string, listCwds: () => Promis
 }
 
 const QUIET_REASONS: ReadonlySet<ReviewerTreeKeepReason> = new Set(["current-main", "leased", "live-cwd", "recent-activity"]);
+/** The kept trees and unreadable roots of the last row, so a pass that finds the same again adds no second row. */
+let lastKept = "";
 let inFlight: Promise<ReviewerTreeReapSummary> | undefined;
 
 /** One pass at a time in a process: a second caller gets the pass already running. */
@@ -124,7 +130,8 @@ export function reapRetiredReviewerTreesAsync(config: Config, log: (step: string
 
 async function reapPass(config: Config, log: (step: string, extra?: Record<string, unknown>) => void,
   opts: ReviewerTreeReapOptions): Promise<ReviewerTreeReapSummary> {
-  const roots = [...new Set([...reviewerTreeCutRoots(config, opts.codeRoot ?? installRootDir()),
+  const cutRoots = reviewerTreeCutRoots(config, opts.codeRoot ?? installRootDir());
+  const roots = [...new Set([...cutRoots,
     resolve(join(engineTreesRoot(join(config.root, "state")), "worktrees"))])];
   const listEntries = opts.listEntries ?? listRootEntries;
   const readOriginMain = opts.readOriginMain ?? defaultReadOriginMain;
@@ -135,7 +142,11 @@ async function reapPass(config: Config, log: (step: string, extra?: Record<strin
   const summary: ReviewerTreeReapSummary = { roots, unreadable_roots: [], removed: [], bytes_freed: 0, kept: [] };
   const mains = new Map<string, Promise<string | undefined>>();
   for (const root of roots) await reapRoot(root);
-  if (summary.removed.length > 0 || summary.unreadable_roots.length > 0 || summary.kept.some((k) => !QUIET_REASONS.has(k.reason)))
+  const loud = summary.kept.filter((k) => !QUIET_REASONS.has(k.reason));
+  const kept = loud.length + summary.unreadable_roots.length === 0 ? "" : JSON.stringify([config.root, summary.unreadable_roots, loud]);
+  const changed = kept !== "" && kept !== lastKept;
+  lastKept = kept;
+  if (summary.removed.length > 0 || changed)
     log("reviewer_tree.reaped", { ...summary });
   return summary;
 
@@ -143,8 +154,11 @@ async function reapPass(config: Config, log: (step: string, extra?: Record<strin
     const keep = (name: string, reason: ReviewerTreeKeepReason): void => { summary.kept.push({ name, reason }); };
     const listed = await listEntries(root);
     if (!Array.isArray(listed)) { summary.unreadable_roots.push({ root, error: listed.unreadable }); return; }
+    // The general worktree cleanup owns an approval checkout in the main worktrees directory; none is cut in the legacy one.
+    const approvals = cutRoots.includes(root) && root !== resolve(worktreesDir(config));
     for (const name of listed) {
-      const match = REVIEWER_TREE_NAME.exec(name);
+      const approval = approvals ? APPROVE_TREE_NAME.exec(name) : null;
+      const match = approval ?? REVIEWER_TREE_NAME.exec(name);
       if (!match) continue;
       const tree = join(root, name);
       const stat = await readOrUnreadable(() => lstat(tree));
@@ -154,7 +168,7 @@ async function reapPass(config: Config, log: (step: string, extra?: Record<strin
       if (!mains.has(repoDir)) mains.set(repoDir, readOriginMain(repoDir));
       const main = await mains.get(repoDir);
       if (main === undefined) { keep(name, "main-unreadable"); continue; }
-      if (main.slice(0, 12) === match[1]) { keep(name, "current-main"); continue; }
+      if (!approval && main.slice(0, 12) === match[1]) { keep(name, "current-main"); continue; }
       if (stat.mtimeMs > clock.now() - graceMs) { keep(name, "recent-activity"); continue; }
       let bytes = 0;
       let removing = false;
@@ -162,6 +176,10 @@ async function reapPass(config: Config, log: (step: string, extra?: Record<strin
         const census = await cwdCensus(await realpath(tree));
         if (census.state === "occupied") { keep(name, "live-cwd"); continue; }
         if (census.state === "unknown") { keep(name, "cwd-unknown"); continue; }
+        if (approval) {
+          const work = await unfinishedWork(tree, main);
+          if (work !== "none") { keep(name, work); continue; }
+        }
         const outcome = await removeUnderReviewerLease(tree, async () => {
           removing = true;
           bytes = await treeBytes(tree);
@@ -218,6 +236,18 @@ async function defaultReadOriginMain(repoDir: string): Promise<string | undefine
   } catch (error) {
     console.error(`reviewer-tree-reaper: could not read origin/main in ${repoDir} (${String((error as Error)?.message ?? error)})`);
     return undefined;
+  }
+}
+
+/** W1-T17986: whether an approval checkout holds an edit, or a commit that `main` does not contain. Unread keeps it. */
+async function unfinishedWork(tree: string, main: string): Promise<"none" | "unfinished-work" | "work-unknown"> {
+  try {
+    if ((await hostWorktreeGitAsync(tree, ["status", "--porcelain", "--untracked-files=normal"])).trim() !== "") return "unfinished-work";
+    const ahead = (await hostWorktreeGitAsync(tree, ["rev-list", "--count", "HEAD", "--not", main])).trim();
+    return ahead === "0" ? "none" : "unfinished-work";
+  } catch (error) {
+    console.error(`reviewer-tree-reaper: could not read the work in ${tree} (${String((error as Error)?.message ?? error)})`);
+    return "work-unknown";
   }
 }
 
