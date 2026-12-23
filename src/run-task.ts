@@ -39799,7 +39799,7 @@ async function approveEachCommand(ids: string[], deps: NonNullable<Parameters<ty
         return { code, pushed: progress.pushed };
       } catch (error) {
         // deliberate: the failed run already recorded its own error; the group is tried again in smaller parts.
-        console.error(`rmd approve --each: ${String((error as Error)?.message ?? error).replace(/[\r\n\t]+/g, " ").slice(0, 512)}`);
+        console.error(`rmd approve --each: ${JSON.stringify(String((error as Error)?.message ?? error))}`);
         return { code: 1, pushed: progress.pushed };
       }
     },
