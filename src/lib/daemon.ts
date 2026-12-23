@@ -11529,12 +11529,15 @@ export async function runDaemon(
       // and at least one task filtered by a recoverable class. Already-merged, verify-not-auto and retired are
       // excluded, because counting any of them would report "nothing left to do" as starvation; they stay
       // named on the census rather than dropped (W1-T2474). Forensics: docs/forensics/daemon.md.
-      const idleTally = idleReasons.snapshot();
+      // W1-T18488: a task whose own pull request is open is in review, whatever an earlier run of it left behind, so it holds
+      // nothing back. Only this count leaves it out: the idle rows and every pick still see it.
+      const declined = idleReasons.all();
+      const holdsQueue = (ids: readonly string[]) => bucketFromIds(ids.filter((id) => deps.isOpenPr?.(id) === undefined));
       const starvationCensus: StarvationCensus = {
-        circuitBroken: bucketFromIds(circuitBrokenThisTick),
-        blocked: idleTally.blocked,
-        unmetDeps: idleTally["unmet-deps"],
-        retired: idleTally.retired,
+        circuitBroken: holdsQueue(circuitBrokenThisTick),
+        blocked: holdsQueue(declined.blocked),
+        unmetDeps: holdsQueue(declined["unmet-deps"]),
+        retired: bucketFromIds(declined.retired),
       };
       const starved =
         starvationCensus.circuitBroken.count > 0 ||
