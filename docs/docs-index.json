@@ -614,6 +614,12 @@
       "grepHint": "daemon.ts forensics"
     },
     {
+      "path": "docs/forensics/daily-stall-ranking.md",
+      "title": "Daily stall ranking",
+      "summary": "Plan PRs waiting from ready to merged on the light surface are the most frequent recorded stall signal: five of seven daily reports.",
+      "grepHint": "Daily stall ranking"
+    },
+    {
       "path": "docs/forensics/darwin-guard-observer-failure.md",
       "title": "Darwin guard-observer failure",
       "summary": "CPU contention reproduced the same pending-receipt assertion on the saved revision and the merge base.",
@@ -1862,6 +1868,12 @@
       "grepHint": "What recycled the core container in October 2026"
     },
     {
+      "path": "docs/research/deploy-seam-env-census.md",
+      "title": "Deploy-script seam census (W1-T17860)",
+      "summary": "Read-only census of every test under `test/` that spawns a `deploy/.sh` script, and which `RMD_` seams each one sets. Names below drop the common `RMD_` prefix…",
+      "grepHint": "Deploy-script seam census (W1-T17860)"
+    },
+    {
       "path": "docs/research/escalation-close-path.md",
       "title": "Trace and document the existing escalation close path for sweep reuse",
       "summary": "The sweep closes resolved escalation issues through the async issue gateway.",
@@ -1872,6 +1884,12 @@
       "title": "Host janitor and transcript archive placement",
       "summary": "The 2026-12-18 Azure verification found the worker mount and the checkout defaults.",
       "grepHint": "Host janitor and transcript archive placement"
+    },
+    {
+      "path": "docs/research/ledger-reader-board-glance-intervening-commits.md",
+      "title": "Compare intervening commits for ledger reader and board glance conflicts",
+      "summary": "The endpoint trees leave the ledger reader and board glance unchanged, but the requested range points backwards in history.",
+      "grepHint": "Compare intervening commits for ledger reader and board glance conflicts"
     },
     {
       "path": "docs/research/model-evidence-program.md",

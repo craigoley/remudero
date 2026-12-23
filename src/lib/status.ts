@@ -3669,7 +3669,17 @@ export function independentFailureLatch(
   const environmentalRuns = new Set<string>();
   let environmentalBlockMs: number | undefined;
   let environmentalBlockHost: string | undefined;
-  let harnessRefusal = false;
+  // W1-T17841: the run whose refusal still blocks. A later run that ends another way clears it, and so does
+  // the start of a run that the released latch allowed. A re-offer's start alone does not: it is spent, not judged.
+  let harnessRefusalRun: string | undefined;
+  const startedSinceRefusal = new Set<string>();
+  const refusedBy = (runId: string): void => {
+    harnessRefusalRun = runId;
+    startedSinceRefusal.clear();
+  };
+  const endedAnotherWay = (runId: unknown): void => {
+    if (typeof runId === "string" && startedSinceRefusal.has(runId)) harnessRefusalRun = undefined;
+  };
   let retryPending = false;
   let retrySpent = false;
   const harnessRefusalRuns = new Set<string>();
@@ -3708,21 +3718,37 @@ export function independentFailureLatch(
     if (line.step === "run.start") {
       if (retryPending) retrySpent = true;
       retryPending = false;
+      if (harnessRefusalRun !== undefined && releasedRuns.has(harnessRefusalRun)) harnessRefusalRun = undefined;
+      if (typeof line.run_id === "string") startedSinceRefusal.add(line.run_id);
       last = "run";
     } else if (line.step === "implement.harness_commit_refused") {
       harnessRefusalRuns.add(typeof line.run_id === "string" ? line.run_id : "");
     } else if (line.step === "verdict" && line.verdict === "no_pr" && line.terminal_class === "harness_commit_refused") {
-      harnessRefusal = true;
+      refusedBy(typeof line.run_id === "string" ? line.run_id : "");
       if (typeof line.run_id === "string") harnessRefusalRuns.add(line.run_id);
       last = "blocked";
+      // A daemon that stops before it writes the block row leaves this verdict as the only record, so it latches too.
+      const refusedMs = typeof line.ts === "string" ? Date.parse(line.ts) : Number.NaN;
+      if (typeof line.run_id === "string" && typeof line.ts === "string" && Number.isFinite(refusedMs)) {
+        if (!runLatched) failureStreak += 1;
+        runLatched = true;
+        failureLatch = { runId: line.run_id, ts: line.ts, ms: refusedMs, verdict: line.verdict };
+      }
+    } else if (line.step === "verdict") {
+      // A run can recover from a refused commit: the harness asks for the missing subject and commits. A run that ends as
+      // refused says so in its verdict (above), so any other verdict means the refusal inside that run did not stand.
+      if (typeof line.run_id === "string" && startedSinceRefusal.has(line.run_id)) harnessRefusalRuns.delete(line.run_id);
+      endedAnotherWay(line.run_id);
     } else if (line.step === "dispatch.blocked_independent") {
       const runId = typeof line.run_id === "string" ? line.run_id : "";
       const exactHarnessRefusal =
         line.verdict === "no_pr" &&
         (line.terminal_class === "harness_commit_refused" || harnessRefusalRuns.has(runId));
       if (exactHarnessRefusal) {
-        harnessRefusal = true;
+        refusedBy(runId);
         if (runId) harnessRefusalRuns.add(runId);
+      } else {
+        endedAnotherWay(runId);
       }
       last =
         line.verdict === "blocked_illformed"
@@ -3792,7 +3818,7 @@ export function independentFailureLatch(
       }
     }
   }
-  if (harnessRefusal) return { blocked: true };
+  if (harnessRefusalRun !== undefined) return { blocked: true };
   if (last === "blocked" && environmentalBlockMs !== undefined) {
     const now = nowMs ?? (index?.rows === lines ? index.latestTsMs : latestLedgerTsMs(lines)) ?? environmentalBlockMs;
     const past = environmentalRuns.size - MAX_ENVIRONMENTAL_REOFFERS;
@@ -4713,11 +4739,18 @@ function firstLine(msg: string | undefined): string {
   return line.trim().slice(0, 160);
 }
 
-export function ghRequiredStatusCheckContexts(owner: string, repo: string, branch = "main"): string[] | undefined {
-  // W1-T2399: a THIN WRAPPER over the classified read above, so every pre-existing caller keeps the exact
-  // `string[] | undefined` contract. `none` and `unreadable` both answer `undefined` here — precisely the
+/** The required-context names for a caller that only needs the list. It reads through the same async reader as the
+ *  sweep, so a branch protected only by a ruleset names its checks here too. */
+export async function ghRequiredStatusCheckContexts(
+  owner: string,
+  repo: string,
+  branch = "main",
+  readText?: (args: string[]) => Promise<string>,
+): Promise<string[] | undefined> {
+  // W1-T2399: a THIN WRAPPER over the classified read, so every pre-existing caller keeps the
+  // `string[] | undefined` answer. `none` and `unreadable` both answer `undefined` here — precisely the
   // collapse the classified form avoids, so a caller needing them apart calls that directly.
-  const read = readRequiredStatusCheckContexts(owner, repo, branch);
+  const read = await readRequiredStatusCheckContextsAsync(owner, repo, branch, readText);
   return read.kind === "contexts" ? read.contexts : undefined;
 }
 

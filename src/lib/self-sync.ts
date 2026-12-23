@@ -89,7 +89,7 @@ export function asyncGit(repoDir: string, options: { maxBuffer?: number } = {}):
 
 const inFlightFreshnessFetches = new Map<string, Promise<void>>();
 
-function fetchFreshnessMain(repoDir: string, deps: SelfSyncDeps, options: { maxBuffer?: number } = {}): Promise<void> {
+function fetchFreshnessMain(repoDir: string, deps: Pick<SelfSyncDeps, "gitAsync" | "fetchTimeoutMs">, options: { maxBuffer?: number } = {}): Promise<void> {
   const fetchMain = () => fetchOriginRetryingRefLockAsync(deps.gitAsync ?? asyncGit(repoDir, options), undefined, undefined, deps.fetchTimeoutMs, "main");
   if (deps.gitAsync) return fetchMain();
   const key = resolve(repoDir);
@@ -863,7 +863,7 @@ export function daemonFreshnessFromService(svc: ServiceFreshness) {
 }
 
 export type ReviewerCodeFreshness =
-  | ({ status: "fresh"; codeSha: string; originMainSha: string; advance: "none" | "immaterial" } & RecentFetchMark)
+  | ({ status: "fresh"; codeSha: string; originMainSha: string; advance: "none" | "immaterial" | "kept-pass" } & RecentFetchMark)
   | ({ status: "stale"; codeSha: string; originMainSha: string; changedPaths?: string[]; diffUnreadable?: string } & RecentFetchMark)
   | { status: "unreadable"; reason: string; hostGap?: "cwd-missing" };
 
@@ -873,6 +873,9 @@ export interface ReviewerCodeFreshnessOptions {
   resolveHeadSha?: () => string;
   git?: GitRunner;
   gitAsync?: AsyncGitRunner;
+  /** W1-T17931: the code this process loaded. The reading then judges it, never the checkout's HEAD, which can move under
+   *  a running daemon. Present but not a full sha is unreadable; absent keeps the checkout reading. */
+  loadedCodeSha?: string | null;
 }
 
 const REVIEWER_GIT_MAX_BUFFER = 256 * 1024 * 1024; // run-task.ts > 1 MiB
@@ -1012,6 +1015,13 @@ function reviewerCodeAnswerWithoutGit(codeSha: unknown, originMainSha: string): 
   return undefined;
 }
 
+/** W1-T17884: a delivered pass stands until the pull request's own code changes, so a later reviewer-code change never
+ *  withdraws it. It keeps naming the code that judged it. A failure, or code that cannot be read, keeps today's answer. */
+export function keptPassReviewerCode(state: unknown, code: ReviewerCodeFreshness): ReviewerCodeFreshness {
+  return state === "success" && code.status === "stale"
+    ? { status: "fresh", codeSha: code.codeSha, originMainSha: code.originMainSha, advance: "kept-pass" } : code;
+}
+
 /** W1-T11847: judges recorded reviewer-code shas against one main reading per judge, one result per sha. */
 export function reviewerCodeJudge(
   readMain: () => ReviewerCodeFreshness | Promise<ReviewerCodeFreshness>,
@@ -1095,14 +1105,15 @@ async function checkGuardedReviewerCodeFreshnessAsync(repoDir: string, deps: Rev
     return { status: "unreadable", reason: `git fetch origin failed in ${repoDir}: ${String(error)}` };
   }
   return runStepsAsync(guardedReviewerAfterFetchSteps(repoDir, reviewerGitOffLoop(repoDir, deps),
-    (codeSha, originMainSha) => reviewerMainAdvanceOffLoop(repoDir, deps, codeSha, originMainSha)));
+    (codeSha, originMainSha) => reviewerMainAdvanceOffLoop(repoDir, deps, codeSha, originMainSha), deps.loadedCodeSha ?? undefined));
 }
 
-function* guardedReviewerAfterFetchSteps(repoDir: string, git: ReviewerGitRead, advance: ReviewerAdvanceRead): Steps<ReviewerCodeFreshness> {
+function* guardedReviewerAfterFetchSteps(repoDir: string, git: ReviewerGitRead, advance: ReviewerAdvanceRead,
+  loadedCodeSha?: string): Steps<ReviewerCodeFreshness> {
   let codeSha: string;
   let originMainSha: string;
   try {
-    codeSha = (yield* step(() => git(["rev-parse", "HEAD"]))).trim();
+    codeSha = loadedCodeSha ?? (yield* step(() => git(["rev-parse", "HEAD"]))).trim();
     originMainSha = (yield* step(() => git(["rev-parse", "origin/main"]))).trim();
   } catch (error) {
     return { status: "unreadable", reason: `could not resolve HEAD/origin/main in ${repoDir}: ${String(error)}` };
@@ -1598,14 +1609,19 @@ export async function checkReviewerCodeFreshnessAsync(
   env: NodeJS.ProcessEnv | Record<string, string | undefined>,
   deps: ReviewerCodeFreshnessOptions = {},
 ): Promise<ReviewerCodeFreshness> {
+  const loaded = deps.loadedCodeSha;
+  if (loaded !== undefined && !isFullReviewerCodeSha(loaded)) {
+    return { status: "unreadable", reason: "the sha of the reviewer code this process loaded is unreadable" };
+  }
   const service = await (deps.checkServiceFreshnessAsync ?? checkServiceFreshnessAsync)(repoDir, env, {
     ...(deps.gitAsync ? { gitAsync: deps.gitAsync } : {}),
+    ...(loaded === undefined ? {} : { loadedCodeSha: loaded }),
     recentFetchFallback: true,
   });
   return nameVanishedCheckout(
     await reviewerFreshnessFromService(service, env, () => checkGuardedReviewerCodeFreshnessAsync(repoDir, deps), async (assessed) => {
       // W1-T13335: the head read and the advance reads are awaited.
-      const resolveHeadSha = deps.resolveHeadSha ?? (() => asyncGit(repoDir)(["rev-parse", "HEAD"]));
+      const resolveHeadSha = loaded === undefined ? deps.resolveHeadSha ?? (() => asyncGit(repoDir)(["rev-parse", "HEAD"])) : () => loaded;
       return withFetchSource(assessed, await runStepsAsync(assessedReviewerFreshnessSteps(assessed, resolveHeadSha,
         (...advance) => reviewerMainAdvanceOffLoop(repoDir, deps, ...advance))));
     }),

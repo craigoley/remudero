@@ -93,19 +93,23 @@ export function reviewPrecedence(input: {
 
 type Row = Record<string, unknown>;
 type Log = (step: string, extra?: Record<string, unknown>) => void;
-type HeadView = { prNumber: number; headSha: string; checksState: string };
+type HeadView = { prNumber: number; headSha: string; checksState: string; checksGreenSince?: string };
 
-/** The green heads in `prs` whose newest `sweep.disposed` row names `awaiting-review` at the same head, with the
- *  time that wait began (`blocker_since`). A head with no readable start is left out. */
+/** The green heads in `prs` that wait for review, with the time each wait began. A head whose newest `sweep.disposed` row
+ *  names `awaiting-review` at this head waits since that row's `blocker_since`. Any other green head waits since its last
+ *  required check passed (`checksGreenSince`): a pass writes that row only when its walk of the pull request ends, so on
+ *  2026-12-21 #23086 was green at 21:08:59Z and had no such row until 21:28:57Z. A head with neither time is left out. */
 export function waitingGreenHeadsFromLedger(lines: readonly Row[], prs: readonly HeadView[]): WaitingGreenHead[] {
   if (prs.length === 0) return [];
   const prior = priorBlockersFromLedger(lines);
   const heads: WaitingGreenHead[] = [];
   for (const pr of prs) {
+    if (pr.checksState !== "green") continue;
     const blocker = prior.get(pr.prNumber);
-    const sinceMs = blocker?.since === undefined ? Number.NaN : Date.parse(blocker.since);
-    if (pr.checksState !== "green" || blocker?.blocker !== "awaiting-review" || !Number.isFinite(sinceMs)) continue;
-    if (blocker.headSha === undefined || blocker.headSha === pr.headSha) heads.push({ prNumber: pr.prNumber, sinceMs });
+    const recorded = blocker?.blocker === "awaiting-review" && (blocker.headSha === undefined || blocker.headSha === pr.headSha)
+      ? blocker.since : undefined;
+    const sinceMs = Date.parse(recorded ?? pr.checksGreenSince ?? "");
+    if (Number.isFinite(sinceMs)) heads.push({ prNumber: pr.prNumber, sinceMs });
   }
   return heads;
 }
@@ -273,6 +277,21 @@ export function yieldingFixClaim<P extends { prNumber: number }>(surface: string
   };
 }
 
+/** The newest sweep reading a decision about the whole review queue uses, and how long it stands. One pass records both readings at one time; the claim's own stands alone, for two cadences, only when a later
+ *  pass recorded no whole queue. */
+function newestQueueReading(): { reading: PrecedenceReading; validMs: (cadenceMs: number) => number } | undefined {
+  const wholeQueue = childAdmissionReading !== undefined && (latestReading === undefined || childAdmissionReading.atMs >= latestReading.atMs);
+  const reading = wholeQueue ? childAdmissionReading : latestReading;
+  return reading && { reading, validMs: wholeQueue ? readingValidMs : (cadenceMs) => 2 * cadenceMs };
+}
+
+/** W1-T17764: how many green heads wait for review in the reading that holds a build, or undefined when no reading is
+ *  current. The daemon's idle restart asks it. Every waiting head counts, whatever its wait or the width reason. */
+export function greenHeadsWaitingForReview(nowMs: number, cadenceMs: number): number | undefined {
+  const newest = newestQueueReading();
+  return newest === undefined || nowMs - newest.reading.atMs > newest.validMs(cadenceMs) ? undefined : newest.reading.heads.length;
+}
+
 /** The daemon's build dispatch: a `REVIEW` hold for a new batch or lane refill while the newest sweep reading yields.
  *  It decides on the whole queue's reading, for as long as {@link readingValidMs} allows; when no pass as new recorded one,
  *  on the claim's, up to two cadences old. An older reading is no evidence of a wait. Other surfaces are never held.
@@ -283,13 +302,10 @@ export function reviewPrecedenceHold(surface: string, now: number | (() => numbe
   { control: "REVIEW"; detail: string; reason: string } | undefined {
   if (surface !== "dispatch" && surface !== "lane-refill") return undefined;
   // No sweep reading yet: nothing waits, and the injected clock is not advanced by a question that has no answer.
-  // One pass records both readings at one time. The claim's own stands alone only when a later pass recorded no whole queue.
-  const wholeQueue = childAdmissionReading !== undefined && (latestReading === undefined || childAdmissionReading.atMs >= latestReading.atMs);
-  const newest = wholeQueue ? childAdmissionReading : latestReading;
+  const newest = newestQueueReading();
   if (newest === undefined) return undefined;
   const nowMs = typeof now === "function" ? now() : now;
-  const validMs = wholeQueue ? readingValidMs(cadenceMs) : 2 * cadenceMs;
-  const reading = nowMs - newest.atMs <= validMs ? newest : { atMs: nowMs, heads: [], widthReason: undefined };
+  const reading = nowMs - newest.reading.atMs <= newest.validMs(cadenceMs) ? newest.reading : { atMs: nowMs, heads: [], widthReason: undefined };
   const precedence = decideReviewPrecedence("build", surface, reading, nowMs, cadenceMs, log, undefined, buildWaitingSinceMs);
   if (precedence.decision === "proceed") return undefined;
   const detail = waitingText(precedence.waiting, reading.widthReason);

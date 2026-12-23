@@ -252,6 +252,37 @@ export function pressureWidth(sample: HostPressure | undefined, current: number,
   return kept;
 }
 
+/** One reading of the host's cumulative CPU ticks (the first line of /proc/stat). */
+export interface HostCpuTimes {
+  atMs: number;
+  /** Ticks idle, waiting on I/O, or running low-priority (nice) work: what a niced proof can have. */
+  yielding: number;
+  total: number;
+}
+
+/** PSI's avg10 window: CPU given up is measured over the same span the stall reading covers (W1-T18014). */
+const HOST_CPU_WINDOW_MS = 10_000;
+
+/** The host's CPU ticks now, or undefined where /proc/stat does not read as expected (macOS, a masked /proc). */
+export function readHostCpuTimes(nowMs: number, read: (path: string) => string = (path) => readFileSync(path, "utf8")): HostCpuTimes | undefined {
+  let line: string | undefined;
+  try {
+    line = /^cpu +(\d+(?: \d+){7,})/.exec(read("/proc/stat"))?.[1];
+  } catch {
+    return undefined; // no /proc/stat here: the stall reading decides alone
+  }
+  if (line === undefined) return undefined;
+  // user nice system idle iowait irq softirq steal; the guest columns after them are already inside user and nice.
+  const ticks = line.split(" ").slice(0, 8).map(Number);
+  return { atMs: nowMs, yielding: ticks[1]! + ticks[3]! + ticks[4]!, total: ticks.reduce((sum, n) => sum + n, 0) };
+}
+
+/** Cores idle or on low-priority work between two readings; undefined when the counters have not moved. */
+export function givenUpCores(from: HostCpuTimes | undefined, to: HostCpuTimes | undefined, cores: number): number | undefined {
+  if (from === undefined || to === undefined || to.total <= from.total) return undefined;
+  return cores * Math.min(1, Math.max(0, to.yielding - from.yielding) / (to.total - from.total));
+}
+
 /** W1-T15002: the step one CPU admission wait writes, with its reading, the host-wide in-flight count and its wait. */
 export const PROOF_CPU_ADMISSION_WAIT_STEP = "proof.cpu_admission_wait";
 /** How often a waiting proof re-reads CPU pressure; PSI's avg10 moves within seconds. */
@@ -264,14 +295,18 @@ export interface ProofCpuReading {
   sample?: HostPressure;
   /** Live proof and test-child leases host-wide, before this one. */
   inFlight: number;
-  /** {@link pressureWidth}: the host's unstalled cores at this reading. */
+  /** {@link pressureWidth}, or {@link givenUpCores} rounded down when that is more. */
   width: number;
+  /** {@link givenUpCores} at this reading, where two CPU readings were at hand (W1-T18014). */
+  givenUp?: number;
 }
 
 export interface ProofCpuAdmissionPorts {
   /** The host-wide lease directory; it defaults beside the shared test slots ({@link resolveTestSlotDir}). */
   dir?: string;
   readPressure?: () => HostPressure | undefined;
+  /** Defaults to {@link readHostCpuTimes}; a caller that injects `readPressure` alone reads no real CPU times. */
+  readCpuTimes?: (nowMs: number) => HostCpuTimes | undefined;
   clock?: Clock;
   sleep?: (ms: number) => Promise<unknown>;
   pollMs?: number;
@@ -310,13 +345,18 @@ function liveProofCpuLeases(dir: string, ports: ProofCpuAdmissionPorts, nowMs: n
   return live;
 }
 
-/** Whether one more proof child starts now: while the host's unstalled cores exceed the live leases (no fixed count). */
-export function readProofCpuAdmission(ports: ProofCpuAdmissionPorts = {}): ProofCpuReading {
+/**
+ * Whether one more proof child starts now: while the host's unstalled cores exceed the live leases (no fixed count).
+ * W1-T18014: PSI's stall share counts low-priority work that waits, so on a full host it reads about 90% whatever the
+ * mix is. `givenUp`, the cores idle or on such work, admits a proof that share alone would hold; it never holds one.
+ */
+export function readProofCpuAdmission(ports: ProofCpuAdmissionPorts = {}, givenUp?: (cores: number) => number | undefined): ProofCpuReading {
   const sample = (ports.readPressure ?? readHostPressure)();
   if (sample?.cpuStallPercent === undefined) return { admit: true, inFlight: 0, width: pressureWidth(sample, 1) };
   const inFlight = liveProofCpuLeases(proofCpuLeaseDir(ports), ports, (ports.clock ?? systemClock).now());
-  const width = pressureWidth(sample, 1);
-  return { admit: width > inFlight, sample, inFlight, width };
+  const spare = givenUp?.(Math.floor(sample.cores));
+  const width = Math.max(pressureWidth(sample, 1), Math.floor(spare ?? 0));
+  return { admit: width > inFlight, sample, inFlight, width, ...(spare !== undefined ? { givenUp: spare } : {}) };
 }
 
 function holdProofCpuLease(ports: ProofCpuAdmissionPorts): ProofCpuAdmission {
@@ -343,17 +383,28 @@ function holdProofCpuLease(ports: ProofCpuAdmissionPorts): ProofCpuAdmission {
 export async function acquireProofCpuAdmission(ports: ProofCpuAdmissionPorts = {}): Promise<ProofCpuAdmission> {
   const clock = ports.clock ?? systemClock;
   const startedMs = clock.now();
+  const readTimes = ports.readCpuTimes ?? (ports.readPressure === undefined ? readHostCpuTimes : () => undefined);
+  const times: HostCpuTimes[] = [];
+  const sampleTimes = (): void => {
+    const now = readTimes(clock.now());
+    if (now === undefined) return;
+    times.push(now);
+    while (times.length > 2 && now.atMs - times[1]!.atMs >= HOST_CPU_WINDOW_MS) times.shift();
+  };
   let reading = readProofCpuAdmission(ports);
   let waited = false;
   while (!reading.admit) {
+    if (!waited) sampleTimes();
     waited = true;
     await (ports.sleep ?? sleepAsync)(ports.pollMs ?? PROOF_CPU_ADMISSION_POLL_MS);
-    reading = readProofCpuAdmission(ports);
+    sampleTimes();
+    reading = readProofCpuAdmission(ports, (cores) => givenUpCores(times[0], times.at(-1), cores));
   }
   if (reading.sample === undefined) return { release() {} };
   if (waited) {
     ports.log?.(PROOF_CPU_ADMISSION_WAIT_STEP, { cpu_stall_percent: reading.sample.cpuStallPercent, cores: reading.sample.cores,
-      width: reading.width, in_flight: reading.inFlight, wait_ms: clock.now() - startedMs });
+      width: reading.width, in_flight: reading.inFlight, wait_ms: clock.now() - startedMs,
+      ...(reading.givenUp !== undefined ? { given_up_cores: Math.round(reading.givenUp * 100) / 100 } : {}) });
   }
   return holdProofCpuLease(ports);
 }

@@ -13,7 +13,8 @@ import {
 import { renderCapabilityGrantContext } from "#src/lib/prompt-render.js";
 
 const REAL_SECRET = "REAL-SECRET-do-not-leak-9f8a7c";
-const FUTURE = new Date(Date.now() + 60_000).toISOString();
+// A shared test process can reach these tests minutes after it loads this file, so one minute had already passed.
+const FUTURE = new Date(Date.now() + 86_400_000).toISOString();
 
 function issuedGrant(overrides: Partial<Parameters<typeof createCapabilityGrant>[0]> = {}) {
   const store = new InMemoryCapabilityGrantStore();

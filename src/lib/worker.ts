@@ -16,6 +16,7 @@ import {
 } from "./worker-tool-lineage.js";
 import { canonicalToolInput } from "./tool-step-signature.js";
 import { errorSignatureLoopPredicate, hashToolCall, repeatedToolCallPredicate, type TurnSnapshot } from "./flight-signals.js";
+import { noteAgentStart } from "./agent-wait-heap.js";
 import { appendLedger, type LedgerLine } from "./ledger.js";
 import { LEDGER_FILENAME } from "./ledger-path.js";
 import { refusedReviewerModels } from "./reviewer-model-incidents.js";
@@ -124,6 +125,7 @@ import { DEFAULT_TEARDOWN_SCRATCH_SWEEP_MAX_AGE_MS, reapWorkerScratch, sweepStal
 import { assertLiveWriteAllowed, isTestRunner } from "./live-write-guard.js";
 // W1-T2777: share ensureInstallFresh's hash primitive; parallel implementations drift. See lib/install-hash.ts.
 import { hashInstallInputs, installHashMarkerPath } from "./install-hash.js";
+import { installCommand, installToolError, resolveInstallTool } from "./install-tool.js";
 import { configuredDependencySeedRoot, primeRefusalReceipt, SEED_PRIME_RECOVERY, seedPrimeChildEnv,
   type DependencyGenerationRefusalReceipt, type DependencySeedResult } from "./dependency-seeds.js";
 import { refreshCanonicalSeed } from "./typecheck-buildinfo.js";
@@ -1443,6 +1445,9 @@ export interface SpawnWorkerArgs {
    * catches a sink failure and does not start attributing terminal rows to an event it could not
    * write; routing and billing behavior stay unchanged when telemetry is unavailable. */
   onSelectionAssignment?: (assignment: WorkerSelectionAssignment) => void;
+  /** Called with the chosen shell-backed provider before its home, credential or process exists. A throw refuses the
+   * start and reaches the caller unchanged. Cash has no shell, so its own adapter boundary answers for it. */
+  assertProviderProven?: (provider: "claude" | "codex") => void;
   draftRouting?: {
     lane: string;
     proposalId: string;
@@ -2882,6 +2887,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
     }
   }
   const releaseWorkerOccupancy = claimWorkerOccupancy();
+  noteAgentStart();
   const memoryReservation = childReservationId ? undefined :
     (admission && "reservation" in admission ? admission.reservation : undefined) ??
       openOccupancyReservation({ workerClass: workerClassOf(args), root: args.config?.root });
@@ -3366,6 +3372,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
       }),
     );
     if (selection.provider === "codex") {
+      args.assertProviderProven?.("codex");
       const spawnCodex: NonNullable<NonNullable<SpawnWorkerArgs["providerRouting"]>["spawnCodex"]> =
         args.providerRouting?.spawnCodex ?? spawnCodexWorker;
       const execution = executionFor("codex");
@@ -3461,6 +3468,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
     routedClaudePreferenceBypass = preferenceBypass;
   }
   if (args.mountProvider === "codex") {
+    args.assertProviderProven?.("codex");
     const spawnCodex: NonNullable<NonNullable<SpawnWorkerArgs["providerRouting"]>["spawnCodex"]> =
       args.providerRouting?.spawnCodex ?? spawnCodexWorker;
     const execution = executionFor("codex");
@@ -3751,6 +3759,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
       reapWorkerHome(workerHomeRoot, workerHome);
     }
   }
+  args.assertProviderProven?.("claude");
   // PREFLIGHT: resolve the real binary FRESH before any worker-home or keychain work. Throws ClaudeToolchainBlockedError,
   // never a raw ENOENT, naming every searched path and carrying `reasonClass: "blocked_toolchain"` so daemon.ts can classify
   // it duck-typed (W1-T113, W1-T91).
@@ -6304,7 +6313,8 @@ export async function provisionWorktreeNodeModules(
   } = {},
 ): Promise<WorktreeNodeModulesOutcome> {
   const root = configuredDependencySeedRoot();
-  if (!root) return linkWorktreeNodeModules(repoDir, worktreePath, deps);
+  // The seed store reads npm's lockfile only; a pnpm checkout links the tree provisionDependencyTree made for it (W1-T17911).
+  if (!root || existsSync(join(worktreePath, "pnpm-lock.yaml"))) return linkWorktreeNodeModules(repoDir, worktreePath, deps);
   // Package-less worktrees have no dependency inputs to prime.
   if (!existsSync(join(worktreePath, "package.json")) && !existsSync(join(worktreePath, "package-lock.json"))) {
     (deps.warn ?? console.error)(`dependency seed provisioning refused: no dependency inputs in ${worktreePath}`);
@@ -6446,13 +6456,14 @@ export function dependencyInstallEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv 
 }
 
 function defaultInstallDependencies(dir: string, timeoutMs: number): void {
-  execFileSync("npm", ["ci", "--no-audit", "--no-fund"], {
-    cwd: dir,
-    stdio: "pipe",
-    timeout: timeoutMs,
-    killSignal: "SIGKILL",
-    env: dependencyInstallEnv(process.env),
-  });
+  const tool = resolveInstallTool(dir);
+  if (tool.kind === "refused") failDeps(tool.stage, tool.reason);
+  const { command, args, env } = installCommand(tool, dependencyInstallEnv(process.env), { npmArgs: ["ci", "--no-audit", "--no-fund"], proof: false });
+  try {
+    execFileSync(command, args, { cwd: dir, stdio: "pipe", timeout: timeoutMs, killSignal: "SIGKILL", env });
+  } catch (error) {
+    throw installToolError(tool, error);
+  }
 }
 
 function sleepSync(ms: number): void {
@@ -6461,7 +6472,7 @@ function sleepSync(ms: number): void {
 
 /** Install (or reuse) `<depsRoot>/<package>/<hash>/node_modules` for `worktreePath` and return it. Installed into a temp dir
  * BESIDE the target under an exclusive lock, then renamed, so a reader never sees half a tree; the tree dir carries copies of
- * the worktree's `package.json`/`package-lock.json`, so `linkWorktreeNodeModules`' hash compare reads a match. Throws
+ * the worktree's install inputs ({@link resolveInstallTool}), so `linkWorktreeNodeModules`' hash compare reads a match. Throws
  * {@link DepsProvisionFailure} on every failure. */
 function provisionDependencyTree(repoDir: string, worktreePath: string, packageName: string, opts: WorktreeAddDepsArg): string {
   const clock = opts.clock ?? systemClock;
@@ -6481,7 +6492,8 @@ function provisionDependencyTree(repoDir: string, worktreePath: string, packageN
     return treeNm;
   };
   if (existsSync(treeNm)) return reused();
-  if (!existsSync(join(worktreePath, "package-lock.json"))) failDeps("no_lockfile", `${worktreePath} has no package-lock.json`);
+  const tool = resolveInstallTool(worktreePath);
+  if (tool.kind === "refused") failDeps(tool.stage, tool.reason);
   const lockPath = join(pkgDir, `${hash}.lock`);
   if (acquireDepsLock(lockPath, treeNm, opts, clock, opts.sleepMs ?? sleepSync) === "reuse") return reused();
   const tmp = join(pkgDir, `.tmp-${hash}-${process.pid}-${randomUUID()}`);
@@ -6490,7 +6502,7 @@ function provisionDependencyTree(repoDir: string, worktreePath: string, packageN
     if (existsSync(treeNm)) return reused();
     const started = now();
     mkdirSync(tmp);
-    for (const f of ["package.json", "package-lock.json", ".npmrc"]) {
+    for (const f of tool.inputs) {
       if (existsSync(join(worktreePath, f))) writeFileSync(join(tmp, f), readFileSync(join(worktreePath, f)));
     }
     (opts.installDependencies ?? defaultInstallDependencies)(tmp, DEPS_INSTALL_TIMEOUT_MS);
@@ -9263,17 +9275,19 @@ const EGRESS_IDLE_MS = 30_000;
 const EGRESS_READY_MS = 5_000;
 const SOCKS_REPLY = (status: number) => Buffer.from([5, status, 0, 1, 0, 0, 0, 0, 0, 0]);
 
-type EgressSettings = { sandbox?: { network?: { allowedDomains?: unknown } } };
+type EgressSettings = { sandbox?: { network?: { allowedDomains?: unknown; deniedDomains?: unknown } } };
+export const CONSOLE_HOST = "remudero-serve";
 
 export async function startWorkerEgressProxy(
   settings: unknown,
   connect: (host: string, port: number) => Socket = (h, p) => connectTcp(p, h),
 ): Promise<WorkerEgressProxy> {
-  const domains = (settings as EgressSettings | null)?.sandbox?.network?.allowedDomains;
+  const network = (settings as EgressSettings | null)?.sandbox?.network, domains = network?.allowedDomains;
   if (!Array.isArray(domains) || domains.length === 0 || domains.some(d => typeof d !== "string" || !/^[a-z0-9.-]+$/i.test(d))) {
     throw new WorkerEgressError("worker egress requires a non-empty exact-host allowlist");
   }
-  const allowed = new Set([...domains.map(d => d.toLowerCase()), "remudero-serve"]);
+  const allowed = new Set([...domains.map(d => d.toLowerCase()), CONSOLE_HOST]);
+  if (Array.isArray(network?.deniedDomains)) for (const denied of network.deniedDomains) allowed.delete(String(denied).toLowerCase());
   let control: { host: string; port: number } | undefined;
   const isControl = (host: string, port: number) => control?.host === host && control.port === port;
   const permits = (host: string, port: number) => (allowed.has(host.toLowerCase()) || isControl(host, port)) && Number.isInteger(port) && port > 0 && port <= 65535;
