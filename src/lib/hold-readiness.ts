@@ -15,7 +15,8 @@ import { hostWorktreeGitAsync } from "./worktree-git.js";
  * picture changed: the ids it cites, which of them have merged credit, and the hold's own condition text. Merged
  * credit is a `Remudero-Task:` trailer or a `(<id>) (#<n>)` squash subject on origin/main. A hold can also wait on
  * a serve, a switch or elapsed time, which no git read proves, so `prerequisites-merged` is a release CANDIDATE for
- * the operator, never a release: this module writes ledger rows only.
+ * the operator, never a release: this module writes ledger rows only. hold-release.ts ends the holds that name a
+ * machine-readable condition.
  */
 
 export const HOLD_READINESS_STEP = "dispatch_hold.readiness";
@@ -25,7 +26,8 @@ export const HOLD_READINESS_FIRST_DELAY_MS = 600_000;
 
 const TASK_ID = /\b[A-Z][A-Z0-9]*-T\d+\b/g;
 const TRAILER_ID = /^Remudero-Task: ([A-Z][A-Z0-9]*-T\d+)\s*$/gm;
-const SUBJECT_ID = /\(([A-Z][A-Z0-9]*-T\d+)\) \(#\d+\)\s*$/gm;
+// A plan commit files or amends the task its subject names, so it is never merged credit for that task.
+const SUBJECT_ID = /^(?!plan\b|[a-z]+\(plan\)).*\(([A-Z][A-Z0-9]*-T\d+)\) \(#\d+\)\s*$/gm;
 const HELD_LINE = /^[^:]+\.yaml:\d+:\s*dispatch_hold:\s*true\b/;
 const CONDITION_MAX_CHARS = 400;
 
@@ -69,6 +71,11 @@ export function assessHold(shard: Shard, path: string, merged: ReadonlySet<strin
   return { id: String(shard.id), path, state, cited, unmerged, condition: holdCondition(shard) };
 }
 
+/** The task-record directory of a plan checkout, relative to it, as `git grep` takes it. */
+export function heldShardDir(checkout: string): string {
+  return relative(checkout, join(resolveRepoLayout(checkout).planDir, "tasks.d"));
+}
+
 export function heldShardPaths(grepOutput: string): string[] {
   return [...new Set(grepOutput.split("\n").filter((line) => HELD_LINE.test(line)).map((line) => line.slice(0, line.indexOf(":"))))].sort();
 }
@@ -98,7 +105,7 @@ export async function observeHoldReadiness(deps: HoldReadinessTarget, seen: Map<
   git: typeof hostWorktreeGitAsync = hostWorktreeGitAsync): Promise<HoldReadinessPass> {
   let pass: HoldReadinessPass;
   try {
-    const shardDir = relative(deps.planCheckout, join(resolveRepoLayout(deps.planCheckout).planDir, "tasks.d"));
+    const shardDir = heldShardDir(deps.planCheckout);
     const listing = await git(deps.planCheckout, ["grep", "-n", "-e", "^  dispatch_hold: true", "-e", "^- id:", "origin/main", "--", shardDir],
       { maxBuffer: 64 * 1024 * 1024 });
     const paths = heldShardPaths(listing.replace(/^origin\/main:/gm, ""));
