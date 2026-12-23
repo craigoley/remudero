@@ -522,6 +522,13 @@ async function checkFixRoundPreflight(worktree: string, start: string, head: str
       const retryFailures = /^# tests [1-9]\d*$/m.test(retryTap) ? failingTestsFromTap(retryTap, candidate) : [];
       const confirmed = regressed.find(test => retryFailures.some(retry => retry.title === test.title && retry.fileLevel === test.fileLevel));
       if (confirmed) {
+        // A refusal is expensive: before preserving it for the next worker round, require the
+        // same regression on one more clean suite invocation. A transient failure that clears
+        // here is self-healed by the replay; a still-red failure keeps the existing refusal path.
+        const finalTap = await fixSuiteTap(candidate, suite, remaining, signal);
+        const finalFailures = /^# tests [1-9]\d*$/m.test(finalTap) ? failingTestsFromTap(finalTap, candidate) : [];
+        const stillConfirmed = finalFailures.some(test => test.title === confirmed.title && test.fileLevel === confirmed.fileLevel);
+        if (!stillConfirmed) continue;
         unconfirmed.pop();
         return { outcome: "refused", reason: "affected-suite-red", detail: `${suite} :: ${confirmed.title}`, ...confirmationFields() };
       }
