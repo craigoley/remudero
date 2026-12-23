@@ -5865,6 +5865,7 @@ export async function runDaemon(
   let backgroundSweep: Promise<void> | undefined;
   let repositoryMaintenanceTimer: ReturnType<typeof setInterval> | undefined;
   let dueRungsTimer: ReturnType<typeof setInterval> | undefined;
+  let logRequestsTimer: ReturnType<typeof setInterval> | undefined;
   let dueRungsStopped = false;
   let repositoryMaintenanceStopped = false;
   let repositoryMaintenanceQueueBusy = false;
@@ -6959,6 +6960,7 @@ export async function runDaemon(
     repositoryMaintenanceStopped = true;
     dueRungsStopped = true;
     if (dueRungsTimer) clearInterval(dueRungsTimer);
+    clearInterval(logRequestsTimer);
     if (repositoryMaintenanceTimer) clearInterval(repositoryMaintenanceTimer);
     clearTimeout(bootGateTimer);
     bootGateTrigger ??= "exited";
@@ -9496,7 +9498,8 @@ export async function runDaemon(
       .catch((e: unknown) => log(REVIEW_REASONS_MIRROR_FAILED_STEP, { error: String((e as Error)?.message ?? e) }))
       .finally(() => { reviewReasonsInFlight = undefined; });
   };
-  // W1-T18063: the log request pass starts at the same two places and, like the mirror, is never awaited.
+  // W1-T18063: the log request pass, like the mirror, is never awaited. W1-T18390: it has its own timer from the first tick, behind no
+  // boot gate, so a restart silences no answer: its read runs in a child that starts only with memory to spare.
   let logRequestsInFlight: Promise<unknown> | undefined;
   const startLogRequests = (): void => {
     if (deps.answerLogRequests === undefined || logRequestsInFlight !== undefined) return;
@@ -9834,7 +9837,6 @@ export async function runDaemon(
     // An iteration awaits its whole lane pool, which refills in place, so its top can be an hour away; the mirror is
     // single-flight and idempotent, so it starts here too and never waits for the next iteration top.
     startReviewReasonsMirror();
-    startLogRequests();
     const looks: Promise<unknown>[] = [readOnlyRungs.start()];
     if (spendGatesOpen) looks.push(intakeRungs.start(), wipeTestRung.start());
     looks.push(...payOwedCadences(looks[0]!), ...observeDuringLongTick());
@@ -9846,6 +9848,10 @@ export async function runDaemon(
     if (dueRungsTimer || dueRungsStopped) return;
     dueRungsTimer = setInterval(dueRungsTick, Math.max(1, pollIntervalMs));
     dueRungsTimer.unref();
+  };
+  const startLogRequestsTimer = (): void => {
+    startLogRequests();
+    if (deps.answerLogRequests !== undefined) logRequestsTimer ??= setInterval(startLogRequests, Math.max(1, pollIntervalMs)).unref();
   };
   releaseGatedCadences = (): void => { if (gatedCadencesReleased()) startDueRungsTimer(); };
 
@@ -10454,6 +10460,7 @@ export async function runDaemon(
       for (const cadence of BOOT_GATED_CADENCES) if (deps[cadence]) deferBootCadence(cadence, bootWaitsFor);
       [idleLaneTickCause, idleLaneTickHold] = [idleCause, idleHold];
     }
+    startLogRequestsTimer();
     const cadencesThisTick = bootWaitsFor.length === 0;
     if (cadencesThisTick) startDueRungsTimer();
     const cadencesStartedAtMs = daemonClock.now();
@@ -10463,7 +10470,6 @@ export async function runDaemon(
     if (cadencesThisTick) await held("tick_sweeps_run", tickSweeps.run());
     else if (tickSweepsWired) tickSweeps.owe();
     if (cadencesThisTick) startReviewReasonsMirror();
-    if (cadencesThisTick) startLogRequests();
     cycleStage("read_only_rungs");
 
     if (cadencesThisTick) {
