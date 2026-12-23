@@ -241,10 +241,10 @@ test("W1-T18019 criterion 1: a head whose files main changed is reviewed as it s
   }
 });
 
-test("W1-T18019 criterion 2: invariant:a-change-the-merge-step-cannot-check-still-refreshes — a conflict, a shared CI file and an instance with no such check", async (t) => {
+test("W1-T18019 criterion 2: invariant:a-change-the-merge-step-cannot-check-still-refreshes — a conflict, a package file and an instance with no such check", async (t) => {
   const cases: Array<[string, World, typeof refreshHeadBeforeReview | undefined]> = [
     ["a head that conflicts with main", { conflicts: true }, withMergedHeadCheck],
-    ["a shared CI file beside the overlap", { mainFiles: [OWN, ".github/workflows/ci.yml"] }, withMergedHeadCheck],
+    ["a package file beside the overlap", { mainFiles: [OWN, "package.json"] }, withMergedHeadCheck],
     ["no check of the merged tree", {}, undefined],
   ];
   for (const [name, world, refresh] of cases) {
@@ -262,9 +262,21 @@ test("W1-T18019 criterion 3: a pull request that took main in for its task's rec
     const { root, ledgerPath } = instance(t);
     appendFileSync(ledgerPath, `${JSON.stringify({ ts: new Date(NOW - 600_000).toISOString(), step: "automerge.direct_merge_updated",
       pr_url: PR_URL, prior_head_sha: "4d".repeat(20), ...earlier })}\n`);
-    await withGhShim(routes({ mainFiles: [".github/workflows/ci.yml"] }), async (shim) => {
+    await withGhShim(routes({ mainFiles: ["package.json"] }), async (shim) => {
       await lightPass(ledgerPath, [view()], productionAsk(root, ledgerPath, [], withMergedHeadCheck));
       assert.equal(updateCalls(shim).length, updates, JSON.stringify(earlier));
     });
   }
+});
+
+test("W1-T18476 criterion 4: a head is reviewed as it stands when main changed only its CI workflow and the merge step can check the merge", async (t) => {
+  const CI = ".github/workflows/ci.yml";
+  const { root, ledgerPath, rows } = instance(t);
+  await withGhShim(routes({ mainFiles: [CI, "docs/sweep.md"] }), async (shim) => {
+    const rulings: Array<[number, BeforeReviewRefresh]> = [];
+    const reviewed: string[] = [];
+    await lightPass(ledgerPath, [view()], productionAsk(root, ledgerPath, rulings, withMergedHeadCheck), reviewed);
+    assert.deepEqual(rulings.map(([, ruling]) => ruling), [{ outcome: "not-due", why: `the merge step checks main's change to ${CI} on the merged tree after a pass` }]);
+    assert.deepEqual([updateCalls(shim).length, updated(rows()).length, reviewed], [0, 0, [`${PR}@${HEAD}`]]);
+  });
 });
