@@ -15,16 +15,35 @@
 import { systemClock } from "./clock.js";
 import { ghTextAsync } from "./github-transport.js";
 import { planFilingFromChangedFiles, reviewLedgerKeyFor, reviewRowNamesPr } from "./review.js";
-import type { OpenPrView, SweepDeps } from "./sweep.js";
 import { boardPlanOnlyFiling, freshPullRowRead, isUnreadHoldRefusal, pullRequestOfUrl, readPullRequestNamedTaskHold, type PullRowRead, type TaskDispatchHoldSources, type TaskHoldReading } from "./task-dispatch-hold.js";
 
 type Row = Record<string, unknown>;
 type Log = (step: string, extra?: Row) => void;
-type HeldPr = Pick<OpenPrView, "prUrl" | "prNumber" | "headSha">;
+/** The fields of the sweep's open pull request view that a hold is read from, named here so this module does not import sweep.ts. */
+interface HoldPr {
+  prNumber: number;
+  prUrl: string;
+  headSha: string;
+  taskId?: string;
+  body?: string;
+  headRefName?: string;
+  isDraft?: boolean;
+  checksState: string;
+  reviewState: string;
+  reviewPendingOwnerRunId?: string;
+  reviewPendingStatusRunId?: string;
+}
+type HeldPr = Pick<HoldPr, "prUrl" | "prNumber" | "headSha">;
+/** What the pass lends the hold reads: the two effects, its dry-run switch and its ledger. */
+interface HoldReadPass {
+  taskHoldWatch?: TaskHoldWatch;
+  dryRun?: boolean;
+  log?: Log;
+}
 
 /** The two effects, wired by the sweep's host; absent, no hold is read and every head is admitted as before. */
 export interface TaskHoldWatch {
-  read(pr: OpenPrView): Promise<TaskHoldReading>;
+  read(pr: HoldPr): Promise<TaskHoldReading>;
   /** Tells the pull request's author: `held` posts the one comment, `lifted` closes it. */
   tell(pr: HeldPr, taskId: string, state: "held" | "lifted"): Promise<void>;
 }
@@ -49,7 +68,7 @@ export const TASK_HOLD_READING_REASON = "its task's hold is being read for this 
 export const TASK_HOLD_COMMENT_STEP = "sweep.task_hold_comment";
 
 /** Why no review is admitted for this pull request now, or undefined. */
-export function taskHoldWait(pr: Pick<OpenPrView, "prUrl" | "headSha">): string | undefined {
+export function taskHoldWait(pr: Pick<HoldPr, "prUrl" | "headSha">): string | undefined {
   const check = taskHolds.get(pr.prUrl);
   if (check === undefined) return undefined;
   if (check.reading?.outcome === "held") return TASK_HOLD_SET_REASON;
@@ -58,7 +77,7 @@ export function taskHoldWait(pr: Pick<OpenPrView, "prUrl" | "headSha">): string 
 }
 
 /** The head's newest review row when it says a pass was saved as pending for a hold that was SET, else undefined. */
-function setHoldRow(pr: Pick<OpenPrView, "taskId" | "prNumber" | "prUrl" | "headSha">, lines: ReadonlyArray<Row>): Row | undefined {
+function setHoldRow(pr: Pick<HoldPr, "taskId" | "prNumber" | "prUrl" | "headSha">, lines: ReadonlyArray<Row>): Row | undefined {
   const key = reviewLedgerKeyFor(pr.taskId, pr.prNumber);
   const newest = lines.findLast((row) => (row.step === "review.pending_posted" || row.step === "review.dispatch_hold_held") &&
     row.head_sha === pr.headSha && reviewRowNamesPr(row, key, pr.prUrl));
@@ -67,7 +86,7 @@ function setHoldRow(pr: Pick<OpenPrView, "taskId" | "prNumber" | "prUrl" | "head
 }
 
 /** Whether this pass reads the hold: a head never read, a hold last read as set or unread, or a pass held since the reading. */
-function holdReadDue(pr: OpenPrView, lines: ReadonlyArray<Row>): boolean {
+function holdReadDue(pr: HoldPr, lines: ReadonlyArray<Row>): boolean {
   if (pr.taskId === undefined || pr.isDraft === true || pr.checksState === "red" ||
       (pr.reviewState !== "none" && pr.reviewState !== "pending")) return false;
   const check = taskHolds.get(pr.prUrl);
@@ -79,8 +98,8 @@ function holdReadDue(pr: OpenPrView, lines: ReadonlyArray<Row>): boolean {
 
 /** Start the hold reads this pass owes, detached, and give one macrotask to a read that needs no I/O. A later pass reads the
  *  rest, so no pass waits for GitHub. A failed read is `unread`, which changes nothing. */
-export async function startTaskHoldReads(prs: readonly OpenPrView[], deps: Pick<SweepDeps, "taskHoldWatch" | "dryRun" | "log">,
-  lines: ReadonlyArray<Row>, detach: (work: Promise<void>, pr: OpenPrView) => void): Promise<void> {
+export async function startTaskHoldReads<T extends HoldPr>(prs: readonly T[], deps: HoldReadPass,
+  lines: ReadonlyArray<Row>, detach: (work: Promise<void>, pr: T) => void): Promise<void> {
   const watch = deps.taskHoldWatch;
   if (watch === undefined || deps.dryRun === true) return;
   let started = false;
@@ -124,7 +143,7 @@ export async function startTaskHoldReads(prs: readonly OpenPrView[], deps: Pick<
 /** A pass saved as pending for a hold that was set. While the hold is set, no rule about its finished run's silence frees the
  *  claim. Once a reading newer than that pass says the hold is lifted, the claim is dead at once, so the head is reviewed
  *  again (a kept pass takes its short re-check). The saved pass is never published: main and the contract may have moved. */
-export function setHoldRetryView<T extends OpenPrView & { reviewPendingHeartbeatFresh?: string }>(pr: T, lines: ReadonlyArray<Row>): T {
+export function setHoldRetryView<T extends HoldPr & { reviewPendingHeartbeatFresh?: string }>(pr: T, lines: ReadonlyArray<Row>): T {
   if (pr.reviewState !== "pending") return pr;
   const check = taskHolds.get(pr.prUrl);
   if (check?.reading === undefined || check.reading.outcome === "unread") return pr;
