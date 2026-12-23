@@ -103,7 +103,7 @@ test("W1-T18104: a hung review-tree sweep, usage read or disk alarm holds no hea
   } finally { await h.cleanup(); }
 });
 
-test("W1-T18104: a freshness answer that lands after the dispatch is read again and still restarts the daemon", async () => {
+test("W1-T18104: a freshness answer that lands after the dispatch loses no restart", async () => {
   const stale = { stale: true, oldSha: "a".repeat(40), newSha: "b".repeat(40) } as const;
   let answer!: (value: typeof stale) => void;
   let laneReads = 0, readsAfter = 0, ended = false;
