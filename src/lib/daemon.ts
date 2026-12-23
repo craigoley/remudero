@@ -1829,6 +1829,8 @@ function lastAlertPollIso(lines: readonly string[], repository: string): string 
 export type ReviewAdmissionGate = ((reviewClass?: "review" | "plan-review") => boolean) & {
   workerAdmissionHold?: (kind?: "review") => string | undefined;
   restartDecided?: () => boolean;
+  /** W1-T18194: a due restart is deferred, so the pass starts no draft batch that would hold it longer. */
+  restartWaiting?: () => boolean;
   conflictGarden?: SweepConflictGarden;
 };
 
@@ -4598,6 +4600,9 @@ export interface SweepLiveness {
   /** W1-T8170: successful completion, including a pass that settled after its wait bound. */
   lastCompletedAtMs?: number;
   conflictGarden?: SweepConflictGarden;
+  /** W1-T18194: the newest freshness decision deferred a restart that is due: its pressure is at the threshold and the
+   *  least daemon lifetime is over. Written by each decision, read by the pass through its gate. */
+  restartWaiting?: boolean;
 }
 
 async function runGatedSweep(
@@ -4663,6 +4668,7 @@ async function runGatedSweep(
     };
     continueReviewAdmissions.workerAdmissionHold = workerAdmissionHold;
     if (!recyclePause) continueReviewAdmissions.conflictGarden = liveness?.conflictGarden;
+    continueReviewAdmissions.restartWaiting = () => liveness?.restartWaiting === true;
     let endedEarly = false;
     if (restartDecided) continueReviewAdmissions.restartDecided = () => (endedEarly ||= restartDecided());
     const startedAtMs = performance.now();
@@ -7718,6 +7724,8 @@ export async function runDaemon(
         : {}),
     };
     const action = coalesced.action === "hold" ? "defer" : coalesced.action;
+    sweepLiveness.restartWaiting = action === "defer" && decision.pressure >= bounds.threshold.value &&
+      lifetimeEvidence.lifetime_ms >= lifetimeEvidence.effective_min_lifetime_ms;
     if (action === "restart") {
       freshnessDecidedAtMs ??= nowMs;
       if (handover?.safe && handoverDrain) {
