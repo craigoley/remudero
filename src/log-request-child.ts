@@ -2,6 +2,7 @@
 // ledger union, prints one JSON answer and ends. It holds no credential, writes nothing, and gives way when memory runs low.
 import { createInterface } from "node:readline";
 import type { Readable } from "node:stream";
+import { fixedClock } from "./lib/clock.js";
 import { openLedgerUnion } from "./lib/ledger-union.js";
 import { LOG_REQUEST_CHILD_FLAG, LOG_REQUEST_MEMORY_EXIT, LOG_REQUEST_STOP_BYTES } from "./lib/log-request-answers.js";
 import { logRequestFold, logRequestSteps, parseLogRequest, type LogRequest, type LogRequestAnswer } from "./lib/log-request.js";
@@ -14,7 +15,7 @@ export async function answerLogRequest(stateDir: string, request: LogRequest, si
   const fold = logRequestFold(request);
   const read = { files: 0, unread: 0, coldArchives: 0 };
   for await (const row of openLedgerUnion(stateDir, {
-    step: logRequestSteps(request), since: new Date(request.sinceMs).toISOString(), dedupe: false, ...(signal === undefined ? {} : { signal }),
+    step: logRequestSteps(request), since: fixedClock(request.sinceMs).iso(), dedupe: false, ...(signal === undefined ? {} : { signal }),
     onAcceptedRecord: (accepted, line) => fold.add(accepted, line),
     onSourceRead: () => { read.files++; },
     onUnreadArchive: () => { read.unread++; },

@@ -11,6 +11,7 @@
  */
 import { createHash } from "node:crypto";
 import { automationRedactionViolation } from "./automation-action.js";
+import { fixedClock } from "./clock.js";
 import { reasonClass } from "./flow-remedy-gardener.js";
 
 type Row = Record<string, unknown>;
@@ -282,7 +283,7 @@ function countFold(request: LogRequest): Fold {
   const width = request.per === "hour" ? 13 : 10;
   return {
     add(_row, ms) {
-      const period = new Date(ms).toISOString().slice(0, width);
+      const period = fixedClock(ms).iso().slice(0, width);
       perPeriod.set(period, (perPeriod.get(period) ?? 0) + 1);
     },
     result: () => ({ facts: [], tables: [table(`Rows per ${request.per} (UTC)`, [String(request.per), "rows"],
@@ -336,7 +337,7 @@ function firstLastFold(): Fold {
       seen.set(step, { first: Math.min(at.first, ms), last: Math.max(at.last, ms), rows: at.rows + 1 });
     },
     result: () => ({ facts: [], tables: [table("First and last seen (UTC)", ["step", "rows", "first", "last"], [...seen]
-      .sort((a, b) => a[0].localeCompare(b[0])).map(([step, s]) => [printable(step), String(s.rows), new Date(s.first).toISOString(), new Date(s.last).toISOString()]))] }),
+      .sort((a, b) => a[0].localeCompare(b[0])).map(([step, s]) => [printable(step), String(s.rows), fixedClock(s.first).iso(), fixedClock(s.last).iso()]))] }),
   };
 }
 
@@ -352,7 +353,7 @@ function timelineFold(request: LogRequest): Fold {
       kept.sort((a, b) => a.ms - b.ms);
       const used = TIMELINE_FIELDS.map((_, i) => kept.some((k) => k.cells[i] !== "(none)"));
       return { facts: [], tables: [table("The named runs and tasks in time order (UTC)", ["time", ...TIMELINE_FIELDS.filter((_, i) => used[i])],
-        kept.map((k) => [new Date(k.ms).toISOString(), ...k.cells.filter((_, i) => used[i])]))] };
+        kept.map((k) => [fixedClock(k.ms).iso(), ...k.cells.filter((_, i) => used[i])]))] };
     },
   };
 }
@@ -430,7 +431,7 @@ export function logRequestFold(request: LogRequest): { add(row: Row, line: strin
       newestMs = Math.max(newestMs, ms);
       fold.add(row, ms);
     },
-    answer: (read) => ({ ...fold.result(), read: { ...read, rows, replayed, undated, ...(rows === 0 ? {} : { newest: new Date(newestMs).toISOString() }) } }),
+    answer: (read) => ({ ...fold.result(), read: { ...read, rows, replayed, undated, ...(rows === 0 ? {} : { newest: fixedClock(newestMs).iso() }) } }),
   };
 }
 
