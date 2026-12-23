@@ -125,8 +125,9 @@ export const REVIEWER_HEALTH_READ_STEPS: readonly string[] = [
 
 /** posted; withheld after the reviewer ran (success) or failed (provider health); refused at setup;
  *  withheld-pending: the first downgrade-unclassified hold for its head and input, which re-asks (W1-T13849);
- *  carried: a failure whose head and reason were already recorded at an earlier sha, with no post since (W1-T14321). */
-export type ReviewerOutcomeClass = "posted" | "withheld-success" | "withheld-failure" | "setup-refused" | "withheld-pending" | "carried";
+ *  carried: a failure whose head and reason were already recorded at an earlier sha, with no post since (W1-T14321);
+ *  repeated: a failure for a reason the healed reviewer was shown to repeat ({@link pairedRefusals}), so not the code's (W1-T17692). */
+export type ReviewerOutcomeClass = "posted" | "withheld-success" | "withheld-failure" | "setup-refused" | "withheld-pending" | "carried" | "repeated";
 
 export interface ReviewerShaRecord {
   sha: string;
@@ -278,7 +279,9 @@ export interface ReviewerHealthState {
    *  hold. Absent in a file written before it. */
   carriedFailures?: Record<string, Record<string, { sha: string; at: string; postedAt?: string }>>;
   incident: ReviewerIncident | null;
-  closed: Array<ReviewerIncident & { closedAt: string; closedReason?: ReviewerIncidentCloseReason }>;
+  /** `repeatedReasons` (W1-T17692): the signature reasons the healed reviewer repeated head for head. While the record
+   *  stands, a refusal for one is `repeated` and counts against no reviewer code. */
+  closed: Array<ReviewerIncident & { closedAt: string; closedReason?: ReviewerIncidentCloseReason; repeatedReasons?: string[] }>;
   /** The operator's explicit choice of a fix PR to heal with (reviewerHealCommand --with-pr <n>). */
   operatorHeal: { withPr: number; at: string } | null;
   coverage: { rows: number; unattributed: number };
@@ -495,6 +498,54 @@ function notePosted(state: ReviewerHealthState, unit: string, at: string): void 
   }
 }
 
+/**
+ * W1-T17692 — the incident's failures compared HEAD FOR HEAD: each PR head that main's reviewer refused for a reason in
+ * the incident's signature, against what the healed tree did with the same head. `helped`: the healed tree posted one of
+ * them without ever refusing it for that reason, so the revert changed an outcome. `repeated`: it refused every head both
+ * judged, for the same reason, so the cause is not the blamed merge. `no-pairs`: no head was judged by both. The pools
+ * {@link blameCleared} compares cannot show this: the healed pool also holds heads main's reviewer never refused.
+ */
+export interface ReviewerPairedRefusals { answer: "repeated" | "helped" | "no-pairs"; pairs: number; reasons: string[] }
+
+export function pairedRefusals(state: ReviewerHealthState, incident: ReviewerIncident): ReviewerPairedRefusals {
+  const from = incident.openingRunFrom ?? incident.regressedSeq;
+  const healedPosts = new Set(Object.values(state.shas).filter((rec) => rec.healed)
+    .flatMap((rec) => Object.entries(rec.units).filter(([, cls]) => cls === "posted").map(([unit]) => unit)));
+  const reasons = new Set<string>();
+  let pairs = 0;
+  for (const [unit, byReason] of Object.entries(state.carriedFailures ?? {})) {
+    if (unit.startsWith(carryKey("", true))) continue;
+    for (const [reason, first] of Object.entries(byReason)) {
+      if (!incident.signature.includes(reason) || (state.shas[first.sha]?.seq ?? -Infinity) < from) continue;
+      if (state.carriedFailures?.[carryKey(unit, true)]?.[reason] !== undefined) {
+        pairs += 1;
+        reasons.add(reason);
+      } else if (healedPosts.has(unit)) return { answer: "helped", pairs, reasons: [] };
+    }
+  }
+  return { answer: pairs > 0 ? "repeated" : "no-pairs", pairs, reasons: [...reasons].sort() };
+}
+
+/** Counts the refusals `reasons` names against no reviewer code: an incident they made opens on none of them again. */
+function markRepeated(state: ReviewerHealthState, reasons: readonly string[]): void {
+  for (const rec of Object.values(state.shas)) {
+    if (rec.healed) continue;
+    for (const [unit, cls] of Object.entries(rec.units)) {
+      if (isFailure(cls) && reasons.some((reason) => state.carriedFailures?.[unit]?.[reason]?.sha === rec.sha)) rec.units[unit] = "repeated";
+    }
+  }
+}
+
+/** The healed tree posted `unit`. A reason main's reviewer refused it for, and the healed tree never did, is the code's. */
+function withdrawRepeatedReasons(state: ReviewerHealthState, unit: string): void {
+  for (const closed of state.closed) {
+    if (closed.repeatedReasons === undefined) continue;
+    closed.repeatedReasons = closed.repeatedReasons.filter((reason) => state.carriedFailures?.[unit]?.[reason] === undefined
+      || state.carriedFailures[carryKey(unit, true)]?.[reason] !== undefined);
+    if (closed.repeatedReasons.length === 0) delete closed.repeatedReasons;
+  }
+}
+
 function recordOutcome(state: ReviewerHealthState, sha: string, outcome: Extract<Classified, { kind: "outcome" }>, log?: ReviewerHealthLog): void {
   let rec = state.shas[sha];
   if (rec === undefined) {
@@ -519,6 +570,11 @@ function recordOutcome(state: ReviewerHealthState, sha: string, outcome: Extract
     else if (first.sha !== sha || first.at !== outcome.at) cls = "withheld-success";
   }
   const prior = rec.units[outcome.unit];
+  if (isFailure(cls) && !outcome.healed && state.closed.some((c) => c.repeatedReasons?.includes(outcome.reason ?? cls))) {
+    // Still recorded per head, so a healed post on this head can show that the reason is the code's after all.
+    if (prior !== "posted") carryOf(state, sha, outcome.unit, outcome.reason ?? cls, outcome.at, false);
+    cls = "repeated";
+  }
   if (isFailure(cls)) {
     if (outcome.at > (rec.lastRefusalAt ?? "")) rec.lastRefusalAt = outcome.at;
     const first = rec.unitFirstCounted?.[outcome.unit];
@@ -530,6 +586,7 @@ function recordOutcome(state: ReviewerHealthState, sha: string, outcome: Extract
     (rec.unitFirstCounted ??= {})[outcome.unit] ??= { at: outcome.at, failed: isFailure(cls) };
   }
   if (cls === "posted") {
+    if (outcome.healed) withdrawRepeatedReasons(state, outcome.unit);
     notePosted(state, outcome.unit, outcome.at);
     // Keep the newest post: a retest that follows a later refusal elsewhere must not be judged by an earlier post.
     if (prior === "posted" && outcome.at > (rec.unitOutcomeAt?.[outcome.unit] ?? "")) {
@@ -544,9 +601,9 @@ function recordOutcome(state: ReviewerHealthState, sha: string, outcome: Extract
     }
     else if (carry === "stale" && prior !== undefined) return;
   }
-  // A unit that ever posted at this sha is posted; otherwise its newest class stands. A pending hold
-  // or a carried failure never displaces a class the unit already has.
-  if (prior === "posted" || ((cls === "withheld-pending" || cls === "carried") && prior !== undefined)) return;
+  // A unit that ever posted at this sha is posted; otherwise its newest class stands. A pending hold, a carried
+  // failure or a repeated one never displaces a class the unit already has.
+  if (prior === "posted" || ((cls === "withheld-pending" || cls === "carried" || cls === "repeated") && prior !== undefined)) return;
   rec.units[outcome.unit] = cls;
   if (isCountedOutcome(cls) && (prior === undefined || !isCountedOutcome(prior) || isFailure(prior) !== isFailure(cls))) {
     (rec.unitOutcomeAt ??= {})[outcome.unit] = outcome.at;
@@ -555,7 +612,7 @@ function recordOutcome(state: ReviewerHealthState, sha: string, outcome: Extract
     const failures = rec.unitFailureAt ??= {};
     if (outcome.at > (failures[outcome.unit] ?? "")) failures[outcome.unit] = outcome.at;
   }
-  if (isFailure(cls) && (prior === undefined || prior === "withheld-pending" || prior === "carried")) {
+  if (isFailure(cls) && (prior === undefined || prior === "withheld-pending" || prior === "carried" || prior === "repeated")) {
     const reason = outcome.reason ?? cls;
     rec.reasons[reason] = (rec.reasons[reason] ?? 0) + 1;
     rec.firstFailHost ??= outcome.host;
@@ -1246,6 +1303,8 @@ export interface ReviewerBlameEvidence {
   regressed: { k: number; n: number };
   judgment: ReviewerShaJudgment;
   regressedInterval: { lower: number; upper: number } | null;
+  /** Set when the heads both reviewers judged cleared the blame, not the pools (W1-T17692). */
+  repeated?: ReviewerPairedRefusals;
 }
 
 /**
@@ -3446,8 +3505,8 @@ export async function evaluateReviewerHealthNow(
       // W1-T13393: the healed-tree record and its escalation belong to the closed incident, never its reopening.
       const { closedAt: _closedAt, closedReason: _closedReason, revertPrUrl: _url, revertRefused: _refused,
         offendingUnavailable: _oldUnavailable, healedTree: _healedTree, conflictEscalatedAt: _escalated, conflictIssueUrl: _conflictIssue,
-        healedDeathEscalatedFor: _deathEscalated, ...rest } = prior;
-      void [_closedAt, _closedReason, _url, _refused, _oldUnavailable, _healedTree, _escalated, _conflictIssue, _deathEscalated];
+        healedDeathEscalatedFor: _deathEscalated, repeatedReasons: _repeated, ...rest } = prior;
+      void [_closedAt, _closedReason, _url, _refused, _oldUnavailable, _healedTree, _escalated, _conflictIssue, _deathEscalated, _repeated];
       incident = { ...rest, id: `reviewer-regression-${rec.sha.slice(0, 12)}`, openedAt: clock.iso(),
         regressedSha: rec.sha, regressedSeq: rec.seq, openingRunFrom: runFrom, bootHeadSha, ...attribution,
         signature: [...new Set([...rest.signature, ...signature])].sort(), evidence: judgment, reopenedFrom: prior.id };
@@ -3499,7 +3558,9 @@ export async function evaluateReviewerHealthNow(
     const closedReason: ReviewerIncidentCloseReason | undefined = cleared !== undefined ? "blame-cleared" : unhealed ? "no-heal-not-regressed" : undefined;
     // The closed record keeps its signature either way, so a recurrence is matched as before.
     state.closed = [...state.closed, { ...incident, closedAt: clock.iso(),
-      ...(closedReason === undefined ? {} : { closedReason }) }].slice(-MAX_CLOSED_REVIEWER_INCIDENTS);
+      ...(closedReason === undefined ? {} : { closedReason }),
+      ...(cleared?.repeated === undefined ? {} : { repeatedReasons: cleared.repeated.reasons }) }].slice(-MAX_CLOSED_REVIEWER_INCIDENTS);
+    if (cleared?.repeated !== undefined) markRepeated(state, cleared.repeated.reasons);
     state.incident = null;
     if (!live) return;
     closedLive = true;
@@ -3511,7 +3572,11 @@ export async function evaluateReviewerHealthNow(
         revertPr = "unread"; // deliberate: an unread PR is left open, never closed blind
       }
     }
-    const comment = cleared !== undefined
+    const comment = cleared?.repeated !== undefined
+      ? `The healed reviewer (origin/main with ${incident.offending?.sha.slice(0, 12) ?? "the blamed merge"} reverted) refused the same pull request ` +
+        `heads as today's reviewer for the same reason (${cleared.repeated.reasons.join(", ")}): ${cleared.repeated.pairs} of ${cleared.repeated.pairs} ` +
+        "heads both judged. So the blamed merge is not the cause and the blame is cleared. A refusal for that reason no longer counts against reviewer code (W1-T17692)."
+      : cleared !== undefined
       ? `The healed reviewer (origin/main with ${incident.offending?.sha.slice(0, 12) ?? "the blamed merge"} reverted) failed no less often than ` +
         `the regressed reviewer code: ${cleared.healed.k} of ${cleared.healed.n} not posted against ${cleared.regressed.k} of ${cleared.regressed.n}, ` +
         "so the blamed merge is not the cause and the blame is cleared (W1-T13902)."
@@ -3739,14 +3804,19 @@ export async function evaluateReviewerHealthNow(
     }
     if (state.incident !== null && sequentialClose !== undefined) await closeIncident(sequentialClose.judgment, live, undefined, undefined, sequentialClose.test);
     if (state.incident !== null) {
-      const blame = blameCleared(state, state.incident);
+      const pooled = blameCleared(state, state.incident);
+      const paired = pairedRefusals(state, state.incident);
+      const repeated = paired.answer === "repeated";
+      const blame = { cleared: pooled.cleared || repeated, evidence: repeated ? { ...pooled.evidence, repeated: paired } : pooled.evidence };
       if (blame.cleared) {
         const incident = state.incident;
         if (live) log("reviewer.regression_blame_cleared", { incident_id: incident.id, offending_sha: incident.offending?.sha ?? null,
           offending_pr: incident.offending?.pr ?? null, healed_k: blame.evidence.healed.k, healed_n: blame.evidence.healed.n,
           healed_shas: blame.evidence.healed.shas, regressed_k: blame.evidence.regressed.k, regressed_n: blame.evidence.regressed.n,
           healed_interval: blame.evidence.judgment.interval, regressed_interval: blame.evidence.regressedInterval, z: blame.evidence.judgment.z,
-          reason: "healed reviews fail no less often than the regressed reviewer code" });
+          ...(repeated ? { paired_units: paired.pairs, paired_reasons: paired.reasons } : {}),
+          reason: repeated ? "the healed reviewer refused every pull request head both judged for the same reason"
+            : "healed reviews fail no less often than the regressed reviewer code" });
         await closeIncident(blame.evidence.judgment, live, blame.evidence);
       }
     }
