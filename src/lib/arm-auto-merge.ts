@@ -309,11 +309,13 @@ interface ArmMergeFacts {
    *  up to date. With that requirement off, a behind PR is `clean`/`blocked`/`unstable` and the
    *  merge would succeed as-is. */
   mergeableState?: string;
+  /** GitHub reports the pull request closed, merged or not. */
+  closed?: true;
 }
 
 /** Private mirror of run-task.ts's `mergeFactsFromRest`. */
 function mergeFactsFromRest(pr: unknown, compare: unknown): ArmMergeFacts {
-  const p = (pr ?? {}) as { mergeable?: unknown; mergeable_state?: unknown };
+  const p = (pr ?? {}) as { mergeable?: unknown; mergeable_state?: unknown; state?: unknown };
   const c = (compare ?? {}) as { behind_by?: unknown };
   const mergeable =
     p.mergeable === false || p.mergeable_state === "dirty"
@@ -325,6 +327,7 @@ function mergeFactsFromRest(pr: unknown, compare: unknown): ArmMergeFacts {
     mergeable,
     behindBy: typeof c.behind_by === "number" ? c.behind_by : undefined,
     ...(typeof p.mergeable_state === "string" ? { mergeableState: p.mergeable_state } : {}),
+    ...(p.state === "closed" ? { closed: true as const } : {}),
   };
 }
 
@@ -2029,6 +2032,19 @@ function releaseOwnFilesPasses(prUrl: string, holders: readonly string[]): void 
   for (const holder of holders) if (ownFilesPassesInFlight.get(holder) === prUrl) ownFilesPassesInFlight.delete(holder);
 }
 
+/** Whether GitHub reports a holder closed. The ledger learns of a merge the fleet did not make only from a later full
+ *  pass, minutes after it happened, so the holder is asked about before it refuses a merge. Unread keeps the hold. */
+function* holderClosedSteps(holderUrl: string, deps: Pick<ArmDeps<true>, "say"> & Partial<Pick<ArmDeps<true>, "readMergeFacts">>): Steps<boolean> {
+  if (!deps.readMergeFacts) return false;
+  try {
+    return (yield* step(() => deps.readMergeFacts!(holderUrl))).closed === true;
+  } catch (error) {
+    // Unread and open mean the same to the one caller: the hold stays. The line below names which it was.
+    deps.say(`automerge.own_files_hold: holder state unread: ${String((error as Error)?.message ?? error)} — keeping the hold: ${holderUrl}`);
+    return false;
+  }
+}
+
 /** Read overlapping holds, allowing one ready passed PR ahead while each holder awaits its refreshed review.
  *  Reads this PR's own files only when a live hold exists. */
 function* ownFilesHoldSteps(
@@ -2036,10 +2052,12 @@ function* ownFilesHoldSteps(
   deps: Partial<Pick<ArmDeps<true>, "ledgerLines" | "holdLedgerLines" | "readOwnFiles" | "requireSweepLedger" | "readMergeFacts" |
     "checksGreenReviewed" | "readChecksGreenReviewed">> & Pick<ArmDeps<true>, "say">,
   priorHeadSha?: string,
+  closedHolders: readonly Record<string, unknown>[] = [],
 ): Steps<ArmAttemptResult | { passedHolders: string[] } | undefined> {
   // The holder's own passing review decides whether this PR may go ahead, so another PR's rows must be here.
-  const readHoldRows = deps.holdLedgerLines ?? deps.ledgerLines;
-  if (!readHoldRows || (!deps.requireSweepLedger && !deps.readOwnFiles)) return undefined;
+  const holdLedger = deps.holdLedgerLines ?? deps.ledgerLines;
+  if (!holdLedger || (!deps.requireSweepLedger && !deps.readOwnFiles)) return undefined;
+  const readHoldRows = () => [...holdLedger(), ...closedHolders];
   const rows = readHoldRows();
   if (deps.requireSweepLedger && !rows.some(row => row.step === "sweep.disposed" || row.step === "sweep.summary")) {
     deps.say(`automerge.direct_merge_preflight_refused: ${FLEET_LEDGER_MISSING}: ${prUrl}`);
@@ -2077,6 +2095,11 @@ function* ownFilesHoldSteps(
       readinessError = reason;
       deps.say(`automerge.own_files_hold: merge readiness unread: ${reason} — keeping the hold: ${prUrl}`);
     }
+  }
+  if (yield* holderClosedSteps(heldBy.prUrl, deps)) {
+    deps.say(`automerge.own_files_hold: ${heldBy.prUrl} is closed, so it no longer holds ${verdict.files.join(",")}: ${prUrl}`);
+    return yield* ownFilesHoldSteps(prUrl, deps, priorHeadSha,
+      [...closedHolders, { step: PR_TERMINAL_STEP, pr_url: heldBy.prUrl, ts: systemClock.iso() }]);
   }
   deps.say(`automerge.direct_merge_preflight_refused: ${heldBy.prUrl} holds ${verdict.files.join(",")} since ` +
     `${heldBy.since} for its refreshed head (expires after ${verdict.expiryMs} ms, the measured lap quantile of ` +
