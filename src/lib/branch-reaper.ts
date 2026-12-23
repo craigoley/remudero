@@ -2,7 +2,6 @@
  * The CLI stays in run-task.ts: importing its repoRoot/resolveOwnerRepo/argument plumbing here
  * would create a cycle. Cross-boundary helpers are exported; escapeEre and the run token stay private.
  * Guard the landing family through its owner, isLandingRef, rather than duplicating its pattern. */
-import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { isLandingRef } from "./feedback-landing.js";
@@ -331,37 +330,39 @@ function containedTipsByCommit(raw: string, candidates: ReadonlySet<string>): Ma
   return tipsByCommit;
 }
 
+/** W1-T18002: where the reaper keeps every pull request head. ONE copy, kept between runs: git finds what a checkout
+ * already has from its refs alone, so a run that deleted its copy made the next one download every head again. Measured
+ * on 3,900 pull requests: one new head cost 544 MB after the refs were deleted, and 0.2 MB with them kept. */
+const REAP_REFS = "refs/rmd-branch-reap";
+const PULL_HEADS = `${REAP_REFS}/pulls`;
+
 export function* readPullHeadContainmentSteps(
   runGit: (args: string[], input?: string) => string | Promise<string>,
   candidates: ReadonlySet<string>,
   includeMain: boolean,
   reportError: (why: string) => void,
 ): Steps<{ headShas: Map<string, string>; pullsByTip: Map<string, string[]> } | undefined> {
-  const namespace = `refs/rmd-branch-reap/${randomUUID()}`;
-  const list = ["for-each-ref", "--format=%(refname)\t%(objectname)", namespace];
-  let fetched = false;
-  let refs: string | undefined;
   try {
     if ((yield* step(() => runGit(["rev-parse", "--is-shallow-repository"]))).trim() === "true") {
       throw new Error("the checkout is shallow");
     }
     yield* step(() => runGit([
       "fetch", "--quiet", "--atomic", "--no-tags", "--no-write-fetch-head", "--refmap=", "origin",
-      `refs/pull/*/head:${namespace}/*`,
+      `+refs/pull/*/head:${PULL_HEADS}/*`,
     ]));
-    fetched = true;
-    refs = yield* step(() => runGit(list));
+    const refs = yield* step(() => runGit(["for-each-ref", "--format=%(refname)\t%(objectname)", PULL_HEADS]));
     const headShas = new Map<string, string>();
     for (const line of refs.split("\n")) {
       const [ref, sha] = line.split("\t");
-      if (ref.startsWith(`${namespace}/`) && sha) headShas.set(ref.slice(namespace.length + 1), sha);
+      if (ref.startsWith(`${PULL_HEADS}/`) && sha) headShas.set(ref.slice(PULL_HEADS.length + 1), sha);
     }
     const pullsByTip = new Map<string, string[]>();
     if (headShas.size > 0) {
+      // The walk starts from the heads listed above, not from the refs: another run can move a ref between the two reads.
       // Main ancestry is needed only if a candidate tip is already in main and could also be in an open PR.
       const raw = yield* step(() => runGit([
-        "rev-list", "--topo-order", "--parents", `--glob=${namespace}/*`, ...(includeMain ? [] : ["--not", "origin/main"]),
-      ]));
+        "rev-list", "--topo-order", "--parents", "--stdin", ...(includeMain ? [] : ["--not", "origin/main"]),
+      ], [...new Set(headShas.values())].map((sha) => `${sha}\n`).join("")));
       const tipsByCommit = containedTipsByCommit(raw, candidates);
       for (const [number, sha] of headShas) {
         for (const tip of tipsByCommit.get(sha) ?? []) {
@@ -375,18 +376,55 @@ export function* readPullHeadContainmentSteps(
   } catch (err) {
     reportError(String(err));
     return undefined;
-  } finally {
-    if (fetched) {
-      try {
-        const listing = refs ?? (yield* step(() => runGit(list)));
-        const deletes = listing.split("\n").map((line) => line.split("\t")[0])
-          .filter((ref) => ref.startsWith(`${namespace}/`)).map((ref) => `delete ${ref}\n`).join("");
-        if (deletes) yield* step(() => runGit(["update-ref", "--stdin"], deletes));
-      } catch (err) {
-        reportError(`could not clean up ${namespace} (${String(err)})`);
-      }
+  }
+}
+
+/** A set waits this long after it was first seen: far longer than any run, so its run has ended. */
+export const LEFTOVER_PULL_SET_WAIT_MS = 24 * 60 * 60 * 1000;
+const LEFTOVER_SET = new RegExp(`^${REAP_REFS}/([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})/`);
+
+export interface LeftoverPullSets {
+  /** When each remaining set was first seen, for the next run. */
+  firstSeen: Record<string, number>;
+  removedSets: number;
+  removedRefs: number;
+}
+
+/** W1-T18002: before the kept copy, each run fetched the heads into a set under its own uuid and deleted it at the end,
+ * so a run that was stopped left its set. A set names no owner, and a daemon of the older code may still be using one:
+ * the only evidence that its run ended is the wait. Nothing is removed before the kept copy exists, because until then
+ * these sets are what saves the next fetch from downloading every head. */
+export function* removeLeftoverPullSetsSteps(
+  runGit: (args: string[], input?: string) => string | Promise<string>,
+  firstSeen: Readonly<Record<string, number>>,
+  nowMs: number,
+  reportError: (why: string) => void,
+): Steps<LeftoverPullSets> {
+  const sets = new Map<string, string[]>();
+  let kept = false;
+  try {
+    for (const ref of (yield* step(() => runGit(["for-each-ref", "--format=%(refname)", REAP_REFS]))).split("\n")) {
+      kept ||= ref.startsWith(`${PULL_HEADS}/`);
+      const id = LEFTOVER_SET.exec(ref)?.[1];
+      if (id !== undefined) sets.set(id, [...(sets.get(id) ?? []), ref]);
+    }
+  } catch (err) {
+    reportError(`the leftover pull request heads could not be listed (${String(err)})`);
+    return { firstSeen: { ...firstSeen }, removedSets: 0, removedRefs: 0 };
+  }
+  const seen = Object.fromEntries([...sets.keys()].map((id) => [id, firstSeen[id] ?? nowMs]));
+  const due = kept ? [...sets].filter(([id]) => nowMs - seen[id]! >= LEFTOVER_PULL_SET_WAIT_MS) : [];
+  const refs = due.flatMap(([, members]) => members);
+  if (refs.length > 0) {
+    try {
+      yield* step(() => runGit(["update-ref", "--stdin"], refs.map((ref) => `delete ${ref}\n`).join("")));
+    } catch (err) {
+      reportError(`could not remove ${due.length} leftover set(s) of pull request heads (${String(err)})`);
+      return { firstSeen: seen, removedSets: 0, removedRefs: 0 };
     }
   }
+  for (const [id] of due) delete seen[id];
+  return { firstSeen: seen, removedSets: due.length, removedRefs: refs.length };
 }
 
 /** Only PRs found by the Git walk need metadata, including PRs older than the name-based window. */
@@ -564,6 +602,8 @@ export interface AutomaticBranchReapState {
   /** Design (iii): proven merged heads keyed by tip SHA; see nextMergedHeadCache. */
   mergedHeadShas?: Record<string, string>;
   noPrHeadShas?: Record<string, string>;
+  /** W1-T18002: when each leftover set of pull request heads was first seen, by its uuid. */
+  leftoverPullSets?: Record<string, number>;
 }
 
 /** `<config.root>/state/<this>` — ONE cadence-and-cache file per repository (design (i)), so a
@@ -588,6 +628,9 @@ export function readAutomaticBranchReapState(path: string): AutomaticBranchReapS
         if (typeof sha === "string") shas[name] = sha;
       }
       state[key] = shas;
+    }
+    if (raw.leftoverPullSets && typeof raw.leftoverPullSets === "object") {
+      state.leftoverPullSets = Object.fromEntries(Object.entries(raw.leftoverPullSets).filter(([, at]) => Number.isFinite(at)));
     }
     return state;
   } catch {

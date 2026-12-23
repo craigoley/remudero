@@ -185,7 +185,7 @@ const SEED_ROWS: readonly SeedRow[] = [
   },
   {
     step: "host_cleanup.disk_relief",
-    meaning: "A watched host disk was at least 80% used, so scripts/disk-relief.mjs ran each store's own cleanup on it until the disk was below 75% or the steps ended. The row gives the bytes each step freed, any step that failed, and whether every short disk was relieved.",
+    meaning: "A watched host disk was at least 80% used, so scripts/disk-relief.mjs ran each store's own cleanup on it until the disk was below 75% or the steps ended. The row gives what each step freed, for the Codex databases also the room left inside the files, any step that failed or folder it could not read, and whether every short disk was relieved.",
     writer: ["scripts/disk-relief.mjs main"],
     outcomes: ["relieved", "still-short"],
   },
@@ -791,8 +791,10 @@ const SEED_ROWS: readonly SeedRow[] = [
       "A new fix round (lane \"fix\") or build lane (lane \"build\") did not start, because the review width " +
       "was held by a shortage of host workers, CPU or memory (`width_reason`) and a green head had waited for review longer than one sweep cadence. " +
       "One row per held spell: `waiting_heads` names the heads that waited and `oldest_wait_ms` the longest wait. " +
-      "No running worker is stopped and the budget is unchanged; the held work starts once no such head waits.",
-    writer: ["decideReviewPrecedence"],
+      "No running worker is stopped and the budget is unchanged; the held work starts once no such head waits. " +
+      "`hold: \"review-room\"` marks a build that would have taken a worker the waiting reviews want: `reviews_wanted` and " +
+      "`other_workers` of `host_worker_budget` are the counts it was held on.",
+    writer: ["decideReviewPrecedence", "reviewRoomHold"],
     outcomes: ["fix", "build"],
   },
   {
