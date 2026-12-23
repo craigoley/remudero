@@ -140,7 +140,7 @@ import { createSlotPreparer } from "../../lib/serve-slots.js";
 import { asyncGit, checkReviewerCodeFreshnessAsync, testRunnerOnItsOwnCheckout } from "../../lib/self-sync.js";
 import { withLiveEditLadders } from "../../lib/live-edit-ladder.js";
 import { checkSharedPause, checkSharedPauseFresh, disposeSharedPauseRefresh, prepareSharedPause, clearKick, consumeDrainNow, consumeRestartInPlace, clearPrAction, consumeStop, isQuietHours, isRecyclePauseDetail, kickFilePath, pauseDetail, pendingKicks, pendingPrActions, stopDetail } from "../../lib/fleet-control.js";
-import { lastClosedWakePath, readSweepWakeMarker, sweepWakeMarkerPath, wireSweepWakeToDaemon, type SweepWakeWiring } from "../../lib/github-event-wake.js";
+import { lastClosedWakePath, readSweepWakeMarker, sweepWakeMarkerPath, watchPostedPasses, wireSweepWakeToDaemon, type SweepWakeWiring } from "../../lib/github-event-wake.js";
 import { publishOperatorGithubLogins } from "../../lib/operator-github-logins.js";
 import { createLiveMergeHold, createRefillReader, decideRefillRead } from "../../lib/refill-snapshot-reuse.js";
 import { startInstallationTokenRefresh } from "../../lib/github-app.js";
@@ -3611,6 +3611,7 @@ export async function daemonCommand(
         // interruptible clock with a heartbeat ticker could consume a wake without reconciling.
         sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
         sleepUntilSweepWake: githubEventWake.sleep,
+        watchPostedPasses: (onPass) => watchPostedPasses(config.root, onPass, log).close, // W1-T18328
         acknowledgeSweepWake: () => {
           // W1-T14893: the refill reader sees each wake the full sweep consumes.
           refillReader?.observeWake(readSweepWakeMarker(wakeMarkerPath));
