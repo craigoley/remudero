@@ -403,7 +403,8 @@ export function recordedProofOutcome({ proof, status, error, stdout }) {
   return {
     proof,
     head: /^verdict:\s+(\S+)/m.exec(stdout)?.[1] ?? "not reported",
-    base: /^base:\s+(\S+)/m.exec(stdout)?.[1] ?? "not reported",
+    // W1-T18404: "COULD NOT LINK" is a measured miss (the base lacks an import the diff adds); any other "COULD" is a gap.
+    base: /^base:\s+(COULD NOT LINK\b|\S+)/m.exec(stdout)?.[1] ?? "not reported",
     verdict,
     ...(verdict === "unreadable" ? { detail: String(error ?? "check-proof did not return an exit status") } : {}),
   };
