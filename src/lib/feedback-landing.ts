@@ -2383,6 +2383,14 @@ function* movedSinceDecided(net: LandingNet, rel: string, abs: string): Generato
     : "the record on main changed after this result was decided, so the saved result does not land";
 }
 
+/** W1-T17978: whether main has held exactly these queued bytes and changed since, which ends their use: the sweep refuses
+ *  to land them, and readers would show them over main's newer record. The checkout must hold main's record first. */
+function* landedAndMovedPast(net: LandingNet, root: string, rel: string, abs: string, remoteSha: string): Generator<LandingAsk, boolean, AskReply> {
+  if ((yield* net.git(["hash-object", join(root, rel)])).trim() !== remoteSha) return false;
+  const queued = (yield* net.git(["hash-object", abs])).trim();
+  return (yield* net.git(["log", "--max-count=1", "--format=%H", `--find-object=${queued}`, "origin/main", "--", rel])).trim() !== "";
+}
+
 /** W1-T17973: drop a queued record that its own writer has since landed. Newer bytes at the path belong to another writer. */
 export function releaseQueuedFeedback(stateRoot: string, relPath: string, content: string): void {
   const abs = join(feedbackPendingRoot(stateRoot), relPath);
@@ -2533,7 +2541,12 @@ function* acknowledgeLandedFeedbackQueue(
         continue;
       }
       const remoteSha = (yield* net.git(["rev-parse", `origin/main:${rel}`])).trim();
-      if ((yield* decideFeedbackStage(net, remoteSha, readFileSync(abs, "utf8"))).kind !== "keep-upstream") continue;
+      const decision = yield* decideFeedbackStage(net, remoteSha, readFileSync(abs, "utf8"));
+      if (decision.kind === "take-local") continue;
+      if (decision.kind === "refuse") {
+        if (yield* landedAndMovedPast(net, root, rel, abs, remoteSha)) unlinkSync(abs);
+        continue;
+      }
       keptForCheckout++;
       if ((yield* net.git(["hash-object", join(root, rel)])).trim() !== remoteSha) continue;
       unlinkSync(abs);
@@ -3500,11 +3513,11 @@ function* taskFilesLandingSteps(
      * file in the plan folder on the target's main declares it at any path; undefined when none does. A gate reads
      * that reservation for every record on main. No id, or a search that cannot be read, keeps it.
      */
-    const mainDeclaresId = function* (text: string): Generator<LandingAsk, string | undefined, AskReply> {
+    const mainDeclaresId = function* (text: string, main: string): Generator<LandingAsk, string | undefined, AskReply> {
       const id = taskIdOfTaskFileText(text);
       if (id === undefined) return "the file names no id";
       try {
-        const hits = yield* net.git(["grep", "-l", "-E", `^[[:space:]]*(-[[:space:]]+)?id:[[:space:]]*["']?${id}["']?[[:space:]]*$`, yield* freshMain(), "--", relative(root, resolveRepoLayout(root).planDir)]);
+        const hits = yield* net.git(["grep", "-l", "-E", `^[[:space:]]*(-[[:space:]]+)?id:[[:space:]]*["']?${id}["']?[[:space:]]*$`, main, "--", relative(root, resolveRepoLayout(root).planDir)]);
         const paths = hits.split("\n").map((l) => l.trim()).filter((l) => l !== "").map((l) => l.slice(l.indexOf(":") + 1));
         return paths.length === 0 ? undefined : `a task file on origin/main declares ${id}: ${paths.join(", ")}`;
       } catch (e) {
@@ -3516,7 +3529,20 @@ function* taskFilesLandingSteps(
     };
     /** W1-T13429: release the id of a new file `reason` refused only when main holds no file at `relPath` and declares it nowhere. */
     const releaseUnlessMainDeclares = function* (text: string, relPath: string, mainBlob: string | null, reason: string): Generator<LandingAsk, SetAsideIdRelease, AskReply> {
-      const kept = mainBlob !== null ? `origin/main holds ${relPath}` : yield* mainDeclaresId(text);
+      let kept = mainBlob !== null ? `origin/main holds ${relPath}` : yield* mainDeclaresId(text, yield* freshMain());
+      if (kept === undefined) {
+        // W1-T17989: only release checks main again; the landing's tree and preflight keep mainSha.
+        try {
+          yield* net.git(["fetch", "origin", "--quiet"]);
+          const latest = (yield* net.git(["rev-parse", "origin/main"])).trim();
+          const path = (yield* net.git(["ls-tree", "--name-only", latest, "--", relPath])).trim();
+          if (path !== "") kept = `origin/main holds ${relPath}`;
+          else if (latest !== mainSha) kept = yield* mainDeclaresId(text, latest);
+        } catch (e) {
+          const reason = `origin/main could not be read again before releasing the id: ${String((e as Error)?.message ?? e)}`;
+          return { reserved_id: taskIdOfTaskFileText(text), id_release: "unreadable", id_release_detail: reason };
+        }
+      }
       if (kept !== undefined) {
         const id = taskIdOfTaskFileText(text);
         return id === undefined ? { id_release: "no_id" } : { reserved_id: id, id_release: "kept_main_holds_path", id_release_detail: kept };
