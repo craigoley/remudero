@@ -443,9 +443,13 @@ function rowFiles(r: Record<string, unknown>): string[] {
 /** W1-T13428: a row the scout gardener itself wrote, which is never a symptom. */
 const scoutWrote = (r: Record<string, unknown>): boolean => (r.gardener_origin as { name?: unknown } | undefined)?.name === "scout";
 
+/** The reasons a refused merge gives for waiting its turn. "Retry later" alone is no wait: a failed read
+ *  (`plan_merge_unread`, `fleet_ledger_missing`) and a bound left to a person say it too, often without an error. */
+const SCOUT_WAIT_REASONS: ReadonlySet<unknown> = new Set(["own_files_held", "merged_head_check_running", "freshness_latch", "direct_merge_in_flight"]);
+
 /** What a wait row waits on: its pull request at one head, with the reason it gives. Undefined: the row names no pull request. */
 function waitSubject(r: Record<string, unknown>): string | undefined {
-  if (r.remedy !== "retry-later" || r.remedy_error !== undefined || r.pr_number === undefined) return undefined;
+  if (r.remedy !== "retry-later" || !SCOUT_WAIT_REASONS.has(r.reason) || r.remedy_error !== undefined || r.pr_number === undefined) return undefined;
   return JSON.stringify([r.step, r.pr_number, r.prior_head_sha, r.reason]);
 }
 

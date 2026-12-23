@@ -46,7 +46,11 @@ test("the scout files no task for a merge that waits its turn", (t) => {
 
 test("a refused merge with another remedy, or whose retry follows a failed read, is still a failure", (t) => {
   assert.deepEqual(symptoms(t, [...spread(HELD), ...spread({ remedy: "fix-lane", reason: "ratchet_collision" })]), [[STEP, 3]]);
-  assert.deepEqual(symptoms(t, [...spread(HELD), ...spread({ remedy: "retry-later", remedy_error: "HTTP 502" })]), [[STEP, 3]]);
+  assert.deepEqual(symptoms(t, [...spread(HELD), ...spread({ remedy: "retry-later", remedy_error: "HTTP 502", reason: "own_files_held" })]), [[STEP, 3]]);
+  // A read that failed without an error text, a bound left to a person, and a row that gives no reason say "retry-later" too.
+  for (const reason of ["plan_merge_unread", "fleet_ledger_missing", "plan_pr_refresh_bound", undefined]) {
+    assert.deepEqual(symptoms(t, [...spread(HELD), ...spread({ remedy: "retry-later", ...(reason === undefined ? {} : { reason }) })]), [[STEP, 3]], String(reason));
+  }
   assert.deepEqual(symptoms(t, spread(HELD).map(({ pr_number: _, ...row }) => row)), [[STEP, 3]], "a wait that names no pull request can't be shown to end");
 });
 
