@@ -56,8 +56,9 @@ async function pass(t: TestContext, open: RevalidationIssue[], comments: Record<
 }
 
 test("W1-T17970 criterion 2: a triage question closes once triage settles its answer, with no row in the question store, and quotes the reason", async (t) => {
-  const open = [question(1, "fb-q1"), question(2, "fb-q2"), question(3, "fb-q3"), question(4, "fb-q4")];
-  const { closed } = await pass(t, open, { 1: [answer(11, 80)], 2: [answer(21, 80)], 3: [answer(31, 80)], 4: [answer(41, 80), answer(42, 70)] }, (root) => {
+  const open = [1, 2, 3, 4, 5].map((n) => question(n, `fb-q${n}`));
+  const { closed } = await pass(t, open, { 1: [answer(11, 80)], 2: [answer(21, 80)], 3: [answer(31, 80)], 4: [answer(41, 80), answer(42, 70)],
+    5: [answer(50, 95, "a remark made before the answer"), answer(51, 80)] }, (root) => {
     put(root, "fb-q1", { status: "answered", answered_by: "fb-a1" });
     put(root, "fb-a1", { ts: iso(79), status: "rejected", submission_key: "issue#1:comment:11", settled_reason: "W1-T4 covers it; no matching record is left" });
     put(root, "fb-q2", { status: "answered", answered_by: "fb-a2" });
@@ -68,22 +69,32 @@ test("W1-T17970 criterion 2: a triage question closes once triage settles its an
     put(root, "fb-q4", { status: "answered", answered_by: "fb-a4" });
     put(root, "fb-a4", { ts: iso(79), status: "answered", answered_by: "fb-b4", submission_key: "issue#4:comment:41" });
     put(root, "fb-b4", { ts: iso(69), status: "accepted", submission_key: "issue#4:comment:42" });
+    // The second reply was given on that reply's own question.
+    put(root, "fb-q5", { status: "answered", answered_by: "fb-a5" });
+    put(root, "fb-a5", { ts: iso(79), status: "answered", answered_by: "fb-b5", submission_key: "issue#5:comment:51" });
+    put(root, "fb-b5", { ts: iso(69), status: "accepted", submission_key: "issue#50:comment:501" });
   });
-  assert.equal(closed.size, 4);
+  assert.equal(closed.size, 5);
   assert.match(closed.get(open[0]!.url)!, /feedback#fb-a1 is rejected: triage found that it needs no new task\n\*\*Triage's reason:\*\* W1-T4 covers it; no matching record is left/,
     "a reason in absence words is quoted, and is not read as absence-only evidence");
   assert.match(closed.get(open[1]!.url)!, /feedback#fb-a2 is proposed: it became a proposal: https:\/\/github\.com\/acme\/private-ops\/pull\/9/);
   assert.match(closed.get(open[2]!.url)!, /Triage's reason:\*\* the record gives no reason/);
   assert.match(closed.get(open[3]!.url)!, /feedback#fb-b4 is accepted/);
+  assert.match(closed.get(open[4]!.url)!, /feedback#fb-b5 is accepted/);
 });
 
 test("W1-T17970 criterion 3: a question stays open while its answer waits, or when the newest comment is one the exchange never carried", async (t) => {
-  const open = [1, 2, 3, 4, 5, 6].map((n) => question(n, `fb-q${n}`));
+  const open = [1, 2, 3, 4, 5, 6, 7, 8, 9].map((n) => question(n, `fb-q${n}`));
   const { closed, summary, logs } = await pass(t, open, {
     1: [answer(11, 80)], 2: [], 3: [answer(31, 80)],
     // The correction was written before the first answer was captured, so the capture time cannot vouch for it.
     4: [answer(41, 80), answer(42, 79.5, "retain-dependent-remedy: this replaces the answer above")],
     5: [answer(51, 10)], 6: [answer(61, 80)],
+    // The exchange ended somewhere else, and that later reply says nothing about a comment left unread on this question.
+    7: [answer(71, 80), answer(72, 75, "retain-dependent-remedy: this replaces the answer above")],
+    8: [answer(81, 80), answer(82, 75, "retain-dependent-remedy: this replaces the answer above")],
+    // A reaction's record holds only its capture time, so it cannot show that this comment came first.
+    9: [answer(91, 80, "no, keep both")],
   }, (root) => {
     put(root, "fb-q1", { status: "answered", answered_by: "fb-a1" });
     put(root, "fb-a1", { ts: iso(79), submission_key: "issue#1:comment:11" });
@@ -93,6 +104,14 @@ test("W1-T17970 criterion 3: a question stays open while its answer waits, or wh
     put(root, "fb-a4", { ts: iso(79), status: "rejected", submission_key: "issue#4:comment:41" });
     put(root, "fb-q5", { status: "answered", answered_by: "fb-a5" });
     put(root, "fb-a5", { ts: iso(79), status: "rejected", submission_key: "console:x" });
+    for (const n of [7, 8]) {
+      put(root, `fb-q${n}`, { status: "answered", answered_by: `fb-a${n}` });
+      put(root, `fb-a${n}`, { ts: iso(79), status: "answered", answered_by: `fb-b${n}`, submission_key: `issue#${n}:comment:${n}1` });
+    }
+    put(root, "fb-b7", { ts: iso(69), status: "rejected", submission_key: "issue#70:comment:701" });
+    put(root, "fb-b8", { ts: iso(69), status: "rejected", submission_key: "console:x" });
+    put(root, "fb-q9", { status: "answered", answered_by: "fb-a9" });
+    put(root, "fb-a9", { ts: iso(79), status: "rejected", submission_key: "issue#9:reaction:99" });
     put(root, "fb-q6", { status: "answered", answered_by: "fb-a6" });
     writeFileSync(feedbackEntryPath(root, "fb-a6"), "attachments: 7\n");
   });

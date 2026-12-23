@@ -737,19 +737,22 @@ export interface TriageSettlement extends FeedbackSettlement {
 /**
  * W1-T17970: a triage question whose answer triage has settled, read from the tracked feedback record rather than the
  * question store, which is an untracked file of one code tree. Cites how the answer ended and triage's own reason.
- * INVARIANT unread-answer-keeps holds here too: the newest answer on the issue must be one the exchange carries. A reply
- * given elsewhere (the Console) carries no comment, so there the newest comment must be older than that reply.
+ * INVARIANT unread-answer-keeps holds here too: a comment the exchange does not carry keeps the question open unless it is
+ * older than the newest carried comment on this same issue. A reply given on another question says nothing about this one.
+ * Only a first answer that is no GitHub comment or reaction (the Console) vouches with its own capture time.
  */
 export function settledTriageResolution(issue: Pick<RevalidationIssue, "number">, comments: readonly RevalidationComment[],
   settlement: TriageSettlement): RevalidationVerdict | undefined {
-  const { id, ts, status, submission_key: settledBy, settled_reason: reason, proposal_pr: pr } = settlement.settled;
-  const originPrefix = `issue#${issue.number}:comment:`;
+  const { id, status, settled_reason: reason, proposal_pr: pr } = settlement.settled;
   const spoken = comments.filter((c) => ANSWER_AUTHOR_ASSOCIATIONS.has(c.authorAssociation) && isHumanSpeech(c));
-  const carried = new Set(settlement.replies.map((r) => r.submission_key));
-  const settledComment = spoken.find((c) => c.id !== undefined && settledBy === `${originPrefix}${c.id}`);
+  const keys = new Set(settlement.replies.map((r) => r.submission_key));
+  const carried = (c: RevalidationComment) => c.id !== undefined && keys.has(`issue#${issue.number}:comment:${c.id}`);
   // The comment's own time: an answer is captured some time after it is written, and a correction can fall between.
-  const settledAt = Date.parse(settledComment?.createdAt ?? ts);
-  if (spoken.some((c) => !(c.id !== undefined && carried.has(`${originPrefix}${c.id}`)) && !(Date.parse(c.createdAt) <= settledAt))) return undefined;
+  const readUpTo = spoken.filter(carried).map((c) => Date.parse(c.createdAt));
+  const first = settlement.replies[0];
+  if (first !== undefined && !first.submission_key?.startsWith("issue#")) readUpTo.push(Date.parse(first.ts));
+  const readAt = Math.max(...readUpTo);
+  if (spoken.some((c) => !carried(c) && !(Date.parse(c.createdAt) <= readAt))) return undefined;
   const outcome = status === "rejected" ? "triage found that it needs no new task"
     : settlement.quoteReason && pr ? `it became a proposal: ${pr}` : "it became a proposal";
   return {
