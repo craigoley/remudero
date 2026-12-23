@@ -13,7 +13,8 @@ import { appendFileSync } from "node:fs";
 import { test, type TestContext } from "node:test";
 
 import { refreshHeadAtEligibility, type ReviewCommandHost } from "#src/cli/commands/review.js";
-import type { BeforeReviewRefresh } from "#src/lib/arm-auto-merge.js";
+import { realArmDepsAsync, refreshHeadBeforeReview, type BeforeReviewRefresh } from "#src/lib/arm-auto-merge.js";
+import { WRITE_ONLY_LEDGER_BASELINE } from "#src/lib/baseline-self-serve.js";
 import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
 import * as sweep from "#src/lib/sweep.js";
 import { DEFAULT_SWEEP_POLICY, runSweepLightPass, type OpenPrView, type SweepDeps } from "#src/lib/sweep.js";
@@ -35,7 +36,7 @@ const BODY = "## Acceptance\n- the sweep module exists | grep: export async func
 const NOW = Date.now();
 
 /** What each REST endpoint answers, in GitHub's own shape. */
-interface World { mainFiles?: string[]; alsoOpen?: number[]; filesUnread?: true }
+interface World { mainFiles?: string[]; alsoOpen?: number[]; filesUnread?: true; conflicts?: true }
 
 const changedFile = (filename: string) => ({ sha: "c".repeat(40), filename, status: "modified", additions: 1, deletions: 1, changes: 2,
   blob_url: `https://github.com/${OWNER}/${REPO}/blob/${HEAD}/${filename}`, patch: "@@ -1 +1 @@\n-before\n+after" });
@@ -63,7 +64,7 @@ function routes(w: World): GhShimRoute[] {
     json(`/commits/${HEAD}/status`, { state: "pending", sha: HEAD, total_count: statuses.length, statuses }),
     json(`/compare/main...${HEAD}`, compare([OWN], 3)),
     json(`/compare/${MERGE_BASE}...${MAIN_TIP}`, compare(w.mainFiles ?? [OWN, "docs/sweep.md"], 0)),
-    json(`/pulls/${PR}`, pullRow()),
+    json(`/pulls/${PR}`, { ...pullRow(), ...(w.conflicts ? { mergeable: false, mergeable_state: "dirty" } : {}) }),
     ...(w.alsoOpen ?? []).flatMap((n) => [json(`/pulls/${n}/files`, [changedFile(OWN)]), json(`/pulls/${n}`, pullRow(n))]),
     { when: "", stderr: "gh: Not Found (HTTP 404)", exit: 1 },
   ];
@@ -95,12 +96,18 @@ function instance(t: TestContext) {
 
 type Ask = NonNullable<SweepDeps["refreshHeadAtEligibility"]>;
 
+/** The ask with the merge step's check of the merged tree wired, as it is outside a test run. No ask may start that check. */
+const withMergedHeadCheck: typeof refreshHeadBeforeReview = (ctx, _base, exec) => refreshHeadBeforeReview(ctx, () => ({ ...realArmDepsAsync(),
+  judgeMergedHead: () => Promise.reject(new Error("a head no review has passed is never checked on the merged tree")),
+  mergedHeadMoved: async () => undefined }), exec);
+
 /** The ask the production sweep effects hand the light pass (src/cli/commands/sweep.ts), over this instance. */
-function productionAsk(root: string, ledgerPath: string, rulings: Array<[number, BeforeReviewRefresh]>): Ask {
+function productionAsk(root: string, ledgerPath: string, rulings: Array<[number, BeforeReviewRefresh]>,
+  refreshBeforeReview?: typeof refreshHeadBeforeReview): Ask {
   return async (pr, ledger, released, nextInLine) => {
     const ruling = await refreshHeadAtEligibility(host, { prUrl: pr.prUrl, prNumber: pr.prNumber, headSha: pr.headSha,
       headRefName: pr.headRefName!, isDraft: pr.isDraft, taskId: pr.taskId! }, { owner: OWNER, repo: REPO, ledgerPath, runId: "SWEEP-T17850",
-      configRoot: root, subjectRepoDir: REPO_ROOT, findTask: async () => ({ outcome: "absent" }), reviewLedger: ledger, released, nextInLine });
+      configRoot: root, subjectRepoDir: REPO_ROOT, findTask: async () => ({ outcome: "absent" }), reviewLedger: ledger, released, nextInLine, refreshBeforeReview });
     rulings.push([pr.prNumber, ruling]);
     return ruling;
   };
@@ -213,6 +220,51 @@ test("W1-T17850: a head next in line is reviewed as it stands when main's files 
       await lightPass(ledgerPath, [view()], productionAsk(root, ledgerPath, rulings));
       assert.deepEqual(rulings.map(([, r]) => r.outcome), [outcome], JSON.stringify(rulings));
       assert.deepEqual(updateCalls(shim), []);
+    });
+  }
+});
+
+test("W1-T18019 criterion 1: a head whose files main changed is reviewed as it stands when the merge step can check the change", async (t) => {
+  for (const mainFiles of [[OWN, "docs/sweep.md"], [OWN, WRITE_ONLY_LEDGER_BASELINE]]) {
+    const { root, ledgerPath, rows } = instance(t);
+    await withGhShim(routes({ mainFiles }), async (shim) => {
+      const rulings: Array<[number, BeforeReviewRefresh]> = [];
+      const ask = productionAsk(root, ledgerPath, rulings, withMergedHeadCheck);
+      const reviewed: string[] = [];
+      await lightPass(ledgerPath, [view()], ask, reviewed);
+      await lightPass(ledgerPath, [view()], ask, reviewed);
+      assert.deepEqual(rulings.map(([, ruling]) => ruling), [{ outcome: "not-due",
+        why: `the merge step checks main's change to ${OWN} on the merged tree after a pass` }]);
+      assert.equal(updateCalls(shim).length, 0, `THE CLAIM: main's change to ${mainFiles.join(", ")} sends the head through no second CI run`);
+      assert.deepEqual([updated(rows()).length, reviewed], [0, [`${PR}@${HEAD}`]], "the same head goes to its review");
+    });
+  }
+});
+
+test("W1-T18019 criterion 2: invariant:a-change-the-merge-step-cannot-check-still-refreshes — a conflict, a shared CI file and an instance with no such check", async (t) => {
+  const cases: Array<[string, World, typeof refreshHeadBeforeReview | undefined]> = [
+    ["a head that conflicts with main", { conflicts: true }, withMergedHeadCheck],
+    ["a shared CI file beside the overlap", { mainFiles: [OWN, ".github/workflows/ci.yml"] }, withMergedHeadCheck],
+    ["no check of the merged tree", {}, undefined],
+  ];
+  for (const [name, world, refresh] of cases) {
+    const { root, ledgerPath, rows } = instance(t);
+    await withGhShim(routes(world), async (shim) => {
+      await lightPass(ledgerPath, [view()], productionAsk(root, ledgerPath, [], refresh));
+      assert.equal(updateCalls(shim).length, 1, name);
+      assert.equal(updated(rows())[0]?.next_in_line, true, name);
+    });
+  }
+});
+
+test("W1-T18019 criterion 3: a pull request that took main in for its task's record takes it in no second time before its review", async (t) => {
+  for (const [earlier, updates] of [[{ before_review: true, reason: "task_record_corrected" }, 0], [{ own_files_cause: "overlap" }, 1]] as const) {
+    const { root, ledgerPath } = instance(t);
+    appendFileSync(ledgerPath, `${JSON.stringify({ ts: new Date(NOW - 600_000).toISOString(), step: "automerge.direct_merge_updated",
+      pr_url: PR_URL, prior_head_sha: "4d".repeat(20), ...earlier })}\n`);
+    await withGhShim(routes({ mainFiles: [".github/workflows/ci.yml"] }), async (shim) => {
+      await lightPass(ledgerPath, [view()], productionAsk(root, ledgerPath, [], withMergedHeadCheck));
+      assert.equal(updateCalls(shim).length, updates, JSON.stringify(earlier));
     });
   }
 });
