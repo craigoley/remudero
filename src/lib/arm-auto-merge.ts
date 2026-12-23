@@ -1815,7 +1815,7 @@ function* ownFilesRefreshSteps(
     : yield* mergedHeadSteps(prUrl, deps, ownReadings, baseEvidence.priorHeadSha, () => mergedBeforeUpdateSteps(prUrl, deps, { ...baseEvidence, ...refresh, remedy: "direct-merge" }, context));
   if (merged !== undefined && "outcome" in merged) return { proceed: false, result: merged };
   if (merged?.verdict === "pass") {
-    deps.say(`automerge.merged_head_passed (W1-T17930): head ${merged.headSha} type-checks and passes ${merged.suites} suites merged with main ` +
+    deps.say(`automerge.merged_head_passed (W1-T17930): head ${merged.headSha} type-checks merged with main ` +
       `${merged.mainSha}, which changed its files ${own.files.join(",")} — not updated: ${prUrl}`);
     return { proceed: true, ...(bound !== undefined ? { bound } : {}), mergedHead: { judged: merged, refresh } };
   }
@@ -1849,7 +1849,7 @@ function* mergedHeadSteps(
     const landed = yield* alreadyMerged();
     if (landed !== undefined) return landed;
     const judged = yield* step(() => deps.judgeMergedHead!(prUrl, headSha, !sweep));
-    // W1-T18348: it ended while its suites ran. A merge is reported as one; a closed pull request is left as it is.
+    // W1-T18348: it ended before its check answered. A merge is reported as one; a closed pull request is left as it is.
     if (judged.ended) return (yield* alreadyMerged()) ?? judged;
     return judged.headSha === headSha ? judged : { ...judged, verdict: "cannot-run", reason: `the check judged head ${judged.headSha}, not ${headSha}` };
   } catch (e) {
