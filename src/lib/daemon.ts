@@ -257,6 +257,7 @@ import {
 import { updateProposalRegistryAsync } from "./inbox.js";
 import { feedbackCaptured, stageFeedbackCaptureAsync } from "./feedback.js";
 import { appendLedger, deriveLedgerActor, DISPATCH_PICK_SCORED_STEP, isDispatchPickWait, queueDispatchRunStarts } from "./ledger.js";
+import { LOG_REQUEST_PASS_FAILED_STEP } from "./log-request-answers.js";
 import { liveReviewReasonsMirrorPorts, mirrorReviewReasons, REVIEW_REASONS_MIRROR_FAILED_STEP } from "./review-reasons-mirror.js";
 import { reportRetirableWorktrees, type WorktreeRetireOptions } from "./worktree-retire.js";
 import { createGateObservationState, observeGate } from "./gate-observations.js";
@@ -782,6 +783,8 @@ export function handoffReceiptsToCarry(rawLines: readonly string[]): Array<[stri
 export const BOOT_CADENCE_GATE_BOUND_MS = 10 * 60_000;
 /** How long a running tick goes before the due timer asks auto-triage again; its policy still decides any fire. */
 export const AUTO_TRIAGE_REARM_MS = 15 * 60_000;
+/** W1-T18007: how long a running tick goes before the due timer reads GitHub's request limits again. */
+export const GH_QUOTA_REARM_MS = 15 * 60_000;
 
 /** W1-T9119: the decompressed bytes the retro check's ledger read would open, and the rotations behind the figure. */
 export interface RetroReadProjection { projectedBytes: number; rotations: number; undigested: number; unreadable?: string[] }
@@ -1295,6 +1298,9 @@ export interface DaemonOpts {
   /** W1-T17994: the least time between the end of one feedback landing and the start of the next, whichever path asks
    *  for it (default: one poll interval, the pace an idle loop has always landed at). */
   feedbackLandingRearmMs?: number;
+  /** W1-T18007: how long a running tick goes before the due timer reads GitHub's request limits again (default
+   *  {@link GH_QUOTA_REARM_MS}). A tick's top always reads them. */
+  ghQuotaRearmMs?: number;
   /** How long a lifetime runs before a freshness restart may take it (default {@link FRESHNESS_MIN_LIFETIME_MS}, the
    *  operator ruling of 2026-10-17). A test of a different restart mechanic passes 0 to reach it at once. */
   freshnessMinLifetimeMs?: number;
@@ -2450,6 +2456,8 @@ export interface DaemonDeps {
   /** W1-T15465: one pass of the review-reasons mirror. Omitted: the live mirror in a live process, none under test;
    *  `null` turns it off. Never awaited by the tick. */
   mirrorReviewReasons?: (() => Promise<unknown>) | null;
+  /** W1-T18063: one pass over the log requests waiting for this daemon. Never awaited by the tick, one pass at a time. */
+  answerLogRequests?: () => Promise<unknown>;
   /** Reads whether the repo's GitHub-side security capabilities are on, at most once a day, returning
    *  only findings that changed since the recorded baseline — empty otherwise, including on an
    *  unreadable read, never a false all-clear. A finding is a ledger row, never a gate (W1-T1040). */
@@ -9428,6 +9436,14 @@ export async function runDaemon(
       .catch((e: unknown) => log(REVIEW_REASONS_MIRROR_FAILED_STEP, { error: String((e as Error)?.message ?? e) }))
       .finally(() => { reviewReasonsInFlight = undefined; });
   };
+  // W1-T18063: the log request pass starts at the same two places and, like the mirror, is never awaited.
+  let logRequestsInFlight: Promise<unknown> | undefined;
+  const startLogRequests = (): void => {
+    if (deps.answerLogRequests === undefined || logRequestsInFlight !== undefined) return;
+    logRequestsInFlight = Promise.resolve().then(deps.answerLogRequests)
+      .catch((e: unknown) => log(LOG_REQUEST_PASS_FAILED_STEP, { error: String((e as Error)?.message ?? e) }))
+      .finally(() => { logRequestsInFlight = undefined; });
+  };
   const retroCompanions = deps.checkRetroTrigger as (RetroCheckCompanions & object) | undefined;
   const retroGate: RetroCheckCompanions = {
     projectRetroReadCost: deps.projectRetroReadCost ?? retroCompanions?.projectRetroReadCost,
@@ -9696,14 +9712,72 @@ export async function runDaemon(
     if (spendGatesOpen && triageDebt) paid.push(runAutoTriage(...triageDebt));
     return paid;
   };
+  // Both buckets are read together and recorded independently every time a read succeeds, so an exhaustion of either is
+  // visible on the ledger without anyone requesting the health page. Observe and surface only:
+  // dispatch is never paused on a bucket's account (W1-T372).
+  let lastGhQuotaAtMs: number | undefined;
+  let ghQuotaInFlight: Promise<void> | undefined;
+  const observeGhQuota = (): Promise<void> => ghQuotaInFlight ??= readGhQuotaOnce().finally(() => { ghQuotaInFlight = undefined; });
+  const readGhQuotaOnce = async (): Promise<void> => {
+    lastGhQuotaAtMs = daemonClock.now();
+    const quota = deps.readGhQuota!();
+    // W1-T10271: the read cadence the floor was sized by, measured rather than inferred from quota
+    // deltas. Taken once per poll and carried on the first row written (core, when core reads), so a
+    // sum never double counts. W1-T13182: reads_by_call_site names which code spent those stamped reads.
+    let cadence: GhReadCadenceTally | undefined = (deps.takeGhReadCadence ?? takeGhReadCadenceTally)();
+    for (const bucket of ["core", "graphql"] as const) {
+      const reading = quota[bucket];
+      if (!reading) continue;
+      log("daemon.quota", {
+        bucket,
+        remaining: reading.remaining,
+        resets_at: reading.resetsAt,
+        poll_interval_ms: pollIntervalMs,
+        ...cadence,
+      });
+      cadence = undefined;
+      // A state transition, not a value check: an exhausted bucket stays exhausted every tick until it
+      // resets, so alerting on the raw value would re-fire up to once a minute for an hour. The latch fires
+      // only on the tick a bucket first reads exhausted, and clears the instant it reads positive.
+      if (reading.remaining > 0) {
+        const recovered = quotaExhaustedEscalated[bucket];
+        quotaExhaustedEscalated[bucket] = false;
+        if (recovered) {
+          try {
+            await deps.onQuotaRecovered?.({ bucket, remaining: reading.remaining, resetsAt: reading.resetsAt });
+          } catch (e) {
+            log("daemon.escalation.failed", { error: String((e as Error)?.message ?? e) });
+          }
+        }
+        continue;
+      }
+      if (quotaExhaustedEscalated[bucket]) continue;
+      quotaExhaustedEscalated[bucket] = true;
+      try {
+        await deps.onQuotaExhausted?.({ bucket, remaining: reading.remaining, resetsAt: reading.resetsAt });
+      } catch (e) {
+        log("daemon.escalation.failed", { error: String((e as Error)?.message ?? e) });
+      }
+    }
+  };
+  /** W1-T18007: the reads a long tick would otherwise make only at its top. The alert poll keeps its own minimum interval,
+   *  and its first ledger read stays with the tick's own selection. */
+  const observeDuringLongTick = (): Promise<unknown>[] => {
+    const due: Promise<unknown>[] = [];
+    if (lastGhQuotaAtMs !== undefined && daemonClock.now() - lastGhQuotaAtMs >= (opts.ghQuotaRearmMs ?? GH_QUOTA_REARM_MS)) due.push(observeGhQuota());
+    const alerts = spendGatesOpen && alertPollLedgerRead ? pollAlertsWhenDue() : undefined;
+    if (alerts) due.push(alerts);
+    return due;
+  };
   const dueRungsTick = (): void => {
     if (dueRungsStopped) return;
     // An iteration awaits its whole lane pool, which refills in place, so its top can be an hour away; the mirror is
     // single-flight and idempotent, so it starts here too and never waits for the next iteration top.
     startReviewReasonsMirror();
+    startLogRequests();
     const looks: Promise<unknown>[] = [readOnlyRungs.start()];
     if (spendGatesOpen) looks.push(intakeRungs.start(), wipeTestRung.start());
-    looks.push(...payOwedCadences(looks[0]!));
+    looks.push(...payOwedCadences(looks[0]!), ...observeDuringLongTick());
     void Promise.all(looks).catch((e) => {
       log("daemon.due_rungs.failed", { error: String((e as Error)?.message ?? e) });
     });
@@ -10329,6 +10403,7 @@ export async function runDaemon(
     if (cadencesThisTick) await held("tick_sweeps_run", tickSweeps.run());
     else if (tickSweepsWired) tickSweeps.owe();
     if (cadencesThisTick) startReviewReasonsMirror();
+    if (cadencesThisTick) startLogRequests();
     cycleStage("read_only_rungs");
 
     if (cadencesThisTick) {
@@ -10569,51 +10644,8 @@ export async function runDaemon(
     drainGhPaceLoopWaits(log);
     watchReadBrokerHeartbeat(readBrokerWatch, log);
 
-    // Quota, beside the headroom block above on the same tick, never a new cadence. Both buckets are read
-    // together and recorded independently every tick a read succeeds, so an exhaustion of either is
-    // visible on the ledger without anyone requesting the health page. Observe and surface only:
-    // dispatch is never paused on a bucket's account (W1-T372).
-    if (deps.readGhQuota) {
-      const quota = deps.readGhQuota();
-      // W1-T10271: the read cadence the floor was sized by, measured rather than inferred from quota
-      // deltas. Taken once per poll and carried on the first row written (core, when core reads), so a
-      // sum never double counts. W1-T13182: reads_by_call_site names which code spent those stamped reads.
-      let cadence: GhReadCadenceTally | undefined = (deps.takeGhReadCadence ?? takeGhReadCadenceTally)();
-      for (const bucket of ["core", "graphql"] as const) {
-        const reading = quota[bucket];
-        if (!reading) continue;
-        log("daemon.quota", {
-          bucket,
-          remaining: reading.remaining,
-          resets_at: reading.resetsAt,
-          poll_interval_ms: pollIntervalMs,
-          ...cadence,
-        });
-        cadence = undefined;
-        // A state transition, not a value check: an exhausted bucket stays exhausted every tick until it
-        // resets, so alerting on the raw value would re-fire up to once a minute for an hour. The latch fires
-        // only on the tick a bucket first reads exhausted, and clears the instant it reads positive.
-        if (reading.remaining > 0) {
-          const recovered = quotaExhaustedEscalated[bucket];
-          quotaExhaustedEscalated[bucket] = false;
-          if (recovered) {
-            try {
-              await held("on_quota_recovered", deps.onQuotaRecovered?.({ bucket, remaining: reading.remaining, resetsAt: reading.resetsAt }));
-            } catch (e) {
-              log("daemon.escalation.failed", { error: String((e as Error)?.message ?? e) });
-            }
-          }
-          continue;
-        }
-        if (quotaExhaustedEscalated[bucket]) continue;
-        quotaExhaustedEscalated[bucket] = true;
-        try {
-          await held("on_quota_exhausted", deps.onQuotaExhausted?.({ bucket, remaining: reading.remaining, resetsAt: reading.resetsAt }));
-        } catch (e) {
-          log("daemon.escalation.failed", { error: String((e as Error)?.message ?? e) });
-        }
-      }
-    }
+    // Quota, beside the headroom block above on the same tick; the due timer reads it again while this tick runs on.
+    if (deps.readGhQuota) await held("gh_quota", observeGhQuota());
 
     // The daily cost ceiling and the WIP ceiling: both global gates, not per-task ones, so they are checked
     // directly here, after headroom and before the retro and auto-triage rungs, because each of those also
