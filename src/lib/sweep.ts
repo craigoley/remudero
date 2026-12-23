@@ -20718,7 +20718,7 @@ export interface StrikeLadderEffects {
 }
 
 /** W1-T9569 — why a light pass is review-only. 487 PAUSE-held deferrals once read as routine light-pass ones. */
-export type LightPassScopeName = "pause" | "drain" | "boot" | "idle" | "interphase-review";
+export type LightPassScopeName = "pause" | "drain" | "boot" | "idle" | "interphase-review" | "posted-pass";
 
 /** W1-T17033 — the wait a running light pass is entering: its open-PR list read, a per-PR walk, a live GitHub read, an
  *  arm or merge call, a plan PR's turn behind the one ahead, a refill, the ready refresh, or its final settle. W1-T17763:
@@ -20762,6 +20762,7 @@ const LIGHT_PASS_SCOPE_ENDS: Readonly<Record<LightPassScopeName, string>> = {
   boot: "the boot review settles",
   idle: "the idle sleep ends",
   "interphase-review": "the overlapping pass or review settles",
+  "posted-pass": "the next ordinary pass",
 };
 
 /** W1-T9569: the stand-down a review-only pass writes for a lane it closed, naming its scope and its end. */
